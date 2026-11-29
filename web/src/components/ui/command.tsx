@@ -37,12 +37,18 @@ function CommandDialog({
   children,
   className,
   showCloseButton = false,
+  shouldFilter,
+  onCloseAutoFocus,
+  commandProps,
   ...props
 }: React.ComponentProps<typeof Dialog> & {
   title?: string
   description?: string
   className?: string
   showCloseButton?: boolean
+  shouldFilter?: boolean
+  onCloseAutoFocus?: React.ComponentProps<typeof DialogContent>["onCloseAutoFocus"]
+  commandProps?: Omit<React.ComponentProps<typeof Command>, "children" | "shouldFilter">
 }) {
   return (
     <Dialog {...props}>
@@ -56,8 +62,11 @@ function CommandDialog({
           className
         )}
         showCloseButton={showCloseButton}
+        onCloseAutoFocus={onCloseAutoFocus}
       >
-        <Command>{children}</Command>
+        <Command shouldFilter={shouldFilter} {...commandProps}>
+          {children}
+        </Command>
       </DialogContent>
     </Dialog>
   )

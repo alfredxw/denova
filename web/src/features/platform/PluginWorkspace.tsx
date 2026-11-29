@@ -24,6 +24,10 @@ export interface PluginActionSelection {
 interface OpenPanel { key: string; title: LocalizedText; projectName: string; runtime: RuntimeSnapshot }
 const PluginWorkspaceContext = createContext<((target: PluginLauncherTarget) => void) | null>(null)
 
+export function usePluginLauncher() {
+  return useContext(PluginWorkspaceContext)
+}
+
 
 /** One ephemeral workspace keeps panels bound to their original Project across
  * navigation. It does not persist credentials or invent another product mode. */
