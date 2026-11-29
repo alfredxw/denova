@@ -28,6 +28,7 @@ interface WritingSidebarProps {
   selectedFile: string | null
   loreTabActive: boolean
   revealRequest: OutlineRevealRequest | null
+  searchQueryIntent?: { query: string; nonce: number } | null
   projectExplorerRefreshSignal: number
   onSetSidebarView: (view: 'outline' | 'files' | 'search') => void
   onSelectOutlineFile: (path: string) => boolean | void | Promise<boolean | void>
@@ -65,6 +66,7 @@ export const WritingSidebar = memo(function WritingSidebar({
   selectedFile,
   loreTabActive,
   revealRequest,
+  searchQueryIntent,
   projectExplorerRefreshSignal,
   onSetSidebarView,
   onSelectOutlineFile,
@@ -143,6 +145,7 @@ export const WritingSidebar = memo(function WritingSidebar({
               <div className="h-full overflow-y-auto p-2">
                 <StableSearchPanel
                   projectId={projectId}
+                  initialQueryIntent={searchQueryIntent}
                   onSelectResult={(result, query) => { onSelectSearchResult(result, query); showMobileWritingView('editor'); closeMobilePanes() }}
                   onBeforeReplace={onBeforeReplace}
                   onWorkspaceChanged={onExternalContentChange}

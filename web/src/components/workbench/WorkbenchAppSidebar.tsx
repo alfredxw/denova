@@ -39,6 +39,7 @@ interface WorkbenchAppSidebarProps {
   hiddenActivityIDs: string[]
   dragDisabled: boolean
   contextSwitcher: ReactNode
+  commandTrigger?: ReactNode
   notice?: ReactNode
   messageCenter: ReactNode
   sidebarLabel: string
@@ -66,6 +67,7 @@ export function WorkbenchAppSidebar({
   hiddenActivityIDs,
   dragDisabled,
   contextSwitcher,
+  commandTrigger,
   notice,
   messageCenter,
   sidebarLabel,
@@ -119,6 +121,7 @@ export function WorkbenchAppSidebar({
               <SidebarHeader className="gap-2 p-2">
                 <ActivityBarBrandRow expanded={expanded} toggleLabel={toggleLabel} onToggle={onToggle} />
                 {contextSwitcher}
+                {commandTrigger}
               </SidebarHeader>
               <SidebarContent>
                 <SidebarGroup className="p-2">

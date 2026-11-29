@@ -1,5 +1,6 @@
+import { useEffect } from 'react'
 import { useHotkeys } from 'react-hotkeys-hook'
-import { isEditableTarget, isNativeTextEditingShortcut } from '@/lib/keyboard'
+import { isComposingKeyboardEvent, isEditableTarget, isNativeTextEditingShortcut } from '@/lib/keyboard'
 
 interface WorkspaceHotkeysOptions {
   onSave?: () => void | Promise<void>
@@ -10,7 +11,7 @@ interface WorkspaceHotkeysOptions {
   onToggleRightPanel?: () => void
 }
 
-/** 注册工作台全局快捷键，hook 只分发事件，不直接调用业务 API。 */
+/** Registers global workbench shortcuts and forwards events without owning business APIs. */
 export function useWorkspaceHotkeys({
   onSave,
   onOpenCommand,
@@ -23,16 +24,26 @@ export function useWorkspaceHotkeys({
     return isEditableTarget(event.target) || isNativeTextEditingShortcut(event)
   }
 
+  // Capture Cmd/Ctrl+K globally so editable surfaces (TipTap, Monaco, textarea)
+  // never swallow it as a dead key or chord prefix while IME composition remains intact.
+  useEffect(() => {
+    if (!onOpenCommand) return
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (isComposingKeyboardEvent(event)) return
+      if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey) return
+      if (event.key.toLowerCase() !== 'k') return
+      event.preventDefault()
+      event.stopPropagation()
+      onOpenCommand()
+    }
+    window.addEventListener('keydown', handleKeyDown, { capture: true })
+    return () => window.removeEventListener('keydown', handleKeyDown, { capture: true })
+  }, [onOpenCommand])
+
   useHotkeys('meta+s, ctrl+s', (event) => {
     event.preventDefault()
     void onSave?.()
   }, { enableOnFormTags: true, enableOnContentEditable: true }, [onSave])
-
-  useHotkeys('meta+k, ctrl+k', (event) => {
-    if (shouldSkipWorkspaceAction(event)) return
-    event.preventDefault()
-    onOpenCommand?.()
-  }, { enableOnFormTags: true, enableOnContentEditable: true }, [onOpenCommand])
 
   useHotkeys('meta+shift+f, ctrl+shift+f', (event) => {
     const inEditor = event.target instanceof HTMLElement && Boolean(event.target.closest('.editor-content'))

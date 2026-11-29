@@ -10,7 +10,6 @@ import { AnalyticsNotice } from '@/features/analytics/AnalyticsPreferences'
 import { useAnalyticsActivity } from '@/features/analytics/use-analytics-activity'
 import { getProjectLoreItems, importCharacterCard, previewCharacterCard, setProjectChapterConfirmed, switchWorkspace, type CharacterCardImportResult, type CharacterCardPreview, type ImportDuplicatePreview, type ImportDuplicateReviewEntry, type LoreItem, type WorkspaceSearchResult } from '@/lib/api'
 import { APIError, withErrorLogID } from '@/lib/api-client'
-import { CommandPalette } from '@/components/common/command-palette'
 import { useWorkspace } from '@/hooks/useWorkspace'
 import { useAgentChat } from '@/hooks/useAgentChat'
 import { useWorkspaceHotkeys } from '@/hooks/use-workspace-hotkeys'
@@ -125,7 +124,6 @@ function App() {
   const editorFlushHandlerRef = useRef<EditorFlushHandler | null>(null)
 
   const rightPanel = useWorkspaceStore((state) => state.rightPanel)
-  const commandOpen = useWorkspaceStore((state) => state.commandOpen)
   const mode = useWorkspaceStore((state) => state.mode)
   const setRightPanel = useWorkspaceStore((state) => state.setRightPanel)
   const setCommandOpen = useWorkspaceStore((state) => state.setCommandOpen)
@@ -930,7 +928,7 @@ function App() {
 
   useWorkspaceHotkeys({
     onSave: triggerSave,
-    onOpenCommand: () => setCommandOpen(true),
+    onOpenCommand: () => setCommandOpen(!useWorkspaceStore.getState().commandOpen),
     onOpenSearch: handleOpenGlobalSearch,
     onGenerate: continueWriting,
     onOpenDiff: handleOpenVersions,
@@ -1061,26 +1059,10 @@ function App() {
         onChatPlanModeToggle={handleChatPlanModeToggle}
         onApproveProposedPlan={approveProposedPlan}
         onExitChatPlanMode={exitPlanMode}
-      />
-      <CommandPalette
-        open={commandOpen}
-        isStreaming={writingAgentConversation.isStreaming}
-        onOpenChange={setCommandOpen}
         onSave={triggerSave}
-        onOpenAgent={() => {
-          setMode('ide')
-          handleSetRightPanel('ai')
-        }}
-        onOpenVersions={handleOpenVersions}
-        onOpenSearch={handleOpenGlobalSearch}
         onContinueWriting={continueWriting}
-        onToggleRightPanel={() => {
-          if (mode === 'interactive') {
-            setInteractiveRightVisible((value) => !value)
-            return
-          }
-          if (mode === 'ide') handleSetRightPanel(rightPanel ? null : 'ai')
-        }}
+        onOpenGlobalSearch={handleOpenGlobalSearch}
+        onSnapshotCreated={() => setVersionRefreshSignal((value) => value + 1)}
       />
       <CharacterCardImportDialog
         open={characterCardDialogOpen}

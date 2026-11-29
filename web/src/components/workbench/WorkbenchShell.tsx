@@ -14,6 +14,8 @@ import { MobileWorkspaceHeaderProvider, MobileWorkspaceHeaderOutlet } from '@/co
 import { closeMobilePanes } from '@/components/layout/mobile-pane-events'
 import { Button } from '@/components/ui/button'
 import { SidebarProvider } from '@/components/ui/sidebar'
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
+import { commandPaletteShortcutLabel } from '@/features/command-palette/WorkbenchCommandPalette'
 import { MessageCenterButton } from '@/features/messages/MessageCenter'
 import { requestUpdateNotes } from '@/features/settings/update-events'
 import type { AutomationMessageNavigation } from '@/features/messages/types'
@@ -354,6 +356,41 @@ export function WorkbenchShell({
     }
   }
 
+  const commandShortcut = commandPaletteShortcutLabel()
+  const commandTriggerLabel = t('command.triggerTooltip', { shortcut: commandShortcut })
+  const commandTriggerButton = (
+    <button
+      type="button"
+      data-testid="workbench-command-trigger"
+      aria-label={commandTriggerLabel}
+      onClick={() => setCommandOpen(true)}
+      className={cn(
+        'nova-workbench-context-trigger flex min-w-0 select-none items-center rounded-[var(--nova-radius)] border border-[var(--nova-border)] bg-[var(--nova-surface-2)] text-[var(--nova-text-muted)] outline-none transition-colors hover:bg-[var(--nova-hover)] hover:text-[var(--nova-text)] focus-visible:ring-2 focus-visible:ring-[var(--nova-field-focus-border)]',
+        activityBarExpanded
+          ? 'h-8 w-full justify-between gap-2 px-2.5 text-[11px]'
+          : compactDesktopNavigation
+            ? 'h-9 w-full justify-center px-1'
+            : 'h-9 w-8 justify-center p-0',
+      )}
+    >
+      <span className="flex min-w-0 items-center gap-1.5">
+        <Search aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
+        {activityBarExpanded && <span className="truncate font-medium">{t('command.openButton')}</span>}
+      </span>
+      {activityBarExpanded && (
+        <kbd className="shrink-0 font-mono text-[10px] text-[var(--nova-text-faint)]">
+          {commandShortcut}
+        </kbd>
+      )}
+    </button>
+  )
+  const commandTrigger = activityBarExpanded ? commandTriggerButton : (
+    <Tooltip>
+      <TooltipTrigger asChild>{commandTriggerButton}</TooltipTrigger>
+      <TooltipContent side="right" align="center">{commandTriggerLabel}</TooltipContent>
+    </Tooltip>
+  )
+
   const activityBar = (
     <WorkbenchAppSidebar
       expanded={activityBarExpanded}
@@ -374,6 +411,7 @@ export function WorkbenchShell({
           onManageBooks={manageBooks}
         />
       }
+      commandTrigger={commandTrigger}
       notice={notice ? (
         <WorkbenchNoticePill
           expanded={activityBarExpanded}

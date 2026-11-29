@@ -12,6 +12,7 @@ import { workspaceFileName } from '@/lib/workspace-path'
 
 interface SearchPanelProps {
   projectId: string
+  initialQueryIntent?: { query: string; nonce: number } | null
   onSelectResult: (result: WorkspaceSearchResult, query: string) => void | Promise<void>
   onBeforeReplace?: () => boolean | Promise<boolean>
   /** Notifies the host so open editors and version state can refresh. */
@@ -28,7 +29,7 @@ const SEARCH_DEBOUNCE_MS = 260
 const FILE_RESULT_PREVIEW_LIMIT = 3
 
 /** Project-scoped text/path search with regex and recoverable replace-all. */
-export function SearchPanel({ projectId, onSelectResult, onBeforeReplace, onWorkspaceChanged }: SearchPanelProps) {
+export function SearchPanel({ projectId, initialQueryIntent, onSelectResult, onBeforeReplace, onWorkspaceChanged }: SearchPanelProps) {
   const { t } = useTranslation()
   const [query, setQuery] = useState('')
   const [results, setResults] = useState<WorkspaceSearchResult[]>([])
@@ -42,6 +43,15 @@ export function SearchPanel({ projectId, onSelectResult, onBeforeReplace, onWork
   const [selectedResultKey, setSelectedResultKey] = useState('')
   const [refreshSeq, setRefreshSeq] = useState(0)
   const requestSeq = useRef(0)
+  const appliedQueryNonceRef = useRef<number | null>(null)
+  const inputRef = useRef<HTMLInputElement>(null)
+
+  useEffect(() => {
+    if (!initialQueryIntent || appliedQueryNonceRef.current === initialQueryIntent.nonce) return
+    appliedQueryNonceRef.current = initialQueryIntent.nonce
+    setQuery(initialQueryIntent.query)
+    window.requestAnimationFrame(() => inputRef.current?.focus())
+  }, [initialQueryIntent])
 
   const trimmedQuery = query.trim()
   const groups = useMemo(() => groupSearchResults(results), [results])
@@ -114,6 +124,7 @@ export function SearchPanel({ projectId, onSelectResult, onBeforeReplace, onWork
         <div className="relative">
           <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--nova-text-faint)]" />
           <Input
+            ref={inputRef}
             autoFocus
             value={query}
             onChange={(event) => setQuery(event.target.value)}

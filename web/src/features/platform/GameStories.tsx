@@ -17,10 +17,12 @@ function readSelection(key: string) {
 }
 
 /** Blends package saves into the existing story picker without introducing a game landing page. */
-export function GameStories({ projectId, active, builtinPicker, children }: {
+export function GameStories({ projectId, active, builtinPicker, createStoryNonce = 0, selectBuiltinStoryNonce = 0, children }: {
   projectId: string
   active: boolean
   builtinPicker: StoryPickerProps
+  createStoryNonce?: number
+  selectBuiltinStoryNonce?: number
   children: ReactNode
 }) {
   const { t, i18n } = useTranslation()
@@ -60,6 +62,17 @@ export function GameStories({ projectId, active, builtinPicker, children }: {
     try { if (selectedId) localStorage.setItem(storageKey, selectedId); else localStorage.removeItem(storageKey) }
     catch (error) { console.warn('[game-stories] Failed to store navigation preference', { error }) }
   }, [selectedId, storageKey])
+  useEffect(() => {
+    if (createStoryNonce <= 0) return
+    setSelectedId('')
+    setChoice(null)
+    setCreating(true)
+  }, [createStoryNonce])
+  useEffect(() => {
+    if (selectBuiltinStoryNonce <= 0) return
+    setCreating(false)
+    setSelectedId('')
+  }, [selectBuiltinStoryNonce])
   useEffect(() => {
     if (instances.isSuccess && selectedId && !selected) setSelectedId('')
   }, [instances.isSuccess, selectedId, selected])

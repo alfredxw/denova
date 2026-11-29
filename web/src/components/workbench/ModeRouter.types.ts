@@ -139,5 +139,9 @@ export interface ModeRouterProps {
   onChatPlanModeToggle: () => void
   onApproveProposedPlan: (ref: AgentPartRef) => void
   onExitChatPlanMode: () => void
+  onSave?: () => void
+  onContinueWriting?: () => void
+  onOpenGlobalSearch?: () => void
+  onSnapshotCreated?: () => void
   onDismissNotice?: () => void
 }

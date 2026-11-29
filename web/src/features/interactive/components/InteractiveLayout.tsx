@@ -27,6 +27,7 @@ import type { ImagePreset, InteractiveStoryUpdateInput, InteractiveTurnPersisted
 import { INTERACTIVE_OPENING_PRESET_PATH, INTERACTIVE_OPENING_PRESET_UPDATED_EVENT, LEGACY_INTERACTIVE_OPENING_PRESET_PATH, parseBookOpeningPresets, type BookOpeningPreset, type StoryCreateInput } from '../opening'
 import { resolveNarrativeStyle } from '../narrative-style'
 import { LoadingState } from '@/components/common/LoadingState'
+import type { InteractiveNavigationIntent } from '@/features/command-palette/types'
 
 interface InteractiveLayoutProps {
   projectId?: string
@@ -35,6 +36,7 @@ interface InteractiveLayoutProps {
   imagePresets?: ImagePreset[]
   loreEmpty?: boolean
   loreItems?: LoreItem[]
+  navigationIntent?: InteractiveNavigationIntent | null
   onRequestLoreInit?: () => void
   onOpenPresets?: () => void
   rightPanelVisible?: boolean
@@ -44,7 +46,7 @@ interface InteractiveLayoutProps {
 const SNAPSHOT_POLL_INTERVAL_MS = 1000
 const BranchTimeline = loadable(() => import('./BranchTimeline'), { resolveComponent: module => module.BranchTimeline })
 
-export function InteractiveLayout({ projectId = '', workspace, active = true, imagePresets = [], loreEmpty = false, loreItems = [], onRequestLoreInit, onOpenPresets, rightPanelVisible = true, onToggleRightPanel }: InteractiveLayoutProps) {
+export function InteractiveLayout({ projectId = '', workspace, active = true, imagePresets = [], loreEmpty = false, loreItems = [], navigationIntent = null, onRequestLoreInit, onOpenPresets, rightPanelVisible = true, onToggleRightPanel }: InteractiveLayoutProps) {
   const { t } = useTranslation()
   const isMobile = useIsMobile()
   const {
@@ -103,6 +105,9 @@ export function InteractiveLayout({ projectId = '', workspace, active = true, im
   const [storyStateDisplayPreference, setStoryStateDisplayPreference] = useState(readStoryStateDisplayPreference)
   const [bookOpeningPresets, setBookOpeningPresets] = useState<BookOpeningPreset[]>([])
   const [branchCreationSource, setBranchCreationSource] = useState<BranchCreationSource | null>(null)
+  const [createStoryNonce, setCreateStoryNonce] = useState(0)
+  const [selectBuiltinStoryNonce, setSelectBuiltinStoryNonce] = useState(0)
+  const appliedNavigationNonceRef = useRef<number | null>(null)
 
   if (currentBranchSnapshot) {
     lastStableSnapshotRef.current = currentBranchSnapshot
@@ -442,13 +447,45 @@ export function InteractiveLayout({ projectId = '', workspace, active = true, im
     return reloadSnapshot(undefined, undefined, options)
   }, [reloadSnapshot])
 
-  const handleSwitchBranch = async (branchId: string) => {
-    const storyId = currentStoryId || useInteractiveStore.getState().currentStoryId || snapshot?.story_id
+  const handleSwitchBranch = useCallback(async (branchId: string, storyOverride?: string) => {
+    const storyId = storyOverride || currentStoryId || useInteractiveStore.getState().currentStoryId || snapshot?.story_id
     if (!storyId) return
     await switchInteractiveBranch(storyId, branchId)
     setCurrentBranchId(branchId)
     await reloadSnapshot(branchId, storyId)
-  }
+  }, [currentStoryId, reloadSnapshot, setCurrentBranchId, snapshot?.story_id])
+
+  useEffect(() => {
+    if (!navigationIntent || appliedNavigationNonceRef.current === navigationIntent.nonce) return
+    if (storyIndexLoading || loadedWorkspace !== workspace) return
+    appliedNavigationNonceRef.current = navigationIntent.nonce
+    setMobileSnapshotOpen(false)
+    if (navigationIntent.createNew) {
+      setSubmode('story')
+      setCreateStoryNonce((value) => value + 1)
+      return
+    }
+    if (navigationIntent.submode) {
+      setSubmode(navigationIntent.submode)
+    }
+    const targetStoryId = navigationIntent.storyId
+    if (targetStoryId) {
+      setSelectBuiltinStoryNonce((value) => value + 1)
+      handleStorySelect(targetStoryId)
+    }
+    if (navigationIntent.branchId) {
+      const resolvedStoryId = targetStoryId || useInteractiveStore.getState().currentStoryId
+      if (resolvedStoryId) {
+        void handleSwitchBranch(navigationIntent.branchId, resolvedStoryId).catch((error) => {
+          console.error('[interactive-layout] Failed to switch branch from command palette', {
+            storyId: resolvedStoryId,
+            branchId: navigationIntent.branchId,
+            error,
+          })
+        })
+      }
+    }
+  }, [handleStorySelect, handleSwitchBranch, loadedWorkspace, navigationIntent, setSubmode, storyIndexLoading, workspace])
 
   const handleCreateBranch = async (turnId: string, title: string, customAgentId?: string) => {
     const storyId = currentStoryId || useInteractiveStore.getState().currentStoryId
@@ -524,10 +561,17 @@ export function InteractiveLayout({ projectId = '', workspace, active = true, im
     />
   )
   return (
-    <GameStories key={projectId || 'current'} projectId={projectId ?? ''} active={active} builtinPicker={{
-      stories, currentStoryId, onSelect: handleStorySelect, onCreate: () => undefined,
-      onDeleteStories: handleDeleteStories, onRenameStory: handleRenameStory,
-    }}>
+    <GameStories
+      key={projectId || 'current'}
+      projectId={projectId ?? ''}
+      active={active}
+      createStoryNonce={createStoryNonce}
+      selectBuiltinStoryNonce={selectBuiltinStoryNonce}
+      builtinPicker={{
+        stories, currentStoryId, onSelect: handleStorySelect, onCreate: () => undefined,
+        onDeleteStories: handleDeleteStories, onRenameStory: handleRenameStory,
+      }}
+    >
     <div className="flex h-full min-h-0 flex-col bg-[var(--nova-bg)] text-[var(--nova-text)]">
       <div data-testid="interactive-shell" className="flex min-h-0 flex-1 flex-col overflow-hidden bg-[var(--nova-bg)]">
         <div className="flex min-h-0 flex-1">
