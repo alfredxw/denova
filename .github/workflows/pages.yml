@@ -1,0 +1,56 @@
+name: Denova Website
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - 'site/**'
+      - 'img/**'
+      - 'web/public/favicon.svg'
+      - '.github/workflows/pages.yml'
+  pull_request:
+    paths:
+      - 'site/**'
+      - 'img/**'
+      - 'web/public/favicon.svg'
+      - '.github/workflows/pages.yml'
+  schedule:
+    - cron: '37 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: website-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - run: node site/build.mjs
+      - uses: actions/upload-pages-artifact@v5
+        if: github.repository == 'alfredxw/denova' && github.ref == 'refs/heads/master'
+        with:
+          path: site/dist/denova
+
+  deploy:
+    if: github.repository == 'alfredxw/denova' && github.ref == 'refs/heads/master'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5

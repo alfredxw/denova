@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <a href="README.en.md">English</a> | 中文
+  <a href="README.en.md">English</a> | 中文 | <a href="https://alfredxw.github.io/denova/zh-CN/">官网</a>
 </p>
 
 <p align="center">
