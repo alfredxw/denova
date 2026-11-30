@@ -188,14 +188,15 @@ func (backendLog) Write(data []byte) (int, error) {
 // processes, including interpreters selected by /usr/bin/env in npm scripts.
 func backendEnvironment() []string {
 	env := os.Environ()
-	if runtime.GOOS != "darwin" {
+	// Preserve an explicitly supplied terminal or launcher PATH.
+	if runtime.GOOS != "darwin" || os.Getenv("PATH") != "/usr/bin:/bin:/usr/sbin:/sbin" {
 		return env
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	snapshot, err := hostruntime.ResolveEnvironment(ctx, hostruntime.EnvironmentOptions{})
 	if err != nil {
-		slog.Warn("Login PATH unavailable; using inherited desktop PATH")
+		slog.Warn("Login PATH unavailable; using inherited desktop PATH", "error", err)
 		return env
 	}
 	for _, entry := range snapshot.Environment {
