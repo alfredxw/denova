@@ -16,6 +16,7 @@ const assetSources = {
   'lucide-license.txt': 'lucide-license.txt',
   'site.css': 'site.css',
   'home.css': 'home.css',
+  'analytics.js': 'analytics.js',
   'gallery.js': 'gallery.js',
   'resources.css': 'resources.css',
   'resources.js': 'resources.js',

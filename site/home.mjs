@@ -1,4 +1,4 @@
-import { asset, discord, escapeHtml, github, icon, layout, messages, releases } from './pages.mjs'
+import { analyticsAttrs, asset, discord, escapeHtml, github, icon, layout, messages, releases } from './pages.mjs'
 
 export const screenshots = {
   ide: [2956, 1992], setting: [2966, 1996], review: [2968, 2000],
@@ -82,8 +82,8 @@ export function homePage(locale, githubStars) {
           <h1>${home.title}</h1>
           <p>${home.body}</p>
           <div class="hero-actions">
-            <a class="hero-primary" href="${releases}" target="_blank" rel="noreferrer">${icon('download')} ${home.download}</a>
-            <a class="hero-secondary" href="${github}" target="_blank" rel="noreferrer"><img src="${asset('github.svg')}" width="17" height="17" alt="">GitHub</a>
+            <a class="hero-primary" href="${releases}" target="_blank" rel="noreferrer"${analyticsAttrs('download_click', 'hero', locale)}>${icon('download')} ${home.download}</a>
+            <a class="hero-secondary" href="${github}" target="_blank" rel="noreferrer"${analyticsAttrs('github_click', 'hero', locale)}><img src="${asset('github.svg')}" width="17" height="17" alt="">GitHub</a>
           </div>
           <div class="hero-platforms">${home.platforms}</div>
         </div>
@@ -125,10 +125,10 @@ export function homePage(locale, githubStars) {
           <span>${home.communityEyebrow}</span>
           <h2 id="community-heading">${home.communityTitle}</h2>
           <p>${home.communityBody}</p>
-          <a href="${discord}" class="text-link" target="_blank" rel="noreferrer">${home.communityAction} ${icon('arrow-right')}</a>
+          <a href="${discord}" class="text-link" target="_blank" rel="noreferrer"${analyticsAttrs('discord_click', 'community', locale)}>${home.communityAction} ${icon('arrow-right')}</a>
         </div>
         <div class="community-portal">
-          <a class="discord-card" href="${discord}" target="_blank" rel="noreferrer" aria-label="${escapeHtml(home.joinDiscord)}">
+          <a class="discord-card" href="${discord}" target="_blank" rel="noreferrer" aria-label="${escapeHtml(home.joinDiscord)}"${analyticsAttrs('discord_click', 'community_card', locale)}>
             <span class="discord-card-mark" aria-hidden="true">#</span>
             <span class="discord-card-content">
               <span class="discord-card-kicker"><span aria-hidden="true"></span>${home.discordKicker}</span>
@@ -148,8 +148,8 @@ export function homePage(locale, githubStars) {
           <h2>${home.closingTitle}</h2>
           <p>${home.closingBody}</p>
           <div class="hero-actions">
-            <a class="hero-primary" href="${releases}" target="_blank" rel="noreferrer">${icon('download')} ${home.download}</a>
-            <a class="hero-secondary" href="${discord}" target="_blank" rel="noreferrer">${home.closingCommunity} ${icon('arrow-right')}</a>
+            <a class="hero-primary" href="${releases}" target="_blank" rel="noreferrer"${analyticsAttrs('download_click', 'closing', locale)}>${icon('download')} ${home.download}</a>
+            <a class="hero-secondary" href="${discord}" target="_blank" rel="noreferrer"${analyticsAttrs('discord_click', 'closing', locale)}>${home.closingCommunity} ${icon('arrow-right')}</a>
           </div>
           <p class="release-note">${home.releaseNote} <a href="${github}/releases" target="_blank" rel="noreferrer">${home.releaseNotes}</a></p>
         </div>

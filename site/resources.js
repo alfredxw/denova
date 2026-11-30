@@ -65,6 +65,9 @@ if (copy && navigator.clipboard) {
     try {
       await navigator.clipboard.writeText(copy.dataset.copy)
       status.textContent = copy.dataset.copied
+      document.dispatchEvent(new CustomEvent('denova:analytics', {
+        detail: { event: 'resource_copy', location: 'resource_detail', locale: document.documentElement.lang },
+      }))
     } catch {
       status.textContent = copy.dataset.copyFailed
     }

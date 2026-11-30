@@ -20,6 +20,8 @@ export const pagePath = (locale, route = '') => `${siteUrl.pathname}${locale}/${
 export const pageUrl = (locale, route = '') => new URL(pagePath(locale, route), siteUrl).href
 const entities = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }
 export const escapeHtml = value => String(value).replace(/[&<>"']/gu, character => entities[character])
+export const analyticsAttrs = (event, location, locale) =>
+  ` data-analytics-event="${event}" data-analytics-location="${location}" data-analytics-locale="${locale}"`
 
 export function icon(name) {
   return `<svg class="icon" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="${asset('icons.svg')}#${name}"></use></svg>`
@@ -37,15 +39,15 @@ function siteHeader(locale, route, githubStars) {
       <nav class="site-nav" aria-label="${common.primaryNavigation}">
         <a href="${pagePath(locale)}"${!route ? ' aria-current="page"' : ''}>${nav.home}</a>
         <a href="${pagePath(locale, 'resources/')}"${route ? ' aria-current="page"' : ''}>${nav.resources}</a>
-        <a class="site-nav-external" href="${discord}" target="_blank" rel="noreferrer">${nav.community} ${icon('external-link')}</a>
-        <a class="site-nav-external site-github" href="${github}" target="_blank" rel="noreferrer" aria-label="${escapeHtml(githubLabel)}">
+        <a class="site-nav-external" href="${discord}" target="_blank" rel="noreferrer"${analyticsAttrs('discord_click', 'header', locale)}>${nav.community} ${icon('external-link')}</a>
+        <a class="site-nav-external site-github" href="${github}" target="_blank" rel="noreferrer" aria-label="${escapeHtml(githubLabel)}"${analyticsAttrs('github_click', 'header', locale)}>
           <span>${nav.github}</span>
           ${stars ? `<span class="site-github-count" aria-hidden="true">${icon('star')}${stars}</span>` : ''}
         </a>
       </nav>
       <div class="site-actions">
         <a class="site-language" href="${pagePath(alternate, route)}" lang="${alternate}" hreflang="${alternate}">${icon('globe')}${messages[alternate].language}</a>
-        <a class="site-download" href="${releases}" target="_blank" rel="noreferrer">${icon('download')}<span>${nav.download}</span></a>
+        <a class="site-download" href="${releases}" target="_blank" rel="noreferrer"${analyticsAttrs('download_click', 'header', locale)}>${icon('download')}<span>${nav.download}</span></a>
       </div>
     </div>
   </header>`
@@ -65,13 +67,13 @@ function siteFooter(locale, route) {
           <div>
             <p>${footer.product}</p>
             <a href="${pagePath(locale, 'resources/')}">${nav.resources}</a>
-            <a href="${releases}" target="_blank" rel="noreferrer">${nav.download}</a>
-            <a href="${github}" target="_blank" rel="noreferrer">GitHub</a>
+            <a href="${releases}" target="_blank" rel="noreferrer"${analyticsAttrs('download_click', 'footer', locale)}>${nav.download}</a>
+            <a href="${github}" target="_blank" rel="noreferrer"${analyticsAttrs('github_click', 'footer', locale)}>GitHub</a>
             <a href="${github}/releases" target="_blank" rel="noreferrer">${footer.releases}</a>
           </div>
           <div>
             <p>${footer.community}</p>
-            <a href="${discord}" target="_blank" rel="noreferrer">${home.joinDiscord}</a>
+            <a href="${discord}" target="_blank" rel="noreferrer"${analyticsAttrs('discord_click', 'footer', locale)}>${home.joinDiscord}</a>
           </div>
           <div>
             <p>${footer.project}</p>
@@ -106,6 +108,7 @@ export function layout({ locale, route = '', title, description, content, github
   <link rel="icon" href="${asset('favicon.svg')}" type="image/svg+xml">
   <link rel="stylesheet" href="${asset('site.css')}">
   <link rel="stylesheet" href="${asset(stylesheet)}">
+  <script type="module" src="${asset('analytics.js')}" data-analytics-host="${siteUrl.hostname}" data-analytics-base="${siteUrl.pathname.replace(/\/$/u, '')}"></script>
   <script type="module" src="${asset(script)}"></script>
 </head>
 <body>

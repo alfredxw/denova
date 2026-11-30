@@ -19,7 +19,10 @@ Serve `site/dist` locally (for example, `python3 -m http.server 4173 --bind
 that path, including direct navigation to a resource detail page. The resource
 list is readable without JavaScript. Gallery controls, resource filters, and
 source URL copying run in the browser. GitHub discovery opens the public
-package topic instead of querying the GitHub API from the website.
+package topic instead of querying the GitHub API from the website. Production
+pages send privacy-preserving `$pageview` and CTA click counts directly to the
+existing PostHog project (`source=site`, `schema_version=1`) while respecting
+Do Not Track and stripping search terms, resource IDs, and URL fragments.
 
 ## Publish
 

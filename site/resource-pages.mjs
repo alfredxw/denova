@@ -1,5 +1,5 @@
 import { categoriesFor, localize, sourceLink } from './catalog.mjs'
-import { escapeHtml, icon, layout, messages, pagePath } from './pages.mjs'
+import { analyticsAttrs, escapeHtml, icon, layout, messages, pagePath } from './pages.mjs'
 
 const registry = 'https://github.com/alfredxw/denova-index'
 const discoveryUrl = 'https://github.com/topics/denova-package'
@@ -119,7 +119,7 @@ export function resourcePage(locale, entry, githubStars) {
           </dl>
           <button class="site-button outline" type="button" data-copy="${escapeHtml(source.url)}" data-copied="${escapeHtml(resources.copied)}" data-copy-failed="${escapeHtml(resources.copyFailed)}" hidden>${icon('copy')}${resources.copySource}</button>
           <span class="resource-copy-status" data-copy-status role="status"></span>
-          <a class="site-button ghost" href="${escapeHtml(href)}" target="_blank" rel="noreferrer">${resources.viewSource} ${icon('external-link')}</a>
+          <a class="site-button ghost" href="${escapeHtml(href)}" target="_blank" rel="noreferrer"${analyticsAttrs('resource_source_click', 'resource_detail', locale)}>${resources.viewSource} ${icon('external-link')}</a>
           <p class="resource-import-note">${resources.importNote}</p>
         </aside>
       </div>
