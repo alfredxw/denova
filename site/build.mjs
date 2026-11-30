@@ -2,21 +2,36 @@ import { copyFile, mkdir, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { loadCatalog } from './catalog.mjs'
-import { escapeHtml, homePage, locales, pageUrl, redirectPage, resourcePage, resourcesPage, screenshots, siteUrl } from './pages.mjs'
+import { homePage, screenshots } from './home.mjs'
+import { escapeHtml, locales, pageUrl, redirectPage, siteUrl } from './pages.mjs'
+import { resourcePage, resourcesPage } from './resource-pages.mjs'
 
 const directory = fileURLToPath(new URL('.', import.meta.url))
 const output = path.join(directory, 'dist', siteUrl.pathname.slice(1))
-const entries = await loadCatalog()
+async function loadGithubStars() {
+  try {
+    const response = await fetch('https://api.github.com/repos/alfredxw/denova', { signal: AbortSignal.timeout(5_000) })
+    if (!response.ok) throw new Error(`HTTP ${response.status}`)
+    const count = (await response.json()).stargazers_count
+    if (!Number.isSafeInteger(count) || count < 0) throw new Error('Invalid star count')
+    return count
+  } catch (error) {
+    console.warn(`Omitting GitHub star count: ${error.message}`)
+    return null
+  }
+}
+
+const [entries, githubStars] = await Promise.all([loadCatalog(), loadGithubStars()])
 const documents = new Map([['index.html', redirectPage('en-US', '')]])
 const sitemap = []
 for (const locale of locales) {
-  documents.set(`${locale}/index.html`, homePage(locale))
-  documents.set(`${locale}/resources/index.html`, resourcesPage(locale, entries))
+  documents.set(`${locale}/index.html`, homePage(locale, githubStars))
+  documents.set(`${locale}/resources/index.html`, resourcesPage(locale, entries, githubStars))
   documents.set(`${locale}/presets/index.html`, redirectPage(locale, 'resources/'))
   sitemap.push(pageUrl(locale), pageUrl(locale, 'resources/'))
   for (const entry of entries) {
     const route = `resources/${entry.id}/`
-    documents.set(`${locale}/${route}index.html`, resourcePage(locale, entry))
+    documents.set(`${locale}/${route}index.html`, resourcePage(locale, entry, githubStars))
     sitemap.push(pageUrl(locale, route))
   }
 }
@@ -35,7 +50,13 @@ for (const [file, html] of documents) {
 }
 const assets = {
   'favicon.svg': '../web/public/favicon.svg',
+  'github.svg': 'github.svg',
+  'icons.svg': 'icons.svg',
+  'lucide-license.txt': 'lucide-license.txt',
   'site.css': 'site.css',
+  'home.css': 'home.css',
+  'gallery.js': 'gallery.js',
+  'resources.css': 'resources.css',
   'resources.js': 'resources.js',
   ...Object.fromEntries(Object.keys(screenshots).map(name => [`${name}.png`, `../img/${name}.png`])),
 }

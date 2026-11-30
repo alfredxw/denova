@@ -1,0 +1,194 @@
+{
+  "language": "简体中文",
+  "common": {
+    "skipToContent": "跳到正文",
+    "primaryNavigation": "主导航",
+    "footerNavigation": "页脚导航"
+  },
+  "footer": {
+    "tagline": "用于小说写作与 AI 角色扮演的开源创作工具。",
+    "product": "产品",
+    "community": "社区",
+    "project": "项目",
+    "releases": "版本发布",
+    "issues": "问题与建议",
+    "licenseLink": "开源许可",
+    "license": "开放源代码，基于 Apache-2.0 许可。"
+  },
+  "home": {
+    "eyebrow": "开源 · AI 创作平台 · Beta",
+    "title": "小说写作与 AI 角色扮演",
+    "body": "在本地写小说、管理人物与世界设定，也可以用角色卡开始一场 AI 角色扮演游戏。支持 AI Agent、图像创作、自动化和版本管理。",
+    "download": "下载 Denova",
+    "platforms": "macOS · Windows · Linux",
+    "productPreview": "Denova 创作工作台",
+    "productAlt": "Denova 长篇写作工作台，包含作品目录、Markdown 编辑器与创作 Agent",
+    "capabilitiesEyebrow": "主要功能",
+    "capabilitiesTitle": "写作、AI 协作与版本管理",
+    "capabilitiesBody": "写作和游戏使用同一套资料库、创作方案与 Skills。项目文件保存在自己的设备上，修改可以检查、撤销和恢复。",
+    "feature1Title": "小说写作",
+    "feature1Body": "新建或导入小说，编辑 Markdown，管理大纲、章节细纲和写作进度，并添加正文评论。",
+    "feature2Title": "创作 Agent",
+    "feature2Body": "可选 Native、Codex 或 Claude Code，结合选区、文件、图片和资料完成创作任务。",
+    "feature3Title": "创作方案与 Skills",
+    "feature3Body": "复用叙事风格、图像风格和规则，用 Skills 扩展 Agent 的创作流程。",
+    "feature4Title": "本地版本",
+    "feature4Body": "保存重要节点，查看文件差异，恢复历史内容，审阅或撤销 Agent 的修改。",
+    "worldEyebrow": "资料库",
+    "worldTitle": "管理人物与世界设定",
+    "worldBody": "按自定义分类整理角色、地点、规则和素材，用文档式索引、@ 引用和反向引用关联资料。写作与游戏都能使用这些设定。",
+    "worldPoint1": "每条资料支持多图、音频和封面",
+    "worldPoint2": "通过 @ 引用和反向引用关联设定",
+    "worldPoint3": "按组为写作和游戏 Agent 提供上下文",
+    "worldAlt": "Denova 资料库中的角色与世界观编辑界面",
+    "agentEyebrow": "AI 协作",
+    "agentTitle": "让 Agent 处理创作任务",
+    "agentBody": "支持内置 Native、Codex 和 Claude Code。Agent 可以续写、检查设定、修改文件，也能在工作台处理项目任务。",
+    "agentPoint1": "结合选区、项目文件、图片与资料库",
+    "agentPoint2": "多会话、任务暂停恢复；Native 可委派 SubAgent",
+    "agentPoint3": "查看修改差异，审阅或撤销变更",
+    "agentAlt": "Denova 修改审阅界面，逐文件查看创作 Agent 的稿件与设定变更",
+    "narrativeEyebrow": "互动游戏",
+    "narrativeTitle": "用角色和设定开始一场游戏",
+    "narrativeBody": "导入角色卡，带上资料库设定，输入行动来推进故事。支持剧情分支、故事线切换、行动建议、规则检定、角色与世界状态、剧情规划和语音朗读。",
+    "modePlayTitle": "游戏界面",
+    "modePlayBody": "查看剧情与角色状态，输入行动；用资料库背景和角色差分编排舞台演出，并随故事分支保存。",
+    "modePlayAlt": "Denova 互动文字冒险界面",
+    "modeMobileTitle": "手机访问",
+    "modeMobileBody": "开启局域网访问后，手机可扫码登录，也可以添加到主屏幕。运行 Denova 的电脑或服务器需要保持在线。",
+    "modeMobileAlt": "Denova 手机端互动叙事界面，展示剧情、行动输入与回应选择",
+    "modeDirectorTitle": "创作方案",
+    "modeDirectorBody": "选择叙事风格、图像风格、游戏规划模板和规则，在不同项目中复用。",
+    "modeDirectorAlt": "Denova 创作方案界面，配置叙事风格与游戏规则",
+    "communityEyebrow": "官方社区 · Discord",
+    "communityTitle": "交流用法，反馈问题",
+    "communityBody": "在 Discord 讨论写作和游戏工作流，分享创作方案、展示作品或提出建议。",
+    "communityAction": "打开官方 Discord",
+    "discordKicker": "Denova 官方服务器",
+    "discordTitle": "Denova Discord",
+    "discordBody": "向其他用户提问，交流 Agent 用法和创作经验。",
+    "discordTopicWorkflows": "工作流",
+    "discordTopicAgents": "Agents",
+    "discordTopicShowcase": "作品展示",
+    "joinDiscord": "加入 Discord 社区",
+    "closingEyebrow": "OPEN SOURCE · APACHE-2.0",
+    "closingTitle": "下载并开始使用",
+    "closingBody": "下载对应系统的版本，按启动引导配置语言模型，再创建或导入项目。需要生成图片时，再配置图像模型。",
+    "closingCommunity": "加入 Discord",
+    "galleryLabel": "游戏截图展示",
+    "galleryHint": "拖动图片或点击两侧切换",
+    "galleryPrevious": "上一张截图",
+    "galleryNext": "下一张截图",
+    "agentRuntimeNote": "Codex 和 Claude Code 需要在运行 Denova 的设备上安装。不同引擎支持的操作以界面为准。",
+    "toolsEyebrow": "其他工具",
+    "toolsTitle": "图像、自动化、资源与扩展",
+    "toolsBody": "这些能力在 Denova 应用中使用。写作和游戏可以复用素材与配置，工作台用于处理项目任务和开发扩展。",
+    "tools": {
+      "images": {
+        "title": "图像创作",
+        "body": "生成封面、章节插画、背景和角色素材。支持 OpenAI、Grok、Seedream、Gemini Image、ComfyUI 工作流及自定义端点。"
+      },
+      "automation": {
+        "title": "自动化",
+        "body": "按时间、章节批次或语义条件触发审阅、续写和自定义任务，也可手动运行。运行 Denova 的设备需保持在线。"
+      },
+      "resources": {
+        "title": "资源中心",
+        "body": "从 GitHub 或本地 ZIP 预览并按需导入创作方案、Skills、资料、插件和游戏。支持组合导出、来源追踪、更新审阅与备份恢复。"
+      },
+      "extensions": {
+        "title": "插件与自定义游戏",
+        "body": "插件可提供 Agent 工具、操作命令和独立面板；游戏可自定义界面、玩法和存档。在工作台创建、构建、预览和导出。"
+      }
+    },
+    "releaseNote": "支持中文与英文、浅色与深色主题、局域网访问和主屏幕安装。应用内可检查更新，也可上传安装包更新。具体功能以下载版本的发布说明为准。",
+    "releaseNotes": "查看发布说明"
+  },
+  "metadata": {
+    "siteName": "Denova - 开源 AI 小说写作与角色扮演工具",
+    "communityDescription": "在本地管理小说、角色与世界观，用 AI 构思、大纲、续写和改稿，或创建分支互动故事。Denova 支持 Windows、macOS 和 Linux，可自选模型、扩展 Skills，并审阅与恢复创作修改。"
+  },
+  "nav": {
+    "home": "首页",
+    "community": "Discord",
+    "github": "GitHub",
+    "githubStars": "GitHub，{count, number} 个 Star",
+    "download": "下载 Denova",
+    "resources": "资源中心"
+  },
+  "resources": {
+    "title": "资源中心",
+    "body": "查找创作方案、资料、Skills、插件和游戏，按需导入 Denova。",
+    "submit": "注册资源包",
+    "sourcesLabel": "资源来源",
+    "indexSource": "注册目录",
+    "githubSource": "GitHub 发现",
+    "indexHelp": "与 Denova 共用 denova-index 中登记的资源包。",
+    "categoriesLabel": "资源分类",
+    "categories": {
+      "all": "全部资源",
+      "presets": "创作方案",
+      "styles": "文风",
+      "skills": "Skills",
+      "content": "内容",
+      "plugins": "插件",
+      "games": "游戏"
+    },
+    "searchLabel": "搜索资源",
+    "searchPlaceholder": "搜索名称、简介或作者",
+    "searchAction": "搜索",
+    "found": "找到 {count} 个资源包",
+    "details": "查看详情",
+    "clear": "清除筛选",
+    "removeTag": "移除标签筛选",
+    "tagsLabel": "资源标签",
+    "resultsLabel": "资源搜索结果",
+    "emptyTitle": "没有匹配的资源包",
+    "emptyBody": "试试其他关键词或清除筛选。",
+    "viewSource": "打开资源来源",
+    "back": "返回资源中心",
+    "contents": "包含的资源",
+    "usage": "使用说明",
+    "compatibility": "使用要求",
+    "importTitle": "在 Denova 中导入",
+    "importGithub": "打开「资源中心 → 添加资源 → GitHub」，填写下方地址、Git 引用和子目录，再预览并选择内容。",
+    "importZip": "下载来源中的 ZIP，在 Denova「资源中心 → 添加资源」中选择本地文件，预览并导入。",
+    "sourceUrl": "来源地址",
+    "ref": "Git 引用",
+    "directory": "包所在子目录",
+    "defaultBranch": "默认分支",
+    "rootDirectory": "仓库根目录",
+    "copySource": "复制来源地址",
+    "copied": "地址已复制",
+    "copyFailed": "复制失败，请手动复制",
+    "importNote": "导入前在 Denova 中确认内容与所需权限。",
+    "kinds": {
+      "preset": {
+        "narrative": "叙事风格",
+        "image": "图像风格",
+        "actor_state": "角色状态",
+        "rules": "游戏规则",
+        "events": "事件包",
+        "game_planning": "剧情规划"
+      },
+      "style": {
+        "reference": "文风"
+      },
+      "skill": "Skill",
+      "lore": {
+        "collection": "资料集合"
+      },
+      "game": {
+        "openings": "游戏开场"
+      },
+      "project": {
+        "cover": "作品封面",
+        "creator": "项目模板"
+      },
+      "extension": {
+        "plugin": "插件",
+        "game": "游戏"
+      }
+    }
+  }
+}

@@ -1,0 +1,194 @@
+{
+  "language": "English",
+  "common": {
+    "skipToContent": "Skip to content",
+    "primaryNavigation": "Primary navigation",
+    "footerNavigation": "Footer navigation"
+  },
+  "footer": {
+    "tagline": "An open-source creative tool for fiction writing and AI role-playing.",
+    "product": "Product",
+    "community": "Community",
+    "project": "Project",
+    "releases": "Releases",
+    "issues": "Issues and ideas",
+    "licenseLink": "Open-source license",
+    "license": "Open source under the Apache-2.0 license."
+  },
+  "home": {
+    "eyebrow": "Open source · AI creation platform · Beta",
+    "title": "Fiction writing and AI role-playing",
+    "body": "Write fiction and organize characters and lore on your own device, or start an AI role-playing game with a character card. Includes creative Agents, image creation, automation, and version history.",
+    "download": "Download Denova",
+    "platforms": "macOS · Windows · Linux",
+    "productPreview": "Denova creative workspace",
+    "productAlt": "Denova long-form writing workspace with project outline, Markdown editor, and creative Agent",
+    "capabilitiesEyebrow": "Features",
+    "capabilitiesTitle": "Writing, AI assistance, and version history",
+    "capabilitiesBody": "Writing and games share lore, creative presets, and Skills. Project files live on your own device, with changes you can inspect, undo, and restore.",
+    "feature1Title": "Fiction writing",
+    "feature1Body": "Create or import a novel, edit Markdown, manage outlines and chapter plans, track writing progress, and add manuscript comments.",
+    "feature2Title": "Creative Agents",
+    "feature2Body": "Choose Native, Codex, or Claude Code to work with selections, project files, images, and lore.",
+    "feature3Title": "Presets and Skills",
+    "feature3Body": "Reuse narrative styles, image styles, and rules. Extend Agent workflows with Skills.",
+    "feature4Title": "Local versions",
+    "feature4Body": "Save milestones, inspect file diffs, restore earlier content, and review or undo Agent edits.",
+    "worldEyebrow": "Lore library",
+    "worldTitle": "Organize characters and worldbuilding",
+    "worldBody": "Organize characters, places, rules, and media with custom categories, document-style indexes, @ references, and backlinks. Use the same lore for writing and games.",
+    "worldPoint1": "Each record supports multiple images, audio, and a cover",
+    "worldPoint2": "Connect records with @ references and backlinks",
+    "worldPoint3": "Provide grouped context to Writing and Game Agents",
+    "worldAlt": "Character and worldbuilding records in the Denova library",
+    "agentEyebrow": "AI assistance",
+    "agentTitle": "Use Agents for creative tasks",
+    "agentBody": "Use the built-in Native runtime, Codex, or Claude Code. Agents can continue writing, check lore, edit files, and handle project tasks in the workbench.",
+    "agentPoint1": "Work with selections, project files, images, and lore",
+    "agentPoint2": "Multiple conversations and pause/resume; Native can delegate to Subagents",
+    "agentPoint3": "Inspect diffs, review changes, or undo edits",
+    "agentAlt": "Denova change review showing manuscript and lore edits from the creative Agent by file",
+    "narrativeEyebrow": "Interactive games",
+    "narrativeTitle": "Start a game with your characters and lore",
+    "narrativeBody": "Import a character card and bring in lore, then advance the story through your actions. Supports branches, storyline switching, action suggestions, rule checks, character and world state, story planning, and read-aloud audio.",
+    "modePlayTitle": "Game view",
+    "modePlayBody": "Read the story, track characters, and enter actions. Stage scenes with lore backgrounds and character sprites, saved with story branches.",
+    "modePlayAlt": "Denova interactive text adventure workspace",
+    "modeMobileTitle": "Phone access",
+    "modeMobileBody": "Enable LAN access to sign in from your phone with a QR code or add Denova to the home screen. Keep the host computer or server running.",
+    "modeMobileAlt": "Denova mobile interactive story with narrative text, action input, and response choices",
+    "modeDirectorTitle": "Creative presets",
+    "modeDirectorBody": "Choose narrative styles, image styles, game-planning templates, and rules to reuse across projects.",
+    "modeDirectorAlt": "Denova creative presets with narrative styles and game rules",
+    "communityEyebrow": "Official community · Discord",
+    "communityTitle": "Discuss workflows and get help",
+    "communityBody": "Talk about writing and games on Discord. Share presets, show your work, or suggest improvements.",
+    "communityAction": "Open the official Discord",
+    "discordKicker": "Official Denova server",
+    "discordTitle": "Denova Discord",
+    "discordBody": "Ask other users for help and compare Agent workflows and creative methods.",
+    "discordTopicWorkflows": "Workflows",
+    "discordTopicAgents": "Agents",
+    "discordTopicShowcase": "Showcase",
+    "joinDiscord": "Join the Discord",
+    "closingEyebrow": "OPEN SOURCE · APACHE-2.0",
+    "closingTitle": "Download and get started",
+    "closingBody": "Download the build for your system, configure a language model with the setup guide, and create or import a project. Configure an image model when you need image generation.",
+    "closingCommunity": "Join the Discord",
+    "galleryLabel": "Game screenshots",
+    "galleryHint": "Drag or select a side image",
+    "galleryPrevious": "Previous screenshot",
+    "galleryNext": "Next screenshot",
+    "agentRuntimeNote": "Install Codex or Claude Code on the device running Denova. The interface shows which operations each engine supports.",
+    "toolsEyebrow": "More tools",
+    "toolsTitle": "Images, automation, resources, and extensions",
+    "toolsBody": "Use these tools in the Denova app. Writing and games share assets and settings; the workbench handles project tasks and extension development.",
+    "tools": {
+      "images": {
+        "title": "Image creation",
+        "body": "Generate covers, chapter illustrations, backgrounds, and character art. Supports OpenAI, Grok, Seedream, Gemini Image, ComfyUI workflows, and custom endpoints."
+      },
+      "automation": {
+        "title": "Automation",
+        "body": "Trigger reviews, writing, or custom tasks by schedule, chapter batch, or semantic condition, or run them manually. Keep the device hosting Denova running."
+      },
+      "resources": {
+        "title": "Resource center",
+        "body": "Preview and selectively import presets, Skills, lore, plugins, and games from GitHub or local ZIPs. Combine exports, track sources, review updates, and restore backups."
+      },
+      "extensions": {
+        "title": "Plugins and custom games",
+        "body": "Plugins provide Agent tools, commands, and panels. Games define their own interface, gameplay, and saves. Create, build, preview, and export from the workbench."
+      }
+    },
+    "releaseNote": "Chinese and English, light and dark themes, LAN access, and home-screen installation. Check for updates in the app or upload an update package. Check your downloaded version’s release notes for feature availability.",
+    "releaseNotes": "Read release notes"
+  },
+  "metadata": {
+    "siteName": "Denova - Open-Source AI Novel Writing & Role-Playing",
+    "communityDescription": "Open-source AI novel writing and role-playing software for Windows, macOS and Linux. Keep projects on your device, choose your model, organize lore and review changes."
+  },
+  "nav": {
+    "home": "Home",
+    "community": "Discord",
+    "github": "GitHub",
+    "githubStars": "GitHub, {count, number} stars",
+    "download": "Download Denova",
+    "resources": "Resources"
+  },
+  "resources": {
+    "title": "Resource center",
+    "body": "Find creative presets, lore, Skills, plugins, and games to import into Denova.",
+    "submit": "Register a package",
+    "sourcesLabel": "Resource sources",
+    "indexSource": "Registered packages",
+    "githubSource": "Discover on GitHub",
+    "indexHelp": "Browse the same denova-index catalog used by Denova.",
+    "categoriesLabel": "Resource categories",
+    "categories": {
+      "all": "All resources",
+      "presets": "Creative presets",
+      "styles": "Prose styles",
+      "skills": "Skills",
+      "content": "Content",
+      "plugins": "Plugins",
+      "games": "Games"
+    },
+    "searchLabel": "Search resources",
+    "searchPlaceholder": "Search names, descriptions, or authors",
+    "searchAction": "Search",
+    "found": "{count, plural, one {# resource package} other {# resource packages}}",
+    "details": "Details",
+    "clear": "Clear filters",
+    "removeTag": "Remove tag filter",
+    "tagsLabel": "Resource tags",
+    "resultsLabel": "Resource search results",
+    "emptyTitle": "No matching packages",
+    "emptyBody": "Try another search or clear the filters.",
+    "viewSource": "Open resource source",
+    "back": "Back to resources",
+    "contents": "Included resources",
+    "usage": "How to use",
+    "compatibility": "Requirements",
+    "importTitle": "Import into Denova",
+    "importGithub": "Open Resource center → Add resources → GitHub. Enter the URL, Git reference, and package directory below, then preview and choose what to import.",
+    "importZip": "Download the source ZIP, then choose the local file under Resource center → Add resources in Denova. Preview before importing.",
+    "sourceUrl": "Source URL",
+    "ref": "Git reference",
+    "directory": "Package directory",
+    "defaultBranch": "Default branch",
+    "rootDirectory": "Repository root",
+    "copySource": "Copy source URL",
+    "copied": "URL copied",
+    "copyFailed": "Copy failed; copy the URL manually",
+    "importNote": "Review the contents and required permissions in Denova before importing.",
+    "kinds": {
+      "preset": {
+        "narrative": "Narrative style",
+        "image": "Image style",
+        "actor_state": "Character state",
+        "rules": "Game rules",
+        "events": "Events",
+        "game_planning": "Story planning"
+      },
+      "style": {
+        "reference": "Prose style"
+      },
+      "skill": "Skill",
+      "lore": {
+        "collection": "Lore collection"
+      },
+      "game": {
+        "openings": "Game openings"
+      },
+      "project": {
+        "cover": "Project cover",
+        "creator": "Project template"
+      },
+      "extension": {
+        "plugin": "Plugin",
+        "game": "Game"
+      }
+    }
+  }
+}
