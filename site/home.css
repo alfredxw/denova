@@ -693,9 +693,6 @@
 .gallery-card { transform: translateX(var(--drag-offset, 0px)); }
 .gallery-navigation .site-button { padding: 0; }
 .hero-primary:hover, .hero-primary:focus-visible { background: var(--inverse-hover); transform: translateY(-1px); }
-@media (prefers-color-scheme: light) {
-  .hero-secondary img { filter: invert(1); }
-}
 @media (prefers-reduced-motion: no-preference) {
   .gallery-slide { transition: transform 310ms cubic-bezier(0.2, 0.7, 0.3, 1), opacity 240ms ease; }
 }

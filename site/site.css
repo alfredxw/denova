@@ -34,38 +34,6 @@
   --denova-font-mono: "SFMono-Regular", "Cascadia Code", Consolas, "Liberation Mono", monospace;
 }
 
-@media (prefers-color-scheme: light) {
-  :root {
-    color-scheme: light;
-    --brand-silver: #444990;
-    --brand-rose: #8c356b;
-    --canvas: #fff;
-    --nova-text: #171717;
-    --secondary-text: #27262b;
-    --body-muted: #55545b;
-    --hero-muted: #505058;
-    --nova-text-faint: #65646b;
-    --faint-text: #65646b;
-    --inverse-text: #fff;
-    --inverse-hover: #34343a;
-    --action-background: #2c2c31;
-    --nova-surface: #fafafa;
-    --nova-surface-2: #f3f3f5;
-    --nova-surface-3: #ededf0;
-    --nova-border: #dedee3;
-    --input-border: #c7c7ce;
-    --section-line: #e8e8eb;
-    --header-line: rgb(0 0 0 / 0.1);
-    --header-background: rgb(255 255 255 / 0.88);
-    --body-glow: rgb(127 104 255 / 0.055);
-    --closing-background: #fafafe;
-    --story-background: #fbfbfd;
-    --story-agent-background: #f8f8fa;
-    --community-highlight: #eef0ff;
-    --community-background: #faf8fd;
-  }
-}
-
 *, *::before, *::after { box-sizing: border-box; }
 [hidden] { display: none !important; }
 html { background: var(--canvas); scroll-behavior: smooth; }

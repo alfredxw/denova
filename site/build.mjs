@@ -1,13 +1,45 @@
-import { copyFile, mkdir, rm, writeFile } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { loadCatalog } from './catalog.mjs'
 import { homePage, screenshots } from './home.mjs'
-import { escapeHtml, locales, pageUrl, redirectPage, siteUrl } from './pages.mjs'
+import { escapeHtml, locales, pageUrl, redirectPage, setAssetFiles, siteUrl } from './pages.mjs'
 import { resourcePage, resourcesPage } from './resource-pages.mjs'
 
 const directory = fileURLToPath(new URL('.', import.meta.url))
 const output = path.join(directory, 'dist', siteUrl.pathname.slice(1))
+const assetSources = {
+  'favicon.svg': '../web/public/favicon.svg',
+  'github.svg': 'github.svg',
+  'icons.svg': 'icons.svg',
+  'lucide-license.txt': 'lucide-license.txt',
+  'site.css': 'site.css',
+  'home.css': 'home.css',
+  'gallery.js': 'gallery.js',
+  'resources.css': 'resources.css',
+  'resources.js': 'resources.js',
+  ...Object.fromEntries(Object.keys(screenshots).map(name => [`${name}.png`, `../img/${name}.png`])),
+}
+const hashedExtensions = new Set(['.css', '.js', '.svg', '.png'])
+
+async function loadAssets() {
+  const manifest = new Map()
+  const files = new Map()
+  await Promise.all(Object.entries(assetSources).map(async ([name, source]) => {
+    const content = await readFile(path.join(directory, source))
+    const ext = path.extname(name)
+    let emitted = name
+    if (hashedExtensions.has(ext)) {
+      const hash = createHash('sha256').update(content).digest('hex').slice(0, 10)
+      emitted = `${name.slice(0, -ext.length)}.${hash}${ext}`
+    }
+    manifest.set(name, emitted)
+    files.set(emitted, content)
+  }))
+  return { manifest, files }
+}
+
 async function loadGithubStars() {
   try {
     const response = await fetch('https://api.github.com/repos/alfredxw/denova', { signal: AbortSignal.timeout(5_000) })
@@ -21,7 +53,8 @@ async function loadGithubStars() {
   }
 }
 
-const [entries, githubStars] = await Promise.all([loadCatalog(), loadGithubStars()])
+const [{ manifest, files }, entries, githubStars] = await Promise.all([loadAssets(), loadCatalog(), loadGithubStars()])
+setAssetFiles(manifest)
 const documents = new Map([['index.html', redirectPage('en-US', '')]])
 const sitemap = []
 for (const locale of locales) {
@@ -48,17 +81,5 @@ for (const [file, html] of documents) {
   await mkdir(path.dirname(destination), { recursive: true })
   await writeFile(destination, html)
 }
-const assets = {
-  'favicon.svg': '../web/public/favicon.svg',
-  'github.svg': 'github.svg',
-  'icons.svg': 'icons.svg',
-  'lucide-license.txt': 'lucide-license.txt',
-  'site.css': 'site.css',
-  'home.css': 'home.css',
-  'gallery.js': 'gallery.js',
-  'resources.css': 'resources.css',
-  'resources.js': 'resources.js',
-  ...Object.fromEntries(Object.keys(screenshots).map(name => [`${name}.png`, `../img/${name}.png`])),
-}
-await Promise.all(Object.entries(assets).map(([file, source]) => copyFile(path.join(directory, source), path.join(output, 'assets', file))))
-console.log(`Built ${documents.size} documents and ${Object.keys(assets).length} assets in ${path.relative(process.cwd(), output)}`)
+await Promise.all(Array.from(files, ([file, content]) => writeFile(path.join(output, 'assets', file), content)))
+console.log(`Built ${documents.size} documents and ${files.size} assets in ${path.relative(process.cwd(), output)}`)

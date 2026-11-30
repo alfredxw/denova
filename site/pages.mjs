@@ -7,7 +7,15 @@ export const siteUrl = new URL('https://alfredxw.github.io/denova/')
 export const github = 'https://github.com/alfredxw/denova'
 export const releases = `${github}/releases/latest`
 export const discord = 'https://discord.gg/BM6dRmyvvZ'
-export const asset = file => `${siteUrl.pathname}assets/${file}`
+let assetFiles = new Map()
+export function setAssetFiles(files) {
+  assetFiles = new Map(files)
+}
+export const asset = file => {
+  const resolved = assetFiles.get(file)
+  if (assetFiles.size && !resolved) throw new Error(`Unknown asset: ${file}`)
+  return `${siteUrl.pathname}assets/${resolved ?? file}`
+}
 export const pagePath = (locale, route = '') => `${siteUrl.pathname}${locale}/${route}`
 export const pageUrl = (locale, route = '') => new URL(pagePath(locale, route), siteUrl).href
 const entities = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }
