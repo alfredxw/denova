@@ -148,27 +148,24 @@ func assembleCycleMessages(
 ) ([]*agentschema.Message, *agentschema.Message, error) {
 	messages := make([]*agentschema.Message, 0, len(transcript)+len(fragments)+1)
 	messages = append(messages, leadingContextMessages(fragments)...)
+	messages = append(messages, agentschema.CloneMessages(transcript)...)
 	var prefixes []string
-	var finalUserMessage string
-	hasFinalUserMessage := false
+	modelUserText := strings.TrimSpace(userText)
+	hostRenderedBody := false
 	for _, fragment := range fragments {
-		rendered := agenthistory.RenderContextFragment(fragment)
 		switch fragment.Placement {
-		case agentschema.ContextLeadingMessage:
 		case agentschema.ContextFinalUserPrefix:
-			prefixes = append(prefixes, rendered)
+			prefixes = append(prefixes, agenthistory.RenderContextFragment(fragment))
 		case agentschema.ContextFinalUserMessage:
-			finalUserMessage = rendered
-			hasFinalUserMessage = true
-		case agentschema.ContextAuditOnly:
+			modelUserText = agenthistory.RenderContextFragment(fragment)
+			hostRenderedBody = true
 		}
 	}
-	messages = append(messages, agentschema.CloneMessages(transcript)...)
-	modelUserText := strings.TrimSpace(userText)
-	if hasFinalUserMessage {
-		modelUserText = finalUserMessage
-	} else if len(prefixes) > 0 {
-		modelUserText = strings.Join(prefixes, "\n\n---\n\n") + "\n\n---\n\n# User request\n\n" + modelUserText
+	if len(prefixes) > 0 {
+		if !hostRenderedBody {
+			modelUserText = "# User request\n\n" + modelUserText
+		}
+		modelUserText = strings.Join(append(prefixes, modelUserText), "\n\n---\n\n")
 	}
 	user := agentschema.UserMessageWithAttachments(modelUserText, attachments)
 	messages = append(messages, user)

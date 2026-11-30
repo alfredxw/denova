@@ -43,6 +43,10 @@ func TestExternalStandingInstructionsUseSystemChannel(t *testing.T) {
 				selection.Grok = &config.GrokRuntimeSettings{Model: "fixture", ContextWindow: 500000}
 			}
 			cfg := config.Config{Workspace: workspace, ProjectID: "project", ProjectStoreDir: filepath.Join(root, "store"), DenovaDir: root, ActiveAgentRuntime: &selection}
+			const turnNote = "Use the requested character's voice."
+			cfg.ActiveCustomAgentID = "writer"
+			cfg.CustomAgents = []config.CustomAgentConfig{{ID: "writer", Name: "Writer", Contract: config.AgentContractWritingPrimary,
+				ContextBindings: []config.AgentContextBinding{{ID: "voice", Slot: config.AgentContextSlotTurn, Purpose: "Apply voice", Content: turnNote, HardLimitBytes: 1024}}}}
 			store, err := session.NewStore(filepath.Join(cfg.ProjectStoreDir, "sessions"))
 			if err != nil {
 				t.Fatal(err)
@@ -78,6 +82,11 @@ func TestExternalStandingInstructionsUseSystemChannel(t *testing.T) {
 			}
 			if !wantSystem && (inInstructions || !inText) {
 				t.Fatalf("%s must keep standing rules in the turn text: instructions=%v text=%v", engine, inInstructions, inText)
+			}
+			if strings.Contains(prepared.Input.Instructions, turnNote) || strings.Count(prepared.Input.Text, turnNote) != 1 ||
+				strings.Count(prepared.Input.Text, request.Message) != 1 || !strings.HasSuffix(prepared.Input.Text, request.Message) ||
+				prepared.Message.Content != request.Message {
+				t.Fatalf("%s misplaced the turn binding or changed the user's message", engine)
 			}
 		})
 	}

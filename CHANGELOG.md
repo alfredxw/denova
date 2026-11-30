@@ -12,6 +12,11 @@ Denova records major user-visible features, important compatibility or data chan
 
 ## [Unreleased]
 
+### Fixed / 修复
+
+- 修复 Native 写作和通用对话开启 Goal 后无法发送消息或检查上下文的问题。自定义 Agent 的逐轮说明也可用于写作、通用对话和游戏。
+- Native Writing and General Chat can send messages and inspect context with an active Goal. Custom Agents can use per-turn instructions in Writing, General Chat, and Game.
+
 ## [v0.8.0] - 2026-11-18
 
 ### Brief / 简要说明

@@ -551,7 +551,6 @@ func identityOfInteraction(policy agentinteraction.InteractionPolicy) agentschem
 
 func validateContextFragments(fragments []agentschema.ContextFragment) error {
 	finalUserMessages := 0
-	finalUserPrefixes := 0
 	for index, fragment := range fragments {
 		if strings.TrimSpace(fragment.Source) == "" || strings.TrimSpace(fragment.Purpose) == "" ||
 			strings.TrimSpace(fragment.Resource) == "" || fragment.HardLimit <= 0 {
@@ -561,9 +560,7 @@ func validateContextFragments(fragments []agentschema.ContextFragment) error {
 			return fmt.Errorf("agent Context fragment %d exceeds its %d-byte hard limit", index, fragment.HardLimit)
 		}
 		switch fragment.Placement {
-		case agentschema.ContextLeadingMessage, agentschema.ContextStateMessage, agentschema.ContextCompactionCheckpoint, agentschema.ContextAuditOnly:
-		case agentschema.ContextFinalUserPrefix:
-			finalUserPrefixes++
+		case agentschema.ContextLeadingMessage, agentschema.ContextStateMessage, agentschema.ContextFinalUserPrefix, agentschema.ContextCompactionCheckpoint, agentschema.ContextAuditOnly:
 		case agentschema.ContextFinalUserMessage:
 			finalUserMessages++
 		default:
@@ -619,9 +616,6 @@ func validateContextFragments(fragments []agentschema.ContextFragment) error {
 	}
 	if finalUserMessages > 1 {
 		return errors.New("agent Context permits at most one final user message")
-	}
-	if finalUserMessages > 0 && finalUserPrefixes > 0 {
-		return errors.New("agent Context final user message cannot be combined with final user prefixes")
 	}
 	return nil
 }

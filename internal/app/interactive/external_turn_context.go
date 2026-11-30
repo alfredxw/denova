@@ -10,12 +10,10 @@ import (
 	"denova/config"
 	"denova/internal/agents/attachment"
 	agentchat "denova/internal/agents/chat"
-	agentlifecycle "denova/internal/agents/lifecycle"
 	"denova/internal/agents/runtime/external"
 	"denova/internal/agents/session"
 	"denova/internal/interactive"
 
-	publiccontext "github.com/alfredxw/denova/agent/context"
 	agentschema "github.com/alfredxw/denova/agent/schema"
 	agenttool "github.com/alfredxw/denova/agent/tool"
 )
@@ -70,43 +68,13 @@ func (turn *ExternalTurn) prepareInput(ctx context.Context, mode external.Operat
 			return external.Input{}, err
 		}
 	}
-	fragments, err := publiccontext.ExportLifecycleFragments(prepared.ModelContext.Context)
+	instructions, turnPrefix, err := turn.config.Assembly.PrepareContext(ctx, prepared.ModelContext.Context, turn.config.Config.ActiveAgentRuntime)
 	if err != nil {
 		return external.Input{}, err
 	}
-	if source := turn.config.Assembly.Context; source != nil {
-		shared, err := source.Materialize(ctx, publiccontext.ContextRequest{})
-		if err != nil {
-			return external.Input{}, err
-		}
-		fragments = append(fragments, shared...)
-	}
-	// Author-owned AGENTS.md and CREATOR.md rules belong in the engine's system
-	// instructions, where they weigh the same as in a Native turn. Everything
-	// assembled per turn — state, lore, history — stays in the user text so the
-	// system prefix remains stable for provider cache matching.
-	var standing, turnContext strings.Builder
-	standingRules := turn.config.Config.ActiveAgentRuntime != nil && external.StandingInstructionsSupported(turn.config.Config.ActiveAgentRuntime.Kind)
-	for _, fragment := range fragments {
-		switch fragment.Placement {
-		case agentschema.ContextLeadingMessage, agentschema.ContextStateMessage:
-			if len(fragment.Content) > fragment.HardLimit {
-				return external.Input{}, fmt.Errorf("external Game context exceeds source limit: %s", fragment.Source)
-			}
-			target := &turnContext
-			if standingRules && agentlifecycle.StandingProjectInstructions(fragment) {
-				target = &standing
-			}
-			target.WriteString("\n\n")
-			target.WriteString(fragment.Content)
-		case agentschema.ContextAuditOnly:
-		default:
-			return external.Input{}, fmt.Errorf("unsupported external Game context placement %q", fragment.Placement)
-		}
-	}
 	input := external.Input{
 		Selection:    *turn.config.Config.ActiveAgentRuntime,
-		Instructions: turn.config.Assembly.Composition.Instruction() + standing.String(),
+		Instructions: instructions,
 		Plan:         turn.config.Plan,
 		Workspace:    c.workspace, StoreRoot: turn.config.Config.ProjectStoreDir, DataRoot: turn.config.Config.DataDir(),
 		AgentKind: config.AgentKindInteractiveStory, Locale: turn.config.Config.Language,
@@ -117,7 +85,7 @@ func (turn *ExternalTurn) prepareInput(ctx context.Context, mode external.Operat
 			break
 		}
 	}
-	input.Text = turnContext.String() + "\n\n" + input.Text
+	input.Text = turnPrefix + input.Text
 	for _, guidance := range turn.config.Guidance {
 		// An aligned provider resume omits History, including journaled guidance.
 		// Deliver the accepted instruction in the new turn as well.

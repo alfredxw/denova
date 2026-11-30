@@ -3,6 +3,7 @@ package agents
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"denova/config"
 	"denova/internal/agents/agentprofile"
@@ -10,24 +11,71 @@ import (
 	agentinteractive "denova/internal/agents/interactive"
 	"denova/internal/agents/lifecycle"
 	"denova/internal/agents/prompts"
+	"denova/internal/agents/runtime/external"
 	"denova/internal/agents/toolruntime"
 	producttools "denova/internal/agents/tools"
 	"denova/internal/book"
 
 	agentcontext "github.com/alfredxw/denova/agent/context"
+	agenthistory "github.com/alfredxw/denova/agent/context/history"
+	agentschema "github.com/alfredxw/denova/agent/schema"
 	agenttool "github.com/alfredxw/denova/agent/tool"
 	publictools "github.com/alfredxw/denova/agent/tool/builtin"
 )
 
-// ExternalAssembly contains reusable product capabilities only. The caller
-// owns foreground-entry admission, engine selection, context materialization,
-// and durable tool dispatch. No Native Definition or model is constructed.
+// ExternalAssembly prepares product context and tools for an external turn.
+// The caller owns foreground admission, engine selection, and durable dispatch.
 type ExternalAssembly struct {
 	Composition  prompts.SystemPromptComposition
 	Tools        []agenttool.ToolDefinition
 	Context      agentcontext.ContextSource
 	ToolSettings config.ResolvedAgentToolSettings
 	pluginTools  agenttool.Toolset
+}
+
+// PrepareContext routes standing project rules to engines that support them.
+// The returned prefix precedes the product-rendered user body. Turn bindings
+// follow workspace context so they cannot displace the stable prefix.
+func (assembly ExternalAssembly) PrepareContext(ctx context.Context, result agentcontext.Result, selection *config.RuntimeSelection) (instructions, turnPrefix string, err error) {
+	fragments, err := agentcontext.ExportLifecycleFragments(result)
+	if err != nil {
+		return "", "", err
+	}
+	if assembly.Context != nil {
+		shared, err := assembly.Context.Materialize(ctx, agentcontext.ContextRequest{})
+		if err != nil {
+			return "", "", err
+		}
+		fragments = append(fragments, shared...)
+	}
+	var standing, workspace, prefixes strings.Builder
+	standingRules := selection != nil && external.StandingInstructionsSupported(selection.Kind)
+	for _, fragment := range fragments {
+		if fragment.Placement == agentschema.ContextAuditOnly {
+			continue
+		}
+		content := fragment.Content
+		if len(content) > fragment.HardLimit {
+			return "", "", fmt.Errorf("external context exceeds source limit: %s", fragment.Source)
+		}
+		target := &workspace
+		switch fragment.Placement {
+		case agentschema.ContextLeadingMessage, agentschema.ContextStateMessage:
+			if standingRules && lifecycle.StandingProjectInstructions(fragment) {
+				target = &standing
+			}
+		case agentschema.ContextFinalUserPrefix:
+			target = &prefixes
+			content = agenthistory.RenderContextFragment(fragment)
+		case agentschema.ContextFinalUserMessage, agentschema.ContextCompactionCheckpoint:
+			return "", "", fmt.Errorf("unsupported external shared context placement %q", fragment.Placement)
+		default:
+			return "", "", fmt.Errorf("unknown external context placement %q", fragment.Placement)
+		}
+		target.WriteString("\n\n")
+		target.WriteString(content)
+	}
+	return assembly.Composition.Instruction() + standing.String(), workspace.String() + prefixes.String() + "\n\n", nil
 }
 
 // PrepareTools binds plugin process lifetimes to the execution context, rather

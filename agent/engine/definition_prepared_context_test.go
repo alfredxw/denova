@@ -21,6 +21,35 @@ type mutablePreparedContext struct {
 	calls       int
 }
 
+func TestFinalUserPrefixesComposeAroundOneRenderedBody(t *testing.T) {
+	first := agentschema.ContextFragment{Source: "profile", Purpose: "style", Resource: "style", HardLimit: 128,
+		Stability: agentschema.ContextTurn, Placement: agentschema.ContextFinalUserPrefix, Rendering: agentschema.ContextRenderVerbatim, Content: "First prefix"}
+	second := first
+	second.Content = "Second prefix"
+	body := first
+	body.Placement, body.Content = agentschema.ContextFinalUserMessage, "Rendered user request\n"
+	fragments := []agentschema.ContextFragment{first, body, second}
+	if err := validateContextFragments(fragments); err != nil {
+		t.Fatal(err)
+	}
+	const separator = "\n\n---\n\n"
+	for _, tc := range []struct {
+		fragments []agentschema.ContextFragment
+		want      string
+	}{
+		{fragments, first.Content + separator + second.Content + separator + body.Content},
+		{[]agentschema.ContextFragment{first}, first.Content + separator + "# User request\n\nRaw request"},
+	} {
+		_, user, err := assembleCycleMessages(nil, "Raw request", nil, tc.fragments, "")
+		if err != nil || user.Content != tc.want {
+			t.Fatalf("user = %+v, want %q, err = %v", user, tc.want, err)
+		}
+	}
+	if err := validateContextFragments(append(fragments, body)); err == nil {
+		t.Fatal("accepted two rendered user bodies")
+	}
+}
+
 func (*mutablePreparedContext) Identity() agentschema.CapabilityIdentity {
 	return agentschema.CapabilityIdentity{Kind: "test.prepared-context", Version: 1}
 }

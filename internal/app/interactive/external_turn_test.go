@@ -77,6 +77,30 @@ func gameHostCall(t *testing.T, ctx context.Context, host external.Host, id, nam
 	return result
 }
 
+func TestExternalGameRendersCustomTurnBindingBeforePlayerInput(t *testing.T) {
+	store, story, cfg := externalGameFixture(t)
+	cfg.ActiveAgentRuntime = &config.RuntimeSelection{Kind: config.RuntimeClaude, Claude: &config.ClaudeRuntimeSettings{Model: "fixture"}}
+	const note, action = "Describe what the lantern illuminates.", "Light the lantern."
+	cfg.ActiveCustomAgentID = "narrator"
+	cfg.CustomAgents = []config.CustomAgentConfig{{ID: "narrator", Name: "Narrator", Contract: config.AgentContractGameNarrator,
+		ContextBindings: []config.AgentContextBinding{{ID: "lighting", Slot: config.AgentContextSlotTurn, Purpose: "Set the scene", Content: note, HardLimitBytes: 1024}}}}
+	turn := externalGameForTest(t, store, story, cfg, agentchat.ChatRequest{CommandID: "lantern", Message: action}, gameAdapterFunc(func(ctx context.Context, input external.Input, host external.Host) (external.Result, error) {
+		if strings.Contains(input.Instructions, note) || strings.Count(input.Text, note) != 1 ||
+			strings.Count(input.Text, action) != 1 || strings.Index(input.Text, note) > strings.Index(input.Text, action) {
+			t.Fatalf("unexpected game turn input: %s", input.Text)
+		}
+		if err := host.Emit(agentrun.Event{Type: "chunk", Data: map[string]any{"content": "The lantern reveals a gate."}}); err != nil {
+			t.Fatal(err)
+		}
+		gameHostCall(t, ctx, host, "state", "submit_interactive_turn", gameStateArgs)
+		gameHostCall(t, ctx, host, "choices", "submit_interactive_turn", `{"choices":["Enter","Observe","Listen","Inspect","Wait"]}`)
+		return external.Result{}, ctx.Err()
+	}))
+	if result := turn.Wait(t.Context()); result.Status != agentrun.OutcomeCompleted {
+		t.Fatalf("game turn outcome = %+v", result)
+	}
+}
+
 func TestGameSwitchesNativeCodexClaudeNativeWithoutRewritingHistory(t *testing.T) {
 	store, story, cfg := externalGameFixture(t)
 	runtime := agentexecution.NewEphemeralRuntime()

@@ -36,11 +36,11 @@ const (
 	// changes, is removed, or must be restored after Compaction.
 	ContextStateMessage         ContextPlacement = "state_message"
 	ContextCompactionCheckpoint ContextPlacement = "compaction_checkpoint"
-	ContextFinalUserPrefix      ContextPlacement = "final_user_prefix"
-	// ContextFinalUserMessage replaces the model-visible user message for this
-	// cycle. The raw Input remains durable and is still passed to Canonical.
-	// This placement lets hosts preserve localized, audited context renderers
-	// without moving their presentation policy into the Agent module.
+	// ContextFinalUserPrefix prepends a fragment to this cycle's user message.
+	// Prefixes retain declaration order, including when a host supplies the body.
+	ContextFinalUserPrefix ContextPlacement = "final_user_prefix"
+	// ContextFinalUserMessage supplies the complete rendered body after any
+	// prefixes. Only one body is allowed. Canonical receives the raw Input.
 	ContextFinalUserMessage ContextPlacement = "final_user_message"
 	ContextAuditOnly        ContextPlacement = "audit_only"
 )
