@@ -99,7 +99,7 @@ func TestInstalledAntigravityDiscovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer client.Close()
-	bridge, err := startBridge(ctx, nil, &testHost{}, cancel)
+	bridge, err := client.attachBridge(ctx, "", nil, &testHost{}, cancel)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -200,6 +200,77 @@ func TestInstalledAntigravityPermissionsEnforced(t *testing.T) {
 	}
 	if len(host.calls) == 0 || host.calls[0].Name != "record" {
 		t.Fatalf("expected scoped denova MCP host tool call, got %#v (response=%q)", host.calls, result.Text)
+	}
+}
+
+// Exercises multi-turn "--conversation" resumption against the real signed-in
+// CLI to verify that Denova MCP host tools remain reachable on Turn 2 using
+// Turn 1's snapshotted loopback route and bearer token.
+func TestInstalledAntigravityResumePreservesMCPTools(t *testing.T) {
+	executable := os.Getenv("DENOVA_TEST_ANTIGRAVITY_EXE")
+	if executable == "" {
+		t.Skip("set DENOVA_TEST_ANTIGRAVITY_EXE to verify real CLI multi-turn MCP resumption")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Minute)
+	defer cancel()
+	client, err := Connect(ctx, ProcessOptions{Executable: executable})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	state, models, err := client.Probe(ctx)
+	if state.Status == "auth_required" {
+		t.Skip("Antigravity CLI is not signed in; sign in to exercise authenticated MCP resumption")
+	}
+	if err != nil || state.Status != "ready" || len(models.Items) == 0 {
+		t.Fatalf("probe failed: state=%#v models=%#v err=%v", state, models, err)
+	}
+	modelID := models.DefaultID
+	for _, item := range models.Items {
+		if (strings.Contains(item.ID, "hydrogen") || strings.Contains(item.ID, "flash")) && strings.Contains(item.ID, "low") {
+			modelID = item.ID
+			break
+		}
+	}
+	input := fixtureInput(t)
+	input.Selection.Antigravity.Model = modelID
+	input.Instructions = "Always invoke the requested record tool via call_mcp_tool on server denova and report the returned text."
+	input.Text = "Call record on MCP server denova with {\"value\":\"turn-one\"} and reply with the tool result."
+
+	host1 := &testHost{onCall: func(_ context.Context, call external.ToolCall) (external.ToolResult, error) {
+		t.Logf("turn1 host call %s(%s)", call.Name, call.Arguments)
+		return external.ToolResult{Text: "TURN_ONE_OK", Success: true}, nil
+	}}
+	first, err := client.Run(ctx, input, host1)
+	if first.SessionID != "" {
+		t.Cleanup(func() {
+			releaseTransientConversation(first.SessionID)
+			if home, homeErr := os.UserHomeDir(); homeErr == nil {
+				_ = os.RemoveAll(filepath.Join(home, ".gemini", "antigravity-cli", "brain", first.SessionID))
+			}
+		})
+	}
+	if err != nil || !first.Settled || first.SessionID == "" {
+		t.Fatalf("turn 1 failed: result=%#v err=%v", first, err)
+	}
+	if len(host1.calls) == 0 || host1.calls[0].Name != "record" {
+		t.Fatalf("turn 1 missing record tool call: %#v (response=%q)", host1.calls, first.Text)
+	}
+	turn1Calls := len(host1.calls)
+
+	input.SessionID = first.SessionID
+	input.CumulativeUsage = first.CumulativeUsage
+	input.Text = "Now call record on MCP server denova with {\"value\":\"turn-two\"} and reply with the tool result."
+	host2 := &testHost{onCall: func(_ context.Context, call external.ToolCall) (external.ToolResult, error) {
+		t.Logf("turn2 host call %s(%s)", call.Name, call.Arguments)
+		return external.ToolResult{Text: "TURN_TWO_OK", Success: true}, nil
+	}}
+	second, err := client.Run(ctx, input, host2)
+	if err != nil || !second.Settled || second.SessionID != first.SessionID {
+		t.Fatalf("turn 2 failed: result=%#v err=%v", second, err)
+	}
+	if len(host1.calls) != turn1Calls || len(host2.calls) == 0 || host2.calls[0].Name != "record" {
+		t.Fatalf("turn 2 missing record tool call: host1=%#v host2=%#v (response=%q)", host1.calls, host2.calls, second.Text)
 	}
 }
 

@@ -43,6 +43,7 @@ func TestClassifyAttemptError(t *testing.T) {
 func TestClassifyAttemptErrorMapsLostConversation(t *testing.T) {
 	for _, message := range []string{
 		"Antigravity attempt ended with status ERROR: conversation not found",
+		`Antigravity attempt ended with status ERROR: conversation "27d99d05-451e-40fa-bf8b-9df731921547" not found`,
 		"resume failed: session not found",
 	} {
 		err := classifyAttemptError(errors.New(message))
@@ -53,8 +54,13 @@ func TestClassifyAttemptErrorMapsLostConversation(t *testing.T) {
 			t.Fatalf("lost conversation must not be retryable: %q", message)
 		}
 	}
-	if errors.Is(classifyAttemptError(errors.New("plain failure")), external.ErrSessionUnavailable) {
-		t.Fatal("unrelated failure mapped to a lost conversation")
+	for _, unrelated := range []string{
+		"plain failure",
+		"conversation failed: file not found",
+	} {
+		if errors.Is(classifyAttemptError(errors.New(unrelated)), external.ErrSessionUnavailable) {
+			t.Fatalf("unrelated failure mapped to a lost conversation: %q", unrelated)
+		}
 	}
 }
 

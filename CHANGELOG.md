@@ -14,6 +14,8 @@ Denova records major user-visible features, important compatibility or data chan
 
 ### Fixed / 修复
 
+- 修复 Antigravity CLI（`agy`）外部运行时在第 2 轮起续接会话时丢失 Denova MCP 工具的问题，并在客户端重启或会话丢失后自动从规范日志重建会话。
+- Fixed Antigravity CLI (`agy`) losing Denova MCP host tools from the second turn onward when resuming conversations, and rebuild sessions automatically from the canonical journal after a client restart or missing CLI conversation.
 - 修复 Native 写作和通用对话开启 Goal 后无法发送消息或检查上下文的问题。自定义 Agent 的逐轮说明也可用于写作、通用对话和游戏。
 - Native Writing and General Chat can send messages and inspect context with an active Goal. Custom Agents can use per-turn instructions in Writing, General Chat, and Game.
 - 修复 Native 互动游戏在 Anthropic Messages、OpenAI Responses 和 Gemini 协议下重复重放正文与思考、两步提交可能触发空消息错误，以及修订正文与 PlanMode 清洗后仍沿用旧 `provider-continuation` 的问题；升级打开 `v0.8.0` 故事日志时会自动先备份并前向迁移 `turn_provider_continuation` 记录。

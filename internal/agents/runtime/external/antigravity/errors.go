@@ -2,10 +2,15 @@ package antigravity
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 
 	"denova/internal/agents/runtime/external"
 )
+
+// CLI 1.5.20+ reports unknown "--conversation" resumes as
+// `conversation "<id>" not found` instead of the unquoted phrase.
+var quotedConversationNotFound = regexp.MustCompile(`conversation "[^"\s]+" not found`)
 
 // classifyAttemptError marks a failed attempt as retryable when its cause is a
 // transient transport failure. Upstream policy rejections (content safety,
@@ -19,6 +24,9 @@ func classifyAttemptError(err error) error {
 		return nil
 	}
 	message := strings.ToLower(err.Error())
+	if quotedConversationNotFound.MatchString(message) {
+		return fmt.Errorf("%w: %w", external.ErrSessionUnavailable, err)
+	}
 	for _, marker := range []string{"conversation not found", "session not found", "unknown conversation", "conversation does not exist"} {
 		if strings.Contains(message, marker) {
 			return fmt.Errorf("%w: %w", external.ErrSessionUnavailable, err)

@@ -118,13 +118,19 @@ func (c *Client) Run(ctx context.Context, input external.Input, host external.Ho
 	if err != nil {
 		return result, err
 	}
-	bridge, err := startBridge(runCtx, input.Tools, host, cancel)
-	if err != nil {
-		return result, err
+	var bridge *toolBridge
+	if len(input.Tools) > 0 {
+		bridge, err = c.attachBridge(runCtx, input.SessionID, input.Tools, host, cancel)
+		if err != nil {
+			return result, err
+		}
 	}
 	var cleanupAgent func() error
 	defer func() {
 		cancel()
+		if input.SessionID != "" && errors.Is(runErr, external.ErrSessionUnavailable) {
+			c.releaseBridgeSession(input.SessionID)
+		}
 		runErr = errors.Join(runErr, bridge.close())
 		if cleanupAgent != nil {
 			runErr = errors.Join(runErr, cleanupAgent())
@@ -212,7 +218,7 @@ func (c *Client) Run(ctx context.Context, input external.Input, host external.Ho
 			break
 		}
 		if !initialized && output.initialized {
-			close(bridge.ready)
+			bridge.markReady()
 			// Resume was requested but the CLI opened another conversation. Nothing
 			// has executed yet at the initialization frame, so this is the one safe
 			// point to declare the provider session lost and let the runtime rebuild
@@ -241,6 +247,9 @@ func (c *Client) Run(ctx context.Context, input external.Input, host external.Ho
 	waitErr, forced := reap(exited, cancel)
 	result = output.complete(input.CumulativeUsage)
 	result.Settled = output.terminal && err == nil && scanner.Err() == nil
+	if !disposable && bridge != nil && result.SessionID != "" && result.Settled {
+		bridge.bindSession(result.SessionID)
+	}
 	if ctx.Err() != nil {
 		return result, ctx.Err()
 	}

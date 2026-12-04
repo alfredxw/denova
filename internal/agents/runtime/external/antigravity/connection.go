@@ -51,6 +51,7 @@ type Client struct {
 	state   external.ConnectionState
 	closed  bool
 	active  map[*exec.Cmd]context.CancelFunc
+	bridges *bridgeServer
 }
 
 func Connect(ctx context.Context, options ProcessOptions) (*Client, error) {
@@ -148,13 +149,62 @@ func (c *Client) Probe(ctx context.Context) (state external.ConnectionState, mod
 
 func (c *Client) Close() error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.closed = true
 	c.state = external.ConnectionState{Status: "unavailable", ReasonKey: "agentRuntime.connectionLost"}
 	for _, cancel := range c.active {
 		cancel()
 	}
+	bridges := c.bridges
+	c.bridges = nil
+	c.mu.Unlock()
+	if bridges != nil {
+		bridges.close()
+	}
 	return nil
+}
+
+func (c *Client) attachBridge(ctx context.Context, sessionID string, tools []external.Tool, host external.Host, runCancel context.CancelFunc) (*toolBridge, error) {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil, errors.New("Antigravity connection is closed")
+	}
+	server := c.bridges
+	if server == nil {
+		if sessionID != "" {
+			c.mu.Unlock()
+			return nil, fmt.Errorf("%w: Antigravity MCP bridge for conversation %s is no longer available", external.ErrSessionUnavailable, sessionID)
+		}
+		created, err := startBridgeServer(c.dropBridgeServer)
+		if err != nil {
+			c.mu.Unlock()
+			return nil, err
+		}
+		c.bridges = created
+		server = created
+	}
+	c.mu.Unlock()
+	return server.attach(ctx, sessionID, tools, host, runCancel)
+}
+
+func (c *Client) releaseBridgeSession(sessionID string) {
+	if sessionID == "" {
+		return
+	}
+	c.mu.Lock()
+	server := c.bridges
+	c.mu.Unlock()
+	if server != nil {
+		server.releaseSession(sessionID)
+	}
+}
+
+func (c *Client) dropBridgeServer(failed *bridgeServer) {
+	c.mu.Lock()
+	if c.bridges == failed {
+		c.bridges = nil
+	}
+	c.mu.Unlock()
 }
 
 // Models uses the CLI's read-only catalog command, which currently exposes text

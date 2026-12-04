@@ -89,21 +89,54 @@ func TestRunNativeNDJSONMCPAndResume(t *testing.T) {
 	if err != nil || state.Status != "ready" {
 		t.Fatalf("check: %#v %v", state, err)
 	}
-	input, host := fixtureInput(t), &testHost{}
-	first, err := client.Run(t.Context(), input, host)
+	input, host1 := fixtureInput(t), &testHost{}
+	first, err := client.Run(t.Context(), input, host1)
 	if err != nil || !first.Settled || first.Text != "Task completed." || first.SessionID != "conversation-1" {
 		t.Fatalf("first result: %#v %v", first, err)
 	}
-	if len(host.calls) != 1 || host.calls[0].Name != "record" || string(host.calls[0].Arguments) != `{"value":"fixture"}` || host.calls[0].ID == "" {
-		t.Fatalf("host calls: %#v", host.calls)
+	if len(host1.calls) != 1 || host1.calls[0].Name != "record" || string(host1.calls[0].Arguments) != `{"value":"fixture"}` || host1.calls[0].ID == "" {
+		t.Fatalf("host1 calls: %#v", host1.calls)
 	}
-	if len(host.events) != 2 || first.Usage.TotalTokens != 30 {
-		t.Fatalf("stream/usage: %#v %#v", host.events, first.Usage)
+	if len(host1.events) != 2 || first.Usage.TotalTokens != 30 {
+		t.Fatalf("stream/usage: %#v %#v", host1.events, first.Usage)
 	}
+	// A resumed turn must keep working when the CLI reconnects exclusively to
+	// Turn 1's snapshotted serverUrl and Authorization header, and route tool
+	// calls to the new turn's host rather than Turn 1's finished host.
+	host2 := &testHost{}
 	input.SessionID, input.CumulativeUsage = first.SessionID, first.CumulativeUsage
-	second, err := client.Run(t.Context(), input, host)
+	second, err := client.Run(t.Context(), input, host2)
 	if err != nil || !second.Settled || second.Usage.TotalTokens != 30 || second.CumulativeUsage.TotalTokens != 60 {
 		t.Fatalf("resumed result: %#v %v", second, err)
+	}
+	if len(host1.calls) != 1 || len(host2.calls) != 1 || host2.calls[0].Name != "record" {
+		t.Fatalf("resumed host calls: host1=%#v host2=%#v", host1.calls, host2.calls)
+	}
+	// An intervening tool-less turn must leave the session route intact so a
+	// subsequent turn with tools can still resume the same provider conversation.
+	noTools := input
+	noTools.Tools = nil
+	noTools.CumulativeUsage = second.CumulativeUsage
+	if third, err := client.Run(t.Context(), noTools, &testHost{}); err != nil || !third.Settled {
+		t.Fatalf("tool-less resumed result: %#v %v", third, err)
+	}
+	host4 := &testHost{}
+	input.CumulativeUsage = second.CumulativeUsage
+	if fourth, err := client.Run(t.Context(), input, host4); err != nil || !fourth.Settled || len(host4.calls) != 1 {
+		t.Fatalf("re-tooled resumed result: %#v calls=%#v err=%v", fourth, host4.calls, err)
+	}
+}
+
+// After a process restart or client reconnect, a fresh Client no longer owns
+// the loopback bridge endpoint snapshotted inside the CLI's saved conversation.
+// Returning ErrSessionUnavailable before launching the CLI lets external.Runtime
+// rebuild from canonical history instead of silently losing host tools.
+func TestRunResumeWithoutOwnedBridgeReturnsSessionUnavailable(t *testing.T) {
+	client := fixtureClient(t, "must-not-spawn")
+	input := fixtureInput(t)
+	input.SessionID = "conversation-from-prior-client"
+	if _, err := client.Run(t.Context(), input, &testHost{}); !errors.Is(err, external.ErrSessionUnavailable) {
+		t.Fatalf("resume without owned bridge: got %v want ErrSessionUnavailable", err)
 	}
 }
 
@@ -197,16 +230,55 @@ func TestRunRemovesDisposableConversation(t *testing.T) {
 	if _, err := os.Stat(leftover); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("disposable conversation survived: %v", err)
 	}
+	client.bridges.mu.Lock()
+	routes, sessions := len(client.bridges.routes), len(client.bridges.sessions)
+	client.bridges.mu.Unlock()
+	if routes != 0 || sessions != 0 {
+		t.Fatalf("disposable conversation retained bridge route: routes=%d sessions=%d", routes, sessions)
+	}
 }
 
 // A resume that opens another conversation was not continued. Nothing has run at
 // the initialization frame, so the attempt is rebuilt from canonical history
 // instead of silently appending to a fresh conversation.
 func TestRunRejectsResumeUnderAnotherConversation(t *testing.T) {
+	client := fixtureClient(t, "resume-mismatch")
 	input := fixtureInput(t)
-	input.SessionID = "conversation-1"
-	if _, err := fixtureClient(t, "resume-mismatch").Run(t.Context(), input, &testHost{}); !errors.Is(err, external.ErrSessionUnavailable) {
+	first, err := client.Run(t.Context(), input, &testHost{})
+	if err != nil || first.SessionID != "conversation-1" {
+		t.Fatalf("seed turn: %#v %v", first, err)
+	}
+	input.SessionID = first.SessionID
+	if _, err := client.Run(t.Context(), input, &testHost{}); !errors.Is(err, external.ErrSessionUnavailable) {
 		t.Fatalf("resume mismatch was accepted: %v", err)
+	}
+	client.bridges.mu.Lock()
+	routes, sessions := len(client.bridges.routes), len(client.bridges.sessions)
+	client.bridges.mu.Unlock()
+	if routes != 0 || sessions != 0 {
+		t.Fatalf("stale route survived resume mismatch: routes=%d sessions=%d", routes, sessions)
+	}
+}
+
+// CLI 1.5.20+ exits with a quoted `conversation "<id>" not found` error when a
+// saved conversation was deleted externally; map it to ErrSessionUnavailable
+// and drop the orphaned bridge route.
+func TestRunLostConversationReleasesBridgeRoute(t *testing.T) {
+	client := fixtureClient(t, "resume-missing")
+	input := fixtureInput(t)
+	first, err := client.Run(t.Context(), input, &testHost{})
+	if err != nil || first.SessionID != "conversation-1" {
+		t.Fatalf("seed turn: %#v %v", first, err)
+	}
+	input.SessionID = first.SessionID
+	if _, err := client.Run(t.Context(), input, &testHost{}); !errors.Is(err, external.ErrSessionUnavailable) {
+		t.Fatalf("missing conversation error = %v, want ErrSessionUnavailable", err)
+	}
+	client.bridges.mu.Lock()
+	routes, sessions := len(client.bridges.routes), len(client.bridges.sessions)
+	client.bridges.mu.Unlock()
+	if routes != 0 || sessions != 0 {
+		t.Fatalf("stale route survived missing conversation: routes=%d sessions=%d", routes, sessions)
 	}
 }
 
@@ -393,6 +465,9 @@ func TestAntigravityFixtureProcess(t *testing.T) {
 		}
 		os.Exit(0)
 	}
+	if mode == "must-not-spawn" {
+		panic("CLI must not be launched when the session bridge route is unavailable")
+	}
 	for key, expected := range map[string]string{"--input-format": "stream-json", "--output-format": "stream-json", "--print-timeout": "0", "--model": "gemini-fixture-high"} {
 		index := slices.Index(args, key)
 		if index < 0 || index+1 >= len(args) || args[index+1] != expected {
@@ -478,13 +553,15 @@ func TestAntigravityFixtureProcess(t *testing.T) {
 			panic("summary lost its historical image references")
 		}
 		fmt.Println(`{"event":"init","conversation_id":"conversation-1","init":{"tools":[],"permission_mode":"request-review"}}`)
+	} else if len(agent.Tools) == 0 && len(agent.MCPServers) == 0 && slices.Contains(args, "--conversation") && len(parsedSettings.Permissions.Allow) == 0 && slices.Contains(parsedSettings.Permissions.Deny, "mcp(*)") {
+		fmt.Println(`{"event":"init","conversation_id":"conversation-1","init":{"tools":[],"permission_mode":"request-review"}}`)
 	} else if len(agent.Tools) != 0 || len(agent.MCPServers) != 1 || !slices.Equal(parsedSettings.Permissions.Allow, []string{"mcp(denova/*)"}) {
 		panic("unexpected product tool configuration")
-	} else if mode == "resume-mismatch" {
-		if !slices.Contains(args, "--conversation") {
-			panic("resume mismatch fixture needs a resumed attempt")
-		}
+	} else if mode == "resume-mismatch" && slices.Contains(args, "--conversation") {
 		fmt.Println(`{"event":"init","conversation_id":"conversation-other","init":{"tools":["call_mcp_tool"],"permission_mode":"request-review"}}`)
+	} else if mode == "resume-missing" && slices.Contains(args, "--conversation") {
+		fmt.Println(`{"event":"result","result":{"conversation_id":"conversation-1","status":"ERROR","response":"","error":"conversation \"conversation-1\" not found"}}`)
+		os.Exit(1)
 	} else if mode == "unisolated" {
 		fmt.Println(`{"event":"init","conversation_id":"conversation-1","init":{"tools":["call_mcp_tool"],"permission_mode":"always-proceed"}}`)
 	} else if mode == "unsafe" {
@@ -496,13 +573,45 @@ func TestAntigravityFixtureProcess(t *testing.T) {
 	} else {
 		fmt.Println(`{"event":"init","conversation_id":"conversation-1","init":{"tools":["call_mcp_tool"],"permission_mode":"request-review"}}`)
 	}
-	if mode == "tool" || mode == "unsafe" || mode == "concurrent" || mode == "approval" || mode == "browser" {
+	if (mode == "tool" || mode == "unsafe" || mode == "concurrent" || mode == "approval" || mode == "browser") && len(agent.MCPServers) > 0 {
 		server := agent.MCPServers[0]
+		headers := server["headers"].(map[string]any)
+		endpoint, auth := server["serverUrl"].(string), headers["Authorization"].(string)
+		if mode == "tool" {
+			// Mirror real Antigravity CLI behavior: persist Turn 1's MCP endpoint
+			// and bearer token with the conversation and reconnect using that
+			// snapshot on "--conversation" resumes.
+			snapshotPath := filepath.Join(home, ".gemini", "antigravity-cli", "conversations", "conversation-1.mcp.json")
+			if slices.Contains(args, "--conversation") {
+				raw, err := os.ReadFile(snapshotPath)
+				if err != nil {
+					panic("missing Turn 1 MCP snapshot: " + err.Error())
+				}
+				var snapshot struct {
+					URL  string `json:"url"`
+					Auth string `json:"auth"`
+				}
+				if err := json.Unmarshal(raw, &snapshot); err != nil {
+					panic(err)
+				}
+				if endpoint != snapshot.URL || auth != snapshot.Auth {
+					panic(fmt.Sprintf("resumed agent.md drifted from Turn 1 snapshot: got (%s, %s) want (%s, %s)", endpoint, auth, snapshot.URL, snapshot.Auth))
+				}
+				endpoint, auth = snapshot.URL, snapshot.Auth
+			} else {
+				if err := os.MkdirAll(filepath.Dir(snapshotPath), 0o700); err != nil {
+					panic(err)
+				}
+				raw, _ := json.Marshal(map[string]string{"url": endpoint, "auth": auth})
+				if err := os.WriteFile(snapshotPath, raw, 0o600); err != nil {
+					panic(err)
+				}
+			}
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		client := mcp.NewClient(&mcp.Implementation{Name: "agy-fixture", Version: "1"}, nil)
-		headers := server["headers"].(map[string]any)
-		session, err := client.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: server["serverUrl"].(string), HTTPClient: &http.Client{Transport: bearerTransport{headers["Authorization"].(string)}}}, nil)
+		session, err := client.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: endpoint, HTTPClient: &http.Client{Transport: bearerTransport{auth}}}, nil)
 		if err != nil {
 			panic(err)
 		}
