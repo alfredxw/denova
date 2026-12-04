@@ -10,6 +10,9 @@ import type {
   ChapterSummary,
   ContextAnalysis,
   LoreItem,
+  ManuscriptInsertInput,
+  ManuscriptMutationResult,
+  ManuscriptRenumberPreview,
   SessionSummary,
   TextSelection,
   WorkspaceSearchResult,
@@ -102,6 +105,9 @@ export interface ModeRouterProps {
   onReferenceFile: (path: string) => void
   onCreateItem: (path: string, type: 'file' | 'dir') => Promise<void>
   onDeleteItem: (path: string) => Promise<void>
+  onInsertManuscriptItem?: (input: ManuscriptInsertInput) => Promise<ManuscriptMutationResult>
+  onDeleteManuscriptItem?: (path: string, renumber: boolean) => Promise<ManuscriptMutationResult | void>
+  onManuscriptRenumbered?: (result: ManuscriptRenumberPreview) => void | Promise<void>
   onRenameItem: (path: string, newName: string) => Promise<void>
   onCopyItem: (from: string, to: string) => Promise<void>
   onMoveItem: (from: string, to: string) => Promise<void>

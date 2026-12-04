@@ -14,6 +14,9 @@ import { ResourceWorkspace } from '@/components/layout/resource-workspace'
 import { closeMobilePanes } from '@/components/layout/mobile-pane-events'
 import { useIsMobile } from '@/hooks/useIsMobile'
 import { ChapterOutline } from '@/components/workbench/outline/ChapterOutline'
+import { ChapterRenumberDialog } from '@/components/workbench/outline/ChapterRenumberDialog'
+import { isManuscriptPathWithin, remapManuscriptPath } from '@/components/workbench/outline/manuscript-paths'
+import { toast } from '@/lib/toast'
 import type { WorkspaceChangeMetadata } from '@/features/changes/types'
 import type { DocumentReviewController } from '@/features/document-review/controller'
 import type { AgentChatDocumentReviewNavigation } from '@/features/agent-chat/types'
@@ -22,12 +25,18 @@ import { isPreviewableMarkdown } from '@/features/files/file-language'
 import { buildProjectFileTreeFromNodes } from '@/features/project-explorer/model'
 import {
   APIError,
+  deleteBookChapter,
   getProjectBookSummary,
   getProjectBookSnapshot,
+  insertBookChapter,
   readProjectFile,
   saveProjectFile,
   setProjectChapterConfirmed,
   type BookRecord,
+  type ManuscriptInsertInput,
+  type ManuscriptMutationResult,
+  type ManuscriptPathRename,
+  type ManuscriptRenumberPreview,
   type ProjectBookFileNode,
   type WorkspaceSearchResult,
   type WorkspaceSummary,
@@ -75,6 +84,8 @@ export function ProjectWritingSurface({
   const [tree, setTree] = useState<ProjectBookFileNode[]>([])
   const [summary, setSummary] = useState<WorkspaceSummary | null>(null)
   const [structureBook, setStructureBook] = useState<Pick<BookRecord, 'project_id' | 'name'> | null>(null)
+  const [renumberOpen, setRenumberOpen] = useState(false)
+  const [manuscriptRenames, setManuscriptRenames] = useState<{ renames: readonly ManuscriptPathRename[]; nonce: number } | null>(null)
   const [selectedPath, setSelectedPath] = useState(initialPath || '')
   const [document, setDocument] = useState<ProjectFileDocument | null>(null)
   const [sidebarView, setSidebarView] = useState<'outline' | 'search'>('outline')
@@ -264,6 +275,64 @@ export function ProjectWritingSurface({
   }, [loadSnapshot, onWorkspaceChanged, projectId, t])
 
   const flushBeforeStructureChange = useCallback(async () => editorFlushRef.current?.() ?? true, [])
+  const syncAfterManuscriptMutation = useCallback(async (mutation: Pick<ManuscriptMutationResult, 'deleted_path' | 'renames'>) => {
+    const { deleted_path: deletedPath, renames } = mutation
+    const current = selectedPathRef.current
+    const headingUpdatedSources = new Set(renames.filter((rename) => rename.heading_updated).map((rename) => rename.from))
+    let reloadPath = ''
+    if (current) {
+      if (deletedPath && isManuscriptPathWithin(deletedPath, current)) {
+        documentRequestRef.current += 1
+        selectedPathRef.current = ''
+        setSelectedPath('')
+        setDocument(null)
+      } else {
+        const mapped = remapManuscriptPath(current, renames)
+        const needsReload = headingUpdatedSources.has(current)
+        if (mapped !== current || needsReload) {
+          documentRequestRef.current += 1
+          selectedPathRef.current = mapped
+          setSelectedPath(mapped)
+          setDocument((doc) => (!needsReload && doc?.path === current ? { ...doc, path: mapped } : null))
+          if (needsReload) reloadPath = mapped
+        }
+      }
+    }
+    await loadSnapshot()
+    if (reloadPath) await loadDocument(reloadPath)
+    await onWorkspaceChanged?.(['chapters'], { impact: 'structure', origin: 'project-page' })
+  }, [loadDocument, loadSnapshot, onWorkspaceChanged])
+
+  const insertManuscriptItem = useCallback(async (input: ManuscriptInsertInput) => {
+    if (editorFlushRef.current && !(await editorFlushRef.current())) {
+      throw new Error(t('bookStructure.flushBeforeMutate'))
+    }
+    const result = await insertBookChapter(projectId, input)
+    await syncAfterManuscriptMutation(result)
+    return result
+  }, [projectId, syncAfterManuscriptMutation, t])
+
+  const deleteManuscriptItem = useCallback(async (path: string, renumber: boolean) => {
+    if (editorFlushRef.current && (renumber || isManuscriptPathWithin(path, selectedPathRef.current))) {
+      if (!(await editorFlushRef.current())) {
+        throw new Error(t('bookStructure.flushBeforeMutate'))
+      }
+    }
+    const result = await deleteBookChapter(projectId, path, renumber)
+    await syncAfterManuscriptMutation(result)
+    return result
+  }, [projectId, syncAfterManuscriptMutation, t])
+
+  const handleManuscriptRenumbered = useCallback(async (result: ManuscriptRenumberPreview) => {
+    if (result.renames.length > 0) {
+      setManuscriptRenames((prev) => ({ renames: result.renames, nonce: (prev?.nonce ?? 0) + 1 }))
+    }
+    await syncAfterManuscriptMutation({ renames: result.renames })
+    if (result.renames.length > 0) {
+      toast.success(t('bookStructure.renumberSuccess', { count: result.renames.length }))
+    }
+  }, [syncAfterManuscriptMutation, t])
+
   const refreshAfterStructureChange = useCallback(async () => {
     documentRequestRef.current += 1
     setDocument(null)
@@ -328,6 +397,10 @@ export function ProjectWritingSurface({
             onSelectFile={selectOutlineFile}
             onOpenLoreTab={onOpenLoreTab}
             onCreateItem={createItem}
+            onInsertManuscriptItem={insertManuscriptItem}
+            onDeleteManuscriptItem={deleteManuscriptItem}
+            onRenumberChapters={() => setRenumberOpen(true)}
+            manuscriptRenames={manuscriptRenames}
             onChangeStructure={() => setStructureBook({ project_id: projectId, name: summary?.title || t('bookStructure.manuscript') })}
             onSetChapterConfirmed={setChapterConfirmed}
           />
@@ -424,6 +497,14 @@ export function ProjectWritingSurface({
       </ResourceWorkspace>
       <BookStructureDialog book={structureBook} onClose={() => setStructureBook(null)}
         onBeforeApply={flushBeforeStructureChange} onApplied={refreshAfterStructureChange} />
+      <ChapterRenumberDialog
+        projectId={renumberOpen ? projectId : null}
+        bookName={summary?.title || t('bookStructure.manuscript')}
+        structure={summary?.structure}
+        onClose={() => setRenumberOpen(false)}
+        onBeforeApply={flushBeforeStructureChange}
+        onApplied={handleManuscriptRenumbered}
+      />
     </section>
   )
 }

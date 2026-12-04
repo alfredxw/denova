@@ -2,6 +2,8 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import loadable from '@loadable/component'
 import { BookCreationProvider } from './book-creation'
 import { BookStructureDialog } from '@/components/Home/BookStructureDialog'
+import { ChapterRenumberDialog } from '@/components/workbench/outline/ChapterRenumberDialog'
+import type { ManuscriptPathRename, ManuscriptRenumberPreview } from '@/lib/api'
 import { PluginWorkspaceProvider } from '@/features/platform/PluginWorkspace'
 import { useTranslation } from 'react-i18next'
 import { toast } from '@/lib/toast'
@@ -146,6 +148,9 @@ export function ModeRouter(props: ModeRouterProps) {
     onReferenceFile,
     onCreateItem,
     onDeleteItem,
+    onInsertManuscriptItem,
+    onDeleteManuscriptItem,
+    onManuscriptRenumbered,
     onRenameItem,
     onCopyItem,
     onMoveItem,
@@ -202,9 +207,20 @@ export function ModeRouter(props: ModeRouterProps) {
   } = props
   // Keep conversion previews alive when responsive layout remounts the sidebar.
   const [structureBook, setStructureBook] = useState<Pick<BookRecord, 'project_id' | 'name'> | null>(null)
+  const [renumberBook, setRenumberBook] = useState<Pick<BookRecord, 'project_id' | 'name'> | null>(null)
+  const [manuscriptRenames, setManuscriptRenames] = useState<{ renames: readonly ManuscriptPathRename[]; nonce: number } | null>(null)
   const openBookStructure = useCallback(() => {
     setStructureBook({ project_id: projectId, name: currentBookName })
   }, [currentBookName, projectId])
+  const openChapterRenumber = useCallback(() => {
+    setRenumberBook({ project_id: projectId, name: currentBookName })
+  }, [currentBookName, projectId])
+  const handleRenumberApplied = useCallback(async (result: ManuscriptRenumberPreview) => {
+    if (result.renames.length > 0) {
+      setManuscriptRenames((prev) => ({ renames: result.renames, nonce: (prev?.nonce ?? 0) + 1 }))
+    }
+    await onManuscriptRenumbered?.(result)
+  }, [onManuscriptRenumbered])
   const { categories: loreCategories } = useLoreCategories(projectId)
   const resourceTarget = useMemo(
     () => projectId.trim() ? projectResourceTarget(projectId) : GLOBAL_RESOURCE_TARGET,
@@ -777,6 +793,10 @@ export function ModeRouter(props: ModeRouterProps) {
       onRevealFile={revealFileInProject}
       onRenameItem={onRenameItem}
       onDeleteItem={onDeleteItem}
+      onInsertManuscriptItem={onInsertManuscriptItem}
+      onDeleteManuscriptItem={onDeleteManuscriptItem}
+      onRenumberChapters={onManuscriptRenumbered ? openChapterRenumber : undefined}
+      manuscriptRenames={manuscriptRenames}
       onRequestBookSettingCreate={requestBookSettingCreate}
       onSetChapterConfirmed={onSetChapterConfirmed}
       onSelectSearchResult={selectWorkspaceSearchResult}
@@ -976,6 +996,14 @@ export function ModeRouter(props: ModeRouterProps) {
         {writingAgent.portal}
         <BookStructureDialog book={structureBook} onClose={() => setStructureBook(null)}
           onBeforeApply={flushBeforeWorkspaceSwitch} onApplied={refreshAfterBookStructureChange} />
+        <ChapterRenumberDialog
+          projectId={renumberBook?.project_id ?? null}
+          bookName={renumberBook?.name}
+          structure={summary?.structure}
+          onClose={() => setRenumberBook(null)}
+          onBeforeApply={flushBeforeWorkspaceSwitch}
+          onApplied={handleRenumberApplied}
+        />
         <WorkbenchCommandPalette
           open={commandOpen}
           onOpenChange={setCommandOpen}

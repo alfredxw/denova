@@ -8,8 +8,8 @@ import {
   saveProjectFile,
   APIError,
 } from '@/lib/api'
-import type { BookRecord, BookSortMode } from '@/lib/api'
-import type { WorkspaceSummary } from '@/lib/api'
+import type { BookRecord, BookSortMode, ManuscriptMutationResult, WorkspaceSummary } from '@/lib/api'
+import { isManuscriptPathWithin, remapManuscriptPath } from '@/components/workbench/outline/manuscript-paths'
 import type { WorkspaceChangeEvent, WorkspaceChangeImpact, WorkspaceFileChange } from '@/features/changes/types'
 import { WorkspaceFileRevisionConflictError } from '@/lib/autosave/workspace-file-revision-conflict'
 import { workspaceFileKind } from '@/lib/workspace-file-kind'
@@ -722,6 +722,61 @@ export function useWorkspace(options: UseWorkspaceOptions = {}) {
     await fetchBookSnapshot()
   }, [applyWorkspaceFileOperation, fetchBookSnapshot, selectFile, selectedFile])
 
+  /** Applies simultaneous manuscript path remappings and optional deletion to cached documents and selection. */
+  const applyManuscriptMutation = useCallback(async (mutation: Pick<ManuscriptMutationResult, 'deleted_path' | 'renames'>) => {
+    const { deleted_path: deletedPath, renames } = mutation
+    const headingUpdatedSources = new Set(renames.filter((rename) => rename.heading_updated).map((rename) => rename.from))
+
+    const nextDocuments = new Map<string, ProjectFileDocument>()
+    for (const [path, doc] of fileDocumentsRef.current.entries()) {
+      if (deletedPath && isManuscriptPathWithin(deletedPath, path)) continue
+      if (headingUpdatedSources.has(path)) continue
+      const mapped = remapManuscriptPath(path, renames)
+      nextDocuments.set(mapped, mapped === path ? doc : { ...doc, path: mapped })
+    }
+    fileDocumentsRef.current = nextDocuments
+    setFileDocuments(nextDocuments)
+
+    const nextVersions = new Map<string, { revision: string; projectId: string; generation: number }>()
+    for (const [path, version] of fileVersionsRef.current.entries()) {
+      if (deletedPath && isManuscriptPathWithin(deletedPath, path)) continue
+      if (headingUpdatedSources.has(path)) continue
+      nextVersions.set(remapManuscriptPath(path, renames), version)
+    }
+    fileVersionsRef.current = nextVersions
+
+    const currentSelected = selectedFileRef.current
+    if (currentSelected) {
+      if (deletedPath && isManuscriptPathWithin(deletedPath, currentSelected)) {
+        selectedFileRef.current = null
+        setSelectedFile(null)
+        setFileDocument(null)
+      } else {
+        const mappedSelected = remapManuscriptPath(currentSelected, renames)
+        const needsReload = headingUpdatedSources.has(currentSelected)
+        if (mappedSelected !== currentSelected || needsReload) {
+          if (needsReload) {
+            selectedFileRef.current = null
+            setSelectedFile(mappedSelected)
+            await selectFile(mappedSelected)
+          } else {
+            const cached = nextDocuments.get(mappedSelected)
+            if (cached) {
+              selectedFileRef.current = mappedSelected
+              setSelectedFile(mappedSelected)
+              setFileDocumentState(cached)
+            } else {
+              selectedFileRef.current = null
+              setSelectedFile(mappedSelected)
+              await selectFile(mappedSelected)
+            }
+          }
+        }
+      }
+    }
+    await fetchBookSnapshot()
+  }, [fetchBookSnapshot, selectFile, setFileDocument])
+
   /** 刷新目录树和章节统计 */
   const refresh = useCallback(async () => {
     if (!workspace) {
@@ -758,6 +813,7 @@ export function useWorkspace(options: UseWorkspaceOptions = {}) {
     renameItem,
     copyItem,
     moveItem,
+    applyManuscriptMutation,
     refresh,
     refreshSummary: fetchSummary,
     refreshAfterAgentFileChange,

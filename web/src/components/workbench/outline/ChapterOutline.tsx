@@ -3,7 +3,7 @@ import { ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown, FileText } f
 import { useTranslation } from 'react-i18next'
 import { TooltipIconButton } from '@/components/common/tooltip-icon-button'
 import type { FileNode } from '@/hooks/useWorkspace'
-import type { ChapterStructure, ManuscriptNode, ChapterSummary, DocumentPreview } from '@/lib/api'
+import type { ChapterStructure, ChapterSummary, DocumentPreview, ManuscriptInsertInput, ManuscriptMutationResult, ManuscriptNode, ManuscriptPathRename } from '@/lib/api'
 import { BookSettingsShortcuts } from '@/components/workbench/BookSettingsShortcuts'
 import { flattenFileTree } from '@/components/workbench/workbench-utils'
 import {
@@ -18,6 +18,7 @@ import {
 } from './ManuscriptCreateDialog'
 import { OutlineFileActions, type OutlineFileMenuOperations } from './OutlineFileActions'
 import { ManuscriptStructureMenu } from './ManuscriptStructureMenu'
+import { remapManuscriptPath } from './manuscript-paths'
 
 export interface OutlineRevealRequest {
   path: string
@@ -44,8 +45,12 @@ interface ChapterOutlineProps {
   onRevealFile?: (path: string) => void | Promise<void>
   onRenameItem?: (path: string, newName: string) => Promise<void>
   onDeleteItem?: (path: string) => Promise<void>
+  onDeleteManuscriptItem?: (path: string, renumber: boolean) => Promise<ManuscriptMutationResult | void>
   onCopyItem?: (from: string, to: string) => Promise<void>
   onCreateItem?: (path: string, type: 'file' | 'dir') => Promise<void>
+  onInsertManuscriptItem?: (input: ManuscriptInsertInput) => Promise<ManuscriptMutationResult>
+  onRenumberChapters?: () => void
+  manuscriptRenames?: { renames: readonly ManuscriptPathRename[]; nonce: number } | null
   onChangeStructure?: () => void
   onRequestBookSettingCreate?: (item: { path: string; title: string }) => void
   onSetChapterConfirmed: (path: string, confirmed: boolean) => void | Promise<void>
@@ -80,8 +85,12 @@ export function ChapterOutline({
   onRevealFile,
   onRenameItem,
   onDeleteItem,
+  onDeleteManuscriptItem,
   onCopyItem,
   onCreateItem,
+  onInsertManuscriptItem,
+  onRenumberChapters,
+  manuscriptRenames,
   onChangeStructure,
   onRequestBookSettingCreate,
   onSetChapterConfirmed,
@@ -91,6 +100,15 @@ export function ChapterOutline({
   const [collapsedVolumes, setCollapsedVolumes] = useState<Set<string>>(() => new Set())
   const [chapterPlanHistoryExpanded, setChapterPlanHistoryExpanded] = useState(false)
   const [createRequest, setCreateRequest] = useState<ManuscriptCreateRequest | null>(null)
+  useEffect(() => {
+    if (!manuscriptRenames?.renames.length) return
+    setCollapsedVolumes((previous) => {
+      if (previous.size === 0) return previous
+      const next = new Set<string>()
+      for (const key of previous) next.add(remapManuscriptPath(key, manuscriptRenames.renames))
+      return next
+    })
+  }, [manuscriptRenames])
   const volumes = useMemo(() => groupChaptersByVolume(chapters, t, manuscript, structure), [chapters, t, manuscript, structure])
   const containers = useMemo(() => {
     const all: ChapterOutlineVolume[] = []
@@ -141,8 +159,10 @@ export function ChapterOutline({
     onRevealFile,
     onRenameItem,
     onDeleteItem,
+    onDeleteManuscriptItem,
     onCopyItem,
     onCreateItem,
+    onInsertManuscriptItem,
     onRequestBookSettingCreate,
     onSetChapterConfirmed,
   })
@@ -154,8 +174,10 @@ export function ChapterOutline({
     onRevealFile,
     onRenameItem,
     onDeleteItem,
+    onDeleteManuscriptItem,
     onCopyItem,
     onCreateItem,
+    onInsertManuscriptItem,
     onRequestBookSettingCreate,
     onSetChapterConfirmed,
   }
@@ -190,11 +212,28 @@ export function ChapterOutline({
   const handleDeleteItem = useCallback((path: string) => {
     return callbackRef.current.onDeleteItem?.(path) ?? Promise.resolve()
   }, [])
+  const handleDeleteManuscriptItem = useCallback(async (path: string, renumber: boolean) => {
+    const result = await callbackRef.current.onDeleteManuscriptItem?.(path, renumber)
+    if (result?.renames?.length) {
+      setCollapsedVolumes((previous) => {
+        if (previous.size === 0) return previous
+        const next = new Set<string>()
+        for (const key of previous) {
+          if (key === path || key.startsWith(`${path}/`)) continue
+          next.add(remapManuscriptPath(key, result.renames))
+        }
+        return next
+      })
+    }
+  }, [])
   const handleCopyItem = useCallback((from: string, to: string) => {
     return callbackRef.current.onCopyItem?.(from, to) ?? Promise.resolve()
   }, [])
   const handleCreateItem = useCallback((path: string, type: 'file' | 'dir') => {
     return callbackRef.current.onCreateItem?.(path, type) ?? Promise.resolve()
+  }, [])
+  const handleInsertManuscriptItem = useCallback((input: ManuscriptInsertInput) => {
+    return callbackRef.current.onInsertManuscriptItem!(input)
   }, [])
   const handleOpenLoreTab = useCallback(() => callbackRef.current.onOpenLoreTab?.(), [])
   const handleRequestBookSettingCreate = useCallback((item: { path: string; title: string }) => {
@@ -212,7 +251,15 @@ export function ChapterOutline({
     || latestChapter?.volume_path
     || 'chapters'
 
-  const handleCreatedChapter = useCallback((path: string, type: 'file' | 'dir') => {
+  const handleCreatedChapter = useCallback((path: string, type: 'file' | 'dir', result?: ManuscriptMutationResult) => {
+    if (result?.renames?.length) {
+      setCollapsedVolumes((previous) => {
+        if (previous.size === 0) return previous
+        const next = new Set<string>()
+        for (const key of previous) next.add(remapManuscriptPath(key, result.renames))
+        return next
+      })
+    }
     if (type === 'dir') { setCollapsedVolumes((previous) => new Set([...previous].filter((parent) => !path.startsWith(parent)))); return }
     panelSelectionRef.current = false
     lastAutoLocatedRef.current = null
@@ -221,6 +268,24 @@ export function ChapterOutline({
   const handleCreateChapterInVolume = useCallback((volumePath: string) => {
     setCreateRequest({ kind: structure === 'sections' && volumePath.split('/').length === 3 ? 'section' : 'chapter', parentPath: volumePath })
   }, [structure])
+  const titleByPathRef = useRef<Map<string, string>>(new Map())
+  titleByPathRef.current = useMemo(() => {
+    const map = new Map<string, string>()
+    for (const chapter of chapters) map.set(chapter.path, chapter.display_title)
+    for (const container of containers) map.set(container.key, container.label)
+    return map
+  }, [chapters, containers])
+  const openInsertRequest = useCallback((anchorPath: string, position: 'before' | 'after') => {
+    const isSection = structure === 'sections' && anchorPath.split('/').length === 4
+    setCreateRequest({
+      kind: isSection ? 'section' : 'chapter',
+      anchorPath,
+      anchorTitle: titleByPathRef.current.get(anchorPath) || '',
+      position,
+    })
+  }, [structure])
+  const handleInsertBefore = useCallback((anchorPath: string) => openInsertRequest(anchorPath, 'before'), [openInsertRequest])
+  const handleInsertAfter = useCallback((anchorPath: string) => openInsertRequest(anchorPath, 'after'), [openInsertRequest])
 
   const cancelScheduledLocate = useCallback(() => {
     if (locateFrameRef.current === null) return
@@ -286,7 +351,11 @@ export function ChapterOutline({
   const stableRevealFile = onRevealFile ? handleRevealFile : undefined
   const stableRenameItem = onRenameItem ? handleRenameItem : undefined
   const stableDeleteItem = onDeleteItem ? handleDeleteItem : undefined
+  const stableDeleteManuscriptItem = onDeleteManuscriptItem ? handleDeleteManuscriptItem : undefined
+  const stableInsertBefore = onInsertManuscriptItem ? handleInsertBefore : undefined
+  const stableInsertAfter = onInsertManuscriptItem ? handleInsertAfter : undefined
   const stableCopyItem = onCopyItem ? handleCopyItem : undefined
+  const canCreateOrInsert = Boolean(onCreateItem || onInsertManuscriptItem)
   const existingPaths = useMemo(() => flattenFileTree(tree), [tree])
   const existingPathsRef = useRef(existingPaths)
   existingPathsRef.current = existingPaths
@@ -413,8 +482,13 @@ export function ChapterOutline({
                     {allVolumesCollapsed ? <ChevronsUpDown className="h-3.5 w-3.5" /> : <ChevronsDownUp className="h-3.5 w-3.5" />}
                   </TooltipIconButton>
                 ) : null}
-                {onCreateItem ? <ManuscriptCreateMenu structure={structure} onSelect={setCreateRequest} /> : null}
-                {projectId && onChangeStructure ? <ManuscriptStructureMenu onChangeStructure={onChangeStructure} /> : null}
+                {canCreateOrInsert ? <ManuscriptCreateMenu structure={structure} onSelect={setCreateRequest} /> : null}
+                {projectId && (onRenumberChapters || onChangeStructure) ? (
+                  <ManuscriptStructureMenu
+                    onRenumberChapters={onRenumberChapters}
+                    onChangeStructure={onChangeStructure}
+                  />
+                ) : null}
               </div>
             </div>
             {volumes.length === 0 ? <PlanningEmptyState text={t('planning.noChapters')} /> : null}
@@ -444,10 +518,14 @@ export function ChapterOutline({
         onRevealFile={stableRevealFile}
         onRenameItem={stableRenameItem}
         onDeleteItem={stableDeleteItem}
-        onCreateChapterInVolume={onCreateItem ? handleCreateChapterInVolume : undefined}
+        onDeleteManuscriptItem={stableDeleteManuscriptItem}
+        onCreateChapterInVolume={canCreateOrInsert ? handleCreateChapterInVolume : undefined}
+        onInsertBefore={stableInsertBefore}
+        onInsertAfter={stableInsertAfter}
+        isSectionsStructure={structure === 'sections'}
         fileOperations={chapterFileOperations}
       />
-      {onCreateItem ? (
+      {canCreateOrInsert ? (
         <ManuscriptCreateDialog
           projectId={projectId}
           request={createRequest}
@@ -456,7 +534,8 @@ export function ChapterOutline({
           containers={containers}
           defaultParentPath={defaultVolumePath}
           onOpenChange={(open) => { if (!open) setCreateRequest(null) }}
-          onCreateItem={handleCreateItem}
+          onCreateItem={onCreateItem ? handleCreateItem : undefined}
+          onInsertItem={onInsertManuscriptItem ? handleInsertManuscriptItem : undefined}
           onCreated={handleCreatedChapter}
         />
       ) : null}

@@ -8,7 +8,7 @@ import { applyFontSettings, fontSettingsFromEffective } from '@/features/setting
 import { SoftwareUpdateMonitor } from '@/features/updates/SoftwareUpdateMonitor'
 import { AnalyticsNotice } from '@/features/analytics/AnalyticsPreferences'
 import { useAnalyticsActivity } from '@/features/analytics/use-analytics-activity'
-import { getProjectLoreItems, importCharacterCard, previewCharacterCard, setProjectChapterConfirmed, switchWorkspace, type CharacterCardImportResult, type CharacterCardPreview, type ImportDuplicatePreview, type ImportDuplicateReviewEntry, type LoreItem, type WorkspaceSearchResult } from '@/lib/api'
+import { deleteBookChapter, getProjectLoreItems, importCharacterCard, insertBookChapter, previewCharacterCard, setProjectChapterConfirmed, switchWorkspace, type CharacterCardImportResult, type CharacterCardPreview, type ImportDuplicatePreview, type ImportDuplicateReviewEntry, type LoreItem, type ManuscriptInsertInput, type ManuscriptMutationResult, type ManuscriptRenumberPreview, type WorkspaceSearchResult } from '@/lib/api'
 import { APIError, withErrorLogID } from '@/lib/api-client'
 import { useWorkspace } from '@/hooks/useWorkspace'
 import { useAgentChat } from '@/hooks/useAgentChat'
@@ -39,9 +39,11 @@ import { ModeRouter } from '@/components/workbench/ModeRouter'
 import {
   EMPTY_REFERENCE_PANE_STATE,
   currentReferenceTarget,
+  remapReferencePanePaths,
   rewriteReferencePanePaths,
   type WritingReferencePaneState,
 } from '@/components/workbench/reference-pane-state'
+import { isManuscriptPathWithin, remapManuscriptPath } from '@/components/workbench/outline/manuscript-paths'
 import { useWritingReferencePane } from '@/components/workbench/use-writing-reference-pane'
 import type { EditorFlushHandler } from '@/components/Editor/useEditorDraftPersistence'
 import {
@@ -159,7 +161,7 @@ function App() {
   }, [openTabs, referencePaneState])
   const {
     tree, loading, selectedFile, fileDocument, fileDocuments, workspace, projectId, workspaceLoaded, summary, books, booksLoaded, bookSortMode,
-    selectFile, ensureFileDocument, clearSelectedFile, saveFileDraft, createItem, deleteItem, renameItem, copyItem, moveItem,
+    selectFile, ensureFileDocument, clearSelectedFile, saveFileDraft, createItem, deleteItem, renameItem, copyItem, moveItem, applyManuscriptMutation,
     refresh, refreshSummary, refreshAfterAgentFileChange, refreshAll, refreshBooks,
   } = useWorkspace({ retainedFilePaths })
   useAnalyticsActivity(settingsOpen || !analyticsReady, Boolean(selectedFile))
@@ -498,6 +500,63 @@ function App() {
     notifyVersionChange()
     notifyProjectStructureChange()
   }, [createItem, notifyProjectStructureChange, notifyVersionChange])
+
+  const syncManuscriptMutationState = useCallback(async (mutation: Pick<ManuscriptMutationResult, 'deleted_path' | 'renames'>) => {
+    const { deleted_path: deletedPath, renames } = mutation
+    await applyManuscriptMutation(mutation)
+    setOpenTabs((prev) => dedupeTabs(prev.flatMap((tab): Tab[] => {
+      if (tab.kind !== 'file') return [tab]
+      if (deletedPath && isManuscriptPathWithin(deletedPath, tab.path)) return []
+      const mapped = remapManuscriptPath(tab.path, renames)
+      return [mapped === tab.path ? tab : { ...tab, path: mapped }]
+    })))
+    setActiveTabKey((current) => {
+      if (!current || !current.startsWith('file:')) return current
+      const path = current.slice('file:'.length)
+      if (deletedPath && isManuscriptPathWithin(deletedPath, path)) return null
+      const mapped = remapManuscriptPath(path, renames)
+      return mapped === path ? current : `file:${mapped}`
+    })
+    const currentChapterId = useWorkspaceStore.getState().selectedChapterId
+    if (currentChapterId) {
+      if (deletedPath && isManuscriptPathWithin(deletedPath, currentChapterId)) {
+        setSelectedChapterId(undefined)
+      } else {
+        const mapped = remapManuscriptPath(currentChapterId, renames)
+        if (mapped !== currentChapterId) setSelectedChapterId(mapped)
+      }
+    }
+    if (renames.length > 0) {
+      setReferencePaneState((current) => remapReferencePanePaths(current, renames))
+    }
+    notifyVersionChange()
+    notifyProjectStructureChange()
+  }, [applyManuscriptMutation, notifyProjectStructureChange, notifyVersionChange, setSelectedChapterId])
+
+  const handleInsertManuscriptItem = useCallback(async (input: ManuscriptInsertInput) => {
+    if (!projectId) throw new Error('A stable project identity is required for manuscript operations')
+    if (!(await flushEditorDraft())) throw new Error(t('bookStructure.flushBeforeMutate'))
+    const result = await insertBookChapter(projectId, input)
+    await syncManuscriptMutationState(result)
+    return result
+  }, [flushEditorDraft, projectId, syncManuscriptMutationState, t])
+
+  const handleDeleteManuscriptItem = useCallback(async (path: string, renumber: boolean) => {
+    if (!projectId) throw new Error('A stable project identity is required for manuscript operations')
+    if ((renumber || (selectedFile !== null && isManuscriptPathWithin(path, selectedFile))) && !(await flushEditorDraft())) {
+      throw new Error(t('bookStructure.flushBeforeMutate'))
+    }
+    const result = await deleteBookChapter(projectId, path, renumber)
+    await syncManuscriptMutationState(result)
+    return result
+  }, [flushEditorDraft, projectId, selectedFile, syncManuscriptMutationState, t])
+
+  const handleManuscriptRenumbered = useCallback(async (result: ManuscriptRenumberPreview) => {
+    await syncManuscriptMutationState({ renames: result.renames })
+    if (result.renames.length > 0) {
+      toast.success(t('bookStructure.renumberSuccess', { count: result.renames.length }))
+    }
+  }, [syncManuscriptMutationState, t])
 
   const handleDeleteItem = useCallback(async (path: string) => {
     if ((selectedFile === path || selectedFile?.startsWith(`${path}/`)) && !(await flushEditorDraft())) return
@@ -1058,6 +1117,9 @@ function App() {
         onReferenceFile={addReference}
         onCreateItem={handleCreateItem}
         onDeleteItem={handleDeleteItem}
+        onInsertManuscriptItem={handleInsertManuscriptItem}
+        onDeleteManuscriptItem={handleDeleteManuscriptItem}
+        onManuscriptRenumbered={handleManuscriptRenumbered}
         onRenameItem={handleRenameItem}
         onCopyItem={handleCopyItem}
         onMoveItem={handleMoveItem}

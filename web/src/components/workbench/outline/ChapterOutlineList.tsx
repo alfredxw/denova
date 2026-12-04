@@ -47,7 +47,11 @@ interface ChapterOutlineListProps {
   onRevealFile?: (path: string) => void | Promise<void>
   onRenameItem?: (path: string, newName: string) => Promise<void>
   onDeleteItem?: (path: string) => Promise<void>
+  onDeleteManuscriptItem?: (path: string, renumber: boolean) => Promise<void>
   onCreateChapterInVolume?: (volumePath: string) => void
+  onInsertBefore?: (anchorPath: string) => void
+  onInsertAfter?: (anchorPath: string) => void
+  isSectionsStructure?: boolean
   fileOperations: OutlineFileMenuOperations
 }
 
@@ -79,7 +83,11 @@ interface ChapterOutlineListContext {
   onRevealFile?: (path: string) => void | Promise<void>
   onRenameItem?: (path: string, newName: string) => Promise<void>
   onDeleteItem?: (path: string) => Promise<void>
+  onDeleteManuscriptItem?: (path: string, renumber: boolean) => Promise<void>
   onCreateChapterInVolume?: (volumePath: string) => void
+  onInsertBefore?: (anchorPath: string) => void
+  onInsertAfter?: (anchorPath: string) => void
+  isSectionsStructure?: boolean
   fileOperations: OutlineFileMenuOperations
 }
 
@@ -108,7 +116,11 @@ export const ChapterOutlineList = forwardRef<ChapterOutlineListHandle, ChapterOu
   onRevealFile,
   onRenameItem,
   onDeleteItem,
+  onDeleteManuscriptItem,
   onCreateChapterInVolume,
+  onInsertBefore,
+  onInsertAfter,
+  isSectionsStructure = false,
   fileOperations,
 }, forwardedRef) {
   const virtuosoRef = useRef<VirtuosoHandle>(null)
@@ -155,9 +167,13 @@ export const ChapterOutlineList = forwardRef<ChapterOutlineListHandle, ChapterOu
     onRevealFile,
     onRenameItem,
     onDeleteItem,
+    onDeleteManuscriptItem,
     onCreateChapterInVolume,
+    onInsertBefore,
+    onInsertAfter,
+    isSectionsStructure,
     fileOperations,
-  }), [chapterCountLabel, fileOperations, header, onCreateChapterInVolume, onDeleteItem, onOpenInReference, onReferenceFile, onRenameItem, onRevealFile, onSelectFile, onSetChapterConfirmed, onToggleVolume, selectedFile])
+  }), [chapterCountLabel, fileOperations, header, isSectionsStructure, onCreateChapterInVolume, onDeleteItem, onDeleteManuscriptItem, onInsertAfter, onInsertBefore, onOpenInReference, onReferenceFile, onRenameItem, onRevealFile, onSelectFile, onSetChapterConfirmed, onToggleVolume, selectedFile])
 
   const handleScrollerRef = useCallback((element: HTMLElement | Window | null) => {
     scrollerRef.current = element instanceof HTMLElement ? element : null
@@ -198,14 +214,21 @@ function renderChapterOutlineRow(_index: number, row: ChapterOutlineRow, context
   if (row.kind === 'volume') {
     const { volume, expanded } = row
     const countLabel = context.chapterCountLabel(volume.chapters.length)
+    const isChapterDir = Boolean(context.isSectionsStructure && volume.depth === 1)
     return (
       <div className="pb-1 pr-2 pt-1.5" style={{ paddingLeft: 8 + (volume.depth || 0) * 16 }}>
         <OutlineFileActions
           path={volume.key}
           onCreateChapter={context.onCreateChapterInVolume}
           createChapterLabel={volume.depth === 1 ? 'bookStructure.section' : 'planning.create.chapter'}
+          onInsertBefore={isChapterDir ? context.onInsertBefore : undefined}
+          insertBeforeLabel="bookStructure.insertChapterBefore"
+          onInsertAfter={isChapterDir ? context.onInsertAfter : undefined}
+          insertAfterLabel="bookStructure.insertChapterAfter"
           onRenameItem={context.onRenameItem}
           onDeleteItem={context.onDeleteItem}
+          onDeleteWithRenumber={context.onDeleteManuscriptItem}
+          deleteRenumberLabel={isChapterDir ? 'bookStructure.deleteRenumberChapters' : 'bookStructure.deleteRenumberVolume'}
           fileOperations={context.fileOperations}
         >
           <button
@@ -230,6 +253,7 @@ function renderChapterOutlineRow(_index: number, row: ChapterOutlineRow, context
   }
 
   const { chapter } = row
+  const isSection = Boolean(context.isSectionsStructure && (chapter.ancestors?.length ?? 0) >= 2)
   return (
     <div className="pb-1 pr-2" style={{ paddingLeft: 8 + row.depth * 16 }}>
       <ChapterOutlineItem
@@ -242,6 +266,10 @@ function renderChapterOutlineRow(_index: number, row: ChapterOutlineRow, context
         onRevealFile={context.onRevealFile}
         onRenameItem={context.onRenameItem}
         onDeleteItem={context.onDeleteItem}
+        onDeleteWithRenumber={context.onDeleteManuscriptItem}
+        onInsertBefore={context.onInsertBefore}
+        onInsertAfter={context.onInsertAfter}
+        isSection={isSection}
         fileOperations={context.fileOperations}
       />
     </div>

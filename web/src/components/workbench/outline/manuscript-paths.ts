@@ -1,4 +1,29 @@
-import type { ChapterSummary } from '@/lib/api'
+import type { ChapterSummary, ManuscriptPathRename } from '@/lib/api'
+
+/** Maps a workspace-relative path across simultaneous renames (exact match, then longest directory prefix). */
+export function remapManuscriptPath(path: string, renames: readonly ManuscriptPathRename[]): string {
+  if (!path || renames.length === 0) return path
+  let bestFrom = ''
+  let bestTo = ''
+  for (const rename of renames) {
+    if (rename.from === path) return rename.to
+    if (rename.directory && path.startsWith(`${rename.from}/`) && rename.from.length > bestFrom.length) {
+      bestFrom = rename.from
+      bestTo = rename.to
+    }
+  }
+  return bestFrom ? `${bestTo}${path.slice(bestFrom.length)}` : path
+}
+
+/** Reports whether targetPath equals or sits inside ancestorPath. */
+export function isManuscriptPathWithin(ancestorPath: string, targetPath: string): boolean {
+  return Boolean(ancestorPath) && (targetPath === ancestorPath || targetPath.startsWith(`${ancestorPath}/`))
+}
+
+/** Reports whether a path lies strictly under chapters/. */
+export function isManuscriptPath(path: string): boolean {
+  return path.startsWith('chapters/') && path.length > 'chapters/'.length
+}
 
 export const DEFAULT_CHAPTER_FILENAME_FORMAT = 'ch{order:05}-{chapter}-{title}.md'
 export const DEFAULT_VOLUME_DIR_FORMAT = 'v{order:05}-{volume}'

@@ -555,6 +555,44 @@ export interface StructurePreview {
   files_after: number
 }
 
+export type ManuscriptItemKind = 'chapter' | 'section'
+export type InsertPosition = 'before' | 'after' | 'append'
+export type ChapterNumberingMode = 'auto' | 'continuous' | 'per_volume'
+
+export interface ManuscriptPathRename {
+  from: string
+  to: string
+  from_title: string
+  to_title: string
+  directory?: boolean
+  heading_updated?: boolean
+}
+
+export interface ManuscriptInsertInput {
+  kind: ManuscriptItemKind
+  title: string
+  parent_path?: string
+  anchor_path?: string
+  position: InsertPosition
+}
+
+export interface ManuscriptMutationResult {
+  project_id?: string
+  created_path?: string
+  deleted_path?: string
+  renames: ManuscriptPathRename[]
+  backup_id?: string
+}
+
+export interface ManuscriptRenumberPreview {
+  project_id?: string
+  structure: ChapterStructure
+  mode: Exclude<ChapterNumberingMode, 'auto'>
+  revision: string
+  renames: ManuscriptPathRename[]
+  backup_id?: string
+}
+
 export interface ChapterSummary {
   ancestors?: ManuscriptNode[]
   path: string

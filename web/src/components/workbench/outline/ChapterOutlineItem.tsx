@@ -15,6 +15,10 @@ interface ChapterOutlineItemProps {
   onRevealFile?: (path: string) => void | Promise<void>
   onRenameItem?: (path: string, newName: string) => Promise<void>
   onDeleteItem?: (path: string) => Promise<void>
+  onDeleteWithRenumber?: (path: string, renumber: boolean) => Promise<void>
+  onInsertBefore?: (anchorPath: string) => void
+  onInsertAfter?: (anchorPath: string) => void
+  isSection?: boolean
   fileOperations?: OutlineFileMenuOperations
 }
 
@@ -29,6 +33,10 @@ export const ChapterOutlineItem = memo(function ChapterOutlineItem({
   onRevealFile,
   onRenameItem,
   onDeleteItem,
+  onDeleteWithRenumber,
+  onInsertBefore,
+  onInsertAfter,
+  isSection = false,
   fileOperations,
 }: ChapterOutlineItemProps) {
   const { t } = useTranslation()
@@ -63,6 +71,12 @@ export const ChapterOutlineItem = memo(function ChapterOutlineItem({
       onRevealFile={onRevealFile}
       onRenameItem={onRenameItem}
       onDeleteItem={onDeleteItem}
+      onDeleteWithRenumber={onDeleteWithRenumber}
+      deleteRenumberLabel={isSection ? 'bookStructure.deleteRenumberSections' : 'bookStructure.deleteRenumberChapters'}
+      insertBeforeLabel={isSection ? 'bookStructure.insertSectionBefore' : 'bookStructure.insertChapterBefore'}
+      onInsertBefore={onInsertBefore}
+      insertAfterLabel={isSection ? 'bookStructure.insertSectionAfter' : 'bookStructure.insertChapterAfter'}
+      onInsertAfter={onInsertAfter}
       fileOperations={fileOperations}
     >
       <div

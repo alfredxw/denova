@@ -5,7 +5,7 @@ import { LoadingState } from '@/components/common/LoadingState'
 import { SearchPanel } from '@/components/Sidebar/SearchPanel'
 import { WritingProjectExplorer } from '@/features/project-explorer/WritingProjectExplorer'
 import type { FileNode } from '@/hooks/useWorkspace'
-import type { ChapterStructure, ManuscriptNode, ChapterSummary, DocumentPreview, WorkspaceSearchResult } from '@/lib/api'
+import type { ChapterStructure, ChapterSummary, DocumentPreview, ManuscriptInsertInput, ManuscriptMutationResult, ManuscriptNode, ManuscriptPathRename, WorkspaceSearchResult } from '@/lib/api'
 import { ChapterOutline, type OutlineRevealRequest } from './outline/ChapterOutline'
 
 const StableSearchPanel = memo(SearchPanel)
@@ -38,6 +38,10 @@ interface WritingSidebarProps {
   onRevealFile: (path: string) => void | Promise<void>
   onRenameItem: (path: string, newName: string) => Promise<void>
   onDeleteItem: (path: string) => Promise<void>
+  onInsertManuscriptItem?: (input: ManuscriptInsertInput) => Promise<ManuscriptMutationResult>
+  onDeleteManuscriptItem?: (path: string, renumber: boolean) => Promise<ManuscriptMutationResult | void>
+  onRenumberChapters?: () => void
+  manuscriptRenames?: { renames: readonly ManuscriptPathRename[]; nonce: number } | null
   onRequestBookSettingCreate: (item: { path: string; title: string }) => void
   onSetChapterConfirmed: (path: string, confirmed: boolean) => void | Promise<void>
   onSelectSearchResult: (result: WorkspaceSearchResult, query: string) => void
@@ -77,6 +81,10 @@ export const WritingSidebar = memo(function WritingSidebar({
   onRevealFile,
   onRenameItem,
   onDeleteItem,
+  onInsertManuscriptItem,
+  onDeleteManuscriptItem,
+  onRenumberChapters,
+  manuscriptRenames,
   onRequestBookSettingCreate,
   onSetChapterConfirmed,
   onSelectSearchResult,
@@ -136,8 +144,12 @@ export const WritingSidebar = memo(function WritingSidebar({
             onRevealFile={onRevealFile}
             onRenameItem={onRenameItem}
             onDeleteItem={onDeleteItem}
+            onDeleteManuscriptItem={onDeleteManuscriptItem}
             onCopyItem={onCopyItem}
             onCreateItem={onCreateItem}
+            onInsertManuscriptItem={onInsertManuscriptItem}
+            onRenumberChapters={onRenumberChapters}
+            manuscriptRenames={manuscriptRenames}
             onChangeStructure={onChangeStructure}
             onRequestBookSettingCreate={onRequestBookSettingCreate}
             onSetChapterConfirmed={onSetChapterConfirmed}

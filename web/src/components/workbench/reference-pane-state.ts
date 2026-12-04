@@ -1,4 +1,5 @@
-import type { LoreItem, WorkspaceSummary } from '@/lib/api'
+import type { LoreItem, ManuscriptPathRename, WorkspaceSummary } from '@/lib/api'
+import { remapManuscriptPath } from './outline/manuscript-paths'
 
 export type WritingReferenceTarget =
   | { kind: 'file'; path: string }
@@ -77,6 +78,23 @@ export function navigateReferenceHistory(
 
 export function closeReferencePane(state: WritingReferencePaneState): WritingReferencePaneState {
   return state.open ? { ...state, open: false } : state
+}
+
+/** Rewrite file paths inside navigation history across simultaneous batch renames. */
+export function remapReferencePanePaths(
+  state: WritingReferencePaneState,
+  renames: readonly ManuscriptPathRename[],
+): WritingReferencePaneState {
+  if (renames.length === 0 || state.entries.length === 0) return state
+  let changed = false
+  const entries = state.entries.map((entry): WritingReferenceTarget => {
+    if (entry.kind !== 'file') return entry
+    const mapped = remapManuscriptPath(entry.path, renames)
+    if (mapped === entry.path) return entry
+    changed = true
+    return { kind: 'file', path: mapped }
+  })
+  return changed ? { ...state, entries } : state
 }
 
 /** Rewrite file paths inside navigation history after a rename or move. */
