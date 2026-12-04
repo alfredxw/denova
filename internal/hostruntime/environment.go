@@ -18,6 +18,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 )
 
 const maxSnapshotBytes = 4 * 1024 * 1024
@@ -128,6 +129,9 @@ func capture(ctx context.Context, shell, home string, base []string) (Environmen
 	end := []byte("\x00DENOVA_ENV_END_" + token + "\x00")
 	script := "printf '\\0DENOVA_ENV_BEGIN_" + token + "\\0'; /usr/bin/env -0; printf '\\0DENOVA_ENV_END_" + token + "\\0'"
 	command := exec.CommandContext(ctx, shell, loginInteractiveArgs(shell, script)...)
+	// Bound pipe draining even if the shell exits before its descendants.
+	command.WaitDelay = 250 * time.Millisecond
+	configureCaptureCommand(command)
 	command.Dir = home
 	command.Env = captureBaseEnvironment(base, home)
 	command.Stdin = strings.NewReader("")
@@ -135,6 +139,10 @@ func capture(ctx context.Context, shell, home string, base []string) (Environmen
 	command.Stdout = &limitedBuffer{buffer: &stdout, limit: maxSnapshotBytes}
 	command.Stderr = &limitedBuffer{buffer: &stderr, limit: maxSnapshotBytes}
 	if err := command.Run(); err != nil {
+		if errors.Is(err, exec.ErrWaitDelay) {
+			// The shell exited, so CommandContext may never have called Cancel.
+			_ = command.Cancel()
+		}
 		return EnvironmentSnapshot{}, fmt.Errorf("capture exported environment with %s: %w%s", shell, err, boundedStderr(stderr.String()))
 	}
 	payload, err := markerPayload(stdout.Bytes(), begin, end)
