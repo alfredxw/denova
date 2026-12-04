@@ -292,11 +292,15 @@ func reconnectReleasedStoryBranches(meta map[string]any, removed, resolved map[s
 }
 
 func (s *Store) backupReleasedStoryCompactionJournal(sourcePath string) (string, error) {
+	return s.backupStoryMigrationJournal(sourcePath, legacyStoryCompactionMigrationName)
+}
+
+func (s *Store) backupStoryMigrationJournal(sourcePath, migrationName string) (string, error) {
 	dataRoot := strings.TrimSpace(s.novaDir)
 	if dataRoot == "" {
 		dataRoot = filepath.Join(s.root, ".denova")
 	}
-	backupRoot := filepath.Join(dataRoot, "backups", legacyStoryCompactionMigrationName)
+	backupRoot := filepath.Join(dataRoot, "backups", migrationName)
 	if err := os.MkdirAll(backupRoot, 0o700); err != nil {
 		return "", err
 	}

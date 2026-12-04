@@ -18,7 +18,6 @@ const (
 	StoryEventTypeTurnAbandoned                    = "turn_abandoned"
 	StoryEventTypeModelContextBatch                = "model_context_batch"
 	StoryEventTypeModelContextProviderContinuation = "model_context_provider_continuation"
-	StoryEventTypeProviderContinuation             = "turn_provider_continuation"
 	StoryEventTypeTurn                             = "turn"
 	StoryEventTypeStateDelta                       = "state_delta"
 	StoryEventTypeBranch                           = "branch"
@@ -51,10 +50,7 @@ var persistedStoryEventModelContextChanges = map[string]bool{
 	StoryEventTypeModelContextBatch: true,
 	// The owning Turn or model-context batch already changes model context.
 	StoryEventTypeModelContextProviderContinuation: false,
-	// The parent Turn already advances the context revision in the same atomic
-	// transaction. This side event only carries its opaque provider state.
-	StoryEventTypeProviderContinuation:    false,
-	StoryEventTypeTurn:                    true,
+	StoryEventTypeTurn:                             true,
 	StoryEventTypeStateDelta:              true,
 	StoryEventTypeBranch:                  true,
 	StoryEventTypeHotChoices:              false,
@@ -142,15 +138,6 @@ func mapToStoryEventRecord(raw map[string]any) (StoryEventRecord, error) {
 			if err := validateStateDelta(*turn.StateDelta); err != nil {
 				return StoryEventRecord{}, fmt.Errorf("校验回合状态变化失败: %w", err)
 			}
-		}
-	}
-	if envelope.Type == StoryEventTypeProviderContinuation {
-		var event providerContinuationEvent
-		if err := mapToStruct(raw, &event); err != nil {
-			return StoryEventRecord{}, err
-		}
-		if _, err := normalizeProviderContinuationEvent(event); err != nil {
-			return StoryEventRecord{}, err
 		}
 	}
 	if envelope.Type == StoryEventTypeModelContextProviderContinuation {

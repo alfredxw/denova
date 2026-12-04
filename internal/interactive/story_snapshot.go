@@ -12,10 +12,6 @@ func snapshotFromLines(storyID, branchID string, meta StoryMeta, lines []StoryEv
 		return Snapshot{}, err
 	}
 	lines = projectedLines
-	providerContinuations, err := providerContinuationsByTurn(lines)
-	if err != nil {
-		return Snapshot{}, err
-	}
 	modelContextContinuations, err := modelContextProviderContinuationsByOwner(lines)
 	if err != nil {
 		return Snapshot{}, err
@@ -49,7 +45,6 @@ func snapshotFromLines(storyID, branchID string, meta StoryMeta, lines []StoryEv
 			if err != nil {
 				return Snapshot{}, err
 			}
-			turn.ProviderContinuation = cloneProviderContinuation(providerContinuations[turn.ID])
 			turn.ResolvedPlayerInputContexts, err = normalizeResolvedPlayerInputContexts(
 				turn.ResolvedPlayerInputContexts, turn.BranchID, turn.PlayerInputID, turn.ConsumedPlayerInputIDs,
 			)
@@ -89,7 +84,7 @@ func snapshotFromLines(storyID, branchID string, meta StoryMeta, lines []StoryEv
 			for _, op := range delta.ActorOps {
 				applyActorStateOp(state, op)
 			}
-		case StoryEventTypeTurnDraft, StoryEventTypePlayerInput, StoryEventTypeTurnInterrupted, StoryEventTypeTurnAbandoned, StoryEventTypeModelContextBatch, StoryEventTypeModelContextProviderContinuation, StoryEventTypeProviderContinuation, StoryEventTypeBranch, StoryEventTypeHotChoices, StoryEventTypeTurnVersionSelected, StoryEventTypeBranchPlanUpdated, StoryEventTypeBranchPlanRevised:
+		case StoryEventTypeTurnDraft, StoryEventTypePlayerInput, StoryEventTypeTurnInterrupted, StoryEventTypeTurnAbandoned, StoryEventTypeModelContextBatch, StoryEventTypeModelContextProviderContinuation, StoryEventTypeBranch, StoryEventTypeHotChoices, StoryEventTypeTurnVersionSelected, StoryEventTypeBranchPlanUpdated, StoryEventTypeBranchPlanRevised:
 			// These records are projected separately or are intentionally absent
 			// from model-visible turn/state history.
 		}

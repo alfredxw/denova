@@ -621,19 +621,13 @@ func TestProjectCanonicalOutputUsesSynchronousInteractiveTranscript(t *testing.T
 			AgentMeta: &agentschema.AgentMessageMeta{ModelResponseOrdinal: 2},
 		},
 		agentschema.ToolMessage(agentschema.TextToolResult("ok"), "call-2"),
-		// Synthetic completionFinalAssistant clone appended by definition_engine
-		// when submit_interactive_turn requests early completion.
-		{
-			Role:      agentschema.Assistant,
-			Content:   "门后传来脚步声。",
-			AgentMeta: &agentschema.AgentMessageMeta{ModelResponseOrdinal: 2},
-		},
 	}
 	message, transcript := ProjectCanonicalOutput(
 		ChatRequest{},
 		agentrun.Options{AgentKind: agentrun.AgentKindInteractiveStory, TaskID: "task", RootAgentName: "game"},
 		agentcanonical.OutputCommitRequest{
 			Message:         *agentschema.AssistantMessage("", nil),
+			CompletedByTool: true,
 			ContextMessages: turnMessages,
 			ActiveUserIndex: 0,
 		},
@@ -643,6 +637,26 @@ func TestProjectCanonicalOutputUsesSynchronousInteractiveTranscript(t *testing.T
 	}
 	if transcript == nil || transcript.Content != message.Content || transcript.Thinking != message.ReasoningContent {
 		t.Fatalf("canonical interactive transcript = %#v", transcript)
+	}
+	if _, exists := message.Extra[agentschema.ExtraKeyProviderContinuation]; exists {
+		t.Fatalf("tool-completed summary retained provider continuation: %#v", message.Extra)
+	}
+}
+
+func TestProjectCanonicalOutputClearsContinuationInPlanMode(t *testing.T) {
+	continuation := map[string]any{"version": 1, "payload": []any{"raw-plan"}}
+	raw := agentschema.AssistantMessage("<proposed_plan>\n# Chapter 1\n1. Draft scene\n</proposed_plan>", nil)
+	raw.Extra = map[string]any{agentschema.ExtraKeyProviderContinuation: continuation}
+	projected, transcript := ProjectCanonicalOutput(
+		ChatRequest{PlanMode: true},
+		agentrun.Options{AgentKind: agentrun.AgentKindIDE, TaskID: "task", RootAgentName: "writer"},
+		agentcanonical.OutputCommitRequest{Message: *raw},
+	)
+	if projected == nil || transcript == nil || projected.Content != "" {
+		t.Fatalf("unexpected plan mode projection: msg=%#v transcript=%#v", projected, transcript)
+	}
+	if _, exists := projected.Extra[agentschema.ExtraKeyProviderContinuation]; exists {
+		t.Fatalf("plan mode retained stale provider continuation: %#v", projected.Extra)
 	}
 }
 

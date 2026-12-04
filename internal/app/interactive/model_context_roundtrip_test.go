@@ -43,7 +43,11 @@ func TestInteractiveProviderContinuationSurvivesTurnCommitAndReload(t *testing.T
 	}
 	_, _, err = store.AppendTurnWithState(story.ID, interactive.AppendTurnWithStateRequest{
 		BranchID: "main", User: "开门", Narrative: "门开了。",
-		ProviderContinuation: map[string]any{providers.ExtraKeyContinuation: continuation},
+		FinalAssistant: &interactive.ModelContextMessage{
+			Role:                 "assistant",
+			Content:              "门开了。",
+			ProviderContinuation: map[string]any{providers.ExtraKeyContinuation: continuation},
+		},
 		ModelContextMessages: []interactive.ModelContextMessage{
 			{
 				Role: "assistant", ToolCalls: []interactive.ModelContextToolCall{{
@@ -435,14 +439,22 @@ func TestSettledContextWindowPreservesEarlierCyclesWithRepeatedToolIDs(t *testin
 	oldCall := agentschema.AssistantMessage("earlier unresolved tool prose", []agentschema.ToolCall{{ID: "reused", Type: "function", Function: agentschema.FunctionCall{Name: "read", Arguments: `{}`}}})
 	newCall := agentschema.AssistantMessage("current tool prose", []agentschema.ToolCall{{ID: "reused", Function: agentschema.FunctionCall{Name: "read", Arguments: `{}`}}})
 	messages := []*agentschema.Message{agentschema.UserMessage("earlier input"), oldCall, agentschema.ToolMessage(agentschema.TextToolResult("earlier result"), "reused"), agentschema.UserMessage("current input"), newCall, agentschema.ToolMessage(agentschema.TextToolResult("current result"), "reused"), agentschema.AssistantMessage("provider narrative", nil)}
-	projected, err := settledTurnContextWindow(messages, 3, "accepted narrative", nil)
+	turn := interactive.TurnEvent{
+		Narrative: "accepted narrative",
+		ModelContextMessages: []interactive.ModelContextMessage{
+			{Role: "assistant", Content: "current tool prose", ToolCalls: []interactive.ModelContextToolCall{{ID: "reused", Type: "function", Function: interactive.ModelContextFunctionCall{Name: "read", Arguments: `{}`}}}},
+			{Role: "tool", ToolCallID: "reused", Content: "current result"},
+			{Role: "assistant", Content: "accepted narrative"},
+		},
+	}
+	projected, err := settledTurnContextWindow(messages, 3, turn, outputSettledAssistant)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !reflect.DeepEqual(projected[:4], messages[:4]) {
 		t.Fatal("settling one cycle changed earlier evidence")
 	}
-	if projected[4].Content != "" || projected[4].ToolCalls[0].Type != "function" || projected[5].Content != "current result" || projected[6].Content != "accepted narrative" {
+	if projected[4].Content != "current tool prose" || projected[4].ToolCalls[0].Type != "function" || projected[5].Content != "current result" || projected[6].Content != "accepted narrative" {
 		t.Fatalf("incorrect settled window: %+v", projected)
 	}
 	if messages[4].Content != "current tool prose" {

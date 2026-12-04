@@ -28,7 +28,7 @@ type StoryModelTurn struct {
 	User                        string
 	Attachments                 []agentschema.Attachment
 	Narrative                   string
-	ProviderContinuation        map[string]any
+	NarrativeRevised            bool
 	ResolvedPlayerInputContexts []ResolvedPlayerInputContext
 	ModelContextMessages        []ModelContextMessage
 }
@@ -155,7 +155,7 @@ func (s *Store) ReadModelHistory(storyID string, query StoryModelHistoryQuery) (
 		result.Turns = append(result.Turns, StoryModelTurn{
 			ID: turn.ID, BranchID: turn.BranchID, PlayerInputID: turn.PlayerInputID, Ts: turn.Ts, User: turn.User, Narrative: turn.Narrative,
 			Attachments:                 append([]agentschema.Attachment(nil), turn.Attachments...),
-			ProviderContinuation:        cloneProviderContinuation(turn.ProviderContinuation),
+			NarrativeRevised:            strings.TrimSpace(turn.NarrativeRevision) != "",
 			ResolvedPlayerInputContexts: resolved,
 			ModelContextMessages:        sanitizeModelContextMessages(turn.ModelContextMessages),
 		})

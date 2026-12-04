@@ -57,13 +57,23 @@ func RewritePayloads(data []byte, transform func(json.RawMessage) (json.RawMessa
 				return nil, fmt.Errorf("conversation migration previous checksum mismatch")
 			}
 			changed := oldPrevious != newPrevious
-			for i, raw := range body.Records {
-				body.Records[i], decodeErr = transform(raw)
-				changed = changed || !bytes.Equal(body.Records[i], raw)
-				if decodeErr != nil {
-					return nil, decodeErr
+			filtered := make([]json.RawMessage, 0, len(body.Records))
+			for _, raw := range body.Records {
+				updated, transformErr := transform(raw)
+				if transformErr != nil {
+					return nil, transformErr
 				}
+				if len(updated) == 0 {
+					changed = true
+					continue
+				}
+				changed = changed || !bytes.Equal(updated, raw)
+				filtered = append(filtered, updated)
 			}
+			if len(filtered) == 0 {
+				return nil, fmt.Errorf("conversation migration removed every record from transaction %d", body.Cursor)
+			}
+			body.Records = filtered
 			if !changed {
 				next = original
 			} else {
@@ -77,6 +87,13 @@ func RewritePayloads(data []byte, transform func(json.RawMessage) (json.RawMessa
 			}
 		} else {
 			next, decodeErr = transform(original)
+			if decodeErr == nil && len(next) == 0 {
+				oldPrevious = recordSHA256(original)
+				if err == io.EOF {
+					break
+				}
+				continue
+			}
 		}
 		if decodeErr != nil {
 			return nil, decodeErr

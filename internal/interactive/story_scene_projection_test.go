@@ -268,7 +268,7 @@ func TestReadSceneAtTurnLongJournalKeepsOnlySelectedPublicTurns(t *testing.T) {
 	if scene.Turn.ID != target.ID || scene.Turn.Narrative != "Selected prose" || scene.PreviousTurn == nil || scene.PreviousTurn.ID != opening.ID {
 		t.Fatalf("wrong selected scene: %+v", scene)
 	}
-	if scene.Turn.Thinking != "" || len(scene.Turn.ModelContextMessages) != 0 || len(scene.Turn.DisplayEvents) != 0 || len(scene.Turn.ProviderContinuation) != 0 {
+	if scene.Turn.Thinking != "" || len(scene.Turn.ModelContextMessages) != 0 || len(scene.Turn.DisplayEvents) != 0 {
 		t.Fatal("scene projection retained private model context")
 	}
 	// Cancel after scanning has started, rather than supplying an already

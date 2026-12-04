@@ -557,10 +557,6 @@ func storyHistoryProjectionRecords(pathNewestFirst, candidates []locatedStoryRec
 		case StoryEventTypePlayerInput, StoryEventTypeTurnInterrupted, StoryEventTypeTurnAbandoned, StoryEventTypeModelContextBatch:
 			parentID := parentIDFromRaw(record.Raw)
 			include = parentID == "" || pathIDs[parentID]
-		case StoryEventTypeProviderContinuation:
-			var event providerContinuationEvent
-			_ = mapToStruct(record.Raw, &event)
-			include = pathIDs[event.TurnID]
 		case StoryEventTypeModelContextProviderContinuation:
 			var event modelContextProviderContinuationEvent
 			_ = mapToStruct(record.Raw, &event)
@@ -618,7 +614,7 @@ func storyRevisionTurnID(record StoryEventRecord) string {
 
 func isStoryHistorySideCandidate(eventType string) bool {
 	switch eventType {
-	case StoryEventTypeTurn, StoryEventTypePlayerInput, StoryEventTypeTurnInterrupted, StoryEventTypeTurnAbandoned, StoryEventTypeModelContextBatch, StoryEventTypeModelContextProviderContinuation, StoryEventTypeProviderContinuation, StoryEventTypeHotChoices,
+	case StoryEventTypeTurn, StoryEventTypePlayerInput, StoryEventTypeTurnInterrupted, StoryEventTypeTurnAbandoned, StoryEventTypeModelContextBatch, StoryEventTypeModelContextProviderContinuation, StoryEventTypeHotChoices,
 		StoryEventTypeTurnPresentationRevised, StoryEventTypeTurnBackgroundRevised, StoryEventTypeTurnNarrativeRevised, StoryEventTypeTurnDisplayAppended, StoryEventTypeTurnStateRevised:
 		return true
 	default:

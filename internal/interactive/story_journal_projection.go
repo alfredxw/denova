@@ -10,8 +10,9 @@ import (
 )
 
 const (
-	// Version 21 rebuilds turn-version selections with their shared parent state.
-	storyProjectionVersion      = 21
+	// Version 22 removes synthetic post-tool assistant messages from turn model
+	// counts and unifies provider continuations onto model-context side events.
+	storyProjectionVersion      = 22
 	storyRecentTransactionLimit = 200
 	storyRecentCommitLimit      = 200
 	storyTurnAnchorEvery        = 256
@@ -325,7 +326,7 @@ func (projection *storyJournalProjection) applyEvent(cursor conversationjournal.
 			return err
 		}
 		projection.rememberCommit(cursor, StoryEventTypeModelContextBatch, normalized.ID, normalized.BranchID, normalized.AgentCommandID, normalized.AgentOperationID, normalized.AgentCycle, "")
-	case StoryEventTypeProviderContinuation, StoryEventTypeModelContextProviderContinuation:
+	case StoryEventTypeModelContextProviderContinuation:
 		// Opaque state is joined to its owner only by bounded model-history reads.
 		// It never changes branch state or public projections by itself.
 	case StoryEventTypeBranchPlanUpdated:

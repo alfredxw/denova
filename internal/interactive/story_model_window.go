@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strings"
 
 	"denova/internal/agents/conversationjournal"
 	"denova/internal/agents/toolresult"
@@ -88,14 +89,6 @@ func (projection *storyJournalProjection) indexModelEvent(cursor conversationjou
 		}
 		owner.Narratives[record.Envelope.BranchID] = cursor
 		projection.ModelNodes[revision.TurnID] = owner
-	case StoryEventTypeProviderContinuation:
-		var continuation providerContinuationEvent
-		if err := mapToStruct(record.Raw, &continuation); err != nil {
-			return err
-		}
-		owner := projection.ModelNodes[continuation.TurnID]
-		owner.Continuations = append(owner.Continuations, cursor)
-		projection.ModelNodes[continuation.TurnID] = owner
 	case StoryEventTypeModelContextProviderContinuation:
 		var continuation modelContextProviderContinuationEvent
 		if err := mapToStruct(record.Raw, &continuation); err != nil {
@@ -113,7 +106,7 @@ func (projection *storyJournalProjection) indexModelEvent(cursor conversationjou
 
 func modelTurnFromEvent(turn TurnEvent) StoryModelTurn {
 	return StoryModelTurn{ID: turn.ID, BranchID: turn.BranchID, PlayerInputID: turn.PlayerInputID, Ts: turn.Ts, User: turn.User, Attachments: turn.Attachments, Narrative: turn.Narrative,
-		ProviderContinuation: turn.ProviderContinuation, ResolvedPlayerInputContexts: turn.ResolvedPlayerInputContexts, ModelContextMessages: turn.ModelContextMessages}
+		NarrativeRevised: strings.TrimSpace(turn.NarrativeRevision) != "", ResolvedPlayerInputContexts: turn.ResolvedPlayerInputContexts, ModelContextMessages: turn.ModelContextMessages}
 }
 
 type storyModelBlock struct {
@@ -294,13 +287,6 @@ func readIndexedModelTurn(ctx context.Context, handle *storyJournalHandle, id, b
 				continue
 			}
 			include := record.Envelope.ID == id || (record.Envelope.Type == StoryEventTypeTurnNarrativeRevised && storyRevisionTurnID(record) == id)
-			if record.Envelope.Type == StoryEventTypeProviderContinuation {
-				var event providerContinuationEvent
-				if err := mapToStruct(record.Raw, &event); err != nil {
-					return StoryModelTurn{}, err
-				}
-				include = event.TurnID == id
-			}
 			if record.Envelope.Type == StoryEventTypeModelContextProviderContinuation {
 				var event modelContextProviderContinuationEvent
 				if err := mapToStruct(record.Raw, &event); err != nil {
@@ -314,10 +300,6 @@ func readIndexedModelTurn(ctx context.Context, handle *storyJournalHandle, id, b
 		}
 	}
 	lines, err := projectStoryEventOverlays(lines)
-	if err != nil {
-		return StoryModelTurn{}, err
-	}
-	continuations, err := providerContinuationsByTurn(lines)
 	if err != nil {
 		return StoryModelTurn{}, err
 	}
@@ -337,7 +319,6 @@ func readIndexedModelTurn(ctx context.Context, handle *storyJournalHandle, id, b
 		if err != nil {
 			return StoryModelTurn{}, err
 		}
-		turn.ProviderContinuation = continuations[id]
 		turn.ResolvedPlayerInputContexts, err = normalizeResolvedPlayerInputContexts(turn.ResolvedPlayerInputContexts, turn.BranchID, turn.PlayerInputID, turn.ConsumedPlayerInputIDs)
 		if err != nil {
 			return StoryModelTurn{}, err

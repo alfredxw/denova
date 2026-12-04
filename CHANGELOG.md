@@ -16,6 +16,8 @@ Denova records major user-visible features, important compatibility or data chan
 
 - 修复 Native 写作和通用对话开启 Goal 后无法发送消息或检查上下文的问题。自定义 Agent 的逐轮说明也可用于写作、通用对话和游戏。
 - Native Writing and General Chat can send messages and inspect context with an active Goal. Custom Agents can use per-turn instructions in Writing, General Chat, and Game.
+- 修复 Native 互动游戏在 Anthropic Messages、OpenAI Responses 和 Gemini 协议下重复重放正文与思考、两步提交可能触发空消息错误，以及修订正文与 PlanMode 清洗后仍沿用旧 `provider-continuation` 的问题；升级打开 `v0.8.0` 故事日志时会自动先备份并前向迁移 `turn_provider_continuation` 记录。
+- Fixed duplicate prose/thinking replay, empty-block errors on two-step turns, and stale `provider-continuation` replay after narrative revisions or PlanMode stripping across Anthropic Messages, OpenAI Responses, and Gemini; legacy `v0.8.0` story journals with `turn_provider_continuation` are backed up and migrated forward automatically on open.
 
 ## [v0.8.0] - 2026-11-18
 

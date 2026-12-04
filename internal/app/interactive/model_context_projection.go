@@ -89,14 +89,6 @@ func buildModelContextProjection(history interactive.StoryModelHistory, compacti
 	return projection, nil
 }
 
-// settledTurnToolContextMessages keeps historical tool calls and results while
-// removing assistant prose from those protocol messages. In Game mode the
-// canonical final narrative is appended separately below, so replaying the
-// same prose inside submit_interactive_turn would duplicate every settled Turn.
-func settledTurnToolContextMessages(messages []interactive.ModelContextMessage) []*agents.Message {
-	return interactive.SettledTurnToolMessages(messages)
-}
-
 func projectInteractivePendingContext(
 	history interactive.StoryModelHistory,
 	snapshot interactive.Snapshot,
@@ -156,24 +148,48 @@ func interactivePlayerInputTurnBoundary(history interactive.StoryModelHistory, i
 	return boundary, nil
 }
 
-// settledTurnContextWindow uses the same product codec as journal replay,
-// restricted to the accepted cycle. Tool IDs may repeat in older turns, so
-// matching IDs across the whole window would corrupt their retained results.
-func settledTurnContextWindow(messages []*agentschema.Message, activeUserIndex int, narrative string, extra map[string]any) ([]*agentschema.Message, error) {
-	if activeUserIndex < 0 || activeUserIndex >= len(messages)-1 || messages[activeUserIndex].Role != agentschema.User {
+// settledTurnContextWindow normalizes the un-archived active cycle through
+// the exact Story codec while preserving earlier cycles and mid-turn compaction
+// archive boundaries.
+func settledTurnContextWindow(
+	messages []*agentschema.Message,
+	activeUserIndex int,
+	turn interactive.TurnEvent,
+	settlement outputSettlementMode,
+) ([]*agentschema.Message, error) {
+	if settlement == outputSettledAssistant {
+		if activeUserIndex < 0 || activeUserIndex >= len(messages)-1 || messages[activeUserIndex].Role != agentschema.User {
+			return nil, fmt.Errorf("canonical output requires an exact active user boundary")
+		}
+	} else if activeUserIndex < 0 || activeUserIndex >= len(messages) || messages[activeUserIndex].Role != agentschema.User {
 		return nil, fmt.Errorf("canonical output requires an exact active user boundary")
 	}
 	result := make([]*agentschema.Message, len(messages))
+	end := len(messages)
+	if settlement == outputSettledAssistant {
+		end = len(messages) - 1
+	}
 	for index, message := range messages {
 		result[index] = message.Clone()
-		if index > activeUserIndex && index < len(messages)-1 {
+		if index > activeUserIndex && index < end {
 			if stored, ok := interactiveContextMessageFromSchema(message); ok {
-				result[index] = settledTurnToolContextMessages([]interactive.ModelContextMessage{stored})[0]
+				result[index] = interactive.AgentMessagesFromModelContext([]interactive.ModelContextMessage{stored})[0]
 			}
 		}
 	}
-	final := agentschema.AssistantMessage(narrative, nil)
-	final.Extra = providers.ContinuationExtra(extra)
-	result[len(result)-1] = final
+	if settlement == outputSettledAssistant {
+		final := agentschema.AssistantMessage(turn.Narrative, nil)
+		if count := len(turn.ModelContextMessages); count > 0 {
+			last := turn.ModelContextMessages[count-1]
+			if last.Role == string(agentschema.Assistant) && len(last.ToolCalls) == 0 {
+				final.Extra = providers.ContinuationExtra(last.ProviderContinuation)
+			}
+		}
+		result[len(messages)-1] = final
+		return result, nil
+	}
+	if !interactive.HasInteractiveNarrativeCandidate(turn.ModelContextMessages) {
+		result = append(result, agentschema.AssistantMessage(turn.Narrative, nil))
+	}
 	return result, nil
 }

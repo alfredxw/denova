@@ -38,12 +38,16 @@ func ProjectCanonicalOutput(
 		parser := agentplan.NewParser(meta.planMetadata(), nil)
 		visible := parser.Push(projected.Content) + parser.Flush()
 		if !parser.HasSuccessfulBlock() {
+			if visible != projected.Content {
+				projected.Extra = agentschema.ClearProviderContinuation(projected.Extra)
+			}
 			projected.Content = visible
 			return projected, nil
 		}
 		projected.Content = ""
 		projected.ReasoningContent = ""
 		projected.ToolCalls = nil
+		projected.Extra = agentschema.ClearProviderContinuation(projected.Extra)
 		return projected, &agentcanonical.OutputProjection{}
 	}
 	if options.AgentKind != agentrun.AgentKindInteractiveStory {
@@ -51,7 +55,13 @@ func ProjectCanonicalOutput(
 	}
 	content, thinking := projectInteractiveTurnTranscript(output.ContextMessages, output.ActiveUserIndex, projected)
 	if content == "" {
+		if output.CompletedByTool {
+			projected.Extra = agentschema.ClearProviderContinuation(projected.Extra)
+		}
 		return projected, nil
+	}
+	if output.CompletedByTool || content != projected.Content {
+		projected.Extra = agentschema.ClearProviderContinuation(projected.Extra)
 	}
 	projected.Content = content
 	projected.ReasoningContent = thinking
@@ -74,20 +84,9 @@ func projectInteractiveTurnTranscript(
 	}
 	var narrative string
 	var thinking strings.Builder
-	seenOrdinals := make(map[int]bool, len(turnMessages))
 	for _, msg := range turnMessages {
 		if msg == nil || msg.Role != agentschema.Assistant {
 			continue
-		}
-		// When a submission tool requests early completion, definition_engine
-		// appends a synthetic final clone of the last assistant response with
-		// the same ModelResponseOrdinal and cleared ToolCalls. Skip that clone
-		// so its narrative and reasoning are not double-counted as thinking.
-		if msg.AgentMeta != nil && msg.AgentMeta.ModelResponseOrdinal > 0 {
-			if seenOrdinals[msg.AgentMeta.ModelResponseOrdinal] {
-				continue
-			}
-			seenOrdinals[msg.AgentMeta.ModelResponseOrdinal] = true
 		}
 		if msg.ReasoningContent != "" {
 			thinking.WriteString(msg.ReasoningContent)

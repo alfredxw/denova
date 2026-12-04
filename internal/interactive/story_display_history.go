@@ -73,7 +73,7 @@ func storyDisplayRecords(records []locatedStoryRecord) []locatedStoryRecord {
 	result := records[:0]
 	for _, item := range records {
 		switch item.record.Envelope.Type {
-		case StoryEventTypeModelContextBatch, StoryEventTypeModelContextProviderContinuation, StoryEventTypeProviderContinuation:
+		case StoryEventTypeModelContextBatch, StoryEventTypeModelContextProviderContinuation:
 			continue
 		case StoryEventTypeTurn:
 			delete(item.record.Raw, "model_context_messages")

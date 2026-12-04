@@ -84,8 +84,13 @@ func (committer *canonicalConversationCommitter) CommitOutput(
 	if options.RootAgentName != "" {
 		metadata.RunPath = []string{options.RootAgentName}
 	}
-	receipt, err := committer.config.Conversation.CommitAgentCanonicalOutput(
-		ctx, request.Message.Clone(), metadata, request.Checkpoint,
+	settlement := outputSettledAssistant
+	if request.CompletedByTool {
+		settlement = outputSettledToolBoundary
+	}
+	hasPriorCycleMessages := request.ActiveUserIndex >= 0 && len(request.ContextMessages) > request.ActiveUserIndex+2
+	receipt, err := committer.config.Conversation.commitAgentCanonicalOutput(
+		ctx, request.Message.Clone(), metadata, request.Checkpoint, settlement, hasPriorCycleMessages,
 	)
 	if err != nil {
 		return agentcanonical.OutputCommitReceipt{}, err
@@ -95,7 +100,7 @@ func (committer *canonicalConversationCommitter) CommitOutput(
 			return agentcanonical.OutputCommitReceipt{}, err
 		}
 	}
-	canonical, err := settledTurnContextWindow(request.ContextMessages, request.ActiveUserIndex, receipt.Turn.Narrative, request.Message.Extra)
+	canonical, err := settledTurnContextWindow(request.ContextMessages, request.ActiveUserIndex, receipt.Turn, settlement)
 	if err != nil {
 		return agentcanonical.OutputCommitReceipt{}, err
 	}

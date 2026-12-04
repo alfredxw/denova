@@ -370,14 +370,27 @@ func (c *Conversation) AppendAssistantWithThinking(content, thinking string) err
 	return c.AppendAssistantWithMetadata(content, thinking, session.MessageMetadata{})
 }
 
+type outputSettlementMode uint8
+
+const (
+	outputSettledAssistant outputSettlementMode = iota
+	outputSettledToolBoundary
+)
+
 func (c *Conversation) AppendAssistantWithMetadata(content, thinking string, metadata session.MessageMetadata) error {
-	return c.stageAssistantOutput(content, thinking, metadata)
+	return c.stageAssistantOutput(content, thinking, metadata, outputSettledAssistant, false)
 }
 
-func (c *Conversation) stageAssistantOutput(content, thinking string, metadata session.MessageMetadata) error {
+func (c *Conversation) stageAssistantOutput(
+	content, thinking string,
+	metadata session.MessageMetadata,
+	settlement outputSettlementMode,
+	includePlainFinal bool,
+) error {
 	if c == nil || c.store == nil {
 		return fmt.Errorf("互动故事不存在")
 	}
+	rawContent := content
 	retained, err := c.LoadNarrativeCandidate(context.Background())
 	if err != nil {
 		return err
@@ -406,6 +419,19 @@ func (c *Conversation) stageAssistantOutput(content, thinking string, metadata s
 	if strings.TrimSpace(string(cycleIdentity.CommandID)) == "" || strings.TrimSpace(string(cycleIdentity.OperationID)) == "" || cycleIdentity.Cycle <= 0 {
 		return fmt.Errorf("互动回合输出缺少 durable cycle identity，已拒绝绕过 Agent 提交屏障")
 	}
+	var finalAssistant *interactive.ModelContextMessage
+	if settlement == outputSettledAssistant {
+		var continuation map[string]any
+		// Retain opaque provider continuation only when the committed text is
+		// identical to the raw model response that produced it.
+		if retained == "" && narrative == rawContent {
+			continuation = providers.ContinuationExtra(assistantMetadata.ProviderContinuation)
+		}
+		if includePlainFinal || len(continuation) != 0 {
+			stored := interactive.ModelContextMessageFromAgent(agentschema.AssistantMessage(narrative, nil), continuation)
+			finalAssistant = &stored
+		}
+	}
 	request := interactive.AppendTurnWithStateRequest{
 		BranchID:             c.branchID,
 		ExpectedParentID:     c.baseParentIDSnapshot(),
@@ -418,7 +444,7 @@ func (c *Conversation) stageAssistantOutput(content, thinking string, metadata s
 		AgentCommandID:       string(cycleIdentity.CommandID),
 		AgentOperationID:     string(cycleIdentity.OperationID),
 		AgentCycle:           cycleIdentity.Cycle,
-		ProviderContinuation: providers.ContinuationExtra(assistantMetadata.ProviderContinuation),
+		FinalAssistant:       finalAssistant,
 		DisplayEvents:        withInteractiveNarrativeAnchor(c.DisplayEventsSnapshot()),
 		ModelContextMessages: c.modelContextMessagesSnapshot(),
 		RuleResolution:       c.ruleResolutionSnapshot(),
@@ -451,11 +477,26 @@ func (c *Conversation) CommitAgentCanonicalOutput(
 	metadata session.MessageMetadata,
 	checkpoint agentcanonical.CanonicalCheckpoint,
 ) (interactive.DomainCommitReceipt, error) {
+	return c.commitAgentCanonicalOutput(ctx, message, metadata, checkpoint, outputSettledAssistant, false)
+}
+
+func (c *Conversation) commitAgentCanonicalOutput(
+	ctx context.Context,
+	message *agents.Message,
+	metadata session.MessageMetadata,
+	checkpoint agentcanonical.CanonicalCheckpoint,
+	settlement outputSettlementMode,
+	includePlainFinal bool,
+) (interactive.DomainCommitReceipt, error) {
 	if message == nil || message.Role != agentschema.Assistant || len(message.ToolCalls) != 0 {
 		return interactive.DomainCommitReceipt{}, fmt.Errorf("canonical game output requires a final assistant message")
 	}
-	metadata.ProviderContinuation = providers.ContinuationExtra(message.Extra)
-	if err := c.stageAssistantOutput(message.Content, message.ReasoningContent, metadata); err != nil {
+	if settlement == outputSettledAssistant {
+		metadata.ProviderContinuation = providers.ContinuationExtra(message.Extra)
+	} else {
+		metadata.ProviderContinuation = nil
+	}
+	if err := c.stageAssistantOutput(message.Content, message.ReasoningContent, metadata, settlement, includePlainFinal); err != nil {
 		return interactive.DomainCommitReceipt{}, err
 	}
 	c.mu.Lock()

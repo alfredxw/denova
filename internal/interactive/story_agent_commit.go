@@ -44,12 +44,29 @@ type DomainCommitReceipt struct {
 	Delta    *StateDeltaEvent     `json:"delta,omitempty"`
 }
 
+func normalizeFinalAssistantMessage(message *ModelContextMessage) (*ModelContextMessage, error) {
+	if message == nil {
+		return nil, nil
+	}
+	continuation, err := normalizeProviderContinuation(message.ProviderContinuation)
+	if err != nil {
+		return nil, err
+	}
+	copied := CloneModelContextMessages([]ModelContextMessage{*message})[0]
+	copied.ProviderContinuation = continuation
+	sanitized := sanitizeModelContextMessages([]ModelContextMessage{copied})
+	if len(sanitized) != 1 || sanitized[0].Role != string(agentschema.Assistant) || len(sanitized[0].ToolCalls) != 0 {
+		return nil, fmt.Errorf("final assistant message must be a non-tool assistant response")
+	}
+	return &sanitized[0], nil
+}
+
 func NewDomainCommitIntent(req AppendTurnWithStateRequest) (DomainCommitIntent, error) {
-	providerContinuation, err := normalizeProviderContinuation(req.ProviderContinuation)
+	finalAssistant, err := normalizeFinalAssistantMessage(req.FinalAssistant)
 	if err != nil {
 		return DomainCommitIntent{}, err
 	}
-	req.ProviderContinuation = providerContinuation
+	req.FinalAssistant = finalAssistant
 	identity := DomainCommitIdentity{
 		CommandID:   strings.TrimSpace(req.AgentCommandID),
 		OperationID: strings.TrimSpace(req.AgentOperationID),
@@ -90,11 +107,11 @@ func (s *Store) CommitDomainTurn(storyID string, intent DomainCommitIntent) (Dom
 // ambiguous post-rename filesystem error to reconcile the exact committed
 // turn without executing the cycle twice.
 func (s *Store) AppendTurnWithState(storyID string, req AppendTurnWithStateRequest) (TurnEvent, *StateDeltaEvent, error) {
-	providerContinuation, err := normalizeProviderContinuation(req.ProviderContinuation)
+	finalAssistant, err := normalizeFinalAssistantMessage(req.FinalAssistant)
 	if err != nil {
 		return TurnEvent{}, nil, err
 	}
-	req.ProviderContinuation = providerContinuation
+	req.FinalAssistant = finalAssistant
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	releaseStory, err := s.acquireStoryMutationLeaseLocked(storyID)
@@ -212,6 +229,10 @@ func (s *Store) AppendTurnWithState(storyID string, req AppendTurnWithStateReque
 			return TurnEvent{}, nil, err
 		}
 	}
+	modelMessages := sanitizeModelContextMessages(req.ModelContextMessages)
+	if req.FinalAssistant != nil {
+		modelMessages = append(modelMessages, CloneModelContextMessages([]ModelContextMessage{*req.FinalAssistant})[0])
+	}
 	turn := TurnEvent{
 		V:                           schemaVersion,
 		Type:                        StoryEventTypeTurn,
@@ -235,7 +256,7 @@ func (s *Store) AppendTurnWithState(storyID string, req AppendTurnWithStateReque
 		ConsumedPlayerInputIDs:      append([]string(nil), consumedPlayerInputIDs...),
 		ResolvedPlayerInputContexts: cloneResolvedPlayerInputContexts(resolvedPlayerInputContexts),
 		DisplayEvents:               sanitizeDisplayEvents(req.DisplayEvents),
-		ModelContextMessages:        sanitizeModelContextMessages(req.ModelContextMessages),
+		ModelContextMessages:        modelMessages,
 		RuleResolution:              normalizeRuleResolutionPointer(req.RuleResolution),
 		TurnResult:                  turnResult,
 		TerminalOutcome:             normalizeTerminalOutcomePointer(req.TerminalOutcome),
@@ -332,9 +353,6 @@ func (s *Store) AppendTurnWithState(storyID string, req AppendTurnWithStateReque
 		return TurnEvent{}, nil, err
 	}
 	newEvents = append(newEvents, modelContinuationEvents...)
-	if len(req.ProviderContinuation) != 0 {
-		newEvents = append(newEvents, newProviderContinuationEvent(turn, req.ProviderContinuation))
-	}
 	agentRecords, err := sessionjournal.CheckpointRecords(&s.storyJournals[storyID].projection.AgentSessions, req.Checkpoint, turn.ID)
 	if err != nil {
 		return TurnEvent{}, nil, err
@@ -378,6 +396,14 @@ func committedAgentTurnForRequest(lines []StoryEventRecord, branchID string, req
 		if turn.BranchID != branchID || strings.TrimSpace(turn.AgentOperationID) != operationID || turn.AgentCycle != req.AgentCycle || strings.TrimSpace(turn.AgentCommitHash) == "" || turn.AgentCommitHash != commitHash {
 			return TurnEvent{}, nil, false, fmt.Errorf("%w: command_id=%q existing_operation=%q requested_operation=%q existing_cycle=%d requested_cycle=%d", ErrAgentTurnIdentityConflict, commandID, turn.AgentOperationID, operationID, turn.AgentCycle, req.AgentCycle)
 		}
+		continuations, err := modelContextProviderContinuationsByOwner(lines)
+		if err != nil {
+			return TurnEvent{}, nil, false, err
+		}
+		turn.ModelContextMessages, err = hydrateModelContextProviderContinuations(turn.ModelContextMessages, turn.ID, continuations)
+		if err != nil {
+			return TurnEvent{}, nil, false, err
+		}
 		return turn, stateDeltaEventForCommittedTurn(turn), true, nil
 	}
 	return TurnEvent{}, nil, false, nil
@@ -387,29 +413,39 @@ func agentTurnRequestHash(req AppendTurnWithStateRequest) (string, error) {
 	// ModelContextMessages are durable side evidence keyed independently by the
 	// accepted player input and batch ordinal. Excluding them keeps a staged Turn
 	// identity stable when the store atomically folds those batches into it.
+	var finalContinuation map[string]any
+	if req.FinalAssistant != nil {
+		var err error
+		finalContinuation, err = normalizeProviderContinuation(req.FinalAssistant.ProviderContinuation)
+		if err != nil {
+			return "", err
+		}
+	}
 	payload := struct {
-		BranchID             string
-		ExpectedParentID     *string
-		ReplaceTurnID        string
-		User                 string
-		Narrative            string
-		Thinking             string
-		RunID                string
-		AgentKind            string
-		ProviderContinuation map[string]any
-		DisplayEvents        []DisplayEvent
-		Ops                  []interactivestate.Op
-		ActorOps             []ActorStateOp
-		RuleResolution       *RuleResolution
-		TurnResult           *TurnResult
-		PlanUpdate           *string
-		TerminalOutcome      *TerminalOutcome
-		StateSchemaProposal  *ActorStateSchemaProposal
+		BranchID                   string
+		ExpectedParentID           *string
+		ReplaceTurnID              string
+		User                       string
+		Narrative                  string
+		Thinking                   string
+		RunID                      string
+		AgentKind                  string
+		FinalAssistant             *ModelContextMessage
+		FinalAssistantContinuation map[string]any
+		DisplayEvents              []DisplayEvent
+		Ops                        []interactivestate.Op
+		ActorOps                   []ActorStateOp
+		RuleResolution             *RuleResolution
+		TurnResult                 *TurnResult
+		PlanUpdate                 *string
+		TerminalOutcome            *TerminalOutcome
+		StateSchemaProposal        *ActorStateSchemaProposal
 	}{
 		BranchID: strings.TrimSpace(req.BranchID), ExpectedParentID: req.ExpectedParentID,
 		ReplaceTurnID: strings.TrimSpace(req.ReplaceTurnID),
 		User:          req.User, Narrative: req.Narrative, Thinking: req.Thinking,
-		RunID: req.RunID, AgentKind: req.AgentKind, ProviderContinuation: req.ProviderContinuation,
+		RunID: req.RunID, AgentKind: req.AgentKind,
+		FinalAssistant: req.FinalAssistant, FinalAssistantContinuation: finalContinuation,
 		DisplayEvents: req.DisplayEvents,
 		Ops:           req.Ops, ActorOps: req.ActorOps, RuleResolution: req.RuleResolution,
 		TurnResult: req.TurnResult, PlanUpdate: planUpdateFromTurnResult(req.TurnResult), TerminalOutcome: req.TerminalOutcome,
