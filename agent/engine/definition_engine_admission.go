@@ -162,12 +162,42 @@ func (engine *Engine) resumeCommittedOutput(ctx context.Context, request Request
 	return engine.settleCommittedOutput(ctx, request, input, prepared, state, emit)
 }
 
+type commitOutputMode uint8
+
+const (
+	commitOutputAssistant commitOutputMode = iota
+	commitOutputToolCompleted
+)
+
 func (engine *Engine) settleCommittedOutput(ctx context.Context, request Request, input agentschema.Input, prepared preparedDefinition, state engineTranscript, emit EventSink) (Result, error) {
 	if len(state.Messages) == 0 {
 		return Result{}, errors.New("committed Agent output is missing its canonical messages")
 	}
-	final := state.Messages[len(state.Messages)-1]
-	if final.Role != agentschema.Assistant || len(final.ToolCalls) != 0 {
+	last := state.Messages[len(state.Messages)-1]
+	if last == nil {
+		return Result{}, errors.New("committed Agent output ends with a nil message")
+	}
+	var final *agentschema.Message
+	switch {
+	case last.Role == agentschema.Assistant && len(last.ToolCalls) == 0:
+		final = last
+	case last.Role == agentschema.ToolRole:
+		if err := agentcanonical.ValidateImportedTranscript(state.Messages); err != nil {
+			return Result{}, fmt.Errorf("committed tool-completed Agent output is invalid: %w", err)
+		}
+		cycle := trailingCycleMessages(state.Messages)
+		var lastAssistant *agentschema.Message
+		for index := len(cycle) - 1; index >= 0; index-- {
+			if cycle[index] != nil && cycle[index].Role == agentschema.Assistant {
+				lastAssistant = cycle[index]
+				break
+			}
+		}
+		if lastAssistant == nil {
+			return Result{}, errors.New("committed tool-completed Agent output is missing an assistant message")
+		}
+		final = toolCompletedOutputSummary(cycle, lastAssistant)
+	default:
 		return Result{}, errors.New("committed Agent output is missing a final assistant message")
 	}
 	_, finish := agentmodel.ClassifyResponseFinishReason(final.ResponseMeta)
@@ -192,6 +222,19 @@ func (engine *Engine) settleCommittedOutput(ctx context.Context, request Request
 	return Result{Status: Completed}, nil
 }
 
+func trailingCycleMessages(messages []*agentschema.Message) []*agentschema.Message {
+	for index := len(messages) - 1; index >= 0; index-- {
+		message := messages[index]
+		if message != nil && message.Role == agentschema.User &&
+			!agenthistory.IsContextStateMessage(message) &&
+			!agentschema.IsAgentContinuationMessage(message) &&
+			message.TaskCompletion == nil {
+			return messages[index+1:]
+		}
+	}
+	return messages
+}
+
 func (engine *Engine) commitCanonicalOutput(
 	ctx context.Context,
 	request Request,
@@ -199,10 +242,12 @@ func (engine *Engine) commitCanonicalOutput(
 	messages []*agentschema.Message,
 	activeUserIndex int,
 	adapter agentcanonical.CanonicalAdapter,
+	mode commitOutputMode,
 ) (committedOutput, error) {
 	if adapter == nil {
 		return committedOutput{output: agentschema.CloneMessage(message)}, nil
 	}
+	completedByTool := mode == commitOutputToolCompleted
 	identity := canonicalCommitIdentity(engine.key, request.Snapshot, agentcanonical.CommitOutput)
 	hash, err := agentschema.HashCanonical(struct {
 		Version uint16
@@ -214,7 +259,7 @@ func (engine *Engine) commitCanonicalOutput(
 	var receipt agentcanonical.OutputCommitReceipt
 	err = commitCheckpoint(ctx, request.Journal, CanonicalUpdate{Stage: agentcanonical.CommitOutput, Snapshot: request.Snapshot, Hash: hash}, func(checkpoint agentcanonical.CanonicalCheckpoint) error {
 		var err error
-		receipt, err = adapter.CommitOutput(ctx, agentcanonical.OutputCommitRequest{Identity: identity, Hash: hash, Message: *agentschema.CloneMessage(message), ContextMessages: agentschema.CloneMessages(messages), ActiveUserIndex: activeUserIndex, Checkpoint: checkpoint})
+		receipt, err = adapter.CommitOutput(ctx, agentcanonical.OutputCommitRequest{Identity: identity, Hash: hash, Message: *agentschema.CloneMessage(message), CompletedByTool: completedByTool, ContextMessages: agentschema.CloneMessages(messages), ActiveUserIndex: activeUserIndex, Checkpoint: checkpoint})
 		return err
 	})
 	if err != nil {
@@ -226,20 +271,31 @@ func (engine *Engine) commitCanonicalOutput(
 	}
 	effective := agentschema.CloneMessage(message)
 	if receipt.Transcript != nil {
+		if effective.Content != receipt.Transcript.Content || effective.ReasoningContent != receipt.Transcript.Thinking {
+			effective.Extra = agentschema.ClearProviderContinuation(effective.Extra)
+		}
 		effective.Content = receipt.Transcript.Content
 		effective.ReasoningContent = receipt.Transcript.Thinking
 	}
 	var canonicalMessages []*agentschema.Message
 	if receipt.Transcript != nil && receipt.Transcript.ContextMessages != nil {
 		canonicalMessages = receipt.Transcript.ContextMessages
-		if len(canonicalMessages) != len(messages) {
+		sameLength := len(canonicalMessages) == len(messages)
+		appendedLegacyTail := completedByTool && len(canonicalMessages) == len(messages)+1 &&
+			canonicalMessages[len(canonicalMessages)-1] != nil &&
+			canonicalMessages[len(canonicalMessages)-1].Role == agentschema.Assistant &&
+			len(canonicalMessages[len(canonicalMessages)-1].ToolCalls) == 0
+		if !sameLength && !appendedLegacyTail {
 			return committedOutput{}, errors.New("canonical output projection changed active history coordinates")
 		}
 		if err := agentcanonical.ValidateImportedTranscript(canonicalMessages); err != nil {
 			return committedOutput{}, fmt.Errorf("invalid canonical output transcript: %w", err)
 		}
-		if len(canonicalMessages) == 0 || canonicalMessages[len(canonicalMessages)-1].Role != agentschema.Assistant {
+		if !completedByTool && (len(canonicalMessages) == 0 || canonicalMessages[len(canonicalMessages)-1].Role != agentschema.Assistant) {
 			return committedOutput{}, errors.New("canonical output transcript requires a final assistant message")
+		}
+		if completedByTool && sameLength && (len(canonicalMessages) == 0 || canonicalMessages[len(canonicalMessages)-1].Role != agentschema.ToolRole) {
+			return committedOutput{}, errors.New("tool-completed canonical output transcript must end with a tool result")
 		}
 	}
 	return committedOutput{output: effective, canonicalMessages: canonicalMessages}, nil

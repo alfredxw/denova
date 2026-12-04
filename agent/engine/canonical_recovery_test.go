@@ -88,6 +88,7 @@ func TestRestoreCanonicalCheckpointIgnoresProviderTelemetry(t *testing.T) {
 				"model":                 "gemini-3.8-flash-high",
 				"created":               int64(1700000000),
 				"response_status":       "completed",
+				"anthropic-request-id":  "req_anthropic_1",
 				"provider-continuation": continuation,
 			}
 			return m

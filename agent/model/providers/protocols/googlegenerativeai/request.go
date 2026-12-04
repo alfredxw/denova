@@ -92,7 +92,12 @@ func requestContents(input []*agentschema.Message, config providers.ModelConfig)
 				}
 				parts = append(parts, &genai.Part{InlineData: image})
 			}
-			contents = append(contents, genai.NewContentFromParts(parts, genai.RoleUser))
+			// Follow tool results inside the same user turn to preserve strict user/model alternation.
+			if len(contents) > 0 && contents[len(contents)-1].Role == genai.RoleUser && len(contents[len(contents)-1].Parts) > 0 && contents[len(contents)-1].Parts[0].FunctionResponse != nil {
+				contents[len(contents)-1].Parts = append(contents[len(contents)-1].Parts, parts...)
+			} else {
+				contents = append(contents, genai.NewContentFromParts(parts, genai.RoleUser))
+			}
 		case agentschema.Assistant:
 			parts, err := assistantParts(message, config)
 			if err != nil {
@@ -100,6 +105,9 @@ func requestContents(input []*agentschema.Message, config providers.ModelConfig)
 			}
 			for _, call := range message.ToolCalls {
 				toolNames[call.ID] = call.Function.Name
+			}
+			if len(parts) == 0 {
+				continue
 			}
 			contents = append(contents, genai.NewContentFromParts(parts, genai.RoleModel))
 		case agentschema.ToolRole:
@@ -181,7 +189,9 @@ func assistantParts(message *agentschema.Message, config providers.ModelConfig) 
 				}
 				replay = append(replay, part)
 			}
-			return replay, nil
+			if len(replay) > 0 || message.Content == "" {
+				return replay, nil
+			}
 		}
 	}
 	parts := make([]*genai.Part, 0, 1+len(message.ToolCalls))

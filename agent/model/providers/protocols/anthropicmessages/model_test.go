@@ -311,3 +311,93 @@ func TestPromptCacheBreakpointsToolMergeAndCacheWriteUsage(t *testing.T) {
 		t.Fatalf("unexpected parsed usage = %#v", usage)
 	}
 }
+
+func TestAnthropicMergesUserAfterToolResultWithBlockLevelCacheBreakpoint(t *testing.T) {
+	config := providers.ModelConfig{
+		Provider: providers.ProviderAnthropic,
+		Protocol: providers.ProtocolAnthropicMessages,
+		Model:    "claude-sonnet-4-6",
+	}
+	compat, err := resolveCompatibility(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	model := &ChatModel{config: config, compatibility: compat, options: &agentmodel.Options{}}
+	input := []*agentschema.Message{
+		agentschema.UserMessage("turn 1"),
+		agentschema.AssistantMessage("The gate opens.", []agentschema.ToolCall{{
+			ID: "call-submit", Type: "function", Function: agentschema.FunctionCall{Name: "submit_interactive_turn", Arguments: `{}`},
+		}}),
+		agentschema.ToolMessage(agentschema.TextToolResult(`{"ready":true}`), "call-submit"),
+		agentschema.UserMessage("turn 2"),
+	}
+	params, _, err := model.request(input, agentmodel.WithCachePrefixMessages(3))
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload struct {
+		Messages []struct {
+			Role    string `json:"role"`
+			Content []struct {
+				Type         string          `json:"type"`
+				Text         string          `json:"text"`
+				ToolUseID    string          `json:"tool_use_id"`
+				CacheControl json.RawMessage `json:"cache_control"`
+			} `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(encoded, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if len(payload.Messages) != 3 {
+		t.Fatalf("messages count = %d, want 3 (tool_result merged with next user): %s", len(payload.Messages), encoded)
+	}
+	merged := payload.Messages[2]
+	if merged.Role != "user" || len(merged.Content) != 2 || merged.Content[0].Type != "tool_result" || merged.Content[1].Type != "text" || merged.Content[1].Text != "turn 2" {
+		t.Fatalf("unexpected merged user turn: %#v", merged)
+	}
+	if !strings.Contains(string(merged.Content[0].CacheControl), `"ephemeral"`) {
+		t.Fatalf("missing cross-turn cache_control on tool_result block: %s", encoded)
+	}
+	if !strings.Contains(string(merged.Content[1].CacheControl), `"ephemeral"`) {
+		t.Fatalf("missing tail cache_control on active user text block: %s", encoded)
+	}
+}
+
+func TestAnthropicEmptyFilteredContinuationFallsBackOrSkips(t *testing.T) {
+	config := providers.ModelConfig{
+		Provider: providers.ProviderAnthropic,
+		Protocol: providers.ProtocolAnthropicMessages,
+		Model:    "claude-sonnet-4-6",
+	}
+	toolOnlyCont, err := providers.NewContinuation(config, []json.RawMessage{
+		json.RawMessage(`{"type":"tool_use","id":"call-1","name":"submit_interactive_turn","input":{}}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	withText := agentschema.AssistantMessage("Recovered prose.", nil)
+	withText.Extra = map[string]any{providers.ExtraKeyContinuation: toolOnlyCont}
+	emptyMsg := agentschema.AssistantMessage("", nil)
+	emptyMsg.Extra = map[string]any{providers.ExtraKeyContinuation: toolOnlyCont}
+
+	_, messages, _, err := requestMessages([]*agentschema.Message{
+		agentschema.UserMessage("u1"),
+		withText,
+		agentschema.UserMessage("u2"),
+		emptyMsg,
+	}, config, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(messages) != 3 {
+		t.Fatalf("expected empty assistant message to be skipped, got %d messages", len(messages))
+	}
+	if len(messages[1].Content) != 1 || messages[1].Content[0].OfText == nil || messages[1].Content[0].OfText.Text != "Recovered prose." {
+		t.Fatalf("expected fallback to message.Content, got %#v", messages[1].Content)
+	}
+}

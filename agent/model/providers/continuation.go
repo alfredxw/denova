@@ -4,12 +4,20 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+
+	agentschema "github.com/alfredxw/denova/agent/schema"
 )
 
 // ExtraKeyContinuation is the only message Extra entry reserved for opaque,
 // model-visible protocol continuation data. Product persistence may retain
 // this entry while discarding response telemetry and UI reasoning fields.
-const ExtraKeyContinuation = "provider-continuation"
+const ExtraKeyContinuation = agentschema.ExtraKeyProviderContinuation
+
+// ClearContinuation removes the opaque provider continuation entry so a mutated
+// message falls back to its updated provider-neutral fields.
+func ClearContinuation(extra map[string]any) map[string]any {
+	return agentschema.ClearProviderContinuation(extra)
+}
 
 const continuationVersion = 1
 

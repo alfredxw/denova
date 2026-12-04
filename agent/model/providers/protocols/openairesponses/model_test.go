@@ -637,3 +637,32 @@ func TestGenerateReturnsProviderAPIError(t *testing.T) {
 		t.Fatalf("provider detail lost: %v", apiError)
 	}
 }
+
+func TestReplayResponseOutputFallsBackToContentWhenFilteredEmpty(t *testing.T) {
+	config := providers.ModelConfig{
+		Provider: providers.ProviderOpenAI, Protocol: providers.ProtocolOpenAIResponses,
+		Model: "gpt-5.6", BaseURL: "https://api.openai.com/v1",
+	}
+	toolOnlyCont, err := providers.NewContinuation(config, []json.RawMessage{
+		json.RawMessage(`{"id":"fc_1","type":"function_call","call_id":"call-1","name":"submit_interactive_turn","arguments":"{}"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	message := agentschema.AssistantMessage("Recovered prose.", nil)
+	message.Extra = map[string]any{providers.ExtraKeyContinuation: toolOnlyCont}
+	items, err := requestInput([]*agentschema.Message{message}, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 1 {
+		t.Fatalf("expected fallback assistant message item, got %d: %#v", len(items), items)
+	}
+	encoded, err := json.Marshal(items[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(encoded), "Recovered prose.") {
+		t.Fatalf("fallback item missing text: %s", encoded)
+	}
+}

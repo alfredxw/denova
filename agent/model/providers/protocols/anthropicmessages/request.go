@@ -15,7 +15,7 @@ import (
 
 func (model *ChatModel) request(input []*agentschema.Message, opts ...agentmodel.ModelOption) (anthropic.MessageNewParams, []option.RequestOption, error) {
 	common := agentmodel.GetCommonOptions(model.options, opts...)
-	system, messages, prefixMessageIndex, err := requestMessages(input, model.config, common.CachePrefixMessages)
+	system, messages, prefixPos, err := requestMessages(input, model.config, common.CachePrefixMessages)
 	if err != nil {
 		return anthropic.MessageNewParams{}, nil, err
 	}
@@ -55,26 +55,38 @@ func (model *ChatModel) request(input []*agentschema.Message, opts ...agentmodel
 	if err := applyOutputFormat(&params, model.config.OutputFormat); err != nil {
 		return anthropic.MessageNewParams{}, nil, err
 	}
-	applyPromptCacheControl(&params, model.compatibility, prefixMessageIndex)
+	applyPromptCacheControl(&params, model.compatibility, prefixPos)
 	return params, requestOptions(model.compatibility.ExtraBody, model.config.SessionKeyMapping, common.SessionKey), nil
 }
 
-func requestMessages(input []*agentschema.Message, config providers.ModelConfig, cachePrefixMessages int) ([]anthropic.TextBlockParam, []anthropic.MessageParam, int, error) {
+type messageBlockPos struct {
+	messageIndex int
+	blockIndex   int
+}
+
+func (p messageBlockPos) valid() bool {
+	return p.messageIndex >= 0 && p.blockIndex >= 0
+}
+
+func (p messageBlockPos) before(other messageBlockPos) bool {
+	return p.messageIndex < other.messageIndex || (p.messageIndex == other.messageIndex && p.blockIndex < other.blockIndex)
+}
+
+func requestMessages(input []*agentschema.Message, config providers.ModelConfig, cachePrefixMessages int) ([]anthropic.TextBlockParam, []anthropic.MessageParam, messageBlockPos, error) {
 	system := make([]anthropic.TextBlockParam, 0)
 	messages := make([]anthropic.MessageParam, 0, len(input))
 	imageCount := providers.NativeImageCount(input)
-	prefixMessageIndex := -1
+	prefixPos := messageBlockPos{messageIndex: -1, blockIndex: -1}
 	previousWasTool := false
 	for index, message := range input {
 		if message == nil {
-			return nil, nil, -1, fmt.Errorf("anthropic messages input %d: nil message", index)
+			return nil, nil, messageBlockPos{-1, -1}, fmt.Errorf("anthropic messages input %d: nil message", index)
 		}
 		switch message.Role {
 		case agentschema.System:
 			previousWasTool = false
 			system = append(system, anthropic.TextBlockParam{Text: message.Content})
 		case agentschema.User:
-			previousWasTool = false
 			blocks := []anthropic.ContentBlockParamUnion{anthropic.NewTextBlock(agentschema.ModelUserContent(message))}
 			for _, attachment := range message.Attachments {
 				if !agentschema.IsNativeImageMediaType(attachment.MediaType) {
@@ -82,34 +94,46 @@ func requestMessages(input []*agentschema.Message, config providers.ModelConfig,
 				}
 				prepared, err := config.PrepareImage(attachment, imageCount)
 				if err != nil {
-					return nil, nil, -1, fmt.Errorf("anthropic messages input %d: %w", index, err)
+					return nil, nil, messageBlockPos{-1, -1}, fmt.Errorf("anthropic messages input %d: %w", index, err)
 				}
 				blocks = append(blocks, anthropic.NewImageBlockBase64(prepared.MediaType, prepared.Base64))
 			}
-			messages = append(messages, anthropic.NewUserMessage(blocks...))
+			// Keep tool_result blocks first inside one user turn when a user message
+			// immediately follows a tool-completed turn.
+			if previousWasTool && len(messages) > 0 {
+				messages[len(messages)-1].Content = append(messages[len(messages)-1].Content, blocks...)
+			} else {
+				messages = append(messages, anthropic.NewUserMessage(blocks...))
+			}
+			previousWasTool = false
 			if index < cachePrefixMessages {
-				prefixMessageIndex = len(messages) - 1
+				lastMsg := len(messages) - 1
+				prefixPos = messageBlockPos{messageIndex: lastMsg, blockIndex: len(messages[lastMsg].Content) - 1}
 			}
 		case agentschema.Assistant:
 			previousWasTool = false
 			blocks, err := assistantBlocks(message, config)
 			if err != nil {
-				return nil, nil, -1, fmt.Errorf("anthropic messages input %d: %w", index, err)
+				return nil, nil, messageBlockPos{-1, -1}, fmt.Errorf("anthropic messages input %d: %w", index, err)
+			}
+			if len(blocks) == 0 {
+				continue
 			}
 			messages = append(messages, anthropic.NewAssistantMessage(blocks...))
 			if index < cachePrefixMessages {
-				prefixMessageIndex = len(messages) - 1
+				lastMsg := len(messages) - 1
+				prefixPos = messageBlockPos{messageIndex: lastMsg, blockIndex: len(messages[lastMsg].Content) - 1}
 			}
 		case agentschema.ToolRole:
 			if strings.TrimSpace(message.ToolCallID) == "" {
-				return nil, nil, -1, fmt.Errorf("anthropic messages input %d: tool result requires tool call id", index)
+				return nil, nil, messageBlockPos{-1, -1}, fmt.Errorf("anthropic messages input %d: tool result requires tool call id", index)
 			}
 			isError := message.ToolResult != nil && message.ToolResult.Status == agentschema.ToolResultError
 			result := anthropic.NewToolResultBlock(message.ToolCallID, message.Content, isError)
 			for _, attachment := range message.Attachments {
 				prepared, err := config.PrepareImage(attachment, imageCount)
 				if err != nil {
-					return nil, nil, -1, fmt.Errorf("anthropic messages input %d: %w", index, err)
+					return nil, nil, messageBlockPos{-1, -1}, fmt.Errorf("anthropic messages input %d: %w", index, err)
 				}
 				image := anthropic.NewImageBlockBase64(prepared.MediaType, prepared.Base64)
 				result.OfToolResult.Content = append(result.OfToolResult.Content, anthropic.ToolResultBlockParamContentUnion{OfImage: image.OfImage})
@@ -121,19 +145,20 @@ func requestMessages(input []*agentschema.Message, config providers.ModelConfig,
 			}
 			previousWasTool = true
 			if index < cachePrefixMessages {
-				prefixMessageIndex = len(messages) - 1
+				lastMsg := len(messages) - 1
+				prefixPos = messageBlockPos{messageIndex: lastMsg, blockIndex: len(messages[lastMsg].Content) - 1}
 			}
 		default:
-			return nil, nil, -1, fmt.Errorf("anthropic messages input %d: unsupported role %q", index, message.Role)
+			return nil, nil, messageBlockPos{-1, -1}, fmt.Errorf("anthropic messages input %d: unsupported role %q", index, message.Role)
 		}
 	}
-	return system, messages, prefixMessageIndex, nil
+	return system, messages, prefixPos, nil
 }
 
 // applyPromptCacheControl places at most four ephemeral cache breakpoints
 // (tools, system, committed cross-turn history tail, and the final cacheable
 // message block) in Anthropic's tools -> system -> messages evaluation order.
-func applyPromptCacheControl(params *anthropic.MessageNewParams, compatibility Compatibility, prefixMessageIndex int) {
+func applyPromptCacheControl(params *anthropic.MessageNewParams, compatibility Compatibility, prefixPos messageBlockPos) {
 	if params == nil || compatibility.PromptCacheMode == PromptCacheModeDisabled {
 		return
 	}
@@ -151,22 +176,33 @@ func applyPromptCacheControl(params *anthropic.MessageNewParams, compatibility C
 			}
 		}
 	}
-	lastMarked := applyMessageCacheControl(params.Messages, len(params.Messages)-1, ephemeral)
-	if prefixMessageIndex >= 0 && prefixMessageIndex < lastMarked {
-		applyMessageCacheControl(params.Messages, prefixMessageIndex, ephemeral)
+	if len(params.Messages) == 0 {
+		return
+	}
+	tail := messageBlockPos{
+		messageIndex: len(params.Messages) - 1,
+		blockIndex:   len(params.Messages[len(params.Messages)-1].Content) - 1,
+	}
+	lastMarked := applyMessageCacheControl(params.Messages, tail, ephemeral)
+	if prefixPos.valid() && lastMarked.valid() && prefixPos.before(lastMarked) {
+		applyMessageCacheControl(params.Messages, prefixPos, ephemeral)
 	}
 }
 
-func applyMessageCacheControl(messages []anthropic.MessageParam, maxIndex int, cacheControl anthropic.CacheControlEphemeralParam) int {
-	for msgIdx := min(maxIndex, len(messages)-1); msgIdx >= 0; msgIdx-- {
+func applyMessageCacheControl(messages []anthropic.MessageParam, limit messageBlockPos, cacheControl anthropic.CacheControlEphemeralParam) messageBlockPos {
+	for msgIdx := min(limit.messageIndex, len(messages)-1); msgIdx >= 0; msgIdx-- {
 		content := messages[msgIdx].Content
-		for blockIdx := len(content) - 1; blockIdx >= 0; blockIdx-- {
+		maxBlock := len(content) - 1
+		if msgIdx == limit.messageIndex {
+			maxBlock = min(limit.blockIndex, maxBlock)
+		}
+		for blockIdx := maxBlock; blockIdx >= 0; blockIdx-- {
 			if setBlockCacheControl(&content[blockIdx], cacheControl) {
-				return msgIdx
+				return messageBlockPos{messageIndex: msgIdx, blockIndex: blockIdx}
 			}
 		}
 	}
-	return -1
+	return messageBlockPos{messageIndex: -1, blockIndex: -1}
 }
 
 func setBlockCacheControl(block *anthropic.ContentBlockParamUnion, cacheControl anthropic.CacheControlEphemeralParam) bool {
@@ -250,7 +286,9 @@ func assistantBlocks(message *agentschema.Message, config providers.ModelConfig)
 				}
 				blocks = append(blocks, block)
 			}
-			return blocks, nil
+			if len(blocks) > 0 || message.Content == "" {
+				return blocks, nil
+			}
 		}
 	}
 	blocks := make([]anthropic.ContentBlockParamUnion, 0, 1+len(message.ToolCalls))

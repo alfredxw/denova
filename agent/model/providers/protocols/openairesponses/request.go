@@ -233,6 +233,9 @@ func replayResponseOutput(message *agentschema.Message, config providers.ModelCo
 		// raw override so stateless continuation replay remains byte-for-byte exact.
 		items = append(items, param.Override[responses.ResponseInputItemUnionParam](projected))
 	}
+	if len(items) == 0 && message.Content != "" {
+		return nil, false, nil
+	}
 	return items, true, nil
 }
 

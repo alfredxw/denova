@@ -290,11 +290,19 @@ func (engine *Engine) Run(
 				if err := agentasync.AdmitWork(ctx); err != nil {
 					return Result{}, err
 				}
-				committed, err := engine.commitCanonicalOutput(ctx, request, final, append(agentschema.CloneMessages(state.Messages), final), prepared.archive.Local(state.ActiveUserIndex), prepared.definition.Canonical)
+				mode := commitOutputAssistant
+				commitWindow := append(agentschema.CloneMessages(state.Messages), final)
+				if len(state.Messages) > 0 && state.Messages[len(state.Messages)-1] != nil && state.Messages[len(state.Messages)-1].Role == agentschema.ToolRole {
+					mode = commitOutputToolCompleted
+					commitWindow = agentschema.CloneMessages(state.Messages)
+				}
+				committed, err := engine.commitCanonicalOutput(ctx, request, final, commitWindow, prepared.archive.Local(state.ActiveUserIndex), prepared.definition.Canonical, mode)
 				if err != nil {
 					return Result{}, err
 				}
-				state.Messages = append(state.Messages, committed.output)
+				if mode == commitOutputAssistant {
+					state.Messages = append(state.Messages, committed.output)
+				}
 				if committed.canonicalMessages != nil {
 					state.Messages = committed.canonicalMessages
 				}
@@ -965,9 +973,10 @@ loopControlsStopped:
 	case ControlSuspend:
 		return engine.controlledResult(Suspended, prepared, controlledTranscript(), emit)
 	}
+	outputMode := commitOutputAssistant
 	if completion.requestedCompletion() && final != nil && len(final.ToolCalls) != 0 {
-		final = completionFinalAssistant(transcript[len(baseTranscript):], final)
-		transcript = append(transcript, final.Clone())
+		final = toolCompletedOutputSummary(transcript[len(baseTranscript):], final)
+		outputMode = commitOutputToolCompleted
 	}
 	if final == nil || len(final.ToolCalls) != 0 {
 		return Result{}, errors.New("Agent modelToolLoop completed without a final assistant message")
@@ -975,15 +984,17 @@ loopControlsStopped:
 	agenttrace.EmitTrace(ctx, engine.trace, agenttrace.TraceEvent{
 		Kind: agenttrace.TraceModelFinished, Session: engine.key, RunID: string(request.Snapshot.OperationID), Cycle: request.Snapshot.Cycle,
 	})
-	committed, err := engine.commitCanonicalOutput(ctx, request, final, transcript, prepared.archive.Local(activeUserIndex), prepared.definition.Canonical)
+	committed, err := engine.commitCanonicalOutput(ctx, request, final, transcript, prepared.archive.Local(activeUserIndex), prepared.definition.Canonical, outputMode)
 	if err != nil {
 		return Result{}, err
 	}
 	final = committed.output
-	if len(transcript) == 0 || transcript[len(transcript)-1] == nil || transcript[len(transcript)-1].Role != agentschema.Assistant {
-		return Result{}, errors.New("Agent transcript lost the final assistant message")
+	if outputMode == commitOutputAssistant {
+		if len(transcript) == 0 || transcript[len(transcript)-1] == nil || transcript[len(transcript)-1].Role != agentschema.Assistant {
+			return Result{}, errors.New("Agent transcript lost the final assistant message")
+		}
+		transcript[len(transcript)-1] = agentschema.CloneMessage(final)
 	}
-	transcript[len(transcript)-1] = agentschema.CloneMessage(final)
 	if committed.canonicalMessages != nil {
 		transcript = committed.canonicalMessages
 	}
@@ -1041,26 +1052,31 @@ func (engine *Engine) controlledLoopResult(
 	}
 }
 
-// completionFinalAssistant turns the tool-call boundary that requested
-// completion into the canonical assistant output. Some provider protocols
-// emit the player-visible prose in an earlier assistant message and then send
-// a tool-only submission message. Preserve that prose instead of publishing an
-// empty final response.
-func completionFinalAssistant(transcript []*agentschema.Message, final *agentschema.Message) *agentschema.Message {
-	completed := final.Clone()
-	completed.ToolCalls = nil
-	if strings.TrimSpace(completed.Content) != "" {
-		return completed
+// toolCompletedOutputSummary builds a provider-neutral summary for a turn that
+// stopped after a tool call requested early completion. It intentionally drops
+// Extra["provider-continuation"] and is never appended to the canonical
+// transcript, because the real tool-calling assistant message and its
+// continuation are already committed in transcript.
+func toolCompletedOutputSummary(transcript []*agentschema.Message, final *agentschema.Message) *agentschema.Message {
+	summary := &agentschema.Message{Role: agentschema.Assistant}
+	if final != nil {
+		cloned := final.Clone()
+		summary.Content = cloned.Content
+		summary.ReasoningContent = cloned.ReasoningContent
+		summary.ResponseMeta = cloned.ResponseMeta
+	}
+	if strings.TrimSpace(summary.Content) != "" {
+		return summary
 	}
 	for index := len(transcript) - 1; index >= 0; index-- {
 		candidate := transcript[index]
 		if candidate == nil || candidate.Role != agentschema.Assistant || strings.TrimSpace(candidate.Content) == "" {
 			continue
 		}
-		completed.Content = candidate.Content
-		return completed
+		summary.Content = candidate.Content
+		return summary
 	}
-	return completed
+	return summary
 }
 
 func (engine *Engine) evaluateGoal(

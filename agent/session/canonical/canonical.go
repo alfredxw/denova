@@ -40,13 +40,17 @@ type InputCommitRequest struct {
 type OutputCommitRequest struct {
 	Identity CommitIdentity
 	Hash     string
-	// Message is the exact provider-neutral final output. Hosts may persist
-	// continuation metadata and usage beside their product projection without
-	// depending on a provider SDK type.
+	// Message is the exact provider-neutral final output. When CompletedByTool
+	// is true, Message carries only the provider-neutral output summary (without
+	// opaque provider continuation) and is not appended to ContextMessages.
 	Message agentschema.Message
-	// ContextMessages is the active canonical window, including this output.
-	// Archived bodies are absent. A host projection must preserve its order and
-	// message count so original journal coordinates remain valid.
+	// CompletedByTool reports that a tool call finalized this turn at a closed
+	// tool-result boundary, so ContextMessages ends with that tool batch rather
+	// than a trailing synthetic assistant message.
+	CompletedByTool bool
+	// ContextMessages is the active canonical window, including this output when
+	// CompletedByTool is false. Archived bodies are absent. A host projection
+	// must leave messages before this cycle unchanged.
 	ContextMessages []*agentschema.Message
 	// ActiveUserIndex is local to ContextMessages, not the archived journal.
 	// Output projection must leave messages before this cycle unchanged.

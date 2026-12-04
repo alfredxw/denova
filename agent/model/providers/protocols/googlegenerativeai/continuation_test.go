@@ -90,3 +90,40 @@ func TestUserAndToolImagesStayNativeAndParallelResultsStayTogether(t *testing.T)
 		t.Fatal("native image pixels changed")
 	}
 }
+
+func TestGoogleMergesUserAfterToolResultAndGuardsEmptyContinuation(t *testing.T) {
+	config := providers.ModelConfig{Provider: providers.ProviderGoogle, Protocol: providers.ProtocolGoogleGenerativeAI, Model: "gemini-test"}
+	toolOnlyCont, err := providers.NewContinuation(config, []*genai.Part{
+		{FunctionCall: &genai.FunctionCall{ID: "call-1", Name: "submit_interactive_turn", Args: map[string]any{}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	withText := agentschema.AssistantMessage("Recovered prose.", nil)
+	withText.Extra = map[string]any{providers.ExtraKeyContinuation: toolOnlyCont}
+	emptyMsg := agentschema.AssistantMessage("", nil)
+	emptyMsg.Extra = map[string]any{providers.ExtraKeyContinuation: toolOnlyCont}
+
+	_, contents, err := requestContents([]*agentschema.Message{
+		agentschema.UserMessage("turn 1"),
+		agentschema.AssistantMessage("Opening prose.", []agentschema.ToolCall{{
+			ID: "call-submit", Type: "function", Function: agentschema.FunctionCall{Name: "submit_interactive_turn", Arguments: `{}`},
+		}}),
+		agentschema.ToolMessage(agentschema.TextToolResult(`{"ready":true}`), "call-submit", agentschema.WithToolName("submit_interactive_turn")),
+		agentschema.UserMessage("turn 2"),
+		withText,
+		emptyMsg,
+	}, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(contents) != 4 {
+		t.Fatalf("contents count = %d, want 4 (merged tool+user, skipped empty assistant): %#v", len(contents), contents)
+	}
+	if len(contents[2].Parts) != 2 || contents[2].Parts[0].FunctionResponse == nil || contents[2].Parts[1].Text != "turn 2" {
+		t.Fatalf("unexpected merged user content: %#v", contents[2].Parts)
+	}
+	if len(contents[3].Parts) != 1 || contents[3].Parts[0].Text != "Recovered prose." {
+		t.Fatalf("expected fallback to message.Content, got %#v", contents[3].Parts)
+	}
+}

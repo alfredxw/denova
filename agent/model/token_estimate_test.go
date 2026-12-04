@@ -56,3 +56,33 @@ func TestTextEstimateIncludesAttachmentInstructions(t *testing.T) {
 		t.Fatalf("document attachment estimate = %d, plain = %d", withDocument, plain)
 	}
 }
+
+func TestTextEstimateIncludesOpaqueProviderContinuationWithoutDoubleCounting(t *testing.T) {
+	narrative := "The ancient gate grinds open slowly under the lantern light."
+	plain := EstimateMessageTextTokens(agentschema.AssistantMessage(narrative, nil))
+
+	matching := agentschema.AssistantMessage(narrative, nil)
+	matching.Extra = map[string]any{
+		agentschema.ExtraKeyProviderContinuation: map[string]any{
+			"version": 1,
+			"payload": []map[string]any{{"type": "text", "text": narrative}},
+		},
+	}
+	if got := EstimateMessageTextTokens(matching); got != plain {
+		t.Fatalf("matching continuation double-counted tokens: got=%d want=%d", got, plain)
+	}
+
+	opaqueOnly := agentschema.AssistantMessage("", nil)
+	opaqueOnly.Extra = map[string]any{
+		agentschema.ExtraKeyProviderContinuation: map[string]any{
+			"version": 1,
+			"payload": []map[string]any{
+				{"type": "reasoning", "id": "rs_1", "encrypted_content": "abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789"},
+				{"type": "text", "text": narrative},
+			},
+		},
+	}
+	if got := EstimateMessageTextTokens(opaqueOnly); got <= plain {
+		t.Fatalf("opaque continuation estimate = %d, expected > plain %d", got, plain)
+	}
+}
