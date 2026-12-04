@@ -39,6 +39,7 @@ interface ChapterOutlineProps {
   revealRequest?: OutlineRevealRequest | null
   onSelectFile: (path: string) => void | Promise<void>
   onOpenLoreTab?: () => void | Promise<boolean | void>
+  onOpenInReference?: (path: string) => void
   onReferenceFile?: (path: string) => void
   onRevealFile?: (path: string) => void | Promise<void>
   onRenameItem?: (path: string, newName: string) => Promise<void>
@@ -74,6 +75,7 @@ export function ChapterOutline({
   revealRequest,
   onSelectFile,
   onOpenLoreTab,
+  onOpenInReference,
   onReferenceFile,
   onRevealFile,
   onRenameItem,
@@ -134,6 +136,7 @@ export function ChapterOutline({
   const callbackRef = useRef({
     onSelectFile,
     onOpenLoreTab,
+    onOpenInReference,
     onReferenceFile,
     onRevealFile,
     onRenameItem,
@@ -146,6 +149,7 @@ export function ChapterOutline({
   callbackRef.current = {
     onSelectFile,
     onOpenLoreTab,
+    onOpenInReference,
     onReferenceFile,
     onRevealFile,
     onRenameItem,
@@ -170,6 +174,9 @@ export function ChapterOutline({
 
   const handleSetChapterConfirmed = useCallback((path: string, confirmed: boolean) => {
     return callbackRef.current.onSetChapterConfirmed(path, confirmed)
+  }, [])
+  const handleOpenInReference = useCallback((path: string) => {
+    callbackRef.current.onOpenInReference?.(path)
   }, [])
   const handleReferenceFile = useCallback((path: string) => {
     callbackRef.current.onReferenceFile?.(path)
@@ -274,6 +281,7 @@ export function ChapterOutline({
   }, [latestChapterPath, locateChapter])
   const toggleHeaderPinned = useCallback(() => setHeaderPinned((pinned) => !pinned), [])
 
+  const stableOpenInReference = onOpenInReference ? handleOpenInReference : undefined
   const stableReferenceFile = onReferenceFile ? handleReferenceFile : undefined
   const stableRevealFile = onRevealFile ? handleRevealFile : undefined
   const stableRenameItem = onRenameItem ? handleRenameItem : undefined
@@ -313,6 +321,7 @@ export function ChapterOutline({
         onLocateLatestChapter={locateLatestChapter}
         onBackToTop={scrollToTop}
         onToggleHeaderPinned={toggleHeaderPinned}
+        onOpenInReference={stableOpenInReference}
         onReferenceFile={stableReferenceFile}
         onRevealFile={stableRevealFile}
         onRenameItem={stableRenameItem}
@@ -343,6 +352,7 @@ export function ChapterOutline({
                     document={latestChapterPlan}
                     selected={selectedFile === latestChapterPlan.path}
                     onSelectFile={handleSelectFileFromPanel}
+                    onOpenInReference={stableOpenInReference}
                     onReferenceFile={stableReferenceFile}
                     onRevealFile={stableRevealFile}
                     onRenameItem={stableRenameItem}
@@ -375,6 +385,7 @@ export function ChapterOutline({
                           document={plan}
                           selected={selectedFile === plan.path}
                           onSelectFile={handleSelectFileFromPanel}
+                          onOpenInReference={stableOpenInReference}
                           onReferenceFile={stableReferenceFile}
                           onRevealFile={stableRevealFile}
                           onRenameItem={stableRenameItem}
@@ -428,6 +439,7 @@ export function ChapterOutline({
         onScrollTopChange={handleScrollTopChange}
         onSelectFile={handleSelectFileFromPanel}
         onSetChapterConfirmed={handleSetChapterConfirmed}
+        onOpenInReference={stableOpenInReference}
         onReferenceFile={stableReferenceFile}
         onRevealFile={stableRevealFile}
         onRenameItem={stableRenameItem}
@@ -456,6 +468,7 @@ const PlanningListItem = memo(function PlanningListItem({
   document,
   selected,
   onSelectFile,
+  onOpenInReference,
   onReferenceFile,
   onRevealFile,
   onRenameItem,
@@ -464,6 +477,7 @@ const PlanningListItem = memo(function PlanningListItem({
   document: DocumentPreview
   selected: boolean
   onSelectFile: (path: string) => void | Promise<void>
+  onOpenInReference?: (path: string) => void
   onReferenceFile?: (path: string) => void
   onRevealFile?: (path: string) => void | Promise<void>
   onRenameItem?: (path: string, newName: string) => Promise<void>
@@ -472,6 +486,7 @@ const PlanningListItem = memo(function PlanningListItem({
   return (
     <OutlineFileActions
       path={document.path}
+      onOpenInReference={onOpenInReference}
       onReferenceFile={onReferenceFile}
       onRevealFile={onRevealFile}
       onRenameItem={onRenameItem}
@@ -484,7 +499,14 @@ const PlanningListItem = memo(function PlanningListItem({
             ? 'is-active border-[var(--nova-border)]'
             : 'border-transparent bg-[var(--nova-surface)]'
         }`}
-        onClick={() => onSelectFile(document.path)}
+        onClick={(event) => {
+          if (event.altKey && onOpenInReference) {
+            event.preventDefault()
+            onOpenInReference(document.path)
+            return
+          }
+          void onSelectFile(document.path)
+        }}
       >
         <div className="flex min-w-0 items-center gap-2">
           <FileText className={`h-3.5 w-3.5 shrink-0 ${selected ? 'text-[var(--nova-text)]' : 'text-[var(--nova-text-muted)]'}`} />

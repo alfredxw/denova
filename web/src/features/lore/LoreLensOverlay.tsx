@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react'
 import { createPortal } from 'react-dom'
-import { ArrowUpRight, Check, Copy } from 'lucide-react'
+import { ArrowUpRight, Check, Columns2, Copy } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -24,6 +24,8 @@ export interface LoreLensOverlayProps {
   /** Editable surfaces avoid intercepting plain taps on touch screens so typing stays uninterrupted. */
   editable?: boolean
   onOpenItem?: (id: string) => void
+  /** Writing-mode action that pins this Lore item in the side-by-side reference pane. */
+  onPinToReference?: (id: string) => void
   /** Optional Game-mode summary line reflecting live actor state for this Lore item. */
   getActorSummary?: (item: LoreItem) => string | null
 }
@@ -46,6 +48,7 @@ export function LoreLensOverlay({
   enabled,
   editable = false,
   onOpenItem,
+  onPinToReference,
   getActorSummary,
 }: LoreLensOverlayProps) {
   const { t } = useTranslation()
@@ -294,6 +297,21 @@ export function LoreLensOverlay({
           {copiedId === item.id ? <Check data-icon="inline-start" /> : <Copy data-icon="inline-start" />}
           {t(copiedId === item.id ? 'lore.lens.copied' : 'lore.lens.copyName')}
         </Button>
+        {onPinToReference ? (
+          <Button
+            type="button"
+            variant="ghost"
+            size="xs"
+            onClick={() => {
+              closePreview()
+              console.info('[lore-lens] pinning lore item to reference pane', { projectId, itemId: item.id })
+              onPinToReference(item.id)
+            }}
+          >
+            <Columns2 data-icon="inline-start" />
+            {t('lore.lens.pinToReference')}
+          </Button>
+        ) : null}
         {onOpenItem ? (
           <Button
             type="button"

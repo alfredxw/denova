@@ -42,6 +42,7 @@ interface ChapterOutlineListProps {
   onScrollTopChange: (scrollTop: number) => void
   onSelectFile: (path: string) => void
   onSetChapterConfirmed: (path: string, confirmed: boolean) => void | Promise<void>
+  onOpenInReference?: (path: string) => void
   onReferenceFile?: (path: string) => void
   onRevealFile?: (path: string) => void | Promise<void>
   onRenameItem?: (path: string, newName: string) => Promise<void>
@@ -73,6 +74,7 @@ interface ChapterOutlineListContext {
   onToggleVolume: (key: string) => void
   onSelectFile: (path: string) => void
   onSetChapterConfirmed: (path: string, confirmed: boolean) => void | Promise<void>
+  onOpenInReference?: (path: string) => void
   onReferenceFile?: (path: string) => void
   onRevealFile?: (path: string) => void | Promise<void>
   onRenameItem?: (path: string, newName: string) => Promise<void>
@@ -101,6 +103,7 @@ export const ChapterOutlineList = forwardRef<ChapterOutlineListHandle, ChapterOu
   onScrollTopChange,
   onSelectFile,
   onSetChapterConfirmed,
+  onOpenInReference,
   onReferenceFile,
   onRevealFile,
   onRenameItem,
@@ -147,13 +150,14 @@ export const ChapterOutlineList = forwardRef<ChapterOutlineListHandle, ChapterOu
     onToggleVolume,
     onSelectFile,
     onSetChapterConfirmed,
+    onOpenInReference,
     onReferenceFile,
     onRevealFile,
     onRenameItem,
     onDeleteItem,
     onCreateChapterInVolume,
     fileOperations,
-  }), [chapterCountLabel, fileOperations, header, onCreateChapterInVolume, onDeleteItem, onReferenceFile, onRenameItem, onRevealFile, onSelectFile, onSetChapterConfirmed, onToggleVolume, selectedFile])
+  }), [chapterCountLabel, fileOperations, header, onCreateChapterInVolume, onDeleteItem, onOpenInReference, onReferenceFile, onRenameItem, onRevealFile, onSelectFile, onSetChapterConfirmed, onToggleVolume, selectedFile])
 
   const handleScrollerRef = useCallback((element: HTMLElement | Window | null) => {
     scrollerRef.current = element instanceof HTMLElement ? element : null
@@ -233,6 +237,7 @@ function renderChapterOutlineRow(_index: number, row: ChapterOutlineRow, context
         active={context.selectedFile === chapter.path}
         onSelectFile={context.onSelectFile}
         onSetChapterConfirmed={context.onSetChapterConfirmed}
+        onOpenInReference={context.onOpenInReference}
         onReferenceFile={context.onReferenceFile}
         onRevealFile={context.onRevealFile}
         onRenameItem={context.onRenameItem}

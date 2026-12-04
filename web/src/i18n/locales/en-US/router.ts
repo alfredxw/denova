@@ -15,6 +15,8 @@ const router = {
   'router.chooseFile': 'Choose a file from the left tree, or open Book Management to choose a book',
   'router.hideOutline': 'Hide Directory',
   'router.showOutline': 'Show Directory',
+  'router.hideReferencePane': 'Hide Reference Pane',
+  'router.showReferencePane': 'Show Reference Pane',
   'router.hideAgent': 'Hide Writing Agent',
   'router.showAgent': 'Show Writing Agent',
 } as const

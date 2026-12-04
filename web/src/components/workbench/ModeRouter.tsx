@@ -26,6 +26,11 @@ import { useDocumentReview } from '@/features/document-review/use-document-revie
 import { useLoreCategories } from '@/features/lore/use-lore-categories'
 import { loreImportanceLabel, loreLoadModeLabel, loreTypeLabel } from '@/features/lore/options'
 import { tabKey } from './TabController'
+import {
+  EMPTY_REFERENCE_PANE_STATE,
+  currentReferenceTarget,
+  type WritingReferenceTarget,
+} from './reference-pane-state'
 import { WorkbenchShell } from './WorkbenchShell'
 import { useWorkbenchRouteHost, WorkbenchRouteLayer, workbenchLoadingOptions } from './WorkbenchRouteHost'
 import { flattenFileTree } from './workbench-utils'
@@ -185,6 +190,15 @@ export function ModeRouter(props: ModeRouterProps) {
     onOpenGlobalSearch,
     onSnapshotCreated,
     onDismissNotice,
+    referencePaneState = EMPTY_REFERENCE_PANE_STATE,
+    referenceFileLoadStatus = 'idle',
+    onToggleReferencePane,
+    onOpenReferenceTarget,
+    onNavigateReferenceHistory,
+    onSwapReferenceWithPrimary,
+    onCloseReferencePane,
+    onRetryReferenceFile,
+    onRegisterWritingCenterWidthGetter,
   } = props
   // Keep conversion previews alive when responsive layout remounts the sidebar.
   const [structureBook, setStructureBook] = useState<Pick<BookRecord, 'project_id' | 'name'> | null>(null)
@@ -603,14 +617,30 @@ export function ModeRouter(props: ModeRouterProps) {
     })
     if (targetId) recordRecentCommandId(projectId, targetId)
   }, [activeLoreId, activeStoryId, mode, projectId, selectedFile, settingsOpen])
+  const openFileInReference = useCallback((path: string) => {
+    onOpenReferenceTarget?.({ kind: 'file', path })
+  }, [onOpenReferenceTarget])
+  const swapReferenceWithPrimary = useCallback(async (target: WritingReferenceTarget) => {
+    if (target.kind === 'lore-item') {
+      openToolNavigationTarget({ kind: 'lore_item', id: target.itemId })
+      return
+    }
+    await onSwapReferenceWithPrimary?.(target)
+  }, [onSwapReferenceWithPrimary, openToolNavigationTarget])
+  const activeReferenceTarget = currentReferenceTarget(referencePaneState)
+  const swapActiveReferenceTarget = useCallback(() => {
+    if (activeReferenceTarget) void swapReferenceWithPrimary(activeReferenceTarget)
+  }, [activeReferenceTarget, swapReferenceWithPrimary])
   const writingInfoActions = useMemo(() => (
     <IdeWritingInfoActions
       projectVisible={projectVisible}
+      referencePaneOpen={referencePaneState.open}
       aiVisible={aiVisible}
       onToggleProjectVisible={onToggleProjectVisible}
+      onToggleReferencePane={onToggleReferencePane}
       onToggleAgent={toggleAgent}
     />
-  ), [aiVisible, onToggleProjectVisible, projectVisible, toggleAgent])
+  ), [aiVisible, onToggleProjectVisible, onToggleReferencePane, projectVisible, referencePaneState.open, toggleAgent])
   const openReviewFile = useCallback(async (path: string) => {
     const navigated = await selectWorkspacePath(path)
     if (navigated !== false) closeChangeReview()
@@ -742,6 +772,7 @@ export function ModeRouter(props: ModeRouterProps) {
       onSetSidebarView={onSetSidebarView}
       onSelectOutlineFile={selectOutlineFile}
       onOpenLoreTab={onOpenLoreTab}
+      onOpenInReference={onOpenReferenceTarget ? openFileInReference : undefined}
       onReferenceFile={onReferenceFile}
       onRevealFile={revealFileInProject}
       onRenameItem={onRenameItem}
@@ -794,6 +825,9 @@ export function ModeRouter(props: ModeRouterProps) {
         toolNavigationIntent={toolNavigationIntent}
         readingTypography={readingTypography}
         loreEmpty={loreEmpty}
+        loreItems={loreItems}
+        referencePaneState={referencePaneState}
+        referenceFileLoadStatus={referenceFileLoadStatus}
         onToggleAgent={toggleAgent}
         onCloseReview={closeChangeReview}
         onOpenReviewFile={openReviewFile}
@@ -805,7 +839,14 @@ export function ModeRouter(props: ModeRouterProps) {
         onMoveTab={onMoveTab}
         onEditorFlushHandlerChange={onEditorFlushHandlerChange}
         onOpenLoreLibrary={openLoreLibrary}
+        onReferenceFile={onReferenceFile}
         onReferenceLoreItem={referenceLoreFromWorkspace}
+        onOpenReferenceTarget={onOpenReferenceTarget}
+        onNavigateReferenceHistory={onNavigateReferenceHistory}
+        onSwapReferenceWithPrimary={swapReferenceWithPrimary}
+        onCloseReferencePane={onCloseReferencePane}
+        onRetryReferenceFile={onRetryReferenceFile}
+        onRegisterCenterWidthGetter={onRegisterWritingCenterWidthGetter}
         onSelectFile={selectWorkspacePath}
         onSaveCurrentFile={onSaveCurrentFile}
         onQuoteSelection={onQuoteSelection}
@@ -959,6 +1000,11 @@ export function ModeRouter(props: ModeRouterProps) {
           onOpenGlobalSearch={openGlobalSearchWithQuery}
           onToggleWritingSidebar={onToggleProjectVisible}
           onToggleWritingAgent={toggleAgent}
+          referencePaneOpen={referencePaneState.open}
+          canSwapReferencePane={Boolean(activeReferenceTarget)}
+          onToggleReferencePane={onToggleReferencePane}
+          onSwapReferencePane={swapActiveReferenceTarget}
+          onOpenFileInReference={onOpenReferenceTarget ? openFileInReference : undefined}
           onToggleInteractiveRightPanel={onToggleInteractiveRightPanel}
           onNavigateInteractive={navigateInteractive}
           onBeforeNavigate={flushBeforeWorkspaceSwitch}

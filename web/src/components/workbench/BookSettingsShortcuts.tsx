@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useState } from 'react'
+import { useEffect, useId, useMemo, useState, type MouseEvent } from 'react'
 import { DndContext, PointerSensor, closestCenter, useSensor, useSensors, type DragEndEvent } from '@dnd-kit/core'
 import { SortableContext, arrayMove, useSortable, verticalListSortingStrategy } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
@@ -58,6 +58,7 @@ interface BookSettingsShortcutsProps {
   backToTopAvailable?: boolean
   onLocateLatestChapter?: () => void
   onBackToTop?: () => void
+  onOpenInReference?: (path: string) => void
   onReferenceFile?: (path: string) => void
   onRevealFile?: (path: string) => void | Promise<void>
   onRenameItem?: (path: string, newName: string) => Promise<void>
@@ -82,6 +83,7 @@ export function BookSettingsShortcuts({
   backToTopAvailable = false,
   onLocateLatestChapter,
   onBackToTop,
+  onOpenInReference,
   onReferenceFile,
   onRevealFile,
   onRenameItem,
@@ -122,7 +124,7 @@ export function BookSettingsShortcuts({
     setPinnedPaths((current) => current.includes(path) ? current.filter((item) => item !== path) : [...current, path])
   }
 
-  const selectItem = (item: BookSettingItem) => {
+  const selectItem = (item: BookSettingItem, event?: MouseEvent<HTMLButtonElement>) => {
     if (item.kind === 'lore') {
       setMissingItem(null)
       void onOpenLoreTab?.()
@@ -133,6 +135,11 @@ export function BookSettingsShortcuts({
       return
     }
     setMissingItem(null)
+    if (event?.altKey && onOpenInReference) {
+      event.preventDefault()
+      onOpenInReference(item.path)
+      return
+    }
     void onSelectFile(item.path)
   }
 
@@ -241,7 +248,7 @@ export function BookSettingsShortcuts({
                 data-book-setting-state={item.exists ? 'ready' : 'missing'}
                 aria-label={item.kind === 'file' && !item.exists ? t('planning.bookSettingMissingTooltip', { title: item.title, path: item.path }) : undefined}
                 className={`nova-nav-item relative w-full max-w-full px-2.5 py-1 text-center text-[11px] font-medium ${selected ? 'is-active' : item.exists ? 'bg-[var(--nova-surface-2)] text-[var(--nova-text-muted)]' : 'border border-dashed border-[color-mix(in_srgb,var(--nova-warning)_45%,var(--nova-border))] bg-[color-mix(in_srgb,var(--nova-warning-bg)_42%,var(--nova-surface-2))] text-[var(--nova-text-muted)] hover:border-[var(--nova-warning)] hover:bg-[var(--nova-warning-bg)]'}`}
-                onClick={() => selectItem(item)}
+                onClick={(event) => selectItem(item, event)}
               >
                 <span className="flex items-center justify-center gap-1 truncate">
                   {item.kind === 'lore' ? <BookMarked aria-hidden="true" className="h-3 w-3 shrink-0 text-emerald-500" /> : null}
@@ -256,6 +263,7 @@ export function BookSettingsShortcuts({
                 key={bookSettingPinKey(item)}
                 path={item.path}
                 showTrigger={false}
+                onOpenInReference={item.exists ? onOpenInReference : undefined}
                 onReferenceFile={item.exists ? onReferenceFile : undefined}
                 onRevealFile={item.exists ? onRevealFile : undefined}
                 onRenameItem={item.exists ? onRenameItem : undefined}

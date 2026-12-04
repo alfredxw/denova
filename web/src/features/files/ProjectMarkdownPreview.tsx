@@ -7,10 +7,11 @@ interface ProjectMarkdownPreviewProps {
   path: string
   content: string
   onOpenFile: (path: string) => void
+  className?: string
 }
 
 /** Safe Markdown preview with project-relative images and file navigation. */
-export function ProjectMarkdownPreview({ projectId, path, content, onOpenFile }: ProjectMarkdownPreviewProps) {
+export function ProjectMarkdownPreview({ projectId, path, content, onOpenFile, className }: ProjectMarkdownPreviewProps) {
   const components = useMemo<MarkdownRendererComponents>(() => ({
     a: ({ href, children, node: _node, ...props }) => {
       const projectPath = resolveMarkdownProjectPath(path, href)
@@ -43,8 +44,8 @@ export function ProjectMarkdownPreview({ projectId, path, content, onOpenFile }:
   }), [onOpenFile, path, projectId])
 
   return (
-    <div className="min-h-0 flex-1 overflow-y-auto bg-[var(--nova-bg)] px-5 py-5 sm:px-7">
-      <ThemedMarkdownRenderer content={content} components={components} className="mx-auto max-w-4xl text-sm leading-6" />
+    <div className={className || 'min-h-0 flex-1 overflow-y-auto bg-[var(--nova-bg)] px-5 py-5 sm:px-7'}>
+      <ThemedMarkdownRenderer content={content} components={components} className="mx-auto max-w-4xl text-sm leading-7" />
     </div>
   )
 }

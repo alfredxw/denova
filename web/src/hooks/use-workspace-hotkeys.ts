@@ -9,6 +9,7 @@ interface WorkspaceHotkeysOptions {
   onGenerate?: () => void
   onOpenDiff?: () => void
   onToggleRightPanel?: () => void
+  onToggleReferencePane?: () => void
 }
 
 /** Registers global workbench shortcuts and forwards events without owning business APIs. */
@@ -19,6 +20,7 @@ export function useWorkspaceHotkeys({
   onGenerate,
   onOpenDiff,
   onToggleRightPanel,
+  onToggleReferencePane,
 }: WorkspaceHotkeysOptions) {
   const shouldSkipWorkspaceAction = (event: KeyboardEvent) => {
     return isEditableTarget(event.target) || isNativeTextEditingShortcut(event)
@@ -39,6 +41,22 @@ export function useWorkspaceHotkeys({
     window.addEventListener('keydown', handleKeyDown, { capture: true })
     return () => window.removeEventListener('keydown', handleKeyDown, { capture: true })
   }, [onOpenCommand])
+
+  // Capture Cmd/Ctrl+\ globally so editable surfaces (TipTap, Monaco, textarea)
+  // never swallow the split-reference toggle while IME composition remains intact.
+  useEffect(() => {
+    if (!onToggleReferencePane) return
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (isComposingKeyboardEvent(event)) return
+      if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey) return
+      if (event.code !== 'Backslash' && event.key !== '\\') return
+      event.preventDefault()
+      event.stopPropagation()
+      onToggleReferencePane()
+    }
+    window.addEventListener('keydown', handleKeyDown, { capture: true })
+    return () => window.removeEventListener('keydown', handleKeyDown, { capture: true })
+  }, [onToggleReferencePane])
 
   useHotkeys('meta+s, ctrl+s', (event) => {
     event.preventDefault()

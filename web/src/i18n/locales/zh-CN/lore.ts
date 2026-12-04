@@ -121,6 +121,7 @@ const lore = {
   'lore.lens.copyName': '复制名称',
   'lore.lens.copied': '已复制',
   'lore.lens.openItem': '打开资料',
+  'lore.lens.pinToReference': '固定到对照屏',
   'lore.lens.quickCreateTitle': '存为资料',
   'lore.lens.quickCreateBriefPlaceholder': '可选：一句话概括该设定，悬浮速览时将直接显示',
   'lore.lens.quickCreateSubmit': '创建资料',

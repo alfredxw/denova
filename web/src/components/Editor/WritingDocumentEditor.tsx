@@ -107,6 +107,8 @@ export interface WritingDocumentEditorProps {
   onOpenOutline?: () => void
   /** Optional pre-loaded Lore items; falls back to the shared project Lore cache when omitted. */
   loreItems?: readonly LoreItem[]
+  /** Pins a Lore entity preview into the side-by-side reference pane. */
+  onPinLoreToReference?: (itemId: string) => void
 }
 
 interface EditorSearchIntent {
@@ -140,6 +142,7 @@ export function WritingDocumentEditor({
   readingTypography,
   onOpenOutline,
   loreItems: providedLoreItems,
+  onPinLoreToReference,
 }: WritingDocumentEditorProps) {
   const { t } = useTranslation()
   const navigation = useToolNavigation()
@@ -876,6 +879,7 @@ export function WritingDocumentEditor({
               enabled={settings.loreLensEnabled && editorMode === 'document'}
               editable
               onOpenItem={openLoreItem}
+              onPinToReference={onPinLoreToReference}
             />
           ) : null}
           reviewAnnotations={editor && fileName && documentReview && documentReviewTarget && documentCommentsAvailable ? (

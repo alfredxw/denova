@@ -2,7 +2,7 @@ import { useIsMobile } from '@/hooks/useIsMobile'
 import { Button } from '@/components/ui/button'
 import { TabsTrigger } from '@/components/ui/tabs'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
-import { ArrowLeft, ArrowRight, BookMarked, Bot, Ellipsis, Pin, PinOff, X } from 'lucide-react'
+import { ArrowLeft, ArrowRight, BookMarked, Bot, Columns2, Ellipsis, Pin, PinOff, X } from 'lucide-react'
 import type { ReactNode } from 'react'
 import { SortableContext, horizontalListSortingStrategy } from '@dnd-kit/sortable'
 import { useTranslation } from 'react-i18next'
@@ -189,6 +189,7 @@ interface TabControllerProps {
   onCloseTab: (tab: Tab) => void
   onTogglePin: (tab: Tab) => void
   onMoveTab: (sourceKey: string, targetKey: string) => void
+  onOpenInReference?: (tab: Tab) => void
 }
 
 export function TabController({
@@ -200,6 +201,7 @@ export function TabController({
   onCloseTab,
   onTogglePin,
   onMoveTab,
+  onOpenInReference,
 }: TabControllerProps) {
   const { t } = useTranslation()
   const isMobile = useIsMobile()
@@ -221,6 +223,7 @@ export function TabController({
             <DropdownMenuSeparator />
             <DropdownMenuGroup>
               {activeTab.kind !== 'subagent' && <DropdownMenuItem onSelect={() => onTogglePin(activeTab)}>{activeTab.pinned ? <PinOff /> : <Pin />}{t(activeTab.pinned ? 'tab.unpin' : 'tab.pin')}</DropdownMenuItem>}
+              {activeTab.kind === 'file' && onOpenInReference ? <DropdownMenuItem onSelect={() => onOpenInReference(activeTab)}><Columns2 />{t('tab.openInReference')}</DropdownMenuItem> : null}
               <DropdownMenuItem disabled={activeIndex === 0 || !!tabs[activeIndex - 1]?.pinned !== !!activeTab.pinned} onSelect={() => onMoveTab(activeTabKey!, tabKey(tabs[activeIndex - 1]))}><ArrowLeft />{t('tab.moveLeft')}</DropdownMenuItem>
               <DropdownMenuItem disabled={activeIndex === tabs.length - 1 || !!tabs[activeIndex + 1]?.pinned !== !!activeTab.pinned} onSelect={() => onMoveTab(activeTabKey!, tabKey(tabs[activeIndex + 1]))}><ArrowRight />{t('tab.moveRight')}</DropdownMenuItem>
             </DropdownMenuGroup>
@@ -306,6 +309,12 @@ export function TabController({
                             {tab.pinned ? <PinOff /> : <Pin />}
                             {t(tab.pinned ? 'tab.unpin' : 'tab.pin')}
                           </ContextMenuItem>
+                          {tab.kind === 'file' && onOpenInReference ? (
+                            <ContextMenuItem onSelect={() => onOpenInReference(tab)}>
+                              <Columns2 />
+                              {t('tab.openInReference')}
+                            </ContextMenuItem>
+                          ) : null}
                           <ContextMenuSeparator />
                         </>
                       ) : null}

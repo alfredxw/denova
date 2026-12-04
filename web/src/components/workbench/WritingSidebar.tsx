@@ -33,6 +33,7 @@ interface WritingSidebarProps {
   onSetSidebarView: (view: 'outline' | 'files' | 'search') => void
   onSelectOutlineFile: (path: string) => boolean | void | Promise<boolean | void>
   onOpenLoreTab: () => Promise<boolean>
+  onOpenInReference?: (path: string) => void
   onReferenceFile: (path: string) => void
   onRevealFile: (path: string) => void | Promise<void>
   onRenameItem: (path: string, newName: string) => Promise<void>
@@ -71,6 +72,7 @@ export const WritingSidebar = memo(function WritingSidebar({
   onSetSidebarView,
   onSelectOutlineFile,
   onOpenLoreTab,
+  onOpenInReference,
   onReferenceFile,
   onRevealFile,
   onRenameItem,
@@ -129,6 +131,7 @@ export const WritingSidebar = memo(function WritingSidebar({
             revealRequest={revealRequest}
             onSelectFile={async (path) => { const accepted = await onSelectOutlineFile(path); if (accepted !== false) { showMobileWritingView('editor'); closeMobilePanes() } }}
             onOpenLoreTab={async () => { const accepted = await onOpenLoreTab(); if (accepted) { showMobileWritingView('editor'); closeMobilePanes() } return accepted }}
+            onOpenInReference={onOpenInReference ? (path) => { onOpenInReference(path); closeMobilePanes() } : undefined}
             onReferenceFile={onReferenceFile}
             onRevealFile={onRevealFile}
             onRenameItem={onRenameItem}

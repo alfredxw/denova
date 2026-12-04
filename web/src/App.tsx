@@ -36,6 +36,13 @@ import {
 } from '@/components/workbench/TabController'
 import type { AgentSubAgentSessionTarget } from '@/components/Chat/AgentSubAgentSessionPanel'
 import { ModeRouter } from '@/components/workbench/ModeRouter'
+import {
+  EMPTY_REFERENCE_PANE_STATE,
+  currentReferenceTarget,
+  rewriteReferencePanePaths,
+  type WritingReferencePaneState,
+} from '@/components/workbench/reference-pane-state'
+import { useWritingReferencePane } from '@/components/workbench/use-writing-reference-pane'
 import type { EditorFlushHandler } from '@/components/Editor/useEditorDraftPersistence'
 import {
   CharacterCardImportDialog,
@@ -89,6 +96,7 @@ function App() {
   }, [])
   const [openTabs, setOpenTabs] = useState<Tab[]>([])
   const [activeTabKey, setActiveTabKey] = useState<string | null>(null)
+  const [referencePaneState, setReferencePaneState] = useState<WritingReferencePaneState>(EMPTY_REFERENCE_PANE_STATE)
   const [maxOpenTabs, setMaxOpenTabs] = useState<number>(MAX_OPEN_TABS_FALLBACK)
   const [editorAutoSaveEnabled, setEditorAutoSaveEnabled] = useState(AUTO_SAVE_ENABLED_FALLBACK)
   const [editorAutoSaveDelayMs, setEditorAutoSaveDelayMs] = useState(AUTO_SAVE_DELAY_FALLBACK_MS)
@@ -141,10 +149,17 @@ function App() {
     setLastCreationRoute(contentMode)
   }, [mode])
 
-  const retainedFilePaths = useMemo(() => openTabs.flatMap(tab => tab.kind === 'file' ? [tab.path] : []), [openTabs])
+  const retainedFilePaths = useMemo(() => {
+    const paths = openTabs.flatMap(tab => tab.kind === 'file' ? [tab.path] : [])
+    const refTarget = referencePaneState.open ? currentReferenceTarget(referencePaneState) : null
+    if (refTarget?.kind === 'file' && !paths.includes(refTarget.path)) {
+      paths.push(refTarget.path)
+    }
+    return paths
+  }, [openTabs, referencePaneState])
   const {
     tree, loading, selectedFile, fileDocument, fileDocuments, workspace, projectId, workspaceLoaded, summary, books, booksLoaded, bookSortMode,
-    selectFile, clearSelectedFile, saveFileDraft, createItem, deleteItem, renameItem, copyItem, moveItem,
+    selectFile, ensureFileDocument, clearSelectedFile, saveFileDraft, createItem, deleteItem, renameItem, copyItem, moveItem,
     refresh, refreshSummary, refreshAfterAgentFileChange, refreshAll, refreshBooks,
   } = useWorkspace({ retainedFilePaths })
   useAnalyticsActivity(settingsOpen || !analyticsReady, Boolean(selectedFile))
@@ -503,6 +518,7 @@ function App() {
       if (tab.path.startsWith(`${path}/`)) return { ...tab, path: `${newPath}${tab.path.slice(path.length)}` }
       return tab
     })))
+    setReferencePaneState((current) => rewriteReferencePanePaths(current, path, newPath))
     notifyVersionChange()
     notifyProjectStructureChange()
   }, [flushEditorDraft, notifyProjectStructureChange, notifyVersionChange, renameItem, selectedFile])
@@ -522,6 +538,7 @@ function App() {
       if (tab.path.startsWith(`${from}/`)) return { ...tab, path: `${to}${tab.path.slice(from.length)}` }
       return tab
     })))
+    setReferencePaneState((current) => rewriteReferencePanePaths(current, from, to))
     notifyVersionChange()
     notifyProjectStructureChange()
   }, [flushEditorDraft, moveItem, notifyProjectStructureChange, notifyVersionChange, selectedFile])
@@ -545,6 +562,24 @@ function App() {
     setActiveTabKey(key)
     return true
   }, [activeTabKey, flushEditorDraft, limitTabs, selectFile, selectedFile, setSelectedChapterId])
+
+  const writingReferencePane = useWritingReferencePane({
+    projectId,
+    state: referencePaneState,
+    setState: setReferencePaneState,
+    summary,
+    selectedFile,
+    loreItems,
+    fileDocuments,
+    ensureFileDocument,
+    selectPrimaryFile: handleSelectFile,
+    outlineVisible: projectVisible,
+    setOutlineVisible: setProjectVisible,
+  })
+  const handleToggleProjectVisible = useCallback(() => {
+    writingReferencePane.clearAutoCollapsedOutline()
+    toggleProjectVisible()
+  }, [toggleProjectVisible, writingReferencePane])
 
   const handleOpenLoreTab = useCallback(async () => {
     const key = tabKey({ kind: 'lore' })
@@ -939,6 +974,9 @@ function App() {
       }
       if (mode === 'ide') handleSetRightPanel(rightPanel ? null : 'ai')
     },
+    onToggleReferencePane: () => {
+      if (mode === 'ide' && !settingsOpen) writingReferencePane.togglePane()
+    },
   })
 
   return (
@@ -1000,7 +1038,7 @@ function App() {
         isLoadingEarlierHistory={isLoadingEarlierHistory}
         onSetMode={handleSetMode}
         onToggleActivityBarExpanded={toggleActivityBarExpanded}
-        onToggleProjectVisible={toggleProjectVisible}
+        onToggleProjectVisible={handleToggleProjectVisible}
         onSetRightPanel={handleSetRightPanel}
         onToggleSettings={toggleSettings}
         onCloseSettings={closeSettings}
@@ -1063,6 +1101,15 @@ function App() {
         onContinueWriting={continueWriting}
         onOpenGlobalSearch={handleOpenGlobalSearch}
         onSnapshotCreated={() => setVersionRefreshSignal((value) => value + 1)}
+        referencePaneState={referencePaneState}
+        referenceFileLoadStatus={writingReferencePane.fileLoadStatus}
+        onToggleReferencePane={writingReferencePane.togglePane}
+        onOpenReferenceTarget={writingReferencePane.openTarget}
+        onNavigateReferenceHistory={writingReferencePane.navigateHistory}
+        onSwapReferenceWithPrimary={writingReferencePane.swapWithPrimary}
+        onCloseReferencePane={writingReferencePane.closePane}
+        onRetryReferenceFile={writingReferencePane.retryFileLoad}
+        onRegisterWritingCenterWidthGetter={writingReferencePane.registerCenterWidthGetter}
       />
       <CharacterCardImportDialog
         open={characterCardDialogOpen}

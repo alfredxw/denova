@@ -3,12 +3,14 @@ import { useQuery } from '@tanstack/react-query'
 import { useTheme } from 'next-themes'
 import { useTranslation } from 'react-i18next'
 import {
+  ArrowLeftRight,
   BarChart3,
   BookMarked,
   BookOpen,
   Bot,
   Camera,
   Clock3,
+  Columns2,
   Database,
   Eye,
   FileText,
@@ -138,6 +140,11 @@ export interface WorkbenchCommandPaletteProps {
   onOpenGlobalSearch: (initialQuery?: string) => void
   onToggleWritingSidebar: () => void
   onToggleWritingAgent: () => void
+  referencePaneOpen?: boolean
+  canSwapReferencePane?: boolean
+  onToggleReferencePane?: () => void
+  onSwapReferencePane?: () => void
+  onOpenFileInReference?: (path: string) => void
   onToggleInteractiveRightPanel: () => void
   onNavigateInteractive: (intent: Omit<InteractiveNavigationIntent, 'nonce'>) => void
   onBeforeNavigate?: () => Promise<boolean>
@@ -169,6 +176,11 @@ export function WorkbenchCommandPalette({
   onOpenGlobalSearch,
   onToggleWritingSidebar,
   onToggleWritingAgent,
+  referencePaneOpen = false,
+  canSwapReferencePane = false,
+  onToggleReferencePane,
+  onSwapReferencePane,
+  onOpenFileInReference,
   onToggleInteractiveRightPanel,
   onNavigateInteractive,
   onBeforeNavigate,
@@ -319,6 +331,53 @@ export function WorkbenchCommandPalette({
           onSelect: onToggleWritingSidebar,
         },
       )
+      if (onToggleReferencePane) {
+        items.push({
+          id: 'action:toggle-reference-pane',
+          group: 'actions',
+          scope: 'commands',
+          title: t('command.toggleReferencePane'),
+          shortcut: `${modKey}\\`,
+          keywords: ['split', 'reference', 'side', 'pane', '分屏', '对照', '参考'],
+          icon: <Columns2 className="h-4 w-4" />,
+          onSelect: onToggleReferencePane,
+        })
+      }
+      if (referencePaneOpen && canSwapReferencePane && onSwapReferencePane) {
+        items.push({
+          id: 'action:swap-reference-pane',
+          group: 'actions',
+          scope: 'commands',
+          title: t('command.swapReferencePane'),
+          keywords: ['swap', 'split', 'reference', 'edit', '互换', '交换', '分屏', '对照'],
+          icon: <ArrowLeftRight className="h-4 w-4" />,
+          onSelect: onSwapReferencePane,
+        })
+      }
+      if (onOpenFileInReference && summary?.outline?.path) {
+        const outlinePath = summary.outline.path
+        items.push({
+          id: 'action:reference-outline',
+          group: 'actions',
+          scope: 'commands',
+          title: t('command.openOutlineInReference'),
+          keywords: ['split', 'reference', 'outline', '分屏', '对照', '大纲', '长期大纲'],
+          icon: <Columns2 className="h-4 w-4" />,
+          onSelect: () => onOpenFileInReference(outlinePath),
+        })
+      }
+      const latestPlanPath = summary?.chapter_plans?.[summary.chapter_plans.length - 1]?.path
+      if (onOpenFileInReference && latestPlanPath) {
+        items.push({
+          id: 'action:reference-latest-plan',
+          group: 'actions',
+          scope: 'commands',
+          title: t('command.openLatestPlanInReference'),
+          keywords: ['split', 'reference', 'plan', '分屏', '对照', '细纲', '章纲'],
+          icon: <Columns2 className="h-4 w-4" />,
+          onSelect: () => onOpenFileInReference(latestPlanPath),
+        })
+      }
       if (localAccess && projectId && openPluginLauncher) {
         items.push({
           id: 'action:plugin-writing',
@@ -696,6 +755,7 @@ export function WorkbenchCommandPalette({
   }, [
     activeStoryId,
     books,
+    canSwapReferencePane,
     categoryNameById,
     currentBranchId,
     currentStoryId,
@@ -711,11 +771,14 @@ export function WorkbenchCommandPalette({
     onCloseSettings,
     onContinueWriting,
     onNavigateInteractive,
+    onOpenFileInReference,
     onOpenGlobalSearch,
     onQuickSwitchBook,
     onSave,
     onSnapshotCreated,
+    onSwapReferencePane,
     onToggleInteractiveRightPanel,
+    onToggleReferencePane,
     onToggleSettings,
     onToggleWritingAgent,
     onToggleWritingSidebar,
@@ -724,6 +787,7 @@ export function WorkbenchCommandPalette({
     openRoute,
     pluginPages,
     projectId,
+    referencePaneOpen,
     resolvedTheme,
     runWithFlush,
     selectedFile,

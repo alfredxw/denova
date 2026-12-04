@@ -121,6 +121,7 @@ const lore = {
   'lore.lens.copyName': 'Copy name',
   'lore.lens.copied': 'Copied',
   'lore.lens.openItem': 'Open Lore',
+  'lore.lens.pinToReference': 'Pin to Reference',
   'lore.lens.quickCreateTitle': 'Save as Lore',
   'lore.lens.quickCreateBriefPlaceholder': 'Optional: one-line summary shown in hover previews',
   'lore.lens.quickCreateSubmit': 'Create Lore',

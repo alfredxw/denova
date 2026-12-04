@@ -1,5 +1,5 @@
 import { useCallback, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react'
-import { AtSign, Copy, CopyPlus, FilePlus2, FolderOpen, FolderSearch, MoreHorizontal, Pencil, Trash2 } from 'lucide-react'
+import { AtSign, Columns2, Copy, CopyPlus, FilePlus2, FolderOpen, FolderSearch, MoreHorizontal, Pencil, Trash2 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { toast } from '@/lib/toast'
 import {
@@ -31,6 +31,7 @@ interface OutlineFileActionsProps {
   triggerPlacement?: 'center' | 'top'
   showTrigger?: boolean
   fileOperations?: OutlineFileMenuOperations
+  onOpenInReference?: (path: string) => void
   onReferenceFile?: (path: string) => void
   onRevealFile?: (path: string) => void | Promise<void>
   onRenameItem?: (path: string, newName: string) => Promise<void>
@@ -57,6 +58,7 @@ export function OutlineFileActions({
   triggerPlacement = 'center',
   showTrigger = true,
   fileOperations,
+  onOpenInReference,
   onReferenceFile,
   onRevealFile,
   onRenameItem,
@@ -108,8 +110,9 @@ export function OutlineFileActions({
   const actions = compactActions([
     ...(onCreateChapter ? [{ label: t(createChapterLabel || 'planning.create.inVolume'), icon: <FilePlus2 className="h-3.5 w-3.5" />, onSelect: () => onCreateChapter(path) }] : []),
     ...(onCreateChapter ? [{ separator: true }] : []),
+    ...(onOpenInReference ? [{ label: t('sidebar.openInReference'), icon: <Columns2 className="h-3.5 w-3.5" />, onSelect: () => onOpenInReference(path) }] : []),
     ...(onReferenceFile ? [{ label: t('sidebar.referenceToChat'), icon: <AtSign className="h-3.5 w-3.5" />, onSelect: () => onReferenceFile(path) }] : []),
-    ...(onReferenceFile && commonActions.length > 0 ? [{ separator: true }] : []),
+    ...((onOpenInReference || onReferenceFile) && commonActions.length > 0 ? [{ separator: true }] : []),
     ...commonActions,
     ...(onRenameItem || onDeleteItem ? [{ separator: true }] : []),
     ...(onRenameItem ? [{ label: t('sidebar.renameFile'), icon: <Pencil className="h-3.5 w-3.5" />, onSelect: () => setRenameOpen(true) }] : []),

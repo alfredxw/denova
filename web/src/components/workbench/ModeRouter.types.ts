@@ -19,6 +19,8 @@ import type { AgentPartRef } from '@/lib/agent-message-view'
 import type { AgentUIMessage } from '@/lib/agent-ui'
 import type { RightPanel, WorkspaceMode } from '@/stores/workspace-store'
 import type { Tab } from './TabController'
+import type { WritingReferencePaneState, WritingReferenceTarget } from './reference-pane-state'
+import type { ReferenceFileLoadStatus } from './WritingReferencePane'
 import type { WorkspaceChangeMetadata } from '@/features/changes/types'
 import type { ProjectFileDocument } from '@/lib/api-client/project-files'
 import type { AgentChatConversationState } from '@/features/agent-chat/AgentChatConversationTab'
@@ -144,4 +146,13 @@ export interface ModeRouterProps {
   onOpenGlobalSearch?: () => void
   onSnapshotCreated?: () => void
   onDismissNotice?: () => void
+  referencePaneState?: WritingReferencePaneState
+  referenceFileLoadStatus?: ReferenceFileLoadStatus
+  onToggleReferencePane?: () => void
+  onOpenReferenceTarget?: (target: WritingReferenceTarget) => void
+  onNavigateReferenceHistory?: (direction: -1 | 1) => void
+  onSwapReferenceWithPrimary?: (target: WritingReferenceTarget) => void | Promise<void>
+  onCloseReferencePane?: () => void
+  onRetryReferenceFile?: (path: string) => void
+  onRegisterWritingCenterWidthGetter?: (getter: (() => number) | null) => void
 }

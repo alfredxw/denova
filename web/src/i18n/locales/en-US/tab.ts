@@ -7,6 +7,7 @@ const tab = {
   'tab.closeCurrent': 'Close',
   'tab.pin': 'Pin tab',
   'tab.unpin': 'Unpin',
+  'tab.openInReference': 'Open in Reference Pane',
   'tab.lore': 'Lore',
   'tab.loreTitle': 'Story lore',
   'tab.reorderRole': 'sortable tab',

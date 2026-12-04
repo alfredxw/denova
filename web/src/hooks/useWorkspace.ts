@@ -426,6 +426,44 @@ export function useWorkspace(options: UseWorkspaceOptions = {}) {
     }
   }, [beginFileRead, cacheFileDocument, isLatestFileRead, recordFileVersion, setFileDocument])
 
+  /** Load one file into the shared cache without altering the primary editor selection. */
+  const ensureFileDocument = useCallback(async (path: string): Promise<'loaded' | 'missing' | 'unavailable'> => {
+    const targetProjectId = projectIdRef.current
+    if (!targetProjectId || !path) return 'unavailable'
+    const cached = fileDocumentsRef.current.get(path)
+    if (cached?.project_id === targetProjectId) {
+      void refreshSelectedFile(targetProjectId, path)
+      return 'loaded'
+    }
+    if (workspaceFileKind(path) === 'image') {
+      cacheFileDocument(imageProjectFileDocument(targetProjectId, path))
+      return 'loaded'
+    }
+    const { key, generation } = beginFileRead(targetProjectId, path)
+    try {
+      const data = await readProjectFile(targetProjectId, path)
+      if (!isLatestFileRead(key, generation)) return 'unavailable'
+      if (projectIdRef.current !== targetProjectId || data.project_id !== targetProjectId) return 'unavailable'
+      cacheFileDocument(data)
+      recordFileVersion(data.project_id, path, data.revision || '')
+      return 'loaded'
+    } catch (error) {
+      if (error instanceof APIError && error.status === 404) {
+        console.info('[hooks/useWorkspace.ts] reference file no longer exists', {
+          projectId: targetProjectId,
+          path,
+        })
+        return 'missing'
+      }
+      console.error('[hooks/useWorkspace.ts] failed to load reference project file', {
+        projectId: targetProjectId,
+        path,
+        error,
+      })
+      return 'unavailable'
+    }
+  }, [beginFileRead, cacheFileDocument, isLatestFileRead, recordFileVersion, refreshSelectedFile])
+
   /** 选中文件并加载内容 */
   const selectFile = useCallback(async (path: string): Promise<SelectFileResult> => {
     // Explicit refresh paths use refreshSelectedFile. Re-selecting the active file here
@@ -710,6 +748,7 @@ export function useWorkspace(options: UseWorkspaceOptions = {}) {
     booksLoaded,
     bookSortMode,
     selectFile,
+    ensureFileDocument,
     clearSelectedFile,
     saveFileDraft,
     saveFileContent,

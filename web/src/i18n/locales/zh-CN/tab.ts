@@ -7,6 +7,7 @@ const tab = {
   'tab.closeCurrent': '关闭',
   'tab.pin': '固定标签页',
   'tab.unpin': '取消固定',
+  'tab.openInReference': '在对照屏打开',
   'tab.lore': '设定',
   'tab.loreTitle': '作品资料设定',
   'tab.reorderRole': '可排序标签页',

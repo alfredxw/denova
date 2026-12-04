@@ -1,4 +1,4 @@
-import { memo, useState } from 'react'
+import { memo, useState, type MouseEvent } from 'react'
 import { BookOpen, CheckCircle2, Circle, Loader2 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import type { ChapterSummary } from '@/lib/api'
@@ -10,6 +10,7 @@ interface ChapterOutlineItemProps {
   active: boolean
   onSelectFile: (path: string) => void | Promise<void>
   onSetChapterConfirmed: (path: string, confirmed: boolean) => void | Promise<void>
+  onOpenInReference?: (path: string) => void
   onReferenceFile?: (path: string) => void
   onRevealFile?: (path: string) => void | Promise<void>
   onRenameItem?: (path: string, newName: string) => Promise<void>
@@ -23,6 +24,7 @@ export const ChapterOutlineItem = memo(function ChapterOutlineItem({
   active,
   onSelectFile,
   onSetChapterConfirmed,
+  onOpenInReference,
   onReferenceFile,
   onRevealFile,
   onRenameItem,
@@ -31,7 +33,12 @@ export const ChapterOutlineItem = memo(function ChapterOutlineItem({
 }: ChapterOutlineItemProps) {
   const { t } = useTranslation()
   const [saving, setSaving] = useState(false)
-  const handleSelect = () => {
+  const handleSelect = (event: MouseEvent<HTMLButtonElement>) => {
+    if (event.altKey && onOpenInReference) {
+      event.preventDefault()
+      onOpenInReference(chapter.path)
+      return
+    }
     void onSelectFile(chapter.path)
   }
   const handleToggleConfirmed = async () => {
@@ -51,6 +58,7 @@ export const ChapterOutlineItem = memo(function ChapterOutlineItem({
     <OutlineFileActions
       path={chapter.path}
       triggerPlacement="top"
+      onOpenInReference={onOpenInReference}
       onReferenceFile={onReferenceFile}
       onRevealFile={onRevealFile}
       onRenameItem={onRenameItem}
