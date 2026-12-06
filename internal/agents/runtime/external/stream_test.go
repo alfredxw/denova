@@ -60,7 +60,7 @@ func TestExternalStreamPreservesPartialOutputAfterStop(t *testing.T) {
 			if last.Content != "Saved prefix. Unfinished sentence" || last.ID != operation.id+"-output" || last.RunID != operation.id {
 				t.Fatalf("partial output lost after reload: %#v", last)
 			}
-			history, err := PrepareHistory(t.Context(), reloaded)
+			history, err := PrepareHistory(t.Context(), reloaded, "")
 			if err != nil {
 				t.Fatal(err)
 			}

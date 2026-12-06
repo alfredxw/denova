@@ -20,12 +20,12 @@ import (
 // Session lock. Mutations also use the journal's optimistic commit fence.
 // Read resolves content from this same journal, never a sidecar.
 type ExternalState struct {
-	Incarnation     string
-	Cursor          conversationjournal.Cursor
-	ContextRevision uint64
-	Config          conversationconfig.Snapshot
-	Projection      externaljournal.Projection
-	ContextSource   ExternalContextSource
+	Incarnation   string
+	Cursor        conversationjournal.Cursor
+	ContextCursor conversationjournal.Cursor
+	Config        conversationconfig.Snapshot
+	Projection    externaljournal.Projection
+	ContextSource ExternalContextSource
 	Read            func(externaljournal.Locator) (externaljournal.Record, error)
 	// ScanContext visits a captured source interval in bounded physical pages.
 	// Invoke only inside the read/prepare callback; retain only ContextSource.
@@ -199,7 +199,7 @@ func (s *Session) externalStateLocked(ctx context.Context) (ExternalState, error
 	}
 	selection, _ := s.runtimeConfigLocked()
 	source := ExternalContextSource{incarnation: s.journalIncarnation, after: s.projection.ClearCursor, through: s.materializedCursor}
-	return ExternalState{Incarnation: s.journalIncarnation, Cursor: s.materializedCursor, ContextRevision: s.contextRevision, Config: selection, Projection: projection, ContextSource: source,
+	return ExternalState{Incarnation: s.journalIncarnation, Cursor: s.materializedCursor, ContextCursor: s.projection.LastContextCursor, Config: selection, Projection: projection, ContextSource: source,
 		ScanContext: func(source ExternalContextSource, visit func(ExternalContextRecord) error) error {
 			return s.scanExternalContextLocked(ctx, source, visit)
 		}, Read: func(locator externaljournal.Locator) (externaljournal.Record, error) {

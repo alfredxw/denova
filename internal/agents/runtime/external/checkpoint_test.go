@@ -48,7 +48,7 @@ func TestExternalCheckpointCoversLargeCanonicalMessageAndReusesVerifiedPrefix(t 
 		return Result{Text: "Continued."}, nil
 	})
 	prepare := func(command string) {
-		history, err := PrepareHistory(t.Context(), request.Session)
+		history, err := PrepareHistory(t.Context(), request.Session, "")
 		if err != nil {
 			t.Fatal(err)
 		}

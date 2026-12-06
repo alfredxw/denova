@@ -70,7 +70,7 @@ func TestExternalStandingInstructionsUseSystemChannel(t *testing.T) {
 				t.Fatal(err)
 			}
 			request := agentchat.ChatRequest{CommandID: "turn", Message: "Continue the scene."}
-			prepared, err := prepareExternal(t.Context(), runtime, request, ProjectConversation(runtime, request), *built.external, agentrun.Options{ProjectID: cfg.ProjectID, SessionID: sess.ID, AgentKind: config.AgentKindIDE, Mode: "agent_chat"}, nil)
+			prepared, err := prepareExternal(t.Context(), runtime, request, ProjectConversation(runtime, request), *built.external, agentrun.Options{ProjectID: cfg.ProjectID, SessionID: sess.ID, AgentKind: config.AgentKindIDE, Mode: "agent_chat"}, "", nil)
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -176,9 +176,9 @@ func (operation *Operation) Wait(ctx context.Context) agentrun.Outcome {
 		case agentrun.OutcomeSuspended:
 			operation.send(agentrun.Event{Type: "error", Data: map[string]any{"error_key": "agentRuntime.interrupted", "message": i18n.New(operation.request.Locale).T("agentRuntime.interrupted"), "details": map[string]any{"detail": observability.ErrorCause(operation.outcome.Error)}, "run_id": operation.id}})
 		}
-		if runtimeSession != nil && (settled == externaljournal.Completed || result.Settled) {
+		if runtimeSession != nil && settled == externaljournal.Completed {
 			err := operation.request.Session.ReadExternal(context.WithoutCancel(ctx), func(state session.ExternalState) error {
-				return runtimeSession.Accept(ctx, fmt.Sprint(state.ContextRevision))
+				return runtimeSession.Accept(ctx, fmt.Sprint(state.ContextCursor))
 			})
 			if err != nil {
 				slog.WarnContext(ctx, "Runtime cache binding could not be saved", "operation_id", operation.id, "error", err)

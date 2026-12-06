@@ -214,7 +214,7 @@ func (c *Client) Run(ctx context.Context, input external.Input, host external.Ho
 	waitErr := cmd.Wait()
 	waited = true
 	result = output.result()
-	result.Settled = output.terminal
+	result.Settled = output.terminal && (ctx.Err() != nil || (err == nil && waitErr == nil))
 	if input.SessionID != "" && !output.initialized && len(output.order) == 0 && strings.Contains(diagnostics.String(), "No conversation found with session ID: "+input.SessionID) {
 		return result, external.ErrSessionUnavailable
 	}

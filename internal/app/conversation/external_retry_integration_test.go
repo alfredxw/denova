@@ -64,7 +64,7 @@ func TestExternalRetryRestartsProviderThroughRecoveryEntry(t *testing.T) {
 
 	// First attempt: a fresh start whose provider fails with a retryable error.
 	// The failure receipt is persisted for this CommandID.
-	prepared, err := prepareExternal(t.Context(), runtime, initial, ProjectConversation(runtime, initial), *built.external, options, nil)
+	prepared, err := prepareExternal(t.Context(), runtime, initial, ProjectConversation(runtime, initial), *built.external, options, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -97,7 +97,7 @@ func TestExternalRetryRestartsProviderThroughRecoveryEntry(t *testing.T) {
 	// Recovery entry: a fresh CommandID for the same input restarts the provider
 	// while the original user input stays a single canonical message.
 	resume := agentchat.ChatRequest{CommandID: "resume-retry", Message: "Continue the accepted task from the confirmed conversation and tool outcomes. Do not repeat effects that already succeeded.", InputVisibility: agentrun.InputModelOnly}
-	prepared, err = prepareExternal(t.Context(), runtime, resume, ProjectConversation(runtime, resume), *built.external, options, nil)
+	prepared, err = prepareExternal(t.Context(), runtime, resume, ProjectConversation(runtime, resume), *built.external, options, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -138,3 +138,86 @@ func TestGameImageCheckpointUsesCanonicalMediaAndSurvivesColdReopen(t *testing.T
 		}
 	}
 }
+
+func TestCompactExternalUsesCheckpointFallbackForAntigravityAndGrok(t *testing.T) {
+	for _, kind := range []config.RuntimeID{config.RuntimeAntigravity, config.RuntimeGrok} {
+		t.Run(string(kind), func(t *testing.T) {
+			store, story, cfg := externalGameFixture(t)
+			for i := 1; i <= 2; i++ {
+				if _, err := store.AppendTurn(story, interactive.AppendTurnRequest{
+					BranchID:  "main",
+					User:      "Player action " + string(rune('0'+i)),
+					Narrative: "Story narrative " + string(rune('0'+i)),
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			selection := config.RuntimeSelection{Kind: kind}
+			if kind == config.RuntimeAntigravity {
+				selection.Antigravity = &config.AntigravityRuntimeSettings{Model: "ag-model"}
+			} else {
+				selection.Grok = &config.GrokRuntimeSettings{Model: "grok-model"}
+			}
+			cfg.ActiveAgentRuntime = &selection
+			cacheRoot := t.TempDir()
+			summaryCalls := 0
+			adapter := gameAdapterFunc(func(_ context.Context, input external.Input, _ external.Host) (external.Result, error) {
+				if input.Mode == external.OperationSummarize {
+					summaryCalls++
+					return external.Result{Text: "Summarized opening turn."}, nil
+				}
+				return external.Result{SessionID: "game-thread-1", Settled: true}, nil
+			})
+			rt := &external.Runtime{
+				Selection: selection,
+				CacheRoot: cacheRoot,
+				Acquire:   func(context.Context) (external.Adapter, func(), error) { return adapter, func() {}, nil },
+			}
+			// Seed a cached provider binding so we can verify compaction invalidates it.
+			sessionKey := cfg.ProjectID + "/" + story + "/main"
+			seeded, err := rt.Run(t.Context(), external.SessionRequest{Key: sessionKey, Boundary: "b1", Input: external.Input{Text: "seed"}}, noopGameHost{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := seeded.Session.Accept(t.Context(), "b1"); err != nil {
+				t.Fatal(err)
+			}
+			_ = seeded.Session.Close()
+
+			state, err := agentruntime.GameState(agentrun.Options{
+				ProjectID: cfg.ProjectID, AgentKind: config.AgentKindInteractiveStory, StoryID: story, BranchID: "main", Mode: "interactive",
+			}, store)
+			if err != nil {
+				t.Fatal(err)
+			}
+			conversation := NewConversation(store, t.TempDir(), cfg.Workspace, story, "main", "Continue", 800, &cfg)
+			res, err := CompactExternal(t.Context(), ExternalTurnConfig{
+				Conversation:   conversation,
+				Config:         cfg,
+				Runtime:        rt,
+				PrepareHistory: state.PrepareExternalHistory,
+			})
+			if err != nil {
+				t.Fatalf("CompactExternal(%s) failed: %v", kind, err)
+			}
+			if !res.Triggered || res.RuntimeManaged || summaryCalls != 1 {
+				t.Fatalf("unexpected compaction result=%+v summaryCalls=%d", res, summaryCalls)
+			}
+			matches, err := filepath.Glob(filepath.Join(cacheRoot, "*", "binding.json"))
+			if err != nil || len(matches) != 0 {
+				t.Fatalf("Game binding.json was not invalidated: matches=%v err=%v", matches, err)
+			}
+			raw, found, err := state.Read(t.Context(), "denova.external.checkpoint.v1")
+			if err != nil || !found || !strings.Contains(string(raw), "Summarized opening turn.") {
+				t.Fatalf("Game checkpoint was not persisted: found=%t raw=%s err=%v", found, raw, err)
+			}
+		})
+	}
+}
+
+type noopGameHost struct{}
+
+func (noopGameHost) Emit(agentrun.Event) error                                       { return nil }
+func (noopGameHost) CallTool(context.Context, external.ToolCall) (external.ToolResult, error) {
+	return external.ToolResult{}, nil
+}

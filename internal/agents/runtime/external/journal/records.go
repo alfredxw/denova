@@ -130,7 +130,7 @@ func NewRecord(kind Kind, operationID string, revision uint64, data any) (Record
 }
 
 func (record Record) Validate() error {
-	if record.Type != RecordType || record.Version != Version || record.OperationID == "" || record.ConfigRevision == 0 || !json.Valid(record.Data) {
+	if record.Type != RecordType || record.Version != Version || (record.OperationID == "" && record.Kind != ContextCheckpoint) || record.ConfigRevision == 0 || !json.Valid(record.Data) {
 		return errors.New("invalid external runtime record envelope")
 	}
 	switch record.Kind {

@@ -20,7 +20,7 @@ import (
 	agentschema "github.com/alfredxw/denova/agent/schema"
 )
 
-func prepareExternal(ctx context.Context, runtime Runtime, request agentchat.ChatRequest, conversation *agentconversation.SessionConversation, assembly agents.ExternalAssembly, options agentrun.Options, emit func(agentrun.Event)) (external.StartRequest, error) {
+func prepareExternal(ctx context.Context, runtime Runtime, request agentchat.ChatRequest, conversation *agentconversation.SessionConversation, assembly agents.ExternalAssembly, options agentrun.Options, continuesOperationID string, emit func(agentrun.Event)) (external.StartRequest, error) {
 	state, err := agentruntime.SessionState(options, runtime.Session)
 	if err != nil {
 		return external.StartRequest{}, err
@@ -33,7 +33,7 @@ func prepareExternal(ctx context.Context, runtime Runtime, request agentchat.Cha
 	if err != nil {
 		return external.StartRequest{}, err
 	}
-	history, err := external.PrepareHistory(ctx, runtime.Session)
+	history, err := external.PrepareHistory(ctx, runtime.Session, continuesOperationID)
 	if err != nil {
 		return external.StartRequest{}, err
 	}
@@ -42,7 +42,7 @@ func prepareExternal(ctx context.Context, runtime Runtime, request agentchat.Cha
 		return external.StartRequest{}, err
 	}
 	input.Revision, input.PreparedCursor, input.ContinuesOperationID = history.Revision, history.Cursor, history.ContinuesOperationID
-	input.SourceBoundary = fmt.Sprint(history.ContextRevision)
+	input.SourceBoundary = fmt.Sprint(history.ContextCursor)
 	input.Input.Selection, input.LoadHistory, input.Input.Plan = history.Selection, history.Messages, plan
 	input.Input.Text = goalContext + input.Input.Text
 	input.ObservePlan, input.Checkpoint, input.PriorMutations = state.ObservePlan, history.Checkpoint, history.PriorMutations

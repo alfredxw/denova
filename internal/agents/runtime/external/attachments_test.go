@@ -51,7 +51,7 @@ func TestExternalAttachmentsSurviveHistoryAndDomainReadImages(t *testing.T) {
 	if outcome := op.Wait(t.Context()); outcome.Status != agentrun.OutcomeCompleted {
 		t.Fatalf("image operation: %#v, error: %v", outcome, outcome.Error)
 	}
-	history, err := PrepareHistory(t.Context(), request.Session)
+	history, err := PrepareHistory(t.Context(), request.Session, "")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -69,7 +69,7 @@ func TestExternalPreparationDefersCanonicalHistory(t *testing.T) {
 				cacheRoot := t.TempDir()
 				for turn := range 3 {
 					request := agentchat.ChatRequest{CommandID: fmt.Sprintf("continue-%d", turn), Message: fmt.Sprintf("Continue scene %d.", turn)}
-					prepared, err := prepareExternal(t.Context(), runtime, request, ProjectConversation(runtime, request), *built.external, options, nil)
+					prepared, err := prepareExternal(t.Context(), runtime, request, ProjectConversation(runtime, request), *built.external, options, "", nil)
 					if err != nil {
 						t.Fatal(err)
 					}

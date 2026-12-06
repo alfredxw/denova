@@ -42,7 +42,7 @@ func (service *Service) recoverExternal(ctx context.Context, binding Binding, co
 		return appagentruntime.RecoveryResult{}, err
 	}
 	if action.Kind == agentexecution.RuntimeRecoveryAbort {
-		err = service.host.AgentEngines().Operations.AbortQuestions(ctx, binding.ProjectID, sess)
+		err = service.host.AgentEngines().Operations.SettleAborted(ctx, binding.ProjectID, sess, runtime.Workspace, runtime.ProjectStore)
 	}
 	var resumed *agentruntime.ExternalRun
 	if err == nil {

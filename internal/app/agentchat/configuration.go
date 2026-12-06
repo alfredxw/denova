@@ -79,6 +79,9 @@ func (service *Service) PatchConversationConfig(
 		}
 		return service.host.AgentEngines().ApplyEngineSelection(ctx, project.executionRuntime, sess, runtimeOptions(resolved, ""), next, baseRevision, runtimeCfg)
 	}
+	if err := service.host.AgentEngines().RecoverAndReconcile(ctx, runtimeCfg.ProjectID, sess, runtimeCfg.Workspace, runtimeCfg.ProjectStoreDir); err != nil {
+		return conversationconfig.Snapshot{}, err
+	}
 	return sess.SetRuntimeConfig(next, baseRevision)
 }
 

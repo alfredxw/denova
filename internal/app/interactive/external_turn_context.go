@@ -144,22 +144,9 @@ func (turn *ExternalTurn) prepareInput(ctx context.Context, mode external.Operat
 }
 
 func (turn *ExternalTurn) prepareRuntimeInput(ctx context.Context, source external.Input, adapter external.Adapter) (external.Input, error) {
-	var usageErr error
-	preparation := external.HistoryPreparation{Input: source, Adapter: adapter, ProviderInputMaxBytes: turn.inputLimit(), ResolveMedia: turn.media().Resolve, AddUsage: func(usage *agentschema.TokenUsage) { usageErr = turn.recordUsage(usage) }}
-	prepare := turn.config.PrepareHistory
-	if prepare == nil {
-		prepare = func(ctx context.Context, preparation external.HistoryPreparation) (external.Input, error) {
-			return preparation.Prepare(ctx)
-		}
-	}
-	input, err := prepare(ctx, preparation)
-	if err != nil {
-		return external.Input{}, err
-	}
-	if usageErr != nil {
-		return external.Input{}, usageErr
-	}
-	return input, nil
+	return turn.runHistoryPreparation(ctx, external.HistoryPreparation{
+		Input: source, Adapter: adapter, ProviderInputMaxBytes: turn.inputLimit(), ResolveMedia: turn.media().Resolve,
+	})
 }
 
 func externalGameMessages(messages []*agentschema.Message) []external.Message {

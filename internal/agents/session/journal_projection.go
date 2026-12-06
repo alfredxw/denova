@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	sessionProjectionVersion      = 30
+	sessionProjectionVersion      = 31
 	sessionRecentTransactionLimit = 200
 	sessionRecentCommitLimit      = 200
 	sessionHistoryAnchorEvery     = 256
@@ -69,6 +69,7 @@ type sessionJournalProjection struct {
 	HistoryCount          int                                   `json:"history_count"`
 	ClearAfter            int                                   `json:"clear_after"`
 	ClearCursor           conversationjournal.Cursor            `json:"clear_cursor,omitempty"`
+	LastContextCursor     conversationjournal.Cursor            `json:"last_context_cursor,omitempty"`
 	ContextRevision       uint64                                `json:"context_revision"`
 	RuntimeConfig         *conversationconfig.Config            `json:"runtime_config,omitempty"`
 	RuntimeConfigRevision uint64                                `json:"runtime_config_revision,omitempty"`
@@ -191,6 +192,10 @@ func (projection *sessionJournalProjection) Apply(record conversationjournal.Rec
 					projection.CanonicalPendingUser = false
 				}
 				projection.CanonicalCount += 2
+				projection.advanceExternalContextCursor(record.Location.Cursor)
+			}
+			if external.Kind == externaljournal.ContextCheckpoint {
+				projection.advanceExternalContextCursor(record.Location.Cursor)
 			}
 			if external.Kind == externaljournal.OperationClosed {
 				event, err := ExternalUsageDisplay(external)
@@ -239,6 +244,7 @@ func (projection *sessionJournalProjection) Apply(record conversationjournal.Rec
 		projection.rememberHistoryRow(record.Location)
 		projection.ClearAfter = projection.MessageCount
 		projection.ClearCursor = record.Location.Cursor
+		projection.advanceExternalContextCursor(record.Location.Cursor)
 		projection.CanonicalCount = 0
 		projection.CanonicalPendingUser = false
 		projection.CanonicalAnchors = nil
@@ -380,6 +386,9 @@ func (projection *sessionJournalProjection) applyContextBatch(record conversatio
 	for index := range batch.Messages {
 		projection.rememberCanonicalMessage(&batch.Messages[index], record.Location, index)
 		projection.rememberMessage(record.Location, batch.Messages[index].Role, MessageMetadata{}, "")
+		if isPublicExternalContextMessage(batch.Messages[index]) {
+			projection.advanceExternalContextCursor(record.Location.Cursor)
+		}
 	}
 	projection.RecentContextBatches = append(projection.RecentContextBatches, contextBatchLocator{
 		Identity: batch.Identity, Sequence: batch.Sequence,
@@ -462,6 +471,9 @@ func (projection *sessionJournalProjection) applyMessage(record conversationjour
 	if projection.Title == defaultSessionTitle && message.Message.Role == agentschema.User && strings.TrimSpace(message.Message.Content) != "" {
 		projection.Title = deriveTitle(message.Message.Content)
 	}
+	if isExternalContextMessageRecord(message) {
+		projection.advanceExternalContextCursor(record.Location.Cursor)
+	}
 	projection.advanceRevision(metadata.ContextRevision)
 	projection.advanceUpdatedAt(message.CreatedAt)
 	return nil
@@ -482,8 +494,17 @@ func (projection *sessionJournalProjection) applyLegacyMessage(record conversati
 	if projection.Title == defaultSessionTitle && message.Role == agentschema.User && strings.TrimSpace(message.Content) != "" {
 		projection.Title = deriveTitle(message.Content)
 	}
+	if isPublicExternalContextMessage(message) {
+		projection.advanceExternalContextCursor(record.Location.Cursor)
+	}
 	projection.advanceRevision(0)
 	return nil
+}
+
+func (projection *sessionJournalProjection) advanceExternalContextCursor(cursor conversationjournal.Cursor) {
+	if cursor > projection.LastContextCursor {
+		projection.LastContextCursor = cursor
+	}
 }
 
 func (projection *sessionJournalProjection) rememberCursor(cursor conversationjournal.Cursor) {

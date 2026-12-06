@@ -59,8 +59,12 @@ type HistoryPreparation struct {
 	Checkpoint            *externaljournal.Checkpoint
 	Adapter               Adapter
 	ProviderInputMaxBytes int
-	AddUsage              func(*agentschema.TokenUsage)
-	SaveCheckpoint        func(externaljournal.Checkpoint) error
+	// Force triggers checkpoint summarization during manual maintenance even
+	// when uncovered history is still below the automatic rebuild thresholds,
+	// retaining the latest canonical transaction verbatim.
+	Force             bool
+	AddUsage          func(*agentschema.TokenUsage)
+	SaveCheckpoint    func(externaljournal.Checkpoint) error
 	// OnCheckpointSaved observes successful persistence of a new checkpoint.
 	OnCheckpointSaved func()
 	// LoadHistory is product-owned and bound to a fixed canonical source interval.
@@ -162,6 +166,7 @@ func (request HistoryPreparation) Prepare(ctx context.Context) (Input, error) {
 		// history records so the rendered replay also fits the media reserve.
 		needsTrim = true
 	}
+	end := 0
 	if needsTrim && len(input.History) > 0 {
 		// Keep complete recent messages inside both budgets, including images.
 		// A transaction is atomic for durable source coverage.
@@ -170,7 +175,8 @@ func (request HistoryPreparation) Prepare(ctx context.Context) (Input, error) {
 		if textCap > 0 {
 			summaryReserve = checkpointSummaryBytes
 		}
-		end, retained := len(input.History), (agentmodel.InputSize{})
+		var retained agentmodel.InputSize
+		end = len(input.History)
 		for end > 0 {
 			cost := costs[end-1]
 			// Reserve conservatively for the bounded summary and its envelope.
@@ -195,6 +201,14 @@ func (request HistoryPreparation) Prepare(ctx context.Context) (Input, error) {
 		for end < len(input.History) && input.History[end-1].Cursor == input.History[end].Cursor {
 			end++
 		}
+	} else if request.Force && len(input.History) > 1 {
+		lastCursor := input.History[len(input.History)-1].Cursor
+		end = len(input.History) - 1
+		for end > 0 && input.History[end-1].Cursor == lastCursor {
+			end--
+		}
+	}
+	if end > 0 {
 		next, summarizeErr := request.summarize(ctx, input, input.History[:end], summary, estimator)
 		if summarizeErr != nil && !errors.Is(summarizeErr, ErrSummaryUnavailable) {
 			return Input{}, summarizeErr

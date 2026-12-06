@@ -28,6 +28,25 @@ type ExternalContextSource struct {
 	through     conversationjournal.Cursor
 }
 
+func isPublicExternalContextMessage(message agentschema.Message) bool {
+	if message.Role != agentschema.User && message.Role != agentschema.Assistant && message.Role != agentschema.ToolRole {
+		return false
+	}
+	return message.Content != "" || len(message.Attachments) > 0
+}
+
+func isExternalContextMessageRecord(record messageRecord) bool {
+	if record.SubAgent {
+		return false
+	}
+	// Host-only lifecycle/control messages never migrate to a different
+	// engine. Canonical public prose, attachments and tool observations do.
+	if record.ContextOnly && record.Message.Role != agentschema.ToolRole {
+		return false
+	}
+	return isPublicExternalContextMessage(record.Message)
+}
+
 func (s *Session) scanExternalContextLocked(ctx context.Context, source ExternalContextSource, visit func(ExternalContextRecord) error) error {
 	if visit == nil || s.journal == nil || s.projection == nil {
 		return errors.New("external context visitor requires a canonical journal")
@@ -58,10 +77,7 @@ func (s *Session) scanExternalContextLocked(ctx context.Context, source External
 			}
 			item := ExternalContextRecord{Cursor: source.Location.Cursor}
 			publicMessage := func(message agentschema.Message) error {
-				if message.Role != agentschema.User && message.Role != agentschema.Assistant && message.Role != agentschema.ToolRole {
-					return nil
-				}
-				if message.Content == "" && len(message.Attachments) == 0 {
+				if !isPublicExternalContextMessage(message) {
 					return nil
 				}
 				item.Message = &agentschema.Message{Role: message.Role, Content: message.Content, Attachments: message.Attachments, ToolName: message.ToolName}
@@ -82,16 +98,10 @@ func (s *Session) scanExternalContextLocked(ctx context.Context, source External
 				if err := json.Unmarshal(source.Payload, &record); err != nil {
 					return err
 				}
-				if record.SubAgent {
+				if !isExternalContextMessageRecord(record) {
 					continue
 				}
-				message := record.Message
-				// Host-only lifecycle/control messages never migrate to a different
-				// engine. Canonical public prose, attachments and tool observations do.
-				if record.ContextOnly && message.Role != agentschema.ToolRole {
-					continue
-				}
-				if err := publicMessage(message); err != nil {
+				if err := publicMessage(record.Message); err != nil {
 					return err
 				}
 				continue

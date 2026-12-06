@@ -193,7 +193,11 @@ func (execution Execution) ExternalFactory(initial agentchat.ChatRequest, conver
 		if input.Resume || request.CommandID != initial.CommandID {
 			projected = ProjectConversation(runtime, resolved)
 		}
-		prepared, err := prepareExternal(ctx, runtime, resolved, projected, *execution.external, cycleOptions, emit)
+		continuesOperationID := ""
+		if resumeAccepted && previous.Status == externaljournal.Interrupted {
+			continuesOperationID = previous.ID
+		}
+		prepared, err := prepareExternal(ctx, runtime, resolved, projected, *execution.external, cycleOptions, continuesOperationID, emit)
 		if err != nil {
 			return nil, err
 		}

@@ -146,7 +146,7 @@ func TestExternalConfigReadArtifactCanBeReadCompletely(t *testing.T) {
 	}
 	request.AttachmentRoot = moved
 	request.CommandID, request.Fingerprint, request.Metadata.MessageID = "reread", "reread", "reread-input"
-	history, err := PrepareHistory(t.Context(), request.Session)
+	history, err := PrepareHistory(t.Context(), request.Session, "")
 	if err != nil {
 		t.Fatal(err)
 	}

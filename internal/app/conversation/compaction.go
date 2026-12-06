@@ -10,6 +10,7 @@ import (
 	agentrun "denova/internal/agents/run"
 	agentruntime "denova/internal/agents/runtime"
 	"denova/internal/agents/runtime/external"
+	externaljournal "denova/internal/agents/runtime/external/journal"
 
 	agentschema "github.com/alfredxw/denova/agent/schema"
 )
@@ -33,20 +34,27 @@ func (execution Execution) Compact(ctx context.Context, commandID string, option
 		return agentcompaction.Result{}, err
 	}
 	return control.Maintain(ctx, commandID, func() (agentcompaction.Result, error) {
+		if err := execution.engines.RecoverAndReconcile(ctx, execution.runtime.ProjectID, execution.runtime.Session, execution.runtime.Workspace, execution.runtime.ProjectStore); err != nil {
+			return agentcompaction.Result{}, err
+		}
 		request := agentchat.ChatRequest{CommandID: commandID, Message: "Maintain the current conversation context."}
-		prepared, err := prepareExternal(ctx, execution.runtime, request, ProjectConversation(execution.runtime, request), *execution.external, options, nil)
+		prepared, err := prepareExternal(ctx, execution.runtime, request, ProjectConversation(execution.runtime, request), *execution.external, options, "", nil)
 		if err != nil {
 			return agentcompaction.Result{}, err
 		}
 		prepared.Runtime = execution.engines.ExternalRuntime(execution.runtime.Config)
 		return external.CompactSession(ctx, prepared, func(ctx context.Context, preparation external.HistoryPreparation) (external.Input, error) {
 			var usageErr error
+			preparation.Checkpoint = prepared.Checkpoint
 			preparation.AddUsage = func(usage *agentschema.TokenUsage) {
 				if usage != nil {
 					usageErr = execution.runtime.Session.AppendDisplayEvent(external.UsageDisplay(usage))
 				}
 			}
-			bounded, err := state.PrepareExternalHistory(ctx, preparation)
+			preparation.SaveCheckpoint = func(checkpoint externaljournal.Checkpoint) error {
+				return external.SaveStandaloneCheckpoint(ctx, execution.runtime.Session, checkpoint)
+			}
+			bounded, err := preparation.Prepare(ctx)
 			if err == nil {
 				err = usageErr
 			}

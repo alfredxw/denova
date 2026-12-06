@@ -335,6 +335,9 @@ func (a *App) patchWritingConversationConfig(ctx context.Context, binding Conver
 		options := agentrun.Options{AgentKind: config.AgentKindIDE, ProjectID: runtimeCfg.ProjectID, StateRoot: runtimeCfg.ProjectStoreDir, Workspace: runtimeCfg.Workspace, SessionID: sessionID, Mode: "ide"}
 		return a.AgentEngines().ApplyEngineSelection(ctx, native, sess, options, next, baseRevision, runtimeCfg)
 	}
+	if err := a.AgentEngines().RecoverAndReconcile(ctx, runtimeCfg.ProjectID, sess, runtimeCfg.Workspace, runtimeCfg.ProjectStoreDir); err != nil {
+		return conversationconfig.Snapshot{}, err
+	}
 	return sess.SetRuntimeConfig(next, baseRevision)
 }
 

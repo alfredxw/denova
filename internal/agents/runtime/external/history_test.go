@@ -12,8 +12,9 @@ import (
 
 func TestPreparedHistoryKeepsOnlyInterruptedAncestorEffectsInOrder(t *testing.T) {
 	service, request, _ := operationFixture(t)
+	continuesID := ""
 	for attempt, paths := range [][]string{{"unrelated.md"}, {"z-first.md", "a-second.md"}, {"last.md"}} {
-		history, err := PrepareHistory(t.Context(), request.Session)
+		history, err := PrepareHistory(t.Context(), request.Session, continuesID)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -48,8 +49,11 @@ func TestPreparedHistoryKeepsOnlyInterruptedAncestorEffectsInOrder(t *testing.T)
 		if outcome := op.Wait(ctx); outcome.Status != want {
 			t.Fatalf("attempt %d: %+v", attempt, outcome)
 		}
+		if attempt > 0 {
+			continuesID = string(op.Receipt().OperationID)
+		}
 	}
-	history, err := PrepareHistory(t.Context(), request.Session)
+	history, err := PrepareHistory(t.Context(), request.Session, continuesID)
 	if err != nil {
 		t.Fatal(err)
 	}

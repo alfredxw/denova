@@ -53,7 +53,7 @@ func TestNativeApprovalRequiresExplicitChoiceAndSettlesWithdrawal(t *testing.T) 
 			if outcome := operation.Wait(t.Context()); outcome.Status != agentrun.OutcomeCompleted {
 				t.Fatalf("outcome=%+v", outcome)
 			}
-			if _, err := PrepareHistory(t.Context(), request.Session); err != nil {
+			if _, err := PrepareHistory(t.Context(), request.Session, ""); err != nil {
 				t.Fatal(err)
 			}
 		})
@@ -90,7 +90,7 @@ func TestNativeObservationsRecoverFromCanonicalJournal(t *testing.T) {
 			if err := Reconcile(t.Context(), request.Session, workspace, request.AttachmentRoot); err != nil {
 				t.Fatal(err)
 			}
-			history, err := PrepareHistory(t.Context(), request.Session)
+			history, err := PrepareHistory(t.Context(), request.Session, "")
 			if err != nil {
 				t.Fatal(err)
 			}

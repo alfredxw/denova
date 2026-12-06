@@ -15,8 +15,10 @@ import (
 	"denova/internal/agents/conversationconfig"
 	"denova/internal/agents/conversationjournal"
 	externaljournal "denova/internal/agents/runtime/external/journal"
+	"denova/internal/agents/sessionjournal"
 
 	agentschema "github.com/alfredxw/denova/agent/schema"
+	agentsession "github.com/alfredxw/denova/agent/session"
 )
 
 func TestExternalJournalAcceptanceToolsRestartAndAtomicCompletion(t *testing.T) {
@@ -222,5 +224,141 @@ func TestExternalRuntimeSnapshotHasReleasedReaderGate(t *testing.T) {
 	}
 	if header.RuntimeConfig != nil || len(lines) != 2 || !bytes.Contains(lines[1], []byte(`"type":"session_patch_v2"`)) {
 		t.Fatal("released readers could silently interpret an external snapshot as Native")
+	}
+}
+
+func TestExternalContextCursorTracksFactsAndStandaloneCheckpointAcrossRebuild(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "cursor.jsonl")
+	selection := testRuntimeConfig(config.AgentKindIDE)
+	selection.Runtime = &config.RuntimeSelection{Kind: config.RuntimeCodex, Codex: &config.CodexRuntimeSettings{Model: "fixture-model"}}
+	sess, err := createSessionWithRuntimeConfig("cursor", path, "Cursor test", &selection)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sess.Close() }()
+
+	readCursor := func(s *Session) conversationjournal.Cursor {
+		t.Helper()
+		var cursor conversationjournal.Cursor
+		if err := s.ReadExternal(ctx, func(state ExternalState) error {
+			cursor = state.ContextCursor
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return cursor
+	}
+
+	if got := readCursor(sess); got != 0 {
+		t.Fatalf("initial ContextCursor = %d, want 0", got)
+	}
+	accept, err := externaljournal.NewRecord(externaljournal.OperationAccepted, "op-1", 1, externaljournal.Accepted{
+		CommandID: "cmd-1", Fingerprint: "fp-1", Runtime: selection.Engine(), InputMessageID: "in-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sess.UpdateExternal(ctx, 1, func(ExternalState) (ExternalTransaction, error) {
+		return ExternalTransaction{Records: []externaljournal.Record{accept}, Message: agentschema.UserMessage("Hello"), Metadata: MessageMetadata{MessageID: "in-1"}}, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	afterInput := readCursor(sess)
+	if afterInput == 0 {
+		t.Fatal("user message did not advance ContextCursor")
+	}
+
+	// Non-context records (ToolStarted, display events, capability control state)
+	// must not invalidate aligned provider cache boundaries.
+	start, err := externaljournal.NewRecord(externaljournal.ToolStarted, "op-1", 1, externaljournal.StartedTool{
+		ExecutionID: "ask-1", Tool: "ask", Recovery: externaljournal.ReadOnly,
+		Arguments: json.RawMessage(`{"questions":[{"id":"q1","prompt":"Tone?"}]}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	interrupted, err := externaljournal.NewRecord(externaljournal.OperationClosed, "op-1", 1, externaljournal.Closed{Status: externaljournal.Interrupted})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sess.UpdateExternal(ctx, 1, func(ExternalState) (ExternalTransaction, error) {
+		return ExternalTransaction{Records: []externaljournal.Record{start, interrupted}}, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := sess.AppendDisplayEvent(DisplayEvent{ID: "usage-1", Role: "token_usage", TotalTokens: 42}); err != nil {
+		t.Fatal(err)
+	}
+	capKey := agentsession.Key{Namespace: "denova.writing.writing", ID: "cursor"}
+	if err := sess.UpdateCapabilities(ctx, capKey, "runtime-controls-v1", func(sessionjournal.CapabilityReader) (map[string]json.RawMessage, error) {
+		return map[string]json.RawMessage{"denova.external.control.v1": json.RawMessage(`{"phase":"running"}`)}, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := readCursor(sess); got != afterInput {
+		t.Fatalf("non-context records moved ContextCursor: got %d want %d", got, afterInput)
+	}
+
+	// ToolFinished without a canonical message must advance ContextCursor.
+	finish, err := externaljournal.NewRecord(externaljournal.ToolFinished, "op-1", 1, externaljournal.FinishedTool{
+		ExecutionID: "ask-1", Success: true,
+		Result: `{"schema":"ask.result.v1","id":"ask-ask-1","status":"answered","answers":[{"question_id":"q1","custom_input":"Calm"}]}`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sess.UpdateExternal(ctx, 1, func(ExternalState) (ExternalTransaction, error) {
+		return ExternalTransaction{Records: []externaljournal.Record{finish}}, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	afterAsk := readCursor(sess)
+	if afterAsk <= afterInput {
+		t.Fatalf("ToolFinished did not advance ContextCursor: before=%d after=%d", afterInput, afterAsk)
+	}
+
+	// Standalone ContextCheckpoint (OperationID == "") must be accepted when idle
+	// and advance ContextCursor.
+	ckpt, err := externaljournal.NewRecord(externaljournal.ContextCheckpoint, "", 1, externaljournal.Checkpoint{
+		Version: 2, Summary: "Condensed", SourceStart: uint64(afterInput), SourceEnd: uint64(afterAsk),
+		SourceHash: "hash-1", Runtime: config.RuntimeAntigravity, EngineVersion: "test-v1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sess.UpdateExternal(ctx, 1, func(ExternalState) (ExternalTransaction, error) {
+		return ExternalTransaction{Records: []externaljournal.Record{ckpt}}, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	afterCheckpoint := readCursor(sess)
+	if afterCheckpoint <= afterAsk {
+		t.Fatalf("ContextCheckpoint did not advance ContextCursor: before=%d after=%d", afterAsk, afterCheckpoint)
+	}
+
+	// Rebuild from canonical JSONL after removing .idx.json.
+	if err := sess.Close(); err != nil {
+		t.Fatal(err)
+	}
+	indexPath := path[:len(path)-len(".jsonl")] + ".idx.json"
+	if err := os.Remove(indexPath); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := loadSession(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reloaded.Close() }()
+	if err := reloaded.ReadExternal(ctx, func(state ExternalState) error {
+		if state.ContextCursor != afterCheckpoint {
+			t.Fatalf("rebuilt ContextCursor = %d, want %d", state.ContextCursor, afterCheckpoint)
+		}
+		if state.Projection.Checkpoint == nil {
+			t.Fatal("rebuilt projection lost standalone checkpoint")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 }

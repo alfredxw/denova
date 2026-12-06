@@ -46,7 +46,7 @@ func (s *ChatAppService) recoverExternal(ctx context.Context, control *agentrunt
 		return AgentRuntimeRecoveryResult{}, err
 	}
 	if action.Kind == agentexecution.RuntimeRecoveryAbort {
-		if err := a.AgentEngines().Operations.AbortQuestions(ctx, runtime.projectID, runtime.sess); err != nil {
+		if err := a.AgentEngines().Operations.SettleAborted(ctx, runtime.projectID, runtime.sess, runtime.workspace, runtime.projectStore); err != nil {
 			rollbackWritingAttachTask(a, task, err)
 			return AgentRuntimeRecoveryResult{}, err
 		}

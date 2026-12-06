@@ -274,7 +274,7 @@ func testInstalledProductExecution(t *testing.T, engine config.RuntimeID, execut
 			if err != nil || len(group.ChangeSets) != 1 || group.RunID != toolRunID {
 				t.Fatalf("missing original domain receipt: %+v, %v", group, err)
 			}
-			history, err := external.PrepareHistory(ctx, sess)
+			history, err := external.PrepareHistory(ctx, sess, "")
 			if err != nil {
 				t.Fatal(err)
 			}

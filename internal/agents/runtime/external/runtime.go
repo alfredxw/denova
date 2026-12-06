@@ -47,6 +47,8 @@ type SessionRequest struct {
 	Prepare func(context.Context, Input, Adapter) (Input, error)
 }
 
+const runtimeCacheVersion uint16 = 2
+
 type runtimeCache struct {
 	Version         uint16                  `json:"version"`
 	SessionID       string                  `json:"session_id"`
@@ -79,16 +81,13 @@ type RuntimeSession struct {
 	rebuildAllowed  bool
 }
 
-func (runtime *Runtime) prepare(ctx context.Context, request SessionRequest) (*RuntimeSession, error) {
-	if runtime.Acquire == nil || request.Key == "" {
-		return nil, errors.New("runtime requires a connection source and product identity")
-	}
+func (runtime *Runtime) cacheDir(sessionKey string) (string, error) {
 	root := runtime.CacheRoot
 	if root == "" {
 		var err error
 		root, err = os.UserCacheDir()
 		if err != nil {
-			return nil, err
+			return "", err
 		}
 		root = filepath.Join(root, "denova", "runtime-sessions")
 	}
@@ -96,12 +95,41 @@ func (runtime *Runtime) prepare(ctx context.Context, request SessionRequest) (*R
 		Key        string
 		Selection  config.RuntimeSelection
 		Connection string
-	}{request.Key, runtime.Selection, runtime.ConnectionKey})
+	}{sessionKey, runtime.Selection, runtime.ConnectionKey})
+	if err != nil {
+		return "", err
+	}
+	digest := sha256.Sum256(key)
+	return filepath.Join(root, hex.EncodeToString(digest[:])), nil
+}
+
+// Invalidate removes any stored provider cache binding and stale lease file for
+// sessionKey so the next attempt reconstructs from canonical product history.
+func (runtime *Runtime) Invalidate(sessionKey string) error {
+	if runtime == nil || sessionKey == "" {
+		return nil
+	}
+	dir, err := runtime.cacheDir(sessionKey)
+	if err != nil {
+		return err
+	}
+	var removeErr error
+	for _, name := range []string{"binding.json", "binding.json.lease"} {
+		if err := os.Remove(filepath.Join(dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			removeErr = errors.Join(removeErr, err)
+		}
+	}
+	return removeErr
+}
+
+func (runtime *Runtime) prepare(ctx context.Context, request SessionRequest) (*RuntimeSession, error) {
+	if runtime.Acquire == nil || request.Key == "" {
+		return nil, errors.New("runtime requires a connection source and product identity")
+	}
+	dir, err := runtime.cacheDir(request.Key)
 	if err != nil {
 		return nil, err
 	}
-	digest := sha256.Sum256(key)
-	dir := filepath.Join(root, hex.EncodeToString(digest[:]))
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
 	}
@@ -116,7 +144,7 @@ func (runtime *Runtime) prepare(ctx context.Context, request SessionRequest) (*R
 	}
 	prefixHash := sha256.Sum256(prefix)
 	lease := &RuntimeSession{file: filepath.Join(dir, "binding.json"), input: request.Input, prepareInput: request.Prepare, rebuildAllowed: true,
-		cache: runtimeCache{Version: 1, Boundary: request.Boundary, PrefixKey: hex.EncodeToString(prefixHash[:])}}
+		cache: runtimeCache{Version: runtimeCacheVersion, Boundary: request.Boundary, PrefixKey: hex.EncodeToString(prefixHash[:])}}
 	lease.leaseFile = lease.file + ".lease"
 	lease.input.Selection, lease.input.Directory = runtime.Selection, dir
 	data, readErr := os.ReadFile(lease.file)
@@ -130,7 +158,7 @@ func (runtime *Runtime) prepare(ctx context.Context, request SessionRequest) (*R
 		}
 		lease.leased = true
 		var cached runtimeCache
-		if json.Unmarshal(data, &cached) == nil && cached.Version == 1 &&
+		if json.Unmarshal(data, &cached) == nil && cached.Version == runtimeCacheVersion &&
 			cached.Boundary == request.Boundary && cached.PrefixKey == lease.cache.PrefixKey {
 			lease.input.SessionID, lease.input.CumulativeUsage = cached.SessionID, cached.CumulativeUsage
 			lease.stashed = data
@@ -246,11 +274,24 @@ func (lease *RuntimeSession) Close() error {
 	return nil
 }
 
-// writeFileAtomic replaces path through a sibling temporary file so a crash or a
-// concurrent reader never observes a half-written binding.
+// writeFileAtomic replaces path through a unique sibling temporary file so a
+// crash or concurrent writer never corrupts an in-flight binding.
 func writeFileAtomic(path string, body []byte) error {
-	temporary := path + ".tmp"
-	if err := os.WriteFile(temporary, body, 0600); err != nil {
+	file, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.tmp")
+	if err != nil {
+		return err
+	}
+	temporary := file.Name()
+	cleanup := func() {
+		_ = file.Close()
+		_ = os.Remove(temporary)
+	}
+	if _, err := file.Write(body); err != nil {
+		cleanup()
+		return err
+	}
+	if err := file.Close(); err != nil {
+		_ = os.Remove(temporary)
 		return err
 	}
 	if err := os.Rename(temporary, path); err != nil {

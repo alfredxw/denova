@@ -100,8 +100,8 @@ func (projection *Projection) Apply(source conversationjournal.Record) (bool, er
 		}
 		if accepted.ContinuesOperationID != "" {
 			previous := projection.Operations[accepted.ContinuesOperationID]
-			if previous == nil || previous.Status != Interrupted || previous.ConfigRevision != record.ConfigRevision {
-				return true, errors.New("external continuation requires an interrupted operation at the same configuration revision")
+			if previous == nil || previous.Status != Interrupted {
+				return true, errors.New("external continuation requires an interrupted operation")
 			}
 		}
 		for _, existing := range projection.Operations {
@@ -113,6 +113,13 @@ func (projection *Projection) Apply(source conversationjournal.Record) (bool, er
 			}
 		}
 		projection.Operations[record.OperationID] = &Operation{ID: record.OperationID, CommandID: accepted.CommandID, InputCommandID: accepted.InputCommandID, GuidanceCount: accepted.GuidanceCount, Fingerprint: accepted.Fingerprint, ConfigRevision: record.ConfigRevision, Status: Running, Accepted: location, Tools: map[string]ToolState{}}
+		return true, nil
+	}
+	if record.Kind == ContextCheckpoint && record.OperationID == "" {
+		if err := projection.RequireIdle(); err != nil {
+			return true, err
+		}
+		projection.Checkpoint = &location
 		return true, nil
 	}
 	if operation == nil || operation.ConfigRevision != record.ConfigRevision {

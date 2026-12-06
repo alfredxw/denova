@@ -6,6 +6,8 @@ import (
 
 	agentcompaction "denova/internal/agents/context/compaction"
 	"denova/internal/agents/runtime/external"
+
+	agentschema "github.com/alfredxw/denova/agent/schema"
 )
 
 // CompactExternal does not accept a player input, create a draft or advance the
@@ -25,11 +27,33 @@ func CompactExternal(ctx context.Context, cfg ExternalTurnConfig) (agentcompacti
 	if err != nil {
 		return agentcompaction.Result{}, err
 	}
+	sessionKey := cfg.Config.ProjectID + "/" + c.storyID + "/" + c.branchID
 	observer := &external.MaintenanceObserver{Append: c.AppendDisplayEvent, EmitEvent: cfg.Emit}
-	result, err := cfg.Runtime.Compact(ctx, external.SessionRequest{Key: cfg.Config.ProjectID + "/" + c.storyID + "/" + c.branchID, Boundary: gameRuntimeBoundary(snapshot), Input: input, Prepare: turn.prepareRuntimeInput}, observer)
+	if !external.ProviderCompactionSupported(cfg.Runtime.Selection.Kind) {
+		return external.CompactThroughCheckpoint(ctx, cfg.Runtime, sessionKey, input, turn.inputLimit(), turn.media().Resolve, nil, func(ctx context.Context, preparation external.HistoryPreparation) (external.Input, error) {
+			return turn.runHistoryPreparation(ctx, preparation)
+		}, observer)
+	}
+	result, err := cfg.Runtime.Compact(ctx, external.SessionRequest{Key: sessionKey, Boundary: gameRuntimeBoundary(snapshot), Input: input, Prepare: turn.prepareRuntimeInput}, observer)
 	err = errors.Join(err, turn.recordUsage(result.Usage))
 	if err == nil && !observer.Completed {
 		err = errors.New("runtime did not acknowledge Game context compaction")
 	}
 	return agentcompaction.Result{Triggered: observer.Completed, RuntimeManaged: true}, err
+}
+
+func (turn *ExternalTurn) runHistoryPreparation(ctx context.Context, preparation external.HistoryPreparation) (external.Input, error) {
+	var usageErr error
+	preparation.AddUsage = func(usage *agentschema.TokenUsage) { usageErr = turn.recordUsage(usage) }
+	prepare := turn.config.PrepareHistory
+	if prepare == nil {
+		prepare = func(ctx context.Context, preparation external.HistoryPreparation) (external.Input, error) {
+			return preparation.Prepare(ctx)
+		}
+	}
+	input, err := prepare(ctx, preparation)
+	if err == nil {
+		err = usageErr
+	}
+	return input, err
 }

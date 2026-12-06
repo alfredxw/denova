@@ -132,7 +132,7 @@ func TestQueuedHostWriteCancellationSurvivesReopenAndEngineSwitch(t *testing.T) 
 							return external.Result{}, err
 						}),
 					}
-					history, err := external.PrepareHistory(t.Context(), sess)
+					history, err := external.PrepareHistory(t.Context(), sess, "")
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -228,7 +228,7 @@ func TestQueuedHostWriteCancellationSurvivesReopenAndEngineSwitch(t *testing.T) 
 					if outcome := replayed.Wait(t.Context()); outcome.Status != agentrun.OutcomeAborted || attempts != 1 {
 						t.Fatalf("cancelled command was rerun: %+v attempts=%d", outcome, attempts)
 					}
-					history, err = external.PrepareHistory(t.Context(), request.Session)
+					history, err = external.PrepareHistory(t.Context(), request.Session, "")
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -254,5 +254,48 @@ func TestQueuedHostWriteCancellationSurvivesReopenAndEngineSwitch(t *testing.T) 
 				})
 			})
 		}
+	}
+}
+
+func TestApplyEngineSelectionReconcilesInterruptedHostMutation(t *testing.T) {
+	workspace, directory := t.TempDir(), t.TempDir()
+	store, err := session.NewStore(directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	selection := conversationconfig.Config{
+		AgentKind: config.AgentKindIDE, ProfileID: "default", ApprovalMode: config.AgentApprovalWrite,
+		Runtime: &config.RuntimeSelection{Kind: config.RuntimeCodex, Codex: &config.CodexRuntimeSettings{Model: "test", Sandbox: config.CodexWorkspaceWrite}},
+	}
+	sess, err := store.GetOrCreateWithRuntimeConfig("stuck-image", selection)
+	if err != nil {
+		t.Fatal(err)
+	}
+	accepted, _ := externaljournal.NewRecord(externaljournal.OperationAccepted, "op-1", 1, externaljournal.Accepted{
+		CommandID: "cmd-1", Fingerprint: "fp-1", Runtime: selection.Engine(), InputMessageID: "in-1",
+	})
+	started, _ := externaljournal.NewRecord(externaljournal.ToolStarted, "op-1", 1, externaljournal.StartedTool{
+		ExecutionID: "img-1", Tool: "generate_image", Recovery: externaljournal.NonReplayable, Arguments: json.RawMessage(`{"prompt":"cover"}`),
+	})
+	closed, _ := externaljournal.NewRecord(externaljournal.OperationClosed, "op-1", 1, externaljournal.Closed{Status: externaljournal.Interrupted})
+	if err := sess.UpdateExternal(t.Context(), 1, func(session.ExternalState) (session.ExternalTransaction, error) {
+		return session.ExternalTransaction{
+			Records:  []externaljournal.Record{accepted, started, closed},
+			Message:  agentschema.UserMessage("Generate cover"),
+			Metadata: session.MessageMetadata{MessageID: "in-1"},
+		}, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	engines := NewEngines()
+	defer engines.Close()
+	native := execution.NewEphemeralRuntime()
+	defer native.Close(context.Background())
+	toNative := selection.Clone()
+	toNative.Runtime = nil
+	options := agentrun.Options{AgentKind: config.AgentKindIDE, ProjectID: "project", Workspace: workspace, StateRoot: directory, SessionID: sess.ID, Mode: "agent_chat"}
+	if _, err := engines.ApplyEngineSelection(t.Context(), native, sess, options, toNative, 1, config.Config{Workspace: workspace, ProjectStoreDir: directory}); err != nil {
+		t.Fatalf("interrupted non-idempotent host tool blocked switching back to Native: %v", err)
 	}
 }

@@ -21,7 +21,7 @@ import (
 // loading its messages. Messages reconstructs that interval only when needed.
 type History struct {
 	Cursor               conversationjournal.Cursor
-	ContextRevision      uint64
+	ContextCursor        conversationjournal.Cursor
 	Revision             uint64
 	Selection            config.RuntimeSelection
 	ContinuesOperationID string
@@ -49,13 +49,15 @@ func CommandReceipt(ctx context.Context, sess *session.Session, commandID string
 }
 
 // PrepareHistory requires an idle runtime and captures the pre-admission
-// boundary. Only checkpoint and interrupted-ancestor receipts are read here;
-// callers may load Messages after admission while the Session remains open.
-func PrepareHistory(ctx context.Context, sess *session.Session) (History, error) {
-	history := History{session: sess}
+// boundary. Callers pass continuesOperationID only when explicitly resuming an
+// interrupted attempt; new or post-abort inputs pass "". Only checkpoint and
+// interrupted-ancestor receipts are read here; callers may load Messages after
+// admission while the Session remains open.
+func PrepareHistory(ctx context.Context, sess *session.Session, continuesOperationID string) (History, error) {
+	history := History{session: sess, ContinuesOperationID: continuesOperationID}
 	err := sess.ReadExternal(ctx, func(state session.ExternalState) error {
 		history.Cursor, history.Revision, history.Selection = state.Cursor, state.Config.Revision, state.Config.Engine()
-		history.ContextRevision = state.ContextRevision
+		history.ContextCursor = state.ContextCursor
 		history.source = state.ContextSource
 		if state.Projection.Checkpoint != nil {
 			record, err := state.Read(*state.Projection.Checkpoint)
@@ -71,16 +73,6 @@ func PrepareHistory(ctx context.Context, sess *session.Session) (History, error)
 		if err := state.Projection.RequireIdle(); err != nil {
 			return err
 		}
-		var latest conversationjournal.Cursor
-		for _, operation := range state.Projection.Operations {
-			if operation.Accepted.Cursor > latest {
-				latest = operation.Accepted.Cursor
-				history.ContinuesOperationID = ""
-				if operation.Status == externaljournal.Interrupted {
-					history.ContinuesOperationID = operation.ID
-				}
-			}
-		}
 		// Interrupted continuations inherit committed domain effects as well as
 		// prose, so the original post-run verification can finish after recovery.
 		ancestors := map[string]bool{}
@@ -92,6 +84,9 @@ func PrepareHistory(ctx context.Context, sess *session.Session) (History, error)
 			operation := state.Projection.Operations[id]
 			if operation == nil {
 				return fmt.Errorf("external continuation source is missing")
+			}
+			if operation.Status != externaljournal.Interrupted {
+				return fmt.Errorf("external continuation requires an interrupted operation")
 			}
 			ancestors[id] = true
 			for _, tool := range operation.Tools {

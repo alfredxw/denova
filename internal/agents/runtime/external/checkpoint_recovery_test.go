@@ -64,7 +64,7 @@ func TestWritingImageCheckpointSurvivesMovedStoreAndColdReopen(t *testing.T) {
 		return Result{Text: "Continued."}, nil
 	})
 	for attempt := range 2 {
-		history, err := PrepareHistory(t.Context(), request.Session)
+		history, err := PrepareHistory(t.Context(), request.Session, "")
 		if err != nil {
 			t.Fatal(err)
 		}

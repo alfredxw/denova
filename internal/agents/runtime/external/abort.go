@@ -6,9 +6,13 @@ import (
 	"denova/internal/agents/session"
 )
 
-// AbortQuestions closes known read-only waits after an explicit task abort.
-// Unknown business mutations are left for receipt-based reconciliation.
-func (service *Service) AbortQuestions(ctx context.Context, projectID string, sess *session.Session) error {
+// SettleAborted closes abandoned runs, cancels pending questions, and settles
+// any remaining interrupted host tools after an explicit task abort. Committed
+// write/edit receipts are preserved via Reconcile before recording unknown outcomes.
+func (service *Service) SettleAborted(ctx context.Context, projectID string, sess *session.Session, workspace, stateRoot string) error {
+	if err := service.Recover(ctx, projectID, sess); err != nil {
+		return err
+	}
 	questions, err := sess.PendingExternalAsks(ctx)
 	if err != nil {
 		return err
@@ -18,5 +22,5 @@ func (service *Service) AbortQuestions(ctx context.Context, projectID string, se
 			return err
 		}
 	}
-	return nil
+	return Reconcile(ctx, sess, workspace, stateRoot)
 }
