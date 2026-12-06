@@ -3,6 +3,12 @@ import type { ChapterStructure, BookCoverResult, BookMeta, BookRecord, BookSortM
 
 export type BookExportFormat = 'txt'
 
+export interface BookExportScope {
+  target?: string
+  from?: string
+  to?: string
+}
+
 export interface BookExportFile {
   filename: string
   blob: Blob
@@ -145,13 +151,26 @@ export async function uploadBookCover(path: string, file: File): Promise<BookCov
   })
 }
 
-export async function exportBook(input: { path: string; format: BookExportFormat }): Promise<BookExportFile> {
-  const params = new URLSearchParams({ path: input.path, format: input.format })
-  const res = await fetchAPI(`/api/books/export?${params.toString()}`)
+export async function exportBook(input: { path: string; format: BookExportFormat } & BookExportScope): Promise<BookExportFile> {
+  const params = buildBookExportParams(input)
+  params.set('path', input.path)
+  return fetchBookExportFile(`/api/books/export?${params.toString()}`, input.format)
+}
+
+export function buildBookExportParams(input: { format: BookExportFormat } & BookExportScope): URLSearchParams {
+  const params = new URLSearchParams({ format: input.format })
+  if (input.target) params.set('target', input.target)
+  if (input.from) params.set('from', input.from)
+  if (input.to) params.set('to', input.to)
+  return params
+}
+
+export async function fetchBookExportFile(url: string, format: BookExportFormat): Promise<BookExportFile> {
+  const res = await fetchAPI(url)
   if (!res.ok) {
     throw new Error(await readErrorMessage(res))
   }
-  const filename = filenameFromContentDisposition(res.headers.get('Content-Disposition')) || `book.${input.format}`
+  const filename = filenameFromContentDisposition(res.headers.get('Content-Disposition')) || `book.${format}`
   return { filename, blob: await res.blob() }
 }
 

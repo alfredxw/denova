@@ -72,6 +72,7 @@ func (s *Server) registerRoutes(h *hertzserver.Hertz) {
 		projects.PUT("/book/chapters/renumber", apiHandlers.HandleBookChapterRenumber)
 		projects.GET("/book/tree", apiHandlers.HandleProjectBookTree)
 		projects.GET("/book/summary", apiHandlers.HandleProjectBookSummary)
+		projects.GET("/book/export", apiHandlers.HandleProjectBookExport)
 		projects.PATCH("/book/chapter-status", apiHandlers.HandleProjectBookChapterStatus)
 		projects.POST("/book/import-character-card", apiHandlers.HandleProjectCharacterCardImport)
 		projects.GET("/book/lore/items", apiHandlers.HandleProjectLoreItems)

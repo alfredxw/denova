@@ -18,6 +18,7 @@ interface ChapterOutlineItemProps {
   onDeleteWithRenumber?: (path: string, renumber: boolean) => Promise<void>
   onInsertBefore?: (anchorPath: string) => void
   onInsertAfter?: (anchorPath: string) => void
+  onExportTxt?: (targetPath: string) => void
   isSection?: boolean
   fileOperations?: OutlineFileMenuOperations
 }
@@ -36,6 +37,7 @@ export const ChapterOutlineItem = memo(function ChapterOutlineItem({
   onDeleteWithRenumber,
   onInsertBefore,
   onInsertAfter,
+  onExportTxt,
   isSection = false,
   fileOperations,
 }: ChapterOutlineItemProps) {
@@ -77,6 +79,7 @@ export const ChapterOutlineItem = memo(function ChapterOutlineItem({
       onInsertBefore={onInsertBefore}
       insertAfterLabel={isSection ? 'bookStructure.insertSectionAfter' : 'bookStructure.insertChapterAfter'}
       onInsertAfter={onInsertAfter}
+      onExportTxt={onExportTxt}
       fileOperations={fileOperations}
     >
       <div

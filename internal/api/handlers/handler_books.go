@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/url"
 	"os"
 	"os/user"
+	"path"
 	"strings"
 
 	"github.com/cloudwego/hertz/pkg/app"
@@ -186,29 +188,68 @@ func (h *Handlers) HandleBookCoverUpload(ctx context.Context, c *app.RequestCont
 	writeJSON(c, consts.StatusOK, result)
 }
 
-// HandleBookExport GET /api/books/export?path=...&format=txt — 导出指定书籍。
+// HandleBookExport handles GET /api/books/export?path=...&format=txt[&target=... | &from=...&to=...].
 func (h *Handlers) HandleBookExport(ctx context.Context, c *app.RequestContext) {
-	path := strings.TrimSpace(string(c.Query("path")))
-	format := strings.TrimSpace(string(c.Query("format")))
-	if path == "" {
+	workspacePath := strings.TrimSpace(string(c.Query("path")))
+	if workspacePath == "" {
 		writeErrorKey(c, consts.StatusBadRequest, "api.books.pathQueryRequired")
 		return
 	}
+	h.serveBookExport(ctx, c, "", workspacePath)
+}
+
+// HandleProjectBookExport handles GET /api/projects/:project_id/book/export?format=txt[&target=... | &from=...&to=...].
+func (h *Handlers) HandleProjectBookExport(ctx context.Context, c *app.RequestContext) {
+	scope, ok := requireProjectScope(c)
+	if !ok {
+		return
+	}
+	if scope.Type != projectdomain.TypeBook {
+		writeErrorKey(c, consts.StatusBadRequest, "api.projectBook.bookRequired")
+		return
+	}
+	h.serveBookExport(ctx, c, scope.ProjectID, scope.ContentRoot)
+}
+
+func (h *Handlers) serveBookExport(ctx context.Context, c *app.RequestContext, projectID, workspacePath string) {
+	format := strings.TrimSpace(string(c.Query("format")))
 	if format == "" {
 		writeErrorKey(c, consts.StatusBadRequest, "api.books.exportFormatRequired")
 		return
 	}
+	exportScope := book.TextExportScope{
+		Target: strings.TrimSpace(string(c.Query("target"))),
+		From:   strings.TrimSpace(string(c.Query("from"))),
+		To:     strings.TrimSpace(string(c.Query("to"))),
+	}
 
 	result, err := h.app.BookAssets().Export(bookapp.BookExportRequest{
-		Path:   path,
+		Path:   workspacePath,
 		Format: bookapp.BookExportFormat(format),
+		Scope:  exportScope,
 	})
 	if err != nil {
+		slog.WarnContext(ctx, "Book export failed",
+			"project_id", projectID,
+			"format", format,
+			"target", exportScope.Target,
+			"from", exportScope.From,
+			"to", exportScope.To,
+			"error", err,
+		)
 		switch {
 		case errors.Is(err, bookapp.ErrUnsupportedBookExportFormat):
 			writeErrorKey(c, consts.StatusBadRequest, "api.books.exportFormatUnsupported", "format", format)
+		case errors.Is(err, book.ErrInvalidExportScope):
+			writeErrorKey(c, consts.StatusBadRequest, "api.books.exportScopeInvalid")
+		case errors.Is(err, book.ErrExportScopeNotFound):
+			writeErrorKey(c, consts.StatusNotFound, "api.books.exportScopeNotFound")
 		case errors.Is(err, book.ErrNoExportableChapters):
-			writeErrorKey(c, consts.StatusBadRequest, "api.books.exportNoChapters")
+			if exportScope.IsScoped() {
+				writeErrorKey(c, consts.StatusBadRequest, "api.books.exportNoChaptersInScope")
+			} else {
+				writeErrorKey(c, consts.StatusBadRequest, "api.books.exportNoChapters")
+			}
 		default:
 			writeError(c, consts.StatusBadRequest, err.Error())
 		}
@@ -231,8 +272,10 @@ func asciiDownloadFilename(filename string) string {
 	if filename == "" {
 		return "book.txt"
 	}
+	ext := path.Ext(filename)
+	stem := strings.TrimSuffix(filename, ext)
 	var b strings.Builder
-	for _, r := range filename {
+	for _, r := range stem {
 		switch {
 		case r == '\\' || r == '"':
 			b.WriteByte('_')
@@ -240,10 +283,24 @@ func asciiDownloadFilename(filename string) string {
 			b.WriteRune(r)
 		}
 	}
-	if strings.TrimSpace(b.String()) == "" {
-		return "book.txt"
+	asciiStem := strings.Trim(b.String(), " .-_")
+	if asciiStem == "" {
+		asciiStem = "book"
 	}
-	return b.String()
+	asciiExt := ".txt"
+	if ext != "" && isSafeASCIIExt(ext) {
+		asciiExt = ext
+	}
+	return asciiStem + asciiExt
+}
+
+func isSafeASCIIExt(ext string) bool {
+	for _, r := range ext {
+		if r < 0x21 || r > 0x7e || r == '\\' || r == '"' || r == '/' {
+			return false
+		}
+	}
+	return true
 }
 
 func readBookCoverUpload(c *app.RequestContext) (string, []byte, bool) {

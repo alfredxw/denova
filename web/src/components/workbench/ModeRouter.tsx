@@ -1,6 +1,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import loadable from '@loadable/component'
 import { BookCreationProvider } from './book-creation'
+import { BookExportDialog, type BookExportTarget } from '@/components/Home/BookExportDialog'
 import { BookStructureDialog } from '@/components/Home/BookStructureDialog'
 import { ChapterRenumberDialog } from '@/components/workbench/outline/ChapterRenumberDialog'
 import type { ManuscriptPathRename, ManuscriptRenumberPreview } from '@/lib/api'
@@ -208,12 +209,16 @@ export function ModeRouter(props: ModeRouterProps) {
   // Keep conversion previews alive when responsive layout remounts the sidebar.
   const [structureBook, setStructureBook] = useState<Pick<BookRecord, 'project_id' | 'name'> | null>(null)
   const [renumberBook, setRenumberBook] = useState<Pick<BookRecord, 'project_id' | 'name'> | null>(null)
+  const [exportBookTarget, setExportBookTarget] = useState<BookExportTarget | null>(null)
   const [manuscriptRenames, setManuscriptRenames] = useState<{ renames: readonly ManuscriptPathRename[]; nonce: number } | null>(null)
   const openBookStructure = useCallback(() => {
     setStructureBook({ project_id: projectId, name: currentBookName })
   }, [currentBookName, projectId])
   const openChapterRenumber = useCallback(() => {
     setRenumberBook({ project_id: projectId, name: currentBookName })
+  }, [currentBookName, projectId])
+  const openBookExport = useCallback((initialTargetPath?: string) => {
+    setExportBookTarget({ project_id: projectId, name: currentBookName, initialTargetPath })
   }, [currentBookName, projectId])
   const handleRenumberApplied = useCallback(async (result: ManuscriptRenumberPreview) => {
     if (result.renames.length > 0) {
@@ -796,6 +801,7 @@ export function ModeRouter(props: ModeRouterProps) {
       onInsertManuscriptItem={onInsertManuscriptItem}
       onDeleteManuscriptItem={onDeleteManuscriptItem}
       onRenumberChapters={onManuscriptRenumbered ? openChapterRenumber : undefined}
+      onExportTxt={projectId ? openBookExport : undefined}
       manuscriptRenames={manuscriptRenames}
       onRequestBookSettingCreate={requestBookSettingCreate}
       onSetChapterConfirmed={onSetChapterConfirmed}
@@ -994,6 +1000,11 @@ export function ModeRouter(props: ModeRouterProps) {
           onDismissNotice={onDismissNotice}
         />
         {writingAgent.portal}
+        <BookExportDialog
+          book={exportBookTarget}
+          onClose={() => setExportBookTarget(null)}
+          onBeforeExport={flushBeforeWorkspaceSwitch}
+        />
         <BookStructureDialog book={structureBook} onClose={() => setStructureBook(null)}
           onBeforeApply={flushBeforeWorkspaceSwitch} onApplied={refreshAfterBookStructureChange} />
         <ChapterRenumberDialog

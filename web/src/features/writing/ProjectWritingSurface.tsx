@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { BookOpen } from 'lucide-react'
+import { BookExportDialog, type BookExportTarget } from '@/components/Home/BookExportDialog'
 import { BookStructureDialog } from '@/components/Home/BookStructureDialog'
 import { useTranslation } from 'react-i18next'
 import { EmptyState } from '@/components/common/EmptyState'
@@ -84,6 +85,7 @@ export function ProjectWritingSurface({
   const [tree, setTree] = useState<ProjectBookFileNode[]>([])
   const [summary, setSummary] = useState<WorkspaceSummary | null>(null)
   const [structureBook, setStructureBook] = useState<Pick<BookRecord, 'project_id' | 'name'> | null>(null)
+  const [exportBookTarget, setExportBookTarget] = useState<BookExportTarget | null>(null)
   const [renumberOpen, setRenumberOpen] = useState(false)
   const [manuscriptRenames, setManuscriptRenames] = useState<{ renames: readonly ManuscriptPathRename[]; nonce: number } | null>(null)
   const [selectedPath, setSelectedPath] = useState(initialPath || '')
@@ -400,6 +402,7 @@ export function ProjectWritingSurface({
             onInsertManuscriptItem={insertManuscriptItem}
             onDeleteManuscriptItem={deleteManuscriptItem}
             onRenumberChapters={() => setRenumberOpen(true)}
+            onExportTxt={(initialTargetPath) => setExportBookTarget({ project_id: projectId, name: summary?.title || t('bookStructure.manuscript'), initialTargetPath })}
             manuscriptRenames={manuscriptRenames}
             onChangeStructure={() => setStructureBook({ project_id: projectId, name: summary?.title || t('bookStructure.manuscript') })}
             onSetChapterConfirmed={setChapterConfirmed}
@@ -495,6 +498,11 @@ export function ProjectWritingSurface({
           </div>
         )}
       </ResourceWorkspace>
+      <BookExportDialog
+        book={exportBookTarget}
+        onClose={() => setExportBookTarget(null)}
+        onBeforeExport={flushBeforeStructureChange}
+      />
       <BookStructureDialog book={structureBook} onClose={() => setStructureBook(null)}
         onBeforeApply={flushBeforeStructureChange} onApplied={refreshAfterStructureChange} />
       <ChapterRenumberDialog

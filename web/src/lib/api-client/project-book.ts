@@ -1,4 +1,5 @@
 import { jsonHeaders, requestJSON } from './client'
+import { buildBookExportParams, fetchBookExportFile, type BookExportFile, type BookExportFormat, type BookExportScope } from './books'
 import { assertProjectScope } from './project-scope'
 import type {
   ChapterNumberingMode,
@@ -79,6 +80,14 @@ export async function getProjectBookSummary(projectId: string): Promise<Workspac
     chapters: Array.isArray(response.summary?.chapters) ? response.summary.chapters : [],
     chapter_plans: Array.isArray(response.summary?.chapter_plans) ? response.summary.chapter_plans : [],
   }
+}
+
+export async function exportProjectBook(
+  projectId: string,
+  input: { format: BookExportFormat } & BookExportScope,
+): Promise<BookExportFile> {
+  const params = buildBookExportParams(input)
+  return fetchBookExportFile(`${projectBookURL(projectId)}/export?${params.toString()}`, input.format)
 }
 
 export async function setProjectChapterConfirmed(projectId: string, path: string, confirmed: boolean) {

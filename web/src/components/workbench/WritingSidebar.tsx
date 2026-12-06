@@ -41,6 +41,7 @@ interface WritingSidebarProps {
   onInsertManuscriptItem?: (input: ManuscriptInsertInput) => Promise<ManuscriptMutationResult>
   onDeleteManuscriptItem?: (path: string, renumber: boolean) => Promise<ManuscriptMutationResult | void>
   onRenumberChapters?: () => void
+  onExportTxt?: (initialTargetPath?: string) => void
   manuscriptRenames?: { renames: readonly ManuscriptPathRename[]; nonce: number } | null
   onRequestBookSettingCreate: (item: { path: string; title: string }) => void
   onSetChapterConfirmed: (path: string, confirmed: boolean) => void | Promise<void>
@@ -84,6 +85,7 @@ export const WritingSidebar = memo(function WritingSidebar({
   onInsertManuscriptItem,
   onDeleteManuscriptItem,
   onRenumberChapters,
+  onExportTxt,
   manuscriptRenames,
   onRequestBookSettingCreate,
   onSetChapterConfirmed,
@@ -149,6 +151,7 @@ export const WritingSidebar = memo(function WritingSidebar({
             onCreateItem={onCreateItem}
             onInsertManuscriptItem={onInsertManuscriptItem}
             onRenumberChapters={onRenumberChapters}
+            onExportTxt={onExportTxt}
             manuscriptRenames={manuscriptRenames}
             onChangeStructure={onChangeStructure}
             onRequestBookSettingCreate={onRequestBookSettingCreate}

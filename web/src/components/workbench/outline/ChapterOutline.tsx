@@ -50,6 +50,7 @@ interface ChapterOutlineProps {
   onCreateItem?: (path: string, type: 'file' | 'dir') => Promise<void>
   onInsertManuscriptItem?: (input: ManuscriptInsertInput) => Promise<ManuscriptMutationResult>
   onRenumberChapters?: () => void
+  onExportTxt?: (initialTargetPath?: string) => void
   manuscriptRenames?: { renames: readonly ManuscriptPathRename[]; nonce: number } | null
   onChangeStructure?: () => void
   onRequestBookSettingCreate?: (item: { path: string; title: string }) => void
@@ -90,6 +91,7 @@ export function ChapterOutline({
   onCreateItem,
   onInsertManuscriptItem,
   onRenumberChapters,
+  onExportTxt,
   manuscriptRenames,
   onChangeStructure,
   onRequestBookSettingCreate,
@@ -163,6 +165,7 @@ export function ChapterOutline({
     onCopyItem,
     onCreateItem,
     onInsertManuscriptItem,
+    onExportTxt,
     onRequestBookSettingCreate,
     onSetChapterConfirmed,
   })
@@ -178,6 +181,7 @@ export function ChapterOutline({
     onCopyItem,
     onCreateItem,
     onInsertManuscriptItem,
+    onExportTxt,
     onRequestBookSettingCreate,
     onSetChapterConfirmed,
   }
@@ -238,6 +242,12 @@ export function ChapterOutline({
   const handleOpenLoreTab = useCallback(() => callbackRef.current.onOpenLoreTab?.(), [])
   const handleRequestBookSettingCreate = useCallback((item: { path: string; title: string }) => {
     callbackRef.current.onRequestBookSettingCreate?.(item)
+  }, [])
+  const handleExportTxtNode = useCallback((targetPath: string) => {
+    callbackRef.current.onExportTxt?.(targetPath)
+  }, [])
+  const handleExportTxtBook = useCallback(() => {
+    callbackRef.current.onExportTxt?.()
   }, [])
 
   const chapterVolumeByPath = useMemo(() => {
@@ -354,6 +364,8 @@ export function ChapterOutline({
   const stableDeleteManuscriptItem = onDeleteManuscriptItem ? handleDeleteManuscriptItem : undefined
   const stableInsertBefore = onInsertManuscriptItem ? handleInsertBefore : undefined
   const stableInsertAfter = onInsertManuscriptItem ? handleInsertAfter : undefined
+  const stableExportTxtNode = onExportTxt ? handleExportTxtNode : undefined
+  const stableExportTxtBook = onExportTxt ? handleExportTxtBook : undefined
   const stableCopyItem = onCopyItem ? handleCopyItem : undefined
   const canCreateOrInsert = Boolean(onCreateItem || onInsertManuscriptItem)
   const existingPaths = useMemo(() => flattenFileTree(tree), [tree])
@@ -483,8 +495,9 @@ export function ChapterOutline({
                   </TooltipIconButton>
                 ) : null}
                 {canCreateOrInsert ? <ManuscriptCreateMenu structure={structure} onSelect={setCreateRequest} /> : null}
-                {projectId && (onRenumberChapters || onChangeStructure) ? (
+                {projectId && (stableExportTxtBook || onRenumberChapters || onChangeStructure) ? (
                   <ManuscriptStructureMenu
+                    onExportTxt={stableExportTxtBook}
                     onRenumberChapters={onRenumberChapters}
                     onChangeStructure={onChangeStructure}
                   />
@@ -522,6 +535,7 @@ export function ChapterOutline({
         onCreateChapterInVolume={canCreateOrInsert ? handleCreateChapterInVolume : undefined}
         onInsertBefore={stableInsertBefore}
         onInsertAfter={stableInsertAfter}
+        onExportTxt={stableExportTxtNode}
         isSectionsStructure={structure === 'sections'}
         fileOperations={chapterFileOperations}
       />

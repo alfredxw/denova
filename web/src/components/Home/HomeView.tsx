@@ -15,8 +15,6 @@ import { TooltipIconButton } from '@/components/common/tooltip-icon-button'
 import { FeaturePageShell } from '@/components/layout/feature-page-shell'
 import { NovelImportDialog } from './NovelImportDialog'
 import {
-  downloadBookExport,
-  exportBook,
   removeBook,
   reorderBooks,
   setBookSortMode,
@@ -27,6 +25,7 @@ import {
 import { getImagePresets } from '@/features/interactive/api'
 import type { ImagePreset } from '@/features/interactive/types'
 import { fetchSettings } from '@/features/settings/api'
+import { BookExportDialog } from './BookExportDialog'
 import { BookStructureDialog } from './BookStructureDialog'
 import { BookFormDialog } from './BookFormDialog'
 import { BookCoverThumbnail } from './BookCoverThumbnail'
@@ -68,7 +67,7 @@ export function HomeView({ workspace, novaDir, books, bookSortMode, onSwitch, on
   const [coverVersions, setCoverVersions] = useState<Record<string, string>>({})
   const [orderedBooks, setOrderedBooks] = useState<BookRecord[]>(books)
   const [deleteTarget, setDeleteTarget] = useState<BookRecord | null>(null)
-  const [exportingPath, setExportingPath] = useState('')
+  const [exportBookTarget, setExportBookTarget] = useState<BookRecord | null>(null)
   const [updatingSortMode, setUpdatingSortMode] = useState(false)
 
   const sensors = useSensors(
@@ -169,20 +168,8 @@ export function HomeView({ workspace, novaDir, books, bookSortMode, onSwitch, on
     }
   }
 
-  const handleExportTxt = async (book: BookRecord) => {
-    if (exportingPath) return
-    setExportingPath(book.path)
-    try {
-      const file = await exportBook({ path: book.path, format: 'txt' })
-      downloadBookExport(file)
-      toast.success(t('home.exportStarted', { filename: file.filename }))
-    } catch (e) {
-      toast.error(t('home.exportError'), {
-        description: e instanceof Error ? e.message : String(e),
-      })
-    } finally {
-      setExportingPath('')
-    }
+  const openExportDialog = (book: BookRecord) => {
+    setExportBookTarget(book)
   }
 
   const currentBook = orderedBooks.find((book) => book.path === workspace)
@@ -238,11 +225,10 @@ export function HomeView({ workspace, novaDir, books, bookSortMode, onSwitch, on
                     size="xs"
                     variant="ghost"
                     className={`${ghostButtonCls} max-w-full`}
-                    disabled={Boolean(exportingPath)}
-                    onClick={() => void handleExportTxt(currentBook)}
+                    onClick={() => openExportDialog(currentBook)}
                   >
-                    {exportingPath === currentBook.path ? <Loader2 data-icon="inline-start" className="animate-spin" /> : <Download data-icon="inline-start" />}
-                    {exportingPath === currentBook.path ? t('home.exporting') : t('home.exportTxt')}
+                    <Download data-icon="inline-start" />
+                    {t('home.exportTxt')}
                   </Button>
                   <div className="flex items-center gap-1.5 rounded border border-[var(--nova-border)] bg-[var(--nova-surface-2)] px-2 py-1 text-[11px] text-[var(--nova-text-muted)]">
                     <BookOpen className="h-3 w-3" />
@@ -396,12 +382,11 @@ export function HomeView({ workspace, novaDir, books, bookSortMode, onSwitch, on
                                   <Pencil className="h-3.5 w-3.5" />
                                 </TooltipIconButton>
                                 <TooltipIconButton
-                                  label={exportingPath === book.path ? t('home.exporting') : t('home.exportTxt')}
+                                  label={t('home.exportTxt')}
                                   className={`${iconButtonCls} bg-[var(--nova-surface)] opacity-100 sm:pointer-events-none sm:opacity-0 sm:group-hover:pointer-events-auto sm:group-hover:opacity-100`}
-                                  disabled={Boolean(exportingPath)}
-                                  onClick={() => void handleExportTxt(book)}
+                                  onClick={() => openExportDialog(book)}
                                 >
-                                  {exportingPath === book.path ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />}
+                                  <Download className="h-3.5 w-3.5" />
                                 </TooltipIconButton>
                                 <TooltipIconButton
                                   label={t('home.deleteBook')}
@@ -438,6 +423,11 @@ export function HomeView({ workspace, novaDir, books, bookSortMode, onSwitch, on
           await Promise.resolve(onBooksChange())
           onBookImported?.()
         }}
+      />
+      <BookExportDialog
+        book={exportBookTarget}
+        onClose={() => setExportBookTarget(null)}
+        onBeforeExport={exportBookTarget?.path === workspace ? onBeforeSwitch : undefined}
       />
       <BookStructureDialog book={structureBook} onClose={() => setStructureBook(null)}
         onBeforeApply={onBeforeSwitch}

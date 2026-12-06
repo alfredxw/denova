@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react'
-import { ArrowDownFromLine, ArrowUpFromLine, AtSign, Columns2, Copy, CopyPlus, FilePlus2, FolderOpen, FolderSearch, MoreHorizontal, Pencil, Trash2 } from 'lucide-react'
+import { ArrowDownFromLine, ArrowUpFromLine, AtSign, Columns2, Copy, CopyPlus, Download, FilePlus2, FolderOpen, FolderSearch, MoreHorizontal, Pencil, Trash2 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { Checkbox } from '@/components/ui/checkbox'
 import { toast } from '@/lib/toast'
@@ -45,6 +45,7 @@ interface OutlineFileActionsProps {
   onInsertBefore?: (anchorPath: string) => void
   insertAfterLabel?: string
   onInsertAfter?: (anchorPath: string) => void
+  onExportTxt?: (targetPath: string) => void
 }
 
 interface OutlineFileAction {
@@ -78,6 +79,7 @@ export function OutlineFileActions({
   insertBeforeLabel,
   onInsertAfter,
   insertAfterLabel,
+  onExportTxt,
 }: OutlineFileActionsProps) {
   const { t } = useTranslation()
   const [renameOpen, setRenameOpen] = useState(false)
@@ -134,7 +136,8 @@ export function OutlineFileActions({
     ...(hasCreateOrInsert ? [{ separator: true }] : []),
     ...(onOpenInReference ? [{ label: t('sidebar.openInReference'), icon: <Columns2 className="h-3.5 w-3.5" />, onSelect: () => onOpenInReference(path) }] : []),
     ...(onReferenceFile ? [{ label: t('sidebar.referenceToChat'), icon: <AtSign className="h-3.5 w-3.5" />, onSelect: () => onReferenceFile(path) }] : []),
-    ...((onOpenInReference || onReferenceFile) && commonActions.length > 0 ? [{ separator: true }] : []),
+    ...(onExportTxt ? [{ label: t('home.exportTxt'), icon: <Download className="h-3.5 w-3.5" />, onSelect: () => onExportTxt(path) }] : []),
+    ...((onOpenInReference || onReferenceFile || onExportTxt) && commonActions.length > 0 ? [{ separator: true }] : []),
     ...commonActions,
     ...(onRenameItem || canDelete ? [{ separator: true }] : []),
     ...(onRenameItem ? [{ label: t('sidebar.renameFile'), icon: <Pencil className="h-3.5 w-3.5" />, onSelect: () => setRenameOpen(true) }] : []),

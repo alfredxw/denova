@@ -22,8 +22,9 @@ const (
 
 // BookExportRequest describes a format-specific book export request.
 type BookExportRequest struct {
-	Path   string           `json:"path"`
-	Format BookExportFormat `json:"format"`
+	Path   string               `json:"path"`
+	Format BookExportFormat     `json:"format"`
+	Scope  book.TextExportScope `json:"scope,omitempty"`
 }
 
 // BookExportResult carries a generated export file back to the API layer.
@@ -33,6 +34,8 @@ type BookExportResult struct {
 	Data         []byte
 	ChapterCount int
 }
+
+const maxScopedFilenameSegmentRunes = 40
 
 // Export exports a book workspace in the requested format.
 func (service *Service) Export(req BookExportRequest) (BookExportResult, error) {
@@ -55,12 +58,12 @@ func (service *Service) Export(req BookExportRequest) (BookExportResult, error) 
 
 	switch format {
 	case BookExportFormatTXT:
-		result, err := book.NewService(absPath).ExportText(meta)
+		result, err := book.NewService(absPath).ExportTextWithScope(meta, req.Scope)
 		if err != nil {
 			return BookExportResult{}, err
 		}
 		return BookExportResult{
-			Filename:     bookExportFilename(meta, absPath, format),
+			Filename:     bookExportFilename(meta, absPath, result.ScopeTitles, format),
 			ContentType:  "text/plain; charset=utf-8",
 			Data:         []byte(result.Content),
 			ChapterCount: result.ChapterCount,
@@ -79,7 +82,7 @@ func normalizeBookExportFormat(format BookExportFormat) BookExportFormat {
 	}
 }
 
-func bookExportFilename(meta book.BookMeta, workspace string, format BookExportFormat) string {
+func bookExportFilename(meta book.BookMeta, workspace string, scopeTitles []string, format BookExportFormat) string {
 	name := strings.TrimSpace(meta.Title)
 	if name == "" {
 		name = filepath.Base(workspace)
@@ -88,7 +91,25 @@ func bookExportFilename(meta book.BookMeta, workspace string, format BookExportF
 	if name == "" {
 		name = "book"
 	}
-	return name + "." + string(format)
+	if len(scopeTitles) == 0 {
+		return name + "." + string(format)
+	}
+	parts := []string{truncateFilenameSegment(name, maxScopedFilenameSegmentRunes)}
+	for _, raw := range scopeTitles {
+		segment := truncateFilenameSegment(sanitizeDownloadFilenameBase(raw), maxScopedFilenameSegmentRunes)
+		if segment != "" {
+			parts = append(parts, segment)
+		}
+	}
+	return strings.Join(parts, "-") + "." + string(format)
+}
+
+func truncateFilenameSegment(value string, limit int) string {
+	runes := []rune(value)
+	if len(runes) <= limit {
+		return value
+	}
+	return strings.Trim(string(runes[:limit]), ". -_")
 }
 
 func sanitizeDownloadFilenameBase(value string) string {

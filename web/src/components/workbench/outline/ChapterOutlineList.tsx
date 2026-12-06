@@ -51,6 +51,7 @@ interface ChapterOutlineListProps {
   onCreateChapterInVolume?: (volumePath: string) => void
   onInsertBefore?: (anchorPath: string) => void
   onInsertAfter?: (anchorPath: string) => void
+  onExportTxt?: (targetPath: string) => void
   isSectionsStructure?: boolean
   fileOperations: OutlineFileMenuOperations
 }
@@ -87,6 +88,7 @@ interface ChapterOutlineListContext {
   onCreateChapterInVolume?: (volumePath: string) => void
   onInsertBefore?: (anchorPath: string) => void
   onInsertAfter?: (anchorPath: string) => void
+  onExportTxt?: (targetPath: string) => void
   isSectionsStructure?: boolean
   fileOperations: OutlineFileMenuOperations
 }
@@ -120,6 +122,7 @@ export const ChapterOutlineList = forwardRef<ChapterOutlineListHandle, ChapterOu
   onCreateChapterInVolume,
   onInsertBefore,
   onInsertAfter,
+  onExportTxt,
   isSectionsStructure = false,
   fileOperations,
 }, forwardedRef) {
@@ -171,9 +174,10 @@ export const ChapterOutlineList = forwardRef<ChapterOutlineListHandle, ChapterOu
     onCreateChapterInVolume,
     onInsertBefore,
     onInsertAfter,
+    onExportTxt,
     isSectionsStructure,
     fileOperations,
-  }), [chapterCountLabel, fileOperations, header, isSectionsStructure, onCreateChapterInVolume, onDeleteItem, onDeleteManuscriptItem, onInsertAfter, onInsertBefore, onOpenInReference, onReferenceFile, onRenameItem, onRevealFile, onSelectFile, onSetChapterConfirmed, onToggleVolume, selectedFile])
+  }), [chapterCountLabel, fileOperations, header, isSectionsStructure, onCreateChapterInVolume, onDeleteItem, onDeleteManuscriptItem, onExportTxt, onInsertAfter, onInsertBefore, onOpenInReference, onReferenceFile, onRenameItem, onRevealFile, onSelectFile, onSetChapterConfirmed, onToggleVolume, selectedFile])
 
   const handleScrollerRef = useCallback((element: HTMLElement | Window | null) => {
     scrollerRef.current = element instanceof HTMLElement ? element : null
@@ -225,6 +229,7 @@ function renderChapterOutlineRow(_index: number, row: ChapterOutlineRow, context
           insertBeforeLabel="bookStructure.insertChapterBefore"
           onInsertAfter={isChapterDir ? context.onInsertAfter : undefined}
           insertAfterLabel="bookStructure.insertChapterAfter"
+          onExportTxt={context.onExportTxt}
           onRenameItem={context.onRenameItem}
           onDeleteItem={context.onDeleteItem}
           onDeleteWithRenumber={context.onDeleteManuscriptItem}
@@ -269,6 +274,7 @@ function renderChapterOutlineRow(_index: number, row: ChapterOutlineRow, context
         onDeleteWithRenumber={context.onDeleteManuscriptItem}
         onInsertBefore={context.onInsertBefore}
         onInsertAfter={context.onInsertAfter}
+        onExportTxt={context.onExportTxt}
         isSection={isSection}
         fileOperations={context.fileOperations}
       />

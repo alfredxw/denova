@@ -1,18 +1,20 @@
-import { Ellipsis, ListOrdered, ListTree } from 'lucide-react'
+import { Download, Ellipsis, ListOrdered, ListTree } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { TooltipIconButton } from '@/components/common/tooltip-icon-button'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import '@/components/file-tree/FileTreeMenu.css'
 
 export function ManuscriptStructureMenu({
+  onExportTxt,
   onRenumberChapters,
   onChangeStructure,
 }: {
+  onExportTxt?: () => void
   onRenumberChapters?: () => void
   onChangeStructure?: () => void
 }) {
   const { t } = useTranslation()
-  if (!onRenumberChapters && !onChangeStructure) return null
+  if (!onExportTxt && !onRenumberChapters && !onChangeStructure) return null
 
   return (
     <DropdownMenu>
@@ -21,6 +23,11 @@ export function ManuscriptStructureMenu({
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end" className="nova-file-tree-menu-surface nova-file-tree-menu-radix">
         <DropdownMenuGroup>
+          {onExportTxt ? (
+            <DropdownMenuItem className="nova-file-tree-menu-item" onSelect={onExportTxt}>
+              <Download />{t('home.exportTxt')}
+            </DropdownMenuItem>
+          ) : null}
           {onRenumberChapters ? (
             <DropdownMenuItem className="nova-file-tree-menu-item" onSelect={onRenumberChapters}>
               <ListOrdered />{t('bookStructure.renumber')}
