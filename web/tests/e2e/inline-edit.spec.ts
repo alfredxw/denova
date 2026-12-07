@@ -173,10 +173,10 @@ test('supports inline AI prose rewrite with CJK word diff, atomic undo, and zero
   const sessionMessagesPayload = await sessionMessagesRes.json() as { messages?: unknown[] }
   expect(sessionMessagesPayload.messages ?? []).toHaveLength(0)
 
-  const changeGroupsRes = await request.get(`/api/projects/${encodeURIComponent(book.projectId)}/changes/groups?status=pending`)
+  const changeGroupsRes = await request.get(`/api/projects/${encodeURIComponent(book.projectId)}/snapshots?source=turn`)
   expect(changeGroupsRes.ok()).toBe(true)
-  const changeGroupsPayload = await changeGroupsRes.json() as { groups?: unknown[] }
-  expect(changeGroupsPayload.groups ?? []).toHaveLength(0)
+  const changeGroupsPayload = await changeGroupsRes.json() as { snapshots?: unknown[] }
+  expect(changeGroupsPayload.snapshots ?? []).toHaveLength(0)
 
   // 2. Lore content editor: select prose -> AI Edit -> accept -> persisted.
   await sidebar.getByRole('button', { name: '资料库', exact: true }).click()

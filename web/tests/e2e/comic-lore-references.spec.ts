@@ -170,10 +170,10 @@ test('the comic workspace sends General Project lore into actual model context',
   await configureComic(request, project.id)
   await createLore(request, project.id, '通用项目角色', 'COMIC_GENERAL_PRIVATE_BODY')
   const item = (await (await request.get(`/api/projects/${project.id}/book/lore/items`)).json()).items[0]
-  const commented = await request.post(`/api/projects/${project.id}/book/document-comments`, { data: {
-    target: { kind: 'lore_item', id: item.id, field: 'content' },
+  const commented = await request.post(`/api/projects/${project.id}/comments`, { data: {
+    target: { kind: 'lore', lore_id: item.id, field: 'content' },
     body: 'General Project character review',
-    anchor: { kind: 'text-range', encoding: 'utf8-bytes-v1', revision: item.updated_at, start: 0, end: item.content.length, quote: item.content, display_quote: item.content },
+    anchor: { kind: 'text-range', encoding: 'utf8-bytes-v1', start: 0, end: item.content.length, quote: item.content, display_quote: item.content },
   } })
   expect(commented.ok(), await commented.text()).toBe(true)
   // The fixture mounts the production comic workspace against a real General Project.

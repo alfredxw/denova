@@ -463,7 +463,7 @@ test('batch deletion requires a recovery point and preserves partial failures an
   await library.getByRole('button', { name: '全选当前结果', exact: true }).click()
   browserDiagnostics.allow(/console\.error: Failed to load resource:.*409/)
   browserDiagnostics.allow(/console\.error: \[lore-library\] deletion failed/)
-  const versionsURL = `/api/projects/${book.projectId}/versions`
+  const versionsURL = `/api/projects/${book.projectId}/snapshots`
   await page.route(`**${versionsURL}`, (route) =>
     route.request().method() === 'POST'
       ? route.fulfill({ status: 409, json: { error: 'Recovery unavailable' } })
@@ -489,7 +489,7 @@ test('batch deletion requires a recovery point and preserves partial failures an
     `/api/projects/${book.projectId}/files/asset?path=${encodeURIComponent(asset.path)}`,
   )
   expect(media.ok()).toBe(true)
-  const versions = (await (await request.get(versionsURL)).json()).versions
+  const versions = (await (await request.get(versionsURL)).json()).snapshots
   const recovery = versions.find(
     (version: { message: string }) => version.message === '批量删除资料前的恢复点',
   )

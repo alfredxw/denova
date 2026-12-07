@@ -139,10 +139,10 @@ test('inserts, deletes with auto-renumber, and manually renumbers chapters with 
   await renumberDialog.getByRole('button', { name: '取消', exact: true }).click()
 
   // Verify version backup exists and restores cleanly.
-  const history = await (await request.get(`/api/projects/${book.projectId}/versions`)).json()
-  const insertBackup = history.versions.find((version: { message: string }) => version.message === '插入章节并顺延编号前的备份')
+  const history = await (await request.get(`/api/projects/${book.projectId}/snapshots`)).json()
+  const insertBackup = history.snapshots.find((version: { message: string }) => version.message === '插入章节并顺延编号前的备份')
   expect(insertBackup).toBeTruthy()
-  const restored = await request.post(`/api/projects/${book.projectId}/versions/${insertBackup.id}/restore`, { data: {} })
+  const restored = await request.post(`/api/projects/${book.projectId}/snapshots/${insertBackup.id}/restore`, { data: {} })
   expect(restored.ok(), await restored.text()).toBe(true)
   await expect.poll(async () => {
     const summary = (await (await request.get(summaryURL)).json()).summary

@@ -26,7 +26,7 @@ for (const size of [100, 1000]) {
       expect(response.ok(), await response.text()).toBe(true)
       expect((await response.json()).results.every((item: { ok: boolean }) => item.ok)).toBe(true)
     }
-    const version = await request.post(`${project}/versions`, { data: { message: 'Audit dataset' } })
+    const version = await request.post(`${project}/snapshots`, { data: { message: 'Audit dataset' } })
     expect(version.ok(), await version.text()).toBe(true)
     await installAudit(page)
     await page.addInitScript(() => localStorage.setItem('nova:mode', 'ide'))
@@ -53,11 +53,11 @@ for (const size of [100, 1000]) {
     await page.screenshot({ path: `test-results/page-audit-library-${size}.png` })
     const versions = await visit(page, '版本管理', { selector: `${main} button[aria-label="恢复此文件"]` })
     const api: Record<string, unknown> = {}
-    for (const path of ['book/tree', 'book/summary', 'book/lore/items', 'book/lore/categories', 'versions/status', 'versions?limit=30']) {
+    for (const path of ['book/tree', 'book/summary', 'book/lore/items', 'book/lore/categories', 'snapshots/status', 'snapshots?limit=30']) {
       api[path] = await probe(request, `${project}/${path}`)
     }
-    const versionRows = (await (await request.get(`${project}/versions?limit=30`)).json()).versions
-    api['version/diff'] = await probe(request, `${project}/versions/${versionRows[0].id}/diff?comparison=parent`)
+    const versionRows = (await (await request.get(`${project}/snapshots?limit=30`)).json()).snapshots
+    api['version/diff'] = await probe(request, `${project}/snapshots/${versionRows[0].id}/diff?comparison=parent`)
     saveAudit(`data-${size}`, { size, bodyChars: body.length, library, search, versions, api })
 
     if (size === 1000) {

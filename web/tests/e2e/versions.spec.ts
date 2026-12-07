@@ -15,12 +15,12 @@ for (const surface of ['writing', 'general'] as const) {
     const filePath = 'snapshot.md'
     await createProjectFile(request, project.id, filePath, 'Persisted workspace content')
     const session = surface === 'general' ? await createAgentChatSession(request, project.id, 'Snapshot session') : null
-    const versionPath = `/api/projects/${project.id}/versions`
+    const versionPath = `/api/projects/${project.id}/snapshots`
     const agentRequests: string[] = []
     page.on('request', sent => {
       if (sent.method() !== 'GET' && /\/(?:chat|commands|goal)$/.test(new URL(sent.url()).pathname)) agentRequests.push(sent.url())
     })
-    browserDiagnostics.allow(/console\.error: Failed to load resource:.*400 \(Bad Request\).*\/versions/)
+    browserDiagnostics.allow(/console\.error: Failed to load resource:.*400 \(Bad Request\).*\/snapshots/)
     const theme = surface === 'writing' ? 'dark' : 'light'
     const themed = await request.patch('/api/settings', { data: { layer: 'user', changes: { theme } } })
     expect(themed.ok(), await themed.text()).toBe(true)
@@ -55,7 +55,7 @@ for (const surface of ['writing', 'general'] as const) {
     await expect(page.getByText('暂无变更', { exact: true })).toBeVisible()
     await expect(composer).toHaveText('')
     const history = await (await request.get(versionPath)).json()
-    expect(history.versions).toHaveLength(1)
+    expect(history.snapshots).toHaveLength(1)
     const englishClean = await request.post(versionPath, { data: {}, headers: { 'X-Denova-Locale': 'en-US' } })
     expect(await englishClean.json()).toMatchObject({ code: 'api.versions.noChanges', error: 'The workspace has no changes to save.' })
 
@@ -72,7 +72,7 @@ for (const surface of ['writing', 'general'] as const) {
     await send.press('Enter')
     const automaticResult = await (await automatic).json()
     expect(automaticResult.version.message).toBeTruthy()
-    expect(automaticResult.version.id).not.toBe(history.versions[0].id)
+    expect(automaticResult.version.id).not.toBe(history.snapshots[0].id)
     await expect(composer).toHaveText('')
     expect(agentRequests).toEqual([])
 
@@ -139,10 +139,10 @@ test('opens a large version and navigates files before the complete diff arrives
   }))
   const created = await request.post(`${base}/files/operations`, { data: { operations } })
   expect(created.ok(), await created.text()).toBe(true)
-  const saved = await request.post(`${base}/versions`, { data: { message: 'Large comparison' } })
+  const saved = await request.post(`${base}/snapshots`, { data: { message: 'Large comparison' } })
   expect(saved.ok(), await saved.text()).toBe(true)
   const version = (await saved.json()).version
-  const initial = await (await request.get(`${base}/versions/${version.id}/diff?comparison=parent&view=initial`)).json()
+  const initial = await (await request.get(`${base}/snapshots/${version.id}/diff?comparison=parent&view=initial`)).json()
   expect(initial.files_complete).toBe(false)
   expect(initial.files).toHaveLength(1)
   expect(initial.changes.length).toBeGreaterThanOrEqual(60)
@@ -152,7 +152,7 @@ test('opens a large version and navigates files before the complete diff arrives
     hold = false
     await Promise.all(held.splice(0).map(route => route.continue()))
   }
-  await page.route('**/versions/*/diff?*', async route => {
+  await page.route('**/snapshots/*/diff?*', async route => {
     const url = new URL(route.request().url())
     if (hold && !url.searchParams.has('path') && !url.searchParams.has('view')) {
       held.push(route)
