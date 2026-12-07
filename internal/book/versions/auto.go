@@ -11,7 +11,7 @@ func (s *Service) MaybeCreateTimed(settings VersionAutoSettings) (VersionAutoRes
 	defer s.mu.Unlock()
 	settings = normalizeVersionAutoSettings(settings)
 	if !settings.TimedEnabled {
-		return VersionAutoResult{Skipped: true, Reason: "自动版本已关闭"}, nil
+		return VersionAutoResult{Skipped: true, Reason: "automatic versions are disabled"}, nil
 	}
 	_, lastTimedAt, err := s.latestVersionTimes()
 	if err != nil {
@@ -19,11 +19,11 @@ func (s *Service) MaybeCreateTimed(settings VersionAutoSettings) (VersionAutoRes
 	}
 	retryAfter := timedVersionRetryAfterTimestamp(lastTimedAt, settings.TimedIntervalMinutes, time.Now())
 	if retryAfter > 0 {
-		return VersionAutoResult{Skipped: true, Reason: "未到自动版本最小间隔", RetryAfter: retryAfter}, nil
+		return VersionAutoResult{Skipped: true, Reason: "minimum automatic version interval not elapsed", RetryAfter: retryAfter}, nil
 	}
-	result, err := s.createLocked(fmt.Sprintf("自动版本：%s", time.Now().Format("2006-01-02 15:04")), VersionSourceTimer, settings)
+	result, err := s.createLocked(fmt.Sprintf("Automatic version: %s", time.Now().Format("2006-01-02 15:04")), VersionSourceTimer, settings)
 	if errors.Is(err, ErrVersionClean) {
-		return VersionAutoResult{Skipped: true, Reason: "工作区无变更"}, nil
+		return VersionAutoResult{Skipped: true, Reason: "workspace has no changes"}, nil
 	}
 	if err != nil {
 		return VersionAutoResult{}, err

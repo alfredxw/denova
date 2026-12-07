@@ -104,7 +104,12 @@ func (s *Service) runScheduledAutoVersion(generation uint64) {
 	started = true
 	s.autoMu.Unlock()
 
-	result, err := s.MaybeCreateTimed(settings)
+	var result VersionAutoResult
+	err := s.runWithSnapshotGuard(context.Background(), func() error {
+		var createErr error
+		result, createErr = s.MaybeCreateTimed(settings)
+		return createErr
+	})
 	if err != nil {
 		slog.ErrorContext(context.Background(), fmt.Sprintf("[versions] Automatic version creation failed workspace=%q err=%v", s.workspace, err))
 	} else if result.Skipped {

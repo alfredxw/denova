@@ -1,8 +1,6 @@
 package book
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
@@ -11,6 +9,7 @@ import (
 	"sync"
 
 	"denova/internal/portablepath"
+	workspacefs "denova/internal/workspace/fs"
 )
 
 // ErrFileRevisionConflict 表示保存时文件已被其他来源更新，调用方应重新读取后再写入。
@@ -134,8 +133,7 @@ func (s *Service) WriteFileIfRevision(relPath, content, expectedRevision string)
 }
 
 func contentRevision(content []byte) string {
-	hash := sha256.Sum256(content)
-	return "sha256:" + hex.EncodeToString(hash[:])
+	return workspacefs.Revision(content)
 }
 
 // Create 新建 workspace 内文件或目录。

@@ -5,6 +5,8 @@ import "denova/internal/book/versions"
 const (
 	DefaultTimedVersionIntervalMinutes = versions.DefaultTimedVersionIntervalMinutes
 	DefaultAutoVersionRetention        = versions.DefaultAutoVersionRetention
+	DefaultTurnSnapshotRetention       = versions.DefaultTurnSnapshotRetention
+	MaxVersionFileBytes                = versions.MaxVersionFileBytes
 )
 
 const (
@@ -12,6 +14,7 @@ const (
 	VersionSourceTimer          = versions.VersionSourceTimer
 	VersionSourceAgent          = versions.VersionSourceAgent
 	VersionSourceRollbackBackup = versions.VersionSourceRollbackBackup
+	VersionSourceTurn           = versions.VersionSourceTurn
 )
 
 const (
@@ -22,6 +25,7 @@ const (
 const (
 	VersionDiffComparisonWorkspace = versions.VersionDiffComparisonWorkspace
 	VersionDiffComparisonParent    = versions.VersionDiffComparisonParent
+	VersionDiffComparisonRange     = versions.VersionDiffComparisonRange
 )
 
 var (
@@ -29,6 +33,9 @@ var (
 	ErrVersionClean    = versions.ErrVersionClean
 )
 
+type SnapshotFileStat = versions.SnapshotFileStat
+type SnapshotFilter = versions.SnapshotFilter
+type TurnCheckpointHandle = versions.TurnCheckpointHandle
 type VersionEntry = versions.VersionEntry
 type VersionStatus = versions.VersionStatus
 type VersionAutoInfo = versions.VersionAutoInfo
@@ -39,6 +46,7 @@ type VersionRestoreResult = versions.VersionRestoreResult
 type VersionRestoreChange = versions.VersionRestoreChange
 type VersionDiffComparison = versions.VersionDiffComparison
 type VersionDiff = versions.VersionDiff
+type VersionFileDiff = versions.VersionFileDiff
 type VersionDiffOptions = versions.VersionDiffOptions
 type VersionAutoSettings = versions.VersionAutoSettings
 type VersionAutoResult = versions.VersionAutoResult

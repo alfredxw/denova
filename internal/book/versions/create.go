@@ -56,8 +56,11 @@ func (s *Service) createLocked(message, source string, settings VersionAutoSetti
 		return VersionCommandResult{}, err
 	}
 	settings = normalizeVersionAutoSettings(settings)
+	if source != VersionSourceManual {
+		s.enforceHistoryRetentionLocked(repo, settings)
+	}
 	status := cleanStatusAfterCreate(version, settings, lastAutoAt)
-	return VersionCommandResult{Message: "版本已保存", Version: &version, Status: &status}, nil
+	return VersionCommandResult{Message: "Version saved", Version: &version, Status: &status}, nil
 }
 
 func (s *Service) versionTimesForCommit(source string, now time.Time) (string, string, error) {

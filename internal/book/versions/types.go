@@ -10,6 +10,9 @@ import (
 const (
 	DefaultTimedVersionIntervalMinutes = 10
 	DefaultAutoVersionRetention        = 100
+	DefaultTurnSnapshotRetention       = 50
+	MaxVersionFileBytes                = 16 * 1024 * 1024
+	defaultDiffMaxTotalBytes           = 16 * 1024 * 1024
 )
 
 const (
@@ -17,6 +20,7 @@ const (
 	VersionSourceTimer          = "timer"
 	VersionSourceAgent          = "agent"
 	VersionSourceRollbackBackup = "rollback_backup"
+	VersionSourceTurn           = "turn"
 )
 
 const (
@@ -29,22 +33,53 @@ type VersionDiffComparison string
 const (
 	VersionDiffComparisonWorkspace VersionDiffComparison = "workspace"
 	VersionDiffComparisonParent    VersionDiffComparison = "parent"
+	VersionDiffComparisonRange     VersionDiffComparison = "range"
 )
 
 var (
-	ErrVersionNotFound = errors.New("版本不存在")
-	ErrVersionClean    = errors.New("当前工作区没有可保存的变更")
+	ErrVersionNotFound = errors.New("version not found")
+	ErrVersionClean    = errors.New("workspace has no changes to save")
 )
 
-// VersionEntry 表示一本书的一次本地版本库提交。
+// SnapshotFileStat holds precomputed per-file line diff stats so summary cards
+// render without hydrating full file contents.
+type SnapshotFileStat struct {
+	Path      string `json:"path"`
+	Status    string `json:"status"`
+	Additions int    `json:"additions"`
+	Deletions int    `json:"deletions"`
+}
+
+// VersionEntry describes one snapshot commit in the Project's local repository
+// (either a history version or a per-turn Agent checkpoint).
 type VersionEntry struct {
-	ID           string   `json:"id"`
-	Message      string   `json:"message"`
-	CreatedAt    string   `json:"created_at"`
-	Source       string   `json:"source"`
-	FileCount    int      `json:"file_count"`
-	TotalBytes   int64    `json:"total_bytes"`
-	ChangedPaths []string `json:"changed_paths"`
+	ID                string             `json:"id"`
+	Message           string             `json:"message"`
+	CreatedAt         string             `json:"created_at"`
+	Source            string             `json:"source"`
+	FileCount         int                `json:"file_count"`
+	TotalBytes        int64              `json:"total_bytes"`
+	ChangedPaths      []string           `json:"changed_paths"`
+	SessionID         string             `json:"session_id,omitempty"`
+	RunID             string             `json:"run_id,omitempty"`
+	BaseID            string             `json:"base_id,omitempty"`
+	Dismissed         bool               `json:"dismissed,omitempty"`
+	AgentTouchedPaths []string           `json:"agent_touched_paths,omitempty"`
+	Files             []SnapshotFileStat `json:"files,omitempty"`
+}
+
+// SnapshotFilter filters ListSnapshots results.
+type SnapshotFilter struct {
+	Source    string
+	SessionID string
+	Limit     int
+}
+
+// TurnCheckpointHandle connects BeginTurnCheckpoint with FinishTurnCheckpoint.
+type TurnCheckpointHandle struct {
+	RunID      string
+	SessionID  string
+	BaseCommit string
 }
 
 type VersionStatus struct {
@@ -114,29 +149,34 @@ type VersionDiff struct {
 	Path              string                `json:"path,omitempty"`
 	Original          string                `json:"original,omitempty"`
 	Modified          string                `json:"modified,omitempty"`
+	BeforeSHA256      string                `json:"before_sha256,omitempty"`
+	AfterSHA256       string                `json:"after_sha256,omitempty"`
 	Text              bool                  `json:"text"`
 	Binary            bool                  `json:"binary"`
 	MissingInOriginal bool                  `json:"missing_in_original,omitempty"`
 	MissingInModified bool                  `json:"missing_in_modified,omitempty"`
 }
 
-// VersionDiffOptions distinguishes a complete export from an initial viewport.
-// Initial includes the first file for large comparisons; Changes always lists
-// every path, and per-path/full reads retain the complete content contract.
+// VersionDiffOptions controls snapshot diff comparison scope and payload bounds.
 type VersionDiffOptions struct {
-	Path       string
-	Comparison VersionDiffComparison
-	Initial    bool
+	Path          string
+	Paths         []string
+	BaseID        string
+	Comparison    VersionDiffComparison
+	Initial       bool
+	MaxTotalBytes int
 }
 
-// VersionFileDiff is the complete content projection for one changed file.
-// Complete requests return these in change order. Initial requests can return
-// one file while retaining the complete path catalog for immediate navigation.
+// VersionFileDiff is the content projection for one changed file.
 type VersionFileDiff struct {
 	Path              string `json:"path"`
 	Status            string `json:"status"`
 	Original          string `json:"original,omitempty"`
 	Modified          string `json:"modified,omitempty"`
+	BeforeSHA256      string `json:"before_sha256,omitempty"`
+	AfterSHA256       string `json:"after_sha256,omitempty"`
+	Additions         int    `json:"additions"`
+	Deletions         int    `json:"deletions"`
 	Text              bool   `json:"text"`
 	Binary            bool   `json:"binary"`
 	MissingInOriginal bool   `json:"missing_in_original,omitempty"`
@@ -167,9 +207,6 @@ type versionFileData struct {
 	ModifiedAt time.Time
 }
 
-// workspaceSnapshot is the immutable file projection shared by one version
-// operation. Keeping one projection prevents Status/Create/Diff from reading
-// and hashing the same workspace repeatedly.
 type workspaceSnapshot struct {
 	files      []versionFileData
 	byPath     map[string]versionFileData

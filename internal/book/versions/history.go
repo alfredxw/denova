@@ -17,8 +17,9 @@ import (
 const (
 	versionSourceTrailer        = "Denova-Source:"
 	legacyVersionSourceTrailer  = "Nova-Source:"
-	versionMetadataTrailer      = "Denova-Metadata:"
-	versionCommitMetadataSchema = 1
+	versionMetadataTrailer        = "Denova-Metadata:"
+	versionCommitMetadataSchema   = 1
+	versionCommitMetadataSchemaV2 = 2
 )
 
 var (
@@ -30,12 +31,17 @@ var (
 // It is stored inside the commit so Project relinks and repository copies keep
 // the version projection self-contained.
 type versionCommitMetadata struct {
-	Schema       int      `json:"schema"`
-	FileCount    int      `json:"file_count"`
-	TotalBytes   int64    `json:"total_bytes"`
-	ChangedPaths []string `json:"changed_paths"`
-	LastAutoAt   string   `json:"last_auto_at,omitempty"`
-	LastTimedAt  string   `json:"last_timed_at,omitempty"`
+	Schema            int                `json:"schema"`
+	FileCount         int                `json:"file_count"`
+	TotalBytes        int64              `json:"total_bytes"`
+	ChangedPaths      []string           `json:"changed_paths"`
+	LastAutoAt        string             `json:"last_auto_at,omitempty"`
+	LastTimedAt       string             `json:"last_timed_at,omitempty"`
+	SessionID         string             `json:"session_id,omitempty"`
+	RunID             string             `json:"run_id,omitempty"`
+	BaseID            string             `json:"base_id,omitempty"`
+	AgentTouchedPaths []string           `json:"agent_touched_paths,omitempty"`
+	Files             []SnapshotFileStat `json:"files,omitempty"`
 }
 
 func newVersionCommitMetadata(snapshot workspaceSnapshot, changes []VersionChange, lastAutoAt, lastTimedAt string) versionCommitMetadata {
@@ -144,27 +150,46 @@ func (s *Service) findVersion(id string) (VersionEntry, error) {
 	if repo == nil {
 		return VersionEntry{}, ErrVersionNotFound
 	}
-	commit, err := repo.CommitObject(plumbing.NewHash(id))
+	hash, err := s.resolveSnapshotHash(repo, id)
+	if err != nil {
+		return VersionEntry{}, err
+	}
+	commit, err := repo.CommitObject(hash)
 	if err != nil {
 		if errors.Is(err, plumbing.ErrObjectNotFound) {
 			return VersionEntry{}, ErrVersionNotFound
 		}
 		return VersionEntry{}, err
 	}
-	return versionEntryFromCommit(commit)
+	entry, err := versionEntryFromCommit(commit)
+	if err != nil {
+		return VersionEntry{}, err
+	}
+	dismissed := s.loadDismissedSet()
+	entry.Dismissed = dismissed[entry.ID] || (entry.RunID != "" && dismissed[entry.RunID])
+	return entry, nil
 }
 
 func versionEntryFromCommit(commit *object.Commit) (VersionEntry, error) {
 	message, source, metadata, hasMetadata := parseVersionCommitMessage(commit.Message)
 	if hasMetadata {
+		baseID := metadata.BaseID
+		if baseID == "" && len(commit.ParentHashes) > 0 {
+			baseID = commit.ParentHashes[0].String()
+		}
 		return VersionEntry{
-			ID:           commit.Hash.String(),
-			Message:      message,
-			CreatedAt:    commit.Author.When.Format(time.RFC3339),
-			Source:       source,
-			FileCount:    metadata.FileCount,
-			TotalBytes:   metadata.TotalBytes,
-			ChangedPaths: append([]string(nil), metadata.ChangedPaths...),
+			ID:                commit.Hash.String(),
+			Message:           message,
+			CreatedAt:         commit.Author.When.Format(time.RFC3339),
+			Source:            source,
+			FileCount:         metadata.FileCount,
+			TotalBytes:        metadata.TotalBytes,
+			ChangedPaths:      append([]string(nil), metadata.ChangedPaths...),
+			SessionID:         metadata.SessionID,
+			RunID:             metadata.RunID,
+			BaseID:            baseID,
+			AgentTouchedPaths: append([]string(nil), metadata.AgentTouchedPaths...),
+			Files:             append([]SnapshotFileStat(nil), metadata.Files...),
 		}, nil
 	}
 
@@ -315,7 +340,7 @@ trailers:
 }
 
 func validVersionCommitMetadata(metadata versionCommitMetadata) bool {
-	if metadata.Schema != versionCommitMetadataSchema || metadata.FileCount < 0 || metadata.TotalBytes < 0 {
+	if (metadata.Schema != versionCommitMetadataSchema && metadata.Schema != versionCommitMetadataSchemaV2) || metadata.FileCount < 0 || metadata.TotalBytes < 0 {
 		return false
 	}
 	if metadata.LastAutoAt != "" {
@@ -395,7 +420,7 @@ func versionCurrentHeadHash(repo *git.Repository) (plumbing.Hash, error) {
 
 func normalizeVersionSource(source string) string {
 	switch strings.TrimSpace(source) {
-	case VersionSourceTimer, VersionSourceAgent, VersionSourceRollbackBackup:
+	case VersionSourceTimer, VersionSourceAgent, VersionSourceRollbackBackup, VersionSourceTurn:
 		return strings.TrimSpace(source)
 	default:
 		return VersionSourceManual
@@ -405,12 +430,14 @@ func normalizeVersionSource(source string) string {
 func defaultVersionMessage(source string) string {
 	switch source {
 	case VersionSourceTimer:
-		return "自动版本"
+		return "Automatic version"
 	case VersionSourceAgent:
-		return "Agent 自动保存"
+		return "Agent auto-save"
 	case VersionSourceRollbackBackup:
-		return "回滚前自动备份"
+		return "Pre-restore backup"
+	case VersionSourceTurn:
+		return "Agent turn checkpoint"
 	default:
-		return "手动保存版本"
+		return "Manual version"
 	}
 }
