@@ -12,16 +12,27 @@ Denova records major user-visible features, important compatibility or data chan
 
 ## [Unreleased]
 
-### Fixed / 修复
+## [v0.9.0] - 2026-12-07
 
-- 修复 Gemini 原生协议在多轮工具调用重放历史分片时因空分片或仅含 `thoughtSignature` 的分片缺少 `data` 字段返回 HTTP 400 的问题（升级 `google.golang.org/genai` 至 `v1.80.0`，并在流式组装与历史重放中过滤无数据且无签名的空分片）。
-- Fixed HTTP 400 errors during multi-turn tool calls on the native Gemini protocol caused by replaying empty or signature-only parts without an initialized `data` field (upgraded `google.golang.org/genai` to `v1.80.0`, filtered dataless unsigned parts on capture and replay, and avoided overwriting existing part signatures).
-- 修复 Antigravity CLI（`agy`）外部运行时在第 2 轮起续接会话时丢失 Denova MCP 工具的问题，并在客户端重启或会话丢失后自动从规范日志重建会话。
-- Fixed Antigravity CLI (`agy`) losing Denova MCP host tools from the second turn onward when resuming conversations, and rebuild sessions automatically from the canonical journal after a client restart or missing CLI conversation.
-- 修复 Native 写作和通用对话开启 Goal 后无法发送消息或检查上下文的问题。自定义 Agent 的逐轮说明也可用于写作、通用对话和游戏。
-- Native Writing and General Chat can send messages and inspect context with an active Goal. Custom Agents can use per-turn instructions in Writing, General Chat, and Game.
-- 修复 Native 互动游戏在 Anthropic Messages、OpenAI Responses 和 Gemini 协议下重复重放正文与思考、两步提交可能触发空消息错误，以及修订正文与 PlanMode 清洗后仍沿用旧 `provider-continuation` 的问题；升级打开 `v0.8.0` 故事日志时会自动先备份并前向迁移 `turn_provider_continuation` 记录。
-- Fixed duplicate prose/thinking replay, empty-block errors on two-step turns, and stale `provider-continuation` replay after narrative revisions or PlanMode stripping across Anthropic Messages, OpenAI Responses, and Gemini; legacy `v0.8.0` story journals with `turn_provider_continuation` are backed up and migrated forward automatically on open.
+### Brief / 简要说明
+
+#### 中文
+
+- 新增资料实体透视（Lore Lens）：在写作编辑器与游戏正文中非破坏式高亮资料条目，支持悬停或点击速览卡片、可选关键词别名匹配与划词快速新建资料。
+- 新增行内 AI 改写浮层：在写作、资料库和游戏正文中选中文本即可流式改写并对比采纳。
+- 新增统一命令面板（`⌘K` / `Ctrl+K`）：跨写作、资料库、游戏与全局页面快速搜索、跳转和执行命令，支持最近访问排序。
+- 写作工作台新增并排参考分屏，可对照查看章节、大纲与资料条目；支持在任意章节上/下方插入章节、删除自动顺延编号与手动重新编号（支持全书连续/分卷编号切换与自动备份），并支持按卷、章和大纲范围导出 TXT。
+- 统一版本快照、Agent 回合检查点与批注审阅：每轮文件改动直接绑定至对话审阅卡片并支持按轮/按文件撤销（移除独立重做按钮），升级打开 `v0.8.0` 数据时自动备份并迁移待处理批注；新增提示词缓存写入 token 统计与流式中断恢复加固。
+- 修复 Gemini 原生协议多轮工具调用重放空分片导致 HTTP 400、Antigravity CLI（`agy`）续接会话丢失 MCP 工具、Native 开启 Goal 后无法发送消息或检查上下文、Native 游戏跨协议重复重放与旧 `provider-continuation` 残留（自动备份并迁移 `v0.8.0` 故事日志），以及 macOS 桌面后端未使用登录 shell `PATH` 的问题。
+
+#### English
+
+- Adds Lore Entity Lens across the Writing editor and Game stage prose for non-destructive entity highlights, hover/click preview cards, optional keyword-alias matching, and quick-creating Lore from selected text.
+- Adds a streaming inline AI prose edit popover across Writing, Lore, and Game.
+- Adds a unified Command Palette (`⌘K` / `Ctrl+K`) with fuzzy scoring and MRU ordering across Writing, Lore, Game, and global workbench actions.
+- Adds a side-by-side Writing Reference Pane for chapters, outlines, and Lore; adds chapter insertion, delete-with-auto-renumber, and manual renumbering (continuous or per-volume, with automatic backup), plus scoped TXT export by volume, chapter, or outline range.
+- Unifies version snapshots, per-turn Agent checkpoints, and document/diff comments under one store with per-turn and per-file undo (replacing the separate redo button); pending `v0.8.0` review comments are backed up and migrated automatically on open. Also tracks prompt cache-write token usage and hardens stream recovery.
+- Fixes native Gemini HTTP 400 errors on multi-turn tool-call replay, Antigravity CLI (`agy`) losing MCP host tools on resumed turns, Native Goal messaging and context inspection, duplicate replay and stale `provider-continuation` reuse in Native Game across Anthropic/OpenAI Responses/Gemini (with automatic backup and migration for `v0.8.0` story journals), and missing login-shell `PATH` in the macOS desktop backend.
 
 ## [v0.8.0] - 2026-11-18
 
