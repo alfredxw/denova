@@ -1,19 +1,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { AlertTriangle, Check, ExternalLink, FileDiff, Loader2, X } from 'lucide-react'
+import { AlertTriangle, Check, ExternalLink, FileDiff, Loader2, Undo2, X } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { toast } from '@/lib/toast'
 import { Button } from '@/components/ui/button'
 import { CodeDiffSurface } from '@/features/diff/CodeDiffSurface'
 import type { DiffLayout } from '@/features/diff/types'
 import { useMultiFileDiffNavigation } from '@/features/diff/use-multi-file-diff-navigation'
+import { versionQueryKeys } from '@/lib/api-client/versions'
 import { lineDiffStats } from '../diff-stats'
 import { logWorkspaceChangeError, workspaceChangeErrorMessage } from '../errors'
 import {
   createProjectChangeComment,
   deleteProjectChangeComment,
-  redoProjectChangeGroup,
-  reviewProjectChangeGroup,
+  dismissProjectChangeGroup,
   undoProjectChangeGroup,
   updateProjectChangeComment,
 } from '../api'
@@ -21,30 +21,24 @@ import type {
   CreateWorkspaceChangeCommentRequest,
   ReviewThread,
   WorkspaceChangeComment,
-  WorkspaceChangeGroupSummary,
-  WorkspaceChangeMutationResult,
 } from '../types'
-import { invalidateProjectChangeQueries, useProjectChangeGroup, useProjectChangeReviewThread } from '../use-change-review'
+import { invalidateProjectChangeQueries, useProjectChangeReviewThread } from '../use-change-review'
+import type { ChangeReviewScopeRequest } from '../use-writing-change-review'
 import { reviewFileNavigationItems } from './ReviewFileNavigator'
 import { ReviewToolbar } from './ReviewToolbar'
 import { Utf8OffsetIndex } from './utf8-offset-index'
-import { projectReviewGroupFiles } from './review-group-projection'
 import { useReviewDiffAnnotations } from './use-review-diff-annotations'
-import type { ChangeReviewScopeRequest } from '../use-writing-change-review'
 
 const REVIEW_LAYOUT_STORAGE_KEY = 'nova:change-review-layout'
-const REVIEW_SCOPE_THREAD = 'thread'
 
 interface ChangeReviewWorkspaceProps {
   projectId: string
   threadID: string
   scopeRequest?: ChangeReviewScopeRequest | null
-  /** Prevents mutating a review thread while its Agent run is still appending changes. */
   disabled?: boolean
   selectedPath?: string | null
   agentVisible?: boolean
   onToggleAgent?: () => void
-  /** Standalone Writing review closes from its toolbar; workbench review closes from its real tab. */
   onClose?: () => void
   onOpenFile?: (path: string) => void | Promise<void>
   onWorkspaceChanged?: (paths: string[]) => void | Promise<void>
@@ -52,59 +46,61 @@ interface ChangeReviewWorkspaceProps {
   hiddenCommentIDs?: ReadonlySet<string>
 }
 
-type ReviewVariables = {
-  projectId: string
-  group: WorkspaceChangeGroupSummary
-  decision: 'accept' | 'reject'
-}
-
-type HistoryVariables = {
-  projectId: string
-  group: WorkspaceChangeGroupSummary
-  action: 'undo' | 'redo'
-}
-
 type CommentVariables =
   | { action: 'create'; projectId: string; request: CreateWorkspaceChangeCommentRequest }
   | { action: 'update'; projectId: string; comment: WorkspaceChangeComment; body: string }
   | { action: 'delete'; projectId: string; comment: WorkspaceChangeComment }
 
-/** Full-width, server-projected review surface rendered in the central editor region. */
-export function ChangeReviewWorkspace({ projectId, threadID, scopeRequest, disabled = false, selectedPath, agentVisible = false, onToggleAgent, onClose, onOpenFile, onWorkspaceChanged, onFeedbackCommentsChange, hiddenCommentIDs }: ChangeReviewWorkspaceProps) {
+/** Full-width snapshot diff review surface backed by unified /snapshots and /comments APIs. */
+export function ChangeReviewWorkspace({
+  projectId,
+  threadID,
+  disabled = false,
+  selectedPath,
+  agentVisible = false,
+  onToggleAgent,
+  onClose,
+  onOpenFile,
+  onWorkspaceChanged,
+  onFeedbackCommentsChange,
+  hiddenCommentIDs,
+}: ChangeReviewWorkspaceProps) {
   const { t } = useTranslation()
   const queryClient = useQueryClient()
   const threadQuery = useProjectChangeReviewThread(projectId, threadID)
   const [layout, setLayout] = useState<DiffLayout>(readReviewLayout)
-  const [selectedScopeID, setSelectedScopeID] = useState(REVIEW_SCOPE_THREAD)
   const [error, setError] = useState('')
-  const historicalGroupID = selectedScopeID === REVIEW_SCOPE_THREAD ? '' : selectedScopeID
-  const historicalGroupQuery = useProjectChangeGroup(projectId, historicalGroupID)
   const thread = threadQuery.data
-  const historicalGroup = historicalGroupQuery.data
-  const reviewFiles = useMemo(() => selectedScopeID === REVIEW_SCOPE_THREAD
-    ? (thread?.files ?? [])
-    : projectReviewGroupFiles(historicalGroup), [historicalGroup, selectedScopeID, thread?.files])
+  const selectedGroup = thread?.groups[0] ?? null
+  const reviewFiles = useMemo(() => thread?.files ?? [], [thread?.files])
   const reviewPaths = useMemo(() => reviewFiles.map((file) => file.path), [reviewFiles])
   const navigatorFiles = useMemo(() => reviewFileNavigationItems(reviewFiles), [reviewFiles])
   const navigation = useMultiFileDiffNavigation({
-    identity: `${projectId}:${threadID}:${selectedScopeID}`,
+    identity: `${projectId}:${threadID}`,
     paths: reviewPaths,
     preferredPath: selectedPath,
   })
-  const reviewTotals = useMemo(() => reviewFiles.reduce((totals, file) => {
-    const stats = file.additions === undefined || file.deletions === undefined
-      ? lineDiffStats(file.before_content, file.after_content)
-      : { additions: file.additions, deletions: file.deletions }
-    totals.additions += stats.additions
-    totals.deletions += stats.deletions
-    return totals
-  }, { additions: 0, deletions: 0 }), [reviewFiles])
-  // Navigation changes must not rebuild annotations and reset CodeView's items.
-  const reviewComments = useMemo(() => (selectedScopeID === REVIEW_SCOPE_THREAD ? (thread?.comments ?? []) : (historicalGroup?.comments ?? []))
-    .filter((comment) => !hiddenCommentIDs?.has(comment.id)), [hiddenCommentIDs, historicalGroup?.comments, selectedScopeID, thread?.comments])
+  const reviewTotals = useMemo(
+    () => reviewFiles.reduce((totals, file) => {
+      const stats = file.additions === undefined || file.deletions === undefined
+        ? lineDiffStats(file.before_content, file.after_content)
+        : { additions: file.additions, deletions: file.deletions }
+      totals.additions += stats.additions
+      totals.deletions += stats.deletions
+      return totals
+    }, { additions: 0, deletions: 0 }),
+    [reviewFiles],
+  )
+  const reviewComments = useMemo(
+    () => (thread?.comments ?? []).filter((comment) => !hiddenCommentIDs?.has(comment.id)),
+    [hiddenCommentIDs, thread?.comments],
+  )
+  const feedbackComments = useMemo(
+    () => (thread ? deriveFeedbackComments(thread) : []),
+    [thread],
+  )
   const activeProjectRef = useRef(projectId)
   const feedbackCallbackRef = useRef(onFeedbackCommentsChange)
-  const appliedScopeRequestRef = useRef(0)
   activeProjectRef.current = projectId
   feedbackCallbackRef.current = onFeedbackCommentsChange
 
@@ -112,96 +108,61 @@ export function ChangeReviewWorkspace({ projectId, threadID, scopeRequest, disab
     try {
       window.localStorage.setItem(REVIEW_LAYOUT_STORAGE_KEY, layout)
     } catch {
-      // Browser privacy settings may disable storage; the in-memory choice still works.
+      // Browser privacy settings may disable storage.
     }
   }, [layout])
 
   useEffect(() => {
-    setSelectedScopeID(REVIEW_SCOPE_THREAD)
     setError('')
-    appliedScopeRequestRef.current = 0
   }, [projectId, threadID])
-
-  useEffect(() => {
-    if (!scopeRequest || scopeRequest.threadID !== threadID || appliedScopeRequestRef.current === scopeRequest.id) return
-    if (scopeRequest.groupID && !thread?.groups.some((group) => group.id === scopeRequest.groupID)) return
-    appliedScopeRequestRef.current = scopeRequest.id
-    setSelectedScopeID(scopeRequest.groupID || REVIEW_SCOPE_THREAD)
-  }, [scopeRequest, thread?.groups, threadID])
-
-  useEffect(() => {
-    if (selectedScopeID === REVIEW_SCOPE_THREAD) return
-    if (thread?.groups.some((group) => group.id === selectedScopeID)) return
-    setSelectedScopeID(REVIEW_SCOPE_THREAD)
-  }, [selectedScopeID, thread?.groups])
-
-  const selectedGroupID = selectedScopeID === REVIEW_SCOPE_THREAD ? thread?.latest_group_id : selectedScopeID
-  const selectedGroup = useMemo(() => thread?.groups.find((group) => group.id === selectedGroupID) ?? null, [selectedGroupID, thread?.groups])
-  const feedbackComments = useMemo(() => thread ? deriveFeedbackComments(thread) : [], [thread])
 
   useEffect(() => {
     if (!thread) return
     feedbackCallbackRef.current?.(thread.id, feedbackComments)
-  }, [feedbackComments, thread?.id])
+  }, [feedbackComments, thread])
 
   useEffect(() => {
-    if (threadQuery.isError) logWorkspaceChangeError('中央变更审阅加载失败', threadQuery.error)
+    if (threadQuery.isError) logWorkspaceChangeError('Failed to load snapshot review diff', threadQuery.error)
   }, [threadQuery.error, threadQuery.isError])
-
-  useEffect(() => {
-    if (historicalGroupQuery.isError) logWorkspaceChangeError('历史变更审阅加载失败', historicalGroupQuery.error)
-  }, [historicalGroupQuery.error, historicalGroupQuery.isError])
-
-  const finishWorkspaceMutation = useCallback(async (
-    result: WorkspaceChangeMutationResult,
-    variables: ReviewVariables | HistoryVariables,
-    workspaceMutated: boolean,
-  ) => {
-    await invalidateProjectChangeQueries(queryClient, variables.projectId)
-    if (activeProjectRef.current !== variables.projectId) return
-    setError('')
-    if (!workspaceMutated || result.project_id !== variables.projectId) return
-    const hasReceiptPaths = Object.prototype.hasOwnProperty.call(result, 'affected_paths')
-      || Object.prototype.hasOwnProperty.call(result, 'paths')
-      || Object.prototype.hasOwnProperty.call(result, 'path')
-    const paths = Array.from(new Set(hasReceiptPaths ? [
-      ...(result.affected_paths ?? []),
-      ...(result.paths ?? []),
-      ...(result.path ? [result.path] : []),
-    ] : (variables.group.paths ?? [])))
-    if (paths.length) await onWorkspaceChanged?.(paths)
-  }, [onWorkspaceChanged, queryClient])
 
   const showError = useCallback((reason: unknown, expectedProjectId: string) => {
     const message = workspaceChangeErrorMessage(t, reason)
-    logWorkspaceChangeError('中央变更审阅请求失败', reason)
+    logWorkspaceChangeError('Snapshot review request failed', reason)
     if (activeProjectRef.current !== expectedProjectId) return
     setError(message)
     toast.error(t('changes.operationFailed'), { description: message })
   }, [t])
 
-  const reviewMutation = useMutation({
-    mutationFn: (variables: ReviewVariables) => reviewProjectChangeGroup(variables.projectId, variables.group.id, { decision: variables.decision }),
-    onSuccess: async (result, variables) => {
-      if (activeProjectRef.current === variables.projectId) {
-        toast.success(t(variables.decision === 'accept' ? 'changes.accepted' : 'changes.rejected'))
+  const dismissMutation = useMutation({
+    mutationFn: (targetProjectId: string) => dismissProjectChangeGroup(targetProjectId, selectedGroup?.id || threadID),
+    onSuccess: async (_result, targetProjectId) => {
+      await invalidateProjectChangeQueries(queryClient, targetProjectId)
+      if (activeProjectRef.current === targetProjectId) {
+        setError('')
+        toast.success(t('changes.accepted'))
       }
-      await finishWorkspaceMutation(result, variables, variables.decision === 'reject')
     },
-    onError: (reason, variables) => showError(reason, variables.projectId),
+    onError: (reason, targetProjectId) => showError(reason, targetProjectId),
   })
 
-  const historyMutation = useMutation({
-    mutationFn: (variables: HistoryVariables) => variables.action === 'undo'
-      ? undoProjectChangeGroup(variables.projectId, variables.group.id)
-      : redoProjectChangeGroup(variables.projectId, variables.group.id),
-    onSuccess: async (result, variables) => {
-      if (activeProjectRef.current === variables.projectId) {
-        toast.success(t(variables.action === 'undo' ? 'changes.undoSuccess' : 'changes.redoSuccess'))
-      }
-      await finishWorkspaceMutation(result, variables, true)
+  const undoMutation = useMutation({
+    mutationFn: (vars: { projectId: string; paths?: string[] }) => undoProjectChangeGroup(
+      vars.projectId,
+      selectedGroup?.id || threadID,
+      vars.paths,
+    ),
+    onSuccess: async (result, vars) => {
+      await Promise.all([
+        invalidateProjectChangeQueries(queryClient, vars.projectId),
+        queryClient.invalidateQueries({ queryKey: versionQueryKeys.all }),
+      ])
+      if (activeProjectRef.current !== vars.projectId) return
+      setError('')
+      toast.success(t('changes.undoSuccess'))
+      const paths = Array.from(new Set(result.affected_paths ?? vars.paths ?? []))
+      if (paths.length) await onWorkspaceChanged?.(paths)
     },
-    onError: (reason, variables) => showError(reason, variables.projectId),
+    onError: (reason, vars) => showError(reason, vars.projectId),
   })
 
   const commentMutation = useMutation({
@@ -222,9 +183,9 @@ export function ChangeReviewWorkspace({ projectId, threadID, scopeRequest, disab
     onError: (reason, variables) => showError(reason, variables.projectId),
   })
 
-  const busy = disabled || reviewMutation.isPending || historyMutation.isPending || commentMutation.isPending
+  const busy = disabled || dismissMutation.isPending || undoMutation.isPending || commentMutation.isPending
   const reviewAnnotations = useReviewDiffAnnotations({
-    identity: `${projectId}:${threadID}:${selectedScopeID}`,
+    identity: `${projectId}:${threadID}`,
     files: reviewFiles,
     comments: reviewComments,
     busy,
@@ -233,8 +194,6 @@ export function ChangeReviewWorkspace({ projectId, threadID, scopeRequest, disab
     onDelete: (comment) => commentMutation.mutateAsync({ action: 'delete', projectId, comment }).then(() => undefined),
   })
   const reviewLocked = busy || reviewAnnotations.hasDraft
-  const scopeLoading = selectedScopeID !== REVIEW_SCOPE_THREAD && historicalGroupQuery.isLoading
-  const scopeError = selectedScopeID !== REVIEW_SCOPE_THREAD && historicalGroupQuery.isError
 
   if (threadQuery.isLoading) {
     return <ReviewSurfaceState onClose={onClose} icon={<Loader2 className="h-5 w-5 animate-spin" />} label={t('changes.loading')} />
@@ -254,26 +213,20 @@ export function ChangeReviewWorkspace({ projectId, threadID, scopeRequest, disab
   return (
     <section data-change-review-workspace={thread.id} className="flex h-full min-h-0 flex-col bg-[var(--nova-bg)] text-xs text-[var(--nova-text-muted)]" aria-label={t('changes.title')}>
       <ReviewToolbar
-        thread={thread}
         selectedGroup={selectedGroup}
-        selectedScopeID={selectedScopeID}
         fileCount={reviewFiles.length}
         additions={reviewTotals.additions}
         deletions={reviewTotals.deletions}
         layout={layout}
         busy={reviewLocked}
-        refreshing={threadQuery.isFetching || historicalGroupQuery.isFetching}
+        refreshing={threadQuery.isFetching}
         allDiffsCollapsed={navigation.allDiffsCollapsed}
         navigatorVisible={navigation.navigatorVisible}
         agentVisible={agentVisible}
         onLayoutChange={setLayout}
-        onScopeChange={setSelectedScopeID}
-        onReview={(decision) => selectedGroup && reviewMutation.mutate({ projectId, group: selectedGroup, decision })}
-        onHistory={(action) => selectedGroup && historyMutation.mutate({ projectId, group: selectedGroup, action })}
-        onRefresh={() => {
-          void threadQuery.refetch()
-          if (selectedScopeID !== REVIEW_SCOPE_THREAD) void historicalGroupQuery.refetch()
-        }}
+        onUndo={() => undoMutation.mutate({ projectId })}
+        onDismiss={() => dismissMutation.mutate(projectId)}
+        onRefresh={() => { void threadQuery.refetch() }}
         onToggleAllDiffs={navigation.toggleAllDiffs}
         onToggleNavigator={() => navigation.setNavigatorVisible((visible) => !visible)}
         onToggleAgent={onToggleAgent}
@@ -283,8 +236,8 @@ export function ChangeReviewWorkspace({ projectId, threadID, scopeRequest, disab
       {error && <div role="alert" className="shrink-0 border-b border-[var(--nova-danger-border)] bg-[var(--nova-danger-bg)] px-3 py-2 text-[11px] text-[var(--nova-danger)]">{error}</div>}
 
       <CodeDiffSurface
-        files={scopeLoading || scopeError ? [] : reviewFiles}
-        navigatorFiles={scopeLoading || scopeError ? [] : navigatorFiles}
+        files={reviewFiles}
+        navigatorFiles={navigatorFiles}
         navigation={navigation}
         layout={layout}
         ariaLabel={t('changes.viewDiff')}
@@ -292,58 +245,72 @@ export function ChangeReviewWorkspace({ projectId, threadID, scopeRequest, disab
         annotationRevisionByPath={reviewAnnotations.annotationRevisionByPath}
         renderAnnotation={reviewAnnotations.renderAnnotation}
         onLineSelectionEnd={reviewAnnotations.onLineSelectionEnd}
-        renderHeaderMeta={(file) => {
-          const reviewFile = reviewFiles.find((candidate) => candidate.path === file.path)
-          const conflicted = reviewFile && (reviewFile.continuity !== 'continuous' || reviewFile.apply_state === 'conflicted')
-          return (
-            <>
-              {reviewAnnotations.draftPaths.has(file.path) && <span className="mr-2 hidden text-[10px] text-[var(--nova-accent-blue)] sm:inline">{t('changes.commentDraft')}</span>}
-              {conflicted && <AlertTriangle className="mr-2 size-3.5 shrink-0 text-[var(--nova-warning)]" aria-label={t('changes.applyState.conflicted')} />}
-            </>
-          )
-        }}
-        renderHeaderAction={(file) => onOpenFile && file.after_exists !== false ? (
-          <Button type="button" size="icon-xs" variant="ghost" disabled={reviewLocked} onClick={() => void onOpenFile(file.path)} aria-label={t('changes.openFile')}>
-            <ExternalLink />
-          </Button>
-        ) : null}
-        empty={scopeLoading ? (
-            <ReviewState icon={<Loader2 className="h-5 w-5 animate-spin" />} label={t('changes.loading')} />
-          ) : scopeError ? (
-            <ReviewState
-              icon={<AlertTriangle className="h-5 w-5 text-[var(--nova-danger)]" />}
-              label={workspaceChangeErrorMessage(t, historicalGroupQuery.error, 'changes.loadFailed')}
-              action={<Button type="button" size="sm" variant="outline" onClick={() => void historicalGroupQuery.refetch()}>{t('changes.retry')}</Button>}
-            />
-          ) : (
-            <ReviewState icon={<Check className="h-5 w-5 text-[var(--nova-success)]" />} label={t('changes.noPendingTitle')} />
-          )}
+        renderHeaderMeta={(file) => (
+          reviewAnnotations.draftPaths.has(file.path)
+            ? <span className="mr-2 hidden text-[10px] text-[var(--nova-accent-blue)] sm:inline">{t('changes.commentDraft')}</span>
+            : null
+        )}
+        renderHeaderAction={(file) => (
+          <div className="flex items-center gap-0.5">
+            {selectedGroup?.can_undo ? (
+              <Button
+                type="button"
+                size="icon-xs"
+                variant="ghost"
+                disabled={reviewLocked}
+                onClick={() => undoMutation.mutate({ projectId, paths: [file.path] })}
+                aria-label={t('changes.undo')}
+              >
+                <Undo2 />
+              </Button>
+            ) : null}
+            {onOpenFile && file.after_exists !== false ? (
+              <Button type="button" size="icon-xs" variant="ghost" disabled={reviewLocked} onClick={() => void onOpenFile(file.path)} aria-label={t('changes.openFile')}>
+                <ExternalLink />
+              </Button>
+            ) : null}
+          </div>
+        )}
+        empty={<ReviewState icon={<Check className="h-5 w-5 text-[var(--nova-success)]" />} label={t('changes.noPendingTitle')} />}
       />
     </section>
   )
 }
 
-/** Derives UI-only path/line metadata while preserving the ledger comment as source of truth. */
+/** Derives UI-only path/line metadata while reusing one Utf8OffsetIndex per file side. */
 export function deriveFeedbackComments(thread: ReviewThread): WorkspaceChangeComment[] {
+  const indexCache = new Map<string, Utf8OffsetIndex>()
+  const getIndex = (key: string, text: string) => {
+    let idx = indexCache.get(key)
+    if (!idx) {
+      idx = new Utf8OffsetIndex(text)
+      indexCache.set(key, idx)
+    }
+    return idx
+  }
   return thread.comments
     .filter((comment) => !comment.deleted)
     .map((comment) => {
-      const candidates = thread.files.filter((file) => comment.change_set_id
-        ? file.change_set_ids.includes(comment.change_set_id)
-        : Boolean(comment.anchor?.revision) && (comment.anchor?.revision === file.base_revision || comment.anchor?.revision === file.revision))
-      if (candidates.length !== 1) return comment
-      const file = candidates[0]
+      const targetPath = comment.review_path || comment.change_set_id
+      const file = targetPath
+        ? thread.files.find((candidate) => candidate.path === targetPath)
+        : thread.files.find((candidate) => Boolean(comment.anchor?.revision)
+            && (comment.anchor?.revision === candidate.base_revision || comment.anchor?.revision === candidate.revision))
+      if (!file) return comment
       const anchor = comment.anchor
       if (!anchor) return { ...comment, review_path: file.path }
+      if (comment.review_line !== undefined && comment.review_line > 0) {
+        return { ...comment, review_path: file.path }
+      }
       const side = anchor.side ?? (anchor.revision === file.base_revision ? 'before' : 'after')
       const text = side === 'before' ? file.before_content : file.after_content
       const revision = side === 'before' ? file.base_revision : file.revision
-      const index = new Utf8OffsetIndex(text)
+      const index = getIndex(`${file.path}:${side}`, text)
       const anchoredStart = anchor.start ?? 0
       const anchoredEnd = anchor.end ?? anchoredStart
       let start: number | undefined
       if ((!anchor.encoding || anchor.encoding === 'utf8-bytes-v1')
-        && anchor.revision === revision
+        && (!anchor.revision || anchor.revision === revision)
         && (!anchor.quote || index.sliceBytes(anchoredStart, anchoredEnd) === anchor.quote)) {
         start = anchoredStart
       } else if (anchor.quote) {

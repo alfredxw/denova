@@ -1,6 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { ReviewFeedbackComment, ReviewFeedbackSelection } from './agent/ReviewFeedbackTray'
+import { useQueryClient } from '@tanstack/react-query'
+import { deleteProjectChangeComment } from './api'
+import type { ReviewFeedbackSelection } from './agent/ReviewFeedbackTray'
+import { logWorkspaceChangeError } from './errors'
 import type { WorkspaceChangeComment } from './types'
+import { invalidateProjectChangeQueries } from './use-change-review'
 
 export interface ChangeReviewScopeRequest {
   id: number
@@ -9,10 +13,9 @@ export interface ChangeReviewScopeRequest {
 }
 
 interface WritingChangeReviewOptions {
+  projectId?: string
   workspace: string
-  /** Session or other conversation identity that scopes transient feedback. */
   contextKey: string
-  /** A surface able to host the review is on screen; otherwise a pending request is dropped. */
   hostActive: boolean
   selectedFile: string | null
   agentVisible: boolean
@@ -20,13 +23,22 @@ interface WritingChangeReviewOptions {
   onShowAgent: () => void
 }
 
-/** Coordinates the non-persistent Review surface with durable review comments. */
-export function useWritingChangeReview({ workspace, contextKey, hostActive, selectedFile, agentVisible, onBeforeOpen, onShowAgent }: WritingChangeReviewOptions) {
+/** Coordinates the snapshot diff Review surface with durable unified comments. */
+export function useWritingChangeReview({
+  projectId = '',
+  workspace,
+  contextKey,
+  hostActive,
+  selectedFile,
+  agentVisible,
+  onBeforeOpen,
+  onShowAgent,
+}: WritingChangeReviewOptions) {
+  const queryClient = useQueryClient()
   const [activeReviewRequest, setActiveReviewRequest] = useState<ChangeReviewScopeRequest | null>(null)
   const [reviewFeedback, setReviewFeedback] = useState<ReviewFeedbackSelection | null>(null)
   const [submittedReviewCommentIDs, setSubmittedReviewCommentIDs] = useState<ReadonlySet<string>>(() => new Set())
   const selectedFileRef = useRef(selectedFile)
-  const suppressedFeedbackRef = useRef(new Map<string, string>())
   const reviewRequestIDRef = useRef(0)
   const activeReviewThreadID = activeReviewRequest?.threadID || ''
 
@@ -39,7 +51,6 @@ export function useWritingChangeReview({ workspace, contextKey, hostActive, sele
     setActiveReviewRequest(null)
     setReviewFeedback(null)
     setSubmittedReviewCommentIDs(new Set())
-    suppressedFeedbackRef.current.clear()
   }, [contextKey, workspace])
 
   useEffect(() => {
@@ -56,44 +67,41 @@ export function useWritingChangeReview({ workspace, contextKey, hostActive, sele
   const closeChangeReview = useCallback(() => setActiveReviewRequest(null), [])
 
   const selectReviewFeedback = useCallback((reviewThreadID: string, comments: WorkspaceChangeComment[]) => {
-    const pending = comments.filter((comment) => (
-      !comment.deleted
-      && suppressedFeedbackRef.current.get(feedbackKey(reviewThreadID, comment.id)) !== feedbackVersion(comment)
-    ))
+    const pending = comments.filter((comment) => !comment.deleted && !submittedReviewCommentIDs.has(comment.id))
     setReviewFeedback(pending.length ? { source: 'workspace_change', reviewThreadId: reviewThreadID, comments: pending } : null)
     if (pending.length && !agentVisible) onShowAgent()
-  }, [agentVisible, onShowAgent])
+  }, [agentVisible, onShowAgent, submittedReviewCommentIDs])
 
+  // Matches useDocumentReview: clicking × permanently deletes the comment so it
+  // does not reappear after reload.
   const removeReviewFeedback = useCallback((commentID: string) => {
     setReviewFeedback((current) => {
       if (!current) return null
-      const removed = current.comments.find((comment) => comment.id === commentID)
-      if (removed) suppressedFeedbackRef.current.set(feedbackKey(current.reviewThreadId, removed.id), feedbackVersion(removed))
       const comments = current.comments.filter((comment) => comment.id !== commentID)
       return comments.length ? { ...current, comments } : null
     })
-  }, [])
+    if (!projectId) return
+    void deleteProjectChangeComment(projectId, commentID)
+      .then(() => invalidateProjectChangeQueries(queryClient, projectId))
+      .catch((error) => {
+        logWorkspaceChangeError('Failed to delete diff review comment', error)
+      })
+  }, [projectId, queryClient])
+
   const submitReviewFeedback = useCallback((feedback: ReviewFeedbackSelection) => {
-    for (const comment of feedback.comments) {
-      suppressedFeedbackRef.current.set(feedbackKey(feedback.reviewThreadId, comment.id), feedbackVersion(comment))
-    }
     setSubmittedReviewCommentIDs((current) => new Set([...current, ...feedback.comments.map((comment) => comment.id)]))
-    setReviewFeedback((current) => current?.reviewThreadId === feedback.reviewThreadId ? null : current)
+    setReviewFeedback((current) => (current?.reviewThreadId === feedback.reviewThreadId ? null : current))
   }, [])
 
   const restoreReviewFeedback = useCallback((feedback: ReviewFeedbackSelection) => {
-    for (const comment of feedback.comments) {
-      const key = feedbackKey(feedback.reviewThreadId, comment.id)
-      if (suppressedFeedbackRef.current.get(key) === feedbackVersion(comment)) suppressedFeedbackRef.current.delete(key)
-    }
     const restoredIDs = new Set(feedback.comments.map((comment) => comment.id))
     setSubmittedReviewCommentIDs((current) => new Set([...current].filter((id) => !restoredIDs.has(id))))
-    setReviewFeedback(feedback.comments.length ? feedback : null)
+    setReviewFeedback((current) => (current?.reviewThreadId === feedback.reviewThreadId ? current : feedback))
   }, [])
 
   return {
-    activeReviewThreadID,
     activeReviewRequest,
+    activeReviewThreadID,
     reviewFeedback,
     submittedReviewCommentIDs,
     openChangeReview,
@@ -103,12 +111,4 @@ export function useWritingChangeReview({ workspace, contextKey, hostActive, sele
     submitReviewFeedback,
     restoreReviewFeedback,
   }
-}
-
-function feedbackVersion(comment: ReviewFeedbackComment): string {
-  return `${comment.updated_at ?? comment.created_at ?? ''}\u0000${comment.body}`
-}
-
-function feedbackKey(reviewThreadID: string, commentID: string): string {
-  return `${reviewThreadID}\u0000${commentID}`
 }

@@ -536,6 +536,7 @@ export function ModeRouter(props: ModeRouterProps) {
     submitReviewFeedback,
     restoreReviewFeedback,
   } = useWritingChangeReview({
+    projectId,
     workspace,
     contextKey: activeSessionId,
     hostActive: mode === 'ide' && !settingsOpen,

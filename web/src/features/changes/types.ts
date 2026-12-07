@@ -1,4 +1,5 @@
 import type { DiffFileDocument } from '@/features/diff/types'
+import type { SnapshotFileStat } from '@/lib/api-client/types'
 
 export type ChangeReviewDecision = 'accept' | 'reject'
 export type ChangeReviewStatus = 'pending' | 'accepted' | 'rejected' | 'mixed'
@@ -116,6 +117,10 @@ export interface WorkspaceChangeGroupSummary {
   change_sets?: WorkspaceChangeSet[]
   change_set_count?: number
   paths?: string[]
+  files?: SnapshotFileStat[]
+  base_id?: string
+  dismissed?: boolean
+  agent_touched_paths?: string[]
   comment_count?: number
   can_undo?: boolean
   can_redo?: boolean
@@ -228,6 +233,7 @@ export interface ReviewWorkspaceChangeRequest {
 
 export interface CreateWorkspaceChangeCommentRequest {
   group_id: string
+  path?: string
   change_set_id?: string
   edit_id?: string
   hunk_id?: string

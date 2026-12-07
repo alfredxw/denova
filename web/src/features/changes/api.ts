@@ -1,11 +1,22 @@
-import { jsonHeaders, requestJSON } from '@/lib/api-client/client'
-import { assertProjectScope, projectAPIPath } from '@/lib/api-client/project-scope'
+import {
+  createProjectComment,
+  deleteProjectComment,
+  listProjectComments,
+  updateProjectComment,
+  type UnifiedComment,
+} from '@/lib/api-client/comments'
+import {
+  dismissSnapshot,
+  getVersionDiff,
+  listSnapshots,
+  undoTurnSnapshot,
+} from '@/lib/api-client/versions'
+import type { VersionEntry, VersionFileDiff } from '@/lib/api-client/types'
 import type {
   CreateWorkspaceChangeCommentRequest,
   ReviewThread,
-  ReviewWorkspaceChangeRequest,
+  ReviewThreadFile,
   WorkspaceChangeComment,
-  WorkspaceChangeGroup,
   WorkspaceChangeGroupSummary,
   WorkspaceChangeMutationResult,
 } from './types'
@@ -18,107 +29,190 @@ export interface ListProjectChangeGroupsOptions {
   reviewThreadID?: string
 }
 
-export async function listProjectChangeGroups(projectId: string, options: ListProjectChangeGroupsOptions = {}): Promise<WorkspaceChangeGroupSummary[]> {
-  const params = new URLSearchParams()
-  if (options.status) params.set('status', options.status)
-  if (options.path) params.set('path', options.path)
-  if (options.runID) params.set('run_id', options.runID)
-  if (options.sessionID) params.set('session_id', options.sessionID)
-  if (options.reviewThreadID) params.set('review_thread_id', options.reviewThreadID)
-  const suffix = params.size ? `?${params.toString()}` : ''
-  const data = await requestJSON<{ project_id: string; workspace: string; groups?: WorkspaceChangeGroupSummary[] }>(`${projectAPIPath(projectId, 'changes/groups')}${suffix}`)
-  assertProjectScope(projectId, data.project_id, 'Project change groups')
-  return Array.isArray(data.groups) ? data.groups : []
-}
-
-export async function getProjectChangeGroup(projectId: string, id: string): Promise<WorkspaceChangeGroup> {
-  const data = await requestJSON<{ project_id: string; workspace: string; group: WorkspaceChangeGroup }>(projectAPIPath(projectId, `changes/groups/${encodeURIComponent(id)}`))
-  assertProjectScope(projectId, data.project_id, 'Project change group')
-  return data.group
-}
-
-export async function getProjectChangeReviewThread(projectId: string, id: string): Promise<ReviewThread> {
-  const data = await requestJSON<{ project_id: string; workspace: string; review_thread: ReviewThread }>(projectAPIPath(projectId, `changes/review-threads/${encodeURIComponent(id)}`))
-  assertProjectScope(projectId, data.project_id, 'Project change review thread')
-  return normalizeReviewThread(data.review_thread)
-}
-
-/** Keeps the client boundary stable when Go encodes an empty slice as null. */
-function normalizeReviewThread(thread: ReviewThread): ReviewThread {
-  if (!thread || typeof thread.id !== 'string' || !thread.id.trim()) {
-    throw new Error('Invalid workspace change review thread response')
-  }
-  const groups = Array.isArray(thread.groups) ? thread.groups : []
-  const files = Array.isArray(thread.files) ? thread.files : []
+function entryToGroupSummary(entry: VersionEntry): WorkspaceChangeGroupSummary {
+  const id = entry.run_id || entry.id
+  const paths = entry.changed_paths ?? entry.files?.map((f) => f.path) ?? []
+  const dismissed = entry.dismissed === true
   return {
-    ...thread,
-    latest_group_id: thread.latest_group_id || groups[groups.length - 1]?.id || thread.id,
-    groups,
-    comments: Array.isArray(thread.comments) ? thread.comments : [],
-    files: files.map((file) => ({
-      ...file,
-      before_content: file.before_content ?? '',
-      after_content: file.after_content ?? '',
-      group_ids: Array.isArray(file.group_ids) ? file.group_ids : [],
-      change_set_ids: Array.isArray(file.change_set_ids) ? file.change_set_ids : [],
-      pending_edit_ids: Array.isArray(file.pending_edit_ids) ? file.pending_edit_ids : [],
-      continuity: file.continuity || 'continuous',
-    })),
+    id,
+    origin: 'agent',
+    review_thread_id: id,
+    run_id: entry.run_id || id,
+    session_id: entry.session_id,
+    created_at: entry.created_at,
+    review_status: dismissed ? 'accepted' : 'pending',
+    apply_state: 'applied',
+    change_set_count: paths.length,
+    paths,
+    files: entry.files,
+    base_id: entry.base_id,
+    dismissed,
+    agent_touched_paths: entry.agent_touched_paths,
+    can_undo: Boolean(entry.base_id) && paths.length > 0,
+    can_redo: false,
+    pending_edit_count: dismissed ? 0 : paths.length,
   }
 }
 
-export async function reviewProjectChangeGroup(projectId: string, id: string, request: ReviewWorkspaceChangeRequest): Promise<WorkspaceChangeMutationResult> {
-  const result = await requestJSON<WorkspaceChangeMutationResult>(projectAPIPath(projectId, `changes/groups/${encodeURIComponent(id)}/review`), {
-    method: 'POST',
-    headers: jsonHeaders,
-    body: JSON.stringify(request),
-  })
-  assertProjectScope(projectId, result.project_id, 'Project change review')
-  return result
+function fileDiffToReviewFile(snapshotId: string, file: VersionFileDiff): ReviewThreadFile {
+  return {
+    path: file.path,
+    before_content: file.original ?? '',
+    after_content: file.modified ?? '',
+    before_exists: !file.missing_in_original,
+    after_exists: !file.missing_in_modified,
+    base_revision: file.before_sha256 ?? '',
+    revision: file.after_sha256 ?? '',
+    additions: file.additions,
+    deletions: file.deletions,
+    base_group_id: snapshotId,
+    base_change_set_id: file.path,
+    latest_group_id: snapshotId,
+    latest_change_set_id: file.path,
+    group_ids: [snapshotId],
+    change_set_ids: [file.path],
+    pending_edit_ids: [],
+    review_status: 'pending',
+    apply_state: 'applied',
+    continuity: 'continuous',
+  }
 }
 
-export async function undoProjectChangeGroup(projectId: string, id: string): Promise<WorkspaceChangeMutationResult> {
-  const result = await requestJSON<WorkspaceChangeMutationResult>(projectAPIPath(projectId, `changes/groups/${encodeURIComponent(id)}/undo`), {
-    method: 'POST',
-    headers: jsonHeaders,
-  })
-  assertProjectScope(projectId, result.project_id, 'Project change undo')
-  return result
+function fromUnifiedDiffComment(item: UnifiedComment, workspace = ''): WorkspaceChangeComment {
+  return {
+    workspace: workspace || undefined,
+    id: item.id,
+    group_id: item.target.snapshot_id || '',
+    change_set_id: item.target.path || '',
+    body: item.body,
+    review_path: item.target.path || undefined,
+    review_line: item.anchor.start_line || undefined,
+    anchor: {
+      kind: item.anchor.kind || 'text-range',
+      side: item.target.side || 'after',
+      encoding: 'utf8-bytes-v1',
+      revision: item.anchor.content_sha256 || '',
+      start: item.anchor.start,
+      end: item.anchor.end,
+      quote: item.anchor.quote,
+      prefix: item.anchor.prefix,
+      suffix: item.anchor.suffix,
+    },
+    created_at: item.created_at,
+    updated_at: item.updated_at,
+  }
 }
 
-export async function redoProjectChangeGroup(projectId: string, id: string): Promise<WorkspaceChangeMutationResult> {
-  const result = await requestJSON<WorkspaceChangeMutationResult>(projectAPIPath(projectId, `changes/groups/${encodeURIComponent(id)}/redo`), {
-    method: 'POST',
-    headers: jsonHeaders,
+export async function listProjectChangeGroups(
+  projectId: string,
+  options: ListProjectChangeGroupsOptions = {},
+): Promise<WorkspaceChangeGroupSummary[]> {
+  const entries = await listSnapshots(projectId, {
+    source: 'turn',
+    sessionId: options.sessionID,
+    limit: 50,
   })
-  assertProjectScope(projectId, result.project_id, 'Project change redo')
-  return result
+  return entries
+    .map(entryToGroupSummary)
+    .filter((summary) => {
+      if (options.runID && summary.run_id !== options.runID && summary.id !== options.runID) return false
+      if (options.status === 'pending' && summary.dismissed) return false
+      if (options.path && !(summary.paths ?? []).includes(options.path)) return false
+      return true
+    })
 }
 
-export async function createProjectChangeComment(projectId: string, request: CreateWorkspaceChangeCommentRequest): Promise<WorkspaceChangeComment> {
-  const data = await requestJSON<{ project_id: string; workspace: string; comment: WorkspaceChangeComment }>(projectAPIPath(projectId, 'changes/comments'), {
-    method: 'POST',
-    headers: jsonHeaders,
-    body: JSON.stringify(request),
-  })
-  assertProjectScope(projectId, data.project_id, 'Project change comment')
-  return { ...data.comment, workspace: data.workspace }
+export async function getProjectChangeReviewThread(
+  projectId: string,
+  id: string,
+  baseId?: string,
+): Promise<ReviewThread> {
+  const comparison = baseId ? 'range' : 'parent'
+  const [diff, commentData] = await Promise.all([
+    getVersionDiff(projectId, id, undefined, comparison, 'all', baseId),
+    listProjectComments(projectId, { kind: 'diff', snapshotId: id }),
+  ])
+  const entry = diff.version
+  const snapshotId = entry.run_id || entry.id || id
+  const summary = entryToGroupSummary(entry)
+  const files = (diff.files ?? []).map((f) => fileDiffToReviewFile(snapshotId, f))
+  const comments = commentData.comments.map((c) => fromUnifiedDiffComment(c, commentData.workspace))
+  summary.comment_count = comments.length
+  return {
+    id: snapshotId,
+    latest_group_id: snapshotId,
+    groups: [summary],
+    files,
+    comments,
+    created_at: entry.created_at,
+    updated_at: entry.created_at,
+    review_status: summary.review_status,
+    apply_state: 'applied',
+    pending_edit_count: summary.pending_edit_count,
+    comment_count: comments.length,
+  }
 }
 
-export async function updateProjectChangeComment(projectId: string, id: string, body: string): Promise<WorkspaceChangeComment> {
-  const data = await requestJSON<{ project_id: string; workspace: string; comment: WorkspaceChangeComment }>(projectAPIPath(projectId, `changes/comments/${encodeURIComponent(id)}`), {
-    method: 'PATCH',
-    headers: jsonHeaders,
-    body: JSON.stringify({ body }),
-  })
-  assertProjectScope(projectId, data.project_id, 'Project change comment')
-  return { ...data.comment, workspace: data.workspace }
+export async function dismissProjectChangeGroup(projectId: string, id: string): Promise<WorkspaceChangeMutationResult> {
+  await dismissSnapshot(projectId, id)
+  return { project_id: projectId, affected_paths: [] }
 }
 
-export async function deleteProjectChangeComment(projectId: string, id: string): Promise<WorkspaceChangeComment> {
-  const data = await requestJSON<{ project_id: string; workspace: string; comment: WorkspaceChangeComment }>(projectAPIPath(projectId, `changes/comments/${encodeURIComponent(id)}`), {
-    method: 'DELETE',
+export async function undoProjectChangeGroup(
+  projectId: string,
+  id: string,
+  paths?: string[],
+): Promise<WorkspaceChangeMutationResult> {
+  const result = await undoTurnSnapshot(projectId, id, paths)
+  return {
+    project_id: projectId,
+    affected_paths: result.restored_paths ?? [],
+    message: result.message,
+  }
+}
+
+export async function createProjectChangeComment(
+  projectId: string,
+  request: CreateWorkspaceChangeCommentRequest,
+): Promise<WorkspaceChangeComment> {
+  const path = request.path || request.change_set_id || ''
+  const side = request.anchor?.side === 'before' ? 'before' : 'after'
+  const data = await createProjectComment(projectId, {
+    target: {
+      kind: 'diff',
+      snapshot_id: request.group_id,
+      path,
+      side,
+    },
+    body: request.body,
+    anchor: {
+      kind: request.anchor?.kind || 'text-range',
+      encoding: 'utf8-bytes-v1',
+      content_sha256: request.anchor?.revision?.startsWith('sha256:') ? request.anchor.revision : undefined,
+      start: request.anchor?.start ?? 0,
+      end: request.anchor?.end ?? 0,
+      quote: request.anchor?.quote,
+      prefix: request.anchor?.prefix,
+      suffix: request.anchor?.suffix,
+      display_quote: request.anchor?.quote,
+    },
   })
-  assertProjectScope(projectId, data.project_id, 'Project change comment')
-  return { ...data.comment, workspace: data.workspace }
+  return fromUnifiedDiffComment(data.comment, data.workspace)
+}
+
+export async function updateProjectChangeComment(
+  projectId: string,
+  id: string,
+  body: string,
+): Promise<WorkspaceChangeComment> {
+  const data = await updateProjectComment(projectId, id, body)
+  return fromUnifiedDiffComment(data.comment, data.workspace)
+}
+
+export async function deleteProjectChangeComment(
+  projectId: string,
+  id: string,
+): Promise<WorkspaceChangeComment> {
+  const data = await deleteProjectComment(projectId, id)
+  return fromUnifiedDiffComment(data.comment, data.workspace)
 }

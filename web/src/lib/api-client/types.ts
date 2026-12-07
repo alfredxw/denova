@@ -767,11 +767,18 @@ export interface BookMeta {
   updated_at: string
 }
 
-type VersionSource = 'manual' | 'timer' | 'agent' | 'rollback_backup'
+type VersionSource = 'manual' | 'timer' | 'agent' | 'rollback_backup' | 'turn'
 
 export interface VersionChange {
   path: string
   status: 'added' | 'modified' | 'deleted' | string
+}
+
+export interface SnapshotFileStat {
+  path: string
+  status: 'added' | 'modified' | 'deleted'
+  additions: number
+  deletions: number
 }
 
 export interface VersionEntry {
@@ -782,6 +789,12 @@ export interface VersionEntry {
   file_count: number
   total_bytes: number
   changed_paths: string[]
+  session_id?: string
+  run_id?: string
+  base_id?: string
+  dismissed?: boolean
+  agent_touched_paths?: string[]
+  files?: SnapshotFileStat[]
 }
 
 interface VersionAutoInfo {
@@ -848,6 +861,8 @@ export interface VersionDiff {
   path?: string
   original?: string
   modified?: string
+  before_sha256?: string
+  after_sha256?: string
   text: boolean
   binary: boolean
   missing_in_original?: boolean
@@ -859,13 +874,17 @@ export interface VersionFileDiff {
   status: VersionChange['status']
   original?: string
   modified?: string
+  before_sha256?: string
+  after_sha256?: string
+  additions?: number
+  deletions?: number
   text: boolean
   binary: boolean
   missing_in_original?: boolean
   missing_in_modified?: boolean
 }
 
-export type VersionDiffComparison = 'workspace' | 'parent'
+export type VersionDiffComparison = 'workspace' | 'parent' | 'range'
 
 export interface LoreCategory {
   id: string

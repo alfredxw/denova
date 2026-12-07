@@ -5,8 +5,8 @@ import { resolveCommentThreads, reviewAnchorFromLineSelection, reviewCommentTarg
 describe('reviewCommentTarget', () => {
   it('binds cumulative before and after comments to their owning change sets', () => {
     const file = reviewFile()
-    expect(reviewCommentTarget(file, 'before')).toEqual({ group_id: 'group-1', change_set_id: 'set-1' })
-    expect(reviewCommentTarget(file, 'after')).toEqual({ group_id: 'group-2', change_set_id: 'set-2' })
+    expect(reviewCommentTarget(file, 'before')).toEqual({ group_id: 'group-1', change_set_id: 'set-1', path: 'chapters/ch01.md' })
+    expect(reviewCommentTarget(file, 'after')).toEqual({ group_id: 'group-2', change_set_id: 'set-2', path: 'chapters/ch01.md' })
   })
 })
 

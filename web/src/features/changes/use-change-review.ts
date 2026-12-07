@@ -1,25 +1,23 @@
 import { useEffect } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import type { QueryClient } from '@tanstack/react-query'
-import { getProjectChangeGroup, getProjectChangeReviewThread, listProjectChangeGroups, type ListProjectChangeGroupsOptions } from './api'
+import { getProjectChangeReviewThread, listProjectChangeGroups, type ListProjectChangeGroupsOptions } from './api'
 import { workspaceChangePaths, type WorkspaceChangeEvent } from './types'
 
 export const projectChangeKeys = {
   all: ['project-change-groups'] as const,
   lists: () => [...projectChangeKeys.all, 'list'] as const,
   list: (projectId: string, options: ListProjectChangeGroupsOptions) => [...projectChangeKeys.lists(), projectId, options] as const,
-  details: () => [...projectChangeKeys.all, 'detail'] as const,
-  detail: (projectId: string, id: string) => [...projectChangeKeys.details(), projectId, id] as const,
   reviewThreads: () => [...projectChangeKeys.all, 'thread'] as const,
-  reviewThread: (projectId: string, id: string) => [...projectChangeKeys.reviewThreads(), projectId, id] as const,
+  reviewThread: (projectId: string, id: string, baseId = '') => [...projectChangeKeys.reviewThreads(), projectId, id, baseId] as const,
 }
 
 const REVIEW_THREAD_STALE_TIME = 5_000
 
-function projectChangeReviewThreadQueryOptions(projectId: string, id: string) {
+function projectChangeReviewThreadQueryOptions(projectId: string, id: string, baseId = '') {
   return {
-    queryKey: projectChangeKeys.reviewThread(projectId, id),
-    queryFn: () => getProjectChangeReviewThread(projectId, id),
+    queryKey: projectChangeKeys.reviewThread(projectId, id, baseId),
+    queryFn: () => getProjectChangeReviewThread(projectId, id, baseId || undefined),
     staleTime: REVIEW_THREAD_STALE_TIME,
   }
 }
@@ -73,7 +71,7 @@ function cachedProjectChangePaths(data: unknown): string[] {
         if (normalized) paths.add(normalized)
       })
     }
-    for (const key of ['change_sets', 'files', 'groups']) {
+    for (const key of ['files', 'groups']) {
       visit(record[key], depth + 1)
     }
   }
@@ -133,25 +131,11 @@ export function useProjectChangeGroups(projectId: string, options: ListProjectCh
   return query
 }
 
-export function useProjectChangeReviewThread(projectId: string, id: string) {
+export function useProjectChangeReviewThread(projectId: string, id: string, baseId = '') {
   const queryClient = useQueryClient()
   const query = useQuery({
-    ...projectChangeReviewThreadQueryOptions(projectId, id),
+    ...projectChangeReviewThreadQueryOptions(projectId, id, baseId),
     enabled: Boolean(projectId && id),
-  })
-
-  useEffect(() => subscribeWorkspaceChangeEvents(queryClient), [queryClient])
-
-  return query
-}
-
-export function useProjectChangeGroup(projectId: string, id: string) {
-  const queryClient = useQueryClient()
-  const query = useQuery({
-    queryKey: projectChangeKeys.detail(projectId, id),
-    queryFn: () => getProjectChangeGroup(projectId, id),
-    enabled: Boolean(projectId && id),
-    staleTime: 5_000,
   })
 
   useEffect(() => subscribeWorkspaceChangeEvents(queryClient), [queryClient])

@@ -9,7 +9,7 @@ let apiMock: ReturnType<typeof installApiMock>
 describe('useProjectExplorer', () => {
   beforeEach(() => {
     apiMock = installApiMock(
-      apiRoute.get('/api/projects/project-one/versions/status', () => jsonResponse({
+      apiRoute.get('/api/projects/project-one/snapshots/status', () => jsonResponse({
         has_versions: false,
         clean: true,
         changes: [],
@@ -23,7 +23,7 @@ describe('useProjectExplorer', () => {
   it('loads an ordinary nested tree in one recursive bootstrap request', async () => {
     const requestBodies: unknown[] = []
     apiMock.use(
-      apiRoute.get('/api/projects/project-one/versions/status', () => jsonResponse({
+      apiRoute.get('/api/projects/project-one/snapshots/status', () => jsonResponse({
         has_versions: true,
         clean: false,
         changes: [
