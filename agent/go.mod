@@ -16,7 +16,7 @@ require (
 	golang.org/x/image v0.45.0
 	golang.org/x/net v0.60.0
 	golang.org/x/text v0.42.0
-	google.golang.org/genai v1.73.0
+	google.golang.org/genai v1.80.0
 	mvdan.cc/sh/v3 v3.13.1
 )
 

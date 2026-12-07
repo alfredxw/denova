@@ -40,13 +40,16 @@ func responseMessage(response *genai.GenerateContentResponse, config providers.M
 	}
 	var content strings.Builder
 	var reasoning strings.Builder
+	replayParts := make([]*genai.Part, 0, len(candidate.Content.Parts))
 	toolIndex := 0
-	for index, original := range candidate.Content.Parts {
+	for _, original := range candidate.Content.Parts {
 		if original == nil {
 			continue
 		}
 		part := responsePart(original)
-		candidate.Content.Parts[index] = part
+		if partReplayable(part) {
+			replayParts = append(replayParts, part)
+		}
 		if part.Thought {
 			reasoning.WriteString(part.Text)
 		} else if part.Text != "" {
@@ -72,7 +75,7 @@ func responseMessage(response *genai.GenerateContentResponse, config providers.M
 	}
 	message.Content = content.String()
 	message.ReasoningContent = reasoning.String()
-	continuation, err := responseContinuation(candidate.Content.Parts, config)
+	continuation, err := responseContinuation(replayParts, config)
 	if err != nil {
 		return nil, err
 	}
@@ -249,18 +252,66 @@ func responsePart(original *genai.Part) *genai.Part {
 
 // SSE text fragments and trailing signature events form one signed content
 // part. Persist the assembled part, while emitting text deltas independently.
+// Dataless unsigned chunks (such as trailing {"text": ""} frames) are dropped
+// because genai.Part.Text omits empty strings and Gemini rejects parts with an
+// uninitialized data oneof. Signature-only parts that cannot merge onto an
+// unsigned preceding text part are kept standalone; google.golang.org/genai
+// v1.80.0+ serializes them with an explicit "text": "" field.
 func (state *streamState) appendPart(part *genai.Part) {
-	if len(state.parts) > 0 && part.FunctionCall == nil && part.InlineData == nil && part.FileData == nil {
-		last := state.parts[len(state.parts)-1]
-		if part.Text == "" && len(part.ThoughtSignature) > 0 {
-			last.ThoughtSignature = part.ThoughtSignature
-			return
+	if !partReplayable(part) {
+		return
+	}
+	if !partHasData(part) {
+		if len(state.parts) > 0 {
+			last := state.parts[len(state.parts)-1]
+			if len(last.ThoughtSignature) == 0 && isTextPart(last) && (!part.Thought || last.Thought) {
+				last.ThoughtSignature = part.ThoughtSignature
+				return
+			}
 		}
-		if last.FunctionCall == nil && last.Text != "" && last.Thought == part.Thought && len(last.ThoughtSignature) == 0 {
+		state.parts = append(state.parts, part)
+		return
+	}
+	if len(state.parts) > 0 && isTextPart(part) {
+		last := state.parts[len(state.parts)-1]
+		if isTextPart(last) && last.Thought == part.Thought && len(last.ThoughtSignature) == 0 {
 			last.Text += part.Text
 			last.ThoughtSignature = part.ThoughtSignature
 			return
 		}
 	}
 	state.parts = append(state.parts, part)
+}
+
+func partHasData(part *genai.Part) bool {
+	if part == nil {
+		return false
+	}
+	return part.Text != "" ||
+		part.InlineData != nil ||
+		part.FileData != nil ||
+		part.FunctionCall != nil ||
+		part.FunctionResponse != nil ||
+		part.ExecutableCode != nil ||
+		part.CodeExecutionResult != nil ||
+		part.ToolCall != nil ||
+		part.ToolResponse != nil
+}
+
+func partReplayable(part *genai.Part) bool {
+	return partHasData(part) || (part != nil && len(part.ThoughtSignature) > 0)
+}
+
+func isTextPart(part *genai.Part) bool {
+	if part == nil || part.Text == "" {
+		return false
+	}
+	return part.InlineData == nil &&
+		part.FileData == nil &&
+		part.FunctionCall == nil &&
+		part.FunctionResponse == nil &&
+		part.ExecutableCode == nil &&
+		part.CodeExecutionResult == nil &&
+		part.ToolCall == nil &&
+		part.ToolResponse == nil
 }

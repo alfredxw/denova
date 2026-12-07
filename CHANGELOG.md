@@ -14,6 +14,8 @@ Denova records major user-visible features, important compatibility or data chan
 
 ### Fixed / 修复
 
+- 修复 Gemini 原生协议在多轮工具调用重放历史分片时因空分片或仅含 `thoughtSignature` 的分片缺少 `data` 字段返回 HTTP 400 的问题（升级 `google.golang.org/genai` 至 `v1.80.0`，并在流式组装与历史重放中过滤无数据且无签名的空分片）。
+- Fixed HTTP 400 errors during multi-turn tool calls on the native Gemini protocol caused by replaying empty or signature-only parts without an initialized `data` field (upgraded `google.golang.org/genai` to `v1.80.0`, filtered dataless unsigned parts on capture and replay, and avoided overwriting existing part signatures).
 - 修复 Antigravity CLI（`agy`）外部运行时在第 2 轮起续接会话时丢失 Denova MCP 工具的问题，并在客户端重启或会话丢失后自动从规范日志重建会话。
 - Fixed Antigravity CLI (`agy`) losing Denova MCP host tools from the second turn onward when resuming conversations, and rebuild sessions automatically from the canonical journal after a client restart or missing CLI conversation.
 - 修复 Native 写作和通用对话开启 Goal 后无法发送消息或检查上下文的问题。自定义 Agent 的逐轮说明也可用于写作、通用对话和游戏。

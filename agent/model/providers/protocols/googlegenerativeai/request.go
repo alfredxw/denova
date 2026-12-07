@@ -79,9 +79,14 @@ func requestContents(input []*agentschema.Message, config providers.ModelConfig)
 		}
 		switch message.Role {
 		case agentschema.System:
-			systemParts = append(systemParts, genai.NewPartFromText(message.Content))
+			if message.Content != "" {
+				systemParts = append(systemParts, genai.NewPartFromText(message.Content))
+			}
 		case agentschema.User:
-			parts := []*genai.Part{genai.NewPartFromText(agentschema.ModelUserContent(message))}
+			parts := make([]*genai.Part, 0, 1+len(message.Attachments))
+			if text := agentschema.ModelUserContent(message); text != "" {
+				parts = append(parts, genai.NewPartFromText(text))
+			}
 			for _, attachment := range message.Attachments {
 				if !agentschema.IsNativeImageMediaType(attachment.MediaType) {
 					continue
@@ -91,6 +96,9 @@ func requestContents(input []*agentschema.Message, config providers.ModelConfig)
 					return nil, nil, fmt.Errorf("google generative AI input %d: %w", index, err)
 				}
 				parts = append(parts, &genai.Part{InlineData: image})
+			}
+			if len(parts) == 0 {
+				continue
 			}
 			// Follow tool results inside the same user turn to preserve strict user/model alternation.
 			if len(contents) > 0 && contents[len(contents)-1].Role == genai.RoleUser && len(contents[len(contents)-1].Parts) > 0 && contents[len(contents)-1].Parts[0].FunctionResponse != nil {
@@ -174,7 +182,7 @@ func assistantParts(message *agentschema.Message, config providers.ModelConfig) 
 			}
 			replay := make([]*genai.Part, 0, len(parts))
 			for _, part := range parts {
-				if part == nil {
+				if !partReplayable(part) {
 					continue
 				}
 				if part.FunctionCall != nil {
@@ -182,9 +190,16 @@ func assistantParts(message *agentschema.Message, config providers.ModelConfig) 
 					if !keep {
 						continue
 					}
-					if err := json.Unmarshal([]byte(call.Function.Arguments), &part.FunctionCall.Args); err != nil {
-						return nil, fmt.Errorf("google generative AI retained tool arguments: %w", err)
+					arguments := map[string]any{}
+					if strings.TrimSpace(call.Function.Arguments) != "" {
+						if err := json.Unmarshal([]byte(call.Function.Arguments), &arguments); err != nil {
+							return nil, fmt.Errorf("google generative AI retained tool arguments: %w", err)
+						}
 					}
+					if arguments == nil {
+						arguments = map[string]any{}
+					}
+					part.FunctionCall.Args = arguments
 					part.FunctionCall.Name = call.Function.Name
 				}
 				replay = append(replay, part)
@@ -195,7 +210,7 @@ func assistantParts(message *agentschema.Message, config providers.ModelConfig) 
 		}
 	}
 	parts := make([]*genai.Part, 0, 1+len(message.ToolCalls))
-	if message.Content != "" || len(message.ToolCalls) == 0 {
+	if message.Content != "" {
 		parts = append(parts, genai.NewPartFromText(message.Content))
 	}
 	for index, call := range message.ToolCalls {
