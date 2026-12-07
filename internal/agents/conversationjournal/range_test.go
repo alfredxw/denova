@@ -1,8 +1,11 @@
 package conversationjournal
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
@@ -153,6 +156,83 @@ func BenchmarkReadTransactionsOld(b *testing.B) {
 	for range b.N {
 		if _, err := journal.ReadTransactions(context.Background(), cursors); err != nil {
 			b.Fatal(err)
+		}
+	}
+}
+
+func TestEncodeAndDecodeTransactionCanonicalAndFallback(t *testing.T) {
+	identity := Identity{ID: "session-codec", Generation: "gen-1"}
+	payload := json.RawMessage(`{"kind":"msg","text":"hello ` + transactionKind + `"}`)
+	encoded, err := encodeTransaction(identity, 7, "abc123", []json.RawMessage{payload})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded transaction
+	if err := json.Unmarshal(encoded, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	bodyJSON, err := json.Marshal(decoded.transactionBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(bodyJSON)
+	want, err := json.Marshal(transaction{transactionBody: decoded.transactionBody, Checksum: hex.EncodeToString(sum[:])})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(encoded, want) {
+		t.Fatalf("encoded transaction differs from struct marshal:\ngot:  %s\nwant: %s", encoded, want)
+	}
+	// Canonical fast path.
+	if body, common, err := decodeTransaction(encoded); err != nil || !common || body.Cursor != 7 {
+		t.Fatalf("canonical decode: body=%+v common=%v err=%v", body, common, err)
+	}
+	// Non-canonical pretty-printed JSON exercises the marshal fallback.
+	var indented bytes.Buffer
+	if err := json.Indent(&indented, encoded, "", "  "); err != nil {
+		t.Fatal(err)
+	}
+	if body, common, err := decodeTransaction(indented.Bytes()); err != nil || !common || body.Cursor != 7 {
+		t.Fatalf("indented decode: body=%+v common=%v err=%v", body, common, err)
+	}
+	// Legacy record mentioning transactionKind with incompatible field type.
+	legacy := []byte(`{"version":"legacy-text","note":"mentions ` + transactionKind + `"}`)
+	if _, common, err := decodeTransaction(legacy); err != nil || common {
+		t.Fatalf("legacy decode: common=%v err=%v", common, err)
+	}
+}
+
+func TestSkipOrHashLineHandlesMultiChunkCRLF(t *testing.T) {
+	// Buffer size 16 forces bufio.ErrBufferFull right on and around CR boundaries.
+	cases := []string{
+		strings.Repeat("a", 15) + "\r\n",
+		strings.Repeat("b", 15) + "\r\r\n",
+		strings.Repeat("c", 16) + "\r\n",
+		strings.Repeat("d", 15) + "\r",
+		strings.Repeat("e", 37) + "\n",
+		strings.Repeat("f", 25),
+		"   \r\n",
+	}
+	hasher := sha256.New()
+	for _, raw := range cases {
+		reader := bufio.NewReaderSize(strings.NewReader(raw), 16)
+		rawLen, blank, digest, _, err := skipOrHashLine(reader, hasher, true)
+		if err != nil {
+			t.Fatalf("input %q: unexpected error %v", raw, err)
+		}
+		if rawLen != int64(len(raw)) {
+			t.Fatalf("input %q: rawLen=%d want %d", raw, rawLen, len(raw))
+		}
+		trimmed := trimRecord([]byte(raw))
+		wantBlank := len(bytes.TrimSpace(trimmed)) == 0
+		if blank != wantBlank {
+			t.Fatalf("input %q: blank=%v want %v", raw, blank, wantBlank)
+		}
+		if !wantBlank {
+			wantDigest := recordSHA256(trimmed)
+			if digest != wantDigest {
+				t.Fatalf("input %q: digest=%s want %s", raw, digest, wantDigest)
+			}
 		}
 	}
 }

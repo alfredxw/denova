@@ -17,6 +17,7 @@ const (
 	PlacementFinalUserPrefix = agentcontext.PlacementFinalUserPrefix
 	PlacementAuditOnly       = agentcontext.PlacementAuditOnly
 
+	DefaultAuditPreviewChars     = 100
 	DefaultPreviewChars          = agentcontext.DefaultPreviewChars
 	DefaultMaxFragmentBytes      = agentcontext.DefaultMaxFragmentBytes
 	DefaultMaxTotalBytes         = agentcontext.DefaultMaxTotalBytes

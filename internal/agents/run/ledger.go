@@ -1,7 +1,6 @@
 package agentrun
 
 import (
-	agentcontext "denova/internal/agents/context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -132,28 +131,6 @@ func (l *Ledger) Path() string {
 		return ""
 	}
 	return l.path
-}
-
-func (l *Ledger) RecordContext(parts []agentcontext.AuditPart) error {
-	if l == nil {
-		return nil
-	}
-	safeParts := make([]map[string]any, 0, len(parts))
-	for _, part := range parts {
-		safeParts = append(safeParts, map[string]any{
-			"source":     strings.TrimSpace(part.Source),
-			"purpose":    strings.TrimSpace(part.Purpose),
-			"bytes":      part.Bytes,
-			"chars":      part.Chars,
-			"included":   part.Included,
-			"truncated":  part.Truncated,
-			"limit":      part.Limit,
-			"limit_unit": strings.TrimSpace(part.LimitUnit),
-		})
-	}
-	return l.writeRecord("context_ledger", map[string]any{
-		"parts": safeParts,
-	})
 }
 
 func (l *Ledger) RecordEvent(ev Event) error {

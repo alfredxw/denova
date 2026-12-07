@@ -1,58 +1,8 @@
 import type { DiffFileDocument } from '@/features/diff/types'
 import type { SnapshotFileStat } from '@/lib/api-client/types'
 
-export type ChangeReviewDecision = 'accept' | 'reject'
 export type ChangeReviewStatus = 'pending' | 'accepted' | 'rejected' | 'mixed'
 export type ChangeApplyState = 'prepared' | 'applied' | 'reverted' | 'conflicted'
-
-export interface WorkspaceChangeHunk {
-  id: string
-  before_start?: number
-  before_end?: number
-  after_start?: number
-  after_end?: number
-  before?: string
-  after?: string
-  old_string?: string
-  new_string?: string
-  review_status?: ChangeReviewStatus
-}
-
-export interface WorkspaceChangeEdit {
-  id: string
-  old_string?: string
-  new_string?: string
-  replacements?: number
-  replace_all?: boolean
-  review_status?: ChangeReviewStatus
-  hunks?: WorkspaceChangeHunk[]
-}
-
-export interface WorkspaceChangeSet {
-  id: string
-  sequence?: number
-  group_id: string
-  path: string
-  base_revision?: string
-  revision?: string
-  before_blob?: string
-  after_blob?: string
-  before_exists?: boolean
-  after_exists?: boolean
-  before_content?: string
-  after_content?: string
-  edits?: WorkspaceChangeEdit[]
-  review_status: ChangeReviewStatus
-  apply_state: ChangeApplyState
-  reverts_id?: string
-  replays_id?: string
-  created_at: string
-  origin?: string
-  review_thread_id?: string
-  run_id?: string
-  session_id?: string
-  tool_call_id?: string
-}
 
 export interface WorkspaceChangeCommentAnchor {
   kind?: string
@@ -88,23 +38,6 @@ export interface WorkspaceChangeComment {
   updated_at?: string
 }
 
-export interface WorkspaceChangeGroup {
-  id: string
-  origin?: string
-  review_thread_id?: string
-  run_id?: string
-  session_id?: string
-  created_at: string
-  review_status: ChangeReviewStatus
-  apply_state: ChangeApplyState
-  change_sets: WorkspaceChangeSet[]
-  comments?: WorkspaceChangeComment[]
-  can_undo?: boolean
-  can_redo?: boolean
-  pending_edit_count?: number
-  comment_count?: number
-}
-
 export interface WorkspaceChangeGroupSummary {
   id: string
   origin?: string
@@ -114,7 +47,6 @@ export interface WorkspaceChangeGroupSummary {
   created_at: string
   review_status: ChangeReviewStatus
   apply_state: ChangeApplyState
-  change_sets?: WorkspaceChangeSet[]
   change_set_count?: number
   paths?: string[]
   files?: SnapshotFileStat[]
@@ -214,21 +146,8 @@ export function workspaceChangePaths(event: WorkspaceChangeEvent): string[] {
   ].filter(Boolean)))
 }
 
-export function isWorkspaceChangeForWorkspace(event: Pick<WorkspaceChangeEvent, 'workspace'> | null | undefined, workspace: string): boolean {
-  // Once a workspace is active, identity-less events are unsafe: they may be a
-  // late receipt from the previously active workspace.
-  return workspace ? event?.workspace === workspace : !event?.workspace
-}
-
 export function isProjectChangeForProject(event: Pick<WorkspaceChangeEvent, 'project_id'> | null | undefined, projectId: string): boolean {
   return projectId ? event?.project_id === projectId : !event?.project_id
-}
-
-export interface ReviewWorkspaceChangeRequest {
-  decision: ChangeReviewDecision
-  change_set_id?: string
-  edit_ids?: string[]
-  base_revision?: string
 }
 
 export interface CreateWorkspaceChangeCommentRequest {
@@ -246,15 +165,6 @@ export interface WorkspaceChangeMutationResult {
   project_id?: string
   /** Canonical workspace that held the server-side mutation lease. */
   workspace?: string
-  group?: WorkspaceChangeGroup
-  change_group?: WorkspaceChangeGroup
   affected_paths?: string[]
-  paths?: string[]
-  path?: string
   message?: string
-}
-
-export function groupPaths(group?: Pick<WorkspaceChangeGroup, 'change_sets'> | null): string[] {
-  if (!group) return []
-  return Array.from(new Set(group.change_sets.map((changeSet) => changeSet.path).filter(Boolean)))
 }

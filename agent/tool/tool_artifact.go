@@ -136,18 +136,6 @@ func ContextWithToolArtifactStore(ctx context.Context, store ToolArtifactStore) 
 	return context.WithValue(ctx, toolArtifactContextKey{}, access)
 }
 
-// ContextWithToolArtifactVerifier explicitly binds reference authentication
-// for direct ToolResultProcessor use. Definition-based runs bind their single
-// ToolArtifactStorage authority automatically after BeforeAgent middleware.
-func ContextWithToolArtifactVerifier(ctx context.Context, verifier ToolArtifactVerifier) context.Context {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	access := toolArtifactsFromContext(ctx)
-	access.verifier = verifier
-	return context.WithValue(ctx, toolArtifactContextKey{}, access)
-}
-
 // ContextWithToolArtifactBackend binds publication and verification together
 // for direct Tool/ToolResultProcessor execution outside a Definition. Normal
 // Agent runs should configure Definition.Artifacts instead.

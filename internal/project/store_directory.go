@@ -127,10 +127,36 @@ func storeDirNameKey(name string) string {
 }
 
 func validateStoreDirName(name string) error {
-	if name == "" || len(name) > maxStoreDirectoryNameBytes || storeDirNameBase(name) != name {
+	if name == "" || len(name) > maxStoreDirectoryNameBytes {
+		return fmt.Errorf("invalid Project Store directory %q", name)
+	}
+	if isCanonicalASCIIStoreDirName(name) && portablepath.ValidateComponent(name) == nil {
+		return nil
+	}
+	if storeDirNameBase(name) != name {
 		return fmt.Errorf("invalid Project Store directory %q", name)
 	}
 	return nil
+}
+
+func isCanonicalASCIIStoreDirName(name string) bool {
+	if name[0] == '-' || name[len(name)-1] == '-' {
+		return false
+	}
+	prevDash := false
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+			prevDash = false
+			continue
+		}
+		if c == '-' && !prevDash {
+			prevDash = true
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 func validateStoreDirNames(projects []Record) error {

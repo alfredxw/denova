@@ -50,20 +50,6 @@ func WithSchemaModifier(modifier SchemaModifierFn) InferOption {
 	}
 }
 
-// WithUnmarshalArguments opts into application-defined argument decoding.
-func WithUnmarshalArguments(unmarshal UnmarshalArguments) InferOption {
-	return func(options *inferOptions) {
-		options.unmarshalArguments = unmarshal
-	}
-}
-
-// WithMarshalOutput opts into application-defined result encoding.
-func WithMarshalOutput(marshal MarshalOutput) InferOption {
-	return func(options *inferOptions) {
-		options.marshalOutput = marshal
-	}
-}
-
 func collectInferOptions(opts []InferOption) *inferOptions {
 	options := &inferOptions{}
 	for _, opt := range opts {

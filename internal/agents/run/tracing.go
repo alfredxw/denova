@@ -240,25 +240,6 @@ func StartTraceSpan(ctx context.Context, name string, attrs map[string]any) (*Sp
 	return span, ContextWithRunTrace(ctx, tc.traceID, tc.sink, span.SpanID())
 }
 
-func RecordCompletedTraceSpan(ctx context.Context, name string, started time.Time, status string, attrs map[string]any) {
-	tc := traceContextFromContext(ctx)
-	if tc.sink == nil || tc.traceID == "" || started.IsZero() {
-		return
-	}
-	handle := &Span{
-		sink: tc.sink,
-		span: TraceSpanRecord{
-			TraceID:      tc.traceID,
-			SpanID:       NewID("span"),
-			ParentSpanID: tc.parentSpanID,
-			Name:         strings.TrimSpace(name),
-			StartedAt:    started.UTC(),
-			Attrs:        cloneTraceAttrs(attrs),
-		},
-	}
-	handle.Finish(status, nil)
-}
-
 func newSpan(traceID string, sink TraceSink, parentSpanID, name string, attrs map[string]any) *Span {
 	if sink == nil || strings.TrimSpace(traceID) == "" {
 		return nil

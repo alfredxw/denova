@@ -296,17 +296,3 @@ func ValidateContextStateSnapshotInArchive(state ContextStateSnapshot, messages 
 	}
 	return nil
 }
-
-func insertMessagesAt(messages []*agentschema.Message, index int, inserted []*agentschema.Message) []*agentschema.Message {
-	if len(inserted) == 0 {
-		return messages
-	}
-	if index < 0 || index > len(messages) {
-		return messages
-	}
-	result := make([]*agentschema.Message, 0, len(messages)+len(inserted))
-	result = append(result, agentschema.CloneMessages(messages[:index])...)
-	result = append(result, agentschema.CloneMessages(inserted)...)
-	result = append(result, agentschema.CloneMessages(messages[index:])...)
-	return result
-}

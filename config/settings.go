@@ -592,10 +592,16 @@ type SettingsRuntime struct {
 
 // ReadSettingsFile 读取 TOML，文件不存在时返回零值且无错误。
 func ReadSettingsFile(path string) (Settings, error) {
+	settings, _, err := readSettingsFileWithRevision(path)
+	return settings, err
+}
+
+func readSettingsFileWithRevision(path string) (Settings, string, error) {
 	var settings Settings
 	var backupPath string
 	var migrationDetected bool
-	_, err := revisionfile.Mutate(
+	var fallbackRevision string
+	result, err := revisionfile.Mutate(
 		context.Background(),
 		path,
 		revisionfile.Options{FileMode: 0o644, DirectoryMode: 0o755},
@@ -603,6 +609,7 @@ func ReadSettingsFile(path string) (Settings, error) {
 			if !snapshot.Exists {
 				return nil, errSettingsFileMissing
 			}
+			fallbackRevision = snapshot.Revision
 			decoded, migrated, decodeErr := decodeSettingsFileWithMigration(path, snapshot.Content)
 			if decodeErr != nil {
 				return nil, decodeErr
@@ -624,19 +631,19 @@ func ReadSettingsFile(path string) (Settings, error) {
 		},
 	)
 	if errors.Is(err, errSettingsFileMissing) {
-		return Settings{}, nil
+		return Settings{}, revisionfile.MissingRevision, nil
 	}
 	if err != nil {
 		if migrationDetected {
 			slog.WarnContext(context.Background(), "[config] could not persist migrated settings; using the migrated in-memory view", "path", path, "error", err)
-			return settings, nil
+			return settings, fallbackRevision, nil
 		}
-		return Settings{}, fmt.Errorf("读取 %s 失败: %w", path, err)
+		return Settings{}, "", fmt.Errorf("读取 %s 失败: %w", path, err)
 	}
 	if backupPath != "" {
 		slog.InfoContext(context.Background(), "[config] migrated legacy settings", "path", path, "backup_path", backupPath)
 	}
-	return settings, nil
+	return settings, result.Revision, nil
 }
 
 func decodeSettingsFile(path string, data []byte) (Settings, error) {
@@ -806,17 +813,18 @@ func LoadLayeredWithGlobalAt(novaDir, workspace, projectConfigPath string, globa
 	global.AgentSubAgentParallelism = normalizeAgentSubAgentParallelism(global.AgentSubAgentParallelism)
 	global.AgentScriptTimeoutSeconds = normalizeAgentScriptTimeoutSeconds(global.AgentScriptTimeoutSeconds)
 	global.ProjectFileTreeEntryLimit = normalizeProjectFileTreeEntryLimit(global.ProjectFileTreeEntryLimit)
-	user, err := loadUserSettingsWithProfiles(novaDir)
+	user, userRevision, err := loadUserSettingsWithProfilesAndRevision(novaDir)
 	if err != nil {
 		return LayeredSettings{}, err
 	}
 	var ws Settings
+	var workspaceRevision string
 	workspaceConfigPath := strings.TrimSpace(projectConfigPath)
 	if workspaceConfigPath == "" {
 		workspaceConfigPath = WorkspaceConfigPath(workspace)
 	}
 	if workspace != "" {
-		ws, err = ReadSettingsFile(workspaceConfigPath)
+		ws, workspaceRevision, err = readSettingsFileWithRevision(workspaceConfigPath)
 		if err != nil {
 			return LayeredSettings{}, err
 		}
@@ -865,20 +873,11 @@ func LoadLayeredWithGlobalAt(novaDir, workspace, projectConfigPath string, globa
 		resolvedContexts[customAgent.ID] = ResolveAgentContext(&customConfig, runtimeKind)
 	}
 	backendPort := settingsInt(eff.BackendPort, 7789)
-	revisions := SettingsRevisions{}
+	revisions := SettingsRevisions{
+		User:      userRevision,
+		Workspace: workspaceRevision,
+	}
 	userConfigPath := UserConfigPath(novaDir)
-	if rev, err := UserSettingsRevision(novaDir); err == nil {
-		revisions.User = rev
-	} else {
-		return LayeredSettings{}, err
-	}
-	if workspace != "" {
-		if rev, err := SettingsFileRevision(workspaceConfigPath); err == nil {
-			revisions.Workspace = rev
-		} else {
-			return LayeredSettings{}, err
-		}
-	}
 	return LayeredSettings{
 		Default:   def,
 		Global:    global,

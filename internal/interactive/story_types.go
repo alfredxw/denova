@@ -127,12 +127,6 @@ type AppendStateDeltaRequest struct {
 	ActorOps []ActorStateOp        `json:"actor_ops,omitempty"`
 }
 
-type MarkStateFailedRequest struct {
-	ParentID string `json:"parent_id"`
-	BranchID string `json:"branch_id"`
-	Error    string `json:"error"`
-}
-
 type UpdateStoryRequest struct {
 	Title                     string                           `json:"title"`
 	Origin                    *string                          `json:"origin,omitempty"`

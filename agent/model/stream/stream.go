@@ -259,13 +259,6 @@ func StreamReaderWithConvert[T, D any](source *StreamReader[T], convert func(T) 
 	return &StreamReader[D]{recvFn: recv, closeFn: source.Close}
 }
 
-// StreamReaderWithOnEOF is a typed convenience wrapper around WithOnEOF.
-func StreamReaderWithOnEOF[T any](source *StreamReader[T], callback func() (T, error)) *StreamReader[T] {
-	return StreamReaderWithConvert(source, func(value T) (T, error) { return value, nil }, WithOnEOF(func() (any, error) {
-		return callback()
-	}))
-}
-
 // StreamReaderWithErrWrapper is a convenience wrapper for upstream errors.
 func StreamReaderWithErrWrapper[T any](source *StreamReader[T], wrapper func(error) error) *StreamReader[T] {
 	return StreamReaderWithConvert(source, func(value T) (T, error) { return value, nil }, WithErrWrapper(wrapper))

@@ -83,7 +83,7 @@ func (agent *modelToolLoop) prepareModelStep(ctx context.Context, state *agentmi
 			activeUserMessage: agentschema.CloneMessage(modelContext.activeUserMessage),
 			instruction:       modelContext.instruction,
 		}
-		next, err := agent.prepareModelStep(agentmiddleware.ContextWithMaintenanceCommitted(entryCtx), &agentmiddleware.RunState{
+		next, err := agent.prepareModelStep(entryCtx, &agentmiddleware.RunState{
 			Messages: agentschema.CloneMessages(messages), ToolInfos: agentschema.CloneToolInfos(entryTools), Extra: agentschema.CloneStringAnyMap(entryExtra),
 		}, nextContext, streaming)
 		if err != nil {

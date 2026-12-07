@@ -272,12 +272,3 @@ func (t *submitInteractiveTurnTool) Run(ctx context.Context, argumentsInJSON str
 	result.Details = data
 	return result, nil
 }
-
-func firstNonEmpty(values ...string) string {
-	for _, value := range values {
-		if strings.TrimSpace(value) != "" {
-			return value
-		}
-	}
-	return ""
-}

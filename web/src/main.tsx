@@ -4,7 +4,7 @@ import loadable from '@loadable/component'
 import { createRoot } from 'react-dom/client'
 import { QueryClientProvider } from '@tanstack/react-query'
 import { ThemeProvider, useTheme } from 'next-themes'
-import { setConfiguredLocale } from '@/i18n'
+import { ensureLocaleLoaded, getResolvedLocale, setConfiguredLocale } from '@/i18n'
 import { useTranslation } from 'react-i18next'
 import './index.css'
 import './mobile.css'
@@ -42,26 +42,39 @@ if (!root) {
   throw new Error('Root element not found')
 }
 
-createRoot(root).render(
-  <StrictMode>
-    <QueryClientProvider client={queryClient}>
-      <ThemeProvider attribute="data-theme" defaultTheme="dark" enableSystem themes={['light', 'dark']}>
-        <TooltipProvider>
-          <DesktopFrame>
-            <RuntimeErrorBoundary>
-              <RemoteAccessGate>
-                <AuthenticatedApp />
-              </RemoteAccessGate>
-              <Toaster richColors closeButton />
-            </RuntimeErrorBoundary>
-          </DesktopFrame>
-        </TooltipProvider>
-      </ThemeProvider>
-    </QueryClientProvider>
-  </StrictMode>,
-)
+// Start fetching the active locale bundle in parallel with App.preload() so
+// the first paint renders localized copy without eagerly shipping both locales.
+const initialLocaleReady = ensureLocaleLoaded(getResolvedLocale())
 
-scheduleWhiteScreenCheck(root)
+function renderApp(container: HTMLElement) {
+  createRoot(container).render(
+    <StrictMode>
+      <QueryClientProvider client={queryClient}>
+        <ThemeProvider attribute="data-theme" defaultTheme="dark" enableSystem themes={['light', 'dark']}>
+          <TooltipProvider>
+            <DesktopFrame>
+              <RuntimeErrorBoundary>
+                <RemoteAccessGate>
+                  <AuthenticatedApp />
+                </RemoteAccessGate>
+                <Toaster richColors closeButton />
+              </RuntimeErrorBoundary>
+            </DesktopFrame>
+          </TooltipProvider>
+        </ThemeProvider>
+      </QueryClientProvider>
+    </StrictMode>,
+  )
+}
+
+void initialLocaleReady
+  .catch((error) => {
+    console.error('[startup] Failed to load initial locale catalog', error)
+  })
+  .finally(() => {
+    renderApp(root)
+    scheduleWhiteScreenCheck(root)
+  })
 
 function AuthenticatedApp() {
   const { i18n } = useTranslation()

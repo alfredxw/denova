@@ -190,25 +190,6 @@ func defaultLoreAltText(item lore.Item) string {
 	return "资料项图片：" + name
 }
 
-func loreTypeLabel(value string) string {
-	switch strings.TrimSpace(value) {
-	case "character":
-		return "角色"
-	case "world":
-		return "世界观"
-	case "location":
-		return "地点"
-	case "faction":
-		return "势力"
-	case "rule":
-		return "规则"
-	case "item":
-		return "物品"
-	default:
-		return "资料"
-	}
-}
-
 // DiscardUnlinkedLore cleans up only a newly generated result owned by the
 // caller. Keep files if a failed commit may already have published references.
 func DiscardUnlinkedLore(ctx context.Context, store *lore.Store, image lore.Image) {

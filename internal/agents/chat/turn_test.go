@@ -7,53 +7,9 @@ import (
 	"testing"
 
 	agentcontext "denova/internal/agents/context"
-	"denova/internal/agents/prompts"
-	agentrun "denova/internal/agents/run"
 	"denova/internal/agents/session"
 	"denova/internal/book"
-
-	agentschema "github.com/alfredxw/denova/agent/schema"
 )
-
-func TestMergeToolCalls(t *testing.T) {
-	idx := 0
-	calls := mergeToolCalls(nil, []agentschema.ToolCall{
-		{Index: &idx, Function: agentschema.FunctionCall{Name: "write", Arguments: `{"path":`}},
-	})
-	calls = mergeToolCalls(calls, []agentschema.ToolCall{
-		{Index: &idx, Function: agentschema.FunctionCall{Arguments: `"chapters/ch01.md"}`}},
-	})
-
-	if len(calls) != 1 {
-		t.Fatalf("期望 1 个 tool call，实际: %d", len(calls))
-	}
-	if calls[0].Function.Name != "write" {
-		t.Fatalf("工具名称未合并: %s", calls[0].Function.Name)
-	}
-	if calls[0].Function.Arguments != `{"path":"chapters/ch01.md"}` {
-		t.Fatalf("工具参数未合并: %s", calls[0].Function.Arguments)
-	}
-}
-
-func TestMergeToolCallsHandlesSparseIndexes(t *testing.T) {
-	idx := 2
-	calls := mergeToolCalls(nil, []agentschema.ToolCall{
-		{Index: &idx, ID: "call-2", Function: agentschema.FunctionCall{Name: "edit", Arguments: `{"path":`}},
-	})
-	calls = mergeToolCalls(calls, []agentschema.ToolCall{
-		{Index: &idx, Function: agentschema.FunctionCall{Arguments: `"chapters/ch02.md"}`}},
-	})
-
-	if len(calls) != 3 {
-		t.Fatalf("稀疏 index 应补齐切片长度，实际: %d", len(calls))
-	}
-	if calls[2].ID != "call-2" || calls[2].Function.Name != "edit" {
-		t.Fatalf("工具元信息未按 index 保留: %#v", calls[2])
-	}
-	if calls[2].Function.Arguments != `{"path":"chapters/ch02.md"}` {
-		t.Fatalf("工具参数未按 index 合并: %s", calls[2].Function.Arguments)
-	}
-}
 
 func TestParseWriteLoreItemsToolResultReturnsChangedIDs(t *testing.T) {
 	itemIDs, deletedIDs := parseWriteLoreItemsToolResult("write_lore_items", strings.Join([]string{
@@ -71,7 +27,7 @@ func TestParseWriteLoreItemsToolResultReturnsChangedIDs(t *testing.T) {
 }
 
 func TestTurnInputProjectionDoesNotInjectImagePresetContext(t *testing.T) {
-	composition, assembled := assembleTurnForTest(t, ChatRequest{
+	_, assembled := assembleTurnForTest(t, ChatRequest{
 		Message:       "给当前章节生成插画",
 		ImagePresetID: "realistic",
 		ImagePreset: ImagePresetContext{
@@ -85,9 +41,10 @@ func TestTurnInputProjectionDoesNotInjectImagePresetContext(t *testing.T) {
 	if strings.Contains(modelMessage, "真实光影和摄影感") || strings.Contains(modelMessage, "图像方案预设") {
 		t.Fatalf("image preset should not be injected into turn message:\n%s", modelMessage)
 	}
-	contextLog := contextBuildLogFromAssembly(agentrun.DefaultLoopPolicy().ContextLedger, composition.OriginalMessage, assembled.Context)
-	if strings.Contains(contextLog.String(), "图像方案预设") {
-		t.Fatalf("context log should not record image preset as turn context:\n%s", contextLog.String())
+	for _, fragment := range assembled.Context.Fragments {
+		if strings.Contains(fragment.Title, "图像方案预设") || strings.Contains(fragment.Content, "图像方案预设") {
+			t.Fatalf("assembled fragments should not include image preset: %#v", fragment)
+		}
 	}
 }
 
@@ -166,53 +123,6 @@ func TestTurnContextBoundaryEmphasizesCurrentRequest(t *testing.T) {
 	assertContains(t, got, "# Current User Request (Highest Priority)\n\n## Language Alignment")
 	if !strings.HasSuffix(strings.TrimSpace(got), "帮我写第三章") {
 		t.Fatalf("current request must remain at the end of the model input:\n%s", got)
-	}
-}
-
-func TestStyleRulesSystemInstructionEmitsSceneAndStyles(t *testing.T) {
-	got := styleRulesSystemInstruction([]prompts.StyleRule{
-		{Global: true, StyleReferences: []prompts.StyleReference{{Name: "默认克制", Path: "/tmp/.denova/styles/global.md", DisplayPath: ".denova/styles/global.md"}}},
-		{Scene: "激烈打斗", StyleReferences: []prompts.StyleReference{{Name: "克制细腻", Description: "短句留白", Path: "/tmp/.denova/styles/restraint.md", DisplayPath: ".denova/styles/restraint.md"}}, StyleContents: []string{"短句留白", "强冲突快节奏"}},
-		{Scene: "日常对话", StyleContents: []string{"温吞对白"}},
-		{Scene: "", StyleContents: []string{"无效内容"}},     // 应被跳过
-		{Scene: "空风格", StyleContents: []string{"", " "}}, // 空内容应被跳过
-	})
-
-	assertContains(t, got, "## Prose Style References")
-	assertContains(t, got, "Global prose-style references: apply to all prose generation by default")
-	assertContains(t, got, "name: 默认克制")
-	assertContains(t, got, "Scene: 激烈打斗")
-	assertContains(t, got, "短句留白")
-	assertContains(t, got, "强冲突快节奏")
-	assertContains(t, got, "name: 克制细腻")
-	assertContains(t, got, "path: /tmp/.denova/styles/restraint.md")
-	assertContains(t, got, "Scene: 日常对话")
-	assertContains(t, got, "温吞对白")
-	assertContains(t, got, "Global references apply to all prose generation by default")
-	assertContains(t, got, "Before writing an interactive-story turn")
-	assertContains(t, got, "use read to load every global reference path")
-	assertContains(t, got, "Choose scene-specific references only when they closely match")
-	assertContains(t, got, "do not force a match")
-	assertContains(t, got, "Ignore these references for brainstorming")
-	assertContains(t, got, "read")
-	if strings.Contains(got, "无效内容") {
-		t.Fatalf("空 scene 的规则应被跳过，但仍包含无效内容：\n%s", got)
-	}
-}
-
-func TestBoundedStyleRulesBoundsReferenceIndex(t *testing.T) {
-	got := boundedStyleRules([]prompts.StyleRule{{
-		Scene: "日常对话",
-		StyleReferences: []prompts.StyleReference{
-			{Name: "短", Path: "/tmp/.denova/styles/short.md", DisplayPath: ".denova/styles/short.md"},
-			{Name: strings.Repeat("长", 100), Description: strings.Repeat("风", 100), Path: "/tmp/.denova/styles/long.md", DisplayPath: ".denova/styles/long.md"},
-		},
-	}}, 120)
-	if len(got) != 1 || len(got[0].StyleReferences) != 1 {
-		t.Fatalf("bounded refs = %#v, want only first ref", got)
-	}
-	if got[0].StyleReferences[0].Name != "短" {
-		t.Fatalf("first ref mismatch: %#v", got[0].StyleReferences[0])
 	}
 }
 

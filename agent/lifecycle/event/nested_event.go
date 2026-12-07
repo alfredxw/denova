@@ -152,16 +152,6 @@ func encodeEventPayload(payload EventPayload) (string, json.RawMessage, error) {
 		kind = "compaction_failed"
 	case CompactionSkipped:
 		kind = "compaction_skipped"
-	case CleanupStarted:
-		kind = "cleanup_started"
-	case CleanupCompleted:
-		kind = "cleanup_completed"
-	case CleanupFailed:
-		kind = "cleanup_failed"
-	case CleanupSkipped:
-		kind = "cleanup_skipped"
-	case CleanupCommitted:
-		kind = "cleanup_committed"
 	case SessionCleared:
 		kind = "session_cleared"
 	case ContextLimitReached:
@@ -237,16 +227,6 @@ func decodeEventPayload(kind string, data json.RawMessage) (EventPayload, error)
 		target = &CompactionFailed{}
 	case "compaction_skipped":
 		target = &CompactionSkipped{}
-	case "cleanup_started":
-		target = &CleanupStarted{}
-	case "cleanup_completed":
-		target = &CleanupCompleted{}
-	case "cleanup_failed":
-		target = &CleanupFailed{}
-	case "cleanup_skipped":
-		target = &CleanupSkipped{}
-	case "cleanup_committed":
-		target = &CleanupCommitted{}
 	case "session_cleared":
 		target = &SessionCleared{}
 	case "context_limit_reached":
@@ -313,16 +293,6 @@ func dereferenceEventPayload(payload EventPayload) EventPayload {
 	case *CompactionFailed:
 		return *value
 	case *CompactionSkipped:
-		return *value
-	case *CleanupStarted:
-		return *value
-	case *CleanupCompleted:
-		return *value
-	case *CleanupFailed:
-		return *value
-	case *CleanupSkipped:
-		return *value
-	case *CleanupCommitted:
 		return *value
 	case *SessionCleared:
 		return *value

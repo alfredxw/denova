@@ -617,14 +617,6 @@ func (agent *modelToolLoop) messageEvent(message *agentschema.Message, stream *a
 	return event
 }
 
-func (agent *modelToolLoop) customEvent(value any) *loopEvent {
-	return &loopEvent{
-		AgentName: agent.name,
-		RunPath:   []loopRunStep{newLoopRunStep(agent.name)},
-		Output:    &loopOutput{CustomizedOutput: value},
-	}
-}
-
 func (agent *modelToolLoop) errorEvent(err error) *loopEvent {
 	return &loopEvent{AgentName: agent.name, RunPath: []loopRunStep{newLoopRunStep(agent.name)}, Err: err}
 }

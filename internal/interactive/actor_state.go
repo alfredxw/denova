@@ -353,24 +353,6 @@ func normalizeActorStateFieldDisplay(value string) string {
 	}
 }
 
-func normalizeActorStateMap(values map[string]any) map[string]any {
-	if len(values) == 0 {
-		return nil
-	}
-	out := make(map[string]any, len(values))
-	for key, value := range values {
-		key = normalizeActorStateFieldName(key)
-		if key == "" {
-			continue
-		}
-		out[key] = value
-	}
-	if len(out) == 0 {
-		return nil
-	}
-	return out
-}
-
 func normalizeActorStateMapForTemplate(values map[string]any, template ActorStateTemplate) map[string]any {
 	if len(values) == 0 {
 		return nil

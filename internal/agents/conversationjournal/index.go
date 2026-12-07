@@ -73,18 +73,6 @@ func writeAtomic(path string, data []byte, mode os.FileMode) error {
 	return localfs.SyncDirectory(filepath.Dir(path))
 }
 
-func removeIndex(path string) error {
-	err := os.Remove(sidecarPath(path))
-	currentErr := os.Remove(currentSidecarPath(path))
-	if currentErr != nil && !errors.Is(currentErr, os.ErrNotExist) {
-		return currentErr
-	}
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	return err
-}
-
 func (journal *Journal) restoreIndexLocked() (bool, error) {
 	data, err := os.ReadFile(journal.indexPath)
 	if err != nil {

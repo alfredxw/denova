@@ -1,7 +1,7 @@
 import type { AgentPageContext } from './types'
 import type { UIMessageChunk } from 'ai'
 import { fetchAPI, jsonHeaders, parseUIMessageStream, readErrorMessage, requestJSON } from './client'
-import type { AgentAskAnswer, AgentAskInteraction, AgentAskResolution, AgentRunTrace, AgentRunTraceSummary, ContextAnalysis, GlobalAgentRunTraceCatalog, IDEContext, SessionSummary, TextSelection } from './types'
+import type { AgentAskAnswer, AgentAskInteraction, AgentAskResolution, AgentRunTrace, ContextAnalysis, GlobalAgentRunTraceCatalog, IDEContext, SessionSummary, TextSelection } from './types'
 import type { AgentUIMessage } from '@/lib/agent-ui'
 import { isKnownAgentCommandOutcome } from '@/lib/agent-command'
 import { projectAPIPath } from './project-scope'
@@ -347,11 +347,6 @@ export async function getMessagesPage(sessionId?: string, options: { limit?: num
 export async function getSessions(): Promise<SessionSummary[]> {
   const data = await requestJSON<{ sessions: SessionSummary[] }>('/api/sessions')
   return data.sessions || []
-}
-
-export async function getAgentRunTraces(projectId: string, limit = 20): Promise<AgentRunTraceSummary[]> {
-  const data = await requestJSON<{ runs: AgentRunTraceSummary[] }>(`${projectAPIPath(projectId, 'agent-runs')}?limit=${encodeURIComponent(String(limit))}`)
-  return data.runs || []
 }
 
 export function getGlobalAgentRunTraces(limit = 100, target?: { projectId: string; runId: string }): Promise<GlobalAgentRunTraceCatalog> {

@@ -7,6 +7,7 @@ import (
 	"runtime/debug"
 
 	agentmodel "github.com/alfredxw/denova/agent/model"
+	"github.com/alfredxw/denova/agent/model/providers/protocols/internal/openaiclient"
 	agentstream "github.com/alfredxw/denova/agent/model/stream"
 	agentschema "github.com/alfredxw/denova/agent/schema"
 	"github.com/openai/openai-go/v3/option"
@@ -89,5 +90,5 @@ func modelCallError(ctx context.Context, err error) error {
 	if ctx != nil && ctx.Err() != nil {
 		return ctx.Err()
 	}
-	return adaptAPIError(err)
+	return openaiclient.AdaptAPIError(err)
 }

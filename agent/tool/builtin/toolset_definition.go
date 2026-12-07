@@ -3,7 +3,6 @@ package builtin
 import (
 	"context"
 	"errors"
-	"fmt"
 	"sync"
 
 	"github.com/alfredxw/denova/agent"
@@ -58,18 +57,6 @@ func (definition *definitionToolset) PrepareTools(
 		return nil, err
 	}
 	return definition.toolset.PrepareTools(ctx, request)
-}
-
-func initializeToolset(ctx context.Context, index int, toolset agenttool.Toolset) error {
-	if toolset == nil {
-		return nil
-	}
-	if initializer, ok := toolset.(agent.DefinitionInitializer); ok {
-		if err := initializer.InitializeDefinition(ctx); err != nil {
-			return fmt.Errorf("Toolset[%d]: %w", index, err)
-		}
-	}
-	return nil
 }
 
 var _ agent.DefinitionInitializer = (*definitionToolset)(nil)

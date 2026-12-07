@@ -3,7 +3,6 @@ import { memo } from 'react'
 import type { CSSProperties } from 'react'
 import type { ChapterIllustration, ChatMessage } from '@/lib/api'
 import { subAgentSessionKey } from './subagent-session'
-import { Message as AIMessage, MessageContent as AIMessageContent } from '@/components/ai-elements/message'
 import { StreamingContentStage } from './StreamingContentStage'
 import { AskInteractionCard, type AskInteractionResolver } from './AskInteractionCard'
 import { ToolApprovalCard } from './ToolApprovalCard'
@@ -83,16 +82,16 @@ function MessageItemContent({ projectId = '', message, assistantPresentation = '
   switch (role) {
     case 'user':
       return (
-        <AIMessage from="user" className="max-w-none items-end">
+        <div className="group is-user ml-auto flex w-full max-w-none flex-col items-end justify-end gap-2">
           <div className="nova-message-body-with-meta nova-message-body-with-meta-user max-w-[88%]">
-            <AIMessageContent className="nova-user-message rounded-lg bg-[var(--nova-user-message-bg-to)] px-3 py-2 text-sm leading-5 text-[var(--nova-user-message-text)] whitespace-pre-wrap group-[.is-user]:px-3 group-[.is-user]:py-2" style={messageStyle}>
+            <div className="is-user:dark nova-user-message flex w-fit min-w-0 max-w-full flex-col gap-2 overflow-hidden rounded-lg bg-[var(--nova-user-message-bg-to)] px-3 py-2 text-sm leading-5 text-[var(--nova-user-message-text)] whitespace-pre-wrap group-[.is-user]:ml-auto group-[.is-user]:rounded-lg group-[.is-user]:px-3 group-[.is-user]:py-2" style={messageStyle}>
               <SentMessageAttachments attachments={message.attachments} />
               <SentMessageReferences references={message.user_references} />
               {content ? <span>{content}</span> : null}
-            </AIMessageContent>
+            </div>
             <MessageInlineMeta message={message} content={content} align="right" reserveSpace={Boolean(onEdit)} onEdit={canEdit ? onEdit : undefined} />
           </div>
-        </AIMessage>
+        </div>
       )
 
     case 'assistant': {
@@ -113,10 +112,10 @@ function MessageItemContent({ projectId = '', message, assistantPresentation = '
       const visibleContent = sanitizeThinkTags(streamingTargetContent || content).trim()
       const reserveMetaSpace = message.streaming === true || Boolean(onReadAloud || canEditAssistantReply || canCreateBranch || onGenerateInteractiveImage || onRegenerate || onSwitchVersion)
       return (
-        <AIMessage from="assistant" className="max-w-none">
+        <div className="group is-assistant flex w-full max-w-none flex-col gap-2">
           <div className="w-full">
             <div className="nova-message-body-with-meta nova-message-body-with-meta-assistant">
-              <AIMessageContent className="chat-agent-message block w-full gap-0 px-1 text-sm text-[var(--nova-text)]" style={messageStyle}>
+              <div className="is-user:dark chat-agent-message block w-full min-w-0 max-w-full flex-col gap-0 overflow-hidden px-1 text-sm text-[var(--nova-text)]" style={messageStyle}>
                 {/* Live and settled replies share one streaming-aware Markdown tree. */}
                 {message.streaming && !visibleContent ? (
                   <StreamingPlaceholder />
@@ -132,7 +131,7 @@ function MessageItemContent({ projectId = '', message, assistantPresentation = '
                     )}
                   </StreamingContentStage>
                 )}
-              </AIMessageContent>
+              </div>
               <InteractiveImageStrip message={message} projectId={projectId} />
               {assistantPresentation === 'message' ? (
                 <MessageInlineMeta
@@ -157,7 +156,7 @@ function MessageItemContent({ projectId = '', message, assistantPresentation = '
               ) : null}
             </div>
           </div>
-        </AIMessage>
+        </div>
       )
     }
 

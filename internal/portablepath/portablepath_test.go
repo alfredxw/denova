@@ -53,3 +53,29 @@ func TestPreflightRejectsSymlink(t *testing.T) {
 		t.Fatal("symlink tree passed portable preflight")
 	}
 }
+
+func TestCheckPathsDetectsCollisionsAndSymlinks(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "stores", "Book-One"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "meta.json"), []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckPaths(root, "stores/Book-One", "meta.json", "missing.json"); err != nil {
+		t.Fatalf("valid paths rejected: %v", err)
+	}
+	if err := CheckPaths(root, "meta.json", "stores/book-one"); err == nil {
+		t.Fatal("ASCII case collision was accepted")
+	}
+	linkPath := filepath.Join(root, "link.json")
+	if err := os.Symlink(filepath.Join(root, "meta.json"), linkPath); err == nil {
+		if err := CheckPaths(root, "link.json"); err == nil {
+			t.Fatal("symlink leaf was accepted by CheckPaths")
+		}
+		if err := CheckNoCollision(root, "link.json"); err != nil {
+			t.Fatalf("CheckNoCollision rejected symlink leaf: %v", err)
+		}
+	}
+}

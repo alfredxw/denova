@@ -23,7 +23,7 @@ import { projectFileAssetURL, type ThinkingChatMessage } from '@/lib/api'
 import { findDialogueHighlightRanges } from '@/lib/dialogue-highlight'
 import { useBottomScrollLock } from '@/hooks/useBottomScrollLock'
 import { isWorkspaceImagePath } from '@/lib/workspace-file-kind'
-import { Reasoning, ReasoningContent, ReasoningTrigger } from '@/components/ai-elements/reasoning'
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible'
 import { useAgentTraceDisplay } from './agent-trace-display'
 import { agentContentPreview } from './agent-content-preview'
 import { AgentSourceBadge } from './message-source-badge'
@@ -333,10 +333,10 @@ export function ThinkingBlock({ projectId, message, content, streaming, showAgen
   return (
     <div className="flex justify-start">
       <div className="w-full">
-        <Reasoning isStreaming={streaming} open={expanded} onOpenChange={setExpanded} className="mb-0">
-          <ReasoningTrigger
+        <Collapsible open={expanded} onOpenChange={setExpanded} className="not-prose mb-0">
+          <CollapsibleTrigger
             aria-label={t(expanded ? 'chat.trace.collapseThinking' : 'chat.trace.expandThinking')}
-            className="flex min-w-0 items-center gap-1 py-1 text-xs text-[var(--nova-text-muted)] hover:text-[var(--nova-text)]"
+            className="flex w-full min-w-0 items-center gap-1 py-1 text-xs text-[var(--nova-text-muted)] transition-colors hover:text-[var(--nova-text)]"
           >
             {streaming && !preview ? (
               <span className="shimmer shrink-0 text-xs font-medium">{t('chat.activity.thinking')}</span>
@@ -353,37 +353,39 @@ export function ThinkingBlock({ projectId, message, content, streaming, showAgen
             ) : <span className="flex-1" />}
             {showAgentSource && message.subagent && <AgentSourceBadge message={message} compact />}
             {expanded ? <ChevronDown aria-hidden="true" className="size-3 shrink-0" /> : <ChevronRight aria-hidden="true" className="size-3 shrink-0" />}
-          </ReasoningTrigger>
-          <ReasoningContent className="mt-0 text-xs">
-            <div data-thinking-scroll-frame className="overflow-hidden rounded-md border border-border/60">
-              <div
-                ref={contentScrollLock.ref}
-                role="region"
-                tabIndex={0}
-                aria-label={t('chat.trace.thinkingContent')}
-                data-nova-scroll-lock="thinking"
-                onScroll={contentScrollLock.onScroll}
-                onWheel={contentScrollLock.onWheel}
-                onKeyDown={contentScrollLock.onKeyDown}
-                className="scroll-fade-y scroll-fade-8 max-h-80 overflow-x-hidden overflow-y-auto overscroll-contain px-2.5 py-2 text-xs leading-4 text-[var(--nova-text-muted)] whitespace-normal break-words [overflow-anchor:none] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-[var(--nova-accent)]"
-              >
-                <StreamingContentStage content={content} targetContent={streaming ? message.streaming_target_content : undefined} streaming={streaming}>
-                  {(value) => (
-                    <MarkdownContent
-                      content={value}
-                      highlightDialogue={false}
-                      projectId={projectId}
-                      streaming={streaming}
-                      // Word animation events bubble through the thinking
-                      // disclosure; enable this extra work only for full motion.
-                      animateWords={motionIntensity === 'full'}
-                    />
-                  )}
-                </StreamingContentStage>
+          </CollapsibleTrigger>
+          <CollapsibleContent className="nova-reasoning-content mt-0 text-xs text-muted-foreground outline-none">
+            <div className="whitespace-pre-wrap">
+              <div data-thinking-scroll-frame className="overflow-hidden rounded-md border border-border/60">
+                <div
+                  ref={contentScrollLock.ref}
+                  role="region"
+                  tabIndex={0}
+                  aria-label={t('chat.trace.thinkingContent')}
+                  data-nova-scroll-lock="thinking"
+                  onScroll={contentScrollLock.onScroll}
+                  onWheel={contentScrollLock.onWheel}
+                  onKeyDown={contentScrollLock.onKeyDown}
+                  className="scroll-fade-y scroll-fade-8 max-h-80 overflow-x-hidden overflow-y-auto overscroll-contain px-2.5 py-2 text-xs leading-4 text-[var(--nova-text-muted)] whitespace-normal break-words [overflow-anchor:none] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-[var(--nova-accent)]"
+                >
+                  <StreamingContentStage content={content} targetContent={streaming ? message.streaming_target_content : undefined} streaming={streaming}>
+                    {(value) => (
+                      <MarkdownContent
+                        content={value}
+                        highlightDialogue={false}
+                        projectId={projectId}
+                        streaming={streaming}
+                        // Word animation events bubble through the thinking
+                        // disclosure; enable this extra work only for full motion.
+                        animateWords={motionIntensity === 'full'}
+                      />
+                    )}
+                  </StreamingContentStage>
+                </div>
               </div>
             </div>
-          </ReasoningContent>
-        </Reasoning>
+          </CollapsibleContent>
+        </Collapsible>
       </div>
     </div>
   )

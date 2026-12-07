@@ -33,9 +33,6 @@ func NewDirectories(builtinDir, novaDir, workspace string) []Directory {
 	if path := normalizePath(filepath.Join(workspace, "skills")); workspace != "" && path != "" {
 		dirs = append(dirs, Directory{Scope: ScopeWorkspace, Path: path, Writable: true, settingsRoot: path})
 	}
-	for _, dir := range dirs {
-		recoverDirectoryUpdates(context.Background(), dir)
-	}
 	return dirs
 }
 

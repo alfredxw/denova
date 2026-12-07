@@ -330,51 +330,6 @@ type CompactionSkipped struct {
 
 func (CompactionSkipped) eventPayload() {}
 
-type CleanupStarted struct {
-	ID        string
-	Reason    string
-	Automatic bool
-	Transient bool
-	Metrics   agenthistory.CleanupMetrics
-}
-
-func (CleanupStarted) eventPayload() {}
-
-type CleanupCompleted struct {
-	ID        string
-	Reason    string
-	Automatic bool
-	Transient bool
-	Metrics   agenthistory.CleanupMetrics
-}
-
-func (CleanupCompleted) eventPayload() {}
-
-type CleanupFailed struct {
-	ID        string
-	Reason    string
-	Automatic bool
-	Metrics   agenthistory.CleanupMetrics
-}
-
-func (CleanupFailed) eventPayload() {}
-
-type CleanupSkipped struct {
-	ID        string
-	Reason    string
-	Automatic bool
-	Metrics   agenthistory.CleanupMetrics
-}
-
-func (CleanupSkipped) eventPayload() {}
-
-type CleanupCommitted struct {
-	State     agenthistory.CleanupState
-	Automatic bool
-}
-
-func (CleanupCommitted) eventPayload() {}
-
 // SessionCleared remains decodable for observations stored before clear was retired.
 type SessionCleared struct{ Revision uint64 }
 

@@ -5,16 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"os"
 	"path/filepath"
 	"reflect"
-	"sort"
 	"strings"
 	"time"
 
 	"denova/internal/presetlayout"
-	"denova/internal/revisionfile"
 	"denova/internal/revisionjson"
 )
 
@@ -69,63 +66,6 @@ func NewStoryDirectorLibrary(novaDir string) *StoryDirectorLibrary {
 	return &StoryDirectorLibrary{novaDir: novaDir}
 }
 
-func (l *StoryDirectorLibrary) List() ([]StoryDirector, error) {
-	if err := l.ensureBuiltins(); err != nil {
-		return nil, err
-	}
-	files, err := filepath.Glob(filepath.Join(l.dir(), "*.json"))
-	if err != nil {
-		return nil, err
-	}
-	directors := make([]StoryDirector, 0, len(files))
-	for _, file := range files {
-		director, err := parseStoryDirectorFile(file)
-		if err != nil {
-			directors = append(directors, StoryDirector{
-				ID:      strings.TrimSuffix(filepath.Base(file), ".json"),
-				Path:    file,
-				Invalid: true,
-				Error:   err.Error(),
-				Custom:  !isBuiltinStoryDirectorFile(file),
-			})
-			continue
-		}
-		director.Path = file
-		director = applyStoryDirectorOwnership(director)
-		director = ResolveStoryDirectorModules(l.novaDir, director)
-		director = persistResolvedStoryDirectorSnapshot(file, director)
-		directors = append(directors, director)
-	}
-	sort.Slice(directors, func(i, j int) bool {
-		if directors[i].Custom != directors[j].Custom {
-			return !directors[i].Custom
-		}
-		return directors[i].ID < directors[j].ID
-	})
-	return directors, nil
-}
-
-func (l *StoryDirectorLibrary) Get(id string) (StoryDirector, error) {
-	if err := l.ensureBuiltins(); err != nil {
-		return StoryDirector{}, err
-	}
-	id = NormalizeStoryDirectorID(id)
-	if id == "" {
-		id = DefaultStoryDirectorID
-	}
-	if err := validateStoryDirectorID(id); err != nil {
-		return StoryDirector{}, err
-	}
-	director, err := parseStoryDirectorFile(filepath.Join(l.dir(), id+".json"))
-	if err != nil {
-		return StoryDirector{}, err
-	}
-	director = applyStoryDirectorOwnership(director)
-	director = ResolveStoryDirectorModules(l.novaDir, director)
-	director = persistResolvedStoryDirectorSnapshot(filepath.Join(l.dir(), id+".json"), director)
-	return director, nil
-}
-
 func (l *StoryDirectorLibrary) Create(director StoryDirector) (StoryDirector, error) {
 	if err := os.MkdirAll(l.dir(), 0o755); err != nil {
 		return StoryDirector{}, err
@@ -158,90 +98,8 @@ func (l *StoryDirectorLibrary) Create(director StoryDirector) (StoryDirector, er
 	return applyStoryDirectorOwnership(director), nil
 }
 
-func (l *StoryDirectorLibrary) Update(id string, director StoryDirector, baseRevision string) (StoryDirector, error) {
-	if err := l.ensureBuiltins(); err != nil {
-		return StoryDirector{}, err
-	}
-	id = NormalizeStoryDirectorID(id)
-	if err := validateStoryDirectorID(id); err != nil {
-		return StoryDirector{}, err
-	}
-	path := filepath.Join(l.dir(), id+".json")
-	if err := validateStoryDirectorWriteBounds(director); err != nil {
-		return StoryDirector{}, err
-	}
-	director = normalizeStoryDirector(director)
-	director.ID = id
-	director = ResolveStoryDirectorModules(l.novaDir, director)
-	document, err := storyDirectorFileStore(path).Update(context.Background(), baseRevision, func(current StoryDirector) (StoryDirector, error) {
-		director.CreatedAt = firstNonEmptyString(current.CreatedAt, director.CreatedAt)
-		director.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
-		director.BuiltinOverridden = IsBuiltinStoryDirectorID(id)
-		return director, validatePersistedStoryDirector(director)
-	})
-	if err != nil {
-		if errors.Is(err, revisionfile.ErrRevisionConflict) || errors.Is(err, revisionjson.ErrRevisionRequired) {
-			return StoryDirector{}, fmt.Errorf("%w: %v", ErrStoryDirectorRevisionConflict, err)
-		}
-		return StoryDirector{}, err
-	}
-	director = document.Value
-	director.Path, director.Revision = path, document.Revision
-	return applyStoryDirectorOwnership(director), nil
-}
-
-func (l *StoryDirectorLibrary) Delete(id string) error {
-	id = NormalizeStoryDirectorID(id)
-	if err := validateStoryDirectorID(id); err != nil {
-		return err
-	}
-	if IsBuiltinStoryDirectorID(id) {
-		return writeStoryDirectorFile(filepath.Join(l.dir(), id+".json"), DefaultStoryDirector())
-	}
-	return os.Remove(filepath.Join(l.dir(), id+".json"))
-}
-
 func (l *StoryDirectorLibrary) dir() string {
 	return presetlayout.LegacyGamePresets(l.novaDir)
-}
-
-func (l *StoryDirectorLibrary) ensureBuiltins() error {
-	if err := NewEventPackageLibrary(l.novaDir).ensureBuiltins(); err != nil {
-		return err
-	}
-	if err := NewRuleSystemLibrary(l.novaDir).ensureBuiltins(); err != nil {
-		return err
-	}
-	if err := NewActorStateLibrary(l.novaDir).ensureBuiltins(); err != nil {
-		return err
-	}
-	if err := os.MkdirAll(l.dir(), 0o755); err != nil {
-		return err
-	}
-	path := filepath.Join(l.dir(), DefaultStoryDirectorID+".json")
-	version, versionErr := readStoryDirectorFileVersion(path)
-	current, parseErr := parseStoryDirectorFile(path)
-	if parseErr == nil && current.BuiltinOverridden {
-		return nil
-	}
-	if versionErr == nil && parseErr == nil && current.Version == storyDirectorVersion && version == storyDirectorVersion {
-		return nil
-	}
-	return writeStoryDirectorFile(path, DefaultStoryDirector())
-}
-
-func readStoryDirectorFileVersion(path string) (int, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return 0, err
-	}
-	var payload struct {
-		Version int `json:"version"`
-	}
-	if err := json.Unmarshal(data, &payload); err != nil {
-		return 0, err
-	}
-	return payload.Version, nil
 }
 
 func parseStoryDirectorFile(path string) (StoryDirector, error) {
@@ -261,11 +119,6 @@ func decodeStoryDirectorJSON(data []byte) (StoryDirector, error) {
 		return StoryDirector{}, err
 	}
 	return director, nil
-}
-
-func writeStoryDirectorFile(path string, director StoryDirector) error {
-	_, err := storyDirectorFileStore(path).Replace(context.Background(), director)
-	return err
 }
 
 func storyDirectorFileStore(path string) revisionjson.Store[StoryDirector] {
@@ -296,25 +149,6 @@ func validatePersistedStoryDirector(director StoryDirector) error {
 		return err
 	}
 	return validateStoryDirectorWriteBounds(director)
-}
-
-func persistResolvedStoryDirectorSnapshot(path string, director StoryDirector) StoryDirector {
-	if path == "" || IsBuiltinStoryDirectorID(director.ID) || director.Invalid {
-		return director
-	}
-	document, err := storyDirectorFileStore(path).Update(context.Background(), director.Revision, func(StoryDirector) (StoryDirector, error) {
-		return director, nil
-	})
-	if err != nil {
-		slog.Warn("persist resolved game preset snapshot failed", "path", path, "error", err)
-		if latest, readErr := parseStoryDirectorFile(path); readErr == nil {
-			return ResolveStoryDirectorModules(filepath.Dir(filepath.Dir(path)), latest)
-		}
-		return director
-	}
-	director = document.Value
-	director.Path, director.Revision = path, document.Revision
-	return applyStoryDirectorOwnership(director)
 }
 
 func applyStoryDirectorOwnership(director StoryDirector) StoryDirector {
@@ -459,11 +293,6 @@ func normalizeRuleVisibilityMode(mode string) string {
 	}
 }
 
-func StoryDirectorStrategyPromptMarkdown(director StoryDirector) string {
-	director = normalizeStoryDirector(director)
-	return director.Strategy.PromptMarkdown
-}
-
 // StoryPlanningGuideMarkdown projects a stable creator-authored planning
 // template and optional event material. An empty custom template uses the
 // built-in template at runtime without rewriting the user's preset.
@@ -517,22 +346,6 @@ func StoryRuleSummary(runtime StoryDirector, limitBytes int) string {
 	return StoryDirectorRuleSummary(runtime, limitBytes)
 }
 
-func storyDirectorActorStateSchemaSummary(system StoryDirectorActorStateSystem) StoryDirectorActorStateSystem {
-	system = normalizeActorStateSystem(system)
-	for poolIndex := range system.TraitPools {
-		system.TraitPools[poolIndex].Traits = nil
-	}
-	return system
-}
-
-func ActorStateSchemaContext(system StoryDirectorActorStateSystem, limitBytes int) string {
-	data, err := json.MarshalIndent(storyDirectorActorStateSchemaSummary(system), "", "  ")
-	if err != nil {
-		return ""
-	}
-	return trimBytes(string(data), limitBytes)
-}
-
 func NormalizeStoryDirectorID(id string) string {
 	id = strings.TrimSpace(strings.ToLower(id))
 	id = strings.ReplaceAll(id, "_", "-")
@@ -566,10 +379,6 @@ func validateStoryDirectorID(id string) error {
 
 func IsBuiltinStoryDirectorID(id string) bool {
 	return NormalizeStoryDirectorID(id) == DefaultStoryDirectorID
-}
-
-func isBuiltinStoryDirectorFile(path string) bool {
-	return IsBuiltinStoryDirectorID(strings.TrimSuffix(filepath.Base(path), ".json"))
 }
 
 func newStoryDirectorID(name string) string {

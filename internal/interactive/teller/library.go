@@ -110,18 +110,24 @@ func (l *Library) List() ([]Definition, error) {
 }
 
 func (l *Library) Get(id string) (Definition, error) {
-	if err := l.ensureBuiltins(); err != nil {
-		return Definition{}, err
-	}
 	if err := validateTellerID(id); err != nil {
 		return Definition{}, err
+	}
+	if builtin, ok := builtinTellers[id]; ok {
+		if err := os.MkdirAll(l.dir(), 0o755); err != nil {
+			return Definition{}, err
+		}
+		current, err := l.ensureBuiltin(id, builtin)
+		if err != nil {
+			return Definition{}, err
+		}
+		return applyTellerOwnership(current), nil
 	}
 	teller, err := parseTellerFile(filepath.Join(l.dir(), id+".json"))
 	if err != nil {
 		return Definition{}, err
 	}
-	teller = applyTellerOwnership(teller)
-	return teller, nil
+	return applyTellerOwnership(teller), nil
 }
 
 func (l *Library) Create(teller Definition) (Definition, error) {
@@ -218,34 +224,49 @@ func (l *Library) ensureBuiltins() error {
 		return err
 	}
 	for id, teller := range builtinTellers {
-		path := filepath.Join(l.dir(), id+".json")
-		version, versionErr := readTellerFileVersion(path)
-		current, parseErr := parseTellerFile(path)
-		if parseErr == nil && current.BuiltinOverridden {
-			continue
-		}
-		if versionErr == nil && parseErr == nil && current.Version == tellerVersion && version == tellerVersion {
-			continue
-		}
-		if err := writeTellerFile(path, teller); err != nil {
+		if _, err := l.ensureBuiltin(id, teller); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func readTellerFileVersion(path string) (int, error) {
-	data, err := os.ReadFile(path)
+func (l *Library) ensureBuiltin(id string, builtin Definition) (Definition, error) {
+	path := filepath.Join(l.dir(), id+".json")
+	current, rawVersion, parseErr := readTellerFileWithRawVersion(path)
+	if parseErr == nil && (current.BuiltinOverridden || (current.Version == tellerVersion && rawVersion == tellerVersion)) {
+		return current, nil
+	}
+	document, err := tellerFileStore(path).Replace(context.Background(), builtin)
 	if err != nil {
-		return 0, err
+		return Definition{}, err
 	}
-	var payload struct {
-		Version int `json:"version"`
+	written := document.Value
+	written.Path = path
+	written.Revision = document.Revision
+	return written, nil
+}
+
+func readTellerFileWithRawVersion(path string) (Definition, int, error) {
+	snapshot, err := revisionfile.Read(context.Background(), path)
+	if err != nil {
+		return Definition{}, 0, err
 	}
-	if err := json.Unmarshal(data, &payload); err != nil {
-		return 0, err
+	if !snapshot.Exists {
+		return Definition{}, 0, os.ErrNotExist
 	}
-	return payload.Version, nil
+	var teller Definition
+	if err := json.Unmarshal(snapshot.Content, &teller); err != nil {
+		return Definition{}, 0, fmt.Errorf("解析导演 JSON 失败: %w", err)
+	}
+	rawVersion := teller.Version
+	teller = Normalize(teller)
+	if err := validateTeller(teller); err != nil {
+		return Definition{}, rawVersion, err
+	}
+	teller.Path = path
+	teller.Revision = snapshot.Revision
+	return teller, rawVersion, nil
 }
 
 func parseTellerFile(path string) (Definition, error) {

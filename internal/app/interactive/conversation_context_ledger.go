@@ -1,15 +1,11 @@
 package interactiveapp
 
 import (
-	agentrun "denova/internal/agents/run"
-	"denova/internal/agents/toolresult"
-	"encoding/json"
 	"fmt"
 	"strings"
 
 	agents "denova/internal/agents"
 	agentcontext "denova/internal/agents/context"
-	agentcompaction "denova/internal/agents/context/compaction"
 	"denova/internal/book/lore"
 	"denova/internal/interactive/teller"
 )
@@ -31,13 +27,6 @@ type interactiveContextSource struct {
 	// ExactMessage prevents a compaction summary that merely paraphrases an old
 	// turn from making the original message look retained.
 	ExactMessage bool
-}
-
-// PreserveStableLeadingMessage keeps complete resident Lore outside
-// the compactable history tail, mirroring the stable-prefix behavior used by
-// writing-mode sessions.
-func PreserveStableLeadingMessage(messages []*agents.Message, content string) []*agents.Message {
-	return agentcompaction.PreserveLeadingMessage(messages, content)
 }
 
 func interactiveStoryContextSources(title, origin, protagonist string, teller teller.Definition, historyCheckpoint, branchPlan, residentLore, loreRevision, loreRuntime, ruleSummary, actorStateRuntime, stateSchemaInitialization string, turnHistory interactiveTurnHistory, userAction string) []interactiveContextSource {
@@ -113,37 +102,6 @@ func interactiveStoryContextSources(title, origin, protagonist string, teller te
 	return parts
 }
 
-func interactiveContextLedgerParts(parts []interactiveContextSource, messages []*agents.Message, policy toolresult.ContextPolicy) []agentcontext.AuditPart {
-	ledger := agentcontext.NewAuditLedger(agentrun.DefaultLoopPolicy().ContextLedger)
-	for _, part := range parts {
-		matchedMessage, visible := interactiveContextSourceMessage(part, messages)
-		included := !part.MetadataOnly && visible
-		truncated := part.Truncated
-		note := part.Note
-		auditContent := part.Content
-		limit := part.Limit
-		if included && part.Source == "ResidentLore" {
-			// Resident Lore is injected as a standalone message with a title and
-			// provenance note. Audit that exact model-visible value so bytes and
-			// hash can be reconciled with the final request after compaction.
-			auditContent = matchedMessage
-			bodyBytes := len([]byte(strings.TrimSpace(part.Content)))
-			wrapperBytes := len([]byte(strings.TrimSpace(matchedMessage))) - bodyBytes
-			if wrapperBytes < 0 {
-				wrapperBytes = 0
-			}
-			note = joinInteractiveContextNote(note, fmt.Sprintf("wrapper_bytes=%d; message_max_bytes=%d; exact_final_message=true", wrapperBytes, part.Limit))
-		}
-		if !part.MetadataOnly && strings.TrimSpace(part.Content) != "" && !included {
-			truncated = true
-			note = joinInteractiveContextNote(note, "not_present_after_final_compaction")
-		}
-		ledger.AddPart(part.Source, part.Title, part.Purpose, auditContent, note, included, truncated, limit)
-	}
-	addFinalInteractiveMessageContextParts(ledger, messages, policy)
-	return ledger.Parts()
-}
-
 // resolveInteractiveContextSources makes the semantic domain ledger a
 // projection of the final assembled messages. A source that did not survive
 // the hard assembly budget is retained as bounded metadata only; its original
@@ -207,58 +165,6 @@ func joinInteractiveContextNote(existing, extra string) string {
 		return existing
 	}
 	return existing + "; " + extra
-}
-
-func addFinalInteractiveMessageContextParts(ledger *agentcontext.AuditLedger, messages []*agents.Message, policy toolresult.ContextPolicy) {
-	resultLimit := policy.MaxResultBytes
-	for index, msg := range messages {
-		if msg == nil {
-			continue
-		}
-		if agentcontext.IsCompactionSummaryMessage(msg) {
-			ledger.AddPart(
-				"ContextCompaction", fmt.Sprintf("Model-visible History Checkpoint %d", index+1), "model-visible history checkpoint",
-				msg.Content, "source=committed context compaction; final_message=true", true, false, StoryRuntimeContextMaxBytes,
-			)
-		}
-		if msg.Role == agents.RoleAssistant && len(msg.ToolCalls) > 0 {
-			for _, call := range msg.ToolCalls {
-				data, _ := json.Marshal(call)
-				toolName := strings.TrimSpace(call.Function.Name)
-				toolID := strings.TrimSpace(call.ID)
-				note := fmt.Sprintf("tool_name=%s; tool_call_id=%s; source=model_tool_call; preserved_exactly=true; bounded_by=model_completion; final_message=true", toolName, toolID)
-				ledger.AddPart(
-					"HistoricalToolContext", interactiveToolContextTitle("Tool Call", toolName, toolID), "paired cross-turn tool call",
-					string(data), note, true, false, 0,
-				)
-			}
-		}
-		if msg.Role == agents.RoleTool {
-			toolName := strings.TrimSpace(msg.ToolName)
-			toolID := strings.TrimSpace(msg.ToolCallID)
-			note := fmt.Sprintf("tool_name=%s; tool_call_id=%s; context_policy_applied=true; single_result_limit_bytes=%d; final_message=true", toolName, toolID, resultLimit)
-			ledger.AddPart(
-				"HistoricalToolContext", interactiveToolContextTitle("Tool Result", toolName, toolID), "paired model-visible tool result",
-				msg.Content, note, true, interactiveToolContextTruncated(msg.Content), resultLimit,
-			)
-		}
-	}
-}
-
-func interactiveToolContextTitle(kind, toolName, toolID string) string {
-	identity := toolName
-	if identity == "" {
-		identity = "unknown_tool"
-	}
-	if toolID != "" {
-		identity += " (" + toolID + ")"
-	}
-	return kind + " " + identity
-}
-
-func interactiveToolContextTruncated(content string) bool {
-	return strings.Contains(content, "[tool result truncated]") ||
-		strings.Contains(content, `"schema":"tool_result.retained.v1"`)
 }
 
 func interactiveTellerSlotSources(teller teller.Definition, targets ...string) []interactiveContextSource {

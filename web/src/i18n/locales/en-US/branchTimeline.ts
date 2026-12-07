@@ -3,7 +3,6 @@ const branchTimeline = {
   'branchTimeline.backToStory': 'Back to Story',
   'branchTimeline.nodeCount': '{{count}} story nodes',
   'branchTimeline.emptyBranchCount': '{{count}} empty branches',
-  'branchTimeline.createFromSelected': 'Create from Selected',
   'branchTimeline.noRoutes': 'No story routes yet.',
   'branchTimeline.dragHint': 'Drag or scroll to browse',
   'branchTimeline.createBranch': 'Create Branch',

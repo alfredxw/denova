@@ -266,7 +266,7 @@ func (agent *modelToolLoop) prepareRetryCall(
 		}
 		nextContext := *modelContext
 		nextContext.stablePrefixSeed = agentschema.CloneMessages(messages[:min(prefix, len(messages))])
-		next, err := agent.prepareRetryCall(agentmiddleware.ContextWithMaintenanceCommitted(entryCtx), call, &nextContext, messages, feedback, stable, attempt)
+		next, err := agent.prepareRetryCall(entryCtx, call, &nextContext, messages, feedback, stable, attempt)
 		if err != nil {
 			return nil, err
 		}

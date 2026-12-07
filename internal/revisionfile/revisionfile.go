@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 
@@ -133,23 +134,42 @@ func ReplaceIfRevision(ctx context.Context, path, expectedRevision string, conte
 }
 
 func readSnapshot(path string) (Snapshot, error) {
-	data, err := os.ReadFile(path)
+	file, err := os.Open(path)
 	if os.IsNotExist(err) {
 		return Snapshot{Revision: MissingRevision}, nil
 	}
 	if err != nil {
 		return Snapshot{}, err
 	}
-	info, err := os.Stat(path)
+	defer file.Close()
+	info, err := file.Stat()
 	if err != nil {
 		return Snapshot{}, err
 	}
 	if !info.Mode().IsRegular() {
 		return Snapshot{}, fmt.Errorf("revision file path is not a regular file: %s", path)
 	}
+	size := int(info.Size())
+	if size < 0 {
+		size = 0
+	}
+	content := make([]byte, 0, size+1)
+	for {
+		n, readErr := file.Read(content[len(content):cap(content)])
+		content = content[:len(content)+n]
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+			return Snapshot{}, readErr
+		}
+		if len(content) == cap(content) {
+			content = append(content, 0)[:len(content)]
+		}
+	}
 	return Snapshot{
-		Content:  data,
-		Revision: Revision(data),
+		Content:  content,
+		Revision: Revision(content),
 		Exists:   true,
 		Mode:     info.Mode(),
 	}, nil

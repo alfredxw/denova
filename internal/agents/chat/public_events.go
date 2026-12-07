@@ -15,7 +15,6 @@ import (
 	"denova/internal/agents/toolresult"
 
 	"github.com/alfredxw/denova/agent"
-	agentcontext "github.com/alfredxw/denova/agent/context"
 	agentcompaction "github.com/alfredxw/denova/agent/context/compaction"
 	agentevent "github.com/alfredxw/denova/agent/lifecycle/event"
 	agentinteraction "github.com/alfredxw/denova/agent/lifecycle/interaction"
@@ -496,33 +495,6 @@ func (projector *PublicEventProjector) projectLocked(event agentevent.Event, inh
 			data["answers"] = answers
 		}
 		projector.emitEvent(agentrun.Event{Type: "ask_resolved", Data: data})
-	case agentevent.CleanupStarted:
-		projector.emitEvent(agentrun.Event{Type: "context_cleanup", Data: meta.appendTo(cleanupMetricsData(map[string]any{
-			"id": payload.ID, "phase": maintenancePhase(payload.Automatic), "status": "started",
-			"action": "cleanup", "trigger_reason": payload.Reason, "transient": payload.Transient,
-		}, payload.Metrics))})
-	case agentevent.CleanupCompleted:
-		projector.emitEvent(agentrun.Event{Type: "context_cleanup", Data: meta.appendTo(cleanupMetricsData(map[string]any{
-			"id": payload.ID, "phase": maintenancePhase(payload.Automatic), "status": "completed",
-			"action": "cleanup", "trigger_reason": payload.Reason, "transient": payload.Transient,
-		}, payload.Metrics))})
-	case agentevent.CleanupFailed:
-		projector.emitEvent(agentrun.Event{Type: "context_cleanup", Data: meta.appendTo(cleanupMetricsData(map[string]any{
-			"id": payload.ID, "phase": maintenancePhase(payload.Automatic), "status": "failed",
-			"action": "cleanup", "trigger_reason": payload.Reason, "error": payload.Reason,
-		}, payload.Metrics))})
-	case agentevent.CleanupSkipped:
-		projector.emitEvent(agentrun.Event{Type: "context_cleanup", Data: meta.appendTo(cleanupMetricsData(map[string]any{
-			"id": payload.ID, "phase": maintenancePhase(payload.Automatic), "status": "skipped",
-			"action": "cleanup", "trigger_reason": payload.Reason, "skipped_reason": payload.Reason,
-		}, payload.Metrics))})
-	case agentevent.CleanupCommitted:
-		projector.emitEvent(agentrun.Event{Type: "context_cleanup", Data: meta.appendTo(cleanupMetricsData(map[string]any{
-			"id": payload.State.ID, "phase": maintenancePhase(payload.Automatic), "status": "committed",
-			"action": "cleanup", "epoch": int(payload.State.Revision), "renderer": payload.State.Renderer,
-			"source_start": payload.State.SourceStart, "source_end": payload.State.SourceEnd,
-			"replacement_count": len(payload.State.Replacements),
-		}, payload.State.Metrics))})
 	case agentevent.CompactionStarted:
 		action := "compact"
 		if payload.Remove {
@@ -641,55 +613,6 @@ func (projector *PublicEventProjector) nestedOutput(
 		outputs[key] = output
 	}
 	return output
-}
-
-func maintenancePhase(automatic bool) string {
-	if automatic {
-		return "model_step"
-	}
-	return "agent"
-}
-
-func cleanupMetricsData(data map[string]any, metrics agentcontext.CleanupMetrics) map[string]any {
-	data["estimated_tokens_before"] = metrics.EstimatedTokensBefore
-	data["local_projected_tokens"] = metrics.LocalProjectedTokens
-	data["observed_prompt_tokens"] = metrics.ObservedPromptTokens
-	data["effective_tokens"] = metrics.EffectiveTokens
-	data["estimated_tokens_after"] = metrics.EstimatedTokensAfter
-	data["projected_tokens_after"] = metrics.EstimatedTokensAfter
-	data["estimated_reclaimed_tokens"] = metrics.ReclaimedTokens
-	data["actual_reclaimed_tokens"] = metrics.ReclaimedTokens
-	data["context_window_tokens"] = metrics.ContextWindowTokens
-	data["pressure"] = metrics.BodyPressureBefore
-	data["full_pressure"] = metrics.PressureBefore
-	data["pressure_after"] = metrics.BodyPressureAfter
-	data["full_pressure_after"] = metrics.PressureAfter
-	data["body_pressure_before"] = metrics.BodyPressureBefore
-	data["body_pressure_after"] = metrics.BodyPressureAfter
-	data["stable_prefix_tokens"] = metrics.StablePrefixTokens
-	data["candidate_tokens"] = metrics.CandidateTokens
-	data["cache_viable_candidate_tokens"] = metrics.CacheViableCandidateTokens
-	data["cleanup_skipped_below_minimum_count"] = metrics.SkippedBelowMinimumCount
-	data["cleanup_skipped_warm_suffix_count"] = metrics.SkippedWarmSuffixCount
-	data["eager_receipt_candidate_count"] = metrics.EagerCandidateCount
-	data["eager_receipt_applied_count"] = metrics.EagerSelectedCount
-	data["eager_receipt_fallback_count"] = max(0, metrics.EagerCandidateCount-metrics.EagerSelectedCount)
-	data["superseded_candidate_count"] = metrics.SupersededCandidateCount
-	data["discardable_candidate_count"] = metrics.DiscardableCandidateCount
-	data["minimum_cleanup_tokens"] = metrics.MinimumCleanupTokens
-	data["protected_result_count"] = metrics.ProtectedResults
-	data["earliest_changed_index"] = metrics.EarliestChanged
-	data["warm_suffix_tokens"] = metrics.WarmSuffixTokens
-	data["placeholder_tokens"] = metrics.PlaceholderTokens
-	if _, frozen := data["replacement_count"]; !frozen || metrics.ReplacementCount > 0 {
-		data["replacement_count"] = metrics.ReplacementCount
-	}
-	data["eager_only"] = metrics.EagerOnly
-	data["pressure_scope"] = metrics.PressureScope
-	data["provider_cache_state"] = metrics.ProviderCacheState
-	data["cleanup_execution_mode"] = metrics.ExecutionMode
-	data["placeholder_renderer_version"] = metrics.RendererVersion
-	return data
 }
 
 func compactionMetricsData(data map[string]any, metrics agentcompaction.CompactionMetrics) map[string]any {

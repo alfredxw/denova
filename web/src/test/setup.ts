@@ -1,7 +1,12 @@
 import '@testing-library/jest-dom/vitest'
 import { afterEach, beforeAll, vi } from 'vitest'
 import { cleanup } from '@testing-library/react'
-import { setConfiguredLocale } from '@/i18n'
+import i18n, { setConfiguredLocale } from '@/i18n'
+import zhCN from '@/i18n/locales/zh-CN'
+import enUS from '@/i18n/locales/en-US'
+
+i18n.addResourceBundle('zh-CN', 'translation', zhCN, true, true)
+i18n.addResourceBundle('en-US', 'translation', enUS, true, true)
 
 // jsdom does not implement the legacy clipboard capability probe used by Monaco.
 Object.defineProperty(document, 'queryCommandSupported', {

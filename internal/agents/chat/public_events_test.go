@@ -11,7 +11,6 @@ import (
 	"denova/internal/agents/session"
 
 	"github.com/alfredxw/denova/agent"
-	agentcontext "github.com/alfredxw/denova/agent/context"
 	agentcompaction "github.com/alfredxw/denova/agent/context/compaction"
 	agentgoal "github.com/alfredxw/denova/agent/engine/goal"
 	agentevent "github.com/alfredxw/denova/agent/lifecycle/event"
@@ -309,67 +308,6 @@ func TestPublicEventProjectorPublishesAndBindsAgentCompaction(t *testing.T) {
 	projector.Project(agentevent.Event{RunID: "run", Payload: agentevent.CompactionRemoved{ID: state.ID, Revision: 4}})
 	if conversation.state != nil {
 		t.Fatalf("removed Compaction remained bound: %#v", conversation.state)
-	}
-}
-
-func TestPublicEventProjectorPreservesCompleteCleanupLifecycleTelemetry(t *testing.T) {
-	var events []agentrun.Event
-	projector := NewPublicEventProjector(nil, ChatRequest{}, agentrun.Options{
-		AgentKind: "ide", TaskID: "task", RootAgentName: "root",
-	}, func(event agentrun.Event) { events = append(events, event) })
-	metrics := agentcontext.CleanupMetrics{
-		EstimatedTokensBefore: 1_000, EstimatedTokensAfter: 600, ReclaimedTokens: 400,
-		LocalProjectedTokens: 900, ObservedPromptTokens: 1_000, EffectiveTokens: 1_000,
-		ContextWindowTokens: 1_200, PressureBefore: .83, PressureAfter: .5,
-		BodyPressureBefore: .8, BodyPressureAfter: .4, StablePrefixTokens: 100,
-		CandidateTokens: 500, ProtectedResults: 2, EarliestChanged: 3, WarmSuffixTokens: 90,
-		CacheViableCandidateTokens: 450, SkippedWarmSuffixCount: 1,
-		EagerCandidateCount: 2, EagerSelectedCount: 1, SupersededCandidateCount: 1,
-		DiscardableCandidateCount: 1, MinimumCleanupTokens: 100, PlaceholderTokens: 20,
-		ReplacementCount: 1, EagerOnly: true, PressureScope: "body_after_prefix",
-		ProviderCacheState: "warm", ExecutionMode: "agent_projection", RendererVersion: "tool_result.placeholder.v1",
-	}
-	projector.Project(agentevent.Event{RunID: "run", Payload: agentevent.CleanupStarted{
-		ID: "cleanup-1", Reason: "cleanup_recovery_target_met", Automatic: true, Metrics: metrics,
-	}})
-	projector.Project(agentevent.Event{RunID: "run", Payload: agentevent.CleanupCompleted{
-		ID: "cleanup-1", Reason: "cleanup_recovery_target_met", Automatic: true, Metrics: metrics,
-	}})
-	projector.Project(agentevent.Event{RunID: "run", Payload: agentevent.CleanupFailed{
-		ID: "cleanup-2", Reason: "projection failed", Automatic: true, Metrics: metrics,
-	}})
-	projector.Project(agentevent.Event{RunID: "run", Payload: agentevent.CleanupSkipped{
-		ID: "cleanup-3", Reason: "cleanup_not_cost_effective", Automatic: true, Metrics: metrics,
-	}})
-	projector.Project(agentevent.Event{RunID: "run", Payload: agentevent.CleanupCommitted{
-		Automatic: true,
-		State: agentcontext.CleanupState{ID: "cleanup-1", Revision: 2, SourceStart: 0, SourceEnd: 6,
-			Renderer: "tool_result.placeholder.v1", Replacements: []agentcontext.CleanupReplacement{{MessageIndex: 3}}, Metrics: metrics},
-	}})
-	if len(events) != 5 {
-		t.Fatalf("Cleanup lifecycle event count=%d: %#v", len(events), events)
-	}
-	wantStatuses := []string{"started", "completed", "failed", "skipped", "committed"}
-	for index, want := range wantStatuses {
-		if events[index].Type != "context_cleanup" || events[index].DataString("status") != want ||
-			events[index].DataString("phase") != "model_step" ||
-			eventDataInt(events[index].Data, "estimated_reclaimed_tokens") != 400 ||
-			eventDataInt(events[index].Data, "stable_prefix_tokens") != 100 {
-			t.Fatalf("Cleanup event %d=%#v, want status=%s", index, events[index], want)
-		}
-	}
-	if events[2].DataString("error") != "projection failed" ||
-		events[3].DataString("skipped_reason") != "cleanup_not_cost_effective" ||
-		eventDataInt(events[4].Data, "epoch") != 2 || eventDataInt(events[4].Data, "replacement_count") != 1 ||
-		events[4].DataString("renderer") != "tool_result.placeholder.v1" {
-		t.Fatalf("Cleanup lifecycle details=%#v", events)
-	}
-	if eventDataInt(events[0].Data, "observed_prompt_tokens") != 1_000 ||
-		eventDataInt(events[0].Data, "cache_viable_candidate_tokens") != 450 ||
-		eventDataInt(events[0].Data, "eager_receipt_fallback_count") != 1 ||
-		events[0].DataString("cleanup_execution_mode") != "agent_projection" ||
-		events[0].DataString("provider_cache_state") != "warm" {
-		t.Fatalf("Cleanup detailed telemetry=%#v", events[0].Data)
 	}
 }
 

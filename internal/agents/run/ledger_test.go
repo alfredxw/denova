@@ -3,7 +3,6 @@ package agentrun
 import (
 	"bufio"
 	"context"
-	agentcontext "denova/internal/agents/context"
 	"denova/internal/agents/tool"
 	"encoding/json"
 	"os"
@@ -18,32 +17,6 @@ import (
 	"denova/internal/book"
 	"denova/internal/book/lore"
 )
-
-func TestContextLedgerRecordsBoundedSources(t *testing.T) {
-	ledger := agentcontext.NewAuditLedger(agentcontext.AuditPolicy{Enabled: true, PreviewChars: 6})
-	ledger.AddPart("文件引用", "@chapters/ch01.md", "user_reference", "第一章正文很长很长", "按单文件限制读取", true, true, 12)
-
-	parts := ledger.Parts()
-	if len(parts) != 1 {
-		t.Fatalf("expected 1 context part, got %d", len(parts))
-	}
-	part := parts[0]
-	if part.Source != "文件引用" || part.Title != "@chapters/ch01.md" || part.Purpose != "user_reference" {
-		t.Fatalf("unexpected ledger part identity: %#v", part)
-	}
-	if part.Bytes == 0 || part.Chars == 0 || part.Hash == "" || part.Preview == "" {
-		t.Fatalf("ledger should record bounded size metadata: %#v", part)
-	}
-	if strings.Contains(part.Preview, "很长很长") {
-		t.Fatalf("preview should be bounded, got %q", part.Preview)
-	}
-	if !part.Included || !part.Truncated || part.Limit != 12 || part.LimitUnit != "bytes" {
-		t.Fatalf("ledger should preserve inclusion and truncation metadata: %#v", part)
-	}
-	if summary := ledger.Summary(); strings.Contains(summary, part.Hash) || strings.Contains(summary, part.Preview) {
-		t.Fatalf("normal context summary exposed rich in-memory audit fields: %s", summary)
-	}
-}
 
 func TestFilterToolResultKeepsContentBelowDefaultLimit(t *testing.T) {
 	content := strings.Repeat("章节正文", 4096)
@@ -152,9 +125,6 @@ func TestRunTraceReaderSummarizesLedger(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := ledger.RecordContext([]agentcontext.AuditPart{{Source: "用户输入", Title: "请求", Included: true}}); err != nil {
-		t.Fatal(err)
-	}
 	if err := ledger.Record("run_context", map[string]any{
 		"story_id":         "story-1",
 		"branch_id":        "main",
@@ -230,7 +200,7 @@ func TestRunTraceReaderSummarizesLedger(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(summaries) != 1 || summaries[0].Status != "success" || summaries[0].Events != 1 || summaries[0].ContextParts != 1 {
+	if len(summaries) != 1 || summaries[0].Status != "success" || summaries[0].Events != 1 || summaries[0].ContextParts != 0 {
 		t.Fatalf("unexpected trace summary: %#v", summaries)
 	}
 	if summaries[0].AgentKind != AgentKindInteractiveStory || summaries[0].TaskID != "task-1" || summaries[0].SessionID != "session-1" || summaries[0].StoryID != "story-1" || summaries[0].BranchID != "main" || summaries[0].TurnID != "turn-committed" || summaries[0].MaintenanceTask != "test_maintenance" || summaries[0].Mutations != 1 || summaries[0].VerificationStatus != "ok" {
@@ -246,7 +216,7 @@ func TestRunTraceReaderSummarizesLedger(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(trace.Records) != 11 || trace.Summary.ID != summaries[0].ID {
+	if len(trace.Records) != 10 || trace.Summary.ID != summaries[0].ID {
 		t.Fatalf("unexpected trace detail: %#v", trace)
 	}
 }
@@ -459,7 +429,7 @@ func TestReadRunTraceKeepsHeadAndTailWhenTruncated(t *testing.T) {
 
 func TestLoopPolicyZeroValueUsesDefaults(t *testing.T) {
 	policy := (LoopPolicy{}).Normalize()
-	if !policy.ContextLedger.Enabled || !policy.RunLedger.Enabled {
+	if !policy.RunLedger.Enabled {
 		t.Fatalf("zero loop policy should enable default ledgers: %#v", policy)
 	}
 	if policy.RunLedger.Directory != DefaultLoopPolicy().RunLedger.Directory {
@@ -480,9 +450,6 @@ func TestRunLedgerWritesBoundedJSONLTrace(t *testing.T) {
 	if ledger == nil {
 		t.Fatal("expected run ledger")
 	}
-	if err := ledger.RecordContext([]agentcontext.AuditPart{{Source: "用户输入", Title: "本轮原始请求", Bytes: 12, Chars: 6, Preview: "写一章", Included: true}}); err != nil {
-		t.Fatal(err)
-	}
 	if err := ledger.RecordEvent(Event{Type: "tool_result", Data: map[string]interface{}{
 		"id":      "call-1",
 		"name":    "read",
@@ -501,14 +468,14 @@ func TestRunLedgerWritesBoundedJSONLTrace(t *testing.T) {
 		t.Fatalf("ledger path should be under workspace .denova/runs: %s", ledger.Path())
 	}
 	records := readRunLedgerRecords(t, ledger.Path())
-	if len(records) != 4 {
-		t.Fatalf("expected 4 ledger records, got %d: %#v", len(records), records)
+	if len(records) != 3 {
+		t.Fatalf("expected 3 ledger records, got %d: %#v", len(records), records)
 	}
-	if records[0]["type"] != "run_created" || records[1]["type"] != "context_ledger" || records[2]["type"] != "event" || records[3]["type"] != "run_finished" {
+	if records[0]["type"] != "run_created" || records[1]["type"] != "event" || records[2]["type"] != "run_finished" {
 		t.Fatalf("unexpected record order: %#v", records)
 	}
 
-	eventData := records[2]["data"].(map[string]any)["event_data"].(map[string]any)
+	eventData := records[1]["data"].(map[string]any)["event_data"].(map[string]any)
 	if eventData["result_bytes"].(float64) == 0 {
 		t.Fatalf("tool result should retain content-free size metadata: %#v", eventData)
 	}
@@ -572,12 +539,6 @@ func TestRunLedgerPersistsOnlyContentFreeTelemetry(t *testing.T) {
 	workspace := t.TempDir()
 	ledger, err := NewLedger(workspace, LedgerPolicy{Enabled: true, Directory: ".denova/runs"})
 	if err != nil {
-		t.Fatal(err)
-	}
-	if err := ledger.RecordContext([]agentcontext.AuditPart{{
-		Source: "user_input", Title: secret, Purpose: "turn_request", Bytes: len(secret), Chars: len(secret),
-		Hash: "sha256:" + secret, Preview: secret, Note: "revision=" + secret, Included: true,
-	}}); err != nil {
 		t.Fatal(err)
 	}
 	for _, event := range []Event{

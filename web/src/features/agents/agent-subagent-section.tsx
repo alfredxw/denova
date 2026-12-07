@@ -7,11 +7,11 @@ import { Input } from '@/components/ui/input'
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
-import type { AgentModelOverride, AgentToolOverride, LayeredSettings, Settings, SettingsLayer, SubAgentConfig } from '@/features/settings/types'
+import type { AgentModelOverride, AgentToolOverride, Settings, SubAgentConfig } from '@/features/settings/types'
 import { THINKING_LEVELS } from '@/features/settings/thinking-levels'
 import { Field, SectionTitle, SwitchWithInheritance, ToggleSwitch } from './agent-form-controls'
 import { SUB_AGENT_PARENT_KEYS } from './agent-registry'
-import type { AgentToolDefinition, SubAgentParentKey, ToolKey, VisibleAgentKey } from './agent-registry'
+import type { AgentToolDefinition, SubAgentParentKey, ToolKey } from './agent-registry'
 
 export function AgentSubAgentSection({ agent, toolRows, generalSettings, effectiveGeneralSettings, subAgents, effectiveSubAgents, profiles, onGeneralChange, onChange }: {
   agent: SubAgentParentKey
@@ -389,36 +389,6 @@ function SubAgentEditor({ id, agent, subAgent, toolRows, profiles, onChange }: {
       </div>
     </div>
   )
-}
-
-export function isSubAgentParent(agent: VisibleAgentKey): agent is SubAgentParentKey {
-  return (SUB_AGENT_PARENT_KEYS as string[]).includes(agent)
-}
-
-const GENERAL_SUB_AGENT_KEYS = ['default', 'general', 'ide', 'interactive_story'] as const
-
-function defaultGeneralSubAgentSettings(): Settings['general_sub_agents'] {
-	return { default: false, general: true, ide: true }
-}
-
-export function previewGeneralSubAgentSettings(layered: LayeredSettings | null, activeLayer: SettingsLayer, draft: Settings): Settings['general_sub_agents'] {
-  let settings = defaultGeneralSubAgentSettings()
-  if (!layered) return mergeGeneralSubAgentSettings(settings, draft.general_sub_agents)
-  settings = mergeGeneralSubAgentSettings(settings, layered.default.general_sub_agents)
-  settings = mergeGeneralSubAgentSettings(settings, layered.global.general_sub_agents)
-  settings = mergeGeneralSubAgentSettings(settings, activeLayer === 'user' ? draft.general_sub_agents : layered.user.general_sub_agents)
-  settings = mergeGeneralSubAgentSettings(settings, activeLayer === 'workspace' ? draft.general_sub_agents : layered.workspace.general_sub_agents)
-  return settings
-}
-
-function mergeGeneralSubAgentSettings(parent: Settings['general_sub_agents'], child: Settings['general_sub_agents']): Settings['general_sub_agents'] {
-  const out: Settings['general_sub_agents'] = { ...(parent ?? {}) }
-  if (!child) return out
-  for (const key of GENERAL_SUB_AGENT_KEYS) {
-    const value = child[key]
-    if (value !== undefined && value !== null) out[key] = value
-  }
-  return out
 }
 
 function resolveGeneralSubAgentEnabled(settings: Settings['general_sub_agents'], agent: SubAgentParentKey) {

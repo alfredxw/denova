@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
-	"unicode/utf8"
 
 	"denova/config"
 	workspacefs "denova/internal/workspace/fs"
@@ -147,25 +146,6 @@ func LimitBytes(cfg *config.Config) int {
 
 func normalizeToolName(name string) string {
 	return strings.ToLower(strings.TrimSpace(name))
-}
-
-func truncateUTF8Bytes(content string, limit int) (string, bool) {
-	if limit <= 0 || len(content) <= limit {
-		return content, false
-	}
-	const suffix = "\n[tool result truncated]"
-	bodyLimit := limit - len(suffix)
-	if bodyLimit <= 0 {
-		bodyLimit = limit
-		for bodyLimit > 0 && !utf8.RuneStart(content[bodyLimit]) {
-			bodyLimit--
-		}
-		return content[:bodyLimit], true
-	}
-	for bodyLimit > 0 && !utf8.RuneStart(content[bodyLimit]) {
-		bodyLimit--
-	}
-	return strings.TrimRight(content[:bodyLimit], "\n") + suffix, true
 }
 
 func toolIdempotencyKey(toolName, args string) string {

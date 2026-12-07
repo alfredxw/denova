@@ -5,7 +5,7 @@ import { VirtuosoMockContext } from 'react-virtuoso'
 import { afterEach, expect, vi, type Mock } from 'vitest'
 import { StoryStage as ProjectStoryStage } from '../StoryStage'
 import { mergeInteractiveTurnPersistedSnapshot, useInteractiveStore } from '../../stores/interactive-store'
-import type { InteractiveTurnPersistedEvent, Snapshot, StorySummary, TurnEvent } from '../../types'
+import type { InteractiveTurnPersistedEvent, Snapshot, StorySummary } from '../../types'
 
 afterEach(() => vi.restoreAllMocks())
 
@@ -61,45 +61,6 @@ export function resetStoryStageTestHarness({
   updateInteractiveTurnNarrativeMock.mockReset()
   useSkillCommandsMock.mockReset()
   useSkillCommandsMock.mockReturnValue([])
-}
-
-export function ReplyEditHarness({ readSavedNarrative }: { readSavedNarrative: () => string | undefined }) {
-  const initialTurn: TurnEvent = {
-    id: 'turn-edit',
-    parent_id: null,
-    branch_id: 'main',
-    ts: '2026-06-28T00:00:00Z',
-    user: '去找朋友',
-    narrative: '朋友住在 3 楼 403 室。',
-  }
-  const [snapshot, setSnapshot] = useState<Snapshot>({
-    story_id: 'story-1',
-    branch_id: 'main',
-    turns: [initialTurn],
-    current_turn: initialTurn,
-    state: {},
-  })
-
-  return (
-    <VirtuosoMockContext.Provider value={{ viewportHeight: 1200, itemHeight: 120 }}>
-      <StoryStage
-        workspace="/tmp/book"
-        stories={[story()]}
-        story={story()}
-        tellers={[]}
-        storyId="story-1"
-        branchId="main"
-        snapshot={snapshot}
-        onDone={() => {
-          const narrative = readSavedNarrative() || initialTurn.narrative
-          const turn = { ...snapshot.turns[0], narrative }
-          const nextSnapshot = { ...snapshot, turns: [turn], current_turn: turn }
-          setSnapshot(nextSnapshot)
-          return Promise.resolve(nextSnapshot)
-        }}
-      />
-    </VirtuosoMockContext.Provider>
-  )
 }
 
 export function StoryStageHarness({
@@ -212,23 +173,6 @@ export function persistedTurnEvent(): InteractiveTurnPersistedEvent {
   }
 }
 
-export function interactiveStream(events: Array<{ event: string; data: string }>) {
-  return new ReadableStream({
-    start(controller) {
-			let persisted = false
-      for (const event of events) {
-				if (event.event === 'interactive_turn_persisted') persisted = true
-				if (event.event === 'done' && !persisted) {
-					controller.enqueue({ event: 'interactive_turn_persisted', data: JSON.stringify(persistedTurnEvent()) })
-					persisted = true
-				}
-        controller.enqueue(event)
-      }
-      controller.close()
-    },
-  })
-}
-
 export function controllableInteractiveStream() {
   let controller: ReadableStreamDefaultController<{ id?: string; event: string; data: string }> | null = null
   let closed = false
@@ -251,14 +195,6 @@ export function controllableInteractiveStream() {
       closed = true
       controller?.close()
     },
-  }
-}
-
-export function runAnimationFrames(frames: Map<number, FrameRequestCallback>) {
-  const callbacks = [...frames.entries()]
-  frames.clear()
-  for (const [, callback] of callbacks) {
-    callback(performance.now())
   }
 }
 
@@ -310,56 +246,5 @@ export function storyDirector(ruleVisibilityMode: string) {
 		},
 		trpg_system: { rule_templates: [] },
 		custom: false,
-  }
-}
-
-export function snapshotWithRuleResolution(): Snapshot {
-  return {
-    story_id: 'story-1',
-    branch_id: 'main',
-    state: {},
-    turns: [{
-      id: 'turn-1',
-      parent_id: null,
-      branch_id: 'main',
-      ts: '2026-06-28T00:00:00Z',
-      user: '强行闯入藏书阁',
-      narrative: '守阁长老拦在门前。',
-      rule_resolution: {
-        id: 'rr_1',
-        request: {
-          action: '强行闯入藏书阁',
-          intent: '冒险',
-          challenge: '潜入检定',
-          cost: '失败会损失体力并暴露行踪',
-          state: '守阁长老正在靠近',
-          adjudication: {
-            stakes: '失败会暴露行踪。',
-          },
-          difficulty: 'hard',
-          outcomes: {
-            critical_success: { result: '无声潜入。' },
-            success: { result: '成功潜入。' },
-            failure: { result: '强闯失败导致主线中断', state_changes: [{ actor_id: 'protagonist', field_id: '当前生命', change: -10, reason: '被禁制反震' }] },
-            critical_failure: { result: '被当场抓住。' },
-          },
-        },
-        result: {
-          id: 'check_1',
-          label: '潜入检定',
-          dice: '1d20',
-          roll_mode: 'normal',
-          rolls: [4],
-          kept_roll: 4,
-          base_target: 15,
-          bonus_total: 2,
-          target: 18,
-          total: 6,
-          outcome: 'failure',
-          result: '强闯失败导致主线中断',
-          state_changes: [{ actor_id: 'protagonist', field_id: '当前生命', change: -10, reason: '被禁制反震' }],
-        },
-      },
-    }],
   }
 }

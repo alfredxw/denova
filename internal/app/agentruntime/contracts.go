@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"strings"
 
 	agentexecution "denova/internal/agents/execution"
 	agentrun "denova/internal/agents/run"
@@ -74,25 +73,6 @@ func FinishedRecoveryActionStillCurrent(
 		}
 	}
 	return false, nil
-}
-
-func StatusOwnsCommand(status agentrun.RuntimeStatus, commandID string) bool {
-	commandID = strings.TrimSpace(commandID)
-	if commandID == "" {
-		return false
-	}
-	if string(status.ActiveCommandID) == commandID {
-		return true
-	}
-	if status.LastOperation != nil && string(status.LastOperation.CommandID) == commandID {
-		return true
-	}
-	for index := len(status.RecentOperations) - 1; index >= 0; index-- {
-		if string(status.RecentOperations[index].CommandID) == commandID {
-			return true
-		}
-	}
-	return false
 }
 
 func AbortAndWait(ctx context.Context, task *apptask.Task) error {

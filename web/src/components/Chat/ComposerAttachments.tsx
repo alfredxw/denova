@@ -11,14 +11,9 @@ import {
 } from 'react'
 import { toast } from '@/lib/toast'
 import { useTranslation } from 'react-i18next'
-import {
-  Attachment,
-  AttachmentInfo,
-  AttachmentPreview,
-  AttachmentRemove,
-  Attachments,
-  type AttachmentData,
-} from '@/components/ai-elements/attachments'
+import { FileTextIcon, ImageIcon, Music2Icon, PaperclipIcon, VideoIcon, XIcon } from 'lucide-react'
+import { Button } from '@/components/ui/button'
+import { cn } from '@/lib/utils'
 import { ImagePreviewDialog } from '@/components/common/ImagePreviewDialog'
 import {
   chatAttachmentImageURL,
@@ -185,6 +180,83 @@ export function useComposerAttachments(enabled = true, draftKey?: string) {
   }
 }
 
+function InlineAttachmentChip({
+  filename,
+  mediaType,
+  previewURL,
+  canOpenPreview,
+  previewLabel,
+  removeLabel,
+  onRemove,
+  className,
+}: {
+  filename?: string
+  mediaType: string
+  previewURL: string
+  canOpenPreview: boolean
+  previewLabel: string
+  removeLabel?: string
+  onRemove?: () => void
+  className: string
+}) {
+  const isImage = mediaType.startsWith('image/')
+  const isVideo = mediaType.startsWith('video/')
+  const FallbackIcon = isImage
+    ? ImageIcon
+    : isVideo
+      ? VideoIcon
+      : mediaType.startsWith('audio/')
+        ? Music2Icon
+        : mediaType.startsWith('application/') || mediaType.startsWith('text/')
+          ? FileTextIcon
+          : PaperclipIcon
+  const label = filename || (isImage ? 'Image' : 'Attachment')
+  const body = (
+    <>
+      <div className="flex size-5 shrink-0 items-center justify-center overflow-hidden rounded bg-background">
+        {isImage && previewURL ? (
+          <img alt={filename || 'Image'} className="size-full rounded object-cover" height={20} src={previewURL} width={20} />
+        ) : isVideo && previewURL ? (
+          <video className="size-full object-cover" muted src={previewURL} />
+        ) : (
+          <FallbackIcon className="size-3 text-muted-foreground" />
+        )}
+      </div>
+      <div className="min-w-0 flex-1">
+        <span className="block truncate">{label}</span>
+      </div>
+    </>
+  )
+  return (
+    <div className={cn('group relative flex h-8 cursor-pointer select-none items-center gap-1.5 rounded-md border border-border px-1.5 font-medium text-sm transition-all hover:bg-accent hover:text-accent-foreground dark:hover:bg-accent/50', className)}>
+      {canOpenPreview ? (
+        <ImagePreviewDialog src={previewURL} title={label} alt={label}>
+          <button type="button" className="flex min-w-0 flex-1 items-center gap-1.5 text-left" aria-label={previewLabel}>
+            {body}
+          </button>
+        </ImagePreviewDialog>
+      ) : (
+        <div className="flex min-w-0 flex-1 items-center gap-1.5">{body}</div>
+      )}
+      {onRemove ? (
+        <Button
+          aria-label={removeLabel || 'Remove'}
+          className="size-5 rounded p-0 opacity-0 transition-opacity group-hover:opacity-100 [&>svg]:size-2.5"
+          onClick={(event) => {
+            event.stopPropagation()
+            onRemove()
+          }}
+          type="button"
+          variant="ghost"
+        >
+          <XIcon />
+          <span className="sr-only">{removeLabel || 'Remove'}</span>
+        </Button>
+      ) : null}
+    </div>
+  )
+}
+
 export function ComposerAttachmentTray({ items, onRemove }: {
   items: ComposerAttachment[]
   onRemove: (id: string) => void
@@ -192,31 +264,21 @@ export function ComposerAttachmentTray({ items, onRemove }: {
   const { t } = useTranslation()
   if (!items.length) return null
   return (
-    <Attachments variant="inline" className="mb-2 max-w-full">
+    <div className="mb-2 flex max-w-full flex-wrap items-start gap-2">
       {items.map((item) => (
-        <Attachment
+        <InlineAttachmentChip
           key={item.id}
-          data={{ type: 'file', id: item.id, url: item.previewURL, filename: item.file.name, mediaType: item.file.type || 'application/octet-stream' } satisfies AttachmentData}
+          filename={item.file.name}
+          mediaType={item.file.type || 'application/octet-stream'}
+          previewURL={item.previewURL}
+          canOpenPreview={isPreviewableImage(item.file.type)}
+          previewLabel={t('chat.attachment.preview', { name: item.file.name })}
+          removeLabel={t('chat.attachment.remove', { name: item.file.name })}
           onRemove={() => onRemove(item.id)}
           className="max-w-[min(18rem,100%)] border-[var(--nova-border)] bg-[var(--nova-surface-2)] text-xs text-[var(--nova-text)]"
-        >
-          {isPreviewableImage(item.file.type) ? (
-            <ImagePreviewDialog src={item.previewURL} title={item.file.name} alt={item.file.name}>
-              <button type="button" className="flex min-w-0 flex-1 items-center gap-1.5 text-left" aria-label={t('chat.attachment.preview', { name: item.file.name })}>
-                <AttachmentPreview />
-                <AttachmentInfo />
-              </button>
-            </ImagePreviewDialog>
-          ) : (
-            <div className="flex min-w-0 flex-1 items-center gap-1.5">
-              <AttachmentPreview />
-              <AttachmentInfo />
-            </div>
-          )}
-          <AttachmentRemove label={t('chat.attachment.remove', { name: item.file.name })} />
-        </Attachment>
+        />
       ))}
-    </Attachments>
+    </div>
   )
 }
 
@@ -225,37 +287,24 @@ export function SentMessageAttachments({ attachments }: { attachments?: ChatAtta
   const { projectId, scope } = useContext(AttachmentPreviewScopeContext)
   if (!attachments?.length) return null
   return (
-    <Attachments variant="inline" data-testid="sent-message-attachments" className="mb-1.5 max-w-full gap-1.5 border-b border-current/10 pb-1.5">
+    <div data-testid="sent-message-attachments" className="mb-1.5 flex max-w-full flex-wrap items-start gap-1.5 border-b border-current/10 pb-1.5">
       {attachments.map((attachment, index) => {
         const previewURL = projectId && scope && attachment.id && isPreviewableImage(attachment.media_type)
           ? chatAttachmentImageURL(projectId, scope, attachment.id)
           : ''
-        const data = {
-          type: 'file',
-          id: attachment.id || `${attachment.name}:${index}`,
-          url: previewURL,
-          filename: attachment.name,
-          mediaType: attachment.media_type || 'application/octet-stream',
-        } satisfies AttachmentData
         return (
-          <Attachment key={`${attachment.id || attachment.name}:${index}`} data={data} className="h-8 max-w-[min(18rem,100%)] border-current/15 bg-black/5 text-[11px] text-current dark:bg-white/5">
-            {previewURL ? (
-              <ImagePreviewDialog src={previewURL} title={attachment.name} alt={attachment.name}>
-                <button type="button" className="flex min-w-0 flex-1 items-center gap-1.5 text-left" aria-label={t('chat.attachment.preview', { name: attachment.name })}>
-                  <AttachmentPreview />
-                  <AttachmentInfo />
-                </button>
-              </ImagePreviewDialog>
-            ) : (
-              <div className="flex min-w-0 flex-1 items-center gap-1.5">
-                <AttachmentPreview />
-                <AttachmentInfo />
-              </div>
-            )}
-          </Attachment>
+          <InlineAttachmentChip
+            key={`${attachment.id || attachment.name}:${index}`}
+            filename={attachment.name}
+            mediaType={attachment.media_type || 'application/octet-stream'}
+            previewURL={previewURL}
+            canOpenPreview={Boolean(previewURL)}
+            previewLabel={t('chat.attachment.preview', { name: attachment.name })}
+            className="h-8 max-w-[min(18rem,100%)] border-current/15 bg-black/5 text-[11px] text-current dark:bg-white/5"
+          />
         )
       })}
-    </Attachments>
+    </div>
   )
 }
 

@@ -157,22 +157,6 @@ func TestInteractiveConversationBuildsHistoryAndPersistsAssistantToStory(t *test
 			t.Fatalf("context sources should include %q: %s", want, sources)
 		}
 	}
-	ledgerParts := conversation.ContextLedgerParts()
-	var sawResidentLore, sawActiveLore, sawCurrentAction bool
-	for _, part := range ledgerParts {
-		if part.Source == "ResidentLore" && part.Bytes > 0 && part.Limit > lore.ResidentLoreSafetyMaxBytes && part.LimitUnit == "bytes" && strings.Contains(part.Note, "complete=true") && strings.Contains(part.Note, "revision=") && strings.Contains(part.Note, "exact_final_message=true") {
-			sawResidentLore = true
-		}
-		if part.Source == "LoreContext" && part.Title == "Current Branch Active Lore Working Set" && part.Bytes > 0 {
-			sawActiveLore = true
-		}
-		if part.Source == "CurrentTurn" && part.Title == "Current User Action" && part.Bytes > 0 {
-			sawCurrentAction = true
-		}
-	}
-	if !sawResidentLore || !sawActiveLore || !sawCurrentAction {
-		t.Fatalf("durable context fragments should distinguish resident lore, active lore, and current action metadata: %#v", ledgerParts)
-	}
 
 	submitTestTurnResult(t, conversation, "点燃火把", "照亮酒馆墙面")
 	if err := commitInteractiveAssistantForTest(t, conversation, "火光照亮了墙上的新线索。", "先判断现场风险。"); err != nil {
@@ -483,10 +467,7 @@ func TestInteractiveConversationPersistsDisplayEventTimeline(t *testing.T) {
 	if err := conversation.AppendDisplayEvent(session.DisplayEvent{Role: "thinking", Content: "先分析档案室线索。"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := conversation.AppendDisplayEvent(session.DisplayEvent{ID: "call-1", Role: "tool_call", Name: "list_lore_items", Content: "list_lore_items", Status: "running"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := conversation.AppendDisplayToolArgs("call-1", "list_lore_items", `{"keywords":["档案室"]}`); err != nil {
+	if err := conversation.AppendDisplayEvent(session.DisplayEvent{ID: "call-1", Role: "tool_call", Name: "list_lore_items", Content: "list_lore_items", Args: `{"keywords":["档案室"]}`, Status: "running"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := conversation.UpdateDisplayToolResult("call-1", "list_lore_items", "success", "找到档案室设定", nil); err != nil {

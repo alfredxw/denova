@@ -116,7 +116,6 @@ type SkillSummary struct {
 	Editable     bool         `json:"editable"`
 	Active       bool         `json:"active"`
 	Enabled      bool         `json:"enabled"`
-	Remote       *RemoteState `json:"remote,omitempty"`
 	UpdatedAt    string       `json:"updated_at,omitempty"`
 }
 

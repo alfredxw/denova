@@ -39,13 +39,4 @@ func TestProjectSystemPromptsAreStableAcrossDataDirectoryRoots(t *testing.T) {
 	gameA, gameAErr := ComposeInteractiveStoryInstruction(cfgA, stateA, InteractiveStorySystemInstructionInput{})
 	gameB, gameBErr := ComposeInteractiveStoryInstruction(cfgB, stateB, InteractiveStorySystemInstructionInput{})
 	assertPortable("Game", gameA, gameB, gameAErr, gameBErr)
-
-}
-
-func TestStandaloneInteractiveInstructionOmitsRuntimeRoot(t *testing.T) {
-	root := t.TempDir()
-	instruction := BuildInteractiveStorySystemInstruction(InteractiveStorySystemInstructionInput{Workspace: root})
-	if strings.Contains(instruction, root) {
-		t.Fatalf("interactive instruction exposed runtime root %q", root)
-	}
 }

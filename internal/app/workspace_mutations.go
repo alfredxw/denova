@@ -2,7 +2,6 @@ package app
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -57,58 +56,6 @@ func (s *workspaceService) withExclusiveWorkspaceMutation(
 func (a *App) CreateWorkspaceItem(ctx context.Context, path, itemType, content string) error {
 	return a.workspaceService().withExclusiveWorkspaceMutation(ctx, func(runtime workspaceMutationRuntime) error {
 		if err := runtime.bookService.Create(path, itemType, content); err != nil {
-			return err
-		}
-		scheduleAutoVersion(runtime.versionService, runtime.versionSettings)
-		return nil
-	})
-}
-
-// DeleteWorkspaceItem creates the existing restore point and removes one file
-// or directory as a single workspace-scoped operation.
-func (a *App) DeleteWorkspaceItem(ctx context.Context, path string) error {
-	return a.workspaceService().withExclusiveWorkspaceMutation(ctx, func(runtime workspaceMutationRuntime) error {
-		if _, err := runtime.versionService.Create("删除前自动备份", book.VersionSourceManual, runtime.versionSettings); err != nil && !errors.Is(err, book.ErrVersionClean) {
-			return err
-		}
-		if err := runtime.bookService.Delete(path); err != nil {
-			return err
-		}
-		scheduleAutoVersion(runtime.versionService, runtime.versionSettings)
-		return nil
-	})
-}
-
-// RenameWorkspaceItem renames one file or directory under the shared write lease.
-func (a *App) RenameWorkspaceItem(ctx context.Context, path, newName string) (string, error) {
-	var newPath string
-	err := a.workspaceService().withExclusiveWorkspaceMutation(ctx, func(runtime workspaceMutationRuntime) error {
-		var err error
-		newPath, err = runtime.bookService.Rename(path, newName)
-		if err != nil {
-			return err
-		}
-		scheduleAutoVersion(runtime.versionService, runtime.versionSettings)
-		return nil
-	})
-	return newPath, err
-}
-
-// CopyWorkspaceItem copies one file or directory under the shared write lease.
-func (a *App) CopyWorkspaceItem(ctx context.Context, from, to string) error {
-	return a.workspaceService().withExclusiveWorkspaceMutation(ctx, func(runtime workspaceMutationRuntime) error {
-		if err := runtime.bookService.Copy(from, to); err != nil {
-			return err
-		}
-		scheduleAutoVersion(runtime.versionService, runtime.versionSettings)
-		return nil
-	})
-}
-
-// MoveWorkspaceItem moves one file or directory under the shared write lease.
-func (a *App) MoveWorkspaceItem(ctx context.Context, from, to string) error {
-	return a.workspaceService().withExclusiveWorkspaceMutation(ctx, func(runtime workspaceMutationRuntime) error {
-		if err := runtime.bookService.Move(from, to); err != nil {
 			return err
 		}
 		scheduleAutoVersion(runtime.versionService, runtime.versionSettings)

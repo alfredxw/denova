@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/alfredxw/denova/agent/model/providers"
+	"github.com/alfredxw/denova/agent/model/providers/protocols/internal/openaiclient"
 	agentschema "github.com/alfredxw/denova/agent/schema"
 	sdk "github.com/openai/openai-go/v3"
 )
@@ -200,7 +201,7 @@ func responseExtra(rawResponse *http.Response, provider, responseID, model strin
 		ExtraKeyProvider: provider,
 		ExtraKeyProtocol: "openai-chat-completions",
 	}
-	if requestID := responseRequestID(rawResponse); requestID != "" {
+	if requestID := openaiclient.ResponseRequestID(rawResponse); requestID != "" {
 		result[ExtraKeyRequestID] = requestID
 	}
 	if responseID != "" {
@@ -219,16 +220,4 @@ func responseExtra(rawResponse *http.Response, provider, responseID, model strin
 		result[ExtraKeySystemFingerprint] = fingerprint
 	}
 	return result
-}
-
-func responseRequestID(response *http.Response) string {
-	if response == nil {
-		return ""
-	}
-	for _, name := range []string{"x-request-id", "openai-request-id", "request-id", "x-ms-request-id"} {
-		if value := strings.TrimSpace(response.Header.Get(name)); value != "" {
-			return value
-		}
-	}
-	return ""
 }

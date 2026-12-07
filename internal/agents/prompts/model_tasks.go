@@ -3,7 +3,6 @@ package prompts
 import (
 	"strings"
 
-	"denova/config"
 	agentcontext "denova/internal/agents/context"
 )
 
@@ -22,25 +21,4 @@ func ContextCompactionSystemInstruction() string {
 	base := staticPromptAsset(contextCompactionWorkflowAsset)
 	return base + "\n\nUse the following single stable Markdown checkpoint schema for every source kind. Sections that do not apply may be empty, but do not rename them or create an alternative format:\n" +
 		agentcontext.CompactionCheckpointSchema()
-}
-
-// ComposeContextCompactionInstruction admits the internal checkpoint protocol
-// against the source Agent's context budgets. It deliberately excludes
-// user-configurable Agent prompts because compaction is a side fork of the
-// source request, not an independently configurable Agent identity.
-func ComposeContextCompactionInstruction(cfg *config.Config, sourceAgentKind string) (SystemPromptComposition, error) {
-	workspace := ""
-	if cfg != nil {
-		workspace = cfg.Workspace
-	}
-	return composeSystemPrompt(cfg, sourceAgentKind, "context_compaction", workspace, []SystemPromptFragment{{
-		ID:       "context_checkpoint_protocol",
-		Source:   "internal runtime",
-		Title:    "Context checkpoint maintenance protocol",
-		Purpose:  "compile a bounded incremental checkpoint for the source Agent request",
-		Content:  ContextCompactionSystemInstruction(),
-		Prefix:   "# Internal Context Checkpoint Protocol\n\n",
-		Required: true,
-		Overflow: SystemPromptOverflowReject,
-	}})
 }

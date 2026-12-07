@@ -4,15 +4,26 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"os"
 	"slices"
+	"sort"
+	"sync"
 
 	"denova/internal/localfs"
 )
+
+const rangeReaderBufferSize = 256 * 1024
+
+var rangeReaderPool = sync.Pool{
+	New: func() any { return bufio.NewReaderSize(nil, rangeReaderBufferSize) },
+}
 
 // ReadRange reads a stable physical range without touching the domain
 // projection. Domain adapters use their own logical locators to choose cursors.
@@ -156,17 +167,11 @@ func (journal *Journal) lockForRead(ctx context.Context) (func(), error) {
 // returns up to limit selected transactions, stopping after through.
 func (journal *Journal) readFromAnchorLocked(ctx context.Context, target Cursor, selected func(Cursor) bool, through Cursor, limit int, visit func(Record) error) ([]Record, int64, error) {
 	anchor := Location{}
-	for _, candidate := range journal.sparse {
-		if candidate.Cursor > target {
-			break
-		}
-		anchor = candidate
+	if index := sort.Search(len(journal.sparse), func(i int) bool { return journal.sparse[i].Cursor > target }) - 1; index >= 0 {
+		anchor = journal.sparse[index]
 	}
-	for _, candidate := range journal.recent {
-		if candidate.Cursor > target {
-			break
-		}
-		if candidate.Cursor > anchor.Cursor {
+	if index := sort.Search(len(journal.recent), func(i int) bool { return journal.recent[i].Cursor > target }) - 1; index >= 0 {
+		if candidate := journal.recent[index]; candidate.Cursor > anchor.Cursor {
 			anchor = candidate
 		}
 	}
@@ -189,55 +194,82 @@ func (journal *Journal) readSelectedLocked(
 	if _, err := file.Seek(start.Offset, io.SeekStart); err != nil {
 		return nil, 0, err
 	}
-	reader := bufio.NewReaderSize(file, 64*1024)
+	reader := rangeReaderPool.Get().(*bufio.Reader)
+	reader.Reset(file)
+	defer func() {
+		reader.Reset(nil)
+		rangeReaderPool.Put(reader)
+	}()
 	readOffset := start.Offset
 	firstCursor := max(Cursor(1), start.Cursor)
 	previousCursor := firstCursor - 1
 	previousSHA := ""
 	transactions := 0
 	var bytesRead int64
+	var lineBuf []byte
+	var hasher hash.Hash
 	result := make([]Record, 0)
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, bytesRead, err
 		}
 		lineStart := readOffset
-		line, readErr := reader.ReadBytes('\n')
-		if len(line) == 0 && errors.Is(readErr, io.EOF) {
+		cursor := previousCursor + 1
+		// Committed transactions that are not selected are skipped without
+		// copying their bytes onto the heap. A skipped transaction right before
+		// a selected one is streamed into SHA-256 so chain verification stays intact.
+		if !selected(cursor) {
+			needHash := cursor < through && selected(cursor+1)
+			if needHash && hasher == nil {
+				hasher = sha256.New()
+			}
+			rawLen, blank, digest, eof, skipErr := skipOrHashLine(reader, hasher, needHash)
+			if skipErr != nil {
+				return nil, bytesRead, skipErr
+			}
+			if rawLen == 0 && eof {
+				break
+			}
+			readOffset += rawLen
+			bytesRead += rawLen
+			if blank {
+				if previousCursor > 0 {
+					continue
+				}
+				return nil, bytesRead, fmt.Errorf("conversation journal contains an empty range record")
+			}
+			if needHash {
+				previousSHA = digest
+			}
+			previousCursor = cursor
+			if cursor >= through || eof {
+				break
+			}
+			continue
+		}
+		var hasNewline, eof bool
+		var readErr error
+		lineBuf, hasNewline, eof, readErr = readLineInto(reader, lineBuf[:0])
+		if readErr != nil {
+			return nil, bytesRead, readErr
+		}
+		if len(lineBuf) == 0 && eof {
 			break
 		}
-		readOffset += int64(len(line))
-		bytesRead += int64(len(line))
-		trimmed := trimRecord(line)
+		readOffset += int64(len(lineBuf))
+		bytesRead += int64(len(lineBuf))
+		trimmed := trimRecord(lineBuf)
 		if len(bytes.TrimSpace(trimmed)) == 0 {
 			if previousCursor > 0 {
 				continue
 			}
 			return nil, bytesRead, fmt.Errorf("conversation journal contains an empty range record")
 		}
-		cursor := previousCursor + 1
-		// Committed transactions that are not selected are only counted.
-		// Decoding them made every read of a long session parse up to
-		// SparseEvery whole transactions. A skipped transaction right before a
-		// selected one is hashed, so the selected one still verifies its chain.
-		if !selected(cursor) {
-			if cursor < through && selected(cursor+1) {
-				previousSHA = recordSHA256(trimmed)
-			}
-			previousCursor = cursor
-			if cursor >= through || errors.Is(readErr, io.EOF) {
-				break
-			}
-			continue
-		}
-		if !json.Valid(trimmed) {
-			if errors.Is(readErr, io.EOF) && (len(line) == 0 || line[len(line)-1] != '\n') {
-				break
-			}
-			return nil, bytesRead, fmt.Errorf("conversation journal range contains invalid JSON")
-		}
 		body, common, err := decodeTransaction(trimmed)
 		if err != nil {
+			if eof && !hasNewline && !json.Valid(trimmed) {
+				break
+			}
 			return nil, bytesRead, err
 		}
 		payloads := []json.RawMessage{trimmed}
@@ -269,10 +301,87 @@ func (journal *Journal) readSelectedLocked(
 		}
 		transactions++
 		previousCursor = cursor
-		previousSHA = recordSHA256(trimmed)
-		if transactions >= limit || cursor >= through || errors.Is(readErr, io.EOF) {
+		if cursor < through && selected(cursor+1) {
+			previousSHA = recordSHA256(trimmed)
+		} else {
+			previousSHA = ""
+		}
+		if transactions >= limit || cursor >= through || eof {
 			break
 		}
 	}
 	return result, bytesRead, nil
+}
+
+var carriageReturnByte = []byte{'\r'}
+
+func skipOrHashLine(reader *bufio.Reader, hasher hash.Hash, needHash bool) (rawLen int64, blank bool, digest string, eof bool, err error) {
+	blank = true
+	pendingCR := false
+	if needHash {
+		hasher.Reset()
+	}
+	for {
+		chunk, readErr := reader.ReadSlice('\n')
+		rawLen += int64(len(chunk))
+		if blank && len(bytes.TrimSpace(chunk)) > 0 {
+			blank = false
+		}
+		if needHash && len(chunk) > 0 {
+			data := chunk
+			endedWithNewline := readErr == nil && data[len(data)-1] == '\n'
+			if endedWithNewline {
+				data = data[:len(data)-1]
+			}
+			if pendingCR {
+				// Emit deferred CR unless this chunk ended immediately with '\n'
+				// or was empty at EOF (trimRecord strips one trailing CR).
+				if len(data) > 0 {
+					_, _ = hasher.Write(carriageReturnByte)
+				}
+				pendingCR = false
+			}
+			if len(data) > 0 && data[len(data)-1] == '\r' {
+				_, _ = hasher.Write(data[:len(data)-1])
+				if readErr == bufio.ErrBufferFull {
+					pendingCR = true
+				}
+			} else if len(data) > 0 {
+				_, _ = hasher.Write(data)
+			}
+		}
+		if readErr == bufio.ErrBufferFull {
+			continue
+		}
+		if errors.Is(readErr, io.EOF) {
+			eof = true
+			break
+		}
+		if readErr != nil {
+			return rawLen, blank, "", false, readErr
+		}
+		break
+	}
+	if needHash && !blank && rawLen > 0 {
+		var sum [sha256.Size]byte
+		digest = hex.EncodeToString(hasher.Sum(sum[:0]))
+	}
+	return rawLen, blank, digest, eof, nil
+}
+
+func readLineInto(reader *bufio.Reader, dst []byte) (line []byte, hasNewline bool, eof bool, err error) {
+	for {
+		chunk, readErr := reader.ReadSlice('\n')
+		dst = append(dst, chunk...)
+		if readErr == bufio.ErrBufferFull {
+			continue
+		}
+		if errors.Is(readErr, io.EOF) {
+			return dst, len(dst) > 0 && dst[len(dst)-1] == '\n', true, nil
+		}
+		if readErr != nil {
+			return dst, false, false, readErr
+		}
+		return dst, true, false, nil
+	}
 }

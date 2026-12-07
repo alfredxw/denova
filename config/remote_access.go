@@ -6,6 +6,8 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"golang.org/x/crypto/bcrypt"
 )
@@ -50,12 +52,34 @@ func LANHTTPURL(port int) string {
 	return HTTPURL(LANAddress(), port)
 }
 
+const lanAddressCacheTTL = 5 * time.Second
+
+var lanAddressCache struct {
+	mu        sync.Mutex
+	address   string
+	expiresAt time.Time
+}
+
 func LANAddress() string {
-	addrs, err := lanInterfaceAddresses()
-	if err != nil {
-		return LANHTTPHost
+	now := time.Now()
+	lanAddressCache.mu.Lock()
+	if lanAddressCache.address != "" && now.Before(lanAddressCache.expiresAt) {
+		cached := lanAddressCache.address
+		lanAddressCache.mu.Unlock()
+		return cached
 	}
-	return selectLANAddress(addrs)
+	lanAddressCache.mu.Unlock()
+
+	address := LANHTTPHost
+	if addrs, err := lanInterfaceAddresses(); err == nil {
+		address = selectLANAddress(addrs)
+	}
+
+	lanAddressCache.mu.Lock()
+	lanAddressCache.address = address
+	lanAddressCache.expiresAt = now.Add(lanAddressCacheTTL)
+	lanAddressCache.mu.Unlock()
+	return address
 }
 
 // Prefer private IPv4 addresses for device-to-device access. Benchmark networks

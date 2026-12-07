@@ -50,7 +50,6 @@ func readDocumentLocked(ctx context.Context, dirs []Directory, dir Directory, na
 	if err != nil {
 		return Document{}, err
 	}
-	decorateRecord(ctx, &rec)
 	active := activeRecordKeys(loadRecords(ctx, dirs))
 	rec.summary.Active = active[recordKey(rec)]
 	files, err := listSkillFilesFromRoot(ctx, skillRoot, dir.Writable)
@@ -62,13 +61,6 @@ func readDocumentLocked(ctx context.Context, dirs []Directory, dir Directory, na
 		return Document{}, err
 	}
 	return Document{SkillSummary: rec.summary, Content: string(data), Revision: revision, Files: files}, nil
-}
-
-func CreateDocument(ctx context.Context, dirs []Directory, scope Scope, name, description string, agents ...string) (Document, error) {
-	return CreateDocumentWithMetadata(ctx, dirs, scope, name, CreateMetadata{
-		Description: description,
-		Agents:      agents,
-	})
 }
 
 // CreateDocumentWithMetadata scaffolds one Skill with explicit catalog and
@@ -214,35 +206,6 @@ func saveDocumentAsLocked(ctx context.Context, dirs []Directory, sourceDir Direc
 		}
 	}
 	return readDocumentLocked(ctx, dirs, targetDir, targetName)
-}
-
-func ListSkillFiles(ctx context.Context, dirs []Directory, scope Scope, name string) ([]SkillFile, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if err := ValidateName(name); err != nil {
-		return nil, err
-	}
-	dirs = dedupeDirectories(dirs)
-	dir, err := directoryForScope(dirs, scope)
-	if err != nil {
-		return nil, err
-	}
-	if dir.Writable {
-		return withSkillLease(ctx, dir, name, func() ([]SkillFile, error) {
-			return listSkillFilesLocked(ctx, dir, name)
-		})
-	}
-	return listSkillFilesLocked(ctx, dir, name)
-}
-
-func listSkillFilesLocked(ctx context.Context, dir Directory, name string) ([]SkillFile, error) {
-	skillRoot, err := openScopedSkillRoot(dir, name)
-	if err != nil {
-		return nil, err
-	}
-	defer skillRoot.Close()
-	return listSkillFilesFromRoot(ctx, skillRoot, dir.Writable)
 }
 
 func listSkillFilesFromRoot(ctx context.Context, skillRoot *os.Root, writable bool) ([]SkillFile, error) {
@@ -717,17 +680,6 @@ func safeSkillFilePath(skillDir, filePath string) (string, string, error) {
 		return "", "", fmt.Errorf("invalid skill file path: %s", filePath)
 	}
 	return filepath.ToSlash(rel), abs, nil
-}
-
-func regularSkillFileInfo(filePath string) (os.FileInfo, error) {
-	info, err := os.Stat(filePath)
-	if err != nil {
-		return nil, err
-	}
-	if info.IsDir() || !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("skill path is not a regular file: %s", filePath)
-	}
-	return info, nil
 }
 
 func regularSkillFileInfoFromFile(file *os.File, displayPath string) (os.FileInfo, error) {

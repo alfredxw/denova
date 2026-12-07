@@ -76,13 +76,6 @@ func ReadOnly() PermissionPolicy    { return newPolicy(ModeReadOnly, nil) }
 func Coding() PermissionPolicy      { return newPolicy(ModeCoding, nil) }
 func FullAccess() PermissionPolicy  { return newPolicy(ModeFullAccess, nil) }
 
-// SafeDefaultWithRules and CodingWithRules make the one durable RuleStore
-// authority explicit. The prior variadic constructor silently ignored a
-// second Store, which made composition order change authorization behavior.
-func SafeDefaultWithRules(store RuleStore) (PermissionPolicy, error) {
-	return newPolicyWithRules(ModeSafeDefault, store)
-}
-
 func CodingWithRules(store RuleStore) (PermissionPolicy, error) {
 	return newPolicyWithRules(ModeCoding, store)
 }

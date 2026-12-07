@@ -262,18 +262,6 @@ func (a *App) UndoProjectTurn(ctx context.Context, projectID, snapshotID string,
 	return result, nil
 }
 
-func (a *App) ProjectVersionHistory(ctx context.Context, projectID string, limit int) ([]book.VersionEntry, error) {
-	operation, err := a.AcquireProjectOperation(ctx, projectID)
-	if err != nil {
-		return nil, err
-	}
-	defer operation.Release()
-	if err := operation.Context().Err(); err != nil {
-		return nil, err
-	}
-	return a.ProjectFiles().VersionHistory(operation.Layout().ProjectID, limit)
-}
-
 func (a *App) CreateProjectVersion(ctx context.Context, projectID, message string) (book.VersionCommandResult, error) {
 	runtime, err := a.acquireProjectVersionCreateRuntime(ctx, projectID)
 	if err != nil {

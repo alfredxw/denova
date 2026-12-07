@@ -36,11 +36,9 @@ type (
 	AgentSessionMeta                 = session.SessionMeta
 	AgentSession                     = session.Session
 
-	SkillScope               = skills.Scope
-	SkillCreateMetadata      = skills.CreateMetadata
-	SkillGitHubSource        = skills.GitHubSource
-	SkillRemoteArchiveSource = skills.RemoteArchiveSource
-	ProjectRecord            = projectdomain.Record
+	SkillScope          = skills.Scope
+	SkillCreateMetadata = skills.CreateMetadata
+	ProjectRecord       = projectdomain.Record
 )
 
 const (
@@ -60,8 +58,7 @@ const (
 	AgentRuntimeRecoveryResume = agentexecution.RuntimeRecoveryResume
 	AgentRuntimeRecoveryAbort  = agentexecution.RuntimeRecoveryAbort
 
-	SkillScopeUser              = skills.ScopeUser
-	MaxSkillInstallArchiveBytes = skills.MaxInstallArchiveBytes
+	SkillScopeUser = skills.ScopeUser
 )
 
 var (
@@ -93,13 +90,4 @@ func ValidateAgentRecoveryIdentity(commandID, operationID string) error {
 // safe for an external caller to retry against the current durable status.
 func AgentRuntimeRecoveryActions(status AgentRuntimeStatus) []AgentRuntimeRecoveryAction {
 	return agentexecution.RuntimeRecoveryActions(status)
-}
-
-func firstNonEmpty(values ...string) string {
-	for _, value := range values {
-		if value = strings.TrimSpace(value); value != "" {
-			return value
-		}
-	}
-	return ""
 }

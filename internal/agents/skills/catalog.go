@@ -157,7 +157,6 @@ func loadRecords(ctx context.Context, dirs []Directory) []record {
 				slog.ErrorContext(ctx, fmt.Sprintf("[skills] parse skill failed scope=%s path=%s err=%v", dir.Scope, path, parseErr))
 				continue
 			}
-			decorateRecord(ctx, &rec)
 			records = append(records, rec)
 		}
 	}

@@ -1,4 +1,4 @@
-import type { DiffEditorProps, EditorProps, Monaco } from '@monaco-editor/react'
+import type { EditorProps, Monaco } from '@monaco-editor/react'
 import { useTheme } from 'next-themes'
 import { useCallback, useMemo, useSyncExternalStore } from 'react'
 import loadable from '@loadable/component'
@@ -10,7 +10,6 @@ import { getContentFontScale, subscribeContentFontScale } from '@/features/setti
 
 // Every source surface shares one runtime, fetched only when an editor mounts.
 const MonacoEditor = loadable(() => import('./monaco-runtime').then(module => ({ default: module.MonacoEditor })))
-const MonacoDiffEditor = loadable(() => import('./monaco-runtime').then(module => ({ default: module.MonacoDiffEditor })))
 
 export const DENOVA_MONACO_THEME_DARK = 'denova-dark'
 export const DENOVA_MONACO_THEME_LIGHT = 'denova-light'
@@ -37,7 +36,6 @@ export const DENOVA_MONACO_UNICODE_HIGHLIGHT = {
 } satisfies editor.IUnicodeHighlightOptions
 
 type DenovaMonacoEditorProps = Omit<EditorProps, 'theme'>
-type DenovaMonacoDiffEditorProps = Omit<DiffEditorProps, 'theme'>
 
 /** Monaco editor with Denova's shared visual language and Unicode policy. */
 export function DenovaMonacoEditor({ beforeMount, options, ...props }: DenovaMonacoEditorProps) {
@@ -55,31 +53,6 @@ export function DenovaMonacoEditor({ beforeMount, options, ...props }: DenovaMon
 
   return (
     <MonacoEditor
-      fallback={<LoadingState label={t('common.loading')} className="h-full" />}
-      {...props}
-      theme={theme}
-      beforeMount={handleBeforeMount}
-      options={denovaOptions}
-    />
-  )
-}
-
-/** Monaco diff editor sharing the exact theme and safeguards of regular editors. */
-export function DenovaMonacoDiffEditor({ beforeMount, options, ...props }: DenovaMonacoDiffEditorProps) {
-  const { t } = useTranslation()
-  const theme = useDenovaMonacoTheme()
-  const sourceEditorFontFamily = useSourceEditorFontFamily()
-  const contentFontScale = useContentFontScale()
-  const handleBeforeMount = useDenovaBeforeMount(beforeMount)
-  const denovaOptions = useMemo<editor.IStandaloneDiffEditorConstructionOptions>(() => ({
-    ...options,
-    fontFamily: options?.fontFamily || sourceEditorFontFamily,
-    fontSize: options?.fontSize ?? contentFontScale.sourceEditor,
-    unicodeHighlight: denovaUnicodeHighlight(options?.unicodeHighlight),
-  }), [contentFontScale.sourceEditor, options, sourceEditorFontFamily])
-
-  return (
-    <MonacoDiffEditor
       fallback={<LoadingState label={t('common.loading')} className="h-full" />}
       {...props}
       theme={theme}

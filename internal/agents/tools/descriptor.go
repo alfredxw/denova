@@ -194,39 +194,6 @@ func toolInfoName(info *agentschema.ToolInfo) string {
 	return info.Name
 }
 
-func validatedConcreteToolNames(ctx context.Context, tools []sdktool.ToolDefinition) ([]string, error) {
-	seen := make(map[string]int, len(tools))
-	names := make([]string, 0, len(tools))
-	for index, candidate := range tools {
-		if candidate.Tool == nil {
-			return nil, fmt.Errorf("tool at index %d is nil", index)
-		}
-		info, err := candidate.Tool.Info(ctx)
-		if err != nil {
-			return nil, fmt.Errorf("read tool descriptor at index %d: %w", index, err)
-		}
-		if info == nil || strings.TrimSpace(info.Name) == "" {
-			return nil, fmt.Errorf("tool at index %d has no stable name", index)
-		}
-		name := normalizeToolName(info.Name)
-		if previous, duplicate := seen[name]; duplicate {
-			return nil, fmt.Errorf("duplicate model-visible tool %q at indexes %d and %d", name, previous, index)
-		}
-		seen[name] = index
-		if err := candidate.Descriptor.Validate(); err != nil {
-			return nil, fmt.Errorf("tool %q has invalid ToolDescriptor: %w", info.Name, err)
-		}
-		names = append(names, name)
-	}
-	return names, nil
-}
-
-// validateToolSurface keeps tool names a one-to-one mapping to an endpoint and
-// recovery contract before Agent construction.
-func validateToolSurface(ctx context.Context, tools []sdktool.ToolDefinition) error {
-	return validateToolDescriptors(ctx, tools)
-}
-
 func defineTool(tool sdktool.Tool, descriptor sdktool.ToolDescriptor) (sdktool.ToolDefinition, error) {
 	definition := sdktool.ToolDefinition{Tool: tool, Descriptor: descriptor}
 	if err := definition.Validate(context.Background()); err != nil {

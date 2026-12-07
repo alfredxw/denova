@@ -16,7 +16,7 @@ const (
 	indexVersion       = 1
 
 	defaultFlushEvery    = 128
-	defaultSparseEvery   = 1024
+	defaultSparseEvery   = 64
 	defaultRecentRecords = 200
 )
 

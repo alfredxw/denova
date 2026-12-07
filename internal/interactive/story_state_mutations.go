@@ -100,61 +100,6 @@ func (s *Store) AppendStateDelta(storyID string, req AppendStateDeltaRequest) (S
 	return event, nil
 }
 
-func (s *Store) MarkStateFailed(storyID string, req MarkStateFailedRequest) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	releaseStory, err := s.acquireStoryMutationLeaseLocked(storyID)
-	if err != nil {
-		return err
-	}
-	defer releaseStory()
-
-	meta, lines, err := s.readStoryRecentLocked(storyID, req.BranchID)
-	if err != nil {
-		return err
-	}
-	branchID := req.BranchID
-	if branchID == "" {
-		branchID = meta.CurrentBranch
-	}
-	if _, ok := meta.Branches[branchID]; !ok {
-		return fmt.Errorf("分支不存在: %s", branchID)
-	}
-	parentID := strings.TrimSpace(req.ParentID)
-	if parentID == "" {
-		parentID = latestLogicalTurnID(meta, lines, branchID)
-	}
-	if parentID == "" {
-		return fmt.Errorf("状态失败标记缺少所属回合")
-	}
-	if err := requireLatestLogicalTurn(meta, lines, branchID, parentID); err != nil {
-		return err
-	}
-	errText := strings.TrimSpace(req.Error)
-	if errText == "" {
-		errText = "状态生成失败"
-	}
-	projected, err := projectStoryEventOverlays(lines)
-	if err != nil {
-		return err
-	}
-	record, ok := eventsByID(projected)[parentID]
-	if !ok || record.Envelope.Type != StoryEventTypeTurn {
-		return fmt.Errorf("状态失败标记所属回合不存在: %s", parentID)
-	}
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	meta.UpdatedAt = now
-	revision := TurnStateRevisedEvent{
-		V: schemaVersion, Type: StoryEventTypeTurnStateRevised, ID: newID("tsr"),
-		ParentID: parentID, BranchID: branchID, Ts: now, TurnID: parentID,
-		StateStatus: "failed", StateError: errText, Reason: "state_failed",
-	}
-	if err := s.appendStoryTransactionLocked(storyID, meta, revision); err != nil {
-		return err
-	}
-	return s.syncStorySummaryLocked(storyID)
-}
-
 func (s *Store) RerollRuleResolution(storyID, resolutionID string, req RuleResolutionRerollRequest) (RuleResolution, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

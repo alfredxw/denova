@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/alfredxw/denova/agent/model/providers"
+	"github.com/alfredxw/denova/agent/model/providers/protocols/internal/openaiclient"
 	agentschema "github.com/alfredxw/denova/agent/schema"
 	"github.com/openai/openai-go/v3/responses"
 )
@@ -124,7 +125,7 @@ func responseIdentityExtra(response *responses.Response, rawResponse *http.Respo
 		ExtraKeyProvider: provider,
 		ExtraKeyProtocol: string(providers.ProtocolOpenAIResponses),
 	}
-	if requestID := responseRequestID(rawResponse); requestID != "" {
+	if requestID := openaiclient.ResponseRequestID(rawResponse); requestID != "" {
 		result[ExtraKeyRequestID] = requestID
 	}
 	if response == nil {
@@ -155,18 +156,6 @@ func responseOutputItems(items []responses.ResponseOutputItemUnion) ([]any, erro
 		result = append(result, value)
 	}
 	return result, nil
-}
-
-func responseRequestID(response *http.Response) string {
-	if response == nil {
-		return ""
-	}
-	for _, name := range []string{"x-request-id", "openai-request-id", "request-id", "x-ms-request-id"} {
-		if value := strings.TrimSpace(response.Header.Get(name)); value != "" {
-			return value
-		}
-	}
-	return ""
 }
 
 type streamState struct {
@@ -263,7 +252,7 @@ func (state *streamState) convert(event responses.ResponseStreamEventUnion) (*ag
 			message = event.Code + ": " + message
 		}
 		return nil, &providers.APIError{
-			RequestID: responseRequestID(state.rawResponse),
+			RequestID: openaiclient.ResponseRequestID(state.rawResponse),
 			Message:   strings.TrimSpace(message),
 		}
 	case "response.in_progress", "response.queued",

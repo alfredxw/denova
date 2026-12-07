@@ -40,24 +40,3 @@ func TestInspectedContextAnalysisUsesCapacityAwareProfileOutputReserve(t *testin
 			analysis.ProjectedTokenEstimate, analysis.TokenEstimate)
 	}
 }
-
-func TestLegacyContextAnalysisUsesCapacityAwareProfileOutputReserve(t *testing.T) {
-	maxOutput := 4000
-	window := 10_000
-	disableToolContext := false
-	cfg := &config.Config{
-		OpenAIContextWindowTokens: window,
-		ModelProfiles:             []config.ModelProfileSettings{{ID: "default", MaxTokens: &maxOutput}},
-		AgentContexts: config.AgentContextSettings{InteractiveStory: config.AgentContextOverride{
-			ToolResultContextEnabled: &disableToolContext,
-		}},
-	}
-	usage, err := analyzeContextUsage(cfg, config.AgentKindInteractiveStory, "", []*agentschema.Message{agentschema.UserMessage("short request")}, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if usage.completionReserve != 2500 || usage.toolResultReserve != 0 {
-		t.Fatalf("legacy analysis reserves = completion:%d tools:%d, want 2500/0",
-			usage.completionReserve, usage.toolResultReserve)
-	}
-}

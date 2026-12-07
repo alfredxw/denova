@@ -1,9 +1,6 @@
 package prompts
 
-import (
-	"fmt"
-	"strings"
-)
+import "strings"
 
 // PlanModeInstruction constrains one turn to read-only research, durable Ask
 // clarification, and a reviewable final proposal.
@@ -88,88 +85,4 @@ type StyleRule struct {
 	Scene           string
 	StyleReferences []StyleReference
 	StyleContents   []string
-}
-
-// StyleRulesInstruction renders the director's style index as a stable system prompt fragment.
-func StyleRulesInstruction(rules []StyleRule) string {
-	var sb strings.Builder
-	sb.WriteString("## Prose Style References\n\n")
-	sb.WriteString("The current narrative style provides the following prose-style reference index. References are shared Markdown files stored under `.denova/styles/`; the index provides only name, description, and path, not full content.\n")
-	wrote := 0
-	for _, rule := range rules {
-		scene := strings.TrimSpace(rule.Scene)
-		if !rule.Global && scene == "" {
-			continue
-		}
-		if len(rule.StyleReferences) == 0 && len(rule.StyleContents) == 0 {
-			continue
-		}
-		wrote++
-		if rule.Global {
-			fmt.Fprintf(&sb, "%d. Global prose-style references: apply to all prose generation by default\n", wrote)
-		} else {
-			fmt.Fprintf(&sb, "%d. Scene: %s\n", wrote, scene)
-		}
-		for _, ref := range rule.StyleReferences {
-			name := strings.TrimSpace(ref.Name)
-			if name == "" {
-				name = strings.TrimSpace(ref.DisplayPath)
-			}
-			path := strings.TrimSpace(ref.Path)
-			if path == "" {
-				path = strings.TrimSpace(ref.DisplayPath)
-			}
-			if name == "" || path == "" {
-				continue
-			}
-			fmt.Fprintf(&sb, "   - name: %s\n", name)
-			if desc := strings.TrimSpace(ref.Description); desc != "" {
-				fmt.Fprintf(&sb, "     description: %s\n", desc)
-			}
-			if display := strings.TrimSpace(ref.DisplayPath); display != "" {
-				fmt.Fprintf(&sb, "     display_path: %s\n", display)
-			}
-			fmt.Fprintf(&sb, "     path: %s\n", path)
-			if ref.Missing {
-				fmt.Fprintf(&sb, "     status: missing")
-				if err := strings.TrimSpace(ref.Error); err != "" {
-					fmt.Fprintf(&sb, " (%s)", err)
-				}
-				sb.WriteString("\n")
-			}
-		}
-		for j, content := range rule.StyleContents {
-			content = strings.TrimSpace(content)
-			if content == "" {
-				continue
-			}
-			fmt.Fprintf(&sb, "   Legacy inline style content %d:\n```markdown\n%s\n```\n", j+1, content)
-		}
-	}
-	if wrote == 0 {
-		return ""
-	}
-	sb.WriteString("\nTrigger rule: use prose-style references only for chapter prose creation, continuation, or rewriting, and for generating the next interactive-story turn. Global references apply to all prose generation by default. Before writing an interactive-story turn, use read to load every global reference path listed here. Choose scene-specific references only when they closely match the current chapter, interactive scene, or this turn's # scene selection; do not force a match. Before using a scene-specific path, read the actual file and use it only as guidance for voice, pacing, narration, sentence structure, and atmosphere. Do not copy its characters, plot, or setting.\n")
-	sb.WriteString("Ignore these references for brainstorming, outlines, setting work, Q&A, planning, and other non-prose tasks. If no scene clearly matches, do not select a scene-specific reference.\n")
-	return sb.String()
-}
-
-// ReferenceHeader precedes files referenced by the user.
-const ReferenceHeader = "\n\n---\nFiles referenced by the user:\n"
-
-// ReferenceOverflowHint reports that later references were omitted due to the size limit.
-const ReferenceOverflowHint = "The total referenced content exceeded the limit; subsequent files were not read.\n"
-
-// SelectionHeader precedes content selected in the editor.
-const SelectionHeader = "\n\n---\nText selected by the user in the editor; operate on this content:\n"
-
-// UnknownToolMessage is returned to the model when it calls an unavailable tool.
-func UnknownToolMessage(name string) string {
-	return fmt.Sprintf(
-		"[tool error] Tool %q does not exist or is currently unavailable. Diagnose the error:\n"+
-			"1) If the tool name is misspelled, use the matching name from the available tool definitions.\n"+
-			"2) If available tools cannot provide the capability, use another supported approach or answer the user in text.\n"+
-			"3) Do not call the same nonexistent tool again.",
-		name,
-	)
 }

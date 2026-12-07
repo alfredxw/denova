@@ -1,10 +1,9 @@
 import { AGENTS } from '@/features/agents/agent-registry'
 import type { AgentViewDefinition, VisibleAgentKey } from '@/features/agents/agent-registry'
 import type { FileNode } from '@/hooks/useWorkspace'
-import type { SkillDocument, SkillFile, SkillInstallCandidate, SkillScope, SkillScopeInfo, SkillSummary } from '@/lib/api'
+import type { SkillDocument, SkillFile, SkillScope, SkillScopeInfo, SkillSummary } from '@/lib/api'
 
 export type SkillsMode = 'library' | 'editor' | 'create' | 'config' | 'install'
-export type SkillInstallSource = 'remote' | 'zip'
 export type SkillContentViewMode = 'preview' | 'raw'
 
 const skillNamePattern = /^[\p{L}\p{N}][\p{L}\p{N}\p{M}\u200c\u200d_-]{0,63}$/u
@@ -108,15 +107,6 @@ export function parseAgentKeys(agentField?: string): VisibleAgentKey[] {
     out.push(agent)
   }
   return out
-}
-
-export function isInstallableCandidate(candidate: SkillInstallCandidate) {
-  return !candidate.conflict && !candidate.invalid_reason
-}
-
-export function requireInstallFile(file: File | null, t: (key: string) => string): File {
-  if (!file) throw new Error(t('skills.install.zipRequired'))
-  return file
 }
 
 export function updateSkillConfigContent(

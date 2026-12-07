@@ -43,10 +43,8 @@ func (registry *Registry) EnsureStore(record Record) (Layout, error) {
 	if err != nil {
 		return Layout{}, err
 	}
-	for _, relative := range []string{"migration.json", "meta.json"} {
-		if err := portablepath.CheckPath(layout.StoreRoot, relative); err != nil {
-			return Layout{}, fmt.Errorf("inspect Project Store metadata: %w", err)
-		}
+	if err := portablepath.CheckPaths(layout.StoreRoot, "migration.json", "meta.json"); err != nil {
+		return Layout{}, fmt.Errorf("inspect Project Store metadata: %w", err)
 	}
 	receiptPath := filepath.Join(layout.StoreRoot, "migration.json")
 	if prepared, ok := registry.preparedStores[record.ID]; ok && prepared.layout == layout {
@@ -150,8 +148,12 @@ func (registry *Registry) prepareBookStore(layout Layout) error {
 	if layout.Type != TypeBook {
 		return nil
 	}
-	if err := book.NewMetaStore(registry.denovaDir).MigrateLegacy(layout.ContentRoot, layout.StoreRoot); err != nil {
-		return fmt.Errorf("migrate Book metadata: %w", err)
+	// EnsureStore already validated meta.json under layout.StoreRoot with
+	// portablepath.CheckPaths, so an existing meta.json skips a duplicate ReadDir.
+	if _, statErr := os.Stat(filepath.Join(layout.StoreRoot, "meta.json")); statErr != nil {
+		if err := book.NewMetaStore(registry.denovaDir).MigrateLegacy(layout.ContentRoot, layout.StoreRoot); err != nil {
+			return fmt.Errorf("migrate Book metadata: %w", err)
+		}
 	}
 	return assetstore.Migrate(layout.ContentRoot, layout.StoreRoot)
 }

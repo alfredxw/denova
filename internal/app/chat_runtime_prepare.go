@@ -53,26 +53,8 @@ func (service *ChatAppService) prepareProjectChatRuntimeSnapshot(ctx context.Con
 	return applySharedConversationRuntime(runtime, prepared), resolved, nil
 }
 
-func (service *ChatAppService) prepareGeneralChatRuntimeSnapshot(ctx context.Context, runtime ideChatRuntime, request agentchat.ChatRequest) (ideChatRuntime, agentchat.ChatRequest, error) {
-	return service.prepareProjectChatRuntimeSnapshot(ctx, runtime, request)
-}
-
 func (service *ChatAppService) prepareIDEChatRuntimeSnapshot(ctx context.Context, runtime ideChatRuntime, request agentchat.ChatRequest) (ideChatRuntime, agentchat.ChatRequest, error) {
 	return service.prepareProjectChatRuntimeSnapshot(ctx, runtime, request)
-}
-
-// applyWritingSkillRuntimePolicy remains a narrow test seam around the shared
-// Writing/AgentChat policy. Production preparation calls the shared package.
-func applyWritingSkillRuntimePolicy(ctx context.Context, runtime *ideChatRuntime, request *agentchat.ChatRequest) error {
-	if runtime == nil {
-		return nil
-	}
-	shared := sharedConversationRuntime(*runtime)
-	if err := appconversation.ApplyWritingSkillPolicy(ctx, &shared, request); err != nil {
-		return err
-	}
-	*runtime = applySharedConversationRuntime(*runtime, shared)
-	return nil
 }
 
 func (app *App) ActiveTask() *task.Task {

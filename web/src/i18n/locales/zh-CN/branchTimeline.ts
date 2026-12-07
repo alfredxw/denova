@@ -3,7 +3,6 @@ const branchTimeline = {
   'branchTimeline.backToStory': '返回剧情',
   'branchTimeline.nodeCount': '{{count}} 个剧情节点',
   'branchTimeline.emptyBranchCount': '{{count}} 条空剧情线',
-  'branchTimeline.createFromSelected': '从选中节点创建',
   'branchTimeline.noRoutes': '还没有剧情路线。',
   'branchTimeline.dragHint': '拖动或滚轮浏览',
   'branchTimeline.createBranch': '创建剧情线',

@@ -1051,29 +1051,12 @@ export interface LoreItemImageGenerateRequest {
 
 export type SkillScope = 'builtin' | 'user' | 'workspace' | 'shared'
 
-export interface SkillRemoteState {
-  source: { url: string; ref?: string; subdir?: string }
-  source_path: string
-  digest: string
-  auto_update: boolean
-  checked_at: string
-  update_available: boolean
-  status?: 'current' | 'available' | 'modified' | 'updated' | 'error'
-}
-
 export interface SkillPreferenceChange {
   scope?: SkillScope
   name?: string
   enabled?: boolean
   shared_enabled?: boolean
   auto_update?: boolean
-}
-
-export interface SkillUpdateResult {
-  scope: SkillScope
-  name: string
-  remote?: SkillRemoteState
-  error_key?: string
 }
 
 export interface SkillScopeInfo {
@@ -1095,7 +1078,6 @@ export interface SkillSummary {
   editable: boolean
   active: boolean
   enabled?: boolean
-  remote?: SkillRemoteState
   updated_at?: string
 }
 
@@ -1129,19 +1111,6 @@ export interface SkillFileDocument {
   file: SkillFile
   content: string
   revision: string
-}
-
-export interface SkillInstallCandidate {
-  id: string
-  name?: string
-  description?: string
-  source_path: string
-  conflict: boolean
-  invalid_reason?: string
-}
-
-export interface SkillInstallPreview {
-  candidates: SkillInstallCandidate[]
 }
 
 export interface SkillInstallResult {

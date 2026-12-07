@@ -201,16 +201,6 @@ func taskEventType(payload agentevent.EventPayload) string {
 		return "compaction_failed"
 	case agentevent.CompactionSkipped:
 		return "compaction_skipped"
-	case agentevent.CleanupStarted:
-		return "cleanup_started"
-	case agentevent.CleanupCompleted:
-		return "cleanup_completed"
-	case agentevent.CleanupFailed:
-		return "cleanup_failed"
-	case agentevent.CleanupSkipped:
-		return "cleanup_skipped"
-	case agentevent.CleanupCommitted:
-		return "cleanup_committed"
 	case agentevent.SessionCleared:
 		return "session_cleared"
 	case agentevent.ContextLimitReached:

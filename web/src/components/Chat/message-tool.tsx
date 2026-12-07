@@ -3,9 +3,8 @@ import { useLayoutEffect } from 'react'
 import { AlertTriangle, CheckCircle2, FileText, PanelRightOpen } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import type { ToolCallChatMessage } from '@/lib/api'
-import { CollapsibleTrigger } from '@/components/ui/collapsible'
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible'
 import { decodeToolResultEnvelope, type ToolResultEnvelope } from '@/lib/tool-result-envelope'
-import { Tool, ToolContent } from '@/components/ai-elements/tool'
 import { ToolApprovalPanel } from './ToolApprovalCard'
 import type { AskInteractionResolver } from './AskInteractionCard'
 import { AgentSourceBadge } from './message-source-badge'
@@ -130,7 +129,7 @@ export function ToolExecutionBlock({ message, showAgentSource = true, onResolve,
 
   return (
     <div className="flex justify-start">
-      <Tool open={expanded} onOpenChange={opensTaskSession ? undefined : setExpanded} className="nova-tool-surface mb-0 w-full overflow-hidden rounded-lg border border-[var(--nova-border)] bg-[var(--nova-surface)] text-[11px] shadow-sm">
+      <Collapsible open={expanded} onOpenChange={opensTaskSession ? undefined : setExpanded} className="group not-prose nova-tool-surface mb-0 w-full overflow-hidden rounded-lg border border-[var(--nova-border)] bg-[var(--nova-surface)] text-[11px] shadow-sm">
         {/* One hover surface includes both the disclosure trigger and its secondary action. */}
         <div className={`flex min-w-0 items-center transition-colors ${canToggleDetail || opensTaskSession ? 'hover:bg-[var(--nova-hover)]' : ''}`} data-nova-tool-header-row>
           <CollapsibleTrigger
@@ -191,7 +190,7 @@ export function ToolExecutionBlock({ message, showAgentSource = true, onResolve,
           </CollapsibleTrigger>
           {expanded && canToggleDetail && canInterpretInput && <ToolInspectorButton className="mr-2" />}
         </div>
-        <ToolContent>
+        <CollapsibleContent className="nova-tool-content text-popover-foreground outline-none">
           {showStreamingInput ? (
             <StreamingToolInput rawInput={rawArgs} streamKey={message.id || name} streaming={inputStreaming} />
           ) : canShowDetail && !approvalInteraction && hasSpecializedToolDetail(name) ? (
@@ -211,8 +210,8 @@ export function ToolExecutionBlock({ message, showAgentSource = true, onResolve,
               </div>
             </div>
           ) : null}
-        </ToolContent>
-      </Tool>
+        </CollapsibleContent>
+      </Collapsible>
     </div>
   )
 }
@@ -464,11 +463,4 @@ function buildPreview(content: string, maxLength: number) {
   const normalized = content.trim().replace(/\s+/g, ' ')
   if (normalized.length <= maxLength) return normalized
   return `${normalized.slice(0, maxLength)}...`
-}
-
-export function buildMarkdownPreview(content: string, maxLength: number) {
-  const trimmed = content.trim()
-  const chars = Array.from(trimmed)
-  if (chars.length <= maxLength) return trimmed
-  return `${chars.slice(0, maxLength).join('').trimEnd()}\n\n...`
 }

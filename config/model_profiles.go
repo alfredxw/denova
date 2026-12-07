@@ -422,15 +422,6 @@ func normalizeModelProfileMaxTokens(tokens *int) *int {
 	return tokens
 }
 
-func defaultModelProfile(profiles []ModelProfileSettings) (ModelProfileSettings, bool) {
-	for _, profile := range profiles {
-		if modelProfileID(profile) == "default" {
-			return profile, true
-		}
-	}
-	return ModelProfileSettings{}, false
-}
-
 func mergeModelProfile(parent, child ModelProfileSettings) ModelProfileSettings {
 	out := parent
 	previousProvider := strings.TrimSpace(out.Provider)
@@ -603,14 +594,6 @@ func inferModelProvider(baseURL string) string {
 
 func normalizeModelProfileID(id string) string {
 	return strings.TrimSpace(id)
-}
-
-func cloneIntPointer(value *int) *int {
-	if value == nil {
-		return nil
-	}
-	clone := *value
-	return &clone
 }
 
 func cloneModelProfileHeaders(headers map[string]string) map[string]string {

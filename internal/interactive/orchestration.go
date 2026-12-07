@@ -883,47 +883,6 @@ func numberFromAny(value any) float64 {
 	}
 }
 
-func normalizeDirectorEvents(values []DirectorEvent) []DirectorEvent {
-	if len(values) > maxInteractiveListItems {
-		values = values[:maxInteractiveListItems]
-	}
-	out := make([]DirectorEvent, 0, len(values))
-	seen := map[string]bool{}
-	for _, value := range values {
-		value.ID = trimBytes(value.ID, 128)
-		value.Name = trimBytes(value.Name, 256)
-		value.Category = trimBytes(value.Category, 128)
-		value.Status = trimBytes(value.Status, 128)
-		value.Summary = trimBytes(value.Summary, maxInteractiveTextBytes)
-		value.PublicSummary = trimBytes(value.PublicSummary, maxInteractiveTextBytes)
-		value.HiddenTruth = trimBytes(value.HiddenTruth, maxInteractiveTextBytes)
-		value.Template = trimBytes(value.Template, maxInteractiveTextBytes)
-		value.NormalizedTrigger = trimBytes(value.NormalizedTrigger, maxInteractiveTextBytes)
-		value.Intensity = trimBytes(value.Intensity, 128)
-		value.RequiredForeshadowing = normalizeStringListLimit(value.RequiredForeshadowing, maxInteractiveListItems)
-		value.PayoffTarget = trimBytes(value.PayoffTarget, maxInteractiveTextBytes)
-		value.Reward = trimBytes(value.Reward, maxInteractiveTextBytes)
-		value.Cost = trimBytes(value.Cost, maxInteractiveTextBytes)
-		value.FailureLevel = trimBytes(value.FailureLevel, 128)
-		value.CompatibleGenres = normalizeStringListLimit(value.CompatibleGenres, maxInteractiveListItems)
-		value.IncompatibleStateFlags = normalizeStringListLimit(value.IncompatibleStateFlags, maxInteractiveListItems)
-		value.DirectorInstructionNote = trimBytes(value.DirectorInstructionNote, maxInteractiveTextBytes)
-		key := value.ID
-		if key == "" {
-			key = value.Name
-		}
-		if key == "" || seen[key] {
-			continue
-		}
-		if !value.Enabled && value.Status == "" {
-			value.Enabled = true
-		}
-		seen[key] = true
-		out = append(out, value)
-	}
-	return out
-}
-
 func normalizeStringListLimit(values []string, limit int) []string {
 	if limit <= 0 {
 		limit = maxInteractiveListItems

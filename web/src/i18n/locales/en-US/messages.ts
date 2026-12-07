@@ -12,7 +12,6 @@ const messages = {
   'messages.loadFailed': 'Failed to load messages',
   'messages.readFailed': 'Failed to save read state',
   'messages.markAllRead': 'Mark all read',
-  'messages.noSummary': 'No summary',
   'messages.unreleased': 'Unreleased',
   'messages.changelogTitle': 'Denova {{version}}',
   'messages.type.changelog': 'Update',

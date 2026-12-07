@@ -49,11 +49,7 @@ func TestArchiveDownloadsThroughProxyAndRedirects(t *testing.T) {
 		switch r.Host + r.URL.Path {
 		case "archive.invalid/start":
 			http.Redirect(w, r, "https://cdn.invalid/skills.zip", http.StatusFound)
-		case "api.github.com/repos/owner/repo":
-			fmt.Fprint(w, `{"default_branch":"main"}`)
-		case "api.github.com/repos/owner/repo/zipball/main":
-			http.Redirect(w, r, "https://codeload.github.com/owner/repo/zip/main", http.StatusFound)
-		case "cdn.invalid/skills.zip", "codeload.github.com/owner/repo/zip/main":
+		case "cdn.invalid/skills.zip":
 			w.Write(archive)
 		default:
 			t.Errorf("unexpected archive request: %s%s", r.Host, r.URL.Path)
@@ -64,19 +60,11 @@ func TestArchiveDownloadsThroughProxyAndRedirects(t *testing.T) {
 	if err != nil || !bytes.Equal(data, archive) {
 		t.Fatalf("remote ZIP download failed: bytes=%d error=%v", len(data), err)
 	}
-	preview, err := PreviewRemoteArchive(context.Background(), nil, "", RemoteArchiveSource{URL: "https://archive.invalid/start"})
-	if err != nil || !candidateNames(preview.Candidates)["proxied"] {
-		t.Fatalf("proxied Skill preview failed: preview=%+v error=%v", preview, err)
-	}
-	data, err = DownloadGitHubArchive(context.Background(), GitHubRepository{Owner: "owner", Repo: "repo"})
-	if err != nil || !bytes.Equal(data, archive) {
-		t.Fatalf("GitHub Skill download failed: bytes=%d error=%v", len(data), err)
-	}
 	var got []string
 	for len(connects) > 0 {
 		got = append(got, <-connects)
 	}
-	want := []string{"archive.invalid:443", "cdn.invalid:443", "archive.invalid:443", "cdn.invalid:443", "api.github.com:443", "api.github.com:443", "codeload.github.com:443"}
+	want := []string{"archive.invalid:443", "cdn.invalid:443"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("proxy destinations=%v, want %v", got, want)
 	}

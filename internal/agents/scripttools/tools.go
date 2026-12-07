@@ -3,7 +3,6 @@
 package scripttools
 
 import (
-	"context"
 	"fmt"
 	"time"
 
@@ -26,26 +25,6 @@ func Immediate(cfg *config.Config) (agenttool.ToolDefinition, error) {
 		return agenttool.ToolDefinition{}, fmt.Errorf("build immediate script tool: %w", err)
 	}
 	return definition, nil
-}
-
-// ForSubAgent selects explicitly named saved tools from the parent's allowed
-// definitions. The caller remains responsible for the parent capability ceiling.
-func ForSubAgent(
-	ctx context.Context,
-	definitions []agenttool.ToolDefinition,
-	enabled config.AgentToolOverride,
-) ([]agenttool.ToolDefinition, error) {
-	selected := make([]agenttool.ToolDefinition, 0, len(definitions))
-	for _, definition := range definitions {
-		info, err := definition.Tool.Info(ctx)
-		if err != nil {
-			return nil, err
-		}
-		if info != nil && enabled[info.Name] {
-			selected = append(selected, definition)
-		}
-	}
-	return selected, nil
 }
 
 func engineConfig(cfg *config.Config) (publictools.ScriptConfig, error) {

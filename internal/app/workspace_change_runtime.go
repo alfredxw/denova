@@ -13,21 +13,6 @@ import (
 // no longer active. Callers must not silently redirect it to the new workspace.
 var ErrWorkspaceChanged = errors.New("workspace changed during request")
 
-// ReadWorkspaceFileWithRevision returns content, revision, and workspace from
-// one runtime lease so a concurrent workspace switch cannot mix identities.
-func (a *App) ReadWorkspaceFileWithRevision(path string) (content, revision, workspace string, err error) {
-	a.mu.RLock()
-	defer a.mu.RUnlock()
-	if a.workspace == "" || a.bookService == nil {
-		return "", "", "", ErrNoWorkspace
-	}
-	content, revision, err = a.bookService.ReadFileWithRevision(path)
-	if err != nil {
-		return "", "", "", err
-	}
-	return content, revision, a.workspace, nil
-}
-
 // WorkspaceFSService returns the shared workspacefs.Service for the active workspace.
 func (a *App) WorkspaceFSService() (*workspacefs.Service, error) {
 	a.mu.RLock()

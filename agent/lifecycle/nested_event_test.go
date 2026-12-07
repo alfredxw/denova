@@ -17,7 +17,6 @@ func TestNestedEventPreservesTypedChildLifecycleEnvelope(t *testing.T) {
 	childPayloads := []agentevent.EventPayload{
 		agentevent.InteractionRequested{Request: agentinteraction.InteractionRequest{ID: "ask-child", Kind: agentinteraction.InteractionAsk}},
 		agentevent.ArtifactProduced{CallID: "child-call", Artifact: agentschema.ToolArtifactRef{ID: "artifact-child", Complete: true}},
-		agentevent.CleanupCommitted{State: agenthistory.CleanupState{ID: "cleanup-child", Revision: 1}},
 		agentevent.CompactionCommitted{State: agenthistory.CompactionState{ID: "compact-child", Revision: 1}},
 		agentevent.RunSettled{Status: agentschema.ResultCompleted},
 	}

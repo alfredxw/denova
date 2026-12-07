@@ -8,15 +8,20 @@ type registryReadCache struct {
 	data registryData
 }
 
+func cloneRecord(record Record) Record {
+	if archived := record.ArchivedAt; archived != nil {
+		value := *archived
+		record.ArchivedAt = &value
+	}
+	return record
+}
+
 // Mutations receive owned slices and cannot alter the cached durable snapshot
 // before their atomic save succeeds.
 func cloneRegistryData(data registryData) registryData {
 	data.Projects = append([]Record(nil), data.Projects...)
 	for index := range data.Projects {
-		if archived := data.Projects[index].ArchivedAt; archived != nil {
-			value := *archived
-			data.Projects[index].ArchivedAt = &value
-		}
+		data.Projects[index] = cloneRecord(data.Projects[index])
 	}
 	data.Order = append([]string(nil), data.Order...)
 	return data

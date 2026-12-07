@@ -107,7 +107,7 @@ func PrepareCanonicalImport(ctx context.Context, request CanonicalImportRequest)
 	if (hadCurrentTranscript || hadCheckpoint) && !currentCompatible && !checkpointCompatible {
 		var invalidated []string
 		for _, capability := range []string{
-			agenthistory.ClearCapability, agenthistory.CleanupCapability, agenthistory.ElisionCapability, agenthistory.CompactionCapability, agenthistory.CompactionHealthCapability,
+			agenthistory.ClearCapability, "agent.cleanup", agenthistory.ElisionCapability, agenthistory.CompactionCapability, agenthistory.CompactionHealthCapability,
 		} {
 			if _, present := capabilities[capability]; present {
 				invalidated = append(invalidated, capability)

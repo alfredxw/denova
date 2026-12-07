@@ -1,6 +1,5 @@
 import { useEffect, useState } from 'react'
 import { parsePartialJson } from 'ai'
-import { CodeBlockContainer } from '@/components/ai-elements/code-block'
 import { useBottomScrollLock } from '@/hooks/useBottomScrollLock'
 
 interface StreamingToolInputProps {
@@ -35,9 +34,10 @@ export function StreamingToolInput({ rawInput, streamKey, streaming = true }: St
   }, [rawInput])
 
   return (
-    <CodeBlockContainer
-      language="json"
-      className="nova-tool-surface rounded-none border-x-0 border-b-0 border-[var(--nova-border)] bg-[var(--nova-surface-2)] text-[var(--nova-accent-green)]"
+    <div
+      data-language="json"
+      className="group relative w-full overflow-hidden border nova-tool-surface rounded-none border-x-0 border-b-0 border-[var(--nova-border)] bg-[var(--nova-surface-2)] text-[var(--nova-accent-green)]"
+      style={{ containIntrinsicSize: 'auto 200px', contentVisibility: 'auto' }}
     >
       <pre
         ref={scrollLock.ref}
@@ -51,6 +51,6 @@ export function StreamingToolInput({ rawInput, streamKey, streaming = true }: St
       >
         {displayInput}
       </pre>
-    </CodeBlockContainer>
+    </div>
   )
 }

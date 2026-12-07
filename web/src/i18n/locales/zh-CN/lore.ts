@@ -140,7 +140,6 @@ const lore = {
   'lore.categories.confirmRemove': "移动资料并删除分类",
   'lore.categories.invalid': "分类未能保存。请检查名称是否重复、是否过长，或刷新后重试。",
   'lore.categories.loadFailed': "分类加载失败，请刷新后重试。",
-  'lore.categories.newItem': "新资料",
 
   "lore.library.title": "资料总览",
   'lore.library.view': '资料视图',

@@ -35,102 +35,120 @@ type legacyBookRegistry struct {
 }
 
 func (registry *Registry) loadOrMigrateLocked() (registryData, bool, error) {
+	data, changed, cached, err := registry.loadOrMigrateInternalLocked()
+	if err != nil {
+		return registryData{}, false, err
+	}
+	if cached {
+		return cloneRegistryData(data), false, nil
+	}
+	return data, changed, nil
+}
+
+// loadOrMigrateViewLocked returns a read-only view of cached registry data
+// while registry.mu is held. Callers must not mutate returned slices.
+func (registry *Registry) loadOrMigrateViewLocked() (registryData, bool, error) {
+	data, changed, _, err := registry.loadOrMigrateInternalLocked()
+	return data, changed, err
+}
+
+func (registry *Registry) loadOrMigrateInternalLocked() (registryData, bool, bool, error) {
 	if err := portablepath.CheckPath(registry.denovaDir, "projects.json"); err != nil {
-		return registryData{}, false, fmt.Errorf("inspect Project Registry path: %w", err)
+		return registryData{}, false, false, fmt.Errorf("inspect Project Registry path: %w", err)
 	}
 	var data registryData
 	raw, err := os.ReadFile(registry.path)
 	if err == nil {
 		if cached := registry.readCache; cached != nil && bytes.Equal(raw, cached.raw) {
-			return cloneRegistryData(cached.data), false, nil
+			return cached.data, false, true, nil
 		}
 		if err := json.Unmarshal(raw, &data); err != nil {
-			return registryData{}, false, fmt.Errorf("decode project registry: %w", err)
+			return registryData{}, false, false, fmt.Errorf("decode project registry: %w", err)
 		}
 		switch data.Version {
 		case registryVersion, legacyProjectStateRegistryVersion,
 			readableStoreDirectoryRegistryVersion, projectIDStoreDirectoryRegistryVersion:
 		default:
-			return registryData{}, false, fmt.Errorf(
+			return registryData{}, false, false, fmt.Errorf(
 				"project registry version %d does not match supported version %d",
 				data.Version,
 				registryVersion,
 			)
 		}
 		if err := registry.migrateLegacyProjectStoreRoot(); err != nil {
-			return registryData{}, false, err
+			return registryData{}, false, false, err
 		}
 		switch data.Version {
 		case registryVersion:
 			if err := registry.normalizeRegistryData(&data); err != nil {
-				return registryData{}, false, err
+				return registryData{}, false, false, err
 			}
 			changed, err := registry.repairIncompleteBookRegistrations(&data, raw)
 			if err != nil {
-				return registryData{}, false, err
+				return registryData{}, false, false, err
 			}
 			if !changed {
 				registry.readCache = &registryReadCache{raw: raw, data: cloneRegistryData(data)}
 			}
-			return data, changed, nil
+			return data, changed, false, nil
 		case legacyProjectStateRegistryVersion:
 			if err := registry.normalizeRegistryData(&data); err != nil {
-				return registryData{}, false, err
+				return registryData{}, false, false, err
 			}
 			if err := registry.saveLocked(data); err != nil {
-				return registryData{}, false, fmt.Errorf("persist Project Store Registry: %w", err)
+				return registryData{}, false, false, fmt.Errorf("persist Project Store Registry: %w", err)
 			}
 			if err := registry.migrateLegacyProjectStores(data.Projects); err != nil {
-				return registryData{}, false, err
+				return registryData{}, false, false, err
 			}
-			return data, false, nil
+			return data, false, false, nil
 		case readableStoreDirectoryRegistryVersion:
 			if err := registry.assignLegacyProjectLocations(&data); err != nil {
-				return registryData{}, false, err
+				return registryData{}, false, false, err
 			}
 			if err := registry.normalizeRegistryData(&data); err != nil {
-				return registryData{}, false, err
+				return registryData{}, false, false, err
 			}
 			if err := registry.saveLocked(data); err != nil {
-				return registryData{}, false, fmt.Errorf("persist portable Project locations: %w", err)
+				return registryData{}, false, false, fmt.Errorf("persist portable Project locations: %w", err)
 			}
 			if err := registry.migrateLegacyProjectStores(data.Projects); err != nil {
-				return registryData{}, false, err
+				return registryData{}, false, false, err
 			}
-			return data, false, nil
+			return data, false, false, nil
 		case projectIDStoreDirectoryRegistryVersion:
 			if err := registry.assignLegacyProjectLocations(&data); err != nil {
-				return registryData{}, false, err
+				return registryData{}, false, false, err
 			}
 			if err := registry.assignReadableStoreDirNames(&data); err != nil {
-				return registryData{}, false, err
+				return registryData{}, false, false, err
 			}
 			if err := registry.normalizeRegistryData(&data); err != nil {
-				return registryData{}, false, err
+				return registryData{}, false, false, err
 			}
 			// Persist the mapping before moving the Project Stores. If a move
 			// fails, the next load safely resumes the remaining moves.
 			if err := registry.saveLocked(data); err != nil {
-				return registryData{}, false, fmt.Errorf("persist readable Project Store directories: %w", err)
+				return registryData{}, false, false, fmt.Errorf("persist readable Project Store directories: %w", err)
 			}
 			if err := registry.migrateLegacyProjectStores(data.Projects); err != nil {
-				return registryData{}, false, err
+				return registryData{}, false, false, err
 			}
-			return data, false, nil
+			return data, false, false, nil
 		}
 	}
 	if !errors.Is(err, os.ErrNotExist) {
-		return registryData{}, false, err
+		return registryData{}, false, false, err
 	}
 	if err := registry.migrateLegacyProjectStoreRoot(); err != nil {
-		return registryData{}, false, err
+		return registryData{}, false, false, err
 	}
 	data = registryData{Version: registryVersion, SortMode: SortRecent, Projects: []Record{}}
 	migrated, err := registry.importLegacyBooksLocked(&data)
 	if err != nil {
-		return registryData{}, false, err
+		return registryData{}, false, false, err
 	}
-	return data, migrated, nil
+	return data, migrated, false, nil
 }
 
 func (registry *Registry) assignLegacyProjectLocations(data *registryData) error {

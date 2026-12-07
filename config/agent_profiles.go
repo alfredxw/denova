@@ -219,26 +219,129 @@ func loadAgentProfileSettingsLocked(dataDir string) (Settings, bool, error) {
 // loadUserSettingsWithProfiles returns one serialized snapshot spanning the
 // legacy user config and the Agent Profile files that replaced its Agent fields.
 func loadUserSettingsWithProfiles(dataDir string) (Settings, error) {
-	if err := EnsureAgentProfiles(dataDir); err != nil {
-		return Settings{}, err
+	settings, _, err := loadUserSettingsWithProfilesAndRevision(dataDir)
+	return settings, err
+}
+
+// loadUserSettingsWithProfilesAndRevision performs profile initialization,
+// settings decoding, and revision hashing under one lock with a single pass
+// over each profile file.
+func loadUserSettingsWithProfilesAndRevision(dataDir string) (Settings, string, error) {
+	dataDir = strings.TrimSpace(dataDir)
+	if dataDir == "" {
+		return Settings{}, "", errors.New("Agent Profile data directory is required")
 	}
-	lock := flock.New(agentProfilesLockPath(dataDir))
+	lockPath := agentProfilesLockPath(dataDir)
+	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
+		return Settings{}, "", fmt.Errorf("create Agent Profile runtime directory: %w", err)
+	}
+	lock := flock.New(lockPath)
 	if err := lock.Lock(); err != nil {
-		return Settings{}, fmt.Errorf("lock user settings for reading: %w", err)
+		return Settings{}, "", fmt.Errorf("lock user settings for reading: %w", err)
 	}
 	defer func() { _ = lock.Unlock() }()
-	plain, err := ReadSettingsFile(UserConfigPath(dataDir))
+	if err := ensureAgentProfilesLocked(dataDir); err != nil {
+		return Settings{}, "", err
+	}
+	plain, plainRevision, err := readSettingsFileWithRevision(UserConfigPath(dataDir))
 	if err != nil {
-		return Settings{}, err
+		return Settings{}, "", err
 	}
-	profiles, ready, err := loadAgentProfileSettingsLocked(dataDir)
+	root := AgentProfilesRoot(dataDir)
+	files, byAbsPath, err := readAgentProfileBytes(root)
 	if err != nil {
-		return Settings{}, err
+		return Settings{}, "", err
 	}
-	if ready {
-		plain = mergeAgentProfileLayer(plain, profiles)
+	profiles, err := loadAgentProfileSettingsFromMap(root, files, byAbsPath)
+	if err != nil {
+		return Settings{}, "", err
 	}
-	return plain, nil
+	plain = mergeAgentProfileLayer(plain, profiles)
+	revision := userSettingsFilesRevision(revisionfile.Snapshot{Revision: plainRevision}, files)
+	return plain, revision, nil
+}
+
+func readAgentProfileBytes(root string) (map[string]revisionfile.Snapshot, map[string][]byte, error) {
+	files := make(map[string]revisionfile.Snapshot, len(fixedAgentProfiles)+1)
+	byAbsPath := make(map[string][]byte, len(fixedAgentProfiles)+1)
+	for _, dir := range []string{"main", "custom", "subagents"} {
+		dirPath := filepath.Join(root, dir)
+		entries, err := os.ReadDir(dirPath)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		for _, entry := range entries {
+			if entry.IsDir() || !strings.EqualFold(filepath.Ext(entry.Name()), ".toml") || entry.Type()&os.ModeSymlink != 0 {
+				continue
+			}
+			absPath := filepath.Join(dirPath, entry.Name())
+			content, readErr := os.ReadFile(absPath)
+			if errors.Is(readErr, fs.ErrNotExist) {
+				continue
+			}
+			if readErr != nil {
+				return nil, nil, readErr
+			}
+			relPath := dir + "/" + entry.Name()
+			files[relPath] = revisionfile.Snapshot{Content: content, Exists: true}
+			byAbsPath[absPath] = content
+		}
+	}
+	return files, byAbsPath, nil
+}
+
+func loadAgentProfileSettingsFromMap(root string, files map[string]revisionfile.Snapshot, byAbsPath map[string][]byte) (Settings, error) {
+	settings := Settings{}
+	defaultsPath := filepath.Join(root, "main", agentProfileDefaultsFilename)
+	if content, ok := byAbsPath[defaultsPath]; ok {
+		document, decodeErr := decodeAgentProfileDefaults(defaultsPath, content)
+		if decodeErr != nil {
+			slog.Warn("[config/agent_profiles.go] ignored invalid Agent Profile defaults", "path", defaultsPath, "error", decodeErr)
+		} else {
+			applyAgentProfileDefaults(&settings, document)
+		}
+	}
+	for _, profile := range fixedAgentProfiles {
+		path := filepath.Join(root, "main", profile.Filename)
+		content, ok := byAbsPath[path]
+		if !ok {
+			continue
+		}
+		document, err := decodeMainAgentProfile(path, content, profile.Kind)
+		if err != nil {
+			slog.Warn("[config/agent_profiles.go] ignored invalid main Agent Profile", "path", path, "error", err)
+			continue
+		}
+		if err := applyMainAgentProfile(&settings, document, profile.Kind); err != nil {
+			slog.Warn("[config/agent_profiles.go] ignored invalid main Agent Profile", "path", path, "error", err)
+		}
+	}
+	for relPath, snapshot := range files {
+		switch {
+		case strings.HasPrefix(relPath, "custom/"):
+			absPath := filepath.Join(root, filepath.FromSlash(relPath))
+			agent, decodeErr := decodeCustomAgentProfile(absPath, snapshot.Content)
+			if decodeErr != nil {
+				slog.Warn("[config/agent_profiles.go] ignored invalid Custom Main Agent Profile", "path", absPath, "error", decodeErr)
+				continue
+			}
+			settings.CustomAgents = append(settings.CustomAgents, agent)
+		case strings.HasPrefix(relPath, "subagents/"):
+			absPath := filepath.Join(root, filepath.FromSlash(relPath))
+			agent, decodeErr := decodeSubAgentProfile(absPath, snapshot.Content)
+			if decodeErr != nil {
+				slog.Warn("[config/agent_profiles.go] ignored invalid SubAgent Profile", "path", absPath, "error", decodeErr)
+				continue
+			}
+			settings.SubAgents = append(settings.SubAgents, agent)
+		}
+	}
+	sort.Slice(settings.CustomAgents, func(i, j int) bool { return settings.CustomAgents[i].ID < settings.CustomAgents[j].ID })
+	sort.Slice(settings.SubAgents, func(i, j int) bool { return settings.SubAgents[i].ID < settings.SubAgents[j].ID })
+	return sanitizeEditableSettings(settings), nil
 }
 
 func loadAgentProfileSettingsFromRoot(root string) (Settings, error) {

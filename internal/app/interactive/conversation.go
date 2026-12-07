@@ -8,7 +8,6 @@ import (
 	"sync"
 
 	"denova/config"
-	"denova/internal/agents"
 	agentcontext "denova/internal/agents/context"
 	"denova/internal/agents/prompts"
 	agentrun "denova/internal/agents/run"
@@ -40,9 +39,6 @@ type Conversation struct {
 	lastTurn                    *interactive.TurnEvent
 	lastStateReady              bool
 	lastSources                 string
-	lastContextSources          []interactiveContextSource
-	lastContextLedgerParts      []agentcontext.AuditPart
-	stableLeadingMessage        string
 	assistantMetadata           session.MessageMetadata
 	displayEvents               []interactive.DisplayEvent
 	modelContextMessages        []interactive.ModelContextMessage
@@ -449,20 +445,7 @@ func (c *Conversation) effectiveTurnState(storyCtx interactive.StoryContext) (in
 type interactiveModelContextCommitState struct {
 	storyContext         interactive.StoryContext
 	baseParentID         *string
-	sourceSummary        string
-	contextSources       []interactiveContextSource
-	contextLedgerParts   []agentcontext.AuditPart
-	stableLeadingMessage string
-}
-
-// StableLeadingMessage returns the stable prefix captured by AssembleModelContext.
-// Callers use it only when validating a manually prepared compaction candidate.
-func StableLeadingMessage(commitState any) (string, bool) {
-	state, ok := commitState.(interactiveModelContextCommitState)
-	if !ok {
-		return "", false
-	}
-	return state.stableLeadingMessage, true
+	sourceSummary string
 }
 
 func (c *Conversation) AssembleModelContext(ctx context.Context, originalMessage string, input agentcontext.ModelContextInput) (agentcontext.ModelContextResult, error) {
@@ -619,7 +602,6 @@ func (c *Conversation) AssembleModelContext(ctx context.Context, originalMessage
 		return agentcontext.ModelContextResult{}, err
 	}
 	history = assembled.Messages
-	stableLeadingMessage := ""
 	residentVisible := residentLore
 	for _, fragment := range assembled.Fragments {
 		if fragment.Source == "interactive.resident_lore" {
@@ -632,9 +614,6 @@ func (c *Conversation) AssembleModelContext(ctx context.Context, originalMessage
 				return agentcontext.ModelContextResult{}, fmt.Errorf("%s", i18n.New(locale).T("lore.index.contextTooLarge", "limit", fragment.Limit))
 			}
 			residentVisible = fragment.Content
-			if fragment.Included && fragment.Content != "" {
-				stableLeadingMessage = agentcontext.StandaloneMessage(fragment.Title, fragment.Content, "")
-			}
 			break
 		}
 	}
@@ -649,7 +628,6 @@ func (c *Conversation) AssembleModelContext(ctx context.Context, originalMessage
 	}
 	sourceParts = resolveInteractiveContextSources(sourceParts, history)
 	sourceSummary := interactiveContextSourceListSummary(sourceParts, assembled.Fragments)
-	contextLedgerParts := interactiveContextLedgerParts(sourceParts, history, c.ToolResultContextPolicy())
 	slog.InfoContext(ctx, fmt.Sprintf(
 		"[interactive-agent] context composition story_id=%s branch_id=%s story_title=%s origin=%s teller_id=%s planning_template_id=%s teller_slots=%s teller_turn_context=%s history_checkpoint=%s branch_plan=%s turns=%d model_turns=%d history=%s turn_instruction=%s sources=%s",
 		c.storyID,
@@ -673,8 +651,6 @@ func (c *Conversation) AssembleModelContext(ctx context.Context, originalMessage
 		Context:  assembled,
 		CommitState: interactiveModelContextCommitState{
 			storyContext: storyCtx, baseParentID: baseParentID, sourceSummary: sourceSummary,
-			contextSources: cloneInteractiveContextSources(sourceParts), contextLedgerParts: contextLedgerParts,
-			stableLeadingMessage: stableLeadingMessage,
 		},
 	}, nil
 }
@@ -702,9 +678,6 @@ func (c *Conversation) CommitModelInput(ctx context.Context, _ string, assembled
 	c.refreshOpeningStateSchema(state.storyContext)
 	c.mu.Lock()
 	c.lastSources = state.sourceSummary
-	c.lastContextSources = cloneInteractiveContextSources(state.contextSources)
-	c.lastContextLedgerParts = append([]agentcontext.AuditPart(nil), state.contextLedgerParts...)
-	c.stableLeadingMessage = state.stableLeadingMessage
 	c.mu.Unlock()
 	return nil
 }
@@ -765,29 +738,6 @@ func (c *Conversation) ContextSourceSummary() string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.lastSources
-}
-
-func (c *Conversation) ContextLedgerParts() []agentcontext.AuditPart {
-	if c == nil {
-		return nil
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return append([]agentcontext.AuditPart(nil), c.lastContextLedgerParts...)
-}
-
-func (c *Conversation) ContextLedgerPartsForMessages(messages []*agents.Message) []agentcontext.AuditPart {
-	if c == nil {
-		return nil
-	}
-	c.mu.Lock()
-	sources := cloneInteractiveContextSources(c.lastContextSources)
-	c.mu.Unlock()
-	parts := interactiveContextLedgerParts(sources, messages, c.ToolResultContextPolicy())
-	c.mu.Lock()
-	c.lastContextLedgerParts = append([]agentcontext.AuditPart(nil), parts...)
-	c.mu.Unlock()
-	return parts
 }
 
 func (c *Conversation) RunTraceMetadata() agentrun.TraceMetadata {

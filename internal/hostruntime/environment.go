@@ -42,15 +42,30 @@ type EnvironmentSnapshot struct {
 	Shell       string
 }
 
+type environmentCaptureCall struct {
+	done     chan struct{}
+	cancel   context.CancelFunc
+	waiters  int
+	snapshot EnvironmentSnapshot
+	err      error
+}
+
 var snapshotCache = struct {
 	sync.Mutex
-	values map[string]EnvironmentSnapshot
-}{values: make(map[string]EnvironmentSnapshot)}
+	values   map[string]EnvironmentSnapshot
+	inflight map[string]*environmentCaptureCall
+}{
+	values:   make(map[string]EnvironmentSnapshot),
+	inflight: make(map[string]*environmentCaptureCall),
+}
 
 // Resolve returns an immutable process environment snapshot. Windows remains
 // unchanged; Unix Auto mode captures one login-shell snapshot per process and
-// configuration key.
+// configuration key, coalescing concurrent captures for the same key.
 func ResolveEnvironment(ctx context.Context, options EnvironmentOptions) (EnvironmentSnapshot, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	mode := normalizeMode(options.Mode)
 	if runtime.GOOS == "windows" || mode == EnvironmentProcess {
 		return EnvironmentSnapshot{Environment: normalizedEnvironment(os.Environ())}, nil
@@ -68,18 +83,55 @@ func ResolveEnvironment(ctx context.Context, options EnvironmentOptions) (Enviro
 	}
 	key := string(mode) + "\x00" + shell + "\x00" + home
 	snapshotCache.Lock()
-	cached, ok := snapshotCache.values[key]
-	snapshotCache.Unlock()
-	if ok {
+	if cached, ok := snapshotCache.values[key]; ok {
+		snapshotCache.Unlock()
 		return cloneSnapshot(cached), nil
 	}
-	snapshot, captureErr := capture(ctx, shell, home, os.Environ())
-	if captureErr == nil {
-		snapshotCache.Lock()
-		snapshotCache.values[key] = cloneSnapshot(snapshot)
-		snapshotCache.Unlock()
+	call, running := snapshotCache.inflight[key]
+	if !running {
+		captureCtx, cancel := context.WithCancel(context.Background())
+		call = &environmentCaptureCall{done: make(chan struct{}), cancel: cancel}
+		snapshotCache.inflight[key] = call
+		baseEnv := os.Environ()
+		go func(current *environmentCaptureCall) {
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					slog.Error("[internal/hostruntime/environment.go] panic while capturing login-shell environment",
+						"shell", shell, "panic", recovered)
+					current.err = fmt.Errorf("capture exported environment with %s panicked: %v", shell, recovered)
+				}
+				current.cancel()
+				snapshotCache.Lock()
+				if current.err == nil {
+					snapshotCache.values[key] = cloneSnapshot(current.snapshot)
+				}
+				if snapshotCache.inflight[key] == current {
+					delete(snapshotCache.inflight, key)
+				}
+				snapshotCache.Unlock()
+				close(current.done)
+			}()
+			current.snapshot, current.err = capture(captureCtx, shell, home, baseEnv)
+		}(call)
 	}
-	return snapshot, captureErr
+	call.waiters++
+	snapshotCache.Unlock()
+
+	select {
+	case <-call.done:
+		if call.err != nil {
+			return EnvironmentSnapshot{}, call.err
+		}
+		return cloneSnapshot(call.snapshot), nil
+	case <-ctx.Done():
+		snapshotCache.Lock()
+		call.waiters--
+		if call.waiters == 0 {
+			call.cancel()
+		}
+		snapshotCache.Unlock()
+		return EnvironmentSnapshot{}, ctx.Err()
+	}
 }
 
 // resolveConfiguredLoginShell treats a persisted host path as a preference,
@@ -139,8 +191,8 @@ func capture(ctx context.Context, shell, home string, base []string) (Environmen
 	command.Stdout = &limitedBuffer{buffer: &stdout, limit: maxSnapshotBytes}
 	command.Stderr = &limitedBuffer{buffer: &stderr, limit: maxSnapshotBytes}
 	if err := command.Run(); err != nil {
-		if errors.Is(err, exec.ErrWaitDelay) {
-			// The shell exited, so CommandContext may never have called Cancel.
+		if command.Process != nil && command.Cancel != nil {
+			// Kill orphaned descendants even when the shell exits before ctx expires.
 			_ = command.Cancel()
 		}
 		return EnvironmentSnapshot{}, fmt.Errorf("capture exported environment with %s: %w%s", shell, err, boundedStderr(stderr.String()))

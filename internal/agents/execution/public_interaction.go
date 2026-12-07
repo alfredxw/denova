@@ -65,19 +65,3 @@ func (runtime *Runtime) ResolveAsk(
 	}
 	return agentconversation.ProjectAskResolution(request, resolution, cancelReason), nil
 }
-
-// ResolvePermission maps the existing tool-approval action IDs to the public
-// typed response before durable admission.
-func (runtime *Runtime) ResolvePermission(ctx context.Context, options agentrun.Options, interactionID, optionID string) error {
-	choice := agentinteraction.PermissionChoice("")
-	switch strings.TrimSpace(optionID) {
-	case session.ToolApprovalAllowOnceOptionID:
-		choice = agentinteraction.PermissionAllowOnce
-	case session.ToolApprovalAllowWorkspaceOptionID:
-		choice = agentinteraction.PermissionRemember
-	case session.ToolApprovalDenyOptionID:
-		choice = agentinteraction.PermissionDeny
-	}
-	_, _, err := runtime.ResolveInteraction(ctx, options, interactionID, agentinteraction.InteractionResponse{Permission: choice})
-	return err
-}

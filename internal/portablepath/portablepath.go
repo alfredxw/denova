@@ -33,16 +33,90 @@ func NormalizeComponent(value string) (string, error) {
 	return value, nil
 }
 
+func isASCII(value string) bool {
+	for i := 0; i < len(value); i++ {
+		if value[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
+}
+
+func foldASCII(value string) string {
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if c >= 'A' && c <= 'Z' {
+			buf := []byte(value)
+			buf[i] = c + ('a' - 'A')
+			for j := i + 1; j < len(buf); j++ {
+				if buf[j] >= 'A' && buf[j] <= 'Z' {
+					buf[j] += 'a' - 'A'
+				}
+			}
+			return string(buf)
+		}
+	}
+	return value
+}
+
+func equalFoldASCII(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := 0; i < len(a); i++ {
+		ca, cb := a[i], b[i]
+		if ca == cb {
+			continue
+		}
+		if ca >= 'A' && ca <= 'Z' {
+			ca += 'a' - 'A'
+		}
+		if cb >= 'A' && cb <= 'Z' {
+			cb += 'a' - 'A'
+		}
+		if ca != cb {
+			return false
+		}
+	}
+	return true
+}
+
+func equalFoldComponent(entryName, component, foldedComponent string, componentASCII bool) bool {
+	if entryName == component {
+		return true
+	}
+	if componentASCII && isASCII(entryName) {
+		return equalFoldASCII(entryName, component)
+	}
+	return FoldKey(entryName) == foldedComponent
+}
+
 func Validate(relative string) error {
 	if relative == "" || relative == "." || len(relative) > MaxRelativePathBytes ||
-		strings.Contains(relative, `\`) || !utf8.ValidString(relative) || !fs.ValidPath(relative) {
+		strings.Contains(relative, `\`) || !fs.ValidPath(relative) {
 		return fmt.Errorf("path is not a portable slash-relative path: %q", relative)
 	}
-	if norm.NFC.String(relative) != relative {
-		return fmt.Errorf("path is not Unicode NFC normalized: %q", relative)
+	ascii := isASCII(relative)
+	if !ascii {
+		if !utf8.ValidString(relative) {
+			return fmt.Errorf("path is not a portable slash-relative path: %q", relative)
+		}
+		if norm.NFC.String(relative) != relative {
+			return fmt.Errorf("path is not Unicode NFC normalized: %q", relative)
+		}
 	}
-	for _, component := range strings.Split(relative, "/") {
-		if err := ValidateComponent(component); err != nil {
+	start := 0
+	for start <= len(relative) {
+		slash := strings.IndexByte(relative[start:], '/')
+		var component string
+		if slash < 0 {
+			component = relative[start:]
+			start = len(relative) + 1
+		} else {
+			component = relative[start : start+slash]
+			start += slash + 1
+		}
+		if err := validateComponent(component, ascii); err != nil {
 			return fmt.Errorf("path component %q: %w", component, err)
 		}
 	}
@@ -50,14 +124,23 @@ func Validate(relative string) error {
 }
 
 func ValidateComponent(component string) error {
-	if component == "" || component == "." || component == ".." || !utf8.ValidString(component) {
+	return validateComponent(component, isASCII(component))
+}
+
+func validateComponent(component string, ascii bool) error {
+	if component == "" || component == "." || component == ".." {
 		return fmt.Errorf("filename is empty, invalid UTF-8, or reserved")
 	}
 	if len(component) > MaxComponentBytes {
 		return fmt.Errorf("filename exceeds %d bytes", MaxComponentBytes)
 	}
-	if norm.NFC.String(component) != component {
-		return fmt.Errorf("filename is not Unicode NFC normalized")
+	if !ascii {
+		if !utf8.ValidString(component) {
+			return fmt.Errorf("filename is empty, invalid UTF-8, or reserved")
+		}
+		if norm.NFC.String(component) != component {
+			return fmt.Errorf("filename is not Unicode NFC normalized")
+		}
 	}
 	if strings.ContainsAny(component, `<>:"/\|?*`) {
 		return fmt.Errorf("filename contains a cross-platform reserved character")
@@ -81,7 +164,26 @@ func ValidateComponent(component string) error {
 }
 
 func FoldKey(component string) string {
+	if isASCII(component) {
+		return foldASCII(component)
+	}
 	return fold.String(norm.NFC.String(component))
+}
+
+func readDirUnsorted(directory string) ([]fs.DirEntry, error) {
+	file, err := os.Open(directory)
+	if err != nil {
+		return nil, err
+	}
+	entries, readErr := file.ReadDir(-1)
+	closeErr := file.Close()
+	if readErr != nil {
+		return nil, readErr
+	}
+	if closeErr != nil {
+		return nil, closeErr
+	}
+	return entries, nil
 }
 
 // CheckDirectory checks one root without enumerating its contents.
@@ -109,58 +211,125 @@ func CheckNoCollision(root, relative string) error {
 		}
 		return err
 	}
-	current := filepath.Clean(root)
-	components := strings.Split(relative, "/")
-	for index, component := range components {
-		entries, err := os.ReadDir(current)
-		if os.IsNotExist(err) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		key := FoldKey(component)
-		matched := ""
-		for _, entry := range entries {
-			if FoldKey(entry.Name()) != key {
-				continue
-			}
-			if matched != "" && matched != entry.Name() {
-				return fmt.Errorf("portable filename collision between %q and %q", matched, entry.Name())
-			}
-			matched = entry.Name()
-			if index < len(components)-1 && !entry.IsDir() {
-				return fmt.Errorf("portable path parent is not a directory: %s", filepath.Join(current, entry.Name()))
-			}
-		}
-		if matched == "" {
-			return nil
-		}
-		if matched != component {
-			return fmt.Errorf("portable filename collision between %q and %q", matched, component)
-		}
-		current = filepath.Join(current, component)
-	}
-	return nil
+	_, err := checkRelative(filepath.Clean(root), relative, nil)
+	return err
 }
 
 // CheckPath validates an existing or new operation target without walking its
 // descendants. Existing leaves must be ordinary directories or regular files.
 func CheckPath(root, relative string) error {
-	if err := CheckNoCollision(root, relative); err != nil {
-		return err
-	}
-	info, err := os.Lstat(filepath.Join(root, filepath.FromSlash(relative)))
-	if os.IsNotExist(err) {
+	return CheckPaths(root, relative)
+}
+
+// CheckPaths validates one or more sibling or nested relative paths under root,
+// reading each visited directory at most once during the call.
+func CheckPaths(root string, relatives ...string) error {
+	if len(relatives) == 0 {
 		return nil
 	}
-	if err != nil {
+	for _, relative := range relatives {
+		if err := Validate(relative); err != nil {
+			return err
+		}
+	}
+	if err := CheckDirectory(root); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
 		return err
 	}
-	if info.Mode()&os.ModeSymlink != 0 || (!info.IsDir() && !info.Mode().IsRegular()) {
-		return fmt.Errorf("portable path contains a symbolic link or special file: %s", relative)
+	cleanRoot := filepath.Clean(root)
+	var dirCache map[string][]fs.DirEntry
+	if len(relatives) > 1 {
+		dirCache = make(map[string][]fs.DirEntry, len(relatives))
+	}
+	for _, relative := range relatives {
+		leaf, err := checkRelative(cleanRoot, relative, dirCache)
+		if err != nil {
+			return err
+		}
+		if leaf == nil {
+			continue
+		}
+		modeType := leaf.Type()
+		if modeType&os.ModeSymlink != 0 || (!modeType.IsDir() && !modeType.IsRegular()) {
+			return fmt.Errorf("portable path contains a symbolic link or special file: %s", relative)
+		}
 	}
 	return nil
+}
+
+func checkRelative(cleanRoot, relative string, dirCache map[string][]fs.DirEntry) (fs.DirEntry, error) {
+	current := cleanRoot
+	var leaf fs.DirEntry
+	start := 0
+	for start <= len(relative) {
+		slash := strings.IndexByte(relative[start:], '/')
+		var component string
+		isLeaf := slash < 0
+		if isLeaf {
+			component = relative[start:]
+			start = len(relative) + 1
+		} else {
+			component = relative[start : start+slash]
+			start += slash + 1
+		}
+		var entries []fs.DirEntry
+		var ok bool
+		if dirCache != nil {
+			entries, ok = dirCache[current]
+		}
+		if !ok {
+			var err error
+			entries, err = readDirUnsorted(current)
+			if os.IsNotExist(err) {
+				return nil, nil
+			}
+			if err != nil {
+				return nil, err
+			}
+			if dirCache != nil {
+				dirCache[current] = entries
+			}
+		}
+		componentASCII := isASCII(component)
+		foldedKey := ""
+		if !componentASCII {
+			foldedKey = FoldKey(component)
+		}
+		matched := ""
+		var matchedEntry fs.DirEntry
+		for _, entry := range entries {
+			name := entry.Name()
+			if !componentASCII || !isASCII(name) {
+				if foldedKey == "" {
+					foldedKey = FoldKey(component)
+				}
+			}
+			if !equalFoldComponent(name, component, foldedKey, componentASCII) {
+				continue
+			}
+			if matched != "" && matched != name {
+				return nil, fmt.Errorf("portable filename collision between %q and %q", matched, name)
+			}
+			matched = name
+			matchedEntry = entry
+			if !isLeaf && !entry.IsDir() {
+				return nil, fmt.Errorf("portable path parent is not a directory: %s", filepath.Join(current, name))
+			}
+		}
+		if matched == "" {
+			return nil, nil
+		}
+		if matched != component {
+			return nil, fmt.Errorf("portable filename collision between %q and %q", matched, component)
+		}
+		if isLeaf {
+			leaf = matchedEntry
+		}
+		current = filepath.Join(current, component)
+	}
+	return leaf, nil
 }
 
 // PreflightTree validates an existing movable tree without changing it.

@@ -151,12 +151,6 @@ export async function uploadBookCover(path: string, file: File): Promise<BookCov
   })
 }
 
-export async function exportBook(input: { path: string; format: BookExportFormat } & BookExportScope): Promise<BookExportFile> {
-  const params = buildBookExportParams(input)
-  params.set('path', input.path)
-  return fetchBookExportFile(`/api/books/export?${params.toString()}`, input.format)
-}
-
 export function buildBookExportParams(input: { format: BookExportFormat } & BookExportScope): URLSearchParams {
   const params = new URLSearchParams({ format: input.format })
   if (input.target) params.set('target', input.target)

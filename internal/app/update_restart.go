@@ -88,11 +88,6 @@ func (a *App) updateWorkActiveLocked(ctx context.Context) (bool, error) {
 			return true, nil
 		}
 	}
-	for task := range a.projectTasks {
-		if !task.Finished() {
-			return true, nil
-		}
-	}
 	active, err := a.executionRuntime.ActiveSessions(ctx)
 	return active != 0, err
 }

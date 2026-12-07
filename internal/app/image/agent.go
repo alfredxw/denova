@@ -62,18 +62,6 @@ type imageAgentRunHooks struct {
 	OnInteractiveImage func(*imageasset.InteractiveResult) error
 }
 
-func (service *Service) GenerateWithAgent(ctx context.Context, req AgentGenerateRequest) (AgentGenerateResult, error) {
-	if err := validateAgentCommandID(req.CommandID); err != nil {
-		return AgentGenerateResult{}, err
-	}
-	runtime, err := service.AcquireRuntime(ctx, "")
-	if err != nil {
-		return AgentGenerateResult{}, err
-	}
-	defer runtime.Release()
-	return service.generateWithAgent(runtime, req)
-}
-
 // GenerateProjectWithAgent runs one Image Agent request against an explicit
 // Project without depending on the foreground writing workspace.
 func (service *Service) GenerateProjectWithAgent(ctx context.Context, projectID string, req AgentGenerateRequest) (AgentGenerateResult, error) {

@@ -85,24 +85,6 @@ func (context *ModelContext) TakeContextNormalization() (ContextNormalizationMet
 	return metrics, present
 }
 
-type contextMaintenanceCommittedKey struct{}
-
-func ContextWithMaintenanceCommitted(ctx context.Context) context.Context {
-	return context.WithValue(ctx, contextMaintenanceCommittedKey{}, true)
-}
-
-// ContextMaintenanceCommitted reports that Agent already published a durable
-// checkpoint during this native loop. Reversible maintenance middleware must
-// leave subsequent model calls unchanged so one run cannot publish competing
-// context projections.
-func ContextMaintenanceCommitted(ctx context.Context) bool {
-	if ctx == nil {
-		return false
-	}
-	committed, _ := ctx.Value(contextMaintenanceCommittedKey{}).(bool)
-	return committed
-}
-
 // RunContext is mutable once at the beginning of a run.
 type RunContext struct {
 	Instruction string

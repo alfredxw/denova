@@ -82,12 +82,5 @@ func (a *App) applyIdleResourcePlan(ctx context.Context, service *resourceexchan
 			return resourceexchange.Installation{}, resourceexchange.ErrResourcesBusy
 		}
 	}
-	for task := range a.projectTasks {
-		select {
-		case <-task.Done():
-		default:
-			return resourceexchange.Installation{}, resourceexchange.ErrResourcesBusy
-		}
-	}
 	return service.Apply(ctx, id)
 }

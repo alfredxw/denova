@@ -339,20 +339,6 @@ func appendFragmentNote(note, value string) string {
 	return note + "; " + value
 }
 
-func sourceFromFragment(fragment Fragment) Source {
-	return Source{
-		Source:    fragment.Source,
-		Title:     fragment.Title,
-		Purpose:   fragment.Purpose,
-		Content:   fragment.Content,
-		Placement: fragment.Placement,
-		Limit:     fragment.Limit,
-		Included:  fragment.Included,
-		Truncated: fragment.Truncated,
-		Note:      fragment.Note,
-	}
-}
-
 func ledgerPartForFragment(fragment Fragment, previewChars, maxMetadataFieldBytes int) LedgerPart {
 	preview, _ := truncateMetadataField(Preview(fragment.Content, previewChars), maxMetadataFieldBytes)
 	return LedgerPart{

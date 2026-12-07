@@ -15,7 +15,6 @@ const sidebar = {
   'sidebar.move': '移动',
   'sidebar.delete': '删除',
   'sidebar.moreActions': '更多操作',
-  'sidebar.special.ideas': '灵感',
   'sidebar.filePath': '文件路径',
   'sidebar.dirPath': '目录路径',
   'sidebar.newName': '新名称',
@@ -34,9 +33,6 @@ const sidebar = {
   'sidebar.openInReference': '在对照屏打开',
   'sidebar.referenceToChat': '引用到 Chat',
   'sidebar.revealInProjectFiles': '在项目文件中显示',
-  'sidebar.copySelected': '复制选中 {{count}} 项',
-  'sidebar.moveSelected': '移动选中 {{count}} 项',
-  'sidebar.deleteSelected': '删除选中 {{count}} 项',
 } as const
 
 export default sidebar

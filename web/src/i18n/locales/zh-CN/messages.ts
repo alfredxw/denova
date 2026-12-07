@@ -12,7 +12,6 @@ const messages = {
   'messages.loadFailed': '消息加载失败',
   'messages.readFailed': '消息已读状态保存失败',
   'messages.markAllRead': '全部已读',
-  'messages.noSummary': '暂无摘要',
   'messages.unreleased': '未发布更新',
   'messages.changelogTitle': 'Denova {{version}}',
   'messages.type.changelog': '更新',

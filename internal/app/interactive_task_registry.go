@@ -314,26 +314,6 @@ type interactiveTaskRun struct {
 	recoveryActions map[string]agentrun.CommandReceipt
 }
 
-func (s *InteractiveAppService) bindActiveInteractiveTask(task *apptask.Task, info InteractiveTaskInfo) bool {
-	if s == nil || s.app == nil || task == nil {
-		return false
-	}
-	info.TaskID = task.ID()
-	info.Workspace = strings.TrimSpace(info.Workspace)
-	info.StoryID = strings.TrimSpace(info.StoryID)
-	info.BranchID = strings.TrimSpace(info.BranchID)
-	info.RegenerateFromTurnID = strings.TrimSpace(info.RegenerateFromTurnID)
-
-	a := s.app
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if info.Workspace == "" || a.workspace != info.Workspace {
-		return false
-	}
-	a.activeInteractiveRun = &interactiveTaskRun{task: task, info: info}
-	return true
-}
-
 // ActiveInteractiveTaskFor returns the reconnectable task only when the
 // current workspace, story, and branch all match the request.
 func (a *App) ActiveInteractiveTaskFor(storyID, branchID string) (*apptask.Task, InteractiveTaskInfo) {

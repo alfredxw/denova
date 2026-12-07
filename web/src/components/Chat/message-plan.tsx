@@ -6,7 +6,8 @@ import { useTranslation } from 'react-i18next'
 import type { ChatMessage, ChatPlanAction, ContextCompactionChatMessage, ProposedPlanChatMessage } from '@/lib/api'
 import { useBottomScrollLock } from '@/hooks/useBottomScrollLock'
 import { Button } from '@/components/ui/button'
-import { Plan, PlanContent, PlanHeader } from '@/components/ai-elements/plan'
+import { Card, CardContent, CardHeader } from '@/components/ui/card'
+import { Collapsible, CollapsibleContent } from '@/components/ui/collapsible'
 import { planDisplayContent } from '@/lib/plan-mode'
 import { MarkdownContent } from './message-content'
 
@@ -189,18 +190,22 @@ function planActionStatusText(t: ReturnType<typeof useTranslation>['t'], action:
 function PlanShell({ icon, title, badge, children }: { icon: ReactNode; title: string; badge?: string; children: ReactNode }) {
   return (
     <div className="flex justify-start">
-      <Plan defaultOpen className="w-full overflow-hidden rounded-lg border border-[var(--nova-border)] bg-[var(--nova-surface)] text-xs shadow-[var(--nova-shadow)] backdrop-blur">
-        <PlanHeader className="flex-row items-center gap-2 border-b border-[var(--nova-border)] px-3 py-2.5">
-          <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-[var(--nova-border)] bg-[var(--nova-surface-2)] text-[var(--nova-text-muted)]">
-            {icon}
-          </span>
-          <span className="min-w-0 flex-1 text-sm font-medium text-[var(--nova-text)]">{title}</span>
-          {badge && <span className="rounded-full border border-[var(--nova-border)] bg-[var(--nova-surface-2)] px-1.5 py-0.5 text-[10px] text-[var(--nova-text-faint)]">{badge}</span>}
-        </PlanHeader>
-        <PlanContent className="px-3 py-3">
-          {children}
-        </PlanContent>
-      </Plan>
+      <Collapsible asChild defaultOpen data-slot="plan">
+        <Card className="w-full overflow-hidden rounded-lg border border-[var(--nova-border)] bg-[var(--nova-surface)] text-xs shadow-[var(--nova-shadow)] backdrop-blur">
+          <CardHeader data-slot="plan-header" className="flex flex-row items-center justify-between gap-2 border-b border-[var(--nova-border)] px-3 py-2.5">
+            <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-[var(--nova-border)] bg-[var(--nova-surface-2)] text-[var(--nova-text-muted)]">
+              {icon}
+            </span>
+            <span className="min-w-0 flex-1 text-sm font-medium text-[var(--nova-text)]">{title}</span>
+            {badge && <span className="rounded-full border border-[var(--nova-border)] bg-[var(--nova-surface-2)] px-1.5 py-0.5 text-[10px] text-[var(--nova-text-faint)]">{badge}</span>}
+          </CardHeader>
+          <CollapsibleContent asChild>
+            <CardContent data-slot="plan-content" className="px-3 py-3">
+              {children}
+            </CardContent>
+          </CollapsibleContent>
+        </Card>
+      </Collapsible>
     </div>
   )
 }

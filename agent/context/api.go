@@ -14,6 +14,3 @@ func IsContextStateMessage(message *schema.Message) bool {
 
 type ElisionPolicy = agenthistory.ElisionPolicy
 type ElisionMetrics = agenthistory.ElisionMetrics
-type CleanupReplacement = agenthistory.CleanupReplacement
-type CleanupMetrics = agenthistory.CleanupMetrics
-type CleanupState = agenthistory.CleanupState

@@ -57,26 +57,6 @@ func (e *RevisionConflictError) Unwrap() error {
 	return ErrRevisionConflict
 }
 
-// WithWorkspaces returns the same user-level automation store configured to
-// discover tasks from every registered workspacelayout. Paths are canonicalized and
-// deduplicated so aliases never create duplicate catalog entries.
-func (s *Store) WithWorkspaces(workspaces ...string) *Store {
-	if s == nil {
-		return s
-	}
-	seen := map[string]bool{}
-	s.knownWorkspaces = s.knownWorkspaces[:0]
-	for _, workspace := range workspaces {
-		canonical := canonicalStoreRoot(workspace)
-		if canonical == "" || seen[canonical] {
-			continue
-		}
-		seen[canonical] = true
-		s.knownWorkspaces = append(s.knownWorkspaces, canonical)
-	}
-	return s
-}
-
 // WithProjects configures every registered Project visible to a user-level
 // catalog. A stable Project ID keeps automation identity intact after relink.
 func (s *Store) WithProjects(projects ...ProjectLocation) *Store {
@@ -222,38 +202,6 @@ func (s *Store) ListForTarget(target ExecutionTarget) ([]Task, error) {
 
 // ListForTriggerEvaluation returns the tasks that should be evaluated for one
 // execution target. Unlike ListForTarget it also includes user-scoped tasks
-// when evaluating a workspace target: user-scoped automations carry no fixed
-// workspace, so their content triggers (chapter_batch / semantic) are evaluated
-// individually against each workspace and produce per-workspace inbox items and
-// trigger state.
-func (s *Store) ListForTriggerEvaluation(target ExecutionTarget) ([]Task, error) {
-	tasks, err := s.List()
-	if err != nil {
-		return nil, err
-	}
-	kind := strings.TrimSpace(target.Kind)
-	if kind == "" {
-		kind = TargetKindUser
-	}
-	workspace := canonicalStoreRoot(target.Workspace)
-	filtered := make([]Task, 0, len(tasks))
-	for _, task := range tasks {
-		if task.Target.Kind == kind {
-			if kind == TargetKindWorkspace && canonicalStoreRoot(task.Target.Workspace) != workspace {
-				continue
-			}
-			filtered = append(filtered, task)
-			continue
-		}
-		// When evaluating a workspace target, also include user-scoped tasks so
-		// their content triggers fire against that workspacelayout.
-		if kind == TargetKindWorkspace && task.Target.Kind == TargetKindUser {
-			filtered = append(filtered, task)
-		}
-	}
-	return filtered, nil
-}
-
 func (s *Store) Create(definition TaskDefinition) (Task, error) {
 	now := time.Now().UTC()
 	task := Task{
@@ -520,13 +468,6 @@ func CatalogTaskID(scope, workspace, taskID string) string {
 			Kind: TargetKindWorkspace, Workspace: canonicalStoreRoot(workspace),
 		},
 	})
-}
-
-func (s *Store) availableScopes() []string {
-	if strings.TrimSpace(s.workspace) == "" {
-		return []string{ScopeUser}
-	}
-	return []string{ScopeUser, ScopeWorkspace}
 }
 
 func (s *Store) readScopeLocked(scope string) ([]Task, error) {

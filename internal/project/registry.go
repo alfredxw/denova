@@ -78,7 +78,7 @@ func (registry *Registry) Get(id string) (Record, error) {
 	}
 	registry.mu.Lock()
 	defer registry.mu.Unlock()
-	data, changed, err := registry.loadOrMigrateLocked()
+	data, changed, err := registry.loadOrMigrateViewLocked()
 	if err != nil {
 		return Record{}, err
 	}
@@ -89,7 +89,7 @@ func (registry *Registry) Get(id string) (Record, error) {
 	}
 	for _, record := range data.Projects {
 		if record.ID == id {
-			return projectStatus(record), nil
+			return projectStatus(cloneRecord(record)), nil
 		}
 	}
 	return Record{}, fmt.Errorf("%w: %s", ErrNotFound, id)
@@ -148,7 +148,7 @@ func (registry *Registry) FindByPath(path string, includeArchived bool) (Record,
 	}
 	registry.mu.Lock()
 	defer registry.mu.Unlock()
-	data, changed, err := registry.loadOrMigrateLocked()
+	data, changed, err := registry.loadOrMigrateViewLocked()
 	if err != nil {
 		return Record{}, false, err
 	}
@@ -159,7 +159,7 @@ func (registry *Registry) FindByPath(path string, includeArchived bool) (Record,
 	}
 	for _, record := range data.Projects {
 		if samePath(record.WorkspacePath, canonical) && (includeArchived || record.ArchivedAt == nil) {
-			return projectStatus(record), true, nil
+			return projectStatus(cloneRecord(record)), true, nil
 		}
 	}
 	return Record{}, false, nil

@@ -6,11 +6,7 @@ import (
 	"strings"
 )
 
-const (
-	MaxEventCardDescriptionChars   = 8000
-	maxEventCardSummaryChars       = 240
-	maxEventCardContextSummaryByte = 900
-)
+const MaxEventCardDescriptionChars = 8000
 
 // EventPackage is one creator-editable collection of director event cards.
 type EventPackage struct {
@@ -88,14 +84,6 @@ func defaultEventCardMarkdown(event DirectorEvent) string {
 ## 避免生硬的约束
 
 %s`, details.Trigger, details.Fusion, details.Logic, details.Payoff, details.RewardCost, details.Guardrail))
-}
-
-func normalizeOrchestrationOption(value, fallback string) string {
-	value = strings.TrimSpace(value)
-	if value == "" {
-		return fallback
-	}
-	return value
 }
 
 func normalizeEventPackagesNoDefault(packages []EventPackage) []EventPackage {
@@ -214,64 +202,4 @@ func normalizeStateOpsUnbounded(ops []interactivestate.Op) []interactivestate.Op
 		result = append(result, op)
 	}
 	return result
-}
-
-func directorEventFromCard(card EventCard) DirectorEvent {
-	summary := eventCardSummaryFromMarkdown(card.DescriptionMarkdown, card.TypeName)
-	if summary == "" {
-		summary = card.TypeName
-	}
-	return DirectorEvent{
-		ID: card.ID, Name: card.TypeName, Category: firstNonEmpty(card.Category, "自定义事件"),
-		Status: "available", Enabled: true, Summary: summary, PublicSummary: summary,
-		Template:          card.DescriptionMarkdown,
-		NormalizedTrigger: firstNonEmpty(card.Category, card.TypeName, card.ID),
-		Intensity:         card.Intensity, CompatibleGenres: card.Tags, UserConfigured: true,
-		DirectorInstructionNote: fmt.Sprintf("Source event card: %s. The template contains trigger context, setting integration, progression, resolution and consequences, rewards and costs, and anti-forcing constraints.", card.TypeName),
-	}
-}
-
-func eventCardSummaryFromMarkdown(markdown, fallback string) string {
-	markdown = strings.TrimSpace(markdown)
-	if markdown == "" {
-		return truncateRunes(strings.TrimSpace(fallback), maxEventCardSummaryChars)
-	}
-	parts := make([]string, 0, 4)
-	inFence := false
-	for _, line := range strings.Split(markdown, "\n") {
-		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "```") {
-			inFence = !inFence
-			continue
-		}
-		if inFence || line == "" {
-			continue
-		}
-		cleaned := cleanMarkdownSummaryLine(line)
-		if cleaned == "" {
-			continue
-		}
-		parts = append(parts, cleaned)
-		if len(strings.Join(parts, " ")) >= maxEventCardSummaryChars {
-			break
-		}
-	}
-	return truncateRunes(strings.TrimSpace(strings.Join(parts, " ")), maxEventCardSummaryChars)
-}
-
-func cleanMarkdownSummaryLine(line string) string {
-	line = strings.TrimLeft(line, "#>-*+ 0123456789.")
-	line = strings.NewReplacer("**", "", "__", "", "`", "", "[", "", "]", "").Replace(line)
-	return strings.TrimSpace(line)
-}
-
-func truncateRunes(value string, maximum int) string {
-	if maximum <= 0 {
-		return ""
-	}
-	runes := []rune(value)
-	if len(runes) <= maximum {
-		return value
-	}
-	return string(runes[:maximum])
 }

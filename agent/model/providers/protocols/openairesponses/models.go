@@ -15,7 +15,7 @@ func (*Adapter) ListModels(ctx context.Context, config providers.ModelConfig) ([
 	}
 	models, err := openaiclient.ListModels(ctx, config)
 	if err != nil {
-		return nil, adaptAPIError(err)
+		return nil, openaiclient.AdaptAPIError(err)
 	}
 	return models, nil
 }

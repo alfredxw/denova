@@ -12,7 +12,6 @@ import (
 	"denova/internal/agents/conversationconfig"
 	agentrun "denova/internal/agents/run"
 	interactiveapp "denova/internal/app/interactive"
-	appsettings "denova/internal/app/settings"
 	apptask "denova/internal/app/task"
 	"denova/internal/interactive"
 )
@@ -534,30 +533,6 @@ func (s *InteractiveAppService) store() *interactive.Store {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	return a.interactive
-}
-
-func (s *InteractiveAppService) interactiveRuntimeConfig() (*interactive.Store, config.Config, string, error) {
-	a := s.app
-	a.mu.RLock()
-	if a.interactive == nil || a.cfg == nil {
-		a.mu.RUnlock()
-		return nil, config.Config{}, "", ErrNoWorkspace
-	}
-	store := a.interactive
-	runtimeCfg := *a.cfg
-	workspace := a.workspace
-	runtimeCfg.Workspace = workspace
-	novaDir := runtimeCfg.DataDir()
-	a.mu.RUnlock()
-
-	if layered, err := config.LoadLayeredWithStartupConfigAt(
-		novaDir, workspace, config.ProjectConfigPath(runtimeCfg.ProjectStoreDir),
-	); err == nil {
-		appsettings.ApplyLayered(&runtimeCfg, layered)
-	} else {
-		slog.ErrorContext(context.Background(), fmt.Sprintf("[interactive-agent] load layered settings failed workspace=%s err=%v", workspace, err))
-	}
-	return store, runtimeCfg, workspace, nil
 }
 
 func (s *InteractiveAppService) cfg() *config.Config {

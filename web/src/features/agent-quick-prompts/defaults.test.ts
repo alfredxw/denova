@@ -1,9 +1,12 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import i18n, { setConfiguredLocale } from '@/i18n'
+import i18n, { ensureLocaleLoaded, setConfiguredLocale } from '@/i18n'
 import { agentQuickPromptDefaults, type AgentQuickPromptScope } from './defaults'
 
 describe('agentQuickPromptDefaults', () => {
-  beforeAll(() => setConfiguredLocale('zh-CN'))
+  beforeAll(async () => {
+    await Promise.all([ensureLocaleLoaded('zh-CN'), ensureLocaleLoaded('en-US')])
+    setConfiguredLocale('zh-CN')
+  })
   afterAll(() => setConfiguredLocale('zh-CN'))
 
   it('uses distinct defaults for each configuration page', () => {

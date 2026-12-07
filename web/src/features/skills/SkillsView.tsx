@@ -73,8 +73,8 @@ function skillContentSignature(value: Partial<SkillContentAutosaveDraft>) {
 }
 
 function skillSummaryOf(value: SkillSummary): SkillSummary {
-  const { name, description, category, capabilities, context, agent, model, scope, path, editable, active, enabled, remote, updated_at } = value
-  return { name, description, category, capabilities, context, agent, model, scope, path, editable, active, enabled, remote, updated_at }
+  const { name, description, category, capabilities, context, agent, model, scope, path, editable, active, enabled, updated_at } = value
+  return { name, description, category, capabilities, context, agent, model, scope, path, editable, active, enabled, updated_at }
 }
 
 export function SkillsView({ target, toolNavigationIntent }: SkillsViewProps) {

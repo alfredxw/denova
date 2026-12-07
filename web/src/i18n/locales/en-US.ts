@@ -27,14 +27,12 @@ import agents from './en-US/agents'
 import settingPanel from './en-US/settingPanel'
 import loreInit from './en-US/loreInit'
 import writingAgent from './en-US/writingAgent'
-import tellerPicker from './en-US/tellerPicker'
 import storyPicker from './en-US/storyPicker'
 import branchTimeline from './en-US/branchTimeline'
 import storyStage from './en-US/storyStage'
 import snapshot from './en-US/snapshot'
 import directorPanel from './en-US/directorPanel'
 import settings from './en-US/settings'
-import time from './en-US/time'
 import versions from './en-US/versions'
 import workbench from './en-US/workbench'
 import interactiveLayout from './en-US/interactiveLayout'
@@ -80,14 +78,12 @@ const enUS = {
   ...settingPanel,
   ...loreInit,
   ...writingAgent,
-  ...tellerPicker,
   ...storyPicker,
   ...branchTimeline,
   ...storyStage,
   ...snapshot,
   ...directorPanel,
   ...settings,
-  ...time,
   ...versions,
   ...workbench,
   ...interactiveLayout,

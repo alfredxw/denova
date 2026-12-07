@@ -301,17 +301,6 @@ func (s *Session) ContextCursor() ContextCursor {
 	return s.contextCursorLocked()
 }
 
-// GetEffectiveMessagesWithCursor snapshots both model-visible messages and
-// their revision under one lock, avoiding a check-then-read race at cycle start.
-func (s *Session) GetEffectiveMessagesWithCursor() ([]*agentschema.Message, ContextCursor) {
-	if s == nil {
-		return nil, ContextCursor{}
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.effectiveTranscriptMessagesLocked(), s.contextCursorLocked()
-}
-
 // SnapshotContext captures effective messages, structural projections, and
 // their shared revision under one lock. Corrupt durable projections are an
 // error so callers cannot silently fall back to discarded raw transcript.

@@ -80,7 +80,6 @@ type App struct {
 	projectScopes                   map[string]*concurrency.Scope
 	projectScopeSequence            uint64
 	projectTransitions              map[string]struct{}
-	projectTasks                    map[*apptask.Task]*projectTaskRegistration
 	workspaceGeneration             uint64
 	closed                          bool
 	closeOnce                       sync.Once
@@ -157,23 +156,10 @@ func New(ctx context.Context, cfg *config.Config) (_ *App, err error) {
 	finishStage = observability.StartStartupStage(ctx, "data_migration")
 	// Inspect only paths used by global initialization. Historical descendants
 	// and unused Project content are checked by their operation boundaries.
-	for _, relative := range []string{"config.toml", "projects.json", "books.json", "agents", "presets", "book_meta", "project-state", "backups/" + portableDataBackupDirectory + "/migration.json"} {
+	for _, relative := range []string{"config.toml", "projects.json", "books.json", "agents", "presets", "book_meta", "project-state"} {
 		if err := portablepath.CheckPath(dataDir, relative); err != nil {
 			return nil, fmt.Errorf("inspect startup data path %s: %w", relative, err)
 		}
-	}
-	if _, err := backupUnreleasedAgentTranscripts(dataDir); err != nil {
-		return nil, err
-	}
-	migrationBackups, err := preparePortableDataMigration(dataDir)
-	if err != nil {
-		return nil, fmt.Errorf("prepare portable Denova data migration: %w", err)
-	}
-	if err := migratePresetLayout(dataDir); err != nil {
-		return nil, fmt.Errorf("migrate Denova preset layout: %w", err)
-	}
-	if err := migrateRetiredNarrativeStyle(dataDir); err != nil {
-		return nil, fmt.Errorf("migrate retired narrative style: %w", err)
 	}
 	if err := config.EnsureAgentProfiles(dataDir); err != nil {
 		return nil, fmt.Errorf("initialize Agents Project profiles: %w", err)
@@ -204,9 +190,6 @@ func New(ctx context.Context, cfg *config.Config) (_ *App, err error) {
 	}
 	if rules, changed := portableApprovalRules(registeredProjects, cfg.AgentApprovalRules); changed {
 		cfg.AgentApprovalRules = rules
-	}
-	if err := completePortableDataMigration(dataDir, migrationBackups, len(registeredProjects)); err != nil {
-		return nil, fmt.Errorf("complete portable Denova data migration: %w", err)
 	}
 	app := &App{
 		cfg:                cfg,
@@ -623,7 +606,7 @@ func (a *App) abortOwnedAgentTasks(ctx context.Context) {
 		return
 	}
 	a.mu.RLock()
-	unique := make(map[*apptask.Task]struct{}, 3+len(a.workspaceTasks)+len(a.projectTasks))
+	unique := make(map[*apptask.Task]struct{}, 3+len(a.workspaceTasks))
 	add := func(task *apptask.Task) {
 		if task != nil {
 			unique[task] = struct{}{}
@@ -636,9 +619,6 @@ func (a *App) abortOwnedAgentTasks(ctx context.Context) {
 		add(a.activeInteractiveRun.task)
 	}
 	for task := range a.workspaceTasks {
-		add(task)
-	}
-	for task := range a.projectTasks {
 		add(task)
 	}
 	a.mu.RUnlock()

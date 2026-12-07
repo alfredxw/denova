@@ -32,13 +32,13 @@ func (registry *Registry) Layout(record Record) (Layout, error) {
 	if err != nil {
 		return Layout{}, err
 	}
-	if err := portablepath.CheckPath(registry.denovaDir, storeDirectoryName+"/"+record.StoreDirName); err != nil {
-		return Layout{}, fmt.Errorf("inspect Project Store path: %w", err)
-	}
+	storeRelative := storeDirectoryName + "/" + record.StoreDirName
 	if record.Location.Kind == LocationManaged && record.Location.Path != "." {
-		if err := portablepath.CheckPath(registry.denovaDir, record.Location.Path); err != nil {
-			return Layout{}, fmt.Errorf("inspect managed Project path: %w", err)
+		if err := portablepath.CheckPaths(registry.denovaDir, storeRelative, record.Location.Path); err != nil {
+			return Layout{}, fmt.Errorf("inspect Project paths: %w", err)
 		}
+	} else if err := portablepath.CheckPath(registry.denovaDir, storeRelative); err != nil {
+		return Layout{}, fmt.Errorf("inspect Project Store path: %w", err)
 	}
 	return Layout{
 		ProjectID:   record.ID,

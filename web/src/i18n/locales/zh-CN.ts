@@ -27,14 +27,12 @@ import agents from './zh-CN/agents'
 import settingPanel from './zh-CN/settingPanel'
 import loreInit from './zh-CN/loreInit'
 import writingAgent from './zh-CN/writingAgent'
-import tellerPicker from './zh-CN/tellerPicker'
 import storyPicker from './zh-CN/storyPicker'
 import branchTimeline from './zh-CN/branchTimeline'
 import storyStage from './zh-CN/storyStage'
 import snapshot from './zh-CN/snapshot'
 import directorPanel from './zh-CN/directorPanel'
 import settings from './zh-CN/settings'
-import time from './zh-CN/time'
 import versions from './zh-CN/versions'
 import workbench from './zh-CN/workbench'
 import interactiveLayout from './zh-CN/interactiveLayout'
@@ -80,14 +78,12 @@ const zhCN = {
   ...settingPanel,
   ...loreInit,
   ...writingAgent,
-  ...tellerPicker,
   ...storyPicker,
   ...branchTimeline,
   ...storyStage,
   ...snapshot,
   ...directorPanel,
   ...settings,
-  ...time,
   ...versions,
   ...workbench,
   ...interactiveLayout,

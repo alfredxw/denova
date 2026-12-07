@@ -276,29 +276,6 @@ func replayAutomationRunTask(run automation.RunRecord) *apptask.Task {
 	})
 }
 
-func (s *Service) StartTaskWithEvidence(ctx context.Context, id, trigger string, evidence []automation.TriggerEvidence) (*apptask.Task, automation.RunRecord, error) {
-	task, err := s.storeAllWorkspaces().Get(id)
-	if err != nil {
-		return nil, automation.RunRecord{}, err
-	}
-	if task.ArchivedAt != nil {
-		return nil, automation.RunRecord{}, fmt.Errorf("%w: task_id=%s", automation.ErrTaskArchived, automationTaskStoreID(task))
-	}
-	if err := requireProjectAutomationTask(task); err != nil {
-		return nil, automation.RunRecord{}, err
-	}
-	snap, operation, err := s.acquireTargetRuntime(ctx, task.Target)
-	if err != nil {
-		return nil, automation.RunRecord{}, err
-	}
-	defer operation.Release()
-	return s.startTaskWithSourceRun(operation.Context(), snap, automationTaskStoreID(task), trigger, "", evidence)
-}
-
-func (s *Service) startTaskWithSourceRun(ctx context.Context, snap *automationWorkspaceSnapshot, id, trigger, sourceRunID string, triggerEvidence []automation.TriggerEvidence) (*apptask.Task, automation.RunRecord, error) {
-	return s.startTaskWithSourceRunID(ctx, snap, id, trigger, sourceRunID, "", triggerEvidence)
-}
-
 // startTaskWithSourceRunID starts one automation run with an optional stable
 // identity supplied by a durable upstream command. Replaying the same identity
 // returns the active or persisted run when its semantics match; conflicting

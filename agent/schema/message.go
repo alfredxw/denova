@@ -161,15 +161,6 @@ type Message struct {
 	Extra            map[string]any             `json:"extra,omitempty"`
 }
 
-// AssistantOutputMultiContent returns the assistant multimodal wire elements.
-// The persisted field name remains assistant_output_multi_content.
-func (m *Message) AssistantOutputMultiContent() []json.RawMessage {
-	if m == nil {
-		return nil
-	}
-	return m.AssistantGenMultiContent
-}
-
 // SystemMessage constructs a system message.
 func SystemMessage(content string) *Message {
 	return &Message{Role: System, Content: content}

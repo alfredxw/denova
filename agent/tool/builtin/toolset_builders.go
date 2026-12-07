@@ -15,24 +15,6 @@ import (
 	agenttool "github.com/alfredxw/denova/agent/tool"
 )
 
-// Combine preserves Toolset order. Duplicate tool names are rejected by Agent
-// when a cycle is prepared.
-func Combine(toolsets ...agenttool.Toolset) agenttool.Toolset {
-	cloned := append([]agenttool.Toolset(nil), toolsets...)
-	return defineToolset(func(ctx context.Context) (agenttool.Toolset, error) {
-		var initializationErrors []error
-		for index, toolset := range cloned {
-			if err := initializeToolset(ctx, index, toolset); err != nil {
-				initializationErrors = append(initializationErrors, err)
-			}
-		}
-		if err := errors.Join(initializationErrors...); err != nil {
-			return nil, err
-		}
-		return agenttool.CombineToolsets(cloned...)
-	})
-}
-
 // Single selects one independently constructed common tool.
 func Single(identity agentschema.CapabilityIdentity, definition agenttool.ToolDefinition) agenttool.Toolset {
 	return defineToolset(func(context.Context) (agenttool.Toolset, error) {

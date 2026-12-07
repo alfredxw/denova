@@ -140,7 +140,6 @@ const lore = {
   'lore.categories.confirmRemove': "Move entries and delete category",
   'lore.categories.invalid': "Could not save the category. Check for duplicate or overly long names, or refresh and try again.",
   'lore.categories.loadFailed': "Could not load categories. Refresh and try again.",
-  'lore.categories.newItem': "New lore entry",
 
   "lore.library.title": "Lore overview",
   'lore.library.view': 'Lore view',

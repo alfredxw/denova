@@ -56,21 +56,6 @@ func (s *Service) CheckTriggers(ctx context.Context, id string) ([]automation.Tr
 	return items, err
 }
 
-func (s *Service) CheckTriggersAfterWorkspaceMutation(ctx context.Context, source string, paths []string) {
-	_ = ctx // Request cancellation must not own process background trigger work.
-	workspace := strings.TrimSpace(s.host.CurrentWorkspace())
-	if workspace == "" {
-		return
-	}
-	snap, operation, err := s.acquireTargetRuntime(context.Background(), automation.ExecutionTarget{Kind: automation.TargetKindWorkspace, Workspace: workspace})
-	if err != nil {
-		slog.ErrorContext(ctx, fmt.Sprintf("[automation-trigger] mutation check admission failed source=%s workspace=%q err=%v", source, workspace, err))
-		return
-	}
-	defer operation.Release()
-	s.checkTriggersAfterWorkspaceMutation(ctx, snap, source, paths)
-}
-
 // CheckTriggersAfterProjectMutation evaluates content triggers for one stable
 // Project without consulting the foreground Book.
 func (s *Service) CheckTriggersAfterProjectMutation(ctx context.Context, projectID, source string, paths []string) {
@@ -101,24 +86,6 @@ func (s *Service) checkTriggersAfterWorkspaceMutation(ctx context.Context, snap 
 	if s.triggers == nil || !s.triggers.Enqueue(s, snap, source, targets) {
 		slog.WarnContext(ctx, fmt.Sprintf("[automation-trigger] mutation check skipped because app lifecycle is closed source=%s workspace=%q targets=%q", source, snap.workspace, targets))
 	}
-}
-
-func (s *Service) CheckContentTriggersForWorkspaceMutation(ctx context.Context, source string, paths []string) ([]automation.TriggerInboxItem, error) {
-	workspace := strings.TrimSpace(s.host.CurrentWorkspace())
-	if workspace == "" {
-		return nil, nil
-	}
-	snap, operation, err := s.acquireTargetRuntime(ctx, automation.ExecutionTarget{Kind: automation.TargetKindWorkspace, Workspace: workspace})
-	if err != nil {
-		return nil, err
-	}
-	defer operation.Release()
-	targets := s.chapterContentMutationPaths(snap, paths)
-	if len(targets) == 0 {
-		return nil, nil
-	}
-	items, _, err := s.processContentTriggers(operation.Context(), snap, time.Now().UTC(), source)
-	return items, err
 }
 
 func (s *Service) ConfirmInboxItem(ctx context.Context, id string) (automation.InboxActionResult, error) {
