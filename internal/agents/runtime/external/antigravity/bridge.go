@@ -1,33 +1,18 @@
 package antigravity
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
-	"crypto/subtle"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"log/slog"
-	"net"
 	"net/http"
 	"strings"
 	"sync"
 
 	"denova/internal/agents/runtime/external"
 
-	agentschema "github.com/alfredxw/denova/agent/schema"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
-
-type toolResult struct {
-	done   chan struct{}
-	result *mcp.CallToolResult
-	err    error
-	name   string
-	args   json.RawMessage
-}
 
 // bridgeServer owns one loopback HTTP listener for the lifetime of a Client.
 // Antigravity CLI snapshots the first turn's mcpServers serverUrl and
@@ -71,41 +56,20 @@ type toolBridge struct {
 	ready         chan struct{}
 	readyOnce     sync.Once
 	inFlight      sync.WaitGroup
-
-	mu      sync.Mutex
-	closed  bool
-	workers sync.WaitGroup
-	results map[string]*toolResult
-	err     error
+	calls         *external.MCPCallTracker
 }
 
 func startBridgeServer(onFail func(*bridgeServer)) (*bridgeServer, error) {
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return nil, err
-	}
 	s := &bridgeServer{
-		baseURL:  "http://" + listener.Addr().String(),
 		onFail:   onFail,
 		routes:   map[string]*bridgeRoute{},
 		sessions: map[string]*bridgeRoute{},
 	}
-	s.server = &http.Server{
-		ReadHeaderTimeout: infrastructureTimeout,
-		Handler:           http.HandlerFunc(s.serveHTTP),
+	baseURL, server, err := external.ServeLoopbackHTTP(nil, "Antigravity", infrastructureTimeout, http.HandlerFunc(s.serveHTTP), s.fail)
+	if err != nil {
+		return nil, err
 	}
-	go func() {
-		defer func() {
-			if value := recover(); value != nil {
-				slog.Error("Antigravity tool server panicked", "panic", value)
-				s.fail()
-			}
-		}()
-		if err := s.server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			slog.Error("Antigravity tool server failed", "error", err)
-			s.fail()
-		}
-	}()
+	s.baseURL, s.server = baseURL, server
 	return s, nil
 }
 
@@ -123,7 +87,7 @@ func (s *bridgeServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		token = route.token
 		active = route.active
 	}
-	authorized := route != nil && subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+token)) == 1
+	authorized := route != nil && external.AuthorizeBearer(r, token)
 	if authorized && active != nil {
 		active.inFlight.Add(1)
 	}
@@ -147,21 +111,8 @@ func (s *bridgeServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	unlink := context.AfterFunc(active.ctx, stop)
 	defer unlink()
 	r = r.WithContext(reqCtx)
-	if r.Method == http.MethodPost {
-		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 5<<20))
-		if err != nil {
-			http.Error(w, "Invalid MCP request", http.StatusBadRequest)
-			return
-		}
-		var envelope struct {
-			ID json.RawMessage `json:"id"`
-		}
-		if err := json.Unmarshal(body, &envelope); err != nil {
-			http.Error(w, "Invalid MCP request", http.StatusBadRequest)
-			return
-		}
-		r.Header.Set("X-Denova-Request-ID", string(envelope.ID))
-		r.Body = io.NopCloser(bytes.NewReader(body))
+	if !external.InjectMCPRequestIDHeader(w, r) {
+		return
 	}
 	active.handler.ServeHTTP(w, r)
 }
@@ -172,18 +123,11 @@ func newToolBridge(ctx context.Context, tools []external.Tool, host external.Hos
 		ctx:           attemptCtx,
 		attemptCancel: attemptCancel,
 		runCancel:     runCancel,
-		mcp:           mcp.NewServer(&mcp.Implementation{Name: "denova", Version: "1"}, nil),
 		ready:         make(chan struct{}),
-		results:       map[string]*toolResult{},
+		calls:         external.NewMCPCallTracker(),
 	}
-	names := map[string]bool{}
-	for _, tool := range tools {
-		if tool.Name == "" || names[tool.Name] || !json.Valid(tool.Schema) {
-			attemptCancel()
-			return nil, errors.New("invalid or duplicate host tool definition")
-		}
-		names[tool.Name] = true
-		b.mcp.AddTool(&mcp.Tool{Name: tool.Name, Description: tool.Description, InputSchema: tool.Schema}, func(callCtx context.Context, req *mcp.CallToolRequest) (result *mcp.CallToolResult, err error) {
+	server, err := external.NewMCPToolServer(tools, func(tool external.Tool) mcp.ToolHandler {
+		return func(callCtx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			select {
 			case <-b.ready:
 			case <-b.ctx.Done():
@@ -191,65 +135,24 @@ func newToolBridge(ctx context.Context, tools []external.Tool, host external.Hos
 			case <-callCtx.Done():
 				return nil, callCtx.Err()
 			}
-			if req.Extra == nil || req.Extra.Header.Get("X-Denova-Request-ID") == "" {
-				return nil, errors.New("Antigravity host tool request lacks identity")
-			}
-			id := req.Session.ID() + ":" + req.Extra.Header.Get("X-Denova-Request-ID")
-			b.mu.Lock()
-			if b.closed {
-				b.mu.Unlock()
-				return nil, errors.New("tool bridge is closed")
-			}
-			if prior := b.results[id]; prior != nil {
-				b.mu.Unlock()
-				if prior.name != tool.Name || !bytes.Equal(prior.args, req.Params.Arguments) {
-					return nil, errors.New("Antigravity reused a tool request identity with a different payload")
-				}
-				select {
-				case <-prior.done:
-					return prior.result, prior.err
-				case <-callCtx.Done():
-					return nil, callCtx.Err()
-				}
-			}
-			settled := &toolResult{done: make(chan struct{}), name: tool.Name, args: bytes.Clone(req.Params.Arguments)}
-			b.results[id] = settled
-			b.workers.Add(1)
-			b.mu.Unlock()
-			defer b.workers.Done()
-			defer func() {
-				if value := recover(); value != nil {
-					slog.ErrorContext(b.ctx, "Antigravity host tool panicked", "tool", tool.Name, "panic", value)
-					err = errors.New("host tool panicked")
-				}
-				b.mu.Lock()
-				settled.result, settled.err = result, err
-				close(settled.done)
-				b.err = errors.Join(b.err, err)
-				b.mu.Unlock()
-				if err != nil && b.runCancel != nil {
-					b.runCancel()
-				}
-			}()
-			callCtx, stop := context.WithCancel(callCtx)
-			defer stop()
-			unlink := context.AfterFunc(b.ctx, stop)
-			defer unlink()
-			value, err := host.CallTool(callCtx, external.ToolCall{ID: id, Name: tool.Name, Arguments: req.Params.Arguments})
-			if err != nil {
-				return nil, err
-			}
-			result = &mcp.CallToolResult{IsError: !value.Success, Content: []mcp.Content{&mcp.TextContent{Text: value.Text}}}
-			for _, attachment := range value.Images {
-				data, err := agentschema.ReadAttachmentImage(attachment)
+			return b.calls.Do(b.ctx, callCtx, "Antigravity", tool.Name, req, b.runCancel, func(id string) (*mcp.CallToolResult, error) {
+				callCtx, stop := context.WithCancel(callCtx)
+				defer stop()
+				unlink := context.AfterFunc(b.ctx, stop)
+				defer unlink()
+				value, err := host.CallTool(callCtx, external.ToolCall{ID: id, Name: tool.Name, Arguments: req.Params.Arguments})
 				if err != nil {
 					return nil, err
 				}
-				result.Content = append(result.Content, &mcp.ImageContent{Data: data, MIMEType: attachment.MediaType})
-			}
-			return result, nil
-		})
+				return external.MCPCallToolResult(value)
+			})
+		}
+	})
+	if err != nil {
+		attemptCancel()
+		return nil, err
 	}
+	b.mcp = server
 	b.handler = mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return b.mcp }, nil)
 	return b, nil
 }
@@ -396,18 +299,11 @@ func (b *toolBridge) close() error {
 		}
 		b.owner.mu.Unlock()
 	}
-	b.mu.Lock()
-	b.closed = true
-	b.mu.Unlock()
+	b.calls.MarkClosed()
 	b.attemptCancel()
-	for session := range b.mcp.Sessions() {
-		_ = session.Close()
-	}
+	external.CloseMCPSessions(b.mcp)
 	b.inFlight.Wait()
-	b.workers.Wait()
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.err
+	return b.calls.Wait()
 }
 
 func (b *toolBridge) config() map[string]any {

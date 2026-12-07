@@ -2,7 +2,6 @@ package grok
 
 import (
 	"fmt"
-	"os/exec"
 	"strings"
 	"syscall"
 	"unicode/utf16"
@@ -14,10 +13,6 @@ import (
 // code units:
 // https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-createprocessw
 const windowsMaxCommandLine = 32_767
-
-func configureProcess(cmd *exec.Cmd) {
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
-}
 
 // verifyCommandLine rejects a command line before the OS does. Go builds the
 // Windows command line by space-joining escape args; if a turn's flags alone

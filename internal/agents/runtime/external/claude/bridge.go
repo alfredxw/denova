@@ -3,18 +3,15 @@ package claude
 import (
 	"context"
 	"crypto/rand"
-	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
-	"net"
 	"net/http"
 	"sync"
 
 	"denova/internal/agents/runtime/external"
 
-	agentschema "github.com/alfredxw/denova/agent/schema"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -83,20 +80,13 @@ func (b *toolBridge) admitTool(ctx context.Context, id string) bool {
 }
 
 func startBridge(ctx context.Context, tools []external.Tool, host external.Host, cancel context.CancelFunc) (*toolBridge, error) {
-	b := &toolBridge{token: rand.Text(), mcp: mcp.NewServer(&mcp.Implementation{Name: "denova", Version: "1"}, nil)}
-	names := map[string]bool{}
-	for _, tool := range tools {
-		if tool.Name == "" || names[tool.Name] || !json.Valid(tool.Schema) {
-			return nil, errors.New("invalid or duplicate host tool definition")
-		}
-		names[tool.Name] = true
-		b.mcp.AddTool(&mcp.Tool{Name: tool.Name, Description: tool.Description, InputSchema: tool.Schema}, func(callCtx context.Context, req *mcp.CallToolRequest) (result *mcp.CallToolResult, err error) {
+	b := &toolBridge{token: rand.Text()}
+	server, err := external.NewMCPToolServer(tools, func(tool external.Tool) mcp.ToolHandler {
+		return func(callCtx context.Context, req *mcp.CallToolRequest) (result *mcp.CallToolResult, err error) {
 			// Claude supplies the model's tool-use ID in MCP metadata. Unlike
 			// transport request IDs it survives an MCP reconnect, so a retried
 			// delivery cannot repeat an already committed business effect.
 			id, _ := req.Params.Meta["claudecode/toolUseId"].(string)
-			// Request cancellation and run cancellation both reach the original
-			// Host. A result is returned only after Host durably settles the tool.
 			callCtx, stop := context.WithCancel(callCtx)
 			defer stop()
 			unlink := context.AfterFunc(ctx, stop)
@@ -125,44 +115,26 @@ func startBridge(ctx context.Context, tools []external.Tool, host external.Host,
 			if err != nil {
 				return nil, err
 			}
-			result = &mcp.CallToolResult{IsError: !value.Success, Content: []mcp.Content{&mcp.TextContent{Text: value.Text}}}
-			for _, attachment := range value.Images {
-				data, err := agentschema.ReadAttachmentImage(attachment)
-				if err != nil {
-					return nil, err
-				}
-				result.Content = append(result.Content, &mcp.ImageContent{Data: data, MIMEType: attachment.MediaType})
-			}
-			return result, nil
-		})
-	}
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+			return external.MCPCallToolResult(value)
+		}
+	})
 	if err != nil {
 		return nil, err
 	}
-	b.url = "http://" + listener.Addr().String() + "/mcp"
+	b.mcp = server
 	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return b.mcp }, nil)
-	b.server = &http.Server{ReadHeaderTimeout: infrastructureTimeout, BaseContext: func(net.Listener) context.Context { return ctx }, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/mcp" || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+b.token)) != 1 {
+	baseURL, httpServer, err := external.ServeLoopbackHTTP(ctx, "[external-runtime] Claude", infrastructureTimeout, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/mcp" || !external.AuthorizeBearer(r, b.token) {
 			http.Error(w, "Unauthorized", http.StatusUnauthorized)
 			return
 		}
-		// Host accepts at most 4 MiB tool arguments; allow envelope overhead.
-		r.Body = http.MaxBytesReader(w, r.Body, 5<<20)
+		r.Body = http.MaxBytesReader(w, r.Body, external.MaxMCPRequestBytes)
 		handler.ServeHTTP(w, r)
-	})}
-	go func() {
-		defer func() {
-			if v := recover(); v != nil {
-				slog.ErrorContext(ctx, "[external-runtime] Claude tool server panicked", "panic", v)
-				cancel()
-			}
-		}()
-		if err := b.server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			slog.ErrorContext(ctx, "[external-runtime] Claude tool server failed", "error", err)
-			cancel()
-		}
-	}()
+	}), cancel)
+	if err != nil {
+		return nil, err
+	}
+	b.url, b.server = baseURL+"/mcp", httpServer
 	return b, nil
 }
 
@@ -171,9 +143,7 @@ func (b *toolBridge) close() error {
 	b.closed = true
 	b.mu.Unlock()
 	_ = b.server.Close()
-	for session := range b.mcp.Sessions() {
-		_ = session.Close()
-	}
+	external.CloseMCPSessions(b.mcp)
 	b.workers.Wait()
 	b.mu.Lock()
 	defer b.mu.Unlock()

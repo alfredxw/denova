@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -78,12 +77,7 @@ func Connect(ctx context.Context, options ProcessOptions) (*Client, error) {
 }
 
 func (c *Client) command(ctx context.Context, args ...string) *exec.Cmd {
-	cmd := exec.CommandContext(ctx, c.launch.Executable, append(append([]string{}, c.launch.Args...), args...)...)
-	cmd.Env = append([]string{}, c.env...)
-	cmd.Stderr = io.Discard
-	cmd.WaitDelay = infrastructureTimeout
-	configureProcess(cmd)
-	return cmd
+	return external.NewCLICommand(ctx, c.launch.Executable, c.launch.Args, c.env, infrastructureTimeout, args...)
 }
 
 func (c *Client) Version() string                  { return c.version }
