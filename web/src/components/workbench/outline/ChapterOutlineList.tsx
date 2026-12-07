@@ -98,6 +98,12 @@ const OUTLINE_LIST_COMPONENTS: Components<ChapterOutlineRow, ChapterOutlineListC
   Footer: ChapterOutlineListFooter,
 }
 
+const OUTLINE_LIST_OVERSCAN = { main: 240, reverse: 120 }
+const OUTLINE_LIST_INCREASE_VIEWPORT_BY = { top: 160, bottom: 320 }
+function computeChapterOutlineKey(_index: number, row: { key: string }) {
+  return row.key
+}
+
 /**
  * Windowed chapter navigation. Only visible chapter rows mount their menus and React subtree;
  * volume headers remain part of the same scroll coordinate space for reliable navigation.
@@ -193,11 +199,11 @@ export const ChapterOutlineList = forwardRef<ChapterOutlineListHandle, ChapterOu
       data={rows}
       context={context}
       components={OUTLINE_LIST_COMPONENTS}
-      computeItemKey={(_index, row) => row.key}
+      computeItemKey={computeChapterOutlineKey}
       itemContent={renderChapterOutlineRow}
       initialItemCount={Math.min(rows.length, 24)}
-      overscan={{ main: 240, reverse: 120 }}
-      increaseViewportBy={{ top: 160, bottom: 320 }}
+      overscan={OUTLINE_LIST_OVERSCAN}
+      increaseViewportBy={OUTLINE_LIST_INCREASE_VIEWPORT_BY}
       onScroll={handleScroll}
       role="navigation"
       aria-label={navigationLabel}

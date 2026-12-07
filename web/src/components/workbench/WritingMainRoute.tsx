@@ -1,12 +1,14 @@
 import { MOBILE_PROJECT_OPEN_EVENT, showMobileWritingView } from '@/components/layout/mobile-pane-events'
 import { useIsMobile } from '@/hooks/useIsMobile'
-import { memo, useCallback, useEffect, useRef } from 'react'
+import { memo, useCallback, useEffect, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import loadable from '@loadable/component'
 import type { ComponentProps, ReactNode } from 'react'
 import { ArrowRight, Columns2, FolderOpen, PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen, PenLine, Sparkles } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { Panel } from 'react-resizable-panels'
 import { CollapsiblePanelSeparator, CollapsibleResizablePanel, PanelMotionGroup } from '@/components/layout/panel-motion'
+import { createStablePortalHost, StablePortalSlot } from '@/components/layout/stable-portal-slot'
 import { resolvePanelInitialSize, usePersistedPanelLayout } from '@/components/layout/use-persisted-panel-layout'
 import { ImageFilePreview } from './ImageFilePreview'
 import type { WritingDocumentEditor } from '@/components/Editor/WritingDocumentEditor'
@@ -217,6 +219,7 @@ export function WritingMainRoute({
     onOpenReferenceTarget?.({ kind: 'lore-item', itemId })
   }, [onOpenReferenceTarget])
   const reviewVisible = Boolean(activeReviewThreadID)
+  const [primaryViewportHost] = useState(() => createStablePortalHost('relative flex h-full min-h-0 w-full min-w-0 flex-1 flex-col'))
 
   const primaryViewport = (
     <>
@@ -348,6 +351,15 @@ export function WritingMainRoute({
     />
   ) : null
 
+  const primaryViewportPortal = primaryViewportHost ? createPortal(primaryViewport, primaryViewportHost) : null
+  const primaryViewportSlot = (
+    <StablePortalSlot
+      host={primaryViewportHost}
+      fallback={primaryViewport}
+      className="relative flex h-full min-h-0 w-full min-w-0 flex-1 flex-col"
+    />
+  )
+
   return (
     <WorkbenchRouteLayer visible={visible} loadingLabel={loadingLabel}>
       <div
@@ -372,7 +384,7 @@ export function WritingMainRoute({
           />
           {isMobile ? (
             <div ref={splitContainerRef} className="relative flex min-h-0 flex-1 flex-col">
-              {primaryViewport}
+              {primaryViewportSlot}
               <Sheet open={referencePaneOpen} onOpenChange={(open) => { if (!open) onCloseReferencePane?.() }}>
                 <SheetContent side="right" className="w-[min(92vw,420px)] max-w-none gap-0 p-0">
                   <SheetTitle className="sr-only">{t('workbench.referencePane.title')}</SheetTitle>
@@ -393,7 +405,7 @@ export function WritingMainRoute({
                 className="min-h-0 min-w-0 flex-1"
               >
                 <Panel id="writing-primary" minSize="280px" className="relative flex min-h-0 min-w-0 flex-col">
-                  {primaryViewport}
+                  {primaryViewportSlot}
                 </Panel>
                 <CollapsiblePanelSeparator
                   visible={referencePaneOpen}
@@ -437,6 +449,7 @@ export function WritingMainRoute({
           />
         </div>
       ) : null}
+      {primaryViewportPortal}
     </WorkbenchRouteLayer>
   )
 }

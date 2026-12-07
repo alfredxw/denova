@@ -14,6 +14,7 @@ interface ChapterRenumberDialogProps {
   structure?: ChapterStructure
   onClose: () => void
   onBeforeApply?: () => Promise<boolean>
+  onRunMutation?: <T>(action: () => Promise<T>) => Promise<T>
   onApplied: (result: ManuscriptRenumberPreview) => void | Promise<void>
 }
 
@@ -25,6 +26,7 @@ export function ChapterRenumberDialog({
   structure = 'chapters',
   onClose,
   onBeforeApply,
+  onRunMutation,
   onApplied,
 }: ChapterRenumberDialogProps) {
   const { t } = useTranslation()
@@ -93,13 +95,18 @@ export function ChapterRenumberDialog({
     setApplying(true)
     setError('')
     try {
-      if (onBeforeApply && !(await onBeforeApply())) {
-        setError(t('bookStructure.flushBeforeMutate'))
-        return
+      const execute = async () => {
+        if (onBeforeApply && !(await onBeforeApply())) {
+          setError(t('bookStructure.flushBeforeMutate'))
+          return false
+        }
+        const applied = await applyBookChapterRenumber(projectId, preview)
+        await onApplied(applied)
+        return true
       }
-      const applied = await applyBookChapterRenumber(projectId, preview)
-      await onApplied(applied)
-      onClose()
+      if (await (onRunMutation ? onRunMutation(execute) : execute())) {
+        onClose()
+      }
     } catch (cause) {
       console.error('[ChapterRenumberDialog] apply failed', { projectId, cause })
       setError(cause instanceof Error ? cause.message : String(cause))

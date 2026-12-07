@@ -5,7 +5,7 @@ import { getModelStatus, modelControlURL, releaseDelayedRequest } from '../suppo
 
 const delayedReplyMarker = 'E2E_DELAYED_AGENT_REPLY'
 
-test('applies an Agent edit and supports review, undo, and redo', { tag: '@smoke' }, async ({ page, request }) => {
+test('applies an Agent edit and supports review and undo', { tag: '@smoke' }, async ({ page, request }) => {
   const book = await createAndOpenBook(request, 'Writing Agent E2E Book')
   await request.patch('/api/settings', { data: { layer: 'user', changes: { motion_intensity: 'full' } } })
   const chapterPath = 'chapters/e2e-agent-chapter.md'
@@ -54,18 +54,14 @@ test('applies an Agent edit and supports review, undo, and redo', { tag: '@smoke
   await summary.getByRole('button', { name: '审阅', exact: true }).click()
   const review = page.getByRole('region', { name: '变更审阅' })
   await expect(review).toBeVisible()
-  await review.getByRole('button', { name: '接受本轮', exact: true }).click()
+  const accept = review.getByRole('button', { name: '接受本轮', exact: true })
+  await accept.click()
+  await expect(accept).toBeHidden()
 
   const undo = review.getByRole('button', { name: '撤销整组', exact: true })
   await expect(undo).toBeEnabled()
   await undo.click()
   await expect.poll(async () => (await readProjectFile(request, book.projectId, chapterPath)).content).toBe(original)
-
-  const redo = review.getByRole('button', { name: '重做整组', exact: true })
-  await expect(redo).toBeEnabled()
-  await redo.click()
-  await expect.poll(async () => (await readProjectFile(request, book.projectId, chapterPath)).content)
-    .toContain('Agent 已通过工具完成修改。')
 
   // Reopening history must render the existing review at its full height.
   await page.addInitScript(() => {

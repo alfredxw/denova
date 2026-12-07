@@ -152,6 +152,7 @@ export function ModeRouter(props: ModeRouterProps) {
     onInsertManuscriptItem,
     onDeleteManuscriptItem,
     onManuscriptRenumbered,
+    onRunManuscriptMutation,
     onRenameItem,
     onCopyItem,
     onMoveItem,
@@ -1014,6 +1015,7 @@ export function ModeRouter(props: ModeRouterProps) {
           structure={summary?.structure}
           onClose={() => setRenumberBook(null)}
           onBeforeApply={flushBeforeWorkspaceSwitch}
+          onRunMutation={onRunManuscriptMutation}
           onApplied={handleRenumberApplied}
         />
         <WorkbenchCommandPalette

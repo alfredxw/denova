@@ -259,7 +259,7 @@ export function ChangeReviewWorkspace({
                 variant="ghost"
                 disabled={reviewLocked}
                 onClick={() => undoMutation.mutate({ projectId, paths: [file.path] })}
-                aria-label={t('changes.undo')}
+                aria-label={t('changes.undoFile')}
               >
                 <Undo2 />
               </Button>

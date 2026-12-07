@@ -110,6 +110,7 @@ export interface TurnScrollRequest {
   requestId: number
 }
 
+const MESSAGE_LIST_INITIAL_END_INDEX = { index: 'LAST' as const, align: 'end' as const }
 const MESSAGE_LIST_OVERSCAN = { main: 520, reverse: 260 }
 const MESSAGE_LIST_INCREASE_VIEWPORT_BY = { top: 420, bottom: 900 }
 const MESSAGE_LIST_COMPONENTS: Components<AgentChatListItem, MessageListVirtuosoContext> = {
@@ -448,6 +449,11 @@ function MessageListContent({ projectId, attachmentScope, messages, projection, 
     return current && (current.role === 'tool_call' || current.role === 'tool_result' || current.role === 'ask') ? current : undefined
   }, [views])
 
+  const computeItemKey = useCallback(
+    (index: number, item?: AgentChatListItem) => item?.key || listItems[index - firstItemIndex]?.key || `agent-chat-item-${index}`,
+    [firstItemIndex, listItems],
+  )
+
   return (
     <ToolInspectorHost projectId={projectId} resolveMessage={resolveInspectedMessage} restoreFocus={resolveMessageScroller}>
     <AttachmentPreviewScopeProvider projectId={projectId} scope={attachmentScope}>
@@ -466,7 +472,7 @@ function MessageListContent({ projectId, attachmentScope, messages, projection, 
         atBottomStateChange={scrollLock.onAtBottomStateChange}
         atBottomThreshold={VIRTUOSO_BOTTOM_THRESHOLD}
         totalListHeightChanged={tailFollowActive ? scrollLock.syncStreamingTailLayout : scrollLock.syncIdleBottomLayout}
-        initialTopMostItemIndex={initialPosition === 'end' ? { index: 'LAST', align: 'end' } : 0}
+        initialTopMostItemIndex={initialPosition === 'end' ? MESSAGE_LIST_INITIAL_END_INDEX : 0}
         firstItemIndex={firstItemIndex}
         data={listItems}
         context={virtuosoContext}
@@ -474,7 +480,7 @@ function MessageListContent({ projectId, attachmentScope, messages, projection, 
         // Keep short conversations top-aligned. Initial restoration still scrolls
         // long history to its latest message, while the streaming tail owns active runs.
         alignToBottom={false}
-        computeItemKey={(index, item) => item?.key || listItems[index - firstItemIndex]?.key || `agent-chat-item-${index}`}
+        computeItemKey={computeItemKey}
         itemContent={itemContent}
         itemsRendered={handleItemsRendered}
         overscan={MESSAGE_LIST_OVERSCAN}

@@ -73,6 +73,8 @@ export function useWorkspace(options: UseWorkspaceOptions = {}) {
   const backgroundSummaryRefreshRef = useRef<Promise<void> | null>(null)
   const backgroundSummaryRefreshQueuedRef = useRef(false)
   const fileVersionsRef = useRef<Map<string, { revision: string; projectId: string; generation: number }>>(new Map())
+  const deferredFileEventsDepthRef = useRef(0)
+  const deferredFileEventsRef = useRef<WorkspaceChangeEvent[]>([])
   const fileReadGenerationsRef = useRef<Map<string, number>>(new Map())
   const selectFileRequestRef = useRef(0)
   const filePreviewVersionRef = useRef(0)
@@ -408,7 +410,8 @@ export function useWorkspace(options: UseWorkspaceOptions = {}) {
       publish(data)
       recordFileVersion(data.project_id, currentFile, data.revision || '')
     } catch (error) {
-      if (error instanceof APIError && error.status === 404 && isCurrentTarget()) {
+      if (!isCurrentTarget()) return
+      if (error instanceof APIError && error.status === 404) {
         const currentDocument = fileDocumentsRef.current.get(currentFile)
         if (currentDocument) publish({ ...currentDocument, revision: MISSING_WORKSPACE_REVISION })
         recordFileVersion(targetProjectId, currentFile, MISSING_WORKSPACE_REVISION)
@@ -532,6 +535,10 @@ export function useWorkspace(options: UseWorkspaceOptions = {}) {
     const targetWorkspace = workspaceRef.current
     const targetProjectId = projectIdRef.current
     if (!targetWorkspace || !targetProjectId || event.project_id !== targetProjectId) return
+    if (deferredFileEventsDepthRef.current > 0) {
+      deferredFileEventsRef.current.push(event)
+      return
+    }
     const changes = event.changes ?? []
     const backgroundOptions = { showLoading: false, clearOnError: false }
     const refreshes: Promise<void>[] = []
@@ -544,19 +551,44 @@ export function useWorkspace(options: UseWorkspaceOptions = {}) {
     }
 
     for (const currentFile of fileDocumentsRef.current.keys()) {
-      const presentChange = changes.some(change => change.path === currentFile && change.type !== 'deleted')
-      const deletedChange = changes.some(change => (
-        change.type === 'deleted' && pathContainsFile(change.path, currentFile)
-      ))
-      if (event.resync || presentChange) {
+      let latestChange: 'present' | 'deleted' | null = null
+      for (let i = changes.length - 1; i >= 0; i -= 1) {
+        const change = changes[i]
+        if (change.type === 'deleted' && pathContainsFile(change.path, currentFile)) {
+          latestChange = 'deleted'
+          break
+        }
+        if (change.path === currentFile && change.type !== 'deleted') {
+          latestChange = 'present'
+          break
+        }
+      }
+      if (event.resync || latestChange === 'present') {
         refreshes.push(refreshSelectedFile(targetProjectId, currentFile))
-      } else if (deletedChange) {
+      } else if (latestChange === 'deleted') {
         refreshes.push(refreshSelectedFile(targetProjectId, currentFile, true))
       }
     }
 
     await Promise.all(refreshes)
   }, [fetchBookSnapshot, refreshSelectedFile])
+
+  /** Defers watcher-triggered refreshes until a multi-file client mutation finishes remapping open paths. */
+  const runWithDeferredFileEvents = useCallback(async <T,>(action: () => Promise<T>): Promise<T> => {
+    deferredFileEventsDepthRef.current += 1
+    try {
+      return await action()
+    } finally {
+      deferredFileEventsDepthRef.current -= 1
+      if (deferredFileEventsDepthRef.current === 0 && deferredFileEventsRef.current.length > 0) {
+        const queued = deferredFileEventsRef.current
+        deferredFileEventsRef.current = []
+        for (const event of queued) {
+          void refreshAfterWorkspaceFileEvent(event)
+        }
+      }
+    }
+  }, [refreshAfterWorkspaceFileEvent])
 
   useProjectFileEvents(projectId, refreshAfterWorkspaceFileEvent)
 
@@ -814,6 +846,7 @@ export function useWorkspace(options: UseWorkspaceOptions = {}) {
     copyItem,
     moveItem,
     applyManuscriptMutation,
+    runWithDeferredFileEvents,
     refresh,
     refreshSummary: fetchSummary,
     refreshAfterAgentFileChange,

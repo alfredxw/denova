@@ -395,6 +395,13 @@ func (service *Service) AcceptTurn(ctx context.Context, input TurnRequest) (*Acc
 	}
 	reservation.Commit()
 	turn.accepted = accepted
+	if turn.checkpointHandle != nil {
+		// Align the turn checkpoint identity with the durable operation/run ID
+		// attached to timeline messages so change summary cards bind to the turn.
+		if opID := strings.TrimSpace(string(accepted.Receipt().OperationID)); opID != "" {
+			turn.checkpointHandle.RunID = opID
+		}
+	}
 	return turn, nil
 }
 

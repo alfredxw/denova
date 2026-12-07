@@ -108,6 +108,7 @@ export interface ModeRouterProps {
   onInsertManuscriptItem?: (input: ManuscriptInsertInput) => Promise<ManuscriptMutationResult>
   onDeleteManuscriptItem?: (path: string, renumber: boolean) => Promise<ManuscriptMutationResult | void>
   onManuscriptRenumbered?: (result: ManuscriptRenumberPreview) => void | Promise<void>
+  onRunManuscriptMutation?: <T>(action: () => Promise<T>) => Promise<T>
   onRenameItem: (path: string, newName: string) => Promise<void>
   onCopyItem: (from: string, to: string) => Promise<void>
   onMoveItem: (from: string, to: string) => Promise<void>

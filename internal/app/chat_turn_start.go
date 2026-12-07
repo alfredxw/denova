@@ -301,6 +301,13 @@ func (s *ChatAppService) startTaskWithError(ctx context.Context, expectedSession
 		a.mu.Unlock()
 		return nil, err
 	}
+	if cpHandle != nil {
+		// Align the turn checkpoint identity with the durable operation/run ID
+		// attached to timeline messages so change summary cards bind to the turn.
+		if opID := strings.TrimSpace(string(accepted.Receipt().OperationID)); opID != "" {
+			cpHandle.RunID = opID
+		}
+	}
 	if err := task.Start(runAccepted); err != nil {
 		task.Abort()
 		_ = accepted.Wait(task.Context())

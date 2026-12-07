@@ -898,6 +898,73 @@ describe('useWorkspace', () => {
     expect(screen.getByTestId('workspace-state')).toHaveTextContent('|')
     expect(screen.getByTestId('workspace-state')).not.toHaveTextContent('旧工作区内容')
   })
+
+  it('defers watcher refreshes during manuscript mutations so renamed paths are not re-fetched with 404', async () => {
+    apiMock.readFile
+      .mockResolvedValueOnce({ project_id: 'project-demo', workspace: '/books/demo', path: 'chapters/ch00003-old.md', content: '第二章', revision: 'rev-1' })
+      .mockResolvedValueOnce({ project_id: 'project-demo', workspace: '/books/demo', path: 'chapters/ch00004-new.md', content: '# 第3章', revision: 'rev-2' })
+
+    let workspace: ReturnType<typeof useWorkspace> | null = null
+    render(<WorkspaceHarness onChange={(value) => { workspace = value }} />)
+    await waitFor(() => expect(screen.getByTestId('workspace-meta')).toHaveTextContent('/books/demo'))
+    await act(async () => {
+      await workspace?.selectFile('chapters/ch00003-old.md')
+    })
+    apiMock.readFile.mockClear()
+
+    await act(async () => {
+      await workspace?.runWithDeferredFileEvents(async () => {
+        await emitWorkspaceChange([{ path: 'chapters/ch00003-old.md', type: 'updated' }])
+        expect(apiMock.readFile).not.toHaveBeenCalled()
+        await workspace?.applyManuscriptMutation({
+          renames: [{
+            from: 'chapters/ch00003-old.md',
+            to: 'chapters/ch00004-new.md',
+            from_title: '第2章 old',
+            to_title: '第3章 new',
+            heading_updated: true,
+          }],
+        })
+      })
+    })
+
+    expect(apiMock.readFile).toHaveBeenCalledTimes(1)
+    expect(apiMock.readFile).toHaveBeenCalledWith('chapters/ch00004-new.md')
+  })
+
+  it('suppresses console.error when an in-flight refresh returns 404 after the file is closed or remapped', async () => {
+    const pendingRefresh = deferred<never>()
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    apiMock.readFile
+      .mockResolvedValueOnce({ project_id: 'project-demo', workspace: '/books/demo', path: 'chapters/ch00003-old.md', content: '第二章', revision: 'rev-1' })
+      .mockImplementationOnce(() => pendingRefresh.promise)
+
+    try {
+      let workspace: ReturnType<typeof useWorkspace> | null = null
+      render(<WorkspaceHarness onChange={(value) => { workspace = value }} />)
+      await waitFor(() => expect(screen.getByTestId('workspace-meta')).toHaveTextContent('/books/demo'))
+      await act(async () => {
+        await workspace?.selectFile('chapters/ch00003-old.md')
+      })
+
+      let refreshPromise: Promise<void> | undefined
+      act(() => {
+        refreshPromise = emitWorkspaceChange([{ path: 'chapters/ch00003-old.md', type: 'updated' }])
+      })
+      await act(async () => {
+        await workspace?.applyManuscriptMutation({
+          deleted_path: 'chapters/ch00003-old.md',
+          renames: [],
+        })
+        pendingRefresh.reject(new apiMock.APIError('not found', { status: 404, code: 'not_found' }))
+        await refreshPromise
+      })
+
+      expect(errorSpy).not.toHaveBeenCalled()
+    } finally {
+      errorSpy.mockRestore()
+    }
+  })
 })
 
 function WorkspaceHarness({

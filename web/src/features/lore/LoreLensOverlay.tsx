@@ -12,6 +12,7 @@ import { useOptionalLoreCategories } from './lore-lens-preferences'
 
 interface ActiveLorePreview {
   itemId: string
+  anchorElement: HTMLElement
   anchorRect: DOMRect
   pinned: boolean
 }
@@ -136,6 +137,7 @@ export function LoreLensOverlay({
         if (!mention.isConnected) return
         setPreview({
           itemId,
+          anchorElement: mention,
           anchorRect: mention.getBoundingClientRect(),
           pinned: false,
         })
@@ -172,14 +174,42 @@ export function LoreLensOverlay({
         clearTimers()
         setPreview({
           itemId,
+          anchorElement: mention,
           anchorRect: mention.getBoundingClientRect(),
           pinned: true,
         })
       }
     }
 
-    const handleScroll = () => {
-      if (previewRef.current) closePreview()
+    const handleScroll = (event: Event) => {
+      const current = previewRef.current
+      if (!current) return
+      if (event.target instanceof Node && !event.target.contains(current.anchorElement)) return
+      if (!current.anchorElement.isConnected) {
+        closePreview()
+        return
+      }
+      const nextRect = current.anchorElement.getBoundingClientRect()
+      const moved =
+        Math.abs(nextRect.top - current.anchorRect.top) >= 1 ||
+        Math.abs(nextRect.left - current.anchorRect.left) >= 1
+      if (!current.pinned) {
+        if (moved) closePreview()
+        return
+      }
+      const containerRect = container.getBoundingClientRect()
+      const visibleInContainer =
+        nextRect.bottom > containerRect.top &&
+        nextRect.top < containerRect.bottom &&
+        nextRect.right > containerRect.left &&
+        nextRect.left < containerRect.right
+      if (!visibleInContainer) {
+        closePreview()
+        return
+      }
+      if (moved) {
+        setPreview((prev) => (prev && prev.anchorElement === current.anchorElement ? { ...prev, anchorRect: nextRect } : prev))
+      }
     }
 
     const handleKeyDown = (event: KeyboardEvent) => {

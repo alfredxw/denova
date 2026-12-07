@@ -161,7 +161,7 @@ function App() {
   }, [openTabs, referencePaneState])
   const {
     tree, loading, selectedFile, fileDocument, fileDocuments, workspace, projectId, workspaceLoaded, summary, books, booksLoaded, bookSortMode,
-    selectFile, ensureFileDocument, clearSelectedFile, saveFileDraft, createItem, deleteItem, renameItem, copyItem, moveItem, applyManuscriptMutation,
+    selectFile, ensureFileDocument, clearSelectedFile, saveFileDraft, createItem, deleteItem, renameItem, copyItem, moveItem, applyManuscriptMutation, runWithDeferredFileEvents,
     refresh, refreshSummary, refreshAfterAgentFileChange, refreshAll, refreshBooks,
   } = useWorkspace({ retainedFilePaths })
   useAnalyticsActivity(settingsOpen || !analyticsReady, Boolean(selectedFile))
@@ -535,21 +535,25 @@ function App() {
 
   const handleInsertManuscriptItem = useCallback(async (input: ManuscriptInsertInput) => {
     if (!projectId) throw new Error('A stable project identity is required for manuscript operations')
-    if (!(await flushEditorDraft())) throw new Error(t('bookStructure.flushBeforeMutate'))
-    const result = await insertBookChapter(projectId, input)
-    await syncManuscriptMutationState(result)
-    return result
-  }, [flushEditorDraft, projectId, syncManuscriptMutationState, t])
+    return runWithDeferredFileEvents(async () => {
+      if (!(await flushEditorDraft())) throw new Error(t('bookStructure.flushBeforeMutate'))
+      const result = await insertBookChapter(projectId, input)
+      await syncManuscriptMutationState(result)
+      return result
+    })
+  }, [flushEditorDraft, projectId, runWithDeferredFileEvents, syncManuscriptMutationState, t])
 
   const handleDeleteManuscriptItem = useCallback(async (path: string, renumber: boolean) => {
     if (!projectId) throw new Error('A stable project identity is required for manuscript operations')
-    if ((renumber || (selectedFile !== null && isManuscriptPathWithin(path, selectedFile))) && !(await flushEditorDraft())) {
-      throw new Error(t('bookStructure.flushBeforeMutate'))
-    }
-    const result = await deleteBookChapter(projectId, path, renumber)
-    await syncManuscriptMutationState(result)
-    return result
-  }, [flushEditorDraft, projectId, selectedFile, syncManuscriptMutationState, t])
+    return runWithDeferredFileEvents(async () => {
+      if ((renumber || (selectedFile !== null && isManuscriptPathWithin(path, selectedFile))) && !(await flushEditorDraft())) {
+        throw new Error(t('bookStructure.flushBeforeMutate'))
+      }
+      const result = await deleteBookChapter(projectId, path, renumber)
+      await syncManuscriptMutationState(result)
+      return result
+    })
+  }, [flushEditorDraft, projectId, runWithDeferredFileEvents, selectedFile, syncManuscriptMutationState, t])
 
   const handleManuscriptRenumbered = useCallback(async (result: ManuscriptRenumberPreview) => {
     await syncManuscriptMutationState({ renames: result.renames })
@@ -1120,6 +1124,7 @@ function App() {
         onInsertManuscriptItem={handleInsertManuscriptItem}
         onDeleteManuscriptItem={handleDeleteManuscriptItem}
         onManuscriptRenumbered={handleManuscriptRenumbered}
+        onRunManuscriptMutation={runWithDeferredFileEvents}
         onRenameItem={handleRenameItem}
         onCopyItem={handleCopyItem}
         onMoveItem={handleMoveItem}

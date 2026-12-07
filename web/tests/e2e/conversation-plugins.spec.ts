@@ -1,4 +1,5 @@
 import { selectExtension } from '../support/resource-center'
+import { randomUUID } from 'node:crypto'
 import { cp, readFile, readdir, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { test, expect, type APIRequestContext } from '../support/fixtures'
@@ -6,7 +7,8 @@ import { createAndOpenBook, createStartedStory, createAgentChatSession, getStory
 import { openWritingAgent, openAgentChatWorkbench, openAgentChatSession, submitAgentChatMessage } from '../support/agent-chat'
 
 async function installTool(request: APIRequestContext, name = 'Conversation plugin source') {
-  const response = await request.post('/api/agent-chat/projects/directory', { data: { name } })
+  const uniqueName = `${name} ${randomUUID().slice(0, 8)}`
+  const response = await request.post('/api/agent-chat/projects/directory', { data: { name: uniqueName } })
   expect(response.ok(), await response.text()).toBe(true)
   const project = await response.json()
   const index = await (await request.get('/api/agent-chat/projects')).json()
