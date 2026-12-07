@@ -11,7 +11,7 @@ import (
 
 	"denova/internal/book"
 	projectdomain "denova/internal/project"
-	workspacechange "denova/internal/workspace/change"
+	workspacefs "denova/internal/workspace/fs"
 )
 
 func TestServiceResolvesBatchedBranchesAndSingleChildChains(t *testing.T) {
@@ -299,8 +299,8 @@ func TestServiceReadsAndSavesWithProjectScopedRevision(t *testing.T) {
 	_, err = service.SaveFile(context.Background(), projectID, SaveRequest{
 		Path: "src/main.ts", Content: "stale\n", BaseRevision: document.Revision,
 	})
-	var changeErr *workspacechange.Error
-	if err == nil || !errors.As(err, &changeErr) || changeErr.Code != workspacechange.ErrorCodeRevisionConflict {
+	var fsErr *workspacefs.Error
+	if err == nil || !errors.As(err, &fsErr) || fsErr.Code != workspacefs.ErrorCodeRevisionConflict {
 		t.Fatalf("expected revision conflict, got %v", err)
 	}
 }

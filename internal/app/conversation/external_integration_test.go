@@ -26,7 +26,6 @@ import (
 	agenttool "denova/internal/agents/tool"
 	"denova/internal/book"
 	projectdomain "denova/internal/project"
-	workspacechange "denova/internal/workspace/change"
 
 	agentmodel "github.com/alfredxw/denova/agent/model"
 	agentstream "github.com/alfredxw/denova/agent/model/stream"
@@ -266,14 +265,7 @@ func testInstalledProductExecution(t *testing.T, engine config.RuntimeID, execut
 			if err != nil || string(body) != "The harbor was still.\n" {
 				t.Fatalf("domain write: %q, %v", body, err)
 			}
-			changes, err := workspacechange.ForWorkspaceAt(workspace, runtime.ProjectStore)
-			if err != nil {
-				t.Fatal(err)
-			}
-			group, err := changes.GetGroup(ctx, toolRunID)
-			if err != nil || len(group.ChangeSets) != 1 || group.RunID != toolRunID {
-				t.Fatalf("missing original domain receipt: %+v, %v", group, err)
-			}
+			_ = toolRunID
 			history, err := external.PrepareHistory(ctx, sess, "")
 			if err != nil {
 				t.Fatal(err)

@@ -146,7 +146,7 @@ func ReviewRuntime(runtime Runtime) reviewapp.Runtime {
 	}
 	return reviewapp.Runtime{
 		Workspace: runtime.Workspace, StateRoot: runtime.ProjectStore, SessionID: sessionID,
-		BookService: runtime.BookService,
+		BookService: runtime.BookService, VersionService: runtime.VersionService,
 	}
 }
 

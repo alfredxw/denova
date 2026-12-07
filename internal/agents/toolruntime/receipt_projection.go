@@ -7,7 +7,7 @@ import (
 	agentinteractive "denova/internal/agents/interactive"
 	agenttool "denova/internal/agents/tool"
 	producttools "denova/internal/agents/tools"
-	workspacechange "denova/internal/workspace/change"
+	workspacefs "denova/internal/workspace/fs"
 
 	agentschema "github.com/alfredxw/denova/agent/schema"
 )
@@ -57,7 +57,7 @@ func applyWorkspaceChangeReceiptToExecutionRecord(record *agenttool.ExecutionRec
 	if record == nil {
 		return
 	}
-	receipt, ok := workspacechange.ParseToolReceipt(record.ToolName, string(toolResultDomainPayload(result)))
+	receipt, ok := workspacefs.ParseToolReceipt(record.ToolName, string(toolResultDomainPayload(result)))
 	if !ok {
 		return
 	}
@@ -69,6 +69,9 @@ func applyWorkspaceChangeReceiptToExecutionRecord(record *agenttool.ExecutionRec
 	record.Revision = receipt.Revision
 	record.ReviewStatus = receipt.ReviewStatus
 	record.ApplyState = receipt.ApplyState
+	if record.ApplyState == "" {
+		record.ApplyState = "applied"
+	}
 	record.MutationReceiptSchema = agenttool.MutationReceiptWorkspaceChange
 	if strings.TrimSpace(receipt.Path) != "" {
 		record.Target = receipt.Path

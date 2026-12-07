@@ -12,7 +12,7 @@ import (
 
 	projectfilesapp "denova/internal/app/projectfiles"
 	"denova/internal/book"
-	workspacechange "denova/internal/workspace/change"
+	workspacefs "denova/internal/workspace/fs"
 )
 
 // HandleWorkspaceSearch searches text and paths in the scoped Project.
@@ -70,9 +70,9 @@ func (h *Handlers) HandleWorkspaceReplace(ctx context.Context, c *app.RequestCon
 		} else if errors.Is(err, book.ErrRegexMatchesEmpty) {
 			key = "api.workspace.regexMatchesEmpty"
 		}
-		var changeErr *workspacechange.Error
-		if errors.As(err, &changeErr) {
-			writeWorkspaceChangeError(c, err)
+		var fsErr *workspacefs.Error
+		if errors.As(err, &fsErr) {
+			writeWorkspaceFSError(c, err)
 			return
 		}
 		status := consts.StatusInternalServerError

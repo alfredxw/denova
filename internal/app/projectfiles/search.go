@@ -10,7 +10,7 @@ import (
 	"strings"
 
 	"denova/internal/book"
-	workspacechange "denova/internal/workspace/change"
+	workspacefs "denova/internal/workspace/fs"
 )
 
 type ReplaceRequest struct {
@@ -33,7 +33,7 @@ func (service *Service) Search(ctx context.Context, projectID, query string, lim
 		return nil, err
 	}
 	var results []book.SearchResult
-	err = runtime.changes.WithConsistentWorkspaceSnapshot(ctx, func() error {
+	err = runtime.fs.WithReadLock(ctx, func() error {
 		var searchErr error
 		results, searchErr = book.SearchWorkspace(runtime.layout.ContentRoot, query, limit, options)
 		return searchErr
@@ -62,7 +62,7 @@ func (service *Service) Replace(ctx context.Context, projectID string, request R
 		Files: []book.ReplaceFileResult{}, Skipped: []string{},
 	}
 	var hasMatch bool
-	err = runtime.changes.WithConsistentWorkspaceSnapshot(ctx, func() error {
+	err = runtime.fs.WithReadLock(ctx, func() error {
 		var matchErr error
 		hasMatch, matchErr = projectHasReplacement(runtime, replacer)
 		return matchErr
@@ -73,7 +73,7 @@ func (service *Service) Replace(ctx context.Context, projectID string, request R
 	if supportsVersions(runtime.record.Type) {
 		versioning := service.mutationVersioning(runtime)
 		if versioning.Service != nil {
-			err = runtime.changes.WithConsistentWorkspaceSnapshot(ctx, func() error {
+			err = runtime.fs.WithReadLock(ctx, func() error {
 				_, createErr := versioning.Service.Create("Backup before replace all / 全局替换前自动备份", book.VersionSourceManual, versioning.Settings)
 				if errors.Is(createErr, book.ErrVersionClean) {
 					return nil
@@ -94,7 +94,7 @@ func (service *Service) Replace(ctx context.Context, projectID string, request R
 		if err := ctx.Err(); err != nil {
 			return ReplaceResult{}, err
 		}
-		content, revision, readErr := runtime.changes.ReadFile(path)
+		content, revision, readErr := runtime.fs.ReadFile(path)
 		if readErr != nil || !book.IsSearchableContent([]byte(content)) {
 			continue
 		}
@@ -102,10 +102,10 @@ func (service *Service) Replace(ctx context.Context, projectID string, request R
 		if count == 0 || next == content {
 			continue
 		}
-		saved, saveErr := runtime.changes.SaveFile(ctx, path, next, revision)
+		saved, saveErr := runtime.fs.SaveFile(ctx, path, next, revision)
 		if saveErr != nil {
-			var changeErr *workspacechange.Error
-			if errors.As(saveErr, &changeErr) && changeErr.Code == workspacechange.ErrorCodeRevisionConflict {
+			var fsErr *workspacefs.Error
+			if errors.As(saveErr, &fsErr) && fsErr.Code == workspacefs.ErrorCodeRevisionConflict {
 				slog.WarnContext(ctx, "[internal/app/projectfiles/search.go] skipped concurrently modified replacement target",
 					"project_id", runtime.record.ID, "path", path,
 				)

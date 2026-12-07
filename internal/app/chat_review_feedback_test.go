@@ -12,14 +12,13 @@ import (
 	agentchat "denova/internal/agents/chat"
 	agentconversation "denova/internal/agents/conversation"
 	agentexecution "denova/internal/agents/execution"
-	agentreview "denova/internal/agents/review"
 	agentrun "denova/internal/agents/run"
 	"denova/internal/agents/session"
 	"denova/internal/book"
 	"denova/internal/book/lore"
 	workspacelayout "denova/internal/workspace"
-	workspacechange "denova/internal/workspace/change"
-	"denova/internal/workspace/documentreview"
+	"denova/internal/workspace/comments"
+	workspacefs "denova/internal/workspace/fs"
 
 	agentmodel "github.com/alfredxw/denova/agent/model"
 )
@@ -34,6 +33,7 @@ func bookReviewRuntime(workspace string, sess *session.Session) ideChatRuntime {
 
 func TestDocumentReviewFeedbackResolvesCurrentAnchorAndConsumesAfterCommit(t *testing.T) {
 	workspace := t.TempDir()
+	stateRoot := workspacelayout.Dir(workspace)
 	path := "chapters/ch01.md"
 	before := "Alpha target Omega\n"
 	if err := os.MkdirAll(filepath.Join(workspace, "chapters"), 0o755); err != nil {
@@ -42,20 +42,22 @@ func TestDocumentReviewFeedbackResolvesCurrentAnchorAndConsumesAfterCommit(t *te
 	if err := os.WriteFile(filepath.Join(workspace, filepath.FromSlash(path)), []byte(before), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	reviews, err := documentreview.ForWorkspace(workspace)
+	store, err := comments.ForStore(stateRoot)
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { comments.ForgetStore(stateRoot) })
 	start := len("Alpha ")
-	thread, comment, err := reviews.AddComment(context.Background(), documentreview.AddCommentRequest{
-		Target: documentreview.Target{Kind: documentreview.TargetKindWorkspaceFile, ID: path},
+	beforeRev := workspacefs.Revision([]byte(before))
+	comment, err := store.Add(comments.AddRequest{
+		Target: comments.Target{Kind: comments.TargetKindFile, Path: path},
 		Body:   "Make this image more specific.",
-		Anchor: documentreview.Anchor{
-			Kind: documentreview.AnchorKindTextRange, Encoding: documentreview.AnchorEncodingUTF8,
-			Revision: workspacechange.Revision([]byte(before)), Start: start, End: start + len("target"), Quote: "target",
+		Anchor: comments.Anchor{
+			Kind: comments.AnchorKindTextRange, Encoding: comments.AnchorEncodingUTF8,
+			ContentSHA256: beforeRev, Start: start, End: start + len("target"), Quote: "target",
 			Prefix: "Alpha ", Suffix: " Omega\n", DisplayQuote: "target", EditorFrom: 7, EditorTo: 13,
 		},
-	}, documentreview.Snapshot{Content: before, Revision: workspacechange.Revision([]byte(before))})
+	}, &comments.Snapshot{Content: before, Revision: beforeRev})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,33 +69,31 @@ func TestDocumentReviewFeedbackResolvesCurrentAnchorAndConsumesAfterCommit(t *te
 	application := &App{workspace: workspace, bookService: book.NewService(workspace)}
 	chat := &ChatAppService{app: application}
 	runtime := bookReviewRuntime(workspace, nil)
-	req := agentchat.ChatRequest{ReviewFeedback: agentreview.Refs{{
-		Source: agentreview.SourceDocument, ReviewThreadID: thread.ID, CommentIDs: []string{comment.ID},
-	}}}
+	req := agentchat.ChatRequest{CommentIDs: []string{comment.ID}}
 	if err := chat.resolveReviewFeedback(context.Background(), runtime, &req); err != nil {
 		t.Fatal(err)
 	}
-	if len(req.ResolvedReviewFeedback) != 1 || req.ResolvedReviewFeedback[0].Source != agentreview.SourceDocument || len(req.ResolvedReviewFeedback[0].Comments) != 1 {
+	if len(req.ResolvedReviewFeedback) != 1 {
 		t.Fatalf("resolved document feedback = %#v", req.ResolvedReviewFeedback)
 	}
-	resolved := req.ResolvedReviewFeedback[0].Comments[0]
-	if resolved.Target == nil || resolved.Target.Kind != documentreview.TargetKindWorkspaceFile || resolved.Target.ID != path || resolved.Body != comment.Body || resolved.Anchor.Revision != workspacechange.Revision([]byte(after)) || resolved.Anchor.Start != len("Intro\nAlpha ") {
+	resolved := req.ResolvedReviewFeedback[0]
+	if resolved.Target.Kind != comments.TargetKindFile || resolved.Target.Path != path || resolved.Body != comment.Body || resolved.Anchor.ContentSHA256 != workspacefs.Revision([]byte(after)) || resolved.Anchor.Start != len("Intro\nAlpha ") {
 		t.Fatalf("document anchor was not projected from the canonical file: %#v", resolved)
 	}
 	if err := chat.consumeResolvedReviewFeedback(context.Background(), runtime, req); err != nil {
 		t.Fatal(err)
 	}
-	pending, err := reviews.CurrentThread(context.Background())
-	if err != nil || pending.ID != "" || len(pending.Comments) != 0 {
-		t.Fatalf("document feedback remained pending after commit: %#v err=%v", pending, err)
+	if pending := store.List(comments.Filter{}); len(pending) != 0 {
+		t.Fatalf("document feedback remained pending after commit: %#v", pending)
 	}
 }
 
 func TestLoreReviewFeedbackResolvesStructuredTargetAndCurrentAnchor(t *testing.T) {
 	workspace := t.TempDir()
-	store := lore.NewStore(workspace)
+	stateRoot := workspacelayout.Dir(workspace)
+	loreStore := lore.NewStore(workspace)
 	disabled := false
-	item, err := store.Create(lore.ItemInput{
+	item, err := loreStore.Create(lore.ItemInput{
 		ID: "hero", Enabled: &disabled, Type: "character", Name: "林川", Content: "谨慎的旅人。\n他害怕失去同伴。",
 	})
 	if err != nil {
@@ -101,59 +101,57 @@ func TestLoreReviewFeedbackResolvesStructuredTargetAndCurrentAnchor(t *testing.T
 	}
 	quote := "害怕失去同伴"
 	start := len("谨慎的旅人。\n他")
-	reviews, err := documentreview.ForWorkspace(workspace)
+	commentStore, err := comments.ForStore(stateRoot)
 	if err != nil {
 		t.Fatal(err)
 	}
-	thread, comment, err := reviews.AddComment(context.Background(), documentreview.AddCommentRequest{
-		Target: documentreview.Target{Kind: documentreview.TargetKindLoreItem, ID: item.ID, Field: documentreview.TargetFieldLoreContent},
+	t.Cleanup(func() { comments.ForgetStore(stateRoot) })
+	beforeRev := workspacefs.Revision([]byte(item.Content))
+	comment, err := commentStore.Add(comments.AddRequest{
+		Target: comments.Target{Kind: comments.TargetKindLore, LoreID: item.ID, Field: comments.TargetFieldLoreContent},
 		Body:   "说明这种恐惧来自哪次事件。",
-		Anchor: documentreview.Anchor{
-			Kind: documentreview.AnchorKindTextRange, Encoding: documentreview.AnchorEncodingUTF8,
-			Revision: item.UpdatedAt, Start: start, End: start + len(quote), Quote: quote,
+		Anchor: comments.Anchor{
+			Kind: comments.AnchorKindTextRange, Encoding: comments.AnchorEncodingUTF8,
+			ContentSHA256: beforeRev, Start: start, End: start + len(quote), Quote: quote,
 			Prefix: "。\n他", Suffix: "。", DisplayQuote: quote,
 		},
-	}, documentreview.Snapshot{Content: item.Content, Revision: item.UpdatedAt})
+	}, &comments.Snapshot{Content: item.Content, Revision: beforeRev})
 	if err != nil {
 		t.Fatal(err)
 	}
 	updatedContent := "角色底色：\n" + item.Content
-	updated, err := store.Update(item.ID, lore.ItemInput{
+	if _, err := loreStore.Update(item.ID, lore.ItemInput{
 		Type: item.Type, Name: item.Name, Content: updatedContent, BaseRevision: item.UpdatedAt,
-	})
-	if err != nil {
+	}); err != nil {
 		t.Fatal(err)
 	}
+	afterRev := workspacefs.Revision([]byte(updatedContent))
 
 	application := &App{workspace: workspace, bookService: book.NewService(workspace)}
 	chat := &ChatAppService{app: application}
 	runtime := bookReviewRuntime(workspace, nil)
-	req := agentchat.ChatRequest{ReviewFeedback: agentreview.Refs{{
-		Source: agentreview.SourceDocument, ReviewThreadID: thread.ID, CommentIDs: []string{comment.ID},
-	}}}
+	req := agentchat.ChatRequest{CommentIDs: []string{comment.ID}}
 	if err := chat.resolveReviewFeedback(context.Background(), runtime, &req); err != nil {
 		t.Fatal(err)
 	}
-	resolved := req.ResolvedReviewFeedback[0].Comments[0]
-	if resolved.Target == nil || resolved.Target.Kind != documentreview.TargetKindLoreItem || resolved.Target.ID != item.ID || resolved.Target.Field != documentreview.TargetFieldLoreContent || resolved.Target.Name != item.Name {
+	resolved := req.ResolvedReviewFeedback[0]
+	if resolved.Target.Kind != comments.TargetKindLore || resolved.Target.LoreID != item.ID || resolved.Target.Field != comments.TargetFieldLoreContent || resolved.Target.Name != item.Name {
 		t.Fatalf("resolved lore target = %#v", resolved.Target)
 	}
-	if resolved.Target.Snapshot == nil || resolved.Target.Snapshot.Revision != updated.UpdatedAt || resolved.Target.Snapshot.Content != updatedContent {
+	if resolved.Target.Snapshot == nil || resolved.Target.Snapshot.Revision != afterRev || resolved.Target.Snapshot.Content != updatedContent {
 		t.Fatalf("disabled lore target is missing its canonical review snapshot: %#v", resolved.Target)
 	}
-	if resolved.Anchor.Revision != updated.UpdatedAt || resolved.Anchor.Start != len("角色底色：\n")+start || resolved.Body != comment.Body {
+	if resolved.Anchor.ContentSHA256 != afterRev || resolved.Anchor.Start != len("角色底色：\n")+start || resolved.Body != comment.Body {
 		t.Fatalf("resolved lore feedback = %#v", resolved)
 	}
 }
 
 func TestReviewFeedbackResolvesAndConsumesDocumentAndDiffSelectionsTogether(t *testing.T) {
 	workspace := t.TempDir()
+	stateRoot := workspacelayout.Dir(workspace)
 	changePath := "chapters/change.md"
 	documentPath := "chapters/document.md"
 	if err := os.MkdirAll(filepath.Join(workspace, "chapters"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(workspace, filepath.FromSlash(changePath)), []byte("before"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	documentContent := "Alpha target Omega\n"
@@ -161,44 +159,37 @@ func TestReviewFeedbackResolvesAndConsumesDocumentAndDiffSelectionsTogether(t *t
 		t.Fatal(err)
 	}
 
-	stateRoot := workspacelayout.Dir(workspace)
-	changes, err := workspacechange.ForWorkspaceAt(workspace, stateRoot)
+	store, err := comments.ForStore(stateRoot)
 	if err != nil {
 		t.Fatal(err)
 	}
-	change, err := changes.ReplaceFile(context.Background(), workspacechange.ReplaceFileRequest{
-		Path: changePath, Content: "after", BaseRevision: workspacechange.Revision([]byte("before")),
-		Metadata: workspacechange.ChangeMetadata{
-			Origin: workspacechange.OriginAgent, ChangeGroupID: "group-1", ReviewThreadID: "diff-thread", SessionID: "session-1",
+	t.Cleanup(func() { comments.ForgetStore(stateRoot) })
+
+	afterRev := workspacefs.Revision([]byte("after"))
+	diffComment, err := store.Add(comments.AddRequest{
+		Target:    comments.Target{Kind: comments.TargetKindDiff, Path: changePath, SnapshotID: "run-1", Side: comments.SideAfter},
+		SessionID: "session-1",
+		Body:      "Clarify the diff transition.",
+		Anchor: comments.Anchor{
+			Encoding: comments.AnchorEncodingUTF8, ContentSHA256: afterRev,
+			Start: 0, End: len("after"), Quote: "after",
 		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	diffComment, err := changes.AddComment(context.Background(), workspacechange.AddCommentRequest{
-		GroupID: "group-1", ChangeSetID: change.ID, Body: "Clarify the diff transition.",
-		Anchor: workspacechange.CommentAnchor{
-			Side: workspacechange.CommentAnchorSideAfter, Encoding: workspacechange.CommentAnchorEncodingUTF8Byte,
-			Revision: change.Revision, Start: 0, End: len("after"), Quote: "after",
-		},
-	})
+	}, &comments.Snapshot{Content: "after", Revision: afterRev})
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	documents, err := documentreview.ForWorkspaceAt(workspace, stateRoot)
-	if err != nil {
-		t.Fatal(err)
-	}
+	docRev := workspacefs.Revision([]byte(documentContent))
 	documentStart := len("Alpha ")
-	documentThread, documentComment, err := documents.AddComment(context.Background(), documentreview.AddCommentRequest{
-		Target: documentreview.Target{Kind: documentreview.TargetKindWorkspaceFile, ID: documentPath}, Body: "Make the document image more specific.",
-		Anchor: documentreview.Anchor{
-			Kind: documentreview.AnchorKindTextRange, Encoding: documentreview.AnchorEncodingUTF8,
-			Revision: workspacechange.Revision([]byte(documentContent)), Start: documentStart, End: documentStart + len("target"),
+	documentComment, err := store.Add(comments.AddRequest{
+		Target: comments.Target{Kind: comments.TargetKindFile, Path: documentPath},
+		Body:   "Make the document image more specific.",
+		Anchor: comments.Anchor{
+			Kind: comments.AnchorKindTextRange, Encoding: comments.AnchorEncodingUTF8,
+			ContentSHA256: docRev, Start: documentStart, End: documentStart + len("target"),
 			Quote: "target", Prefix: "Alpha ", Suffix: " Omega\n", DisplayQuote: "target",
 		},
-	}, documentreview.Snapshot{Content: documentContent, Revision: workspacechange.Revision([]byte(documentContent))})
+	}, &comments.Snapshot{Content: documentContent, Revision: docRev})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -206,189 +197,37 @@ func TestReviewFeedbackResolvesAndConsumesDocumentAndDiffSelectionsTogether(t *t
 	application := &App{workspace: workspace, bookService: book.NewService(workspace)}
 	chat := &ChatAppService{app: application}
 	runtime := bookReviewRuntime(workspace, &session.Session{ID: "session-1"})
-	req := agentchat.ChatRequest{ReviewFeedback: agentreview.Refs{
-		{Source: agentreview.SourceWorkspaceChange, ReviewThreadID: "diff-thread", CommentIDs: []string{diffComment.ID}},
-		{Source: agentreview.SourceDocument, ReviewThreadID: documentThread.ID, CommentIDs: []string{documentComment.ID}},
-	}}
+	req := agentchat.ChatRequest{CommentIDs: []string{" " + diffComment.ID, diffComment.ID, documentComment.ID}}
 	if err := chat.resolveReviewFeedback(context.Background(), runtime, &req); err != nil {
 		t.Fatal(err)
 	}
-	if len(req.ResolvedReviewFeedback) != 2 || req.ResolvedReviewFeedback.CommentCount() != 2 {
-		t.Fatalf("resolved feedback = %#v", req.ResolvedReviewFeedback)
-	}
-	if got := req.ResolvedReviewFeedback.PrimaryReviewThreadID(); got != "diff-thread" {
-		t.Fatalf("primary review thread = %q", got)
+	if len(req.CommentIDs) != 2 || len(req.ResolvedReviewFeedback) != 2 || req.ResolvedReviewFeedback.CommentCount() != 2 {
+		t.Fatalf("resolved feedback = %#v ids=%#v", req.ResolvedReviewFeedback, req.CommentIDs)
 	}
 	if err := chat.consumeResolvedReviewFeedback(context.Background(), runtime, req); err != nil {
 		t.Fatal(err)
 	}
-	group, err := changes.GetGroup(context.Background(), "group-1")
-	if err != nil || len(group.Comments) != 1 || !group.Comments[0].Deleted {
-		t.Fatalf("diff feedback was not consumed: group=%#v err=%v", group, err)
-	}
-	pendingDocuments, err := documents.CurrentThread(context.Background())
-	if err != nil || pendingDocuments.ID != "" || len(pendingDocuments.Comments) != 0 {
-		t.Fatalf("document feedback was not consumed: thread=%#v err=%v", pendingDocuments, err)
-	}
-}
-
-func TestMixedReviewFeedbackRestoresEarlierConsumptionWhenLaterLedgerWriteFails(t *testing.T) {
-	tests := []struct {
-		name          string
-		order         []string
-		failingLedger string
-	}{
-		{
-			name:          "restore diff feedback after document ledger failure",
-			order:         []string{agentreview.SourceWorkspaceChange, agentreview.SourceDocument},
-			failingLedger: "reviews",
-		},
-		{
-			name:          "restore document feedback after diff ledger failure",
-			order:         []string{agentreview.SourceDocument, agentreview.SourceWorkspaceChange},
-			failingLedger: "changes",
-		},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			assertMixedReviewFeedbackRollback(t, test.order, test.failingLedger)
-		})
-	}
-}
-
-func assertMixedReviewFeedbackRollback(t *testing.T, order []string, failingLedger string) {
-	t.Helper()
-	workspace := t.TempDir()
-	changePath := "chapters/change.md"
-	documentPath := "chapters/document.md"
-	if err := os.MkdirAll(filepath.Join(workspace, "chapters"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(workspace, filepath.FromSlash(changePath)), []byte("before"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	documentContent := "Alpha target Omega\n"
-	if err := os.WriteFile(filepath.Join(workspace, filepath.FromSlash(documentPath)), []byte(documentContent), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	stateRoot := workspacelayout.Dir(workspace)
-	changes, err := workspacechange.ForWorkspaceAt(workspace, stateRoot)
-	if err != nil {
-		t.Fatal(err)
-	}
-	change, err := changes.ReplaceFile(context.Background(), workspacechange.ReplaceFileRequest{
-		Path: changePath, Content: "after", BaseRevision: workspacechange.Revision([]byte("before")),
-		Metadata: workspacechange.ChangeMetadata{
-			Origin: workspacechange.OriginAgent, ChangeGroupID: "group-rollback", ReviewThreadID: "diff-rollback", SessionID: "session-rollback",
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	diffComment, err := changes.AddComment(context.Background(), workspacechange.AddCommentRequest{
-		GroupID: change.GroupID, ChangeSetID: change.ID, Body: "Keep this diff comment pending on failure.",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	documents, err := documentreview.ForWorkspaceAt(workspace, stateRoot)
-	if err != nil {
-		t.Fatal(err)
-	}
-	documentThread, documentComment, err := documents.AddComment(context.Background(), documentreview.AddCommentRequest{
-		Target: documentreview.Target{Kind: documentreview.TargetKindWorkspaceFile, ID: documentPath}, Body: "Keep this document comment pending on failure.",
-		Anchor: documentreview.Anchor{
-			Kind: documentreview.AnchorKindTextRange, Encoding: documentreview.AnchorEncodingUTF8,
-			Revision: workspacechange.Revision([]byte(documentContent)), Start: len("Alpha "), End: len("Alpha target"),
-			Quote: "target", Prefix: "Alpha ", Suffix: " Omega\n", DisplayQuote: "target",
-		},
-	}, documentreview.Snapshot{Content: documentContent, Revision: workspacechange.Revision([]byte(documentContent))})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	application := &App{workspace: workspace, bookService: book.NewService(workspace)}
-	chat := &ChatAppService{app: application}
-	runtime := bookReviewRuntime(workspace, &session.Session{ID: "session-rollback"})
-	refs := make(agentreview.Refs, 0, len(order))
-	for _, source := range order {
-		switch source {
-		case agentreview.SourceDocument:
-			refs = append(refs, agentreview.Ref{Source: source, ReviewThreadID: documentThread.ID, CommentIDs: []string{documentComment.ID}})
-		case agentreview.SourceWorkspaceChange:
-			refs = append(refs, agentreview.Ref{Source: source, ReviewThreadID: "diff-rollback", CommentIDs: []string{diffComment.ID}})
-		default:
-			t.Fatalf("unsupported test feedback source: %s", source)
-		}
-	}
-	req := agentchat.ChatRequest{ReviewFeedback: refs}
-	if err := chat.resolveReviewFeedback(context.Background(), runtime, &req); err != nil {
-		t.Fatal(err)
-	}
-
-	ledgerPath := filepath.Join(workspacelayout.Path(workspace, failingLedger), "ledger.jsonl")
-	backupPath := ledgerPath + ".test-backup"
-	if err := os.Rename(ledgerPath, backupPath); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Mkdir(ledgerPath, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	consumeErr := chat.consumeResolvedReviewFeedback(context.Background(), runtime, req)
-	if err := os.Remove(ledgerPath); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Rename(backupPath, ledgerPath); err != nil {
-		t.Fatal(err)
-	}
-	if consumeErr == nil {
-		t.Fatalf("mixed feedback consumption unexpectedly succeeded with an unwritable %s ledger", failingLedger)
-	}
-
-	group, err := changes.GetGroup(context.Background(), change.GroupID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(group.Comments) != 1 || group.Comments[0].Deleted {
-		t.Fatalf("earlier diff consumption was not restored: %#v", group.Comments)
-	}
-	pendingDocuments, err := documents.CurrentThread(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if pendingDocuments.ID != documentThread.ID || len(pendingDocuments.Comments) != 1 || pendingDocuments.Comments[0].Deleted {
-		t.Fatalf("document feedback changed after failed batch: %#v", pendingDocuments)
+	if pending := store.List(comments.Filter{}); len(pending) != 0 {
+		t.Fatalf("feedback was not consumed atomically: %#v", pending)
 	}
 }
 
 func TestCommittedReviewFeedbackPersistsWithUserMessageAndDisappearsAfterReload(t *testing.T) {
 	workspace := t.TempDir()
+	stateRoot := workspacelayout.Dir(workspace)
 	path := "chapters/ch01.md"
-	if err := os.MkdirAll(filepath.Join(workspace, "chapters"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(workspace, filepath.FromSlash(path)), []byte("before"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	changeService, err := workspacechange.ForWorkspace(workspace)
+	store, err := comments.ForStore(stateRoot)
 	if err != nil {
 		t.Fatal(err)
 	}
-	change, err := changeService.ReplaceFile(context.Background(), workspacechange.ReplaceFileRequest{
-		Path: path, Content: "after", BaseRevision: workspacechange.Revision([]byte("before")),
-		Metadata: workspacechange.ChangeMetadata{
-			Origin: workspacechange.OriginAgent, ChangeGroupID: "group-1", ReviewThreadID: "thread-1", SessionID: "session-1",
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	comment, err := changeService.AddComment(context.Background(), workspacechange.AddCommentRequest{
-		GroupID: "group-1", ChangeSetID: change.ID, Body: "Clarify the transition.",
-		Anchor: workspacechange.CommentAnchor{Side: workspacechange.CommentAnchorSideAfter, Encoding: workspacechange.CommentAnchorEncodingUTF8Byte, Revision: change.Revision, Start: 2, End: 5, Quote: "ter"},
-	})
+	t.Cleanup(func() { comments.ForgetStore(stateRoot) })
+	afterRev := workspacefs.Revision([]byte("after"))
+	comment, err := store.Add(comments.AddRequest{
+		Target:    comments.Target{Kind: comments.TargetKindDiff, Path: path, SnapshotID: "run-1", Side: comments.SideAfter},
+		SessionID: "session-1",
+		Body:      "Clarify the transition.",
+		Anchor:    comments.Anchor{Encoding: comments.AnchorEncodingUTF8, ContentSHA256: afterRev, Start: 2, End: 5, Quote: "ter"},
+	}, &comments.Snapshot{Content: "after", Revision: afterRev})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -404,13 +243,10 @@ func TestCommittedReviewFeedbackPersistsWithUserMessageAndDisappearsAfterReload(
 	}
 	application := &App{workspace: workspace}
 	chat := &ChatAppService{app: application}
-	runtime := ideChatRuntime{projectID: "project-test", workspace: workspace, sess: sess}
+	runtime := ideChatRuntime{projectID: "project-test", workspace: workspace, projectStore: stateRoot, sess: sess}
 	req := agentchat.ChatRequest{
 		CommandID: "review-feedback-commit", Message: "Please handle this review comment.",
-		ReviewFeedback: agentreview.Refs{{
-			ReviewThreadID: "thread-1",
-			CommentIDs:     []string{comment.ID},
-		}},
+		CommentIDs: []string{comment.ID},
 	}
 	if err := chat.resolveReviewFeedback(context.Background(), runtime, &req); err != nil {
 		t.Fatal(err)
@@ -483,16 +319,13 @@ func TestCommittedReviewFeedbackPersistsWithUserMessageAndDisappearsAfterReload(
 		t.Fatalf("reloaded review reference = %#v", reference)
 	}
 
-	reloadedChanges, err := workspacechange.NewService(workspace)
+	comments.ForgetStore(stateRoot)
+	reloadedComments, err := comments.ForStore(stateRoot)
 	if err != nil {
 		t.Fatal(err)
 	}
-	thread, err := reloadedChanges.GetReviewThread(context.Background(), "thread-1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(thread.Comments) != 1 || !thread.Comments[0].Deleted || thread.CommentCount != 0 {
-		t.Fatalf("submitted comment reappeared after ledger reload: %#v", thread.Comments)
+	if pending := reloadedComments.List(comments.Filter{}); len(pending) != 0 {
+		t.Fatalf("submitted comment reappeared after store reload: %#v", pending)
 	}
 }
 
@@ -506,93 +339,23 @@ func (*reviewFeedbackCommitChatModel) Stream(context.Context, []*agents.Message,
 	return agents.StreamReaderFromArray([]*agents.Message{agents.AssistantMessage("Acknowledged.", nil)}), nil
 }
 
-func TestResolveReviewFeedbackUsesCanonicalWorkspaceLedger(t *testing.T) {
+func TestResolveReviewFeedbackRejectsForgedCommentWithinCapturedRuntime(t *testing.T) {
 	workspace := t.TempDir()
-	path := "chapters/ch01.md"
-	if err := os.MkdirAll(filepath.Join(workspace, "chapters"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(workspace, filepath.FromSlash(path)), []byte("before"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	service, err := workspacechange.ForWorkspace(workspace)
-	if err != nil {
-		t.Fatal(err)
-	}
-	change, err := service.ReplaceFile(context.Background(), workspacechange.ReplaceFileRequest{
-		Path: path, Content: "after", BaseRevision: workspacechange.Revision([]byte("before")),
-		Metadata: workspacechange.ChangeMetadata{
-			Origin: workspacechange.OriginAgent, ChangeGroupID: "group-1", ReviewThreadID: "thread-1", SessionID: "session-1",
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	comment, err := service.AddComment(context.Background(), workspacechange.AddCommentRequest{
-		GroupID: "group-1", ChangeSetID: change.ID, Body: "Clarify the transition.",
-		Anchor: workspacechange.CommentAnchor{Side: workspacechange.CommentAnchorSideAfter, Encoding: workspacechange.CommentAnchorEncodingUTF8Byte, Revision: change.Revision, Start: 2, End: 5, Quote: "ter"},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	application := &App{workspace: workspace}
-	chat := &ChatAppService{app: application}
-	req := agentchat.ChatRequest{ReviewFeedback: agentreview.Refs{{
-		ReviewThreadID: " thread-1 ", CommentIDs: []string{" " + comment.ID, comment.ID},
-	}}}
-	if err := chat.resolveReviewFeedback(context.Background(), ideChatRuntime{workspace: workspace, sess: &session.Session{ID: "session-1"}}, &req); err != nil {
-		t.Fatal(err)
-	}
-	if len(req.ReviewFeedback) != 1 || len(req.ReviewFeedback[0].CommentIDs) != 1 || req.ReviewFeedback[0].CommentIDs[0] != comment.ID {
-		t.Fatalf("request IDs were not normalized: %#v", req.ReviewFeedback)
-	}
-	if len(req.ResolvedReviewFeedback) != 1 || len(req.ResolvedReviewFeedback[0].Comments) != 1 {
-		t.Fatalf("resolved feedback = %#v", req.ResolvedReviewFeedback)
-	}
-	resolved := req.ResolvedReviewFeedback[0].Comments[0]
-	if resolved.Body != comment.Body || resolved.Path != path || resolved.Anchor.Revision != change.Revision || resolved.Anchor.Side != workspacechange.CommentAnchorSideAfter || resolved.Anchor.Encoding != workspacechange.CommentAnchorEncodingUTF8Byte {
-		t.Fatalf("resolved comment did not come from the ledger: %#v", resolved)
-	}
-	if err := chat.consumeResolvedReviewFeedback(context.Background(), ideChatRuntime{workspace: workspace, sess: &session.Session{ID: "session-1"}}, req); err != nil {
-		t.Fatal(err)
-	}
-	group, err := service.GetGroup(context.Background(), "group-1")
-	if err != nil || len(group.Comments) != 1 || !group.Comments[0].Deleted {
-		t.Fatalf("submitted review comments were not consumed: group=%#v err=%v", group, err)
-	}
-	reloaded, err := workspacechange.NewService(workspace)
-	if err != nil {
-		t.Fatal(err)
-	}
-	reloadedGroup, err := reloaded.GetGroup(context.Background(), "group-1")
-	if err != nil || len(reloadedGroup.Comments) != 1 || !reloadedGroup.Comments[0].Deleted {
-		t.Fatalf("consumed review comments did not survive replay: group=%#v err=%v", reloadedGroup, err)
-	}
-
-	crossSession := agentchat.ChatRequest{ReviewFeedback: agentreview.Refs{{
-		ReviewThreadID: "thread-1", CommentIDs: []string{comment.ID},
-	}}}
-	var crossSessionErr *workspacechange.Error
-	if err := chat.resolveReviewFeedback(context.Background(), ideChatRuntime{workspace: workspace, sess: &session.Session{ID: "session-2"}}, &crossSession); !errors.As(err, &crossSessionErr) || crossSessionErr.Code != workspacechange.ErrorCodeConflict {
-		t.Fatalf("cross-session feedback error=%v", err)
-	}
-}
-
-func TestResolveReviewFeedbackRejectsForgedThreadWithinCapturedRuntime(t *testing.T) {
-	workspace := t.TempDir()
+	stateRoot := workspacelayout.Dir(workspace)
+	t.Cleanup(func() { comments.ForgetStore(stateRoot) })
 	application := &App{workspace: workspace}
 	chat := &ChatAppService{app: application}
 
-	req := agentchat.ChatRequest{ReviewFeedback: agentreview.Refs{{ReviewThreadID: "missing", CommentIDs: []string{"forged"}}}}
-	var changeErr *workspacechange.Error
-	if err := chat.resolveReviewFeedback(context.Background(), ideChatRuntime{workspace: workspace, sess: &session.Session{ID: "session-1"}}, &req); !errors.As(err, &changeErr) || changeErr.Code != workspacechange.ErrorCodeNotFound {
+	req := agentchat.ChatRequest{CommentIDs: []string{"forged"}}
+	var cmtErr *comments.Error
+	runtime := ideChatRuntime{workspace: workspace, projectStore: stateRoot, sess: &session.Session{ID: "session-1"}}
+	if err := chat.resolveReviewFeedback(context.Background(), runtime, &req); !errors.As(err, &cmtErr) || cmtErr.Code != comments.ErrorCodeNotFound {
 		t.Fatalf("forged feedback error=%v", err)
 	}
 
 	application.workspace = t.TempDir()
-	err := chat.resolveReviewFeedback(context.Background(), ideChatRuntime{workspace: workspace, sess: &session.Session{ID: "session-1"}}, &req)
-	if !errors.As(err, &changeErr) || changeErr.Code != workspacechange.ErrorCodeNotFound || errors.Is(err, ErrWorkspaceChanged) {
+	err := chat.resolveReviewFeedback(context.Background(), runtime, &req)
+	if !errors.As(err, &cmtErr) || cmtErr.Code != comments.ErrorCodeNotFound || errors.Is(err, ErrWorkspaceChanged) {
 		t.Fatalf("captured runtime lookup error=%v", err)
 	}
 }

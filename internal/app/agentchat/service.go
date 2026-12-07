@@ -22,7 +22,7 @@ import (
 	apptask "denova/internal/app/task"
 	"denova/internal/book"
 	projectdomain "denova/internal/project"
-	workspacechange "denova/internal/workspace/change"
+	workspacefs "denova/internal/workspace/fs"
 )
 
 // MaterializeAttachments persists one project-scoped Session upload before
@@ -303,7 +303,7 @@ func (service *Service) projectRuntime(ctx context.Context, projectID string) (*
 		return nil, err
 	}
 	workspace := layout.ContentRoot
-	changes, err := workspacechange.ForWorkspaceAt(workspace, layout.StoreRoot)
+	fsSvc, err := workspacefs.ForWorkspaceAt(workspace, layout.StoreRoot)
 	if err != nil {
 		return nil, err
 	}
@@ -314,7 +314,7 @@ func (service *Service) projectRuntime(ctx context.Context, projectID string) (*
 	case projectdomain.TypeBook:
 		agentKind = agentrun.AgentKindIDE
 		state = book.NewState(workspace)
-		if err := changes.WithExclusiveWorkspace(ctx, state.InitWorkspace); err != nil {
+		if err := fsSvc.WithWriteLock(ctx, state.InitWorkspace); err != nil {
 			return nil, err
 		}
 		versionService, err = service.host.ProjectVersionService(record.ID)
@@ -323,6 +323,10 @@ func (service *Service) projectRuntime(ctx context.Context, projectID string) (*
 		}
 	case projectdomain.TypeGeneral:
 		agentKind = agentrun.AgentKindGeneral
+		versionService, err = service.host.ProjectVersionService(record.ID)
+		if err != nil {
+			return nil, fmt.Errorf("resolve shared General Project version service: %w", err)
+		}
 	case projectdomain.TypeAgents:
 		agentKind = agentrun.AgentKindGeneral
 		versionService, err = service.host.ProjectVersionService(record.ID)

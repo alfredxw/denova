@@ -12,7 +12,7 @@ import (
 
 	"denova/internal/book"
 	projectdomain "denova/internal/project"
-	workspacechange "denova/internal/workspace/change"
+	workspacefs "denova/internal/workspace/fs"
 )
 
 var ErrBookProjectRequired = errors.New("project is not a Book")
@@ -46,7 +46,7 @@ func (service *Service) Snapshot(ctx context.Context, projectID string) (Snapsho
 	}
 	var tree []*book.FileNode
 	var summary book.WorkspaceSummary
-	err = runtime.changes.WithConsistentWorkspaceSnapshot(ctx, func() error {
+	err = runtime.fs.WithReadLock(ctx, func() error {
 		var err error
 		tree, err = runtime.files.Tree()
 		if err != nil {
@@ -72,7 +72,7 @@ func (service *Service) Tree(ctx context.Context, projectID string) (string, []*
 		return "", nil, err
 	}
 	var tree []*book.FileNode
-	err = runtime.changes.WithConsistentWorkspaceSnapshot(ctx, func() error {
+	err = runtime.fs.WithReadLock(ctx, func() error {
 		var err error
 		tree, err = runtime.files.Tree()
 		return err
@@ -86,7 +86,7 @@ func (service *Service) Summary(ctx context.Context, projectID string) (string, 
 		return "", book.WorkspaceSummary{}, err
 	}
 	var summary book.WorkspaceSummary
-	err = runtime.changes.WithConsistentWorkspaceSnapshot(ctx, func() error {
+	err = runtime.fs.WithReadLock(ctx, func() error {
 		var err error
 		summary, err = runtime.files.Summary()
 		return err
@@ -99,14 +99,14 @@ func (service *Service) SetChapterConfirmed(ctx context.Context, projectID, path
 	if err != nil {
 		return err
 	}
-	return runtime.changes.WithExclusiveWorkspace(ctx, func() error { return runtime.files.SetChapterConfirmed(path, confirmed) })
+	return runtime.fs.WithWriteLock(ctx, func() error { return runtime.files.SetChapterConfirmed(path, confirmed) })
 }
 
 type runtime struct {
-	changes *workspacechange.Service
-	record  projectdomain.Record
-	layout  projectdomain.Layout
-	files   *book.Service
+	fs     *workspacefs.Service
+	record projectdomain.Record
+	layout projectdomain.Layout
+	files  *book.Service
 }
 
 func (service *Service) resolve(projectID string) (runtime, error) {
@@ -124,11 +124,11 @@ func (service *Service) resolve(projectID string) (runtime, error) {
 	if record.Type != projectdomain.TypeBook {
 		return runtime{}, fmt.Errorf("%w: project_id=%s", ErrBookProjectRequired, record.ID)
 	}
-	changes, err := workspacechange.ForWorkspaceAt(layout.ContentRoot, layout.StoreRoot)
+	fsSvc, err := workspacefs.ForWorkspaceAt(layout.ContentRoot, layout.StoreRoot)
 	if err != nil {
 		return runtime{}, err
 	}
-	return runtime{record: record, layout: layout, files: service.bookFiles(record.ID, layout.ContentRoot), changes: changes}, nil
+	return runtime{record: record, layout: layout, files: service.bookFiles(record.ID, layout.ContentRoot), fs: fsSvc}, nil
 }
 
 const bookFilesCacheLimit = 8

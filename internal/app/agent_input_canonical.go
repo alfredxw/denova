@@ -24,16 +24,35 @@ func (a *App) sessionCanonicalInput(
 	request agentexecution.CanonicalInputRequest,
 ) (agentcanonical.CanonicalAdapter, error) {
 	resolved := request.Request
-	if len(resolved.ReviewFeedback) > 0 {
+	if len(resolved.CommentIDs) > 0 {
 		workspace := strings.TrimSpace(request.Binding.Workspace)
+		stateRoot := ""
+		var versionSvc *book.VersionService
 		if projectID := strings.TrimSpace(request.Binding.ProjectID); projectID != "" {
 			_, layout, err := a.resolveProject(projectID, true)
 			if err != nil {
 				return nil, err
 			}
 			workspace = layout.ContentRoot
+			stateRoot = layout.StoreRoot
+			if res, vErr := a.ProjectFiles().ProjectVersions(projectID); vErr == nil {
+				versionSvc = res.VersionService
+			}
+		} else {
+			a.mu.RLock()
+			if a.cfg != nil {
+				stateRoot = a.cfg.ProjectStoreDir
+			}
+			versionSvc = a.versionService
+			a.mu.RUnlock()
 		}
-		runtime := ideChatRuntime{workspace: workspace, sess: &session.Session{ID: request.Binding.SessionID}}
+		runtime := ideChatRuntime{
+			workspace:      workspace,
+			projectStore:   stateRoot,
+			bookService:    book.NewService(workspace),
+			versionService: versionSvc,
+			sess:           &session.Session{ID: request.Binding.SessionID},
+		}
 		if err := (&ChatAppService{app: a}).resolveReviewFeedback(ctx, runtime, &resolved); err != nil {
 			return nil, err
 		}

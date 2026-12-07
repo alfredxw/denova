@@ -38,7 +38,7 @@ func (s *workspaceService) withExclusiveWorkspaceMutation(
 	if a.cfg != nil {
 		stateRoot = a.cfg.ProjectStoreDir
 	}
-	changeService, err := workspaceChangeService(a.workspace, stateRoot)
+	fsSvc, err := workspaceFSService(a.workspace, stateRoot)
 	if err != nil {
 		return err
 	}
@@ -47,7 +47,7 @@ func (s *workspaceService) withExclusiveWorkspaceMutation(
 		versionService:  a.versionService,
 		versionSettings: versionAutoSettingsForConfig(a.cfg),
 	}
-	return changeService.WithExclusiveWorkspace(ctx, func() error {
+	return fsSvc.WithWriteLock(ctx, func() error {
 		return action(runtime)
 	})
 }

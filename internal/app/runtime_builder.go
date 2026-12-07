@@ -15,7 +15,7 @@ import (
 	"denova/internal/book"
 	"denova/internal/interactive"
 	projectdomain "denova/internal/project"
-	workspacechange "denova/internal/workspace/change"
+	workspacefs "denova/internal/workspace/fs"
 )
 
 type ProjectType = projectdomain.Type
@@ -41,12 +41,12 @@ type runtimeState struct {
 // session/story projections concurrently with a background write.
 func buildRuntimeExclusively(ctx context.Context, cfg *config.Config, layout ProjectLayout) (*runtimeState, error) {
 	workspace := layout.ContentRoot
-	changes, err := workspacechange.ForWorkspaceAt(workspace, layout.StoreRoot)
+	fsSvc, err := workspacefs.ForWorkspaceAt(workspace, layout.StoreRoot)
 	if err != nil {
 		return nil, err
 	}
 	var runtime *runtimeState
-	err = changes.WithExclusiveWorkspace(ctx, func() error {
+	err = fsSvc.WithWriteLock(ctx, func() error {
 		var buildErr error
 		runtime, buildErr = buildRuntime(ctx, cfg, layout)
 		return buildErr
@@ -98,6 +98,10 @@ func buildRuntime(ctx context.Context, cfg *config.Config, layout ProjectLayout)
 		return nil, fmt.Errorf("create conversation session: %w", err)
 	}
 	interactiveStore := interactive.NewStoreWithNovaDir(absWorkspace, runtimeCfg.DataDir())
+	versionSvc := book.NewVersionService(absWorkspace, layout.VersionRepositoryDir())
+	if fsSvc, fsErr := workspacefs.ForWorkspaceAt(absWorkspace, layout.StoreRoot); fsErr == nil {
+		versionSvc.SetSnapshotGuard(fsSvc.WithReadLock)
+	}
 	runtime := &runtimeState{
 		projectID:        layout.ProjectID,
 		projectStoreRoot: layout.StoreRoot,
@@ -107,7 +111,7 @@ func buildRuntime(ctx context.Context, cfg *config.Config, layout ProjectLayout)
 		interactive:      interactiveStore,
 		sessionStore:     store,
 		session:          sess,
-		versionService:   book.NewVersionService(absWorkspace, layout.VersionRepositoryDir()),
+		versionService:   versionSvc,
 	}
 	keepStore = true
 	return runtime, nil

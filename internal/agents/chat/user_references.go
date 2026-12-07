@@ -36,22 +36,26 @@ func userMessageReferencesForRequest(req ChatRequest) []agentcontext.UserReferen
 			EndLine:   selection.EndLine,
 		})
 	}
-	for _, feedback := range req.ResolvedReviewFeedback {
-		for _, comment := range feedback.Comments {
-			label := strings.TrimSpace(comment.Path)
-			if label == "" {
-				label = strings.TrimSpace(comment.ID)
-			}
-			if label == "" {
-				continue
-			}
-			result = append(result, agentcontext.UserReference{
-				Kind:   "review_comment",
-				ID:     strings.TrimSpace(comment.ID),
-				Label:  label,
-				Detail: comment.Body,
-			})
+	for _, comment := range req.ResolvedReviewFeedback {
+		label := strings.TrimSpace(comment.Target.Path)
+		if label == "" {
+			label = strings.TrimSpace(comment.Target.Name)
 		}
+		if label == "" {
+			label = strings.TrimSpace(comment.Target.LoreID)
+		}
+		if label == "" {
+			label = strings.TrimSpace(comment.ID)
+		}
+		if label == "" {
+			continue
+		}
+		result = append(result, agentcontext.UserReference{
+			Kind:   "review_comment",
+			ID:     strings.TrimSpace(comment.ID),
+			Label:  label,
+			Detail: comment.Body,
+		})
 	}
 	return result
 }

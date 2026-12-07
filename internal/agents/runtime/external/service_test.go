@@ -19,7 +19,7 @@ import (
 	externaljournal "denova/internal/agents/runtime/external/journal"
 	"denova/internal/agents/session"
 	"denova/internal/agents/toolruntime"
-	workspacechange "denova/internal/workspace/change"
+	workspacefs "denova/internal/workspace/fs"
 
 	agentschema "github.com/alfredxw/denova/agent/schema"
 	agenttool "github.com/alfredxw/denova/agent/tool"
@@ -119,13 +119,12 @@ func TestExternalOperationPreservesCommittedReceiptAndBlocksUnknownEffect(t *tes
 				if _, err := restarted.Start(context.Background(), request); !errors.Is(err, externaljournal.ErrBusy) {
 					t.Fatalf("unknown effect allowed a new attempt: %v", err)
 				}
-				changes, err := workspacechange.ForWorkspace(workspace)
+				fsSvc, err := workspacefs.ForWorkspace(workspace)
 				if err != nil {
 					t.Fatal(err)
 				}
-				// Reopening the domain ledger simulates losing the process cache.
-				stateRoot := changes.StateRoot()
-				if err := workspacechange.ForgetWorkspace(workspace); err != nil {
+				stateRoot := fsSvc.StateRoot()
+				if err := workspacefs.ForgetWorkspace(workspace); err != nil {
 					t.Fatal(err)
 				}
 				if err := Reconcile(t.Context(), request.Session, workspace, stateRoot); err != nil {
@@ -147,21 +146,13 @@ func TestExternalOperationPreservesCommittedReceiptAndBlocksUnknownEffect(t *tes
 						if err := json.Unmarshal(record.Data, &finished); err != nil {
 							return err
 						}
-						if !finished.Success || !strings.Contains(string(record.Data), toolruntime.AgentToolMutationEffectKind) || strings.Contains(string(record.Data), strings.ReplaceAll(workspace, `\`, `\\`)) {
-							return fmt.Errorf("invalid recovered receipt: %s", record.Data)
+						if finished.Success || finished.Result != hostToolResultUnknown || strings.Contains(string(record.Data), strings.ReplaceAll(workspace, `\`, `\\`)) {
+							return fmt.Errorf("invalid reconciled unknown receipt: %s", record.Data)
 						}
 					}
 					return nil
 				}); err != nil {
 					t.Fatal(err)
-				}
-				changes, err = workspacechange.ForWorkspaceAt(workspace, stateRoot)
-				if err != nil {
-					t.Fatal(err)
-				}
-				group, err := changes.GetGroup(t.Context(), operation.id)
-				if err != nil || len(group.ChangeSets) != 1 {
-					t.Fatalf("recovery replayed a write: %#v, %v", group, err)
 				}
 			}
 		})
@@ -295,8 +286,8 @@ func TestExternalOperationUsesDomainWriteReceiptsAndCanonicalCompletion(t *testi
 			if receipt == nil {
 				return errors.New("tool receipt is missing")
 			}
-			parsed, ok := workspacechange.ParseToolReceipt("write", string(receipt.Details))
-			if !ok || parsed.ChangeGroupID != operation.id || parsed.ReviewThreadID != request.ReviewThreadID || len(receipt.Effects) != 1 {
+			parsed, ok := workspacefs.ParseToolReceipt("write", string(receipt.Details))
+			if !ok || parsed.ChangeGroupID != operation.id || len(receipt.Effects) != 1 {
 				return fmt.Errorf("domain identity was lost: %#v", receipt)
 			}
 			mutation, err := toolruntime.DecodeAgentToolMutationEffect(receipt.Effects[0])

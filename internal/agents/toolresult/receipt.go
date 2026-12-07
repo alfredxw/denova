@@ -8,7 +8,7 @@ import (
 	"unicode/utf8"
 
 	"denova/config"
-	workspacechange "denova/internal/workspace/change"
+	workspacefs "denova/internal/workspace/fs"
 
 	agentschema "github.com/alfredxw/denova/agent/schema"
 	agenttool "github.com/alfredxw/denova/agent/tool"
@@ -131,7 +131,7 @@ func buildRetainedToolReceipt(manifest Manifest, result agentschema.ToolResult) 
 		Note:      retainedToolResultNote(manifest, retainedRecoverableArtifactAvailable(result.Artifacts)),
 	}
 	if len(result.Details) > 0 {
-		modelSafeDetails := workspacechange.ToolReceiptForModel(manifest.Name, string(result.Details))
+		modelSafeDetails := workspacefs.ToolReceiptForModel(manifest.Name, string(result.Details))
 		receipt.Details = compactRetainedJSON(json.RawMessage(modelSafeDetails))
 	}
 	if isLoreManifest(manifest) && result.Status == agentschema.ToolResultSuccess {

@@ -12,7 +12,7 @@ import (
 
 	projectfilesapp "denova/internal/app/projectfiles"
 	projectdomain "denova/internal/project"
-	workspacechange "denova/internal/workspace/change"
+	workspacefs "denova/internal/workspace/fs"
 )
 
 func (h *Handlers) HandleProjectFileTreeResolve(ctx context.Context, c *app.RequestContext) {
@@ -50,8 +50,8 @@ func (h *Handlers) HandleProjectFileRead(ctx context.Context, c *app.RequestCont
 	}
 	document, err := h.app.ProjectFiles().ReadFile(ctx, scope.ProjectID, path)
 	if err != nil {
-		var changeErr *workspacechange.Error
-		notFound := os.IsNotExist(err) || (errors.As(err, &changeErr) && changeErr.Code == workspacechange.ErrorCodeNotFound)
+		var changeErr *workspacefs.Error
+		notFound := os.IsNotExist(err) || (errors.As(err, &changeErr) && changeErr.Code == workspacefs.ErrorCodeNotFound)
 		// Optional reads retain path validation and Project scoping, but represent
 		// an expected missing configuration file as data instead of a noisy 404.
 		if strings.EqualFold(strings.TrimSpace(c.Query("optional")), "true") && notFound {
@@ -177,23 +177,23 @@ func writeProjectFilesError(c *app.RequestContext, err error, fallbackKey string
 	message := messageKey(c, fallbackKey, "detail", err.Error())
 	if os.IsNotExist(err) {
 		status = consts.StatusNotFound
-		code = workspacechange.ErrorCodeNotFound
+		code = workspacefs.ErrorCodeNotFound
 		message = messageKey(c, "api.projectFiles.notFound")
 	}
-	var changeErr *workspacechange.Error
+	var changeErr *workspacefs.Error
 	if errors.As(err, &changeErr) {
 		code = changeErr.Code
 		details = changeErr.Details
 		switch changeErr.Code {
-		case workspacechange.ErrorCodeNotFound:
+		case workspacefs.ErrorCodeNotFound:
 			status = consts.StatusNotFound
 			message = messageKey(c, "api.projectFiles.notFound")
-		case workspacechange.ErrorCodeRevisionConflict:
+		case workspacefs.ErrorCodeRevisionConflict:
 			status = consts.StatusConflict
 			message = messageKey(c, "api.workspace.fileRevisionConflict")
-		case workspacechange.ErrorCodeConflict, workspacechange.ErrorCodeDurabilityPending:
+		case workspacefs.ErrorCodeConflict:
 			status = consts.StatusConflict
-		case workspacechange.ErrorCodeInvalidEdit:
+		case workspacefs.ErrorCodeInvalidEdit:
 			status = consts.StatusBadRequest
 		default:
 			status = consts.StatusInternalServerError
@@ -212,7 +212,7 @@ func projectFileOperationMessage(c *app.RequestContext, code, detail string) str
 		return messageKey(c, "api.workspace.targetExists")
 	case "symlink_path":
 		return messageKey(c, "api.projectFiles.symlinkPath")
-	case workspacechange.ErrorCodeNotFound:
+	case workspacefs.ErrorCodeNotFound:
 		return messageKey(c, "api.projectFiles.notFound")
 	default:
 		return messageKey(c, "api.projectFiles.operationFailed", "detail", detail)

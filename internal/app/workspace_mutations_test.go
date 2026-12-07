@@ -9,18 +9,19 @@ import (
 
 	"denova/config"
 	"denova/internal/book"
-	workspacechange "denova/internal/workspace/change"
+	workspacefs "denova/internal/workspace/fs"
 )
 
 func TestWorkspaceTreeMutationWaitsForSharedExclusiveLease(t *testing.T) {
 	workspace := t.TempDir()
 	application := newWorkspaceMutationTestApp(t, workspace)
-	changeService, err := workspacechange.ForWorkspace(workspace)
+	fsSvc, err := workspacefs.ForWorkspace(workspace)
 	if err != nil {
-		t.Fatalf("create workspace change service: %v", err)
+		t.Fatalf("create workspace fs service: %v", err)
 	}
+	t.Cleanup(func() { _ = workspacefs.ForgetWorkspace(workspace) })
 
-	releaseLease := holdWorkspaceMutationLease(t, changeService)
+	releaseLease := holdWorkspaceMutationLease(t, fsSvc)
 	attempted := make(chan struct{})
 	mutationDone := make(chan error, 1)
 	go func() {
@@ -54,11 +55,12 @@ func TestVersionRestoreWaitsForSharedExclusiveLease(t *testing.T) {
 		t.Fatalf("update draft: %v", err)
 	}
 
-	changeService, err := workspacechange.ForWorkspace(workspace)
+	fsSvc, err := workspacefs.ForWorkspace(workspace)
 	if err != nil {
-		t.Fatalf("create workspace change service: %v", err)
+		t.Fatalf("create workspace fs service: %v", err)
 	}
-	releaseLease := holdWorkspaceMutationLease(t, changeService)
+	t.Cleanup(func() { _ = workspacefs.ForgetWorkspace(workspace) })
+	releaseLease := holdWorkspaceMutationLease(t, fsSvc)
 	attempted := make(chan struct{})
 	restoreDone := make(chan error, 1)
 	go func() {
@@ -85,12 +87,13 @@ func TestCreateVersionWaitsForSharedExclusiveLease(t *testing.T) {
 	if err := application.BookService().Create("draft.md", "file", "first"); err != nil {
 		t.Fatalf("create draft: %v", err)
 	}
-	changeService, err := workspacechange.ForWorkspace(workspace)
+	fsSvc, err := workspacefs.ForWorkspace(workspace)
 	if err != nil {
-		t.Fatalf("create workspace change service: %v", err)
+		t.Fatalf("create workspace fs service: %v", err)
 	}
+	t.Cleanup(func() { _ = workspacefs.ForgetWorkspace(workspace) })
 
-	releaseLease := holdWorkspaceMutationLease(t, changeService)
+	releaseLease := holdWorkspaceMutationLease(t, fsSvc)
 	attempted := make(chan struct{})
 	versionDone := make(chan error, 1)
 	go func() {
@@ -121,13 +124,13 @@ func newWorkspaceMutationTestApp(t *testing.T, workspace string) *App {
 	}
 }
 
-func holdWorkspaceMutationLease(t *testing.T, service *workspacechange.Service) func() {
+func holdWorkspaceMutationLease(t *testing.T, service *workspacefs.Service) func() {
 	t.Helper()
 	leaseHeld := make(chan struct{})
 	release := make(chan struct{})
 	leaseDone := make(chan error, 1)
 	go func() {
-		leaseDone <- service.WithExclusiveWorkspace(context.Background(), func() error {
+		leaseDone <- service.WithWriteLock(context.Background(), func() error {
 			close(leaseHeld)
 			<-release
 			return nil

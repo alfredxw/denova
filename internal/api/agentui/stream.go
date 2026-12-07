@@ -102,7 +102,7 @@ func (e *StreamEncoder) WriteEvent(ev appsvc.AgentEvent) error {
 		return nil
 	case "ask_pending", "ask_resolved":
 		return e.writeData(DataTypeAsk, eventID(data, "ask"), data)
-	case "workspace_change":
+	case "workspace_change", "snapshot_updated":
 		return e.writeData(DataTypeWorkspaceChange, eventID(data, "workspace-change"), data)
 	case "context_compaction":
 		return e.writeData(DataTypeContextCompaction, eventID(data, "context-compaction"), data)

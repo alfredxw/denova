@@ -9,11 +9,12 @@ import (
 	"testing"
 
 	"denova/config"
+	"denova/internal/book/versions"
 	"denova/internal/project"
-	workspacechange "denova/internal/workspace/change"
+	workspacefs "denova/internal/workspace/fs"
 )
 
-func profileTestStore(t *testing.T) (string, *workspacechange.Service) {
+func profileTestStore(t *testing.T) (string, project.Layout, *workspacefs.Service) {
 	t.Helper()
 	dataDir := t.TempDir()
 	if err := config.EnsureAgentProfiles(dataDir); err != nil {
@@ -28,16 +29,16 @@ func profileTestStore(t *testing.T) (string, *workspacechange.Service) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	changes, err := workspacechange.ForWorkspaceAt(layout.ContentRoot, layout.StoreRoot)
+	fsSvc, err := workspacefs.ForWorkspaceAt(layout.ContentRoot, layout.StoreRoot)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = workspacechange.ForgetWorkspace(layout.ContentRoot) })
-	return dataDir, changes
+	t.Cleanup(func() { _ = workspacefs.ForgetWorkspace(layout.ContentRoot) })
+	return dataDir, layout, fsSvc
 }
 
 func TestProfileCommitsPreserveConcurrentEditorSaveAndIndependentSuccess(t *testing.T) {
-	dataDir, changes := profileTestStore(t)
+	dataDir, _, fsSvc := profileTestStore(t)
 	plan, err := config.PlanUserSettingsMutation(dataDir, config.UserSettingsMutationRequest{Mutate: func(current config.Settings) (config.Settings, error) {
 		current.AgentModels.IDE.ThinkingLevel = "high"
 		current.AgentModels.InteractiveStory.ThinkingLevel = "high"
@@ -61,7 +62,7 @@ func TestProfileCommitsPreserveConcurrentEditorSaveAndIndependentSuccess(t *test
 		t.Fatal(err)
 	}
 	edited := "# Concurrent editor update.\n" + string(before)
-	if _, err := changes.SaveFile(context.Background(), writing.Path, edited, writing.BaseRevision); err != nil {
+	if _, err := fsSvc.SaveFile(context.Background(), writing.Path, edited, writing.BaseRevision); err != nil {
 		t.Fatal(err)
 	}
 	err = commit(context.Background(), dataDir, plan)
@@ -87,7 +88,7 @@ func TestProfileCommitsPreserveConcurrentEditorSaveAndIndependentSuccess(t *test
 }
 
 func TestInvalidExplicitProfileResetPreservesBytesAndReportsPartialSuccess(t *testing.T) {
-	dataDir, _ := profileTestStore(t)
+	dataDir, _, _ := profileTestStore(t)
 	brokenPath := filepath.Join(config.AgentProfilesRoot(dataDir), "main", "game.toml")
 	broken := []byte("# Unfinished config\nschema_version = [")
 	if err := os.WriteFile(brokenPath, broken, 0o644); err != nil {
@@ -120,7 +121,8 @@ func TestInvalidExplicitProfileResetPreservesBytesAndReportsPartialSuccess(t *te
 }
 
 func TestProfileReplaceAndDeleteRetainRecoverableOriginalContent(t *testing.T) {
-	dataDir, changes := profileTestStore(t)
+	dataDir, layout, _ := profileTestStore(t)
+	versionSvc := versions.NewService(layout.ContentRoot, layout.VersionRepositoryDir())
 	enabled := true
 	_, err := Mutate(context.Background(), dataDir, config.UserSettingsMutationRequest{Mutate: func(current config.Settings) (config.Settings, error) {
 		current.CustomAgents = []config.CustomAgentConfig{{ID: "editor", Name: "Editor", Contract: config.AgentContractGeneralProject, Enabled: &enabled}}
@@ -151,31 +153,16 @@ func TestProfileReplaceAndDeleteRetainRecoverableOriginalContent(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			groups, err := changes.ListGroups(context.Background(), workspacechange.ChangeFilter{Path: "custom/editor.toml"})
-			if err != nil {
-				t.Fatal(err)
-			}
-			found := ""
-			for _, summary := range groups {
-				group, err := changes.GetGroup(context.Background(), summary.ID)
-				if err != nil {
-					t.Fatal(err)
-				}
-				for _, change := range group.ChangeSets {
-					if change.BeforeContent == string(before) && (operation != "delete" || !change.AfterExists) {
-						found = summary.ID
-					}
-				}
-			}
-			if found == "" {
-				t.Fatal("original bytes missing from durable change history")
-			}
 			if operation == "delete" {
 				if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 					t.Fatalf("deleted file error = %v", err)
 				}
 			}
-			if _, err := changes.Undo(context.Background(), workspacechange.HistoryRequest{GroupID: found}); err != nil {
+			history, err := versionSvc.History(20)
+			if err != nil || len(history) == 0 {
+				t.Fatalf("expected pre-mutation snapshot in version history: history=%#v err=%v", history, err)
+			}
+			if _, err := versionSvc.RestoreWithPaths(history[0].ID, []string{"custom/editor.toml"}, versions.VersionAutoSettings{}); err != nil {
 				t.Fatal(err)
 			}
 			restored, err := os.ReadFile(path)

@@ -11,7 +11,8 @@ import (
 
 	"denova/internal/concurrency"
 	projectdomain "denova/internal/project"
-	workspacechange "denova/internal/workspace/change"
+	"denova/internal/workspace/comments"
+	workspacefs "denova/internal/workspace/fs"
 )
 
 // ErrForegroundProject protects the open Writing runtime from being detached
@@ -262,9 +263,10 @@ func (a *App) RelinkProject(ctx context.Context, projectID, path string) (projec
 		a.workspaceFiles.CloseProject(projectID)
 	}
 	a.ProjectFiles().CloseProject(projectID)
-	if err := workspacechange.ForgetWorkspace(oldLayout.ContentRoot); err != nil {
-		return projectdomain.Record{}, fmt.Errorf("close Project change journal before relink: %w", err)
+	if err := workspacefs.ForgetWorkspace(oldLayout.ContentRoot); err != nil {
+		return projectdomain.Record{}, fmt.Errorf("close Project workspace handle before relink: %w", err)
 	}
+	comments.ForgetStore(oldLayout.StoreRoot)
 	relinked, err := a.projectRegistry.Relink(projectID, path)
 	if err != nil {
 		return projectdomain.Record{}, err
@@ -320,9 +322,10 @@ func (a *App) ArchiveProject(ctx context.Context, projectID string) (projectdoma
 		a.workspaceFiles.CloseProject(projectID)
 	}
 	a.ProjectFiles().CloseProject(projectID)
-	if err := workspacechange.ForgetWorkspace(layout.ContentRoot); err != nil {
-		return projectdomain.Record{}, fmt.Errorf("close Project change journal before archive: %w", err)
+	if err := workspacefs.ForgetWorkspace(layout.ContentRoot); err != nil {
+		return projectdomain.Record{}, fmt.Errorf("close Project workspace handle before archive: %w", err)
 	}
+	comments.ForgetStore(layout.StoreRoot)
 	archivedRecord, err := a.projectRegistry.Archive(projectID)
 	if err != nil {
 		return projectdomain.Record{}, err

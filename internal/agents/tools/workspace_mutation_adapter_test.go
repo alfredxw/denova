@@ -7,77 +7,60 @@ import (
 	"strings"
 	"testing"
 
-	workspacechange "denova/internal/workspace/change"
+	"denova/internal/book/versions"
+	workspacefs "denova/internal/workspace/fs"
 
 	agentexecution "github.com/alfredxw/denova/agent/engine/execution"
 	agenttools "github.com/alfredxw/denova/agent/tool/builtin"
 )
 
-type recordingWorkspaceChangeService struct {
+type recordingWorkspaceFSService struct {
 	workspace      string
-	readCalls      int
-	readPath       string
-	readRevision   string
-	readErr        error
 	applyCalls     int
 	replaceCalls   int
 	deleteCalls    int
-	applyRequest   workspacechange.ApplyEditsRequest
-	replaceRequest workspacechange.ReplaceFileRequest
-	deleteRequest  workspacechange.DeleteFileRequest
-	changeSet      workspacechange.ChangeSet
+	applyRequest   workspacefs.ApplyEditsRequest
+	replaceRequest workspacefs.ReplaceFileRequest
+	deleteRequest  workspacefs.DeleteFileRequest
+	result         workspacefs.MutationResult
 	err            error
 }
 
-func (service *recordingWorkspaceChangeService) Workspace() string { return service.workspace }
+func (service *recordingWorkspaceFSService) Workspace() string { return service.workspace }
 
-func (service *recordingWorkspaceChangeService) ReadFile(path string) (string, string, error) {
-	service.readCalls++
-	service.readPath = path
-	if service.readErr != nil {
-		return "", "", service.readErr
-	}
-	revision := service.readRevision
-	if revision == "" {
-		revision = "sha256:current"
-	}
-	return "", revision, nil
-}
-
-func (service *recordingWorkspaceChangeService) ApplyEdits(_ context.Context, request workspacechange.ApplyEditsRequest) (workspacechange.ChangeSet, error) {
+func (service *recordingWorkspaceFSService) ApplyEdits(_ context.Context, request workspacefs.ApplyEditsRequest) (workspacefs.MutationResult, error) {
 	service.applyCalls++
 	service.applyRequest = request
-	return service.changeSet, service.err
+	return service.result, service.err
 }
 
-func (service *recordingWorkspaceChangeService) ReplaceFile(_ context.Context, request workspacechange.ReplaceFileRequest) (workspacechange.ChangeSet, error) {
+func (service *recordingWorkspaceFSService) ReplaceFile(_ context.Context, request workspacefs.ReplaceFileRequest) (workspacefs.MutationResult, error) {
 	service.replaceCalls++
 	service.replaceRequest = request
-	return service.changeSet, service.err
+	return service.result, service.err
 }
 
-func (service *recordingWorkspaceChangeService) DeleteFile(_ context.Context, request workspacechange.DeleteFileRequest) (workspacechange.ChangeSet, error) {
+func (service *recordingWorkspaceFSService) DeleteFile(_ context.Context, request workspacefs.DeleteFileRequest) (workspacefs.MutationResult, error) {
 	service.deleteCalls++
 	service.deleteRequest = request
-	return service.changeSet, service.err
+	return service.result, service.err
 }
 
 func TestWorkspaceMutationAdapterMapsAtomicEditBatchAndReturnsPerEditReceipt(t *testing.T) {
-	service := &recordingWorkspaceChangeService{
-		workspace: t.TempDir(), readRevision: "sha256:before",
-		changeSet: workspacechange.ChangeSet{
-			ID: "change-1", GroupID: "run-1", ReviewThreadID: "review-1",
+	service := &recordingWorkspaceFSService{
+		workspace: t.TempDir(),
+		result: workspacefs.MutationResult{
+			ID: "change-1", RunID: "run-1",
 			Path: "chapters/ch01.md", BaseRevision: "sha256:before", Revision: "sha256:after",
-			BeforeContent: strings.Repeat("secret-before", 100), AfterContent: strings.Repeat("secret-after", 100),
-			Edits: []workspacechange.AppliedEdit{
-				{ID: "edit-1", Hunks: []workspacechange.Hunk{{ID: "one"}, {ID: "two"}}},
-				{ID: "edit-2", Hunks: []workspacechange.Hunk{{ID: "three"}}},
+			BeforeExists: true, AfterExists: true,
+			Edits: []workspacefs.AppliedEdit{
+				{ID: "edit-1", Replacements: 2},
+				{ID: "edit-2", Replacements: 1},
 			},
-			ReviewStatus: workspacechange.ReviewStatusPending, ApplyState: workspacechange.ApplyStateApplied,
 		},
 	}
-	adapter, err := newWorkspaceMutationAdapter(service, func(context.Context) workspacechange.ChangeMetadata {
-		return workspacechange.ChangeMetadata{Origin: workspacechange.OriginAgent, ChangeGroupID: "run-1", RunID: "run-1"}
+	adapter, err := newWorkspaceMutationAdapter(service, func(context.Context) workspacefs.Metadata {
+		return workspacefs.Metadata{RunID: "run-1", SessionID: "session-1", ToolCallID: "call-1"}
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -92,21 +75,17 @@ func TestWorkspaceMutationAdapterMapsAtomicEditBatchAndReturnsPerEditReceipt(t *
 	if err != nil {
 		t.Fatal(err)
 	}
-	if service.readCalls != 1 || service.readPath != "chapters/ch01.md" || service.applyRequest.BaseRevision != "sha256:before" {
-		t.Fatalf("unexpected revision lookup/request: %#v", service.applyRequest)
-	}
 	if service.applyCalls != 1 || len(service.applyRequest.Edits) != 2 ||
 		service.applyRequest.Edits[0].OldString != "old" || service.applyRequest.Edits[0].NewString != "new" || !service.applyRequest.Edits[0].ReplaceAll ||
 		service.applyRequest.Edits[1].OldString != "ending" || service.applyRequest.Edits[1].NewString != "finale" || service.applyRequest.Edits[1].ReplaceAll {
 		t.Fatalf("atomic edit batch was not preserved: %#v", service.applyRequest.Edits)
 	}
-	if service.applyRequest.Metadata.RunID != "run-1" {
-		t.Fatalf("metadata = %#v", service.applyRequest.Metadata)
+	if service.applyRequest.BaseRevision != "" || service.applyRequest.Metadata.RunID != "run-1" {
+		t.Fatalf("unexpected request = %#v", service.applyRequest)
 	}
-	receipt, ok := workspacechange.ParseToolReceipt("edit", result.ModelContent)
+	receipt, ok := workspacefs.ParseToolReceipt("edit", result.ModelContent)
 	if !ok || len(receipt.Edits) != 2 || receipt.Edits[0].ID != "edit-1" || receipt.Edits[0].Replacements != 2 ||
-		receipt.Edits[1].ID != "edit-2" || receipt.Edits[1].Replacements != 1 ||
-		strings.Contains(result.ModelContent, "secret-before") || len(result.ModelContent) > 4096 {
+		receipt.Edits[1].ID != "edit-2" || receipt.Edits[1].Replacements != 1 || len(result.ModelContent) > 4096 {
 		t.Fatalf("receipt = %s", result.ModelContent)
 	}
 }
@@ -117,15 +96,14 @@ func TestWorkspaceEditUsesCurrentContentAfterEarlierExternalChange(t *testing.T)
 	if err := os.WriteFile(path, []byte("original"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	// This simulates a user edit after the Agent's earlier read but before the
-	// edit tool call. The Adapter deliberately resolves the revision now.
 	if err := os.WriteFile(path, []byte("unrelated\nmanual update"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	service, err := workspacechange.NewService(workspace)
+	service, err := workspacefs.ForWorkspace(workspace)
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = workspacefs.ForgetWorkspace(workspace) })
 	adapter, err := newWorkspaceMutationAdapter(service)
 	if err != nil {
 		t.Fatal(err)
@@ -138,7 +116,7 @@ func TestWorkspaceEditUsesCurrentContentAfterEarlierExternalChange(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	receipt, ok := workspacechange.ParseToolReceipt("edit", result.ModelContent)
+	receipt, ok := workspacefs.ParseToolReceipt("edit", result.ModelContent)
 	if !ok || receipt.FileStats == nil {
 		t.Fatalf("edit result has no file stats: %s", result.ModelContent)
 	}
@@ -155,19 +133,17 @@ func TestWorkspaceEditUsesCurrentContentAfterEarlierExternalChange(t *testing.T)
 	}
 }
 
-func TestWorkspaceEditDeleteUsesDurableChangeServiceAndReturnsReviewReceipt(t *testing.T) {
-	service := &recordingWorkspaceChangeService{
-		workspace: t.TempDir(), readRevision: "sha256:before",
-		changeSet: workspacechange.ChangeSet{
-			ID: "delete-1", GroupID: "run-delete", ReviewThreadID: "review-delete",
+func TestWorkspaceEditDeleteEmitsWarningAndReceipt(t *testing.T) {
+	service := &recordingWorkspaceFSService{
+		workspace: t.TempDir(),
+		result: workspacefs.MutationResult{
+			ID: "delete-1", RunID: "run-delete",
 			Path: "chapters/obsolete.md", BaseRevision: "sha256:before", Revision: "missing",
 			BeforeExists: true, AfterExists: false,
-			Edits:        []workspacechange.AppliedEdit{{ID: "edit-delete", Hunks: []workspacechange.Hunk{{ID: "whole-file"}}}},
-			ReviewStatus: workspacechange.ReviewStatusPending, ApplyState: workspacechange.ApplyStateApplied,
 		},
 	}
-	adapter, err := newWorkspaceMutationAdapter(service, func(context.Context) workspacechange.ChangeMetadata {
-		return workspacechange.ChangeMetadata{Origin: workspacechange.OriginAgent, ChangeGroupID: "run-delete"}
+	adapter, err := newWorkspaceMutationAdapter(service, func(context.Context) workspacefs.Metadata {
+		return workspacefs.Metadata{RunID: "run-delete"}
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -178,34 +154,40 @@ func TestWorkspaceEditDeleteUsesDurableChangeServiceAndReturnsReviewReceipt(t *t
 	if err != nil {
 		t.Fatal(err)
 	}
-	if service.readCalls != 1 || service.deleteCalls != 1 || service.applyCalls != 0 ||
-		service.deleteRequest.Path != "chapters/obsolete.md" || service.deleteRequest.BaseRevision != "sha256:before" ||
-		service.deleteRequest.Metadata.ChangeGroupID != "run-delete" {
+	if service.deleteCalls != 1 || service.applyCalls != 0 ||
+		service.deleteRequest.Path != "chapters/obsolete.md" || service.deleteRequest.Metadata.RunID != "run-delete" {
 		t.Fatalf("delete request = %#v service=%#v", service.deleteRequest, service)
 	}
-	receipt, ok := workspacechange.ParseToolReceipt("edit", result.ModelContent)
+	receipt, ok := workspacefs.ParseToolReceipt("edit", result.ModelContent)
 	if !ok || receipt.ChangeSetID != "delete-1" || receipt.Path != "chapters/obsolete.md" || receipt.Revision != "missing" ||
 		len(receipt.Warnings) != 1 || receipt.Warnings[0] != ignoredDeleteEditsWarning ||
 		!strings.Contains(result.ModelContent, `"status":"applied"`) {
 		t.Fatalf("delete receipt = %s", result.ModelContent)
 	}
-	projected := workspacechange.ToolReceiptForModel("edit", result.ModelContent)
-	projectedReceipt, ok := workspacechange.ParseToolReceipt("edit", projected)
+	projected := workspacefs.ToolReceiptForModel("edit", result.ModelContent)
+	projectedReceipt, ok := workspacefs.ParseToolReceipt("edit", projected)
 	if !ok || len(projectedReceipt.Warnings) != 1 || projectedReceipt.Warnings[0] != ignoredDeleteEditsWarning {
 		t.Fatalf("projected delete receipt = %s", projected)
 	}
 }
 
-func TestWorkspaceEditDeleteAppearsInReviewAndRejectRestoresFile(t *testing.T) {
+func TestWorkspaceEditDeleteAppearsInTurnCheckpointAndUndoRestoresFile(t *testing.T) {
+	ctx := context.Background()
 	workspace := t.TempDir()
 	path := filepath.Join(workspace, "obsolete.md")
 	if err := os.WriteFile(path, []byte("remove me\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	service, err := workspacechange.NewService(workspace)
+	versionSvc := versions.NewService(workspace, filepath.Join(t.TempDir(), "repository"))
+	handle, err := versionSvc.BeginTurnCheckpoint(ctx, "run-delete", "session-1")
 	if err != nil {
 		t.Fatal(err)
 	}
+	service, err := workspacefs.ForWorkspace(workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = workspacefs.ForgetWorkspace(workspace) })
 	adapter, err := newWorkspaceMutationAdapter(service)
 	if err != nil {
 		t.Fatal(err)
@@ -214,43 +196,41 @@ func TestWorkspaceEditDeleteAppearsInReviewAndRejectRestoresFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	result, err := definition.Tool.Run(context.Background(), `{"path":"obsolete.md","operation":"delete","edits":[{"old_string":"ignored","new_string":"replacement"}]}`)
+	result, err := definition.Tool.Run(ctx, `{"path":"obsolete.md","operation":"delete","edits":[{"old_string":"ignored","new_string":"replacement"}]}`)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, statErr := os.Stat(path); !os.IsNotExist(statErr) {
 		t.Fatalf("deleted file remains visible: %v", statErr)
 	}
-	receipt, ok := workspacechange.ParseToolReceipt("edit", result.ModelContent)
+	receipt, ok := workspacefs.ParseToolReceipt("edit", result.ModelContent)
 	if !ok || len(receipt.Warnings) != 1 || receipt.Warnings[0] != ignoredDeleteEditsWarning {
-		t.Fatalf("delete result has no review receipt: %s", result.ModelContent)
+		t.Fatalf("delete result has no receipt: %s", result.ModelContent)
 	}
-	group, err := service.GetGroup(context.Background(), receipt.ChangeGroupID)
-	if err != nil {
-		t.Fatal(err)
+	entry, err := versionSvc.FinishTurnCheckpoint(ctx, handle, []string{"obsolete.md"})
+	if err != nil || entry == nil {
+		t.Fatalf("finish checkpoint: entry=%#v err=%v", entry, err)
 	}
-	if len(group.ChangeSets) != 1 || !group.ChangeSets[0].BeforeExists || group.ChangeSets[0].AfterExists ||
-		group.ChangeSets[0].BeforeContent != "remove me\n" || group.ChangeSets[0].AfterContent != "" ||
-		group.PendingEditCount != 1 {
-		t.Fatalf("delete review group = %#v", group)
+	diff, err := versionSvc.Diff(entry.RunID, versions.VersionDiffOptions{Comparison: versions.VersionDiffComparisonParent})
+	if err != nil || len(diff.Files) != 1 || diff.Files[0].Status != "deleted" || diff.Files[0].Original != "remove me\n" {
+		t.Fatalf("delete turn diff = %#v err=%v", diff, err)
 	}
-	if _, err := service.Review(context.Background(), workspacechange.ReviewRequest{
-		GroupID: receipt.ChangeGroupID, Decision: workspacechange.ReviewDecisionReject,
-	}); err != nil {
+	if _, err := versionSvc.UndoTurn(entry.RunID, nil, versions.VersionAutoSettings{}); err != nil {
 		t.Fatal(err)
 	}
 	content, err := os.ReadFile(path)
 	if err != nil || string(content) != "remove me\n" {
-		t.Fatalf("review rejection did not restore file: content=%q err=%v", content, err)
+		t.Fatalf("undo turn did not restore file: content=%q err=%v", content, err)
 	}
 }
 
 func TestWorkspaceWriteReturnsCompleteUnicodeFileStats(t *testing.T) {
 	workspace := t.TempDir()
-	service, err := workspacechange.NewService(workspace)
+	service, err := workspacefs.ForWorkspace(workspace)
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = workspacefs.ForgetWorkspace(workspace) })
 	adapter, err := newWorkspaceMutationAdapter(service)
 	if err != nil {
 		t.Fatal(err)
@@ -263,7 +243,7 @@ func TestWorkspaceWriteReturnsCompleteUnicodeFileStats(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	receipt, ok := workspacechange.ParseToolReceipt("write", result.ModelContent)
+	receipt, ok := workspacefs.ParseToolReceipt("write", result.ModelContent)
 	if !ok || receipt.FileStats == nil {
 		t.Fatalf("write result has no file stats: %s", result.ModelContent)
 	}
@@ -279,10 +259,11 @@ func TestWorkspaceWriteTreatsIdenticalContentAsSuccessfulNoOp(t *testing.T) {
 	if err := os.WriteFile(path, []byte("unchanged chapter\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	service, err := workspacechange.NewService(workspace)
+	service, err := workspacefs.ForWorkspace(workspace)
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = workspacefs.ForgetWorkspace(workspace) })
 	adapter, err := newWorkspaceMutationAdapter(service)
 	if err != nil {
 		t.Fatal(err)
@@ -303,15 +284,8 @@ func TestWorkspaceWriteTreatsIdenticalContentAsSuccessfulNoOp(t *testing.T) {
 			t.Fatalf("no-op receipt missing %q: %s", expected, result.ModelContent)
 		}
 	}
-	if _, ok := workspacechange.ParseToolReceipt("write", result.ModelContent); ok {
+	if _, ok := workspacefs.ParseToolReceipt("write", result.ModelContent); ok {
 		t.Fatalf("no-op write must not be projected as a workspace mutation: %s", result.ModelContent)
-	}
-	groups, err := service.ListGroups(context.Background(), workspacechange.ChangeFilter{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(groups) != 0 {
-		t.Fatalf("no-op write created review history: %#v", groups)
 	}
 	content, err := os.ReadFile(path)
 	if err != nil || string(content) != "unchanged chapter\n" {
@@ -325,10 +299,11 @@ func TestWorkspaceEditRejectsAmbiguousAndNoOpWithoutMutation(t *testing.T) {
 	if err := os.WriteFile(path, []byte("same same"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	service, err := workspacechange.NewService(workspace)
+	service, err := workspacefs.ForWorkspace(workspace)
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = workspacefs.ForgetWorkspace(workspace) })
 	adapter, err := newWorkspaceMutationAdapter(service)
 	if err != nil {
 		t.Fatal(err)
@@ -341,7 +316,7 @@ func TestWorkspaceEditRejectsAmbiguousAndNoOpWithoutMutation(t *testing.T) {
 		t.Fatal("ambiguous edit succeeded")
 	}
 	_, validationErr := definition.Tool.Run(context.Background(), `{"path":"ideas.md","edits":[{"old_string":"same","new_string":"new"},{"old_string":"missing","new_string":"present"}]}`)
-	message, ok := formatWorkspaceChangeToolError("edit", validationErr)
+	message, ok := FormatWorkspaceChangeError("edit", validationErr)
 	if validationErr == nil || !ok || !strings.Contains(message, `"issue_count":2`) ||
 		!strings.Contains(message, `"edit_index":0`) || !strings.Contains(message, `"code":"not_unique"`) ||
 		!strings.Contains(message, `"edit_index":1`) || !strings.Contains(message, `"code":"not_found"`) ||
@@ -357,49 +332,24 @@ func TestWorkspaceEditRejectsAmbiguousAndNoOpWithoutMutation(t *testing.T) {
 	}
 }
 
-func TestWorkspaceWriteDerivesCurrentOrMissingRevisionInternally(t *testing.T) {
-	service := &recordingWorkspaceChangeService{
-		workspace: t.TempDir(), readRevision: "sha256:current",
-		changeSet: workspacechange.ChangeSet{ID: "write-1", GroupID: "group-1", Path: "ideas.md"},
-	}
-	adapter, err := newWorkspaceMutationAdapter(service)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := adapter.Write(context.Background(), agenttools.WriteRequest{Path: "ideas.md", Content: "new"}); err != nil {
-		t.Fatal(err)
-	}
-	if service.replaceRequest.BaseRevision != "sha256:current" || service.replaceRequest.Content != "new" {
-		t.Fatalf("replace request = %#v", service.replaceRequest)
-	}
-
-	service.readErr = &workspacechange.Error{Code: workspacechange.ErrorCodeNotFound, Message: "not found"}
-	service.changeSet = workspacechange.ChangeSet{ID: "write-2", GroupID: "group-2", Path: "new.md"}
-	if _, err := adapter.Write(context.Background(), agenttools.WriteRequest{Path: "new.md", Content: "created"}); err != nil {
-		t.Fatal(err)
-	}
-	if service.replaceRequest.BaseRevision != "missing" {
-		t.Fatalf("missing revision = %#v", service.replaceRequest)
-	}
-}
-
 func TestWorkspaceChangeMetadataUsesNativeToolIdentity(t *testing.T) {
 	ctx := agentexecution.ContextWithToolCall(context.Background(), "call-native", "edit")
+	ctx = ContextWithWorkspaceChangeScope(ctx, WorkspaceChangeScope{RunID: "run-1", SessionID: "session-1"})
 	metadata := workspaceChangeMetadata(ctx, nil)
-	if metadata.ToolCallID != "call-native" || metadata.ChangeGroupID != "call-native" {
+	if metadata.ToolCallID != "call-native" || metadata.RunID != "run-1" || metadata.SessionID != "session-1" {
 		t.Fatalf("metadata = %#v", metadata)
 	}
 }
 
 func TestWorkspaceChangeErrorIsStructuredAndHidesRevisions(t *testing.T) {
-	err := &workspacechange.Error{
-		Code: workspacechange.ErrorCodeRevisionConflict, Message: "workspace file revision changed",
+	err := &workspacefs.Error{
+		Code: workspacefs.ErrorCodeRevisionConflict, Message: "workspace file revision changed",
 		Details: map[string]any{
 			"path": "chapters/ch01.md", "expected_revision": "sha256:before",
 			"actual_revision": "sha256:after", "workspace_mutated": false,
 		},
 	}
-	message, ok := formatWorkspaceChangeToolError("edit", err)
+	message, ok := FormatWorkspaceChangeError("edit", err)
 	if !ok || !strings.Contains(message, `"code":"revision_conflict"`) ||
 		!strings.Contains(message, `"retryable":true`) ||
 		strings.Contains(message, "expected_revision") || strings.Contains(message, "sha256:") {
@@ -410,12 +360,12 @@ func TestWorkspaceChangeErrorIsStructuredAndHidesRevisions(t *testing.T) {
 func TestWorkspaceChangeReceiptTrustsOnlyNewMutationToolNames(t *testing.T) {
 	content := `{"schema":"workspace_change.tool_result.v1","status":"applied","workspace":"/workspace/book-a","change_group_id":"group-1","change_set_id":"change-1","path":"chapters/ch01.md","base_revision":"sha256:before","revision":"sha256:after","review_status":"pending","apply_state":"applied"}`
 	for _, toolName := range []string{"read", "grep", "read_file", "write_file", "edit_file", "execute"} {
-		if _, ok := workspacechange.ParseToolReceipt(toolName, content); ok {
+		if _, ok := workspacefs.ParseToolReceipt(toolName, content); ok {
 			t.Fatalf("untrusted tool %q forged a workspace change receipt", toolName)
 		}
 	}
 	for _, toolName := range []string{"write", "edit"} {
-		receipt, ok := workspacechange.ParseToolReceipt(toolName, content)
+		receipt, ok := workspacefs.ParseToolReceipt(toolName, content)
 		if !ok || receipt.ChangeSetID != "change-1" {
 			t.Fatalf("receipt for %s = %#v ok=%t", toolName, receipt, ok)
 		}

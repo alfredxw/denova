@@ -10,7 +10,7 @@ import (
 
 	"denova/internal/book"
 	projectdomain "denova/internal/project"
-	workspacechange "denova/internal/workspace/change"
+	workspacefs "denova/internal/workspace/fs"
 )
 
 var ErrVersionsUnsupported = errors.New("project does not support versions")
@@ -51,17 +51,50 @@ func (service *Service) ProjectVersions(projectID string) (VersionResources, err
 }
 
 func (service *Service) VersionStatus(ctx context.Context, projectID string) (book.VersionStatus, error) {
-	resources, changes, err := service.versionOperation(projectID)
+	resources, fsSvc, err := service.versionOperation(projectID)
 	if err != nil {
 		return book.VersionStatus{}, err
 	}
 	var status book.VersionStatus
-	err = changes.WithConsistentWorkspaceSnapshot(ctx, func() error {
+	err = fsSvc.WithReadLock(ctx, func() error {
 		var statusErr error
 		status, statusErr = resources.VersionService.Status(ctx, resources.Settings)
 		return statusErr
 	})
 	return status, err
+}
+
+func (service *Service) ListSnapshots(projectID string, filter book.SnapshotFilter) ([]book.VersionEntry, error) {
+	resources, err := service.ProjectVersions(projectID)
+	if err != nil {
+		return nil, err
+	}
+	return resources.VersionService.ListSnapshots(filter)
+}
+
+func (service *Service) DismissSnapshot(projectID, id string) (book.VersionEntry, error) {
+	resources, err := service.ProjectVersions(projectID)
+	if err != nil {
+		return book.VersionEntry{}, err
+	}
+	return resources.VersionService.DismissSnapshot(id)
+}
+
+func (service *Service) UndoTurn(ctx context.Context, projectID, id string, paths []string) (book.VersionRestoreResult, error) {
+	resources, fsSvc, err := service.versionOperation(projectID)
+	if err != nil {
+		return book.VersionRestoreResult{}, err
+	}
+	var result book.VersionRestoreResult
+	err = fsSvc.WithWriteLock(ctx, func() error {
+		var undoErr error
+		result, undoErr = resources.VersionService.UndoTurn(id, paths, resources.Settings)
+		return undoErr
+	})
+	if err == nil {
+		resources.VersionService.ScheduleAutoVersion(resources.Settings)
+	}
+	return result, err
 }
 
 func (service *Service) VersionHistory(projectID string, limit int) ([]book.VersionEntry, error) {
@@ -73,12 +106,12 @@ func (service *Service) VersionHistory(projectID string, limit int) ([]book.Vers
 }
 
 func (service *Service) CreateVersion(ctx context.Context, projectID, message, source string) (book.VersionCommandResult, error) {
-	resources, changes, err := service.versionOperation(projectID)
+	resources, fsSvc, err := service.versionOperation(projectID)
 	if err != nil {
 		return book.VersionCommandResult{}, err
 	}
 	var result book.VersionCommandResult
-	err = changes.WithConsistentWorkspaceSnapshot(ctx, func() error {
+	err = fsSvc.WithReadLock(ctx, func() error {
 		var createErr error
 		result, createErr = resources.VersionService.Create(message, source, resources.Settings)
 		return createErr
@@ -87,12 +120,12 @@ func (service *Service) CreateVersion(ctx context.Context, projectID, message, s
 }
 
 func (service *Service) VersionDiff(ctx context.Context, projectID, versionID string, options book.VersionDiffOptions) (book.VersionDiff, error) {
-	resources, changes, err := service.versionOperation(projectID)
+	resources, fsSvc, err := service.versionOperation(projectID)
 	if err != nil {
 		return book.VersionDiff{}, err
 	}
 	var diff book.VersionDiff
-	err = changes.WithConsistentWorkspaceSnapshot(ctx, func() error {
+	err = fsSvc.WithReadLock(ctx, func() error {
 		var diffErr error
 		diff, diffErr = resources.VersionService.Diff(versionID, options)
 		return diffErr
@@ -101,12 +134,12 @@ func (service *Service) VersionDiff(ctx context.Context, projectID, versionID st
 }
 
 func (service *Service) VersionRestorePlan(ctx context.Context, projectID, versionID string, paths []string) (book.VersionRestorePlan, error) {
-	resources, changes, err := service.versionOperation(projectID)
+	resources, fsSvc, err := service.versionOperation(projectID)
 	if err != nil {
 		return book.VersionRestorePlan{}, err
 	}
 	var plan book.VersionRestorePlan
-	err = changes.WithConsistentWorkspaceSnapshot(ctx, func() error {
+	err = fsSvc.WithReadLock(ctx, func() error {
 		var planErr error
 		plan, planErr = resources.VersionService.RestorePlan(versionID, paths, resources.Settings)
 		return planErr
@@ -115,12 +148,12 @@ func (service *Service) VersionRestorePlan(ctx context.Context, projectID, versi
 }
 
 func (service *Service) RestoreVersion(ctx context.Context, projectID, versionID string, paths []string) (book.VersionRestoreResult, error) {
-	resources, changes, err := service.versionOperation(projectID)
+	resources, fsSvc, err := service.versionOperation(projectID)
 	if err != nil {
 		return book.VersionRestoreResult{}, err
 	}
 	var result book.VersionRestoreResult
-	err = changes.WithExclusiveWorkspace(ctx, func() error {
+	err = fsSvc.WithWriteLock(ctx, func() error {
 		var restoreErr error
 		result, restoreErr = resources.VersionService.RestoreWithPaths(versionID, paths, resources.Settings)
 		return restoreErr
@@ -131,13 +164,13 @@ func (service *Service) RestoreVersion(ctx context.Context, projectID, versionID
 	return result, err
 }
 
-func (service *Service) versionOperation(projectID string) (VersionResources, *workspacechange.Service, error) {
+func (service *Service) versionOperation(projectID string) (VersionResources, *workspacefs.Service, error) {
 	resources, err := service.ProjectVersions(projectID)
 	if err != nil {
 		return VersionResources{}, nil, err
 	}
-	changes, err := workspacechange.ForWorkspaceAt(resources.Workspace, resources.StateRoot)
-	return resources, changes, err
+	fsSvc, err := workspacefs.ForWorkspaceAt(resources.Workspace, resources.StateRoot)
+	return resources, fsSvc, err
 }
 
 // ScheduleAutoVersion marks a version-capable Project dirty using the same
@@ -223,10 +256,14 @@ func (cache *bookVersioningCache) resolve(projectID, workspace, repository strin
 		if cached.service != nil {
 			cached.service.Close()
 		}
+		vs := book.NewVersionService(workspace, repository)
+		if fsSvc, fsErr := workspacefs.ForWorkspaceAt(workspace, filepath.Dir(filepath.Dir(repository))); fsErr == nil {
+			vs.SetSnapshotGuard(fsSvc.WithReadLock)
+		}
 		cached = cachedBookVersioning{
 			workspace:  workspace,
 			repository: repository,
-			service:    book.NewVersionService(workspace, repository),
+			service:    vs,
 		}
 		cache.entries[projectID] = cached
 	}

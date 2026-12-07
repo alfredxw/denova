@@ -10,7 +10,7 @@ import (
 	"denova/internal/agents/configresource"
 	novaskills "denova/internal/agents/skills"
 	"denova/internal/webaccess"
-	workspacechange "denova/internal/workspace/change"
+	workspacefs "denova/internal/workspace/fs"
 
 	agenttool "github.com/alfredxw/denova/agent/tool"
 	agenttools "github.com/alfredxw/denova/agent/tool/builtin"
@@ -364,16 +364,16 @@ func workspaceToolsFactory(workspace, projectStoreRoot string, metadata Workspac
 			definitions = append([]agenttool.ToolDefinition{readDefinition}, definitions...)
 		}
 		if writeEnabled {
-			var changes *workspacechange.Service
+			var fsService *workspacefs.Service
 			if strings.TrimSpace(projectStoreRoot) != "" {
-				changes, err = workspacechange.ForWorkspaceAt(backend.Root(), projectStoreRoot)
+				fsService, err = workspacefs.ForWorkspaceAt(backend.Root(), projectStoreRoot)
 			} else {
-				changes, err = workspacechange.ForWorkspace(backend.Root())
+				fsService, err = workspacefs.ForWorkspace(backend.Root())
 			}
 			if err != nil {
-				return nil, fmt.Errorf("create workspace change service: %w", err)
+				return nil, fmt.Errorf("create workspace fs service: %w", err)
 			}
-			adapter, err := newWorkspaceMutationAdapter(changes, metadata)
+			adapter, err := newWorkspaceMutationAdapter(fsService, metadata)
 			if err != nil {
 				return nil, fmt.Errorf("create workspace mutation adapter: %w", err)
 			}

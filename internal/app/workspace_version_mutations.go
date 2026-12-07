@@ -100,12 +100,12 @@ func (s *workspaceService) CreateVersion(ctx context.Context, message string) (b
 	if !runtime.matches(s.app) {
 		return book.VersionCommandResult{}, ErrWorkspaceChanged
 	}
-	changeService, err := workspaceChangeService(runtime.workspace, runtime.cfg.ProjectStoreDir)
+	fsSvc, err := workspaceFSService(runtime.workspace, runtime.cfg.ProjectStoreDir)
 	if err != nil {
 		return book.VersionCommandResult{}, err
 	}
 	var result book.VersionCommandResult
-	err = changeService.WithConsistentWorkspaceSnapshot(runtime.Context(), func() error {
+	err = fsSvc.WithReadLock(runtime.Context(), func() error {
 		var createErr error
 		result, createErr = runtime.versionService.Create(message, book.VersionSourceManual, runtime.settings)
 		return createErr
@@ -218,6 +218,48 @@ func (a *App) ProjectVersionStatus(ctx context.Context, projectID string) (book.
 	}
 	defer operation.Release()
 	return a.ProjectFiles().VersionStatus(operation.Context(), operation.Layout().ProjectID)
+}
+
+func (a *App) ProjectSnapshots(ctx context.Context, projectID string, filter book.SnapshotFilter) ([]book.VersionEntry, error) {
+	operation, err := a.AcquireProjectOperation(ctx, projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer operation.Release()
+	if err := operation.Context().Err(); err != nil {
+		return nil, err
+	}
+	return a.ProjectFiles().ListSnapshots(operation.Layout().ProjectID, filter)
+}
+
+func (a *App) DismissProjectSnapshot(ctx context.Context, projectID, snapshotID string) (book.VersionEntry, error) {
+	operation, err := a.AcquireProjectOperation(ctx, projectID)
+	if err != nil {
+		return book.VersionEntry{}, err
+	}
+	defer operation.Release()
+	if err := operation.Context().Err(); err != nil {
+		return book.VersionEntry{}, err
+	}
+	return a.ProjectFiles().DismissSnapshot(operation.Layout().ProjectID, snapshotID)
+}
+
+func (a *App) UndoProjectTurn(ctx context.Context, projectID, snapshotID string, paths []string) (book.VersionRestoreResult, error) {
+	operation, err := a.AcquireProjectOperation(ctx, projectID)
+	if err != nil {
+		return book.VersionRestoreResult{}, err
+	}
+	defer operation.Release()
+	result, err := a.ProjectFiles().UndoTurn(operation.Context(), operation.Layout().ProjectID, snapshotID, paths)
+	if err != nil {
+		return book.VersionRestoreResult{}, err
+	}
+	if len(result.RestoredPaths) > 0 {
+		a.Automation().CheckTriggersAfterProjectMutation(
+			operation.Context(), operation.Layout().ProjectID, "snapshot_undo", result.RestoredPaths,
+		)
+	}
+	return result, nil
 }
 
 func (a *App) ProjectVersionHistory(ctx context.Context, projectID string, limit int) ([]book.VersionEntry, error) {

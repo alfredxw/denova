@@ -1,13 +1,15 @@
-// Package review owns review-feedback validation, trusted context projection,
-// and atomic cross-ledger consumption for writing and project Agent chats.
 package reviewapp
 
-import "denova/internal/book"
+import (
+	"denova/internal/book"
+)
 
-// Runtime is an immutable Project snapshot shared by Book and General conversations.
+// Runtime carries the workspace, Project Store, and optional services used to
+// resolve and atomically consume one-shot review comments.
 type Runtime struct {
-	Workspace   string
-	StateRoot   string
-	SessionID   string
-	BookService *book.Service
+	Workspace      string
+	StateRoot      string
+	SessionID      string
+	BookService    *book.Service
+	VersionService *book.VersionService
 }

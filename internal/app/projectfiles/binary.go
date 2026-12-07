@@ -22,7 +22,7 @@ func (service *Service) CreateAsset(ctx context.Context, projectID, path string,
 		return SaveResult{}, err
 	}
 	var revision string
-	err = runtime.changes.WithExclusiveWorkspace(ctx, func() error {
+	err = runtime.fs.WithWriteLock(ctx, func() error {
 		if err := portablepath.CheckNoCollision(runtime.layout.ContentRoot, rel); err != nil {
 			return err
 		}

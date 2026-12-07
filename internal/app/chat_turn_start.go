@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 
 	"denova/config"
 	"denova/internal/agents/prompts"
@@ -17,6 +18,7 @@ import (
 	agenttool "denova/internal/agents/tool"
 	"denova/internal/analytics"
 	appagentruntime "denova/internal/app/agentruntime"
+	"denova/internal/book"
 )
 
 func (a *App) StartTask(ctx context.Context, req agentchat.ChatRequest) *apptask.Task {
@@ -150,6 +152,9 @@ func (s *ChatAppService) startTaskWithError(ctx context.Context, expectedSession
 		versionAutoSettingsForConfig(&runtime.cfg),
 	)
 	var accepted *conversationapp.Operation
+	var cpHandle *book.TurnCheckpointHandle
+	var deferredDoneMu sync.Mutex
+	var deferredDone *agentrun.Event
 	runAccepted := func(ctx context.Context, task *apptask.Task, emit func(agentrun.Event)) {
 		defer a.unregisterWorkspaceTask(task)
 		usageRun := a.Analytics().BeginRun(analytics.Writing, analyticsEngine(runtime.cfg), analytics.User)
@@ -171,6 +176,49 @@ func (s *ChatAppService) startTaskWithError(ctx context.Context, expectedSession
 		cycleCommitted := outputCommitted
 		if (cycleCommitted || accepted.IsExternal()) && len(verifiedMutations) > 0 {
 			mutationCallback(postSettlementCtx, verifiedMutations, postRunVerification)
+		}
+		if cpHandle != nil && runtime.versionService != nil {
+			touched := make([]string, 0, len(verifiedMutations))
+			for _, m := range verifiedMutations {
+				if p := strings.TrimSpace(m.Target); p != "" {
+					touched = append(touched, p)
+				}
+			}
+			finishCtx := context.WithoutCancel(ctx)
+			var entry *book.VersionEntry
+			var cpErr error
+			if fsSvc, fsErr := workspaceFSService(runtime.workspace, runtime.projectStore); fsErr == nil {
+				cpErr = fsSvc.WithReadLock(finishCtx, func() error {
+					var err error
+					entry, err = runtime.versionService.FinishTurnCheckpoint(finishCtx, *cpHandle, touched)
+					return err
+				})
+			} else {
+				entry, cpErr = runtime.versionService.FinishTurnCheckpoint(finishCtx, *cpHandle, touched)
+			}
+			if cpErr != nil {
+				slog.WarnContext(ctx, "[agent-task] finish turn checkpoint failed", "run_id", cpHandle.RunID, "error", cpErr)
+			} else if entry != nil && emit != nil {
+				projectID := strings.TrimSpace(runtime.projectID)
+				if projectID == "" {
+					projectID = strings.TrimSpace(runtime.cfg.ProjectID)
+				}
+				emit(agentrun.Event{Type: "snapshot_updated", Data: map[string]any{
+					"project_id": projectID,
+					"session_id": runtime.sess.ID,
+					"run_id":     entry.RunID,
+					"action":     "snapshot_updated",
+					"paths":      entry.ChangedPaths,
+					"snapshot":   entry,
+				}})
+			}
+		}
+		deferredDoneMu.Lock()
+		doneEvent := deferredDone
+		deferredDone = nil
+		deferredDoneMu.Unlock()
+		if doneEvent != nil && emit != nil {
+			emit(*doneEvent)
 		}
 		slog.InfoContext(ctx, fmt.Sprintf("[agent-task] run end id=%s session_id=%s status=%s", task.ID(), runtime.sess.ID, task.Status()))
 	}
@@ -197,6 +245,24 @@ func (s *ChatAppService) startTaskWithError(ctx context.Context, expectedSession
 	if err != nil {
 		return nil, err
 	}
+	if runtime.versionService != nil && strings.TrimSpace(task.ID()) != "" {
+		var h book.TurnCheckpointHandle
+		var cpErr error
+		if fsSvc, fsErr := workspaceFSService(runtime.workspace, runtime.projectStore); fsErr == nil {
+			cpErr = fsSvc.WithReadLock(ctx, func() error {
+				var err error
+				h, err = runtime.versionService.BeginTurnCheckpoint(ctx, task.ID(), runtime.sess.ID)
+				return err
+			})
+		} else {
+			h, cpErr = runtime.versionService.BeginTurnCheckpoint(ctx, task.ID(), runtime.sess.ID)
+		}
+		if cpErr != nil {
+			slog.WarnContext(ctx, "[agent-task] begin turn checkpoint failed", "run_id", task.ID(), "error", cpErr)
+		} else {
+			cpHandle = &h
+		}
+	}
 	acceptCtx, releaseAcceptance := apptask.AcceptanceContext(ctx, task)
 	startOptions := runtime.agentOptions(task.ID())
 	startOptions.IdleTimeout = appagentruntime.IdleTimeout(runtime.cfg)
@@ -207,7 +273,20 @@ func (s *ChatAppService) startTaskWithError(ctx context.Context, expectedSession
 		postRunVerification = verification
 	}
 	startOptions = s.bindReviewFeedbackInputCommit(startOptions, runtime, req)
-	accepted, err = executor.Start(acceptCtx, req, conversation, startOptions, task.Emit)
+	streamEmit := task.Emit
+	if cpHandle != nil && runtime.versionService != nil {
+		streamEmit = func(ev agentrun.Event) {
+			if ev.Type == "done" {
+				copied := ev
+				deferredDoneMu.Lock()
+				deferredDone = &copied
+				deferredDoneMu.Unlock()
+				return
+			}
+			task.Emit(ev)
+		}
+	}
+	accepted, err = executor.Start(acceptCtx, req, conversation, startOptions, streamEmit)
 	releaseAcceptance()
 	if err != nil {
 		task.RejectStart(err)

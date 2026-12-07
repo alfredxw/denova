@@ -7,7 +7,7 @@ import (
 
 	"denova/internal/book"
 	projectdomain "denova/internal/project"
-	workspacechange "denova/internal/workspace/change"
+	workspacefs "denova/internal/workspace/fs"
 )
 
 // BookStructure resolves by stable Project ID, never by the foreground book.
@@ -26,7 +26,7 @@ func (a *App) BookStructure(ctx context.Context, projectID string, target book.C
 	if err != nil {
 		return book.StructurePreview{}, err
 	}
-	changes, err := workspacechange.ForWorkspaceAt(resources.Workspace, resources.StateRoot)
+	fsSvc, err := workspacefs.ForWorkspaceAt(resources.Workspace, resources.StateRoot)
 	if err != nil {
 		return book.StructurePreview{}, err
 	}
@@ -52,9 +52,9 @@ func (a *App) BookStructure(ctx context.Context, projectID string, target book.C
 		return resources.Files.ApplyStructure(preview)
 	}
 	if revision == "" {
-		err = changes.WithConsistentWorkspaceSnapshot(operation.Context(), action)
+		err = fsSvc.WithReadLock(operation.Context(), action)
 	} else {
-		err = changes.WithExclusiveWorkspace(operation.Context(), action)
+		err = fsSvc.WithWriteLock(operation.Context(), action)
 		if err == nil {
 			a.ProjectBook().InvalidateSummary(projectID, nil, true)
 			resources.VersionService.ScheduleAutoVersion(resources.Settings)

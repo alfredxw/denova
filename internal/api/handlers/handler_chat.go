@@ -10,7 +10,8 @@ import (
 	agentchat "denova/internal/agents/chat"
 	"denova/internal/api/sse"
 	novaApp "denova/internal/app"
-	workspacechange "denova/internal/workspace/change"
+	"denova/internal/workspace/comments"
+	workspacefs "denova/internal/workspace/fs"
 
 	agentcanonical "github.com/alfredxw/denova/agent/session/canonical"
 	"github.com/cloudwego/hertz/pkg/app"
@@ -118,12 +119,16 @@ func (h *Handlers) writeChatPreparationError(c *app.RequestContext, err error) {
 		return
 	}
 	if errors.Is(err, novaApp.ErrWorkspaceChanged) {
-		h.writeWorkspaceChangeLeaseError(c, "", err)
+		writeJSON(c, consts.StatusConflict, map[string]any{
+			"error": err.Error(),
+			"code":  "workspace_changed",
+		})
 		return
 	}
-	var changeErr *workspacechange.Error
-	if errors.As(err, &changeErr) {
-		writeWorkspaceChangeError(c, err)
+	var fsErr *workspacefs.Error
+	var cmtErr *comments.Error
+	if errors.As(err, &fsErr) || errors.As(err, &cmtErr) {
+		writeWorkspaceFSError(c, err)
 		return
 	}
 	writeError(c, consts.StatusInternalServerError, err.Error())

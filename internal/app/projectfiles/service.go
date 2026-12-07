@@ -22,7 +22,7 @@ import (
 	"denova/internal/book/lore"
 	"denova/internal/portablepath"
 	projectdomain "denova/internal/project"
-	workspacechange "denova/internal/workspace/change"
+	workspacefs "denova/internal/workspace/fs"
 )
 
 const (
@@ -91,7 +91,7 @@ type projectRuntime struct {
 	record  projectdomain.Record
 	layout  projectdomain.Layout
 	files   *book.Service
-	changes *workspacechange.Service
+	fs *workspacefs.Service
 }
 
 func NewService(registry *projectdomain.Registry, options ...ServiceOption) *Service {
@@ -399,7 +399,7 @@ func (service *Service) ReadFile(_ context.Context, projectID, path string) (Doc
 	if err != nil {
 		return Document{}, err
 	}
-	content, revision, err := runtime.changes.ReadFile(rel)
+	content, revision, err := runtime.fs.ReadFile(rel)
 	if err != nil {
 		return Document{}, err
 	}
@@ -506,7 +506,7 @@ func (service *Service) SaveFile(ctx context.Context, projectID string, request 
 	if err != nil {
 		return SaveResult{}, err
 	}
-	saved, err := runtime.changes.SaveFile(ctx, rel, request.Content, request.BaseRevision)
+	saved, err := runtime.fs.SaveFile(ctx, rel, request.Content, request.BaseRevision)
 	if err != nil {
 		return SaveResult{}, err
 	}
@@ -563,7 +563,7 @@ func (service *Service) applyOperation(
 		return "", err
 	}
 	resultPath := path
-	err = runtime.changes.WithExclusiveWorkspace(ctx, func() error {
+	err = runtime.fs.WithWriteLock(ctx, func() error {
 		switch operation.Kind {
 		case OperationCreate:
 			if pathErr := rejectSymlinkComponents(runtime.layout.ContentRoot, path); pathErr != nil {
@@ -645,7 +645,7 @@ func (service *Service) resolve(projectID string) (projectRuntime, error) {
 	if err != nil {
 		return projectRuntime{}, err
 	}
-	changes, err := workspacechange.ForWorkspaceAt(layout.ContentRoot, layout.StoreRoot)
+	fsSvc, err := workspacefs.ForWorkspaceAt(layout.ContentRoot, layout.StoreRoot)
 	if err != nil {
 		return projectRuntime{}, err
 	}
@@ -653,7 +653,7 @@ func (service *Service) resolve(projectID string) (projectRuntime, error) {
 		record:  record,
 		layout:  layout,
 		files:   book.NewService(layout.ContentRoot),
-		changes: changes,
+		fs: fsSvc,
 	}, nil
 }
 
@@ -796,7 +796,7 @@ func operationErrorCode(err error) string {
 	if errors.Is(err, os.ErrNotExist) {
 		return "not_found"
 	}
-	var changeErr *workspacechange.Error
+	var changeErr *workspacefs.Error
 	if errors.As(err, &changeErr) {
 		return changeErr.Code
 	}

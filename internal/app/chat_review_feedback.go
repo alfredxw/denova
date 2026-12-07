@@ -13,7 +13,7 @@ func (service *ChatAppService) resolveReviewFeedback(ctx context.Context, runtim
 }
 
 func (service *ChatAppService) consumeResolvedReviewFeedback(ctx context.Context, runtime ideChatRuntime, request agentchat.ChatRequest) error {
-	return reviewapp.Consume(ctx, reviewRuntime(runtime), request)
+	return reviewapp.Consume(ctx, reviewRuntime(runtime), request, "")
 }
 
 func (service *ChatAppService) bindReviewFeedbackInputCommit(options agentrun.Options, runtime ideChatRuntime, request agentchat.ChatRequest) agentrun.Options {
@@ -26,7 +26,10 @@ func reviewRuntime(runtime ideChatRuntime) reviewapp.Runtime {
 		sessionID = runtime.sess.ID
 	}
 	return reviewapp.Runtime{
-		Workspace: runtime.workspace, StateRoot: runtime.projectStore, SessionID: sessionID,
-		BookService: runtime.bookService,
+		Workspace:      runtime.workspace,
+		StateRoot:      runtime.projectStore,
+		SessionID:      sessionID,
+		BookService:    runtime.bookService,
+		VersionService: runtime.versionService,
 	}
 }

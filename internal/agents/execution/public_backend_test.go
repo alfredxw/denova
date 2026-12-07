@@ -22,7 +22,7 @@ import (
 	novaskills "denova/internal/agents/skills"
 	agenttool "denova/internal/agents/tool"
 	agenttoolruntime "denova/internal/agents/toolruntime"
-	workspacechange "denova/internal/workspace/change"
+	"denova/internal/book/versions"
 
 	"github.com/alfredxw/denova/agent"
 	agentmiddleware "github.com/alfredxw/denova/agent/engine/middleware"
@@ -489,6 +489,11 @@ func TestAgentRuntimeWorkspaceMutationsRetainConversationDiffReviewScope(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
+	versionSvc := versions.NewService(workspace, filepath.Join(t.TempDir(), "repository"))
+	handle, err := versionSvc.BeginTurnCheckpoint(ctx, "diff-review-run", sess.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	operation, err := runtime.Start(ctx, StartRequest{Cycle: Cycle{
 		Definition: agent.Definition{
 			Key: "public-backend-diff-review", Name: "root", Model: model,
@@ -509,36 +514,34 @@ func TestAgentRuntimeWorkspaceMutationsRetainConversationDiffReviewScope(t *test
 	if outcome := operation.Wait(ctx); outcome.Status != agentrun.OutcomeCompleted {
 		t.Fatalf("outcome = %#v", outcome)
 	}
-	runID := string(operation.Receipt().OperationID)
-	changes, err := workspacechange.ForWorkspace(workspace)
+	entry, err := versionSvc.FinishTurnCheckpoint(ctx, handle, []string{"created.md", "edited.md", "deleted.md"})
+	if err != nil || entry == nil {
+		t.Fatalf("finish turn checkpoint: entry=%#v err=%v", entry, err)
+	}
+	snaps, err := versionSvc.ListSnapshots(versions.SnapshotFilter{Source: versions.VersionSourceTurn, SessionID: sess.ID})
 	if err != nil {
 		t.Fatal(err)
 	}
-	groups, err := changes.ListGroups(ctx, workspacechange.ChangeFilter{SessionID: sess.ID})
+	if len(snaps) != 1 || snaps[0].RunID != handle.RunID || len(snaps[0].Files) != 3 {
+		t.Fatalf("conversation turn snapshots = %#v, run_id=%q", snaps, handle.RunID)
+	}
+	diff, err := versionSvc.Diff(handle.RunID, versions.VersionDiffOptions{Comparison: versions.VersionDiffComparisonParent})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(groups) != 1 || groups[0].ID != runID || groups[0].ReviewThreadID != runID ||
-		groups[0].ChangeSetCount != 3 {
-		t.Fatalf("conversation Diff review groups = %#v, run_id=%q", groups, runID)
-	}
-	thread, err := changes.GetReviewThread(ctx, runID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	files := make(map[string]workspacechange.ReviewThreadFile, len(thread.Files))
-	for _, file := range thread.Files {
+	files := make(map[string]versions.VersionFileDiff, len(diff.Files))
+	for _, file := range diff.Files {
 		files[file.Path] = file
 	}
-	if created := files["created.md"]; created.BeforeExists || !created.AfterExists || created.AfterContent != "created\n" {
+	if created := files["created.md"]; created.Status != "added" || created.Modified != "created\n" {
 		t.Fatalf("created file Diff = %#v", created)
 	}
-	if edited := files["edited.md"]; !edited.BeforeExists || !edited.AfterExists ||
-		edited.BeforeContent != "before edit\n" || edited.AfterContent != "after edit\n" {
+	if edited := files["edited.md"]; edited.Status != "modified" ||
+		edited.Original != "before edit\n" || edited.Modified != "after edit\n" {
 		t.Fatalf("edited file Diff = %#v", edited)
 	}
-	if deleted := files["deleted.md"]; !deleted.BeforeExists || deleted.AfterExists ||
-		deleted.BeforeContent != "before delete\n" || deleted.AfterContent != "" {
+	if deleted := files["deleted.md"]; deleted.Status != "deleted" ||
+		deleted.Original != "before delete\n" || deleted.Modified != "" {
 		t.Fatalf("deleted file Diff = %#v", deleted)
 	}
 }

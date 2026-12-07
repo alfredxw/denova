@@ -37,7 +37,7 @@ type ChatRequest struct {
 	PageContext       *PageContext             `json:"page_context,omitempty"`
 	PageInstructions  string                   `json:"-"`
 	IDEContext        prompts.IDEContextRef    `json:"ide_context,omitempty"`
-	ReviewFeedback    agentreview.Refs         `json:"review_feedback,omitempty"`
+	CommentIDs        []string                 `json:"comment_ids,omitempty"`
 	PlanMode          bool                     `json:"plan_mode"`
 	WritingSkill      string                   `json:"writing_skill"`
 	ImagePresetID     string                   `json:"image_preset_id"`
@@ -54,9 +54,9 @@ type ChatRequest struct {
 	// ImagePreset is resolved by the app layer from ImagePresetID or workspace settings.
 	ImagePreset ImagePresetContext `json:"-"`
 
-	// ResolvedReviewFeedback is populated by the app layer from a canonical
-	// workspace review ledger. Clients may submit IDs only, never comment text.
-	ResolvedReviewFeedback agentreview.Contexts `json:"-"`
+	// ResolvedReviewFeedback is populated by the app layer from the Project
+	// comment store. Clients may submit comment IDs only, never comment text.
+	ResolvedReviewFeedback agentreview.Context `json:"-"`
 
 	// callerInput freezes the transport payload before the app resolves mutable
 	// defaults and canonical context. Durable command identity must describe what
@@ -80,7 +80,7 @@ type CallerInput struct {
 	Selections           []TextSelectionRef    `json:"selections,omitempty"`
 	PageContext          *PageContext          `json:"page_context,omitempty"`
 	IDEContext           prompts.IDEContextRef `json:"ide_context,omitempty"`
-	ReviewFeedback       agentreview.Refs      `json:"review_feedback,omitempty"`
+	CommentIDs           []string              `json:"comment_ids,omitempty"`
 	PlanMode             bool                  `json:"plan_mode"`
 	WritingSkill         string                `json:"writing_skill,omitempty"`
 	ImagePresetID        string                `json:"image_preset_id,omitempty"`
@@ -102,9 +102,9 @@ func CaptureChatRequestCallerInput(req ChatRequest) ChatRequest {
 		References:           cloneStrings(req.References), LoreReferences: cloneStrings(req.LoreReferences),
 		StyleScenes: cloneStrings(req.StyleScenes), Selections: cloneTextSelectionRefs(req.Selections),
 		PageContext:    clonePageContext(req.PageContext),
-		IDEContext:     prompts.IDEContextRef{CurrentFile: req.IDEContext.CurrentFile, OpenFiles: cloneStrings(req.IDEContext.OpenFiles)},
-		ReviewFeedback: req.ReviewFeedback.Clone(),
-		PlanMode:       req.PlanMode, WritingSkill: req.WritingSkill,
+		IDEContext:    prompts.IDEContextRef{CurrentFile: req.IDEContext.CurrentFile, OpenFiles: cloneStrings(req.IDEContext.OpenFiles)},
+		CommentIDs:    cloneStrings(req.CommentIDs),
+		PlanMode:      req.PlanMode, WritingSkill: req.WritingSkill,
 		ImagePresetID: req.ImagePresetID, TellerID: req.TellerID, Locale: req.Locale,
 	}
 	return req
@@ -133,8 +133,8 @@ func (input CallerInput) Request() ChatRequest {
 		References: cloneStrings(input.References), LoreReferences: cloneStrings(input.LoreReferences),
 		StyleScenes: cloneStrings(input.StyleScenes), Selections: cloneTextSelectionRefs(input.Selections),
 		PageContext:    clonePageContext(input.PageContext),
-		IDEContext:     prompts.IDEContextRef{CurrentFile: input.IDEContext.CurrentFile, OpenFiles: cloneStrings(input.IDEContext.OpenFiles)},
-		ReviewFeedback: input.ReviewFeedback.Clone(), PlanMode: input.PlanMode,
+		IDEContext:    prompts.IDEContextRef{CurrentFile: input.IDEContext.CurrentFile, OpenFiles: cloneStrings(input.IDEContext.OpenFiles)},
+		CommentIDs:    cloneStrings(input.CommentIDs), PlanMode: input.PlanMode,
 		WritingSkill: input.WritingSkill, ImagePresetID: input.ImagePresetID, TellerID: input.TellerID, Locale: input.Locale,
 	}
 }

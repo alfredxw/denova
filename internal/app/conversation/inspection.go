@@ -3,7 +3,6 @@ package conversationapp
 import (
 	"context"
 	"fmt"
-	"strings"
 
 	"denova/internal/agents"
 	agentchat "denova/internal/agents/chat"
@@ -44,7 +43,6 @@ func InspectPrepared(
 	if err != nil {
 		return InspectedTurn{}, err
 	}
-	options.ReviewThreadID = strings.TrimSpace(request.ResolvedReviewFeedback.PrimaryReviewThreadID())
 	options.IdleTimeout = appagentruntime.IdleTimeout(runtime.Config)
 	options.ToolResultMaxBytes = appagentruntime.ToolResultMaxBytes(runtime.Config)
 	options.SystemPromptLog = built.Composition

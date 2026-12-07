@@ -2,71 +2,120 @@ package reviewapp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 
 	"denova/internal/book"
 	"denova/internal/book/lore"
-	"denova/internal/workspace/documentreview"
+	"denova/internal/workspace/comments"
+	workspacefs "denova/internal/workspace/fs"
 )
 
-// targetResolver is the application-level adapter between the
-// generic review domain and workspace-owned text resources. Keeping resource
-// reads here prevents the review ledger from depending on book storage.
 type targetResolver struct {
-	files *book.Service
-	lore  *lore.Store
+	workspace string
+	stateRoot string
+	book      *book.Service
+	lore      *lore.Store
+	versions  *book.VersionService
 }
 
-func NewTargetResolver(workspace string, files *book.Service) documentreview.SnapshotResolver {
+// NewTargetResolver resolves canonical text snapshots and SHA-256 revisions for
+// file, lore, and snapshot diff comment targets.
+func NewTargetResolver(workspace, stateRoot string, bookService *book.Service, versionService *book.VersionService) comments.SnapshotResolver {
+	var loreStore *lore.Store
+	if strings.TrimSpace(workspace) != "" {
+		loreStore = lore.NewStore(workspace)
+	}
 	return targetResolver{
-		files: files,
-		lore:  lore.NewStore(workspace),
+		workspace: strings.TrimSpace(workspace),
+		stateRoot: strings.TrimSpace(stateRoot),
+		book:      bookService,
+		lore:      loreStore,
+		versions:  versionService,
 	}
 }
 
-func (r targetResolver) ResolveReviewTarget(_ context.Context, target documentreview.Target) (documentreview.ResolvedTarget, error) {
-	normalized, err := documentreview.NormalizeTarget(target)
+func (r targetResolver) ResolveTarget(_ context.Context, target comments.Target) (comments.ResolvedTarget, error) {
+	normalized, err := comments.NormalizeTarget(target)
 	if err != nil {
-		return documentreview.ResolvedTarget{}, err
+		return comments.ResolvedTarget{}, err
 	}
 	switch normalized.Kind {
-	case documentreview.TargetKindWorkspaceFile:
-		if r.files == nil {
-			return documentreview.ResolvedTarget{}, fmt.Errorf("resolve workspace file review target: book service is nil")
+	case comments.TargetKindFile:
+		var fsSvc *workspacefs.Service
+		if r.stateRoot != "" {
+			fsSvc, err = workspacefs.ForWorkspaceAt(r.workspace, r.stateRoot)
+		} else {
+			fsSvc, err = workspacefs.ForWorkspace(r.workspace)
 		}
-		content, revision, err := r.files.ReadFileWithRevision(normalized.ID)
 		if err != nil {
-			return documentreview.ResolvedTarget{}, err
+			return comments.ResolvedTarget{}, err
 		}
-		return documentreview.ResolvedTarget{
-			Target: normalized,
-			Name:   filepath.Base(filepath.FromSlash(normalized.ID)),
-			Snapshot: documentreview.Snapshot{
-				Content: content, Revision: revision,
-			},
+		rel, err := fsSvc.VisibleRelPath(normalized.Path)
+		if err != nil {
+			return comments.ResolvedTarget{}, err
+		}
+		content, rev, err := fsSvc.ReadFile(rel)
+		if err != nil {
+			return comments.ResolvedTarget{}, err
+		}
+		normalized.Path = rel
+		return comments.ResolvedTarget{
+			Target:   normalized,
+			Name:     filepath.Base(filepath.FromSlash(rel)),
+			Snapshot: comments.Snapshot{Content: content, Revision: rev},
 		}, nil
-	case documentreview.TargetKindLoreItem:
+
+	case comments.TargetKindLore:
 		if r.lore == nil {
-			return documentreview.ResolvedTarget{}, fmt.Errorf("resolve lore review target: lore store is nil")
+			return comments.ResolvedTarget{}, fmt.Errorf("resolve lore review target: lore store is nil")
 		}
-		item, err := r.lore.Get(normalized.ID)
+		item, err := r.lore.Get(normalized.LoreID)
 		if err != nil {
-			return documentreview.ResolvedTarget{}, err
+			return comments.ResolvedTarget{}, err
 		}
-		resolved := documentreview.ResolvedTarget{
-			Target: normalized,
-			Name:   item.Name,
-			Snapshot: documentreview.Snapshot{
-				Content: item.Content, Revision: item.UpdatedAt,
-			},
+		rev := workspacefs.Revision([]byte(item.Content))
+		resolved := comments.ResolvedTarget{
+			Target:   normalized,
+			Name:     item.Name,
+			Snapshot: comments.Snapshot{Content: item.Content, Revision: rev},
 		}
 		if !item.Enabled {
-			snapshot := resolved.Snapshot
-			resolved.ContextSnapshot = &snapshot
+			snap := resolved.Snapshot
+			resolved.ContextSnapshot = &snap
 		}
 		return resolved, nil
+
+	case comments.TargetKindDiff:
+		if r.versions == nil {
+			return comments.ResolvedTarget{}, errors.New("resolve diff review target: snapshot service is unavailable")
+		}
+		diff, err := r.versions.Diff(normalized.SnapshotID, book.VersionDiffOptions{
+			Path:       normalized.Path,
+			Comparison: book.VersionDiffComparisonParent,
+		})
+		if err != nil {
+			return comments.ResolvedTarget{}, err
+		}
+		content := diff.Modified
+		rev := diff.AfterSHA256
+		if normalized.Side == comments.SideBefore {
+			content = diff.Original
+			rev = diff.BeforeSHA256
+		}
+		if rev == "" {
+			rev = workspacefs.Revision([]byte(content))
+		}
+		normalized.Path = diff.Path
+		return comments.ResolvedTarget{
+			Target:   normalized,
+			Name:     filepath.Base(filepath.FromSlash(diff.Path)),
+			Snapshot: comments.Snapshot{Content: content, Revision: rev},
+		}, nil
+
 	default:
-		return documentreview.ResolvedTarget{}, fmt.Errorf("unsupported document review target kind %q", normalized.Kind)
+		return comments.ResolvedTarget{}, fmt.Errorf("unsupported review target kind %q", normalized.Kind)
 	}
 }

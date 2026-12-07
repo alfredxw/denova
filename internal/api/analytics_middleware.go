@@ -42,13 +42,13 @@ func analyticsRouteFeature(route string) analytics.Feature {
 		return analytics.Image
 	case strings.Contains(route, "/lore"):
 		return analytics.Library
-	case strings.Contains(route, "/versions"):
+	case strings.Contains(route, "/snapshots"):
 		return analytics.Versions
 	case strings.Contains(route, "/automation"):
 		return analytics.Automation
 	case strings.Contains(route, "/resource-market"), strings.Contains(route, "/resource-exchange"), strings.Contains(route, "/platform"):
 		return analytics.Resources
-	case strings.Contains(route, "/book"), strings.Contains(route, "/chat"):
+	case strings.Contains(route, "/book"), strings.Contains(route, "/chat"), strings.Contains(route, "/comments"):
 		return analytics.Writing
 	case strings.Contains(route, "/projects"):
 		return analytics.Projects

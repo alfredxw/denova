@@ -8,7 +8,7 @@ import (
 	appsettings "denova/internal/app/settings"
 	"denova/internal/book"
 	projectdomain "denova/internal/project"
-	workspacechange "denova/internal/workspace/change"
+	workspacefs "denova/internal/workspace/fs"
 	"denova/internal/workspace/filewatch"
 )
 
@@ -28,7 +28,7 @@ func (a *App) InsertBookChapter(ctx context.Context, projectID string, opts book
 	if err != nil {
 		return book.ManuscriptMutationResult{}, err
 	}
-	changes, err := workspacechange.ForWorkspaceAt(resources.Workspace, resources.StateRoot)
+	fsSvc, err := workspacefs.ForWorkspaceAt(resources.Workspace, resources.StateRoot)
 	if err != nil {
 		return book.ManuscriptMutationResult{}, err
 	}
@@ -39,7 +39,7 @@ func (a *App) InsertBookChapter(ctx context.Context, projectID string, opts book
 	}
 
 	var result book.ManuscriptMutationResult
-	err = changes.WithExclusiveWorkspace(operation.Context(), func() error {
+	err = fsSvc.WithWriteLock(operation.Context(), func() error {
 		plan, planErr := resources.Files.PlanInsertManuscriptItem(opts)
 		if planErr != nil {
 			return planErr
@@ -86,13 +86,13 @@ func (a *App) DeleteBookChapter(ctx context.Context, projectID, relPath string, 
 	if err != nil {
 		return book.ManuscriptMutationResult{}, err
 	}
-	changes, err := workspacechange.ForWorkspaceAt(resources.Workspace, resources.StateRoot)
+	fsSvc, err := workspacefs.ForWorkspaceAt(resources.Workspace, resources.StateRoot)
 	if err != nil {
 		return book.ManuscriptMutationResult{}, err
 	}
 
 	var result book.ManuscriptMutationResult
-	err = changes.WithExclusiveWorkspace(operation.Context(), func() error {
+	err = fsSvc.WithWriteLock(operation.Context(), func() error {
 		plan, planErr := resources.Files.PlanDeleteManuscriptItem(relPath, renumber)
 		if planErr != nil {
 			return planErr
@@ -135,7 +135,7 @@ func (a *App) BookChapterRenumber(ctx context.Context, projectID string, mode bo
 	if err != nil {
 		return book.ManuscriptRenumberPreview{}, "", err
 	}
-	changes, err := workspacechange.ForWorkspaceAt(resources.Workspace, resources.StateRoot)
+	fsSvc, err := workspacefs.ForWorkspaceAt(resources.Workspace, resources.StateRoot)
 	if err != nil {
 		return book.ManuscriptRenumberPreview{}, "", err
 	}
@@ -166,9 +166,9 @@ func (a *App) BookChapterRenumber(ctx context.Context, projectID string, mode bo
 		return applyErr
 	}
 	if revision == "" {
-		err = changes.WithConsistentWorkspaceSnapshot(operation.Context(), action)
+		err = fsSvc.WithReadLock(operation.Context(), action)
 	} else {
-		err = changes.WithExclusiveWorkspace(operation.Context(), action)
+		err = fsSvc.WithWriteLock(operation.Context(), action)
 		if err == nil && len(preview.Renames) > 0 {
 			a.invalidateBookManuscript(projectID, resources.Workspace, true, "chapters")
 			resources.VersionService.ScheduleAutoVersion(resources.Settings)

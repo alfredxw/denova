@@ -96,10 +96,9 @@ func TestTurnInputProjectionProjectsEverySourceAsAuditableFragment(t *testing.T)
 		References:     []string{"references/voice.md"},
 		LoreReferences: []string{"hero"},
 		Selections:     []TextSelectionRef{{FileName: "chapter.md", StartLine: 2, EndLine: 4, Content: "selected body"}},
-		ResolvedReviewFeedback: agentreview.Contexts{{
-			ReviewThreadID: "review-1",
-			Comments:       []agentreview.Comment{{ID: "comment-1", Body: "review body"}},
-		}},
+		ResolvedReviewFeedback: agentreview.Context{
+			{ID: "comment-1", Body: "review body"},
+		},
 	}, nil, book.NewService(workspace), agentcontext.DefaultBudget())
 
 	wantSources := []string{

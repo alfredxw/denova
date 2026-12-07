@@ -9,7 +9,7 @@ import (
 	"unicode/utf8"
 
 	"denova/config"
-	workspacechange "denova/internal/workspace/change"
+	workspacefs "denova/internal/workspace/fs"
 
 	agentschema "github.com/alfredxw/denova/agent/schema"
 	agenttool "github.com/alfredxw/denova/agent/tool"
@@ -103,7 +103,7 @@ func filterWithManifest(manifest Manifest, args string, result agentschema.ToolR
 // bounded ledger copy must create one independently through ProjectAudit.
 func PrepareStructured(toolName string, descriptor agenttool.ToolDescriptor, args string, result agentschema.ToolResult) Filtered {
 	manifest := ManifestForDefinition(toolName, descriptor)
-	result.ModelContent = workspacechange.ToolReceiptForModel(manifest.Name, result.ModelContent)
+	result.ModelContent = workspacefs.ToolReceiptForModel(manifest.Name, result.ModelContent)
 	prepareToolResultProjectionMetadata(manifest, args, &result)
 	return Filtered{Result: result, Manifest: manifest}
 }

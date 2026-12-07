@@ -12,7 +12,6 @@ import (
 
 	projectbookapp "denova/internal/app/projectbook"
 	booklore "denova/internal/book/lore"
-	"denova/internal/workspace/documentreview"
 )
 
 func (h *Handlers) HandleProjectBookSnapshot(ctx context.Context, c *app.RequestContext) {
@@ -147,102 +146,6 @@ func (h *Handlers) HandleProjectLoreItemDelete(ctx context.Context, c *app.Reque
 	writeJSON(c, consts.StatusOK, map[string]string{"project_id": scope.ProjectID, "status": "ok"})
 }
 
-func (h *Handlers) HandleProjectDocumentReview(ctx context.Context, c *app.RequestContext) {
-	scope, ok := requireProjectScope(c)
-	if !ok {
-		return
-	}
-	var thread documentreview.Thread
-	workspace, err := h.app.WithProjectDocumentReview(ctx, scope.ProjectID, func(service *documentreview.Service, _ documentreview.SnapshotResolver) error {
-		var readErr error
-		thread, readErr = service.CurrentThread(ctx)
-		return readErr
-	})
-	if err != nil {
-		h.writeProjectDocumentReviewError(c, err)
-		return
-	}
-	writeJSON(c, consts.StatusOK, map[string]any{"project_id": scope.ProjectID, "workspace": workspace, "review_thread": thread})
-}
-
-func (h *Handlers) HandleProjectDocumentCommentCreate(ctx context.Context, c *app.RequestContext) {
-	scope, ok := requireProjectScope(c)
-	if !ok {
-		return
-	}
-	var request documentreview.AddCommentRequest
-	if err := c.BindJSON(&request); err != nil {
-		writeErrorKey(c, consts.StatusBadRequest, "api.common.invalidRequestWithDetail", "detail", err.Error())
-		return
-	}
-	var thread documentreview.Thread
-	var comment documentreview.Comment
-	workspace, err := h.app.WithProjectDocumentReview(ctx, scope.ProjectID, func(service *documentreview.Service, resolver documentreview.SnapshotResolver) error {
-		resolved, resolveErr := resolver.ResolveReviewTarget(ctx, request.Target)
-		if resolveErr != nil {
-			return resolveErr
-		}
-		request.Target = resolved.Target
-		thread, comment, resolveErr = service.AddComment(ctx, request, resolved.Snapshot)
-		return resolveErr
-	})
-	if err != nil {
-		h.writeProjectDocumentReviewError(c, err)
-		return
-	}
-	writeJSON(c, consts.StatusCreated, map[string]any{
-		"project_id": scope.ProjectID, "workspace": workspace, "review_thread": thread, "comment": comment,
-	})
-}
-
-func (h *Handlers) HandleProjectDocumentCommentUpdate(ctx context.Context, c *app.RequestContext) {
-	scope, ok := requireProjectScope(c)
-	if !ok {
-		return
-	}
-	var request documentreview.UpdateCommentRequest
-	if err := c.BindJSON(&request); err != nil {
-		writeErrorKey(c, consts.StatusBadRequest, "api.common.invalidRequestWithDetail", "detail", err.Error())
-		return
-	}
-	request.ID = c.Param("id")
-	var thread documentreview.Thread
-	var comment documentreview.Comment
-	workspace, err := h.app.WithProjectDocumentReview(ctx, scope.ProjectID, func(service *documentreview.Service, _ documentreview.SnapshotResolver) error {
-		var updateErr error
-		thread, comment, updateErr = service.UpdateComment(ctx, request)
-		return updateErr
-	})
-	if err != nil {
-		h.writeProjectDocumentReviewError(c, err)
-		return
-	}
-	writeJSON(c, consts.StatusOK, map[string]any{
-		"project_id": scope.ProjectID, "workspace": workspace, "review_thread": thread, "comment": comment,
-	})
-}
-
-func (h *Handlers) HandleProjectDocumentCommentDelete(ctx context.Context, c *app.RequestContext) {
-	scope, ok := requireProjectScope(c)
-	if !ok {
-		return
-	}
-	var thread documentreview.Thread
-	var comment documentreview.Comment
-	workspace, err := h.app.WithProjectDocumentReview(ctx, scope.ProjectID, func(service *documentreview.Service, _ documentreview.SnapshotResolver) error {
-		var deleteErr error
-		thread, comment, deleteErr = service.DeleteComment(ctx, documentreview.DeleteCommentRequest{ID: c.Param("id")})
-		return deleteErr
-	})
-	if err != nil {
-		h.writeProjectDocumentReviewError(c, err)
-		return
-	}
-	writeJSON(c, consts.StatusOK, map[string]any{
-		"project_id": scope.ProjectID, "workspace": workspace, "review_thread": thread, "comment": comment,
-	})
-}
-
 func bindCompleteLoreItemInput(c *app.RequestContext, resourceID string) (booklore.ItemInput, bool) {
 	var input booklore.ItemInput
 	if err := c.BindJSON(&input); err != nil {
@@ -287,34 +190,4 @@ func writeProjectBookError(c *app.RequestContext, err error, fallbackKey string)
 		return
 	}
 	writeErrorKey(c, status, fallbackKey, "detail", err.Error())
-}
-
-func (h *Handlers) writeProjectDocumentReviewError(c *app.RequestContext, err error) {
-	if errors.Is(err, projectbookapp.ErrBookProjectRequired) {
-		writeProjectBookError(c, err, "api.projectBook.reviewFailed")
-		return
-	}
-	status := consts.StatusInternalServerError
-	payload := map[string]any{
-		"error": messageKey(c, "api.projectBook.reviewFailed", "detail", err.Error()),
-		"code":  "project_document_review_error",
-	}
-	var reviewErr *documentreview.Error
-	if errors.As(err, &reviewErr) {
-		payload["code"] = reviewErr.Code
-		if len(reviewErr.Details) > 0 {
-			payload["details"] = reviewErr.Details
-		}
-		switch reviewErr.Code {
-		case documentreview.ErrorCodeNotFound:
-			status = consts.StatusNotFound
-		case documentreview.ErrorCodeConflict:
-			status = consts.StatusConflict
-		case documentreview.ErrorCodeInvalid:
-			status = consts.StatusBadRequest
-		}
-	} else if errors.Is(err, os.ErrNotExist) {
-		status = consts.StatusNotFound
-	}
-	writeJSON(c, status, payload)
 }

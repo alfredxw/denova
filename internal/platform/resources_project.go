@@ -13,7 +13,7 @@ import (
 
 	"denova/internal/portablepath"
 	"denova/internal/revisionfile"
-	workspacechange "denova/internal/workspace/change"
+	workspacefs "denova/internal/workspace/fs"
 )
 
 // ProjectContentHost uses application-owned file mutation and version services.
@@ -40,12 +40,12 @@ func projectContentError(err error) error {
 	if errors.Is(err, revisionfile.ErrRevisionConflict) {
 		return failure("DOCUMENT_CONFLICT", "Project asset already exists with different content")
 	}
-	var change *workspacechange.Error
-	if errors.As(err, &change) {
-		if change.Code == workspacechange.ErrorCodeNotFound {
+	var fsErr *workspacefs.Error
+	if errors.As(err, &fsErr) {
+		if fsErr.Code == workspacefs.ErrorCodeNotFound {
 			return failure("NOT_FOUND", "Project file does not exist")
 		}
-		if change.Code == workspacechange.ErrorCodeConflict || change.Code == workspacechange.ErrorCodeRevisionConflict {
+		if fsErr.Code == workspacefs.ErrorCodeConflict || fsErr.Code == workspacefs.ErrorCodeRevisionConflict {
 			return failure("DOCUMENT_CONFLICT", "Project file changed; reload before saving")
 		}
 	}

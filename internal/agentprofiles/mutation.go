@@ -10,8 +10,9 @@ import (
 	"strings"
 
 	"denova/config"
+	"denova/internal/book/versions"
 	"denova/internal/project"
-	workspacechange "denova/internal/workspace/change"
+	workspacefs "denova/internal/workspace/fs"
 )
 
 // FileResult reports one independent commit. Paths are relative to the data
@@ -62,15 +63,15 @@ func commit(ctx context.Context, dataDir string, plan config.UserSettingsMutatio
 		file := FileResult{Path: path, Status: "saved"}
 		if err != nil {
 			file.Status, file.Code = "failed", "save_failed"
-			var changeErr *workspacechange.Error
+			var fsErr *workspacefs.Error
 			switch {
 			case errors.Is(err, config.ErrInvalidAgentProfile):
 				file.Code = "invalid_profile"
 			case errors.Is(err, config.ErrSettingsRevisionConflict):
 				file.Code = "revision_conflict"
-			case errors.As(err, &changeErr):
-				file.Code = changeErr.Code
-				if changeErr.Code == workspacechange.ErrorCodeRevisionConflict {
+			case errors.As(err, &fsErr):
+				file.Code = fsErr.Code
+				if fsErr.Code == workspacefs.ErrorCodeRevisionConflict {
 					err = errors.Join(config.ErrSettingsRevisionConflict, err)
 				}
 			}
@@ -88,20 +89,33 @@ func commit(ctx context.Context, dataDir string, plan config.UserSettingsMutatio
 		}
 		record("config.toml", err)
 	}
-	var changes *workspacechange.Service
+	var fsSvc *workspacefs.Service
 	var openErr error
+	var layout project.Layout
 	if len(plan.Profiles) > 0 {
 		registry := project.NewRegistry(dataDir)
 		record, err := registry.EnsureAgents(config.AgentProfilesRoot(dataDir))
 		if err != nil {
 			openErr = err
 		} else {
-			layout, err := registry.EnsureStore(record)
+			layout, err = registry.EnsureStore(record)
 			if err != nil {
 				openErr = err
 			} else {
-				changes, openErr = workspacechange.ForWorkspaceAt(layout.ContentRoot, layout.StoreRoot)
+				fsSvc, openErr = workspacefs.ForWorkspaceAt(layout.ContentRoot, layout.StoreRoot)
 			}
+		}
+	}
+	if fsSvc != nil && openErr == nil && hasValidProfileChange(plan.Profiles) {
+		versionSvc := versions.NewService(layout.ContentRoot, layout.VersionRepositoryDir())
+		if snapErr := fsSvc.WithReadLock(ctx, func() error {
+			_, err := versionSvc.Create("Before settings update", versions.VersionSourceRollbackBackup, versions.VersionAutoSettings{})
+			if errors.Is(err, versions.ErrVersionClean) {
+				return nil
+			}
+			return err
+		}); snapErr != nil {
+			slog.WarnContext(ctx, "[agent-profiles] pre-mutation snapshot failed", "error", snapErr)
 		}
 	}
 	for _, profile := range plan.Profiles {
@@ -113,12 +127,11 @@ func commit(ctx context.Context, dataDir string, plan config.UserSettingsMutatio
 			err = openErr
 		}
 		if err == nil {
-			metadata := workspacechange.ChangeMetadata{Origin: workspacechange.OriginUser, AutoAccept: true}
 			switch profile.Operation {
 			case config.AgentProfileReplace:
-				_, err = changes.ReplaceFile(ctx, workspacechange.ReplaceFileRequest{Path: profile.Path, Content: string(profile.Content), BaseRevision: profile.BaseRevision, Metadata: metadata})
+				_, err = fsSvc.ReplaceFile(ctx, workspacefs.ReplaceFileRequest{Path: profile.Path, Content: string(profile.Content), BaseRevision: profile.BaseRevision})
 			case config.AgentProfileDelete:
-				_, err = changes.DeleteFile(ctx, workspacechange.DeleteFileRequest{Path: profile.Path, BaseRevision: profile.BaseRevision, Metadata: metadata})
+				_, err = fsSvc.DeleteFile(ctx, workspacefs.DeleteFileRequest{Path: profile.Path, BaseRevision: profile.BaseRevision})
 			default:
 				err = fmt.Errorf("unsupported Agent Profile operation %q", profile.Operation)
 			}
@@ -129,4 +142,13 @@ func commit(ctx context.Context, dataDir string, plan config.UserSettingsMutatio
 		return result
 	}
 	return nil
+}
+
+func hasValidProfileChange(profiles []config.AgentProfileChange) bool {
+	for _, profile := range profiles {
+		if profile.Err == nil {
+			return true
+		}
+	}
+	return false
 }
