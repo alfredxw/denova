@@ -18,6 +18,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"denova/internal/hostruntime"
 )
 
 // backend owns the private control pipe. Business state and task admission
@@ -61,7 +63,7 @@ func startBackend(resources, userData, dataDir, origin string, development bool)
 	}
 	b.cmd = exec.Command(filepath.Join(resources, "backend", name), args...)
 	b.cmd.Dir = userData
-	b.cmd.Env = append(os.Environ(), "DENOVA_DIR="+dataDir)
+	b.cmd.Env = append(backendEnvironment(), "DENOVA_DIR="+dataDir)
 	b.cmd.Stderr = backendLog{}
 	hideChildWindow(b.cmd)
 	var err error
@@ -180,4 +182,33 @@ type backendLog struct{}
 func (backendLog) Write(data []byte) (int, error) {
 	slog.Info("Desktop backend", "message", strings.TrimSpace(string(data)))
 	return len(data), nil
+}
+
+// backendEnvironment supplies the login PATH to both CLI discovery and child
+// processes, including interpreters selected by /usr/bin/env in npm scripts.
+func backendEnvironment() []string {
+	env := os.Environ()
+	// Preserve an explicitly supplied terminal or launcher PATH.
+	if runtime.GOOS != "darwin" || os.Getenv("PATH") != "/usr/bin:/bin:/usr/sbin:/sbin" {
+		return env
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	snapshot, err := hostruntime.ResolveEnvironment(ctx, hostruntime.EnvironmentOptions{})
+	if err != nil {
+		slog.Warn("Login PATH unavailable; using inherited desktop PATH", "error", err)
+		return env
+	}
+	for _, entry := range snapshot.Environment {
+		if strings.HasPrefix(entry, "PATH=") {
+			for i, inherited := range env {
+				if strings.HasPrefix(inherited, "PATH=") {
+					env[i] = entry
+					return env
+				}
+			}
+			return append(env, entry)
+		}
+	}
+	return env
 }
