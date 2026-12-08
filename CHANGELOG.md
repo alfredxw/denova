@@ -12,6 +12,11 @@ Denova records major user-visible features, important compatibility or data chan
 
 ## [Unreleased]
 
+### Fixed / 修复
+
+- 修复 Gemini 原生协议经反向代理使用时，流式请求可能因 SSE 心跳注释而中断的问题。
+- Fix native Gemini streams ending early when a reverse proxy sends SSE keepalive comments.
+
 ## [v0.9.0] - 2026-12-07
 
 ### Brief / 简要说明

@@ -17,8 +17,12 @@ type errorTransport struct{ next http.RoundTripper }
 
 func (transport errorTransport) RoundTrip(request *http.Request) (*http.Response, error) {
 	response, err := transport.next.RoundTrip(request)
-	if err != nil || response.StatusCode < 400 {
+	if err != nil {
 		return response, err
+	}
+	if response.StatusCode < 400 {
+		ignoreSSEComments(response)
+		return response, nil
 	}
 	defer response.Body.Close()
 	data, err := io.ReadAll(response.Body)
