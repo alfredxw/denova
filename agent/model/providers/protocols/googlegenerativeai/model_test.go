@@ -3,9 +3,11 @@ package googlegenerativeai
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	agentmodel "github.com/alfredxw/denova/agent/model"
@@ -13,6 +15,69 @@ import (
 	agentschema "github.com/alfredxw/denova/agent/schema"
 	"google.golang.org/genai"
 )
+
+func TestStreamIgnoresSSEComments(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		last     string
+		wantCode int
+	}{
+		{name: "finish", last: `{"candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"K"}]},"finishReason":"STOP"}]}`},
+		{name: "upstream error", last: `{"error":{"code":503,"message":"unavailable","status":"UNAVAILABLE"}}`, wantCode: 503},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/v1beta/models/gemini-test:streamGenerateContent" {
+					t.Errorf("path = %q", r.URL.Path)
+				}
+				w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+				_, _ = io.WriteString(w, ": initial\n\ndata: {\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"O\"}]}}]}\n: comment inside the event\n\n")
+				w.(http.Flusher).Flush()
+				_, _ = io.WriteString(w, ": keepalive\r\n\r\n:"+strings.Repeat("x", 8192)+"\ndata: "+tc.last+"\n\n")
+			}))
+			defer server.Close()
+
+			model, err := NewAdapter().New(context.Background(), providers.ModelConfig{
+				Provider: "google-test", Protocol: providers.ProtocolGoogleGenerativeAI,
+				BaseURL: server.URL, Model: "gemini-test", APIKey: "secret", HTTPClient: server.Client(),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			stream, err := model.Stream(context.Background(), []*agentschema.Message{agentschema.UserMessage("ping")})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stream.Close()
+
+			var text strings.Builder
+			var finish string
+			for {
+				message, err := stream.Recv()
+				if errors.Is(err, io.EOF) {
+					break
+				}
+				if err != nil {
+					var apiErr *providers.APIError
+					if tc.wantCode != 0 && errors.As(err, &apiErr) && apiErr.StatusCode == tc.wantCode && apiErr.Message == "unavailable" {
+						if text.String() != "O" {
+							t.Fatalf("text before error = %q", text.String())
+						}
+						return
+					}
+					t.Fatal(err)
+				}
+				text.WriteString(message.Content)
+				if message.ResponseMeta != nil && message.ResponseMeta.FinishReason != "" {
+					finish = message.ResponseMeta.FinishReason
+				}
+			}
+			if tc.wantCode != 0 || text.String() != "OK" || finish != "STOP" {
+				t.Fatalf("text = %q, finish reason = %q, expected error code = %d", text.String(), finish, tc.wantCode)
+			}
+		})
+	}
+}
 
 func TestRequestMapsThinkingToolsAndSignedContinuation(t *testing.T) {
 	protocolOptions, err := providers.EncodeProtocolOptions(Compatibility{
