@@ -18,6 +18,7 @@ const (
 	ProviderDeepSeek   = "deepseek"
 	ProviderPerplexity = "perplexity"
 	ProviderTavily     = "tavily"
+	ProviderAIMLAPI    = "aimlapi"
 	ProviderDuckDuckGo = "duckduckgo"
 	ProviderBing       = "bing"
 	ProviderSearXNG    = "searxng"
@@ -63,6 +64,7 @@ type Config struct {
 	DeepSeek              *config.SearchServiceSettings
 	Perplexity            *config.SearchServiceSettings
 	Tavily                *config.SearchServiceSettings
+	AIMLAPI               *config.SearchServiceSettings
 	SearXNGBaseURL        string
 	SearchMaxResults      int
 	SearchProviderTimeout time.Duration
@@ -295,7 +297,7 @@ func newClient(config Config, deps dependencies) (*Client, error) {
 			} else {
 				client.primaryProvider = provider
 			}
-		case ProviderDeepSeek, ProviderPerplexity, ProviderTavily:
+		case ProviderDeepSeek, ProviderPerplexity, ProviderTavily, ProviderAIMLAPI:
 			service := client.selectedService()
 			if service == nil || strings.TrimSpace(service.APIKey) == "" {
 				client.searchConfigError = missingSearchService(client.config.SearchProvider)

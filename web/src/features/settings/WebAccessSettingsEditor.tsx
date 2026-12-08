@@ -21,6 +21,7 @@ const SERVICES = [
   { id: 'deepseek', name: 'DeepSeek', host: 'api.deepseek.com', docs: 'https://api-docs.deepseek.com/guides/search/' },
   { id: 'perplexity', name: 'Perplexity', host: 'api.perplexity.ai', docs: 'https://docs.perplexity.ai/docs/search/quickstart' },
   { id: 'tavily', name: 'Tavily', host: 'api.tavily.com', docs: 'https://docs.tavily.com/documentation/quickstart' },
+  { id: 'aimlapi', name: 'AI/ML API', host: 'tools.aimlapi.com', docs: 'https://docs.aimlapi.com/' },
   { id: 'searxng', name: 'SearXNG', host: '', docs: 'https://docs.searxng.org/' },
 ] as const
 
@@ -66,7 +67,7 @@ export function WebAccessSettingsEditor({ value = EMPTY_SETTINGS, inherited = EM
   }, [fingerprint, query, visible, i18n.language])
 
   const change = <K extends keyof WebAccessSettings>(key: K, next: WebAccessSettings[K]) => onChange({ ...value, [key]: next })
-  const changeService = (service: 'deepseek' | 'perplexity' | 'tavily', patch: SearchServiceSettings) =>
+  const changeService = (service: 'deepseek' | 'perplexity' | 'tavily' | 'aimlapi', patch: SearchServiceSettings) =>
     change(service, { ...settings[service], ...patch })
   const add = (service: typeof SERVICES[number]['id']) => {
     if (service === 'searxng') setAddingSearXNG(true)
@@ -137,8 +138,8 @@ export function WebAccessSettingsEditor({ value = EMPTY_SETTINGS, inherited = EM
                 {service.id === 'searxng' ? <Text label={t('settings.webAccess.searxngBaseUrl')} value={value.searxng_base_url}
                   placeholder="https://search.example.com" onChange={url => change('searxng_base_url', url)} /> : <>
                   <Field><FieldLabel>{t(serviceField)}</FieldLabel><ApiKeyInput label={t(serviceField)} value={settings[service.id]?.api_key || ''}
-                    placeholder={t('settings.webAccess.keyPlaceholder')} onChange={api_key => changeService(service.id as 'deepseek' | 'perplexity' | 'tavily', { api_key })} /></Field>
-                  {service.id === 'deepseek' ? <FieldDescription>{t('settings.webAccess.deepseekHint')}</FieldDescription> : <SearchSelect
+                    placeholder={t('settings.webAccess.keyPlaceholder')} onChange={api_key => changeService(service.id as 'deepseek' | 'perplexity' | 'tavily' | 'aimlapi', { api_key })} /></Field>
+                  {service.id === 'deepseek' || service.id === 'aimlapi' ? <FieldDescription>{t(`settings.webAccess.${service.id}Hint`)}</FieldDescription> : <SearchSelect
                     label={t('settings.webAccess.mode')} value={settings[service.id]?.mode || (service.id === 'perplexity' ? 'web' : 'basic')}
                     description={t(service.id === 'perplexity' ? 'settings.webAccess.perplexityHint' : 'settings.webAccess.tavilyHint')}
                     options={(service.id === 'perplexity' ? ['web', 'fast'] : ['basic', 'advanced']).map(mode => ({ value: mode, label: t(`settings.webAccess.mode.${mode}`) }))}
