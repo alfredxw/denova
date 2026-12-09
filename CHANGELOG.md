@@ -12,6 +12,11 @@ Denova records major user-visible features, important compatibility or data chan
 
 ## [Unreleased]
 
+### Fixed / 修复
+
+- 修复旧会话切换到 Gemini 原生协议或切换 Gemini 模型后，重放旧工具调用因缺少思考签名而返回 HTTP 400 的问题。
+- Fix HTTP 400 from missing thought signatures when replaying tool history after switching to the native Gemini protocol or to a different Gemini model.
+
 ## [v0.9.0] - 2026-12-07
 
 ### Brief / 简要说明

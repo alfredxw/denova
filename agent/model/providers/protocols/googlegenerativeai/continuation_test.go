@@ -71,6 +71,57 @@ func TestStreamWithoutTerminalDoesNotCommitContinuation(t *testing.T) {
 	}
 }
 
+func TestRequestReplaysToolHistoryAfterGeminiModelChange(t *testing.T) {
+	config := providers.ModelConfig{Provider: providers.ProviderGoogle, Protocol: providers.ProtocolGoogleGenerativeAI, Model: "gemini-4-argon"}
+	calls := []agentschema.ToolCall{
+		{ID: "first", Function: agentschema.FunctionCall{Name: "lookup", Arguments: `{"q":"first"}`}},
+		{ID: "second", Function: agentschema.FunctionCall{Name: "lookup", Arguments: `{"q":"second"}`}},
+	}
+	history := agentschema.AssistantMessage("Checking both entries.", calls)
+	continuation, err := providers.NewContinuation(config, []*genai.Part{
+		genai.NewPartFromText(history.Content),
+		{FunctionCall: &genai.FunctionCall{ID: "first", Name: "lookup"}, ThoughtSignature: []byte("original-signature")},
+		{FunctionCall: &genai.FunctionCall{ID: "second", Name: "lookup"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	history.Extra = map[string]any{providers.ExtraKeyContinuation: continuation}
+	input := []*agentschema.Message{
+		agentschema.UserMessage("Look up both entries."),
+		history,
+		agentschema.ToolMessage(agentschema.TextToolResult("one"), "first"),
+		agentschema.ToolMessage(agentschema.TextToolResult("two"), "second"),
+	}
+
+	for _, tc := range []struct{ model, signature string }{
+		{"gemini-4-argon", "original-signature"},
+		{"gemini-4-neon", "skip_thought_signature_validator"},
+	} {
+		t.Run(tc.model, func(t *testing.T) {
+			target := config
+			target.Model = tc.model
+			_, contents, err := requestContents(input, target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			parts, results := contents[1].Parts, contents[2].Parts
+			if len(parts) != 3 || len(results) != 2 || parts[0].Text != history.Content {
+				t.Fatalf("unexpected tool history: %v", contents)
+			}
+			if string(parts[1].ThoughtSignature) != tc.signature || len(parts[2].ThoughtSignature) != 0 {
+				t.Fatalf("unexpected signatures on first and second parallel calls: %q and %q", parts[1].ThoughtSignature, parts[2].ThoughtSignature)
+			}
+			for i, call := range calls {
+				if parts[i+1].FunctionCall.ID != call.ID || results[i].FunctionResponse.ID != call.ID ||
+					parts[i+1].FunctionCall.Args["q"] != call.ID || results[i].FunctionResponse.Name != "lookup" {
+					t.Fatalf("tool call or result %d was changed: %v", i, contents)
+				}
+			}
+		})
+	}
+}
+
 func TestUserAndToolImagesStayNativeAndParallelResultsStayTogether(t *testing.T) {
 	data, _ := base64.StdEncoding.DecodeString("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aY9sAAAAASUVORK5CYII=")
 	path := filepath.Join(t.TempDir(), "image.png")
