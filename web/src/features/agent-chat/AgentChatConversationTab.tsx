@@ -1,4 +1,6 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useTranslation } from 'react-i18next'
+import { toast } from '@/lib/toast'
 import {
   AgentPanel,
   type AgentPanelChrome,
@@ -17,7 +19,8 @@ import {
 import { useAgentChat } from '@/hooks/useAgentChat'
 import { createProjectAgentChatClient } from '@/hooks/agent-chat-client'
 import { resolveAgentAskAndRefresh } from '@/lib/agent-ask'
-import { agentViewAskID } from '@/lib/agent-message-view'
+import { agentViewAskID, type AgentMessageView } from '@/lib/agent-message-view'
+import { branchAgentChatSession, notifyAgentChatProjectUpdated, type AgentChatSession } from './api'
 
 export interface AgentChatPendingAction {
   id: string
@@ -48,6 +51,8 @@ export interface AgentChatConversationTabProps {
   onRunningChange?: (projectID: string, sessionId: string, running: boolean | null) => void
   /** The host opens another conversation without changing this tab's durable binding. */
   onCreateSession: AgentPanelProps['onCreateSession']
+  /** Called once a branched conversation is persisted so the host opens it in the same workbench. */
+  onBranchSession?: (session: AgentChatSession) => void
   onDraftCommitted?: (message: string) => void
   pendingAction?: AgentChatPendingAction | null
   onPendingActionConsumed?: (id: string) => void
@@ -130,6 +135,7 @@ function AgentChatConversationTabComponent({
   onWorkspaceChanged,
   onRunningChange,
   onCreateSession,
+  onBranchSession,
   onDraftCommitted,
   pendingAction,
   onPendingActionConsumed,
@@ -144,6 +150,8 @@ function AgentChatConversationTabComponent({
     () => createProjectAgentChatClient(projectId, sessionId),
     [projectId, sessionId],
   )
+  const { t } = useTranslation()
+  const branchPendingRef = useRef(false)
   const chat = useAgentChat({
     projectId,
     client,
@@ -268,6 +276,28 @@ function AgentChatConversationTabComponent({
     )
   }, [chat.loadHistory, client, sessionId])
 
+  const handleCreateBranch = useCallback(async (view: AgentMessageView) => {
+    if (!onBranchSession || draft || branchPendingRef.current) return
+    const messageId = view.metadata.canonical_message_id?.trim()
+    if (!messageId) return
+    branchPendingRef.current = true
+    try {
+      const branched = await branchAgentChatSession(projectId, sessionId, messageId)
+      onBranchSession(branched)
+      notifyAgentChatProjectUpdated(projectId)
+    } catch (error) {
+      console.error(
+        `[features/agent-chat/AgentChatConversationTab.tsx] branching conversation failed project_id=${projectId} session_id=${sessionId} message_id=${messageId}`,
+        error,
+      )
+      toast.error(t('chat.sessionRail.branchFailed'), {
+        description: error instanceof Error ? error.message : String(error),
+      })
+    } finally {
+      branchPendingRef.current = false
+    }
+  }, [draft, onBranchSession, projectId, sessionId, t])
+
   useEffect(() => {
     onConversationStateChange?.({
       sessionId,
@@ -385,6 +415,7 @@ function AgentChatConversationTabComponent({
       isLoadingEarlierHistory={chat.isLoadingEarlierHistory}
       fileSuggestions={host?.fileSuggestions ?? []}
       onCreateSession={onCreateSession}
+      onCreateBranch={onBranchSession && !draft ? (view) => { void handleCreateBranch(view) } : undefined}
       onSwitchSession={host?.onSwitchSession ?? chat.switchChatSession}
       onRenameSession={host?.onRenameSession ?? chat.renameChatSession}
       onDeleteSession={host?.onDeleteSession ?? chat.deleteChatSession}

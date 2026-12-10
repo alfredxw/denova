@@ -249,8 +249,10 @@ func (operation *Operation) close(ctx context.Context, target externaljournal.St
 	status := target
 	var wake []string
 	var usageEvent *session.DisplayEvent
+	committedMessageID := ""
 	err := operation.request.Session.UpdateExternal(ctx, operation.request.Revision, func(state session.ExternalState) (session.ExternalTransaction, error) {
 		wake = nil
+		committedMessageID = ""
 		current, err := operation.owned(state)
 		if err != nil {
 			return session.ExternalTransaction{}, err
@@ -303,6 +305,9 @@ func (operation *Operation) close(ctx context.Context, target externaljournal.St
 			transaction.Message = &agentschema.Message{Role: agentschema.Assistant, Content: result.Text}
 			transaction.Metadata = session.MessageMetadata{MessageID: messageID, RunID: operation.id,
 				AgentOperationID: operation.id, AgentCommandID: operation.request.CommandID, AgentCycle: 1, AgentKind: state.Config.AgentKind}
+			if status == externaljournal.Completed && result.Text != "" {
+				committedMessageID = messageID
+			}
 		}
 		code := ""
 		if status == externaljournal.Failed {
@@ -319,6 +324,12 @@ func (operation *Operation) close(ctx context.Context, target externaljournal.St
 		return transaction, err
 	})
 	if err == nil {
+		if committedMessageID != "" {
+			operation.send(agentrun.Event{Type: "agent_output_committed", Data: map[string]any{
+				"message_id":  committedMessageID,
+				"agent_cycle": 1,
+			}})
+		}
 		if usageEvent != nil {
 			body, _ := json.Marshal(usageEvent)
 			var data map[string]any

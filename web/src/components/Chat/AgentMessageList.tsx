@@ -74,7 +74,7 @@ interface MessageListProps {
   canMutateMessage?: (view: AgentMessageView) => boolean
   onEditMessage?: (view: AgentMessageView) => void
   onEditAssistantReply?: (view: AgentMessageView) => void
-  /** Story-only navigation action; unlike mutations, persisted historical turns remain eligible. */
+  /** Branch creation from a completed reply (interactive story turn or canonical chat reply). */
   onCreateBranch?: (view: AgentMessageView) => void
   onRegenerateMessage?: (view: AgentMessageView) => void
   onSwitchMessageVersion?: (view: AgentMessageView, direction: -1 | 1) => void

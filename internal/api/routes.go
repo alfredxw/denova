@@ -124,6 +124,7 @@ func (s *Server) registerRoutes(h *hertzserver.Hertz) {
 		projects.POST("/workspace/replace", apiHandlers.HandleWorkspaceReplace)
 		projects.POST("/inline-edit/stream", apiHandlers.HandleProjectInlineEditStream)
 		projects.POST("/agent-chat/sessions", apiHandlers.HandleAgentChatSessionCreate)
+		projects.POST("/agent-chat/sessions/branch", apiHandlers.HandleAgentChatSessionBranch)
 		projects.POST("/agent-chat/sessions/rename", apiHandlers.HandleAgentChatSessionRename)
 		projects.POST("/agent-chat/sessions/delete", apiHandlers.HandleAgentChatSessionDelete)
 		projects.POST("/agent-chat/chat", apiHandlers.HandleAgentChat)

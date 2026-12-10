@@ -8,6 +8,7 @@ import (
 	agentconversation "denova/internal/agents/conversation"
 	agentdelegation "denova/internal/agents/delegation"
 	agentlifecycle "denova/internal/agents/lifecycle"
+	agentrun "denova/internal/agents/run"
 
 	"github.com/alfredxw/denova/agent"
 	agentcontext "github.com/alfredxw/denova/agent/context"
@@ -59,6 +60,16 @@ func (backend *publicBackend) bindDefinition(
 			Conversation: conversation, Session: conversation.CanonicalSession(), Options: options,
 			Request:     cycle.Request,
 			InputEffect: inputEffect,
+			OnOutputCommitted: func(messageID, runID string, cycleNumber int) {
+				projector.EmitProduct(agentrun.Event{
+					Type: "agent_output_committed",
+					Data: map[string]any{
+						"message_id":  messageID,
+						"run_id":      runID,
+						"agent_cycle": cycleNumber,
+					},
+				})
+			},
 		})
 	case agentlifecycle.ConversationCommitterProvider:
 		committer, err = conversation.NewAgentConversationCommitter(options)

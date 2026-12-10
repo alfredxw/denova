@@ -246,9 +246,14 @@ func (s *Session) History() []HistoryEntry {
 			if record.messageMetadata.DisplayContent != "" {
 				content = record.messageMetadata.DisplayContent
 			}
+			canonical := isBranchableCanonicalAssistant(*record.message, record.messageMetadata)
+			if canonical && s.projection != nil && isIncompleteExternalOutput(&s.projection.External, record.messageMetadata.RunID, record.messageMetadata.MessageID) {
+				canonical = false
+			}
 			result = append(result, HistoryEntry{
 				Type:              historyTypeMessage,
 				ID:                record.messageMetadata.MessageID,
+				Canonical:         canonical,
 				DisplayPhase:      record.messageMetadata.DisplayPhase,
 				Role:              string(record.message.Role),
 				Content:           content,

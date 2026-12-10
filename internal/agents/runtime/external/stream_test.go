@@ -165,3 +165,54 @@ func TestExternalStreamAnnouncesAcceptanceAndReplaysWhileRunning(t *testing.T) {
 		t.Fatalf("canonical output lost stream identity: %#v", last)
 	}
 }
+
+func TestExternalStreamEmitsOutputCommittedOnlyForCompletedReplies(t *testing.T) {
+	t.Run("completed", func(t *testing.T) {
+		service, request, _ := operationFixture(t)
+		var committed []agentrun.Event
+		request.Emit = func(event agentrun.Event) {
+			if event.Type == "agent_output_committed" {
+				committed = append(committed, event)
+			}
+		}
+		request.Adapter = adapterFunc(func(_ context.Context, _ Input, host Host) (Result, error) {
+			_ = host.Emit(agentrun.Event{Type: "chunk", Data: map[string]any{"content": "Done."}})
+			return Result{Text: "Done."}, nil
+		})
+		op, err := service.Start(t.Context(), request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if outcome := op.Wait(t.Context()); outcome.Status != agentrun.OutcomeCompleted {
+			t.Fatalf("unexpected outcome: %+v", outcome)
+		}
+		if len(committed) != 1 || committed[0].DataString("message_id") != op.id+"-output" || committed[0].DataString("run_id") != op.id {
+			t.Fatalf("committed events = %#v", committed)
+		}
+	})
+
+	t.Run("cancelled", func(t *testing.T) {
+		service, request, _ := operationFixture(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var committed []agentrun.Event
+		request.Emit = func(event agentrun.Event) {
+			if event.Type == "agent_output_committed" {
+				committed = append(committed, event)
+			}
+		}
+		request.Adapter = adapterFunc(func(_ context.Context, _ Input, host Host) (Result, error) {
+			_ = host.Emit(agentrun.Event{Type: "chunk", Data: map[string]any{"content": "Partial"}})
+			cancel()
+			return Result{}, context.Canceled
+		})
+		op, err := service.Start(ctx, request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = op.Wait(ctx)
+		if len(committed) != 0 {
+			t.Fatalf("cancelled operation must not emit agent_output_committed: %#v", committed)
+		}
+	})
+}

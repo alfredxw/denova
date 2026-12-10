@@ -734,6 +734,23 @@ const server = createServer(async (request, response) => {
     writeChatCompletion(response, textCompletionFrames('温照野提灯踏上湿滑栈桥，压低声音道：“潮声变了。”'))
     return
   }
+  if (latestUserMessageIncludesMarker(body, 'E2E_BRANCH_COMEDY')) {
+    const hasTurn1 = requestIncludesMarker(body, '星图师')
+    const hasTurn2 = requestIncludesMarker(body, '悬疑向大纲')
+    const content = hasTurn1 && !hasTurn2
+      ? '轻喜剧版本：星图师林川因为迷路闯进了甜品大赛。'
+      : `Branch context mismatch (hasTurn1=${hasTurn1}, hasTurn2=${hasTurn2}).`
+    writeChatCompletion(response, textCompletionFrames(content))
+    return
+  }
+  if (latestUserMessageIncludesMarker(body, 'E2E_BRANCH_TURN_2')) {
+    writeChatCompletion(response, textCompletionFrames('悬疑向大纲：林川在旧天文台发现缺失的日记页。'))
+    return
+  }
+  if (latestUserMessageIncludesMarker(body, 'E2E_BRANCH_TURN_1')) {
+    writeChatCompletion(response, textCompletionFrames('角色设定已确定：主角林川是一名失忆的星图师。'))
+    return
+  }
   writeChatCompletion(response, textCompletionFrames('Deterministic E2E response completed.'))
 })
 

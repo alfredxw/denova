@@ -151,6 +151,24 @@ export async function createAgentChatSession(
   })
 }
 
+/** Create a new independent conversation branching from one completed canonical reply. */
+export async function branchAgentChatSession(
+  projectId: string,
+  sessionId: string,
+  messageId: string,
+  title = '',
+): Promise<AgentChatSession> {
+  return requestJSON<AgentChatSession>(projectAPIPath(projectId, 'agent-chat/sessions/branch'), {
+    method: 'POST',
+    headers: jsonHeaders,
+    body: JSON.stringify({
+      session_id: sessionId,
+      message_id: messageId,
+      ...(title.trim() ? { title: title.trim() } : {}),
+    }),
+  })
+}
+
 /** Start a turn in a Project Agent conversation and return its UI stream. */
 export async function runAgentChatStream(projectId: string, request: AgentChatRunRequest): Promise<ReadableStream<UIMessageChunk>> {
   const response = await fetchAPI(projectAPIPath(projectId, 'agent-chat/chat'), {

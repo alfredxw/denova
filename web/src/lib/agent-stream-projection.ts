@@ -18,6 +18,8 @@ export class AgentStreamProjection {
   private metadata: AgentMessageMetadata = {}
   private active = new Map<string, AgentUIMessage>()
   private updates = new Map<string, AgentUIMessage>()
+  private lastRootTextMessage?: AgentUIMessage
+  private lastRootTextByRun = new Map<string, AgentUIMessage>()
   private sequence = 0
 
   consume(chunk: UIMessageChunk) {
@@ -32,6 +34,12 @@ export class AgentStreamProjection {
               user_references: data.user_references as AgentMessageMetadata['user_references'],
             },
           }))
+          return
+        }
+        if (data.event === 'agent_output_committed') {
+          const messageId = typeof data.message_id === 'string' ? data.message_id.trim() : ''
+          const runId = typeof data.run_id === 'string' ? data.run_id.trim() : ''
+          if (messageId) this.markCommittedOutput(messageId, runId)
           return
         }
       }
@@ -164,8 +172,60 @@ export class AgentStreamProjection {
     }
     if (active) this.active.set(id, message)
     else this.active.delete(id)
+    if (part.type === 'text') {
+      const agentMeta = readPartAgentMetadata(part)
+      const subagent = agentMeta?.subagent === true || message.metadata?.subagent === true
+      if (!subagent) {
+        this.lastRootTextMessage = message
+        const runId = (typeof agentMeta?.run_id === 'string' ? agentMeta.run_id.trim() : '') || message.metadata?.run_id?.trim() || ''
+        if (runId) this.lastRootTextByRun.set(runId, message)
+      }
+    }
     this.updates.set(message.id, message)
   }
+
+  private markCommittedOutput(messageId: string, runId: string) {
+    const target = (runId ? this.lastRootTextByRun.get(runId) : undefined) || this.lastRootTextMessage
+    if (!target) return
+    const firstPart = target.parts[0]
+    const nextPart = firstPart && firstPart.type === 'text'
+      ? {
+          ...firstPart,
+          providerMetadata: {
+            ...(firstPart.providerMetadata || {}),
+            agent: {
+              ...(readPartAgentMetadata(firstPart) || {}),
+              display_phase: 'final',
+              canonical_message_id: messageId,
+            },
+          },
+        }
+      : firstPart
+    const updated: AgentUIMessage = {
+      ...target,
+      metadata: {
+        ...target.metadata,
+        display_phase: 'final',
+        canonical_message_id: messageId,
+      },
+      parts: nextPart ? [nextPart, ...target.parts.slice(1)] : target.parts,
+    }
+    this.lastRootTextMessage = updated
+    if (runId) this.lastRootTextByRun.set(runId, updated)
+    for (const [key, candidate] of this.active) {
+      if (candidate.id === updated.id) {
+        this.active.set(key, updated)
+        break
+      }
+    }
+    this.updates.set(updated.id, updated)
+  }
+}
+
+function readPartAgentMetadata(part: Part): Record<string, unknown> | undefined {
+  if (!('providerMetadata' in part) || !part.providerMetadata || typeof part.providerMetadata !== 'object') return undefined
+  const agent = (part.providerMetadata as Record<string, unknown>).agent
+  return agent && typeof agent === 'object' && !Array.isArray(agent) ? (agent as Record<string, unknown>) : undefined
 }
 
 export function applyAgentStreamUpdates(messages: AgentUIMessage[], updates: ReadonlyMap<string, AgentUIMessage>) {

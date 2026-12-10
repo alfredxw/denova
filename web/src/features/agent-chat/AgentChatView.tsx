@@ -395,6 +395,23 @@ export function AgentChatView({
     }
   }, [openSessionTab, refreshProjects, t])
 
+  const openBranchedSessionInProject = useCallback(
+    (project: AgentChatProject, session: AgentChatSession, group: AgentChatGroupId = 'primary') => {
+      setProjects((current) => current.map((candidate) => (
+        candidate.id !== project.id
+          ? candidate
+          : {
+              ...candidate,
+              total: candidate.sessions.some((existing) => existing.id === session.id) ? candidate.total : candidate.total + 1,
+              sessions: [session, ...candidate.sessions.filter((existing) => existing.id !== session.id)],
+            }
+      )))
+      openSessionTab(project, session, group)
+      void refreshProjects()
+    },
+    [openSessionTab, refreshProjects],
+  )
+
   const commitDraftSession = useCallback(
     (projectID: string, tabId: string, message: string) => {
       setWorkbench((current) => {
@@ -896,6 +913,7 @@ export function AgentChatView({
               onCreateSession={(_title, customAgentId) => customAgentId === undefined
                 ? openDraftSessionInProject(project, group)
                 : openConfiguredSessionInProject(project, customAgentId, group)}
+              onBranchSession={(session) => openBranchedSessionInProject(project, session, group)}
               onTerminalSessionEstablished={(tabID, session) => bindTerminalSession(project.id, tabID, session)}
               onTerminalTitleChange={(tabID, title) => updateTerminalTitle(project.id, tabID, title)}
               onTerminalStatusChange={handleTerminalStatusChange}

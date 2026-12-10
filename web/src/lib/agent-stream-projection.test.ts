@@ -74,4 +74,63 @@ describe('Agent display stream projection', () => {
     expect(messages).toHaveLength(3)
     expect(messages[2].parts[0]).toMatchObject({ data: { status: 'resolved' } })
   })
+
+  it('tags only committed root replies with canonical_message_id without adding activity rows', () => {
+    const projection = new AgentStreamProjection()
+    projection.consume({ type: 'start', messageId: 'run-1', messageMetadata: { run_id: 'run-1' } })
+    projection.consume({ type: 'text-start', id: 'progress', providerMetadata: { agent: { run_id: 'run-1', display_phase: 'candidate' } } })
+    projection.consume({ type: 'text-delta', id: 'progress', delta: 'Checking files...' })
+    projection.consume({ type: 'text-end', id: 'progress' })
+    projection.consume({ type: 'text-start', id: 'child', providerMetadata: { agent: { run_id: 'run-1', subagent: true, subagent_session_id: 'sub-1' } } })
+    projection.consume({ type: 'text-delta', id: 'child', delta: 'Child notes' })
+    projection.consume({ type: 'text-end', id: 'child' })
+    projection.consume({ type: 'text-start', id: 'final', providerMetadata: { agent: { run_id: 'run-1', display_phase: 'candidate' } } })
+    projection.consume({ type: 'text-delta', id: 'final', delta: 'Final answer.' })
+    projection.consume({ type: 'text-end', id: 'final' })
+    let messages = applyAgentStreamUpdates([], projection.takeUpdates())
+
+    // Commit arrives in a later flush batch and tags only the latest root text message.
+    projection.consume({
+      type: 'data-agent-activity',
+      id: 'agent_output_committed-run-1',
+      data: { event: 'agent_output_committed', message_id: 'agent-message-final', run_id: 'run-1', agent_cycle: 1 },
+    })
+    projection.consume({ type: 'finish' })
+    messages = applyAgentStreamUpdates(messages, projection.takeUpdates())
+
+    const views = buildAgentMessageViews(messages)
+    expect(views).toHaveLength(3)
+    expect(views[0].metadata.canonical_message_id).toBeUndefined()
+    expect(views[1].metadata.canonical_message_id).toBeUndefined()
+    expect(views[2].metadata.canonical_message_id).toBe('agent-message-final')
+    expect(views[2].metadata.display_phase).toBe('final')
+  })
+
+  it('tags steered prior output and final output independently while leaving aborted output untagged', () => {
+    const projection = new AgentStreamProjection()
+    projection.consume({ type: 'start', messageId: 'op-1', messageMetadata: { run_id: 'op-1' } })
+    projection.consume({ type: 'text-start', id: 'part-1', providerMetadata: { agent: { run_id: 'op-1' } } })
+    projection.consume({ type: 'text-delta', id: 'part-1', delta: 'Before steer.' })
+    projection.consume({ type: 'text-end', id: 'part-1' })
+    projection.consume({
+      type: 'data-agent-activity',
+      id: 'commit-1',
+      data: { event: 'agent_output_committed', message_id: 'op-1-output-before-1', run_id: 'op-1' },
+    })
+    projection.consume({
+      type: 'data-agent-activity',
+      id: 'steer-1',
+      data: { event: 'agent_guidance_delivered', message: 'Switch tone.' },
+    })
+    projection.consume({ type: 'text-start', id: 'part-2', providerMetadata: { agent: { run_id: 'op-1' } } })
+    projection.consume({ type: 'text-delta', id: 'part-2', delta: 'Aborted draft' })
+    projection.consume({ type: 'abort' })
+    const messages = applyAgentStreamUpdates([], projection.takeUpdates())
+    const views = buildAgentMessageViews(messages)
+    expect(views.map((view) => [view.kind, view.content, view.metadata.canonical_message_id])).toEqual([
+      ['assistant', 'Before steer.', 'op-1-output-before-1'],
+      ['user', 'Switch tone.', undefined],
+      ['assistant', 'Aborted draft', undefined],
+    ])
+  })
 })

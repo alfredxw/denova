@@ -29,6 +29,8 @@ func TestSessionConversationBoundaryCommitsPublicHashesIdempotently(t *testing.T
 	}
 	conversation := agentconversation.NewSessionConversationForAgent(sess, nil, options.AgentKind)
 	inputCallbacks := 0
+	var committedMessageID, committedRunID string
+	var committedCycle int
 	attachment := agentschema.Attachment{ID: "att_0123456789abcdef0123456789abcdef", Name: "reference.png", MediaType: "image/png", Size: 8, Path: "/state/reference.png", SHA256: "digest"}
 	chatRequest := agentchat.ChatRequest{CommandID: "command-1", Message: "first request", AttachedFiles: []agentschema.Attachment{attachment}}
 	committer, err := NewSessionConversationCommitter(SessionCommitterConfig{
@@ -39,6 +41,9 @@ func TestSessionConversationBoundaryCommitsPublicHashesIdempotently(t *testing.T
 				inputCallbacks++
 				return nil
 			},
+		},
+		OnOutputCommitted: func(messageID, runID string, cycle int) {
+			committedMessageID, committedRunID, committedCycle = messageID, runID, cycle
 		},
 	})
 	if err != nil {
@@ -83,5 +88,11 @@ func TestSessionConversationBoundaryCommitsPublicHashesIdempotently(t *testing.T
 	if len(history) != 2 || history[0].Content != "first request" || history[1].Content != "answer" ||
 		len(history[0].Attachments) != 1 || history[0].Attachments[0] != attachment {
 		t.Fatalf("session history=%#v", history)
+	}
+	if committedMessageID == "" || committedMessageID != history[1].ID || committedRunID != "run-1" || committedCycle != 1 {
+		t.Fatalf("OnOutputCommitted = (%q, %q, %d), want (%q, run-1, 1)", committedMessageID, committedRunID, committedCycle, history[1].ID)
+	}
+	if !history[1].Canonical {
+		t.Fatal("committed assistant reply should be marked Canonical")
 	}
 }

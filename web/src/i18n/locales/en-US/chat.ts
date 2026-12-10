@@ -72,6 +72,7 @@ const chat = {
   'chat.sessionRail.manage': 'Manage all sessions',
   'chat.sessionRail.loadFailed': 'Failed to load sessions',
   'chat.sessionRail.createFailed': 'Failed to create session',
+  'chat.sessionRail.branchFailed': 'Failed to create conversation branch',
   'chat.sessionHistory.open': 'Chat history',
   'chat.sessionHistory.all': 'All chats',
   'chat.teller': 'Narrative',

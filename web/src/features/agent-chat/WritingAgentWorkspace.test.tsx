@@ -22,7 +22,7 @@ vi.mock('./api', () => ({
 }))
 
 vi.mock('./AgentChatConversationTab', () => ({
-  AgentChatConversationTab: ({ sessionId, draft, active, host, onCreateSession, onRunningChange, onDraftCommitted, projectId }: {
+  AgentChatConversationTab: ({ sessionId, draft, active, host, onCreateSession, onBranchSession, onRunningChange, onDraftCommitted, projectId }: {
     sessionId: string
     draft?: boolean
     active: boolean
@@ -30,6 +30,7 @@ vi.mock('./AgentChatConversationTab', () => ({
     onRunningChange?: (projectId: string, sessionId: string, running: boolean) => void
     onDraftCommitted?: (message: string) => void
     onCreateSession: (title?: string, customAgentId?: string) => void | Promise<void>
+    onBranchSession?: (session: { id: string; title: string; created_at: string; updated_at: string; message_count: number; running: boolean; active: boolean }) => void
     host?: {
       sessionRailVisible: boolean
       onSessionRailVisibleChange: (visible: boolean) => void
@@ -59,6 +60,22 @@ vi.mock('./AgentChatConversationTab', () => ({
           ) : null}
           <button type="button" onClick={() => void onCreateSession()}>新建会话</button>
           <button type="button" onClick={() => void onCreateSession(undefined, 'focused-editor')}>切换自定义 Agent</button>
+          {onBranchSession ? (
+            <button
+              type="button"
+              onClick={() => onBranchSession({
+                id: 'session-branch-1',
+                title: 'Running draft（分支）',
+                created_at: '2026-08-26T10:10:00Z',
+                updated_at: '2026-08-26T10:10:00Z',
+                message_count: 2,
+                running: false,
+                active: false,
+              })}
+            >
+              从此处分支
+            </button>
+          ) : null}
         </>
       ) : null}
     </div>
@@ -249,5 +266,17 @@ describe('WritingAgentWorkspace', () => {
     expect(getAgentChatProjects).toHaveBeenCalledWith('book-a')
     expect(window.localStorage.getItem('nova.writingAgent.activeSession.v1:book-a')).toBe('session-a')
     expect(window.localStorage.getItem('nova.writingAgent.activeSession.v1:configuration:book-a')).toBe('session-b')
+  })
+
+  it('mounts and activates a newly branched conversation in the writing dock', async () => {
+    const user = userEvent.setup()
+    renderWorkspace()
+
+    expect(await screen.findByTestId('conversation:session-a')).toHaveTextContent('active')
+    await user.click(screen.getByRole('button', { name: '从此处分支' }))
+
+    expect(await screen.findByTestId('conversation:session-branch-1')).toHaveTextContent('active')
+    expect(screen.getByTestId('conversation:session-a')).toHaveTextContent('hidden')
+    expect(screen.getByRole('button', { name: '切换到会话 Running draft（分支），空闲' })).toBeInTheDocument()
   })
 })

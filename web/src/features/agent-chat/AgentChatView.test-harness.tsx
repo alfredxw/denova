@@ -11,11 +11,13 @@ import type { TerminalSessionInfo } from './terminal/api'
 vi.mock('./api', () => ({
   addAgentChatProject: vi.fn(),
   archiveAgentChatProject: vi.fn(),
+  branchAgentChatSession: vi.fn(),
   createAgentChatSession: vi.fn(),
   deleteAgentChatSession: vi.fn(),
   getAgentChatHistory: vi.fn(),
   getAgentChatActivity: vi.fn().mockResolvedValue([]),
   getAgentChatProjects: vi.fn(),
+  notifyAgentChatProjectUpdated: vi.fn(),
   relinkAgentChatProject: vi.fn(),
   renameAgentChatSession: vi.fn(),
   selectAgentChatProjectDirectory: vi.fn(),
@@ -52,6 +54,7 @@ vi.mock('./AgentChatConversationTab', () => ({
     onReviewFeedbackOpen,
     onWorkspaceChanged,
     onSubAgentSessionOpen,
+    onBranchSession,
   }: {
     workspace: string
     sessionId: string
@@ -67,6 +70,7 @@ vi.mock('./AgentChatConversationTab', () => ({
     onReviewFeedbackOpen?: (selection: unknown, comment: unknown) => void
     onWorkspaceChanged?: (workspace: string, paths: string[], metadata: WorkspaceChangeMetadata) => void
     onSubAgentSessionOpen?: (target: { parentSessionId: string; sessionKey: string; name: string }) => void
+    onBranchSession?: (session: { id: string; title: string; created_at: string; updated_at: string; message_count: number; running: boolean; active: boolean }) => void
   }) => {
     const selection = reviewFeedback?.[0]
     const comment = selection?.comments[0]
@@ -87,6 +91,22 @@ vi.mock('./AgentChatConversationTab', () => ({
         <button type="button" onClick={() => onSubAgentSessionOpen?.({ parentSessionId: sessionId, sessionKey: 'child-session', name: 'Researcher' })}>
           open child Agent
         </button>
+        {onBranchSession && !draft ? (
+          <button
+            type="button"
+            onClick={() => onBranchSession({
+              id: 'session-branch-1',
+              title: 'Chat A（分支）',
+              created_at: '2026-08-26T10:10:00Z',
+              updated_at: '2026-08-26T10:10:00Z',
+              message_count: 2,
+              running: false,
+              active: false,
+            })}
+          >
+            branch conversation
+          </button>
+        ) : null}
       </div>
     )
   },

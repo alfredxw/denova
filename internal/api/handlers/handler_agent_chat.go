@@ -27,6 +27,12 @@ type agentChatSessionCreateRequest struct {
 	CustomAgentID *string `json:"custom_agent_id"`
 }
 
+type agentChatSessionBranchRequest struct {
+	SessionID string `json:"session_id"`
+	MessageID string `json:"message_id"`
+	Title     string `json:"title"`
+}
+
 type agentChatSessionRequest struct {
 	SessionID string `json:"session_id"`
 }
@@ -234,6 +240,45 @@ func (h *Handlers) HandleAgentChatSessionCreate(ctx context.Context, c *app.Requ
 		return
 	}
 	writeJSON(c, consts.StatusOK, sess)
+}
+
+func (h *Handlers) HandleAgentChatSessionBranch(ctx context.Context, c *app.RequestContext) {
+	scope, ok := requireProjectScope(c)
+	if !ok {
+		return
+	}
+	var req agentChatSessionBranchRequest
+	if err := c.BindJSON(&req); err != nil {
+		writeErrorKey(c, consts.StatusBadRequest, "api.common.invalidBody")
+		return
+	}
+	sessionID := strings.TrimSpace(req.SessionID)
+	messageID := strings.TrimSpace(req.MessageID)
+	if sessionID == "" || messageID == "" {
+		writeErrorKey(c, consts.StatusBadRequest, "api.common.invalidBody")
+		return
+	}
+	branched, err := h.app.AgentChat().BranchSession(ctx, agentchatapp.BranchSessionRequest{
+		ProjectID: scope.ProjectID,
+		SessionID: sessionID,
+		MessageID: messageID,
+		Title:     strings.TrimSpace(req.Title),
+		Locale:    requestLocale(c),
+	})
+	if err != nil {
+		slog.ErrorContext(ctx, "[agent-chat] branch conversation failed",
+			"project_id", scope.ProjectID, "session_id", sessionID, "message_id", messageID, "error", err)
+		switch {
+		case errors.Is(err, session.ErrSessionNotFound):
+			writeErrorKey(c, consts.StatusNotFound, "api.session.notFound")
+		case errors.Is(err, session.ErrBranchTargetNotFound):
+			writeErrorKey(c, consts.StatusNotFound, "api.session.branchTargetNotFound")
+		default:
+			writeErrorKey(c, consts.StatusInternalServerError, "api.session.branchFailed")
+		}
+		return
+	}
+	writeJSON(c, consts.StatusOK, branched)
 }
 
 func (h *Handlers) HandleAgentChatSessionRename(_ context.Context, c *app.RequestContext) {

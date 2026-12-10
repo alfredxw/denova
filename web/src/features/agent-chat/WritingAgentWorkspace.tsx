@@ -246,6 +246,19 @@ export function WritingAgentWorkspace(props: WritingAgentWorkspaceProps) {
     }
   }, [activeSessionId, createDraftSession, props.projectId, sessionPending, storeActiveSession, t])
 
+  const openBranchedSession = useCallback((branched: AgentChatSession) => {
+    const next = sortSessions([
+      branched,
+      ...sessionsRef.current.filter((session) => session.id !== branched.id),
+    ])
+    sessionsRef.current = next
+    setSessions(next)
+    setActiveSessionId(branched.id)
+    setMountedSessionIds((current) => current.includes(branched.id) ? current : [...current, branched.id])
+    setView('chat')
+    storeActiveSession(branched.id)
+  }, [storeActiveSession])
+
   const renameSession = useCallback(async (sessionId: string, title: string) => {
     const target = sessionsRef.current.find((session) => session.id === sessionId)
     if (target?.draft) {
@@ -447,6 +460,7 @@ export function WritingAgentWorkspace(props: WritingAgentWorkspaceProps) {
               <AgentChatConversationTab
                 page={props.page}
                 onCreateSession={createSession}
+                onBranchSession={openBranchedSession}
                 projectId={props.projectId}
                 projectType={props.projectType ?? 'book'}
                 workspace={props.workspace}

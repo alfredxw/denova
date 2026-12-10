@@ -62,7 +62,7 @@ func (e *StreamEncoder) WriteEvent(ev appsvc.AgentEvent) error {
 		if err := e.closeOpenContentFor(contentSource); err != nil {
 			return err
 		}
-	case "token_usage", "execution_summary":
+	case "token_usage", "execution_summary", "agent_output_committed":
 		if err := e.closeOpenContent(); err != nil {
 			return err
 		}

@@ -1,7 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, type ReactNode } from 'react'
 import type { AgentPanelProps, WritingComposerSettingsController } from '@/components/Chat/AgentPanel'
 import type { EditorFlushHandler } from '@/components/Editor/useEditorDraftPersistence'
-import type { AgentChatProjectType } from './api'
+import type { AgentChatProjectType, AgentChatSession } from './api'
 import type { ReviewFeedbackBatch, ReviewFeedbackComment, ReviewFeedbackSelection } from '@/features/changes/agent/ReviewFeedbackTray'
 import type { WorkspaceChangeMetadata } from '@/features/changes/types'
 import { useDocumentReview } from '@/features/document-review/use-document-review'
@@ -68,6 +68,7 @@ interface AgentChatTabContentProps {
   onOpenSubAgentSession: (parentTab: AgentChatAgentTab, target: AgentSubAgentSessionTarget) => void
   onDraftCommitted: (message: string) => void
   onCreateSession: AgentPanelProps['onCreateSession']
+  onBranchSession: (session: AgentChatSession) => void
   onTerminalSessionEstablished: (tabId: string, session: TerminalSessionInfo) => boolean
   onTerminalTitleChange: (tabId: string, title: string) => void
   onTerminalStatusChange: (tabId: string, status: AgentChatTerminalStatus | null) => void
@@ -108,6 +109,7 @@ export function AgentChatTabContent({
   onConversationStateChange,
   onOpenSubAgentSession,
   onCreateSession,
+  onBranchSession,
   onDraftCommitted,
   onTerminalSessionEstablished,
   onTerminalTitleChange,
@@ -190,6 +192,7 @@ export function AgentChatTabContent({
         <ToolNavigationProvider value={toolNavigation}>
         <AgentChatConversationTab
           onCreateSession={onCreateSession}
+          onBranchSession={onBranchSession}
           projectId={tab.projectId}
           projectType={projectType}
           workspace={tab.workspace}

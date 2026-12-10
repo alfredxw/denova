@@ -37,6 +37,7 @@ interface ChatMessageBase {
   run_id?: string
   agent_cycle?: number
   display_segment_id?: string
+  canonical_message_id?: string
   display_phase?: 'candidate' | 'progress' | 'final' | 'partial'
   agent_kind?: string
   agent_name?: string

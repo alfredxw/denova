@@ -943,4 +943,41 @@ describe('AgentChatView project workbenches', () => {
     await user.click(screen.getByRole('button', { name: 'open pending document feedback' }))
     await waitFor(() => expect(screen.getByTestId('review-target-page')).toHaveTextContent('lore|lin-chuan|lore-comment|2'))
   })
+
+  it('opens a branched conversation tab in the same workbench and keeps the original tab', async () => {
+    const user = userEvent.setup()
+    const projectA = project('/books/a', 'Project A', 'session-a', 'Chat A')
+    const branched = {
+      id: 'session-branch-1',
+      title: 'Chat A（分支）',
+      created_at: '2026-08-26T10:10:00Z',
+      updated_at: '2026-08-26T10:10:00Z',
+      message_count: 2,
+      running: false,
+      active: false,
+    }
+    vi.mocked(getAgentChatProjects)
+      .mockResolvedValueOnce([projectA])
+      .mockResolvedValue([{ ...projectA, total: 2, sessions: [branched, ...projectA.sessions] }])
+    persistWorkbenchState({
+      activeProjectId: projectA.id,
+      projects: {
+        [projectA.id]: {
+          tabs: [agentTabForProject('tab-a', projectA.id, projectA.path, 'session-a')],
+          activeTabIds: { primary: 'tab-a', secondary: null },
+          focusedGroup: 'primary',
+          secondaryVisible: false,
+        },
+      },
+    })
+
+    renderView(<AgentChatView composerSettings={{} as never} tellers={[]} imagePresets={[]} renderPage={() => null} renderReview={() => null} />)
+
+    expect(await screen.findByTestId('conversation:/books/a:session-a')).toHaveTextContent('active')
+    await user.click(screen.getByRole('button', { name: 'branch conversation' }))
+
+    expect(await screen.findByTestId('conversation:/books/a:session-branch-1')).toHaveTextContent('active')
+    expect(screen.getByTestId('conversation:/books/a:session-a')).toHaveTextContent('hidden')
+    await waitFor(() => expect(screen.getAllByText('Chat A（分支）').length).toBeGreaterThan(0))
+  })
 })

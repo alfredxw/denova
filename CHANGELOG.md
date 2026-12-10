@@ -12,6 +12,16 @@ Denova records major user-visible features, important compatibility or data chan
 
 ## [Unreleased]
 
+### Brief / 简要说明
+
+#### 中文
+
+- 新增聊天会话分支功能：支持在通用聊天与写作 Agent 中从任意已完成的回复一键创建独立新会话分支，继承截至该回复的对话历史、模型上下文与关联附件/工具产物，并与原会话完全隔离。
+
+#### English
+
+- Adds conversation branching in AgentChat and Writing Agent: create an independent branched conversation from any completed assistant reply, inheriting history, model context, and referenced attachments/tool artifacts up to that reply while keeping both threads isolated.
+
 ## [v0.9.0] - 2026-12-07
 
 ### Brief / 简要说明

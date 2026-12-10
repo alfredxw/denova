@@ -86,6 +86,12 @@ func (s *Session) readHistoryPageLocked(ctx context.Context, before, limit int) 
 		return HistoryPage{}, fmt.Errorf("patch session history page: %w", err)
 	}
 	pageEntries := temporary.History()
+	for index := range pageEntries {
+		entry := &pageEntries[index]
+		if entry.Canonical && isIncompleteExternalOutput(&s.projection.External, entry.RunID, entry.ID) {
+			entry.Canonical = false
+		}
+	}
 	start := end
 	if len(projection.positions) > 0 {
 		start = projection.positions[0]

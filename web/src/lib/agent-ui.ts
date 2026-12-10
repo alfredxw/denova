@@ -14,6 +14,7 @@ export interface AgentMessageMetadata {
   run_id?: string
   agent_cycle?: number
   display_segment_id?: string
+  canonical_message_id?: string
   agent_kind?: string
   agent_name?: string
   root_agent_name?: string
@@ -504,6 +505,7 @@ function agentMetadataFromProvider(metadata: unknown): AgentMessageMetadata {
 		run_id: readString(raw.run_id) || undefined,
 		agent_cycle: typeof raw.agent_cycle === 'number' ? raw.agent_cycle : undefined,
 		display_segment_id: readString(raw.display_segment_id) || undefined,
+		canonical_message_id: readString(raw.canonical_message_id) || undefined,
 		display_phase: readDisplayPhase(raw.display_phase),
     agent_kind: readString(raw.agent_kind) || undefined,
     agent_name: readString(raw.agent_name) || undefined,

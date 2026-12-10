@@ -98,10 +98,17 @@ func messageFromHistoryEntry(entry appsvc.AgentSessionHistoryEntry, index int) (
 		if entry.Content != "" {
 			parts = append(parts, textPart(entry.Content, "done", nil))
 		}
+		metadata := metadataFromHistoryEntry(entry)
+		if entry.Canonical {
+			if metadata == nil {
+				metadata = map[string]any{}
+			}
+			metadata["canonical_message_id"] = historyMessageID(entry, index)
+		}
 		return Message{
 			ID:       historyMessageID(entry, index),
 			Role:     "assistant",
-			Metadata: metadataFromHistoryEntry(entry),
+			Metadata: metadata,
 			Parts:    parts,
 		}, true
 	case "thinking":

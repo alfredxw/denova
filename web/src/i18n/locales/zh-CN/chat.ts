@@ -72,6 +72,7 @@ const chat = {
   'chat.sessionRail.manage': '管理全部会话',
   'chat.sessionRail.loadFailed': '加载会话失败',
   'chat.sessionRail.createFailed': '创建会话失败',
+  'chat.sessionRail.branchFailed': '创建会话分支失败',
   'chat.sessionHistory.open': '会话历史',
   'chat.sessionHistory.all': '所有会话',
   'chat.teller': '叙事',

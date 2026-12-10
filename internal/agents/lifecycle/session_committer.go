@@ -40,8 +40,9 @@ type SessionCommitterConfig struct {
 	Options      agentrun.Options
 	Request      agentchat.ChatRequest
 
-	ProjectOutput SessionOutputProjector
-	InputEffect   agentrun.InputCommitEffect
+	ProjectOutput     SessionOutputProjector
+	InputEffect       agentrun.InputCommitEffect
+	OnOutputCommitted func(messageID, runID string, cycle int)
 }
 
 type sessionConversationCommitter struct {
@@ -142,6 +143,12 @@ func (committer *sessionConversationCommitter) CommitOutput(
 	)
 	if err != nil {
 		return agentcanonical.OutputCommitReceipt{}, err
+	}
+	if committer.config.OnOutputCommitted != nil && receipt.MessageID != "" &&
+		projection.Message.Role == agentschema.Assistant && !projection.Metadata.SubAgent &&
+		!projection.Metadata.ContextOnly && len(projection.Message.ToolCalls) == 0 &&
+		(projection.Message.Content != "" || projection.Message.ReasoningContent != "") {
+		committer.config.OnOutputCommitted(receipt.MessageID, request.Identity.RunID, request.Identity.Cycle)
 	}
 	return agentcanonical.OutputCommitReceipt{
 		Revision: strconv.FormatUint(receipt.ContextRevision, 10), Transcript: projection.Transcript,

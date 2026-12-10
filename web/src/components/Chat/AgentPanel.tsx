@@ -145,6 +145,7 @@ export interface AgentPanelProps {
   isLoadingEarlierHistory: boolean
   fileSuggestions: string[]
   onCreateSession: (title?: string, customAgentId?: string) => void | Promise<void>
+  onCreateBranch?: (view: AgentMessageView) => void
   onSwitchSession: (id: string) => void | Promise<void>
   onRenameSession: (id: string, title: string) => void | Promise<void>
   onDeleteSession: (id: string) => void | Promise<void>
@@ -244,6 +245,7 @@ function AgentPanelComponent({
   isLoadingEarlierHistory,
   fileSuggestions,
   onCreateSession,
+  onCreateBranch,
   onSwitchSession,
   onRenameSession,
   onDeleteSession,
@@ -655,6 +657,7 @@ function AgentPanelComponent({
     isLoadingEarlierMessages: isLoadingEarlierHistory,
     onLoadEarlierMessages: onLoadEarlierHistory,
     timelineAttachments,
+    onCreateBranch,
     onOpenSubAgentSession: openSubAgentSession,
     onInsertIllustration,
     activeSubAgentSessionKey: activeSubAgentSession?.parentSessionId === activeSessionId

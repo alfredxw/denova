@@ -32,7 +32,9 @@ func (operation *Operation) PrepareSteer(ctx context.Context, guidance Guidance)
 			output = operation.output.String()[operation.committedOutput:outputEnd]
 			operation.mu.Unlock()
 		}
+		priorMessageID := ""
 		err := operation.request.Session.UpdateExternal(ctx, operation.request.Revision, func(state session.ExternalState) (session.ExternalTransaction, error) {
+			priorMessageID = ""
 			if _, err := operation.owned(state); err != nil {
 				return session.ExternalTransaction{}, err
 			}
@@ -40,9 +42,10 @@ func (operation *Operation) PrepareSteer(ctx context.Context, guidance Guidance)
 				externaljournal.DeliveredGuidance{CommandID: guidance.Request.CommandID, MessageID: prepared.Metadata.MessageID, Count: guidance.Count})
 			change := session.ExternalTransaction{Records: []externaljournal.Record{record}, Message: &prepared.Message, Metadata: prepared.Metadata}
 			if output != "" {
+				priorMessageID = fmt.Sprintf("%s-output-before-%d", operation.id, guidance.Count)
 				change.PriorOutput = &session.ExternalPriorOutput{
 					Text: output, Metadata: session.MessageMetadata{
-						MessageID: fmt.Sprintf("%s-output-before-%d", operation.id, guidance.Count),
+						MessageID: priorMessageID,
 						RunID:     operation.id, AgentOperationID: operation.id, AgentCommandID: operation.request.CommandID,
 						AgentCycle: 1, AgentKind: state.Config.AgentKind,
 					},
@@ -58,6 +61,12 @@ func (operation *Operation) PrepareSteer(ctx context.Context, guidance Guidance)
 			}
 			operation.request.Input.Attachments = append(operation.request.Input.Attachments, prepared.Input.Attachments...)
 			operation.mu.Unlock()
+			if priorMessageID != "" {
+				operation.send(agentrun.Event{Type: "agent_output_committed", Data: map[string]any{
+					"message_id":  priorMessageID,
+					"agent_cycle": 1,
+				}})
+			}
 			if guidance.StartsNewReply && !prepared.Metadata.ContextOnly {
 				message := prepared.Metadata.DisplayContent
 				if message == "" {

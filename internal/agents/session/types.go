@@ -48,6 +48,10 @@ const (
 type HistoryEntry struct {
 	Type string `json:"type"`
 	ID   string `json:"id,omitempty"`
+	// Canonical marks a completed root assistant reply persisted as a canonical
+	// conversation message (eligible for conversation branching). Internal only;
+	// HTTP UI projection translates this into metadata.canonical_message_id.
+	Canonical bool `json:"-"`
 	// DisplaySegmentID distinguishes display transcript identity from a
 	// canonical message ID when both are projected as ordinary history rows.
 	DisplaySegmentID string                      `json:"display_segment_id,omitempty"`

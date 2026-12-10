@@ -117,3 +117,40 @@ it('keeps Run actions hidden when execution remains active between streamed part
   render(row(item, false))
   expect(screen.queryByRole('button', { name: 'Copy Run ID' })).not.toBeInTheDocument()
 })
+
+it('shows Create branch from here only on completed canonical assistant replies when idle', () => {
+  const onCreateBranch = vi.fn()
+  const canonicalView = buildAgentMessageViews([{
+    id: 'msg-1', role: 'assistant',
+    metadata: { run_id: 'run-1', display_phase: 'final', canonical_message_id: 'agent-message-1' },
+    parts: [{ type: 'text', text: 'Completed reply', state: 'done' }],
+  }])[0]
+  const partialView = buildAgentMessageViews([{
+    id: 'msg-2', role: 'assistant',
+    metadata: { run_id: 'run-2', display_phase: 'partial' },
+    parts: [{ type: 'text', text: 'Aborted reply', state: 'done' }],
+  }])[0]
+  const renderRow = (view: typeof canonicalView, streaming: boolean) => (
+    <AgentChatListRow
+      item={{ kind: 'message', key: view.key, view, sourceIndex: 0 }}
+      executionTimings={new Map()}
+      isStreaming={streaming}
+      tailFollowActive={false}
+      subAgentPresentation="card"
+      highlightDialogue={false}
+      onCreateBranch={onCreateBranch}
+    />
+  )
+
+  const { rerender } = render(renderRow(canonicalView, false))
+  fireEvent.click(screen.getByRole('button', { name: 'Create branch from here' }))
+  expect(onCreateBranch).toHaveBeenCalledWith(canonicalView)
+
+  // Hidden while streaming.
+  rerender(renderRow(canonicalView, true))
+  expect(screen.queryByRole('button', { name: 'Create branch from here' })).not.toBeInTheDocument()
+
+  // Hidden for non-canonical (aborted/partial) replies even when idle.
+  rerender(renderRow(partialView, false))
+  expect(screen.queryByRole('button', { name: 'Create branch from here' })).not.toBeInTheDocument()
+})

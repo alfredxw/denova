@@ -15,6 +15,10 @@ import (
 // canonical Agent facts when projecting that page instead of requiring a live
 // display task or writing a second authoritative answer.
 func applyJournalAskAnswers(entries []HistoryEntry, projection *sessionjournal.Projection, journal *conversationjournal.Journal) error {
+	return applyJournalAskAnswersThrough(entries, projection, journal, 0)
+}
+
+func applyJournalAskAnswersThrough(entries []HistoryEntry, projection *sessionjournal.Projection, journal *conversationjournal.Journal, maxCursor conversationjournal.Cursor) error {
 	pending := make(map[string][]int)
 	for index, entry := range entries {
 		if entry.Ask != nil && entry.Ask.Status == AskPending {
@@ -30,6 +34,11 @@ func applyJournalAskAnswers(entries []HistoryEntry, projection *sessionjournal.P
 		for id, interaction := range stream.Recovery.Interactions {
 			if len(pending[id]) == 0 || interaction.Response == 0 {
 				continue
+			}
+			if maxCursor > 0 {
+				if location, ok := stream.Locations[interaction.Response]; ok && location.Cursor > maxCursor {
+					continue
+				}
 			}
 			record, err := projection.ReadRecord(context.Background(), journal, stream.Key, interaction.Response)
 			if err != nil {
