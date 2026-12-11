@@ -51,7 +51,20 @@ func TestWebSearchSettingsUpgradeRoundTripAndRemoval(t *testing.T) {
 	if err != nil || cleared.WebAccess.Perplexity != nil || cleared.WebAccess.DeepSeek.APIKey != "" {
 		t.Fatal("removed credentials survived persistence")
 	}
-	for _, patch := range []string{`{"web_access":{"search_provider":"unknown"}}`, `{"web_access":{"search_fallback":"tavily"}}`, `{"web_access":{"tavily":{"mode":"web"}}}`} {
+	aimlapi, err := ApplySettingsMergePatch(restored, json.RawMessage(`{"web_access":{"search_provider":"aimlapi","aimlapi":{"api_key":" am "}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteSettingsFile(path, aimlapi); err != nil {
+		t.Fatal(err)
+	}
+	if aimlapi, err = ReadSettingsFile(path); err != nil {
+		t.Fatal(err)
+	}
+	if runtime := ResolveWebAccessSettings(Merge(DefaultSettings(), aimlapi).WebAccess); runtime.SearchProvider != "aimlapi" || runtime.AIMLAPI == nil || runtime.AIMLAPI.APIKey != "am" || runtime.Tavily == nil || !reflect.DeepEqual(ResolveWebAccessConfig(runtime), runtime) {
+		t.Fatalf("AI/ML API search service lost fields: %+v", runtime)
+	}
+	for _, patch := range []string{`{"web_access":{"search_provider":"unknown"}}`, `{"web_access":{"search_fallback":"tavily"}}`, `{"web_access":{"tavily":{"mode":"web"}}}`, `{"web_access":{"aimlapi":{"mode":"fast"}}}`} {
 		if _, err := ApplySettingsMergePatch(restored, json.RawMessage(patch)); err == nil {
 			t.Fatalf("invalid routing accepted: %s", patch)
 		}

@@ -39,6 +39,8 @@ func newAPISearchProvider(name string, settings *config.SearchServiceSettings, c
 		if provider.mode == "" {
 			provider.mode = "basic"
 		}
+	case ProviderAIMLAPI:
+		provider.endpoint = "https://tools.aimlapi.com/v1/tools/run"
 	}
 	return provider
 }
@@ -82,6 +84,10 @@ func (provider *apiSearchProvider) Search(ctx context.Context, request providerS
 		if request.TimeRange != "" {
 			payload["time_range"] = request.TimeRange
 		}
+	case ProviderAIMLAPI:
+		// The web/search tool has a strict input schema without a recency
+		// filter, so TimeRange is not sent.
+		payload = map[string]any{"tool": "web/search", "input": map[string]any{"query": request.Query, "max_results": request.MaxResults}}
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
@@ -102,7 +108,8 @@ func (provider *apiSearchProvider) Search(ctx context.Context, request providerS
 		return nil, searchError("unavailable", "Search service connection failed. Check connectivity or retry later.")
 	}
 	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
+	// AI/ML API answers a completed tool run with 201 Created.
+	if response.StatusCode != http.StatusOK && (provider.name != ProviderAIMLAPI || response.StatusCode != http.StatusCreated) {
 		return nil, searchHTTPError(response.StatusCode)
 	}
 	data, err := io.ReadAll(io.LimitReader(response.Body, maxSearchAPIResponseBytes+1))
@@ -111,6 +118,16 @@ func (provider *apiSearchProvider) Search(ctx context.Context, request providerS
 	}
 	if len(data) > maxSearchAPIResponseBytes {
 		return nil, searchError("invalid_response", "Search service response exceeds the size limit.")
+	}
+	if provider.name == ProviderAIMLAPI {
+		var run struct {
+			IsError bool            `json:"is_error"`
+			Output  json.RawMessage `json:"output"`
+		}
+		if err := json.Unmarshal(data, &run); err != nil || run.IsError {
+			return nil, searchError("invalid_response", "Search service returned an invalid response.")
+		}
+		data = run.Output
 	}
 	var decoded struct {
 		Results *[]struct {
@@ -121,6 +138,7 @@ func (provider *apiSearchProvider) Search(ctx context.Context, request providerS
 			Content       string `json:"content"`
 			Date          string `json:"date"`
 			PublishedDate string `json:"published_date"`
+			PublishedAt   string `json:"published_at"`
 		} `json:"results"`
 	}
 	if err := json.Unmarshal(data, &decoded); err != nil || decoded.Results == nil {
@@ -137,6 +155,8 @@ func (provider *apiSearchProvider) Search(ctx context.Context, request providerS
 		case ProviderPerplexity:
 		case ProviderTavily:
 			summary, date = item.Content, item.PublishedDate
+		case ProviderAIMLAPI:
+			date = item.PublishedAt
 		}
 		results = append(results, SearchResult{Title: item.Title, URL: item.URL, Summary: summary, PublishedAt: date, Provider: provider.name})
 	}

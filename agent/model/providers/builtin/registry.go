@@ -219,6 +219,7 @@ func providerPresets() ([]providers.ProviderPreset, error) {
 				Location: providers.SessionKeyLocationHeader, Name: "X-Session-Id",
 			}),
 		},
+		{ID: "aimlapi", Name: "AI/ML API", DefaultProtocol: providers.ProtocolOpenAIChatCompletions, Endpoints: chatEndpoint("https://api.aimlapi.com/v1")},
 		{ID: "moonshot", Name: "Moonshot AI", DefaultProtocol: providers.ProtocolOpenAIChatCompletions, Endpoints: chatEndpoint("https://api.moonshot.ai/v1")},
 		{ID: "alibaba", Name: "Alibaba Cloud Model Studio", DefaultProtocol: providers.ProtocolOpenAIChatCompletions, Endpoints: chatEndpoint("https://coding-intl.dashscope.aliyuncs.com/v1")},
 		{ID: "zhipu", Name: "Zhipu AI", DefaultProtocol: providers.ProtocolOpenAIChatCompletions, Endpoints: chatEndpoint("https://open.bigmodel.cn/api/coding/paas/v4")},
