@@ -15,16 +15,6 @@ import (
 	"github.com/cloudwego/hertz/pkg/protocol/consts"
 )
 
-type askAnswerRequest struct {
-	SessionID string                  `json:"session_id,omitempty"`
-	Answers   []appsvc.AgentAskAnswer `json:"answers"`
-}
-
-type askCancelRequest struct {
-	SessionID string `json:"session_id,omitempty"`
-	Reason    string `json:"reason,omitempty"`
-}
-
 func (h *Handlers) HandleInteractiveAskAnswer(ctx context.Context, c *app.RequestContext) {
 	h.handleInteractiveAsk(ctx, c, "answered")
 }
@@ -52,40 +42,6 @@ func (h *Handlers) handleInteractiveAsk(ctx context.Context, c *app.RequestConte
 		return
 	}
 	result, err := h.app.ResolveInteractiveAsk(ctx, request.StoryID, request.BranchID, strings.TrimSpace(c.Param("ask_id")), status, request.Answers, request.Reason)
-	if err != nil {
-		writeAskResolutionError(ctx, c, err)
-		return
-	}
-	writeJSON(c, consts.StatusOK, result)
-}
-
-func (h *Handlers) HandleSessionAskAnswer(ctx context.Context, c *app.RequestContext) {
-	if !h.requireWorkspace(c) {
-		return
-	}
-	var request askAnswerRequest
-	if err := c.BindJSON(&request); err != nil {
-		writeErrorKey(c, consts.StatusBadRequest, "api.common.invalidBody")
-		return
-	}
-	result, err := h.app.AnswerSessionAsk(ctx, request.SessionID, strings.TrimSpace(c.Param("ask_id")), request.Answers)
-	if err != nil {
-		writeAskResolutionError(ctx, c, err)
-		return
-	}
-	writeJSON(c, consts.StatusOK, result)
-}
-
-func (h *Handlers) HandleSessionAskCancel(ctx context.Context, c *app.RequestContext) {
-	if !h.requireWorkspace(c) {
-		return
-	}
-	var request askCancelRequest
-	if err := c.BindJSON(&request); err != nil {
-		writeErrorKey(c, consts.StatusBadRequest, "api.common.invalidBody")
-		return
-	}
-	result, err := h.app.CancelSessionAsk(ctx, request.SessionID, strings.TrimSpace(c.Param("ask_id")), request.Reason)
 	if err != nil {
 		writeAskResolutionError(ctx, c, err)
 		return

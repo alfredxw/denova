@@ -71,7 +71,9 @@ func TestInlineEditStreamRoundtripAndSessionIsolation(t *testing.T) {
 	}
 
 	server := NewServer(application, "0")
-	beforeHistoryResp := performJSONRequest(t, server, http.MethodGet, "/api/session/messages", nil)
+	sessionID := activeWritingSessionID(t, application)
+	messagesPath := agentChatBasePath(application) + "/session/messages?session_id=" + sessionID
+	beforeHistoryResp := performJSONRequest(t, server, http.MethodGet, messagesPath, nil)
 	if beforeHistoryResp.Code != http.StatusOK {
 		t.Fatalf("read chat history before inline edit: status=%d body=%s", beforeHistoryResp.Code, beforeHistoryResp.Body.String())
 	}
@@ -111,7 +113,7 @@ func TestInlineEditStreamRoundtripAndSessionIsolation(t *testing.T) {
 		}
 	}
 
-	afterHistoryResp := performJSONRequest(t, server, http.MethodGet, "/api/session/messages", nil)
+	afterHistoryResp := performJSONRequest(t, server, http.MethodGet, messagesPath, nil)
 	if afterHistoryResp.Code != http.StatusOK {
 		t.Fatalf("read chat history after inline edit: status=%d", afterHistoryResp.Code)
 	}

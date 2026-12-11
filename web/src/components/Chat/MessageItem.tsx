@@ -169,9 +169,9 @@ function MessageItemContent({ projectId = '', message, assistantPresentation = '
       if (message.streaming === true) {
         return <ToolExecutionBlock message={message} showAgentSource={showAgentSource} onResolve={onResolveAsk} onLayoutChange={onInteractiveCardLayoutChange} onOpenSubAgentSession={openTaskSubAgentSession} />
       }
-      // A completed AI SDK dynamic-tool part contains both call and result
-      // phases. Result refinement must win for interactive media when no richer
-      // data part is available (for example after reopening Writing history).
+      // A completed tool timeline item contains both call and result phases.
+      // Result refinement must win for interactive media when no richer
+      // interactive_image item is available (for example after reopening Writing history).
       if (message.status !== 'running' && message.status !== 'cancelled' && toolResultRenderer(message) === 'interactive_media') {
         return <InteractiveImageBlock message={message} projectId={projectId} />
       }

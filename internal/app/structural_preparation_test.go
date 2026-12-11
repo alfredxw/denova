@@ -4,15 +4,23 @@ import (
 	"context"
 	"testing"
 
+	agentchatapp "denova/internal/app/agentchat"
 	"denova/internal/interactive"
 )
 
 func TestManualContextRemovalPreparesFreshWritingAndGameSessions(t *testing.T) {
 	application := newExecutionProfileTestApp(t)
 	ctx := context.Background()
+	application.mu.RLock()
+	projectID := application.cfg.ProjectID
+	sessionID := application.session.ID
+	application.mu.RUnlock()
 	// The application drains and closes the previous Agent binding before each
 	// maintenance operation, including an operation with no checkpoint to remove.
-	removed, err := application.RemoveContextCompactionCommand(ctx, "remove-empty-writing-checkpoint")
+	removed, err := application.AgentChat().RemoveContextCompaction(ctx, agentchatapp.Binding{
+		ProjectID: projectID,
+		SessionID: sessionID,
+	}, "remove-empty-writing-checkpoint")
 	if err != nil || removed {
 		t.Fatalf("fresh writing maintenance: removed=%t error=%v", removed, err)
 	}

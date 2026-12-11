@@ -75,13 +75,12 @@ export function upsertContextCompactionMessage(messages: AgentUIMessage[], next:
 }
 
 function contextCompactionData(message: AgentUIMessage): Record<string, unknown> | undefined {
-  const part = message.parts.find((candidate) => candidate.type === 'data-agent-context-compaction') as Record<string, unknown> | undefined
-  return part?.data && typeof part.data === 'object' && !Array.isArray(part.data) ? part.data as Record<string, unknown> : undefined
+  if (message.kind !== 'context_compaction') return undefined
+  return message.data && typeof message.data === 'object' && !Array.isArray(message.data) ? message.data : undefined
 }
 
 function contextCompactionPartID(message: AgentUIMessage) {
-  const part = message.parts.find((candidate) => candidate.type === 'data-agent-context-compaction') as Record<string, unknown> | undefined
-  return typeof part?.id === 'string' ? part.id : message.id
+  return message.id
 }
 
 function readString(value: unknown) {

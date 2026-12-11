@@ -1,6 +1,5 @@
-import type { UIMessageChunk } from 'ai'
 import { writeFile } from 'node:fs/promises'
-import type { AgentUIMessage } from '../../src/lib/agent-ui'
+import type { AgentTimelineItem, TimelineStreamEvent } from '../../src/lib/agent-ui'
 import { expect, test } from '../support/fixtures'
 import { createAndOpenBook } from '../support/api'
 import { openWritingAgent, submitAgentChatMessage } from '../support/agent-chat'
@@ -8,44 +7,84 @@ import { openWritingAgent, submitAgentChatMessage } from '../support/agent-chat'
 test('large tool loops do not clone completed results on subsequent stream chunks', async ({ page, request, context }) => {
   await createAndOpenBook(request, 'Large stream memory regression')
   // Count copied result characters rather than relying on a machine-specific
-  // RSS threshold. This reproduces the SDK snapshot amplification in a browser.
+  // RSS threshold. This verifies incremental projection avoids O(N^2) cloning.
   await page.addInitScript(() => {
     const original = window.structuredClone
     let copiedResultCharacters = 0
     Object.defineProperty(window, '__copiedAgentResultCharacters', { get: () => copiedResultCharacters })
     window.structuredClone = ((value: unknown, options?: StructuredSerializeOptions) => {
-      const message = value as { parts?: Array<{ type?: string; output?: unknown }> } | null
-      if (Array.isArray(message?.parts)) {
-        for (const part of message.parts) {
-          if (part.type === 'dynamic-tool' && typeof part.output === 'string') copiedResultCharacters += part.output.length
-        }
+      const item = value as { kind?: string; output?: unknown } | null
+      if (item?.kind === 'tool' && typeof item.output === 'string') {
+        copiedResultCharacters += item.output.length
       }
       return original(value, options)
     }) as typeof window.structuredClone
   })
-  const chunks: UIMessageChunk[] = [{ type: 'start', messageId: 'large-run', messageMetadata: { run_id: 'large-run' } }]
-  const history: AgentUIMessage[] = []
+  const frames: TimelineStreamEvent[] = []
+  const history: AgentTimelineItem[] = []
   const result = 'Chapter evidence. '.repeat(2400)
   for (let i = 0; i < 200; i++) {
     const toolCallId = `read-${i}`
-    chunks.push(
-      { type: 'tool-input-start', toolCallId, toolName: 'read' },
-      { type: 'tool-input-delta', toolCallId, inputTextDelta: JSON.stringify({ path: `chapter-${i}.md` }) },
-      { type: 'tool-input-available', toolCallId, toolName: 'read', input: { path: `chapter-${i}.md` } },
-      { type: 'tool-output-available', toolCallId, output: result },
+    const itemId = `tool:large-run:${toolCallId}`
+    const input = { path: `chapter-${i}.md` }
+    const inputText = JSON.stringify(input)
+    frames.push(
+      { event: 'item.delta', data: { id: itemId, kind: 'tool', tool_call_id: toolCallId, tool_name: 'read', input_delta: inputText, metadata: { run_id: 'large-run' } } },
+      {
+        event: 'item.upsert',
+        data: {
+          id: itemId,
+          kind: 'tool',
+          tool_call_id: toolCallId,
+          tool_name: 'read',
+          status: 'running',
+          streaming: false,
+          input_text: inputText,
+          input,
+          metadata: { run_id: 'large-run' },
+        },
+      },
+      {
+        event: 'item.upsert',
+        data: {
+          id: itemId,
+          kind: 'tool',
+          tool_call_id: toolCallId,
+          tool_name: 'read',
+          status: 'success',
+          streaming: false,
+          input_text: inputText,
+          input,
+          output: result,
+          metadata: { run_id: 'large-run' },
+        },
+      },
     )
-    history.push({ id: toolCallId, role: 'assistant', metadata: { run_id: 'large-run' }, parts: [{
-      type: 'dynamic-tool', toolName: 'read', toolCallId, state: 'output-available', input: { path: `chapter-${i}.md` }, output: result,
-    }] })
+    history.push({
+      id: itemId,
+      kind: 'tool',
+      tool_call_id: toolCallId,
+      tool_name: 'read',
+      status: 'success',
+      streaming: false,
+      input_text: inputText,
+      input,
+      output: result,
+      metadata: { run_id: 'large-run' },
+    })
   }
-  chunks.push({ type: 'text-start', id: 'answer' }, { type: 'text-delta', id: 'answer', delta: 'All 200 chapters read.' }, { type: 'text-end', id: 'answer' }, { type: 'finish' })
-  history.push({ id: 'answer', role: 'assistant', metadata: { run_id: 'large-run' }, parts: [{ type: 'text', text: 'All 200 chapters read.' }] })
+  frames.push(
+    { event: 'item.delta', data: { id: 'answer', kind: 'assistant', text_delta: 'All 200 chapters read.', metadata: { run_id: 'large-run' } } },
+    { event: 'item.complete', data: { id: 'answer', kind: 'assistant' } },
+    { event: 'turn.done', data: { reason: 'stop' } },
+  )
+  history.push({ id: 'answer', kind: 'assistant', text: 'All 200 chapters read.', streaming: false, metadata: { run_id: 'large-run' } })
   let submitted = false
-  await page.route(/\/api\/(?:projects\/[^/]+\/agent-chat\/)?chat$/, route => {
+  await page.route(/\/api\/projects\/[^/]+\/agent-chat\/chat$/, route => {
     submitted = true
     return route.fulfill({
-      headers: { 'content-type': 'text/event-stream', 'x-vercel-ai-ui-message-stream': 'v1' },
-      body: chunks.map(chunk => `data: ${JSON.stringify(chunk)}\n\n`).join('') + 'data: [DONE]\n\n',
+      headers: { 'content-type': 'text/event-stream' },
+      body: frames.map(frame => `event: ${frame.event}\ndata: ${JSON.stringify(frame.data)}\n\n`).join(''),
     })
   })
   // A settled stream reloads its canonical page. Keep the mocked durable lane

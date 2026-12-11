@@ -2,6 +2,7 @@ package conversationapp
 
 import (
 	"context"
+	"fmt"
 
 	agentchat "denova/internal/agents/chat"
 	agentcompaction "denova/internal/agents/context/compaction"
@@ -61,4 +62,19 @@ func (execution Execution) Compact(ctx context.Context, commandID string, option
 			return bounded, err
 		})
 	})
+}
+
+// RemoveCompaction removes an active Native compaction checkpoint so the full
+// canonical transcript is restored for subsequent turns.
+func (execution Execution) RemoveCompaction(ctx context.Context, commandID string, options agentrun.Options) (bool, error) {
+	if execution.external != nil {
+		return false, fmt.Errorf("external runtime compaction cannot be removed through Native checkpoint controls")
+	}
+	result, err := execution.runtime.ExecutionRuntime.ExecuteStructuralOperation(ctx, agentexecution.Cycle{
+		Definition:   execution.native.Definition,
+		Conversation: ProjectConversation(execution.runtime, agentchat.ChatRequest{}),
+		BookService:  execution.runtime.BookService,
+		Options:      options,
+	}, agentstructural.Spec{CommandID: commandID, Action: agentstructural.Remove})
+	return result.Removed, err
 }

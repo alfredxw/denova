@@ -444,7 +444,7 @@ func startOptions(
 	onVerified func([]agenttool.Mutation, agenttool.Verification),
 ) agentrun.Options {
 	traceID := strings.TrimSpace(active.policy.TraceID)
-	if traceID == "" {
+	if traceID == "" && active.task != nil {
 		traceID = active.task.ID()
 	}
 	options := runtimeOptions(active.binding, traceID)

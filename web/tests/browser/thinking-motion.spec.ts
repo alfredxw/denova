@@ -1,8 +1,9 @@
-import type { UIMessageChunk } from 'ai'
-import type { AgentUIMessage } from '../../src/lib/agent-ui'
+import type { AgentTimelineItem, TimelineStreamEvent } from '../../src/lib/agent-ui'
 import { expect, test } from '../support/fixtures'
 import { createAndOpenBook } from '../support/api'
 import { openWritingAgent } from '../support/agent-chat'
+
+const sseFrame = (frame: TimelineStreamEvent) => `event: ${frame.event}\ndata: ${JSON.stringify(frame.data)}\n\n`
 
 for (const theme of ['dark', 'light']) {
   test(`thinking word animation follows explicit full motion in ${theme}`, async ({ page, request }) => {
@@ -30,7 +31,7 @@ for (const theme of ['dark', 'light']) {
             listener = event => {
               const detail = (event as CustomEvent<string>).detail
               controller.enqueue(new TextEncoder().encode(detail))
-              if (detail.includes('data: [DONE]')) {
+              if (detail.includes('event: turn.done')) {
                 window.removeEventListener('test-thinking-motion', listener)
                 controller.close()
               }
@@ -42,22 +43,39 @@ for (const theme of ['dark', 'light']) {
       }
     })
     const reasoning = '**Motion evidence.**\n\n' + 'Long thinking remains readable while tools are toggled. '.repeat(180)
-    const chunks: UIMessageChunk[] = [
-      { type: 'start', messageId: 'motion-run', messageMetadata: { run_id: 'motion-run' } },
-      { type: 'tool-input-start', toolCallId: 'motion-tool', toolName: 'bash' },
-      { type: 'tool-input-available', toolCallId: 'motion-tool', toolName: 'bash', input: { command: 'echo motion-probe' } },
-      { type: 'tool-output-available', toolCallId: 'motion-tool', output: 'motion-probe' },
-      { type: 'reasoning-start', id: 'motion-thinking', providerMetadata: { agent: { display_segment_id: 'motion-thinking' } } },
-      { type: 'reasoning-delta', id: 'motion-thinking', delta: reasoning },
+    const frames: TimelineStreamEvent[] = [
+      {
+        event: 'item.upsert',
+        data: {
+          id: 'tool:motion-run:motion-tool',
+          kind: 'tool',
+          tool_call_id: 'motion-tool',
+          tool_name: 'bash',
+          status: 'success',
+          streaming: false,
+          input: { command: 'echo motion-probe' },
+          output: 'motion-probe',
+          metadata: { run_id: 'motion-run' },
+        },
+      },
+      {
+        event: 'item.delta',
+        data: {
+          id: 'motion-thinking',
+          kind: 'reasoning',
+          text_delta: reasoning,
+          metadata: { run_id: 'motion-run', display_segment_id: 'motion-thinking' },
+        },
+      },
     ]
     const stream = (route: import('@playwright/test').Route) => route.fulfill({
-      headers: { 'content-type': 'text/event-stream', 'x-vercel-ai-ui-message-stream': 'v1', 'x-test-thinking-motion': 'true' },
-      body: chunks.map(chunk => `data: ${JSON.stringify(chunk)}\n\n`).join(''),
+      headers: { 'content-type': 'text/event-stream', 'x-test-thinking-motion': 'true' },
+      body: frames.map(sseFrame).join(''),
     })
     // Resume one deterministic Native display stream without submitting commands.
     await page.route('**/chat/stream?*', stream)
     let settled = false
-    let history: AgentUIMessage[] = []
+    let history: AgentTimelineItem[] = []
     await page.route('**/session/messages?*', route => route.fulfill({ json: {
       messages: history, page: { has_more: false, total: history.length },
     } }))
@@ -92,24 +110,45 @@ for (const theme of ['dark', 'light']) {
       await expect(thinking.locator('[data-streamdown="strong"]')).toHaveText('Motion evidence.')
     }
     await page.evaluate(() => window.dispatchEvent(new CustomEvent('test-thinking-motion', {
-      detail: 'data: {"type":"reasoning-delta","id":"motion-thinking","delta":" Still streaming."}\n\n',
+      detail: 'event: item.delta\ndata: {"id":"motion-thinking","kind":"reasoning","text_delta":" Still streaming."}\n\n',
     })))
     await expect(thinking).toContainText('Still streaming.')
     await expect(thinking.locator('[data-sd-animate]')).toHaveCount(0)
     settled = true
-    history = [{ id: 'motion-run', role: 'assistant', metadata: { run_id: 'motion-run' }, parts: [
-      { type: 'dynamic-tool', toolCallId: 'motion-tool', toolName: 'bash', state: 'output-available', input: { command: 'echo motion-probe' }, output: 'motion-probe' },
-      { type: 'reasoning', text: reasoning + ' Still streaming.', state: 'done', providerMetadata: { agent: { display_segment_id: 'motion-thinking' } } },
-      { type: 'text', text: 'The result stays below the process.', state: 'done', providerMetadata: { agent: { display_segment_id: 'motion-final', display_phase: 'final' } } },
-    ] }]
+    history = [
+      {
+        id: 'tool:motion-run:motion-tool',
+        kind: 'tool',
+        tool_call_id: 'motion-tool',
+        tool_name: 'bash',
+        status: 'success',
+        streaming: false,
+        input: { command: 'echo motion-probe' },
+        output: 'motion-probe',
+        metadata: { run_id: 'motion-run' },
+      },
+      {
+        id: 'motion-thinking',
+        kind: 'reasoning',
+        text: reasoning + ' Still streaming.',
+        streaming: false,
+        metadata: { run_id: 'motion-run', display_segment_id: 'motion-thinking' },
+      },
+      {
+        id: 'motion-final',
+        kind: 'assistant',
+        text: 'The result stays below the process.',
+        streaming: false,
+        metadata: { run_id: 'motion-run', display_segment_id: 'motion-final', display_phase: 'final' },
+      },
+    ]
     await page.evaluate(() => window.dispatchEvent(new CustomEvent('test-thinking-motion', {
       detail: [
-        { type: 'reasoning-end', id: 'motion-thinking' },
-        { type: 'text-start', id: 'motion-final', providerMetadata: { agent: { display_segment_id: 'motion-final', display_phase: 'final' } } },
-        { type: 'text-delta', id: 'motion-final', delta: 'The result stays below the process.' },
-        { type: 'text-end', id: 'motion-final' },
-        { type: 'finish' },
-      ].map(chunk => `data: ${JSON.stringify(chunk)}\n\n`).join('') + 'data: [DONE]\n\n',
+        'event: item.complete\ndata: {"id":"motion-thinking","kind":"reasoning"}\n\n',
+        'event: item.delta\ndata: {"id":"motion-final","kind":"assistant","text_delta":"The result stays below the process.","metadata":{"run_id":"motion-run","display_segment_id":"motion-final","display_phase":"final"}}\n\n',
+        'event: item.complete\ndata: {"id":"motion-final","kind":"assistant"}\n\n',
+        'event: turn.done\ndata: {"reason":"stop"}\n\n',
+      ].join(''),
     })))
     await expect(page.locator('[data-action="stop"]').filter({ visible: true })).toHaveCount(0)
     await expect(thinking).toBeVisible()
@@ -126,16 +165,59 @@ for (const theme of ['dark', 'light']) {
 
 test('collapsing a process keeps pending approvals and failed tools visible', async ({ page, request }) => {
   await createAndOpenBook(request, 'Process attention')
-  await page.route('**/session/messages?*', route => route.fulfill({ json: {
-    messages: [{ id: 'attention-run', role: 'assistant', metadata: { run_id: 'attention-run' }, parts: [
-      { type: 'dynamic-tool', toolName: 'bash', toolCallId: 'done-call', state: 'output-available', input: { command: 'echo completed' }, output: 'Completed hidden operation' },
-      { type: 'dynamic-tool', toolName: 'bash', toolCallId: 'failed-call', state: 'output-error', input: { command: 'echo failed' }, errorText: 'Visible failed operation' },
-      { type: 'dynamic-tool', toolName: 'bash', toolCallId: 'approval-call', state: 'input-available', input: { command: 'echo approval' } },
-      { type: 'data-agent-ask', id: 'pending-approval', data: {
-        schema: 'ask.pending.v1', id: 'pending-approval', tool_call_id: 'approval-call', agent_kind: 'writer', kind: 'tool_approval', status: 'pending', questions: [],
+  const items: AgentTimelineItem[] = [
+    {
+      id: 'tool:attention-run:done-call',
+      kind: 'tool',
+      tool_call_id: 'done-call',
+      tool_name: 'bash',
+      status: 'success',
+      streaming: false,
+      input: { command: 'echo completed' },
+      output: 'Completed hidden operation',
+      metadata: { run_id: 'attention-run' },
+    },
+    {
+      id: 'tool:attention-run:failed-call',
+      kind: 'tool',
+      tool_call_id: 'failed-call',
+      tool_name: 'bash',
+      status: 'error',
+      streaming: false,
+      input: { command: 'echo failed' },
+      error_text: 'Visible failed operation',
+      metadata: { run_id: 'attention-run' },
+    },
+    {
+      id: 'tool:attention-run:approval-call',
+      kind: 'tool',
+      tool_call_id: 'approval-call',
+      tool_name: 'bash',
+      status: 'running',
+      streaming: false,
+      input: { command: 'echo approval' },
+      metadata: { run_id: 'attention-run' },
+    },
+    {
+      id: 'ask:pending-approval',
+      kind: 'ask',
+      status: 'running',
+      streaming: true,
+      metadata: { run_id: 'attention-run' },
+      data: {
+        schema: 'ask.pending.v1',
+        id: 'pending-approval',
+        tool_call_id: 'approval-call',
+        agent_kind: 'writer',
+        kind: 'tool_approval',
+        status: 'pending',
+        questions: [],
         approval: { tool_name: 'bash', command: 'echo approval', mode: 'ask', risk: 'low', rule_id: 'command-review', args_hash: 'approval-args' },
-      } },
-    ] }], page: { has_more: false, total: 1 },
+      },
+    },
+  ]
+  await page.route('**/session/messages?*', route => route.fulfill({ json: {
+    messages: items, page: { has_more: false, total: items.length },
   } }))
   await page.goto('/')
   await openWritingAgent(page)

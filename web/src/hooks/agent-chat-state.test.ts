@@ -8,26 +8,24 @@ it('keeps parallel questions ordered without duplicating rediscovered cards', ()
   for (const id of ['first', 'second', 'first']) appendDataMessage(update, 'data-agent-ask', { id, status: 'pending' })
   expect(messages).toHaveLength(2)
   appendDataMessage(update, 'data-agent-ask', { id: 'first', status: 'answered' })
-  expect(messages.flatMap(message => message.parts).map(part => 'data' in part ? part.data : null)).toEqual([{ id: 'first', status: 'answered' }, { id: 'second', status: 'pending' }])
+  expect(messages.map(message => message.data)).toEqual([{ id: 'first', status: 'answered' }, { id: 'second', status: 'pending' }])
 })
 
-it('marks action state on data-agent-proposed-plan parts', () => {
+it('marks action state on proposed_plan items', () => {
   const messages: AgentUIMessage[] = [{
     id: 'msg-plan',
-    role: 'assistant',
-    parts: [{
-      type: 'data-agent-proposed-plan',
-      id: 'plan-1',
-      data: { id: 'plan-1', content: 'Outline', status: 'pending' },
-    }],
+    kind: 'proposed_plan',
+    status: 'running',
+    data: { id: 'plan-1', content: 'Outline', status: 'pending' },
   }]
   const updated = markPlanUIMessageAction(
     messages,
-    { messageId: 'msg-plan', partId: 'plan-1', partIndex: 0, type: 'data-agent-proposed-plan' },
+    { messageId: 'msg-plan', partId: 'plan-1', partIndex: 0, type: 'proposed_plan' },
     'approved',
   )
-  expect(updated[0].parts[0]).toMatchObject({
-    type: 'data-agent-proposed-plan',
+  expect(updated[0]).toMatchObject({
+    kind: 'proposed_plan',
+    status: 'success',
     data: { id: 'plan-1', plan_action: 'approved', status: 'success' },
   })
 })

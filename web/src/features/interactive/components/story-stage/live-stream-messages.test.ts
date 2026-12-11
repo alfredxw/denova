@@ -18,11 +18,13 @@ describe('live tool input', () => {
     const updated = updateToolMessageInput(streaming, completeInput)
     const completed = completeToolMessage(updated, 'done')
 
-    expect(completed.parts[0]).toMatchObject({
-      state: 'output-available',
+    expect(completed).toMatchObject({
+      kind: 'tool',
+      status: 'success',
+      streaming: false,
       input: { path: 'chapters/ch01.md', content: 'draft' },
       output: 'done',
     })
-    expect(completed.parts[0]).not.toHaveProperty('inputText')
+    expect(completed).not.toHaveProperty('inputText')
   })
 })

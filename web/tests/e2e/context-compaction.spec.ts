@@ -119,10 +119,15 @@ for (const mode of ['Writing', 'Game'] as const) {
     } else {
       const dialog = await openAnalysis(page)
       await expect(dialog.getByText(/^第 \d+ 版摘要$/)).toBeVisible()
+      const remove = dialog.getByRole('button', { name: '移除压缩', exact: true })
+      await expect(remove).toBeVisible()
       await page.screenshot({ path: test.info().outputPath('writing-compaction.png') })
-      // Scoped AgentChat has no removal endpoint; it must not offer an action
-      // that silently returns false or targets the foreground Writing session.
-      await expect(dialog.getByRole('button', { name: '移除压缩', exact: true })).toHaveCount(0)
+      const restored = page.waitForResponse(response => response.request().method() === 'POST' && response.url().includes('/agent-chat/chat/context-analysis'))
+      await remove.click()
+      const analysis = await (await restored).json() as { compaction_active?: boolean; context_messages: unknown[] }
+      expect(analysis.compaction_active ?? false).toBe(false)
+      expect(JSON.stringify(analysis.context_messages)).toContain('Historical archive detail about the station.')
+      expect(JSON.stringify(analysis.context_messages)).toContain(evidence)
     }
   })
 }

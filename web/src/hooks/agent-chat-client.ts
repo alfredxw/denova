@@ -1,20 +1,6 @@
 import type { AgentPageContext } from '@/lib/api-client/types'
 import {
-  analyzeChatContext,
-  answerSessionAsk,
-  cancelSessionAsk,
-  createSession,
-  deleteSession,
-  executeCommand,
-  getActiveChatTask,
-  getMessagesPage,
-  getSessions,
-  recoverChatAgentRuntime,
-  removeChatContextCompaction,
-  renameSession,
-  submitChatCommand,
-  submitQueuedChatCommand,
-  switchSession,
+  createAgentCommandID,
   type ActiveChatTask,
   type AgentAskAnswer,
   type AgentAskResolution,
@@ -36,9 +22,8 @@ import type { AgentChatTransportOptions } from '@/lib/agent-ui'
 /**
  * API boundary consumed by one `useAgentChat` instance.
  *
- * Writing uses the foreground endpoints. AgentChat injects a project/session-bound
- * implementation, which lets multiple hook instances stream independently without
- * mutating the foreground Writing workspace.
+ * Every Writing and AgentChat conversation binds an immutable project/session
+ * client so multiple conversations stream independently.
  */
 export interface AgentChatClient {
   transportOptions?: AgentChatTransportOptions
@@ -84,25 +69,6 @@ export interface AgentChatClient {
   answerSessionAsk: (sessionId: string, askId: string, answers: AgentAskAnswer[]) => Promise<AgentAskResolution>
   cancelSessionAsk: (sessionId: string, askId: string, reason?: string) => Promise<AgentAskResolution>
   removeContextCompaction: (() => Promise<boolean>) | null
-}
-
-/** Default foreground Writing client. Kept as one stable object for hook dependencies. */
-export const writingAgentChatClient: AgentChatClient = {
-  getSessions,
-  getMessagesPage,
-  getActiveChatTask,
-  recoverChatAgentRuntime,
-  submitChatCommand,
-  submitQueuedChatCommand,
-  executeCommand,
-  analyzeChatContext,
-  createSession,
-  switchSession,
-  renameSession,
-  deleteSession,
-  answerSessionAsk,
-  cancelSessionAsk,
-  removeContextCompaction: removeChatContextCompaction,
 }
 
 /** Build an immutable project/session API binding for one AgentChat conversation tab. */
@@ -249,9 +215,17 @@ export function createProjectAgentChatClient(projectId: string, sessionId: strin
         headers: jsonHeaders,
         body: JSON.stringify({ ...scope, reason }),
       }),
-    // Provider compaction cannot be removed through Native checkpoint controls.
-    // Never target a different foreground conversation as a fallback.
-    removeContextCompaction: null,
+    removeContextCompaction: async () => {
+      const query = new URLSearchParams({
+        session_id: sessionId,
+        command_id: createAgentCommandID(),
+      })
+      const data = await requestJSON<{ removed?: boolean }>(
+        `${basePath}/chat/context-compaction/active?${query.toString()}`,
+        { method: 'DELETE' },
+      )
+      return data.removed === true
+    },
   }
 }
 

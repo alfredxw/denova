@@ -1,19 +1,14 @@
 import { expect, test } from '../support/fixtures'
-import { createAndOpenBook, createStartedStory } from '../support/api'
+import { createAgentChatSession, createAndOpenBook, createStartedStory } from '../support/api'
 
 for (const product of ['writing', 'game'] as const) {
   // Recovery behavior is shared across presentation variants. Each product
   // still covers narrow/wide layouts, dark/light themes and both languages.
   for (const [theme, width] of [['dark', 390], ['light', 1440]] as const) {
     test(`${product} paused verification remains usable in ${theme} at ${width}px`, async ({ page, request }) => {
-      await createAndOpenBook(request, `Recovery ${product} ${theme} ${width}`)
+      const book = await createAndOpenBook(request, `Recovery ${product} ${theme} ${width}`)
       if (product === 'game') await createStartedStory(request, 'A preserved story')
-      else {
-        const created = await request.post('/api/sessions', { data: { title: 'Preserved Writing session' } })
-        expect(created.ok()).toBe(true)
-        const { id } = await created.json()
-        expect((await request.post('/api/sessions/switch', { data: { id } })).ok()).toBe(true)
-      }
+      else await createAgentChatSession(request, book.projectId, 'Preserved Writing session')
       const english = theme === 'light'
       const language = english ? 'en-US' : 'zh-CN'
       const settings = await (await request.get('/api/settings')).json()

@@ -1,51 +1,107 @@
 import { describe, expect, it } from 'vitest'
-import { normalizeAgentUIMessages, type AgentUIMessage } from './agent-ui'
+import { discardAgentPreviews, reconcileTimelineItems, type AgentTimelineItem } from './agent-ui'
 
 describe('Agent history and replay reconciliation', () => {
-  it.each(['text', 'reasoning'] as const)('keeps durable %s while replay catches up and then extends it', (type) => {
-    const history: AgentUIMessage = { id: 'history', role: 'assistant', metadata: { run_id: 'run', display_segment_id: 'segment' }, parts: [{ type, text: 'Complete answer.', state: 'done' }] }
-    const replay = (text: string, state: 'streaming' | 'done' = 'streaming'): AgentUIMessage => ({ id: 'replay', role: 'assistant', parts: [{ type, text, state, providerMetadata: { agent: { run_id: 'run', display_segment_id: 'segment' } } }] })
-    for (const prefix of ['', 'Comp', 'Complete answer.']) {
-      expect(normalizeAgentUIMessages([history, replay(prefix)])[0].parts[0]).toMatchObject({ text: 'Complete answer.', state: 'streaming' })
+  it.each(['assistant', 'reasoning'] as const)('keeps durable %s while replay catches up and then extends it', (kind) => {
+    const history: AgentTimelineItem = {
+      id: 'segment',
+      kind,
+      text: 'Complete answer.',
+      streaming: false,
+      metadata: { run_id: 'run', display_segment_id: 'segment' },
     }
-    expect(normalizeAgentUIMessages([history, replay('Complete answer. Continued.', 'done')])[0].parts[0]).toMatchObject({ text: 'Complete answer. Continued.', state: 'done' })
+    const replay = (text: string, streaming = true): AgentTimelineItem => ({
+      id: 'segment',
+      kind,
+      text,
+      streaming,
+      metadata: { run_id: 'run', display_segment_id: 'segment' },
+    })
+    for (const prefix of ['', 'Comp', 'Complete answer.']) {
+      expect(reconcileTimelineItems([history, replay(prefix)])[0]).toMatchObject({ text: 'Complete answer.', streaming: true })
+    }
+    expect(reconcileTimelineItems([history, replay('Complete answer. Continued.', false)])[0]).toMatchObject({
+      text: 'Complete answer. Continued.',
+      streaming: false,
+    })
   })
 
-  it('deduplicates legacy reasoning when a growing replay reaches its matching prefix', () => {
-    const text = 'This reasoning has more than twenty four characters.'
-    const history: AgentUIMessage = { id: 'history', role: 'assistant', metadata: { run_id: 'run' }, parts: [{ type: 'reasoning', text }] }
-    const replay = (value: string): AgentUIMessage => ({ id: 'replay', role: 'assistant', parts: [{ type: 'reasoning', text: value, state: 'streaming', providerMetadata: { agent: { run_id: 'run', display_segment_id: 'segment' } } }] })
-    expect(normalizeAgentUIMessages([history, replay('This')])).toHaveLength(2)
-    expect(normalizeAgentUIMessages([history, replay(text)])).toHaveLength(1)
-  })
-
-  it('still retracts a failed segment after retaining its longer history during replay', () => {
+  it('retracts a failed segment by exact id after retaining its longer history during replay', () => {
     const metadata = { run_id: 'run', display_segment_id: 'failed' }
-    const history: AgentUIMessage = { id: 'history', role: 'assistant', metadata, parts: [{ type: 'text', text: 'Failed preview.' }] }
-    const replay: AgentUIMessage = { id: 'replay', role: 'assistant', parts: [{ type: 'text', text: 'Failed', providerMetadata: { agent: metadata } }] }
-    const retry: AgentUIMessage = { id: 'retry', role: 'assistant', parts: [{ type: 'data-agent-activity', data: { event: 'model_retry', discard_ids: ['failed'] } }] }
-    expect(normalizeAgentUIMessages([history, replay, retry])).toEqual([retry])
+    const history: AgentTimelineItem = { id: 'failed', kind: 'assistant', text: 'Failed preview.', streaming: false, metadata }
+    const replay: AgentTimelineItem = { id: 'failed', kind: 'assistant', text: 'Failed', streaming: true, metadata }
+    const reconciled = reconcileTimelineItems([history, replay])
+    expect(reconciled).toHaveLength(1)
+    expect(discardAgentPreviews(reconciled, ['failed'])).toEqual([])
   })
 
-  it('preserves a conflicting stable segment and reports its identity for recovery unless explicitly discarded', () => {
-    const metadata = { run_id: 'run', display_segment_id: 'segment' }
-    const history: AgentUIMessage = { id: 'history', role: 'assistant', metadata, parts: [{ type: 'text', text: 'Known answer.' }] }
-    const replay: AgentUIMessage = { id: 'replay', role: 'assistant', metadata, parts: [{ type: 'text', text: 'Different answer.' }] }
-    const conflicts: string[] = []
-    expect(normalizeAgentUIMessages([history, replay], identity => conflicts.push(identity))).toEqual([history])
-    expect(conflicts).toHaveLength(1)
-    expect(conflicts[0]).toContain('segment')
-
-    const retry: AgentUIMessage = { id: 'retry', role: 'assistant', parts: [{ type: 'data-agent-activity', data: { event: 'model_retry', discard_ids: ['segment'] } }] }
-    expect(normalizeAgentUIMessages([history, replay, retry], identity => conflicts.push(identity))).toEqual([retry])
-    expect(conflicts).toHaveLength(1)
-  })
-
-  it('keeps distinct legacy reasoning that only shares an opening', () => {
-    const messages: AgentUIMessage[] = ['First conclusion.', 'Different conclusion.'].map((ending, i) => ({
-      id: `message-${i}`, role: 'assistant', metadata: { run_id: 'run' },
-      parts: [{ type: 'reasoning', text: `This opening has more than twenty four characters. ${ending}` }],
+  it('keeps distinct segments with identical text when their stable ids differ', () => {
+    const items: AgentTimelineItem[] = ['seg-1', 'seg-2'].map((id) => ({
+      id,
+      kind: 'reasoning',
+      text: 'Checking state again.',
+      metadata: { run_id: 'run', display_segment_id: id },
     }))
-    expect(normalizeAgentUIMessages(messages)).toEqual(messages)
+    expect(reconcileTimelineItems(items)).toEqual(items)
+  })
+
+  it('preserves durable tool metadata and input when a suffix-reconnect tool result omits them', () => {
+    const historyTool: AgentTimelineItem = {
+      id: 'tool:run-1:call-1',
+      kind: 'tool',
+      tool_call_id: 'call-1',
+      tool_name: 'read',
+      status: 'running',
+      streaming: false,
+      input_text: '{"path":"chapter.md"}',
+      input: { path: 'chapter.md' },
+      metadata: { run_id: 'run-1' },
+    }
+    const suffixResult: AgentTimelineItem = {
+      id: 'tool:run-1:call-1',
+      kind: 'tool',
+      tool_call_id: 'call-1',
+      tool_name: 'unknown_tool',
+      status: 'success',
+      streaming: false,
+      output: 'chapter body',
+      metadata: { run_id: 'run-1' },
+    }
+    expect(reconcileTimelineItems([historyTool, suffixResult])).toEqual([
+      expect.objectContaining({
+        id: 'tool:run-1:call-1',
+        tool_name: 'read',
+        status: 'success',
+        input_text: '{"path":"chapter.md"}',
+        input: { path: 'chapter.md' },
+        output: 'chapter body',
+      }),
+    ])
+  })
+
+  it('clears streaming when a settled tool upsert omits streaming (Go omitempty)', () => {
+    const started: AgentTimelineItem = {
+      id: 'tool:run-1:todo-1',
+      kind: 'tool',
+      tool_call_id: 'todo-1',
+      tool_name: 'todo',
+      status: 'running',
+      streaming: true,
+      metadata: { run_id: 'run-1', tool_presentation: { call: 'todo', result: 'todo' } },
+    }
+    const completed: AgentTimelineItem = {
+      id: 'tool:run-1:todo-1',
+      kind: 'tool',
+      tool_call_id: 'todo-1',
+      tool_name: 'todo',
+      status: 'success',
+      input_text: '{"items":[]}',
+      output: '{"schema":"agent.todo.v1","items":[]}',
+      metadata: { run_id: 'run-1', tool_presentation: { call: 'todo', result: 'todo' } },
+    }
+    expect(reconcileTimelineItems([started, completed])[0]).toMatchObject({
+      status: 'success',
+      streaming: false,
+    })
   })
 })

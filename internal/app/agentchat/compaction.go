@@ -18,7 +18,7 @@ import (
 // CompactContext admits maintenance for exactly the selected Project/Session.
 // It shares executor preparation with turns, without creating a user input.
 func (service *Service) CompactContext(ctx context.Context, binding Binding, commandID string) (agentcompaction.Result, error) {
-	active, err := service.admitCompaction(ctx, binding, commandID)
+	active, err := service.admitCompaction(ctx, binding, "agent-chat-compact", commandID)
 	if err != nil {
 		return agentcompaction.Result{}, err
 	}
@@ -60,9 +60,45 @@ func (service *Service) CompactContext(ctx context.Context, binding Binding, com
 	return result, compactErr
 }
 
+// RemoveContextCompaction removes the active Native compaction for the selected
+// Project/Session under the same admission fence as CompactContext.
+func (service *Service) RemoveContextCompaction(ctx context.Context, binding Binding, commandID string) (bool, error) {
+	active, err := service.admitCompaction(ctx, binding, "agent-chat-remove-compaction", commandID)
+	if err != nil {
+		return false, err
+	}
+	ctx, release := apptask.AcceptanceContext(ctx, active.task)
+	defer release()
+	var removed bool
+	var removeErr error
+	if err := active.task.Start(func(_ context.Context, _ *apptask.Task, emit func(agentrun.Event)) {
+		defer service.releaseActiveRun(active)
+		removed, removeErr = service.removeConversationCompaction(ctx, active)
+		switch {
+		case removeErr == nil:
+			emit(agentrun.Event{Type: "done"})
+		case errors.Is(removeErr, context.Canceled):
+			emit(agentrun.Event{Type: "aborted"})
+		default:
+			emit(agentrun.Event{Type: "error", Data: map[string]any{
+				"message": removeErr.Error(), "error_key": "agentRuntime.operationFailed",
+			}})
+		}
+	}); err != nil {
+		active.task.RejectStart(err)
+		service.releaseActiveRun(active)
+		return false, err
+	}
+	<-active.task.Done()
+	if removeErr == nil && active.task.Status() == apptask.Failed {
+		removeErr = fmt.Errorf("AgentChat context compaction removal panicked")
+	}
+	return removed, removeErr
+}
+
 // Admission reserves only the selected conversation before slow preparation
 // or model work. The existing active registry also fences clear/delete/config.
-func (service *Service) admitCompaction(ctx context.Context, binding Binding, commandID string) (*run, error) {
+func (service *Service) admitCompaction(ctx context.Context, binding Binding, actionPrefix, commandID string) (*run, error) {
 	service.admission.Lock()
 	defer service.admission.Unlock()
 	binding, err := service.ResolveBinding(binding)
@@ -80,7 +116,7 @@ func (service *Service) admitCompaction(ctx context.Context, binding Binding, co
 	if err != nil {
 		return nil, err
 	}
-	commandID, err = compactionapp.ResolveCommandID(commandID, agentstructural.CommandID("agent-chat-compact", binding.ProjectID, binding.SessionID, fmt.Sprint(sess.ContextCursor().Revision)))
+	commandID, err = compactionapp.ResolveCommandID(commandID, agentstructural.CommandID(actionPrefix, binding.ProjectID, binding.SessionID, fmt.Sprint(sess.ContextCursor().Revision)))
 	if err != nil {
 		return nil, err
 	}
@@ -106,4 +142,20 @@ func (service *Service) compactConversation(ctx context.Context, active *run) (a
 		return agentcompaction.Result{}, err
 	}
 	return execution.Compact(ctx, active.commandID, runtimeOptions(active.binding, active.task.ID()))
+}
+
+func (service *Service) removeConversationCompaction(ctx context.Context, active *run) (bool, error) {
+	runtime, _, err := conversationapp.Prepare(ctx, active.runtime, chatagent.ChatRequest{})
+	if err != nil {
+		return false, err
+	}
+	host, err := service.host.ProjectAgentHostCapabilities(ctx, runtime.ProjectType, &runtime.Config, runtime.AgentKind)
+	if err != nil {
+		return false, err
+	}
+	execution, err := conversationapp.BuildExecution(ctx, runtime, host, service.host.AgentEngines(), "")
+	if err != nil {
+		return false, err
+	}
+	return execution.RemoveCompaction(ctx, active.commandID, runtimeOptions(active.binding, active.task.ID()))
 }

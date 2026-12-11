@@ -3,6 +3,9 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,6 +20,7 @@ import (
 	agentruntime "denova/internal/agents/runtime"
 	"denova/internal/agents/runtime/external"
 	"denova/internal/agents/session"
+	agentchatapp "denova/internal/app/agentchat"
 	appsettings "denova/internal/app/settings"
 	apptask "denova/internal/app/task"
 	"denova/internal/interactive"
@@ -171,7 +175,38 @@ func TestConversationConfigUpdateDoesNotMutatePreparedCycle(t *testing.T) {
 }
 
 func TestAppAllowsConversationConfigUpdatesDuringWritingAndGameRuns(t *testing.T) {
-	application := newExecutionProfileTestApp(t)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	modelServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-started:
+		default:
+			close(started)
+		}
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"id\":\"chatcmpl-1\",\"created\":1700000001,\"model\":\"test-model\",\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":null}]}\n\n")
+		fmt.Fprint(w, "data: {\"id\":\"chatcmpl-1\",\"created\":1700000001,\"model\":\"test-model\",\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n")
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer modelServer.Close()
+
+	root := t.TempDir()
+	t.Setenv("DENOVA_DIR", root)
+	t.Setenv("NOVA_DIR", root)
+	application, err := New(context.Background(), &config.Config{
+		OpenAIModel: "test-model", OpenAIAPIKey: "test-key", NovaDir: root, Workspace: root,
+		OpenAIBaseURL: modelServer.URL + "/v1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(application.Close)
+
 	application.mu.RLock()
 	projectID := application.cfg.ProjectID
 	workspace := application.workspace
@@ -185,20 +220,19 @@ func TestAppAllowsConversationConfigUpdatesDuringWritingAndGameRuns(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	writingTask, err := apptask.NewDeferred(nil)
+	writingTask, err := application.AgentChat().StartTask(context.Background(), agentchatapp.Binding{
+		ProjectID: projectID, SessionID: sess.ID,
+	}, agentchat.ChatRequest{CommandID: "active-config-turn", Message: "Hold open"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	application.mu.Lock()
-	application.activeWritingRun = &writingTaskRun{
-		task: writingTask, runtime: ideChatRuntime{workspace: workspace, sess: sess},
-	}
-	application.mu.Unlock()
+	<-started
 	approvalMode := config.AgentApprovalFullAccess
 	updatedWriting, err := application.PatchConversationConfig(context.Background(), writingBinding, ConversationConfigPatch{
 		ApprovalMode: &approvalMode,
 	}, writingConfig.Revision)
-	writingTask.RejectStart(errors.New("test complete"))
+	close(release)
+	<-writingTask.Done()
 	if err != nil {
 		t.Fatalf("update writing config during active run: %v", err)
 	}

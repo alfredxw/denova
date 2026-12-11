@@ -211,7 +211,6 @@ func TestWorkspaceTransitionFencesStartsAndWaitsForAdmittedTaskExit(t *testing.T
 		if err := application.registerWorkspaceTaskLocked(task, application.workspace, true); err != nil {
 			return err
 		}
-		application.activeTask = task
 		return nil
 	}, func(ctx context.Context, task *apptask.Task, _ func(agentrun.Event)) {
 		defer application.unregisterWorkspaceTask(task)

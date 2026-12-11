@@ -2,6 +2,38 @@ import { act, renderHook, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   createAgentCommandID,
+  type SessionSummary,
+} from '@/lib/api'
+import { AgentChatTransport } from '@/lib/agent-ui'
+import { APIError } from '@/lib/api-client'
+import { STREAMING_RENDER_INTERVAL_MS } from '@/lib/streaming/raf-update-batcher'
+import type { AgentChatClient } from './agent-chat-client'
+import { useAgentChat as useBaseAgentChat } from './useAgentChat'
+
+const apiMocks = vi.hoisted(() => ({
+  analyzeChatContext: vi.fn(),
+  answerSessionAsk: vi.fn(),
+  cancelSessionAsk: vi.fn(),
+  createSession: vi.fn(),
+  deleteSession: vi.fn(),
+  executeCommand: vi.fn(),
+  getActiveChatTask: vi.fn().mockResolvedValue({ active: false }),
+  getMessagesPage: vi.fn().mockResolvedValue({
+    messages: [],
+    nextBefore: '0',
+    hasMore: false,
+    total: 0,
+  }),
+  getSessions: vi.fn().mockResolvedValue([]),
+  renameSession: vi.fn(),
+  recoverChatAgentRuntime: vi.fn(),
+  removeChatContextCompaction: vi.fn(),
+  submitChatCommand: vi.fn(),
+  submitQueuedChatCommand: vi.fn(),
+  switchSession: vi.fn(),
+}))
+
+const {
   getActiveChatTask,
   getMessagesPage,
   getSessions,
@@ -9,13 +41,16 @@ import {
   submitChatCommand,
   submitQueuedChatCommand,
   switchSession,
-  type SessionSummary,
-} from '@/lib/api'
-import { AgentChatTransport } from '@/lib/agent-ui'
-import { APIError } from '@/lib/api-client'
-import { STREAMING_RENDER_INTERVAL_MS } from '@/lib/streaming/raf-update-batcher'
-import { writingAgentChatClient } from './agent-chat-client'
-import { useAgentChat } from './useAgentChat'
+} = apiMocks
+
+const writingAgentChatClient: AgentChatClient = {
+  ...apiMocks,
+  removeContextCompaction: apiMocks.removeChatContextCompaction,
+}
+
+function useAgentChat(options: Omit<Parameters<typeof useBaseAgentChat>[0], 'client'> & { client?: AgentChatClient } = {}) {
+  return useBaseAgentChat({ client: writingAgentChatClient, ...options })
+}
 
 const chatMock = vi.hoisted(() => ({
   options: null as Record<string, any> | null,
@@ -51,27 +86,7 @@ vi.mock('./use-agent-stream', () => ({
 vi.mock('@/lib/toast', () => ({ toast: toastMock }))
 
 vi.mock('@/lib/api', () => ({
-  analyzeChatContext: vi.fn(),
-  answerSessionAsk: vi.fn(),
-  cancelSessionAsk: vi.fn(),
   createAgentCommandID: vi.fn(() => 'command-test'),
-  createSession: vi.fn(),
-  deleteSession: vi.fn(),
-  executeCommand: vi.fn(),
-  getActiveChatTask: vi.fn().mockResolvedValue({ active: false }),
-  getMessagesPage: vi.fn().mockResolvedValue({
-    messages: [],
-    nextBefore: '0',
-    hasMore: false,
-    total: 0,
-  }),
-  getSessions: vi.fn().mockResolvedValue([]),
-  renameSession: vi.fn(),
-  recoverChatAgentRuntime: vi.fn(),
-  removeChatContextCompaction: vi.fn(),
-  submitChatCommand: vi.fn(),
-  submitQueuedChatCommand: vi.fn(),
-  switchSession: vi.fn(),
 }))
 
 vi.mock('@/features/settings/api', () => ({
@@ -125,10 +140,15 @@ describe('useAgentChat', () => {
     const earlier = { ...submitted, id: 'earlier-input' }
     const later = { ...submitted, id: 'later-input' }
     chatMock.setMessages.mockClear()
-    act(() => chatMock.options?.onData?.({ type: 'data-agent-activity', data: {
-      event: 'agent_cycle_started', command_id: submitted.id, attachments: persisted,
-      operation_id: 'operation-image', cycle: 1,
-    } }))
+    act(() => chatMock.options?.onTurnEvent?.({
+      event: 'cycle_started',
+      data: {
+        command_id: submitted.id,
+        attachments: persisted,
+        operation_id: 'operation-image',
+        cycle: 1,
+      },
+    }))
     const updates = chatMock.setMessages.mock.calls.reduce((messages, [update]) => typeof update === 'function' ? update(messages) : update, [earlier, submitted, later])
     expect(updates).toEqual([earlier, { ...submitted, metadata: { ...submitted.metadata, attachments: persisted } }, later])
     expect(updates[0]).toBe(earlier)
@@ -144,11 +164,11 @@ describe('useAgentChat', () => {
     vi.mocked(getActiveChatTask).mockResolvedValue({ active: false, pending_asks: questions })
     const { result } = renderHook(() => useAgentChat())
     await act(async () => result.current.resumeActiveChat())
-    const restored = chatMock.setMessages.mock.calls.reduce<Array<{ parts?: Array<{ type?: string; data?: unknown }> }>>(
+    const restored = chatMock.setMessages.mock.calls.reduce<Array<{ kind?: string; data?: unknown }>>(
       (messages, [update]) => typeof update === 'function' ? update(messages) : update, [],
     )
-    const pending = restored.flatMap((message) => message.parts ?? []).filter((part) => part.type === 'data-agent-ask')
-    expect(pending.map((part) => part.data)).toEqual(questions)
+    const pending = restored.filter((item) => item.kind === 'ask')
+    expect(pending.map((item) => item.data)).toEqual(questions)
     expect(chatMock.resumeStream).not.toHaveBeenCalled()
   })
 
@@ -263,8 +283,8 @@ describe('useAgentChat', () => {
 
     expect(chatMock.sendMessage).toHaveBeenCalledWith(
       expect.objectContaining({
-        role: 'user',
-        parts: [{ type: 'text', text: '继续生成' }],
+        kind: 'user',
+        text: '继续生成',
       }),
       expect.objectContaining({
         body: expect.objectContaining({
@@ -486,7 +506,7 @@ describe('useAgentChat', () => {
     expect(result.current.textSelections).toEqual([])
     expect(chatMock.sendMessage).toHaveBeenCalledWith(
       expect.objectContaining({
-        role: 'user',
+        kind: 'user',
         metadata: expect.objectContaining({
           user_references: expect.arrayContaining([
             expect.objectContaining({
@@ -646,33 +666,30 @@ describe('useAgentChat', () => {
   })
 
   it('routes streamed Agent errors to a toast and omits them from visible messages', () => {
-    const errorPart = {
-      type: 'data-agent-error',
-      id: 'error-part-1',
-      data: { content: 'provider exploded' },
-    }
     chatMock.messages = [{
       id: 'error-message-1',
-      role: 'assistant',
-      parts: [errorPart],
+      kind: 'error',
+      text: 'provider exploded',
+      data: { content: 'provider exploded' },
     }]
     const { result } = renderHook(() => useAgentChat())
 
-    act(() => chatMock.options?.onData?.(errorPart))
+    act(() => chatMock.options?.onTurnEvent?.({
+      event: 'error',
+      data: { content: 'provider exploded' },
+    }))
 
     expect(toastMock.error).toHaveBeenCalledWith('provider exploded')
     expect(result.current.messages).toEqual([])
   })
 
   it('localizes a truncated model response', () => {
-    const errorPart = {
-      type: 'data-agent-error',
-      id: 'error-part-truncated',
-      data: { code: 'agent_runtime.model_output_truncated', message: 'agent_runtime.model_output_truncated' },
-    }
     renderHook(() => useAgentChat())
 
-    act(() => chatMock.options?.onData?.(errorPart))
+    act(() => chatMock.options?.onTurnEvent?.({
+      event: 'error',
+      data: { code: 'agent_runtime.model_output_truncated', message: 'agent_runtime.model_output_truncated' },
+    }))
 
     expect(toastMock.error).toHaveBeenCalledWith(expect.stringContaining('回复已达到输出上限，内容可能不完整。'))
   })
@@ -680,10 +697,13 @@ describe('useAgentChat', () => {
   it('shows a terminal diagnostic once and still reports later transport failures', () => {
     renderHook(() => useAgentChat())
     act(() => {
-      chatMock.options?.onData?.({ type: 'data-agent-error', data: {
-        terminal: true, message: 'Run failed', code: 'agent_runtime.failed', request_id: 'request-original',
-        details: { detail: 'persist approval: disk full', operation: 'agent.run' },
-      } })
+      chatMock.options?.onTurnEvent?.({
+        event: 'error',
+        data: {
+          terminal: true, message: 'Run failed', code: 'agent_runtime.failed', request_id: 'request-original',
+          details: { detail: 'persist approval: disk full', operation: 'agent.run' },
+        },
+      })
       chatMock.options?.onError?.(new Error('Run failed'))
       chatMock.options?.onFinish?.()
     })
@@ -696,17 +716,15 @@ describe('useAgentChat', () => {
   })
 
   it('shows the stream request ID when an Agent error uses localized fallback copy', () => {
-    const errorPart = {
-      type: 'data-agent-error',
-      id: 'error-part-correlated',
+    const { result } = renderHook(() => useAgentChat())
+
+    act(() => chatMock.options?.onTurnEvent?.({
+      event: 'error',
       data: {
         content: 'provider exploded',
         request_id: '0198f2cb-e980-7a21-81ba-e49998698090',
       },
-    }
-    const { result } = renderHook(() => useAgentChat())
-
-    act(() => chatMock.options?.onData?.(errorPart))
+    }))
 
     expect(toastMock.error).toHaveBeenCalledWith(expect.stringContaining('0198f2cb-e980-7a21-81ba-e49998698090'))
     expect(result.current.messages).toEqual([])
@@ -903,10 +921,9 @@ describe('useAgentChat', () => {
     const { result } = renderHook(() => useAgentChat())
 
     act(() => {
-      chatMock.options?.onData?.({
-        type: 'data-agent-activity',
+      chatMock.options?.onTurnEvent?.({
+        event: 'cycle_started',
         data: {
-          event: 'agent_cycle_started',
           command_id: 'start-stream-cycle-10',
           delivery: 'start_turn',
           operation_id: 'operation-stream-cycle-10',
@@ -1090,26 +1107,18 @@ describe('useAgentChat', () => {
   it('canonically replaces provisional UI before reconnecting the projected active operation', async () => {
     chatMock.status = 'streaming'
     const canonicalMessages = [
+      { id: 'canonical-thinking', kind: 'reasoning' as const, text: '完整思考', streaming: false, metadata: { run_id: 'run-9' } },
+      { id: 'canonical-assistant', kind: 'assistant' as const, text: 'hello', streaming: false, metadata: { run_id: 'run-9' } },
       {
-        id: 'canonical-assistant',
-        role: 'assistant' as const,
+        id: 'tool:run-9:tool-9',
+        kind: 'tool' as const,
+        tool_call_id: 'tool-9',
+        tool_name: 'write',
+        status: 'success' as const,
+        streaming: false,
+        input: { path: 'chapter.md', content: '完整参数' },
+        output: 'ok',
         metadata: { run_id: 'run-9' },
-        parts: [
-          {
-            type: 'reasoning' as const,
-            text: '完整思考',
-            state: 'done' as const,
-          },
-          { type: 'text' as const, text: 'hello', state: 'done' as const },
-          {
-            type: 'dynamic-tool' as const,
-            toolName: 'write',
-            toolCallId: 'tool-9',
-            state: 'output-available' as const,
-            input: { path: 'chapter.md', content: '完整参数' },
-            output: 'ok',
-          },
-        ],
       },
     ]
     vi.mocked(getMessagesPage).mockResolvedValue({
@@ -1197,11 +1206,7 @@ describe('useAgentChat', () => {
   it('reloads canonical history and resumes the same Task after an incomplete display checkpoint', async () => {
     chatMock.status = 'streaming'
     const canonicalMessages = [
-      {
-        id: 'history-user',
-        role: 'user' as const,
-        parts: [{ type: 'text' as const, text: '继续' }],
-      },
+      { id: 'history-user', kind: 'user' as const, text: '继续' },
     ]
     vi.mocked(getMessagesPage).mockResolvedValue({
       messages: canonicalMessages,
@@ -1216,10 +1221,9 @@ describe('useAgentChat', () => {
     chatMock.setMessages.mockClear()
 
     act(() => {
-      chatMock.options?.onData?.({
-        type: 'data-agent-activity',
+      chatMock.options?.onTurnEvent?.({
+        event: 'rehydrate_required',
         data: {
-          event: 'task_rehydrate_required',
           code: 'agent_stream.rehydrate_required',
           task_id: 'task-checkpoint-41',
           cursor: 41,
@@ -1249,13 +1253,14 @@ describe('useAgentChat', () => {
     expect(chatMock.setMessages).toHaveBeenNthCalledWith(1, canonicalMessages)
     const restored = chatMock.setMessages.mock.calls.reduce<Array<{
       id?: string
-      role?: string
-      parts?: Array<{ type?: string; data?: { content?: string } }>
+      kind?: string
+      text?: string
+      data?: { content?: string }
     }>>((messages, [update]) => (
       typeof update === 'function' ? update(messages) : update
     ), [])
-    expect(restored.at(-1)?.parts?.[0]).toMatchObject({
-      type: 'data-agent-system',
+    expect(restored.at(-1)).toMatchObject({
+      kind: 'system',
       data: {
         content: '较早的实时轨迹已超出展示预算；已恢复规范历史，并继续观察同一次 Agent 运行。',
       },
@@ -1264,10 +1269,9 @@ describe('useAgentChat', () => {
     chatMock.setMessages.mockClear()
     vi.mocked(getMessagesPage).mockClear()
     act(() => {
-      chatMock.options?.onData?.({
-        type: 'data-agent-activity',
+      chatMock.options?.onTurnEvent?.({
+        event: 'rehydrate_required',
         data: {
-          event: 'task_rehydrate_required',
           code: 'agent_stream.rehydrate_required',
           task_id: 'task-checkpoint-41',
           cursor: 55,
@@ -1301,11 +1305,7 @@ describe('useAgentChat', () => {
     async ({ status, terminalReason, expectedContent }) => {
       chatMock.status = 'streaming'
       const canonicalMessages = [
-        {
-          id: 'history-user',
-          role: 'user' as const,
-          parts: [{ type: 'text' as const, text: '继续' }],
-        },
+        { id: 'history-user', kind: 'user' as const, text: '继续' },
       ]
       vi.mocked(getMessagesPage).mockResolvedValue({
         messages: canonicalMessages,
@@ -1318,10 +1318,9 @@ describe('useAgentChat', () => {
       chatMock.setMessages.mockClear()
 
       act(() => {
-        chatMock.options?.onData?.({
-          type: 'data-agent-activity',
+        chatMock.options?.onTurnEvent?.({
+          event: 'rehydrate_required',
           data: {
-            event: 'task_rehydrate_required',
             code: 'agent_stream.rehydrate_required',
             task_id: `task-evicted-${status}`,
             cursor: 72,
@@ -1348,10 +1347,9 @@ describe('useAgentChat', () => {
     const { result, rerender } = renderHook(() => useAgentChat())
 
     act(() => {
-      chatMock.options?.onData?.({
-        type: 'data-agent-activity',
+      chatMock.options?.onTurnEvent?.({
+        event: 'rehydrate_required',
         data: {
-          event: 'task_rehydrate_required',
           code: 'agent_stream.rehydrate_required',
           task_id: 'task-retry-history',
           cursor: 12,
@@ -1495,7 +1493,10 @@ describe('useAgentChat', () => {
     const { result, unmount } = renderHook(() => useAgentChat())
     try {
       await act(async () => {
-        chatMock.options?.onData?.({ type: 'data-agent-activity', data: { event: 'runtime_recovery_required', code: 'agent_runtime.recovery_required' } })
+        chatMock.options?.onTurnEvent?.({
+          event: 'recovery_required',
+          data: { code: 'agent_runtime.recovery_required' },
+        })
       })
       for (let attempt = 0; attempt < 4; attempt++) await act(async () => vi.advanceTimersByTimeAsync(12000))
       expect(result.current.recoveryFailed).toBe(true)
@@ -1834,10 +1835,9 @@ describe('useAgentChat', () => {
     await act(async () => result.current.resumeActiveChat())
     await waitFor(() => expect(chatMock.resumeStream).toHaveBeenCalledTimes(1))
     act(() =>
-      chatMock.options?.onData?.({
-        type: 'data-agent-activity',
+      chatMock.options?.onTurnEvent?.({
+        event: 'recovery_required',
         data: {
-          event: 'runtime_recovery_required',
           code: 'agent_runtime.recovery_required',
           operation_id: 'operation-second',
         },
@@ -1900,10 +1900,9 @@ describe('useAgentChat', () => {
     await waitFor(() => expect(chatMock.resumeStream).toHaveBeenCalledTimes(1))
 
     act(() =>
-      chatMock.options?.onData?.({
-        type: 'data-agent-activity',
+      chatMock.options?.onTurnEvent?.({
+        event: 'recovery_required',
         data: {
-          event: 'runtime_recovery_required',
           code: 'agent_runtime.recovery_required',
         },
       }),
@@ -2123,13 +2122,7 @@ describe('useAgentChat', () => {
 
     await act(async () => {
       newer.resolve({
-        messages: [
-          {
-            id: 'new-message',
-            role: 'user',
-            parts: [{ type: 'text', text: '新会话' }],
-          },
-        ],
+        messages: [{ id: 'new-message', kind: 'user', text: '新会话' }],
         nextBefore: '0',
         hasMore: false,
         total: 1,
@@ -2138,13 +2131,7 @@ describe('useAgentChat', () => {
     })
     await act(async () => {
       older.resolve({
-        messages: [
-          {
-            id: 'old-message',
-            role: 'user',
-            parts: [{ type: 'text', text: '旧会话' }],
-          },
-        ],
+        messages: [{ id: 'old-message', kind: 'user', text: '旧会话' }],
         nextBefore: '0',
         hasMore: false,
         total: 1,
@@ -2154,11 +2141,7 @@ describe('useAgentChat', () => {
 
     expect(chatMock.setMessages).toHaveBeenCalledTimes(1)
     expect(chatMock.setMessages).toHaveBeenLastCalledWith([
-      {
-        id: 'new-message',
-        role: 'user',
-        parts: [{ type: 'text', text: '新会话' }],
-      },
+      { id: 'new-message', kind: 'user', text: '新会话' },
     ])
   })
 
@@ -2166,25 +2149,13 @@ describe('useAgentChat', () => {
     writingAgentChatClient.fixedSessionId = ''
     vi.mocked(getMessagesPage)
       .mockResolvedValueOnce({
-        messages: [
-          {
-            id: 'message-2',
-            role: 'assistant',
-            parts: [{ type: 'text', text: '当前窗口' }],
-          },
-        ],
+        messages: [{ id: 'message-2', kind: 'assistant', text: '当前窗口' }],
         nextBefore: '1',
         hasMore: true,
         total: 2,
       })
       .mockResolvedValueOnce({
-        messages: [
-          {
-            id: 'message-1',
-            role: 'user',
-            parts: [{ type: 'text', text: '更早消息' }],
-          },
-        ],
+        messages: [{ id: 'message-1', kind: 'user', text: '更早消息' }],
         nextBefore: '0',
         hasMore: false,
         total: 2,
@@ -2199,33 +2170,13 @@ describe('useAgentChat', () => {
     const prepend = chatMock.setMessages.mock.calls[0]?.[0] as (messages: unknown[]) => unknown[]
     expect(
       prepend([
-        {
-          id: 'message-2',
-          role: 'assistant',
-          parts: [{ type: 'text', text: '当前窗口' }],
-        },
-        {
-          id: 'live-message',
-          role: 'assistant',
-          parts: [{ type: 'text', text: '仍在流式输出', state: 'streaming' }],
-        },
+        { id: 'message-2', kind: 'assistant', text: '当前窗口' },
+        { id: 'live-message', kind: 'assistant', text: '仍在流式输出', streaming: true },
       ]),
     ).toEqual([
-      {
-        id: 'message-1',
-        role: 'user',
-        parts: [{ type: 'text', text: '更早消息' }],
-      },
-      {
-        id: 'message-2',
-        role: 'assistant',
-        parts: [{ type: 'text', text: '当前窗口' }],
-      },
-      {
-        id: 'live-message',
-        role: 'assistant',
-        parts: [{ type: 'text', text: '仍在流式输出', state: 'streaming' }],
-      },
+      { id: 'message-1', kind: 'user', text: '更早消息' },
+      { id: 'message-2', kind: 'assistant', text: '当前窗口' },
+      { id: 'live-message', kind: 'assistant', text: '仍在流式输出', streaming: true },
     ])
     expect(result.current.hasEarlierMessages).toBe(false)
   })

@@ -113,55 +113,6 @@ func agentSessionID(agentKind string) (string, bool) {
 	return session.AgentSessionID(agentKind)
 }
 
-// AnswerSessionAsk answers the exact pending ask in a user Writing Agent session. The
-// blocked tool call remains inside the same durable Agent task.
-func (a *App) AnswerSessionAsk(ctx context.Context, sessionID, askID string, answers []AgentAskAnswer) (AgentAskResolution, error) {
-	return a.resolveSessionAsk(ctx, sessionID, askID, session.AskAnswered, answers, "")
-}
-
-func (a *App) CancelSessionAsk(ctx context.Context, sessionID, askID, reason string) (AgentAskResolution, error) {
-	return a.resolveSessionAsk(ctx, sessionID, askID, session.AskCancelled, nil, reason)
-}
-
-func (a *App) resolveSessionAsk(ctx context.Context, sessionID, askID, status string, answers []AgentAskAnswer, cancelReason string) (AgentAskResolution, error) {
-	if a == nil {
-		return AgentAskResolution{}, ErrNoWorkspace
-	}
-	a.mu.RLock()
-	store := a.sessionStore
-	selected := a.session
-	workspace := a.workspace
-	executionRuntime := a.executionRuntime
-	stateRoot := ""
-	projectID := ""
-	if a.cfg != nil {
-		stateRoot = a.cfg.ProjectStoreDir
-		projectID = a.cfg.ProjectID
-	}
-	a.mu.RUnlock()
-	if store == nil || selected == nil || executionRuntime == nil {
-		return AgentAskResolution{}, ErrNoWorkspace
-	}
-	sessionID = strings.TrimSpace(sessionID)
-	if sessionID == "" {
-		sessionID = selected.ID
-	}
-	if isAgentSessionID(sessionID) {
-		return AgentAskResolution{}, fmt.Errorf("cannot resolve a fixed Agent ask through the Writing Agent session endpoint: %s", sessionID)
-	}
-	sess, err := store.Get(sessionID)
-	if err != nil {
-		return AgentAskResolution{}, err
-	}
-	if result, owned, err := a.AgentEngines().Operations.ResolveAsk(ctx, projectID, sess, askID, status, answers, cancelReason); owned || err != nil {
-		return result, err
-	}
-	return executionRuntime.ResolveAsk(ctx, agentrun.Options{
-		AgentKind: agentrun.AgentKindIDE, ProjectID: projectID, StateRoot: stateRoot,
-		Workspace: workspace, SessionID: sessionID, Mode: "ide",
-	}, askID, status, answers, cancelReason)
-}
-
 func (a *App) AgentRunTraces(limit int) ([]agentrun.RunTraceSummary, error) {
 	location, ok := a.agentRunTraceLocation()
 	if !ok {

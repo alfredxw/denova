@@ -1,10 +1,11 @@
-import { parseJsonEventStream, uiMessageChunkSchema, type UIMessageChunk } from 'ai'
 import i18next from '@/i18n'
 import { toast } from '@/lib/toast'
 import { queryClient } from '@/lib/query-client'
 import { errorMessage } from '@/lib/error-diagnostics'
+import { parseSSEStream } from './sse'
+import type { TimelineStreamEvent } from '@/lib/agent-ui'
 
-export { parseSSEStream } from './sse'
+export { parseSSEStream }
 
 export const jsonHeaders = { 'Content-Type': 'application/json' }
 const REQUEST_ID_HEADER = 'X-Request-ID'
@@ -165,14 +166,33 @@ export async function readErrorMessage(res: Response): Promise<string> {
   return (await responseAPIError(res)).message
 }
 
-export function parseUIMessageStream(body: ReadableStream<Uint8Array>): ReadableStream<UIMessageChunk> {
-  return parseJsonEventStream({
-    stream: body,
-    schema: uiMessageChunkSchema,
-  }).pipeThrough(new TransformStream({
-    transform(chunk, controller) {
-      if (!chunk.success) throw chunk.error
-      controller.enqueue(chunk.value)
+const TIMELINE_EVENT_TYPES = new Set<TimelineStreamEvent['event']>([
+  'item.upsert',
+  'item.delta',
+  'item.complete',
+  'item.patch',
+  'item.retract',
+  'turn.event',
+  'checkpoint.start',
+  'checkpoint.commit',
+  'turn.done',
+])
+
+/** Parses the typed Timeline SSE wire protocol with monotonic `id:` sequence numbers. */
+export function parseTimelineEventStream(body: ReadableStream<Uint8Array>): ReadableStream<TimelineStreamEvent> {
+  return parseSSEStream(body).pipeThrough(new TransformStream({
+    transform(frame, controller) {
+      if (!TIMELINE_EVENT_TYPES.has(frame.event as TimelineStreamEvent['event'])) {
+        throw new Error(`Unknown timeline stream event: ${frame.event}`)
+      }
+      const parsed = frame.data ? JSON.parse(frame.data) : {}
+      const rawSeq = frame.id !== undefined ? Number(frame.id) : undefined
+      const seq = rawSeq !== undefined && Number.isSafeInteger(rawSeq) && rawSeq > 0 ? rawSeq : undefined
+      controller.enqueue({
+        event: frame.event as TimelineStreamEvent['event'],
+        ...(seq !== undefined ? { seq } : {}),
+        data: parsed,
+      } as TimelineStreamEvent)
     },
   }))
 }

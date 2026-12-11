@@ -1,19 +1,34 @@
 import { describe, expect, it } from 'vitest'
-import type { AgentUIMessage } from '@/lib/agent-ui'
+import type { AgentTimelineItem } from '@/lib/agent-ui'
 import { agentViewToRenderMessage, buildAgentMessageViews, shareAgentMessageViews } from './agent-message-view'
 
 describe('agentViewToRenderMessage', () => {
   it.each(['pending', 'answered', 'cancelled'])('restores %s tool approvals whose journal payload omits questions', (status) => {
-    const ask: AgentUIMessage = {
-      id: 'approval', role: 'assistant', metadata: { run_id: 'run' },
-      parts: [{ type: 'data-agent-ask', data: {
-        schema: 'ask.pending.v1', id: 'approval', kind: 'tool_approval', tool_call_id: 'write-call', agent_kind: 'ide', status,
+    const ask: AgentTimelineItem = {
+      id: 'ask:approval',
+      kind: 'ask',
+      status: status === 'pending' ? 'running' : status === 'answered' ? 'success' : 'cancelled',
+      streaming: status === 'pending',
+      metadata: { run_id: 'run' },
+      data: {
+        schema: 'ask.pending.v1',
+        id: 'approval',
+        kind: 'tool_approval',
+        tool_call_id: 'write-call',
+        agent_kind: 'ide',
+        status,
         approval: { mode: 'write', tool_name: 'write', risk: 'high', rule_id: 'external_mutation' },
-      } }],
+      },
     }
-    const tool: AgentUIMessage = {
-      id: 'tool', role: 'assistant', metadata: { run_id: 'run' },
-      parts: [{ type: 'dynamic-tool', toolName: 'write', toolCallId: 'write-call', state: 'input-available', input: { path: 'draft.md' } }],
+    const tool: AgentTimelineItem = {
+      id: 'tool:run:write-call',
+      kind: 'tool',
+      tool_call_id: 'write-call',
+      tool_name: 'write',
+      status: 'running',
+      streaming: false,
+      input: { path: 'draft.md' },
+      metadata: { run_id: 'run' },
     }
     const views = buildAgentMessageViews([tool, ask])
     expect(views.map(view => view.kind)).toEqual(['tool'])
@@ -23,13 +38,16 @@ describe('agentViewToRenderMessage', () => {
   })
 
   const chapter = 'Chapter body. '.repeat(500)
-  const history: AgentUIMessage[] = [{
-    id: 'write-reply', role: 'assistant', metadata: { run_id: 'run-a' },
-    parts: [{
-      type: 'tool-write', toolCallId: 'call-a', state: 'output-available',
-      input: { path: 'chapters/001.md', content: chapter },
-      output: JSON.stringify({ status: 'success', path: 'chapters/001.md' }),
-    } as AgentUIMessage['parts'][number]],
+  const history: AgentTimelineItem[] = [{
+    id: 'tool:run-a:call-a',
+    kind: 'tool',
+    tool_call_id: 'call-a',
+    tool_name: 'write',
+    status: 'success',
+    streaming: false,
+    input: { path: 'chapters/001.md', content: chapter },
+    output: JSON.stringify({ status: 'success', path: 'chapters/001.md' }),
+    metadata: { run_id: 'run-a' },
   }]
 
   it('reuses the converted message when a settled row remounts', () => {
@@ -41,24 +59,34 @@ describe('agentViewToRenderMessage', () => {
   })
 
   it('builds a separate settled copy for forced completion', () => {
-    const [view] = buildAgentMessageViews([{ ...history[0], id: 'streaming-reply', parts: [{ type: 'text', text: 'Drafting', state: 'streaming' }] }])
+    const [view] = buildAgentMessageViews([{
+      id: 'streaming-reply',
+      kind: 'assistant',
+      text: 'Drafting',
+      streaming: true,
+      metadata: { run_id: 'run-a' },
+    }])
 
     expect(agentViewToRenderMessage(view)).toMatchObject({ role: 'assistant', streaming: true })
     expect(agentViewToRenderMessage(view, { forceDone: true })).toMatchObject({ role: 'assistant', streaming: false })
     expect(agentViewToRenderMessage(view)).toMatchObject({ streaming: true })
   })
 
-  it('shares completed parts across cloned cumulative snapshots without hiding tool updates', () => {
-    const messages: AgentUIMessage[] = [{ ...history[0], parts: [...history[0].parts, { type: 'text', text: 'Drafting', state: 'streaming' }] }]
+  it('shares completed views across cloned cumulative snapshots without hiding tool updates', () => {
+    const messages: AgentTimelineItem[] = [
+      history[0],
+      { id: 'draft-1', kind: 'assistant', text: 'Drafting', streaming: true, metadata: { run_id: 'run-a' } },
+    ]
     const previous = buildAgentMessageViews(messages)
     const snapshot = structuredClone(messages)
-    snapshot[0].parts[1] = { type: 'text', text: 'Drafting the next chapter', state: 'streaming' }
+    snapshot[1] = { ...snapshot[1], text: 'Drafting the next chapter' }
     const next = shareAgentMessageViews(previous, buildAgentMessageViews(snapshot))
     expect(next[0]).toBe(previous[0])
     expect(agentViewToRenderMessage(next[0])).toBe(agentViewToRenderMessage(previous[0]))
     expect(next[1]).not.toBe(previous[1])
+
     const completed = structuredClone(snapshot)
-    completed[0].parts[0] = { ...completed[0].parts[0], output: 'Updated result' } as AgentUIMessage['parts'][number]
+    completed[0] = { ...completed[0], output: 'Updated result' }
     const changed = shareAgentMessageViews(next, buildAgentMessageViews(completed))
     expect(changed[0]).not.toBe(next[0])
     expect(agentViewToRenderMessage(changed[0])).toMatchObject({ result: 'Updated result' })

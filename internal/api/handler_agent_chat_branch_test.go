@@ -13,7 +13,7 @@ import (
 	"github.com/cloudwego/hertz/pkg/protocol/consts"
 
 	"denova/internal/agents/session"
-	"denova/internal/api/agentui"
+	"denova/internal/api/timeline"
 	agentchatapp "denova/internal/app/agentchat"
 
 	agentschema "github.com/alfredxw/denova/agent/schema"
@@ -73,13 +73,16 @@ func TestAgentChatSessionBranchHTTPFlow(t *testing.T) {
 		t.Fatalf("messages status = %d body=%s", messagesResp.Code, messagesResp.Body.String())
 	}
 	var sourcePage struct {
-		Messages []agentui.Message `json:"messages"`
+		Messages []timeline.Item `json:"messages"`
 	}
 	decodeResponse(t, messagesResp.Body.Bytes(), &sourcePage)
 	if len(sourcePage.Messages) != 4 {
 		t.Fatalf("source messages = %d, want 4", len(sourcePage.Messages))
 	}
-	targetCanonicalID, _ := sourcePage.Messages[1].Metadata["canonical_message_id"].(string)
+	targetCanonicalID := ""
+	if sourcePage.Messages[1].Metadata != nil {
+		targetCanonicalID = sourcePage.Messages[1].Metadata.CanonicalMessageID
+	}
 	if targetCanonicalID != "a-1" {
 		t.Fatalf("first assistant canonical_message_id = %q, want a-1", targetCanonicalID)
 	}
@@ -117,14 +120,14 @@ func TestAgentChatSessionBranchHTTPFlow(t *testing.T) {
 		t.Fatalf("branched messages status = %d body=%s", branchedMessagesResp.Code, branchedMessagesResp.Body.String())
 	}
 	var branchedPage struct {
-		Messages []agentui.Message `json:"messages"`
+		Messages []timeline.Item `json:"messages"`
 	}
 	decodeResponse(t, branchedMessagesResp.Body.Bytes(), &branchedPage)
 	if len(branchedPage.Messages) != 2 {
 		t.Fatalf("branched messages = %d, want 2", len(branchedPage.Messages))
 	}
-	if got, _ := branchedPage.Messages[1].Metadata["canonical_message_id"].(string); got != "a-1" {
-		t.Fatalf("branched reply canonical_message_id = %q, want a-1", got)
+	if branchedPage.Messages[1].Metadata == nil || branchedPage.Messages[1].Metadata.CanonicalMessageID != "a-1" {
+		t.Fatalf("branched reply canonical_message_id = %+v, want a-1", branchedPage.Messages[1].Metadata)
 	}
 
 	// 4. Error responses: 400 invalid body, 404 missing message, 404 missing session.

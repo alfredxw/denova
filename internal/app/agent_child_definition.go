@@ -4,14 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"strings"
 
-	"denova/config"
 	agentdelegation "denova/internal/agents/delegation"
 	agentexecution "denova/internal/agents/execution"
 	agentlifecycle "denova/internal/agents/lifecycle"
 	agentrun "denova/internal/agents/run"
-	appagentruntime "denova/internal/app/agentruntime"
 
 	"github.com/alfredxw/denova/agent"
 )
@@ -48,31 +45,8 @@ func (a *App) prepareChildDefinition(
 		return agentexecution.ChildDefinition{Definition: definition, Workspace: layout.ContentRoot}, nil
 	}
 	switch binding.AgentKind {
-	case agentrun.AgentKindGeneral:
+	case agentrun.AgentKindGeneral, agentrun.AgentKindIDE:
 		return finalize(a.AgentChat().PrepareChildDefinition(ctx, binding, request.Child, parentRequest))
-	case agentrun.AgentKindIDE:
-		if binding.Mode == agentrun.ModeAgentChat {
-			return finalize(a.AgentChat().PrepareChildDefinition(ctx, binding, request.Child, parentRequest))
-		}
-		runtime, _, err := a.chat().prepareIDEChatRuntime(ctx, parentRequest)
-		if err != nil {
-			return agentexecution.ChildDefinition{}, err
-		}
-		if runtime.projectID != strings.TrimSpace(binding.ProjectID) || runtime.sess == nil || runtime.sess.ID != strings.TrimSpace(binding.SessionID) {
-			return agentexecution.ChildDefinition{}, fmt.Errorf("%w: delegated Writing parent is not the active Session", agentexecution.ErrCyclePreparationUnavailable)
-		}
-		agentHost, err := a.AgentHostCapabilities(ctx, &runtime.cfg, config.AgentKindIDE)
-		if err != nil {
-			return agentexecution.ChildDefinition{}, err
-		}
-		built, err := appagentruntime.BuildConversationAgent(
-			ctx, &runtime.cfg, runtime.state, runtime.ideTeller, config.AgentKindIDE,
-			agentHost,
-		)
-		if err != nil {
-			return agentexecution.ChildDefinition{}, err
-		}
-		return finalize(agentdelegation.ChildDefinition(built.Definition, request.Child))
 	case agentrun.AgentKindInteractiveStory:
 		cycle, err := a.interactiveService().prepareInteractiveAgentCycle(ctx, interactiveAgentCycleRequest{
 			CommandID: parentRequest.CommandID, StoryID: binding.StoryID, BranchID: binding.BranchID,

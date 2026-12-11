@@ -38,6 +38,13 @@ export function buildAgentRunPresentation(
 
   const runViews: AgentMessageView[] = []
   let settled = false
+  // Live execution_summary items are created at cycle start and updated in place
+  // when the run finishes, so they may sit immediately before the first run view.
+  for (let prev = startIndex - 1; prev >= 0; prev -= 1) {
+    const view = views[prev]
+    if (!isAgentRunMetadataView(view)) break
+    if (view.metadata.run_id === runID && isAgentTerminalExecutionSummaryView(view)) settled = true
+  }
   let nextIndex = startIndex
   while (nextIndex < views.length) {
     const view = views[nextIndex]

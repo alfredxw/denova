@@ -1,5 +1,5 @@
 import { expect, test } from '../support/fixtures'
-import { createAndOpenBook } from '../support/api'
+import { createAgentChatSession, createAndOpenBook } from '../support/api'
 import { openWritingAgent } from '../support/agent-chat'
 
 // A menu anchored at the composer grows upward. The runtime row must stay at the
@@ -13,9 +13,7 @@ test('keeps the runtime submenu open while the engine catalog arrives late', asy
     changes: { theme: 'dark', agent_runtimes: { ide: { selected: 'native' }, general: { selected: 'native' }, interactive_story: { selected: 'native' } } } } })
   expect(seeded.ok(), await seeded.text()).toBe(true)
   const projectId = (await createAndOpenBook(request, 'Runtime menu layout')).projectId
-  const created = await request.post('/api/sessions', { data: { title: 'Runtime menu layout' } })
-  const sessionId = (await created.json()).id
-  expect((await request.post('/api/sessions/switch', { data: { id: sessionId } })).ok()).toBe(true)
+  const sessionId = (await createAgentChatSession(request, projectId, 'Runtime menu layout')).id
   const params = new URLSearchParams({ mode: 'writing', session_id: sessionId, story_id: '', branch_id: 'main' })
   const configPath = `/api/projects/${projectId}/conversation-config`
   const snapshot = await (await request.get(`${configPath}?${params}`)).json()

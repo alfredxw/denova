@@ -30,9 +30,18 @@ for (const product of ['writing', 'game'] as const) {
       const presentation = { call: 'delegation', result: 'delegation' }
       if (product === 'writing') {
         await page.route('**/session/messages?*', route => route.fulfill({ json: {
-          messages: tools.map((tool, index) => ({ id: `coordination-${index}`, role: 'assistant', metadata: { tool_presentation: presentation }, parts: [{
-            type: 'dynamic-tool', toolName: tool.name, toolCallId: `call-${index}`, state: 'output-available', input: tool.input, output: JSON.stringify(tool.output),
-          }] })), page: { has_more: false, total: tools.length },
+          messages: tools.map((tool, index) => ({
+            id: `tool:call-${index}`,
+            kind: 'tool',
+            tool_call_id: `call-${index}`,
+            tool_name: tool.name,
+            status: 'success',
+            streaming: false,
+            input: tool.input,
+            output: JSON.stringify(tool.output),
+            metadata: { tool_presentation: presentation },
+          })),
+          page: { has_more: false, total: tools.length },
         } }))
       } else {
         const events = tools.map((tool, index) => ({

@@ -22,10 +22,7 @@ for (const engine of ['codex', 'claude'] as const) {
       let sessionId: string
       if (kind === 'writing') {
         projectId = (await createAndOpenBook(request, `${engine} composer ${theme}`)).projectId
-        const response = await request.post('/api/sessions', { data: { title: `${engine} selection` } })
-        expect(response.ok(), await response.text()).toBe(true)
-        sessionId = (await response.json()).id
-        expect((await request.post('/api/sessions/switch', { data: { id: sessionId } })).ok()).toBe(true)
+        sessionId = (await createAgentChatSession(request, projectId, `${engine} selection`)).id
       } else {
         const directory = await mkdtemp(path.join(runtimeRoot, `${engine}-composer-`))
         projectId = (await registerAgentChatProject(request, directory)).id

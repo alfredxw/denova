@@ -19,6 +19,7 @@ import (
 	agentchat "denova/internal/agents/chat"
 	agentrun "denova/internal/agents/run"
 	"denova/internal/agents/session"
+	agentchatapp "denova/internal/app/agentchat"
 	apptask "denova/internal/app/task"
 
 	agenthistory "github.com/alfredxw/denova/agent/context/history"
@@ -120,14 +121,19 @@ func TestWritingLegacyCheckpointPreservesCompactionSummaryOnContinuation(t *test
 		t.Fatal(err)
 	}
 
+	firstApp.mu.RLock()
+	sessionID := firstApp.session.ID
+	firstApp.mu.RUnlock()
+	binding := agentchatapp.Binding{ProjectID: created.ProjectID, SessionID: sessionID}
+
 	runWritingTurn := func(application *App, commandID, message string) {
 		t.Helper()
-		task, err := application.StartTaskWithError(ctx, agentchat.ChatRequest{
+		task, err := application.AgentChat().StartTask(ctx, binding, agentchat.ChatRequest{
 			CommandID: commandID,
 			Message:   message,
 		})
 		if err != nil {
-			t.Fatalf("StartTaskWithError(%s): %v", commandID, err)
+			t.Fatalf("AgentChat().StartTask(%s): %v", commandID, err)
 		}
 		select {
 		case <-task.Done():
@@ -143,7 +149,7 @@ func TestWritingLegacyCheckpointPreservesCompactionSummaryOnContinuation(t *test
 	runWritingTurn(firstApp, "legacy-turn-1", archivedProse)
 	runWritingTurn(firstApp, "legacy-turn-2", "Keep this recent turn.")
 
-	compactionResult, err := firstApp.CompactContextCommand(ctx, "legacy-compact")
+	compactionResult, err := firstApp.AgentChat().CompactContext(ctx, binding, "legacy-compact")
 	if err != nil {
 		firstApp.Close()
 		t.Fatal(err)
@@ -153,9 +159,6 @@ func TestWritingLegacyCheckpointPreservesCompactionSummaryOnContinuation(t *test
 		t.Fatal("expected writing compaction to trigger")
 	}
 
-	firstApp.mu.RLock()
-	sessionID := firstApp.session.ID
-	firstApp.mu.RUnlock()
 	record, err := firstApp.projectRegistry.Get(created.ProjectID)
 	if err != nil {
 		firstApp.Close()
@@ -193,7 +196,7 @@ func TestWritingLegacyCheckpointPreservesCompactionSummaryOnContinuation(t *test
 		ProjectID: created.ProjectID,
 		StateRoot: layout.StoreRoot,
 		SessionID: sessionID,
-		Mode:      "ide",
+		Mode:      agentchatapp.RuntimeMode,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -278,7 +281,7 @@ func TestWritingLegacyCheckpointPreservesCompactionSummaryOnContinuation(t *test
 		secondApp.Close()
 		t.Fatal(err)
 	}
-	analysis, err := secondApp.AnalyzeContext(ctx, agentchat.ChatRequest{Message: "Inspect context."})
+	analysis, err := secondApp.AgentChat().AnalyzeContext(ctx, binding, agentchat.ChatRequest{Message: "Inspect context."})
 	if err != nil {
 		secondApp.Close()
 		t.Fatal(err)

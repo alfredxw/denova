@@ -11,8 +11,8 @@ beforeEach(async () => { await i18next.changeLanguage('en-US') })
 
 it('keeps historical turn media actions available without allowing narrative mutations', () => {
   const view = buildAgentMessageViews([{
-    id: 'old-reply', role: 'assistant', metadata: { turn_id: 'old-turn', agent_kind: 'interactive_story', display_phase: 'final' },
-    parts: [{ type: 'text', text: 'An earlier scene', state: 'done' }],
+    id: 'old-reply', kind: 'assistant', text: 'An earlier scene',
+    metadata: { turn_id: 'old-turn', agent_kind: 'interactive_story', display_phase: 'final' },
   }])[0]
   const generateImage = vi.fn()
   const readAloud = vi.fn()
@@ -47,11 +47,11 @@ function row(item: AgentChatListItem | AgentChatListItem[], active: boolean) {
 
 it('keeps nested tools attached to the root turn and places its attachment after all children', () => {
   const views = buildAgentMessageViews([{
-    id: 'parent', role: 'assistant', metadata: { run_id: 'root-run', navigation_turn_id: 'turn-1' },
-    parts: [{ type: 'dynamic-tool', toolName: 'bash', toolCallId: 'parent-call', state: 'output-available', input: {}, output: 'done' }],
+    id: 'parent', kind: 'tool', tool_name: 'bash', tool_call_id: 'parent-call', status: 'success', input: {}, output: 'done',
+    metadata: { run_id: 'root-run', navigation_turn_id: 'turn-1' },
   }, {
-    id: 'child', role: 'assistant', metadata: { run_id: 'root-run', parent_call_id: 'parent-call' },
-    parts: [{ type: 'dynamic-tool', toolName: 'read', toolCallId: 'child-call', state: 'output-available', input: {}, output: 'read' }],
+    id: 'child', kind: 'tool', tool_name: 'read', tool_call_id: 'child-call', status: 'success', input: {}, output: 'read',
+    metadata: { run_id: 'root-run', parent_call_id: 'parent-call' },
   }])
   const items = buildAgentChatListItems({ views, isStreaming: true, isExecutionActive: true, visibleActivityContent: '', collapseTraceGroups: true, groupSubAgentTimeline: false, timelineAttachments: [{ id: 'state', runId: 'root-run', content: 'Turn state' }] })
   expect(items.map(item => item.kind)).toEqual(['process', 'message', 'message', 'attachment'])
@@ -64,8 +64,8 @@ it('keeps nested tools attached to the root turn and places its attachment after
 it.each(['ide', 'interactive_story'])('shows one Run reference only after the %s output stops', (agentKind) => {
   const open = vi.fn()
   const messages: AgentUIMessage[] = [{
-    id: 'thinking', role: 'assistant', metadata: { run_id: 'current-run', agent_kind: agentKind },
-    parts: [{ type: 'reasoning', text: 'Working through the request', state: 'done' }],
+    id: 'thinking', kind: 'reasoning', text: 'Working through the request',
+    metadata: { run_id: 'current-run', agent_kind: agentKind },
   }]
   const renderRun = (active: boolean) => (
     <TrajectoryNavigationProvider value={{ enabled: true, intent: null, open }}>
@@ -76,15 +76,14 @@ it.each(['ide', 'interactive_story'])('shows one Run reference only after the %s
   expect(screen.queryByRole('button', { name: 'Copy Run ID' })).not.toBeInTheDocument()
   expect(screen.queryByRole('button', { name: 'Open in Trajectory' })).not.toBeInTheDocument()
 
-  // Cancellation can leave a reasoning/tool-only run without terminal prose.
   rerender(renderRun(false))
   expect(screen.getAllByRole('button', { name: 'Copy Run ID' })).toHaveLength(1)
   fireEvent.click(screen.getByRole('button', { name: 'Open in Trajectory' }))
   expect(open).toHaveBeenCalledWith({ projectId: 'project-a', runId: 'current-run' })
 
   messages.push({
-    id: 'reply', role: 'assistant', metadata: { run_id: 'current-run', agent_kind: agentKind, display_phase: 'final' },
-    parts: [{ type: 'text', text: 'Final answer', state: 'done' }],
+    id: 'reply', kind: 'assistant', text: 'Final answer',
+    metadata: { run_id: 'current-run', agent_kind: agentKind, display_phase: 'final' },
   })
   rerender(renderRun(false))
   expect(screen.getByText('Final answer')).toBeInTheDocument()
@@ -94,11 +93,9 @@ it.each(['ide', 'interactive_story'])('shows one Run reference only after the %s
 
 it('leaves the reference on the error message when it follows a failed run', () => {
   const items = runItems([{
-    id: 'thinking', role: 'assistant', metadata: { run_id: 'failed-run' },
-    parts: [{ type: 'reasoning', text: 'Working', state: 'done' }],
+    id: 'thinking', kind: 'reasoning', text: 'Working', metadata: { run_id: 'failed-run' },
   }, {
-    id: 'error', role: 'assistant', metadata: { run_id: 'failed-run' },
-    parts: [{ type: 'data-agent-error', data: { message: 'Request failed' } }],
+    id: 'error', kind: 'error', text: 'Request failed', data: { message: 'Request failed' }, metadata: { run_id: 'failed-run' },
   }], false)
   render(<>{row(items, false)}</>)
   expect(screen.getAllByRole('button', { name: 'Copy Run ID' })).toHaveLength(1)
@@ -111,8 +108,7 @@ it('hides Run actions while waiting for the model to emit content', () => {
 
 it('keeps Run actions hidden when execution remains active between streamed parts', () => {
   const item = runItems([{
-    id: 'thinking', role: 'assistant', metadata: { run_id: 'active-run' },
-    parts: [{ type: 'reasoning', text: 'Checking the result', state: 'done' }],
+    id: 'thinking', kind: 'reasoning', text: 'Checking the result', metadata: { run_id: 'active-run' },
   }], true)
   render(row(item, false))
   expect(screen.queryByRole('button', { name: 'Copy Run ID' })).not.toBeInTheDocument()
@@ -121,14 +117,12 @@ it('keeps Run actions hidden when execution remains active between streamed part
 it('shows Create branch from here only on completed canonical assistant replies when idle', () => {
   const onCreateBranch = vi.fn()
   const canonicalView = buildAgentMessageViews([{
-    id: 'msg-1', role: 'assistant',
+    id: 'msg-1', kind: 'assistant', text: 'Completed reply',
     metadata: { run_id: 'run-1', display_phase: 'final', canonical_message_id: 'agent-message-1' },
-    parts: [{ type: 'text', text: 'Completed reply', state: 'done' }],
   }])[0]
   const partialView = buildAgentMessageViews([{
-    id: 'msg-2', role: 'assistant',
+    id: 'msg-2', kind: 'assistant', text: 'Aborted reply',
     metadata: { run_id: 'run-2', display_phase: 'partial' },
-    parts: [{ type: 'text', text: 'Aborted reply', state: 'done' }],
   }])[0]
   const renderRow = (view: typeof canonicalView, streaming: boolean) => (
     <AgentChatListRow
@@ -146,11 +140,9 @@ it('shows Create branch from here only on completed canonical assistant replies 
   fireEvent.click(screen.getByRole('button', { name: 'Create branch from here' }))
   expect(onCreateBranch).toHaveBeenCalledWith(canonicalView)
 
-  // Hidden while streaming.
   rerender(renderRow(canonicalView, true))
   expect(screen.queryByRole('button', { name: 'Create branch from here' })).not.toBeInTheDocument()
 
-  // Hidden for non-canonical (aborted/partial) replies even when idle.
   rerender(renderRow(partialView, false))
   expect(screen.queryByRole('button', { name: 'Create branch from here' })).not.toBeInTheDocument()
 })

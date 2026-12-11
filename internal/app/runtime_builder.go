@@ -5,12 +5,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"denova/config"
-	agentchat "denova/internal/agents/chat"
 	agentconversation "denova/internal/agents/conversation"
 	"denova/internal/agents/session"
-	appconversation "denova/internal/app/conversation"
 	appsettings "denova/internal/app/settings"
 	"denova/internal/book"
 	"denova/internal/interactive"
@@ -117,8 +116,44 @@ func buildRuntime(ctx context.Context, cfg *config.Config, layout ProjectLayout)
 	return runtime, nil
 }
 
-func projectSessionConversation(runtime ideChatRuntime, request agentchat.ChatRequest) *agentconversation.SessionConversation {
-	return appconversation.ProjectConversation(sharedConversationRuntime(runtime), request)
+const defaultUserSessionID = "default"
+
+func activeUserSessionOrCreate(store *session.Store, runtimeCfg *config.Config) (*session.Session, error) {
+	if store == nil {
+		return nil, ErrNoWorkspace
+	}
+	activeID, _ := store.ActiveID()
+	activeID = strings.TrimSpace(activeID)
+	if activeID == "" || isAgentSessionID(activeID) {
+		activeID = defaultUserSessionID
+	} else if _, err := store.Get(activeID); err != nil {
+		activeID = defaultUserSessionID
+	}
+	var sess *session.Session
+	var err error
+	if store.Exists(activeID) {
+		sess, err = store.Get(activeID)
+		if err == nil {
+			_, err = agentconversation.EnsureSession(sess, runtimeCfg, config.AgentKindIDE)
+		}
+	} else {
+		seed, seedErr := agentconversation.RecentSessionSeed(store, runtimeCfg, config.AgentKindIDE, activeID)
+		if seedErr != nil {
+			return nil, seedErr
+		}
+		sess, err = store.GetOrCreateWithRuntimeConfig(activeID, seed)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := store.SetActiveID(sess.ID); err != nil {
+		return nil, err
+	}
+	return sess, nil
+}
+
+func isAgentSessionID(id string) bool {
+	return agentconversation.IsReservedSessionID(id)
 }
 
 func (a *App) resolveProject(id string, requireAvailable bool) (projectdomain.Record, projectdomain.Layout, error) {

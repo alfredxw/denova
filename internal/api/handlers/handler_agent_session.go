@@ -8,12 +8,12 @@ import (
 	"github.com/cloudwego/hertz/pkg/app"
 	"github.com/cloudwego/hertz/pkg/protocol/consts"
 
-	"denova/internal/api/agentui"
+	"denova/internal/api/timeline"
 )
 
 func (h *Handlers) HandleAgentSessionMessages(ctx context.Context, c *app.RequestContext) {
 	if !h.app.HasWorkspace() {
-		writeJSON(c, consts.StatusOK, []agentui.Message{})
+		writeJSON(c, consts.StatusOK, []timeline.Item{})
 		return
 	}
 	agentKind := strings.TrimSpace(c.Param("agent"))
@@ -39,7 +39,7 @@ func (h *Handlers) HandleAgentSessionMessages(ctx context.Context, c *app.Reques
 			return
 		}
 		writeJSON(c, consts.StatusOK, sessionMessagesPageDTO{
-			Messages: agentui.MessagesFromHistoryAtOffset(page.Entries, page.NextBefore),
+			Messages: timeline.ItemsFromHistoryAtOffset(page.Entries, page.NextBefore),
 			Page:     sessionMessagePageMeta{NextBefore: strconv.Itoa(page.NextBefore), HasMore: page.HasMore, Total: page.Total},
 		})
 		return
@@ -49,5 +49,5 @@ func (h *Handlers) HandleAgentSessionMessages(ctx context.Context, c *app.Reques
 		writeError(c, consts.StatusBadRequest, err.Error())
 		return
 	}
-	writeJSON(c, consts.StatusOK, agentui.MessagesFromHistory(entries))
+	writeJSON(c, consts.StatusOK, timeline.ItemsFromHistory(entries))
 }

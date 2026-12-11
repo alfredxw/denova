@@ -33,7 +33,7 @@ func TestServerShutdownDrainsSubscriptionsAndFinishesRequests(t *testing.T) {
 		sse.StreamTask(ctx, c, task)
 	})
 	server.engine.GET("/api/shutdown/writing/stream", func(ctx context.Context, c *hertzapp.RequestContext) {
-		sse.StreamTaskUI(ctx, c, task)
+		sse.StreamTaskTimeline(ctx, c, task)
 	})
 	requestStarted := make(chan struct{})
 	server.engine.GET("/api/shutdown/save", func(ctx context.Context, c *hertzapp.RequestContext) {

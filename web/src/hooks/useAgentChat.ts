@@ -10,7 +10,7 @@ import { fetchProjectSettings, fetchSettings } from '@/features/settings/api'
 import { formatApprovedPlanExecutionMessage } from '@/lib/plan-mode'
 import { agentCommandErrorMessage, agentCommandRetryKey, isKnownAgentCommandOutcome, mergeProjectedAgentQueue, rememberAgentCommandID } from '@/lib/agent-command'
 import { localizeAgentRuntimeError, localizeAgentRuntimeReason } from '@/lib/agent-runtime-error'
-import { AgentChatTransport, normalizeAgentUIMessages, buildAgentChatRequestBody, type AgentChatRequestMetadata, type AgentUIMessage } from '@/lib/agent-ui'
+import { AgentChatTransport, buildAgentChatRequestBody, type AgentChatRequestMetadata } from '@/lib/agent-ui'
 import { agentViewContent, type AgentPartRef } from '@/lib/agent-message-view'
 import { STREAMING_RENDER_INTERVAL_MS } from '@/lib/streaming/raf-update-batcher'
 import { isProjectChangeForProject, type WorkspaceChangeEvent } from '@/features/changes/types'
@@ -34,13 +34,13 @@ import {
   type WritingDisplayRehydrateRequest,
   type WritingTaskStatus,
 } from './use-agent-runtime-recovery'
-import { writingAgentChatClient, type AgentChatClient } from './agent-chat-client'
+import type { AgentChatClient } from './agent-chat-client'
 import { attachmentDescriptors, attachmentUploadsRetryIdentity, filesToAttachmentUploads, type ChatAttachmentDescriptor, type ChatAttachmentUpload } from '@/lib/chat-attachments'
 
 interface ChatOptions {
   projectId?: string
-  /** Explicit API binding. AgentChat supplies one immutable project/session client per tab. */
-  client?: AgentChatClient
+  /** Explicit API binding. Every conversation supplies its immutable project/session client. */
+  client: AgentChatClient
   onAgentFileChange?: (path?: string) => void | Promise<void>
   onWorkspaceChange?: (event: WorkspaceChangeEvent) => void | Promise<void>
 }
@@ -85,9 +85,9 @@ interface QueuedComposerDraft {
   restoreSubmission?: () => void
 }
 
-export function useAgentChat(options: ChatOptions = {}) {
+export function useAgentChat(options: ChatOptions) {
   const { t } = useTranslation()
-  const { projectId = '', client = writingAgentChatClient, onAgentFileChange, onWorkspaceChange } = options
+  const { projectId = '', client, onAgentFileChange, onWorkspaceChange } = options
   const terminalDiagnosticReceived = useRef(false)
   const transport = useMemo(() => new AgentChatTransport(client.transportOptions), [client])
   const [runtimeRecoverySignal, setRuntimeRecoverySignal] = useState(0)
@@ -103,39 +103,36 @@ export function useAgentChat(options: ChatOptions = {}) {
     status,
     error,
     completion,
+    retryInfo,
   } = useAgentStream({
     transport,
     throttle: STREAMING_RENDER_INTERVAL_MS,
-    onData: (part) => {
-      if (part.type === 'data-agent-error') {
-        const data = part.data as Record<string, unknown>
-        const content = localizeAgentRuntimeError(data, t('chat.activity.unknownError'), t)
-        terminalDiagnosticReceived.current = data.terminal === true
-        toast.error(content)
-        return
-      }
-      if (part.type === 'data-agent-activity') {
-        const data = part.data as Record<string, unknown>
-        if (data.event === 'goal_evaluation_failed' || data.code === 'agent_runtime.goal_evaluation_failed') {
-          toast.error(t('chat.activity.goalEvaluationFailed'))
+    onTurnEvent: (turnEvent) => {
+      const data = turnEvent.data || {}
+      switch (turnEvent.event) {
+        case 'error': {
+          const content = localizeAgentRuntimeError(data, t('chat.activity.unknownError'), t)
+          terminalDiagnosticReceived.current = data.terminal === true
+          toast.error(content)
           return
         }
-        if (data.event === 'agent_cycle_started') {
+        case 'goal_evaluation_failed':
+          toast.error(t('chat.activity.goalEvaluationFailed'))
+          return
+        case 'cycle_started': {
           const commandID = typeof data.command_id === 'string' ? data.command_id.trim() : ''
           const attachments = data.attachments as ChatAttachmentDescriptor[] | undefined
           if (commandID && Array.isArray(attachments) && attachments.length > 0) {
-            // Acceptance supplies persisted IDs; match the exact optimistic
-            // input so replay or another queued cycle cannot rebind its files.
-            setUIMessages(current => current.map(message => message.role === 'user' && message.id === commandID
-              ? { ...message, metadata: { ...message.metadata, attachments } }
-              : message))
+            setUIMessages(current => current.map(item => item.kind === 'user' && item.id === commandID
+              ? { ...item, metadata: { ...item.metadata, attachments } }
+              : item))
           }
           const operationID = typeof data.operation_id === 'string' ? data.operation_id.trim() : ''
           const cycle = typeof data.cycle === 'number' ? data.cycle : Number(data.cycle)
           projectStreamCycleRef.current(operationID, Number.isSafeInteger(cycle) ? cycle : undefined)
           return
         }
-        if (data.event === 'task_rehydrate_required' || data.code === 'agent_stream.rehydrate_required') {
+        case 'rehydrate_required': {
           const taskID = typeof data.task_id === 'string' ? data.task_id.trim() : ''
           const cursor = typeof data.cursor === 'number' ? data.cursor : Number(data.cursor)
           if (taskID && Number.isSafeInteger(cursor) && cursor >= 0) {
@@ -151,16 +148,19 @@ export function useAgentChat(options: ChatOptions = {}) {
           }
           return
         }
-        if (data.event === 'runtime_recovery_required' || data.code === 'agent_runtime.recovery_required') {
+        case 'recovery_required':
           setRuntimeRecoverySignal((current) => current + 1)
           return
+        case 'workspace_change': {
+          const event = data as WorkspaceChangeEvent
+          if (!projectId || !isProjectChangeForProject(event, projectId)) return
+          window.dispatchEvent(new CustomEvent('nova:workspace-change', { detail: event }))
+          void onWorkspaceChange?.(event)
+          return
         }
+        default:
+          return
       }
-      if (part.type !== 'data-agent-workspace-change') return
-      const event = part.data as WorkspaceChangeEvent
-      if (!projectId || !isProjectChangeForProject(event, projectId)) return
-      window.dispatchEvent(new CustomEvent('nova:workspace-change', { detail: event }))
-      void onWorkspaceChange?.(event)
     },
     onError: (error) => {
       // The task may settle before attachment; runtime recovery reloads the
@@ -175,16 +175,10 @@ export function useAgentChat(options: ChatOptions = {}) {
       void refreshSessionsRef.current()
     },
   })
-  const { messages, textConflicts } = useMemo(() => {
-    const textConflicts: string[] = []
-    const messages = normalizeAgentUIMessages(uiMessages, identity => textConflicts.push(identity)).flatMap<AgentUIMessage>((message) => {
-      const visibleParts = message.parts.filter((part) => part.type !== 'data-agent-error')
-      if (visibleParts.length === message.parts.length) return [message]
-      if (visibleParts.length === 0) return []
-      return [{ ...message, parts: visibleParts }]
-    })
-    return { messages, textConflicts }
-  }, [uiMessages])
+  const messages = useMemo(
+    () => uiMessages.filter((item) => item.kind !== 'error'),
+    [uiMessages],
+  )
   const transportStreaming = status === 'submitted' || status === 'streaming'
   const {
     activeSessionId,
@@ -292,23 +286,14 @@ export function useAgentChat(options: ChatOptions = {}) {
     client,
   })
   projectStreamCycleRef.current = projectStreamCycle
-  useEffect(() => {
-    if (!transportStreaming || !textConflicts.length) return
-    console.warn('[useAgentChat.ts] Reloading conflicting Agent display segments', { sessionID: activeSessionId, identities: textConflicts })
-    // Closing only the display connection triggers the existing canonical
-    // inspection/reconnect path. The accepted server operation keeps running.
-    stopAIStream()
-  }, [activeSessionId, stopAIStream, textConflicts, transportStreaming])
   const isStreaming = transportStreaming || recoveryPending
   // Recovery inspection temporarily sets recoveryPending even for an idle
   // conversation. Project-level running state must represent real execution,
   // not that startup probe.
   const isExecutionActive = transportStreaming || runtimeProjection?.active === true
-  const lastPart = messages.at(-1)?.parts.at(-1)
-  const retry = lastPart?.type === 'data-agent-activity' && lastPart.data.event === 'model_retry' ? lastPart.data : undefined
-  const activityContent = recoveryPending ? t('chat.activity.recovering') : retry && transportStreaming
-    ? t(retry.output_state === 'complete' ? 'chat.activity.modelRepair' : 'chat.activity.modelRetry', {
-      attempt: Number(retry.attempt) + 1, total: Number(retry.max_attempts), seconds: Math.ceil(Number(retry.delay_ms) / 1000),
+  const activityContent = recoveryPending ? t('chat.activity.recovering') : retryInfo && transportStreaming
+    ? t(retryInfo.output_state === 'complete' ? 'chat.activity.modelRepair' : 'chat.activity.modelRetry', {
+      attempt: Number(retryInfo.attempt) + 1, total: Number(retryInfo.max_attempts), seconds: Math.ceil(Number(retryInfo.delay_ms) / 1000),
     }) : status === 'submitted' ? t('chat.activity.thinking') : ''
 
   useEffect(() => {
@@ -541,13 +526,13 @@ export function useAgentChat(options: ChatOptions = {}) {
         const pendingRequest = sendMessage(
           {
             id: initialCommandID,
-            role: 'user',
+            kind: 'user',
+            text: sendOptions.displayMessage || resumeDisplayMessage || canonicalInput,
             metadata: {
               ...(sendOptions.hideUserMessage ? { display_hidden: true } : {}),
               ...(userReferences.length ? { user_references: userReferences } : {}),
               ...(sendOptions.attachments?.length ? { attachments: attachmentDescriptors(sendOptions.attachments) } : {}),
             },
-            parts: [{ type: 'text', text: sendOptions.displayMessage || resumeDisplayMessage || canonicalInput }],
           },
           { body, metadata: { onSubmissionAccepted: sendOptions.onSubmissionAccepted } satisfies AgentChatRequestMetadata },
         )

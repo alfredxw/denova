@@ -98,12 +98,19 @@ func TestExternalConversationUsesSharedGoalAndAllowsDraftRuntimeSelection(t *tes
 	if _, err := application.session.SetRuntimeConfig(next, initial.Revision); err != nil {
 		t.Fatal(err)
 	}
-	for _, mode := range []string{ConversationModeWriting, ConversationModeAgentChat} {
-		binding.Mode = mode
-		_, err := application.MutateConversationGoal(context.Background(), binding, ConversationGoalMutation{Action: "set", Objective: "Complete the chapter"})
-		if err != nil {
-			t.Fatalf("%s failed to create a shared Goal: %v", mode, err)
-		}
+	createdGoal, err := application.MutateConversationGoal(context.Background(), binding, ConversationGoalMutation{Action: "set", Objective: "Complete the chapter"})
+	if err != nil {
+		t.Fatalf("%s failed to create a shared Goal: %v", binding.Mode, err)
+	}
+	binding.Mode = ConversationModeAgentChat
+	sharedGoal, present, err := application.ConversationGoal(context.Background(), binding)
+	if err != nil || !present || sharedGoal.Objective != "Complete the chapter" || sharedGoal.Revision != createdGoal.Revision {
+		t.Fatalf("agent_chat did not observe shared Writing Goal: state=%+v present=%v err=%v", sharedGoal, present, err)
+	}
+	if _, err := application.MutateConversationGoal(context.Background(), binding, ConversationGoalMutation{
+		Action: "set", Objective: "Complete and revise the chapter", ExpectedRevision: sharedGoal.Revision,
+	}); err != nil {
+		t.Fatalf("agent_chat failed to update shared Goal: %v", err)
 	}
 	created, err := application.AgentChat().PatchConversationConfig(t.Context(), agentchatapp.Binding{ProjectID: binding.ProjectID, SessionID: "uncreated"}, conversationconfig.Patch{Runtime: &config.RuntimeSelection{Kind: config.RuntimeNative}}, 0)
 	if err != nil || created.Revision == 0 || created.Engine().Kind != config.RuntimeNative {

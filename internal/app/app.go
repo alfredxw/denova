@@ -63,8 +63,6 @@ type App struct {
 	projectRegistry                 *projectdomain.Registry
 	bookMetaStore                   *book.MetaStore
 	versionService                  *book.VersionService
-	activeTask                      *apptask.Task
-	activeWritingRun                *writingTaskRun
 	activeInteractiveRun            *interactiveTaskRun
 	workspaceTasks                  map[*apptask.Task]string
 	workspaceTaskLeases             map[*apptask.Task]*concurrency.Lease
@@ -96,7 +94,6 @@ type App struct {
 	terminals *terminal.Manager
 
 	workspaceApp       *workspaceService
-	chatApp            *ChatAppService
 	agentChatApp       *agentchatapp.Service
 	interactiveApp     *InteractiveAppService
 	loreApp            *loreapp.Service
@@ -332,9 +329,6 @@ func (a *App) ensureServices() {
 		a.updates = update.NewService()
 		a.agentEngines = agentruntime.NewEngines()
 		a.workspaceApp = &workspaceService{app: a}
-		a.chatApp = &ChatAppService{
-			app: a, starts: apptask.NewStartRegistry(apptask.StartRegistryOptions{Label: "Writing"}),
-		}
 		a.agentChatApp = agentchatapp.NewService(agentChatHost{app: a}, a.projectRegistry)
 		a.interactiveApp = &InteractiveAppService{app: a}
 		if a.automationApp == nil {
@@ -372,11 +366,6 @@ func (a *App) ensureServices() {
 func (a *App) workspaceService() *workspaceService {
 	a.ensureServices()
 	return a.workspaceApp
-}
-
-func (a *App) chat() *ChatAppService {
-	a.ensureServices()
-	return a.chatApp
 }
 
 // AgentChat exposes the cohesive project-scoped conversation service.
@@ -496,8 +485,6 @@ func (a *App) applyRuntime(runtime *runtimeState) {
 		a.cfg.ProjectID = runtime.projectID
 		a.cfg.ProjectStoreDir = runtime.projectStoreRoot
 	}
-	a.activeTask = nil
-	a.activeWritingRun = nil
 	a.activeInteractiveRun = nil
 }
 
@@ -512,8 +499,6 @@ func (a *App) clearRuntime() {
 	a.sessionStore = nil
 	a.session = nil
 	a.versionService = nil
-	a.activeTask = nil
-	a.activeWritingRun = nil
 	a.activeInteractiveRun = nil
 }
 
@@ -611,9 +596,6 @@ func (a *App) abortOwnedAgentTasks(ctx context.Context) {
 		if task != nil {
 			unique[task] = struct{}{}
 		}
-	}
-	if a.activeTask != nil {
-		add(a.activeTask)
 	}
 	if a.activeInteractiveRun != nil && a.activeInteractiveRun.task != nil {
 		add(a.activeInteractiveRun.task)

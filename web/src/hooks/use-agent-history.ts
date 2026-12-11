@@ -1,12 +1,12 @@
 import { useCallback, useRef, useState } from 'react'
 import type { SessionSummary } from '@/lib/api'
-import { normalizeAgentUIMessages, type AgentUIMessage } from '@/lib/agent-ui'
+import { reconcileTimelineItems, type AgentUIMessage } from '@/lib/agent-ui'
 import { filterInternalPlanUIMessages } from './agent-chat-state'
-import { writingAgentChatClient, type AgentChatClient } from './agent-chat-client'
+import type { AgentChatClient } from './agent-chat-client'
 
 interface WritingAgentHistoryOptions {
   setMessages: (messages: AgentUIMessage[] | ((messages: AgentUIMessage[]) => AgentUIMessage[])) => void
-  client?: AgentChatClient
+  client: AgentChatClient
   transportStreaming?: boolean
 }
 
@@ -16,7 +16,7 @@ interface WritingAgentHistoryOptions {
  * Authoritative reloads replace provisional stream state; pagination only
  * prepends a page when no newer authoritative reload has superseded it.
  */
-export function useWritingAgentHistory({ setMessages, client = writingAgentChatClient, transportStreaming = false }: WritingAgentHistoryOptions) {
+export function useWritingAgentHistory({ setMessages, client, transportStreaming = false }: WritingAgentHistoryOptions) {
   const transportStreamingRef = useRef(transportStreaming)
   transportStreamingRef.current = transportStreaming
   const fixedSessionId = client.fixedSessionId || ''
@@ -121,7 +121,7 @@ export function useWritingAgentHistory({ setMessages, client = writingAgentChatC
         hasMore: page.hasMore,
       }
       setHasEarlierMessages(page.hasMore)
-      setMessages((messages) => normalizeAgentUIMessages([...earlierMessages, ...messages]))
+      setMessages((messages) => reconcileTimelineItems([...earlierMessages, ...messages]))
     } catch (error) {
       if (historyGeneration === historyRequestGenerationRef.current && requestID === earlierHistoryRequestRef.current) {
         console.error('Failed to load earlier conversation history', error)

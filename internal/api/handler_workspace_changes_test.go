@@ -121,7 +121,8 @@ func TestUnifiedSnapshotsAndCommentsAPI(t *testing.T) {
 		t.Fatalf("unexpected comments list: %#v", commentsList)
 	}
 
-	feedbackResp := performJSONRequest(t, server, http.MethodPost, "/api/chat/context-analysis", map[string]any{
+	feedbackResp := performProjectRequest(t, server, http.MethodPost, projectID, "/agent-chat/chat/context-analysis", map[string]any{
+		"session_id":  "default",
 		"message":     "请处理审阅意见",
 		"comment_ids": []string{commentBody.Comment.ID},
 	})
@@ -150,7 +151,8 @@ func TestUnifiedSnapshotsAndCommentsAPI(t *testing.T) {
 		t.Fatalf("review feedback was not resolved from comment store: %#v", trustedFeedback)
 	}
 
-	forgedResp := performJSONRequest(t, server, http.MethodPost, "/api/chat/context-analysis", map[string]any{
+	forgedResp := performProjectRequest(t, server, http.MethodPost, projectID, "/agent-chat/chat/context-analysis", map[string]any{
+		"session_id":  "default",
 		"message":     "请处理审阅意见",
 		"comment_ids": []string{"forged-comment"},
 	})

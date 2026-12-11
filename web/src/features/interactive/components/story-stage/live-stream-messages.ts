@@ -45,7 +45,7 @@ export function promoteMessageTargets(messages: AgentUIMessage[]) {
 export function finishLiveReasoning(messages: AgentUIMessage[], metadata: AgentMessageMetadata) {
   return messages.map(message => {
     if (!sameLiveMessageSource(message.metadata, metadata) || !isStreamingMessageKind(message, 'reasoning')) return message
-    return { ...message, parts: message.parts.map(part => part.type === 'reasoning' ? { ...part, state: 'done' as const } : part) }
+    return { ...message, streaming: false }
   })
 }
 
@@ -56,10 +56,8 @@ export function promoteMessageTarget(message: AgentUIMessage): AgentUIMessage {
   return {
     ...message,
     metadata,
-    parts: message.parts.map((part) => part.type === 'text' || part.type === 'reasoning'
-      ? { ...part, text: target }
-      : part),
-  } as AgentUIMessage
+    ...(message.kind === 'assistant' || message.kind === 'reasoning' ? { text: target } : {}),
+  }
 }
 
 export function streamMetadataFromPayload(payload: Record<string, unknown>): AgentMessageMetadata {
@@ -132,64 +130,50 @@ export function findToolMessageIndexForPayload(
 function findToolMessageIndex(messages: AgentUIMessage[], id?: string, name?: string) {
   if (id) {
     for (let i = messages.length - 1; i >= 0; i--) {
-      const tool = toolPart(messages[i])
-      if (tool && (tool.toolCallId === id || messages[i].id === id)) return i
+      const item = messages[i]
+      if (item.kind === 'tool' && (item.tool_call_id === id || item.id === id)) return i
     }
     return -1
   }
   if (name) {
     let match = -1
     for (let i = messages.length - 1; i >= 0; i--) {
-      const tool = toolPart(messages[i])
-      if (!tool || tool.toolName !== name) continue
+      const item = messages[i]
+      if (item.kind !== 'tool' || item.tool_name !== name) continue
       if (match >= 0) return -1
       match = i
     }
     return match
   }
   for (let i = messages.length - 1; i >= 0; i--) {
-    if (toolPart(messages[i])) return i
+    if (messages[i].kind === 'tool') return i
   }
   return -1
 }
 
 export function updateToolMessageInput(message: AgentUIMessage, input: string): AgentUIMessage {
-  return updateToolPart(message, (part) => ({
-    ...part, input,
-    toolMetadata: { ...(part.toolMetadata as Record<string, unknown> | undefined), input_text: input },
-  }))
+  if (message.kind !== 'tool') return message
+  return { ...message, input, input_text: input }
 }
 
 export function completeToolMessage(message: AgentUIMessage, result: string): AgentUIMessage {
-  return updateToolPart(message, (part) => ({
-    ...part,
-    input: typeof part.input === 'string' ? parseAgentToolInput(part.input) : part.input,
-    state: 'output-available',
-    output: result,
-  }))
-}
-
-export function toolMessageInput(message: AgentUIMessage) {
-  const part = toolPart(message)
-  return typeof part?.input === 'string' ? part.input : ''
-}
-
-function updateToolPart(message: AgentUIMessage, update: (part: Record<string, unknown>) => Record<string, unknown>): AgentUIMessage {
+  if (message.kind !== 'tool') return message
   return {
     ...message,
-    parts: message.parts.map((part) => part.type === 'dynamic-tool'
-      ? update(part as unknown as Record<string, unknown>) as AgentUIMessage['parts'][number]
-      : part),
+    input: typeof message.input === 'string' ? parseAgentToolInput(message.input) : message.input,
+    status: 'success',
+    streaming: false,
+    output: result,
   }
 }
 
-function toolPart(message: AgentUIMessage): Record<string, unknown> | undefined {
-  return message.parts.find((part) => part.type === 'dynamic-tool') as unknown as Record<string, unknown> | undefined
+export function toolMessageInput(message: AgentUIMessage) {
+  if (message.kind !== 'tool') return ''
+  return typeof message.input_text === 'string' ? message.input_text : (typeof message.input === 'string' ? message.input : '')
 }
 
 function isStreamingMessageKind(message: AgentUIMessage, role: BufferedLiveMessage['role']) {
-  const type = role === 'assistant' ? 'text' : 'reasoning'
-  return message.parts.some((part) => part.type === type && 'state' in part && part.state === 'streaming')
+  return message.kind === role && message.streaming === true
 }
 
 function sameLiveMessageSource(message: AgentMessageMetadata | undefined, metadata: AgentMessageMetadata) {

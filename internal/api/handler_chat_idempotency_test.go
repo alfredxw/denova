@@ -1,74 +1,43 @@
 package api
 
 import (
-	"encoding/json"
 	"net/http"
 	"strings"
 	"testing"
 )
 
-func TestWritingAgentEndpointsRejectAStaleSessionBinding(t *testing.T) {
+func TestLegacyForegroundChatEndpointsAreRemoved(t *testing.T) {
 	application := newTestApplication(t)
-	staleSessionID := activeWritingSessionID(t, application)
-	if _, err := application.CreateSession("new active Session"); err != nil {
-		t.Fatal(err)
-	}
 	server := NewServer(application, "0")
 
-	start := performJSONRequest(t, server, http.MethodPost, "/api/chat", map[string]any{
-		"session_id": staleSessionID,
-		"command_id": "stale-session-http-start",
-		"message":    "continue the stale Session",
-	})
-	if start.Code != http.StatusConflict {
-		t.Fatalf("stale start status=%d body=%s", start.Code, start.Body.String())
+	for _, test := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodPost, "/api/chat"},
+		{http.MethodGet, "/api/chat/stream"},
+		{http.MethodGet, "/api/chat/active"},
+		{http.MethodPost, "/api/chat/commands"},
+		{http.MethodPost, "/api/chat/recovery"},
+		{http.MethodPost, "/api/chat/context-analysis"},
+		{http.MethodPost, "/api/chat/context-compaction"},
+		{http.MethodDelete, "/api/chat/context-compaction/active"},
+		{http.MethodGet, "/api/sessions"},
+		{http.MethodGet, "/api/session/messages"},
+		{http.MethodPost, "/api/command"},
+	} {
+		resp := performJSONRequest(t, server, test.method, test.path, nil)
+		if resp.Code != http.StatusNotFound {
+			t.Fatalf("legacy route %s %s status=%d, want 404 body=%s", test.method, test.path, resp.Code, resp.Body.String())
+		}
 	}
-	assertAgentRuntimeErrorCode(t, start.Body.Bytes(), "agent_runtime.context_changed")
-
-	active := performJSONRequest(t, server, http.MethodGet, "/api/chat/active?session_id="+staleSessionID, nil)
-	if active.Code != http.StatusConflict {
-		t.Fatalf("stale active status=%d body=%s", active.Code, active.Body.String())
-	}
-	var payload map[string]any
-	if err := json.Unmarshal(active.Body.Bytes(), &payload); err != nil {
-		t.Fatal(err)
-	}
-	if payload["code"] != "agent_runtime.context_changed" {
-		t.Fatalf("stale active error=%#v", payload)
-	}
-
-	command := performJSONRequest(t, server, http.MethodPost, "/api/chat/commands", map[string]any{
-		"session_id": staleSessionID, "type": "abort", "command_id": "stale-session-abort",
-		"target_operation_id": "operation-from-session-a", "reason": "user_requested",
-	})
-	if command.Code != http.StatusConflict {
-		t.Fatalf("stale command status=%d body=%s", command.Code, command.Body.String())
-	}
-	assertAgentRuntimeErrorCode(t, command.Body.Bytes(), "agent_runtime.context_changed")
-
-	recovery := performJSONRequest(t, server, http.MethodPost, "/api/chat/recovery", map[string]any{
-		"session_id": staleSessionID,
-		"action": map[string]any{
-			"kind": "start_turn", "command_id": "stale-session-recovery", "operation_id": "operation-from-session-a",
-		},
-	})
-	if recovery.Code != http.StatusConflict {
-		t.Fatalf("stale recovery status=%d body=%s", recovery.Code, recovery.Body.String())
-	}
-	assertAgentRuntimeErrorCode(t, recovery.Body.Bytes(), "agent_runtime.context_changed")
-
-	stream := performJSONRequest(t, server, http.MethodGet, "/api/chat/stream?task_id=task-from-session-a&session_id="+staleSessionID, nil)
-	if stream.Code != http.StatusConflict {
-		t.Fatalf("stale stream status=%d body=%s", stream.Code, stream.Body.String())
-	}
-	assertAgentRuntimeErrorCode(t, stream.Body.Bytes(), "agent_runtime.context_changed")
 }
 
 func TestChatRequiresCallerCommandIDBeforeStartingTask(t *testing.T) {
 	application := newTestApplication(t)
 	server := NewServer(application, "0")
 
-	response := performJSONRequest(t, server, http.MethodPost, "/api/chat", map[string]any{
+	response := performJSONRequest(t, server, http.MethodPost, agentChatBasePath(application)+"/chat", map[string]any{
 		"session_id": activeWritingSessionID(t, application), "message": "write",
 	})
 	if response.Code != http.StatusBadRequest {
@@ -83,6 +52,8 @@ func TestChatRequiresCallerCommandIDBeforeStartingTask(t *testing.T) {
 func TestContextCompactionEndpointsRequireRetryIdentity(t *testing.T) {
 	application := newTestApplication(t)
 	server := NewServer(application, "0")
+	base := agentChatBasePath(application)
+	sessionID := activeWritingSessionID(t, application)
 
 	tests := []struct {
 		name   string
@@ -90,8 +61,8 @@ func TestContextCompactionEndpointsRequireRetryIdentity(t *testing.T) {
 		path   string
 		body   any
 	}{
-		{name: "writing compact", method: http.MethodPost, path: "/api/chat/context-compaction", body: map[string]any{}},
-		{name: "writing remove", method: http.MethodDelete, path: "/api/chat/context-compaction/active", body: nil},
+		{name: "agent chat compact", method: http.MethodPost, path: base + "/chat/context-compaction", body: map[string]any{"session_id": sessionID}},
+		{name: "agent chat remove", method: http.MethodDelete, path: base + "/chat/context-compaction/active?session_id=" + sessionID, body: nil},
 		{name: "game compact", method: http.MethodPost, path: "/api/interactive/stories/story-1/context-compaction", body: map[string]any{"branch_id": "main"}},
 		{name: "game remove", method: http.MethodDelete, path: "/api/interactive/stories/story-1/context-compaction/active?branch=main", body: nil},
 	}
@@ -107,5 +78,17 @@ func TestContextCompactionEndpointsRequireRetryIdentity(t *testing.T) {
 				t.Fatalf("retry identity error is not bilingual: %s", body)
 			}
 		})
+	}
+
+	removeResp := performJSONRequest(t, server, http.MethodDelete, base+"/chat/context-compaction/active?session_id="+sessionID+"&command_id=remove-empty-checkpoint", nil)
+	if removeResp.Code != http.StatusOK {
+		t.Fatalf("agent chat remove compaction status=%d body=%s", removeResp.Code, removeResp.Body.String())
+	}
+	var payload struct {
+		Removed bool `json:"removed"`
+	}
+	decodeResponse(t, removeResp.Body.Bytes(), &payload)
+	if payload.Removed {
+		t.Fatalf("expected removed=false on fresh session, got %+v", payload)
 	}
 }

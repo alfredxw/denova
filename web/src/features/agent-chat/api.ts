@@ -1,5 +1,5 @@
-import type { UIMessageChunk } from 'ai'
-import { fetchAPI, jsonHeaders, parseUIMessageStream, requestJSON, responseAPIError } from '@/lib/api-client/client'
+import type { TimelineStreamEvent } from '@/lib/agent-ui'
+import { fetchAPI, jsonHeaders, parseTimelineEventStream, requestJSON, responseAPIError } from '@/lib/api-client/client'
 import { projectAPIPath } from '@/lib/api-client/project-scope'
 
 export interface AgentChatSession {
@@ -169,8 +169,8 @@ export async function branchAgentChatSession(
   })
 }
 
-/** Start a turn in a Project Agent conversation and return its UI stream. */
-export async function runAgentChatStream(projectId: string, request: AgentChatRunRequest): Promise<ReadableStream<UIMessageChunk>> {
+/** Start a turn in a Project Agent conversation and return its typed timeline stream. */
+export async function runAgentChatStream(projectId: string, request: AgentChatRunRequest): Promise<ReadableStream<TimelineStreamEvent>> {
   const response = await fetchAPI(projectAPIPath(projectId, 'agent-chat/chat'), {
     method: 'POST',
     headers: jsonHeaders,
@@ -178,7 +178,7 @@ export async function runAgentChatStream(projectId: string, request: AgentChatRu
   })
   if (!response.ok) throw await responseAPIError(response)
   if (!response.body) throw new Error('Project Agent response has no body')
-  return parseUIMessageStream(response.body)
+  return parseTimelineEventStream(response.body)
 }
 
 export async function renameAgentChatSession(projectId: string, sessionId: string, title: string): Promise<void> {

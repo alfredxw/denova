@@ -11,7 +11,7 @@ import { createStablePortalHost, StablePortalSlot } from '@/components/layout/st
 import type { ImagePreset, Teller } from '@/features/interactive/types'
 import { DEFAULT_NARRATIVE_STYLE_ID, resolveNarrativeStyle } from '@/features/interactive/narrative-style'
 import { novaEase } from '@/features/motion/motion-tokens'
-import { APIError, answerSessionAsk, cancelSessionAsk, createVersion, removeChatContextCompaction, versionQueryKeys } from '@/lib/api'
+import { APIError, createVersion, versionQueryKeys } from '@/lib/api'
 import type {
   ActiveChatTask,
   AgentAskAnswer,
@@ -251,9 +251,9 @@ function AgentPanelComponent({
   onDeleteSession,
   onLoadEarlierHistory,
   onRefreshHistory,
-  onAnswerAsk = answerSessionAsk,
-  onCancelAsk = cancelSessionAsk,
-  onRemoveContextCompaction = removeChatContextCompaction,
+  onAnswerAsk,
+  onCancelAsk,
+  onRemoveContextCompaction = null,
   onSend,
   onAnalyzeContext,
   onStop,
@@ -628,7 +628,7 @@ function AgentPanelComponent({
   const resolveAsk = useCallback(
     async (view: AgentMessageView, action: { status: 'answered'; answers: AgentAskAnswer[] } | { status: 'cancelled' }) => {
       const askID = agentViewAskID(view)
-      if (!activeSessionId || !askID) throw new Error('Cannot resolve an Ask without its Session and interaction IDs')
+      if (!activeSessionId || !askID || !onAnswerAsk || !onCancelAsk) throw new Error('Cannot resolve an Ask without its Session and interaction handlers')
       return resolveAgentAskAndRefresh(
         action,
         {

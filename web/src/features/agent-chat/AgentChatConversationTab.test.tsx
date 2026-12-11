@@ -26,9 +26,8 @@ vi.mock('./api', () => ({
 vi.mock('@/components/Chat/AgentPanel', () => ({
   AgentPanel: ({ onCreateBranch }: { onCreateBranch?: (view: AgentMessageView) => void }) => {
     const view = buildAgentMessageViews([{
-      id: 'a-1', role: 'assistant',
+      id: 'a-1', kind: 'assistant', text: 'Completed reply',
       metadata: { canonical_message_id: 'agent-message-1', display_phase: 'final' },
-      parts: [{ type: 'text', text: 'Completed reply', state: 'done' }],
     }])[0]
     return onCreateBranch ? <button type="button" onClick={() => onCreateBranch(view)}>branch reply</button> : null
   },

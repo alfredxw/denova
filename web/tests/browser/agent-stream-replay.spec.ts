@@ -1,14 +1,15 @@
 import { mkdtemp } from 'node:fs/promises'
 import path from 'node:path'
-import type { UIMessageChunk } from 'ai'
 import { runtimeRoot } from '../../scripts/e2e-paths.mjs'
-import type { AgentUIMessage } from '../../src/lib/agent-ui'
+import type { AgentTimelineItem, TimelineStreamEvent } from '../../src/lib/agent-ui'
 import { expect, test } from '../support/fixtures'
 import { createAndOpenBook, createAgentChatSession, registerAgentChatProject } from '../support/api'
 import { openAgentChatSession, openAgentChatWorkbench, openWritingAgent } from '../support/agent-chat'
 
+const sseFrame = (frame: TimelineStreamEvent) => `event: ${frame.event}\ndata: ${JSON.stringify(frame.data)}\n\n`
+
 for (const [product, theme] of [['writing', 'dark'], ['general', 'light']] as const) {
-  test(`${product} preserves replayed text and recovers conflicting segments in ${theme}`, async ({ page, request }) => {
+  test(`${product} preserves replayed text and rehydrates on server cursor gap in ${theme}`, async ({ page, request }) => {
     const book = await createAndOpenBook(request, `Replay ${product}`)
     const project = product === 'general'
       ? await registerAgentChatProject(request, await mkdtemp(path.join(runtimeRoot, 'replay-project-')))
@@ -35,7 +36,7 @@ for (const [product, theme] of [['writing', 'dark'], ['general', 'light']] as co
             listener = event => {
               const detail = (event as CustomEvent<string>).detail
               controller.enqueue(new TextEncoder().encode(detail))
-              if (detail.includes('data: [DONE]')) {
+              if (detail.includes('event: turn.done') || detail.includes('"event":"rehydrate_required"')) {
                 window.removeEventListener('test-agent-replay', listener)
                 controller.close()
               }
@@ -47,10 +48,14 @@ for (const [product, theme] of [['writing', 'dark'], ['general', 'light']] as co
       }
     })
     const metadata = (segment: string) => ({ run_id: 'replay-run', display_segment_id: segment })
-    const durableMessage = (segment: string, text: string): AgentUIMessage => ({
-      id: `history-${segment}`, role: 'assistant', metadata: metadata(segment), parts: [{ type: 'text', text, state: 'done' }],
+    const durableItem = (segment: string, text: string): AgentTimelineItem => ({
+      id: segment,
+      kind: 'assistant',
+      text,
+      streaming: false,
+      metadata: metadata(segment),
     })
-    let history = [durableMessage('first', 'Known durable answer.'), durableMessage('second', 'Second durable answer.')]
+    let history = [durableItem('first', 'Known durable answer.'), durableItem('second', 'Second durable answer.')]
     let historyReads = 0
     let settled = false
     let releaseActiveCheck!: () => void
@@ -72,19 +77,23 @@ for (const [product, theme] of [['writing', 'dark'], ['general', 'light']] as co
     })
     await page.route(`**${apiPath}/chat/stream?*`, route => {
       streamRequests.push(new URL(route.request().url()))
-      const chunks: UIMessageChunk[] = [
-        { type: 'start', messageId: `replay-${streamRequests.length}`, messageMetadata: { run_id: 'replay-run' } },
-        { type: 'text-start', id: 'first', providerMetadata: { agent: metadata('first') } },
-        { type: 'text-delta', id: 'first', delta: 'Known' },
+      const frames: TimelineStreamEvent[] = [
+        { event: 'item.delta', data: { id: 'first', kind: 'assistant', text_delta: 'Known', metadata: metadata('first') } },
         // This visible marker proves the short prefix reached a rendered batch.
-        { type: 'message-metadata', messageMetadata: { run_id: 'replay-marker' } },
-        { type: 'text-start', id: 'marker' },
-        { type: 'text-delta', id: 'marker', delta: `Replay attached ${streamRequests.length}.` },
-        { type: 'text-end', id: 'marker' },
-        { type: 'message-metadata', messageMetadata: { run_id: 'replay-run' } },
+        {
+          event: 'item.upsert',
+          data: {
+            id: `marker-${streamRequests.length}`,
+            kind: 'assistant',
+            text: `Replay attached ${streamRequests.length}.`,
+            streaming: false,
+            metadata: { run_id: 'replay-marker' },
+          },
+        },
       ]
-      return route.fulfill({ headers: { 'content-type': 'text/event-stream', 'x-test-agent-replay': 'true' },
-        body: chunks.map(chunk => `data: ${JSON.stringify(chunk)}\n\n`).join(''),
+      return route.fulfill({
+        headers: { 'content-type': 'text/event-stream', 'x-test-agent-replay': 'true' },
+        body: frames.map(sseFrame).join(''),
       })
     })
 
@@ -106,25 +115,22 @@ for (const [product, theme] of [['writing', 'dark'], ['general', 'light']] as co
     await expect(page.locator('p').filter({ hasText: /^Known$/ })).toHaveCount(0)
     await expect(page.locator('[data-action="stop"]').filter({ visible: true })).toBeVisible()
     await page.evaluate(() => window.dispatchEvent(new CustomEvent('test-agent-replay', {
-      detail: `data: ${JSON.stringify({ type: 'text-delta', id: 'first', delta: ' durable answer. Continued.' })}\n\n`,
+      detail: 'event: item.delta\ndata: {"id":"first","kind":"assistant","text_delta":" durable answer. Continued."}\n\n',
     })))
     await expect(page.getByText('Known durable answer. Continued.', { exact: true })).toHaveCount(1)
 
-    const readsBeforeConflict = historyReads
-    history = [durableMessage('first', 'Known durable answer. Continued.'), durableMessage('second', 'Authoritative recovered answer.')]
-    await page.evaluate(agent => window.dispatchEvent(new CustomEvent('test-agent-replay', {
-      detail: [
-        { type: 'text-start', id: 'second', providerMetadata: { agent } },
-        { type: 'text-delta', id: 'second', delta: 'Conflicting replay must not replace history.' },
-      ].map(chunk => `data: ${JSON.stringify(chunk)}\n\n`).join(''),
-    })), metadata('second'))
+    const readsBeforeRehydrate = historyReads
+    history = [durableItem('first', 'Known durable answer. Continued.'), durableItem('second', 'Authoritative recovered answer.')]
+    await page.evaluate(() => window.dispatchEvent(new CustomEvent('test-agent-replay', {
+      detail: 'event: turn.event\ndata: {"event":"rehydrate_required","data":{"code":"agent_stream.rehydrate_required","task_id":"existing-task","cursor":10,"settled":false}}\n\n',
+    })))
     await expect(page.getByText('Replay attached 2.', { exact: true })).toBeVisible()
     await expect(page.getByText('Authoritative recovered answer.', { exact: true })).toHaveCount(1)
     await expect(page.getByText('Known durable answer. Continued.', { exact: true })).toHaveCount(1)
-    await expect(page.getByText('Conflicting replay must not replace history.', { exact: true })).toHaveCount(0)
-    expect(historyReads).toBeGreaterThan(readsBeforeConflict)
+    expect(historyReads).toBeGreaterThan(readsBeforeRehydrate)
     expect(streamRequests).toHaveLength(2)
     expect(streamRequests.map(url => url.searchParams.get('task_id'))).toEqual(['existing-task', 'existing-task'])
+    expect(streamRequests[1].searchParams.get('after')).toBe('10')
     expect(streamRequests[0].searchParams.get('session_id')).toBeTruthy()
     expect(streamRequests[1].searchParams.get('session_id')).toBe(streamRequests[0].searchParams.get('session_id'))
     expect(commands).toEqual([])
@@ -142,7 +148,7 @@ for (const [product, theme] of [['writing', 'dark'], ['general', 'light']] as co
     })
     settled = true
     await page.evaluate(() => window.dispatchEvent(new CustomEvent('test-agent-replay', {
-      detail: 'data: {"type":"text-end","id":"first"}\n\ndata: {"type":"finish"}\n\ndata: [DONE]\n\n',
+      detail: 'event: item.complete\ndata: {"id":"first","kind":"assistant"}\n\nevent: turn.done\ndata: {"reason":"stop"}\n\n',
     })))
     await expect(page.locator('[data-action="stop"]').filter({ visible: true })).toHaveCount(0)
     await expect(page.getByText('Authoritative recovered answer.', { exact: true })).toHaveCount(1)

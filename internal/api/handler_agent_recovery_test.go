@@ -10,7 +10,7 @@ import (
 func TestStaleWritingTaskStreamRequiresTypedRehydration(t *testing.T) {
 	application := newTestApplication(t)
 	server := NewServer(application, "0")
-	response := performJSONRequest(t, server, http.MethodGet, "/api/chat/stream?task_id=task-from-old-process&session_id="+activeWritingSessionID(t, application), nil)
+	response := performJSONRequest(t, server, http.MethodGet, agentChatBasePath(application)+"/chat/stream?task_id=task-from-old-process&session_id="+activeWritingSessionID(t, application), nil)
 	if response.Code != http.StatusConflict {
 		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
 	}
@@ -59,7 +59,7 @@ func TestRecoveryEndpointDoesNotEchoOrTrustCallerPayload(t *testing.T) {
 		},
 		"payload": "DO_NOT_ECHO",
 	}
-	response := performJSONRequest(t, server, http.MethodPost, "/api/chat/recovery", request)
+	response := performJSONRequest(t, server, http.MethodPost, agentChatBasePath(application)+"/chat/recovery", request)
 	if response.Code != http.StatusConflict {
 		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
 	}
@@ -79,7 +79,8 @@ func TestRecoveryEndpointBoundsIdentityBeforeEchoingIt(t *testing.T) {
 	application := newTestApplication(t)
 	server := NewServer(application, "0")
 	oversized := strings.Repeat("x", 4<<10+1)
-	response := performJSONRequest(t, server, http.MethodPost, "/api/chat/recovery", map[string]any{
+	response := performJSONRequest(t, server, http.MethodPost, agentChatBasePath(application)+"/chat/recovery", map[string]any{
+		"session_id": activeWritingSessionID(t, application),
 		"action": map[string]any{
 			"kind": "start_turn", "command_id": oversized, "operation_id": "operation-1",
 		},

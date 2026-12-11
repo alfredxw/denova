@@ -1,6 +1,6 @@
 import { useMemo } from 'react'
 import { selectAgentTokenUsageRecords } from '@/lib/agent-message-view'
-import { normalizeAgentUIMessages, type AgentMessageMetadata, type AgentUIMessage } from '@/lib/agent-ui'
+import { reconcileTimelineItems, type AgentMessageMetadata, type AgentUIMessage } from '@/lib/agent-ui'
 import {
   agentMessageDisplayText,
   agentMessageHasDataPart,
@@ -57,9 +57,9 @@ export function useStoryStageMessages({
 
   const latestLiveTurn = useMemo(() => {
     if (liveMessages.length === 0) return null
-    const user = liveMessages.find((message) => message.role === 'user')
+    const user = liveMessages.find((message) => message.kind === 'user')
     const narrative = liveMessages
-      .filter((message) => message.role === 'assistant' && !message.metadata?.subagent && message.parts.some((part) => part.type === 'text'))
+      .filter((message) => message.kind === 'assistant' && !message.metadata?.subagent)
       .map(agentMessageDisplayText)
       .join('')
     const userText = user ? agentMessageDisplayText(user) : ''
@@ -82,7 +82,7 @@ export function useStoryStageMessages({
   )
 
   const agentMessages = useMemo(
-    () => normalizeAgentUIMessages([
+    () => reconcileTimelineItems([
       ...historyMessages,
       ...(snapshot?.pending_display_events || []).filter(event => !liveMessages.some(message => message.id === event.id)).map((event, index) => createAgentDataMessage({
         id: event.id || `pending-${event.role}-${index}`,
@@ -91,7 +91,7 @@ export function useStoryStageMessages({
         metadata: displayEventMetadata(event),
       })),
       ...(hasPersistedLiveTurn ? [] : liveMessages.filter((message) => !agentMessageHasDataPart(message, 'agent-token-usage'))),
-      ...(pendingAsk ? [createAgentDataMessage({ id: `ask-${pendingAsk.id}`, type: 'agent-ask', data: { ...pendingAsk } })] : []),
+      ...(pendingAsk ? [createAgentDataMessage({ id: `ask:${pendingAsk.id}`, type: 'agent-ask', data: { ...pendingAsk } })] : []),
     ]),
     [hasPersistedLiveTurn, historyMessages, liveMessages, pendingAsk, snapshot?.pending_display_events],
   )
@@ -223,19 +223,19 @@ function projectPersistedTurn(turn: TurnEvent, options: {
     }
   }
   messages.push(...beforeNarrative)
-  messages.push(projectNarrativeMessage(turn, deferredImageEvents, options))
+  messages.push(...projectNarrativeMessages(turn, deferredImageEvents, options))
   messages.push(...afterNarrative)
   return messages
 }
 
-function projectNarrativeMessage(
+function projectNarrativeMessages(
   turn: TurnEvent,
   deferredImageEvents: TurnDisplayEvent[],
   options: {
     optimisticImages?: import('@/lib/api').InteractiveImage[]
     renderKeyFor: (turnId: string, role: 'user' | 'assistant') => string | undefined
   },
-) {
+): AgentUIMessage[] {
   const id = options.renderKeyFor(turn.id, 'assistant') || `${turn.id}-assistant`
   const images = mergeInteractiveImages(
     deferredImageEvents.map((event) => readInteractiveImage(event.result)).filter((image): image is NonNullable<typeof image> => Boolean(image)),
@@ -260,28 +260,25 @@ function projectNarrativeMessage(
     text: sanitizeStoredNarrative(turn.narrative),
     metadata,
   })
-  if (!images?.length && !imageError && !imageStatus) return message
-  return {
-    ...message,
-    parts: [
-      ...message.parts,
-      {
-        type: 'data-agent-interactive-image',
-        id: `${id}:interactive-image`,
-        providerMetadata: {
-          agent: { tool_presentation: { call: 'interactive_media', result: 'interactive_media' } },
-        },
-        data: {
-          id,
-          role: 'assistant',
-          interactive_image: latestMergedInteractiveImage(images),
-          interactive_images: images,
-          interactive_image_error: imageError,
-          interactive_image_status: imageStatus,
-        },
-      },
-    ],
-  } as AgentUIMessage
+  if (!images?.length && !imageError && !imageStatus) return [message]
+  const imageMessage: AgentUIMessage = {
+    id: `${id}:interactive-image`,
+    kind: 'interactive_image',
+    status: imageStatus,
+    metadata: {
+      ...metadata,
+      tool_presentation: { call: 'interactive_media', result: 'interactive_media' },
+    },
+    data: {
+      id,
+      role: 'assistant',
+      interactive_image: latestMergedInteractiveImage(images),
+      interactive_images: images,
+      interactive_image_error: imageError,
+      interactive_image_status: imageStatus,
+    },
+  }
+  return [message, imageMessage]
 }
 
 function displayEventMetadata(event: TurnDisplayEvent): AgentMessageMetadata {

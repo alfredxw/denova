@@ -51,9 +51,8 @@ export function mergeTokenUsageMessages(persisted: AgentUIMessage[], live: Agent
 }
 
 function tokenUsageRunID(message: AgentUIMessage) {
-  const part = message.parts.find((candidate) => candidate.type === 'data-agent-token-usage') as Record<string, unknown> | undefined
-  const data = part?.data && typeof part.data === 'object' && !Array.isArray(part.data) ? part.data as Record<string, unknown> : undefined
-  return readString(data?.run_id) || message.metadata?.run_id || ''
+  if (message.kind !== 'token_usage') return ''
+  return readString(message.data?.run_id) || message.metadata?.run_id || ''
 }
 
 function readUsageCalls(value: unknown) {

@@ -1,15 +1,12 @@
 import { expect, test } from '../support/fixtures'
-import { createAndOpenBook, createStartedStory } from '../support/api'
+import { createAgentChatSession, createAndOpenBook, createStartedStory } from '../support/api'
 import { openWritingAgent } from '../support/agent-chat'
 
 for (const theme of ['dark', 'light'] as const) {
   test(theme === 'light' ? 'renders long model labels across Writing, Game and settings in light' : 'connection and model switches preserve configuration and filter Writing and Game choices in dark', async ({ page, request }) => {
-    await createAndOpenBook(request, `Model availability ${theme}`)
+    const book = await createAndOpenBook(request, `Model availability ${theme}`)
     await createStartedStory(request, `Model availability ${theme}`)
-    const created = await request.post('/api/sessions', { data: { title: 'Model availability' } })
-    expect(created.ok(), await created.text()).toBe(true)
-    const session = await created.json()
-    expect((await request.post('/api/sessions/switch', { data: { id: session.id } })).ok()).toBe(true)
+    await createAgentChatSession(request, book.projectId, 'Model availability')
     const original = await (await request.get('/api/settings')).json()
     const connectionName = `Optional connection ${'long name '.repeat(8)}`.trim()
     const modelName = `Optional model ${'long name '.repeat(8)}`.trim()

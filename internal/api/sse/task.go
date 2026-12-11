@@ -13,7 +13,7 @@ import (
 
 	"github.com/cloudwego/hertz/pkg/app"
 
-	"denova/internal/api/agentui"
+	"denova/internal/api/timeline"
 	novaApp "denova/internal/app"
 	apptask "denova/internal/app/task"
 	"denova/internal/observability"
@@ -82,13 +82,12 @@ func StreamTask(ctx context.Context, c *app.RequestContext, task *apptask.Task) 
 	}()
 }
 
-// StreamTaskUI writes Task replay and live updates using the AI SDK UI message
-// stream protocol consumed by @ai-sdk/react. A non-zero cursor is accepted only
-// for display rehydration: the Writing client first replaces provisional UI
-// state with canonical history, then asks for the exact Task suffix after the
-// server-issued checkpoint cursor. The UI stream itself intentionally carries
-// no Last-Event-ID because one Task event may expand to several AI SDK frames.
-func StreamTaskUI(ctx context.Context, c *app.RequestContext, task *apptask.Task) {
+// StreamTaskTimeline writes Task replay and live updates using the typed
+// Timeline SSE protocol with monotonic `id: <cursor>` frames. Each committed
+// Task event advances Last-Event-ID only on its final emitted frame so a
+// mid-event disconnect can safely resume from the previous cursor via `after`
+// or `Last-Event-ID`.
+func StreamTaskTimeline(ctx context.Context, c *app.RequestContext, task *apptask.Task) {
 	after, ok := requestedTaskCursor(c)
 	if !ok {
 		return
@@ -98,46 +97,45 @@ func StreamTaskUI(ctx context.Context, c *app.RequestContext, task *apptask.Task
 		writeTaskCursorError(c, task, err)
 		return
 	}
-	c.Response.Header.Set("x-vercel-ai-ui-message-stream", "v1")
 	pw := NewSubscriptionStream(ctx, c, func() { task.Unsubscribe(subscription) })
 
 	go func() {
 		defer func() {
 			if recovered := recover(); recovered != nil {
-				slog.ErrorContext(ctx, fmt.Sprintf("[agent-ui-sse] stream panic recovered task_id=%s err=%v", task.ID(), recovered))
+				slog.ErrorContext(ctx, fmt.Sprintf("[agent-timeline-sse] stream panic recovered task_id=%s err=%v", task.ID(), recovered))
 			}
 			_ = pw.Close()
 		}()
-		slog.InfoContext(ctx, fmt.Sprintf("[agent-ui-sse] stream start task_id=%s after=%d replay=%d checkpoint=%t", task.ID(), after, len(replay.Events), replay.Checkpoint != nil))
-		writeUI := newUIWriteHandler(ctx, pw)
+		slog.InfoContext(ctx, fmt.Sprintf("[agent-timeline-sse] stream start task_id=%s after=%d replay=%d checkpoint=%t", task.ID(), after, len(replay.Events), replay.Checkpoint != nil))
+		writeTimeline := newTimelineWriteHandler(ctx, pw)
 
 		if replay.Checkpoint != nil {
-			committed, err := writeUITaskCheckpoint(writeUI, *replay.Checkpoint)
+			committed, err := writeTimelineTaskCheckpoint(writeTimeline, *replay.Checkpoint)
 			if err != nil {
-				slog.InfoContext(ctx, fmt.Sprintf("[agent-ui-sse] stream interrupted task_id=%s phase=checkpoint cursor=%d err=%v", task.ID(), replay.Checkpoint.Cursor, err))
+				slog.InfoContext(ctx, fmt.Sprintf("[agent-timeline-sse] stream interrupted task_id=%s phase=checkpoint cursor=%d err=%v", task.ID(), replay.Checkpoint.Cursor, err))
 				return
 			}
 			if !committed {
-				slog.InfoContext(ctx, fmt.Sprintf("[agent-ui-sse] stream requires canonical rehydrate task_id=%s cursor=%d", task.ID(), replay.Checkpoint.Cursor))
+				slog.InfoContext(ctx, fmt.Sprintf("[agent-timeline-sse] stream requires canonical rehydrate task_id=%s cursor=%d", task.ID(), replay.Checkpoint.Cursor))
 				return
 			}
 		}
 
 		for _, item := range coalesceTaskEvents(replay.Events) {
-			if err := writeUI.Handle(item); err != nil {
-				slog.InfoContext(ctx, fmt.Sprintf("[agent-ui-sse] stream interrupted task_id=%s phase=replay cursor=%d event=%s err=%v", task.ID(), item.Cursor, item.Event.Type, err))
+			if err := writeTimeline.Handle(item); err != nil {
+				slog.InfoContext(ctx, fmt.Sprintf("[agent-timeline-sse] stream interrupted task_id=%s phase=replay cursor=%d event=%s err=%v", task.ID(), item.Cursor, item.Event.Type, err))
 				return
 			}
 		}
 
-		if item, err := writeCoalescedTaskEventStream(subscription.Events(), writeUI.Handle); err != nil {
-			slog.InfoContext(ctx, fmt.Sprintf("[agent-ui-sse] stream interrupted task_id=%s phase=live cursor=%d event=%s err=%v", task.ID(), item.Cursor, item.Event.Type, err))
+		if item, err := writeCoalescedTaskEventStream(subscription.Events(), writeTimeline.Handle); err != nil {
+			slog.InfoContext(ctx, fmt.Sprintf("[agent-timeline-sse] stream interrupted task_id=%s phase=live cursor=%d event=%s err=%v", task.ID(), item.Cursor, item.Event.Type, err))
 			return
 		}
 		if subscription.EndReason() == apptask.SubscriptionTaskFinished {
-			_ = writeUI.Finish("stop")
+			_ = writeTimeline.Finish("stop")
 		}
-		slog.InfoContext(ctx, fmt.Sprintf("[agent-ui-sse] stream end task_id=%s status=%s reason=%s", task.ID(), task.Status(), subscription.EndReason()))
+		slog.InfoContext(ctx, fmt.Sprintf("[agent-timeline-sse] stream end task_id=%s status=%s reason=%s", task.ID(), task.Status(), subscription.EndReason()))
 	}()
 }
 
@@ -199,27 +197,39 @@ func taskRehydrateRequiredData(checkpoint apptask.DisplayCheckpoint) map[string]
 	}
 }
 
-func writeUITaskCheckpoint(writeUI *uiWriteHandler, checkpoint apptask.DisplayCheckpoint) (bool, error) {
+func writeTimelineTaskCheckpoint(writeTimeline *timelineWriteHandler, checkpoint apptask.DisplayCheckpoint) (bool, error) {
 	if !checkpoint.Complete {
-		data := taskRehydrateRequiredData(checkpoint)
-		// Preserve a typed data part for the Writing client before surfacing the
-		// user-visible error. AI SDK errorText alone cannot carry a stable code or
-		// the exact Task identity that must no longer be reconnected.
-		if err := writeUI.Handle(apptask.Event{Event: novaApp.AgentEvent{Type: taskRehydrateRequiredEventType, Data: data}}); err != nil {
-			return false, err
-		}
-		if err := writeUI.Handle(apptask.Event{Event: novaApp.AgentEvent{Type: "error", Data: data}}); err != nil {
-			return false, err
-		}
-		if err := writeUI.Finish("error"); err != nil {
+		if err := writeTimeline.encoder.WriteRehydrateRequired(taskRehydrateRequiredData(checkpoint)); err != nil {
 			return false, err
 		}
 		return false, nil
 	}
+	metadata := map[string]any{
+		"version":                   checkpoint.Version,
+		"task_id":                   checkpoint.TaskID,
+		"cursor":                    checkpoint.Cursor,
+		"complete":                  checkpoint.Complete,
+		"settled":                   checkpoint.Settled,
+		"status":                    checkpoint.Status,
+		"terminal_reason":           checkpoint.TerminalReason,
+		"terminal_reason_truncated": checkpoint.TerminalReasonTruncated,
+		"event_count":               len(checkpoint.Events),
+	}
+	if err := writeTimeline.encoder.WriteCheckpointStart(metadata); err != nil {
+		return false, err
+	}
 	for _, event := range checkpoint.Events {
-		if err := writeUI.Handle(apptask.Event{Cursor: checkpoint.Cursor, Event: event}); err != nil {
+		// Checkpoint items omit `id:` so Last-Event-ID advances only once the
+		// full checkpoint commits.
+		if err := writeTimeline.encoder.WriteEvent(event); err != nil {
 			return false, err
 		}
+	}
+	if err := writeTimeline.encoder.WriteCheckpointCommit(checkpoint.Cursor, map[string]any{
+		"version": checkpoint.Version,
+		"cursor":  checkpoint.Cursor,
+	}); err != nil {
+		return false, err
 	}
 	return true, nil
 }
@@ -268,23 +278,23 @@ func markReplayedGameTurn(event novaApp.AgentEvent) novaApp.AgentEvent {
 	return event
 }
 
-type uiWriteHandler struct {
-	encoder *agentui.StreamEncoder
+type timelineWriteHandler struct {
+	encoder *timeline.StreamEncoder
 }
 
-func newUIWriteHandler(ctx context.Context, w io.Writer) *uiWriteHandler {
-	return &uiWriteHandler{encoder: agentui.NewStreamEncoder(w, observability.RequestID(ctx))}
+func newTimelineWriteHandler(ctx context.Context, w io.Writer) *timelineWriteHandler {
+	return &timelineWriteHandler{encoder: timeline.NewStreamEncoder(w, observability.RequestID(ctx))}
 }
 
 func correlateErrorEvent(event novaApp.AgentEvent, requestID string) novaApp.AgentEvent {
 	return event.WithErrorDiagnostics(requestID, "")
 }
 
-func (h *uiWriteHandler) Handle(item apptask.Event) error {
-	return h.encoder.WriteEvent(item.Event)
+func (h *timelineWriteHandler) Handle(item apptask.Event) error {
+	return h.encoder.WriteEventWithCursor(item.Cursor, item.Event)
 }
 
-func (h *uiWriteHandler) Finish(reason string) error {
+func (h *timelineWriteHandler) Finish(reason string) error {
 	return h.encoder.Finish(reason)
 }
 

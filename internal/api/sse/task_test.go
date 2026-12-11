@@ -47,16 +47,31 @@ func TestSSEWriteHandlerPreservesRawToolInputDeltas(t *testing.T) {
 	}
 }
 
-func TestUIWriteHandlerUsesFullReplayProtocolWithoutMisleadingEventCursor(t *testing.T) {
+func TestTimelineWriteHandlerEmitsMonotonicCursorOnlyOnFinalFrame(t *testing.T) {
 	var buf bytes.Buffer
-	handler := newUIWriteHandler(context.Background(), &buf)
+	handler := newTimelineWriteHandler(context.Background(), &buf)
 	if err := handler.Handle(apptask.Event{Cursor: 9, Event: agentrun.Event{
-		Type: "chunk", Data: map[string]any{"content": "继续"},
+		Type: "chunk", Data: map[string]any{"content": "继续", "display_segment_id": "seg-1"},
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	if got := buf.String(); strings.Contains(got, "id: 9") || !strings.Contains(got, `"type":"text-delta"`) {
-		t.Fatalf("UI stream must rely on full replay rather than event-level suffix IDs, got %q", got)
+	if err := handler.Handle(apptask.Event{Cursor: 10, Event: agentrun.Event{
+		Type: "tool_call", Data: map[string]any{"id": "call-1", "name": "read", "args": `{}`},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	got := buf.String()
+	if !strings.Contains(got, "id: 9\nevent: item.delta\n") {
+		t.Fatalf("Timeline stream must emit monotonic id: 9 on item.delta, got %q", got)
+	}
+	// tool_call closes seg-1 (item.complete without id) then emits tool item.upsert WITH id: 10.
+	completeIdx := strings.Index(got, "event: item.complete\n")
+	upsertIdx := strings.Index(got, "id: 10\nevent: item.upsert\n")
+	if completeIdx < 0 || upsertIdx <= completeIdx {
+		t.Fatalf("multi-frame event must place cursor id: 10 only on final frame, got %q", got)
+	}
+	if strings.Contains(got[completeIdx:upsertIdx], "id: 10") {
+		t.Fatalf("intermediate frame leaked cursor id: 10, got %q", got)
 	}
 }
 
@@ -117,10 +132,10 @@ func TestIncompleteTaskCheckpointRequiresRehydrateWithoutCursorCommitOrReplay(t 
 	}
 }
 
-func TestWritingUICheckpointUsesCompleteProjectionOrExplicitRehydrateError(t *testing.T) {
+func TestTimelineCheckpointCommitsCursorOrRequestsRehydrate(t *testing.T) {
 	t.Run("complete", func(t *testing.T) {
 		var buf bytes.Buffer
-		committed, err := writeUITaskCheckpoint(newUIWriteHandler(context.Background(), &buf), apptask.DisplayCheckpoint{
+		committed, err := writeTimelineTaskCheckpoint(newTimelineWriteHandler(context.Background(), &buf), apptask.DisplayCheckpoint{
 			Version: 1, Cursor: 7, Complete: true,
 			Events: []agentrun.Event{
 				{Type: "thinking", Data: map[string]any{"content": "完整思考"}},
@@ -131,14 +146,19 @@ func TestWritingUICheckpointUsesCompleteProjectionOrExplicitRehydrateError(t *te
 			t.Fatal(err)
 		}
 		got := buf.String()
-		if !committed || !strings.Contains(got, "完整思考") || !strings.Contains(got, "完整正文") {
-			t.Fatalf("Writing checkpoint replay = committed:%t output:%q", committed, got)
+		start := strings.Index(got, "event: checkpoint.start\n")
+		commit := strings.Index(got, "id: 7\nevent: checkpoint.commit\n")
+		if !committed || start < 0 || commit <= start || !strings.Contains(got, "完整思考") || !strings.Contains(got, "完整正文") {
+			t.Fatalf("Timeline checkpoint replay = committed:%t output:%q", committed, got)
+		}
+		if strings.Contains(got[:commit], "id: 7") {
+			t.Fatalf("checkpoint advanced cursor before commit: %q", got)
 		}
 	})
 
 	t.Run("incomplete", func(t *testing.T) {
 		var buf bytes.Buffer
-		committed, err := writeUITaskCheckpoint(newUIWriteHandler(context.Background(), &buf), apptask.DisplayCheckpoint{
+		committed, err := writeTimelineTaskCheckpoint(newTimelineWriteHandler(context.Background(), &buf), apptask.DisplayCheckpoint{
 			Version: 1, TaskID: "writing-task-8", Cursor: 8, Complete: false,
 			Events: []agentrun.Event{{Type: "thinking", Data: map[string]any{"content": "partial-thinking"}}},
 		})
@@ -147,13 +167,14 @@ func TestWritingUICheckpointUsesCompleteProjectionOrExplicitRehydrateError(t *te
 		}
 		got := buf.String()
 		if committed || !strings.Contains(got, "Display history exceeded the recovery budget") ||
-			!strings.Contains(got, `"event":"task_rehydrate_required"`) ||
+			!strings.Contains(got, "event: turn.event\n") ||
+			!strings.Contains(got, `"event":"rehydrate_required"`) ||
 			!strings.Contains(got, `"code":"agent_stream.rehydrate_required"`) ||
 			!strings.Contains(got, `"task_id":"writing-task-8"`) {
-			t.Fatalf("Writing incomplete checkpoint = committed:%t output:%q", committed, got)
+			t.Fatalf("Timeline incomplete checkpoint = committed:%t output:%q", committed, got)
 		}
-		if strings.Contains(got, "partial-thinking") {
-			t.Fatalf("Writing UI treated incomplete output as a replay: %q", got)
+		if strings.Contains(got, "partial-thinking") || strings.Contains(got, "id: 8") {
+			t.Fatalf("Timeline treated incomplete output as a replay or committed cursor: %q", got)
 		}
 	})
 }

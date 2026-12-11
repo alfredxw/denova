@@ -1,124 +1,11 @@
-import type { AgentPageContext } from './types'
-import type { UIMessageChunk } from 'ai'
-import { fetchAPI, jsonHeaders, parseUIMessageStream, readErrorMessage, requestJSON } from './client'
-import type { AgentAskAnswer, AgentAskInteraction, AgentAskResolution, AgentRunTrace, ContextAnalysis, GlobalAgentRunTraceCatalog, IDEContext, SessionSummary, TextSelection } from './types'
+import { fetchAPI, readErrorMessage, requestJSON } from './client'
+import type { AgentAskInteraction, AgentRunTrace, GlobalAgentRunTraceCatalog } from './types'
 import type { AgentUIMessage } from '@/lib/agent-ui'
-import { isKnownAgentCommandOutcome } from '@/lib/agent-command'
 import { projectAPIPath } from './project-scope'
-
-const chatStructuralCommandIDs = new Map<string, string>()
 
 export interface AgentRunTraceExportFile {
   filename: string
   blob: Blob
-}
-
-export async function sendMessage(
-  sessionId: string,
-  message: string,
-  references: string[] = [],
-  loreReferences: string[] = [],
-  styleScenes: string[] = [],
-  textSelections: TextSelection[] = [],
-  signal?: AbortSignal,
-  planMode?: boolean,
-  writingSkill?: string,
-  ideContext?: IDEContext,
-  imagePresetId?: string,
-  tellerId?: string,
-  commandId: string = createAgentCommandID(),
-): Promise<ReadableStream<UIMessageChunk>> {
-  const res = await fetchAPI('/api/chat', {
-    method: 'POST',
-    headers: jsonHeaders,
-    body: JSON.stringify({
-      session_id: sessionId,
-      command_id: commandId,
-      message,
-      references,
-      lore_references: loreReferences,
-      style_scenes: styleScenes,
-      selections: textSelections.map((s) => ({
-        file_name: s.fileName,
-        start_line: s.startLine,
-        end_line: s.endLine,
-        content: s.content,
-      })),
-      ide_context: normalizeIDEContext(ideContext),
-      plan_mode: planMode || false,
-      writing_skill: writingSkill || undefined,
-      image_preset_id: imagePresetId || undefined,
-      teller_id: tellerId || undefined,
-    }),
-    signal,
-  })
-
-  if (!res.ok) throw new Error(`HTTP ${res.status}`)
-  if (!res.body) throw new Error('No response body')
-
-  return parseUIMessageStream(res.body)
-}
-
-export async function analyzeChatContext(
-  message: string,
-  references: string[] = [],
-  loreReferences: string[] = [],
-  styleScenes: string[] = [],
-  textSelections: TextSelection[] = [],
-  planMode?: boolean,
-  writingSkill?: string,
-  ideContext?: IDEContext,
-  imagePresetId?: string,
-  tellerId?: string,
-  pageContext?: AgentPageContext,
-): Promise<ContextAnalysis> {
-  return requestJSON('/api/chat/context-analysis', {
-    method: 'POST',
-    headers: jsonHeaders,
-    body: JSON.stringify({
-      message,
-      references,
-      lore_references: loreReferences,
-      style_scenes: styleScenes,
-      selections: textSelections.map((s) => ({
-        file_name: s.fileName,
-        start_line: s.startLine,
-        end_line: s.endLine,
-        content: s.content,
-      })),
-      ide_context: normalizeIDEContext(ideContext),
-      plan_mode: planMode || false,
-      writing_skill: writingSkill || undefined,
-      image_preset_id: imagePresetId || undefined,
-      teller_id: tellerId || undefined,
-      page_context: pageContext,
-    }),
-  })
-}
-
-function normalizeIDEContext(context?: IDEContext) {
-  if (!context?.currentFile && !context?.openFiles?.length) return undefined
-  return {
-    current_file: context.currentFile || undefined,
-    open_files: context.openFiles?.length ? context.openFiles : undefined,
-  }
-}
-
-export async function removeChatContextCompaction(): Promise<boolean> {
-  const key = 'remove-active-compaction'
-  const commandId = chatStructuralCommandIDs.get(key) ?? createAgentCommandID()
-  chatStructuralCommandIDs.set(key, commandId)
-  try {
-    const data = await requestJSON<{ removed?: boolean }>(
-      `/api/chat/context-compaction/active?command_id=${encodeURIComponent(commandId)}`,
-      { method: 'DELETE' },
-    )
-    chatStructuralCommandIDs.delete(key)
-    return Boolean(data.removed)
-  } catch (error) {
-    if (isKnownAgentCommandOutcome(error)) chatStructuralCommandIDs.delete(key)
-    throw error
-  }
 }
 
 export type AgentCommandDelivery = 'follow_up' | 'steer'
@@ -217,96 +104,6 @@ export function createAgentCommandID(): string {
   return `agent-command-${Date.now()}-${Math.random().toString(36).slice(2)}`
 }
 
-export async function getActiveChatTask(sessionId: string, signal?: AbortSignal): Promise<ActiveChatTask> {
-  return requestJSON(`/api/chat/active?session_id=${encodeURIComponent(sessionId)}`, { signal, timeoutMs: 15_000 })
-}
-
-export function answerSessionAsk(sessionId: string, askId: string, answers: AgentAskAnswer[]): Promise<AgentAskResolution> {
-  return requestJSON(`/api/session/asks/${encodeURIComponent(askId)}/answer`, {
-    method: 'POST',
-    headers: jsonHeaders,
-    body: JSON.stringify({ session_id: sessionId, answers }),
-  })
-}
-
-export function cancelSessionAsk(sessionId: string, askId: string, reason = 'user_cancelled'): Promise<AgentAskResolution> {
-  return requestJSON(`/api/session/asks/${encodeURIComponent(askId)}/cancel`, {
-    method: 'POST',
-    headers: jsonHeaders,
-    body: JSON.stringify({ session_id: sessionId, reason }),
-  })
-}
-
-/** Resume only the exact payload-free action selected by the backend. */
-export function recoverChatAgentRuntime(action: AgentRuntimeRecoveryAction, sessionId: string, signal?: AbortSignal): Promise<AgentRuntimeRecoveryReceipt> {
-  return requestJSON('/api/chat/recovery', {
-    signal, timeoutMs: 15_000,
-    method: 'POST',
-    headers: jsonHeaders,
-    body: JSON.stringify({ session_id: sessionId, action }),
-  })
-}
-
-/** Submit a command to the exact operation currently shown by the client. */
-export async function submitChatCommand(
-  type: AgentCommandDelivery | 'abort' | 'suspend',
-  commandId: string,
-  targetOperationId: string,
-  sessionId: string,
-  input?: Record<string, unknown>,
-  reason?: string,
-): Promise<AgentCommandReceipt> {
-  return requestJSON('/api/chat/commands', {
-    method: 'POST',
-    headers: jsonHeaders,
-    body: JSON.stringify({
-      session_id: sessionId,
-      type,
-      command_id: commandId,
-      target_operation_id: targetOperationId,
-      ...(input ? { input } : {}),
-      ...(reason ? { reason } : {}),
-    }),
-  })
-}
-
-/** Manage one already accepted queued command without resubmitting its input. */
-export async function submitQueuedChatCommand(
-  action: AgentQueuedCommandAction,
-  commandId: string,
-  targetOperationId: string,
-  targetCommandId: string,
-  sessionId: string,
-  reason?: string,
-): Promise<AgentCommandReceipt> {
-  return requestJSON('/api/chat/commands', {
-    method: 'POST',
-    headers: jsonHeaders,
-    body: JSON.stringify({
-      session_id: sessionId,
-      type: action,
-      command_id: commandId,
-      target_operation_id: targetOperationId,
-      target_command_id: targetCommandId,
-      ...(reason ? { reason } : {}),
-    }),
-  })
-}
-
-export async function executeCommand(command: string): Promise<string> {
-  const data = await requestJSON<{ result?: string }>('/api/command', {
-    method: 'POST',
-    headers: jsonHeaders,
-    body: JSON.stringify({ command }),
-  })
-  return data.result || ''
-}
-
-export async function getMessages(sessionId?: string): Promise<AgentUIMessage[]> {
-  const query = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : ''
-  return requestJSON(`/api/session/messages${query}`)
-}
-
 export const DEFAULT_SESSION_MESSAGE_PAGE_SIZE = 100
 
 export interface SessionMessagesPage {
@@ -314,39 +111,6 @@ export interface SessionMessagesPage {
   nextBefore: string
   hasMore: boolean
   total: number
-}
-
-export async function getMessagesPage(sessionId?: string, options: { limit?: number; before?: string } = {}): Promise<SessionMessagesPage> {
-  const query = new URLSearchParams()
-  if (sessionId) query.set('session_id', sessionId)
-  query.set('limit', String(options.limit || DEFAULT_SESSION_MESSAGE_PAGE_SIZE))
-  if (options.before) query.set('before', options.before)
-  const data = await requestJSON<
-    | AgentUIMessage[]
-    | {
-        messages?: AgentUIMessage[]
-        page?: { next_before?: string; has_more?: boolean; total?: number }
-      }
-  >(`/api/session/messages?${query.toString()}`, { timeoutMs: 15_000 })
-  if (Array.isArray(data)) {
-    return {
-      messages: data,
-      nextBefore: '0',
-      hasMore: false,
-      total: data.length,
-    }
-  }
-  return {
-    messages: data.messages || [],
-    nextBefore: data.page?.next_before || '0',
-    hasMore: data.page?.has_more === true,
-    total: data.page?.total || 0,
-  }
-}
-
-export async function getSessions(): Promise<SessionSummary[]> {
-  const data = await requestJSON<{ sessions: SessionSummary[] }>('/api/sessions')
-  return data.sessions || []
 }
 
 export function getGlobalAgentRunTraces(limit = 100, target?: { projectId: string; runId: string }): Promise<GlobalAgentRunTraceCatalog> {
@@ -380,36 +144,4 @@ export function downloadAgentRunTrace(file: AgentRunTraceExportFile) {
   link.click()
   link.remove()
   URL.revokeObjectURL(href)
-}
-
-export async function createSession(title?: string, customAgentId?: string): Promise<SessionSummary> {
-  return requestJSON('/api/sessions', {
-    method: 'POST',
-    headers: jsonHeaders,
-    body: JSON.stringify({ title: title ?? '', ...(customAgentId !== undefined ? { custom_agent_id: customAgentId } : {}) }),
-  })
-}
-
-export async function switchSession(id: string): Promise<SessionSummary> {
-  return requestJSON('/api/sessions/switch', {
-    method: 'POST',
-    headers: jsonHeaders,
-    body: JSON.stringify({ id }),
-  })
-}
-
-export async function renameSession(id: string, title: string): Promise<void> {
-  await requestJSON('/api/sessions/rename', {
-    method: 'POST',
-    headers: jsonHeaders,
-    body: JSON.stringify({ id, title }),
-  })
-}
-
-export async function deleteSession(id: string): Promise<SessionSummary> {
-  return requestJSON('/api/sessions/delete', {
-    method: 'POST',
-    headers: jsonHeaders,
-    body: JSON.stringify({ id }),
-  })
 }

@@ -81,7 +81,7 @@ export function useLiveMessageAccumulator({ setMessages }: UseLiveMessageAccumul
     flush()
     setMessages((current) => {
       const last = current[current.length - 1]
-      return last?.parts.some((part) => part.type === 'text' && 'state' in part && part.state === 'streaming')
+      return last?.kind === 'assistant' && last.streaming === true
         ? current.slice(0, -1)
         : current
     })
@@ -253,30 +253,25 @@ export function useLiveMessageAccumulator({ setMessages }: UseLiveMessageAccumul
 export type LiveMessageAccumulator = ReturnType<typeof useLiveMessageAccumulator>
 
 function settleAgentMessage(message: AgentUIMessage, includeNarrative: boolean, toolStatus: 'success' | 'cancelled' = 'success'): AgentUIMessage {
-  let changed = false
-  const parts = message.parts.map((part) => {
-    if ((part.type === 'text' && includeNarrative) || part.type === 'reasoning') {
-      if (!('state' in part) || part.state !== 'streaming') return part
-      changed = true
-      return { ...part, state: 'done' as const }
+  if ((message.kind === 'assistant' && includeNarrative) || message.kind === 'reasoning') {
+    if (!message.streaming) return message
+    return { ...message, streaming: false }
+  }
+  if (message.kind === 'tool' && (message.streaming || message.status === 'running')) {
+    return {
+      ...message,
+      input: typeof message.input === 'string' ? parseAgentToolInput(message.input) : message.input,
+      streaming: false,
+      status: toolStatus,
     }
-    if (part.type === 'dynamic-tool' && (part.state === 'input-streaming' || part.state === 'input-available')) {
-      changed = true
-      const currentToolMetadata = 'toolMetadata' in part && part.toolMetadata && typeof part.toolMetadata === 'object'
-        ? part.toolMetadata
-        : {}
-      return {
-        ...part,
-        input: typeof part.input === 'string' ? parseAgentToolInput(part.input) : part.input,
-        state: 'output-available' as const,
-        ...(toolStatus === 'cancelled' ? { toolMetadata: { ...currentToolMetadata, status: 'cancelled' } } : {}),
-      }
+  }
+  if (message.kind === 'context_compaction' && (message.status === 'running' || message.data?.status === 'running')) {
+    return {
+      ...message,
+      status: 'success',
+      streaming: false,
+      data: { ...(message.data || {}), status: 'success' },
     }
-    if (part.type === 'data-agent-context-compaction' && part.data.status === 'running') {
-      changed = true
-      return { ...part, data: { ...part.data, status: 'success' } }
-    }
-    return part
-  })
-  return changed ? { ...message, parts } as AgentUIMessage : message
+  }
+  return message
 }

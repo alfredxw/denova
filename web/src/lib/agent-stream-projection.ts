@@ -1,241 +1,266 @@
-import { randomUUID } from '@/lib/uuid'
-import type { UIMessageChunk } from 'ai'
-import type { AgentMessageMetadata, AgentUIMessage } from './agent-ui'
-import { createAgentTextMessage } from './agent-ui-message'
+import {
+  discardAgentPreviews,
+  mergeAgentMessageMetadata,
+  mergeTimelineItem,
+  type AgentMessageMetadata,
+  type AgentTimelineItem,
+  type AgentTimelineItemStatus,
+  type TimelineRetryInfo,
+  type TimelineStreamEvent,
+} from './agent-ui'
 
-type Part = AgentUIMessage['parts'][number]
-type ToolPart = Extract<Part, { type: 'dynamic-tool' }>
-
-export function isAgentDataChunk(chunk: UIMessageChunk): chunk is Extract<UIMessageChunk, { type: `data-${string}` }> {
-  return chunk.type.startsWith('data-')
+export interface TimelinePatch {
+  status?: AgentTimelineItemStatus
+  streaming?: boolean
+  metadata?: AgentMessageMetadata
 }
 
-/** Projects wire chunks into independent display items. Only unfinished items
- * and the current render batch are retained here; completed history belongs to
- * the UI window. Published messages are immutable and share unchanged bodies. */
-export class AgentStreamProjection {
-  private streamID: string = randomUUID()
-  private metadata: AgentMessageMetadata = {}
-  private active = new Map<string, AgentUIMessage>()
-  private updates = new Map<string, AgentUIMessage>()
-  private lastRootTextMessage?: AgentUIMessage
-  private lastRootTextByRun = new Map<string, AgentUIMessage>()
-  private sequence = 0
+export interface TimelineBatch {
+  retractIDs: string[]
+  updates: Map<string, AgentTimelineItem>
+  patches: Map<string, TimelinePatch>
+  checkpointCommit: boolean
+}
 
-  consume(chunk: UIMessageChunk) {
-    if (isAgentDataChunk(chunk)) {
-      if (chunk.type === 'data-agent-activity' && chunk.data && typeof chunk.data === 'object') {
-        const data = chunk.data as Record<string, unknown>
-        if (data.event === 'agent_guidance_delivered' && typeof chunk.id === 'string' && typeof data.message === 'string') {
-          this.updates.set(chunk.id, createAgentTextMessage({
-            id: chunk.id, role: 'user', text: data.message,
-            metadata: {
-              attachments: data.attachments as AgentMessageMetadata['attachments'],
-              user_references: data.user_references as AgentMessageMetadata['user_references'],
-            },
-          }))
-          return
-        }
-        if (data.event === 'agent_output_committed') {
-          const messageId = typeof data.message_id === 'string' ? data.message_id.trim() : ''
-          const runId = typeof data.run_id === 'string' ? data.run_id.trim() : ''
-          if (messageId) this.markCommittedOutput(messageId, runId)
-          return
-        }
-      }
-      if (!chunk.transient) this.publish(`data:${chunk.type}:${chunk.id || ++this.sequence}`, chunk as Part, false)
-      return
+/**
+ * Projects typed Timeline SSE frames into incremental display batches.
+ * Retains only active streaming items and the current render batch; completed
+ * items live in the UI list. Self-healing on delta frames without requiring
+ * synthetic start events.
+ */
+export class TimelineStreamProjection {
+  private active = new Map<string, AgentTimelineItem>()
+  private updates = new Map<string, AgentTimelineItem>()
+  private patches = new Map<string, TimelinePatch>()
+  private retractIDs: string[] = []
+  private inCheckpoint = false
+  private checkpointBuffer = new Map<string, AgentTimelineItem>()
+  private checkpointCommit = false
+  private latestSeq = 0
+  private currentRetry: TimelineRetryInfo | null = null
+
+  get seq(): number {
+    return this.latestSeq
+  }
+
+  get retry(): TimelineRetryInfo | null {
+    return this.currentRetry
+  }
+
+  consume(frame: TimelineStreamEvent): { terminal: boolean; turnEvent?: Extract<TimelineStreamEvent, { event: 'turn.event' }>['data'] } {
+    if (frame.seq && frame.seq > this.latestSeq) {
+      this.latestSeq = frame.seq
     }
-    switch (chunk.type) {
-      case 'start':
-        this.streamID = chunk.messageId || this.streamID
-        this.metadata = (chunk.messageMetadata || {}) as AgentMessageMetadata
-        return
-      case 'message-metadata':
-        this.metadata = { ...this.metadata, ...chunk.messageMetadata as AgentMessageMetadata }
-        return
-      case 'text-start':
-      case 'reasoning-start':
-        this.publish(chunk.id, { type: chunk.type === 'text-start' ? 'text' : 'reasoning', text: '', state: 'streaming', providerMetadata: chunk.providerMetadata }, true)
-        return
-      case 'text-delta':
-      case 'reasoning-delta':
-      case 'text-end':
-      case 'reasoning-end': {
-        const previous = this.require(chunk.id).parts[0]
-        if (previous.type !== 'text' && previous.type !== 'reasoning') throw new Error(`Invalid text stream item ${chunk.id}`)
-        const streaming = chunk.type === 'text-delta' || chunk.type === 'reasoning-delta'
-        this.publish(chunk.id, {
-          ...previous,
-          text: previous.text + ('delta' in chunk ? chunk.delta : ''),
-          state: streaming ? 'streaming' : 'done',
-          providerMetadata: chunk.providerMetadata || previous.providerMetadata,
-        }, streaming)
-        return
+    switch (frame.event) {
+      case 'checkpoint.start':
+        this.inCheckpoint = true
+        this.checkpointBuffer.clear()
+        return { terminal: false }
+
+      case 'checkpoint.commit': {
+        this.inCheckpoint = false
+        for (const [id, item] of this.checkpointBuffer) {
+          this.updates.set(id, item)
+        }
+        this.checkpointBuffer.clear()
+        this.checkpointCommit = true
+        return { terminal: false }
       }
-      case 'tool-input-start':
-        this.publish(chunk.toolCallId, {
-          type: 'dynamic-tool', toolCallId: chunk.toolCallId, toolName: chunk.toolName,
-          state: 'input-streaming', input: undefined,
-          callProviderMetadata: chunk.providerMetadata, toolMetadata: { ...chunk.toolMetadata, input_text: '' },
-          ...(chunk.title ? { title: chunk.title } : {}),
-        }, true)
-        return
-      case 'tool-input-delta': {
-        const part = this.tool(chunk.toolCallId)
-        const text = String(part.toolMetadata?.input_text || '') + chunk.inputTextDelta
-        this.publish(chunk.toolCallId, { ...part, state: 'input-streaming', input: text, toolMetadata: { ...part.toolMetadata, input_text: text } } as ToolPart, true)
-        return
+
+      case 'item.upsert': {
+        this.currentRetry = null
+        // Backend omits `streaming` when false (Go omitempty); normalize explicitly
+        // so settled upserts always clear a prior streaming flag during merge.
+        const item: AgentTimelineItem = { ...frame.data, streaming: frame.data.streaming === true }
+        this.publishItem(item, item.streaming === true)
+        return { terminal: false }
       }
-      case 'tool-input-available':
-      case 'tool-input-error': {
-        const previous = this.active.has(chunk.toolCallId) ? this.tool(chunk.toolCallId) : undefined
-        this.publish(chunk.toolCallId, {
-          ...previous, type: 'dynamic-tool', toolCallId: chunk.toolCallId, toolName: chunk.toolName,
-          state: chunk.type === 'tool-input-error' ? 'output-error' : 'input-available', input: chunk.input,
-          ...('errorText' in chunk ? { errorText: chunk.errorText } : {}),
-          callProviderMetadata: chunk.providerMetadata || previous?.callProviderMetadata,
-          toolMetadata: { ...previous?.toolMetadata, ...chunk.toolMetadata },
-        } as ToolPart, chunk.type !== 'tool-input-error')
-        return
+
+      case 'item.delta': {
+        this.currentRetry = null
+        const delta = frame.data
+        const existing = this.active.get(delta.id)
+        if (delta.kind === 'tool') {
+          const nextInputText = `${existing?.input_text || ''}${delta.input_delta || ''}`
+          const next: AgentTimelineItem = {
+            ...(existing || { id: delta.id, kind: 'tool' }),
+            id: delta.id,
+            kind: 'tool',
+            status: existing?.status || 'running',
+            streaming: true,
+            tool_call_id: delta.tool_call_id || existing?.tool_call_id || delta.id,
+            tool_name: delta.tool_name || existing?.tool_name || 'unknown_tool',
+            input_text: nextInputText,
+            input: nextInputText,
+            metadata: mergeAgentMessageMetadata(existing?.metadata, delta.metadata),
+          }
+          this.publishItem(next, true)
+          return { terminal: false }
+        }
+        const next: AgentTimelineItem = {
+          ...(existing || { id: delta.id, kind: delta.kind }),
+          id: delta.id,
+          kind: delta.kind,
+          text: `${existing?.text || ''}${delta.text_delta || ''}`,
+          streaming: true,
+          metadata: mergeAgentMessageMetadata(existing?.metadata, delta.metadata),
+        }
+        this.publishItem(next, true)
+        return { terminal: false }
       }
-      case 'tool-output-available':
-      case 'tool-output-error': {
-        const part = this.tool(chunk.toolCallId)
-        this.publish(chunk.toolCallId, {
-          ...part,
-          ...('output' in chunk ? { state: 'output-available', output: chunk.output, preliminary: chunk.preliminary } : { state: 'output-error', errorText: chunk.errorText }),
-          resultProviderMetadata: chunk.providerMetadata,
-          toolMetadata: { ...part.toolMetadata, ...chunk.toolMetadata },
-        } as ToolPart, chunk.type === 'tool-output-available' && chunk.preliminary === true)
-        return
+
+      case 'item.complete': {
+        const { id, kind, metadata } = frame.data
+        const existing = this.active.get(id)
+        if (existing) {
+          this.publishItem({
+            ...existing,
+            kind: existing.kind || kind,
+            streaming: false,
+            metadata: mergeAgentMessageMetadata(existing.metadata, metadata),
+          }, false)
+        } else {
+          // Item may already exist from durable history; patch it settled.
+          this.mergePatch(id, { streaming: false, metadata })
+        }
+        return { terminal: false }
       }
-      case 'finish':
-      case 'abort':
+
+      case 'item.patch': {
+        const { id, status, metadata } = frame.data
+        const existing = this.active.get(id) || this.updates.get(id)
+        if (existing) {
+          const updated: AgentTimelineItem = {
+            ...existing,
+            ...(status ? { status } : {}),
+            metadata: mergeAgentMessageMetadata(existing.metadata, metadata),
+          }
+          this.publishItem(updated, this.active.has(id))
+        } else {
+          this.mergePatch(id, { status, metadata })
+        }
+        return { terminal: false }
+      }
+
+      case 'item.retract': {
+        const ids = frame.data.ids || []
+        if (ids.length > 0) {
+          const idSet = new Set(ids)
+          for (const [key, item] of this.active) {
+            if (idSet.has(key) || idSet.has(item.tool_call_id || '') || idSet.has(item.metadata?.display_segment_id || '')) {
+              this.active.delete(key)
+            }
+          }
+          for (const [key, item] of this.updates) {
+            if (idSet.has(key) || idSet.has(item.tool_call_id || '') || idSet.has(item.metadata?.display_segment_id || '')) {
+              this.updates.delete(key)
+            }
+          }
+          this.retractIDs.push(...ids)
+        }
+        if (frame.data.retry) {
+          this.currentRetry = frame.data.retry
+        }
+        return { terminal: false }
+      }
+
+      case 'turn.event':
+        return { terminal: false, turnEvent: frame.data }
+
+      case 'turn.done':
+        this.currentRetry = null
         this.finish()
-        return
-      case 'start-step':
-      case 'finish-step':
-        return
-      case 'error':
-        throw new Error(chunk.errorText)
-      // These SDK features are not emitted by Denova's display encoder. Fail
-      // visibly if that contract changes instead of silently dropping content.
-      case 'custom':
-      case 'tool-approval-request':
-      case 'tool-approval-response':
-      case 'tool-output-denied':
-      case 'source-url':
-      case 'source-document':
-      case 'file':
-      case 'reasoning-file':
-        throw new Error(`Unsupported Agent display chunk: ${chunk.type}`)
+        return { terminal: true }
+
       default: {
-        const unhandled: never = chunk
-        throw new Error(`Unknown Agent display chunk: ${String(unhandled)}`)
+        const unhandled: never = frame
+        throw new Error(`Unknown timeline stream event: ${String(unhandled)}`)
       }
     }
   }
 
   finish() {
-    for (const [id, message] of this.active) {
-      const part = message.parts[0]
-      if (part.type === 'text' || part.type === 'reasoning') this.publish(id, { ...part, state: 'done' }, false)
+    this.currentRetry = null
+    for (const [id, item] of this.active) {
+      if (item.kind === 'assistant' || item.kind === 'reasoning') {
+        this.publishItem({ ...item, streaming: false }, false)
+      } else {
+        this.active.delete(id)
+      }
     }
     this.active.clear()
   }
 
-  /** Transfers the current batch; subsequent chunks cannot mutate it. */
-  takeUpdates() {
-    const updates = this.updates
+  takeBatch(): TimelineBatch {
+    const batch: TimelineBatch = {
+      retractIDs: this.retractIDs,
+      updates: this.updates,
+      patches: this.patches,
+      checkpointCommit: this.checkpointCommit,
+    }
+    this.retractIDs = []
     this.updates = new Map()
-    return updates
+    this.patches = new Map()
+    this.checkpointCommit = false
+    return batch
   }
 
-  private require(id: string) {
-    const message = this.active.get(id)
-    if (!message) throw new Error(`Agent display item was not started: ${id}`)
-    return message
+  private publishItem(item: AgentTimelineItem, keepActive: boolean) {
+    if (keepActive) this.active.set(item.id, item)
+    else this.active.delete(item.id)
+    if (this.inCheckpoint) {
+      this.checkpointBuffer.set(item.id, item)
+      return
+    }
+    this.updates.set(item.id, item)
   }
 
-  private tool(id: string): ToolPart {
-    const part = this.require(id).parts[0]
-    if (part.type !== 'dynamic-tool') throw new Error(`Invalid Agent tool item: ${id}`)
-    return part
-  }
-
-  private publish(id: string, part: Part, active: boolean) {
-    const previous = this.active.get(id)
-    const message: AgentUIMessage = {
-      id: previous?.id || `agent-stream:${this.streamID}:${id}`,
-      role: 'assistant', metadata: previous?.metadata || this.metadata, parts: [part],
-    }
-    if (active) this.active.set(id, message)
-    else this.active.delete(id)
-    if (part.type === 'text') {
-      const agentMeta = readPartAgentMetadata(part)
-      const subagent = agentMeta?.subagent === true || message.metadata?.subagent === true
-      if (!subagent) {
-        this.lastRootTextMessage = message
-        const runId = (typeof agentMeta?.run_id === 'string' ? agentMeta.run_id.trim() : '') || message.metadata?.run_id?.trim() || ''
-        if (runId) this.lastRootTextByRun.set(runId, message)
-      }
-    }
-    this.updates.set(message.id, message)
-  }
-
-  private markCommittedOutput(messageId: string, runId: string) {
-    const target = (runId ? this.lastRootTextByRun.get(runId) : undefined) || this.lastRootTextMessage
-    if (!target) return
-    const firstPart = target.parts[0]
-    const nextPart = firstPart && firstPart.type === 'text'
-      ? {
-          ...firstPart,
-          providerMetadata: {
-            ...(firstPart.providerMetadata || {}),
-            agent: {
-              ...(readPartAgentMetadata(firstPart) || {}),
-              display_phase: 'final',
-              canonical_message_id: messageId,
-            },
-          },
-        }
-      : firstPart
-    const updated: AgentUIMessage = {
-      ...target,
-      metadata: {
-        ...target.metadata,
-        display_phase: 'final',
-        canonical_message_id: messageId,
-      },
-      parts: nextPart ? [nextPart, ...target.parts.slice(1)] : target.parts,
-    }
-    this.lastRootTextMessage = updated
-    if (runId) this.lastRootTextByRun.set(runId, updated)
-    for (const [key, candidate] of this.active) {
-      if (candidate.id === updated.id) {
-        this.active.set(key, updated)
-        break
-      }
-    }
-    this.updates.set(updated.id, updated)
+  private mergePatch(id: string, patch: TimelinePatch) {
+    const existing = this.patches.get(id)
+    this.patches.set(id, {
+      status: patch.status || existing?.status,
+      streaming: patch.streaming !== undefined ? patch.streaming : existing?.streaming,
+      metadata: mergeAgentMessageMetadata(existing?.metadata, patch.metadata),
+    })
   }
 }
 
-function readPartAgentMetadata(part: Part): Record<string, unknown> | undefined {
-  if (!('providerMetadata' in part) || !part.providerMetadata || typeof part.providerMetadata !== 'object') return undefined
-  const agent = (part.providerMetadata as Record<string, unknown>).agent
-  return agent && typeof agent === 'object' && !Array.isArray(agent) ? (agent as Record<string, unknown>) : undefined
-}
+export function applyTimelineBatch(
+  items: AgentTimelineItem[],
+  batch: TimelineBatch,
+): AgentTimelineItem[] {
+  if (!batch.retractIDs.length && !batch.updates.size && !batch.patches.size) {
+    return items
+  }
+  let next = batch.retractIDs.length > 0 ? discardAgentPreviews(items, batch.retractIDs) : items
 
-export function applyAgentStreamUpdates(messages: AgentUIMessage[], updates: ReadonlyMap<string, AgentUIMessage>) {
-  if (!updates.size) return messages
-  const remaining = new Map(updates)
-  const next = messages.map(message => {
-    const update = remaining.get(message.id)
-    if (!update) return message
-    remaining.delete(message.id)
-    return update
-  })
-  return [...next, ...remaining.values()]
+  if (batch.updates.size > 0) {
+    const remaining = new Map(batch.updates)
+    next = next.map((item) => {
+      const update = remaining.get(item.id)
+      if (!update) return item
+      remaining.delete(item.id)
+      return mergeTimelineItem(item, update)
+    })
+    if (remaining.size > 0) {
+      next = [...next, ...remaining.values()]
+    }
+  }
+
+  if (batch.patches.size > 0) {
+    next = next.map((item) => {
+      const patch = batch.patches.get(item.id)
+      if (!patch) return item
+      return {
+        ...item,
+        ...(patch.status ? { status: patch.status } : {}),
+        ...(patch.streaming !== undefined
+          ? { streaming: patch.streaming }
+          : item.streaming && patch.metadata?.display_phase === 'final' ? { streaming: false } : {}),
+        metadata: mergeAgentMessageMetadata(item.metadata, patch.metadata),
+      }
+    })
+  }
+
+  return next
 }

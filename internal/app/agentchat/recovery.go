@@ -142,14 +142,32 @@ func (service *Service) PrepareCycle(
 		return agentexecution.Cycle{}, err
 	}
 	active := service.activeRun(scope)
-	if active == nil || active.task == nil || active.task.Finished() {
-		return agentexecution.Cycle{}, agentexecution.ErrCyclePreparationUnavailable
+	requestedTaskID := strings.TrimSpace(request.Options.TaskID)
+	if requestedTaskID != "" {
+		if active == nil || active.task == nil || active.task.Finished() {
+			return agentexecution.Cycle{}, agentexecution.ErrCyclePreparationUnavailable
+		}
+		if active.task.ID() != requestedTaskID {
+			return agentexecution.Cycle{}, appagentruntime.ErrContextChanged
+		}
 	}
-	cycle, err := service.prepareCommandExecution(ctx, active, request.Request)
+	target := active
+	if target == nil || target.task == nil || target.task.Finished() {
+		project, err := service.projectRuntime(ctx, scope.ProjectID)
+		if err != nil {
+			return agentexecution.Cycle{}, err
+		}
+		sess, err := project.store.Get(scope.SessionID)
+		if err != nil {
+			return agentexecution.Cycle{}, err
+		}
+		target = &run{binding: scope, runtime: project.conversation(sess)}
+	}
+	cycle, err := service.prepareCommandExecution(ctx, target, request.Request)
 	if err != nil {
 		return agentexecution.Cycle{}, err
 	}
-	if service.activeRun(scope) != active || active.task.Finished() {
+	if requestedTaskID != "" && (service.activeRun(scope) != active || active.task.Finished()) {
 		return agentexecution.Cycle{}, appagentruntime.ErrContextChanged
 	}
 	if cycle.Options.Mode != RuntimeMode || cycle.Options.ProjectID != scope.ProjectID || cycle.Options.Workspace != scope.Workspace || cycle.Options.SessionID != scope.SessionID {

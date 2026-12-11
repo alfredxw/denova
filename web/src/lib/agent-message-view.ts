@@ -1,9 +1,18 @@
 import { replaceEqualDeep } from '@tanstack/react-query'
 import i18n from '@/i18n'
 import { localizeAgentRuntimeError } from './agent-runtime-error'
-import type { AgentAskInteraction, ChapterIllustration, ChatMessage, ChatPlanAction, InteractiveImage, InteractiveImageError, InteractiveImageStatus, PublicRuleRoll, TokenUsageCall } from './api-client/types'
-import type { AgentMessageMetadata, AgentUIMessage } from './agent-ui'
-import { readToolPresentation } from './tool-presentation'
+import type {
+  AgentAskInteraction,
+  ChapterIllustration,
+  ChatMessage,
+  ChatPlanAction,
+  InteractiveImage,
+  InteractiveImageError,
+  InteractiveImageStatus,
+  PublicRuleRoll,
+  TokenUsageCall,
+} from './api-client/types'
+import type { AgentMessageMetadata, AgentTimelineItem, AgentUIMessage } from './agent-ui'
 
 export type AgentMessageViewKind =
   | 'user'
@@ -39,7 +48,7 @@ export interface AgentMessageView {
   partId: string
   partIndex: number
   ref: AgentPartRef
-  part: AgentUIMessage['parts'][number]
+  item: AgentTimelineItem
   metadata: AgentMessageMetadata
   data: Record<string, unknown>
   content: string
@@ -80,35 +89,28 @@ export interface AgentExecutionTiming {
   status?: string
 }
 
-// Agent message updates are immutable. Caching by message identity keeps
-// completed history stable while only the active streaming message is rebuilt.
-const messageViewsCache = new WeakMap<AgentUIMessage, AgentMessageView[]>()
+// Timeline items are immutable. Caching by item identity keeps completed
+// history stable while only the active streaming item is rebuilt.
+const itemViewCache = new WeakMap<AgentTimelineItem, AgentMessageView | null>()
 
 export function buildAgentMessageViews(messages: AgentUIMessage[]): AgentMessageView[] {
   const views: AgentMessageView[] = []
-  messages.forEach((message) => {
-    const cachedViews = messageViewsCache.get(message)
-    if (cachedViews) {
-      views.push(...cachedViews)
-      return
+  for (const item of messages) {
+    if (itemViewCache.has(item)) {
+      const cached = itemViewCache.get(item)
+      if (cached) views.push(cached)
+      continue
     }
-
-    const messageViews: AgentMessageView[] = []
-    if (!(message.role === 'user' && message.metadata?.display_hidden)) {
-      message.parts.forEach((part, partIndex) => {
-        const view = buildAgentMessageView(message, part, partIndex)
-        if (view) messageViews.push(view)
-      })
-    }
-    messageViewsCache.set(message, messageViews)
-    views.push(...messageViews)
-  })
+    const view = buildAgentMessageView(item)
+    itemViewCache.set(item, view)
+    if (view) views.push(view)
+  }
   return projectToolApprovals(projectCurrentTodoPlans(projectInteractiveMediaResults(views)))
 }
 
-// Interactive image results have both the standard AI SDK tool result and a
-// richer durable data part. Prefer the data part when both describe the same
-// call; result-only histories still keep the standard tool result renderer.
+// Interactive image results can have both a tool call and a richer durable
+// interactive_image item. Prefer the interactive_image item when both describe
+// the same call; result-only histories still keep the tool renderer.
 function projectInteractiveMediaResults(views: AgentMessageView[]): AgentMessageView[] {
   const durableResults = new Set(
     views
@@ -368,7 +370,6 @@ export function isAgentSubAgentTimelineBridgeView(candidate: AgentMessageView, g
   return groupedViews.some(view => isAgentSubAgentTimelineView(view) && view.kind === 'tool' && view.partId === toolCallID)
 }
 
-/** SDK snapshots clone completed parts too. Share each part without retaining its whole message. */
 export function shareAgentMessageViews(previous: AgentMessageView[], next: AgentMessageView[]) {
   const byKey = new Map(previous.map(view => [agentViewStableKey(view), view]))
   return next.map(view => replaceEqualDeep(byKey.get(agentViewStableKey(view)), view))
@@ -378,9 +379,6 @@ export function agentViewStableKey(view: AgentMessageView) {
   const runID = view.metadata.run_id?.trim()
   const segmentID = view.metadata.display_segment_id?.trim()
   if (runID && segmentID) {
-    // One model response can publish several sibling tool parts under the same
-    // display segment. Preserve the segment identity across live/history shapes
-    // while keeping each tool node distinct for React reconciliation.
     if ((view.kind === 'tool' || view.kind === 'tool-result') && view.partId) {
       return `${view.kind}:run:${runID}:segment:${segmentID}:part:${view.partId}`
     }
@@ -390,17 +388,13 @@ export function agentViewStableKey(view: AgentMessageView) {
     const scope = agentSubAgentSessionKey(view) || 'root'
     return `${view.kind}:run:${runID}:scope:${scope}:part:${view.partId}`
   }
-  return `${view.kind}:${view.messageId}:${view.partId}:${view.partIndex}`
+  return `${view.kind}:${view.messageId}:${view.partId}`
 }
 
 export function isPlanProtocolToolName(name: string) {
-  // The provider may emit a tool call beside the persisted plan card. Rendering
-  // both would duplicate the same proposal in the timeline.
   return name === 'proposed_plan'
 }
 
-// Views are immutable (see messageViewsCache). Rows remount while virtualized
-// history settles, so tool payloads are converted once per view, not per render.
 const renderMessagesCache = new WeakMap<AgentMessageView, ChatMessage | null>()
 
 export function agentViewToRenderMessage(view: AgentMessageView, options: { forceDone?: boolean } = {}): ChatMessage | null {
@@ -425,11 +419,9 @@ function buildRenderMessage(view: AgentMessageView, options: { forceDone?: boole
     case 'reasoning':
       return { id, role: 'thinking', content: view.content, streaming, ...meta }
     case 'tool': {
-      const raw = view.part as Record<string, any>
-      const toolMetadata = objectData(raw.toolMetadata)
-      const recordedInput = toolMetadata.input_text
+      const recordedInput = view.item.input_text
       const args = typeof recordedInput === 'string' ? recordedInput : stringifyInput(view.input)
-      const result = raw.state === 'output-error' ? view.errorText : stringifyOutput(view.output)
+      const result = status === 'error' ? view.errorText : stringifyOutput(view.output)
       return {
         id,
         role: 'tool_call',
@@ -437,12 +429,11 @@ function buildRenderMessage(view: AgentMessageView, options: { forceDone?: boole
         name: view.toolName,
         args,
         args_preview: typeof recordedInput !== 'string',
-        result_truncated: toolMetadata.display_truncated === true,
+        result_truncated: view.item.display_truncated === true,
         status,
         result,
         ask: view.approval,
-        illustration: readChapterIllustration(objectData(raw.toolMetadata).illustration)
-          || readChapterIllustration(view.output),
+        illustration: readChapterIllustration(view.item.illustration) || readChapterIllustration(view.output),
         streaming,
         ...meta,
       }
@@ -464,7 +455,7 @@ function buildRenderMessage(view: AgentMessageView, options: { forceDone?: boole
         content: view.content,
         name: view.toolName || readString(data.name),
         result: readString(data.result) || view.content,
-        illustration: readChapterIllustration(data.illustration)
+        illustration: readChapterIllustration(view.item.illustration ?? data.illustration)
           || readChapterIllustration(readString(data.result) || view.content),
         status,
         streaming,
@@ -512,137 +503,144 @@ function buildRenderMessage(view: AgentMessageView, options: { forceDone?: boole
   }
 }
 
-function buildAgentMessageView(message: AgentUIMessage, part: AgentUIMessage['parts'][number], partIndex: number): AgentMessageView | null {
-  const raw = part as Record<string, any>
-  const type = readString(raw.type)
-  // AI SDK data chunks cannot carry providerMetadata. Their display metadata
-  // remains inside data, while text/reasoning/tool parts use provider fields.
-  const metadata = mergeMetadata(message.metadata, raw.data, raw.providerMetadata, raw.callProviderMetadata, raw.resultProviderMetadata)
-  const partId = readString(raw.id) || readString(raw.toolCallId) || `${message.id}:${partIndex}`
-  const ref = { messageId: message.id, partId, partIndex, type }
+/** Direct 1-to-1 flat projection from one AgentTimelineItem to AgentMessageView. */
+function buildAgentMessageView(item: AgentTimelineItem): AgentMessageView | null {
+  const metadata: AgentMessageMetadata = item.metadata || {}
+  if (item.kind === 'user' && metadata.display_hidden) return null
+
+  const data = objectData(item.data)
+  const partId = item.tool_call_id || readString(data.id) || item.id
+  const ref: AgentPartRef = { messageId: item.id, partId, partIndex: 0, type: item.kind }
   const base = {
-    key: `${message.id}:${partId}:${partIndex}`,
-    messageId: message.id,
+    key: `${item.id}:${partId}`,
+    messageId: item.id,
     partId,
-    partIndex,
+    partIndex: 0,
     ref,
-    part,
+    item,
     metadata,
-    data: objectData(raw.data),
+    data,
   }
 
-  if (message.role === 'user' && type === 'text') {
-    const content = readString(raw.text)
-    if (!content && !metadata.attachments?.length) return null
-    return { ...base, kind: 'user', content, streaming: false }
-  }
-
-  if (message.role === 'system' && type === 'text') {
-    const content = readString(raw.text)
-    if (!content) return null
-    return { ...base, kind: 'system', content, streaming: false }
-  }
-
-  if (type === 'text') {
-    const content = readString(raw.text)
-    if (!content && raw.state !== 'streaming') return null
-    return { ...base, kind: 'assistant', content, streaming: raw.state === 'streaming' }
-  }
-
-  if (type === 'reasoning') {
-    const content = readString(raw.text)
-    if (!content && raw.state !== 'streaming') return null
-    return { ...base, kind: 'reasoning', content, streaming: raw.state === 'streaming' }
-  }
-
-  if (type === 'dynamic-tool' || type.startsWith('tool-')) {
-    const toolName = type === 'dynamic-tool' ? firstNonEmpty(readString(raw.toolName), 'unknown_tool') : type.replace(/^tool-/, '')
-    const projectedToolStatus = readString(objectData(raw.toolMetadata).status)
-    const status = projectedToolStatus === 'cancelled' ? 'cancelled' : toolStatus(readString(raw.state))
-    // ask has a dedicated durable data part emitted only after pending state is
-    // committed. Hide speculative and successful model frames to avoid duplicate
-    // UI, but retain terminal failures because no durable interaction exists.
-    if (metadata.tool_presentation?.call === 'interaction' && status !== 'error') return null
-    return {
-      ...base,
-      kind: 'tool',
-      content: toolName,
-      status,
-      streaming: raw.state === 'input-streaming',
-      toolName,
-      input: raw.input,
-      output: raw.output,
-      errorText: readString(raw.errorText),
+  switch (item.kind) {
+    case 'user': {
+      const content = item.text || ''
+      if (!content && !metadata.attachments?.length) return null
+      return { ...base, kind: 'user', content, streaming: false }
     }
-  }
-
-  if (!type.startsWith('data-agent-')) return null
-  const data = objectData(raw.data)
-  const content = readString(data.content) || readString(data.message) || readString(data.error)
-  const status = normalizeStatus(data.status)
-  const streaming = status === 'running'
-  switch (type) {
-    case 'data-agent-clear':
-      return { ...base, kind: 'clear', data, content: '', streaming: false }
-    case 'data-agent-ask':
-      return { ...base, kind: 'ask', data, content: firstAskQuestion(data), status, streaming: readString(data.status) === 'pending' }
-    case 'data-agent-context-compaction':
-      return { ...base, kind: 'context-compaction', data, content,
-        status: status || (data.status === 'completed' ? 'success' : data.status === 'failed' ? 'error' : 'running'), streaming }
-    case 'data-agent-token-usage':
-      return { ...base, kind: 'token-usage', data, content, streaming: false }
-    case 'data-agent-execution-summary':
-      return { ...base, kind: 'execution-summary', data, content: '', streaming: false }
-    case 'data-agent-proposed-plan':
-      return { ...base, kind: 'proposed-plan', data, content, status, streaming }
-    case 'data-agent-todo':
-      return { ...base, kind: 'todo', data, content: '', status: 'success', streaming: false }
-    case 'data-agent-system':
+    case 'system': {
+      const content = item.text || readString(data.content) || readString(data.message)
       if (!content) return null
-      return { ...base, kind: 'system', data, content, streaming: false }
-    case 'data-agent-error':
-      return { ...base, kind: 'error', data, content: localizeAgentRuntimeError(data, content, key => i18n.t(key)), streaming: false }
-    case 'data-agent-interactive-image':
+      return { ...base, kind: 'system', content, streaming: false }
+    }
+    case 'assistant': {
+      const content = item.text || ''
+      const streaming = item.streaming === true
+      if (!content && !streaming) return null
+      return { ...base, kind: 'assistant', content, streaming }
+    }
+    case 'reasoning': {
+      const content = item.text || ''
+      const streaming = item.streaming === true
+      if (!content && !streaming) return null
+      return { ...base, kind: 'reasoning', content, streaming }
+    }
+    case 'tool': {
+      const toolName = firstNonEmpty(item.tool_name || '', 'unknown_tool')
+      const status = item.status || 'running'
+      // ask has a dedicated durable item emitted only after pending state is
+      // committed. Hide speculative and successful model frames to avoid duplicate
+      // UI, but retain terminal failures because no durable interaction exists.
+      if (metadata.tool_presentation?.call === 'interaction' && status !== 'error') return null
       return {
         ...base,
-        kind: 'interactive-image',
-        data,
-        content,
+        kind: 'tool',
+        content: toolName,
         status,
-        streaming,
-        toolName: readString(data.name) || 'generate_interactive_image',
+        streaming: item.streaming === true,
+        toolName,
+        input: item.input !== undefined ? item.input : item.input_text,
+        output: item.output,
+        errorText: item.error_text || '',
       }
-    case 'data-agent-rule-roll':
-      return { ...base, kind: 'rule-roll', data, content, streaming: false }
-    case 'data-agent-tool-result':
+    }
+    case 'tool_result': {
+      const content = item.text || readString(data.content) || readString(data.result)
       return {
         ...base,
         kind: 'tool-result',
-        data,
+        content,
+        status: item.status || normalizeStatus(data.status),
+        streaming: item.streaming === true,
+        toolName: item.tool_name || readString(data.name),
+        output: item.output ?? data.result ?? data.content,
+      }
+    }
+    case 'ask': {
+      const status = item.status || normalizeStatus(data.status)
+      return {
+        ...base,
+        kind: 'ask',
+        content: firstAskQuestion(data),
+        status,
+        streaming: item.streaming === true || readString(data.status) === 'pending',
+      }
+    }
+    case 'context_compaction': {
+      const content = item.text || readString(data.content) || readString(data.message)
+      const status = item.status || normalizeStatus(data.status) || (data.status === 'completed' ? 'success' : data.status === 'failed' ? 'error' : 'running')
+      return {
+        ...base,
+        kind: 'context-compaction',
         content,
         status,
-        streaming,
-        toolName: readString(data.name),
-        output: data.result ?? data.content,
+        streaming: item.streaming === true || status === 'running',
       }
-    case 'data-agent-activity': {
-      if (readString(data.event) === 'subagent_settled') {
-        return { ...base, kind: 'subagent-status', data, content: '', status, streaming: false }
-      }
-      if (readString(data.event) === 'agent_cycle_started' && readString(data.run_id) && readString(data.run_started_at)) {
-        return { ...base, kind: 'execution-summary', data, content: '', streaming: false }
-      }
-      // Lifecycle activity payloads may carry the accepted user input in
-      // `message` (for example agent_cycle_started). Only explicit `content`
-      // is presentation text; treating `message` as display content echoes the
-      // user's bubble back as a system message.
-      const activityContent = readString(data.content)
-      if (!activityContent) return null
-      return { ...base, kind: 'activity', data, content: activityContent, status, streaming }
     }
-    default:
+    case 'token_usage':
+      return { ...base, kind: 'token-usage', content: item.text || readString(data.content), streaming: false }
+    case 'execution_summary':
+      return { ...base, kind: 'execution-summary', content: '', streaming: false }
+    case 'proposed_plan': {
+      const content = item.text || readString(data.content) || readString(data.message)
+      const status = item.status || normalizeStatus(data.status)
+      return { ...base, kind: 'proposed-plan', content, status, streaming: item.streaming === true || status === 'running' }
+    }
+    case 'todo':
+      return { ...base, kind: 'todo', content: '', status: 'success', streaming: false }
+    case 'error': {
+      const content = item.text || readString(data.content) || readString(data.message) || readString(data.error)
+      return { ...base, kind: 'error', content: localizeAgentRuntimeError(data, content, key => i18n.t(key)), streaming: false }
+    }
+    case 'interactive_image': {
+      const content = item.text || readString(data.content) || readString(data.message)
+      const status = item.status || normalizeStatus(data.status)
+      return {
+        ...base,
+        kind: 'interactive-image',
+        content,
+        status,
+        streaming: item.streaming === true || status === 'running',
+        toolName: item.tool_name || readString(data.name) || 'generate_interactive_image',
+      }
+    }
+    case 'rule_roll':
+      return { ...base, kind: 'rule-roll', content: item.text || readString(data.content), streaming: false }
+    case 'subagent_status':
+      return { ...base, kind: 'subagent-status', content: '', status: item.status || normalizeStatus(data.status), streaming: false }
+    case 'clear':
+      return { ...base, kind: 'clear', content: '', streaming: false }
+    case 'activity': {
+      const content = item.text || readString(data.content)
       if (!content) return null
-      return { ...base, kind: 'activity', data, content, streaming }
+      const status = item.status || normalizeStatus(data.status)
+      return { ...base, kind: 'activity', content, status, streaming: item.streaming === true || status === 'running' }
+    }
+    default: {
+      const unhandled: never = item.kind
+      void unhandled
+      return null
+    }
   }
 }
 
@@ -684,10 +682,10 @@ function contextFields(data: Record<string, unknown>): Partial<ChatMessage> {
     attempt: readNumber(data.attempt),
     tokens_before: readNumber(data.tokens_before),
     tokens_after: readNumber(data.tokens_after),
-		projected_tokens_before: readNumber(data.projected_tokens_before),
-		projected_tokens_after: readNumber(data.projected_tokens_after),
-		reserved_completion_tokens: readNumber(data.reserved_completion_tokens),
-		reserved_tool_result_tokens: readNumber(data.reserved_tool_result_tokens),
+    projected_tokens_before: readNumber(data.projected_tokens_before),
+    projected_tokens_after: readNumber(data.projected_tokens_after),
+    reserved_completion_tokens: readNumber(data.reserved_completion_tokens),
+    reserved_tool_result_tokens: readNumber(data.reserved_tool_result_tokens),
     context_window_tokens: readNumber(data.context_window_tokens),
     threshold: readNumber(data.threshold),
     target_ratio: readNumber(data.target_ratio),
@@ -884,96 +882,6 @@ function agentTokenUsageRecordFromView(view: AgentMessageView): AgentTokenUsageR
   }
 }
 
-function mergeMetadata(...values: unknown[]): AgentMessageMetadata {
-  const result: AgentMessageMetadata = {}
-  for (const value of values) {
-    const metadata = providerAgentMetadata(value)
-    for (const [key, candidate] of Object.entries(metadata)) {
-      if (candidate !== undefined) Object.assign(result, { [key]: candidate })
-    }
-  }
-  return result
-}
-
-function providerAgentMetadata(value: unknown): AgentMessageMetadata {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return {}
-  const raw = value as Record<string, unknown>
-  const agent = raw.agent && typeof raw.agent === 'object' && !Array.isArray(raw.agent)
-    ? raw.agent as Record<string, unknown>
-    : raw
-	return {
-		created_at: readString(agent.created_at) || undefined,
-		display_role: readString(agent.display_role) as AgentMessageMetadata['display_role'] || undefined,
-		display_phase: readDisplayPhase(agent.display_phase),
-    display_segment_id: readString(agent.display_segment_id) || undefined,
-    canonical_message_id: readString(agent.canonical_message_id) || undefined,
-    history_type: readString(agent.history_type) || undefined,
-    run_id: readString(agent.run_id) || undefined,
-    agent_cycle: readNumber(agent.agent_cycle) || undefined,
-    agent_kind: readString(agent.agent_kind) || undefined,
-    agent_name: readString(agent.agent_name) || undefined,
-    root_agent_name: readString(agent.root_agent_name) || undefined,
-    run_path: readStringArray(agent.run_path),
-    subagent: agent.subagent === true || undefined,
-    subagent_session_id: readString(agent.subagent_session_id) || undefined,
-    subagent_type: readString(agent.subagent_type) || undefined,
-    parent_call_id: readString(agent.parent_call_id) || undefined,
-    display_hidden: agent.display_hidden === true || undefined,
-    streaming_target_content: readString(agent.streaming_target_content) || undefined,
-    turn_id: readString(agent.turn_id) || undefined,
-    navigation_turn_id: readString(agent.navigation_turn_id) || undefined,
-    turn_versions: readTurnVersions(agent.turn_versions),
-    turn_version_index: readNumber(agent.turn_version_index),
-    user_references: readUserMessageReferences(agent.user_references),
-    attachments: readChatAttachments(agent.attachments),
-    tool_presentation: readToolPresentation(agent.tool_presentation),
-  }
-}
-
-function readDisplayPhase(value: unknown): AgentMessageMetadata['display_phase'] {
-	return value === 'candidate' || value === 'progress' || value === 'final' || value === 'partial' ? value : undefined
-}
-
-function readUserMessageReferences(value: unknown): AgentMessageMetadata['user_references'] {
-  if (!Array.isArray(value)) return undefined
-  const references = value
-    .map((item) => {
-      if (!item || typeof item !== 'object' || Array.isArray(item)) return null
-      const data = item as Record<string, unknown>
-      const kind = readString(data.kind)
-      const label = readString(data.label)
-      if (!label || !['file', 'lore', 'style', 'selection', 'review_comment'].includes(kind)) return null
-      return {
-        kind: kind as NonNullable<AgentMessageMetadata['user_references']>[number]['kind'],
-        id: readString(data.id) || undefined,
-        label,
-        detail: readString(data.detail) || undefined,
-        start_line: readNumber(data.start_line),
-        end_line: readNumber(data.end_line),
-      }
-    })
-    .filter((item): item is NonNullable<typeof item> => Boolean(item))
-  return references.length ? references : undefined
-}
-
-function readChatAttachments(value: unknown): AgentMessageMetadata['attachments'] {
-  if (!Array.isArray(value)) return undefined
-  const attachments = value.flatMap((item) => {
-    if (!item || typeof item !== 'object' || Array.isArray(item)) return []
-    const data = item as Record<string, unknown>
-    const name = readString(data.name)
-    const size = readNumber(data.size)
-    if (!name || size === undefined || size < 0) return []
-    return [{
-      id: readString(data.id) || undefined,
-      name,
-      media_type: readString(data.media_type) || undefined,
-      size,
-    }]
-  })
-  return attachments.length ? attachments : undefined
-}
-
 function readUsageCalls(value: unknown): TokenUsageCall[] | undefined {
   if (!Array.isArray(value)) return undefined
   const calls = value
@@ -1000,21 +908,6 @@ function readUsageCalls(value: unknown): TokenUsageCall[] | undefined {
   return calls.length ? calls as TokenUsageCall[] : undefined
 }
 
-function readTurnVersions(value: unknown): AgentMessageMetadata['turn_versions'] {
-  if (!Array.isArray(value)) return undefined
-  const versions = value
-    .map((item) => {
-      if (!item || typeof item !== 'object' || Array.isArray(item)) return null
-      const data = item as Record<string, unknown>
-      const turnID = readString(data.turn_id)
-      const ts = readString(data.ts)
-      if (!turnID || !ts) return null
-      return { turn_id: turnID, ts, current: data.current === true || undefined }
-    })
-    .filter((item): item is NonNullable<typeof item> => Boolean(item))
-  return versions.length ? versions : undefined
-}
-
 function firstAskQuestion(data: Record<string, unknown>) {
   const questions = Array.isArray(data.questions) ? data.questions : []
   return readString(objectData(questions[0]).question)
@@ -1025,19 +918,11 @@ function readAskInteraction(data: Record<string, unknown>): AgentAskInteraction 
   const toolCallID = readString(data.tool_call_id)
   const agentKind = readString(data.agent_kind)
   const status = readString(data.status)
-  // Approval records use approval metadata instead of questions; the journal
-  // omits the empty questions array when projecting persisted history.
   const questions = data.questions ?? (data.kind === 'tool_approval' ? [] : undefined)
   if (!id || !toolCallID || !agentKind || !['pending', 'answered', 'cancelled'].includes(status) || !Array.isArray(questions)) {
     return undefined
   }
   return { ...data, questions } as unknown as AgentAskInteraction
-}
-
-function toolStatus(state: string | undefined): AgentMessageView['status'] {
-  if (state === 'output-error' || state === 'output-denied') return 'error'
-  if (state === 'output-available') return 'success'
-  return 'running'
 }
 
 function normalizeStatus(value: unknown): AgentMessageView['status'] {

@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { Check, ChevronDown, Edit3, FileText, Loader2, Plus, Sparkles, Trash2, Upload } from 'lucide-react'
-import { readUIMessageStream } from 'ai'
 import { useTranslation } from 'react-i18next'
 import { createAgentCommandID } from '@/lib/api'
 import {
@@ -19,7 +18,8 @@ import { rebaseText } from '@/lib/three-way-rebase'
 import { MessageList } from '@/components/Chat/MessageList'
 import { AutosaveStatusIndicator } from '@/components/forms/autosave-status'
 import { agentViewContent, buildAgentMessageViews } from '@/lib/agent-message-view'
-import { normalizeAgentUIMessages, type AgentUIMessage } from '@/lib/agent-ui'
+import type { AgentUIMessage } from '@/lib/agent-ui'
+import { applyTimelineBatch, TimelineStreamProjection } from '@/lib/agent-stream-projection'
 import { createAgentDataMessage, createAgentTextMessage } from '@/lib/agent-ui-message'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -580,18 +580,40 @@ function StyleReferenceControls({ projectId, references, refreshReferences, refs
       notifyAgentChatProjectUpdated(projectId)
       const toolArgsByKey: Record<string, { name: string; args: string }> = {}
       let generated = ''
-      for await (const message of readUIMessageStream<AgentUIMessage>({ stream, terminateOnError: true })) {
-        const normalized = normalizeAgentUIMessages([message])[0] || message
-        setExtractMessages(current => normalizeAgentUIMessages(upsertAgentUIMessage(current, normalized)))
-        for (const view of buildAgentMessageViews([normalized])) {
-          if (view.kind === 'assistant') {
-            generated = agentViewContent(view)
-          } else if (view.kind === 'tool' && view.toolName) {
-            toolArgsByKey[view.partId] = { name: view.toolName, args: stringifyToolInput(view.input) }
-          } else if (view.kind === 'error') {
-            throw new Error(agentViewContent(view) || t('settingPanel.style.extractFailed'))
+      const projection = new TimelineStreamProjection()
+      const reader = stream.getReader()
+      try {
+        while (true) {
+          const { done, value } = await reader.read()
+          if (done) break
+          const { turnEvent } = projection.consume(value)
+          const batch = projection.takeBatch()
+          if (batch.retractIDs.length || batch.updates.size || batch.patches.size) {
+            setExtractMessages(current => applyTimelineBatch(current, batch))
+            for (const item of batch.updates.values()) {
+              for (const view of buildAgentMessageViews([item])) {
+                if (view.kind === 'assistant') {
+                  generated = agentViewContent(view)
+                } else if (view.kind === 'tool' && view.toolName) {
+                  toolArgsByKey[view.partId] = { name: view.toolName, args: stringifyToolInput(view.input) }
+                } else if (view.kind === 'error') {
+                  throw new Error(agentViewContent(view) || t('settingPanel.style.extractFailed'))
+                }
+              }
+            }
+          }
+          if (turnEvent?.event === 'error') {
+            const msg = typeof turnEvent.data?.message === 'string' ? turnEvent.data.message : ''
+            throw new Error(msg || t('settingPanel.style.extractFailed'))
           }
         }
+      } finally {
+        projection.finish()
+        const finalBatch = projection.takeBatch()
+        if (finalBatch.updates.size || finalBatch.patches.size) {
+          setExtractMessages(current => applyTimelineBatch(current, finalBatch))
+        }
+        reader.releaseLock()
       }
       const markdownFromTool = extractStyleReferenceMarkdownFromToolArgs(toolArgsByKey)
       const fallbackMarkdown = normalizeExtractedStyleMarkdown(markdownFromTool || generated, request)
@@ -875,12 +897,6 @@ function StyleExtractionChatPanel({ projectId, messages, active }: { projectId: 
       </div>
     </aside>
   )
-}
-
-function upsertAgentUIMessage(messages: AgentUIMessage[], next: AgentUIMessage) {
-  const index = messages.findIndex(message => message.id === next.id)
-  if (index < 0) return [...messages, next]
-  return messages.map((message, messageIndex) => messageIndex === index ? next : message)
 }
 
 function stringifyToolInput(input: unknown) {

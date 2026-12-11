@@ -588,7 +588,7 @@ export function StoryStage({ active = true, projectId, workspace, styleSceneSugg
         void resumeTask()
         return
       }
-      const liveUserMessage = [...liveMessages].reverse().find((item) => item.role === 'user')
+      const liveUserMessage = [...liveMessages].reverse().find((item) => item.kind === 'user')
       const source = stageRun.retryMessage || (liveUserMessage ? agentMessageDisplayText(liveUserMessage) : '')
       if (!source.trim()) {
         // A failed opening has no user input to replay and no committed turn to
@@ -812,7 +812,7 @@ export function StoryStage({ active = true, projectId, workspace, styleSceneSugg
                   const result = await resolveInteractiveAsk(storyId, branchId, askID, action)
                   const previous = agentViewAskInteraction(view)
                   if (previous && result.status !== 'pending') {
-                    setStageLiveMessages(current => [...current, createAgentDataMessage({ id: `ask-${askID}`, type: 'agent-ask', data: { ...previous, ...result } })])
+                    setStageLiveMessages(current => [...current, createAgentDataMessage({ id: `ask:${askID}`, type: 'agent-ask', data: { ...previous, ...result } })])
                   }
                   interactiveAgentCommands.project(await getActiveInteractiveChat(storyId, branchId))
                   return result

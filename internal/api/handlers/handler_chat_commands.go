@@ -36,55 +36,6 @@ type agentRuntimeErrorResponse struct {
 	Details map[string]any `json:"details,omitempty"`
 }
 
-func (h *Handlers) HandleChatCommand(ctx context.Context, c *app.RequestContext) {
-	if !h.requireWorkspace(c) {
-		return
-	}
-	var body chatAgentCommandRequest
-	if err := c.BindJSON(&body); err != nil {
-		writeAgentRuntimeError(c, consts.StatusBadRequest, "agent_runtime.invalid_command", "命令格式无效 / Invalid agent command", nil)
-		return
-	}
-	sessionID, ok := requiredWritingSessionID(c, body.SessionID)
-	if !ok {
-		return
-	}
-	kind, err := writingAgentCommandKind(body.Type)
-	if err != nil || strings.TrimSpace(body.CommandID) == "" || strings.TrimSpace(body.TargetOperationID) == "" {
-		writeAgentRuntimeError(c, consts.StatusBadRequest, "agent_runtime.invalid_command", "命令类型、command_id 和 target_operation_id 为必填项 / Command type, command_id, and target_operation_id are required", nil)
-		return
-	}
-	queueControl := kind == novaApp.CommandSteerQueued || kind == novaApp.CommandCancelQueued
-	if queueControl && strings.TrimSpace(body.TargetCommandID) == "" {
-		writeAgentRuntimeError(c, consts.StatusBadRequest, "agent_runtime.invalid_command", "target_command_id 为必填项 / target_command_id is required", nil)
-		return
-	}
-	if kind != novaApp.CommandAbort && kind != novaApp.CommandSuspend && !queueControl && strings.TrimSpace(body.Input.Message) == "" && len(body.Input.AttachmentUploads) == 0 {
-		writeAgentRuntimeError(c, consts.StatusBadRequest, "agent_runtime.invalid_command", "消息不能为空 / Message is required", nil)
-		return
-	}
-	if kind != novaApp.CommandAbort && kind != novaApp.CommandSuspend && !queueControl {
-		if err := h.app.MaterializeWritingAttachments(sessionID, body.CommandID, &body.Input); err != nil {
-			writeErrorKey(c, consts.StatusBadRequest, "api.common.invalidRequestWithDetail", "detail", err.Error())
-			return
-		}
-	}
-	body.Input.Locale = requestLocale(c)
-	receipt, err := h.app.SubmitChatAgentCommandForSession(ctx, sessionID, novaApp.ChatAgentCommand{
-		Kind: kind, CommandID: strings.TrimSpace(body.CommandID),
-		OperationID:     novaApp.AgentOperationID(strings.TrimSpace(body.TargetOperationID)),
-		TargetCommandID: novaApp.AgentCommandID(strings.TrimSpace(body.TargetCommandID)),
-		Reason:          body.Reason, Input: body.Input,
-	})
-	if err != nil {
-		h.writeAgentCommandError(ctx, c, err, body.TargetOperationID)
-		return
-	}
-	c.JSON(consts.StatusAccepted, agentCommandReceiptResponse{
-		CommandID: string(receipt.CommandID), OperationID: string(receipt.OperationID), Cursor: uint64(receipt.Cursor),
-	})
-}
-
 func writingAgentCommandKind(value string) (novaApp.CommandKind, error) {
 	switch strings.TrimSpace(value) {
 	case string(novaApp.CommandSteer):

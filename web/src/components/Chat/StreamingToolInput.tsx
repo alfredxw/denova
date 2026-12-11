@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react'
-import { parsePartialJson } from 'ai'
+import { useMemo } from 'react'
+import { parsePartialJson } from '@/lib/partial-json'
 import { useBottomScrollLock } from '@/hooks/useBottomScrollLock'
 
 interface StreamingToolInputProps {
@@ -10,26 +10,19 @@ interface StreamingToolInputProps {
 
 /** Presents a readable projection without changing the execution-authoritative raw input. */
 export function StreamingToolInput({ rawInput, streamKey, streaming = true }: StreamingToolInputProps) {
-  const [displayInput, setDisplayInput] = useState(rawInput)
   const scrollLock = useBottomScrollLock<HTMLPreElement>({
     enabled: streaming,
     resetKey: `${streamKey}:tool-input-stream`,
     contentKey: rawInput.length,
   })
 
-  useEffect(() => {
-    let cancelled = false
-
-    void parsePartialJson(rawInput).then(({ value }) => {
-      if (cancelled) return
-      const formattedInput = value === undefined ? rawInput : JSON.stringify(value, null, 2)
-      setDisplayInput(formattedInput ?? rawInput)
-    }, () => {
-      if (!cancelled) setDisplayInput(rawInput)
-    })
-
-    return () => {
-      cancelled = true
+  const displayInput = useMemo(() => {
+    const parsed = parsePartialJson(rawInput)
+    if (parsed === undefined) return rawInput
+    try {
+      return JSON.stringify(parsed, null, 2) ?? rawInput
+    } catch {
+      return rawInput
     }
   }, [rawInput])
 

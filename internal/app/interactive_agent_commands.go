@@ -9,8 +9,17 @@ import (
 	agentexecution "denova/internal/agents/execution"
 	agentrun "denova/internal/agents/run"
 	agentruntime "denova/internal/agents/runtime"
+	appagentruntime "denova/internal/app/agentruntime"
 	apptask "denova/internal/app/task"
 )
+
+var (
+	ErrNoActiveAgentOperation = appagentruntime.ErrNoActiveOperation
+	ErrAgentCommandIDRequired = apptask.ErrCommandIDRequired
+	ErrAgentCommandConflict   = apptask.ErrCommandConflict
+)
+
+type ChatAgentCommand = agentruntime.Command
 
 // InteractiveAgentCommand targets one exact game operation. Workspace and
 // durable binding identity are always derived from the active App runtime.

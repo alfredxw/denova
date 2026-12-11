@@ -168,10 +168,16 @@ test('supports inline AI prose rewrite with CJK word diff, atomic undo, and zero
   await expect.poll(async () => (await readProjectFile(request, book.projectId, chapterPath)).content)
     .toContain('温照野站在栈桥尽头，按住剑柄说：“潮汐要涨了。”')
 
-  const sessionMessagesRes = await request.get('/api/session/messages')
-  expect(sessionMessagesRes.ok()).toBe(true)
-  const sessionMessagesPayload = await sessionMessagesRes.json() as { messages?: unknown[] }
-  expect(sessionMessagesPayload.messages ?? []).toHaveLength(0)
+  const projectsRes = await request.get(`/api/agent-chat/projects?project_id=${encodeURIComponent(book.projectId)}`)
+  expect(projectsRes.ok()).toBe(true)
+  const projectsPayload = await projectsRes.json() as { projects?: Array<{ sessions?: Array<{ id: string }> }> }
+  const activeSessionId = projectsPayload.projects?.[0]?.sessions?.[0]?.id
+  if (activeSessionId) {
+    const sessionMessagesRes = await request.get(`/api/projects/${encodeURIComponent(book.projectId)}/agent-chat/session/messages?session_id=${encodeURIComponent(activeSessionId)}`)
+    expect(sessionMessagesRes.ok()).toBe(true)
+    const sessionMessagesPayload = await sessionMessagesRes.json() as { messages?: unknown[] }
+    expect(sessionMessagesPayload.messages ?? []).toHaveLength(0)
+  }
 
   const changeGroupsRes = await request.get(`/api/projects/${encodeURIComponent(book.projectId)}/snapshots?source=turn`)
   expect(changeGroupsRes.ok()).toBe(true)

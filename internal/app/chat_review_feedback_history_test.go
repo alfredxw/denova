@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	agentchat "denova/internal/agents/chat"
+	reviewapp "denova/internal/app/review"
 	workspacelayout "denova/internal/workspace"
 	"denova/internal/workspace/comments"
 	workspacefs "denova/internal/workspace/fs"
@@ -66,10 +67,9 @@ func TestDocumentReviewFeedbackRetainsHistoricalQuotesAfterEdits(t *testing.T) {
 			if err := os.WriteFile(file, []byte(test.after), 0o644); err != nil {
 				t.Fatal(err)
 			}
-			chat := &ChatAppService{}
 			runtime := bookReviewRuntime(workspace, nil)
 			request := agentchat.ChatRequest{CommentIDs: []string{historical.ID, current.ID}}
-			if err := chat.resolveReviewFeedback(ctx, runtime, &request); err != nil {
+			if err := reviewapp.Resolve(ctx, runtime, &request); err != nil {
 				t.Fatalf("edited source blocked feedback submission: %v", err)
 			}
 			resolved := request.ResolvedReviewFeedback
@@ -84,7 +84,7 @@ func TestDocumentReviewFeedbackRetainsHistoricalQuotesAfterEdits(t *testing.T) {
 			if err != nil || len(stored) != 1 || !reflect.DeepEqual(stored[0].Anchor, historical.Anchor) {
 				t.Fatalf("projection changed the stored source quote: %#v err=%v", stored, err)
 			}
-			if err := chat.consumeResolvedReviewFeedback(ctx, runtime, request); err != nil {
+			if err := reviewapp.Consume(ctx, runtime, request, "effect-historical-review"); err != nil {
 				t.Fatal(err)
 			}
 			if pending := store.List(comments.Filter{}); len(pending) != 0 {

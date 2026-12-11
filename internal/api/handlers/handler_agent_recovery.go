@@ -19,19 +19,11 @@ type agentRecoveryActionRequest struct {
 }
 
 type agentRecoveryRequest struct {
-	Action    agentRecoveryActionRequest `json:"action"`
-	SessionID string                     `json:"session_id,omitempty"`
-	StoryID   string                     `json:"story_id,omitempty"`
-	BranchID  string                     `json:"branch_id,omitempty"`
-	Branch    string                     `json:"branch,omitempty"`
+	Action   agentRecoveryActionRequest `json:"action"`
+	StoryID  string                     `json:"story_id,omitempty"`
+	BranchID string                     `json:"branch_id,omitempty"`
+	Branch   string                     `json:"branch,omitempty"`
 }
-
-type agentRecoveryBinding int
-
-const (
-	agentRecoveryWriting agentRecoveryBinding = iota
-	agentRecoveryInteractive
-)
 
 type agentRecoveryResponse struct {
 	TaskID         string                        `json:"task_id"`
@@ -41,27 +33,11 @@ type agentRecoveryResponse struct {
 	RecoveryAction agentRuntimeRecoveryActionDTO `json:"recovery_action"`
 }
 
-func (h *Handlers) HandleChatRecovery(ctx context.Context, c *app.RequestContext) {
-	if !h.requireWorkspace(c) {
-		return
-	}
-	request, sessionID, ok := bindAgentRecoveryRequest(c, agentRecoveryWriting)
-	if !ok {
-		return
-	}
-	result, err := h.app.RecoverWritingAgentForSession(ctx, sessionID, request)
-	if err != nil {
-		h.writeAgentRecoveryError(c, err, request.Action)
-		return
-	}
-	writeAgentRecoveryResponse(c, result)
-}
-
 func (h *Handlers) HandleInteractiveChatRecovery(ctx context.Context, c *app.RequestContext) {
 	if !h.requireWorkspace(c) {
 		return
 	}
-	request, _, ok := bindAgentRecoveryRequest(c, agentRecoveryInteractive)
+	request, ok := bindInteractiveRecoveryRequest(c)
 	if !ok {
 		return
 	}
@@ -73,11 +49,11 @@ func (h *Handlers) HandleInteractiveChatRecovery(ctx context.Context, c *app.Req
 	writeAgentRecoveryResponse(c, result)
 }
 
-func bindAgentRecoveryRequest(c *app.RequestContext, binding agentRecoveryBinding) (novaApp.AgentRuntimeRecoveryRequest, string, bool) {
+func bindInteractiveRecoveryRequest(c *app.RequestContext) (novaApp.AgentRuntimeRecoveryRequest, bool) {
 	var body agentRecoveryRequest
 	if err := c.BindJSON(&body); err != nil {
 		writeAgentRuntimeError(c, consts.StatusBadRequest, "agent_runtime.invalid_recovery", "恢复请求格式无效 / Invalid recovery request", nil)
-		return novaApp.AgentRuntimeRecoveryRequest{}, "", false
+		return novaApp.AgentRuntimeRecoveryRequest{}, false
 	}
 	action := novaApp.AgentRuntimeRecoveryAction{
 		ActionID:    strings.TrimSpace(body.Action.ActionID),
@@ -88,29 +64,21 @@ func bindAgentRecoveryRequest(c *app.RequestContext, binding agentRecoveryBindin
 	if !validRecoveryActionKind(action.Kind) ||
 		novaApp.ValidateAgentRecoveryIdentity(string(action.CommandID), string(action.OperationID)) != nil {
 		writeAgentRuntimeError(c, consts.StatusBadRequest, "agent_runtime.invalid_recovery", "恢复操作 identity 不完整 / Recovery action identity is incomplete", nil)
-		return novaApp.AgentRuntimeRecoveryRequest{}, "", false
+		return novaApp.AgentRuntimeRecoveryRequest{}, false
 	}
-	request := novaApp.AgentRuntimeRecoveryRequest{Action: action}
-	sessionID := ""
-	switch binding {
-	case agentRecoveryInteractive:
-		request.StoryID = strings.TrimSpace(body.StoryID)
-		request.BranchID = strings.TrimSpace(body.BranchID)
-		if request.BranchID == "" {
-			request.BranchID = strings.TrimSpace(body.Branch)
-		}
-		if request.StoryID == "" {
-			writeAgentRuntimeError(c, consts.StatusBadRequest, "agent_runtime.invalid_recovery", "story_id 为必填项 / story_id is required", nil)
-			return novaApp.AgentRuntimeRecoveryRequest{}, "", false
-		}
-	case agentRecoveryWriting:
-		var ok bool
-		sessionID, ok = requiredWritingSessionID(c, body.SessionID)
-		if !ok {
-			return novaApp.AgentRuntimeRecoveryRequest{}, "", false
-		}
+	request := novaApp.AgentRuntimeRecoveryRequest{
+		Action:   action,
+		StoryID:  strings.TrimSpace(body.StoryID),
+		BranchID: strings.TrimSpace(body.BranchID),
 	}
-	return request, sessionID, true
+	if request.BranchID == "" {
+		request.BranchID = strings.TrimSpace(body.Branch)
+	}
+	if request.StoryID == "" {
+		writeAgentRuntimeError(c, consts.StatusBadRequest, "agent_runtime.invalid_recovery", "story_id 为必填项 / story_id is required", nil)
+		return novaApp.AgentRuntimeRecoveryRequest{}, false
+	}
+	return request, true
 }
 
 func validRecoveryActionKind(kind novaApp.AgentRuntimeRecoveryActionKind) bool {
@@ -149,6 +117,6 @@ func (h *Handlers) writeAgentRecoveryError(c *app.RequestContext, err error, act
 	case errors.Is(err, novaApp.ErrNoWorkspace):
 		writeAgentRuntimeError(c, consts.StatusConflict, "agent_runtime.no_workspace", "尚未选择工作区 / No workspace is open", nil)
 	default:
-		writeAgentRuntimeError(c, consts.StatusInternalServerError, "agent_runtime.recovery_failed", "Agent 恢复失败 / Failed to recover agent runtime", details)
+		writeAgentRuntimeError(c, consts.StatusInternalServerError, "agent_runtime.recovery_failed", err.Error(), details)
 	}
 }

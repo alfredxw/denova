@@ -14,6 +14,7 @@ import (
 	agentexecution "denova/internal/agents/execution"
 	agentrun "denova/internal/agents/run"
 	"denova/internal/agents/session"
+	reviewapp "denova/internal/app/review"
 	"denova/internal/book"
 	"denova/internal/book/lore"
 	workspacelayout "denova/internal/workspace"
@@ -23,11 +24,16 @@ import (
 	agentmodel "github.com/alfredxw/denova/agent/model"
 )
 
-func bookReviewRuntime(workspace string, sess *session.Session) ideChatRuntime {
-	return ideChatRuntime{
-		agentKind: agentrun.AgentKindIDE, projectType: ProjectTypeBook,
-		workspace: workspace, projectStore: workspacelayout.Dir(workspace), state: book.NewState(workspace),
-		bookService: book.NewService(workspace), sess: sess,
+func bookReviewRuntime(workspace string, sess *session.Session) reviewapp.Runtime {
+	sessionID := ""
+	if sess != nil {
+		sessionID = sess.ID
+	}
+	return reviewapp.Runtime{
+		Workspace:   workspace,
+		StateRoot:   workspacelayout.Dir(workspace),
+		SessionID:   sessionID,
+		BookService: book.NewService(workspace),
 	}
 }
 
@@ -66,11 +72,9 @@ func TestDocumentReviewFeedbackResolvesCurrentAnchorAndConsumesAfterCommit(t *te
 		t.Fatal(err)
 	}
 
-	application := &App{workspace: workspace, bookService: book.NewService(workspace)}
-	chat := &ChatAppService{app: application}
 	runtime := bookReviewRuntime(workspace, nil)
 	req := agentchat.ChatRequest{CommentIDs: []string{comment.ID}}
-	if err := chat.resolveReviewFeedback(context.Background(), runtime, &req); err != nil {
+	if err := reviewapp.Resolve(context.Background(), runtime, &req); err != nil {
 		t.Fatal(err)
 	}
 	if len(req.ResolvedReviewFeedback) != 1 {
@@ -80,7 +84,7 @@ func TestDocumentReviewFeedbackResolvesCurrentAnchorAndConsumesAfterCommit(t *te
 	if resolved.Target.Kind != comments.TargetKindFile || resolved.Target.Path != path || resolved.Body != comment.Body || resolved.Anchor.ContentSHA256 != workspacefs.Revision([]byte(after)) || resolved.Anchor.Start != len("Intro\nAlpha ") {
 		t.Fatalf("document anchor was not projected from the canonical file: %#v", resolved)
 	}
-	if err := chat.consumeResolvedReviewFeedback(context.Background(), runtime, req); err != nil {
+	if err := reviewapp.Consume(context.Background(), runtime, req, "effect-doc-review"); err != nil {
 		t.Fatal(err)
 	}
 	if pending := store.List(comments.Filter{}); len(pending) != 0 {
@@ -127,11 +131,9 @@ func TestLoreReviewFeedbackResolvesStructuredTargetAndCurrentAnchor(t *testing.T
 	}
 	afterRev := workspacefs.Revision([]byte(updatedContent))
 
-	application := &App{workspace: workspace, bookService: book.NewService(workspace)}
-	chat := &ChatAppService{app: application}
 	runtime := bookReviewRuntime(workspace, nil)
 	req := agentchat.ChatRequest{CommentIDs: []string{comment.ID}}
-	if err := chat.resolveReviewFeedback(context.Background(), runtime, &req); err != nil {
+	if err := reviewapp.Resolve(context.Background(), runtime, &req); err != nil {
 		t.Fatal(err)
 	}
 	resolved := req.ResolvedReviewFeedback[0]
@@ -194,17 +196,15 @@ func TestReviewFeedbackResolvesAndConsumesDocumentAndDiffSelectionsTogether(t *t
 		t.Fatal(err)
 	}
 
-	application := &App{workspace: workspace, bookService: book.NewService(workspace)}
-	chat := &ChatAppService{app: application}
 	runtime := bookReviewRuntime(workspace, &session.Session{ID: "session-1"})
 	req := agentchat.ChatRequest{CommentIDs: []string{" " + diffComment.ID, diffComment.ID, documentComment.ID}}
-	if err := chat.resolveReviewFeedback(context.Background(), runtime, &req); err != nil {
+	if err := reviewapp.Resolve(context.Background(), runtime, &req); err != nil {
 		t.Fatal(err)
 	}
 	if len(req.CommentIDs) != 2 || len(req.ResolvedReviewFeedback) != 2 || req.ResolvedReviewFeedback.CommentCount() != 2 {
 		t.Fatalf("resolved feedback = %#v ids=%#v", req.ResolvedReviewFeedback, req.CommentIDs)
 	}
-	if err := chat.consumeResolvedReviewFeedback(context.Background(), runtime, req); err != nil {
+	if err := reviewapp.Consume(context.Background(), runtime, req, "effect-mixed-review"); err != nil {
 		t.Fatal(err)
 	}
 	if pending := store.List(comments.Filter{}); len(pending) != 0 {
@@ -241,20 +241,18 @@ func TestCommittedReviewFeedbackPersistsWithUserMessageAndDisappearsAfterReload(
 	if err != nil {
 		t.Fatal(err)
 	}
-	application := &App{workspace: workspace}
-	chat := &ChatAppService{app: application}
-	runtime := ideChatRuntime{projectID: "project-test", workspace: workspace, projectStore: stateRoot, sess: sess}
+	runtime := reviewapp.Runtime{Workspace: workspace, StateRoot: stateRoot, SessionID: sess.ID}
 	req := agentchat.ChatRequest{
 		CommandID: "review-feedback-commit", Message: "Please handle this review comment.",
 		CommentIDs: []string{comment.ID},
 	}
-	if err := chat.resolveReviewFeedback(context.Background(), runtime, &req); err != nil {
+	if err := reviewapp.Resolve(context.Background(), runtime, &req); err != nil {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
 	var callbackSawDurableReference bool
 	var emittedEventTypes []string
-	options := chat.bindReviewFeedbackInputCommit(agentrun.Options{
+	options := reviewapp.BindInputCommit(agentrun.Options{
 		AgentKind: agentrun.AgentKindIDE,
 		ProjectID: "project-test",
 		SessionID: sess.ID,
@@ -343,18 +341,14 @@ func TestResolveReviewFeedbackRejectsForgedCommentWithinCapturedRuntime(t *testi
 	workspace := t.TempDir()
 	stateRoot := workspacelayout.Dir(workspace)
 	t.Cleanup(func() { comments.ForgetStore(stateRoot) })
-	application := &App{workspace: workspace}
-	chat := &ChatAppService{app: application}
-
 	req := agentchat.ChatRequest{CommentIDs: []string{"forged"}}
 	var cmtErr *comments.Error
-	runtime := ideChatRuntime{workspace: workspace, projectStore: stateRoot, sess: &session.Session{ID: "session-1"}}
-	if err := chat.resolveReviewFeedback(context.Background(), runtime, &req); !errors.As(err, &cmtErr) || cmtErr.Code != comments.ErrorCodeNotFound {
+	runtime := reviewapp.Runtime{Workspace: workspace, StateRoot: stateRoot, SessionID: "session-1"}
+	if err := reviewapp.Resolve(context.Background(), runtime, &req); !errors.As(err, &cmtErr) || cmtErr.Code != comments.ErrorCodeNotFound {
 		t.Fatalf("forged feedback error=%v", err)
 	}
 
-	application.workspace = t.TempDir()
-	err := chat.resolveReviewFeedback(context.Background(), runtime, &req)
+	err := reviewapp.Resolve(context.Background(), runtime, &req)
 	if !errors.As(err, &cmtErr) || cmtErr.Code != comments.ErrorCodeNotFound || errors.Is(err, ErrWorkspaceChanged) {
 		t.Fatalf("captured runtime lookup error=%v", err)
 	}

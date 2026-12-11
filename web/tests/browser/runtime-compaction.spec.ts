@@ -18,7 +18,10 @@ for (const product of ['writing', 'game'] as const) {
       const planEvent = { id: 'runtime-plan', role: 'todo_updated', content: JSON.stringify(plan) }
       if (product === 'writing') {
         await page.route('**/session/messages?*', route => route.fulfill({ json: {
-          messages: [{ id: event.id, role: 'assistant', parts: [{ type: 'data-agent-context-compaction', id: event.id, data: event }] }, { id: planEvent.id, role: 'assistant', parts: [{ type: 'data-agent-todo', id: planEvent.id, data: plan }] }],
+          messages: [
+            { id: event.id, kind: 'context_compaction', status: 'success', data: event },
+            { id: planEvent.id, kind: 'todo', status: 'success', data: plan },
+          ],
           page: { has_more: false, total: 2 },
         } }))
       } else {

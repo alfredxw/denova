@@ -1,4 +1,4 @@
-import type { UIMessageChunk } from 'ai'
+import type { TimelineStreamEvent } from '../../src/lib/agent-ui'
 import { expect, test, type Page } from '../support/fixtures'
 import { createAndOpenBook, createStartedStory } from '../support/api'
 import { openWritingAgent } from '../support/agent-chat'
@@ -6,7 +6,7 @@ import { openWritingAgent } from '../support/agent-chat'
 const runId = 'trace-display-run'
 const thinkingId = 'trace-thinking'
 const reasoning = '**Current thought.**\n\n' + 'Inspect the surrounding passage before changing it. '.repeat(16)
-const sse = (chunks: UIMessageChunk[]) => chunks.map(chunk => `data: ${JSON.stringify(chunk)}\n\n`).join('')
+const sse = (frames: TimelineStreamEvent[]) => frames.map(frame => `event: ${frame.event}\ndata: ${JSON.stringify(frame.data)}\n\n`).join('')
 const gameEvent = (type: string, data: Record<string, unknown>) => `event: ${type}\ndata: ${JSON.stringify({ run_id: runId, ...data })}\n\n`
 
 for (const [product, theme, language] of [['writing', 'dark', 'zh-CN'], ['game', 'light', 'en-US']] as const) {
@@ -42,11 +42,17 @@ for (const [product, theme, language] of [['writing', 'dark', 'zh-CN'], ['game',
         active: true, status: 'running', phase: 'running', task_id: 'trace-task', active_operation_id: runId, stream_attached: true,
       } }))
       await page.route('**/chat/stream?*', route => route.fulfill({
-        headers: { 'content-type': 'text/event-stream', 'x-vercel-ai-ui-message-stream': 'v1', 'x-test-trace-display': 'true' },
+        headers: { 'content-type': 'text/event-stream', 'x-test-trace-display': 'true' },
         body: sse([
-          { type: 'start', messageId: runId, messageMetadata: { run_id: runId } },
-          { type: 'reasoning-start', id: thinkingId, providerMetadata: { agent: { display_segment_id: thinkingId } } },
-          { type: 'reasoning-delta', id: thinkingId, delta: reasoning },
+          {
+            event: 'item.delta',
+            data: {
+              id: thinkingId,
+              kind: 'reasoning',
+              text_delta: reasoning,
+              metadata: { run_id: runId, display_segment_id: thinkingId },
+            },
+          },
         ]),
       }))
     } else {
@@ -94,19 +100,41 @@ for (const [product, theme, language] of [['writing', 'dark', 'zh-CN'], ['game',
 
     const startTool = (name: string, id: string, input: Record<string, unknown>) => product === 'writing'
       ? sse([
-        { type: 'tool-input-start', toolCallId: id, toolName: name },
-        { type: 'tool-input-delta', toolCallId: id, inputTextDelta: JSON.stringify(input) },
+        {
+          event: 'item.delta',
+          data: {
+            id: `tool:${runId}:${id}`,
+            kind: 'tool',
+            tool_call_id: id,
+            tool_name: name,
+            input_delta: JSON.stringify(input),
+            metadata: { run_id: runId },
+          },
+        },
       ])
       : gameEvent('tool_call', { id, name, args: JSON.stringify(input), display_segment_id: id })
     const finishTool = (name: string, id: string, input: Record<string, unknown>) => product === 'writing'
       ? sse([
-        { type: 'tool-input-available', toolCallId: id, toolName: name, input },
-        { type: 'tool-output-available', toolCallId: id, output: 'Completed' },
+        {
+          event: 'item.upsert',
+          data: {
+            id: `tool:${runId}:${id}`,
+            kind: 'tool',
+            tool_call_id: id,
+            tool_name: name,
+            status: 'success',
+            streaming: false,
+            input_text: JSON.stringify(input),
+            input,
+            output: 'Completed',
+            metadata: { run_id: runId },
+          },
+        },
       ])
       : gameEvent('tool_result', { id, name, content: 'Completed', display_segment_id: id })
     const toolRow = (id: string) => page.locator(`[data-nova-chat-row-key*="${id}"]`).filter({ has: page.locator('[data-nova-tool-header]') })
     const writeInput = { path: 'chapters/trace.md', content: 'A quiet path leads to the gate.\n'.repeat(12) }
-    await emit(page, (product === 'writing' ? sse([{ type: 'reasoning-end', id: thinkingId }]) : '') + startTool('write', 'trace-write', writeInput))
+    await emit(page, (product === 'writing' ? sse([{ event: 'item.complete', data: { id: thinkingId, kind: 'reasoning' } }]) : '') + startTool('write', 'trace-write', writeInput))
     const write = toolRow('trace-write')
     await expect(write.locator('[data-nova-tool-header]')).toHaveAttribute('aria-expanded', 'true')
     await expect(write.locator('[data-nova-tool-input-stream]')).toContainText(writeInput.path)
@@ -142,7 +170,7 @@ for (const [product, theme, language] of [['writing', 'dark', 'zh-CN'], ['game',
     await expect(editHeader).toHaveAttribute('aria-expanded', 'true')
     await editHeader.click()
     await emit(page, product === 'writing'
-      ? sse([{ type: 'tool-input-delta', toolCallId: 'trace-edit', inputTextDelta: ' ' }])
+      ? sse([{ event: 'item.delta', data: { id: `tool:${runId}:trace-edit`, kind: 'tool', tool_call_id: 'trace-edit', tool_name: 'edit', input_delta: ' ', metadata: { run_id: runId } } }])
       : gameEvent('tool_args_delta', { id: 'trace-edit', name: 'edit', delta: ' ' }))
     await expect(editHeader).toHaveAttribute('aria-expanded', 'false')
     await editHeader.click()

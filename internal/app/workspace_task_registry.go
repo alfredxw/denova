@@ -11,6 +11,9 @@ import (
 	"denova/internal/concurrency"
 )
 
+// ErrAgentReplayCapacity reports that the process-wide active task replay budget is full.
+var ErrAgentReplayCapacity = apptask.ErrReplayCapacity
+
 // registerWorkspaceTaskLocked records a background task against the exact
 // workspace resources it captured. The caller must hold a.mu. strictCurrent
 // is used by UI-scoped agents; library automations may intentionally target a
@@ -173,9 +176,6 @@ func (a *App) beginWorkspaceTransitionTo(targets ...string) ([]*apptask.Task, []
 			appendTask(task)
 		}
 	}
-	// Include tasks created before the workspace registry existed so an
-	// in-memory App upgraded during tests cannot escape the transition fence.
-	appendTask(a.activeTask)
 	if a.activeInteractiveRun != nil {
 		appendTask(a.activeInteractiveRun.task)
 	}

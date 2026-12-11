@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ActiveChatTask, AgentRuntimeRecoveryAction, AgentRuntimeRecoveryReceipt } from '@/lib/api'
 import type { AgentChatTransport } from '@/lib/agent-ui'
 import { isAbortError } from './agent-chat-state'
-import { writingAgentChatClient, type AgentChatClient } from './agent-chat-client'
+import type { AgentChatClient } from './agent-chat-client'
 import type { AgentStreamCompletion } from './use-agent-stream'
 
 export interface WritingDisplayRehydrateRequest {
@@ -31,12 +31,12 @@ interface WritingAgentRuntimeRecoveryOptions {
   transportStatus: 'ready' | 'submitted' | 'streaming' | 'error'
   transportCompletion: AgentStreamCompletion
   transportStreaming: boolean
-  client?: AgentChatClient
+  client: AgentChatClient
 }
 
 /**
- * Owns writing-mode display attachment and cold-runtime recovery. Durable input
- * stays server-side: the browser only echoes identities from `/api/chat/active`.
+ * Owns project/session display attachment and cold-runtime recovery. Durable
+ * input stays server-side: the browser only echoes identities from `/chat/active`.
  */
 export function useWritingAgentRuntimeRecovery({
   activeSessionId,
@@ -52,7 +52,7 @@ export function useWritingAgentRuntimeRecovery({
   transportStatus,
   transportCompletion,
   transportStreaming,
-  client = writingAgentChatClient,
+  client,
 }: WritingAgentRuntimeRecoveryOptions) {
   const [runtimeProjection, setRuntimeProjection] = useState<ActiveChatTask | null>(null)
   const [recoveryPending, setRecoveryPending] = useState(false)
@@ -429,7 +429,14 @@ export function useWritingAgentRuntimeRecovery({
   // response stream starts, the server has accepted the Run and `/active` can
   // bind operation-scoped controls to its exact identity.
   useEffect(() => {
-    if (displayRehydrateRef.current) return
+    if (displayRehydrateRef.current) {
+      // Once the rehydrated display stream has attached and begun streaming,
+      // hand lifecycle ownership back to the normal streaming/settlement path.
+      if (!transportResponseStreaming || !displayRehydrateInFlightRef.current) return
+      displayRehydrateCompletedSignalRef.current = displayRehydrateRef.current.signal
+      displayRehydrateRef.current = null
+      displayRehydrateInFlightRef.current = false
+    }
     if (transportStatus === 'submitted') {
       // Quiet settlement does not block the next submission. Fence its pending
       // projection read before it can revoke the new turn's operation identity.

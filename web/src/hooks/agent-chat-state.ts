@@ -1,6 +1,7 @@
 import type { IDEContext, TextSelection } from '@/lib/api'
 import type { UserMessageReference } from '@/lib/api-client/types'
-import type { AgentUIMessage } from '@/lib/agent-ui'
+import type { AgentTimelineItem, AgentUIMessage } from '@/lib/agent-ui'
+import { createAgentDataMessage, type AgentDataPartKind } from '@/lib/agent-ui-message'
 import {
   agentViewContent,
   buildAgentMessageViews,
@@ -68,24 +69,20 @@ export function appendDataMessage(
   type: `data-agent-${string}`,
   data: Record<string, unknown>,
 ) {
-  const dataID = typeof data.id === 'string' && data.id.trim() ? data.id.trim() : `${type}-${Date.now()}`
+  const partKind = type.replace(/^data-/, '') as AgentDataPartKind
+  const rawID = typeof data.id === 'string' && data.id.trim() ? data.id.trim() : ''
+  const itemID = partKind === 'agent-ask' && rawID
+    ? (rawID.startsWith('ask:') ? rawID : `ask:${rawID}`)
+    : (rawID || `${type}-${Date.now()}`)
   setUIMessages(messages => {
-    // Recovery may rediscover a question already delivered by the live stream.
-    // The canonical question ID identifies one card across both transports.
-    const existing = typeof data.id === 'string' && data.id.trim() ? messages.findIndex(message => message.parts.some(part => part.type === type && 'id' in part && part.id === dataID)) : -1
-    if (existing >= 0) {
-      return messages.map((message, index) => index !== existing ? message : {
-        ...message, parts: message.parts.map(part => part.type === type && 'id' in part && part.id === dataID ? { ...part, data } as AgentUIMessage['parts'][number] : part),
-      })
+    const nextItem = createAgentDataMessage({ id: itemID, type: partKind, data })
+    if (rawID) {
+      const existing = messages.findIndex(item => item.kind === nextItem.kind && (item.id === itemID || item.data?.id === rawID))
+      if (existing >= 0) {
+        return messages.map((item, index) => index !== existing ? item : { ...item, ...nextItem, id: item.id, data })
+      }
     }
-    return [
-      ...messages,
-      {
-        id: `${type}-${Date.now()}-${messages.length}`,
-        role: 'assistant',
-        parts: [{ type, data, id: dataID } as AgentUIMessage['parts'][number]],
-      } as AgentUIMessage,
-    ]
+    return [...messages, nextItem]
   })
 }
 
@@ -171,36 +168,25 @@ export function collectPlanUserContext(messages: AgentUIMessage[], target: Agent
   ].join('\n\n')
 }
 
-export function filterInternalPlanUIMessages(messages: AgentUIMessage[]) {
-  return messages.filter(message => !message.parts.some(part => isPlanProtocolToolPart(part)))
-}
-
-function isPlanProtocolToolPart(part: AgentUIMessage['parts'][number]) {
-  if (part.type === 'dynamic-tool') return isPlanProtocolToolName(part.toolName)
-  if (part.type.startsWith('tool-')) return isPlanProtocolToolName(part.type.replace(/^tool-/, ''))
-  return false
+export function filterInternalPlanUIMessages(messages: AgentTimelineItem[]) {
+  return messages.filter(item => !(item.kind === 'tool' && isPlanProtocolToolName(item.tool_name || '')))
 }
 
 export function markPlanUIMessageAction(
-  messages: AgentUIMessage[],
+  messages: AgentTimelineItem[],
   target: AgentPartRef,
   action: AgentPlanAction,
 ) {
-  return messages.map(message => ({
-    ...message,
-    parts: message.parts.map((part, index) => {
-      const raw = part as Record<string, unknown>
-      const type = typeof raw.type === 'string' ? raw.type : ''
-      if (type !== 'data-agent-proposed-plan' && !type.startsWith('data-agent-plan-')) return part
-      const data = 'data' in part && part.data && typeof part.data === 'object' && !Array.isArray(part.data)
-        ? part.data as Record<string, unknown>
-        : {}
-      const partID = 'id' in part && typeof part.id === 'string' ? part.id : `${message.id}:${index}`
-      const candidate = { messageId: message.id, partId: partID, partIndex: index, type }
-      if (!sameAgentPartRef(candidate, target)) return part
-      return { ...part, data: { ...data, plan_action: action, status: 'success' } } as AgentUIMessage['parts'][number]
-    }),
-  }))
+  return messages.map(item => {
+    if (item.kind !== 'proposed_plan') return item
+    const data = item.data && typeof item.data === 'object' && !Array.isArray(item.data)
+      ? item.data
+      : {}
+    const partId = typeof data.id === 'string' && data.id ? data.id : item.id
+    const candidate: AgentPartRef = { messageId: item.id, partId, partIndex: 0, type: item.kind }
+    if (!sameAgentPartRef(candidate, target)) return item
+    return { ...item, status: 'success' as const, streaming: false, data: { ...data, plan_action: action, status: 'success' } }
+  })
 }
 
 // `answered` remains readable for UI journals written by the retired question

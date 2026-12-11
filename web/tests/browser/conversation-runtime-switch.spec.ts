@@ -23,10 +23,7 @@ for (const kind of ['writing', 'general', 'game'] as const) {
         projectId = (await registerAgentChatProject(request, await mkdtemp(path.join(runtimeRoot, 'switch-')))).id
         sessionId = (await createAgentChatSession(request, projectId, 'Runtime switching')).id
       } else {
-        const created = await request.post('/api/sessions', { data: { title: 'Runtime switching' } })
-        expect(created.ok(), await created.text()).toBe(true)
-        sessionId = (await created.json()).id
-        expect((await request.post('/api/sessions/switch', { data: { id: sessionId } })).ok()).toBe(true)
+        sessionId = (await createAgentChatSession(request, projectId, 'Runtime switching')).id
       }
       const mode = kind === 'general' ? 'agent_chat' : kind === 'game' ? 'interactive' : 'writing'
       const params = new URLSearchParams({ mode, session_id: sessionId, story_id: storyId, branch_id: 'main' })

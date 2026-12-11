@@ -12,6 +12,7 @@ import (
 	agentexecution "denova/internal/agents/execution"
 	agentrun "denova/internal/agents/run"
 	"denova/internal/agents/session"
+	reviewapp "denova/internal/app/review"
 	"denova/internal/book"
 	"denova/internal/interactive"
 
@@ -46,14 +47,13 @@ func (a *App) sessionCanonicalInput(
 			versionSvc = a.versionService
 			a.mu.RUnlock()
 		}
-		runtime := ideChatRuntime{
-			workspace:      workspace,
-			projectStore:   stateRoot,
-			bookService:    book.NewService(workspace),
-			versionService: versionSvc,
-			sess:           &session.Session{ID: request.Binding.SessionID},
-		}
-		if err := (&ChatAppService{app: a}).resolveReviewFeedback(ctx, runtime, &resolved); err != nil {
+		if err := reviewapp.Resolve(ctx, reviewapp.Runtime{
+			Workspace:      workspace,
+			StateRoot:      stateRoot,
+			SessionID:      request.Binding.SessionID,
+			BookService:    book.NewService(workspace),
+			VersionService: versionSvc,
+		}, &resolved); err != nil {
 			return nil, err
 		}
 	}

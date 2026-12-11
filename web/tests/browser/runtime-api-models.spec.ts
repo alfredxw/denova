@@ -1,5 +1,5 @@
 import { expect, test } from '../support/fixtures'
-import { createAndOpenBook } from '../support/api'
+import { createAgentChatSession, createAndOpenBook } from '../support/api'
 import { openWritingAgent } from '../support/agent-chat'
 import zhRuntime from '../../src/i18n/locales/zh-CN/agentRuntime'
 
@@ -49,9 +49,7 @@ for (const engine of ['codex', 'claude'] as const) {
         await page.keyboard.press('Escape')
       }
       await page.setViewportSize({ width: 1440, height: 960 })
-      const created = await request.post('/api/sessions', { data: { title: 'API conversation' } })
-      expect(created.ok(), await created.text()).toBe(true)
-      const sessionId = (await created.json()).id
+      const sessionId = (await createAgentChatSession(request, book.projectId, 'API conversation')).id
       const configURL = `/api/projects/${book.projectId}/conversation-config?mode=writing&session_id=${sessionId}`
       const original = await (await request.get(configURL)).json()
       expect(original.runtime).toEqual({ kind: engine, [engine]: { profile_id: profileID } })
@@ -89,9 +87,7 @@ for (const engine of ['codex', 'claude'] as const) {
       const saved = await (await request.get(configURL)).json()
       expect(saved.runtime[engine]).toEqual({ profile_id: profileID })
       expect(JSON.stringify(saved)).not.toContain('fixture-only')
-      const newSession = await request.post('/api/sessions', { data: { title: 'New Native conversation' } })
-      expect(newSession.ok(), await newSession.text()).toBe(true)
-      const newSessionId = (await newSession.json()).id
+      const newSessionId = (await createAgentChatSession(request, book.projectId, 'New Native conversation')).id
       const newConfig = await (await request.get(`/api/projects/${book.projectId}/conversation-config?mode=writing&session_id=${newSessionId}`)).json()
       expect(newConfig.runtime?.kind ?? 'native').toBe('native')
       await page.reload()

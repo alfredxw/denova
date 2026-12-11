@@ -16,10 +16,27 @@ for (const product of ['writing', 'game'] as const) {
       const final = { id: 'virtual-final', role: 'assistant', content: 'All 300 steps completed.', run_id: 'virtual-run', display_phase: 'final' }
       if (product === 'writing') {
         await page.route('**/session/messages?*', route => route.fulfill({ json: {
-          messages: [{ id: 'cumulative-execution', role: 'assistant', metadata: { run_id: 'virtual-run' }, parts: events.map(event => ({
-            type: 'dynamic-tool', toolName: event.name, toolCallId: event.id, state: 'output-available', input: JSON.parse(event.args), output: event.result,
-          })) }, { id: final.id, role: 'assistant', metadata: { run_id: final.run_id, display_phase: 'final' }, parts: [{ type: 'text', text: final.content, state: 'done' }] }],
-          page: { has_more: false, total: 2 },
+          messages: [
+            ...events.map(event => ({
+              id: `tool:${event.run_id}:${event.id}`,
+              kind: 'tool',
+              tool_call_id: event.id,
+              tool_name: event.name,
+              status: 'success',
+              streaming: false,
+              input: JSON.parse(event.args),
+              output: event.result,
+              metadata: { run_id: event.run_id },
+            })),
+            {
+              id: final.id,
+              kind: 'assistant',
+              text: final.content,
+              streaming: false,
+              metadata: { run_id: final.run_id, display_phase: 'final' },
+            },
+          ],
+          page: { has_more: false, total: events.length + 1 },
         } }))
       } else {
         const displayEvents = [...events, { role: 'narrative' }]

@@ -107,7 +107,7 @@ test('measures startup, every primary destination, and shared API reads', async 
     '/api/settings', '/api/books',
     `/api/projects/${book.projectId}/book/tree`, `/api/projects/${book.projectId}/book/summary`,
     `/api/projects/${book.projectId}/book/lore/items`, `/api/projects/${book.projectId}/book/lore/categories`,
-    '/api/interactive/stories', '/api/sessions',
+    '/api/interactive/stories', '/api/agent-chat/projects',
   ]) {
     const key = path.replace(book.projectId, ':project')
     api[key] = []

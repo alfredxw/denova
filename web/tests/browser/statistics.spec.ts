@@ -1,5 +1,5 @@
 import { expect, test } from '../support/fixtures'
-import { createAndOpenBook, createProjectFile, saveProjectFile, createStartedStory } from '../support/api'
+import { createAgentChatSession, createAndOpenBook, createProjectFile, saveProjectFile, createStartedStory } from '../support/api'
 import type { StatisticsReport, UsageTotals } from '../../src/features/statistics/api'
 
 test('statistics records saved manuscript changes and stays a shared destination', async ({ page, request, baseURL }) => {
@@ -44,10 +44,8 @@ test('statistics records saved manuscript changes and stays a shared destination
   const fresh = await read()
   expect(fresh.writing.projects).toHaveLength(1)
   expect(fresh.writing.projects[0].words).toBe(80)
-  const session = await request.post('/api/sessions', { data: { title: 'Statistics model capture' } })
-  expect(session.ok()).toBe(true)
-  const { id } = await session.json()
-  const generated = await request.post('/api/chat', { data: {
+  const { id } = await createAgentChatSession(request, book.projectId, 'Statistics model capture')
+  const generated = await request.post(`/api/projects/${encodeURIComponent(book.projectId)}/agent-chat/chat`, { data: {
     session_id: id, command_id: `statistics-${id}`, message: 'Reply with a short acknowledgement.',
   } })
   expect(generated.ok(), await generated.text()).toBe(true)

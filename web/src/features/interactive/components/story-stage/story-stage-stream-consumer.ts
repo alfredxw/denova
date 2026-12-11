@@ -261,7 +261,7 @@ export function createStoryStageStreamConsumer({
           const message = createAgentDataMessage({
             id: messageID,
             partId: messageID,
-            type: 'agent-activity',
+            type: 'agent-subagent-status',
             data: { ...data, event: 'subagent_settled' },
             metadata,
           })
@@ -284,8 +284,8 @@ export function createStoryStageStreamConsumer({
           }
           setMessages(current => discardAgentPreviews(current, data.discard_ids).filter(message =>
             data.subagent || data.output_state === 'complete' || data.accepted_content !== '' ||
-            message.role !== 'assistant' || message.metadata?.subagent || message.metadata?.run_id !== data.run_id ||
-            !message.parts.some(part => part.type === 'text' && part.state === 'streaming'),
+            message.kind !== 'assistant' || message.metadata?.subagent || message.metadata?.run_id !== data.run_id ||
+            !message.streaming,
           ))
           setActivity(t(data.output_state === 'complete' ? 'chat.activity.modelRepair' : 'chat.activity.modelRetry', {
             attempt: data.attempt + 1, total: data.max_attempts, seconds: Math.ceil(data.delay_ms / 1000),
@@ -316,7 +316,7 @@ export function createStoryStageStreamConsumer({
         case 'ask_resolved': {
           const data = event.data
           setStageRuntime(current => current.pendingAsk?.id === data.id ? { ...current, pendingAsk: undefined } : current)
-          setMessages(current => [...current, createAgentDataMessage({ id: `ask-${data.id}`, type: 'agent-ask', data })])
+          setMessages(current => [...current, createAgentDataMessage({ id: `ask:${data.id}`, type: 'agent-ask', data })])
           break
         }
         case 'tool_call': {

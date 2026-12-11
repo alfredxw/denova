@@ -14,8 +14,8 @@ import (
 
 	agentruntime "denova/internal/agents/runtime"
 	"denova/internal/agents/session"
-	"denova/internal/api/agentui"
 	"denova/internal/api/sse"
+	"denova/internal/api/timeline"
 	appsvc "denova/internal/app"
 	agentchatapp "denova/internal/app/agentchat"
 	appagentruntime "denova/internal/app/agentruntime"
@@ -358,7 +358,7 @@ func (h *Handlers) HandleAgentChat(ctx context.Context, c *app.RequestContext) {
 		return
 	}
 	slog.InfoContext(ctx, fmt.Sprintf("[agent-chat-sse] attach new task_id=%s project_id=%s session_id=%s", task.ID(), binding.ProjectID, req.SessionID))
-	sse.StreamTaskUI(ctx, c, task)
+	sse.StreamTaskTimeline(ctx, c, task)
 }
 
 func (h *Handlers) HandleAgentChatStream(ctx context.Context, c *app.RequestContext) {
@@ -376,7 +376,7 @@ func (h *Handlers) HandleAgentChatStream(ctx context.Context, c *app.RequestCont
 		writeAgentRuntimeError(c, consts.StatusConflict, "agent_runtime.rehydrate_required", "旧的任务流已失效，请从 active projection 重新挂接 / The old task stream is stale; rehydrate from the active projection", map[string]any{"task_id": taskID})
 		return
 	}
-	sse.StreamTaskUI(ctx, c, task)
+	sse.StreamTaskTimeline(ctx, c, task)
 }
 
 func (h *Handlers) HandleAgentChatActive(ctx context.Context, c *app.RequestContext) {
@@ -503,6 +503,63 @@ func (h *Handlers) HandleAgentChatContextAnalysis(ctx context.Context, c *app.Re
 	writeJSON(c, consts.StatusOK, analysis)
 }
 
+func (h *Handlers) HandleAgentChatContextCompaction(ctx context.Context, c *app.RequestContext) {
+	var body struct {
+		SessionID string `json:"session_id"`
+		CommandID string `json:"command_id"`
+	}
+	if err := c.BindJSON(&body); err != nil {
+		writeAgentRuntimeError(c, consts.StatusBadRequest, "agent_runtime.invalid_command", "命令格式无效 / Invalid compaction command", nil)
+		return
+	}
+	body.CommandID = strings.TrimSpace(body.CommandID)
+	if err := appsvc.ValidateAgentCommandID(body.CommandID); err != nil {
+		writeAgentRuntimeError(c, consts.StatusBadRequest, "agent_runtime.invalid_command", "缺少或无效的 command_id，无法安全重试 / command_id is required and must be valid for safe retries", nil)
+		return
+	}
+	binding, ok := requireAgentChatBinding(c, body.SessionID)
+	if !ok {
+		return
+	}
+	result, err := h.app.AgentChat().CompactContext(ctx, binding, body.CommandID)
+	if err != nil {
+		writeError(c, consts.StatusConflict, err.Error())
+		return
+	}
+	writeJSON(c, consts.StatusOK, result)
+}
+
+func (h *Handlers) HandleAgentChatContextCompactionRemove(ctx context.Context, c *app.RequestContext) {
+	binding, ok := requireAgentChatBindingFromQuery(c)
+	if !ok {
+		return
+	}
+	commandID := strings.TrimSpace(c.Query("command_id"))
+	if err := appsvc.ValidateAgentCommandID(commandID); err != nil {
+		writeAgentRuntimeError(c, consts.StatusBadRequest, "agent_runtime.invalid_command", "缺少或无效的 command_id，无法安全重试 / command_id is required and must be valid for safe retries", nil)
+		return
+	}
+	removed, err := h.app.AgentChat().RemoveContextCompaction(ctx, binding, commandID)
+	if err != nil {
+		writeError(c, consts.StatusConflict, err.Error())
+		return
+	}
+	writeJSON(c, consts.StatusOK, map[string]bool{"removed": removed})
+}
+
+const maxSessionMessagePageSize = 500
+
+type sessionMessagesPageDTO struct {
+	Messages []timeline.Item        `json:"messages"`
+	Page     sessionMessagePageMeta `json:"page"`
+}
+
+type sessionMessagePageMeta struct {
+	NextBefore string `json:"next_before"`
+	HasMore    bool   `json:"has_more"`
+	Total      int    `json:"total"`
+}
+
 func (h *Handlers) HandleAgentChatMessages(ctx context.Context, c *app.RequestContext) {
 	binding, ok := requireAgentChatBindingFromQuery(c)
 	if !ok {
@@ -532,7 +589,7 @@ func (h *Handlers) HandleAgentChatMessages(ctx context.Context, c *app.RequestCo
 		return
 	}
 	writeJSON(c, consts.StatusOK, sessionMessagesPageDTO{
-		Messages: agentui.MessagesFromHistoryAtOffset(page.Entries, page.NextBefore),
+		Messages: timeline.ItemsFromHistoryAtOffset(page.Entries, page.NextBefore),
 		Page: sessionMessagePageMeta{
 			NextBefore: strconv.Itoa(page.NextBefore), HasMore: page.HasMore, Total: page.Total,
 		},

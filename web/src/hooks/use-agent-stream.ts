@@ -1,28 +1,33 @@
 import { randomUUID } from '@/lib/uuid'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { ChatRequestOptions, ChatTransport, UIMessageChunk } from 'ai'
-import type { AgentUIMessage } from '@/lib/agent-ui'
-import { AgentStreamProjection, applyAgentStreamUpdates, isAgentDataChunk } from '@/lib/agent-stream-projection'
+import type {
+  AgentSendOptions,
+  AgentTimelineItem,
+  AgentTimelineTransport,
+  TimelineRetryInfo,
+  TimelineStreamEvent,
+} from '@/lib/agent-ui'
+import { applyTimelineBatch, TimelineStreamProjection } from '@/lib/agent-stream-projection'
 import { createRafUpdateBatcher } from '@/lib/streaming/raf-update-batcher'
 
 type Status = 'ready' | 'submitted' | 'streaming' | 'error'
-/** Only a protocol terminal chunk certifies that the display reached its end. */
+/** Only a protocol terminal event certifies that the display reached its end. */
 export type AgentStreamCompletion = 'terminal' | 'disconnected' | null
-type MessageUpdate = AgentUIMessage[] | ((current: AgentUIMessage[]) => AgentUIMessage[])
-type DataPart = Extract<AgentUIMessage['parts'][number], { type: `data-${string}` }>
+type MessageUpdate = AgentTimelineItem[] | ((current: AgentTimelineItem[]) => AgentTimelineItem[])
+export type AgentTurnEvent = Extract<TimelineStreamEvent, { event: 'turn.event' }>['data']
+
 interface StreamOptions {
-  transport: ChatTransport<AgentUIMessage> & {
-    reconnectToStream(options: Parameters<ChatTransport<AgentUIMessage>['reconnectToStream']>[0], signal?: AbortSignal): Promise<ReadableStream<UIMessageChunk> | null>
-  }
+  transport: AgentTimelineTransport
   throttle: number
-  onData: (part: DataPart) => void
+  onTurnEvent: (event: AgentTurnEvent) => void
   onError: (error: Error) => void
   onFinish: () => void
 }
+
 interface Connection {
   controller: AbortController
-  projection: AgentStreamProjection
-  reader?: ReadableStreamDefaultReader<UIMessageChunk>
+  projection: TimelineStreamProjection
+  reader?: ReadableStreamDefaultReader<TimelineStreamEvent>
 }
 
 /** Owns only the browser's display connection. Command admission, cancellation
@@ -30,19 +35,21 @@ interface Connection {
 export function useAgentStream(options: StreamOptions) {
   const callbacks = useRef(options)
   callbacks.current = options
-  const [messages, publishMessages] = useState<AgentUIMessage[]>([])
+  const [messages, publishMessages] = useState<AgentTimelineItem[]>([])
   const currentMessages = useRef(messages)
   const [status, setStatus] = useState<Status>('ready')
   const [completion, setCompletion] = useState<AgentStreamCompletion>(null)
   const [error, setError] = useState<Error>()
+  const [retryInfo, setRetryInfo] = useState<TimelineRetryInfo | null>(null)
   const connection = useRef<Connection | null>(null)
-  const chatID = useRef(randomUUID())
+
   const setMessages = useCallback((update: MessageUpdate) => {
     const next = typeof update === 'function' ? update(currentMessages.current) : update
     currentMessages.current = next
     publishMessages(next)
   }, [])
-  const batcher = useMemo(() => createRafUpdateBatcher<AgentUIMessage[]>(setMessages, {
+
+  const batcher = useMemo(() => createRafUpdateBatcher<AgentTimelineItem[]>(setMessages, {
     minIntervalMs: options.throttle,
   }), [setMessages, options.throttle])
 
@@ -54,7 +61,8 @@ export function useAgentStream(options: StreamOptions) {
       void active.reader?.cancel().catch(() => {})
       active.projection.finish()
       batcher.flush()
-      setMessages(current => applyAgentStreamUpdates(current, active.projection.takeUpdates()))
+      setMessages(current => applyTimelineBatch(current, active.projection.takeBatch()))
+      setRetryInfo(null)
     }
   }, [batcher, setMessages])
 
@@ -64,15 +72,19 @@ export function useAgentStream(options: StreamOptions) {
     setStatus('ready')
   }, [disconnect])
 
-  const connect = useCallback(async (mode: 'submit' | 'resume', request: (active: Connection) => Promise<ReadableStream<UIMessageChunk> | null>): Promise<boolean> => {
+  const connect = useCallback(async (
+    mode: 'submit' | 'resume',
+    request: (active: Connection) => Promise<ReadableStream<TimelineStreamEvent> | null>,
+  ): Promise<boolean> => {
     disconnect()
-    const active: Connection = { controller: new AbortController(), projection: new AgentStreamProjection() }
+    const active: Connection = { controller: new AbortController(), projection: new TimelineStreamProjection() }
     connection.current = active
     // A reconnect belongs to an accepted task. Preserve its display status
     // until attachment resolves so recovery cannot mistake it for a new POST.
     if (mode === 'submit') {
       setCompletion(null)
       setError(undefined)
+      setRetryInfo(null)
       setStatus('submitted')
     }
     try {
@@ -86,20 +98,37 @@ export function useAgentStream(options: StreamOptions) {
       if (mode === 'resume') {
         setCompletion(null)
         setError(undefined)
+        setRetryInfo(null)
         setStatus('streaming')
       }
-      let completion: AgentStreamCompletion = 'disconnected'
+      let nextCompletion: AgentStreamCompletion = 'disconnected'
       while (connection.current === active) {
         const { done, value } = await active.reader.read()
         if (done || connection.current !== active) break
         setStatus('streaming')
-        active.projection.consume(value)
-        if (value.type === 'finish' || value.type === 'abort') completion = 'terminal'
-        batcher.enqueue(current => applyAgentStreamUpdates(current, active.projection.takeUpdates()))
-        if (isAgentDataChunk(value)) callbacks.current.onData(value as DataPart)
+        const { terminal, turnEvent } = active.projection.consume(value)
+        setRetryInfo(active.projection.retry)
+        const batch = active.projection.takeBatch()
+        if (batch.retractIDs.length || batch.updates.size || batch.patches.size) {
+          batcher.enqueue(current => applyTimelineBatch(current, batch))
+        }
+        if (turnEvent) {
+          callbacks.current.onTurnEvent(turnEvent)
+          if (turnEvent.event === 'error' && turnEvent.data?.terminal === true) {
+            const msg = typeof turnEvent.data?.message === 'string' && turnEvent.data.message.trim()
+              ? turnEvent.data.message
+              : typeof turnEvent.data?.error === 'string' && turnEvent.data.error.trim()
+                ? turnEvent.data.error
+                : 'Agent request failed'
+            throw new Error(msg)
+          }
+        }
+        if (terminal) {
+          nextCompletion = 'terminal'
+        }
       }
       if (connection.current === active) {
-        setCompletion(completion)
+        setCompletion(nextCompletion)
         setStatus('ready')
       }
       return true
@@ -115,7 +144,8 @@ export function useAgentStream(options: StreamOptions) {
       if (connection.current === active) {
         active.projection.finish()
         batcher.flush()
-        setMessages(current => applyAgentStreamUpdates(current, active.projection.takeUpdates()))
+        setMessages(current => applyTimelineBatch(current, active.projection.takeBatch()))
+        setRetryInfo(null)
         connection.current = null
         // Failed attachments have no response to finish. Their owner refreshes
         // the active projection instead of firing completion side effects.
@@ -125,16 +155,23 @@ export function useAgentStream(options: StreamOptions) {
     }
   }, [batcher, disconnect, setMessages])
 
-  const sendMessage = useCallback((message: Omit<AgentUIMessage, 'id'> & { id?: string }, request: ChatRequestOptions = {}) => {
-    const user = { ...message, id: message.id || randomUUID() }
+  const sendMessage = useCallback((
+    message: Omit<AgentTimelineItem, 'id'> & { id?: string },
+    request: Omit<AgentSendOptions, 'messages' | 'abortSignal'> = {},
+  ) => {
+    const user: AgentTimelineItem = { ...message, id: message.id || randomUUID() }
     setMessages(current => [...current, user])
     return connect('submit', active => options.transport.sendMessages({
-      ...request, trigger: 'submit-message', chatId: chatID.current, messageId: user.id,
-      // Denova submits just the new input; history is owned by the server.
-      messages: [user], abortSignal: active.controller.signal,
+      ...request,
+      messages: [user],
+      abortSignal: active.controller.signal,
     }))
   }, [connect, options.transport, setMessages])
-  const resumeStream = useCallback(() => connect('resume', active => options.transport.reconnectToStream({ chatId: chatID.current }, active.controller.signal)), [connect, options.transport])
+
+  const resumeStream = useCallback(
+    () => connect('resume', active => options.transport.reconnectToStream({}, active.controller.signal)),
+    [connect, options.transport],
+  )
 
   useEffect(() => () => {
     const active = connection.current
@@ -144,5 +181,5 @@ export function useAgentStream(options: StreamOptions) {
     batcher.discard()
   }, [batcher, options.transport])
 
-  return { messages, setMessages, sendMessage, resumeStream, stop, status, error, completion }
+  return { messages, setMessages, sendMessage, resumeStream, stop, status, error, completion, retryInfo }
 }

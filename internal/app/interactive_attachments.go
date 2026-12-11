@@ -11,29 +11,6 @@ import (
 	agentschema "github.com/alfredxw/denova/agent/schema"
 )
 
-// MaterializeWritingAttachments persists transport payloads in the selected
-// Session's Project Store before the durable Agent command is admitted.
-func (a *App) MaterializeWritingAttachments(sessionID, commandID string, request *chatagent.ChatRequest) error {
-	if request == nil || len(request.AttachmentUploads) == 0 {
-		return nil
-	}
-	a.mu.RLock()
-	workspace := strings.TrimSpace(a.workspace)
-	activeSessionID := ""
-	if a.session != nil {
-		activeSessionID = a.session.ID
-	}
-	a.mu.RUnlock()
-	if workspace == "" || activeSessionID == "" || activeSessionID != strings.TrimSpace(sessionID) {
-		return ErrAgentContextChanged
-	}
-	layout, err := a.projectLayoutForWorkspace(workspace)
-	if err != nil {
-		return err
-	}
-	return materializeChatAttachments(layout.StoreRoot, agentattachment.SessionScope(activeSessionID), commandID, request)
-}
-
 // MaterializeInteractiveAttachments binds game copies to the Story so deleting
 // the Story can remove every attachment in one scoped operation.
 func (a *App) MaterializeInteractiveAttachments(storyID, commandID string, request *chatagent.ChatRequest) error {

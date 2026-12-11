@@ -1,5 +1,5 @@
 import { expect, test } from '../support/fixtures'
-import { createAndOpenBook, createProjectFile, saveProjectFile, createStartedStory } from '../support/api'
+import { createAgentChatSession, createAndOpenBook, createProjectFile, saveProjectFile, createStartedStory } from '../support/api'
 import { getModelStatus, releaseDelayedRequest } from '../support/model'
 import type { StatisticsReport } from '../../src/features/statistics/api'
 
@@ -13,10 +13,8 @@ test('local statistics can pause capture and resume without counting the paused 
     return response.json() as Promise<StatisticsReport>
   }
   const generate = async (message: string) => {
-    const session = await request.post('/api/sessions', { data: { title: 'Statistics capture' } })
-    expect(session.ok()).toBe(true)
-    const { id } = await session.json()
-    const response = await request.post('/api/chat', { data: { session_id: id, command_id: `statistics-${id}`, message } })
+    const { id } = await createAgentChatSession(request, book.projectId, 'Statistics capture')
+    const response = await request.post(`/api/projects/${encodeURIComponent(book.projectId)}/agent-chat/chat`, { data: { session_id: id, command_id: `statistics-${id}`, message } })
     expect(response.ok(), await response.text()).toBe(true)
   }
   // Keep file invalidations subscribed while the settings route is visible.

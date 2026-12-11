@@ -1,8 +1,43 @@
-import type { AgentDataParts, AgentMessageMetadata, AgentUIMessage } from './agent-ui'
+import type { AgentMessageMetadata, AgentTimelineItem, AgentTimelineItemKind, AgentTimelineItemStatus } from './agent-ui'
 
 type AgentTextRole = 'user' | 'system' | 'assistant'
 type AgentTextState = 'streaming' | 'done'
 type AgentToolState = 'input-streaming' | 'input-available' | 'output-available' | 'output-error'
+
+export type AgentDataPartKind =
+  | 'agent-activity'
+  | 'agent-ask'
+  | 'agent-clear'
+  | 'agent-context-compaction'
+  | 'agent-error'
+  | 'agent-execution-summary'
+  | 'agent-interactive-image'
+  | 'agent-proposed-plan'
+  | 'agent-todo'
+  | 'agent-rule-roll'
+  | 'agent-subagent-status'
+  | 'agent-system'
+  | 'agent-token-usage'
+  | 'agent-tool-result'
+  | 'agent-workspace-change'
+
+const DATA_KIND_MAP: Record<AgentDataPartKind, AgentTimelineItemKind> = {
+  'agent-activity': 'activity',
+  'agent-ask': 'ask',
+  'agent-clear': 'clear',
+  'agent-context-compaction': 'context_compaction',
+  'agent-error': 'error',
+  'agent-execution-summary': 'execution_summary',
+  'agent-interactive-image': 'interactive_image',
+  'agent-proposed-plan': 'proposed_plan',
+  'agent-todo': 'todo',
+  'agent-rule-roll': 'rule_roll',
+  'agent-subagent-status': 'subagent_status',
+  'agent-system': 'system',
+  'agent-token-usage': 'token_usage',
+  'agent-tool-result': 'tool_result',
+  'agent-workspace-change': 'activity',
+}
 
 interface AgentTextMessageInput {
   id?: string
@@ -26,74 +61,91 @@ interface AgentToolMessageInput {
   input?: unknown
   output?: unknown
   errorText?: string
+  status?: AgentTimelineItemStatus
   metadata?: AgentMessageMetadata
 }
 
 interface AgentDataMessageInput {
   id?: string
   partId?: string
-  type: keyof AgentDataParts
+  type: AgentDataPartKind
   data: Record<string, unknown>
   metadata?: AgentMessageMetadata
 }
 
-export function createAgentTextMessage({ id, role, text, state = 'done', metadata }: AgentTextMessageInput): AgentUIMessage {
+export function createAgentTextMessage({ id, role, text, state = 'done', metadata }: AgentTextMessageInput): AgentTimelineItem {
   return {
     id: id || localAgentMessageID(role),
-    role,
-    metadata,
-    parts: [{ type: 'text', text, state }],
-  } as AgentUIMessage
+    kind: role,
+    text,
+    streaming: state === 'streaming',
+    ...(metadata ? { metadata } : {}),
+  }
 }
 
-export function createAgentReasoningMessage({ id, text, state = 'done', metadata }: AgentReasoningMessageInput): AgentUIMessage {
+export function createAgentReasoningMessage({ id, text, state = 'done', metadata }: AgentReasoningMessageInput): AgentTimelineItem {
   return {
     id: id || localAgentMessageID('reasoning'),
-    role: 'assistant',
-    metadata,
-    parts: [{ type: 'reasoning', text, state }],
-  } as AgentUIMessage
-}
-
-export function createAgentToolMessage({ id, name, state, input, output, errorText, metadata }: AgentToolMessageInput): AgentUIMessage {
-  const messageID = id || localAgentMessageID('tool')
-  const part: Record<string, unknown> = {
-    type: 'dynamic-tool',
-    toolName: name || 'unknown_tool',
-    toolCallId: messageID,
-    state,
-    input: state === 'input-streaming' || typeof input !== 'string' ? input : parseAgentToolInput(input),
-    ...(typeof input === 'string' ? { toolMetadata: { input_text: input } } : {}),
+    kind: 'reasoning',
+    text,
+    streaming: state === 'streaming',
+    ...(metadata ? { metadata } : {}),
   }
-  if (output !== undefined && state !== 'output-error') part.output = output
-  if (errorText !== undefined || state === 'output-error') part.errorText = errorText || String(output || '')
-  return { id: messageID, role: 'assistant', metadata, parts: [part] } as AgentUIMessage
 }
 
-export function createAgentDataMessage({ id, partId, type, data, metadata }: AgentDataMessageInput): AgentUIMessage {
-  const messageID = id || localAgentMessageID(type)
-  const dataID = partId || (typeof data.id === 'string' && data.id.trim() ? data.id.trim() : messageID)
+export function createAgentToolMessage({ id, name, state, input, output, errorText, status, metadata }: AgentToolMessageInput): AgentTimelineItem {
+  const messageID = id || localAgentMessageID('tool')
+  const resolvedStatus: AgentTimelineItemStatus = status
+    || (state === 'output-error' ? 'error' : state === 'output-available' ? 'success' : 'running')
   return {
     id: messageID,
-    role: 'assistant',
-    metadata,
-    parts: [{ type: `data-${type}`, id: dataID, data }],
-  } as AgentUIMessage
+    kind: 'tool',
+    tool_call_id: messageID,
+    tool_name: name || 'unknown_tool',
+    status: resolvedStatus,
+    streaming: state === 'input-streaming',
+    input_text: typeof input === 'string' ? input : undefined,
+    input: state === 'input-streaming' || typeof input !== 'string' ? input : parseAgentToolInput(input),
+    ...(output !== undefined && state !== 'output-error' ? { output } : {}),
+    ...(errorText !== undefined || state === 'output-error' ? { error_text: errorText || String(output || '') } : {}),
+    ...(metadata ? { metadata } : {}),
+  }
 }
 
-export function agentMessageText(message: AgentUIMessage) {
-  const part = message.parts.find((candidate) => candidate.type === 'text') as Record<string, unknown> | undefined
-  return typeof part?.text === 'string' ? part.text : ''
+export function createAgentDataMessage({ id, partId, type, data, metadata }: AgentDataMessageInput): AgentTimelineItem {
+  const kind = DATA_KIND_MAP[type]
+  const rawDataID = typeof data.id === 'string' && data.id.trim() ? data.id.trim() : ''
+  const itemID = id || partId || rawDataID || localAgentMessageID(type)
+  const rawStatus = typeof data.status === 'string' ? data.status.toLowerCase().trim() : ''
+  const status: AgentTimelineItemStatus | undefined =
+    rawStatus === 'running' || rawStatus === 'pending' || rawStatus === 'started' ? 'running'
+    : rawStatus === 'success' || rawStatus === 'completed' || rawStatus === 'answered' ? 'success'
+    : rawStatus === 'error' || rawStatus === 'failed' ? 'error'
+    : rawStatus === 'cancelled' || rawStatus === 'canceled' ? 'cancelled'
+    : kind === 'todo' ? 'success' : undefined
+  const text = typeof data.content === 'string' ? data.content : typeof data.message === 'string' ? data.message : undefined
+  return {
+    id: itemID,
+    kind,
+    ...(status ? { status } : {}),
+    ...(rawStatus === 'pending' || status === 'running' ? { streaming: true } : {}),
+    ...(text ? { text } : {}),
+    data,
+    ...(metadata ? { metadata } : {}),
+  }
 }
 
-export function agentMessageDisplayText(message: AgentUIMessage) {
-  if (message.metadata?.streaming_target_content !== undefined) return message.metadata.streaming_target_content
-  const part = message.parts.find((candidate) => candidate.type === 'text' || candidate.type === 'reasoning') as Record<string, unknown> | undefined
-  return typeof part?.text === 'string' ? part.text : ''
+export function agentMessageText(item: AgentTimelineItem) {
+  return item.kind === 'user' || item.kind === 'assistant' || item.kind === 'system' ? (item.text || '') : ''
 }
 
-export function agentMessageHasDataPart(message: AgentUIMessage, type: keyof AgentDataParts) {
-  return message.parts.some((part) => part.type === `data-${type}`)
+export function agentMessageDisplayText(item: AgentTimelineItem) {
+  if (item.metadata?.streaming_target_content !== undefined) return item.metadata.streaming_target_content
+  return item.text || ''
+}
+
+export function agentMessageHasDataPart(item: AgentTimelineItem, type: AgentDataPartKind) {
+  return item.kind === DATA_KIND_MAP[type]
 }
 
 export function parseAgentToolInput(value: string) {
