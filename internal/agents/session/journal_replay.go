@@ -77,7 +77,8 @@ func loadSession(filePath string) (*Session, error) {
 		journalSize: stat.Size(), journalOffset: journal.Head().VerifiedBytes,
 		journalIncarnation: generation, journalLineCount: int(journal.Head().Cursor),
 		journal: journal, projection: projection,
-		messageBaseIndex: messageBase, messageCount: messageBase,
+		windowStartCursor: startCursor,
+		messageBaseIndex:  messageBase, messageCount: messageBase,
 		messages: make([]*agentschema.Message, 0), records: make([]historyRecord, 0),
 		partialMaterialization: true,
 	}

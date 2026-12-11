@@ -529,6 +529,7 @@ func (s *Session) replaceCanonicalStateLocked(recovered *Session) {
 	s.journal = recovered.journal
 	s.projection = recovered.projection
 	s.materializedCursor = recovered.materializedCursor
+	s.windowStartCursor = recovered.windowStartCursor
 	s.messageBaseIndex = recovered.messageBaseIndex
 	s.messageCount = recovered.messageCount
 	s.historyBaseIndex = recovered.historyBaseIndex

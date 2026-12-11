@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	agentschema "github.com/alfredxw/denova/agent/schema"
@@ -122,5 +123,65 @@ func TestRefreshCanonicalAppliesDisplayPatchToIsolatedSnapshot(t *testing.T) {
 	readerHistory := reader.History()
 	if readerHistory[0].RunPath[0] != "root" || readerHistory[0].UsageCalls[0].RequestedTools[0] != "read" {
 		t.Fatalf("incremental snapshot aliases prior state: %#v", readerHistory[0])
+	}
+}
+
+func TestRefreshCanonicalToleratesPreWindowDisplayPatchInToolHeavySession(t *testing.T) {
+	dir := t.TempDir()
+	writerStore, err := NewStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readerStore, err := NewStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	writer, err := writerStore.GetOrCreate("tool-heavy-refresh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Append(agentschema.UserMessage("Heavy turn")); err != nil {
+		t.Fatal(err)
+	}
+	pending := &AskInteraction{
+		Schema: "ask.pending.v1", ID: "ask-old", ToolCallID: "ask-old",
+		AgentKind: "ide", Status: AskPending,
+		Questions: []AskQuestion{{ID: "q1", Question: "Continue?"}},
+	}
+	if err := writer.RecordDisplayAsk(DisplayEvent{
+		ID: "ask-old", Role: "ask", Status: AskPending, Ask: pending,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Exceed sessionRecentTransactionLimit (200) with display events while keeping
+	// logical messages == 1 (so messageBaseIndex remains 0).
+	for i := 0; i < sessionRecentTransactionLimit+15; i++ {
+		if err := writer.AppendDisplayEvent(DisplayEvent{
+			ID: fmt.Sprintf("tool-%d", i), Role: "tool_call", Name: "read", Status: "success",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	reader, err := readerStore.GetOrCreate("tool-heavy-refresh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reader.messageBaseIndex != 0 || reader.windowStartCursor <= 1 {
+		t.Fatalf("expected messageBaseIndex=0 and windowStartCursor>1, got base=%d start=%d", reader.messageBaseIndex, reader.windowStartCursor)
+	}
+
+	resolved := cloneAskInteraction(pending)
+	resolved.Status = AskAnswered
+	resolved.Answers = []AskAnswerResult{{QuestionID: "q1", Question: "Continue?", CustomInput: "yes"}}
+	if err := writer.RecordDisplayAsk(DisplayEvent{
+		ID: "ask-old", Role: "ask", Status: AskAnswered, Ask: resolved,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := reader.RefreshCanonical(context.Background()); err != nil {
+		t.Fatalf("RefreshCanonical failed on pre-window display_patch: %v", err)
 	}
 }

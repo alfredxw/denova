@@ -10,7 +10,11 @@ import (
 	"testing"
 	"time"
 
+	"denova/internal/agents/conversationjournal"
+	"denova/internal/agents/sessionjournal"
+
 	agentschema "github.com/alfredxw/denova/agent/schema"
+	agentsession "github.com/alfredxw/denova/agent/session"
 )
 
 func TestV080JournalMigrationFoldsLegacyPatchesDropsDiscardedAndDeduplicatesAssistant(t *testing.T) {
@@ -181,5 +185,161 @@ func TestV080JournalMigrationFoldsLegacyPatchesDropsDiscardedAndDeduplicatesAssi
 	}
 	if !modAfter.ModTime().Equal(modBefore.ModTime()) || modAfter.Size() != modBefore.Size() {
 		t.Fatal("reopening an already-migrated v3 journal rewrote the file")
+	}
+}
+
+func TestV080JournalMigrationPreservesIncarnationHistoryHeadAndHeaderOnlyUpgrade(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 5, 2, 12, 0, 0, 0, time.UTC)
+
+	// Case 1: v2 checksummed journal with clear + display_patch + embedded agent_session checkpoint.
+	const (
+		sessionID     = "v2-active-run"
+		incarnationID = "inc-stable-v2"
+	)
+	path := filepath.Join(dir, sessionID+".jsonl")
+	headerJSON, err := json.Marshal(sessionHeader{
+		Type: "session", Version: 2, ID: sessionID, IncarnationID: incarnationID,
+		Title: "Active Run", CreatedAt: now, UpdatedAt: now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := "success"
+	tx := func(recs ...any) []json.RawMessage {
+		out := make([]json.RawMessage, len(recs))
+		for i, r := range recs {
+			raw, err := json.Marshal(r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out[i] = raw
+		}
+		return out
+	}
+
+	// Cursor 1: header
+	// Cursor 2: display rec-1
+	// Cursor 3: display_patch rec-1 (will be folded & dropped -> shifts subsequent cursors by -1)
+	// Cursor 4: clear (oldClearCursor = 4 -> newClearCursor = 3)
+	// Cursor 5: user message + agent_session checkpoint referencing oldClearCursor=4
+	agentKey := agentsession.Key{
+		Namespace:  "denova.project.agent_chat",
+		ID:         "proj-1:" + sessionID,
+		Attributes: map[string]string{"project": "proj-1", "session": sessionID, "agent_kind": "ide"},
+	}
+	checkpointData, err := json.Marshal(map[string]any{
+		"version":       2,
+		"hash":          "abc",
+		"message_count": 1,
+		"metadata": map[string]any{
+			"version": 2,
+			"history_head": map[string]any{
+				"identity": sessionID + "/" + incarnationID + "/4",
+				"revision": "2",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := conversationjournal.WriteNew(
+		path,
+		conversationjournal.Identity{ID: sessionID, Generation: incarnationID},
+		headerJSON,
+		[][]json.RawMessage{
+			tx(displayRecord{
+				Type: historyTypeDisplay, RecordID: "rec-tool",
+				DisplayEvent: DisplayEvent{ID: "call-1", Role: "tool_call", Name: "read", Status: "running", RunID: "run-1", CreatedAt: now},
+			}),
+			tx(displayPatchRecord{
+				Type: historyTypeDisplayPatch, TargetRecordID: "rec-tool", Status: &done, CreatedAt: now,
+			}),
+			tx(clearRecord{Type: historyTypeClear, CreatedAt: now, ContextRevision: 1}),
+			tx(
+				messageRecord{
+					Type: historyTypeMessage, CreatedAt: now,
+					Message: *agentschema.UserMessage("Resume me"), MessageMetadata: MessageMetadata{MessageID: "u-1", ContextRevision: 2},
+				},
+				sessionjournal.Envelope{
+					Type: sessionjournal.RecordType, Key: agentKey, Revision: 1,
+					Kind: "session.message_checkpoint", Version: 1, Data: checkpointData,
+				},
+			),
+		},
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := NewStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	sess, err := store.Get(sessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	head, err := sess.CanonicalHistoryHead(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// IncarnationID MUST remain unchanged and ClearCursor remapped from 4 -> 3.
+	wantIdentity := sessionID + "/" + incarnationID + "/3"
+	if head.Identity != wantIdentity {
+		t.Fatalf("CanonicalHistoryHead().Identity = %q, want %q", head.Identity, wantIdentity)
+	}
+	// Embedded checkpoint metadata must be remapped to the same new identity.
+	rawMigrated, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rawMigrated), `"denova.conversation.append"`) {
+		t.Fatalf("migrated journal lost transaction envelope: %s", rawMigrated)
+	}
+	if !strings.Contains(string(rawMigrated), wantIdentity) {
+		t.Fatalf("embedded checkpoint HistoryHead.Identity was not remapped to %q: %s", wantIdentity, rawMigrated)
+	}
+
+	// Case 2: v2 journal with NO legacy patches keeps original bytes untouched and
+	// marks its sidecar index as v3-checked so subsequent opens skip full scans.
+	const cleanID = "v2-clean"
+	cleanPath := filepath.Join(dir, cleanID+".jsonl")
+	cleanHeader, err := json.Marshal(sessionHeader{
+		Type: "session", Version: 2, ID: cleanID, IncarnationID: "inc-clean",
+		Title: "Clean v2", CreatedAt: now, UpdatedAt: now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := conversationjournal.WriteNew(
+		cleanPath,
+		conversationjournal.Identity{ID: cleanID, Generation: "inc-clean"},
+		cleanHeader,
+		[][]json.RawMessage{
+			tx(messageRecord{
+				Type: historyTypeMessage, CreatedAt: now,
+				Message: *agentschema.UserMessage("Hello"), MessageMetadata: MessageMetadata{MessageID: "u-clean", ContextRevision: 1},
+			}),
+		},
+	); err != nil {
+		t.Fatal(err)
+	}
+	cleanBefore, err := os.ReadFile(cleanPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Get(cleanID); err != nil {
+		t.Fatal(err)
+	}
+	cleanAfter, err := os.ReadFile(cleanPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(cleanBefore, cleanAfter) {
+		t.Fatal("clean v2 journal bytes were rewritten unnecessarily")
+	}
+	if !sidecarConfirmsV3Checked(cleanPath) {
+		t.Fatal("clean v2 journal sidecar was not marked v3-checked for O(1) subsequent opens")
 	}
 }

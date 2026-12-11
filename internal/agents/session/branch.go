@@ -5,8 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -17,7 +20,9 @@ import (
 	externaljournal "denova/internal/agents/runtime/external/journal"
 	"denova/internal/agents/sessionjournal"
 
+	agenthistory "github.com/alfredxw/denova/agent/context/history"
 	agentschema "github.com/alfredxw/denova/agent/schema"
+	agentsession "github.com/alfredxw/denova/agent/session"
 	agentcanonical "github.com/alfredxw/denova/agent/session/canonical"
 )
 
@@ -63,7 +68,7 @@ func isIncompleteExternalOutput(projection *externaljournal.Projection, runID, m
 	return op.Status != externaljournal.Completed && messageID == op.ID+"-output"
 }
 
-// historyRowID matches agentui.historyMessageID so legacy messages without an
+// historyRowID matches timeline.historyEntryID so legacy messages without an
 // explicit persisted MessageID resolve identically across HTTP history and branch.
 func historyRowID(id string, createdAt time.Time, position int) string {
 	if id != "" {
@@ -73,6 +78,65 @@ func historyRowID(id string, createdAt time.Time, position int) string {
 		return fmt.Sprintf("history-%s-%d", createdAt.Format("20060102150405.000000000"), position)
 	}
 	return fmt.Sprintf("history-%d", position)
+}
+
+func matchesLegacyHistoryRowID(targetID string, position int) bool {
+	if targetID == fmt.Sprintf("history-%d", position) {
+		return true
+	}
+	if !strings.HasPrefix(targetID, "history-") {
+		return false
+	}
+	suffix := "-" + strconv.Itoa(position)
+	if !strings.HasSuffix(targetID, suffix) {
+		return false
+	}
+	middle := targetID[len("history-") : len(targetID)-len(suffix)]
+	if len(middle) == 0 {
+		return false
+	}
+	for _, r := range middle {
+		if (r < '0' || r > '9') && r != '.' {
+			return false
+		}
+	}
+	return true
+}
+
+func isBranchPreservedCapability(capability string) bool {
+	switch capability {
+	case agenthistory.ClearCapability,
+		agenthistory.CompactionCapability,
+		agenthistory.CompactionHealthCapability,
+		agenthistory.ElisionCapability,
+		"agent.goal",
+		"agent.todo":
+		return true
+	default:
+		return false
+	}
+}
+
+type branchCapabilityStream struct {
+	key          agentsession.Key
+	capabilities map[string]json.RawMessage
+}
+
+func remapBranchAgentSessionKey(key agentsession.Key, sourceID, newID string) agentsession.Key {
+	remapped := agentsession.Key{
+		Namespace:  key.Namespace,
+		ID:         key.ID,
+		Attributes: maps.Clone(key.Attributes),
+	}
+	if remapped.Attributes != nil && remapped.Attributes["session"] == sourceID {
+		remapped.Attributes["session"] = newID
+	}
+	if projectID := remapped.Attributes["project"]; projectID != "" && remapped.ID == projectID+":"+sourceID {
+		remapped.ID = projectID + ":" + newID
+	} else if remapped.ID == sourceID {
+		remapped.ID = newID
+	}
+	return remapped
 }
 
 type branchRecordKind int
@@ -107,11 +171,13 @@ type activeBranchExternalOp struct {
 }
 
 type branchSnapshot struct {
-	sourceID       string
-	sourceFilePath string
-	sourceTitle    string
-	runtimeConfig  *conversationconfig.Config
-	items          []branchItem
+	sourceID                 string
+	sourceFilePath           string
+	sourceTitle              string
+	runtimeConfig            *conversationconfig.Config
+	items                    []branchItem
+	capabilityStreams        []branchCapabilityStream
+	canonicalCountAfterClear int
 }
 
 // Branch creates a new independent session from a completed root assistant
@@ -191,7 +257,11 @@ func (s *Store) Branch(ctx context.Context, req BranchRequest) (*Session, error)
 
 	now := time.Now().UTC()
 	incarnationID := newSessionJournalIncarnationID()
-	headerPayload, transactions, err := buildBranchedJournal(newID, incarnationID, title, now, snapshot.runtimeConfig, snapshot.items)
+	headerPayload, transactions, err := buildBranchedJournal(
+		newID, snapshot.sourceID, incarnationID, title, now,
+		snapshot.runtimeConfig, snapshot.items,
+		snapshot.capabilityStreams, snapshot.canonicalCountAfterClear,
+	)
 	if err != nil {
 		return nil, fmt.Errorf("build branch journal: %w", err)
 	}
@@ -253,16 +323,68 @@ func captureBranchSnapshot(ctx context.Context, source *Session, targetMessageID
 	}
 
 	var (
-		items          []branchItem
-		keptDisplayIDs = make(map[string]struct{})
-		historyPos     int
-		activeOp       *activeBranchExternalOp
-		found          bool
-		targetCursor   conversationjournal.Cursor
-		targetMeta     MessageMetadata
-		targetMsgID    string
-		targetCreated  time.Time
+		items                    []branchItem
+		keptDisplayIDs           = make(map[string]struct{})
+		capabilityOrder          []string
+		capabilityByKey          = make(map[string]*branchCapabilityStream)
+		historyPos               int
+		canonicalCountAfterClear int
+		activeOp                 *activeBranchExternalOp
+		found                    bool
+		targetCursor             conversationjournal.Cursor
+		targetMeta               MessageMetadata
+		targetMsgID              string
+		targetCreated            time.Time
 	)
+
+	recordAgentSessionCapability := func(payload []byte) error {
+		var env sessionjournal.Envelope
+		if err := json.Unmarshal(payload, &env); err != nil {
+			return err
+		}
+		if env.Type != sessionjournal.RecordType {
+			return nil
+		}
+		canonicalKey, err := agentsession.CanonicalKey(env.Key)
+		if err != nil {
+			return nil
+		}
+		if env.Deleted {
+			delete(capabilityByKey, canonicalKey)
+			return nil
+		}
+		stream := capabilityByKey[canonicalKey]
+		if stream == nil {
+			stream = &branchCapabilityStream{
+				key:          env.Key,
+				capabilities: make(map[string]json.RawMessage),
+			}
+			capabilityByKey[canonicalKey] = stream
+			capabilityOrder = append(capabilityOrder, canonicalKey)
+		}
+		switch env.Kind {
+		case "session.capability_set":
+			var capPayload struct {
+				Capability string          `json:"capability"`
+				State      json.RawMessage `json:"state"`
+			}
+			if err := json.Unmarshal(env.Data, &capPayload); err != nil {
+				return err
+			}
+			if isBranchPreservedCapability(capPayload.Capability) && json.Valid(capPayload.State) {
+				stream.capabilities[capPayload.Capability] = append(json.RawMessage(nil), capPayload.State...)
+			}
+		case "session.capability_delete":
+			var capPayload struct {
+				Capability string `json:"capability"`
+			}
+			if err := json.Unmarshal(env.Data, &capPayload); err != nil {
+				return err
+			}
+			delete(stream.capabilities, capPayload.Capability)
+		}
+		return nil
+	}
 
 	err := source.journal.VisitRange(ctx, conversationjournal.Range{After: 0, Through: through}, func(record conversationjournal.Record) error {
 		var typed struct {
@@ -280,8 +402,12 @@ func captureBranchSnapshot(ctx context.Context, source *Session, targetMessageID
 		// any subsequent turn, cycle, or message.
 		if found {
 			switch typed.Type {
-			case sessionjournal.RecordType,
-				historyTypeSessionPatch, historyTypeRuntimePatch,
+			case sessionjournal.RecordType:
+				if record.Location.Cursor == targetCursor {
+					return recordAgentSessionCapability(record.Payload)
+				}
+				return nil
+			case historyTypeSessionPatch, historyTypeRuntimePatch,
 				historyTypeInterrupt, historyTypeInterruptionPatch,
 				platformRecordType:
 				return nil
@@ -345,8 +471,9 @@ func captureBranchSnapshot(ctx context.Context, source *Session, targetMessageID
 		}
 
 		switch typed.Type {
-		case sessionjournal.RecordType,
-			historyTypeSessionPatch, historyTypeRuntimePatch,
+		case sessionjournal.RecordType:
+			return recordAgentSessionCapability(record.Payload)
+		case historyTypeSessionPatch, historyTypeRuntimePatch,
 			historyTypeInterrupt, historyTypeInterruptionPatch,
 			platformRecordType:
 			return nil
@@ -357,13 +484,14 @@ func captureBranchSnapshot(ctx context.Context, source *Session, targetMessageID
 			}
 			pos := historyPos
 			historyPos++
+			canonicalCountAfterClear++
 			rec := messageRecord{Type: historyTypeMessage, Message: message}
 			items = append(items, branchItem{
 				sourceCursor: record.Location.Cursor,
 				kind:         branchRecordMessage,
 				message:      &rec,
 			})
-			if isBranchableCanonicalAssistant(message, MessageMetadata{}) && historyRowID("", time.Time{}, pos) == targetMessageID {
+			if isBranchableCanonicalAssistant(message, MessageMetadata{}) && matchesLegacyHistoryRowID(targetMessageID, pos) {
 				found = true
 				targetCursor = record.Location.Cursor
 				targetMsgID = targetMessageID
@@ -376,6 +504,7 @@ func captureBranchSnapshot(ctx context.Context, source *Session, targetMessageID
 			}
 			pos := historyPos
 			historyPos++
+			canonicalCountAfterClear++
 			items = append(items, branchItem{
 				sourceCursor: record.Location.Cursor,
 				kind:         branchRecordMessage,
@@ -384,7 +513,9 @@ func captureBranchSnapshot(ctx context.Context, source *Session, targetMessageID
 			meta := sanitizeMessageMetadata(rec.MessageMetadata)
 			if isBranchableCanonicalAssistant(rec.Message, meta) {
 				candidateID := historyRowID(meta.MessageID, rec.CreatedAt, pos)
-				if candidateID == targetMessageID {
+				matched := candidateID == targetMessageID ||
+					(meta.MessageID == "" && rec.CreatedAt.IsZero() && matchesLegacyHistoryRowID(targetMessageID, pos))
+				if matched {
 					if isIncompleteExternalOutput(&source.projection.External, meta.RunID, meta.MessageID) {
 						return ErrBranchTargetNotFound
 					}
@@ -401,6 +532,7 @@ func captureBranchSnapshot(ctx context.Context, source *Session, targetMessageID
 			if err := json.Unmarshal(record.Payload, &rec); err != nil {
 				return err
 			}
+			canonicalCountAfterClear++
 			items = append(items, branchItem{
 				sourceCursor: record.Location.Cursor,
 				kind:         branchRecordContextMessage,
@@ -412,6 +544,7 @@ func captureBranchSnapshot(ctx context.Context, source *Session, targetMessageID
 			if err := json.Unmarshal(record.Payload, &batch); err != nil {
 				return err
 			}
+			canonicalCountAfterClear += len(batch.Messages)
 			items = append(items, branchItem{
 				sourceCursor: record.Location.Cursor,
 				kind:         branchRecordContextBatch,
@@ -424,6 +557,7 @@ func captureBranchSnapshot(ctx context.Context, source *Session, targetMessageID
 				return err
 			}
 			historyPos++
+			canonicalCountAfterClear = 0
 			activeOp = nil
 			items = append(items, branchItem{
 				sourceCursor: record.Location.Cursor,
@@ -567,12 +701,23 @@ func captureBranchSnapshot(ctx context.Context, source *Session, targetMessageID
 		return branchSnapshot{}, fmt.Errorf("bake historical ask answers: %w", err)
 	}
 
+	var capabilityStreams []branchCapabilityStream
+	for _, canonicalKey := range capabilityOrder {
+		stream := capabilityByKey[canonicalKey]
+		if stream == nil || len(stream.capabilities) == 0 {
+			continue
+		}
+		capabilityStreams = append(capabilityStreams, *stream)
+	}
+
 	return branchSnapshot{
-		sourceID:       source.ID,
-		sourceFilePath: source.filePath,
-		sourceTitle:    source.title,
-		runtimeConfig:  runtimeConfig,
-		items:          items,
+		sourceID:                 source.ID,
+		sourceFilePath:           source.filePath,
+		sourceTitle:              source.title,
+		runtimeConfig:            runtimeConfig,
+		items:                    items,
+		capabilityStreams:        capabilityStreams,
+		canonicalCountAfterClear: canonicalCountAfterClear,
 	}, nil
 }
 
@@ -696,10 +841,12 @@ func bakePendingNativeAsks(items []branchItem, agentProjection *sessionjournal.P
 }
 
 func buildBranchedJournal(
-	id, incarnationID, title string,
+	id, sourceID, incarnationID, title string,
 	now time.Time,
 	runtimeConfig *conversationconfig.Config,
 	items []branchItem,
+	capabilityStreams []branchCapabilityStream,
+	canonicalCountAfterClear int,
 ) (json.RawMessage, [][]json.RawMessage, error) {
 	header := sessionHeader{
 		Type:          "session",
@@ -795,7 +942,70 @@ func buildBranchedJournal(
 	}
 	flushTx()
 
+	if capTx, err := encodeBranchCapabilityEnvelopes(sourceID, id, capabilityStreams, canonicalCountAfterClear); err != nil {
+		return nil, nil, err
+	} else if len(capTx) > 0 {
+		transactions = append(transactions, capTx)
+	}
+
 	return headerPayload, transactions, nil
+}
+
+func encodeBranchCapabilityEnvelopes(
+	sourceID, newID string,
+	streams []branchCapabilityStream,
+	canonicalCountAfterClear int,
+) ([]json.RawMessage, error) {
+	if len(streams) == 0 {
+		return nil, nil
+	}
+	var records []json.RawMessage
+	for _, stream := range streams {
+		filtered := maps.Clone(stream.capabilities)
+		if compact, present, err := agenthistory.CompactionStateFrom(filtered); err == nil && present {
+			clearState, clearPresent, _ := agenthistory.ClearStateFrom(filtered)
+			effective, active := agenthistory.ClearCompaction(compact, present, clearState, clearPresent)
+			if active && effective.ReplacementTo > canonicalCountAfterClear {
+				delete(filtered, agenthistory.CompactionCapability)
+			}
+		}
+		if len(filtered) == 0 {
+			continue
+		}
+		names := make([]string, 0, len(filtered))
+		for name := range filtered {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		remappedKey := remapBranchAgentSessionKey(stream.key, sourceID, newID)
+		var rev agentsession.Revision
+		for _, name := range names {
+			rev++
+			data, err := json.Marshal(struct {
+				Capability string          `json:"capability"`
+				State      json.RawMessage `json:"state"`
+			}{
+				Capability: name,
+				State:      filtered[name],
+			})
+			if err != nil {
+				return nil, err
+			}
+			encoded, err := json.Marshal(sessionjournal.Envelope{
+				Type:     sessionjournal.RecordType,
+				Key:      remappedKey,
+				Revision: rev,
+				Kind:     "session.capability_set",
+				Version:  1,
+				Data:     data,
+			})
+			if err != nil {
+				return nil, err
+			}
+			records = append(records, encoded)
+		}
+	}
+	return records, nil
 }
 
 func validateBranchedSession(ctx context.Context, sess *Session) error {

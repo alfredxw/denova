@@ -1,6 +1,7 @@
 package session
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -815,4 +816,130 @@ func TestStoreBranchLegacyFallbackIDAndRollbackOnMissingAsset(t *testing.T) {
 		t.Fatal("expected WriteNew to reject empty header")
 	}
 	_ = time.Second
+}
+
+func TestBranchPreservesNativeCapabilitiesAndSupportsBareLegacyMessages(t *testing.T) {
+	ctx := context.Background()
+	stateRoot := t.TempDir()
+	sessionsDir := filepath.Join(stateRoot, "sessions")
+	store, err := NewStore(sessionsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	// 1. Native session with compaction, goal, and todo capabilities before target,
+	// plus a second goal update after target that must NOT leak into the branch.
+	src, err := store.Create("Native capabilities")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := src.AppendWithMetadata(agentschema.UserMessage("Turn 1"), MessageMetadata{MessageID: "u-1", RunID: "r-1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := src.AppendWithMetadata(agentschema.AssistantMessage("Reply 1", nil), MessageMetadata{MessageID: "a-1", RunID: "r-1"}); err != nil {
+		t.Fatal(err)
+	}
+	agentKey := agentsession.Key{
+		Namespace:  "denova.project.agent_chat",
+		ID:         "proj-1:" + src.ID,
+		Attributes: map[string]string{"project": "proj-1", "session": src.ID, "agent_kind": "ide"},
+	}
+	compactionJSON := json.RawMessage(`{"id":"cmp-1","revision":1,"summary":"Early summary","replacement_from":0,"replacement_to":2}`)
+	goalV1JSON := json.RawMessage(`{"goal":"Write chapter 1","status":"active"}`)
+	todoJSON := json.RawMessage(`{"items":[{"content":"Draft outline","status":"completed"}]}`)
+	goalV2JSON := json.RawMessage(`{"goal":"Write chapter 2","status":"active"}`)
+
+	srcLog, err := OpenStoreAgentLog(ctx, sessionsDir, stateRoot, src.ID, "ide", agentKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	capRec := func(name string, state json.RawMessage) agentsession.Record {
+		data, marshalErr := json.Marshal(struct {
+			Capability string          `json:"capability"`
+			State      json.RawMessage `json:"state"`
+		}{Capability: name, State: state})
+		if marshalErr != nil {
+			t.Fatal(marshalErr)
+		}
+		return agentsession.Record{Kind: "session.capability_set", Version: 1, Data: data}
+	}
+	rev, err := srcLog.Append(ctx, 0,
+		capRec("agent.compaction", compactionJSON),
+		capRec("agent.goal", goalV1JSON),
+		capRec("agent.todo", todoJSON),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := src.AppendWithMetadata(agentschema.UserMessage("Turn 2"), MessageMetadata{MessageID: "u-2", RunID: "r-2"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := src.AppendWithMetadata(agentschema.AssistantMessage("Reply 2", nil), MessageMetadata{MessageID: "a-2", RunID: "r-2"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srcLog.Append(ctx, rev, capRec("agent.goal", goalV2JSON)); err != nil {
+		t.Fatal(err)
+	}
+	_ = srcLog.Close()
+
+	// Branch at Reply 2 (after compaction/goalV1/todo, before goalV2).
+	branched, err := store.Branch(ctx, BranchRequest{
+		SourceSessionID: src.ID,
+		TargetMessageID: "a-2",
+		Title:           "Branched with caps",
+	})
+	if err != nil {
+		t.Fatalf("Branch failed: %v", err)
+	}
+	remappedKey := agentsession.Key{
+		Namespace:  "denova.project.agent_chat",
+		ID:         "proj-1:" + branched.ID,
+		Attributes: map[string]string{"project": "proj-1", "session": branched.ID, "agent_kind": "ide"},
+	}
+	gotCompaction, ok, err := branched.projection.AgentSessions.Capability(remappedKey, "agent.compaction")
+	if err != nil || !ok || !bytes.Equal(gotCompaction, compactionJSON) {
+		t.Fatalf("branched compaction = %s ok=%t err=%v, want %s", gotCompaction, ok, err, compactionJSON)
+	}
+	gotGoal, ok, err := branched.projection.AgentSessions.Capability(remappedKey, "agent.goal")
+	if err != nil || !ok || !bytes.Equal(gotGoal, goalV1JSON) {
+		t.Fatalf("branched goal = %s ok=%t err=%v, want %s", gotGoal, ok, err, goalV1JSON)
+	}
+	gotTodo, ok, err := branched.projection.AgentSessions.Capability(remappedKey, "agent.todo")
+	if err != nil || !ok || !bytes.Equal(gotTodo, todoJSON) {
+		t.Fatalf("branched todo = %s ok=%t err=%v, want %s", gotTodo, ok, err, todoJSON)
+	}
+
+	// 2. Bare legacy messages (type == "") inside a v3 header file must branch using
+	// the timestamped ID emitted by ReadHistoryPage.
+	bareID := "bare-legacy"
+	barePath := filepath.Join(sessionsDir, bareID+".jsonl")
+	now := time.Date(2026, 5, 3, 10, 0, 0, 0, time.UTC)
+	hdr, _ := json.Marshal(sessionHeader{Type: "session", Version: journalFormatVersion, ID: bareID, IncarnationID: "inc-bare", CreatedAt: now, UpdatedAt: now})
+	bareUser, _ := json.Marshal(agentschema.UserMessage("Bare question"))
+	bareAsst, _ := json.Marshal(agentschema.AssistantMessage("Bare answer", nil))
+	if err := os.WriteFile(barePath, append(append(append(hdr, '\n'), append(bareUser, '\n')...), append(bareAsst, '\n')...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bareSess, err := store.Get(bareID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	barePage, err := bareSess.ReadHistoryPage(ctx, -1, 10)
+	if err != nil || len(barePage.Entries) != 2 {
+		t.Fatalf("barePage = %+v err=%v", barePage, err)
+	}
+	targetID := historyRowID(barePage.Entries[1].ID, barePage.Entries[1].CreatedAt, 1)
+	bareBranch, err := store.Branch(ctx, BranchRequest{
+		SourceSessionID: bareID,
+		TargetMessageID: targetID,
+		Title:           "Bare legacy branch",
+	})
+	if err != nil {
+		t.Fatalf("Branch bare legacy failed (target=%q): %v", targetID, err)
+	}
+	bareMsgs, err := bareBranch.ReadCanonicalMessages(ctx)
+	if err != nil || len(bareMsgs) != 2 || bareMsgs[1].Content != "Bare answer" {
+		t.Fatalf("bare branch msgs = %+v err=%v", bareMsgs, err)
+	}
 }

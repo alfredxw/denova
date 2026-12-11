@@ -35,7 +35,7 @@ func (s *Session) refreshCanonicalTailLocked() error {
 		return nil
 	}
 	candidate := cloneSessionForTailReplay(s)
-	candidate.partialMaterialization = s.messageBaseIndex > 0
+	candidate.partialMaterialization = s.messageBaseIndex > 0 || s.windowStartCursor > 1
 	lastCursor := before
 	for _, record := range records {
 		if err := appendConversationRecord(candidate, record); err != nil {
@@ -79,6 +79,7 @@ func cloneSessionForTailReplay(source *Session) *Session {
 		lastReplayBytes: source.lastReplayBytes, lastReplayRecords: source.lastReplayRecords,
 		journal: source.journal, projection: source.projection,
 		materializedCursor: source.materializedCursor,
+		windowStartCursor:  source.windowStartCursor,
 		messageBaseIndex:   source.messageBaseIndex, messageCount: source.messageCount,
 		historyBaseIndex:       source.historyBaseIndex,
 		partialMaterialization: source.partialMaterialization,

@@ -380,6 +380,7 @@ type Session struct {
 	journal                *conversationjournal.Journal
 	projection             *sessionJournalProjection
 	materializedCursor     conversationjournal.Cursor
+	windowStartCursor      conversationjournal.Cursor
 	messageBaseIndex       int
 	messageCount           int
 	historyBaseIndex       int
