@@ -3,7 +3,6 @@ package sse
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"strings"
 	"testing"
 
@@ -16,16 +15,18 @@ import (
 func TestGameTurnReplayMarkerDoesNotMutateLiveEvent(t *testing.T) {
 	for _, data := range []any{novaApp.InteractiveTurnPersistedEvent{StoryID: "story"}, map[string]any{"story_id": "story"}} {
 		event := novaApp.AgentEvent{Type: "interactive_turn_persisted", Data: data}
-		replayed, err := json.Marshal(markReplayedGameTurn(event).Data)
-		if err != nil {
+		var replayBuf, liveBuf bytes.Buffer
+		replayHandler := newTimelineWriteHandler(context.Background(), &replayBuf)
+		replayHandler.encoder.SetReplayAttachment(true)
+		if err := replayHandler.Handle(apptask.Event{Cursor: 1, Event: event}); err != nil {
 			t.Fatal(err)
 		}
-		live, err := json.Marshal(event.Data)
-		if err != nil {
+		liveHandler := newTimelineWriteHandler(context.Background(), &liveBuf)
+		if err := liveHandler.Handle(apptask.Event{Cursor: 2, Event: event}); err != nil {
 			t.Fatal(err)
 		}
-		if !bytes.Contains(replayed, []byte(`"replayed":true`)) || bytes.Contains(live, []byte(`"replayed"`)) {
-			t.Fatalf("replay marker leaked into live event: replay=%s live=%s", replayed, live)
+		if !strings.Contains(replayBuf.String(), `"replayed":true`) || strings.Contains(liveBuf.String(), `"replayed"`) {
+			t.Fatalf("replay marker leaked into live event: replay=%s live=%s", replayBuf.String(), liveBuf.String())
 		}
 	}
 }

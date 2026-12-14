@@ -1,9 +1,7 @@
-import { act, renderHook } from '@testing-library/react'
-import { useState } from 'react'
+import { renderHook } from '@testing-library/react'
 import { describe, expect, it } from 'vitest'
 import type { AgentUIMessage } from '@/lib/agent-ui'
 import { agentViewToRenderMessage, buildAgentMessageViews } from '@/lib/agent-message-view'
-import { useLiveMessageAccumulator } from './use-live-message-accumulator'
 import { useStoryStageMessages } from './use-story-stage-messages'
 
 describe('story message timestamps', () => {
@@ -26,26 +24,21 @@ describe('story message timestamps', () => {
       { status: 'success', streaming: false, output: 'The guard did not notice you.' },
     ])
   })
+
   it('preserves runtime compaction identity across live and persisted projections', () => {
-    const { result } = renderHook(() => {
-      const [messages, setMessages] = useState<AgentUIMessage[]>([])
-      const accumulator = useLiveMessageAccumulator({ setMessages })
-      const projected = useStoryStageMessages({
-        snapshot: { story_id: 'story-1', branch_id: 'main', state: {}, turns: [], pending_display_events: [
-          { id: 'provider-first', role: 'context_compaction', status: 'success', runtime_managed: true },
-        ] },
-        liveMessages: messages, streaming: true, stageKey: 'story-1:main',
-        liveTurnNavigationAnchorId: 'live', optimisticInteractiveImages: {},
-        belongsToStage: () => true, renderKeyFor: () => undefined,
-      })
-      return { messages, accumulator, projected }
-    })
-    act(() => {
-      result.current.accumulator.appendContextCompaction({ id: 'provider-first', status: 'completed', runtime_managed: true })
-      result.current.accumulator.appendContextCompaction({ id: 'provider-second', status: 'completed', runtime_managed: true })
-    })
-    expect(result.current.messages.map(message => message.id)).toEqual(['provider-first', 'provider-second'])
-    expect(result.current.projected.agentMessages.map(message => message.id)).toEqual(['provider-first', 'provider-second'])
+    const liveMessages: AgentUIMessage[] = [
+      { id: 'provider-first', kind: 'context_compaction', status: 'success', data: { status: 'completed', runtime_managed: true } },
+      { id: 'provider-second', kind: 'context_compaction', status: 'success', data: { status: 'completed', runtime_managed: true } },
+    ]
+    const { result } = renderHook(() => useStoryStageMessages({
+      snapshot: { story_id: 'story-1', branch_id: 'main', state: {}, turns: [], pending_display_events: [
+        { id: 'provider-first', role: 'context_compaction', status: 'success', runtime_managed: true },
+      ] },
+      liveMessages, streaming: true, stageKey: 'story-1:main',
+      liveTurnNavigationAnchorId: 'live', optimisticInteractiveImages: {},
+      belongsToStage: () => true, renderKeyFor: () => undefined,
+    }))
+    expect(result.current.agentMessages.map(message => message.id)).toEqual(['provider-first', 'provider-second'])
   })
 
   it('projects the persisted turn time into both conversation messages', () => {
@@ -73,29 +66,5 @@ describe('story message timestamps', () => {
       { role: 'user', created_at: timestamp },
       { role: 'assistant', created_at: timestamp },
     ])
-  })
-
-  it('timestamps live user and assistant messages once as text accumulates', () => {
-    const { result } = renderHook(() => {
-      const [messages, setMessages] = useState<AgentUIMessage[]>([])
-      const accumulator = useLiveMessageAccumulator({ setMessages })
-      return { messages, accumulator }
-    })
-    const startedAt = Date.now()
-    act(() => {
-      result.current.accumulator.prepareTurn('Open the door', 'live', 'replace')
-      result.current.accumulator.appendAssistant('A light', 'live')
-      result.current.accumulator.flush()
-    })
-    const timestamps = result.current.messages.map((message) => message.metadata?.created_at)
-    for (const timestamp of timestamps) {
-      expect(Date.parse(timestamp || '')).toBeGreaterThanOrEqual(startedAt)
-      expect(Date.parse(timestamp || '')).toBeLessThanOrEqual(Date.now())
-    }
-    act(() => {
-      result.current.accumulator.appendAssistant(' shines outside.', 'live', { created_at: '2099-01-01T00:00:00Z' })
-      result.current.accumulator.flush()
-    })
-    expect(result.current.messages.map((message) => message.metadata?.created_at)).toEqual(timestamps)
   })
 })

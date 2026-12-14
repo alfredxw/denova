@@ -46,7 +46,7 @@ import { StateDetailsDialog } from './story-state/StateDetailsDialog'
 import { actorFieldEntries, actorName, actorTemplate, buildStoryStateModel, humanizeStateKey } from './story-state/model'
 import { useStagePreferences } from './story-stage/use-stage-preferences'
 import { parseInlineStyleScenes, storyStageSnapshotKey } from './story-stage/utils'
-import { useLiveMessageAccumulator } from './story-stage/use-live-message-accumulator'
+import { useLiveTurnIdentity } from './story-stage/story-stage-timeline-consumer'
 import { useStoryStageMessages } from './story-stage/use-story-stage-messages'
 import { useStoryHistoryWindow } from './story-stage/use-story-history-window'
 import { useStoryImages } from './story-stage/use-story-images'
@@ -257,10 +257,8 @@ export function StoryStage({ active = true, projectId, workspace, styleSceneSugg
     [updateStageRun],
   )
 
-  const liveAccumulator = useLiveMessageAccumulator({
-    setMessages: setStageLiveMessages,
-  })
-  const currentTurnPersisted = liveAccumulator.isCurrentTurnPersisted(snapshot?.current_turn?.id || '')
+  const liveTurn = useLiveTurnIdentity(setStageLiveMessages)
+  const currentTurnPersisted = liveTurn.isCurrentTurnPersisted(snapshot?.current_turn?.id || '')
   const storyImages = useStoryImages({
     stageKey,
     storyId,
@@ -285,8 +283,8 @@ export function StoryStage({ active = true, projectId, workspace, styleSceneSugg
     stageKey,
     liveTurnNavigationAnchorId,
     optimisticInteractiveImages: storyImages.optimisticImages,
-    belongsToStage: liveAccumulator.belongsToStage,
-    renderKeyFor: liveAccumulator.renderKeyFor,
+    belongsToStage: liveTurn.belongsToStage,
+    renderKeyFor: liveTurn.renderKeyFor,
   })
   const {
     commands: filteredSkillCommands,
@@ -426,7 +424,7 @@ export function StoryStage({ active = true, projectId, workspace, styleSceneSugg
     liveTurnNavigationAnchorId,
     t,
     interactiveAgentCommands,
-    liveAccumulator,
+    liveTurn,
     storyImages,
     readStageRuntime,
     setStageRuntime,
@@ -834,7 +832,7 @@ export function StoryStage({ active = true, projectId, workspace, styleSceneSugg
                 afterContentScroll="reveal-heading"
                 afterContent={historyWindow.followLatest && (!streaming || currentTurnPersisted) && storyStateModel.hasState && stateDisplayPreference !== 'director-only' ? (
                   <StoryStateLedger
-                    animateEntrance={Boolean(liveAccumulator.renderKeyFor(snapshot?.current_turn?.id || '', 'assistant'))}
+                    animateEntrance={Boolean(liveTurn.renderKeyFor(snapshot?.current_turn?.id || '', 'assistant'))}
                     snapshot={snapshot}
                     actorLore={{
                       projectId,

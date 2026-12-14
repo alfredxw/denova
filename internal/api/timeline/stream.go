@@ -88,8 +88,9 @@ type activeToolState struct {
 // StreamEncoder encodes Agent runtime events into monotonic-cursor SSE frames
 // using the single typed TimelineItem contract.
 type StreamEncoder struct {
-	w         io.Writer
-	requestID string
+	w                io.Writer
+	requestID        string
+	replayAttachment bool
 
 	finished bool
 
@@ -120,6 +121,12 @@ func NewStreamEncoder(w io.Writer, requestID string) *StreamEncoder {
 		activeTools:         make(map[string]*activeToolState),
 		runStarted:          make(map[string]string),
 	}
+}
+
+// SetReplayAttachment marks subsequent interactive_turn_persisted frames as
+// replayed (e.g. GET reconnect replay) without mutating underlying task events.
+func (e *StreamEncoder) SetReplayAttachment(replay bool) {
+	e.replayAttachment = replay
 }
 
 // WriteEvent encodes an event without advancing the SSE cursor.
@@ -244,6 +251,32 @@ func (e *StreamEncoder) collectEvent(ev appsvc.AgentEvent) {
 	case "thinking":
 		e.closeText(contentSource)
 		e.collectReasoningDelta(readString(data, "content"), meta, readString(data, "display_segment_id"), contentSource)
+	case "interactive_content_reclassified":
+		retractID := e.textIDs[contentSource]
+		if retractID != "" {
+			delete(e.textIDs, contentSource)
+		} else if (meta == nil || !meta.SubAgent) && e.lastRootTextID != "" {
+			retractID = e.lastRootTextID
+		}
+		if retractID != "" {
+			if e.lastRootTextID == retractID {
+				e.lastRootTextID = ""
+			}
+			for runID, id := range e.lastRootTextIDByRun {
+				if id == retractID {
+					delete(e.lastRootTextIDByRun, runID)
+				}
+			}
+			e.emit(EventItemRetract, ItemRetractPayload{IDs: []string{retractID}})
+		}
+		e.collectReasoningDelta(readString(data, "content"), meta, "", contentSource)
+	case "interactive_turn_persisted":
+		e.closeOpenContent()
+		payload := cloneMap(data)
+		if e.replayAttachment {
+			payload["replayed"] = true
+		}
+		e.emit(EventTurnEvent, TurnEventPayload{Event: "interactive_turn_persisted", Data: payload})
 	case "tool_call":
 		e.collectToolCall(data, meta)
 	case "tool_args_delta":
@@ -449,6 +482,9 @@ func (e *StreamEncoder) collectEvent(ev appsvc.AgentEvent) {
 	case "aborted":
 		e.closeOpenContent()
 		reason := firstNonEmpty(readString(data, "reason"), "user cancelled")
+		abortData := cloneMap(data)
+		abortData["reason"] = reason
+		e.emit(EventTurnEvent, TurnEventPayload{Event: "aborted", Data: abortData})
 		if reason == agentrun.AbortReasonUserRequested {
 			e.settlePendingToolsCancelled()
 			e.emit(EventTurnDone, TurnDonePayload{Reason: "stop"})

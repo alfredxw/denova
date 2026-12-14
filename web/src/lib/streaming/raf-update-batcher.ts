@@ -46,7 +46,14 @@ export function createRafUpdateBatcher<T>(
   }
 
   const scheduleFrame = () => {
-    if (frameID !== null) return
+    if (frameID !== null || timerID !== null) return
+    if (typeof requestAnimationFrame !== 'function') {
+      timerID = setTimeout(() => {
+        timerID = null
+        commitPending()
+      }, 0)
+      return
+    }
     frameID = requestAnimationFrame(() => {
       frameID = null
       commitPending()

@@ -80,7 +80,7 @@ func (h *Handlers) HandleInteractiveChat(ctx context.Context, c *app.RequestCont
 		h.writeChatPreparationError(c, err)
 		return
 	}
-	sse.StreamTask(ctx, c, task)
+	sse.StreamTaskTimeline(ctx, c, task)
 }
 
 func (h *Handlers) HandleInteractiveChatContextAnalysis(ctx context.Context, c *app.RequestContext) {
@@ -137,7 +137,7 @@ func (h *Handlers) HandleInteractiveChatStream(ctx context.Context, c *app.Reque
 		return
 	}
 	slog.InfoContext(ctx, fmt.Sprintf("[interactive-agent-sse] attach active task_id=%s command_id=%s story_id=%s branch_id=%s status=%s", task.ID(), info.CommandID, info.StoryID, info.BranchID, task.Status()))
-	sse.StreamTask(ctx, c, task)
+	sse.StreamTaskTimeline(ctx, c, task)
 }
 
 // HandleInteractiveChatActive reports the active turn identity and original

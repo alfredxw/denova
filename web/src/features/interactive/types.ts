@@ -1,5 +1,4 @@
 import type { SpeechContentSettings } from '@/features/speech/text'
-import type { SSEEvent } from '@/lib/api'
 import type { ChatAttachment } from '@/lib/api-client/types'
 
 export type InteractiveSubmode = 'story' | 'timeline'
@@ -1007,8 +1006,6 @@ export interface InteractiveTurnPersistedEvent {
   branches: BranchSummary[]
   context_compaction: ContextCompactionProjection | null
 }
-
-export type InteractiveSSEEvent = SSEEvent
 
 /** Story-owned rule edits, bound to the selected shared style. Empty slots restore defaults. */
 export interface StoryNarrativeStyleOverrides {

@@ -3,7 +3,7 @@ import {
   createSSEConnectionScope,
   fetchAPI,
   jsonHeaders,
-  parseSSEStream,
+  parseTimelineEventStream,
   requestJSON,
   responseAPIError,
   SSE_HEADER_TIMEOUT_MS,
@@ -11,10 +11,11 @@ import {
   SSE_STALE_TIMEOUT_MS,
 } from '@/lib/api-client'
 import type { AgentCommandReceipt, AgentRuntimeActiveOutput, AgentRuntimeOpenTool, AgentRuntimeOperation, AgentRuntimeQueuedCommand, AgentRuntimeRecoveryAction, AgentRuntimeRecoveryReceipt, ContextAnalysis, InteractiveImage } from '@/lib/api-client'
+import type { TimelineStreamEvent } from '@/lib/agent-ui'
 import { isKnownAgentCommandOutcome } from '@/lib/agent-command'
 import type { ChatAttachmentDescriptor, ChatAttachmentUpload } from '@/lib/chat-attachments'
 import type { ThinkingLevel } from '@/features/settings/thinking-levels'
-import type { ActorStateModule, BranchSummary, EventPackageModule, GamePlanningTemplate, ImagePreset, InitialActorTraitRoll, InteractiveSnapshotResponse, InteractiveSSEEvent, InteractiveStoryUpdateInput, RuleSystemModule, TurnPresentationPatch, StoryPresentationSettings, StoryCheckSettings, StoryDirectorModuleRefs, StoryHistoryPage, StoryPlanningMode, StoryProtagonist, StoryStateSchemaPolicy, StyleReference, StyleReferenceFileDocument, StoryImageSettings, StoryIndex, StoryOpeningConfig, StorySummary, Teller, UpdateBranchPlanResult, UpdateTurnNarrativeResult } from './types'
+import type { ActorStateModule, BranchSummary, EventPackageModule, GamePlanningTemplate, ImagePreset, InitialActorTraitRoll, InteractiveSnapshotResponse, InteractiveStoryUpdateInput, RuleSystemModule, TurnPresentationPatch, StoryPresentationSettings, StoryCheckSettings, StoryDirectorModuleRefs, StoryHistoryPage, StoryPlanningMode, StoryProtagonist, StoryStateSchemaPolicy, StyleReference, StyleReferenceFileDocument, StoryImageSettings, StoryIndex, StoryOpeningConfig, StorySummary, Teller, UpdateBranchPlanResult, UpdateTurnNarrativeResult } from './types'
 
 function presetMutationBody<T extends object>(input: T, baseRevision?: string) {
   return {
@@ -337,7 +338,7 @@ export interface InteractiveStartInput {
   signal?: AbortSignal
 }
 
-export async function sendInteractiveMessage(input: InteractiveStartInput): Promise<ReadableStream<InteractiveSSEEvent>> {
+export async function sendInteractiveMessage(input: InteractiveStartInput): Promise<ReadableStream<TimelineStreamEvent>> {
   const { signal, ...body } = input
   const connection = createSSEConnectionScope({
     headerTimeoutMs: SSE_HEADER_TIMEOUT_MS,
@@ -359,7 +360,7 @@ export async function sendInteractiveMessage(input: InteractiveStartInput): Prom
       connection.cleanup()
       throw new Error('No response body')
     }
-    return parseSSEStream(res.body, {
+    return parseTimelineEventStream(res.body, {
       staleTimeoutMs: SSE_STALE_TIMEOUT_MS,
       onStale: connection.abortStale,
       onClose: connection.cleanup,
@@ -495,7 +496,7 @@ export function recoverInteractiveAgentRuntime(input: {
   })
 }
 
-export async function streamActiveInteractiveChat(input: { storyId: string; branchId?: string; taskId?: string; after?: string; signal?: AbortSignal }): Promise<ReadableStream<InteractiveSSEEvent>> {
+export async function streamActiveInteractiveChat(input: { storyId: string; branchId?: string; taskId?: string; after?: string; signal?: AbortSignal }): Promise<ReadableStream<TimelineStreamEvent>> {
   const taskId = input.taskId?.trim()
   if (!taskId) throw new Error('Cannot reconnect without an exact Agent stream task')
   const connection = createSSEConnectionScope({
@@ -515,7 +516,7 @@ export async function streamActiveInteractiveChat(input: { storyId: string; bran
       connection.cleanup()
       throw new Error('No response body')
     }
-    return parseSSEStream(res.body, {
+    return parseTimelineEventStream(res.body, {
       staleTimeoutMs: SSE_STALE_TIMEOUT_MS,
       onStale: connection.abortStale,
       onClose: connection.cleanup,

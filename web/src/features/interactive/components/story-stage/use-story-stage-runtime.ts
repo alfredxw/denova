@@ -2,7 +2,7 @@ import { useRef, useState } from 'react'
 import type { TFunction } from 'i18next'
 import { createAgentCommandID, type AgentRuntimeQueuedCommand } from '@/lib/api'
 import { localizeAgentRuntimeReason } from '@/lib/agent-runtime-error'
-import type { AgentUIMessage } from '@/lib/agent-ui'
+import type { AgentUIMessage, TimelineStreamEvent } from '@/lib/agent-ui'
 import { createAgentDataMessage } from '@/lib/agent-ui-message'
 import { agentCommandErrorCode, agentCommandRetryKey, isKnownAgentCommandOutcome, rememberAgentCommandID } from '@/lib/agent-command'
 import {
@@ -14,7 +14,7 @@ import {
   submitInteractiveAgentCommand,
   type ActiveInteractiveChat,
 } from '../../api'
-import type { InteractiveSSEEvent, InteractiveTurnPersistedEvent, Snapshot } from '../../types'
+import type { InteractiveTurnPersistedEvent, Snapshot } from '../../types'
 import type { StoryStageRunState } from '../../stores/interactive-store'
 import { useInteractiveStore } from '../../stores/interactive-store'
 import type { StoryStageRuntimeUpdater } from '../../use-interactive-agent-commands'
@@ -26,10 +26,9 @@ import {
 } from '../../use-active-story-run'
 import type { useInteractiveAgentCommands } from '../../use-interactive-agent-commands'
 import { isAbortError, parseInlineStyleScenes } from './utils'
-import type { LiveMessageAccumulator } from './use-live-message-accumulator'
 import type { StoryImagesController } from './use-story-images'
 import { attachmentDescriptors, attachmentUploadsRetryIdentity, filesToAttachmentUploads, type ChatAttachmentDescriptor, type ChatAttachmentUpload } from '@/lib/chat-attachments'
-import { createStoryStageStreamConsumer, type StoryStageStreamOutcome } from './story-stage-stream-consumer'
+import { createStoryStageStreamConsumer, type LiveTurnIdentity, type StoryStageStreamOutcome } from './story-stage-timeline-consumer'
 import {
   isRetryableStoryStageObservationError,
   isStoryStageProjectionRefreshError,
@@ -53,7 +52,7 @@ interface UseStoryStageRuntimeOptions {
   liveTurnNavigationAnchorId: string
   t: TFunction
   interactiveAgentCommands: InteractiveAgentCommands
-  liveAccumulator: LiveMessageAccumulator
+  liveTurn: LiveTurnIdentity
   storyImages: StoryImagesController
   readStageRuntime: () => StoryStageRunState['runtime']
   setStageRuntime: (runtime: StoryStageRuntimeUpdater) => void
@@ -84,7 +83,7 @@ export function useStoryStageRuntime({
   liveTurnNavigationAnchorId,
   t,
   interactiveAgentCommands,
-  liveAccumulator,
+  liveTurn,
   storyImages,
   readStageRuntime,
   setStageRuntime,
@@ -102,7 +101,7 @@ export function useStoryStageRuntime({
   const initialStartCommandIDsRef = useRef(new Map<string, string>())
   const commandIDsRef = useRef(new Map<string, string>())
   const streamConsumer = createStoryStageStreamConsumer({
-    liveAccumulator,
+    liveTurn,
     liveTurnNavigationAnchorId,
     onRuntimeRecoveryRequired: recoverAttachedRuntime,
     onTurnPersisted,
@@ -260,7 +259,7 @@ export function useStoryStageRuntime({
             abortPending: false,
           },
         }))
-        liveAccumulator.endRun()
+        liveTurn.endRun()
         setActivity('')
         await onDone({ silent: true })
         return true
@@ -348,7 +347,6 @@ export function useStoryStageRuntime({
     if (!storyId || streaming) return false
     setStreaming(true)
     setActivity(t('chat.contextCompaction.status.running'))
-    liveAccumulator.resetCompaction()
     setMessages([])
     try {
       await compactInteractiveContext(storyId, branchId)
@@ -363,7 +361,6 @@ export function useStoryStageRuntime({
       return false
     } finally {
       setStreaming(false)
-      liveAccumulator.resetCompaction()
       setActivity('')
     }
   }
@@ -461,7 +458,7 @@ export function useStoryStageRuntime({
   }
 
   async function observeStream(
-    initialStream: ReadableStream<InteractiveSSEEvent>,
+    initialStream: ReadableStream<TimelineStreamEvent>,
     abortController: AbortController,
     isDisposed: () => boolean = () => false,
   ): Promise<StoryStageStreamOutcome> {
@@ -606,7 +603,7 @@ export function useStoryStageRuntime({
   function prepareLiveRun(message: string, rewindTurnId?: string, attachments: ChatAttachmentDescriptor[] = [], modelOnly = false) {
     setActivity(message || modelOnly ? t('storyStage.activity.thinking') : t('storyStage.activity.recovering'))
     if (message || attachments.length > 0) {
-      liveAccumulator.prepareTurn(message, liveTurnNavigationAnchorId, 'replace', attachments)
+      liveTurn.prepareTurn(message, liveTurnNavigationAnchorId, 'replace', attachments)
       updateStageRun({
         rewindTurnId: rewindTurnId || undefined,
         retryMessage: message,
@@ -614,9 +611,9 @@ export function useStoryStageRuntime({
     } else if (modelOnly) {
       // An opening has no user message to display, but a retried opening must
       // still replace the abandoned attempt instead of appending to it.
-      liveAccumulator.resetForCheckpoint()
+      liveTurn.resetTurn()
     }
-    liveAccumulator.beginStage(stageKey)
+    liveTurn.beginStage(stageKey)
     updateStageRun((current) => ({
       ...current,
       streaming: true,
@@ -725,8 +722,16 @@ export function useStoryStageRuntime({
   }
 
   function handleStreamError(error: unknown) {
-    liveAccumulator.flush()
-    liveAccumulator.finishMessages(isAbortError(error) ? 'cancelled' : 'success')
+    setMessages((current) => current.map((item) => {
+      if (item.streaming) {
+        return {
+          ...item,
+          streaming: false,
+          ...(item.kind === 'tool' && item.status === 'running' ? { status: isAbortError(error) ? 'cancelled' : 'success' } : {}),
+        }
+      }
+      return item
+    }))
     setActivity('')
     if (isAbortError(error)) return
     setMessages((current) => [
@@ -753,7 +758,7 @@ export function useStoryStageRuntime({
     }))
     commandSubmittingRef.current = false
     setCommandSubmitting(false)
-    liveAccumulator.endRun()
+    liveTurn.endRun()
     setActivity('')
   }
 

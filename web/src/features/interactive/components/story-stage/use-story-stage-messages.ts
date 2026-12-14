@@ -9,7 +9,7 @@ import {
   createAgentTextMessage,
   createAgentToolMessage,
 } from '@/lib/agent-ui-message'
-import type { Snapshot, TurnDisplayEvent, TurnEvent } from '../../types'
+import type { Snapshot, TokenUsageEvent, TurnDisplayEvent, TurnEvent } from '../../types'
 import type { TurnNavigationItem } from '../TurnNavigator'
 import { sanitizeStoredNarrative } from '../../stream-parser'
 import {
@@ -18,7 +18,6 @@ import {
   readInteractiveImage,
   readInteractiveImageError,
 } from './interactive-images'
-import { buildTokenUsageMessage, mergeTokenUsageMessages } from './token-usage'
 import { normalizeMessageContent } from './utils'
 
 interface UseStoryStageMessagesOptions {
@@ -113,15 +112,15 @@ export function useStoryStageMessages({
     return items
   }, [hasPersistedLiveTurn, latestLiveTurn, liveTurnNavigationAnchorId, storyPathTurns, streaming])
   const persistedTokenUsage = useMemo(
-    () => (snapshot?.token_usage_events || []).map((event, index) => buildTokenUsageMessage(event, event.id || `token-usage-${index + 1}`)),
+    () => (snapshot?.token_usage_events || []).map((event, index) => tokenUsageItem(event, event.id || `token-usage-${index + 1}`)),
     [snapshot?.token_usage_events],
   )
   const liveTokenUsage = useMemo(
-    () => liveMessages.filter((message) => agentMessageHasDataPart(message, 'agent-token-usage')),
+    () => liveMessages.filter((message) => message.kind === 'token_usage'),
     [liveMessages],
   )
   const tokenUsageMessages = useMemo(
-    () => selectAgentTokenUsageRecords(mergeTokenUsageMessages(persistedTokenUsage, liveTokenUsage)),
+    () => selectAgentTokenUsageRecords(mergeTokenUsageItems(persistedTokenUsage, liveTokenUsage)),
     [liveTokenUsage, persistedTokenUsage],
   )
   const turnsById = useMemo(() => new Map<string, TurnEvent>((snapshot?.turns || []).map((turn) => [turn.id, turn])), [snapshot?.turns])
@@ -313,4 +312,26 @@ function latestImageStatus(events: TurnDisplayEvent[]): 'running' | 'success' | 
     if (status === 'running' || status === 'success' || status === 'error') return status
   }
   return undefined
+}
+
+function tokenUsageItem(event: TokenUsageEvent, fallbackId: string): AgentUIMessage {
+  const runId = event.run_id || ''
+  const id = runId || fallbackId
+  return {
+    id,
+    kind: 'token_usage',
+    metadata: { run_id: runId || undefined, agent_kind: event.agent_kind || undefined, created_at: event.created_at },
+    data: { ...event, id, role: 'token_usage' },
+  }
+}
+
+function mergeTokenUsageItems(persisted: AgentUIMessage[], live: AgentUIMessage[]): AgentUIMessage[] {
+  const merged = [...persisted]
+  for (const next of live) {
+    const runId = (typeof next.data?.run_id === 'string' && next.data.run_id) || next.metadata?.run_id || ''
+    const existingIndex = runId ? merged.findIndex((item) => ((typeof item.data?.run_id === 'string' && item.data.run_id) || item.metadata?.run_id || '') === runId) : -1
+    if (existingIndex >= 0) merged[existingIndex] = next
+    else merged.push(next)
+  }
+  return merged
 }
