@@ -1,13 +1,23 @@
 package agentrun
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
 	"fmt"
+	"maps"
 	"strings"
+
+	"denova/config"
 
 	agentsession "github.com/alfredxw/denova/agent/session"
 )
 
 const (
+	agentSessionNamespacePrefix = "denova."
+	sessionKeyPrefix            = "denova-"
+	imageAgentSessionID         = "image-agent"
+
 	bindingKindWriting = "writing"
 	bindingKindProject = "project"
 	bindingKindGame    = "game"
@@ -23,22 +33,13 @@ const (
 	bindingLabelSession   = "session_id"
 	bindingLabelStory     = "story_id"
 	bindingLabelBranch    = "branch_id"
+
+	ModeAgentChat = bindingProfileAgentChat
 )
 
-// ModeAgentChat identifies user-level project conversations that reuse a
-// Writing or General Agent implementation without inheriting foreground
-// workspace lifecycle.
-const ModeAgentChat = bindingProfileAgentChat
-
-// RuntimeBinding is Denova's product identity adapter for the reusable public
-// Agent Session. ProjectID is the durable owner; Workspace is runtime-only
-// environment metadata and never enters the public SessionKey.
 type RuntimeBinding struct {
 	AgentKind string
 	ProjectID string
-	// Mode separates products that reuse the Writing Agent implementation but
-	// own different lifecycles. AgentChat conversations are user-level bindings
-	// and must survive switches of the foreground Writing workspace.
 	Mode      string
 	Workspace string
 	SessionID string
@@ -46,9 +47,6 @@ type RuntimeBinding struct {
 	BranchID  string
 }
 
-// SessionStorageScope is the stable Project and product-journal scope carried
-// by a Denova Agent Session selector. It lets storage route constrained catalog
-// reads without exposing Denova's private identity labels to other packages.
 type SessionStorageScope struct {
 	ProjectID string
 	SessionID string
@@ -56,8 +54,6 @@ type SessionStorageScope struct {
 	Journal   SessionJournalKind
 }
 
-// SessionJournalKind identifies the canonical product journal family that can
-// contain the Sessions selected by one storage scope.
 type SessionJournalKind uint8
 
 const (
@@ -66,9 +62,6 @@ const (
 	SessionJournalStory
 )
 
-// StorageScopeFromSessionSelector returns the exact Project owner encoded in a
-// selector. SessionID and StoryID narrow the journal when the selector carries
-// one of those immutable product identities.
 func StorageScopeFromSessionSelector(selector agentsession.Selector) (SessionStorageScope, bool) {
 	projectID := strings.TrimSpace(selector.Attributes[bindingLabelProject])
 	if projectID == "" {
@@ -97,9 +90,6 @@ func StorageScopeFromSessionSelector(selector agentsession.Selector) (SessionSto
 	return scope, true
 }
 
-// bindingIdentity is the private Denova mapping from product identity to one
-// public Agent Session namespace. It is not a second runtime identity or a
-// persistence contract.
 type bindingIdentity struct {
 	kind       string
 	profile    string
@@ -112,75 +102,56 @@ func (identity bindingIdentity) namespace() string {
 }
 
 func (binding RuntimeBinding) identity() (bindingIdentity, error) {
-	attributes := make(map[string]string, 7)
-	appendAttribute := func(name, value string) {
-		if value = strings.TrimSpace(value); value != "" {
+	attributes := make(map[string]string, 6)
+	for name, raw := range map[string]string{
+		bindingLabelProject: binding.ProjectID,
+		bindingLabelSession: binding.SessionID,
+		bindingLabelStory:   binding.StoryID,
+		bindingLabelBranch:  binding.BranchID,
+	} {
+		if value := strings.TrimSpace(raw); value != "" {
 			attributes[name] = value
 		}
 	}
-	appendAttribute(bindingLabelWorkspace, binding.Workspace)
-	appendAttribute(bindingLabelProject, binding.ProjectID)
-	appendAttribute(bindingLabelSession, binding.SessionID)
-	appendAttribute(bindingLabelStory, binding.StoryID)
-	appendAttribute(bindingLabelBranch, binding.BranchID)
 	projectID := attributes[bindingLabelProject]
-	dropRuntimeWorkspace := func() { delete(attributes, bindingLabelWorkspace) }
+	sessionID := attributes[bindingLabelSession]
+	agentKind := strings.TrimSpace(binding.AgentKind)
+	mode := strings.TrimSpace(binding.Mode)
 
-	invalid := func() (bindingIdentity, error) { return bindingIdentity{}, ErrInvalidBinding }
-	var identity bindingIdentity
-	switch strings.TrimSpace(binding.AgentKind) {
+	switch agentKind {
 	case AgentKindIDE:
-		if projectID == "" || attributes[bindingLabelSession] == "" || binding.StoryID != "" || binding.BranchID != "" {
-			return invalid()
+		if projectID == "" || sessionID == "" || binding.StoryID != "" || binding.BranchID != "" {
+			return bindingIdentity{}, ErrInvalidBinding
 		}
-		dropRuntimeWorkspace()
-		profile := bindingProfileWriting
-		if strings.TrimSpace(binding.Mode) == bindingProfileAgentChat {
+		if mode == bindingProfileAgentChat {
 			attributes[bindingLabelAgentKind] = AgentKindIDE
-			identity = bindingIdentity{
-				kind: bindingKindProject, profile: bindingProfileAgentChat,
-				id: projectID + ":" + attributes[bindingLabelSession], attributes: attributes,
-			}
-			break
+			return bindingIdentity{kind: bindingKindProject, profile: bindingProfileAgentChat, id: projectID + ":" + sessionID, attributes: attributes}, nil
 		}
-		identity = bindingIdentity{kind: bindingKindWriting, profile: profile, id: projectID + ":" + attributes[bindingLabelSession], attributes: attributes}
+		return bindingIdentity{kind: bindingKindWriting, profile: bindingProfileWriting, id: projectID + ":" + sessionID, attributes: attributes}, nil
 	case AgentKindGeneral:
-		if strings.TrimSpace(binding.Mode) != bindingProfileAgentChat || projectID == "" ||
-			attributes[bindingLabelSession] == "" || binding.StoryID != "" || binding.BranchID != "" {
-			return invalid()
+		if mode != bindingProfileAgentChat || projectID == "" || sessionID == "" || binding.StoryID != "" || binding.BranchID != "" {
+			return bindingIdentity{}, ErrInvalidBinding
 		}
-		dropRuntimeWorkspace()
-		attributes[bindingLabelAgentKind] = strings.TrimSpace(binding.AgentKind)
-		identity = bindingIdentity{
-			kind: bindingKindProject, profile: bindingProfileAgentChat,
-			id: projectID + ":" + attributes[bindingLabelSession], attributes: attributes,
-		}
+		attributes[bindingLabelAgentKind] = agentKind
+		return bindingIdentity{kind: bindingKindProject, profile: bindingProfileAgentChat, id: projectID + ":" + sessionID, attributes: attributes}, nil
 	case AgentKindInteractiveStory:
-		if projectID == "" || attributes[bindingLabelStory] == "" ||
-			attributes[bindingLabelBranch] == "" {
-			return invalid()
+		if projectID == "" || attributes[bindingLabelStory] == "" || attributes[bindingLabelBranch] == "" {
+			return bindingIdentity{}, ErrInvalidBinding
 		}
-		dropRuntimeWorkspace()
-		identity = bindingIdentity{
+		return bindingIdentity{
 			kind: bindingKindGame, profile: bindingProfileGame,
 			id: projectID + ":" + attributes[bindingLabelStory] + ":" + attributes[bindingLabelBranch], attributes: attributes,
-		}
+		}, nil
 	case AgentKindImage:
-		if projectID == "" || attributes[bindingLabelSession] == "" ||
-			binding.StoryID != "" || binding.BranchID != "" {
-			return invalid()
+		if projectID == "" || sessionID == "" || binding.StoryID != "" || binding.BranchID != "" {
+			return bindingIdentity{}, ErrInvalidBinding
 		}
-		dropRuntimeWorkspace()
-		identity = bindingIdentity{kind: bindingKindWriting, profile: bindingProfileImage, id: projectID + ":" + attributes[bindingLabelSession], attributes: attributes}
+		return bindingIdentity{kind: bindingKindWriting, profile: bindingProfileImage, id: projectID + ":" + sessionID, attributes: attributes}, nil
 	default:
 		return bindingIdentity{}, fmt.Errorf("%w: unsupported agent profile %q", ErrInvalidBinding, binding.AgentKind)
 	}
-	return identity, nil
 }
 
-// ProfileID returns the Denova execution profile selected by this binding.
-// The value chooses a product Definition builder; it is not an Agent runtime
-// type and never enters the public Session Store.
 func (binding RuntimeBinding) ProfileID() (string, error) {
 	identity, err := binding.identity()
 	if err != nil {
@@ -189,46 +160,134 @@ func (binding RuntimeBinding) ProfileID() (string, error) {
 	return identity.profile, nil
 }
 
-// BindingSelector returns a bounded public Session selector for one Denova
-// agent kind and optional stable Project owner.
+func (binding RuntimeBinding) AgentSessionKey() (agentsession.Key, error) {
+	identity, err := binding.identity()
+	if err != nil {
+		return agentsession.Key{}, err
+	}
+	key, err := agentsession.NormalizeKey(agentsession.Key{
+		Namespace: identity.namespace(), ID: identity.id, Attributes: maps.Clone(identity.attributes),
+	})
+	if err != nil {
+		return agentsession.Key{}, fmt.Errorf("%w: %v", ErrInvalidBinding, err)
+	}
+	return key, nil
+}
+
+func RuntimeBindingFromAgentSessionKey(key agentsession.Key) (RuntimeBinding, error) {
+	normalized, err := agentsession.NormalizeKey(key)
+	if err != nil {
+		return RuntimeBinding{}, fmt.Errorf("%w: %v", ErrInvalidBinding, err)
+	}
+	remainder, ok := strings.CutPrefix(normalized.Namespace, agentSessionNamespacePrefix)
+	separator := strings.LastIndexByte(remainder, '.')
+	if !ok || separator <= 0 || separator == len(remainder)-1 {
+		return RuntimeBinding{}, fmt.Errorf("%w: invalid Denova Agent Session namespace %q", ErrInvalidBinding, normalized.Namespace)
+	}
+	kind, profile := remainder[:separator], remainder[separator+1:]
+	binding := RuntimeBinding{
+		ProjectID: normalized.Attributes[bindingLabelProject],
+		Workspace: normalized.Attributes[bindingLabelWorkspace],
+		SessionID: normalized.Attributes[bindingLabelSession],
+		StoryID:   normalized.Attributes[bindingLabelStory],
+		BranchID:  normalized.Attributes[bindingLabelBranch],
+	}
+	switch {
+	case kind == bindingKindWriting && profile == bindingProfileWriting:
+		binding.AgentKind = AgentKindIDE
+	case kind == bindingKindWriting && profile == bindingProfileAgentChat:
+		binding.AgentKind, binding.Mode = AgentKindIDE, bindingProfileAgentChat
+	case kind == bindingKindProject && profile == bindingProfileAgentChat:
+		binding.AgentKind = normalized.Attributes[bindingLabelAgentKind]
+		if binding.AgentKind != AgentKindIDE && binding.AgentKind != AgentKindGeneral {
+			return RuntimeBinding{}, fmt.Errorf("%w: unsupported project Agent kind %q", ErrInvalidBinding, binding.AgentKind)
+		}
+		binding.Mode = bindingProfileAgentChat
+	case kind == bindingKindGame && profile == bindingProfileGame:
+		binding.AgentKind = AgentKindInteractiveStory
+	case kind == bindingKindWriting && profile == bindingProfileImage:
+		binding.AgentKind = AgentKindImage
+	default:
+		return RuntimeBinding{}, fmt.Errorf("%w: unsupported Denova Session namespace %q", ErrInvalidBinding, normalized.Namespace)
+	}
+	encoded, err := binding.AgentSessionKey()
+	if err != nil {
+		return RuntimeBinding{}, err
+	}
+	want, wantErr := agentsession.CanonicalKey(normalized)
+	got, gotErr := agentsession.CanonicalKey(encoded)
+	if wantErr != nil || gotErr != nil || want != got {
+		return RuntimeBinding{}, fmt.Errorf("%w: Agent Session ID or attributes do not match Denova identity", ErrInvalidBinding)
+	}
+	return binding, nil
+}
+
+func RuntimeBindingForOptions(options Options) (RuntimeBinding, error) {
+	options = options.Normalize(options.Workspace)
+	var binding RuntimeBinding
+	switch options.AgentKind {
+	case AgentKindIDE, AgentKindGeneral:
+		binding = RuntimeBinding{
+			AgentKind: options.AgentKind, ProjectID: options.ProjectID, Mode: options.Mode,
+			Workspace: options.Workspace, SessionID: options.SessionID,
+		}
+	case AgentKindInteractiveStory:
+		binding = RuntimeBinding{
+			AgentKind: options.AgentKind, ProjectID: options.ProjectID, Workspace: options.Workspace,
+			StoryID: options.StoryID, BranchID: options.BranchID,
+		}
+	case AgentKindImage:
+		sessionID := options.SessionID
+		if sessionID == "" {
+			sessionID = imageAgentSessionID
+		}
+		binding = RuntimeBinding{AgentKind: options.AgentKind, ProjectID: options.ProjectID, Workspace: options.Workspace, SessionID: sessionID}
+	default:
+		return RuntimeBinding{}, fmt.Errorf("%w: unsupported agent profile %q", ErrInvalidBinding, options.AgentKind)
+	}
+	key, err := binding.AgentSessionKey()
+	if err != nil {
+		return RuntimeBinding{}, err
+	}
+	return RuntimeBindingFromAgentSessionKey(key)
+}
+
+func AgentSessionKeyForOptions(options Options) (agentsession.Key, error) {
+	binding, err := RuntimeBindingForOptions(options)
+	if err != nil {
+		return agentsession.Key{}, err
+	}
+	return binding.AgentSessionKey()
+}
+
 func BindingSelector(agentKind, projectID string) (agentsession.Selector, error) {
 	selector := agentsession.Selector{}
 	if projectID = strings.TrimSpace(projectID); projectID != "" {
 		selector.Attributes = map[string]string{bindingLabelProject: projectID}
 	}
-	var kind, profile string
-	switch strings.TrimSpace(agentKind) {
-	case "":
-	case AgentKindGeneral:
-		kind, profile = bindingKindProject, bindingProfileAgentChat
-	case AgentKindIDE:
-		kind, profile = bindingKindWriting, bindingProfileWriting
-	case AgentKindInteractiveStory:
-		kind, profile = bindingKindGame, bindingProfileGame
-	case AgentKindImage:
-		kind, profile = bindingKindWriting, bindingProfileImage
-	default:
+	namespaces := map[string]string{
+		"":                        "",
+		AgentKindGeneral:          agentSessionNamespacePrefix + bindingKindProject + "." + bindingProfileAgentChat,
+		AgentKindIDE:              agentSessionNamespacePrefix + bindingKindWriting + "." + bindingProfileWriting,
+		AgentKindInteractiveStory: agentSessionNamespacePrefix + bindingKindGame + "." + bindingProfileGame,
+		AgentKindImage:            agentSessionNamespacePrefix + bindingKindWriting + "." + bindingProfileImage,
+	}
+	ns, ok := namespaces[strings.TrimSpace(agentKind)]
+	if !ok {
 		return agentsession.Selector{}, fmt.Errorf("%w: unsupported agent profile %q", ErrInvalidBinding, agentKind)
 	}
-	if kind != "" {
-		selector.Namespace = agentSessionNamespacePrefix + kind + "." + profile
-	}
+	selector.Namespace = ns
 	return validatedBindingSelector(selector)
 }
 
-// SessionBindingSelector selects one session-backed Denova Agent Session.
 func SessionBindingSelector(agentKind, projectID, sessionID string) (agentsession.Selector, error) {
-	projectID = strings.TrimSpace(projectID)
-	if projectID == "" {
+	projectID, sessionID = strings.TrimSpace(projectID), strings.TrimSpace(sessionID)
+	if projectID == "" || sessionID == "" {
 		return agentsession.Selector{}, ErrInvalidBinding
 	}
 	selector, err := BindingSelector(agentKind, projectID)
 	if err != nil {
 		return agentsession.Selector{}, err
-	}
-	sessionID = strings.TrimSpace(sessionID)
-	if sessionID == "" {
-		return agentsession.Selector{}, ErrInvalidBinding
 	}
 	selector.ID = projectID + ":" + sessionID
 	if selector.Attributes == nil {
@@ -238,8 +297,6 @@ func SessionBindingSelector(agentKind, projectID, sessionID string) (agentsessio
 	return validatedBindingSelector(selector)
 }
 
-// StoryBindingSelector selects all story Sessions for an exact story or
-// branch scope. Callers add the game namespace explicitly.
 func StoryBindingSelector(projectID, storyID, branchID string) (agentsession.Selector, error) {
 	projectID, storyID, branchID = strings.TrimSpace(projectID), strings.TrimSpace(storyID), strings.TrimSpace(branchID)
 	if projectID == "" || storyID == "" {
@@ -252,23 +309,20 @@ func StoryBindingSelector(projectID, storyID, branchID string) (agentsession.Sel
 	return validatedBindingSelector(agentsession.Selector{Attributes: attributes})
 }
 
-// ForegroundProjectBindingSelectors returns the exact product profiles that
-// are owned by a foreground Project. Project-scoped AgentChat bindings are
-// intentionally excluded.
 func ForegroundProjectBindingSelectors(projectID string) ([]agentsession.Selector, error) {
 	projectID = strings.TrimSpace(projectID)
 	if projectID == "" {
 		return nil, ErrInvalidBinding
 	}
-	profiles := []struct{ kind, profile string }{
-		{bindingKindWriting, bindingProfileWriting},
-		{bindingKindWriting, bindingProfileImage},
-		{bindingKindGame, bindingProfileGame},
+	namespaces := []string{
+		agentSessionNamespacePrefix + bindingKindWriting + "." + bindingProfileWriting,
+		agentSessionNamespacePrefix + bindingKindWriting + "." + bindingProfileImage,
+		agentSessionNamespacePrefix + bindingKindGame + "." + bindingProfileGame,
 	}
-	selectors := make([]agentsession.Selector, 0, len(profiles))
-	for _, candidate := range profiles {
+	selectors := make([]agentsession.Selector, 0, len(namespaces))
+	for _, ns := range namespaces {
 		selector, err := validatedBindingSelector(agentsession.Selector{
-			Namespace:  agentSessionNamespacePrefix + candidate.kind + "." + candidate.profile,
+			Namespace:  ns,
 			Attributes: map[string]string{bindingLabelProject: projectID},
 		})
 		if err != nil {
@@ -296,9 +350,7 @@ func ProjectBindingSelector(projectID string) (agentsession.Selector, error) {
 	if projectID == "" {
 		return agentsession.Selector{}, ErrInvalidBinding
 	}
-	return validatedBindingSelector(agentsession.Selector{
-		Attributes: map[string]string{bindingLabelProject: projectID},
-	})
+	return validatedBindingSelector(agentsession.Selector{Attributes: map[string]string{bindingLabelProject: projectID}})
 }
 
 func validatedBindingSelector(selector agentsession.Selector) (agentsession.Selector, error) {
@@ -306,4 +358,32 @@ func validatedBindingSelector(selector agentsession.Selector) (agentsession.Sele
 		return agentsession.Selector{}, fmt.Errorf("%w: %v", ErrInvalidBinding, err)
 	}
 	return selector, nil
+}
+
+func SessionKeyForAgentSession(key agentsession.Key) (string, error) {
+	canonical, err := agentsession.CanonicalKey(key)
+	if err != nil {
+		return "", fmt.Errorf("derive provider cache key: %w", err)
+	}
+	return deriveSessionKey("agent-session", canonical), nil
+}
+
+func StandaloneSessionKey(cfg *config.Config, agentKind, source string) string {
+	projectScope := ""
+	if cfg != nil {
+		if projectScope = strings.TrimSpace(cfg.ProjectID); projectScope == "" {
+			projectScope = strings.TrimSpace(cfg.Workspace)
+		}
+	}
+	return deriveSessionKey("standalone", projectScope, strings.TrimSpace(agentKind), strings.TrimSpace(source))
+}
+
+func deriveSessionKey(parts ...string) string {
+	payload := make([]byte, 0, 256)
+	for _, part := range parts {
+		payload = binary.BigEndian.AppendUint32(payload, uint32(len(part)))
+		payload = append(payload, part...)
+	}
+	digest := sha256.Sum256(payload)
+	return sessionKeyPrefix + hex.EncodeToString(digest[:16])
 }

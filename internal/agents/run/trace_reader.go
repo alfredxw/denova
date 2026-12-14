@@ -1,6 +1,8 @@
 package agentrun
 
 import (
+	"bufio"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"os"
@@ -10,6 +12,8 @@ import (
 	"time"
 
 	workspacelayout "denova/internal/workspace"
+
+	publictools "github.com/alfredxw/denova/agent/tool/builtin"
 )
 
 const (
@@ -19,12 +23,16 @@ const (
 	maxRunTraceRecordBytes   = 64 * 1024 * 1024
 )
 
-// TraceLocation identifies the durable Project Store that owns Agent traces.
-// StateRoot is authoritative for registered Projects; Workspace remains a
-// read-only compatibility source for traces created before state migration.
 type TraceLocation struct {
 	Workspace string
 	StateRoot string
+}
+
+type RunTraceReference struct {
+	ID           string `json:"id"`
+	SessionID    string `json:"session_id"`
+	AgentName    string `json:"agent_name"`
+	ParentCallID string `json:"parent_call_id,omitempty"`
 }
 
 type RunTraceSummary struct {
@@ -76,8 +84,6 @@ type RunTrace struct {
 	Truncated bool              `json:"truncated"`
 }
 
-// RunTraceExport is the original JSONL trace file retained for support diagnosis.
-// It intentionally keeps every persisted record, unlike the bounded detail view.
 type RunTraceExport struct {
 	Filename string
 	Data     []byte
@@ -90,6 +96,8 @@ type RunTraceRecord struct {
 	Data      map[string]any `json:"data,omitempty"`
 }
 
+type RunTraceVisitor func(index int, record RunTraceRecord) error
+
 func ListRunTraces(location TraceLocation, limit int) ([]RunTraceSummary, error) {
 	dirs := runTraceDirs(location)
 	if len(dirs) == 0 {
@@ -98,11 +106,8 @@ func ListRunTraces(location TraceLocation, limit int) ([]RunTraceSummary, error)
 	if limit <= 0 {
 		limit = defaultRunTraceLimit
 	}
-	if limit > maxRunTraceLimit {
-		limit = maxRunTraceLimit
-	}
-	// The first directory is authoritative. Deduplication keeps its copy when
-	// the copy-only migration left the same Run ID in the legacy workspace.
+	limit = min(limit, maxRunTraceLimit)
+
 	filesByID := make(map[string]string)
 	for _, dir := range dirs {
 		entries, err := os.ReadDir(dir)
@@ -116,11 +121,10 @@ func ListRunTraces(location TraceLocation, limit int) ([]RunTraceSummary, error)
 			if entry.IsDir() || filepath.Ext(entry.Name()) != ".jsonl" {
 				continue
 			}
-			id := strings.TrimSuffix(entry.Name(), filepath.Ext(entry.Name()))
-			if _, exists := filesByID[id]; exists {
-				continue
+			id := strings.TrimSuffix(entry.Name(), ".jsonl")
+			if _, exists := filesByID[id]; !exists {
+				filesByID[id] = filepath.Join(dir, entry.Name())
 			}
-			filesByID[id] = filepath.Join(dir, entry.Name())
 		}
 	}
 	files := make([]string, 0, len(filesByID))
@@ -140,11 +144,9 @@ func ListRunTraces(location TraceLocation, limit int) ([]RunTraceSummary, error)
 	}
 	result := make([]RunTraceSummary, 0, len(files))
 	for _, file := range files {
-		trace, err := readRunTraceFile(file, defaultRunTraceRecordCap)
-		if err != nil {
-			continue
+		if trace, err := readRunTraceFile(file, defaultRunTraceRecordCap); err == nil {
+			result = append(result, trace.Summary)
 		}
-		result = append(result, trace.Summary)
 	}
 	return result, nil
 }
@@ -159,8 +161,6 @@ func ReadRunTrace(location TraceLocation, id string) (RunTrace, error) {
 		return RunTrace{}, err
 	}
 	for _, child := range trace.Summary.ChildRuns {
-		// Resolve explicit IDs, independently of catalog size and detail record
-		// caps. Read summaries only; never recursively expand a delegation tree.
 		summary, _, childErr := ScanRunTrace(location, child.ID, nil)
 		if childErr != nil {
 			if !os.IsNotExist(childErr) {
@@ -174,8 +174,6 @@ func ReadRunTrace(location TraceLocation, id string) (RunTrace, error) {
 	return trace, nil
 }
 
-// ExportRunTrace returns the complete persisted JSONL file for one run.
-// The caller owns any HTTP download behavior and must not expose arbitrary files.
 func ExportRunTrace(location TraceLocation, id string) (RunTraceExport, error) {
 	path, err := resolveRunTracePath(location, id)
 	if err != nil {
@@ -185,10 +183,15 @@ func ExportRunTrace(location TraceLocation, id string) (RunTraceExport, error) {
 	if err != nil {
 		return RunTraceExport{}, err
 	}
-	return RunTraceExport{
-		Filename: filepath.Base(path),
-		Data:     data,
-	}, nil
+	return RunTraceExport{Filename: filepath.Base(path), Data: data}, nil
+}
+
+func ScanRunTrace(location TraceLocation, id string, visit RunTraceVisitor) (RunTraceSummary, int, error) {
+	path, err := resolveRunTracePath(location, id)
+	if err != nil {
+		return RunTraceSummary{}, 0, err
+	}
+	return scanRunTraceFile(path, visit)
 }
 
 func resolveRunTracePath(location TraceLocation, id string) (string, error) {
@@ -220,9 +223,56 @@ func resolveRunTracePath(location TraceLocation, id string) (string, error) {
 	return "", notFound
 }
 
+func scanRunTraceFile(path string, visit RunTraceVisitor) (RunTraceSummary, int, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return RunTraceSummary{}, 0, err
+	}
+	defer file.Close()
+
+	var summary RunTraceSummary
+	total := 0
+	scanner := bufio.NewScanner(file)
+	scanner.Buffer(make([]byte, 0, 64*1024), maxRunTraceRecordBytes)
+	for scanner.Scan() {
+		var record RunTraceRecord
+		if err := json.Unmarshal(scanner.Bytes(), &record); err != nil {
+			continue
+		}
+		updateRunTraceSummary(&summary, record, path)
+		if visit != nil {
+			if err := visit(total, record); err != nil {
+				return RunTraceSummary{}, 0, fmt.Errorf("visit run trace record %d: %w", total, err)
+			}
+		}
+		total++
+	}
+	if err := scanner.Err(); err != nil {
+		return RunTraceSummary{}, 0, err
+	}
+	if summary.ID == "" {
+		summary.ID = strings.TrimSuffix(filepath.Base(path), ".jsonl")
+	}
+	if summary.Path == "" {
+		summary.Path = path
+	}
+	return summary, total, nil
+}
+
 func readRunTraceFile(path string, recordCap int) (RunTrace, error) {
-	trace := RunTrace{}
-	var tail []RunTraceRecord
+	var (
+		trace RunTrace
+		tail  []RunTraceRecord
+	)
+	tailCap := 0
+	if recordCap > 2 {
+		tailCap = recordCap - recordCap/2 - 1
+	}
+	trimTail := func() {
+		if len(tail) > tailCap {
+			tail = tail[len(tail)-tailCap:]
+		}
+	}
 	summary, totalRecords, err := scanRunTraceFile(path, func(_ int, record RunTraceRecord) error {
 		if recordCap <= 0 {
 			trace.Records = append(trace.Records, record)
@@ -230,9 +280,7 @@ func readRunTraceFile(path string, recordCap int) (RunTrace, error) {
 		}
 		if trace.Truncated {
 			tail = append(tail, record)
-			if tailCap := traceTailRecordCap(recordCap); len(tail) > tailCap {
-				tail = tail[len(tail)-tailCap:]
-			}
+			trimTail()
 			return nil
 		}
 		if len(trace.Records) < recordCap {
@@ -241,16 +289,9 @@ func readRunTraceFile(path string, recordCap int) (RunTrace, error) {
 		}
 		trace.Truncated = true
 		headCap := recordCap / 2
-		tailCap := traceTailRecordCap(recordCap)
-		tail = append(tail, trace.Records[headCap:]...)
-		if len(tail) > tailCap {
-			tail = tail[len(tail)-tailCap:]
-		}
+		tail = append(append(tail, trace.Records[headCap:]...), record)
 		trace.Records = trace.Records[:headCap]
-		tail = append(tail, record)
-		if tailCap := traceTailRecordCap(recordCap); len(tail) > tailCap {
-			tail = tail[len(tail)-tailCap:]
-		}
+		trimTail()
 		return nil
 	})
 	if err != nil {
@@ -258,29 +299,52 @@ func readRunTraceFile(path string, recordCap int) (RunTrace, error) {
 	}
 	trace.Summary = summary
 	if trace.Truncated {
-		omitted := totalRecords - len(trace.Records) - len(tail)
-		if omitted < 0 {
-			omitted = 0
-		}
+		omitted := max(0, totalRecords-len(trace.Records)-len(tail))
 		trace.Records = append(trace.Records, RunTraceRecord{
-			Type:      "trace_truncated_gap",
-			RunID:     trace.Summary.ID,
-			CreatedAt: trace.Summary.CreatedAt,
-			Data: map[string]any{
-				"omitted_records": omitted,
-				"record_cap":      recordCap,
-			},
+			Type: "trace_truncated_gap", RunID: trace.Summary.ID, CreatedAt: trace.Summary.CreatedAt,
+			Data: map[string]any{"omitted_records": omitted, "record_cap": recordCap},
 		})
 		trace.Records = append(trace.Records, tail...)
 	}
 	return trace, nil
 }
 
-func traceTailRecordCap(recordCap int) int {
-	if recordCap <= 2 {
-		return 0
+func TaskRunTraceReferences(result string) []RunTraceReference {
+	var response struct {
+		Results []struct {
+			Task *publictools.Task    `json:"task"`
+			Ref  *publictools.TaskRef `json:"ref"`
+		} `json:"results"`
 	}
-	return recordCap - recordCap/2 - 1
+	if json.Unmarshal([]byte(result), &response) != nil {
+		return nil
+	}
+	var references []RunTraceReference
+	for _, item := range response.Results {
+		ref := item.Ref
+		if ref == nil && item.Task != nil {
+			ref = &item.Task.Ref
+		}
+		if ref != nil && ref.Run != "" && ref.Session != "" {
+			references = append(references, RunTraceReference{ID: ref.Run, SessionID: ref.Session, AgentName: ref.Agent})
+		}
+	}
+	return references
+}
+
+func appendChildRunReference(summary *RunTraceSummary, child RunTraceReference) {
+	if child.ID == "" || child.ID == summary.ID {
+		return
+	}
+	for index, existing := range summary.ChildRuns {
+		if existing.ID == child.ID {
+			if existing.ParentCallID == "" {
+				summary.ChildRuns[index].ParentCallID = child.ParentCallID
+			}
+			return
+		}
+	}
+	summary.ChildRuns = append(summary.ChildRuns, child)
 }
 
 func updateRunTraceSummary(summary *RunTraceSummary, record RunTraceRecord, path string) {
@@ -300,13 +364,12 @@ func updateRunTraceSummary(summary *RunTraceSummary, record RunTraceRecord, path
 			AgentName: stringField(record.Data, "agent_name"), ParentCallID: stringField(record.Data, "parent_call_id"),
 		})
 	case "tool_output":
-		// Older traces already contain durable task.start receipts. Expose their
-		// exact child identity even when child diagnostics were never captured.
-		content, _ := record.Data["content"].(map[string]any)
-		if name := stringField(content, "tool_name"); name == "send" || name == "task" {
-			for _, child := range TaskRunTraceReferences(stringField(content, "result")) {
-				child.ParentCallID = stringField(content, "execution_id")
-				appendChildRunReference(summary, child)
+		if content, _ := record.Data["content"].(map[string]any); content != nil {
+			if name := stringField(content, "tool_name"); name == "send" || name == "task" {
+				for _, child := range TaskRunTraceReferences(stringField(content, "result")) {
+					child.ParentCallID = stringField(content, "execution_id")
+					appendChildRunReference(summary, child)
+				}
 			}
 		}
 	case "llm_input":
@@ -325,22 +388,20 @@ func updateRunTraceSummary(summary *RunTraceSummary, record RunTraceRecord, path
 	case "event":
 		summary.Events++
 	case "context_ledger":
-		summary.ContextParts += runTraceContextPartCount(record.Data)
+		if parts, ok := record.Data["parts"].([]any); ok {
+			summary.ContextParts += len(parts)
+		}
 		summary.Phase = "context_ready"
 	case "context_build":
 		summary.Phase = "context_ready"
 	case "run_context":
-		if value := stringField(record.Data, "story_id"); value != "" {
-			summary.StoryID = value
-		}
-		if value := stringField(record.Data, "branch_id"); value != "" {
-			summary.BranchID = value
-		}
-		if value := stringField(record.Data, "turn_id"); value != "" {
-			summary.TurnID = value
-		}
-		if value := stringField(record.Data, "maintenance_task"); value != "" {
-			summary.MaintenanceTask = value
+		for dst, key := range map[*string]string{
+			&summary.StoryID: "story_id", &summary.BranchID: "branch_id",
+			&summary.TurnID: "turn_id", &summary.MaintenanceTask: "maintenance_task",
+		} {
+			if value := stringField(record.Data, key); value != "" {
+				*dst = value
+			}
 		}
 	case "llm_call":
 		summary.LLMCalls++
@@ -348,49 +409,58 @@ func updateRunTraceSummary(summary *RunTraceSummary, record RunTraceRecord, path
 		summary.Phase = "model_running"
 	case "tool_decision":
 		summary.ToolCalls++
-		if runTraceToolDecisionInvalidArgs(record.Data) {
-			summary.InvalidToolArgs++
+		if decision, ok := record.Data["decision"].(map[string]any); ok {
+			reason := stringField(decision, "reason")
+			if strings.Contains(reason, "参数不是完整 JSON 对象") || strings.Contains(reason, "Tool arguments must be a complete JSON object") {
+				summary.InvalidToolArgs++
+			}
 		}
 		summary.Phase = "tool_running"
 	case "tool_execution":
-		status, truncated := runTraceToolExecutionStatus(record.Data)
-		switch status {
-		case "success":
-			summary.ToolSuccesses++
-		case "blocked":
-			summary.ToolBlocked++
-		case "error":
-			summary.ToolErrors++
+		if result, ok := record.Data["result"].(map[string]any); ok {
+			switch stringField(result, "status") {
+			case "success":
+				summary.ToolSuccesses++
+			case "blocked":
+				summary.ToolBlocked++
+			case "error":
+				summary.ToolErrors++
+			}
+			if truncated, _ := result["truncated"].(bool); truncated {
+				summary.ToolTruncated++
+			}
+			switch stringField(result, "domain_status") {
+			case "accepted":
+				summary.ToolDomainAccepted++
+			case "rejected":
+				summary.ToolDomainRejected++
+			case "pending":
+				summary.ToolDomainPending++
+			}
+			if diagnostics, ok := numericInt64Field(result, "domain_diagnostic_count"); ok {
+				summary.ToolDomainDiagnostics += int(diagnostics)
+			}
 		}
-		if truncated {
-			summary.ToolTruncated++
-		}
-		domainStatus, diagnosticCount := runTraceToolExecutionDomain(record.Data)
-		switch domainStatus {
-		case "accepted":
-			summary.ToolDomainAccepted++
-		case "rejected":
-			summary.ToolDomainRejected++
-		case "pending":
-			summary.ToolDomainPending++
-		}
-		summary.ToolDomainDiagnostics += diagnosticCount
 	case "mutations":
-		summary.Mutations += runTraceMutationCount(record.Data)
+		if mutations, ok := record.Data["mutations"].([]any); ok {
+			summary.Mutations += len(mutations)
+		}
 		summary.Phase = "verifying"
 	case "post_run_verification":
-		summary.VerificationStatus = runTraceVerificationStatus(record.Data)
+		if v, ok := record.Data["verification"].(map[string]any); ok {
+			summary.VerificationStatus = stringField(v, "status")
+		}
 		summary.Phase = "verified"
 	case "run_finished":
-		if status, _ := record.Data["status"].(string); status != "" {
+		if status := stringField(record.Data, "status"); status != "" {
 			summary.Status = status
 		}
-		if reason, _ := record.Data["reason"].(string); reason != "" {
+		if reason := stringField(record.Data, "reason"); reason != "" {
 			summary.Reason = reason
 		}
 		summary.Phase = "finished"
 	case "agent_run":
-		if status, _ := record.Data["status"].(string); status != "" {
+		if status := stringField(record.Data, "status"); status != "" {
 			summary.Status = status
 		}
 		if duration, ok := numericInt64Field(record.Data, "duration_ms"); ok {
@@ -409,14 +479,16 @@ func runTraceAddLLMTokenUsage(summary *RunTraceSummary, data map[string]any) {
 	if summary == nil {
 		return
 	}
-	attrs := runTraceAttrs(data)
-	prompt, _ := numericIntField(attrs, "prompt_tokens")
-	cached, _ := numericIntField(attrs, "cached_prompt_tokens")
-	uncached, hasUncached := numericIntField(attrs, "uncached_prompt_tokens")
+	attrs, _ := data["attrs"].(map[string]any)
+	read := func(src map[string]any) (int, int, int, bool) {
+		p, _ := numericInt64Field(src, "prompt_tokens")
+		c, _ := numericInt64Field(src, "cached_prompt_tokens")
+		u, hasU := numericInt64Field(src, "uncached_prompt_tokens")
+		return int(p), int(c), int(u), hasU
+	}
+	prompt, cached, uncached, hasUncached := read(attrs)
 	if prompt == 0 && cached == 0 && !hasUncached {
-		prompt, _ = numericIntField(data, "prompt_tokens")
-		cached, _ = numericIntField(data, "cached_prompt_tokens")
-		uncached, hasUncached = numericIntField(data, "uncached_prompt_tokens")
+		prompt, cached, uncached, hasUncached = read(data)
 	}
 	if prompt <= 0 && cached <= 0 && uncached <= 0 {
 		return
@@ -430,66 +502,6 @@ func runTraceAddLLMTokenUsage(summary *RunTraceSummary, data map[string]any) {
 	if summary.PromptTokens > 0 {
 		summary.CacheHitRate = roundRatio(float64(summary.CachedPromptTokens) / float64(summary.PromptTokens))
 	}
-}
-
-func runTraceAttrs(data map[string]any) map[string]any {
-	if data == nil {
-		return nil
-	}
-	attrs, _ := data["attrs"].(map[string]any)
-	return attrs
-}
-
-func runTraceContextPartCount(data map[string]any) int {
-	parts, ok := data["parts"].([]any)
-	if !ok {
-		return 0
-	}
-	return len(parts)
-}
-
-func runTraceMutationCount(data map[string]any) int {
-	mutations, ok := data["mutations"].([]any)
-	if !ok {
-		return 0
-	}
-	return len(mutations)
-}
-
-func runTraceToolDecisionInvalidArgs(data map[string]any) bool {
-	decision, ok := data["decision"].(map[string]any)
-	if !ok {
-		return false
-	}
-	reason := stringField(decision, "reason")
-	return strings.Contains(reason, "参数不是完整 JSON 对象") ||
-		strings.Contains(reason, "Tool arguments must be a complete JSON object")
-}
-
-func runTraceToolExecutionStatus(data map[string]any) (string, bool) {
-	result, ok := data["result"].(map[string]any)
-	if !ok {
-		return "", false
-	}
-	truncated, _ := result["truncated"].(bool)
-	return stringField(result, "status"), truncated
-}
-
-func runTraceToolExecutionDomain(data map[string]any) (string, int) {
-	result, ok := data["result"].(map[string]any)
-	if !ok {
-		return "", 0
-	}
-	diagnostics, _ := numericIntField(result, "domain_diagnostic_count")
-	return stringField(result, "domain_status"), diagnostics
-}
-
-func runTraceVerificationStatus(data map[string]any) string {
-	verification, ok := data["verification"].(map[string]any)
-	if !ok {
-		return ""
-	}
-	return stringField(verification, "status")
 }
 
 func numericInt64Field(data map[string]any, key string) (int64, bool) {
@@ -508,11 +520,6 @@ func numericInt64Field(data map[string]any, key string) (int64, bool) {
 	}
 }
 
-func numericIntField(data map[string]any, key string) (int, bool) {
-	value, ok := numericInt64Field(data, key)
-	return int(value), ok
-}
-
 func stringField(data map[string]any, key string) string {
 	if data == nil {
 		return ""
@@ -522,11 +529,10 @@ func stringField(data map[string]any, key string) string {
 }
 
 func primaryRunTraceDir(location TraceLocation) string {
-	dirs := runTraceDirs(location)
-	if len(dirs) == 0 {
-		return ""
+	if dirs := runTraceDirs(location); len(dirs) > 0 {
+		return dirs[0]
 	}
-	return dirs[0]
+	return ""
 }
 
 func runTraceDirs(location TraceLocation) []string {

@@ -1,8 +1,11 @@
 package agentrun
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -11,11 +14,17 @@ import (
 	"time"
 
 	agenttool "denova/internal/agents/tool"
+
+	"github.com/alfredxw/denova/agent/model/providers"
+	agentschema "github.com/alfredxw/denova/agent/schema"
 )
 
-// Ledger is a durable JSONL trace for one Agent loop run. Normal records retain
-// bounded metadata; Developer Mode can additionally persist exact model-visible
-// content in the same permission-restricted file.
+const (
+	traceContentSource  = "agent model boundary"
+	traceToolSource     = "agent tool boundary"
+	traceContentPurpose = "developer trajectory inspection"
+)
+
 type Ledger struct {
 	mu   sync.Mutex
 	id   string
@@ -35,24 +44,22 @@ type ContentMetrics struct {
 	Chars int `json:"chars"`
 }
 
-// TraceSink is the durable destination for structured Agent trace spans.
-// The default implementation is the local run ledger; external exporters can
-// adapt this interface without changing Agent execution.
 type TraceSink interface {
 	RecordTraceSpan(span TraceSpanRecord) error
 }
 
+type TraceContentSink interface {
+	RecordTraceContent(record TraceContentRecord) error
+}
+
 func NewLedger(workspace string, policy LedgerPolicy) (*Ledger, error) {
-	return NewLedgerWithOptions(workspace, policy, Options{})
+	return newLedger(workspace, policy, Options{}, "")
 }
 
 func NewLedgerWithOptions(workspace string, policy LedgerPolicy, options Options) (*Ledger, error) {
 	return newLedger(workspace, policy, options, "")
 }
 
-// NewLedgerForRun creates the bounded local trace for an execution identity
-// already assigned by the public Agent lifecycle. The filename and every
-// record use that same ID so conversation links resolve without translation.
 func NewLedgerForRun(workspace string, policy LedgerPolicy, options Options, runID string) (*Ledger, error) {
 	return newLedger(workspace, policy, options, runID)
 }
@@ -100,17 +107,10 @@ func newLedger(workspace string, policy LedgerPolicy, options Options, runID str
 	}
 	ledger := &Ledger{id: id, path: path, file: file}
 	if err := ledger.Record("run_created", map[string]any{
-		"project_id":       options.ProjectID,
-		"task_id":          options.TaskID,
-		"agent_kind":       options.AgentKind,
-		"agent_name":       options.RootAgentName,
-		"session_id":       options.SessionID,
-		"review_thread_id": options.ReviewThreadID,
-		"story_id":         options.StoryID,
-		"branch_id":        options.BranchID,
-		"turn_id":          options.TurnID,
-		"maintenance_task": options.MaintenanceTask,
-		"mode":             options.Mode,
+		"project_id": options.ProjectID, "task_id": options.TaskID, "agent_kind": options.AgentKind,
+		"agent_name": options.RootAgentName, "session_id": options.SessionID, "review_thread_id": options.ReviewThreadID,
+		"story_id": options.StoryID, "branch_id": options.BranchID, "turn_id": options.TurnID,
+		"maintenance_task": options.MaintenanceTask, "mode": options.Mode,
 	}); err != nil {
 		_ = file.Close()
 		return nil, err
@@ -141,10 +141,7 @@ func (l *Ledger) RecordEvent(ev Event) error {
 	if !ok {
 		return nil
 	}
-	return l.writeRecord("event", map[string]any{
-		"event_type": ev.Type,
-		"event_data": data,
-	})
+	return l.writeRecord("event", map[string]any{"event_type": ev.Type, "event_data": data})
 }
 
 func (l *Ledger) RecordToolDecision(decision agenttool.Decision) error {
@@ -152,29 +149,18 @@ func (l *Ledger) RecordToolDecision(decision agenttool.Decision) error {
 		return nil
 	}
 	safe := map[string]any{
-		"tool_name":           decision.ToolName,
-		"provider_call_id":    decision.ProviderCallID,
-		"execution_id":        decision.ExecutionID,
-		"source":              decision.Source,
-		"capability":          decision.Capability,
-		"action":              decision.Action,
-		"mutation_scope":      decision.MutationScope,
-		"post_check":          decision.PostCheck,
-		"args_bytes":          decision.ArgsBytes,
-		"args_complete":       decision.ArgsComplete,
-		"model_finish_reason": decision.ModelFinishReason,
+		"tool_name": decision.ToolName, "provider_call_id": decision.ProviderCallID,
+		"execution_id": decision.ExecutionID, "source": decision.Source, "capability": decision.Capability,
+		"action": decision.Action, "mutation_scope": decision.MutationScope, "post_check": decision.PostCheck,
+		"args_bytes": decision.ArgsBytes, "args_complete": decision.ArgsComplete, "model_finish_reason": decision.ModelFinishReason,
 	}
 	if reasonClass := ErrorClass(decision.Reason); reasonClass != "" {
 		safe["reason_class"] = reasonClass
 		if reasonClass == "invalid_arguments" {
-			// Keep the stable compatibility marker consumed by RunTraceSummary;
-			// never retain the provider/model supplied diagnostic itself.
 			safe["reason"] = "Tool arguments must be a complete JSON object"
 		}
 	}
-	return l.writeRecord("tool_decision", map[string]any{
-		"decision": compactLedgerMap(safe),
-	})
+	return l.writeRecord("tool_decision", map[string]any{"decision": compactLedgerMap(safe)})
 }
 
 func (l *Ledger) RecordToolExecution(result agenttool.ExecutionRecord) error {
@@ -182,33 +168,19 @@ func (l *Ledger) RecordToolExecution(result agenttool.ExecutionRecord) error {
 		return nil
 	}
 	safe := map[string]any{
-		"tool_name":               result.ToolName,
-		"provider_call_id":        result.ProviderCallID,
-		"execution_id":            result.ExecutionID,
-		"status":                  result.Status,
-		"synthetic_reason":        result.SyntheticReason,
-		"domain_status":           result.DomainStatus,
-		"domain_diagnostic_count": result.DomainDiagnosticCount,
-		"retry_modules":           result.RetryModules,
-		"capability":              result.Capability,
-		"original_bytes":          result.OriginalBytes,
-		"returned_bytes":          result.ReturnedBytes,
-		"truncated":               result.Truncated,
-		"args_bytes":              result.ArgsBytes,
-		"args_complete":           result.ArgsComplete,
-		"model_finish_reason":     result.ModelFinishReason,
-		"review_status":           result.ReviewStatus,
-		"apply_state":             result.ApplyState,
-		"mutation_receipt_schema": result.MutationReceiptSchema,
-		"lore_item_count":         len(result.LoreItemIDs),
-		"deleted_lore_item_count": len(result.DeletedLoreItemIDs),
+		"tool_name": result.ToolName, "provider_call_id": result.ProviderCallID, "execution_id": result.ExecutionID,
+		"status": result.Status, "synthetic_reason": result.SyntheticReason, "domain_status": result.DomainStatus,
+		"domain_diagnostic_count": result.DomainDiagnosticCount, "retry_modules": result.RetryModules,
+		"capability": result.Capability, "original_bytes": result.OriginalBytes, "returned_bytes": result.ReturnedBytes,
+		"truncated": result.Truncated, "args_bytes": result.ArgsBytes, "args_complete": result.ArgsComplete,
+		"model_finish_reason": result.ModelFinishReason, "review_status": result.ReviewStatus,
+		"apply_state": result.ApplyState, "mutation_receipt_schema": result.MutationReceiptSchema,
+		"lore_item_count": len(result.LoreItemIDs), "deleted_lore_item_count": len(result.DeletedLoreItemIDs),
 	}
 	if errorClass := ErrorClass(result.Error); errorClass != "" {
 		safe["error_class"] = errorClass
 	}
-	return l.writeRecord("tool_execution", map[string]any{
-		"result": compactLedgerMap(safe),
-	})
+	return l.writeRecord("tool_execution", map[string]any{"result": compactLedgerMap(safe)})
 }
 
 func (l *Ledger) RecordMutations(mutations []agenttool.Mutation) error {
@@ -218,15 +190,11 @@ func (l *Ledger) RecordMutations(mutations []agenttool.Mutation) error {
 	safe := make([]map[string]any, 0, len(mutations))
 	for _, mutation := range mutations {
 		safe = append(safe, compactLedgerMap(map[string]any{
-			"tool_name":      mutation.ToolName,
-			"source":         mutation.Source,
-			"mutation_scope": mutation.MutationScope,
-			"post_check":     mutation.PostCheck,
+			"tool_name": mutation.ToolName, "source": mutation.Source,
+			"mutation_scope": mutation.MutationScope, "post_check": mutation.PostCheck,
 		}))
 	}
-	return l.writeRecord("mutations", map[string]any{
-		"mutations": safe,
-	})
+	return l.writeRecord("mutations", map[string]any{"mutations": safe})
 }
 
 func (l *Ledger) RecordVerification(verification agenttool.Verification) error {
@@ -235,17 +203,12 @@ func (l *Ledger) RecordVerification(verification agenttool.Verification) error {
 	}
 	checks := make([]map[string]any, 0, len(verification.Checks))
 	for _, check := range verification.Checks {
-		checks = append(checks, compactLedgerMap(map[string]any{
-			"type":   check.Type,
-			"status": check.Status,
-		}))
+		checks = append(checks, compactLedgerMap(map[string]any{"type": check.Type, "status": check.Status}))
 	}
 	return l.writeRecord("post_run_verification", map[string]any{
 		"verification": compactLedgerMap(map[string]any{
-			"status":        verification.Status,
-			"checks":        checks,
-			"warning_count": len(verification.Warnings),
-			"mutations":     verification.Mutations,
+			"status": verification.Status, "checks": checks,
+			"warning_count": len(verification.Warnings), "mutations": verification.Mutations,
 		}),
 	})
 }
@@ -254,16 +217,21 @@ func (l *Ledger) RecordTraceSpan(span TraceSpanRecord) error {
 	if l == nil {
 		return nil
 	}
-	span.Name = strings.TrimSpace(span.Name)
-	if span.Name == "" {
+	if span.Name = strings.TrimSpace(span.Name); span.Name == "" {
 		span.Name = "trace_span"
 	}
-	return l.writeRecord(span.Name, l.traceSpanData(span))
+	data := map[string]any{
+		"trace_id": strings.TrimSpace(span.TraceID), "span_id": strings.TrimSpace(span.SpanID),
+		"parent_span_id": strings.TrimSpace(span.ParentSpanID), "name": span.Name,
+		"status": strings.TrimSpace(span.Status), "started_at": span.StartedAt,
+		"ended_at": span.EndedAt, "duration_ms": span.DurationMS, "attrs": sanitizeTraceAttrs(span.Attrs),
+	}
+	if span.Error != "" {
+		data["error_class"] = ErrorClass(span.Error)
+	}
+	return l.writeRecord(span.Name, compactLedgerMap(data))
 }
 
-// RecordTraceContent persists opt-in developer content without applying the
-// metadata sanitizer. This method is only called after the global Developer
-// Mode content gate has been checked at a model or tool boundary.
 func (l *Ledger) RecordTraceContent(record TraceContentRecord) error {
 	if l == nil {
 		return nil
@@ -272,23 +240,17 @@ func (l *Ledger) RecordTraceContent(record TraceContentRecord) error {
 	if recordType != "llm_input" && recordType != "llm_output" && recordType != "tool_output" {
 		return fmt.Errorf("unsupported trace content record type %q", recordType)
 	}
-	data := map[string]any{
-		"trace_id": strings.TrimSpace(record.TraceID),
-		"span_id":  strings.TrimSpace(record.SpanID),
-		"call_id":  strings.TrimSpace(record.CallID),
-		"content":  record.Payload,
-	}
-	return l.writeRecord(recordType, data)
+	return l.writeRecord(recordType, map[string]any{
+		"trace_id": strings.TrimSpace(record.TraceID), "span_id": strings.TrimSpace(record.SpanID),
+		"call_id": strings.TrimSpace(record.CallID), "content": record.Payload,
+	})
 }
 
 func (l *Ledger) RecordFinish(status, reason string, generatedBytes int) error {
 	if l == nil {
 		return nil
 	}
-	data := map[string]any{
-		"status":          strings.TrimSpace(status),
-		"generated_bytes": generatedBytes,
-	}
+	data := map[string]any{"status": strings.TrimSpace(status), "generated_bytes": generatedBytes}
 	if reasonClass := ErrorClass(reason); reasonClass != "" {
 		data["reason_class"] = reasonClass
 	}
@@ -305,20 +267,14 @@ func (l *Ledger) writeRecord(recordType string, data map[string]any) error {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	record := runLedgerRecord{
-		Type:      recordType,
-		RunID:     l.id,
-		CreatedAt: time.Now().UTC(),
-		Data:      compactLedgerMap(data),
-	}
-	encoded, err := json.Marshal(record)
+	encoded, err := json.Marshal(runLedgerRecord{
+		Type: recordType, RunID: l.id, CreatedAt: time.Now().UTC(), Data: compactLedgerMap(data),
+	})
 	if err != nil {
 		return err
 	}
-	if _, err := l.file.Write(append(encoded, '\n')); err != nil {
-		return err
-	}
-	return nil
+	_, err = l.file.Write(append(encoded, '\n'))
+	return err
 }
 
 func (l *Ledger) Close() error {
@@ -332,44 +288,12 @@ func (l *Ledger) Close() error {
 	return err
 }
 
-func (l *Ledger) traceSpanData(span TraceSpanRecord) map[string]any {
-	attrs := sanitizeTraceAttrs(span.Attrs)
-	data := map[string]any{
-		"trace_id":       strings.TrimSpace(span.TraceID),
-		"span_id":        strings.TrimSpace(span.SpanID),
-		"parent_span_id": strings.TrimSpace(span.ParentSpanID),
-		"name":           strings.TrimSpace(span.Name),
-		"status":         strings.TrimSpace(span.Status),
-		"started_at":     span.StartedAt,
-		"ended_at":       span.EndedAt,
-		"duration_ms":    span.DurationMS,
-		"attrs":          attrs,
-	}
-	if span.Error != "" {
-		data["error_class"] = ErrorClass(span.Error)
-	}
-	return compactLedgerMap(data)
-}
-
-func shouldRecordRunLedgerEvent(eventType string) bool {
-	switch strings.TrimSpace(eventType) {
-	case "tool_call", "tool_target", "tool_result", "token_usage", "error", "aborted",
-		"context_cleanup", "context_compaction", "context_normalizer":
-		return true
-	default:
-		return false
-	}
-}
-
 func sanitizeRunLedgerEvent(event Event) (map[string]any, bool) {
 	eventType := strings.TrimSpace(event.Type)
-	if !shouldRecordRunLedgerEvent(eventType) {
-		return nil, false
-	}
 	data := normalizeLedgerData(event.Data)
 	switch eventType {
 	case "tool_call", "tool_target", "tool_result":
-		keys := []string{
+		out := selectLedgerFields(data,
 			"run_id", "agent_kind", "agent_name", "root_agent_name", "sub_agent_session_id",
 			"id", "provider_call_id", "name", "index", "source", "mutation_scope", "post_check",
 			"max_result_bytes", "status", "synthetic_reason", "model_truncated", "display_truncated",
@@ -377,8 +301,7 @@ func sanitizeRunLedgerEvent(event Event) (map[string]any, bool) {
 			"tool_result_context_value", "tool_result_recovery_kind", "artifact_count",
 			"artifact_persist_attempted", "artifact_persist_complete", "artifact_persist_failure_count",
 			"artifact_reread_count",
-		}
-		out := selectLedgerFields(data, keys...)
+		)
 		if args, ok := data["args"].(string); ok {
 			out["args_bytes"] = len(args)
 		}
@@ -410,15 +333,13 @@ func sanitizeRunLedgerEvent(event Event) (map[string]any, bool) {
 		appendLedgerErrorClass(out, data, "error")
 		return compactLedgerMap(out), true
 	case "context_compaction":
-		if strings.EqualFold(strings.TrimSpace(stringLedgerField(data, "status")), "delta") {
-			// Streaming checkpoint text is transient UI data, not durable telemetry.
+		if status, _ := data["status"].(string); strings.EqualFold(strings.TrimSpace(status), "delta") {
 			return nil, false
 		}
 		out := selectLedgerFields(data,
 			"phase", "status", "attempt", "estimated_tokens_before", "observed_prompt_tokens",
 			"observed_estimate_tokens", "tokens_before", "projected_tokens_before",
-			"reserved_completion_tokens", "reserved_tool_result_tokens", "tokens_after",
-			"projected_tokens_after",
+			"reserved_completion_tokens", "reserved_tool_result_tokens", "tokens_after", "projected_tokens_after",
 			"context_window_tokens", "strategy", "threshold", "trigger_reason", "recovery_band",
 			"recovery_target_tokens", "recovery_band_met", "degraded", "target_ratio", "epoch",
 			"source_message_count", "message_count_before", "message_count_after", "skipped_reason",
@@ -450,8 +371,7 @@ func sanitizeDirectRunLedgerRecord(recordType string, data map[string]any) map[s
 			"plan_mode", "writing_skill", "message_bytes", "message_chars",
 		)
 		if metrics, ok := data["message"].(ContentMetrics); ok {
-			out["message_bytes"] = metrics.Bytes
-			out["message_chars"] = metrics.Chars
+			out["message_bytes"], out["message_chars"] = metrics.Bytes, metrics.Chars
 		}
 		return compactLedgerMap(out)
 	case "parent_run":
@@ -471,8 +391,7 @@ func sanitizeDirectRunLedgerRecord(recordType string, data map[string]any) map[s
 
 func sanitizeTraceAttrs(attrs map[string]any) map[string]any {
 	out := selectLedgerFields(attrs,
-		"project_id", "agent_kind", "source", "mode", "model", "call_id", "provider_request_id", "finish_reason",
-		"ttft_ms",
+		"project_id", "agent_kind", "source", "mode", "model", "call_id", "provider_request_id", "finish_reason", "ttft_ms",
 		"attempt", "message_count", "tool_count", "history_messages", "context_parts", "message_chars",
 		"agent_message_chars", "plan_mode", "writing_skill", "prompt_tokens", "cached_prompt_tokens",
 		"uncached_prompt_tokens", "completion_tokens", "reasoning_tokens", "total_tokens", "generated_bytes",
@@ -567,20 +486,15 @@ func compactLedgerMap(data map[string]any) map[string]any {
 
 func appendLedgerErrorClass(out, data map[string]any, keys ...string) {
 	for _, key := range keys {
-		value, _ := data[key].(string)
-		if class := ErrorClass(value); class != "" {
-			out["error_class"] = class
-			return
+		if value, _ := data[key].(string); value != "" {
+			if class := ErrorClass(value); class != "" {
+				out["error_class"] = class
+				return
+			}
 		}
 	}
 }
 
-func stringLedgerField(data map[string]any, key string) string {
-	value, _ := data[key].(string)
-	return value
-}
-
-// ErrorClass reduces an unrestricted diagnostic to a bounded telemetry class.
 func ErrorClass(value string) string {
 	value = strings.ToLower(strings.TrimSpace(value))
 	if value == "" {
@@ -624,19 +538,14 @@ func pruneRunTraceFiles(dir string, retention int, keepPath string) {
 		if entry.IsDir() || filepath.Ext(entry.Name()) != ".jsonl" {
 			continue
 		}
-		path := filepath.Join(dir, entry.Name())
-		info, err := entry.Info()
-		if err != nil {
-			continue
+		if info, err := entry.Info(); err == nil {
+			files = append(files, traceFile{path: filepath.Join(dir, entry.Name()), modTime: info.ModTime()})
 		}
-		files = append(files, traceFile{path: path, modTime: info.ModTime()})
 	}
 	if len(files) <= retention {
 		return
 	}
-	sort.Slice(files, func(i, j int) bool {
-		return files[i].modTime.After(files[j].modTime)
-	})
+	sort.Slice(files, func(i, j int) bool { return files[i].modTime.After(files[j].modTime) })
 	keepPath = filepath.Clean(keepPath)
 	kept := 0
 	for _, file := range files {
@@ -646,4 +555,90 @@ func pruneRunTraceFiles(dir string, retention int, keepPath string) {
 		}
 		_ = os.Remove(file.path)
 	}
+}
+
+func emitTraceContent(span *Span, recordType, callID string, payload map[string]any) {
+	if span == nil || span.sink == nil || !traceRuntimeConfigSnapshot().CaptureContent {
+		return
+	}
+	sink, ok := span.sink.(TraceContentSink)
+	if !ok {
+		return
+	}
+	record := TraceContentRecord{
+		TraceID: span.span.TraceID, SpanID: span.span.SpanID,
+		CallID: strings.TrimSpace(callID), Type: recordType, Payload: payload,
+	}
+	if err := sink.RecordTraceContent(record); err != nil {
+		slog.ErrorContext(context.Background(), fmt.Sprintf(
+			"[agent-trace] developer content write failed record_type=%s call_id=%s error_class=%s",
+			record.Type, record.CallID, ErrorClass(err.Error()),
+		))
+	}
+}
+
+func recordLLMInputTraceContent(span *Span, callID string, cfg providers.ModelConfig, messages []*agentschema.Message, tools []*agentschema.ToolInfo) {
+	emitTraceContent(span, "llm_input", callID, map[string]any{
+		"source": traceContentSource, "purpose": traceContentPurpose, "model_config": modelInputLogConfig(cfg),
+		"message_count": len(messages), "tool_count": len(tools), "messages": messages, "tools": modelInputLogTools(tools),
+	})
+}
+
+func recordLLMOutputTraceContent(span *Span, callID string, message *agentschema.Message, runErr error) {
+	payload := map[string]any{
+		"source": traceContentSource, "purpose": traceContentPurpose, "status": "success", "message": message,
+	}
+	if runErr != nil {
+		payload["status"], payload["error_class"] = "error", ErrorClass(runErr.Error())
+	}
+	emitTraceContent(span, "llm_output", callID, payload)
+}
+
+func recordToolOutputTraceContent(span *Span, result agenttool.ExecutionRecord) {
+	callID := strings.TrimSpace(result.ProviderCallID)
+	if callID == "" {
+		callID = strings.TrimSpace(result.ExecutionID)
+	}
+	emitTraceContent(span, "tool_output", callID, map[string]any{
+		"source": traceToolSource, "purpose": traceContentPurpose, "tool_name": result.ToolName,
+		"provider_call_id": result.ProviderCallID, "execution_id": result.ExecutionID, "status": result.Status,
+		"result": result.Result, "error": result.Error, "original_bytes": result.OriginalBytes,
+		"returned_bytes": result.ReturnedBytes, "truncated": result.Truncated,
+	})
+}
+
+func toolNamesFromCalls(calls []agentschema.ToolCall) []string {
+	if len(calls) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(calls))
+	seen := make(map[string]struct{}, len(calls))
+	for _, call := range calls {
+		name := strings.TrimSpace(call.Function.Name)
+		if name == "" {
+			continue
+		}
+		if _, exists := seen[name]; !exists {
+			seen[name] = struct{}{}
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+func uncachedPromptTokens(promptTokens, cachedPromptTokens int) int {
+	if promptTokens <= 0 || cachedPromptTokens >= promptTokens {
+		return 0
+	}
+	if cachedPromptTokens <= 0 {
+		return promptTokens
+	}
+	return promptTokens - cachedPromptTokens
+}
+
+func roundRatio(value float64) float64 {
+	if value <= 0 {
+		return 0
+	}
+	return math.Round(value*10000) / 10000
 }
