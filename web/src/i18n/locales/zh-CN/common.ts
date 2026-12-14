@@ -61,7 +61,6 @@ export default {
   'common.words': '{{count}} 字',
   'common.chapters': '{{count}} 章',
   'common.messages': '{{count}} 条消息',
-  'common.items': '{{count}} 项',
   'common.logId': '日志 ID',
   'common.backendUnavailable.title': '无法连接 Denova',
   'common.backendUnavailable.description': '请检查此设备的网络及 Denova 服务所在设备的连接，然后重试。',

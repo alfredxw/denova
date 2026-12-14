@@ -61,7 +61,6 @@ export default {
   'common.words': '{{count}} words',
   'common.chapters': '{{count}} chapters',
   'common.messages': '{{count}} messages',
-  'common.items': '{{count}} items',
   'common.logId': 'Log ID',
   'common.backendUnavailable.title': 'Unable to connect to Denova',
   'common.backendUnavailable.description': 'Check this device’s network and the connection to the device running Denova, then try again.',
