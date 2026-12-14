@@ -530,12 +530,10 @@ func TestLocalWorkspaceGlobAndGrep(t *testing.T) {
 		t.Fatal(err)
 	}
 	matches, err := workspace.Glob(context.Background(), GlobRequest{
-		Paths: []string{"**/*.md", "empty-*"}, Hidden: true, Gitignore: true, Limit: 20,
+		Paths: []string{"**/*.md"}, Hidden: true, Gitignore: true, Limit: 20,
 	})
 	if err != nil || strings.Contains(strings.Join(matches.Entries, "\n"), "ignored.md") ||
-		strings.Contains(strings.Join(matches.Entries, "\n"), "empty-ignored") ||
-		!containsTestString(matches.Entries, ".hidden.md") || !containsTestString(matches.Entries, "chapters/one.md") ||
-		!containsTestString(matches.Entries, "empty-visible/") {
+		!containsTestString(matches.Entries, ".hidden.md") || !containsTestString(matches.Entries, "chapters/one.md") {
 		t.Fatalf("glob = %#v, %v", matches, err)
 	}
 	ignored, err := workspace.Glob(context.Background(), GlobRequest{
@@ -545,13 +543,13 @@ func TestLocalWorkspaceGlobAndGrep(t *testing.T) {
 		t.Fatalf("glob without gitignore = %#v, %v", ignored, err)
 	}
 	firstGlobPage, err := workspace.Glob(context.Background(), GlobRequest{
-		Paths: []string{"**/*.md", "empty-*"}, Hidden: true, Gitignore: true, Limit: 1,
+		Paths: []string{"**/*.md"}, Hidden: true, Gitignore: true, Limit: 1,
 	})
 	if err != nil || len(firstGlobPage.Entries) != 1 || !firstGlobPage.Truncated || firstGlobPage.NextCursor == "" {
 		t.Fatalf("first glob page = %#v, %v", firstGlobPage, err)
 	}
 	secondGlobPage, err := workspace.Glob(context.Background(), GlobRequest{
-		Paths: []string{"**/*.md", "empty-*"}, Hidden: true, Gitignore: true, Limit: 1, Cursor: firstGlobPage.NextCursor,
+		Paths: []string{"**/*.md"}, Hidden: true, Gitignore: true, Limit: 1, Cursor: firstGlobPage.NextCursor,
 	})
 	if err != nil || len(secondGlobPage.Entries) != 1 || secondGlobPage.Entries[0] == firstGlobPage.Entries[0] {
 		t.Fatalf("second glob page = %#v, %v", secondGlobPage, err)
@@ -565,57 +563,56 @@ func TestLocalWorkspaceGlobAndGrep(t *testing.T) {
 	}
 	externalPattern := filepath.ToSlash(filepath.Join(external, "**", "*.md"))
 	externalMatches, err := workspace.Glob(context.Background(), GlobRequest{
-		Paths: []string{externalPattern, filepath.Join(external, "empty-reference")}, Hidden: true, Gitignore: true, Limit: 20,
+		Paths: []string{externalPattern}, Hidden: true, Gitignore: true, Limit: 20,
 	})
 	wantExternalFile := filepath.ToSlash(filepath.Join(external, "references", "style.md"))
-	wantExternalDirectory := filepath.ToSlash(filepath.Join(external, "empty-reference")) + "/"
-	if err != nil || !containsTestString(externalMatches.Entries, wantExternalFile) ||
-		!containsTestString(externalMatches.Entries, wantExternalDirectory) {
+	if err != nil || !containsTestString(externalMatches.Entries, wantExternalFile) {
 		t.Fatalf("external glob = %#v, %v", externalMatches, err)
 	}
-	grepCommand := "rg -C 1 dragon"
-	content, err := workspace.Grep(context.Background(), GrepRequest{Command: grepCommand})
+	grepReq := GrepRequest{Pattern: "dragon", Context: 1, Gitignore: true}
+	content, err := workspace.Grep(context.Background(), grepReq)
 	if err != nil || len(content.Entries) != 1 || !content.Truncated || content.NextCursor == "" {
 		t.Fatalf("first grep page = %#v, %v", content, err)
 	}
 	if !strings.Contains(content.Entries[0], "dragon") || !strings.Contains(content.Entries[0], "opening") {
 		t.Fatalf("grep split a logical context block: %#v", content.Entries)
 	}
-	next, err := workspace.Grep(context.Background(), GrepRequest{Command: grepCommand, Cursor: content.NextCursor})
+	grepReqNext := grepReq
+	grepReqNext.Cursor = content.NextCursor
+	next, err := workspace.Grep(context.Background(), grepReqNext)
 	if err != nil || len(next.Entries) != 1 || next.Entries[0] == content.Entries[0] {
 		t.Fatalf("second grep page = %#v, %v", next, err)
 	}
-	if _, err := workspace.Grep(context.Background(), GrepRequest{Command: "rg different", Cursor: content.NextCursor}); err == nil || !strings.Contains(err.Error(), "does not belong") {
+	if _, err := workspace.Grep(context.Background(), GrepRequest{Pattern: "different", Gitignore: true, Cursor: content.NextCursor}); err == nil || !strings.Contains(err.Error(), "does not belong") {
 		t.Fatalf("cursor was accepted for a different query: %v", err)
 	}
-	hidden, err := workspace.Grep(context.Background(), GrepRequest{Command: "rg 'hidden dragon'"})
+	hidden, err := workspace.Grep(context.Background(), GrepRequest{Pattern: "hidden dragon", Gitignore: true})
 	if err != nil || len(hidden.Entries) != 0 {
-		t.Fatalf("grep should use native hidden-file defaults: result=%#v err=%v", hidden, err)
+		t.Fatalf("grep should skip hidden files by default: result=%#v err=%v", hidden, err)
 	}
-	hidden, err = workspace.Grep(context.Background(), GrepRequest{Command: "rg --hidden 'hidden dragon'"})
+	hidden, err = workspace.Grep(context.Background(), GrepRequest{Pattern: "hidden dragon", Hidden: true, Gitignore: true})
 	if err != nil || len(hidden.Entries) != 1 || !strings.Contains(hidden.Entries[0], ".hidden.md") {
-		t.Fatalf("grep --hidden = %#v, %v", hidden, err)
+		t.Fatalf("grep hidden = %#v, %v", hidden, err)
 	}
 	unpaged := mustOpenTestWorkspace(t, root)
-	files, err := unpaged.Grep(context.Background(), GrepRequest{Command: "rg -l dragon"})
+	files, err := unpaged.Grep(context.Background(), GrepRequest{Pattern: "dragon", OutputMode: "files_with_matches", Gitignore: true})
 	if err != nil || strings.Join(files.Entries, ",") != "chapters/one.md,chapters/two.md" {
 		t.Fatalf("grep files mode = %#v, %v", files, err)
 	}
-	scoped, err := unpaged.Grep(context.Background(), GrepRequest{Command: "rg dragon chapters"})
-	// Like native rg, an explicit path overrides ignore rules within that path.
+	scoped, err := unpaged.Grep(context.Background(), GrepRequest{Pattern: "dragon", Paths: []string{"chapters"}, Gitignore: true})
 	if err != nil || len(scoped.Entries) != 3 {
-		t.Fatalf("grep native positional path = %#v, %v", scoped, err)
+		t.Fatalf("grep scoped path = %#v, %v", scoped, err)
 	}
-	leadingDash, err := unpaged.Grep(context.Background(), GrepRequest{Command: "rg -- '-dragon' chapters"})
+	leadingDash, err := unpaged.Grep(context.Background(), GrepRequest{Pattern: "-dragon", Paths: []string{"chapters"}, Gitignore: true})
 	if err != nil || len(leadingDash.Entries) != 1 || !strings.Contains(leadingDash.Entries[0], "-dragon") {
-		t.Fatalf("grep delimiter pattern = %#v, %v", leadingDash, err)
+		t.Fatalf("grep leading-dash pattern = %#v, %v", leadingDash, err)
 	}
-	counts, err := unpaged.Grep(context.Background(), GrepRequest{Command: "rg --count-matches dragon"})
+	counts, err := unpaged.Grep(context.Background(), GrepRequest{Pattern: "dragon", OutputMode: "count", Gitignore: true})
 	if err != nil || strings.Join(counts.Entries, ",") != "chapters/one.md:1,chapters/two.md:1" {
 		t.Fatalf("grep count mode = %#v, %v", counts, err)
 	}
 	externalGrep, err := unpaged.Grep(context.Background(), GrepRequest{
-		Command: "rg -n dragon -- " + quoteCanonicalGrepWord(filepath.Join(external, "references")),
+		Pattern: "dragon", Paths: []string{filepath.Join(external, "references")}, Gitignore: true,
 	})
 	if err != nil || len(externalGrep.Entries) != 1 || !strings.Contains(externalGrep.Entries[0], wantExternalFile) ||
 		!strings.Contains(externalGrep.Entries[0], "external dragon style") {
@@ -631,14 +628,14 @@ func TestLocalWorkspaceGrepUsesConfiguredRipgrep(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	matches, err := workspace.Grep(context.Background(), GrepRequest{Command: "rg dragon"})
+	matches, err := workspace.Grep(context.Background(), GrepRequest{Pattern: "dragon", Gitignore: true})
 	if err != nil || strings.Join(matches.Entries, "\n") != "chapters/one.md" {
 		t.Fatalf("grep = %#v, %v", matches, err)
 	}
 }
 
 func TestGrepCursorSupportsLargeContinuationOffsets(t *testing.T) {
-	request := GrepRequest{Command: "rg dragon"}
+	request := GrepRequest{Pattern: "dragon", Gitignore: true}
 	cursor, err := encodeGrepCursor(grepCursorState{Offset: 50_000, Prefix: "prefix"}, request)
 	if err != nil {
 		t.Fatal(err)
@@ -651,21 +648,17 @@ func TestGrepCursorSupportsLargeContinuationOffsets(t *testing.T) {
 
 func TestGrepUsesDeterministicPathOrdering(t *testing.T) {
 	workspace := mustOpenTestWorkspace(t, t.TempDir())
-	command, err := workspace.compileGrepCommand("rg dragon")
-	if err != nil {
-		t.Fatal(err)
-	}
-	args := grepArguments(command.stages[0], false)
+	args := workspace.buildGrepArgs(normalizeGrepRequest(GrepRequest{Pattern: "dragon", Gitignore: true}), nil)
 	if !containsTestString(args, "--sort=path") || !containsTestString(args, "--path-separator=/") {
 		t.Fatalf("grep args are not deterministically sorted: %v", args)
 	}
 	if containsTestString(args, "--hidden") {
-		t.Fatalf("grep should preserve native hidden-file defaults: %v", args)
+		t.Fatalf("grep should skip hidden files by default: %v", args)
 	}
 }
 
 func TestSearchProjectionBudgetsEnvelopeAndRewritesCursor(t *testing.T) {
-	request := normalizeGrepRequest(GrepRequest{Command: "rg dragon"})
+	request := normalizeGrepRequest(GrepRequest{Pattern: "dragon", Gitignore: true})
 	initial := grepCursorState{Offset: 7, Prefix: "previous-prefix"}
 	entries := []string{
 		strings.Repeat("a", 220), strings.Repeat("b", 220), strings.Repeat("c", 220),
@@ -738,8 +731,8 @@ func TestSearchToolsPublishNewStrictInterfaces(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := grepSchema.Properties.Get("command"); !ok || !containsTestString(grepSchema.Required, "command") {
-		t.Fatalf("grep command schema = %#v", grepSchema)
+	if _, ok := grepSchema.Properties.Get("pattern"); !ok || !containsTestString(grepSchema.Required, "pattern") {
+		t.Fatalf("grep pattern schema = %#v", grepSchema)
 	}
 	if _, ok := grepSchema.Properties.Get("cursor"); !ok {
 		t.Fatalf("grep cursor schema = %#v", grepSchema)
@@ -749,16 +742,6 @@ func TestSearchToolsPublishNewStrictInterfaces(t *testing.T) {
 		!strings.Contains(descriptionSchema.Description, "same language as the user's current input") {
 		t.Fatalf("grep description schema = %#v; required=%#v", descriptionSchema, grepSchema.Required)
 	}
-	commandSchema, _ := grepSchema.Properties.Get("command")
-	if !strings.Contains(commandSchema.Description, "Always use rg, not grep") ||
-		!strings.Contains(commandSchema.Description, "never add head, tail") {
-		t.Fatalf("grep command guidance = %q", commandSchema.Description)
-	}
-	for _, removed := range []string{"pattern", "paths", "mode", "case_sensitive", "gitignore", "context_before", "context_after", "limit"} {
-		if _, ok := grepSchema.Properties.Get(removed); ok {
-			t.Fatalf("grep schema still exposes removed field %q: %#v", removed, grepSchema)
-		}
-	}
 	if glob.Descriptor.ResultRecoveryKind != agentschema.ToolResultRecoveryRerun || grep.Descriptor.ResultRecoveryKind != agentschema.ToolResultRecoveryRerun {
 		t.Fatalf("search result recovery = glob:%q grep:%q", glob.Descriptor.ResultRecoveryKind, grep.Descriptor.ResultRecoveryKind)
 	}
@@ -767,7 +750,7 @@ func TestSearchToolsPublishNewStrictInterfaces(t *testing.T) {
 	}
 	legacyIdentity := toolsetIdentity("tools.grep", searcher.Identity())
 	if grep.ImplementationIdentity.ConfigHash == legacyIdentity.ConfigHash {
-		t.Fatal("grep implementation identity did not rotate with the command contract")
+		t.Fatal("grep implementation identity did not rotate with the structured contract")
 	}
 	if _, err := glob.Tool.Run(context.Background(), `{"paths":["chapters/**/*.md"],"hidden":false,"gitignore":false,"limit":5}`); err != nil {
 		t.Fatal(err)
@@ -775,20 +758,17 @@ func TestSearchToolsPublishNewStrictInterfaces(t *testing.T) {
 	if searcher.glob.Hidden || searcher.glob.Gitignore || searcher.glob.Limit != 5 {
 		t.Fatalf("glob request = %#v", searcher.glob)
 	}
-	if _, err := grep.Tool.Run(context.Background(), `{"command":"rg -i -l dragon -- chapters"}`); err != nil {
+	if _, err := grep.Tool.Run(context.Background(), `{"pattern":"dragon","path":"chapters","ignore_case":true,"output_mode":"files_with_matches"}`); err != nil {
 		t.Fatal(err)
 	}
-	if searcher.grep.Command != "rg -i -l dragon -- chapters" {
+	if searcher.grep.Pattern != "dragon" || !searcher.grep.IgnoreCase || searcher.grep.OutputMode != "files_with_matches" || len(searcher.grep.Paths) != 1 || searcher.grep.Paths[0] != "chapters" {
 		t.Fatalf("grep request = %#v", searcher.grep)
 	}
 	if _, err := glob.Tool.Run(context.Background(), `{"pattern":"legacy"}`); err == nil {
 		t.Fatal("glob accepted the removed pattern/path interface")
 	}
-	if _, err := grep.Tool.Run(context.Background(), `{"pattern":"legacy"}`); err == nil {
-		t.Fatal("grep accepted the removed structured interface")
-	}
-	if _, err := grep.Tool.Run(context.Background(), `{"command":"rg dragon","output_mode":"content"}`); err != nil {
-		t.Fatalf("grep rejected a harmless unknown parameter: %v", err)
+	if _, err := grep.Tool.Run(context.Background(), `{"command":"rg legacy"}`); err == nil {
+		t.Fatal("grep accepted the removed command-string interface")
 	}
 }
 
@@ -1320,9 +1300,6 @@ func TestWorkspaceDirectoryAndIgnoreScansEnforceAggregateBudgets(t *testing.T) {
 	defer root.Close()
 	if _, err := readFilesystemDirectory(context.Background(), root, ".", &filesystemScanBudget{entries: maxFilesystemScanEntries}); err == nil {
 		t.Fatal("directory scan exceeded its aggregate entry budget")
-	}
-	if _, err := readFilesystemIgnorePatterns(context.Background(), root, ".", nil, &filesystemIgnoreBudget{bytes: maxFilesystemIgnoreBytes}); err == nil {
-		t.Fatal("ignore scan exceeded its aggregate byte budget")
 	}
 }
 

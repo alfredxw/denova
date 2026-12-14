@@ -105,11 +105,24 @@ function renderGlobOutput(props: ToolDetailRenderProps) {
 }
 
 function renderGrepInput({ input, rawInput }: ToolDetailRenderProps) {
-  const command = stringValue(input.command) || rawInput
+  const pattern = stringValue(input.pattern)
+  const paths = [stringValue(input.path), ...stringArray(input.paths)].filter(Boolean)
+  const command = stringValue(input.command)
+  const primary = pattern
+    ? (paths.length > 0 ? `${pattern}\n${paths.join('\n')}` : pattern)
+    : (command || rawInput)
   return (
     <DetailStack className="space-y-1.5">
-      <DetailPre className="text-[var(--nova-text)]"><LinkifyWorkspacePaths text={command} /></DetailPre>
-      <MetaLine items={[fieldMeta('cursor', input.cursor)]} />
+      <DetailPre className="text-[var(--nova-text)]"><LinkifyWorkspacePaths text={primary} /></DetailPre>
+      <MetaLine items={[
+        fieldMeta('glob', input.glob),
+        fieldMeta('type', input.type),
+        fieldMeta('output_mode', input.output_mode),
+        numericMeta('context', input.context),
+        booleanMeta('ignore_case', input.ignore_case),
+        booleanMeta('fixed_strings', input.fixed_strings),
+        fieldMeta('cursor', input.cursor),
+      ]} />
     </DetailStack>
   )
 }

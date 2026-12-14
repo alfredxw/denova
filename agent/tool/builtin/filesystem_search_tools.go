@@ -23,15 +23,24 @@ type GlobRequest struct {
 	Cursor    string
 }
 
-// GrepRequest describes one bounded, command-shaped ripgrep search. Command
-// uses Denova's literal rg grammar; it is never passed through a shell.
+// GrepRequest describes one bounded structured ripgrep search.
 type GrepRequest struct {
-	Command string
-	Cursor  string
+	Pattern      string   `json:"pattern"`
+	Paths        []string `json:"paths,omitempty"`
+	Glob         string   `json:"glob,omitempty"`
+	Type         string   `json:"type,omitempty"`
+	IgnoreCase   bool     `json:"ignore_case,omitempty"`
+	FixedStrings bool     `json:"fixed_strings,omitempty"`
+	Context      int      `json:"context,omitempty"`
+	OutputMode   string   `json:"output_mode,omitempty"`
+	Hidden       bool     `json:"hidden,omitempty"`
+	Gitignore    bool     `json:"gitignore,omitempty"`
+	Limit        int      `json:"limit,omitempty"`
+	Cursor       string   `json:"cursor,omitempty"`
 }
 
 // SearchResult is shared by glob and grep without leaking local process
-// details into the model-visible Interface.
+// details into the model-visible interface.
 type SearchResult struct {
 	Entries    []string
 	Truncated  bool
@@ -39,32 +48,20 @@ type SearchResult struct {
 	Warnings   []string
 }
 
-// GlobSearcher is the reusable local path-discovery seam. Identity covers the
-// default Project, search policy, and implementation semantics.
+// GlobSearcher is the reusable local path-discovery seam.
 type GlobSearcher interface {
 	Identity() agentschema.CapabilityIdentity
 	Glob(context.Context, GlobRequest) (SearchResult, error)
 }
 
-// GrepSearcher is the reusable local text-search seam. Identity covers the
-// default Project, search policy, and implementation semantics. The interface
-// is deliberately separate from GlobSearcher because command compilation and
-// logical result pagination are grep-specific responsibilities.
+// GrepSearcher is the reusable local text-search seam.
 type GrepSearcher interface {
 	Identity() agentschema.CapabilityIdentity
 	Grep(context.Context, GrepRequest) (SearchResult, error)
 }
 
-// grepExecutionFingerprinter lets the built-in workspace preserve canonical
-// cursor identity when the generic tool projection, rather than the searcher,
-// is the layer that truncates a complete result. It stays private so custom
-// GrepSearcher implementations keep the small public interface above.
-type grepExecutionFingerprinter interface {
-	grepExecutionFingerprint(GrepRequest) (string, error)
-}
-
 // Searcher composes both search capabilities for hosts that expose one
-// workspace adapter. Tool factories depend on the narrower interface above.
+// workspace adapter.
 type Searcher interface {
 	GlobSearcher
 	GrepSearcher
@@ -78,8 +75,7 @@ type globInput struct {
 	Cursor    string   `json:"cursor,omitempty" jsonschema_description:"Opaque continuation cursor returned by an earlier identical glob call."`
 }
 
-// Glob defines multi-path local filesystem discovery. Directory reading remains the
-// responsibility of read; glob only answers path-pattern questions.
+// Glob defines multi-path local filesystem discovery.
 func Glob(searcher GlobSearcher, options ...DefinitionOption) (agenttool.ToolDefinition, error) {
 	if searcher == nil {
 		return agenttool.ToolDefinition{}, errors.New("glob GlobSearcher is nil")
@@ -112,14 +108,47 @@ func Glob(searcher GlobSearcher, options ...DefinitionOption) (agenttool.ToolDef
 }
 
 type grepInput struct {
-	Command     string `json:"command" jsonschema:"minLength=3,maxLength=65536" jsonschema_description:"A literal ripgrep command using native rg syntax. Always use rg, not grep. This is not a shell command: only | between rg stages is supported; never add head, tail, redirects, substitutions, or shell control syntax. Paths may be Project-relative or absolute local paths and remain subject to permission. Examples: rg -n 'TODO|FIXME' agent internal; rg -l -g '*.go' 'OpenWorkspace' .; rg -C 2 'failed' internal."`
-	Description string `json:"description,omitempty" jsonschema:"maxLength=256" jsonschema_description:"Brief user-facing search intent. Use the same language as the user's current input. Do not repeat the command."`
-	Cursor      string `json:"cursor,omitempty" jsonschema:"maxLength=8192" jsonschema_description:"Opaque next_cursor returned by the same normalized grep command."`
+	Pattern      string   `json:"pattern" jsonschema:"minLength=1,maxLength=8192" jsonschema_description:"Regular expression pattern to search for (or literal text when fixed_strings is true)."`
+	Path         string   `json:"path,omitempty" jsonschema_description:"Optional single Project-relative or absolute file or directory path to search."`
+	Paths        []string `json:"paths,omitempty" jsonschema_description:"Optional list of Project-relative or absolute file or directory paths to search. Defaults to the current Project root."`
+	Glob         string   `json:"glob,omitempty" jsonschema_description:"Optional ripgrep file glob filter, e.g. '*.go', '*.md', or '!*.test.ts'."`
+	Type         string   `json:"type,omitempty" jsonschema_description:"Optional ripgrep file type filter, e.g. 'go', 'ts', 'md'."`
+	IgnoreCase   bool     `json:"ignore_case,omitempty" jsonschema_description:"Perform case-insensitive matching."`
+	FixedStrings bool     `json:"fixed_strings,omitempty" jsonschema_description:"Treat pattern as a literal string rather than a regular expression."`
+	Context      int      `json:"context,omitempty" jsonschema:"minimum=0,maximum=20" jsonschema_description:"Lines of surrounding context before and after each match (content mode only)."`
+	OutputMode   string   `json:"output_mode,omitempty" jsonschema:"enum=content,enum=files_with_matches,enum=count" jsonschema_description:"Output format: 'content' (default, file:line:text), 'files_with_matches' (paths only), or 'count' (match count per file)."`
+	Hidden       bool     `json:"hidden,omitempty" jsonschema_description:"Include dot-prefixed hidden files; defaults to false."`
+	Gitignore    *bool    `json:"gitignore,omitempty" jsonschema_description:"Respect .gitignore rules; defaults to true."`
+	Limit        int      `json:"limit,omitempty" jsonschema:"minimum=1" jsonschema_description:"Maximum returned entries; defaults to the filesystem search policy."`
+	Description  string   `json:"description,omitempty" jsonschema:"maxLength=256" jsonschema_description:"Brief user-facing search intent in the same language as the user's current input."`
+	Cursor       string   `json:"cursor,omitempty" jsonschema:"maxLength=8192" jsonschema_description:"Opaque next_cursor returned by an earlier identical grep call."`
 }
 
-const grepToolContractVersion = 3
+func (input grepInput) toRequest() GrepRequest {
+	paths := make([]string, 0, len(input.Paths)+1)
+	if trimmed := strings.TrimSpace(input.Path); trimmed != "" {
+		paths = append(paths, trimmed)
+	}
+	paths = append(paths, input.Paths...)
+	return normalizeGrepRequest(GrepRequest{
+		Pattern:      input.Pattern,
+		Paths:        paths,
+		Glob:         input.Glob,
+		Type:         input.Type,
+		IgnoreCase:   input.IgnoreCase,
+		FixedStrings: input.FixedStrings,
+		Context:      input.Context,
+		OutputMode:   input.OutputMode,
+		Hidden:       input.Hidden,
+		Gitignore:    boolDefault(input.Gitignore, true),
+		Limit:        input.Limit,
+		Cursor:       input.Cursor,
+	})
+}
 
-// Grep defines bounded local text search using a controlled rg command.
+const grepToolContractVersion = 4
+
+// Grep defines bounded local text search using structured ripgrep parameters.
 func Grep(searcher GrepSearcher, options ...DefinitionOption) (agenttool.ToolDefinition, error) {
 	if searcher == nil {
 		return agenttool.ToolDefinition{}, errors.New("grep GrepSearcher is nil")
@@ -130,8 +159,8 @@ func Grep(searcher GrepSearcher, options ...DefinitionOption) (agenttool.ToolDef
 	descriptor := readDescriptor(options...)
 	descriptor.ResultRecoveryKind = agentschema.ToolResultRecoveryRerun
 	descriptor.Presentation = agenttool.UniformToolPresentation(agenttool.ToolPresentationSearch)
-	tool, err := agenttool.InferTool("grep", `Search local text with native rg syntax. Always write rg, not grep. Commands run directly without a shell; only rg-to-rg pipelines are accepted. Use rg flags such as -l, -c, -g, and -C instead of head, tail, redirects, or shell control syntax. Relative paths use the current Project; absolute local paths remain subject to permission. Results are deterministic and bounded; continue a partial result with next_cursor.`, func(ctx context.Context, input grepInput) (agentschema.ToolResult, error) {
-		request := normalizeGrepRequest(GrepRequest{Command: input.Command, Cursor: input.Cursor})
+	tool, err := agenttool.InferTool("grep", `Search local text with ripgrep using structured parameters. Relative paths use the current Project; absolute local paths remain subject to permission. Results are deterministic and bounded; continue a partial result with next_cursor.`, func(ctx context.Context, input grepInput) (agentschema.ToolResult, error) {
+		request := input.toRequest()
 		result, err := searcher.Grep(ctx, request)
 		if err != nil {
 			return agentschema.ToolResult{}, err
@@ -142,14 +171,7 @@ func Grep(searcher GrepSearcher, options ...DefinitionOption) (agenttool.ToolDef
 		}
 		return searchToolResult("grep", result, descriptor.MaxResultBytes, func(returned int) (string, error) {
 			if fingerprint == "" {
-				if provider, ok := searcher.(grepExecutionFingerprinter); ok {
-					fingerprint, err = provider.grepExecutionFingerprint(request)
-					if err != nil {
-						return "", err
-					}
-				} else {
-					fingerprint = grepRequestFingerprint(request)
-				}
+				fingerprint = grepRequestFingerprint(request)
 			}
 			next := grepCursorState{
 				Offset: state.Offset + returned,
@@ -341,7 +363,7 @@ func encodeGrepCursor(state grepCursorState, request GrepRequest) (string, error
 
 func encodeGrepCursorFingerprint(state grepCursorState, fingerprint string) (string, error) {
 	cursor := grepCursor{
-		Version: 3, Offset: state.Offset, Prefix: state.Prefix,
+		Version: 4, Offset: state.Offset, Prefix: state.Prefix,
 		Fingerprint: fingerprint,
 	}
 	encoded, err := json.Marshal(cursor)
@@ -376,7 +398,7 @@ func parseGrepCursor(value string) (grepCursor, error) {
 		return grepCursor{}, errors.New("grep cursor is invalid")
 	}
 	var cursor grepCursor
-	if err := json.Unmarshal(decoded, &cursor); err != nil || cursor.Version != 3 || cursor.Offset < 0 || strings.TrimSpace(cursor.Fingerprint) == "" ||
+	if err := json.Unmarshal(decoded, &cursor); err != nil || cursor.Version != 4 || cursor.Offset < 0 || strings.TrimSpace(cursor.Fingerprint) == "" ||
 		(cursor.Offset == 0 && cursor.Prefix != "") || (cursor.Offset > 0 && cursor.Prefix == "") {
 		return grepCursor{}, errors.New("grep cursor is invalid")
 	}
@@ -409,33 +431,11 @@ func grepProjectionCursor(request GrepRequest, result SearchResult) (grepCursorS
 
 func grepRequestFingerprint(request GrepRequest) string {
 	request.Cursor = ""
+	request.Limit = 0
 	encoded, _ := json.Marshal(struct {
-		Policy  int         `json:"policy"`
-		Request GrepRequest `json:"request"`
-	}{Policy: grepCommandPolicyVersion, Request: request})
-	digest := sha256.Sum256(encoded)
-	return hex.EncodeToString(digest[:16])
-}
-
-func grepCommandFingerprint(command compiledGrepCommand) string {
-	type stageFingerprint struct {
-		Args          []string       `json:"args"`
-		Paths         []string       `json:"paths"`
-		Mode          grepOutputMode `json:"mode"`
-		ContextBefore int            `json:"context_before"`
-		ContextAfter  int            `json:"context_after"`
-	}
-	stages := make([]stageFingerprint, len(command.stages))
-	for index, stage := range command.stages {
-		stages[index] = stageFingerprint{
-			Args: append([]string(nil), stage.args...), Paths: append([]string(nil), stage.paths...),
-			Mode: stage.mode, ContextBefore: stage.contextBefore, ContextAfter: stage.contextAfter,
-		}
-	}
-	encoded, _ := json.Marshal(struct {
-		Policy int                `json:"policy"`
-		Stages []stageFingerprint `json:"stages"`
-	}{Policy: grepCommandPolicyVersion, Stages: stages})
+		Contract int         `json:"contract"`
+		Request  GrepRequest `json:"request"`
+	}{Contract: grepToolContractVersion, Request: request})
 	digest := sha256.Sum256(encoded)
 	return hex.EncodeToString(digest[:16])
 }

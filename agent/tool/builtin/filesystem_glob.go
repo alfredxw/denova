@@ -108,13 +108,6 @@ func (workspace *LocalWorkspace) Glob(ctx context.Context, request GlobRequest) 
 		if err := workspace.scanGlobFiles(ctx, request, domain, limits.MaxResultBytes, add); err != nil {
 			return SearchResult{}, err
 		}
-		stoppedEarly, err := workspace.addGlobDirectories(ctx, request, domain, add)
-		if err != nil {
-			return SearchResult{}, err
-		}
-		if stoppedEarly {
-			return SearchResult{}, errors.New("glob directory scan stopped before producing a stable page")
-		}
 	}
 	visible := min(limit, len(matches))
 	outputBytes := 0

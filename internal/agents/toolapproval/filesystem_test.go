@@ -107,7 +107,7 @@ func TestFilesystemReadRuleIsSharedByReadGlobAndGrepWithinExactRoot(t *testing.T
 	}{
 		{name: "read", arguments: marshalFilesystemTestArguments(t, map[string]any{"path": filepath.Join(external, "one.md")})},
 		{name: "glob", arguments: marshalFilesystemTestArguments(t, map[string]any{"paths": []string{filepath.Join(external, "one.md")}})},
-		{name: "grep", arguments: marshalFilesystemTestArguments(t, map[string]any{"command": "rg dragon -- " + filesystemTestShellWord(external)})},
+		{name: "grep", arguments: marshalFilesystemTestArguments(t, map[string]any{"pattern": "dragon", "path": external})},
 	} {
 		decision := request(call.name, call.arguments, []config.AgentApprovalRule{rule})
 		if decision.Action != ActionAllow || decision.RuleID != "remembered_filesystem_read" {

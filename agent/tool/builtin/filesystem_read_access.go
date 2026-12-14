@@ -209,11 +209,11 @@ func PlanFilesystemRead(projectRoot, toolName, arguments string) (FilesystemRead
 		if err := json.Unmarshal([]byte(arguments), &input); err != nil {
 			return FilesystemReadPlan{}, true, fmt.Errorf("decode grep access: %w", err)
 		}
-		command, err := workspace.compileGrepCommand(input.Command)
+		_, _, plan, err := workspace.resolveGrepPaths(input.toRequest().Paths)
 		if err != nil {
 			return FilesystemReadPlan{}, true, err
 		}
-		return normalizeFilesystemReadPlan(command.access), true, nil
+		return plan, true, nil
 	default:
 		return FilesystemReadPlan{}, false, nil
 	}

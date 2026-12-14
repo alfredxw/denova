@@ -6,46 +6,61 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 )
 
-// Grep compiles and executes one controlled rg command, then applies a stable
-// cursor to complete logical records. The model-visible command never reaches
-// a shell, and the implementation stops the process as soon as one additional
-// record proves that the bounded page is partial.
+// Grep runs ripgrep directly with fixed, safe flags derived from structured
+// request parameters (never invoking a shell), and paginates deterministic
+// logical entries with a stable continuation cursor.
 func (workspace *LocalWorkspace) Grep(ctx context.Context, request GrepRequest) (SearchResult, error) {
 	if workspace == nil || workspace.Root() == "" {
 		return SearchResult{}, errors.New("grep workspace is not configured")
 	}
 	request = normalizeGrepRequest(request)
-	command, err := workspace.compileGrepCommand(request.Command)
+	if request.Pattern == "" {
+		return SearchResult{}, errors.New("grep pattern is required")
+	}
+	switch request.OutputMode {
+	case "", "content", "files_with_matches", "count":
+	default:
+		return SearchResult{}, fmt.Errorf("unsupported grep output_mode %q", request.OutputMode)
+	}
+	if request.Context < 0 || request.Context > 20 {
+		return SearchResult{}, fmt.Errorf("grep context %d must be between 0 and 20", request.Context)
+	}
+	resolvedPaths, warnings, _, err := workspace.resolveGrepPaths(request.Paths)
 	if err != nil {
 		return SearchResult{}, err
 	}
-	fingerprint := grepCommandFingerprint(command)
+	args := workspace.buildGrepArgs(request, resolvedPaths)
+	fingerprint := grepRequestFingerprint(request)
 	cursor, err := decodeGrepCursorFingerprint(request.Cursor, fingerprint)
 	if err != nil {
 		return SearchResult{}, err
 	}
+
 	limits := workspace.Limits()
-	limit := limits.DefaultDirectoryItems
-	capacity := min(limit, limits.MaxResultBytes)
-	if capacity < limits.MaxResultBytes {
-		capacity++
+	limit := request.Limit
+	if limit <= 0 {
+		limit = limits.DefaultDirectoryItems
 	}
-	seen := make(map[string]struct{}, capacity)
-	entries := make([]string, 0, min(limit, capacity))
+	entries := make([]string, 0, min(limit, 64))
+	seen := make(map[string]struct{}, min(limit, 64))
 	eligible, outputBytes := 0, 0
-	truncated := false
-	oversizedEntry := false
+	truncated, oversizedEntry, cursorStale := false, false, false
 	prefix := ""
 	prefixVerified := cursor.Offset == 0
-	cursorStale := false
 
 	consume := func(entry string) bool {
 		entry = normalizeGrepEntry(entry)
+		if entry == "" {
+			return true
+		}
 		if _, duplicate := seen[entry]; duplicate {
 			return true
 		}
@@ -81,7 +96,8 @@ func (workspace *LocalWorkspace) Grep(ctx context.Context, request GrepRequest) 
 		return true
 	}
 
-	stopped, err := workspace.runGrepCommand(ctx, command, limits.MaxResultBytes, consume)
+	groupsContext := (request.OutputMode == "" || request.OutputMode == "content") && request.Context > 0
+	stopped, err := workspace.runRipgrep(ctx, args, groupsContext, limits.MaxResultBytes, consume)
 	if err != nil {
 		return SearchResult{}, err
 	}
@@ -92,9 +108,9 @@ func (workspace *LocalWorkspace) Grep(ctx context.Context, request GrepRequest) 
 		truncated = true
 	}
 	if oversizedEntry {
-		return SearchResult{}, fmt.Errorf("grep result block exceeds the %d-byte result limit; reduce context or narrow the command", limits.MaxResultBytes)
+		return SearchResult{}, fmt.Errorf("grep result block exceeds the %d-byte result limit; reduce context or narrow the search", limits.MaxResultBytes)
 	}
-	result := SearchResult{Entries: entries, Truncated: truncated, Warnings: command.warnings}
+	result := SearchResult{Entries: entries, Truncated: truncated, Warnings: warnings}
 	if truncated {
 		next := grepCursorState{
 			Offset: cursor.Offset + len(entries),
@@ -109,206 +125,234 @@ func (workspace *LocalWorkspace) Grep(ctx context.Context, request GrepRequest) 
 	return result, nil
 }
 
-func (workspace *LocalWorkspace) grepExecutionFingerprint(request GrepRequest) (string, error) {
-	command, err := workspace.compileGrepCommand(normalizeGrepRequest(request).Command)
-	if err != nil {
-		return "", err
+func (workspace *LocalWorkspace) resolveGrepPaths(inputs []string) ([]string, []string, FilesystemReadPlan, error) {
+	if len(inputs) == 0 {
+		return nil, nil, FilesystemReadPlan{}, nil
 	}
-	return grepCommandFingerprint(command), nil
+	resolved := make([]string, 0, len(inputs))
+	seen := make(map[string]struct{}, len(inputs))
+	var warnings []string
+	var plan FilesystemReadPlan
+	for _, raw := range inputs {
+		value := strings.TrimSpace(raw)
+		if value == "" {
+			continue
+		}
+		target, err := workspace.resolveReadPath(value, true)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				warnings = append(warnings, fmt.Sprintf("skipped missing grep path: %s", filepath.ToSlash(value)))
+				continue
+			}
+			return nil, nil, FilesystemReadPlan{}, err
+		}
+		execPath := target.relative
+		if target.scope == FilesystemScopeExternal {
+			execPath = target.absolute
+			plan.External = append(plan.External, readGrant(target))
+		} else if execPath == "" {
+			execPath = "."
+		}
+		if _, dup := seen[execPath]; dup {
+			continue
+		}
+		seen[execPath] = struct{}{}
+		resolved = append(resolved, execPath)
+	}
+	if len(resolved) == 0 {
+		if len(inputs) == 1 {
+			return nil, nil, FilesystemReadPlan{}, fmt.Errorf("grep path %q does not exist", inputs[0])
+		}
+		return nil, nil, FilesystemReadPlan{}, errors.New("none of the requested grep paths exists")
+	}
+	return resolved, warnings, normalizeFilesystemReadPlan(plan), nil
 }
 
-func (workspace *LocalWorkspace) runGrepCommand(
+func (workspace *LocalWorkspace) buildGrepArgs(request GrepRequest, resolvedPaths []string) []string {
+	args := []string{
+		"--no-config", "--no-messages", "--no-require-git",
+		"--no-ignore-global", "--no-ignore-parent", "--color=never",
+		"--path-separator=/", "--sort=path", "--glob", "!.git/**",
+	}
+	if request.Hidden {
+		args = append(args, "--hidden")
+	}
+	if !request.Gitignore {
+		args = append(args, "--no-ignore")
+	}
+	if request.IgnoreCase {
+		args = append(args, "--ignore-case")
+	}
+	if request.FixedStrings {
+		args = append(args, "--fixed-strings")
+	}
+	if request.Glob != "" {
+		args = append(args, "--glob", request.Glob)
+	}
+	if request.Type != "" {
+		args = append(args, "--type", request.Type)
+	}
+	switch request.OutputMode {
+	case "files_with_matches":
+		args = append(args, "--files-with-matches")
+	case "count":
+		args = append(args, "--count-matches")
+	default:
+		args = append(args, "--line-number", "--with-filename", "--no-heading")
+		if request.Context > 0 {
+			args = append(args, "--context", strconv.Itoa(request.Context))
+		}
+	}
+	args = append(args, "--", request.Pattern)
+	args = append(args, resolvedPaths...)
+	return args
+}
+
+func (workspace *LocalWorkspace) runRipgrep(
 	ctx context.Context,
-	plan compiledGrepCommand,
+	args []string,
+	groupsContext bool,
 	maxBytes int,
 	consume func(string) bool,
 ) (bool, error) {
-	if len(plan.stages) == 0 {
-		return false, errors.New("grep execution plan has no stages")
-	}
-	commands := make([]*exec.Cmd, len(plan.stages))
-	stdoutPipes := make([]io.ReadCloser, len(plan.stages))
-	stderrPipes := make([]io.ReadCloser, len(plan.stages))
-	for index, stage := range plan.stages {
-		command := exec.CommandContext(ctx, workspace.ripgrepExecutable, grepArguments(stage, index > 0)...)
-		command.Dir = workspace.root
-		stdout, err := command.StdoutPipe()
-		if err != nil {
-			for previous := 0; previous < index; previous++ {
-				_ = stdoutPipes[previous].Close()
-				_ = stderrPipes[previous].Close()
-			}
-			return false, fmt.Errorf("create grep pipeline stage %d stdout: %w", index+1, err)
-		}
-		stderr, err := command.StderrPipe()
-		if err != nil {
-			_ = stdout.Close()
-			for previous := 0; previous < index; previous++ {
-				_ = stdoutPipes[previous].Close()
-				_ = stderrPipes[previous].Close()
-			}
-			return false, fmt.Errorf("create grep pipeline stage %d stderr: %w", index+1, err)
-		}
-		commands[index], stdoutPipes[index], stderrPipes[index] = command, stdout, stderr
-		if index > 0 {
-			command.Stdin = stdoutPipes[index-1]
-		}
-	}
 	if err := workspace.verifyRootIdentity(); err != nil {
-		for index := range commands {
-			_ = stdoutPipes[index].Close()
-			_ = stderrPipes[index].Close()
-		}
 		return false, err
 	}
-	diagnostics := make([]<-chan processDiagnostic, len(plan.stages))
-	for index, stderr := range stderrPipes {
-		diagnostics[index] = readProcessDiagnostics(stderr, maxBytes)
+	cmd := exec.CommandContext(ctx, workspace.ripgrepExecutable, args...)
+	cmd.Dir = workspace.root
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return false, fmt.Errorf("create grep stdout: %w", err)
 	}
-	started := 0
-	for index, command := range commands {
-		if err := command.Start(); err != nil {
-			for running := 0; running < started; running++ {
-				_ = commands[running].Process.Kill()
-			}
-			for pipe := range commands {
-				_ = stdoutPipes[pipe].Close()
-				_ = stderrPipes[pipe].Close()
-			}
-			for running := 0; running < started; running++ {
-				_ = commands[running].Wait()
-			}
-			for diagnostic := range diagnostics {
-				<-diagnostics[diagnostic]
-			}
-			return false, fmt.Errorf("start ripgrep pipeline stage %d: %w", index+1, err)
-		}
-		started++
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		_ = stdout.Close()
+		return false, fmt.Errorf("create grep stderr: %w", err)
 	}
-	// Each downstream process has inherited its input descriptor after Start.
-	// Closing the parent's copies lets an early downstream exit propagate
-	// SIGPIPE instead of leaving an upstream rg blocked on a full pipe.
-	for index := 0; index < len(stdoutPipes)-1; index++ {
-		_ = stdoutPipes[index].Close()
+	diagnostics := readProcessDiagnostics(stderr, maxBytes)
+	if err := cmd.Start(); err != nil {
+		_ = stdout.Close()
+		_ = stderr.Close()
+		<-diagnostics
+		return false, fmt.Errorf("start ripgrep: %w", err)
 	}
+
 	stopped := false
 	var scanErr error
-	groupsContext := plan.groupsContext()
 	var block strings.Builder
-	stopPipeline := func() {
+	stop := func() {
 		stopped = true
-		for _, command := range commands {
-			_ = command.Process.Kill()
-		}
+		_ = cmd.Process.Kill()
 	}
 	emit := func(entry string) bool {
 		if entry == "" {
 			return true
 		}
 		if !consume(entry) {
-			stopPipeline()
+			stop()
 			return false
 		}
 		return true
 	}
-	appendBlockLine := func(line string) bool {
-		additional := len(line)
-		if block.Len() > 0 {
-			additional++
-		}
-		if block.Len()+additional > maxBytes {
-			scanErr = fmt.Errorf("grep context block exceeds the %d-byte result limit; reduce context or narrow the command", maxBytes)
-			stopPipeline()
-			return false
-		}
-		if block.Len() > 0 {
-			block.WriteByte('\n')
-		}
-		block.WriteString(line)
-		return true
-	}
-
-	scanner := bufio.NewScanner(stdoutPipes[len(stdoutPipes)-1])
-	scanner.Buffer(make([]byte, 64*1024), maxBytes+1)
-	for scanner.Scan() {
+	reader := bufio.NewReaderSize(stdout, 64*1024)
+	for {
 		if err := contextError(ctx); err != nil {
 			scanErr = err
-			stopPipeline()
+			stop()
 			break
 		}
-		line := strings.TrimSuffix(scanner.Text(), "\r")
-		if !utf8.ValidString(line) {
-			scanErr = errors.New("grep encountered non-UTF-8 output; select a compatible encoding or narrow the command")
-			stopPipeline()
-			break
-		}
-		if !groupsContext {
-			if !emit(line) {
+		line, readErr := reader.ReadString('\n')
+		if len(line) > 0 {
+			line = strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r")
+			if !utf8.ValidString(line) {
+				scanErr = errors.New("grep encountered non-UTF-8 output")
+				stop()
 				break
 			}
-			continue
-		}
-		if line == "--" {
-			if block.Len() == 0 {
-				continue
-			}
-			if !appendBlockLine(line) || !emit(block.String()) {
-				break
-			}
-			block.Reset()
-			continue
-		}
-		if !appendBlockLine(line) {
-			break
-		}
-	}
-	if scanErr == nil && scanner.Err() != nil {
-		scanErr = fmt.Errorf("read ripgrep output: %w", scanner.Err())
-		stopPipeline()
-	}
-	if scanErr == nil && !stopped && block.Len() > 0 {
-		_ = emit(block.String())
-	}
-	diagnosticResults := make([]processDiagnostic, len(commands))
-	waitErrors := make([]error, len(commands))
-	for index := len(commands) - 1; index >= 0; index-- {
-		diagnosticResults[index] = <-diagnostics[index]
-		waitErrors[index] = commands[index].Wait()
-	}
-	if scanErr != nil {
-		return stopped, scanErr
-	}
-	for index, diagnostic := range diagnosticResults {
-		if diagnostic.err != nil {
-			return stopped, fmt.Errorf("read ripgrep pipeline stage %d diagnostics: %w", index+1, diagnostic.err)
-		}
-		if waitErrors[index] != nil && !stopped {
-			var exitError *exec.ExitError
-			if !errors.As(waitErrors[index], &exitError) || exitError.ExitCode() != 1 {
-				message := strings.TrimSpace(diagnostic.content)
-				if message == "" {
-					message = waitErrors[index].Error()
+			if groupsContext {
+				if line == "--" {
+					if block.Len() > 0 {
+						text := block.String()
+						block.Reset()
+						if !emit(text) {
+							break
+						}
+					}
+				} else {
+					extra := len(line)
+					if block.Len() > 0 {
+						extra++
+					}
+					if block.Len()+extra > maxBytes {
+						scanErr = fmt.Errorf("grep context block exceeds the %d-byte result limit; reduce context or narrow the search", maxBytes)
+						stop()
+						break
+					}
+					if block.Len() > 0 {
+						block.WriteByte('\n')
+					}
+					block.WriteString(line)
 				}
-				return false, fmt.Errorf("ripgrep pipeline stage %d failed: %s", index+1, boundedString(message, maxBytes))
+			} else if !emit(line) {
+				break
 			}
 		}
+		if readErr != nil {
+			if !errors.Is(readErr, io.EOF) {
+				scanErr = fmt.Errorf("read grep output: %w", readErr)
+				stop()
+			}
+			break
+		}
 	}
-	return stopped, nil
+	if scanErr == nil && !stopped && groupsContext && block.Len() > 0 {
+		emit(block.String())
+	}
+	_ = stdout.Close()
+	diagnostic := <-diagnostics
+	waitErr := cmd.Wait()
+	if scanErr != nil {
+		return false, scanErr
+	}
+	if stopped {
+		return true, nil
+	}
+	if diagnostic.err != nil {
+		return false, diagnostic.err
+	}
+	if waitErr != nil {
+		var exitError *exec.ExitError
+		if !errors.As(waitErr, &exitError) || exitError.ExitCode() != 1 {
+			return false, fmt.Errorf("grep failed: %s", boundedString(diagnostic.content, maxBytes))
+		}
+	}
+	return false, nil
 }
 
 func normalizeGrepEntry(entry string) string {
+	entry = strings.ReplaceAll(entry, "\r\n", "\n")
 	lines := strings.Split(entry, "\n")
-	for index, line := range lines {
-		line = strings.TrimSuffix(line, "\r")
-		line = strings.TrimPrefix(line, "./")
-		line = strings.TrimPrefix(line, `.\`)
-		lines[index] = line
+	for i, line := range lines {
+		lines[i] = strings.TrimPrefix(line, "./")
 	}
 	return strings.Join(lines, "\n")
 }
 
 func normalizeGrepRequest(request GrepRequest) GrepRequest {
-	request.Command = strings.TrimSpace(request.Command)
+	request.Pattern = strings.TrimSpace(request.Pattern)
+	request.Glob = strings.TrimSpace(request.Glob)
+	request.Type = strings.TrimSpace(request.Type)
+	request.OutputMode = strings.ToLower(strings.TrimSpace(request.OutputMode))
+	if request.OutputMode == "" {
+		request.OutputMode = "content"
+	}
 	request.Cursor = strings.TrimSpace(request.Cursor)
+	cleaned := make([]string, 0, len(request.Paths))
+	for _, p := range request.Paths {
+		if trimmed := filepath.ToSlash(strings.TrimSpace(p)); trimmed != "" {
+			cleaned = append(cleaned, trimmed)
+		}
+	}
+	request.Paths = cleaned
 	return request
 }
