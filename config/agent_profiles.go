@@ -23,15 +23,11 @@ import (
 )
 
 const (
-	AgentProfilesDirectoryName       = "agents"
 	agentProfilesMarkerName          = ".profiles-v1"
 	agentProfilesBackupSuffix        = ".v0.3.3-agent-profiles.bak"
 	agentProfileSchemaVersion        = 1
 	agentRuntimeProfileSchemaVersion = 2
-	agentProfileDefaultsFilename     = "defaults.toml"
-)
-
-const agentsProjectInstructions = `# Agents Project
+	agentsProjectInstructions        = `# Agents Project
 
 This Project contains the user's editable Agent Profiles. Built-in runtime contracts remain product-owned and are not copied here.
 
@@ -42,6 +38,7 @@ This Project contains the user's editable Agent Profiles. Built-in runtime contr
 - Make the smallest evidence-backed change. Keep each file independently valid so one bad profile cannot invalidate the catalog.
 - Use Project Versions to review or restore changes. There is one working state; there are no Draft, Candidate, or Published profile states.
 `
+)
 
 var ErrInvalidAgentProfile = errors.New("invalid Agent Profile")
 
@@ -71,7 +68,6 @@ type UserSettingsMutation struct {
 	Config   *UserConfigChange
 	Profiles []AgentProfileChange
 }
-
 type mainAgentProfileDocument struct {
 	SchemaVersion       int                  `toml:"schema_version"`
 	Kind                string               `toml:"kind"`
@@ -87,33 +83,33 @@ type mainAgentProfileDocument struct {
 	ImageAPIProfileID   string               `toml:"image_api_profile_id,omitempty"`
 	DefaultImageAgentID *string              `toml:"default_image_agent_id,omitempty"`
 }
-
 type agentCollectionDocument[T any] struct {
 	SchemaVersion int    `toml:"schema_version"`
 	Kind          string `toml:"kind"`
 	Agent         T      `toml:"agent"`
 }
-
 type fixedAgentProfile struct{ Kind, FileKind, Filename string }
 
 var (
 	allMainAgentProfiles = []fixedAgentProfile{
-		{"default", "defaults", agentProfileDefaultsFilename},
-		{AgentKindGeneral, AgentKindGeneral, "general.toml"},
-		{AgentKindIDE, AgentKindIDE, "writing.toml"},
-		{AgentKindInteractiveStory, AgentKindInteractiveStory, "game.toml"},
-		{AgentKindImage, AgentKindImage, "image.toml"},
-		{AgentKindVersionSummary, AgentKindVersionSummary, "version-summary.toml"},
+		{"default", "defaults", "defaults.toml"}, {AgentKindGeneral, AgentKindGeneral, "general.toml"},
+		{AgentKindIDE, AgentKindIDE, "writing.toml"}, {AgentKindInteractiveStory, AgentKindInteractiveStory, "game.toml"},
+		{AgentKindImage, AgentKindImage, "image.toml"}, {AgentKindVersionSummary, AgentKindVersionSummary, "version-summary.toml"},
 		{AgentKindToolAgent, AgentKindToolAgent, "tool-agent.toml"},
 	}
-	agentProfileDirs = []string{"main", "custom", "subagents"}
+	agentProfileDirs = [3]string{"main", "custom", "subagents"}
 )
 
 func AgentProfilesRoot(dataDir string) string {
-	return filepath.Join(strings.TrimSpace(dataDir), AgentProfilesDirectoryName)
+	return filepath.Join(strings.TrimSpace(dataDir), "agents")
 }
-func agentProfilesMarkerPath(dataDir string) string {
-	return filepath.Join(AgentProfilesRoot(dataDir), agentProfilesMarkerName)
+
+func hasProfileMarker(dataDir string) (bool, error) {
+	if _, err := os.Stat(filepath.Join(AgentProfilesRoot(dataDir), agentProfilesMarkerName)); errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	} else {
+		return err == nil, err
+	}
 }
 
 func withAgentProfilesLock(dataDir string, fn func() error) error {
@@ -139,178 +135,164 @@ func EnsureAgentProfiles(dataDir string) error {
 
 func ensureAgentProfilesLocked(dataDir string) error {
 	root := AgentProfilesRoot(dataDir)
+	writeFile := func(path string, content []byte, mode fs.FileMode, onlyMissing bool) error {
+		exp := ""
+		if onlyMissing {
+			exp = revisionfile.MissingRevision
+		}
+		if _, err := revisionfile.ReplaceIfRevision(context.Background(), path, exp, content, revisionfile.Options{FileMode: mode, DirectoryMode: 0o755}); !onlyMissing || !errors.Is(err, revisionfile.ErrRevisionConflict) {
+			return err
+		}
+		return nil
+	}
+	writeProfiles := func(s Settings, onlyMissing bool) error {
+		files, err := encodeAgentProfileFiles(s)
+		for rel, content := range files {
+			if err == nil {
+				err = writeFile(filepath.Join(root, filepath.FromSlash(rel)), content, 0o644, onlyMissing)
+			}
+		}
+		return err
+	}
 	for _, dir := range agentProfileDirs {
 		if err := os.MkdirAll(filepath.Join(root, dir), 0o755); err != nil {
-			return fmt.Errorf("create Agent Profile directory %s: %w", dir, err)
+			return err
 		}
 	}
-	if err := writeAgentProfileFile(filepath.Join(root, "AGENTS.md"), []byte(agentsProjectInstructions), 0o644, true); err != nil {
-		return fmt.Errorf("write Agents Project instructions: %w", err)
+	if err := writeFile(filepath.Join(root, "AGENTS.md"), []byte(agentsProjectInstructions), 0o644, true); err != nil {
+		return err
 	}
-	if _, err := os.Stat(agentProfilesMarkerPath(dataDir)); err == nil {
-		return writeEncodedProfiles(root, Settings{}, true)
-	} else if !errors.Is(err, fs.ErrNotExist) {
-		return fmt.Errorf("inspect Agent Profile marker: %w", err)
+	if ready, err := hasProfileMarker(dataDir); err != nil {
+		return err
+	} else if ready {
+		return writeProfiles(Settings{}, true)
 	}
 	userPath := UserConfigPath(dataDir)
 	legacy, err := ReadSettingsFile(userPath)
 	if err != nil {
 		return err
 	}
-	if legacyProfiles := extractAgentProfileSettings(legacy); !reflect.DeepEqual(legacyProfiles, Settings{}) {
-		if content, err := os.ReadFile(userPath); err == nil {
-			if err := writeAgentProfileFile(userPath+agentProfilesBackupSuffix, content, 0o600, true); err != nil {
-				return fmt.Errorf("write Agent settings migration backup: %w", err)
+	if lp := extractAgentProfileSettings(legacy); !reflect.DeepEqual(lp, Settings{}) {
+		if content, rErr := os.ReadFile(userPath); rErr == nil {
+			err = writeFile(userPath+agentProfilesBackupSuffix, content, 0o600, true)
+		} else if !errors.Is(rErr, fs.ErrNotExist) {
+			err = rErr
+		}
+		if err == nil {
+			if err = writeProfiles(lp, false); err == nil {
+				applyAgentProfileLayer(&legacy, Settings{})
+				err = WriteSettingsFile(userPath, legacy)
 			}
-		} else if !errors.Is(err, fs.ErrNotExist) {
-			return fmt.Errorf("read Agent settings migration source: %w", err)
 		}
-		if err := writeEncodedProfiles(root, legacyProfiles, false); err != nil {
-			return fmt.Errorf("import v0.3.3 Agent settings: %w", err)
-		}
-		applyAgentProfileLayer(&legacy, Settings{})
-		if err := WriteSettingsFile(userPath, legacy); err != nil {
-			return fmt.Errorf("remove migrated Agent settings from user config: %w", err)
-		}
-		slog.Info("[config/agent_profiles.go] migrated v0.3.3 Agent settings into Agents Project", "source", userPath, "destination", root)
-	} else if err := writeEncodedProfiles(root, Settings{}, true); err != nil {
-		return err
-	}
-	return writeAgentProfileFile(agentProfilesMarkerPath(dataDir), []byte("schema_version = 1\n"), 0o644, false)
-}
-
-func writeEncodedProfiles(root string, s Settings, onlyIfMissing bool) error {
-	files, err := encodeAgentProfileFiles(s)
-	if err != nil {
-		return err
-	}
-	for rel, content := range files {
-		if err := writeAgentProfileFile(filepath.Join(root, filepath.FromSlash(rel)), content, 0o644, onlyIfMissing); err != nil {
-			return fmt.Errorf("write Agent Profile %s: %w", rel, err)
-		}
-	}
-	return nil
-}
-
-func writeAgentProfileFile(path string, content []byte, mode fs.FileMode, onlyIfMissing bool) error {
-	if onlyIfMissing {
-		if _, err := os.Stat(path); err == nil {
-			return nil
-		} else if !errors.Is(err, fs.ErrNotExist) {
+		if err != nil {
 			return err
 		}
+		slog.Info("[config/agent_profiles.go] migrated v0.3.3 Agent settings into Agents Project", "source", userPath, "destination", root)
+	} else if err = writeProfiles(Settings{}, true); err != nil {
+		return err
 	}
-	_, err := revisionfile.ReplaceIfRevision(context.Background(), path, "", content, revisionfile.Options{FileMode: mode, DirectoryMode: 0o755})
-	return err
+	return writeFile(filepath.Join(root, agentProfilesMarkerName), []byte("schema_version = 1\n"), 0o644, false)
 }
 
 // LoadAgentProfileSettings loads only valid files; malformed profiles are isolated and logged.
-func LoadAgentProfileSettings(dataDir string) (Settings, bool, error) {
-	var settings Settings
-	var ready bool
-	err := withAgentProfilesLock(dataDir, func() error {
-		if _, err := os.Stat(agentProfilesMarkerPath(dataDir)); errors.Is(err, fs.ErrNotExist) {
-			return nil
-		} else if err != nil {
-			return fmt.Errorf("inspect Agent Profile marker: %w", err)
+func LoadAgentProfileSettings(dataDir string) (settings Settings, ready bool, err error) {
+	err = withAgentProfilesLock(dataDir, func() error {
+		if ready, err = hasProfileMarker(dataDir); err != nil || !ready {
+			return err
 		}
-		ready = true
-		files, err := readAgentProfileSnapshots(AgentProfilesRoot(dataDir), false)
-		if err == nil {
-			settings = loadAgentProfileSettingsFromSnapshots(AgentProfilesRoot(dataDir), files)
+		root := AgentProfilesRoot(dataDir)
+		files, rErr := readAgentProfileSnapshots(root)
+		if rErr == nil {
+			settings = loadAgentProfileSettingsFromSnapshots(root, files)
 		}
-		return err
+		return rErr
 	})
 	return settings, ready, err
 }
 
-func readUserStateLocked(dataDir string, withRevision bool) (plain Settings, plainRev string, files map[string]revisionfile.Snapshot, merged Settings, rev string, err error) {
-	if plain, plainRev, err = readSettingsFileWithRevision(UserConfigPath(dataDir)); err != nil {
-		return
+func readUserStateLocked(dataDir string) (plain Settings, plainRev string, files map[string]revisionfile.Snapshot, merged Settings, rev string, err error) {
+	if plain, plainRev, err = readSettingsFileWithRevision(UserConfigPath(dataDir)); err == nil {
+		root := AgentProfilesRoot(dataDir)
+		if files, err = readAgentProfileSnapshots(root); err == nil {
+			merged = plain
+			applyAgentProfileLayer(&merged, loadAgentProfileSettingsFromSnapshots(root, files))
+			rev = userSettingsFilesRevision(plainRev, files)
+		}
 	}
-	root := AgentProfilesRoot(dataDir)
-	if files, err = readAgentProfileSnapshots(root, withRevision); err != nil {
-		return
-	}
-	merged = plain
-	applyAgentProfileLayer(&merged, loadAgentProfileSettingsFromSnapshots(root, files))
-	rev = userSettingsFilesRevision(plainRev, files)
 	return
 }
 
-func loadUserSettingsWithProfilesAndRevision(dataDir string) (Settings, string, error) {
-	var merged Settings
-	var rev string
-	err := withAgentProfilesLock(dataDir, func() error {
-		if err := ensureAgentProfilesLocked(dataDir); err != nil {
-			return err
+func loadUserSettingsWithProfilesAndRevision(dataDir string) (merged Settings, rev string, err error) {
+	err = withAgentProfilesLock(dataDir, func() error {
+		if err = ensureAgentProfilesLocked(dataDir); err == nil {
+			_, _, _, merged, rev, err = readUserStateLocked(dataDir)
 		}
-		var err error
-		_, _, _, merged, rev, err = readUserStateLocked(dataDir, false)
 		return err
 	})
 	return merged, rev, err
 }
 
-func readAgentProfileSnapshots(root string, withRevision bool) (map[string]revisionfile.Snapshot, error) {
+func readAgentProfileSnapshots(root string) (map[string]revisionfile.Snapshot, error) {
 	files := make(map[string]revisionfile.Snapshot, len(allMainAgentProfiles))
 	for _, dir := range agentProfileDirs {
-		dirPath := filepath.Join(root, dir)
-		entries, err := os.ReadDir(dirPath)
+		entries, err := os.ReadDir(filepath.Join(root, dir))
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
-		}
-		if err != nil {
+		} else if err != nil {
 			return nil, err
 		}
-		for _, entry := range entries {
-			if entry.IsDir() || !strings.EqualFold(filepath.Ext(entry.Name()), ".toml") || entry.Type()&os.ModeSymlink != 0 {
+		for _, e := range entries {
+			if e.IsDir() || !strings.EqualFold(filepath.Ext(e.Name()), ".toml") || e.Type()&os.ModeSymlink != 0 {
 				continue
 			}
-			rel, abs := dir+"/"+entry.Name(), filepath.Join(dirPath, entry.Name())
-			if withRevision {
-				if snap, err := revisionfile.Read(context.Background(), abs); err != nil {
-					return nil, err
-				} else if snap.Exists {
-					files[rel] = snap
-				}
-			} else if content, err := os.ReadFile(abs); err == nil {
-				files[rel] = revisionfile.Snapshot{Content: content, Exists: true}
-			} else if !errors.Is(err, fs.ErrNotExist) {
+			snap, err := revisionfile.Read(context.Background(), filepath.Join(root, dir, e.Name()))
+			if err != nil {
 				return nil, err
+			}
+			if snap.Exists {
+				files[dir+"/"+e.Name()] = snap
 			}
 		}
 	}
 	return files, nil
 }
 
-func loadAgentProfileSettingsFromSnapshots(root string, files map[string]revisionfile.Snapshot) Settings {
-	var s Settings
-	for _, p := range allMainAgentProfiles {
-		if snap, ok := files["main/"+p.Filename]; ok {
-			abs := filepath.Join(root, "main", p.Filename)
-			if doc, err := decodeMainAgentProfile(abs, snap.Content, p); err != nil {
-				slog.Warn("[config/agent_profiles.go] ignored invalid main Agent Profile", "path", abs, "error", err)
-			} else {
-				_ = applyMainAgentProfile(&s, doc, p)
-			}
-		}
+func decodeProfileSnapshot(rel, displayPath string, content []byte, dst *Settings) error {
+	if p, ok := findByID(allMainAgentProfiles, rel, func(f fixedAgentProfile) string { return "main/" + f.Filename }); ok {
+		return decodeMainAgentProfile(displayPath, content, p, dst)
 	}
-	for rel, snap := range files {
-		abs := filepath.Join(root, filepath.FromSlash(rel))
-		switch filepath.ToSlash(filepath.Dir(rel)) {
-		case "custom":
-			if agent, err := decodeCustomAgentProfile(abs, snap.Content); err != nil {
-				slog.Warn("[config/agent_profiles.go] ignored invalid Custom Main Agent Profile", "path", abs, "error", err)
-			} else {
-				s.CustomAgents = append(s.CustomAgents, agent)
-			}
-		case "subagents":
-			if agent, _, err := decodeProfileItem(abs, snap.Content, "SubAgent Profile", "subagent", false, SanitizeSubAgents); err != nil {
-				slog.Warn("[config/agent_profiles.go] ignored invalid SubAgent Profile", "path", abs, "error", err)
-			} else {
-				s.SubAgents = append(s.SubAgents, agent)
-			}
+	switch filepath.ToSlash(filepath.Dir(rel)) {
+	case "custom":
+		a, ver, err := decodeProfileItem(displayPath, content, "Custom Main Agent Profile", "custom_main_agent", true, SanitizeCustomAgents)
+		switch {
+		case err != nil:
+			return err
+		case a.Runtime != nil && ver != agentRuntimeProfileSchemaVersion:
+			return fmt.Errorf("runtime preferences require Agent Profile schema_version %d", agentRuntimeProfileSchemaVersion)
+		case a.Name == "" || CustomAgentRuntimeKind(a) == "":
+			return fmt.Errorf("invalid Custom Main Agent Profile in %s", displayPath)
+		}
+		if err = validateSettingsRuntimes(Settings{CustomAgents: []CustomAgentConfig{a}}); err != nil {
+			return fmt.Errorf("validate Custom Main Agent Profile %s: %w", displayPath, err)
+		}
+		if dst != nil {
+			dst.CustomAgents = append(dst.CustomAgents, a)
+		}
+		return nil
+	case "subagents":
+		a, _, err := decodeProfileItem(displayPath, content, "SubAgent Profile", "subagent", false, SanitizeSubAgents)
+		if err == nil && dst != nil {
+			dst.SubAgents = append(dst.SubAgents, a)
+		}
+		return err
+	}
+	return fmt.Errorf("unknown Agent Profile path %q", strings.TrimSpace(rel))
+}
+
+func loadAgentProfileSettingsFromSnapshots(root string, files map[string]revisionfile.Snapshot) (s Settings) {
+	for _, rel := range slices.Sorted(maps.Keys(files)) {
+		if abs := filepath.Join(root, filepath.FromSlash(rel)); decodeProfileSnapshot(rel, abs, files[rel].Content, &s) != nil {
+			slog.Warn("[config/agent_profiles.go] ignored invalid Agent Profile", "path", abs)
 		}
 	}
 	slices.SortFunc(s.CustomAgents, func(a, b CustomAgentConfig) int { return strings.Compare(a.ID, b.ID) })
@@ -319,98 +301,78 @@ func loadAgentProfileSettingsFromSnapshots(root string, files map[string]revisio
 }
 
 func encodeMainAgentProfile(s Settings, p fixedAgentProfile) ([]byte, error) {
-	if p.Kind != "default" {
-		if err := validateSettingsRuntimes(s); err != nil {
-			return nil, err
-		}
-		if _, ok := LookupAgentKind(p.Kind); !ok {
-			return nil, fmt.Errorf("unknown main Agent kind %q", p.Kind)
-		}
-	}
 	doc := mainAgentProfileDocument{
 		SchemaVersion: agentProfileSchemaVersion, Kind: p.FileKind,
 		Model: *s.AgentModels.slotPtr(p.Kind), Tools: *s.AgentTools.slotPtr(p.Kind),
 		Prompt: *s.AgentPrompts.slotPtr(p.Kind), Skills: *s.AgentSkills.slotPtr(p.Kind), Context: *s.AgentContexts.slotPtr(p.Kind),
 	}
-	if ptr := s.GeneralSubAgents.slotPtr(p.Kind); ptr != nil {
-		doc.GeneralSubAgent = *ptr
+	if pt := s.GeneralSubAgents.slotPtr(p.Kind); pt != nil {
+		doc.GeneralSubAgent = *pt
 	}
-	if ptr := s.AgentRuntimes.slotPtr(p.Kind); ptr != nil && *ptr != nil {
-		doc.Runtime, doc.SchemaVersion = *ptr, agentRuntimeProfileSchemaVersion
+	if pt := s.AgentRuntimes.slotPtr(p.Kind); pt != nil && *pt != nil {
+		if err := (*pt).Validate(); err != nil {
+			return nil, err
+		}
+		doc.Runtime, doc.SchemaVersion = *pt, agentRuntimeProfileSchemaVersion
 	}
-	switch p.Kind {
-	case AgentKindInteractiveStory:
+	if p.Kind == AgentKindInteractiveStory {
 		doc.ToolParallelism, doc.SubAgentParallelism = s.AgentToolParallelism, s.AgentSubAgentParallelism
-	case AgentKindImage:
+	} else if p.Kind == AgentKindImage {
 		doc.ImageAPIProfileID, doc.DefaultImageAgentID = strings.TrimSpace(s.DefaultImageAPIProfileID), s.DefaultImageAgentID
 	}
 	return toml.Marshal(doc)
 }
 
-func decodeMainAgentProfile(path string, content []byte, p fixedAgentProfile) (mainAgentProfileDocument, error) {
+func decodeMainAgentProfile(path string, content []byte, p fixedAgentProfile, dst *Settings) error {
 	var doc mainAgentProfileDocument
 	if err := toml.Unmarshal(content, &doc); err != nil {
-		return doc, fmt.Errorf("decode Agent Profile %s: %w", path, err)
+		return fmt.Errorf("decode Agent Profile %s: %w", path, err)
 	}
-	var probe Settings
-	if err := applyMainAgentProfile(&probe, doc, p); err != nil {
-		return mainAgentProfileDocument{}, fmt.Errorf("validate Agent Profile %s: %w", path, err)
-	}
-	return doc, nil
-}
-
-func applyMainAgentProfile(s *Settings, doc mainAgentProfileDocument, p fixedAgentProfile) error {
-	maxVer := agentRuntimeProfileSchemaVersion
+	maxVer, applySlots := agentRuntimeProfileSchemaVersion, true
 	if p.Kind == "default" {
 		maxVer = agentProfileSchemaVersion
 	}
-	if doc.SchemaVersion < agentProfileSchemaVersion || doc.SchemaVersion > maxVer {
-		return fmt.Errorf("unsupported Agent Profile schema_version %d", doc.SchemaVersion)
-	}
-	if doc.Kind = strings.TrimSpace(doc.Kind); doc.Kind != p.FileKind {
-		return fmt.Errorf("Agent Profile kind %q does not match file kind %q", doc.Kind, p.FileKind)
-	}
-	applySlots := true
-	if p.Kind != "default" {
-		if doc.Runtime != nil {
-			if doc.SchemaVersion != agentRuntimeProfileSchemaVersion {
-				return fmt.Errorf("runtime preferences require Agent Profile schema_version %d", agentRuntimeProfileSchemaVersion)
-			}
-			if !isExternalRuntimeAgentKind(p.Kind) {
-				return fmt.Errorf("%w: runtime preferences are not supported for %q", ErrInvalidAgentRuntime, p.Kind)
-			}
-			if err := doc.Runtime.Validate(); err != nil {
-				return err
-			}
+	switch {
+	case doc.SchemaVersion < agentProfileSchemaVersion || doc.SchemaVersion > maxVer || strings.TrimSpace(doc.Kind) != p.FileKind:
+		return fmt.Errorf("validate Agent Profile %s: invalid header (version=%d kind=%q)", path, doc.SchemaVersion, doc.Kind)
+	case p.Kind != "default" && doc.Runtime != nil && doc.SchemaVersion != agentRuntimeProfileSchemaVersion:
+		return fmt.Errorf("validate Agent Profile %s: runtime preferences require schema_version %d", path, agentRuntimeProfileSchemaVersion)
+	case p.Kind != "default" && doc.Runtime != nil && !isExternalRuntimeAgentKind(p.Kind):
+		return fmt.Errorf("validate Agent Profile %s: %w: runtime preferences unsupported for %q", path, errInvalidAgentRuntime, p.Kind)
+	case p.Kind != "default" && doc.Runtime != nil:
+		if err := doc.Runtime.Validate(); err != nil {
+			return fmt.Errorf("validate Agent Profile %s: %w", path, err)
 		}
+	}
+	if p.Kind != "default" {
 		def, ok := LookupAgentKind(p.Kind)
 		if !ok {
-			return fmt.Errorf("unknown main Agent kind %q", p.Kind)
+			return fmt.Errorf("validate Agent Profile %s: unknown main Agent kind %q", path, p.Kind)
 		}
 		applySlots = len(def.ToolCapabilities) > 0
 	}
-	*s.AgentModels.slotPtr(p.Kind) = doc.Model
+	if dst == nil {
+		return nil
+	}
+	*dst.AgentModels.slotPtr(p.Kind) = doc.Model
 	if applySlots {
-		*s.AgentTools.slotPtr(p.Kind), *s.AgentPrompts.slotPtr(p.Kind) = doc.Tools, doc.Prompt
-		*s.AgentSkills.slotPtr(p.Kind), *s.AgentContexts.slotPtr(p.Kind) = doc.Skills, doc.Context
+		*dst.AgentTools.slotPtr(p.Kind), *dst.AgentPrompts.slotPtr(p.Kind), *dst.AgentSkills.slotPtr(p.Kind), *dst.AgentContexts.slotPtr(p.Kind) = doc.Tools, doc.Prompt, doc.Skills, doc.Context
 	}
-	if ptr := s.GeneralSubAgents.slotPtr(p.Kind); ptr != nil {
-		*ptr = doc.GeneralSubAgent
+	if pt := dst.GeneralSubAgents.slotPtr(p.Kind); pt != nil {
+		*pt = doc.GeneralSubAgent
 	}
-	if ptr := s.AgentRuntimes.slotPtr(p.Kind); ptr != nil {
-		*ptr = doc.Runtime
+	if pt := dst.AgentRuntimes.slotPtr(p.Kind); pt != nil {
+		*pt = doc.Runtime
 	}
-	switch p.Kind {
-	case AgentKindInteractiveStory:
-		s.AgentToolParallelism, s.AgentSubAgentParallelism = doc.ToolParallelism, doc.SubAgentParallelism
-	case AgentKindImage:
-		s.DefaultImageAPIProfileID, s.DefaultImageAgentID = strings.TrimSpace(doc.ImageAPIProfileID), doc.DefaultImageAgentID
+	if p.Kind == AgentKindInteractiveStory {
+		dst.AgentToolParallelism, dst.AgentSubAgentParallelism = doc.ToolParallelism, doc.SubAgentParallelism
+	} else if p.Kind == AgentKindImage {
+		dst.DefaultImageAPIProfileID, dst.DefaultImageAgentID = strings.TrimSpace(doc.ImageAPIProfileID), doc.DefaultImageAgentID
 	}
 	return nil
 }
 
-func decodeProfileItem[T any](path string, content []byte, label, expectedKind string, allowV2 bool, sanitize func([]T) []T) (T, int, error) {
-	var zero T
+func decodeProfileItem[T any](path string, content []byte, label, expectedKind string, allowV2 bool, sanitize func([]T) []T) (zero T, _ int, _ error) {
 	var doc agentCollectionDocument[T]
 	if err := toml.Unmarshal(content, &doc); err != nil {
 		return zero, 0, fmt.Errorf("decode %s %s: %w", label, path, err)
@@ -428,58 +390,38 @@ func decodeProfileItem[T any](path string, content []byte, label, expectedKind s
 	return items[0], doc.SchemaVersion, nil
 }
 
-func decodeCustomAgentProfile(path string, content []byte) (CustomAgentConfig, error) {
-	agent, ver, err := decodeProfileItem(path, content, "Custom Main Agent Profile", "custom_main_agent", true, SanitizeCustomAgents)
-	if err != nil {
-		return CustomAgentConfig{}, err
-	}
-	if agent.Runtime != nil && ver != agentRuntimeProfileSchemaVersion {
-		return CustomAgentConfig{}, fmt.Errorf("runtime preferences require Agent Profile schema_version %d", agentRuntimeProfileSchemaVersion)
-	}
-	if agent.Name == "" || CustomAgentRuntimeKind(agent) == "" {
-		return CustomAgentConfig{}, fmt.Errorf("invalid Custom Main Agent Profile in %s", path)
-	}
-	if err := validateSettingsRuntimes(Settings{CustomAgents: []CustomAgentConfig{agent}}); err != nil {
-		return CustomAgentConfig{}, fmt.Errorf("validate Custom Main Agent Profile %s: %w", path, err)
-	}
-	return agent, nil
-}
-
-func extractAgentProfileSettings(s Settings) Settings {
-	var out Settings
+func extractAgentProfileSettings(s Settings) (out Settings) {
 	applyAgentProfileLayer(&out, s)
 	return out
 }
 
 func applyAgentProfileLayer(dst *Settings, src Settings) {
 	dst.DefaultImageAPIProfileID, dst.DefaultImageAgentID = src.DefaultImageAPIProfileID, src.DefaultImageAgentID
-	dst.AgentRuntimes = MergeAgentRuntimeSettings(AgentRuntimeSettings{}, src.AgentRuntimes)
+	dst.AgentRuntimes = mergeAgentRuntimeSettings(AgentRuntimeSettings{}, src.AgentRuntimes)
 	replaceActiveAgentSlots(&dst.AgentModels, src.AgentModels)
 	replaceActiveAgentSlots(&dst.AgentTools, src.AgentTools)
 	replaceActiveAgentSlots(&dst.AgentPrompts, src.AgentPrompts)
 	replaceActiveAgentSlots(&dst.AgentSkills, src.AgentSkills)
 	replaceActiveAgentSlots(&dst.AgentContexts, src.AgentContexts)
 	cm := dst.GeneralSubAgents.ConfigManager
-	dst.GeneralSubAgents = src.GeneralSubAgents
-	dst.GeneralSubAgents.ConfigManager = cm
-	dst.SubAgents, dst.CustomAgents = slices.Clone(src.SubAgents), slices.Clone(src.CustomAgents)
-	dst.AgentToolParallelism, dst.AgentSubAgentParallelism = src.AgentToolParallelism, src.AgentSubAgentParallelism
+	dst.GeneralSubAgents, dst.SubAgents, dst.CustomAgents = src.GeneralSubAgents, slices.Clone(src.SubAgents), slices.Clone(src.CustomAgents)
+	dst.GeneralSubAgents.ConfigManager, dst.AgentToolParallelism, dst.AgentSubAgentParallelism = cm, src.AgentToolParallelism, src.AgentSubAgentParallelism
 }
 
 // UserSettingsRevision covers config.toml plus every Profile file for stale UI snapshot detection.
-func UserSettingsRevision(dataDir string) (string, error) {
-	if _, err := os.Stat(agentProfilesMarkerPath(dataDir)); errors.Is(err, fs.ErrNotExist) {
-		return SettingsFileRevision(UserConfigPath(dataDir))
-	} else if err != nil {
+func UserSettingsRevision(dataDir string) (rev string, err error) {
+	if ready, err := hasProfileMarker(dataDir); err != nil {
 		return "", err
+	} else if !ready {
+		snap, err := revisionfile.Read(context.Background(), UserConfigPath(dataDir))
+		return snap.Revision, err
 	}
-	var rev string
-	err := withAgentProfilesLock(dataDir, func() error {
+	err = withAgentProfilesLock(dataDir, func() error {
 		plain, err := revisionfile.Read(context.Background(), UserConfigPath(dataDir))
 		if err != nil {
 			return err
 		}
-		files, err := readAgentProfileSnapshots(AgentProfilesRoot(dataDir), true)
+		files, err := readAgentProfileSnapshots(AgentProfilesRoot(dataDir))
 		if err == nil {
 			rev = userSettingsFilesRevision(plain.Revision, files)
 		}
@@ -489,14 +431,14 @@ func UserSettingsRevision(dataDir string) (string, error) {
 }
 
 func userSettingsFilesRevision(plainRev string, files map[string]revisionfile.Snapshot) string {
-	hash := sha256.New()
-	_, _ = hash.Write([]byte("config\x00" + plainRev + "\x00"))
+	h := sha256.New()
+	_, _ = h.Write([]byte("config\x00" + plainRev + "\x00"))
 	for _, p := range slices.Sorted(maps.Keys(files)) {
-		_, _ = hash.Write([]byte(p + "\x00"))
-		_, _ = hash.Write(files[p].Content)
-		_, _ = hash.Write([]byte{0})
+		_, _ = h.Write([]byte(p + "\x00"))
+		_, _ = h.Write(files[p].Content)
+		_, _ = h.Write([]byte{0})
 	}
-	return hex.EncodeToString(hash.Sum(nil))
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 func MutateUserSettings(dataDir, expectedRevision string, mutate func(Settings) (Settings, error)) (string, error) {
@@ -515,32 +457,31 @@ func MutateUserSettings(dataDir, expectedRevision string, mutate func(Settings) 
 	return UserSettingsRevision(dataDir)
 }
 
-func PlanUserSettingsMutation(dataDir string, request UserSettingsMutationRequest) (UserSettingsMutation, error) {
+func PlanUserSettingsMutation(dataDir string, request UserSettingsMutationRequest) (plan UserSettingsMutation, err error) {
 	if request.Mutate == nil {
-		return UserSettingsMutation{}, errors.New("settings mutator is nil")
+		return plan, errors.New("settings mutator is nil")
 	}
-	if err := EnsureAgentProfiles(dataDir); err != nil {
-		return UserSettingsMutation{}, err
+	if err = EnsureAgentProfiles(dataDir); err != nil {
+		return plan, err
 	}
-	var plan UserSettingsMutation
-	err := withAgentProfilesLock(dataDir, func() error {
-		plain, plainRev, files, current, rev, err := readUserStateLocked(dataDir, true)
+	split := func(plainSrc, profSrc Settings) (Settings, []byte, map[string][]byte, error) {
+		profs, err := encodeAgentProfileFiles(profSrc)
+		if err != nil {
+			return Settings{}, nil, nil, err
+		}
+		applyAgentProfileLayer(&plainSrc, Settings{})
+		b, err := toml.Marshal(sanitizeEditableSettings(plainSrc))
+		return plainSrc, b, profs, err
+	}
+	err = withAgentProfilesLock(dataDir, func() error {
+		plain, plainRev, files, current, rev, err := readUserStateLocked(dataDir)
 		if err != nil {
 			return err
 		}
 		if request.ExpectedRevision != "" && request.ExpectedRevision != rev {
 			return ErrSettingsRevisionConflict
 		}
-		before, err := encodeAgentProfileFiles(current)
-		if err != nil {
-			return err
-		}
-		marshalPlain := func(s Settings) (Settings, []byte, error) {
-			applyAgentProfileLayer(&s, Settings{})
-			b, err := toml.Marshal(sanitizeEditableSettings(s))
-			return s, b, err
-		}
-		_, plainBefore, err := marshalPlain(plain)
+		_, plainBefore, before, err := split(plain, current)
 		if err != nil {
 			return err
 		}
@@ -548,49 +489,40 @@ func PlanUserSettingsMutation(dataDir string, request UserSettingsMutationReques
 		if err != nil {
 			return err
 		}
-		next = sanitizeEditableSettings(next)
-		after, err := encodeAgentProfileFiles(next)
-		if err != nil {
-			return err
-		}
-		nextPlain, plainAfter, err := marshalPlain(next)
+		cleanNext := sanitizeEditableSettings(next)
+		nextPlain, plainAfter, after, err := split(cleanNext, cleanNext)
 		if err != nil {
 			return err
 		}
 		if !bytes.Equal(plainBefore, plainAfter) {
-			plan.Config = &UserConfigChange{BaseRevision: plainRev, Settings: nextPlain}
+			plan.Config = &UserConfigChange{plainRev, nextPlain}
 		}
-		pathSet, explicit := map[string]bool{}, map[string]bool{}
-		for _, m := range []map[string][]byte{before, after} {
+		pathSet := map[string]bool{}
+		for _, p := range request.ProfilePaths {
+			pathSet[p] = true
+		}
+		for _, m := range [2]map[string][]byte{before, after} {
 			for p := range m {
 				pathSet[p] = true
 			}
 		}
-		for _, p := range request.ProfilePaths {
-			pathSet[p], explicit[p] = true, true
-		}
 		for _, p := range slices.Sorted(maps.Keys(pathSet)) {
 			changed := !bytes.Equal(before[p], after[p])
-			if !changed && !explicit[p] {
+			if !changed && !slices.Contains(request.ProfilePaths, p) {
 				continue
 			}
-			base := files[p]
+			base, op, parseErr := files[p], AgentProfileReplace, error(nil)
 			if !base.Exists {
 				base.Revision = revisionfile.MissingRevision
+			} else if dErr := decodeProfileSnapshot(p, p, base.Content, nil); dErr != nil {
+				parseErr = fmt.Errorf("%w: %s: %v", ErrInvalidAgentProfile, p, dErr)
 			}
-			change := AgentProfileChange{Path: p, BaseRevision: base.Revision, Operation: AgentProfileReplace, Content: after[p]}
-			if base.Exists {
-				if err := validateAgentProfileFile(p, base.Content); err != nil {
-					change.Err = fmt.Errorf("%w: %s: %v", ErrInvalidAgentProfile, p, err)
-				}
+			if _, ok := after[p]; !ok {
+				op = AgentProfileDelete
 			}
-			if change.Err == nil && !changed {
-				continue
+			if parseErr != nil || changed {
+				plan.Profiles = append(plan.Profiles, AgentProfileChange{p, base.Revision, op, after[p], parseErr})
 			}
-			if !hasKey(after, p) {
-				change.Operation = AgentProfileDelete
-			}
-			plan.Profiles = append(plan.Profiles, change)
 		}
 		return nil
 	})
@@ -605,11 +537,10 @@ func AgentProfilePath(kind string) (string, error) {
 }
 
 func AgentProfilePatchPaths(changes json.RawMessage) ([]string, error) {
-	if _, err := decodeSettingsPatchObject(changes); err != nil {
-		return nil, err
-	}
 	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(changes, &fields); err != nil {
+	if _, err := decodeStrictSettingsJSON(changes, true); err != nil {
+		return nil, err
+	} else if err := json.Unmarshal(changes, &fields); err != nil {
 		return nil, err
 	}
 	paths := map[string]bool{}
@@ -620,11 +551,9 @@ func AgentProfilePatchPaths(changes json.RawMessage) ([]string, error) {
 			if err := json.Unmarshal(value, &kinds); err != nil {
 				return nil, err
 			}
-			if kinds == nil {
-				if field == "agent_runtimes" {
-					paths["main/writing.toml"], paths["main/general.toml"] = true, true
-					continue
-				}
+			if kinds == nil && field == "agent_runtimes" {
+				paths["main/writing.toml"], paths["main/general.toml"] = true, true
+			} else if kinds == nil {
 				for _, p := range allMainAgentProfiles {
 					paths["main/"+p.Filename] = true
 				}
@@ -648,52 +577,35 @@ func AgentProfilePatchPaths(changes json.RawMessage) ([]string, error) {
 }
 
 func encodeAgentProfileFiles(s Settings) (map[string][]byte, error) {
-	files := make(map[string][]byte, len(allMainAgentProfiles)+len(s.CustomAgents)+len(s.SubAgents))
+	custom, subs := SanitizeCustomAgents(s.CustomAgents), SanitizeSubAgents(s.SubAgents)
+	if err := validateSettingsRuntimes(Settings{AgentRuntimes: s.AgentRuntimes, CustomAgents: custom}); err != nil {
+		return nil, err
+	}
+	files := make(map[string][]byte, len(allMainAgentProfiles)+len(custom)+len(subs))
 	for _, p := range allMainAgentProfiles {
-		content, err := encodeMainAgentProfile(s, p)
+		b, err := encodeMainAgentProfile(s, p)
 		if err != nil {
 			return nil, err
 		}
-		files["main/"+p.Filename] = content
+		files["main/"+p.Filename] = b
 	}
-	for _, a := range SanitizeCustomAgents(s.CustomAgents) {
-		if err := validateSettingsRuntimes(Settings{CustomAgents: []CustomAgentConfig{a}}); err != nil {
-			return nil, err
-		}
+	for _, a := range custom {
 		ver := agentProfileSchemaVersion
 		if a.Runtime != nil {
 			ver = agentRuntimeProfileSchemaVersion
 		}
-		content, err := toml.Marshal(agentCollectionDocument[CustomAgentConfig]{ver, "custom_main_agent", a})
+		b, err := toml.Marshal(agentCollectionDocument[CustomAgentConfig]{ver, "custom_main_agent", a})
 		if err != nil {
 			return nil, err
 		}
-		files["custom/"+a.ID+".toml"] = content
+		files["custom/"+a.ID+".toml"] = b
 	}
-	for _, a := range SanitizeSubAgents(s.SubAgents) {
-		content, err := toml.Marshal(agentCollectionDocument[SubAgentConfig]{agentProfileSchemaVersion, "subagent", a})
+	for _, a := range subs {
+		b, err := toml.Marshal(agentCollectionDocument[SubAgentConfig]{agentProfileSchemaVersion, "subagent", a})
 		if err != nil {
 			return nil, err
 		}
-		files["subagents/"+a.ID+".toml"] = content
+		files["subagents/"+a.ID+".toml"] = b
 	}
 	return files, nil
-}
-
-func validateAgentProfileFile(path string, content []byte) error {
-	for _, p := range allMainAgentProfiles {
-		if path == "main/"+p.Filename {
-			_, err := decodeMainAgentProfile(path, content, p)
-			return err
-		}
-	}
-	switch filepath.ToSlash(filepath.Dir(path)) {
-	case "custom":
-		_, err := decodeCustomAgentProfile(path, content)
-		return err
-	case "subagents":
-		_, _, err := decodeProfileItem(path, content, "SubAgent Profile", "subagent", false, SanitizeSubAgents)
-		return err
-	}
-	return fmt.Errorf("unknown Agent Profile path %q", strings.TrimSpace(path))
 }

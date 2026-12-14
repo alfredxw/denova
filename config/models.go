@@ -1,6 +1,7 @@
 package config
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,9 +18,9 @@ import (
 )
 
 const (
-	DefaultModelEndpointID     = "default"
-	DefaultContextWindowTokens = 400000
-	MaxContextWindowTokens     = 2000000
+	defaultEndpointID    = "default"
+	defaultContextWindow = 400000
+	maxContextWindow     = 2000000
 
 	DefaultImageAPIProfileID = "default"
 	ImageProviderOpenAI      = "openai"
@@ -33,29 +34,18 @@ const (
 	ImageProtocolComfyUI     = "comfyui-workflow"
 	ImageProtocolArk         = "ark-images"
 	ImageProtocolGemini      = "gemini-images"
-	DefaultImageAPIProvider  = ImageProviderOpenAI
-	DefaultImageAPIProtocol  = ImageProtocolOpenAI
-	DefaultImageAPIBaseURL   = "https://api.openai.com/v1"
-	DefaultImageAPIModel     = "gpt-image-2"
-	MaxImagePromptGuideBytes = 64 * 1024
 	ComfyUIWorkflowAPI       = "api"
 	ComfyUIWorkflowRemote    = "remote"
 )
 
 var (
-	ErrRuntimeModelProfile     = errors.New("runtime API model profile is unavailable or incompatible")
-	ErrImageAPIProfileNotFound = errors.New("image model profile not found")
-	ErrImageAPIKeyMissing      = errors.New("image model API key is missing")
-	ErrImageAPIModelMissing    = errors.New("image model is missing")
-	ErrComfyUIWorkflowMissing  = errors.New("ComfyUI API-format workflow is missing")
-	ErrImageProviderInvalid    = errors.New("image provider is invalid")
-	ErrImageProtocolInvalid    = errors.New("image protocol is invalid")
-	routeMetaFields            = map[string]bool{"ID": true, "Name": true, "Enabled": true}
+	ErrRuntimeModelProfile    = errors.New("runtime API model profile is unavailable or incompatible")
+	errComfyUIWorkflowMissing = errors.New("ComfyUI API-format workflow is missing")
+	routeMetaFields           = map[string]bool{"ID": true, "Name": true, "Enabled": true}
 )
 
 type endpointProfileCatalog[E, P any] struct {
 	defaultID, defaultBase string
-	normalizeEndpoint      func(E) E
 	sanitizeEndpoint       func(E, string) E
 	mergeProfile           func(P, P) P
 	normalizeProfile       func(P) P
@@ -69,65 +59,38 @@ func (c endpointProfileCatalog[E, P]) endpointID(e E) string {
 func (c endpointProfileCatalog[E, P]) profileID(p P) string {
 	return firstNonEmpty(strField(p, "ID"), strField(p, "Model"))
 }
-
-func profileFromEndpoint[E, P any](e E) P {
-	var p P
-	copyMatchingFields(reflect.ValueOf(&p).Elem(), reflect.ValueOf(&e).Elem(), nil)
-	return p
+func (c endpointProfileCatalog[E, P]) findEndpoint(eps []E, id string) (E, bool) {
+	return findByID(eps, id, c.endpointID)
+}
+func (c endpointProfileCatalog[E, P]) mergeEndpoints(p, ch []E) []E {
+	return mergeNamedSlice(p, ch, c.endpointID, c.mergeEndpoint, nil)
+}
+func (c endpointProfileCatalog[E, P]) mergeProfiles(p, ch []P) []P {
+	return mergeNamedSlice(p, ch, c.profileID, c.mergeProfile, c.keepDraft)
+}
+func (c endpointProfileCatalog[E, P]) mergeEndpoint(p, ch E) E {
+	return c.sanitizeEndpoint(copyStruct[E](c.mergeProfile(copyStruct[P](p), copyStruct[P](ch))), firstNonEmpty(c.endpointID(ch), c.endpointID(p)))
 }
 
-func (c endpointProfileCatalog[E, P]) endpointFromProfile(p P, id string) E {
-	var e E
-	ev := reflect.ValueOf(&e).Elem()
-	copyMatchingFields(ev, reflect.ValueOf(&p).Elem(), nil)
-	setStrField(&e, "ID", id)
-	for _, name := range [4]string{"Name", "Provider", "Protocol", "BaseURL"} {
-		if f := ev.FieldByName(name); f.IsValid() && f.Kind() == reflect.String {
-			f.SetString(strings.TrimSpace(f.String()))
-		}
-	}
-	if c.normalizeEndpoint != nil {
-		e = c.normalizeEndpoint(e)
-	}
-	return e
-}
-
-func profileHasRouting[E, P any](p P) bool {
-	pv, et := reflect.ValueOf(&p).Elem(), reflect.TypeFor[E]()
-	for i := range et.NumField() {
-		if name := et.Field(i).Name; !routeMetaFields[name] {
-			if f := pv.FieldByName(name); f.IsValid() && !f.IsZero() {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func (c endpointProfileCatalog[E, P]) clearProfileRoute(p P) P {
-	pv, et := reflect.ValueOf(&p).Elem(), reflect.TypeFor[E]()
+// scanRoute inspects (clear=false) or clears (clear=true) endpoint routing fields on a profile.
+func scanRoute[E, P any](p *P, clear bool) (hasRoute bool) {
+	pv, et := reflect.ValueOf(p).Elem(), reflect.TypeFor[E]()
 	for i := range pv.NumField() {
 		name := pv.Type().Field(i).Name
-		if _, inEndpoint := et.FieldByName(name); (!routeMetaFields[name] && inEndpoint) || strings.HasPrefix(name, "LegacyOpenAI") {
+		if _, inEp := et.FieldByName(name); !routeMetaFields[name] && inEp {
+			hasRoute = hasRoute || !pv.Field(i).IsZero()
+			if clear {
+				pv.Field(i).SetZero()
+			}
+		} else if clear && strings.HasPrefix(name, "LegacyOpenAI") {
 			pv.Field(i).SetZero()
 		}
 	}
-	return p
-}
-
-func (c endpointProfileCatalog[E, P]) sanitizeOneEndpoint(ep E, id string) E {
-	if c.sanitizeEndpoint != nil {
-		return c.sanitizeEndpoint(ep, id)
-	}
-	p := profileFromEndpoint[E, P](ep)
-	if c.normalizeProfile != nil {
-		p = c.normalizeProfile(p)
-	}
-	return c.endpointFromProfile(p, id)
+	return hasRoute
 }
 
 func (c endpointProfileCatalog[E, P]) routeSignature(e E) string {
-	norm := c.sanitizeOneEndpoint(e, "")
+	norm := c.sanitizeEndpoint(e, "")
 	ev := reflect.ValueOf(&norm).Elem()
 	for _, name := range [4]string{"ID", "Name", "Enabled", "APIKey"} {
 		if f := ev.FieldByName(name); f.IsValid() {
@@ -135,35 +98,21 @@ func (c endpointProfileCatalog[E, P]) routeSignature(e E) string {
 		}
 	}
 	setStrField(&norm, "BaseURL", strings.TrimRight(strings.TrimSpace(strField(norm, "BaseURL")), "/"))
-	encoded, _ := json.Marshal(norm)
-	return string(encoded)
-}
-
-func (c endpointProfileCatalog[E, P]) mergeEndpoint(parent, child E) E {
-	return c.endpointFromProfile(c.mergeProfile(profileFromEndpoint[E, P](parent), profileFromEndpoint[E, P](child)), firstNonEmpty(c.endpointID(child), c.endpointID(parent)))
-}
-func (c endpointProfileCatalog[E, P]) mergeEndpoints(parent, child []E) []E {
-	return mergeNamedSlice(parent, child, c.endpointID, setEndpointID[E], c.mergeEndpoint, nil)
-}
-func (c endpointProfileCatalog[E, P]) mergeProfiles(parent, child []P) []P {
-	return mergeNamedSlice(parent, child, c.profileID, setEndpointID[P], c.mergeProfile, c.keepDraft)
-}
-func (c endpointProfileCatalog[E, P]) findEndpoint(endpoints []E, id string) (E, bool) {
-	return findByID(endpoints, id, c.endpointID)
+	b, _ := json.Marshal(norm)
+	return string(b)
 }
 
 func (c endpointProfileCatalog[E, P]) sanitizeEndpoints(endpoints []E) []E {
-	out, seen := make([]E, 0, len(endpoints)), make(map[string]struct{}, len(endpoints))
+	out, seen := make([]E, 0, len(endpoints)), make(map[string]bool, len(endpoints))
 	for _, ep := range endpoints {
-		if id := c.endpointID(ep); id != "" && !hasKey(seen, id) {
-			seen[id] = struct{}{}
-			out = append(out, c.sanitizeOneEndpoint(ep, id))
+		if id := c.endpointID(ep); id != "" && !seen[id] {
+			seen[id], out = true, append(out, c.sanitizeEndpoint(ep, id))
 		}
 	}
 	return out
 }
 
-func (c endpointProfileCatalog[E, P]) sanitizeProfiles(profiles []P, clean func(*P), isDraft func(P) bool, fillModel func(P) bool) []P {
+func (c endpointProfileCatalog[E, P]) sanitizeProfiles(profiles []P, clean func(*P), isDraft, fillModel func(P) bool) []P {
 	if len(profiles) == 0 {
 		return profiles
 	}
@@ -200,7 +149,7 @@ func (c endpointProfileCatalog[E, P]) withEndpoint(endpoints []E, defaultEp func
 		}
 		return profile
 	}
-	profile = c.clearProfileRoute(profile)
+	scanRoute[E](&profile, true)
 	copyMatchingFields(reflect.ValueOf(&profile).Elem(), reflect.ValueOf(&ep).Elem(), routeMetaFields)
 	setStrField(&profile, "EndpointID", epID)
 	return profile
@@ -221,80 +170,68 @@ func (c endpointProfileCatalog[E, P]) buildProfileMap(endpoints []E, profiles []
 	return out
 }
 
-func (c endpointProfileCatalog[E, P]) prepareEndpointDraft(endpoints []E, endpoint E, profile *P, draftID string) []E {
-	epID := firstNonEmpty(c.endpointID(endpoint), strField(*profile, "EndpointID"), draftID)
-	setStrField(&endpoint, "ID", epID)
+func (c endpointProfileCatalog[E, P]) prepareDraft(endpoints []E, profiles []P, ep E, draft P, draftID, label string) ([]E, P, P, string, bool, error) {
+	epID := firstNonEmpty(c.endpointID(ep), strField(draft, "EndpointID"), draftID)
+	setStrField(&ep, "ID", epID)
 	if stored, ok := c.findEndpoint(endpoints, epID); ok {
-		endpoint = c.mergeEndpoint(stored, endpoint)
+		ep = c.mergeEndpoint(stored, ep)
 	}
-	setStrField(profile, "EndpointID", epID)
-	return upsertByID(slices.Clone(endpoints), endpoint, c.endpointID, nil)
+	setStrField(&draft, "EndpointID", epID)
+	eps, id := upsertByID(slices.Clone(endpoints), ep, c.endpointID, nil), c.profileID(draft)
+	if id == "" {
+		return nil, draft, draft, "", false, fmt.Errorf("%s profile requires an id or model", label)
+	}
+	base, ok := findByID(profiles, id, c.profileID)
+	return eps, base, draft, id, ok, nil
 }
 
-func (c endpointProfileCatalog[E, P]) applyEnvOverride(endpoints *[]E, profiles *[]P, epOverride E, applyEp bool, defaultEp E, profOverride P, applyProf bool, defaultProf P) {
-	if applyEp {
-		*endpoints = upsertDefault(*endpoints, c.defaultID, epOverride, defaultEp, c.endpointID, c.mergeEndpoint)
-	}
-	if applyProf {
-		*profiles = upsertDefault(*profiles, c.defaultID, profOverride, defaultProf, c.profileID, c.mergeProfile)
+func upsertDefaultEnv[T any](items *[]T, idOf func(T) string, def, ovr T, merge func(T, T) T) {
+	if i := slices.IndexFunc(*items, func(x T) bool { return idOf(x) == idOf(ovr) }); i >= 0 {
+		(*items)[i] = merge((*items)[i], ovr)
+	} else {
+		*items = append(*items, merge(def, ovr))
 	}
 }
 
-func (c endpointProfileCatalog[E, P]) migrateEmbedded(rawEndpoints []E, rawProfiles []P, defaultEp E, preMigrate func(P) P) ([]E, []P, bool) {
-	endpoints, profiles, hasDefault := c.sanitizeEndpoints(rawEndpoints), make([]P, 0, len(rawProfiles)+1), false
-	ensureEndpoint := func(cand E, base, fallbackName string) string {
-		route, key := c.routeSignature(cand), strField(cand, "APIKey")
-		for _, ep := range endpoints {
-			if c.routeSignature(ep) == route && strField(ep, "APIKey") == key {
-				return c.endpointID(ep)
-			}
-		}
-		used := make(map[string]struct{}, len(endpoints))
-		for _, ep := range endpoints {
-			used[c.endpointID(ep)] = struct{}{}
-		}
-		epID := firstNonEmpty(base, c.defaultBase)
-		for suffix := 2; hasKey(used, epID); suffix++ {
-			epID = firstNonEmpty(base, c.defaultBase) + "-" + strconv.Itoa(suffix)
-		}
-		setStrField(&cand, "ID", epID)
-		setStrField(&cand, "Name", firstNonEmpty(strField(cand, "Name"), fallbackName))
-		endpoints = append(endpoints, cand)
-		return epID
-	}
+func (c endpointProfileCatalog[E, P]) migrateEmbedded(rawEndpoints []E, rawProfiles []P, defaultEp E, preMigrate func(P) (P, bool)) ([]E, []P, bool, bool) {
+	endpoints, profiles, hasDefault, migrated := c.sanitizeEndpoints(rawEndpoints), make([]P, 0, len(rawProfiles)+1), false, false
 	for _, p := range rawProfiles {
-		if preMigrate != nil {
-			p = preMigrate(p)
+		var extra bool
+		p, extra = preMigrate(p)
+		migrated = migrated || extra
+		id, epID, hasRoute := c.profileID(p), strings.TrimSpace(strField(p, "EndpointID")), scanRoute[E](&p, false)
+		if id != "" {
+			hasDefault = hasDefault || id == c.defaultID
+			setStrField(&p, "ID", id)
 		}
-		id, epID := c.profileID(p), strings.TrimSpace(strField(p, "EndpointID"))
-		if id == "" {
-			if epID == "" && profileHasRouting[E](p) {
-				setStrField(&p, "EndpointID", ensureEndpoint(c.endpointFromProfile(p, ""), c.defaultBase, strField(p, "Name")))
-			}
-			profiles = append(profiles, c.clearProfileRoute(p))
-			continue
-		}
-		hasDefault = hasDefault || id == c.defaultID
-		if epID == "" {
-			cand, base := c.endpointFromProfile(p, ""), id+"-endpoint"
+		migrated = migrated || hasRoute || (epID == "" && id != "")
+		if epID == "" && (id != "" || hasRoute) {
+			cand, prefix := c.sanitizeEndpoint(copyStruct[E](p), ""), c.defaultBase
 			if id == c.defaultID {
-				cand, base = c.mergeEndpoint(defaultEp, cand), c.defaultID
-				setStrField(&cand, "ID", c.defaultID)
+				cand, prefix = c.mergeEndpoint(defaultEp, cand), c.defaultID
+			} else if id != "" {
+				prefix = id + "-endpoint"
 			}
-			epID = ensureEndpoint(cand, base, strField(p, "Name"))
+			route, key := c.routeSignature(cand), strField(cand, "APIKey")
+			if i := slices.IndexFunc(endpoints, func(ep E) bool { return c.routeSignature(ep) == route && strField(ep, "APIKey") == key }); i >= 0 {
+				epID = c.endpointID(endpoints[i])
+			} else {
+				epID = prefix
+				for n := 2; slices.ContainsFunc(endpoints, func(e E) bool { return c.endpointID(e) == epID }); n++ {
+					epID = prefix + "-" + strconv.Itoa(n)
+				}
+				setStrField(&cand, "ID", epID)
+				setStrField(&cand, "Name", firstNonEmpty(strField(cand, "Name"), strField(p, "Name")))
+				endpoints = append(endpoints, cand)
+			}
 		}
-		setStrField(&p, "ID", id)
-		setStrField(&p, "EndpointID", epID)
-		profiles = append(profiles, c.clearProfileRoute(p))
+		if epID != "" {
+			setStrField(&p, "EndpointID", epID)
+		}
+		scanRoute[E](&p, true)
+		profiles = append(profiles, p)
 	}
-	return c.sanitizeEndpoints(endpoints), profiles, hasDefault
-}
-
-func upsertDefault[T any](items []T, defaultID string, override, fallback T, idOf func(T) string, merge func(T, T) T) []T {
-	if _, found := findByID(items, defaultID, idOf); found {
-		return upsertByID(items, override, idOf, merge)
-	}
-	return append(items, merge(fallback, override))
+	return c.sanitizeEndpoints(endpoints), profiles, hasDefault, migrated
 }
 
 type ModelProfileSettings struct {
@@ -317,7 +254,6 @@ type ModelProfileSettings struct {
 	ContextWindowTokens *int                         `toml:"context_window_tokens,omitempty" json:"context_window_tokens,omitempty"`
 	MaxTokens           *int                         `toml:"max_tokens,omitempty" json:"max_tokens,omitempty"`
 }
-
 type ModelEndpointSettings struct {
 	ID                string                       `toml:"id,omitempty" json:"id,omitempty"`
 	Name              string                       `toml:"name,omitempty" json:"name,omitempty"`
@@ -330,15 +266,12 @@ type ModelEndpointSettings struct {
 	ProtocolOptions   map[string]any               `toml:"protocol_options,omitempty" json:"protocol_options,omitempty"`
 	SessionKeyMapping *providers.SessionKeyMapping `toml:"session_key_mapping,omitempty" json:"session_key_mapping,omitempty"`
 }
-
 type AgentModelSettings = AgentKindSlots[AgentModelOverride]
-
 type AgentModelOverride struct {
 	ProfileID     string   `toml:"profile_id,omitempty" json:"profile_id,omitempty"`
 	Temperature   *float64 `toml:"temperature,omitempty" json:"temperature,omitempty"`
 	ThinkingLevel string   `toml:"thinking_level,omitempty" json:"thinking_level,omitempty"`
 }
-
 type ResolvedModelSettings struct {
 	ProfileID, Provider, Protocol, APIKey, BaseURL, Model string
 	Headers                                               map[string]string
@@ -351,118 +284,88 @@ type ResolvedModelSettings struct {
 }
 
 var modelCatalog = endpointProfileCatalog[ModelEndpointSettings, ModelProfileSettings]{
-	defaultID: DefaultModelEndpointID, defaultBase: "endpoint",
+	defaultID: defaultEndpointID, defaultBase: "endpoint",
 	mergeProfile: mergeModelProfile, normalizeProfile: normalizeModelProfileRouting,
 	missingEndpoint: func(p ModelProfileSettings) ModelProfileSettings { p.Provider = "__missing_endpoint__"; return p },
+	sanitizeEndpoint: func(e ModelEndpointSettings, id string) ModelEndpointSettings {
+		e = copyStruct[ModelEndpointSettings](normalizeModelProfileRouting(copyStruct[ModelProfileSettings](e)))
+		e.ID = id
+		trimStrings(&e.Name, &e.Provider, &e.Protocol, &e.BaseURL)
+		return e
+	},
 }
 
-func MergeAgentModelSettings(parent, child AgentModelSettings) AgentModelSettings {
-	return mergeAgentSlots(parent, child, mergeAgentModelOverride)
-}
-
-func ApplyModelEnvironment(cfg *Config) {
+func applyModelEnvironment(cfg *Config) {
 	if cfg == nil {
 		return
 	}
-	ep, prof := ModelEndpointSettings{ID: DefaultModelEndpointID}, ModelProfileSettings{ID: DefaultModelEndpointID}
-	if v := os.Getenv("OPENAI_API_KEY"); v != "" {
-		cfg.OpenAIAPIKey, ep.APIKey = v, v
+	ep, prof := ModelEndpointSettings{ID: defaultEndpointID}, ModelProfileSettings{ID: defaultEndpointID}
+	envSet := func(key string, dst, ovr *string) {
+		if v := os.Getenv(key); v != "" {
+			*dst, *ovr = v, v
+		}
 	}
-	if v := os.Getenv("OPENAI_BASE_URL"); v != "" {
-		cfg.OpenAIBaseURL, ep.BaseURL = v, v
+	envSet("OPENAI_API_KEY", &cfg.OpenAIAPIKey, &ep.APIKey)
+	envSet("OPENAI_BASE_URL", &cfg.OpenAIBaseURL, &ep.BaseURL)
+	envSet("OPENAI_MODEL", &cfg.OpenAIModel, &prof.Model)
+	if ep.APIKey != "" || ep.BaseURL != "" {
+		upsertDefaultEnv(&cfg.ModelEndpoints, modelCatalog.endpointID, legacyModelEndpoint(cfg), ep, modelCatalog.mergeEndpoint)
 	}
-	if v := os.Getenv("OPENAI_MODEL"); v != "" {
-		cfg.OpenAIModel, prof.Model = v, v
+	if prof.Model != "" {
+		upsertDefaultEnv(&cfg.ModelProfiles, modelCatalog.profileID, ModelProfileSettings{ID: defaultEndpointID, EndpointID: defaultEndpointID}, prof, mergeModelProfile)
 	}
-	modelCatalog.applyEnvOverride(
-		&cfg.ModelEndpoints, &cfg.ModelProfiles,
-		ep, ep.APIKey != "" || ep.BaseURL != "", legacyModelEndpoint(cfg),
-		prof, prof.Model != "", ModelProfileSettings{ID: DefaultModelEndpointID, EndpointID: DefaultModelEndpointID},
-	)
-	syncLegacyModelProjection(cfg)
-}
-
-func syncLegacyModelProjection(cfg *Config) {
-	if cfg != nil {
-		r := ResolveAgentModel(cfg, "")
-		cfg.OpenAIAPIKey, cfg.OpenAIBaseURL, cfg.OpenAIModel, cfg.OpenAIContextWindowTokens = r.APIKey, r.BaseURL, r.Model, r.ContextWindowTokens
-	}
+	r := ResolveAgentModel(cfg, "")
+	cfg.OpenAIAPIKey, cfg.OpenAIBaseURL, cfg.OpenAIModel, cfg.OpenAIContextWindowTokens = r.APIKey, r.BaseURL, r.Model, r.ContextWindowTokens
 }
 
 func ResolveAgentModel(cfg *Config, agentKind string) ResolvedModelSettings {
 	if cfg == nil {
 		return ResolvedModelSettings{}
 	}
+	inherit := func(p, base ModelProfileSettings, copyRoute bool) ModelProfileSettings {
+		if copyRoute {
+			p.Provider = firstNonEmpty(p.Provider, base.Provider)
+		}
+		if p.Provider == "" || (copyRoute && p.Provider == base.Provider) {
+			if copyRoute {
+				p.Protocol = firstNonEmpty(p.Protocol, base.Protocol)
+			}
+			p.BaseURL = firstNonEmpty(p.BaseURL, base.BaseURL)
+		}
+		if p.APIKey == "" && originCredentialScope(p.BaseURL, p.Provider) == originCredentialScope(base.BaseURL, base.Provider) {
+			p.APIKey = base.APIKey
+		}
+		p.Model, p.ContextWindowTokens = firstNonEmpty(p.Model, base.Model), cmp.Or(p.ContextWindowTokens, base.ContextWindowTokens)
+		return p
+	}
 	legacy := legacyModelProfile(cfg)
 	profiles := modelCatalog.buildProfileMap(cfg.ModelEndpoints, cfg.ModelProfiles, func() ModelEndpointSettings { return legacyModelEndpoint(cfg) }, legacy)
-	def := profiles[DefaultModelEndpointID]
-	if def.BaseURL == "" && def.Provider == "" {
-		def.BaseURL = cfg.OpenAIBaseURL
-	}
-	if def.APIKey == "" && originCredentialScope(def.BaseURL, def.Provider) == originCredentialScope(legacy.BaseURL, legacy.Provider) {
-		def.APIKey = legacy.APIKey
-	}
-	def.Model = firstNonEmpty(def.Model, cfg.OpenAIModel)
-	if def.ContextWindowTokens == nil {
-		def.ContextWindowTokens = intPtr(resolveInt(&cfg.OpenAIContextWindowTokens, DefaultContextWindowTokens, 1, 0))
-	}
-	profiles[DefaultModelEndpointID] = def
-
+	def := inherit(profiles[defaultEndpointID], legacy, false)
 	override := mergeAgentModelOverride(cfg.AgentModels.Default, cfg.AgentModels.activeSlot(agentKind))
-	profileID := firstNonEmpty(override.ProfileID, DefaultModelEndpointID)
-	profile, ok := profiles[profileID]
-	if !ok {
-		profileID, profile = DefaultModelEndpointID, def
-	}
-	profile.Provider = firstNonEmpty(profile.Provider, def.Provider)
-	if profile.Provider == "" || profile.Provider == def.Provider {
-		profile.Protocol, profile.BaseURL = firstNonEmpty(profile.Protocol, def.Protocol), firstNonEmpty(profile.BaseURL, def.BaseURL)
-	}
-	if profile.APIKey == "" && originCredentialScope(profile.BaseURL, profile.Provider) == originCredentialScope(def.BaseURL, def.Provider) {
-		profile.APIKey = def.APIKey
-	}
-	profile.Model = firstNonEmpty(profile.Model, def.Model)
-	if profile.ContextWindowTokens == nil {
-		profile.ContextWindowTokens = def.ContextWindowTokens
-	}
-	temp := profile.Temperature
-	coalescePtr(&temp, override.Temperature)
-	thinking := string(providers.ThinkingLevelDefault)
-	if strings.TrimSpace(override.ThinkingLevel) != "" {
-		thinking = string(providers.NormalizeThinkingLevel(override.ThinkingLevel))
+	profileID := firstNonEmpty(override.ProfileID, defaultEndpointID)
+	p, ok := profiles[profileID]
+	if !ok || profileID == defaultEndpointID {
+		profileID, p = defaultEndpointID, def
+	} else {
+		p = inherit(p, def, true)
 	}
 	return ResolvedModelSettings{
-		ProfileID: profileID, Provider: profile.Provider, Protocol: profile.Protocol, APIKey: profile.APIKey,
-		BaseURL: profile.BaseURL, Model: profile.Model, Headers: maps.Clone(profile.Headers),
-		ProtocolOptions: cloneAnyMap(profile.ProtocolOptions), SessionKeyMapping: clonePtr(profile.SessionKeyMapping),
-		Temperature: temp, ContextWindowTokens: *profile.ContextWindowTokens, MaxTokens: profile.MaxTokens, ThinkingLevel: thinking,
+		profileID, p.Provider, p.Protocol, p.APIKey, p.BaseURL, p.Model, maps.Clone(p.Headers),
+		mergeAnyMap(nil, p.ProtocolOptions), clonePtr(p.SessionKeyMapping), cmp.Or(override.Temperature, p.Temperature), *p.ContextWindowTokens, p.MaxTokens, string(providers.NormalizeThinkingLevel(override.ThinkingLevel)),
 	}
 }
 
-func ResolveModelProfileDraft(cfg *Config, endpoint ModelEndpointSettings, profile ModelProfileSettings) (ResolvedModelSettings, error) {
+func ResolveModelProfileDraft(cfg *Config, endpoint ModelEndpointSettings, draft ModelProfileSettings) (ResolvedModelSettings, error) {
 	if cfg == nil {
-		return ResolvedModelSettings{}, fmt.Errorf("config is nil")
+		return ResolvedModelSettings{}, errors.New("config is nil")
 	}
-	tmp := *cfg
-	tmp.ModelEndpoints = modelCatalog.prepareEndpointDraft(cfg.ModelEndpoints, endpoint, &profile, "__model_endpoint_draft__")
-	return ResolveModelProfile(&tmp, profile)
-}
-
-func ResolveModelProfile(cfg *Config, draft ModelProfileSettings) (ResolvedModelSettings, error) {
-	if cfg == nil {
-		return ResolvedModelSettings{}, fmt.Errorf("config is nil")
+	eps, base, draft, originalID, _, err := modelCatalog.prepareDraft(cfg.ModelEndpoints, cfg.ModelProfiles, endpoint, draft, "__model_endpoint_draft__", "model")
+	if err != nil {
+		return ResolvedModelSettings{}, err
 	}
-	originalID := modelCatalog.profileID(draft)
-	if originalID == "" {
-		return ResolvedModelSettings{}, fmt.Errorf("model profile requires an id or model")
-	}
-	base, _ := findByID(cfg.ModelProfiles, originalID, modelCatalog.profileID)
-	draft = mergeModelProfile(base, draft)
-	const validationID = "__model_validation__"
-	draft.ID = validationID
-	tmp := *cfg
-	tmp.ModelProfiles = append(slices.Clone(cfg.ModelProfiles), draft)
-	tmp.AgentModels = AgentModelSettings{Default: AgentModelOverride{ProfileID: validationID}}
+	tmp, draft := *cfg, mergeModelProfile(base, draft)
+	draft.ID = "__model_validation__"
+	tmp.ModelEndpoints, tmp.ModelProfiles, tmp.AgentModels = eps, append(slices.Clone(cfg.ModelProfiles), draft), AgentModelSettings{Default: AgentModelOverride{ProfileID: draft.ID}}
 	resolved := ResolveAgentModel(&tmp, "")
 	resolved.ProfileID = originalID
 	return resolved, nil
@@ -470,183 +373,134 @@ func ResolveModelProfile(cfg *Config, draft ModelProfileSettings) (ResolvedModel
 
 func ApplyAgentModelSelection(cfg *Config, agentKind, profileID, thinkingLevel string) error {
 	if cfg == nil {
-		return fmt.Errorf("config is nil")
+		return errors.New("config is nil")
 	}
 	kind := strings.TrimSpace(agentKind)
 	if _, ok := LookupAgentKind(kind); !ok {
 		return fmt.Errorf("unsupported Agent kind %q", agentKind)
 	}
-	if profileID = strings.TrimSpace(profileID); !ModelProfileExists(cfg, profileID) {
+	if profileID = strings.TrimSpace(profileID); !modelProfileExists(cfg, profileID) {
 		return fmt.Errorf("model profile %q does not exist", profileID)
 	}
 	level, err := providers.ParseThinkingLevel(thinkingLevel)
 	if err != nil {
 		return err
 	}
-	override := cfg.AgentModels.activeSlot(kind)
-	override.ProfileID, override.ThinkingLevel = profileID, string(level)
-	cfg.AgentModels.setActiveSlot(kind, override)
+	o := cfg.AgentModels.activeSlot(kind)
+	o.ProfileID, o.ThinkingLevel = profileID, string(level)
+	cfg.AgentModels.setActiveSlot(kind, o)
 	return nil
 }
 
-func ModelProfileExists(cfg *Config, profileID string) bool {
-	if profileID = strings.TrimSpace(profileID); profileID == DefaultModelEndpointID {
-		return true
-	}
-	if cfg == nil || profileID == "" {
-		return false
-	}
+func modelProfileExists(cfg *Config, profileID string) bool {
+	profileID = strings.TrimSpace(profileID)
 	_, ok := findByID(cfg.ModelProfiles, profileID, modelCatalog.profileID)
-	return ok
+	return profileID == defaultEndpointID || (profileID != "" && ok)
 }
 
 func ResolveRuntimeModel(cfg *Config, selection RuntimeSelection) (ResolvedModelSettings, error) {
 	id := selection.ModelProfileID()
-	if cfg == nil || id == "" || !ModelProfileExists(cfg, id) {
+	if cfg == nil || id == "" || !modelProfileExists(cfg, id) {
 		return ResolvedModelSettings{}, ErrRuntimeModelProfile
 	}
-	resolved, err := ResolveModelProfile(cfg, ModelProfileSettings{ID: id})
-	if err != nil || len(resolved.ProtocolOptions) != 0 || (resolved.SessionKeyMapping != nil && resolved.SessionKeyMapping.Location != providers.SessionKeyLocationNone) {
+	tmp := *cfg
+	tmp.AgentModels = AgentModelSettings{Default: AgentModelOverride{ProfileID: id}}
+	resolved := ResolveAgentModel(&tmp, "")
+	if len(resolved.ProtocolOptions) != 0 || (resolved.SessionKeyMapping != nil && resolved.SessionKeyMapping.Location != providers.SessionKeyLocationNone) {
 		return ResolvedModelSettings{}, ErrRuntimeModelProfile
 	}
-	registry, err := builtin.NewRegistry()
+	reg, err := builtin.NewRegistry()
 	if err != nil {
 		return ResolvedModelSettings{}, err
 	}
-	provider := providers.ProviderID(resolved.Provider)
-	if provider == "" {
-		provider = providers.ProviderOpenAICompatible
-	}
-	route, err := registry.Resolve(providers.ModelConfig{Provider: provider, Protocol: providers.ProtocolID(resolved.Protocol), BaseURL: resolved.BaseURL, Model: resolved.Model, APIKey: resolved.APIKey, Headers: resolved.Headers})
+	route, err := reg.Resolve(providers.ModelConfig{
+		Provider: providers.ProviderID(firstNonEmpty(resolved.Provider, string(providers.ProviderOpenAICompatible))),
+		Protocol: providers.ProtocolID(resolved.Protocol), BaseURL: resolved.BaseURL, Model: resolved.Model, APIKey: resolved.APIKey, Headers: resolved.Headers,
+	})
 	want := providers.ProtocolOpenAIResponses
 	if selection.Kind == RuntimeClaude {
 		want = providers.ProtocolAnthropicMessages
 	}
-	if err != nil || route.Protocol != want {
-		return ResolvedModelSettings{}, ErrRuntimeModelProfile
-	}
-	u, err := url.Parse(route.BaseURL)
-	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.RawQuery != "" || u.Fragment != "" || strings.ContainsAny(route.APIKey, "\r\n\x00") {
-		return ResolvedModelSettings{}, ErrRuntimeModelProfile
-	}
+	u, parseErr := url.Parse(route.BaseURL)
+	bad := err != nil || route.Protocol != want || parseErr != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.RawQuery != "" || u.Fragment != "" || strings.ContainsAny(route.APIKey, "\r\n\x00")
 	for k, v := range route.Headers {
-		if strings.ContainsAny(k+v, "\r\n\x00") {
-			return ResolvedModelSettings{}, ErrRuntimeModelProfile
-		}
+		bad = bad || strings.ContainsAny(k+v, "\r\n\x00")
 	}
-	resolved.Protocol, resolved.BaseURL, resolved.Headers = string(route.Protocol), strings.TrimRight(route.BaseURL, "/"), route.Headers
+	if bad {
+		return ResolvedModelSettings{}, ErrRuntimeModelProfile
+	}
 	if strings.TrimSpace(resolved.Model) == "" {
 		return ResolvedModelSettings{}, fmt.Errorf("%w: model is empty", ErrRuntimeModelProfile)
 	}
+	resolved.Protocol, resolved.BaseURL, resolved.Headers = string(route.Protocol), strings.TrimRight(route.BaseURL, "/"), route.Headers
 	return resolved, nil
 }
 
 func sanitizeModelProfiles(profiles []ModelProfileSettings) []ModelProfileSettings {
-	return modelCatalog.sanitizeProfiles(
-		profiles,
-		func(p *ModelProfileSettings) {
-			p.EndpointID, p.Model, p.Name = strings.TrimSpace(p.EndpointID), strings.TrimSpace(p.Model), strings.TrimSpace(p.Name)
-			p.ContextWindowTokens, p.MaxTokens = clampIntPtr(p.ContextWindowTokens, 1, MaxContextWindowTokens), clampIntPtr(p.MaxTokens, 1, 0)
-		},
-		func(p ModelProfileSettings) bool {
-			return p.Name != "" || profileHasRouting[ModelEndpointSettings](p) || p.Temperature != nil || p.ContextWindowTokens != nil || p.MaxTokens != nil
-		},
-		nil,
-	)
+	return modelCatalog.sanitizeProfiles(profiles, func(p *ModelProfileSettings) {
+		trimStrings(&p.EndpointID, &p.Model, &p.Name)
+		p.ContextWindowTokens, p.MaxTokens = clampIntPtr(p.ContextWindowTokens, 1, maxContextWindow), clampIntPtr(p.MaxTokens, 1, 0)
+	}, func(p ModelProfileSettings) bool {
+		return p.Name != "" || scanRoute[ModelEndpointSettings](&p, false) || p.Temperature != nil || p.ContextWindowTokens != nil || p.MaxTokens != nil
+	}, nil)
 }
 
-func migrateModelEndpointSettings(settings Settings) (Settings, bool) {
-	migrated, hasLegacy := hasEmbeddedModelEndpointSettings(settings), hasLegacyTopLevelModelSettings(settings)
-	legacyDefault := migrateLegacyModelProfile(ModelProfileSettings{
-		ID: DefaultModelEndpointID, Name: "Default model", APIKey: settings.OpenAIAPIKey,
-		BaseURL: settings.OpenAIBaseURL, Model: settings.OpenAIModel, ContextWindowTokens: settings.OpenAIContextWindowTokens,
-	})
-	defaultEp := modelCatalog.endpointFromProfile(legacyDefault, DefaultModelEndpointID)
-	rawEndpoints := settings.ModelEndpoints
+func migrateModelEndpointSettings(s Settings) (Settings, bool) {
+	hasLegacy := s.OpenAIAPIKey != "" || strings.TrimSpace(s.OpenAIBaseURL) != "" || strings.TrimSpace(s.OpenAIModel) != "" || s.OpenAIContextWindowTokens != nil
+	legacyDefault := ModelProfileSettings{ID: defaultEndpointID, Name: "Default model", APIKey: s.OpenAIAPIKey, BaseURL: s.OpenAIBaseURL, Model: s.OpenAIModel, ContextWindowTokens: s.OpenAIContextWindowTokens}
+	defaultEp, rawEndpoints := modelCatalog.sanitizeEndpoint(copyStruct[ModelEndpointSettings](legacyDefault), defaultEndpointID), s.ModelEndpoints
 	if hasLegacy {
 		rawEndpoints = upsertByID(modelCatalog.sanitizeEndpoints(rawEndpoints), defaultEp, modelCatalog.endpointID, modelCatalog.mergeEndpoint)
 	}
-	endpoints, profiles, hasDefaultProfile := modelCatalog.migrateEmbedded(rawEndpoints, settings.ModelProfiles, defaultEp, func(raw ModelProfileSettings) ModelProfileSettings {
+	endpoints, profiles, hasDefault, migrated := modelCatalog.migrateEmbedded(rawEndpoints, s.ModelProfiles, defaultEp, func(raw ModelProfileSettings) (ModelProfileSettings, bool) {
+		hadLegacy := raw.LegacyOpenAIAPIKey != "" || raw.LegacyOpenAIBaseURL != "" || raw.LegacyOpenAIModel != ""
 		p := migrateLegacyModelProfile(raw)
-		if hasLegacy && strings.TrimSpace(raw.EndpointID) == "" && !profileHasRouting[ModelEndpointSettings](raw) {
-			if p.APIKey == "" {
-				p.APIKey = legacyDefault.APIKey
-			}
-			p.BaseURL = firstNonEmpty(p.BaseURL, legacyDefault.BaseURL)
+		if hasLegacy && strings.TrimSpace(raw.EndpointID) == "" && !scanRoute[ModelEndpointSettings](&raw, false) {
+			p.APIKey, p.BaseURL = firstNonEmpty(p.APIKey, legacyDefault.APIKey), firstNonEmpty(p.BaseURL, legacyDefault.BaseURL)
 		}
-		return p
+		return p, hadLegacy
 	})
-	if hasLegacy && !hasDefaultProfile {
-		legacyDefault.EndpointID = DefaultModelEndpointID
-		profiles = append([]ModelProfileSettings{modelCatalog.clearProfileRoute(legacyDefault)}, profiles...)
+	if hasLegacy && !hasDefault {
+		legacyDefault.EndpointID = defaultEndpointID
+		scanRoute[ModelEndpointSettings](&legacyDefault, true)
+		profiles = append([]ModelProfileSettings{legacyDefault}, profiles...)
 	}
-	settings.OpenAIAPIKey, settings.OpenAIBaseURL, settings.OpenAIModel, settings.OpenAIContextWindowTokens = "", "", "", nil
-	settings.ModelEndpoints, settings.ModelProfiles = endpoints, profiles
-	return settings, migrated
-}
-
-func hasLegacyTopLevelModelSettings(s Settings) bool {
-	return s.OpenAIAPIKey != "" || strings.TrimSpace(s.OpenAIBaseURL) != "" || strings.TrimSpace(s.OpenAIModel) != "" || s.OpenAIContextWindowTokens != nil
-}
-
-func hasEmbeddedModelEndpointSettings(s Settings) bool {
-	return hasLegacyTopLevelModelSettings(s) || slices.ContainsFunc(s.ModelProfiles, func(p ModelProfileSettings) bool {
-		return profileHasRouting[ModelEndpointSettings](p) || p.LegacyOpenAIAPIKey != "" || p.LegacyOpenAIBaseURL != "" || p.LegacyOpenAIModel != "" ||
-			(strings.TrimSpace(p.EndpointID) == "" && firstNonEmpty(p.ID, p.Model) != "")
-	})
+	s.OpenAIAPIKey, s.OpenAIBaseURL, s.OpenAIModel, s.OpenAIContextWindowTokens, s.ModelEndpoints, s.ModelProfiles = "", "", "", nil, endpoints, profiles
+	return s, hasLegacy || migrated
 }
 
 func legacyModelProfile(cfg *Config) ModelProfileSettings {
 	return normalizeModelProfileRouting(ModelProfileSettings{
-		ID: DefaultModelEndpointID, Name: "默认模型", APIKey: cfg.OpenAIAPIKey, BaseURL: cfg.OpenAIBaseURL,
-		Model: cfg.OpenAIModel, ContextWindowTokens: intPtr(resolveInt(&cfg.OpenAIContextWindowTokens, DefaultContextWindowTokens, 1, 0)),
+		ID: defaultEndpointID, Name: "默认模型", APIKey: cfg.OpenAIAPIKey, BaseURL: cfg.OpenAIBaseURL,
+		Model: cfg.OpenAIModel, ContextWindowTokens: new(resolveInt(&cfg.OpenAIContextWindowTokens, defaultContextWindow, 1, 0)),
 	})
 }
-
 func legacyModelEndpoint(cfg *Config) ModelEndpointSettings {
-	if cfg == nil {
-		return ModelEndpointSettings{ID: DefaultModelEndpointID}
-	}
-	return modelCatalog.endpointFromProfile(legacyModelProfile(cfg), DefaultModelEndpointID)
+	return modelCatalog.sanitizeEndpoint(copyStruct[ModelEndpointSettings](legacyModelProfile(cfg)), defaultEndpointID)
 }
-
 func migrateLegacyModelProfile(p ModelProfileSettings) ModelProfileSettings {
-	if p.APIKey == "" {
-		p.APIKey = p.LegacyOpenAIAPIKey
-	}
-	p.BaseURL, p.Model = firstNonEmpty(p.BaseURL, p.LegacyOpenAIBaseURL), firstNonEmpty(p.Model, p.LegacyOpenAIModel)
+	p.APIKey, p.BaseURL, p.Model = cmp.Or(p.APIKey, p.LegacyOpenAIAPIKey), firstNonEmpty(p.BaseURL, p.LegacyOpenAIBaseURL), firstNonEmpty(p.Model, p.LegacyOpenAIModel)
 	p.LegacyOpenAIAPIKey, p.LegacyOpenAIBaseURL, p.LegacyOpenAIModel = "", "", ""
 	return p
 }
 
-func mergeModelProfile(parent, child ModelProfileSettings) ModelProfileSettings {
-	out := parent
+func mergeModelProfile(out, child ModelProfileSettings) ModelProfileSettings {
 	prevProvider, prevProtocol, prevScope := strings.TrimSpace(out.Provider), strings.TrimSpace(out.Protocol), originCredentialScope(out.BaseURL, out.Provider)
-	if id := firstNonEmpty(child.ID, child.Model); id != "" {
-		out.ID = id
-	}
+	overrideTrim(&out.ID, firstNonEmpty(child.ID, child.Model))
 	out.Name = strings.TrimSpace(child.Name)
-	coalescePtr(&out.Enabled, child.Enabled)
-	overrideTrim(&out.EndpointID, child.EndpointID)
-	if child.Provider != "" {
+	overrideTrimFields(&out, child, "EndpointID", "Model")
+	if p := strings.TrimSpace(child.Provider); p != "" {
 		inherited := strings.TrimSpace(out.Provider)
 		if inherited == "" && strings.TrimSpace(out.BaseURL) != "" {
 			inherited = inferModelProvider(out.BaseURL)
 		}
-		if inherited != "" && strings.TrimSpace(child.Provider) != inherited {
-			if child.BaseURL == "" {
-				out.BaseURL = ""
-			}
-			if child.Protocol == "" {
-				out.Protocol = ""
-			}
+		if inherited != "" && p != inherited {
+			out.BaseURL, out.Protocol = "", ""
 		}
-		out.Provider = strings.TrimSpace(child.Provider)
+		out.Provider = p
 	}
 	overrideTrim(&out.Protocol, child.Protocol)
-	if child.BaseURL != "" {
-		out.BaseURL = child.BaseURL
-	}
+	out.BaseURL = cmp.Or(child.BaseURL, out.BaseURL)
 	if prevScope != originCredentialScope(out.BaseURL, out.Provider) {
 		out.APIKey, out.Headers, out.ProtocolOptions, out.SessionKeyMapping = "", nil, nil, nil
 	} else if prevProtocol != strings.TrimSpace(out.Protocol) {
@@ -655,33 +509,24 @@ func mergeModelProfile(parent, child ModelProfileSettings) ModelProfileSettings 
 	if prevProvider != strings.TrimSpace(out.Provider) {
 		out.SessionKeyMapping = nil
 	}
-	if child.APIKey != "" {
-		out.APIKey = child.APIKey
-	}
-	overrideTrim(&out.Model, child.Model)
+	out.APIKey = cmp.Or(child.APIKey, out.APIKey)
 	if child.Headers != nil {
-		merged := maps.Clone(out.Headers)
-		if merged == nil {
-			merged = make(map[string]string, len(child.Headers))
+		if out.Headers = maps.Clone(out.Headers); out.Headers == nil {
+			out.Headers = make(map[string]string, len(child.Headers))
 		}
-		maps.Copy(merged, child.Headers)
-		out.Headers = merged
+		maps.Copy(out.Headers, child.Headers)
 	}
 	if child.ProtocolOptions != nil {
 		out.ProtocolOptions = mergeAnyMap(out.ProtocolOptions, child.ProtocolOptions)
 	}
-	if child.SessionKeyMapping != nil {
-		out.SessionKeyMapping = clonePtr(child.SessionKeyMapping)
-	}
-	coalescePtr(&out.Temperature, child.Temperature)
-	coalescePtr(&out.ContextWindowTokens, child.ContextWindowTokens)
-	coalescePtr(&out.MaxTokens, child.MaxTokens)
+	out = mergePtrStruct(out, child)
+	out.SessionKeyMapping = clonePtr(out.SessionKeyMapping)
 	return out
 }
 
 func mergeAgentModelOverride(parent, child AgentModelOverride) AgentModelOverride {
 	overrideTrim(&parent.ProfileID, child.ProfileID)
-	coalescePtr(&parent.Temperature, child.Temperature)
+	parent.Temperature = cmp.Or(child.Temperature, parent.Temperature)
 	if child.ThinkingLevel != "" {
 		parent.ThinkingLevel = string(providers.NormalizeThinkingLevel(child.ThinkingLevel))
 	}
@@ -690,35 +535,26 @@ func mergeAgentModelOverride(parent, child AgentModelOverride) AgentModelOverrid
 
 func normalizeModelProfileRouting(p ModelProfileSettings) ModelProfileSettings {
 	p = migrateLegacyModelProfile(p)
-	p.Provider, p.Protocol = strings.TrimSpace(p.Provider), strings.TrimSpace(p.Protocol)
+	trimStrings(&p.Provider, &p.Protocol)
 	if p.SessionKeyMapping != nil {
 		m := *p.SessionKeyMapping
 		m.Location, m.Name = providers.SessionKeyLocation(strings.ToLower(strings.TrimSpace(string(m.Location)))), strings.TrimSpace(m.Name)
 		p.SessionKeyMapping = &m
 	}
-	explicitProvider := p.Provider != ""
-	if !explicitProvider && strings.TrimSpace(p.BaseURL) != "" {
-		p.Provider = inferModelProvider(p.BaseURL)
-	}
-	if p.Protocol == "" && p.Provider != "" && !explicitProvider {
-		p.Protocol = string(providers.ProtocolOpenAIChatCompletions)
+	if p.Provider == "" && strings.TrimSpace(p.BaseURL) != "" {
+		p.Provider, p.Protocol = inferModelProvider(p.BaseURL), firstNonEmpty(p.Protocol, string(providers.ProtocolOpenAIChatCompletions))
 	}
 	return p
 }
 
 func inferModelProvider(baseURL string) string {
-	normalized := strings.ToLower(strings.TrimSpace(baseURL))
-	for _, host := range [4]struct {
-		match string
-		id    providers.ProviderID
-	}{
-		{"api.deepseek.com", providers.ProviderDeepSeek},
-		{"api.openai.com", providers.ProviderOpenAI},
-		{"ark.cn-beijing.volces.com", providers.ProviderVolcengine},
-		{"generativelanguage.googleapis.com", providers.ProviderGoogle},
+	norm := strings.ToLower(strings.TrimSpace(baseURL))
+	for _, h := range [4][2]string{
+		{"api.deepseek.com", string(providers.ProviderDeepSeek)}, {"api.openai.com", string(providers.ProviderOpenAI)},
+		{"ark.cn-beijing.volces.com", string(providers.ProviderVolcengine)}, {"generativelanguage.googleapis.com", string(providers.ProviderGoogle)},
 	} {
-		if strings.Contains(normalized, host.match) {
-			return string(host.id)
+		if strings.Contains(norm, h[0]) {
+			return h[1]
 		}
 	}
 	return string(providers.ProviderOpenAICompatible)
@@ -733,7 +569,6 @@ type DecisionSettings struct {
 	LoreClassification bool                       `toml:"lore_classification" json:"lore_classification"`
 	SemanticTriggers   bool                       `toml:"semantic_triggers" json:"semantic_triggers"`
 }
-
 type DecisionEndpointSettings struct {
 	ID       string `toml:"id" json:"id"`
 	Name     string `toml:"name" json:"name"`
@@ -741,7 +576,6 @@ type DecisionEndpointSettings struct {
 	Endpoint string `toml:"endpoint" json:"endpoint"`
 	APIKey   string `toml:"api_key" json:"api_key"`
 }
-
 type DecisionProfileSettings struct {
 	ID         string `toml:"id" json:"id"`
 	Name       string `toml:"name" json:"name"`
@@ -749,42 +583,34 @@ type DecisionProfileSettings struct {
 	EndpointID string `toml:"endpoint_id" json:"endpoint_id"`
 	Model      string `toml:"model" json:"model"`
 }
-
 type ResolvedDecisionModel struct{ Endpoint, APIKey, Model string }
 
 func (s *DecisionSettings) Resolve() (ResolvedDecisionModel, bool) {
 	if s == nil || !s.Enabled || s.DefaultProfileID == "" {
 		return ResolvedDecisionModel{}, false
 	}
-	profile, ok := findByID(s.Profiles, s.DefaultProfileID, func(p DecisionProfileSettings) string { return p.ID })
-	if !ok || !boolValue(profile.Enabled, true) || profile.EndpointID == "" || strings.TrimSpace(profile.Model) == "" {
+	p, ok := findByID(s.Profiles, s.DefaultProfileID, func(p DecisionProfileSettings) string { return p.ID })
+	ep, epOK := findByID(s.Endpoints, p.EndpointID, func(e DecisionEndpointSettings) string { return e.ID })
+	if !ok || !epOK || !boolValue(p.Enabled, true) || !boolValue(ep.Enabled, true) || p.EndpointID == "" || strings.TrimSpace(p.Model) == "" {
 		return ResolvedDecisionModel{}, false
 	}
-	ep, ok := findByID(s.Endpoints, profile.EndpointID, func(e DecisionEndpointSettings) string { return e.ID })
-	if !ok || !boolValue(ep.Enabled, true) {
-		return ResolvedDecisionModel{}, false
+	if u, err := url.Parse(strings.TrimSpace(ep.Endpoint)); err == nil && u.Host != "" && (u.Scheme == "https" || u.Scheme == "http") && u.User == nil {
+		return ResolvedDecisionModel{u.String(), strings.TrimSpace(ep.APIKey), strings.TrimSpace(p.Model)}, true
 	}
-	address, err := url.Parse(strings.TrimSpace(ep.Endpoint))
-	if err != nil || address.Host == "" || (address.Scheme != "https" && address.Scheme != "http") || address.User != nil {
-		return ResolvedDecisionModel{}, false
-	}
-	return ResolvedDecisionModel{Endpoint: address.String(), APIKey: strings.TrimSpace(ep.APIKey), Model: strings.TrimSpace(profile.Model)}, true
+	return ResolvedDecisionModel{}, false
 }
-
 func (s *DecisionSettings) Configured() bool { _, ok := s.Resolve(); return ok }
 
 type ComfyUIInputBinding struct {
 	NodeID    string `toml:"node_id" json:"node_id"`
 	InputName string `toml:"input_name" json:"input_name"`
 }
-
 type ComfyUIBindings struct {
 	Prompt *ComfyUIInputBinding `toml:"prompt,omitempty" json:"prompt,omitempty"`
 	Count  *ComfyUIInputBinding `toml:"count,omitempty" json:"count,omitempty"`
 	Width  *ComfyUIInputBinding `toml:"width,omitempty" json:"width,omitempty"`
 	Height *ComfyUIInputBinding `toml:"height,omitempty" json:"height,omitempty"`
 }
-
 type ComfyUIProfileSettings struct {
 	WorkflowMode     string           `toml:"workflow_mode,omitempty" json:"workflow_mode,omitempty"`
 	Workflow         string           `toml:"workflow,omitempty" json:"workflow,omitempty"`
@@ -796,7 +622,6 @@ type ComfyUIProfileSettings struct {
 	WorkflowJobTime  int64            `toml:"workflow_job_time,omitempty" json:"workflow_job_time,omitempty"`
 	Bindings         *ComfyUIBindings `toml:"bindings,omitempty" json:"bindings,omitempty"`
 }
-
 type ImageAPIProfileSettings struct {
 	ID                  string                  `toml:"id,omitempty" json:"id,omitempty"`
 	Name                string                  `toml:"name,omitempty" json:"name,omitempty"`
@@ -815,7 +640,6 @@ type ImageAPIProfileSettings struct {
 	DefaultOutputFormat string                  `toml:"default_output_format,omitempty" json:"default_output_format,omitempty"`
 	ComfyUI             *ComfyUIProfileSettings `toml:"comfyui,omitempty" json:"comfyui,omitempty"`
 }
-
 type ImageAPIEndpointSettings struct {
 	ID       string            `toml:"id,omitempty" json:"id,omitempty"`
 	Name     string            `toml:"name,omitempty" json:"name,omitempty"`
@@ -825,14 +649,12 @@ type ImageAPIEndpointSettings struct {
 	BaseURL  string            `toml:"base_url,omitempty" json:"base_url,omitempty"`
 	Headers  map[string]string `toml:"headers,omitempty" json:"headers,omitempty"`
 }
-
 type ResolvedImageAPIProfile struct {
 	ProfileID, Name, Provider, Protocol, APIKey, BaseURL, Model, PromptGuide string
 	Headers                                                                  map[string]string
 	Size, AspectRatio, Resolution, Quality, OutputFormat                     string
 	ComfyUI                                                                  ComfyUIProfileSettings
 }
-
 type imageProviderDefaults struct {
 	Protocol, BaseURL, Model, Size, Resolution, Quality, OutputFormat string
 	RequiresAPIKey                                                    bool
@@ -840,7 +662,7 @@ type imageProviderDefaults struct {
 
 var (
 	imageProviderDefaultTable = map[string]imageProviderDefaults{
-		ImageProviderOpenAI:     {Protocol: ImageProtocolOpenAI, BaseURL: DefaultImageAPIBaseURL, Model: DefaultImageAPIModel, Quality: "auto", OutputFormat: "png", RequiresAPIKey: true},
+		ImageProviderOpenAI:     {Protocol: ImageProtocolOpenAI, BaseURL: "https://api.openai.com/v1", Model: "gpt-image-2", Quality: "auto", OutputFormat: "png", RequiresAPIKey: true},
 		ImageProviderXAI:        {Protocol: ImageProtocolXAI, BaseURL: "https://api.x.ai/v1", Model: "grok-imagine-image-2.0", Resolution: "1k", Quality: "medium", RequiresAPIKey: true},
 		ImageProviderComfyUI:    {Protocol: ImageProtocolComfyUI, BaseURL: "http://127.0.0.1:8188", Size: "1024x1024"},
 		ImageProviderVolcengine: {Protocol: ImageProtocolArk, BaseURL: "https://ark.cn-beijing.volces.com/api/v3", Model: "doubao-seedream-5-0-260128", Resolution: "2K", OutputFormat: "png", RequiresAPIKey: true},
@@ -850,24 +672,19 @@ var (
 	imageAPICatalog = endpointProfileCatalog[ImageAPIEndpointSettings, ImageAPIProfileSettings]{
 		defaultID: DefaultImageAPIProfileID, defaultBase: "image-endpoint",
 		mergeProfile: mergeImageAPIProfile, keepDraft: hasImageAPIProfileDraftFields,
-		normalizeEndpoint: func(e ImageAPIEndpointSettings) ImageAPIEndpointSettings {
-			e.Provider, e.Protocol = normalizeImageAPIProvider(e.Provider), normalizeImageAPIProtocol(e.Protocol)
-			return e
-		},
 		sanitizeEndpoint: func(e ImageAPIEndpointSettings, id string) ImageAPIEndpointSettings {
 			e.ID, e.Name, e.BaseURL = id, strings.TrimSpace(e.Name), strings.TrimSpace(e.BaseURL)
-			e.Provider, e.Protocol, e.Headers = normalizeImageAPIProvider(e.Provider), normalizeImageAPIProtocol(e.Protocol), sanitizeTrimmedStringMap(e.Headers, false)
+			e.Provider, e.Protocol, e.Headers = normalizeImageAPIProvider(e.Provider), strings.ToLower(strings.TrimSpace(e.Protocol)), sanitizeTrimmedStringMap(e.Headers, false)
 			return e
 		},
 	}
 )
 
-func DefaultImageAPIEndpoint() ImageAPIEndpointSettings {
-	return ImageAPIEndpointSettings{ID: DefaultImageAPIProfileID, Name: "Default image endpoint", Provider: DefaultImageAPIProvider, Protocol: DefaultImageAPIProtocol, BaseURL: DefaultImageAPIBaseURL}
+func defaultImageAPIEndpoint() ImageAPIEndpointSettings {
+	return ImageAPIEndpointSettings{DefaultImageAPIProfileID, "Default image endpoint", ImageProviderOpenAI, ImageProtocolOpenAI, "", "https://api.openai.com/v1", nil}
 }
-
-func DefaultImageAPIProfile() ImageAPIProfileSettings {
-	return ImageAPIProfileSettings{ID: DefaultImageAPIProfileID, Name: "Default image model", EndpointID: DefaultImageAPIProfileID, Model: DefaultImageAPIModel, DefaultQuality: "auto", DefaultOutputFormat: "png"}
+func defaultImageAPIProfile() ImageAPIProfileSettings {
+	return ImageAPIProfileSettings{ID: DefaultImageAPIProfileID, Name: "Default image model", EndpointID: DefaultImageAPIProfileID, Model: "gpt-image-2", DefaultQuality: "auto", DefaultOutputFormat: "png"}
 }
 
 func ApplyImageAPIEnvironment(cfg *Config) {
@@ -875,18 +692,14 @@ func ApplyImageAPIEnvironment(cfg *Config) {
 		return
 	}
 	provider, protocol := strings.TrimSpace(os.Getenv("DENOVA_IMAGE_PROVIDER")), strings.TrimSpace(os.Getenv("DENOVA_IMAGE_PROTOCOL"))
-	allowLegacy := (provider == "" || normalizeImageAPIProvider(provider) == ImageProviderOpenAI) &&
-		(protocol == "" || normalizeImageAPIProtocol(protocol) == ImageProtocolOpenAI)
-	var usedLegacy bool
+	allowLegacy, usedLegacy := (provider == "" || normalizeImageAPIProvider(provider) == ImageProviderOpenAI) && (protocol == "" || strings.ToLower(protocol) == ImageProtocolOpenAI), false
 	envVal := func(cur, leg string) string {
 		if v, ok := os.LookupEnv(cur); ok {
 			return v
 		}
-		if allowLegacy {
-			if v, ok := os.LookupEnv(leg); ok {
-				usedLegacy = true
-				return v
-			}
+		if v, ok := os.LookupEnv(leg); ok && allowLegacy {
+			usedLegacy = true
+			return v
 		}
 		return ""
 	}
@@ -894,55 +707,49 @@ func ApplyImageAPIEnvironment(cfg *Config) {
 	if usedLegacy {
 		provider, protocol = firstNonEmpty(provider, ImageProviderOpenAI), firstNonEmpty(protocol, ImageProtocolOpenAI)
 	}
-	epOverride := ImageAPIEndpointSettings{ID: DefaultImageAPIProfileID, Provider: provider, Protocol: protocol, APIKey: apiKey, BaseURL: baseURL}
-	if epOverride.Provider == "" && epOverride.Protocol == "" && epOverride.APIKey == "" && epOverride.BaseURL == "" && model == "" {
+	if provider == "" && protocol == "" && apiKey == "" && baseURL == "" && model == "" {
 		return
 	}
-	imageAPICatalog.applyEnvOverride(
-		&cfg.ImageAPIEndpoints, &cfg.ImageAPIProfiles,
-		epOverride, true, DefaultImageAPIEndpoint(),
-		ImageAPIProfileSettings{ID: DefaultImageAPIProfileID, Model: model}, model != "", DefaultImageAPIProfile(),
-	)
+	upsertDefaultEnv(&cfg.ImageAPIEndpoints, imageAPICatalog.endpointID, defaultImageAPIEndpoint(),
+		ImageAPIEndpointSettings{ID: DefaultImageAPIProfileID, Provider: provider, Protocol: protocol, APIKey: apiKey, BaseURL: baseURL}, imageAPICatalog.mergeEndpoint)
+	if model != "" {
+		upsertDefaultEnv(&cfg.ImageAPIProfiles, imageAPICatalog.profileID, defaultImageAPIProfile(),
+			ImageAPIProfileSettings{ID: DefaultImageAPIProfileID, Model: model}, mergeImageAPIProfile)
+	}
 }
 
 func ResolveImageAPIProfile(cfg *Config, requestedID string) (ResolvedImageAPIProfile, error) {
 	if cfg == nil {
-		return ResolvedImageAPIProfile{}, ErrImageAPIProfileNotFound
+		return ResolvedImageAPIProfile{}, errors.New("image model profile not found")
 	}
-	defaultProfile := imageAPICatalog.withEndpoint(cfg.ImageAPIEndpoints, DefaultImageAPIEndpoint, DefaultImageAPIProfile())
-	profiles := imageAPICatalog.buildProfileMap(cfg.ImageAPIEndpoints, cfg.ImageAPIProfiles, DefaultImageAPIEndpoint, defaultProfile)
-	profileID := firstNonEmpty(requestedID, cfg.DefaultImageAPIProfileID, DefaultImageAPIProfileID)
-	profile, ok := profiles[profileID]
-	if !ok {
-		return ResolvedImageAPIProfile{}, fmt.Errorf("%w: %s", ErrImageAPIProfileNotFound, profileID)
+	def := imageAPICatalog.withEndpoint(cfg.ImageAPIEndpoints, defaultImageAPIEndpoint, defaultImageAPIProfile())
+	profiles := imageAPICatalog.buildProfileMap(cfg.ImageAPIEndpoints, cfg.ImageAPIProfiles, defaultImageAPIEndpoint, def)
+	id := firstNonEmpty(requestedID, cfg.DefaultImageAPIProfileID, DefaultImageAPIProfileID)
+	if p, ok := profiles[id]; ok {
+		return resolveImageAPIProfileValue(id, p, true)
 	}
-	return resolveImageAPIProfileValue(profileID, profile, true)
+	return ResolvedImageAPIProfile{}, fmt.Errorf("image model profile not found: %s", id)
 }
 
 func ResolveImageAPIProfileEndpointDraft(cfg *Config, ep ImageAPIEndpointSettings, draft ImageAPIProfileSettings) (ResolvedImageAPIProfile, error) {
 	return resolveImageAPIEndpointDraft(cfg, ep, draft, true)
 }
-
 func ResolveImageAPIConnectionEndpointDraft(cfg *Config, ep ImageAPIEndpointSettings, draft ImageAPIProfileSettings) (ResolvedImageAPIProfile, error) {
 	return resolveImageAPIEndpointDraft(cfg, ep, draft, false)
 }
 
 func resolveImageAPIEndpointDraft(cfg *Config, ep ImageAPIEndpointSettings, draft ImageAPIProfileSettings, forGeneration bool) (ResolvedImageAPIProfile, error) {
 	if cfg == nil {
-		return ResolvedImageAPIProfile{}, fmt.Errorf("config is nil")
+		return ResolvedImageAPIProfile{}, errors.New("config is nil")
 	}
-	tmp := *cfg
-	tmp.ImageAPIEndpoints = imageAPICatalog.prepareEndpointDraft(cfg.ImageAPIEndpoints, ep, &draft, "__image_endpoint_draft__")
-	originalID := imageAPICatalog.profileID(draft)
-	if originalID == "" {
-		return ResolvedImageAPIProfile{}, fmt.Errorf("image model profile requires an id or model")
+	eps, base, draft, originalID, ok, err := imageAPICatalog.prepareDraft(cfg.ImageAPIEndpoints, cfg.ImageAPIProfiles, ep, draft, "__image_endpoint_draft__", "image model")
+	if err != nil {
+		return ResolvedImageAPIProfile{}, err
 	}
-	base, ok := findByID(tmp.ImageAPIProfiles, originalID, imageAPICatalog.profileID)
 	if !ok && originalID == DefaultImageAPIProfileID {
-		base = DefaultImageAPIProfile()
+		base = defaultImageAPIProfile()
 	}
-	base = imageAPICatalog.withEndpoint(tmp.ImageAPIEndpoints, DefaultImageAPIEndpoint, base)
-	draft = imageAPICatalog.withEndpoint(tmp.ImageAPIEndpoints, DefaultImageAPIEndpoint, draft)
+	base, draft = imageAPICatalog.withEndpoint(eps, defaultImageAPIEndpoint, base), imageAPICatalog.withEndpoint(eps, defaultImageAPIEndpoint, draft)
 	merged := mergeImageAPIProfile(base, draft)
 	if draft.APIKey == "" {
 		merged.APIKey = ""
@@ -957,99 +764,74 @@ func resolveImageAPIProfileValue(profileID string, p ImageAPIProfileSettings, fo
 	provider := normalizeImageAPIProvider(p.Provider)
 	defaults, ok := imageProviderDefaultTable[provider]
 	if provider == "" || !ok {
-		return ResolvedImageAPIProfile{}, fmt.Errorf("%w: %s", ErrImageProviderInvalid, p.Provider)
+		return ResolvedImageAPIProfile{}, fmt.Errorf("image provider is invalid: %s", p.Provider)
 	}
-	protocol := firstNonEmpty(normalizeImageAPIProtocol(p.Protocol), defaults.Protocol)
+	protocol := firstNonEmpty(strings.ToLower(strings.TrimSpace(p.Protocol)), defaults.Protocol)
 	if !slices.Contains([]string{ImageProtocolOpenAI, ImageProtocolXAI, ImageProtocolComfyUI, ImageProtocolArk, ImageProtocolGemini}, protocol) {
-		return ResolvedImageAPIProfile{}, fmt.Errorf("%w: %s", ErrImageProtocolInvalid, protocol)
+		return ResolvedImageAPIProfile{}, fmt.Errorf("image protocol is invalid: %s", protocol)
 	}
-	baseURL, model, comfy := firstNonEmpty(p.BaseURL, defaults.BaseURL), firstNonEmpty(p.Model, defaults.Model), normalizeComfyUIProfile(p.ComfyUI)
-	if forGeneration {
-		if protocol == ImageProtocolComfyUI && comfy.Workflow == "" {
-			return ResolvedImageAPIProfile{}, ErrComfyUIWorkflowMissing
-		}
-		if protocol != ImageProtocolComfyUI && model == "" {
-			return ResolvedImageAPIProfile{}, ErrImageAPIModelMissing
-		}
+	baseURL, model, comfy, promptGuide := firstNonEmpty(p.BaseURL, defaults.BaseURL), firstNonEmpty(p.Model, defaults.Model), normalizeComfyUIProfile(p.ComfyUI), strings.TrimSpace(p.PromptGuide)
+	switch {
+	case forGeneration && protocol == ImageProtocolComfyUI && comfy.Workflow == "":
+		return ResolvedImageAPIProfile{}, errComfyUIWorkflowMissing
+	case forGeneration && protocol != ImageProtocolComfyUI && model == "":
+		return ResolvedImageAPIProfile{}, errors.New("image model is missing")
+	case defaults.RequiresAPIKey && strings.TrimSpace(p.APIKey) == "":
+		return ResolvedImageAPIProfile{}, errors.New("image model API key is missing")
+	case baseURL == "":
+		return ResolvedImageAPIProfile{}, errors.New("image model base URL is missing")
+	case len(promptGuide) > 64<<10:
+		return ResolvedImageAPIProfile{}, errors.New("image model prompt guide exceeds 65536 bytes")
 	}
-	if defaults.RequiresAPIKey && strings.TrimSpace(p.APIKey) == "" {
-		return ResolvedImageAPIProfile{}, ErrImageAPIKeyMissing
-	}
-	if baseURL == "" {
-		return ResolvedImageAPIProfile{}, fmt.Errorf("image model base URL is missing")
-	}
-	promptGuide := strings.TrimSpace(p.PromptGuide)
-	if len(promptGuide) > MaxImagePromptGuideBytes {
-		return ResolvedImageAPIProfile{}, fmt.Errorf("image model prompt guide exceeds %d bytes", MaxImagePromptGuideBytes)
-	}
+	normalizeImageOutputFields(&p)
 	return ResolvedImageAPIProfile{
-		ProfileID: profileID, Name: strings.TrimSpace(p.Name), Provider: provider, Protocol: protocol,
-		APIKey: strings.TrimSpace(p.APIKey), BaseURL: baseURL, Model: model, PromptGuide: promptGuide,
-		Headers:      maps.Clone(p.Headers),
-		Size:         firstNonEmpty(trimNonAuto(p.DefaultSize, false), defaults.Size),
-		AspectRatio:  trimNonAuto(p.DefaultAspectRatio, true),
-		Resolution:   firstNonEmpty(strings.TrimSpace(p.DefaultResolution), defaults.Resolution),
-		Quality:      firstNonEmpty(normalizeImageAPIQuality(p.DefaultQuality), defaults.Quality),
-		OutputFormat: firstNonEmpty(normalizeImageAPIOutputFormat(p.DefaultOutputFormat), defaults.OutputFormat),
-		ComfyUI:      comfy,
+		profileID, strings.TrimSpace(p.Name), provider, protocol, strings.TrimSpace(p.APIKey), baseURL, model, promptGuide, maps.Clone(p.Headers),
+		firstNonEmpty(p.DefaultSize, defaults.Size), p.DefaultAspectRatio, firstNonEmpty(p.DefaultResolution, defaults.Resolution),
+		firstNonEmpty(p.DefaultQuality, defaults.Quality), firstNonEmpty(p.DefaultOutputFormat, defaults.OutputFormat), comfy,
 	}, nil
 }
 
 func normalizeImageOutputFields(p *ImageAPIProfileSettings) {
-	p.DefaultSize, p.DefaultAspectRatio = trimNonAuto(p.DefaultSize, false), trimNonAuto(p.DefaultAspectRatio, true)
-	p.DefaultResolution = strings.TrimSpace(p.DefaultResolution)
-	p.DefaultQuality, p.DefaultOutputFormat = normalizeImageAPIQuality(p.DefaultQuality), normalizeImageAPIOutputFormat(p.DefaultOutputFormat)
+	p.DefaultSize, p.DefaultAspectRatio, p.DefaultResolution = trimNonAuto(p.DefaultSize), trimNonAuto(strings.ToLower(p.DefaultAspectRatio)), strings.TrimSpace(p.DefaultResolution)
+	p.DefaultQuality = allowedString(strings.ToLower(strings.TrimSpace(p.DefaultQuality)), "standard", "hd", "low", "medium", "high")
+	f := strings.ToLower(strings.TrimSpace(p.DefaultOutputFormat))
+	if f == "jpg" {
+		f = "jpeg"
+	}
+	p.DefaultOutputFormat = allowedString(f, "jpeg", "png", "webp")
 	if p.ComfyUI != nil {
-		n := normalizeComfyUIProfile(p.ComfyUI)
-		p.ComfyUI = &n
+		p.ComfyUI = new(normalizeComfyUIProfile(p.ComfyUI))
 	}
 }
 
 func sanitizeImageAPIProfiles(profiles []ImageAPIProfileSettings) []ImageAPIProfileSettings {
-	return imageAPICatalog.sanitizeProfiles(
-		profiles,
-		func(p *ImageAPIProfileSettings) {
-			p.Name, p.EndpointID = strings.TrimSpace(p.Name), strings.TrimSpace(p.EndpointID)
-			if p.Provider != "" {
-				p.Provider = firstNonEmpty(normalizeImageAPIProvider(p.Provider), strings.ToLower(strings.TrimSpace(p.Provider)))
-			}
-			p.Protocol = normalizeImageAPIProtocol(p.Protocol)
-			p.BaseURL, p.Model, p.PromptGuide = strings.TrimSpace(p.BaseURL), strings.TrimSpace(p.Model), strings.TrimSpace(p.PromptGuide)
-			p.Headers = sanitizeTrimmedStringMap(p.Headers, false)
-			normalizeImageOutputFields(p)
-		},
-		hasImageAPIProfileDraftFields,
-		func(p ImageAPIProfileSettings) bool { return p.Provider != ImageProviderComfyUI },
-	)
+	return imageAPICatalog.sanitizeProfiles(profiles, func(p *ImageAPIProfileSettings) {
+		trimStrings(&p.Name, &p.EndpointID, &p.BaseURL, &p.Model, &p.PromptGuide)
+		if p.Provider != "" {
+			p.Provider = firstNonEmpty(normalizeImageAPIProvider(p.Provider), strings.ToLower(strings.TrimSpace(p.Provider)))
+		}
+		p.Protocol, p.Headers = strings.ToLower(strings.TrimSpace(p.Protocol)), sanitizeTrimmedStringMap(p.Headers, false)
+		normalizeImageOutputFields(p)
+	}, hasImageAPIProfileDraftFields, func(p ImageAPIProfileSettings) bool { return p.Provider != ImageProviderComfyUI })
 }
 
-func migrateImageAPIEndpointSettings(settings Settings) (Settings, bool) {
-	migrated := hasEmbeddedImageAPIEndpointSettings(settings)
-	settings.ImageAPIEndpoints, settings.ImageAPIProfiles, _ = imageAPICatalog.migrateEmbedded(settings.ImageAPIEndpoints, settings.ImageAPIProfiles, DefaultImageAPIEndpoint(), nil)
-	return settings, migrated
-}
-
-func hasEmbeddedImageAPIEndpointSettings(s Settings) bool {
-	return slices.ContainsFunc(s.ImageAPIProfiles, func(p ImageAPIProfileSettings) bool {
-		return profileHasRouting[ImageAPIEndpointSettings](p) || (strings.TrimSpace(p.EndpointID) == "" && (firstNonEmpty(p.ID, p.Model) != "" || p.ComfyUI != nil))
+func migrateImageAPIEndpointSettings(s Settings) (Settings, bool) {
+	var migrated bool
+	s.ImageAPIEndpoints, s.ImageAPIProfiles, _, migrated = imageAPICatalog.migrateEmbedded(s.ImageAPIEndpoints, s.ImageAPIProfiles, defaultImageAPIEndpoint(), func(p ImageAPIProfileSettings) (ImageAPIProfileSettings, bool) {
+		return p, strings.TrimSpace(p.EndpointID) == "" && p.ComfyUI != nil
 	})
+	return s, migrated
 }
-
 func hasImageAPIProfileDraftFields(p ImageAPIProfileSettings) bool {
-	return profileHasRouting[ImageAPIEndpointSettings](p) || p.ComfyUI != nil || firstNonEmpty(
+	return scanRoute[ImageAPIEndpointSettings](&p, false) || p.ComfyUI != nil || firstNonEmpty(
 		p.Name, p.Model, p.PromptGuide, p.DefaultSize, p.DefaultAspectRatio, p.DefaultResolution, p.DefaultQuality, p.DefaultOutputFormat,
 	) != ""
 }
 
-func mergeImageAPIProfile(parent, child ImageAPIProfileSettings) ImageAPIProfileSettings {
-	out := parent
-	prevProtocol := firstNonEmpty(normalizeImageAPIProtocol(out.Protocol), imageProviderDefaultTable[normalizeImageAPIProvider(out.Provider)].Protocol)
-	prevScope := imageAPICredentialScope(out)
-	if id := firstNonEmpty(child.ID, child.Model); id != "" {
-		out.ID = id
-	}
+func mergeImageAPIProfile(out, child ImageAPIProfileSettings) ImageAPIProfileSettings {
+	prevProtocol, prevScope := firstNonEmpty(strings.ToLower(strings.TrimSpace(out.Protocol)), imageProviderDefaultTable[normalizeImageAPIProvider(out.Provider)].Protocol), imageAPICredentialScope(out)
+	overrideTrim(&out.ID, firstNonEmpty(child.ID, child.Model))
 	out.Name = strings.TrimSpace(child.Name)
-	overrideTrim(&out.EndpointID, child.EndpointID)
 	resetOutput := func() {
 		out.Model, out.PromptGuide, out.ComfyUI = "", "", nil
 		out.DefaultSize, out.DefaultAspectRatio, out.DefaultResolution, out.DefaultQuality, out.DefaultOutputFormat = "", "", "", "", ""
@@ -1063,39 +845,22 @@ func mergeImageAPIProfile(parent, child ImageAPIProfileSettings) ImageAPIProfile
 		out.Provider = provider
 	}
 	if child.Protocol != "" {
-		protocol := normalizeImageAPIProtocol(child.Protocol)
+		protocol := strings.ToLower(strings.TrimSpace(child.Protocol))
 		if prevProtocol != "" && protocol != prevProtocol {
 			resetOutput()
 		}
 		out.Protocol = protocol
 	}
-	overrideTrim(&out.BaseURL, child.BaseURL)
+	overrideTrimFields(&out, child, "EndpointID", "BaseURL")
 	if prevScope != imageAPICredentialScope(out) {
 		out.APIKey, out.Headers = "", nil
 	}
-	if child.APIKey != "" {
-		out.APIKey = child.APIKey
-	}
-	overrideTrim(&out.Model, child.Model)
-	overrideTrim(&out.PromptGuide, child.PromptGuide)
+	out.APIKey = cmp.Or(child.APIKey, out.APIKey)
 	if child.Headers != nil {
 		out.Headers = maps.Clone(child.Headers)
 	}
-	for _, pair := range [5]struct {
-		dst *string
-		src string
-	}{
-		{&out.DefaultSize, child.DefaultSize}, {&out.DefaultAspectRatio, child.DefaultAspectRatio},
-		{&out.DefaultResolution, child.DefaultResolution}, {&out.DefaultQuality, child.DefaultQuality},
-		{&out.DefaultOutputFormat, child.DefaultOutputFormat},
-	} {
-		if pair.src != "" {
-			*pair.dst = pair.src
-		}
-	}
-	if child.ComfyUI != nil {
-		out.ComfyUI = child.ComfyUI
-	}
+	overrideTrimFields(&out, child, "Model", "PromptGuide", "DefaultSize", "DefaultAspectRatio", "DefaultResolution", "DefaultQuality", "DefaultOutputFormat")
+	out.ComfyUI = cmp.Or(child.ComfyUI, out.ComfyUI)
 	normalizeImageOutputFields(&out)
 	return out
 }
@@ -1103,129 +868,89 @@ func mergeImageAPIProfile(parent, child ImageAPIProfileSettings) ImageAPIProfile
 func imageAPICredentialScope(p ImageAPIProfileSettings) string {
 	return originCredentialScope(firstNonEmpty(p.BaseURL, imageProviderDefaultTable[normalizeImageAPIProvider(p.Provider)].BaseURL), "")
 }
-
 func normalizeImageAPIProvider(provider string) string {
-	if p := strings.ToLower(strings.TrimSpace(provider)); p == "" {
-		return ImageProviderOpenAI
-	} else {
-		return allowedString(p, ImageProviderOpenAI, ImageProviderXAI, ImageProviderComfyUI, ImageProviderVolcengine, ImageProviderGoogle, ImageProviderCustom)
-	}
+	return allowedString(cmp.Or(strings.ToLower(strings.TrimSpace(provider)), ImageProviderOpenAI),
+		ImageProviderOpenAI, ImageProviderXAI, ImageProviderComfyUI, ImageProviderVolcengine, ImageProviderGoogle, ImageProviderCustom)
 }
-
-func normalizeImageAPIProtocol(protocol string) string {
-	return strings.ToLower(strings.TrimSpace(protocol))
-}
-
-func trimNonAuto(v string, lower bool) string {
-	if v = strings.TrimSpace(v); lower {
-		v = strings.ToLower(v)
-	}
-	if strings.EqualFold(v, "auto") {
+func trimNonAuto(v string) string {
+	if v = strings.TrimSpace(v); strings.EqualFold(v, "auto") {
 		return ""
 	}
 	return v
-}
-
-func normalizeImageAPIQuality(q string) string {
-	return allowedString(strings.ToLower(strings.TrimSpace(q)), "standard", "hd", "low", "medium", "high")
-}
-
-func normalizeImageAPIOutputFormat(f string) string {
-	if f = strings.ToLower(strings.TrimSpace(f)); f == "jpg" {
-		return "jpeg"
-	}
-	return allowedString(f, "jpeg", "png", "webp")
 }
 
 func normalizeComfyUIProfile(s *ComfyUIProfileSettings) ComfyUIProfileSettings {
 	if s == nil {
 		return ComfyUIProfileSettings{WorkflowMode: ComfyUIWorkflowRemote}
 	}
-	out := ComfyUIProfileSettings{
-		WorkflowMode: firstNonEmpty(strings.ToLower(strings.TrimSpace(s.WorkflowMode)), ComfyUIWorkflowRemote),
-		Workflow:     strings.TrimSpace(s.Workflow), WorkflowName: strings.TrimSpace(s.WorkflowName),
-		WorkflowID: strings.TrimSpace(s.WorkflowID), WorkflowPath: strings.TrimSpace(s.WorkflowPath),
-		WorkflowModified: s.WorkflowModified, WorkflowJobID: strings.TrimSpace(s.WorkflowJobID), WorkflowJobTime: s.WorkflowJobTime,
-	}
-	if s.Bindings != nil {
-		norm := func(in *ComfyUIInputBinding) *ComfyUIInputBinding {
-			if in != nil {
-				if n := (&ComfyUIInputBinding{strings.TrimSpace(in.NodeID), strings.TrimSpace(in.InputName)}); n.NodeID != "" && n.InputName != "" {
-					return n
-				}
-			}
-			return nil
-		}
-		if b := (&ComfyUIBindings{norm(s.Bindings.Prompt), norm(s.Bindings.Count), norm(s.Bindings.Width), norm(s.Bindings.Height)}); b.Prompt != nil || b.Count != nil || b.Width != nil || b.Height != nil {
-			out.Bindings = b
-		}
-	}
-	switch out.WorkflowMode {
+	switch firstNonEmpty(strings.ToLower(strings.TrimSpace(s.WorkflowMode)), ComfyUIWorkflowRemote) {
 	case ComfyUIWorkflowAPI:
-		return ComfyUIProfileSettings{WorkflowMode: ComfyUIWorkflowAPI, Workflow: out.Workflow, WorkflowName: out.WorkflowName}
+		return ComfyUIProfileSettings{WorkflowMode: ComfyUIWorkflowAPI, Workflow: strings.TrimSpace(s.Workflow), WorkflowName: strings.TrimSpace(s.WorkflowName)}
 	case ComfyUIWorkflowRemote:
-		return out
 	default:
 		return ComfyUIProfileSettings{WorkflowMode: ComfyUIWorkflowRemote}
 	}
+	out := *s
+	out.WorkflowMode, out.Bindings = ComfyUIWorkflowRemote, nil
+	trimStrings(&out.Workflow, &out.WorkflowName, &out.WorkflowID, &out.WorkflowPath, &out.WorkflowJobID)
+	if s.Bindings != nil {
+		b := *s.Bindings
+		for _, p := range [4]**ComfyUIInputBinding{&b.Prompt, &b.Count, &b.Width, &b.Height} {
+			if *p != nil {
+				if n := (ComfyUIInputBinding{strings.TrimSpace((*p).NodeID), strings.TrimSpace((*p).InputName)}); n.NodeID != "" && n.InputName != "" {
+					*p = &n
+				} else {
+					*p = nil
+				}
+			}
+		}
+		if b != (ComfyUIBindings{}) {
+			out.Bindings = &b
+		}
+	}
+	return out
 }
 
 func originCredentialScope(baseURL, provider string) string {
 	if baseURL = strings.TrimSpace(baseURL); baseURL != "" {
-		if parsed, err := url.Parse(baseURL); err == nil && parsed.Scheme != "" && parsed.Host != "" {
-			return "origin:" + strings.ToLower(parsed.Scheme) + "://" + strings.ToLower(parsed.Host)
+		if u, err := url.Parse(baseURL); err == nil && u.Scheme != "" && u.Host != "" {
+			return "origin:" + strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host)
 		}
 		return "endpoint:" + strings.ToLower(strings.TrimRight(baseURL, "/"))
 	}
 	return "provider:" + strings.ToLower(strings.TrimSpace(provider))
 }
 
-func setEndpointID[T any](item *T, id string) { setStrField(item, "ID", id) }
-
-func strField(v any, name string) string {
-	rv := reflect.ValueOf(v)
-	if rv.Kind() == reflect.Pointer {
-		rv = rv.Elem()
-	}
-	return rv.FieldByName(name).String()
-}
-
 func setStrField(ptr any, name, val string) {
 	reflect.ValueOf(ptr).Elem().FieldByName(name).SetString(val)
 }
-
+func copyStruct[Dst, Src any](src Src) (d Dst) {
+	copyMatchingFields(reflect.ValueOf(&d).Elem(), reflect.ValueOf(&src).Elem(), nil)
+	return d
+}
+func strField(v any, name string) string { return reflect.ValueOf(v).FieldByName(name).String() }
 func copyMatchingFields(dst, src reflect.Value, skip map[string]bool) {
 	for i := range dst.NumField() {
 		name := dst.Type().Field(i).Name
-		sf := src.FieldByName(name)
-		if skip[name] || !sf.IsValid() || sf.Type() != dst.Field(i).Type() {
+		if sf := src.FieldByName(name); skip[name] || !sf.IsValid() || sf.Type() != dst.Field(i).Type() {
 			continue
-		}
-		switch v := sf.Interface().(type) {
-		case map[string]string:
-			dst.Field(i).Set(reflect.ValueOf(maps.Clone(v)))
-		case map[string]any:
-			dst.Field(i).Set(reflect.ValueOf(cloneAnyMap(v)))
-		default:
-			if sf.Kind() == reflect.Pointer && !sf.IsNil() && sf.Type().Elem().Kind() == reflect.Struct {
-				cp := reflect.New(sf.Type().Elem())
-				cp.Elem().Set(sf.Elem())
-				dst.Field(i).Set(cp)
-			} else {
-				dst.Field(i).Set(sf)
-			}
+		} else if m, ok := sf.Interface().(map[string]string); ok {
+			dst.Field(i).Set(reflect.ValueOf(maps.Clone(m)))
+		} else if m, ok := sf.Interface().(map[string]any); ok {
+			dst.Field(i).Set(reflect.ValueOf(mergeAnyMap(nil, m)))
+		} else if sf.Kind() == reflect.Pointer && !sf.IsNil() && sf.Type().Elem().Kind() == reflect.Struct {
+			cp := reflect.New(sf.Type().Elem())
+			cp.Elem().Set(sf.Elem())
+			dst.Field(i).Set(cp)
+		} else {
+			dst.Field(i).Set(sf)
 		}
 	}
 }
-
-func cloneAnyMap(m map[string]any) map[string]any {
-	if m == nil {
+func mergeAnyMap(parent, child map[string]any) map[string]any {
+	if parent == nil && child == nil {
 		return nil
 	}
-	return mergeAnyMap(nil, m)
-}
-
-func mergeAnyMap(parent, child map[string]any) map[string]any {
 	out := make(map[string]any, len(parent)+len(child))
 	for _, src := range [2]map[string]any{parent, child} {
 		for k, v := range src {

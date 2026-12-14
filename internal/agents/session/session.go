@@ -1,6 +1,7 @@
 package session
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -8,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -50,105 +50,78 @@ func (s *Session) getDB() (*sessionDB, error) {
 	}
 	return nil, ErrSessionClosed
 }
-
-func (s *Session) withSessionWriteTx(ctx context.Context, fn func(conn *sql.Conn, header sessionHeaderRow) (time.Time, error)) error {
-	ctx = defaultContext(ctx)
+func (s *Session) withSessionWriteTx(ctx context.Context, fn func(conn *sql.Conn, header *sessionHeaderRow) (bool, error)) error {
 	db, err := s.getDB()
 	if err != nil {
 		return err
 	}
 	var updatedAt time.Time
 	err = db.withWriteTx(ctx, func(conn *sql.Conn) error {
-		header, found, err := loadSessionHeader(ctx, conn, s.ID)
+		header, err := requireSessionHeader(cmp.Or(ctx, context.Background()), conn, s.ID)
 		if err != nil {
 			return err
 		}
-		if !found {
-			return fmt.Errorf("%w: %s", ErrStoredSessionNotFound, s.ID)
-		}
-		ts, err := fn(conn, header)
-		if err != nil {
+		floor := header.UpdatedAt
+		save, err := fn(conn, &header)
+		if err != nil || !save {
 			return err
 		}
-		updatedAt = ts
-		return nil
+		if header.UpdatedAt = nonZeroTime(header.UpdatedAt, time.Now().UTC()); header.UpdatedAt.Before(floor) {
+			header.UpdatedAt = floor
+		}
+		updatedAt = header.UpdatedAt
+		return upsertSessionHeaderTx(cmp.Or(ctx, context.Background()), conn, header)
 	})
 	if err == nil && !updatedAt.IsZero() {
 		s.syncTimestamps(time.Time{}, updatedAt)
 	}
 	return err
 }
-
 func (s *Session) withReadHeader(ctx context.Context) (*sessionDB, sessionHeaderRow, error) {
-	ctx = defaultContext(ctx)
-	if err := ctx.Err(); err != nil {
-		return nil, sessionHeaderRow{}, err
-	}
 	db, err := s.getDB()
+	if err == nil {
+		ctx, err = db.prepareCtx(ctx)
+	}
 	if err != nil {
 		return nil, sessionHeaderRow{}, err
 	}
-	header, found, err := loadSessionHeader(ctx, db.reader, s.ID)
-	if err != nil {
-		return nil, sessionHeaderRow{}, err
-	}
-	if !found {
-		return nil, sessionHeaderRow{}, fmt.Errorf("%w: %s", ErrStoredSessionNotFound, s.ID)
-	}
-	return db, header, nil
+	header, err := requireSessionHeader(ctx, db.reader, s.ID)
+	return db, header, err
 }
-
 func (s *Session) withReadTx(ctx context.Context, fn func(db *sessionDB, tx *sql.Tx, header sessionHeaderRow) error) error {
-	ctx = defaultContext(ctx)
 	db, err := s.getDB()
 	if err != nil {
 		return err
 	}
-	tx, err := db.reader.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	header, found, err := loadSessionHeader(ctx, tx, s.ID)
-	if err != nil {
-		return err
-	}
-	if !found {
-		return fmt.Errorf("%w: %s", ErrStoredSessionNotFound, s.ID)
-	}
-	return fn(db, tx, header)
+	return db.withReadTx(ctx, func(tx *sql.Tx) error {
+		header, err := requireSessionHeader(cmp.Or(ctx, context.Background()), tx, s.ID)
+		if err != nil {
+			return err
+		}
+		return fn(db, tx, header)
+	})
 }
-
-// Close marks this Session handle unavailable and releases any standalone DB reference.
 func (s *Session) Close() error {
 	if s == nil {
 		return nil
 	}
 	s.mu.Lock()
+	owned := s.ownedDB
 	if s.closed {
 		s.mu.Unlock()
 		return nil
 	}
-	s.closed = true
-	owned := s.ownedDB
-	s.ownedDB = nil
+	s.closed, s.ownedDB = true, nil
 	s.mu.Unlock()
-	if owned != nil {
-		return owned.release()
-	}
-	return nil
+	return owned.release()
 }
-
-// RefreshCanonical refreshes cached session timestamps from SQLite.
 func (s *Session) RefreshCanonical(ctx context.Context) error {
 	_, row, err := s.withReadHeader(ctx)
-	if err != nil {
-		return err
+	if err == nil {
+		s.syncTimestamps(row.CreatedAt, row.UpdatedAt)
 	}
-	s.syncTimestamps(row.CreatedAt, row.UpdatedAt)
-	return nil
+	return err
 }
-
 func (s *Session) syncTimestamps(createdAt, updatedAt time.Time) {
 	s.mu.Lock()
 	if !createdAt.IsZero() && s.CreatedAt.IsZero() {
@@ -159,179 +132,95 @@ func (s *Session) syncTimestamps(createdAt, updatedAt time.Time) {
 	}
 	s.mu.Unlock()
 }
-
-func (s *Session) artifactBasePath() string {
-	if s == nil || strings.TrimSpace(s.dir) == "" || strings.TrimSpace(s.ID) == "" {
-		return ""
-	}
-	return filepath.Join(s.dir, s.ID+".jsonl")
-}
-
-// Append persists one visible canonical message.
 func (s *Session) Append(msg *agentschema.Message) error {
 	return s.AppendWithMetadata(msg, MessageMetadata{})
 }
-
-// AppendWithMetadata persists one visible canonical message with metadata.
 func (s *Session) AppendWithMetadata(msg *agentschema.Message, metadata MessageMetadata) error {
-	return s.appendMessages(context.Background(), []*agentschema.Message{msg}, []MessageMetadata{metadata}, entryKindMessage)
+	return s.appendMessages(context.Background(), []*agentschema.Message{msg}, []MessageMetadata{metadata}, entryKindMessage, nil)
 }
-
-// AppendContextMessage persists a model-visible message hidden from UI history.
 func (s *Session) AppendContextMessage(msg *agentschema.Message) error {
-	if msg == nil || (msg.Role == "" && strings.TrimSpace(msg.Content) == "" && len(msg.ToolCalls) == 0) {
+	if validateRawMessage(0, msg) != nil {
 		return nil
 	}
-	return s.appendMessages(context.Background(), []*agentschema.Message{msg}, []MessageMetadata{{}}, entryKindContextMessage)
+	return s.AppendContextMessages(msg)
 }
-
-// AppendContextMessages atomically persists a batch of model-visible, UI-hidden messages.
 func (s *Session) AppendContextMessages(messages ...*agentschema.Message) error {
 	if len(messages) == 0 {
 		return nil
 	}
-	return s.appendMessages(context.Background(), messages, make([]MessageMetadata, len(messages)), entryKindContextMessage)
+	return s.appendMessages(context.Background(), messages, make([]MessageMetadata, len(messages)), entryKindContextMessage, nil)
 }
-
-func (s *Session) appendMessages(ctx context.Context, messages []*agentschema.Message, metadata []MessageMetadata, kind string) error {
+func (s *Session) appendMessages(ctx context.Context, messages []*agentschema.Message, metadata []MessageMetadata, kind string, expectedRev *uint64) error {
 	if len(messages) == 0 || len(messages) != len(metadata) {
 		return fmt.Errorf("invalid session message batch")
 	}
-	return s.withSessionWriteTx(ctx, func(conn *sql.Conn, header sessionHeaderRow) (time.Time, error) {
-		now, nextTitle, ctxRev := time.Now().UTC(), header.Title, header.ContextRevision
+	return s.withSessionWriteTx(ctx, func(conn *sql.Conn, h *sessionHeaderRow) (bool, error) {
+		if expectedRev != nil && h.ContextRevision != *expectedRev {
+			return false, revisionConflictErr(*expectedRev, h.ContextRevision)
+		}
+		now := time.Now().UTC()
 		for i, msg := range messages {
 			if err := validateRawMessage(i, msg); err != nil {
-				return time.Time{}, err
+				return false, err
 			}
-			ctxRev++
-			meta := sanitizeMessageMetadata(metadata[i])
-			meta.ContextRevision = ctxRev
-			if err := insertMessageEntry(ctx, conn, s.ID, kind, msg, meta, "", now); err != nil {
-				return time.Time{}, err
+			if err := h.appendMessageTx(ctx, conn, kind, msg, metadata[i], "", now, expectedRev == nil); err != nil {
+				return false, err
 			}
-			nextTitle = maybeDeriveTitle(nextTitle, msg, meta.DisplayContent)
 		}
-		now = clampUpdatedAt(now, header.UpdatedAt)
-		_, err := conn.ExecContext(ctx, `UPDATE sessions SET title = ?, context_revision = ?, updated_at = ? WHERE id = ?`,
-			nextTitle, int64(ctxRev), now.UnixNano(), s.ID)
-		return now, err
+		h.UpdatedAt = now
+		return true, nil
 	})
 }
-
-// GetMessages returns all persisted raw messages for this session.
-func (s *Session) GetMessages() []*agentschema.Message {
-	db, err := s.getDB()
-	if err != nil {
-		return nil
+func (s *Session) GetMessages() []*agentschema.Message          { return s.readMessages(false) }
+func (s *Session) GetEffectiveMessages() []*agentschema.Message { return s.readMessages(true) }
+func (s *Session) readMessages(afterClear bool) []*agentschema.Message {
+	db, h, err := s.withReadHeader(context.Background())
+	if err == nil {
+		afterSeq := int64(0)
+		if afterClear {
+			afterSeq = h.ClearAfterSeq
+		}
+		var msgs []*agentschema.Message
+		if msgs, err = readSessionMessages(context.Background(), db.reader, s.ID, afterSeq, false); err == nil {
+			return msgs
+		}
 	}
-	msgs, err := readRawMessages(context.Background(), db.reader, s.ID, 0)
-	if err != nil {
-		slog.Error("[agents/session] read raw messages failed", "session_id", s.ID, "error", err)
-		return nil
-	}
-	return msgs
+	slog.Error("[agents/session] read messages failed", "session_id", s.ID, "effective", afterClear, "error", err)
+	return nil
 }
-
-// GetEffectiveMessages returns raw messages after any historical clear boundary.
-func (s *Session) GetEffectiveMessages() []*agentschema.Message {
-	db, header, err := s.withReadHeader(context.Background())
-	if err != nil {
-		return nil
-	}
-	msgs, err := readRawMessages(context.Background(), db.reader, s.ID, header.ClearAfterSeq)
-	if err != nil {
-		slog.Error("[agents/session] read effective messages failed", "session_id", s.ID, "error", err)
-		return nil
-	}
-	return msgs
-}
-
-func readRawMessages(ctx context.Context, q sqlQuerier, sessionID string, afterSeq int64) ([]*agentschema.Message, error) {
+func readSessionMessages(ctx context.Context, q sqlQuerier, sessionID string, afterSeq int64, includeExternal bool) ([]*agentschema.Message, error) {
 	result := make([]*agentschema.Message, 0)
-	err := eachRow(ctx, q, `
-		SELECT kind, payload_json FROM session_entries
-		WHERE session_id = ? AND seq > ? AND kind IN ('message', 'context_message', 'context_batch')
-		ORDER BY seq ASC
-	`, []any{sessionID, afterSeq}, func(rows *sql.Rows) error {
-		var kind, payload string
-		if err := rows.Scan(&kind, &payload); err != nil {
-			return err
-		}
-		if kind == entryKindContextBatch {
-			var batch contextBatchPayload
-			if err := json.Unmarshal([]byte(payload), &batch); err != nil {
-				return err
-			}
-			for i := range batch.Messages {
-				result = append(result, batch.Messages[i].Clone())
-			}
-			return nil
-		}
-		var rec messageEntryPayload
-		if err := json.Unmarshal([]byte(payload), &rec); err != nil {
-			return err
-		}
-		result = append(result, rec.Message.Clone())
+	return result, visitSessionMessages(ctx, q, sessionID, afterSeq, includeExternal, func(m *agentschema.Message) error {
+		result = append(result, m)
 		return nil
 	})
-	return result, err
 }
-
 func countRawMessagesRange(ctx context.Context, q sqlQuerier, sessionID string, afterSeq, throughSeq int64, inclusive bool) (int, error) {
-	query, args := `SELECT kind, payload_json FROM session_entries WHERE session_id = ? AND seq > ?`, []any{sessionID, afterSeq}
+	query, args := `SELECT COALESCE(SUM(CASE WHEN kind = 'context_batch' THEN COALESCE(json_array_length(payload_json, '$.messages'), 0) ELSE 1 END), 0) FROM session_entries WHERE session_id = ? AND seq > ? AND kind IN ('message', 'context_message', 'context_batch')`, []any{sessionID, afterSeq}
 	if throughSeq > 0 {
 		op := `<`
 		if inclusive {
 			op = `<=`
 		}
-		query += ` AND seq ` + op + ` ?`
-		args = append(args, throughSeq)
+		query, args = query+` AND seq `+op+` ?`, append(args, throughSeq)
 	}
-	query += ` AND kind IN ('message', 'context_message', 'context_batch') ORDER BY seq ASC`
-	total := 0
-	err := eachRow(ctx, q, query, args, func(rows *sql.Rows) error {
-		var kind, payload string
-		if err := rows.Scan(&kind, &payload); err != nil {
-			return err
-		}
-		if kind == entryKindContextBatch {
-			var batch contextBatchPayload
-			if err := json.Unmarshal([]byte(payload), &batch); err != nil {
-				return err
-			}
-			total += len(batch.Messages)
-		} else {
-			total++
-		}
-		return nil
-	})
-	return total, err
+	count, _, err := queryScalar[int](ctx, q, query, args...)
+	return count, err
 }
-
-// MessageCountTotal returns the total raw message count.
 func (s *Session) MessageCountTotal() int {
-	db, err := s.getDB()
-	if err != nil {
-		return 0
+	if db, err := s.getDB(); err == nil {
+		count, _ := countRawMessagesRange(context.Background(), db.reader, s.ID, 0, 0, false)
+		return count
 	}
-	count, _ := countRawMessagesRange(context.Background(), db.reader, s.ID, 0, 0, false)
-	return count
+	return 0
 }
-
-// MessageCount returns the count of visible user/assistant message entries.
 func (s *Session) MessageCount() int {
-	db, err := s.getDB()
-	if err != nil {
-		return 0
+	if db, err := s.getDB(); err == nil {
+		count, _, _ := queryScalar[int](context.Background(), db.reader, `SELECT COUNT(*) FROM session_entries WHERE session_id = ? AND kind = 'message'`, s.ID)
+		return count
 	}
-	var count int
-	_ = db.reader.QueryRowContext(context.Background(),
-		`SELECT COUNT(*) FROM session_entries WHERE session_id = ? AND kind = 'message'`, s.ID,
-	).Scan(&count)
-	return count
+	return 0
 }
-
-// History returns the recent visible UI history window.
 func (s *Session) History() []HistoryEntry {
 	page, err := s.ReadHistoryPage(context.Background(), -1, 500)
 	if err != nil {
@@ -340,74 +229,46 @@ func (s *Session) History() []HistoryEntry {
 	}
 	return page.Entries
 }
-
-// Rename updates the session title durably.
 func (s *Session) Rename(title string) error {
 	if title = strings.TrimSpace(title); title == "" {
 		return fmt.Errorf("session title is required")
 	}
-	return s.withSessionWriteTx(context.Background(), func(conn *sql.Conn, header sessionHeaderRow) (time.Time, error) {
-		now := clampUpdatedAt(time.Now().UTC(), header.UpdatedAt)
-		_, err := conn.ExecContext(context.Background(), `UPDATE sessions SET title = ?, updated_at = ? WHERE id = ?`, title, now.UnixNano(), s.ID)
-		return now, err
+	return s.withSessionWriteTx(context.Background(), func(_ *sql.Conn, h *sessionHeaderRow) (bool, error) {
+		h.Title, h.UpdatedAt = title, time.Now().UTC()
+		return true, nil
 	})
 }
-
-// Title returns the persisted session title.
 func (s *Session) Title() string {
-	db, err := s.getDB()
-	if err != nil {
-		return defaultSessionTitle
+	if db, err := s.getDB(); err == nil {
+		if title, ok, err := queryScalar[string](context.Background(), db.reader, `SELECT title FROM sessions WHERE id = ?`, s.ID); err == nil && ok {
+			return firstNonEmpty(title, defaultSessionTitle)
+		}
 	}
-	var title string
-	if db.reader.QueryRowContext(context.Background(), `SELECT title FROM sessions WHERE id = ?`, s.ID).Scan(&title) != nil || strings.TrimSpace(title) == "" {
-		return defaultSessionTitle
-	}
-	return title
+	return defaultSessionTitle
 }
-
-// MarkInterrupted persists a pending abnormal interruption for explicit user recovery.
 func (s *Session) MarkInterrupted(userMessage, assistantContent, reason string) error {
-	return s.withSessionWriteTx(context.Background(), func(conn *sql.Conn, header sessionHeaderRow) (time.Time, error) {
+	return s.withSessionWriteTx(context.Background(), func(_ *sql.Conn, h *sessionHeaderRow) (bool, error) {
 		now := time.Now().UTC()
-		raw, err := json.Marshal(Interruption{
-			ID: newInterruptionID(), Status: InterruptionPending,
-			UserMessage: strings.TrimSpace(userMessage), AssistantContent: assistantContent,
-			Reason: strings.TrimSpace(reason), CreatedAt: now,
-		})
-		if err != nil {
-			return time.Time{}, err
-		}
-		now = clampUpdatedAt(now, header.UpdatedAt)
-		_, err = conn.ExecContext(context.Background(),
-			`UPDATE sessions SET pending_interrupt_json = ?, updated_at = ? WHERE id = ?`, string(raw), now.UnixNano(), s.ID)
-		return now, err
+		h.PendingInterrupt, h.UpdatedAt = &Interruption{ID: newID(""), Status: InterruptionPending, UserMessage: strings.TrimSpace(userMessage), AssistantContent: assistantContent, Reason: strings.TrimSpace(reason), CreatedAt: now}, now
+		return true, nil
 	})
 }
-
-// PendingInterruption returns the current pending interruption, if any.
 func (s *Session) PendingInterruption() *Interruption {
-	_, header, err := s.withReadHeader(context.Background())
-	if err != nil || header.PendingInterrupt == nil || header.PendingInterrupt.Status != InterruptionPending {
-		return nil
+	if _, h, err := s.withReadHeader(context.Background()); err == nil && h.PendingInterrupt != nil && h.PendingInterrupt.Status == InterruptionPending {
+		cp := *h.PendingInterrupt
+		return &cp
 	}
-	return clonePtrVal(header.PendingInterrupt)
+	return nil
 }
-
-// ResolveInterruption marks the pending interruption as resolved.
 func (s *Session) ResolveInterruption(id string) error {
-	return s.withSessionWriteTx(context.Background(), func(conn *sql.Conn, header sessionHeaderRow) (time.Time, error) {
-		if header.PendingInterrupt == nil || header.PendingInterrupt.ID != id {
-			return time.Time{}, fmt.Errorf("interruption record not found: %s", id)
+	return s.withSessionWriteTx(context.Background(), func(_ *sql.Conn, h *sessionHeaderRow) (bool, error) {
+		if h.PendingInterrupt == nil || h.PendingInterrupt.ID != id {
+			return false, fmt.Errorf("interruption record not found: %s", id)
 		}
-		now := clampUpdatedAt(time.Now().UTC(), header.UpdatedAt)
-		_, err := conn.ExecContext(context.Background(),
-			`UPDATE sessions SET pending_interrupt_json = '', updated_at = ? WHERE id = ?`, now.UnixNano(), s.ID)
-		return now, err
+		h.PendingInterrupt, h.UpdatedAt = nil, time.Now().UTC()
+		return true, nil
 	})
 }
-
-// PlatformRecord reads a plugin-owned KV record and its CAS revision.
 func (s *Session) PlatformRecord(ctx context.Context, key string) (json.RawMessage, uint64, error) {
 	db, err := s.getDB()
 	if err != nil {
@@ -415,327 +276,260 @@ func (s *Session) PlatformRecord(ctx context.Context, key string) (json.RawMessa
 	}
 	var rev int64
 	var val string
-	err = db.reader.QueryRowContext(defaultContext(ctx),
-		`SELECT revision, value_json FROM session_kv_records WHERE session_id = ? AND key = ?`, s.ID, key,
-	).Scan(&rev, &val)
-	if errors.Is(err, sql.ErrNoRows) {
+	if err := db.reader.QueryRowContext(cmp.Or(ctx, context.Background()), `SELECT revision, value_json FROM session_kv_records WHERE session_id = ? AND key = ?`, s.ID, key).Scan(&rev, &val); errors.Is(err, sql.ErrNoRows) {
 		return nil, 0, nil
+	} else if err != nil {
+		return nil, 0, err
 	}
-	return json.RawMessage(val), uint64(rev), err
+	return json.RawMessage(val), uint64(rev), nil
 }
-
-// SetPlatformRecord durably writes one plugin KV record with CAS revision protection.
 func (s *Session) SetPlatformRecord(ctx context.Context, key string, expected uint64, value json.RawMessage) (uint64, error) {
-	ctx = defaultContext(ctx)
+	ctx = cmp.Or(ctx, context.Background())
 	if (key != "configuration" && !strings.HasPrefix(key, "request/")) || len(key) > 256 || len(value) > 1<<20 || !json.Valid(value) {
 		return 0, fmt.Errorf("invalid platform Session record")
 	}
 	var nextRev uint64
-	err := s.withSessionWriteTx(ctx, func(conn *sql.Conn, _ sessionHeaderRow) (time.Time, error) {
-		var currentRev int64
-		if err := conn.QueryRowContext(ctx, `SELECT revision FROM session_kv_records WHERE session_id = ? AND key = ?`, s.ID, key).Scan(&currentRev); err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return time.Time{}, err
+	return nextRev, s.withSessionWriteTx(ctx, func(conn *sql.Conn, _ *sessionHeaderRow) (bool, error) {
+		currentRev, _, err := queryScalar[int64](ctx, conn, `SELECT revision FROM session_kv_records WHERE session_id = ? AND key = ?`, s.ID, key)
+		if err != nil {
+			return false, err
 		}
 		if uint64(currentRev) != expected {
-			return time.Time{}, fmt.Errorf("%w: platform Session record changed", conversationjournal.ErrConflict)
+			return false, fmt.Errorf("%w: platform Session record changed", conversationjournal.ErrConflict)
 		}
 		nextRev = uint64(currentRev) + 1
-		_, err := conn.ExecContext(ctx, `
-			INSERT INTO session_kv_records (session_id, key, revision, value_json, updated_at) VALUES (?, ?, ?, ?, ?)
-			ON CONFLICT(session_id, key) DO UPDATE SET revision = excluded.revision, value_json = excluded.value_json, updated_at = excluded.updated_at
-		`, s.ID, key, int64(nextRev), string(value), time.Now().UTC().UnixNano())
-		return time.Time{}, err
+		_, err = conn.ExecContext(ctx, `INSERT INTO session_kv_records (session_id, key, revision, value_json, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(session_id, key) DO UPDATE SET revision = excluded.revision, value_json = excluded.value_json, updated_at = excluded.updated_at`,
+			s.ID, key, int64(nextRev), string(value), time.Now().UTC().UnixNano())
+		return false, err
 	})
-	return nextRev, err
 }
-
-// RuntimeConfig returns the complete per-conversation Agent selection.
 func (s *Session) RuntimeConfig() (conversationconfig.Snapshot, bool) {
-	_, header, err := s.withReadHeader(context.Background())
-	if err != nil || header.RuntimeConfig == nil || header.RuntimeConfigRevision == 0 {
-		return conversationconfig.Snapshot{}, false
+	if _, h, err := s.withReadHeader(context.Background()); err == nil {
+		return h.runtimeConfigSnapshot()
 	}
-	return conversationconfig.Snapshot{Config: header.RuntimeConfig.Clone(), Revision: header.RuntimeConfigRevision}, true
+	return conversationconfig.Snapshot{}, false
 }
-
-// EnsureRuntimeConfig initializes a session's runtime config exactly once.
 func (s *Session) EnsureRuntimeConfig(seed conversationconfig.Config) (conversationconfig.Snapshot, error) {
-	if err := conversationconfig.ValidateShape(seed, seed.AgentKind); err != nil {
-		return conversationconfig.Snapshot{}, err
-	}
-	var snapshot conversationconfig.Snapshot
-	err := s.withSessionWriteTx(context.Background(), func(conn *sql.Conn, header sessionHeaderRow) (time.Time, error) {
-		if header.RuntimeConfig != nil && header.RuntimeConfigRevision > 0 {
-			if header.RuntimeConfig.AgentKind != seed.AgentKind {
-				return time.Time{}, fmt.Errorf("conversation Agent kind is immutable: have=%q want=%q", header.RuntimeConfig.AgentKind, seed.AgentKind)
-			}
-			snapshot = conversationconfig.Snapshot{Config: header.RuntimeConfig.Clone(), Revision: header.RuntimeConfigRevision}
-			return time.Time{}, nil
-		}
-		return s.writeRuntimeConfigTx(context.Background(), conn, header, seed, 1, &snapshot)
-	})
-	return snapshot, err
+	return s.updateRuntimeConfig(seed, 0, false)
 }
-
-// SetRuntimeConfig replaces the conversation runtime config using optimistic CAS.
 func (s *Session) SetRuntimeConfig(next conversationconfig.Config, expectedRevision uint64) (conversationconfig.Snapshot, error) {
-	if err := conversationconfig.ValidateShape(next, next.AgentKind); err != nil {
+	return s.updateRuntimeConfig(next, expectedRevision, true)
+}
+func (s *Session) updateRuntimeConfig(cfg conversationconfig.Config, expectedRevision uint64, mustExist bool) (conversationconfig.Snapshot, error) {
+	if err := conversationconfig.ValidateShape(cfg, cfg.AgentKind); err != nil {
 		return conversationconfig.Snapshot{}, err
 	}
-	var snapshot conversationconfig.Snapshot
-	err := s.withSessionWriteTx(context.Background(), func(conn *sql.Conn, header sessionHeaderRow) (time.Time, error) {
-		if header.RuntimeConfig == nil {
-			return time.Time{}, conversationconfig.ErrNotInitialized
+	var snap conversationconfig.Snapshot
+	return snap, s.withSessionWriteTx(context.Background(), func(conn *sql.Conn, h *sessionHeaderRow) (bool, error) {
+		if h.RuntimeConfig != nil && h.RuntimeConfig.AgentKind != cfg.AgentKind {
+			return false, fmt.Errorf("conversation Agent kind is immutable: have=%q want=%q", h.RuntimeConfig.AgentKind, cfg.AgentKind)
 		}
-		if next.AgentKind != header.RuntimeConfig.AgentKind {
-			return time.Time{}, fmt.Errorf("conversation Agent kind is immutable: have=%q want=%q", header.RuntimeConfig.AgentKind, next.AgentKind)
+		if existing, ok := h.runtimeConfigSnapshot(); !mustExist && ok {
+			snap = existing
+			return false, nil
 		}
-		if next.CustomAgentID != header.RuntimeConfig.CustomAgentID {
-			return time.Time{}, fmt.Errorf("conversation custom Agent is immutable; create a new conversation to switch Agents")
+		if mustExist {
+			switch {
+			case h.RuntimeConfig == nil:
+				return false, conversationconfig.ErrNotInitialized
+			case cfg.CustomAgentID != h.RuntimeConfig.CustomAgentID:
+				return false, fmt.Errorf("conversation custom Agent is immutable; create a new conversation to switch Agents")
+			case expectedRevision == 0 || h.RuntimeConfigRevision != expectedRevision:
+				return false, fmt.Errorf("%w: have=%d want=%d", conversationconfig.ErrRevisionConflict, h.RuntimeConfigRevision, expectedRevision)
+			}
+			if extProj, err := loadExternalProjection(context.Background(), conn, s.ID, h.ClearAfterSeq); err != nil {
+				return false, err
+			} else if err := extProj.RequireIdle(); err != nil {
+				return false, err
+			}
 		}
-		if expectedRevision == 0 || header.RuntimeConfigRevision != expectedRevision {
-			return time.Time{}, fmt.Errorf("%w: have=%d want=%d", conversationconfig.ErrRevisionConflict, header.RuntimeConfigRevision, expectedRevision)
-		}
-		extProj, err := loadExternalProjection(context.Background(), conn, s.ID, header.ClearAfterSeq)
-		if err != nil {
-			return time.Time{}, err
-		}
-		if err := extProj.RequireIdle(); err != nil {
-			return time.Time{}, err
-		}
-		return s.writeRuntimeConfigTx(context.Background(), conn, header, next, header.RuntimeConfigRevision+1, &snapshot)
+		cloned := cfg.Clone()
+		h.RuntimeConfig, h.RuntimeConfigRevision, h.UpdatedAt = &cloned, h.RuntimeConfigRevision+1, time.Now().UTC()
+		snap = conversationconfig.Snapshot{Config: cloned, Revision: h.RuntimeConfigRevision}
+		return true, nil
 	})
-	return snapshot, err
 }
-
-func (s *Session) writeRuntimeConfigTx(ctx context.Context, conn *sql.Conn, header sessionHeaderRow, cfg conversationconfig.Config, rev uint64, out *conversationconfig.Snapshot) (time.Time, error) {
-	cloned := cfg.Clone()
-	raw, err := json.Marshal(cloned)
-	if err != nil {
-		return time.Time{}, err
-	}
-	now := clampUpdatedAt(time.Now().UTC(), header.UpdatedAt)
-	if _, err := conn.ExecContext(ctx, `UPDATE sessions SET runtime_config_json = ?, runtime_config_revision = ?, updated_at = ? WHERE id = ?`,
-		string(raw), int64(rev), now.UnixNano(), s.ID); err != nil {
-		return time.Time{}, err
-	}
-	*out = conversationconfig.Snapshot{Config: cloned, Revision: rev}
-	return now, nil
-}
-
-// AppendDisplayEvent persists one immutable display-only timeline event.
 func (s *Session) AppendDisplayEvent(event DisplayEvent) error {
 	if strings.TrimSpace(event.Role) == "" {
 		return fmt.Errorf("display event role is required")
 	}
-	return s.withSessionWriteTx(context.Background(), func(conn *sql.Conn, header sessionHeaderRow) (time.Time, error) {
+	return s.withSessionWriteTx(context.Background(), func(conn *sql.Conn, h *sessionHeaderRow) (bool, error) {
 		ctx := context.Background()
-		if event.CreatedAt.IsZero() {
-			event.CreatedAt = time.Now().UTC()
-		}
-		event.Ask = cloneAskInteraction(event.Ask)
-		if err := insertDisplayEntryTx(ctx, conn, s.ID, event); err != nil {
-			return time.Time{}, err
+		event.CreatedAt = nonZeroTime(event.CreatedAt, time.Now().UTC())
+		if _, err := insertDisplayEntryTx(ctx, conn, s.ID, event, ""); err != nil {
+			return false, err
 		}
 		if event.Role == "token_usage" {
-			if err := trimTokenUsageEntriesTx(ctx, conn, s.ID, event.AgentKind); err != nil {
-				return time.Time{}, err
+			if _, err := conn.ExecContext(ctx, `DELETE FROM session_entries WHERE seq IN (SELECT seq FROM session_entries WHERE session_id = ? AND kind = 'display' AND role = 'token_usage' AND trim(COALESCE(json_extract(payload_json, '$.agent_kind'), ''), char(9,10,13,32)) = ? ORDER BY seq DESC LIMIT -1 OFFSET ?)`,
+				s.ID, strings.TrimSpace(event.AgentKind), maxTokenUsageDisplayEvents); err != nil {
+				return false, err
 			}
 		}
-		now := clampUpdatedAt(event.CreatedAt, header.UpdatedAt)
-		_, err := conn.ExecContext(ctx, `UPDATE sessions SET updated_at = ? WHERE id = ?`, now.UnixNano(), s.ID)
-		return now, err
+		h.UpdatedAt = event.CreatedAt
+		return true, nil
 	})
 }
-
 func displaySearchText(event DisplayEvent) string {
 	if event.SubAgent || event.Status == "discarded" || (event.Role != "user" && event.Role != "assistant") || event.Content == "" {
 		return ""
 	}
 	return strings.Join(strings.Fields(event.Content), " ")
 }
-
-func insertDisplayEntryTx(ctx context.Context, exec sqlExecer, sessionID string, event DisplayEvent) error {
-	raw, err := json.Marshal(event)
-	if err != nil {
-		return err
+func insertMessageEntry(ctx context.Context, exec sqlExecer, sessionID, kind string, msg *agentschema.Message, meta MessageMetadata, commitHash string, createdAt time.Time) error {
+	visible, searchText := kind == entryKindMessage, ""
+	if visible && !meta.SubAgent && (msg.Role == agentschema.User || msg.Role == agentschema.Assistant) {
+		searchText = strings.Join(strings.Fields(firstNonEmpty(meta.DisplayContent, msg.Content)), " ")
 	}
-	entryID := strings.TrimSpace(event.ID)
-	if entryID == "" {
-		entryID = newDisplayRecordID()
-	}
-	_, err = insertSessionEntry(ctx, exec, entryInsert{
-		SessionID: sessionID, EntryID: entryID, Kind: entryKindDisplay, Role: event.Role,
-		RunID: event.RunID, Cycle: event.AgentCycle, BatchSeq: -1, IsVisible: true,
-		SearchText: displaySearchText(event), PayloadJSON: string(raw), CreatedAt: event.CreatedAt,
-	})
+	_, err := insertJSONEntry(ctx, exec, entryInsert{
+		SessionID: sessionID, EntryID: meta.MessageID, Kind: kind, Role: string(msg.Role), RunID: meta.RunID,
+		CommandID: meta.AgentCommandID, OperationID: meta.AgentOperationID, Cycle: meta.AgentCycle,
+		CommitHash: commitHash, ContextRevision: meta.ContextRevision,
+		IsVisible: visible, IsCanonical: true, SearchText: searchText, CreatedAt: createdAt,
+	}, messageEntryPayload{Type: kind, CreatedAt: createdAt, Message: *msg, MessageMetadata: meta})
 	return err
 }
-
-func trimTokenUsageEntriesTx(ctx context.Context, exec sqlExecer, sessionID, agentKind string) error {
-	targetKey, seen := strings.TrimSpace(agentKind), 0
-	var toDelete []int64
-	if err := eachRow(ctx, exec, `
-		SELECT seq, payload_json FROM session_entries WHERE session_id = ? AND kind = 'display' AND role = 'token_usage' ORDER BY seq DESC
-	`, []any{sessionID}, func(rows *sql.Rows) error {
-		var seq int64
-		var payload string
-		if err := rows.Scan(&seq, &payload); err != nil {
-			return err
+func insertContextBatchEntryTx(ctx context.Context, exec sqlExecer, sessionID string, batch contextBatchPayload, createdAt time.Time) error {
+	batch.Type = entryKindContextBatch
+	_, err := insertJSONEntry(ctx, exec, entryInsert{
+		SessionID: sessionID, Kind: entryKindContextBatch, CommandID: batch.Identity.CommandID,
+		OperationID: batch.Identity.OperationID, Cycle: batch.Identity.Cycle, BatchSeq: batch.Sequence,
+		ContextRevision: batch.ContextRevision, IsCanonical: true, CreatedAt: createdAt,
+	}, batch)
+	return err
+}
+func insertClearEntryTx(ctx context.Context, exec sqlExecer, sessionID string, marker clearEntryPayload, createdAt time.Time) (int64, error) {
+	marker.Type = entryKindClear
+	return insertJSONEntry(ctx, exec, entryInsert{
+		SessionID: sessionID, Kind: entryKindClear, ContextRevision: marker.ContextRevision, IsVisible: true, CreatedAt: createdAt,
+	}, marker)
+}
+func maybeDeriveTitle(currentTitle string, msg *agentschema.Message, displayContent string) string {
+	if (currentTitle == "" || currentTitle == defaultSessionTitle) && msg != nil && msg.Role == agentschema.User && strings.TrimSpace(msg.Content) != "" {
+		title := firstNonEmpty(displayContent, msg.Content)
+		if runes := []rune(title); len(runes) > 60 {
+			return string(runes[:60]) + "..."
 		}
-		var ev struct {
-			AgentKind string `json:"agent_kind"`
-		}
-		if json.Unmarshal([]byte(payload), &ev) == nil && strings.TrimSpace(ev.AgentKind) == targetKey {
-			seen++
-			if seen > maxTokenUsageDisplayEvents {
-				toDelete = append(toDelete, seq)
-			}
-		}
-		return nil
-	}); err != nil {
-		return err
+		return firstNonEmpty(title, defaultSessionTitle)
 	}
-	for _, seq := range toDelete {
-		if _, err := exec.ExecContext(ctx, `DELETE FROM session_entries WHERE seq = ?`, seq); err != nil {
-			return err
-		}
+	return currentTitle
+}
+func validateRawMessage(index int, msg *agentschema.Message) error {
+	if msg == nil {
+		return fmt.Errorf("session message %d is nil", index)
+	}
+	if msg.Role == "" && strings.TrimSpace(msg.Content) == "" && len(msg.ToolCalls) == 0 {
+		return fmt.Errorf("session message %d requires role, content, or tool_calls", index)
 	}
 	return nil
 }
-
-// RecordDisplayAsk inserts or atomically updates one Ask display card in place.
-func (s *Session) RecordDisplayAsk(event DisplayEvent) error {
-	if event.Ask == nil {
-		return fmt.Errorf("display Ask interaction is required")
+func insertDisplayEntryTx(ctx context.Context, exec sqlExecer, sessionID string, event DisplayEvent, fallbackID string) (int64, error) {
+	entryID := firstNonEmpty(event.ID, fallbackID)
+	if entryID == "" {
+		entryID = newID("display-")
 	}
-	interactionID := strings.TrimSpace(event.Ask.ID)
-	if interactionID == "" {
+	return insertJSONEntry(ctx, exec, entryInsert{
+		SessionID: sessionID, EntryID: entryID, Kind: entryKindDisplay, Role: event.Role,
+		RunID: event.RunID, Cycle: event.AgentCycle, IsVisible: true, SearchText: displaySearchText(event), CreatedAt: event.CreatedAt,
+	}, event)
+}
+func (s *Session) RecordDisplayAsk(event DisplayEvent) error {
+	if event.Ask == nil || strings.TrimSpace(event.Ask.ID) == "" {
 		return fmt.Errorf("display Ask interaction ID is required")
 	}
-	status := strings.TrimSpace(event.Ask.Status)
+	interactionID, status := strings.TrimSpace(event.Ask.ID), strings.TrimSpace(event.Ask.Status)
 	if status != AskPending && status != AskAnswered && status != AskCancelled {
 		return fmt.Errorf("invalid display Ask status: %s", status)
 	}
-	return s.withSessionWriteTx(context.Background(), func(conn *sql.Conn, header sessionHeaderRow) (time.Time, error) {
-		ctx, now, interaction := context.Background(), time.Now().UTC(), cloneAskInteraction(event.Ask)
+	return s.withSessionWriteTx(context.Background(), func(conn *sql.Conn, h *sessionHeaderRow) (bool, error) {
+		ctx, now, cp := context.Background(), time.Now().UTC(), *event.Ask
+		if status != AskPending && cp.ResolvedAt == nil {
+			cp.ResolvedAt = &now
+		}
 		var existingSeq int64
 		var existingJSON string
-		err := conn.QueryRowContext(ctx, `
-			SELECT seq, payload_json FROM session_entries
-			WHERE session_id = ? AND kind = 'display' AND role = 'ask' AND entry_id = ? ORDER BY seq DESC LIMIT 1
-		`, s.ID, interactionID).Scan(&existingSeq, &existingJSON)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return time.Time{}, err
-		}
-		if status != AskPending && interaction.ResolvedAt == nil {
-			resolvedAt := now
-			interaction.ResolvedAt = &resolvedAt
-		}
+		err := conn.QueryRowContext(ctx, `SELECT seq, payload_json FROM session_entries WHERE session_id = ? AND kind = 'display' AND role = 'ask' AND entry_id = ? ORDER BY seq DESC LIMIT 1`, s.ID, interactionID).Scan(&existingSeq, &existingJSON)
 		if err == nil {
-			var existing DisplayEvent
-			if err := json.Unmarshal([]byte(existingJSON), &existing); err != nil {
-				return time.Time{}, err
+			if event, err = decodeJSONString[DisplayEvent](existingJSON); err == nil {
+				cp.CreatedAt, event.Status, event.Ask = nonZeroTime(cp.CreatedAt, nonZeroTime(event.CreatedAt, now)), status, &cp
+				if raw, encErr := encodeJSONString(event); encErr != nil {
+					err = encErr
+				} else {
+					_, err = conn.ExecContext(ctx, `UPDATE session_entries SET payload_json = ? WHERE seq = ?`, raw, existingSeq)
+				}
 			}
-			interaction.CreatedAt = nonZeroTime(interaction.CreatedAt, nonZeroTime(existing.CreatedAt, now))
-			existing.Status, existing.Ask = status, interaction
-			raw, err := json.Marshal(existing)
-			if err != nil {
-				return time.Time{}, err
-			}
-			if _, err := conn.ExecContext(ctx, `UPDATE session_entries SET payload_json = ? WHERE seq = ?`, string(raw), existingSeq); err != nil {
-				return time.Time{}, err
-			}
-		} else {
-			interaction.CreatedAt = nonZeroTime(interaction.CreatedAt, now)
-			event.ID, event.Role, event.Status, event.Ask = interactionID, "ask", status, interaction
-			event.CreatedAt = nonZeroTime(event.CreatedAt, interaction.CreatedAt)
-			if err := insertDisplayEntryTx(ctx, conn, s.ID, event); err != nil {
-				return time.Time{}, err
-			}
+		} else if errors.Is(err, sql.ErrNoRows) {
+			cp.CreatedAt = nonZeroTime(cp.CreatedAt, now)
+			event.ID, event.Role, event.Status, event.Ask, event.CreatedAt = interactionID, "ask", status, &cp, nonZeroTime(event.CreatedAt, cp.CreatedAt)
+			_, err = insertDisplayEntryTx(ctx, conn, s.ID, event, "")
 		}
-		now = clampUpdatedAt(now, header.UpdatedAt)
-		_, err = conn.ExecContext(ctx, `UPDATE sessions SET updated_at = ? WHERE id = ?`, now.UnixNano(), s.ID)
-		return now, err
+		h.UpdatedAt = now
+		return err == nil, err
 	})
 }
-
-// CanonicalHistoryHead identifies the append-only canonical lane for this session.
 func (s *Session) CanonicalHistoryHead(ctx context.Context) (agentcanonical.CanonicalHistoryHead, error) {
-	_, header, err := s.withReadHeader(ctx)
+	_, h, err := s.withReadHeader(ctx)
 	if err != nil {
 		return agentcanonical.CanonicalHistoryHead{}, err
 	}
-	return agentcanonical.CanonicalHistoryHead{
-		Identity: fmt.Sprintf("%s/%s/%d", header.ID, header.Incarnation, header.ClearAfterSeq),
-		Revision: strconv.FormatUint(header.ContextRevision, 10),
-	}, nil
+	return agentcanonical.CanonicalHistoryHead{Identity: fmt.Sprintf("%s/%s/%d", h.ID, h.Incarnation, h.ClearAfterSeq), Revision: strconv.FormatUint(h.ContextRevision, 10)}, nil
 }
-
-// ReadCanonicalMessages returns all model-visible messages after any clear boundary.
 func (s *Session) ReadCanonicalMessages(ctx context.Context) ([]*agentschema.Message, error) {
-	messages := make([]*agentschema.Message, 0)
-	return messages, s.VisitCanonicalMessages(ctx, func(m *agentschema.Message) error {
-		messages = append(messages, m)
+	result := make([]*agentschema.Message, 0)
+	return result, s.VisitCanonicalMessages(ctx, func(m *agentschema.Message) error {
+		result = append(result, m)
 		return nil
 	})
 }
-
-// VisitCanonicalMessages streams model-visible messages after any clear boundary.
 func (s *Session) VisitCanonicalMessages(ctx context.Context, visit func(*agentschema.Message) error) error {
-	db, header, err := s.withReadHeader(ctx)
+	db, h, err := s.withReadHeader(ctx)
 	if err != nil {
 		return err
 	}
-	return visitCanonicalMessagesQuery(defaultContext(ctx), db.reader, s.ID, header.ClearAfterSeq, 0, visit)
+	return visitSessionMessages(cmp.Or(ctx, context.Background()), db.reader, s.ID, h.ClearAfterSeq, true, visit)
 }
-
-func visitCanonicalMessagesQuery(ctx context.Context, q sqlQuerier, sessionID string, afterSeq, throughSeq int64, visit func(*agentschema.Message) error) error {
-	query, args := `SELECT kind, payload_json FROM session_entries WHERE session_id = ? AND seq > ? AND (is_canonical = 1 OR kind = 'external')`, []any{sessionID, afterSeq}
-	if throughSeq > 0 {
-		query += ` AND seq <= ?`
-		args = append(args, throughSeq)
+func visitSessionMessages(ctx context.Context, q sqlQuerier, sessionID string, afterSeq int64, includeExternal bool, visit func(*agentschema.Message) error) error {
+	filter := `kind IN ('message', 'context_message', 'context_batch')`
+	if includeExternal {
+		filter = `(is_canonical = 1 OR kind = 'external')`
 	}
-	starts := make(map[string]externaljournal.StartedTool)
-	return eachRow(ctx, q, query+` ORDER BY seq ASC`, args, func(rows *sql.Rows) error {
+	starts := map[string]externaljournal.StartedTool{}
+	return eachRow(ctx, q, `SELECT kind, payload_json FROM session_entries WHERE session_id = ? AND seq > ? AND `+filter+` ORDER BY seq ASC`, []any{sessionID, afterSeq}, func(rows *sql.Rows) error {
 		var kind, payload string
 		if err := rows.Scan(&kind, &payload); err != nil {
 			return err
 		}
 		switch kind {
 		case entryKindMessage, entryKindContextMessage:
-			var rec messageEntryPayload
-			if err := json.Unmarshal([]byte(payload), &rec); err != nil {
-				return fmt.Errorf("decode canonical message: %w", err)
+			rec, err := decodeJSONString[messageEntryPayload](payload)
+			if err != nil {
+				return fmt.Errorf("decode canonical %s: %w", kind, err)
 			}
-			msg := rec.Message
-			return visit(&msg)
+			return visit(&rec.Message)
 		case entryKindContextBatch:
-			var batch contextBatchPayload
-			if err := json.Unmarshal([]byte(payload), &batch); err != nil {
-				return fmt.Errorf("decode canonical context batch: %w", err)
+			batch, err := decodeJSONString[contextBatchPayload](payload)
+			if err != nil {
+				return fmt.Errorf("decode canonical %s: %w", kind, err)
 			}
 			for i := range batch.Messages {
-				msg := batch.Messages[i]
-				if err := visit(&msg); err != nil {
+				if err := visit(&batch.Messages[i]); err != nil {
 					return err
 				}
 			}
 		case entryKindExternal:
-			var ext externaljournal.Record
-			if err := json.Unmarshal([]byte(payload), &ext); err != nil {
+			ext, err := decodeJSONString[externaljournal.Record](payload)
+			if err != nil {
 				return err
 			}
 			switch ext.Kind {
 			case externaljournal.ToolStarted:
-				var started externaljournal.StartedTool
-				if err := json.Unmarshal(ext.Data, &started); err != nil {
-					return err
+				started, err := decodeJSON[externaljournal.StartedTool](ext.Data)
+				if err == nil {
+					starts[ext.OperationID+"\x00"+started.ExecutionID] = started
 				}
-				starts[ext.OperationID+"\x00"+started.ExecutionID] = started
+				return err
 			case externaljournal.ToolFinished:
-				var finished externaljournal.FinishedTool
-				if err := json.Unmarshal(ext.Data, &finished); err != nil {
+				finished, err := decodeJSON[externaljournal.FinishedTool](ext.Data)
+				if err != nil {
 					return err
 				}
 				key := ext.OperationID + "\x00" + finished.ExecutionID
@@ -744,18 +538,14 @@ func visitCanonicalMessagesQuery(ctx context.Context, q sqlQuerier, sessionID st
 					return fmt.Errorf("external tool start is missing")
 				}
 				delete(starts, key)
-				id := fmt.Sprintf("external-%x", sha256.Sum256([]byte(finished.ExecutionID)))[:41]
-				call := agentschema.AssistantMessage("", []agentschema.ToolCall{{
-					ID: id, Type: "function", Function: agentschema.FunctionCall{Name: started.Tool, Arguments: string(started.Arguments)},
-				}})
-				res := agentschema.TextToolResult(finished.Result)
+				id, res := fmt.Sprintf("external-%x", sha256.Sum256([]byte(finished.ExecutionID)))[:41], agentschema.TextToolResult(finished.Result)
 				if !finished.Success {
 					res = agenttool.ToolErrorResult(finished.Result, finished.Result)
 				}
 				if finished.Receipt != nil {
 					res.Attachments, res.Artifacts = finished.Receipt.Attachments, finished.Receipt.Artifacts
 				}
-				if err := visit(call); err != nil {
+				if err := visit(agentschema.AssistantMessage("", []agentschema.ToolCall{{ID: id, Type: "function", Function: agentschema.FunctionCall{Name: started.Tool, Arguments: string(started.Arguments)}}})); err != nil {
 					return err
 				}
 				return visit(agentschema.ToolMessage(res, id, agentschema.WithToolName(started.Tool)))
@@ -764,8 +554,6 @@ func visitCanonicalMessagesQuery(ctx context.Context, q sqlQuerier, sessionID st
 		return nil
 	})
 }
-
-// ReadCanonicalWindow returns selected spans from the canonical transcript in CanonicalContextStateOrder.
 func (s *Session) ReadCanonicalWindow(ctx context.Context, count int, archive *agenthistory.HistoryArchive) ([]*agentschema.Message, error) {
 	all, err := s.ReadCanonicalMessages(ctx)
 	if err != nil {
@@ -776,21 +564,17 @@ func (s *Session) ReadCanonicalWindow(ctx context.Context, count int, archive *a
 		return nil, fmt.Errorf("%w: canonical window count changed (%d != %d)", agentcanonical.ErrInvalidCanonicalMessages, len(ordered), count)
 	}
 	if archive == nil {
-		if count == 0 {
-			return []*agentschema.Message{}, nil
-		}
 		return ordered, nil
 	}
 	selected, err := archive.SelectMessages(ordered)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", agentcanonical.ErrInvalidCanonicalMessages, err)
+	if err == nil {
+		err = archive.Validate(selected)
 	}
-	if err := archive.Validate(selected); err != nil {
+	if err != nil {
 		return nil, fmt.Errorf("%w: %v", agentcanonical.ErrInvalidCanonicalMessages, err)
 	}
 	return selected, nil
 }
-
 func sanitizeMessageMetadata(m MessageMetadata) MessageMetadata {
 	for _, p := range []*string{
 		&m.RunID, &m.MessageID, &m.AgentCommandID, &m.AgentOperationID, &m.ResolveInterruptionID,
@@ -798,127 +582,31 @@ func sanitizeMessageMetadata(m MessageMetadata) MessageMetadata {
 	} {
 		*p = strings.TrimSpace(*p)
 	}
-	m.DisplayContent = truncateUTF8ByBytes(strings.TrimSpace(m.DisplayContent), maxDisplayContentBytes)
-	if len(m.RunPath) > 0 {
-		out := make([]string, 0, len(m.RunPath))
-		for _, step := range m.RunPath {
-			if step = strings.TrimSpace(step); step != "" {
-				out = append(out, step)
-			}
+	m.DisplayContent, _ = agentcontext.TrimUTF8Bytes(m.DisplayContent, maxDisplayContentBytes)
+	var path []string
+	for _, step := range m.RunPath {
+		if step = strings.TrimSpace(step); step != "" {
+			path = append(path, step)
 		}
-		m.RunPath = out
 	}
-	m.UserReferences = sanitizeUserMessageReferences(m.UserReferences)
-	return m
-}
-
-func truncateUTF8ByBytes(value string, maxBytes int) string {
-	if maxBytes <= 0 || value == "" {
-		return ""
-	}
-	if len(value) <= maxBytes {
-		return value
-	}
-	lastBoundary := 0
-	for index := range value {
-		if index > maxBytes {
-			break
-		}
-		lastBoundary = index
-	}
-	return value[:lastBoundary]
-}
-
-func sanitizeUserMessageReferences(values []agentcontext.UserReference) []agentcontext.UserReference {
-	result, totalBytes := make([]agentcontext.UserReference, 0, min(len(values), maxUserMessageReferences)), 0
-	for _, v := range values {
-		if len(result) >= maxUserMessageReferences {
-			break
-		}
+	m.RunPath = path
+	var refs []agentcontext.UserReference
+	totalBytes := 0
+	for _, v := range m.UserReferences {
 		v.Kind = strings.TrimSpace(v.Kind)
-		v.ID = truncateUTF8ByBytes(strings.TrimSpace(v.ID), maxUserReferenceLabelBytes)
-		v.Label = truncateUTF8ByBytes(strings.TrimSpace(v.Label), maxUserReferenceLabelBytes)
-		v.Detail = truncateUTF8ByBytes(strings.TrimSpace(v.Detail), maxUserReferenceDetailBytes)
-		if v.Kind == "" || v.Label == "" {
+		v.ID, _ = agentcontext.TrimUTF8Bytes(v.ID, maxUserReferenceLabelBytes)
+		v.Label, _ = agentcontext.TrimUTF8Bytes(v.Label, maxUserReferenceLabelBytes)
+		v.Detail, _ = agentcontext.TrimUTF8Bytes(v.Detail, maxUserReferenceDetailBytes)
+		if len(refs) >= maxUserMessageReferences || v.Kind == "" || v.Label == "" {
 			continue
 		}
-		v.StartLine = max(0, v.StartLine)
-		v.EndLine = max(v.StartLine, v.EndLine)
-		size := len(v.Kind) + len(v.ID) + len(v.Label) + len(v.Detail) + 32
-		if totalBytes+size > maxUserReferenceMetadataBytes {
+		v.StartLine, v.EndLine = max(0, v.StartLine), max(max(0, v.StartLine), v.EndLine)
+		if size := len(v.Kind) + len(v.ID) + len(v.Label) + len(v.Detail) + 32; totalBytes+size > maxUserReferenceMetadataBytes {
 			break
-		}
-		totalBytes += size
-		result = append(result, v)
-	}
-	return result
-}
-
-func clonePtrVal[T any](p *T) *T {
-	if p == nil {
-		return nil
-	}
-	v := *p
-	return &v
-}
-
-func cloneAskInteraction(in *AskInteraction) *AskInteraction {
-	if in == nil {
-		return nil
-	}
-	out := *in
-	out.Questions = append([]AskQuestion(nil), in.Questions...)
-	for i := range out.Questions {
-		out.Questions[i].Options = append([]AskOption(nil), in.Questions[i].Options...)
-	}
-	out.Approval = clonePtrVal(in.Approval)
-	out.Answers = append([]AskAnswerResult(nil), in.Answers...)
-	for i := range out.Answers {
-		out.Answers[i].SelectedOptions = append([]AskSelectedOption(nil), in.Answers[i].SelectedOptions...)
-	}
-	out.ResolvedAt = clonePtrVal(in.ResolvedAt)
-	return &out
-}
-
-func cloneTokenUsageCalls(calls []TokenUsageCall) []TokenUsageCall {
-	if len(calls) == 0 {
-		return nil
-	}
-	out := append([]TokenUsageCall(nil), calls...)
-	for i := range out {
-		out[i].RequestedTools = append([]string(nil), out[i].RequestedTools...)
-		out[i].AfterTools = append([]string(nil), out[i].AfterTools...)
-	}
-	return out
-}
-
-func normalizeCompletedToolDisplayEntries(entries []HistoryEntry) []HistoryEntry {
-	pendingByRun := make(map[string][]int)
-	for i, e := range entries {
-		if strings.TrimSpace(e.RunID) == "" {
-			continue
-		}
-		if e.Role == "tool_call" && e.Status == "running" {
-			pendingByRun[e.RunID] = append(pendingByRun[e.RunID], i)
-		} else if e.Role == "token_usage" {
-			for _, idx := range pendingByRun[e.RunID] {
-				if entries[idx].Status == "running" {
-					entries[idx].Status = "success"
-				}
-			}
-			delete(pendingByRun, e.RunID)
+		} else {
+			totalBytes, refs = totalBytes+size, append(refs, v)
 		}
 	}
-	return entries
-}
-
-func deriveTitle(content string) string {
-	title := strings.TrimSpace(content)
-	if runes := []rune(title); len(runes) > 60 {
-		title = string(runes[:60]) + "..."
-	}
-	if title == "" {
-		return defaultSessionTitle
-	}
-	return title
+	m.UserReferences = refs
+	return m
 }

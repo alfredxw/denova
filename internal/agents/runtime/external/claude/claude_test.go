@@ -11,7 +11,6 @@ import (
 	"testing"
 
 	"denova/config"
-	agentchat "denova/internal/agents/chat"
 	"denova/internal/agents/runtime/external"
 	"denova/internal/agents/runtime/external/externaltest"
 	"denova/internal/hostruntime"
@@ -25,8 +24,7 @@ func TestClaudeFakeCLI(t *testing.T) {
 	if os.Getenv("DENOVA_FAKE_CLAUDE") != "1" {
 		return
 	}
-	args := externaltest.SubprocessArgs()
-	mode := os.Getenv("DENOVA_FAKE_CLAUDE_MODE")
+	args, mode := externaltest.SubprocessArgs(), os.Getenv("DENOVA_FAKE_CLAUDE_MODE")
 	if len(args) > 0 && args[0] == "--version" {
 		fmt.Println("2.1.320 (Claude Code)")
 		os.Exit(0)
@@ -42,7 +40,6 @@ func TestClaudeFakeCLI(t *testing.T) {
 	}
 	scanner := bufio.NewScanner(os.Stdin)
 	scanner.Buffer(make([]byte, 64<<10), 4<<20)
-	// Handle initialize control_request first (used by Models and OperationTurn).
 	var first map[string]any
 	if !scanner.Scan() || json.Unmarshal(scanner.Bytes(), &first) != nil {
 		os.Exit(1)
@@ -61,16 +58,14 @@ func TestClaudeFakeCLI(t *testing.T) {
 	var mcpURL, mcpToken string
 	if mcpPath != "" && !strings.HasPrefix(mcpPath, "{") {
 		if raw, err := os.ReadFile(mcpPath); err == nil {
-			var cfg struct {
+			cfg, _ := external.DecodeJSON[struct {
 				Servers map[string]struct {
-					URL     string            `json:"url"`
-					Headers map[string]string `json:"headers"`
+					URL     string
+					Headers map[string]string
 				} `json:"mcpServers"`
-			}
-			_ = json.Unmarshal(raw, &cfg)
+			}](raw)
 			if srv, ok := cfg.Servers["denova"]; ok {
-				mcpURL = srv.URL
-				mcpToken = strings.TrimPrefix(srv.Headers["Authorization"], "Bearer ")
+				mcpURL, mcpToken = srv.URL, strings.TrimPrefix(srv.Headers["Authorization"], "Bearer ")
 			}
 		}
 	}
@@ -88,16 +83,12 @@ func TestClaudeFakeCLI(t *testing.T) {
 	initJSON, _ := json.Marshal(map[string]any{"type": "system", "subtype": "init", "session_id": sid, "tools": exposed})
 	fmt.Println(string(initJSON))
 
-	if mode == "steer" {
+	switch mode {
+	case "steer":
 		fmt.Println(`{"type":"stream_event","session_id":"claude-sess-1","event":{"type":"message_start","message":{"id":"m1"}}}`)
 		fmt.Println(`{"type":"stream_event","session_id":"claude-sess-1","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"first "}}}`)
-		// Wait for steered user frame: turn 1 result closes turn 1 while pending steer is queued, then replay starts turn 2.
 		if scanner.Scan() {
-			var steered struct {
-				UUID     string `json:"uuid"`
-				Priority string `json:"priority"`
-			}
-			_ = json.Unmarshal(scanner.Bytes(), &steered)
+			steered, _ := external.DecodeJSON[struct{ UUID string }](scanner.Bytes())
 			fmt.Println(`{"type":"result","subtype":"success","session_id":"claude-sess-1","result":"first ","usage":{"input_tokens":10,"output_tokens":5}}`)
 			fmt.Printf(`{"type":"user","session_id":"claude-sess-1","uuid":%q,"isReplay":true,"message":{"content":"steered"}}`+"\n", steered.UUID)
 			fmt.Println(`{"type":"stream_event","session_id":"claude-sess-1","event":{"type":"message_start","message":{"id":"m2"}}}`)
@@ -105,28 +96,20 @@ func TestClaudeFakeCLI(t *testing.T) {
 			fmt.Println(`{"type":"result","subtype":"success","session_id":"claude-sess-1","result":"redirected","usage":{"input_tokens":12,"output_tokens":6}}`)
 		}
 		os.Exit(0)
-	}
-	if mode == "compact" {
+	case "compact":
 		fmt.Printf(`{"type":"system","subtype":"compact_boundary","session_id":%q,"uuid":"cb-1"}`+"\n", sid)
 		fmt.Printf(`{"type":"result","subtype":"success","session_id":%q,"result":"compacted","usage":{"input_tokens":5,"output_tokens":2}}`+"\n", sid)
 		os.Exit(0)
-	}
-	if mode == "native_control" {
+	case "native_control":
 		fmt.Println(`{"type":"control_request","request_id":"req-elicit","request":{"subtype":"elicitation","mode":"form","message":"Provide tag","requested_schema":{"type":"object","properties":{"tag":{"type":"string"}},"required":["tag"]}}}`)
 		if scanner.Scan() {
-			var cr struct {
-				Response struct {
-					Response struct {
-						Action string `json:"action"`
-					} `json:"response"`
-				} `json:"response"`
-			}
-			_ = json.Unmarshal(scanner.Bytes(), &cr)
+			cr, _ := external.DecodeJSON[struct {
+				Response struct{ Response struct{ Action string } }
+			}](scanner.Bytes())
 			fmt.Printf(`{"type":"result","subtype":"success","session_id":%q,"result":"elicit:%s","usage":{"input_tokens":5,"output_tokens":2}}`+"\n", sid, cr.Response.Response.Action)
 		}
 		os.Exit(0)
 	}
-
 	reply := "claude-resumed"
 	if mcpURL != "" && resumeID == "" {
 		res, err := externaltest.CallMCPTool(context.Background(), mcpURL, mcpToken, "write_note", map[string]any{"text": "hi"}, mcp.Meta{"claudecode/toolUseId": "tu-1"})
@@ -147,69 +130,35 @@ func newFakeClient(t *testing.T, mode string) *Client {
 	t.Helper()
 	t.Setenv("DENOVA_FAKE_CLAUDE", "1")
 	t.Setenv("DENOVA_FAKE_CLAUDE_MODE", mode)
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	c, err := Connect(t.Context(), ProcessOptions{Launch: hostruntime.ClaudeLaunch{Executable: exe, Args: []string{"-test.run=^TestClaudeFakeCLI$", "--"}}})
-	if err != nil {
-		t.Fatalf("Connect() = %v", err)
-	}
-	return c
+	return externaltest.MustV(Connect(t.Context(), ProcessOptions{Launch: hostruntime.ClaudeLaunch{Executable: externaltest.MustV(os.Executable())(t), Args: []string{"-test.run=^TestClaudeFakeCLI$", "--"}}}))(t)
 }
 
 func TestClaudeContract(t *testing.T) {
-	sel := config.RuntimeSelection{Kind: config.RuntimeClaude, Claude: &config.ClaudeRuntimeSettings{Model: "claude-sonnet-4-6", Effort: "medium"}}
 	externaltest.RunAdapterContract(t, externaltest.Contract{
-		NewClient:    func(t *testing.T) external.Connection { return newFakeClient(t, "") },
-		Selection:    sel,
-		ExpectChunk:  "claude-tool-ok",
-		ResumeExpect: "claude-resumed",
+		NewClient:   func(t *testing.T) external.Connection { return newFakeClient(t, "") },
+		Selection:   config.RuntimeSelection{Kind: config.RuntimeClaude, Claude: &config.ClaudeRuntimeSettings{Model: "claude-sonnet-4-6", Effort: "medium"}},
+		ExpectChunk: "claude-tool-ok", ResumeExpect: "claude-resumed",
 	})
 }
 
 func TestClaudeProtocolQuirks(t *testing.T) {
-	sel := config.RuntimeSelection{Kind: config.RuntimeClaude, Claude: &config.ClaudeRuntimeSettings{Model: "claude-sonnet-4-6"}}
-	tools := []external.Tool{
-		{Name: "ask", Description: "Ask", Schema: json.RawMessage(`{"type":"object"}`)},
-		{Name: "write_note", Description: "Write", Schema: json.RawMessage(`{"type":"object"}`)},
-	}
-
+	sel, tools := config.RuntimeSelection{Kind: config.RuntimeClaude, Claude: &config.ClaudeRuntimeSettings{Model: "claude-sonnet-4-6"}}, externaltest.StdTools()
 	t.Run("LiveSteeringCommitsBeforeNewReply", func(t *testing.T) {
 		c := newFakeClient(t, "steer")
 		defer c.Close()
-		changed := make(chan struct{}, 1)
-		changed <- struct{}{}
-		sent, committed, delivered := false, false, false
-		ctx := external.WithSteering(t.Context(), &external.Steering{
-			Changed: changed,
-			Next: func(context.Context) (external.Guidance, bool, error) {
-				if sent {
-					return external.Guidance{}, false, nil
-				}
-				sent = true
-				return external.Guidance{Request: agentchat.ChatRequest{CommandID: "g1", Message: "redirect"}, Count: 1}, true, nil
-			},
-			Delivered: func(external.Guidance) { delivered = true },
-			Interrupt: func() { t.Error("unexpected interrupt during live steer") },
-		})
+		committed := false
+		ctx, delivered := externaltest.OneShotSteer(t.Context(), "redirect", func() { t.Error("unexpected interrupt during live steer") })
 		host := &externaltest.RecordingHost{
 			OnSteer: func(_ context.Context, g external.Guidance) (external.PreparedSteer, error) {
 				if !g.StartsNewReply {
 					t.Error("Claude steering should start a new reply")
 				}
-				return external.PreparedSteer{
-					Input:  external.Input{Text: g.Request.Message},
-					Commit: func(context.Context) error { committed = true; return nil },
-				}, nil
+				return external.PreparedSteer{Input: external.Input{Text: g.Request.Message}, Commit: func(context.Context) error { committed = true; return nil }}, nil
 			},
 		}
-		res, err := c.Run(ctx, external.Input{Selection: sel, Directory: t.TempDir(), Tools: tools, Text: "go"}, host)
-		if err != nil || !res.Settled || !committed || !delivered || !strings.Contains(res.Text, "redirected") {
-			t.Fatalf("steer Run = %+v, err=%v committed=%v delivered=%v", res, err, committed, delivered)
-		}
-		if res.Usage == nil || res.Usage.TotalTokens != 33 {
-			t.Fatalf("usage should aggregate both steered turns: %+v", res.Usage)
+		res := externaltest.MustV(c.Run(ctx, external.Input{Selection: sel, Directory: t.TempDir(), Tools: tools, Text: "go"}, host))(t)
+		if !res.Settled || !committed || !*delivered || !strings.Contains(res.Text, "redirected") || res.Usage == nil || res.Usage.TotalTokens != 33 {
+			t.Fatalf("steer Run = %+v committed=%v delivered=%v", res, committed, *delivered)
 		}
 	})
 
@@ -217,30 +166,26 @@ func TestClaudeProtocolQuirks(t *testing.T) {
 		c := newFakeClient(t, "compact")
 		defer c.Close()
 		host := &externaltest.RecordingHost{}
-		res, err := c.Run(t.Context(), external.Input{Selection: sel, Mode: external.OperationCompact, SessionID: "s1", Directory: t.TempDir()}, host)
-		if err != nil || !res.Settled {
-			t.Fatalf("compact Run = %+v, %v", res, err)
+		if res := externaltest.MustV(c.Run(t.Context(), external.Input{Selection: sel, Mode: external.OperationCompact, SessionID: "s1", Directory: t.TempDir()}, host))(t); !res.Settled {
+			t.Fatalf("compact Run = %+v", res)
 		}
-		foundCompact := false
-		for _, e := range host.Events {
-			if e.Type == "context_compaction" && e.DataString("status") == "completed" {
-				foundCompact = true
+		if !func() bool {
+			for _, e := range host.Events {
+				if e.Type == "context_compaction" && e.DataString("status") == "completed" {
+					return true
+				}
 			}
-		}
-		if !foundCompact {
+			return false
+		}() {
 			t.Fatalf("expected context_compaction event, got %+v", host.Events)
 		}
-
 		cElicit := newFakeClient(t, "native_control")
 		defer cElicit.Close()
-		askHost := &externaltest.RecordingHost{
-			OnCall: func(_ context.Context, call external.ToolCall) (external.ToolResult, error) {
-				return external.ToolResult{Success: true, Text: `{"schema":"ask.result.v1","id":"ask-1","status":"answered","answers":[{"question_id":"question_0","custom_input":"v1"}]}`}, nil
-			},
-		}
-		res2, err := cElicit.Run(t.Context(), external.Input{Selection: sel, Directory: t.TempDir(), Tools: tools, Text: "go"}, askHost)
-		if err != nil || res2.Text != "elicit:accept" {
-			t.Fatalf("elicitation Run = %+v, %v; want elicit:accept", res2, err)
+		askHost := &externaltest.RecordingHost{OnCall: func(context.Context, external.ToolCall) (external.ToolResult, error) {
+			return external.ToolResult{Success: true, Text: externaltest.AskAnswerJSON("v1")}, nil
+		}}
+		if res := externaltest.MustV(cElicit.Run(t.Context(), external.Input{Selection: sel, Directory: t.TempDir(), Tools: tools, Text: "go"}, askHost))(t); res.Text != "elicit:accept" {
+			t.Fatalf("elicitation Run = %+v", res)
 		}
 	})
 
@@ -254,40 +199,29 @@ func TestClaudeProtocolQuirks(t *testing.T) {
 			`{"type":"assistant","uuid":"u2","message":{"id":"m2","content":[{"type":"tool_use","id":"c2","name":"TaskUpdate","input":{"taskId":"1","status":"completed"}}]}}`,
 			`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"c2","content":"ok"}]},"tool_use_result":{"success":true,"updatedFields":["status"]}}`,
 		} {
-			if err := out.feed([]byte(line), host); err != nil {
-				t.Fatalf("feed(%s) = %v", line, err)
-			}
+			externaltest.Must(t, out.feed([]byte(line), host))
 		}
-		res := out.result()
-		if res.Plan == nil || len(res.Plan.Items) != 1 || res.Plan.Items[0].Status != agentevent.TodoCompleted {
-			t.Fatalf("plan = %+v; want 1 completed item", res.Plan)
+		if res := out.result(); res.Plan == nil || len(res.Plan.Items) != 1 || res.Plan.Items[0].Status != agentevent.TodoCompleted {
+			t.Fatalf("plan = %+v", res.Plan)
 		}
-
-		// API environment strips ambient ANTHROPIC_* / CLAUDE_CODE_USE_* and injects model overrides.
 		env := apiEnvironment([]string{"PATH=/bin", "ANTHROPIC_API_KEY=old", "CLAUDE_CODE_USE_BEDROCK=1"}, config.ResolvedModelSettings{
 			BaseURL: "https://api.example.com/v1", Model: "custom-model", APIKey: "new-key", Headers: map[string]string{"X-Test": "1"},
 		})
-		if external.EnvValue(env, "ANTHROPIC_BASE_URL") != "https://api.example.com" ||
-			external.EnvValue(env, "ANTHROPIC_API_KEY") != "new-key" ||
-			external.EnvValue(env, "CLAUDE_CODE_USE_BEDROCK") != "" ||
-			external.EnvValue(env, "ANTHROPIC_CUSTOM_HEADERS") != "X-Test: 1" {
+		if external.EnvValue(env, "ANTHROPIC_BASE_URL") != "https://api.example.com" || external.EnvValue(env, "ANTHROPIC_API_KEY") != "new-key" || external.EnvValue(env, "CLAUDE_CODE_USE_BEDROCK") != "" || external.EnvValue(env, "ANTHROPIC_CUSTOM_HEADERS") != "X-Test: 1" {
 			t.Fatalf("unexpected apiEnvironment: %v", env)
 		}
-
-		// Game turns strictly restrict MCP config and omit AskUserQuestion/Bash.
 		gameArgs, gameTools := nativeArguments(external.Input{Mode: external.OperationTurn, AgentKind: config.AgentKindInteractiveStory})
 		if !slices.Contains(gameArgs, "--strict-mcp-config") || slices.Contains(gameTools, "AskUserQuestion") || slices.Contains(gameTools, "Bash") {
 			t.Fatalf("game nativeArguments leaked tools: args=%v tools=%v", gameArgs, gameTools)
 		}
 		img := externaltest.WriteImage(t, t.TempDir(), "e.png", 32, 32)
-		if sz, err := (&Client{apiModel: "claude-sonnet-4-6"}).InputEstimator(external.Input{Selection: sel}).Estimate([]*agentschema.Message{agentschema.UserMessageWithAttachments("hi", []agentschema.Attachment{img})}, nil); err != nil || sz.Tokens <= 0 {
-			t.Fatalf("InputEstimator = %+v, %v", sz, err)
+		if sz := externaltest.MustV((&Client{apiModel: "claude-sonnet-4-6"}).InputEstimator(external.Input{Selection: sel}).Estimate([]*agentschema.Message{agentschema.UserMessageWithAttachments("hi", []agentschema.Attachment{img})}, nil))(t); sz.Tokens <= 0 {
+			t.Fatalf("InputEstimator = %+v", sz)
 		}
-		// Auth required status check.
 		cAuth := newFakeClient(t, "auth_required")
 		defer cAuth.Close()
-		if st, err := cAuth.Check(t.Context()); err != nil || st.Status != "auth_required" {
-			t.Fatalf("Check(auth_required) = %+v, %v", st, err)
+		if st := externaltest.MustV(cAuth.Check(t.Context()))(t); st.Status != "auth_required" {
+			t.Fatalf("Check(auth_required) = %+v", st)
 		}
 	})
 }

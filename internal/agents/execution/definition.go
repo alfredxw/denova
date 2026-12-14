@@ -1,6 +1,7 @@
 package execution
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -34,31 +35,17 @@ import (
 	publictools "github.com/alfredxw/denova/agent/tool/builtin"
 )
 
-type ChildDefinitionRequest struct {
-	Parent   agentsession.Key
-	Child    string
-	HostData *agent.HostData
-}
-
-type ChildDefinition struct {
-	Definition agent.Definition
-	Workspace  string
-}
-
-type ChildDefinitionResolver interface {
-	PrepareChildDefinition(context.Context, ChildDefinitionRequest) (ChildDefinition, error)
-}
-
-type ChildDefinitionResolverFunc func(context.Context, ChildDefinitionRequest) (ChildDefinition, error)
-
-func (resolve ChildDefinitionResolverFunc) PrepareChildDefinition(ctx context.Context, req ChildDefinitionRequest) (ChildDefinition, error) {
-	if resolve == nil || strings.TrimSpace(req.Child) == "" {
-		return ChildDefinition{}, errors.New("delegated Agent Definition resolver is unavailable")
-	}
-	return resolve(ctx, req)
-}
-
 type (
+	ChildDefinitionRequest struct {
+		Parent   agentsession.Key
+		Child    string
+		HostData *agent.HostData
+	}
+	ChildDefinition struct {
+		Definition agent.Definition
+		Workspace  string
+	}
+	ChildDefinitionResolverFunc    func(context.Context, ChildDefinitionRequest) (ChildDefinition, error)
 	inspectionRegContextKey        struct{}
 	structuralDefinitionContextKey struct{}
 	inspectionReg                  struct {
@@ -69,353 +56,295 @@ type (
 		session, commandID string
 		definition         agent.Definition
 	}
+	runTrace struct {
+		mu                              sync.Mutex
+		runID, parentRunID              string
+		ledger                          *agentrun.Ledger
+		rootSpan                        *agentrun.Span
+		observer                        *agentrun.Observer
+		openAttempted, finished, closed bool
+		modelCallCount                  int
+		toolArgsBytes                   map[string]int
+		childRuns                       map[string]string
+	}
 )
 
-func (rt *Runtime) resolveDefinition(ctx context.Context, request agentlifecycle.DefinitionRequest) (agent.Definition, error) {
-	if strings.HasPrefix(request.Agent.Session.Key.Namespace, "task.") {
-		return rt.resolveTaskDefinition(ctx, request.Agent)
+var traceSettledStatus = map[agent.ResultStatus]string{
+	agentschema.ResultCompleted: "success", agentschema.ResultAborted: "aborted", agentschema.ResultBlocked: "blocked",
+}
+
+func (rt *Runtime) resolveDefinition(ctx context.Context, req agentlifecycle.DefinitionRequest) (def agent.Definition, err error) {
+	if strings.HasPrefix(req.Agent.Session.Key.Namespace, "task.") {
+		return rt.resolveTaskDefinition(ctx, req.Agent)
 	}
-	if request.Agent.Reason == agent.TurnReasonStructural {
+	switch req.Agent.Reason {
+	case agent.TurnReasonStructural:
 		prepared, ok := ctx.Value(structuralDefinitionContextKey{}).(structuralDefinition)
 		if !ok {
-			return agent.Definition{}, errors.New("Denova structural command has no prepared Definition")
+			return def, errors.New("Denova structural command has no prepared Definition")
 		}
-		key, err := agentsession.CanonicalKey(request.Agent.Session.Key)
-		if err != nil {
-			return agent.Definition{}, err
-		}
-		if prepared.session != key || prepared.commandID != request.Agent.Run.CommandID {
-			return agent.Definition{}, errors.New("Denova structural command Definition binding changed")
+		if key, err := agentsession.CanonicalKey(req.Agent.Session.Key); err != nil {
+			return def, err
+		} else if prepared.session != key || prepared.commandID != req.Agent.Run.CommandID {
+			return def, errors.New("Denova structural command Definition binding changed")
 		}
 		return prepared.definition, nil
-	}
-	if request.Agent.Reason == agent.TurnReasonGoalMutation {
+	case agent.TurnReasonGoalMutation:
 		return agent.Definition{Goal: agentlifecycle.NewGoalManager()}, nil
 	}
-	data, err := agentlifecycle.DecodeTurnHostDataFromPrepare(request.Agent)
+	data, commandID, inspection, reg, err := rt.prepareTurnContext(ctx, req.Agent, true)
 	if err != nil {
-		return agent.Definition{}, err
-	}
-	commandID, inspection := firstNonEmpty(data.Caller.CommandID, request.Agent.Run.CommandID), agentexecution.IsInspection(ctx)
-	var reg *cycleRegistration
-	if inspection {
-		if reg, err = inspectionRegistrationFromContext(ctx, request.Agent.Session.Key, data); err != nil {
-			return agent.Definition{}, err
-		}
-	} else {
-		reg = rt.registration(request.Agent.Session.Key, commandID)
+		return def, err
 	}
 	cycle, routedOptions, routedEmit := reg.snapshotCycle()
 	if cycle.Conversation == nil {
-		if cycle, err = rt.restoreCycle(ctx, request.Binding, request.Agent, data, commandID, routedOptions, routedEmit); err != nil {
-			return agent.Definition{}, err
+		if cycle, err = rt.restoreCycle(ctx, req.Binding, req.Agent, data, commandID, routedOptions, routedEmit); err != nil {
+			return def, err
 		}
 		if reg == nil {
 			reg = &cycleRegistration{request: data.ChatRequest(), options: cycle.Options, commandKind: turnToCommand[data.Kind]}
 			if !inspection {
-				rt.rememberRegistration(request.Agent.Session.Key, commandID, reg)
+				rt.putRegistration(req.Agent.Session.Key, commandID, reg, true)
 			}
 		}
-		reg.mu.Lock()
-		reg.cycle = &cycle
-		if reg.commandKind == "" {
-			reg.commandKind = turnToCommand[data.Kind]
-		}
-		reg.mu.Unlock()
 	}
 	if cycle.Definition.Model == nil {
-		return agent.Definition{}, errors.New("Denova public Agent cycle has no Definition")
+		return def, errors.New("Denova public Agent cycle has no Definition")
 	}
+	var trace *runTrace
 	if !inspection {
-		rt.bindSharedRunTrace(request.Agent.Run.ID, reg)
+		if h := rt.runHandle(req.Agent.Run.ID); h != nil {
+			trace = h.trace
+		}
 	}
-	definition, err := rt.bindDefinition(ctx, request.Agent, cycle, reg)
-	if err != nil {
-		return agent.Definition{}, err
+	if def, err = rt.bindDefinition(ctx, req.Agent, cycle, reg, turnToCommand[data.Kind], trace); err == nil && !inspection {
+		rt.setCycleRegistration(req.Agent.Run.ID, req.Agent.Run.Cycle, reg)
 	}
-	if !inspection {
-		rt.setCycleRegistration(request.Agent.Run.ID, request.Agent.Run.Cycle, reg)
-	}
-	return definition, nil
+	return def, err
 }
-
-func inspectionRegistrationFromContext(ctx context.Context, key agentsession.Key, data agentlifecycle.TurnHostData) (*cycleRegistration, error) {
+func (rt *Runtime) prepareTurnContext(ctx context.Context, req agent.PrepareRequest, allowInspect bool) (data agentlifecycle.TurnHostData, commandID string, inspection bool, reg *cycleRegistration, err error) {
+	if data, err = agentlifecycle.DecodeTurnHostDataFromPrepare(req); err != nil {
+		return
+	}
+	commandID = firstNonEmpty(data.Caller.CommandID, req.Run.CommandID)
+	if !allowInspect || !agentexecution.IsInspection(ctx) {
+		return data, commandID, false, rt.registration(req.Session.Key, commandID), nil
+	}
 	v, ok := ctx.Value(inspectionRegContextKey{}).(inspectionReg)
 	if !ok || v.registration == nil || v.registration.cycle == nil {
-		return nil, errors.New("Denova public Agent inspection has no ephemeral cycle registration")
+		return data, commandID, true, nil, errors.New("Denova public Agent inspection has no ephemeral cycle registration")
 	}
-	canonical, err := agentsession.CanonicalKey(key)
-	if err != nil {
-		return nil, err
-	}
-	if canonical != v.session {
-		return nil, errors.New("Denova public Agent inspection Session changed during preparation")
+	if canonical, err := agentsession.CanonicalKey(req.Session.Key); err != nil || canonical != v.session {
+		return data, commandID, true, nil, cmp.Or(err, errors.New("Denova public Agent inspection Session changed during preparation"))
 	}
 	cycle := *v.registration.cycle
 	if strings.TrimSpace(agentchat.CallerView(cycle.Request).CommandID) != strings.TrimSpace(data.Caller.CommandID) ||
 		RequestSemanticFingerprint(cycle.Request) != RequestSemanticFingerprint(data.ChatRequest()) ||
 		cycle.Request.InputVisibility != data.InputVisibility {
-		return nil, errors.New("Denova public Agent inspection input does not match its ephemeral cycle")
+		return data, commandID, true, nil, errors.New("Denova public Agent inspection input does not match its ephemeral cycle")
 	}
-	return v.registration, nil
+	return data, commandID, true, v.registration, nil
 }
-
-func (rt *Runtime) resolveCanonicalInput(ctx context.Context, request agentlifecycle.DefinitionRequest) (agentcanonical.CanonicalAdapter, error) {
-	if strings.HasPrefix(request.Agent.Session.Key.Namespace, "task.") {
+func (rt *Runtime) resolveCanonicalInput(ctx context.Context, req agentlifecycle.DefinitionRequest) (agentcanonical.CanonicalAdapter, error) {
+	if strings.HasPrefix(req.Agent.Session.Key.Namespace, "task.") {
 		return nil, nil
 	}
-	data, err := agentlifecycle.DecodeTurnHostDataFromPrepare(request.Agent)
+	data, commandID, _, reg, err := rt.prepareTurnContext(ctx, req.Agent, false)
 	if err != nil {
 		return nil, err
 	}
-	commandID := firstNonEmpty(data.Caller.CommandID, request.Agent.Run.CommandID)
-	reg := rt.registration(request.Agent.Session.Key, commandID)
 	cycle, routedOptions, _ := reg.snapshotCycle()
 	if cycle.Conversation != nil {
-		if caller := agentchat.CallerView(cycle.Request); caller.CommandID != commandID || caller.Message != request.Agent.Input.Text {
+		if caller := agentchat.CallerView(cycle.Request); caller.CommandID != commandID || caller.Message != req.Agent.Input.Text {
 			return nil, errors.New("registered canonical input changed after acceptance")
 		}
-		options := cycle.Options.Normalize(cycle.Options.Workspace)
-		committer, err := newConversationCommitter(cycle.Conversation, options, cycle.Request, projectorForRegistration(reg), false)
-		if err != nil {
-			return nil, err
-		}
-		boundary, err := agentlifecycle.NewConversationBoundary(agentlifecycle.ConversationBoundaryConfig{
-			Conversation: cycle.Conversation, BookService: cycle.BookService, Request: cycle.Request, Options: options, Committer: committer,
-			ContextIdentity:   capabilityIdentity("denova.admission_context", request.Agent.Session.Key),
-			CanonicalIdentity: capabilityIdentity("denova.canonical", request.Agent.Session.Key),
-		})
+		boundary, err := rt.newConversationBoundary(cycle, cycle.Options.Normalize(cycle.Options.Workspace), reg.getProjector(), false, capabilityIdentity("denova.admission_context", req.Agent.Session.Key), req.Agent.Session.Key, "", nil)
 		if err != nil {
 			return nil, err
 		}
 		return boundary.CanonicalAdapter(), nil
 	}
-	profile, err := rt.resolveProfile(request.Binding)
+	profile, chatReq, kind, opts, err := rt.decodeRestoreInputs(req.Binding, data, commandID, routedOptions)
 	if err != nil {
 		return nil, err
 	}
-	inputProfile, ok := profile.(CanonicalInputProfile)
-	if !ok {
-		return nil, fmt.Errorf("%w: profile %q has no provider-free canonical input boundary", ErrProfileInvalid, profile.ID())
-	}
-	chatRequest, kind := data.ChatRequest(), turnToCommand[data.Kind]
-	chatRequest.CommandID = commandID
-	if kind == "" {
-		return nil, fmt.Errorf("resolve Denova Agent canonical input: invalid turn kind %q", data.Kind)
-	}
-	if request.Agent.Input.Text != agentchat.CallerView(chatRequest).Message {
+	if req.Agent.Input.Text != agentchat.CallerView(chatReq).Message {
 		return nil, errors.New("Denova Agent canonical input does not match its durable caller payload")
 	}
-	adapter, err := inputProfile.CanonicalInput(ctx, CanonicalInputRequest{
-		Session: request.Agent.Session.Key, Identity: capabilityIdentity("denova.canonical", request.Agent.Session.Key),
-		Binding: request.Binding, Kind: kind, CommandID: agentrun.CommandID(commandID),
-		RunID: agentrun.OperationID(request.Agent.Run.ID), Cycle: request.Agent.Run.Cycle,
-		Request: chatRequest, Options: mergeCycleRoute(optionsForBinding(request.Binding, data), routedOptions), Input: request.Agent.Input,
+	adapter, err := profile.(canonicalInputProfile).CanonicalInput(ctx, CanonicalInputRequest{
+		Session: req.Agent.Session.Key, Identity: capabilityIdentity("denova.canonical", req.Agent.Session.Key), Binding: req.Binding,
+		Kind: kind, CommandID: agentrun.CommandID(commandID), RunID: agentrun.OperationID(req.Agent.Run.ID), Cycle: req.Agent.Run.Cycle,
+		Request: chatReq, Options: opts, Input: req.Agent.Input,
 	})
 	if err == nil && adapter == nil {
 		err = fmt.Errorf("%w: profile %q returned no canonical input adapter", ErrProfileInvalid, profile.ID())
 	}
 	return adapter, err
 }
-
-func newConversationCommitter(conv agentchat.Conversation, options agentrun.Options, request agentchat.ChatRequest, projector *agentchat.PublicEventProjector, emitOutputCommitted bool) (agentlifecycle.ConversationCommitter, error) {
-	switch c := conv.(type) {
+func (rt *Runtime) decodeRestoreInputs(binding agentrun.RuntimeBinding, data agentlifecycle.TurnHostData, commandID string, routed agentrun.Options) (profile Profile, chatReq agentchat.ChatRequest, kind CommandKind, opts agentrun.Options, err error) {
+	id, err := binding.ProfileID()
+	if err != nil {
+		return
+	}
+	if profile = rt.profiles[ProfileID(strings.TrimSpace(id))]; profile == nil {
+		return nil, chatReq, "", opts, fmt.Errorf("%w: %q", ErrProfileNotFound, strings.TrimSpace(id))
+	}
+	if chatReq, kind = data.ChatRequest(), turnToCommand[data.Kind]; kind == "" {
+		return nil, chatReq, "", opts, fmt.Errorf("invalid turn kind %q", data.Kind)
+	}
+	chatReq.CommandID = commandID
+	return profile, chatReq, kind, mergeCycleRoute(optionsForBinding(binding, data), routed), nil
+}
+func hostMiddleware(req agentchat.ChatRequest, opts agentrun.Options, trace agentchat.PublicRunTraceBinder, kind string, idVal any) agentmiddleware.Middleware {
+	return agentmiddleware.IdentifyMiddleware(agentchat.NewPublicHostMiddleware(req, opts, trace), capabilityIdentity(kind, idVal))
+}
+func (rt *Runtime) newConversationBoundary(cycle Cycle, options agentrun.Options, projector *agentchat.PublicEventProjector, forRun bool, ctxID agentschema.CapabilityIdentity, sessionKey agentsession.Key, runID string, onPrepared func(agentchat.AgentContextPreparation)) (*agentlifecycle.ConversationBoundary, error) {
+	var committer agentlifecycle.ConversationCommitter
+	var err error
+	switch c := cycle.Conversation.(type) {
 	case *agentconversation.SessionConversation:
-		cfg := agentlifecycle.SessionCommitterConfig{Conversation: c, Session: c.CanonicalSession(), Options: options, Request: request}
+		cfg := agentlifecycle.SessionCommitterConfig{Conversation: c, Session: c.CanonicalSession(), Options: options, Request: cycle.Request}
 		if effect := options.InputCommitEffect; effect != nil {
 			cfg.InputEffect = agentrun.InputCommitEffectFuncs{ApplyFunc: func(ctx context.Context, req agentrun.InputCommitEffectRequest) error {
 				if err := effect.Apply(ctx, req); err != nil {
 					return err
 				}
 				if projector != nil {
-					projector.EmitProduct(agentrun.Event{Type: "workspace_change", Data: map[string]any{
-						"project_id": options.ProjectID, "review_thread_id": options.ReviewThreadID, "action": "review_feedback_consumed",
-					}})
+					projector.EmitProduct(agentrun.Event{Type: "workspace_change", Data: map[string]any{"project_id": options.ProjectID, "review_thread_id": options.ReviewThreadID, "action": "review_feedback_consumed"}})
 				}
 				return nil
 			}}
 		}
-		if emitOutputCommitted {
-			cfg.OnOutputCommitted = func(messageID, runID string, cycleNumber int) {
-				projector.EmitProduct(agentrun.Event{
-					Type: "agent_output_committed",
-					Data: map[string]any{"message_id": messageID, "run_id": runID, "agent_cycle": cycleNumber},
-				})
+		if forRun {
+			cfg.OnOutputCommitted = func(messageID, rID string, cycleNum int) {
+				projector.EmitProduct(agentrun.Event{Type: "agent_output_committed", Data: map[string]any{"message_id": messageID, "run_id": rID, "agent_cycle": cycleNum}})
 			}
 		}
-		return agentlifecycle.NewSessionConversationCommitter(cfg)
+		committer, err = agentlifecycle.NewSessionConversationCommitter(cfg)
 	case agentlifecycle.ConversationCommitterProvider:
-		return c.NewAgentConversationCommitter(options)
+		committer, err = c.NewAgentConversationCommitter(options)
 	default:
-		return nil, fmt.Errorf("Denova conversation %T has no public canonical committer", conv)
+		return nil, fmt.Errorf("Denova conversation %T has no public canonical committer", cycle.Conversation)
 	}
+	if err != nil {
+		return nil, err
+	}
+	cfg := agentlifecycle.ConversationBoundaryConfig{
+		Conversation: cycle.Conversation, BookService: cycle.BookService, Request: cycle.Request, Options: options, Committer: committer,
+		ContextIdentity: ctxID, CanonicalIdentity: capabilityIdentity("denova.canonical", sessionKey), OnPrepared: onPrepared,
+	}
+	if forRun {
+		cfg.BeforeCommitOutput = func(commitCtx context.Context) error { return rt.waitRunProjection(commitCtx, runID) }
+		cfg.ProjectOutput = func(output agentcanonical.OutputCommitRequest) (*agentschema.Message, *agentcanonical.OutputProjection) {
+			return agentchat.ProjectCanonicalOutput(cycle.Request, options, output)
+		}
+	}
+	return agentlifecycle.NewConversationBoundary(cfg)
 }
-
-func (rt *Runtime) bindDefinition(ctx context.Context, request agent.PrepareRequest, cycle Cycle, reg *cycleRegistration) (agent.Definition, error) {
+func (rt *Runtime) bindDefinition(ctx context.Context, req agent.PrepareRequest, cycle Cycle, reg *cycleRegistration, fallbackKind CommandKind, runTr *runTrace) (agent.Definition, error) {
 	options := cycle.Options.Normalize(cycle.Options.Workspace)
 	reg.mu.Lock()
-	if reg.projector == nil || !reg.projectorBound {
-		reg.projector, reg.projectorBound = agentchat.NewPublicEventProjector(cycle.Conversation, cycle.Request, options, reg.emit), true
+	if reg.projector == nil {
+		reg.projector = agentchat.NewPublicEventProjector(cycle.Conversation, cycle.Request, options, reg.emit)
 	}
-	projector, pendingStart, commandKind := reg.projector, reg.pendingRunStart, reg.commandKind
-	reg.pendingRunStart, reg.request, reg.options = nil, cycle.Request, options
+	reg.cycle, reg.commandKind, reg.trace = cmp.Or(reg.cycle, &cycle), cmp.Or(reg.commandKind, fallbackKind), cmp.Or(reg.trace, runTr)
+	projector, pendingRunID, pendingStart, commandKind := reg.projector, reg.pendingRunID, reg.pendingStart, reg.commandKind
+	reg.pendingRunID, reg.pendingStart, reg.request, reg.options = "", nil, cycle.Request, options
 	reg.mu.Unlock()
 	if pendingStart != nil {
-		projector.ProjectRunStarted(pendingStart.runID, pendingStart.started.Cycle,
-			firstNonEmpty(pendingStart.started.CommandID, cycle.Request.CommandID),
-			firstNonEmpty(pendingStart.started.Delivery, string(commandKind)), pendingStart.started.StartedAt)
-	}
-	effectApplier, err := agentlifecycle.NewToolEffectApplier(rt.effects, options, reg.recordMutation)
-	if err != nil {
-		return agent.Definition{}, err
-	}
-	committer, err := newConversationCommitter(cycle.Conversation, options, cycle.Request, projector, true)
-	if err != nil {
-		return agent.Definition{}, err
+		emitRunStarted(projector, pendingRunID, *pendingStart, cycle.Request.CommandID, commandKind)
 	}
 	idCfg := struct {
 		Definition string
 		Binding    agentsession.Key
-	}{cycle.Definition.Key, request.Session.Key}
-	boundary, err := agentlifecycle.NewConversationBoundary(agentlifecycle.ConversationBoundaryConfig{
-		Conversation: cycle.Conversation, BookService: cycle.BookService, Request: cycle.Request, Options: options, Committer: committer,
-		ContextIdentity:   capabilityIdentity("denova.context", idCfg),
-		CanonicalIdentity: capabilityIdentity("denova.canonical", request.Session.Key),
-		OnPrepared: func(prepared agentchat.AgentContextPreparation) {
-			projector.ProjectPreparedContext(request.Run, prepared)
-		},
-		BeforeCommitOutput: func(commitCtx context.Context) error { return rt.waitRunProjection(commitCtx, request.Run.ID) },
-		ProjectOutput: func(output agentcanonical.OutputCommitRequest) (*agentschema.Message, *agentcanonical.OutputProjection) {
-			return agentchat.ProjectCanonicalOutput(cycle.Request, options, output)
-		},
-	})
+	}{cycle.Definition.Key, req.Session.Key}
+	boundary, err := rt.newConversationBoundary(cycle, options, projector, true, capabilityIdentity("denova.context", idCfg), req.Session.Key, req.Run.ID,
+		func(prepared agentchat.AgentContextPreparation) { projector.ProjectPreparedContext(req.Run, prepared) })
 	if err != nil {
 		return agent.Definition{}, err
 	}
 	def := cycle.Definition
-	def.Effects, def.AttachmentRoot, def.Execution.IdleTimeout = effectApplier, options.StateRoot, options.IdleTimeout
-	if taskCatalog, ok := agentdelegation.AsCatalog(def.Tools); ok {
-		if def.Tools, err = rt.bindDelegatedTools(ctx, request, def.Name, taskCatalog); err != nil {
-			return agent.Definition{}, err
-		}
-	}
+	def.AttachmentRoot, def.Execution.IdleTimeout = options.StateRoot, options.IdleTimeout
+	var artifactStore sdktool.ToolArtifactBackend
 	if provider, ok := cycle.Conversation.(agentchat.ToolArtifactStoreProvider); ok {
-		if store := provider.ToolArtifactStore(); store != nil {
-			if def.Artifacts, err = sdktool.IdentifyToolArtifactStorage(store, capabilityIdentity("denova.tool_artifacts", idCfg)); err != nil {
-				return agent.Definition{}, err
-			}
+		artifactStore = provider.ToolArtifactStore()
+	}
+	if err := rt.bindToolRuntime(&def, options, reg, artifactStore, "denova.tool_artifacts", idCfg); err != nil {
+		return agent.Definition{}, err
+	}
+	if taskCatalog, ok := agentdelegation.AsCatalog(def.Tools); ok {
+		if def.Tools, err = rt.bindDelegatedTools(ctx, req, def.Name, taskCatalog); err != nil {
+			return agent.Definition{}, err
 		}
 	}
 	if def.Context, err = agentcontext.CombineContextSources(def.Context, boundary.ContextSource()); err != nil {
 		return agent.Definition{}, fmt.Errorf("compose project and conversation ContextSources: %w", err)
 	}
 	def.Canonical = boundary.CanonicalAdapter()
-	def.Permission = agentlifecycle.BindPermissionRuleStore(def.Permission, rt.permissionRuleStore.Load, rt.permissionRuleStore.Persist)
 	var trace agentchat.PublicRunTraceBinder = reg
 	if agentexecution.IsInspection(ctx) {
 		trace = nil
 	}
-	def.Middlewares = append(def.Middlewares, agentmiddleware.IdentifyMiddleware(
-		agentchat.NewPublicHostMiddleware(cycle.Request, options, trace),
-		capabilityIdentity("denova.public_host", idCfg),
-	))
+	def.Middlewares = append(def.Middlewares, hostMiddleware(cycle.Request, options, trace, "denova.public_host", idCfg))
 	return def, nil
 }
-
-func (rt *Runtime) bindDelegatedTools(ctx context.Context, request agent.PrepareRequest, agentName string, taskCatalog *agentdelegation.Catalog) (sdktool.Toolset, error) {
-	parentAttrs, err := agentdelegation.ParentAttributes(request.Session.Key)
+func (rt *Runtime) bindToolRuntime(def *agent.Definition, options agentrun.Options, reg *cycleRegistration, artifacts sdktool.ToolArtifactBackend, artifactKind string, idVal any) (err error) {
+	if def.Effects, err = agentlifecycle.NewToolEffectApplier(rt.effects, options, reg.recordMutation); err != nil {
+		return err
+	}
+	def.Permission = agentlifecycle.BindPermissionRuleStore(def.Permission, rt.permissionRuleStore.Load, rt.permissionRuleStore.Persist)
+	if artifacts != nil {
+		def.Artifacts, err = sdktool.IdentifyToolArtifactStorage(artifacts, capabilityIdentity(artifactKind, idVal))
+	}
+	return err
+}
+func (rt *Runtime) bindDelegatedTools(ctx context.Context, req agent.PrepareRequest, agentName string, taskCatalog *agentdelegation.Catalog) (sdktool.Toolset, error) {
+	parentAttrs, err := agentdelegation.ParentAttributes(req.Session.Key)
 	if err != nil {
 		return nil, err
 	}
 	var childHostData *agent.HostData
-	if request.Reason != agent.TurnReasonStructural {
-		if childHostData, err = agentdelegation.BindRun(request.Run, prepareHostData(request)); err != nil {
+	if req.Reason != agent.TurnReasonStructural {
+		if childHostData, err = agentdelegation.BindRun(req.Run, cmp.Or(req.HostData, req.Input.HostData)); err != nil {
 			return nil, err
 		}
 	}
 	children := taskCatalog.Children()
 	candidates := make([]publictools.LocalTaskAgent, len(children))
-	for i, child := range children {
-		candidates[i] = publictools.LocalTaskAgent{
-			Name: child.Name, Description: child.Description, Opener: rt.agent, Identity: child.Identity,
-			Attributes: parentAttrs, LookupAttributes: parentAttrs, HostData: childHostData,
-		}
+	for i, c := range children {
+		candidates[i] = publictools.LocalTaskAgent{Name: c.Name, Description: c.Description, Opener: rt.agent, Identity: c.Identity, Attributes: parentAttrs, LookupAttributes: parentAttrs, HostData: childHostData}
 	}
-	parentSession, err := rt.agent.Session(ctx, request.Session.Key)
+	parentSession, err := rt.agent.Session(ctx, req.Session.Key)
 	if err != nil {
 		return nil, fmt.Errorf("open parent Agent Session for delegated completion delivery: %w", err)
 	}
 	executor, err := publictools.NewLocalTasks(publictools.LocalTaskOptions{
 		Parallelism: taskCatalog.Parallelism(), CompletionParent: parentSession, MaxResultBytes: taskCatalog.MaxResultBytes(),
-		Self: publictools.TaskRef{Agent: agentName, Session: request.Session.Key.ID},
+		Self: publictools.TaskRef{Agent: agentName, Session: req.Session.Key.ID},
 	}, candidates...)
 	if err != nil {
 		return nil, fmt.Errorf("bind delegated Agent executor: %w", err)
 	}
-	if request.Reason != agent.TurnReasonStructural {
+	if req.Reason != agent.TurnReasonStructural {
 		if err = executor.ReconcileTaskCompletions(ctx); err != nil {
 			return nil, fmt.Errorf("reconcile delegated Agent completions: %w", err)
 		}
 	}
-	tools, err := taskCatalog.Bind(executor)
-	if err != nil {
-		return nil, fmt.Errorf("bind delegated Agent Toolset: %w", err)
-	}
-	return tools, nil
+	return taskCatalog.Bind(executor)
 }
-
-func (rt *Runtime) bindSharedRunTrace(runID string, reg *cycleRegistration) {
-	if rt == nil || reg == nil || strings.TrimSpace(runID) == "" {
-		return
-	}
-	rt.mu.RLock()
-	h := rt.runs[runID]
-	rt.mu.RUnlock()
-	if h == nil || h.trace == nil {
-		return
-	}
-	reg.mu.Lock()
-	if reg.trace == nil {
-		reg.trace = h.trace
-	}
-	reg.mu.Unlock()
-}
-
-func (rt *Runtime) restoreCycle(ctx context.Context, binding agentrun.RuntimeBinding, request agent.PrepareRequest, data agentlifecycle.TurnHostData, commandID string, routedOptions agentrun.Options, emit func(agentrun.Event)) (Cycle, error) {
-	profile, err := rt.resolveProfile(binding)
+func (rt *Runtime) restoreCycle(ctx context.Context, binding agentrun.RuntimeBinding, req agent.PrepareRequest, data agentlifecycle.TurnHostData, commandID string, routed agentrun.Options, emit func(agentrun.Event)) (Cycle, error) {
+	profile, chatReq, kind, opts, err := rt.decodeRestoreInputs(binding, data, commandID, routed)
 	if err != nil {
 		return Cycle{}, err
 	}
-	queued, ok := profile.(QueuedCycleProfile)
-	if !ok {
-		return Cycle{}, fmt.Errorf("%w: profile %q cannot restore a public Agent cycle", ErrCyclePreparationUnavailable, profile.ID())
-	}
-	chatRequest, kind := data.ChatRequest(), turnToCommand[data.Kind]
-	chatRequest.CommandID = commandID
-	if kind == "" {
-		return Cycle{}, fmt.Errorf("restore Denova Agent cycle: invalid turn kind %q", data.Kind)
-	}
-	return queued.PrepareCycle(ctx, CycleRestoreRequest{
-		Binding: binding, Kind: kind, CommandID: agentrun.CommandID(commandID),
-		OperationID: agentrun.OperationID(request.Run.ID), Request: chatRequest,
-		Options:  mergeCycleRoute(optionsForBinding(binding, data), routedOptions),
-		Deferred: request.Reason != agent.TurnReasonStart, Emit: emit,
+	return profile.(QueuedCycleProfile).PrepareCycle(ctx, CycleRestoreRequest{
+		Binding: binding, Kind: kind, CommandID: agentrun.CommandID(commandID), OperationID: agentrun.OperationID(req.Run.ID),
+		Request: chatReq, Options: opts, Deferred: req.Reason != agent.TurnReasonStart, Emit: emit,
 	})
 }
-
 func mergeCycleRoute(durable, routed agentrun.Options) agentrun.Options {
-	durable.TaskID = firstNonEmpty(routed.TaskID, durable.TaskID)
-	durable.RootAgentName = firstNonEmpty(routed.RootAgentName, durable.RootAgentName)
-	durable.StateRoot = firstNonEmpty(routed.StateRoot, durable.StateRoot)
-	if routed.IdleTimeout != 0 {
-		durable.IdleTimeout = routed.IdleTimeout
-	}
-	if routed.ToolResultMaxBytes > 0 {
-		durable.ToolResultMaxBytes = routed.ToolResultMaxBytes
-	}
-	if routed.Controls != nil {
-		durable.Controls = routed.Controls
-	}
+	durable.TaskID, durable.RootAgentName, durable.StateRoot = firstNonEmpty(routed.TaskID, durable.TaskID), firstNonEmpty(routed.RootAgentName, durable.RootAgentName), firstNonEmpty(routed.StateRoot, durable.StateRoot)
+	durable.IdleTimeout, durable.ToolResultMaxBytes = cmp.Or(routed.IdleTimeout, durable.IdleTimeout), cmp.Or(routed.ToolResultMaxBytes, durable.ToolResultMaxBytes)
 	if routed.OnMutationsVerified != nil {
 		durable.OnMutationsVerified = routed.OnMutationsVerified
 	}
@@ -424,100 +353,68 @@ func mergeCycleRoute(durable, routed agentrun.Options) agentrun.Options {
 	}
 	return durable.Normalize(durable.Workspace)
 }
-
-func (rt *Runtime) resolveTaskDefinition(ctx context.Context, request agent.PrepareRequest) (agent.Definition, error) {
-	parent, err := agentdelegation.ParentSession(request.Session.Key)
-	if err != nil {
-		return agent.Definition{}, err
-	}
-	childName, err := agentdelegation.ChildName(request.Session.Key)
-	if err != nil {
-		return agent.Definition{}, err
+func (rt *Runtime) resolveTaskDefinition(ctx context.Context, req agent.PrepareRequest) (def agent.Definition, err error) {
+	parent, err1 := agentdelegation.ParentSession(req.Session.Key)
+	childName, err2 := agentdelegation.ChildName(req.Session.Key)
+	if err = cmp.Or(err1, err2); err != nil {
+		return
 	}
 	binding, err := agentrun.RuntimeBindingFromAgentSessionKey(parent)
 	if err != nil {
-		return agent.Definition{}, fmt.Errorf("resolve delegated parent binding: %w", err)
-	}
-	profileID, err := binding.ProfileID()
-	if err != nil {
-		return agent.Definition{}, err
+		return def, fmt.Errorf("resolve delegated parent binding: %w", err)
 	}
 	if rt.childDefinitions == nil {
-		return agent.Definition{}, fmt.Errorf("%w: profile %q cannot rebuild delegated Agents", ErrCyclePreparationUnavailable, profileID)
+		profileID, _ := binding.ProfileID()
+		return def, fmt.Errorf("%w: profile %q cannot rebuild delegated Agents", ErrCyclePreparationUnavailable, profileID)
 	}
-	ownership, err := agentdelegation.DecodeRunBinding(prepareHostData(request))
+	ownership, err := agentdelegation.DecodeRunBinding(cmp.Or(req.HostData, req.Input.HostData))
 	if err != nil {
-		return agent.Definition{}, err
+		return
 	}
-	child, err := rt.childDefinitions.PrepareChildDefinition(ctx, ChildDefinitionRequest{Parent: parent, Child: childName, HostData: ownership.HostData})
+	child, err := rt.childDefinitions(ctx, ChildDefinitionRequest{parent, childName, ownership.HostData})
 	if err != nil {
-		return agent.Definition{}, err
+		return
 	}
-	def := child.Definition
-	if def.Model == nil || def.Name != childName {
+	if def = child.Definition; def.Model == nil || def.Name != childName {
 		return agent.Definition{}, errors.New("delegated Agent Definition does not match its durable selector")
 	}
 	data, err := agentlifecycle.DecodeTurnHostData(agent.Input{HostData: ownership.HostData})
 	if err != nil {
 		return agent.Definition{}, err
 	}
-	options := optionsForBinding(binding, data)
-	reg := rt.registration(parent, data.Caller.CommandID)
+	options, reg := optionsForBinding(binding, data), rt.registration(parent, data.Caller.CommandID)
 	if reg != nil {
 		_, options, _ = reg.snapshotCycle()
 	}
-	options.Workspace = child.Workspace
-	if def.AttachmentRoot != "" {
-		options.StateRoot = def.AttachmentRoot
-	}
+	options.Workspace, options.StateRoot = child.Workspace, cmp.Or(def.AttachmentRoot, options.StateRoot)
 	if !agentexecution.IsInspection(ctx) {
-		mw, err := rt.bindChildTrace(ctx, request, options, reg)
+		mw, err := rt.bindChildTrace(ctx, req, options, reg)
 		if err != nil {
 			return agent.Definition{}, fmt.Errorf("bind delegated Run trace: %w", err)
 		}
 		def.Middlewares = append(def.Middlewares, mw)
 	}
-	if def.Effects, err = agentlifecycle.NewToolEffectApplier(rt.effects, options, reg.recordMutation); err != nil {
-		return agent.Definition{}, fmt.Errorf("bind delegated Agent Tool effects: %w", err)
-	}
-	def.Permission = agentlifecycle.BindPermissionRuleStore(def.Permission, rt.permissionRuleStore.Load, rt.permissionRuleStore.Persist)
+	var store sdktool.ToolArtifactBackend
 	if strings.TrimSpace(def.AttachmentRoot) != "" {
-		canonical, _ := agentsession.CanonicalKey(request.Session.Key)
-		store, err := agenttoolartifact.NewStateStore(def.AttachmentRoot, canonical)
-		if err != nil {
+		canonical, _ := agentsession.CanonicalKey(req.Session.Key)
+		if store, err = agenttoolartifact.NewStateStore(def.AttachmentRoot, canonical); err != nil {
 			return agent.Definition{}, fmt.Errorf("create delegated Agent artifact Store: %w", err)
 		}
-		if def.Artifacts, err = sdktool.IdentifyToolArtifactStorage(store, capabilityIdentity("denova.task.tool_artifacts", request.Session.Key)); err != nil {
-			return agent.Definition{}, err
-		}
 	}
-	return def, nil
+	return def, rt.bindToolRuntime(&def, options, reg, store, "denova.task.tool_artifacts", req.Session.Key)
 }
-
-func prepareHostData(req agent.PrepareRequest) *agent.HostData {
-	if req.HostData != nil {
-		return req.HostData
-	}
-	return req.Input.HostData
-}
-
-func (rt *Runtime) bindChildTrace(ctx context.Context, request agent.PrepareRequest, options agentrun.Options, parent *cycleRegistration) (agentmiddleware.Middleware, error) {
-	rt.mu.RLock()
-	handle := rt.runs[request.Run.ID]
-	rt.mu.RUnlock()
+func (rt *Runtime) bindChildTrace(ctx context.Context, req agent.PrepareRequest, options agentrun.Options, parent *cycleRegistration) (agentmiddleware.Middleware, error) {
+	handle := rt.runHandle(req.Run.ID)
 	if handle == nil {
-		sess, err := rt.agent.Session(ctx, request.Session.Key)
+		sess, err := rt.agent.Session(ctx, req.Session.Key)
 		if err != nil {
 			return nil, err
 		}
-		run, found, err := sess.AttachRun(ctx, request.Run.ID)
+		run, found, err := sess.AttachRun(ctx, req.Run.ID)
 		if err != nil || !found {
-			if err == nil {
-				err = fmt.Errorf("delegated Run %q is unavailable for tracing", request.Run.ID)
-			}
-			return nil, err
+			return nil, cmp.Or(err, fmt.Errorf("delegated Run %q is unavailable for tracing", req.Run.ID))
 		}
-		trace := newRunTrace(run.ID())
+		trace, traceOpts := newRunTrace(run.ID()), options
 		if parent != nil {
 			parent.mu.RLock()
 			pt := parent.trace
@@ -528,114 +425,80 @@ func (rt *Runtime) bindChildTrace(ctx context.Context, request agent.PrepareRequ
 				pt.mu.Unlock()
 			}
 		}
-		traceOpts := options
-		traceOpts.SessionID, traceOpts.RootAgentName = request.Session.Key.ID, request.Session.Key.Attributes["agent"]
+		traceOpts.SessionID, traceOpts.RootAgentName = req.Session.Key.ID, req.Session.Key.Attributes["agent"]
 		handle = rt.trackRun(sess, run, &cycleRegistration{options: traceOpts, trace: trace}, "")
 	}
-	return agentmiddleware.IdentifyMiddleware(
-		agentchat.NewPublicHostMiddleware(agentchat.ChatRequest{}, options, handle.registration),
-		capabilityIdentity("denova.child_trace", request.Session.Key),
-	), nil
+	return hostMiddleware(agentchat.ChatRequest{}, options, handle.registration, "denova.child_trace", req.Session.Key), nil
 }
-
-func (rt *Runtime) ExecuteStructuralOperation(ctx context.Context, cycle Cycle, spec agentstructural.Spec) (agentstructural.Result, error) {
+func (rt *Runtime) ExecuteStructuralOperation(ctx context.Context, cycle Cycle, spec agentstructural.Spec) (out agentstructural.Result, err error) {
 	if !rt.ready() {
-		return agentstructural.Result{}, ErrUnavailable
+		return out, ErrUnavailable
 	}
-	if err := agentexecution.ValidateIdempotencyKey(spec.CommandID); err != nil {
-		return agentstructural.Result{}, fmt.Errorf("structural command_id is invalid: %w", err)
+	if err = agentexecution.ValidateIdempotencyKey(spec.CommandID); err != nil {
+		return out, fmt.Errorf("structural command_id is invalid: %w", err)
 	}
 	if spec.Action != agentstructural.Compact && spec.Action != agentstructural.Remove {
-		return agentstructural.Result{}, fmt.Errorf("%w: unsupported structural action %q", agentschema.ErrInvalidInput, spec.Action)
+		return out, fmt.Errorf("%w: unsupported structural action %q", agentschema.ErrInvalidInput, spec.Action)
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	cycle.Options = cycle.Options.Normalize(cycle.Options.Workspace)
+	ctx, cycle.Options = cmp.Or(ctx, context.Background()), cycle.Options.Normalize(cycle.Options.Workspace)
 	sess, _, err := rt.openSession(ctx, cycle.Options)
 	if err != nil {
-		return agentstructural.Result{}, err
+		return
 	}
 	if cycle.Conversation == nil || cycle.Definition.Model == nil {
-		return agentstructural.Result{}, errors.New("Denova structural command requires a prepared product conversation and Definition")
+		return out, errors.New("Denova structural command requires a prepared product conversation and Definition")
 	}
-	if err := loadCanonicalMessages(ctx, sess, cycle.Conversation); err != nil {
-		return agentstructural.Result{}, err
+	if err = loadCanonicalMessages(ctx, sess, cycle.Conversation); err != nil {
+		return
 	}
 	key, err := agentsession.CanonicalKey(sess.Key())
 	if err != nil {
-		return agentstructural.Result{}, err
+		return
 	}
 	def, err := rt.bindDefinition(ctx, agent.PrepareRequest{
 		Session: agentschema.SessionView{Key: sess.Key()}, Reason: agent.TurnReasonStructural,
 		Run: agentschema.RunView{ID: spec.CommandID, CommandID: spec.CommandID, Cycle: 1},
-	}, cycle, &cycleRegistration{cycle: &cycle, request: cycle.Request, options: cycle.Options})
+	}, cycle, &cycleRegistration{cycle: &cycle, request: cycle.Request, options: cycle.Options}, "", nil)
 	if err != nil {
-		return agentstructural.Result{}, err
+		return
 	}
 	ctx = context.WithValue(ctx, structuralDefinitionContextKey{}, structuralDefinition{key, spec.CommandID, def})
-	slog.InfoContext(ctx, "[agent] prepared manual context operation from current product history",
-		"session_namespace", sess.Key().Namespace, "session_id", sess.Key().ID, "command_id", spec.CommandID, "action", spec.Action)
+	slog.InfoContext(ctx, "[agent] prepared manual context operation from current product history", "session_namespace", sess.Key().Namespace, "session_id", sess.Key().ID, "command_id", spec.CommandID, "action", spec.Action)
 	if spec.Action == agentstructural.Remove {
-		removed, err := sess.RemoveCompaction(ctx, sdkcompaction.CompactionRemoveRequest{ID: spec.Ref.CompactionID, IdempotencyKey: spec.CommandID})
-		return agentstructural.Result{Removed: removed}, err
+		out.Removed, err = sess.RemoveCompaction(ctx, sdkcompaction.CompactionRemoveRequest{ID: spec.Ref.CompactionID, IdempotencyKey: spec.CommandID})
+		return out, err
 	}
 	res, err := sess.Compact(ctx, sdkcompaction.CompactionRequest{Force: spec.Ref.Force, IdempotencyKey: spec.CommandID, ExpectedID: spec.Ref.CompactionID})
 	if err == nil && res.Changed {
 		if display, ok := cycle.Conversation.(interface {
 			AppendDisplayEvent(productsession.DisplayEvent) error
 		}); ok {
-			err = display.AppendDisplayEvent(productsession.DisplayEvent{
-				ID: res.State.ID, Role: "context_compaction", Status: "success", Phase: "agent", Content: res.State.Summary,
-			})
+			err = display.AppendDisplayEvent(productsession.DisplayEvent{ID: res.State.ID, Role: "context_compaction", Status: "success", Phase: "agent", Content: res.State.Summary})
 		}
 	}
-	projected := agentcompaction.Result{
-		Triggered: res.Changed, Summary: res.State.Summary, Revision: res.State.Revision,
-		TokensBefore: res.State.TokensBefore, TokensAfter: res.State.TokensAfter, SourceMessageCount: res.State.SourceMessageCount,
-	}
+	out.Compaction = agentcompaction.Result{Triggered: res.Changed, Summary: res.State.Summary, Revision: res.State.Revision, TokensBefore: res.State.TokensBefore, TokensAfter: res.State.TokensAfter, SourceMessageCount: res.State.SourceMessageCount}
 	if !res.Changed {
-		projected.SkippedReason = "no_progress"
+		out.Compaction.SkippedReason = "no_progress"
 	}
-	return agentstructural.Result{Compaction: projected}, err
-}
-
-// --- Run trace ledger projection ---
-
-type runTrace struct {
-	mu                              sync.Mutex
-	runID, parentRunID              string
-	ledger                          *agentrun.Ledger
-	rootSpan                        *agentrun.Span
-	observer                        *agentrun.Observer
-	openAttempted, finished, closed bool
-	modelCallCount                  int
-	toolArgsBytes                   map[string]int
-	childRuns                       map[string]string
+	return out, err
 }
 
 func newRunTrace(runID string) *runTrace {
 	return &runTrace{runID: strings.TrimSpace(runID), toolArgsBytes: map[string]int{}, childRuns: map[string]string{}}
 }
-
 func (reg *cycleRegistration) ensureTrace(runID string) *runTrace {
 	if reg == nil {
 		return newRunTrace(runID)
 	}
 	reg.mu.Lock()
-	if reg.trace == nil {
-		reg.trace = newRunTrace(runID)
-	}
+	reg.trace = cmp.Or(reg.trace, newRunTrace(runID))
 	t := reg.trace
 	reg.mu.Unlock()
 	t.mu.Lock()
-	if t.runID == "" {
-		t.runID = strings.TrimSpace(runID)
-	}
+	t.runID = cmp.Or(t.runID, strings.TrimSpace(runID))
 	t.mu.Unlock()
 	return t
 }
-
 func (reg *cycleRegistration) BindPublicRunTrace(ctx context.Context, runID string) context.Context {
 	if reg == nil {
 		return ctx
@@ -644,23 +507,17 @@ func (reg *cycleRegistration) BindPublicRunTrace(ctx context.Context, runID stri
 	_, options, _ := reg.snapshotCycle()
 	ctx = statistics.WithProject(ctx, options.StateRoot)
 	t.mu.Lock()
-	if err := t.openLocked(options); err != nil {
-		t.mu.Unlock()
-		slog.WarnContext(ctx, "[agent-public-runtime] bind run trace failed", "run_id", runID, "error", err)
-		return ctx
-	}
-	ledger, observer := t.ledger, t.observer
-	var rootSpanID string
-	if t.rootSpan != nil {
-		rootSpanID = t.rootSpan.SpanID()
-	}
+	err := t.openLocked(options)
+	ledger, observer, rootSpanID := t.ledger, t.observer, t.rootSpan.SpanID()
 	t.mu.Unlock()
-	if ledger == nil || observer == nil {
+	if err != nil || ledger == nil || observer == nil {
+		if err != nil {
+			slog.WarnContext(ctx, "[agent-public-runtime] bind run trace failed", "run_id", runID, "error", err)
+		}
 		return ctx
 	}
 	return agentrun.ContextWithObserver(agentrun.ContextWithRunTrace(ctx, ledger.ID(), ledger, rootSpanID), observer)
 }
-
 func (t *runTrace) record(reg *cycleRegistration, event agentevent.Event) error {
 	if t == nil {
 		return nil
@@ -682,37 +539,24 @@ func (t *runTrace) record(reg *cycleRegistration, event agentevent.Event) error 
 	case agentevent.RunStarted:
 		return t.ledger.Record("agent_cycle", map[string]any{"phase": "started", "count": p.Cycle})
 	case agentevent.ModelCompleted:
-		t.modelCallCount++
-		if t.observer != nil && t.observer.LLMSpanCount() >= t.modelCallCount {
+		if t.modelCallCount++; t.observer != nil && t.observer.LLMSpanCount() >= t.modelCallCount {
 			return nil
 		}
-		now, cached := time.Now().UTC(), p.Usage.PromptTokenDetails.CachedTokens
-		attrs := map[string]any{
-			"source": p.Source.Name, "finish_reason": p.FinishReason,
-			"prompt_tokens": p.Usage.PromptTokens, "cached_prompt_tokens": cached,
-			"uncached_prompt_tokens": max(p.Usage.PromptTokens-cached, 0), "completion_tokens": p.Usage.CompletionTokens,
-			"reasoning_tokens": p.Usage.CompletionTokensDetails.ReasoningTokens, "total_tokens": p.Usage.TotalTokens,
-		}
-		if cw := p.Usage.PromptTokenDetails.CacheWriteTokens; cw > 0 {
-			attrs["cache_write_prompt_tokens"] = cw
-		}
-		return t.ledger.RecordTraceSpan(agentrun.TraceSpanRecord{
-			TraceID: t.runID, SpanID: fmt.Sprintf("model-%d", t.modelCallCount),
-			Name: "llm_call", Status: "success", StartedAt: now, EndedAt: now, Attrs: attrs,
-		})
+		now, attrs := time.Now().UTC(), map[string]any{"source": p.Source.Name, "finish_reason": p.FinishReason}
+		agentrun.AddTokenUsageAttrs(attrs, &p.Usage)
+		return t.ledger.RecordTraceSpan(agentrun.TraceSpanRecord{TraceID: t.runID, SpanID: fmt.Sprintf("model-%d", t.modelCallCount), Name: "llm_call", Status: "success", StartedAt: now, EndedAt: now, Attrs: attrs})
 	case agentevent.ToolStarted:
 		if t.observer != nil && t.observer.HasToolDecision(p.CallID, p.Name) {
 			return nil
 		}
-		complete, source, desc := true, sdktool.ToolSourceOther, sdktool.ToolDescriptor{}
-		t.toolArgsBytes[p.CallID] = len(p.Arguments)
+		complete, desc := true, sdktool.ToolDescriptor{Source: sdktool.ToolSourceOther}
 		if p.Descriptor != nil {
-			source, desc = sdktool.ToolSource(p.Descriptor.Source), *p.Descriptor
+			desc = *p.Descriptor
 		}
+		t.toolArgsBytes[p.CallID] = len(p.Arguments)
 		return t.ledger.RecordToolDecision(agenttool.Decision{
-			ToolName: p.Name, ProviderCallID: firstNonEmpty(p.ProviderCallID, p.CallID), ExecutionID: p.CallID,
-			Source: source, Capability: desc.Capability, Action: "allowed", MutationScope: desc.MutationScope,
-			PostCheck: desc.PostCheck, Descriptor: desc, ArgsBytes: len(p.Arguments), ArgsComplete: &complete,
+			ToolName: p.Name, ProviderCallID: firstNonEmpty(p.ProviderCallID, p.CallID), ExecutionID: p.CallID, Source: desc.Source,
+			Capability: desc.Capability, Action: "allowed", MutationScope: desc.MutationScope, PostCheck: desc.PostCheck, Descriptor: desc, ArgsBytes: len(p.Arguments), ArgsComplete: &complete,
 		})
 	case agentevent.ToolFinished:
 		if (p.Name == "send" || p.Name == "task") && p.Projection != nil {
@@ -726,49 +570,41 @@ func (t *runTrace) record(reg *cycleRegistration, event agentevent.Event) error 
 		if t.observer != nil && t.observer.HasToolExecution(p.CallID, p.Name) {
 			return nil
 		}
-		status := "success"
-		rec := agenttool.ExecutionRecord{ToolName: p.Name, ProviderCallID: firstNonEmpty(p.ProviderCallID, p.CallID), ExecutionID: p.CallID}
+		rec := agenttool.ExecutionRecord{ToolName: p.Name, ProviderCallID: firstNonEmpty(p.ProviderCallID, p.CallID), ExecutionID: p.CallID, Status: "success"}
 		if p.Descriptor != nil {
 			rec.Descriptor = *p.Descriptor
 		}
-		if argsBytes, ok := t.toolArgsBytes[p.CallID]; ok {
+		if n, ok := t.toolArgsBytes[p.CallID]; ok {
 			complete := true
-			rec.ArgsBytes, rec.ArgsComplete = argsBytes, &complete
+			rec.ArgsBytes, rec.ArgsComplete = n, &complete
 			delete(t.toolArgsBytes, p.CallID)
 		}
 		if proj := p.Projection; proj != nil {
-			status, rec.SyntheticReason = string(proj.Status), string(proj.SyntheticReason)
-			rec.OriginalBytes, rec.ReturnedBytes = proj.Metadata.OriginalModelBytes, proj.Metadata.ReturnedModelBytes
-			rec.Truncated = proj.Metadata.ModelTruncated || proj.Metadata.DisplayTruncated
-			rec.Target, rec.IdempotencyKey = proj.Metadata.Target, proj.Metadata.IdempotencyKey
+			rec.Status, rec.SyntheticReason, rec.OriginalBytes, rec.ReturnedBytes = string(proj.Status), string(proj.SyntheticReason), proj.Metadata.OriginalModelBytes, proj.Metadata.ReturnedModelBytes
+			rec.Truncated, rec.Target, rec.IdempotencyKey = proj.Metadata.ModelTruncated || proj.Metadata.DisplayTruncated, proj.Metadata.Target, proj.Metadata.IdempotencyKey
 		} else if p.IsError {
-			status = "error"
+			rec.Status = "error"
 		}
-		rec.Status = status
-		if status != "success" {
+		if rec.Status != "success" {
 			rec.Error = "tool execution failed"
 		}
 		return t.ledger.RecordToolExecution(rec)
 	case agentevent.RunSettled:
-		t.finished = true
-		status := map[agent.ResultStatus]string{agentschema.ResultCompleted: "success", agentschema.ResultAborted: "aborted", agentschema.ResultBlocked: "blocked"}[p.Status]
-		if status == "" {
-			status = "error"
-		}
-		if t.rootSpan != nil {
-			t.rootSpan.Finish(status, nil)
-		}
-		return t.ledger.RecordFinish(status, p.Reason, 0)
+		return t.finishLocked(cmp.Or(traceSettledStatus[p.Status], "error"), p.Reason)
 	}
 	return nil
 }
-
+func (t *runTrace) finishLocked(status, reason string) error {
+	t.finished = true
+	t.rootSpan.Finish(status, nil)
+	return t.ledger.RecordFinish(status, reason, 0)
+}
 func (t *runTrace) openLocked(options agentrun.Options) error {
-	if t == nil || t.ledger != nil || t.openAttempted || t.runID == "" {
+	if t.ledger != nil || t.openAttempted || t.runID == "" {
 		return nil
 	}
 	t.openAttempted = true
-	ledger, err := agentrun.NewLedgerForRun(options.Workspace, agentrun.DefaultLoopPolicy().RunLedger, options, t.runID)
+	ledger, err := agentrun.NewLedgerForRun(options.Workspace, agentrun.LedgerPolicy{Enabled: true}, options, t.runID)
 	if err != nil || ledger == nil {
 		return err
 	}
@@ -779,14 +615,9 @@ func (t *runTrace) openLocked(options agentrun.Options) error {
 		}
 	}
 	t.rootSpan = agentrun.StartRootTraceSpan(ledger, map[string]any{"project_id": options.ProjectID, "agent_kind": options.AgentKind, "mode": options.Mode})
-	var rootSpanID string
-	if t.rootSpan != nil {
-		rootSpanID = t.rootSpan.SpanID()
-	}
-	t.observer = agentrun.NewObserverWithIdentity(ledger, rootSpanID, t.runID, options.SessionID, options.ReviewThreadID)
+	t.observer = agentrun.NewObserverWithIdentity(ledger, t.rootSpan.SpanID(), t.runID, options.SessionID)
 	return nil
 }
-
 func (t *runTrace) recordChildRun(child agentrun.RunTraceReference) error {
 	if callID, exists := t.childRuns[child.ID]; exists && (callID != "" || child.ParentCallID == "") {
 		return nil
@@ -797,7 +628,6 @@ func (t *runTrace) recordChildRun(child agentrun.RunTraceReference) error {
 	t.childRuns[child.ID] = child.ParentCallID
 	return nil
 }
-
 func (t *runTrace) close() error {
 	if t == nil {
 		return nil
@@ -808,14 +638,9 @@ func (t *runTrace) close() error {
 		return nil
 	}
 	t.closed = true
+	var err error
 	if !t.finished {
-		if t.rootSpan != nil {
-			t.rootSpan.Finish("error", nil)
-		}
-		if err := t.ledger.RecordFinish("error", "public Agent event stream closed before settlement", 0); err != nil {
-			_ = t.ledger.Close()
-			return err
-		}
+		err = t.finishLocked("error", "public Agent event stream closed before settlement")
 	}
-	return t.ledger.Close()
+	return cmp.Or(err, t.ledger.Close())
 }

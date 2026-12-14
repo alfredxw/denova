@@ -11,9 +11,13 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
+
+	agentrun "denova/internal/agents/run"
+	"denova/internal/hostruntime"
 
 	"github.com/Masterminds/semver/v3"
 	agentmodel "github.com/alfredxw/denova/agent/model"
@@ -51,6 +55,26 @@ func CheckVersion(_ context.Context, cmd *exec.Cmd, label string, extract func(s
 	return v, nil
 }
 
+// ConnectCLI validates an absolute CLI executable, initializes CLIClient with system proxy env,
+// and verifies its minimum semantic version.
+func ConnectCLI(ctx context.Context, executable string, args, env []string, label string, extract func(string) (string, bool), minVersion string, unsupportedErr error) (*CLIClient, *semver.Version, error) {
+	if !filepath.IsAbs(executable) {
+		return nil, nil, errors.New(label + " executable must be absolute")
+	}
+	if env == nil {
+		env = hostruntime.WithSystemProxy(ctx, os.Environ())
+	}
+	c := &CLIClient{Executable: executable, BaseArgs: args, Env: env, state: ConnectionState{Status: "unchecked"}, active: map[*exec.Cmd]context.CancelFunc{}}
+	setup, cancel := context.WithTimeout(ctx, InfrastructureTimeout)
+	defer cancel()
+	v, err := CheckVersion(setup, c.Command(setup, "--version"), label, extract, minVersion, unsupportedErr)
+	if err != nil {
+		return nil, nil, err
+	}
+	c.VersionStr = v.String()
+	return c, v, nil
+}
+
 // CLIClient manages connection state, environment, and active child processes.
 type CLIClient struct {
 	Executable, VersionStr string
@@ -61,12 +85,9 @@ type CLIClient struct {
 	active                 map[*exec.Cmd]context.CancelFunc
 }
 
-func NewCLIClient(executable string, baseArgs, env []string) CLIClient {
-	return CLIClient{Executable: executable, BaseArgs: baseArgs, Env: env, state: ConnectionState{Status: "unchecked"}, active: map[*exec.Cmd]context.CancelFunc{}}
-}
-
 func (c *CLIClient) Version() string         { return c.VersionStr }
 func (c *CLIClient) Status() ConnectionState { c.mu.Lock(); defer c.mu.Unlock(); return c.state }
+func (c *CLIClient) Close() error            { return c.CloseWith(nil) }
 func (c *CLIClient) Command(ctx context.Context, args ...string) *exec.Cmd {
 	return NewCLICommand(ctx, c.Executable, c.BaseArgs, c.Env, InfrastructureTimeout, args...)
 }
@@ -102,7 +123,7 @@ func (c *CLIClient) SetState(state ConnectionState, closedErr string) (Connectio
 	return state, nil
 }
 
-func (c *CLIClient) Close(onClose func()) error {
+func (c *CLIClient) CloseWith(onClose func()) error {
 	c.mu.Lock()
 	c.closed, c.state = true, ConnectionState{Status: "unavailable", ReasonKey: "agentRuntime.connectionLost"}
 	for _, cancel := range c.active {
@@ -152,14 +173,65 @@ func (c *CLIClient) ProbeCatalog(ctx context.Context, opts ProbeOptions) (state 
 			return preState, Models{}, preErr
 		}
 	}
-	models, err = opts.Fetch(ctx)
-	if opts.AuthErr != nil && errors.Is(err, opts.AuthErr) {
+	if models, err = opts.Fetch(ctx); opts.AuthErr != nil && errors.Is(err, opts.AuthErr) {
 		return ConnectionState{Status: "auth_required"}, Models{}, nil
-	}
-	if err != nil {
+	} else if err != nil {
 		return state, Models{}, err
 	}
 	return ConnectionState{Status: "ready"}, models, nil
+}
+
+// SegmentStream accumulates ordered keyed text segments and emits chunk deltas.
+type SegmentStream struct {
+	Order    []string
+	items    map[string]string
+	complete map[string]bool
+	Sep      string
+	EmitKey  bool
+}
+
+func (s *SegmentStream) Append(host Host, key, value string, complete bool) error {
+	if s.items == nil {
+		s.items, s.complete = map[string]string{}, map[string]bool{}
+	}
+	if s.complete[key] {
+		return nil
+	}
+	prior, exists := s.items[key]
+	delta := value
+	if complete {
+		cmpPrior := prior
+		if s.Sep != "" && len(s.Order) > 0 && s.Order[0] != key {
+			cmpPrior = strings.TrimPrefix(cmpPrior, s.Sep)
+		}
+		if !strings.HasPrefix(value, cmpPrior) {
+			return errors.New("final streamed message differs from streamed deltas")
+		}
+		delta, s.complete[key] = strings.TrimPrefix(value, cmpPrior), true
+	}
+	if !exists {
+		if s.Sep != "" && len(s.Order) > 0 {
+			delta = s.Sep + delta
+		}
+		s.Order, s.items[key] = append(s.Order, key), ""
+	}
+	s.items[key] += delta
+	if delta == "" {
+		return nil
+	}
+	data := map[string]any{"content": delta}
+	if s.EmitKey {
+		data["display_segment_id"] = key
+	}
+	return host.Emit(agentrun.Event{Type: "chunk", Data: data})
+}
+
+func (s *SegmentStream) Text() string {
+	var sb strings.Builder
+	for _, id := range s.Order {
+		sb.WriteString(s.items[id])
+	}
+	return sb.String()
 }
 
 func ScanNDJSON(r io.Reader, maxBytes int, handle func([]byte) error) error {
@@ -167,10 +239,9 @@ func ScanNDJSON(r io.Reader, maxBytes int, handle func([]byte) error) error {
 	scanner.Buffer(make([]byte, 64<<10), maxBytes)
 	for scanner.Scan() {
 		if line := bytes.TrimSpace(scanner.Bytes()); len(line) > 0 {
-			if err := handle(line); err != nil {
-				if errors.Is(err, ErrStopScan) {
-					return nil
-				}
+			if err := handle(line); errors.Is(err, ErrStopScan) {
+				return nil
+			} else if err != nil {
 				return err
 			}
 		}
@@ -240,6 +311,19 @@ func FilterEnv(env []string, drop func(upper string) bool, set map[string]string
 	return out
 }
 
+func NewTokenUsage(prompt, completion, total, cached, cacheWrite, reasoning int) *agentschema.TokenUsage {
+	if total == 0 {
+		total = prompt + completion
+	}
+	u := &agentschema.TokenUsage{PromptTokens: prompt, CompletionTokens: completion, TotalTokens: total}
+	u.PromptTokenDetails.CachedTokens, u.PromptTokenDetails.CacheWriteTokens, u.CompletionTokensDetails.ReasoningTokens = cached, cacheWrite, reasoning
+	return u
+}
+
+func usageFields(u *agentschema.TokenUsage) [6]*int {
+	return [6]*int{&u.PromptTokens, &u.PromptTokenDetails.CachedTokens, &u.PromptTokenDetails.CacheWriteTokens, &u.CompletionTokens, &u.CompletionTokensDetails.ReasoningTokens, &u.TotalTokens}
+}
+
 func AddUsage(base, delta *agentschema.TokenUsage) *agentschema.TokenUsage {
 	if delta == nil {
 		return base
@@ -248,12 +332,10 @@ func AddUsage(base, delta *agentschema.TokenUsage) *agentschema.TokenUsage {
 		cp := *delta
 		return &cp
 	}
-	base.PromptTokens += delta.PromptTokens
-	base.PromptTokenDetails.CachedTokens += delta.PromptTokenDetails.CachedTokens
-	base.PromptTokenDetails.CacheWriteTokens += delta.PromptTokenDetails.CacheWriteTokens
-	base.CompletionTokens += delta.CompletionTokens
-	base.CompletionTokensDetails.ReasoningTokens += delta.CompletionTokensDetails.ReasoningTokens
-	base.TotalTokens += delta.TotalTokens
+	src := usageFields(delta)
+	for i, dst := range usageFields(base) {
+		*dst += *src[i]
+	}
 	return base
 }
 
@@ -265,19 +347,14 @@ func DeltaUsage(current, previous *agentschema.TokenUsage, clampZero bool) *agen
 	if previous == nil {
 		return &d
 	}
-	d.PromptTokens -= previous.PromptTokens
-	d.PromptTokenDetails.CachedTokens -= previous.PromptTokenDetails.CachedTokens
-	d.PromptTokenDetails.CacheWriteTokens -= previous.PromptTokenDetails.CacheWriteTokens
-	d.CompletionTokens -= previous.CompletionTokens
-	d.CompletionTokensDetails.ReasoningTokens -= previous.CompletionTokensDetails.ReasoningTokens
-	d.TotalTokens -= previous.TotalTokens
-	if clampZero {
-		d.PromptTokens, d.CompletionTokens, d.TotalTokens = max(0, d.PromptTokens), max(0, d.CompletionTokens), max(0, d.TotalTokens)
-		d.PromptTokenDetails.CachedTokens, d.PromptTokenDetails.CacheWriteTokens = max(0, d.PromptTokenDetails.CachedTokens), max(0, d.PromptTokenDetails.CacheWriteTokens)
-		d.CompletionTokensDetails.ReasoningTokens = max(0, d.CompletionTokensDetails.ReasoningTokens)
-		return &d
+	src := usageFields(previous)
+	for i, dst := range usageFields(&d) {
+		*dst -= *src[i]
+		if clampZero {
+			*dst = max(0, *dst)
+		}
 	}
-	if d.PromptTokens < 0 || d.CompletionTokens < 0 || d.TotalTokens < 0 {
+	if !clampZero && (d.PromptTokens < 0 || d.CompletionTokens < 0 || d.TotalTokens < 0) {
 		return nil
 	}
 	return &d
@@ -285,6 +362,28 @@ func DeltaUsage(current, previous *agentschema.TokenUsage, clampZero bool) *agen
 
 func ModelInputEstimator(model string) agentmodel.InputEstimator {
 	return (providers.ModelConfig{Model: model}).InputEstimator()
+}
+
+func ResolveRuntimeModelName(explicit, profileID, apiModel string) string {
+	if profileID != "" {
+		return apiModel
+	}
+	return explicit
+}
+
+func ContainsAnyFold(s string, markers ...string) bool {
+	lower := strings.ToLower(s)
+	for _, m := range markers {
+		if strings.Contains(lower, strings.ToLower(m)) {
+			return true
+		}
+	}
+	return false
+}
+
+func DecodeJSON[T any](data []byte) (T, error) {
+	var v T
+	return v, json.Unmarshal(data, &v)
 }
 
 func WatchSteeringInterrupt(ctx, runCtx context.Context, cancel context.CancelFunc, label string) func() {
@@ -329,4 +428,70 @@ func ValidateTools(tools []Tool) error {
 		seen[t.Name] = true
 	}
 	return nil
+}
+
+// ControlResult holds the outcome of one asynchronous native interaction worker.
+type ControlResult[T any] struct {
+	ID    string
+	RawID json.RawMessage
+	Value T
+	Err   error
+}
+
+// ControlGroup bounds and recovers concurrent native interaction requests for one attempt.
+type ControlGroup[T any] struct {
+	ctx     context.Context
+	cancel  context.CancelFunc
+	Done    chan ControlResult[T]
+	pending map[string]context.CancelCauseFunc
+	workers sync.WaitGroup
+}
+
+func NewControlGroup[T any](ctx context.Context, capacity int) *ControlGroup[T] {
+	cctx, cancel := context.WithCancel(ctx)
+	return &ControlGroup[T]{ctx: cctx, cancel: cancel, Done: make(chan ControlResult[T], capacity), pending: map[string]context.CancelCauseFunc{}}
+}
+
+func (g *ControlGroup[T]) Pending() int { return len(g.pending) }
+func (g *ControlGroup[T]) Close()       { g.cancel(); g.workers.Wait() }
+
+func (g *ControlGroup[T]) Start(id string, rawID json.RawMessage, work func(context.Context) (T, error)) bool {
+	if id == "" || len(g.pending) >= cap(g.Done) || g.pending[id] != nil {
+		return false
+	}
+	reqCtx, finish := context.WithCancelCause(g.ctx)
+	g.pending[id] = finish
+	g.workers.Add(1)
+	go func() {
+		defer g.workers.Done()
+		res := ControlResult[T]{ID: id, RawID: rawID}
+		defer func() {
+			if v := recover(); v != nil {
+				res.Err = fmt.Errorf("native interaction panic: %v", v)
+				slog.Error("Native interaction panicked", "error", res.Err)
+			}
+			select {
+			case g.Done <- res:
+			case <-g.ctx.Done():
+			}
+		}()
+		res.Value, res.Err = work(reqCtx)
+	}()
+	return true
+}
+
+func (g *ControlGroup[T]) Finish(id string) bool {
+	finish, ok := g.pending[id]
+	if ok {
+		finish(nil)
+		delete(g.pending, id)
+	}
+	return ok
+}
+
+func (g *ControlGroup[T]) Withdraw(id string) {
+	if finish := g.pending[id]; finish != nil {
+		finish(ErrInteractionWithdrawn)
+		delete(g.pending, id)
+	}
 }

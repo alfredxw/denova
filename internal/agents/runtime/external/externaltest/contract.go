@@ -20,12 +20,65 @@ import (
 	"testing"
 
 	"denova/config"
+	agentchat "denova/internal/agents/chat"
 	agentrun "denova/internal/agents/run"
 	"denova/internal/agents/runtime/external"
 
 	agentschema "github.com/alfredxw/denova/agent/schema"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
+
+const AskAllowJSON = `{"schema":"ask.result.v1","id":"ask-1","status":"answered","answers":[{"question_id":"approval","selected_options":[{"id":"allow","label":"Allow"}]}]}`
+
+func AskAnswerJSON(val string) string {
+	return `{"schema":"ask.result.v1","id":"ask-1","status":"answered","answers":[{"question_id":"question_0","custom_input":"` + val + `"}]}`
+}
+
+func Must(t testing.TB, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func MustV[T any](v T, err error) func(testing.TB) T {
+	return func(t testing.TB) T {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+}
+
+func StdTools(names ...string) []external.Tool {
+	if len(names) == 0 {
+		names = []string{"ask", "write_note"}
+	}
+	out := make([]external.Tool, len(names))
+	for i, name := range names {
+		out[i] = external.Tool{Name: name, Description: name, Schema: json.RawMessage(`{"type":"object"}`)}
+	}
+	return out
+}
+
+func OneShotSteer(ctx context.Context, msg string, onInterrupt func()) (context.Context, *bool) {
+	changed := make(chan struct{}, 1)
+	changed <- struct{}{}
+	sent, delivered := false, false
+	return external.WithSteering(ctx, &external.Steering{
+		Changed: changed,
+		Next: func(context.Context) (external.Guidance, bool, error) {
+			if sent {
+				return external.Guidance{}, false, nil
+			}
+			sent = true
+			return external.Guidance{Request: agentchat.ChatRequest{CommandID: "g1", Message: msg}, Count: 1}, true, nil
+		},
+		Delivered: func(external.Guidance) { delivered = true },
+		Interrupt: onInterrupt,
+	}), &delivered
+}
 
 // SubprocessArgs returns the CLI arguments after "--" inside a fake CLI test helper.
 func SubprocessArgs() []string {
@@ -64,9 +117,7 @@ func WriteImage(t testing.TB, dir, name string, w, h int) agentschema.Attachment
 	t.Helper()
 	data := TestPNG(w, h)
 	path := filepath.Join(dir, name)
-	if err := os.WriteFile(path, data, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	Must(t, os.WriteFile(path, data, 0o600))
 	sum := sha256.Sum256(data)
 	return agentschema.Attachment{ID: "att-" + name, Name: name, Path: "attachments/" + name, RuntimePath: path, MediaType: "image/png", Size: int64(len(data)), SHA256: hex.EncodeToString(sum[:])}
 }
@@ -166,9 +217,7 @@ func RunAdapterContract(t *testing.T, c Contract) {
 				t.Fatalf("Models() = %+v, %v", m, err)
 			}
 		}
-		if err := client.Close(); err != nil {
-			t.Fatalf("Close() = %v", err)
-		}
+		Must(t, client.Close())
 		if st := client.Status(); st.Status != "unavailable" || st.ReasonKey != "agentRuntime.connectionLost" {
 			t.Fatalf("Status after Close = %+v", st)
 		}

@@ -1,6 +1,7 @@
 package config
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -51,26 +52,11 @@ const (
 	AgentToolLoreWrite       = "lore_write"
 	AgentToolImageGeneration = "image_generation"
 
-	DefaultContextCompactionRetainedTurns          = 1
-	MaxContextCompactionRetainedTurns              = 30
-	DefaultContextCompactionTargetMinRatio         = 0.05
-	DefaultContextCompactionTargetMaxRatio         = 0.20
-	AgentContextCompactionStrategyCheckpointFork   = "checkpoint_fork"
-	DefaultContextCompactionThreshold              = 0.85
 	DefaultContextCompactionRecoveryBand           = 0.80
 	DefaultContextCompactionMaxConsecutiveFailures = 3
 	MaxCheckpointGuidanceRunes                     = 1000
-
-	DefaultAgentContextMaxFragmentBytes      = 256 * 1024
-	DefaultAgentContextMaxTotalInjectedBytes = 4 * 1024 * 1024
-	DefaultAgentContextMaxFragments          = 256
-	DefaultAgentContextMaxMetadataFieldBytes = 4 * 1024
-	DefaultAgentContextMaxProviderInputBytes = 4 * 1024 * 1024
-	MaxAgentContextFragmentBytes             = 16 * 1024 * 1024
-	MaxAgentContextTotalInjectedBytes        = 64 * 1024 * 1024
-	MaxAgentContextFragments                 = 4096
-	MaxAgentContextMetadataFieldBytes        = 64 * 1024
-	MaxAgentContextProviderInputBytes        = 64 * 1024 * 1024
+	DefaultAgentContextMaxProviderInputBytes       = 4 << 20
+	MaxAgentContextFragmentBytes                   = 16 << 20
 
 	AgentSkillPolicyManaged   = "managed"
 	AgentSkillPolicyExplicit  = "explicit"
@@ -104,51 +90,29 @@ type AgentKindSlots[T any] struct {
 func (s *AgentKindSlots[T]) allPtrs() [8]*T {
 	return [8]*T{&s.Default, &s.General, &s.IDE, &s.InteractiveStory, &s.ConfigManager, &s.VersionSummary, &s.ToolAgent, &s.Image}
 }
-
 func (s *AgentKindSlots[T]) slotPtr(kind string) *T {
-	ptrs := s.allPtrs()
-	for i, name := range agentSlotNames {
-		if name != AgentKindConfigManager && name == kind {
-			return ptrs[i]
-		}
+	if i := slices.Index(agentSlotNames[:], kind); i >= 0 && kind != AgentKindConfigManager {
+		return s.allPtrs()[i]
 	}
 	return nil
 }
-
-func (s AgentKindSlots[T]) activeSlot(kind string) T {
-	if kind != "default" {
-		if ptr := s.slotPtr(kind); ptr != nil {
-			return *ptr
-		}
+func (s AgentKindSlots[T]) activeSlot(kind string) (zero T) {
+	if p := s.slotPtr(kind); kind != "default" && p != nil {
+		return *p
 	}
-	var zero T
 	return zero
 }
-
 func (s *AgentKindSlots[T]) setActiveSlot(kind string, value T) {
-	if kind != "default" {
-		if ptr := s.slotPtr(kind); ptr != nil {
-			*ptr = value
-		}
+	if p := s.slotPtr(kind); kind != "default" && p != nil {
+		*p = value
 	}
 }
-
-func mergeAgentSlots[T any](parent, child AgentKindSlots[T], merge func(T, T) T) AgentKindSlots[T] {
-	var out AgentKindSlots[T]
-	dp, pp, cp := out.allPtrs(), parent.allPtrs(), child.allPtrs()
-	for i := range dp {
-		*dp[i] = merge(*pp[i], *cp[i])
+func mergeAgentSlots[T any](parent, child AgentKindSlots[T], merge func(T, T) T) (out AgentKindSlots[T]) {
+	for i, p := range out.allPtrs() {
+		*p = merge(*parent.allPtrs()[i], *child.allPtrs()[i])
 	}
 	return out
 }
-
-func mapAgentSlots[T any](s AgentKindSlots[T], fn func(T) T) AgentKindSlots[T] {
-	for _, p := range s.allPtrs() {
-		*p = fn(*p)
-	}
-	return s
-}
-
 func replaceActiveAgentSlots[T any](dst *AgentKindSlots[T], src AgentKindSlots[T]) {
 	cm := dst.ConfigManager
 	*dst = src
@@ -183,20 +147,16 @@ var (
 )
 
 func AgentKindDefinitions() []AgentKindDefinition {
-	out := make([]AgentKindDefinition, len(agentKindRegistry))
-	for i, d := range agentKindRegistry {
-		d.ToolCapabilities = slices.Clone(d.ToolCapabilities)
-		out[i] = d
+	out := slices.Clone(agentKindRegistry)
+	for i := range out {
+		out[i].ToolCapabilities = slices.Clone(out[i].ToolCapabilities)
 	}
 	return out
 }
-
 func LookupAgentKind(kind string) (AgentKindDefinition, bool) {
-	if def, ok := findByID(agentKindRegistry, kind, func(d AgentKindDefinition) string { return d.Kind }); ok {
-		def.ToolCapabilities = slices.Clone(def.ToolCapabilities)
-		return def, true
-	}
-	return AgentKindDefinition{}, false
+	def, ok := findByID(agentKindRegistry, kind, func(d AgentKindDefinition) string { return d.Kind })
+	def.ToolCapabilities = slices.Clone(def.ToolCapabilities)
+	return def, ok
 }
 
 type AgentContractDefinition struct {
@@ -220,158 +180,6 @@ func LookupAgentContract(id string) (AgentContractDefinition, bool) {
 func AgentContractForRuntimeKind(kind string) (AgentContractDefinition, bool) {
 	return findByID(agentContractRegistry, strings.TrimSpace(kind), func(d AgentContractDefinition) string { return d.RuntimeKind })
 }
-func IsReservedAgentID(id string) bool {
-	return slices.Contains(agentSlotNames[1:], strings.TrimSpace(id))
-}
-
-type AgentToolCapability struct {
-	Source, TitleKey, DescriptionKey string
-	Descriptor                       AgentToolDescriptorSummary
-	toolNames, windowsToolNames      []string
-	toolDescriptors                  map[string]AgentToolDescriptorSummary
-	runtimeAvailability, noSubAgent  bool
-	runtimeResultLimits              map[string]struct{}
-}
-
-type toolCapFlag uint8
-
-const (
-	capRuntime toolCapFlag = 1 << iota
-	capNoSub
-	capLimitAll
-)
-
-var agentToolCapabilities = func() []AgentToolCapability {
-	type spec struct {
-		source, key     string
-		tools, winTools []string
-		flags           toolCapFlag
-		limitOnly       []string
-		desc            agenttool.ToolDescriptor
-		overrides       map[string]agenttool.ToolDescriptor
-	}
-	mk := func(src agenttool.ToolSource, exec agenttool.ToolExecutionClass, mut agenttool.ToolMutationScope, post agenttool.ToolPostCheckPolicy, rec agenttool.ToolRecoveryClass, steer agenttool.SteeringPolicy, pres agenttool.ToolPresentationKind) agenttool.ToolDescriptor {
-		ret := agentschema.ToolResultDeferred
-		if mut != agenttool.ToolMutationNone || rec == agenttool.ToolRecoveryNonIdempotent {
-			ret = agentschema.ToolResultProtected
-		}
-		return agenttool.ToolDescriptor{
-			Source: src, Execution: exec, MutationScope: mut, PostCheck: post, Recovery: rec,
-			ResultProjection: agentschema.ToolResultBoundedModelContext, ResultRetention: ret,
-			Steering: steer, MaxResultBytes: 128 << 10, Presentation: agenttool.UniformToolPresentation(pres),
-		}
-	}
-	rd := func(src agenttool.ToolSource, pres agenttool.ToolPresentationKind, rk agentschema.ToolResultRecoveryKind) agenttool.ToolDescriptor {
-		d := mk(src, agenttool.ToolExecutionParallelRead, agenttool.ToolMutationNone, agenttool.ToolPostCheckNone, agenttool.ToolRecoveryReadOnly, agenttool.SteeringFinishCurrent, pres)
-		d.ResultRecoveryKind = rk
-		return d
-	}
-	webRd := func(pres agenttool.ToolPresentationKind, rk agentschema.ToolResultRecoveryKind, ret agentschema.ToolResultRetentionMode) agenttool.ToolDescriptor {
-		d := rd(agenttool.ToolSourceWeb, pres, rk)
-		d.Steering, d.ResultRetention = agenttool.SteeringInterruptibleWait, ret
-		return d
-	}
-	wr := func(src agenttool.ToolSource, rec agenttool.ToolRecoveryClass, pres agenttool.ToolPresentationKind) agenttool.ToolDescriptor {
-		return mk(src, agenttool.ToolExecutionWorkspaceExclusive, agenttool.ToolMutationWorkspace, agenttool.ToolPostCheckWorkspaceChange, rec, agenttool.SteeringFinishCurrent, pres)
-	}
-	prot := func(exec agenttool.ToolExecutionClass, rec agenttool.ToolRecoveryClass, steer agenttool.SteeringPolicy, pres agenttool.ToolPresentationKind, maxBytes int) agenttool.ToolDescriptor {
-		d := mk(agenttool.ToolSourceOther, exec, agenttool.ToolMutationNone, agenttool.ToolPostCheckNone, rec, steer, pres)
-		d.ResultRetention, d.MaxResultBytes = agentschema.ToolResultProtected, maxBytes
-		return d
-	}
-	mustSum := func(d agenttool.ToolDescriptor) AgentToolDescriptorSummary {
-		s, err := SummarizeAgentToolDescriptor(d)
-		if err != nil {
-			panic(err)
-		}
-		return s
-	}
-	specs := []spec{
-		{AgentToolFilesystemRead, "filesystemRead", []string{"read", "glob", "grep"}, nil, capLimitAll, nil,
-			rd(agenttool.ToolSourceRead, agenttool.ToolPresentationGeneric, agentschema.ToolResultRecoveryRead),
-			map[string]agenttool.ToolDescriptor{
-				"glob": rd(agenttool.ToolSourceRead, agenttool.ToolPresentationGeneric, agentschema.ToolResultRecoveryRerun),
-				"grep": rd(agenttool.ToolSourceRead, agenttool.ToolPresentationSearch, agentschema.ToolResultRecoveryRerun),
-			}},
-		{AgentToolWorkspaceWrite, "workspaceWrite", []string{"write", "edit"}, nil, capLimitAll, nil,
-			wr(agenttool.ToolSourceWrite, agenttool.ToolRecoveryReconcilable, agenttool.ToolPresentationFile), nil},
-		{AgentToolShell, "shell", []string{"bash"}, []string{"pwsh"}, capRuntime | capLimitAll, nil,
-			mk(agenttool.ToolSourceShell, agenttool.ToolExecutionWorkspaceExclusive, agenttool.ToolMutationExternal, agenttool.ToolPostCheckExternalReceipt, agenttool.ToolRecoveryNonIdempotent, agenttool.SteeringFinishCurrent, agenttool.ToolPresentationTerminal), nil},
-		{AgentToolWebSearch, "webSearch", []string{"web_search"}, nil, 0, nil,
-			webRd(agenttool.ToolPresentationSearch, agentschema.ToolResultRecoveryRerun, agentschema.ToolResultDeferred), nil},
-		{AgentToolWebFetch, "webFetch", []string{"web_fetch"}, nil, 0, nil,
-			webRd(agenttool.ToolPresentationWeb, agentschema.ToolResultRecoveryRefetch, agentschema.ToolResultEagerCandidate), nil},
-		{AgentToolBrowser, "browser", []string{"browser"}, nil, capRuntime | capLimitAll, nil,
-			mk(agenttool.ToolSourceWeb, agenttool.ToolExecutionSessionExclusive, agenttool.ToolMutationExternal, agenttool.ToolPostCheckExternalReceipt, agenttool.ToolRecoveryNonIdempotent, agenttool.SteeringFinishCurrent, agenttool.ToolPresentationBrowser), nil},
-		{AgentToolAsk, "ask", []string{"ask"}, nil, capRuntime | capNoSub, nil,
-			prot(agenttool.ToolExecutionInteractiveWait, agenttool.ToolRecoveryReadOnly, agenttool.SteeringInterruptibleWait, agenttool.ToolPresentationInteraction, 256<<10), nil},
-		{AgentToolTodo, "todo", []string{"todo"}, nil, capNoSub, nil,
-			mk(agenttool.ToolSourceWrite, agenttool.ToolExecutionSessionExclusive, agenttool.ToolMutationSession, agenttool.ToolPostCheckSessionState, agenttool.ToolRecoveryIdempotent, agenttool.SteeringFinishCurrent, agenttool.ToolPresentationTodo), nil},
-		{AgentToolSkills, "skills", []string{"skill", "read"}, nil, capRuntime, []string{"read"},
-			rd(agenttool.ToolSourceOther, agenttool.ToolPresentationGeneric, agentschema.ToolResultRecoveryRerun),
-			map[string]agenttool.ToolDescriptor{"read": rd(agenttool.ToolSourceRead, agenttool.ToolPresentationGeneric, agentschema.ToolResultRecoveryRead)}},
-		{AgentToolDelegation, "delegation", []string{"send", "await", "list_agents"}, nil, capRuntime | capNoSub | capLimitAll, nil,
-			prot(agenttool.ToolExecutionChild, agenttool.ToolRecoveryReconcilable, agenttool.SteeringFinishCurrent, agenttool.ToolPresentationDelegation, 128<<10),
-			map[string]agenttool.ToolDescriptor{
-				"await":       prot(agenttool.ToolExecutionInteractiveWait, agenttool.ToolRecoveryReadOnly, agenttool.SteeringInterruptibleWait, agenttool.ToolPresentationDelegation, 128<<10),
-				"list_agents": rd(agenttool.ToolSourceOther, agenttool.ToolPresentationDelegation, agentschema.ToolResultRecoveryRerun),
-			}},
-		{AgentToolScript, "script", []string{"script"}, nil, capLimitAll, nil,
-			prot(agenttool.ToolExecutionChild, agenttool.ToolRecoveryNonIdempotent, agenttool.SteeringFinishCurrent, agenttool.ToolPresentationScript, 128<<10), nil},
-		{AgentToolTrajectory, "trajectory", []string{"read"}, nil, capRuntime | capNoSub | capLimitAll, nil,
-			rd(agenttool.ToolSourceRead, agenttool.ToolPresentationFile, agentschema.ToolResultRecoveryRead), nil},
-		{AgentToolConfigRead, "configRead", []string{"config_read"}, nil, capLimitAll, nil,
-			rd(agenttool.ToolSourceRead, agenttool.ToolPresentationGeneric, agentschema.ToolResultRecoveryRerun), nil},
-		{AgentToolConfigApply, "configApply", []string{"config_apply"}, nil, capLimitAll, nil,
-			mk(agenttool.ToolSourceWrite, agenttool.ToolExecutionConfigExclusive, agenttool.ToolMutationConfig, agenttool.ToolPostCheckConfigRevision, agenttool.ToolRecoveryReconcilable, agenttool.SteeringFinishCurrent, agenttool.ToolPresentationGeneric), nil},
-		{AgentToolEventRead, "eventRead", []string{"read"}, nil, capRuntime | capNoSub | capLimitAll, nil,
-			rd(agenttool.ToolSourceRead, agenttool.ToolPresentationGeneric, agentschema.ToolResultRecoveryRead), nil},
-		{AgentToolLoreRead, "loreRead", []string{"query_lore_items", "list_lore_materials"}, nil, 0, nil,
-			rd(agenttool.ToolSource("denova.lore"), agenttool.ToolPresentationGeneric, agentschema.ToolResultRecoveryRerun), nil},
-		{AgentToolLoreWrite, "loreWrite", []string{"write_lore_items"}, nil, 0, nil,
-			wr(agenttool.ToolSource("denova.lore"), agenttool.ToolRecoveryReconcilable, agenttool.ToolPresentationFile), nil},
-		{AgentToolImageGeneration, "imageGeneration", []string{"generate_image"}, nil, 0, nil,
-			wr(agenttool.ToolSourceImage, agenttool.ToolRecoveryNonIdempotent, agenttool.ToolPresentationImage), nil},
-	}
-	out := make([]AgentToolCapability, 0, len(specs))
-	for _, s := range specs {
-		allNames, sum := append(slices.Clone(s.tools), s.winTools...), mustSum(s.desc)
-		descs := make(map[string]AgentToolDescriptorSummary, len(allNames))
-		for _, n := range allNames {
-			descs[n] = sum
-		}
-		for n, d := range s.overrides {
-			descs[n] = mustSum(d)
-		}
-		limitNames := s.limitOnly
-		if s.flags&capLimitAll != 0 {
-			limitNames = allNames
-		}
-		var limits map[string]struct{}
-		if len(limitNames) > 0 {
-			limits = make(map[string]struct{}, len(limitNames))
-			for _, n := range limitNames {
-				limits[n] = struct{}{}
-			}
-		}
-		out = append(out, AgentToolCapability{
-			Source: s.source, TitleKey: "agents.tool." + s.key + ".title", DescriptionKey: "agents.tool." + s.key + ".subtitle",
-			Descriptor: sum, toolNames: slices.Clone(s.tools), windowsToolNames: slices.Clone(s.winTools),
-			toolDescriptors: descs, runtimeAvailability: s.flags&capRuntime != 0, noSubAgent: s.flags&capNoSub != 0, runtimeResultLimits: limits,
-		})
-	}
-	return out
-}()
-
-func AgentToolCapabilities() []AgentToolCapability {
-	out := make([]AgentToolCapability, len(agentToolCapabilities))
-	for i, c := range agentToolCapabilities {
-		c.toolNames, c.windowsToolNames = slices.Clone(c.toolNames), slices.Clone(c.windowsToolNames)
-		c.toolDescriptors, c.runtimeResultLimits = maps.Clone(c.toolDescriptors), maps.Clone(c.runtimeResultLimits)
-		out[i] = c
-	}
-	return out
-}
 
 type AgentToolDescriptorSummary struct {
 	Source             agenttool.ToolSource                `json:"source"`
@@ -387,6 +195,71 @@ type AgentToolDescriptorSummary struct {
 	CallPresentation   agenttool.ToolPresentationKind      `json:"call_presentation"`
 	ResultPresentation agenttool.ToolPresentationKind      `json:"result_presentation"`
 }
+type AgentToolCapability struct {
+	Source, TitleKey, DescriptionKey string
+	Descriptor                       AgentToolDescriptorSummary
+	tools, winTools, limitOnly       []string
+	overrides                        map[string]AgentToolDescriptorSummary
+	flags                            uint8 // 1=runtimeAvailability, 2=noSubAgent, 4=limitAll
+}
+
+const (
+	capRuntime uint8 = 1 << iota
+	capNoSub
+	capLimitAll
+)
+
+var agentToolCapabilities = func() []AgentToolCapability {
+	mk := func(src agenttool.ToolSource, exec agenttool.ToolExecutionClass, mut agenttool.ToolMutationScope, post agenttool.ToolPostCheckPolicy, rec agenttool.ToolRecoveryClass, steer agenttool.SteeringPolicy, pres agenttool.ToolPresentationKind, ret agentschema.ToolResultRetentionMode, rk agentschema.ToolResultRecoveryKind, maxB int) AgentToolDescriptorSummary {
+		return AgentToolDescriptorSummary{src, exec, mut, post, rec, rk, agentschema.ToolResultBoundedModelContext, ret, steer, maxB, pres, pres}
+	}
+	rd := func(src agenttool.ToolSource, pres agenttool.ToolPresentationKind, rk agentschema.ToolResultRecoveryKind) AgentToolDescriptorSummary {
+		return mk(src, agenttool.ToolExecutionParallelRead, agenttool.ToolMutationNone, agenttool.ToolPostCheckNone, agenttool.ToolRecoveryReadOnly, agenttool.SteeringFinishCurrent, pres, agentschema.ToolResultDeferred, rk, 128<<10)
+	}
+	wr := func(src agenttool.ToolSource, rec agenttool.ToolRecoveryClass, pres agenttool.ToolPresentationKind) AgentToolDescriptorSummary {
+		return mk(src, agenttool.ToolExecutionWorkspaceExclusive, agenttool.ToolMutationWorkspace, agenttool.ToolPostCheckWorkspaceChange, rec, agenttool.SteeringFinishCurrent, pres, agentschema.ToolResultProtected, "", 128<<10)
+	}
+	prot := func(exec agenttool.ToolExecutionClass, rec agenttool.ToolRecoveryClass, steer agenttool.SteeringPolicy, pres agenttool.ToolPresentationKind, maxB int) AgentToolDescriptorSummary {
+		return mk(agenttool.ToolSourceOther, exec, agenttool.ToolMutationNone, agenttool.ToolPostCheckNone, rec, steer, pres, agentschema.ToolResultProtected, "", maxB)
+	}
+	cap := func(source, key string, tools, winTools, limitOnly []string, flags uint8, desc AgentToolDescriptorSummary, ov map[string]AgentToolDescriptorSummary) AgentToolCapability {
+		return AgentToolCapability{source, "agents.tool." + key + ".title", "agents.tool." + key + ".subtitle", desc, tools, winTools, limitOnly, ov, flags}
+	}
+	return []AgentToolCapability{
+		cap(AgentToolFilesystemRead, "filesystemRead", []string{"read", "glob", "grep"}, nil, nil, capLimitAll,
+			rd(agenttool.ToolSourceRead, agenttool.ToolPresentationGeneric, agentschema.ToolResultRecoveryRead),
+			map[string]AgentToolDescriptorSummary{
+				"glob": rd(agenttool.ToolSourceRead, agenttool.ToolPresentationGeneric, agentschema.ToolResultRecoveryRerun),
+				"grep": rd(agenttool.ToolSourceRead, agenttool.ToolPresentationSearch, agentschema.ToolResultRecoveryRerun),
+			}),
+		cap(AgentToolWorkspaceWrite, "workspaceWrite", []string{"write", "edit"}, nil, nil, capLimitAll, wr(agenttool.ToolSourceWrite, agenttool.ToolRecoveryReconcilable, agenttool.ToolPresentationFile), nil),
+		cap(AgentToolShell, "shell", []string{"bash"}, []string{"pwsh"}, nil, capRuntime|capLimitAll, mk(agenttool.ToolSourceShell, agenttool.ToolExecutionWorkspaceExclusive, agenttool.ToolMutationExternal, agenttool.ToolPostCheckExternalReceipt, agenttool.ToolRecoveryNonIdempotent, agenttool.SteeringFinishCurrent, agenttool.ToolPresentationTerminal, agentschema.ToolResultProtected, "", 128<<10), nil),
+		cap(AgentToolWebSearch, "webSearch", []string{"web_search"}, nil, nil, 0, mk(agenttool.ToolSourceWeb, agenttool.ToolExecutionParallelRead, agenttool.ToolMutationNone, agenttool.ToolPostCheckNone, agenttool.ToolRecoveryReadOnly, agenttool.SteeringInterruptibleWait, agenttool.ToolPresentationSearch, agentschema.ToolResultDeferred, agentschema.ToolResultRecoveryRerun, 128<<10), nil),
+		cap(AgentToolWebFetch, "webFetch", []string{"web_fetch"}, nil, nil, 0, mk(agenttool.ToolSourceWeb, agenttool.ToolExecutionParallelRead, agenttool.ToolMutationNone, agenttool.ToolPostCheckNone, agenttool.ToolRecoveryReadOnly, agenttool.SteeringInterruptibleWait, agenttool.ToolPresentationWeb, agentschema.ToolResultEagerCandidate, agentschema.ToolResultRecoveryRefetch, 128<<10), nil),
+		cap(AgentToolBrowser, "browser", []string{"browser"}, nil, nil, capRuntime|capLimitAll, mk(agenttool.ToolSourceWeb, agenttool.ToolExecutionSessionExclusive, agenttool.ToolMutationExternal, agenttool.ToolPostCheckExternalReceipt, agenttool.ToolRecoveryNonIdempotent, agenttool.SteeringFinishCurrent, agenttool.ToolPresentationBrowser, agentschema.ToolResultProtected, "", 128<<10), nil),
+		cap(AgentToolAsk, "ask", []string{"ask"}, nil, nil, capRuntime|capNoSub, prot(agenttool.ToolExecutionInteractiveWait, agenttool.ToolRecoveryReadOnly, agenttool.SteeringInterruptibleWait, agenttool.ToolPresentationInteraction, 256<<10), nil),
+		cap(AgentToolTodo, "todo", []string{"todo"}, nil, nil, capNoSub, mk(agenttool.ToolSourceWrite, agenttool.ToolExecutionSessionExclusive, agenttool.ToolMutationSession, agenttool.ToolPostCheckSessionState, agenttool.ToolRecoveryIdempotent, agenttool.SteeringFinishCurrent, agenttool.ToolPresentationTodo, agentschema.ToolResultProtected, "", 128<<10), nil),
+		cap(AgentToolSkills, "skills", []string{"skill", "read"}, nil, []string{"read"}, capRuntime,
+			rd(agenttool.ToolSourceOther, agenttool.ToolPresentationGeneric, agentschema.ToolResultRecoveryRerun),
+			map[string]AgentToolDescriptorSummary{"read": rd(agenttool.ToolSourceRead, agenttool.ToolPresentationGeneric, agentschema.ToolResultRecoveryRead)}),
+		cap(AgentToolDelegation, "delegation", []string{"send", "await", "list_agents"}, nil, nil, capRuntime|capNoSub|capLimitAll,
+			prot(agenttool.ToolExecutionChild, agenttool.ToolRecoveryReconcilable, agenttool.SteeringFinishCurrent, agenttool.ToolPresentationDelegation, 128<<10),
+			map[string]AgentToolDescriptorSummary{
+				"await":       prot(agenttool.ToolExecutionInteractiveWait, agenttool.ToolRecoveryReadOnly, agenttool.SteeringInterruptibleWait, agenttool.ToolPresentationDelegation, 128<<10),
+				"list_agents": rd(agenttool.ToolSourceOther, agenttool.ToolPresentationDelegation, agentschema.ToolResultRecoveryRerun),
+			}),
+		cap(AgentToolScript, "script", []string{"script"}, nil, nil, capLimitAll, prot(agenttool.ToolExecutionChild, agenttool.ToolRecoveryNonIdempotent, agenttool.SteeringFinishCurrent, agenttool.ToolPresentationScript, 128<<10), nil),
+		cap(AgentToolTrajectory, "trajectory", []string{"read"}, nil, nil, capRuntime|capNoSub|capLimitAll, rd(agenttool.ToolSourceRead, agenttool.ToolPresentationFile, agentschema.ToolResultRecoveryRead), nil),
+		cap(AgentToolConfigRead, "configRead", []string{"config_read"}, nil, nil, capLimitAll, rd(agenttool.ToolSourceRead, agenttool.ToolPresentationGeneric, agentschema.ToolResultRecoveryRerun), nil),
+		cap(AgentToolConfigApply, "configApply", []string{"config_apply"}, nil, nil, capLimitAll, mk(agenttool.ToolSourceWrite, agenttool.ToolExecutionConfigExclusive, agenttool.ToolMutationConfig, agenttool.ToolPostCheckConfigRevision, agenttool.ToolRecoveryReconcilable, agenttool.SteeringFinishCurrent, agenttool.ToolPresentationGeneric, agentschema.ToolResultProtected, "", 128<<10), nil),
+		cap(AgentToolEventRead, "eventRead", []string{"read"}, nil, nil, capRuntime|capNoSub|capLimitAll, rd(agenttool.ToolSourceRead, agenttool.ToolPresentationGeneric, agentschema.ToolResultRecoveryRead), nil),
+		cap(AgentToolLoreRead, "loreRead", []string{"query_lore_items", "list_lore_materials"}, nil, nil, 0, rd(agenttool.ToolSource("denova.lore"), agenttool.ToolPresentationGeneric, agentschema.ToolResultRecoveryRerun), nil),
+		cap(AgentToolLoreWrite, "loreWrite", []string{"write_lore_items"}, nil, nil, 0, wr(agenttool.ToolSource("denova.lore"), agenttool.ToolRecoveryReconcilable, agenttool.ToolPresentationFile), nil),
+		cap(AgentToolImageGeneration, "imageGeneration", []string{"generate_image"}, nil, nil, 0, wr(agenttool.ToolSourceImage, agenttool.ToolRecoveryNonIdempotent, agenttool.ToolPresentationImage), nil),
+	}
+}()
+
+func AgentToolCapabilities() []AgentToolCapability { return slices.Clone(agentToolCapabilities) }
 
 type AgentToolCapabilityCatalogEntry struct {
 	Capability           string                                `json:"capability"`
@@ -397,14 +270,13 @@ type AgentToolCapabilityCatalogEntry struct {
 	ToolDescriptors      map[string]AgentToolDescriptorSummary `json:"tool_descriptors"`
 	AvailableToSubAgents bool                                  `json:"available_to_subagents"`
 }
-
 type AgentToolAvailability string
 
 const (
 	AgentToolAvailabilityAvailable       AgentToolAvailability = "available"
 	AgentToolAvailabilityRuntimeCheck    AgentToolAvailability = "runtime_check"
 	AgentToolAvailabilityUnavailable     AgentToolAvailability = "unavailable"
-	AgentToolUnavailableDisabledByPolicy                       = "agents.tool.unavailable.disabledByPolicy"
+	agentToolUnavailableDisabledByPolicy                       = "agents.tool.unavailable.disabledByPolicy"
 )
 
 type ResolvedAgentToolCapability struct {
@@ -428,70 +300,41 @@ func ResolveAgentToolManifestForGOOS(settings ResolvedAgentToolSettings, agentKi
 		return []ResolvedAgentToolCapability{}
 	}
 	limit := 0
-	for _, v := range maxResultBytes {
-		if v > 0 {
-			limit = v
-			break
-		}
+	if i := slices.IndexFunc(maxResultBytes, func(v int) bool { return v > 0 }); i >= 0 {
+		limit = maxResultBytes[i]
 	}
 	out := make([]ResolvedAgentToolCapability, 0, len(def.ToolCapabilities))
 	for _, src := range def.ToolCapabilities {
-		if c, found := findByID(agentToolCapabilities, src, func(c AgentToolCapability) string { return c.Source }); found {
-			allowed, avail, reason := AgentToolAllowed(settings, c.Source), AgentToolAvailabilityAvailable, ""
+		if c, ok := findByID(agentToolCapabilities, src, func(c AgentToolCapability) string { return c.Source }); ok {
+			allowed, avail, reason := settings[c.Source], AgentToolAvailabilityAvailable, ""
 			if !allowed {
-				avail, reason = AgentToolAvailabilityUnavailable, AgentToolUnavailableDisabledByPolicy
-			} else if c.runtimeAvailability {
+				avail, reason = AgentToolAvailabilityUnavailable, agentToolUnavailableDisabledByPolicy
+			} else if c.flags&capRuntime != 0 {
 				avail = AgentToolAvailabilityRuntimeCheck
 			}
-			out = append(out, ResolvedAgentToolCapability{
-				AgentToolCapabilityCatalogEntry: catalogEntryForCapability(c, goos, limit),
-				Allowed:                         allowed, Availability: avail, UnavailableReasonKey: reason,
-			})
+			out = append(out, ResolvedAgentToolCapability{catalogEntryForCapability(c, goos, limit), allowed, avail, reason})
 		}
 	}
 	return out
 }
 
-func ResolveAgentToolManifestsForGOOS(cfg *Config, goos string) map[string][]ResolvedAgentToolCapability {
-	limit := DefaultAgentToolResultLimitKB * 1024
-	if cfg != nil && cfg.AgentToolResultLimitKB > 0 {
-		limit = cfg.AgentToolResultLimitKB * 1024
-	}
-	result := make(map[string][]ResolvedAgentToolCapability, len(agentKindRegistry))
-	for _, def := range agentKindRegistry {
-		result[def.Kind] = ResolveAgentToolManifestForGOOS(ResolveAgentTools(cfg, def.Kind), def.Kind, goos, limit)
-	}
-	return result
-}
-
-func AgentToolAllowed(settings ResolvedAgentToolSettings, source string) bool {
-	_, ok := findByID(agentToolCapabilities, source, func(c AgentToolCapability) string { return c.Source })
-	return ok && settings[source]
-}
-
 func catalogEntryForCapability(c AgentToolCapability, goos string, maxResultBytes int) AgentToolCapabilityCatalogEntry {
-	if goos == "" {
-		goos = runtime.GOOS
+	names, desc := c.tools, c.Descriptor
+	if firstNonEmpty(goos, runtime.GOOS) == "windows" && len(c.winTools) != 0 {
+		names = c.winTools
 	}
-	names := c.toolNames
-	if goos == "windows" && len(c.windowsToolNames) != 0 {
-		names = c.windowsToolNames
-	}
-	desc, toolDescs := c.Descriptor, make(map[string]AgentToolDescriptorSummary, len(names))
+	toolDescs := make(map[string]AgentToolDescriptorSummary, len(names))
 	for _, name := range names {
-		s := c.toolDescriptors[name]
-		if maxResultBytes > 0 && hasKey(c.runtimeResultLimits, name) {
+		s := cmp.Or(c.overrides[name], c.Descriptor)
+		if maxResultBytes > 0 && (c.flags&capLimitAll != 0 || slices.Contains(c.limitOnly, name)) {
 			s.MaxResultBytes = maxResultBytes
 		}
 		toolDescs[name] = s
 	}
-	if maxResultBytes > 0 && len(c.runtimeResultLimits) == len(c.toolDescriptors) {
+	if maxResultBytes > 0 && c.flags&capLimitAll != 0 {
 		desc.MaxResultBytes = maxResultBytes
 	}
-	return AgentToolCapabilityCatalogEntry{
-		Capability: c.Source, TitleKey: c.TitleKey, DescriptionKey: c.DescriptionKey,
-		ToolNames: slices.Clone(names), Descriptor: desc, ToolDescriptors: toolDescs, AvailableToSubAgents: !c.noSubAgent,
-	}
+	return AgentToolCapabilityCatalogEntry{c.Source, c.TitleKey, c.DescriptionKey, slices.Clone(names), desc, toolDescs, c.flags&capNoSub == 0}
 }
 
 func SummarizeAgentToolDescriptor(d agenttool.ToolDescriptor) (AgentToolDescriptorSummary, error) {
@@ -499,13 +342,10 @@ func SummarizeAgentToolDescriptor(d agenttool.ToolDescriptor) (AgentToolDescript
 		return AgentToolDescriptorSummary{}, err
 	}
 	pres, err := d.Presentation.Normalize()
-	if err != nil {
-		return AgentToolDescriptorSummary{}, err
-	}
-	var out AgentToolDescriptorSummary
-	copyMatchingFields(reflect.ValueOf(&out).Elem(), reflect.ValueOf(&d).Elem(), nil)
-	out.CallPresentation, out.ResultPresentation = pres.Call, pres.Result
-	return out, nil
+	return AgentToolDescriptorSummary{
+		d.Source, d.Execution, d.MutationScope, d.PostCheck, d.Recovery, d.ResultRecoveryKind,
+		d.ResultProjection, d.ResultRetention, d.Steering, d.MaxResultBytes, pres.Call, pres.Result,
+	}, err
 }
 
 type AgentToolSettings = AgentKindSlots[AgentToolOverride]
@@ -513,7 +353,8 @@ type AgentToolOverride map[string]bool
 type ResolvedAgentToolSettings map[string]bool
 
 func (settings ResolvedAgentToolSettings) Allows(capability string) bool {
-	return AgentToolAllowed(settings, capability)
+	_, ok := findByID(agentToolCapabilities, capability, func(c AgentToolCapability) string { return c.Source })
+	return ok && settings[capability]
 }
 
 func DefaultAgentToolSettings() AgentToolSettings {
@@ -524,40 +365,31 @@ func DefaultAgentToolSettings() AgentToolSettings {
 		}
 		return m
 	}
-	defaults := set(true, AgentToolFilesystemRead, AgentToolWorkspaceWrite, AgentToolShell, AgentToolWebSearch, AgentToolWebFetch,
-		AgentToolBrowser, AgentToolAsk, AgentToolSkills, AgentToolDelegation, AgentToolScript, AgentToolLoreRead, AgentToolLoreWrite)
-	for _, off := range []string{AgentToolConfigRead, AgentToolTodo, AgentToolConfigApply, AgentToolEventRead, AgentToolImageGeneration} {
-		defaults[off] = false
-	}
-	noTools := func() AgentToolOverride {
-		m := make(AgentToolOverride, len(agentToolCapabilities))
-		for _, c := range agentToolCapabilities {
-			m[c.Source] = false
+	defaultOff := []string{AgentToolConfigRead, AgentToolTodo, AgentToolConfigApply, AgentToolEventRead, AgentToolImageGeneration}
+	defaults, noTools := make(AgentToolOverride, len(agentToolCapabilities)), make(AgentToolOverride, len(agentToolCapabilities))
+	for _, c := range agentToolCapabilities {
+		noTools[c.Source] = false
+		if c.Source != AgentToolTrajectory {
+			defaults[c.Source] = !slices.Contains(defaultOff, c.Source)
 		}
-		return m
 	}
 	return AgentToolSettings{
 		Default: defaults, General: set(true, AgentToolConfigRead, AgentToolConfigApply, AgentToolTrajectory),
 		IDE: set(true, AgentToolConfigRead, AgentToolConfigApply, AgentToolImageGeneration),
 		InteractiveStory: set(false, AgentToolWorkspaceWrite, AgentToolShell, AgentToolWebSearch, AgentToolWebFetch, AgentToolBrowser, AgentToolAsk,
 			AgentToolDelegation, AgentToolScript, AgentToolTrajectory, AgentToolLoreWrite, AgentToolImageGeneration, AgentToolConfigRead, AgentToolConfigApply),
-		VersionSummary: noTools(), ToolAgent: noTools(),
-		Image: mergeBoolMap(noTools(), set(true, AgentToolSkills, AgentToolImageGeneration), nil),
+		VersionSummary: maps.Clone(noTools), ToolAgent: maps.Clone(noTools),
+		Image: mergeBoolMap(noTools, set(true, AgentToolSkills, AgentToolImageGeneration), nil),
 	}
-}
-
-func MergeAgentToolSettings(parent, child AgentToolSettings) AgentToolSettings {
-	return mergeAgentSlots(parent, child, func(p, c AgentToolOverride) AgentToolOverride { return mergeBoolMap(p, c, nil) })
 }
 
 func ResolveAgentTools(cfg *Config, agentKind string) ResolvedAgentToolSettings {
 	settings := DefaultAgentToolSettings()
 	if cfg != nil {
-		settings = MergeAgentToolSettings(settings, cfg.AgentTools)
+		settings = mergeAgentSlots(settings, cfg.AgentTools, func(p, c AgentToolOverride) AgentToolOverride { return mergeBoolMap(p, c, nil) })
 	}
-	override := mergeBoolMap(settings.Default, settings.activeSlot(agentKind), nil)
+	override, resolved := mergeBoolMap(settings.Default, settings.activeSlot(agentKind), nil), make(ResolvedAgentToolSettings, len(agentToolCapabilities))
 	def, registered := LookupAgentKind(agentKind)
-	resolved := make(ResolvedAgentToolSettings, len(agentToolCapabilities))
 	for _, c := range agentToolCapabilities {
 		resolved[c.Source] = registered && slices.Contains(def.ToolCapabilities, c.Source) && override[c.Source]
 	}
@@ -592,18 +424,13 @@ type ResolvedAgentPromptSettings struct {
 	SystemPrompt string `json:"system_prompt"`
 }
 
-func MergeAgentPromptSettings(parent, child AgentPromptSettings) AgentPromptSettings {
-	return mergeAgentSlots(parent, child, mergeAgentPromptOverride)
-}
-
 func ResolveAgentPrompt(cfg *Config, agentKind string) ResolvedAgentPromptSettings {
 	if cfg == nil {
 		return ResolvedAgentPromptSettings{}
 	}
 	o := mergeAgentPromptOverride(cfg.AgentPrompts.Default, cfg.AgentPrompts.activeSlot(agentKind))
-	return ResolvedAgentPromptSettings{FlowPrompt: strings.TrimSpace(o.FlowPrompt), SystemPrompt: strings.TrimSpace(o.SystemPrompt)}
+	return ResolvedAgentPromptSettings{strings.TrimSpace(o.FlowPrompt), strings.TrimSpace(o.SystemPrompt)}
 }
-
 func mergeAgentPromptOverride(parent, child AgentPromptOverride) AgentPromptOverride {
 	if strings.TrimSpace(child.FlowPrompt) != "" {
 		parent.FlowPrompt = child.FlowPrompt
@@ -614,38 +441,19 @@ func mergeAgentPromptOverride(parent, child AgentPromptOverride) AgentPromptOver
 	return parent
 }
 
-func sanitizeAgentPromptSettings(settings AgentPromptSettings) AgentPromptSettings {
-	return mapAgentSlots(settings, func(o AgentPromptOverride) AgentPromptOverride {
-		if strings.TrimSpace(o.FlowPrompt) == "" {
-			o.FlowPrompt = ""
-		}
-		if strings.TrimSpace(o.SystemPrompt) == "" {
-			o.SystemPrompt = ""
-		}
-		return o
-	})
-}
-
 type AgentSkillSettings = AgentKindSlots[AgentSkillOverride]
 type AgentSkillOverride map[string]bool
 
-func MergeAgentSkillSettings(parent, child AgentSkillSettings) AgentSkillSettings {
-	return mergeAgentSlots(parent, child, func(p, c AgentSkillOverride) AgentSkillOverride { return mergeBoolMap(p, c, strings.TrimSpace) })
-}
-
 func ResolveAgentSkillOverrides(cfg *Config, agentKind string) map[string]bool {
-	var s AgentSkillSettings
 	if cfg != nil {
-		s = cfg.AgentSkills
-	}
-	if out := mergeBoolMap(s.Default, s.activeSlot(agentKind), strings.TrimSpace); out != nil {
-		return out
+		if out := mergeBoolMap(cfg.AgentSkills.Default, cfg.AgentSkills.activeSlot(agentKind), strings.TrimSpace); out != nil {
+			return out
+		}
 	}
 	return map[string]bool{}
 }
 
 type AgentContextSettings = AgentKindSlots[AgentContextOverride]
-
 type AgentContextOverride struct {
 	CompactionEnabled        *bool    `toml:"compaction_enabled,omitempty" json:"compaction_enabled,omitempty"`
 	CompactionThreshold      *float64 `toml:"compaction_threshold,omitempty" json:"compaction_threshold,omitempty"`
@@ -657,7 +465,6 @@ type AgentContextOverride struct {
 	MaxMetadataFieldBytes    *int     `toml:"max_metadata_field_bytes,omitempty" json:"max_metadata_field_bytes,omitempty"`
 	MaxProviderInputBytes    *int     `toml:"max_provider_input_bytes,omitempty" json:"max_provider_input_bytes,omitempty"`
 }
-
 type ResolvedAgentContextSettings struct {
 	CompactionEnabled        bool    `json:"compaction_enabled"`
 	CompactionThreshold      float64 `json:"compaction_threshold"`
@@ -670,100 +477,71 @@ type ResolvedAgentContextSettings struct {
 	MaxProviderInputBytes    int     `json:"max_provider_input_bytes"`
 }
 
-var agentContextLimits = [5]struct {
-	name     string
-	def, max int
-}{
-	{"MaxFragmentBytes", DefaultAgentContextMaxFragmentBytes, MaxAgentContextFragmentBytes},
-	{"MaxTotalInjectedBytes", DefaultAgentContextMaxTotalInjectedBytes, MaxAgentContextTotalInjectedBytes},
-	{"MaxFragments", DefaultAgentContextMaxFragments, MaxAgentContextFragments},
-	{"MaxMetadataFieldBytes", DefaultAgentContextMaxMetadataFieldBytes, MaxAgentContextMetadataFieldBytes},
-	{"MaxProviderInputBytes", DefaultAgentContextMaxProviderInputBytes, MaxAgentContextProviderInputBytes},
+var agentContextLimits = [5][2]int{
+	{256 << 10, MaxAgentContextFragmentBytes}, {4 << 20, 64 << 20}, {256, 4096}, {4 << 10, 64 << 10}, {DefaultAgentContextMaxProviderInputBytes, 64 << 20},
 }
 
-func DefaultAgentContextSettings() AgentContextSettings {
-	def := AgentContextOverride{CompactionEnabled: boolPtr(true), CompactionThreshold: floatPtr(DefaultContextCompactionThreshold)}
-	dv := reflect.ValueOf(&def).Elem()
-	for _, spec := range agentContextLimits {
-		dv.FieldByName(spec.name).Set(reflect.ValueOf(intPtr(spec.def)))
+func (o *AgentContextOverride) limitPtrs() [5]**int {
+	return [5]**int{&o.MaxFragmentBytes, &o.MaxTotalInjectedBytes, &o.MaxFragments, &o.MaxMetadataFieldBytes, &o.MaxProviderInputBytes}
+}
+func defaultAgentContextSettings() AgentContextSettings {
+	def := AgentContextOverride{CompactionEnabled: new(true), CompactionThreshold: new(0.85)}
+	for i, p := range def.limitPtrs() {
+		*p = new(agentContextLimits[i][0])
 	}
 	return AgentContextSettings{Default: def}
 }
-
-func MergeAgentContextSettings(parent, child AgentContextSettings) AgentContextSettings {
-	return mergeAgentSlots(parent, child, mergePtrStruct[AgentContextOverride])
-}
-
 func ResolveAgentContext(cfg *Config, agentKind string) ResolvedAgentContextSettings {
-	settings := DefaultAgentContextSettings()
+	settings := defaultAgentContextSettings()
 	if cfg != nil {
-		settings = MergeAgentContextSettings(settings, cfg.AgentContexts)
+		settings = mergeAgentSlots(settings, cfg.AgentContexts, mergePtrStruct[AgentContextOverride])
 	}
 	o := mergePtrStruct(settings.Default, settings.activeSlot(agentKind))
-	res := ResolvedAgentContextSettings{
-		CompactionEnabled:        boolValue(o.CompactionEnabled, true),
-		CompactionThreshold:      normalizedCompactionThreshold(o.CompactionThreshold),
-		CheckpointGuidance:       settingsOptionalString(o.CheckpointGuidance),
-		ToolResultContextEnabled: boolValue(o.ToolResultContextEnabled, isExternalRuntimeAgentKind(agentKind)),
+	guidance := ""
+	if o.CheckpointGuidance != nil {
+		guidance = strings.TrimSpace(*o.CheckpointGuidance)
 	}
-	ov, rv := reflect.ValueOf(&o).Elem(), reflect.ValueOf(&res).Elem()
-	for _, spec := range agentContextLimits {
-		rv.FieldByName(spec.name).SetInt(int64(resolveInt(ov.FieldByName(spec.name).Interface().(*int), spec.def, 1, spec.max)))
+	res := ResolvedAgentContextSettings{
+		CompactionEnabled: boolValue(o.CompactionEnabled, true), CompactionThreshold: normalizedCompactionThreshold(o.CompactionThreshold),
+		CheckpointGuidance: guidance, ToolResultContextEnabled: boolValue(o.ToolResultContextEnabled, isExternalRuntimeAgentKind(agentKind)),
+	}
+	for i, dst := range [5]*int{&res.MaxFragmentBytes, &res.MaxTotalInjectedBytes, &res.MaxFragments, &res.MaxMetadataFieldBytes, &res.MaxProviderInputBytes} {
+		*dst = resolveInt(*o.limitPtrs()[i], agentContextLimits[i][0], 1, agentContextLimits[i][1])
 	}
 	return res
 }
-
-func ResolveAgentContexts(cfg *Config) map[string]ResolvedAgentContextSettings {
-	resolved := make(map[string]ResolvedAgentContextSettings, len(agentKindRegistry))
-	for _, def := range agentKindRegistry {
-		resolved[def.Kind] = ResolveAgentContext(cfg, def.Kind)
-	}
-	return resolved
-}
-
 func sanitizeAgentContextOverride(o AgentContextOverride) AgentContextOverride {
 	if o.CompactionThreshold != nil {
-		o.CompactionThreshold = floatPtr(normalizedCompactionThreshold(o.CompactionThreshold))
+		o.CompactionThreshold = new(normalizedCompactionThreshold(o.CompactionThreshold))
 	}
 	if o.CheckpointGuidance != nil {
-		o.CheckpointGuidance = stringPtr(strings.TrimSpace(*o.CheckpointGuidance))
+		o.CheckpointGuidance = new(strings.TrimSpace(*o.CheckpointGuidance))
 	}
-	ov := reflect.ValueOf(&o).Elem()
-	for _, spec := range agentContextLimits {
-		if f := ov.FieldByName(spec.name); f.Interface().(*int) != nil {
-			f.Set(reflect.ValueOf(intPtr(resolveInt(f.Interface().(*int), spec.def, 1, spec.max))))
+	for i, p := range o.limitPtrs() {
+		if *p != nil {
+			*p = new(resolveInt(*p, agentContextLimits[i][0], 1, agentContextLimits[i][1]))
 		}
 	}
 	return o
 }
-
 func validateSettingsCheckpointGuidance(settings Settings) error {
-	check := func(scope string, value *string) error {
-		if value != nil {
-			if count := utf8.RuneCountInString(strings.TrimSpace(*value)); count > MaxCheckpointGuidanceRunes {
-				return fmt.Errorf("Agent context %s checkpoint_guidance has %d characters; maximum is %d", scope, count, MaxCheckpointGuidanceRunes)
-			}
-		}
-		return nil
-	}
 	for i, p := range settings.AgentContexts.allPtrs() {
-		if err := check(agentSlotNames[i], p.CheckpointGuidance); err != nil {
-			return err
+		if p.CheckpointGuidance != nil && utf8.RuneCountInString(strings.TrimSpace(*p.CheckpointGuidance)) > MaxCheckpointGuidanceRunes {
+			return fmt.Errorf("Agent context %s checkpoint_guidance exceeds %d characters", agentSlotNames[i], MaxCheckpointGuidanceRunes)
 		}
 	}
-	for _, agent := range settings.CustomAgents {
-		if err := check("custom Agent "+agent.ID, agent.RuntimeContext.CheckpointGuidance); err != nil {
-			return err
+	for _, a := range settings.CustomAgents {
+		if a.RuntimeContext.CheckpointGuidance != nil && utf8.RuneCountInString(strings.TrimSpace(*a.RuntimeContext.CheckpointGuidance)) > MaxCheckpointGuidanceRunes {
+			return fmt.Errorf("Agent context custom Agent %s checkpoint_guidance exceeds %d characters", a.ID, MaxCheckpointGuidanceRunes)
 		}
 	}
 	return nil
 }
-
-func normalizedCompactionThreshold(value *float64) float64 {
-	if value == nil {
-		return DefaultContextCompactionThreshold
+func normalizedCompactionThreshold(v *float64) float64 {
+	if v == nil {
+		return 0.85
 	}
-	return min(max(*value, 0.50), 0.98)
+	return min(max(*v, 0.50), 0.98)
 }
 
 type SubAgentConfig struct {
@@ -776,7 +554,6 @@ type SubAgentConfig struct {
 	Model        AgentModelOverride `toml:"model,omitempty" json:"model,omitempty"`
 	Tools        AgentToolOverride  `toml:"tools,omitempty" json:"tools,omitempty"`
 }
-
 type AgentGeneralSubAgentSettings struct {
 	Default          *bool `toml:"default,omitempty" json:"default,omitempty"`
 	General          *bool `toml:"general,omitempty" json:"general,omitempty"`
@@ -785,65 +562,41 @@ type AgentGeneralSubAgentSettings struct {
 	ConfigManager    *bool `toml:"config_manager,omitempty" json:"config_manager,omitempty"`
 }
 
-var subAgentParentKinds = []string{AgentKindGeneral, AgentKindIDE, AgentKindInteractiveStory}
-
-func SubAgentParentKinds() []string { return slices.Clone(subAgentParentKinds) }
+func SubAgentParentKinds() []string { return slices.Clone(agentSlotNames[1:4]) }
 func IsSubAgentParentKind(kind string) bool {
-	return slices.Contains(subAgentParentKinds, strings.TrimSpace(kind))
+	return slices.Contains(agentSlotNames[1:4], strings.TrimSpace(kind))
 }
-func SubAgentEnabled(sub SubAgentConfig) bool { return boolValue(sub.Enabled, true) }
-func DefaultAgentGeneralSubAgentSettings() AgentGeneralSubAgentSettings {
-	return AgentGeneralSubAgentSettings{Default: boolPtr(false), General: boolPtr(true), IDE: boolPtr(true)}
+func SubAgentEnabled(s SubAgentConfig) bool { return boolValue(s.Enabled, true) }
+func SubAgentAllowedForParent(sub SubAgentConfig, parentKind string) bool {
+	return SubAgentEnabled(sub) && IsSubAgentParentKind(parentKind) && slices.Contains(sub.Parents, parentKind)
 }
-func MergeAgentGeneralSubAgentSettings(parent, child AgentGeneralSubAgentSettings) AgentGeneralSubAgentSettings {
-	return mergePtrStruct(parent, child)
-}
-
 func (s *AgentGeneralSubAgentSettings) slotPtr(parentKind string) **bool {
-	switch parentKind {
-	case "default":
-		return &s.Default
-	case AgentKindGeneral:
-		return &s.General
-	case AgentKindIDE:
-		return &s.IDE
-	case AgentKindInteractiveStory:
-		return &s.InteractiveStory
+	if i := slices.Index(agentSlotNames[:4], parentKind); i >= 0 {
+		return [4]**bool{&s.Default, &s.General, &s.IDE, &s.InteractiveStory}[i]
 	}
 	return nil
 }
-
 func GeneralSubAgentEnabled(cfg *Config, parentKind string) bool {
-	settings := DefaultAgentGeneralSubAgentSettings()
+	s := AgentGeneralSubAgentSettings{Default: new(false), General: new(true), IDE: new(true)}
 	if cfg != nil {
-		settings = MergeAgentGeneralSubAgentSettings(settings, cfg.GeneralSubAgents)
+		s = mergePtrStruct(s, cfg.GeneralSubAgents)
 	}
-	if ptr := settings.slotPtr(parentKind); ptr != nil && *ptr != nil {
-		return **ptr
+	if p := s.slotPtr(parentKind); p != nil && *p != nil {
+		return **p
 	}
-	return boolValue(settings.Default, false)
+	return boolValue(s.Default, false)
 }
 
-func MergeSubAgents(parent, child []SubAgentConfig) []SubAgentConfig {
-	if len(child) == 0 {
-		return parent
-	}
-	return mergeNamedSlice(
-		SanitizeSubAgents(parent), SanitizeSubAgents(child),
-		func(s SubAgentConfig) string { return s.ID }, nil,
-		func(p, c SubAgentConfig) SubAgentConfig {
-			overrideTrim(&p.ID, c.ID)
-			overrideTrim(&p.Name, c.Name)
-			overrideTrim(&p.Description, c.Description)
-			overrideTrim(&p.SystemPrompt, c.SystemPrompt)
-			coalescePtr(&p.Enabled, c.Enabled)
-			if c.Parents != nil {
-				p.Parents = c.Parents
-			}
-			p.Model, p.Tools = mergeAgentModelOverride(p.Model, c.Model), mergeBoolMap(p.Tools, c.Tools, nil)
-			return p
-		}, nil,
-	)
+func mergeSubAgents(parent, child []SubAgentConfig) []SubAgentConfig {
+	return mergeNamedSlice(SanitizeSubAgents(parent), SanitizeSubAgents(child), func(s SubAgentConfig) string { return s.ID }, func(p, c SubAgentConfig) SubAgentConfig {
+		overrideTrimFields(&p, c, "ID", "Name", "Description", "SystemPrompt")
+		p.Enabled = cmp.Or(c.Enabled, p.Enabled)
+		if c.Parents != nil {
+			p.Parents = c.Parents
+		}
+		p.Model, p.Tools = mergeAgentModelOverride(p.Model, c.Model), mergeBoolMap(p.Tools, c.Tools, nil)
+		return p
+	}, nil)
 }
 
 func SanitizeSubAgents(subAgents []SubAgentConfig) []SubAgentConfig {
@@ -853,7 +606,7 @@ func SanitizeSubAgents(subAgents []SubAgentConfig) []SubAgentConfig {
 	out, seen := make([]SubAgentConfig, 0, len(subAgents)), make(map[string]bool, len(subAgents))
 	for _, sub := range subAgents {
 		sub.ID = NormalizeSubAgentID(sub.ID)
-		sub.Name, sub.Description, sub.SystemPrompt = strings.TrimSpace(sub.Name), strings.TrimSpace(sub.Description), strings.TrimSpace(sub.SystemPrompt)
+		trimStrings(&sub.Name, &sub.Description, &sub.SystemPrompt)
 		if sub.ID == "" || seen[sub.ID] || sub.Description == "" || sub.SystemPrompt == "" {
 			continue
 		}
@@ -863,11 +616,7 @@ func SanitizeSubAgents(subAgents []SubAgentConfig) []SubAgentConfig {
 			}
 			return ""
 		})
-		if len(sub.Parents) == 0 {
-			sub.Parents = nil
-		}
-		sub.Model, sub.Name = mergeAgentModelOverride(AgentModelOverride{}, sub.Model), firstNonEmpty(sub.Name, sub.ID)
-		seen[sub.ID] = true
+		sub.Model, sub.Name, seen[sub.ID] = mergeAgentModelOverride(AgentModelOverride{}, sub.Model), firstNonEmpty(sub.Name, sub.ID), true
 		out = append(out, sub)
 	}
 	return out
@@ -875,37 +624,27 @@ func SanitizeSubAgents(subAgents []SubAgentConfig) []SubAgentConfig {
 
 func NormalizeSubAgentID(id string) string {
 	var b strings.Builder
-	lastSep := false
 	for _, r := range strings.ToLower(strings.TrimSpace(id)) {
 		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
 			b.WriteRune(r)
-			lastSep = false
-		} else if !lastSep && b.Len() > 0 {
+		} else if s := b.String(); len(s) > 0 && s[len(s)-1] != '-' && s[len(s)-1] != '_' {
 			if r == '_' {
-				b.WriteRune('_')
+				b.WriteByte('_')
 			} else {
 				b.WriteByte('-')
 			}
-			lastSep = true
 		}
 	}
 	return strings.Trim(b.String(), "-_")
 }
 
-func SubAgentAllowedForParent(sub SubAgentConfig, parentKind string) bool {
-	return SubAgentEnabled(sub) && IsSubAgentParentKind(parentKind) && slices.Contains(sub.Parents, parentKind)
-}
-
 func ResolveSubAgentModel(cfg *Config, parentKind string, sub SubAgentConfig) ResolvedModelSettings {
-	resolved := ResolveAgentModel(cfg, parentKind)
+	r := ResolveAgentModel(cfg, parentKind)
 	if cfg == nil {
-		return resolved
+		return r
 	}
 	tmp := *cfg
-	tmp.AgentModels = MergeAgentModelSettings(
-		AgentModelSettings{Default: AgentModelOverride{ProfileID: resolved.ProfileID, Temperature: resolved.Temperature, ThinkingLevel: resolved.ThinkingLevel}},
-		AgentModelSettings{Default: sub.Model},
-	)
+	tmp.AgentModels = AgentModelSettings{Default: mergeAgentModelOverride(AgentModelOverride{r.ProfileID, r.Temperature, r.ThinkingLevel}, sub.Model)}
 	return ResolveAgentModel(&tmp, "")
 }
 
@@ -923,7 +662,6 @@ type AgentSkillPolicy struct {
 	Pinned  []string `toml:"pinned,omitempty" json:"pinned,omitempty"`
 	Blocked []string `toml:"blocked,omitempty" json:"blocked,omitempty"`
 }
-
 type AgentContextBinding struct {
 	ID             string `toml:"id,omitempty" json:"id,omitempty"`
 	Name           string `toml:"name,omitempty" json:"name,omitempty"`
@@ -932,12 +670,10 @@ type AgentContextBinding struct {
 	Content        string `toml:"content,omitempty" json:"content,omitempty"`
 	HardLimitBytes int    `toml:"hard_limit_bytes,omitempty" json:"hard_limit_bytes,omitempty"`
 }
-
 type AgentDelegationPolicy struct {
 	Mode     string   `toml:"mode,omitempty" json:"mode,omitempty"`
 	AgentIDs []string `toml:"agent_ids,omitempty" json:"agent_ids,omitempty"`
 }
-
 type CustomAgentConfig struct {
 	ID                string                `toml:"id,omitempty" json:"id,omitempty"`
 	Name              string                `toml:"name,omitempty" json:"name,omitempty"`
@@ -955,7 +691,6 @@ type CustomAgentConfig struct {
 	Delegation        AgentDelegationPolicy `toml:"delegation,omitempty" json:"delegation,omitempty"`
 	ImageAPIProfileID string                `toml:"image_api_profile_id,omitempty" json:"image_api_profile_id,omitempty"`
 }
-
 type ResolvedAgentDefinition struct {
 	ID              string                `json:"id"`
 	Name            string                `json:"name"`
@@ -969,22 +704,13 @@ type ResolvedAgentDefinition struct {
 	Delegation      AgentDelegationPolicy `json:"delegation"`
 }
 
-func NormalizeCustomAgentID(id string) string     { return NormalizeSubAgentID(id) }
-func CustomAgentEnabled(a CustomAgentConfig) bool { return boolValue(a.Enabled, true) }
+func NormalizeCustomAgentID(id string) string { return NormalizeSubAgentID(id) }
 func CustomAgentRuntimeKind(a CustomAgentConfig) string {
 	d, _ := LookupAgentContract(a.Contract)
 	return d.RuntimeKind
 }
-
-func MergeCustomAgents(parent, child []CustomAgentConfig) []CustomAgentConfig {
-	if len(child) == 0 {
-		return parent
-	}
-	return mergeNamedSlice(
-		SanitizeCustomAgents(parent), SanitizeCustomAgents(child),
-		func(a CustomAgentConfig) string { return a.ID }, nil,
-		func(_, next CustomAgentConfig) CustomAgentConfig { return next }, nil,
-	)
+func mergeCustomAgents(parent, child []CustomAgentConfig) []CustomAgentConfig {
+	return mergeNamedSlice(SanitizeCustomAgents(parent), SanitizeCustomAgents(child), func(a CustomAgentConfig) string { return a.ID }, func(_, next CustomAgentConfig) CustomAgentConfig { return next }, nil)
 }
 
 func SanitizeCustomAgents(agents []CustomAgentConfig) []CustomAgentConfig {
@@ -993,23 +719,34 @@ func SanitizeCustomAgents(agents []CustomAgentConfig) []CustomAgentConfig {
 	}
 	out, seen := make([]CustomAgentConfig, 0, len(agents)), make(map[string]bool, len(agents))
 	for _, item := range agents {
-		if item.ID = NormalizeCustomAgentID(item.ID); item.ID == "" || IsReservedAgentID(item.ID) || seen[item.ID] {
+		if item.ID = NormalizeCustomAgentID(item.ID); item.ID == "" || slices.Contains(agentSlotNames[1:], item.ID) || seen[item.ID] {
 			continue
 		}
-		item.Name, item.Description, item.Contract = strings.TrimSpace(item.Name), strings.TrimSpace(item.Description), strings.TrimSpace(item.Contract)
+		trimStrings(&item.Name, &item.Description, &item.Contract, &item.Instructions, &item.ImageAPIProfileID)
 		if item.Contract != "" && CustomAgentRuntimeKind(item) == "" {
 			continue
 		}
-		item.Instructions, item.ImageAPIProfileID = strings.TrimSpace(item.Instructions), strings.TrimSpace(item.ImageAPIProfileID)
 		item.Runtime, item.Model = mergeRuntimePreferences(nil, item.Runtime), mergeAgentModelOverride(AgentModelOverride{}, item.Model)
 		item.Tools, item.ToolGuidance = maps.Clone(item.Tools), sanitizeTrimmedStringMap(item.ToolGuidance, true)
 		item.SkillPolicy, item.RuntimeContext = sanitizeAgentSkillPolicy(item.SkillPolicy), sanitizeAgentContextOverride(item.RuntimeContext)
-		item.ContextBindings = sanitizeAgentContextBindings(item.ContextBindings)
-		item.Delegation = AgentDelegationPolicy{
-			Mode:     firstNonEmpty(allowedString(strings.TrimSpace(item.Delegation.Mode), AgentDelegationSelected, AgentDelegationDisabled), AgentDelegationCompatible),
-			AgentIDs: normalizedUniqueStrings(item.Delegation.AgentIDs, NormalizeSubAgentID),
+		bindings, seenB := make([]AgentContextBinding, 0, len(item.ContextBindings)), make(map[string]bool, len(item.ContextBindings))
+		for _, b := range item.ContextBindings {
+			if b.ID = NormalizeSubAgentID(b.ID); b.ID == "" || seenB[b.ID] {
+				continue
+			}
+			b.Name, b.Purpose, b.Content = firstNonEmpty(b.Name, b.ID), firstNonEmpty(b.Purpose, "apply user-authored Agent context"), strings.TrimSpace(b.Content)
+			b.Slot = firstNonEmpty(allowedString(strings.TrimSpace(b.Slot), AgentContextSlotSession, AgentContextSlotTurn), AgentContextSlotStable)
+			b.HardLimitBytes = resolveInt(&b.HardLimitBytes, 256<<10, 1, MaxAgentContextFragmentBytes)
+			if len(b.Content) > b.HardLimitBytes && len(b.Content) <= MaxAgentContextFragmentBytes {
+				b.HardLimitBytes = len(b.Content)
+			}
+			seenB[b.ID], bindings = true, append(bindings, b)
 		}
-		seen[item.ID] = true
+		item.ContextBindings, seen[item.ID] = bindings, true
+		item.Delegation = AgentDelegationPolicy{
+			firstNonEmpty(allowedString(strings.TrimSpace(item.Delegation.Mode), AgentDelegationSelected, AgentDelegationDisabled), AgentDelegationCompatible),
+			normalizedUniqueStrings(item.Delegation.AgentIDs, NormalizeSubAgentID),
+		}
 		out = append(out, item)
 	}
 	return out
@@ -1024,16 +761,9 @@ func FindActiveCustomAgent(cfg *Config) (CustomAgentConfig, bool) {
 	}
 	return findCustomAgent(cfg, cfg.ActiveCustomAgentID, true)
 }
-
 func findCustomAgent(cfg *Config, id string, includeDisabled bool) (CustomAgentConfig, bool) {
-	if id = NormalizeCustomAgentID(id); cfg == nil || id == "" {
-		return CustomAgentConfig{}, false
-	}
-	for _, item := range cfg.CustomAgents {
-		if item.ID == id && (includeDisabled || CustomAgentEnabled(item)) {
-			if strings.TrimSpace(item.Name) == "" || CustomAgentRuntimeKind(item) == "" {
-				return CustomAgentConfig{}, false
-			}
+	if id = NormalizeCustomAgentID(id); cfg != nil && id != "" {
+		if item, ok := findByID(cfg.CustomAgents, id, func(a CustomAgentConfig) string { return a.ID }); ok && (includeDisabled || boolValue(item.Enabled, true)) && strings.TrimSpace(item.Name) != "" && CustomAgentRuntimeKind(item) != "" {
 			return item, true
 		}
 	}
@@ -1046,13 +776,28 @@ func ApplyCustomAgent(cfg *Config, runtimeKind, id string) error {
 func ApplyPersistedCustomAgent(cfg *Config, runtimeKind, id string) error {
 	return applyCustomAgent(cfg, runtimeKind, id, true)
 }
+func applyCustomAgent(cfg *Config, runtimeKind, id string, includeDisabled bool) error {
+	if id = NormalizeCustomAgentID(id); id == "" {
+		if cfg != nil {
+			cfg.ActiveCustomAgentID = ""
+		}
+		return nil
+	}
+	if cfg == nil {
+		return errors.New("runtime config is nil")
+	}
+	if item, ok := findCustomAgent(cfg, id, includeDisabled); ok {
+		return ApplyCustomAgentDefinition(cfg, runtimeKind, item, includeDisabled)
+	}
+	return fmt.Errorf("%w: %s", ErrCustomAgentNotFound, id)
+}
 
 func ApplyCustomAgentDefinition(cfg *Config, runtimeKind string, item CustomAgentConfig, includeDisabled bool) error {
 	if cfg == nil {
 		return errors.New("runtime config is nil")
 	}
 	sanitized := SanitizeCustomAgents([]CustomAgentConfig{item})
-	if len(sanitized) != 1 || sanitized[0].Name == "" || (!includeDisabled && !CustomAgentEnabled(sanitized[0])) {
+	if len(sanitized) != 1 || sanitized[0].Name == "" || (!includeDisabled && !boolValue(sanitized[0].Enabled, true)) {
 		return fmt.Errorf("%w: %s", ErrCustomAgentNotFound, item.ID)
 	}
 	item = sanitized[0]
@@ -1067,10 +812,7 @@ func ApplyCustomAgentDefinition(cfg *Config, runtimeKind string, item CustomAgen
 	cfg.AgentModels.setActiveSlot(runtimeKind, item.Model)
 	tools := maps.Clone(item.Tools)
 	if item.Delegation.Mode == AgentDelegationDisabled {
-		if tools == nil {
-			tools = AgentToolOverride{}
-		}
-		tools[AgentToolDelegation] = false
+		tools = mergeBoolMap(tools, AgentToolOverride{AgentToolDelegation: false}, nil)
 	}
 	cfg.AgentTools.setActiveSlot(runtimeKind, tools)
 	cfg.AgentPrompts.setActiveSlot(runtimeKind, AgentPromptOverride{FlowPrompt: item.Instructions})
@@ -1078,37 +820,11 @@ func ApplyCustomAgentDefinition(cfg *Config, runtimeKind string, item CustomAgen
 	if runtimeKind == AgentKindImage && item.ImageAPIProfileID != "" {
 		cfg.DefaultImageAPIProfileID = item.ImageAPIProfileID
 	}
-	cfg.CustomAgents = upsertByID(slices.Clone(cfg.CustomAgents), item, func(a CustomAgentConfig) string { return a.ID }, nil)
-	cfg.ActiveCustomAgentID, cfg.ActiveCustomAgentName, cfg.ActiveCustomAgentRevision = item.ID, item.Name, CustomAgentRevision(item)
+	cfg.CustomAgents, cfg.ActiveCustomAgentID = upsertByID(slices.Clone(cfg.CustomAgents), item, func(a CustomAgentConfig) string { return a.ID }, nil), item.ID
 	return nil
 }
 
-func applyCustomAgent(cfg *Config, runtimeKind, id string, includeDisabled bool) error {
-	if id = NormalizeCustomAgentID(id); id == "" {
-		if cfg != nil {
-			cfg.ActiveCustomAgentID, cfg.ActiveCustomAgentName, cfg.ActiveCustomAgentRevision = "", "", ""
-		}
-		return nil
-	}
-	if cfg == nil {
-		return errors.New("runtime config is nil")
-	}
-	if item, ok := findCustomAgent(cfg, id, includeDisabled); ok {
-		return ApplyCustomAgentDefinition(cfg, runtimeKind, item, includeDisabled)
-	}
-	return fmt.Errorf("%w: %s", ErrCustomAgentNotFound, id)
-}
-
-func CustomAgentRevision(item CustomAgentConfig) string {
-	if sanitized := SanitizeCustomAgents([]CustomAgentConfig{item}); len(sanitized) == 1 {
-		item = sanitized[0]
-	}
-	encoded, _ := json.Marshal(item)
-	digest := sha256.Sum256(encoded)
-	return hex.EncodeToString(digest[:])
-}
-
-func ResolveAgentDefinitions(agents []CustomAgentConfig) map[string]ResolvedAgentDefinition {
+func resolveAgentDefinitions(agents []CustomAgentConfig) map[string]ResolvedAgentDefinition {
 	resolved := make(map[string]ResolvedAgentDefinition, len(agents)+len(agentContractRegistry))
 	for _, c := range agentContractRegistry {
 		resolved[c.RuntimeKind] = ResolvedAgentDefinition{
@@ -1117,17 +833,14 @@ func ResolveAgentDefinitions(agents []CustomAgentConfig) map[string]ResolvedAgen
 		}
 	}
 	for _, item := range SanitizeCustomAgents(agents) {
-		if item.Name == "" || !CustomAgentEnabled(item) {
+		if item.Name == "" || !boolValue(item.Enabled, true) {
 			continue
 		}
-		guidance := maps.Clone(item.ToolGuidance)
-		if guidance == nil {
-			guidance = map[string]string{}
-		}
+		encoded, _ := json.Marshal(item)
+		digest := sha256.Sum256(encoded)
 		resolved[item.ID] = ResolvedAgentDefinition{
-			ID: item.ID, Name: item.Name, Contract: item.Contract, RuntimeKind: CustomAgentRuntimeKind(item),
-			Revision: CustomAgentRevision(item), Instructions: item.Instructions, ToolGuidance: guidance,
-			SkillPolicy: item.SkillPolicy, ContextBindings: slices.Clone(item.ContextBindings), Delegation: item.Delegation,
+			item.ID, item.Name, item.Contract, CustomAgentRuntimeKind(item), hex.EncodeToString(digest[:]),
+			item.Instructions, maps.Clone(item.ToolGuidance), item.SkillPolicy, slices.Clone(item.ContextBindings), item.Delegation,
 		}
 	}
 	return resolved
@@ -1162,41 +875,24 @@ func sanitizeAgentSkillPolicy(p AgentSkillPolicy) AgentSkillPolicy {
 	return p
 }
 
-func sanitizeAgentContextBindings(bindings []AgentContextBinding) []AgentContextBinding {
-	out, seen := make([]AgentContextBinding, 0, len(bindings)), make(map[string]bool, len(bindings))
-	for _, b := range bindings {
-		if b.ID = NormalizeSubAgentID(b.ID); b.ID == "" || seen[b.ID] {
-			continue
-		}
-		b.Name, b.Purpose, b.Content = firstNonEmpty(b.Name, b.ID), firstNonEmpty(b.Purpose, "apply user-authored Agent context"), strings.TrimSpace(b.Content)
-		b.Slot = firstNonEmpty(allowedString(strings.TrimSpace(b.Slot), AgentContextSlotSession, AgentContextSlotTurn), AgentContextSlotStable)
-		b.HardLimitBytes = resolveInt(&b.HardLimitBytes, DefaultAgentContextMaxFragmentBytes, 1, MaxAgentContextFragmentBytes)
-		if len(b.Content) > b.HardLimitBytes && len(b.Content) <= MaxAgentContextFragmentBytes {
-			b.HardLimitBytes = len(b.Content)
-		}
-		seen[b.ID] = true
-		out = append(out, b)
-	}
-	return out
-}
-
-func hasKey[K comparable, V any](m map[K]V, k K) bool { _, ok := m[k]; return ok }
 func overrideTrim(dst *string, src string) {
 	if src != "" {
 		*dst = strings.TrimSpace(src)
+	}
+}
+func overrideTrimFields(dst, src any, fields ...string) {
+	dv, sv := reflect.ValueOf(dst).Elem(), reflect.ValueOf(src)
+	for _, name := range fields {
+		if v := sv.FieldByName(name).String(); v != "" {
+			dv.FieldByName(name).SetString(strings.TrimSpace(v))
+		}
 	}
 }
 func clonePtr[T any](p *T) *T {
 	if p == nil {
 		return nil
 	}
-	v := *p
-	return &v
-}
-func coalescePtr[T any](dst **T, src *T) {
-	if src != nil {
-		*dst = src
-	}
+	return new(*p)
 }
 func boolValue(value *bool, fallback bool) bool {
 	if value == nil {
@@ -1204,7 +900,6 @@ func boolValue(value *bool, fallback bool) bool {
 	}
 	return *value
 }
-
 func mergePtrStruct[T any](parent, child T) T {
 	pv, cv := reflect.ValueOf(&parent).Elem(), reflect.ValueOf(&child).Elem()
 	for i := range pv.NumField() {
@@ -1214,7 +909,6 @@ func mergePtrStruct[T any](parent, child T) T {
 	}
 	return parent
 }
-
 func mergeBoolMap(parent, child map[string]bool, normalize func(string) string) map[string]bool {
 	if len(parent) == 0 && len(child) == 0 {
 		return nil
@@ -1223,90 +917,69 @@ func mergeBoolMap(parent, child map[string]bool, normalize func(string) string) 
 	for _, m := range [2]map[string]bool{parent, child} {
 		for k, v := range m {
 			if normalize != nil {
-				if k = normalize(k); k == "" {
-					continue
-				}
+				k = normalize(k)
 			}
-			out[k] = v
+			if k != "" || normalize == nil {
+				out[k] = v
+			}
 		}
 	}
 	return out
 }
-
-func mergeNamedSlice[T any](parent, child []T, idOf func(T) string, setID func(*T, string), merge func(T, T) T, keepEmpty func(T) bool) []T {
+func mergeNamedSlice[T any](parent, child []T, idOf func(T) string, merge func(T, T) T, keepEmpty func(T) bool) []T {
 	if len(child) == 0 {
 		return parent
 	}
 	out, index := make([]T, 0, len(parent)+len(child)), make(map[string]int, len(parent)+len(child))
-	put := func(item T, allowEmpty, allowMerge bool) {
-		id := idOf(item)
-		if id == "" {
-			if allowEmpty && keepEmpty != nil && keepEmpty(item) {
-				out = append(out, item)
+	for step, list := range [2][]T{parent, child} {
+		for _, item := range list {
+			id := idOf(item)
+			if id == "" {
+				if step == 1 && keepEmpty != nil && keepEmpty(item) {
+					out = append(out, item)
+				}
+				continue
 			}
-			return
+			setStrField(&item, "ID", id)
+			if i, ok := index[id]; ok && step == 1 {
+				out[i] = merge(out[i], item)
+				continue
+			}
+			index[id], out = len(out), append(out, item)
 		}
-		if setID != nil {
-			setID(&item, id)
-		}
-		if i, ok := index[id]; ok && allowMerge {
-			out[i] = merge(out[i], item)
-			return
-		}
-		index[id] = len(out)
-		out = append(out, item)
-	}
-	for _, item := range parent {
-		put(item, false, false)
-	}
-	for _, item := range child {
-		put(item, true, true)
 	}
 	return out
 }
-
-func findByID[T any](items []T, id string, idOf func(T) string) (T, bool) {
-	for _, item := range items {
-		if idOf(item) == id {
-			return item, true
-		}
+func findByID[T any](items []T, id string, idOf func(T) string) (zero T, ok bool) {
+	if i := slices.IndexFunc(items, func(item T) bool { return idOf(item) == id }); i >= 0 {
+		return items[i], true
 	}
-	var zero T
 	return zero, false
 }
-
 func upsertByID[T any](items []T, next T, idOf func(T) string, merge func(T, T) T) []T {
-	for i, cur := range items {
-		if idOf(cur) == idOf(next) {
-			if merge != nil {
-				items[i] = merge(cur, next)
-			} else {
-				items[i] = next
-			}
-			return items
+	if i := slices.IndexFunc(items, func(cur T) bool { return idOf(cur) == idOf(next) }); i >= 0 {
+		if merge != nil {
+			next = merge(items[i], next)
 		}
+		items[i] = next
+		return items
 	}
 	return append(items, next)
 }
-
-func sanitizeTrimmedStringMap(values map[string]string, dropEmptyValue bool) map[string]string {
-	out := make(map[string]string, len(values))
+func sanitizeTrimmedStringMap(values map[string]string, dropEmptyValue bool) (out map[string]string) {
 	for k, v := range values {
 		if k, v = strings.TrimSpace(k), strings.TrimSpace(v); k != "" && (!dropEmptyValue || v != "") {
+			if out == nil {
+				out = make(map[string]string, len(values))
+			}
 			out[k] = v
 		}
 	}
-	if len(out) == 0 {
-		return nil
-	}
 	return out
 }
-
-func normalizedUniqueStrings(values []string, normalize func(string) string) []string {
-	out, seen := make([]string, 0, len(values)), make(map[string]bool, len(values))
+func normalizedUniqueStrings(values []string, normalize func(string) string) (out []string) {
 	for _, v := range values {
-		if v = normalize(v); v != "" && !seen[v] {
-			seen[v] = true
+		if v = normalize(v); v != "" && !slices.Contains(out, v) {
 			out = append(out, v)
 		}
 	}

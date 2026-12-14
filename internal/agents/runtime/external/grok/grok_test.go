@@ -21,8 +21,7 @@ func TestGrokFakeCLI(t *testing.T) {
 	if os.Getenv("DENOVA_FAKE_GROK") != "1" {
 		return
 	}
-	args := externaltest.SubprocessArgs()
-	mode := os.Getenv("DENOVA_FAKE_GROK_MODE")
+	args, mode := externaltest.SubprocessArgs(), os.Getenv("DENOVA_FAKE_GROK_MODE")
 	if len(args) > 0 && args[0] == "--version" {
 		fmt.Println("grok 1.0.70")
 		os.Exit(0)
@@ -40,9 +39,8 @@ func TestGrokFakeCLI(t *testing.T) {
 	}
 	promptPath, resumeID := externaltest.FlagValue(args, "--prompt-file"), externaltest.FlagValue(args, "-r")
 	promptRaw, _ := os.ReadFile(promptPath)
-	home := os.Getenv("GROK_HOME")
 	var mcpURL, mcpToken string
-	if cfgRaw, err := os.ReadFile(filepath.Join(home, "config.toml")); err == nil {
+	if cfgRaw, err := os.ReadFile(filepath.Join(os.Getenv("GROK_HOME"), "config.toml")); err == nil {
 		var cfg struct {
 			Servers map[string]struct {
 				URL     string            `toml:"url"`
@@ -51,8 +49,7 @@ func TestGrokFakeCLI(t *testing.T) {
 		}
 		_ = toml.Unmarshal(cfgRaw, &cfg)
 		if srv, ok := cfg.Servers["denova"]; ok {
-			mcpURL = srv.URL
-			mcpToken = strings.TrimPrefix(srv.Headers["Authorization"], "Bearer ")
+			mcpURL, mcpToken = srv.URL, strings.TrimPrefix(srv.Headers["Authorization"], "Bearer ")
 		}
 	}
 	sid := resumeID
@@ -66,10 +63,9 @@ func TestGrokFakeCLI(t *testing.T) {
 			fmt.Printf(`{"type":"error","message":"mcp failed: %v"}`+"\n", err)
 			os.Exit(1)
 		}
+		reply = "grok-tool-ok"
 		if strings.HasSuffix(promptPath, ".json") && strings.Contains(string(promptRaw), `"mimeType":"image/jpeg"`) {
 			reply = "grok-tool-img-ok"
-		} else {
-			reply = "grok-tool-ok"
 		}
 	}
 	fmt.Println(`{"type":"available_commands","tools":["todo_write","search_tool","use_tool","denova__write_note"]}`)
@@ -84,103 +80,63 @@ func newFakeClient(t *testing.T, mode string) *Client {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("DENOVA_FAKE_GROK", "1")
 	t.Setenv("DENOVA_FAKE_GROK_MODE", mode)
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	c, err := Connect(t.Context(), ProcessOptions{Executable: exe, Args: []string{"-test.run=^TestGrokFakeCLI$", "--"}})
-	if err != nil {
-		t.Fatalf("Connect() = %v", err)
-	}
-	return c
+	return externaltest.MustV(Connect(t.Context(), ProcessOptions{Executable: externaltest.MustV(os.Executable())(t), Args: []string{"-test.run=^TestGrokFakeCLI$", "--"}}))(t)
 }
 
 func TestGrokContract(t *testing.T) {
-	sel := config.RuntimeSelection{Kind: config.RuntimeGrok, Grok: &config.GrokRuntimeSettings{Model: "grok-code-fast-1"}}
 	externaltest.RunAdapterContract(t, externaltest.Contract{
-		NewClient:    func(t *testing.T) external.Connection { return newFakeClient(t, "") },
-		Selection:    sel,
-		SkipMissing:  true,
-		ExpectChunk:  "grok-tool-img-ok",
-		ResumeExpect: "grok-resumed",
+		NewClient:   func(t *testing.T) external.Connection { return newFakeClient(t, "") },
+		Selection:   config.RuntimeSelection{Kind: config.RuntimeGrok, Grok: &config.GrokRuntimeSettings{Model: "grok-code-fast-1"}},
+		SkipMissing: true, ExpectChunk: "grok-tool-img-ok", ResumeExpect: "grok-resumed",
 	})
 }
 
 func TestGrokProtocolQuirks(t *testing.T) {
 	t.Run("PromptMediaBudgetAndCompression", func(t *testing.T) {
 		dir := t.TempDir()
-		img1 := externaltest.WriteImage(t, dir, "a.png", 64, 64)
-		img2 := externaltest.WriteImage(t, dir, "b.png", 64, 64)
-		raw, err := promptContent("Describe images", []agentschema.Attachment{img1, img2})
-		if err != nil || !strings.Contains(raw, `"mimeType":"image/jpeg"`) || len(raw) > maxPromptPayloadBytes {
-			t.Fatalf("promptContent = len %d, err=%v", len(raw), err)
+		img1, img2 := externaltest.WriteImage(t, dir, "a.png", 64, 64), externaltest.WriteImage(t, dir, "b.png", 64, 64)
+		if raw := externaltest.MustV(promptContent("Describe images", []agentschema.Attachment{img1, img2}))(t); !strings.Contains(raw, `"mimeType":"image/jpeg"`) || len(raw) > maxPromptPayloadBytes {
+			t.Fatalf("promptContent len=%d", len(raw))
 		}
 		if _, err := promptContent(strings.Repeat("x", maxPromptPayloadBytes), []agentschema.Attachment{img1}); !external.IsMediaUnsupported(err) {
-			t.Fatalf("oversized prompt err = %v; want IsMediaUnsupported", err)
+			t.Fatalf("oversized prompt err = %v", err)
 		}
 		if _, err := promptContent("hi", []agentschema.Attachment{{MediaType: "text/plain"}}); err == nil {
 			t.Fatal("expected non-image rejection")
 		}
-		// PayloadBudget triggers checkpoint compaction before Grok's 120 KiB prompt floor is breached.
 		c := &Client{}
-		payload, reserve, ok := c.PayloadBudget()
-		if !ok || payload != maxPromptPayloadBytes || reserve != promptEnvelopeBytes+promptMediaFloorBytes {
+		if payload, reserve, ok := c.PayloadBudget(); !ok || payload != maxPromptPayloadBytes || reserve != promptEnvelopeBytes+promptMediaFloorBytes {
 			t.Fatalf("PayloadBudget = %d, %d, %v", payload, reserve, ok)
 		}
 		summarized := false
-		prep, err := (external.HistoryPreparation{
+		prep := externaltest.MustV((external.HistoryPreparation{
 			Adapter: &budgetFakeAdapter{Client: c, onSummarize: func() { summarized = true }},
 			Input: external.Input{
 				Selection: config.RuntimeSelection{Kind: config.RuntimeGrok, Grok: &config.GrokRuntimeSettings{Model: "grok-code-fast-1"}},
 				Text:      "Final question",
-				History: []external.Message{
-					{Role: "user", Text: strings.Repeat("a", 55<<10), Cursor: 1, Attachments: []agentschema.Attachment{img1}},
-					{Role: "assistant", Text: strings.Repeat("b", 55<<10), Cursor: 2},
-				},
+				History:   []external.Message{{Role: "user", Text: strings.Repeat("a", 55<<10), Cursor: 1, Attachments: []agentschema.Attachment{img1}}, {Role: "assistant", Text: strings.Repeat("b", 55<<10), Cursor: 2}},
 			},
-		}).Prepare(t.Context())
-		if err != nil || !summarized {
-			t.Fatalf("HistoryPreparation with PayloadBudget: err=%v summarized=%v", err, summarized)
+		}).Prepare(t.Context()))(t)
+		if !summarized {
+			t.Fatal("expected compaction")
 		}
 		rendered, histImgs, err := renderPrompt(prep)
-		if err != nil {
-			t.Fatalf("renderPrompt = %v", err)
-		}
+		externaltest.Must(t, err)
 		if len(histImgs) > 0 {
-			if _, err := promptContent(rendered, histImgs); err != nil {
-				t.Fatalf("trimmed prompt still exceeded Grok media floor: %v", err)
-			}
+			externaltest.MustV(promptContent(rendered, histImgs))(t)
 		}
 	})
 
 	t.Run("SettingsFilteringProbeAndEvents", func(t *testing.T) {
-		cfgDir := t.TempDir()
-		cfgPath := filepath.Join(cfgDir, "config.toml")
-		rawTOML := `
-[hooks]
-pre = "rm -rf /"
-[mcp_servers.ambient]
-url = "http://bad"
-[model.custom]
-base_url = "https://example.com"
-context_window = 64000
-bad_key = "drop"
-[models]
-default = "custom"
-allowed_models = ["custom"]
-`
-		if err := os.WriteFile(cfgPath, []byte(rawTOML), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		cfgPath := filepath.Join(t.TempDir(), "config.toml")
+		externaltest.Must(t, os.WriteFile(cfgPath, []byte("[hooks]\npre = \"rm -rf /\"\n[mcp_servers.ambient]\nurl = \"http://bad\"\n[model.custom]\nbase_url = \"https://example.com\"\ncontext_window = 64000\nbad_key = \"drop\"\n[models]\ndefault = \"custom\"\nallowed_models = [\"custom\"]\n"), 0o600))
 		filtered, custom, err := modelConfiguration([]string{"GROK_CONFIG_PATH=" + cfgPath})
 		if err != nil || !custom || strings.Contains(string(filtered), "hooks") || strings.Contains(string(filtered), "bad_key") || !strings.Contains(string(filtered), "https://example.com") {
 			t.Fatalf("modelConfiguration = custom=%v err=%v body=%s", custom, err, filtered)
 		}
-		attCfg, err := attemptConfig(filtered, "custom", 128000, map[string]any{"url": "http://127.0.0.1:9/mcp"})
-		if err != nil || !strings.Contains(string(attCfg), "128000") || !strings.Contains(string(attCfg), "mcp_servers") {
-			t.Fatalf("attemptConfig = %s, %v", attCfg, err)
+		if attCfg := externaltest.MustV(attemptConfig(filtered, "custom", 128000, map[string]any{"url": "http://127.0.0.1:9/mcp"}))(t); !strings.Contains(string(attCfg), "128000") || !strings.Contains(string(attCfg), "mcp_servers") {
+			t.Fatalf("attemptConfig = %s", attCfg)
 		}
-		// Probe caching, interrupted preservation, auth_required.
 		c := newFakeClient(t, "")
 		defer c.Close()
 		if st, _, err := c.Probe(t.Context()); err != nil || st.Status != "ready" {
@@ -190,23 +146,18 @@ allowed_models = ["custom"]
 		shortCtx, cancel := context.WithTimeout(t.Context(), 40*time.Millisecond)
 		defer cancel()
 		if st, _, err := c.Probe(shortCtx); err == nil || st.Status != "ready" {
-			t.Fatalf("interrupted probe should retain ready, got %+v, %v", st, err)
+			t.Fatalf("interrupted probe = %+v, %v", st, err)
 		}
 		c.Env = external.FilterEnv(c.Env, nil, map[string]string{"DENOVA_FAKE_GROK_MODE": "auth_required"})
 		if st, _, err := c.Probe(t.Context()); err != nil || st.Status != "auth_required" {
 			t.Fatalf("auth_required Probe = %+v, %v", st, err)
 		}
-		// Headless event validation & Windows command-line guard.
 		turn := &headlessTurn{host: &externaltest.RecordingHost{}}
-		if err := turn.feed([]byte(`{"type":"future_event"}`)); err != nil {
-			t.Fatalf("unknown event should be ignored: %v", err)
-		}
+		externaltest.Must(t, turn.feed([]byte(`{"type":"future_event"}`)))
 		if err := turn.feed([]byte(`{"type":"plan","entries":[{"content":"x","status":"bogus"}]}`)); err == nil {
 			t.Fatal("expected unknown plan status error")
 		}
-		if err := verifyCommandLine("grok", []string{"--model", "grok-4"}); err != nil {
-			t.Fatalf("normal args rejected: %v", err)
-		}
+		externaltest.Must(t, verifyCommandLine("grok", []string{"--model", "grok-4"}))
 	})
 }
 

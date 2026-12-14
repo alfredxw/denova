@@ -2,6 +2,7 @@ package agentruntime
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -81,6 +82,23 @@ type externalControlState struct {
 	readReceipt sessionjournal.CapabilityReader
 }
 
+func (s *externalControlState) suspend() {
+	s.Phase = agentrun.RunPhaseSuspended
+	if s.Current != nil {
+		s.Current.Resume = true
+	}
+}
+
+func (s *externalControlState) abort() error {
+	s.Phase, s.Current, s.Queue = agentrun.RunPhaseIdle, nil, nil
+	return s.setOutcome(string(s.CommandID), agentrun.OutcomeAborted)
+}
+
+func (s *externalControlState) addGuidance(req agentchat.ChatRequest) {
+	s.Current.Guidance = append(s.Current.Guidance, req)
+	s.Current.Resume = true
+}
+
 func (engines *Engines) ExternalControl(options agentrun.Options, state ProductState) (*ExternalController, error) {
 	binding, err := agentrun.RuntimeBindingForOptions(options)
 	if err != nil {
@@ -117,16 +135,12 @@ func (c *ExternalCoordinator) Status(ctx context.Context) (agentrun.RuntimeStatu
 		return agentrun.RuntimeStatus{}, err
 	}
 	if state.Phase == agentrun.RunPhaseRunning && c.active == nil {
-		if err = c.update(ctx, func(cur *externalControlState) error {
-			cur.Phase = agentrun.RunPhaseSuspended
-			if cur.Current != nil {
-				cur.Current.Resume = true
-			}
-			return nil
-		}); err != nil {
+		if err = c.update(ctx, func(cur *externalControlState) error { cur.suspend(); return nil }); err != nil {
 			return agentrun.RuntimeStatus{}, err
 		}
-		state, err = c.read(ctx)
+		if state, err = c.read(ctx); err != nil {
+			return agentrun.RuntimeStatus{}, err
+		}
 	}
 	view := agentrun.RuntimeStatus{Binding: c.binding, Cursor: agentrun.Cursor(state.Revision), Phase: state.Phase, LastOperation: state.Last}
 	if state.Phase != agentrun.RunPhaseIdle {
@@ -138,7 +152,7 @@ func (c *ExternalCoordinator) Status(ctx context.Context) (agentrun.RuntimeStatu
 			Delivery: input.Delivery, Message: input.Request.Message, SteerRequested: input.Delivery == agentrun.DeliverySteer,
 		})
 	}
-	return view, err
+	return view, nil
 }
 
 func (c *ExternalCoordinator) Submit(ctx context.Context, command Command) (agentrun.CommandReceipt, error) {
@@ -156,9 +170,10 @@ func (c *ExternalCoordinator) Submit(ctx context.Context, command Command) (agen
 	var receipt agentrun.CommandReceipt
 	var interrupt error
 	err = c.update(ctx, func(state *externalControlState) error {
-		if saved, found, err := state.receipt(command.CommandID); err != nil {
-			return err
-		} else if found {
+		if saved, found, err := state.receipt(command.CommandID); err != nil || found {
+			if err != nil {
+				return err
+			}
 			if saved.Fingerprint != fingerprint {
 				return agentrun.ErrInvalidCommand
 			}
@@ -171,14 +186,11 @@ func (c *ExternalCoordinator) Submit(ctx context.Context, command Command) (agen
 		aborted := ""
 		switch command.Kind {
 		case agentexecution.CommandSuspend:
-			state.Phase, interrupt = agentrun.RunPhaseSuspended, external.ErrSuspended
-			if state.Current != nil {
-				state.Current.Resume = true
-			}
+			interrupt = external.ErrSuspended
+			state.suspend()
 		case agentexecution.CommandAbort:
 			aborted, interrupt = abortedInputBinding(state), context.Canceled
-			state.Phase, state.Current, state.Queue = agentrun.RunPhaseIdle, nil, nil
-			if err := state.setOutcome(string(state.CommandID), agentrun.OutcomeAborted); err != nil {
+			if err := state.abort(); err != nil {
 				return err
 			}
 		case agentexecution.CommandFollowUp, agentexecution.CommandNextTurn, agentexecution.CommandSteer:
@@ -186,8 +198,7 @@ func (c *ExternalCoordinator) Submit(ctx context.Context, command Command) (agen
 			req.CommandID = command.CommandID
 			req = agentchat.CaptureChatRequestCallerInput(req)
 			if command.Kind == agentexecution.CommandSteer && state.Current != nil {
-				state.Current.Guidance = append(state.Current.Guidance, req)
-				state.Current.Resume = true
+				state.addGuidance(req)
 			} else {
 				state.Queue = append(state.Queue, ExternalCycleInput{Request: req, Delivery: agentrun.DeliveryKind(command.Kind)})
 			}
@@ -200,8 +211,7 @@ func (c *ExternalCoordinator) Submit(ctx context.Context, command Command) (agen
 			state.Queue = slices.Delete(state.Queue, idx, idx+1)
 			if command.Kind == agentexecution.CommandSteerQueued {
 				if state.Current != nil {
-					state.Current.Guidance = append(state.Current.Guidance, input.Request)
-					state.Current.Resume = true
+					state.addGuidance(input.Request)
 				} else {
 					input.Delivery = agentrun.DeliverySteer
 					state.Queue = append([]ExternalCycleInput{input}, state.Queue...)
@@ -234,9 +244,10 @@ func (c *ExternalCoordinator) Start(ctx context.Context, input ExternalCycleInpu
 	if err != nil {
 		return nil, err
 	}
-	if saved, found, err := state.receipt(req.CommandID); err != nil {
-		return nil, err
-	} else if found {
+	if saved, found, err := state.receipt(req.CommandID); err != nil || found {
+		if err != nil {
+			return nil, err
+		}
 		if saved.Fingerprint != externalInputFingerprint(input) {
 			return nil, agentrun.ErrInvalidCommand
 		}
@@ -252,14 +263,12 @@ func (c *ExternalCoordinator) Start(ctx context.Context, input ExternalCycleInpu
 		return nil, ErrOperationActive
 	}
 	run := &ExternalRun{control: c, factory: factory, emit: emit}
-	err = c.update(ctx, func(st *externalControlState) error {
+	if err := c.update(ctx, func(st *externalControlState) error {
 		if st.Phase != agentrun.RunPhaseIdle {
 			return ErrOperationPaused
 		}
-		if _, found, err := st.receipt(req.CommandID); err != nil {
-			return err
-		} else if found {
-			return agentrun.ErrInvalidCommand
+		if _, found, err := st.receipt(req.CommandID); err != nil || found {
+			return cmp.Or(err, agentrun.ErrInvalidCommand)
 		}
 		st.OperationID, st.CommandID = agentrun.OperationID("external-run-"+rand.Text()), agentrun.CommandID(req.CommandID)
 		input.Request = agentchat.CaptureChatRequestCallerInput(req)
@@ -267,8 +276,7 @@ func (c *ExternalCoordinator) Start(ctx context.Context, input ExternalCycleInpu
 		run.receipt = agentrun.CommandReceipt{CommandID: st.CommandID, OperationID: st.OperationID, Cursor: agentrun.Cursor(st.Revision + 1)}
 		st.receipts[req.CommandID] = controlReceipt{Fingerprint: externalInputFingerprint(input), Receipt: run.receipt}
 		return nil
-	})
-	if err != nil {
+	}); err != nil {
 		return nil, err
 	}
 	c.active = run
@@ -307,11 +315,10 @@ func (c *ExternalCoordinator) Resume(ctx context.Context, action agentexecution.
 		control: c, factory: factory, emit: emit, recoveryKey: key,
 		receipt: agentrun.CommandReceipt{CommandID: state.CommandID, OperationID: state.OperationID, Cursor: agentrun.Cursor(state.Revision)},
 	}
-	err = c.update(ctx, func(cur *externalControlState) error {
+	if err := c.update(ctx, func(cur *externalControlState) error {
 		if action.Kind == agentexecution.RuntimeRecoveryAbort {
 			cur.receipts[key] = controlReceipt{Receipt: run.receipt, AbortedInputCommandID: abortedInputBinding(cur)}
-			cur.Phase, cur.Current, cur.Queue = agentrun.RunPhaseIdle, nil, nil
-			return cur.setOutcome(string(cur.CommandID), agentrun.OutcomeAborted)
+			return cur.abort()
 		}
 		cur.receipts[key] = controlReceipt{Receipt: run.receipt}
 		cur.Phase = agentrun.RunPhaseRunning
@@ -319,8 +326,7 @@ func (c *ExternalCoordinator) Resume(ctx context.Context, action agentexecution.
 			cur.Current.Resume = true
 		}
 		return nil
-	})
-	if err != nil {
+	}); err != nil {
 		return nil, err
 	}
 	c.active = run
@@ -336,28 +342,21 @@ func (c *ExternalCoordinator) DetachSuspendedGameForEngineSwitch(ctx context.Con
 func (c *ExternalCoordinator) DetachSuspendedGameInTransaction(ctx context.Context, commandID string, commit func(func(sessionjournal.CapabilityReader) (map[string]json.RawMessage, error)) error) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	check := func(state externalControlState) error {
-		if c.active != nil {
-			return ErrOperationActive
-		}
-		if state.Phase == agentrun.RunPhaseIdle {
-			return nil
-		}
-		if state.Phase != agentrun.RunPhaseSuspended || state.Current == nil || state.Current.Request.CommandID != commandID || len(state.Queue) != 0 || len(state.Current.Guidance) != 0 {
-			return ErrOperationActive
-		}
-		return nil
-	}
 	if commit == nil {
 		return errors.New("external control transaction commit callback is required")
 	}
 	return commit(func(read sessionjournal.CapabilityReader) (map[string]json.RawMessage, error) {
 		return externalControlChanges(read, func(cur *externalControlState) error {
-			if err := check(*cur); err != nil || cur.Phase == agentrun.RunPhaseIdle {
-				return err
+			if c.active != nil {
+				return ErrOperationActive
 			}
-			cur.Phase, cur.Current, cur.Queue = agentrun.RunPhaseIdle, nil, nil
-			return cur.setOutcome(string(cur.CommandID), agentrun.OutcomeAborted)
+			if cur.Phase == agentrun.RunPhaseIdle {
+				return nil
+			}
+			if cur.Phase != agentrun.RunPhaseSuspended || cur.Current == nil || cur.Current.Request.CommandID != commandID || len(cur.Queue) != 0 || len(cur.Current.Guidance) != 0 {
+				return ErrOperationActive
+			}
+			return cur.abort()
 		})
 	})
 }
@@ -408,15 +407,9 @@ func (c *ExternalCoordinator) Maintain(ctx context.Context, commandID string, ma
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	raw, found, err := c.store.Read(ctx, maintenanceCapability)
+	receipts, _, err := readCap[map[string]agentcompaction.Result](ctx, c.store, maintenanceCapability)
 	if err != nil {
 		return agentcompaction.Result{}, err
-	}
-	receipts := map[string]agentcompaction.Result{}
-	if found {
-		if err := json.Unmarshal(raw, &receipts); err != nil {
-			return agentcompaction.Result{}, err
-		}
 	}
 	if receipt, ok := receipts[commandID]; ok {
 		return receipt, nil
@@ -430,14 +423,12 @@ func (c *ExternalCoordinator) Maintain(ctx context.Context, commandID string, ma
 	if err != nil {
 		return result, err
 	}
-	err = c.store.Update(context.WithoutCancel(ctx), maintenanceCapability, func(raw json.RawMessage, present bool) (json.RawMessage, error) {
-		if present {
-			if err := json.Unmarshal(raw, &receipts); err != nil {
-				return nil, err
-			}
+	_, err = updateCap(context.WithoutCancel(ctx), c.store, maintenanceCapability, func(cur map[string]agentcompaction.Result, _ bool) (map[string]agentcompaction.Result, error) {
+		if cur == nil {
+			cur = map[string]agentcompaction.Result{}
 		}
-		receipts[commandID] = result
-		return json.Marshal(receipts)
+		cur[commandID] = result
+		return cur, nil
 	})
 	return result, err
 }
@@ -546,11 +537,8 @@ func abortedInputBinding(state *externalControlState) string {
 		return ""
 	}
 	if state.Current != nil {
-		if b := strings.TrimSpace(string(state.Current.BoundCommandID)); b != "" {
+		if b := cmp.Or(strings.TrimSpace(string(state.Current.BoundCommandID)), strings.TrimSpace(state.Current.Request.CommandID)); b != "" {
 			return b
-		}
-		if cur := strings.TrimSpace(state.Current.Request.CommandID); cur != "" {
-			return cur
 		}
 	}
 	return string(state.CommandID)
@@ -592,8 +580,8 @@ func (input ExternalCycleInput) MarshalJSON() ([]byte, error) {
 }
 
 func (input *ExternalCycleInput) UnmarshalJSON(data []byte) error {
-	var stored durableExternalInput
-	if err := json.Unmarshal(data, &stored); err != nil {
+	stored, err := external.DecodeJSON[durableExternalInput](data)
+	if err != nil {
 		return err
 	}
 	restore := func(d durableExternalRequest) agentchat.ChatRequest {

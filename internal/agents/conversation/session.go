@@ -1,10 +1,12 @@
 package conversation
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,66 +19,39 @@ import (
 	"denova/internal/agents/toolresult"
 	"denova/internal/i18n"
 
-	agenthistory "github.com/alfredxw/denova/agent/context/history"
 	"github.com/alfredxw/denova/agent/model/providers"
 	agentschema "github.com/alfredxw/denova/agent/schema"
 	agentcanonical "github.com/alfredxw/denova/agent/session/canonical"
-	agenttool "github.com/alfredxw/denova/agent/tool"
 )
 
-var ErrMissingAgentCycleIdentity = errors.New("session canonical write requires durable agent cycle identity")
+var (
+	ErrMissingAgentCycleIdentity = errors.New("session canonical write requires durable agent cycle identity")
+	errSessionUnavailable        = errors.New("session does not exist")
+)
 
 type SessionConversation struct {
-	session             *session.Session
-	cfg                 *config.Config
-	agentKind           string
-	stableContextTitle  string
-	stableContext       string
-	dynamicContextTitle string
-	dynamicContext      string
-	lastContextSummary  string
-	inputVisibility     agentrun.InputVisibility
-	inputDisplayContent string
+	*session.Session
+	cfg                                                               *config.Config
+	agentKind, stableContextTitle, stableContext, dynamicContextTitle string
+	dynamicContext, lastContextSummary, inputDisplayContent           string
+	inputVisibility                                                   agentrun.InputVisibility
 
 	cycleMu            sync.Mutex
 	cycleIdentity      agentrun.CycleIdentity
 	cycleCursor        session.ContextCursor
 	pendingCommits     map[agentrun.DomainCommitStage]*session.DomainCommitIntent
 	lastCommitReceipts map[agentrun.DomainCommitStage]*session.DomainCommitReceipt
-	inputCommit        func() error
 }
 
-type SessionConversationOption func(*SessionConversation)
-
-func WithSessionContextConfig(cfg *config.Config, agentKind string) SessionConversationOption {
-	return func(c *SessionConversation) { c.cfg, c.agentKind = cfg, agentKind }
-}
-func WithSessionRuntimeContext(title, content string) SessionConversationOption {
-	return func(c *SessionConversation) { c.dynamicContextTitle, c.dynamicContext = title, content }
-}
-func WithSessionStableRuntimeContext(title, content string) SessionConversationOption {
-	return func(c *SessionConversation) { c.stableContextTitle, c.stableContext = title, content }
-}
-
-func NewSessionConversation(sess *session.Session, options ...SessionConversationOption) *SessionConversation {
-	c := &SessionConversation{session: sess}
-	for _, opt := range options {
-		if opt != nil {
-			opt(c)
-		}
-	}
-	return c
+func NewSessionConversation(sess *session.Session) *SessionConversation {
+	return &SessionConversation{Session: sess}
 }
 func NewSessionConversationForAgent(sess *session.Session, cfg *config.Config, agentKind string) *SessionConversation {
-	return NewSessionConversation(sess, WithSessionContextConfig(cfg, agentKind))
-}
-func NewSessionConversationForAgentWithRuntimeContext(sess *session.Session, cfg *config.Config, agentKind, title, content string) *SessionConversation {
-	return NewSessionConversation(sess, WithSessionContextConfig(cfg, agentKind), WithSessionRuntimeContext(title, content))
+	return &SessionConversation{Session: sess, cfg: cfg, agentKind: agentKind}
 }
 func NewSessionConversationForAgentWithRuntimeContexts(sess *session.Session, cfg *config.Config, agentKind, stableTitle, stableContent, dynamicTitle, dynamicContent string) *SessionConversation {
-	return NewSessionConversation(sess, WithSessionContextConfig(cfg, agentKind), WithSessionStableRuntimeContext(stableTitle, stableContent), WithSessionRuntimeContext(dynamicTitle, dynamicContent))
+	return &SessionConversation{Session: sess, cfg: cfg, agentKind: agentKind, stableContextTitle: stableTitle, stableContext: stableContent, dynamicContextTitle: dynamicTitle, dynamicContext: dynamicContent}
 }
-
 func (c *SessionConversation) WithInputVisibility(v agentrun.InputVisibility) *SessionConversation {
 	if c != nil {
 		c.inputVisibility = v
@@ -89,198 +64,190 @@ func (c *SessionConversation) WithInputDisplayContent(content string) *SessionCo
 	}
 	return c
 }
-func (c *SessionConversation) BindAgentKind(agentKind string) {
-	if c == nil {
-		return
-	}
-	c.cycleMu.Lock()
-	c.agentKind = strings.TrimSpace(agentKind)
-	c.cycleMu.Unlock()
+func (c *SessionConversation) BindAgentKind(k string) {
+	c.locked(func() { c.agentKind = strings.TrimSpace(k) })
 }
 func (c *SessionConversation) CanonicalSession() *session.Session {
 	if c == nil {
 		return nil
 	}
-	return c.session
+	return c.Session
+}
+func (c *SessionConversation) ContextSourceSummary() (out string) {
+	c.locked(func() { out = c.lastContextSummary })
+	return out
 }
 func (c *SessionConversation) ResolveExplicitSkills(ctx context.Context, message string) ([]novaskills.Invocation, error) {
 	if c == nil {
 		return nil, nil
 	}
-	c.cycleMu.Lock()
-	cfg, kind := c.cfg, c.agentKind
-	c.cycleMu.Unlock()
+	var cfg *config.Config
+	var kind string
+	c.locked(func() { cfg, kind = c.cfg, c.agentKind })
 	return novaskills.ResolveConfiguredInvocations(ctx, cfg, kind, message)
 }
-func (c *SessionConversation) ContextSourceSummary() string {
-	if c == nil {
-		return ""
+func (c *SessionConversation) CanonicalMessages(ctx context.Context) ([]*agentschema.Message, error) {
+	if err := c.checkReady(nil); err != nil {
+		return nil, err
 	}
-	c.cycleMu.Lock()
-	defer c.cycleMu.Unlock()
-	return c.lastContextSummary
+	return c.ReadCanonicalMessages(ctx)
+}
+func (c *SessionConversation) ToolResultContextPolicy() toolresult.ContextPolicy {
+	if c == nil {
+		return toolresult.ContextPolicy{}
+	}
+	return toolresult.ResolveContextPolicy(c.cfg, cmp.Or(strings.TrimSpace(c.agentKind), config.AgentKindIDE))
+}
+func (c *SessionConversation) ModelContextBudget() agentcontext.Budget {
+	if c == nil {
+		return agentcontext.DefaultBudget()
+	}
+	return agentcontext.ContextBudgetForAgent(c.cfg, c.agentKind)
+}
+
+func (c *SessionConversation) checkReady(ctx context.Context) error {
+	if c == nil || c.Session == nil {
+		return errSessionUnavailable
+	}
+	if ctx != nil {
+		return ctx.Err()
+	}
+	return nil
+}
+func (c *SessionConversation) locked(fn func()) {
+	if c != nil {
+		c.cycleMu.Lock()
+		defer c.cycleMu.Unlock()
+		fn()
+	}
+}
+func (c *SessionConversation) domainIdentity() (id session.DomainCommitIdentity, cur session.ContextCursor, err error) {
+	var cid agentrun.CycleIdentity
+	c.locked(func() { cid, cur = c.cycleIdentity, c.cycleCursor })
+	if !agentrun.ValidCycleIdentity(cid) {
+		return id, cur, ErrMissingAgentCycleIdentity
+	}
+	return session.DomainCommitIdentity{CommandID: string(cid.CommandID), OperationID: string(cid.OperationID), Cycle: cid.Cycle}, cur, nil
+}
+func (c *SessionConversation) newIntent(msg *agentschema.Message, meta session.MessageMetadata) (intent session.DomainCommitIntent, cur session.ContextCursor, err error) {
+	id, cur, err := c.domainIdentity()
+	if err == nil {
+		intent, err = session.NewDomainCommitIntent(id, msg, meta)
+	}
+	return intent, cur, err
+}
+func (c *SessionConversation) recordReceipt(stage agentrun.DomainCommitStage, receipt *session.DomainCommitReceipt) {
+	cur := c.ContextCursor()
+	c.locked(func() {
+		c.cycleCursor = cur
+		if stage == "" {
+			return
+		}
+		delete(c.pendingCommits, stage)
+		if receipt != nil {
+			if c.lastCommitReceipts == nil {
+				c.lastCommitReceipts = map[agentrun.DomainCommitStage]*session.DomainCommitReceipt{}
+			}
+			c.lastCommitReceipts[stage] = receipt
+		}
+	})
 }
 
 func (c *SessionConversation) AppendAssistant(content string) error {
 	return c.AppendAssistantWithMetadata(content, "", session.MessageMetadata{})
 }
-
-func (c *SessionConversation) AppendAssistantWithMetadata(content, _ string, metadata session.MessageMetadata) error {
-	if c == nil || c.session == nil {
-		return fmt.Errorf("会话不存在")
-	}
-	id := c.agentCycleIdentitySnapshot()
-	if !agentrun.ValidCycleIdentity(id) {
-		return ErrMissingAgentCycleIdentity
+func (c *SessionConversation) AppendAssistantWithMetadata(content, _ string, metadata session.MessageMetadata) (err error) {
+	if err = c.checkReady(nil); err != nil {
+		return err
 	}
 	msg := agentschema.AssistantMessage(content, nil)
 	msg.Extra = providers.ContinuationExtra(metadata.ProviderContinuation)
-	intent, err := session.NewDomainCommitIntent(session.DomainCommitIdentity{
-		CommandID: string(id.CommandID), OperationID: string(id.OperationID), Cycle: id.Cycle,
-	}, msg, metadata)
+	intent, _, err := c.newIntent(msg, metadata)
 	if err != nil {
 		return err
 	}
-	c.cycleMu.Lock()
-	defer c.cycleMu.Unlock()
-	c.ensureCycleCommitMapsLocked()
-	intent = intent.WithExpectedContextCursor(c.cycleCursor)
-	if pending := c.pendingCommits[agentrun.DomainCommitOutput]; pending != nil && pending.Hash != intent.Hash {
-		return fmt.Errorf("agent cycle staged multiple assistant payloads")
-	}
-	c.pendingCommits[agentrun.DomainCommitOutput] = &intent
-	return nil
+	c.locked(func() {
+		if c.pendingCommits == nil {
+			c.pendingCommits = map[agentrun.DomainCommitStage]*session.DomainCommitIntent{}
+		}
+		intent = intent.WithExpectedContextCursor(c.cycleCursor)
+		if p := c.pendingCommits[agentrun.DomainCommitOutput]; p != nil && p.Hash != intent.Hash {
+			err = errors.New("agent cycle staged multiple assistant payloads")
+			return
+		}
+		c.pendingCommits[agentrun.DomainCommitOutput] = &intent
+	})
+	return err
 }
 
-func (c *SessionConversation) CommitAgentCanonicalOutput(ctx context.Context, message *agentschema.Message, metadata session.MessageMetadata, checkpoint agentcanonical.CanonicalCheckpoint) (session.DomainCommitReceipt, error) {
-	if c == nil || c.session == nil {
-		return session.DomainCommitReceipt{}, fmt.Errorf("会话不存在")
+func (c *SessionConversation) commitCanonical(ctx context.Context, intent session.DomainCommitIntent, checkpoint agentcanonical.CanonicalCheckpoint, stage agentrun.DomainCommitStage) (session.DomainCommitReceipt, error) {
+	intent.Checkpoint = checkpoint
+	receipt, err := c.CommitDomainMessageContext(ctx, intent)
+	if err == nil {
+		c.recordReceipt(stage, &receipt)
+	}
+	return receipt, err
+}
+func (c *SessionConversation) CommitAgentCanonicalOutput(ctx context.Context, message *agentschema.Message, metadata session.MessageMetadata, checkpoint agentcanonical.CanonicalCheckpoint) (r session.DomainCommitReceipt, err error) {
+	if err = c.checkReady(nil); err != nil {
+		return r, err
 	}
 	if message == nil || message.Role != agentschema.Assistant || len(message.ToolCalls) != 0 {
-		return session.DomainCommitReceipt{}, fmt.Errorf("canonical session output requires a final assistant message")
+		return r, errors.New("canonical session output requires a final assistant message")
 	}
-	id := c.agentCycleIdentitySnapshot()
-	if !agentrun.ValidCycleIdentity(id) {
-		return session.DomainCommitReceipt{}, ErrMissingAgentCycleIdentity
+	if intent, cur, err := c.newIntent(message, metadata); err != nil {
+		return r, err
+	} else {
+		return c.commitCanonical(ctx, intent.WithExpectedContextCursor(cur), checkpoint, agentrun.DomainCommitOutput)
 	}
-	intent, err := session.NewDomainCommitIntent(session.DomainCommitIdentity{
-		CommandID: string(id.CommandID), OperationID: string(id.OperationID), Cycle: id.Cycle,
-	}, message, metadata)
-	if err != nil {
-		return session.DomainCommitReceipt{}, err
-	}
-	c.cycleMu.Lock()
-	intent = intent.WithExpectedContextCursor(c.cycleCursor)
-	intent.Checkpoint = checkpoint
-	c.cycleMu.Unlock()
-	receipt, err := c.session.CommitDomainMessageContext(ctx, intent)
-	if err != nil {
-		return session.DomainCommitReceipt{}, err
-	}
-	c.cycleMu.Lock()
-	c.cycleCursor = c.session.ContextCursor()
-	c.ensureCycleCommitMapsLocked()
-	c.lastCommitReceipts[agentrun.DomainCommitOutput] = &receipt
-	c.cycleMu.Unlock()
-	return receipt, nil
 }
 
 func (c *SessionConversation) BindAgentCycleIdentity(identity agentrun.CycleIdentity) {
-	if c == nil {
-		return
+	if c != nil {
+		cur := c.ContextCursor()
+		c.locked(func() {
+			c.cycleIdentity, c.cycleCursor, c.pendingCommits, c.lastCommitReceipts = identity, cur, nil, nil
+		})
 	}
-	cursor := c.session.ContextCursor()
-	c.cycleMu.Lock()
-	c.cycleIdentity, c.cycleCursor, c.inputCommit = identity, cursor, nil
-	c.pendingCommits = make(map[agentrun.DomainCommitStage]*session.DomainCommitIntent)
-	c.lastCommitReceipts = make(map[agentrun.DomainCommitStage]*session.DomainCommitReceipt)
-	c.cycleMu.Unlock()
 }
-
-func (c *SessionConversation) BindAgentCycleInputCommit(commit func() error) {
-	if c == nil {
-		return
-	}
-	c.cycleMu.Lock()
-	c.inputCommit = commit
-	c.cycleMu.Unlock()
+func (c *SessionConversation) PendingAgentCycleCommit(stage agentrun.DomainCommitStage) (intent agentrun.DomainCommitIntent, ok bool, err error) {
+	c.locked(func() {
+		if p := c.pendingCommits[stage]; p != nil {
+			intent, ok = agentrun.DomainCommitIntent{Identity: c.cycleIdentity, Stage: stage, Hash: p.Hash}, true
+		}
+	})
+	return intent, ok, nil
 }
-
-func (c *SessionConversation) agentCycleIdentitySnapshot() agentrun.CycleIdentity {
-	if c == nil {
-		return agentrun.CycleIdentity{}
-	}
-	c.cycleMu.Lock()
-	defer c.cycleMu.Unlock()
-	return c.cycleIdentity
-}
-
-func (c *SessionConversation) PendingAgentCycleCommit(stage agentrun.DomainCommitStage) (agentrun.DomainCommitIntent, bool, error) {
-	if c == nil {
-		return agentrun.DomainCommitIntent{}, false, nil
-	}
-	c.cycleMu.Lock()
-	defer c.cycleMu.Unlock()
-	pending := c.pendingCommits[stage]
-	if pending == nil {
-		return agentrun.DomainCommitIntent{}, false, nil
-	}
-	return agentrun.DomainCommitIntent{Identity: c.cycleIdentity, Stage: stage, Hash: pending.Hash}, true, nil
-}
-
 func (c *SessionConversation) CommitAgentCycle(ctx context.Context, outcome agentrun.Outcome) error {
 	return c.CommitAgentCycleStage(ctx, agentrun.DomainCommitOutput, outcome)
 }
-
 func (c *SessionConversation) CommitAgentCycleStage(_ context.Context, stage agentrun.DomainCommitStage, outcome agentrun.Outcome) error {
-	if c == nil || c.session == nil {
+	if c.checkReady(nil) != nil {
 		return nil
 	}
-	c.cycleMu.Lock()
-	c.ensureCycleCommitMapsLocked()
-	if (stage == agentrun.DomainCommitOutput && !agentrun.OutcomeMayCommitDomain(outcome)) || c.pendingCommits[stage] == nil {
+	var intent session.DomainCommitIntent
+	var commit bool
+	c.locked(func() {
+		if p := c.pendingCommits[stage]; p != nil && (stage != agentrun.DomainCommitOutput || agentrun.OutcomeMayCommitDomain(outcome)) {
+			intent, commit = *p, true
+			return
+		}
 		delete(c.pendingCommits, stage)
 		delete(c.lastCommitReceipts, stage)
-		c.cycleMu.Unlock()
+	})
+	if !commit {
 		return nil
 	}
-	intent := *c.pendingCommits[stage]
-	c.cycleMu.Unlock()
-	receipt, err := c.session.CommitDomainMessage(intent)
-	if err != nil {
-		return err
-	}
-	cursor := c.session.ContextCursor()
-	c.cycleMu.Lock()
-	delete(c.pendingCommits, stage)
-	c.lastCommitReceipts[stage] = &receipt
-	c.cycleCursor = cursor
-	c.cycleMu.Unlock()
-	return nil
+	_, err := c.commitCanonical(context.Background(), intent, nil, stage)
+	return err
 }
-
-func (c *SessionConversation) LastAgentCycleCommitReceipt(stage agentrun.DomainCommitStage) (agentrun.DomainCommitReceipt, bool) {
-	if c == nil {
-		return agentrun.DomainCommitReceipt{}, false
-	}
-	c.cycleMu.Lock()
-	defer c.cycleMu.Unlock()
-	receipt := c.lastCommitReceipts[stage]
-	if receipt == nil {
-		return agentrun.DomainCommitReceipt{}, false
-	}
-	return agentrun.DomainCommitReceipt{
-		Identity: c.cycleIdentity, Stage: stage, Hash: receipt.Hash, Revision: strconv.FormatUint(receipt.ContextRevision, 10),
-	}, true
-}
-
-func (c *SessionConversation) ensureCycleCommitMapsLocked() {
-	if c.pendingCommits == nil {
-		c.pendingCommits = make(map[agentrun.DomainCommitStage]*session.DomainCommitIntent)
-	}
-	if c.lastCommitReceipts == nil {
-		c.lastCommitReceipts = make(map[agentrun.DomainCommitStage]*session.DomainCommitReceipt)
-	}
+func (c *SessionConversation) LastAgentCycleCommitReceipt(stage agentrun.DomainCommitStage) (out agentrun.DomainCommitReceipt, ok bool) {
+	c.locked(func() {
+		if r := c.lastCommitReceipts[stage]; r != nil {
+			out, ok = agentrun.DomainCommitReceipt{Identity: c.cycleIdentity, Stage: stage, Hash: r.Hash, Revision: strconv.FormatUint(r.ContextRevision, 10)}, true
+		}
+	})
+	return out, ok
 }
 
 func (c *SessionConversation) AppendContextMessage(msg *agentschema.Message) error {
@@ -289,141 +256,63 @@ func (c *SessionConversation) AppendContextMessage(msg *agentschema.Message) err
 	}
 	return c.AppendContextMessages(msg)
 }
-
 func (c *SessionConversation) AppendContextMessages(messages ...*agentschema.Message) error {
-	if c == nil || c.session == nil {
-		return fmt.Errorf("会话不存在")
-	}
-	if len(messages) == 0 {
-		return nil
-	}
-	id := c.agentCycleIdentitySnapshot()
-	if !agentrun.ValidCycleIdentity(id) {
-		return ErrMissingAgentCycleIdentity
-	}
-	c.cycleMu.Lock()
-	cursor := c.cycleCursor
-	c.cycleMu.Unlock()
-	if err := c.session.AppendContextMessagesAt(cursor, messages...); err != nil {
+	if err := c.checkReady(nil); err != nil || len(messages) == 0 {
 		return err
 	}
-	next := c.session.ContextCursor()
-	c.cycleMu.Lock()
-	c.cycleCursor = next
-	c.cycleMu.Unlock()
+	if _, cur, err := c.domainIdentity(); err != nil {
+		return err
+	} else if err = c.AppendContextMessagesAt(cur, messages...); err != nil {
+		return err
+	}
+	c.recordReceipt("", nil)
 	return nil
 }
 
-func (c *SessionConversation) ToolResultContextPolicy() toolresult.ContextPolicy {
-	if c == nil {
-		return toolresult.ContextPolicy{}
-	}
-	kind := strings.TrimSpace(c.agentKind)
-	if kind == "" {
-		kind = config.AgentKindIDE
-	}
-	return toolresult.ResolveContextPolicy(c.cfg, kind)
-}
-
-func (c *SessionConversation) ToolArtifactStore() agenttool.ToolArtifactBackend {
-	if c == nil || c.session == nil {
-		return nil
-	}
-	return c.session.ToolArtifactStore()
-}
-func (c *SessionConversation) AppendDisplayEvent(event session.DisplayEvent) error {
-	if c == nil || c.session == nil {
-		return fmt.Errorf("会话不存在")
-	}
-	return c.session.AppendDisplayEvent(event)
-}
-func (c *SessionConversation) RecordDisplayAsk(event session.DisplayEvent) error {
-	if c == nil || c.session == nil {
-		return fmt.Errorf("session does not exist")
-	}
-	return c.session.RecordDisplayAsk(event)
-}
-func (c *SessionConversation) MarkInterrupted(userMessage, assistantContent, reason string) error {
-	if c == nil || c.session == nil {
-		return fmt.Errorf("会话不存在")
-	}
-	return c.session.MarkInterrupted(userMessage, assistantContent, reason)
-}
-func (c *SessionConversation) PendingInterruption() *session.Interruption {
-	if c == nil || c.session == nil {
-		return nil
-	}
-	return c.session.PendingInterruption()
-}
-func (c *SessionConversation) ResolveInterruption(id string) error {
-	if c == nil || c.session == nil {
-		return fmt.Errorf("会话不存在")
-	}
-	return c.session.ResolveInterruption(id)
-}
-
-// Model context assembly and canonical transcript access.
 type sessionModelContextCommitState struct {
-	cursor            session.ContextCursor
-	input             session.DomainCommitIntent
-	durable           bool
-	canonicalMessages []*agentschema.Message
-	effectiveMessages []*agentschema.Message
+	cursor  session.ContextCursor
+	input   session.DomainCommitIntent
+	durable bool
 }
 
-func (c *SessionConversation) ModelContextBudget() agentcontext.Budget {
-	if c == nil {
-		return agentcontext.DefaultBudget()
+func (c *SessionConversation) AssembleModelContext(ctx context.Context, _ string, input agentcontext.ModelContextInput) (res agentcontext.ModelContextResult, err error) {
+	if err = c.checkReady(ctx); err != nil {
+		return res, err
 	}
-	return agentcontext.ContextBudgetForAgent(c.cfg, c.agentKind)
-}
-
-func (c *SessionConversation) AssembleModelContext(ctx context.Context, _ string, input agentcontext.ModelContextInput) (agentcontext.ModelContextResult, error) {
-	if c == nil || c.session == nil {
-		return agentcontext.ModelContextResult{}, fmt.Errorf("会话不存在")
+	if err = c.RefreshCanonical(ctx); err != nil {
+		return res, err
 	}
-	if err := ctx.Err(); err != nil {
-		return agentcontext.ModelContextResult{}, err
-	}
-	if err := c.session.RefreshCanonical(ctx); err != nil {
-		return agentcontext.ModelContextResult{}, err
-	}
-	intent, err := c.acceptedInputDomainCommitIntent(input.UserMessage, input.Attachments, input.UserReferences)
+	intent, err := c.acceptedInputIntent(input.UserMessage, input.Attachments, input.UserReferences)
 	durable := err == nil
 	if err != nil && !errors.Is(err, ErrMissingAgentCycleIdentity) {
-		return agentcontext.ModelContextResult{}, err
+		return res, err
 	}
-	var (
-		snapshot     session.ContextSnapshot
-		inputIndex   int
-		materialized bool
-	)
+	var snap session.ContextSnapshot
+	var idx int
+	var materialized bool
 	if durable {
-		snapshot, inputIndex, materialized, err = c.session.SnapshotContextForDomainCommit(intent.Identity, agentschema.User, intent.Hash)
-		if err != nil {
-			return agentcontext.ModelContextResult{}, err
-		}
+		snap, idx, materialized, err = c.SnapshotContextForDomainCommit(intent.Identity, agentschema.User, intent.Hash)
 	} else {
-		snapshot, err = c.session.SnapshotContext()
-		if err != nil {
-			return agentcontext.ModelContextResult{}, fmt.Errorf("snapshot session model context: %w", err)
-		}
+		snap, err = c.SnapshotContext()
 	}
-	frags := append(append([]agentcontext.Fragment(nil), input.Fragments...), c.runtimeContextFragments()...)
-	var canonicalMessages []*agentschema.Message
-	if materialized {
-		snapshot.EffectiveMessages = append([]*agentschema.Message(nil), snapshot.EffectiveMessages...)
-		accepted := snapshot.EffectiveMessages[inputIndex].Clone()
-		accepted.Content = input.UserMessage
-		snapshot.EffectiveMessages[inputIndex] = accepted
-		canonicalMessages = toolresult.ApplyContextPolicy(snapshot.EffectiveMessages, c.ToolResultContextPolicy())
-	} else {
-		history := toolresult.ApplyContextPolicy(append([]*agentschema.Message(nil), snapshot.EffectiveMessages...), c.ToolResultContextPolicy())
-		canonicalMessages = append(history, agentschema.UserMessageWithAttachments(input.UserMessage, input.Attachments))
-	}
-	assembled, err := agentcontext.NewAssembler(input.Budget).Assemble(ctx, agentcontext.AssembleRequest{Messages: canonicalMessages, Fragments: frags})
 	if err != nil {
-		return agentcontext.ModelContextResult{}, err
+		return res, err
+	}
+	msgs := slices.Clone(snap.EffectiveMessages)
+	if materialized {
+		accepted := msgs[idx].Clone()
+		accepted.Content = input.UserMessage
+		msgs[idx] = accepted
+	}
+	msgs = toolresult.ApplyContextPolicy(msgs, c.ToolResultContextPolicy())
+	if !materialized {
+		msgs = append(msgs, agentschema.UserMessageWithAttachments(input.UserMessage, input.Attachments))
+	}
+	assembled, err := agentcontext.NewAssembler(input.Budget).Assemble(ctx, agentcontext.AssembleRequest{
+		Messages: msgs, Fragments: append(slices.Clone(input.Fragments), c.runtimeContextFragments()...),
+	})
+	if err != nil {
+		return res, err
 	}
 	for _, f := range assembled.Fragments {
 		if f.Source == "workspace.runtime.stable" && f.Truncated {
@@ -432,203 +321,93 @@ func (c *SessionConversation) AssembleModelContext(ctx context.Context, _ string
 				locale = c.cfg.Language
 			}
 			slog.ErrorContext(ctx, "[lore] stable workspace context exceeds injection budget", "bytes", len(c.stableContext), "limit", f.Limit)
-			return agentcontext.ModelContextResult{}, fmt.Errorf("%s", i18n.New(locale).T("lore.index.contextTooLarge", "limit", f.Limit))
+			return res, fmt.Errorf("%s", i18n.New(locale).T("lore.index.contextTooLarge", "limit", f.Limit))
 		}
 	}
-	return agentcontext.ModelContextResult{
-		Messages: assembled.Messages, Context: assembled,
-		CommitState: sessionModelContextCommitState{
-			cursor: snapshot.Cursor, input: intent, durable: durable,
-			canonicalMessages: agentcontext.CloneMessages(canonicalMessages),
-			effectiveMessages: agentcontext.CloneMessages(assembled.Messages),
-		},
-	}, nil
+	return agentcontext.ModelContextResult{Messages: assembled.Messages, Context: assembled, CommitState: sessionModelContextCommitState{snap.Cursor, intent, durable}}, nil
 }
 
+func (c *SessionConversation) extractCommitState(ctx context.Context, assembled agentcontext.ModelContextResult) (state sessionModelContextCommitState, err error) {
+	if err = c.checkReady(ctx); err != nil {
+		return state, err
+	}
+	state, ok := assembled.CommitState.(sessionModelContextCommitState)
+	if !ok {
+		return state, errors.New("session model context is missing commit state")
+	}
+	if !state.durable {
+		return state, ErrMissingAgentCycleIdentity
+	}
+	return state, nil
+}
 func (c *SessionConversation) CommitModelInput(ctx context.Context, _ string, assembled agentcontext.ModelContextResult) error {
-	if c == nil || c.session == nil {
-		return fmt.Errorf("会话不存在")
+	state, err := c.extractCommitState(ctx, assembled)
+	if err == nil {
+		if _, err = c.commitCanonical(context.Background(), state.input.WithExpectedContextCursor(state.cursor), nil, agentrun.DomainCommitInput); err == nil {
+			c.rememberContextAssembly(assembled.Context)
+		}
 	}
-	if err := ctx.Err(); err != nil {
-		return err
+	return err
+}
+func (c *SessionConversation) MaterializeAgentCanonicalInput(ctx context.Context, message string, attachments []agentschema.Attachment, references []agentcontext.UserReference, checkpoint agentcanonical.CanonicalCheckpoint) (r session.DomainCommitReceipt, err error) {
+	if err = c.checkReady(ctx); err != nil {
+		return r, err
 	}
-	state, ok := assembled.CommitState.(sessionModelContextCommitState)
-	if !ok {
-		return fmt.Errorf("session model context is missing commit state")
-	}
-	if !state.durable {
-		return ErrMissingAgentCycleIdentity
-	}
-	intent := state.input.WithExpectedContextCursor(state.cursor)
-	c.cycleMu.Lock()
-	c.ensureCycleCommitMapsLocked()
-	c.pendingCommits[agentrun.DomainCommitInput] = &intent
-	c.cycleCursor = state.cursor
-	commitInput := c.inputCommit
-	c.cycleMu.Unlock()
-	var err error
-	if commitInput != nil {
-		err = commitInput()
+	if intent, err := c.acceptedInputIntent(message, attachments, references); err != nil {
+		return r, err
 	} else {
-		err = c.CommitAgentCycleStage(context.Background(), agentrun.DomainCommitInput, agentrun.Outcome{Status: agentrun.OutcomeCompleted})
+		return c.commitCanonical(ctx, intent, checkpoint, "")
 	}
-	if err != nil {
-		return err
-	}
-	c.rememberContextAssembly(assembled.Context)
-	return nil
 }
-
-func (c *SessionConversation) MaterializeAgentCanonicalInput(ctx context.Context, message string, attachments []agentschema.Attachment, references []agentcontext.UserReference, checkpoint agentcanonical.CanonicalCheckpoint) (session.DomainCommitReceipt, error) {
-	if c == nil || c.session == nil {
-		return session.DomainCommitReceipt{}, fmt.Errorf("会话不存在")
-	}
-	if err := ctx.Err(); err != nil {
-		return session.DomainCommitReceipt{}, err
-	}
-	intent, err := c.acceptedInputDomainCommitIntent(message, attachments, references)
-	if err != nil {
-		return session.DomainCommitReceipt{}, err
-	}
-	intent.Checkpoint = checkpoint
-	receipt, err := c.session.CommitDomainMessageContext(ctx, intent)
-	if err != nil {
-		return session.DomainCommitReceipt{}, err
-	}
-	c.cycleMu.Lock()
-	c.cycleCursor = c.session.ContextCursor()
-	c.cycleMu.Unlock()
-	return receipt, nil
-}
-
 func (c *SessionConversation) ApplyAgentPreparedContext(assembled agentcontext.ModelContextResult) error {
-	if c == nil || c.session == nil {
-		return fmt.Errorf("会话不存在")
+	state, err := c.extractCommitState(nil, assembled)
+	if err == nil {
+		c.locked(func() { c.cycleCursor = state.cursor })
+		c.rememberContextAssembly(assembled.Context)
 	}
-	state, ok := assembled.CommitState.(sessionModelContextCommitState)
-	if !ok {
-		return fmt.Errorf("session model context is missing commit state")
-	}
-	if !state.durable {
-		return ErrMissingAgentCycleIdentity
-	}
-	c.cycleMu.Lock()
-	c.cycleCursor = state.cursor
-	c.cycleMu.Unlock()
-	c.rememberContextAssembly(assembled.Context)
-	return nil
+	return err
 }
-
-func (c *SessionConversation) CommitAgentCanonicalContext(ctx context.Context, req agentcanonical.ContextCommitRequest) (session.ContextBatchReceipt, error) {
-	if c == nil || c.session == nil {
-		return session.ContextBatchReceipt{}, fmt.Errorf("session conversation is unavailable")
+func (c *SessionConversation) CommitAgentCanonicalContext(ctx context.Context, req agentcanonical.ContextCommitRequest) (r session.ContextBatchReceipt, err error) {
+	if err = c.checkReady(nil); err != nil {
+		return r, err
 	}
-	id := c.agentCycleIdentitySnapshot()
-	if !agentrun.ValidCycleIdentity(id) || req.Identity.CommandID != string(id.CommandID) || req.Identity.RunID != string(id.OperationID) || req.Identity.Cycle != id.Cycle {
-		return session.ContextBatchReceipt{}, ErrMissingAgentCycleIdentity
+	id, cur, err := c.domainIdentity()
+	if err != nil || req.Identity.CommandID != id.CommandID || req.Identity.RunID != id.OperationID || req.Identity.Cycle != id.Cycle {
+		return r, ErrMissingAgentCycleIdentity
 	}
 	msgs := make([]*agentschema.Message, len(req.Messages))
 	for i := range req.Messages {
 		msgs[i] = req.Messages[i].Clone()
 	}
-	c.cycleMu.Lock()
-	cursor := c.cycleCursor
-	c.cycleMu.Unlock()
-	receipt, err := c.session.CommitContextBatch(ctx, cursor, session.DomainCommitIdentity{
-		CommandID: req.Identity.CommandID, OperationID: req.Identity.RunID, Cycle: req.Identity.Cycle,
-	}, req.Sequence, msgs, req.Checkpoint)
-	if err != nil {
-		return session.ContextBatchReceipt{}, err
+	if r, err = c.CommitContextBatch(ctx, cur, id, req.Sequence, msgs, req.Checkpoint); err == nil {
+		c.locked(func() { c.cycleCursor = r.Cursor })
 	}
-	c.cycleMu.Lock()
-	c.cycleCursor = receipt.Cursor
-	c.cycleMu.Unlock()
-	return receipt, nil
+	return r, err
 }
 
-func (c *SessionConversation) acceptedInputDomainCommitIntent(message string, attachments []agentschema.Attachment, refs []agentcontext.UserReference) (session.DomainCommitIntent, error) {
-	id := c.agentCycleIdentitySnapshot()
-	if !agentrun.ValidCycleIdentity(id) {
-		return session.DomainCommitIntent{}, ErrMissingAgentCycleIdentity
-	}
-	userRefs := append([]agentcontext.UserReference(nil), refs...)
-	return session.NewDomainCommitIntent(session.DomainCommitIdentity{
-		CommandID: string(id.CommandID), OperationID: string(id.OperationID), Cycle: id.Cycle,
-	}, agentschema.UserMessageWithAttachments(message, attachments), session.MessageMetadata{
-		AgentKind: c.agentKind, UserReferences: userRefs, DisplayContent: c.inputDisplayContent,
-		ContextOnly: c.inputVisibility == agentrun.InputModelOnly,
+func (c *SessionConversation) acceptedInputIntent(message string, attachments []agentschema.Attachment, refs []agentcontext.UserReference) (session.DomainCommitIntent, error) {
+	intent, _, err := c.newIntent(agentschema.UserMessageWithAttachments(message, attachments), session.MessageMetadata{
+		AgentKind: c.agentKind, UserReferences: slices.Clone(refs),
+		DisplayContent: c.inputDisplayContent, ContextOnly: c.inputVisibility == agentrun.InputModelOnly,
 	})
+	return intent, err
 }
-
-func (c *SessionConversation) runtimeContextFragments() []agentcontext.Fragment {
-	if c == nil {
-		return nil
-	}
-	frags := make([]agentcontext.Fragment, 0, 2)
-	if strings.TrimSpace(c.stableContext) != "" {
-		title := strings.TrimSpace(c.stableContextTitle)
-		if title == "" {
-			title = "Stable Context"
+func (c *SessionConversation) runtimeContextFragments() (frags []agentcontext.Fragment) {
+	add := func(id, source, defTitle, title, purpose, content, note string, placement agentcontext.Placement, stability agentschema.ContextStability) {
+		if strings.TrimSpace(content) != "" {
+			frags = append(frags, agentcontext.Fragment{ID: id, Source: source, Title: cmp.Or(strings.TrimSpace(title), defTitle), Purpose: purpose, Content: content, Placement: placement, Included: true, Stability: stability, Note: note})
 		}
-		frags = append(frags, agentcontext.Fragment{
-			ID: "workspace_runtime_stable", Source: "workspace.runtime.stable", Title: title,
-			Purpose: "provide cache-stable workspace sources for the current agent session",
-			Content: c.stableContext, Placement: agentcontext.PlacementLeadingMessage, Included: true,
-			Stability: agentschema.ContextStablePrefix,
-			Note:      "source=workspace source projection; lifecycle=replaceable stable prefix; file bodies=on demand",
-		})
 	}
-	if strings.TrimSpace(c.dynamicContext) != "" {
-		title := strings.TrimSpace(c.dynamicContextTitle)
-		if title == "" {
-			title = "Current Turn Dynamic Context"
-		}
-		frags = append(frags, agentcontext.Fragment{
-			ID: "workspace_runtime_dynamic", Source: "workspace.runtime.dynamic", Title: title,
-			Purpose: "provide turn-scoped workspace sources for the current request",
-			Content: c.dynamicContext, Placement: agentcontext.PlacementFinalUserPrefix, Included: true,
-			Note: "source=workspace source projection; placement=final user prefix; file bodies=on demand",
-		})
-	}
+	add("workspace_runtime_stable", "workspace.runtime.stable", "Stable Context", c.stableContextTitle, "provide cache-stable workspace sources for the current agent session", c.stableContext, "source=workspace source projection; lifecycle=replaceable stable prefix; file bodies=on demand", agentcontext.PlacementLeadingMessage, agentschema.ContextStablePrefix)
+	add("workspace_runtime_dynamic", "workspace.runtime.dynamic", "Current Turn Dynamic Context", c.dynamicContextTitle, "provide turn-scoped workspace sources for the current request", c.dynamicContext, "source=workspace source projection; placement=final user prefix; file bodies=on demand", agentcontext.PlacementFinalUserPrefix, "")
 	return frags
 }
-
 func (c *SessionConversation) rememberContextAssembly(result agentcontext.Result) {
-	if c == nil {
-		return
-	}
 	sources := make([]agentcontext.Source, len(result.Fragments))
 	for i, f := range result.Fragments {
-		sources[i] = agentcontext.Source{
-			Source: f.Source, Title: f.Title, Purpose: f.Purpose, Content: f.Content,
-			Placement: f.Placement, Limit: f.Limit, Included: f.Included, Truncated: f.Truncated, Note: f.Note,
-		}
+		sources[i] = agentcontext.Source{Source: f.Source, Title: f.Title, Purpose: f.Purpose, Content: f.Content, Placement: f.Placement, Limit: f.Limit, Included: f.Included, Truncated: f.Truncated, Note: f.Note}
 	}
-	c.cycleMu.Lock()
-	c.lastContextSummary = agentcontext.SourceSummary(sources, agentcontext.DefaultAuditPreviewChars)
-	c.cycleMu.Unlock()
-}
-
-func (c *SessionConversation) CanonicalHistoryHead(ctx context.Context) (agentcanonical.CanonicalHistoryHead, error) {
-	return c.session.CanonicalHistoryHead(ctx)
-}
-
-func (c *SessionConversation) CanonicalMessages(ctx context.Context) ([]*agentschema.Message, error) {
-	if c == nil || c.session == nil {
-		return nil, fmt.Errorf("session canonical transcript is unavailable")
-	}
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-	}
-	return c.session.ReadCanonicalMessages(ctx)
-}
-
-func (c *SessionConversation) VisitCanonicalMessages(ctx context.Context, visit func(*agentschema.Message) error) error {
-	return c.session.VisitCanonicalMessages(ctx, visit)
-}
-
-func (c *SessionConversation) ReadCanonicalWindow(ctx context.Context, count int, archive *agenthistory.HistoryArchive) ([]*agentschema.Message, error) {
-	return c.session.ReadCanonicalWindow(ctx, count, archive)
+	c.locked(func() {
+		c.lastContextSummary = agentcontext.SourceSummary(sources, agentcontext.DefaultAuditPreviewChars)
+	})
 }

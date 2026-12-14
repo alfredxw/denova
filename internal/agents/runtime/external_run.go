@@ -108,6 +108,13 @@ func (run *ExternalRun) emitError(err error) {
 	}})
 }
 
+func goalNextTurn(goal publicgoal.GoalState, msg string) ExternalCycleInput {
+	return ExternalCycleInput{
+		Request:  agentchat.ChatRequest{CommandID: "goal-" + rand.Text(), Message: msg, InputVisibility: agentrun.InputModelOnly},
+		Delivery: agentrun.DeliveryNextTurn, GoalID: goal.ID, GoalRevision: goal.Revision,
+	}
+}
+
 func (run *ExternalRun) drain(ctx context.Context) agentrun.Outcome {
 	c := run.control
 	last := agentrun.Outcome{Status: agentrun.OutcomeCompleted}
@@ -127,13 +134,7 @@ func (run *ExternalRun) drain(ctx context.Context) agentrun.Outcome {
 			return agentrun.Outcome{Status: agentrun.OutcomeAborted}
 		}
 		if ctx.Err() != nil {
-			err = c.update(context.WithoutCancel(ctx), func(cur *externalControlState) error {
-				cur.Phase = agentrun.RunPhaseSuspended
-				if cur.Current != nil {
-					cur.Current.Resume = true
-				}
-				return nil
-			})
+			err = c.update(context.WithoutCancel(ctx), func(cur *externalControlState) error { cur.suspend(); return nil })
 			c.mu.Unlock()
 			return agentrun.Outcome{Status: agentrun.OutcomeSuspended, Error: errors.Join(ctx.Err(), err)}
 		}
@@ -247,10 +248,7 @@ func (run *ExternalRun) drain(ctx context.Context) agentrun.Outcome {
 				}
 				cur.Current = nil
 				if pendingGoal.Active() && len(cur.Queue) == 0 && (input.Resume || cur.Phase == agentrun.RunPhaseSuspended) {
-					cur.Queue = append(cur.Queue, ExternalCycleInput{
-						Request:  agentchat.ChatRequest{CommandID: "goal-" + rand.Text(), Message: "Continue the active goal from the confirmed work. Verify what remains before making further changes.", InputVisibility: agentrun.InputModelOnly},
-						Delivery: agentrun.DeliveryNextTurn, GoalID: pendingGoal.ID, GoalRevision: pendingGoal.Revision,
-					})
+					cur.Queue = append(cur.Queue, goalNextTurn(pendingGoal, "Continue the active goal from the confirmed work. Verify what remains before making further changes."))
 				}
 				return nil
 			}
@@ -306,8 +304,8 @@ func (run *ExternalRun) deliverFollowUps() {
 		pending := st.Queue[:0]
 		for _, in := range st.Queue {
 			if in.Delivery == agentrun.DeliveryFollowUp {
-				st.Current.Guidance = append(st.Current.Guidance, in.Request)
-				st.Current.Resume, delivered = true, true
+				st.addGuidance(in.Request)
+				delivered = true
 			} else {
 				pending = append(pending, in)
 			}
@@ -337,10 +335,13 @@ func (run *ExternalRun) afterCommit(ctx context.Context, rt *external.RuntimeSes
 		return nil
 	}
 	c := run.control
+	canEvaluate := func(st externalControlState) bool {
+		return st.Phase == agentrun.RunPhaseRunning && len(st.Queue) == 0 && (st.Current == nil || len(st.Current.Guidance) <= run.guidance)
+	}
 	c.mu.Lock()
 	state, err := c.read(ctx)
 	c.mu.Unlock()
-	if err != nil || state.Phase != agentrun.RunPhaseRunning || len(state.Queue) != 0 || (state.Current != nil && len(state.Current.Guidance) > run.guidance) {
+	if err != nil || !canEvaluate(state) {
 		return err
 	}
 	goal, present, err := c.store.Goal(ctx)
@@ -359,16 +360,13 @@ func (run *ExternalRun) afterCommit(ctx context.Context, rt *external.RuntimeSes
 	}
 	c.mu.Lock()
 	state, err = c.read(ctx)
-	if err != nil || state.Phase != agentrun.RunPhaseRunning || len(state.Queue) != 0 || (state.Current != nil && len(state.Current.Guidance) > run.guidance) {
+	if err != nil || !canEvaluate(state) {
 		c.mu.Unlock()
 		return err
 	}
 	if verdict.Verdict == publicgoal.GoalVerdictContinue {
 		err = c.update(ctx, func(cur *externalControlState) error {
-			cur.Queue = append(cur.Queue, ExternalCycleInput{
-				Request:  agentchat.ChatRequest{CommandID: "goal-" + rand.Text(), Message: verdict.Input.Text, InputVisibility: agentrun.InputModelOnly},
-				Delivery: agentrun.DeliveryNextTurn, GoalID: goal.ID, GoalRevision: goal.Revision,
-			})
+			cur.Queue = append(cur.Queue, goalNextTurn(goal, verdict.Input.Text))
 			return nil
 		})
 		c.mu.Unlock()
@@ -392,8 +390,7 @@ func (run *ExternalRun) afterCommit(ctx context.Context, rt *external.RuntimeSes
 	}
 	run.goalEvaluated = true
 	data, _ := json.Marshal(updated)
-	var payload map[string]any
-	_ = json.Unmarshal(data, &payload)
+	payload, _ := external.DecodeJSON[map[string]any](data)
 	payload["schema"], payload["present"] = "agent.goal.v1", true
 	run.send(agentrun.Event{Type: "goal_updated", Data: payload})
 	return nil
@@ -418,14 +415,13 @@ func evaluateExternalGoal(ctx context.Context, rt *external.RuntimeSession) (pub
 	if err := json.NewDecoder(strings.NewReader(text[start:])).Decode(&payload); err != nil {
 		return decision, err
 	}
-	switch strings.ToLower(strings.TrimSpace(payload.Verdict)) {
-	case "complete", "completed":
-		decision.Verdict = publicgoal.GoalVerdictComplete
-	case "block", "blocked":
-		decision.Verdict = publicgoal.GoalVerdictBlocked
-	case "continue", "incomplete", "not_complete":
-		decision.Verdict = publicgoal.GoalVerdictContinue
-	default:
+	verdicts := map[string]publicgoal.GoalVerdict{
+		"complete": publicgoal.GoalVerdictComplete, "completed": publicgoal.GoalVerdictComplete,
+		"block": publicgoal.GoalVerdictBlocked, "blocked": publicgoal.GoalVerdictBlocked,
+		"continue": publicgoal.GoalVerdictContinue, "incomplete": publicgoal.GoalVerdictContinue, "not_complete": publicgoal.GoalVerdictContinue,
+	}
+	var ok bool
+	if decision.Verdict, ok = verdicts[strings.ToLower(strings.TrimSpace(payload.Verdict))]; !ok {
 		return decision, errors.New("invalid Goal evaluation verdict")
 	}
 	decision.Reason = strings.TrimSpace(payload.Reason)

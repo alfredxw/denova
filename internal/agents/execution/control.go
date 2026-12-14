@@ -1,6 +1,7 @@
 package execution
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -10,9 +11,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
-	agentchat "denova/internal/agents/chat"
 	agentconversation "denova/internal/agents/conversation"
 	agentlifecycle "denova/internal/agents/lifecycle"
 	agentrun "denova/internal/agents/run"
@@ -26,53 +27,82 @@ import (
 	agentsession "github.com/alfredxw/denova/agent/session"
 )
 
-type OperationProjection struct {
-	Receipt    agentrun.CommandReceipt
-	Phase      agentrun.RunPhase
-	Queued     bool
-	Outcome    *agentrun.Outcome
-	Content    string
-	FinishedAt time.Time
-}
+type (
+	OperationProjection struct {
+		Receipt    agentrun.CommandReceipt
+		Phase      agentrun.RunPhase
+		Queued     bool
+		Outcome    *agentrun.Outcome
+		Content    string
+		FinishedAt time.Time
+	}
+	RuntimeRecoveryActionKind string
+	RuntimeRecoveryAction     struct {
+		Kind        RuntimeRecoveryActionKind
+		ActionID    string
+		CommandID   agentrun.CommandID
+		OperationID agentrun.OperationID
+	}
+	RuntimeRecoveryDisplayMetadata struct {
+		Message, RegenerateFromTurnID string
+		Attachments                   []agentschema.Attachment
+	}
+	RecoveryObservation struct {
+		runtime                    *Runtime
+		session                    *agent.Session
+		observation                agentevent.Observation
+		initial                    agentevent.SessionSnapshot
+		binding                    agentrun.RuntimeBinding
+		options                    agentrun.Options
+		handle                     *runHandle
+		cancel                     context.CancelFunc
+		mu                         sync.Mutex
+		terminalDelivered, aborted atomic.Bool
+	}
+)
 
-func projectOperation(s agent.RunSnapshot) OperationProjection {
-	view := OperationProjection{
-		Receipt: mapCommandReceipt(s.Receipt), Phase: agentrun.RunPhaseRunning,
-		Queued: !s.Started, Content: s.Output, FinishedAt: s.FinishedAt,
-	}
-	if s.Suspended {
-		view.Phase = agentrun.RunPhaseSuspended
-	}
-	if s.Result != nil {
-		view.Phase = agentrun.RunPhaseIdle
-		o := publicResultOutcome(*s.Result, nil, s.Output, "")
-		view.Outcome = &o
-	}
-	return view
-}
+const (
+	RuntimeRecoveryAttach RuntimeRecoveryActionKind = "start_turn"
+	RuntimeRecoveryResume RuntimeRecoveryActionKind = "resume"
+	RuntimeRecoveryAbort  RuntimeRecoveryActionKind = "abort"
+)
 
-func resolveSessionKey(options agentrun.Options) (agentrun.RuntimeBinding, agentsession.Key, error) {
-	binding, err := agentrun.RuntimeBindingForOptions(options.Normalize(options.Workspace))
-	if err != nil {
-		return agentrun.RuntimeBinding{}, agentsession.Key{}, err
+var (
+	toolApprovalPermissions = map[string]agentinteraction.PermissionChoice{
+		session.ToolApprovalAllowOnceOptionID:      agentinteraction.PermissionAllowOnce,
+		session.ToolApprovalAllowWorkspaceOptionID: agentinteraction.PermissionRemember,
+		session.ToolApprovalDenyOptionID:           agentinteraction.PermissionDeny,
 	}
-	key, err := binding.AgentSessionKey()
-	return binding, key, err
-}
+	deliveryKindMap = map[agentevent.InputDelivery]agentrun.DeliveryKind{
+		agentevent.DeliverySteer: agentrun.DeliverySteer, agentevent.DeliveryFollowUp: agentrun.DeliveryFollowUp, agentevent.DeliveryNextTurn: agentrun.DeliveryNextTurn,
+	}
+	recentOpStatuses = map[agent.ResultStatus]agentrun.OperationStatus{
+		agentschema.ResultCompleted: agentrun.OperationSucceeded, agentschema.ResultAborted: agentrun.OperationAborted,
+	}
+)
 
-func (rt *Runtime) openSession(ctx context.Context, options agentrun.Options) (*agent.Session, agentrun.RuntimeBinding, error) {
+func resolveSessionKey(options agentrun.Options) (binding agentrun.RuntimeBinding, key agentsession.Key, err error) {
+	if binding, err = agentrun.RuntimeBindingForOptions(options.Normalize(options.Workspace)); err == nil {
+		key, err = binding.AgentSessionKey()
+	}
+	return
+}
+func (rt *Runtime) openSession(ctx context.Context, options agentrun.Options) (sess *agent.Session, binding agentrun.RuntimeBinding, err error) {
 	if !rt.ready() {
-		return nil, agentrun.RuntimeBinding{}, ErrRuntimeProjectionUnavailable
+		return nil, binding, ErrRuntimeProjectionUnavailable
 	}
 	binding, key, err := resolveSessionKey(options)
 	if err != nil {
-		return nil, agentrun.RuntimeBinding{}, err
+		return nil, binding, err
 	}
-	sess, err := rt.agent.Session(ctx, key)
-	return sess, binding, err
+	sess, err = rt.agent.Session(ctx, key)
+	return
 }
-
-func (rt *Runtime) taskSessions(ctx context.Context, root *agent.Session) ([]*agent.Session, error) {
+func (rt *Runtime) openTaskSessions(ctx context.Context, options agentrun.Options) ([]*agent.Session, error) {
+	root, _, err := rt.openSession(ctx, options)
+	if err != nil {
+		return nil, err
+	}
 	sessions, seen := []*agent.Session{root}, map[string]bool{}
 	for i := 0; i < len(sessions); i++ {
 		children, err := sessions[i].PendingChildTasks(ctx)
@@ -84,45 +114,37 @@ func (rt *Runtime) taskSessions(ctx context.Context, root *agent.Session) ([]*ag
 			if err != nil {
 				return nil, err
 			}
-			if seen[canonical] {
-				continue
+			if !seen[canonical] {
+				seen[canonical] = true
+				opened, err := rt.agent.Session(ctx, child.Key)
+				if err != nil {
+					return nil, err
+				}
+				sessions = append(sessions, opened)
 			}
-			seen[canonical] = true
-			opened, err := rt.agent.Session(ctx, child.Key)
-			if err != nil {
-				return nil, err
-			}
-			sessions = append(sessions, opened)
 		}
 	}
 	return sessions, nil
 }
-
-func (rt *Runtime) inspectTaskSession(ctx context.Context, key agentsession.Key) (agentevent.SessionSnapshot, error) {
-	snap, err := rt.agent.InspectSession(ctx, key)
-	if err == nil && snap.ChildTasksInitialized {
-		return snap, nil
-	}
-	if err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, agentschema.ErrCapabilityUnsupported) {
+func (rt *Runtime) inspectTaskSession(ctx context.Context, key agentsession.Key) (snap agentevent.SessionSnapshot, err error) {
+	if snap, err = rt.agent.InspectSession(ctx, key); (err == nil && snap.ChildTasksInitialized) || (err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, agentschema.ErrCapabilityUnsupported)) {
 		return snap, err
 	}
 	sess, err := rt.agent.Session(ctx, key)
 	if err != nil {
 		return agentevent.SessionSnapshot{}, err
 	}
-	if _, err := sess.PendingChildTasks(ctx); err != nil {
+	if _, err = sess.PendingChildTasks(ctx); err != nil {
 		return agentevent.SessionSnapshot{}, err
 	}
 	return sess.Snapshot(ctx)
 }
-
 func (rt *Runtime) ActiveSessions(ctx context.Context) (int, error) {
 	if !rt.ready() {
 		return 0, nil
 	}
 	return rt.agent.CountActiveSessions(ctx, agentsession.Selector{All: true})
 }
-
 func (rt *Runtime) RuntimeStatusProjection(ctx context.Context, options agentrun.Options) (status agentrun.RuntimeStatus, err error) {
 	if !rt.ready() {
 		return status, ErrRuntimeProjectionUnavailable
@@ -130,26 +152,24 @@ func (rt *Runtime) RuntimeStatusProjection(ctx context.Context, options agentrun
 	started, observed := time.Now(), 0
 	defer func() {
 		if err != nil || time.Since(started) >= time.Second {
-			slog.WarnContext(ctx, "[agent-recovery] status inspection",
-				"project_id", options.ProjectID, "session_id", options.SessionID, "agent_kind", options.AgentKind,
-				"phase", status.Phase, "observed_sessions", observed, "duration_ms", time.Since(started).Milliseconds(), "error", err)
+			slog.WarnContext(ctx, "[agent-recovery] status inspection", "project_id", options.ProjectID, "session_id", options.SessionID,
+				"agent_kind", options.AgentKind, "phase", status.Phase, "observed_sessions", observed, "duration_ms", time.Since(started).Milliseconds(), "error", err)
 		}
 	}()
 	binding, key, err := resolveSessionKey(options)
 	if err != nil {
-		return agentrun.RuntimeStatus{}, err
+		return
 	}
 	snap, err := rt.inspectTaskSession(ctx, key)
 	if err != nil {
-		return agentrun.RuntimeStatus{}, err
+		return
 	}
 	observed++
 	status = buildRuntimeStatus(binding, snap)
-	queue := append([]agentevent.ChildTaskSnapshot(nil), snap.ChildTasks...)
-	for i := 0; i < len(queue); i++ {
-		child, err := rt.inspectTaskSession(ctx, queue[i].Key)
-		if err != nil {
-			return agentrun.RuntimeStatus{}, err
+	for queue := slices.Clone(snap.ChildTasks); len(queue) > 0; queue = queue[1:] {
+		child, childErr := rt.inspectTaskSession(ctx, queue[0].Key)
+		if childErr != nil {
+			return agentrun.RuntimeStatus{}, childErr
 		}
 		observed++
 		for _, req := range child.PendingInteractions {
@@ -161,93 +181,62 @@ func (rt *Runtime) RuntimeStatusProjection(ctx context.Context, options agentrun
 	}
 	return status, nil
 }
-
-func (rt *Runtime) Goal(ctx context.Context, options agentrun.Options) (agentgoal.GoalState, bool, error) {
-	sess, _, err := rt.openSession(ctx, options)
-	if err != nil {
-		return agentgoal.GoalState{}, false, err
+func (rt *Runtime) Goal(ctx context.Context, options agentrun.Options) (g agentgoal.GoalState, ok bool, err error) {
+	if sess, _, openErr := rt.openSession(ctx, options); openErr != nil {
+		return g, false, openErr
+	} else {
+		return sess.Goal(ctx)
 	}
-	return sess.Goal(ctx)
 }
-
-func (rt *Runtime) UpdateGoal(ctx context.Context, options agentrun.Options, mutation agentschema.GoalMutation) (agentgoal.GoalState, error) {
-	sess, _, err := rt.openSession(ctx, options)
-	if err != nil {
-		return agentgoal.GoalState{}, err
+func (rt *Runtime) UpdateGoal(ctx context.Context, options agentrun.Options, mutation agentschema.GoalMutation) (g agentgoal.GoalState, err error) {
+	if sess, _, openErr := rt.openSession(ctx, options); openErr != nil {
+		return g, openErr
+	} else {
+		return sess.UpdateGoal(ctx, mutation)
 	}
-	return sess.UpdateGoal(ctx, mutation)
 }
-
-func (rt *Runtime) ResolveInteraction(ctx context.Context, options agentrun.Options, interactionID string, response agentinteraction.InteractionResponse) (agentinteraction.InteractionRequest, agentinteraction.InteractionResolution, error) {
-	sess, _, err := rt.openSession(ctx, options)
-	if err != nil {
-		return agentinteraction.InteractionRequest{}, agentinteraction.InteractionResolution{}, err
-	}
-	sessions, err := rt.taskSessions(ctx, sess)
-	if err != nil {
-		return agentinteraction.InteractionRequest{}, agentinteraction.InteractionResolution{}, err
-	}
-	for _, candidate := range sessions {
-		req, res, err := candidate.Respond(ctx, interactionID, response)
-		if !errors.Is(err, agentschema.ErrInteractionStale) {
-			return req, res, err
-		}
-	}
-	return agentinteraction.InteractionRequest{}, agentinteraction.InteractionResolution{}, agentschema.ErrInteractionStale
-}
-
-var toolApprovalPermissions = map[string]agentinteraction.PermissionChoice{
-	session.ToolApprovalAllowOnceOptionID:      agentinteraction.PermissionAllowOnce,
-	session.ToolApprovalAllowWorkspaceOptionID: agentinteraction.PermissionRemember,
-	session.ToolApprovalDenyOptionID:           agentinteraction.PermissionDeny,
-}
-
-func (rt *Runtime) ResolveAsk(ctx context.Context, options agentrun.Options, askID, status string, answers []agentconversation.HostAskAnswer, cancelReason string) (agentconversation.HostAskResolution, error) {
+func (rt *Runtime) ResolveAsk(ctx context.Context, options agentrun.Options, askID, status string, answers []agentconversation.HostAskAnswer, cancelReason string) (res agentconversation.HostAskResolution, err error) {
 	response := agentinteraction.InteractionResponse{Cancelled: status == session.AskCancelled}
 	if !response.Cancelled && len(answers) == 1 && answers[0].QuestionID == "tool-approval" {
 		if len(answers[0].SelectedOptionIDs) != 1 {
-			return agentconversation.HostAskResolution{}, agentschema.ErrInteractionStale
+			return res, agentschema.ErrInteractionStale
 		}
 		perm, ok := toolApprovalPermissions[strings.TrimSpace(answers[0].SelectedOptionIDs[0])]
 		if !ok {
-			return agentconversation.HostAskResolution{}, agentschema.ErrInteractionStale
+			return res, agentschema.ErrInteractionStale
 		}
 		response.Permission = perm
 	} else if !response.Cancelled {
 		response.Answers = agentconversation.InteractionAnswers(answers)
 	}
-	req, res, err := rt.ResolveInteraction(ctx, options, askID, response)
+	sessions, err := rt.openTaskSessions(ctx, options)
 	if err != nil {
-		return agentconversation.HostAskResolution{}, err
+		return
 	}
-	result := agentconversation.HostAskResolution{Schema: "ask.result.v1", ID: askID}
-	if req.Verification != nil && res.Cancelled && cancelReason == "task_aborted" {
-		root, _, err := rt.openSession(ctx, options)
-		if err != nil {
-			return agentconversation.HostAskResolution{}, err
+	var req agentinteraction.InteractionRequest
+	var resolved agentinteraction.InteractionResolution
+	err = agentschema.ErrInteractionStale
+	for _, candidate := range sessions {
+		if req, resolved, err = candidate.Respond(ctx, askID, response); !errors.Is(err, agentschema.ErrInteractionStale) {
+			break
 		}
-		if _, err := rt.agent.AbortTree(ctx, root.Key(), agentevent.AbortRequest{
-			IdempotencyKey: "abort-verification:" + askID, Reason: "User cancelled the task during effect verification",
-		}); err != nil {
-			return agentconversation.HostAskResolution{}, err
+	}
+	if err != nil {
+		return
+	}
+	if req.Verification != nil && resolved.Cancelled && cancelReason == "task_aborted" {
+		if _, err := rt.agent.AbortTree(ctx, sessions[0].Key(), agentevent.AbortRequest{IdempotencyKey: "abort-verification:" + askID, Reason: "User cancelled the task during effect verification"}); err != nil {
+			return res, err
 		}
-		result.Status, result.CancelReason = session.AskCancelled, cancelReason
-		return result, nil
+		return agentconversation.HostAskResolution{Schema: "ask.result.v1", ID: askID, Status: session.AskCancelled, CancelReason: cancelReason}, nil
 	}
-	if req.Verification != nil && (res.Cancelled || len(res.Answers) != 1 || len(res.Answers[0].Values) != 1 ||
-		(res.Answers[0].Values[0] != "executed" && res.Answers[0].Values[0] != "not_executed")) {
-		result.Status = session.AskPending
-		return result, nil
+	if req.Verification != nil && (resolved.Cancelled || len(resolved.Answers) != 1 || len(resolved.Answers[0].Values) != 1 || (resolved.Answers[0].Values[0] != "executed" && resolved.Answers[0].Values[0] != "not_executed")) {
+		return agentconversation.HostAskResolution{Schema: "ask.result.v1", ID: askID, Status: session.AskPending}, nil
 	}
-	return agentconversation.ProjectAskResolution(req, res, cancelReason), nil
+	return agentconversation.ProjectAskResolution(req, resolved, cancelReason), nil
 }
-
 func (rt *Runtime) ReleaseIdleForEngineSwitch(ctx context.Context, options agentrun.Options) error {
-	root, _, err := rt.openSession(ctx, options)
-	if err != nil {
-		return err
-	}
-	family, err := rt.taskSessions(ctx, root)
+	family, err := rt.openTaskSessions(ctx, options)
 	if err != nil {
 		return err
 	}
@@ -265,37 +254,27 @@ func (rt *Runtime) ReleaseIdleForEngineSwitch(ctx context.Context, options agent
 			return agentschema.ErrSessionBusy
 		}
 	}
-	key := root.Key()
-	return rt.applyBindingSelector(ctx, agentsession.Selector{Namespace: key.Namespace, ID: key.ID}, nil, false)
+	key := family[0].Key()
+	return rt.agent.CloseSessions(ctx, agentsession.Selector{Namespace: key.Namespace, ID: key.ID})
 }
-
-func (rt *Runtime) CommandProjection(ctx context.Context, options agentrun.Options, commandID string) (OperationProjection, bool, error) {
+func (rt *Runtime) CommandProjection(ctx context.Context, options agentrun.Options, commandID string) (out OperationProjection, found bool, err error) {
 	sess, _, err := rt.openSession(ctx, options)
 	if err != nil {
-		return OperationProjection{}, false, err
+		return
 	}
-	run, found, err := sess.CommandSnapshot(ctx, commandID)
-	if err != nil || !found {
-		return OperationProjection{}, false, err
+	s, ok, snapErr := sess.CommandSnapshot(ctx, commandID)
+	if snapErr != nil || !ok {
+		return out, false, snapErr
 	}
-	return projectOperation(run), true, nil
-}
-
-func (rt *Runtime) OperationProjection(ctx context.Context, options agentrun.Options, operationID string) (OperationProjection, bool, error) {
-	sess, _, err := rt.openSession(ctx, options)
-	if err != nil {
-		return OperationProjection{}, false, err
+	out = OperationProjection{mapCommandReceipt(s.Receipt), agentrun.RunPhaseRunning, !s.Started, nil, s.Output, s.FinishedAt}
+	if s.Suspended {
+		out.Phase = agentrun.RunPhaseSuspended
 	}
-	sessions, err := rt.taskSessions(ctx, sess)
-	if err != nil {
-		return OperationProjection{}, false, err
+	if s.Result != nil {
+		o := publicResultOutcome(*s.Result, nil, s.Output, "")
+		out.Phase, out.Outcome = agentrun.RunPhaseIdle, &o
 	}
-	for _, candidate := range sessions {
-		if run, found, err := candidate.RunSnapshot(ctx, operationID); err != nil || found {
-			return projectOperation(run), found, err
-		}
-	}
-	return OperationProjection{}, false, nil
+	return out, true, nil
 }
 
 func (rt *Runtime) applyBindingSelector(ctx context.Context, sel agentsession.Selector, err error, remove bool) error {
@@ -310,25 +289,19 @@ func (rt *Runtime) applyBindingSelector(ctx context.Context, sel agentsession.Se
 	}
 	return rt.agent.CloseSessions(ctx, sel)
 }
-
 func (rt *Runtime) CloseForegroundProjectBindings(ctx context.Context, projectID string) error {
 	selectors, err := agentrun.ForegroundProjectBindingSelectors(projectID)
-	if err != nil {
-		return err
-	}
 	for _, sel := range selectors {
-		if err := rt.applyBindingSelector(ctx, sel, nil, false); err != nil {
+		if err = rt.applyBindingSelector(ctx, sel, err, false); err != nil {
 			return err
 		}
 	}
-	return nil
+	return err
 }
-
 func (rt *Runtime) CloseProjectSessionBindings(ctx context.Context, projectID, sessionID string) error {
 	sel, err := agentrun.ProjectSessionBindingSelector(projectID, sessionID)
 	return rt.applyBindingSelector(ctx, sel, err, false)
 }
-
 func (rt *Runtime) ProjectSessionBindings(ctx context.Context, projectID, sessionID string) ([]agentsession.Key, error) {
 	if !rt.ready() {
 		return nil, ErrRuntimeProjectionUnavailable
@@ -339,54 +312,32 @@ func (rt *Runtime) ProjectSessionBindings(ctx context.Context, projectID, sessio
 	}
 	return rt.agent.ListSessions(ctx, sel)
 }
-
 func (rt *Runtime) DeleteSessionChildren(ctx context.Context, root agentsession.Key) error {
 	attrs, err := agent.ChildSessionAttributes(root)
 	return rt.applyBindingSelector(ctx, agentsession.Selector{Attributes: attrs}, err, true)
 }
-
 func (rt *Runtime) CloseProjectBindings(ctx context.Context, projectID string) error {
 	sel, err := agentrun.ProjectBindingSelector(projectID)
 	return rt.applyBindingSelector(ctx, sel, err, false)
 }
-
 func (rt *Runtime) CloseStoryBindings(ctx context.Context, projectID, storyID, branchID string) error {
-	return rt.applyStorySelector(ctx, projectID, storyID, branchID, false)
-}
-
-func (rt *Runtime) DeleteStoryBindings(ctx context.Context, projectID, storyID, branchID string) error {
-	return rt.applyStorySelector(ctx, projectID, storyID, branchID, true)
-}
-
-func (rt *Runtime) applyStorySelector(ctx context.Context, projectID, storyID, branchID string, remove bool) error {
 	sel, err := agentrun.StoryBindingSelector(projectID, storyID, branchID)
-	if err != nil {
-		return err
-	}
-	profile, err := agentrun.BindingSelector(agentrun.AgentKindInteractiveStory, "")
-	if err != nil {
-		return err
-	}
-	sel.Namespace = profile.Namespace
-	return rt.applyBindingSelector(ctx, sel, nil, remove)
+	return rt.applyBindingSelector(ctx, sel, err, false)
 }
-
-var deliveryKindMap = map[agentevent.InputDelivery]agentrun.DeliveryKind{
-	agentevent.DeliverySteer: agentrun.DeliverySteer, agentevent.DeliveryFollowUp: agentrun.DeliveryFollowUp, agentevent.DeliveryNextTurn: agentrun.DeliveryNextTurn,
+func (rt *Runtime) DeleteStoryBindings(ctx context.Context, projectID, storyID, branchID string) error {
+	sel, err := agentrun.StoryBindingSelector(projectID, storyID, branchID)
+	return rt.applyBindingSelector(ctx, sel, err, true)
 }
-
 func buildRuntimeStatus(binding agentrun.RuntimeBinding, snap agentevent.SessionSnapshot) agentrun.RuntimeStatus {
 	status := agentrun.RuntimeStatus{
 		Binding: binding, Cursor: agentrun.Cursor(snap.Cursor), Phase: agentrun.RunPhaseIdle,
 		ActiveCommandID: agentrun.CommandID(snap.ActiveCommandID), ActiveReceiptCursor: agentrun.Cursor(snap.ActiveReceiptCursor),
 		ActiveOperation: agentrun.OperationID(snap.ActiveRunID), ActiveCycle: snap.ActiveCycle,
 		ActiveOutput: agentrun.ActiveOutput{
-			OperationID: agentrun.OperationID(snap.ActiveRunID), Cycle: snap.ActiveCycle,
-			Content: snap.ActiveOutput.Content, Thinking: snap.ActiveOutput.Thinking,
-			ContentTruncated: snap.ActiveOutput.ContentTruncated, ThinkingTruncated: snap.ActiveOutput.ThinkingTruncated,
-			RehydrateRequired: snap.ActiveOutput.RehydrateRequired,
+			OperationID: agentrun.OperationID(snap.ActiveRunID), Cycle: snap.ActiveCycle, Content: snap.ActiveOutput.Content, Thinking: snap.ActiveOutput.Thinking,
+			ContentTruncated: snap.ActiveOutput.ContentTruncated, ThinkingTruncated: snap.ActiveOutput.ThinkingTruncated, RehydrateRequired: snap.ActiveOutput.RehydrateRequired,
 		},
-		PendingInteractions: append([]agentinteraction.InteractionRequest(nil), snap.PendingInteractions...),
+		PendingInteractions: slices.Clone(snap.PendingInteractions),
 	}
 	if snap.ActiveRunID != "" {
 		status.Phase = agentrun.RunPhaseRunning
@@ -395,96 +346,37 @@ func buildRuntimeStatus(binding agentrun.RuntimeBinding, snap agentevent.Session
 		}
 	}
 	for _, it := range snap.QueuedRuns {
-		status.Queue = append(status.Queue, agentrun.QueuedCommand{
-			CommandID: agentrun.CommandID(it.CommandID), OperationID: agentrun.OperationID(it.ID),
-			Delivery: deliveryKindMap[it.Delivery], Message: it.Text, MessageTruncated: it.TextTruncated, SteerRequested: it.InterruptRequested,
-		})
+		status.Queue = append(status.Queue, agentrun.QueuedCommand{CommandID: agentrun.CommandID(it.CommandID), OperationID: agentrun.OperationID(it.ID), Delivery: deliveryKindMap[it.Delivery], Message: it.Text, MessageTruncated: it.TextTruncated, SteerRequested: it.InterruptRequested})
 	}
 	for _, t := range snap.OpenTools {
 		status.OpenToolCalls = append(status.OpenToolCalls, agentrun.OpenToolCall{CallID: t.CallID, Name: t.Name, OperationID: agentrun.OperationID(t.RunID), Cycle: t.Cycle})
 	}
 	for _, r := range snap.RecentRuns {
-		opStatus := agentrun.OperationFailed
-		if r.Status == agentschema.ResultCompleted {
-			opStatus = agentrun.OperationSucceeded
-		} else if r.Status == agentschema.ResultAborted {
-			opStatus = agentrun.OperationAborted
-		}
-		status.RecentOperations = append(status.RecentOperations, agentrun.OperationSummary{
-			OperationID: agentrun.OperationID(r.ID), CommandID: agentrun.CommandID(r.CommandID),
-			ReceiptCursor: agentrun.Cursor(r.ReceiptCursor), Status: opStatus, Reason: r.Reason, ReasonTruncated: r.ReasonTruncated,
-		})
+		opStatus := cmp.Or(recentOpStatuses[r.Status], agentrun.OperationFailed)
+		status.RecentOperations = append(status.RecentOperations, agentrun.OperationSummary{OperationID: agentrun.OperationID(r.ID), CommandID: agentrun.CommandID(r.CommandID), ReceiptCursor: agentrun.Cursor(r.ReceiptCursor), Status: opStatus, Reason: r.Reason, ReasonTruncated: r.ReasonTruncated})
 	}
 	if n := len(status.RecentOperations); n > 0 {
 		last := status.RecentOperations[n-1]
 		status.LastOperation = &last
 	}
 	if c := snap.Compaction; c != nil {
-		status.Compaction = &agentrun.AgentCompactionState{
-			ID: c.ID, Revision: c.Revision, Summary: c.Summary,
-			TokensBefore: c.TokensBefore, TokensAfter: c.TokensAfter, SourceMessageCount: c.SourceMessageCount,
-		}
+		status.Compaction = &agentrun.AgentCompactionState{ID: c.ID, Revision: c.Revision, Summary: c.Summary, TokensBefore: c.TokensBefore, TokensAfter: c.TokensAfter, SourceMessageCount: c.SourceMessageCount}
 		if c.ContextData != nil {
-			status.Compaction.ContextData = &agentrun.RestoreData{Type: c.ContextData.Type, Version: c.ContextData.Version, Data: append([]byte(nil), c.ContextData.Data...)}
+			status.Compaction.ContextData = &agentrun.RestoreData{Type: c.ContextData.Type, Version: c.ContextData.Version, Data: slices.Clone(c.ContextData.Data)}
 		}
 	}
 	return status
 }
-
-// --- Cold recovery observation & resume ---
-
-type RuntimeRecoveryActionKind string
-
-const (
-	RuntimeRecoveryAttach RuntimeRecoveryActionKind = "start_turn"
-	RuntimeRecoveryResume RuntimeRecoveryActionKind = "resume"
-	RuntimeRecoveryAbort  RuntimeRecoveryActionKind = "abort"
-)
-
-type RuntimeRecoveryAction struct {
-	Kind        RuntimeRecoveryActionKind
-	ActionID    string
-	CommandID   agentrun.CommandID
-	OperationID agentrun.OperationID
-}
-
-type RuntimeRecoveryDisplayMetadata struct {
-	Message              string
-	RegenerateFromTurnID string
-	Attachments          []agentschema.Attachment
-}
-
-func RuntimeRecoveryActions(snapshot agentrun.RuntimeStatus) []RuntimeRecoveryAction {
-	if snapshot.ActiveOperation == "" {
-		return nil
+func RuntimeRecoveryActions(s agentrun.RuntimeStatus) []RuntimeRecoveryAction {
+	if s.ActiveOperation != "" && s.Phase == agentrun.RunPhaseSuspended {
+		id := strconv.FormatUint(uint64(s.Cursor), 10)
+		return []RuntimeRecoveryAction{{RuntimeRecoveryResume, id, s.ActiveCommandID, s.ActiveOperation}, {RuntimeRecoveryAbort, id, s.ActiveCommandID, s.ActiveOperation}}
 	}
-	if snapshot.Phase == agentrun.RunPhaseSuspended {
-		id := strconv.FormatUint(uint64(snapshot.Cursor), 10)
-		return []RuntimeRecoveryAction{
-			{Kind: RuntimeRecoveryResume, ActionID: id, CommandID: snapshot.ActiveCommandID, OperationID: snapshot.ActiveOperation},
-			{Kind: RuntimeRecoveryAbort, ActionID: id, CommandID: snapshot.ActiveCommandID, OperationID: snapshot.ActiveOperation},
-		}
-	}
-	if snapshot.Phase == agentrun.RunPhaseRunning {
-		return []RuntimeRecoveryAction{{Kind: RuntimeRecoveryAttach, CommandID: snapshot.ActiveCommandID, OperationID: snapshot.ActiveOperation}}
+	if s.ActiveOperation != "" && s.Phase == agentrun.RunPhaseRunning {
+		return []RuntimeRecoveryAction{{Kind: RuntimeRecoveryAttach, CommandID: s.ActiveCommandID, OperationID: s.ActiveOperation}}
 	}
 	return nil
 }
-
-type RecoveryObservation struct {
-	runtime           *Runtime
-	session           *agent.Session
-	observation       agentevent.Observation
-	initial           agentevent.SessionSnapshot
-	binding           agentrun.RuntimeBinding
-	options           agentrun.Options
-	handle            *runHandle
-	cancel            context.CancelFunc
-	mu                sync.Mutex
-	terminalDelivered bool
-	aborted           bool
-}
-
 func (rt *Runtime) OpenRecoveryObservation(ctx context.Context, options agentrun.Options) (*RecoveryObservation, error) {
 	sess, binding, err := rt.openSession(ctx, options)
 	if err != nil {
@@ -496,12 +388,8 @@ func (rt *Runtime) OpenRecoveryObservation(ctx context.Context, options agentrun
 		cancel()
 		return nil, err
 	}
-	return &RecoveryObservation{
-		runtime: rt, session: sess, observation: obs, initial: obs.Snapshot,
-		binding: binding, options: options.Normalize(options.Workspace), cancel: cancel,
-	}, nil
+	return &RecoveryObservation{runtime: rt, session: sess, observation: obs, initial: obs.Snapshot, binding: binding, options: options.Normalize(options.Workspace), cancel: cancel}, nil
 }
-
 func (r *RecoveryObservation) Close() {
 	if r == nil {
 		return
@@ -514,14 +402,12 @@ func (r *RecoveryObservation) Close() {
 		cancel()
 	}
 }
-
 func (r *RecoveryObservation) InitialStatus() agentrun.RuntimeStatus {
 	if r == nil {
 		return agentrun.RuntimeStatus{}
 	}
 	return buildRuntimeStatus(r.binding, r.initial)
 }
-
 func (r *RecoveryObservation) CurrentStatus(ctx context.Context) (agentrun.RuntimeStatus, error) {
 	if r == nil || r.session == nil {
 		return agentrun.RuntimeStatus{}, ErrRuntimeProjectionUnavailable
@@ -532,16 +418,15 @@ func (r *RecoveryObservation) CurrentStatus(ctx context.Context) (agentrun.Runti
 	}
 	return buildRuntimeStatus(r.binding, snap), nil
 }
-
-func (r *RecoveryObservation) DisplayMetadata(ctx context.Context, action RuntimeRecoveryAction) (RuntimeRecoveryDisplayMetadata, error) {
+func (r *RecoveryObservation) DisplayMetadata(ctx context.Context, action RuntimeRecoveryAction) (meta RuntimeRecoveryDisplayMetadata, err error) {
 	if r == nil || r.session == nil {
-		return RuntimeRecoveryDisplayMetadata{}, ErrRuntimeProjectionUnavailable
+		return meta, ErrRuntimeProjectionUnavailable
 	}
 	input, found, err := r.session.RunInput(ctx, string(action.OperationID))
 	if err != nil || !found {
-		return RuntimeRecoveryDisplayMetadata{}, err
+		return meta, err
 	}
-	attachments := append([]agentschema.Attachment(nil), input.Attachments...)
+	attachments := slices.Clone(input.Attachments)
 	for i := range attachments {
 		attachments[i].Path, attachments[i].SHA256 = "", ""
 	}
@@ -553,149 +438,127 @@ func (r *RecoveryObservation) DisplayMetadata(ctx context.Context, action Runtim
 	if msg == "" && data.InputVisibility != agentrun.InputModelOnly {
 		msg = strings.TrimSpace(data.Caller.Message)
 	}
-	return RuntimeRecoveryDisplayMetadata{Message: msg, RegenerateFromTurnID: data.TurnID, Attachments: attachments}, nil
+	return RuntimeRecoveryDisplayMetadata{msg, data.TurnID, attachments}, nil
 }
-
-func (r *RecoveryObservation) Resume(ctx context.Context, action RuntimeRecoveryAction, taskID string, emit func(agentrun.Event)) (agentrun.CommandReceipt, error) {
+func (r *RecoveryObservation) Resume(ctx context.Context, action RuntimeRecoveryAction, taskID string, emit func(agentrun.Event)) (receipt agentrun.CommandReceipt, err error) {
 	if r == nil || r.runtime == nil || r.session == nil {
-		return agentrun.CommandReceipt{}, ErrRuntimeProjectionUnavailable
+		return receipt, ErrRuntimeProjectionUnavailable
 	}
 	status, err := r.CurrentStatus(ctx)
 	if err != nil {
-		return agentrun.CommandReceipt{}, err
+		return
 	}
 	if !slices.Contains(RuntimeRecoveryActions(status), action) {
-		return agentrun.CommandReceipt{}, fmt.Errorf("%w: kind=%q action_id=%q operation_id=%q", ErrRecoveryActionChanged, action.Kind, action.ActionID, action.OperationID)
+		return receipt, fmt.Errorf("%w: kind=%q action_id=%q operation_id=%q", ErrRecoveryActionChanged, action.Kind, action.ActionID, action.OperationID)
 	}
 	options := r.options
 	options.TaskID = strings.TrimSpace(taskID)
-	r.mu.Lock()
-	r.terminalDelivered = false
-	r.mu.Unlock()
-	routedEmit := func(event agentrun.Event) {
-		if event.Type == "done" || event.Type == "aborted" || event.Type == "error" || event.Type == "suspended" {
-			r.mu.Lock()
-			r.terminalDelivered = true
-			r.mu.Unlock()
+	r.terminalDelivered.Store(false)
+	routedEmit := func(ev agentrun.Event) {
+		if ev.Type == "done" || ev.Type == "aborted" || ev.Type == "error" || ev.Type == "suspended" {
+			r.terminalDelivered.Store(true)
 		}
 		if emit != nil {
-			emit(event)
+			emit(ev)
 		}
 	}
+	var handle *runHandle
 	switch action.Kind {
-	case RuntimeRecoveryResume:
-		handle, err := r.runtime.resumeRun(ctx, r.session, r.binding, action, options, routedEmit)
-		if err != nil {
-			return agentrun.CommandReceipt{}, err
-		}
-		r.mu.Lock()
-		r.handle = handle
-		r.mu.Unlock()
-		return mapRunReceipt(handle.run), nil
 	case RuntimeRecoveryAbort:
-		receipt, err := r.runtime.agent.AbortTree(ctx, r.session.Key(), agentevent.AbortRequest{
-			Reason: agentrun.AbortReasonUserRequested, IdempotencyKey: "abort:" + string(action.OperationID) + ":" + action.ActionID,
-		})
+		raw, err := r.runtime.agent.AbortTree(ctx, r.session.Key(), agentevent.AbortRequest{Reason: agentrun.AbortReasonUserRequested, IdempotencyKey: "abort:" + string(action.OperationID) + ":" + action.ActionID})
 		if err != nil {
-			return agentrun.CommandReceipt{}, err
+			return receipt, err
 		}
-		r.mu.Lock()
-		r.aborted = true
-		r.mu.Unlock()
-		return mapCommandReceipt(receipt), nil
+		r.aborted.Store(true)
+		return mapCommandReceipt(raw), nil
+	case RuntimeRecoveryResume:
+		handle, err = r.runtime.resumeRun(ctx, r.session, r.binding, action, options, routedEmit)
 	default:
-		reg := r.runtime.registration(r.session.Key(), string(action.CommandID))
-		if reg == nil {
-			reg = &cycleRegistration{options: options, emit: routedEmit}
-			r.runtime.rememberRegistration(r.session.Key(), string(action.CommandID), reg)
+		reg := r.runtime.putRegistration(r.session.Key(), string(action.CommandID), &cycleRegistration{options: options, emit: routedEmit}, false)
+		reg.mu.Lock()
+		reg.options, reg.emit = options, routedEmit
+		p := reg.projector
+		reg.mu.Unlock()
+		p.SetEmit(routedEmit)
+		if attached, found, attachErr := r.session.AttachRun(ctx, string(action.OperationID)); attachErr != nil || !found {
+			err = cmp.Or(attachErr, agentschema.ErrNoActiveRun)
 		} else {
-			reg.mu.Lock()
-			reg.options, reg.emit = options, routedEmit
-			p := reg.projector
-			reg.mu.Unlock()
-			if p != nil {
-				p.SetEmit(routedEmit)
-			}
+			handle = r.runtime.trackRun(r.session, attached, reg, "")
 		}
-		attached, found, err := r.session.AttachRun(ctx, string(action.OperationID))
-		if err != nil || !found {
-			if err == nil {
-				err = agentschema.ErrNoActiveRun
-			}
-			return agentrun.CommandReceipt{}, err
-		}
-		r.mu.Lock()
-		r.handle = r.runtime.trackRun(r.session, attached, reg, "")
-		r.mu.Unlock()
-		return mapRunReceipt(attached), nil
 	}
-}
-
-func (r *RecoveryObservation) Wait(ctx context.Context, emit func(agentrun.Event)) agentrun.Outcome {
-	if r == nil || r.runtime == nil || r.session == nil {
-		return agentrun.NewOutcome(agentrun.OutcomeFailed, ErrRuntimeProjectionUnavailable, ErrRuntimeProjectionUnavailable.Error(), "", "")
-	}
-	if ctx == nil {
-		ctx = context.Background()
+	if err != nil {
+		return
 	}
 	r.mu.Lock()
-	handle, aborted, initial := r.handle, r.aborted, r.initial
+	r.handle = handle
 	r.mu.Unlock()
-	if aborted {
-		outcome := agentrun.NewOutcome(agentrun.OutcomeAborted, nil, agentrun.AbortReasonUserRequested, "", "")
-		emitRecoveryTerminal(emit, outcome)
-		return outcome
+	return mapCommandReceipt(handle.run.Receipt()), nil
+}
+func (r *RecoveryObservation) Wait(ctx context.Context, emit func(agentrun.Event)) agentrun.Outcome {
+	if r == nil || r.runtime == nil || r.session == nil {
+		return failOutcome(ErrRuntimeProjectionUnavailable)
 	}
+	ctx = cmp.Or(ctx, context.Background())
+	emitTerm := func(o agentrun.Outcome) agentrun.Outcome {
+		if emit != nil {
+			reason := o.Reason
+			if reason == "" && o.Error != nil {
+				reason = o.Error.Error()
+			}
+			emit(agentrun.TerminalEvent(o.Status, reason, ""))
+		}
+		return o
+	}
+	if r.aborted.Load() {
+		return emitTerm(agentrun.NewOutcome(agentrun.OutcomeAborted, nil, agentrun.AbortReasonUserRequested, "", ""))
+	}
+	r.mu.Lock()
+	handle, initial := r.handle, r.initial
+	r.mu.Unlock()
 	if handle != nil {
 		outcome := r.runtime.wait(ctx, handle)
-		r.mu.Lock()
-		delivered := r.terminalDelivered
-		r.mu.Unlock()
-		if !delivered && !r.runtime.runTerminalProjected(handle) {
-			emitRecoveryTerminal(emit, outcome)
+		if !r.terminalDelivered.Load() {
+			var regs []*cycleRegistration
+			select {
+			case <-handle.done:
+				regs = handle.completedRegistrations
+			default:
+				r.runtime.mu.RLock()
+				regs = r.runtime.runCycleRegistrationsLocked(handle.run.ID(), handle.registration)
+				r.runtime.mu.RUnlock()
+			}
+			if !slices.ContainsFunc(regs, func(reg *cycleRegistration) bool { return reg.getProjector().TerminalProjected() }) {
+				emitTerm(outcome)
+			}
 		}
 		return outcome
 	}
 	if initial.ActiveRunID == "" && len(initial.QueuedRuns) == 0 && len(initial.RecentRuns) > 0 {
 		settled := initial.RecentRuns[len(initial.RecentRuns)-1]
-		outcome := publicResultOutcome(agent.Result{Status: settled.Status, Reason: settled.Reason}, nil, "", "")
-		emitRecoveryTerminal(emit, outcome)
-		return outcome
+		return emitTerm(publicResultOutcome(agent.Result{Status: settled.Status, Reason: settled.Reason}, nil, "", ""))
 	}
 	for {
 		select {
 		case event, ok := <-r.observation.Events:
 			if !ok {
-				err := errors.New("Agent recovery observation closed before settlement")
-				emitExecutionError(emit, err)
-				return agentrun.NewOutcome(agentrun.OutcomeFailed, err, err.Error(), "", "")
+				return emitTerm(failOutcome(errors.New("Agent recovery observation closed before settlement")))
 			}
-			if event.Cursor <= initial.Cursor {
-				continue
-			}
-			if settled, ok := event.Payload.(agentevent.RunSettled); ok {
-				outcome := publicResultOutcome(agent.Result{Status: settled.Status, Reason: settled.Reason}, nil, "", "")
-				emitRecoveryTerminal(emit, outcome)
-				return outcome
+			if settled, ok := event.Payload.(agentevent.RunSettled); ok && event.Cursor > initial.Cursor {
+				return emitTerm(publicResultOutcome(agent.Result{Status: settled.Status, Reason: settled.Reason}, nil, "", ""))
 			}
 		case obsErr, ok := <-r.observation.Errors:
 			if ok && obsErr != nil {
-				emitExecutionError(emit, obsErr)
-				return agentrun.NewOutcome(agentrun.OutcomeFailed, obsErr, obsErr.Error(), "", "")
+				return emitTerm(failOutcome(obsErr))
 			}
 		case <-ctx.Done():
 			return agentrun.NewOutcome(agentrun.OutcomeAborted, ctx.Err(), ctx.Err().Error(), "", "")
 		}
 	}
 }
-
 func (rt *Runtime) resumeRun(ctx context.Context, sess *agent.Session, binding agentrun.RuntimeBinding, action RuntimeRecoveryAction, options agentrun.Options, emit func(agentrun.Event)) (*runHandle, error) {
 	input, found, err := sess.RunInput(ctx, string(action.OperationID))
 	if err != nil || !found {
-		if err == nil {
-			err = agentschema.ErrNoActiveRun
-		}
-		return nil, err
+		return nil, cmp.Or(err, agentschema.ErrNoActiveRun)
 	}
 	data, err := agentlifecycle.DecodeTurnHostData(input)
 	if err != nil {
@@ -704,9 +567,7 @@ func (rt *Runtime) resumeRun(ctx context.Context, sess *agent.Session, binding a
 	commandID := input.IdempotencyKey
 	cycle, _, _ := rt.registration(sess.Key(), commandID).snapshotCycle()
 	if cycle.Conversation == nil {
-		if cycle, err = rt.restoreCycle(ctx, binding, agent.PrepareRequest{
-			Run: agentschema.RunView{ID: string(action.OperationID)}, Reason: agent.TurnReasonFollowUp,
-		}, data, commandID, options, emit); err != nil {
+		if cycle, err = rt.restoreCycle(ctx, binding, agent.PrepareRequest{Run: agentschema.RunView{ID: string(action.OperationID)}, Reason: agent.TurnReasonFollowUp}, data, commandID, options, emit); err != nil {
 			return nil, err
 		}
 	}
@@ -714,58 +575,14 @@ func (rt *Runtime) resumeRun(ctx context.Context, sess *agent.Session, binding a
 	if err := loadCanonicalMessages(ctx, sess, cycle.Conversation); err != nil {
 		return nil, fmt.Errorf("restore canonical conversation before continuing Agent Run: %w", err)
 	}
-	reg := &cycleRegistration{
-		cycle: &cycle, request: cycle.Request, options: cycle.Options, emit: emit,
-		commandKind: turnToCommand[data.Kind], projectorBound: true,
-		projector: agentchat.NewPublicEventProjector(cycle.Conversation, cycle.Request, cycle.Options, emit),
-	}
+	reg := newBoundRegistration(&cycle, turnToCommand[data.Kind], emit)
 	rt.inputMu.Lock()
 	defer rt.inputMu.Unlock()
-	rt.rememberRegistration(sess.Key(), commandID, reg)
-	run, err := rt.agent.ResumeTree(ctx, sess.Key(), agent.ResumeRequest{
-		RunID: string(action.OperationID), IdempotencyKey: "resume:" + string(action.OperationID) + ":" + action.ActionID,
-	})
+	rt.putRegistration(sess.Key(), commandID, reg, true)
+	run, err := rt.agent.ResumeTree(ctx, sess.Key(), agent.ResumeRequest{RunID: string(action.OperationID), IdempotencyKey: "resume:" + string(action.OperationID) + ":" + action.ActionID})
 	if err != nil {
 		rt.forgetRegistration(sess.Key(), commandID, reg)
 		return nil, err
 	}
 	return rt.trackRun(sess, run, reg, ""), nil
-}
-
-func (rt *Runtime) runTerminalProjected(handle *runHandle) bool {
-	if rt == nil || handle == nil || handle.run == nil {
-		return false
-	}
-	regs := rt.runCycleRegistrations(handle.run.ID(), handle.registration)
-	select {
-	case <-handle.done:
-		regs = handle.completedRegistrations
-	default:
-	}
-	for _, item := range regs {
-		if p := projectorForRegistration(item.registration); p != nil && p.TerminalProjected() {
-			return true
-		}
-	}
-	return false
-}
-
-func emitRecoveryTerminal(emit func(agentrun.Event), outcome agentrun.Outcome) {
-	if emit == nil {
-		return
-	}
-	switch outcome.Status {
-	case agentrun.OutcomeCompleted:
-		emit(agentrun.Event{Type: "done", Data: map[string]string{}})
-	case agentrun.OutcomeAborted:
-		emit(agentrun.NewAbortedEvent(outcome.Reason))
-	case agentrun.OutcomeSuspended:
-		emit(agentrun.Event{Type: "suspended", Data: map[string]string{"reason": outcome.Reason}})
-	default:
-		msg := outcome.Reason
-		if msg == "" && outcome.Error != nil {
-			msg = outcome.Error.Error()
-		}
-		emit(agentrun.Event{Type: "error", Data: map[string]string{"message": msg}})
-	}
 }

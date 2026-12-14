@@ -1,6 +1,7 @@
 package agentruntime
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -11,11 +12,13 @@ import (
 	"log/slog"
 	"os"
 	"reflect"
+	"runtime"
 	"slices"
 	"sync"
 	"time"
 
 	"denova/config"
+	"denova/internal/agents"
 	"denova/internal/agents/conversationconfig"
 	"denova/internal/agents/execution"
 	agentrun "denova/internal/agents/run"
@@ -37,6 +40,7 @@ var (
 	ErrEngineNotInstalled     = errors.New("agent runtime is not installed")
 	ErrEngineNotReady         = errors.New("agent runtime is not ready")
 	ErrEngineModelUnavailable = errors.New("agent runtime model or effort is unavailable")
+	externalRuntimeOrder      = []config.RuntimeID{config.RuntimeCodex, config.RuntimeClaude, config.RuntimeGrok, config.RuntimeAntigravity}
 )
 
 const (
@@ -44,11 +48,122 @@ const (
 	engineRetryDelay = 30 * time.Second
 )
 
-var externalRuntimeOrder = []config.RuntimeID{config.RuntimeCodex, config.RuntimeClaude, config.RuntimeGrok, config.RuntimeAntigravity}
+type EngineCapabilities struct {
+	AskUser             bool `json:"ask_user"`
+	Cancel              bool `json:"cancel"`
+	InteractiveApproval bool `json:"interactive_approval"`
+	Delegation          bool `json:"delegation"`
+	Goal                bool `json:"goal"`
+	Queue               bool `json:"queue"`
+	Steer               bool `json:"steer"`
+	Pause               bool `json:"pause"`
+}
+
+type EngineDescriptor struct {
+	ID                    config.RuntimeID       `json:"id"`
+	NameKey               string                 `json:"name_key"`
+	Status                string                 `json:"status"`
+	ReasonKey             string                 `json:"reason_key,omitempty"`
+	Capabilities          EngineCapabilities     `json:"capabilities"`
+	ConfigurationSections []ConfigurationSection `json:"configuration_sections"`
+}
+
+type ConfigurationSection struct {
+	ID        string `json:"id"`
+	Owner     string `json:"owner"`
+	State     string `json:"state"`
+	ReasonKey string `json:"reason_key,omitempty"`
+}
+
+type AgentConfiguration struct {
+	Selected     config.RuntimeID                     `json:"selected"`
+	Sections     []ConfigurationSection               `json:"sections"`
+	ToolManifest []config.ResolvedAgentToolCapability `json:"tool_manifest,omitempty"`
+}
+
+func (item EngineDescriptor) ForAgent(kind string) EngineCapabilities {
+	caps := item.Capabilities
+	caps.Goal = caps.Goal && supportsGoal(kind)
+	if kind == config.AgentKindInteractiveStory {
+		caps.AskUser = false
+	}
+	return caps
+}
+
+func supportsGoal(kind string) bool {
+	return kind == config.AgentKindIDE || kind == config.AgentKindGeneral
+}
+
+func engineDescriptor(id config.RuntimeID) EngineDescriptor {
+	caps := map[config.RuntimeID]EngineCapabilities{
+		config.RuntimeNative:      {AskUser: true, Cancel: true, InteractiveApproval: true, Delegation: true, Goal: true, Queue: true, Steer: true, Pause: true},
+		config.RuntimeCodex:       {AskUser: true, Cancel: true, Goal: true, Queue: true, Steer: true, Pause: true},
+		config.RuntimeClaude:      {AskUser: true, Cancel: true, Goal: true, Queue: true, Steer: true, Pause: true},
+		config.RuntimeGrok:        {AskUser: true, Cancel: true, Queue: true},
+		config.RuntimeAntigravity: {AskUser: true, Cancel: true, Queue: true, Steer: true, Pause: true},
+	}[id]
+	status := "unchecked"
+	if id == config.RuntimeNative {
+		status = "ready"
+	}
+	return EngineDescriptor{ID: id, NameKey: "agentRuntime." + string(id), Status: status, Capabilities: caps, ConfigurationSections: engineConfigurationSections(id)}
+}
+
+func engineConfigurationSections(selected config.RuntimeID) []ConfigurationSection {
+	sections := make([]ConfigurationSection, 0, 17)
+	add := func(owner, id, state, reason string) {
+		if owner != "shared" && owner != string(selected) {
+			state, reason = "inactive", "agentRuntime.configuration.otherRuntime"
+		}
+		sections = append(sections, ConfigurationSection{ID: id, Owner: owner, State: state, ReasonKey: reason})
+	}
+	for _, id := range []string{"shared.instructions", "shared.skills", "shared.context_sources", "shared.input_budget"} {
+		add("shared", id, "editable", "")
+	}
+	for _, id := range []string{"native.model", "native.permissions", "native.context_policy", "native.checkpoint", "native.subagents"} {
+		add("native", id, "editable", "")
+	}
+	for _, engine := range externalRuntimeOrder {
+		add(string(engine), string(engine)+".model", "editable", "")
+		state, reason := "editable", ""
+		if engine != config.RuntimeCodex {
+			state, reason = "read_only", "agentRuntime.configuration.managedPolicy"
+		}
+		add(string(engine), string(engine)+".execution_policy", state, reason)
+	}
+	return sections
+}
+
+func ProjectAgentConfiguration(settings config.Settings) map[string]AgentConfiguration {
+	result := map[string]AgentConfiguration{}
+	add := func(id, kind string, prefs config.RuntimePreferences) {
+		selected := cmp.Or(prefs.Selected, config.RuntimeNative)
+		item := AgentConfiguration{Selected: selected, Sections: engineConfigurationSections(selected)}
+		if selected != config.RuntimeNative {
+			item.ToolManifest = config.ResolveAgentToolManifestForGOOS(agents.ExternalConversationToolSettings(kind), kind, runtime.GOOS)
+		}
+		result[id] = item
+	}
+	for _, kind := range []string{config.AgentKindIDE, config.AgentKindGeneral, config.AgentKindInteractiveStory} {
+		add(kind, kind, settings.AgentRuntimes.ForAgent(kind))
+	}
+	for _, def := range settings.CustomAgents {
+		kind := config.CustomAgentRuntimeKind(def)
+		if kind != config.AgentKindIDE && kind != config.AgentKindGeneral && kind != config.AgentKindInteractiveStory {
+			continue
+		}
+		var prefs config.RuntimePreferences
+		if def.Runtime != nil {
+			prefs = *def.Runtime
+		}
+		add(def.ID, kind, prefs)
+	}
+	return result
+}
 
 // VersionUnsupportedReasonKey maps adapter version errors to localized guidance.
 func VersionUnsupportedReasonKey(err error) string {
-	for _, entry := range []struct {
+	for _, e := range []struct {
 		target error
 		key    string
 	}{
@@ -57,8 +172,8 @@ func VersionUnsupportedReasonKey(err error) string {
 		{antigravity.ErrVersionUnsupported, "agentRuntime.antigravityIncompatibleVersion"},
 		{grok.ErrVersionUnsupported, "agentRuntime.grokIncompatibleVersion"},
 	} {
-		if errors.Is(err, entry.target) {
-			return entry.key
+		if errors.Is(err, e.target) {
+			return e.key
 		}
 	}
 	return ""
@@ -79,17 +194,15 @@ type Engines struct {
 }
 
 type engineEntry struct {
-	probeMu      sync.Mutex
-	mu           sync.Mutex
-	id           config.RuntimeID
-	factory      func(context.Context) (external.Connection, error)
-	connection   external.Connection
-	state        external.ConnectionState
-	models       external.Models
-	modelsExpiry time.Time
-	retryAfter   time.Time
-	users        int
-	closed       bool
+	probeMu, mu              sync.Mutex
+	id                       config.RuntimeID
+	factory                  func(context.Context) (external.Connection, error)
+	connection               external.Connection
+	state                    external.ConnectionState
+	models                   external.Models
+	modelsExpiry, retryAfter time.Time
+	users                    int
+	closed                   bool
 }
 
 func NewEngines() *Engines {
@@ -133,20 +246,18 @@ func connectCLI(ctx context.Context, kind config.RuntimeID, api *config.Resolved
 		if api != nil {
 			return nil, ErrEngineNotFound
 		}
-		exe := hostruntime.DiscoverGrok(env)
-		if exe == "" {
-			return nil, ErrEngineNotInstalled
+		if exe := hostruntime.DiscoverGrok(env); exe != "" {
+			return grok.Connect(ctx, grok.ProcessOptions{Executable: exe})
 		}
-		return grok.Connect(ctx, grok.ProcessOptions{Executable: exe})
+		return nil, ErrEngineNotInstalled
 	case config.RuntimeAntigravity:
 		if api != nil {
 			return nil, ErrEngineNotFound
 		}
-		exe := hostruntime.DiscoverAntigravity(env)
-		if exe == "" {
-			return nil, ErrEngineNotInstalled
+		if exe := hostruntime.DiscoverAntigravity(env); exe != "" {
+			return antigravity.Connect(ctx, antigravity.ProcessOptions{Executable: exe})
 		}
-		return antigravity.Connect(ctx, antigravity.ProcessOptions{Executable: exe})
+		return nil, ErrEngineNotInstalled
 	default:
 		return nil, ErrEngineNotFound
 	}
@@ -161,19 +272,15 @@ func (engines *Engines) Catalog() []EngineDescriptor {
 }
 
 func (entry *engineEntry) descriptor() EngineDescriptor {
-	_, state := entry.status()
+	entry.mu.Lock()
+	state := entry.state
+	if entry.connection != nil {
+		state = entry.connection.Status()
+	}
+	entry.mu.Unlock()
 	item := engineDescriptor(entry.id)
 	item.Status, item.ReasonKey = state.Status, state.ReasonKey
 	return item
-}
-
-func (entry *engineEntry) status() (external.Connection, external.ConnectionState) {
-	entry.mu.Lock()
-	defer entry.mu.Unlock()
-	if entry.connection != nil {
-		return entry.connection, entry.connection.Status()
-	}
-	return nil, entry.state
 }
 
 func (engines *Engines) entry(id config.RuntimeID) (*engineEntry, error) {
@@ -223,18 +330,38 @@ func (engines *Engines) ValidateSelection(ctx context.Context, selection config.
 	if err := selection.Validate(config.AgentKindGeneral); err != nil || selection.ModelProfileID() != "" {
 		return err
 	}
+	_, err = entry.ensureModel(ctx, selection, false)
+	return err
+}
+
+func (entry *engineEntry) ensureModel(ctx context.Context, selection config.RuntimeSelection, lease bool) (external.Connection, error) {
 	entry.probeMu.Lock()
 	defer entry.probeMu.Unlock()
 	models, err := entry.catalog(ctx, false)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return validateEngineModel(models, selection)
+	if err := validateEngineModel(models, selection); err != nil {
+		return nil, err
+	}
+	if !lease {
+		return nil, nil
+	}
+	entry.mu.Lock()
+	defer entry.mu.Unlock()
+	if entry.connection == nil {
+		return nil, ErrEngineNotReady
+	}
+	entry.users++
+	return entry.connection, nil
 }
 
 func (entry *engineEntry) catalog(ctx context.Context, force bool) (external.Models, error) {
-	connection, state := entry.status()
 	entry.mu.Lock()
+	conn, state := entry.connection, entry.state
+	if conn != nil {
+		state = conn.Status()
+	}
 	closed, users, expiry, cached, retryAfter := entry.closed, entry.users, entry.modelsExpiry, entry.models, entry.retryAfter
 	entry.mu.Unlock()
 	if closed {
@@ -251,31 +378,31 @@ func (entry *engineEntry) catalog(ctx context.Context, force bool) (external.Mod
 			return external.Models{}, ErrEngineNotReady
 		}
 	}
-	if connection != nil && ((force && users == 0) || state.Status == "unavailable") {
+	if conn != nil && ((force && users == 0) || state.Status == "unavailable") {
 		if users != 0 {
 			return external.Models{}, ErrOperationActive
 		}
-		_ = connection.Close()
-		connection = nil
+		_ = conn.Close()
+		conn = nil
 		entry.mu.Lock()
 		entry.connection, entry.models, entry.modelsExpiry = nil, external.Models{}, time.Time{}
 		entry.mu.Unlock()
 	}
-	if connection == nil {
+	if conn == nil {
 		created, err := entry.factory(ctx)
 		if err != nil {
 			entry.record(engineFailureState(entry.id, err), nil)
 			return external.Models{}, err
 		}
-		connection = created
+		conn = created
 		entry.mu.Lock()
 		entry.connection = created
 		entry.mu.Unlock()
 	}
-	state = connection.Status()
+	state = conn.Status()
 	var probed *external.Models
 	if state.Status == "unchecked" || (force && users != 0) {
-		state, probed = probeReadiness(ctx, connection)
+		state, probed = probeReadiness(ctx, conn)
 	}
 	if state.Status != "ready" {
 		entry.record(state, probed)
@@ -285,13 +412,13 @@ func (entry *engineEntry) catalog(ctx context.Context, force bool) (external.Mod
 		entry.record(state, probed)
 		return *probed, nil
 	}
-	models, err := connection.Models(ctx)
+	models, err := conn.Models(ctx)
 	if err != nil {
 		slog.WarnContext(ctx, "[agent-runtime] catalog read failed", "runtime", entry.id, "error", err)
 		entry.mu.Lock()
 		entry.retryAfter = time.Now().Add(engineRetryDelay)
 		entry.mu.Unlock()
-		if state.Status == "ready" && len(cached.Items) > 0 {
+		if len(cached.Items) > 0 {
 			return cached, nil
 		}
 		return external.Models{}, err
@@ -300,31 +427,30 @@ func (entry *engineEntry) catalog(ctx context.Context, force bool) (external.Mod
 	return models, nil
 }
 
-func probeReadiness(ctx context.Context, conn external.Connection) (external.ConnectionState, *external.Models) {
-	norm := func(s external.ConnectionState, err error) external.ConnectionState {
-		if s.Status == "" {
-			s = external.ConnectionState{Status: "unavailable", ReasonKey: "agentRuntime.connectionFailed"}
-		}
-		if key := VersionUnsupportedReasonKey(err); key != "" {
-			return external.ConnectionState{Status: "incompatible", ReasonKey: key}
-		}
-		return s
+func normConnState(s external.ConnectionState, err error) external.ConnectionState {
+	if key := VersionUnsupportedReasonKey(err); key != "" {
+		return external.ConnectionState{Status: "incompatible", ReasonKey: key}
 	}
+	if s.Status == "" {
+		return external.ConnectionState{Status: "unavailable", ReasonKey: "agentRuntime.connectionFailed"}
+	}
+	return s
+}
+
+func probeReadiness(ctx context.Context, conn external.Connection) (external.ConnectionState, *external.Models) {
 	if probe, ok := conn.(external.CatalogProbe); ok {
 		state, models, err := probe.Probe(ctx)
-		if state = norm(state, err); state.Status != "ready" {
+		if state = normConnState(state, err); state.Status != "ready" {
 			return state, nil
 		}
 		return state, &models
 	}
 	state, err := conn.Check(ctx)
-	return norm(state, err), nil
+	return normConnState(state, err), nil
 }
 
 func (entry *engineEntry) record(state external.ConnectionState, models *external.Models) {
-	if state.Status == "" {
-		state = external.ConnectionState{Status: "unavailable", ReasonKey: "agentRuntime.connectionFailed"}
-	}
+	state = normConnState(state, nil)
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
 	entry.state = state
@@ -343,15 +469,11 @@ func engineFailureState(id config.RuntimeID, err error) external.ConnectionState
 		return external.ConnectionState{Status: "incompatible", ReasonKey: key}
 	}
 	if errors.Is(err, ErrEngineNotInstalled) {
-		keys := map[config.RuntimeID]string{
+		key := map[config.RuntimeID]string{
 			config.RuntimeClaude: "agentRuntime.claudeNotInstalled", config.RuntimeGrok: "agentRuntime.grokNotInstalled",
 			config.RuntimeAntigravity: "agentRuntime.antigravityNotInstalled",
-		}
-		key := keys[id]
-		if key == "" {
-			key = "agentRuntime.notInstalled"
-		}
-		return external.ConnectionState{Status: "not_installed", ReasonKey: key}
+		}[id]
+		return external.ConnectionState{Status: "not_installed", ReasonKey: cmp.Or(key, "agentRuntime.notInstalled")}
 	}
 	return external.ConnectionState{Status: "unavailable", ReasonKey: "agentRuntime.connectionFailed"}
 }
@@ -367,23 +489,10 @@ func (engines *Engines) Acquire(ctx context.Context, selection config.RuntimeSel
 	if selection.ModelProfileID() != "" {
 		return engines.acquireAPI(ctx, selection, cfg)
 	}
-	entry.probeMu.Lock()
-	defer entry.probeMu.Unlock()
-	models, err := entry.catalog(ctx, false)
+	conn, err := entry.ensureModel(ctx, selection, true)
 	if err != nil {
 		return nil, nil, err
 	}
-	if err := validateEngineModel(models, selection); err != nil {
-		return nil, nil, err
-	}
-	entry.mu.Lock()
-	conn := entry.connection
-	if conn == nil {
-		entry.mu.Unlock()
-		return nil, nil, ErrEngineNotReady
-	}
-	entry.users++
-	entry.mu.Unlock()
 	var once sync.Once
 	return conn, func() { once.Do(func() { entry.mu.Lock(); entry.users--; entry.mu.Unlock() }) }, nil
 }
@@ -459,17 +568,16 @@ func (engines *Engines) Close() error {
 	for _, entry := range engines.entries {
 		entry.probeMu.Lock()
 		entry.mu.Lock()
-		entry.closed = true
-		entry.models, entry.modelsExpiry = external.Models{}, time.Time{}
+		entry.closed, entry.models, entry.modelsExpiry = true, external.Models{}, time.Time{}
 		conn := entry.connection
+		if conn != nil {
+			entry.state = external.ConnectionState{Status: "unavailable", ReasonKey: "agentRuntime.connectionLost"}
+		}
 		entry.mu.Unlock()
 		if conn != nil {
 			if err := conn.Close(); err != nil {
 				failures = append(failures, fmt.Errorf("close %s: %w", entry.id, err))
 			}
-			entry.mu.Lock()
-			entry.state = external.ConnectionState{Status: "unavailable", ReasonKey: "agentRuntime.connectionLost"}
-			entry.mu.Unlock()
 		}
 		entry.probeMu.Unlock()
 	}
@@ -524,14 +632,7 @@ func (engines *Engines) AdmitExecution(ctx context.Context, sess *session.Sessio
 func (engines *Engines) ApplyEngineSelection(ctx context.Context, native *execution.Runtime, sess *session.Session, options agentrun.Options, next conversationconfig.Config, revision uint64, cfg config.Config) (conversationconfig.Snapshot, error) {
 	engines.admission.Lock()
 	defer engines.admission.Unlock()
-	workspace, stateRoot := options.Workspace, options.StateRoot
-	if workspace == "" {
-		workspace = cfg.Workspace
-	}
-	if stateRoot == "" {
-		stateRoot = cfg.ProjectStoreDir
-	}
-	if err := engines.RecoverAndReconcile(ctx, options.ProjectID, sess, workspace, stateRoot); err != nil {
+	if err := engines.RecoverAndReconcile(ctx, options.ProjectID, sess, cmp.Or(options.Workspace, cfg.Workspace), cmp.Or(options.StateRoot, cfg.ProjectStoreDir)); err != nil {
 		return conversationconfig.Snapshot{}, err
 	}
 	if err := sess.ReadExternal(ctx, func(state session.ExternalState) error { return state.Projection.RequireIdle() }); err != nil {
@@ -557,11 +658,9 @@ func (engines *Engines) ApplyEngineSelection(ctx context.Context, native *execut
 		} else if status.Phase != agentrun.RunPhaseIdle {
 			return conversationconfig.Snapshot{}, ErrOperationActive
 		}
-		err = native.ReleaseIdleForEngineSwitch(ctx, candidate)
-		if errors.Is(err, agentschema.ErrSessionBusy) {
+		if err := native.ReleaseIdleForEngineSwitch(ctx, candidate); errors.Is(err, agentschema.ErrSessionBusy) {
 			return conversationconfig.Snapshot{}, ErrOperationActive
-		}
-		if err != nil && !errors.Is(err, execution.ErrRuntimeProjectionUnavailable) {
+		} else if err != nil && !errors.Is(err, execution.ErrRuntimeProjectionUnavailable) {
 			return conversationconfig.Snapshot{}, err
 		}
 	}

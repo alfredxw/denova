@@ -1,7 +1,7 @@
 package session
 
 import (
-	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -25,172 +25,145 @@ var (
 	ErrContextRevisionConflict      = errors.New("session context revision conflict")
 )
 
-type DomainCommitIdentity struct {
-	CommandID   string `json:"command_id"`
-	OperationID string `json:"operation_id"`
-	Cycle       int    `json:"cycle"`
-}
+type (
+	DomainCommitIdentity struct {
+		CommandID   string `json:"command_id"`
+		OperationID string `json:"operation_id"`
+		Cycle       int    `json:"cycle"`
+	}
+	ContextCursor struct {
+		Revision        uint64 `json:"revision"`
+		MessageCount    int    `json:"message_count"`
+		ClearAfterIndex int    `json:"clear_after_index"`
+	}
+	ContextSnapshot struct {
+		EffectiveMessages []*agentschema.Message
+		Cursor            ContextCursor
+	}
+	DomainCommitIntent struct {
+		Identity       DomainCommitIdentity
+		Message        agentschema.Message
+		Metadata       MessageMetadata
+		Hash           string
+		ExpectedCursor *ContextCursor
+		Checkpoint     agentcanonical.CanonicalCheckpoint
+	}
+	DomainCommitReceipt struct {
+		Identity        DomainCommitIdentity `json:"identity"`
+		MessageID       string               `json:"message_id"`
+		Hash            string               `json:"hash"`
+		ContextRevision uint64               `json:"context_revision"`
+	}
+	ContextBatchReceipt struct {
+		ContextRevision uint64
+		Cursor          ContextCursor
+	}
+)
 
-type ContextCursor struct {
-	Revision        uint64 `json:"revision"`
-	MessageCount    int    `json:"message_count"`
-	ClearAfterIndex int    `json:"clear_after_index"`
-}
-
-type ContextSnapshot struct {
-	EffectiveMessages []*agentschema.Message
-	Cursor            ContextCursor
-}
-
-type DomainCommitIntent struct {
-	Identity       DomainCommitIdentity
-	Message        agentschema.Message
-	Metadata       MessageMetadata
-	Hash           string
-	ExpectedCursor *ContextCursor
-	Checkpoint     agentcanonical.CanonicalCheckpoint
-}
-
-type DomainCommitReceipt struct {
-	Identity        DomainCommitIdentity `json:"identity"`
-	MessageID       string               `json:"message_id"`
-	Hash            string               `json:"hash"`
-	ContextRevision uint64               `json:"context_revision"`
-}
-
-type ContextBatchReceipt struct {
-	ContextRevision uint64
-	Cursor          ContextCursor
+func normalizeAndValidateIdentity(id DomainCommitIdentity) (DomainCommitIdentity, error) {
+	id.CommandID, id.OperationID = strings.TrimSpace(id.CommandID), strings.TrimSpace(id.OperationID)
+	if id.CommandID == "" || id.OperationID == "" || id.Cycle <= 0 {
+		return id, fmt.Errorf("%w: command_id, operation_id, and positive cycle are required", ErrDomainCommitIdentityConflict)
+	}
+	return id, nil
 }
 
 func NewDomainCommitIntent(identity DomainCommitIdentity, message *agentschema.Message, metadata MessageMetadata) (DomainCommitIntent, error) {
-	identity = normalizeDomainCommitIdentity(identity)
-	if err := validateDomainCommitIdentity(identity); err != nil {
+	identity, err := normalizeAndValidateIdentity(identity)
+	if err != nil {
 		return DomainCommitIntent{}, err
 	}
 	if validateRawMessage(0, message) != nil {
 		return DomainCommitIntent{}, fmt.Errorf("domain commit message is empty")
 	}
-	msgCopy := *message
-	metadata = sanitizeMessageMetadata(metadata)
+	msgCopy, metadata := *message, sanitizeMessageMetadata(metadata)
 	hash, err := domainMessageHash(msgCopy, metadata)
 	if err != nil {
 		return DomainCommitIntent{}, err
 	}
-	metadata.MessageID = deterministicDomainMessageID(identity, msgCopy.Role)
-	metadata.AgentCommandID, metadata.AgentOperationID, metadata.AgentCycle = identity.CommandID, identity.OperationID, identity.Cycle
+	metadata.MessageID, metadata.AgentCommandID, metadata.AgentOperationID, metadata.AgentCycle = deterministicDomainMessageID(identity, msgCopy.Role), identity.CommandID, identity.OperationID, identity.Cycle
 	return DomainCommitIntent{Identity: identity, Message: msgCopy, Metadata: metadata, Hash: hash}, nil
 }
 
-// WithExpectedContextCursor adds an optional CAS barrier.
 func (i DomainCommitIntent) WithExpectedContextCursor(cursor ContextCursor) DomainCommitIntent {
 	i.ExpectedCursor = &cursor
 	return i
 }
 
-// CommitStoredDomainMessage opens an existing Session without mutating an
-// active Session object's UI state and publishes one idempotent message.
 func CommitStoredDomainMessage(ctx context.Context, dir, sessionID string, intent DomainCommitIntent) (DomainCommitReceipt, error) {
-	ctx = defaultContext(ctx)
+	ctx = cmp.Or(ctx, context.Background())
 	if err := validateSessionID(sessionID); err != nil {
 		return DomainCommitReceipt{}, err
 	}
 	db, err := openSessionDB(dir, false)
-	if errors.Is(err, os.ErrNotExist) {
-		return DomainCommitReceipt{}, fmt.Errorf("%w: %s", ErrStoredSessionNotFound, sessionID)
-	}
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return DomainCommitReceipt{}, fmt.Errorf("%w: %s", ErrStoredSessionNotFound, sessionID)
+		}
 		return DomainCommitReceipt{}, err
 	}
-	row, found, err := loadSessionHeader(ctx, db.reader, sessionID)
-	if err != nil || !found {
-		_ = db.release()
-		if err != nil {
-			return DomainCommitReceipt{}, err
-		}
-		return DomainCommitReceipt{}, fmt.Errorf("%w: %s", ErrStoredSessionNotFound, sessionID)
-	}
-	sess := &Session{ID: row.ID, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt, dir: db.dir, ownedDB: db}
+	sess := &Session{ID: sessionID, dir: db.dir, ownedDB: db}
 	defer sess.Close()
 	return sess.CommitDomainMessageContext(ctx, intent)
 }
 
-// CommitDomainMessage performs canonical idempotent publication.
 func (s *Session) CommitDomainMessage(intent DomainCommitIntent) (DomainCommitReceipt, error) {
 	return s.CommitDomainMessageContext(context.Background(), intent)
 }
 
-// CommitDomainMessageContext atomically commits one idempotent message, its
-// optional interruption resolution, and any paired Agent checkpoint in one SQLite TX.
-func (s *Session) CommitDomainMessageContext(ctx context.Context, intent DomainCommitIntent) (DomainCommitReceipt, error) {
-	ctx = defaultContext(ctx)
-	identity := normalizeDomainCommitIdentity(intent.Identity)
-	if err := validateDomainCommitIdentity(identity); err != nil {
-		return DomainCommitReceipt{}, err
+func (s *Session) CommitDomainMessageContext(ctx context.Context, intent DomainCommitIntent) (receipt DomainCommitReceipt, err error) {
+	ctx = cmp.Or(ctx, context.Background())
+	identity, err := normalizeAndValidateIdentity(intent.Identity)
+	if err != nil {
+		return
 	}
 	intent.Metadata = sanitizeMessageMetadata(intent.Metadata)
 	actualHash, err := domainMessageHash(intent.Message, intent.Metadata)
 	if err != nil {
-		return DomainCommitReceipt{}, err
+		return
 	}
 	if strings.TrimSpace(intent.Hash) == "" || actualHash != strings.TrimSpace(intent.Hash) {
-		return DomainCommitReceipt{}, fmt.Errorf("%w: intent hash does not match message", ErrDomainCommitIdentityConflict)
+		return receipt, fmt.Errorf("%w: intent hash does not match message", ErrDomainCommitIdentityConflict)
 	}
-	var receipt DomainCommitReceipt
-	err = s.withSessionWriteTx(ctx, func(conn *sql.Conn, header sessionHeaderRow) (time.Time, error) {
+	return receipt, s.withSessionWriteTx(ctx, func(conn *sql.Conn, h *sessionHeaderRow) (bool, error) {
 		if existing, _, hit, err := findDomainCommitQuery(ctx, conn, s.ID, identity, intent.Message.Role, actualHash); err != nil || hit {
 			receipt = existing
-			return time.Time{}, err
+			return false, err
 		}
-		if intent.ExpectedCursor != nil && header.ContextRevision != intent.ExpectedCursor.Revision {
-			return time.Time{}, fmt.Errorf("%w: expected=%d current=%d", ErrContextRevisionConflict, intent.ExpectedCursor.Revision, header.ContextRevision)
+		if intent.ExpectedCursor != nil && h.ContextRevision != intent.ExpectedCursor.Revision {
+			return false, revisionConflictErr(intent.ExpectedCursor.Revision, h.ContextRevision)
 		}
-		now, nextRev, metadata := time.Now().UTC(), header.ContextRevision+1, intent.Metadata
-		metadata.MessageID = deterministicDomainMessageID(identity, intent.Message.Role)
-		metadata.AgentCommandID, metadata.AgentOperationID, metadata.AgentCycle, metadata.ContextRevision =
-			identity.CommandID, identity.OperationID, identity.Cycle, nextRev
-
-		nextIntrJSON := ""
-		if header.PendingInterrupt != nil {
-			raw, _ := json.Marshal(header.PendingInterrupt)
-			nextIntrJSON = string(raw)
-		}
-		if id := metadata.ResolveInterruptionID; id != "" {
-			if header.PendingInterrupt == nil || header.PendingInterrupt.ID != id || header.PendingInterrupt.Status != InterruptionPending {
-				return time.Time{}, fmt.Errorf("canonical output interruption %q is not pending", id)
+		now, meta := time.Now().UTC(), intent.Metadata
+		meta.MessageID, meta.AgentCommandID, meta.AgentOperationID, meta.AgentCycle = deterministicDomainMessageID(identity, intent.Message.Role), identity.CommandID, identity.OperationID, identity.Cycle
+		if meta.ResolveInterruptionID != "" {
+			if h.PendingInterrupt == nil || h.PendingInterrupt.ID != meta.ResolveInterruptionID || h.PendingInterrupt.Status != InterruptionPending {
+				return false, fmt.Errorf("canonical output interruption %q is not pending", meta.ResolveInterruptionID)
 			}
-			nextIntrJSON = ""
+			h.PendingInterrupt = nil
 		}
-
-		kind := entryKindMessage
-		if metadata.ContextOnly {
+		kind, msg := entryKindMessage, intent.Message
+		if meta.ContextOnly {
 			kind = entryKindContextMessage
 		}
-		msg := intent.Message
-		if err := insertMessageEntry(ctx, conn, s.ID, kind, &msg, metadata, actualHash, now); err != nil {
-			return time.Time{}, err
+		if err := h.appendMessageTx(ctx, conn, kind, &msg, meta, actualHash, now, true); err != nil {
+			return false, err
 		}
-		if err := applyCanonicalCheckpointTx(ctx, conn, s.ID, intent.Checkpoint, strconv.FormatUint(nextRev, 10)); err != nil {
-			return time.Time{}, err
+		if err := applyCanonicalCheckpointTx(ctx, conn, s.ID, intent.Checkpoint, strconv.FormatUint(h.ContextRevision, 10)); err != nil {
+			return false, err
 		}
-		now = clampUpdatedAt(now, header.UpdatedAt)
-		if _, err := conn.ExecContext(ctx, `UPDATE sessions SET title = ?, context_revision = ?, pending_interrupt_json = ?, updated_at = ? WHERE id = ?`,
-			maybeDeriveTitle(header.Title, &msg, metadata.DisplayContent), int64(nextRev), nextIntrJSON, now.UnixNano(), s.ID); err != nil {
-			return time.Time{}, err
-		}
-		receipt = DomainCommitReceipt{Identity: identity, MessageID: metadata.MessageID, Hash: actualHash, ContextRevision: metadata.ContextRevision}
-		return now, nil
+		h.UpdatedAt = now
+		receipt = DomainCommitReceipt{Identity: identity, MessageID: meta.MessageID, Hash: actualHash, ContextRevision: h.ContextRevision}
+		return true, nil
 	})
-	return receipt, err
 }
 
 func (s *Session) ContextCursor() ContextCursor {
-	db, err := s.getDB()
-	if err != nil {
-		return ContextCursor{}
+	ctx := context.Background()
+	if db, h, err := s.withReadHeader(ctx); err == nil {
+		cursor, _ := readContextCursorForHeader(ctx, db.reader, h)
+		return cursor
 	}
-	cursor, _ := readContextCursor(context.Background(), db.reader, s.ID)
-	return cursor
+	return ContextCursor{}
 }
 
 func countClearBoundary(ctx context.Context, q sqlQuerier, sessionID string, clearAfterSeq int64) (int, error) {
@@ -200,75 +173,48 @@ func countClearBoundary(ctx context.Context, q sqlQuerier, sessionID string, cle
 	return countRawMessagesRange(ctx, q, sessionID, 0, clearAfterSeq, true)
 }
 
-func readContextCursor(ctx context.Context, q sqlQuerier, sessionID string) (ContextCursor, error) {
-	header, found, err := loadSessionHeader(ctx, q, sessionID)
-	if err != nil || !found {
-		return ContextCursor{}, err
-	}
-	total, err := countRawMessagesRange(ctx, q, sessionID, 0, 0, false)
+func readContextCursorForHeader(ctx context.Context, q sqlQuerier, h sessionHeaderRow) (ContextCursor, error) {
+	total, err := countRawMessagesRange(ctx, q, h.ID, 0, 0, false)
 	if err != nil {
 		return ContextCursor{}, err
 	}
-	clearAfter, err := countClearBoundary(ctx, q, sessionID, header.ClearAfterSeq)
-	return ContextCursor{Revision: header.ContextRevision, MessageCount: total, ClearAfterIndex: clearAfter}, err
+	clearAfter, err := countClearBoundary(ctx, q, h.ID, h.ClearAfterSeq)
+	return ContextCursor{Revision: h.ContextRevision, MessageCount: total, ClearAfterIndex: clearAfter}, err
 }
 
-// SnapshotContext captures effective messages and their shared revision consistently.
-func (s *Session) SnapshotContext() (ContextSnapshot, error) {
+func (s *Session) SnapshotContext() (snap ContextSnapshot, err error) {
 	if s == nil {
-		return ContextSnapshot{}, nil
+		return
 	}
-	db, err := s.getDB()
-	if err != nil {
-		return ContextSnapshot{}, err
-	}
-	return readContextSnapshot(context.Background(), db.reader, s.ID)
+	return snap, s.withReadTx(context.Background(), func(_ *sessionDB, tx *sql.Tx, h sessionHeaderRow) error {
+		snap, err = readContextSnapshot(context.Background(), tx, h)
+		return err
+	})
 }
 
-func readContextSnapshot(ctx context.Context, q sqlQuerier, sessionID string) (ContextSnapshot, error) {
-	header, found, err := loadSessionHeader(ctx, q, sessionID)
+func readContextSnapshot(ctx context.Context, q sqlQuerier, h sessionHeaderRow) (ContextSnapshot, error) {
+	effective, err := readSessionMessages(ctx, q, h.ID, h.ClearAfterSeq, false)
 	if err != nil {
 		return ContextSnapshot{}, err
 	}
-	if !found {
-		return ContextSnapshot{}, fmt.Errorf("%w: %s", ErrStoredSessionNotFound, sessionID)
-	}
-	effective, err := readRawMessages(ctx, q, sessionID, header.ClearAfterSeq)
-	if err != nil {
-		return ContextSnapshot{}, err
-	}
-	clearAfter, err := countClearBoundary(ctx, q, sessionID, header.ClearAfterSeq)
-	if err != nil {
-		return ContextSnapshot{}, err
-	}
-	return ContextSnapshot{
-		EffectiveMessages: effective,
-		Cursor:            ContextCursor{Revision: header.ContextRevision, MessageCount: clearAfter + len(effective), ClearAfterIndex: clearAfter},
-	}, nil
+	clearAfter, err := countClearBoundary(ctx, q, h.ID, h.ClearAfterSeq)
+	return ContextSnapshot{EffectiveMessages: effective, Cursor: ContextCursor{Revision: h.ContextRevision, MessageCount: clearAfter + len(effective), ClearAfterIndex: clearAfter}}, err
 }
 
-// SnapshotContextForDomainCommit returns effective model-visible context and
-// the effective message index of one exact canonical commit.
-func (s *Session) SnapshotContextForDomainCommit(identity DomainCommitIdentity, role agentschema.RoleType, hash string) (ContextSnapshot, int, bool, error) {
-	identity = normalizeDomainCommitIdentity(identity)
-	if err := validateDomainCommitIdentity(identity); err != nil {
-		return ContextSnapshot{}, 0, false, err
+func (s *Session) SnapshotContextForDomainCommit(identity DomainCommitIdentity, role agentschema.RoleType, hash string) (snapshot ContextSnapshot, effectiveIndex int, foundCommit bool, err error) {
+	if identity, err = normalizeAndValidateIdentity(identity); err != nil {
+		return
 	}
-	var snapshot ContextSnapshot
-	var effectiveIndex int
-	var foundCommit bool
-	err := s.withReadTx(context.Background(), func(_ *sessionDB, tx *sql.Tx, header sessionHeaderRow) error {
-		ctx := context.Background()
-		var err error
-		if snapshot, err = readContextSnapshot(ctx, tx, s.ID); err != nil {
+	return snapshot, effectiveIndex, foundCommit, s.withReadTx(context.Background(), func(_ *sessionDB, tx *sql.Tx, h sessionHeaderRow) error {
+		ctx, targetHash := context.Background(), strings.TrimSpace(hash)
+		if snapshot, err = readContextSnapshot(ctx, tx, h); err != nil {
 			return err
 		}
-		h := strings.TrimSpace(hash)
-		receipt, commitSeq, hit, err := findDomainCommitQuery(ctx, tx, s.ID, identity, role, h)
-		if err != nil || !hit || receipt.Hash != h || commitSeq <= header.ClearAfterSeq {
+		receipt, commitSeq, hit, err := findDomainCommitQuery(ctx, tx, s.ID, identity, role, targetHash)
+		if err != nil || !hit || receipt.Hash != targetHash || commitSeq <= h.ClearAfterSeq {
 			return err
 		}
-		if effectiveIndex, err = countRawMessagesRange(ctx, tx, s.ID, header.ClearAfterSeq, commitSeq, false); err != nil {
+		if effectiveIndex, err = countRawMessagesRange(ctx, tx, s.ID, h.ClearAfterSeq, commitSeq, false); err != nil {
 			return err
 		}
 		if effectiveIndex >= len(snapshot.EffectiveMessages) {
@@ -277,124 +223,85 @@ func (s *Session) SnapshotContextForDomainCommit(identity DomainCommitIdentity, 
 		foundCommit = true
 		return nil
 	})
-	return snapshot, effectiveIndex, foundCommit, err
 }
 
-// AppendContextMessagesAt atomically publishes a context-only message batch against expected.Revision.
 func (s *Session) AppendContextMessagesAt(expected ContextCursor, messages ...*agentschema.Message) error {
 	if len(messages) == 0 {
 		return nil
 	}
-	return s.withSessionWriteTx(context.Background(), func(conn *sql.Conn, header sessionHeaderRow) (time.Time, error) {
-		if header.ContextRevision != expected.Revision {
-			return time.Time{}, fmt.Errorf("%w: expected=%d current=%d", ErrContextRevisionConflict, expected.Revision, header.ContextRevision)
-		}
-		ctx, now, ctxRev := context.Background(), time.Now().UTC(), header.ContextRevision
-		for i, msg := range messages {
-			if err := validateRawMessage(i, msg); err != nil {
-				return time.Time{}, err
-			}
-			ctxRev++
-			if err := insertMessageEntry(ctx, conn, s.ID, entryKindContextMessage, msg, MessageMetadata{ContextRevision: ctxRev}, "", now); err != nil {
-				return time.Time{}, err
-			}
-		}
-		now = clampUpdatedAt(now, header.UpdatedAt)
-		_, err := conn.ExecContext(ctx, `UPDATE sessions SET context_revision = ?, updated_at = ? WHERE id = ?`, int64(ctxRev), now.UnixNano(), s.ID)
-		return now, err
-	})
+	rev := expected.Revision
+	return s.appendMessages(context.Background(), messages, make([]MessageMetadata, len(messages)), entryKindContextMessage, &rev)
 }
 
-// CommitContextBatch atomically publishes one UI-hidden Agent protocol batch.
-func (s *Session) CommitContextBatch(
-	ctx context.Context, expected ContextCursor, identity DomainCommitIdentity,
-	sequence int, messages []*agentschema.Message, checkpoint agentcanonical.CanonicalCheckpoint,
-) (ContextBatchReceipt, error) {
-	ctx = defaultContext(ctx)
-	identity = normalizeDomainCommitIdentity(identity)
-	values := make([]agentschema.Message, len(messages))
+func (s *Session) CommitContextBatch(ctx context.Context, expected ContextCursor, identity DomainCommitIdentity, sequence int, messages []*agentschema.Message, checkpoint agentcanonical.CanonicalCheckpoint) (receipt ContextBatchReceipt, err error) {
+	ctx = cmp.Or(ctx, context.Background())
+	if identity, err = normalizeAndValidateIdentity(identity); err != nil {
+		return
+	}
+	if sequence < 0 || len(messages) == 0 {
+		return receipt, fmt.Errorf("invalid Agent context batch")
+	}
+	values, clones := make([]agentschema.Message, len(messages)), make([]*agentschema.Message, len(messages))
 	for i, msg := range messages {
-		if msg == nil {
-			return ContextBatchReceipt{}, fmt.Errorf("context batch message %d is nil", i)
+		if msg == nil || msg.Role == "" || msg.Role == agentschema.System {
+			return receipt, fmt.Errorf("context batch message %d is invalid", i)
 		}
-		values[i] = *msg.Clone()
+		clones[i] = msg.Clone()
+		values[i] = *clones[i]
 	}
-	candidate := contextBatchPayload{Type: entryKindContextBatch, Identity: identity, Sequence: sequence, Messages: values}
-	if err := validateContextBatchPayload(candidate); err != nil {
-		return ContextBatchReceipt{}, err
+	if err = agentcanonical.ValidateContextCommitMessages(clones); err != nil {
+		return receipt, fmt.Errorf("invalid Agent context batch messages: %w", err)
 	}
-	var receipt ContextBatchReceipt
-	err := s.withSessionWriteTx(ctx, func(conn *sql.Conn, header sessionHeaderRow) (time.Time, error) {
-		if existing, hit, err := findContextBatchTx(ctx, conn, s.ID, header.ClearAfterSeq, identity, sequence, values); err != nil || hit {
+	return receipt, s.withSessionWriteTx(ctx, func(conn *sql.Conn, h *sessionHeaderRow) (bool, error) {
+		if existing, hit, err := findContextBatchTx(ctx, conn, s.ID, h.ClearAfterSeq, identity, sequence, values); err != nil || hit {
 			receipt = existing
-			return time.Time{}, err
+			return false, err
 		}
-		var maxSeq sql.NullInt64
-		if err := conn.QueryRowContext(ctx, `
-			SELECT MAX(batch_seq) FROM session_entries
-			WHERE session_id = ? AND kind = 'context_batch' AND command_id = ? AND operation_id = ? AND cycle = ?
-		`, s.ID, identity.CommandID, identity.OperationID, identity.Cycle).Scan(&maxSeq); err != nil {
-			return time.Time{}, err
+		maxSeq, _, err := queryScalar[int](ctx, conn, `SELECT COALESCE(MAX(batch_seq), -1) FROM session_entries WHERE session_id = ? AND kind = 'context_batch' AND command_id = ? AND operation_id = ? AND cycle = ?`,
+			s.ID, identity.CommandID, identity.OperationID, identity.Cycle)
+		if err != nil {
+			return false, err
 		}
-		nextSeq := 0
-		if maxSeq.Valid {
-			nextSeq = int(maxSeq.Int64) + 1
+		if sequence != maxSeq+1 {
+			return false, fmt.Errorf("%w: context batch sequence %d is not the next sequence %d", ErrDomainCommitIdentityConflict, sequence, maxSeq+1)
 		}
-		if sequence != nextSeq {
-			return time.Time{}, fmt.Errorf("%w: context batch sequence %d is not the next sequence %d", ErrDomainCommitIdentityConflict, sequence, nextSeq)
+		if h.ContextRevision != expected.Revision {
+			return false, revisionConflictErr(expected.Revision, h.ContextRevision)
 		}
-		if header.ContextRevision != expected.Revision {
-			return time.Time{}, fmt.Errorf("%w: expected=%d current=%d", ErrContextRevisionConflict, expected.Revision, header.ContextRevision)
-		}
-		now, nextRev := time.Now().UTC(), header.ContextRevision+uint64(len(values))
-		candidate.CreatedAt, candidate.ContextRevision = now, nextRev
-		if err := insertContextBatchEntryTx(ctx, conn, s.ID, candidate, now); err != nil {
-			return time.Time{}, err
+		now, nextRev := time.Now().UTC(), h.ContextRevision+uint64(len(values))
+		if err := insertContextBatchEntryTx(ctx, conn, s.ID, contextBatchPayload{Identity: identity, Sequence: sequence, Messages: values, ContextRevision: nextRev, CreatedAt: now}, now); err != nil {
+			return false, err
 		}
 		if err := applyCanonicalCheckpointTx(ctx, conn, s.ID, checkpoint, strconv.FormatUint(nextRev, 10)); err != nil {
-			return time.Time{}, err
+			return false, err
 		}
-		now = clampUpdatedAt(now, header.UpdatedAt)
-		if _, err := conn.ExecContext(ctx, `UPDATE sessions SET context_revision = ?, updated_at = ? WHERE id = ?`, int64(nextRev), now.UnixNano(), s.ID); err != nil {
-			return time.Time{}, err
-		}
-		cursor, err := readContextCursor(ctx, conn, s.ID)
-		if err != nil {
-			return time.Time{}, err
-		}
+		h.ContextRevision, h.UpdatedAt = nextRev, now
+		cursor, err := readContextCursorForHeader(ctx, conn, *h)
 		receipt = ContextBatchReceipt{ContextRevision: nextRev, Cursor: cursor}
-		return now, nil
+		return true, err
 	})
-	return receipt, err
 }
 
 func findContextBatchTx(ctx context.Context, q sqlQuerier, sessionID string, clearAfterSeq int64, identity DomainCommitIdentity, sequence int, messages []agentschema.Message) (ContextBatchReceipt, bool, error) {
 	var seq, ctxRev int64
 	var payloadJSON string
-	err := q.QueryRowContext(ctx, `
-		SELECT seq, context_revision, payload_json FROM session_entries
-		WHERE session_id = ? AND kind = 'context_batch' AND command_id = ? AND operation_id = ? AND cycle = ? AND batch_seq = ?
-		ORDER BY seq DESC LIMIT 1
-	`, sessionID, identity.CommandID, identity.OperationID, identity.Cycle, sequence).Scan(&seq, &ctxRev, &payloadJSON)
-	if errors.Is(err, sql.ErrNoRows) {
-		return ContextBatchReceipt{}, false, nil
-	}
-	if err != nil {
+	if err := q.QueryRowContext(ctx, `SELECT seq, context_revision, payload_json FROM session_entries WHERE session_id = ? AND kind = 'context_batch' AND command_id = ? AND operation_id = ? AND cycle = ? AND batch_seq = ? ORDER BY seq DESC LIMIT 1`,
+		sessionID, identity.CommandID, identity.OperationID, identity.Cycle, sequence).Scan(&seq, &ctxRev, &payloadJSON); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ContextBatchReceipt{}, false, nil
+		}
 		return ContextBatchReceipt{}, false, err
 	}
-	var stored contextBatchPayload
-	if err := json.Unmarshal([]byte(payloadJSON), &stored); err != nil {
+	stored, err := decodeJSONString[contextBatchPayload](payloadJSON)
+	if err != nil {
 		return ContextBatchReceipt{}, false, fmt.Errorf("decode context batch sequence %d: %w", sequence, err)
 	}
-	leftJSON, err := json.Marshal(stored.Messages)
-	if err != nil {
+	left, err1 := encodeJSONString(stored.Messages)
+	right, err2 := encodeJSONString(messages)
+	if err := errors.Join(err1, err2); err != nil {
 		return ContextBatchReceipt{}, false, err
 	}
-	rightJSON, err := json.Marshal(messages)
-	if err != nil {
-		return ContextBatchReceipt{}, false, err
-	}
-	if !bytes.Equal(leftJSON, rightJSON) {
+	if left != right {
 		return ContextBatchReceipt{}, false, fmt.Errorf("%w: context batch identity was reused with different content", ErrDomainCommitIdentityConflict)
 	}
 	total, err := countRawMessagesRange(ctx, q, sessionID, 0, seq, true)
@@ -402,85 +309,46 @@ func findContextBatchTx(ctx context.Context, q sqlQuerier, sessionID string, cle
 		return ContextBatchReceipt{}, false, err
 	}
 	clearAfter, err := countClearBoundary(ctx, q, sessionID, min(seq, clearAfterSeq))
-	return ContextBatchReceipt{
-		ContextRevision: uint64(ctxRev),
-		Cursor:          ContextCursor{Revision: uint64(ctxRev), MessageCount: total, ClearAfterIndex: clearAfter},
-	}, err == nil, err
+	return ContextBatchReceipt{ContextRevision: uint64(ctxRev), Cursor: ContextCursor{Revision: uint64(ctxRev), MessageCount: total, ClearAfterIndex: clearAfter}}, err == nil, err
 }
 
-func validateContextBatchPayload(batch contextBatchPayload) error {
-	if err := validateDomainCommitIdentity(normalizeDomainCommitIdentity(batch.Identity)); err != nil {
-		return err
-	}
-	if batch.Sequence < 0 || len(batch.Messages) == 0 {
-		return fmt.Errorf("invalid Agent context batch")
-	}
-	messages := make([]*agentschema.Message, len(batch.Messages))
-	for i := range batch.Messages {
-		if m := &batch.Messages[i]; m.Role == "" || m.Role == agentschema.System {
-			return fmt.Errorf("context batch message %d has invalid role %q", i, m.Role)
-		} else {
-			messages[i] = m.Clone()
-		}
-	}
-	if err := agentcanonical.ValidateContextCommitMessages(messages); err != nil {
-		return fmt.Errorf("invalid Agent context batch messages: %w", err)
-	}
-	return nil
-}
-
-func findDomainCommitQuery(ctx context.Context, q sqlQuerier, sessionID string, identity DomainCommitIdentity, role agentschema.RoleType, hash string) (DomainCommitReceipt, int64, bool, error) {
+func findDomainCommitQuery(ctx context.Context, q sqlQuerier, sessionID string, identity DomainCommitIdentity, role agentschema.RoleType, hash string) (out DomainCommitReceipt, outSeq int64, hit bool, err error) {
 	wantedID := deterministicDomainMessageID(identity, role)
-	var out DomainCommitReceipt
-	var outSeq int64
-	var hit bool
-	err := eachRow(ctx, q, `
-		SELECT seq, entry_id, role, operation_id, cycle, commit_hash, context_revision, payload_json
-		FROM session_entries WHERE session_id = ? AND command_id = ? AND kind IN ('message', 'context_message') ORDER BY seq DESC
-	`, []any{sessionID, identity.CommandID}, func(rows *sql.Rows) error {
-		var seq, ctxRev int64
-		var entryID, rowRole, opID, cHash, payload string
-		var cycle int
-		if err := rows.Scan(&seq, &entryID, &rowRole, &opID, &cycle, &cHash, &ctxRev, &payload); err != nil {
-			return err
-		}
-		if opID != identity.OperationID || cycle != identity.Cycle {
-			return fmt.Errorf("%w: command_id=%q operation_id=%q cycle=%d", ErrDomainCommitIdentityConflict, identity.CommandID, identity.OperationID, identity.Cycle)
-		}
-		if agentschema.RoleType(rowRole) != role || entryID != wantedID {
-			return nil
-		}
-		if cHash == "" {
-			var rec messageEntryPayload
-			if err := json.Unmarshal([]byte(payload), &rec); err != nil {
-				return err
-			}
-			var err error
-			if cHash, err = domainMessageHash(rec.Message, rec.MessageMetadata); err != nil {
-				return err
-			}
-		}
-		if cHash != hash {
-			return fmt.Errorf("%w: command_id=%q operation_id=%q cycle=%d", ErrDomainCommitIdentityConflict, identity.CommandID, identity.OperationID, identity.Cycle)
-		}
-		out, outSeq, hit = DomainCommitReceipt{Identity: identity, MessageID: entryID, Hash: cHash, ContextRevision: uint64(ctxRev)}, seq, true
-		return errStopScan
-	})
-	return out, outSeq, hit, err
-}
-
-func normalizeDomainCommitIdentity(id DomainCommitIdentity) DomainCommitIdentity {
-	id.CommandID, id.OperationID = strings.TrimSpace(id.CommandID), strings.TrimSpace(id.OperationID)
-	return id
-}
-
-func validateDomainCommitIdentity(id DomainCommitIdentity) error {
-	if id.CommandID == "" || id.OperationID == "" || id.Cycle <= 0 {
-		return fmt.Errorf("%w: command_id, operation_id, and positive cycle are required", ErrDomainCommitIdentityConflict)
+	conflict := func() error {
+		return fmt.Errorf("%w: command_id=%q operation_id=%q cycle=%d", ErrDomainCommitIdentityConflict, identity.CommandID, identity.OperationID, identity.Cycle)
 	}
-	return nil
+	return out, outSeq, hit, eachRow(ctx, q, `SELECT seq, entry_id, role, operation_id, cycle, commit_hash, context_revision, payload_json FROM session_entries WHERE session_id = ? AND command_id = ? AND kind IN ('message', 'context_message') ORDER BY seq DESC`,
+		[]any{sessionID, identity.CommandID}, func(rows *sql.Rows) error {
+			var seq, ctxRev int64
+			var entryID, rowRole, opID, cHash, payload string
+			var cycle int
+			if err := rows.Scan(&seq, &entryID, &rowRole, &opID, &cycle, &cHash, &ctxRev, &payload); err != nil {
+				return err
+			}
+			if opID != identity.OperationID || cycle != identity.Cycle {
+				return conflict()
+			}
+			if agentschema.RoleType(rowRole) != role || entryID != wantedID {
+				return nil
+			}
+			if cHash == "" {
+				rec, err := decodeJSONString[messageEntryPayload](payload)
+				if err != nil {
+					return err
+				}
+				if cHash, err = domainMessageHash(rec.Message, rec.MessageMetadata); err != nil {
+					return err
+				}
+			}
+			if cHash != hash {
+				return conflict()
+			}
+			out, outSeq, hit = DomainCommitReceipt{Identity: identity, MessageID: entryID, Hash: cHash, ContextRevision: uint64(ctxRev)}, seq, true
+			return errStopScan
+		})
 }
 
+// hashedMessageMetadata preserves the exact canonical JSON field order for commit_hash stability.
 type hashedMessageMetadata struct {
 	RunID                 string                       `json:"run_id,omitempty"`
 	AgentKind             string                       `json:"agent_kind,omitempty"`
@@ -512,8 +380,7 @@ func domainMessageHash(message agentschema.Message, metadata MessageMetadata) (s
 	if err != nil {
 		return "", fmt.Errorf("hash domain message: %w", err)
 	}
-	sum := sha256.Sum256(data)
-	return "sha256:" + hex.EncodeToString(sum[:]), nil
+	return fmt.Sprintf("sha256:%x", sha256.Sum256(data)), nil
 }
 
 func deterministicDomainMessageID(id DomainCommitIdentity, role agentschema.RoleType) string {

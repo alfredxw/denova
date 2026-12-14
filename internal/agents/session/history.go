@@ -1,19 +1,18 @@
 package session
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
-	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
 	"unicode/utf8"
 
-	agentcontext "denova/internal/agents/context"
 	externaljournal "denova/internal/agents/runtime/external/journal"
 
 	agentinteraction "github.com/alfredxw/denova/agent/lifecycle/interaction"
@@ -21,30 +20,33 @@ import (
 )
 
 const (
-	historyPageMaxBytes    = 8 << 20
-	historyPageMaxRows     = 512
-	sessionExportBatchSize = 256
+	historyPageMaxBytes = 8 << 20
+	historyPageMaxRows  = 512
 )
 
-// HistoryPage is a bounded chronological slice of the UI transcript.
-type HistoryPage struct {
-	Entries    []HistoryEntry
-	NextBefore int
-	HasMore    bool
-	Total      int
-}
+type (
+	HistoryPage struct {
+		Entries    []HistoryEntry
+		NextBefore int
+		HasMore    bool
+		Total      int
+	}
+	askSlot struct {
+		runID  string
+		status *string
+		ask    *AskInteraction
+	}
+)
 
-// ReadHistoryPage returns one bounded chronological page of UI-visible entries
-// in O(limit) tail-indexed time without materializing older history.
 func (s *Session) ReadHistoryPage(ctx context.Context, before, limit int) (HistoryPage, error) {
-	ctx = defaultContext(ctx)
+	ctx = cmp.Or(ctx, context.Background())
 	if limit <= 0 {
 		return HistoryPage{}, fmt.Errorf("history page limit must be positive")
 	}
 	var page HistoryPage
-	err := s.withReadTx(ctx, func(_ *sessionDB, tx *sql.Tx, header sessionHeaderRow) error {
-		var total int
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM session_entries WHERE session_id = ? AND is_visible = 1`, s.ID).Scan(&total); err != nil {
+	return page, s.withReadTx(ctx, func(_ *sessionDB, tx *sql.Tx, header sessionHeaderRow) error {
+		total, _, err := queryScalar[int](ctx, tx, `SELECT COUNT(*) FROM session_entries WHERE session_id = ? AND is_visible = 1`, s.ID)
+		if err != nil {
 			return err
 		}
 		end := total
@@ -56,41 +58,36 @@ func (s *Session) ReadHistoryPage(ctx context.Context, before, limit int) (Histo
 			page = HistoryPage{Entries: []HistoryEntry{}, NextBefore: requestedStart, HasMore: requestedStart > 0, Total: total}
 			return nil
 		}
-		candidateStart := max(0, end-max(limit, historyPageMaxRows))
 		extProj, err := loadExternalProjection(ctx, tx, s.ID, header.ClearAfterSeq)
 		if err != nil {
 			return err
 		}
 		type rawVisibleRow struct {
-			seq                                  int64
 			kind, role, payloadJSON, overlayJSON string
 			createdAt                            time.Time
 		}
+		candidateStart := max(0, end-max(limit, historyPageMaxRows))
 		descRows := make([]rawVisibleRow, 0, end-candidateStart)
-		if err := eachRow(ctx, tx, `
-			SELECT seq, kind, role, payload_json, overlay_json, created_at FROM session_entries
-			WHERE session_id = ? AND is_visible = 1 ORDER BY seq DESC LIMIT ? OFFSET ?
-		`, []any{s.ID, end - candidateStart, total - end}, func(rows *sql.Rows) error {
-			var r rawVisibleRow
-			var createdNS int64
-			if err := rows.Scan(&r.seq, &r.kind, &r.role, &r.payloadJSON, &r.overlayJSON, &createdNS); err != nil {
-				return err
-			}
-			r.createdAt = time.Unix(0, createdNS).UTC()
-			descRows = append(descRows, r)
-			return nil
-		}); err != nil {
+		if err := eachRow(ctx, tx, `SELECT kind, role, payload_json, overlay_json, created_at FROM session_entries WHERE session_id = ? AND is_visible = 1 ORDER BY seq DESC LIMIT ? OFFSET ?`,
+			[]any{s.ID, end - candidateStart, total - end}, func(rows *sql.Rows) error {
+				var r rawVisibleRow
+				var createdNS int64
+				if err := rows.Scan(&r.kind, &r.role, &r.payloadJSON, &r.overlayJSON, &createdNS); err != nil {
+					return err
+				}
+				r.createdAt = time.Unix(0, createdNS).UTC()
+				descRows = append(descRows, r)
+				return nil
+			}); err != nil {
 			return err
 		}
-		if reqIdx := end - 1 - requestedStart; reqIdx >= 0 && reqIdx < len(descRows) {
-			for i := reqIdx; i < len(descRows); i++ {
-				if descRows[i].kind == entryKindClear || (descRows[i].kind == entryKindMessage && descRows[i].role == "user") {
-					descRows = descRows[:i+1]
-					break
-				}
+		for i := end - 1 - requestedStart; i >= 0 && i < len(descRows); i++ {
+			if descRows[i].kind == entryKindClear || (descRows[i].kind == entryKindMessage && descRows[i].role == "user") {
+				descRows = descRows[:i+1]
+				break
 			}
 		}
-		decodedDesc, totalBytes := make([]HistoryEntry, 0, len(descRows)), 0
+		entries, totalBytes := make([]HistoryEntry, 0, len(descRows)), 0
 		for _, r := range descRows {
 			entry, ok, err := decodeVisibleHistoryRow(r.kind, r.payloadJSON, r.overlayJSON, r.createdAt, &extProj)
 			if err != nil {
@@ -99,66 +96,72 @@ func (s *Session) ReadHistoryPage(ctx context.Context, before, limit int) (Histo
 			if !ok {
 				continue
 			}
-			rowBytes := entryPageByteLen(entry)
-			if len(decodedDesc) > 0 && totalBytes+rowBytes > historyPageMaxBytes {
+			rowBytes := len(entry.Content) + len(entry.Args) + len(entry.Result)
+			if entry.Message != nil && entry.Message.Content != entry.Content {
+				rowBytes += len(entry.Message.Content)
+			}
+			if len(entries) > 0 && totalBytes+rowBytes > historyPageMaxBytes {
 				break
 			}
-			totalBytes += rowBytes
-			decodedDesc = append(decodedDesc, entry)
+			totalBytes, entries = totalBytes+rowBytes, append(entries, entry)
 		}
-		actualStart := end - len(decodedDesc)
-		entries := make([]HistoryEntry, len(decodedDesc))
-		for i := range decodedDesc {
-			entries[i] = decodedDesc[len(decodedDesc)-1-i]
+		actualStart := end - len(entries)
+		slices.Reverse(entries)
+		var askSlots []askSlot
+		pendingByRun := make(map[string][]int)
+		for i := range entries {
+			e := &entries[i]
+			if e.Ask != nil && e.Ask.Status == AskPending {
+				askSlots = append(askSlots, askSlot{e.RunID, &e.Status, e.Ask})
+			}
+			if strings.TrimSpace(e.RunID) == "" {
+				continue
+			}
+			if e.Role == "tool_call" && e.Status == "running" {
+				pendingByRun[e.RunID] = append(pendingByRun[e.RunID], i)
+			} else if e.Role == "token_usage" {
+				for _, idx := range pendingByRun[e.RunID] {
+					entries[idx].Status = "success"
+				}
+				delete(pendingByRun, e.RunID)
+			}
 		}
-		if err := hydrateNativeAskAnswersQuery(ctx, tx, s.ID, entries); err != nil {
+		if err := hydrateNativeAskSlotsQuery(ctx, tx, s.ID, askSlots); err != nil {
 			return err
 		}
-		page = HistoryPage{Entries: normalizeCompletedToolDisplayEntries(entries), NextBefore: actualStart, HasMore: actualStart > 0, Total: total}
+		page = HistoryPage{Entries: entries, NextBefore: actualStart, HasMore: actualStart > 0, Total: total}
 		return nil
 	})
-	return page, err
 }
 
 func decodeVisibleHistoryRow(kind, payloadJSON, overlayJSON string, createdAt time.Time, extProj *externaljournal.Projection) (HistoryEntry, bool, error) {
 	switch kind {
 	case entryKindClear:
-		var marker clearEntryPayload
-		if err := json.Unmarshal([]byte(payloadJSON), &marker); err != nil {
-			return HistoryEntry{}, false, err
-		}
-		return HistoryEntry{Type: historyTypeClear, CreatedAt: nonZeroTime(marker.CreatedAt, createdAt)}, true, nil
-
+		marker, err := decodeJSONString[clearEntryPayload](payloadJSON)
+		return HistoryEntry{Type: entryKindClear, CreatedAt: nonZeroTime(marker.CreatedAt, createdAt)}, err == nil, err
 	case entryKindMessage:
-		var rec messageEntryPayload
-		if err := json.Unmarshal([]byte(payloadJSON), &rec); err != nil {
+		rec, err := decodeJSONString[messageEntryPayload](payloadJSON)
+		if err != nil {
 			return HistoryEntry{}, false, err
 		}
-		msg, content := rec.Message, rec.Message.Content
-		if rec.DisplayContent != "" {
-			content = rec.DisplayContent
-		}
-		canonical := isBranchableCanonicalAssistant(msg, rec.MessageMetadata) && !isIncompleteExternalOutput(extProj, rec.RunID, rec.MessageID)
+		msg := rec.Message
 		return HistoryEntry{
-			Type: historyTypeMessage, ID: rec.MessageID, Canonical: canonical, DisplayPhase: rec.DisplayPhase,
-			Role: string(msg.Role), Content: content, ReasoningContent: msg.ReasoningContent,
-			Attachments: append([]agentschema.Attachment(nil), msg.Attachments...), Message: &msg, CreatedAt: nonZeroTime(rec.CreatedAt, createdAt),
+			Type: entryKindMessage, ID: rec.MessageID,
+			Canonical:    isBranchableCanonicalAssistant(msg, rec.MessageMetadata) && !isIncompleteExternalOutput(extProj, rec.RunID, rec.MessageID),
+			DisplayPhase: rec.DisplayPhase, Role: string(msg.Role), Content: cmp.Or(rec.DisplayContent, msg.Content), ReasoningContent: msg.ReasoningContent,
+			Attachments: slices.Clone(msg.Attachments), Message: &msg, CreatedAt: nonZeroTime(rec.CreatedAt, createdAt),
 			RunID: rec.RunID, AgentKind: rec.AgentKind, AgentName: rec.AgentName, RootAgentName: rec.RootAgentName,
-			RunPath: append([]string(nil), rec.RunPath...), SubAgent: rec.SubAgent, SubAgentSessionID: rec.SubAgentSessionID,
-			SubAgentType: rec.SubAgentType, UserReferences: append([]agentcontext.UserReference(nil), rec.UserReferences...),
+			RunPath: slices.Clone(rec.RunPath), SubAgent: rec.SubAgent, SubAgentSessionID: rec.SubAgentSessionID,
+			SubAgentType: rec.SubAgentType, UserReferences: slices.Clone(rec.UserReferences),
 			AgentCommandID: rec.AgentCommandID, AgentOperationID: rec.AgentOperationID, AgentCycle: rec.AgentCycle, ContextRevision: rec.ContextRevision,
 		}, true, nil
-
 	case entryKindDisplay:
-		var display DisplayEvent
-		if err := json.Unmarshal([]byte(payloadJSON), &display); err != nil {
-			return HistoryEntry{}, false, err
-		}
-		return displayEventToHistoryEntry(display, createdAt), true, nil
-
+		entry, err := decodeJSONString[HistoryEntry](payloadJSON)
+		entry.Type, entry.DisplaySegmentID, entry.CreatedAt = entryKindMessage, entry.ID, nonZeroTime(entry.CreatedAt, createdAt)
+		return entry, err == nil, err
 	case entryKindExternal:
-		var record externaljournal.Record
-		if err := json.Unmarshal([]byte(payloadJSON), &record); err != nil {
+		record, err := decodeJSONString[externaljournal.Record](payloadJSON)
+		if err != nil {
 			return HistoryEntry{}, false, err
 		}
 		switch record.Kind {
@@ -167,28 +170,24 @@ func decodeVisibleHistoryRow(kind, payloadJSON, overlayJSON string, createdAt ti
 			if err != nil {
 				return HistoryEntry{}, false, err
 			}
-			if event.Ask != nil && extProj != nil {
-				if op := extProj.Operations[record.OperationID]; op != nil {
-					event.Ask.AgentCommandID = op.CommandID
-				}
+			if event.Ask != nil && extProj != nil && extProj.Operations[record.OperationID] != nil {
+				event.Ask.AgentCommandID = extProj.Operations[record.OperationID].CommandID
 			}
 			if overlayJSON != "" {
-				var finishedRec externaljournal.Record
-				var finished externaljournal.FinishedTool
-				if err := json.Unmarshal([]byte(overlayJSON), &finishedRec); err != nil {
-					return HistoryEntry{}, false, err
-				}
-				if err := json.Unmarshal(finishedRec.Data, &finished); err != nil {
-					return HistoryEntry{}, false, err
-				}
-				status, err := applyExternalFinished(event.Ask, finished, finishedRec)
+				finishedRec, err := decodeJSONString[externaljournal.Record](overlayJSON)
 				if err != nil {
 					return HistoryEntry{}, false, err
 				}
-				event.Status, event.Result = status, finished.Result
+				finished, err := decodeJSON[externaljournal.FinishedTool](finishedRec.Data)
+				if err != nil {
+					return HistoryEntry{}, false, err
+				}
+				if event.Status, err = applyExternalFinished(event.Ask, finished, finishedRec); err != nil {
+					return HistoryEntry{}, false, err
+				}
+				event.Result = finished.Result
 			}
 			return displayEventToHistoryEntry(event, createdAt), true, nil
-
 		case externaljournal.OperationClosed:
 			event, err := ExternalUsageDisplay(record)
 			if err != nil || event == nil {
@@ -201,45 +200,20 @@ func decodeVisibleHistoryRow(kind, payloadJSON, overlayJSON string, createdAt ti
 }
 
 func displayEventToHistoryEntry(d DisplayEvent, fallbackCreated time.Time) HistoryEntry {
-	return HistoryEntry{
-		Type: historyTypeMessage, ID: d.ID, DisplaySegmentID: d.ID, DisplayPhase: d.DisplayPhase,
-		Phase: d.Phase, RuntimeManaged: d.RuntimeManaged, AgentCycle: d.AgentCycle,
-		Role: d.Role, Content: d.Content, Name: d.Name, Args: d.Args, Status: d.Status, Result: d.Result,
-		ToolPresentation: clonePtrVal(d.ToolPresentation), Illustration: clonePtrVal(d.Illustration), Ask: cloneAskInteraction(d.Ask), CreatedAt: nonZeroTime(d.CreatedAt, fallbackCreated),
-		RunID: d.RunID, AgentKind: d.AgentKind, AgentName: d.AgentName, RootAgentName: d.RootAgentName,
-		RunPath: append([]string(nil), d.RunPath...), SubAgent: d.SubAgent, SubAgentSessionID: d.SubAgentSessionID, SubAgentType: d.SubAgentType,
-		PromptTokens: d.PromptTokens, CachedPromptTokens: d.CachedPromptTokens, CacheWritePromptTokens: d.CacheWritePromptTokens,
-		UncachedPromptTokens: d.UncachedPromptTokens, CacheHitRate: d.CacheHitRate, CompletionTokens: d.CompletionTokens,
-		ReasoningTokens: d.ReasoningTokens, TotalTokens: d.TotalTokens, ModelCalls: d.ModelCalls, GeneratedBytes: d.GeneratedBytes,
-		UsageCalls: cloneTokenUsageCalls(d.UsageCalls), RunStartedAt: d.RunStartedAt, RunFinishedAt: d.RunFinishedAt,
-		DurationMS: d.DurationMS, RunStatus: d.RunStatus, TokensBefore: d.TokensBefore, TokensAfter: d.TokensAfter,
-		ProjectedTokensBefore: d.ProjectedTokensBefore, ProjectedTokensAfter: d.ProjectedTokensAfter,
-		ReservedCompletionTokens: d.ReservedCompletionTokens, ReservedToolResultTokens: d.ReservedToolResultTokens,
-		ContextWindowTokens: d.ContextWindowTokens, Threshold: d.Threshold, TargetRatio: d.TargetRatio,
-		CompactionRevision: d.CompactionRevision, SourceMessageCount: d.SourceMessageCount,
-		MessageCountBefore: d.MessageCountBefore, MessageCountAfter: d.MessageCountAfter, CompactionReason: d.CompactionReason,
-	}
+	entry, _ := convertViaJSON[HistoryEntry](d)
+	entry.Type, entry.DisplaySegmentID, entry.CreatedAt = entryKindMessage, entry.ID, nonZeroTime(entry.CreatedAt, fallbackCreated)
+	return entry
 }
-
-func hydrateNativeAskAnswersQuery(ctx context.Context, q sqlQuerier, sessionID string, entries []HistoryEntry) error {
-	pending := make(map[string][]int)
-	for i, entry := range entries {
-		if entry.Ask != nil && entry.Ask.Status == AskPending {
-			pending[entry.Ask.ID] = append(pending[entry.Ask.ID], i)
-		}
-	}
-	if len(pending) == 0 {
+func hydrateNativeAskSlotsQuery(ctx context.Context, q sqlQuerier, sessionID string, slots []askSlot) error {
+	if len(slots) == 0 {
 		return nil
 	}
-	var keys []string
-	if err := eachRow(ctx, q, `SELECT canonical_key FROM agent_sessions WHERE session_id = ? AND is_child = 0`, []any{sessionID}, func(rows *sql.Rows) error {
-		var key string
-		if err := rows.Scan(&key); err != nil {
-			return err
-		}
-		keys = append(keys, key)
-		return nil
-	}); err != nil || len(keys) == 0 {
+	pending := make(map[string][]askSlot)
+	for _, s := range slots {
+		pending[s.ask.ID] = append(pending[s.ask.ID], s)
+	}
+	keys, err := queryStrings(ctx, q, `SELECT canonical_key FROM agent_sessions WHERE session_id = ? AND is_child = 0`, sessionID)
+	if err != nil || len(keys) == 0 {
 		return err
 	}
 	resolved, finished := make(map[string]agentinteraction.InteractionResolution), make(map[string]bool)
@@ -252,16 +226,15 @@ func hydrateNativeAskAnswersQuery(ctx context.Context, q sqlQuerier, sessionID s
 			if len(pending[id]) == 0 || interaction.Response == 0 {
 				continue
 			}
-			var dataJSON string
-			if err := q.QueryRowContext(ctx, `SELECT data_json FROM agent_log_records WHERE canonical_key = ? AND revision = ?`,
-				key, int64(interaction.Response)).Scan(&dataJSON); err != nil {
+			dataJSON, found, err := queryScalar[string](ctx, q, `SELECT data_json FROM agent_log_records WHERE canonical_key = ? AND revision = ?`, key, int64(interaction.Response))
+			if err != nil || !found {
 				return err
 			}
-			var resp struct {
+			resp, err := decodeJSONString[struct {
 				State      string                                 `json:"state"`
 				Resolution agentinteraction.InteractionResolution `json:"resolution"`
-			}
-			if err := json.Unmarshal([]byte(dataJSON), &resp); err != nil {
+			}](dataJSON)
+			if err != nil {
 				return fmt.Errorf("decode Agent interaction answer: %w", err)
 			}
 			if resp.State == "answered" {
@@ -274,38 +247,32 @@ func hydrateNativeAskAnswersQuery(ctx context.Context, q sqlQuerier, sessionID s
 			}
 		}
 	}
-	for id, indexes := range pending {
-		for _, index := range indexes {
-			entry := &entries[index]
-			ask := entry.Ask
-			resolution, answered := resolved[id]
+	for id, group := range pending {
+		res, answered := resolved[id]
+		for _, s := range group {
 			if !answered {
-				if finished[ask.AgentOperationID] || finished[entry.RunID] {
-					ask.Status, entry.Status = AskCancelled, AskCancelled
+				if finished[s.ask.AgentOperationID] || finished[s.runID] {
+					s.ask.Status, *s.status = AskCancelled, AskCancelled
 				}
 				continue
 			}
-			ask.Status = AskAnswered
-			if resolution.Cancelled {
-				ask.Status = AskCancelled
+			s.ask.Status = AskAnswered
+			if res.Cancelled {
+				s.ask.Status = AskCancelled
 			}
-			entry.Status = ask.Status
-			for _, answer := range resolution.Answers {
-				value := AskAnswerResult{QuestionID: answer.QuestionID, CustomInput: answer.Text}
-				for _, q := range ask.Questions {
-					if q.ID != answer.QuestionID {
-						continue
-					}
-					value.Question = q.Question
-					for _, selected := range answer.Values {
-						for _, opt := range q.Options {
-							if opt.ID == selected {
-								value.SelectedOptions = append(value.SelectedOptions, AskSelectedOption{ID: selected, Label: opt.Label})
-							}
+			*s.status = s.ask.Status
+			for _, ans := range res.Answers {
+				val := AskAnswerResult{QuestionID: ans.QuestionID, CustomInput: ans.Text}
+				if qi := slices.IndexFunc(s.ask.Questions, func(q AskQuestion) bool { return q.ID == ans.QuestionID }); qi >= 0 {
+					q := s.ask.Questions[qi]
+					val.Question = q.Question
+					for _, opt := range q.Options {
+						if slices.Contains(ans.Values, opt.ID) {
+							val.SelectedOptions = append(val.SelectedOptions, AskSelectedOption{ID: opt.ID, Label: opt.Label})
 						}
 					}
 				}
-				ask.Answers = append(ask.Answers, value)
+				s.ask.Answers = append(s.ask.Answers, val)
 			}
 		}
 	}
@@ -313,40 +280,21 @@ func hydrateNativeAskAnswersQuery(ctx context.Context, q sqlQuerier, sessionID s
 }
 
 func isBranchableCanonicalAssistant(msg agentschema.Message, meta MessageMetadata) bool {
-	return msg.Role == agentschema.Assistant && !meta.SubAgent && !meta.ContextOnly &&
-		len(msg.ToolCalls) == 0 && (msg.Content != "" || msg.ReasoningContent != "")
+	return msg.Role == agentschema.Assistant && !meta.SubAgent && !meta.ContextOnly && len(msg.ToolCalls) == 0 && (msg.Content != "" || msg.ReasoningContent != "")
 }
-
 func isIncompleteExternalOutput(proj *externaljournal.Projection, runID, messageID string) bool {
-	if proj == nil || runID == "" || messageID == "" {
-		return false
-	}
-	op := proj.Operations[runID]
-	return op != nil && op.Status != externaljournal.Completed && messageID == op.ID+"-output"
+	return proj != nil && runID != "" && messageID != "" && proj.Operations[runID] != nil && proj.Operations[runID].Status != externaljournal.Completed && messageID == proj.Operations[runID].ID+"-output"
 }
-
-func entryPageByteLen(e HistoryEntry) int {
-	n := len(e.Content) + len(e.Args) + len(e.Result)
-	if e.Message != nil && e.Message.Content != e.Content {
-		n += len(e.Message.Content)
-	}
-	return n
-}
-
-// IsTranscriptMessage identifies creator-visible messages consistently for full-text search and export.
 func IsTranscriptMessage(entry HistoryEntry) bool {
-	return entry.Type == "message" && !entry.SubAgent && entry.Status != "discarded" &&
-		(entry.Content != "" || len(entry.Attachments) > 0) && (entry.Role == "user" || entry.Role == "assistant")
+	return entry.Type == "message" && !entry.SubAgent && entry.Status != "discarded" && (entry.Content != "" || len(entry.Attachments) > 0) && (entry.Role == "user" || entry.Role == "assistant")
 }
 
-// SearchHistoryContent searches all durable visible user/assistant messages from newest to oldest.
 func (s *Store) SearchHistoryContent(ctx context.Context, id, query string) (string, error) {
 	if err := validateSessionID(id); err != nil {
 		return "", err
 	}
-	ctx = defaultContext(ctx)
-	if err := ctx.Err(); err != nil {
-		return "", err
+	if ctx = cmp.Or(ctx, context.Background()); ctx.Err() != nil {
+		return "", ctx.Err()
 	}
 	if query = strings.ToLower(query); query == "" {
 		return "", nil
@@ -355,37 +303,19 @@ func (s *Store) SearchHistoryContent(ctx context.Context, id, query string) (str
 	if err != nil {
 		return "", err
 	}
-	var exists int
-	if err := db.reader.QueryRowContext(ctx, `SELECT 1 FROM sessions WHERE id = ?`, id).Scan(&exists); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return "", os.ErrNotExist
-		}
-		return "", err
+	if _, exists, err := queryScalar[int](ctx, db.reader, `SELECT 1 FROM sessions WHERE id = ?`, id); err != nil || !exists {
+		return "", cmp.Or(err, os.ErrNotExist)
 	}
-	if !hasNonASCIICasedRune(query) {
-		var matched string
-		err := db.reader.QueryRowContext(ctx, `
-			SELECT search_text FROM session_entries
-			WHERE session_id = ? AND is_visible = 1 AND search_text != '' AND instr(lower(search_text), ?) > 0
-			ORDER BY seq DESC LIMIT 1
-		`, id, query).Scan(&matched)
-		if errors.Is(err, sql.ErrNoRows) {
-			return "", nil
-		}
-		if err != nil {
-			return "", err
-		}
-		return transcriptExcerpt(matched, query), nil
+	sqlText, args := `SELECT search_text FROM session_entries WHERE session_id = ? AND is_visible = 1 AND search_text != '' ORDER BY seq DESC`, []any{id}
+	if !strings.ContainsFunc(query, func(r rune) bool {
+		return r > unicode.MaxASCII && (unicode.IsLower(r) || unicode.IsUpper(r) || unicode.IsTitle(r))
+	}) {
+		sqlText, args = `SELECT search_text FROM session_entries WHERE session_id = ? AND is_visible = 1 AND search_text != '' AND instr(lower(search_text), ?) > 0 ORDER BY seq DESC LIMIT 1`, []any{id, query}
 	}
 	var found string
-	err = eachRow(ctx, db.reader, `
-		SELECT search_text FROM session_entries WHERE session_id = ? AND is_visible = 1 AND search_text != '' ORDER BY seq DESC
-	`, []any{id}, func(rows *sql.Rows) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
+	return found, eachRow(ctx, db.reader, sqlText, args, func(rows *sql.Rows) error {
 		var text string
-		if err := rows.Scan(&text); err != nil {
+		if err := cmp.Or(ctx.Err(), rows.Scan(&text)); err != nil {
 			return err
 		}
 		if found = transcriptExcerpt(text, query); found != "" {
@@ -393,16 +323,6 @@ func (s *Store) SearchHistoryContent(ctx context.Context, id, query string) (str
 		}
 		return nil
 	})
-	return found, err
-}
-
-func hasNonASCIICasedRune(s string) bool {
-	for _, r := range s {
-		if r > unicode.MaxASCII && (unicode.IsLower(r) || unicode.IsUpper(r) || unicode.IsTitle(r)) {
-			return true
-		}
-	}
-	return false
 }
 
 func transcriptExcerpt(text, query string) string {
@@ -411,8 +331,7 @@ func transcriptExcerpt(text, query string) string {
 	if match < 0 {
 		return ""
 	}
-	runes := []rune(text)
-	pos := utf8.RuneCountInString(lower[:match])
+	runes, pos := []rune(text), utf8.RuneCountInString(lower[:match])
 	start, end := max(0, pos-8), min(len(runes), pos+utf8.RuneCountInString(query)+80)
 	excerpt := string(runes[start:end])
 	if start > 0 {
@@ -424,17 +343,16 @@ func transcriptExcerpt(text, query string) string {
 	return excerpt
 }
 
-// ExportHistoryJSONL streams every durable session entry in chronological order as NDJSON.
 func (s *Session) ExportHistoryJSONL(ctx context.Context, destination io.Writer) error {
 	if destination == nil {
 		return fmt.Errorf("session export destination is nil")
 	}
-	ctx = defaultContext(ctx)
-	db, header, err := s.withReadHeader(ctx)
+	ctx = cmp.Or(ctx, context.Background())
+	db, h, err := s.withReadHeader(ctx)
 	if err != nil {
 		return err
 	}
-	headerLine, err := json.Marshal(struct {
+	headerLine, err := encodeJSONString(struct {
 		Type                  string `json:"type"`
 		Version               int    `json:"version"`
 		ID                    string `json:"id"`
@@ -445,46 +363,21 @@ func (s *Session) ExportHistoryJSONL(ctx context.Context, destination io.Writer)
 		UpdatedAt             string `json:"updated_at"`
 		RuntimeConfigRevision uint64 `json:"runtime_config_revision,omitempty"`
 	}{
-		Type: "session", Version: 4, ID: header.ID, Title: header.Title,
-		ParentSessionID: header.ParentSessionID, BranchEntryID: header.BranchEntryID,
-		CreatedAt: header.CreatedAt.Format(time.RFC3339Nano), UpdatedAt: header.UpdatedAt.Format(time.RFC3339Nano),
-		RuntimeConfigRevision: header.RuntimeConfigRevision,
+		"session", 4, h.ID, h.Title, h.ParentSessionID, h.BranchEntryID,
+		h.CreatedAt.Format(time.RFC3339Nano), h.UpdatedAt.Format(time.RFC3339Nano), h.RuntimeConfigRevision,
 	})
 	if err != nil {
 		return err
 	}
-	if err := writeExportLine(destination, headerLine); err != nil {
+	if _, err := fmt.Fprintln(destination, headerLine); err != nil {
 		return err
 	}
-	for afterSeq := int64(0); ; {
-		if err := ctx.Err(); err != nil {
+	return eachRow(ctx, db.reader, `SELECT payload_json FROM session_entries WHERE session_id = ? ORDER BY seq ASC`, []any{s.ID}, func(rows *sql.Rows) error {
+		var payload string
+		if err := cmp.Or(ctx.Err(), rows.Scan(&payload)); err != nil {
 			return err
 		}
-		count := 0
-		err := eachRow(ctx, db.reader, `
-			SELECT seq, payload_json FROM session_entries WHERE session_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?
-		`, []any{s.ID, afterSeq, sessionExportBatchSize}, func(rows *sql.Rows) error {
-			var seq int64
-			var payload string
-			if err := rows.Scan(&seq, &payload); err != nil {
-				return err
-			}
-			if err := writeExportLine(destination, []byte(payload)); err != nil {
-				return err
-			}
-			afterSeq, count = seq, count+1
-			return nil
-		})
-		if err != nil {
-			return err
-		}
-		if count < sessionExportBatchSize {
-			return nil
-		}
-	}
-}
-
-func writeExportLine(dst io.Writer, data []byte) error {
-	_, err := dst.Write(append(append([]byte(nil), data...), '\n'))
-	return err
+		_, err := fmt.Fprintln(destination, payload)
+		return err
+	})
 }

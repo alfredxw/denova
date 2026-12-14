@@ -39,9 +39,7 @@ type Models struct {
 	DefaultID string  `json:"default_id,omitempty"`
 }
 
-type ConnectionState struct {
-	Status, ReasonKey string
-}
+type ConnectionState struct{ Status, ReasonKey string }
 
 type Connection interface {
 	Adapter
@@ -55,46 +53,6 @@ type CatalogProbe interface {
 	Probe(context.Context) (ConnectionState, Models, error)
 }
 
-type Input struct {
-	Selection       config.RuntimeSelection
-	Instructions    string
-	History         []Message
-	HistoryBoundary string
-	Text            string
-	Attachments     []agentschema.Attachment
-	Tools           []Tool
-	Workspace       string
-	StoreRoot       string
-	DataRoot        string
-	AgentKind       string
-	Locale          string
-	Plan            []agentevent.TodoItem
-	SessionID       string
-	Directory       string
-	Mode            OperationMode
-	CumulativeUsage *agentschema.TokenUsage
-}
-
-func StandingInstructionsSupported(kind config.RuntimeID) bool {
-	return kind == config.RuntimeCodex || kind == config.RuntimeClaude || kind == config.RuntimeAntigravity
-}
-
-// NormalizeTurnOrSummarize validates turn/summarize modes for adapters without
-// manual compaction or isolated evaluation forks, stripping tools & session on summarize.
-func NormalizeTurnOrSummarize(input *Input, label string) error {
-	switch input.Mode {
-	case OperationTurn:
-		return nil
-	case OperationSummarize:
-		input.SessionID, input.CumulativeUsage, input.Tools = "", nil, nil
-		return nil
-	case OperationCompact, OperationEvaluate:
-		return errors.New(label + " does not support isolated evaluation or manual compaction")
-	default:
-		return fmt.Errorf("unknown %s operation %q", label, input.Mode)
-	}
-}
-
 type OperationMode string
 
 const (
@@ -104,12 +62,36 @@ const (
 	OperationEvaluate  OperationMode = "evaluate"
 )
 
+type Input struct {
+	Selection                      config.RuntimeSelection
+	Instructions, HistoryBoundary  string
+	History                        []Message
+	Text                           string
+	Attachments                    []agentschema.Attachment
+	Tools                          []Tool
+	Workspace, StoreRoot, DataRoot string
+	AgentKind, Locale              string
+	Plan                           []agentevent.TodoItem
+	SessionID, Directory           string
+	Mode                           OperationMode
+	CumulativeUsage                *agentschema.TokenUsage
+}
+
 type Message struct {
-	Role        string
-	Text        string
-	Attachments []agentschema.Attachment
-	ToolImages  []agentschema.Attachment
-	Cursor      uint64
+	Role                    string
+	Text                    string
+	Attachments, ToolImages []agentschema.Attachment
+	Cursor                  uint64
+}
+
+func (m Message) AllAttachments() []agentschema.Attachment {
+	if len(m.ToolImages) == 0 {
+		return m.Attachments
+	}
+	if len(m.Attachments) == 0 {
+		return m.ToolImages
+	}
+	return append(append([]agentschema.Attachment(nil), m.Attachments...), m.ToolImages...)
 }
 
 type Tool struct {
@@ -138,6 +120,14 @@ type Result struct {
 type Host interface {
 	Emit(agentrun.Event) error
 	CallTool(context.Context, ToolCall) (ToolResult, error)
+}
+
+// MaintenanceHost is a read-only Host that discards events and refuses tools during maintenance.
+type MaintenanceHost struct{}
+
+func (MaintenanceHost) Emit(agentrun.Event) error { return nil }
+func (MaintenanceHost) CallTool(context.Context, ToolCall) (ToolResult, error) {
+	return ToolResult{Text: "Context maintenance only: summarize the provided source without tools or questions."}, nil
 }
 
 // Steering connects one live provider attempt to the application's durable queue.
@@ -198,6 +188,26 @@ func (controls *Steering) Deliver(ctx context.Context, host Host, send func(cont
 			return err
 		}
 		controls.Delivered(guidance)
+	}
+}
+
+func StandingInstructionsSupported(kind config.RuntimeID) bool {
+	return kind == config.RuntimeCodex || kind == config.RuntimeClaude || kind == config.RuntimeAntigravity
+}
+
+// NormalizeTurnOrSummarize validates turn/summarize modes for adapters without
+// manual compaction or isolated evaluation forks, stripping tools & session on summarize.
+func NormalizeTurnOrSummarize(input *Input, label string) error {
+	switch input.Mode {
+	case OperationTurn:
+		return nil
+	case OperationSummarize:
+		input.SessionID, input.CumulativeUsage, input.Tools = "", nil, nil
+		return nil
+	case OperationCompact, OperationEvaluate:
+		return errors.New(label + " does not support isolated evaluation or manual compaction")
+	default:
+		return fmt.Errorf("unknown %s operation %q", label, input.Mode)
 	}
 }
 

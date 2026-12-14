@@ -1,84 +1,78 @@
 package chat
 
 import (
-	"encoding/json"
+	"cmp"
 	"fmt"
+	"slices"
 	"strings"
 
 	"denova/config"
 	agentcontext "denova/internal/agents/context"
 	agentcompaction "denova/internal/agents/context/compaction"
 	"denova/internal/agents/prompts"
+	agentrun "denova/internal/agents/run"
 
 	"github.com/alfredxw/denova/agent"
-	sdkcompaction "github.com/alfredxw/denova/agent/context/compaction"
 	agentmodel "github.com/alfredxw/denova/agent/model"
 	"github.com/alfredxw/denova/agent/model/providers"
 	agentschema "github.com/alfredxw/denova/agent/schema"
 )
 
-type ContextAnalysis struct {
-	AgentKind                string                     `json:"agent_kind"`
-	Mode                     string                     `json:"mode"`
-	SystemPrompt             string                     `json:"system_prompt"`
-	SystemPromptParts        []ContextAnalysisPart      `json:"system_prompt_parts"`
-	ContextParts             []ContextAnalysisPart      `json:"context_parts"`
-	ContextMessages          []ContextAnalysisPart      `json:"context_messages"`
-	MessageCount             int                        `json:"message_count"`
-	TokenEstimate            int                        `json:"token_estimate"`
-	ProjectedTokenEstimate   int                        `json:"projected_token_estimate"`
-	ReservedCompletionTokens int                        `json:"reserved_completion_tokens"`
-	ReservedToolResultTokens int                        `json:"reserved_tool_result_tokens"`
-	ContextWindowTokens      int                        `json:"context_window_tokens"`
-	ContextUsageRatio        float64                    `json:"context_usage_ratio"`
-	CompactionRevision       uint64                     `json:"compaction_revision,omitempty"`
-	CompactionActive         bool                       `json:"compaction_active,omitempty"`
-	WouldCompact             bool                       `json:"would_compact,omitempty"`
-	Compaction               *ContextAnalysisCompaction `json:"compaction,omitempty"`
-}
+type (
+	ContextAnalysis struct {
+		AgentKind                string                     `json:"agent_kind"`
+		Mode                     string                     `json:"mode"`
+		SystemPrompt             string                     `json:"system_prompt"`
+		SystemPromptParts        []ContextAnalysisPart      `json:"system_prompt_parts"`
+		ContextParts             []ContextAnalysisPart      `json:"context_parts"`
+		ContextMessages          []ContextAnalysisPart      `json:"context_messages"`
+		MessageCount             int                        `json:"message_count"`
+		TokenEstimate            int                        `json:"token_estimate"`
+		ProjectedTokenEstimate   int                        `json:"projected_token_estimate"`
+		ReservedCompletionTokens int                        `json:"reserved_completion_tokens"`
+		ReservedToolResultTokens int                        `json:"reserved_tool_result_tokens"`
+		ContextWindowTokens      int                        `json:"context_window_tokens"`
+		ContextUsageRatio        float64                    `json:"context_usage_ratio"`
+		CompactionRevision       uint64                     `json:"compaction_revision,omitempty"`
+		CompactionActive         bool                       `json:"compaction_active,omitempty"`
+		WouldCompact             bool                       `json:"would_compact,omitempty"`
+		Compaction               *ContextAnalysisCompaction `json:"compaction,omitempty"`
+	}
+	ContextAnalysisCompaction struct {
+		ID                 string `json:"id,omitempty"`
+		Revision           uint64 `json:"revision"`
+		Summary            string `json:"summary"`
+		TokensBefore       int    `json:"tokens_before"`
+		TokensAfter        int    `json:"tokens_after"`
+		SourceMessageCount int    `json:"source_message_count,omitempty"`
+		Removable          bool   `json:"removable"`
+	}
+	ContextAnalysisPart struct {
+		ID            string                `json:"id,omitempty"`
+		Source        string                `json:"source"`
+		Title         string                `json:"title"`
+		Role          string                `json:"role,omitempty"`
+		Kind          string                `json:"kind,omitempty"`
+		ToolName      string                `json:"tool_name,omitempty"`
+		ToolCallID    string                `json:"tool_call_id,omitempty"`
+		Content       string                `json:"content"`
+		Note          string                `json:"note,omitempty"`
+		Bytes         int                   `json:"bytes"`
+		TokenEstimate int                   `json:"token_estimate"`
+		Parts         []ContextAnalysisPart `json:"parts,omitempty"`
+	}
+)
 
-type ContextAnalysisCompaction struct {
-	ID                 string `json:"id,omitempty"`
-	Revision           uint64 `json:"revision"`
-	Summary            string `json:"summary"`
-	TokensBefore       int    `json:"tokens_before"`
-	TokensAfter        int    `json:"tokens_after"`
-	SourceMessageCount int    `json:"source_message_count,omitempty"`
-	Removable          bool   `json:"removable"`
-}
-
-type ContextAnalysisPart struct {
-	ID            string                `json:"id,omitempty"`
-	Source        string                `json:"source"`
-	Title         string                `json:"title"`
-	Role          string                `json:"role,omitempty"`
-	Kind          string                `json:"kind,omitempty"`
-	ToolName      string                `json:"tool_name,omitempty"`
-	ToolCallID    string                `json:"tool_call_id,omitempty"`
-	Content       string                `json:"content"`
-	Note          string                `json:"note,omitempty"`
-	Bytes         int                   `json:"bytes"`
-	TokenEstimate int                   `json:"token_estimate"`
-	Parts         []ContextAnalysisPart `json:"parts,omitempty"`
-}
-
-type ContextAnalysisPartInput struct {
-	ID, Source, Title, Role, Kind, ToolName, ToolCallID, Content, Note string
-}
-
-func NewContextAnalysisPart(in ContextAnalysisPartInput) ContextAnalysisPart {
+func makeAnalysisPart(id, source, title, role, kind, content, note string) ContextAnalysisPart {
 	return ContextAnalysisPart{
-		ID: strings.TrimSpace(in.ID), Source: strings.TrimSpace(in.Source), Title: strings.TrimSpace(in.Title),
-		Role: strings.TrimSpace(in.Role), Kind: strings.TrimSpace(in.Kind), ToolName: strings.TrimSpace(in.ToolName),
-		ToolCallID: strings.TrimSpace(in.ToolCallID), Content: in.Content, Note: strings.TrimSpace(in.Note),
-		Bytes: len(in.Content), TokenEstimate: agentmodel.EstimateTextTokens(in.Content),
+		ID: strings.TrimSpace(id), Source: strings.TrimSpace(source), Title: strings.TrimSpace(title),
+		Role: strings.TrimSpace(role), Kind: strings.TrimSpace(kind), Content: content, Note: strings.TrimSpace(note),
+		Bytes: len(content), TokenEstimate: agentmodel.EstimateTextTokens(content),
 	}
 }
 
 // BuildInspectedContextAnalysis projects an inspected provider request into Denova's diagnostics DTO.
-func BuildInspectedContextAnalysis(
-	cfg *config.Config, agentKind, mode string, composition prompts.SystemPromptComposition, inspection agent.Inspection,
-) (ContextAnalysis, error) {
+func BuildInspectedContextAnalysis(cfg *config.Config, agentKind, mode string, composition prompts.SystemPromptComposition, inspection agent.Inspection) (ContextAnalysis, error) {
 	messages := inspection.ModelRequest.Messages
 	stablePrefix := min(max(0, inspection.ModelRequest.StablePrefixMessages), len(messages))
 	var systemMessages []*agentschema.Message
@@ -102,41 +96,35 @@ func BuildInspectedContextAnalysis(
 		}
 		contextMessages = append(contextMessages, contextAnalysisPartFromMessage(fmt.Sprintf("model_message_%d", i+1), source, title, msg))
 	}
-
-	systemPrompt, systemParts := inspectedSystemPrompt(composition, systemMessages)
 	size, err := inspection.ModelRequest.EstimateInput()
 	if err != nil {
 		return ContextAnalysis{}, err
 	}
+	systemPrompt, systemParts := inspectedSystemPrompt(composition, systemMessages)
 	completionReserve, toolResultReserve := agentcompaction.EstimateProjectionReserves(cfg, agentKind, 0)
-	window := config.ResolveAgentModel(cfg, agentKind).ContextWindowTokens
-	threshold := config.ResolveAgentContext(cfg, agentKind).CompactionThreshold
-	if inspection.Compaction != nil {
-		if inspection.CompactionMetrics.ContextWindowTokens > 0 {
-			window = inspection.CompactionMetrics.ContextWindowTokens
-		}
-		if inspection.CompactionMetrics.Threshold > 0 {
-			threshold = inspection.CompactionMetrics.Threshold
-		}
-	}
-	if maxTokens := inspection.ModelRequest.Options.MaxTokens; maxTokens != nil {
-		totalReserve := agentmodel.CapacityAwareTokenReserve(completionReserve+toolResultReserve, *maxTokens, window, threshold)
-		completionReserve = max(0, totalReserve-toolResultReserve)
-	}
-	projected := size.Tokens + completionReserve + toolResultReserve
-	ratio := 0.0
-	if window > 0 {
-		ratio = float64(projected) / float64(window)
-	}
-	parts := inspectedContextProvenanceParts(inspection)
-	if len(parts) == 0 {
-		parts = append([]ContextAnalysisPart(nil), contextMessages...)
-	}
+	window, threshold := config.ResolveAgentModel(cfg, agentKind).ContextWindowTokens, config.ResolveAgentContext(cfg, agentKind).CompactionThreshold
 	var compaction *ContextAnalysisCompaction
 	var compactionRevision uint64
 	if c := inspection.Compaction; c != nil {
-		compactionRevision = c.Revision
-		compaction = &ContextAnalysisCompaction{ID: c.ID, Revision: c.Revision, Summary: c.Summary, TokensBefore: c.TokensBefore, TokensAfter: c.TokensAfter, SourceMessageCount: c.SourceMessageCount, Removable: true}
+		window, threshold, compactionRevision = cmp.Or(inspection.CompactionMetrics.ContextWindowTokens, window), cmp.Or(inspection.CompactionMetrics.Threshold, threshold), c.Revision
+		compaction = &ContextAnalysisCompaction{c.ID, c.Revision, c.Summary, c.TokensBefore, c.TokensAfter, c.SourceMessageCount, true}
+	}
+	if maxTokens := inspection.ModelRequest.Options.MaxTokens; maxTokens != nil {
+		completionReserve = max(0, agentmodel.CapacityAwareTokenReserve(completionReserve+toolResultReserve, *maxTokens, window, threshold)-toolResultReserve)
+	}
+	projected, ratio := size.Tokens+completionReserve+toolResultReserve, 0.0
+	if window > 0 {
+		ratio = float64(projected) / float64(window)
+	}
+	parts := make([]ContextAnalysisPart, 0, len(inspection.ContextFragments))
+	for _, f := range inspection.ContextFragments {
+		if content := strings.TrimSpace(f.Content); content != "" && slices.ContainsFunc(messages, func(m *agentschema.Message) bool { return m != nil && strings.Contains(m.Content, content) }) {
+			parts = append(parts, makeAnalysisPart(f.Resource, f.Source, f.Resource, "", "", f.Content,
+				fmt.Sprintf("purpose=%s; revision=%s; placement=%s; hard_limit_bytes=%d", strings.TrimSpace(f.Purpose), strings.TrimSpace(f.Revision), f.Placement, f.HardLimit)))
+		}
+	}
+	if len(parts) == 0 {
+		parts = slices.Clone(contextMessages)
 	}
 	return ContextAnalysis{
 		AgentKind: agentKind, Mode: mode, SystemPrompt: systemPrompt, SystemPromptParts: systemParts,
@@ -154,39 +142,15 @@ func BuildInteractiveInspectedContextAnalysis(cfg *config.Config, composition pr
 	if err != nil || len(analysis.ContextMessages) == 0 {
 		return analysis, err
 	}
-	last := len(analysis.ContextMessages) - 1
-	analysis.ContextMessages[last].Source = "Current interactive turn / 本轮互动"
-	analysis.ContextMessages[last].Title = "Interactive instruction and dynamic context / 互动指令与动态上下文"
-	analysis.ContextMessages[last].Parts = buildInteractiveStoryInstructionContextParts(analysis.ContextMessages[last].Content)
-	analysis.ContextParts = append([]ContextAnalysisPart(nil), analysis.ContextMessages...)
+	last := &analysis.ContextMessages[len(analysis.ContextMessages)-1]
+	last.Source, last.Title = "Current interactive turn / 本轮互动", "Interactive instruction and dynamic context / 互动指令与动态上下文"
+	if trimmed := strings.TrimSpace(last.Content); trimmed != "" {
+		instruction, dynamic, _ := strings.Cut(trimmed, "[Current Turn Runtime Context]")
+		last.Parts = append(buildInteractiveTurnInstructionParts(strings.TrimSpace(instruction)), buildInteractiveDynamicContextParts(strings.TrimSpace(dynamic))...)
+	}
+	analysis.ContextParts = slices.Clone(analysis.ContextMessages)
 	return analysis, nil
 }
-
-func inspectedContextProvenanceParts(inspection agent.Inspection) []ContextAnalysisPart {
-	parts := make([]ContextAnalysisPart, 0, len(inspection.ContextFragments))
-	for _, f := range inspection.ContextFragments {
-		content := strings.TrimSpace(f.Content)
-		if content == "" {
-			continue
-		}
-		found := false
-		for _, m := range inspection.ModelRequest.Messages {
-			if m != nil && strings.Contains(m.Content, content) {
-				found = true
-				break
-			}
-		}
-		if !found {
-			continue
-		}
-		parts = append(parts, NewContextAnalysisPart(ContextAnalysisPartInput{
-			ID: f.Resource, Source: f.Source, Title: f.Resource, Content: f.Content,
-			Note: fmt.Sprintf("purpose=%s; revision=%s; placement=%s; hard_limit_bytes=%d", strings.TrimSpace(f.Purpose), strings.TrimSpace(f.Revision), f.Placement, f.HardLimit),
-		}))
-	}
-	return parts
-}
-
 func inspectedSystemPrompt(composition prompts.SystemPromptComposition, messages []*agentschema.Message) (string, []ContextAnalysisPart) {
 	contents := make([]string, 0, len(messages))
 	for _, m := range messages {
@@ -196,292 +160,179 @@ func inspectedSystemPrompt(composition prompts.SystemPromptComposition, messages
 	}
 	prompt := strings.Join(contents, "\n\n")
 	if len(messages) == 1 && composition.Instruction() == messages[0].Content {
-		return prompt, systemPromptAnalysisParts(composition)
+		frags, manifest := composition.Fragments(), composition.Manifest()
+		parts := make([]ContextAnalysisPart, len(manifest))
+		for i, e := range manifest {
+			var f prompts.SystemPromptFragment
+			if fi := slices.IndexFunc(frags, func(it prompts.SystemPromptFragment) bool { return it.ID == e.ID }); fi >= 0 {
+				f = frags[fi]
+			}
+			note := fmt.Sprintf("included=%t; original_bytes=%d; included_bytes=%d; original_sha=%s; included_sha=%s", e.Included, e.OriginalBytes, e.IncludedBytes, e.OriginalSHA, e.IncludedSHA)
+			if e.Truncated {
+				note += "; truncated=true"
+			}
+			if e.Rejected {
+				note += "; rejected=true"
+			}
+			if e.Reason != "" {
+				note += "; reason=" + e.Reason
+			}
+			parts[i] = makeAnalysisPart(e.ID, e.Source, e.Title, "system", "system_fragment", f.Prefix+f.Content+f.Suffix, note)
+		}
+		return prompt, parts
 	}
-	parts := make([]ContextAnalysisPart, 0, len(messages))
+	parts := make([]ContextAnalysisPart, len(messages))
 	for i, m := range messages {
-		parts = append(parts, contextAnalysisPartFromMessage(fmt.Sprintf("system_message_%d", i+1), "Exact model request / 精确模型请求", fmt.Sprintf("System message %d / 系统消息 %d", i+1, i+1), m))
+		parts[i] = contextAnalysisPartFromMessage(fmt.Sprintf("system_message_%d", i+1), "Exact model request / 精确模型请求", fmt.Sprintf("System message %d / 系统消息 %d", i+1, i+1), m)
 	}
 	return prompt, parts
 }
-
-func systemPromptAnalysisParts(composition prompts.SystemPromptComposition) []ContextAnalysisPart {
-	byID := make(map[string]prompts.SystemPromptFragment)
-	for _, f := range composition.Fragments() {
-		byID[f.ID] = f
-	}
-	manifest := composition.Manifest()
-	parts := make([]ContextAnalysisPart, 0, len(manifest))
-	for _, e := range manifest {
-		content := ""
-		if f, ok := byID[e.ID]; ok {
-			content = f.Prefix + f.Content + f.Suffix
-		}
-		note := fmt.Sprintf("included=%t; original_bytes=%d; included_bytes=%d; original_sha=%s; included_sha=%s", e.Included, e.OriginalBytes, e.IncludedBytes, e.OriginalSHA, e.IncludedSHA)
-		if e.Truncated {
-			note += "; truncated=true"
-		}
-		if e.Rejected {
-			note += "; rejected=true"
-		}
-		if e.Reason != "" {
-			note += "; reason=" + e.Reason
-		}
-		parts = append(parts, NewContextAnalysisPart(ContextAnalysisPartInput{ID: e.ID, Source: e.Source, Title: e.Title, Role: "system", Kind: "system_fragment", Content: content, Note: note}))
-	}
-	return parts
-}
-
 func contextAnalysisPartFromMessage(id, source, title string, msg *agentschema.Message) ContextAnalysisPart {
 	if msg == nil {
-		return NewContextAnalysisPart(ContextAnalysisPartInput{ID: id, Source: source, Title: title})
+		return makeAnalysisPart(id, source, title, "", "", "", "")
 	}
-	in := ContextAnalysisPartInput{ID: id, Source: source, Title: title, Role: string(msg.Role), Kind: string(msg.Role), Content: msg.Content}
+	role, kind, content, toolName, toolCallID, note, callsText := string(msg.Role), string(msg.Role), msg.Content, "", "", "", ""
 	switch msg.Role {
 	case agentschema.User:
-		in.Kind = "body"
+		kind = "body"
 	case agentschema.Assistant:
-		in.Kind = "body"
+		kind = "body"
 		if len(msg.ToolCalls) > 0 {
-			in.Kind = "tool_call"
-			in.ToolName = strings.Join(toolNamesFromCalls(msg.ToolCalls), ", ")
-			in.ToolCallID = contextAnalysisToolCallIDs(msg.ToolCalls)
+			var idList []string
+			var sb strings.Builder
+			sb.WriteString("[工具调用]\n")
+			for i, c := range msg.ToolCalls {
+				if i > 0 {
+					sb.WriteByte('\n')
+				}
+				fmt.Fprintf(&sb, "%d. %s", i+1, firstNonEmpty(c.Function.Name, "unknown_tool"))
+				if cid := strings.TrimSpace(c.ID); cid != "" {
+					idList = append(idList, cid)
+					sb.WriteString(" (id: " + cid + ")")
+				}
+				sb.WriteString("\narguments:\n" + strings.TrimSpace(c.Function.Arguments) + "\n")
+			}
+			kind, toolName, toolCallID, callsText = "tool_call", strings.Join(agentrun.ToolNamesFromCalls(msg.ToolCalls), ", "), strings.Join(idList, ", "), strings.TrimRight(sb.String(), "\n")
 			if strings.TrimSpace(msg.Content) == "" {
-				in.Title = "工具调用：" + firstNonEmpty(in.ToolName, "unknown_tool")
-				in.Content = contextAnalysisToolCallsContent(msg.ToolCalls)
+				title, content = "工具调用："+firstNonEmpty(toolName, "unknown_tool"), callsText
 			} else {
-				in.Title = "助手正文与工具调用：" + firstNonEmpty(in.ToolName, "unknown_tool")
-				in.Content = strings.TrimRight(msg.Content, "\n") + "\n\n" + contextAnalysisToolCallsContent(msg.ToolCalls)
+				title, content = "助手正文与工具调用："+firstNonEmpty(toolName, "unknown_tool"), strings.TrimRight(msg.Content, "\n")+"\n\n"+callsText
 			}
 		}
 	case agentschema.ToolRole:
-		in.Kind, in.ToolName, in.ToolCallID = "tool_result", msg.ToolName, msg.ToolCallID
-		in.Title = "工具结果：" + firstNonEmpty(msg.ToolName, "unknown_tool")
-		if idStr := strings.TrimSpace(in.ToolCallID); idStr != "" {
-			in.Note = "tool_call_id=" + idStr
+		kind, toolName, toolCallID, title = "tool_result", msg.ToolName, msg.ToolCallID, "工具结果："+firstNonEmpty(msg.ToolName, "unknown_tool")
+		if idStr := strings.TrimSpace(toolCallID); idStr != "" {
+			note = "tool_call_id=" + idStr
 		}
 	}
-	part := NewContextAnalysisPart(in)
-	if subParts := contextAnalysisAssistantParts(id, source, msg); len(subParts) > 0 {
-		part.Parts = subParts
+	part := makeAnalysisPart(id, source, title, role, kind, content, note)
+	part.ToolName, part.ToolCallID = strings.TrimSpace(toolName), strings.TrimSpace(toolCallID)
+	if contExtra, hasReasoning := providers.ContinuationExtra(msg.Extra), strings.TrimSpace(msg.ReasoningContent) != ""; msg.Role == agentschema.Assistant && (hasReasoning || len(contExtra) > 0) {
+		addSub := func(suffix, subTitle, subKind, text, subNote string) *ContextAnalysisPart {
+			part.Parts = append(part.Parts, makeAnalysisPart(id+suffix, source, subTitle, role, subKind, text, subNote))
+			return &part.Parts[len(part.Parts)-1]
+		}
+		if hasReasoning {
+			addSub("_reasoning", "推理摘要 / Reasoning summary", "reasoning", msg.ReasoningContent, "")
+		}
+		if strings.TrimSpace(msg.Content) != "" {
+			addSub("_body", "助手正文 / Assistant body", "body", msg.Content, "")
+		}
+		if len(msg.ToolCalls) > 0 {
+			p := addSub("_tool_calls", "工具调用 / Tool calls", "tool_call", callsText, "")
+			p.ToolName, p.ToolCallID = part.ToolName, part.ToolCallID
+		}
+		if stored, ok := contExtra[providers.ExtraKeyContinuation]; ok {
+			cNote := "metadata unavailable / 元数据不可用"
+			if cont, ok := decodeEventJSON[providers.Continuation](stored); ok {
+				cNote = fmt.Sprintf("provider=%s · protocol=%s · model=%s · payload_bytes=%d", cont.Provider, cont.Protocol, strings.TrimSpace(cont.Model), len(cont.Payload))
+			}
+			addSub("_provider_continuation", "不透明模型延续状态 / Opaque model continuation", "provider_continuation", "Opaque provider payload retained; raw content hidden.\n已保留不透明模型载荷；原始内容已隐藏。", cNote)
+		}
 	}
 	return part
 }
-
-func contextAnalysisToolCallIDs(calls []agentschema.ToolCall) string {
-	ids := make([]string, 0, len(calls))
-	for _, c := range calls {
-		if id := strings.TrimSpace(c.ID); id != "" {
-			ids = append(ids, id)
-		}
-	}
-	return strings.Join(ids, ", ")
-}
-
-func contextAnalysisToolCallsContent(calls []agentschema.ToolCall) string {
-	if len(calls) == 0 {
-		return ""
-	}
-	var sb strings.Builder
-	sb.WriteString("[工具调用]\n")
-	for i, c := range calls {
-		if i > 0 {
-			sb.WriteString("\n")
-		}
-		sb.WriteString(fmt.Sprintf("%d. %s", i+1, firstNonEmpty(c.Function.Name, "unknown_tool")))
-		if id := strings.TrimSpace(c.ID); id != "" {
-			sb.WriteString(" (id: " + id + ")")
-		}
-		sb.WriteString("\narguments:\n" + strings.TrimSpace(c.Function.Arguments) + "\n")
-	}
-	return strings.TrimRight(sb.String(), "\n")
-}
-
-func contextAnalysisAssistantParts(id, source string, msg *agentschema.Message) []ContextAnalysisPart {
-	if msg == nil || msg.Role != agentschema.Assistant || (strings.TrimSpace(msg.ReasoningContent) == "" && len(providers.ContinuationExtra(msg.Extra)) == 0) {
-		return nil
-	}
-	var parts []ContextAnalysisPart
-	if strings.TrimSpace(msg.ReasoningContent) != "" {
-		parts = append(parts, NewContextAnalysisPart(ContextAnalysisPartInput{ID: id + "_reasoning", Source: source, Title: "推理摘要 / Reasoning summary", Role: string(agentschema.Assistant), Kind: "reasoning", Content: msg.ReasoningContent}))
-	}
-	if strings.TrimSpace(msg.Content) != "" {
-		parts = append(parts, NewContextAnalysisPart(ContextAnalysisPartInput{ID: id + "_body", Source: source, Title: "助手正文 / Assistant body", Role: string(agentschema.Assistant), Kind: "body", Content: msg.Content}))
-	}
-	if len(msg.ToolCalls) > 0 {
-		parts = append(parts, NewContextAnalysisPart(ContextAnalysisPartInput{
-			ID: id + "_tool_calls", Source: source, Title: "工具调用 / Tool calls", Role: string(agentschema.Assistant), Kind: "tool_call",
-			ToolName: strings.Join(toolNamesFromCalls(msg.ToolCalls), ", "), ToolCallID: contextAnalysisToolCallIDs(msg.ToolCalls), Content: contextAnalysisToolCallsContent(msg.ToolCalls),
-		}))
-	}
-	if stored, ok := providers.ContinuationExtra(msg.Extra)[providers.ExtraKeyContinuation]; ok {
-		in := ContextAnalysisPartInput{
-			ID: id + "_provider_continuation", Source: source, Title: "不透明模型延续状态 / Opaque model continuation",
-			Role: string(agentschema.Assistant), Kind: "provider_continuation",
-			Content: "Opaque provider payload retained; raw content hidden.\n已保留不透明模型载荷；原始内容已隐藏。",
-		}
-		var cont providers.Continuation
-		if raw, err := json.Marshal(stored); err == nil && json.Unmarshal(raw, &cont) == nil {
-			in.Note = fmt.Sprintf("provider=%s · protocol=%s · model=%s · payload_bytes=%d", cont.Provider, cont.Protocol, strings.TrimSpace(cont.Model), len(cont.Payload))
-		} else {
-			in.Note = "metadata unavailable / 元数据不可用"
-		}
-		parts = append(parts, NewContextAnalysisPart(in))
-	}
-	return parts
-}
-
-func buildInteractiveStoryInstructionContextParts(content string) []ContextAnalysisPart {
-	content = strings.TrimSpace(content)
-	if content == "" {
-		return nil
-	}
-	instruction, dynamic, _ := strings.Cut(content, "[Current Turn Runtime Context]")
-	parts := buildInteractiveTurnInstructionParts(strings.TrimSpace(instruction))
-	return append(parts, buildInteractiveDynamicContextParts(strings.TrimSpace(dynamic))...)
-}
-
 func buildInteractiveTurnInstructionParts(content string) []ContextAnalysisPart {
-	const (
-		actionPrefix        = "User action:\n"
-		directorRulesPrefix = "\n\nStoryteller context rule for this turn:\n"
-		directorRulesEnd    = "\n\nThe rule above must materially affect"
-		builtInPrefix       = "\n\nContinue the interactive story"
-	)
-	if !strings.HasPrefix(content, "# Current turn") {
+	const directorPrefix, directorEnd, builtInPrefix = "\n\nStoryteller context rule for this turn:\n", "\n\nThe rule above must materially affect", "\n\nContinue the interactive story"
+	_, tail, ok := strings.Cut(content, "User action:\n")
+	if !strings.HasPrefix(content, "# Current turn") || !ok {
 		return nil
 	}
-	_, actionTail, ok := strings.Cut(content, actionPrefix)
-	if !ok {
-		return nil
+	dirOff, builtOff, end := strings.Index(tail, directorPrefix), strings.Index(tail, builtInPrefix), len(tail)
+	if dirOff >= 0 {
+		end = dirOff
+	} else if builtOff >= 0 {
+		end = builtOff
 	}
-	actionEnd := len(actionTail)
-	directorOffset := strings.Index(actionTail, directorRulesPrefix)
-	builtInOffset := strings.Index(actionTail, builtInPrefix)
-	if directorOffset >= 0 {
-		actionEnd = directorOffset
-	} else if builtInOffset >= 0 {
-		actionEnd = builtInOffset
-	}
-	parts := []ContextAnalysisPart{NewContextAnalysisPart(ContextAnalysisPartInput{
-		ID: "interactive_instruction_action", Source: "Current turn action", Title: "Current user action", Role: "user", Kind: "body",
-		Content: strings.TrimSpace(actionTail[:actionEnd]), Note: "final_user_message",
-	})}
-	builtIn := ""
-	if directorOffset >= 0 {
-		if rules, rest, hasEnd := strings.Cut(actionTail[directorOffset+len(directorRulesPrefix):], directorRulesEnd); hasEnd {
-			parts = append(parts, NewContextAnalysisPart(ContextAnalysisPartInput{
-				ID: "interactive_instruction_director_rules", Source: "StoryTeller.turn_context", Title: "Storyteller context rule for this turn", Kind: "body",
-				Content: strings.TrimSpace(rules), Note: "final_user_message",
-			}))
-			builtIn = strings.TrimSpace(directorRulesEnd + rest)
+	parts, builtIn := []ContextAnalysisPart{makeAnalysisPart("interactive_instruction_action", "Current turn action", "Current user action", "user", "body", strings.TrimSpace(tail[:end]), "final_user_message")}, ""
+	if dirOff >= 0 {
+		if rules, rest, hasEnd := strings.Cut(tail[dirOff+len(directorPrefix):], directorEnd); hasEnd {
+			parts = append(parts, makeAnalysisPart("interactive_instruction_director_rules", "StoryTeller.turn_context", "Storyteller context rule for this turn", "", "body", strings.TrimSpace(rules), "final_user_message"))
+			builtIn = strings.TrimSpace(directorEnd + rest)
 		}
-	} else if builtInOffset >= 0 {
-		builtIn = strings.TrimSpace(actionTail[builtInOffset:])
+	} else if builtOff >= 0 {
+		builtIn = strings.TrimSpace(tail[builtOff:])
 	}
 	if builtIn != "" {
-		parts = append(parts, NewContextAnalysisPart(ContextAnalysisPartInput{
-			ID: "interactive_instruction_runtime_rules", Source: "Denova built-in", Title: "Interactive turn execution rules", Kind: "body",
-			Content: builtIn, Note: "final_user_message",
-		}))
+		parts = append(parts, makeAnalysisPart("interactive_instruction_runtime_rules", "Denova built-in", "Interactive turn execution rules", "", "body", builtIn, "final_user_message"))
 	}
 	return parts
 }
-
 func buildInteractiveDynamicContextParts(content string) []ContextAnalysisPart {
 	if content == "" {
 		return nil
 	}
-	type headingSec struct {
-		start, contentStart int
-		heading             string
+	lines := strings.Split(content, "\n")
+	type sec struct {
+		idx                 int
+		title, source, note string
+		hasSource           bool
 	}
-	findSections := func(requireSource bool) []headingSec {
-		var secs []headingSec
-		for off := 0; off < len(content); {
-			end := strings.IndexByte(content[off:], '\n')
-			if end < 0 {
-				end = len(content)
-			} else {
-				end += off
-			}
-			line := strings.TrimSpace(content[off:end])
-			if strings.HasPrefix(line, "## ") && (!requireSource || strings.Contains(line, "source:")) {
-				cs := min(end+1, len(content))
-				secs = append(secs, headingSec{start: off, contentStart: cs, heading: strings.TrimSpace(strings.TrimPrefix(line, "## "))})
-			}
-			if end >= len(content) {
+	var sections []sec
+	anySource := false
+	for i, raw := range lines {
+		heading, ok := strings.CutPrefix(strings.TrimSpace(raw), "## ")
+		if !ok {
+			continue
+		}
+		title, rawSource, source, note := strings.TrimSpace(heading), "", "", ""
+		for _, pair := range [][2]string{{"（source:", "）"}, {"(source:", ")"}} {
+			if b, a, ok := strings.Cut(title, pair[0]); ok {
+				title, rawSource = strings.TrimSpace(b), strings.TrimSpace(strings.TrimSuffix(a, pair[1]))
 				break
 			}
-			off = end + 1
 		}
-		return secs
+		if rawSource != "" {
+			src, qual, _ := strings.Cut(rawSource, ",")
+			source, note = strings.TrimSpace(src), strings.TrimSpace(qual)
+		}
+		has := strings.Contains(heading, "source:")
+		anySource = anySource || has
+		sections = append(sections, sec{i, firstNonEmpty(title, "Dynamic context fragment"), firstNonEmpty(source, "Current turn dynamic context"), note, has})
 	}
-	sections := findSections(true)
-	if len(sections) == 0 {
-		sections = findSections(false)
+	if anySource {
+		sections = slices.DeleteFunc(sections, func(s sec) bool { return !s.hasSource })
 	}
-	parts := make([]ContextAnalysisPart, 0, len(sections)+1)
-	preambleEnd := len(content)
+	parts, preEnd := make([]ContextAnalysisPart, 0, len(sections)+1), len(lines)
 	if len(sections) > 0 {
-		preambleEnd = sections[0].start
+		preEnd = sections[0].idx
 	}
-	if preamble := strings.TrimSpace(content[:preambleEnd]); preamble != "" {
-		parts = append(parts, NewContextAnalysisPart(ContextAnalysisPartInput{
-			ID: "interactive_dynamic_rules", Source: "Denova built-in", Title: "Dynamic context rules", Kind: "body", Content: preamble, Note: "final_user_message",
-		}))
+	if preamble := strings.TrimSpace(strings.Join(lines[:preEnd], "\n")); preamble != "" {
+		parts = append(parts, makeAnalysisPart("interactive_dynamic_rules", "Denova built-in", "Dynamic context rules", "", "body", preamble, "final_user_message"))
 	}
-	carriedNote, partIndex := "", 0
-	for i, sec := range sections {
-		end := len(content)
+	carried, partIdx := "", 0
+	for i, s := range sections {
+		end := len(lines)
 		if i+1 < len(sections) {
-			end = sections[i+1].start
+			end = sections[i+1].idx
 		}
-		title, source, note := interactiveDynamicContextHeadingMeta(sec.heading)
-		body := strings.TrimSpace(content[sec.contentStart:end])
-		note = joinContextAnalysisNotes(carriedNote, note)
-		if body == "" && i+1 < len(sections) {
-			nextTitle, nextSource, _ := interactiveDynamicContextHeadingMeta(sections[i+1].heading)
-			if nextTitle == title && nextSource == source {
-				carriedNote = note
-				continue
-			}
+		body, note := strings.TrimSpace(strings.Join(lines[s.idx+1:end], "\n")), strings.Join(uniqueTrimmed([]string{carried, s.note}), " · ")
+		if body == "" && i+1 < len(sections) && sections[i+1].title == s.title && sections[i+1].source == s.source {
+			carried = note
+			continue
 		}
-		carriedNote = ""
-		partIndex++
-		parts = append(parts, NewContextAnalysisPart(ContextAnalysisPartInput{
-			ID: fmt.Sprintf("interactive_dynamic_part_%02d", partIndex), Source: source, Title: title, Kind: "body",
-			Content: body, Note: joinContextAnalysisNotes(note, "final_user_message"),
-		}))
+		carried, partIdx = "", partIdx+1
+		parts = append(parts, makeAnalysisPart(fmt.Sprintf("interactive_dynamic_part_%02d", partIdx), s.source, s.title, "", "body", body, strings.Join(uniqueTrimmed([]string{note, "final_user_message"}), " · ")))
 	}
 	return parts
 }
-
-func interactiveDynamicContextHeadingMeta(heading string) (title, source, note string) {
-	title = strings.TrimSpace(heading)
-	rawSource := ""
-	if before, after, ok := strings.Cut(title, "（source:"); ok {
-		title, rawSource = strings.TrimSpace(before), strings.TrimSpace(strings.TrimSuffix(after, "）"))
-	} else if before, after, ok := strings.Cut(title, "(source:"); ok {
-		title, rawSource = strings.TrimSpace(before), strings.TrimSpace(strings.TrimSuffix(after, ")"))
-	}
-	if rawSource != "" {
-		source = rawSource
-		if src, qual, ok := strings.Cut(rawSource, ","); ok {
-			source, note = strings.TrimSpace(src), strings.TrimSpace(qual)
-		}
-	}
-	return firstNonEmpty(title, "Dynamic context fragment"), firstNonEmpty(source, "Current turn dynamic context"), note
-}
-
-func joinContextAnalysisNotes(values ...string) string {
-	var parts []string
-	for _, v := range values {
-		if v = strings.TrimSpace(v); v != "" {
-			parts = append(parts, v)
-		}
-	}
-	return strings.Join(parts, " · ")
-}
-
-var _ = sdkcompaction.CompactionState{}

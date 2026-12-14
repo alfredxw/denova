@@ -1,9 +1,9 @@
 package lifecycle
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,6 +21,7 @@ import (
 	"denova/internal/book"
 
 	sdkcontext "github.com/alfredxw/denova/agent/context"
+	agentcompaction "github.com/alfredxw/denova/agent/context/compaction"
 	agentexecution "github.com/alfredxw/denova/agent/engine/execution"
 	agentschema "github.com/alfredxw/denova/agent/schema"
 	agentcanonical "github.com/alfredxw/denova/agent/session/canonical"
@@ -28,287 +29,246 @@ import (
 
 const minimumDenovaContextHardLimit = sdkcontext.DefaultLifecycleHardLimit
 
-// ConversationCommitter keeps product persistence outside the reusable Agent package.
-type ConversationCommitter interface {
-	MaterializeInput(context.Context, agentcanonical.InputCommitRequest) (agentcanonical.CommitReceipt, error)
-	ApplyPreparedContext(context.Context, agentchat.AgentContextPreparation) error
-	CommitOutput(context.Context, agentchat.AgentContextPreparation, agentcanonical.OutputCommitRequest) (agentcanonical.OutputCommitReceipt, error)
-}
+type (
+	// ConversationCommitter keeps product persistence outside the reusable Agent package.
+	ConversationCommitter interface {
+		MaterializeInput(context.Context, agentcanonical.InputCommitRequest) (agentcanonical.CommitReceipt, error)
+		ApplyPreparedContext(context.Context, agentchat.AgentContextPreparation) error
+		CommitOutput(context.Context, agentchat.AgentContextPreparation, agentcanonical.OutputCommitRequest) (agentcanonical.OutputCommitReceipt, error)
+	}
+	ConversationContextCommitter interface {
+		CommitContext(context.Context, agentcanonical.ContextCommitRequest) (agentcanonical.CommitReceipt, error)
+	}
+	ConversationCommitterProvider interface {
+		NewAgentConversationCommitter(agentrun.Options) (ConversationCommitter, error)
+	}
+	ConversationBoundaryConfig struct {
+		Conversation       agentchat.Conversation
+		BookService        *book.Service
+		Request            agentchat.ChatRequest
+		Options            agentrun.Options
+		ContextIdentity    agentschema.CapabilityIdentity
+		CanonicalIdentity  agentschema.CapabilityIdentity
+		Committer          ConversationCommitter
+		OnPrepared         func(agentchat.AgentContextPreparation)
+		BeforeCommitOutput func(context.Context) error
+		ProjectOutput      func(agentcanonical.OutputCommitRequest) (*agentschema.Message, *agentcanonical.OutputProjection)
+	}
+	ConversationBoundary struct {
+		cfg             ConversationBoundaryConfig
+		mu              sync.Mutex
+		prepared        *agentchat.AgentContextPreparation
+		run             agentschema.RunView
+		contextRevision string
+	}
+	conversationBoundaryContext          struct{ b *ConversationBoundary }
+	conversationBoundaryCanonical        struct{ b *ConversationBoundary }
+	conversationBoundaryCanonicalContext struct{ conversationBoundaryCanonical }
+	projectInstructionsContextSource     struct {
+		files    *book.Service
+		limit    int
+		identity agentschema.CapabilityIdentity
+	}
+	// SessionOutputCommit carries the projected canonical message and metadata for a session commit.
+	SessionOutputCommit struct {
+		Message    *agentschema.Message
+		Metadata   session.MessageMetadata
+		Transcript *agentcanonical.OutputProjection
+	}
+	SessionCommitterConfig struct {
+		Conversation      *agentconversation.SessionConversation
+		Session           *session.Session
+		Options           agentrun.Options
+		Request           agentchat.ChatRequest
+		ProjectOutput     func(context.Context, agentchat.AgentContextPreparation, agentcanonical.OutputCommitRequest, session.MessageMetadata) (SessionOutputCommit, error)
+		InputEffect       agentrun.InputCommitEffect
+		OnOutputCommitted func(messageID, runID string, cycle int)
+	}
+	sessionConversationCommitter struct {
+		cfg            SessionCommitterConfig
+		mu             sync.Mutex
+		inputCallbacks map[string]bool
+	}
+)
 
-type ConversationContextCommitter interface {
-	CommitContext(context.Context, agentcanonical.ContextCommitRequest) (agentcanonical.CommitReceipt, error)
+func commitRun(id agentcanonical.CommitIdentity) agentschema.RunView {
+	return agentschema.RunView{ID: id.RunID, CommandID: id.CommandID, Cycle: id.Cycle}
 }
-
-type ConversationCommitterProvider interface {
-	NewAgentConversationCommitter(agentrun.Options) (ConversationCommitter, error)
-}
-
-type ConversationBoundaryConfig struct {
-	Conversation       agentchat.Conversation
-	BookService        *book.Service
-	Request            agentchat.ChatRequest
-	Options            agentrun.Options
-	ContextIdentity    agentschema.CapabilityIdentity
-	CanonicalIdentity  agentschema.CapabilityIdentity
-	Committer          ConversationCommitter
-	OnPrepared         func(agentchat.AgentContextPreparation)
-	BeforeCommitOutput func(context.Context) error
-	ProjectOutput      func(agentcanonical.OutputCommitRequest) (*agentschema.Message, *agentcanonical.OutputProjection)
-}
-
-type ConversationBoundary struct {
-	config          ConversationBoundaryConfig
-	mu              sync.Mutex
-	prepared        *agentchat.AgentContextPreparation
-	run             agentschema.RunView
-	contextRevision string
-}
-
-type conversationBoundaryContext struct{ boundary *ConversationBoundary }
-type conversationBoundaryCanonical struct{ boundary *ConversationBoundary }
-type conversationBoundaryCanonicalContext struct{ conversationBoundaryCanonical }
 
 func NewConversationBoundary(cfg ConversationBoundaryConfig) (*ConversationBoundary, error) {
-	if cfg.Conversation == nil {
-		return nil, errors.New("Denova Conversation Boundary requires a conversation")
-	}
-	if cfg.Committer == nil {
-		return nil, errors.New("Denova Conversation Boundary requires a product committer")
-	}
-	if cfg.ContextIdentity.Kind == "" || cfg.ContextIdentity.Version == 0 {
-		return nil, errors.New("Denova Conversation Boundary requires a stable Context identity")
-	}
-	if cfg.CanonicalIdentity.Kind == "" || cfg.CanonicalIdentity.Version == 0 {
-		return nil, errors.New("Denova Conversation Boundary requires a stable Canonical identity")
+	if cfg.Conversation == nil || cfg.Committer == nil ||
+		cfg.ContextIdentity.Kind == "" || cfg.ContextIdentity.Version == 0 ||
+		cfg.CanonicalIdentity.Kind == "" || cfg.CanonicalIdentity.Version == 0 {
+		return nil, errors.New("Denova Conversation Boundary requires conversation, committer, and stable Context/Canonical identities")
 	}
 	cfg.Request = agentchat.CaptureChatRequestCallerInput(cfg.Request)
-	return &ConversationBoundary{config: cfg}, nil
+	return &ConversationBoundary{cfg: cfg}, nil
 }
 
 func (b *ConversationBoundary) ContextSource() sdkcontext.ContextSource {
-	return conversationBoundaryContext{boundary: b}
+	return conversationBoundaryContext{b}
 }
 
 func (b *ConversationBoundary) CanonicalAdapter() agentcanonical.CanonicalAdapter {
-	base := conversationBoundaryCanonical{boundary: b}
-	if _, ok := b.config.Committer.(ConversationContextCommitter); ok {
-		return conversationBoundaryCanonicalContext{conversationBoundaryCanonical: base}
+	base := conversationBoundaryCanonical{b}
+	if _, ok := b.cfg.Committer.(ConversationContextCommitter); ok {
+		return conversationBoundaryCanonicalContext{base}
 	}
 	return base
 }
 
 func (s conversationBoundaryContext) Identity() agentschema.CapabilityIdentity {
-	return s.boundary.config.ContextIdentity
+	return s.b.cfg.ContextIdentity
 }
+
 func (s conversationBoundaryContext) Materialize(ctx context.Context, req sdkcontext.ContextRequest) ([]agentschema.ContextFragment, error) {
-	if err := bindAgentCompaction(s.boundary.config.Conversation, req.Compaction); err != nil {
-		return nil, err
+	if binder, ok := s.b.cfg.Conversation.(interface {
+		BindAgentCompaction(*agentcompaction.CompactionState) error
+	}); ok && binder != nil {
+		if err := binder.BindAgentCompaction(req.Compaction); err != nil {
+			return nil, err
+		}
 	}
 	rev := "none"
 	if req.Compaction != nil {
 		rev = fmt.Sprintf("%s:%d", req.Compaction.ID, req.Compaction.Revision)
 	}
-	prepared, err := s.boundary.prepare(ctx, req.Run, rev)
+	prepared, err := s.b.prepare(ctx, req.Run, rev)
 	if err != nil {
 		return nil, err
 	}
-	return projectConversationContext(prepared, req, agentcontext.ModelContextBudgetFor(s.boundary.config.Conversation))
+	return projectConversationContext(prepared, req, agentcontext.ModelContextBudgetFor(s.b.cfg.Conversation))
 }
 
 func (a conversationBoundaryCanonical) Identity() agentschema.CapabilityIdentity {
-	return a.boundary.config.CanonicalIdentity
+	return a.b.cfg.CanonicalIdentity
 }
+
 func (a conversationBoundaryCanonical) MaterializeInput(ctx context.Context, req agentcanonical.InputCommitRequest) (agentcanonical.CommitReceipt, error) {
-	if req.Identity.Stage != agentcanonical.CommitInput {
-		return agentcanonical.CommitReceipt{}, errors.New("Denova Conversation Boundary received a non-input materialization")
-	}
-	if err := bindConversationCycle(a.boundary.config.Conversation, a.boundary.config.Options.AgentKind, runViewFromCommit(req.Identity)); err != nil {
+	if err := a.b.beginCommit(req.Identity, agentcanonical.CommitInput); err != nil {
 		return agentcanonical.CommitReceipt{}, err
 	}
-	return a.boundary.config.Committer.MaterializeInput(ctx, req)
+	return a.b.cfg.Committer.MaterializeInput(ctx, req)
 }
-func (a conversationBoundaryCanonical) CommitOutput(ctx context.Context, req agentcanonical.OutputCommitRequest) (agentcanonical.OutputCommitReceipt, error) {
-	return a.boundary.commitOutput(ctx, req)
-}
+
 func (a conversationBoundaryCanonical) PendingOutput(ctx context.Context, id agentcanonical.CommitIdentity) (*agentschema.Message, error) {
-	if err := bindConversationCycle(a.boundary.config.Conversation, a.boundary.config.Options.AgentKind, runViewFromCommit(id)); err != nil {
+	if err := a.b.bindCycle(commitRun(id)); err != nil {
 		return nil, err
 	}
-	if src, ok := a.boundary.config.Conversation.(agentcanonical.CanonicalPreparedOutput); ok {
+	if src, ok := a.b.cfg.Conversation.(agentcanonical.CanonicalPreparedOutput); ok {
 		return src.PendingOutput(ctx, id)
 	}
 	return nil, nil
 }
+
 func (a conversationBoundaryCanonicalContext) CommitContext(ctx context.Context, req agentcanonical.ContextCommitRequest) (agentcanonical.CommitReceipt, error) {
-	if req.Identity.Stage != agentcanonical.CommitContext {
-		return agentcanonical.CommitReceipt{}, errors.New("Denova Conversation Boundary received a non-context commit")
-	}
-	if err := agentcanonical.ValidateContextCommit(req); err != nil {
+	if err := errors.Join(a.b.beginCommit(req.Identity, agentcanonical.CommitContext), agentcanonical.ValidateContextCommit(req)); err != nil {
 		return agentcanonical.CommitReceipt{}, err
 	}
-	if err := bindConversationCycle(a.boundary.config.Conversation, a.boundary.config.Options.AgentKind, runViewFromCommit(req.Identity)); err != nil {
-		return agentcanonical.CommitReceipt{}, err
+	if committer, ok := a.b.cfg.Committer.(ConversationContextCommitter); ok {
+		return committer.CommitContext(ctx, req)
 	}
-	committer, ok := a.boundary.config.Committer.(ConversationContextCommitter)
-	if !ok {
-		return agentcanonical.CommitReceipt{}, agentschema.ErrCapabilityUnsupported
-	}
-	return committer.CommitContext(ctx, req)
+	return agentcanonical.CommitReceipt{}, agentschema.ErrCapabilityUnsupported
 }
 
-func runViewFromCommit(id agentcanonical.CommitIdentity) agentschema.RunView {
-	return agentschema.RunView{ID: id.RunID, CommandID: id.CommandID, Cycle: id.Cycle}
-}
-
-func (b *ConversationBoundary) commitOutput(ctx context.Context, req agentcanonical.OutputCommitRequest) (agentcanonical.OutputCommitReceipt, error) {
-	if req.Identity.Stage != agentcanonical.CommitOutput {
-		return agentcanonical.OutputCommitReceipt{}, errors.New("Denova Conversation Boundary received a non-output commit")
+func (a conversationBoundaryCanonical) CommitOutput(ctx context.Context, req agentcanonical.OutputCommitRequest) (agentcanonical.OutputCommitReceipt, error) {
+	if err := a.b.beginCommit(req.Identity, agentcanonical.CommitOutput); err != nil {
+		return agentcanonical.OutputCommitReceipt{}, err
 	}
-	prepared, err := b.prepareOutput(runViewFromCommit(req.Identity))
+	prepared, err := a.b.prepareOutput(commitRun(req.Identity))
 	if err != nil {
 		return agentcanonical.OutputCommitReceipt{}, err
 	}
 	var transcript *agentcanonical.OutputProjection
-	if b.config.ProjectOutput != nil {
-		msg, projected := b.config.ProjectOutput(req)
+	if a.b.cfg.ProjectOutput != nil {
+		msg, projected := a.b.cfg.ProjectOutput(req)
 		if msg == nil {
 			return agentcanonical.OutputCommitReceipt{}, errors.New("Denova Conversation Boundary output projector returned no canonical message")
 		}
 		req.Message, transcript = *msg, projected
 	}
-	if b.config.BeforeCommitOutput != nil {
-		if err := b.config.BeforeCommitOutput(ctx); err != nil {
+	if a.b.cfg.BeforeCommitOutput != nil {
+		if err := a.b.cfg.BeforeCommitOutput(ctx); err != nil {
 			return agentcanonical.OutputCommitReceipt{}, err
 		}
 	}
-	receipt, err := b.config.Committer.CommitOutput(ctx, prepared, req)
-	if err != nil {
-		return agentcanonical.OutputCommitReceipt{}, err
-	}
-	if receipt.Transcript == nil {
+	receipt, err := a.b.cfg.Committer.CommitOutput(ctx, prepared, req)
+	if err == nil && receipt.Transcript == nil {
 		receipt.Transcript = transcript
 	}
-	return receipt, nil
+	return receipt, err
+}
+
+func (b *ConversationBoundary) beginCommit(id agentcanonical.CommitIdentity, stage agentcanonical.CommitStage) error {
+	if id.Stage != stage {
+		return fmt.Errorf("Denova Conversation Boundary expected %s commit, got %s", stage, id.Stage)
+	}
+	return b.bindCycle(commitRun(id))
+}
+
+func (b *ConversationBoundary) bindCycle(run agentschema.RunView) error {
+	id := agentrun.CycleIdentity{CommandID: agentrun.CommandID(run.CommandID), OperationID: agentrun.OperationID(run.ID), Cycle: run.Cycle}
+	if !agentrun.ValidCycleIdentity(id) {
+		return errors.New("Denova Conversation Boundary requires an exact Agent cycle identity")
+	}
+	if binder, ok := b.cfg.Conversation.(agentrun.CycleIdentityBinder); ok {
+		binder.BindAgentCycleIdentity(id)
+	}
+	if binder, ok := b.cfg.Conversation.(agentrun.AgentKindBinder); ok {
+		binder.BindAgentKind(b.cfg.Options.AgentKind)
+	}
+	return nil
+}
+
+func (b *ConversationBoundary) reuseError(run agentschema.RunView) error {
+	if b.prepared != nil && (b.run.ID != run.ID || b.run.CommandID != run.CommandID || b.run.Cycle != run.Cycle) {
+		return errors.New("Denova Conversation Boundary was reused across Agent cycles")
+	}
+	return nil
 }
 
 func (b *ConversationBoundary) prepareOutput(run agentschema.RunView) (agentchat.AgentContextPreparation, error) {
-	if err := bindConversationCycle(b.config.Conversation, b.config.Options.AgentKind, run); err != nil {
-		return agentchat.AgentContextPreparation{}, err
-	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.prepared != nil {
-		if b.run.ID != run.ID || b.run.CommandID != run.CommandID || b.run.Cycle != run.Cycle {
-			return agentchat.AgentContextPreparation{}, errors.New("Denova Conversation Boundary was reused across Agent cycles")
-		}
-		return *b.prepared, nil
-	}
-	interruption, err := agentchat.ResolveRequestedInterruption(b.config.Request, b.config.Conversation.PendingInterruption())
-	if err != nil {
+	if err := b.reuseError(run); err != nil {
 		return agentchat.AgentContextPreparation{}, err
 	}
-	return agentchat.AgentContextPreparation{OriginalMessage: b.config.Request.Message, ResumeInterruption: interruption}, nil
+	if b.prepared != nil {
+		return *b.prepared, nil
+	}
+	interruption, err := agentchat.ResolveRequestedInterruption(b.cfg.Request, b.cfg.Conversation.PendingInterruption())
+	return agentchat.AgentContextPreparation{OriginalMessage: b.cfg.Request.Message, ResumeInterruption: interruption}, err
 }
 
 func (b *ConversationBoundary) prepare(ctx context.Context, run agentschema.RunView, rev string) (agentchat.AgentContextPreparation, error) {
-	if b == nil || b.config.Conversation == nil {
+	if b == nil || b.cfg.Conversation == nil {
 		return agentchat.AgentContextPreparation{}, errors.New("Denova Conversation Boundary is unavailable")
 	}
-	if err := bindConversationCycle(b.config.Conversation, b.config.Options.AgentKind, run); err != nil {
+	if err := b.bindCycle(run); err != nil {
 		return agentchat.AgentContextPreparation{}, err
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.prepared != nil {
-		if b.run.ID != run.ID || b.run.CommandID != run.CommandID || b.run.Cycle != run.Cycle {
-			return agentchat.AgentContextPreparation{}, errors.New("Denova Conversation Boundary was reused across Agent cycles")
-		}
-		if rev == "" || b.contextRevision == rev {
-			return *b.prepared, nil
-		}
+	if err := b.reuseError(run); err != nil {
+		return agentchat.AgentContextPreparation{}, err
 	}
-	prepared, err := agentchat.PrepareAgentContext(ctx, b.config.Conversation, b.config.Request, b.config.BookService, b.config.Options.Workspace, run.StartedAt)
+	if b.prepared != nil && (rev == "" || b.contextRevision == rev) {
+		return *b.prepared, nil
+	}
+	prepared, err := agentchat.PrepareAgentContext(ctx, b.cfg.Conversation, b.cfg.Request, b.cfg.BookService, b.cfg.Options.Workspace, run.StartedAt)
 	if err != nil {
 		return agentchat.AgentContextPreparation{}, err
 	}
 	if !agentexecution.IsInspection(ctx) {
-		if err := b.config.Committer.ApplyPreparedContext(ctx, prepared); err != nil {
+		if err := b.cfg.Committer.ApplyPreparedContext(ctx, prepared); err != nil {
 			return agentchat.AgentContextPreparation{}, fmt.Errorf("apply prepared Denova context: %w", err)
+		}
+		if b.cfg.OnPrepared != nil {
+			b.cfg.OnPrepared(prepared)
 		}
 	}
 	b.prepared, b.run, b.contextRevision = &prepared, run, rev
-	if b.config.OnPrepared != nil && !agentexecution.IsInspection(ctx) {
-		b.config.OnPrepared(prepared)
-	}
 	return prepared, nil
-}
-
-// ConversationContextConfig adapts Denova's product context projection to the public Agent transcript boundary.
-type ConversationContextConfig struct {
-	Conversation agentchat.Conversation
-	BookService  *book.Service
-	Request      agentchat.ChatRequest
-	Options      agentrun.Options
-	Identity     agentschema.CapabilityIdentity
-	OnPrepared   func(agentchat.AgentContextPreparation)
-}
-
-type conversationContextSource struct{ config ConversationContextConfig }
-
-func NewConversationContextSource(cfg ConversationContextConfig) (sdkcontext.ContextSource, error) {
-	if cfg.Conversation == nil {
-		return nil, errors.New("Denova Conversation ContextSource requires a conversation")
-	}
-	if strings.TrimSpace(cfg.Identity.Kind) == "" || cfg.Identity.Version == 0 {
-		return nil, errors.New("Denova Conversation ContextSource requires a stable identity")
-	}
-	cfg.Request = agentchat.CaptureChatRequestCallerInput(cfg.Request)
-	return &conversationContextSource{config: cfg}, nil
-}
-
-func (s *conversationContextSource) Identity() agentschema.CapabilityIdentity {
-	if s == nil {
-		return agentschema.CapabilityIdentity{}
-	}
-	return s.config.Identity
-}
-
-func (s *conversationContextSource) Materialize(ctx context.Context, req sdkcontext.ContextRequest) ([]agentschema.ContextFragment, error) {
-	if s == nil || s.config.Conversation == nil {
-		return nil, errors.New("Denova Conversation ContextSource is unavailable")
-	}
-	if err := bindConversationCycle(s.config.Conversation, s.config.Options.AgentKind, req.Run); err != nil {
-		return nil, err
-	}
-	if err := bindAgentCompaction(s.config.Conversation, req.Compaction); err != nil {
-		return nil, err
-	}
-	prepared, err := agentchat.PrepareAgentContext(ctx, s.config.Conversation, s.config.Request, s.config.BookService, s.config.Options.Workspace, req.Run.StartedAt)
-	if err != nil {
-		return nil, err
-	}
-	frags, err := projectConversationContext(prepared, req, agentcontext.ModelContextBudgetFor(s.config.Conversation))
-	if err != nil {
-		return nil, err
-	}
-	if s.config.OnPrepared != nil {
-		s.config.OnPrepared(prepared)
-	}
-	return frags, nil
-}
-
-func bindConversationCycle(conv agentchat.Conversation, agentKind string, run agentschema.RunView) error {
-	id := agentrun.CycleIdentity{CommandID: agentrun.CommandID(run.CommandID), OperationID: agentrun.OperationID(run.ID), Cycle: run.Cycle}
-	if !agentrun.ValidCycleIdentity(id) {
-		return errors.New("Denova Conversation ContextSource requires an exact Agent cycle identity")
-	}
-	if binder, ok := conv.(agentrun.CycleIdentityBinder); ok {
-		binder.BindAgentCycleIdentity(id)
-	}
-	if binder, ok := conv.(agentrun.AgentKindBinder); ok {
-		binder.BindAgentKind(agentKind)
-	}
-	return nil
 }
 
 func projectConversationContext(prepared agentchat.AgentContextPreparation, req sdkcontext.ContextRequest, budget agentcontext.Budget) ([]agentschema.ContextFragment, error) {
@@ -322,27 +282,19 @@ func projectConversationContext(prepared agentchat.AgentContextPreparation, req 
 	if modelUser == nil {
 		return nil, errors.New("Denova context assembly produced no final user message")
 	}
-	hardLimit := max(minimumDenovaContextHardLimit, budget.MaxTotalBytes+len(req.Input.Text)+minimumDenovaContextHardLimit, len(modelUser.Content))
 	frags, err := sdkcontext.ExportLifecycleFragments(prepared.ModelContext.Context)
 	if err != nil {
 		return nil, fmt.Errorf("export Denova model context to Agent lifecycle: %w", err)
 	}
-	res := req.Run.CommandID
-	if res == "" {
-		res = req.Run.ID
-	}
-	if res == "" {
-		res = "turn"
-	}
 	return append(frags, agentschema.ContextFragment{
 		Source: "denova.turn.context", Purpose: "preserve the exact localized Denova turn assembly",
-		Resource: res, Revision: req.Run.ID, Stability: agentschema.ContextTurn,
-		Placement: agentschema.ContextFinalUserMessage, Rendering: agentschema.ContextRenderVerbatim,
-		Content: modelUser.Content, HardLimit: hardLimit,
+		Resource: cmp.Or(req.Run.CommandID, req.Run.ID, "turn"), Revision: req.Run.ID,
+		Stability: agentschema.ContextTurn, Placement: agentschema.ContextFinalUserMessage,
+		Rendering: agentschema.ContextRenderVerbatim, Content: modelUser.Content,
+		HardLimit: max(minimumDenovaContextHardLimit, budget.MaxTotalBytes+len(req.Input.Text)+minimumDenovaContextHardLimit, len(modelUser.Content)),
 	}), nil
 }
 
-// Project instructions context source (root AGENTS.md & CREATOR.md).
 var projectInstructionDefs = [...]struct{ resource, heading, source, purpose string }{
 	{book.AgentInstructionsFileName, "# Project instructions", "workspace AGENTS.md", "apply stable workspace-level project and workflow instructions"},
 	{book.CreatorFileName, book.CreatorInstructionsHeading, "workspace CREATOR.md", "apply stable workspace-level creative instructions"},
@@ -353,26 +305,18 @@ func NewProjectInstructionsContextSource(cfg *config.Config, agentKind string, s
 		return nil, nil
 	}
 	if agentKind = strings.TrimSpace(agentKind); agentKind == "" {
-		return nil, fmt.Errorf("project instruction context requires an Agent kind")
+		return nil, errors.New("project instruction context requires an Agent kind")
 	}
 	projectID := ""
 	if cfg != nil {
 		projectID = strings.TrimSpace(cfg.ProjectID)
 	}
 	limit := config.ResolveAgentContext(cfg, agentKind).MaxFragmentBytes
-	encoded, err := json.Marshal(struct {
-		AgentKind, ProjectID string
-		Resources            []string
-		Limit                int
-	}{agentKind, projectID, []string{book.AgentInstructionsFileName, book.CreatorFileName}, limit})
-	if err != nil {
-		return nil, fmt.Errorf("encode project instruction context identity: %w", err)
-	}
-	digest := sha256.Sum256(encoded)
+	encoded, _ := json.Marshal([]any{agentKind, projectID, book.AgentInstructionsFileName, book.CreatorFileName, limit})
 	return projectInstructionsContextSource{
 		files:    book.NewService(strings.TrimSpace(state.Workspace())),
 		limit:    limit,
-		identity: agentschema.CapabilityIdentity{Kind: "denova.project_instructions.context", Version: 3, ConfigHash: hex.EncodeToString(digest[:])},
+		identity: agentschema.CapabilityIdentity{Kind: "denova.project_instructions.context", Version: 3, ConfigHash: fmt.Sprintf("%x", sha256.Sum256(encoded))},
 	}, nil
 }
 
@@ -381,13 +325,9 @@ func StandingProjectInstructions(f agentschema.ContextFragment) bool {
 		(f.Resource == book.AgentInstructionsFileName || f.Resource == book.CreatorFileName)
 }
 
-type projectInstructionsContextSource struct {
-	files    *book.Service
-	limit    int
-	identity agentschema.CapabilityIdentity
+func (s projectInstructionsContextSource) Identity() agentschema.CapabilityIdentity {
+	return s.identity
 }
-
-func (s projectInstructionsContextSource) Identity() agentschema.CapabilityIdentity { return s.identity }
 
 func (s projectInstructionsContextSource) Materialize(context.Context, sdkcontext.ContextRequest) ([]agentschema.ContextFragment, error) {
 	frags := make([]agentschema.ContextFragment, 0, len(projectInstructionDefs))
@@ -407,39 +347,14 @@ func (s projectInstructionsContextSource) Materialize(context.Context, sdkcontex
 		if len(content) > s.limit {
 			return nil, fmt.Errorf("%s exceeds the %d-byte project instruction limit", def.resource, s.limit)
 		}
-		digest := sha256.Sum256([]byte(body))
 		frags = append(frags, agentschema.ContextFragment{
-			Source: def.source, Purpose: def.purpose, Resource: def.resource, Revision: hex.EncodeToString(digest[:]),
-			Stability: agentschema.ContextStablePrefix, Placement: agentschema.ContextLeadingMessage,
-			Rendering: agentschema.ContextRenderVerbatim, Role: agentschema.User, Content: content, HardLimit: s.limit,
+			Source: def.source, Purpose: def.purpose, Resource: def.resource,
+			Revision: fmt.Sprintf("%x", sha256.Sum256([]byte(body))), Stability: agentschema.ContextStablePrefix,
+			Placement: agentschema.ContextLeadingMessage, Rendering: agentschema.ContextRenderVerbatim,
+			Role: agentschema.User, Content: content, HardLimit: s.limit,
 		})
 	}
 	return frags, nil
-}
-
-// SessionConversationCommitter wires a SessionConversation to the public canonical boundary.
-type SessionOutputCommit struct {
-	Message    *agentschema.Message
-	Metadata   session.MessageMetadata
-	Transcript *agentcanonical.OutputProjection
-}
-
-type SessionOutputProjector func(context.Context, agentchat.AgentContextPreparation, agentcanonical.OutputCommitRequest, session.MessageMetadata) (SessionOutputCommit, error)
-
-type SessionCommitterConfig struct {
-	Conversation      *agentconversation.SessionConversation
-	Session           *session.Session
-	Options           agentrun.Options
-	Request           agentchat.ChatRequest
-	ProjectOutput     SessionOutputProjector
-	InputEffect       agentrun.InputCommitEffect
-	OnOutputCommitted func(messageID, runID string, cycle int)
-}
-
-type sessionConversationCommitter struct {
-	config         SessionCommitterConfig
-	mu             sync.Mutex
-	inputCallbacks map[string]struct{}
 }
 
 func NewSessionConversationCommitter(cfg SessionCommitterConfig) (ConversationCommitter, error) {
@@ -447,25 +362,26 @@ func NewSessionConversationCommitter(cfg SessionCommitterConfig) (ConversationCo
 		return nil, errors.New("Denova Session committer requires conversation and session")
 	}
 	cfg.Options = cfg.Options.Normalize(cfg.Options.Workspace)
-	return &sessionConversationCommitter{config: cfg, inputCallbacks: make(map[string]struct{})}, nil
+	return &sessionConversationCommitter{cfg: cfg, inputCallbacks: map[string]bool{}}, nil
 }
 
 func (c *sessionConversationCommitter) MaterializeInput(ctx context.Context, req agentcanonical.InputCommitRequest) (agentcanonical.CommitReceipt, error) {
-	receipt, err := c.config.Conversation.MaterializeAgentCanonicalInput(ctx, req.Input.Text, req.Input.Attachments, agentchat.UserMessageReferences(c.config.Request), req.Checkpoint)
+	receipt, err := c.cfg.Conversation.MaterializeAgentCanonicalInput(ctx, req.Input.Text, req.Input.Attachments, agentchat.UserMessageReferences(c.cfg.Request), req.Checkpoint)
 	if err != nil {
 		return agentcanonical.CommitReceipt{}, err
 	}
-	if c.config.InputEffect != nil {
+	if c.cfg.InputEffect != nil {
 		c.mu.Lock()
-		_, called := c.inputCallbacks[req.Hash]
+		called := c.inputCallbacks[req.Hash]
 		c.mu.Unlock()
 		if !called {
-			effectReq := agentrun.InputCommitEffectRequest{CommandID: req.Identity.CommandID, OperationID: req.Identity.RunID, Cycle: req.Identity.Cycle, Hash: req.Hash}
-			if err := c.config.InputEffect.Apply(ctx, effectReq); err != nil {
+			if err := c.cfg.InputEffect.Apply(ctx, agentrun.InputCommitEffectRequest{
+				CommandID: req.Identity.CommandID, OperationID: req.Identity.RunID, Cycle: req.Identity.Cycle, Hash: req.Hash,
+			}); err != nil {
 				return agentcanonical.CommitReceipt{}, fmt.Errorf("run Denova input-commit callback: %w", err)
 			}
 			c.mu.Lock()
-			c.inputCallbacks[req.Hash] = struct{}{}
+			c.inputCallbacks[req.Hash] = true
 			c.mu.Unlock()
 		}
 	}
@@ -473,19 +389,16 @@ func (c *sessionConversationCommitter) MaterializeInput(ctx context.Context, req
 }
 
 func (c *sessionConversationCommitter) ApplyPreparedContext(_ context.Context, prepared agentchat.AgentContextPreparation) error {
-	return c.config.Conversation.ApplyAgentPreparedContext(prepared.ModelContext)
+	return c.cfg.Conversation.ApplyAgentPreparedContext(prepared.ModelContext)
 }
 
 func (c *sessionConversationCommitter) CommitContext(ctx context.Context, req agentcanonical.ContextCommitRequest) (agentcanonical.CommitReceipt, error) {
-	receipt, err := c.config.Conversation.CommitAgentCanonicalContext(ctx, req)
-	if err != nil {
-		return agentcanonical.CommitReceipt{}, err
-	}
-	return agentcanonical.CommitReceipt{Revision: strconv.FormatUint(receipt.ContextRevision, 10)}, nil
+	receipt, err := c.cfg.Conversation.CommitAgentCanonicalContext(ctx, req)
+	return agentcanonical.CommitReceipt{Revision: strconv.FormatUint(receipt.ContextRevision, 10)}, err
 }
 
 func (c *sessionConversationCommitter) CommitOutput(ctx context.Context, prepared agentchat.AgentContextPreparation, req agentcanonical.OutputCommitRequest) (agentcanonical.OutputCommitReceipt, error) {
-	opts := c.config.Options
+	opts := c.cfg.Options
 	meta := session.MessageMetadata{RunID: req.Identity.RunID, AgentKind: opts.AgentKind, AgentName: opts.RootAgentName, RootAgentName: opts.RootAgentName}
 	if opts.RootAgentName != "" {
 		meta.RunPath = []string{opts.RootAgentName}
@@ -494,9 +407,9 @@ func (c *sessionConversationCommitter) CommitOutput(ctx context.Context, prepare
 		meta.ResolveInterruptionID = prepared.ResumeInterruption.ID
 	}
 	proj := SessionOutputCommit{Message: req.Message.Clone(), Metadata: meta}
-	if c.config.ProjectOutput != nil {
+	if c.cfg.ProjectOutput != nil {
 		var err error
-		if proj, err = c.config.ProjectOutput(ctx, prepared, req, meta); err != nil {
+		if proj, err = c.cfg.ProjectOutput(ctx, prepared, req, meta); err != nil {
 			return agentcanonical.OutputCommitReceipt{}, err
 		}
 	}
@@ -506,21 +419,14 @@ func (c *sessionConversationCommitter) CommitOutput(ctx context.Context, prepare
 	if proj.Metadata.DisplayPhase == "" && proj.Message.Role == agentschema.Assistant && !proj.Metadata.SubAgent && proj.Message.Content != "" {
 		proj.Metadata.DisplayPhase = session.DisplayPhaseFinal
 	}
-	receipt, err := c.config.Conversation.CommitAgentCanonicalOutput(ctx, proj.Message, proj.Metadata, req.Checkpoint)
+	receipt, err := c.cfg.Conversation.CommitAgentCanonicalOutput(ctx, proj.Message, proj.Metadata, req.Checkpoint)
 	if err != nil {
 		return agentcanonical.OutputCommitReceipt{}, err
 	}
-	if c.config.OnOutputCommitted != nil && receipt.MessageID != "" && proj.Message.Role == agentschema.Assistant &&
+	if c.cfg.OnOutputCommitted != nil && receipt.MessageID != "" && proj.Message.Role == agentschema.Assistant &&
 		!proj.Metadata.SubAgent && !proj.Metadata.ContextOnly && len(proj.Message.ToolCalls) == 0 &&
 		(proj.Message.Content != "" || proj.Message.ReasoningContent != "") {
-		c.config.OnOutputCommitted(receipt.MessageID, req.Identity.RunID, req.Identity.Cycle)
+		c.cfg.OnOutputCommitted(receipt.MessageID, req.Identity.RunID, req.Identity.Cycle)
 	}
 	return agentcanonical.OutputCommitReceipt{Revision: strconv.FormatUint(receipt.ContextRevision, 10), Transcript: proj.Transcript}, nil
 }
-
-var (
-	_ sdkcontext.ContextSource               = conversationBoundaryContext{}
-	_ agentcanonical.CanonicalAdapter        = conversationBoundaryCanonical{}
-	_ agentcanonical.CanonicalContextAdapter = conversationBoundaryCanonicalContext{}
-	_ ConversationCommitter                  = (*sessionConversationCommitter)(nil)
-)

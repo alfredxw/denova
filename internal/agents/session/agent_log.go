@@ -1,7 +1,7 @@
 package session
 
 import (
-	"bytes"
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -22,18 +22,13 @@ import (
 )
 
 type sqliteAgentLog struct {
-	db                *sessionDB
-	canonicalKey      string
-	key               agentsession.Key
-	sessionID         string
-	isChild           bool
-	canonicalMessages bool
-	readOnly          bool
-	releaseLease      func()
-
-	mu        sync.Mutex
-	closed    bool
-	closeOnce sync.Once
+	db                        *sessionDB
+	canonicalKey, sessionID   string
+	key                       agentsession.Key
+	isChild, readOnly, closed bool
+	releaseLease              func()
+	mu                        sync.Mutex
+	closeOnce                 sync.Once
 }
 
 var (
@@ -42,98 +37,74 @@ var (
 	_ agent.RecoveryLog                = (*sqliteAgentLog)(nil)
 )
 
-// OpenStoreAgentLog opens an exclusive writable Agent log bound to a product session.
-func OpenStoreAgentLog(ctx context.Context, sessionsDir, _, sessionID, _ string, key agentsession.Key) (agentsession.Log, error) {
-	if err := validateSessionID(sessionID); err != nil {
-		return nil, err
-	}
-	return openSQLiteAgentLog(ctx, sessionsDir, sessionID, key, false, true, false)
-}
-
-// OpenStoreAgentReader opens a read-only Agent log bound to an existing product session.
-func OpenStoreAgentReader(ctx context.Context, sessionsDir, sessionID string, key agentsession.Key) (agentsession.Log, error) {
-	if err := validateSessionID(sessionID); err != nil {
-		return nil, err
-	}
-	return openSQLiteAgentLog(ctx, sessionsDir, sessionID, key, false, true, true)
-}
-
-// OpenStoreChildAgentLog opens an exclusive writable self-contained child subagent log.
-func OpenStoreChildAgentLog(ctx context.Context, sessionsDir string, key agentsession.Key) (agentsession.Log, error) {
-	return openSQLiteAgentLog(ctx, sessionsDir, "", key, true, false, false)
-}
-
-// OpenStoreChildAgentReader opens a read-only child subagent log.
-func OpenStoreChildAgentReader(ctx context.Context, sessionsDir string, key agentsession.Key) (agentsession.Log, error) {
-	return openSQLiteAgentLog(ctx, sessionsDir, "", key, true, false, true)
-}
-
-// ListStoreAgentKeys discovers persisted Agent session keys stored in sessionsDir/sessions.db.
-func ListStoreAgentKeys(ctx context.Context, sessionsDir, sessionID string, childrenOnly bool) ([]agentsession.Key, error) {
-	ctx = defaultContext(ctx)
-	db, err := openSessionDB(sessionsDir, false)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	}
+func normalizeAgentKey(key agentsession.Key) (agentsession.Key, string, error) {
+	norm, err := agentsession.NormalizeKey(key)
 	if err != nil {
-		return nil, err
+		return agentsession.Key{}, "", err
 	}
-	defer db.release()
+	ck, err := agentsession.CanonicalKey(norm)
+	return norm, ck, err
+}
 
-	query, args := `SELECT key_json FROM agent_sessions WHERE is_child = 0 ORDER BY canonical_key ASC`, []any(nil)
-	if childrenOnly {
-		query = `SELECT key_json FROM agent_sessions WHERE is_child = 1 ORDER BY canonical_key ASC`
-	} else if sessionID != "" {
-		query, args = `SELECT key_json FROM agent_sessions WHERE is_child = 0 AND session_id = ? ORDER BY canonical_key ASC`, []any{sessionID}
-	}
+func OpenStoreAgentLog(ctx context.Context, sessionsDir, _, sessionID, _ string, key agentsession.Key) (agentsession.Log, error) {
+	return openSQLiteAgentLog(ctx, sessionsDir, sessionID, key, false, false)
+}
+func OpenStoreAgentReader(ctx context.Context, sessionsDir, sessionID string, key agentsession.Key) (agentsession.Log, error) {
+	return openSQLiteAgentLog(ctx, sessionsDir, sessionID, key, false, true)
+}
+func OpenStoreChildAgentLog(ctx context.Context, sessionsDir string, key agentsession.Key) (agentsession.Log, error) {
+	return openSQLiteAgentLog(ctx, sessionsDir, "", key, true, false)
+}
+func OpenStoreChildAgentReader(ctx context.Context, sessionsDir string, key agentsession.Key) (agentsession.Log, error) {
+	return openSQLiteAgentLog(ctx, sessionsDir, "", key, true, true)
+}
+
+func ListStoreAgentKeys(ctx context.Context, sessionsDir, sessionID string, childrenOnly bool) ([]agentsession.Key, error) {
 	var keys []agentsession.Key
-	err = eachRow(ctx, db.reader, query, args, func(rows *sql.Rows) error {
-		var raw string
-		if err := rows.Scan(&raw); err != nil {
+	return keys, withExistingDB(sessionsDir, func(db *sessionDB) error {
+		where, args := `is_child = 0`, []any(nil)
+		if childrenOnly {
+			where = `is_child = 1`
+		} else if sessionID != "" {
+			where, args = `is_child = 0 AND session_id = ?`, []any{sessionID}
+		}
+		raws, err := queryStrings(cmp.Or(ctx, context.Background()), db.reader, `SELECT key_json FROM agent_sessions WHERE `+where+` ORDER BY canonical_key ASC`, args...)
+		for _, raw := range raws {
+			if key, decErr := decodeJSONString[agentsession.Key](raw); decErr == nil {
+				keys = append(keys, key)
+			}
+		}
+		return err
+	})
+}
+
+func DeleteStoreAgentKey(ctx context.Context, sessionsDir string, key agentsession.Key) error {
+	ctx = cmp.Or(ctx, context.Background())
+	ck, err := agentsession.CanonicalKey(key)
+	if err != nil {
+		return err
+	}
+	return withExistingDB(sessionsDir, func(db *sessionDB) error {
+		releaseLease, err := db.acquireAgentLease(ctx, ck)
+		if err != nil {
 			return err
 		}
-		var key agentsession.Key
-		if json.Unmarshal([]byte(raw), &key) == nil {
-			keys = append(keys, key)
+		defer releaseLease()
+		return db.withWriteTx(ctx, func(conn *sql.Conn) error {
+			_, err := conn.ExecContext(ctx, `DELETE FROM agent_sessions WHERE canonical_key = ?`, ck)
+			return err
+		})
+	})
+}
+
+func openSQLiteAgentLog(ctx context.Context, sessionsDir, sessionID string, key agentsession.Key, isChild, readOnly bool) (_ agentsession.Log, retErr error) {
+	ctx = cmp.Or(ctx, context.Background())
+	if !isChild {
+		if err := validateSessionID(sessionID); err != nil {
+			return nil, err
 		}
-		return nil
-	})
-	return keys, err
-}
-
-// DeleteStoreAgentKey removes one persisted Agent session stream under its per-key lease.
-func DeleteStoreAgentKey(ctx context.Context, sessionsDir string, key agentsession.Key) error {
-	ctx = defaultContext(ctx)
-	canonicalKey, err := agentsession.CanonicalKey(key)
-	if err != nil {
-		return err
 	}
-	db, err := openSessionDB(sessionsDir, false)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	defer db.release()
-	releaseLease, err := db.acquireAgentLease(ctx, canonicalKey)
-	if err != nil {
-		return err
-	}
-	defer releaseLease()
-	return db.withWriteTx(ctx, func(conn *sql.Conn) error {
-		_, err := conn.ExecContext(ctx, `DELETE FROM agent_sessions WHERE canonical_key = ?`, canonicalKey)
-		return err
-	})
-}
-
-func openSQLiteAgentLog(ctx context.Context, sessionsDir, sessionID string, key agentsession.Key, isChild, canonicalMessages, readOnly bool) (_ agentsession.Log, retErr error) {
-	ctx = defaultContext(ctx)
-	normalized, err := agentsession.NormalizeKey(key)
-	if err != nil {
-		return nil, err
-	}
-	canonicalKey, err := agentsession.CanonicalKey(normalized)
+	normalized, ck, err := normalizeAgentKey(key)
 	if err != nil {
 		return nil, err
 	}
@@ -150,58 +121,57 @@ func openSQLiteAgentLog(ctx context.Context, sessionsDir, sessionID string, key 
 			_ = db.release()
 		}
 	}()
-
-	var checkQuery, checkArg string
-	if !isChild {
-		checkQuery, checkArg = `SELECT 1 FROM sessions WHERE id = ?`, sessionID
-	} else if readOnly {
-		checkQuery, checkArg = `SELECT 1 FROM agent_sessions WHERE canonical_key = ? AND is_child = 1`, canonicalKey
-	}
-	if checkQuery != "" {
-		var one int
-		if err := db.reader.QueryRowContext(ctx, checkQuery, checkArg).Scan(&one); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return nil, os.ErrNotExist
-			}
+	if !isChild || readOnly {
+		q, arg := `SELECT 1 FROM sessions WHERE id = ?`, sessionID
+		if isChild {
+			q, arg = `SELECT 1 FROM agent_sessions WHERE canonical_key = ? AND is_child = 1`, ck
+		}
+		if _, found, err := queryScalar[int](ctx, db.reader, q, arg); err != nil {
 			return nil, err
+		} else if !found {
+			return nil, os.ErrNotExist
 		}
 	}
 	if !readOnly {
-		if releaseLease, err = db.acquireAgentLease(ctx, canonicalKey); err != nil {
+		if releaseLease, err = db.acquireAgentLease(ctx, ck); err != nil {
 			return nil, fmt.Errorf("acquire Agent Session lease: %w", err)
 		}
 		if isChild {
-			keyJSON, err := json.Marshal(normalized)
+			keyJSON, err := encodeJSONString(normalized)
 			if err != nil {
 				return nil, err
 			}
 			if err := db.withWriteTx(ctx, func(conn *sql.Conn) error {
-				_, err := conn.ExecContext(ctx, `
-					INSERT OR IGNORE INTO agent_sessions (canonical_key, key_json, session_id, is_child, revision, recovery_json, updated_at)
-					VALUES (?, ?, '', 1, 0, '', ?)
-				`, canonicalKey, string(keyJSON), time.Now().UTC().UnixNano())
+				_, err := conn.ExecContext(ctx, `INSERT OR IGNORE INTO agent_sessions (canonical_key, key_json, session_id, is_child, revision, recovery_json, updated_at) VALUES (?, ?, '', 1, 0, '', ?)`, ck, keyJSON, time.Now().UTC().UnixNano())
 				return err
 			}); err != nil {
 				return nil, err
 			}
 		}
 	}
-	return &sqliteAgentLog{
-		db: db, canonicalKey: canonicalKey, key: normalized, sessionID: sessionID,
-		isChild: isChild, canonicalMessages: canonicalMessages, readOnly: readOnly, releaseLease: releaseLease,
-	}, nil
+	return &sqliteAgentLog{db: db, canonicalKey: ck, key: normalized, sessionID: sessionID, isChild: isChild, readOnly: readOnly, releaseLease: releaseLease}, nil
 }
 
-func (l *sqliteAgentLog) CanonicalMessages() bool { return l != nil && l.canonicalMessages }
+func (l *sqliteAgentLog) CanonicalMessages() bool { return l != nil && !l.isChild }
+
+func (l *sqliteAgentLog) withLock(ctx context.Context, writable bool, fn func(context.Context) error) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed {
+		return agentsession.ErrLogClosed
+	}
+	if writable && l.readOnly {
+		return errors.New("read-only Agent Session")
+	}
+	return fn(cmp.Or(ctx, context.Background()))
+}
 
 func scanAgentRecord(scan func(...any) error) (agentsession.Record, error) {
 	var rev int64
 	var kind, data string
 	var version int
-	if err := scan(&rev, &kind, &version, &data); err != nil {
-		return agentsession.Record{}, err
-	}
-	return agentsession.Record{Revision: agentsession.Revision(rev), Kind: kind, Version: uint16(version), Data: json.RawMessage(data)}, nil
+	err := scan(&rev, &kind, &version, &data)
+	return agentsession.Record{Revision: agentsession.Revision(rev), Kind: kind, Version: uint16(version), Data: json.RawMessage(data)}, err
 }
 
 func queryAgentRecords(ctx context.Context, q sqlQuerier, canonicalKey string, visit func(agentsession.Record) error) error {
@@ -214,93 +184,51 @@ func queryAgentRecords(ctx context.Context, q sqlQuerier, canonicalKey string, v
 	})
 }
 
-func (l *sqliteAgentLog) Replay(ctx context.Context, apply func(agentsession.Record) error) (agentsession.ReplayStats, error) {
+func (l *sqliteAgentLog) Replay(ctx context.Context, apply func(agentsession.Record) error) (stats agentsession.ReplayStats, err error) {
 	if apply == nil {
-		return agentsession.ReplayStats{}, errors.New("replay agent session: reducer is required")
+		return stats, errors.New("replay agent session: reducer is required")
 	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.closed {
-		return agentsession.ReplayStats{}, agentsession.ErrLogClosed
-	}
-	var stats agentsession.ReplayStats
-	err := queryAgentRecords(defaultContext(ctx), l.db.reader, l.canonicalKey, func(rec agentsession.Record) error {
-		stats.RecordsRead++
-		stats.BytesRead += int64(len(rec.Kind) + len(rec.Data))
-		return apply(rec)
+	return stats, l.withLock(ctx, false, func(ctx context.Context) error {
+		return queryAgentRecords(ctx, l.db.reader, l.canonicalKey, func(rec agentsession.Record) error {
+			stats.RecordsRead++
+			stats.BytesRead += int64(len(rec.Kind) + len(rec.Data))
+			return apply(rec)
+		})
 	})
-	return stats, err
 }
-
-func (l *sqliteAgentLog) Append(ctx context.Context, expected agentsession.Revision, records ...agentsession.Record) (agentsession.Revision, error) {
-	ctx = defaultContext(ctx)
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.closed {
-		return 0, agentsession.ErrLogClosed
-	}
-	if l.readOnly {
-		return 0, errors.New("read-only Agent Session")
-	}
-	for _, r := range records {
-		if err := validateAgentRecord(r, l.canonicalMessages); err != nil {
-			return 0, err
-		}
-	}
-	var nextRev agentsession.Revision
-	err := l.db.withWriteTx(ctx, func(conn *sql.Conn) error {
-		var err error
-		nextRev, err = appendAgentRecordsWithSeqTx(ctx, conn, l.key, l.canonicalKey, l.sessionID, l.isChild, l.canonicalMessages, expected, records, nil)
-		return err
+func (l *sqliteAgentLog) Append(ctx context.Context, expected agentsession.Revision, records ...agentsession.Record) (nextRev agentsession.Revision, err error) {
+	return nextRev, l.withLock(ctx, true, func(ctx context.Context) error {
+		return l.db.withWriteTx(ctx, func(conn *sql.Conn) error {
+			nextRev, err = appendAgentRecordsWithSeqTx(ctx, conn, l.key, l.canonicalKey, l.sessionID, l.isChild, expected, records, nil)
+			return err
+		})
 	})
-	return nextRev, err
 }
-
 func (l *sqliteAgentLog) Delete(ctx context.Context) error {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.closed {
-		return agentsession.ErrLogClosed
-	}
-	if l.readOnly {
-		return errors.New("read-only Agent Session")
-	}
-	ctx = defaultContext(ctx)
-	return l.db.withWriteTx(ctx, func(conn *sql.Conn) error {
-		_, err := conn.ExecContext(ctx, `DELETE FROM agent_sessions WHERE canonical_key = ?`, l.canonicalKey)
-		return err
+	return l.withLock(ctx, true, func(ctx context.Context) error {
+		return l.db.withWriteTx(ctx, func(conn *sql.Conn) error {
+			_, err := conn.ExecContext(ctx, `DELETE FROM agent_sessions WHERE canonical_key = ?`, l.canonicalKey)
+			return err
+		})
 	})
 }
-
-func (l *sqliteAgentLog) Recovery(ctx context.Context) (*agent.RecoveryIndex, error) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.closed {
-		return nil, agentsession.ErrLogClosed
-	}
-	idx, err := loadOrRebuildRecoveryIndex(defaultContext(ctx), l.db.reader, l.canonicalKey)
-	if err != nil {
-		return nil, err
-	}
-	if l.readOnly {
-		return idx.Current(), nil
-	}
-	return idx, nil
+func (l *sqliteAgentLog) Recovery(ctx context.Context) (out *agent.RecoveryIndex, err error) {
+	return out, l.withLock(ctx, false, func(ctx context.Context) error {
+		idx, loadErr := loadOrRebuildRecoveryIndex(ctx, l.db.reader, l.canonicalKey)
+		if loadErr == nil && l.readOnly {
+			idx = idx.Current()
+		}
+		out = idx
+		return loadErr
+	})
 }
-
-func (l *sqliteAgentLog) ReadRecord(ctx context.Context, revision agentsession.Revision) (agentsession.Record, error) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.closed {
-		return agentsession.Record{}, agentsession.ErrLogClosed
-	}
-	rec, err := scanAgentRecord(l.db.reader.QueryRowContext(defaultContext(ctx),
-		`SELECT revision, kind, version, data_json FROM agent_log_records WHERE canonical_key = ? AND revision = ?`,
-		l.canonicalKey, int64(revision)).Scan)
-	if errors.Is(err, sql.ErrNoRows) {
-		return agentsession.Record{}, fmt.Errorf("agent session record revision %d not found", revision)
-	}
-	return rec, err
+func (l *sqliteAgentLog) ReadRecord(ctx context.Context, revision agentsession.Revision) (rec agentsession.Record, err error) {
+	return rec, l.withLock(ctx, false, func(ctx context.Context) error {
+		if rec, err = scanAgentRecord(l.db.reader.QueryRowContext(ctx, `SELECT revision, kind, version, data_json FROM agent_log_records WHERE canonical_key = ? AND revision = ?`, l.canonicalKey, int64(revision)).Scan); errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("agent session record revision %d not found", revision)
+		}
+		return err
+	})
 }
 
 func (l *sqliteAgentLog) Close() error {
@@ -310,117 +238,104 @@ func (l *sqliteAgentLog) Close() error {
 	var result error
 	l.closeOnce.Do(func() {
 		l.mu.Lock()
-		l.closed = true
 		db, releaseLease := l.db, l.releaseLease
-		l.db, l.releaseLease = nil, nil
+		l.closed, l.db, l.releaseLease = true, nil, nil
 		l.mu.Unlock()
 		if releaseLease != nil {
 			releaseLease()
 		}
-		if db != nil {
-			result = db.release()
-		}
+		result = db.release()
 	})
 	return result
 }
 
-func validateAgentRecord(r agentsession.Record, canonicalMessages bool) error {
-	if err := agentsession.ValidateRecord(r); err != nil {
-		return err
+func loadAgentSessionState(ctx context.Context, q sqlQuerier, canonicalKey string) (rev int64, recoveryJSON string, exists bool, err error) {
+	if err = q.QueryRowContext(ctx, `SELECT revision, recovery_json FROM agent_sessions WHERE canonical_key = ?`, canonicalKey).Scan(&rev, &recoveryJSON); errors.Is(err, sql.ErrNoRows) {
+		return 0, "", false, nil
 	}
-	if canonicalMessages && r.Kind == "session.transcript" {
-		return fmt.Errorf("%w: embedded root Agent session cannot persist session.transcript", agentsession.ErrInvalidRecord)
-	}
-	return nil
+	return rev, recoveryJSON, err == nil, err
 }
-
-func loadOrRebuildRecoveryIndex(ctx context.Context, q sqlQuerier, canonicalKey string) (*agent.RecoveryIndex, error) {
-	var rev int64
-	var recoveryJSON string
-	err := q.QueryRowContext(ctx, `SELECT revision, recovery_json FROM agent_sessions WHERE canonical_key = ?`, canonicalKey).Scan(&rev, &recoveryJSON)
-	if errors.Is(err, sql.ErrNoRows) {
-		return &agent.RecoveryIndex{}, nil
-	}
-	if err != nil {
-		return nil, err
-	}
+func decodeOrRebuildRecoveryIndex(ctx context.Context, q sqlQuerier, canonicalKey string, rev int64, recoveryJSON string) (*agent.RecoveryIndex, error) {
 	if recoveryJSON != "" {
-		var idx agent.RecoveryIndex
-		if json.Unmarshal([]byte(recoveryJSON), &idx) == nil && idx.Revision == agentsession.Revision(rev) {
+		if idx, err := decodeJSONString[agent.RecoveryIndex](recoveryJSON); err == nil && idx.Revision == agentsession.Revision(rev) {
 			return &idx, nil
 		}
 	}
 	idx := &agent.RecoveryIndex{}
 	return idx, queryAgentRecords(ctx, q, canonicalKey, idx.Apply)
 }
+func loadOrRebuildRecoveryIndex(ctx context.Context, q sqlQuerier, canonicalKey string) (*agent.RecoveryIndex, error) {
+	rev, recoveryJSON, exists, err := loadAgentSessionState(ctx, q, canonicalKey)
+	if err != nil || !exists {
+		return &agent.RecoveryIndex{}, err
+	}
+	return decodeOrRebuildRecoveryIndex(ctx, q, canonicalKey, rev, recoveryJSON)
+}
 
-func appendAgentRecordsWithSeqTx(ctx context.Context, conn *sql.Conn, key agentsession.Key, canonicalKey, sessionID string, isChild, canonicalMessages bool, expected agentsession.Revision, records []agentsession.Record, explicitAfterSeqs []int64) (agentsession.Revision, error) {
-	var currentRev int64
-	var recoveryJSON string
-	exists := false
-	err := conn.QueryRowContext(ctx, `SELECT revision, recovery_json FROM agent_sessions WHERE canonical_key = ?`, canonicalKey).Scan(&currentRev, &recoveryJSON)
-	if err == nil {
-		exists = true
-	} else if !errors.Is(err, sql.ErrNoRows) {
+func appendAgentRecordsWithSeqTx(ctx context.Context, conn *sql.Conn, key agentsession.Key, canonicalKey, sessionID string, isChild bool, expected agentsession.Revision, records []agentsession.Record, explicitAfterSeqs []int64) (agentsession.Revision, error) {
+	for _, rec := range records {
+		if err := agentsession.ValidateRecord(rec); err != nil {
+			return 0, err
+		}
+		if !isChild && rec.Kind == "session.transcript" {
+			return 0, fmt.Errorf("%w: embedded root Agent session cannot persist session.transcript", agentsession.ErrInvalidRecord)
+		}
+	}
+	currentRev, recoveryJSON, exists, err := loadAgentSessionState(ctx, conn, canonicalKey)
+	if err != nil {
 		return 0, err
 	}
-	if agentsession.Revision(currentRev) != expected {
-		return agentsession.Revision(currentRev), &agentsession.RevisionConflictError{Expected: expected, Actual: agentsession.Revision(currentRev)}
+	cur := agentsession.Revision(currentRev)
+	if cur != expected {
+		return cur, &agentsession.RevisionConflictError{Expected: expected, Actual: cur}
 	}
 	if len(records) == 0 {
-		return agentsession.Revision(currentRev), nil
+		return cur, nil
 	}
-	idx, err := loadOrRebuildRecoveryIndex(ctx, conn, canonicalKey)
-	if err != nil {
-		return agentsession.Revision(currentRev), err
+	idx := &agent.RecoveryIndex{}
+	if exists {
+		if idx, err = decodeOrRebuildRecoveryIndex(ctx, conn, canonicalKey, currentRev, recoveryJSON); err != nil {
+			return cur, err
+		}
 	}
 	var defaultAfterSeq int64
 	if !isChild && sessionID != "" && len(explicitAfterSeqs) == 0 {
-		_ = conn.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0) FROM session_entries WHERE session_id = ?`, sessionID).Scan(&defaultAfterSeq)
+		defaultAfterSeq, _, _ = queryScalar[int64](ctx, conn, `SELECT COALESCE(MAX(seq), 0) FROM session_entries WHERE session_id = ?`, sessionID)
 	}
 	now := time.Now().UTC().UnixNano()
 	if !exists {
-		keyRaw, err := json.Marshal(key)
+		keyRaw, err := encodeJSONString(key)
 		if err != nil {
 			return 0, err
 		}
-		if _, err := conn.ExecContext(ctx, `
-			INSERT INTO agent_sessions (canonical_key, key_json, session_id, is_child, revision, recovery_json, updated_at)
-			VALUES (?, ?, ?, ?, 0, '', ?)
-		`, canonicalKey, string(keyRaw), sessionID, boolInt(isChild), now); err != nil {
+		if _, err := conn.ExecContext(ctx, `INSERT INTO agent_sessions (canonical_key, key_json, session_id, is_child, revision, recovery_json, updated_at) VALUES (?, ?, ?, ?, 0, '', ?)`, canonicalKey, keyRaw, sessionID, boolInt(isChild), now); err != nil {
 			return 0, err
 		}
 	}
-	next := agentsession.Revision(currentRev)
+	next := cur
 	for i, rec := range records {
-		if err := validateAgentRecord(rec, canonicalMessages); err != nil {
-			return agentsession.Revision(currentRev), err
-		}
 		next++
 		rec.Revision = next
 		if err := idx.Apply(rec); err != nil {
-			return agentsession.Revision(currentRev), err
+			return cur, err
 		}
 		afterSeq := defaultAfterSeq
 		if i < len(explicitAfterSeqs) {
 			afterSeq = explicitAfterSeqs[i]
 		}
-		if _, err := conn.ExecContext(ctx, `
-			INSERT INTO agent_log_records (canonical_key, revision, kind, version, after_entry_seq, data_json) VALUES (?, ?, ?, ?, ?, ?)
-		`, canonicalKey, int64(next), rec.Kind, int(rec.Version), afterSeq, string(rec.Data)); err != nil {
-			return agentsession.Revision(currentRev), err
+		if _, err := conn.ExecContext(ctx, `INSERT INTO agent_log_records (canonical_key, revision, kind, version, after_entry_seq, data_json) VALUES (?, ?, ?, ?, ?, ?)`, canonicalKey, int64(next), rec.Kind, int(rec.Version), afterSeq, string(rec.Data)); err != nil {
+			return cur, err
 		}
 		if err := applyCapabilityRowTx(ctx, conn, canonicalKey, rec); err != nil {
-			return agentsession.Revision(currentRev), err
+			return cur, err
 		}
 	}
-	encodedIdx, err := json.Marshal(idx)
-	if err != nil {
-		return agentsession.Revision(currentRev), err
+	encodedIdx, err := encodeJSONString(idx)
+	if err == nil {
+		_, err = conn.ExecContext(ctx, `UPDATE agent_sessions SET revision = ?, recovery_json = ?, updated_at = ? WHERE canonical_key = ?`, int64(next), encodedIdx, now, canonicalKey)
 	}
-	if _, err := conn.ExecContext(ctx, `UPDATE agent_sessions SET revision = ?, recovery_json = ?, updated_at = ? WHERE canonical_key = ?`,
-		int64(next), string(encodedIdx), now, canonicalKey); err != nil {
-		return agentsession.Revision(currentRev), err
+	if err != nil {
+		return cur, err
 	}
 	return next, nil
 }
@@ -429,8 +344,8 @@ func applyCapabilityRowTx(ctx context.Context, conn *sql.Conn, canonicalKey stri
 	if record.Kind != "session.capability_set" && record.Kind != "session.capability_delete" {
 		return nil
 	}
-	var payload capabilityPayload
-	if err := json.Unmarshal(record.Data, &payload); err != nil {
+	payload, err := decodeJSON[capabilityPayload](record.Data)
+	if err != nil {
 		return err
 	}
 	name := strings.TrimSpace(payload.Capability)
@@ -438,13 +353,10 @@ func applyCapabilityRowTx(ctx context.Context, conn *sql.Conn, canonicalKey stri
 		return errors.New("capability name is empty")
 	}
 	if record.Kind == "session.capability_delete" {
-		_, err := conn.ExecContext(ctx, `DELETE FROM agent_capabilities WHERE canonical_key = ? AND capability = ?`, canonicalKey, name)
+		_, err = conn.ExecContext(ctx, `DELETE FROM agent_capabilities WHERE canonical_key = ? AND capability = ?`, canonicalKey, name)
 		return err
 	}
-	_, err := conn.ExecContext(ctx, `
-		INSERT INTO agent_capabilities (canonical_key, capability, state_json, revision) VALUES (?, ?, ?, ?)
-		ON CONFLICT(canonical_key, capability) DO UPDATE SET state_json = excluded.state_json, revision = excluded.revision
-	`, canonicalKey, name, string(payload.State), int64(record.Revision))
+	_, err = conn.ExecContext(ctx, `INSERT INTO agent_capabilities (canonical_key, capability, state_json, revision) VALUES (?, ?, ?, ?) ON CONFLICT(canonical_key, capability) DO UPDATE SET state_json = excluded.state_json, revision = excluded.revision`, canonicalKey, name, string(payload.State), int64(record.Revision))
 	return err
 }
 
@@ -459,25 +371,19 @@ func applyCanonicalCheckpointTx(ctx context.Context, conn *sql.Conn, sessionID s
 	if len(value.Records) == 0 {
 		return errors.New("canonical Agent checkpoint is empty")
 	}
-	normalized, err := agentsession.NormalizeKey(value.Session)
+	normalized, ck, err := normalizeAgentKey(value.Session)
 	if err != nil {
 		return err
 	}
-	canonicalKey, err := agentsession.CanonicalKey(normalized)
-	if err != nil {
-		return err
-	}
-	_, err = appendAgentRecordsWithSeqTx(ctx, conn, normalized, canonicalKey, sessionID, false, true, value.ExpectedRevision, value.Records, nil)
+	_, err = appendAgentRecordsWithSeqTx(ctx, conn, normalized, ck, sessionID, false, value.ExpectedRevision, value.Records, nil)
 	return err
 }
 
-// LoadCapability reads one materialized capability for key without constructing an Agent.
 func (s *Session) LoadCapability(ctx context.Context, key agentsession.Key, capability string) (json.RawMessage, bool, error) {
-	ctx = defaultContext(ctx)
-	if err := ctx.Err(); err != nil {
-		return nil, false, err
+	if ctx = cmp.Or(ctx, context.Background()); ctx.Err() != nil {
+		return nil, false, ctx.Err()
 	}
-	canonicalKey, err := agentsession.CanonicalKey(key)
+	ck, err := agentsession.CanonicalKey(key)
 	if err != nil {
 		return nil, false, err
 	}
@@ -485,42 +391,32 @@ func (s *Session) LoadCapability(ctx context.Context, key agentsession.Key, capa
 	if err != nil {
 		return nil, false, err
 	}
-	var stateJSON string
-	err = db.reader.QueryRowContext(ctx, `SELECT state_json FROM agent_capabilities WHERE canonical_key = ? AND capability = ?`, canonicalKey, capability).Scan(&stateJSON)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, false, nil
-	}
-	if err != nil {
+	stateJSON, found, err := queryScalar[string](ctx, db.reader, `SELECT state_json FROM agent_capabilities WHERE canonical_key = ? AND capability = ?`, ck, capability)
+	if err != nil || !found {
 		return nil, false, err
 	}
 	return json.RawMessage(stateJSON), true, nil
 }
-
-// UpdateCapabilities atomically updates capabilities for key inside sessions.db.
 func (s *Session) UpdateCapabilities(ctx context.Context, key agentsession.Key, _ string, update func(sessionjournal.CapabilityReader) (map[string]json.RawMessage, error)) error {
 	if update == nil {
 		return errors.New("capability update callback is required")
 	}
-	ctx = defaultContext(ctx)
-	normalized, err := agentsession.NormalizeKey(key)
+	ctx = cmp.Or(ctx, context.Background())
+	normalized, ck, err := normalizeAgentKey(key)
 	if err != nil {
 		return err
 	}
-	canonicalKey, err := agentsession.CanonicalKey(normalized)
-	if err != nil {
-		return err
-	}
-	return s.withSessionWriteTx(ctx, func(conn *sql.Conn, _ sessionHeaderRow) (time.Time, error) {
+	return s.withSessionWriteTx(ctx, func(conn *sql.Conn, _ *sessionHeaderRow) (bool, error) {
 		currentCaps := make(map[string]json.RawMessage)
-		if err := eachRow(ctx, conn, `SELECT capability, state_json FROM agent_capabilities WHERE canonical_key = ?`, []any{canonicalKey}, func(rows *sql.Rows) error {
+		if err := eachRow(ctx, conn, `SELECT capability, state_json FROM agent_capabilities WHERE canonical_key = ?`, []any{ck}, func(rows *sql.Rows) error {
 			var name, state string
-			if err := rows.Scan(&name, &state); err != nil {
-				return err
+			err := rows.Scan(&name, &state)
+			if err == nil {
+				currentCaps[name] = json.RawMessage(state)
 			}
-			currentCaps[name] = json.RawMessage(state)
-			return nil
+			return err
 		}); err != nil {
-			return time.Time{}, err
+			return false, err
 		}
 		changes, err := update(func(name string) (json.RawMessage, bool, error) {
 			raw, ok := currentCaps[name]
@@ -530,32 +426,29 @@ func (s *Session) UpdateCapabilities(ctx context.Context, key agentsession.Key, 
 			return append(json.RawMessage(nil), raw...), true, nil
 		})
 		if err != nil || len(changes) == 0 {
-			return time.Time{}, err
+			return false, err
 		}
 		records, err := buildCapabilityChangeRecords(currentCaps, changes)
 		if err != nil || len(records) == 0 {
-			return time.Time{}, err
+			return false, err
 		}
-		var currentRev int64
-		if err := conn.QueryRowContext(ctx, `SELECT revision FROM agent_sessions WHERE canonical_key = ?`, canonicalKey).Scan(&currentRev); err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return time.Time{}, err
+		currentRev, _, err := queryScalar[int64](ctx, conn, `SELECT revision FROM agent_sessions WHERE canonical_key = ?`, ck)
+		if err != nil {
+			return false, err
 		}
-		_, err = appendAgentRecordsWithSeqTx(ctx, conn, normalized, canonicalKey, s.ID, false, true, agentsession.Revision(currentRev), records, nil)
-		return time.Time{}, err
+		_, err = appendAgentRecordsWithSeqTx(ctx, conn, normalized, ck, s.ID, false, agentsession.Revision(currentRev), records, nil)
+		return false, err
 	})
 }
 
 func buildCapabilityChangeRecords(currentCaps, changes map[string]json.RawMessage) ([]agentsession.Record, error) {
-	if len(changes) == 0 {
-		return nil, nil
-	}
 	records := make([]agentsession.Record, 0, len(changes))
 	for _, name := range slices.Sorted(maps.Keys(changes)) {
-		if trimmed := strings.TrimSpace(name); trimmed == "" || trimmed != name {
+		if strings.TrimSpace(name) == "" || strings.TrimSpace(name) != name {
 			return nil, fmt.Errorf("invalid capability name %q", name)
 		}
 		state := changes[name]
-		if state == nil || bytes.Equal(state, currentCaps[name]) {
+		if state == nil || string(state) == string(currentCaps[name]) {
 			continue
 		}
 		if !json.Valid(state) {

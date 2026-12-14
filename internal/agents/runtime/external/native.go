@@ -1,6 +1,7 @@
 package external
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -73,9 +74,12 @@ func (input Input) PortableText(value string) string {
 }
 
 func NativeResultText(raw json.RawMessage) string {
-	var value any
-	if len(raw) == 0 || json.Unmarshal(raw, &value) != nil {
+	value, err := DecodeJSON[any](raw)
+	if len(raw) == 0 || err != nil {
 		return string(raw)
+	}
+	if text, ok := value.(string); ok {
+		return text
 	}
 	var clean func(any) any
 	clean = func(v any) any {
@@ -93,9 +97,6 @@ func NativeResultText(raw json.RawMessage) string {
 			}
 		}
 		return v
-	}
-	if text, ok := value.(string); ok {
-		return text
 	}
 	body, _ := json.Marshal(clean(value))
 	return string(body)
@@ -212,8 +213,8 @@ func callAsk(ctx context.Context, host Host, callID string, items []interaction.
 	if err != nil {
 		return conversation.HostAskResolution{}, false, err
 	}
-	var resolved conversation.HostAskResolution
-	if !res.Success || json.Unmarshal([]byte(res.Text), &resolved) != nil || resolved.Status != "answered" {
+	resolved, decErr := DecodeJSON[conversation.HostAskResolution]([]byte(res.Text))
+	if !res.Success || decErr != nil || resolved.Status != "answered" {
 		return conversation.HostAskResolution{}, false, nil
 	}
 	return resolved, true, nil
@@ -230,9 +231,7 @@ func AskNative(ctx context.Context, host Host, input Input, id string, questions
 			if err != nil || batch == nil {
 				return nil, err
 			}
-			for k, v := range batch {
-				answers[k] = v
-			}
+			maps.Copy(answers, batch)
 		}
 		return answers, nil
 	}
@@ -296,28 +295,23 @@ func ElicitNative(ctx context.Context, host Host, input Input, id string, req Na
 		}
 		return json.RawMessage(`{"action":"accept"}`), nil
 	}
-	var schema struct {
+	schema, err := DecodeJSON[struct {
 		Properties map[string]struct {
 			Type, Title, Description, Format string
 			Enum                             []string `json:"enum"`
 		} `json:"properties"`
 		Required []string `json:"required"`
-	}
-	if json.Unmarshal(req.Schema, &schema) != nil {
+	}](req.Schema)
+	if err != nil {
 		return decline, nil
 	}
-	keys := slices.Sorted(maps.Keys(schema.Properties))
-	values := map[string]any{}
+	keys, values := slices.Sorted(maps.Keys(schema.Properties)), map[string]any{}
 	for _, k := range keys {
 		f := schema.Properties[k]
 		if f.Format == "password" || f.Format == "secret" || !slices.Contains([]string{"string", "boolean", "number", "integer"}, f.Type) {
 			return decline, nil
 		}
-		prompt := f.Title
-		if prompt == "" {
-			prompt = k
-		}
-		q := NativeQuestion{ID: k, Prompt: req.Message + "\n\n" + prompt + "\n" + f.Description}
+		q := NativeQuestion{ID: k, Prompt: req.Message + "\n\n" + cmp.Or(f.Title, k) + "\n" + f.Description}
 		opts := f.Enum
 		if f.Type == "boolean" {
 			opts = []string{"true", "false"}
@@ -339,21 +333,21 @@ func ElicitNative(ctx context.Context, host Host, input Input, id string, req Na
 		case "string":
 			values[k] = text
 		case "boolean":
-			if v, err := strconv.ParseBool(text); err != nil {
+			v, err := strconv.ParseBool(text)
+			if err != nil {
 				return decline, nil
-			} else {
-				values[k] = v
 			}
+			values[k] = v
 		case "number", "integer":
-			if v, err := strconv.ParseFloat(text, 64); err != nil {
+			v, err := strconv.ParseFloat(text, 64)
+			if err != nil {
 				return decline, nil
-			} else {
-				values[k] = v
 			}
+			values[k] = v
 		}
 	}
-	var doc any
-	if json.Unmarshal(req.Schema, &doc) != nil {
+	doc, err := DecodeJSON[any](req.Schema)
+	if err != nil {
 		return decline, nil
 	}
 	compiler := jsonschema.NewCompiler()

@@ -9,16 +9,17 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"denova/config"
-	agentrun "denova/internal/agents/run"
 	"denova/internal/agents/runtime/external"
 
 	agentevent "github.com/alfredxw/denova/agent/lifecycle/event"
+	interaction "github.com/alfredxw/denova/agent/lifecycle/interaction"
 	agentschema "github.com/alfredxw/denova/agent/schema"
 	"github.com/google/uuid"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -46,7 +47,7 @@ func (c *Client) Run(ctx context.Context, input external.Input, host external.Ho
 	if input.Mode == external.OperationCompact && input.SessionID == "" {
 		boot := input
 		boot.Mode, boot.Tools, boot.Text = external.OperationSummarize, nil, "Load this prior conversation as context. Reply only with Ready. Do not perform any task."
-		loaded, err := c.Run(ctx, boot, silentHost{})
+		loaded, err := c.Run(ctx, boot, external.MaintenanceHost{})
 		defer func() { result.Usage = external.AddUsage(result.Usage, loaded.Usage) }()
 		if err != nil {
 			return result, err
@@ -58,19 +59,18 @@ func (c *Client) Run(ctx context.Context, input external.Input, host external.Ho
 		return result, err
 	}
 	defer cleanupDir()
-	bridgeTools := make([]external.Tool, 0, len(input.Tools))
+	var bridgeTools []external.Tool
 	for _, tool := range input.Tools {
 		if tool.Name != "ask" {
 			bridgeTools = append(bridgeTools, tool)
 		}
 	}
 	bridge, err := external.StartMCPBridge(runCtx, external.MCPBridgeConfig{
-		Label: "[external-runtime] Claude",
+		Label: "[external-runtime] Claude", OnError: cancel,
 		CallID: func(req *mcp.CallToolRequest) string {
 			id, _ := req.Params.Meta["claudecode/toolUseId"].(string)
 			return id
 		},
-		OnError: cancel,
 	}, bridgeTools, host)
 	if err != nil {
 		return result, err
@@ -108,10 +108,7 @@ func (c *Client) Run(ctx context.Context, input external.Input, host external.Ho
 		args = append(args, "--fork-session")
 	}
 	settings := input.Selection.Claude
-	model := settings.Model
-	if input.Selection.ModelProfileID() != "" {
-		model = c.apiModel
-	}
+	model := external.ResolveRuntimeModelName(settings.Model, input.Selection.ModelProfileID(), c.apiModel)
 	if model == "" {
 		return result, errors.New("runtime API model was not resolved")
 	}
@@ -166,7 +163,7 @@ func (c *Client) Run(ctx context.Context, input external.Input, host external.Ho
 		}
 	}()
 	slog.InfoContext(ctx, "[external-runtime] Claude attempt started", "version", c.VersionStr, "model", model)
-	output := streamOutput{tools: map[string]bool{}, manualCompaction: input.Mode == external.OperationCompact, ambientMCP: input.Mode == external.OperationTurn && input.AgentKind != config.AgentKindInteractiveStory}
+	output := streamOutput{stream: external.SegmentStream{EmitKey: true}, tools: map[string]bool{}, manualCompaction: input.Mode == external.OperationCompact, ambientMCP: input.Mode == external.OperationTurn && input.AgentKind != config.AgentKindInteractiveStory}
 	if input.SessionID != "" {
 		output.plan = append([]agentevent.TodoItem(nil), input.Plan...)
 	}
@@ -190,7 +187,7 @@ func (c *Client) Run(ctx context.Context, input external.Input, host external.Ho
 	waited = true
 	result = output.result()
 	result.Settled = output.terminal && (ctx.Err() != nil || (err == nil && waitErr == nil))
-	if input.SessionID != "" && !output.initialized && len(output.order) == 0 && strings.Contains(diagnostics.String(), "No conversation found with session ID: "+input.SessionID) {
+	if input.SessionID != "" && !output.initialized && len(output.stream.Order) == 0 && strings.Contains(diagnostics.String(), "No conversation found with session ID: "+input.SessionID) {
 		return result, external.ErrSessionUnavailable
 	}
 	if ctx.Err() != nil {
@@ -208,6 +205,35 @@ func (c *Client) Run(ctx context.Context, input external.Input, host external.Ho
 
 func streamArguments(nativeTools string) []string {
 	return []string{"-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--restricted", "--tools", nativeTools, "--strict-mcp-config", "--settings", `{"disableAllHooks":true,"autoMemoryEnabled":false}`, "--setting-sources", "", "--permission-mode", "dontAsk"}
+}
+
+func nativeArguments(input external.Input) ([]string, []string) {
+	if input.Mode != external.OperationTurn {
+		return streamArguments(""), nil
+	}
+	names := []string{"Read", "Glob", "Grep", "WebFetch", "WebSearch", "TaskCreate", "TaskGet", "TaskList", "TaskUpdate"}
+	settings := map[string]any{"disableAllHooks": true, "autoMemoryEnabled": false}
+	if input.AgentKind != config.AgentKindInteractiveStory {
+		names = append(names, "AskUserQuestion")
+		// Native Bash is admitted only with an enforced OS sandbox. Native
+		// Windows has no supported sandbox; WSL uses the Linux build/launcher.
+		if runtime.GOOS != "windows" {
+			names = append(names, "Bash")
+			protected := []string{}
+			for _, path := range []string{input.Workspace, input.StoreRoot, input.DataRoot} {
+				if path != "" {
+					protected = append(protected, path)
+				}
+			}
+			settings["sandbox"] = map[string]any{"enabled": true, "failIfUnavailable": true, "autoAllowBashIfSandboxed": true, "allowUnsandboxedCommands": false, "filesystem": map[string]any{"denyWrite": protected}}
+		}
+	}
+	body, _ := json.Marshal(settings)
+	args := []string{"-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--tools", strings.Join(names, ","), "--settings", string(body), "--setting-sources", "", "--permission-mode", "default", "--permission-prompt-tool", "stdio"}
+	if input.AgentKind == config.AgentKindInteractiveStory {
+		args = append(args, "--strict-mcp-config")
+	}
+	return args, names
 }
 
 func runEnvironment(env []string) []string {
@@ -241,7 +267,7 @@ func encodeInput(input external.Input, steerID string) ([]byte, error) {
 			if err != nil {
 				return nil, err
 			}
-			if err := add(string(rec), append(append([]agentschema.Attachment(nil), m.Attachments...), m.ToolImages...)); err != nil {
+			if err := add(string(rec), m.AllAttachments()); err != nil {
 				return nil, err
 			}
 		}
@@ -259,13 +285,6 @@ func encodeInput(input external.Input, steerID string) ([]byte, error) {
 	}
 	body, err := json.Marshal(frame)
 	return append(body, '\n'), err
-}
-
-type silentHost struct{}
-
-func (silentHost) Emit(agentrun.Event) error { return nil }
-func (silentHost) CallTool(context.Context, external.ToolCall) (external.ToolResult, error) {
-	return external.ToolResult{Text: "Tools are unavailable during context maintenance."}, nil
 }
 
 type pendingSteer struct {
@@ -311,15 +330,8 @@ func (run *streamRun) steer(ctx context.Context, waitingForUser bool) error {
 }
 
 func (run *streamRun) read(ctx context.Context, cancel context.CancelFunc, reader io.Reader, stdin io.Closer) (runErr error) {
-	controlCtx, stopControls := context.WithCancel(ctx)
-	var workers sync.WaitGroup
-	defer func() { stopControls(); workers.Wait() }()
-	type controlResult struct {
-		id   string
-		body []byte
-		err  error
-	}
-	completed, pending := make(chan controlResult, 64), map[string]context.CancelCauseFunc{}
+	ctrlGroup := external.NewControlGroup[[]byte](ctx, 64)
+	defer ctrlGroup.Close()
 	var initialization <-chan time.Time
 	if run.initialInput != nil {
 		timer := time.NewTimer(external.InfrastructureTimeout)
@@ -339,7 +351,7 @@ func (run *streamRun) read(ctx context.Context, cancel context.CancelFunc, reade
 		if run.controls != nil && run.output.initialized && !run.output.terminal && run.pending == nil && ctx.Err() == nil {
 			if recheck {
 				recheck = false
-				if err := run.steer(ctx, len(pending) != 0); err != nil {
+				if err := run.steer(ctx, ctrlGroup.Pending() != 0); err != nil {
 					fail(fmt.Errorf("steer Claude: %w", err))
 				}
 			}
@@ -351,18 +363,16 @@ func (run *streamRun) read(ctx context.Context, cancel context.CancelFunc, reade
 		case <-initialization:
 			initialization = nil
 			fail(errors.New("Claude initialization timed out"))
-		case res := <-completed:
-			finish, exists := pending[res.id]
-			if !exists {
+		case res := <-ctrlGroup.Done:
+			if !ctrlGroup.Finish(res.ID) {
 				continue
 			}
-			finish(nil)
-			delete(pending, res.id)
-			if res.err != nil {
-				body, _ := json.Marshal(map[string]any{"type": "control_response", "response": map[string]any{"subtype": "error", "request_id": res.id, "error": res.err.Error()}})
-				res.body = append(body, '\n')
+			body := res.Value
+			if res.Err != nil {
+				raw, _ := json.Marshal(map[string]any{"type": "control_response", "response": map[string]any{"subtype": "error", "request_id": res.ID, "error": res.Err.Error()}})
+				body = append(raw, '\n')
 			}
-			if err := run.write(res.body); err != nil && ctx.Err() == nil {
+			if err := run.write(body); err != nil && ctx.Err() == nil {
 				fail(err)
 			}
 		case <-steering:
@@ -396,34 +406,12 @@ func (run *streamRun) read(ctx context.Context, cancel context.CancelFunc, reade
 				}
 				continue
 			case "control_cancel_request":
-				if finish := pending[f.RequestID]; finish != nil {
-					finish(external.ErrInteractionWithdrawn)
-					delete(pending, f.RequestID)
-				}
+				ctrlGroup.Withdraw(f.RequestID)
 				continue
 			case "control_request":
-				if f.RequestID == "" || len(pending) >= cap(completed) || pending[f.RequestID] != nil {
+				if !ctrlGroup.Start(f.RequestID, nil, func(reqCtx context.Context) ([]byte, error) { return run.control(reqCtx, f) }) {
 					fail(errors.New("invalid Claude control request"))
-					continue
 				}
-				reqCtx, finish := context.WithCancelCause(controlCtx)
-				pending[f.RequestID] = finish
-				workers.Add(1)
-				go func() {
-					defer workers.Done()
-					res := controlResult{id: f.RequestID}
-					defer func() {
-						if v := recover(); v != nil {
-							res.err = fmt.Errorf("native interaction panic: %v", v)
-							slog.Error("Native interaction panicked", "error", res.err)
-						}
-						select {
-						case completed <- res:
-						case <-controlCtx.Done():
-						}
-					}()
-					res.body, res.err = run.control(reqCtx, f)
-				}()
 				continue
 			}
 			if run.pending != nil && f.Parent == "" {
@@ -449,13 +437,89 @@ func (run *streamRun) read(ctx context.Context, cancel context.CancelFunc, reade
 			}
 			if run.output.terminal {
 				if run.pending != nil && ctx.Err() == nil {
-					run.output.terminal, run.output.replyStart = false, len(run.output.order)
+					run.output.terminal, run.output.replyStart = false, len(run.output.stream.Order)
 				} else {
 					_ = stdin.Close()
 				}
 			}
 		}
 	}
+}
+
+func (run *streamRun) control(ctx context.Context, frame streamFrame) ([]byte, error) {
+	request, err := external.DecodeJSON[struct {
+		Subtype string          `json:"subtype"`
+		Tool    string          `json:"tool_name"`
+		Input   json.RawMessage `json:"input"`
+	}](frame.Request)
+	if err != nil {
+		return nil, err
+	}
+	response := map[string]any{"behavior": "deny", "message": "This action is unavailable. Use product tools for managed content changes."}
+	switch request.Subtype {
+	case "can_use_tool":
+		if request.Tool == "AskUserQuestion" {
+			args, err := external.DecodeJSON[struct {
+				Questions []struct {
+					Question string                          `json:"question"`
+					Options  []interaction.InteractionOption `json:"options"`
+					Multiple bool                            `json:"multiSelect"`
+				} `json:"questions"`
+			}](request.Input)
+			if err != nil {
+				return nil, err
+			}
+			questions := make([]external.NativeQuestion, len(args.Questions))
+			for i, q := range args.Questions {
+				questions[i] = external.NativeQuestion{ID: q.Question, Prompt: q.Question, Options: q.Options, Multiple: q.Multiple}
+			}
+			if answers, err := external.AskNative(ctx, run.host, run.input, frame.RequestID, questions); err != nil {
+				return nil, err
+			} else if answers != nil {
+				updated, err := external.DecodeJSON[map[string]any](request.Input)
+				if err != nil {
+					return nil, err
+				}
+				values := map[string]string{}
+				for key, value := range answers {
+					values[key] = strings.Join(value, ", ")
+				}
+				updated["answers"] = values
+				response = map[string]any{"behavior": "allow", "updatedInput": updated}
+			}
+		} else if run.output.tools[request.Tool] || (run.output.ambientMCP && strings.HasPrefix(request.Tool, "mcp__") && !strings.HasPrefix(request.Tool, "mcp__denova__")) {
+			if args, _ := external.DecodeJSON[struct {
+				Unsandboxed bool `json:"dangerouslyDisableSandbox"`
+			}](request.Input); !args.Unsandboxed {
+				if allowed, err := external.ApproveNative(ctx, run.host, run.input, frame.RequestID, request.Tool+"\n"+string(request.Input)); err != nil {
+					return nil, err
+				} else if allowed {
+					response = map[string]any{"behavior": "allow", "updatedInput": request.Input}
+				}
+			}
+		}
+	case "elicitation":
+		// Claude's control protocol uses snake_case for the schema, unlike MCP and App Server's camelCase envelope.
+		elicitation, err := external.DecodeJSON[struct {
+			external.NativeElicitation
+			Schema json.RawMessage `json:"requested_schema"`
+		}](frame.Request)
+		if err != nil {
+			return nil, err
+		}
+		elicitation.NativeElicitation.Schema = elicitation.Schema
+		body, err := external.ElicitNative(ctx, run.host, run.input, frame.RequestID, elicitation.NativeElicitation)
+		if err != nil {
+			return nil, err
+		}
+		if response, err = external.DecodeJSON[map[string]any](body); err != nil {
+			return nil, err
+		}
+	default:
+		return nil, fmt.Errorf("unsupported native control request %q", request.Subtype)
+	}
+	body, err := json.Marshal(map[string]any{"type": "control_response", "response": map[string]any{"subtype": "success", "request_id": frame.RequestID, "response": response}})
+	return append(body, '\n'), err
 }
 
 type runFrame struct {
@@ -481,8 +545,7 @@ func scanRunFrames(ctx context.Context, reader io.Reader) <-chan runFrame {
 			}
 		}()
 		if err := external.ScanNDJSON(reader, 32<<20, func(line []byte) error {
-			var frame streamFrame
-			err := json.Unmarshal(line, &frame)
+			frame, err := external.DecodeJSON[streamFrame](line)
 			if err != nil {
 				err = fmt.Errorf("decode Claude stream: %w", err)
 			}

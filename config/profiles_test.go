@@ -17,98 +17,61 @@ func TestAgentProfilesCustomAgentsAndRuntimes(t *testing.T) {
 	t.Run("migration, isolation, revision, and mutation guard", func(t *testing.T) {
 		dataDir := t.TempDir()
 		legacy := Settings{
-			Theme: "light",
-			AgentModels: AgentModelSettings{
-				IDE:           AgentModelOverride{ProfileID: "writing-model"},
-				ConfigManager: AgentModelOverride{ThinkingLevel: "low"},
-			},
-			AgentPrompts: AgentPromptSettings{
-				Default:       AgentPromptOverride{FlowPrompt: "shared"},
-				IDE:           AgentPromptOverride{SystemPrompt: "writing"},
-				ConfigManager: AgentPromptOverride{FlowPrompt: "retired"},
-			},
-			AgentToolParallelism: intPtr(6),
-			CustomAgents:         []CustomAgentConfig{{ID: "editor", Name: "Editor", Contract: AgentContractWritingPrimary, Enabled: boolPtr(true)}},
-			SubAgents:            []SubAgentConfig{{ID: "researcher", Name: "Researcher", Description: "Research", SystemPrompt: "Concise.", Parents: []string{AgentKindIDE}, Enabled: boolPtr(true)}},
+			Theme: "light", AgentToolParallelism: new(6),
+			AgentModels:  AgentModelSettings{IDE: AgentModelOverride{ProfileID: "writing-model"}, ConfigManager: AgentModelOverride{ThinkingLevel: "low"}},
+			AgentPrompts: AgentPromptSettings{Default: AgentPromptOverride{FlowPrompt: "shared"}, IDE: AgentPromptOverride{SystemPrompt: "writing"}, ConfigManager: AgentPromptOverride{FlowPrompt: "retired"}},
+			CustomAgents: []CustomAgentConfig{{ID: "editor", Name: "Editor", Contract: AgentContractWritingPrimary, Enabled: new(true)}},
+			SubAgents:    []SubAgentConfig{{ID: "researcher", Name: "Researcher", Description: "Research", SystemPrompt: "Concise.", Parents: []string{AgentKindIDE}, Enabled: new(true)}},
 		}
 		userPath := UserConfigPath(dataDir)
-		if err := WriteSettingsFile(userPath, legacy); err != nil {
-			t.Fatal(err)
-		}
+		check(t, WriteSettingsFile(userPath, legacy) == nil, "write legacy")
 		original, _ := os.ReadFile(userPath)
-		if err := EnsureAgentProfiles(dataDir); err != nil {
-			t.Fatal(err)
-		}
-		if backup, err := os.ReadFile(userPath + agentProfilesBackupSuffix); err != nil || !bytes.Equal(backup, original) {
-			t.Fatalf("migration backup mismatch: %v", err)
-		}
-		if plain, err := ReadSettingsFile(userPath); err != nil || plain.Theme != "light" || !reflect.DeepEqual(extractAgentProfileSettings(plain), Settings{}) || !reflect.DeepEqual(plain.AgentModels.ConfigManager, legacy.AgentModels.ConfigManager) {
-			t.Fatalf("cleaned plain settings = %+v, %v", plain, err)
-		}
+		check(t, EnsureAgentProfiles(dataDir) == nil, "ensure profiles")
+		backup, err := os.ReadFile(userPath + agentProfilesBackupSuffix)
+		plain, pErr := ReadSettingsFile(userPath)
+		check(t, err == nil && bytes.Equal(backup, original) && pErr == nil && plain.Theme == "light" && reflect.DeepEqual(extractAgentProfileSettings(plain), Settings{}) && reflect.DeepEqual(plain.AgentModels.ConfigManager, legacy.AgentModels.ConfigManager), "migration mismatch: err=%v pErr=%v plain=%+v", err, pErr, plain)
 		_ = os.WriteFile(filepath.Join(AgentProfilesRoot(dataDir), "custom", "broken.toml"), []byte("schema_version = ["), 0o644)
-		if profiles, ready, err := LoadAgentProfileSettings(dataDir); err != nil || !ready || profiles.AgentModels.IDE.ProfileID != "writing-model" || *profiles.AgentToolParallelism != 6 || len(profiles.CustomAgents) != 1 || len(profiles.SubAgents) != 1 {
-			t.Fatalf("loaded profiles = %+v, ready=%v, err=%v", profiles, ready, err)
-		}
+		profiles, ready, err := LoadAgentProfileSettings(dataDir)
+		check(t, err == nil && ready && profiles.AgentModels.IDE.ProfileID == "writing-model" && *profiles.AgentToolParallelism == 6 && len(profiles.CustomAgents) == 1 && len(profiles.SubAgents) == 1, "loaded profiles = %+v, ready=%v, err=%v", profiles, ready, err)
 		rev1, _ := UserSettingsRevision(dataDir)
 		genPath := filepath.Join(AgentProfilesRoot(dataDir), "main", "general.toml")
 		genBytes, _ := os.ReadFile(genPath)
 		_ = os.WriteFile(genPath, append(genBytes, '\n'), 0o644)
-		if rev2, _ := UserSettingsRevision(dataDir); rev2 == rev1 {
-			t.Fatal("aggregate revision did not change after profile edit")
-		}
-		if _, err := MutateUserSettings(dataDir, rev1, func(s Settings) (Settings, error) { s.Theme = "dark"; return s, nil }); !errors.Is(err, ErrSettingsRevisionConflict) {
-			t.Fatalf("stale mutation error = %v", err)
-		}
-		if _, err := MutateUserSettings(dataDir, "", func(cur Settings) (Settings, error) {
-			cur.Theme = "dark"
-			cur.AgentModels.IDE.ThinkingLevel = "high"
+		rev2, _ := UserSettingsRevision(dataDir)
+		_, staleErr := MutateUserSettings(dataDir, rev1, func(s Settings) (Settings, error) { s.Theme = "dark"; return s, nil })
+		_, mixedErr := MutateUserSettings(dataDir, "", func(cur Settings) (Settings, error) {
+			cur.Theme, cur.AgentModels.IDE.ThinkingLevel = "dark", "high"
 			return cur, nil
-		}); err == nil {
-			t.Fatal("ordinary mutator bypassed profile history")
-		}
-		if afterPlain, _ := ReadSettingsFile(userPath); afterPlain.Theme != "light" {
-			t.Fatalf("plain config mutated on rejected mixed edit: %q", afterPlain.Theme)
-		}
+		})
+		afterPlain, _ := ReadSettingsFile(userPath)
+		check(t, rev2 != rev1 && errors.Is(staleErr, ErrSettingsRevisionConflict) && mixedErr != nil && afterPlain.Theme == "light", "revision/guard mismatch: rev1=%s rev2=%s stale=%v mixed=%v theme=%q", rev1, rev2, staleErr, mixedErr, afterPlain.Theme)
 	})
 
 	t.Run("custom agents lifecycle and sanitization", func(t *testing.T) {
-		if def := DefaultSettings(); len(def.CustomAgents) != 0 || def.DefaultImageAgentID == nil || *def.DefaultImageAgentID != "" {
-			t.Fatalf("default custom agents = %+v", def.CustomAgents)
-		}
-		merged := MergeCustomAgents(
+		def := DefaultSettings()
+		merged := mergeCustomAgents(
 			[]CustomAgentConfig{{ID: "ed", Name: "Old", Contract: AgentContractWritingPrimary, Model: AgentModelOverride{ProfileID: "w"}, Tools: AgentToolOverride{AgentToolFilesystemRead: true}}},
-			[]CustomAgentConfig{{ID: "ed", Name: "New", Contract: AgentContractWritingPrimary, Enabled: boolPtr(false)}},
+			[]CustomAgentConfig{{ID: "ed", Name: "New", Contract: AgentContractWritingPrimary, Enabled: new(false)}},
 		)
-		if len(merged) != 1 || merged[0].Name != "New" || CustomAgentEnabled(merged[0]) || merged[0].Model.ProfileID != "" || merged[0].Tools[AgentToolFilesystemRead] {
-			t.Fatalf("merged custom agents = %#v", merged)
-		}
+		check(t, len(def.CustomAgents) == 0 && def.DefaultImageAgentID != nil && *def.DefaultImageAgentID == "" &&
+			len(merged) == 1 && merged[0].Name == "New" && !boolValue(merged[0].Enabled, true) && merged[0].Model.ProfileID == "" && !merged[0].Tools[AgentToolFilesystemRead], "default/merged custom agents = %#v", merged)
 		cfg := &Config{
 			AgentModels: AgentModelSettings{IDE: AgentModelOverride{ProfileID: "base"}},
 			CustomAgents: []CustomAgentConfig{
 				{ID: "ed", Name: "Ed", Contract: AgentContractWritingPrimary, Instructions: "Voice.", Model: AgentModelOverride{ProfileID: "custom", ThinkingLevel: "high"}, Tools: AgentToolOverride{AgentToolShell: false}},
-				{ID: "old", Name: "Old", Contract: AgentContractWritingPrimary, Enabled: boolPtr(false), Instructions: "Archived."},
+				{ID: "old", Name: "Old", Contract: AgentContractWritingPrimary, Enabled: new(false), Instructions: "Archived."},
 			},
 		}
-		if err := ApplyCustomAgent(cfg, AgentKindIDE, "ed"); err != nil || cfg.ActiveCustomAgentID != "ed" || cfg.AgentModels.IDE.ProfileID != "custom" || cfg.AgentPrompts.IDE.FlowPrompt != "Voice." {
-			t.Fatalf("ApplyCustomAgent = %+v, %v", cfg, err)
-		}
-		if ApplyCustomAgent(cfg, AgentKindGeneral, "ed") == nil || ApplyCustomAgent(cfg, AgentKindIDE, "old") == nil {
-			t.Fatal("contract mismatch or disabled agent was accepted")
-		}
-		if err := ApplyPersistedCustomAgent(cfg, AgentKindIDE, "old"); err != nil || cfg.AgentPrompts.IDE.FlowPrompt != "Archived." {
-			t.Fatalf("persisted archived agent restore failed: %v", err)
-		}
-		if ValidateWorkspaceSettingsPatch(json.RawMessage(`{"custom_agents":[{"id":"ed"}]}`)) == nil {
-			t.Fatal("workspace accepted user-scoped custom_agents")
-		}
+		check(t, ApplyCustomAgent(cfg, AgentKindIDE, "ed") == nil && cfg.ActiveCustomAgentID == "ed" && cfg.AgentModels.IDE.ProfileID == "custom" && cfg.AgentPrompts.IDE.FlowPrompt == "Voice." &&
+			ApplyCustomAgent(cfg, AgentKindGeneral, "ed") != nil && ApplyCustomAgent(cfg, AgentKindIDE, "old") != nil &&
+			ApplyPersistedCustomAgent(cfg, AgentKindIDE, "old") == nil && cfg.AgentPrompts.IDE.FlowPrompt == "Archived." &&
+			ValidateWorkspaceSettingsPatch(json.RawMessage(`{"custom_agents":[{"id":"ed"}]}`)) != nil, "custom agent lifecycle failed: %+v", cfg)
 		san := SanitizeCustomAgents([]CustomAgentConfig{{
 			ID: " Writer ", Name: " Writer ", Contract: AgentContractWritingPrimary,
 			SkillPolicy:     AgentSkillPolicy{Mode: AgentSkillPolicyExplicit, Pinned: []string{"a", "a", "b"}, Blocked: []string{"b"}},
 			ContextBindings: []AgentContextBinding{{ID: " house style ", Content: ""}},
 		}})
-		if len(san) != 1 || len(san[0].SkillPolicy.Pinned) != 1 || san[0].SkillPolicy.Pinned[0] != "a" || san[0].ContextBindings[0].ID != "house-style" {
-			t.Fatalf("sanitized custom agent = %#v", san)
-		}
+		check(t, len(san) == 1 && len(san[0].SkillPolicy.Pinned) == 1 && san[0].SkillPolicy.Pinned[0] == "a" && san[0].ContextBindings[0].ID == "house-style", "sanitized custom agent = %#v", san)
 	})
 
 	t.Run("runtimes merge patch, selection, and profile roundtrip", func(t *testing.T) {
@@ -119,7 +82,7 @@ func TestAgentProfilesCustomAgentsAndRuntimes(t *testing.T) {
 		}}
 		for _, tc := range []struct {
 			patch string
-			check func(Settings) bool
+			ok    func(Settings) bool
 		}{
 			{`{"agent_runtimes":{"ide":{"selected":"claude","claude":{"model":"sonnet"}}}}`, func(s Settings) bool {
 				return s.AgentRuntimes.IDE.Selected == RuntimeClaude && s.AgentRuntimes.IDE.Codex.Effort == "high" && *s.AgentRuntimes.IDE.Claude == (ClaudeRuntimeSettings{Model: "sonnet"})
@@ -130,55 +93,31 @@ func TestAgentProfilesCustomAgentsAndRuntimes(t *testing.T) {
 			{`{"agent_runtimes":{"ide":{"codex":null}}}`, func(s Settings) bool { return s.AgentRuntimes.IDE.Codex == nil }},
 			{`{"agent_runtimes":{"ide":null}}`, func(s Settings) bool { return s.AgentRuntimes.IDE == nil }},
 		} {
-			if err := ValidateWorkspaceSettingsPatch(json.RawMessage(tc.patch)); err != nil {
-				t.Fatal(err)
-			}
-			if got, err := ApplySettingsMergePatch(orig, json.RawMessage(tc.patch)); err != nil || !tc.check(got) {
-				t.Fatalf("patch %s failed: %#v, %v", tc.patch, got.AgentRuntimes, err)
-			}
+			got, err := ApplySettingsMergePatch(orig, json.RawMessage(tc.patch))
+			check(t, ValidateWorkspaceSettingsPatch(json.RawMessage(tc.patch)) == nil && err == nil && tc.ok(got), "patch %s failed: %#v, %v", tc.patch, got.AgentRuntimes, err)
 		}
 		for _, bad := range []string{
-			`{"agent_runtimes":{"ide":{"codex":{"effort":"low"}}}}`,
-			`{"agent_runtimes":{"ide":{"selected":"missing"}}}`,
-			`{"agent_runtimes":{"image":{"selected":"codex"}}}`,
-			`{"agent_runtimes":{"ide":{"codex":{"unknown":null}}}}`,
+			`{"agent_runtimes":{"ide":{"codex":{"effort":"low"}}}}`, `{"agent_runtimes":{"ide":{"selected":"missing"}}}`,
+			`{"agent_runtimes":{"image":{"selected":"codex"}}}`, `{"agent_runtimes":{"ide":{"codex":{"unknown":null}}}}`,
 		} {
-			if _, err := ApplySettingsMergePatch(orig, json.RawMessage(bad)); !errors.Is(err, ErrInvalidSettingsPatch) {
-				t.Fatalf("invalid runtime patch accepted: %s", bad)
-			}
+			_, err := ApplySettingsMergePatch(orig, json.RawMessage(bad))
+			check(t, errors.Is(err, ErrInvalidSettingsPatch), "invalid runtime patch accepted: %s", bad)
 		}
 		sel, err := orig.AgentRuntimes.General.Selection(AgentKindGeneral)
-		if err != nil || sel.Kind != RuntimeGrok || sel.Grok.Model != "g1" || sel.Antigravity != nil {
-			t.Fatalf("selection = %#v, %v", sel, err)
-		}
+		check(t, err == nil && sel.Kind == RuntimeGrok && sel.Grok.Model == "g1" && sel.Antigravity == nil, "selection = %#v, %v", sel, err)
 		sel.Grok.Model = "mutated"
-		if orig.AgentRuntimes.General.Grok.Model != "g1" {
-			t.Fatal("selection aliased preferences")
-		}
-		if _, err := orig.AgentRuntimes.IDE.Selection(AgentKindImage); err == nil {
-			t.Fatal("image kind accepted external runtime")
-		}
-		if err := (RuntimeSelection{Kind: RuntimeNative, Codex: orig.AgentRuntimes.IDE.Codex}).Validate(AgentKindIDE); !errors.Is(err, ErrInvalidAgentRuntime) {
-			t.Fatal("mixed native+codex selection accepted")
-		}
-		if def, err := (AgentRuntimeSettings{}).ForAgent(AgentKindIDE).Selection(AgentKindIDE); err != nil || def.Kind != RuntimeNative {
-			t.Fatalf("missing runtime fallback = %#v, %v", def, err)
-		}
+		_, imgErr := orig.AgentRuntimes.IDE.Selection(AgentKindImage)
+		def, defErr := (AgentRuntimeSettings{}).ForAgent(AgentKindIDE).Selection(AgentKindIDE)
+		check(t, orig.AgentRuntimes.General.Grok.Model == "g1" && imgErr != nil &&
+			errors.Is((RuntimeSelection{Kind: RuntimeNative, Codex: orig.AgentRuntimes.IDE.Codex}).Validate(AgentKindIDE), errInvalidAgentRuntime) &&
+			defErr == nil && def.Kind == RuntimeNative, "runtime selection guards failed")
 		var restored Settings
 		for _, kind := range []string{AgentKindIDE, AgentKindGeneral, AgentKindInteractiveStory} {
 			p := fixedAgentProfile{Kind: kind, FileKind: kind}
 			raw, err := encodeMainAgentProfile(orig, p)
-			if err != nil {
-				t.Fatal(err)
-			}
-			doc, err := decodeMainAgentProfile(kind+".toml", raw, p)
-			if err != nil || applyMainAgentProfile(&restored, doc, p) != nil {
-				t.Fatalf("profile roundtrip %s failed: %v", kind, err)
-			}
+			check(t, err == nil && decodeMainAgentProfile(kind+".toml", raw, p, &restored) == nil, "profile roundtrip %s failed: %v", kind, err)
 		}
-		if !reflect.DeepEqual(orig.AgentRuntimes, restored.AgentRuntimes) {
-			t.Fatalf("profile roundtrip lost runtimes: %#v", restored.AgentRuntimes)
-		}
+		check(t, reflect.DeepEqual(orig.AgentRuntimes, restored.AgentRuntimes), "profile roundtrip lost runtimes: %#v", restored.AgentRuntimes)
 	})
 }
 
@@ -187,23 +126,16 @@ func TestModelAndImageAPIProfiles(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "config.toml")
 		_ = os.WriteFile(path, []byte("[[model_profiles]]\nid = \"doubao\"\nname = \"Doubao\"\nopenai_api_key = \"legacy-key\"\nopenai_base_url = \"https://ark.cn-beijing.volces.com/api/v3\"\nopenai_model = \"doubao-seed\"\n"), 0o644)
 		s, err := ReadSettingsFile(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if ep, ok := modelCatalog.findEndpoint(s.ModelEndpoints, s.ModelProfiles[0].EndpointID); !ok || ep.APIKey != "legacy-key" || ep.Provider != string(providers.ProviderVolcengine) || ep.Protocol != string(providers.ProtocolOpenAIChatCompletions) || s.ModelProfiles[0].Model != "doubao-seed" {
-			t.Fatalf("legacy migration failed: profile=%#v ep=%#v", s.ModelProfiles[0], ep)
-		}
+		ep, ok := modelCatalog.findEndpoint(s.ModelEndpoints, s.ModelProfiles[0].EndpointID)
 		_ = WriteSettingsFile(path, s)
-		if raw, _ := os.ReadFile(path); strings.Contains(string(raw), "openai_api_key") || !strings.Contains(string(raw), `api_key = 'legacy-key'`) {
-			t.Fatalf("rewritten TOML unexpected:\n%s", raw)
-		}
+		raw, _ := os.ReadFile(path)
+		check(t, err == nil && ok && ep.APIKey == "legacy-key" && ep.Provider == string(providers.ProviderVolcengine) && ep.Protocol == string(providers.ProtocolOpenAIChatCompletions) && s.ModelProfiles[0].Model == "doubao-seed" &&
+			!strings.Contains(string(raw), "openai_api_key") && strings.Contains(string(raw), `api_key = 'legacy-key'`), "legacy migration: err=%v profile=%#v ep=%#v", err, s.ModelProfiles[0], ep)
 		dedup, migrated := migrateModelEndpointSettings(Settings{ModelProfiles: []ModelProfileSettings{
 			{ID: "first", Provider: string(providers.ProviderOpenAI), APIKey: "k", BaseURL: "https://models.example/v1", Model: "m1"},
 			{ID: "second", Provider: string(providers.ProviderOpenAI), APIKey: "k", BaseURL: "https://models.example/v1", Model: "m2"},
 		}})
-		if !migrated || len(dedup.ModelEndpoints) != 1 || dedup.ModelProfiles[0].EndpointID != dedup.ModelProfiles[1].EndpointID {
-			t.Fatalf("same-route dedup failed: %#v", dedup)
-		}
+		check(t, migrated && len(dedup.ModelEndpoints) == 1 && dedup.ModelProfiles[0].EndpointID == dedup.ModelProfiles[1].EndpointID, "same-route dedup: %#v", dedup)
 		split, _ := migrateModelEndpointSettings(Settings{
 			OpenAIAPIKey: "def-key", OpenAIBaseURL: "https://def.example/v1", OpenAIModel: "def-model",
 			ModelProfiles: []ModelProfileSettings{
@@ -217,39 +149,25 @@ func TestModelAndImageAPIProfiles(t *testing.T) {
 		}
 		epInh, _ := modelCatalog.findEndpoint(split.ModelEndpoints, byID["inherited"].EndpointID)
 		epExp, _ := modelCatalog.findEndpoint(split.ModelEndpoints, byID["explicit"].EndpointID)
-		if epInh.APIKey != "def-key" || epExp.APIKey != "exp-key" || byID["inherited"].EndpointID == byID["explicit"].EndpointID {
-			t.Fatalf("credential split failed: inh=%#v exp=%#v", epInh, epExp)
-		}
+		check(t, epInh.APIKey == "def-key" && epExp.APIKey == "exp-key" && byID["inherited"].EndpointID != byID["explicit"].EndpointID, "credential split: inh=%#v exp=%#v", epInh, epExp)
 	})
 
 	t.Run("routing, drafts, origin isolation, and incomplete draft roundtrip", func(t *testing.T) {
 		cfg := &Config{
 			ModelEndpoints: []ModelEndpointSettings{{ID: "shared", Provider: string(providers.ProviderOpenAI), Protocol: string(providers.ProtocolOpenAIChatCompletions), APIKey: "k", BaseURL: "https://models.example/v1"}},
-			ModelProfiles: []ModelProfileSettings{
-				{ID: "writer", EndpointID: "shared", Model: "writer-m", ContextWindowTokens: intPtr(1000000), MaxTokens: intPtr(32768)},
-				{ID: "game", EndpointID: "shared", Model: "game-m"},
-			},
-			AgentModels: AgentModelSettings{
-				Default: AgentModelOverride{ThinkingLevel: "xhigh"}, IDE: AgentModelOverride{ProfileID: "writer", ThinkingLevel: "none"},
-				InteractiveStory: AgentModelOverride{ProfileID: "game"},
-			},
+			ModelProfiles:  []ModelProfileSettings{{ID: "writer", EndpointID: "shared", Model: "writer-m", ContextWindowTokens: new(1000000), MaxTokens: new(32768)}, {ID: "game", EndpointID: "shared", Model: "game-m"}},
+			AgentModels:    AgentModelSettings{Default: AgentModelOverride{ThinkingLevel: "xhigh"}, IDE: AgentModelOverride{ProfileID: "writer", ThinkingLevel: "none"}, InteractiveStory: AgentModelOverride{ProfileID: "game"}},
 		}
 		w, g := ResolveAgentModel(cfg, AgentKindIDE), ResolveAgentModel(cfg, AgentKindInteractiveStory)
-		if w.APIKey != "k" || w.Model != "writer-m" || w.ContextWindowTokens != 1000000 || *w.MaxTokens != 32768 || w.ThinkingLevel != string(providers.ThinkingLevelOff) || g.Model != "game-m" || g.ThinkingLevel != string(providers.ThinkingLevelXHigh) || g.MaxTokens != nil {
-			t.Fatalf("resolved writer=%#v game=%#v", w, g)
-		}
-		if draft, err := ResolveModelProfileDraft(cfg, ModelEndpointSettings{ID: "shared", Provider: string(providers.ProviderOpenAI), BaseURL: "https://new.example/v1", APIKey: "new-k"}, ModelProfileSettings{ID: "writer", EndpointID: "shared", Model: "writer-m"}); err != nil || draft.BaseURL != "https://new.example/v1" || draft.APIKey != "new-k" {
-			t.Fatalf("draft = %#v, %v", draft, err)
-		}
-		if r := ResolveAgentModel(&Config{OpenAIBaseURL: "https://api.openai.com/v1", OpenAIModel: "gpt-4.1"}, AgentKindIDE); r.Provider != string(providers.ProviderOpenAI) || r.Protocol != string(providers.ProtocolOpenAIChatCompletions) {
-			t.Fatalf("legacy OpenAI routing = %#v", r)
-		}
-		if r := ResolveAgentModel(&Config{ModelProfiles: []ModelProfileSettings{{ID: "default", Provider: string(providers.ProviderOpenAI), Model: "gpt-5"}}}, AgentKindIDE); r.Provider != string(providers.ProviderOpenAI) || r.Protocol != "" {
-			t.Fatalf("explicit OpenAI routing = %#v", r)
-		}
-		if r := ResolveAgentModel(&Config{OpenAIAPIKey: "legacy", OpenAIBaseURL: "https://api.deepseek.com", ModelProfiles: []ModelProfileSettings{{ID: "default", Provider: string(providers.ProviderOpenAICompatible), Model: "m"}}}, AgentKindIDE); r.BaseURL != "" || r.APIKey != "" {
-			t.Fatalf("compatible provider leaked credentials: %#v", r)
-		}
+		draft, err := ResolveModelProfileDraft(cfg, ModelEndpointSettings{ID: "shared", Provider: string(providers.ProviderOpenAI), BaseURL: "https://new.example/v1", APIKey: "new-k"}, ModelProfileSettings{ID: "writer", EndpointID: "shared", Model: "writer-m"})
+		r1 := ResolveAgentModel(&Config{OpenAIBaseURL: "https://api.openai.com/v1", OpenAIModel: "gpt-4.1"}, AgentKindIDE)
+		r2 := ResolveAgentModel(&Config{ModelProfiles: []ModelProfileSettings{{ID: "default", Provider: string(providers.ProviderOpenAI), Model: "gpt-5"}}}, AgentKindIDE)
+		r3 := ResolveAgentModel(&Config{OpenAIAPIKey: "legacy", OpenAIBaseURL: "https://api.deepseek.com", ModelProfiles: []ModelProfileSettings{{ID: "default", Provider: string(providers.ProviderOpenAICompatible), Model: "m"}}}, AgentKindIDE)
+		check(t, w.APIKey == "k" && w.Model == "writer-m" && w.ContextWindowTokens == 1000000 && *w.MaxTokens == 32768 && w.ThinkingLevel == string(providers.ThinkingLevelOff) &&
+			g.Model == "game-m" && g.ThinkingLevel == string(providers.ThinkingLevelXHigh) && g.MaxTokens == nil &&
+			err == nil && draft.BaseURL == "https://new.example/v1" && draft.APIKey == "new-k" &&
+			r1.Provider == string(providers.ProviderOpenAI) && r1.Protocol == string(providers.ProtocolOpenAIChatCompletions) &&
+			r2.Provider == string(providers.ProviderOpenAI) && r2.Protocol == "" && r3.BaseURL == "" && r3.APIKey == "", "routing/draft mismatch")
 		isoCfg := &Config{ModelProfiles: []ModelProfileSettings{
 			{ID: "default", Provider: string(providers.ProviderDeepSeek), APIKey: "secret", BaseURL: "https://api.deepseek.com", Model: "m"},
 			{ID: "same-origin", Provider: string(providers.ProviderDeepSeek), Protocol: string(providers.ProtocolAnthropicMessages), BaseURL: "https://api.deepseek.com/anthropic", Model: "m"},
@@ -258,42 +176,34 @@ func TestModelAndImageAPIProfiles(t *testing.T) {
 		}}
 		for id, wantKey := range map[string]string{"same-origin": "secret", "other-origin": "", "other-provider": ""} {
 			isoCfg.AgentModels.IDE.ProfileID = id
-			if got := ResolveAgentModel(isoCfg, AgentKindIDE).APIKey; got != wantKey {
-				t.Fatalf("%s APIKey = %q, want %q", id, got, wantKey)
-			}
+			check(t, ResolveAgentModel(isoCfg, AgentKindIDE).APIKey == wantKey, "%s APIKey mismatch", id)
 		}
 		parent := ModelProfileSettings{
 			ID: "default", Name: "Alias", Provider: string(providers.ProviderDeepSeek), Protocol: string(providers.ProtocolOpenAIChatCompletions),
 			APIKey: "secret", BaseURL: "https://api.deepseek.com", Headers: map[string]string{"X-T": "t"}, ProtocolOptions: map[string]any{"k": "v"},
 			SessionKeyMapping: &providers.SessionKeyMapping{Location: providers.SessionKeyLocationHeader, Name: "X-S"},
 		}
-		if m := modelCatalog.mergeProfiles([]ModelProfileSettings{parent}, []ModelProfileSettings{{ID: "default", BaseURL: "https://other.example/v1"}})[0]; m.APIKey != "" || m.Headers != nil || m.ProtocolOptions != nil || m.SessionKeyMapping != nil || m.Name != "" {
-			t.Fatalf("other-origin retained route settings: %#v", m)
-		}
-		if m := modelCatalog.mergeProfiles([]ModelProfileSettings{parent}, []ModelProfileSettings{{ID: "default", Protocol: string(providers.ProtocolAnthropicMessages), BaseURL: "https://api.deepseek.com/anthropic"}})[0]; m.APIKey != "secret" || m.Headers["X-T"] != "t" || m.ProtocolOptions != nil || m.SessionKeyMapping != nil {
-			t.Fatalf("same-origin protocol change = %#v", m)
-		}
-		if m := modelCatalog.mergeProfiles([]ModelProfileSettings{parent}, []ModelProfileSettings{{ID: "default", Provider: string(providers.ProviderOpenAI), Model: "gpt-5"}})[0]; m.BaseURL != "" || m.Protocol != "" {
-			t.Fatalf("provider change retained endpoint/protocol: %#v", m)
-		}
+		m1 := modelCatalog.mergeProfiles([]ModelProfileSettings{parent}, []ModelProfileSettings{{ID: "default", BaseURL: "https://other.example/v1"}})[0]
+		m2 := modelCatalog.mergeProfiles([]ModelProfileSettings{parent}, []ModelProfileSettings{{ID: "default", Protocol: string(providers.ProtocolAnthropicMessages), BaseURL: "https://api.deepseek.com/anthropic"}})[0]
+		m3 := modelCatalog.mergeProfiles([]ModelProfileSettings{parent}, []ModelProfileSettings{{ID: "default", Provider: string(providers.ProviderOpenAI), Model: "gpt-5"}})[0]
+		check(t, m1.APIKey == "" && m1.Headers == nil && m1.ProtocolOptions == nil && m1.SessionKeyMapping == nil && m1.Name == "" &&
+			m2.APIKey == "secret" && m2.Headers["X-T"] == "t" && m2.ProtocolOptions == nil && m2.SessionKeyMapping == nil &&
+			m3.BaseURL == "" && m3.Protocol == "", "merge profiles mismatch: m1=%#v m2=%#v m3=%#v", m1, m2, m3)
 
 		s := sanitizeEditableSettings(Settings{
 			OpenAIAPIKey: "legacy-key", OpenAIBaseURL: "https://legacy.example/v1",
 			ModelProfiles: []ModelProfileSettings{
 				{ID: "default", Name: "Main"},
-				{Model: " gpt-4.1 ", Name: " Fast ", ContextWindowTokens: intPtr(3000000), MaxTokens: intPtr(0)},
-				{Name: " Draft ", APIKey: "dk", BaseURL: " https://draft.example/v1 ", ContextWindowTokens: intPtr(DefaultContextWindowTokens)},
+				{Model: " gpt-4.1 ", Name: " Fast ", ContextWindowTokens: new(3000000), MaxTokens: new(0)},
+				{Name: " Draft ", APIKey: "dk", BaseURL: " https://draft.example/v1 ", ContextWindowTokens: new(defaultContextWindow)},
 				{ID: "  "},
 			},
 		})
-		if s.OpenAIAPIKey != "" || len(s.ModelProfiles) != 3 || s.ModelProfiles[0].Model != "" || s.ModelProfiles[1].ID != "gpt-4.1" || *s.ModelProfiles[1].ContextWindowTokens != MaxContextWindowTokens || s.ModelProfiles[1].MaxTokens != nil || s.ModelProfiles[2].ID != "" || s.ModelProfiles[2].Name != "Draft" {
-			t.Fatalf("sanitized profiles = %#v", s.ModelProfiles)
-		}
 		draftPath := filepath.Join(t.TempDir(), "draft.toml")
 		_ = WriteSettingsFile(draftPath, s)
-		if reloaded, err := ReadSettingsFile(draftPath); err != nil || len(reloaded.ModelProfiles) != 3 || reloaded.ModelProfiles[2].Name != "Draft" {
-			t.Fatalf("draft lost on roundtrip: %#v, %v", reloaded.ModelProfiles, err)
-		}
+		reloaded, err := ReadSettingsFile(draftPath)
+		check(t, s.OpenAIAPIKey == "" && len(s.ModelProfiles) == 3 && s.ModelProfiles[0].Model == "" && s.ModelProfiles[1].ID == "gpt-4.1" && *s.ModelProfiles[1].ContextWindowTokens == maxContextWindow && s.ModelProfiles[1].MaxTokens == nil && s.ModelProfiles[2].ID == "" && s.ModelProfiles[2].Name == "Draft" &&
+			err == nil && len(reloaded.ModelProfiles) == 3 && reloaded.ModelProfiles[2].Name == "Draft", "draft sanitize/reload: %#v err=%v", reloaded.ModelProfiles, err)
 	})
 
 	t.Run("runtime model resolution and image API profiles", func(t *testing.T) {
@@ -307,49 +217,32 @@ func TestModelAndImageAPIProfiles(t *testing.T) {
 				ModelEndpoints: []ModelEndpointSettings{{ID: "route", Provider: provider, APIKey: "secret", Headers: map[string]string{"X-R": "1"}}},
 			}
 			got, err := ResolveRuntimeModel(&cfg, sel)
-			if err != nil || got.Model != "m" || got.APIKey != "secret" || got.Headers["X-R"] != "1" {
-				t.Fatalf("%s resolve failed: %+v, %v", kind, got, err)
-			}
-			if encoded, _ := json.Marshal(sel); strings.Contains(string(encoded), "secret") {
-				t.Fatal("selection serialized credentials")
-			}
+			encoded, _ := json.Marshal(sel)
+			check(t, err == nil && got.Model == "m" && got.APIKey == "secret" && got.Headers["X-R"] == "1" && !strings.Contains(string(encoded), "secret"), "%s resolve: %+v, %v", kind, got, err)
 			got.Headers["X-R"] = "mutated"
-			if cfg.ModelEndpoints[0].Headers["X-R"] != "1" {
-				t.Fatal("resolved headers alias config")
-			}
 			cfg.ModelEndpoints[0].Protocol = "openai-chat-completions"
-			if _, err := ResolveRuntimeModel(&cfg, sel); !errors.Is(err, ErrRuntimeModelProfile) {
-				t.Fatalf("%s accepted incompatible protocol", kind)
-			}
+			_, protoErr := ResolveRuntimeModel(&cfg, sel)
 			cfg.ModelEndpoints[0].Protocol, cfg.ModelEndpoints[0].ProtocolOptions = "", map[string]any{"x": 1}
-			if _, err := ResolveRuntimeModel(&cfg, sel); !errors.Is(err, ErrRuntimeModelProfile) {
-				t.Fatalf("%s accepted protocol options", kind)
-			}
+			_, optErr := ResolveRuntimeModel(&cfg, sel)
+			check(t, cfg.ModelEndpoints[0].Headers["X-R"] == "1" && errors.Is(protoErr, ErrRuntimeModelProfile) && errors.Is(optErr, ErrRuntimeModelProfile), "%s guards failed", kind)
 		}
 		for _, bad := range []CodexRuntimeSettings{{ProfileID: " "}, {ProfileID: "p", Model: "m"}, {ProfileID: "p", Effort: "high"}} {
-			if (RuntimePreferences{Codex: &bad}).Validate() == nil {
-				t.Fatalf("accepted conflicting runtime source: %#v", bad)
-			}
+			check(t, (RuntimePreferences{Codex: &bad}).Validate() != nil, "accepted conflicting runtime source: %#v", bad)
 		}
 
 		imgCfg := &Config{
 			ImageAPIEndpoints: []ImageAPIEndpointSettings{{ID: "shared", Provider: ImageProviderOpenAI, Protocol: ImageProtocolOpenAI, APIKey: "shared-key", BaseURL: "https://images.example/v1"}},
 			ImageAPIProfiles:  []ImageAPIProfileSettings{{ID: "cover", EndpointID: "shared", Model: "cover-m"}, {ID: "comfy", Provider: ImageProviderComfyUI, BaseURL: "http://127.0.0.1:8188"}},
 		}
-		if cover, err := ResolveImageAPIProfile(imgCfg, "cover"); err != nil || cover.APIKey != "shared-key" || cover.BaseURL != "https://images.example/v1" || cover.Model != "cover-m" {
-			t.Fatalf("resolved cover = %#v, %v", cover, err)
-		}
-		if draft, err := ResolveImageAPIProfileEndpointDraft(imgCfg, ImageAPIEndpointSettings{ID: "shared", Provider: ImageProviderOpenAI, Protocol: ImageProtocolOpenAI, BaseURL: "https://new.example/v1", APIKey: "new-key"}, ImageAPIProfileSettings{ID: "cover", EndpointID: "shared", Model: "cover-m"}); err != nil || draft.BaseURL != "https://new.example/v1" || draft.APIKey != "new-key" {
-			t.Fatalf("endpoint draft = %#v, %v", draft, err)
-		}
-		comfyDraft := ImageAPIProfileSettings{ID: "comfy", Provider: ImageProviderComfyUI}
-		comfyEP := ImageAPIEndpointSettings{Provider: ImageProviderComfyUI}
-		if conn, err := ResolveImageAPIConnectionEndpointDraft(imgCfg, comfyEP, comfyDraft); err != nil || conn.Protocol != ImageProtocolComfyUI || conn.ComfyUI.WorkflowMode != ComfyUIWorkflowRemote {
-			t.Fatalf("connection draft = %#v, %v", conn, err)
-		}
-		if _, err := ResolveImageAPIProfileEndpointDraft(imgCfg, comfyEP, comfyDraft); !errors.Is(err, ErrComfyUIWorkflowMissing) {
-			t.Fatalf("generation draft without workflow = %v", err)
-		}
+		cover, err := ResolveImageAPIProfile(imgCfg, "cover")
+		draft, dErr := ResolveImageAPIProfileEndpointDraft(imgCfg, ImageAPIEndpointSettings{ID: "shared", Provider: ImageProviderOpenAI, Protocol: ImageProtocolOpenAI, BaseURL: "https://new.example/v1", APIKey: "new-key"}, ImageAPIProfileSettings{ID: "cover", EndpointID: "shared", Model: "cover-m"})
+		comfyDraft, comfyEP := ImageAPIProfileSettings{ID: "comfy", Provider: ImageProviderComfyUI}, ImageAPIEndpointSettings{Provider: ImageProviderComfyUI}
+		conn, cErr := ResolveImageAPIConnectionEndpointDraft(imgCfg, comfyEP, comfyDraft)
+		_, gErr := ResolveImageAPIProfileEndpointDraft(imgCfg, comfyEP, comfyDraft)
+		check(t, err == nil && cover.APIKey == "shared-key" && cover.BaseURL == "https://images.example/v1" && cover.Model == "cover-m" &&
+			dErr == nil && draft.BaseURL == "https://new.example/v1" && draft.APIKey == "new-key" &&
+			cErr == nil && conn.Protocol == ImageProtocolComfyUI && conn.ComfyUI.WorkflowMode == ComfyUIWorkflowRemote &&
+			errors.Is(gErr, errComfyUIWorkflowMissing), "image API draft/connection mismatch")
 		workflow := `{"1":{"class_type":"Example","inputs":{"seed":9007199254740993}}}`
 		comfyProf := ImageAPIProfileSettings{
 			ID: "comfy", Provider: ImageProviderComfyUI,
@@ -358,13 +251,11 @@ func TestModelAndImageAPIProfiles(t *testing.T) {
 				Bindings: &ComfyUIBindings{Prompt: &ComfyUIInputBinding{NodeID: " 2 ", InputName: " text "}, Count: &ComfyUIInputBinding{NodeID: "4", InputName: "batch_size"}},
 			},
 		}
-		if resolved, err := ResolveImageAPIProfile(&Config{DefaultImageAPIProfileID: "comfy", ImageAPIProfiles: []ImageAPIProfileSettings{comfyProf}}, ""); err != nil || resolved.ComfyUI.Bindings.Prompt.NodeID != "2" || resolved.ComfyUI.Bindings.Prompt.InputName != "text" {
-			t.Fatalf("resolved ComfyUI = %#v, %v", resolved.ComfyUI, err)
-		}
+		resolved, rErr := ResolveImageAPIProfile(&Config{DefaultImageAPIProfileID: "comfy", ImageAPIProfiles: []ImageAPIProfileSettings{comfyProf}}, "")
 		comfyPath := filepath.Join(t.TempDir(), "comfy.toml")
 		_ = WriteSettingsFile(comfyPath, Settings{ImageAPIProfiles: []ImageAPIProfileSettings{comfyProf}})
-		if loaded, err := ReadSettingsFile(comfyPath); err != nil || len(loaded.ImageAPIProfiles) != 1 || loaded.ImageAPIProfiles[0].ComfyUI.Workflow != workflow || loaded.ImageAPIProfiles[0].ComfyUI.Bindings.Count.InputName != "batch_size" {
-			t.Fatalf("reloaded ComfyUI = %#v, %v", loaded.ImageAPIProfiles, err)
-		}
+		loaded, lErr := ReadSettingsFile(comfyPath)
+		check(t, rErr == nil && resolved.ComfyUI.Bindings.Prompt.NodeID == "2" && resolved.ComfyUI.Bindings.Prompt.InputName == "text" &&
+			lErr == nil && len(loaded.ImageAPIProfiles) == 1 && loaded.ImageAPIProfiles[0].ComfyUI.Workflow == workflow && loaded.ImageAPIProfiles[0].ComfyUI.Bindings.Count.InputName == "batch_size", "ComfyUI roundtrip failed")
 	})
 }

@@ -6,7 +6,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +13,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -32,6 +32,36 @@ const (
 	v09MaxLineBytes  = 64 << 20
 )
 
+type (
+	v09SessionHeader struct {
+		IncarnationID         string                     `json:"incarnation_id"`
+		Title                 *string                    `json:"title,omitempty"`
+		CreatedAt             time.Time                  `json:"created_at,omitempty"`
+		UpdatedAt             time.Time                  `json:"updated_at,omitempty"`
+		RuntimeConfig         *conversationconfig.Config `json:"runtime_config,omitempty"`
+		RuntimeConfigRevision uint64                     `json:"runtime_config_revision,omitempty"`
+	}
+	v09DisplayPatch struct {
+		TargetRecordID string          `json:"target_record_id"`
+		Status         *string         `json:"status,omitempty"`
+		Result         *string         `json:"result,omitempty"`
+		Ask            *AskInteraction `json:"ask,omitempty"`
+		ContentAppend  string          `json:"content_append,omitempty"`
+		ArgsAppend     string          `json:"args_append,omitempty"`
+		CreatedAt      time.Time       `json:"created_at,omitempty"`
+	}
+	v09RecordEnvelope struct {
+		Type      string            `json:"type"`
+		RecordID  string            `json:"record_id"`
+		TargetID  string            `json:"target_id"`
+		Status    string            `json:"status"`
+		UpdatedAt time.Time         `json:"updated_at"`
+		ActiveID  string            `json:"active_id"`
+		Journal   string            `json:"journal"`
+		Records   []json.RawMessage `json:"records"`
+	}
+)
+
 func hasLegacyV09Files(dir string) bool {
 	for _, pat := range []string{"*.jsonl", filepath.Join("children", "*.manifest.json")} {
 		if m, err := filepath.Glob(filepath.Join(dir, pat)); err == nil && len(m) > 0 {
@@ -45,13 +75,10 @@ func hasLegacyV09Files(dir string) bool {
 // maybeMigrateV09Dir performs a one-shot, backed-up, retryable migration from
 // v0.9.0 JSONL session files (and children/*.jsonl) into sessions.db.
 func maybeMigrateV09Dir(dir, dbPath string) error {
-	if _, err := os.Stat(dbPath); err == nil {
+	if _, err := os.Stat(dbPath); err == nil || (errors.Is(err, os.ErrNotExist) && !hasLegacyV09Files(dir)) {
 		return nil
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
-	}
-	if !hasLegacyV09Files(dir) {
-		return nil
 	}
 	migratingPath := dbPath + ".migrating"
 	cleanupTemp := func() {
@@ -60,21 +87,16 @@ func maybeMigrateV09Dir(dir, dbPath string) error {
 		}
 	}
 	cleanupTemp()
-
 	tempDB, err := openRawSessionDB(dir, migratingPath)
 	if err != nil {
 		cleanupTemp()
 		return fmt.Errorf("create migrating sessions.db: %w", err)
 	}
-	ctx := context.Background()
-	migratedSessions, migratedChildren := 0, 0
+	ctx, migratedSessions, migratedChildren := context.Background(), 0, 0
 	err = tempDB.withWriteTx(ctx, func(conn *sql.Conn) error {
 		if raw, err := os.ReadFile(filepath.Join(dir, "active.json")); err == nil {
-			var state struct {
-				ActiveID string `json:"active_id"`
-			}
-			if json.Unmarshal(raw, &state) == nil && strings.TrimSpace(state.ActiveID) != "" {
-				if _, err := conn.ExecContext(ctx, `INSERT OR REPLACE INTO store_state(key, value) VALUES ('active_id', ?)`, strings.TrimSpace(state.ActiveID)); err != nil {
+			if st, err := decodeJSON[v09RecordEnvelope](raw); err == nil && strings.TrimSpace(st.ActiveID) != "" {
+				if _, err := conn.ExecContext(ctx, `INSERT OR REPLACE INTO store_state(key, value) VALUES ('active_id', ?)`, strings.TrimSpace(st.ActiveID)); err != nil {
 					return err
 				}
 			}
@@ -88,18 +110,14 @@ func maybeMigrateV09Dir(dir, dbPath string) error {
 			id := strings.TrimSuffix(filepath.Base(path), ".jsonl")
 			if err := validateSessionID(id); err != nil {
 				slog.Warn("[agents/session] skipping non-session jsonl during v0.9.0 migration", "path", path, "error", err)
-				continue
-			}
-			if err := importV09SessionFileTx(ctx, conn, id, path); err != nil {
+			} else if err := importV09SessionFileTx(ctx, conn, id, path); err != nil {
 				slog.Warn("[agents/session] skipped unreadable v0.9.0 session during migration", "session_id", id, "path", path, "error", err)
-				continue
+			} else {
+				migratedSessions++
 			}
-			migratedSessions++
 		}
-		if childrenDir := filepath.Join(dir, "children"); func() bool { info, err := os.Stat(childrenDir); return err == nil && info.IsDir() }() {
-			if migratedChildren, err = importV09ChildrenDirTx(ctx, conn, childrenDir); err != nil {
-				return err
-			}
+		if migratedChildren, err = importV09ChildrenDirTx(ctx, conn, filepath.Join(dir, "children")); err != nil {
+			return err
 		}
 		_, err = conn.ExecContext(ctx, `INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('migrated_from_v0_9', ?)`, time.Now().UTC().Format(time.RFC3339Nano))
 		return err
@@ -110,7 +128,6 @@ func maybeMigrateV09Dir(dir, dbPath string) error {
 	}
 	_ = os.Remove(migratingPath + "-wal")
 	_ = os.Remove(migratingPath + "-shm")
-
 	backupDir, err := backupLegacyV09Files(dir)
 	if err != nil {
 		cleanupTemp()
@@ -120,19 +137,17 @@ func maybeMigrateV09Dir(dir, dbPath string) error {
 		cleanupTemp()
 		return fmt.Errorf("publish migrated sessions.db: %w", err)
 	}
-	removeMigratedV09Files(dir)
-	slog.Info("[agents/session] migrated v0.9.0 sessions to SQLite",
-		"dir", dir, "sessions", migratedSessions, "children", migratedChildren, "backup_dir", backupDir)
-	return nil
-}
-
-func bumpV09CtxRev(cur *uint64, recRev, delta uint64) uint64 {
-	if recRev > *cur {
-		*cur = recRev
-	} else {
-		*cur += delta
+	entries, _ := os.ReadDir(dir)
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() && name == "children" {
+			_ = os.RemoveAll(filepath.Join(dir, name))
+		} else if !entry.IsDir() && (name == "active.json" || slices.ContainsFunc([]string{".jsonl", ".idx.json", ".idx.json.current", ".lock"}, func(sfx string) bool { return strings.HasSuffix(name, sfx) })) {
+			_ = os.Remove(filepath.Join(dir, name))
+		}
 	}
-	return *cur
+	slog.Info("[agents/session] migrated v0.9.0 sessions to SQLite", "dir", dir, "sessions", migratedSessions, "children", migratedChildren, "backup_dir", backupDir)
+	return nil
 }
 
 func importV09SessionFileTx(ctx context.Context, conn *sql.Conn, id, filePath string) error {
@@ -141,366 +156,198 @@ func importV09SessionFileTx(ctx context.Context, conn *sql.Conn, id, filePath st
 		return err
 	}
 	type v09AgentStream struct {
+		ck        string
 		key       agentsession.Key
 		records   []agentsession.Record
 		afterSeqs []int64
 	}
-	type v09KVRecord struct {
-		revision uint64
-		value    json.RawMessage
-	}
 	now := time.Now().UTC()
-	var (
-		title, incarnation     = defaultSessionTitle, newSessionJournalIncarnationID()
-		createdAt, updatedAt   = now, now
-		runtimeCfg             *conversationconfig.Config
-		runtimeCfgRev, ctxRev  uint64
-		clearAfterSeq          int64
-		pendingIntr            *Interruption
-		displaySeqByID         = make(map[string]int64)
-		agentStreams           = make(map[string]*v09AgentStream)
-		agentKeyOrder, kvOrder []string
-		kvRecords              = make(map[string]v09KVRecord)
-	)
-	if _, err := conn.ExecContext(ctx, `
-		INSERT INTO sessions (
-			id, incarnation, title, parent_session_id, branch_entry_id,
-			runtime_config_json, runtime_config_revision, context_revision,
-			clear_after_seq, pending_interrupt_json, created_at, updated_at
-		) VALUES (?, ?, ?, '', '', '', 0, 0, 0, '', ?, ?)
-	`, id, incarnation, title, createdAt.UnixNano(), updatedAt.UnixNano()); err != nil {
+	header := sessionHeaderRow{ID: id, Incarnation: newID("journal-"), Title: defaultSessionTitle, CreatedAt: now, UpdatedAt: now}
+	if err := upsertSessionHeaderTx(ctx, conn, header); err != nil {
 		return err
 	}
-	advanceTime := func(ts time.Time) {
+	displaySeqByID, agentStreams := map[string]int64{}, []*v09AgentStream(nil)
+	advanceTime := func(ts time.Time) time.Time {
 		if ts.IsZero() {
-			return
+			return header.UpdatedAt
 		}
-		if createdAt.Equal(now) || ts.Before(createdAt) {
-			createdAt = ts
+		if header.CreatedAt.Equal(now) || ts.Before(header.CreatedAt) {
+			header.CreatedAt = ts
 		}
-		if ts.After(updatedAt) {
-			updatedAt = ts
+		if ts.After(header.UpdatedAt) {
+			header.UpdatedAt = ts
 		}
+		return ts
 	}
-
+	bumpRev := func(recRev, delta uint64) uint64 {
+		header.ContextRevision = max(recRev, header.ContextRevision+delta)
+		return header.ContextRevision
+	}
 	for index, raw := range payloads {
-		var typed struct {
-			Type string `json:"type"`
-		}
-		if json.Unmarshal(raw, &typed) != nil {
+		env, decErr := decodeJSON[v09RecordEnvelope](raw)
+		if decErr != nil {
 			continue
 		}
-		if index == 0 && typed.Type == "session" {
-			var hdr struct {
-				IncarnationID         string                     `json:"incarnation_id"`
-				Title                 string                     `json:"title"`
-				CreatedAt             time.Time                  `json:"created_at"`
-				UpdatedAt             time.Time                  `json:"updated_at"`
-				RuntimeConfig         *conversationconfig.Config `json:"runtime_config"`
-				RuntimeConfigRevision uint64                     `json:"runtime_config_revision"`
-			}
-			if json.Unmarshal(raw, &hdr) == nil {
-				if v := strings.TrimSpace(hdr.IncarnationID); v != "" {
-					incarnation = v
+		var writeErr error
+		switch {
+		case (index == 0 && env.Type == "session") || env.Type == "session_patch" || env.Type == "session_patch_v2":
+			if hdr, err := decodeJSON[v09SessionHeader](raw); err == nil {
+				if hdr.Title != nil {
+					header.Title = firstNonEmpty(*hdr.Title, header.Title)
 				}
-				if v := strings.TrimSpace(hdr.Title); v != "" {
-					title = v
+				if index == 0 && env.Type == "session" {
+					header.Incarnation = firstNonEmpty(hdr.IncarnationID, header.Incarnation)
+					if !hdr.CreatedAt.IsZero() {
+						header.CreatedAt, header.UpdatedAt = hdr.CreatedAt.UTC(), hdr.CreatedAt.UTC()
+					}
 				}
-				if !hdr.CreatedAt.IsZero() {
-					createdAt, updatedAt = hdr.CreatedAt.UTC(), hdr.CreatedAt.UTC()
-				}
-				if hdr.UpdatedAt.After(updatedAt) {
-					updatedAt = hdr.UpdatedAt.UTC()
-				}
-				if hdr.RuntimeConfig != nil && hdr.RuntimeConfigRevision > 0 {
-					runtimeCfg, runtimeCfgRev = cloneConfigPtr(hdr.RuntimeConfig), hdr.RuntimeConfigRevision
+				advanceTime(hdr.UpdatedAt.UTC())
+				if hdr.RuntimeConfig != nil && hdr.RuntimeConfigRevision > header.RuntimeConfigRevision {
+					header.RuntimeConfig, header.RuntimeConfigRevision = cloneConfigPtr(hdr.RuntimeConfig), hdr.RuntimeConfigRevision
 				}
 			}
-			continue
-		}
-
-		switch typed.Type {
-		case "":
-			var msg agentschema.Message
-			if json.Unmarshal(raw, &msg) != nil || validateRawMessage(0, &msg) != nil {
-				continue
+		case env.Type == "":
+			if msg, err := decodeJSON[agentschema.Message](raw); err == nil && validateRawMessage(0, &msg) == nil {
+				header.ContextRevision++
+				ts := advanceTime(header.UpdatedAt.Add(time.Millisecond))
+				header.Title = maybeDeriveTitle(header.Title, &msg, "")
+				writeErr = insertMessageEntry(ctx, conn, id, entryKindMessage, &msg, MessageMetadata{ContextRevision: header.ContextRevision}, "", ts)
 			}
-			ctxRev++
-			ts := updatedAt.Add(time.Millisecond)
-			advanceTime(ts)
-			title = maybeDeriveTitle(title, &msg, "")
-			if err := insertMessageEntry(ctx, conn, id, entryKindMessage, &msg, MessageMetadata{ContextRevision: ctxRev}, "", ts); err != nil {
-				return err
+		case env.Type == entryKindMessage || env.Type == entryKindContextMessage:
+			if rec, err := decodeJSON[messageEntryPayload](raw); err == nil {
+				rec.ContextRevision = bumpRev(rec.ContextRevision, 1)
+				commitHash := ""
+				if rec.AgentCommandID != "" && rec.AgentOperationID != "" && rec.AgentCycle > 0 {
+					commitHash, _ = domainMessageHash(rec.Message, rec.MessageMetadata)
+				}
+				writeErr = insertMessageEntry(ctx, conn, id, env.Type, &rec.Message, rec.MessageMetadata, commitHash, advanceTime(rec.CreatedAt))
 			}
-
-		case entryKindMessage, entryKindContextMessage:
-			var rec messageEntryPayload
-			if json.Unmarshal(raw, &rec) != nil {
-				continue
+		case env.Type == entryKindContextBatch:
+			if batch, err := decodeJSON[contextBatchPayload](raw); err == nil {
+				batch.ContextRevision = bumpRev(batch.ContextRevision, uint64(len(batch.Messages)))
+				writeErr = insertContextBatchEntryTx(ctx, conn, id, batch, advanceTime(batch.CreatedAt))
 			}
-			rec.ContextRevision = bumpV09CtxRev(&ctxRev, rec.ContextRevision, 1)
-			ts := nonZeroTime(rec.CreatedAt, updatedAt)
-			advanceTime(ts)
-			commitHash := ""
-			if rec.AgentCommandID != "" && rec.AgentOperationID != "" && rec.AgentCycle > 0 {
-				if h, err := domainMessageHash(rec.Message, rec.MessageMetadata); err == nil {
-					commitHash = h
+		case env.Type == entryKindClear:
+			if marker, err := decodeJSON[clearEntryPayload](raw); err == nil {
+				marker.ContextRevision = bumpRev(marker.ContextRevision, 1)
+				header.ClearAfterSeq, writeErr = insertClearEntryTx(ctx, conn, id, marker, advanceTime(marker.CreatedAt))
+			}
+		case env.Type == entryKindDisplay:
+			if ev, err := decodeJSON[DisplayEvent](raw); err == nil && strings.TrimSpace(ev.Role) != "" {
+				ev.CreatedAt = advanceTime(ev.CreatedAt)
+				if seq, err := insertDisplayEntryTx(ctx, conn, id, ev, env.RecordID); err != nil {
+					writeErr = err
+				} else if env.RecordID != "" {
+					displaySeqByID[env.RecordID] = seq
 				}
 			}
-			if err := insertMessageEntry(ctx, conn, id, typed.Type, &rec.Message, rec.MessageMetadata, commitHash, ts); err != nil {
-				return err
-			}
-
-		case entryKindContextBatch:
-			var batch contextBatchPayload
-			if json.Unmarshal(raw, &batch) != nil {
-				continue
-			}
-			batch.ContextRevision = bumpV09CtxRev(&ctxRev, batch.ContextRevision, uint64(len(batch.Messages)))
-			ts := nonZeroTime(batch.CreatedAt, updatedAt)
-			advanceTime(ts)
-			if err := insertContextBatchEntryTx(ctx, conn, id, batch, ts); err != nil {
-				return err
-			}
-
-		case entryKindClear:
-			var marker clearEntryPayload
-			if json.Unmarshal(raw, &marker) != nil {
-				continue
-			}
-			marker.ContextRevision = bumpV09CtxRev(&ctxRev, marker.ContextRevision, 1)
-			ts := nonZeroTime(marker.CreatedAt, updatedAt)
-			advanceTime(ts)
-			seq, err := insertClearEntryTx(ctx, conn, id, marker, ts)
-			if err != nil {
-				return err
-			}
-			clearAfterSeq = seq
-
-		case entryKindDisplay:
-			var rec struct {
-				RecordID string `json:"record_id"`
-				DisplayEvent
-			}
-			if json.Unmarshal(raw, &rec) != nil || strings.TrimSpace(rec.Role) == "" {
-				continue
-			}
-			ts := nonZeroTime(rec.CreatedAt, updatedAt)
-			advanceTime(ts)
-			rec.DisplayEvent.CreatedAt = ts
-			encoded, err := json.Marshal(rec.DisplayEvent)
-			if err != nil {
-				return err
-			}
-			entryID := strings.TrimSpace(rec.ID)
-			if entryID == "" {
-				entryID = strings.TrimSpace(rec.RecordID)
-			}
-			if entryID == "" {
-				entryID = newDisplayRecordID()
-			}
-			seq, err := insertSessionEntry(ctx, conn, entryInsert{
-				SessionID: id, EntryID: entryID, Kind: entryKindDisplay, Role: rec.Role, RunID: rec.RunID,
-				Cycle: rec.AgentCycle, BatchSeq: -1, IsVisible: true, SearchText: displaySearchText(rec.DisplayEvent),
-				PayloadJSON: string(encoded), CreatedAt: ts,
-			})
-			if err != nil {
-				return err
-			}
-			if rec.RecordID != "" {
-				displaySeqByID[rec.RecordID] = seq
-			}
-
-		case "display_patch":
-			var patch struct {
-				TargetRecordID string          `json:"target_record_id"`
-				Status         *string         `json:"status,omitempty"`
-				Ask            *AskInteraction `json:"ask,omitempty"`
-				Result         *string         `json:"result,omitempty"`
-				ContentAppend  string          `json:"content_append,omitempty"`
-				ArgsAppend     string          `json:"args_append,omitempty"`
-				CreatedAt      time.Time       `json:"created_at,omitempty"`
-			}
-			if json.Unmarshal(raw, &patch) != nil || patch.TargetRecordID == "" {
-				continue
-			}
-			advanceTime(patch.CreatedAt)
-			targetSeq, ok := displaySeqByID[patch.TargetRecordID]
-			if !ok {
-				continue
-			}
-			var curJSON string
-			var display DisplayEvent
-			if conn.QueryRowContext(ctx, `SELECT payload_json FROM session_entries WHERE seq = ?`, targetSeq).Scan(&curJSON) != nil || json.Unmarshal([]byte(curJSON), &display) != nil {
-				continue
-			}
-			if patch.Status != nil {
-				display.Status = *patch.Status
-			}
-			if patch.Ask != nil {
-				display.Ask = cloneAskInteraction(patch.Ask)
-			}
-			if patch.Result != nil {
-				display.Result = *patch.Result
-			}
-			display.Content += patch.ContentAppend
-			display.Args += patch.ArgsAppend
-			updated, err := json.Marshal(display)
-			if err != nil {
-				return err
-			}
-			if _, err := conn.ExecContext(ctx, `UPDATE session_entries SET payload_json = ?, search_text = ? WHERE seq = ?`,
-				string(updated), displaySearchText(display), targetSeq); err != nil {
-				return err
-			}
-
-		case "session_patch", "session_patch_v2":
-			var patch struct {
-				Title                 *string                    `json:"title,omitempty"`
-				RuntimeConfig         *conversationconfig.Config `json:"runtime_config,omitempty"`
-				RuntimeConfigRevision uint64                     `json:"runtime_config_revision,omitempty"`
-				UpdatedAt             time.Time                  `json:"updated_at,omitempty"`
-			}
-			if json.Unmarshal(raw, &patch) == nil {
-				if patch.Title != nil && strings.TrimSpace(*patch.Title) != "" {
-					title = strings.TrimSpace(*patch.Title)
-				}
-				if patch.RuntimeConfig != nil && patch.RuntimeConfigRevision > runtimeCfgRev {
-					runtimeCfg, runtimeCfgRev = cloneConfigPtr(patch.RuntimeConfig), patch.RuntimeConfigRevision
-				}
-				advanceTime(patch.UpdatedAt)
-			}
-
-		case "interrupt":
-			var intr struct{ Interruption }
-			if json.Unmarshal(raw, &intr) == nil && intr.ID != "" {
+		case env.Type == "display_patch":
+			writeErr = applyV09DisplayPatchTx(ctx, conn, raw, displaySeqByID, advanceTime)
+		case env.Type == "interrupt":
+			if intr, err := decodeJSON[Interruption](raw); err == nil && intr.ID != "" {
 				if intr.Status == InterruptionPending {
-					pendingIntr = clonePtrVal(&intr.Interruption)
+					header.PendingInterrupt = &intr
 				}
 				advanceTime(intr.CreatedAt)
 			}
-
-		case "interruption_patch":
-			var patch struct {
-				TargetID  string    `json:"target_id"`
-				Status    string    `json:"status"`
-				UpdatedAt time.Time `json:"updated_at"`
+		case env.Type == "interruption_patch":
+			if header.PendingInterrupt != nil && header.PendingInterrupt.ID == env.TargetID && env.Status == InterruptionResolved {
+				header.PendingInterrupt = nil
 			}
-			if json.Unmarshal(raw, &patch) == nil {
-				if pendingIntr != nil && pendingIntr.ID == patch.TargetID && patch.Status == InterruptionResolved {
-					pendingIntr = nil
-				}
-				advanceTime(patch.UpdatedAt)
-			}
-
-		case "platform_session":
-			var rec struct {
+			advanceTime(env.UpdatedAt)
+		case env.Type == "platform_session":
+			if kv, err := decodeJSON[struct {
 				Key   string          `json:"key"`
 				Value json.RawMessage `json:"value"`
+			}](raw); err == nil && kv.Key != "" && json.Valid(kv.Value) {
+				_, writeErr = conn.ExecContext(ctx, `INSERT INTO session_kv_records (session_id, key, revision, value_json, updated_at) VALUES (?, ?, 1, ?, ?) ON CONFLICT(session_id, key) DO UPDATE SET revision = revision + 1, value_json = excluded.value_json, updated_at = excluded.updated_at`,
+					id, kv.Key, string(kv.Value), header.UpdatedAt.UnixNano())
 			}
-			if json.Unmarshal(raw, &rec) == nil && rec.Key != "" && json.Valid(rec.Value) {
-				existing, ok := kvRecords[rec.Key]
-				if !ok {
-					kvOrder = append(kvOrder, rec.Key)
+		case env.Type == externaljournal.RecordType:
+			if ext, err := decodeJSON[externaljournal.Record](raw); err == nil {
+				advanceTime(ext.CreatedAt)
+				writeErr = insertExternalRecordTx(ctx, conn, id, ext, "")
+			}
+		case env.Type == sessionjournal.RecordType:
+			if je, err := decodeJSON[sessionjournal.Envelope](raw); err == nil {
+				if ck, err := agentsession.CanonicalKey(je.Key); err == nil {
+					if je.Deleted {
+						agentStreams = slices.DeleteFunc(agentStreams, func(s *v09AgentStream) bool { return s.ck == ck })
+						continue
+					}
+					idx := slices.IndexFunc(agentStreams, func(s *v09AgentStream) bool { return s.ck == ck })
+					if idx < 0 {
+						agentStreams, idx = append(agentStreams, &v09AgentStream{ck: ck, key: je.Key}), len(agentStreams)
+					}
+					afterSeq, _, _ := queryScalar[int64](ctx, conn, `SELECT COALESCE(MAX(seq), 0) FROM session_entries WHERE session_id = ?`, id)
+					st := agentStreams[idx]
+					st.records, st.afterSeqs = append(st.records, agentsession.Record{Kind: je.Kind, Version: je.Version, Data: sanitizeMigratedAgentRecordData(je.Kind, je.Data)}), append(st.afterSeqs, afterSeq)
 				}
-				kvRecords[rec.Key] = v09KVRecord{revision: existing.revision + 1, value: append(json.RawMessage(nil), rec.Value...)}
 			}
-
-		case externaljournal.RecordType:
-			var ext externaljournal.Record
-			if json.Unmarshal(raw, &ext) != nil {
-				continue
-			}
-			advanceTime(ext.CreatedAt)
-			if err := insertExternalRecordTx(ctx, conn, id, ext); err != nil {
-				return err
-			}
-
-		case sessionjournal.RecordType:
-			var env sessionjournal.Envelope
-			if json.Unmarshal(raw, &env) != nil {
-				continue
-			}
-			ck, err := agentsession.CanonicalKey(env.Key)
-			if err != nil {
-				continue
-			}
-			if env.Deleted {
-				delete(agentStreams, ck)
-				continue
-			}
-			stream := agentStreams[ck]
-			if stream == nil {
-				stream = &v09AgentStream{key: env.Key}
-				agentStreams[ck] = stream
-				agentKeyOrder = append(agentKeyOrder, ck)
-			}
-			var afterSeq int64
-			_ = conn.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0) FROM session_entries WHERE session_id = ?`, id).Scan(&afterSeq)
-			stream.records = append(stream.records, agentsession.Record{
-				Kind: env.Kind, Version: env.Version, Data: sanitizeMigratedAgentRecordData(env.Kind, env.Data),
-			})
-			stream.afterSeqs = append(stream.afterSeqs, afterSeq)
+		}
+		if writeErr != nil {
+			return writeErr
 		}
 	}
-
-	cfgJSON, intrJSON := "", ""
-	if runtimeCfg != nil && runtimeCfgRev > 0 {
-		raw, err := json.Marshal(runtimeCfg)
-		if err != nil {
-			return err
-		}
-		cfgJSON = string(raw)
-	}
-	if pendingIntr != nil && pendingIntr.Status == InterruptionPending {
-		raw, err := json.Marshal(pendingIntr)
-		if err != nil {
-			return err
-		}
-		intrJSON = string(raw)
-	}
-	if _, err := conn.ExecContext(ctx, `
-		UPDATE sessions
-		SET incarnation = ?, title = ?, runtime_config_json = ?, runtime_config_revision = ?,
-		    context_revision = ?, clear_after_seq = ?, pending_interrupt_json = ?, created_at = ?, updated_at = ?
-		WHERE id = ?
-	`, incarnation, title, cfgJSON, int64(runtimeCfgRev), int64(ctxRev), clearAfterSeq, intrJSON,
-		createdAt.UnixNano(), updatedAt.UnixNano(), id); err != nil {
+	if err := upsertSessionHeaderTx(ctx, conn, header); err != nil {
 		return err
 	}
-	for _, k := range kvOrder {
-		rec := kvRecords[k]
-		if _, err := conn.ExecContext(ctx, `INSERT INTO session_kv_records (session_id, key, revision, value_json, updated_at) VALUES (?, ?, ?, ?, ?)`,
-			id, k, int64(rec.revision), string(rec.value), updatedAt.UnixNano()); err != nil {
-			return err
-		}
-	}
-	for _, ck := range agentKeyOrder {
-		if stream := agentStreams[ck]; stream != nil && len(stream.records) > 0 {
-			if _, err := appendAgentRecordsWithSeqTx(ctx, conn, stream.key, ck, id, false, true, 0, stream.records, stream.afterSeqs); err != nil {
-				slog.Warn("[agents/session] skipped incompatible v0.9.0 embedded agent stream", "session_id", id, "key", ck, "error", err)
+	for _, stream := range agentStreams {
+		if len(stream.records) > 0 {
+			if _, err := appendAgentRecordsWithSeqTx(ctx, conn, stream.key, stream.ck, id, false, 0, stream.records, stream.afterSeqs); err != nil {
+				slog.Warn("[agents/session] skipped incompatible v0.9.0 embedded agent stream", "session_id", id, "key", stream.ck, "error", err)
 			}
 		}
 	}
 	return nil
 }
 
-// sanitizeMigratedAgentRecordData strips legacy Elision SourceHash fields cleanly
-// during v0.9.0 -> SQLite migration so migrated elision records never carry stale hashes.
+func applyV09DisplayPatchTx(ctx context.Context, conn *sql.Conn, raw json.RawMessage, displaySeqByID map[string]int64, advanceTime func(time.Time) time.Time) error {
+	patch, err := decodeJSON[v09DisplayPatch](raw)
+	if err != nil || patch.TargetRecordID == "" {
+		return nil
+	}
+	advanceTime(patch.CreatedAt)
+	targetSeq, ok := displaySeqByID[patch.TargetRecordID]
+	if !ok {
+		return nil
+	}
+	curJSON, found, err := queryScalar[string](ctx, conn, `SELECT payload_json FROM session_entries WHERE seq = ?`, targetSeq)
+	display, decErr := decodeJSONString[DisplayEvent](curJSON)
+	if err != nil || !found || decErr != nil {
+		return nil
+	}
+	if patch.Status != nil {
+		display.Status = *patch.Status
+	}
+	if patch.Ask != nil {
+		display.Ask = patch.Ask
+	}
+	if patch.Result != nil {
+		display.Result = *patch.Result
+	}
+	display.Content, display.Args = display.Content+patch.ContentAppend, display.Args+patch.ArgsAppend
+	updated, err := encodeJSONString(display)
+	if err != nil {
+		return err
+	}
+	_, err = conn.ExecContext(ctx, `UPDATE session_entries SET payload_json = ?, search_text = ? WHERE seq = ?`, updated, displaySearchText(display), targetSeq)
+	return err
+}
+
 func sanitizeMigratedAgentRecordData(kind string, data json.RawMessage) json.RawMessage {
 	if kind == "session.capability_set" {
-		var p capabilityPayload
-		var elision agenthistory.ElisionRecord
-		if json.Unmarshal(data, &p) == nil && p.Capability == agenthistory.ElisionCapability && json.Unmarshal(p.State, &elision) == nil {
-			if cleanState, err := json.Marshal(elision); err == nil {
-				p.State = cleanState
-				if reencoded, err := json.Marshal(p); err == nil {
-					return reencoded
+		if p, err := decodeJSON[capabilityPayload](data); err == nil && p.Capability == agenthistory.ElisionCapability {
+			if elision, err := decodeJSON[agenthistory.ElisionRecord](p.State); err == nil {
+				if clean, err := json.Marshal(elision); err == nil {
+					if reencoded, err := json.Marshal(capabilityPayload{Capability: p.Capability, State: clean}); err == nil {
+						return reencoded
+					}
 				}
 			}
 		}
 	}
-	return append(json.RawMessage(nil), data...)
+	return data
 }
 
 func importV09ChildrenDirTx(ctx context.Context, conn *sql.Conn, childrenDir string) (int, error) {
@@ -511,45 +358,27 @@ func importV09ChildrenDirTx(ctx context.Context, conn *sql.Conn, childrenDir str
 	sort.Strings(manifests)
 	imported := 0
 	for _, manifestPath := range manifests {
-		if ctx != nil && ctx.Err() != nil {
-			return imported, ctx.Err()
-		}
 		raw, err := os.ReadFile(manifestPath)
-		if err != nil {
-			continue
-		}
-		var manifest struct {
+		m, decErr := decodeJSON[struct {
 			Version   int              `json:"version"`
 			KeySHA256 string           `json:"key_sha256"`
 			Key       agentsession.Key `json:"key"`
-		}
-		if json.Unmarshal(raw, &manifest) != nil || manifest.Version != 2 {
+		}](raw)
+		if err != nil || decErr != nil || m.Version != 2 {
 			continue
 		}
-		key, err := agentsession.NormalizeKey(manifest.Key)
-		if err != nil {
-			continue
-		}
-		ck, err := agentsession.CanonicalKey(key)
-		if err != nil {
-			continue
-		}
-		digest := sha256.Sum256([]byte(ck))
-		hexDigest := hex.EncodeToString(digest[:])
-		if manifest.KeySHA256 != hexDigest || filepath.Base(manifestPath) != hexDigest+".manifest.json" {
-			continue
-		}
-		lines, err := readV09JournalPayloads(filepath.Join(childrenDir, hexDigest+".jsonl"))
-		if err != nil || len(lines) == 0 {
+		key, ck, err := normalizeAgentKey(m.Key)
+		hexDigest := fmt.Sprintf("%x", sha256.Sum256([]byte(ck)))
+		lines, lineErr := readV09JournalPayloads(filepath.Join(childrenDir, hexDigest+".jsonl"))
+		if err != nil || lineErr != nil || m.KeySHA256 != hexDigest || filepath.Base(manifestPath) != hexDigest+".manifest.json" {
 			continue
 		}
 		var records []agentsession.Record
 		for _, line := range lines {
-			var tx struct {
+			if tx, err := decodeJSON[struct {
 				Version int                   `json:"version"`
 				Records []agentsession.Record `json:"records"`
-			}
-			if json.Unmarshal(line, &tx) == nil && tx.Version == 2 {
+			}](line); err == nil && tx.Version == 2 {
 				for _, rec := range tx.Records {
 					rec.Data = sanitizeMigratedAgentRecordData(rec.Kind, rec.Data)
 					records = append(records, rec)
@@ -559,7 +388,7 @@ func importV09ChildrenDirTx(ctx context.Context, conn *sql.Conn, childrenDir str
 		if len(records) == 0 {
 			continue
 		}
-		if _, err := appendAgentRecordsWithSeqTx(ctx, conn, key, ck, "", true, false, 0, records, nil); err != nil {
+		if _, err := appendAgentRecordsWithSeqTx(ctx, conn, key, ck, "", true, 0, records, nil); err != nil {
 			slog.Warn("[agents/session] skipped unreadable v0.9.0 child session during migration", "key", ck, "error", err)
 			continue
 		}
@@ -584,44 +413,24 @@ func readV09JournalPayloads(filePath string) ([]json.RawMessage, error) {
 		if readErr != nil && !errors.Is(readErr, io.EOF) {
 			return nil, readErr
 		}
-		newlineTerminated := len(line) > 0 && line[len(line)-1] == '\n'
-		trimmed := bytes.TrimRight(line, "\r\n")
-		if len(bytes.TrimSpace(trimmed)) == 0 {
-			if errors.Is(readErr, io.EOF) {
-				break
+		if trimmed := bytes.TrimRight(line, "\r\n"); len(bytes.TrimSpace(trimmed)) != 0 {
+			if !json.Valid(trimmed) {
+				if errors.Is(readErr, io.EOF) && (len(line) == 0 || line[len(line)-1] != '\n') {
+					break
+				}
+				return nil, fmt.Errorf("invalid JSON in v0.9.0 journal %s", filePath)
 			}
-			continue
-		}
-		if !json.Valid(trimmed) {
-			if errors.Is(readErr, io.EOF) && !newlineTerminated {
-				break
+			if env, err := decodeJSON[v09RecordEnvelope](trimmed); err == nil && env.Journal == "denova.conversation.journal" && len(env.Records) > 0 {
+				payloads = append(payloads, env.Records...)
+			} else {
+				payloads = append(payloads, trimmed)
 			}
-			return nil, fmt.Errorf("invalid JSON in v0.9.0 journal %s", filePath)
-		}
-		var env struct {
-			Journal string            `json:"journal"`
-			Records []json.RawMessage `json:"records"`
-		}
-		if json.Unmarshal(trimmed, &env) == nil && env.Journal == "denova.conversation.journal" && len(env.Records) > 0 {
-			for _, rec := range env.Records {
-				payloads = append(payloads, append(json.RawMessage(nil), rec...))
-			}
-		} else {
-			payloads = append(payloads, append(json.RawMessage(nil), trimmed...))
 		}
 		if errors.Is(readErr, io.EOF) {
 			break
 		}
 	}
 	return payloads, nil
-}
-
-func copyRegularFile(src, dst string) error {
-	data, err := os.ReadFile(src)
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(dst, data, 0o600)
 }
 
 func backupLegacyV09Files(dir string) (string, error) {
@@ -638,56 +447,18 @@ func backupLegacyV09Files(dir string) (string, error) {
 	}
 	for _, entry := range entries {
 		name := entry.Name()
-		if entry.IsDir() {
-			if name == "children" {
-				srcDir, dstDir := filepath.Join(dir, name), filepath.Join(backupDir, name)
-				if err := filepath.WalkDir(srcDir, func(path string, d os.DirEntry, err error) error {
-					if err != nil {
-						return err
-					}
-					rel, err := filepath.Rel(srcDir, path)
-					if err != nil {
-						return err
-					}
-					target := filepath.Join(dstDir, rel)
-					if d.IsDir() {
-						return os.MkdirAll(target, 0o700)
-					}
-					if !d.Type().IsRegular() {
-						return nil
-					}
-					return copyRegularFile(path, target)
-				}); err != nil {
-					return "", err
-				}
+		src, dst := filepath.Join(dir, name), filepath.Join(backupDir, name)
+		if entry.IsDir() && name == "children" {
+			if err := os.CopyFS(dst, os.DirFS(src)); err != nil {
+				return "", err
 			}
-			continue
-		}
-		if strings.HasSuffix(name, ".jsonl") || name == "active.json" {
-			if err := copyRegularFile(filepath.Join(dir, name), filepath.Join(backupDir, name)); err != nil {
+		} else if !entry.IsDir() && (strings.HasSuffix(name, ".jsonl") || name == "active.json") {
+			if data, err := os.ReadFile(src); err != nil {
+				return "", err
+			} else if err := os.WriteFile(dst, data, 0o600); err != nil {
 				return "", err
 			}
 		}
 	}
 	return backupDir, nil
-}
-
-func removeMigratedV09Files(dir string) {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return
-	}
-	for _, entry := range entries {
-		name := entry.Name()
-		if entry.IsDir() {
-			if name == "children" {
-				_ = os.RemoveAll(filepath.Join(dir, name))
-			}
-			continue
-		}
-		if strings.HasSuffix(name, ".jsonl") || strings.HasSuffix(name, ".idx.json") ||
-			strings.HasSuffix(name, ".idx.json.current") || strings.HasSuffix(name, ".lock") || name == "active.json" {
-			_ = os.Remove(filepath.Join(dir, name))
-		}
-	}
 }

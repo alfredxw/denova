@@ -3,7 +3,6 @@ package compaction
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,7 +21,6 @@ import (
 	agenttoolresult "github.com/alfredxw/denova/agent/tool/result"
 )
 
-// Result is the product response to an explicit Compaction command.
 type Result struct {
 	Triggered          bool   `json:"triggered"`
 	RuntimeManaged     bool   `json:"runtime_managed,omitempty"`
@@ -40,41 +38,29 @@ const compactionRuntimeContract = "This is a one-turn checkpoint side fork. Do n
 	"Never invent missing evidence. Exclude private reasoning, UI-only logs, streaming fragments, and transport noise."
 
 func BuiltinPromptSources() config.AgentPromptSourceSettings {
-	return config.AgentPromptSourceSettings{
-		General:          compactionPromptSourceList(config.AgentKindGeneral),
-		IDE:              compactionPromptSourceList(config.AgentKindIDE),
-		InteractiveStory: compactionPromptSourceList(config.AgentKindInteractiveStory),
-		VersionSummary:   compactionPromptSourceList(config.AgentKindVersionSummary),
-		ToolAgent:        compactionPromptSourceList(config.AgentKindToolAgent),
-		Image:            compactionPromptSourceList(config.AgentKindImage),
+	list := func(kind string) config.AgentPromptSourceList {
+		return config.AgentPromptSourceList{Sources: []config.AgentPromptSource{
+			{ID: "runtime_contract", Title: "Checkpoint Runtime Contract", Source: "Denova runtime", Content: compactionRuntimeContract},
+			{ID: "checkpoint_schema", Title: "Checkpoint Output Schema", Source: "Denova runtime", Content: strings.TrimSpace(agentcontext.CompactionCheckpointSchema())},
+			{ID: "domain_rules", Title: "Agent Domain Rules", Source: "Denova runtime", Content: compactionDomainRequirements(kind)},
+		}}
 	}
+	ws := list(config.AgentKindGeneral)
+	return config.AgentPromptSourceSettings{General: ws, IDE: ws, VersionSummary: ws, ToolAgent: ws, Image: ws, InteractiveStory: list(config.AgentKindInteractiveStory)}
 }
-
-func compactionPromptSourceList(agentKind string) config.AgentPromptSourceList {
-	return config.AgentPromptSourceList{Sources: []config.AgentPromptSource{
-		{ID: "runtime_contract", Title: "Checkpoint Runtime Contract", Source: "Denova runtime", Content: compactionRuntimeContract},
-		{ID: "checkpoint_schema", Title: "Checkpoint Output Schema", Source: "Denova runtime", Content: strings.TrimSpace(agentcontext.CompactionCheckpointSchema())},
-		{ID: "domain_rules", Title: "Agent Domain Rules", Source: "Denova runtime", Content: compactionDomainRequirements(agentKind)},
-	}}
-}
-
 func compactionDomainRequirements(agentKind string) string {
 	if agentKind == config.AgentKindInteractiveStory {
 		return "Game-mode requirements: preserve event order and causality, source turn IDs, Actor State changes, Lore sources, branch-plan status, relationships, quests, foreshadowing, secrets, dangers, and countdowns. Treat current Actor State, Lore, and the branch plan as deterministic sources rather than inventing replacements."
 	}
 	return "Workspace/writing requirements: preserve the user's objective and constraints, current draft or implementation state, file/artifact references, decisions and rationale, verified results, rejected approaches, unresolved risks, and dependency-ordered next actions."
 }
-
-func EstimateProjectionReserves(cfg *config.Config, agentKind string, expectedOutputChars int) (completionTokens, toolResultTokens int) {
-	return EstimateProjectionReservesForModel(cfg, agentKind, expectedOutputChars, config.ResolveAgentModel(cfg, agentKind).ContextWindowTokens)
+func EstimateProjectionReserves(cfg *config.Config, agentKind string, expectedOutputChars int) (int, int) {
+	return estimateProjectionReserves(cfg, agentKind, expectedOutputChars, config.ResolveAgentModel(cfg, agentKind).ContextWindowTokens)
 }
-
-func EstimateProjectionReservesForModel(cfg *config.Config, agentKind string, expectedOutputChars, window int) (completionTokens, toolResultTokens int) {
-	completionTokens = expectedOutputChars
-	if completionTokens <= 0 {
-		completionTokens = max(2048, window/50)
-	} else {
-		completionTokens += max(1024, expectedOutputChars/4)
+func estimateProjectionReserves(cfg *config.Config, agentKind string, expectedOutputChars, window int) (completionTokens, toolResultTokens int) {
+	completionTokens = max(2048, window/50)
+	if expectedOutputChars > 0 {
+		completionTokens = expectedOutputChars + max(1024, expectedOutputChars/4)
 	}
 	if window > 0 {
 		completionTokens = min(completionTokens, max(2048, window/4))
@@ -90,7 +76,7 @@ func EstimateProjectionReservesForModel(cfg *config.Config, agentKind string, ex
 }
 
 type denovaManager struct {
-	delegate          publiccompaction.CompactionManager
+	publiccompaction.CompactionManager
 	toolContextPolicy toolresult.ContextPolicy
 	identity          agentschema.CapabilityIdentity
 	initializeOnce    sync.Once
@@ -98,11 +84,11 @@ type denovaManager struct {
 }
 
 func (m *denovaManager) InitializeDefinition(ctx context.Context) error {
-	if m == nil || m.delegate == nil {
+	if m == nil || m.CompactionManager == nil {
 		return errors.New("Denova Compaction manager delegate is required")
 	}
 	m.initializeOnce.Do(func() {
-		if init, ok := m.delegate.(agent.DefinitionInitializer); ok {
+		if init, ok := m.CompactionManager.(agent.DefinitionInitializer); ok {
 			if err := init.InitializeDefinition(ctx); err != nil {
 				m.initializeErr = fmt.Errorf("initialize delegate: %w", err)
 				return
@@ -111,84 +97,53 @@ func (m *denovaManager) InitializeDefinition(ctx context.Context) error {
 		encoded, _ := json.Marshal(struct {
 			Delegate    agentschema.CapabilityIdentity
 			ToolContext toolresult.ContextPolicy
-		}{m.delegate.Identity(), m.toolContextPolicy})
-		digest := sha256.Sum256(encoded)
-		m.identity = agentschema.CapabilityIdentity{Kind: "denova.compaction.manager", Version: 1, ConfigHash: hex.EncodeToString(digest[:])}
+		}{m.CompactionManager.Identity(), m.toolContextPolicy})
+		m.identity = agentschema.CapabilityIdentity{Kind: "denova.compaction.manager", Version: 1, ConfigHash: fmt.Sprintf("%x", sha256.Sum256(encoded))}
 	})
 	return m.initializeErr
 }
-
 func (m *denovaManager) Identity() agentschema.CapabilityIdentity {
 	if m.InitializeDefinition(context.Background()) != nil {
 		return agentschema.CapabilityIdentity{}
 	}
 	return m.identity
 }
-
-func (m *denovaManager) SummaryLimitBytes() int {
-	if m.InitializeDefinition(context.Background()) != nil {
-		return 0
-	}
-	return m.delegate.SummaryLimitBytes()
-}
-
-func (m *denovaManager) Plan(ctx context.Context, req publiccompaction.CompactionPlanRequest) (publiccompaction.CompactionPlan, error) {
-	if err := m.InitializeDefinition(ctx); err != nil {
-		return publiccompaction.CompactionPlan{}, err
-	}
-	return m.delegate.Plan(ctx, req)
-}
-
 func (m *denovaManager) Compact(ctx context.Context, req publiccompaction.CompactionCompactRequest) (publiccompaction.CompactionCheckpoint, error) {
-	if err := m.InitializeDefinition(ctx); err != nil {
-		return publiccompaction.CompactionCheckpoint{}, err
-	}
 	req.Messages = toolresult.ApplyContextPolicy(req.Messages, m.toolContextPolicy)
-	return m.delegate.Compact(ctx, req)
+	return m.CompactionManager.Compact(ctx, req)
 }
-
 func NewAgentManager(cfg *config.Config, agentKind string) (publiccompaction.CompactionManager, error) {
 	return NewAgentManagerForModel(cfg, agentKind, config.ResolveAgentModel(cfg, agentKind).ContextWindowTokens)
 }
-
 func NewAgentManagerForModel(cfg *config.Config, policyKind string, contextWindowTokens int) (publiccompaction.CompactionManager, error) {
 	if contextWindowTokens <= 0 {
 		return nil, errors.New("Denova Compaction context window must be positive")
 	}
-	settings := config.ResolveAgentContext(cfg, policyKind)
-	hardLimit := settings.MaxProviderInputBytes
-	summaryLimit := min(settings.MaxFragmentBytes, settings.MaxTotalInjectedBytes, settings.MaxProviderInputBytes)
-	if !settings.CompactionEnabled {
+	s := config.ResolveAgentContext(cfg, policyKind)
+	hardLimit, summaryLimit := s.MaxProviderInputBytes, min(s.MaxFragmentBytes, s.MaxTotalInjectedBytes, s.MaxProviderInputBytes)
+	if !s.CompactionEnabled {
 		return publiccompaction.Disabled(hardLimit, summaryLimit), nil
 	}
-	completionReserve, toolReserve := EstimateProjectionReservesForModel(cfg, policyKind, 0, contextWindowTokens)
-	trigger := int(float64(contextWindowTokens*4) * settings.CompactionThreshold)
+	compRes, toolRes := estimateProjectionReserves(cfg, policyKind, 0, contextWindowTokens)
+	trigger := int(float64(contextWindowTokens*4) * s.CompactionThreshold)
 	if trigger <= 0 || trigger >= hardLimit {
-		trigger = int(float64(hardLimit) * settings.CompactionThreshold)
+		trigger = int(float64(hardLimit) * s.CompactionThreshold)
 	}
 	manager := publiccompaction.Standard(publiccompaction.StandardConfig{
-		Prompt: compactionDomainRequirements(policyKind) + "\n" + agentcontext.CompactionCheckpointSchema() + "\n" + settings.CheckpointGuidance,
-		Execution: modelio.ModelExecutionPolicy(cfg), TriggerBytes: trigger, HardLimitBytes: hardLimit,
-		SummaryLimitBytes: summaryLimit, ContextWindowTokens: contextWindowTokens, ReservedTokens: completionReserve + toolReserve,
-		TriggerRatio: settings.CompactionThreshold, RecoveryBand: config.DefaultContextCompactionRecoveryBand,
-		MinimumChangeTokens: max(256, contextWindowTokens/100),
+		Prompt: compactionDomainRequirements(policyKind) + "\n" + agentcontext.CompactionCheckpointSchema() + "\n" + s.CheckpointGuidance, Execution: modelio.ModelExecutionPolicy(cfg),
+		TriggerBytes: trigger, HardLimitBytes: hardLimit, SummaryLimitBytes: summaryLimit, ContextWindowTokens: contextWindowTokens, ReservedTokens: compRes + toolRes,
+		TriggerRatio: s.CompactionThreshold, RecoveryBand: config.DefaultContextCompactionRecoveryBand, MinimumChangeTokens: max(256, contextWindowTokens/100),
 	})
 	if manager == nil {
 		return nil, nil
 	}
-	return &denovaManager{delegate: manager, toolContextPolicy: toolresult.ResolveContextPolicy(cfg, policyKind)}, nil
+	return &denovaManager{CompactionManager: manager, toolContextPolicy: toolresult.ResolveContextPolicy(cfg, policyKind)}, nil
 }
-
 func NewElisionPolicyForModel(cfg *config.Config, policyKind string, contextWindowTokens int) *sdkcontext.ElisionPolicy {
-	if contextWindowTokens <= 0 || !config.ResolveAgentContext(cfg, policyKind).CompactionEnabled {
+	s := config.ResolveAgentContext(cfg, policyKind)
+	if contextWindowTokens <= 0 || !s.CompactionEnabled {
 		return nil
 	}
-	completionReserve, toolReserve := EstimateProjectionReservesForModel(cfg, policyKind, 0, contextWindowTokens)
-	return &sdkcontext.ElisionPolicy{
-		ContextWindowTokens: contextWindowTokens, ReservedTokens: completionReserve + toolReserve,
-		TriggerRatio: config.ResolveAgentContext(cfg, policyKind).CompactionThreshold * (.60 / .85),
-	}
+	compRes, toolRes := estimateProjectionReserves(cfg, policyKind, 0, contextWindowTokens)
+	return &sdkcontext.ElisionPolicy{ContextWindowTokens: contextWindowTokens, ReservedTokens: compRes + toolRes, TriggerRatio: s.CompactionThreshold * (.60 / .85)}
 }
-
-var _ publiccompaction.CompactionManager = (*denovaManager)(nil)
-var _ agent.DefinitionInitializer = (*denovaManager)(nil)

@@ -130,8 +130,12 @@ func (bound *Session) Submit(ctx context.Context, command Command, emit func(age
 	return bound.native.SubmitCommand(ctx, request)
 }
 
+func (bound *Session) supportsGoal() bool {
+	return supportsGoal(bound.options.AgentKind) && bound.selection.Kind != config.RuntimeGrok && bound.selection.Kind != config.RuntimeAntigravity
+}
+
 func (bound *Session) Goal(ctx context.Context) (agentgoal.GoalState, bool, error) {
-	if !supportsGoal(bound.options.AgentKind) || bound.selection.Kind == config.RuntimeGrok || bound.selection.Kind == config.RuntimeAntigravity {
+	if !bound.supportsGoal() {
 		return agentgoal.GoalState{}, false, conversationconfig.ErrRuntimeCapabilityUnsupported
 	}
 	if bound.control != nil {
@@ -141,7 +145,7 @@ func (bound *Session) Goal(ctx context.Context) (agentgoal.GoalState, bool, erro
 }
 
 func (bound *Session) UpdateGoal(ctx context.Context, mutation agentschema.GoalMutation) (agentgoal.GoalState, error) {
-	if !supportsGoal(bound.options.AgentKind) || bound.selection.Kind == config.RuntimeGrok || bound.selection.Kind == config.RuntimeAntigravity {
+	if !bound.supportsGoal() {
 		return agentgoal.GoalState{}, conversationconfig.ErrRuntimeCapabilityUnsupported
 	}
 	if bound.engines != nil && bound.journal != nil {
@@ -158,18 +162,14 @@ func (bound *Session) UpdateGoal(ctx context.Context, mutation agentschema.GoalM
 }
 
 func GoalMutation(action, objective string, revision uint64) (agentschema.GoalMutation, error) {
-	m := agentschema.GoalMutation{ExpectedRevision: revision}
-	switch action {
-	case "set":
-		m.Kind, m.Objective = agentschema.GoalSet, objective
-	case "pause":
-		m.Kind = agentschema.GoalPause
-	case "resume":
-		m.Kind = agentschema.GoalResume
-	case "clear":
-		m.Kind = agentschema.GoalClear
-	default:
+	kinds := map[string]agentschema.GoalMutationKind{"set": agentschema.GoalSet, "pause": agentschema.GoalPause, "resume": agentschema.GoalResume, "clear": agentschema.GoalClear}
+	kind, ok := kinds[action]
+	if !ok {
 		return agentschema.GoalMutation{}, fmt.Errorf("unsupported goal action %q", action)
+	}
+	m := agentschema.GoalMutation{Kind: kind, ExpectedRevision: revision}
+	if kind == agentschema.GoalSet {
+		m.Objective = objective
 	}
 	return m, nil
 }
@@ -224,31 +224,41 @@ func (store ProductState) Update(ctx context.Context, capability string, update 
 	})
 }
 
-func (store ProductState) Goal(ctx context.Context) (agentgoal.GoalState, bool, error) {
-	raw, present, err := store.Read(ctx, "agent.goal")
-	var state agentgoal.GoalState
+func readCap[T any](ctx context.Context, store ProductState, capability string) (T, bool, error) {
+	var state T
+	raw, present, err := store.Read(ctx, capability)
 	if err == nil && present {
 		err = json.Unmarshal(raw, &state)
 	}
 	return state, present, err
 }
 
-func (store ProductState) UpdateGoal(ctx context.Context, mutation agentschema.GoalMutation) (agentgoal.GoalState, error) {
-	var result agentgoal.GoalState
-	err := store.Update(ctx, "agent.goal", func(raw json.RawMessage, present bool) (json.RawMessage, error) {
-		var current agentgoal.GoalState
+func updateCap[T any](ctx context.Context, store ProductState, capability string, mutate func(T, bool) (T, error)) (T, error) {
+	var result T
+	err := store.Update(ctx, capability, func(raw json.RawMessage, present bool) (json.RawMessage, error) {
+		var cur T
 		if present {
-			if err := json.Unmarshal(raw, &current); err != nil {
+			if err := json.Unmarshal(raw, &cur); err != nil {
 				return nil, err
 			}
 		}
 		var err error
-		if result, err = agentgoal.Standard().Apply(ctx, agentgoal.GoalApplyRequest{Current: current, Present: present, Mutation: mutation}); err != nil {
+		if result, err = mutate(cur, present); err != nil {
 			return nil, err
 		}
 		return json.Marshal(result)
 	})
 	return result, err
+}
+
+func (store ProductState) Goal(ctx context.Context) (agentgoal.GoalState, bool, error) {
+	return readCap[agentgoal.GoalState](ctx, store, "agent.goal")
+}
+
+func (store ProductState) UpdateGoal(ctx context.Context, mutation agentschema.GoalMutation) (agentgoal.GoalState, error) {
+	return updateCap(ctx, store, "agent.goal", func(cur agentgoal.GoalState, present bool) (agentgoal.GoalState, error) {
+		return agentgoal.Standard().Apply(ctx, agentgoal.GoalApplyRequest{Current: cur, Present: present, Mutation: mutation})
+	})
 }
 
 func (store ProductState) GoalContext(ctx context.Context) (string, error) {
@@ -275,11 +285,7 @@ func (store ProductState) supportsGoal() bool {
 }
 
 func (store ProductState) Plan(ctx context.Context) ([]agentevent.TodoItem, error) {
-	raw, present, err := store.Read(ctx, sdkexecution.TodoCapability)
-	var state agentevent.TodoState
-	if err == nil && present {
-		err = json.Unmarshal(raw, &state)
-	}
+	state, _, err := readCap[agentevent.TodoState](ctx, store, sdkexecution.TodoCapability)
 	return state.Items, err
 }
 
@@ -291,28 +297,23 @@ func (store ProductState) ObservePlan(ctx context.Context, event agentrun.Event)
 	if err != nil {
 		return err
 	}
-	return store.Update(ctx, sdkexecution.TodoCapability, func(raw json.RawMessage, present bool) (json.RawMessage, error) {
-		var state agentevent.TodoState
-		if present {
-			if err := json.Unmarshal(raw, &state); err != nil {
-				return nil, err
-			}
-		}
+	_, err = updateCap(ctx, store, sdkexecution.TodoCapability, func(state agentevent.TodoState, _ bool) (agentevent.TodoState, error) {
 		state.Revision++
 		state.Items = items
-		return json.Marshal(state)
+		return state, nil
 	})
+	return err
 }
 
 func (store ProductState) PrepareExternalHistory(ctx context.Context, prep external.HistoryPreparation) (external.Input, error) {
 	const capability = "denova.external.checkpoint.v1"
 	if store.Read != nil {
-		if raw, found, err := store.Read(ctx, capability); err != nil {
+		cp, found, err := readCap[externaljournal.Checkpoint](ctx, store, capability)
+		if err != nil {
 			return external.Input{}, err
-		} else if found {
-			if err := json.Unmarshal(raw, &prep.Checkpoint); err != nil {
-				return external.Input{}, err
-			}
+		}
+		if found {
+			prep.Checkpoint = &cp
 		}
 		prep.SaveCheckpoint = func(cp externaljournal.Checkpoint) error {
 			return store.Update(ctx, capability, func(json.RawMessage, bool) (json.RawMessage, error) { return json.Marshal(cp) })

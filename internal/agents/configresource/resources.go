@@ -1,13 +1,16 @@
 package configresource
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"path"
-	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 
@@ -18,38 +21,39 @@ import (
 	imagepreset "denova/internal/image/preset"
 	"denova/internal/interactive"
 	"denova/internal/interactive/teller"
-	"denova/internal/localfs"
 	"denova/internal/style"
 )
 
+type jsonLibrary[T any] interface {
+	List() ([]T, error)
+	Get(string) (T, error)
+	Create(T) (T, error)
+	Update(string, T, string) (T, error)
+	Delete(string) error
+}
+
 func buildRegistry(cfg *config.Config) *registry {
 	novaDir, workspace := strings.TrimSpace(cfg.DataDir()), strings.TrimSpace(cfg.Workspace)
-	nsLib, gpLib := teller.NewLibrary(novaDir), interactive.NewGamePlanningTemplateLibrary(novaDir)
-	epLib, rsLib := interactive.NewEventPackageLibrary(novaDir), interactive.NewRuleSystemLibrary(novaDir)
-	ssLib, ipLib := interactive.NewActorStateLibrary(novaDir), imagepreset.NewLibrary(novaDir)
-
 	handlers := []resourceHandler{
 		newStyleReferenceHandler(novaDir),
-		newJSONHandler(novaDir, "narrative_style", "Narrative style with writing/game availability, prompt slots, style references, and context policy.", "references/narrative-style.md",
-			nsLib.List, nsLib.Get, nsLib.Create, nsLib.Update, nsLib.Delete, func(v teller.Definition) (string, string) { return v.ID, v.Revision }),
-		newJSONHandler(novaDir, "game_planning", "Reusable ordered planning outline. Story-owned narrative, event, rule, state, and image selections are configured separately.", "references/game-planning.md",
-			gpLib.List, gpLib.Get, gpLib.Create, gpLib.Update, gpLib.Delete, func(v interactive.GamePlanningTemplate) (string, string) { return v.ID, v.Revision }),
-		newJSONHandler(novaDir, "event_package", "Game-mode package of reusable event cards.", "references/event-package.md",
-			epLib.List, epLib.Get, epLib.Create, epLib.Update, epLib.Delete, func(v interactive.EventPackageModule) (string, string) { return v.ID, v.Revision }),
-		newJSONHandler(novaDir, "rule_system", "Game-mode d20 check policy, guidance, and state bindings.", "references/rule-system.md",
-			rsLib.List, rsLib.Get, rsLib.Create, rsLib.Update, rsLib.Delete, func(v interactive.RuleSystemModule) (string, string) { return v.ID, v.Revision }),
-		newJSONHandler(novaDir, "state_system", "Game-mode Actor state schemas, initial actors, and trait pools.", "references/state-system.md",
-			ssLib.List, ssLib.Get, ssLib.Create, ssLib.Update, ssLib.Delete, func(v interactive.ActorStateModule) (string, string) { return v.ID, v.Revision }),
-		newJSONHandler(novaDir, "image_preset", "Shared image generation presets for writing and game modes.", "references/image-preset.md",
-			ipLib.List, ipLib.Get, ipLib.Create, ipLib.Update, ipLib.Delete, func(v imagepreset.Preset) (string, string) { return v.ID, v.Revision }),
+		newJSONHandler(novaDir, "narrative_style", "Narrative style with writing/game availability, prompt slots, style references, and context policy.", "references/narrative-style.md", teller.NewLibrary(novaDir)),
+		newJSONHandler(novaDir, "game_planning", "Reusable ordered planning outline. Story-owned narrative, event, rule, state, and image selections are configured separately.", "references/game-planning.md", interactive.NewGamePlanningTemplateLibrary(novaDir)),
+		newJSONHandler(novaDir, "event_package", "Game-mode package of reusable event cards.", "references/event-package.md", interactive.NewEventPackageLibrary(novaDir)),
+		newJSONHandler(novaDir, "rule_system", "Game-mode d20 check policy, guidance, and state bindings.", "references/rule-system.md", interactive.NewRuleSystemLibrary(novaDir)),
+		newJSONHandler(novaDir, "state_system", "Game-mode Actor state schemas, initial actors, and trait pools.", "references/state-system.md", interactive.NewActorStateLibrary(novaDir)),
+		newJSONHandler(novaDir, "image_preset", "Shared image generation presets for writing and game modes.", "references/image-preset.md", imagepreset.NewLibrary(novaDir)),
 		newAutomationHandler(novaDir, cfg.ProjectID, workspace, cfg.ProjectStoreDir),
 		newSkillHandler(cfg),
 		newAgentProfileHandler(cfg),
 	}
 	if workspace != "" {
-		handlers = append(handlers, newLoreIndexHandler(workspace), newLoreIndexMembershipHandler(workspace))
+		handlers = append(handlers, newLoreHandlers(workspace)...)
 	}
-	return newRegistry(handlers...)
+	m := make(map[string]resourceHandler, len(handlers))
+	for _, h := range handlers {
+		m[h.desc.Name] = h
+	}
+	return &registry{handlers: m, names: slices.Sorted(maps.Keys(m))}
 }
 
 func decodeValue(value map[string]any, dst any) error {
@@ -60,77 +64,61 @@ func decodeValue(value map[string]any, dst any) error {
 	if err != nil {
 		return fmt.Errorf("encode config resource value: %w", err)
 	}
-	dec := json.NewDecoder(strings.NewReader(string(data)))
+	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(dst); err != nil {
+	if err = dec.Decode(dst); err != nil {
 		return fmt.Errorf("invalid config resource value: %w", err)
 	}
 	return nil
 }
+func decode[T any](value map[string]any) (out T, err error) { return out, decodeValue(value, &out) }
 
-func checkRevision(resource, id, expected, actual string) error {
-	if expected, actual = strings.TrimSpace(expected), strings.TrimSpace(actual); expected == "" {
-		return fmt.Errorf("%s %q requires a revision from config_read", resource, id)
-	} else if expected != actual {
-		return fmt.Errorf("%s %q revision conflict: expected %s, current %s", resource, id, expected, actual)
-	}
-	return nil
-}
-
-func withLease[T any](ctx context.Context, novaDir, resource string, fn func() (T, error)) (res T, err error) {
-	if novaDir = strings.TrimSpace(novaDir); novaDir == "" {
-		return res, errors.New("config resource storage directory is required")
-	}
-	release, err := localfs.AcquireLease(ctx, filepath.Join(novaDir, ".locks", "config-resources", resource+".lock"))
+func deleteWithRev(resource, id, expected string, currentRev func() (string, error), del func() error) (string, string, error) {
+	actual, err := currentRev()
 	if err != nil {
-		return res, fmt.Errorf("acquire config resource lease: %w", err)
+		return "", "", err
 	}
-	defer func() { err = errors.Join(err, release()) }()
-	return fn()
+	if expected, actual = strings.TrimSpace(expected), strings.TrimSpace(actual); expected == "" {
+		return "", "", fmt.Errorf("%s %q requires a revision from config_read", resource, id)
+	} else if expected != actual {
+		return "", "", fmt.Errorf("%s %q revision conflict: expected %s, current %s", resource, id, expected, actual)
+	}
+	return id, "", del()
 }
 
-func newJSONHandler[T any](
-	novaDir, name, desc, ref string,
-	listFn func() ([]T, error), getFn func(string) (T, error),
-	createFn func(T) (T, error), updateFn func(string, T, string) (T, error), deleteFn func(string) error,
-	idRev func(T) (string, string),
-) resourceHandler {
+func newJSONHandler[T any](novaDir, name, desc, ref string, lib jsonLibrary[T]) resourceHandler {
+	idRev := func(v T) (string, string) {
+		rv := reflect.ValueOf(v)
+		return strings.TrimSpace(rv.FieldByName("ID").String()), strings.TrimSpace(rv.FieldByName("Revision").String())
+	}
 	return resourceHandler{
-		desc: descriptor{Name: name, Description: desc, Scopes: []string{"user"}, Operations: crudOps, RevisionField: "revision", Reference: ref},
-		list: func(ctx context.Context, _ readRequest) (catalog, error) {
-			return withLease(ctx, novaDir, name, func() (catalog, error) { items, err := listFn(); return newCatalog(items), err })
+		desc:     descriptor{Name: name, Description: desc, Scopes: []string{"user"}, Operations: crudOps, RevisionField: "revision", Reference: ref},
+		leaseDir: cmp.Or(novaDir, " "),
+		list: func(_ context.Context, _ configReadInput) ([]any, any, error) {
+			items, err := lib.List()
+			return mapAny(items, nil), nil, err
 		},
-		get: func(ctx context.Context, req readRequest) (any, error) {
-			return withLease(ctx, novaDir, name, func() (any, error) { return getFn(req.IDs[0]) })
-		},
-		apply: func(ctx context.Context, m mutation) (mutationReceipt, error) {
-			return withLease(ctx, novaDir, name, func() (mutationReceipt, error) {
-				var val, item T
-				var err error
-				switch m.Operation {
-				case opCreate, opUpdate:
-					if err = decodeValue(m.Value, &val); err != nil {
-						return mutationReceipt{}, err
-					}
-					if m.Operation == opCreate {
-						item, err = createFn(val)
-					} else {
-						item, err = updateFn(m.ID, val, m.Revision)
-					}
-					id, rev := idRev(item)
-					return mutationReceipt{name, m.Operation, strings.TrimSpace(id), strings.TrimSpace(rev)}, err
-				case opDelete:
-					if item, err = getFn(m.ID); err != nil {
-						return mutationReceipt{}, err
-					}
-					if _, rev := idRev(item); checkRevision(name, m.ID, m.Revision, rev) != nil {
-						return mutationReceipt{}, checkRevision(name, m.ID, m.Revision, rev)
-					}
-					return mutationReceipt{Resource: name, Operation: m.Operation, ID: m.ID}, deleteFn(m.ID)
-				default:
-					return mutationReceipt{}, fmt.Errorf("unsupported %s operation %q", name, m.Operation)
-				}
-			})
+		get: func(_ context.Context, req configReadInput) (any, error) { return lib.Get(req.IDs[0]) },
+		apply: func(_ context.Context, m configApplyInput) (string, string, error) {
+			if m.Operation == opDelete {
+				return deleteWithRev(name, m.ID, m.Revision, func() (string, error) {
+					item, err := lib.Get(m.ID)
+					_, rev := idRev(item)
+					return rev, err
+				}, func() error { return lib.Delete(m.ID) })
+			}
+			val, err := decode[T](m.Value)
+			if err != nil {
+				return "", "", err
+			}
+			var item T
+			if m.Operation == opCreate {
+				item, err = lib.Create(val)
+			} else {
+				item, err = lib.Update(m.ID, val, m.Revision)
+			}
+			id, rev := idRev(item)
+			return id, rev, err
 		},
 	}
 }
@@ -138,71 +126,48 @@ func newJSONHandler[T any](
 func newStyleReferenceHandler(novaDir string) resourceHandler {
 	lib := style.NewLibrary(novaDir)
 	return resourceHandler{
-		desc: descriptor{Name: "style_reference", Description: "Shared Markdown style references for writing and game modes.", Scopes: []string{"user"}, Operations: crudOps, RevisionField: "revision", Reference: "references/style-reference.md"},
-		list: func(ctx context.Context, _ readRequest) (catalog, error) {
-			return withLease(ctx, novaDir, "style_reference", func() (catalog, error) { items, err := lib.List(); return newCatalog(items), err })
+		desc:     descriptor{Name: "style_reference", Description: "Shared Markdown style references for writing and game modes.", Scopes: []string{"user"}, Operations: crudOps, RevisionField: "revision", Reference: "references/style-reference.md"},
+		leaseDir: cmp.Or(novaDir, " "),
+		list: func(_ context.Context, _ configReadInput) ([]any, any, error) {
+			items, err := lib.List()
+			return mapAny(items, nil), nil, err
 		},
-		get: func(ctx context.Context, req readRequest) (any, error) {
-			return withLease(ctx, novaDir, "style_reference", func() (any, error) { return lib.Read(req.IDs[0]) })
-		},
-		apply: func(ctx context.Context, m mutation) (mutationReceipt, error) {
-			return withLease(ctx, novaDir, "style_reference", func() (mutationReceipt, error) {
-				switch m.Operation {
-				case opCreate:
-					var val style.WriteRequest
-					if err := decodeValue(m.Value, &val); err != nil {
-						return mutationReceipt{}, err
-					}
-					created, err := lib.Create(val)
-					if err != nil {
-						return mutationReceipt{}, err
-					}
-					doc, err := lib.Read(created.DisplayPath)
-					return mutationReceipt{m.Resource, m.Operation, created.DisplayPath, doc.Revision}, err
-				case opUpdate:
-					var val struct {
-						Content string `json:"content"`
-					}
-					if err := decodeValue(m.Value, &val); err != nil {
-						return mutationReceipt{}, err
-					}
-					doc, err := lib.Update(style.UpdateRequest{Path: m.ID, Content: val.Content, BaseRevision: m.Revision})
-					return mutationReceipt{m.Resource, m.Operation, doc.Reference.DisplayPath, doc.Revision}, err
-				case opDelete:
-					doc, err := lib.Read(m.ID)
-					if err != nil {
-						return mutationReceipt{}, err
-					}
-					if err := checkRevision(m.Resource, m.ID, m.Revision, doc.Revision); err != nil {
-						return mutationReceipt{}, err
-					}
-					return mutationReceipt{Resource: m.Resource, Operation: m.Operation, ID: m.ID}, lib.Delete(m.ID)
-				default:
-					return mutationReceipt{}, fmt.Errorf("unsupported style reference operation %q", m.Operation)
+		get: func(_ context.Context, req configReadInput) (any, error) { return lib.Read(req.IDs[0]) },
+		apply: func(_ context.Context, m configApplyInput) (string, string, error) {
+			switch m.Operation {
+			case opCreate:
+				val, err := decode[style.WriteRequest](m.Value)
+				if err != nil {
+					return "", "", err
 				}
-			})
+				created, err := lib.Create(val)
+				if err != nil {
+					return "", "", err
+				}
+				doc, err := lib.Read(created.DisplayPath)
+				return created.DisplayPath, doc.Revision, err
+			case opUpdate:
+				val, err := decode[struct{ Content string }](m.Value)
+				if err != nil {
+					return "", "", err
+				}
+				doc, err := lib.Update(style.UpdateRequest{Path: m.ID, Content: val.Content, BaseRevision: m.Revision})
+				return doc.Reference.DisplayPath, doc.Revision, err
+			default:
+				return deleteWithRev(m.Resource, m.ID, m.Revision, func() (string, error) {
+					doc, err := lib.Read(m.ID)
+					return doc.Revision, err
+				}, func() error { return lib.Delete(m.ID) })
+			}
 		},
 	}
 }
 
-var autoAllowedFields = []string{"target", "enabled", "name", "template", "prompt", "model_profile_id", "session_strategy", "schedule", "triggers"}
-
-func decodeAutoPatch(value map[string]any, dst *automation.Task) error {
-	for k := range value {
-		if !slices.Contains(autoAllowedFields, k) {
-			return fmt.Errorf("invalid config resource value: unknown field %q", k)
-		}
-	}
-	return decodeValue(value, dst)
-}
-
-func projectAutoTask(t automation.Task) map[string]any {
+func projectAutoTask(t automation.Task) any {
 	m := map[string]any{
-		"id": t.ID, "revision": automation.TaskDefinitionRevision(t), "scope": t.Scope,
-		"target": map[string]string{"kind": t.Target.Kind}, "enabled": t.Enabled,
-		"name": t.Name, "template": t.Template, "prompt": t.Prompt,
-		"session_strategy": t.SessionStrategy, "schedule": t.Schedule,
-		"triggers": append([]automation.TriggerDefinition(nil), t.Triggers...),
+		"id": t.ID, "revision": automation.TaskDefinitionRevision(t), "scope": t.Scope, "target": map[string]string{"kind": t.Target.Kind},
+		"enabled": t.Enabled, "name": t.Name, "template": t.Template, "prompt": t.Prompt,
+		"session_strategy": t.SessionStrategy, "schedule": t.Schedule, "triggers": slices.Clone(t.Triggers),
 	}
 	if t.CatalogID != "" {
 		m["catalog_id"] = t.CatalogID
@@ -215,77 +180,70 @@ func projectAutoTask(t automation.Task) map[string]any {
 
 func newAutomationHandler(novaDir, projectID, workspace, projectStoreDir string) resourceHandler {
 	store := automation.NewProjectStore(novaDir, projectID, workspace, projectStoreDir)
-	target := func(scope string) (string, automation.ExecutionTarget, error) {
-		if scope != automation.ScopeWorkspace {
-			return "", automation.ExecutionTarget{}, fmt.Errorf("automation scope must be %q", automation.ScopeWorkspace)
+	allowed := []string{"target", "enabled", "name", "template", "prompt", "model_profile_id", "session_strategy", "schedule", "triggers"}
+	errNoWS := errors.New("workspace is required for Project-owned automation")
+	decodePatch := func(value map[string]any, dst *automation.Task) error {
+		for k := range value {
+			if !slices.Contains(allowed, k) {
+				return fmt.Errorf("invalid config resource value: unknown field %q", k)
+			}
 		}
-		if workspace == "" {
-			return "", automation.ExecutionTarget{}, errors.New("workspace is required for Project-owned automation")
-		}
-		return scope, automation.ExecutionTarget{Kind: automation.TargetKindWorkspace, Workspace: workspace}, nil
+		return decodeValue(value, dst)
 	}
 	return resourceHandler{
-		desc: descriptor{Name: "automation", Description: "Automation definitions owned by the Config Manager's current Project, without runtime history fields.", Scopes: []string{automation.ScopeWorkspace}, Operations: crudOps, RevisionField: "revision", Reference: "references/automation.md"},
-		list: func(_ context.Context, req readRequest) (catalog, error) {
-			scope, _, err := target(req.Scope)
-			if err != nil {
-				return catalog{}, err
+		desc:             descriptor{Name: "automation", Description: "Automation definitions owned by the Config Manager's current Project, without runtime history fields.", Scopes: []string{automation.ScopeWorkspace}, Operations: crudOps, RevisionField: "revision", Reference: "references/automation.md"},
+		requiredScopeOps: crudOps,
+		list: func(_ context.Context, req configReadInput) ([]any, any, error) {
+			if workspace == "" {
+				return nil, nil, errNoWS
 			}
-			tasks, err := store.ListInScope(scope)
-			out := make([]map[string]any, len(tasks))
-			for i, t := range tasks {
-				out[i] = projectAutoTask(t)
-			}
-			return newCatalog(out), err
+			tasks, err := store.ListInScope(req.Scope)
+			return mapAny(tasks, projectAutoTask), nil, err
 		},
-		get: func(_ context.Context, req readRequest) (any, error) {
-			scope, _, err := target(req.Scope)
-			if err != nil {
-				return nil, err
+		get: func(_ context.Context, req configReadInput) (any, error) {
+			if workspace == "" {
+				return nil, errNoWS
 			}
-			task, err := store.GetInScope(scope, req.IDs[0])
+			task, err := store.GetInScope(req.Scope, req.IDs[0])
 			if err != nil && strings.Contains(strings.ToLower(err.Error()), "not found") {
 				return nil, fmt.Errorf("%w: %v", errMissing, err)
 			}
 			return projectAutoTask(task), err
 		},
-		apply: func(_ context.Context, m mutation) (mutationReceipt, error) {
-			scope, tgt, err := target(m.Scope)
-			if err != nil {
-				return mutationReceipt{}, err
+		apply: func(_ context.Context, m configApplyInput) (string, string, error) {
+			if workspace == "" {
+				return "", "", errNoWS
 			}
 			switch m.Operation {
 			case opCreate:
 				var task automation.Task
-				if err := decodeAutoPatch(m.Value, &task); err != nil {
-					return mutationReceipt{}, err
+				if err := decodePatch(m.Value, &task); err != nil {
+					return "", "", err
 				}
 				if kind := strings.TrimSpace(task.Target.Kind); kind == "" {
-					return mutationReceipt{}, errors.New("automation create requires value.target.kind")
-				} else if kind != tgt.Kind {
-					return mutationReceipt{}, fmt.Errorf("automation target kind %q does not match %s scope", kind, scope)
+					return "", "", errors.New("automation create requires value.target.kind")
+				} else if kind != automation.TargetKindWorkspace {
+					return "", "", fmt.Errorf("automation target kind %q does not match %s scope", kind, m.Scope)
 				}
 				def := task.Definition()
-				def.Scope, def.Target = scope, tgt
+				def.Scope, def.Target = m.Scope, automation.ExecutionTarget{Kind: automation.TargetKindWorkspace, Workspace: workspace}
 				created, err := store.Create(def)
-				return mutationReceipt{m.Resource, m.Operation, created.CatalogID, automation.TaskDefinitionRevision(created)}, err
+				return created.CatalogID, automation.TaskDefinitionRevision(created), err
 			case opUpdate:
-				if _, hasTarget := m.Value["target"]; hasTarget {
-					return mutationReceipt{}, errors.New("automation target is immutable; select it with scope")
+				if _, ok := m.Value["target"]; ok {
+					return "", "", errors.New("automation target is immutable; select it with scope")
 				}
-				cur, err := store.GetInScope(scope, m.ID)
+				cur, err := store.GetInScope(m.Scope, m.ID)
+				if err == nil {
+					err = decodePatch(m.Value, &cur)
+				}
 				if err != nil {
-					return mutationReceipt{}, err
-				}
-				if err := decodeAutoPatch(m.Value, &cur); err != nil {
-					return mutationReceipt{}, err
+					return "", "", err
 				}
 				upd, err := store.UpdateIfDefinitionRevision(m.ID, cur, m.Revision)
-				return mutationReceipt{m.Resource, m.Operation, upd.CatalogID, automation.TaskDefinitionRevision(upd)}, err
-			case opDelete:
-				return mutationReceipt{m.Resource, m.Operation, m.ID, m.Revision}, store.DeleteIfDefinitionRevision(m.ID, m.Revision)
+				return upd.CatalogID, automation.TaskDefinitionRevision(upd), err
 			default:
-				return mutationReceipt{}, fmt.Errorf("unsupported automation operation %q", m.Operation)
+				return m.ID, m.Revision, store.DeleteIfDefinitionRevision(m.ID, m.Revision)
 			}
 		},
 	}
@@ -293,14 +251,8 @@ func newAutomationHandler(novaDir, projectID, workspace, projectStoreDir string)
 
 func newSkillHandler(cfg *config.Config) resourceHandler {
 	dirs := novaskills.NewDirectories(cfg.SkillsDir, cfg.DataDir(), cfg.Workspace)
-	editScope := func(raw string) (novaskills.Scope, error) {
-		if s := novaskills.Scope(raw); s == novaskills.ScopeUser || s == novaskills.ScopeWorkspace {
-			return s, nil
-		}
-		return "", errors.New("skill scope must be user or workspace")
-	}
-	parseID := func(raw string) (string, string, error) {
-		name, ref, found := strings.Cut(strings.TrimSpace(raw), "/")
+	parseID := func(rawID string) (string, string, error) {
+		name, ref, found := strings.Cut(strings.TrimSpace(rawID), "/")
 		if err := novaskills.ValidateName(name); err != nil {
 			return "", "", err
 		}
@@ -310,69 +262,59 @@ func newSkillHandler(cfg *config.Config) resourceHandler {
 		return name, ref, nil
 	}
 	return resourceHandler{
-		desc: descriptor{Name: "skill", Description: "Denova Skills stored in user or workspace scope.", Scopes: []string{string(novaskills.ScopeUser), string(novaskills.ScopeWorkspace)}, Operations: crudOps, RevisionField: "revision", Reference: "references/skill.md"},
-		list: func(ctx context.Context, req readRequest) (catalog, error) {
+		desc:             descriptor{Name: "skill", Description: "Denova Skills stored in user or workspace scope.", Scopes: []string{string(novaskills.ScopeUser), string(novaskills.ScopeWorkspace)}, Operations: crudOps, RevisionField: "revision", Reference: "references/skill.md"},
+		requiredScopeOps: []string{opGet, opCreate, opUpdate, opDelete},
+		list: func(ctx context.Context, req configReadInput) ([]any, any, error) {
 			snap, err := novaskills.SnapshotFor(ctx, dirs)
 			if err != nil {
-				return catalog{}, err
+				return nil, nil, err
 			}
 			if scope := novaskills.Scope(req.Scope); scope != "" {
 				snap.Skills = slices.DeleteFunc(snap.Skills, func(it novaskills.SkillSummary) bool { return it.Scope != scope })
 			}
-			cat := newCatalog(snap.Skills)
-			cat.Metadata = map[string]any{"scopes": snap.Scopes}
-			return cat, nil
+			return mapAny(snap.Skills, nil), map[string]any{"scopes": snap.Scopes}, nil
 		},
-		get: func(ctx context.Context, req readRequest) (any, error) {
-			scope, err := editScope(req.Scope)
-			if err != nil {
-				return nil, err
-			}
+		get: func(ctx context.Context, req configReadInput) (any, error) {
 			name, ref, err := parseID(req.IDs[0])
 			if err != nil {
 				return nil, err
 			}
 			if ref != "" {
-				return novaskills.ReadSkillFile(ctx, dirs, scope, name, ref)
+				return novaskills.ReadSkillFile(ctx, dirs, novaskills.Scope(req.Scope), name, ref)
 			}
-			return novaskills.ReadDocument(ctx, dirs, scope, name)
+			return novaskills.ReadDocument(ctx, dirs, novaskills.Scope(req.Scope), name)
 		},
-		apply: func(ctx context.Context, m mutation) (mutationReceipt, error) {
-			scope, err := editScope(m.Scope)
-			if err != nil {
-				return mutationReceipt{}, err
-			}
+		apply: func(ctx context.Context, m configApplyInput) (string, string, error) {
 			var val struct {
 				Name, Description, Category, Content string
 				Agents, Capabilities                 []string
 			}
-			if (m.Operation == opCreate || m.Operation == opUpdate) && decodeValue(m.Value, &val) != nil {
-				return mutationReceipt{}, decodeValue(m.Value, &val)
+			if m.Operation != opDelete {
+				if err := decodeValue(m.Value, &val); err != nil {
+					return "", "", err
+				}
 			}
 			rawID := m.ID
-			if m.Operation == opCreate && rawID == "" {
-				rawID = val.Name
+			if m.Operation == opCreate {
+				rawID = cmp.Or(rawID, val.Name)
 			}
+			scope := novaskills.Scope(m.Scope)
 			name, ref, err := parseID(rawID)
 			if err != nil {
-				return mutationReceipt{}, err
+				return "", "", err
 			}
 			if ref != "" {
-				var rev string
-				switch m.Operation {
-				case opCreate:
-					f, e := novaskills.CreateSkillFile(ctx, dirs, scope, name, ref, val.Content)
-					rev, err = f.Revision, e
-				case opUpdate:
-					f, e := novaskills.SaveSkillFileIfRevision(ctx, dirs, scope, name, ref, val.Content, m.Revision)
-					rev, err = f.Revision, e
-				case opDelete:
-					f, e := novaskills.DeleteSkillFileIfRevision(ctx, dirs, scope, name, ref, m.Revision)
-					rev, err = f.Revision, e
-				default:
-					return mutationReceipt{}, fmt.Errorf("unsupported skill operation %q", m.Operation)
+				if m.Operation == opDelete {
+					f, err := novaskills.DeleteSkillFileIfRevision(ctx, dirs, scope, name, ref, m.Revision)
+					return name + "/" + ref, f.Revision, err
 				}
-				return mutationReceipt{m.Resource, m.Operation, name + "/" + ref, rev}, err
+				var f novaskills.FileDocument
+				if m.Operation == opCreate {
+					f, err = novaskills.CreateSkillFile(ctx, dirs, scope, name, ref, val.Content)
+				} else {
+					f, err = novaskills.SaveSkillFileIfRevision(ctx, dirs, scope, name, ref, val.Content, m.Revision)
+				}
+				return name + "/" + ref, f.Revision, err
 			}
 			var doc novaskills.Document
 			switch {
@@ -382,13 +324,11 @@ func newSkillHandler(cfg *config.Config) resourceHandler {
 				doc, err = novaskills.CreateDocumentWithContent(ctx, dirs, scope, name, val.Content)
 			case m.Operation == opUpdate:
 				doc, err = novaskills.SaveDocumentIfRevision(ctx, dirs, scope, name, val.Content, m.Revision)
-			case m.Operation == opDelete:
+			default:
 				doc, err = novaskills.DeleteDocumentIfRevision(ctx, dirs, scope, name, m.Revision)
 				doc.Name = name
-			default:
-				return mutationReceipt{}, fmt.Errorf("unsupported skill operation %q", m.Operation)
 			}
-			return mutationReceipt{m.Resource, m.Operation, doc.Name, doc.Revision}, err
+			return doc.Name, doc.Revision, err
 		},
 	}
 }
@@ -397,7 +337,6 @@ type loreIndexDocument struct {
 	ID string `json:"id"`
 	lore.IndexGuideSnapshot
 }
-
 type loreIndexMembershipDocument struct {
 	ID               string                 `json:"id"`
 	Name             string                 `json:"name"`
@@ -409,97 +348,89 @@ type loreIndexMembershipDocument struct {
 }
 
 func loreMembershipDoc(it lore.Item) loreIndexMembershipDocument {
-	ms := it.IndexMemberships
-	if ms == nil {
-		ms = []lore.IndexMembership{}
+	if it.IndexMemberships == nil {
+		it.IndexMemberships = []lore.IndexMembership{}
 	}
-	return loreIndexMembershipDocument{it.ID, it.Name, it.Enabled, it.Type, it.LoadMode, ms, it.UpdatedAt}
+	return loreIndexMembershipDocument{it.ID, it.Name, it.Enabled, it.Type, it.LoadMode, it.IndexMemberships, it.UpdatedAt}
 }
 
-func newLoreIndexHandler(workspace string) resourceHandler {
+func newLoreHandlers(workspace string) []resourceHandler {
 	store := lore.NewStore(workspace)
-	return resourceHandler{
-		desc: descriptor{
-			Name: "lore_index", Description: "Workspace Lore Index: reading guide, custom and automatic group order, per-group item order and display levels. The singleton ID is index; update replaces the complete guide. Removing groups preserves items and backs up their previous associations.",
-			Scopes: []string{"workspace"}, Operations: []string{opList, opGet, opUpdate}, RevisionField: "revision", Reference: "references/lore-index.md",
-		},
-		list: func(_ context.Context, _ readRequest) (catalog, error) {
-			snap, err := store.IndexGuide()
-			return newCatalog([]map[string]string{{"id": "index", "revision": snap.Revision}}), err
-		},
-		get: func(_ context.Context, req readRequest) (any, error) {
-			if req.IDs[0] != "index" {
-				return nil, fmt.Errorf("%w: unknown lore_index ID %q; use index", errMissing, req.IDs[0])
-			}
-			snap, err := store.IndexGuide()
-			return loreIndexDocument{"index", snap}, err
-		},
-		apply: func(_ context.Context, m mutation) (mutationReceipt, error) {
-			if m.ID != "index" {
-				return mutationReceipt{}, fmt.Errorf("unknown lore_index ID %q; use index", m.ID)
-			}
-			var guide lore.IndexGuide
-			if err := decodeValue(m.Value, &guide); err != nil {
-				return mutationReceipt{}, err
-			}
-			if guide.Groups == nil {
-				return mutationReceipt{}, errors.New("lore_index requires the complete guide with groups; use [] to remove all custom groups")
-			}
-			snap, err := store.UpdateIndexGuide(lore.IndexGuideUpdate{Guide: guide, BaseRevision: m.Revision})
-			if errors.Is(err, lore.ErrRevisionConflict) {
-				err = errors.New("lore_index revision conflict; read the current guide again")
-			}
-			return mutationReceipt{m.Resource, m.Operation, "index", snap.Revision}, err
-		},
+	mkDesc := func(name, desc string) descriptor {
+		return descriptor{Name: name, Description: desc, Scopes: []string{"workspace"}, Operations: []string{opList, opGet, opUpdate}, RevisionField: "revision", Reference: "references/lore-index.md"}
 	}
-}
-
-func newLoreIndexMembershipHandler(workspace string) resourceHandler {
-	store := lore.NewStore(workspace)
-	return resourceHandler{
-		desc: descriptor{
-			Name: "lore_index_membership", Description: "Custom index-group associations and detail overrides for each existing lore item, including disabled items. List query matches ID or name. Update replaces only index_memberships; [] restores automatic grouping. Apply one item at a time and retry only failures.",
-			Scopes: []string{"workspace"}, Operations: []string{opList, opGet, opUpdate}, RevisionField: "revision", Reference: "references/lore-index.md",
-		},
-		list: func(_ context.Context, req readRequest) (catalog, error) {
-			items, err := store.ListAll()
-			out, q := []loreIndexMembershipDocument{}, strings.ToLower(req.Query)
-			for _, it := range items {
-				if q == "" || strings.Contains(strings.ToLower(it.ID), q) || strings.Contains(strings.ToLower(it.Name), q) {
-					out = append(out, loreMembershipDoc(it))
+	conflictErr := func(res, what string, err error) error {
+		if errors.Is(err, lore.ErrRevisionConflict) {
+			return fmt.Errorf("%s revision conflict; read the current %s again", res, what)
+		}
+		return err
+	}
+	return []resourceHandler{
+		{
+			desc: mkDesc("lore_index", "Workspace Lore Index: reading guide, custom and automatic group order, per-group item order and display levels. The singleton ID is index; update replaces the complete guide. Removing groups preserves items and backs up their previous associations."),
+			list: func(_ context.Context, _ configReadInput) ([]any, any, error) {
+				snap, err := store.IndexGuide()
+				return []any{map[string]string{"id": "index", "revision": snap.Revision}}, nil, err
+			},
+			get: func(_ context.Context, req configReadInput) (any, error) {
+				if req.IDs[0] != "index" {
+					return nil, fmt.Errorf("%w: unknown lore_index ID %q; use index", errMissing, req.IDs[0])
 				}
-			}
-			return newCatalog(out), err
+				snap, err := store.IndexGuide()
+				return loreIndexDocument{"index", snap}, err
+			},
+			apply: func(_ context.Context, m configApplyInput) (string, string, error) {
+				if m.ID != "index" {
+					return "", "", fmt.Errorf("unknown lore_index ID %q; use index", m.ID)
+				}
+				guide, err := decode[lore.IndexGuide](m.Value)
+				if err != nil {
+					return "", "", err
+				}
+				if guide.Groups == nil {
+					return "", "", errors.New("lore_index requires the complete guide with groups; use [] to remove all custom groups")
+				}
+				snap, err := store.UpdateIndexGuide(lore.IndexGuideUpdate{Guide: guide, BaseRevision: m.Revision})
+				return "index", snap.Revision, conflictErr("lore_index", "guide", err)
+			},
 		},
-		get: func(_ context.Context, req readRequest) (any, error) {
-			item, err := store.Get(req.IDs[0])
-			return loreMembershipDoc(item), err
-		},
-		apply: func(ctx context.Context, m mutation) (mutationReceipt, error) {
-			var val struct {
-				IndexMemberships []lore.IndexMembership `json:"index_memberships"`
-			}
-			if err := decodeValue(m.Value, &val); err != nil {
-				return mutationReceipt{}, err
-			}
-			if val.IndexMemberships == nil {
-				return mutationReceipt{}, errors.New("index_memberships must be an array; use [] to remove all custom-group associations")
-			}
-			if _, err := store.Get(m.ID); err != nil {
-				return mutationReceipt{}, err
-			}
-			res, err := store.ApplyOperations("Update lore index memberships", []lore.Operation{{
-				Op: "update", ID: m.ID, Item: lore.ItemInput{IndexMemberships: val.IndexMemberships, BaseRevision: m.Revision},
-			}})
-			if errors.Is(err, lore.ErrRevisionConflict) {
-				return mutationReceipt{}, errors.New("lore_index_membership revision conflict; read the current item again")
-			}
-			if err != nil {
-				return mutationReceipt{}, err
-			}
-			it := res.Updated[0]
-			slog.InfoContext(ctx, "[lore] index memberships updated", "item_id", it.ID, "groups", len(it.IndexMemberships))
-			return mutationReceipt{m.Resource, m.Operation, it.ID, it.UpdatedAt}, nil
+		{
+			desc: mkDesc("lore_index_membership", "Custom index-group associations and detail overrides for each existing lore item, including disabled items. List query matches ID or name. Update replaces only index_memberships; [] restores automatic grouping. Apply one item at a time and retry only failures."),
+			list: func(_ context.Context, req configReadInput) ([]any, any, error) {
+				items, err := store.ListAll()
+				out, q := []any{}, strings.ToLower(req.Query)
+				for _, it := range items {
+					if q == "" || strings.Contains(strings.ToLower(it.ID), q) || strings.Contains(strings.ToLower(it.Name), q) {
+						out = append(out, loreMembershipDoc(it))
+					}
+				}
+				return out, nil, err
+			},
+			get: func(_ context.Context, req configReadInput) (any, error) {
+				item, err := store.Get(req.IDs[0])
+				return loreMembershipDoc(item), err
+			},
+			apply: func(ctx context.Context, m configApplyInput) (string, string, error) {
+				val, err := decode[struct {
+					IndexMemberships []lore.IndexMembership `json:"index_memberships"`
+				}](m.Value)
+				if err != nil {
+					return "", "", err
+				}
+				if val.IndexMemberships == nil {
+					return "", "", errors.New("index_memberships must be an array; use [] to remove all custom-group associations")
+				}
+				if _, err := store.Get(m.ID); err != nil {
+					return "", "", err
+				}
+				res, err := store.ApplyOperations("Update lore index memberships", []lore.Operation{{Op: "update", ID: m.ID, Item: lore.ItemInput{IndexMemberships: val.IndexMemberships, BaseRevision: m.Revision}}})
+				if err != nil {
+					return "", "", conflictErr("lore_index_membership", "item", err)
+				}
+				it := res.Updated[0]
+				slog.InfoContext(ctx, "[lore] index memberships updated", "item_id", it.ID, "groups", len(it.IndexMemberships))
+				return it.ID, it.UpdatedAt, nil
+			},
 		},
 	}
 }

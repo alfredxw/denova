@@ -24,6 +24,18 @@ func evalShell(ws, tool, goos string, mode config.AgentApprovalMode, cmd string,
 	})
 }
 
+func mustRule(t *testing.T, projectID, ws string, d Decision, args string) config.AgentApprovalRule {
+	t.Helper()
+	if d.Action != ActionPrompt || d.Remember == nil {
+		t.Fatalf("expected rememberable prompt, got %+v", d)
+	}
+	r, err := NewWorkspaceRule(projectID, ws, *d.Remember, ArgumentsHash(args), d.Command+d.Details, d.Cwd, d.RuleID, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
 func TestEvaluateStructuredBrowserAndFilesystem(t *testing.T) {
 	t.Parallel()
 	ws := t.TempDir()
@@ -61,11 +73,9 @@ func TestEvaluateStructuredBrowserAndFilesystem(t *testing.T) {
 
 	parent, _ := filepath.EvalSymlinks(t.TempDir())
 	project, ext, other := filepath.Join(parent, "project"), filepath.Join(parent, "shared"), filepath.Join(parent, "private")
-	for _, d := range []string{project, ext, other} {
-		_ = os.MkdirAll(d, 0o755)
-	}
 	insideFile, extFile, siblingFile, otherFile := filepath.Join(project, "in.md"), filepath.Join(ext, "one.md"), filepath.Join(ext, "sib.md"), filepath.Join(other, "secret.md")
 	for _, f := range []string{insideFile, extFile, siblingFile, otherFile} {
+		_ = os.MkdirAll(filepath.Dir(f), 0o755)
 		_ = os.WriteFile(f, []byte("dragon\n"), 0o600)
 	}
 	fsDesc := agenttool.ToolDescriptor{Capability: config.AgentToolFilesystemRead, Source: agenttool.ToolSourceRead, MutationScope: agenttool.ToolMutationNone}
@@ -73,103 +83,85 @@ func TestEvaluateStructuredBrowserAndFilesystem(t *testing.T) {
 		b, _ := json.Marshal(args)
 		return Evaluate(Request{Mode: mode, ProjectID: "proj-fs", Workspace: project, ToolName: tool, Arguments: string(b), Descriptor: fsDesc, Rules: rules, AttachmentPaths: attach})
 	}
-	if d := fsReq(config.AgentApprovalAsk, "read", map[string]any{"path": "in.md"}, nil, nil); d.Action != ActionAllow || d.RuleID != "project_filesystem_read" {
-		t.Fatalf("project read=%+v", d)
-	}
-	if d := fsReq(config.AgentApprovalAsk, "read", map[string]any{"path": extFile}, nil, []string{extFile}); d.Action != ActionAllow || d.RuleID != "attached_file_read" {
-		t.Fatalf("attached read=%+v", d)
-	}
-	if d := fsReq(config.AgentApprovalAsk, "read", map[string]any{"path": siblingFile}, nil, []string{extFile}); d.Action != ActionPrompt {
-		t.Fatalf("sibling read=%+v", d)
-	}
-	for _, mode := range []config.AgentApprovalMode{config.AgentApprovalAsk, config.AgentApprovalWrite} {
-		if d := fsReq(mode, "read", map[string]any{"path": extFile}, nil, nil); d.Action != ActionPrompt || d.RuleID != "external_filesystem_read" || d.Remember == nil || !strings.Contains(d.Details, filepath.ToSlash(extFile)) {
-			t.Fatalf("external read %s=%+v", mode, d)
-		}
-	}
-	if d := fsReq(config.AgentApprovalFullAccess, "read", map[string]any{"path": extFile}, nil, nil); d.Action != ActionAllow || d.RuleID != "external_filesystem_read_full_access" {
-		t.Fatalf("full access read=%+v", d)
-	}
 	globArgs := map[string]any{"paths": []string{filepath.ToSlash(filepath.Join(ext, "**", "*.md"))}}
 	first := fsReq(config.AgentApprovalAsk, "glob", globArgs, nil, nil)
-	if first.Action != ActionPrompt || first.Remember == nil || first.Remember.DisplayPattern != filepath.ToSlash(ext)+"/**" {
+	if first.Remember == nil || first.Remember.DisplayPattern != filepath.ToSlash(ext)+"/**" {
 		t.Fatalf("glob proposal=%+v", first)
 	}
 	bGlob, _ := json.Marshal(globArgs)
-	rule, err := NewWorkspaceRule("proj-fs", project, *first.Remember, ArgumentsHash(string(bGlob)), first.Details, "", first.RuleID, time.Now())
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, call := range []struct {
-		tool string
-		args map[string]any
+	rule := mustRule(t, "proj-fs", project, first, string(bGlob))
+	for _, tc := range []struct {
+		mode   config.AgentApprovalMode
+		tool   string
+		args   map[string]any
+		rules  []config.AgentApprovalRule
+		attach []string
+		want   Action
+		ruleID string
 	}{
-		{"read", map[string]any{"path": extFile}},
-		{"glob", map[string]any{"paths": []string{extFile}}},
-		{"grep", map[string]any{"pattern": "dragon", "path": ext}},
+		{config.AgentApprovalAsk, "read", map[string]any{"path": "in.md"}, nil, nil, ActionAllow, "project_filesystem_read"},
+		{config.AgentApprovalAsk, "read", map[string]any{"path": extFile}, nil, []string{extFile}, ActionAllow, "attached_file_read"},
+		{config.AgentApprovalAsk, "read", map[string]any{"path": siblingFile}, nil, []string{extFile}, ActionPrompt, "external_filesystem_read"},
+		{config.AgentApprovalAsk, "read", map[string]any{"path": extFile}, nil, nil, ActionPrompt, "external_filesystem_read"},
+		{config.AgentApprovalWrite, "read", map[string]any{"path": extFile}, nil, nil, ActionPrompt, "external_filesystem_read"},
+		{config.AgentApprovalFullAccess, "read", map[string]any{"path": extFile}, nil, nil, ActionAllow, "external_filesystem_read_full_access"},
+		{config.AgentApprovalAsk, "read", map[string]any{"path": extFile}, []config.AgentApprovalRule{rule}, nil, ActionAllow, "remembered_filesystem_read"},
+		{config.AgentApprovalAsk, "glob", map[string]any{"paths": []string{extFile}}, []config.AgentApprovalRule{rule}, nil, ActionAllow, "remembered_filesystem_read"},
+		{config.AgentApprovalAsk, "grep", map[string]any{"pattern": "dragon", "path": ext}, []config.AgentApprovalRule{rule}, nil, ActionAllow, "remembered_filesystem_read"},
+		{config.AgentApprovalAsk, "read", map[string]any{"path": otherFile}, []config.AgentApprovalRule{rule}, nil, ActionPrompt, "external_filesystem_read"},
 	} {
-		if d := fsReq(config.AgentApprovalAsk, call.tool, call.args, []config.AgentApprovalRule{rule}, nil); d.Action != ActionAllow || d.RuleID != "remembered_filesystem_read" {
-			t.Fatalf("remembered %s=%+v", call.tool, d)
+		d := fsReq(tc.mode, tc.tool, tc.args, tc.rules, tc.attach)
+		if d.Action != tc.want || d.RuleID != tc.ruleID || (tc.want == ActionPrompt && (d.Remember == nil || (tc.args["path"] == extFile && !strings.Contains(d.Details, filepath.ToSlash(extFile))))) {
+			t.Fatalf("fs %s %s=%+v", tc.mode, tc.tool, d)
 		}
-	}
-	if d := fsReq(config.AgentApprovalAsk, "read", map[string]any{"path": otherFile}, []config.AgentApprovalRule{rule}, nil); d.Action != ActionPrompt || d.RuleID != "external_filesystem_read" {
-		t.Fatalf("unrelated root inherited rule: %+v", d)
 	}
 }
 
 func TestEvaluateBashModeMatrixAndStaticAnalysis(t *testing.T) {
 	t.Parallel()
 	ws := t.TempDir()
-	askAllow := []string{`rg -n "TODO" . | head -20`, "git status --short", "uniq README.md", "cut -d : -f 1 README.md", `rg 'TODO.*' .`}
-	askPrompt := []string{
-		"mkdir generated", "curl https://example.com", "git diff --ext-diff", "git diff --no-index /etc/passwd /etc/hosts",
-		"uniq /etc/passwd", "cut -d : -f 1 /etc/passwd", "cat /etc/passwd", "cat *", "diff --from-file=/etc/passwd README.md",
-		"sort -o/tmp/sorted README.md", "sort --compress-program=custom-helper README.md", "xxd -r README.md output.bin",
-		"jq -f/etc/filter.jq README.md", "find . /etc -name passwd", "find . -newer /etc/passwd", "find -L . -name passwd",
-		"grep -RIn TODO .", "file -f file-list.txt", "wc --files0-from=file-list.txt", "find . -exec cat {} ;", "rg --pre ./script needle .",
-	}
-	writeAllow := []string{
-		"mkdir generated && touch generated/out.txt", "npm install && npm test",
-		"curl -o generated.json https://example.com/data", "curl -f https://example.com/data",
-	}
-	writePrompt := []string{
-		"npm --silent publish", "npm --prefix=/tmp install", "npm install -g typescript", "go install example.com/tool@latest",
-		"go build -o=/tmp/app ./cmd/app", "curl -X POST https://example.com", "curl -XPOST https://example.com", "curl -Tpayload.txt https://example.com",
-		"curl -o/etc/result https://example.com", "curl --trace /tmp/curl.trace https://example.com", "curl -u user:secret https://example.com",
-		`curl -H "Authorization: Bearer secret" https://example.com`, "curl --unix-socket /var/run/docker.sock http://localhost/info", "curl -K .curlrc https://example.com",
-		"wget -O/etc/result https://example.com", "wget -o/tmp/wget.log https://example.com", "wget -e post_data=secret https://example.com", "wget -i urls.txt",
-		"git push origin main", "cp --target-directory=/tmp README.md", "cp -t/tmp README.md CHANGELOG.md", "touch -r/etc/passwd marker.txt",
-		"npm config set prefix /tmp/tools", "cmake --install .", "rm -rf .", `rm -rf "` + ws + `"`, "rm -rf generated/*", "curl file:///etc/passwd",
-		"cat $(pwd)/README.md", "printf hello > output.txt",
-		`awk 'BEGIN { system("touch escaped") }' README.md`, `awk '/^#/ { system("touch escaped") }' README.md`, `awk '{ print length($0) }' /etc/passwd`,
-		`awk -f stats.awk README.md`, `awk 'BEGIN { getline line < "/etc/passwd"; print line }'`, `awk '{ print > "output.txt" }' README.md`,
-		`f=$(printf README.md); cat "$f"`, `grep -q needle README.md && f=/etc/passwd; cat "$f"`, `f=README.md | cat; cat "$f"`,
-		`f=/etc/passwd; cat "$f"`, `cd /tmp && cat result.txt`, `printf -v path /etc/passwd; cat "$path"`, `printf '%n' PATH; cat README.md`, `cat "$UNTRUSTED_PATH"`,
-	}
-	checkAll := func(mode config.AgentApprovalMode, want Action, cmds []string) {
+	checkAll := func(mode config.AgentApprovalMode, want Action, cmds ...string) {
+		t.Helper()
 		for _, cmd := range cmds {
 			if got := evalShell(ws, "bash", "", mode, cmd, nil, nil); got.Action != want {
 				t.Fatalf("mode=%s cmd=%q got=%s (%s) want=%s", mode, cmd, got.Action, got.RuleID, want)
 			}
 		}
 	}
-	checkAll(config.AgentApprovalAsk, ActionAllow, askAllow)
-	checkAll(config.AgentApprovalAsk, ActionPrompt, askPrompt)
-	checkAll(config.AgentApprovalWrite, ActionAllow, writeAllow)
-	checkAll(config.AgentApprovalWrite, ActionPrompt, writePrompt)
-	if got := evalShell(ws, "bash", "", config.AgentApprovalFullAccess, "custom-project-command --fix", nil, nil); got.Action != ActionAllow {
-		t.Fatalf("full access=%+v", got)
-	}
+	checkAll(config.AgentApprovalAsk, ActionAllow, `rg -n "TODO" . | head -20`, "git status --short", "uniq README.md", "cut -d : -f 1 README.md", `rg 'TODO.*' .`)
+	checkAll(config.AgentApprovalAsk, ActionPrompt,
+		"mkdir generated", "curl https://example.com", "git diff --ext-diff", "git diff --no-index /etc/passwd /etc/hosts",
+		"uniq /etc/passwd", "cut -d : -f 1 /etc/passwd", "cat /etc/passwd", "cat *", "diff --from-file=/etc/passwd README.md",
+		"sort -o/tmp/sorted README.md", "sort --compress-program=custom-helper README.md", "xxd -r README.md output.bin",
+		"jq -f/etc/filter.jq README.md", "find . /etc -name passwd", "find . -newer /etc/passwd", "find -L . -name passwd",
+		"grep -RIn TODO .", "file -f file-list.txt", "wc --files0-from=file-list.txt", "find . -exec cat {} ;", "rg --pre ./script needle .")
+	checkAll(config.AgentApprovalWrite, ActionAllow,
+		"mkdir generated && touch generated/out.txt", "npm install && npm test",
+		"curl -o generated.json https://example.com/data", "curl -f https://example.com/data")
+	checkAll(config.AgentApprovalWrite, ActionPrompt,
+		"npm --silent publish", "npm --prefix=/tmp install", "npm install -g typescript", "go install example.com/tool@latest",
+		"go build -o=/tmp/app ./cmd/app", "curl -X POST https://example.com", "curl -XPOST https://example.com", "curl -Tpayload.txt https://example.com",
+		"curl -o/etc/result https://example.com", "curl --trace /tmp/curl.trace https://example.com", "curl -u user:secret https://example.com",
+		`curl -H "Authorization: Bearer secret" https://example.com`, "curl --unix-socket /var/run/docker.sock http://localhost/info", "curl -K .curlrc https://example.com",
+		"wget -O/etc/result https://example.com", "wget -o/tmp/wget.log https://example.com", "wget -e post_data=secret https://example.com", "wget -i urls.txt",
+		"git push origin main", "cp --target-directory=/tmp README.md", "cp -t/tmp README.md CHANGELOG.md", "touch -r/etc/passwd marker.txt",
+		"npm config set prefix /tmp/tools", "cmake --install .", "rm -rf .", `rm -rf "`+ws+`"`, "rm -rf generated/*", "curl file:///etc/passwd",
+		"cat $(pwd)/README.md", "printf hello > output.txt",
+		`awk 'BEGIN { system("touch escaped") }' README.md`, `awk '/^#/ { system("touch escaped") }' README.md`, `awk '{ print length($0) }' /etc/passwd`,
+		`awk -f stats.awk README.md`, `awk 'BEGIN { getline line < "/etc/passwd"; print line }'`, `awk '{ print > "output.txt" }' README.md`,
+		`f=$(printf README.md); cat "$f"`, `grep -q needle README.md && f=/etc/passwd; cat "$f"`, `f=README.md | cat; cat "$f"`,
+		`f=/etc/passwd; cat "$f"`, `cd /tmp && cat result.txt`, `printf -v path /etc/passwd; cat "$path"`, `printf '%n' PATH; cat README.md`, `cat "$UNTRUSTED_PATH"`)
+	checkAll(config.AgentApprovalFullAccess, ActionAllow, "custom-project-command --fix")
 
 	textWS := filepath.Join(t.TempDir(), ".nova", "示例书")
 	_ = os.MkdirAll(textWS, 0o755)
 	awkCmd := fmt.Sprintf(`cd %q && awk '{gsub(/[[:space:]]/,""); n+=length($0)} END{print n}' "chapters/ch1.md"`, textWS)
+	pyCmd := fmt.Sprintf(`cd %q && f="chapters/ch1.md" && grep -c "——" "$f"; python3 -c "print(1)"`, textWS)
 	for _, mode := range []config.AgentApprovalMode{config.AgentApprovalAsk, config.AgentApprovalWrite} {
 		if d := evalShell(textWS, "bash", "", mode, awkCmd, nil, nil); d.Action != ActionAllow || d.Risk != RiskLow {
 			t.Fatalf("awk mode=%s got=%+v", mode, d)
 		}
 	}
-	pyCmd := fmt.Sprintf(`cd %q && f="chapters/ch1.md" && grep -c "——" "$f"; python3 -c "print(1)"`, textWS)
 	if d := evalShell(textWS, "bash", "", config.AgentApprovalWrite, pyCmd, nil, nil); d.Action != ActionAllow || d.Risk != RiskMedium {
 		t.Fatalf("write py got=%+v", d)
 	}
@@ -182,26 +174,18 @@ func TestEvaluateBashModeMatrixAndStaticAnalysis(t *testing.T) {
 	if d := evalShell(ws, "pwsh", "linux", config.AgentApprovalAsk, "Get-Content README.md", nil, nil); d.Action != ActionAllow || d.RuleID != "pwsh_safe_read" {
 		t.Fatalf("pwsh on linux=%+v", d)
 	}
-
 	extDir := t.TempDir()
 	att, sib := filepath.Join(extDir, "a.json"), filepath.Join(extDir, "b.json")
 	_ = os.WriteFile(att, []byte(`{}`), 0o600)
 	_ = os.WriteFile(sib, []byte(`{}`), 0o600)
-	if d := evalShell(ws, "bash", "", config.AgentApprovalAsk, "jq . "+att, nil, []string{att}); d.Action != ActionAllow {
-		t.Fatalf("attached jq=%+v", d)
-	}
-	if d := evalShell(ws, "bash", "", config.AgentApprovalAsk, "cat "+sib, nil, []string{att}); d.Action != ActionPrompt {
-		t.Fatalf("sibling cat=%+v", d)
-	}
-	if d := evalShell(ws, "bash", "", config.AgentApprovalWrite, "touch "+att, nil, []string{att}); d.Action != ActionPrompt {
-		t.Fatalf("attached touch=%+v", d)
-	}
-	if d := evalShell(ws, "pwsh", "", config.AgentApprovalWrite, "Set-Content -Path "+att+" x", nil, []string{att}); d.Action != ActionPrompt {
-		t.Fatalf("attached pwsh write=%+v", d)
+	if evalShell(ws, "bash", "", config.AgentApprovalAsk, "jq . "+att, nil, []string{att}).Action != ActionAllow ||
+		evalShell(ws, "bash", "", config.AgentApprovalAsk, "cat "+sib, nil, []string{att}).Action != ActionPrompt ||
+		evalShell(ws, "bash", "", config.AgentApprovalWrite, "touch "+att, nil, []string{att}).Action != ActionPrompt ||
+		evalShell(ws, "pwsh", "", config.AgentApprovalWrite, "Set-Content -Path "+att+" x", nil, []string{att}).Action != ActionPrompt {
+		t.Fatal("attachment boundary mismatch")
 	}
 	if runtime.GOOS != "windows" {
-		outside := t.TempDir()
-		_ = os.Symlink(outside, filepath.Join(ws, "outside"))
+		_ = os.Symlink(t.TempDir(), filepath.Join(ws, "outside"))
 		for _, cmd := range []string{"touch outside/escaped.txt", "cd outside && cat result.txt"} {
 			if d := evalShell(ws, "bash", "", config.AgentApprovalWrite, cmd, nil, nil); d.Action != ActionPrompt {
 				t.Fatalf("symlink %q=%+v", cmd, d)
@@ -256,16 +240,17 @@ func TestEvaluateCriticalPowerShellEnvAndMalformed(t *testing.T) {
 		}
 	}
 	dangerEnv, _ := json.Marshal(map[string]any{"command": "cat README.md", "env": map[string]string{"PATH": ws}})
+	safeEnv, _ := json.Marshal(map[string]any{"command": "cat README.md", "env": map[string]string{"CI": "1"}})
+	shDesc := agenttool.ToolDescriptor{Source: agenttool.ToolSourceShell}
 	for _, mode := range []config.AgentApprovalMode{config.AgentApprovalAsk, config.AgentApprovalWrite, config.AgentApprovalFullAccess} {
-		if d := Evaluate(Request{Mode: mode, Workspace: ws, ToolName: "bash", Arguments: string(dangerEnv), Descriptor: agenttool.ToolDescriptor{Source: agenttool.ToolSourceShell}}); d.Action != ActionDeny || d.RuleID != "critical_shell_environment_override" {
+		if d := Evaluate(Request{Mode: mode, Workspace: ws, ToolName: "bash", Arguments: string(dangerEnv), Descriptor: shDesc}); d.Action != ActionDeny || d.RuleID != "critical_shell_environment_override" {
 			t.Fatalf("danger env mode=%s got=%+v", mode, d)
 		}
 	}
-	safeEnv, _ := json.Marshal(map[string]any{"command": "cat README.md", "env": map[string]string{"CI": "1"}})
-	if d := Evaluate(Request{Mode: config.AgentApprovalAsk, Workspace: ws, ToolName: "bash", Arguments: string(safeEnv), Descriptor: agenttool.ToolDescriptor{Source: agenttool.ToolSourceShell}}); d.Action != ActionPrompt || d.RuleID != "shell_environment_override" {
+	if d := Evaluate(Request{Mode: config.AgentApprovalAsk, Workspace: ws, ToolName: "bash", Arguments: string(safeEnv), Descriptor: shDesc}); d.Action != ActionPrompt || d.RuleID != "shell_environment_override" {
 		t.Fatalf("ordinary env=%+v", d)
 	}
-	if d := Evaluate(Request{Mode: config.AgentApprovalFullAccess, Workspace: ws, ToolName: "bash", Arguments: `{`, Descriptor: agenttool.ToolDescriptor{Source: agenttool.ToolSourceShell}}); d.Action != ActionDeny {
+	if d := Evaluate(Request{Mode: config.AgentApprovalFullAccess, Workspace: ws, ToolName: "bash", Arguments: `{`, Descriptor: shDesc}); d.Action != ActionDeny {
 		t.Fatalf("malformed=%+v", d)
 	}
 }
@@ -277,24 +262,19 @@ func TestWorkspaceCommandRulesAndArgumentsHash(t *testing.T) {
 		t.Fatal("ArgumentsHash did not canonicalize JSON")
 	}
 	first := evalShell(ws, "bash", "", config.AgentApprovalAsk, "go test ./internal/agents/...", nil, nil)
-	if first.Action != ActionPrompt || first.Remember == nil || first.Remember.DisplayPattern != "go test ..." {
+	if first.Remember == nil || first.Remember.DisplayPattern != "go test ..." {
 		t.Fatalf("first=%+v", first)
 	}
-	rule, err := NewWorkspaceRule("proj-1", ws, *first.Remember, ArgumentsHash(`{"command":"go test ./internal/agents/..."}`), first.Command, first.Cwd, first.RuleID, time.Now())
-	if err != nil {
-		t.Fatal(err)
-	}
+	rule := mustRule(t, "proj-1", ws, first, `{"command":"go test ./internal/agents/..."}`)
 	if d := evalShell(ws, "bash", "", config.AgentApprovalAsk, "go test ./internal/app/...", []config.AgentApprovalRule{rule}, nil); d.Action != ActionAllow || d.RuleID != rule.ID {
 		t.Fatalf("same family=%+v", d)
 	}
 	if d := evalShell(ws, "bash", "", config.AgentApprovalAsk, "go test -exec sh ./internal/app/...", []config.AgentApprovalRule{rule}, nil); d.Action != ActionPrompt || d.Remember != nil {
 		t.Fatalf("risky flag=%+v", d)
 	}
-	if d := Evaluate(Request{Mode: config.AgentApprovalAsk, ProjectID: "other", Workspace: ws, ToolName: "bash", Arguments: `{"command":"go test ./..."}`, Rules: []config.AgentApprovalRule{rule}, Descriptor: agenttool.ToolDescriptor{Source: agenttool.ToolSourceShell}}); d.Action != ActionPrompt {
-		t.Fatalf("cross-project leaked=%+v", d)
-	}
-	if d := evalShell(t.TempDir(), "bash", "", config.AgentApprovalAsk, "go test ./...", []config.AgentApprovalRule{rule}, nil); d.Action != ActionPrompt {
-		t.Fatalf("cross-workspace leaked=%+v", d)
+	if Evaluate(Request{Mode: config.AgentApprovalAsk, ProjectID: "other", Workspace: ws, ToolName: "bash", Arguments: `{"command":"go test ./..."}`, Rules: []config.AgentApprovalRule{rule}, Descriptor: agenttool.ToolDescriptor{Source: agenttool.ToolSourceShell}}).Action != ActionPrompt ||
+		evalShell(t.TempDir(), "bash", "", config.AgentApprovalAsk, "go test ./...", []config.AgentApprovalRule{rule}, nil).Action != ActionPrompt {
+		t.Fatal("rule leaked across project/workspace")
 	}
 	for _, oneShot := range []string{"curl https://example.com/a.zip", "git fetch ext::helper", "npx --yes prettier .", "npm exec --yes prettier .", "go test -toolexec sh ./...", "cargo test --config build.rustc-wrapper=sh"} {
 		if d := evalShell(ws, "bash", "", config.AgentApprovalAsk, oneShot, nil, nil); d.Action != ActionPrompt || d.Remember != nil {
@@ -302,13 +282,10 @@ func TestWorkspaceCommandRulesAndArgumentsHash(t *testing.T) {
 		}
 	}
 	pushFirst := evalShell(ws, "bash", "", config.AgentApprovalWrite, "git push origin main", nil, nil)
-	if pushFirst.Action != ActionPrompt || pushFirst.Remember == nil || pushFirst.Remember.DisplayPattern != "git push origin ..." {
+	if pushFirst.Remember == nil || pushFirst.Remember.DisplayPattern != "git push origin ..." {
 		t.Fatalf("pushFirst=%+v", pushFirst)
 	}
-	pushRule, err := NewWorkspaceRule("proj-1", ws, *pushFirst.Remember, ArgumentsHash(`{"command":"git push origin main"}`), pushFirst.Command, pushFirst.Cwd, pushFirst.RuleID, time.Now())
-	if err != nil {
-		t.Fatal(err)
-	}
+	pushRule := mustRule(t, "proj-1", ws, pushFirst, `{"command":"git push origin main"}`)
 	if d := evalShell(ws, "bash", "", config.AgentApprovalWrite, "git push origin feature", []config.AgentApprovalRule{pushRule}, nil); d.Action != ActionAllow {
 		t.Fatalf("ordinary push=%+v", d)
 	}

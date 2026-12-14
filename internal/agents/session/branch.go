@@ -1,7 +1,7 @@
 package session
 
 import (
-	"bytes"
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -10,6 +10,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -29,46 +30,51 @@ import (
 var (
 	ErrSessionNotFound      = errors.New("session not found")
 	ErrBranchTargetNotFound = errors.New("branch target message not found")
+
+	branchPreservedCapabilities = []string{
+		agenthistory.ClearCapability, agenthistory.CompactionCapability,
+		agenthistory.CompactionHealthCapability, agenthistory.ElisionCapability,
+		"agent.goal", "agent.todo",
+	}
 )
 
-// BranchRequest creates a new independent conversation inheriting source
-// history and model context up to and including TargetMessageID.
-type BranchRequest struct {
-	SourceSessionID string
-	TargetMessageID string
-	Title           string
-}
+type (
+	BranchRequest struct {
+		SourceSessionID, TargetMessageID, Title string
+	}
+	branchItem struct {
+		seq       int64
+		kind      string
+		payload   any
+		createdAt time.Time
+	}
+	branchCapabilityStream struct {
+		key          agentsession.Key
+		capabilities map[string]json.RawMessage
+	}
+	branchSnapshot struct {
+		sourceID, sourceTitle, targetEntryID string
+		runtimeConfig                        *conversationconfig.Config
+		items                                []branchItem
+		capabilityStreams                    []branchCapabilityStream
+	}
+	branchAssetCopier struct {
+		stateRoot, sessionsDir, targetArtifactDir                          string
+		sourceScope, targetScope                                           agentattachment.Scope
+		sourceAttachmentPrefix, sourceArtifactPrefix, targetArtifactPrefix string
+		copiedAttachments, copiedArtifacts                                 map[string]string
+		createdArtifactDir                                                 bool
+	}
+)
 
-type branchItem struct {
-	seq          int64
-	kind         string
-	dropped      bool
-	message      *messageEntryPayload
-	contextBatch *contextBatchPayload
-	clear        *clearEntryPayload
-	display      *DisplayEvent
-	external     *externaljournal.Record
-	createdAt    time.Time
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if v = strings.TrimSpace(v); v != "" {
+			return v
+		}
+	}
+	return ""
 }
-
-type branchCapabilityStream struct {
-	key          agentsession.Key
-	capabilities map[string]json.RawMessage
-}
-
-type activeBranchExternalOp struct {
-	id             string
-	configRevision uint64
-	startedTools   map[string]int
-}
-
-type branchSnapshot struct {
-	sourceID, sourceArtifactBase, sourceTitle, targetEntryID string
-	runtimeConfig                                            *conversationconfig.Config
-	items                                                    []branchItem
-	capabilityStreams                                        []branchCapabilityStream
-}
-
 func historyRowID(id string, createdAt time.Time, position int) string {
 	if id != "" {
 		return id
@@ -79,55 +85,9 @@ func historyRowID(id string, createdAt time.Time, position int) string {
 	return fmt.Sprintf("history-%d", position)
 }
 
-func matchesLegacyHistoryRowID(targetID string, position int) bool {
-	if targetID == fmt.Sprintf("history-%d", position) {
-		return true
-	}
-	suffix := "-" + strconv.Itoa(position)
-	if !strings.HasPrefix(targetID, "history-") || !strings.HasSuffix(targetID, suffix) {
-		return false
-	}
-	middle := targetID[len("history-") : len(targetID)-len(suffix)]
-	if len(middle) == 0 {
-		return false
-	}
-	for _, r := range middle {
-		if (r < '0' || r > '9') && r != '.' {
-			return false
-		}
-	}
-	return true
-}
-
-func isBranchPreservedCapability(capability string) bool {
-	switch capability {
-	case agenthistory.ClearCapability, agenthistory.CompactionCapability,
-		agenthistory.CompactionHealthCapability, agenthistory.ElisionCapability,
-		"agent.goal", "agent.todo":
-		return true
-	}
-	return false
-}
-
-func remapBranchAgentSessionKey(key agentsession.Key, sourceID, newID string) agentsession.Key {
-	remapped := agentsession.Key{Namespace: key.Namespace, ID: key.ID, Attributes: maps.Clone(key.Attributes)}
-	if remapped.Attributes != nil && remapped.Attributes["session"] == sourceID {
-		remapped.Attributes["session"] = newID
-	}
-	if projectID := remapped.Attributes["project"]; projectID != "" && remapped.ID == projectID+":"+sourceID {
-		remapped.ID = projectID + ":" + newID
-	} else if remapped.ID == sourceID {
-		remapped.ID = newID
-	}
-	return remapped
-}
-
-// Branch creates a new independent conversation inheriting source history and
-// model context up to and including req.TargetMessageID.
 func (s *Store) Branch(ctx context.Context, req BranchRequest) (*Session, error) {
-	ctx = defaultContext(ctx)
-	if err := ctx.Err(); err != nil {
-		return nil, err
+	if ctx = cmp.Or(ctx, context.Background()); ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
 	sourceID, targetMessageID := strings.TrimSpace(req.SourceSessionID), strings.TrimSpace(req.TargetMessageID)
 	if err := validateSessionID(sourceID); err != nil {
@@ -140,30 +100,28 @@ func (s *Store) Branch(ctx context.Context, req BranchRequest) (*Session, error)
 	if err != nil {
 		return nil, err
 	}
-	snapshot, err := captureBranchSnapshot(ctx, db, s.dir, sourceID, targetMessageID)
+	snapshot, err := captureBranchSnapshot(ctx, db, sourceID, targetMessageID)
 	if err != nil {
 		return nil, err
 	}
-	title := strings.TrimSpace(req.Title)
-	if title == "" {
-		title = strings.TrimSpace(snapshot.sourceTitle)
-	}
-	if title == "" {
-		title = defaultSessionTitle
-	}
-
-	newID := newSessionID()
-	targetArtifactBase, stateRoot := filepath.Join(s.dir, newID+".jsonl"), filepath.Dir(s.dir)
+	branchID := newID("s-")
+	targetArtifactDir, stateRoot := sessionToolArtifactDirectory(filepath.Join(s.dir, branchID+".jsonl")), filepath.Dir(s.dir)
 	cleanup := true
 	defer func() {
 		if cleanup {
-			_ = os.RemoveAll(sessionToolArtifactDirectory(targetArtifactBase))
-			_ = agentattachment.RemoveScope(stateRoot, agentattachment.SessionScope(newID))
+			_ = os.RemoveAll(targetArtifactDir)
+			_ = agentattachment.RemoveScope(stateRoot, agentattachment.SessionScope(branchID))
 		}
 	}()
-
-	copier := newBranchAssetCopier(snapshot.sourceID, snapshot.sourceArtifactBase, newID, targetArtifactBase)
-	if err := rewriteBranchAssets(snapshot.items, copier); err != nil {
+	srcScope, dstScope := agentattachment.SessionScope(snapshot.sourceID), agentattachment.SessionScope(branchID)
+	copier := &branchAssetCopier{
+		stateRoot: stateRoot, sessionsDir: s.dir, targetArtifactDir: targetArtifactDir,
+		sourceScope: srcScope, targetScope: dstScope, sourceAttachmentPrefix: agentattachment.ScopePrefix(srcScope),
+		sourceArtifactPrefix: snapshot.sourceID + ".jsonl" + sessionToolArtifactDirectorySuffix + "/",
+		targetArtifactPrefix: branchID + ".jsonl" + sessionToolArtifactDirectorySuffix + "/",
+		copiedAttachments:    map[string]string{}, copiedArtifacts: map[string]string{},
+	}
+	if err := copier.rewriteItems(snapshot.items); err != nil {
 		return nil, fmt.Errorf("copy branch assets: %w", err)
 	}
 	if copier.createdArtifactDir {
@@ -171,92 +129,62 @@ func (s *Store) Branch(ctx context.Context, req BranchRequest) (*Session, error)
 			return nil, fmt.Errorf("sync branch asset directories: %w", err)
 		}
 	}
-
-	var createdRow sessionHeaderRow
+	now := time.Now().UTC()
+	header := sessionHeaderRow{
+		ID: branchID, Incarnation: newID("journal-"), Title: firstNonEmpty(req.Title, snapshot.sourceTitle, defaultSessionTitle),
+		ParentSessionID: snapshot.sourceID, BranchEntryID: snapshot.targetEntryID,
+		RuntimeConfig: snapshot.runtimeConfig, CreatedAt: now, UpdatedAt: now,
+	}
 	if err := db.withWriteTx(ctx, func(conn *sql.Conn) error {
-		now, incarnation := time.Now().UTC(), newSessionJournalIncarnationID()
-		cfgJSON, cfgRev, err := marshalSeedConfig(snapshot.runtimeConfig)
-		if err != nil {
+		if err := upsertSessionHeaderTx(ctx, conn, header); err != nil {
 			return err
 		}
-		if _, err := conn.ExecContext(ctx, `
-			INSERT INTO sessions (
-				id, incarnation, title, parent_session_id, branch_entry_id,
-				runtime_config_json, runtime_config_revision, context_revision,
-				clear_after_seq, pending_interrupt_json, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, '', ?, ?)
-		`, newID, incarnation, title, snapshot.sourceID, snapshot.targetEntryID, cfgJSON, cfgRev, now.UnixNano(), now.UnixNano()); err != nil {
-			return err
-		}
-
-		var ctxRev uint64
-		var clearAfterSeq int64
 		for _, item := range snapshot.items {
-			if item.dropped {
-				continue
-			}
-			switch item.kind {
-			case entryKindMessage, entryKindContextMessage:
-				rec := *item.message
-				ctxRev++
-				rec.ContextRevision = ctxRev
-				rec.AgentCommandID, rec.AgentOperationID, rec.AgentCycle, rec.ResolveInterruptionID = "", "", 0, ""
-				if err := insertMessageEntry(ctx, conn, newID, item.kind, &rec.Message, rec.MessageMetadata, "", nonZeroTime(rec.CreatedAt, item.createdAt)); err != nil {
-					return err
-				}
-			case entryKindContextBatch:
-				batch := *item.contextBatch
-				ctxRev += uint64(len(batch.Messages))
-				batch.ContextRevision = ctxRev
-				if err := insertContextBatchEntryTx(ctx, conn, newID, batch, nonZeroTime(batch.CreatedAt, item.createdAt)); err != nil {
-					return err
-				}
-			case entryKindClear:
-				marker := *item.clear
-				ctxRev++
-				marker.ContextRevision = ctxRev
-				seq, err := insertClearEntryTx(ctx, conn, newID, marker, nonZeroTime(marker.CreatedAt, item.createdAt))
-				if err != nil {
-					return err
-				}
-				clearAfterSeq = seq
-			case entryKindDisplay:
-				display := *item.display
+			switch v := item.payload.(type) {
+			case *messageEntryPayload:
+				rec := *v
+				header.ContextRevision++
+				rec.ContextRevision, rec.AgentCommandID, rec.AgentOperationID, rec.AgentCycle, rec.ResolveInterruptionID = header.ContextRevision, "", "", 0, ""
+				err = insertMessageEntry(ctx, conn, branchID, item.kind, &rec.Message, rec.MessageMetadata, "", nonZeroTime(rec.CreatedAt, item.createdAt))
+			case *contextBatchPayload:
+				batch := *v
+				header.ContextRevision += uint64(len(batch.Messages))
+				batch.ContextRevision = header.ContextRevision
+				err = insertContextBatchEntryTx(ctx, conn, branchID, batch, nonZeroTime(batch.CreatedAt, item.createdAt))
+			case *clearEntryPayload:
+				marker := *v
+				header.ContextRevision++
+				marker.ContextRevision = header.ContextRevision
+				header.ClearAfterSeq, err = insertClearEntryTx(ctx, conn, branchID, marker, nonZeroTime(marker.CreatedAt, item.createdAt))
+			case *DisplayEvent:
+				display := *v
 				display.CreatedAt = nonZeroTime(display.CreatedAt, item.createdAt)
-				if err := insertDisplayEntryTx(ctx, conn, newID, display); err != nil {
-					return err
-				}
-			case entryKindExternal:
-				ext := *item.external
+				_, err = insertDisplayEntryTx(ctx, conn, branchID, display, "")
+			case *externaljournal.Record:
+				ext := *v
 				if snapshot.runtimeConfig != nil {
 					ext.ConfigRevision = 1
 				}
-				if err := insertExternalRecordTx(ctx, conn, newID, ext); err != nil {
-					return err
-				}
+				err = insertExternalRecordTx(ctx, conn, branchID, ext, "")
+			}
+			if err != nil {
+				return err
 			}
 		}
-
-		if _, err := conn.ExecContext(ctx, `UPDATE sessions SET context_revision = ?, clear_after_seq = ?, updated_at = ? WHERE id = ?`,
-			int64(ctxRev), clearAfterSeq, now.UnixNano(), newID); err != nil {
+		if err := upsertSessionHeaderTx(ctx, conn, header); err != nil {
 			return err
 		}
-		canonicalMessages := make([]*agentschema.Message, 0)
-		if err := visitCanonicalMessagesQuery(ctx, conn, newID, clearAfterSeq, 0, func(m *agentschema.Message) error {
-			canonicalMessages = append(canonicalMessages, m)
-			return nil
-		}); err != nil {
+		canonicalMessages, err := readSessionMessages(ctx, conn, branchID, header.ClearAfterSeq, true)
+		if err != nil {
 			return fmt.Errorf("read branched canonical transcript: %w", err)
 		}
 		orderedCanonical := agentcanonical.CanonicalContextStateOrder(canonicalMessages)
 		if err := agentcanonical.ValidateImportedTranscript(orderedCanonical); err != nil {
 			return fmt.Errorf("branched canonical transcript is invalid: %w", err)
 		}
-		extProj, err := loadExternalProjection(ctx, conn, newID, clearAfterSeq)
-		if err != nil {
+		if extProj, err := loadExternalProjection(ctx, conn, branchID, header.ClearAfterSeq); err != nil {
 			return err
-		}
-		if err := extProj.RequireIdle(); err != nil {
+		} else if err := extProj.RequireIdle(); err != nil {
 			return fmt.Errorf("branched session external state is not idle: %w", err)
 		}
 		for _, stream := range snapshot.capabilityStreams {
@@ -264,563 +192,388 @@ func (s *Store) Branch(ctx context.Context, req BranchRequest) (*Session, error)
 			if len(filtered) == 0 {
 				continue
 			}
-			remappedKey := remapBranchAgentSessionKey(stream.key, snapshot.sourceID, newID)
-			remappedCanonical, err := agentsession.CanonicalKey(remappedKey)
+			r := agentsession.Key{Namespace: stream.key.Namespace, ID: stream.key.ID, Attributes: maps.Clone(stream.key.Attributes)}
+			if r.Attributes["session"] == snapshot.sourceID {
+				r.Attributes["session"] = branchID
+			}
+			if proj := r.Attributes["project"]; proj != "" && r.ID == proj+":"+snapshot.sourceID {
+				r.ID = proj + ":" + branchID
+			} else if r.ID == snapshot.sourceID {
+				r.ID = branchID
+			}
+			remappedKey, remappedCanonical, err := normalizeAgentKey(r)
 			if err != nil {
 				return err
 			}
 			records, err := buildCapabilityChangeRecords(nil, filtered)
+			if err == nil {
+				_, err = appendAgentRecordsWithSeqTx(ctx, conn, remappedKey, remappedCanonical, branchID, false, 0, records, nil)
+			}
 			if err != nil {
 				return err
 			}
-			if _, err := appendAgentRecordsWithSeqTx(ctx, conn, remappedKey, remappedCanonical, newID, false, true, 0, records, nil); err != nil {
-				return err
-			}
 		}
-		row, found, err := loadSessionHeader(ctx, conn, newID)
-		if err != nil || !found {
-			return fmt.Errorf("verify branched session: %w", err)
-		}
-		createdRow = row
 		return nil
 	}); err != nil {
 		return nil, err
 	}
-
-	branched := s.wrapSession(createdRow)
 	s.mu.Lock()
-	s.cacheSessionLocked(newID, branched)
+	branched := s.cacheSessionLocked(header)
 	s.mu.Unlock()
 	cleanup = false
 	return branched, nil
 }
 
-func nonZeroTime(ts, fallback time.Time) time.Time {
-	if ts.IsZero() {
-		return fallback
-	}
-	return ts
-}
-
-func filterBranchCapabilities(raw map[string]json.RawMessage, orderedCanonical []*agentschema.Message) map[string]json.RawMessage {
+func filterBranchCapabilities(raw map[string]json.RawMessage, ordered []*agentschema.Message) map[string]json.RawMessage {
 	filtered := maps.Clone(raw)
 	if compact, present, err := agenthistory.CompactionStateFrom(filtered); err == nil && present {
 		clearState, clearPresent, _ := agenthistory.ClearStateFrom(filtered)
-		if effective, active := agenthistory.ClearCompaction(compact, present, clearState, clearPresent); active && effective.ReplacementTo > len(orderedCanonical) {
+		if effective, active := agenthistory.ClearCompaction(compact, present, clearState, clearPresent); active && effective.ReplacementTo > len(ordered) {
 			delete(filtered, agenthistory.CompactionCapability)
 		}
 	}
 	if elision, err := agenthistory.ElisionStateFrom(filtered); err == nil && len(elision.Replacements) > 0 {
-		kept := make([]agenthistory.ElisionReplacement, 0, len(elision.Replacements))
-		for _, r := range elision.Replacements {
-			if r.MessageIndex >= 0 && r.MessageIndex < len(orderedCanonical) {
-				kept = append(kept, r)
-			}
-		}
-		if len(kept) == 0 {
+		elision.Replacements = slices.DeleteFunc(elision.Replacements, func(r agenthistory.ElisionReplacement) bool {
+			return r.MessageIndex < 0 || r.MessageIndex >= len(ordered)
+		})
+		if len(elision.Replacements) == 0 {
 			delete(filtered, agenthistory.ElisionCapability)
-		} else {
-			elision.Replacements = kept
-			if _, err := elision.Project(orderedCanonical); err != nil {
-				delete(filtered, agenthistory.ElisionCapability)
-			} else if encoded, err := json.Marshal(elision); err == nil {
-				filtered[agenthistory.ElisionCapability] = encoded
-			}
+		} else if _, err := elision.Project(ordered); err != nil {
+			delete(filtered, agenthistory.ElisionCapability)
+		} else if encoded, err := json.Marshal(elision); err == nil {
+			filtered[agenthistory.ElisionCapability] = encoded
 		}
 	}
 	return filtered
 }
 
-func captureBranchSnapshot(ctx context.Context, db *sessionDB, sessionsDir, sourceID, targetMessageID string) (branchSnapshot, error) {
-	tx, err := db.reader.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
-	if err != nil {
-		return branchSnapshot{}, err
+func decodePtr[T any](s string) (any, error) { v, err := decodeJSONString[T](s); return &v, err }
+func decodeBranchPayload(kind, payload string) (any, error) {
+	switch kind {
+	case entryKindMessage, entryKindContextMessage:
+		return decodePtr[messageEntryPayload](payload)
+	case entryKindContextBatch:
+		return decodePtr[contextBatchPayload](payload)
+	case entryKindClear:
+		return decodePtr[clearEntryPayload](payload)
+	case entryKindDisplay:
+		return decodePtr[DisplayEvent](payload)
+	case entryKindExternal:
+		return decodePtr[externaljournal.Record](payload)
 	}
-	defer tx.Rollback()
-	header, foundHeader, err := loadSessionHeader(ctx, tx, sourceID)
-	if err != nil {
-		return branchSnapshot{}, err
-	}
-	if !foundHeader {
-		return branchSnapshot{}, fmt.Errorf("%w: %s", ErrSessionNotFound, sourceID)
-	}
-	extProj, err := loadExternalProjection(ctx, tx, sourceID, header.ClearAfterSeq)
-	if err != nil {
-		return branchSnapshot{}, err
-	}
+	return nil, nil
+}
 
-	var (
-		items         []branchItem
-		historyPos    int
-		activeOp      *activeBranchExternalOp
-		found         bool
-		targetSeq     int64
-		targetMeta    MessageMetadata
-		targetMsgID   string
-		targetCreated time.Time
-	)
-	if err := eachRow(ctx, tx, `SELECT seq, kind, payload_json, created_at FROM session_entries WHERE session_id = ? ORDER BY seq ASC`, []any{sourceID}, func(rows *sql.Rows) error {
-		var seq, createdNS int64
-		var kind, payload string
-		if err := rows.Scan(&seq, &kind, &payload, &createdNS); err != nil {
+func captureBranchSnapshot(ctx context.Context, db *sessionDB, sourceID, targetMessageID string) (branchSnapshot, error) {
+	var snap branchSnapshot
+	return snap, db.withReadTx(ctx, func(tx *sql.Tx) error {
+		header, foundHeader, err := loadSessionHeader(ctx, tx, sourceID)
+		if err != nil || !foundHeader {
+			return cmp.Or(err, fmt.Errorf("%w: %s", ErrSessionNotFound, sourceID))
+		}
+		extProj, err := loadExternalProjection(ctx, tx, sourceID, header.ClearAfterSeq)
+		if err != nil {
 			return err
 		}
-		createdAt := time.Unix(0, createdNS).UTC()
-		if found {
-			switch kind {
-			case entryKindExternal:
-				if activeOp == nil {
-					return errStopScan
-				}
-				var ext externaljournal.Record
-				if err := json.Unmarshal([]byte(payload), &ext); err != nil {
-					return err
-				}
-				if ext.Kind != externaljournal.OperationClosed || ext.OperationID != activeOp.id {
-					return errStopScan
-				}
-				items = append(items, branchItem{seq: seq, kind: kind, external: &ext, createdAt: createdAt})
-				activeOp = nil
-			case entryKindDisplay:
-				if targetMeta.RunID == "" {
-					return errStopScan
-				}
-				var display DisplayEvent
-				if err := json.Unmarshal([]byte(payload), &display); err != nil {
-					return err
-				}
-				if display.RunID != targetMeta.RunID ||
-					(targetMeta.AgentCycle > 0 && display.AgentCycle > 0 && display.AgentCycle != targetMeta.AgentCycle) ||
-					(display.Role != "token_usage" && display.Role != "execution_summary" && display.Role != "proposed_plan") {
-					return errStopScan
-				}
-				items = append(items, branchItem{seq: seq, kind: kind, display: &display, createdAt: createdAt})
-			default:
-				return errStopScan
-			}
-			return nil
-		}
-
-		switch kind {
-		case entryKindMessage, entryKindContextMessage:
-			var rec messageEntryPayload
-			if err := json.Unmarshal([]byte(payload), &rec); err != nil {
+		var (
+			items                   []branchItem
+			historyPos              int
+			activeOpID, targetMsgID string
+			activeOpRev             uint64
+			startedTools            map[string]int
+			found                   bool
+			targetSeq               int64
+			targetMeta              MessageMetadata
+			targetCreated           time.Time
+		)
+		if err := eachRow(ctx, tx, `SELECT seq, entry_id, kind, is_visible, payload_json, created_at FROM session_entries WHERE session_id = ? ORDER BY seq ASC`, []any{sourceID}, func(rows *sql.Rows) error {
+			var seq, createdNS int64
+			var isVisible int
+			var entryID, kind, raw string
+			if err := rows.Scan(&seq, &entryID, &kind, &isVisible, &raw, &createdNS); err != nil {
 				return err
 			}
-			items = append(items, branchItem{seq: seq, kind: kind, message: &rec, createdAt: createdAt})
-			if kind == entryKindMessage {
-				pos := historyPos
+			createdAt := time.Unix(0, createdNS).UTC()
+			payload, err := decodeBranchPayload(kind, raw)
+			if err != nil {
+				return err
+			}
+			if found {
+				switch v := payload.(type) {
+				case *externaljournal.Record:
+					if activeOpID == "" || v.Kind != externaljournal.OperationClosed || v.OperationID != activeOpID {
+						return errStopScan
+					}
+					activeOpID = ""
+				case *DisplayEvent:
+					if targetMeta.RunID == "" || v.RunID != targetMeta.RunID || (targetMeta.AgentCycle > 0 && v.AgentCycle > 0 && v.AgentCycle != targetMeta.AgentCycle) || (v.Role != "token_usage" && v.Role != "execution_summary" && v.Role != "proposed_plan") {
+						return errStopScan
+					}
+				default:
+					return errStopScan
+				}
+				items = append(items, branchItem{seq, kind, payload, createdAt})
+				return nil
+			}
+			items = append(items, branchItem{seq, kind, payload, createdAt})
+			pos := historyPos
+			if isVisible != 0 {
 				historyPos++
-				meta := sanitizeMessageMetadata(rec.MessageMetadata)
-				if isBranchableCanonicalAssistant(rec.Message, meta) {
-					candidateID := historyRowID(meta.MessageID, rec.CreatedAt, pos)
-					if candidateID == targetMessageID || (meta.MessageID == "" && rec.CreatedAt.IsZero() && matchesLegacyHistoryRowID(targetMessageID, pos)) {
-						if isIncompleteExternalOutput(&extProj, meta.RunID, meta.MessageID) {
-							return ErrBranchTargetNotFound
+			}
+			switch v := payload.(type) {
+			case *messageEntryPayload:
+				if kind != entryKindMessage {
+					return nil
+				}
+				meta := sanitizeMessageMetadata(v.MessageMetadata)
+				if !isBranchableCanonicalAssistant(v.Message, meta) {
+					return nil
+				}
+				candidateID := historyRowID(meta.MessageID, v.CreatedAt, pos)
+				mid, hasPfx := strings.CutPrefix(targetMessageID, "history-")
+				ts, hasSfx := strings.CutSuffix(mid, "-"+strconv.Itoa(pos))
+				legacyMatch := meta.MessageID == "" && v.CreatedAt.IsZero() && (targetMessageID == fmt.Sprintf("history-%d", pos) || (hasPfx && hasSfx && ts != "" && strings.Trim(ts, "0123456789.") == ""))
+				if candidateID == targetMessageID || legacyMatch {
+					if isIncompleteExternalOutput(&extProj, meta.RunID, meta.MessageID) {
+						return ErrBranchTargetNotFound
+					}
+					found, targetSeq, targetMeta, targetMsgID, targetCreated = true, seq, meta, candidateID, nonZeroTime(v.CreatedAt, createdAt)
+				}
+			case *clearEntryPayload:
+				activeOpID = ""
+			case *externaljournal.Record:
+				if v.Kind == externaljournal.OperationAccepted {
+					activeOpID, activeOpRev, startedTools = v.OperationID, v.ConfigRevision, map[string]int{}
+				} else if activeOpID == v.OperationID {
+					switch v.Kind {
+					case externaljournal.ToolStarted:
+						if entryID != "" {
+							startedTools[entryID] = len(items) - 1
 						}
-						found, targetSeq, targetMeta, targetMsgID = true, seq, meta, candidateID
-						targetCreated = nonZeroTime(rec.CreatedAt, createdAt)
+					case externaljournal.ToolFinished:
+						delete(startedTools, entryID)
+					case externaljournal.OperationClosed:
+						activeOpID = ""
 					}
 				}
 			}
-		case entryKindContextBatch:
-			var batch contextBatchPayload
-			if err := json.Unmarshal([]byte(payload), &batch); err != nil {
-				return err
-			}
-			items = append(items, branchItem{seq: seq, kind: kind, contextBatch: &batch, createdAt: createdAt})
-		case entryKindClear:
-			var marker clearEntryPayload
-			if err := json.Unmarshal([]byte(payload), &marker); err != nil {
-				return err
-			}
-			historyPos++
-			activeOp = nil
-			items = append(items, branchItem{seq: seq, kind: kind, clear: &marker, createdAt: createdAt})
-		case entryKindDisplay:
-			var display DisplayEvent
-			if err := json.Unmarshal([]byte(payload), &display); err != nil {
-				return err
-			}
-			historyPos++
-			items = append(items, branchItem{seq: seq, kind: kind, display: &display, createdAt: createdAt})
-		case entryKindExternal:
-			var ext externaljournal.Record
-			if err := json.Unmarshal([]byte(payload), &ext); err != nil {
-				return err
-			}
-			switch ext.Kind {
-			case externaljournal.OperationAccepted:
-				activeOp = &activeBranchExternalOp{id: ext.OperationID, configRevision: ext.ConfigRevision, startedTools: make(map[string]int)}
-			case externaljournal.ToolStarted:
-				historyPos++
-				var started externaljournal.StartedTool
-				if err := json.Unmarshal(ext.Data, &started); err != nil {
-					return err
-				}
-				if activeOp != nil && activeOp.id == ext.OperationID {
-					activeOp.startedTools[started.ExecutionID] = len(items)
-				}
-			case externaljournal.ToolFinished:
-				var finished externaljournal.FinishedTool
-				if err := json.Unmarshal(ext.Data, &finished); err != nil {
-					return err
-				}
-				if activeOp != nil && activeOp.id == ext.OperationID {
-					delete(activeOp.startedTools, finished.ExecutionID)
-				}
-			case externaljournal.OperationClosed:
-				if usage, err := ExternalUsageDisplay(ext); err != nil {
-					return err
-				} else if usage != nil {
-					historyPos++
-				}
-				if activeOp != nil && activeOp.id == ext.OperationID {
-					activeOp = nil
-				}
-			}
-			items = append(items, branchItem{seq: seq, kind: kind, external: &ext, createdAt: createdAt})
+			return nil
+		}); err != nil {
+			return err
 		}
-		return nil
-	}); err != nil {
-		return branchSnapshot{}, err
-	}
-	if !found {
-		return branchSnapshot{}, fmt.Errorf("%w: %s", ErrBranchTargetNotFound, targetMessageID)
-	}
-	if activeOp != nil {
-		for _, startedIdx := range activeOp.startedTools {
-			items[startedIdx].dropped = true
+		if !found {
+			return fmt.Errorf("%w: %s", ErrBranchTargetNotFound, targetMessageID)
 		}
-		agentKind := targetMeta.AgentKind
-		if agentKind == "" && header.RuntimeConfig != nil {
-			agentKind = header.RuntimeConfig.AgentKind
+		if activeOpID != "" {
+			for _, idx := range startedTools {
+				items[idx].payload = nil
+			}
+			items = slices.DeleteFunc(items, func(it branchItem) bool { return it.payload == nil })
+			agentKind := targetMeta.AgentKind
+			if agentKind == "" && header.RuntimeConfig != nil {
+				agentKind = header.RuntimeConfig.AgentKind
+			}
+			closedRecord, err := externaljournal.NewRecord(externaljournal.OperationClosed, activeOpID, activeOpRev,
+				externaljournal.Closed{Status: externaljournal.Completed, MessageID: targetMsgID, AgentKind: agentKind})
+			if err != nil {
+				return fmt.Errorf("synthesize external operation close: %w", err)
+			}
+			closedRecord.CreatedAt = nonZeroTime(targetCreated, closedRecord.CreatedAt)
+			items = append(items, branchItem{seq: targetSeq, kind: entryKindExternal, payload: &closedRecord, createdAt: targetCreated})
 		}
-		closedRecord, err := externaljournal.NewRecord(externaljournal.OperationClosed, activeOp.id, activeOp.configRevision,
-			externaljournal.Closed{Status: externaljournal.Completed, MessageID: targetMsgID, AgentKind: agentKind})
-		if err != nil {
-			return branchSnapshot{}, fmt.Errorf("synthesize external operation close: %w", err)
+		if err := bakeBranchNativeAsks(ctx, tx, sourceID, items); err != nil {
+			return fmt.Errorf("bake historical ask answers: %w", err)
 		}
-		closedRecord.CreatedAt = nonZeroTime(targetCreated, closedRecord.CreatedAt)
-		items = append(items, branchItem{seq: targetSeq, kind: entryKindExternal, external: &closedRecord, createdAt: targetCreated})
-	}
-	if err := bakeBranchNativeAsks(ctx, tx, sourceID, items); err != nil {
-		return branchSnapshot{}, fmt.Errorf("bake historical ask answers: %w", err)
-	}
-	capStreams, err := loadBranchCapabilityStreams(ctx, tx, sourceID, targetSeq)
-	if err != nil {
-		return branchSnapshot{}, err
-	}
-	return branchSnapshot{
-		sourceID: sourceID, sourceArtifactBase: filepath.Join(sessionsDir, sourceID+".jsonl"),
-		sourceTitle: header.Title, targetEntryID: targetMsgID,
-		runtimeConfig: cloneConfigPtr(header.RuntimeConfig), items: items, capabilityStreams: capStreams,
-	}, nil
+		capStreams, err := loadBranchCapabilityStreams(ctx, tx, sourceID, targetSeq)
+		snap = branchSnapshot{sourceID, header.Title, targetMsgID, cloneConfigPtr(header.RuntimeConfig), items, capStreams}
+		return err
+	})
 }
 
 func bakeBranchNativeAsks(ctx context.Context, q sqlQuerier, sourceID string, items []branchItem) error {
-	var pendingIndexes []int
-	var pendingEntries []HistoryEntry
+	var slots []askSlot
 	for i := range items {
-		item := &items[i]
-		if item.dropped || item.kind != entryKindDisplay || item.display == nil || item.display.Ask == nil || item.display.Ask.Status != AskPending {
-			continue
+		if d, ok := items[i].payload.(*DisplayEvent); ok && d.Ask != nil && d.Ask.Status == AskPending {
+			slots = append(slots, askSlot{runID: d.RunID, status: &d.Status, ask: d.Ask})
 		}
-		pendingIndexes = append(pendingIndexes, i)
-		pendingEntries = append(pendingEntries, HistoryEntry{
-			ID: item.display.ID, Role: item.display.Role, Status: item.display.Status,
-			RunID: item.display.RunID, Ask: cloneAskInteraction(item.display.Ask),
-		})
 	}
-	if len(pendingEntries) == 0 {
-		return nil
-	}
-	if err := hydrateNativeAskAnswersQuery(ctx, q, sourceID, pendingEntries); err != nil {
+	if err := hydrateNativeAskSlotsQuery(ctx, q, sourceID, slots); err != nil {
 		return err
 	}
 	now := time.Now().UTC()
-	for i, itemIdx := range pendingIndexes {
-		entry, display := pendingEntries[i], items[itemIdx].display
-		if entry.Ask.Status == AskPending {
-			entry.Ask.Status, entry.Status = AskCancelled, AskCancelled
-			if entry.Ask.ResolvedAt == nil {
-				resolvedAt := now
-				entry.Ask.ResolvedAt = &resolvedAt
-			}
+	for _, s := range slots {
+		if s.ask.Status == AskPending {
+			s.ask.Status, *s.status = AskCancelled, AskCancelled
+			s.ask.ResolvedAt = cmp.Or(s.ask.ResolvedAt, &now)
 		}
-		display.Status, display.Ask = entry.Status, entry.Ask
 	}
 	return nil
 }
 
-func loadBranchCapabilityStreams(ctx context.Context, q sqlQuerier, sourceID string, targetSeq int64) ([]branchCapabilityStream, error) {
-	type streamRow struct {
-		canonicalKey string
-		key          agentsession.Key
-	}
-	var streams []streamRow
-	if err := eachRow(ctx, q, `SELECT canonical_key, key_json FROM agent_sessions WHERE session_id = ? AND is_child = 0 ORDER BY canonical_key ASC`, []any{sourceID}, func(rows *sql.Rows) error {
-		var ck, keyJSON string
-		if err := rows.Scan(&ck, &keyJSON); err != nil {
-			return err
-		}
-		var key agentsession.Key
-		if json.Unmarshal([]byte(keyJSON), &key) == nil {
-			streams = append(streams, streamRow{canonicalKey: ck, key: key})
-		}
-		return nil
-	}); err != nil {
-		return nil, err
-	}
-	var out []branchCapabilityStream
-	for _, st := range streams {
-		kept := make(map[string]json.RawMessage)
-		if err := eachRow(ctx, q, `
-			SELECT kind, data_json FROM agent_log_records
-			WHERE canonical_key = ? AND after_entry_seq < ? AND kind IN ('session.capability_set', 'session.capability_delete')
-			ORDER BY revision ASC
-		`, []any{st.canonicalKey, targetSeq}, func(rows *sql.Rows) error {
-			var kind, dataJSON string
-			if err := rows.Scan(&kind, &dataJSON); err != nil {
+func loadBranchCapabilityStreams(ctx context.Context, q sqlQuerier, sourceID string, targetSeq int64) (out []branchCapabilityStream, err error) {
+	var curCK string
+	err = eachRow(ctx, q, `SELECT s.canonical_key, s.key_json, r.kind, r.data_json FROM agent_sessions s JOIN agent_log_records r ON r.canonical_key = s.canonical_key WHERE s.session_id = ? AND s.is_child = 0 AND r.after_entry_seq < ? AND r.kind IN ('session.capability_set', 'session.capability_delete') ORDER BY s.canonical_key ASC, r.revision ASC`,
+		[]any{sourceID, targetSeq}, func(rows *sql.Rows) error {
+			var ck, keyJSON, kind, dataJSON string
+			if err := rows.Scan(&ck, &keyJSON, &kind, &dataJSON); err != nil {
 				return err
 			}
-			var p capabilityPayload
-			if json.Unmarshal([]byte(dataJSON), &p) != nil || !isBranchPreservedCapability(p.Capability) {
+			p, err := decodeJSONString[capabilityPayload](dataJSON)
+			if err != nil || !slices.Contains(branchPreservedCapabilities, p.Capability) {
 				return nil
 			}
+			if ck != curCK {
+				key, err := decodeJSONString[agentsession.Key](keyJSON)
+				if err != nil {
+					return nil
+				}
+				curCK, out = ck, append(out, branchCapabilityStream{key: key, capabilities: map[string]json.RawMessage{}})
+			}
+			caps := out[len(out)-1].capabilities
 			if kind == "session.capability_set" && json.Valid(p.State) {
-				kept[p.Capability] = p.State
+				caps[p.Capability] = p.State
 			} else if kind == "session.capability_delete" {
-				delete(kept, p.Capability)
+				delete(caps, p.Capability)
 			}
 			return nil
-		}); err != nil {
+		})
+	return slices.DeleteFunc(out, func(st branchCapabilityStream) bool { return len(st.capabilities) == 0 }), err
+}
+
+func (c *branchAssetCopier) rewriteArtifactRef(path *string, rewritten map[string]string) error {
+	relPath := strings.TrimSpace(*path)
+	if !strings.HasPrefix(relPath, c.sourceArtifactPrefix) {
+		return nil
+	}
+	targetRel, ok := c.copiedArtifacts[relPath]
+	if !ok {
+		filename, _ := strings.CutPrefix(relPath, c.sourceArtifactPrefix)
+		if err := portablepath.Validate(relPath); err != nil || filename == "" || strings.Contains(filename, "/") {
+			return fmt.Errorf("invalid tool artifact path %q", relPath)
+		}
+		sourceAbs := filepath.Join(c.sessionsDir, filepath.FromSlash(relPath))
+		if info, err := os.Lstat(sourceAbs); err != nil || !info.Mode().IsRegular() {
+			return fmt.Errorf("invalid source tool artifact %q: %w", relPath, err)
+		}
+		data, err := os.ReadFile(sourceAbs)
+		if err != nil {
+			return fmt.Errorf("read source tool artifact %q: %w", relPath, err)
+		}
+		if err := os.MkdirAll(c.targetArtifactDir, 0o700); err != nil {
+			return fmt.Errorf("create target tool artifact directory: %w", err)
+		}
+		c.createdArtifactDir, targetRel = true, c.targetArtifactPrefix+filename
+		if tmp, err := os.CreateTemp(c.targetArtifactDir, ".artifact-branch-*"); err != nil {
+			return fmt.Errorf("write target tool artifact %q: %w", targetRel, err)
+		} else {
+			_, wErr := tmp.Write(data)
+			if err = errors.Join(tmp.Chmod(0o600), wErr, tmp.Sync(), tmp.Close()); err == nil {
+				err = os.Rename(tmp.Name(), filepath.Join(c.targetArtifactDir, filename))
+			}
+			if err != nil {
+				_ = os.Remove(tmp.Name())
+				return fmt.Errorf("write target tool artifact %q: %w", targetRel, err)
+			}
+		}
+		c.copiedArtifacts[relPath] = targetRel
+	}
+	rewritten[relPath], *path = targetRel, targetRel
+	return nil
+}
+
+func (c *branchAssetCopier) rewriteAttachmentsAndArtifacts(attachments []agentschema.Attachment, artifacts []agentschema.ToolArtifactRef) (map[string]string, error) {
+	rewritten := map[string]string{}
+	for i := range attachments {
+		att := &attachments[i]
+		att.RuntimePath = ""
+		if stored := strings.TrimSpace(att.Path); strings.HasPrefix(stored, c.sourceAttachmentPrefix) {
+			nextPath, ok := c.copiedAttachments[stored]
+			if !ok {
+				var err error
+				if nextPath, err = agentattachment.CopyToScope(c.stateRoot, c.sourceScope, c.targetScope, stored); err != nil {
+					return nil, err
+				}
+				c.copiedAttachments[stored] = nextPath
+			}
+			att.Path = nextPath
+		} else if err := c.rewriteArtifactRef(&att.Path, rewritten); err != nil {
 			return nil, err
 		}
-		if len(kept) > 0 {
-			out = append(out, branchCapabilityStream{key: st.key, capabilities: kept})
-		}
-	}
-	return out, nil
-}
-
-type branchAssetCopier struct {
-	stateRoot, sessionsDir                                             string
-	sourceScope, targetScope                                           agentattachment.Scope
-	sourceAttachmentPrefix, sourceArtifactPrefix, targetArtifactPrefix string
-	targetArtifactDir                                                  string
-	copiedAttachments, copiedArtifacts                                 map[string]string
-	createdArtifactDir                                                 bool
-}
-
-func newBranchAssetCopier(sourceID, sourceFilePath, targetID, targetFilePath string) *branchAssetCopier {
-	sessionsDir := filepath.Dir(sourceFilePath)
-	sourceScope, targetScope := agentattachment.SessionScope(sourceID), agentattachment.SessionScope(targetID)
-	return &branchAssetCopier{
-		stateRoot: filepath.Dir(sessionsDir), sessionsDir: sessionsDir,
-		sourceScope: sourceScope, targetScope: targetScope,
-		sourceAttachmentPrefix: agentattachment.ScopePrefix(sourceScope),
-		sourceArtifactPrefix:   filepath.Base(sourceFilePath) + sessionToolArtifactDirectorySuffix + "/",
-		targetArtifactPrefix:   filepath.Base(targetFilePath) + sessionToolArtifactDirectorySuffix + "/",
-		targetArtifactDir:      sessionToolArtifactDirectory(targetFilePath),
-		copiedAttachments:      make(map[string]string), copiedArtifacts: make(map[string]string),
-	}
-}
-
-func (c *branchAssetCopier) copyAttachmentPath(relPath string) (string, error) {
-	relPath = strings.TrimSpace(relPath)
-	if mapped, ok := c.copiedAttachments[relPath]; ok {
-		return mapped, nil
-	}
-	nextPath, err := agentattachment.CopyToScope(c.stateRoot, c.sourceScope, c.targetScope, relPath)
-	if err == nil {
-		c.copiedAttachments[relPath] = nextPath
-	}
-	return nextPath, err
-}
-
-func (c *branchAssetCopier) copyArtifactPath(relPath string) (string, error) {
-	relPath = strings.TrimSpace(relPath)
-	if mapped, ok := c.copiedArtifacts[relPath]; ok {
-		return mapped, nil
-	}
-	if err := portablepath.Validate(relPath); err != nil {
-		return "", fmt.Errorf("invalid tool artifact path %q: %w", relPath, err)
-	}
-	if !strings.HasPrefix(relPath, c.sourceArtifactPrefix) {
-		return "", fmt.Errorf("tool artifact path %q is outside source session", relPath)
-	}
-	filename := strings.TrimPrefix(relPath, c.sourceArtifactPrefix)
-	if filename == "" || strings.Contains(filename, "/") || filename == "." || filename == ".." {
-		return "", fmt.Errorf("invalid tool artifact filename in %q", relPath)
-	}
-	sourceAbs := filepath.Join(c.sessionsDir, filepath.FromSlash(relPath))
-	info, err := os.Lstat(sourceAbs)
-	if err != nil {
-		return "", fmt.Errorf("inspect source tool artifact %q: %w", relPath, err)
-	}
-	if !info.Mode().IsRegular() {
-		return "", fmt.Errorf("source tool artifact %q is not a regular file", relPath)
-	}
-	data, err := os.ReadFile(sourceAbs)
-	if err != nil {
-		return "", fmt.Errorf("read source tool artifact %q: %w", relPath, err)
-	}
-	if err := os.MkdirAll(c.targetArtifactDir, 0o700); err != nil {
-		return "", fmt.Errorf("create target tool artifact directory: %w", err)
-	}
-	c.createdArtifactDir = true
-	targetRel := c.targetArtifactPrefix + filename
-	if err := writePrivateFile(filepath.Join(c.targetArtifactDir, filename), data); err != nil {
-		return "", fmt.Errorf("write target tool artifact %q: %w", targetRel, err)
-	}
-	c.copiedArtifacts[relPath] = targetRel
-	return targetRel, nil
-}
-
-func (c *branchAssetCopier) rewriteAttachmentsAndArtifacts(attachments *[]agentschema.Attachment, artifacts []agentschema.ToolArtifactRef) (map[string]string, error) {
-	rewritten := make(map[string]string)
-	if attachments != nil && len(*attachments) > 0 {
-		out := make([]agentschema.Attachment, len(*attachments))
-		for i, file := range *attachments {
-			file.RuntimePath = ""
-			stored := strings.TrimSpace(file.Path)
-			switch {
-			case strings.HasPrefix(stored, c.sourceAttachmentPrefix):
-				nextPath, err := c.copyAttachmentPath(stored)
-				if err != nil {
-					return nil, err
-				}
-				file.Path = nextPath
-			case strings.HasPrefix(stored, c.sourceArtifactPrefix):
-				nextPath, err := c.copyArtifactPath(stored)
-				if err != nil {
-					return nil, err
-				}
-				rewritten[stored], file.Path = nextPath, nextPath
-			}
-			out[i] = file
-		}
-		*attachments = out
 	}
 	for i := range artifacts {
-		if stored := strings.TrimSpace(artifacts[i].ReadablePath); strings.HasPrefix(stored, c.sourceArtifactPrefix) {
-			nextPath, err := c.copyArtifactPath(stored)
-			if err != nil {
-				return nil, err
-			}
-			rewritten[stored], artifacts[i].ReadablePath = nextPath, nextPath
+		if err := c.rewriteArtifactRef(&artifacts[i].ReadablePath, rewritten); err != nil {
+			return nil, err
 		}
 	}
 	return rewritten, nil
 }
 
 func (c *branchAssetCopier) rewriteMessage(msg *agentschema.Message) error {
-	if msg == nil {
-		return nil
-	}
 	var artifacts []agentschema.ToolArtifactRef
 	if msg.ToolResult != nil {
 		artifacts = msg.ToolResult.Artifacts
 	}
-	rewritten, err := c.rewriteAttachmentsAndArtifacts(&msg.Attachments, artifacts)
+	rewritten, err := c.rewriteAttachmentsAndArtifacts(msg.Attachments, artifacts)
 	if err != nil {
 		return err
 	}
 	if msg.ToolResult != nil && msg.ToolResult.ContextHints != nil {
-		if p := strings.TrimSpace(msg.ToolResult.ContextHints.Recovery.ArtifactPath); strings.HasPrefix(p, c.sourceArtifactPrefix) {
-			nextPath, err := c.copyArtifactPath(p)
-			if err != nil {
-				return err
-			}
-			rewritten[p] = nextPath
+		if err := c.rewriteArtifactRef(&msg.ToolResult.ContextHints.Recovery.ArtifactPath, rewritten); err != nil {
+			return err
 		}
 	}
-	if len(rewritten) > 0 {
-		msg.Content = replacePathMap(msg.Content, rewritten)
-		if msg.ToolResult != nil {
-			if hints := msg.ToolResult.ContextHints; hints != nil {
-				hints.Recovery.ArtifactPath = replacePathMap(hints.Recovery.ArtifactPath, rewritten)
-			}
-			if receipt := msg.ToolResult.ProtectedReceipt; receipt != nil {
-				receipt.Outcome = replacePathMap(receipt.Outcome, rewritten)
-			}
-		}
+	msg.Content = replacePathMap(msg.Content, rewritten)
+	if msg.ToolResult != nil && msg.ToolResult.ProtectedReceipt != nil {
+		msg.ToolResult.ProtectedReceipt.Outcome = replacePathMap(msg.ToolResult.ProtectedReceipt.Outcome, rewritten)
 	}
 	return nil
 }
 
-func (c *branchAssetCopier) rewriteExternalRecord(ext *externaljournal.Record) error {
-	if ext == nil || ext.Kind != externaljournal.ToolFinished {
-		return nil
-	}
-	var finished externaljournal.FinishedTool
-	if err := json.Unmarshal(ext.Data, &finished); err != nil || finished.Receipt == nil {
-		return err
-	}
-	rewritten, err := c.rewriteAttachmentsAndArtifacts(&finished.Receipt.Attachments, finished.Receipt.Artifacts)
-	if err != nil || (len(rewritten) == 0 && len(finished.Receipt.Attachments) == 0) {
-		return err
-	}
-	if len(rewritten) > 0 {
-		finished.Result = replacePathMap(finished.Result, rewritten)
-		for oldPath, newPath := range rewritten {
-			finished.Receipt.Details = bytes.ReplaceAll(finished.Receipt.Details, []byte(oldPath), []byte(newPath))
-		}
-	}
-	body, err := json.Marshal(finished)
-	if err == nil {
-		ext.Data = body
-	}
-	return err
-}
-
-func rewriteBranchAssets(items []branchItem, copier *branchAssetCopier) error {
+func (c *branchAssetCopier) rewriteItems(items []branchItem) error {
 	for i := range items {
-		item := &items[i]
-		if item.dropped {
-			continue
-		}
-		switch item.kind {
-		case entryKindMessage, entryKindContextMessage:
-			if err := copier.rewriteMessage(&item.message.Message); err != nil {
+		switch v := items[i].payload.(type) {
+		case *messageEntryPayload:
+			if err := c.rewriteMessage(&v.Message); err != nil {
 				return err
 			}
-		case entryKindContextBatch:
-			for j := range item.contextBatch.Messages {
-				if err := copier.rewriteMessage(&item.contextBatch.Messages[j]); err != nil {
+		case *contextBatchPayload:
+			for j := range v.Messages {
+				if err := c.rewriteMessage(&v.Messages[j]); err != nil {
 					return err
 				}
 			}
-		case entryKindExternal:
-			if err := copier.rewriteExternalRecord(item.external); err != nil {
+		case *externaljournal.Record:
+			if v.Kind != externaljournal.ToolFinished {
+				continue
+			}
+			finished, err := decodeJSON[externaljournal.FinishedTool](v.Data)
+			if err != nil {
 				return err
+			}
+			if finished.Receipt == nil {
+				continue
+			}
+			rewritten, err := c.rewriteAttachmentsAndArtifacts(finished.Receipt.Attachments, finished.Receipt.Artifacts)
+			if err != nil {
+				return err
+			}
+			if len(rewritten) > 0 || len(finished.Receipt.Attachments) > 0 {
+				finished.Result = replacePathMap(finished.Result, rewritten)
+				finished.Receipt.Details = []byte(replacePathMap(string(finished.Receipt.Details), rewritten))
+				if v.Data, err = json.Marshal(finished); err != nil {
+					return err
+				}
 			}
 		}
 	}
-	if len(copier.copiedArtifacts) > 0 {
+	if len(c.copiedArtifacts) > 0 {
 		for i := range items {
-			if item := &items[i]; !item.dropped && item.kind == entryKindDisplay && item.display != nil {
-				item.display.Content = replacePathMap(item.display.Content, copier.copiedArtifacts)
-				item.display.Result = replacePathMap(item.display.Result, copier.copiedArtifacts)
+			if d, ok := items[i].payload.(*DisplayEvent); ok {
+				d.Content, d.Result = replacePathMap(d.Content, c.copiedArtifacts), replacePathMap(d.Result, c.copiedArtifacts)
 			}
 		}
 	}
 	return nil
-}
-
-func writePrivateFile(path string, data []byte) error {
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".artifact-branch-*")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	defer os.Remove(tmpPath)
-	_, writeErr := tmp.Write(data)
-	if err := errors.Join(tmp.Chmod(0o600), writeErr, tmp.Sync(), tmp.Close()); err != nil {
-		return err
-	}
-	return os.Rename(tmpPath, path)
 }
 
 func replacePathMap(value string, replacements map[string]string) string {

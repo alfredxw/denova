@@ -4,8 +4,8 @@ package toolapproval
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -25,44 +25,74 @@ import (
 	"mvdan.cc/sh/v3/syntax"
 )
 
-type Action string
-type Risk string
+type (
+	Action string
+	Risk   string
+)
 
 const (
 	ActionAllow, ActionPrompt, ActionDeny       Action = "allow", "prompt", "deny"
 	RiskLow, RiskMedium, RiskHigh, RiskCritical Risk   = "low", "medium", "high", "critical"
 )
 
-type Request struct {
-	Mode            config.AgentApprovalMode
-	ProjectID       string
-	Workspace       string
-	ToolName        string
-	Arguments       string
-	Descriptor      agenttool.ToolDescriptor
-	GOOS            string
-	Rules           []config.AgentApprovalRule
-	AttachmentPaths []string
-}
+type (
+	Request struct {
+		Mode            config.AgentApprovalMode
+		ProjectID       string
+		Workspace       string
+		ToolName        string
+		Arguments       string
+		Descriptor      agenttool.ToolDescriptor
+		GOOS            string
+		Rules           []config.AgentApprovalRule
+		AttachmentPaths []string
+	}
+	RuleProposal struct {
+		ToolName       string `json:"tool_name"`
+		Matcher        string `json:"matcher"`
+		MatcherVersion int    `json:"matcher_version"`
+		MatchKey       string `json:"match_key"`
+		DisplayPattern string `json:"display_pattern"`
+	}
+	Decision struct {
+		Action   Action        `json:"action"`
+		Risk     Risk          `json:"risk"`
+		RuleID   string        `json:"rule_id"`
+		Reason   string        `json:"reason"`
+		Command  string        `json:"command,omitempty"`
+		Details  string        `json:"details,omitempty"`
+		Cwd      string        `json:"cwd,omitempty"`
+		Remember *RuleProposal `json:"remember,omitempty"`
+	}
+	pathBoundary struct {
+		workspace, cwd string
+		allowedFiles   map[string]bool
+	}
+	commandClass   uint8
+	bashStaticCall struct {
+		words    []string
+		boundary pathBoundary
+	}
+	bashStaticFlow     struct{ guaranteedSuccess, changesState bool }
+	bashStaticAnalyzer struct {
+		boundary  pathBoundary
+		variables map[string]string
+		calls     []bashStaticCall
+	}
+)
 
-type RuleProposal struct {
-	ToolName       string `json:"tool_name"`
-	Matcher        string `json:"matcher"`
-	MatcherVersion int    `json:"matcher_version"`
-	MatchKey       string `json:"match_key"`
-	DisplayPattern string `json:"display_pattern"`
-}
+const (
+	commandUnknown commandClass = iota
+	commandRead
+	commandWrite
+	commandNetworkRead
+)
 
-type Decision struct {
-	Action   Action        `json:"action"`
-	Risk     Risk          `json:"risk"`
-	RuleID   string        `json:"rule_id"`
-	Reason   string        `json:"reason"`
-	Command  string        `json:"command,omitempty"`
-	Details  string        `json:"details,omitempty"`
-	Cwd      string        `json:"cwd,omitempty"`
-	Remember *RuleProposal `json:"remember,omitempty"`
-}
+var dangerousEnvVars = strings.Fields(
+	"BASH_ENV ENV BASHOPTS SHELLOPTS CDPATH PATH LD_PRELOAD LD_LIBRARY_PATH DYLD_INSERT_LIBRARIES DYLD_LIBRARY_PATH " +
+		"PROMPT_COMMAND PS4 GIT_EXTERNAL_DIFF GIT_SSH GIT_SSH_COMMAND GIT_ASKPASS SSH_ASKPASS PAGER GIT_PAGER LESSOPEN " +
+		"PERL5OPT PYTHONPATH PYTHONSTARTUP RUBYOPT NODE_OPTIONS",
+)
 
 func (d Decision) Validate() error {
 	if d.Action != ActionAllow && d.Action != ActionPrompt && d.Action != ActionDeny {
@@ -79,11 +109,8 @@ func decide(action Action, rule string, risk Risk, reason string) Decision {
 }
 
 func Evaluate(req Request) Decision {
-	req.Mode = config.NormalizeAgentApprovalMode(req.Mode)
+	req.Mode, req.GOOS = config.NormalizeAgentApprovalMode(req.Mode), cmp.Or(req.GOOS, runtime.GOOS)
 	req.ToolName, req.Workspace = strings.ToLower(strings.TrimSpace(req.ToolName)), strings.TrimSpace(req.Workspace)
-	if req.GOOS == "" {
-		req.GOOS = runtime.GOOS
-	}
 	if req.Descriptor.Source == agenttool.ToolSourceShell || req.ToolName == "bash" || req.ToolName == "pwsh" {
 		return evaluateShell(req)
 	}
@@ -113,15 +140,7 @@ func Evaluate(req Request) Decision {
 	}
 }
 
-var dangerousEnvVars = map[string]bool{
-	"BASH_ENV": true, "ENV": true, "BASHOPTS": true, "SHELLOPTS": true, "CDPATH": true, "PATH": true,
-	"LD_PRELOAD": true, "LD_LIBRARY_PATH": true, "DYLD_INSERT_LIBRARIES": true, "DYLD_LIBRARY_PATH": true,
-	"PROMPT_COMMAND": true, "PS4": true, "GIT_EXTERNAL_DIFF": true, "GIT_SSH": true, "GIT_SSH_COMMAND": true,
-	"GIT_ASKPASS": true, "SSH_ASKPASS": true, "PAGER": true, "GIT_PAGER": true, "LESSOPEN": true,
-	"PERL5OPT": true, "PYTHONPATH": true, "PYTHONSTARTUP": true, "RUBYOPT": true, "NODE_OPTIONS": true,
-}
-
-func evaluateShell(req Request) Decision {
+func evaluateShell(req Request) (d Decision) {
 	var in struct {
 		Command string            `json:"command"`
 		Cwd     string            `json:"cwd,omitempty"`
@@ -133,36 +152,30 @@ func evaluateShell(req Request) Decision {
 	if in.Command, in.Cwd = strings.TrimSpace(in.Command), strings.TrimSpace(in.Cwd); in.Command == "" {
 		return decide(ActionDeny, "empty_shell_command", RiskHigh, "Shell command is empty.")
 	}
-	wrap := func(d Decision) Decision { d.Command, d.Cwd = in.Command, in.Cwd; return d }
+	defer func() { d.Command, d.Cwd = in.Command, in.Cwd }()
 	for name := range in.Env {
-		if norm := strings.ToUpper(strings.TrimSpace(name)); dangerousEnvVars[norm] || strings.HasPrefix(norm, "BASH_FUNC_") {
-			return wrap(decide(ActionDeny, "critical_shell_environment_override", RiskCritical, fmt.Sprintf("Overriding %s is blocked.", norm)))
+		if norm := strings.ToUpper(strings.TrimSpace(name)); slices.Contains(dangerousEnvVars, norm) || strings.HasPrefix(norm, "BASH_FUNC_") {
+			return decide(ActionDeny, "critical_shell_environment_override", RiskCritical, fmt.Sprintf("Overriding %s is blocked.", norm))
 		}
 	}
 	if crit := matchCriticalCommand(in.Command, req.ToolName, req.GOOS); crit != nil {
-		return wrap(*crit)
+		return *crit
 	}
 	if req.Mode == config.AgentApprovalFullAccess {
-		return wrap(decide(ActionAllow, "full_access_non_critical", RiskHigh, "Full access allows this non-critical command."))
+		return decide(ActionAllow, "full_access_non_critical", RiskHigh, "Full access allows this non-critical command.")
 	}
 	if len(in.Env) != 0 {
-		return wrap(decide(ActionPrompt, "shell_environment_override", RiskHigh, "The command overrides process environment variables."))
+		return decide(ActionPrompt, "shell_environment_override", RiskHigh, "The command overrides process environment variables.")
 	}
 	ws, err := filepath.Abs(req.Workspace)
 	if err != nil || ws == "" {
-		return wrap(decide(ActionPrompt, "workspace_unavailable", RiskHigh, "The workspace boundary cannot be verified."))
+		return decide(ActionPrompt, "workspace_unavailable", RiskHigh, "The workspace boundary cannot be verified.")
 	}
-	var d Decision
-	if usesPowerShell(req.ToolName, req.GOOS) {
-		d = classifyPowerShellWithAllowedFiles(in.Command, ws, in.Cwd, req.Mode, req.AttachmentPaths)
-	} else {
-		d = classifyBashWithAllowedFiles(in.Command, ws, in.Cwd, req.Mode, req.AttachmentPaths)
-	}
-	d = wrap(d)
+	d = classifyShellCommand(req.ToolName, req.GOOS, in.Command, ws, in.Cwd, req.Mode, req.AttachmentPaths)
 	if d.Action == ActionPrompt {
 		if d.Remember = workspaceRuleProposal(req.ToolName, in.Command, ws, in.Cwd); d.Remember != nil {
 			if rule := matchingWorkspaceRule(req, *d.Remember); rule != nil {
-				return wrap(decide(ActionAllow, rule.ID, d.Risk, "A user-owned workspace rule allows this command family."))
+				return decide(ActionAllow, rule.ID, d.Risk, "A user-owned workspace rule allows this command family.")
 			}
 		}
 	}
@@ -188,31 +201,23 @@ func evaluateBrowser(req Request) Decision {
 	if json.Unmarshal([]byte(req.Arguments), &in) != nil {
 		return decide(ActionPrompt, "browser_arguments_unknown", RiskHigh, "Browser action could not be classified.")
 	}
-	nav := func() Decision {
+	action, cmd := strings.ToLower(strings.TrimSpace(in.Action)), strings.ToLower(strings.TrimSpace(in.Command))
+	switch {
+	case action == "close":
+		return decide(ActionAllow, "browser_session_cleanup", RiskLow, "Closing the local browser session has no remote side effects.")
+	case action == "open" && strings.TrimSpace(in.URL) == "":
+		return decide(ActionAllow, "browser_local_open", RiskLow, "Opening an empty tab does not access the network.")
+	case action == "run" && oneOf(cmd, "observe", "wait", "screenshot"):
+		return decide(ActionAllow, "browser_passive_read", RiskLow, "This browser action only reads page state.")
+	case action == "open" || (action == "run" && cmd == "goto"):
 		if req.Mode == config.AgentApprovalAsk {
 			return decide(ActionPrompt, "browser_network_access", RiskMedium, "Ask mode requires approval for browser navigation.")
 		}
 		return decide(ActionAllow, "browser_network_read", RiskMedium, "Write mode allows browser navigation.")
-	}
-	switch strings.ToLower(strings.TrimSpace(in.Action)) {
-	case "close":
-		return decide(ActionAllow, "browser_session_cleanup", RiskLow, "Closing the local browser session has no remote side effects.")
-	case "open":
-		if strings.TrimSpace(in.URL) == "" {
-			return decide(ActionAllow, "browser_local_open", RiskLow, "Opening an empty tab does not access the network.")
-		}
-		return nav()
-	case "run":
-		switch strings.ToLower(strings.TrimSpace(in.Command)) {
-		case "observe", "wait", "screenshot":
-			return decide(ActionAllow, "browser_passive_read", RiskLow, "This browser action only reads page state.")
-		case "goto":
-			return nav()
-		case "click", "fill", "type", "press", "select", "evaluate":
-			return decide(ActionPrompt, "browser_remote_mutation", RiskHigh, "This browser interaction may change remote state.")
-		default:
-			return decide(ActionPrompt, "browser_command_unknown", RiskHigh, "Browser command has no safe classification.")
-		}
+	case action == "run" && oneOf(cmd, "click", "fill", "type", "press", "select", "evaluate"):
+		return decide(ActionPrompt, "browser_remote_mutation", RiskHigh, "This browser interaction may change remote state.")
+	case action == "run":
+		return decide(ActionPrompt, "browser_command_unknown", RiskHigh, "Browser command has no safe classification.")
 	default:
 		return decide(ActionPrompt, "browser_action_unknown", RiskHigh, "Browser action has no safe classification.")
 	}
@@ -226,62 +231,53 @@ func evaluateFilesystemRead(req Request) (Decision, bool) {
 	if !handled {
 		return Decision{}, false
 	}
-	if err != nil {
+	switch {
+	case err != nil:
 		return decide(ActionAllow, "filesystem_read_validation", RiskLow, "Tool validation remains authoritative."), true
-	}
-	if len(plan.External) == 0 {
+	case len(plan.External) == 0:
 		return decide(ActionAllow, "project_filesystem_read", RiskLow, "Filesystem read is contained by the current Project."), true
-	}
-	if len(req.AttachmentPaths) > 0 && !slices.ContainsFunc(plan.External, func(target agenttools.FilesystemReadGrant) bool {
+	case len(req.AttachmentPaths) > 0 && !slices.ContainsFunc(plan.External, func(target agenttools.FilesystemReadGrant) bool {
 		return !slices.ContainsFunc(req.AttachmentPaths, func(p string) bool {
-			c, err := filepath.EvalSymlinks(filepath.Clean(filepath.FromSlash(strings.TrimSpace(p))))
-			return err == nil && agenttools.FilesystemReadGrantContains(agenttools.FilesystemReadGrant{Path: c}, target)
+			c, ok := evalSymlinksClean(p)
+			return ok && agenttools.FilesystemReadGrantContains(agenttools.FilesystemReadGrant{Path: c}, target)
 		})
-	}) {
+	}):
 		return decide(ActionAllow, "attached_file_read", RiskLow, "Every external target is an attached file."), true
-	}
-	if req.Mode == config.AgentApprovalFullAccess {
+	case req.Mode == config.AgentApprovalFullAccess:
 		return decide(ActionAllow, "external_filesystem_read_full_access", RiskMedium, "Full Access allows external filesystem reads."), true
-	}
-	if filesystemReadAllowed(req, plan.External) {
+	case filesystemReadAllowed(req, plan.External):
 		return decide(ActionAllow, "remembered_filesystem_read", RiskMedium, "A saved rule covers every requested external target."), true
 	}
 	display := make([]string, len(plan.External))
 	for i, g := range plan.External {
-		v := strings.TrimSpace(g.Path)
-		if g.Recursive {
-			v = strings.TrimRight(v, "/\\") + "/**"
+		if display[i] = strings.TrimSpace(g.Path); g.Recursive {
+			display[i] = strings.TrimRight(display[i], "/\\") + "/**"
 		}
-		display[i] = v
 	}
-	pattern := strings.Join(display, "\n")
-	d := decide(ActionPrompt, "external_filesystem_read", RiskMedium, "This tool reads local files outside the current Project.")
+	pattern, d := strings.Join(display, "\n"), decide(ActionPrompt, "external_filesystem_read", RiskMedium, "This tool reads local files outside the current Project.")
 	d.Details = pattern
 	if b, err := json.Marshal(plan.External); err == nil {
-		d.Remember = &RuleProposal{ToolName: config.AgentApprovalFilesystemReadTool, Matcher: config.AgentApprovalMatcherFilesystem, MatcherVersion: config.AgentApprovalRuleMatcherVersion, MatchKey: string(b), DisplayPattern: pattern}
+		d.Remember = &RuleProposal{config.AgentApprovalFilesystemReadTool, config.AgentApprovalMatcherFilesystem, config.AgentApprovalRuleMatcherVersion, string(b), pattern}
 	}
 	return d, true
 }
 
 func filesystemReadAllowed(req Request, requested []agenttools.FilesystemReadGrant) bool {
-	covered, ws, pid := make([]bool, len(requested)), canonicalWorkspace(req.Workspace), strings.TrimSpace(req.ProjectID)
+	ws, pid := canonicalWorkspace(req.Workspace), strings.TrimSpace(req.ProjectID)
+	var granted []agenttools.FilesystemReadGrant
 	for _, r := range req.Rules {
-		var granted []agenttools.FilesystemReadGrant
-		if !ruleMatchesScope(r, config.AgentApprovalFilesystemReadTool, config.AgentApprovalMatcherFilesystem, config.AgentApprovalRuleMatcherVersion, pid, ws) || json.Unmarshal([]byte(r.MatchKey), &granted) != nil {
-			continue
-		}
-		for i, t := range requested {
-			if !covered[i] && slices.ContainsFunc(granted, func(g agenttools.FilesystemReadGrant) bool { return agenttools.FilesystemReadGrantContains(g, t) }) {
-				covered[i] = true
-			}
+		var ruleGrants []agenttools.FilesystemReadGrant
+		if ruleMatchesScope(r, config.AgentApprovalFilesystemReadTool, config.AgentApprovalMatcherFilesystem, config.AgentApprovalRuleMatcherVersion, pid, ws) && json.Unmarshal([]byte(r.MatchKey), &ruleGrants) == nil {
+			granted = append(granted, ruleGrants...)
 		}
 	}
-	return !slices.Contains(covered, false)
+	return !slices.ContainsFunc(requested, func(t agenttools.FilesystemReadGrant) bool {
+		return !slices.ContainsFunc(granted, func(g agenttools.FilesystemReadGrant) bool { return agenttools.FilesystemReadGrantContains(g, t) })
+	})
 }
 
 func ArgumentsHash(arguments string) string {
-	canonical := []byte(strings.TrimSpace(arguments))
-	dec := json.NewDecoder(bytes.NewBufferString(arguments))
+	canonical, dec := []byte(strings.TrimSpace(arguments)), json.NewDecoder(bytes.NewBufferString(arguments))
 	dec.UseNumber()
 	var val, trailing any
 	if dec.Decode(&val) == nil && dec.Decode(&trailing) == io.EOF {
@@ -289,15 +285,14 @@ func ArgumentsHash(arguments string) string {
 			canonical = b
 		}
 	}
-	sum := sha256.Sum256(canonical)
-	return hex.EncodeToString(sum[:])
+	return fmt.Sprintf("%x", sha256.Sum256(canonical))
 }
 
 func NewWorkspaceRule(projectID, workspace string, p RuleProposal, argsHash, input, ctxStr, sourceRuleID string, createdAt time.Time) (config.AgentApprovalRule, error) {
 	projectID, workspace, toolName := strings.TrimSpace(projectID), canonicalWorkspace(workspace), strings.ToLower(strings.TrimSpace(p.ToolName))
 	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%s\x00%s\x00%d\x00%s", projectID, workspace, toolName, p.Matcher, p.MatcherVersion, p.MatchKey)))
 	rule := config.AgentApprovalRule{
-		ID: "approval-" + hex.EncodeToString(sum[:16]), Scope: config.AgentApprovalRuleWorkspace,
+		ID: fmt.Sprintf("approval-%x", sum[:16]), Scope: config.AgentApprovalRuleWorkspace,
 		ProjectID: projectID, Workspace: workspace, ToolName: toolName, Matcher: p.Matcher, MatcherVersion: p.MatcherVersion,
 		MatchKey: p.MatchKey, DisplayPattern: p.DisplayPattern, ApprovedArgsHash: strings.ToLower(strings.TrimSpace(argsHash)),
 		ApprovedInput: strings.TrimSpace(input), ApprovedContext: strings.TrimSpace(ctxStr),
@@ -335,19 +330,20 @@ func canonicalWorkspace(ws string) string {
 	return filepath.Clean(ws)
 }
 
-// --- Workspace path containment & shell AST analysis ---
-
-type pathBoundary struct {
-	workspace, cwd string
-	allowedFiles   map[string]struct{}
+func evalSymlinksClean(p string) (string, bool) {
+	if p = strings.TrimSpace(p); p == "" {
+		return "", false
+	}
+	c, err := filepath.EvalSymlinks(filepath.Clean(filepath.FromSlash(p)))
+	return filepath.Clean(c), err == nil
 }
 
-func newPathBoundaryWithAllowedFiles(workspace, cwd string, allowedFiles []string) (pathBoundary, bool) {
+func newPathBoundary(workspace, cwd string, allowedFiles []string) (pathBoundary, bool) {
 	root, err := filepath.Abs(workspace)
-	if err != nil {
-		return pathBoundary{}, false
+	if err == nil {
+		root, err = filepath.EvalSymlinks(root)
 	}
-	if root, err = filepath.EvalSymlinks(root); err != nil {
+	if err != nil {
 		return pathBoundary{}, false
 	}
 	cur := root
@@ -360,61 +356,43 @@ func newPathBoundaryWithAllowedFiles(workspace, cwd string, allowedFiles []strin
 	if cur, err = filepath.Abs(cur); err != nil || !withinRoot(root, cur) {
 		return pathBoundary{}, false
 	}
-	allowed := make(map[string]struct{}, len(allowedFiles))
+	allowed := make(map[string]bool, len(allowedFiles))
 	for _, v := range allowedFiles {
-		if v = strings.TrimSpace(v); v != "" {
-			if c, err := filepath.EvalSymlinks(filepath.Clean(filepath.FromSlash(v))); err == nil {
-				if info, err := os.Stat(c); err == nil && !info.IsDir() {
-					allowed[filepath.Clean(c)] = struct{}{}
-				}
+		if c, ok := evalSymlinksClean(v); ok {
+			if info, err := os.Stat(c); err == nil && !info.IsDir() {
+				allowed[c] = true
 			}
 		}
 	}
 	return pathBoundary{root, cur, allowed}, true
 }
 
+func (b pathBoundary) joinCwd(v string) string {
+	c := filepath.FromSlash(v)
+	if filepath.IsAbs(c) {
+		return c
+	}
+	return filepath.Join(b.cwd, c)
+}
+
 func (b pathBoundary) changeDirectory(args []string) (pathBoundary, bool) {
-	var ops []string
-	ended := false
-	for _, a := range args {
-		if !ended && a == "--" {
-			ended = true
-			continue
-		}
-		if !ended && (a == "-L" || a == "-P") {
-			continue
-		}
-		if !ended && strings.HasPrefix(a, "-") {
-			return pathBoundary{}, false
-		}
-		ops = append(ops, a)
-	}
-	if len(ops) != 1 || strings.TrimSpace(ops[0]) == "" || ops[0] == "-" || isForeignAbsolutePath(ops[0]) {
+	ops, ok := scanFlags(args, false, func(a string, _ *int) bool { return a == "-L" || a == "-P" })
+	if !ok || len(ops) != 1 || strings.TrimSpace(ops[0]) == "" || ops[0] == "-" || isForeignAbsolutePath(ops[0]) {
 		return pathBoundary{}, false
 	}
-	cand := filepath.FromSlash(ops[0])
-	if !filepath.IsAbs(cand) {
-		cand = filepath.Join(b.cwd, cand)
+	if c, err := filepath.EvalSymlinks(b.joinCwd(ops[0])); err == nil && withinRoot(b.workspace, c) {
+		if info, err := os.Stat(c); err == nil && info.IsDir() {
+			return pathBoundary{b.workspace, c, b.allowedFiles}, true
+		}
 	}
-	c, err := filepath.EvalSymlinks(cand)
-	if err != nil || !withinRoot(b.workspace, c) {
-		return pathBoundary{}, false
-	}
-	if info, err := os.Stat(c); err != nil || !info.IsDir() {
-		return pathBoundary{}, false
-	}
-	return pathBoundary{b.workspace, c, b.allowedFiles}, true
+	return pathBoundary{}, false
 }
 
 func (b pathBoundary) resolveCandidate(v string) (string, bool) {
 	if v = strings.TrimSpace(v); v == "" || strings.HasPrefix(v, "~") || strings.ContainsAny(v, "*?[\x00\r\n") || isForeignAbsolutePath(v) {
 		return "", false
 	}
-	c := filepath.FromSlash(v)
-	if !filepath.IsAbs(c) {
-		c = filepath.Join(b.cwd, c)
-	}
-	abs, err := filepath.Abs(c)
+	abs, err := filepath.Abs(b.joinCwd(v))
 	return abs, err == nil
 }
 
@@ -427,23 +405,17 @@ func (b pathBoundary) containsLiteral(v string) bool {
 		return false
 	}
 	if !withinRoot(b.workspace, cand) {
-		c, err := filepath.EvalSymlinks(cand)
-		if err != nil {
-			return false
-		}
-		_, allowed := b.allowedFiles[filepath.Clean(c)]
-		return allowed
+		c, ok := evalSymlinksClean(cand)
+		return ok && b.allowedFiles[c]
 	}
-	for existing := cand; ; {
+	for existing := cand; ; existing = filepath.Dir(existing) {
 		if _, err := os.Lstat(existing); err == nil {
 			c, err := filepath.EvalSymlinks(existing)
 			return err == nil && withinRoot(b.workspace, c)
 		}
-		parent := filepath.Dir(existing)
-		if parent == existing {
+		if filepath.Dir(existing) == existing {
 			return false
 		}
-		existing = parent
 	}
 }
 
@@ -468,40 +440,93 @@ func withinRoot(root, cand string) bool {
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
-func nonFlagArguments(args []string) []string {
-	out, ended := make([]string, 0, len(args)), false
-	for _, a := range args {
-		if !ended && a == "--" {
+func scanFlags(args []string, stopAtFirstOp bool, onFlag func(arg string, i *int) bool) ([]string, bool) {
+	var ops []string
+	ended := false
+	for i := 0; i < len(args); i++ {
+		if a := args[i]; !ended && a == "--" {
 			ended = true
-			continue
+		} else if !ended && strings.HasPrefix(a, "-") && a != "-" {
+			if onFlag != nil && !onFlag(a, &i) {
+				return nil, false
+			}
+		} else if stopAtFirstOp {
+			return args[i:], true
+		} else {
+			ops = append(ops, a)
 		}
-		if !ended && strings.HasPrefix(a, "-") && a != "-" {
-			continue
-		}
-		out = append(out, a)
 	}
-	return out
+	return ops, true
+}
+
+func nonFlagArguments(args []string) []string {
+	ops, _ := scanFlags(args, false, nil)
+	return ops
 }
 
 func allPathsInside(b pathBoundary, paths []string) bool {
 	return !slices.ContainsFunc(paths, func(p string) bool { return !b.containsLiteral(p) })
 }
 
-type commandClass uint8
-
-const (
-	commandUnknown commandClass = iota
-	commandRead
-	commandWrite
-	commandNetworkRead
-)
-
 func parseBash(command string) (*syntax.File, error) {
 	return syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(command), "")
 }
 
-func allowClassDecision(shell string, c commandClass) Decision {
-	switch c {
+func parseStaticShellCalls(isPS bool, command string, boundary pathBoundary) (calls []bashStaticCall, changed bool, errRule, errReason string) {
+	if isPS {
+		if strings.ContainsAny(command, "$`{}()><") || strings.Contains(command, "&&") || strings.Contains(command, "||") {
+			return nil, false, "pwsh_dynamic_syntax", "PowerShell command uses dynamic expressions or redirects."
+		}
+		for _, seg := range strings.Split(command, "|") {
+			words, ok := splitSimplePowerShellWords(seg)
+			if !ok || len(words) == 0 {
+				return nil, false, "pwsh_parse_failed", "PowerShell command could not be parsed reliably."
+			}
+			calls = append(calls, bashStaticCall{words, boundary})
+		}
+		return calls, false, "", ""
+	}
+	file, err := parseBash(command)
+	if err != nil {
+		return nil, false, "bash_parse_failed", "Bash command could not be parsed reliably."
+	}
+	a := bashStaticAnalyzer{boundary: boundary, variables: map[string]string{}}
+	for _, stmt := range file.Stmts {
+		flow, ok := a.analyzeStmt(stmt, false)
+		if !ok {
+			return nil, false, "bash_dynamic_syntax", "Command uses redirects, substitutions, or dynamic syntax."
+		}
+		changed = changed || flow.changesState
+	}
+	if len(a.calls) == 0 {
+		return nil, false, "bash_dynamic_syntax", "Command uses redirects, substitutions, or dynamic syntax."
+	}
+	return a.calls, changed, "", ""
+}
+
+func classifyShellCommand(toolName, goos, command, workspace, cwd string, mode config.AgentApprovalMode, allowedFiles []string) Decision {
+	boundary, ok := newPathBoundary(workspace, cwd, allowedFiles)
+	if !ok {
+		return decide(ActionPrompt, "invalid_workspace_boundary", RiskHigh, "Command working directory cannot be verified.")
+	}
+	isPS := usesPowerShell(toolName, goos)
+	shell, classify := "bash", classifyLiteralCommand
+	if isPS {
+		shell, classify = "pwsh", classifyPowerShellCall
+	}
+	calls, _, errRule, errReason := parseStaticShellCalls(isPS, command, boundary)
+	if errRule != "" {
+		return decide(ActionPrompt, errRule, RiskHigh, errReason)
+	}
+	highest := commandRead
+	for _, call := range calls {
+		c := classify(call.words, call.boundary, mode)
+		if c == commandUnknown {
+			return decide(ActionPrompt, shell+"_unlisted_command", RiskHigh, "Command is not in this mode's automatic allowlist.")
+		}
+		highest = max(highest, c)
+	}
+	switch highest {
 	case commandRead:
 		return decide(ActionAllow, shell+"_safe_read", RiskLow, "Command contains only allowlisted workspace reads.")
 	case commandNetworkRead:
@@ -509,58 +534,6 @@ func allowClassDecision(shell string, c commandClass) Decision {
 	default:
 		return decide(ActionAllow, shell+"_workspace_write", RiskMedium, "Write mode allows this workspace command.")
 	}
-}
-
-func classifyBashWithAllowedFiles(command, workspace, cwd string, mode config.AgentApprovalMode, allowedFiles []string) Decision {
-	boundary, ok := newPathBoundaryWithAllowedFiles(workspace, cwd, allowedFiles)
-	if !ok {
-		return decide(ActionPrompt, "invalid_workspace_boundary", RiskHigh, "Command working directory cannot be verified.")
-	}
-	file, err := parseBash(command)
-	if err != nil {
-		return decide(ActionPrompt, "bash_parse_failed", RiskHigh, "Bash command could not be parsed reliably.")
-	}
-	calls, _, ok := staticBashCalls(file, boundary)
-	if !ok || len(calls) == 0 {
-		return decide(ActionPrompt, "bash_dynamic_syntax", RiskHigh, "Command uses redirects, substitutions, or dynamic syntax.")
-	}
-	highest := commandRead
-	for _, call := range calls {
-		c := classifyLiteralCommand(call.words, call.boundary, mode)
-		if c == commandUnknown {
-			return decide(ActionPrompt, "bash_unlisted_command", RiskHigh, "Command is not in this mode's automatic allowlist.")
-		}
-		highest = max(highest, c)
-	}
-	return allowClassDecision("bash", highest)
-}
-
-type (
-	bashStaticCall struct {
-		words    []string
-		boundary pathBoundary
-	}
-	bashStaticFlow     struct{ guaranteedSuccess, changesState bool }
-	bashStaticAnalyzer struct {
-		boundary  pathBoundary
-		variables map[string]string
-		calls     []bashStaticCall
-	}
-)
-
-func staticBashCalls(file *syntax.File, boundary pathBoundary) ([]bashStaticCall, bool, bool) {
-	if file == nil {
-		return nil, false, false
-	}
-	a, changed := bashStaticAnalyzer{boundary: boundary, variables: map[string]string{}}, false
-	for _, stmt := range file.Stmts {
-		flow, ok := a.analyzeStmt(stmt, false)
-		if !ok {
-			return nil, false, false
-		}
-		changed = changed || flow.changesState
-	}
-	return a.calls, changed, true
 }
 
 func (a *bashStaticAnalyzer) analyzeStmt(stmt *syntax.Stmt, inPipe bool) (bashStaticFlow, bool) {
@@ -573,26 +546,20 @@ func (a *bashStaticAnalyzer) analyzeStmt(stmt *syntax.Stmt, inPipe bool) (bashSt
 	case *syntax.BinaryCmd:
 		switch cmd.Op {
 		case syntax.AndStmt:
-			l, ok := a.analyzeStmt(cmd.X, inPipe)
-			if !ok {
-				return bashStaticFlow{}, false
+			if l, ok := a.analyzeStmt(cmd.X, inPipe); ok {
+				if r, ok := a.analyzeStmt(cmd.Y, inPipe); ok && (l.guaranteedSuccess || !r.changesState) {
+					return bashStaticFlow{l.guaranteedSuccess && r.guaranteedSuccess, l.changesState || r.changesState}, true
+				}
 			}
-			r, ok := a.analyzeStmt(cmd.Y, inPipe)
-			if !ok || (!l.guaranteedSuccess && r.changesState) {
-				return bashStaticFlow{}, false
-			}
-			return bashStaticFlow{l.guaranteedSuccess && r.guaranteedSuccess, l.changesState || r.changesState}, true
 		case syntax.OrStmt, syntax.Pipe, syntax.PipeAll:
 			pipe := cmd.Op != syntax.OrStmt
-			l := bashStaticAnalyzer{boundary: a.boundary, variables: maps.Clone(a.variables)}
-			r := bashStaticAnalyzer{boundary: a.boundary, variables: maps.Clone(a.variables)}
+			l, r := bashStaticAnalyzer{boundary: a.boundary, variables: maps.Clone(a.variables)}, bashStaticAnalyzer{boundary: a.boundary, variables: maps.Clone(a.variables)}
 			lf, lok := l.analyzeStmt(cmd.X, pipe)
 			rf, rok := r.analyzeStmt(cmd.Y, pipe)
-			if !lok || !rok || lf.changesState || rf.changesState {
-				return bashStaticFlow{}, false
+			if lok && rok && !lf.changesState && !rf.changesState {
+				a.calls = append(append(a.calls, l.calls...), r.calls...)
+				return bashStaticFlow{guaranteedSuccess: !pipe && (lf.guaranteedSuccess || rf.guaranteedSuccess)}, true
 			}
-			a.calls = append(append(a.calls, l.calls...), r.calls...)
-			return bashStaticFlow{guaranteedSuccess: !pipe && (lf.guaranteedSuccess || rf.guaranteedSuccess)}, true
 		}
 	}
 	return bashStaticFlow{}, false
@@ -610,12 +577,12 @@ func (a *bashStaticAnalyzer) analyzeCall(call *syntax.CallExpr, inPipe bool) (ba
 			if as == nil || as.Append || as.Naked || as.Name == nil || as.Index != nil || as.Array != nil || !safeLocalVarName(as.Name.Value) {
 				return bashStaticFlow{}, false
 			}
-			val := ""
+			val, ok := "", true
 			if as.Value != nil {
-				var ok bool
-				if val, ok = resolveBashWord(as.Value, a.variables, false, true); !ok {
-					return bashStaticFlow{}, false
-				}
+				val, ok = resolveBashWord(as.Value, a.variables, false, true)
+			}
+			if !ok {
+				return bashStaticFlow{}, false
 			}
 			a.variables[as.Name.Value] = val
 		}
@@ -624,31 +591,33 @@ func (a *bashStaticAnalyzer) analyzeCall(call *syntax.CallExpr, inPipe bool) (ba
 	if len(call.Assigns) != 0 {
 		return bashStaticFlow{}, false
 	}
-	words := make([]string, 0, len(call.Args))
-	for _, w := range call.Args {
-		v, ok := resolveBashWord(w, a.variables, false, false)
-		if !ok {
-			return bashStaticFlow{}, false
-		}
-		words = append(words, v)
-	}
-	if len(words) == 0 || strings.TrimSpace(words[0]) == "" {
+	words, ok := resolveBashWords(call.Args, a.variables, false)
+	if !ok || strings.TrimSpace(words[0]) == "" {
 		return bashStaticFlow{}, false
 	}
 	a.calls = append(a.calls, bashStaticCall{words, a.boundary})
 	name := strings.ToLower(words[0])
 	if name == "cd" {
-		if inPipe {
-			return bashStaticFlow{}, false
-		}
 		next, ok := a.boundary.changeDirectory(words[1:])
-		if !ok {
+		if inPipe || !ok {
 			return bashStaticFlow{}, false
 		}
 		a.boundary = next
 		return bashStaticFlow{true, true}, true
 	}
 	return bashStaticFlow{guaranteedSuccess: oneOf(name, ":", "true", "echo", "printf", "pwd")}, true
+}
+
+func resolveBashWords(args []*syntax.Word, vars map[string]string, allowGlob bool) ([]string, bool) {
+	words := make([]string, 0, len(args))
+	for _, w := range args {
+		v, ok := resolveBashWord(w, vars, allowGlob, false)
+		if !ok {
+			return nil, false
+		}
+		words = append(words, v)
+	}
+	return words, true
 }
 
 func resolveBashWord(word *syntax.Word, vars map[string]string, allowGlob, assignment bool) (string, bool) {
@@ -695,38 +664,8 @@ func resolveBashWord(word *syntax.Word, vars map[string]string, allowGlob, assig
 }
 
 func safeLocalVarName(name string) bool {
-	if name == "" || name[0] < 'a' || name[0] > 'z' {
-		return false
-	}
-	for i := 1; i < len(name); i++ {
-		if c := name[i]; c != '_' && (c < 'a' || c > 'z') && (c < '0' || c > '9') {
-			return false
-		}
-	}
-	return true
-}
-
-func classifyPowerShellWithAllowedFiles(command, workspace, cwd string, mode config.AgentApprovalMode, allowedFiles []string) Decision {
-	boundary, ok := newPathBoundaryWithAllowedFiles(workspace, cwd, allowedFiles)
-	if !ok {
-		return decide(ActionPrompt, "invalid_workspace_boundary", RiskHigh, "Command working directory cannot be verified.")
-	}
-	if strings.ContainsAny(command, "$`{}()><") || strings.Contains(command, "&&") || strings.Contains(command, "||") {
-		return decide(ActionPrompt, "pwsh_dynamic_syntax", RiskHigh, "PowerShell command uses dynamic expressions or redirects.")
-	}
-	highest := commandRead
-	for _, seg := range strings.Split(command, "|") {
-		words, ok := splitSimplePowerShellWords(seg)
-		if !ok || len(words) == 0 {
-			return decide(ActionPrompt, "pwsh_parse_failed", RiskHigh, "PowerShell command could not be parsed reliably.")
-		}
-		c := classifyPowerShellCall(words, boundary, mode)
-		if c == commandUnknown {
-			return decide(ActionPrompt, "pwsh_unlisted_command", RiskHigh, "Command is not in this mode's automatic allowlist.")
-		}
-		highest = max(highest, c)
-	}
-	return allowClassDecision("pwsh", highest)
+	return name != "" && name[0] >= 'a' && name[0] <= 'z' &&
+		strings.IndexFunc(name[1:], func(r rune) bool { return r != '_' && (r < 'a' || r > 'z') && (r < '0' || r > '9') }) == -1
 }
 
 func splitSimplePowerShellWords(input string) ([]string, bool) {
@@ -763,47 +702,31 @@ func splitSimplePowerShellWords(input string) ([]string, bool) {
 }
 
 func workspaceRuleProposal(toolName, command, workspace, cwd string) *RuleProposal {
-	boundary, ok := newPathBoundaryWithAllowedFiles(workspace, cwd, nil)
+	boundary, ok := newPathBoundary(workspace, cwd, nil)
 	if !ok {
 		return nil
 	}
-	var words []string
-	var class commandClass
-	if strings.EqualFold(strings.TrimSpace(toolName), "pwsh") {
-		if strings.ContainsAny(command, "$`{}()><|") || strings.Contains(command, "&&") || strings.Contains(command, "||") {
-			return nil
-		}
-		if words, ok = splitSimplePowerShellWords(command); !ok || len(words) == 0 {
-			return nil
-		}
-		class = classifyPowerShellCall(words, boundary, config.AgentApprovalWrite)
-	} else {
-		file, err := parseBash(command)
-		if err != nil {
-			return nil
-		}
-		calls, changed, static := staticBashCalls(file, boundary)
-		if !static || changed || len(calls) != 1 {
-			return nil
-		}
-		words = calls[0].words
-		class = classifyLiteralCommand(words, boundary, config.AgentApprovalWrite)
+	isPS := strings.EqualFold(strings.TrimSpace(toolName), "pwsh")
+	if isPS && strings.Contains(command, "|") {
+		return nil
 	}
-	if class != commandWrite && class != commandNetworkRead && !rememberableGitPush(words) {
+	calls, changed, errRule, _ := parseStaticShellCalls(isPS, command, boundary)
+	if errRule != "" || changed || len(calls) != 1 {
+		return nil
+	}
+	words, classify := calls[0].words, classifyLiteralCommand
+	if isPS {
+		classify = classifyPowerShellCall
+	}
+	if class := classify(words, boundary, config.AgentApprovalWrite); class != commandWrite && class != commandNetworkRead && !rememberableGitPush(words) {
 		return nil
 	}
 	id, pat := reusableCommandIdentity(words)
-	if len(id) == 0 || pat == "" {
-		return nil
-	}
 	b, err := json.Marshal(id)
-	if err != nil {
+	if len(id) == 0 || pat == "" || err != nil {
 		return nil
 	}
-	return &RuleProposal{
-		ToolName: strings.ToLower(strings.TrimSpace(toolName)), Matcher: config.AgentApprovalMatcherShell,
-		MatcherVersion: config.AgentApprovalRuleMatcherVersion, MatchKey: string(b), DisplayPattern: pat,
-	}
+	return &RuleProposal{strings.ToLower(strings.TrimSpace(toolName)), config.AgentApprovalMatcherShell, config.AgentApprovalRuleMatcherVersion, string(b), pat}
 }
 
 func reusableCommandIdentity(words []string) ([]string, string) {
@@ -811,61 +734,50 @@ func reusableCommandIdentity(words []string) ([]string, string) {
 		return nil, ""
 	}
 	name, args := strings.ToLower(strings.TrimSpace(words[0])), words[1:]
-	hasSub := len(args) > 0 && !strings.HasPrefix(args[0], "-")
+	if oneOf(name, "mkdir", "touch", "cp", "mv", "rm", "rmdir", "tee", "new-item", "set-content", "add-content", "copy-item", "move-item", "remove-item") {
+		return []string{name}, name + " ..."
+	}
+	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+		return nil, ""
+	}
+	verb, id := strings.ToLower(args[0]), []string(nil)
 	switch name {
 	case "go", "cargo":
-		if !hasSub {
-			return nil, ""
-		}
-		id := []string{name, strings.ToLower(args[0])}
-		if name == "go" && strings.EqualFold(args[0], "mod") && len(args) > 1 {
+		id = []string{name, verb}
+		if name == "go" && verb == "mod" && len(args) > 1 {
 			if strings.HasPrefix(args[1], "-") {
 				return nil, ""
 			}
 			id = append(id, strings.ToLower(args[1]))
 		}
-		return id, strings.Join(id, " ") + " ..."
 	case "git":
-		if !hasSub {
-			return nil, ""
-		}
-		if verb := strings.ToLower(args[0]); verb == "add" || verb == "commit" {
-			return []string{name, verb}, name + " " + verb + " ..."
+		if verb == "add" || verb == "commit" {
+			id = []string{name, verb}
 		} else if verb == "push" && rememberableGitPush(words) {
 			remote := "<default>"
-			for _, a := range args[1:] {
-				if !strings.HasPrefix(a, "-") {
-					remote = a
-					break
-				}
+			if i := slices.IndexFunc(args[1:], func(a string) bool { return !strings.HasPrefix(a, "-") }); i >= 0 {
+				remote = args[1+i]
 			}
-			pat := "git push " + remote + " ..."
 			if remote == "<default>" {
-				pat = "git push ..."
+				return []string{name, verb, remote}, "git push ..."
 			}
-			return []string{name, verb, remote}, pat
+			id = []string{name, verb, remote}
 		}
 	case "npx", "bunx":
-		if hasSub {
-			return []string{name, args[0]}, name + " " + args[0] + " ..."
-		}
+		id = []string{name, args[0]}
 	case "npm", "pnpm", "yarn", "bun":
-		if !hasSub {
-			return nil, ""
-		}
-		verb := strings.ToLower(args[0])
-		id := []string{name, verb}
+		id = []string{name, verb}
 		if oneOf(verb, "run", "run-script", "exec", "dlx", "x") {
 			if len(args) < 2 || strings.HasPrefix(args[1], "-") {
 				return nil, ""
 			}
 			id = append(id, args[1])
 		}
-		return id, strings.Join(id, " ") + " ..."
-	case "mkdir", "touch", "cp", "mv", "rm", "rmdir", "tee", "new-item", "set-content", "add-content", "copy-item", "move-item", "remove-item":
-		return []string{name}, name + " ..."
 	}
-	return nil, ""
+	if len(id) == 0 {
+		return nil, ""
+	}
+	return id, strings.Join(id, " ") + " ..."
 }
 
 func rememberableGitPush(words []string) bool {
@@ -882,8 +794,6 @@ func rememberableGitPush(words []string) bool {
 			pos = append(pos, a)
 		}
 	}
-	if len(pos) > 0 && strings.HasPrefix(strings.ToLower(pos[0]), "ext::") {
-		return false
-	}
-	return !slices.ContainsFunc(pos[min(1, len(pos)):], func(ref string) bool { return strings.HasPrefix(ref, "+") || strings.HasPrefix(ref, ":") })
+	return (len(pos) == 0 || !strings.HasPrefix(strings.ToLower(pos[0]), "ext::")) &&
+		!slices.ContainsFunc(pos[min(1, len(pos)):], func(ref string) bool { return strings.HasPrefix(ref, "+") || strings.HasPrefix(ref, ":") })
 }

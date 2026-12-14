@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"denova/config"
@@ -21,9 +22,11 @@ const (
 	Version    = 1
 )
 
-type Kind string
-type Status string
-type Recovery string
+type (
+	Kind     string
+	Status   string
+	Recovery string
+)
 
 const (
 	OperationAccepted Kind = "operation.accepted"
@@ -44,7 +47,11 @@ const (
 	NonReplayable     Recovery = "non_replayable"
 )
 
-var ErrBusy = errors.New("external operation is running or has unresolved tools")
+var (
+	ErrBusy         = errors.New("external operation is running or has unresolved tools")
+	validRecoveries = []Recovery{ReadOnly, ReceiptVerifiable, NonReplayable}
+	validTerminals  = []Status{Completed, Failed, Cancelled, Interrupted}
+)
 
 type Record struct {
 	Type           string          `json:"type"`
@@ -174,11 +181,9 @@ func (r Record) Validate() error {
 		}
 		return d.Runtime.Validate(config.AgentKindGeneral)
 	case GuidanceDelivered:
-		d, err := decode[DeliveredGuidance](r.Data)
-		if err != nil {
+		if d, err := decode[DeliveredGuidance](r.Data); err != nil {
 			return err
-		}
-		if d.CommandID == "" || d.MessageID == "" || d.Count < 1 {
+		} else if d.CommandID == "" || d.MessageID == "" || d.Count < 1 {
 			return errors.New("external guidance requires command, message and accepted prefix")
 		}
 	case ToolStarted:
@@ -194,7 +199,7 @@ func (r Record) Validate() error {
 				return err
 			}
 		}
-		if d.Recovery != ReadOnly && d.Recovery != ReceiptVerifiable && d.Recovery != NonReplayable {
+		if !slices.Contains(validRecoveries, d.Recovery) {
 			return fmt.Errorf("invalid external tool recovery class %q", d.Recovery)
 		}
 	case ToolFinished:
@@ -204,22 +209,17 @@ func (r Record) Validate() error {
 			return errors.New("external tool result requires execution ID")
 		}
 	case OperationClosed:
-		d, err := decode[Closed](r.Data)
-		if err != nil {
+		if d, err := decode[Closed](r.Data); err != nil {
 			return err
-		}
-		if d.Status == Completed && d.MessageID == "" {
+		} else if d.Status == Completed && d.MessageID == "" {
 			return errors.New("external completion requires a canonical message")
-		}
-		if d.Status != Completed && d.Status != Failed && d.Status != Cancelled && d.Status != Interrupted {
+		} else if !slices.Contains(validTerminals, d.Status) {
 			return fmt.Errorf("invalid external terminal status %q", d.Status)
 		}
 	case ContextCheckpoint:
-		d, err := decode[Checkpoint](r.Data)
-		if err != nil {
+		if d, err := decode[Checkpoint](r.Data); err != nil {
 			return err
-		}
-		if d.Summary == "" || d.SourceStart == 0 || d.SourceEnd < d.SourceStart || d.SourceHash == "" || d.Runtime == "" || d.EngineVersion == "" {
+		} else if d.Summary == "" || d.SourceStart == 0 || d.SourceEnd < d.SourceStart || d.SourceHash == "" || d.Runtime == "" || d.EngineVersion == "" {
 			return errors.New("invalid external context checkpoint")
 		}
 	default:
@@ -264,13 +264,9 @@ func (p *Projection) Reset() { *p = Projection{} }
 func (p *Projection) Apply(source conversationjournal.Record) (bool, error) {
 	rec, err := decode[Record](source.Payload)
 	if err != nil {
-		var typed struct {
-			Type string `json:"type"`
-		}
-		if err2 := json.Unmarshal(source.Payload, &typed); err2 != nil {
+		if typed, err2 := decode[struct{ Type string }](source.Payload); err2 != nil {
 			return false, err2
-		}
-		if typed.Type != RecordType {
+		} else if typed.Type != RecordType {
 			return false, nil
 		}
 		return false, err
@@ -285,28 +281,30 @@ func (p *Projection) Apply(source conversationjournal.Record) (bool, error) {
 		p.Operations = map[string]*Operation{}
 	}
 	loc := Locator{Cursor: source.Location.Cursor, Index: source.Location.RecordIndex}
-	op := p.Operations[rec.OperationID]
+	return true, p.applyRecord(rec, p.Operations[rec.OperationID], loc)
+}
 
+func (p *Projection) applyRecord(rec Record, op *Operation, loc Locator) error {
 	switch rec.Kind {
 	case OperationAccepted:
 		if op != nil {
-			return true, errors.New("duplicate external operation acceptance")
+			return errors.New("duplicate external operation acceptance")
 		}
 		acc, _ := decode[Accepted](rec.Data)
 		if err := p.RequireIdle(); err != nil {
-			return true, err
+			return err
 		}
 		if acc.ContinuesOperationID != "" {
 			if prev := p.Operations[acc.ContinuesOperationID]; prev == nil || prev.Status != Interrupted {
-				return true, errors.New("external continuation requires an interrupted operation")
+				return errors.New("external continuation requires an interrupted operation")
 			}
 		}
 		for _, existing := range p.Operations {
 			if existing.CommandID == acc.CommandID {
-				return true, errors.New("duplicate external command acceptance")
+				return errors.New("duplicate external command acceptance")
 			}
 			if existing.Status == Running {
-				return true, errors.New("an external operation is already running")
+				return errors.New("an external operation is already running")
 			}
 		}
 		p.Operations[rec.OperationID] = &Operation{
@@ -314,41 +312,41 @@ func (p *Projection) Apply(source conversationjournal.Record) (bool, error) {
 			GuidanceCount: acc.GuidanceCount, Fingerprint: acc.Fingerprint,
 			ConfigRevision: rec.ConfigRevision, Status: Running, Accepted: loc, Tools: map[string]ToolState{},
 		}
-		return true, nil
+		return nil
 	case ContextCheckpoint:
 		if rec.OperationID == "" {
 			if err := p.RequireIdle(); err != nil {
-				return true, err
+				return err
 			}
 		} else if op == nil || op.ConfigRevision != rec.ConfigRevision {
-			return true, errors.New("external record does not match an accepted operation revision")
+			return errors.New("external record does not match an accepted operation revision")
 		} else if op.Status != Running {
-			return true, errors.New("checkpoint requires an active maintenance operation")
+			return errors.New("checkpoint requires an active maintenance operation")
 		}
 		p.Checkpoint = &loc
-		return true, nil
+		return nil
 	}
 	if op == nil || op.ConfigRevision != rec.ConfigRevision {
-		return true, errors.New("external record does not match an accepted operation revision")
+		return errors.New("external record does not match an accepted operation revision")
 	}
 	switch rec.Kind {
 	case GuidanceDelivered:
-		d, _ := decode[DeliveredGuidance](rec.Data)
-		if op.Status != Running || d.Count != op.GuidanceCount+1 {
-			return true, errors.New("external guidance does not extend the active accepted prefix")
+		if d, _ := decode[DeliveredGuidance](rec.Data); op.Status != Running || d.Count != op.GuidanceCount+1 {
+			return errors.New("external guidance does not extend the active accepted prefix")
+		} else {
+			op.GuidanceCount = d.Count
 		}
-		op.GuidanceCount = d.Count
 	case ToolStarted:
 		if op.Status != Running {
-			return true, errors.New("cannot start a tool for a closed external operation")
+			return errors.New("cannot start a tool for a closed external operation")
 		}
 		st, _ := decode[StartedTool](rec.Data)
 		for _, other := range p.Operations {
 			if _, exists := other.Tools[st.ExecutionID]; exists {
 				if other.ID == op.ID {
-					return true, errors.New("duplicate external execution ID")
+					return errors.New("duplicate external execution ID")
 				}
-				return true, errors.New("external execution ID belongs to another operation")
+				return errors.New("external execution ID belongs to another operation")
 			}
 		}
 		if op.Tools == nil {
@@ -357,69 +355,63 @@ func (p *Projection) Apply(source conversationjournal.Record) (bool, error) {
 		op.Tools[st.ExecutionID] = ToolState{Name: st.Tool, Recovery: st.Recovery, Started: loc}
 	case ToolFinished:
 		if op.Status != Running && op.Status != Interrupted {
-			return true, errors.New("external operation no longer accepts tool results")
+			return errors.New("external operation no longer accepts tool results")
 		}
 		fin, _ := decode[FinishedTool](rec.Data)
 		tool, exists := op.Tools[fin.ExecutionID]
 		if !exists || tool.Finished != nil {
-			return true, errors.New("external tool result has no pending execution")
+			return errors.New("external tool result has no pending execution")
 		}
 		if tool.Name == "ask" {
 			if len(fin.Result) > 256<<10 {
-				return true, errors.New("question result exceeds 256 KiB")
+				return errors.New("question result exceeds 256 KiB")
 			}
-			res, err := decode[struct{ Schema, ID, Status string }](json.RawMessage(fin.Result))
-			if err != nil || res.Schema != "ask.result.v1" || res.ID != "ask-"+fin.ExecutionID || (res.Status != "answered" && res.Status != "cancelled") {
-				return true, errors.New("invalid canonical external question result")
+			if res, err := decode[struct{ Schema, ID, Status string }](json.RawMessage(fin.Result)); err != nil || res.Schema != "ask.result.v1" || res.ID != "ask-"+fin.ExecutionID || (res.Status != "answered" && res.Status != "cancelled") {
+				return errors.New("invalid canonical external question result")
 			}
 		}
 		tool.Finished = &loc
 		op.Tools[fin.ExecutionID] = tool
 	case OperationClosed:
 		if op.Status != Running {
-			return true, errors.New("external operation is already closed")
+			return errors.New("external operation is already closed")
 		}
 		closed, _ := decode[Closed](rec.Data)
 		if closed.Status != Interrupted {
 			for _, tool := range op.Tools {
 				if tool.Finished == nil {
-					return true, errors.New("external operation has unsettled tools")
+					return errors.New("external operation has unsettled tools")
 				}
 			}
 		}
 		op.Status, op.Closed = closed.Status, &loc
 	default:
-		return true, fmt.Errorf("unhandled external runtime kind %q", rec.Kind)
+		return fmt.Errorf("unhandled external runtime kind %q", rec.Kind)
 	}
-	return true, nil
+	return nil
 }
 
 func (p *Projection) Validate() error {
-	commands, executions := map[string]bool{}, map[string]bool{}
-	running := 0
+	commands, executions, running := map[string]bool{}, map[string]bool{}, 0
 	for id, op := range p.Operations {
 		if op == nil || id == "" || op.ID != id || op.CommandID == "" || commands[op.CommandID] || op.Fingerprint == "" || op.ConfigRevision == 0 || !validLocator(op.Accepted) {
 			return errors.New("invalid external operation index")
 		}
 		commands[op.CommandID] = true
-		switch op.Status {
-		case Running:
-			running++
-			if op.Closed != nil {
+		if op.Status == Running {
+			if running++; op.Closed != nil {
 				return errors.New("running external operation has a close locator")
 			}
-		case Completed, Failed, Cancelled, Interrupted:
+		} else if slices.Contains(validTerminals, op.Status) {
 			if op.Closed == nil || !validLocator(*op.Closed) {
 				return errors.New("closed external operation has no canonical locator")
 			}
-		default:
+		} else {
 			return errors.New("unknown external operation status")
 		}
 		for execID, tool := range op.Tools {
-			if execID == "" || executions[execID] || tool.Name == "" || !validLocator(tool.Started) ||
-				(tool.Recovery != ReadOnly && tool.Recovery != ReceiptVerifiable && tool.Recovery != NonReplayable) ||
-				(tool.Finished != nil && !validLocator(*tool.Finished)) ||
-				(tool.Finished == nil && op.Status != Running && op.Status != Interrupted) {
+			if execID == "" || executions[execID] || tool.Name == "" || !validLocator(tool.Started) || !slices.Contains(validRecoveries, tool.Recovery) ||
+				(tool.Finished != nil && !validLocator(*tool.Finished)) || (tool.Finished == nil && op.Status != Running && op.Status != Interrupted) {
 				return errors.New("invalid external tool index")
 			}
 			executions[execID] = true

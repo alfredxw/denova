@@ -19,7 +19,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-const MaxMCPRequestBytes = 5 << 20
+const maxMCPRequestBytes = 5 << 20
 
 // MCPBridgeConfig configures a loopback MCP bridge.
 type MCPBridgeConfig struct {
@@ -28,61 +28,57 @@ type MCPBridgeConfig struct {
 	OnError         func()
 }
 
-type settledCall struct {
-	done   chan struct{}
-	result *mcp.CallToolResult
-	err    error
-	name   string
-	args   json.RawMessage
-}
-
 // MCPBridge serves host tools over loopback Streamable HTTP for a single attempt.
 type MCPBridge struct {
 	URL, Token string
 	server     *http.Server
 	mcp        *mcp.Server
 	handler    http.Handler
+	ctx        context.Context
+	cancel     context.CancelFunc
+	ready      chan struct{}
+	readyOnce  sync.Once
 	mu         sync.Mutex
 	closed     bool
 	workers    sync.WaitGroup
 	active     int
 	steering   chan struct{}
 	superseded map[string]bool
-	results    map[string]*settledCall
 	err        error
 }
 
-func newMCPBridge(ctx context.Context, cfg MCPBridgeConfig, tools []Tool, host Host, ready <-chan struct{}) (*MCPBridge, error) {
+func newMCPBridge(ctx context.Context, cfg MCPBridgeConfig, tools []Tool, host Host, gatedReady bool) (*MCPBridge, error) {
 	if err := ValidateTools(tools); err != nil {
 		return nil, err
 	}
-	b := &MCPBridge{Token: rand.Text(), results: map[string]*settledCall{}}
-	srv := mcp.NewServer(&mcp.Implementation{Name: "denova", Version: "1"}, nil)
-	for _, t := range tools {
-		tool := t
-		srv.AddTool(&mcp.Tool{Name: tool.Name, Description: tool.Description, InputSchema: tool.Schema}, func(callCtx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-			return b.handleTool(ctx, callCtx, cfg, tool, host, req, ready)
+	bctx, cancel := context.WithCancel(ctx)
+	b := &MCPBridge{Token: rand.Text(), ctx: bctx, cancel: cancel, mcp: mcp.NewServer(&mcp.Implementation{Name: "denova", Version: "1"}, nil)}
+	if gatedReady {
+		b.ready = make(chan struct{})
+	}
+	for _, tool := range tools {
+		b.mcp.AddTool(&mcp.Tool{Name: tool.Name, Description: tool.Description, InputSchema: tool.Schema}, func(callCtx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			return b.handleTool(callCtx, cfg, tool, host, req)
 		})
 	}
-	b.mcp, b.handler = srv, mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return b.mcp }, nil)
+	b.handler = mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return b.mcp }, nil)
 	return b, nil
 }
 
-func (b *MCPBridge) handleTool(parentCtx, callCtx context.Context, cfg MCPBridgeConfig, tool Tool, host Host, req *mcp.CallToolRequest, ready <-chan struct{}) (res *mcp.CallToolResult, err error) {
-	if ready != nil {
+func (b *MCPBridge) handleTool(callCtx context.Context, cfg MCPBridgeConfig, tool Tool, host Host, req *mcp.CallToolRequest) (res *mcp.CallToolResult, err error) {
+	if b.ready != nil {
 		select {
-		case <-ready:
-		case <-parentCtx.Done():
-			return nil, parentCtx.Err()
+		case <-b.ready:
+		case <-b.ctx.Done():
+			return nil, b.ctx.Err()
 		case <-callCtx.Done():
 			return nil, callCtx.Err()
 		}
 	}
 	var id string
-	var settled *settledCall
 	if cfg.CallID != nil {
 		id = cfg.CallID(req)
-		if !b.admitSteer(callCtx, parentCtx, id) {
+		if !b.admit(callCtx, id, true) {
 			return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: "Tool call was superseded or cancelled."}}}, nil
 		}
 	} else {
@@ -90,40 +86,18 @@ func (b *MCPBridge) handleTool(parentCtx, callCtx context.Context, cfg MCPBridge
 			return nil, errors.New(cfg.Label + " host tool request lacks identity")
 		}
 		id = req.Session.ID() + ":" + req.Extra.Header.Get("X-Denova-Request-ID")
-		b.mu.Lock()
-		if b.closed {
-			b.mu.Unlock()
+		if !b.admit(callCtx, id, false) {
 			return nil, errors.New("tool bridge is closed")
 		}
-		if prior := b.results[id]; prior != nil {
-			b.mu.Unlock()
-			if prior.name != tool.Name || !bytes.Equal(prior.args, req.Params.Arguments) {
-				return nil, errors.New(cfg.Label + " reused a tool request identity with a different payload")
-			}
-			select {
-			case <-prior.done:
-				return prior.result, prior.err
-			case <-callCtx.Done():
-				return nil, callCtx.Err()
-			}
-		}
-		settled = &settledCall{done: make(chan struct{}), name: tool.Name, args: bytes.Clone(req.Params.Arguments)}
-		b.results[id] = settled
-		b.workers.Add(1)
-		b.mu.Unlock()
 	}
 	defer func() {
 		if v := recover(); v != nil {
-			slog.ErrorContext(parentCtx, cfg.Label+" host tool panicked", "tool", tool.Name, "panic", v)
+			slog.ErrorContext(b.ctx, cfg.Label+" host tool panicked", "tool", tool.Name, "panic", v)
 			err = errors.New("host tool panicked")
 		}
 		b.mu.Lock()
 		if cfg.CallID != nil {
 			b.active--
-		}
-		if settled != nil {
-			settled.result, settled.err = res, err
-			close(settled.done)
 		}
 		b.err = errors.Join(b.err, err)
 		b.mu.Unlock()
@@ -137,7 +111,7 @@ func (b *MCPBridge) handleTool(parentCtx, callCtx context.Context, cfg MCPBridge
 	}
 	runCtx, stop := context.WithCancel(callCtx)
 	defer stop()
-	defer context.AfterFunc(parentCtx, stop)()
+	defer context.AfterFunc(b.ctx, stop)()
 	args := req.Params.Arguments
 	if len(args) == 0 {
 		args = json.RawMessage(`{}`)
@@ -157,8 +131,35 @@ func (b *MCPBridge) handleTool(parentCtx, callCtx context.Context, cfg MCPBridge
 	return out, nil
 }
 
+func (b *MCPBridge) admit(callCtx context.Context, id string, gated bool) bool {
+	for {
+		b.mu.Lock()
+		if b.closed || (gated && (callCtx.Err() != nil || b.ctx.Err() != nil || b.superseded[id])) {
+			b.mu.Unlock()
+			return false
+		}
+		gate := b.steering
+		if !gated || gate == nil {
+			if gated {
+				b.active++
+			}
+			b.workers.Add(1)
+			b.mu.Unlock()
+			return true
+		}
+		b.mu.Unlock()
+		select {
+		case <-callCtx.Done():
+			return false
+		case <-b.ctx.Done():
+			return false
+		case <-gate:
+		}
+	}
+}
+
 func StartMCPBridge(ctx context.Context, cfg MCPBridgeConfig, tools []Tool, host Host) (*MCPBridge, error) {
-	b, err := newMCPBridge(ctx, cfg, tools, host, nil)
+	b, err := newMCPBridge(ctx, cfg, tools, host, false)
 	if err != nil {
 		return nil, err
 	}
@@ -170,6 +171,7 @@ func StartMCPBridge(ctx context.Context, cfg MCPBridgeConfig, tools []Tool, host
 		serveMCPHTTP(w, r, b.handler, cfg.CallID == nil)
 	}), cfg.OnError)
 	if err != nil {
+		b.cancel()
 		return nil, err
 	}
 	b.URL, b.server = baseURL+"/mcp", httpSrv
@@ -199,31 +201,6 @@ func (b *MCPBridge) AcceptSteer(previousCalls map[string]bool) {
 	b.steering = nil
 }
 
-func (b *MCPBridge) admitSteer(callCtx, parentCtx context.Context, id string) bool {
-	for {
-		b.mu.Lock()
-		if b.closed || callCtx.Err() != nil || parentCtx.Err() != nil || b.superseded[id] {
-			b.mu.Unlock()
-			return false
-		}
-		gate := b.steering
-		if gate == nil {
-			b.active++
-			b.workers.Add(1)
-			b.mu.Unlock()
-			return true
-		}
-		b.mu.Unlock()
-		select {
-		case <-callCtx.Done():
-			return false
-		case <-parentCtx.Done():
-			return false
-		case <-gate:
-		}
-	}
-}
-
 func (b *MCPBridge) Close() error {
 	if b == nil {
 		return nil
@@ -231,6 +208,7 @@ func (b *MCPBridge) Close() error {
 	b.mu.Lock()
 	b.closed = true
 	b.mu.Unlock()
+	b.cancel()
 	if b.server != nil {
 		_ = b.server.Close()
 	}
@@ -259,24 +237,19 @@ type mcpRoute struct {
 }
 
 type MCPRouteLease struct {
-	URL, Token               string
-	owner                    *MCPRouter
-	route                    *mcpRoute
-	ctx                      context.Context
-	attemptCancel, runCancel context.CancelFunc
-	bridge                   *MCPBridge
-	ready                    chan struct{}
-	readyOnce                sync.Once
-	inFlight                 sync.WaitGroup
+	URL, Token string
+	owner      *MCPRouter
+	route      *mcpRoute
+	runCancel  context.CancelFunc
+	bridge     *MCPBridge
 }
 
 func StartMCPRouter(label string, onFail func(*MCPRouter)) (*MCPRouter, error) {
 	r := &MCPRouter{label: label, onFail: onFail, routes: map[string]*mcpRoute{}, sessions: map[string]*mcpRoute{}}
-	baseURL, srv, err := serveLoopbackHTTP(nil, label, http.HandlerFunc(r.serveHTTP), r.fail)
-	if err != nil {
+	var err error
+	if r.baseURL, r.server, err = serveLoopbackHTTP(nil, label, http.HandlerFunc(r.serveHTTP), r.fail); err != nil {
 		return nil, err
 	}
-	r.baseURL, r.server = baseURL, srv
 	return r, nil
 }
 
@@ -289,10 +262,10 @@ func (r *MCPRouter) serveHTTP(w http.ResponseWriter, req *http.Request) {
 	r.mu.Lock()
 	route := r.routes[routeID]
 	auth := route != nil && bearerMatch(req, route.token)
-	var active *MCPRouteLease
+	var active *MCPBridge
 	if auth && route.active != nil {
-		active = route.active
-		active.inFlight.Add(1)
+		active = route.active.bridge
+		active.workers.Add(1)
 	}
 	r.mu.Unlock()
 	if !auth {
@@ -303,7 +276,7 @@ func (r *MCPRouter) serveHTTP(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, "Tool bridge is inactive", http.StatusServiceUnavailable)
 		return
 	}
-	defer active.inFlight.Done()
+	defer active.workers.Done()
 	if active.ctx.Err() != nil {
 		http.Error(w, "Tool bridge is inactive", http.StatusServiceUnavailable)
 		return
@@ -311,32 +284,31 @@ func (r *MCPRouter) serveHTTP(w http.ResponseWriter, req *http.Request) {
 	reqCtx, stop := context.WithCancel(req.Context())
 	defer stop()
 	defer context.AfterFunc(active.ctx, stop)()
-	serveMCPHTTP(w, req.WithContext(reqCtx), active.bridge.handler, true)
+	serveMCPHTTP(w, req.WithContext(reqCtx), active.handler, true)
 }
 
-func (r *MCPRouter) Attach(ctx context.Context, sessionID string, tools []Tool, host Host, runCancel context.CancelFunc) (*MCPRouteLease, error) {
-	attemptCtx, attemptCancel := context.WithCancel(ctx)
-	ready := make(chan struct{})
-	bridge, err := newMCPBridge(attemptCtx, MCPBridgeConfig{Label: r.label, OnError: runCancel}, tools, host, ready)
+func (r *MCPRouter) Attach(ctx context.Context, sessionID string, tools []Tool, host Host, runCancel context.CancelFunc) (_ *MCPRouteLease, err error) {
+	bridge, err := newMCPBridge(ctx, MCPBridgeConfig{Label: r.label, OnError: runCancel}, tools, host, true)
 	if err != nil {
-		attemptCancel()
 		return nil, err
 	}
-	lease := &MCPRouteLease{ctx: attemptCtx, attemptCancel: attemptCancel, runCancel: runCancel, bridge: bridge, ready: ready}
+	defer func() {
+		if err != nil {
+			bridge.cancel()
+		}
+	}()
+	lease := &MCPRouteLease{owner: r, runCancel: runCancel, bridge: bridge}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.closed {
-		attemptCancel()
 		return nil, errors.New(r.label + " connection is closed")
 	}
 	var route *mcpRoute
 	if sessionID != "" {
 		if route = r.sessions[sessionID]; route == nil {
-			attemptCancel()
 			return nil, fmt.Errorf("%w: %s MCP bridge for conversation %s is no longer available", ErrSessionUnavailable, r.label, sessionID)
 		}
 		if route.active != nil {
-			attemptCancel()
 			return nil, fmt.Errorf("%s MCP bridge for conversation %s is already active", r.label, sessionID)
 		}
 		route.active = lease
@@ -345,8 +317,14 @@ func (r *MCPRouter) Attach(ctx context.Context, sessionID string, tools []Tool, 
 		route = &mcpRoute{id: id, token: rand.Text(), url: r.baseURL + "/mcp/" + id, active: lease}
 		r.routes[id] = route
 	}
-	lease.owner, lease.route, lease.URL, lease.Token = r, route, route.url, route.token
+	lease.route, lease.URL, lease.Token = route, route.url, route.token
 	return lease, nil
+}
+
+func (r *MCPRouter) prune(route *mcpRoute) {
+	if route.active == nil && route.sessionID == "" {
+		delete(r.routes, route.id)
+	}
 }
 
 func (r *MCPRouter) ReleaseSession(sessionID string) {
@@ -358,9 +336,7 @@ func (r *MCPRouter) ReleaseSession(sessionID string) {
 	if route := r.sessions[sessionID]; route != nil {
 		delete(r.sessions, sessionID)
 		route.sessionID = ""
-		if route.active == nil {
-			delete(r.routes, route.id)
-		}
+		r.prune(route)
 	}
 }
 
@@ -385,7 +361,7 @@ func (r *MCPRouter) shutdown(cancelRuns bool) {
 	var cancels []context.CancelFunc
 	for _, route := range r.routes {
 		if route.active != nil {
-			cancels = append(cancels, route.active.attemptCancel)
+			cancels = append(cancels, route.active.bridge.cancel)
 			if cancelRuns && route.active.runCancel != nil {
 				cancels = append(cancels, route.active.runCancel)
 			}
@@ -402,8 +378,8 @@ func (r *MCPRouter) shutdown(cancelRuns bool) {
 }
 
 func (l *MCPRouteLease) MarkReady() {
-	if l != nil {
-		l.readyOnce.Do(func() { close(l.ready) })
+	if l != nil && l.bridge.ready != nil {
+		l.bridge.readyOnce.Do(func() { close(l.bridge.ready) })
 	}
 }
 
@@ -422,9 +398,7 @@ func (l *MCPRouteLease) BindSession(sessionID string) {
 	}
 	if prev := r.sessions[sessionID]; prev != nil && prev != l.route {
 		prev.sessionID = ""
-		if prev.active == nil {
-			delete(r.routes, prev.id)
-		}
+		r.prune(prev)
 	}
 	l.route.sessionID, r.sessions[sessionID], r.routes[l.route.id] = sessionID, l.route, l.route
 }
@@ -438,15 +412,10 @@ func (l *MCPRouteLease) Close() error {
 		if l.route.active == l {
 			l.route.active = nil
 		}
-		if l.route.active == nil && l.route.sessionID == "" {
-			delete(l.owner.routes, l.route.id)
-		}
+		l.owner.prune(l.route)
 		l.owner.mu.Unlock()
 	}
-	l.attemptCancel()
-	err := l.bridge.Close()
-	l.inFlight.Wait()
-	return err
+	return l.bridge.Close()
 }
 
 func bearerMatch(r *http.Request, token string) bool {
@@ -455,18 +424,18 @@ func bearerMatch(r *http.Request, token string) bool {
 
 func serveMCPHTTP(w http.ResponseWriter, r *http.Request, handler http.Handler, injectID bool) {
 	if injectID && r.Method == http.MethodPost {
-		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxMCPRequestBytes))
-		var env struct {
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxMCPRequestBytes))
+		env, decErr := DecodeJSON[struct {
 			ID json.RawMessage `json:"id"`
-		}
-		if err != nil || json.Unmarshal(body, &env) != nil {
+		}](body)
+		if err != nil || decErr != nil {
 			http.Error(w, "Invalid MCP request", http.StatusBadRequest)
 			return
 		}
 		r.Header.Set("X-Denova-Request-ID", string(env.ID))
 		r.Body = io.NopCloser(bytes.NewReader(body))
 	} else {
-		r.Body = http.MaxBytesReader(w, r.Body, MaxMCPRequestBytes)
+		r.Body = http.MaxBytesReader(w, r.Body, maxMCPRequestBytes)
 	}
 	handler.ServeHTTP(w, r)
 }
