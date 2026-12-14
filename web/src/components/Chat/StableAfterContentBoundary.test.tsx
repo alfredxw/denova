@@ -1,6 +1,6 @@
 import { act, render } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
-import { StableAfterContentBoundary } from './StableAfterContentBoundary'
+import { StableAfterContentBoundary } from './AgentMessageList'
 
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals() })
 

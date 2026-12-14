@@ -12,7 +12,7 @@ import type {
   ToolResultChatMessage,
 } from '@/lib/api'
 import { chatAssetURL } from './message-content'
-import { ToolStatusIcon } from './message-tool-status'
+import { ToolStatusIcon } from './message-tool'
 import { ToolInspectorButton } from './ToolInspector'
 
 export function ChapterIllustrationBlock({ projectId, message, onInsert }: { projectId: string; message: ToolCallChatMessage | ToolResultChatMessage; onInsert?: (illustration: ChapterIllustration) => void }) {

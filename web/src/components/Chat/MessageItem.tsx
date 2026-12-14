@@ -3,7 +3,6 @@ import { memo } from 'react'
 import type { CSSProperties } from 'react'
 import type { ChapterIllustration, ChatMessage } from '@/lib/api'
 import { subAgentSessionKey } from './subagent-session'
-import { StreamingContentStage } from './StreamingContentStage'
 import { AskInteractionCard, type AskInteractionResolver } from './AskInteractionCard'
 import { ToolApprovalCard } from './ToolApprovalCard'
 import {
@@ -120,16 +119,12 @@ function MessageItemContent({ projectId = '', message, assistantPresentation = '
                 {message.streaming && !visibleContent ? (
                   <StreamingPlaceholder />
                 ) : (
-                  <StreamingContentStage content={content} targetContent={streamingTargetContent} streaming={message.streaming === true}>
-                    {(value) => (
-                      <MarkdownContent
-                        content={sanitizeThinkTags(value)}
-                        highlightDialogue={highlightDialogue}
-                        projectId={projectId}
-                        streaming={message.streaming === true}
-                      />
-                    )}
-                  </StreamingContentStage>
+                  <MarkdownContent
+                    content={sanitizeThinkTags(message.streaming === true && streamingTargetContent !== undefined ? streamingTargetContent : content)}
+                    highlightDialogue={highlightDialogue}
+                    projectId={projectId}
+                    streaming={message.streaming === true}
+                  />
                 )}
               </div>
               <InteractiveImageStrip message={message} projectId={projectId} />

@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest'
 import { agentViewContent, buildAgentMessageViews } from '@/lib/agent-message-view'
 import type { AgentUIMessage } from '@/lib/agent-ui'
-import { buildAgentRunPresentation } from './agent-run-presentation'
+import { buildAgentRunPresentation } from './agent-chat-list-items'
 
 it.each([false, true])('uses the actual execution state for a process without final prose: %s', (active) => {
   const views = buildAgentMessageViews([{

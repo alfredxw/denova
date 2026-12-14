@@ -5,7 +5,6 @@ import { DEFAULT_BOTTOM_THRESHOLD, isElementNearBottom, UPWARD_SCROLL_KEYS } fro
 
 export const VIRTUOSO_BOTTOM_THRESHOLD = DEFAULT_BOTTOM_THRESHOLD
 const AWAY_FROM_BOTTOM_THRESHOLD = 160
-const NOOP = () => {}
 
 export interface ScrollElementBottomIntoViewOptions {
   bottomInsetPx?: number
@@ -201,10 +200,6 @@ export function useVirtuosoBottomLock({
     updateAway(scroller)
   }, [bottomInsetPx, getScroller, updateAway])
 
-  const scrollElementIntoView = useCallback((element: HTMLElement) => {
-    scrollElementBottomIntoView(element)
-  }, [scrollElementBottomIntoView])
-
   const scrollToIndex = useCallback((index: number, options?: { align?: 'start' | 'center' | 'end'; behavior?: 'auto' | 'smooth'; offset?: number }) => {
     releaseBottomLock()
     virtuosoRef.current?.scrollToIndex({ index, ...options })
@@ -247,17 +242,14 @@ export function useVirtuosoBottomLock({
     onPointerUp: onPointerEnd,
     onPointerCancel: onPointerEnd,
     onAtBottomStateChange,
-    streamingRowRef: NOOP,
     syncStreamingTailLayout,
     syncIdleBottomLayout,
-    streamingSpacerPx: undefined as number | undefined,
     isAwayFromBottom,
     scrollToBottom,
     beginAfterContentInteraction,
     releaseBottomLock,
     resetAfterContentInteraction,
     restoreAfterContentScrollPosition,
-    scrollElementIntoView,
     scrollElementBottomIntoView,
     scrollToIndex,
   }

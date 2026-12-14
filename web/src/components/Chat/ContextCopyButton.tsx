@@ -3,7 +3,9 @@ import { Check, Copy, Loader2, TriangleAlert, type LucideIcon } from 'lucide-rea
 import { TooltipIconButton } from '@/components/common/tooltip-icon-button'
 import { cn } from '@/lib/utils'
 
-interface ContextCopyButtonProps {
+type CopyState = 'idle' | 'copying' | 'copied' | 'failed'
+
+export function ContextCopyButton({ content, label, copiedLabel, failedLabel, showLabel = false, icon = Copy, className }: {
   content: string
   label: string
   copiedLabel: string
@@ -11,20 +13,10 @@ interface ContextCopyButtonProps {
   showLabel?: boolean
   icon?: LucideIcon
   className?: string
-}
-
-type CopyState = 'idle' | 'copying' | 'copied' | 'failed'
-
-const CLIPBOARD_WRITE_TIMEOUT_MS = 2000
-
-/** Copies bounded context diagnostics with feedback and an embedded-browser fallback. */
-export function ContextCopyButton({ content, label, copiedLabel, failedLabel, showLabel = false, icon = Copy, className }: ContextCopyButtonProps) {
+}) {
   const [state, setState] = useState<CopyState>('idle')
   const resetTimerRef = useRef<number | null>(null)
-
-  useEffect(() => () => {
-    if (resetTimerRef.current !== null) window.clearTimeout(resetTimerRef.current)
-  }, [])
+  useEffect(() => () => { if (resetTimerRef.current !== null) window.clearTimeout(resetTimerRef.current) }, [])
 
   const handleCopy = async () => {
     setState('copying')
@@ -61,37 +53,33 @@ export function ContextCopyButton({ content, label, copiedLabel, failedLabel, sh
 }
 
 async function writeContextText(content: string) {
-  if (writeContextTextLegacy(content)) return
-  if (navigator.clipboard?.writeText) {
-    let timeoutID: number | undefined
+  if (typeof document.execCommand === 'function') {
+    const textarea = document.createElement('textarea')
+    textarea.value = content
+    textarea.setAttribute('readonly', 'true')
+    Object.assign(textarea.style, { position: 'fixed', left: '-9999px', top: '0' })
+    document.body.appendChild(textarea)
+    textarea.select()
     try {
-      await Promise.race([
-        navigator.clipboard.writeText(content),
-        new Promise<never>((_, reject) => {
-          timeoutID = window.setTimeout(() => reject(new Error('Clipboard write timed out')), CLIPBOARD_WRITE_TIMEOUT_MS)
-        }),
-      ])
+      if (document.execCommand('copy')) return
     } finally {
-      if (timeoutID !== undefined) window.clearTimeout(timeoutID)
+      document.body.removeChild(textarea)
     }
-    return
   }
-  throw new Error('Clipboard API unavailable')
+  if (!navigator.clipboard?.writeText) throw new Error('Clipboard API unavailable')
+  let timeoutID: number | undefined
+  try {
+    await Promise.race([
+      navigator.clipboard.writeText(content),
+      new Promise<never>((_, reject) => { timeoutID = window.setTimeout(() => reject(new Error('Clipboard write timed out')), 2000) }),
+    ])
+  } finally {
+    if (timeoutID !== undefined) window.clearTimeout(timeoutID)
+  }
 }
 
-function writeContextTextLegacy(content: string) {
-  if (typeof document.execCommand !== 'function') return false
-  const textarea = document.createElement('textarea')
-  textarea.value = content
-  textarea.setAttribute('readonly', 'true')
-  textarea.style.position = 'fixed'
-  textarea.style.left = '-9999px'
-  textarea.style.top = '0'
-  document.body.appendChild(textarea)
-  textarea.select()
-  try {
-    return document.execCommand('copy')
-  } finally {
-    document.body.removeChild(textarea)
-  }
+export function focusDialogContentOnOpen(event: Event) {
+  event.preventDefault()
+  const dialog = event.currentTarget as HTMLElement | null
+  window.requestAnimationFrame(() => dialog?.focus({ preventScroll: true }))
 }

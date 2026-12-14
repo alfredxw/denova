@@ -4,7 +4,7 @@ import type { TFunction } from 'i18next'
 import { ScrollArea } from '@/components/ui/scroll-area'
 import { cn } from '@/lib/utils'
 import type { ToolResultSeverity } from '@/lib/tool-result-envelope'
-import { toolDisplayName } from './tool-display-name'
+import { toolDisplayName } from './message-tool'
 import { interactiveTurnToolDetailAdapters } from './tool-detail/interactive-turn'
 import { generalToolDetailAdapters } from './tool-detail/general'
 import {

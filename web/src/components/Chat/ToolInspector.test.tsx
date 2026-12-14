@@ -2,6 +2,7 @@ import { fireEvent, render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { MessageItem } from './MessageItem'
+import { formatToolJSON, inspectToolMessage } from './ToolInspectorDialog'
 import type { ToolCallChatMessage } from '@/lib/api'
 
 vi.mock('@/components/monaco/DenovaMonaco', () => ({
@@ -65,4 +66,23 @@ describe('ToolInspector', () => {
     expect(within(dialog).queryByRole('textbox', { name: '输入' })).not.toBeInTheDocument()
   })
 
+  it('formats JSON without rounding large integers or dropping duplicate keys, and skips invalid JSON', () => {
+    const raw = '{"id":9223372036854775807,"id":1,"text":"\\u4e2d","n":1e+09}'
+    expect(formatToolJSON(raw)).toEqual({
+      language: 'json',
+      text: '{\n  "id": 9223372036854775807,\n  "id": 1,\n  "text": "\\u4e2d",\n  "n": 1e+09\n}',
+    })
+    for (const bad of ['', '{"command":"still streaming', '{"a":1,}', 'stdout\nstderr', '{"schema":"process.result.v1"}\ncommand output']) {
+      expect(formatToolJSON(bad)).toEqual({ text: bad, language: 'plaintext' })
+    }
+  })
+
+  it('inspects recorded output truncation and avoids inventing tool payload for Ask messages', () => {
+    const output = JSON.stringify({ schema: 'process.result.v1', output_truncated: true }) + '\nfirst page'
+    expect(inspectToolMessage({ id: 'call-1', role: 'tool_call', name: 'bash', args: ' {"command":"pwd"} ', result: output })).toMatchObject({
+      input: ' {"command":"pwd"} ', output, callId: 'call-1', truncated: true,
+    })
+    const ask = { schema: 'ask.pending.v1', id: 'question-1', tool_call_id: 'call-2', agent_kind: 'ide', status: 'pending' as const, questions: [{ id: 'q1', question: 'Which chapter?' }] }
+    expect(inspectToolMessage({ role: 'ask', ask })).toMatchObject({ callId: 'call-2', input: undefined, output: undefined, interaction: ask })
+  })
 })
