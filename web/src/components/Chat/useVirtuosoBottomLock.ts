@@ -92,11 +92,11 @@ export function useVirtuosoBottomLock({
       const el = getScroller()
       if (el) {
         el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight)
-        if (!el.querySelector('[data-nova-chat-tail-row]')) virtuosoRef.current?.scrollToIndex({ index: 'LAST', align: 'end', behavior: 'auto' })
+        if (itemCount > 0 && !el.querySelector('[data-nova-chat-tail-row]')) virtuosoRef.current?.scrollToIndex({ index: 'LAST', align: 'end', behavior: 'auto' })
       }
     }
     updateAway()
-  }, [getScroller, updateAway])
+  }, [getScroller, itemCount, updateAway])
 
   const scrollerRef = useCallback((el: HTMLElement | Window | null) => {
     scrollerElRef.current = el instanceof HTMLElement ? el : null
@@ -184,7 +184,7 @@ export function useVirtuosoBottomLock({
 
   useEffect(() => {
     const el = getScroller()
-    if ((autoFollowRef.current || followIdleBottomRef.current) && visibleRef.current && lockedRef.current && el && !el.querySelector('[data-nova-chat-tail-row]')) scrollToEndNow()
+    if (itemCount > 0 && (autoFollowRef.current || followIdleBottomRef.current) && visibleRef.current && lockedRef.current && el && !el.querySelector('[data-nova-chat-tail-row]')) scrollToEndNow()
     updateAway()
   }, [getScroller, itemCount, scrollToEndNow, updateAway])
 

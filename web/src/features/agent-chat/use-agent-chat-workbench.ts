@@ -39,6 +39,7 @@ export function useAgentChatWorkbench(onFlushHandlerChange?: (handler: EditorFlu
 
   const wbRef = useRef(workbench); wbRef.current = workbench
   const projectsRef = useRef(projects); projectsRef.current = projects
+  const mountedRef = useRef(mountedTabKeys); mountedRef.current = mountedTabKeys
   const liveRef = useRef<ReadonlySet<string>>(new Set())
   const flushRef = useRef(new Map<string, EditorFlushHandler>())
   const life = useRef({ mounted: false, refreshSeq: 0, reconciled: false, closedTerms: new Set<string>(), prevTerms: new Map<string, string | undefined>(), releasing: new Set<string>() })
@@ -118,18 +119,17 @@ export function useAgentChatWorkbench(onFlushHandlerChange?: (handler: EditorFlu
 
   useEffect(() => {
     if (projectsLoading) return
-    setMountedTabKeys((cur) => {
-      let next: Set<string> | null = null
-      const mount = (pid: string, tid: string) => { const k = tabKey(pid, tid); if (!cur.has(k)) { next ??= new Set(cur); next.add(k) } }
-      const active = workbench.projects[workbench.activeProjectId]
-      if (active?.activeTabIds.primary) mount(workbench.activeProjectId, active.activeTabIds.primary)
-      if (active?.secondaryVisible && active.activeTabIds.secondary) mount(workbench.activeProjectId, active.activeTabIds.secondary)
-      for (const p of projects) {
-        const running = new Set(p.sessions.filter((s) => s.running).map((s) => s.id))
-        if (running.size) for (const tab of workbench.projects[p.id]?.tabs ?? []) if (tab.kind === 'agent' && running.has(tab.sessionId)) mount(p.id, tab.id)
-      }
-      return next ?? cur
-    })
+    const cur = mountedRef.current
+    const missing: string[] = []
+    const collect = (pid: string, tid: string) => { const k = tabKey(pid, tid); if (!cur.has(k) && !missing.includes(k)) missing.push(k) }
+    const active = workbench.projects[workbench.activeProjectId]
+    if (active?.activeTabIds.primary) collect(workbench.activeProjectId, active.activeTabIds.primary)
+    if (active?.secondaryVisible && active.activeTabIds.secondary) collect(workbench.activeProjectId, active.activeTabIds.secondary)
+    for (const p of projects) {
+      const running = new Set(p.sessions.filter((s) => s.running).map((s) => s.id))
+      if (running.size) for (const tab of workbench.projects[p.id]?.tabs ?? []) if (tab.kind === 'agent' && running.has(tab.sessionId)) collect(p.id, tab.id)
+    }
+    if (missing.length) setMountedTabKeys((prev) => (missing.every((k) => prev.has(k)) ? prev : new Set([...prev, ...missing])))
   }, [projects, projectsLoading, workbench.activeProjectId, workbench.projects])
 
   const registerTabFlushHandler = useCallback((pid: string, tid: string, h: EditorFlushHandler | null) => {
@@ -152,7 +152,8 @@ export function useAgentChatWorkbench(onFlushHandlerChange?: (handler: EditorFlu
       if (prevGroup !== group && activeTabIds[prevGroup] === appended.activeId) activeTabIds[prevGroup] = nextActiveTabId(tabsInGroup(state.tabs, prevGroup), appended.activeId, appended.activeId)
       return { ...state, tabs: appended.tabs, activeTabIds, focusedGroup: group, secondaryVisible: group === 'secondary' || state.secondaryVisible }
     }, { activate: true, create: true })
-    setMountedTabKeys((cur) => new Set(cur).add(tabKey(tab.projectId, mountedID)))
+    const k = tabKey(tab.projectId, mountedID)
+    setMountedTabKeys((cur) => (cur.has(k) ? cur : new Set(cur).add(k)))
   }, [updateProject])
 
   const closeTabs = useCallback(async (projectID: string, tabIDs: string[]): Promise<boolean> => {
@@ -178,7 +179,8 @@ export function useAgentChatWorkbench(onFlushHandlerChange?: (handler: EditorFlu
 
   const activateTab = useCallback((projectID: string, group: AgentChatGroupId, tabID: string) => {
     updateProject(projectID, (s) => ({ ...s, activeTabIds: { ...s.activeTabIds, [group]: tabID }, focusedGroup: group, secondaryVisible: group === 'secondary' || s.secondaryVisible }), { activate: true, create: true })
-    setMountedTabKeys((cur) => new Set(cur).add(tabKey(projectID, tabID)))
+    const k = tabKey(projectID, tabID)
+    setMountedTabKeys((cur) => (cur.has(k) ? cur : new Set(cur).add(k)))
   }, [updateProject])
 
   const relocateTab = useCallback((projectID: string, sourceID: string, group: AgentChatGroupId, beforeID: string | null) => {

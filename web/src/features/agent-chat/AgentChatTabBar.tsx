@@ -68,8 +68,19 @@ export function AgentChatTabDragContext({ workbench, children, onMoveTab }: { wo
 }
 
 /** Renders one workbench pane with its sortable tab strip, secondary split controls, and mounted tab layers. */
-export function AgentChatProjectGroup({ project, state, group, paneVisible, expanded, mobileControls, mountedTabKeys, terminalCommands, tabTitle, renderTab, actions }: {
+export function AgentChatProjectGroup(props: {
   project: AgentChatProject; state: AgentChatProjectTabState; group: AgentChatGroupId; paneVisible: boolean; expanded: boolean
+  mobileControls: AgentChatPaneControls; mountedTabKeys: ReadonlySet<string>; terminalCommands: TerminalCommandProfile[]
+  tabTitle: (tab: AgentChatTab) => string; renderTab: (tab: AgentChatTab, active: boolean) => ReactNode; actions: AgentChatPaneActions
+}) {
+  const groupTabs = tabsInGroup(props.state.tabs, props.group)
+  // Hidden panes without mounted tabs skip hook and droppable registration.
+  if (!props.paneVisible && !groupTabs.some((tab) => props.mountedTabKeys.has(tabKey(props.project.id, tab.id)))) return null
+  return <MountedAgentChatProjectGroup {...props} groupTabs={groupTabs} />
+}
+
+function MountedAgentChatProjectGroup({ project, state, group, groupTabs, paneVisible, expanded, mobileControls, mountedTabKeys, terminalCommands, tabTitle, renderTab, actions }: {
+  project: AgentChatProject; state: AgentChatProjectTabState; group: AgentChatGroupId; groupTabs: AgentChatTab[]; paneVisible: boolean; expanded: boolean
   mobileControls: AgentChatPaneControls; mountedTabKeys: ReadonlySet<string>; terminalCommands: TerminalCommandProfile[]
   tabTitle: (tab: AgentChatTab) => string; renderTab: (tab: AgentChatTab, active: boolean) => ReactNode; actions: AgentChatPaneActions
 }) {
@@ -81,9 +92,6 @@ export function AgentChatProjectGroup({ project, state, group, paneVisible, expa
     id: dropId,
     data: { kind: 'agent-chat-tab-strip', projectId: project.id, group, label: t(group === 'primary' ? 'agentChat.tabs.primaryWorkspace' : 'agentChat.tabs.secondaryWorkspace'), workbenchTabContainerId: dropId, workbenchTabDropIndicatorRect: () => dropIndicatorRef.current?.getBoundingClientRect() ?? null } satisfies TabDropData,
   })
-
-  const groupTabs = tabsInGroup(state.tabs, group)
-  if (!paneVisible && !groupTabs.some((tab) => mountedTabKeys.has(tabKey(project.id, tab.id)))) return null
 
   const activeID = state.activeTabIds[group]; const pageIds = agentChatPageIdsForProjectType(project.type)
   const opposite: AgentChatGroupId = group === 'primary' ? 'secondary' : 'primary'

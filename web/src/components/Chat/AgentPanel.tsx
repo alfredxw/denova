@@ -350,6 +350,7 @@ function AgentPanelComponent({
     return resolveAgentAskAndRefresh(action, { answer: (a) => onAnswerAsk(activeSessionId, askID, a), cancel: (r) => onCancelAsk(activeSessionId, askID, r) }, () => onRefreshHistory(activeSessionId))
   }, [activeSessionId, onAnswerAsk, onCancelAsk, onRefreshHistory])
 
+  const attachmentScope = useMemo(() => (activeSessionId ? { kind: 'session' as const, id: activeSessionId } : undefined), [activeSessionId])
   const contentClassName = dockedChrome ? undefined : 'mx-auto w-full max-w-[56rem]'
   const afterContent = recoveryFailed || runtimeProjection?.phase === 'suspended' || lastRuntimeFailure ? (
     <>
@@ -371,7 +372,7 @@ function AgentPanelComponent({
       <motion.div data-nova-session-canvas data-state={sessionTransitionPending ? 'transitioning' : 'active'} aria-busy={sessionTransitionPending} className={cn('relative flex min-h-0 flex-1 flex-col', sessionTransitionPending && 'pointer-events-none select-none')} variants={sessionCanvas} initial={false} animate={sessionTransitionPending ? 'transitioning' : 'active'}>
         {dockedChrome && messages.length === 0 && !isStreaming && quickPrompts.cards}
         <StableMessageList
-          projectId={projectId} attachmentScope={activeSessionId ? { kind: 'session', id: activeSessionId } : undefined}
+          projectId={projectId} attachmentScope={attachmentScope}
           messages={messages} isStreaming={isStreaming} visible={active} isExecutionActive={isExecutionActive}
           activityContent={recoveryFailed ? '' : runtimeRecovering ? t('chat.activity.recovering') : recoveryPaused ? t('chat.activity.recoveryPaused') : activityContent}
           scrollResetKey={`${workspace || 'none'}:${activeSessionId || 'current'}`} bottomPaddingClassName="pb-36"

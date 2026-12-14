@@ -270,12 +270,13 @@ function MessageListContent(props: MessageListProps) {
     setDisclosures((current) => ({ ...current, [key]: expanded }))
   }, [onLoadExecutionDetails, resolveMessageScroller, scrollLock.releaseBottomLock])
 
+  const propsRef = useRef(props); propsRef.current = props
   const itemContent = useCallback((index: number, item?: AgentChatListItem) => {
     const resolvedItem = item || listItems[index - firstItemIndex]
     if (!resolvedItem) return null
     return (
       <AgentChatListRow
-        {...props}
+        {...propsRef.current}
         projectId={projectId} item={resolvedItem} animateAttachment={resolvedItem.kind === 'attachment' && liveRunIDs.current.has(resolvedItem.runId)}
         executionTimings={executionTimings} contentClassName={contentClassName} nextItem={listItems[index - firstItemIndex + 1]}
         isStreaming={isStreaming} tailFollowActive={tailFollowActive} onProcessExpandedChange={onProcessExpandedChange}
@@ -284,7 +285,7 @@ function MessageListContent(props: MessageListProps) {
         syncStreamingTailLayout={tailFollowActive ? scrollLock.syncStreamingTailLayout : undefined}
       />
     )
-  }, [anchorLatestInteractiveCardBottom, contentClassName, executionTimings, firstItemIndex, highlightDialogue, isStreaming, listItems, messageStyle, onProcessExpandedChange, projectId, props, scrollLock.syncStreamingTailLayout, subAgentPresentation, tailFollowActive])
+  }, [anchorLatestInteractiveCardBottom, contentClassName, executionTimings, firstItemIndex, highlightDialogue, isStreaming, listItems, messageStyle, onProcessExpandedChange, projectId, props.activeSubAgentSessionKey, scrollLock.syncStreamingTailLayout, subAgentPresentation, tailFollowActive])
 
   useLayoutEffect(() => {
     if (initialPosition !== 'end' || !visible || !hasInitialContent || positionedKey === initialPositionKey) return
