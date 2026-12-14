@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	agentrun "denova/internal/agents/run"
 	"denova/internal/agents/session"
@@ -32,8 +34,7 @@ const (
 	maxTrajectoryLimit     = 500
 )
 
-// RunURI returns the stable resource identifier shared by product surfaces and
-// an Agent. Callers never need to reproduce URI escaping rules.
+// RunURI returns the stable resource identifier shared by product surfaces and an Agent.
 func RunURI(projectID, runID string) string {
 	return Scheme + "projects/" + url.PathEscape(projectID) + "/runs/" + url.PathEscape(runID)
 }
@@ -53,8 +54,7 @@ type Catalog struct {
 	Limit    int
 }
 
-// Resource is one redacted, model-visible trajectory document. Persisted traces
-// and product-facing detail views remain exact and use their own bounded reader.
+// Resource is one redacted, model-visible trajectory document.
 type Resource struct {
 	URI     string `json:"uri"`
 	Kind    string `json:"kind"`
@@ -87,8 +87,15 @@ type indexDocument struct {
 	Issues   []indexIssue   `json:"issues,omitempty"`
 }
 
-// NewReadAdapter creates the trajectory:// contribution to the ordinary read
-// tool. It never exposes raw filesystem paths to the model.
+type sessionResourceManifest struct {
+	Schema     string `json:"schema"`
+	Type       string `json:"type"`
+	Project    Source `json:"project"`
+	SessionID  string `json:"session_id"`
+	LineFormat string `json:"line_format"`
+}
+
+// NewReadAdapter creates the trajectory:// contribution to the ordinary read tool.
 func NewReadAdapter(catalog Catalog) (agenttools.ReadAdapter, error) {
 	if catalog.Sources == nil {
 		return nil, errors.New("trajectory source provider is required")
@@ -101,9 +108,7 @@ func NewReadAdapter(catalog Catalog) (agenttools.ReadAdapter, error) {
 	}, catalog.read)
 }
 
-// Read returns the redacted resource exposed through the ordinary Agent read
-// tool. Session and Run resources use the default first JSONL window because
-// this compact API does not expose continuation offsets.
+// Read returns the redacted resource exposed through the ordinary Agent read tool.
 func (catalog Catalog) Read(ctx context.Context, resource string, limit int) (Resource, error) {
 	if catalog.Sources == nil {
 		return Resource{}, errors.New("trajectory source provider is required")
@@ -132,15 +137,12 @@ func (catalog Catalog) read(ctx context.Context, input readInput) (agenttools.Re
 		limit = input.Limit
 	}
 	segments := pathSegments(parsed)
-	if parsed.Host == "index" && len(segments) == 0 {
+	if (parsed.Host == "index" || parsed.Host == "outcomes") && len(segments) == 0 {
 		if input.Offset > 0 || input.ByteOffset > 0 {
 			return agenttools.ReadResult{}, errors.New("trajectory offset and byte_offset are supported only for Session and Run resources")
 		}
-		return catalog.readIndex(ctx, resource, limit)
-	}
-	if parsed.Host == "outcomes" && len(segments) == 0 {
-		if input.Offset > 0 || input.ByteOffset > 0 {
-			return agenttools.ReadResult{}, errors.New("trajectory offset and byte_offset are supported only for Session and Run resources")
+		if parsed.Host == "index" {
+			return catalog.readIndex(ctx, resource, limit)
 		}
 		return catalog.readOutcomes(resource, limit)
 	}
@@ -174,104 +176,89 @@ func (catalog Catalog) readIndex(ctx context.Context, resource string, limit int
 		return agenttools.ReadResult{}, err
 	}
 	sort.Slice(sources, func(i, j int) bool { return sources[i].ProjectID < sources[j].ProjectID })
-	document := indexDocument{Schema: "denova.trajectory.index.v1", Outcomes: Scheme + "outcomes"}
+	doc := indexDocument{Schema: "denova.trajectory.index.v1", Outcomes: Scheme + "outcomes"}
 	for _, source := range sources {
 		if err := ctx.Err(); err != nil {
 			return agenttools.ReadResult{}, err
 		}
 		entry := projectIndex{Source: source, Sessions: []session.SessionMeta{}, Runs: []agentrun.RunTraceSummary{}}
-		directory := sessionDir(source.StateRoot)
-		_, statErr := os.Stat(directory)
-		if statErr == nil {
-			store, openErr := session.NewStore(directory)
-			if openErr != nil {
-				document.addProjectIssue(ctx, source, "sessions", "Session trajectories are unavailable for this Project", openErr)
+		dir := sessionDir(source.StateRoot)
+		if _, statErr := os.Stat(dir); statErr == nil {
+			if store, openErr := session.NewStore(dir); openErr != nil {
+				doc.addProjectIssue(ctx, source, "sessions", "Session trajectories are unavailable for this Project", openErr)
 			} else {
 				listed, listErr := store.List("")
-				closeErr := store.Close()
+				if closeErr := store.Close(); closeErr != nil {
+					slog.WarnContext(ctx, "[trajectory] Project trajectory store close failed", "project_id", source.ProjectID, "component", "sessions", "error", closeErr)
+				}
 				if listErr != nil {
-					document.addProjectIssue(ctx, source, "sessions", "Session trajectories are unavailable for this Project", listErr)
+					doc.addProjectIssue(ctx, source, "sessions", "Session trajectories are unavailable for this Project", listErr)
 				} else {
 					entry.Sessions = listed
 				}
-				if closeErr != nil {
-					slog.WarnContext(ctx, "[trajectory] Project trajectory store close failed", "project_id", source.ProjectID, "component", "sessions", "error", closeErr)
-				}
 			}
 		} else if !errors.Is(statErr, fs.ErrNotExist) {
-			document.addProjectIssue(ctx, source, "sessions", "Session trajectories are unavailable for this Project", statErr)
+			doc.addProjectIssue(ctx, source, "sessions", "Session trajectories are unavailable for this Project", statErr)
 		}
 		sort.Slice(entry.Sessions, func(i, j int) bool { return entry.Sessions[i].UpdatedAt.After(entry.Sessions[j].UpdatedAt) })
-		runs, listErr := agentrun.ListRunTraces(agentrun.TraceLocation{Workspace: source.Workspace, StateRoot: source.StateRoot}, limit)
-		if listErr != nil {
-			document.addProjectIssue(ctx, source, "runs", "Run trajectories are unavailable for this Project", listErr)
+		if runs, listErr := agentrun.ListRunTraces(agentrun.TraceLocation{Workspace: source.Workspace, StateRoot: source.StateRoot}, limit); listErr != nil {
+			doc.addProjectIssue(ctx, source, "runs", "Run trajectories are unavailable for this Project", listErr)
 		} else {
+			for i := range runs {
+				runs[i].Path = ""
+			}
 			entry.Runs = runs
 		}
-		for index := range entry.Runs {
-			entry.Runs[index].Path = ""
-		}
-		document.Projects = append(document.Projects, entry)
+		doc.Projects = append(doc.Projects, entry)
 	}
-	document.Projects = limitProjectIndexEntries(document.Projects, limit)
-	return jsonResult(resource, "trajectory_index", document)
+	doc.Projects = limitProjectIndexEntries(doc.Projects, limit)
+	return jsonResult(resource, "trajectory_index", doc)
 }
 
-func (document *indexDocument) addProjectIssue(ctx context.Context, source Source, component, message string, err error) {
+func (doc *indexDocument) addProjectIssue(ctx context.Context, source Source, component, message string, err error) {
 	slog.WarnContext(ctx, "[trajectory] Project trajectory index read failed", "project_id", source.ProjectID, "component", component, "error", err)
-	document.Issues = append(document.Issues, indexIssue{ProjectID: source.ProjectID, ProjectName: source.Name, Message: message})
-}
-
-type indexEntryKind uint8
-
-const (
-	indexSessionEntry indexEntryKind = iota
-	indexRunEntry
-)
-
-type indexEntryRef struct {
-	ProjectIndex int
-	EntryIndex   int
-	Kind         indexEntryKind
-	Timestamp    time.Time
-	ID           string
+	doc.Issues = append(doc.Issues, indexIssue{ProjectID: source.ProjectID, ProjectName: source.Name, Message: message})
 }
 
 func limitProjectIndexEntries(projects []projectIndex, limit int) []projectIndex {
+	type entryRef struct {
+		projectIdx, entryIdx int
+		isRun                bool
+		ts                   time.Time
+		id                   string
+	}
 	limited := make([]projectIndex, len(projects))
-	entries := make([]indexEntryRef, 0)
-	for projectPosition, project := range projects {
-		limited[projectPosition] = projectIndex{Source: project.Source, Sessions: []session.SessionMeta{}, Runs: []agentrun.RunTraceSummary{}}
-		for entryIndex, target := range project.Sessions {
-			entries = append(entries, indexEntryRef{ProjectIndex: projectPosition, EntryIndex: entryIndex, Kind: indexSessionEntry, Timestamp: target.UpdatedAt, ID: target.ID})
+	var entries []entryRef
+	for pi, p := range projects {
+		limited[pi] = projectIndex{Source: p.Source, Sessions: []session.SessionMeta{}, Runs: []agentrun.RunTraceSummary{}}
+		for ei, s := range p.Sessions {
+			entries = append(entries, entryRef{pi, ei, false, s.UpdatedAt, s.ID})
 		}
-		for entryIndex, target := range project.Runs {
-			entries = append(entries, indexEntryRef{ProjectIndex: projectPosition, EntryIndex: entryIndex, Kind: indexRunEntry, Timestamp: target.CreatedAt, ID: target.ID})
+		for ei, r := range p.Runs {
+			entries = append(entries, entryRef{pi, ei, true, r.CreatedAt, r.ID})
 		}
 	}
 	sort.Slice(entries, func(i, j int) bool {
-		left, right := entries[i], entries[j]
-		if !left.Timestamp.Equal(right.Timestamp) {
-			return left.Timestamp.After(right.Timestamp)
+		l, r := entries[i], entries[j]
+		if !l.ts.Equal(r.ts) {
+			return l.ts.After(r.ts)
 		}
-		leftProjectID, rightProjectID := projects[left.ProjectIndex].Source.ProjectID, projects[right.ProjectIndex].Source.ProjectID
-		if leftProjectID != rightProjectID {
-			return leftProjectID < rightProjectID
+		if lp, rp := projects[l.projectIdx].Source.ProjectID, projects[r.projectIdx].Source.ProjectID; lp != rp {
+			return lp < rp
 		}
-		if left.Kind != right.Kind {
-			return left.Kind < right.Kind
+		if l.isRun != r.isRun {
+			return !l.isRun
 		}
-		return left.ID < right.ID
+		return l.id < r.id
 	})
 	if len(entries) > limit {
 		entries = entries[:limit]
 	}
-	for _, entry := range entries {
-		switch entry.Kind {
-		case indexSessionEntry:
-			limited[entry.ProjectIndex].Sessions = append(limited[entry.ProjectIndex].Sessions, projects[entry.ProjectIndex].Sessions[entry.EntryIndex])
-		case indexRunEntry:
-			limited[entry.ProjectIndex].Runs = append(limited[entry.ProjectIndex].Runs, projects[entry.ProjectIndex].Runs[entry.EntryIndex])
+	for _, e := range entries {
+		if !e.isRun {
+			limited[e.projectIdx].Sessions = append(limited[e.projectIdx].Sessions, projects[e.projectIdx].Sessions[e.entryIdx])
+		} else {
+			limited[e.projectIdx].Runs = append(limited[e.projectIdx].Runs, projects[e.projectIdx].Runs[e.entryIdx])
 		}
 	}
 	return limited
@@ -288,14 +275,66 @@ func (catalog Catalog) readOutcomes(resource string, limit int) (agenttools.Read
 	return jsonResult(resource, "trajectory_outcomes", outcomes)
 }
 
+func (catalog Catalog) readSessionResource(ctx context.Context, resource string, source Source, sessionID string, input readInput, limit int) (agenttools.ReadResult, error) {
+	offset := max(1, input.Offset)
+	if offset > math.MaxInt-limit {
+		return agenttools.ReadResult{}, errors.New("trajectory offset is too large")
+	}
+	dir := sessionDir(source.StateRoot)
+	if _, err := os.Stat(dir); err != nil {
+		return agenttools.ReadResult{}, err
+	}
+	store, err := session.NewStore(dir)
+	if err != nil {
+		return agenttools.ReadResult{}, err
+	}
+	defer store.Close()
+	target, err := store.Get(sessionID)
+	if err != nil {
+		return agenttools.ReadResult{}, err
+	}
+	start, end := max(0, offset-2), offset+limit-2
+	page, err := target.ReadHistoryPage(ctx, end, max(1, end-start))
+	if err != nil {
+		return agenttools.ReadResult{}, err
+	}
+	lines := make([]string, 0, limit)
+	if offset == 1 {
+		line, err := marshalRedactedJSONLine(sessionResourceManifest{
+			Schema: "denova.trajectory.session.v2", Type: "session_summary", Project: source, SessionID: sessionID,
+			LineFormat: "Chronological history entries follow. Null lines omit private reasoning while preserving history positions.",
+		}, source)
+		if err != nil {
+			return agenttools.ReadResult{}, err
+		}
+		lines = append(lines, line)
+	}
+	from := min(max(0, start-page.NextBefore), len(page.Entries))
+	for _, entry := range page.Entries[from:] {
+		if err := ctx.Err(); err != nil {
+			return agenttools.ReadResult{}, err
+		}
+		var value any = entry
+		if entry.Role == "thinking" {
+			value = nil
+		}
+		line, err := marshalRedactedJSONLine(value, source)
+		if err != nil {
+			return agenttools.ReadResult{}, err
+		}
+		lines = append(lines, line)
+	}
+	return trajectoryLineResult(resource, "trajectory_session", input, lines, page.Total+1)
+}
+
 func (catalog Catalog) source(ctx context.Context, projectID string) (Source, error) {
 	sources, err := catalog.Sources(ctx)
 	if err != nil {
 		return Source{}, err
 	}
-	for _, source := range sources {
-		if source.ProjectID == projectID {
-			return source, nil
+	for _, s := range sources {
+		if s.ProjectID == projectID {
+			return s, nil
 		}
 	}
 	return Source{}, fs.ErrNotExist
@@ -309,69 +348,98 @@ func jsonResult(resource, kind string, value any) (agenttools.ReadResult, error)
 	return agenttools.ReadResult{Path: resource, Kind: kind, Content: string(encoded), Total: len(encoded)}, nil
 }
 
+func trajectoryLineResult(resource, kind string, input readInput, lines []string, total int) (agenttools.ReadResult, error) {
+	offset := max(1, input.Offset)
+	if input.ByteOffset != 0 {
+		if input.ByteOffset < 0 || len(lines) == 0 || input.ByteOffset >= len(lines[0]) || !utf8.ValidString(lines[0][input.ByteOffset:]) {
+			return agenttools.ReadResult{}, errors.New("trajectory byte_offset must point inside the selected line at a UTF-8 boundary")
+		}
+		lines[0] = lines[0][input.ByteOffset:]
+	}
+	truncated := offset-1+len(lines) < total
+	nextOffset := 0
+	if truncated {
+		nextOffset = offset + len(lines)
+	}
+	return agenttools.ReadResult{
+		Path: resource, Kind: kind, Content: strings.Join(lines, ""),
+		Offset: offset, ByteOffset: input.ByteOffset, Limit: len(lines), Total: total, Unit: "lines",
+		Truncated: truncated, NextOffset: nextOffset,
+	}, nil
+}
+
+func marshalJSONLine(value any) (string, error) {
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return "", err
+	}
+	return string(encoded) + "\n", nil
+}
+
+func marshalRedactedJSONLine(value any, source Source) (string, error) {
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return "", err
+	}
+	var doc any
+	if err := json.Unmarshal(encoded, &doc); err != nil {
+		return "", err
+	}
+	return marshalJSONLine(redactTrajectoryValue(doc, source))
+}
+
 func redactTrajectoryValue(value any, source Source) any {
 	return newTrajectoryRedactor(source).redact(value)
 }
 
-type trajectoryRedactor struct {
-	privateRoots []string
-}
+type trajectoryRedactor struct{ privateRoots []string }
 
 func newTrajectoryRedactor(source Source) trajectoryRedactor {
 	privateRoots := make([]string, 0, 6)
 	for _, root := range []string{source.StateRoot, source.Workspace} {
 		root = strings.TrimSpace(root)
-		if root == "" {
-			continue
-		}
 		cleaned := filepath.Clean(root)
-		if filepath.Dir(cleaned) == cleaned {
+		if root == "" || filepath.Dir(cleaned) == cleaned {
 			continue
 		}
-		for _, candidate := range []string{
-			root,
-			cleaned,
-			filepath.ToSlash(cleaned),
-			strings.ReplaceAll(cleaned, "/", `\`),
-		} {
-			if candidate == "" || containsFold(privateRoots, candidate) {
-				continue
+		for _, c := range []string{root, cleaned, filepath.ToSlash(cleaned), strings.ReplaceAll(cleaned, "/", `\`)} {
+			if c != "" && !containsFold(privateRoots, c) {
+				privateRoots = append(privateRoots, c)
 			}
-			privateRoots = append(privateRoots, candidate)
 		}
 	}
 	sort.Slice(privateRoots, func(i, j int) bool { return len(privateRoots[i]) > len(privateRoots[j]) })
 	return trajectoryRedactor{privateRoots: privateRoots}
 }
 
-func (redactor trajectoryRedactor) redact(value any) any {
+func (r trajectoryRedactor) redact(value any) any {
 	switch typed := value.(type) {
 	case map[string]any:
-		result := make(map[string]any, len(typed))
-		for key, item := range typed {
-			result[key] = redactor.redact(item)
+		res := make(map[string]any, len(typed))
+		for k, v := range typed {
+			res[k] = r.redact(v)
 		}
-		return result
+		return res
 	case []any:
-		result := make([]any, len(typed))
-		for index, item := range typed {
-			result[index] = redactor.redact(item)
+		res := make([]any, len(typed))
+		for i, v := range typed {
+			res[i] = r.redact(v)
 		}
-		return result
+		return res
 	case string:
-		result := typed
-		for _, privateRoot := range redactor.privateRoots {
-			result = replaceAllFold(result, privateRoot, "[private-root]")
+		res := typed
+		for _, root := range r.privateRoots {
+			res = replaceAllFold(res, root, "[private-root]")
 		}
-		return result
+		return res
 	default:
 		return value
 	}
 }
 
 func containsFold(values []string, target string) bool {
-	for _, value := range values {
-		if strings.EqualFold(value, target) {
+	for _, v := range values {
+		if strings.EqualFold(v, target) {
 			return true
 		}
 	}
@@ -384,11 +452,11 @@ func replaceAllFold(value, old, replacement string) string {
 	}
 	lowerOld := strings.ToLower(old)
 	for {
-		index := strings.Index(strings.ToLower(value), lowerOld)
-		if index < 0 {
+		idx := strings.Index(strings.ToLower(value), lowerOld)
+		if idx < 0 {
 			return value
 		}
-		value = value[:index] + replacement + value[index+len(old):]
+		value = value[:idx] + replacement + value[idx+len(old):]
 	}
 }
 
@@ -397,15 +465,15 @@ func pathSegments(parsed *url.URL) []string {
 	if len(parts) == 1 && parts[0] == "" {
 		return nil
 	}
-	result := make([]string, 0, len(parts))
+	res := make([]string, 0, len(parts))
 	for _, part := range parts {
 		decoded, err := url.PathUnescape(part)
 		if err != nil || decoded == "" || decoded == "." || decoded == ".." || strings.ContainsAny(decoded, `/\\`) {
 			return []string{"__invalid__", strconv.Itoa(len(parts))}
 		}
-		result = append(result, decoded)
+		res = append(res, decoded)
 	}
-	return result
+	return res
 }
 
 func sessionDir(stateRoot string) string { return filepath.Join(stateRoot, "sessions") }

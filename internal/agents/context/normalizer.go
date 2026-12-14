@@ -13,352 +13,248 @@ import (
 // still contains a tool call/result ordering or identity violation.
 var ErrInvalidModelContextProtocol = errors.New("model context violates the tool call/result protocol")
 
-type contextToolCallOccurrence struct {
-	messageIndex int
-	callIndex    int
-	valid        bool
+type toolCallOcc struct {
+	msgIdx, callIdx int
+	valid           bool
 }
 
-type contextToolBatchKey struct {
-	ownerIndex int
-	callID     string
+type toolBatchKey struct {
+	ownerIdx int
+	callID   string
 }
 
-type contextToolResultOccurrence struct {
-	messageIndex int
-	ownerIndex   int
-	canonicalID  bool
+type toolResultOcc struct {
+	msgIdx, ownerIdx int
+	canonicalID      bool
 }
 
 // NormalizeModelContextMessages repairs the provider-neutral tool protocol
-// without applying retention, cleanup, or summarization policy. Valid rich
-// results are cloned byte-for-byte. Ambiguous pairs are removed as one unit;
-// only a unique valid call with no result receives the existing deterministic
-// effect_unknown completion.
+// without applying retention, cleanup, or summarization policy.
 func NormalizeModelContextMessages(messages []*agentschema.Message) ([]*agentschema.Message, error) {
 	if len(messages) == 0 {
 		return messages, nil
 	}
 
-	callOccurrences := make(map[contextToolBatchKey][]contextToolCallOccurrence)
-	resultOccurrences := make(map[contextToolBatchKey][]contextToolResultOccurrence)
-	resultOwners := contextToolResultOwners(messages)
-	for messageIndex, message := range messages {
-		if message == nil {
+	callOccs := make(map[toolBatchKey][]toolCallOcc)
+	resultOccs := make(map[toolBatchKey][]toolResultOcc)
+	owner := -1
+	for i, msg := range messages {
+		if msg == nil {
 			continue
 		}
-		if message.Role == agentschema.Assistant {
-			for callIndex, call := range message.ToolCalls {
-				key := strings.TrimSpace(call.ID)
-				if key == "" {
-					continue
+		switch msg.Role {
+		case agentschema.Assistant:
+			owner = -1
+			if len(msg.ToolCalls) > 0 {
+				owner = i
+				for ci, call := range msg.ToolCalls {
+					if key := strings.TrimSpace(call.ID); key != "" {
+						bk := toolBatchKey{ownerIdx: i, callID: key}
+						callOccs[bk] = append(callOccs[bk], toolCallOcc{msgIdx: i, callIdx: ci, valid: ValidToolCall(call)})
+					}
 				}
-				batchKey := contextToolBatchKey{ownerIndex: messageIndex, callID: key}
-				callOccurrences[batchKey] = append(callOccurrences[batchKey], contextToolCallOccurrence{
-					messageIndex: messageIndex,
-					callIndex:    callIndex,
-					valid:        ValidToolCall(call),
-				})
 			}
-		}
-		if message.Role == agentschema.ToolRole {
-			key := strings.TrimSpace(message.ToolCallID)
-			if key == "" {
-				continue
+		case agentschema.ToolRole:
+			if key := strings.TrimSpace(msg.ToolCallID); key != "" && owner >= 0 {
+				bk := toolBatchKey{ownerIdx: owner, callID: key}
+				resultOccs[bk] = append(resultOccs[bk], toolResultOcc{msgIdx: i, ownerIdx: owner, canonicalID: msg.ToolCallID == key})
 			}
-			ownerIndex, owned := resultOwners[messageIndex]
-			if !owned {
-				continue
-			}
-			batchKey := contextToolBatchKey{ownerIndex: ownerIndex, callID: key}
-			resultOccurrences[batchKey] = append(resultOccurrences[batchKey], contextToolResultOccurrence{
-				messageIndex: messageIndex,
-				ownerIndex:   ownerIndex,
-				canonicalID:  message.ToolCallID == key,
-			})
+		default:
+			owner = -1
 		}
 	}
 
 	keptCalls := make(map[int]map[int]bool)
 	keptResults := make(map[int]bool)
 	normalizedCalls := make(map[int]map[int]agentschema.ToolCall)
-	for batchKey, calls := range callOccurrences {
+	remember := func(c toolCallOcc) {
+		if keptCalls[c.msgIdx] == nil {
+			keptCalls[c.msgIdx] = make(map[int]bool)
+		}
+		keptCalls[c.msgIdx][c.callIdx] = true
+	}
+	for bk, calls := range callOccs {
 		if len(calls) != 1 {
 			continue
 		}
-		call := calls[0]
-		results := resultOccurrences[batchKey]
+		call, results := calls[0], resultOccs[bk]
 		switch len(results) {
 		case 0:
-			if !call.valid {
-				continue
+			if call.valid {
+				remember(call)
 			}
-			rememberContextToolCall(keptCalls, call)
 		case 1:
-			result := results[0]
-			if !result.canonicalID || result.ownerIndex != call.messageIndex {
+			res := results[0]
+			if !res.canonicalID || res.ownerIdx != call.msgIdx {
 				continue
 			}
-			normalized, err := agenttool.NormalizeToolCallForModelContext(
-				messages[call.messageIndex].ToolCalls[call.callIndex],
-				messages[result.messageIndex].ToolResult,
-			)
+			norm, err := agenttool.NormalizeToolCallForModelContext(messages[call.msgIdx].ToolCalls[call.callIdx], messages[res.msgIdx].ToolResult)
 			if err != nil {
 				continue
 			}
-			rememberContextToolCall(keptCalls, call)
-			if normalizedCalls[call.messageIndex] == nil {
-				normalizedCalls[call.messageIndex] = make(map[int]agentschema.ToolCall)
+			remember(call)
+			if normalizedCalls[call.msgIdx] == nil {
+				normalizedCalls[call.msgIdx] = make(map[int]agentschema.ToolCall)
 			}
-			normalizedCalls[call.messageIndex][call.callIndex] = normalized
-			keptResults[result.messageIndex] = true
+			normalizedCalls[call.msgIdx][call.callIdx] = norm
+			keptResults[res.msgIdx] = true
 		}
 	}
 
 	normalized := make([]*agentschema.Message, 0, len(messages))
-	for messageIndex, message := range messages {
-		if message == nil {
+	for i, msg := range messages {
+		if msg == nil {
 			continue
 		}
-		switch message.Role {
+		switch msg.Role {
 		case agentschema.ToolRole:
-			if !keptResults[messageIndex] {
-				continue
+			if keptResults[i] {
+				next := msg.Clone()
+				next.ToolCalls = nil
+				normalized = append(normalized, next)
 			}
-			next := message.Clone()
-			// A result cannot itself introduce another call half.
-			next.ToolCalls = nil
-			normalized = append(normalized, next)
 		case agentschema.Assistant:
-			next := message.Clone()
-			hadToolCalls := len(next.ToolCalls) > 0
-			next.ToolCallID = ""
-			next.ToolName = ""
-			next.ToolResult = nil
-			if hadToolCalls {
+			next := msg.Clone()
+			hadCalls := len(next.ToolCalls) > 0
+			next.ToolCallID, next.ToolName, next.ToolResult = "", "", nil
+			if hadCalls {
 				calls := make([]agentschema.ToolCall, 0, len(next.ToolCalls))
-				for callIndex, call := range next.ToolCalls {
-					if keptCalls[messageIndex][callIndex] {
-						if normalized, ok := normalizedCalls[messageIndex][callIndex]; ok {
-							call = normalized
+				for ci, call := range next.ToolCalls {
+					if keptCalls[i][ci] {
+						if norm, ok := normalizedCalls[i][ci]; ok {
+							call = norm
 						}
 						calls = append(calls, call)
 					}
 				}
 				next.ToolCalls = calls
 			}
-			if hadToolCalls && len(next.ToolCalls) == 0 && !AssistantHasIndependentContent(next) {
-				continue
+			if !hadCalls || len(next.ToolCalls) > 0 || AssistantHasIndependentContent(next) {
+				normalized = append(normalized, next)
 			}
-			normalized = append(normalized, next)
 		default:
-			next := message.Clone()
-			// Tool protocol fields on system/user messages are malformed halves,
-			// while their ordinary content remains independently meaningful.
-			next.ToolCalls = nil
-			next.ToolCallID = ""
-			next.ToolName = ""
-			next.ToolResult = nil
+			next := msg.Clone()
+			next.ToolCalls, next.ToolCallID, next.ToolName, next.ToolResult = nil, "", "", nil
 			normalized = append(normalized, next)
 		}
 	}
 
-	normalized = completeUnknownContextToolBatches(normalized)
+	normalized = completeUnknownToolResults(normalized)
 	if err := validateNormalizedModelContext(normalized); err != nil {
 		return nil, err
 	}
 	return normalized, nil
 }
 
-// completeUnknownContextToolBatches scopes the existing recovery projection to
-// one assistant response at a time. Provider call IDs are not globally unique
-// across a transcript, so a later reused ID must not suppress a missing-result
-// repair in the current batch.
-func completeUnknownContextToolBatches(messages []*agentschema.Message) []*agentschema.Message {
-	completed := make([]*agentschema.Message, 0, len(messages))
-	for index := 0; index < len(messages); {
-		message := messages[index]
-		if message == nil || message.Role != agentschema.Assistant || len(message.ToolCalls) == 0 {
-			completed = append(completed, message)
-			index++
-			continue
-		}
-		end := index + 1
-		for end < len(messages) && messages[end] != nil && messages[end].Role == agentschema.ToolRole {
-			end++
-		}
-		completed = append(completed, completeUnknownToolResults(messages[index:end])...)
-		index = end
-	}
-	return completed
-}
-
-func contextToolResultOwners(messages []*agentschema.Message) map[int]int {
-	owners := make(map[int]int)
-	owner := -1
-	for index, message := range messages {
-		if message == nil {
-			continue
-		}
-		switch message.Role {
-		case agentschema.Assistant:
-			owner = -1
-			if len(message.ToolCalls) > 0 {
-				owner = index
-			}
-		case agentschema.ToolRole:
-			if owner >= 0 {
-				owners[index] = owner
-			}
-		default:
-			owner = -1
-		}
-	}
-	return owners
-}
-
-// ValidToolCall reports whether a provider-neutral call has a canonical
-// identity, supported type, and one complete JSON object for arguments.
 func ValidToolCall(call agentschema.ToolCall) bool {
 	_, err := agenttool.NormalizeToolCallForModelContext(call, nil)
 	return err == nil
 }
 
-func rememberContextToolCall(kept map[int]map[int]bool, call contextToolCallOccurrence) {
-	if kept[call.messageIndex] == nil {
-		kept[call.messageIndex] = make(map[int]bool)
-	}
-	kept[call.messageIndex][call.callIndex] = true
+func AssistantHasIndependentContent(m *agentschema.Message) bool {
+	return m != nil && (m.Content != "" || m.Name != "" || m.ReasoningContent != "" || len(m.MultiContent) > 0 || len(m.AssistantGenMultiContent) > 0)
 }
 
-// AssistantHasIndependentContent reports whether removing malformed tool
-// halves would still leave a meaningful assistant message.
-func AssistantHasIndependentContent(message *agentschema.Message) bool {
-	if message == nil {
-		return false
-	}
-	return message.Content != "" || message.Name != "" || message.ReasoningContent != "" ||
-		len(message.MultiContent) > 0 || len(message.AssistantGenMultiContent) > 0
-}
-
-func validateNormalizedModelContext(messages []*agentschema.Message) error {
-	pending := make(map[string]bool)
-	for index, message := range messages {
-		if message == nil {
-			return modelContextProtocolError("message %d is nil", index)
-		}
-		switch message.Role {
-		case agentschema.Assistant:
-			if len(pending) > 0 {
-				return modelContextProtocolError("message %d starts before the previous tool batch is complete", index)
-			}
-			if message.ToolCallID != "" || message.ToolName != "" || message.ToolResult != nil {
-				return modelContextProtocolError("assistant message %d contains result-only fields", index)
-			}
-			for _, call := range message.ToolCalls {
-				if !ValidToolCall(call) {
-					return modelContextProtocolError("assistant message %d contains an invalid tool call", index)
-				}
-				if pending[call.ID] {
-					return modelContextProtocolError("tool call id %q is duplicated", call.ID)
-				}
-				pending[call.ID] = true
-			}
-		case agentschema.ToolRole:
-			if len(message.ToolCalls) > 0 {
-				return modelContextProtocolError("tool result message %d contains nested tool calls", index)
-			}
-			callID := strings.TrimSpace(message.ToolCallID)
-			if callID == "" || message.ToolCallID != callID || !pending[callID] {
-				return modelContextProtocolError("tool result message %d is orphaned or duplicated", index)
-			}
-			delete(pending, callID)
-		case agentschema.System, agentschema.User, agentschema.RoleType("developer"):
-			if len(pending) > 0 {
-				return modelContextProtocolError("message %d interrupts an incomplete tool batch", index)
-			}
-			if len(message.ToolCalls) > 0 || message.ToolCallID != "" || message.ToolName != "" || message.ToolResult != nil {
-				return modelContextProtocolError("message %d contains misplaced tool protocol fields", index)
-			}
-		default:
-			return modelContextProtocolError("message %d has unsupported role %q", index, message.Role)
-		}
-	}
-	if len(pending) > 0 {
-		return modelContextProtocolError("final tool batch is incomplete")
-	}
-	return nil
-}
-
-func modelContextProtocolError(format string, args ...any) error {
-	return fmt.Errorf("%w: %s", ErrInvalidModelContextProtocol, fmt.Sprintf(format, args...))
-}
-
-// ValidateToolArgumentsJSON accepts only one complete JSON object. Model
-// context repair and live tool execution share this exact structural rule.
 func ValidateToolArgumentsJSON(arguments string) error {
 	return agenttool.ValidateToolArgumentsJSON(arguments)
 }
 
-func completeUnknownToolResults(messages []*agentschema.Message) []*agentschema.Message {
-	if len(messages) == 0 {
-		return messages
-	}
-	completed := make([]*agentschema.Message, 0, len(messages))
-	for index := 0; index < len(messages); {
-		message := messages[index]
-		if message == nil {
-			index++
-			continue
-		}
-		completed = append(completed, message)
-		if message.Role != agentschema.Assistant || len(message.ToolCalls) == 0 {
-			index++
-			continue
-		}
+func IsUnknownToolEffectResult(content string) bool {
+	return strings.TrimSpace(content) == agenttool.UnknownToolEffectResult
+}
 
-		batchEnd := index + 1
+func validateNormalizedModelContext(messages []*agentschema.Message) error {
+	protoErr := func(format string, args ...any) error {
+		return fmt.Errorf("%w: %s", ErrInvalidModelContextProtocol, fmt.Sprintf(format, args...))
+	}
+	pending := make(map[string]bool)
+	for i, msg := range messages {
+		if msg == nil {
+			return protoErr("message %d is nil", i)
+		}
+		switch msg.Role {
+		case agentschema.Assistant:
+			if len(pending) > 0 {
+				return protoErr("message %d starts before the previous tool batch is complete", i)
+			}
+			if msg.ToolCallID != "" || msg.ToolName != "" || msg.ToolResult != nil {
+				return protoErr("assistant message %d contains result-only fields", i)
+			}
+			for _, call := range msg.ToolCalls {
+				if !ValidToolCall(call) {
+					return protoErr("assistant message %d contains an invalid tool call", i)
+				}
+				if pending[call.ID] {
+					return protoErr("tool call id %q is duplicated", call.ID)
+				}
+				pending[call.ID] = true
+			}
+		case agentschema.ToolRole:
+			if len(msg.ToolCalls) > 0 {
+				return protoErr("tool result message %d contains nested tool calls", i)
+			}
+			callID := strings.TrimSpace(msg.ToolCallID)
+			if callID == "" || msg.ToolCallID != callID || !pending[callID] {
+				return protoErr("tool result message %d is orphaned or duplicated", i)
+			}
+			delete(pending, callID)
+		case agentschema.System, agentschema.User, agentschema.RoleType("developer"):
+			if len(pending) > 0 {
+				return protoErr("message %d interrupts an incomplete tool batch", i)
+			}
+			if len(msg.ToolCalls) > 0 || msg.ToolCallID != "" || msg.ToolName != "" || msg.ToolResult != nil {
+				return protoErr("message %d contains misplaced tool protocol fields", i)
+			}
+		default:
+			return protoErr("message %d has unsupported role %q", i, msg.Role)
+		}
+	}
+	if len(pending) > 0 {
+		return protoErr("final tool batch is incomplete")
+	}
+	return nil
+}
+
+func completeUnknownToolResults(messages []*agentschema.Message) []*agentschema.Message {
+	completed := make([]*agentschema.Message, 0, len(messages))
+	for i := 0; i < len(messages); {
+		msg := messages[i]
+		if msg == nil {
+			i++
+			continue
+		}
+		completed = append(completed, msg)
+		if msg.Role != agentschema.Assistant || len(msg.ToolCalls) == 0 {
+			i++
+			continue
+		}
+		batchEnd := i + 1
 		for batchEnd < len(messages) && messages[batchEnd] != nil && messages[batchEnd].Role == agentschema.ToolRole {
 			batchEnd++
 		}
-		callCounts := make(map[string]int, len(message.ToolCalls))
-		resultCounts := make(map[string]int, batchEnd-index-1)
-		for _, call := range message.ToolCalls {
-			if callID := strings.TrimSpace(call.ID); callID != "" {
-				callCounts[callID]++
+		callCounts := make(map[string]int, len(msg.ToolCalls))
+		resultCounts := make(map[string]int, batchEnd-i-1)
+		for _, call := range msg.ToolCalls {
+			if id := strings.TrimSpace(call.ID); id != "" {
+				callCounts[id]++
 			}
 		}
-		for resultIndex := index + 1; resultIndex < batchEnd; resultIndex++ {
-			result := messages[resultIndex]
-			if result != nil {
-				if callID := strings.TrimSpace(result.ToolCallID); callID != "" {
-					resultCounts[callID]++
-				}
+		for ri := i + 1; ri < batchEnd; ri++ {
+			if id := strings.TrimSpace(messages[ri].ToolCallID); id != "" {
+				resultCounts[id]++
 			}
 		}
-		for _, call := range message.ToolCalls {
-			callID := strings.TrimSpace(call.ID)
-			if !ValidToolCall(call) || callCounts[callID] != 1 || resultCounts[callID] != 0 {
-				continue
-			}
-			completed = append(completed, agentschema.ToolMessage(
-				agenttool.SyntheticToolResult(agentschema.ToolResultError, agentschema.ToolSyntheticEffectUnknown, agenttool.UnknownToolEffectResult),
-				callID,
-				agentschema.WithToolName(call.Function.Name),
-			))
-		}
-		for resultIndex := index + 1; resultIndex < batchEnd; resultIndex++ {
-			if messages[resultIndex] != nil {
-				completed = append(completed, messages[resultIndex])
+		for _, call := range msg.ToolCalls {
+			id := strings.TrimSpace(call.ID)
+			if ValidToolCall(call) && callCounts[id] == 1 && resultCounts[id] == 0 {
+				completed = append(completed, agentschema.ToolMessage(
+					agenttool.SyntheticToolResult(agentschema.ToolResultError, agentschema.ToolSyntheticEffectUnknown, agenttool.UnknownToolEffectResult),
+					id, agentschema.WithToolName(call.Function.Name),
+				))
 			}
 		}
-		index = batchEnd
+		completed = append(completed, messages[i+1:batchEnd]...)
+		i = batchEnd
 	}
 	return completed
-}
-
-// IsUnknownToolEffectResult identifies the deterministic recovery projection
-// used when a durable tool start has no matching completion.
-func IsUnknownToolEffectResult(content string) bool {
-	return strings.TrimSpace(content) == agenttool.UnknownToolEffectResult
 }

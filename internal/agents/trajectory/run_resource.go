@@ -26,13 +26,9 @@ type runResourceManifest struct {
 }
 
 type llmInputProjectionState struct {
-	CallID       string
-	InputHash    string
-	MessagesHash string
-	SystemHash   string
-	ToolsHash    string
-	Messages     []json.RawMessage
-	Ready        bool
+	CallID, InputHash, MessagesHash, SystemHash, ToolsHash string
+	Messages                                               []json.RawMessage
+	Ready                                                  bool
 }
 
 type llmInputComponentState struct {
@@ -62,12 +58,9 @@ type llmInputProjection struct {
 }
 
 func (catalog Catalog) readRunResource(ctx context.Context, resource string, source Source, runID string, input readInput, limit int) (agenttools.ReadResult, error) {
-	offset := input.Offset
-	if offset <= 0 {
-		offset = 1
-	}
+	offset := max(1, input.Offset)
 	selectedRecords := make([]string, 0, limit)
-	projectionState := llmInputProjectionState{}
+	var state llmInputProjectionState
 	summary, recordCount, err := agentrun.ScanRunTrace(
 		agentrun.TraceLocation{Workspace: source.Workspace, StateRoot: source.StateRoot},
 		runID,
@@ -75,18 +68,20 @@ func (catalog Catalog) readRunResource(ctx context.Context, resource string, sou
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			redacted, err := redactRunTraceRecord(record, source)
-			if err != nil {
+			if record.Data != nil {
+				redacted, ok := redactTrajectoryValue(record.Data, source).(map[string]any)
+				if !ok {
+					return errors.New("redacted run trace data is not an object")
+				}
+				record.Data = redacted
+			}
+			if err := projectLLMInput(&record, &state); err != nil {
 				return err
 			}
-			if err := projectLLMInput(&redacted, &projectionState); err != nil {
-				return err
-			}
-			lineNumber := index + 2
-			if lineNumber < offset || lineNumber >= offset+limit {
+			if lineNo := index + 2; lineNo < offset || lineNo >= offset+limit {
 				return nil
 			}
-			line, err := marshalJSONLine(redacted)
+			line, err := marshalJSONLine(record)
 			if err != nil {
 				return err
 			}
@@ -100,14 +95,9 @@ func (catalog Catalog) readRunResource(ctx context.Context, resource string, sou
 	summary.Path = ""
 	lines := make([]string, 0, min(limit, recordCount+1))
 	if offset == 1 {
-		manifest := runResourceManifest{
-			Schema:      runResourceSchema,
-			Type:        "run_summary",
-			Project:     source,
-			Summary:     summary,
-			RecordCount: recordCount,
-		}
-		line, err := marshalRedactedJSONLine(manifest, source)
+		line, err := marshalRedactedJSONLine(runResourceManifest{
+			Schema: runResourceSchema, Type: "run_summary", Project: source, Summary: summary, RecordCount: recordCount,
+		}, source)
 		if err != nil {
 			return agenttools.ReadResult{}, err
 		}
@@ -117,46 +107,31 @@ func (catalog Catalog) readRunResource(ctx context.Context, resource string, sou
 	return trajectoryLineResult(resource, "trajectory_run", input, lines, recordCount+1)
 }
 
-func redactRunTraceRecord(record agentrun.RunTraceRecord, source Source) (agentrun.RunTraceRecord, error) {
-	if record.Data == nil {
-		return record, nil
-	}
-	redacted, ok := redactTrajectoryValue(record.Data, source).(map[string]any)
-	if !ok {
-		return agentrun.RunTraceRecord{}, errors.New("redacted run trace data is not an object")
-	}
-	record.Data = redacted
-	return record, nil
-}
-
 func projectLLMInput(record *agentrun.RunTraceRecord, state *llmInputProjectionState) error {
 	if record == nil || state == nil || record.Type != "llm_input" {
 		return nil
 	}
 	content, ok := record.Data["content"].(map[string]any)
-	if !ok {
+	messages, okMsg := content["messages"].([]any)
+	tools, okTools := content["tools"].([]any)
+	if !ok || !okMsg || !okTools {
 		*state = llmInputProjectionState{}
 		return nil
 	}
-	messages, ok := jsonSequence(content, "messages")
-	if !ok {
-		*state = llmInputProjectionState{}
-		return nil
-	}
-	tools, ok := jsonSequence(content, "tools")
-	if !ok {
-		*state = llmInputProjectionState{}
-		return nil
-	}
-	messageItems, err := canonicalItems(messages)
-	if err != nil {
-		return fmt.Errorf("canonicalize llm_input messages: %w", err)
-	}
-	systemMessages := make([]any, 0)
-	for _, message := range messages {
-		if isSystemMessage(message) {
-			systemMessages = append(systemMessages, message)
+	messageItems := make([]json.RawMessage, len(messages))
+	var systemMessages []any
+	for i, msg := range messages {
+		raw, err := json.Marshal(msg)
+		if err != nil {
+			return fmt.Errorf("canonicalize llm_input messages: %w", err)
 		}
+		messageItems[i] = raw
+		if m, ok := msg.(map[string]any); ok && (m["role"] == "system" || m["role"] == "developer") {
+			systemMessages = append(systemMessages, msg)
+		}
+	}
+	if systemMessages == nil {
+		systemMessages = []any{}
 	}
 	inputHash, err := hashJSON(content)
 	if err != nil {
@@ -176,98 +151,55 @@ func projectLLMInput(record *agentrun.RunTraceRecord, state *llmInputProjectionS
 	}
 
 	callID, _ := record.Data["call_id"].(string)
+	callID = strings.TrimSpace(callID)
 	metadata := make(map[string]any, len(content))
-	for key, value := range content {
-		if key != "messages" && key != "tools" {
-			metadata[key] = value
+	for k, v := range content {
+		if k != "messages" && k != "tools" {
+			metadata[k] = v
 		}
 	}
-	projection := llmInputProjection{
-		Schema:         "denova.trajectory.llm_input.v1",
-		Mode:           "snapshot",
-		CallID:         strings.TrimSpace(callID),
-		MessageCount:   len(messages),
-		MessagesSHA256: messagesHash,
-		System:         llmInputComponentState{State: "included", Count: len(systemMessages), SHA256: systemHash},
-		Tools:          llmInputComponentState{State: "included", Count: len(tools), SHA256: toolsHash},
-		InputSHA256:    inputHash,
-		Metadata:       metadata,
+	proj := llmInputProjection{
+		Schema: "denova.trajectory.llm_input.v1", Mode: "snapshot", CallID: callID,
+		MessageCount: len(messages), MessagesSHA256: messagesHash,
+		System: llmInputComponentState{State: "included", Count: len(systemMessages), SHA256: systemHash},
+		Tools:  llmInputComponentState{State: "included", Count: len(tools), SHA256: toolsHash},
+		InputSHA256: inputHash, Metadata: metadata,
 	}
-	messagesAppendOnly := hasMessagePrefix(state.Messages, messageItems)
-	appendOnly := state.Ready && state.SystemHash == systemHash && state.ToolsHash == toolsHash && messagesAppendOnly
-	if appendOnly {
-		projection.Mode = "append"
-		projection.BaseCallID = state.CallID
-		projection.BaseInputSHA256 = state.InputHash
-		projection.BaseMessagesSHA256 = state.MessagesHash
-		projection.BaseMessageCount = len(state.Messages)
-		projection.AddedMessages = messages[len(state.Messages):]
-		projection.System.State = "unchanged"
-		projection.Tools.State = "unchanged"
+	appendOnlyMsgs := hasMessagePrefix(state.Messages, messageItems)
+	if state.Ready && state.SystemHash == systemHash && state.ToolsHash == toolsHash && appendOnlyMsgs {
+		proj.Mode, proj.BaseCallID, proj.BaseInputSHA256, proj.BaseMessagesSHA256 = "append", state.CallID, state.InputHash, state.MessagesHash
+		proj.BaseMessageCount, proj.AddedMessages = len(state.Messages), messages[len(state.Messages):]
+		proj.System.State, proj.Tools.State = "unchanged", "unchanged"
 	} else {
-		projection.Messages = messages
-		projection.ToolDefinitions = tools
+		proj.Messages, proj.ToolDefinitions = messages, tools
 		if state.Ready {
-			projection.Mode = "reset"
+			proj.Mode = "reset"
 			if state.SystemHash != systemHash {
-				projection.ResetReasons = append(projection.ResetReasons, "system_changed")
+				proj.ResetReasons = append(proj.ResetReasons, "system_changed")
 			}
 			if state.ToolsHash != toolsHash {
-				projection.ResetReasons = append(projection.ResetReasons, "tools_changed")
+				proj.ResetReasons = append(proj.ResetReasons, "tools_changed")
 			}
-			if !messagesAppendOnly {
-				projection.ResetReasons = append(projection.ResetReasons, "messages_not_append_only")
+			if !appendOnlyMsgs {
+				proj.ResetReasons = append(proj.ResetReasons, "messages_not_append_only")
 			}
 		}
 	}
-	record.Data["content"] = projection
-	*state = llmInputProjectionState{
-		CallID: strings.TrimSpace(callID), InputHash: inputHash, MessagesHash: messagesHash,
-		SystemHash: systemHash, ToolsHash: toolsHash, Messages: messageItems, Ready: true,
-	}
+	record.Data["content"] = proj
+	*state = llmInputProjectionState{callID, inputHash, messagesHash, systemHash, toolsHash, messageItems, true}
 	return nil
 }
 
-func jsonSequence(content map[string]any, key string) ([]any, bool) {
-	value, exists := content[key]
-	if !exists {
-		return nil, false
-	}
-	sequence, ok := value.([]any)
-	return sequence, ok
-}
-
-func canonicalItems(items []any) ([]json.RawMessage, error) {
-	result := make([]json.RawMessage, len(items))
-	for index, item := range items {
-		encoded, err := json.Marshal(item)
-		if err != nil {
-			return nil, err
-		}
-		result[index] = encoded
-	}
-	return result, nil
-}
-
-func hasMessagePrefix(previous, current []json.RawMessage) bool {
-	if len(previous) > len(current) {
+func hasMessagePrefix(prev, curr []json.RawMessage) bool {
+	if len(prev) > len(curr) {
 		return false
 	}
-	for index := range previous {
-		if !bytes.Equal(previous[index], current[index]) {
+	for i := range prev {
+		if !bytes.Equal(prev[i], curr[i]) {
 			return false
 		}
 	}
 	return true
-}
-
-func isSystemMessage(value any) bool {
-	message, ok := value.(map[string]any)
-	if !ok {
-		return false
-	}
-	role, _ := message["role"].(string)
-	return role == "system" || role == "developer"
 }
 
 func hashJSON(value any) (string, error) {
