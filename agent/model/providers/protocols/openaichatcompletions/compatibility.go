@@ -50,7 +50,6 @@ type Compatibility struct {
 	SupportsToolChoice           *bool             `json:"supports_tool_choice,omitempty"`
 	MaxTokensField               MaxTokensField    `json:"max_tokens_field,omitempty"`
 	ExtraBody                    map[string]any    `json:"extra_body,omitempty"`
-	RepairTextToolCalls          bool              `json:"repair_text_tool_calls,omitempty"`
 	RepairInlineThinking         bool              `json:"repair_inline_thinking,omitempty"`
 	RequestReasoningSplit        bool              `json:"request_reasoning_split,omitempty"`
 	RequiresAssistantToolContent bool              `json:"requires_assistant_tool_content,omitempty"`

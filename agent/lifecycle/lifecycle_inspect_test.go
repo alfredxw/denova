@@ -14,7 +14,6 @@ import (
 	agentevent "github.com/alfredxw/denova/agent/lifecycle/event"
 	agentschema "github.com/alfredxw/denova/agent/schema"
 	agentsession "github.com/alfredxw/denova/agent/session"
-	sessionfile "github.com/alfredxw/denova/agent/session/file"
 )
 
 type inputAdmissionGate struct {
@@ -135,13 +134,6 @@ func TestInspectSessionDoesNotMaterializeRecoveryInteractions(t *testing.T) {
 func TestCommandRunSurvivesRecentHistoryEvictionAndColdReopen(t *testing.T) {
 	for name, factory := range map[string]func(*testing.T) agentsession.Store{
 		"memory": func(t *testing.T) agentsession.Store { return newObservingSessionStore() },
-		"file": func(t *testing.T) agentsession.Store {
-			store, err := sessionfile.New(t.TempDir())
-			if err != nil {
-				t.Fatal(err)
-			}
-			return store
-		},
 	} {
 		t.Run(name, func(t *testing.T) {
 
@@ -274,10 +266,7 @@ func TestSlowSessionOpenDoesNotBlockOtherSessions(t *testing.T) {
 
 func TestColdInspectionDropsCancelledQueueControlHistoryAndKeepsCursor(t *testing.T) {
 	ctx := t.Context()
-	store, err := sessionfile.New(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	store := agentsession.Memory()
 	definition := agentengine.Definition{Model: &lifecycleModel{}}
 	owner, err := New(ctx, definition, WithSessionStore(store))
 	if err != nil {

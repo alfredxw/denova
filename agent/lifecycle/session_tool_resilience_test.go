@@ -16,7 +16,6 @@ import (
 	agentinteraction "github.com/alfredxw/denova/agent/lifecycle/interaction"
 	agentschema "github.com/alfredxw/denova/agent/schema"
 	agentsession "github.com/alfredxw/denova/agent/session"
-	sessionfile "github.com/alfredxw/denova/agent/session/file"
 	agenttool "github.com/alfredxw/denova/agent/tool"
 	agentpermission "github.com/alfredxw/denova/agent/tool/permission"
 )
@@ -141,10 +140,7 @@ func TestUnconfirmedWriteRequiresVerificationBeforeAnyNewModelCall(t *testing.T)
 }
 
 func TestSuspendWaitsForToolAndReleasesFileLease(t *testing.T) {
-	store, err := sessionfile.New(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	store := agentsession.Memory()
 	started, stopping, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	var executions atomic.Int32
 	tool := testToolDefinition(&functionTool{name: "write", run: func(ctx context.Context, _ string) (string, error) {

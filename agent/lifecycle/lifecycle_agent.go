@@ -14,7 +14,6 @@ import (
 
 	agentengine "github.com/alfredxw/denova/agent/engine"
 	agentevent "github.com/alfredxw/denova/agent/lifecycle/event"
-	agenttrace "github.com/alfredxw/denova/agent/lifecycle/trace"
 	agentschema "github.com/alfredxw/denova/agent/schema"
 	agentsession "github.com/alfredxw/denova/agent/session"
 )
@@ -23,7 +22,6 @@ type Option func(*agentOptions) error
 
 type agentOptions struct {
 	store     agentsession.Store
-	trace     agenttrace.TraceSink
 	runIDs    RunIDGenerator
 	cacheKeys agentschema.CacheKeyGenerator
 }
@@ -37,13 +35,6 @@ func WithSessionStore(store agentsession.Store, constructionErrors ...error) Opt
 			return errors.New("Agent Session Store is nil")
 		}
 		options.store = store
-		return nil
-	}
-}
-
-func WithTrace(sink agenttrace.TraceSink) Option {
-	return func(options *agentOptions) error {
-		options.trace = sink
 		return nil
 	}
 }
@@ -80,7 +71,6 @@ type Agent struct {
 	cancel    context.CancelFunc
 	source    agentengine.Source
 	store     agentsession.Store
-	trace     agenttrace.TraceSink
 	runIDs    RunIDGenerator
 	cacheKeys agentschema.CacheKeyGenerator
 
@@ -127,7 +117,7 @@ func New(lifecycle context.Context, source agentengine.Source, options ...Option
 	ctx, cancel := context.WithCancel(lifecycle)
 	owner := &Agent{
 		ctx: ctx, cancel: cancel, source: source, store: configured.store,
-		trace: configured.trace, runIDs: configured.runIDs,
+		runIDs: configured.runIDs,
 		cacheKeys: configured.cacheKeys, sessions: make(map[string]*Session),
 	}
 	return owner, nil
@@ -237,7 +227,7 @@ const (
 func (agent *Agent) loadSession(ctx context.Context, key agentsession.Key, log agentsession.Log, access sessionAccess) (*Session, error) {
 	binding := agentengine.BindingRef{Kind: key.Namespace, Key: key.ID, Labels: maps.Clone(key.Attributes)}
 	engine, err := agentengine.New(agentengine.Config{
-		Source: agent.source, Session: key, Trace: agent.trace, CacheKeys: agent.cacheKeys,
+		Source: agent.source, Session: key, CacheKeys: agent.cacheKeys,
 	})
 	if err != nil {
 		_ = log.Close()

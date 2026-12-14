@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -30,8 +29,8 @@ import (
 	"github.com/alfredxw/denova/agent/model/providers"
 	agentstream "github.com/alfredxw/denova/agent/model/stream"
 	agentschema "github.com/alfredxw/denova/agent/schema"
+	agentsession "github.com/alfredxw/denova/agent/session"
 	agentcanonical "github.com/alfredxw/denova/agent/session/canonical"
-	agentsessionfile "github.com/alfredxw/denova/agent/session/file"
 	sdktool "github.com/alfredxw/denova/agent/tool"
 	publictools "github.com/alfredxw/denova/agent/tool/builtin"
 	agentpermission "github.com/alfredxw/denova/agent/tool/permission"
@@ -1554,10 +1553,7 @@ func TestAgentRuntimeRestartContinuesUnfinishedRunOnlyWhenRequested(t *testing.T
 		AgentKind: agentrun.AgentKindIDE, ProjectID: "project-test", SessionID: sess.ID, Workspace: workspace,
 		TaskID: "cold-recovery-task", RootAgentName: "root",
 	}
-	liveAgentStore, err := agentsessionfile.New(filepath.Join(liveDataDir, "test-agent-sessions"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	liveAgentStore := agentsession.Memory()
 	first, err := NewAgentRuntime(ctx, liveDataDir, WithToolMutationApplier(
 		func(context.Context, agenttoolruntime.CommittedToolMutation) error { return nil },
 	), WithSessionStore(liveAgentStore))
@@ -1579,28 +1575,36 @@ func TestAgentRuntimeRestartContinuesUnfinishedRunOnlyWhenRequested(t *testing.T
 		t.Fatal("unfinished model call did not start")
 	}
 	runID := operation.Receipt().OperationID
-	// Snapshot the flushed transcript while the first process is still inside the
-	// provider call. Opening the copy accurately models a process crash without
-	// asking Agent.Close to perform its intentional graceful abort.
-	sourceFS := os.DirFS(liveDataDir)
-	if err := fs.WalkDir(sourceFS, ".", func(path string, entry fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if strings.HasSuffix(path, ".lease") {
-			return nil
-		}
-		target := filepath.Join(recoveredDataDir, filepath.FromSlash(path))
-		if entry.IsDir() {
-			return os.MkdirAll(target, 0o755)
-		}
-		data, readErr := fs.ReadFile(sourceFS, path)
-		if readErr != nil {
-			return readErr
-		}
-		return os.WriteFile(target, data, 0o600)
-	}); err != nil {
+	recoveredAgentStore := agentsession.Memory()
+	keys, err := liveAgentStore.List(ctx, agentsession.Selector{All: true})
+	if err != nil {
 		t.Fatal(err)
+	}
+	for _, key := range keys {
+		reader, err := liveAgentStore.(agentsession.ReaderStore).OpenReader(ctx, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var records []agentsession.Record
+		if _, err := reader.Replay(ctx, func(rec agentsession.Record) error {
+			records = append(records, rec)
+			return nil
+		}); err != nil {
+			_ = reader.Close()
+			t.Fatal(err)
+		}
+		_ = reader.Close()
+		dst, err := recoveredAgentStore.Open(ctx, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := dst.Append(ctx, 0, records...); err != nil {
+			_ = dst.Close()
+			t.Fatal(err)
+		}
+		if err := dst.Close(); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	recoveredModel := &publicBackendTestModel{responses: []*agentschema.Message{agentschema.AssistantMessage("recovered answer", nil)}}
@@ -1614,10 +1618,6 @@ func TestAgentRuntimeRestartContinuesUnfinishedRunOnlyWhenRequested(t *testing.T
 			Request:      request.Request, Options: request.Options,
 		}, nil
 	}, canonical: publicBackendTestSessionCanonical(sess)}
-	recoveredAgentStore, err := agentsessionfile.New(filepath.Join(recoveredDataDir, "test-agent-sessions"))
-	if err != nil {
-		t.Fatal(err)
-	}
 	second, err := NewAgentRuntime(ctx, recoveredDataDir, WithProfiles(profile), WithToolMutationApplier(
 		func(context.Context, agenttoolruntime.CommittedToolMutation) error { return nil },
 	), WithSessionStore(recoveredAgentStore))

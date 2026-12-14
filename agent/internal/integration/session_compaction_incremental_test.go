@@ -17,7 +17,6 @@ import (
 	agentstream "github.com/alfredxw/denova/agent/model/stream"
 	agentschema "github.com/alfredxw/denova/agent/schema"
 	agentsession "github.com/alfredxw/denova/agent/session"
-	sessionfile "github.com/alfredxw/denova/agent/session/file"
 	agenttool "github.com/alfredxw/denova/agent/tool"
 	"github.com/alfredxw/denova/agent/tool/permission"
 )
@@ -152,10 +151,7 @@ func testRepeatedCompaction(t *testing.T, extension, interruption string) {
 		definition.Instructions = "Keep the exact user constraints and verify every source."
 		definition.Context = strictCompactionContext{}
 	}
-	store, err := sessionfile.New(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	store := agentsession.Memory()
 	owner, err := agent.New(ctx, definition, agent.WithSessionStore(store))
 	if err != nil {
 		t.Fatal(err)

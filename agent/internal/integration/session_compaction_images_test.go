@@ -18,7 +18,6 @@ import (
 	agentstream "github.com/alfredxw/denova/agent/model/stream"
 	agentschema "github.com/alfredxw/denova/agent/schema"
 	agentsession "github.com/alfredxw/denova/agent/session"
-	sessionfile "github.com/alfredxw/denova/agent/session/file"
 )
 
 type imageCompactionModel struct {
@@ -79,10 +78,7 @@ func TestImageCompactionContinuesAndReopens(t *testing.T) {
 					ContextWindowTokens: model.window, TriggerBytes: 217_600, KeepRecentBytes: 64 << 10,
 				}),
 			}
-			store, err := sessionfile.New(t.TempDir())
-			if err != nil {
-				t.Fatal(err)
-			}
+			store := agentsession.Memory()
 			owner, err := agent.New(t.Context(), definition, agent.WithSessionStore(store))
 			if err != nil {
 				t.Fatal(err)

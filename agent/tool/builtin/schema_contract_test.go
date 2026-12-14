@@ -47,13 +47,6 @@ func (schemaTaskExecutor) Abort(context.Context, TaskRef, agentevent.AbortReques
 	return agentevent.CommandReceipt{}, nil
 }
 
-type schemaSkillLoader struct{}
-
-func (schemaSkillLoader) Identity() agentschema.CapabilityIdentity {
-	return agentschema.CapabilityIdentity{Kind: "skills.schema-test", Version: 1}
-}
-func (schemaSkillLoader) Load(context.Context, string) (string, error) { return "instructions", nil }
-
 // Local inference servers may enumerate only properties when building tool-call
 // grammars. Operation arguments must be visible without following a root union.
 func TestActionToolsExposeParametersDirectly(t *testing.T) {
@@ -92,20 +85,6 @@ func TestTaskWaitUsesOneClosedTargetSchema(t *testing.T) {
 	encoded, err := json.Marshal(schema)
 	if err != nil || !strings.Contains(string(encoded), `"additionalProperties":false`) {
 		t.Fatalf("task_wait schema is not closed: %s, %v", encoded, err)
-	}
-}
-
-func TestSkillToolLoadsOneExactName(t *testing.T) {
-	schema := preparedNamedToolSchema(t, func() agenttool.Toolset { return Skills(schemaSkillLoader{}) }, "skill")
-	if schema.Type != "object" || len(schema.OneOf) != 0 || !containsString(schema.Required, "name") {
-		t.Fatalf("skill schema = %#v", schema)
-	}
-	if got := schemaPropertyNames(schema); !reflect.DeepEqual(got, []string{"name"}) {
-		t.Fatalf("skill properties = %#v", got)
-	}
-	encoded, err := json.Marshal(schema)
-	if err != nil || !strings.Contains(string(encoded), `"additionalProperties":false`) {
-		t.Fatalf("skill schema is not closed: %s, %v", encoded, err)
 	}
 }
 

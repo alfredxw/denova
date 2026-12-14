@@ -13,7 +13,6 @@ import (
 	agentstream "github.com/alfredxw/denova/agent/model/stream"
 	agentschema "github.com/alfredxw/denova/agent/schema"
 	agentsession "github.com/alfredxw/denova/agent/session"
-	sessionfile "github.com/alfredxw/denova/agent/session/file"
 )
 
 // Report exact local usage so a different calibration ratio can only come
@@ -69,10 +68,7 @@ func TestManualCompactionDoesNotRecalibrateRetainedUsageFromShorterHistory(t *te
 					TriggerBytes: 340_000, KeepRecentBytes: 68_000,
 				}),
 			}
-			store, err := sessionfile.New(t.TempDir())
-			if err != nil {
-				t.Fatal(err)
-			}
+			store := agentsession.Memory()
 			owner, err := agent.New(ctx, definition, agent.WithSessionStore(store))
 			if err != nil {
 				t.Fatal(err)

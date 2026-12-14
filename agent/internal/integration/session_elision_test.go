@@ -16,7 +16,6 @@ import (
 	agentstream "github.com/alfredxw/denova/agent/model/stream"
 	agentschema "github.com/alfredxw/denova/agent/schema"
 	agentsession "github.com/alfredxw/denova/agent/session"
-	sessionfile "github.com/alfredxw/denova/agent/session/file"
 	agenttool "github.com/alfredxw/denova/agent/tool"
 	"github.com/alfredxw/denova/agent/tool/permission"
 	toolresult "github.com/alfredxw/denova/agent/tool/result"
@@ -116,10 +115,7 @@ func TestElisionAvoidsSummariesAndSurvivesRestartAndSuspend(t *testing.T) {
 			if mode != "summary_only" {
 				definition.Elision = &agentcontext.ElisionPolicy{ContextWindowTokens: 12_000}
 			}
-			store, err := sessionfile.New(t.TempDir())
-			if err != nil {
-				t.Fatal(err)
-			}
+			store := agentsession.Memory()
 			owner, err := agent.New(ctx, definition, agent.WithSessionStore(store))
 			if err != nil {
 				t.Fatal(err)

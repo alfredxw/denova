@@ -15,7 +15,6 @@ import (
 	agentasync "github.com/alfredxw/denova/agent/internal/async"
 	agentevent "github.com/alfredxw/denova/agent/lifecycle/event"
 	agentinteraction "github.com/alfredxw/denova/agent/lifecycle/interaction"
-	agenttrace "github.com/alfredxw/denova/agent/lifecycle/trace"
 	agentmodel "github.com/alfredxw/denova/agent/model"
 	agentschema "github.com/alfredxw/denova/agent/schema"
 	agentsession "github.com/alfredxw/denova/agent/session"
@@ -78,7 +77,6 @@ type engineTranscript struct {
 type Config struct {
 	Source  Source
 	Session agentsession.Key
-	Trace   agenttrace.TraceSink
 	// CacheKeys overrides the stable Session-based provider cache identity.
 	// Nil uses the built-in identity shared by execution and inspection.
 	CacheKeys agentschema.CacheKeyGenerator
@@ -95,7 +93,7 @@ func New(config Config) (*Engine, error) {
 		return nil, err
 	}
 	return &Engine{
-		source: config.Source, key: key, trace: config.Trace,
+		source: config.Source, key: key,
 		cacheKeys: config.CacheKeys,
 	}, nil
 }
@@ -105,7 +103,6 @@ func New(config Config) (*Engine, error) {
 type Engine struct {
 	source    Source
 	key       agentsession.Key
-	trace     agenttrace.TraceSink
 	cacheKeys agentschema.CacheKeyGenerator
 }
 
@@ -374,12 +371,6 @@ func (engine *Engine) Run(
 		return Result{}, err
 	}
 	controlTranscript = agentschema.CloneMessages(baseTranscript)
-	agenttrace.EmitTrace(ctx, engine.trace, agenttrace.TraceEvent{
-		Kind: agenttrace.TraceCycleStarted, Session: engine.key, RunID: string(request.Snapshot.OperationID), Cycle: request.Snapshot.Cycle,
-	})
-	agenttrace.EmitTrace(ctx, engine.trace, agenttrace.TraceEvent{
-		Kind: agenttrace.TraceModelStarted, Session: engine.key, RunID: string(request.Snapshot.OperationID), Cycle: request.Snapshot.Cycle,
-	})
 	middlewares := append([]agentmiddleware.Middleware(nil), prepared.definition.Middlewares...)
 	permission := agentpermission.EffectivePermissionPolicy(prepared.definition.Permission)
 	permissionStage := &permissionMiddleware{
@@ -981,9 +972,6 @@ loopControlsStopped:
 	if final == nil || len(final.ToolCalls) != 0 {
 		return Result{}, errors.New("Agent modelToolLoop completed without a final assistant message")
 	}
-	agenttrace.EmitTrace(ctx, engine.trace, agenttrace.TraceEvent{
-		Kind: agenttrace.TraceModelFinished, Session: engine.key, RunID: string(request.Snapshot.OperationID), Cycle: request.Snapshot.Cycle,
-	})
 	committed, err := engine.commitCanonicalOutput(ctx, request, final, transcript, prepared.archive.Local(activeUserIndex), prepared.definition.Canonical, outputMode)
 	if err != nil {
 		return Result{}, err

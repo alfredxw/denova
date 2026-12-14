@@ -11,7 +11,6 @@ import (
 	agentasync "github.com/alfredxw/denova/agent/internal/async"
 	agentevent "github.com/alfredxw/denova/agent/lifecycle/event"
 	agentinteraction "github.com/alfredxw/denova/agent/lifecycle/interaction"
-	agenttrace "github.com/alfredxw/denova/agent/lifecycle/trace"
 	agentschema "github.com/alfredxw/denova/agent/schema"
 )
 
@@ -180,9 +179,6 @@ func (run *Run) finish(result agentschema.Result, err error) {
 	run.err = err
 	run.mu.Unlock()
 	run.publish(agentevent.RunSettled{Status: result.Status, Reason: result.Reason})
-	agenttrace.EmitTrace(context.Background(), run.session.agent.trace, agenttrace.TraceEvent{
-		Kind: agenttrace.TraceRunSettled, Session: run.session.key, RunID: run.id, Err: err,
-	})
 	run.endHandle()
 	if next != nil {
 		agentasync.SafeGo(next.execute, func(nextErr error) {

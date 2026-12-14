@@ -4,7 +4,9 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,7 +25,6 @@ import (
 	agenthistory "github.com/alfredxw/denova/agent/context/history"
 	agentschema "github.com/alfredxw/denova/agent/schema"
 	agentsession "github.com/alfredxw/denova/agent/session"
-	sessionfile "github.com/alfredxw/denova/agent/session/file"
 )
 
 const (
@@ -640,32 +641,61 @@ func sanitizeMigratedAgentRecordData(kind string, data json.RawMessage) json.Raw
 }
 
 func importV09ChildrenDirTx(ctx context.Context, conn *sql.Conn, childrenDir string) (int, error) {
-	childStore, err := sessionfile.New(childrenDir)
+	manifests, err := filepath.Glob(filepath.Join(childrenDir, "*.manifest.json"))
 	if err != nil {
 		return 0, err
 	}
-	keys, err := childStore.List(ctx, agentsession.Selector{All: true})
-	if err != nil {
-		return 0, err
-	}
+	sort.Strings(manifests)
 	imported := 0
-	for _, key := range keys {
-		reader, err := childStore.OpenReader(ctx, key)
+	for _, manifestPath := range manifests {
+		if ctx != nil && ctx.Err() != nil {
+			return imported, ctx.Err()
+		}
+		raw, err := os.ReadFile(manifestPath)
 		if err != nil {
 			continue
 		}
-		var records []agentsession.Record
-		_, replayErr := reader.Replay(ctx, func(rec agentsession.Record) error {
-			rec.Data = sanitizeMigratedAgentRecordData(rec.Kind, rec.Data)
-			records = append(records, rec)
-			return nil
-		})
-		_ = reader.Close()
-		if replayErr != nil || len(records) == 0 {
+		var manifest struct {
+			Version   int              `json:"version"`
+			KeySHA256 string           `json:"key_sha256"`
+			Key       agentsession.Key `json:"key"`
+		}
+		if err := json.Unmarshal(raw, &manifest); err != nil || manifest.Version != 2 {
+			continue
+		}
+		key, err := agentsession.NormalizeKey(manifest.Key)
+		if err != nil {
 			continue
 		}
 		ck, err := agentsession.CanonicalKey(key)
 		if err != nil {
+			continue
+		}
+		digest := sha256.Sum256([]byte(ck))
+		hexDigest := hex.EncodeToString(digest[:])
+		if manifest.KeySHA256 != hexDigest || filepath.Base(manifestPath) != hexDigest+".manifest.json" {
+			continue
+		}
+		jsonlPath := filepath.Join(childrenDir, hexDigest+".jsonl")
+		lines, err := readV09JournalPayloads(jsonlPath)
+		if err != nil || len(lines) == 0 {
+			continue
+		}
+		var records []agentsession.Record
+		for _, line := range lines {
+			var tx struct {
+				Version int                   `json:"version"`
+				Records []agentsession.Record `json:"records"`
+			}
+			if err := json.Unmarshal(line, &tx); err != nil || tx.Version != 2 {
+				continue
+			}
+			for _, rec := range tx.Records {
+				rec.Data = sanitizeMigratedAgentRecordData(rec.Kind, rec.Data)
+				records = append(records, rec)
+			}
+		}
+		if len(records) == 0 {
 			continue
 		}
 		if _, err := appendAgentRecordsTx(ctx, conn, key, ck, "", true, false, 0, records); err != nil {

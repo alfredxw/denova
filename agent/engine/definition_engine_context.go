@@ -11,7 +11,6 @@ import (
 	agenthistory "github.com/alfredxw/denova/agent/context/history"
 	agentgoal "github.com/alfredxw/denova/agent/engine/goal"
 	agentmiddleware "github.com/alfredxw/denova/agent/engine/middleware"
-	agenttrace "github.com/alfredxw/denova/agent/lifecycle/trace"
 	agentmodel "github.com/alfredxw/denova/agent/model"
 	agentschema "github.com/alfredxw/denova/agent/schema"
 	agentsession "github.com/alfredxw/denova/agent/session"
@@ -410,10 +409,6 @@ func (engine *Engine) emitToolExecution(
 	}
 	if execution.Phase == toolExecutionStarted {
 		if !started[callID] {
-			agenttrace.EmitTrace(ctx, engine.trace, agenttrace.TraceEvent{
-				Kind: agenttrace.TraceToolStarted, Session: engine.key, RunID: string(request.Snapshot.OperationID),
-				Cycle: request.Snapshot.Cycle, ToolCallID: execution.ExecutionID, ToolName: execution.ToolName,
-			})
 			if err := emit(ToolStarted{
 				CallID: callID, ProviderCallID: execution.ProviderCallID, Name: execution.ToolName, Index: execution.Index,
 				Arguments: append(json.RawMessage(nil), execution.Arguments...), Metadata: metadata, Source: source,
@@ -469,10 +464,6 @@ func (engine *Engine) emitToolExecution(
 				return err
 			}
 		}
-		agenttrace.EmitTrace(ctx, engine.trace, agenttrace.TraceEvent{
-			Kind: agenttrace.TraceToolFinished, Session: engine.key, RunID: string(request.Snapshot.OperationID),
-			Cycle: request.Snapshot.Cycle, ToolCallID: callID, ToolName: execution.ToolName,
-		})
 		return emit(ToolFinished{
 			CallID: callID, ProviderCallID: execution.ProviderCallID, Name: execution.ToolName, Index: execution.Index,
 			Result:   result.DisplayContent,

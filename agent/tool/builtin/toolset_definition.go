@@ -2,7 +2,12 @@ package builtin
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"strings"
 	"sync"
 
 	"github.com/alfredxw/denova/agent"
@@ -10,12 +15,8 @@ import (
 	agenttool "github.com/alfredxw/denova/agent/tool"
 )
 
-// definitionToolset delays construction until Agent accepts its Definition.
-// This keeps a complete capability composition declarative while preserving
-// ordinary errors instead of panicking from convenience constructors.
 type definitionToolset struct {
-	build func(context.Context) (agenttool.Toolset, error)
-
+	build   func(context.Context) (agenttool.Toolset, error)
 	once    sync.Once
 	toolset agenttool.Toolset
 	err     error
@@ -61,3 +62,31 @@ func (definition *definitionToolset) PrepareTools(
 
 var _ agent.DefinitionInitializer = (*definitionToolset)(nil)
 var _ agenttool.Toolset = (*definitionToolset)(nil)
+
+func validateAdapterIdentity(name string, identity agentschema.CapabilityIdentity) error {
+	if strings.TrimSpace(identity.Kind) == "" || identity.Version == 0 {
+		return fmt.Errorf("%s requires a stable Identity", name)
+	}
+	return nil
+}
+
+func toolsetIdentity(kind string, config any) agentschema.CapabilityIdentity {
+	encoded, err := json.Marshal(config)
+	if err != nil {
+		return agentschema.CapabilityIdentity{}
+	}
+	digest := sha256.Sum256(encoded)
+	return agentschema.CapabilityIdentity{Kind: kind, Version: 1, ConfigHash: hex.EncodeToString(digest[:])}
+}
+
+func (workspace *LocalWorkspace) Identity() agentschema.CapabilityIdentity {
+	if workspace == nil {
+		return agentschema.CapabilityIdentity{}
+	}
+	return toolsetIdentity("tools.workspace.local", struct {
+		Contract          int
+		Root              string
+		RipgrepExecutable string
+		Limits            WorkspaceLimits
+	}{2, workspace.Root(), workspace.ripgrepExecutable, workspace.Limits()})
+}

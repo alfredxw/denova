@@ -4,8 +4,6 @@ package compat
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -21,7 +19,6 @@ import (
 // Config contains only the endpoint traits needed by compatibility repairs.
 type Config struct {
 	Model                 string
-	RepairTextToolCalls   bool
 	RepairInlineThinking  bool
 	RequestReasoningSplit bool
 }
@@ -58,9 +55,6 @@ type polyfill interface {
 // Order matters: later polyfills see output of earlier ones.
 func detect(cfg Config) []polyfill {
 	var out []polyfill
-	if cfg.RepairTextToolCalls {
-		out = append(out, toolCallTextPolyfill{})
-	}
 	if cfg.RepairInlineThinking {
 		out = append(out, inlineThinkPolyfill{})
 	}
@@ -75,126 +69,7 @@ func chain(cm agentmodel.ToolCallingChatModel, ps []polyfill) agentmodel.ToolCal
 }
 
 // -----------------------------------------------------------------------------
-// Polyfill 1: tool calls delivered as inline text instead of structured
-// tool_calls. We parse the antml-style <tool_call><invoke name="...">…</invoke> </tool_call>
-// XML and promote them to agent.ToolCall so the framework actually executes
-// the tools.
-// -----------------------------------------------------------------------------
-
-type toolCallTextPolyfill struct{}
-
-var (
-	pcInvokeRe    = regexp.MustCompile(`(?s)<invoke\s+name="([^"]+)"\s*>(.*?)</invoke>`)
-	pcToolCallRe  = regexp.MustCompile(`(?s)<tool_call>(.*?)</tool_call>`)
-	pcParamNamedR = regexp.MustCompile(`(?s)<parameter\s+name="([^"]+)"\s*>(.*?)</parameter>`)
-	pcParamTagR   = regexp.MustCompile(`(?s)<([a-zA-Z_][\w.-]*)>(.*?)</[a-zA-Z_][\w.-]*>`)
-)
-
-func (toolCallTextPolyfill) apply(inner agentmodel.ToolCallingChatModel) agentmodel.ToolCallingChatModel {
-	return &toolCallTextModel{inner: inner}
-}
-
-type toolCallTextModel struct {
-	inner agentmodel.ToolCallingChatModel
-}
-
-func (m *toolCallTextModel) InputEstimator() agentmodel.InputEstimator {
-	if model, ok := m.inner.(agentmodel.ModelInputEstimator); ok {
-		return model.InputEstimator()
-	}
-	return agentmodel.InputEstimator{}
-}
-
-func (m *toolCallTextModel) Generate(ctx context.Context, in []*agentschema.Message, opts ...agentmodel.ModelOption) (*agentschema.Message, error) {
-	msg, err := m.inner.Generate(ctx, in, opts...)
-	if err != nil || msg == nil {
-		return msg, err
-	}
-	extractTextToolCalls(msg)
-	return msg, nil
-}
-
-func (m *toolCallTextModel) Stream(ctx context.Context, in []*agentschema.Message, opts ...agentmodel.ModelOption) (*agentstream.StreamReader[*agentschema.Message], error) {
-	sr, err := m.inner.Stream(ctx, in, opts...)
-	if err != nil {
-		return nil, err
-	}
-	repair := &textToolCallStreamRepair{}
-	return transformMessageStream(sr, repair.push, repair.flush), nil
-}
-
-func (m *toolCallTextModel) WithTools(tools []*agentschema.ToolInfo) (agentmodel.ToolCallingChatModel, error) {
-	inner, err := m.inner.WithTools(tools)
-	if err != nil {
-		return nil, err
-	}
-	return &toolCallTextModel{inner: inner}, nil
-}
-
-func extractTextToolCalls(msg *agentschema.Message) {
-	if msg == nil || len(msg.ToolCalls) > 0 || msg.Content == "" {
-		return
-	}
-	matches := pcInvokeRe.FindAllStringSubmatch(msg.Content, -1)
-	if len(matches) == 0 {
-		return
-	}
-	calls := make([]agentschema.ToolCall, 0, len(matches))
-	for i, m := range matches {
-		name := strings.TrimSpace(m[1])
-		if name == "" {
-			continue
-		}
-		params := parseInvokeParams(m[2])
-		args, _ := json.Marshal(params)
-		idx := i
-		calls = append(calls, agentschema.ToolCall{
-			Index: &idx,
-			ID:    newTextToolCallID(),
-			Type:  "function",
-			Function: agentschema.FunctionCall{
-				Name:      name,
-				Arguments: string(args),
-			},
-		})
-	}
-	if len(calls) == 0 {
-		return
-	}
-	msg.ToolCalls = calls
-	msg.Content = pcToolCallRe.ReplaceAllString(msg.Content, "")
-	msg.Content = pcInvokeRe.ReplaceAllString(msg.Content, "")
-}
-
-func newTextToolCallID() string {
-	// The synthetic ID becomes part of the durable transcript. Randomness keeps
-	// repeated textual calls distinct across turns, model instances, and process
-	// restarts instead of resetting an in-memory counter on every response.
-	return "text_tool_call_" + strings.ToLower(rand.Text())
-}
-
-func parseInvokeParams(body string) map[string]string {
-	out := map[string]string{}
-	if named := pcParamNamedR.FindAllStringSubmatch(body, -1); len(named) > 0 {
-		for _, m := range named {
-			if k := strings.TrimSpace(m[1]); k != "" {
-				out[k] = strings.TrimSpace(m[2])
-			}
-		}
-		return out
-	}
-	for _, m := range pcParamTagR.FindAllStringSubmatch(body, -1) {
-		k := strings.TrimSpace(m[1])
-		if k == "" || strings.EqualFold(k, "parameter") {
-			continue
-		}
-		out[k] = strings.TrimSpace(m[2])
-	}
-	return out
-}
-
-// -----------------------------------------------------------------------------
-// Polyfill 2: some providers (or fallback paths) still emit <think>…</think>
+// Polyfill: some providers (or fallback paths) still emit <think>…</think>
 // inline. Strip them from content and surface as ReasoningContent if missing.
 // -----------------------------------------------------------------------------
 
@@ -343,79 +218,6 @@ func emptyMessage(message *agentschema.Message) bool {
 		len(message.UserInputMultiContent) == 0 &&
 		len(message.AssistantGenMultiContent) == 0 &&
 		message.ResponseMeta == nil
-}
-
-type textToolCallStreamRepair struct {
-	buffer     string
-	inToolCall bool
-}
-
-func (r *textToolCallStreamRepair) push(frame *agentschema.Message, emit streamEmitFunc) {
-	if frame == nil {
-		return
-	}
-	if frame.Content == "" || len(frame.ToolCalls) > 0 {
-		emit(frame)
-		return
-	}
-	r.buffer += frame.Content
-	r.drain(frame, emit)
-}
-
-func (r *textToolCallStreamRepair) flush(emit streamEmitFunc) {
-	if r.buffer == "" {
-		return
-	}
-	r.emitToolAwareContent(&agentschema.Message{Role: agentschema.Assistant}, r.buffer, emit)
-	r.buffer = ""
-	r.inToolCall = false
-}
-
-func (r *textToolCallStreamRepair) drain(base *agentschema.Message, emit streamEmitFunc) {
-	const openTag = "<tool_call>"
-	const closeTag = "</tool_call>"
-	for r.buffer != "" {
-		if r.inToolCall {
-			closeIndex := indexFold(r.buffer, closeTag)
-			if closeIndex < 0 {
-				return
-			}
-			end := closeIndex + len(closeTag)
-			r.emitToolAwareContent(base, r.buffer[:end], emit)
-			r.buffer = r.buffer[end:]
-			r.inToolCall = false
-			continue
-		}
-
-		openIndex := indexFold(r.buffer, openTag)
-		if openIndex >= 0 {
-			if openIndex > 0 {
-				emit(messageWithContent(base, r.buffer[:openIndex]))
-			}
-			r.buffer = r.buffer[openIndex:]
-			r.inToolCall = true
-			continue
-		}
-		keep := partialTagSuffixLength(r.buffer, openTag)
-		if keep > 0 {
-			if len(r.buffer) > keep {
-				emit(messageWithContent(base, r.buffer[:len(r.buffer)-keep]))
-				r.buffer = r.buffer[len(r.buffer)-keep:]
-			}
-			return
-		}
-		emit(messageWithContent(base, r.buffer))
-		r.buffer = ""
-	}
-}
-
-func (r *textToolCallStreamRepair) emitToolAwareContent(base *agentschema.Message, content string, emit streamEmitFunc) {
-	if content == "" {
-		return
-	}
-	message := messageWithContent(base, content)
-	extractTextToolCalls(message)
-	emit(message)
 }
 
 type inlineThinkStreamRepair struct {

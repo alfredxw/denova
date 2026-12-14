@@ -11,7 +11,6 @@ import (
 	"github.com/alfredxw/denova/agent"
 	agentevent "github.com/alfredxw/denova/agent/lifecycle/event"
 	agentinteraction "github.com/alfredxw/denova/agent/lifecycle/interaction"
-	agenttrace "github.com/alfredxw/denova/agent/lifecycle/trace"
 	agentschema "github.com/alfredxw/denova/agent/schema"
 	agentsession "github.com/alfredxw/denova/agent/session"
 	agentcanonical "github.com/alfredxw/denova/agent/session/canonical"
@@ -45,7 +44,6 @@ type EffectResult = agentcanonical.EffectResult
 // Config declares Denova-owned Session storage and optional integrations.
 type Config struct {
 	Store             agentsession.Store
-	Trace             agenttrace.TraceSink
 	RunIDGenerator    agent.RunIDGenerator
 	CacheKeyGenerator agentschema.CacheKeyGenerator
 }
@@ -72,9 +70,6 @@ func New(ctx context.Context, source agent.Source, config Config) (*Agent, error
 	}
 	if config.CacheKeyGenerator != nil {
 		options = append(options, agent.WithCacheKeyGenerator(config.CacheKeyGenerator))
-	}
-	if config.Trace != nil {
-		options = append(options, agent.WithTrace(config.Trace))
 	}
 	return agent.New(ctx, source, options...)
 }

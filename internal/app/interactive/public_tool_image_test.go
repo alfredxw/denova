@@ -29,6 +29,7 @@ import (
 	"github.com/alfredxw/denova/agent/model/providers"
 	agentstream "github.com/alfredxw/denova/agent/model/stream"
 	agentschema "github.com/alfredxw/denova/agent/schema"
+	agenttool "github.com/alfredxw/denova/agent/tool"
 	agenttools "github.com/alfredxw/denova/agent/tool/builtin"
 	"github.com/alfredxw/denova/agent/tool/permission"
 	toolresult "github.com/alfredxw/denova/agent/tool/result"
@@ -148,9 +149,25 @@ func TestProductsRecoverToolImagesAfterSourceDeletionAndColdReopen(t *testing.T)
 				if turn > 0 {
 					input = "Continue using the previously captured images."
 				}
+				localWS, err := agenttools.OpenWorkspace(workspace)
+				if err != nil {
+					t.Fatal(err)
+				}
+				fileAdapter, err := agenttools.LocalFileAdapter(localWS)
+				if err != nil {
+					t.Fatal(err)
+				}
+				readTool, err := agenttools.Read([]agenttools.ReadAdapter{fileAdapter})
+				if err != nil {
+					t.Fatal(err)
+				}
+				toolset, err := agenttool.StaticToolsIdentified(agentschema.CapabilityIdentity{Kind: "test.tool-image.tools", Version: 1}, readTool)
+				if err != nil {
+					t.Fatal(err)
+				}
 				definition := agent.Definition{
 					Key: "tool-image-product", Name: "tool-image-product", Model: model, ModelIdentity: agentschema.CapabilityIdentity{Kind: "test.tool-image", Version: 1},
-					Tools:      agenttools.Workspace(agenttools.WorkspaceConfig{Root: workspace}),
+					Tools:      toolset,
 					Permission: permission.FullAccess(), Compaction: manager, ResultProcessor: toolresult.Standard(toolresult.Policy{MaxBytes: 1024}),
 				}
 				var conversation agentchat.Conversation = agentconversation.NewSessionConversationForAgent(writing, cfg, kind)

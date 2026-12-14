@@ -13,7 +13,6 @@ import (
 	agentinteraction "github.com/alfredxw/denova/agent/lifecycle/interaction"
 	agentschema "github.com/alfredxw/denova/agent/schema"
 	agentsession "github.com/alfredxw/denova/agent/session"
-	sessionfile "github.com/alfredxw/denova/agent/session/file"
 	agenttool "github.com/alfredxw/denova/agent/tool"
 	agentpermission "github.com/alfredxw/denova/agent/tool/permission"
 )
@@ -44,11 +43,7 @@ func (source *permissionContractContext) Materialize(context.Context, agentconte
 
 func TestPermissionContractSurvivesJournalReopen(t *testing.T) {
 	ctx := t.Context()
-	root := t.TempDir()
-	store, err := sessionfile.New(root)
-	if err != nil {
-		t.Fatal(err)
-	}
+	store := agentsession.Memory()
 	tool := testToolDefinition(&functionTool{name: "inspect", run: func(context.Context, string) (string, error) {
 		t.Error("answering a suspended approval executed a tool")
 		return "unexpected", nil
@@ -78,10 +73,6 @@ func TestPermissionContractSurvivesJournalReopen(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := owner.Close(ctx); err != nil {
-		t.Fatal(err)
-	}
-	store, err = sessionfile.New(root)
-	if err != nil {
 		t.Fatal(err)
 	}
 	contextSource.unavailable = true

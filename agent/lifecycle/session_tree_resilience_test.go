@@ -12,7 +12,6 @@ import (
 	agentevent "github.com/alfredxw/denova/agent/lifecycle/event"
 	agentschema "github.com/alfredxw/denova/agent/schema"
 	agentsession "github.com/alfredxw/denova/agent/session"
-	sessionfile "github.com/alfredxw/denova/agent/session/file"
 )
 
 type interruptedTreeDiscovery struct {
@@ -135,10 +134,7 @@ func TestPartialTreePauseKeepsAdmissionClosedAfterCommitFailure(t *testing.T) {
 func TestTaskTreePauseReopenResumesParticipantsAndPendingWork(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	store, err := sessionfile.New(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	store := agentsession.Memory()
 	rootKey := agentsession.Named("tree")
 	attributes, err := ChildSessionAttributes(rootKey)
 	if err != nil {

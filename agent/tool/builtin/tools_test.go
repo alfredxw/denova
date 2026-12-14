@@ -1166,28 +1166,6 @@ func TestBuiltInToolFactoriesRejectInvalidAdapterIdentity(t *testing.T) {
 	}
 }
 
-func TestSingleRequiresExplicitStableIdentity(t *testing.T) {
-	tool, err := agenttool.InferTool("single_identity", "identity fixture", func(context.Context, struct{}) (string, error) {
-		return "ok", nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	definition := agenttool.ToolDefinition{Tool: tool, Descriptor: readDescriptor()}
-	set := Single(agentschema.CapabilityIdentity{}, definition)
-	if _, err := set.PrepareTools(context.Background(), agenttool.ToolRequest{}); err == nil {
-		t.Fatalf("Single accepted invalid identity: error=%v", err)
-	}
-	identity := agentschema.CapabilityIdentity{Kind: "test.single-identity", Version: 1, ConfigHash: "v1"}
-	set = Single(identity, definition)
-	if _, err := set.PrepareTools(context.Background(), agenttool.ToolRequest{}); err != nil {
-		t.Fatal(err)
-	}
-	if set.Identity().Kind != identity.Kind || set.Identity().Version != identity.Version || set.Identity().ConfigHash == "" {
-		t.Fatalf("Single identity = %#v", set.Identity())
-	}
-}
-
 type memoryToolArtifactStore struct {
 	content strings.Builder
 	purpose agentschema.ToolArtifactPurpose

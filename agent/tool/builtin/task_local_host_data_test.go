@@ -10,7 +10,7 @@ import (
 	"github.com/alfredxw/denova/agent"
 	agentmodel "github.com/alfredxw/denova/agent/model"
 	agentschema "github.com/alfredxw/denova/agent/schema"
-	sessionfile "github.com/alfredxw/denova/agent/session/file"
+	agentsession "github.com/alfredxw/denova/agent/session"
 )
 
 func TestLocalTasksColdResumeKeepsOriginalHostAndFollowUpUsesCurrentHost(t *testing.T) {
@@ -18,10 +18,7 @@ func TestLocalTasksColdResumeKeepsOriginalHostAndFollowUpUsesCurrentHost(t *test
 		t.Run(product, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 			defer cancel()
-			store, err := sessionfile.New(t.TempDir())
-			if err != nil {
-				t.Fatal(err)
-			}
+			store := agentsession.Memory()
 			host := func(parent string) *agent.HostData {
 				return &agent.HostData{Type: "test." + product, Version: 1, Data: json.RawMessage(`{"parent":"` + parent + `"}`)}
 			}

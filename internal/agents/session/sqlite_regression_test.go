@@ -3,6 +3,8 @@ package session
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
@@ -19,7 +21,6 @@ import (
 	agentschema "github.com/alfredxw/denova/agent/schema"
 	agentsession "github.com/alfredxw/denova/agent/session"
 	agentcanonical "github.com/alfredxw/denova/agent/session/canonical"
-	sessionfile "github.com/alfredxw/denova/agent/session/file"
 )
 
 func TestStoreBranchPreservesValidElisionAfterArtifactRewrite(t *testing.T) {
@@ -283,28 +284,47 @@ func TestMigrateV090ToSQLiteBacksUpStripsSourceHashAndIsRetryable(t *testing.T) 
 		t.Fatal(err)
 	}
 
-	// Seed v0.9.0 children/<hash>.jsonl via sessionfile.
+	// Seed v0.9.0 children/<hash>.manifest.json and <hash>.jsonl directly.
 	childKey := agentsession.Key{
 		Namespace:  "task.researcher",
 		ID:         "child-migrated",
 		Attributes: map[string]string{"agent": "researcher"},
 	}
-	childFileStore, err := sessionfile.New(filepath.Join(dir, "children"))
+	childDir := filepath.Join(dir, "children")
+	if err := os.MkdirAll(childDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	childCanonical, err := agentsession.CanonicalKey(childKey)
 	if err != nil {
 		t.Fatal(err)
 	}
-	childLog, err := childFileStore.Open(ctx, childKey)
+	childSum := sha256.Sum256([]byte(childCanonical))
+	childHex := hex.EncodeToString(childSum[:])
+	manifestBytes, err := json.Marshal(map[string]any{
+		"version":    2,
+		"key_sha256": childHex,
+		"key":        childKey,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := childLog.Append(ctx, 0, agentsession.Record{
-		Kind:    "turn.started",
-		Version: 1,
-		Data:    json.RawMessage(`{"run_id":"child-run","command_id":"child-cmd","at":"2026-09-02T00:00:00Z"}`),
-	}); err != nil {
+	if err := os.WriteFile(filepath.Join(childDir, childHex+".manifest.json"), manifestBytes, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := childLog.Close(); err != nil {
+	txBytes, err := json.Marshal(map[string]any{
+		"version": 2,
+		"start":   0,
+		"end":     1,
+		"records": []agentsession.Record{{
+			Kind:    "turn.started",
+			Version: 1,
+			Data:    json.RawMessage(`{"run_id":"child-run","command_id":"child-cmd","at":"2026-09-02T00:00:00Z"}`),
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(childDir, childHex+".jsonl"), append(txBytes, '\n'), 0o600); err != nil {
 		t.Fatal(err)
 	}
 

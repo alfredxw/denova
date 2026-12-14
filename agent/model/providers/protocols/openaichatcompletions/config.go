@@ -67,7 +67,6 @@ func (*Adapter) New(_ context.Context, config providers.ModelConfig) (agentmodel
 	}
 	compatConfig := compat.Config{
 		Model:                 cloned.Model,
-		RepairTextToolCalls:   compatibility.RepairTextToolCalls,
 		RepairInlineThinking:  compatibility.RepairInlineThinking,
 		RequestReasoningSplit: compatibility.RequestReasoningSplit,
 	}

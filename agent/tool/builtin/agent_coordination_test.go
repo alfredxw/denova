@@ -13,7 +13,6 @@ import (
 	agentevent "github.com/alfredxw/denova/agent/lifecycle/event"
 	agentschema "github.com/alfredxw/denova/agent/schema"
 	agentsession "github.com/alfredxw/denova/agent/session"
-	filesession "github.com/alfredxw/denova/agent/session/file"
 )
 
 func TestAgentControlsKeepRunIdentityAndReceipts(t *testing.T) {
@@ -84,10 +83,7 @@ func TestAgentControlsKeepRunIdentityAndReceipts(t *testing.T) {
 
 func TestListAgentsReplaysWithoutWriterLeaseAndPagesWithinScope(t *testing.T) {
 	ctx := t.Context()
-	store, err := filesession.New(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	store := agentsession.Memory()
 	owner := newTaskAgent(t, store, &taskModel{responses: []*agentschema.Message{agentschema.AssistantMessage("one", nil), agentschema.AssistantMessage("two", nil)}})
 	executor := newTaskExecutor(t, owner)
 	for _, id := range []string{"one", "two"} {

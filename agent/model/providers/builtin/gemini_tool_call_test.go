@@ -17,7 +17,6 @@ import (
 	"github.com/alfredxw/denova/agent/model/providers/builtin"
 	agentschema "github.com/alfredxw/denova/agent/schema"
 	agentsession "github.com/alfredxw/denova/agent/session"
-	sessionfile "github.com/alfredxw/denova/agent/session/file"
 	agenttool "github.com/alfredxw/denova/agent/tool"
 	"github.com/alfredxw/denova/agent/tool/permission"
 	"google.golang.org/genai"
@@ -172,11 +171,7 @@ func TestGeminiToolLoopPreservesSignaturesAcrossReopen(t *testing.T) {
 				}
 				config := providers.ModelConfig{Provider: providers.ProviderGoogle, Protocol: protocol, APIKey: "test-key", Model: "gemini-3.1-pro-preview", BaseURL: server.URL, HTTPClient: server.Client()}
 				definition := agent.Definition{Name: "gemini", Model: builtin.Model(config), Tools: tools, Permission: permission.FullAccess()}
-				root := t.TempDir()
-				store, err := sessionfile.New(root)
-				if err != nil {
-					t.Fatal(err)
-				}
+				store := agentsession.Memory()
 				owner, err := agent.New(ctx, definition, agent.WithSessionStore(store))
 				if err != nil {
 					t.Fatal(err)
@@ -200,10 +195,6 @@ func TestGeminiToolLoopPreservesSignaturesAcrossReopen(t *testing.T) {
 						t.Fatal(err)
 					}
 					if err := owner.Close(ctx); err != nil {
-						t.Fatal(err)
-					}
-					store, err = sessionfile.New(root)
-					if err != nil {
 						t.Fatal(err)
 					}
 					definition.Model = builtin.Model(config)
