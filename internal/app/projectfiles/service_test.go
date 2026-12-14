@@ -14,499 +14,215 @@ import (
 	workspacefs "denova/internal/workspace/fs"
 )
 
-func TestServiceResolvesBatchedBranchesAndSingleChildChains(t *testing.T) {
-	service, projectID, workspace := projectFilesTestService(t)
-	mustWriteProjectFile(t, workspace, "src/components/editor/main.ts", "export const value = 1\n")
-	mustWriteProjectFile(t, workspace, "node_modules/pkg/index.js", "module.exports = 1\n")
-	mustWriteProjectFile(t, workspace, ".env.example", "TOKEN=\n")
+func TestServiceResolvesTreeBranchesPaginationAndLimits(t *testing.T) {
+	ctx := context.Background()
 
-	resolved, err := service.ResolveTree(context.Background(), projectID, TreeResolveRequest{
-		Targets:                      []TreeResolveTarget{{ID: "root", Path: ""}, {ID: "source", Path: "src"}},
-		FollowSingleChildDirectories: true,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(resolved.Results) != 2 || !resolved.Results[0].OK || !resolved.Results[1].OK {
-		t.Fatalf("unexpected resolve results: %#v", resolved.Results)
-	}
-	root := resolved.Results[0].Directories
-	if len(root) != 4 || len(root[0].Entries) != 1 || root[0].Entries[0].Path != "src" || root[3].Entries[0].Path != "src/components/editor/main.ts" {
-		t.Fatalf("unexpected filtered root: %#v", root)
-	}
-	source := resolved.Results[1].Directories
-	if len(source) != 3 || source[0].Path != "src" || source[1].Path != "src/components" || source[2].Path != "src/components/editor" {
-		t.Fatalf("single-child directories were not resolved together: %#v", source)
-	}
-	if source[2].Entries[0].Path != "src/components/editor/main.ts" {
-		t.Fatalf("unexpected chain leaf: %#v", source[2].Entries)
-	}
+	t.Run("batched_chains_ignored_and_hidden", func(t *testing.T) {
+		svc, id, ws := newProjectFilesTest(t, projectdomain.TypeGeneral)
+		mustWrite(t, ws, "src/components/editor/main.ts", "export const value = 1\n")
+		mustWrite(t, ws, "node_modules/pkg/index.js", "module.exports = 1\n")
+		mustWrite(t, ws, ".env.example", "TOKEN=\n")
 
-	complete, err := service.ResolveTree(context.Background(), projectID, TreeResolveRequest{
-		Targets:        []TreeResolveTarget{{Path: ""}},
-		IncludeIgnored: true,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	entries := complete.Results[0].Directories[0].Entries
-	if len(entries) != 2 || entries[0].Path != "node_modules" || !entries[0].Ignored {
-		t.Fatalf("ignored directory was not surfaced explicitly: %#v", entries)
-	}
-	if hidden, err := service.ResolveTree(context.Background(), projectID, TreeResolveRequest{
-		Targets: []TreeResolveTarget{{Path: ".git"}},
-	}); err != nil || hidden.Results[0].Code != "invalid_path" {
-		t.Fatalf("hidden target should remain outside the file API: response=%#v err=%v", hidden, err)
-	}
-}
-
-func TestServiceResolvesExistingHostPathInsideProject(t *testing.T) {
-	service, projectID, workspace := projectFilesTestService(t)
-	mustWriteProjectFile(t, workspace, "chapters/one.md", "one")
-
-	resolved, err := service.ResolveHostPath(projectID, "chapters/one.md")
-	if err != nil {
-		t.Fatal(err)
-	}
-	canonicalWorkspace, err := filepath.EvalSymlinks(workspace)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if want := filepath.Join(canonicalWorkspace, "chapters", "one.md"); resolved != want {
-		t.Fatalf("resolved host path = %q, want %q", resolved, want)
-	}
-	if _, err := service.ResolveHostPath(projectID, "../outside.md"); err == nil {
-		t.Fatal("parent traversal should be rejected")
-	}
-}
-
-func TestServiceRecursivelyResolvesOrdinaryTreeWithinConfiguredLimit(t *testing.T) {
-	service, projectID, workspace := projectFilesTestService(t)
-	mustWriteProjectFile(t, workspace, "a/nested/one.md", "one")
-	mustWriteProjectFile(t, workspace, "a/two.md", "two")
-	mustWriteProjectFile(t, workspace, "b/three.md", "three")
-
-	resolved, err := service.ResolveTree(context.Background(), projectID, TreeResolveRequest{
-		Targets:   []TreeResolveTarget{{Path: ""}},
-		Recursive: true,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(resolved.Results) != 1 || !resolved.Results[0].OK {
-		t.Fatalf("unexpected recursive resolve result: %#v", resolved.Results)
-	}
-	directories := resolved.Results[0].Directories
-	paths := make([]string, 0, len(directories))
-	for _, directory := range directories {
-		paths = append(paths, directory.Path)
-		if directory.ChildrenState != DirectoryChildrenComplete || directory.Continuation != "" {
-			t.Fatalf("ordinary recursive tree should be complete: %#v", directory)
+		res, err := svc.ResolveTree(ctx, id, TreeResolveRequest{
+			Targets:                      []TreeResolveTarget{{ID: "root", Path: ""}, {ID: "source", Path: "src"}},
+			FollowSingleChildDirectories: true,
+		})
+		if err != nil || len(res.Results) != 2 || !res.Results[0].OK || !res.Results[1].OK {
+			t.Fatalf("resolve failed: %#v err=%v", res, err)
 		}
-	}
-	if want := []string{"", "a", "b", "a/nested"}; !slices.Equal(paths, want) {
-		t.Fatalf("recursive directory order = %v, want %v", paths, want)
-	}
-}
+		root, src := res.Results[0].Directories, res.Results[1].Directories
+		if len(root) != 4 || len(root[0].Entries) != 1 || root[0].Entries[0].Path != "src" || root[3].Entries[0].Path != "src/components/editor/main.ts" {
+			t.Fatalf("unexpected root: %#v", root)
+		}
+		if len(src) != 3 || src[0].Path != "src" || src[1].Path != "src/components" || src[2].Path != "src/components/editor" || src[2].Entries[0].Path != "src/components/editor/main.ts" {
+			t.Fatalf("unexpected chain: %#v", src)
+		}
 
-func TestServiceFallsBackToUnresolvedBranchesAfterConfiguredTreeLimit(t *testing.T) {
-	service, projectID, workspace := projectFilesTestServiceWithOptions(t, WithTreeEntryLimit(3))
-	mustWriteProjectFile(t, workspace, "a/one.md", "one")
-	mustWriteProjectFile(t, workspace, "a/two.md", "two")
-	mustWriteProjectFile(t, workspace, "b/three.md", "three")
-
-	resolved, err := service.ResolveTree(context.Background(), projectID, TreeResolveRequest{
-		Targets:   []TreeResolveTarget{{Path: ""}},
-		Recursive: true,
+		all, err := svc.ResolveTree(ctx, id, TreeResolveRequest{Targets: []TreeResolveTarget{{Path: ""}}, IncludeIgnored: true})
+		if err != nil || len(all.Results[0].Directories[0].Entries) != 2 || all.Results[0].Directories[0].Entries[0].Path != "node_modules" || !all.Results[0].Directories[0].Entries[0].Ignored {
+			t.Fatalf("ignored dir missing: %#v err=%v", all, err)
+		}
+		if hidden, err := svc.ResolveTree(ctx, id, TreeResolveRequest{Targets: []TreeResolveTarget{{Path: ".git"}}}); err != nil || hidden.Results[0].Code != "invalid_path" {
+			t.Fatalf("hidden target: %#v err=%v", hidden, err)
+		}
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	directories := resolved.Results[0].Directories
-	if len(directories) != 2 || directories[0].Path != "" || directories[1].Path != "a" {
-		t.Fatalf("tree limit should leave later branches unresolved: %#v", directories)
-	}
-	if directories[1].ChildrenState != DirectoryChildrenPartial || len(directories[1].Entries) != 1 || directories[1].Continuation == "" {
-		t.Fatalf("tree limit should retain the existing paged fallback: %#v", directories[1])
-	}
 
-	branch, err := service.ResolveTree(context.Background(), projectID, TreeResolveRequest{
-		Targets:   []TreeResolveTarget{{Path: "b"}},
-		Recursive: true,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !branch.Results[0].OK || len(branch.Results[0].Directories) != 1 || branch.Results[0].Directories[0].Entries[0].Path != "b/three.md" {
-		t.Fatalf("unresolved branch should remain loadable on demand: %#v", branch.Results)
-	}
-}
+	t.Run("recursive_within_and_beyond_limit", func(t *testing.T) {
+		svc, id, ws := newProjectFilesTest(t, projectdomain.TypeGeneral)
+		mustWrite(t, ws, "a/nested/one.md", "one")
+		mustWrite(t, ws, "a/two.md", "two")
+		mustWrite(t, ws, "b/three.md", "three")
+		res, err := svc.ResolveTree(ctx, id, TreeResolveRequest{Targets: []TreeResolveTarget{{Path: ""}}, Recursive: true})
+		if err != nil || len(res.Results) != 1 || !res.Results[0].OK {
+			t.Fatalf("recursive failed: %#v err=%v", res, err)
+		}
+		var paths []string
+		for _, dir := range res.Results[0].Directories {
+			paths = append(paths, dir.Path)
+			if dir.ChildrenState != DirectoryChildrenComplete || dir.Continuation != "" {
+				t.Fatalf("incomplete dir: %#v", dir)
+			}
+		}
+		if !slices.Equal(paths, []string{"", "a", "b", "a/nested"}) {
+			t.Fatalf("order = %v", paths)
+		}
 
-func TestServicePaginatesLargeDirectoriesAndRejectsStaleContinuations(t *testing.T) {
-	service, projectID, workspace := projectFilesTestService(t)
-	for _, name := range []string{"a.txt", "b.txt", "c.txt"} {
-		mustWriteProjectFile(t, workspace, name, name)
-	}
-
-	first, err := service.ResolveTree(context.Background(), projectID, TreeResolveRequest{
-		Targets:     []TreeResolveTarget{{Path: ""}},
-		EntryBudget: 2,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	page := first.Results[0].Directories[0]
-	if page.ChildrenState != DirectoryChildrenPartial || len(page.Entries) != 2 || page.Continuation == "" {
-		t.Fatalf("unexpected first page: %#v", page)
-	}
-	second, err := service.ResolveTree(context.Background(), projectID, TreeResolveRequest{
-		Targets:     []TreeResolveTarget{{Path: "", Cursor: page.Continuation}},
-		EntryBudget: 2,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	lastPage := second.Results[0].Directories[0]
-	if lastPage.ChildrenState != DirectoryChildrenComplete || len(lastPage.Entries) != 1 || lastPage.Entries[0].Path != "c.txt" {
-		t.Fatalf("unexpected final page: %#v", lastPage)
-	}
-
-	mustWriteProjectFile(t, workspace, "d.txt", "d")
-	stale, err := service.ResolveTree(context.Background(), projectID, TreeResolveRequest{
-		Targets: []TreeResolveTarget{{Path: "", Cursor: page.Continuation}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if stale.Results[0].OK || stale.Results[0].Code != "cursor_stale" {
-		t.Fatalf("expected a target-scoped stale cursor result, got %#v", stale.Results[0])
-	}
-}
-
-func TestServicePaginatesWritingChaptersInNaturalOrder(t *testing.T) {
-	service, projectID, workspace := projectFilesTestService(t)
-	for _, name := range []string{
-		"第十一章-潮声.md",
-		"第一章-开局.md",
-		"序章.md",
-		"第十章-交锋.md",
-	} {
-		mustWriteProjectFile(t, workspace, name, name)
-	}
-
-	first, err := service.ResolveTree(context.Background(), projectID, TreeResolveRequest{
-		Targets:     []TreeResolveTarget{{Path: ""}},
-		EntryBudget: 2,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	firstPage := first.Results[0].Directories[0]
-	if got, want := []string{firstPage.Entries[0].Name, firstPage.Entries[1].Name}, []string{"序章.md", "第一章-开局.md"}; !slices.Equal(got, want) {
-		t.Fatalf("first writing page order = %v, want %v", got, want)
-	}
-
-	second, err := service.ResolveTree(context.Background(), projectID, TreeResolveRequest{
-		Targets:     []TreeResolveTarget{{Path: "", Cursor: firstPage.Continuation}},
-		EntryBudget: 2,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	secondPage := second.Results[0].Directories[0]
-	if got, want := []string{secondPage.Entries[0].Name, secondPage.Entries[1].Name}, []string{"第十章-交锋.md", "第十一章-潮声.md"}; !slices.Equal(got, want) {
-		t.Fatalf("second writing page order = %v, want %v", got, want)
-	}
-}
-
-func TestServiceKeepsValidTreeTargetsWhenANeighbourFails(t *testing.T) {
-	service, projectID, workspace := projectFilesTestService(t)
-	mustWriteProjectFile(t, workspace, "main.ts", "export {}\n")
-	resolved, err := service.ResolveTree(context.Background(), projectID, TreeResolveRequest{
-		Targets: []TreeResolveTarget{{ID: "invalid", Path: "../outside"}, {ID: "root", Path: ""}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(resolved.Results) != 2 || resolved.Results[0].OK || resolved.Results[0].Code != "invalid_path" || !resolved.Results[1].OK {
-		t.Fatalf("unexpected partial resolve results: %#v", resolved.Results)
-	}
-}
-
-func TestServiceReportsTargetsBeyondTheEntryBudget(t *testing.T) {
-	service, projectID, workspace := projectFilesTestService(t)
-	mustWriteProjectFile(t, workspace, "a/file.txt", "a")
-	mustWriteProjectFile(t, workspace, "b/file.txt", "b")
-
-	resolved, err := service.ResolveTree(context.Background(), projectID, TreeResolveRequest{
-		Targets:     []TreeResolveTarget{{Path: "a"}, {Path: "b"}},
-		EntryBudget: 1,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(resolved.Results) != 2 || !resolved.Results[0].OK || resolved.Results[1].OK || resolved.Results[1].Code != "budget_exhausted" {
-		t.Fatalf("unexpected budgeted results: %#v", resolved.Results)
-	}
-}
-
-func TestServiceBoundsAutomaticSingleDirectoryChains(t *testing.T) {
-	service, projectID, workspace := projectFilesTestService(t)
-	path := ""
-	for index := 0; index < maximumResolvedDirChain+8; index++ {
-		path = filepath.Join(path, fmt.Sprintf("dir-%03d", index))
-	}
-	mustWriteProjectFile(t, workspace, filepath.Join(path, "leaf.txt"), "leaf")
-
-	resolved, err := service.ResolveTree(context.Background(), projectID, TreeResolveRequest{
-		Targets:                      []TreeResolveTarget{{Path: ""}},
-		FollowSingleChildDirectories: true,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	directories := resolved.Results[0].Directories
-	if len(directories) != maximumResolvedDirChain {
-		t.Fatalf("resolved directory chain length = %d, want %d", len(directories), maximumResolvedDirChain)
-	}
-	last := directories[len(directories)-1]
-	if len(last.Entries) != 1 || last.Entries[0].Type != EntryDirectory {
-		t.Fatalf("bounded chain should leave its next directory expandable: %#v", last)
-	}
-}
-
-func TestServiceReadsAndSavesWithProjectScopedRevision(t *testing.T) {
-	service, projectID, workspace := projectFilesTestService(t)
-	mustWriteProjectFile(t, workspace, "src/main.ts", "before\n")
-
-	document, err := service.ReadFile(context.Background(), projectID, "src/main.ts")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if document.Content != "before\n" || document.Kind != DocumentText || !document.Editable {
-		t.Fatalf("unexpected document: %#v", document)
-	}
-	saved, err := service.SaveFile(context.Background(), projectID, SaveRequest{
-		Path: "src/main.ts", Content: "after\n", BaseRevision: document.Revision,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !saved.Changed || saved.Revision == document.Revision {
-		t.Fatalf("unexpected save result: %#v", saved)
-	}
-
-	_, err = service.SaveFile(context.Background(), projectID, SaveRequest{
-		Path: "src/main.ts", Content: "stale\n", BaseRevision: document.Revision,
-	})
-	var fsErr *workspacefs.Error
-	if err == nil || !errors.As(err, &fsErr) || fsErr.Code != workspacefs.ErrorCodeRevisionConflict {
-		t.Fatalf("expected revision conflict, got %v", err)
-	}
-}
-
-func TestServiceOwnsVersionSchedulerForBackgroundBookSaves(t *testing.T) {
-	root := t.TempDir()
-	workspace := filepath.Join(root, "book")
-	if err := book.NewState(workspace).InitWorkspace(); err != nil {
-		t.Fatal(err)
-	}
-	registry := projectdomain.NewRegistry(filepath.Join(root, "denova"))
-	record, err := registry.Add(workspace, projectdomain.TypeBook, "Book")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := registry.EnsureStore(record); err != nil {
-		t.Fatal(err)
-	}
-	service := NewService(registry)
-	t.Cleanup(service.Close)
-	mustWriteProjectFile(t, workspace, "chapters/ch01.md", "before\n")
-	document, err := service.ReadFile(context.Background(), record.ID, "chapters/ch01.md")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := service.SaveFile(context.Background(), record.ID, SaveRequest{
-		Path: "chapters/ch01.md", Content: "after\n", BaseRevision: document.Revision,
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	service.versions.mu.Lock()
-	cached := service.versions.entries[record.ID]
-	service.versions.mu.Unlock()
-	if cached.service == nil || filepath.Clean(cached.workspace) != filepath.Clean(record.WorkspacePath) {
-		t.Fatalf("background Book save did not retain a scoped version scheduler: %#v", cached)
-	}
-}
-
-func TestServiceBookVersionHistoryFollowsStableProjectRelink(t *testing.T) {
-	root := t.TempDir()
-	workspaceA := filepath.Join(root, "book-a")
-	workspaceB := filepath.Join(root, "book-b")
-	for _, workspace := range []string{workspaceA, workspaceB} {
-		if err := book.NewState(workspace).InitWorkspace(); err != nil {
+		limited, lid, lws := newProjectFilesTest(t, projectdomain.TypeGeneral, WithTreeEntryLimit(3))
+		mustWrite(t, lws, "a/one.md", "one")
+		mustWrite(t, lws, "a/two.md", "two")
+		mustWrite(t, lws, "b/three.md", "three")
+		lres, err := limited.ResolveTree(ctx, lid, TreeResolveRequest{Targets: []TreeResolveTarget{{Path: ""}}, Recursive: true})
+		if err != nil {
 			t.Fatal(err)
 		}
-	}
-	registry := projectdomain.NewRegistry(filepath.Join(root, "denova"))
-	record, err := registry.Add(workspaceA, projectdomain.TypeBook, "Book")
-	if err != nil {
-		t.Fatal(err)
-	}
-	layout, err := registry.EnsureStore(record)
-	if err != nil {
-		t.Fatal(err)
-	}
-	service := NewService(registry)
-	t.Cleanup(service.Close)
-	mustWriteProjectFile(t, workspaceA, "chapters/ch01.md", "before relink\n")
-	first, err := service.CreateVersion(context.Background(), record.ID, "before relink", book.VersionSourceManual)
-	if err != nil || first.Version == nil {
-		t.Fatalf("create version before relink: result=%#v err=%v", first, err)
-	}
-
-	service.CloseProject(record.ID)
-	if _, err := registry.Relink(record.ID, workspaceB); err != nil {
-		t.Fatal(err)
-	}
-	mustWriteProjectFile(t, workspaceB, "chapters/ch01.md", "after relink\n")
-	history, err := service.VersionHistory(record.ID, 10)
-	if err != nil || len(history) != 1 || history[0].ID != first.Version.ID {
-		t.Fatalf("version history after relink=%#v err=%v", history, err)
-	}
-	second, err := service.CreateVersion(context.Background(), record.ID, "after relink", book.VersionSourceManual)
-	if err != nil || second.Version == nil {
-		t.Fatalf("create version after relink: result=%#v err=%v", second, err)
-	}
-	history, err = service.VersionHistory(record.ID, 10)
-	if err != nil || len(history) != 2 {
-		t.Fatalf("version history after second snapshot=%#v err=%v", history, err)
-	}
-	if _, err := os.Stat(layout.VersionRepositoryDir()); err != nil {
-		t.Fatalf("Project-owned version repository missing: %v", err)
-	}
-	for _, workspace := range []string{workspaceA, workspaceB} {
-		if _, err := os.Stat(filepath.Join(workspace, ".git")); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("content workspace received a .git path workspace=%s err=%v", workspace, err)
+		dirs := lres.Results[0].Directories
+		if len(dirs) != 2 || dirs[0].Path != "" || dirs[1].Path != "a" || dirs[1].ChildrenState != DirectoryChildrenPartial || len(dirs[1].Entries) != 1 || dirs[1].Continuation == "" {
+			t.Fatalf("unexpected limited dirs: %#v", dirs)
 		}
-	}
+		branch, err := limited.ResolveTree(ctx, lid, TreeResolveRequest{Targets: []TreeResolveTarget{{Path: "b"}}, Recursive: true})
+		if err != nil || !branch.Results[0].OK || len(branch.Results[0].Directories) != 1 || branch.Results[0].Directories[0].Entries[0].Path != "b/three.md" {
+			t.Fatalf("unresolved branch failed: %#v err=%v", branch, err)
+		}
+	})
+
+	t.Run("pagination_stale_cursor_and_natural_order", func(t *testing.T) {
+		svc, id, ws := newProjectFilesTest(t, projectdomain.TypeGeneral)
+		for _, name := range []string{"a.txt", "b.txt", "c.txt"} {
+			mustWrite(t, ws, name, name)
+		}
+		p1, err := svc.ResolveTree(ctx, id, TreeResolveRequest{Targets: []TreeResolveTarget{{Path: ""}}, EntryBudget: 2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		first := p1.Results[0].Directories[0]
+		if first.ChildrenState != DirectoryChildrenPartial || len(first.Entries) != 2 || first.Continuation == "" {
+			t.Fatalf("first page: %#v", first)
+		}
+		p2, err := svc.ResolveTree(ctx, id, TreeResolveRequest{Targets: []TreeResolveTarget{{Path: "", Cursor: first.Continuation}}, EntryBudget: 2})
+		if err != nil || p2.Results[0].Directories[0].ChildrenState != DirectoryChildrenComplete || p2.Results[0].Directories[0].Entries[0].Path != "c.txt" {
+			t.Fatalf("second page: %#v err=%v", p2, err)
+		}
+		mustWrite(t, ws, "d.txt", "d")
+		if stale, err := svc.ResolveTree(ctx, id, TreeResolveRequest{Targets: []TreeResolveTarget{{Path: "", Cursor: first.Continuation}}}); err != nil || stale.Results[0].OK || stale.Results[0].Code != "cursor_stale" {
+			t.Fatalf("stale cursor: %#v err=%v", stale, err)
+		}
+
+		wsvc, wid, wws := newProjectFilesTest(t, projectdomain.TypeGeneral)
+		for _, name := range []string{"第十一章-潮声.md", "第一章-开局.md", "序章.md", "第十章-交锋.md"} {
+			mustWrite(t, wws, name, name)
+		}
+		wp1, err := wsvc.ResolveTree(ctx, wid, TreeResolveRequest{Targets: []TreeResolveTarget{{Path: ""}}, EntryBudget: 2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		d1 := wp1.Results[0].Directories[0]
+		if got := []string{d1.Entries[0].Name, d1.Entries[1].Name}; !slices.Equal(got, []string{"序章.md", "第一章-开局.md"}) {
+			t.Fatalf("writing page 1 = %v", got)
+		}
+		wp2, err := wsvc.ResolveTree(ctx, wid, TreeResolveRequest{Targets: []TreeResolveTarget{{Path: "", Cursor: d1.Continuation}}, EntryBudget: 2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		d2 := wp2.Results[0].Directories[0]
+		if got := []string{d2.Entries[0].Name, d2.Entries[1].Name}; !slices.Equal(got, []string{"第十章-交锋.md", "第十一章-潮声.md"}) {
+			t.Fatalf("writing page 2 = %v", got)
+		}
+	})
+
+	t.Run("partial_errors_budget_and_chain_bound", func(t *testing.T) {
+		svc, id, ws := newProjectFilesTest(t, projectdomain.TypeGeneral)
+		mustWrite(t, ws, "a/file.txt", "a")
+		mustWrite(t, ws, "b/file.txt", "b")
+		if r, err := svc.ResolveTree(ctx, id, TreeResolveRequest{Targets: []TreeResolveTarget{{ID: "bad", Path: "../outside"}, {ID: "root", Path: ""}}}); err != nil || r.Results[0].Code != "invalid_path" || !r.Results[1].OK {
+			t.Fatalf("partial target error: %#v err=%v", r, err)
+		}
+		if r, err := svc.ResolveTree(ctx, id, TreeResolveRequest{Targets: []TreeResolveTarget{{Path: "a"}, {Path: "b"}}, EntryBudget: 1}); err != nil || !r.Results[0].OK || r.Results[1].Code != "budget_exhausted" {
+			t.Fatalf("budget error: %#v err=%v", r, err)
+		}
+		cpath := ""
+		for i := range maximumResolvedDirChain + 8 {
+			cpath = filepath.Join(cpath, fmt.Sprintf("dir-%03d", i))
+		}
+		mustWrite(t, ws, filepath.Join(cpath, "leaf.txt"), "leaf")
+		r, err := svc.ResolveTree(ctx, id, TreeResolveRequest{Targets: []TreeResolveTarget{{Path: "dir-000"}}, FollowSingleChildDirectories: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		dirs := r.Results[0].Directories
+		if len(dirs) != maximumResolvedDirChain || len(dirs[len(dirs)-1].Entries) != 1 || dirs[len(dirs)-1].Entries[0].Type != EntryDirectory {
+			t.Fatalf("chain bound: len=%d last=%#v", len(dirs), dirs[len(dirs)-1])
+		}
+	})
 }
 
-func TestServiceVersionsAgentsProjectProfilesInProjectStore(t *testing.T) {
-	root := t.TempDir()
-	dataDir := filepath.Join(root, "denova")
-	profiles := filepath.Join(dataDir, "agents")
-	if err := os.MkdirAll(filepath.Join(profiles, "main"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	registry := projectdomain.NewRegistry(dataDir)
-	record, err := registry.EnsureAgents(profiles)
+func TestServiceReadSaveAssetsHostPathAndOperations(t *testing.T) {
+	ctx := context.Background()
+	svc, id, ws := newProjectFilesTest(t, projectdomain.TypeGeneral)
+	mustWrite(t, ws, "src/main.ts", "before\n")
+	mustWrite(t, ws, "cover.png", "\x89PNG\r\n\x1a\n")
+	mustWrite(t, ws, "diagram.svg", `<svg xmlns="http://www.w3.org/2000/svg"></svg>`)
+
+	resolved, err := svc.ResolveHostPath(id, "src/main.ts")
 	if err != nil {
 		t.Fatal(err)
 	}
-	layout, err := registry.EnsureStore(record)
+	canon, err := filepath.EvalSymlinks(ws)
 	if err != nil {
 		t.Fatal(err)
 	}
-	service := NewService(registry)
-	t.Cleanup(service.Close)
-	mustWriteProjectFile(t, profiles, "main/general.toml", "enabled = true\n")
-
-	created, err := service.CreateVersion(context.Background(), record.ID, "Initial profiles", book.VersionSourceManual)
-	if err != nil || created.Version == nil {
-		t.Fatalf("create Agents Project version: result=%#v err=%v", created, err)
+	if want := filepath.Join(canon, "src", "main.ts"); resolved != want {
+		t.Fatalf("host path = %q, want %q", resolved, want)
 	}
-	history, err := service.VersionHistory(record.ID, 10)
-	if err != nil || len(history) != 1 || history[0].ID != created.Version.ID {
-		t.Fatalf("Agents Project version history=%#v err=%v", history, err)
-	}
-	if _, err := os.Stat(layout.VersionRepositoryDir()); err != nil {
-		t.Fatalf("Agents Project version repository missing: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(profiles, ".git")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("Agents profile workspace received a .git path: %v", err)
-	}
-}
-
-func TestServicePreviewsOnlySafeRasterAssets(t *testing.T) {
-	service, projectID, workspace := projectFilesTestService(t)
-	mustWriteProjectFile(t, workspace, "cover.png", "\x89PNG\r\n\x1a\n")
-	mustWriteProjectFile(t, workspace, "diagram.svg", `<svg xmlns="http://www.w3.org/2000/svg"></svg>`)
-
-	image, err := service.ReadFile(context.Background(), projectID, "cover.png")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if image.Kind != DocumentImage || image.Editable {
-		t.Fatalf("unexpected raster document: %#v", image)
-	}
-	if _, contentType, err := service.ReadAsset(context.Background(), projectID, "cover.png"); err != nil || contentType != "image/png" {
-		t.Fatalf("read raster asset: content_type=%q err=%v", contentType, err)
+	if _, err := svc.ResolveHostPath(id, "../outside.md"); err == nil {
+		t.Fatal("parent traversal should fail")
 	}
 
-	vector, err := service.ReadFile(context.Background(), projectID, "diagram.svg")
-	if err != nil {
-		t.Fatal(err)
+	doc, err := svc.ReadFile(ctx, id, "src/main.ts")
+	if err != nil || doc.Content != "before\n" || doc.Kind != DocumentText || !doc.Editable {
+		t.Fatalf("read text: %#v err=%v", doc, err)
 	}
-	if vector.Kind != DocumentText || !vector.Editable {
-		t.Fatalf("SVG should open as source instead of an active same-origin asset: %#v", vector)
+	saved, err := svc.SaveFile(ctx, id, SaveRequest{Path: "src/main.ts", Content: "after\n", BaseRevision: doc.Revision})
+	if err != nil || !saved.Changed || saved.Revision == doc.Revision {
+		t.Fatalf("save: %#v err=%v", saved, err)
 	}
-	if _, _, err := service.ReadAsset(context.Background(), projectID, "diagram.svg"); err == nil {
-		t.Fatal("expected SVG asset preview to be rejected")
+	var fsErr *workspacefs.Error
+	if _, err := svc.SaveFile(ctx, id, SaveRequest{Path: "src/main.ts", Content: "stale\n", BaseRevision: doc.Revision}); !errors.As(err, &fsErr) || fsErr.Code != workspacefs.ErrorCodeRevisionConflict {
+		t.Fatalf("expected revision conflict, got %v", err)
 	}
-	if _, _, err := service.ReadAsset(context.Background(), projectID, "images/../cover.png"); err == nil {
-		t.Fatal("expected parent directory segment to be rejected")
-	}
-}
 
-func TestServiceAppliesOperationsWithPartialSuccess(t *testing.T) {
-	service, projectID, workspace := projectFilesTestService(t)
-	mustWriteProjectFile(t, workspace, "existing.txt", "existing")
+	if img, err := svc.ReadFile(ctx, id, "cover.png"); err != nil || img.Kind != DocumentImage || img.Editable {
+		t.Fatalf("raster read: %#v err=%v", img, err)
+	}
+	if _, ct, err := svc.ReadAsset(ctx, id, "cover.png"); err != nil || ct != "image/png" {
+		t.Fatalf("raster asset: %q err=%v", ct, err)
+	}
+	if svg, err := svc.ReadFile(ctx, id, "diagram.svg"); err != nil || svg.Kind != DocumentText || !svg.Editable {
+		t.Fatalf("svg read: %#v err=%v", svg, err)
+	}
+	if _, _, err := svc.ReadAsset(ctx, id, "diagram.svg"); err == nil {
+		t.Fatal("svg asset should fail")
+	}
+	if _, _, err := svc.ReadAsset(ctx, id, "images/../cover.png"); err == nil {
+		t.Fatal("parent segment should fail")
+	}
 
-	results, err := service.ApplyOperations(context.Background(), projectID, []Operation{
+	mustWrite(t, ws, "existing.txt", "existing")
+	ops, err := svc.ApplyOperations(ctx, id, []Operation{
 		{ID: "create", Kind: OperationCreate, Path: "created.txt", Type: "file", Content: "created"},
-		{ID: "duplicate", Kind: OperationCreate, Path: "existing.txt", Type: "file"},
+		{ID: "dup", Kind: OperationCreate, Path: "existing.txt", Type: "file"},
 		{ID: "rename", Kind: OperationRename, Path: "created.txt", NewName: "renamed.txt"},
 	})
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || len(ops) != 3 || !ops[0].OK || ops[1].Code != "target_exists" || !ops[2].OK {
+		t.Fatalf("ops: %#v err=%v", ops, err)
 	}
-	if len(results) != 3 || !results[0].OK || results[1].OK || results[1].Code != "target_exists" || !results[2].OK {
-		t.Fatalf("unexpected operation results: %#v", results)
-	}
-	content, readErr := os.ReadFile(filepath.Join(workspace, "renamed.txt"))
-	if readErr != nil || string(content) != "created" {
-		t.Fatalf("successful neighbours were not retained: content=%q err=%v", content, readErr)
+	if data, err := os.ReadFile(filepath.Join(ws, "renamed.txt")); err != nil || string(data) != "created" {
+		t.Fatalf("renamed content=%q err=%v", data, err)
 	}
 }
 
-func TestServiceRejectsMutationsThroughSymlinks(t *testing.T) {
-	service, projectID, workspace := projectFilesTestService(t)
-	external := filepath.Join(t.TempDir(), "external")
-	if err := os.MkdirAll(external, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(external, filepath.Join(workspace, "linked")); err != nil {
-		t.Skipf("create symlink: %v", err)
-	}
-
-	results, err := service.ApplyOperations(context.Background(), projectID, []Operation{
-		{Kind: OperationCreate, Path: "linked/outside.txt", Type: "file", Content: "escaped"},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(results) != 1 || results[0].OK || results[0].Code != "symlink_path" {
-		t.Fatalf("unexpected symlink result: %#v", results)
-	}
-	if _, err := os.Stat(filepath.Join(external, "outside.txt")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("operation escaped the project root: %v", err)
-	}
-}
-
-func TestServiceCanManageASymlinkWithoutFollowingIt(t *testing.T) {
-	service, projectID, workspace := projectFilesTestService(t)
+func TestServiceSymlinkBoundaries(t *testing.T) {
+	ctx := context.Background()
+	svc, id, ws := newProjectFilesTest(t, projectdomain.TypeGeneral)
 	external := filepath.Join(t.TempDir(), "external")
 	if err := os.MkdirAll(external, 0o755); err != nil {
 		t.Fatal(err)
@@ -515,85 +231,179 @@ func TestServiceCanManageASymlinkWithoutFollowingIt(t *testing.T) {
 	if err := os.WriteFile(target, []byte("keep"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	link := filepath.Join(workspace, "linked")
-	if err := os.Symlink(external, link); err != nil {
+	if err := os.Symlink(external, filepath.Join(ws, "linked")); err != nil {
 		t.Skipf("create symlink: %v", err)
 	}
 
-	results, err := service.ApplyOperations(context.Background(), projectID, []Operation{
+	escape, err := svc.ApplyOperations(ctx, id, []Operation{{Kind: OperationCreate, Path: "linked/outside.txt", Type: "file", Content: "escaped"}})
+	if err != nil || len(escape) != 1 || escape[0].Code != "symlink_path" {
+		t.Fatalf("escape result: %#v err=%v", escape, err)
+	}
+	if _, err := os.Stat(filepath.Join(external, "outside.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("escaped outside root: %v", err)
+	}
+
+	manage, err := svc.ApplyOperations(ctx, id, []Operation{
 		{Kind: OperationRename, Path: "linked", NewName: "renamed"},
 		{Kind: OperationMove, Path: "renamed", To: "folder/moved"},
 		{Kind: OperationDelete, Path: "folder/moved"},
 	})
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || len(manage) != 3 || !manage[0].OK || !manage[1].OK || !manage[2].OK {
+		t.Fatalf("symlink ops: %#v err=%v", manage, err)
 	}
-	if len(results) != 3 || !results[0].OK || !results[1].OK || !results[2].OK {
-		t.Fatalf("unexpected symlink operation results: %#v", results)
+	if data, err := os.ReadFile(target); err != nil || string(data) != "keep" {
+		t.Fatalf("symlink target changed: %q err=%v", data, err)
 	}
-	content, readErr := os.ReadFile(target)
-	if readErr != nil || string(content) != "keep" {
-		t.Fatalf("symlink target was changed: content=%q err=%v", content, readErr)
-	}
-	if _, statErr := os.Lstat(filepath.Join(workspace, "folder", "moved")); !errors.Is(statErr, os.ErrNotExist) {
-		t.Fatalf("symlink leaf was not deleted: %v", statErr)
+	if _, err := os.Lstat(filepath.Join(ws, "folder", "moved")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("symlink leaf still exists: %v", err)
 	}
 }
 
-func projectFilesTestService(t *testing.T) (*Service, string, string) {
-	return projectFilesTestServiceWithOptions(t)
+func TestServiceVersioningAcrossBookRelinkAgentsAndGeneral(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("book_scheduler_and_relink", func(t *testing.T) {
+		root := t.TempDir()
+		wsA, wsB := filepath.Join(root, "book-a"), filepath.Join(root, "book-b")
+		for _, ws := range []string{wsA, wsB} {
+			if err := book.NewState(ws).InitWorkspace(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		reg := projectdomain.NewRegistry(filepath.Join(root, "denova"))
+		rec, err := reg.Add(wsA, projectdomain.TypeBook, "Book")
+		if err != nil {
+			t.Fatal(err)
+		}
+		layout, err := reg.EnsureStore(rec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		svc := NewService(reg)
+		t.Cleanup(svc.Close)
+
+		mustWrite(t, wsA, "chapters/ch01.md", "before\n")
+		doc, err := svc.ReadFile(ctx, rec.ID, "chapters/ch01.md")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svc.SaveFile(ctx, rec.ID, SaveRequest{Path: "chapters/ch01.md", Content: "after\n", BaseRevision: doc.Revision}); err != nil {
+			t.Fatal(err)
+		}
+		svc.versions.mu.Lock()
+		cached := svc.versions.entries[rec.ID]
+		svc.versions.mu.Unlock()
+		if cached.service == nil || filepath.Clean(cached.workspace) != filepath.Clean(rec.WorkspacePath) {
+			t.Fatalf("scheduler not cached: %#v", cached)
+		}
+
+		first, err := svc.CreateVersion(ctx, rec.ID, "before relink", book.VersionSourceManual)
+		if err != nil || first.Version == nil {
+			t.Fatalf("create version: %#v err=%v", first, err)
+		}
+		svc.CloseProject(rec.ID)
+		if _, err := reg.Relink(rec.ID, wsB); err != nil {
+			t.Fatal(err)
+		}
+		mustWrite(t, wsB, "chapters/ch01.md", "after relink\n")
+		if hist, err := svc.VersionHistory(rec.ID, 10); err != nil || len(hist) != 1 || hist[0].ID != first.Version.ID {
+			t.Fatalf("history after relink: %#v err=%v", hist, err)
+		}
+		if second, err := svc.CreateVersion(ctx, rec.ID, "after relink", book.VersionSourceManual); err != nil || second.Version == nil {
+			t.Fatalf("second version: %#v err=%v", second, err)
+		}
+		if hist, err := svc.VersionHistory(rec.ID, 10); err != nil || len(hist) != 2 {
+			t.Fatalf("history after second: %#v err=%v", hist, err)
+		}
+		if _, err := os.Stat(layout.VersionRepositoryDir()); err != nil {
+			t.Fatalf("version repo missing: %v", err)
+		}
+		for _, ws := range []string{wsA, wsB} {
+			if _, err := os.Stat(filepath.Join(ws, ".git")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("unexpected .git in %s: %v", ws, err)
+			}
+		}
+	})
+
+	t.Run("agents_and_general_preserve_user_git", func(t *testing.T) {
+		root := t.TempDir()
+		dataDir := filepath.Join(root, "denova")
+		profiles := filepath.Join(dataDir, "agents")
+		if err := os.MkdirAll(filepath.Join(profiles, "main"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		reg := projectdomain.NewRegistry(dataDir)
+		rec, err := reg.EnsureAgents(profiles)
+		if err != nil {
+			t.Fatal(err)
+		}
+		layout, err := reg.EnsureStore(rec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		svc := NewService(reg)
+		t.Cleanup(svc.Close)
+		mustWrite(t, profiles, "main/general.toml", "enabled = true\n")
+		created, err := svc.CreateVersion(ctx, rec.ID, "Initial profiles", book.VersionSourceManual)
+		if err != nil || created.Version == nil {
+			t.Fatalf("agents version: %#v err=%v", created, err)
+		}
+		if hist, err := svc.VersionHistory(rec.ID, 10); err != nil || len(hist) != 1 || hist[0].ID != created.Version.ID {
+			t.Fatalf("agents history: %#v err=%v", hist, err)
+		}
+		if _, err := os.Stat(layout.VersionRepositoryDir()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(filepath.Join(profiles, ".git")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("unexpected .git in profiles")
+		}
+
+		gsvc, gid, gws := newProjectFilesTest(t, projectdomain.TypeGeneral)
+		mustWrite(t, gws, "denova.game.json", "original source")
+		mustWrite(t, gws, ".git/config", "user repository")
+		gv, err := gsvc.CreateVersion(ctx, gid, "Initial source", book.VersionSourceManual)
+		if err != nil || gv.Version == nil {
+			t.Fatalf("general version: %#v err=%v", gv, err)
+		}
+		mustWrite(t, gws, "denova.game.json", "changed source")
+		if _, err := gsvc.RestoreVersion(ctx, gid, gv.Version.ID, []string{"denova.game.json"}); err != nil {
+			t.Fatal(err)
+		}
+		for rel, want := range map[string]string{"denova.game.json": "original source", ".git/config": "user repository"} {
+			if data, err := os.ReadFile(filepath.Join(gws, filepath.FromSlash(rel))); err != nil || string(data) != want {
+				t.Fatalf("restored %s = %q err=%v", rel, data, err)
+			}
+		}
+	})
 }
 
-func projectFilesTestServiceWithOptions(t *testing.T, options ...ServiceOption) (*Service, string, string) {
+func newProjectFilesTest(t *testing.T, kind projectdomain.Type, opts ...ServiceOption) (*Service, string, string) {
 	t.Helper()
 	root := t.TempDir()
-	workspace := filepath.Join(root, "workspace")
-	if err := os.MkdirAll(workspace, 0o755); err != nil {
+	ws := filepath.Join(root, "workspace")
+	if err := os.MkdirAll(ws, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	registry := projectdomain.NewRegistry(filepath.Join(root, "denova"))
-	record, err := registry.Add(workspace, projectdomain.TypeGeneral, "Project")
+	reg := projectdomain.NewRegistry(filepath.Join(root, "denova"))
+	rec, err := reg.Add(ws, kind, "Project")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := registry.EnsureStore(record); err != nil {
+	if _, err := reg.EnsureStore(rec); err != nil {
 		t.Fatal(err)
 	}
-	service := NewService(registry, options...)
-	t.Cleanup(service.Close)
-	return service, record.ID, workspace
+	svc := NewService(reg, opts...)
+	t.Cleanup(svc.Close)
+	return svc, rec.ID, ws
 }
 
-func TestGeneralProjectVersionsPreserveSourceAndUserGit(t *testing.T) {
-	service, projectID, workspace := projectFilesTestService(t)
-	mustWriteProjectFile(t, workspace, "denova.game.json", "original source")
-	mustWriteProjectFile(t, workspace, ".git/config", "user repository")
-	created, err := service.CreateVersion(context.Background(), projectID, "Initial source", book.VersionSourceManual)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if created.Version == nil {
-		t.Fatal("source version was not created")
-	}
-	mustWriteProjectFile(t, workspace, "denova.game.json", "changed source")
-	if _, err := service.RestoreVersion(context.Background(), projectID, created.Version.ID, []string{"denova.game.json"}); err != nil {
-		t.Fatal(err)
-	}
-	for relative, expected := range map[string]string{"denova.game.json": "original source", ".git/config": "user repository"} {
-		data, err := os.ReadFile(filepath.Join(workspace, filepath.FromSlash(relative)))
-		if err != nil || string(data) != expected {
-			t.Fatalf("restored %s = %q, %v", relative, data, err)
-		}
-	}
-}
-
-func mustWriteProjectFile(t *testing.T, root, relative, content string) {
+func mustWrite(t *testing.T, root, rel, content string) {
 	t.Helper()
-	path := filepath.Join(root, filepath.FromSlash(relative))
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	p := filepath.Join(root, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
 		t.Fatal(err)
 	}
 }

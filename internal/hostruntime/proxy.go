@@ -4,15 +4,50 @@ import (
 	"context"
 	"log/slog"
 	"net"
+	"net/http"
 	"net/url"
+	"os"
 	"runtime"
+	"slices"
 	"strings"
+	"sync"
 	"time"
+
+	"golang.org/x/net/http/httpproxy"
 )
+
+// NewHTTPProxy returns a proxy selector that snapshots the process environment
+// layered over host OS system proxy defaults on first use.
+func NewHTTPProxy() func(*http.Request) (*url.URL, error) {
+	resolve := sync.OnceValue(func() func(*url.URL) (*url.URL, error) {
+		return httpProxyFromEnvironment(WithSystemProxy(context.Background(), os.Environ()))
+	})
+	return func(request *http.Request) (*url.URL, error) {
+		return resolve()(request.URL)
+	}
+}
+
+func httpProxyFromEnvironment(environment []string) func(*url.URL) (*url.URL, error) {
+	var cfg httpproxy.Config
+	for _, entry := range environment {
+		key, value, _ := strings.Cut(entry, "=")
+		switch strings.ToUpper(key) {
+		case "HTTP_PROXY":
+			cfg.HTTPProxy = value
+		case "HTTPS_PROXY":
+			cfg.HTTPSProxy = value
+		case "NO_PROXY":
+			cfg.NoProxy = value
+		case "REQUEST_METHOD":
+			cfg.CGI = value != ""
+		}
+	}
+	slog.Debug("[hostruntime] HTTP proxy policy initialized", "http_proxy_configured", cfg.HTTPProxy != "", "https_proxy_configured", cfg.HTTPSProxy != "")
+	return cfg.ProxyFunc()
+}
 
 // WithSystemProxy fills GUI-launch proxy defaults from the host OS. Explicit
 // process values win, including empty values that disable a system default.
-// It neither changes the parent environment nor persists machine-local paths.
 func WithSystemProxy(ctx context.Context, environment []string) []string {
 	probe, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
@@ -21,14 +56,11 @@ func WithSystemProxy(ctx context.Context, environment []string) []string {
 		slog.WarnContext(ctx, "[hostruntime] system proxy lookup failed; using inherited environment", "error", err)
 	}
 	if len(defaults) > 0 {
-		// Proxy URLs can contain credentials. Log only the source, never values.
 		slog.InfoContext(ctx, "[hostruntime] applying system proxy defaults; inherited proxy values take precedence")
 	}
 	return mergeProxyEnvironment(runtime.GOOS, defaults, environment)
 }
 
-// Proxy keys are case-insensitive across layers. POSIX children receive both
-// spellings; Windows receives one spelling to avoid ambiguous duplicate keys.
 func mergeProxyEnvironment(platform string, sources ...[]string) []string {
 	merged := make(map[string]string)
 	for _, source := range sources {
@@ -38,10 +70,8 @@ func mergeProxyEnvironment(platform string, sources ...[]string) []string {
 			if !ok || key == "" {
 				continue
 			}
-			canonical := strings.ToUpper(key)
-			switch canonical {
+			switch canonical := strings.ToUpper(key); canonical {
 			case "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY":
-				// Match clients that prefer lowercase when both are present.
 				if _, exists := proxies[canonical]; !exists || key == strings.ToLower(key) {
 					proxies[canonical] = value
 				}
@@ -65,18 +95,16 @@ func windowsProxyEnvironment(enabled uint64, server, bypass string) []string {
 	}
 	proxies := make(map[string]string)
 	if strings.Contains(server, "=") {
-		for _, entry := range strings.Split(server, ";") {
-			kind, value, ok := strings.Cut(entry, "=")
-			if !ok {
-				continue
-			}
-			switch strings.ToLower(strings.TrimSpace(kind)) {
-			case "http":
-				proxies["HTTP_PROXY"] = proxyURL(value, "http")
-			case "https":
-				proxies["HTTPS_PROXY"] = proxyURL(value, "http")
-			case "socks":
-				proxies["ALL_PROXY"] = proxyURL(value, "socks5")
+		for entry := range strings.SplitSeq(server, ";") {
+			if kind, value, ok := strings.Cut(entry, "="); ok {
+				switch strings.ToLower(strings.TrimSpace(kind)) {
+				case "http":
+					proxies["HTTP_PROXY"] = proxyURL(value, "http")
+				case "https":
+					proxies["HTTPS_PROXY"] = proxyURL(value, "http")
+				case "socks":
+					proxies["ALL_PROXY"] = proxyURL(value, "socks5")
+				}
 			}
 		}
 	} else {
@@ -90,7 +118,7 @@ func macProxyEnvironment(output string) []string {
 	values := make(map[string]string)
 	var bypass []string
 	inExceptions := false
-	for _, line := range strings.Split(output, "\n") {
+	for line := range strings.SplitSeq(output, "\n") {
 		line = strings.TrimSpace(line)
 		if strings.HasPrefix(line, "ExceptionsList :") {
 			inExceptions = true
@@ -100,14 +128,12 @@ func macProxyEnvironment(output string) []string {
 			inExceptions = false
 			continue
 		}
-		key, value, ok := strings.Cut(line, " : ")
-		if !ok {
-			continue
-		}
-		if inExceptions {
-			bypass = append(bypass, value)
-		} else {
-			values[key] = value
+		if key, value, ok := strings.Cut(line, " : "); ok {
+			if inExceptions {
+				bypass = append(bypass, value)
+			} else {
+				values[key] = value
+			}
 		}
 	}
 	proxies := make(map[string]string)
@@ -120,15 +146,13 @@ func macProxyEnvironment(output string) []string {
 }
 
 func proxyURL(value, scheme string) string {
-	value = strings.TrimSpace(value)
-	if value == "" {
+	if value = strings.TrimSpace(value); value == "" {
 		return ""
 	}
 	if !strings.Contains(value, "://") {
 		value = scheme + "://" + value
 	}
-	parsed, err := url.Parse(value)
-	if err != nil || parsed.Hostname() == "" {
+	if parsed, err := url.Parse(value); err != nil || parsed.Hostname() == "" {
 		return ""
 	}
 	return value
@@ -143,19 +167,16 @@ func systemProxyValues(proxies map[string]string, bypass []string) []string {
 	if len(proxies) == 0 {
 		return nil
 	}
-	// Local app-server and model fixtures must stay reachable without a proxy.
 	items := []string{"localhost", "127.0.0.1", "::1"}
-	seen := map[string]bool{"localhost": true, "127.0.0.1": true, "::1": true}
 	for _, item := range bypass {
 		item = strings.TrimSpace(item)
 		if item == "<local>" {
 			item = ".local"
 		}
 		if strings.HasPrefix(item, "*.") {
-			item = strings.TrimPrefix(item, "*")
+			item = item[1:]
 		}
-		if item != "" && !seen[item] {
-			seen[item] = true
+		if item != "" && !slices.Contains(items, item) {
 			items = append(items, item)
 		}
 	}

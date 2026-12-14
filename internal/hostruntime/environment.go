@@ -1,6 +1,6 @@
-// Package hostruntime resolves the host environment and executables used by
-// Agent processes. It captures only an exported environment snapshot and
-// never evaluates shell configuration in another shell.
+// Package hostruntime resolves the host environment, executables, and proxy
+// defaults used by Agent processes without evaluating shell configuration in
+// another shell or mutating the parent process environment.
 package hostruntime
 
 import (
@@ -11,11 +11,12 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -59,16 +60,19 @@ var snapshotCache = struct {
 	inflight: make(map[string]*environmentCaptureCall),
 }
 
-// Resolve returns an immutable process environment snapshot. Windows remains
-// unchanged; Unix Auto mode captures one login-shell snapshot per process and
-// configuration key, coalescing concurrent captures for the same key.
+// ResolveEnvironment returns an immutable process environment snapshot. Windows
+// uses the process environment; Unix Auto mode captures one login-shell snapshot
+// per key and coalesces concurrent captures.
 func ResolveEnvironment(ctx context.Context, options EnvironmentOptions) (EnvironmentSnapshot, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	mode := normalizeMode(options.Mode)
+	mode := EnvironmentAuto
+	if options.Mode == EnvironmentProcess {
+		mode = EnvironmentProcess
+	}
 	if runtime.GOOS == "windows" || mode == EnvironmentProcess {
-		return EnvironmentSnapshot{Environment: normalizedEnvironment(os.Environ())}, nil
+		return EnvironmentSnapshot{Environment: sanitizeEnvironment(os.Environ(), "")}, nil
 	}
 	shell, err := resolveConfiguredLoginShell(options.Shell)
 	if err != nil {
@@ -96,8 +100,7 @@ func ResolveEnvironment(ctx context.Context, options EnvironmentOptions) (Enviro
 		go func(current *environmentCaptureCall) {
 			defer func() {
 				if recovered := recover(); recovered != nil {
-					slog.Error("[internal/hostruntime/environment.go] panic while capturing login-shell environment",
-						"shell", shell, "panic", recovered)
+					slog.Error("[hostruntime] panic while capturing login-shell environment", "shell", shell, "panic", recovered)
 					current.err = fmt.Errorf("capture exported environment with %s panicked: %v", shell, recovered)
 				}
 				current.cancel()
@@ -134,38 +137,31 @@ func ResolveEnvironment(ctx context.Context, options EnvironmentOptions) (Enviro
 	}
 }
 
-// resolveConfiguredLoginShell treats a persisted host path as a preference,
-// not durable identity. Moving the data directory to another operating system
-// therefore falls back to that host's login shell instead of disabling Agent
-// shell tools until the user edits Settings.
+// resolveConfiguredLoginShell falls back to the host's login shell if a
+// persisted host path is unavailable after moving the data directory.
 func resolveConfiguredLoginShell(configured string) (string, error) {
-	configured = strings.TrimSpace(configured)
-	if configured != "" {
-		shell, err := resolveLoginShell(configured)
-		if err == nil {
+	if configured = strings.TrimSpace(configured); configured != "" {
+		if shell, err := resolveLoginShell(configured); err == nil {
 			return shell, nil
+		} else {
+			slog.Warn("[hostruntime] configured login shell is unavailable; using current-host default", "configured_shell", configured, "error", err)
 		}
-		slog.Warn("[internal/hostruntime/environment.go] configured login shell is unavailable; using current-host default",
-			"configured_shell", configured, "error", err)
 	}
 	shell, err := resolveLoginShell("")
 	if err == nil {
 		return shell, nil
 	}
-	// SHELL belongs to the current process rather than Denova data, but it can
-	// still be stale in a GUI launch. Use the platform baseline as the last
-	// current-host fallback.
 	platformShell := "/bin/bash"
 	if runtime.GOOS == "darwin" {
 		platformShell = "/bin/zsh"
 	}
-	fallback, fallbackErr := resolveLoginShell(platformShell)
-	if fallbackErr == nil {
-		slog.Warn("[internal/hostruntime/environment.go] process login shell is unavailable; using platform default",
+	if fallback, fallbackErr := resolveLoginShell(platformShell); fallbackErr == nil {
+		slog.Warn("[hostruntime] process login shell is unavailable; using platform default",
 			"configured_shell", strings.TrimSpace(os.Getenv("SHELL")), "fallback_shell", fallback, "error", err)
 		return fallback, nil
+	} else {
+		return "", errors.Join(err, fmt.Errorf("resolve platform login shell %q: %w", platformShell, fallbackErr))
 	}
-	return "", errors.Join(err, fmt.Errorf("resolve platform login shell %q: %w", platformShell, fallbackErr))
 }
 
 func capture(ctx context.Context, shell, home string, base []string) (EnvironmentSnapshot, error) {
@@ -180,19 +176,21 @@ func capture(ctx context.Context, shell, home string, base []string) (Environmen
 	begin := []byte("\x00DENOVA_ENV_BEGIN_" + token + "\x00")
 	end := []byte("\x00DENOVA_ENV_END_" + token + "\x00")
 	script := "printf '\\0DENOVA_ENV_BEGIN_" + token + "\\0'; /usr/bin/env -0; printf '\\0DENOVA_ENV_END_" + token + "\\0'"
-	command := exec.CommandContext(ctx, shell, loginInteractiveArgs(shell, script)...)
-	// Bound pipe draining even if the shell exits before its descendants.
+	flag := "-ilc"
+	if strings.EqualFold(filepath.Base(shell), "fish") {
+		flag = "-lic"
+	}
+	command := exec.CommandContext(ctx, shell, flag, script)
 	command.WaitDelay = 250 * time.Millisecond
 	configureCaptureCommand(command)
 	command.Dir = home
-	command.Env = captureBaseEnvironment(base, home)
+	command.Env = sanitizeEnvironment(base, home)
 	command.Stdin = strings.NewReader("")
 	var stdout, stderr bytes.Buffer
 	command.Stdout = &limitedBuffer{buffer: &stdout, limit: maxSnapshotBytes}
 	command.Stderr = &limitedBuffer{buffer: &stderr, limit: maxSnapshotBytes}
 	if err := command.Run(); err != nil {
 		if command.Process != nil && command.Cancel != nil {
-			// Kill orphaned descendants even when the shell exits before ctx expires.
 			_ = command.Cancel()
 		}
 		return EnvironmentSnapshot{}, fmt.Errorf("capture exported environment with %s: %w%s", shell, err, boundedStderr(stderr.String()))
@@ -255,34 +253,21 @@ func expandHomePath(value string) (string, bool) {
 	return filepath.Join(home, filepath.FromSlash(strings.TrimLeft(value[1:], `/\`))), true
 }
 
-func loginInteractiveArgs(shell, script string) []string {
-	switch strings.ToLower(filepath.Base(shell)) {
-	case "bash":
-		return []string{"-ilc", script}
-	case "fish":
-		return []string{"-lic", script}
-	default:
-		// zsh, ksh, and other Bourne-compatible login shells accept this shape.
-		return []string{"-ilc", script}
-	}
-}
-
 func markerPayload(output, begin, end []byte) ([]byte, error) {
-	start := bytes.Index(output, begin)
-	if start < 0 {
+	_, rest, ok := bytes.Cut(output, begin)
+	if !ok {
 		return nil, errors.New("start marker was not produced")
 	}
-	start += len(begin)
-	finish := bytes.Index(output[start:], end)
-	if finish < 0 {
+	payload, _, ok := bytes.Cut(rest, end)
+	if !ok {
 		return nil, errors.New("end marker was not produced")
 	}
-	return append([]byte(nil), output[start:start+finish]...), nil
+	return bytes.Clone(payload), nil
 }
 
 func parseNULSnapshot(payload []byte) ([]string, error) {
 	parts := bytes.Split(payload, []byte{0})
-	environment := make(map[string]string, len(parts))
+	env := make(map[string]string, len(parts))
 	for _, part := range parts {
 		if len(part) == 0 {
 			continue
@@ -291,41 +276,26 @@ func parseNULSnapshot(payload []byte) ([]string, error) {
 		if !ok || len(name) == 0 || bytes.IndexByte(name, 0) >= 0 || bytes.IndexByte(value, 0) >= 0 {
 			return nil, errors.New("login shell produced an invalid environment entry")
 		}
-		key := string(name)
-		if unsafeInheritedShellVariable(key) {
-			continue
+		if key := string(name); !unsafeInheritedShellVariable(key) {
+			env[key] = string(value)
 		}
-		environment[key] = string(value)
 	}
-	if strings.TrimSpace(environment["PATH"]) == "" {
+	if strings.TrimSpace(env["PATH"]) == "" {
 		return nil, errors.New("login shell produced no PATH")
 	}
-	delete(environment, "PWD")
-	delete(environment, "OLDPWD")
-	delete(environment, "SHLVL")
-	delete(environment, "_")
-	return sortedEnvironment(environment), nil
+	for _, transient := range []string{"PWD", "OLDPWD", "SHLVL", "_"} {
+		delete(env, transient)
+	}
+	return sortedEnvironment(env), nil
 }
 
-func captureBaseEnvironment(base []string, home string) []string {
-	environment := environmentMap(base)
-	environment["HOME"] = home
-	for key := range environment {
-		if unsafeInheritedShellVariable(key) {
-			delete(environment, key)
-		}
+func sanitizeEnvironment(source []string, home string) []string {
+	env := environmentMap(source)
+	if home != "" {
+		env["HOME"] = home
 	}
-	return sortedEnvironment(environment)
-}
-
-func normalizedEnvironment(source []string) []string {
-	environment := environmentMap(source)
-	for key := range environment {
-		if unsafeInheritedShellVariable(key) {
-			delete(environment, key)
-		}
-	}
-	return sortedEnvironment(environment)
+	maps.DeleteFunc(env, func(key, _ string) bool { return unsafeInheritedShellVariable(key) })
+	return sortedEnvironment(env)
 }
 
 func unsafeInheritedShellVariable(name string) bool {
@@ -336,37 +306,25 @@ func unsafeInheritedShellVariable(name string) bool {
 func environmentMap(source []string) map[string]string {
 	result := make(map[string]string, len(source))
 	for _, entry := range source {
-		name, value, ok := strings.Cut(entry, "=")
-		if ok && name != "" && !strings.ContainsRune(name, 0) && !strings.ContainsRune(value, 0) {
+		if name, value, ok := strings.Cut(entry, "="); ok && name != "" && !strings.ContainsRune(name, 0) && !strings.ContainsRune(value, 0) {
 			result[name] = value
 		}
 	}
 	return result
 }
 
-func sortedEnvironment(environment map[string]string) []string {
-	names := make([]string, 0, len(environment))
-	for name := range environment {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	result := make([]string, 0, len(names))
-	for _, name := range names {
-		result = append(result, name+"="+environment[name])
+func sortedEnvironment(env map[string]string) []string {
+	names := slices.Sorted(maps.Keys(env))
+	result := make([]string, len(names))
+	for i, name := range names {
+		result[i] = name + "=" + env[name]
 	}
 	return result
 }
 
-func normalizeMode(mode EnvironmentMode) EnvironmentMode {
-	if mode == EnvironmentProcess {
-		return mode
-	}
-	return EnvironmentAuto
-}
-
-func cloneSnapshot(snapshot EnvironmentSnapshot) EnvironmentSnapshot {
-	snapshot.Environment = append([]string(nil), snapshot.Environment...)
-	return snapshot
+func cloneSnapshot(s EnvironmentSnapshot) EnvironmentSnapshot {
+	s.Environment = slices.Clone(s.Environment)
+	return s
 }
 
 func boundedStderr(value string) string {
@@ -386,12 +344,12 @@ type limitedBuffer struct {
 	limit  int
 }
 
-func (writer *limitedBuffer) Write(value []byte) (int, error) {
-	if writer == nil || writer.buffer == nil {
+func (w *limitedBuffer) Write(value []byte) (int, error) {
+	if w == nil || w.buffer == nil {
 		return 0, errors.New("shell environment buffer is unavailable")
 	}
-	if writer.buffer.Len()+len(value) > writer.limit {
-		return 0, fmt.Errorf("shell environment output exceeds %d bytes", writer.limit)
+	if w.buffer.Len()+len(value) > w.limit {
+		return 0, fmt.Errorf("shell environment output exceeds %d bytes", w.limit)
 	}
-	return writer.buffer.Write(value)
+	return w.buffer.Write(value)
 }

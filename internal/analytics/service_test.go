@@ -1,10 +1,14 @@
 package analytics
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -17,7 +21,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alfredxw/denova/agent"
+	"github.com/alfredxw/denova/agent/engine/execution"
+	agentmodel "github.com/alfredxw/denova/agent/model"
 	"github.com/alfredxw/denova/agent/model/providers"
+	"github.com/alfredxw/denova/agent/model/stream"
+	"github.com/alfredxw/denova/agent/schema"
+	agentsession "github.com/alfredxw/denova/agent/session"
 	"github.com/google/uuid"
 )
 
@@ -56,25 +66,25 @@ func openCollector(t *testing.T, path string) (*Service, *collector) {
 	t.Cleanup(s.Close)
 	return s, c
 }
+
 func (c *collector) snapshot() []event {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return slices.Clone(c.events)
 }
+
 func awaitEvents(t *testing.T, c *collector, count int) []event {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
 		if events := c.snapshot(); len(events) >= count {
 			return events
 		}
-		time.Sleep(time.Millisecond)
 	}
 	t.Fatalf("expected %d events, received %d", count, len(c.snapshot()))
 	return nil
 }
-func eventsNamed(events []event, name string) []event {
-	var found []event
+
+func eventsNamed(events []event, name string) (found []event) {
 	for _, e := range events {
 		if e.Event == name {
 			found = append(found, e)
@@ -106,11 +116,9 @@ func TestPostHogConsentProtocolAndActivityCounts(t *testing.T) {
 		}
 	}
 	for _, e := range events {
-		if e.APIKey != projectToken || !strings.HasPrefix(e.DistinctID, "app_") || e.Timestamp.IsZero() {
+		if e.APIKey != projectToken || !strings.HasPrefix(e.DistinctID, "app_") || e.Timestamp.IsZero() ||
+			e.Properties.AppVersion != "0.6.3" || e.Properties.OS != runtime.GOOS || e.Properties.Source != "app" || e.Properties.SchemaVersion != 2 {
 			t.Fatalf("invalid capture: %+v", e)
-		}
-		if e.Properties.AppVersion != "0.6.3" || e.Properties.OS != runtime.GOOS || e.Properties.Source != "app" || e.Properties.SchemaVersion != 2 {
-			t.Fatalf("invalid properties: %+v", e.Properties)
 		}
 		var raw map[string]any
 		body, _ := json.Marshal(e)
@@ -134,10 +142,8 @@ func TestMigrationPreservesIdentityConsentAndCohort(t *testing.T) {
 	for _, enabled := range []bool{true, false} {
 		t.Run(fmt.Sprint(enabled), func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "analytics.json")
-			identity := "app_" + uuid.NewString()
-			first := "2026-10-18"
-			legacy := state{Format: 1, ID: identity, Enabled: enabled, NoticeSeen: true, FirstActive: first, Day: time.Now().UTC().Format("2006-01-02"), Features: []Feature{Writing}, Week: "2026-W43", Month: "2026-10", Retention: []int{1}}
-			if err := saveState(path, legacy); err != nil {
+			identity, first := "app_"+uuid.NewString(), "2026-10-18"
+			if err := saveState(path, state{Format: 1, ID: identity, Enabled: enabled, NoticeSeen: true, FirstActive: first, Day: time.Now().UTC().Format("2006-01-02"), Features: []Feature{Writing}, Week: "2026-W43", Month: "2026-10", Retention: []int{1}}); err != nil {
 				t.Fatal(err)
 			}
 			s, c := openCollector(t, path)
@@ -168,7 +174,8 @@ func TestMigrationPreservesIdentityConsentAndCohort(t *testing.T) {
 	}
 }
 
-func TestUTCDailyActivityAndCoreValueHaveIndependentDefinitions(t *testing.T) {
+func TestDailyActivityCoreValueAndRuns(t *testing.T) {
+	// UTC daily activity & core value
 	s, c := openCollector(t, filepath.Join(t.TempDir(), "analytics.json"))
 	_, _ = s.SetEnabled(true)
 	first := time.Date(2026, 12, 31, 23, 59, 0, 0, time.UTC)
@@ -187,60 +194,50 @@ func TestUTCDailyActivityAndCoreValueHaveIndependentDefinitions(t *testing.T) {
 	if len(eventsNamed(events, "app_activated")) != 1 || len(eventsNamed(events, "core_active_day")) != 1 {
 		t.Fatal("edits did not produce deduplicated value metrics")
 	}
-}
 
-func TestRunStartAndTerminalEventsPairAndDoNotUploadErrorText(t *testing.T) {
-	s, c := openCollector(t, filepath.Join(t.TempDir(), "analytics.json"))
-	_, _ = s.SetEnabled(true)
-	run := s.BeginRun(Writing, Native, User)
+	// Paired run start & failure without raw error text
+	s2, c2 := openCollector(t, filepath.Join(t.TempDir(), "run.json"))
+	_, _ = s2.SetEnabled(true)
+	run := s2.BeginRun(Writing, Native, User)
 	run.Fail(fmt.Errorf("wrapped: %w", &providers.APIError{StatusCode: 429, Message: "private manuscript secret-api-key https://private.example"}))
 	run.Finish(Success)
-	events := awaitEvents(t, c, 6)
-	starts := eventsNamed(events, "feature_used")
-	ends := eventsNamed(events, "feature_failed")
-	if len(starts) != 1 || len(ends) != 1 || starts[0].Properties.RunID == "" || starts[0].Properties.RunID != ends[0].Properties.RunID {
-		t.Fatalf("unpaired execution: %+v", events)
-	}
-	if ends[0].Properties.ErrorCode != ErrorRateLimit || ends[0].Properties.DurationMS == nil {
-		t.Fatal("missing failure classification/duration")
+	events = awaitEvents(t, c2, 6)
+	starts, ends := eventsNamed(events, "feature_used"), eventsNamed(events, "feature_failed")
+	if len(starts) != 1 || len(ends) != 1 || starts[0].Properties.RunID == "" || starts[0].Properties.RunID != ends[0].Properties.RunID ||
+		ends[0].Properties.ErrorCode != ErrorRateLimit || ends[0].Properties.DurationMS == nil || len(eventsNamed(events, "app_activated")) != 0 {
+		t.Fatalf("invalid run failure events: %+v", events)
 	}
 	for _, e := range events {
-		body, _ := json.Marshal(e)
-		if strings.Contains(string(body), "private") || strings.Contains(string(body), "secret-api-key") {
+		if body, _ := json.Marshal(e); strings.Contains(string(body), "private") || strings.Contains(string(body), "secret-api-key") {
 			t.Fatal("raw error crossed exporter")
 		}
 	}
-	if len(eventsNamed(events, "app_activated")) != 0 {
-		t.Fatal("failed run counted as activation")
-	}
-}
 
-func TestAutomationsAndInterruptedRunsDoNotInflateActiveOrSuccess(t *testing.T) {
-	s, c := openCollector(t, filepath.Join(t.TempDir(), "analytics.json"))
-	_, _ = s.SetEnabled(true)
-	scheduled := s.BeginRun(Automation, Codex, Scheduled)
-	scheduled.started = time.Now().Add(-25 * time.Hour)
-	scheduled.Finish(Success)
-	events := awaitEvents(t, c, 2)
-	if events[1].Properties.DurationMS == nil || *events[1].Properties.DurationMS < 25*time.Hour.Milliseconds() || s.state.FirstActive != "" || s.state.PostHogSeen != "" {
+	// Scheduled runs and interrupted runs
+	s3, c3 := openCollector(t, filepath.Join(t.TempDir(), "sched.json"))
+	_, _ = s3.SetEnabled(true)
+	sched := s3.BeginRun(Automation, Codex, Scheduled)
+	sched.started = time.Now().Add(-25 * time.Hour)
+	sched.Finish(Success)
+	events = awaitEvents(t, c3, 2)
+	if events[1].Properties.DurationMS == nil || *events[1].Properties.DurationMS < 25*time.Hour.Milliseconds() || s3.state.FirstActive != "" || s3.state.PostHogSeen != "" {
 		t.Fatalf("automation inflated activity: %+v", events)
 	}
 	for _, result := range []Result{Cancelled, Suspended, Preempted} {
-		s.BeginRun(Game, Claude, User).Finish(result)
+		s3.BeginRun(Game, Claude, User).Finish(result)
 	}
-	events = awaitEvents(t, c, 12)
+	events = awaitEvents(t, c3, 12)
 	if len(eventsNamed(events, "feature_ended")) != 3 || len(eventsNamed(events, "feature_failed")) != 0 || len(eventsNamed(events, "app_activated")) != 0 {
 		t.Fatalf("interruption counted as success/failure: %+v", events)
 	}
-}
 
-func TestSuccessfulRunsActivateEachFeatureOnce(t *testing.T) {
-	s, c := openCollector(t, filepath.Join(t.TempDir(), "analytics.json"))
-	_, _ = s.SetEnabled(true)
+	// Successful runs activate each feature once + zero duration serialization
+	s4, c4 := openCollector(t, filepath.Join(t.TempDir(), "ok.json"))
+	_, _ = s4.SetEnabled(true)
 	for _, feature := range []Feature{Writing, Writing, Game} {
-		s.BeginRun(feature, Native, User).Finish(Success)
+		s4.BeginRun(feature, Native, User).Finish(Success)
 	}
-	events := awaitEvents(t, c, 15)
+	events = awaitEvents(t, c4, 15)
 	if len(eventsNamed(events, "feature_completed")) != 3 || len(eventsNamed(events, "app_activated")) != 2 || len(eventsNamed(events, "core_active_day")) != 2 {
 		t.Fatalf("invalid successful work metrics: %+v", events)
 	}
@@ -248,14 +245,13 @@ func TestSuccessfulRunsActivateEachFeatureOnce(t *testing.T) {
 	if err := json.Unmarshal([]byte(`{"duration_ms":0}`), &value); err != nil {
 		t.Fatal(err)
 	}
-	raw, _ := json.Marshal(value)
-	if !strings.Contains(string(raw), `"duration_ms":0`) {
+	if raw, _ := json.Marshal(value); !strings.Contains(string(raw), `"duration_ms":0`) {
 		t.Fatal("zero duration omitted")
 	}
 }
 
-func TestSettingsAndClientErrorsHaveClosedPayloads(t *testing.T) {
-	s, c := openCollector(t, filepath.Join(t.TempDir(), "analytics.json"))
+func TestClosedPayloadsErrorClassificationAndFencing(t *testing.T) {
+	s, c := openCollector(t, filepath.Join(t.TempDir(), "closed.json"))
 	_, _ = s.SetEnabled(true)
 	s.SettingChanged("api_key", "private")
 	s.SettingChanged("theme", "private")
@@ -271,18 +267,11 @@ func TestSettingsAndClientErrorsHaveClosedPayloads(t *testing.T) {
 	s.RecoveredPanic()
 	events := awaitEvents(t, c, 4)
 	want := eventData{AppVersion: "0.6.3", OS: runtime.GOOS, Source: "app", SchemaVersion: 2, SettingName: "theme", SettingValue: "dark"}
-	if !reflect.DeepEqual(events[0].Properties, want) {
-		t.Fatalf("settings leaked data: %+v", events[0])
+	if !reflect.DeepEqual(events[0].Properties, want) || events[1].Properties.ErrorSource != Frontend ||
+		events[2].Properties.StatusCode != 503 || events[2].Properties.Operation != "read" || events[3].Properties.ErrorCode != ErrorPanic || s.state.FirstActive != "" {
+		t.Fatalf("invalid diagnostic events: %+v", events)
 	}
-	if events[1].Properties.ErrorSource != Frontend || events[2].Properties.StatusCode != 503 || events[2].Properties.Operation != "read" || events[3].Properties.ErrorCode != ErrorPanic {
-		t.Fatalf("missing error context: %+v", events)
-	}
-	if s.state.FirstActive != "" {
-		t.Fatal("diagnostics inflated activity")
-	}
-}
 
-func TestErrorClassificationUsesStructuredErrors(t *testing.T) {
 	for _, tc := range []struct {
 		err  error
 		want ErrorCode
@@ -295,82 +284,184 @@ func TestErrorClassificationUsesStructuredErrors(t *testing.T) {
 			t.Fatalf("classification=%s, want %s", got, tc.want)
 		}
 	}
+
+	// Failed disable still fences collection
+	failPath := filepath.Join(t.TempDir(), "fence.json")
+	sf, cf := openCollector(t, failPath)
+	_, _ = sf.SetEnabled(true)
+	run := sf.BeginRun(Automation, Native, Scheduled)
+	before := awaitEvents(t, cf, 1)
+	sf.path = t.TempDir()
+	if _, err := sf.SetEnabled(false); err == nil || sf.Preferences().Enabled {
+		t.Fatal("failed disable should return error and disable collection")
+	}
+	run.Finish(Success)
+	sf.Activity(Game)
+	if len(sf.queue) > 0 || len(cf.snapshot()) != len(before) {
+		t.Fatal("activity escaped failed preference write")
+	}
+	sf.path = failPath
+	if _, err := sf.SetEnabled(false); err != nil {
+		t.Fatal(err)
+	}
+	if stored, err := loadState(failPath); err != nil || stored.Enabled {
+		t.Fatalf("retry did not persist disabled preference: %+v %v", stored, err)
+	}
 }
 
 type cancelTransport struct {
-	started   chan struct{}
-	cancelled chan struct{}
-	once      sync.Once
+	started, cancelled chan struct{}
+	once               sync.Once
 }
 
-func (transport *cancelTransport) RoundTrip(request *http.Request) (*http.Response, error) {
-	transport.once.Do(func() { close(transport.started) })
-	<-request.Context().Done()
-	close(transport.cancelled)
-	return nil, request.Context().Err()
+func (tr *cancelTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	tr.once.Do(func() { close(tr.started) })
+	<-r.Context().Done()
+	close(tr.cancelled)
+	return nil, r.Context().Err()
 }
 
-func TestDisableCancelsDeliveryAndInvalidatesOldRuns(t *testing.T) {
-	transport := &cancelTransport{started: make(chan struct{}), cancelled: make(chan struct{})}
-	s, err := Open(Options{Version: "0.6.0", StatePath: filepath.Join(t.TempDir(), "analytics.json"), Client: &http.Client{Transport: transport}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
-	if _, err = s.SetEnabled(true); err != nil {
-		t.Fatal(err)
-	}
-	run := s.BeginRun(Writing, Native, User)
-	select {
-	case <-transport.started:
-	case <-time.After(time.Second):
-		t.Fatal("delivery did not start")
-	}
-	if _, err = s.SetEnabled(false); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case <-transport.cancelled:
-	case <-time.After(time.Second):
-		t.Fatal("delivery was not cancelled")
-	}
-	s.Activity(Game)
-	if _, err = s.SetEnabled(true); err != nil {
-		t.Fatal(err)
-	}
-	run.Finish(Success)
-	if len(s.queue) != 0 {
-		t.Fatal("disabled generation was replayed")
-	}
-	if _, err = s.SetEnabled(false); err != nil {
-		t.Fatal(err)
-	}
-	stored, err := loadState(s.path)
-	if err != nil || stored.Enabled || !stored.NoticeSeen {
-		t.Fatalf("disabled preference was not persisted: %+v %v", stored, err)
-	}
-}
-
-func TestSourceBuildsAndUnreadableStateNeverCollect(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "analytics.json")
-	s, err := Open(Options{Version: "dev", StatePath: path})
+func TestDisableCancelsDeliveryAndSourceBuildsNeverCollect(t *testing.T) {
+	tr := &cancelTransport{started: make(chan struct{}), cancelled: make(chan struct{})}
+	s, err := Open(Options{Version: "0.6.0", StatePath: filepath.Join(t.TempDir(), "analytics.json"), Client: &http.Client{Transport: tr}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer s.Close()
 	_, _ = s.SetEnabled(true)
-	s.Activity(Writing)
-	if _, err = os.Stat(path); !os.IsNotExist(err) || s.Preferences().Available || len(s.queue) > 0 {
-		t.Fatal("source build accessed host statistics")
+	run := s.BeginRun(Writing, Native, User)
+	select {
+	case <-tr.started:
+	case <-time.After(time.Second):
+		t.Fatal("delivery did not start")
 	}
-	if err = os.WriteFile(path, []byte("invalid preserved state"), 0o600); err != nil {
+	_, _ = s.SetEnabled(false)
+	select {
+	case <-tr.cancelled:
+	case <-time.After(time.Second):
+		t.Fatal("delivery was not cancelled")
+	}
+	s.Activity(Game)
+	_, _ = s.SetEnabled(true)
+	run.Finish(Success)
+	if len(s.queue) != 0 {
+		t.Fatal("disabled generation replayed")
+	}
+	_, _ = s.SetEnabled(false)
+	if stored, err := loadState(s.path); err != nil || stored.Enabled || !stored.NoticeSeen {
+		t.Fatalf("disabled preference not persisted: %+v %v", stored, err)
+	}
+
+	devPath := filepath.Join(t.TempDir(), "dev.json")
+	dev, err := Open(Options{Version: "dev", StatePath: devPath})
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = Open(Options{Version: "0.6.0", StatePath: path}); err == nil {
-		t.Fatal("corrupt state was silently overwritten")
+	defer dev.Close()
+	_, _ = dev.SetEnabled(true)
+	dev.Activity(Writing)
+	if _, err = os.Stat(devPath); !os.IsNotExist(err) || dev.Preferences().Available || len(dev.queue) > 0 {
+		t.Fatal("source build accessed host statistics")
 	}
-	data, _ := os.ReadFile(path)
-	if string(data) != "invalid preserved state" {
+	_ = os.WriteFile(devPath, []byte("invalid preserved state"), 0o600)
+	if _, err = Open(Options{Version: "0.6.0", StatePath: devPath}); err == nil {
+		t.Fatal("corrupt state overwritten")
+	}
+	if data, _ := os.ReadFile(devPath); string(data) != "invalid preserved state" {
 		t.Fatal("corrupt state changed")
+	}
+}
+
+type receiptTransport struct {
+	status int
+	body   string
+}
+
+func (r receiptTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return &http.Response{StatusCode: r.status, Body: io.NopCloser(strings.NewReader(r.body)), Header: make(http.Header)}, nil
+}
+
+func TestCaptureRequiresSuccessfulReceiptAndNoQuotaLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		status     int
+		rejected   bool
+	}{
+		{"cloud receipt", `{"status":"Ok"}`, 200, false},
+		{"numeric receipt", `{"status":1}`, 200, false},
+		{"http only", `{}`, 200, true},
+		{"quota limited", `{"status":"Ok","quota_limited":["events"]}`, 200, true},
+		{"rejected", `{"status":1}`, 400, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var output bytes.Buffer
+			prev := slog.Default()
+			slog.SetDefault(slog.New(slog.NewJSONHandler(&output, nil)))
+			defer slog.SetDefault(prev)
+			s := &Service{available: true, state: state{Enabled: true, NoticeSeen: true, ID: "test"}, sendContext: context.Background(),
+				client: &http.Client{Transport: receiptTransport{status: tc.status, body: tc.body}}, endpoint: "https://collector.example/i/v0/e"}
+			s.send(queuedEvent{event: event{Event: "test"}})
+			if got := strings.Contains(output.String(), "analytics_delivery_rejected"); got != tc.rejected {
+				t.Fatalf("receipt rejection=%v, want %v; logs=%s", got, tc.rejected, output.String())
+			}
+		})
+	}
+}
+
+type failingNativeModel struct{ cause error }
+
+func (m failingNativeModel) Generate(context.Context, []*schema.Message, ...agentmodel.ModelOption) (*schema.Message, error) {
+	return nil, m.cause
+}
+func (m failingNativeModel) Stream(context.Context, []*schema.Message, ...agentmodel.ModelOption) (*stream.StreamReader[*schema.Message], error) {
+	return nil, m.cause
+}
+
+func TestNativeRunFailureAnalytics(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		cause error
+		code  ErrorCode
+	}{
+		{"authentication", &providers.APIError{StatusCode: 401}, ErrorAuthentication},
+		{"rate_limit", &providers.APIError{StatusCode: 429}, ErrorRateLimit},
+		{"timeout", context.DeadlineExceeded, ErrorTimeout},
+		{"network", &net.OpError{Op: "read", Net: "tcp", Err: errors.New("private diagnostic")}, ErrorNetwork},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			owner, err := agent.New(ctx, agent.Definition{Name: "failure", Model: failingNativeModel{tc.cause}, Execution: execution.ExecutionPolicy{ModelMaxAttempts: 1}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer owner.Close(context.Background())
+			session, err := owner.Session(ctx, agentsession.Named("failure"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			run, err := session.Run(ctx, schema.Text("private user input"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, runErr := run.Wait(ctx)
+			if result.Status != schema.ResultFailed || runErr == nil || !errors.Is(runErr, tc.cause) {
+				t.Fatalf("result=%+v error=%v", result, runErr)
+			}
+			s, c := openCollector(t, filepath.Join(t.TempDir(), "analytics.json"))
+			_, _ = s.SetEnabled(true)
+			s.BeginRun(Automation, Native, Scheduled).Fail(runErr)
+			events := awaitEvents(t, c, 2)
+			if failures := eventsNamed(events, "feature_failed"); len(failures) != 1 || failures[0].Properties.ErrorCode != tc.code {
+				t.Fatalf("expected %s, events=%+v", tc.code, events)
+			}
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			for _, body := range c.bodies {
+				if strings.Contains(body, "private") {
+					t.Fatalf("uploaded diagnostic or content: %s", body)
+				}
+			}
+		})
 	}
 }

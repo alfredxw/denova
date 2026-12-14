@@ -1,26 +1,25 @@
 package project
 
 import (
+	"bytes"
+	"cmp"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
+
+	"denova/internal/portablepath"
 )
 
 const registryVersion = 5
-
-// AgentsProjectID is the stable identity of the single system-managed Agents
-// Project. Its editable content contains user Agent Profiles, while Sessions,
-// Runs, Outcomes, Automations, and Git history live in its Project Store.
-const AgentsProjectID = "agents"
 
 type registryData struct {
 	Version       int      `json:"version"`
@@ -30,529 +29,657 @@ type registryData struct {
 	Projects      []Record `json:"projects"`
 }
 
-// Registry is the sole authority for Project identity, aliases and order.
-// Filesystem availability is projected at read time rather than persisted as
-// an event, so moving a directory never destroys its user-owned state.
+type registryReadCache struct {
+	raw  []byte
+	data registryData
+}
+
+// Registry is the sole authority for Project identity, aliases, and order.
 type Registry struct {
-	mu              sync.Mutex
-	storeMu         sync.Mutex
-	path            string
-	legacyBooksPath string
-	denovaDir       string
-	readCache       *registryReadCache
-	preparedStores  map[string]preparedProjectStore // Guarded by storeMu; successful migrations only.
+	mu             sync.Mutex
+	storeMu        sync.Mutex
+	path           string
+	denovaDir      string
+	readCache      *registryReadCache
+	preparedStores map[string]preparedProjectStore
 }
 
 func NewRegistry(denovaDir string) *Registry {
 	denovaDir = strings.TrimSpace(denovaDir)
 	if canonical, err := canonicalDirectory(denovaDir, false); err == nil {
 		denovaDir = canonical
-	} else if absolute, err := filepath.Abs(denovaDir); err == nil {
-		denovaDir = filepath.Clean(absolute)
+	} else if abs, err := filepath.Abs(denovaDir); err == nil {
+		denovaDir = filepath.Clean(abs)
 	}
-	return &Registry{
-		path:            filepath.Join(denovaDir, "projects.json"),
-		legacyBooksPath: filepath.Join(denovaDir, "books.json"),
-		denovaDir:       denovaDir,
-	}
+	return &Registry{path: filepath.Join(denovaDir, "projects.json"), denovaDir: denovaDir}
 }
 
-func (registry *Registry) List(includeArchived bool) ([]Record, error) {
-	registry.mu.Lock()
-	defer registry.mu.Unlock()
-	data, changed, err := registry.loadOrMigrateLocked()
+func (r *Registry) List(includeArchived bool) ([]Record, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	data, err := r.loadAndPersistLocked(true)
 	if err != nil {
 		return nil, err
-	}
-	if changed {
-		if err := registry.saveLocked(data); err != nil {
-			return nil, err
-		}
 	}
 	return orderedRecords(data, includeArchived), nil
 }
 
-func (registry *Registry) Get(id string) (Record, error) {
+func (r *Registry) Books() ([]Record, error) {
+	records, err := r.List(false)
+	if err != nil {
+		return nil, err
+	}
+	books := make([]Record, 0, len(records))
+	for _, rec := range records {
+		if rec.Type == TypeBook && rec.Status == StatusAvailable {
+			books = append(books, rec)
+		}
+	}
+	return books, nil
+}
+
+func (r *Registry) Get(id string) (Record, error) {
 	if err := ValidateID(id); err != nil {
 		return Record{}, err
 	}
-	registry.mu.Lock()
-	defer registry.mu.Unlock()
-	data, changed, err := registry.loadOrMigrateViewLocked()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	data, err := r.loadAndPersistLocked(false)
 	if err != nil {
 		return Record{}, err
 	}
-	if changed {
-		if err := registry.saveLocked(data); err != nil {
-			return Record{}, err
-		}
-	}
-	for _, record := range data.Projects {
-		if record.ID == id {
-			return projectStatus(cloneRecord(record)), nil
+	for _, rec := range data.Projects {
+		if rec.ID == id {
+			return projectStatus(cloneRecord(rec)), nil
 		}
 	}
 	return Record{}, fmt.Errorf("%w: %s", ErrNotFound, id)
 }
 
-// Resolve returns one non-archived project and its durable layout. When
-// requireAvailable is true, a missing content directory is rejected before a
-// runtime can bind to it. Missing Projects keep their migration pending until
-// the content directory returns, while remaining addressable for relink/archive.
-func (registry *Registry) Resolve(id string, requireAvailable bool) (Record, Layout, error) {
-	if registry == nil {
+func (r *Registry) Resolve(id string, requireAvailable bool) (Record, Layout, error) {
+	if r == nil {
 		return Record{}, Layout{}, fmt.Errorf("project registry is unavailable")
 	}
 	id = strings.TrimSpace(id)
-	record, err := registry.Get(id)
+	record, err := r.Get(id)
 	if err != nil {
 		return Record{}, Layout{}, err
 	}
 	if record.Status == StatusArchived {
 		return Record{}, Layout{}, fmt.Errorf("%w: %s", ErrArchived, id)
 	}
-	if requireAvailable && record.Status != StatusAvailable {
-		return Record{}, Layout{}, fmt.Errorf("%w: %s", ErrUnavailable, record.WorkspacePath)
-	}
 	if record.Status != StatusAvailable {
-		layout, layoutErr := registry.Layout(record)
-		return record, layout, layoutErr
+		if requireAvailable {
+			return Record{}, Layout{}, fmt.Errorf("%w: %s", ErrUnavailable, record.WorkspacePath)
+		}
+		layout, err := r.Layout(record)
+		return record, layout, err
 	}
-	layout, err := registry.EnsureStore(record)
+	layout, err := r.EnsureStore(record)
 	if err != nil {
 		return Record{}, Layout{}, err
 	}
 	return record, layout, nil
 }
 
-// ResolveByPath upgrades a compatibility directory binding to the stable
-// project identity used by all application services.
-func (registry *Registry) ResolveByPath(path string, requireAvailable bool) (Record, Layout, error) {
-	if registry == nil {
+func (r *Registry) ResolveByPath(dir string, requireAvailable bool) (Record, Layout, error) {
+	if r == nil {
 		return Record{}, Layout{}, fmt.Errorf("project registry is unavailable")
 	}
-	record, found, err := registry.FindByPath(path, false)
+	record, found, err := r.FindByPath(dir, false)
 	if err != nil {
 		return Record{}, Layout{}, err
 	}
 	if !found {
 		return Record{}, Layout{}, fmt.Errorf("directory is not a registered project")
 	}
-	return registry.Resolve(record.ID, requireAvailable)
+	return r.Resolve(record.ID, requireAvailable)
 }
 
-func (registry *Registry) FindByPath(path string, includeArchived bool) (Record, bool, error) {
-	canonical, err := canonicalDirectory(path, false)
+func (r *Registry) FindByPath(dir string, includeArchived bool) (Record, bool, error) {
+	canonical, err := canonicalDirectory(dir, false)
 	if err != nil {
 		return Record{}, false, err
 	}
-	registry.mu.Lock()
-	defer registry.mu.Unlock()
-	data, changed, err := registry.loadOrMigrateViewLocked()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	data, err := r.loadAndPersistLocked(false)
 	if err != nil {
 		return Record{}, false, err
 	}
-	if changed {
-		if err := registry.saveLocked(data); err != nil {
-			return Record{}, false, err
-		}
-	}
-	for _, record := range data.Projects {
-		if samePath(record.WorkspacePath, canonical) && (includeArchived || record.ArchivedAt == nil) {
-			return projectStatus(cloneRecord(record)), true, nil
+	for _, rec := range data.Projects {
+		if samePath(rec.WorkspacePath, canonical) && (includeArchived || rec.ArchivedAt == nil) {
+			return projectStatus(cloneRecord(rec)), true, nil
 		}
 	}
 	return Record{}, false, nil
 }
 
-func (registry *Registry) Add(path string, kind Type, name string) (Record, error) {
+func (r *Registry) CreateDirectory(request CreateDirectoryRequest) (Record, error) {
+	name, err := portablepath.NormalizeComponent(request.Name)
+	if err != nil {
+		return Record{}, err
+	}
+	parent := request.ParentDirectory
+	if parent == "" {
+		parent = filepath.Join(r.denovaDir, ContentDirectoryName)
+		if err := os.MkdirAll(parent, 0o700); err != nil {
+			return Record{}, err
+		}
+	} else if !filepath.IsAbs(parent) {
+		return Record{}, fmt.Errorf("project parent must be an absolute directory")
+	}
+	if err := portablepath.CheckNoCollision(parent, name); err != nil {
+		return Record{}, err
+	}
+	root, err := os.OpenRoot(parent)
+	if err != nil {
+		return Record{}, err
+	}
+	defer root.Close()
+	if err := root.Mkdir(name, 0o700); err != nil {
+		return Record{}, err
+	}
+	dir := filepath.Join(parent, name)
+	record, err := r.Add(dir, TypeGeneral, name)
+	if err != nil {
+		if cleanupErr := root.Remove(name); cleanupErr != nil {
+			slog.Warn("project_directory_cleanup_failed", "path", dir, "error", cleanupErr)
+		}
+		return Record{}, err
+	}
+	if _, err := r.EnsureStore(record); err != nil {
+		return record, err
+	}
+	slog.Info("project_directory_created", "project", record.ID, "location", record.Location.Path)
+	return record, nil
+}
+
+func (r *Registry) Add(dir string, kind Type, name string) (Record, error) {
 	if !kind.Valid() {
 		return Record{}, fmt.Errorf("invalid project type %q", kind)
 	}
-	canonical, err := canonicalDirectory(path, true)
+	canonical, err := canonicalDirectory(dir, true)
 	if err != nil {
 		return Record{}, err
 	}
-	registry.mu.Lock()
-	defer registry.mu.Unlock()
-	data, _, err := registry.loadOrMigrateLocked()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	data, _, err := r.loadOrMigrateLocked()
 	if err != nil {
 		return Record{}, err
 	}
 	now := time.Now().UTC()
-	for index := range data.Projects {
-		if !samePath(data.Projects[index].WorkspacePath, canonical) {
+	for i := range data.Projects {
+		if !samePath(data.Projects[i].WorkspacePath, canonical) {
 			continue
 		}
-		record := &data.Projects[index]
-		if record.Type != kind {
-			return Record{}, fmt.Errorf(
-				"directory is already registered as project type %s",
-				record.Type,
-			)
+		rec := &data.Projects[i]
+		if rec.Type != kind {
+			return Record{}, fmt.Errorf("directory is already registered as project type %s", rec.Type)
 		}
 		if alias := strings.TrimSpace(name); alias != "" {
-			record.Name = alias
+			rec.Name = alias
 		}
-		record.ArchivedAt = nil
-		record.UpdatedAt = now
-		if err := registry.saveLocked(data); err != nil {
+		rec.ArchivedAt, rec.UpdatedAt = nil, now
+		if err := r.saveLocked(data); err != nil {
 			return Record{}, err
 		}
-		return projectStatus(*record), nil
+		return projectStatus(*rec), nil
 	}
-	record, err := registry.newRecord(&data, canonical, kind, name, now)
+	rec, err := r.newRecord(&data, canonical, kind, name, now)
 	if err != nil {
 		return Record{}, err
 	}
-	data.Projects = append(data.Projects, record)
-	data.Order = append(data.Order, record.ID)
+	data.Projects = append(data.Projects, rec)
+	data.Order = append(data.Order, rec.ID)
 	if data.SortMode == "" {
 		data.SortMode = SortManual
 	}
-	if err := registry.saveLocked(data); err != nil {
+	if err := r.saveLocked(data); err != nil {
 		return Record{}, err
 	}
-	return projectStatus(record), nil
+	return projectStatus(rec), nil
 }
 
-func (registry *Registry) EnsureBook(path string) (Record, error) {
-	canonical, err := canonicalDirectory(path, true)
+func (r *Registry) EnsureBook(dir string) (Record, error) {
+	canonical, err := canonicalDirectory(dir, true)
 	if err != nil {
 		return Record{}, err
 	}
-	registry.mu.Lock()
-	defer registry.mu.Unlock()
-	data, changed, err := registry.loadOrMigrateLocked()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	data, changed, err := r.loadOrMigrateLocked()
 	if err != nil {
 		return Record{}, err
 	}
-	for _, record := range data.Projects {
-		if samePath(record.WorkspacePath, canonical) {
-			if record.ArchivedAt != nil {
-				return Record{}, fmt.Errorf("%w: %s", ErrArchived, record.ID)
-			}
-			if record.Type != TypeBook {
-				return Record{}, fmt.Errorf("project %s is not a book", record.ID)
-			}
-			if changed {
-				if err := registry.saveLocked(data); err != nil {
-					return Record{}, err
-				}
-			}
-			return projectStatus(record), nil
-		}
-	}
-	now := time.Now().UTC()
-	record, err := registry.newRecord(&data, canonical, TypeBook, "", now)
-	if err != nil {
-		return Record{}, err
-	}
-	data.Projects = append(data.Projects, record)
-	data.Order = append(data.Order, record.ID)
-	if err := registry.saveLocked(data); err != nil {
-		return Record{}, err
-	}
-	return projectStatus(record), nil
-}
-
-// EnsureAgents registers the one system-managed Agents Project without
-// teaching ordinary directory discovery to classify user folders as Agents.
-func (registry *Registry) EnsureAgents(path string) (Record, error) {
-	canonical, err := canonicalDirectory(path, true)
-	if err != nil {
-		return Record{}, err
-	}
-	registry.mu.Lock()
-	defer registry.mu.Unlock()
-	data, _, err := registry.loadOrMigrateLocked()
-	if err != nil {
-		return Record{}, err
-	}
-	now := time.Now().UTC()
-	for index := range data.Projects {
-		record := &data.Projects[index]
-		if record.ID != AgentsProjectID && record.Type != TypeAgents && !samePath(record.WorkspacePath, canonical) {
+	for _, rec := range data.Projects {
+		if !samePath(rec.WorkspacePath, canonical) {
 			continue
 		}
-		if record.ID != AgentsProjectID || record.Type != TypeAgents {
+		if rec.ArchivedAt != nil {
+			return Record{}, fmt.Errorf("%w: %s", ErrArchived, rec.ID)
+		}
+		if rec.Type != TypeBook {
+			return Record{}, fmt.Errorf("project %s is not a book", rec.ID)
+		}
+		if changed {
+			if err := r.saveLocked(data); err != nil {
+				return Record{}, err
+			}
+		}
+		return projectStatus(rec), nil
+	}
+	rec, err := r.newRecord(&data, canonical, TypeBook, "", time.Now().UTC())
+	if err != nil {
+		return Record{}, err
+	}
+	data.Projects = append(data.Projects, rec)
+	data.Order = append(data.Order, rec.ID)
+	if err := r.saveLocked(data); err != nil {
+		return Record{}, err
+	}
+	return projectStatus(rec), nil
+}
+
+func (r *Registry) EnsureAgents(dir string) (Record, error) {
+	canonical, err := canonicalDirectory(dir, true)
+	if err != nil {
+		return Record{}, err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	data, _, err := r.loadOrMigrateLocked()
+	if err != nil {
+		return Record{}, err
+	}
+	now := time.Now().UTC()
+	for i := range data.Projects {
+		rec := &data.Projects[i]
+		if rec.ID != AgentsProjectID && rec.Type != TypeAgents && !samePath(rec.WorkspacePath, canonical) {
+			continue
+		}
+		if rec.ID != AgentsProjectID || rec.Type != TypeAgents {
 			return Record{}, fmt.Errorf("Agents project identity or directory is already registered")
 		}
-		if samePath(record.WorkspacePath, canonical) && record.Name == "Agents" && record.ArchivedAt == nil {
-			return projectStatus(*record), nil
+		if samePath(rec.WorkspacePath, canonical) && rec.Name == "Agents" && rec.ArchivedAt == nil {
+			return projectStatus(*rec), nil
 		}
-		location, locationErr := registry.locationForWorkspace(canonical)
-		if locationErr != nil {
-			return Record{}, locationErr
-		}
-		record.Location = location
-		record.WorkspacePath = canonical
-		record.Name = "Agents"
-		record.ArchivedAt = nil
-		record.UpdatedAt = now
-		if err := registry.saveLocked(data); err != nil {
+		loc, err := r.locationForWorkspace(canonical)
+		if err != nil {
 			return Record{}, err
 		}
-		return projectStatus(*record), nil
-	}
-	location, err := registry.locationForWorkspace(canonical)
-	if err != nil {
-		return Record{}, err
-	}
-	record := Record{
-		ID: AgentsProjectID, Type: TypeAgents, Name: "Agents", StoreDirName: agentsStoreDirName,
-		Location: location, WorkspacePath: canonical,
-		Status: StatusAvailable, CreatedAt: now, UpdatedAt: now,
-	}
-	data.Projects = append(data.Projects, record)
-	data.Order = append(data.Order, record.ID)
-	if err := registry.saveLocked(data); err != nil {
-		return Record{}, err
-	}
-	return projectStatus(record), nil
-}
-
-func (registry *Registry) TouchBook(path string) (Record, error) {
-	record, err := registry.EnsureBook(path)
-	if err != nil {
-		return Record{}, err
-	}
-	registry.mu.Lock()
-	defer registry.mu.Unlock()
-	data, err := registry.loadLocked()
-	if err != nil {
-		return Record{}, err
-	}
-	now := time.Now().UTC()
-	for index := range data.Projects {
-		if data.Projects[index].ID != record.ID {
-			continue
+		rec.Location, rec.WorkspacePath, rec.Name, rec.ArchivedAt, rec.UpdatedAt = loc, canonical, "Agents", nil, now
+		if err := r.saveLocked(data); err != nil {
+			return Record{}, err
 		}
-		data.Projects[index].LastOpenedAt = now
-		data.Projects[index].UpdatedAt = now
-		data.CurrentBookID = record.ID
-		record = data.Projects[index]
-		break
+		return projectStatus(*rec), nil
 	}
-	if err := registry.saveLocked(data); err != nil {
+	loc, err := r.locationForWorkspace(canonical)
+	if err != nil {
 		return Record{}, err
 	}
-	return projectStatus(record), nil
+	rec := Record{
+		ID: AgentsProjectID, Type: TypeAgents, Name: "Agents", StoreDirName: agentsStoreDirName,
+		Location: loc, WorkspacePath: canonical, Status: StatusAvailable, CreatedAt: now, UpdatedAt: now,
+	}
+	data.Projects = append(data.Projects, rec)
+	data.Order = append(data.Order, rec.ID)
+	if err := r.saveLocked(data); err != nil {
+		return Record{}, err
+	}
+	return projectStatus(rec), nil
 }
 
-func (registry *Registry) CurrentBookPath() string {
-	registry.mu.Lock()
-	defer registry.mu.Unlock()
-	data, changed, err := registry.loadOrMigrateLocked()
+func (r *Registry) TouchBook(dir string) (Record, error) {
+	record, err := r.EnsureBook(dir)
+	if err != nil {
+		return Record{}, err
+	}
+	return r.updateRecord(record.ID, func(data *registryData, rec *Record, now time.Time) error {
+		rec.LastOpenedAt, rec.UpdatedAt = now, now
+		data.CurrentBookID = rec.ID
+		return nil
+	})
+}
+
+func (r *Registry) CurrentBookPath() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	data, err := r.loadAndPersistLocked(false)
 	if err != nil {
 		return ""
 	}
-	if changed {
-		_ = registry.saveLocked(data)
-	}
-	for _, record := range data.Projects {
-		if record.ID == data.CurrentBookID && record.Type == TypeBook && record.ArchivedAt == nil && projectStatus(record).Status == StatusAvailable {
-			return record.WorkspacePath
+	for _, rec := range data.Projects {
+		if rec.ID == data.CurrentBookID && rec.Type == TypeBook && rec.ArchivedAt == nil && projectStatus(rec).Status == StatusAvailable {
+			return rec.WorkspacePath
 		}
 	}
 	return ""
 }
 
-func (registry *Registry) Rename(id, name string) (Record, error) {
+func (r *Registry) Rename(id, name string) (Record, error) {
 	name = strings.TrimSpace(name)
 	if err := ValidateID(id); err != nil || name == "" {
 		return Record{}, fmt.Errorf("project ID and name are required")
 	}
-	return registry.updateRecord(id, func(record *Record, now time.Time) error {
-		if record.Type == TypeAgents {
+	return r.updateRecord(id, func(_ *registryData, rec *Record, now time.Time) error {
+		if rec.Type == TypeAgents {
 			return errors.New("the Agents project name is managed by Denova")
 		}
-		record.Name = name
-		record.UpdatedAt = now
+		rec.Name, rec.UpdatedAt = name, now
 		return nil
 	})
 }
 
-func (registry *Registry) Archive(id string) (Record, error) {
-	return registry.updateRecord(id, func(record *Record, now time.Time) error {
-		if record.Type == TypeAgents {
+func (r *Registry) Archive(id string) (Record, error) {
+	return r.updateRecord(id, func(_ *registryData, rec *Record, now time.Time) error {
+		if rec.Type == TypeAgents {
 			return errors.New("the Agents project cannot be archived")
 		}
-		if record.ArchivedAt == nil {
-			record.ArchivedAt = &now
-			record.UpdatedAt = now
+		if rec.ArchivedAt == nil {
+			rec.ArchivedAt, rec.UpdatedAt = &now, now
 		}
 		return nil
 	})
 }
 
-func (registry *Registry) Relink(id, path string) (Record, error) {
-	canonical, err := canonicalDirectory(path, true)
+func (r *Registry) Relink(id, dir string) (Record, error) {
+	canonical, err := canonicalDirectory(dir, true)
 	if err != nil {
 		return Record{}, err
 	}
-	location, err := registry.locationForWorkspace(canonical)
+	loc, err := r.locationForWorkspace(canonical)
 	if err != nil {
 		return Record{}, err
 	}
-	registry.mu.Lock()
-	defer registry.mu.Unlock()
-	data, _, err := registry.loadOrMigrateLocked()
-	if err != nil {
-		return Record{}, err
-	}
-	for _, record := range data.Projects {
-		// Archived Projects still own their stable identity and user state. Allowing a
-		// second Project to relink onto the same directory would make path-based legacy
-		// resolution ambiguous and normalizeRegistryData would have to discard one record.
-		if record.ID != id && samePath(record.WorkspacePath, canonical) {
-			return Record{}, fmt.Errorf("directory is already registered by project %s", record.ID)
+	return r.updateRecord(id, func(data *registryData, rec *Record, now time.Time) error {
+		for _, other := range data.Projects {
+			if other.ID != id && samePath(other.WorkspacePath, canonical) {
+				return fmt.Errorf("directory is already registered by project %s", other.ID)
+			}
 		}
-	}
-	now := time.Now().UTC()
-	for index := range data.Projects {
-		if data.Projects[index].ID != id {
-			continue
+		if rec.Type == TypeAgents {
+			return errors.New("the Agents project directory is managed by Denova")
 		}
-		if data.Projects[index].Type == TypeAgents {
-			return Record{}, errors.New("the Agents project directory is managed by Denova")
-		}
-		data.Projects[index].Location = location
-		data.Projects[index].WorkspacePath = canonical
-		data.Projects[index].ArchivedAt = nil
-		data.Projects[index].UpdatedAt = now
-		if err := registry.saveLocked(data); err != nil {
-			return Record{}, err
-		}
-		return projectStatus(data.Projects[index]), nil
-	}
-	return Record{}, fmt.Errorf("%w: %s", ErrNotFound, id)
+		rec.Location, rec.WorkspacePath, rec.ArchivedAt, rec.UpdatedAt = loc, canonical, nil, now
+		return nil
+	})
 }
 
-func (registry *Registry) Reorder(ids []string) error {
-	registry.mu.Lock()
-	defer registry.mu.Unlock()
-	data, _, err := registry.loadOrMigrateLocked()
+func (r *Registry) Reorder(ids []string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	data, _, err := r.loadOrMigrateLocked()
 	if err != nil {
 		return err
 	}
 	known := make(map[string]bool, len(data.Projects))
-	for _, record := range data.Projects {
-		if record.ArchivedAt == nil {
-			known[record.ID] = true
+	for _, rec := range data.Projects {
+		if rec.ArchivedAt == nil {
+			known[rec.ID] = true
 		}
 	}
-	seen := make(map[string]bool, len(ids))
-	order := make([]string, 0, len(known))
+	seen, order := make(map[string]bool, len(ids)), make([]string, 0, len(known))
 	for _, id := range ids {
-		id = strings.TrimSpace(id)
-		if known[id] && !seen[id] {
+		if id = strings.TrimSpace(id); known[id] && !seen[id] {
 			seen[id] = true
 			order = append(order, id)
 		}
 	}
-	for _, record := range orderedRecords(data, false) {
-		if !seen[record.ID] {
-			order = append(order, record.ID)
+	for _, rec := range orderedRecords(data, false) {
+		if !seen[rec.ID] {
+			order = append(order, rec.ID)
 		}
 	}
-	data.Order = order
-	data.SortMode = SortManual
-	return registry.saveLocked(data)
+	data.Order, data.SortMode = order, SortManual
+	return r.saveLocked(data)
 }
 
-func (registry *Registry) SortMode() SortMode {
-	registry.mu.Lock()
-	defer registry.mu.Unlock()
-	data, changed, err := registry.loadOrMigrateLocked()
+func (r *Registry) ReorderBooks(paths []string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	data, _, err := r.loadOrMigrateLocked()
+	if err != nil {
+		return err
+	}
+	records := orderedRecords(data, false)
+	bookByPath := make(map[string]string, len(records))
+	for _, rec := range records {
+		if rec.Type == TypeBook {
+			bookByPath[filepath.Clean(rec.WorkspacePath)] = rec.ID
+		}
+	}
+	bookIDs, seen := make([]string, 0, len(bookByPath)), make(map[string]bool, len(bookByPath))
+	for _, p := range paths {
+		if canonical, err := canonicalDirectory(p, false); err == nil {
+			if id := bookByPath[canonical]; id != "" && !seen[id] {
+				seen[id] = true
+				bookIDs = append(bookIDs, id)
+			}
+		}
+	}
+	for _, rec := range records {
+		if rec.Type == TypeBook && !seen[rec.ID] {
+			seen[rec.ID] = true
+			bookIDs = append(bookIDs, rec.ID)
+		}
+	}
+	order, nextBook := make([]string, 0, len(records)), 0
+	for _, rec := range records {
+		if rec.Type != TypeBook {
+			order = append(order, rec.ID)
+		} else {
+			order = append(order, bookIDs[nextBook])
+			nextBook++
+		}
+	}
+	data.Order, data.SortMode = order, SortManual
+	return r.saveLocked(data)
+}
+
+func (r *Registry) SortMode() SortMode {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	data, err := r.loadAndPersistLocked(false)
 	if err != nil {
 		return SortRecent
-	}
-	if changed {
-		if err := registry.saveLocked(data); err != nil {
-			return SortRecent
-		}
 	}
 	return normalizedSortMode(data.SortMode, len(data.Order) > 0)
 }
 
-func (registry *Registry) SetSortMode(mode SortMode) error {
+func (r *Registry) SetSortMode(mode SortMode) error {
 	if mode != SortRecent && mode != SortManual {
 		return fmt.Errorf("invalid project sort mode %q", mode)
 	}
-	registry.mu.Lock()
-	defer registry.mu.Unlock()
-	data, _, err := registry.loadOrMigrateLocked()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	data, _, err := r.loadOrMigrateLocked()
 	if err != nil {
 		return err
 	}
 	if mode == SortManual && len(data.Order) == 0 {
-		for _, record := range orderedRecords(data, false) {
-			data.Order = append(data.Order, record.ID)
+		for _, rec := range orderedRecords(data, false) {
+			data.Order = append(data.Order, rec.ID)
 		}
 	}
 	data.SortMode = mode
-	return registry.saveLocked(data)
+	return r.saveLocked(data)
 }
 
-func (registry *Registry) updateRecord(id string, mutate func(*Record, time.Time) error) (Record, error) {
-	if err := ValidateID(id); err != nil {
-		return Record{}, err
-	}
-	registry.mu.Lock()
-	defer registry.mu.Unlock()
-	data, _, err := registry.loadOrMigrateLocked()
-	if err != nil {
-		return Record{}, err
-	}
-	now := time.Now().UTC()
-	for index := range data.Projects {
-		if data.Projects[index].ID != id {
-			continue
-		}
-		if err := mutate(&data.Projects[index], now); err != nil {
-			return Record{}, err
-		}
-		if data.CurrentBookID == id && data.Projects[index].ArchivedAt != nil {
-			data.CurrentBookID = ""
-		}
-		if err := registry.saveLocked(data); err != nil {
-			return Record{}, err
-		}
-		return projectStatus(data.Projects[index]), nil
-	}
-	return Record{}, fmt.Errorf("%w: %s", ErrNotFound, id)
-}
-
-// DiscoverBooks refreshes directory-backed Book discovery explicitly. Ordinary
-// Registry reads use persisted identity and do not inspect unrelated content.
-func (registry *Registry) DiscoverBooks() error {
-	registry.mu.Lock()
-	defer registry.mu.Unlock()
-	data, migrated, err := registry.loadOrMigrateLocked()
+func (r *Registry) DiscoverBooks() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	data, migrated, err := r.loadOrMigrateLocked()
 	if err != nil {
 		return err
 	}
-	discovered, err := registry.discoverBooksLocked(&data)
+	discovered, err := r.discoverBooksLocked(&data)
 	if err != nil {
 		return err
 	}
 	if migrated || discovered {
-		return registry.saveLocked(data)
+		return r.saveLocked(data)
 	}
 	return nil
 }
 
-func (registry *Registry) loadLocked() (registryData, error) {
-	data, _, err := registry.loadOrMigrateLocked()
-	return data, err
+func (r *Registry) updateRecord(id string, mutate func(*registryData, *Record, time.Time) error) (Record, error) {
+	if err := ValidateID(id); err != nil {
+		return Record{}, err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	data, _, err := r.loadOrMigrateLocked()
+	if err != nil {
+		return Record{}, err
+	}
+	now := time.Now().UTC()
+	for i := range data.Projects {
+		if data.Projects[i].ID != id {
+			continue
+		}
+		if err := mutate(&data, &data.Projects[i], now); err != nil {
+			return Record{}, err
+		}
+		if data.CurrentBookID == id && data.Projects[i].ArchivedAt != nil {
+			data.CurrentBookID = ""
+		}
+		if err := r.saveLocked(data); err != nil {
+			return Record{}, err
+		}
+		return projectStatus(data.Projects[i]), nil
+	}
+	return Record{}, fmt.Errorf("%w: %s", ErrNotFound, id)
 }
 
-func (registry *Registry) discoverBooksLocked(data *registryData) (bool, error) {
-	if strings.TrimSpace(registry.denovaDir) == "" {
+func (r *Registry) loadAndPersistLocked(owned bool) (registryData, error) {
+	data, changed, cached, err := r.loadOrMigrateInternalLocked()
+	if err != nil {
+		return registryData{}, err
+	}
+	if changed {
+		if err := r.saveLocked(data); err != nil {
+			return registryData{}, err
+		}
+	}
+	if owned && cached {
+		return cloneRegistryData(data), nil
+	}
+	return data, nil
+}
+
+func (r *Registry) loadOrMigrateLocked() (registryData, bool, error) {
+	data, changed, cached, err := r.loadOrMigrateInternalLocked()
+	if err != nil {
+		return registryData{}, false, err
+	}
+	if cached {
+		return cloneRegistryData(data), false, nil
+	}
+	return data, changed, nil
+}
+
+func (r *Registry) loadOrMigrateInternalLocked() (registryData, bool, bool, error) {
+	if err := portablepath.CheckPath(r.denovaDir, "projects.json"); err != nil {
+		return registryData{}, false, false, fmt.Errorf("inspect Project Registry path: %w", err)
+	}
+	raw, err := os.ReadFile(r.path)
+	if errors.Is(err, os.ErrNotExist) {
+		return registryData{Version: registryVersion, SortMode: SortRecent, Projects: []Record{}}, false, false, nil
+	}
+	if err != nil {
+		return registryData{}, false, false, err
+	}
+	if cached := r.readCache; cached != nil && bytes.Equal(raw, cached.raw) {
+		return cached.data, false, true, nil
+	}
+	var data registryData
+	if err := json.Unmarshal(raw, &data); err != nil {
+		return registryData{}, false, false, fmt.Errorf("decode project registry: %w", err)
+	}
+	if data.Version != registryVersion {
+		return registryData{}, false, false, fmt.Errorf("project registry version %d does not match supported version %d", data.Version, registryVersion)
+	}
+	if err := r.normalizeRegistryData(&data); err != nil {
+		return registryData{}, false, false, err
+	}
+	changed, err := r.repairIncompleteBookRegistrations(&data, raw)
+	if err != nil {
+		return registryData{}, false, false, err
+	}
+	if !changed {
+		r.readCache = &registryReadCache{raw: raw, data: cloneRegistryData(data)}
+	}
+	return data, changed, false, nil
+}
+
+func (r *Registry) saveLocked(data registryData) error {
+	if err := r.normalizeRegistryData(&data); err != nil {
+		return err
+	}
+	persisted := data
+	persisted.Projects = slices.Clone(data.Projects)
+	for i := range persisted.Projects {
+		persisted.Projects[i].WorkspacePath, persisted.Projects[i].Status = "", ""
+	}
+	raw, err := json.MarshalIndent(persisted, "", "  ")
+	if err != nil {
+		return err
+	}
+	payload := append(raw, '\n')
+	if err := writeFileAtomic(r.path, payload, 0o600); err != nil {
+		return err
+	}
+	r.readCache = &registryReadCache{raw: payload, data: cloneRegistryData(data)}
+	return nil
+}
+
+func (r *Registry) normalizeRegistryData(data *registryData) error {
+	data.Version = registryVersion
+	data.SortMode = normalizedSortMode(data.SortMode, len(data.Order) > 0)
+	seenIDs, seenLocations := make(map[string]bool, len(data.Projects)), make(map[string]string, len(data.Projects))
+	projects := make([]Record, 0, len(data.Projects))
+	for _, rec := range data.Projects {
+		if !rec.Type.Valid() {
+			return fmt.Errorf("project %s has invalid type %q", rec.ID, rec.Type)
+		}
+		if err := ValidateID(rec.ID); err != nil || seenIDs[rec.ID] {
+			return fmt.Errorf("invalid or duplicate project ID %q", rec.ID)
+		}
+		key, err := projectLocationKey(rec.Location)
+		if err != nil {
+			return fmt.Errorf("project %s: %w", rec.ID, err)
+		}
+		if existing := seenLocations[key]; existing != "" {
+			return fmt.Errorf("projects %s and %s share one content location", existing, rec.ID)
+		}
+		workspace, err := r.resolveLocation(rec.Location)
+		if err != nil {
+			return fmt.Errorf("project %s: %w", rec.ID, err)
+		}
+		rec.WorkspacePath, rec.Status = workspace, ""
+		if rec.Name = strings.TrimSpace(rec.Name); rec.Name == "" {
+			rec.Name = projectLocationBase(rec.Location)
+		}
+		if rec.CreatedAt.IsZero() {
+			rec.CreatedAt = time.Now().UTC()
+		}
+		if rec.UpdatedAt.IsZero() {
+			rec.UpdatedAt = rec.CreatedAt
+		}
+		seenIDs[rec.ID], seenLocations[key] = true, rec.ID
+		projects = append(projects, rec)
+	}
+	data.Projects = projects
+	return validateStoreDirNames(data.Projects)
+}
+
+func (r *Registry) discoverBooksLocked(data *registryData) (bool, error) {
+	if strings.TrimSpace(r.denovaDir) == "" {
 		return false, nil
 	}
-	root, err := filepath.Abs(registry.denovaDir)
+	root, err := filepath.Abs(r.denovaDir)
 	if err != nil {
 		return false, err
 	}
@@ -562,286 +689,235 @@ func (registry *Registry) discoverBooksLocked(data *registryData) (bool, error) 
 		return false, err
 	}
 	known := make(map[string]bool, len(data.Projects))
-	for _, record := range data.Projects {
-		key, keyErr := projectLocationKey(record.Location)
-		if keyErr != nil {
-			return false, keyErr
+	for _, rec := range data.Projects {
+		key, err := projectLocationKey(rec.Location)
+		if err != nil {
+			return false, err
 		}
 		known[key] = true
 	}
-	candidates := []string{filepath.Join(root, ContentDirectoryName), root}
 	changed := false
-	for index, parent := range candidates {
-		entries, readErr := os.ReadDir(parent)
-		if errors.Is(readErr, os.ErrNotExist) {
+	for idx, parent := range []string{filepath.Join(root, ContentDirectoryName), root} {
+		entries, err := os.ReadDir(parent)
+		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
-		if readErr != nil {
-			return false, readErr
+		if err != nil {
+			return false, err
 		}
 		for _, entry := range entries {
-			if !entry.IsDir() || (index == 1 && isUserDataDirectory(entry.Name())) {
+			if !entry.IsDir() || (idx == 1 && isUserDataDirectory(entry.Name())) {
 				continue
 			}
-			workspace, canonicalErr := canonicalDirectory(filepath.Join(parent, entry.Name()), true)
-			if canonicalErr != nil || !isBookWorkspace(workspace) {
+			workspace, err := canonicalDirectory(filepath.Join(parent, entry.Name()), true)
+			if err != nil || !isBookWorkspace(workspace) {
 				continue
 			}
-			location, locationErr := registry.locationForWorkspace(workspace)
-			if locationErr != nil {
-				return false, locationErr
+			loc, err := r.locationForWorkspace(workspace)
+			if err != nil {
+				return false, err
 			}
-			key, keyErr := projectLocationKey(location)
-			if keyErr != nil {
-				return false, keyErr
+			key, err := projectLocationKey(loc)
+			if err != nil {
+				return false, err
 			}
 			if known[key] {
 				continue
 			}
-			record, recordErr := registry.newRecord(data, workspace, TypeBook, entry.Name(), time.Now().UTC())
-			if recordErr != nil {
-				return false, recordErr
+			rec, err := r.newRecord(data, workspace, TypeBook, entry.Name(), time.Now().UTC())
+			if err != nil {
+				return false, err
 			}
-			data.Projects = append(data.Projects, record)
-			data.Order = append(data.Order, record.ID)
-			known[key] = true
-			changed = true
+			data.Projects = append(data.Projects, rec)
+			data.Order = append(data.Order, rec.ID)
+			known[key], changed = true, true
 		}
 	}
 	return changed, nil
 }
 
-func (registry *Registry) saveLocked(data registryData) error {
-	if err := registry.normalizeRegistryData(&data); err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(registry.path), 0o755); err != nil {
-		return err
-	}
-	persisted := data
-	persisted.Projects = append([]Record(nil), data.Projects...)
-	for index := range persisted.Projects {
-		persisted.Projects[index].WorkspacePath = ""
-		persisted.Projects[index].Status = ""
-	}
-	raw, err := json.MarshalIndent(persisted, "", "  ")
-	if err != nil {
-		return err
-	}
-	temp, err := os.CreateTemp(filepath.Dir(registry.path), ".projects-*.tmp")
-	if err != nil {
-		return err
-	}
-	tempPath := temp.Name()
-	removeTemp := true
-	defer func() {
-		_ = temp.Close()
-		if removeTemp {
-			_ = os.Remove(tempPath)
-		}
-	}()
-	if err := temp.Chmod(0o600); err != nil {
-		return err
-	}
-	if _, err := temp.Write(append(raw, '\n')); err != nil {
-		return err
-	}
-	if err := temp.Sync(); err != nil {
-		return err
-	}
-	if err := temp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tempPath, registry.path); err != nil {
-		return err
-	}
-	removeTemp = false
-	registry.readCache = &registryReadCache{raw: append(raw, '\n'), data: cloneRegistryData(data)}
-	return nil
-}
-
-func (registry *Registry) normalizeRegistryData(data *registryData) error {
-	data.Version = registryVersion
-	data.SortMode = normalizedSortMode(data.SortMode, len(data.Order) > 0)
-	seenIDs := make(map[string]bool, len(data.Projects))
-	seenLocations := make(map[string]string, len(data.Projects))
-	projects := make([]Record, 0, len(data.Projects))
-	for _, record := range data.Projects {
-		if !record.Type.Valid() {
-			return fmt.Errorf("project %s has invalid type %q", record.ID, record.Type)
-		}
-		if err := ValidateID(record.ID); err != nil || seenIDs[record.ID] {
-			return fmt.Errorf("invalid or duplicate project ID %q", record.ID)
-		}
-		key, err := projectLocationKey(record.Location)
-		if err != nil {
-			return fmt.Errorf("project %s: %w", record.ID, err)
-		}
-		if existing := seenLocations[key]; existing != "" {
-			return fmt.Errorf("projects %s and %s share one content location", existing, record.ID)
-		}
-		record, err = registry.projectRecordAtRuntime(record)
-		if err != nil {
-			return err
-		}
-		if record.Name = strings.TrimSpace(record.Name); record.Name == "" {
-			record.Name = projectLocationBase(record.Location)
-		}
-		if record.CreatedAt.IsZero() {
-			record.CreatedAt = time.Now().UTC()
-		}
-		if record.UpdatedAt.IsZero() {
-			record.UpdatedAt = record.CreatedAt
-		}
-		record.Status = ""
-		seenIDs[record.ID] = true
-		seenLocations[key] = record.ID
-		projects = append(projects, record)
-	}
-	data.Projects = projects
-	return validateStoreDirNames(data.Projects)
-}
-
-func orderedRecords(data registryData, includeArchived bool) []Record {
-	records := make([]Record, 0, len(data.Projects))
-	for _, record := range data.Projects {
-		if !includeArchived && record.ArchivedAt != nil {
-			continue
-		}
-		records = append(records, projectStatus(record))
-	}
-	if normalizedSortMode(data.SortMode, len(data.Order) > 0) == SortManual {
-		rank := make(map[string]int, len(data.Order))
-		for index, id := range data.Order {
-			if _, exists := rank[id]; !exists {
-				rank[id] = index
-			}
-		}
-		sort.SliceStable(records, func(i, j int) bool {
-			left, leftOK := rank[records[i].ID]
-			right, rightOK := rank[records[j].ID]
-			if leftOK != rightOK {
-				return leftOK
-			}
-			if leftOK && left != right {
-				return left < right
-			}
-			return recentLess(records[i], records[j])
-		})
-		return records
-	}
-	sort.SliceStable(records, func(i, j int) bool { return recentLess(records[i], records[j]) })
-	return records
-}
-
-func recentLess(left, right Record) bool {
-	if !left.LastOpenedAt.Equal(right.LastOpenedAt) {
-		return left.LastOpenedAt.After(right.LastOpenedAt)
-	}
-	if strings.ToLower(left.Name) != strings.ToLower(right.Name) {
-		return strings.ToLower(left.Name) < strings.ToLower(right.Name)
-	}
-	return left.ID < right.ID
-}
-
-func (registry *Registry) newRecord(data *registryData, path string, kind Type, name string, now time.Time) (Record, error) {
-	location, err := registry.locationForWorkspace(path)
+func (r *Registry) newRecord(data *registryData, dir string, kind Type, name string, now time.Time) (Record, error) {
+	loc, err := r.locationForWorkspace(dir)
 	if err != nil {
 		return Record{}, fmt.Errorf("resolve project location: %w", err)
 	}
-	return registry.newRecordAtLocation(data, location, kind, name, now)
-}
-
-func (registry *Registry) newRecordAtLocation(
-	data *registryData,
-	location ProjectLocation,
-	kind Type,
-	name string,
-	now time.Time,
-) (Record, error) {
-	name = strings.TrimSpace(name)
-	if name == "" {
-		name = projectLocationBase(location)
+	if name = strings.TrimSpace(name); name == "" {
+		name = projectLocationBase(loc)
 	}
-	id, err := randomID()
-	if err != nil {
+	var rawID [16]byte
+	if _, err := rand.Read(rawID[:]); err != nil {
 		return Record{}, fmt.Errorf("generate project ID: %w", err)
 	}
-	storeDirName, err := registry.nextStoreDirName(name, data.Projects)
+	used, err := r.usedStoreDirNames(data.Projects)
 	if err != nil {
 		return Record{}, fmt.Errorf("allocate Project Store directory: %w", err)
 	}
-	workspace, err := registry.resolveLocation(location)
+	workspace, err := r.resolveLocation(loc)
 	if err != nil {
 		return Record{}, fmt.Errorf("resolve Project content directory: %w", err)
 	}
 	return Record{
-		ID: id, Type: kind, Name: name, StoreDirName: storeDirName,
-		Location: location, WorkspacePath: workspace,
+		ID: "project-" + hex.EncodeToString(rawID[:]), Type: kind, Name: name,
+		StoreDirName: availableStoreDirName(name, used), Location: loc, WorkspacePath: workspace,
 		CreatedAt: now, UpdatedAt: now,
 	}, nil
 }
 
-func randomID() (string, error) {
-	var value [16]byte
-	if _, err := rand.Read(value[:]); err != nil {
-		return "", err
-	}
-	return "project-" + hex.EncodeToString(value[:]), nil
-}
-
-func stableID(path string) string {
-	digest := sha256.Sum256([]byte(filepath.Clean(path)))
-	return "project-" + hex.EncodeToString(digest[:16])
-}
-
-func uniqueStableID(path string, existing map[string]bool) string {
-	for suffix := 0; ; suffix++ {
-		candidatePath := path
-		if suffix > 0 {
-			candidatePath = fmt.Sprintf("%s\x00%d", path, suffix)
-		}
-		candidate := stableID(candidatePath)
-		if !existing[candidate] {
-			return candidate
+func (r *Registry) usedStoreDirNames(projects []Record) (map[string]bool, error) {
+	used := map[string]bool{storeDirNameKey(agentsStoreDirName): true}
+	for _, rec := range projects {
+		if rec.StoreDirName != "" {
+			used[storeDirNameKey(rec.StoreDirName)] = true
 		}
 	}
+	if r != nil && strings.TrimSpace(r.denovaDir) != "" {
+		entries, err := os.ReadDir(filepath.Join(r.denovaDir, storeDirectoryName))
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+		for _, entry := range entries {
+			used[storeDirNameKey(entry.Name())] = true
+		}
+	}
+	return used, nil
 }
 
-func projectStatus(record Record) Record {
-	if record.ArchivedAt != nil {
-		record.Status = StatusArchived
-		return record
+func (r *Registry) locationForWorkspace(workspace string) (ProjectLocation, error) {
+	workspace, err := canonicalDirectory(workspace, false)
+	if err != nil {
+		return ProjectLocation{}, err
 	}
-	if record.Location.Kind == LocationExternal && !filepath.IsAbs(record.WorkspacePath) {
-		record.Status = StatusMissing
-		return record
+	root, err := canonicalDirectory(r.denovaDir, false)
+	if err != nil {
+		return ProjectLocation{}, err
 	}
-	info, err := os.Stat(record.WorkspacePath)
-	if err == nil && info.IsDir() {
-		record.Status = StatusAvailable
+	if rel, err := filepath.Rel(root, workspace); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		managed, err := normalizeManagedLocationPath(filepath.ToSlash(rel))
+		if err != nil {
+			return ProjectLocation{}, err
+		}
+		return ProjectLocation{Kind: LocationManaged, Path: managed}, nil
+	}
+	return ProjectLocation{Kind: LocationExternal, Path: workspace}, nil
+}
+
+func (r *Registry) resolveLocation(loc ProjectLocation) (string, error) {
+	switch loc.Kind {
+	case LocationManaged:
+		rel, err := normalizeManagedLocationPath(loc.Path)
+		if err != nil {
+			return "", err
+		}
+		root, err := filepath.Abs(r.denovaDir)
+		if err != nil {
+			return "", err
+		}
+		return filepath.Clean(filepath.Join(root, filepath.FromSlash(rel))), nil
+	case LocationExternal:
+		ext := strings.TrimSpace(loc.Path)
+		if ext == "" {
+			return "", fmt.Errorf("external Project location is required")
+		}
+		if !filepath.IsAbs(ext) {
+			return ext, nil
+		}
+		return filepath.Clean(ext), nil
+	default:
+		return "", fmt.Errorf("invalid Project location kind %q", loc.Kind)
+	}
+}
+
+func cloneRecord(rec Record) Record {
+	if rec.ArchivedAt != nil {
+		v := *rec.ArchivedAt
+		rec.ArchivedAt = &v
+	}
+	return rec
+}
+
+func cloneRegistryData(data registryData) registryData {
+	data.Projects = slices.Clone(data.Projects)
+	for i := range data.Projects {
+		data.Projects[i] = cloneRecord(data.Projects[i])
+	}
+	data.Order = slices.Clone(data.Order)
+	return data
+}
+
+func orderedRecords(data registryData, includeArchived bool) []Record {
+	records := make([]Record, 0, len(data.Projects))
+	for _, rec := range data.Projects {
+		if includeArchived || rec.ArchivedAt == nil {
+			records = append(records, projectStatus(rec))
+		}
+	}
+	rank := map[string]int(nil)
+	if normalizedSortMode(data.SortMode, len(data.Order) > 0) == SortManual {
+		rank = make(map[string]int, len(data.Order))
+		for i, id := range data.Order {
+			if _, ok := rank[id]; !ok {
+				rank[id] = i
+			}
+		}
+	}
+	slices.SortStableFunc(records, func(a, b Record) int {
+		if rank != nil {
+			la, okA := rank[a.ID]
+			lb, okB := rank[b.ID]
+			if okA != okB {
+				if okA {
+					return -1
+				}
+				return 1
+			}
+			if okA && la != lb {
+				return cmp.Compare(la, lb)
+			}
+		}
+		if !a.LastOpenedAt.Equal(b.LastOpenedAt) {
+			return b.LastOpenedAt.Compare(a.LastOpenedAt)
+		}
+		if c := cmp.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name)); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.ID, b.ID)
+	})
+	return records
+}
+
+func projectStatus(rec Record) Record {
+	if rec.ArchivedAt != nil {
+		rec.Status = StatusArchived
+		return rec
+	}
+	if rec.Location.Kind == LocationExternal && !filepath.IsAbs(rec.WorkspacePath) {
+		rec.Status = StatusMissing
+		return rec
+	}
+	if info, err := os.Stat(rec.WorkspacePath); err == nil && info.IsDir() {
+		rec.Status = StatusAvailable
 	} else {
-		record.Status = StatusMissing
+		rec.Status = StatusMissing
 	}
-	return record
+	return rec
 }
 
-func canonicalDirectory(path string, requireExists bool) (string, error) {
-	path = strings.TrimSpace(path)
-	if path == "" {
+func canonicalDirectory(dir string, requireExists bool) (string, error) {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
 		return "", fmt.Errorf("project directory is required")
 	}
-	abs, err := filepath.Abs(path)
+	abs, err := filepath.Abs(dir)
 	if err != nil {
 		return "", err
 	}
 	abs = filepath.Clean(abs)
-	if info, statErr := os.Stat(abs); statErr == nil {
+	if info, err := os.Stat(abs); err == nil {
 		if !info.IsDir() {
 			return "", fmt.Errorf("project path is not a directory: %s", abs)
 		}
-		if canonical, evalErr := filepath.EvalSymlinks(abs); evalErr == nil {
-			abs = filepath.Clean(canonical)
+		if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+			abs = filepath.Clean(resolved)
 		}
 	} else if requireExists {
 		return "", fmt.Errorf("project directory does not exist: %s", abs)
@@ -850,14 +926,13 @@ func canonicalDirectory(path string, requireExists bool) (string, error) {
 }
 
 func samePath(left, right string) bool {
-	left = filepath.Clean(left)
-	right = filepath.Clean(right)
+	left, right = filepath.Clean(left), filepath.Clean(right)
 	if left == right {
 		return true
 	}
-	canonicalLeft, leftErr := filepath.EvalSymlinks(left)
-	canonicalRight, rightErr := filepath.EvalSymlinks(right)
-	return leftErr == nil && rightErr == nil && filepath.Clean(canonicalLeft) == filepath.Clean(canonicalRight)
+	cl, lErr := filepath.EvalSymlinks(left)
+	cr, rErr := filepath.EvalSymlinks(right)
+	return lErr == nil && rErr == nil && filepath.Clean(cl) == filepath.Clean(cr)
 }
 
 func normalizedSortMode(mode SortMode, hasOrder bool) SortMode {
@@ -872,7 +947,7 @@ func normalizedSortMode(mode SortMode, hasOrder bool) SortMode {
 
 func isUserDataDirectory(name string) bool {
 	switch name {
-	case "book_meta", "styles", ContentDirectoryName, storeDirectoryName, legacyProjectStateDirectoryName, "automations":
+	case "book_meta", "styles", ContentDirectoryName, storeDirectoryName, legacyProjectStateDirName, "automations":
 		return true
 	default:
 		return strings.HasPrefix(name, ".")

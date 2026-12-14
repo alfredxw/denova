@@ -1,7 +1,6 @@
 package filewatch
 
 import (
-	"context"
 	"fmt"
 	"log/slog"
 	"path/filepath"
@@ -11,9 +10,36 @@ import (
 
 const eventSource = "watcher"
 
+// ChangeType is the normalized filesystem operation exposed to callers.
+type ChangeType string
+
+const (
+	ChangeAdded   ChangeType = "added"
+	ChangeUpdated ChangeType = "updated"
+	ChangeDeleted ChangeType = "deleted"
+)
+
+type Change struct {
+	Path string     `json:"path"`
+	Type ChangeType `json:"type"`
+}
+
+// Event is an ephemeral synchronization hint; callers re-read canonical state.
+type Event struct {
+	ProjectID string   `json:"project_id"`
+	Workspace string   `json:"workspace"`
+	Source    string   `json:"source"`
+	Changes   []Change `json:"changes,omitempty"`
+	Paths     []string `json:"paths,omitempty"`
+	Resync    bool     `json:"resync,omitempty"`
+}
+
+type batch struct {
+	changes []Change
+	resync  bool
+}
+
 // Service owns one on-demand recursive watcher per stable Project identity.
-// Browser tabs share the watcher for a Project, while unrelated Projects can
-// stream changes concurrently without following the foreground Book.
 type Service struct {
 	mu       sync.Mutex
 	sequence uint64
@@ -31,12 +57,8 @@ type projectWatch struct {
 	subscribers map[chan Event]struct{}
 }
 
-func NewService() *Service {
-	return &Service{projects: make(map[string]*projectWatch)}
-}
+func NewService() *Service { return &Service{projects: make(map[string]*projectWatch)} }
 
-// SetObserver installs the process-local projection invalidator. Files remain
-// canonical; observers only discard rebuildable caches and must return quickly.
 func (s *Service) SetObserver(observer func(Event)) {
 	if s == nil {
 		return
@@ -46,93 +68,74 @@ func (s *Service) SetObserver(observer func(Event)) {
 	s.mu.Unlock()
 }
 
-// Subscribe starts a Project watcher on first use and returns an idempotent
-// release function. Every subscriber receives an initial resync marker, so no
-// durable replay protocol is needed.
 func (s *Service) Subscribe(projectID, workspace string) (<-chan Event, func(), error) {
-	channel := make(chan Event, 8)
+	ch := make(chan Event, 8)
 	if s == nil {
-		close(channel)
-		return channel, func() {}, nil
+		close(ch)
+		return ch, func() {}, nil
 	}
-	projectID = strings.TrimSpace(projectID)
-	workspace = strings.TrimSpace(workspace)
+	projectID, workspace = strings.TrimSpace(projectID), strings.TrimSpace(workspace)
 	if projectID == "" {
-		close(channel)
-		return channel, func() {}, fmt.Errorf("project ID is required")
+		close(ch)
+		return ch, func() {}, fmt.Errorf("project ID is required")
 	}
 	canonical, err := filepath.Abs(workspace)
 	if err != nil {
-		close(channel)
-		return channel, func() {}, err
+		close(ch)
+		return ch, func() {}, err
 	}
 	canonical = filepath.Clean(canonical)
 
 	var watcherToClose *workspaceWatcher
 	s.mu.Lock()
 	if s.closed {
-		close(channel)
+		close(ch)
 		s.mu.Unlock()
-		return channel, func() {}, nil
+		return ch, func() {}, nil
 	}
 	entry := s.projects[projectID]
 	if entry != nil && entry.workspace != canonical {
-		// Relink normally closes the old entry explicitly. Replacing it here is
-		// a final identity guard for callers that raced with catalog refresh.
 		watcherToClose = entry.watcher
-		for subscriber := range entry.subscribers {
-			close(subscriber)
-		}
+		closeSubscribers(entry)
 		delete(s.projects, projectID)
 		entry = nil
 	}
 	if entry == nil {
 		s.sequence++
-		entry = &projectWatch{
-			projectID:   projectID,
-			workspace:   canonical,
-			generation:  s.sequence,
-			subscribers: make(map[chan Event]struct{}),
-		}
+		entry = &projectWatch{projectID: projectID, workspace: canonical, generation: s.sequence, subscribers: make(map[chan Event]struct{})}
 		s.projects[projectID] = entry
 	}
-	watchErr := error(nil)
+	var watchErr error
 	if entry.watcher == nil {
 		entry.watcher, watchErr = newWorkspaceWatcher(canonical)
 	}
-	entry.subscribers[channel] = struct{}{}
-	channel <- projectResyncEvent(entry)
-	watcher := entry.watcher
-	generation := entry.generation
+	entry.subscribers[ch] = struct{}{}
+	resync := projectResyncEvent(entry)
+	ch <- resync
+	watcher, generation := entry.watcher, entry.generation
 	shouldForward := watcher != nil && !entry.forwarding
 	if shouldForward {
 		entry.forwarding = true
 	}
 	s.mu.Unlock()
-	s.observe(projectResyncEvent(entry))
+	s.observe(resync)
 
 	if watcherToClose != nil {
 		if closeErr := watcherToClose.Close(); closeErr != nil {
-			slog.ErrorContext(context.Background(), "[filewatch] close relinked Project watcher failed",
-				"project_id", projectID, "workspace", canonical, "error", closeErr)
+			slog.Error("[filewatch] close relinked Project watcher failed", "project_id", projectID, "workspace", canonical, "error", closeErr)
 		}
 	}
 	if shouldForward {
 		go s.forwardSafely(projectID, generation, canonical, watcher)
 	}
-
 	var once sync.Once
-	release := func() {
-		once.Do(func() { s.release(projectID, generation, channel) })
-	}
+	release := func() { once.Do(func() { s.release(projectID, generation, ch) }) }
 	if watchErr != nil {
-		return channel, release, fmt.Errorf("watch Project %s directory %q: %w", projectID, canonical, watchErr)
+		return ch, release, fmt.Errorf("watch Project %s directory %q: %w", projectID, canonical, watchErr)
 	}
-	return channel, release, nil
+	return ch, release, nil
 }
 
-// CloseProject terminates one Project generation. Relink/archive uses it after
-// lifecycle admission is fenced; connected clients then reconnect by stable ID.
 func (s *Service) CloseProject(projectID string) {
 	if s == nil {
 		return
@@ -141,26 +144,21 @@ func (s *Service) CloseProject(projectID string) {
 	s.mu.Lock()
 	entry := s.projects[projectID]
 	delete(s.projects, projectID)
-	if entry != nil {
-		for subscriber := range entry.subscribers {
-			close(subscriber)
-			delete(entry.subscribers, subscriber)
-		}
-	}
+	closeSubscribers(entry)
 	s.mu.Unlock()
 	closeProjectWatcher(entry)
 }
 
-func (s *Service) release(projectID string, generation uint64, channel chan Event) {
+func (s *Service) release(projectID string, generation uint64, ch chan Event) {
 	s.mu.Lock()
 	entry := s.projects[projectID]
 	if entry == nil || entry.generation != generation {
 		s.mu.Unlock()
 		return
 	}
-	if _, exists := entry.subscribers[channel]; exists {
-		delete(entry.subscribers, channel)
-		close(channel)
+	if _, ok := entry.subscribers[ch]; ok {
+		delete(entry.subscribers, ch)
+		close(ch)
 	}
 	if len(entry.subscribers) > 0 {
 		s.mu.Unlock()
@@ -182,17 +180,24 @@ func (s *Service) Close() {
 	}
 	s.closed = true
 	entries := make([]*projectWatch, 0, len(s.projects))
-	for projectID, entry := range s.projects {
-		for subscriber := range entry.subscribers {
-			close(subscriber)
-			delete(entry.subscribers, subscriber)
-		}
+	for id, entry := range s.projects {
+		closeSubscribers(entry)
 		entries = append(entries, entry)
-		delete(s.projects, projectID)
+		delete(s.projects, id)
 	}
 	s.mu.Unlock()
 	for _, entry := range entries {
 		closeProjectWatcher(entry)
+	}
+}
+
+func closeSubscribers(entry *projectWatch) {
+	if entry == nil {
+		return
+	}
+	for ch := range entry.subscribers {
+		close(ch)
+		delete(entry.subscribers, ch)
 	}
 }
 
@@ -201,32 +206,23 @@ func closeProjectWatcher(entry *projectWatch) {
 		return
 	}
 	if err := entry.watcher.Close(); err != nil {
-		slog.ErrorContext(context.Background(), "[filewatch] close Project watcher failed",
-			"project_id", entry.projectID, "workspace", entry.workspace, "error", err)
+		slog.Error("[filewatch] close Project watcher failed", "project_id", entry.projectID, "workspace", entry.workspace, "error", err)
 	}
 }
 
 func (s *Service) forwardSafely(projectID string, generation uint64, workspace string, watcher *workspaceWatcher) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			slog.ErrorContext(context.Background(), "[filewatch] Project event forwarding panic recovered",
-				"project_id", projectID, "workspace", workspace, "error", recovered)
+			slog.Error("[filewatch] Project event forwarding panic recovered", "project_id", projectID, "workspace", workspace, "error", recovered)
 			s.publish(projectID, generation, Event{ProjectID: projectID, Workspace: workspace, Source: eventSource, Resync: true})
 		}
 	}()
 	for next := range watcher.Events() {
-		paths := make([]string, 0, len(next.changes))
-		for _, change := range next.changes {
-			paths = append(paths, change.Path)
+		paths := make([]string, len(next.changes))
+		for i, change := range next.changes {
+			paths[i] = change.Path
 		}
-		s.publish(projectID, generation, Event{
-			ProjectID: projectID,
-			Workspace: workspace,
-			Source:    eventSource,
-			Changes:   next.changes,
-			Paths:     paths,
-			Resync:    next.resync,
-		})
+		s.publish(projectID, generation, Event{ProjectID: projectID, Workspace: workspace, Source: eventSource, Changes: next.changes, Paths: paths, Resync: next.resync})
 	}
 	s.publish(projectID, generation, Event{ProjectID: projectID, Workspace: workspace, Source: eventSource, Resync: true})
 }
@@ -252,31 +248,27 @@ func (s *Service) observe(event Event) {
 	}
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			slog.ErrorContext(context.Background(), "[filewatch] projection observer panic recovered",
-				"project_id", event.ProjectID, "workspace", event.Workspace, "error", recovered)
+			slog.Error("[filewatch] projection observer panic recovered", "project_id", event.ProjectID, "workspace", event.Workspace, "error", recovered)
 		}
 	}()
 	observer(event)
 }
 
 func broadcastProjectEvent(entry *projectWatch, event Event) {
-	for subscriber := range entry.subscribers {
+	for sub := range entry.subscribers {
 		select {
-		case subscriber <- event:
+		case sub <- event:
 		default:
-			// Events are invalidation hints. Replace a lagging suffix with one
-			// canonical resync instead of retaining an unbounded queue.
-		drain:
-			for {
+			for len(sub) > 0 {
 				select {
-				case <-subscriber:
-					continue
+				case <-sub:
 				default:
-					break drain
+					goto sendResync
 				}
 			}
+		sendResync:
 			select {
-			case subscriber <- projectResyncEvent(entry):
+			case sub <- projectResyncEvent(entry):
 			default:
 			}
 		}

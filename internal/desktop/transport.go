@@ -12,12 +12,33 @@ import (
 	"os"
 	"runtime"
 	"strings"
+	"time"
 
+	"denova/internal/update"
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/plugins/updater"
 )
 
 //go:embed preload.js
 var preload string
+
+// Bridge exposes shell-only IPC operations to the owning page.
+type Bridge struct{ shell *shell }
+
+type DirectorySelection struct {
+	Path     string `json:"path"`
+	Canceled bool   `json:"canceled"`
+}
+
+type Appearance struct {
+	Locale string `json:"locale"`
+	Theme  string `json:"theme"`
+}
+
+type UpdatePreferences struct {
+	AutomaticChecks    bool `json:"automaticChecks"`
+	AutomaticDownloads bool `json:"automaticDownloads"`
+}
 
 func desktopOrigin() string {
 	if runtime.GOOS == "windows" {
@@ -29,6 +50,16 @@ func desktopOrigin() string {
 func ownPage(raw string) bool {
 	u, err := url.Parse(raw)
 	return err == nil && u.User == nil && (u.Scheme+"://"+u.Host == desktopOrigin() || u.Scheme+"://"+u.Host == "mygo://localhost")
+}
+
+func sanitizeProxyHeaders(h http.Header, token string) {
+	for _, key := range []string{"Cookie", "Referer", "Authorization", "X-Denova-Desktop"} {
+		h.Del(key)
+	}
+	h.Set("Origin", desktopOrigin())
+	if token != "" {
+		h.Set("X-Denova-Desktop", token)
+	}
 }
 
 func (s *shell) serve(w http.ResponseWriter, r *http.Request) {
@@ -55,17 +86,15 @@ func (s *shell) serve(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Invalid backend URL", http.StatusBadGateway)
 		return
 	}
+	token := ""
+	if upstream == b.url {
+		token = b.token
+	}
 	proxy := httputil.ReverseProxy{
 		FlushInterval: -1,
 		Rewrite: func(p *httputil.ProxyRequest) {
 			p.SetURL(target)
-			for _, key := range []string{"Cookie", "Referer", "Authorization", "X-Denova-Desktop"} {
-				p.Out.Header.Del(key)
-			}
-			p.Out.Header.Set("Origin", desktopOrigin())
-			if upstream == b.url {
-				p.Out.Header.Set("X-Denova-Desktop", b.token)
-			}
+			sanitizeProxyHeaders(p.Out.Header, token)
 		},
 		ModifyResponse: func(response *http.Response) error { response.Header.Del("Set-Cookie"); return nil },
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
@@ -78,9 +107,42 @@ func (s *shell) serve(w http.ResponseWriter, r *http.Request) {
 	proxy.ServeHTTP(w, r)
 }
 
-// Bridge exposes only shell operations. Go's IPC identifies the owning page;
-// business requests continue through the same HTTP API as the Web distribution.
-type Bridge struct{ shell *shell }
+func (s *shell) preloadScript(b *backend) string {
+	platform := runtime.GOOS
+	if platform == "windows" {
+		platform = "win32"
+	}
+	info, _ := json.Marshal(map[string]string{"platform": platform, "backendOrigin": b.url})
+	return "const denovaShell=" + string(info) + ";\n" + preload
+}
+
+func (s *shell) allowFetch(r *http.Request) bool {
+	p := mygo.CallerPage(r.Context())
+	return p != nil && p.Window() == s.window.Load() && ownPage(p.URL()) && r.URL.Scheme == "http" && r.URL.Host == "mygo.localhost" && r.URL.User == nil && strings.HasPrefix(r.URL.Path, "/api/")
+}
+
+func (s *shell) RoundTrip(r *http.Request) (*http.Response, error) {
+	if !s.allowFetch(r) {
+		return nil, errors.New("untrusted desktop API request")
+	}
+	b := s.backend.Load()
+	if b == nil || b.stopping.Load() {
+		return nil, errors.New("backend unavailable")
+	}
+	target, err := url.Parse(b.url)
+	if err != nil {
+		return nil, err
+	}
+	req := r.Clone(r.Context())
+	req.URL.Scheme, req.URL.Host, req.Host = target.Scheme, target.Host, target.Host
+	sanitizeProxyHeaders(req.Header, b.token)
+	resp, err := http.DefaultTransport.RoundTrip(req)
+	if err != nil {
+		return nil, err
+	}
+	resp.Header.Del("Set-Cookie")
+	return resp, nil
+}
 
 func (b *Bridge) authorize(ctx context.Context) error {
 	p := mygo.CallerPage(ctx)
@@ -88,15 +150,6 @@ func (b *Bridge) authorize(ctx context.Context) error {
 		return errors.New("untrusted desktop caller")
 	}
 	return nil
-}
-
-type DirectorySelection struct {
-	Path     string `json:"path"`
-	Canceled bool   `json:"canceled"`
-}
-type Appearance struct {
-	Locale string `json:"locale"`
-	Theme  string `json:"theme"`
 }
 
 func (b *Bridge) ChooseDirectory(ctx context.Context, initial string) (DirectorySelection, error) {
@@ -126,7 +179,6 @@ func (b *Bridge) SetAppearance(ctx context.Context, appearance Appearance) error
 	err := b.shell.savePreferencesLocked()
 	b.shell.preferencesMu.Unlock()
 	if changed {
-		// Build plugin labels after the locale is applied, on the same thread.
 		mygo.RunOnMain(func() {
 			mygo.Theme.SetSource(mygo.ThemeSource(appearance.Theme))
 			mygo.App.SetLocale(appearance.Locale)
@@ -136,46 +188,60 @@ func (b *Bridge) SetAppearance(ctx context.Context, appearance Appearance) error
 	return err
 }
 
-func (s *shell) preloadScript(b *backend) string {
-	platform := runtime.GOOS
-	if platform == "windows" {
-		platform = "win32"
+func (b *Bridge) OpenMenu(ctx context.Context, id string, x, y int) error {
+	if err := b.authorize(ctx); err != nil {
+		return err
 	}
-	info, _ := json.Marshal(map[string]string{"platform": platform, "backendOrigin": b.url})
-	return "const denovaShell=" + string(info) + ";\n" + preload
+	if id != "application" && id != "edit" && id != "view" {
+		return errors.New("unknown desktop menu")
+	}
+	mygo.RunOnMain(func() {
+		if menu := mygo.App.Menu(); menu != nil {
+			if item := menu.ItemByID(id); item != nil {
+				slog.Info("Desktop menu opened", "menu", id)
+				w := b.shell.window.Load()
+				zoom := w.Page().ZoomFactor()
+				mygo.NewMenu(item.Submenu).PopupAt(w, int(float64(x)*zoom), int(float64(y)*zoom))
+			}
+		}
+	})
+	return nil
 }
 
-// Only the owning page can ask the official fetch plugin for private APIs.
-// The public placeholder is resolved here; the private backend token never
-// enters JavaScript and cannot be forwarded to a renderer-selected host.
-func (s *shell) allowFetch(r *http.Request) bool {
-	p := mygo.CallerPage(r.Context())
-	return p != nil && p.Window() == s.window.Load() && ownPage(p.URL()) && r.URL.Scheme == "http" && r.URL.Host == "mygo.localhost" && r.URL.User == nil && strings.HasPrefix(r.URL.Path, "/api/")
+func (b *Bridge) OpenUpdates(ctx context.Context) error {
+	if err := b.authorize(ctx); err != nil {
+		return err
+	}
+	updater.CheckForUpdates()
+	return nil
 }
-func (s *shell) RoundTrip(r *http.Request) (*http.Response, error) {
-	if !s.allowFetch(r) {
-		return nil, errors.New("untrusted desktop API request")
+
+func (b *Bridge) UpdatePreferences(ctx context.Context) (UpdatePreferences, error) {
+	if err := b.authorize(ctx); err != nil {
+		return UpdatePreferences{}, err
 	}
-	b := s.backend.Load()
-	if b == nil || b.stopping.Load() {
-		return nil, errors.New("backend unavailable")
+	return UpdatePreferences{updater.AutomaticChecks(), updater.AutomaticDownloads()}, nil
+}
+
+func (b *Bridge) SetUpdatePreferences(ctx context.Context, p UpdatePreferences) error {
+	if err := b.authorize(ctx); err != nil {
+		return err
 	}
-	target, err := url.Parse(b.url)
-	if err != nil {
-		return nil, err
+	updater.SetAutomaticDownloads(p.AutomaticDownloads)
+	updater.SetAutomaticChecks(p.AutomaticChecks)
+	return nil
+}
+
+func (b *Bridge) UpdateStatus(ctx context.Context) (update.Status, error) {
+	if err := b.authorize(ctx); err != nil {
+		return update.Status{}, err
 	}
-	request := r.Clone(r.Context())
-	request.URL.Scheme, request.URL.Host = target.Scheme, target.Host
-	request.Host = target.Host
-	for _, key := range []string{"Cookie", "Referer", "Authorization", "X-Denova-Desktop"} {
-		request.Header.Del(key)
+	b.shell.preferencesMu.Lock()
+	completed := b.shell.preferences.CompletedUpdate
+	b.shell.preferencesMu.Unlock()
+	status := update.Status{Distribution: "desktop", Phase: "idle", CurrentVersion: mygo.App.Version(), CheckedAt: updater.LastCheck(), CompletedUpdate: completed}
+	if version := updater.AvailableVersion(); version != "" {
+		status.Check = &update.CheckResult{CurrentVersion: status.CurrentVersion, LatestVersion: version, UpdateAvailable: true, ReleaseURL: "https://github.com/alfredxw/denova/releases/tag/v" + version, PublishedAt: time.Time{}}
 	}
-	request.Header.Set("Origin", desktopOrigin())
-	request.Header.Set("X-Denova-Desktop", b.token)
-	response, err := http.DefaultTransport.RoundTrip(request)
-	if err != nil {
-		return nil, err
-	}
-	response.Header.Del("Set-Cookie")
-	return response, nil
+	return status, nil
 }

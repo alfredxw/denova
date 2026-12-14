@@ -1,7 +1,5 @@
 // Package workspacefs provides single-workspace path confinement, lightweight
-// locking, optimistic-concurrency saves, and atomic UTF-8 text edits without a
-// separate blob store or write-ahead journal. Turn-level diffing and rollback
-// are owned by the unified Git snapshot repository.
+// locking, optimistic-concurrency saves, and atomic UTF-8 text edits.
 package workspacefs
 
 import (
@@ -13,11 +11,15 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
+	"unicode"
 	"unicode/utf8"
 
+	"denova/internal/localfs"
 	"denova/internal/portablepath"
 	workspacelayout "denova/internal/workspace"
 )
@@ -29,15 +31,15 @@ const (
 	ErrorCodeNotFound         = "not_found"
 	ErrorCodeConflict         = "conflict"
 
-	// MaxMutationFileBytes caps regular files read or mutated through workspacefs.
 	MaxMutationFileBytes     = 16 * 1024 * 1024
 	maxMutationFragmentBytes = 4 * 1024 * 1024
 	maxMutationEdits         = 256
 	maxMutationReplacements  = 10_000
 	maxMutationScanBytes     = 64 * 1024 * 1024
+
+	defaultVisibleFileMode os.FileMode = 0o644
 )
 
-// Error is a stable, transport-neutral failure returned by workspacefs.
 type Error struct {
 	Code    string         `json:"code"`
 	Message string         `json:"message"`
@@ -55,7 +57,13 @@ func newError(code, message string, details map[string]any) *Error {
 	return &Error{Code: code, Message: message, Details: details}
 }
 
-// TextEdit describes one literal replacement inside ApplyEdits.
+type FileStats struct {
+	Bytes                   int `json:"bytes"`
+	Characters              int `json:"characters"`
+	NonWhitespaceCharacters int `json:"non_whitespace_characters"`
+	Lines                   int `json:"lines"`
+}
+
 type TextEdit struct {
 	ID         string `json:"id,omitempty"`
 	OldString  string `json:"old_string"`
@@ -63,20 +71,17 @@ type TextEdit struct {
 	ReplaceAll bool   `json:"replace_all,omitempty"`
 }
 
-// AppliedEdit records the replacement count applied for one TextEdit.
 type AppliedEdit struct {
 	ID           string `json:"id"`
 	Replacements int    `json:"replacements"`
 }
 
-// Metadata identifies the caller executing a workspace mutation.
 type Metadata struct {
 	RunID      string `json:"run_id,omitempty"`
 	SessionID  string `json:"session_id,omitempty"`
 	ToolCallID string `json:"tool_call_id,omitempty"`
 }
 
-// ApplyEditsRequest applies literal replacements to an existing UTF-8 file.
 type ApplyEditsRequest struct {
 	Path         string     `json:"path"`
 	BaseRevision string     `json:"base_revision,omitempty"`
@@ -84,7 +89,6 @@ type ApplyEditsRequest struct {
 	Metadata     Metadata   `json:"metadata"`
 }
 
-// ReplaceFileRequest creates or overwrites a regular UTF-8 file.
 type ReplaceFileRequest struct {
 	Path         string   `json:"path"`
 	Content      string   `json:"content"`
@@ -92,20 +96,17 @@ type ReplaceFileRequest struct {
 	Metadata     Metadata `json:"metadata"`
 }
 
-// DeleteFileRequest removes an existing regular file.
 type DeleteFileRequest struct {
 	Path         string   `json:"path"`
 	BaseRevision string   `json:"base_revision,omitempty"`
 	Metadata     Metadata `json:"metadata"`
 }
 
-// SaveResult reports whether an editor save modified bytes on disk.
 type SaveResult struct {
 	Revision string `json:"revision"`
 	Changed  bool   `json:"changed"`
 }
 
-// MutationResult describes one completed atomic file mutation.
 type MutationResult struct {
 	ID           string        `json:"id"`
 	Path         string        `json:"path"`
@@ -134,54 +135,15 @@ type Service struct {
 	mu                sync.RWMutex
 }
 
-// Revision returns the canonical SHA-256 content revision string.
 func Revision(content []byte) string {
 	sum := sha256.Sum256(content)
 	return fmt.Sprintf("sha256:%x", sum[:])
 }
 
-func resolveAncestorSymlinks(input string) string {
-	clean := filepath.Clean(input)
-	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
-		return filepath.Clean(resolved)
-	}
-	var suffix []string
-	curr := clean
-	for {
-		parent := filepath.Dir(curr)
-		if parent == curr {
-			return clean
-		}
-		suffix = append(suffix, filepath.Base(curr))
-		curr = parent
-		if resolved, err := filepath.EvalSymlinks(curr); err == nil {
-			parts := make([]string, 0, len(suffix)+1)
-			parts = append(parts, resolved)
-			for i := len(suffix) - 1; i >= 0; i-- {
-				parts = append(parts, suffix[i])
-			}
-			return filepath.Clean(filepath.Join(parts...))
-		}
-	}
-}
+func ForWorkspace(workspace string) (*Service, error) { return forWorkspaceAt(workspace, "") }
 
-func stateRevision(content []byte, exists bool) string {
-	if !exists {
-		return "missing"
-	}
-	return Revision(content)
-}
-
-// ForWorkspace returns the shared Service for workspace with no separate stateRoot.
-func ForWorkspace(workspace string) (*Service, error) {
-	return forWorkspaceAt(workspace, "")
-}
-
-// ForWorkspaceAt returns the shared Service for workspace, recording stateRoot
-// so internal Project Store files nested beneath workspace can never be mutated.
 func ForWorkspaceAt(workspace, stateRoot string) (*Service, error) {
-	stateRoot = strings.TrimSpace(stateRoot)
-	if stateRoot == "" {
+	if stateRoot = strings.TrimSpace(stateRoot); stateRoot == "" {
 		return nil, newError(ErrorCodeConflict, "Project Store root is empty", nil)
 	}
 	absState, err := filepath.Abs(stateRoot)
@@ -192,18 +154,10 @@ func ForWorkspaceAt(workspace, stateRoot string) (*Service, error) {
 }
 
 func forWorkspaceAt(workspace, stateRoot string) (*Service, error) {
-	workspace = strings.TrimSpace(workspace)
-	if workspace == "" {
-		return nil, newError(ErrorCodeConflict, "workspace path is empty", nil)
-	}
-	abs, err := filepath.Abs(workspace)
+	abs, err := canonicalWorkspacePath(workspace)
 	if err != nil {
 		return nil, err
 	}
-	if canonical, canonErr := filepath.EvalSymlinks(abs); canonErr == nil {
-		abs = canonical
-	}
-	abs = filepath.Clean(abs)
 	info, err := os.Stat(abs)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -218,71 +172,38 @@ func forWorkspaceAt(workspace, stateRoot string) (*Service, error) {
 	if canonicalState != "" {
 		canonicalState = resolveAncestorSymlinks(canonicalState)
 	}
-
 	workspaceServices.Lock()
 	defer workspaceServices.Unlock()
-	if existing := workspaceServices.items[abs]; existing != nil {
-		if os.SameFile(existing.workspaceIdentity, info) {
-			if canonicalState != "" && existing.stateRoot != "" && existing.stateRoot != canonicalState {
-				return nil, newError(ErrorCodeConflict, "workspace is already bound to a different Project Store", map[string]any{
-					"workspace": abs,
-				})
-			}
-			if canonicalState != "" && existing.stateRoot == "" {
-				existing.stateRoot = canonicalState
-				existing.nestedStateRel = computeNestedRel(abs, canonicalState)
-			}
-			return existing, nil
+	if existing := workspaceServices.items[abs]; existing != nil && os.SameFile(existing.workspaceIdentity, info) {
+		if canonicalState != "" && existing.stateRoot != "" && existing.stateRoot != canonicalState {
+			return nil, newError(ErrorCodeConflict, "workspace is already bound to a different Project Store", map[string]any{"workspace": abs})
 		}
+		if canonicalState != "" && existing.stateRoot == "" {
+			existing.stateRoot, existing.nestedStateRel = canonicalState, computeNestedRel(abs, canonicalState)
+		}
+		return existing, nil
 	}
-	svc := &Service{
-		workspace:         abs,
-		stateRoot:         canonicalState,
-		nestedStateRel:    computeNestedRel(abs, canonicalState),
-		workspaceIdentity: info,
-	}
+	svc := &Service{workspace: abs, stateRoot: canonicalState, nestedStateRel: computeNestedRel(abs, canonicalState), workspaceIdentity: info}
 	workspaceServices.items[abs] = svc
 	return svc, nil
 }
 
-func computeNestedRel(workspace, stateRoot string) string {
-	if stateRoot == "" {
-		return ""
-	}
-	rel, err := filepath.Rel(workspace, stateRoot)
-	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return ""
-	}
-	return filepath.ToSlash(filepath.Clean(rel))
-}
-
-// ForgetWorkspace evicts the cached Service for workspace after draining active locks.
 func ForgetWorkspace(workspace string) error {
-	workspace = strings.TrimSpace(workspace)
-	if workspace == "" {
-		return newError(ErrorCodeConflict, "workspace path is empty", nil)
-	}
-	abs, err := filepath.Abs(workspace)
+	abs, err := canonicalWorkspacePath(workspace)
 	if err != nil {
 		return err
 	}
-	if canonical, canonErr := filepath.EvalSymlinks(abs); canonErr == nil {
-		abs = canonical
-	}
-	abs = filepath.Clean(abs)
 	workspaceServices.Lock()
 	svc := workspaceServices.items[abs]
 	delete(workspaceServices.items, abs)
 	workspaceServices.Unlock()
-	if svc == nil {
-		return nil
+	if svc != nil {
+		svc.mu.Lock()
+		svc.mu.Unlock()
 	}
-	svc.mu.Lock()
-	svc.mu.Unlock()
 	return nil
 }
 
-// Workspace returns the canonical absolute workspace directory.
 func (s *Service) Workspace() string {
 	if s == nil {
 		return ""
@@ -290,7 +211,6 @@ func (s *Service) Workspace() string {
 	return s.workspace
 }
 
-// StateRoot returns the associated Project Store root when configured.
 func (s *Service) StateRoot() string {
 	if s == nil {
 		return ""
@@ -298,45 +218,35 @@ func (s *Service) StateRoot() string {
 	return s.stateRoot
 }
 
-// WithReadLock executes a read-only workspace operation (such as a snapshot or
-// diff scan) concurrently with other readers while excluding overlapping atomic writes.
 func (s *Service) WithReadLock(ctx context.Context, action func() error) error {
-	if s == nil {
-		return newError(ErrorCodeConflict, "workspace service is nil", nil)
-	}
-	if action == nil {
-		return newError(ErrorCodeConflict, "workspace action is nil", nil)
-	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if err := contextErr(ctx); err != nil {
-		return err
-	}
-	return action()
+	return s.withLock(ctx, false, action)
 }
 
-// WithWriteLock serializes multi-file structural mutations (such as chapter
-// renumbering, version restores, or resource pack installs). Never hold it
-// across arbitrary long-running shell commands.
 func (s *Service) WithWriteLock(ctx context.Context, action func() error) error {
+	return s.withLock(ctx, true, action)
+}
+
+func (s *Service) withLock(ctx context.Context, write bool, action func() error) error {
 	if s == nil {
 		return newError(ErrorCodeConflict, "workspace service is nil", nil)
 	}
 	if action == nil {
 		return newError(ErrorCodeConflict, "workspace action is nil", nil)
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	if write {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+	} else {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+	}
 	if err := contextErr(ctx); err != nil {
 		return err
 	}
 	return action()
 }
 
-// VisibleRelPath validates and normalizes a workspace-relative path. Regular
-// dotfiles (such as .gitignore or .github/workflows/ci.yml) are permitted; only
-// .git, Denova metadata directories, nested Project Store paths, traversals,
-// and non-portable names are rejected.
+// VisibleRelPath validates and normalizes a workspace-relative path.
 func (s *Service) VisibleRelPath(input string) (string, error) {
 	trimmed := strings.TrimSpace(input)
 	if trimmed == "" {
@@ -344,20 +254,16 @@ func (s *Service) VisibleRelPath(input string) (string, error) {
 	}
 	var rel string
 	if filepath.IsAbs(trimmed) {
-		abs := filepath.Clean(trimmed)
 		var err error
-		rel, err = filepath.Rel(s.workspace, abs)
-		if err != nil {
+		if rel, err = filepath.Rel(s.workspace, filepath.Clean(trimmed)); err != nil {
 			return "", newError(ErrorCodeConflict, "file path is outside the workspace", map[string]any{"path": input})
 		}
 	} else {
 		if strings.Contains(trimmed, `\`) {
 			return "", newError(ErrorCodeConflict, "workspace paths must use forward slashes", map[string]any{"path": input})
 		}
-		for _, segment := range strings.Split(trimmed, "/") {
-			if segment == ".." {
-				return "", newError(ErrorCodeConflict, "workspace paths must not contain parent traversal segments", map[string]any{"path": input})
-			}
+		if slices.Contains(strings.Split(trimmed, "/"), "..") {
+			return "", newError(ErrorCodeConflict, "workspace paths must not contain parent traversal segments", map[string]any{"path": input})
 		}
 		rel = filepath.Clean(filepath.FromSlash(trimmed))
 	}
@@ -365,8 +271,8 @@ func (s *Service) VisibleRelPath(input string) (string, error) {
 		return "", newError(ErrorCodeConflict, "file path is outside the workspace", map[string]any{"path": input})
 	}
 	portableRel := filepath.ToSlash(rel)
-	for _, component := range strings.Split(portableRel, "/") {
-		if component == "" || isReservedComponent(component) {
+	for comp := range strings.SplitSeq(portableRel, "/") {
+		if comp == "" || comp == ".git" || comp == workspacelayout.DataDirName || comp == workspacelayout.LegacyDataDirName {
 			return "", newError(ErrorCodeConflict, "reserved internal workspace paths cannot be changed", map[string]any{"path": input})
 		}
 	}
@@ -382,20 +288,13 @@ func (s *Service) VisibleRelPath(input string) (string, error) {
 	return portableRel, nil
 }
 
-func isReservedComponent(component string) bool {
-	return component == ".git" ||
-		component == workspacelayout.DataDirName ||
-		component == workspacelayout.LegacyDataDirName
-}
-
-// ReadFile reads one regular visible file and returns its content and SHA-256 revision.
-func (s *Service) ReadFile(path string) (string, string, error) {
+func (s *Service) ReadFile(p string) (string, string, error) {
 	if s == nil {
 		return "", "", newError(ErrorCodeConflict, "workspace service is nil", nil)
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	rel, err := s.VisibleRelPath(path)
+	rel, err := s.VisibleRelPath(p)
 	if err != nil {
 		return "", "", err
 	}
@@ -406,199 +305,142 @@ func (s *Service) ReadFile(path string) (string, string, error) {
 	return string(data), Revision(data), nil
 }
 
-// SaveFile persists an editor save after verifying optimistic baseRevision.
-func (s *Service) SaveFile(ctx context.Context, path, content, baseRevision string) (SaveResult, error) {
-	if s == nil {
-		return SaveResult{}, newError(ErrorCodeConflict, "workspace service is nil", nil)
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := contextErr(ctx); err != nil {
-		return SaveResult{}, err
-	}
-	rel, err := s.VisibleRelPath(path)
-	if err != nil {
-		return SaveResult{}, err
-	}
-	expected, err := requireBaseRevision(rel, baseRevision)
-	if err != nil {
-		return SaveResult{}, err
-	}
-	before, beforeExists, err := s.readVisibleState(rel)
-	if err != nil {
-		return SaveResult{}, err
-	}
-	actual := stateRevision(before, beforeExists)
-	if err := checkRevision(rel, expected, actual); err != nil {
-		return SaveResult{}, err
-	}
-	after := []byte(content)
-	if len(after) > MaxMutationFileBytes {
-		return SaveResult{}, newError(ErrorCodeInvalidEdit, "workspace file exceeds the mutation limit", map[string]any{
-			"path": rel, "max_bytes": MaxMutationFileBytes, "workspace_mutated": false,
-		})
-	}
-	revision := Revision(after)
-	if beforeExists && actual == revision {
-		return SaveResult{Revision: revision, Changed: false}, nil
-	}
-	if err := s.atomicWriteVisibleFile(rel, after, nil); err != nil {
-		return SaveResult{}, err
-	}
-	return SaveResult{Revision: revision, Changed: true}, nil
+func (s *Service) SaveFile(ctx context.Context, p, content, baseRevision string) (SaveResult, error) {
+	var res SaveResult
+	err := s.withLock(ctx, true, func() error {
+		rel, err := s.VisibleRelPath(p)
+		if err != nil {
+			return err
+		}
+		expected := strings.TrimSpace(baseRevision)
+		if expected == "" {
+			return newError(ErrorCodeRevisionConflict, "base_revision is required", map[string]any{"path": rel, "workspace_mutated": false})
+		}
+		before, beforeExists, err := s.readVisibleState(rel)
+		if err != nil {
+			return err
+		}
+		actual := stateRevision(before, beforeExists)
+		if err := checkRevision(rel, expected, actual); err != nil {
+			return err
+		}
+		after := []byte(content)
+		if len(after) > MaxMutationFileBytes {
+			return newError(ErrorCodeInvalidEdit, "workspace file exceeds the mutation limit", map[string]any{"path": rel, "max_bytes": MaxMutationFileBytes, "workspace_mutated": false})
+		}
+		rev := Revision(after)
+		if beforeExists && actual == rev {
+			res = SaveResult{Revision: rev, Changed: false}
+			return nil
+		}
+		if err := s.atomicWriteVisibleFile(rel, after, nil); err != nil {
+			return err
+		}
+		res = SaveResult{Revision: rev, Changed: true}
+		return nil
+	})
+	return res, err
 }
 
-// ApplyEdits validates literal text replacements against the current file and writes atomically.
 func (s *Service) ApplyEdits(ctx context.Context, req ApplyEditsRequest) (MutationResult, error) {
-	if s == nil {
-		return MutationResult{}, newError(ErrorCodeConflict, "workspace service is nil", nil)
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := contextErr(ctx); err != nil {
-		return MutationResult{}, err
-	}
-	rel, err := s.VisibleRelPath(req.Path)
-	if err != nil {
-		return MutationResult{}, err
-	}
-	before, beforeMode, err := s.readVisibleFileWithMode(rel)
-	if err != nil {
-		return MutationResult{}, err
-	}
-	actual := Revision(before)
-	if expected := strings.TrimSpace(req.BaseRevision); expected != "" {
-		if err := checkRevision(rel, expected, actual); err != nil {
-			return MutationResult{}, err
+	var res MutationResult
+	err := s.withLock(ctx, true, func() error {
+		rel, err := s.VisibleRelPath(req.Path)
+		if err != nil {
+			return err
 		}
-	}
-	if !utf8.Valid(before) {
-		return MutationResult{}, newError(ErrorCodeInvalidEdit, "workspace file is not valid UTF-8 text", map[string]any{
-			"path": rel, "workspace_mutated": false,
-		})
-	}
-	updated, applied, err := planTextEdits(rel, string(before), req.Edits)
-	if err != nil {
-		return MutationResult{}, err
-	}
-	after := []byte(updated)
-	revision := Revision(after)
-	if err := s.atomicWriteVisibleFile(rel, after, &beforeMode); err != nil {
-		return MutationResult{}, err
-	}
-	stats := measureFileStats(after)
-	return MutationResult{
-		ID:           newID("chg"),
-		Path:         rel,
-		BaseRevision: actual,
-		Revision:     revision,
-		BeforeExists: true,
-		AfterExists:  true,
-		Edits:        applied,
-		FileStats:    &stats,
-		RunID:        strings.TrimSpace(req.Metadata.RunID),
-		SessionID:    strings.TrimSpace(req.Metadata.SessionID),
-		ToolCallID:   strings.TrimSpace(req.Metadata.ToolCallID),
-	}, nil
+		before, beforeMode, err := s.readVisibleFileWithMode(rel)
+		if err != nil {
+			return err
+		}
+		actual := Revision(before)
+		if err := checkOptionalRevision(rel, req.BaseRevision, actual); err != nil {
+			return err
+		}
+		if !utf8.Valid(before) {
+			return newError(ErrorCodeInvalidEdit, "workspace file is not valid UTF-8 text", map[string]any{"path": rel, "workspace_mutated": false})
+		}
+		updated, applied, err := planTextEdits(rel, string(before), req.Edits)
+		if err != nil {
+			return err
+		}
+		after := []byte(updated)
+		if err := s.atomicWriteVisibleFile(rel, after, &beforeMode); err != nil {
+			return err
+		}
+		stats := measureFileStats(after)
+		res = buildMutationResult(rel, actual, Revision(after), true, true, applied, &stats, req.Metadata)
+		return nil
+	})
+	return res, err
 }
 
-// ReplaceFile creates or replaces a UTF-8 file atomically.
 func (s *Service) ReplaceFile(ctx context.Context, req ReplaceFileRequest) (MutationResult, error) {
-	if s == nil {
-		return MutationResult{}, newError(ErrorCodeConflict, "workspace service is nil", nil)
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := contextErr(ctx); err != nil {
-		return MutationResult{}, err
-	}
-	rel, err := s.VisibleRelPath(req.Path)
-	if err != nil {
-		return MutationResult{}, err
-	}
-	if !utf8.ValidString(req.Content) {
-		return MutationResult{}, newError(ErrorCodeInvalidEdit, "file content is not valid UTF-8 text", map[string]any{
-			"path": rel, "workspace_mutated": false,
-		})
-	}
-	after := []byte(req.Content)
-	if len(after) > MaxMutationFileBytes {
-		return MutationResult{}, newError(ErrorCodeInvalidEdit, "workspace file exceeds the mutation limit", map[string]any{
-			"path": rel, "max_bytes": MaxMutationFileBytes, "workspace_mutated": false,
-		})
-	}
-	before, beforeExists, err := s.readVisibleState(rel)
-	if err != nil {
-		return MutationResult{}, err
-	}
-	actual := stateRevision(before, beforeExists)
-	if expected := strings.TrimSpace(req.BaseRevision); expected != "" {
-		if err := checkRevision(rel, expected, actual); err != nil {
-			return MutationResult{}, err
+	var res MutationResult
+	err := s.withLock(ctx, true, func() error {
+		rel, err := s.VisibleRelPath(req.Path)
+		if err != nil {
+			return err
 		}
-	}
-	revision := Revision(after)
-	if beforeExists && actual == revision {
-		return MutationResult{}, newError(ErrorCodeNoChange, "file content is unchanged", map[string]any{
-			"path": rel, "revision": revision, "workspace_mutated": false,
-		})
-	}
-	if err := s.atomicWriteVisibleFile(rel, after, nil); err != nil {
-		return MutationResult{}, err
-	}
-	stats := measureFileStats(after)
-	return MutationResult{
-		ID:           newID("chg"),
-		Path:         rel,
-		BaseRevision: actual,
-		Revision:     revision,
-		BeforeExists: beforeExists,
-		AfterExists:  true,
-		FileStats:    &stats,
-		RunID:        strings.TrimSpace(req.Metadata.RunID),
-		SessionID:    strings.TrimSpace(req.Metadata.SessionID),
-		ToolCallID:   strings.TrimSpace(req.Metadata.ToolCallID),
-	}, nil
+		if !utf8.ValidString(req.Content) {
+			return newError(ErrorCodeInvalidEdit, "file content is not valid UTF-8 text", map[string]any{"path": rel, "workspace_mutated": false})
+		}
+		after := []byte(req.Content)
+		if len(after) > MaxMutationFileBytes {
+			return newError(ErrorCodeInvalidEdit, "workspace file exceeds the mutation limit", map[string]any{"path": rel, "max_bytes": MaxMutationFileBytes, "workspace_mutated": false})
+		}
+		before, beforeExists, err := s.readVisibleState(rel)
+		if err != nil {
+			return err
+		}
+		actual := stateRevision(before, beforeExists)
+		if err := checkOptionalRevision(rel, req.BaseRevision, actual); err != nil {
+			return err
+		}
+		rev := Revision(after)
+		if beforeExists && actual == rev {
+			return newError(ErrorCodeNoChange, "file content is unchanged", map[string]any{"path": rel, "revision": rev, "workspace_mutated": false})
+		}
+		if err := s.atomicWriteVisibleFile(rel, after, nil); err != nil {
+			return err
+		}
+		stats := measureFileStats(after)
+		res = buildMutationResult(rel, actual, rev, beforeExists, true, nil, &stats, req.Metadata)
+		return nil
+	})
+	return res, err
 }
 
-// DeleteFile removes an existing regular file atomically.
 func (s *Service) DeleteFile(ctx context.Context, req DeleteFileRequest) (MutationResult, error) {
-	if s == nil {
-		return MutationResult{}, newError(ErrorCodeConflict, "workspace service is nil", nil)
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := contextErr(ctx); err != nil {
-		return MutationResult{}, err
-	}
-	rel, err := s.VisibleRelPath(req.Path)
-	if err != nil {
-		return MutationResult{}, err
-	}
-	before, _, err := s.readVisibleFileWithMode(rel)
-	if err != nil {
-		return MutationResult{}, err
-	}
-	actual := Revision(before)
-	if expected := strings.TrimSpace(req.BaseRevision); expected != "" {
-		if err := checkRevision(rel, expected, actual); err != nil {
-			return MutationResult{}, err
+	var res MutationResult
+	err := s.withLock(ctx, true, func() error {
+		rel, err := s.VisibleRelPath(req.Path)
+		if err != nil {
+			return err
 		}
-	}
-	if err := s.atomicRemoveVisibleFile(rel); err != nil {
-		return MutationResult{}, err
-	}
+		before, _, err := s.readVisibleFileWithMode(rel)
+		if err != nil {
+			return err
+		}
+		actual := Revision(before)
+		if err := checkOptionalRevision(rel, req.BaseRevision, actual); err != nil {
+			return err
+		}
+		if err := s.atomicRemoveVisibleFile(rel); err != nil {
+			return err
+		}
+		res = buildMutationResult(rel, actual, "missing", true, false, nil, nil, req.Metadata)
+		return nil
+	})
+	return res, err
+}
+
+func buildMutationResult(rel, baseRev, rev string, beforeExists, afterExists bool, edits []AppliedEdit, stats *FileStats, meta Metadata) MutationResult {
 	return MutationResult{
-		ID:           newID("chg"),
-		Path:         rel,
-		BaseRevision: actual,
-		Revision:     "missing",
-		BeforeExists: true,
-		AfterExists:  false,
-		RunID:        strings.TrimSpace(req.Metadata.RunID),
-		SessionID:    strings.TrimSpace(req.Metadata.SessionID),
-		ToolCallID:   strings.TrimSpace(req.Metadata.ToolCallID),
-	}, nil
+		ID: newID("chg"), Path: rel, BaseRevision: baseRev, Revision: rev,
+		BeforeExists: beforeExists, AfterExists: afterExists, Edits: edits, FileStats: stats,
+		RunID: strings.TrimSpace(meta.RunID), SessionID: strings.TrimSpace(meta.SessionID), ToolCallID: strings.TrimSpace(meta.ToolCallID),
+	}
 }
 
 func (s *Service) readVisibleState(rel string) ([]byte, bool, error) {
@@ -619,7 +461,8 @@ func (s *Service) readVisibleFileWithMode(rel string) ([]byte, os.FileMode, erro
 		return nil, 0, err
 	}
 	defer root.Close()
-	entryInfo, err := root.Lstat(filepath.FromSlash(rel))
+	relOS := filepath.FromSlash(rel)
+	entryInfo, err := root.Lstat(relOS)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, 0, newError(ErrorCodeNotFound, "workspace file not found", map[string]any{"path": rel, "workspace_mutated": false})
 	}
@@ -629,29 +472,27 @@ func (s *Service) readVisibleFileWithMode(rel string) ([]byte, os.FileMode, erro
 	if entryInfo.Mode()&os.ModeSymlink != 0 || !entryInfo.Mode().IsRegular() {
 		return nil, 0, newError(ErrorCodeConflict, "workspace mutation only supports regular non-symlink files", map[string]any{"path": rel, "workspace_mutated": false})
 	}
-	file, err := root.Open(filepath.FromSlash(rel))
+	f, err := root.Open(relOS)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, 0, newError(ErrorCodeNotFound, "workspace file not found", map[string]any{"path": rel, "workspace_mutated": false})
 	}
 	if err != nil {
 		return nil, 0, err
 	}
-	defer file.Close()
-	info, err := file.Stat()
+	defer f.Close()
+	info, err := f.Stat()
 	if err != nil {
 		return nil, 0, err
 	}
 	if !info.Mode().IsRegular() || !os.SameFile(entryInfo, info) {
 		return nil, 0, newError(ErrorCodeConflict, "workspace file changed while it was being opened", map[string]any{"path": rel, "workspace_mutated": false})
 	}
-	data, err := io.ReadAll(io.LimitReader(file, MaxMutationFileBytes+1))
+	data, err := io.ReadAll(io.LimitReader(f, MaxMutationFileBytes+1))
 	if err != nil {
 		return nil, 0, err
 	}
 	if len(data) > MaxMutationFileBytes {
-		return nil, 0, newError(ErrorCodeConflict, "workspace file exceeds the mutation limit", map[string]any{
-			"path": rel, "max_bytes": MaxMutationFileBytes, "workspace_mutated": false,
-		})
+		return nil, 0, newError(ErrorCodeConflict, "workspace file exceeds the mutation limit", map[string]any{"path": rel, "max_bytes": MaxMutationFileBytes, "workspace_mutated": false})
 	}
 	return data, info.Mode().Perm(), nil
 }
@@ -671,32 +512,201 @@ func (s *Service) openWorkspaceRoot() (*os.Root, error) {
 	}
 	if !os.SameFile(s.workspaceIdentity, info) {
 		_ = root.Close()
-		return nil, newError(ErrorCodeConflict, "workspace root identity changed; reopen the workspace", map[string]any{
-			"workspace": s.workspace,
-		})
+		return nil, newError(ErrorCodeConflict, "workspace root identity changed; reopen the workspace", map[string]any{"workspace": s.workspace})
 	}
 	return root, nil
 }
 
-func requireBaseRevision(path, baseRevision string) (string, error) {
-	trimmed := strings.TrimSpace(baseRevision)
-	if trimmed == "" {
-		return "", newError(ErrorCodeRevisionConflict, "base_revision is required", map[string]any{
-			"path": path, "workspace_mutated": false,
-		})
+func (s *Service) atomicWriteVisibleFile(rel string, content []byte, requestedMode *os.FileMode) error {
+	root, err := s.openWorkspaceRoot()
+	if err != nil {
+		return err
 	}
-	return trimmed, nil
+	defer root.Close()
+	parent := visibleParentRel(rel)
+	if err := ensureVisibleParent(root, parent); err != nil {
+		return err
+	}
+	mode := defaultVisibleFileMode
+	if requestedMode != nil {
+		mode = requestedMode.Perm()
+	} else if info, err := root.Lstat(filepath.FromSlash(rel)); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return newError(ErrorCodeConflict, "workspace path is not a regular file", map[string]any{"path": rel, "workspace_mutated": false})
+		}
+		mode = info.Mode().Perm()
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	var rnd [8]byte
+	if _, err := cryptorand.Read(rnd[:]); err != nil {
+		return err
+	}
+	tmpPath := filepath.FromSlash(path.Join(parent, fmt.Sprintf(".%s.denova-%x.tmp", path.Base(rel), rnd[:])))
+	f, err := root.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+	if err != nil {
+		return err
+	}
+	removeTmp := true
+	defer func() {
+		_ = f.Close()
+		if removeTmp {
+			_ = root.Remove(tmpPath)
+		}
+	}()
+	if requestedMode != nil {
+		if err := f.Chmod(mode); err != nil {
+			return err
+		}
+	}
+	if _, err := f.Write(content); err != nil {
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := root.Rename(tmpPath, filepath.FromSlash(rel)); err != nil {
+		return err
+	}
+	removeTmp = false
+	return localfs.SyncRootDirectory(root, parent)
 }
 
-func checkRevision(path, expected, actual string) error {
+func (s *Service) atomicRemoveVisibleFile(rel string) error {
+	root, err := s.openWorkspaceRoot()
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	if err := root.Remove(filepath.FromSlash(rel)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return localfs.SyncRootDirectory(root, visibleParentRel(rel))
+}
+
+func visibleParentRel(rel string) string {
+	if parent := path.Dir(filepath.ToSlash(rel)); parent != "" {
+		return parent
+	}
+	return "."
+}
+
+func ensureVisibleParent(root *os.Root, parent string) error {
+	if parent == "." || parent == "" {
+		return nil
+	}
+	current := "."
+	for comp := range strings.SplitSeq(parent, "/") {
+		if comp == "" || comp == "." {
+			continue
+		}
+		next := path.Join(current, comp)
+		nextOS := filepath.FromSlash(next)
+		info, err := root.Lstat(nextOS)
+		if errors.Is(err, os.ErrNotExist) {
+			if mkErr := root.Mkdir(nextOS, 0o755); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
+				return mkErr
+			}
+			_ = localfs.SyncRootDirectory(root, current)
+			info, err = root.Lstat(nextOS)
+		}
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return newError(ErrorCodeConflict, "workspace parent path is not a regular directory", map[string]any{"path": next, "workspace_mutated": false})
+		}
+		current = next
+	}
+	return nil
+}
+
+func measureFileStats(content []byte) FileStats {
+	stats := FileStats{Bytes: len(content)}
+	if len(content) > 0 {
+		stats.Lines = 1
+	}
+	for len(content) > 0 {
+		r, size := utf8.DecodeRune(content)
+		content = content[size:]
+		stats.Characters++
+		if r == '\n' {
+			stats.Lines++
+		}
+		if !unicode.IsSpace(r) {
+			stats.NonWhitespaceCharacters++
+		}
+	}
+	return stats
+}
+
+func canonicalWorkspacePath(workspace string) (string, error) {
+	if workspace = strings.TrimSpace(workspace); workspace == "" {
+		return "", newError(ErrorCodeConflict, "workspace path is empty", nil)
+	}
+	abs, err := filepath.Abs(workspace)
+	if err != nil {
+		return "", err
+	}
+	if canonical, err := filepath.EvalSymlinks(abs); err == nil {
+		abs = canonical
+	}
+	return filepath.Clean(abs), nil
+}
+
+func resolveAncestorSymlinks(input string) string {
+	clean := filepath.Clean(input)
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
+		return filepath.Clean(resolved)
+	}
+	var suffix []string
+	for curr := clean; ; {
+		parent := filepath.Dir(curr)
+		if parent == curr {
+			return clean
+		}
+		suffix, curr = append(suffix, filepath.Base(curr)), parent
+		if resolved, err := filepath.EvalSymlinks(curr); err == nil {
+			slices.Reverse(suffix)
+			return filepath.Clean(filepath.Join(append([]string{resolved}, suffix...)...))
+		}
+	}
+}
+
+func computeNestedRel(workspace, stateRoot string) string {
+	if stateRoot == "" {
+		return ""
+	}
+	rel, err := filepath.Rel(workspace, stateRoot)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return ""
+	}
+	return filepath.ToSlash(filepath.Clean(rel))
+}
+
+func stateRevision(content []byte, exists bool) string {
+	if !exists {
+		return "missing"
+	}
+	return Revision(content)
+}
+
+func checkOptionalRevision(p, expected, actual string) error {
+	if expected = strings.TrimSpace(expected); expected != "" {
+		return checkRevision(p, expected, actual)
+	}
+	return nil
+}
+
+func checkRevision(p, expected, actual string) error {
 	if expected == actual {
 		return nil
 	}
 	return newError(ErrorCodeRevisionConflict, "file changed on disk since it was read", map[string]any{
-		"path":              path,
-		"expected_revision": expected,
-		"actual_revision":   actual,
-		"workspace_mutated": false,
+		"path": p, "expected_revision": expected, "actual_revision": actual, "workspace_mutated": false,
 	})
 }
 

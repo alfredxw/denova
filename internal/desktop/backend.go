@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,8 +23,7 @@ import (
 	"denova/internal/hostruntime"
 )
 
-// backend owns the private control pipe. Business state and task admission
-// remain in the child; closing this pipe asks it to drain and flush journals.
+// backend owns the private control pipe; closing it asks the child to drain and flush journals.
 type backend struct {
 	url, token, locale string
 	cmd                *exec.Cmd
@@ -56,19 +56,22 @@ func startBackend(resources, userData, dataDir, origin string, development bool)
 	if runtime.GOOS == "windows" {
 		name += ".exe"
 	}
-	b := &backend{token: hex.EncodeToString(randomBytes()), replies: make(chan backendReply, 8), done: make(chan struct{})}
-	args := []string{}
-	if development {
-		args = append(args, "--dev-mode")
+	token := make([]byte, 32)
+	if _, err := rand.Read(token); err != nil {
+		panic(err)
 	}
+	var args []string
+	if development {
+		args = []string{"--dev-mode"}
+	}
+	b := &backend{token: hex.EncodeToString(token), replies: make(chan backendReply, 8), done: make(chan struct{})}
 	b.cmd = exec.Command(filepath.Join(resources, "backend", name), args...)
 	b.cmd.Dir = userData
 	b.cmd.Env = append(backendEnvironment(), "DENOVA_DIR="+dataDir)
 	b.cmd.Stderr = backendLog{}
 	hideChildWindow(b.cmd)
 	var err error
-	b.in, err = b.cmd.StdinPipe()
-	if err != nil {
+	if b.in, err = b.cmd.StdinPipe(); err != nil {
 		return nil, err
 	}
 	out, err := b.cmd.StdoutPipe()
@@ -100,7 +103,6 @@ func startBackend(resources, userData, dataDir, origin string, development bool)
 				slog.Error("Invalid desktop backend reply", "error", err)
 				continue
 			}
-
 			b.replies <- reply
 		}
 		if err := scanner.Err(); err != nil {
@@ -125,14 +127,6 @@ func startBackend(resources, userData, dataDir, origin string, development bool)
 		return nil, ctx.Err()
 	}
 	return b, nil
-}
-
-func randomBytes() []byte {
-	b := make([]byte, 32)
-	if _, err := rand.Read(b); err != nil {
-		panic(err)
-	}
-	return b
 }
 
 func (b *backend) request(ctx context.Context, kind string, result any) error {
@@ -176,7 +170,6 @@ func (b *backend) stop() {
 	<-b.done
 }
 
-// Child diagnostics go to the host log, even after its launcher disconnects.
 type backendLog struct{}
 
 func (backendLog) Write(data []byte) (int, error) {
@@ -184,11 +177,9 @@ func (backendLog) Write(data []byte) (int, error) {
 	return len(data), nil
 }
 
-// backendEnvironment supplies the login PATH to both CLI discovery and child
-// processes, including interpreters selected by /usr/bin/env in npm scripts.
+// backendEnvironment supplies the login PATH on macOS GUI launches while preserving explicit PATH overrides.
 func backendEnvironment() []string {
 	env := os.Environ()
-	// Preserve an explicitly supplied terminal or launcher PATH.
 	if runtime.GOOS != "darwin" || os.Getenv("PATH") != "/usr/bin:/bin:/usr/sbin:/sbin" {
 		return env
 	}
@@ -199,16 +190,14 @@ func backendEnvironment() []string {
 		slog.Warn("Login PATH unavailable; using inherited desktop PATH", "error", err)
 		return env
 	}
-	for _, entry := range snapshot.Environment {
-		if strings.HasPrefix(entry, "PATH=") {
-			for i, inherited := range env {
-				if strings.HasPrefix(inherited, "PATH=") {
-					env[i] = entry
-					return env
-				}
-			}
-			return append(env, entry)
-		}
+	idx := slices.IndexFunc(snapshot.Environment, func(e string) bool { return strings.HasPrefix(e, "PATH=") })
+	if idx < 0 {
+		return env
 	}
-	return env
+	pathEntry := snapshot.Environment[idx]
+	if i := slices.IndexFunc(env, func(e string) bool { return strings.HasPrefix(e, "PATH=") }); i >= 0 {
+		env[i] = pathEntry
+		return env
+	}
+	return append(env, pathEntry)
 }

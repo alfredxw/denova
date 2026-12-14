@@ -1,6 +1,9 @@
+// Package conversationapp owns the shared project conversation runtime policy
+// used by foreground Writing and independent AgentChat sessions.
 package conversationapp
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -8,20 +11,71 @@ import (
 	"strings"
 
 	"denova/config"
+	"denova/internal/agents"
 	agentchat "denova/internal/agents/chat"
 	agentconversation "denova/internal/agents/conversation"
+	agentexecution "denova/internal/agents/execution"
 	"denova/internal/agents/prompts"
 	agentrun "denova/internal/agents/run"
+	"denova/internal/agents/session"
 	novaskills "denova/internal/agents/skills"
 	appagentruntime "denova/internal/app/agentruntime"
 	interactiveapp "denova/internal/app/interactive"
 	reviewapp "denova/internal/app/review"
 	appsettings "denova/internal/app/settings"
+	"denova/internal/book"
 	booklore "denova/internal/book/lore"
 	imagepreset "denova/internal/image/preset"
 	projectdomain "denova/internal/project"
 	"denova/internal/style"
+
+	"github.com/alfredxw/denova/agent"
 )
+
+// Runtime is an immutable project adapter snapshot. Request preparation may
+// replace Config and IDETeller in the returned value without re-resolving host state.
+type Runtime struct {
+	PageInstructions func(context.Context, string, string, string) (string, error)
+	ProjectID        string
+	ProjectType      projectdomain.Type
+	ProjectStore     string
+	AgentKind        string
+	Session          *session.Session
+	State            *book.State
+	BookService      *book.Service
+	ExecutionRuntime *agentexecution.Runtime
+	Workspace        string
+	VersionService   *book.VersionService
+	Config           config.Config
+	IDETeller        prompts.IDEStoryTeller
+}
+
+// InspectedTurn is the read-only prospective provider request and prompt composition.
+type InspectedTurn struct {
+	Inspection  agent.Inspection
+	Composition prompts.SystemPromptComposition
+}
+
+func InspectPrepared(ctx context.Context, runtime Runtime, request agentchat.ChatRequest, options agentrun.Options) (InspectedTurn, error) {
+	if runtime.ExecutionRuntime == nil {
+		return InspectedTurn{}, fmt.Errorf("conversation Agent runtime is unavailable")
+	}
+	built, err := appagentruntime.BuildConversationAgent(ctx, &runtime.Config, runtime.State, runtime.IDETeller, runtime.AgentKind, agents.AgentHostCapabilities{Interactive: true})
+	if err != nil {
+		return InspectedTurn{}, err
+	}
+	options.IdleTimeout = appagentruntime.IdleTimeout(runtime.Config)
+	options.ToolResultMaxBytes = appagentruntime.ToolResultMaxBytes(runtime.Config)
+	options.SystemPromptLog = built.Composition
+	inspection, err := runtime.ExecutionRuntime.Inspect(ctx, agentexecution.Cycle{
+		Definition: built.Definition, Conversation: ProjectConversation(runtime, request),
+		BookService: runtime.BookService, Request: request, Options: options,
+	})
+	if err != nil {
+		return InspectedTurn{}, err
+	}
+	return InspectedTurn{Inspection: inspection, Composition: built.Composition}, nil
+}
 
 func Prepare(ctx context.Context, runtime Runtime, request agentchat.ChatRequest) (Runtime, agentchat.ChatRequest, error) {
 	if page := request.PageContext; page != nil {
@@ -29,12 +83,9 @@ func Prepare(ctx context.Context, runtime Runtime, request agentchat.ChatRequest
 			return Runtime{}, request, fmt.Errorf("invalid plugin page context")
 		}
 		var err error
-		request.PageInstructions, err = runtime.PageInstructions(ctx, runtime.ProjectID, page.PluginID, page.PageID)
-		if err != nil {
+		if request.PageInstructions, err = runtime.PageInstructions(ctx, runtime.ProjectID, page.PluginID, page.PageID); err != nil {
 			return Runtime{}, request, err
 		}
-		// The page supplies its workflow. Keep explicit /Skills available without
-		// silently selecting the novel workflow or novel illustration preset.
 		request.WritingSkill = ""
 	}
 	switch runtime.ProjectType {
@@ -51,17 +102,16 @@ func prepareGeneral(ctx context.Context, runtime Runtime, request agentchat.Chat
 	if err := ctx.Err(); err != nil {
 		return Runtime{}, request, err
 	}
-	runtime.Config.Workspace = runtime.Workspace
-	runtime.Config.ProjectID = runtime.ProjectID
-	runtime.Config.ProjectStoreDir = runtime.ProjectStore
+	bindWorkspace := func() {
+		runtime.Config.Workspace, runtime.Config.ProjectID, runtime.Config.ProjectStoreDir = runtime.Workspace, runtime.ProjectID, runtime.ProjectStore
+	}
+	bindWorkspace()
 	layered, err := config.LoadLayeredWithStartupConfigAt(runtime.Config.DataDir(), runtime.Workspace, config.ProjectConfigPath(runtime.ProjectStore))
 	if err != nil {
 		return Runtime{}, request, fmt.Errorf("load General Agent project settings: %w", err)
 	}
 	appsettings.ApplyLayered(&runtime.Config, layered)
-	runtime.Config.Workspace = runtime.Workspace
-	runtime.Config.ProjectID = runtime.ProjectID
-	runtime.Config.ProjectStoreDir = runtime.ProjectStore
+	bindWorkspace()
 	appsettings.ApplyLocale(&runtime.Config, request.Locale)
 	if err := reviewapp.Resolve(ctx, ReviewRuntime(runtime), &request); err != nil {
 		return Runtime{}, request, err
@@ -76,17 +126,10 @@ func prepareWriting(ctx context.Context, runtime Runtime, request agentchat.Chat
 	runtime.Config.Workspace = runtime.Workspace
 	runtime.IDETeller = appagentruntime.WritingTellerForConfig(&runtime.Config)
 	dataDir := runtime.Config.DataDir()
-	projectConfigPath := config.ProjectConfigPath(runtime.Config.ProjectStoreDir)
-	if layered, err := config.LoadLayeredWithStartupConfigAt(dataDir, runtime.Workspace, projectConfigPath); err == nil {
+	if layered, err := config.LoadLayeredWithStartupConfigAt(dataDir, runtime.Workspace, config.ProjectConfigPath(runtime.Config.ProjectStoreDir)); err == nil {
 		appsettings.ApplyLayered(&runtime.Config, layered)
 		appsettings.ApplyLocale(&runtime.Config, request.Locale)
-		runtime.Config.IDEStoryTellerID = layered.Effective.IDEStoryTellerID
-		if requestTellerID := strings.TrimSpace(request.TellerID); requestTellerID != "" {
-			runtime.Config.IDEStoryTellerID = requestTellerID
-		}
-		if runtime.Config.IDEStoryTellerID == "" {
-			runtime.Config.IDEStoryTellerID = style.DefaultID
-		}
+		runtime.Config.IDEStoryTellerID = cmp.Or(strings.TrimSpace(request.TellerID), layered.Effective.IDEStoryTellerID, style.DefaultID)
 		teller := interactiveapp.LoadWritingTeller(dataDir, runtime.Config.IDEStoryTellerID)
 		if teller.ID != "" {
 			runtime.Config.IDEStoryTellerID = teller.ID
@@ -124,14 +167,11 @@ func prepareWriting(ctx context.Context, runtime Runtime, request agentchat.Chat
 func ProjectConversation(runtime Runtime, request agentchat.ChatRequest) *agentconversation.SessionConversation {
 	if runtime.AgentKind == agentrun.AgentKindGeneral {
 		return agentconversation.NewSessionConversationForAgent(runtime.Session, &runtime.Config, runtime.AgentKind).
-			WithInputVisibility(request.InputVisibility).
-			WithInputDisplayContent(request.DisplayMessage)
+			WithInputVisibility(request.InputVisibility).WithInputDisplayContent(request.DisplayMessage)
 	}
-	runtimeContexts := prompts.IDEWorkspaceRuntimeContextsForContext(runtime.State, request.IDEContext)
+	rc := prompts.IDEWorkspaceRuntimeContextsForContext(runtime.State, request.IDEContext)
 	return agentconversation.NewSessionConversationForAgentWithRuntimeContexts(
-		runtime.Session, &runtime.Config, config.AgentKindIDE,
-		runtimeContexts.StableTitle, runtimeContexts.Stable,
-		runtimeContexts.DynamicTitle, runtimeContexts.Dynamic,
+		runtime.Session, &runtime.Config, config.AgentKindIDE, rc.StableTitle, rc.Stable, rc.DynamicTitle, rc.Dynamic,
 	).WithInputVisibility(request.InputVisibility).WithInputDisplayContent(request.DisplayMessage)
 }
 
@@ -154,33 +194,22 @@ func applyImagePresetPolicy(runtime *Runtime, request *agentchat.ChatRequest) {
 	if runtime == nil || request == nil {
 		return
 	}
-	presetID := imagepreset.NormalizeID(request.ImagePresetID)
-	if presetID == "" {
-		presetID = imagepreset.NormalizeID(runtime.Config.IDEImagePresetID)
-	}
-	if presetID == "" {
-		presetID = imagepreset.DefaultID
-	}
+	presetID := cmp.Or(imagepreset.NormalizeID(request.ImagePresetID), imagepreset.NormalizeID(runtime.Config.IDEImagePresetID), imagepreset.DefaultID)
 	request.ImagePresetID = presetID
 	preset := imagepreset.DefaultPreset()
 	if strings.TrimSpace(runtime.Config.DataDir()) != "" {
-		loaded, err := imagepreset.NewLibrary(runtime.Config.DataDir()).Get(presetID)
-		if err != nil {
+		if loaded, err := imagepreset.NewLibrary(runtime.Config.DataDir()).Get(presetID); err != nil {
 			slog.ErrorContext(context.Background(), fmt.Sprintf("[agent-task] load image preset failed id=%s workspace=%s err=%v; fallback=%s", presetID, runtime.Workspace, err, imagepreset.DefaultID))
 		} else {
 			preset = loaded
 		}
 	}
-	agentSystemPrompt := preset.PromptForTargets(imagepreset.TargetAgentSystem)
-	toolRequestPrompt := preset.PromptForTargets(imagepreset.TargetToolRequest)
-	request.ImagePreset = agentchat.ImagePresetContext{
-		ID: preset.ID, Name: preset.Name, AgentSystemPrompt: agentSystemPrompt, ToolRequestPrompt: toolRequestPrompt,
-	}
-	runtime.Config.ImagePresetToolPrompt = toolRequestPrompt
-	runtime.IDETeller.ImagePresetID = preset.ID
-	runtime.IDETeller.ImagePresetName = preset.Name
-	runtime.IDETeller.ImagePresetSystemPrompt = agentSystemPrompt
-	slog.InfoContext(context.Background(), fmt.Sprintf("[agent-task] selected image preset id=%s name=%q workspace=%s agent_system_chars=%d tool_request_chars=%d", request.ImagePreset.ID, request.ImagePreset.Name, runtime.Workspace, len([]rune(agentSystemPrompt)), len([]rune(toolRequestPrompt))))
+	sysPrompt := preset.PromptForTargets(imagepreset.TargetAgentSystem)
+	toolPrompt := preset.PromptForTargets(imagepreset.TargetToolRequest)
+	request.ImagePreset = agentchat.ImagePresetContext{ID: preset.ID, Name: preset.Name, AgentSystemPrompt: sysPrompt, ToolRequestPrompt: toolPrompt}
+	runtime.Config.ImagePresetToolPrompt = toolPrompt
+	runtime.IDETeller.ImagePresetID, runtime.IDETeller.ImagePresetName, runtime.IDETeller.ImagePresetSystemPrompt = preset.ID, preset.Name, sysPrompt
+	slog.InfoContext(context.Background(), fmt.Sprintf("[agent-task] selected image preset id=%s name=%q workspace=%s agent_system_chars=%d tool_request_chars=%d", preset.ID, preset.Name, runtime.Workspace, len([]rune(sysPrompt)), len([]rune(toolPrompt))))
 }
 
 func ApplyWritingSkillPolicy(ctx context.Context, runtime *Runtime, request *agentchat.ChatRequest) error {
@@ -193,8 +222,7 @@ func ApplyWritingSkillPolicy(ctx context.Context, runtime *Runtime, request *age
 	selected := novaskills.ResolveWritingSkillName(&runtime.Config, request.WritingSkill)
 	backend := novaskills.NewAgentBackend(
 		novaskills.NewDirectories(runtime.Config.SkillsDir, runtime.Config.DataDir(), runtime.Workspace),
-		config.AgentKindIDE,
-		config.ResolveAgentSkillOverrides(&runtime.Config, config.AgentKindIDE),
+		config.AgentKindIDE, config.ResolveAgentSkillOverrides(&runtime.Config, config.AgentKindIDE),
 	)
 	available, err := backend.List(ctx)
 	if err != nil {
@@ -209,18 +237,16 @@ func ApplyWritingSkillPolicy(ctx context.Context, runtime *Runtime, request *age
 			availableNames[skill.Name] = true
 		}
 	}
-	if availableNames[selected] {
+	switch {
+	case availableNames[selected]:
 		request.WritingSkill = selected
 		slog.InfoContext(ctx, fmt.Sprintf("[agent-task] selected writing skill name=%s workspace=%s", request.WritingSkill, runtime.Workspace))
-		return nil
+	case selected != config.DefaultWritingSkillName && availableNames[config.DefaultWritingSkillName]:
+		request.WritingSkill = config.DefaultWritingSkillName
+		slog.WarnContext(ctx, fmt.Sprintf("[agent-task] writing skill unavailable name=%s workspace=%s; fallback=%s", selected, runtime.Workspace, config.DefaultWritingSkillName))
+	default:
+		request.WritingSkill = ""
+		slog.InfoContext(ctx, fmt.Sprintf("[agent-task] no active writing skill available requested=%s workspace=%s; continue without writing skill", selected, runtime.Workspace))
 	}
-	fallback := config.DefaultWritingSkillName
-	if selected != fallback && availableNames[fallback] {
-		request.WritingSkill = fallback
-		slog.WarnContext(ctx, fmt.Sprintf("[agent-task] writing skill unavailable name=%s workspace=%s; fallback=%s", selected, runtime.Workspace, fallback))
-		return nil
-	}
-	request.WritingSkill = ""
-	slog.InfoContext(ctx, fmt.Sprintf("[agent-task] no active writing skill available requested=%s workspace=%s; continue without writing skill", selected, runtime.Workspace))
 	return nil
 }

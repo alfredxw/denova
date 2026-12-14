@@ -1,7 +1,6 @@
 package filewatch
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -17,9 +16,107 @@ import (
 
 const coalesceWindow = 50 * time.Millisecond
 
-// workspaceWatcher owns one recursive fsnotify registration. Callers receive
-// normalized, coalesced batches and never need to understand native event
-// ordering, duplicate notifications, or dynamically created directories.
+type nativeWatcher interface {
+	Events() <-chan fsnotify.Event
+	Errors() <-chan error
+	Add(path string) error
+	Remove(path string) error
+	Close() error
+}
+
+type changeCoalescer struct {
+	changes map[string]Change
+	order   []string
+}
+
+func newChangeCoalescer() *changeCoalescer {
+	return &changeCoalescer{changes: make(map[string]Change)}
+}
+
+func (c *changeCoalescer) add(change Change) {
+	rel := normalizeRelativePath(change.Path)
+	if rel == "" {
+		return
+	}
+	change.Path = rel
+	prev, exists := c.changes[rel]
+	if !exists {
+		c.changes[rel] = change
+		c.order = append(c.order, rel)
+		return
+	}
+	nextType, keep := mergeChangeTypes(prev.Type, change.Type)
+	if !keep {
+		delete(c.changes, rel)
+		return
+	}
+	prev.Type = nextType
+	c.changes[rel] = prev
+}
+
+func (c *changeCoalescer) take() []Change {
+	if len(c.changes) == 0 {
+		c.order = c.order[:0]
+		return nil
+	}
+	result := make([]Change, 0, len(c.changes))
+	emitted := make(map[string]struct{}, len(c.changes))
+	for _, p := range c.order {
+		change, ok := c.changes[p]
+		if !ok {
+			continue
+		}
+		if _, dup := emitted[p]; dup || (change.Type == ChangeDeleted && c.hasDeletedParent(p)) {
+			continue
+		}
+		result = append(result, change)
+		emitted[p] = struct{}{}
+	}
+	c.changes = make(map[string]Change)
+	c.order = c.order[:0]
+	return result
+}
+
+func (c *changeCoalescer) hasDeletedParent(p string) bool {
+	for i := strings.LastIndexByte(p, '/'); i >= 0; i = strings.LastIndexByte(p, '/') {
+		p = p[:i]
+		if ch, ok := c.changes[p]; ok && ch.Type == ChangeDeleted {
+			return true
+		}
+	}
+	return false
+}
+
+func mergeChangeTypes(prev, next ChangeType) (ChangeType, bool) {
+	switch prev {
+	case ChangeAdded:
+		if next == ChangeDeleted {
+			return "", false
+		}
+		return ChangeAdded, true
+	case ChangeUpdated:
+		if next == ChangeDeleted {
+			return ChangeDeleted, true
+		}
+		return ChangeUpdated, true
+	case ChangeDeleted:
+		if next == ChangeDeleted {
+			return ChangeDeleted, true
+		}
+		return ChangeUpdated, true
+	default:
+		return next, true
+	}
+}
+
+func normalizeRelativePath(p string) string {
+	p = strings.TrimPrefix(filepath.ToSlash(filepath.Clean(filepath.FromSlash(strings.TrimSpace(p)))), "./")
+	if p == "" || p == "." || p == ".." || strings.HasPrefix(p, "../") {
+		return ""
+	}
+	return p
+}
+
 type workspaceWatcher struct {
 	root      string
 	native    nativeWatcher
@@ -42,26 +139,17 @@ func newWorkspaceWatcher(root string) (*workspaceWatcher, error) {
 	if err != nil {
 		return nil, fmt.Errorf("create filesystem watcher: %w", err)
 	}
-	watcher := &workspaceWatcher{
-		root:   filepath.Clean(root),
-		native: native,
-		known:  make(map[string]bool),
-		events: make(chan batch, 8),
-		done:   make(chan struct{}),
-	}
-	if _, err := watcher.watchDirectoryTree(watcher.root, false); err != nil {
+	w := &workspaceWatcher{root: filepath.Clean(root), native: native, known: make(map[string]bool), events: make(chan batch, 8), done: make(chan struct{})}
+	if _, err := w.watchDirectoryTree(w.root, false); err != nil {
 		_ = native.Close()
 		return nil, err
 	}
-
-	watcher.wg.Add(1)
-	go watcher.runSafely()
-	return watcher, nil
+	w.wg.Add(1)
+	go w.runSafely()
+	return w, nil
 }
 
-func (w *workspaceWatcher) Events() <-chan batch {
-	return w.events
-}
+func (w *workspaceWatcher) Events() <-chan batch { return w.events }
 
 func (w *workspaceWatcher) Close() error {
 	if w == nil {
@@ -81,13 +169,9 @@ func (w *workspaceWatcher) runSafely() {
 	defer close(w.events)
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			slog.ErrorContext(context.Background(), fmt.Sprintf("[filewatch] watcher panic recovered workspace=%q err=%v", w.root, recovered))
+			slog.Error("[filewatch] watcher panic recovered", "workspace", w.root, "error", recovered)
 		}
 	}()
-	w.run()
-}
-
-func (w *workspaceWatcher) run() {
 	pending := newChangeCoalescer()
 	pendingResync := false
 	var timer *time.Timer
@@ -95,23 +179,18 @@ func (w *workspaceWatcher) run() {
 	var ready *batch
 
 	schedule := func() {
-		if timer != nil {
-			return
+		if timer == nil {
+			timer = time.NewTimer(coalesceWindow)
+			timerC = timer.C
 		}
-		timer = time.NewTimer(coalesceWindow)
-		timerC = timer.C
-	}
-	queueChange := func(change Change) {
-		pending.add(change)
-		schedule()
 	}
 	queueResync := func(err error) {
 		pendingResync = true
 		if err != nil {
 			if repairErr := w.reconcileDirectoryWatches(); repairErr != nil {
-				slog.WarnContext(context.Background(), fmt.Sprintf("[filewatch] filesystem events require authoritative resync and watcher repair was incomplete workspace=%q event_err=%v repair_err=%v", w.root, err, repairErr))
+				slog.Warn("[filewatch] resync required; watcher repair incomplete", "workspace", w.root, "event_err", err, "repair_err", repairErr)
 			} else {
-				slog.InfoContext(context.Background(), fmt.Sprintf("[filewatch] filesystem events require authoritative resync; recursive watches repaired workspace=%q err=%v", w.root, err))
+				slog.Info("[filewatch] resync required; recursive watches repaired", "workspace", w.root, "err", err)
 			}
 		}
 		schedule()
@@ -121,10 +200,8 @@ func (w *workspaceWatcher) run() {
 		var output chan batch
 		var outputValue batch
 		if ready != nil {
-			output = w.events
-			outputValue = *ready
+			output, outputValue = w.events, *ready
 		}
-
 		select {
 		case <-w.done:
 			if timer != nil {
@@ -139,7 +216,8 @@ func (w *workspaceWatcher) run() {
 				return
 			}
 			for _, change := range w.normalizeEvent(raw, queueResync) {
-				queueChange(change)
+				pending.add(change)
+				schedule()
 			}
 		case err, ok := <-w.native.Errors():
 			if !ok {
@@ -148,8 +226,7 @@ func (w *workspaceWatcher) run() {
 			}
 			queueResync(err)
 		case <-timerC:
-			timer = nil
-			timerC = nil
+			timer, timerC = nil, nil
 			next := batch{changes: pending.take(), resync: pendingResync}
 			pendingResync = false
 			if len(next.changes) == 0 && !next.resync {
@@ -159,14 +236,13 @@ func (w *workspaceWatcher) run() {
 				ready = &next
 			} else {
 				merged := newChangeCoalescer()
-				for _, change := range ready.changes {
-					merged.add(change)
+				for _, c := range ready.changes {
+					merged.add(c)
 				}
-				for _, change := range next.changes {
-					merged.add(change)
+				for _, c := range next.changes {
+					merged.add(c)
 				}
-				ready.changes = merged.take()
-				ready.resync = ready.resync || next.resync
+				ready.changes, ready.resync = merged.take(), ready.resync || next.resync
 			}
 		}
 	}
@@ -184,78 +260,66 @@ func (w *workspaceWatcher) normalizeEvent(event fsnotify.Event, resync func(erro
 	if !ok {
 		return nil
 	}
-
 	if event.Op&(fsnotify.Remove|fsnotify.Rename) != 0 && event.Op&(fsnotify.Create|fsnotify.Write) == 0 {
 		w.removeDirectoryWatches(rel)
 		w.removeKnown(rel)
 		return []Change{{Path: rel, Type: ChangeDeleted}}
 	}
-
 	if event.Op&fsnotify.Create != 0 {
-		wasDirectory, existed := w.known[rel]
-		// Lstat deliberately keeps directory symlinks as leaf entries. Following
-		// them would extend a workspace watcher beyond its workspace boundary.
+		wasDir, existed := w.known[rel]
+		changeType := ChangeAdded
+		if existed {
+			changeType = ChangeUpdated
+		}
 		info, err := os.Lstat(event.Name)
 		if err != nil {
 			if !errors.Is(err, fs.ErrNotExist) {
 				resync(fmt.Errorf("stat created path %q: %w", rel, err))
 			}
-			changeType := ChangeAdded
-			if existed {
-				changeType = ChangeUpdated
-			}
 			return []Change{{Path: rel, Type: changeType}}
 		}
-		isDirectory := info.IsDir()
-		w.known[rel] = isDirectory
-		changeType := ChangeAdded
-		if existed {
-			changeType = ChangeUpdated
-		}
+		isDir := info.IsDir()
+		w.known[rel] = isDir
 		changes := []Change{{Path: rel, Type: changeType}}
-		if isDirectory {
+		if isDir {
 			added, watchErr := w.watchDirectoryTree(event.Name, true)
 			changes = append(changes, added...)
 			if watchErr != nil {
 				resync(watchErr)
 			}
-		} else if wasDirectory {
+		} else if wasDir {
 			resync(fmt.Errorf("watched directory replaced by file path=%q", rel))
 		}
 		return changes
 	}
-
 	if event.Op&fsnotify.Write != 0 {
-		if isDirectory, exists := w.known[rel]; exists && isDirectory {
+		if isDir, exists := w.known[rel]; exists && isDir {
 			return nil
 		}
 		return []Change{{Path: rel, Type: ChangeUpdated}}
 	}
-
-	// Chmod-only notifications are deliberately ignored. They are noisy on
-	// macOS and do not change the canonical file content shown by Denova.
 	return nil
 }
 
 func (w *workspaceWatcher) watchDirectoryTree(root string, emit bool) ([]Change, error) {
-	changes := make([]Change, 0)
-	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {
+	var changes []Change
+	err := filepath.WalkDir(root, func(p string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
-		if path != root && ignoredDirectoryEntry(entry) {
+		if p == w.root {
+			if err := w.native.Add(p); err != nil {
+				return fmt.Errorf("watch workspace root %q: %w", p, err)
+			}
+			return nil
+		}
+		if p != root && ignoredDirectoryEntry(entry) {
 			if entry.IsDir() {
 				return filepath.SkipDir
 			}
 			return nil
 		}
-		rel, ok := w.relativeVisiblePath(path)
-		if path == w.root {
-			if err := w.native.Add(path); err != nil {
-				return fmt.Errorf("watch workspace root %q: %w", path, err)
-			}
-			return nil
-		}
+		rel, ok := w.relativeVisiblePath(p)
 		if !ok {
 			if entry.IsDir() {
 				return filepath.SkipDir
@@ -265,7 +329,7 @@ func (w *workspaceWatcher) watchDirectoryTree(root string, emit bool) ([]Change,
 		_, existed := w.known[rel]
 		w.known[rel] = entry.IsDir()
 		if entry.IsDir() {
-			if err := w.native.Add(path); err != nil {
+			if err := w.native.Add(p); err != nil {
 				return fmt.Errorf("watch workspace directory %q: %w", rel, err)
 			}
 		}
@@ -285,80 +349,66 @@ func (w *workspaceWatcher) reconcileDirectoryWatches() error {
 	w.known = make(map[string]bool)
 	_, err := w.watchDirectoryTree(w.root, false)
 	if err == nil {
-		for path, wasDirectory := range previous {
-			isDirectory, exists := w.known[path]
-			if wasDirectory && (!exists || !isDirectory) {
-				w.removeDirectoryWatch(path)
+		for p, wasDir := range previous {
+			if isDir, ok := w.known[p]; wasDir && (!ok || !isDir) {
+				w.removeDirectoryWatch(p)
 			}
 		}
 		return nil
 	}
-	// Preserve knowledge gathered before the failed rescan so a temporary
-	// stat/watch error does not turn every existing path into a false create.
-	for path, isDirectory := range previous {
-		if _, exists := w.known[path]; !exists {
-			w.known[path] = isDirectory
+	for p, isDir := range previous {
+		if _, ok := w.known[p]; !ok {
+			w.known[p] = isDir
 		}
 	}
 	return err
 }
 
-func (w *workspaceWatcher) relativeVisiblePath(path string) (string, bool) {
-	rel, err := filepath.Rel(w.root, path)
+func (w *workspaceWatcher) relativeVisiblePath(p string) (string, bool) {
+	rel, err := filepath.Rel(w.root, p)
 	if err != nil {
 		return "", false
 	}
-	rel = normalizeRelativePath(rel)
-	if rel == "" || isIgnoredPath(rel) {
+	if rel = normalizeRelativePath(rel); rel == "" || isIgnoredPath(rel) {
 		return "", false
 	}
 	return rel, true
 }
 
-func (w *workspaceWatcher) removeKnown(path string) {
-	delete(w.known, path)
-	prefix := path + "/"
-	for candidate := range w.known {
-		if strings.HasPrefix(candidate, prefix) {
-			delete(w.known, candidate)
+func (w *workspaceWatcher) removeKnown(p string) {
+	delete(w.known, p)
+	for k := range w.known {
+		if strings.HasPrefix(k, p+"/") {
+			delete(w.known, k)
 		}
 	}
 }
 
-func (w *workspaceWatcher) removeDirectoryWatches(path string) {
-	prefix := path + "/"
-	for candidate, isDirectory := range w.known {
-		if isDirectory && (candidate == path || strings.HasPrefix(candidate, prefix)) {
-			w.removeDirectoryWatch(candidate)
+func (w *workspaceWatcher) removeDirectoryWatches(p string) {
+	for k, isDir := range w.known {
+		if isDir && (k == p || strings.HasPrefix(k, p+"/")) {
+			w.removeDirectoryWatch(k)
 		}
 	}
 }
 
-func (w *workspaceWatcher) removeDirectoryWatch(path string) {
-	err := w.native.Remove(filepath.Join(w.root, filepath.FromSlash(path)))
-	if err != nil && !errors.Is(err, fsnotify.ErrNonExistentWatch) {
-		slog.ErrorContext(context.Background(), fmt.Sprintf("[filewatch] remove recursive directory watch failed workspace=%q path=%q err=%v", w.root, path, err))
+func (w *workspaceWatcher) removeDirectoryWatch(p string) {
+	if err := w.native.Remove(filepath.Join(w.root, filepath.FromSlash(p))); err != nil && !errors.Is(err, fsnotify.ErrNonExistentWatch) {
+		slog.Error("[filewatch] remove recursive directory watch failed", "workspace", w.root, "path", p, "error", err)
 	}
 }
 
-func hasHiddenSegment(path string) bool {
-	for _, segment := range strings.Split(filepath.ToSlash(path), "/") {
-		if strings.HasPrefix(segment, ".") {
+var ignoredDirectoryNames = map[string]struct{}{
+	".git": {}, ".next": {}, "build": {}, "coverage": {}, "dist": {}, "node_modules": {}, "target": {}, "vendor": {},
+}
+
+func hasHiddenSegment(p string) bool {
+	for seg := range strings.SplitSeq(filepath.ToSlash(p), "/") {
+		if strings.HasPrefix(seg, ".") {
 			return true
 		}
 	}
 	return false
-}
-
-var ignoredDirectoryNames = map[string]struct{}{
-	".git":         {},
-	".next":        {},
-	"build":        {},
-	"coverage":     {},
-	"dist":         {},
-	"node_modules": {},
-	"target":       {},
-	"vendor":       {},
 }
 
 func ignoredDirectoryEntry(entry fs.DirEntry) bool {
@@ -369,12 +419,12 @@ func ignoredDirectoryEntry(entry fs.DirEntry) bool {
 	return ignored || strings.HasPrefix(entry.Name(), ".")
 }
 
-func isIgnoredPath(path string) bool {
-	for _, segment := range strings.Split(filepath.ToSlash(path), "/") {
-		if strings.HasPrefix(segment, ".") {
+func isIgnoredPath(p string) bool {
+	for seg := range strings.SplitSeq(filepath.ToSlash(p), "/") {
+		if strings.HasPrefix(seg, ".") {
 			return true
 		}
-		if _, ignored := ignoredDirectoryNames[segment]; ignored {
+		if _, ignored := ignoredDirectoryNames[seg]; ignored {
 			return true
 		}
 	}

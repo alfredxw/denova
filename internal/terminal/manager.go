@@ -1,14 +1,17 @@
 package terminal
 
 import (
-	"context"
+	"cmp"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"os"
 	"os/exec"
-	"sort"
+	"runtime"
+	"slices"
 	"strings"
 	"sync"
 
@@ -16,11 +19,7 @@ import (
 )
 
 const (
-	// defaultScrollbackBytes caps the recent output retained per session. It backs the
-	// screen restore on re-attach, so it needs a hard limit or a long-lived session eats memory.
 	defaultScrollbackBytes = 256 * 1024
-	// defaultSubscriberQueue caps the output backlog per WebSocket client, counted in chunks.
-	// Beyond it the client is treated as lagging and dropped; it re-attaches and replays scrollback.
 	defaultSubscriberQueue = 512
 
 	defaultCols = 80
@@ -30,40 +29,23 @@ const (
 	maxCols     = 1000
 	maxRows     = 500
 
-	// DefaultMaxSessions is the default cap on concurrent terminal sessions.
-	DefaultMaxSessions = 8
-	// DefaultScrollbackKB is the default per-session scrollback size in KB.
+	DefaultMaxSessions  = 8
 	DefaultScrollbackKB = 256
-	// MaxScrollbackKB bounds the configurable scrollback so a misconfiguration cannot blow up memory.
-	MaxScrollbackKB = 4096
-	// MaxSessionsLimit bounds the configurable number of concurrent sessions.
-	MaxSessionsLimit = 64
+	MaxScrollbackKB     = 4096
+	MaxSessionsLimit    = 64
 )
 
-// ErrDisabled reports that the terminal capability is switched off by configuration.
-var ErrDisabled = errors.New("terminal disabled")
+var (
+	ErrDisabled              = errors.New("terminal disabled")
+	ErrTooManySessions       = errors.New("too many terminal sessions")
+	ErrNotFound              = errors.New("terminal session not found")
+	ErrInvalidProfile        = errors.New("invalid terminal profile")
+	ErrInvalidLaunchCommand  = errors.New("invalid terminal launch command")
+	ErrOwnerConflict         = errors.New("terminal owner belongs to another project")
+	ErrProjectSessionsActive = errors.New("project has active terminal sessions")
+)
 
-// ErrTooManySessions reports that the concurrent session limit is reached.
-var ErrTooManySessions = errors.New("too many terminal sessions")
-
-// ErrNotFound reports that the requested session does not exist.
-var ErrNotFound = errors.New("terminal session not found")
-
-// ErrInvalidProfile reports an unknown terminal launch profile.
-var ErrInvalidProfile = errors.New("invalid terminal profile")
-
-// ErrInvalidLaunchCommand reports a malformed or empty configured CLI command.
-var ErrInvalidLaunchCommand = errors.New("invalid terminal launch command")
-
-// ErrOwnerConflict reports an idempotency key reused by another Project.
-var ErrOwnerConflict = errors.New("terminal owner belongs to another project")
-
-// ErrProjectSessionsActive prevents Project relink/archive from leaving a
-// live process bound to a superseded content directory.
-var ErrProjectSessionsActive = errors.New("project has active terminal sessions")
-
-// CommandProfile is one backend-authoritative CLI shortcut. Browser tabs keep
-// only ID and display name; the executable command never enters local storage.
+// CommandProfile is one backend-authoritative CLI shortcut.
 type CommandProfile struct {
 	ID      string `json:"id"`
 	Name    string `json:"name"`
@@ -73,8 +55,7 @@ type CommandProfile struct {
 
 // Config is the resolved terminal runtime configuration.
 type Config struct {
-	Enabled bool
-	// An empty Shell uses $SHELL on Unix and prefers pwsh on Windows.
+	Enabled         bool
 	Shell           string
 	Commands        []CommandProfile
 	MaxSessions     int
@@ -99,31 +80,26 @@ func (c Config) normalized() Config {
 	if out.MaxSessions <= 0 {
 		out.MaxSessions = DefaultMaxSessions
 	}
-	if out.MaxSessions > MaxSessionsLimit {
-		out.MaxSessions = MaxSessionsLimit
-	}
+	out.MaxSessions = min(out.MaxSessions, MaxSessionsLimit)
 	if out.ScrollbackBytes <= 0 {
 		out.ScrollbackBytes = DefaultScrollbackKB * 1024
 	}
-	if out.ScrollbackBytes > MaxScrollbackKB*1024 {
-		out.ScrollbackBytes = MaxScrollbackKB * 1024
-	}
+	out.ScrollbackBytes = min(out.ScrollbackBytes, MaxScrollbackKB*1024)
 	out.Shell = strings.TrimSpace(out.Shell)
 	if out.Commands == nil {
 		out.Commands = DefaultConfig().Commands
 	} else {
-		out.Commands = append([]CommandProfile(nil), out.Commands...)
+		out.Commands = slices.Clone(out.Commands)
 	}
-	for index := range out.Commands {
-		out.Commands[index].ID = strings.TrimSpace(out.Commands[index].ID)
-		out.Commands[index].Name = strings.TrimSpace(out.Commands[index].Name)
-		out.Commands[index].Command = strings.TrimSpace(out.Commands[index].Command)
+	for i := range out.Commands {
+		out.Commands[i].ID = strings.TrimSpace(out.Commands[i].ID)
+		out.Commands[i].Name = strings.TrimSpace(out.Commands[i].Name)
+		out.Commands[i].Command = strings.TrimSpace(out.Commands[i].Command)
 	}
 	return out
 }
 
-// Manager owns every live terminal session. Sessions exist independently of HTTP
-// connections, so a browser reload or a tab switch can re-attach to a running pty.
+// Manager owns all live terminal sessions across browser reconnects.
 type Manager struct {
 	mu              sync.Mutex
 	cfg             Config
@@ -131,39 +107,30 @@ type Manager struct {
 	sessionsByOwner map[string]string
 }
 
-// NewManager builds the terminal session manager.
 func NewManager(cfg Config) *Manager {
-	return &Manager{
-		cfg:             cfg.normalized(),
-		sessions:        map[string]*Session{},
-		sessionsByOwner: map[string]string{},
-	}
+	return &Manager{cfg: cfg.normalized(), sessions: map[string]*Session{}, sessionsByOwner: map[string]string{}}
 }
 
-// SetConfig refreshes runtime limits after a configuration change (workspace switch or
-// saved settings). Existing sessions are untouched; disabling the terminal closes them all.
 func (m *Manager) SetConfig(cfg Config) {
 	normalized := cfg.normalized()
 	m.mu.Lock()
-	previouslyEnabled := m.cfg.Enabled
+	wasEnabled := m.cfg.Enabled
 	m.cfg = normalized
 	m.mu.Unlock()
-	if previouslyEnabled && !normalized.Enabled {
-		slog.InfoContext(context.Background(), "[terminal/manager.go] terminal disabled by config, closing all sessions")
+	if wasEnabled && !normalized.Enabled {
+		slog.Info("[terminal] terminal disabled by config, closing all sessions")
 		m.CloseAll()
 	}
 }
 
-// Config returns a snapshot of the current configuration.
 func (m *Manager) Config() Config {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	snapshot := m.cfg
-	snapshot.Commands = append([]CommandProfile(nil), m.cfg.Commands...)
+	snapshot.Commands = slices.Clone(m.cfg.Commands)
 	return snapshot
 }
 
-// ResolveShell returns the default login shell: the configured one, else the platform default.
 func (m *Manager) ResolveShell() string {
 	m.mu.Lock()
 	configured := m.cfg.Shell
@@ -171,23 +138,22 @@ func (m *Manager) ResolveShell() string {
 	return resolveShell(configured)
 }
 
-// ResolveStartupCommand turns a stable profile ID into the configured command
-// entered into the user's interactive shell. Executable command lines remain
-// backend-authoritative and never cross the browser API.
 func (m *Manager) ResolveStartupCommand(profileID string) (string, error) {
 	m.mu.Lock()
-	cfg := m.cfg
+	commands := m.cfg.Commands
 	m.mu.Unlock()
-
 	profileID = strings.TrimSpace(profileID)
-	switch profileID {
-	case "shell":
+	if profileID == "shell" {
 		return "", nil
 	}
-	for _, profile := range cfg.Commands {
+	for _, profile := range commands {
 		if profile.Enabled && profile.ID == profileID {
-			if err := validateLaunchCommand(profile.Command); err != nil {
-				return "", err
+			parts, err := shlex.Split(strings.TrimSpace(profile.Command), true)
+			if err != nil {
+				return "", fmt.Errorf("%w: %v", ErrInvalidLaunchCommand, err)
+			}
+			if len(parts) == 0 {
+				return "", fmt.Errorf("%w: command is empty", ErrInvalidLaunchCommand)
 			}
 			return profile.Command, nil
 		}
@@ -195,53 +161,24 @@ func (m *Manager) ResolveStartupCommand(profileID string) (string, error) {
 	return "", fmt.Errorf("%w: %q", ErrInvalidProfile, profileID)
 }
 
-// AvailableCommands returns enabled menu metadata in configured order. It
-// deliberately omits executable command lines from the API-facing value.
 func (m *Manager) AvailableCommands() []CommandProfile {
 	m.mu.Lock()
-	commands := append([]CommandProfile(nil), m.cfg.Commands...)
+	commands := slices.Clone(m.cfg.Commands)
 	m.mu.Unlock()
 	result := make([]CommandProfile, 0, len(commands))
 	seen := make(map[string]struct{}, len(commands))
-	for _, command := range commands {
-		if !command.Enabled || command.ID == "" || command.Name == "" || command.Command == "" {
+	for _, c := range commands {
+		if !c.Enabled || c.ID == "" || c.Name == "" || c.Command == "" {
 			continue
 		}
-		if _, duplicate := seen[command.ID]; duplicate {
-			continue
+		if _, dup := seen[c.ID]; !dup {
+			seen[c.ID] = struct{}{}
+			result = append(result, CommandProfile{ID: c.ID, Name: c.Name})
 		}
-		seen[command.ID] = struct{}{}
-		result = append(result, CommandProfile{ID: command.ID, Name: command.Name})
 	}
 	return result
 }
 
-func validateLaunchCommand(commandLine string) error {
-	parts, err := shlex.Split(strings.TrimSpace(commandLine), true)
-	if err != nil {
-		return fmt.Errorf("%w: %v", ErrInvalidLaunchCommand, err)
-	}
-	if len(parts) == 0 {
-		return fmt.Errorf("%w: command is empty", ErrInvalidLaunchCommand)
-	}
-	return nil
-}
-
-func resolveShell(configured string) string {
-	configured = strings.TrimSpace(configured)
-	if configured != "" {
-		if _, err := exec.LookPath(configured); err == nil {
-			return configured
-		} else {
-			slog.Warn("[internal/terminal/manager.go] configured terminal shell is unavailable; using current-host default",
-				"configured_shell", configured, "error", err)
-		}
-	}
-	return platformDefaultShell()
-}
-
-// Create starts a terminal session. A non-empty OwnerTabID is an idempotency key: concurrent
-// effect runs and retried HTTP requests for one frontend tab all receive the same pty.
 func (m *Manager) Create(spec Spec) (*Session, error) {
 	m.mu.Lock()
 	cfg := m.cfg
@@ -253,12 +190,12 @@ func (m *Manager) Create(spec Spec) (*Session, error) {
 	if spec.OwnerTabID != "" {
 		if id, ok := m.sessionsByOwner[spec.OwnerTabID]; ok {
 			if session, exists := m.sessions[id]; exists {
-				if existingProjectID := strings.TrimSpace(session.Info().ProjectID); existingProjectID != strings.TrimSpace(spec.ProjectID) {
+				if strings.TrimSpace(session.Info().ProjectID) != strings.TrimSpace(spec.ProjectID) {
 					m.mu.Unlock()
 					return nil, fmt.Errorf("%w: owner_tab_id=%s", ErrOwnerConflict, spec.OwnerTabID)
 				}
 				m.mu.Unlock()
-				slog.InfoContext(context.Background(), fmt.Sprintf("[terminal/manager.go] reused session id=%s owner_tab_id=%s", id, spec.OwnerTabID))
+				slog.Info("[terminal] reused session", "id", id, "owner_tab_id", spec.OwnerTabID)
 				return session, nil
 			}
 			delete(m.sessionsByOwner, spec.OwnerTabID)
@@ -269,7 +206,6 @@ func (m *Manager) Create(spec Spec) (*Session, error) {
 		m.mu.Unlock()
 		return nil, fmt.Errorf("%w: limit=%d", ErrTooManySessions, cfg.MaxSessions)
 	}
-
 	if strings.TrimSpace(spec.Command) == "" {
 		spec.Command = resolveShell(cfg.Shell)
 	}
@@ -278,27 +214,22 @@ func (m *Manager) Create(spec Spec) (*Session, error) {
 	}
 	spec.Env = append(baseEnv(spec), spec.Env...)
 
-	// Keep creation under the manager lock. Process startup is short, and serialising this small
-	// critical section guarantees both the session cap and OwnerTabID idempotency under races.
-	id := newID()
-	token := newID()
+	id, token := newID(), newID()
 	session, err := newSession(id, token, spec, cfg.ScrollbackBytes, m.handleSessionExit)
 	if err != nil {
 		m.mu.Unlock()
 		return nil, err
 	}
-
 	m.sessions[id] = session
 	if spec.OwnerTabID != "" {
 		m.sessionsByOwner[spec.OwnerTabID] = id
 	}
 	total := len(m.sessions)
 	m.mu.Unlock()
-	slog.InfoContext(context.Background(), fmt.Sprintf("[terminal/manager.go] session created id=%s owner_tab_id=%s total=%d", id, spec.OwnerTabID, total))
+	slog.Info("[terminal] session created", "id", id, "owner_tab_id", spec.OwnerTabID, "total", total)
 	return session, nil
 }
 
-// Get returns the requested session.
 func (m *Manager) Get(id string) (*Session, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -309,24 +240,18 @@ func (m *Manager) Get(id string) (*Session, error) {
 	return session, nil
 }
 
-// List returns session snapshots ordered by creation time.
 func (m *Manager) List() []Info {
 	m.mu.Lock()
-	sessions := make([]*Session, 0, len(m.sessions))
-	for _, session := range m.sessions {
-		sessions = append(sessions, session)
-	}
+	sessions := slices.Collect(maps.Values(m.sessions))
 	m.mu.Unlock()
-
-	out := make([]Info, 0, len(sessions))
-	for _, session := range sessions {
-		out = append(out, session.Info())
+	out := make([]Info, len(sessions))
+	for i, s := range sessions {
+		out[i] = s.Info()
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
+	slices.SortFunc(out, func(a, b Info) int { return a.CreatedAt.Compare(b.CreatedAt) })
 	return out
 }
 
-// Close terminates and removes one session.
 func (m *Manager) Close(id string) error {
 	m.mu.Lock()
 	session, ok := m.sessions[id]
@@ -341,30 +266,27 @@ func (m *Manager) Close(id string) error {
 	return nil
 }
 
-// CloseProject removes exited sessions owned by one Project and rejects the
-// transition while any owned process is still running. Callers fence new
-// Project-scoped creation before invoking this method.
 func (m *Manager) CloseProject(projectID string) error {
 	projectID = strings.TrimSpace(projectID)
 	if projectID == "" {
 		return errors.New("terminal Project ID is required")
 	}
 	m.mu.Lock()
-	for _, session := range m.sessions {
-		info := session.Info()
-		if info.ProjectID == projectID && !info.Exited {
-			m.mu.Unlock()
-			return fmt.Errorf("%w: project_id=%s session_id=%s", ErrProjectSessionsActive, projectID, info.ID)
-		}
-	}
-	exited := make([]*Session, 0)
+	var exited []*Session
 	for id, session := range m.sessions {
 		info := session.Info()
 		if info.ProjectID != projectID {
 			continue
 		}
-		m.removeSessionLocked(id, session)
+		if !info.Exited {
+			m.mu.Unlock()
+			return fmt.Errorf("%w: project_id=%s session_id=%s", ErrProjectSessionsActive, projectID, info.ID)
+		}
 		exited = append(exited, session)
+		_ = id
+	}
+	for _, session := range exited {
+		m.removeSessionLocked(session.ID(), session)
 	}
 	m.mu.Unlock()
 	for _, session := range exited {
@@ -373,34 +295,24 @@ func (m *Manager) CloseProject(projectID string) error {
 	return nil
 }
 
-// CloseAll terminates every session; called on process shutdown.
 func (m *Manager) CloseAll() {
 	m.mu.Lock()
-	sessions := make([]*Session, 0, len(m.sessions))
-	for _, session := range m.sessions {
-		sessions = append(sessions, session)
-	}
-	m.sessions = map[string]*Session{}
-	m.sessionsByOwner = map[string]string{}
+	sessions := slices.Collect(maps.Values(m.sessions))
+	m.sessions, m.sessionsByOwner = map[string]*Session{}, map[string]string{}
 	m.mu.Unlock()
 	for _, session := range sessions {
 		session.Close()
 	}
 	if len(sessions) > 0 {
-		slog.InfoContext(context.Background(), fmt.Sprintf("[terminal/manager.go] closed all sessions count=%d", len(sessions)))
+		slog.Info("[terminal] closed all sessions", "count", len(sessions))
 	}
 }
 
-// handleSessionExit keeps the session object when the process exits on its own (the frontend
-// still reads the final output) and only logs. Reclaiming happens when the user closes the
-// tab or when a new session triggers eviction.
 func (m *Manager) handleSessionExit(session *Session) {
-	code, message := session.ExitStatus()
-	slog.InfoContext(context.Background(), fmt.Sprintf("[terminal/manager.go] session process exited id=%s code=%d err=%q", session.ID(), code, message))
+	code, msg := session.ExitStatus()
+	slog.Info("[terminal] session process exited", "id", session.ID(), "code", code, "err", msg)
 }
 
-// evictExitedLocked reclaims the oldest exited session with no attached client once the limit
-// is hit, so "the process finished but the tab is still open" cannot hold a slot forever.
 func (m *Manager) evictExitedLocked(limit int) {
 	if len(m.sessions) < limit {
 		return
@@ -409,17 +321,13 @@ func (m *Manager) evictExitedLocked(limit int) {
 		id   string
 		info Info
 	}
-	candidates := make([]candidate, 0, len(m.sessions))
+	var candidates []candidate
 	for id, session := range m.sessions {
-		info := session.Info()
-		if info.Exited && info.Attached == 0 {
-			candidates = append(candidates, candidate{id: id, info: info})
+		if info := session.Info(); info.Exited && info.Attached == 0 {
+			candidates = append(candidates, candidate{id, info})
 		}
 	}
-	if len(candidates) == 0 {
-		return
-	}
-	sort.Slice(candidates, func(i, j int) bool { return candidates[i].info.CreatedAt.Before(candidates[j].info.CreatedAt) })
+	slices.SortFunc(candidates, func(a, b candidate) int { return a.info.CreatedAt.Compare(b.info.CreatedAt) })
 	for _, item := range candidates {
 		if len(m.sessions) < limit {
 			return
@@ -427,23 +335,99 @@ func (m *Manager) evictExitedLocked(limit int) {
 		session := m.sessions[item.id]
 		m.removeSessionLocked(item.id, session)
 		session.Close()
-		slog.InfoContext(context.Background(), fmt.Sprintf("[terminal/manager.go] evicted exited session id=%s", item.id))
+		slog.Info("[terminal] evicted exited session", "id", item.id)
 	}
 }
 
 func (m *Manager) removeSessionLocked(id string, session *Session) {
 	delete(m.sessions, id)
-	ownerTabID := session.OwnerTabID()
-	if ownerTabID != "" && m.sessionsByOwner[ownerTabID] == id {
-		delete(m.sessionsByOwner, ownerTabID)
+	if owner := session.OwnerTabID(); owner != "" && m.sessionsByOwner[owner] == id {
+		delete(m.sessionsByOwner, owner)
 	}
 }
 
 func newID() string {
 	buf := make([]byte, 16)
 	if _, err := rand.Read(buf); err != nil {
-		// crypto/rand does not fail on supported platforms; panicking beats a predictable id.
 		panic(fmt.Sprintf("terminal: read random id: %v", err))
 	}
 	return hex.EncodeToString(buf)
+}
+
+func resolveShell(configured string) string {
+	if configured = strings.TrimSpace(configured); configured != "" {
+		if _, err := exec.LookPath(configured); err == nil {
+			return configured
+		} else {
+			slog.Warn("[terminal] configured terminal shell is unavailable; using current-host default", "configured_shell", configured, "error", err)
+		}
+	}
+	return platformDefaultShell()
+}
+
+func platformDefaultShell() string {
+	if runtime.GOOS == "windows" {
+		if _, err := exec.LookPath("pwsh.exe"); err == nil {
+			return "pwsh.exe"
+		}
+		return "powershell.exe"
+	}
+	if shell := strings.TrimSpace(os.Getenv("SHELL")); shell != "" {
+		return shell
+	}
+	if runtime.GOOS == "darwin" {
+		return "/bin/zsh"
+	}
+	return "/bin/bash"
+}
+
+func baseEnv(spec Spec) []string {
+	env := []string{"TERM=xterm-256color", "COLORTERM=truecolor"}
+	if spec.Workspace != "" {
+		env = append(env, "DENOVA_WORKSPACE="+spec.Workspace)
+	}
+	if spec.ProjectID != "" {
+		env = append(env, "DENOVA_PROJECT_ID="+spec.ProjectID)
+	}
+	if os.Getenv("LANG") == "" && runtime.GOOS != "windows" {
+		env = append(env, "LANG=en_US.UTF-8")
+	}
+	return env
+}
+
+// terminalProcessEnv strips host NO_COLOR hints and applies terminal overrides cleanly.
+func terminalProcessEnv(inherited, overrides []string) []string {
+	overridden := make(map[string]struct{}, len(overrides))
+	for _, entry := range overrides {
+		if key := envKey(entry); key != "" {
+			overridden[key] = struct{}{}
+		}
+	}
+	env := make([]string, 0, len(inherited)+len(overrides))
+	for _, entry := range inherited {
+		key := envKey(entry)
+		if key != "NO_COLOR" {
+			if _, replaced := overridden[key]; !replaced {
+				env = append(env, entry)
+			}
+		}
+	}
+	for _, entry := range overrides {
+		if envKey(entry) != "NO_COLOR" {
+			env = append(env, entry)
+		}
+	}
+	return env
+}
+
+func envKey(entry string) string {
+	key, _, found := strings.Cut(entry, "=")
+	if !found {
+		return ""
+	}
+	return strings.ToUpper(strings.TrimSpace(key))
+}
+
+func describeCommand(command string, args []string) string {
+	return cmp.Or(strings.TrimSpace(command+" "+strings.Join(args, " ")), command)
 }

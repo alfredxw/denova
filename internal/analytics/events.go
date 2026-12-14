@@ -3,8 +3,15 @@
 package analytics
 
 import (
+	"context"
+	"errors"
+	"io/fs"
+	"net"
+	"slices"
 	"sync"
 	"time"
+
+	"github.com/alfredxw/denova/agent/model/providers"
 )
 
 type Feature string
@@ -21,13 +28,9 @@ const (
 	Resources  Feature = "resources"
 )
 
-func (f Feature) Valid() bool {
-	switch f {
-	case Writing, Game, Chat, Image, Library, Versions, Automation, Projects, Resources:
-		return true
-	}
-	return false
-}
+var validFeatures = []Feature{Writing, Game, Chat, Image, Library, Versions, Automation, Projects, Resources}
+
+func (f Feature) Valid() bool { return slices.Contains(validFeatures, f) }
 
 type Engine string
 
@@ -64,9 +67,48 @@ const (
 	VersionRestored Action = "version_restored"
 )
 
-// Run represents one admitted execution, not an internal model/tool round.
-// Finish and Fail are mutually exclusive and idempotent. Opt-out invalidates
-// existing handles, including after collection is enabled again.
+type ErrorCode string
+
+const (
+	ErrorUnknown        ErrorCode = "unknown"
+	ErrorTimeout        ErrorCode = "timeout"
+	ErrorCancelled      ErrorCode = "cancelled"
+	ErrorNetwork        ErrorCode = "network"
+	ErrorAuthentication ErrorCode = "authentication"
+	ErrorRateLimit      ErrorCode = "rate_limit"
+	ErrorProvider       ErrorCode = "provider_unavailable"
+	ErrorInvalidRequest ErrorCode = "invalid_request"
+	ErrorPermission     ErrorCode = "permission_denied"
+	ErrorNotFound       ErrorCode = "not_found"
+	ErrorHTTP           ErrorCode = "http_error"
+	ErrorLocalOnly      ErrorCode = "local_only"
+	ErrorConflict       ErrorCode = "conflict"
+	ErrorNotConfigured  ErrorCode = "not_configured"
+	ErrorPanic          ErrorCode = "panic_recovered"
+	ErrorRender         ErrorCode = "react_error"
+	ErrorWindow         ErrorCode = "window_error"
+	ErrorRejection      ErrorCode = "unhandled_rejection"
+	ErrorWhiteScreen    ErrorCode = "white_screen"
+	ErrorStartup        ErrorCode = "startup"
+)
+
+type ErrorSource string
+
+const (
+	Frontend ErrorSource = "frontend"
+	Backend  ErrorSource = "backend"
+	API      ErrorSource = "api"
+)
+
+// Preferences is the public host-level settings projection.
+type Preferences struct {
+	Enabled    bool `json:"enabled"`
+	NoticeSeen bool `json:"notice_seen"`
+	Available  bool `json:"available"`
+}
+
+// Run represents one admitted execution; Finish and Fail are idempotent and
+// mutually exclusive, and opt-out invalidates existing handles.
 type Run struct {
 	service    *Service
 	generation uint64
@@ -79,13 +121,10 @@ type Run struct {
 }
 
 func (r Run) Finish(result Result) {
-	if r.service == nil {
+	if r.service == nil || !slices.Contains([]Result{Success, Failure, Cancelled, Suspended, Preempted}, result) {
 		return
 	}
-	switch result {
-	case Success, Failure, Cancelled, Suspended, Preempted:
-		r.once.Do(func() { r.service.recordRun(r, result, "") })
-	}
+	r.once.Do(func() { r.service.recordRun(r, result, "") })
 }
 
 // Fail classifies a local error without serializing its message or stack.
@@ -96,7 +135,45 @@ func (r Run) Fail(err error) {
 	r.once.Do(func() { r.service.recordRun(r, Failure, classifyError(err)) })
 }
 
-// event is PostHog's public capture protocol. No management credential is used.
+// ValidClientError accepts only fixed browser failure classes.
+func ValidClientError(code ErrorCode) bool {
+	return slices.Contains([]ErrorCode{ErrorRender, ErrorWindow, ErrorRejection, ErrorWhiteScreen, ErrorStartup}, code)
+}
+
+func classifyError(err error) ErrorCode {
+	var upstream *providers.APIError
+	var network net.Error
+	switch {
+	case errors.Is(err, context.Canceled):
+		return ErrorCancelled
+	case errors.Is(err, context.DeadlineExceeded):
+		return ErrorTimeout
+	case errors.Is(err, fs.ErrPermission):
+		return ErrorPermission
+	case errors.Is(err, fs.ErrNotExist):
+		return ErrorNotFound
+	case errors.As(err, &upstream):
+		switch {
+		case upstream.StatusCode == 401 || upstream.StatusCode == 403:
+			return ErrorAuthentication
+		case upstream.StatusCode == 429:
+			return ErrorRateLimit
+		case upstream.StatusCode == 408 || upstream.StatusCode == 504:
+			return ErrorTimeout
+		case upstream.StatusCode >= 500:
+			return ErrorProvider
+		case upstream.StatusCode >= 400:
+			return ErrorInvalidRequest
+		}
+	case errors.As(err, &network):
+		if network.Timeout() {
+			return ErrorTimeout
+		}
+		return ErrorNetwork
+	}
+	return ErrorUnknown
+}
+
 type event struct {
 	APIKey     string    `json:"api_key"`
 	Event      string    `json:"event"`
@@ -105,8 +182,6 @@ type event struct {
 	Properties eventData `json:"properties"`
 }
 
-// Only explicitly constructed properties cross the network. Settings values
-// and error codes are validated enums; arbitrary objects are never accepted.
 type eventData struct {
 	AppVersion      string      `json:"app_version"`
 	OS              string      `json:"os"`

@@ -8,16 +8,11 @@ import (
 )
 
 const (
-	// DataDirName is the current workspace-private data directory.
-	DataDirName = ".denova"
-	// LegacyDataDirName is the pre-rename workspace-private data directory.
+	DataDirName       = ".denova"
 	LegacyDataDirName = ".nova"
 )
 
-// IsUserDataRoot identifies a user-level Denova data directory by its Project
-// or released Book registry. Callers handling legacy workspace-private state
-// must exclude these roots so global resources never become Project content.
-// This inspects markers only; registry validation belongs to its owning store.
+// IsUserDataRoot identifies a user-level Denova data directory by its registry file.
 func IsUserDataRoot(directory string) bool {
 	for _, name := range []string{"projects.json", "books.json"} {
 		if info, err := os.Stat(filepath.Join(directory, name)); err == nil && !info.IsDir() {
@@ -27,124 +22,95 @@ func IsUserDataRoot(directory string) bool {
 	return false
 }
 
-// DirName returns the active workspace-private directory name.
-// Existing .denova wins for new workspaces. When both names exist because a
-// legacy workspace was opened during the Denova rename, old .nova state is kept
-// active if .denova only contains generated or ephemeral files.
-func DirName(workspace string) string {
-	return dirNameFor(workspace)
+// DirName returns the active workspace-private directory name (.denova or legacy .nova).
+func DirName(workspace string) string { return dirNameFor(workspace) }
+
+func Dir(workspace string) string { return filepath.Join(workspace, DirName(workspace)) }
+
+func Path(workspace string, elem ...string) string {
+	return filepath.Join(append([]string{filepath.Join(workspace, dirNameFor(workspace, elem...))}, elem...)...)
+}
+
+func Rel(workspace string, elem ...string) string {
+	return filepath.ToSlash(filepath.Join(append([]string{dirNameFor(workspace, elem...)}, elem...)...))
+}
+
+func CurrentRel(elem ...string) string {
+	return filepath.ToSlash(filepath.Join(append([]string{DataDirName}, elem...)...))
+}
+
+func LegacyRel(elem ...string) string {
+	return filepath.ToSlash(filepath.Join(append([]string{LegacyDataDirName}, elem...)...))
 }
 
 func dirNameFor(workspace string, elem ...string) string {
-	workspace = strings.TrimSpace(workspace)
-	if workspace == "" {
+	if workspace = strings.TrimSpace(workspace); workspace == "" {
 		return DataDirName
 	}
-	currentDir := filepath.Join(workspace, DataDirName)
-	legacyDir := filepath.Join(workspace, LegacyDataDirName)
-	currentExists := isDir(currentDir)
-	legacyExists := isDir(legacyDir)
-	if currentExists && legacyExists {
-		if len(elem) > 0 && preferLegacyTarget(currentDir, legacyDir, elem...) {
+	cur, leg := filepath.Join(workspace, DataDirName), filepath.Join(workspace, LegacyDataDirName)
+	curExists, legExists := isDir(cur), isDir(leg)
+	if curExists && legExists {
+		if len(elem) > 0 && preferLegacyTarget(cur, leg, elem...) {
 			return LegacyDataDirName
 		}
-		if hasWorkspaceData(legacyDir, true) && !hasWorkspaceData(currentDir, true) {
+		if hasWorkspaceData(leg, true) && !hasWorkspaceData(cur, true) {
 			return LegacyDataDirName
 		}
 		return DataDirName
 	}
-	if currentExists {
-		return DataDirName
-	}
-	if legacyExists {
+	if !curExists && legExists {
 		return LegacyDataDirName
 	}
 	return DataDirName
 }
 
-// Dir returns the absolute or workspace-relative active data directory path.
-func Dir(workspace string) string {
-	return filepath.Join(workspace, DirName(workspace))
-}
-
-// Path joins elem under the active workspace-private data directory.
-func Path(workspace string, elem ...string) string {
-	parts := append([]string{filepath.Join(workspace, dirNameFor(workspace, elem...))}, elem...)
-	return filepath.Join(parts...)
-}
-
-// Rel joins elem under the active workspace-private data directory name.
-func Rel(workspace string, elem ...string) string {
-	parts := append([]string{dirNameFor(workspace, elem...)}, elem...)
-	return filepath.ToSlash(filepath.Join(parts...))
-}
-
-// CurrentRel joins elem under the current Denova data directory name.
-func CurrentRel(elem ...string) string {
-	parts := append([]string{DataDirName}, elem...)
-	return filepath.ToSlash(filepath.Join(parts...))
-}
-
-// LegacyRel joins elem under the legacy Nova data directory name.
-func LegacyRel(elem ...string) string {
-	parts := append([]string{LegacyDataDirName}, elem...)
-	return filepath.ToSlash(filepath.Join(parts...))
-}
-
-func isDir(path string) bool {
-	info, err := os.Stat(path)
+func isDir(p string) bool {
+	info, err := os.Stat(p)
 	return err == nil && info.IsDir()
 }
 
-func preferLegacyTarget(currentDir, legacyDir string, elem ...string) bool {
-	currentTarget := filepath.Join(append([]string{currentDir}, elem...)...)
-	legacyTarget := filepath.Join(append([]string{legacyDir}, elem...)...)
-	legacyInfo, err := os.Stat(legacyTarget)
+func preferLegacyTarget(curDir, legDir string, elem ...string) bool {
+	legTarget := filepath.Join(append([]string{legDir}, elem...)...)
+	legInfo, err := os.Stat(legTarget)
 	if err != nil {
 		return false
 	}
-	currentInfo, err := os.Stat(currentTarget)
+	curTarget := filepath.Join(append([]string{curDir}, elem...)...)
+	curInfo, err := os.Stat(curTarget)
 	if os.IsNotExist(err) {
 		return true
 	}
 	if err != nil {
 		return false
 	}
-	return hasWorkspaceDataWithInfo(legacyTarget, legacyInfo, false) &&
-		!hasWorkspaceDataWithInfo(currentTarget, currentInfo, false)
+	return hasWorkspaceDataWithInfo(legTarget, legInfo, false) && !hasWorkspaceDataWithInfo(curTarget, curInfo, false)
 }
 
-func hasWorkspaceData(path string, ignoreEphemeral bool) bool {
-	info, err := os.Stat(path)
-	if err != nil {
-		return false
-	}
-	return hasWorkspaceDataWithInfo(path, info, ignoreEphemeral)
+func hasWorkspaceData(p string, ignoreEphemeral bool) bool {
+	info, err := os.Stat(p)
+	return err == nil && hasWorkspaceDataWithInfo(p, info, ignoreEphemeral)
 }
 
-func hasWorkspaceDataWithInfo(path string, info os.FileInfo, ignoreEphemeral bool) bool {
+func hasWorkspaceDataWithInfo(root string, info os.FileInfo, ignoreEphemeral bool) bool {
 	if !info.IsDir() {
-		return fileHasWorkspaceData(path, info)
+		return fileHasWorkspaceData(root, info)
 	}
 	found := false
-	_ = filepath.WalkDir(path, func(child string, entry os.DirEntry, err error) error {
-		if err != nil || found {
+	_ = filepath.WalkDir(root, func(child string, entry os.DirEntry, err error) error {
+		if err != nil || found || child == root {
 			return nil
-		}
-		if child == path {
-			return nil
-		}
-		if ignoreEphemeral && entry.IsDir() && isEphemeralRoot(path, child) {
-			return filepath.SkipDir
 		}
 		if entry.IsDir() {
+			if ignoreEphemeral {
+				if rel, relErr := filepath.Rel(root, child); relErr == nil {
+					if s := filepath.ToSlash(rel); s == "runs" || s == "checkpoints" {
+						return filepath.SkipDir
+					}
+				}
+			}
 			return nil
 		}
-		info, err := entry.Info()
-		if err != nil {
-			return nil
-		}
-		if fileHasWorkspaceData(child, info) {
+		if fi, err := entry.Info(); err == nil && fileHasWorkspaceData(child, fi) {
 			found = true
 		}
 		return nil
@@ -152,57 +118,34 @@ func hasWorkspaceDataWithInfo(path string, info os.FileInfo, ignoreEphemeral boo
 	return found
 }
 
-func isEphemeralRoot(root, path string) bool {
-	rel, err := filepath.Rel(root, path)
-	if err != nil {
+func fileHasWorkspaceData(p string, info os.FileInfo) bool {
+	if info.Size() == 0 || filepath.Base(p) == ".DS_Store" {
 		return false
 	}
-	switch filepath.ToSlash(rel) {
-	case "runs", "checkpoints":
-		return true
-	default:
-		return false
-	}
+	return !isEmptyLoreItemsFile(p, info.Size())
 }
 
-func fileHasWorkspaceData(path string, info os.FileInfo) bool {
-	if info.Size() == 0 || filepath.Base(path) == ".DS_Store" {
+func isEmptyLoreItemsFile(p string, size int64) bool {
+	if filepath.Base(p) != "items.json" || filepath.Base(filepath.Dir(p)) != "lore" || size > 256*1024 {
 		return false
 	}
-	return !isEmptyLoreItemsFile(path, info.Size())
-}
-
-func isEmptyLoreItemsFile(path string, size int64) bool {
-	if filepath.Base(path) != "items.json" || filepath.Base(filepath.Dir(path)) != "lore" {
-		return false
-	}
-	if size > 256*1024 {
-		return false
-	}
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(p)
 	if err != nil {
 		return false
 	}
 	if strings.TrimSpace(string(data)) == "" {
 		return true
 	}
-	var collection struct {
+	var col struct {
 		Items json.RawMessage `json:"items"`
 	}
-	if err := json.Unmarshal(data, &collection); err == nil && collection.Items != nil {
-		rawItems := strings.TrimSpace(string(collection.Items))
-		if rawItems == "" || rawItems == "null" {
+	raw := json.RawMessage(data)
+	if json.Unmarshal(data, &col) == nil && col.Items != nil {
+		if s := strings.TrimSpace(string(col.Items)); s == "" || s == "null" {
 			return true
 		}
-		var items []json.RawMessage
-		if err := json.Unmarshal(collection.Items, &items); err == nil {
-			return len(items) == 0
-		}
-		return false
+		raw = col.Items
 	}
 	var items []json.RawMessage
-	if err := json.Unmarshal(data, &items); err == nil {
-		return len(items) == 0
-	}
-	return false
+	return json.Unmarshal(raw, &items) == nil && len(items) == 0
 }

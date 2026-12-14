@@ -1,20 +1,34 @@
 package analytics
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
+	"os"
+	"path/filepath"
 	"regexp"
+	"runtime"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
 	"denova/internal/localfs"
+	"denova/internal/revisionfile"
 	"github.com/google/uuid"
 )
 
-// Options belongs to application composition and isolated tests, never Project
-// configuration. Endpoint and Client allow tests to use a local collector.
+// Public capture-only ingestion credentials for PostHog; management keys must never go here.
+const (
+	projectToken    = "phc_wUGQrsGajzL87CtoFEDvbSyc95NaES7Yw6B2bWY4ShNV"
+	captureEndpoint = "https://us.i.posthog.com/i/v0/e"
+)
+
+// Options configures host analytics at application composition or in tests.
 type Options struct {
 	Version     string
 	Development bool
@@ -22,12 +36,40 @@ type Options struct {
 	Endpoint    string
 	Client      *http.Client
 }
+
 type queuedEvent struct {
 	event      event
 	generation uint64
 }
 
-var versionPattern = regexp.MustCompile(`^v?\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$`)
+type state struct {
+	Format            int       `json:"format"`
+	Enabled           bool      `json:"enabled"`
+	NoticeSeen        bool      `json:"notice_seen"`
+	CollectorNotice   string    `json:"collector_notice,omitempty"`
+	ID                string    `json:"id,omitempty"`
+	FirstActive       string    `json:"first_active,omitempty"`
+	Day               string    `json:"day,omitempty"`
+	Week              string    `json:"week,omitempty"`
+	Month             string    `json:"month,omitempty"`
+	Features          []Feature `json:"features,omitempty"`
+	Retention         []int     `json:"retention,omitempty"`
+	PostHogSeen       string    `json:"posthog_first_seen,omitempty"`
+	CohortOrigin      string    `json:"cohort_origin,omitempty"`
+	FirstVersion      string    `json:"first_app_version,omitempty"`
+	ActivatedFeatures []Feature `json:"activated_features,omitempty"`
+	CoreDay           string    `json:"core_day,omitempty"`
+	CoreFeatures      []Feature `json:"core_features,omitempty"`
+}
+
+var (
+	versionPattern = regexp.MustCompile(`^v?\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$`)
+	validEngines   = []Engine{Native, Codex, Claude, Grok, Antigravity}
+	validAPIOps    = []string{"read", "create", "update", "delete", "other", "book_cover", "plugin_pages", "extension_catalog", "extension_development", "extension_runtimes", "game_instances", "game_preferences"}
+	validAPICodes  = []ErrorCode{ErrorHTTP, ErrorLocalOnly, ErrorConflict, ErrorNotConfigured, ErrorAuthentication, ErrorPermission, ErrorNotFound, ErrorRateLimit, ErrorTimeout, ErrorInvalidRequest}
+	actionFeatures = map[Action]Feature{BookCreated: Projects, ContentExported: Writing, VersionRestored: Versions}
+	settingValues  = map[string][]string{"theme": {"dark", "light", "system"}, "language": {"zh-CN", "en-US", "auto"}}
+)
 
 type Service struct {
 	mu              sync.Mutex
@@ -51,33 +93,33 @@ type Service struct {
 }
 
 func Open(options Options) (*Service, error) {
-	// Development never reads host state, requires credentials, or sends events.
 	available := !options.Development && versionPattern.MatchString(options.Version)
-	s := &Service{version: options.Version, available: available, path: options.StatePath,
+	s := &Service{
+		version: options.Version, available: available, path: options.StatePath,
 		state: state{Format: 1, Enabled: true, NoticeSeen: !available},
-		queue: make(chan queuedEvent, 128), done: make(chan struct{}), client: options.Client, endpoint: options.Endpoint}
+		queue: make(chan queuedEvent, 128), done: make(chan struct{}),
+		client: options.Client, endpoint: options.Endpoint,
+	}
 	if available {
+		var err error
 		if s.path == "" {
-			var err error
-			s.path, err = hostStatePath()
-			if err != nil {
+			if dir, err := os.UserConfigDir(); err != nil {
 				return nil, err
+			} else {
+				s.path = filepath.Join(dir, "Denova", "analytics.json")
 			}
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-		var err error
 		s.releaseLease, err = localfs.AcquireLease(ctx, s.path+".lock")
 		cancel()
 		if err != nil {
 			return nil, fmt.Errorf("acquire host analytics lease: %w", err)
 		}
-		s.state, err = loadState(s.path)
-		if err != nil {
+		if s.state, err = loadState(s.path); err != nil {
 			_ = s.releaseLease()
 			return nil, fmt.Errorf("load analytics preferences: %w", err)
 		}
-		// An enabled last-release preference must acknowledge the new collector
-		// before any data is sent. A previous opt-out stays off without a prompt.
+		// Previously enabled installs must acknowledge the new collector before sending.
 		if s.state.Enabled && s.state.CollectorNotice != "posthog" {
 			s.state.NoticeSeen = false
 		}
@@ -93,6 +135,7 @@ func Open(options Options) (*Service, error) {
 	go s.work()
 	return s, nil
 }
+
 func (s *Service) Preferences() Preferences {
 	if s == nil {
 		return Preferences{NoticeSeen: true}
@@ -102,8 +145,7 @@ func (s *Service) Preferences() Preferences {
 	return Preferences{Enabled: s.state.Enabled, NoticeSeen: s.state.NoticeSeen, Available: s.available && !s.closed}
 }
 
-// SetEnabled also acknowledges the notice. A generation fence cancels delivery
-// and clears queued data before any preference transition can admit new events.
+// SetEnabled updates opt-in status, acknowledges the notice, and fences in-flight sends.
 func (s *Service) SetEnabled(enabled bool) (Preferences, error) {
 	if s == nil {
 		return Preferences{NoticeSeen: true}, fmt.Errorf("analytics is unavailable")
@@ -117,26 +159,24 @@ func (s *Service) SetEnabled(enabled bool) (Preferences, error) {
 	if next.Enabled == enabled && next.NoticeSeen && !s.preferenceDirty {
 		return Preferences{Enabled: enabled, NoticeSeen: true, Available: s.available}, nil
 	}
-	next.Enabled, next.NoticeSeen = enabled, true
-	next.CollectorNotice = "posthog"
+	next.Enabled, next.NoticeSeen, next.CollectorNotice = enabled, true, "posthog"
 	if enabled && next.ID == "" && s.available {
 		next.ID = "app_" + uuid.NewString()
 	}
 	s.generation++
 	s.cancelSends()
 	s.sendContext, s.cancelSends = context.WithCancel(s.stop)
-drain:
-	for {
+	for len(s.queue) > 0 {
 		select {
 		case <-s.queue:
 		default:
-			break drain
+			goto drained
 		}
 	}
+drained:
 	if s.available {
 		if err := saveState(s.path, next); err != nil {
-			s.state.Enabled, s.state.NoticeSeen = false, true
-			s.preferenceDirty = true
+			s.state.Enabled, s.state.NoticeSeen, s.preferenceDirty = false, true, true
 			return Preferences{NoticeSeen: true, Available: s.available}, err
 		}
 	}
@@ -144,50 +184,7 @@ drain:
 	slog.Info("analytics_preferences_updated", "enabled", enabled, "available", s.available)
 	return Preferences{Enabled: enabled, NoticeSeen: true, Available: s.available}, nil
 }
-func (s *Service) collectingLocked() bool {
-	return s.available && !s.closed && s.state.Enabled && s.state.NoticeSeen && s.state.ID != ""
-}
-func (s *Service) persistLocked(next state) bool {
-	if err := saveState(s.path, next); err != nil {
-		slog.Warn("analytics_state_save_failed", "error", err)
-		return false
-	}
-	s.state = next
-	return true
-}
-func (s *Service) newEvent(name string, data eventData, now time.Time) event {
-	data.AppVersion, data.OS, data.Source, data.SchemaVersion = s.version, runtimeOS, "app", 2
-	data.CohortDate, data.FirstSeenDate = s.state.FirstActive, s.state.PostHogSeen
-	data.CohortOrigin, data.FirstAppVersion = s.state.CohortOrigin, s.state.FirstVersion
-	return event{APIKey: projectToken, Event: name, DistinctID: s.state.ID, Timestamp: now, Properties: data}
-}
-func (s *Service) enqueueLocked(e event) {
-	select {
-	case s.queue <- queuedEvent{event: e, generation: s.generation}:
-	default:
-		slog.Warn("analytics_queue_full", "event", e.Event)
-	}
-}
-func (s *Service) work() {
-	defer close(s.done)
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			s.mu.Lock()
-			s.available = false
-			s.cancelSends()
-			s.mu.Unlock()
-			slog.Error("analytics_worker_panicked", "panic", recovered)
-		}
-	}()
-	for {
-		select {
-		case <-s.stop.Done():
-			return
-		case item := <-s.queue:
-			s.send(item)
-		}
-	}
-}
+
 func (s *Service) Close() {
 	if s == nil {
 		return
@@ -209,4 +206,360 @@ func (s *Service) Close() {
 			slog.Warn("analytics_lease_release_failed", "error", err)
 		}
 	}
+}
+
+func (s *Service) Opened() {
+	s.whenCollecting(func(now time.Time) {
+		if !s.opened && s.observeLocked(now) {
+			s.opened = true
+			s.enqueueLocked(s.newEvent("app_opened", eventData{}, now))
+		}
+	})
+}
+
+func (s *Service) Activity(feature Feature) {
+	if !feature.Valid() {
+		return
+	}
+	s.whenCollecting(func(now time.Time) {
+		s.trackUseLocked(feature, eventData{Operation: "read", Trigger: User}, now)
+	})
+}
+
+func (s *Service) ContentEdited() {
+	s.whenCollecting(func(now time.Time) {
+		if s.trackUseLocked(Writing, eventData{Operation: "edit", Trigger: User}, now) {
+			s.valueLocked(Writing, now)
+		}
+	})
+}
+
+func (s *Service) BeginRun(feature Feature, engine Engine, trigger Trigger) Run {
+	if s == nil || !feature.Valid() || !slices.Contains(validEngines, engine) || (trigger != User && trigger != Scheduled) {
+		return Run{}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.collectingLocked() {
+		return Run{}
+	}
+	now := time.Now().UTC()
+	r := Run{service: s, generation: s.generation, feature: feature, engine: engine, trigger: trigger, started: now, id: uuid.NewString(), once: &sync.Once{}}
+	data := eventData{Feature: feature, Operation: "run", Runtime: engine, Trigger: trigger, RunID: r.id}
+	if trigger == User {
+		if !s.trackUseLocked(feature, data, now) {
+			return Run{}
+		}
+	} else {
+		s.enqueueLocked(s.newEvent("feature_used", data, now))
+	}
+	return r
+}
+
+func (s *Service) ActionCompleted(action Action) {
+	feature, ok := actionFeatures[action]
+	if !ok {
+		return
+	}
+	s.whenCollecting(func(now time.Time) {
+		if s.trackUseLocked(feature, eventData{Operation: string(action), Trigger: User}, now) {
+			s.enqueueLocked(s.newEvent("action_completed", eventData{Feature: feature, Action: action}, now))
+		}
+	})
+}
+
+func (s *Service) SettingChanged(name, value string) {
+	if !slices.Contains(settingValues[name], value) {
+		return
+	}
+	s.whenCollecting(func(now time.Time) {
+		s.enqueueLocked(s.newEvent("settings_changed", eventData{SettingName: name, SettingValue: value}, now))
+	})
+}
+
+func (s *Service) ClientError(code ErrorCode) {
+	if ValidClientError(code) {
+		s.recordError(Frontend, code, "", "", 0)
+	}
+}
+
+func (s *Service) APIError(feature Feature, operation string, code ErrorCode, status int) {
+	if status < 400 || status > 599 || (feature != "" && !feature.Valid()) ||
+		!slices.Contains(validAPIOps, operation) || !slices.Contains(validAPICodes, code) {
+		return
+	}
+	s.recordError(API, code, feature, operation, status)
+}
+
+func (s *Service) RecoveredPanic() { s.recordError(Backend, ErrorPanic, "", "", 0) }
+
+func (s *Service) recordError(source ErrorSource, code ErrorCode, feature Feature, operation string, status int) {
+	s.whenCollecting(func(now time.Time) {
+		s.enqueueLocked(s.newEvent("app_error", eventData{Feature: feature, Operation: operation, ErrorSource: source, ErrorCode: code, StatusCode: status}, now))
+	})
+}
+
+func (s *Service) whenCollecting(fn func(now time.Time)) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.collectingLocked() {
+		fn(time.Now().UTC())
+	}
+}
+
+func (s *Service) collectingLocked() bool {
+	return s.available && !s.closed && s.state.Enabled && s.state.NoticeSeen && s.state.ID != ""
+}
+
+func (s *Service) persistLocked(next state) bool {
+	if err := saveState(s.path, next); err != nil {
+		slog.Warn("analytics_state_save_failed", "error", err)
+		return false
+	}
+	s.state = next
+	return true
+}
+
+func (s *Service) observeLocked(now time.Time) bool {
+	if s.state.PostHogSeen != "" {
+		return true
+	}
+	next := s.state
+	next.PostHogSeen, next.CohortOrigin, next.FirstVersion = now.Format("2006-01-02"), "new_instance", s.version
+	if next.FirstActive != "" {
+		next.CohortOrigin, next.FirstVersion = "migrated", "unknown"
+	}
+	next.Day, next.Features = "", nil
+	if !s.persistLocked(next) {
+		return false
+	}
+	s.enqueueLocked(s.newEvent("app_first_seen", eventData{}, now))
+	return true
+}
+
+func (s *Service) trackUseLocked(feature Feature, data eventData, now time.Time) bool {
+	if !s.observeLocked(now) {
+		return false
+	}
+	next, day := s.state, now.Format("2006-01-02")
+	first := next.FirstActive == ""
+	if first {
+		next.FirstActive = day
+	}
+	newDay := next.Day != day
+	if newDay {
+		next.Day, next.Features = day, nil
+	}
+	newFeature := !slices.Contains(next.Features, feature)
+	if newFeature {
+		next.Features = append(slices.Clone(next.Features), feature)
+	}
+	if (first || newDay || newFeature) && !s.persistLocked(next) {
+		return false
+	}
+	if first {
+		s.enqueueLocked(s.newEvent("app_first_active", eventData{}, now))
+	}
+	if newDay {
+		s.enqueueLocked(s.newEvent("app_active_day", eventData{}, now))
+	}
+	if newFeature {
+		s.enqueueLocked(s.newEvent("feature_active", eventData{Feature: feature}, now))
+	}
+	data.Feature = feature
+	s.enqueueLocked(s.newEvent("feature_used", data, now))
+	return true
+}
+
+func (s *Service) valueLocked(feature Feature, now time.Time) {
+	next, day := s.state, now.Format("2006-01-02")
+	if next.CoreDay != day {
+		next.CoreDay, next.CoreFeatures = day, nil
+	}
+	first := !slices.Contains(next.ActivatedFeatures, feature)
+	newDay := !slices.Contains(next.CoreFeatures, feature)
+	if !first && !newDay {
+		return
+	}
+	if first {
+		next.ActivatedFeatures = append(slices.Clone(next.ActivatedFeatures), feature)
+	}
+	if newDay {
+		next.CoreFeatures = append(slices.Clone(next.CoreFeatures), feature)
+	}
+	if !s.persistLocked(next) {
+		return
+	}
+	if first {
+		s.enqueueLocked(s.newEvent("app_activated", eventData{Feature: feature}, now))
+	}
+	if newDay {
+		s.enqueueLocked(s.newEvent("core_active_day", eventData{Feature: feature}, now))
+	}
+}
+
+func (s *Service) recordRun(r Run, result Result, code ErrorCode) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.collectingLocked() || r.generation != s.generation {
+		return
+	}
+	now := time.Now().UTC()
+	duration := now.Sub(r.started).Milliseconds()
+	data := eventData{Feature: r.feature, Operation: "run", Runtime: r.engine, Trigger: r.trigger, Outcome: result, DurationMS: &duration, RunID: r.id}
+	name := "feature_ended"
+	switch result {
+	case Success:
+		name = "feature_completed"
+	case Failure:
+		name = "feature_failed"
+		if code == "" {
+			code = ErrorUnknown
+		}
+		data.ErrorCode = code
+	case Cancelled, Suspended, Preempted:
+	}
+	s.enqueueLocked(s.newEvent(name, data, now))
+	if result == Success && r.trigger == User {
+		s.valueLocked(r.feature, now)
+	}
+}
+
+func (s *Service) newEvent(name string, data eventData, now time.Time) event {
+	data.AppVersion, data.OS, data.Source, data.SchemaVersion = s.version, runtime.GOOS, "app", 2
+	data.CohortDate, data.FirstSeenDate = s.state.FirstActive, s.state.PostHogSeen
+	data.CohortOrigin, data.FirstAppVersion = s.state.CohortOrigin, s.state.FirstVersion
+	return event{APIKey: projectToken, Event: name, DistinctID: s.state.ID, Timestamp: now, Properties: data}
+}
+
+func (s *Service) enqueueLocked(e event) {
+	select {
+	case s.queue <- queuedEvent{event: e, generation: s.generation}:
+	default:
+		slog.Warn("analytics_queue_full", "event", e.Event)
+	}
+}
+
+func (s *Service) work() {
+	defer close(s.done)
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			s.mu.Lock()
+			s.available = false
+			s.cancelSends()
+			s.mu.Unlock()
+			slog.Error("analytics_worker_panicked", "panic", recovered)
+		}
+	}()
+	for {
+		select {
+		case <-s.stop.Done():
+			return
+		case item := <-s.queue:
+			s.send(item)
+		}
+	}
+}
+
+func (s *Service) send(item queuedEvent) {
+	s.mu.Lock()
+	if !s.collectingLocked() || item.generation != s.generation {
+		s.mu.Unlock()
+		return
+	}
+	ctx, cancel := context.WithTimeout(s.sendContext, 5*time.Second)
+	s.mu.Unlock()
+	defer cancel()
+	data, err := json.Marshal(item.event)
+	if err != nil {
+		slog.Error("analytics_encode_failed", "event", item.event.Event)
+		return
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.endpoint, bytes.NewReader(data))
+	if err != nil {
+		slog.Warn("analytics_request_failed", "event", item.event.Event)
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", "Denova/"+s.version)
+	response, err := s.client.Do(req)
+	if err != nil {
+		if ctx.Err() == nil {
+			slog.Warn("analytics_delivery_failed", "event", item.event.Event)
+		}
+		return
+	}
+	defer response.Body.Close()
+	var receipt struct {
+		Status       json.RawMessage `json:"status"`
+		QuotaLimited []string        `json:"quota_limited"`
+	}
+	decodeErr := json.NewDecoder(io.LimitReader(response.Body, 4096)).Decode(&receipt)
+	accepted := string(receipt.Status) == `1` || string(receipt.Status) == `"Ok"`
+	if response.StatusCode < 200 || response.StatusCode >= 300 || decodeErr != nil || !accepted || len(receipt.QuotaLimited) != 0 {
+		slog.Warn("analytics_delivery_rejected", "event", item.event.Event, "status", response.StatusCode)
+	}
+}
+
+func loadState(path string) (state, error) {
+	st := state{Format: 1, Enabled: true}
+	snap, err := revisionfile.Read(context.Background(), path)
+	if err != nil || !snap.Exists {
+		return st, err
+	}
+	if len(snap.Content) > 64*1024 {
+		return state{}, fmt.Errorf("analytics state exceeds 64 KiB")
+	}
+	if err := json.Unmarshal(snap.Content, &st); err != nil {
+		return state{}, err
+	}
+	if st.Format != 1 || (st.CollectorNotice != "" && st.CollectorNotice != "posthog") ||
+		(st.CohortOrigin != "" && st.CohortOrigin != "new_instance" && st.CohortOrigin != "migrated") ||
+		(st.FirstVersion != "" && st.FirstVersion != "unknown" && !versionPattern.MatchString(st.FirstVersion)) ||
+		len(st.Features) > 9 || len(st.Retention) > 3 || len(st.ActivatedFeatures) > 9 || len(st.CoreFeatures) > 9 {
+		return state{}, fmt.Errorf("invalid analytics state")
+	}
+	if st.ID != "" {
+		raw, ok := strings.CutPrefix(st.ID, "app_")
+		if !ok {
+			return state{}, fmt.Errorf("invalid analytics identity")
+		}
+		if _, err := uuid.Parse(raw); err != nil {
+			return state{}, fmt.Errorf("invalid analytics identity")
+		}
+	}
+	for _, date := range []string{st.FirstActive, st.Day, st.PostHogSeen, st.CoreDay} {
+		if date != "" {
+			if _, err := time.Parse("2006-01-02", date); err != nil {
+				return state{}, fmt.Errorf("invalid analytics date")
+			}
+		}
+	}
+	for _, list := range [][]Feature{st.Features, st.ActivatedFeatures, st.CoreFeatures} {
+		for _, f := range list {
+			if !f.Valid() {
+				return state{}, fmt.Errorf("invalid analytics feature")
+			}
+		}
+	}
+	for _, day := range st.Retention {
+		if !slices.Contains([]int{1, 7, 30}, day) {
+			return state{}, fmt.Errorf("invalid analytics retention milestone")
+		}
+	}
+	return st, nil
+}
+
+func saveState(path string, value state) error {
+	data, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	_, err = revisionfile.Mutate(context.Background(), path,
+		revisionfile.Options{FileMode: 0o600, DirectoryMode: 0o700},
+		func(revisionfile.Snapshot) ([]byte, error) { return data, nil })
+	return err
 }
