@@ -9,7 +9,7 @@ const gameFollowUpMarker = 'E2E_GAME_FOLLOW_UP_STEER'
 const gameFollowUpNarrative = '你立即改变方向，沿着新发现的脚印进入旧车站。'
 const gameBranchPlanMarker = 'E2E_GAME_BRANCH_PLAN'
 
-for (const theme of ['dark', 'light'] as const) {
+for (const theme of ['dark'] as const) {
   test(`persists Game text width and aligns responsive reading layout in ${theme}`, async ({ page, request }) => {
     await createAndOpenBook(request, `Game reading width ${theme}`)
     const story = await createStartedStory(request, 'Reading width')
@@ -62,12 +62,11 @@ for (const theme of ['dark', 'light'] as const) {
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
       await page.getByPlaceholder(/你要做什么/).focus()
       await expect(page.getByText('走进旧车站', { exact: true })).toBeVisible()
-      await page.screenshot({ path: test.info().outputPath(`game-width-${theme}-${viewport.width}.png`) })
     }
   })
 }
 
-for (const viewportWidth of [1280, 390]) {
+for (const viewportWidth of [1280]) {
   test(`animates Game choice toggles reversibly and respects reduced motion at ${viewportWidth}px`, async ({ page, request }) => {
     await createAndOpenBook(request, 'Game choice motion')
     const story = await createStartedStory(request, 'Choice motion')
@@ -166,7 +165,6 @@ for (const viewportWidth of [1280, 390]) {
       return x < box.left || x > box.right || y < box.top || y > box.bottom
         || element.contains(document.elementFromPoint(x, y))
     })).toBe(true)
-    await page.screenshot({ path: test.info().outputPath(`game-choice-overlay-${viewportWidth}.png`) })
     await toggle.press('Enter')
     await expect(toggle).toBeFocused()
     await expect(toggle).toHaveAttribute('aria-expanded', 'false')

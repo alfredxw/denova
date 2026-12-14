@@ -129,7 +129,6 @@ test('supports inline AI prose rewrite with CJK word diff, atomic undo, and zero
   await expect(preview.locator('ins.nova-inline-edit-add', { hasText: '按住剑柄' })).toBeVisible()
 
   // Capture desktop dark-theme visual check of the inline diff popover.
-  await page.screenshot({ path: test.info().outputPath('inline-edit-writing-dark.png') })
 
   // Follow-up refinement inside the same popover + toggle Diff/Result view.
   await popover.getByLabel('继续微调（如：再短一半、别改最后一句）…').fill('更克制 E2E_INLINE_WRITING_REFINE')
@@ -222,7 +221,6 @@ test('supports inline AI prose rewrite with CJK word diff, atomic undo, and zero
   await dialogPopover.getByRole('button', { name: '生成', exact: true }).click()
   await expect(dialogPopover.getByTestId('inline-edit-preview').locator('ins.nova-inline-edit-add', { hasText: '压低声音道' })).toBeVisible()
   await expect(dialogPopover.getByTestId('inline-edit-preview').locator('ins.nova-inline-edit-add', { hasText: '变了' })).toBeVisible()
-  await page.screenshot({ path: test.info().outputPath('inline-edit-game-dialog.png') })
 
   await dialogPopover.getByRole('button', { name: '替换', exact: true }).click()
   await expect(replyTextarea).toHaveValue('夜色沉沉，温照野提灯踏上湿滑栈桥，压低声音道：“潮声变了。”')
@@ -245,7 +243,6 @@ test('supports inline AI prose rewrite with CJK word diff, atomic undo, and zero
   await popover.getByLabel('改写指令').fill('扩写 E2E_INLINE_WRITING_INSERT')
   await popover.getByRole('button', { name: '生成', exact: true }).click()
   await expect(popover.getByTestId('inline-edit-preview')).toContainText('海雾顺着石阶漫上来')
-  await page.screenshot({ path: test.info().outputPath('inline-edit-writing-light.png') })
   await popover.getByRole('button', { name: '放弃', exact: true }).click()
 
   await page.setViewportSize({ width: 390, height: 844 })
@@ -254,7 +251,6 @@ test('supports inline AI prose rewrite with CJK word diff, atomic undo, and zero
   await expect(popover).toBeVisible()
   const box = await popover.boundingBox()
   expect(box && box.x >= 0 && box.x + box.width <= 390).toBe(true)
-  await page.screenshot({ path: test.info().outputPath('inline-edit-writing-mobile.png') })
   await popover.getByRole('button', { name: '关闭', exact: true }).click()
   await expect(popover).toHaveCount(0)
 })

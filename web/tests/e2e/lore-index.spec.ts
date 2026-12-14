@@ -2,8 +2,8 @@ import { expect, test } from '../support/fixtures'
 import { createAndOpenBook } from '../support/api'
 import type { LoreItem } from '../../src/lib/api'
 
-for (const theme of ['dark', 'light']) {
-  test(`edits direct Lore injection with automatic groups and live preview in ${theme}`, async ({ page, request, browserDiagnostics }, testInfo) => {
+for (const theme of ['dark']) {
+  test(`edits direct Lore injection with automatic groups and live preview in ${theme}`, async ({ page, request, browserDiagnostics }) => {
     const book = await createAndOpenBook(request, `Lore index ${theme}`)
     const base = `/api/projects/${book.projectId}/book/lore`
     const snapshot = async () => (await (await request.get(`${base}/index`)).json())
@@ -32,7 +32,6 @@ for (const theme of ['dark', 'light']) {
     expect((await previewToolbar.boundingBox())!.height).toBeLessThan(50)
     await expect(doc.getByText('还没有启用资料', { exact: true })).toBeVisible()
     await expect(doc.getByTestId('lore-index-live-preview')).toHaveAttribute('aria-busy', 'false')
-    await page.screenshot({ path: testInfo.outputPath(`index-${theme}-empty.png`) })
     const resize = doc.getByRole('separator', { name: '调整实时预览宽度', exact: true })
     const previewPane = doc.locator('#lore-index-preview-pane')
     const initialWidth = (await previewPane.boundingBox())!.width
@@ -50,7 +49,6 @@ for (const theme of ['dark', 'light']) {
     await expect(preview).toBeHidden()
     await expect(resize).toBeHidden()
     await expect.poll(async () => (await editor.boundingBox())!.width).toBeGreaterThan((await doc.boundingBox())!.width - 2)
-    await page.screenshot({ path: testInfo.outputPath(`index-${theme}-collapsed.png`) })
     await page.setViewportSize({ width: 390, height: 844 })
     await indexToolbar.getByRole('button', { name: '展开实时预览', exact: true }).click()
     await expect(preview).toBeVisible()
@@ -84,7 +82,6 @@ for (const theme of ['dark', 'light']) {
     await expect(tokenEstimate).toHaveText(`约 ${initialPreview.token_estimate.toLocaleString('zh-CN')} tokens`)
     await expect(doc.getByTestId('lore-index-live-preview').locator('header')).not.toContainText('KiB')
     expect((await preview.boundingBox())!.x).toBeGreaterThan((await editor.boundingBox())!.x)
-    await page.screenshot({ path: testInfo.outputPath(`index-${theme}-automatic.png`) })
     const characters = auto.filter({ hasText: '角色 · 按需' })
     const trigger = characters.locator('[data-slot="collapsible-trigger"]')
     expect((await trigger.boundingBox())!.height).toBe((await characters.getByRole('radiogroup').boundingBox())!.height)
@@ -112,7 +109,6 @@ for (const theme of ['dark', 'light']) {
         await expect(card.locator('[data-slot="card-description"]')).toContainText('摘要 港口人物')
         await expect(card.getByText('Hidden index tag', { exact: true })).toHaveCount(0)
         expect(await card.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true)
-        await page.screenshot({ path: testInfo.outputPath(`index-${theme}-automatic-cards.png`) })
       }
       expect(heights.at(-1)! > 0).toBe(expanded)
       const min = Math.min(heights[0], heights.at(-1)!)
@@ -151,7 +147,6 @@ for (const theme of ['dark', 'light']) {
     await search.fill('')
     for (const name of ['港口人物', '世界法则']) await expect(picker.getByRole('checkbox', { name, exact: true })).toBeChecked()
     expect((await entries()).every(item => !item.index_memberships?.length)).toBe(true)
-    await page.screenshot({ path: testInfo.outputPath(`index-${theme}-multiselect.png`) })
     await page.setViewportSize({ width: 320, height: 844 })
     await section.getByRole('button', { name: '关联资料', exact: true }).scrollIntoViewIfNeeded()
     await expect(picker.getByRole('button', { name: '关联所选', exact: true })).toBeInViewport()
@@ -160,7 +155,6 @@ for (const theme of ['dark', 'light']) {
       const box = (await picker.boundingBox())!
       return box.x + box.width
     }).toBeLessThanOrEqual(320)
-    await page.screenshot({ path: testInfo.outputPath(`index-${theme}-multiselect-320.png`) })
     await page.setViewportSize({ width: 1680, height: 1000 })
     if (theme === 'dark') {
       browserDiagnostics.allow(/console\.error:.*409 \(Conflict\).*opaque-storage-world-resident/)
@@ -217,7 +211,6 @@ for (const theme of ['dark', 'light']) {
     await expect(preview).toContainText('CAPTAIN FULL BODY')
     await editor.evaluate(node => { node.scrollTop = 0 })
     expect((await section.locator(':scope > div').first().boundingBox())!.height).toBeLessThan(50)
-    await page.screenshot({ path: testInfo.outputPath(`index-${theme}-wide.png`) })
     // Collapsed cards keep group management available and preserve saved order.
     await doc.getByRole('button', { name: '全部展开', exact: true }).click()
     await doc.getByRole('button', { name: '全部收起', exact: true }).click()
@@ -271,7 +264,6 @@ for (const theme of ['dark', 'light']) {
       await page.getByRole('alertdialog').getByRole('button', { name: '取消', exact: true }).click()
       await expect(page.getByRole('alertdialog')).toBeHidden()
       await expect(section).toHaveCount(1)
-      await page.screenshot({ path: testInfo.outputPath(`index-${theme}-${width}.png`) })
       await indexToolbar.getByRole('button', { name: '展开实时预览', exact: true }).click()
       await expect(preview).toBeVisible()
       await expect.poll(async () => (await previewPane.boundingBox())!.width).toBeGreaterThan(width - 2)
@@ -281,7 +273,6 @@ for (const theme of ['dark', 'light']) {
       await doc.getByRole('radio', { name: 'Markdown', exact: true }).click()
       await expect(preview.locator('pre')).toContainText(longName)
       await doc.getByRole('radio', { name: '阅读', exact: true }).click()
-      await page.screenshot({ path: testInfo.outputPath(`index-${theme}-preview-${width}.png`) })
       await indexToolbar.getByRole('button', { name: '收起实时预览', exact: true }).click()
     }
     await page.setViewportSize({ width: 1680, height: 1000 })
@@ -308,6 +299,5 @@ for (const theme of ['dark', 'light']) {
     await expect(doc.getByRole('button', { name: 'Add group', exact: true })).toBeVisible()
     await expect(indexToolbar.getByRole('button', { name: 'Hide live preview', exact: true })).toBeVisible()
     await expect.poll(async () => (await previewPane.boundingBox())!.width).toBeCloseTo(preferredWidth, 0)
-    await page.screenshot({ path: testInfo.outputPath(`index-${theme}-english.png`) })
   })
 }

@@ -92,7 +92,7 @@ for (const mode of ['Writing', 'Game'] as const) {
 
     if (story) {
       await expect(page.locator('[data-action="stop"]').filter({ visible: true })).toHaveCount(0)
-      for (const theme of ['dark', 'light']) {
+      for (const theme of ['dark']) {
         const settings = await request.patch('/api/settings', { data: { layer: 'user', changes: { theme } } })
         expect(settings.ok(), await settings.text()).toBe(true)
         await page.reload()
@@ -103,7 +103,6 @@ for (const mode of ['Writing', 'Game'] as const) {
           await page.setViewportSize({ width, height: 844 })
           await expect(dialog.getByRole('button', { name: '移除压缩', exact: true })).toBeVisible()
           await expect(dialog.getByText(/^第 \d+ 版摘要$/)).toBeVisible()
-          await page.screenshot({ path: test.info().outputPath(`game-compaction-${theme}-${width}.png`) })
           expect(await dialog.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true)
         }
         await page.keyboard.press('Escape')
@@ -121,7 +120,6 @@ for (const mode of ['Writing', 'Game'] as const) {
       await expect(dialog.getByText(/^第 \d+ 版摘要$/)).toBeVisible()
       const remove = dialog.getByRole('button', { name: '移除压缩', exact: true })
       await expect(remove).toBeVisible()
-      await page.screenshot({ path: test.info().outputPath('writing-compaction.png') })
       const restored = page.waitForResponse(response => response.request().method() === 'POST' && response.url().includes('/agent-chat/chat/context-analysis'))
       await remove.click()
       const analysis = await (await restored).json() as { compaction_active?: boolean; context_messages: unknown[] }

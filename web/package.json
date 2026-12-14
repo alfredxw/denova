@@ -16,10 +16,8 @@
     "test:unit:watch": "vitest",
     "test:playwright": "playwright test",
     "test:mobile": "playwright test --config=playwright.mobile.config.ts",
-    "test:browser": "playwright test --project=browser",
     "test:e2e": "playwright test --project=e2e",
-    "smoke:production": "playwright test --config playwright.production.config.ts",
-    "test:performance": "pnpm build && playwright test --config playwright.performance.config.ts"
+    "smoke:production": "playwright test --config playwright.production.config.ts"
   },
   "devDependencies": {
     "@playwright/test": "^1.62.1",

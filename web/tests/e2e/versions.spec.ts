@@ -7,7 +7,7 @@ import { createAgentChatSession, createAndOpenBook, createProjectFile, readProje
 import { openAgentChatSession, openAgentChatWorkbench, openWritingAgent } from '../support/agent-chat'
 
 for (const surface of ['writing', 'general'] as const) {
-  test(`creates workspace snapshots from the ${surface} composer without starting an Agent turn`, async ({ page, request, browserDiagnostics }, testInfo) => {
+  test(`creates workspace snapshots from the ${surface} composer without starting an Agent turn`, async ({ page, request, browserDiagnostics }) => {
     const book = await createAndOpenBook(request, `Snapshot ${surface}`)
     const project = surface === 'general'
       ? await registerAgentChatProject(request, await mkdtemp(path.join(runtimeRoot, 'snapshot-general-')))
@@ -33,7 +33,6 @@ for (const surface of ['writing', 'general'] as const) {
     const send = page.locator('[data-action="send"]').filter({ visible: true })
     await composer.fill('/snap')
     await expect(page.getByRole('option', { name: /\/snapshot.*创建工作区版本/ })).toBeVisible()
-    await page.screenshot({ path: testInfo.outputPath(`snapshot-${theme}.png`) })
     await page.getByRole('option', { name: /\/snapshot.*创建工作区版本/ }).click()
     await composer.pressSequentially(`Checkpoint ${surface}`)
     const saved = page.waitForResponse(response => new URL(response.url()).pathname === versionPath && response.request().method() === 'POST')

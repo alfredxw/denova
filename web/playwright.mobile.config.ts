@@ -5,7 +5,7 @@ import base from './playwright.config'
 export default defineConfig({
   ...base,
   projects: [
-    { name: 'mobile-chromium', testMatch: /browser\/mobile-(?:workspace|reading)\.spec\.ts/, use: { ...devices['Pixel 5'] } },
-    { name: 'mobile-webkit', testMatch: /browser\/mobile-(?:workspace|reading)\.spec\.ts/, use: { ...devices['iPhone 13'] } },
+    { name: 'mobile-chromium', testMatch: /e2e\/mobile\.spec\.ts/, use: { ...devices['Pixel 5'] } },
+    { name: 'mobile-webkit', testMatch: /e2e\/mobile\.spec\.ts/, use: { ...devices['iPhone 13'] } },
   ],
 })

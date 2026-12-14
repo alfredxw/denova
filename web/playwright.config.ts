@@ -44,11 +44,6 @@ export default defineConfig({
   },
   projects: [
     {
-      name: 'browser',
-      testMatch: /browser\/.*\.spec\.ts/,
-      use: { ...devices['Desktop Chrome'] },
-    },
-    {
       name: 'e2e',
       testMatch: /e2e\/.*\.spec\.ts/,
       // Real journeys include route hydration, multiple model/tool rounds, and

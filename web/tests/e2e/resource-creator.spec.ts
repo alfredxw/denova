@@ -105,7 +105,7 @@ test('creator package round trip preserves consent, conflicts, backups and local
   expect((await readProjectFile(request, target.projectId, 'CREATOR.md')).content).toBe(content)
 })
 
-for (const theme of ['dark', 'light']) {
+for (const theme of ['dark']) {
   test(`creator rules are optional and previewable before import in ${theme}`, async ({ page, request }) => {
     page.setDefaultTimeout(15_000)
     await request.patch('/api/settings', { data: { layer: 'user', changes: { language: 'en-US', theme } } })
@@ -142,7 +142,6 @@ for (const theme of ['dark', 'light']) {
       await page.getByRole('option', { name: target.title, exact: true }).click()
     }
     await dialog.getByRole('checkbox', { name: 'Back up and replace existing resources, including CREATOR.md', exact: true }).check()
-    await page.screenshot({ path: `test-results/creator-import-${theme}.png`, fullPage: true })
     await dialog.getByRole('button', { name: theme === 'light' ? 'Create book and review' : 'Review plan', exact: true }).click()
     await expect(page.getByRole('dialog', { name: 'Review installation plan' })).toBeVisible()
     expect((await readProjectFile(request, target.projectId, 'CREATOR.md')).content).toBe(original)

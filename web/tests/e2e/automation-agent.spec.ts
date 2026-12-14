@@ -73,12 +73,10 @@ for (const projectType of ['book', 'general'] as const) {
       await expect(page.getByText('已暂停', { exact: true })).toBeVisible()
       await expect(page.locator('html')).toHaveAttribute('data-theme', theme)
       await page.getByText('已暂停', { exact: true }).scrollIntoViewIfNeeded()
-      await page.screenshot({ path: test.info().outputPath(`automation-${theme}-wide.png`) })
       await page.setViewportSize({ width: 390, height: 844 })
       await expect(page.getByText('已暂停', { exact: true })).toBeVisible()
       await page.getByText('已暂停', { exact: true }).scrollIntoViewIfNeeded()
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)
-      await page.screenshot({ path: test.info().outputPath(`automation-${theme}-narrow.png`) })
       await page.setViewportSize({ width: 1280, height: 960 })
       await page.getByRole('button', { name: '打开会话', exact: true }).click()
       // Opening from another destination rehydrates the conversation before
