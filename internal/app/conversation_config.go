@@ -29,9 +29,12 @@ const (
 	ConversationModeInteractive = "interactive"
 )
 
+// ErrConversationDefaultsNotSaved distinguishes a failed preference write
+// from a rejected conversation update. The conversation may already be saved.
+var ErrConversationDefaultsNotSaved = errors.New("conversation defaults were not saved")
+
 // ConversationConfigBinding is the stable transport identity for every
-// creator-visible conversation surface. AgentKind is always derived server
-// side from the owning project/mode and is never caller-controlled.
+// creator-visible conversation surface. AgentKind is always derived server-side.
 type ConversationConfigBinding struct {
 	Mode       string `json:"mode"`
 	ProjectID  string `json:"project_id,omitempty"`
@@ -43,20 +46,7 @@ type ConversationConfigBinding struct {
 	RunID      string `json:"run_id,omitempty"`
 }
 
-// ConversationConfigPatch is the application-facing mutation contract. The
-// transport layer depends on this type instead of reaching through app into
-// the Agent implementation package.
-type ConversationConfigPatch struct {
-	CustomAgentID *string                            `json:"custom_agent_id,omitempty"`
-	ProfileID     *string                            `json:"profile_id,omitempty"`
-	ThinkingLevel *string                            `json:"thinking_level,omitempty"`
-	ApprovalMode  *config.AgentApprovalMode          `json:"approval_mode,omitempty"`
-	Runtime       *config.RuntimeSelection           `json:"runtime,omitempty"`
-	Codex         *config.CodexRuntimeSettings       `json:"codex,omitempty"`
-	Claude        *config.ClaudeRuntimeSettings      `json:"claude,omitempty"`
-	Grok          *config.GrokRuntimeSettings        `json:"grok,omitempty"`
-	Antigravity   *config.AntigravityRuntimeSettings `json:"antigravity,omitempty"`
-}
+type ConversationConfigPatch = conversationconfig.Patch
 
 type ConversationGoalMutation struct {
 	Action           string `json:"action"`
@@ -70,6 +60,10 @@ func IsConversationGoalRevisionConflict(err error) bool {
 
 func IsConversationGoalStateChanged(err error) bool {
 	return errors.Is(err, publicgoal.ErrNotFound) || errors.Is(err, publicgoal.ErrNotActive)
+}
+
+func IsConversationConfigRevisionConflict(err error) bool {
+	return errors.Is(err, conversationconfig.ErrRevisionConflict)
 }
 
 func (a *App) resolveWritingAgentChatBinding(binding ConversationConfigBinding) (agentchatapp.Binding, error) {
@@ -90,35 +84,31 @@ func (a *App) resolveWritingAgentChatBinding(binding ConversationConfigBinding) 
 	return agentchatapp.Binding{ProjectID: strings.TrimSpace(binding.ProjectID), SessionID: sessionID}, nil
 }
 
-func (a *App) ConversationGoal(ctx context.Context, binding ConversationConfigBinding) (publicgoal.GoalState, bool, error) {
+func (a *App) resolveChatBinding(binding ConversationConfigBinding) (agentchatapp.Binding, error) {
 	switch normalizeConversationMode(binding.Mode) {
 	case ConversationModeAgentChat:
-		return a.AgentChat().ConversationGoal(ctx, agentchatapp.Binding{ProjectID: binding.ProjectID, SessionID: binding.SessionID})
+		return agentchatapp.Binding{ProjectID: binding.ProjectID, SessionID: binding.SessionID}, nil
 	case ConversationModeWriting:
-		scoped, err := a.resolveWritingAgentChatBinding(binding)
-		if err != nil {
-			return publicgoal.GoalState{}, false, err
-		}
-		return a.AgentChat().ConversationGoal(ctx, scoped)
+		return a.resolveWritingAgentChatBinding(binding)
 	default:
-		return publicgoal.GoalState{}, false, conversationconfig.ErrRuntimeCapabilityUnsupported
+		return agentchatapp.Binding{}, conversationconfig.ErrRuntimeCapabilityUnsupported
 	}
 }
 
-func (a *App) MutateConversationGoal(ctx context.Context, binding ConversationConfigBinding, mutation ConversationGoalMutation) (publicgoal.GoalState, error) {
-	action := strings.TrimSpace(mutation.Action)
-	switch normalizeConversationMode(binding.Mode) {
-	case ConversationModeAgentChat:
-		return a.AgentChat().MutateConversationGoal(ctx, agentchatapp.Binding{ProjectID: binding.ProjectID, SessionID: binding.SessionID}, action, mutation.Objective, mutation.ExpectedRevision)
-	case ConversationModeWriting:
-		scoped, err := a.resolveWritingAgentChatBinding(binding)
-		if err != nil {
-			return publicgoal.GoalState{}, err
-		}
-		return a.AgentChat().MutateConversationGoal(ctx, scoped, action, mutation.Objective, mutation.ExpectedRevision)
-	default:
-		return publicgoal.GoalState{}, conversationconfig.ErrRuntimeCapabilityUnsupported
+func (a *App) ConversationGoal(ctx context.Context, binding ConversationConfigBinding) (publicgoal.GoalState, bool, error) {
+	scoped, err := a.resolveChatBinding(binding)
+	if err != nil {
+		return publicgoal.GoalState{}, false, err
 	}
+	return a.AgentChat().ConversationGoal(ctx, scoped)
+}
+
+func (a *App) MutateConversationGoal(ctx context.Context, binding ConversationConfigBinding, mutation ConversationGoalMutation) (publicgoal.GoalState, error) {
+	scoped, err := a.resolveChatBinding(binding)
+	if err != nil {
+		return publicgoal.GoalState{}, err
+	}
+	return a.AgentChat().MutateConversationGoal(ctx, scoped, strings.TrimSpace(mutation.Action), mutation.Objective, mutation.ExpectedRevision)
 }
 
 func (a *App) interactiveSessionRuntime(binding ConversationConfigBinding) (*agentexecution.Runtime, agentrun.Options, error) {
@@ -131,8 +121,7 @@ func (a *App) interactiveSessionRuntime(binding ConversationConfigBinding) (*age
 		return nil, agentrun.Options{}, err
 	}
 	a.mu.RLock()
-	executionRuntime := a.executionRuntime
-	workspace := strings.TrimSpace(a.workspace)
+	executionRuntime, workspace := a.executionRuntime, strings.TrimSpace(a.workspace)
 	a.mu.RUnlock()
 	if executionRuntime == nil || workspace == "" {
 		return nil, agentrun.Options{}, ErrNoWorkspace
@@ -143,51 +132,17 @@ func (a *App) interactiveSessionRuntime(binding ConversationConfigBinding) (*age
 	}, nil
 }
 
-// UnmarshalJSON delegates the strict omitted-versus-null validation to the
-// conversation domain and then projects the validated transport value.
-func (patch *ConversationConfigPatch) UnmarshalJSON(data []byte) error {
-	if patch == nil {
-		return errors.New("conversation config patch is nil")
-	}
-	var parsed conversationconfig.Patch
-	if err := json.Unmarshal(data, &parsed); err != nil {
-		return err
-	}
-	*patch = ConversationConfigPatch{
-		CustomAgentID: parsed.CustomAgentID,
-		ProfileID:     parsed.ProfileID,
-		ThinkingLevel: parsed.ThinkingLevel,
-		ApprovalMode:  parsed.ApprovalMode,
-		Runtime:       parsed.Runtime,
-		Codex:         parsed.Codex,
-		Claude:        parsed.Claude,
-		Grok:          parsed.Grok,
-		Antigravity:   parsed.Antigravity,
-	}
-	return nil
-}
-
-// IsConversationConfigRevisionConflict keeps transport error classification
-// on the application boundary rather than exposing the Agent package.
-func IsConversationConfigRevisionConflict(err error) bool {
-	return errors.Is(err, conversationconfig.ErrRevisionConflict)
-}
-
 func (a *App) ConversationConfig(ctx context.Context, binding ConversationConfigBinding) (conversationconfig.Snapshot, error) {
 	if a == nil {
 		return conversationconfig.Snapshot{}, ErrNoWorkspace
 	}
 	switch normalizeConversationMode(binding.Mode) {
-	case ConversationModeWriting:
-		scoped, err := a.resolveWritingAgentChatBinding(binding)
+	case ConversationModeWriting, ConversationModeAgentChat:
+		scoped, err := a.resolveChatBinding(binding)
 		if err != nil {
 			return conversationconfig.Snapshot{}, err
 		}
 		return a.AgentChat().ConversationConfig(ctx, scoped)
-	case ConversationModeAgentChat:
-		return a.AgentChat().ConversationConfig(ctx, agentchatapp.Binding{
-			ProjectID: binding.ProjectID, SessionID: binding.SessionID,
-		})
 	case ConversationModeInteractive:
 		if err := a.requireForegroundConversationProject(binding.ProjectID); err != nil {
 			return conversationconfig.Snapshot{}, err
@@ -206,43 +161,29 @@ func (a *App) PatchConversationConfig(ctx context.Context, binding ConversationC
 		a.conversationSelectionMu.Lock()
 		defer a.conversationSelectionMu.Unlock()
 	}
-	change := conversationconfig.Patch{
-		CustomAgentID: patch.CustomAgentID,
-		ProfileID:     patch.ProfileID,
-		ThinkingLevel: patch.ThinkingLevel,
-		ApprovalMode:  patch.ApprovalMode,
-		Runtime:       patch.Runtime,
-		Codex:         patch.Codex,
-		Claude:        patch.Claude,
-		Grok:          patch.Grok,
-		Antigravity:   patch.Antigravity,
-	}
-	var snapshot conversationconfig.Snapshot
-	var err error
+	var (
+		snapshot conversationconfig.Snapshot
+		err      error
+	)
 	switch normalizeConversationMode(binding.Mode) {
-	case ConversationModeWriting:
+	case ConversationModeWriting, ConversationModeAgentChat:
 		var scoped agentchatapp.Binding
-		scoped, err = a.resolveWritingAgentChatBinding(binding)
-		if err != nil {
+		if scoped, err = a.resolveChatBinding(binding); err != nil {
 			return conversationconfig.Snapshot{}, err
 		}
-		snapshot, err = a.AgentChat().PatchConversationConfig(ctx, scoped, change, baseRevision)
-	case ConversationModeAgentChat:
-		snapshot, err = a.AgentChat().PatchConversationConfig(ctx, agentchatapp.Binding{
-			ProjectID: binding.ProjectID, SessionID: binding.SessionID,
-		}, change, baseRevision)
+		snapshot, err = a.AgentChat().PatchConversationConfig(ctx, scoped, patch, baseRevision)
 	case ConversationModeInteractive:
 		if err := a.requireForegroundConversationProject(binding.ProjectID); err != nil {
 			return conversationconfig.Snapshot{}, err
 		}
-		snapshot, err = a.patchInteractiveConversationConfig(ctx, binding, change, baseRevision)
+		snapshot, err = a.patchInteractiveConversationConfig(ctx, binding, patch, baseRevision)
 	default:
 		return conversationconfig.Snapshot{}, fmt.Errorf("unsupported conversation mode %q", binding.Mode)
 	}
 	if err != nil {
 		return snapshot, err
 	}
-	return snapshot, a.rememberConversationDefaults(binding, snapshot, change)
+	return snapshot, a.rememberConversationDefaults(binding, snapshot, patch)
 }
 
 func (a *App) requireForegroundConversationProject(projectID string) error {
@@ -271,10 +212,7 @@ func (a *App) interactiveConversationConfig(binding ConversationConfigBinding) (
 			return conversationconfig.Snapshot{}, err
 		}
 		seed, err := interactiveapp.RecentConversationSeed(store, &runtimeCfg, "")
-		if err != nil {
-			return conversationconfig.Snapshot{}, err
-		}
-		return conversationconfig.Snapshot{Config: seed}, nil
+		return conversationconfig.Snapshot{Config: seed}, err
 	}
 	store, runtimeCfg, err := a.interactiveConversationRuntime(binding)
 	if err != nil {
@@ -329,13 +267,8 @@ func (a *App) patchInteractiveConversationConfig(ctx context.Context, binding Co
 			return conversationconfig.Snapshot{}, err
 		}
 		if pending != nil && next.Engine().Kind == config.RuntimeNative {
-			// Native cannot consume an external Game draft's deterministic tool
-			// identity. Do not silently replay dice or state side effects.
 			return conversationconfig.Snapshot{}, fmt.Errorf("%w: finish or abandon the interrupted CLI turn before switching to Native", agentruntime.ErrOperationActive)
 		}
-		// Verify the destination before releasing the suspended source. A model or
-		// effort change inside the current engine validates against the cached
-		// catalog; only an engine switch has to pin a new connection.
 		if next.Engine().Kind != config.RuntimeNative {
 			if next.Engine().Kind == current.Engine().Kind {
 				if err := a.AgentEngines().ValidateSelection(ctx, next.Engine()); err != nil {
@@ -363,8 +296,6 @@ func (a *App) patchInteractiveConversationConfig(ctx context.Context, binding Co
 			if !selected {
 				return conversationconfig.Snapshot{}, agentruntime.ErrOperationActive
 			}
-			// A cold restart may still project Running until the controller
-			// first observes that its process-local runner is gone.
 			if _, err := controller.Status(ctx); err != nil {
 				return conversationconfig.Snapshot{}, err
 			}
@@ -387,9 +318,6 @@ func (a *App) patchInteractiveConversationConfig(ctx context.Context, binding Co
 				return conversationconfig.Snapshot{}, err
 			}
 			var saved conversationconfig.Snapshot
-			// Persist branch config under its CAS revision guard and detach the
-			// suspended controller in the same Story journal transaction so neither
-			// revision conflicts nor disk write failures leave a split state.
 			if err := controller.DetachSuspendedGameInTransaction(ctx, acceptedCommandID, func(update func(sessionjournal.CapabilityReader) (map[string]json.RawMessage, error)) error {
 				var commitErr error
 				saved, commitErr = store.SetBranchRuntimeConfigWithCapabilities(binding.StoryID, binding.BranchID, next, baseRevision, key, update)
@@ -403,17 +331,11 @@ func (a *App) patchInteractiveConversationConfig(ctx context.Context, binding Co
 	return store.SetBranchRuntimeConfig(binding.StoryID, binding.BranchID, next, baseRevision)
 }
 
-// ConversationProjectionWarning reports the latest failed catalog projection
-// for one Game story as a non-fatal diagnostic. The configuration switch is
-// already committed, so callers attach this to a successful response and log
-// it under the current request instead of failing the operation.
 func (a *App) ConversationProjectionWarning(ctx context.Context, binding ConversationConfigBinding) string {
 	if a == nil || normalizeConversationMode(binding.Mode) != ConversationModeInteractive || strings.TrimSpace(binding.StoryID) == "" {
 		return ""
 	}
-	a.mu.RLock()
-	store := a.interactive
-	a.mu.RUnlock()
+	store := a.interactiveStore()
 	if store == nil {
 		return ""
 	}
@@ -424,13 +346,99 @@ func (a *App) ConversationProjectionWarning(ctx context.Context, binding Convers
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	slog.ErrorContext(ctx, fmt.Sprintf(
-		"[conversation-config] story catalog projection update failed; the switch is committed but the catalog may be stale story_id=%s err=%v",
-		binding.StoryID, projectionErr,
-	))
-	// The response carries a stable diagnostic only; the raw filesystem error
-	// (which may embed local paths) stays in the server-side log above.
+	slog.ErrorContext(ctx, fmt.Sprintf("[conversation-config] story catalog projection update failed; the switch is committed but the catalog may be stale story_id=%s err=%v", binding.StoryID, projectionErr))
 	return "story catalog projection update failed; the catalog may be stale until the next successful update"
+}
+
+func (a *App) rememberConversationDefaults(binding ConversationConfigBinding, snapshot conversationconfig.Snapshot, patch conversationconfig.Patch) (err error) {
+	defer func() {
+		if err != nil {
+			slog.Error("[conversation-config] remember selection failed", "agent_kind", snapshot.AgentKind, "custom_agent_id", snapshot.CustomAgentID, "error", err)
+			err = fmt.Errorf("%w: %v", ErrConversationDefaultsNotSaved, err)
+		}
+	}()
+	changes, model := map[string]any{}, map[string]string{}
+	if snapshot.AgentKind == config.AgentKindIDE || snapshot.AgentKind == config.AgentKindInteractiveStory {
+		if patch.ProfileID != nil {
+			model["profile_id"] = snapshot.ProfileID
+		}
+		if patch.ThinkingLevel != nil {
+			model["thinking_level"] = snapshot.ThinkingLevel
+		}
+	}
+	if len(model) > 0 {
+		changes["agent_models"] = map[string]any{snapshot.AgentKind: model}
+	}
+	baseRevision := ""
+	if patch.Runtime != nil {
+		selection := snapshot.Engine()
+		preferences := config.RuntimePreferences{Selected: selection.Kind, Codex: selection.Codex, Claude: selection.Claude, Grok: selection.Grok, Antigravity: selection.Antigravity}
+		if snapshot.CustomAgentID != "" {
+			layered, loadErr := a.SettingsService().Snapshot(appsettings.Global())
+			if loadErr != nil {
+				return loadErr
+			}
+			agents, found := layered.User.CustomAgents, false
+			for index := range agents {
+				if agents[index].ID != snapshot.CustomAgentID {
+					continue
+				}
+				if agents[index].Runtime != nil {
+					retained := *agents[index].Runtime
+					retained.Selected = selection.Kind
+					if selection.Codex != nil {
+						retained.Codex = selection.Codex
+					}
+					if selection.Claude != nil {
+						retained.Claude = selection.Claude
+					}
+					if selection.Grok != nil {
+						retained.Grok = selection.Grok
+					}
+					if selection.Antigravity != nil {
+						retained.Antigravity = selection.Antigravity
+					}
+					preferences = retained
+				}
+				agents[index].Runtime, found = &preferences, true
+				break
+			}
+			if !found {
+				return fmt.Errorf("%w: %s", config.ErrCustomAgentNotFound, snapshot.CustomAgentID)
+			}
+			changes["custom_agents"], baseRevision = agents, layered.Revisions.User
+		} else {
+			layered, loadErr := a.SettingsService().Snapshot(appsettings.Project(binding.ProjectID))
+			if loadErr != nil {
+				return loadErr
+			}
+			runtimeChanges := map[string]any{"agent_runtimes": map[string]any{snapshot.AgentKind: preferences}}
+			if layered.Workspace.AgentRuntimes.ForAgent(snapshot.AgentKind).Selected != "" {
+				data, marshalErr := json.Marshal(runtimeChanges)
+				if marshalErr != nil {
+					return marshalErr
+				}
+				if _, err = a.SettingsService().Patch(appsettings.Project(binding.ProjectID), config.SettingsLayerWorkspace, data, ""); err != nil {
+					return err
+				}
+			} else {
+				changes["agent_runtimes"] = runtimeChanges["agent_runtimes"]
+			}
+		}
+	}
+	if len(changes) > 0 {
+		data, marshalErr := json.Marshal(changes)
+		if marshalErr != nil {
+			return marshalErr
+		}
+		if _, err = a.SettingsService().Patch(appsettings.Global(), config.SettingsLayerUser, data, baseRevision); err != nil {
+			return err
+		}
+	}
+	if len(changes) > 0 || patch.Runtime != nil {
+		slog.Info("[conversation-config] remembered selection", "agent_kind", snapshot.AgentKind, "custom_agent_id", snapshot.CustomAgentID, "runtime", snapshot.Engine().Kind)
+	}
+	return nil
 }
 
 func (a *App) interactiveConversationRuntime(binding ConversationConfigBinding) (*interactive.Store, config.Config, error) {
@@ -442,9 +450,7 @@ func (a *App) interactiveConversationRuntime(binding ConversationConfigBinding) 
 
 func (a *App) interactiveStoreRuntime() (*interactive.Store, config.Config, error) {
 	a.mu.RLock()
-	store := a.interactive
-	workspace := strings.TrimSpace(a.workspace)
-	runtimeCfg := config.Config{}
+	store, workspace, runtimeCfg := a.interactive, strings.TrimSpace(a.workspace), config.Config{}
 	if a.cfg != nil {
 		runtimeCfg = *a.cfg
 	}
@@ -460,6 +466,4 @@ func refreshConversationRuntimeConfig(runtimeCfg config.Config, workspace, state
 	return appsettings.RefreshProject(runtimeCfg, workspace, stateRoot)
 }
 
-func normalizeConversationMode(mode string) string {
-	return strings.ToLower(strings.TrimSpace(mode))
-}
+func normalizeConversationMode(mode string) string { return strings.ToLower(strings.TrimSpace(mode)) }
