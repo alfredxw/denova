@@ -94,6 +94,15 @@ export async function requestJSON<T>(url: string, init?: APIRequestInit): Promis
   finally { if (timer !== undefined) clearTimeout(timer) }
 }
 
+export function sendJSON<T>(url: string, method: 'POST' | 'PUT' | 'PATCH' | 'DELETE', body?: unknown, init?: APIRequestInit): Promise<T> {
+  return requestJSON<T>(url, {
+    ...init,
+    method,
+    headers: body !== undefined ? { ...jsonHeaders, ...init?.headers } : init?.headers,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  })
+}
+
 async function readJSON<T>(url: string, init?: APIRequestInit): Promise<T> {
   const res = await fetchAPI(url, init)
   const text = await res.text()
