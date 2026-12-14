@@ -1,303 +1,227 @@
-import { useMemo, useRef, useState } from 'react'
-import { AlertTriangle } from 'lucide-react'
+import { useMemo, useState } from 'react'
+import { AlertTriangle, Check, ChevronRight, Clipboard, Search } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
-import { AdaptiveSurface } from '@/components/layout/adaptive-surface'
 import { Button } from '@/components/ui/button'
-import { useIsMobile } from '@/hooks/useIsMobile'
 import type { AgentRunTrace } from '@/lib/api'
 import { cn } from '@/lib/utils'
-import { TrajectoryContentInspector } from './TrajectoryContentInspector'
-import { TrajectoryContentLedger } from './TrajectoryContentLedger'
-import { TrajectoryInspector } from './TrajectoryInspector'
-import { TrajectoryJSONBlock } from './TrajectoryInspectorParts'
-import { TrajectoryLedger } from './TrajectoryLedger'
-import { TrajectoryTimeline, type TrajectoryRange } from './TrajectoryTimeline'
-import {
-  analyzeTrajectory,
-  formatTrajectoryDuration,
-  projectTimeline,
-  timelineRangeSpanIDs,
-  type TrajectoryAnalysis,
-  type TrajectoryTimelineMode,
-} from './trajectory-analysis'
-import { analyzeTrajectoryContent, type TrajectoryContentSelection } from './trajectory-content'
+import { analyzeTrajectory, formatTrajectoryDuration, type TrajectorySpanItem } from './trajectory-analysis'
 
-type TrajectoryWorkspaceView = 'records' | 'timeline' | 'raw'
-export type TrajectoryDetailPlacement = 'inline' | 'side'
+type WorkspaceTab = 'records' | 'timeline' | 'raw'
 
-interface TrajectoryTraceWorkspaceProps {
-  trace: AgentRunTrace
-}
-
-/** High-density trace workspace with on-demand timing and reusable inline/side details. */
-export function TrajectoryTraceWorkspace({ trace }: TrajectoryTraceWorkspaceProps) {
+export function TrajectoryTraceWorkspace({ trace }: { trace: AgentRunTrace }) {
   const { t } = useTranslation()
-  const isCompact = useIsMobile()
-  const [workspaceView, setWorkspaceView] = useState<TrajectoryWorkspaceView>('records')
-  const [detailPlacement, setDetailPlacement] = useState<TrajectoryDetailPlacement>('inline')
-  const [timelineMode, setTimelineMode] = useState<TrajectoryTimelineMode>('actual')
-  const [range, setRange] = useState<TrajectoryRange | null>(null)
+  const [tab, setTab] = useState<WorkspaceTab>('records')
+  const [query, setQuery] = useState('')
+  const [expandedIDs, setExpandedIDs] = useState<Set<string>>(() => new Set())
   const [selectedSpanID, setSelectedSpanID] = useState('')
-  const [selectedEventID, setSelectedEventID] = useState('')
-  const [contentSelection, setContentSelection] = useState<TrajectoryContentSelection | null>(null)
-  const openInspectorRef = useRef<() => void>(() => {})
-  const closeInspectorPaneRef = useRef<() => void>(() => {})
+  const [copiedID, setCopiedID] = useState('')
 
   const analysis = useMemo(() => analyzeTrajectory(trace), [trace])
-  const content = useMemo(() => analyzeTrajectoryContent(trace, analysis), [analysis, trace])
-  const projection = useMemo(() => projectTimeline(analysis, timelineMode), [analysis, timelineMode])
-  const rangeSpanIDs = useMemo(() => range
-    ? timelineRangeSpanIDs(projection, range.start, range.end)
-    : null, [projection, range])
-  const inspectableEntries = useMemo(() => content.requests.flatMap((request) => [
-    ...request.entries,
-    ...request.debugInputEntries,
-    ...request.debugOutputEntries,
-  ]), [content.requests])
-  const selectedSpan = analysis.spans.find((span) => span.id === selectedSpanID) ?? null
-  const selectedEvent = analysis.events.find((event) => event.id === selectedEventID) ?? null
-  const selectedEntry = contentSelection?.type === 'entry'
-    ? inspectableEntries.find((entry) => entry.id === contentSelection.id) ?? null
-    : null
-  const selectedTool = contentSelection?.type === 'tool'
-    ? content.toolCalls.find((exchange) => exchange.id === contentSelection.id) ?? null
-    : null
-  const contentInspectorOpen = Boolean(selectedEntry || selectedTool)
-  const analysisInspectorOpen = Boolean(selectedSpan || selectedEvent)
-  const inspectorOpen = workspaceView === 'records'
-    ? detailPlacement === 'side' && contentInspectorOpen
-    : workspaceView === 'timeline' && analysisInspectorOpen
-  const inspectorTitle = selectedTool?.call.name
-    || (selectedEntry ? `${t(`trajectory.records.kind.${selectedEntry.kind}`)} · ${t('trajectory.records.request', { index: selectedEntry.requestIndex })}` : '')
-    || selectedSpan?.label
-    || selectedEvent?.label
-    || t('trajectory.inspector.title')
+  const normalizedQuery = query.trim().toLowerCase()
+  const visibleRecords = useMemo(() => (
+    normalizedQuery
+      ? analysis.records.filter((item) => (
+        `${item.type} ${item.label} ${item.preview} ${JSON.stringify(item.payload)}`.toLowerCase().includes(normalizedQuery)
+      ))
+      : analysis.records
+  ), [analysis.records, normalizedQuery])
 
-  const closeInspector = () => {
-    setContentSelection(null)
-    setSelectedSpanID('')
-    setSelectedEventID('')
+  const selectedSpan: TrajectorySpanItem | null = useMemo(
+    () => analysis.spans.find((s) => s.id === selectedSpanID) ?? analysis.spans[0] ?? null,
+    [analysis.spans, selectedSpanID],
+  )
+
+  const toggleExpanded = (id: string) => {
+    setExpandedIDs((prev) => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
   }
 
-  const changeView = (view: TrajectoryWorkspaceView) => {
-    setWorkspaceView(view)
-    closeInspector()
-    closeInspectorPaneRef.current()
+  const copyJSON = async (id: string, value: unknown) => {
+    try {
+      await navigator.clipboard.writeText(JSON.stringify(value, null, 2))
+      setCopiedID(id)
+      window.setTimeout(() => setCopiedID((cur) => (cur === id ? '' : cur)), 1500)
+    } catch (error) {
+      console.warn('[TrajectoryTraceWorkspace.tsx] clipboard write failed', error)
+    }
   }
 
-  const changeDetailPlacement = (placement: TrajectoryDetailPlacement) => {
-    setDetailPlacement(placement)
-    if (placement === 'inline') closeInspectorPaneRef.current()
-    else if (contentSelection) openInspectorRef.current()
-  }
-
-  const inlineInspector = detailPlacement === 'inline' && contentInspectorOpen ? (
-    <TrajectoryContentInspector
-      entry={selectedEntry}
-      exchange={selectedTool}
-      variant="inline"
-      onClose={closeInspector}
-    />
-  ) : null
+  const cacheText = analysis.cacheHitRate !== undefined
+    ? `${Math.round(analysis.cacheHitRate * 100)}%`
+    : analysis.promptTokens > 0
+      ? `${Math.round((analysis.cachedTokens / analysis.promptTokens) * 100)}%`
+      : '—'
 
   return (
     <div className="flex h-full min-h-0 min-w-0 flex-col">
-      <TraceMetricStrip analysis={analysis} />
-      <div className="flex h-8 shrink-0 items-stretch border-b border-[var(--nova-border)] px-2" role="tablist" aria-label={t('trajectory.workspace.tabs')}>
+      <div className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1 border-b border-[var(--nova-border)] bg-[var(--nova-surface)] px-3 py-1.5 text-[10px]">
+        <Metric label={t('trajectory.metric.total')} value={formatTrajectoryDuration(analysis.totalDurationMs)} />
+        <Metric label={t('trajectory.metric.model')} value={`${analysis.llmCalls} · ${formatTrajectoryDuration(analysis.llmDurationMs)}`} />
+        <Metric label={t('trajectory.metric.tools')} value={`${analysis.toolCalls} · ${formatTrajectoryDuration(analysis.toolDurationMs)}`} />
+        <Metric label={t('trajectory.metric.cache')} value={cacheText} />
+      </div>
+
+      <div className="flex h-8 shrink-0 items-center gap-1 border-b border-[var(--nova-border)] px-2" role="tablist" aria-label={t('trajectory.workspace.tabs')}>
         {(['records', 'timeline', 'raw'] as const).map((view) => (
           <button
             key={view}
             type="button"
             role="tab"
-            aria-selected={workspaceView === view}
-            onClick={() => changeView(view)}
+            aria-selected={tab === view}
+            onClick={() => setTab(view)}
             className={cn(
-              'relative min-w-0 px-2.5 text-[10px] text-[var(--nova-text-faint)] transition-colors hover:bg-[var(--nova-hover)] hover:text-[var(--nova-text)] focus-visible:bg-[var(--nova-hover)] focus-visible:outline-none',
-              workspaceView === view && 'bg-[var(--nova-active)] text-[var(--nova-text)] after:absolute after:inset-x-2 after:bottom-0 after:h-px after:bg-[var(--nova-text-muted)]',
+              'relative h-full min-w-0 px-2.5 text-[10px] text-[var(--nova-text-faint)] transition-colors hover:bg-[var(--nova-hover)] hover:text-[var(--nova-text)]',
+              tab === view && 'bg-[var(--nova-active)] text-[var(--nova-text)] after:absolute after:inset-x-2 after:bottom-0 after:h-px after:bg-[var(--nova-text-muted)]',
             )}
           >
             {t(`trajectory.view.${view}`)}
           </button>
         ))}
-        {workspaceView === 'records' && (
-          <div className="ml-auto flex items-center gap-0.5 pl-2" role="group" aria-label={t('trajectory.detailPlacement.label')}>
-            <span className="hidden px-1 text-[9px] text-[var(--nova-text-faint)] sm:inline">{t('trajectory.detailPlacement.label')}</span>
-            {(['inline', 'side'] as const).map((placement) => (
-              <Button
-                key={placement}
-                type="button"
-                size="xs"
-                variant="ghost"
-                className={cn('h-5 px-1.5 text-[9px] focus-visible:ring-0 focus-visible:outline-none', detailPlacement === placement && 'bg-[var(--nova-active)] text-[var(--nova-text)]')}
-                aria-pressed={detailPlacement === placement}
-                onClick={() => changeDetailPlacement(placement)}
-              >
-                {t(`trajectory.detailPlacement.${placement}`)}
-              </Button>
-            ))}
+        {tab === 'records' && (
+          <div className="ml-auto flex items-center gap-1 rounded border border-[var(--nova-border)] bg-[var(--nova-surface-2)] px-2 py-0.5">
+            <Search className="size-3 text-[var(--nova-text-faint)]" />
+            <input
+              type="search"
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              placeholder={t('common.search')}
+              className="w-36 bg-transparent text-[10px] text-[var(--nova-text)] outline-none placeholder:text-[var(--nova-text-faint)] sm:w-48"
+            />
           </div>
         )}
       </div>
+
       {trace.truncated && (
         <div className="flex shrink-0 items-center gap-2 border-b border-[var(--nova-border)] bg-[var(--nova-warning-bg)] px-3 py-1 text-[10px] text-[var(--nova-warning)]">
           <AlertTriangle className="size-3" />{t('trajectory.truncated')}
         </div>
       )}
-      <div className="relative min-h-0 flex-1">
-        <AdaptiveSurface
-          className="h-full min-h-0 min-w-0"
-          mainClassName="min-h-0 min-w-0"
-          mobilePaneScope="surface"
-          rightResize={{
-            layoutKey: 'trajectory-record-inspector-layout',
-            label: t('trajectory.inspector.resize'),
-            defaultSize: '440px',
-            minSize: '320px',
-            maxSize: '58%',
-            mainMinSize: '360px',
-          }}
-          right={{
-            id: 'trajectory-record-inspector',
-            title: inspectorTitle,
-            side: 'right',
-            enabled: workspaceView !== 'raw',
-            desktopVisible: inspectorOpen,
-            desktopClassName: 'bg-[var(--nova-surface-2)]',
-            mobileClassName: 'bg-[var(--nova-surface-2)]',
-            onClose: closeInspector,
-            content: workspaceView === 'records' ? (
-              <TrajectoryContentInspector entry={selectedEntry} exchange={selectedTool} showHeader={!isCompact} onClose={closeInspector} />
-            ) : (
-              <TrajectoryInspector span={selectedSpan} event={selectedEvent} showHeader={!isCompact} onClose={closeInspector} />
-            ),
-          }}
-        >
-          {({ openRight, closePane }) => {
-            openInspectorRef.current = openRight
-            closeInspectorPaneRef.current = closePane
 
-            if (workspaceView === 'raw') {
-              return (
-                <section className="h-full min-h-0 overflow-auto bg-[var(--nova-surface-2)] p-2" aria-label={t('trajectory.view.raw')}>
-                  <TrajectoryJSONBlock value={trace} className="min-h-full" />
-                </section>
-              )
-            }
+      {tab === 'records' && (
+        <div className="min-h-0 flex-1 space-y-1 overflow-auto p-3">
+          {visibleRecords.map((item) => {
+            const expanded = expandedIDs.has(item.id)
+            return (
+              <div key={item.id} className="overflow-hidden rounded-[var(--nova-radius)] border border-[var(--nova-border)] bg-[var(--nova-surface)]">
+                <button
+                  type="button"
+                  aria-expanded={expanded}
+                  onClick={() => toggleExpanded(item.id)}
+                  className="flex min-h-8 w-full cursor-pointer items-center gap-2 px-2.5 py-1.5 text-left hover:bg-[var(--nova-hover)]"
+                >
+                  <ChevronRight className={cn('size-3 shrink-0 text-[var(--nova-text-faint)] transition-transform', expanded && 'rotate-90')} />
+                  <span className="shrink-0 rounded bg-[var(--nova-active)] px-1.5 py-0.5 font-mono text-[9px] text-[var(--nova-text-muted)]">{item.type}</span>
+                  <span className="shrink-0 font-mono text-[10px] font-medium text-[var(--nova-text)]">{item.label}</span>
+                  {item.preview && <span className="min-w-0 flex-1 truncate text-[10px] text-[var(--nova-text-faint)]">{item.preview}</span>}
+                </button>
+                {expanded && (
+                  <div className="border-t border-[var(--nova-border-soft)] bg-[var(--nova-surface-2)] p-2.5">
+                    <div className="mb-1.5 flex items-center justify-between text-[9px] text-[var(--nova-text-faint)]">
+                      <span>#{item.index + 1} · {item.createdAt || '—'}</span>
+                      <Button type="button" size="icon-xs" variant="ghost" onClick={() => void copyJSON(item.id, item.raw)} aria-label={t('trajectory.inspector.copy')}>
+                        {copiedID === item.id ? <Check className="size-3 text-[var(--nova-success)]" /> : <Clipboard className="size-3" />}
+                      </Button>
+                    </div>
+                    <pre className="m-0 max-h-96 overflow-auto whitespace-pre-wrap font-mono text-[11px] leading-relaxed text-[var(--nova-text)] [overflow-wrap:anywhere]">
+                      {JSON.stringify(item.payload, null, 2)}
+                    </pre>
+                  </div>
+                )}
+              </div>
+            )
+          })}
+          {visibleRecords.length === 0 && (
+            <div className="py-10 text-center text-xs text-[var(--nova-text-faint)]">{t('trajectory.inspector.empty')}</div>
+          )}
+        </div>
+      )}
 
-            if (workspaceView === 'timeline') {
+      {tab === 'timeline' && (
+        <div className="grid min-h-0 flex-1 grid-cols-1 divide-y divide-[var(--nova-border)] overflow-hidden lg:grid-cols-[minmax(0,1fr)_360px] lg:divide-x lg:divide-y-0">
+          <div className="min-h-0 space-y-1 overflow-auto p-3">
+            {analysis.spans.length === 0 ? (
+              <div className="py-10 text-center text-xs text-[var(--nova-text-faint)]">{t('trajectory.timeline.empty')}</div>
+            ) : analysis.spans.map((span) => {
+              const total = Math.max(analysis.totalDurationMs, 1)
+              const leftPct = Math.min(98, (span.offsetMs / total) * 100)
+              const widthPct = Math.max(1.5, Math.min(100 - leftPct, (span.durationMs / total) * 100))
+              const active = selectedSpan?.id === span.id
               return (
-                <div className="flex h-full min-h-0 flex-col">
-                  <TimelineScaleControl
-                    mode={timelineMode}
-                    onChange={(nextMode) => {
-                      setTimelineMode(nextMode)
-                      setRange(null)
-                    }}
-                  />
-                  <TrajectoryTimeline
-                    projection={projection}
-                    selectedSpanID={selectedSpanID}
-                    range={range}
-                    onRangeChange={setRange}
-                    onSpanSelect={(spanID) => {
-                      setSelectedSpanID(spanID)
-                      setSelectedEventID('')
-                      setContentSelection(null)
-                      openRight()
-                    }}
-                  />
-                  <div className="min-h-0 flex-1">
-                    <TrajectoryLedger
-                      analysis={analysis}
-                      selectedSpanID={selectedSpanID}
-                      selectedEventID={selectedEventID}
-                      rangeSpanIDs={rangeSpanIDs}
-                      onSpanSelect={(spanID) => {
-                        setSelectedSpanID(spanID)
-                        setSelectedEventID('')
-                        setContentSelection(null)
-                        openRight()
-                      }}
-                      onEventSelect={(eventID) => {
-                        setSelectedEventID(eventID)
-                        setSelectedSpanID('')
-                        setContentSelection(null)
-                        openRight()
-                      }}
+                <button
+                  key={span.id}
+                  type="button"
+                  onClick={() => setSelectedSpanID(span.id)}
+                  className={cn(
+                    'flex w-full cursor-pointer flex-col gap-1 rounded-[var(--nova-radius)] border px-2.5 py-1.5 text-left transition-colors',
+                    active ? 'border-[var(--nova-text-muted)] bg-[var(--nova-active)]' : 'border-[var(--nova-border-soft)] bg-[var(--nova-surface)] hover:bg-[var(--nova-hover)]',
+                  )}
+                >
+                  <div className="flex items-center justify-between gap-2 text-[10px]">
+                    <span className="truncate font-mono font-medium text-[var(--nova-text)]">{span.label}</span>
+                    <span className="shrink-0 font-mono text-[var(--nova-text-faint)]">{formatTrajectoryDuration(span.durationMs)}</span>
+                  </div>
+                  <div className="relative h-2 w-full overflow-hidden rounded-full bg-[var(--nova-surface-2)]">
+                    <div
+                      className={cn(
+                        'absolute top-0 h-full rounded-full',
+                        span.status === 'error' ? 'bg-[var(--nova-danger)]' : span.kind === 'llm' ? 'bg-[var(--nova-accent-green)]' : 'bg-[var(--nova-warning)]',
+                      )}
+                      style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
                     />
                   </div>
-                </div>
+                </button>
               )
-            }
-
-            return (
-              <TrajectoryContentLedger
-                content={content}
-                selection={contentSelection}
-                rangeSpanIDs={rangeSpanIDs}
-                inlineInspector={inlineInspector}
-                onSelect={(selection) => {
-                  const sameSelection = contentSelection?.type === selection.type && contentSelection.id === selection.id
-                  if (detailPlacement === 'inline' && sameSelection) {
-                    setContentSelection(null)
-                    return
-                  }
-                  setContentSelection(selection)
-                  setSelectedSpanID('')
-                  setSelectedEventID('')
-                  if (detailPlacement === 'side') openRight()
-                }}
-              />
-            )
-          }}
-        </AdaptiveSurface>
-      </div>
-    </div>
-  )
-}
-
-function TimelineScaleControl({ mode, onChange }: { mode: TrajectoryTimelineMode; onChange: (mode: TrajectoryTimelineMode) => void }) {
-  const { t } = useTranslation()
-  return (
-    <div className="flex h-8 shrink-0 items-center gap-0.5 border-b border-[var(--nova-border)] px-2">
-      <span className="mr-1 text-[9px] text-[var(--nova-text-faint)]">{t('trajectory.timeline.scale')}</span>
-      {(['actual', 'duration', 'sequence'] as const).map((value) => (
-        <Button
-          key={value}
-          type="button"
-          size="xs"
-          variant="ghost"
-          className={cn('h-5 px-1.5 text-[9px] focus-visible:ring-0 focus-visible:outline-none', mode === value && 'bg-[var(--nova-active)]')}
-          aria-pressed={mode === value}
-          onClick={() => onChange(value)}
-        >
-          {t(`trajectory.timeline.mode.${value}`)}
-        </Button>
-      ))}
-    </div>
-  )
-}
-
-function TraceMetricStrip({ analysis }: { analysis: TrajectoryAnalysis }) {
-  const { t } = useTranslation()
-  const metrics = analysis.metrics
-  const items = [
-    [t('trajectory.metric.total'), formatTrajectoryDuration(metrics.totalMs)],
-    [t('trajectory.metric.model'), `${metrics.modelCalls} · ${formatTrajectoryDuration(metrics.modelMs)}`],
-    [t('trajectory.metric.tools'), `${metrics.toolCalls} · ${formatTrajectoryDuration(metrics.toolMs)}`],
-    [t('trajectory.metric.ttft'), `P50 ${formatTrajectoryDuration(metrics.p50TTFTMs)} · P95 ${formatTrajectoryDuration(metrics.p95TTFTMs)}`],
-    [t('trajectory.metric.throughput'), metrics.averageThroughput === null ? '—' : `${metrics.averageThroughput.toFixed(1)} tok/s`],
-    [t('trajectory.metric.idle'), formatTrajectoryDuration(metrics.idleMs)],
-    [t('trajectory.metric.cache'), metrics.promptTokens > 0 ? `${(metrics.cacheHitRate * 100).toFixed(1)}%` : '—'],
-  ]
-  return (
-    <div className="flex shrink-0 divide-x divide-[var(--nova-border-soft)] overflow-x-auto border-b border-[var(--nova-border)] bg-[var(--nova-surface-2)]">
-      {items.map(([label, value]) => (
-        <div key={label} className="flex h-7 min-w-max items-center gap-1.5 px-2.5">
-          <div className="text-[8px] uppercase tracking-[0.08em] text-[var(--nova-text-faint)]">{label}</div>
-          <div className="font-mono text-[9px] text-[var(--nova-text)]">{value}</div>
+            })}
+          </div>
+          <aside className="min-h-0 overflow-auto bg-[var(--nova-surface-2)] p-3">
+            {selectedSpan ? (
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="truncate font-mono text-xs font-medium text-[var(--nova-text)]">{selectedSpan.label}</div>
+                  <Button type="button" size="icon-xs" variant="ghost" onClick={() => void copyJSON(selectedSpan.id, selectedSpan.raw)} aria-label={t('trajectory.inspector.copy')}>
+                    {copiedID === selectedSpan.id ? <Check className="size-3 text-[var(--nova-success)]" /> : <Clipboard className="size-3" />}
+                  </Button>
+                </div>
+                <div className="font-mono text-[10px] text-[var(--nova-text-faint)]">
+                  {selectedSpan.kind} · {selectedSpan.status} · {formatTrajectoryDuration(selectedSpan.durationMs)}
+                </div>
+                <pre className="m-0 whitespace-pre-wrap font-mono text-[11px] leading-relaxed text-[var(--nova-text)] [overflow-wrap:anywhere]">
+                  {JSON.stringify(selectedSpan.attrs, null, 2)}
+                </pre>
+              </div>
+            ) : (
+              <div className="py-10 text-center text-xs text-[var(--nova-text-faint)]">{t('trajectory.inspector.empty')}</div>
+            )}
+          </aside>
         </div>
-      ))}
+      )}
+
+      {tab === 'raw' && (
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden p-3">
+          <div className="mb-2 flex justify-end">
+            <Button type="button" size="xs" variant="outline" onClick={() => void copyJSON('raw', trace)}>
+              {copiedID === 'raw' ? <Check className="mr-1 size-3 text-[var(--nova-success)]" /> : <Clipboard className="mr-1 size-3" />}
+              {t('trajectory.inspector.copy')}
+            </Button>
+          </div>
+          <pre className="m-0 min-h-0 flex-1 overflow-auto rounded-[var(--nova-radius)] border border-[var(--nova-border)] bg-[var(--nova-surface-2)] p-3 font-mono text-[11px] leading-relaxed text-[var(--nova-text)] [overflow-wrap:anywhere]">
+            {JSON.stringify(trace, null, 2)}
+          </pre>
+        </div>
+      )}
+    </div>
+  )
+}
+
+function Metric({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="flex items-baseline gap-1.5">
+      <span className="text-[var(--nova-text-faint)]">{label}</span>
+      <span className="font-mono font-medium text-[var(--nova-text)]">{value}</span>
     </div>
   )
 }
