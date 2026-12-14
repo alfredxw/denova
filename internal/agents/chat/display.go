@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 
+	agentplan "denova/internal/agents/plan"
 	agentrun "denova/internal/agents/run"
 	"denova/internal/agents/session"
 
@@ -225,6 +226,99 @@ func (r *displayEventRecorder) recordAsk(meta agentEventMetadata, evType string,
 		if err := recorder.RecordDisplayAsk(out); err != nil {
 			slog.ErrorContext(context.Background(), fmt.Sprintf("[agent-run] persist display Ask failed id=%s status=%s err=%v", cp.ID, cp.Status, err))
 		}
+	}
+}
+func (r *displayEventRecorder) recordProduct(ev agentrun.Event) {
+	if r.appender == nil {
+		return
+	}
+	data, _ := ev.Data.(map[string]any)
+	meta := eventMetadataFromData(ev.Data)
+	switch ev.Type {
+	case "thinking", interactiveContentReclassifiedEvent:
+		r.recordText(meta, segThinking, data, ev.DataString("content"))
+	case "chunk":
+		r.recordText(meta, segAssistant, data, ev.DataString("content"))
+	case "tool_call":
+		src := r.source(meta, true)
+		r.flush(src, flushPending, session.DisplayPhaseProgress)
+		src.seal(segThinking)
+		src.seal(segAssistant)
+	case "tool_result":
+		r.flush(r.source(meta, false), flushAllParts, session.DisplayPhaseProgress)
+		if name := firstNonEmpty(ev.DataString("name"), "unknown_tool"); !agentplan.IsToolName(name) {
+			var illPtr *session.ChapterIllustration
+			if ill, ok := decodeEventJSON[session.ChapterIllustration](data["illustration"]); ok && strings.TrimSpace(ill.Schema) != "" && strings.TrimSpace(ill.ImagePath) != "" {
+				illPtr = &ill
+			}
+			r.appendTool(meta, ev.DataString("id"), name, ev.DataString("args"), firstNonEmpty(ev.DataString("status"), "success"), ev.DataString("content"), eventDataToolPresentation(ev.Data), illPtr, "tool_result")
+		}
+	case "ask_pending", "ask_resolved":
+		if ask, ok := decodeEventJSON[session.AskInteraction](ev.Data); ok {
+			r.recordAsk(meta, ev.Type, &ask)
+		}
+	case "subagent_settled":
+		r.flush(r.source(meta, false), flushSealed|flushActive, "")
+	case "context_compaction":
+		if status := ev.DataString("status"); status == "completed" || status == "failed" {
+			r.flushAll(flushAllParts, session.DisplayPhaseProgress)
+			out, _ := decodeEventJSON[session.DisplayEvent](ev.Data)
+			out.Role, out.Status, out.Content = "context_compaction", "error", ev.DataString("summary")
+			if status == "completed" {
+				out.Status = "success"
+			}
+			r.append(out, "context_compaction")
+		}
+	case "token_usage":
+		r.flushAll(flushSealed|flushActive, session.DisplayPhaseProgress)
+		out, _ := decodeEventJSON[session.DisplayEvent](ev.Data)
+		out.ID, out.Role, out.Name = firstNonEmpty(out.ID, meta.RunID), "token_usage", "token_usage"
+		r.append(out, "token_usage")
+	case "execution_summary":
+		r.flushAll(flushSealed|flushActive, session.DisplayPhaseProgress)
+		out, _ := decodeEventJSON[session.DisplayEvent](ev.Data)
+		out.ID, out.Role = firstNonEmpty(out.ID, meta.RunID), "execution_summary"
+		r.append(out, "execution_summary")
+	case "proposed_plan":
+		src := r.source(meta, true)
+		r.flush(src, flushPending|flushSealed, session.DisplayPhaseProgress)
+		r.persistSegment(src.active[segThinking].take(), segThinking, "")
+		if content := ev.DataString("content"); strings.TrimSpace(content) != "" {
+			out := baseDisplayEvent(meta, ev.DataString("id"), ev.Type)
+			out.Content, out.Status = content, ev.DataString("status")
+			r.append(out, ev.Type)
+		}
+	case "error", "aborted", "suspended":
+		r.flushAll(flushAllParts, session.DisplayPhasePartial)
+	case "done":
+		for _, src := range r.sources {
+			if !src.key.subAgent {
+				src.pending = [2]displayTextSegment{}
+			}
+		}
+		r.flushAll(flushSealed|flushActive, session.DisplayPhaseProgress)
+	}
+}
+func eventMetadataFromData(data any) agentEventMetadata {
+	d, _ := decodeEventJSON[struct {
+		RunID             string   `json:"run_id"`
+		AgentKind         string   `json:"agent_kind"`
+		AgentName         string   `json:"agent_name"`
+		RootAgentName     string   `json:"root_agent_name"`
+		RunPath           []string `json:"run_path"`
+		SubAgent          bool     `json:"subagent"`
+		SubAgentSessionID string   `json:"subagent_session_id"`
+		SubAgentType      string   `json:"subagent_type"`
+		ParentCallID      string   `json:"parent_call_id"`
+		AgentCycle        int      `json:"agent_cycle"`
+		ResponseOrdinal   int      `json:"response_ordinal"`
+	}](data)
+	return agentEventMetadata{
+		Metadata: agentplan.Metadata{
+			RunID: d.RunID, AgentKind: d.AgentKind, AgentName: d.AgentName, RootAgentName: d.RootAgentName,
+			RunPath: d.RunPath, SubAgent: d.SubAgent, SubAgentSessionID: d.SubAgentSessionID, SubAgentType: d.SubAgentType,
+		},
+		ParentCallID: d.ParentCallID, AgentCycle: d.AgentCycle, ResponseOrdinal: d.ResponseOrdinal,
 	}
 }
 func baseDisplayEvent(meta agentEventMetadata, id, role string) session.DisplayEvent {

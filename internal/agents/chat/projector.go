@@ -114,6 +114,7 @@ func (p *PublicEventProjector) SetEmit(emit func(agentrun.Event)) {
 func (p *PublicEventProjector) EmitProduct(event agentrun.Event) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.recorder.recordProduct(event)
 	if p.emit != nil {
 		p.emit(event)
 	}
