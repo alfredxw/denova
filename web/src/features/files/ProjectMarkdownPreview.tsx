@@ -17,29 +17,16 @@ export function ProjectMarkdownPreview({ projectId, path, content, onOpenFile, c
       const projectPath = resolveMarkdownProjectPath(path, href)
       if (!projectPath) {
         const external = Boolean(href && /^(?:https?:|mailto:)/i.test(href))
-        if (external || href?.startsWith('#')) {
-          return <a {...props} href={href} target={external ? '_blank' : undefined} rel={external ? 'noreferrer' : undefined}>{children}</a>
-        }
-        return <span {...props}>{children}</span>
+        return external || href?.startsWith('#')
+          ? <a {...props} href={href} target={external ? '_blank' : undefined} rel={external ? 'noreferrer' : undefined}>{children}</a>
+          : <span {...props}>{children}</span>
       }
-      const open = (event: MouseEvent<HTMLAnchorElement>) => {
-        event.preventDefault()
-        onOpenFile(projectPath)
-      }
-      return <a {...props} href="#" onClick={open}>{children}</a>
+      return <a {...props} href="#" onClick={(e: MouseEvent<HTMLAnchorElement>) => { e.preventDefault(); onOpenFile(projectPath) }}>{children}</a>
     },
     img: ({ src, alt, node: _node, ...props }) => {
       const projectPath = resolveMarkdownProjectPath(path, src)
       const external = Boolean(src && /^https?:/i.test(src))
-      return (
-        <img
-          {...props}
-          src={projectPath ? projectFileAssetURL(projectId, projectPath) : external ? src : undefined}
-          alt={alt ?? ''}
-          loading="lazy"
-          className="max-h-[70vh] max-w-full rounded-lg border border-[var(--nova-border)] object-contain"
-        />
-      )
+      return <img {...props} src={projectPath ? projectFileAssetURL(projectId, projectPath) : external ? src : undefined} alt={alt ?? ''} loading="lazy" className="max-h-[70vh] max-w-full rounded-lg border border-[var(--nova-border)] object-contain" />
     },
   }), [onOpenFile, path, projectId])
 
@@ -54,23 +41,15 @@ export function resolveMarkdownProjectPath(documentPath: string, target: string 
   const trimmed = target?.trim() ?? ''
   if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('//') || /^[a-z][a-z\d+.-]*:/i.test(trimmed)) return null
   let pathname = trimmed.split(/[?#]/, 1)[0]
-  try {
-    pathname = decodeURIComponent(pathname)
-  } catch {
-    return null
-  }
+  try { pathname = decodeURIComponent(pathname) } catch { return null }
   if (!pathname || pathname.includes('\u0000')) return null
-  const components = pathname.startsWith('/')
-    ? []
-    : documentPath.split('/').slice(0, -1).filter(Boolean)
-  for (const component of pathname.split('/')) {
-    if (!component || component === '.') continue
-    if (component === '..') {
-      if (components.length === 0) return null
-      components.pop()
-      continue
-    }
-    components.push(component)
+  const parts = pathname.startsWith('/') ? [] : documentPath.split('/').slice(0, -1).filter(Boolean)
+  for (const seg of pathname.split('/')) {
+    if (!seg || seg === '.') continue
+    if (seg === '..') {
+      if (parts.length === 0) return null
+      parts.pop()
+    } else parts.push(seg)
   }
-  return components.length > 0 ? components.join('/') : null
+  return parts.length > 0 ? parts.join('/') : null
 }

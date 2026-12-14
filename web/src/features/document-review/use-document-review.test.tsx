@@ -2,80 +2,46 @@ import { act, renderHook, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { useDocumentReview } from './use-document-review'
 
-const apiMocks = vi.hoisted(() => ({
-  getDocumentReview: vi.fn(),
-  createDocumentComment: vi.fn(),
-  updateDocumentComment: vi.fn(),
-  deleteDocumentComment: vi.fn(),
-}))
+const apiMocks = vi.hoisted(() => ({ listProjectComments: vi.fn(), createProjectComment: vi.fn(), updateProjectComment: vi.fn(), deleteProjectComment: vi.fn() }))
+vi.mock('@/lib/api-client/comments', () => apiMocks)
 
-vi.mock('./api', () => apiMocks)
-
-const anchor = {
-  kind: 'text-range' as const,
-  encoding: 'utf8-bytes-v1' as const,
-  revision: 'sha256:body',
-  start: 0,
-  end: 6,
-  quote: '正文',
-  display_quote: '正文',
-}
+const anchor = { kind: 'text-range' as const, encoding: 'utf8-bytes-v1' as const, revision: 'sha256:body', start: 0, end: 6, quote: '正文', display_quote: '正文' }
+const unified = { id: 'comment-1', target: { kind: 'lore' as const, lore_id: 'hero', field: 'content' }, body: '修改这里', anchor: { ...anchor, content_sha256: 'sha256:body' }, created_at: '', updated_at: '' }
+const expected = { id: 'comment-1', thread_id: 'document-review', target: { kind: 'lore_item' as const, id: 'hero', field: 'content' as const }, body: '修改这里', anchor, created_at: '', updated_at: '' }
 
 describe('useDocumentReview', () => {
-  beforeEach(() => {
-    vi.clearAllMocks()
-    apiMocks.getDocumentReview.mockResolvedValue({ id: '', comments: [] })
-  })
+  beforeEach(() => { vi.clearAllMocks(); apiMocks.listProjectComments.mockResolvedValue({ workspace: '/book', comments: [] }) })
 
   it('hides a submitted lore comment from both the Agent queue and editor, then restores failed submissions', async () => {
-    const comment = { id: 'comment-1', thread_id: 'thread-1', target: { kind: 'lore_item' as const, id: 'hero', field: 'content' as const }, body: '修改这里', anchor, created_at: '', updated_at: '' }
-    const thread = { id: 'thread-1', comments: [comment] }
-    apiMocks.createDocumentComment.mockResolvedValue({ workspace: '/book', reviewThread: thread, comment })
+    apiMocks.createProjectComment.mockResolvedValue({ workspace: '/book', comment: unified, comments: [unified] })
     const showAgent = vi.fn()
     const { result } = renderHook(() => useDocumentReview({ projectId: 'book-1', agentVisible: false, onShowAgent: showAgent }))
-    await waitFor(() => expect(apiMocks.getDocumentReview).toHaveBeenCalledWith('book-1'))
-
-    await act(async () => {
-      await result.current.addComment({ target: comment.target, body: comment.body, anchor })
-    })
+    await waitFor(() => expect(apiMocks.listProjectComments).toHaveBeenCalledWith('book-1'))
+    await act(async () => { await result.current.addComment({ target: expected.target, body: expected.body, anchor }) })
     expect(showAgent).toHaveBeenCalledTimes(1)
-    expect(result.current.feedback).toMatchObject({ source: 'document', reviewThreadId: 'thread-1', comments: [{ id: 'comment-1' }] })
-    expect(result.current.visibleComments).toEqual([comment])
+    expect(result.current.feedback).toMatchObject({ source: 'document', reviewThreadId: 'document-review', comments: [{ id: 'comment-1' }] })
+    expect(result.current.visibleComments).toEqual([expected])
 
     const selection = result.current.feedback!
     act(() => result.current.submitFeedback(selection))
     expect(result.current.feedback).toBeNull()
     expect(result.current.visibleComments).toEqual([])
-    expect(result.current.thread.comments).toEqual([comment])
+    expect(result.current.thread.comments).toEqual([expected])
     act(() => result.current.restoreFeedback(selection))
     expect(result.current.feedback?.comments[0].id).toBe('comment-1')
-    expect(result.current.visibleComments).toEqual([comment])
+    expect(result.current.visibleComments).toEqual([expected])
   })
 
   it('removes consumed comments from both the Agent queue and lore editor for the active Project', async () => {
-    const comment = { id: 'comment-1', thread_id: 'thread-1', target: { kind: 'lore_item' as const, id: 'hero', field: 'content' as const }, body: '修改这里', anchor, created_at: '', updated_at: '' }
-    apiMocks.getDocumentReview
-      .mockResolvedValueOnce({ id: 'thread-1', comments: [comment] })
-      .mockResolvedValueOnce({ id: '', comments: [] })
-
+    apiMocks.listProjectComments.mockResolvedValueOnce({ workspace: '/book', comments: [unified] }).mockResolvedValueOnce({ workspace: '/book', comments: [] })
     const { result } = renderHook(() => useDocumentReview({ projectId: 'book-1', agentVisible: true, onShowAgent: vi.fn() }))
-    await waitFor(() => expect(result.current.feedback?.comments).toEqual([comment]))
-    expect(result.current.visibleComments).toEqual([comment])
-
-    act(() => {
-      window.dispatchEvent(new CustomEvent('nova:workspace-change', {
-        detail: { project_id: 'book-2', workspace: '/another-book', action: 'review_feedback_consumed' },
-      }))
-    })
-    expect(apiMocks.getDocumentReview).toHaveBeenCalledTimes(1)
-
-    act(() => {
-      window.dispatchEvent(new CustomEvent('nova:workspace-change', {
-        detail: { project_id: 'book-1', workspace: '/book', action: 'review_feedback_consumed' },
-      }))
-    })
+    await waitFor(() => expect(result.current.feedback?.comments).toEqual([expected]))
+    expect(result.current.visibleComments).toEqual([expected])
+    act(() => { window.dispatchEvent(new CustomEvent('nova:workspace-change', { detail: { project_id: 'book-2', workspace: '/another-book', action: 'review_feedback_consumed' } })) })
+    expect(apiMocks.listProjectComments).toHaveBeenCalledTimes(1)
+    act(() => { window.dispatchEvent(new CustomEvent('nova:workspace-change', { detail: { project_id: 'book-1', workspace: '/book', action: 'review_feedback_consumed' } })) })
     await waitFor(() => expect(result.current.feedback).toBeNull())
     expect(result.current.visibleComments).toEqual([])
-    expect(apiMocks.getDocumentReview).toHaveBeenCalledTimes(2)
+    expect(apiMocks.listProjectComments).toHaveBeenCalledTimes(2)
   })
 })

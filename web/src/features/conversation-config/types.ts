@@ -1,4 +1,8 @@
 import type { AgentApprovalMode } from '@/features/agent-approval/modes'
+import type {
+  AntigravityRuntimeSettings, ClaudeRuntimeSettings, CodexRuntimeSettings,
+  EngineCapabilities, EngineDescriptor, GrokRuntimeSettings, RuntimeSelection,
+} from '@/features/agent-runtime/types'
 import type { ThinkingLevel } from '@/features/settings/thinking-levels'
 
 export type ConversationConfigMode = 'writing' | 'agent_chat' | 'interactive' | 'automation'
@@ -17,9 +21,9 @@ export interface ConversationConfigBinding {
 
 /** Fully resolved runtime selection persisted with one conversation. */
 export interface ConversationConfigSnapshot {
-  runtime?: import('@/features/agent-runtime/types').RuntimeSelection
-  runtime_capabilities?: import('@/features/agent-runtime/types').EngineCapabilities
-  runtime_status?: import('@/features/agent-runtime/types').EngineDescriptor['status']
+  runtime?: RuntimeSelection
+  runtime_capabilities?: EngineCapabilities
+  runtime_status?: EngineDescriptor['status']
   agent_kind: string
   custom_agent_id?: string
   profile_id: string
@@ -29,17 +33,17 @@ export interface ConversationConfigSnapshot {
 }
 
 /** Missing snapshots preserve the original Native UI while it initializes. */
-export function supportsRuntimeOperation(snapshot: ConversationConfigSnapshot | null, capability: keyof import('@/features/agent-runtime/types').EngineCapabilities): boolean {
+export function supportsRuntimeOperation(snapshot: ConversationConfigSnapshot | null, capability: keyof EngineCapabilities): boolean {
   return snapshot?.runtime_capabilities?.[capability] ?? (!snapshot?.runtime || snapshot.runtime.kind === 'native')
 }
 
 export interface ConversationConfigChanges {
-  runtime?: import('@/features/agent-runtime/types').RuntimeSelection
+  runtime?: RuntimeSelection
   /** Complete model selection for the current engine; never switches engines. */
-  codex?: import('@/features/agent-runtime/types').CodexRuntimeSettings
-  claude?: import('@/features/agent-runtime/types').ClaudeRuntimeSettings
-  grok?: import('@/features/agent-runtime/types').GrokRuntimeSettings
-  antigravity?: import('@/features/agent-runtime/types').AntigravityRuntimeSettings
+  codex?: CodexRuntimeSettings
+  claude?: ClaudeRuntimeSettings
+  grok?: GrokRuntimeSettings
+  antigravity?: AntigravityRuntimeSettings
   custom_agent_id?: string
   profile_id?: string
   thinking_level?: ThinkingLevel

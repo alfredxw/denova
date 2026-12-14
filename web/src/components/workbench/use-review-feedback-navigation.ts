@@ -7,8 +7,7 @@ export type ReviewFeedbackNavigationTarget = DocumentReviewNavigationIntent & { 
 
 /** Coordinates feedback-tray navigation without coupling either editor to workbench routing. */
 export function useReviewFeedbackNavigation({ workspace, selectedFile, onSelectFile, onOpenLoreTab, onOpenChangeReview }: {
-  workspace: string
-  selectedFile: string | null
+  workspace: string; selectedFile: string | null
   onSelectFile: (path: string) => boolean | void | Promise<boolean | void>
   onOpenLoreTab: () => Promise<boolean>
   onOpenChangeReview: (reviewThreadID: string, groupID: string) => unknown
@@ -34,8 +33,7 @@ export function useReviewFeedbackNavigation({ workspace, selectedFile, onSelectF
     }
     if (resource.kind === 'workspace_file' && selectedFile === resource.id) { reveal(); return }
     const nav = resource.kind === 'lore_item' ? onOpenLoreTab() : Promise.resolve(onSelectFile(resource.id))
-    void nav
-      .then((ok) => { if (ok !== false) reveal() })
+    void nav.then((ok) => { if (ok !== false) reveal() })
       .catch((error) => console.error('[useReviewFeedbackNavigation] failed to open review target', { commentID: comment.id, resource, error }))
   }, [onOpenChangeReview, onOpenLoreTab, onSelectFile, selectedFile])
 

@@ -1,52 +1,25 @@
 import type { LoreItem } from '@/lib/api'
 
-export const IMPORTANCE_OPTIONS = [
-  { value: 'major' },
-  { value: 'important' },
-  { value: 'minor' },
-] as const
-
-export const LOAD_MODE_OPTIONS = [
-  { value: 'resident' },
-  { value: 'auto' },
-  { value: 'manual' },
-] as const
-
+export const IMPORTANCE_OPTIONS = [{ value: 'major' }, { value: 'important' }, { value: 'minor' }] as const
+export const LOAD_MODE_OPTIONS = [{ value: 'resident' }, { value: 'auto' }, { value: 'manual' }] as const
 export const LORE_RESIDENT_TOTAL_WARNING_BYTES = 32 * 1024
 
-export function loreTypeLabel(
-  type: LoreItem['type'],
-  t: (key: string) => string,
-) {
-  const key = `lore.type.${type}`
+const translateOrFallback = (key: string, fallback: string, t: (k: string) => string) => {
   const label = t(key)
-  return label === key ? t('lore.type.default') : label
+  return label === key ? t(fallback) : label
 }
 
-export function loreImportanceLabel(
-  importance: LoreItem['importance'],
-  t: (key: string) => string,
-) {
-  const key = `lore.importance.${importance}`
-  const label = t(key)
-  return label === key ? t('lore.importance.important') : label
-}
+export const loreTypeLabel = (type: LoreItem['type'], t: (k: string) => string) =>
+  translateOrFallback(`lore.type.${type}`, 'lore.type.default', t)
 
-export function loreLoadModeLabel(
-  loadMode: LoreItem['load_mode'] | undefined,
-  t: (key: string) => string,
-) {
-  const key = `lore.loadMode.${loadMode || 'auto'}`
-  const label = t(key)
-  return label === key ? t('lore.loadMode.auto') : label
-}
+export const loreImportanceLabel = (importance: LoreItem['importance'], t: (k: string) => string) =>
+  translateOrFallback(`lore.importance.${importance}`, 'lore.importance.important', t)
 
-export function loadModeDescription(
-  loadMode: LoreItem['load_mode'] | undefined,
-  t: (key: string) => string,
-) {
-  if (loadMode === 'resident') return t('settingPanel.lore.residentDesc')
-  if (loadMode === 'manual') return t('settingPanel.lore.manualDesc')
-  if (loadMode === 'auto') return t('settingPanel.lore.autoDesc')
-  return t('settingPanel.lore.indexDesc')
-}
+export const loreLoadModeLabel = (loadMode: LoreItem['load_mode'] | undefined, t: (k: string) => string) =>
+  translateOrFallback(`lore.loadMode.${loadMode || 'auto'}`, 'lore.loadMode.auto', t)
+
+export const loadModeDescription = (loadMode: LoreItem['load_mode'] | undefined, t: (k: string) => string) =>
+  t(loadMode === 'resident' ? 'settingPanel.lore.residentDesc'
+    : loadMode === 'manual' ? 'settingPanel.lore.manualDesc'
+      : loadMode === 'auto' ? 'settingPanel.lore.autoDesc'
+        : 'settingPanel.lore.indexDesc')

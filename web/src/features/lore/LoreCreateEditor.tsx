@@ -11,8 +11,16 @@ import { notifyLoreUpdated } from './events'
 
 export function validateLoreItemName(title: string, items: readonly LoreItem[], t: (key: string) => string): string {
   if (!/[\p{L}\p{Nd}]/u.test(title) || title.includes('[[') || title.includes(']]')) return t('lore.create.invalidName')
-  if (items.some(item => item.name.trim().toLowerCase() === title.toLowerCase())) return t('lore.create.duplicateName')
-  return ''
+  return items.some(i => i.name.trim().toLowerCase() === title.toLowerCase()) ? t('lore.create.duplicateName') : ''
+}
+
+export async function createNamedLoreItem(
+  projectId: string,
+  input: { name: string; type: string; importance: LoreItemInput['importance']; load_mode: LoreItemInput['load_mode']; brief_description?: string; index_memberships?: LoreIndexMembership[] },
+) {
+  return createProjectLoreItem(projectId, {
+    enabled: true, tags: [], keywords: [], brief_description: '', content: '', ...input,
+  })
 }
 
 /** A title-only creation surface; no permanent identity exists until naming finishes. */
@@ -20,40 +28,29 @@ export function LoreCreateEditor({ projectId, category, categoryLabel, importanc
   projectId: string; category: string; categoryLabel: string; importance: LoreItemInput['importance']
   loadMode: LoreItemInput['load_mode']; items: LoreItem[]; onCreated: (item: LoreItem) => void; onCancel: () => void
 }) {
-  const { t } = useTranslation()
-  const inputId = useId()
-  const input = useRef<HTMLInputElement>(null)
-  const mounted = useRef(false)
-  const submitting = useRef(false)
-  const composing = useRef(false)
-  const [name, setName] = useState('')
-  const [memberships, setMemberships] = useState<LoreIndexMembership[]>([])
-  const [saving, setSaving] = useState(false)
-  const [error, setError] = useState('')
+  const { t } = useTranslation(), inputId = useId(), input = useRef<HTMLInputElement>(null)
+  const flags = useRef({ mounted: false, submitting: false, composing: false })
+  const [name, setName] = useState(''), [memberships, setMemberships] = useState<LoreIndexMembership[]>([]), [saving, setSaving] = useState(false), [error, setError] = useState('')
 
   useEffect(() => {
-    mounted.current = true
+    flags.current.mounted = true
     const frame = requestAnimationFrame(() => input.current?.focus())
-    return () => { mounted.current = false; cancelAnimationFrame(frame) }
+    return () => { flags.current.mounted = false; cancelAnimationFrame(frame) }
   }, [])
 
   const create = async () => {
-    if (submitting.current || composing.current) return
-    const title = name.trim()
-    const validation = validateLoreItemName(title, items, t)
-    if (validation) { setError(validation); input.current?.focus(); return }
-    submitting.current = true; setSaving(true); setError('')
+    if (flags.current.submitting || flags.current.composing) return
+    const title = name.trim(), err = validateLoreItemName(title, items, t)
+    if (err) { setError(err); input.current?.focus(); return }
+    flags.current.submitting = true; setSaving(true); setError('')
     try {
-      const item = await createProjectLoreItem(projectId, {
-        name: title, type: category, enabled: true, importance, load_mode: loadMode,
-        tags: [], keywords: [], brief_description: '', content: '', index_memberships: memberships,
-      })
+      const item = await createNamedLoreItem(projectId, { name: title, type: category, importance, load_mode: loadMode, index_memberships: memberships })
       console.info('[lore-create] created item', { projectId, itemId: item.id })
-      if (mounted.current) onCreated(item); else notifyLoreUpdated({ projectId })
+      if (flags.current.mounted) onCreated(item); else notifyLoreUpdated({ projectId })
     } catch (cause) {
       console.error('[lore-create] failed to create item', { projectId, category, cause })
-      if (mounted.current) { setError(t('lore.create.failed')); input.current?.focus() }
-    } finally { submitting.current = false; if (mounted.current) setSaving(false) }
+      if (flags.current.mounted) { setError(t('lore.create.failed')); input.current?.focus() }
+    } finally { flags.current.submitting = false; if (flags.current.mounted) setSaving(false) }
   }
 
   return (
@@ -63,15 +60,11 @@ export function LoreCreateEditor({ projectId, category, categoryLabel, importanc
         <FieldGroup className="min-w-0 flex-1">
           <Field data-invalid={Boolean(error)}>
             <FieldLabel htmlFor={inputId} className="sr-only">{t('settingPanel.field.name')}</FieldLabel>
-            <Input ref={input} id={inputId} value={name} readOnly={saving} aria-invalid={Boolean(error)} aria-describedby={`${inputId}-hint`}
-              placeholder={t('lore.create.namePlaceholder', { category: categoryLabel })}
-              onChange={e => { setName(e.target.value); setError('') }}
-              onCompositionStart={() => { composing.current = true }} onCompositionEnd={() => { composing.current = false }}
-              onKeyDown={e => {
-                if (composing.current || e.nativeEvent.isComposing || e.keyCode === 229) return
-                if (e.key === 'Escape' && !saving) { e.preventDefault(); onCancel() }
-                if (e.key === 'Enter' || (e.key === 'Tab' && !e.shiftKey && name.trim())) { e.preventDefault(); void create() }
-              }} />
+            <Input ref={input} id={inputId} value={name} readOnly={saving} aria-invalid={Boolean(error)} aria-describedby={`${inputId}-hint`} placeholder={t('lore.create.namePlaceholder', { category: categoryLabel })} onChange={e => { setName(e.target.value); setError('') }} onCompositionStart={() => { flags.current.composing = true }} onCompositionEnd={() => { flags.current.composing = false }} onKeyDown={e => {
+              if (flags.current.composing || e.nativeEvent.isComposing || e.keyCode === 229) return
+              if (e.key === 'Escape' && !saving) { e.preventDefault(); onCancel() }
+              if (e.key === 'Enter' || (e.key === 'Tab' && !e.shiftKey && name.trim())) { e.preventDefault(); void create() }
+            }} />
             <FieldDescription id={`${inputId}-hint`}>{t('lore.create.nameHint')}</FieldDescription>
             {error && <FieldError role="alert">{error}</FieldError>}
           </Field>
@@ -80,10 +73,7 @@ export function LoreCreateEditor({ projectId, category, categoryLabel, importanc
       </div>
       <div className="w-full max-w-sm shrink-0 px-4 py-3"><LoreIndexMemberships projectId={projectId} memberships={memberships} onChange={setMemberships} /></div>
       <div className="flex min-h-0 flex-1 p-2 sm:p-3">
-        <div role="textbox" aria-label={t('settingPanel.field.content')} aria-readonly="true" tabIndex={0} onFocus={() => void create()}
-          className="min-h-32 min-w-0 flex-1 cursor-text rounded-md border p-3 text-sm text-muted-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring">
-          {saving ? t('common.saving') : t('lore.create.contentHint')}
-        </div>
+        <div role="textbox" aria-label={t('settingPanel.field.content')} aria-readonly="true" tabIndex={0} onFocus={() => void create()} className="min-h-32 min-w-0 flex-1 cursor-text rounded-md border p-3 text-sm text-muted-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring">{saving ? t('common.saving') : t('lore.create.contentHint')}</div>
       </div>
     </div>
   )

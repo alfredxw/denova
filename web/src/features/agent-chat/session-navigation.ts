@@ -14,24 +14,13 @@ let pendingTarget: AgentChatSessionNavigationTarget | null = null
 /** Opens one durable project conversation without changing the Writing mode. */
 export function requestAgentChatSessionNavigation(target: AgentChatSessionNavigationTarget) {
   pendingTarget = { ...target }
-  if (typeof window !== 'undefined') {
-    window.dispatchEvent(new CustomEvent<AgentChatSessionNavigationTarget>(AGENT_CHAT_SESSION_NAVIGATION_EVENT, {
-      detail: pendingTarget,
-    }))
-  }
+  if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent(AGENT_CHAT_SESSION_NAVIGATION_EVENT, { detail: pendingTarget }))
 }
 
 export function consumeAgentChatSessionNavigation(): AgentChatSessionNavigationTarget | null {
-  const target = pendingTarget
-  pendingTarget = null
-  return target
+  const target = pendingTarget; pendingTarget = null; return target
 }
 
 /** Keep an intent pending across lazy mounts and Strict Mode effect restarts. */
-export function pendingAgentChatSessionNavigation() {
-  return pendingTarget
-}
-
-export function completeAgentChatSessionNavigation(target: AgentChatSessionNavigationTarget) {
-  if (pendingTarget === target) pendingTarget = null
-}
+export const pendingAgentChatSessionNavigation = () => pendingTarget
+export const completeAgentChatSessionNavigation = (target: AgentChatSessionNavigationTarget) => { if (pendingTarget === target) pendingTarget = null }

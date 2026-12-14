@@ -3,61 +3,23 @@ import { fetchAPI, jsonHeaders, parseTimelineEventStream, requestJSON, responseA
 import { projectAPIPath } from '@/lib/api-client/project-scope'
 
 export interface AgentChatSession {
-  id: string
-  custom_agent_id?: string
-  title: string
-  created_at: string
-  updated_at: string
-  message_count: number
-  running: boolean
-  active: boolean
+  id: string; custom_agent_id?: string; title: string; created_at: string; updated_at: string
+  message_count: number; running: boolean; active: boolean
 }
 
 export type AgentChatProjectType = 'book' | 'general' | 'agents'
 export type AgentChatProjectStatus = 'available' | 'missing' | 'archived'
 
 export interface AgentChatProject {
-  id: string
-  type: AgentChatProjectType
-  path: string
-  name: string
-  status: AgentChatProjectStatus
-  current: boolean
-  total: number
-  sessions: AgentChatSession[]
-  error?: string
+  id: string; type: AgentChatProjectType; path: string; name: string; status: AgentChatProjectStatus
+  current: boolean; total: number; sessions: AgentChatSession[]; error?: string
 }
 
-export interface AgentChatHistoryItem {
-  project_id: string
-  project_name: string
-  session: AgentChatSession
-  excerpt?: string
-}
-
-export interface AgentChatHistoryPage {
-  items: AgentChatHistoryItem[]
-  total: number
-  offset: number
-  has_more: boolean
-}
-
-export interface AgentChatActivityBinding {
-  project_id: string
-  session_id: string
-}
-
-export interface AgentChatRunRequest {
-  command_id: string
-  session_id: string
-  message: string
-  display_message?: string
-}
-
-export interface HostDirectorySelection {
-  path: string
-  canceled: boolean
-}
+export interface AgentChatHistoryItem { project_id: string; project_name: string; session: AgentChatSession; excerpt?: string }
+export interface AgentChatHistoryPage { items: AgentChatHistoryItem[]; total: number; offset: number; has_more: boolean }
+export interface AgentChatActivityBinding { project_id: string; session_id: string }
+export interface AgentChatRunRequest { command_id: string; session_id: string; message: string; display_message?: string }
+export interface HostDirectorySelection { path: string; canceled: boolean }
 
 const projectsReadsInFlight = new Map<string, Promise<AgentChatProject[]>>()
 export const AGENT_CHAT_PROJECT_UPDATED_EVENT = 'nova:agent-chat-project-updated'
@@ -76,8 +38,7 @@ export function getAgentChatProjects(projectId = ''): Promise<AgentChatProject[]
   const id = projectId.trim()
   const inFlight = projectsReadsInFlight.get(id)
   if (inFlight) return inFlight
-  const suffix = id ? `?${new URLSearchParams({ project_id: id })}` : ''
-  const request = requestJSON<{ projects?: AgentChatProject[] }>(`/api/agent-chat/projects${suffix}`)
+  const request = requestJSON<{ projects?: AgentChatProject[] }>(`/api/agent-chat/projects${id ? `?${new URLSearchParams({ project_id: id })}` : ''}`)
     .then((data) => (data.projects ?? []).map((p) => ({ ...p, sessions: p.sessions ?? [] })))
     .finally(() => { projectsReadsInFlight.delete(id) })
   projectsReadsInFlight.set(id, request)
@@ -102,9 +63,7 @@ export async function exportAgentChatMarkdown(projectId: string, sessionId: stri
   if (!response.ok) throw await responseAPIError(response)
   const href = URL.createObjectURL(await response.blob())
   const link = Object.assign(document.createElement('a'), { href, download: `${sessionId}.md` })
-  document.body.appendChild(link)
-  link.click()
-  link.remove()
+  document.body.appendChild(link); link.click(); link.remove()
   window.setTimeout(() => URL.revokeObjectURL(href), 0)
 }
 
@@ -123,13 +82,10 @@ export async function runAgentChatStream(projectId: string, request: AgentChatRu
 
 export const renameAgentChatSession = (projectId: string, sessionId: string, title: string) =>
   jsonReq(projectAPIPath(projectId, 'agent-chat/sessions/rename'), 'POST', { session_id: sessionId, title })
-
 export const deleteAgentChatSession = (projectId: string, sessionId: string) =>
   jsonReq(projectAPIPath(projectId, 'agent-chat/sessions/delete'), 'POST', { session_id: sessionId })
-
 export const selectAgentChatProjectDirectory = (initialPath = ''): Promise<HostDirectorySelection> =>
   window.denovaDesktop ? window.denovaDesktop.chooseDirectory(initialPath) : jsonReq<HostDirectorySelection>('/api/host/dialogs/directory', 'POST', { initial_path: initialPath })
-
 export const addAgentChatProject = (path: string) => jsonReq<AgentChatProject>('/api/agent-chat/projects', 'POST', { path })
 export const renameAgentChatProject = (projectId: string, name: string) => jsonReq<AgentChatProject>(`/api/agent-chat/projects/${encodeURIComponent(projectId)}`, 'PATCH', { name })
 export const relinkAgentChatProject = (projectId: string, path: string) => jsonReq<AgentChatProject>(`/api/agent-chat/projects/${encodeURIComponent(projectId)}`, 'PATCH', { path })

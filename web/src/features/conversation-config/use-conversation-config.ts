@@ -1,214 +1,124 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { APIError } from '@/lib/api-client'
+import { APIError, jsonHeaders, requestJSON } from '@/lib/api-client'
+import { projectAPIPath } from '@/lib/api-client/project-scope'
 import { queryClient } from '@/lib/query-client'
 import { GLOBAL_SETTINGS_TARGET, settingsQueryKeys, subscribeSettingsTarget } from '@/features/settings/query'
-import { fetchConversationConfig, patchConversationConfig } from './api'
-import type {
-  ConversationConfigBinding,
-  ConversationConfigChanges,
-  ConversationConfigController,
-  ConversationConfigSnapshot,
-} from './types'
+import type { ConversationConfigBinding, ConversationConfigChanges, ConversationConfigController, ConversationConfigSnapshot } from './types'
 
-const CONVERSATION_CONFIG_UPDATED_EVENT = 'nova:conversation-config-updated'
-let nextConversationConfigSourceID = 1
+const UPDATED_EVENT = 'nova:conversation-config-updated'
+const BINDING_FIELDS = ['project_id', 'session_id', 'story_id', 'branch_id', 'origin', 'resource_id', 'run_id'] as const
+let nextSourceId = 1
 
-interface ConversationConfigUpdatedDetail {
-  bindingKey: string
-  source: string
-  snapshot: ConversationConfigSnapshot
+type UpdatedDetail = { bindingKey: string; source: string; snapshot: ConversationConfigSnapshot }
+
+function transport(binding: ConversationConfigBinding) {
+  const projectId = binding.project_id?.trim() || ''
+  if (!projectId) return { path: '/api/conversation-config', body: binding }
+  const { project_id: _ignored, ...body } = binding
+  return { path: projectAPIPath(projectId, 'conversation-config'), body }
 }
 
-interface BoundSnapshot {
-  bindingKey: string
-  snapshot: ConversationConfigSnapshot
+const fetchConfig = (b: ConversationConfigBinding) => {
+  const { path, body } = transport(b)
+  const query = new URLSearchParams(Object.entries(body).filter(([, v]) => Boolean(v)) as [string, string][])
+  return requestJSON<ConversationConfigSnapshot>(`${path}?${query}`)
 }
 
-interface BoundError {
-  bindingKey: string
-  message: string
+const patchConfig = (b: ConversationConfigBinding, changes: ConversationConfigChanges, base_revision: number) => {
+  const { path, body } = transport(b)
+  return requestJSON<ConversationConfigSnapshot>(path, { method: 'PATCH', headers: jsonHeaders, body: JSON.stringify({ binding: body, base_revision, changes }) })
 }
 
-/**
- * Owns one conversation's compare-and-swap configuration snapshot.
- * The backend also remembers explicit runtime and Writing/Game model choices in Settings.
- * Existing conversations keep their own snapshots; uncommitted drafts refresh.
- */
+export function conversationConfigBindingKey(binding: ConversationConfigBinding) {
+  // Writing and AgentChat share one product Session journal.
+  const mode = binding.mode === 'writing' || binding.mode === 'agent_chat' ? 'project_conversation' : binding.mode
+  return [mode, ...BINDING_FIELDS.map((f) => binding[f] ?? '')].join('\u001f')
+}
+
+const errText = (r: unknown) => (r instanceof Error ? r.message : String(r || 'Unknown error'))
+
+/** Owns one conversation's compare-and-swap configuration snapshot. */
 export function useConversationConfig(binding?: ConversationConfigBinding): ConversationConfigController {
-  const normalizedBinding = useMemo(
-    () => binding ? normalizeBinding(binding) : undefined,
-    [
-      binding?.branch_id,
-      binding?.mode,
-      binding?.origin,
-      binding?.project_id,
-      binding?.resource_id,
-      binding?.run_id,
-      binding?.session_id,
-      binding?.story_id,
-    ],
-  )
-  const bindingKey = normalizedBinding ? conversationConfigBindingKey(normalizedBinding) : ''
-  const [source] = useState(() => `conversation-config-${nextConversationConfigSourceID++}`)
-  const [boundSnapshot, setBoundSnapshot] = useState<BoundSnapshot | null>(null)
+  const normalized = binding ? Object.assign({ mode: binding.mode }, ...BINDING_FIELDS.map((f) => (binding[f]?.trim() ? { [f]: binding[f]!.trim() } : {}))) as ConversationConfigBinding : undefined
+  const bindingKey = normalized ? conversationConfigBindingKey(normalized) : ''
+  const idKey = normalized ? `${normalized.mode}\u001f${bindingKey}` : ''
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const normalizedBinding = useMemo(() => normalized, [idKey])
+
+  const [source] = useState(() => `conversation-config-${nextSourceId++}`)
+  const [bound, setBound] = useState<{ key: string; snapshot: ConversationConfigSnapshot | null; error: string | null }>({ key: '', snapshot: null, error: null })
   const [loading, setLoading] = useState(Boolean(normalizedBinding))
   const [saving, setSaving] = useState(false)
-  const [boundError, setBoundError] = useState<BoundError | null>(null)
-  const generationRef = useRef(0)
-  const savingRef = useRef(false)
-  // A React state value survives a prop change until its effect runs. Scope the
-  // snapshot synchronously so the previous conversation can never remain
-  // actionable while the next binding is loading.
-  const snapshot = boundSnapshot?.bindingKey === bindingKey ? boundSnapshot.snapshot : null
-  const error = boundError?.bindingKey === bindingKey ? boundError.message : null
+  const refs = useRef({ gen: 0, saving: false })
+
+  // Scope state synchronously so a previous conversation never stays actionable while the next loads.
+  const snapshot = bound.key === bindingKey ? bound.snapshot : null
+  const error = bound.key === bindingKey ? bound.error : null
 
   const reload = useCallback(async () => {
-    const generation = ++generationRef.current
-    if (!normalizedBinding) {
-      setBoundSnapshot(null)
-      setLoading(false)
-      setBoundError(null)
-      return null
-    }
+    const gen = ++refs.current.gen
+    if (!normalizedBinding) { setBound({ key: '', snapshot: null, error: null }); setLoading(false); return null }
     setLoading(true)
     try {
-      const next = await fetchConversationConfig(normalizedBinding)
-      if (generation !== generationRef.current) return null
-      setBoundSnapshot({ bindingKey, snapshot: next })
-      setBoundError(null)
+      const next = await fetchConfig(normalizedBinding)
+      if (gen !== refs.current.gen) return null
+      setBound({ key: bindingKey, snapshot: next, error: null })
       return next
     } catch (reason) {
-      if (generation !== generationRef.current) return null
-      const message = errorMessage(reason)
+      if (gen !== refs.current.gen) return null
       console.warn('[conversation-config] load failed', { binding: normalizedBinding, reason })
-      setBoundSnapshot(null)
-      setBoundError({ bindingKey, message })
+      setBound({ key: bindingKey, snapshot: null, error: errText(reason) })
       return null
-    } finally {
-      if (generation === generationRef.current) setLoading(false)
-    }
+    } finally { if (gen === refs.current.gen) setLoading(false) }
   }, [bindingKey, normalizedBinding])
 
-  useEffect(() => {
-    savingRef.current = false
-    setSaving(false)
-    void reload()
-    return () => { generationRef.current += 1 }
-  }, [reload])
+  useEffect(() => { refs.current.saving = false; setSaving(false); void reload(); return () => { refs.current.gen += 1 } }, [reload])
 
   useEffect(() => {
     if (!bindingKey) return
-    const synchronize = (event: Event) => {
-      const detail = (event as CustomEvent<ConversationConfigUpdatedDetail>).detail
-      if (!detail || detail.source === source || detail.bindingKey !== bindingKey) return
-      setBoundSnapshot({ bindingKey, snapshot: detail.snapshot })
-      setBoundError(null)
+    const sync = (e: Event) => {
+      const d = (e as CustomEvent<UpdatedDetail>).detail
+      if (d && d.source !== source && d.bindingKey === bindingKey) setBound({ key: bindingKey, snapshot: d.snapshot, error: null })
     }
-    window.addEventListener(CONVERSATION_CONFIG_UPDATED_EVENT, synchronize)
-    return () => window.removeEventListener(CONVERSATION_CONFIG_UPDATED_EVENT, synchronize)
+    window.addEventListener(UPDATED_EVENT, sync)
+    return () => window.removeEventListener(UPDATED_EVENT, sync)
   }, [bindingKey, source])
 
   useEffect(() => {
-    // Settings can repair a failed load, but cannot dismiss a durable
-    // conversation's failed save before the user retries it.
-    if (snapshot !== null && snapshot.revision !== 0) return
-    if (snapshot === null && !error) return
+    if ((snapshot !== null && snapshot.revision !== 0) || (snapshot === null && !error)) return
     return subscribeSettingsTarget(GLOBAL_SETTINGS_TARGET, () => { void reload() })
   }, [error, reload, snapshot?.revision])
 
   const patch = useCallback(async (changes: ConversationConfigChanges) => {
-    if (!normalizedBinding || savingRef.current || !hasChanges(changes)) return false
-    let base = snapshot
-    if (!base) base = await reload()
-    if (!base || savingRef.current) return false
-
-    savingRef.current = true
-    setSaving(true)
-    setBoundError(null)
+    if (!normalizedBinding || refs.current.saving || !Object.values(changes).some((v) => v !== undefined)) return false
+    const base = snapshot ?? await reload()
+    if (!base || refs.current.saving) return false
+    refs.current.saving = true; setSaving(true)
+    setBound((cur) => (cur.key === bindingKey ? { ...cur, error: null } : cur))
     try {
       let next: ConversationConfigSnapshot
-      try {
-        next = await patchConversationConfig(normalizedBinding, changes, base.revision)
-      } catch (reason) {
-        // Applying an engine is an explicit review of one exact revision.
-        // A conflict must be shown, never silently retried against new state.
+      try { next = await patchConfig(normalizedBinding, changes, base.revision) }
+      catch (reason) {
         if (changes.runtime || !(reason instanceof APIError) || reason.status !== 409) throw reason
-        const latest = await fetchConversationConfig(normalizedBinding)
-        next = await patchConversationConfig(normalizedBinding, changes, latest.revision)
+        next = await patchConfig(normalizedBinding, changes, (await fetchConfig(normalizedBinding)).revision)
       }
-      setBoundSnapshot({ bindingKey, snapshot: next })
-      window.dispatchEvent(new CustomEvent<ConversationConfigUpdatedDetail>(CONVERSATION_CONFIG_UPDATED_EVENT, {
-        detail: { bindingKey, source, snapshot: next },
-      }))
+      setBound({ key: bindingKey, snapshot: next, error: null })
+      window.dispatchEvent(new CustomEvent<UpdatedDetail>(UPDATED_EVENT, { detail: { bindingKey, source, snapshot: next } }))
       return true
     } catch (reason) {
-      const message = errorMessage(reason)
+      const message = errText(reason)
       console.warn('[conversation-config] save failed', { binding: normalizedBinding, changes, reason })
-      // The conversation can be durable even if remembering the new default
-      // failed. Show its actual selection while retaining the save error.
-      try {
-        const current = await fetchConversationConfig(normalizedBinding)
-        setBoundSnapshot({ bindingKey, snapshot: current })
-      } catch (reloadError) {
-        console.warn('[conversation-config] reload after save failure failed', { binding: normalizedBinding, reloadError })
-      }
-      setBoundError({ bindingKey, message })
+      let latest = snapshot
+      try { latest = await fetchConfig(normalizedBinding) } catch (reloadError) { console.warn('[conversation-config] reload after save failure failed', { binding: normalizedBinding, reloadError }) }
+      setBound({ key: bindingKey, snapshot: latest, error: message })
       return false
     } finally {
-      savingRef.current = false
-      setSaving(false)
-      if (changes.runtime !== undefined || ((changes.profile_id !== undefined || changes.thinking_level !== undefined)
-        && (base.agent_kind === 'ide' || base.agent_kind === 'interactive_story'))) {
-        void queryClient.invalidateQueries({ queryKey: settingsQueryKeys.all, refetchType: 'all' })
-          .catch((reason) => console.warn('[conversation-config] refresh remembered selection settings failed', { reason }))
+      refs.current.saving = false; setSaving(false)
+      if (changes.runtime !== undefined || ((changes.profile_id !== undefined || changes.thinking_level !== undefined) && (base.agent_kind === 'ide' || base.agent_kind === 'interactive_story'))) {
+        void queryClient.invalidateQueries({ queryKey: settingsQueryKeys.all, refetchType: 'all' }).catch((reason) => console.warn('[conversation-config] refresh remembered selection settings failed', { reason }))
       }
     }
   }, [bindingKey, normalizedBinding, reload, snapshot, source])
 
-  return {
-    binding: normalizedBinding,
-    snapshot,
-    initialized: snapshot !== null,
-    loading: Boolean(normalizedBinding) && (loading || (snapshot === null && error === null)),
-    saving,
-    error,
-    patch,
-    reload,
-  }
-}
-
-export function conversationConfigBindingKey(binding: ConversationConfigBinding) {
-  return [
-    // Writing and AgentChat address the same product Session journal. Applying
-    // its runtime on Agents must also refresh an already open Writing composer.
-    binding.mode === 'writing' || binding.mode === 'agent_chat' ? 'project_conversation' : binding.mode,
-    binding.project_id ?? '',
-    binding.session_id ?? '',
-    binding.story_id ?? '',
-    binding.branch_id ?? '',
-    binding.origin ?? '',
-    binding.resource_id ?? '',
-    binding.run_id ?? '',
-  ].join('\u001f')
-}
-
-function normalizeBinding(binding: ConversationConfigBinding): ConversationConfigBinding {
-  return {
-    mode: binding.mode,
-    ...(binding.project_id?.trim() ? { project_id: binding.project_id.trim() } : {}),
-    ...(binding.session_id?.trim() ? { session_id: binding.session_id.trim() } : {}),
-    ...(binding.story_id?.trim() ? { story_id: binding.story_id.trim() } : {}),
-    ...(binding.branch_id?.trim() ? { branch_id: binding.branch_id.trim() } : {}),
-    ...(binding.origin?.trim() ? { origin: binding.origin.trim() } : {}),
-    ...(binding.resource_id?.trim() ? { resource_id: binding.resource_id.trim() } : {}),
-    ...(binding.run_id?.trim() ? { run_id: binding.run_id.trim() } : {}),
-  }
-}
-
-function hasChanges(changes: ConversationConfigChanges) {
-  return Object.values(changes).some((value) => value !== undefined)
-}
-
-function errorMessage(reason: unknown) {
-  return reason instanceof Error ? reason.message : String(reason || 'Unknown error')
+  return { binding: normalizedBinding, snapshot, initialized: snapshot !== null, loading: Boolean(normalizedBinding) && (loading || (snapshot === null && error === null)), saving, error, patch, reload }
 }

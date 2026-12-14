@@ -7,11 +7,9 @@ import type { AgentRuntimeKind, CustomAgentConfig } from '@/features/settings/ty
 import { cn } from '@/lib/utils'
 import { runtimeKindForContract } from './agent-registry'
 
-const BUILTIN_VALUE = '__builtin_agent__'
-const INHERIT_VALUE = '__inherit_agent__'
+const BUILTIN_VALUE = '__builtin_agent__', INHERIT_VALUE = '__inherit_agent__'
 const RUNTIME_TITLE_KEY: Record<AgentRuntimeKind, string> = {
-  general: 'agents.general.title', ide: 'agents.ide.title',
-  interactive_story: 'agents.interactiveStory.title', image: 'agents.image.title',
+  general: 'agents.general.title', ide: 'agents.ide.title', interactive_story: 'agents.interactiveStory.title', image: 'agents.image.title',
 }
 
 /** Selects one Agent instance without exposing runtime kinds as user-defined code. */
@@ -32,12 +30,7 @@ export function CustomAgentSelect({ projectId = '', runtimeKind, value, onValueC
   const selectedValue = value === undefined && inheritLabel ? INHERIT_VALUE : (value || BUILTIN_VALUE)
 
   return (
-    <Select
-      value={selectedValue}
-      onValueChange={(next) => onValueChange(next === INHERIT_VALUE ? undefined : next === BUILTIN_VALUE ? '' : next)}
-      disabled={disabled || query.isLoading}
-      onOpenChange={(open) => { if (open && compact) setTriggerWidth(triggerRef.current?.getBoundingClientRect().width) }}
-    >
+    <Select value={selectedValue} onValueChange={(next) => onValueChange(next === INHERIT_VALUE ? undefined : next === BUILTIN_VALUE ? '' : next)} disabled={disabled || query.isLoading} onOpenChange={(open) => { if (open && compact) setTriggerWidth(triggerRef.current?.getBoundingClientRect().width) }}>
       <SelectTrigger ref={triggerRef} size={size} className={cn(compact && 'nova-ui-compact', className)} aria-label={t('agents.custom.select')}><SelectValue /></SelectTrigger>
       <SelectContent className={cn(compact && 'min-w-0 rounded-[min(var(--radius-md),10px)]')} style={compact ? { width: triggerWidth, borderRadius: itemStyle?.borderRadius } : undefined}>
         <SelectGroup className="p-0">
@@ -51,6 +44,5 @@ export function CustomAgentSelect({ projectId = '', runtimeKind, value, onValueC
   )
 }
 
-export function customAgentsForRuntime(agents: CustomAgentConfig[] | undefined, runtimeKind: AgentRuntimeKind) {
-  return (agents ?? []).filter((a) => a.enabled !== false && runtimeKindForContract(a.contract) === runtimeKind && Boolean(a.id?.trim()) && Boolean(a.name?.trim()))
-}
+export const customAgentsForRuntime = (agents: CustomAgentConfig[] | undefined, runtimeKind: AgentRuntimeKind) =>
+  (agents ?? []).filter((a) => a.enabled !== false && runtimeKindForContract(a.contract) === runtimeKind && Boolean(a.id?.trim()) && Boolean(a.name?.trim()))

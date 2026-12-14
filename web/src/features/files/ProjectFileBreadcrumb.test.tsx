@@ -13,33 +13,15 @@ describe('ProjectFileSnapshotBreadcrumb', () => {
       name: 'assets',
       type: 'dir',
       children: [
-        {
-          name: 'archive',
-          type: 'dir',
-          children: [{ name: 'old.json', type: 'file' }],
-        },
-        {
-          name: 'runs',
-          type: 'dir',
-          children: [
-            { name: 'image.png', type: 'file' },
-            { name: 'meta.json', type: 'file' },
-          ],
-        },
+        { name: 'archive', type: 'dir', children: [{ name: 'old.json', type: 'file' }] },
+        { name: 'runs', type: 'dir', children: [{ name: 'image.png', type: 'file' }, { name: 'meta.json', type: 'file' }] },
       ],
     }])
 
-    render(
-      <ProjectFileSnapshotBreadcrumb
-        workspace="D:/Books/Background"
-        nodes={nodes}
-        selectedPath="assets/runs/meta.json"
-        onSelectFile={onSelectFile}
-      />,
-    )
-
+    render(<ProjectFileSnapshotBreadcrumb workspace="D:/Books/Background" nodes={nodes} selectedPath="assets/runs/meta.json" onSelectFile={onSelectFile} />)
     expect(screen.getByRole('button', { name: '浏览 Background' })).toBeVisible()
     expect(screen.getByRole('button', { name: '浏览 assets' })).toBeVisible()
+
     await user.click(screen.getByRole('button', { name: '浏览 runs' }))
     await waitFor(() => expect(fileTreeRow('assets/runs/')).toHaveAttribute('aria-expanded', 'true'))
     expect(fileTreeRow('assets/archive/')).toHaveAttribute('aria-expanded', 'false')
@@ -49,7 +31,6 @@ describe('ProjectFileSnapshotBreadcrumb', () => {
     await user.click(screen.getByRole('button', { name: '浏览 runs' }))
     await user.click(screen.getByRole('button', { name: '浏览 meta.json' }))
     await user.click(fileTreeRow('assets/runs/image.png'))
-
     await waitFor(() => expect(onSelectFile).toHaveBeenCalledWith('assets/runs/image.png'))
   })
 })

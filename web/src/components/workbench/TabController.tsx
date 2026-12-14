@@ -19,42 +19,29 @@ export type Tab =
   | { kind: 'lore'; pinned?: boolean }
   | { kind: 'subagent'; parentSessionId: string; sessionKey: string; title: string; returnTabKey: string | null; pinned?: never }
 
-export function tabKey(tab: Tab): string {
-  return tab.kind === 'file' ? `file:${tab.path}` : tab.kind === 'lore' ? 'lore' : WRITING_SUBAGENT_TAB_KEY
-}
+export const tabKey = (tab: Tab): string => (tab.kind === 'file' ? `file:${tab.path}` : tab.kind === 'lore' ? 'lore' : WRITING_SUBAGENT_TAB_KEY)
+export const orderTabs = (tabs: Tab[]) => orderPinnedTabs(tabs)
+export const setTabPinned = (tabs: Tab[], key: string, pinned: boolean): Tab[] =>
+  orderTabs(tabs.map((tab) => (tab.kind !== 'subagent' && tabKey(tab) === key ? { ...tab, pinned: pinned || undefined } : tab)))
 
 export function dedupeTabs(tabs: Tab[]): Tab[] {
   const seen = new Set<string>()
-  return tabs.filter((tab) => {
-    const key = tabKey(tab)
-    if (seen.has(key)) return false
-    seen.add(key)
-    return true
-  })
-}
-
-export const orderTabs = (tabs: Tab[]) => orderPinnedTabs(tabs)
-
-export function setTabPinned(tabs: Tab[], key: string, pinned: boolean): Tab[] {
-  return orderTabs(tabs.map((tab) => (tab.kind !== 'subagent' && tabKey(tab) === key ? { ...tab, pinned: pinned || undefined } : tab)))
+  return tabs.filter((tab) => { const k = tabKey(tab); if (seen.has(k)) return false; seen.add(k); return true })
 }
 
 export function reorderTabs(tabs: Tab[], sourceKey: string, targetKey: string): Tab[] {
-  const from = tabs.findIndex((tab) => tabKey(tab) === sourceKey)
-  const to = tabs.findIndex((tab) => tabKey(tab) === targetKey)
+  const from = tabs.findIndex((t) => tabKey(t) === sourceKey), to = tabs.findIndex((t) => tabKey(t) === targetKey)
   if (from < 0 || to < 0 || from === to) return tabs
   const next = [...tabs]
-  const [source] = next.splice(from, 1)
-  next.splice(to, 0, source)
+  next.splice(to, 0, next.splice(from, 1)[0])
   return orderTabs(next)
 }
 
 export function enforceTabLimit(tabs: Tab[], protectedKey: string | null, max: number, activations: Map<string, number>): Tab[] {
   let current = orderTabs(dedupeTabs(tabs))
   if (max >= 1) {
-    while (current.filter((tab) => tab.kind !== 'subagent').length > max) {
-      let victim: string | null = null
-      let lowest = Infinity
+    while (current.filter((t) => t.kind !== 'subagent').length > max) {
+      let victim: string | null = null, lowest = Infinity
       for (const tab of current) {
         if (tab.kind === 'subagent' || tab.pinned) continue
         const key = tabKey(tab)
@@ -63,73 +50,48 @@ export function enforceTabLimit(tabs: Tab[], protectedKey: string | null, max: n
         if (score < lowest) { lowest = score; victim = key }
       }
       if (!victim) break
-      current = current.filter((tab) => tabKey(tab) !== victim)
+      current = current.filter((t) => tabKey(t) !== victim)
       activations.delete(victim)
     }
   }
-  return current.length === tabs.length && current.every((tab, index) => tab === tabs[index]) ? tabs : current
+  return current.length === tabs.length && current.every((t, i) => t === tabs[i]) ? tabs : current
 }
 
-function formatTabLabel(tab: Tab, summary: WorkspaceSummary | null, loreLabel: string): string {
-  if (tab.kind === 'lore') return loreLabel
-  if (tab.kind === 'subagent') return tab.title
-  return summary?.chapters?.find((chapter) => chapter.path === tab.path)?.display_title || tab.path.split('/').pop() || tab.path
-}
+const formatTabLabel = (tab: Tab, summary: WorkspaceSummary | null, loreLabel: string): string =>
+  tab.kind === 'lore' ? loreLabel : tab.kind === 'subagent' ? tab.title : summary?.chapters?.find((c) => c.path === tab.path)?.display_title || tab.path.split('/').pop() || tab.path
 
 export function readTabsFor(workspace: string): Tab[] {
   if (typeof window === 'undefined' || !workspace) return []
   try {
     const parsed = JSON.parse(window.localStorage.getItem(TABS_STORAGE_PREFIX + workspace) || 'null')
     if (!Array.isArray(parsed)) return []
-    const tabs = parsed.flatMap((item): Tab[] => {
+    return orderTabs(dedupeTabs(parsed.flatMap((item): Tab[] => {
       if (item && typeof item === 'object') {
         const pinned = item.pinned === true ? true : undefined
         if (item.kind === 'file' && typeof item.path === 'string') return [{ kind: 'file', path: item.path, pinned }]
         if (item.kind === 'lore') return [{ kind: 'lore', pinned }]
       }
       return typeof item === 'string' ? [{ kind: 'file', path: item }] : []
-    })
-    return orderTabs(dedupeTabs(tabs))
-  } catch {
-    return []
-  }
+    })))
+  } catch { return [] }
 }
 
-export function readActiveTabKeyFor(workspace: string): string | null {
-  return typeof window === 'undefined' || !workspace ? null : window.localStorage.getItem(ACTIVE_TAB_STORAGE_PREFIX + workspace)
-}
-
-export function persistTabsFor(workspace: string, tabs: Tab[]) {
-  if (typeof window !== 'undefined' && workspace) {
-    window.localStorage.setItem(TABS_STORAGE_PREFIX + workspace, JSON.stringify(tabs.filter((tab) => tab.kind !== 'subagent')))
-  }
-}
-
-export function persistActiveTabKeyFor(workspace: string, activeTabKey: string | null) {
+export const readActiveTabKeyFor = (workspace: string): string | null => typeof window === 'undefined' || !workspace ? null : window.localStorage.getItem(ACTIVE_TAB_STORAGE_PREFIX + workspace)
+export const persistTabsFor = (workspace: string, tabs: Tab[]) => { if (typeof window !== 'undefined' && workspace) window.localStorage.setItem(TABS_STORAGE_PREFIX + workspace, JSON.stringify(tabs.filter((t) => t.kind !== 'subagent'))) }
+export const persistActiveTabKeyFor = (workspace: string, activeTabKey: string | null) => {
   if (typeof window === 'undefined' || !workspace) return
   if (activeTabKey) window.localStorage.setItem(ACTIVE_TAB_STORAGE_PREFIX + workspace, activeTabKey)
   else window.localStorage.removeItem(ACTIVE_TAB_STORAGE_PREFIX + workspace)
 }
 
-interface TabControllerProps {
-  tabs: Tab[]
-  activeTabKey: string | null
-  summary: WorkspaceSummary | null
-  actions?: ReactNode
-  onActivateTab: (tab: Tab) => void
-  onCloseTab: (tab: Tab) => void
-  onTogglePin: (tab: Tab) => void
-  onMoveTab: (sourceKey: string, targetKey: string) => void
-  onOpenInReference?: (tab: Tab) => void
-}
-
-export function TabController({ tabs, activeTabKey, summary, actions, onActivateTab, onCloseTab, onTogglePin, onMoveTab, onOpenInReference }: TabControllerProps) {
+export function TabController({ tabs, activeTabKey, summary, actions, onActivateTab, onCloseTab, onTogglePin, onMoveTab, onOpenInReference }: {
+  tabs: Tab[]; activeTabKey: string | null; summary: WorkspaceSummary | null; actions?: ReactNode
+  onActivateTab: (tab: Tab) => void; onCloseTab: (tab: Tab) => void; onTogglePin: (tab: Tab) => void
+  onMoveTab: (sourceKey: string, targetKey: string) => void; onOpenInReference?: (tab: Tab) => void
+}) {
   const { t } = useTranslation()
   const isMobile = useIsMobile()
-  const activateTabKey = (key: string) => {
-    const tab = tabs.find((candidate) => tabKey(candidate) === key)
-    if (tab && key !== activeTabKey) onActivateTab(tab)
-  }
+  const activateTabKey = (key: string) => { const tab = tabs.find((c) => tabKey(c) === key); if (tab && key !== activeTabKey) onActivateTab(tab) }
 
   if (isMobile) {
     if (!tabs.length) return null
@@ -137,10 +99,7 @@ export function TabController({ tabs, activeTabKey, summary, actions, onActivate
     const activeTab = tabs[activeIndex]
     return (
       <WorkbenchTabStrip
-        value={activeTabKey ?? ''}
-        onValueChange={activateTabKey}
-        tabVariant="line"
-        endActionsVariant="inline"
+        value={activeTabKey ?? ''} onValueChange={activateTabKey} tabVariant="line" endActionsVariant="inline"
         endActions={activeTab && (
           <DropdownMenu>
             <DropdownMenuTrigger asChild><Button variant="ghost" size="icon" aria-label={t('tab.actions')}><Ellipsis /></Button></DropdownMenuTrigger>
@@ -149,7 +108,7 @@ export function TabController({ tabs, activeTabKey, summary, actions, onActivate
               <DropdownMenuSeparator />
               <DropdownMenuGroup>
                 {activeTab.kind !== 'subagent' && <DropdownMenuItem onSelect={() => onTogglePin(activeTab)}>{activeTab.pinned ? <PinOff /> : <Pin />}{t(activeTab.pinned ? 'tab.unpin' : 'tab.pin')}</DropdownMenuItem>}
-                {activeTab.kind === 'file' && onOpenInReference ? <DropdownMenuItem onSelect={() => onOpenInReference(activeTab)}><Columns2 />{t('tab.openInReference')}</DropdownMenuItem> : null}
+                {activeTab.kind === 'file' && onOpenInReference && <DropdownMenuItem onSelect={() => onOpenInReference(activeTab)}><Columns2 />{t('tab.openInReference')}</DropdownMenuItem>}
                 <DropdownMenuItem disabled={activeIndex === 0 || !!tabs[activeIndex - 1]?.pinned !== !!activeTab.pinned} onSelect={() => onMoveTab(activeTabKey!, tabKey(tabs[activeIndex - 1]))}><ArrowLeft />{t('tab.moveLeft')}</DropdownMenuItem>
                 <DropdownMenuItem disabled={activeIndex === tabs.length - 1 || !!tabs[activeIndex + 1]?.pinned !== !!activeTab.pinned} onSelect={() => onMoveTab(activeTabKey!, tabKey(tabs[activeIndex + 1]))}><ArrowRight />{t('tab.moveRight')}</DropdownMenuItem>
               </DropdownMenuGroup>
@@ -162,8 +121,7 @@ export function TabController({ tabs, activeTabKey, summary, actions, onActivate
         {tabs.map((tab) => (
           <TabsTrigger key={tabKey(tab)} value={tabKey(tab)} className="h-full min-w-28 max-w-52 flex-none gap-2 rounded-none px-3 after:!bottom-0">
             {tab.kind === 'lore' ? <BookMarked /> : tab.kind === 'subagent' ? <Bot /> : null}
-            <span className="truncate">{formatTabLabel(tab, summary, t('tab.lore'))}</span>
-            {tab.pinned && <Pin className="size-3" />}
+            <span className="truncate">{formatTabLabel(tab, summary, t('tab.lore'))}</span>{tab.pinned && <Pin className="size-3" />}
           </TabsTrigger>
         ))}
       </WorkbenchTabStrip>
@@ -174,34 +132,22 @@ export function TabController({ tabs, activeTabKey, summary, actions, onActivate
     <WorkbenchTabDragContext onDragEnd={({ active, over }) => { if (over && active.id !== over.id) onMoveTab(String(active.id), String(over.id)) }}>
       <SortableContext items={tabs.map(tabKey)} strategy={horizontalListSortingStrategy}>
         <WorkbenchTabStrip value={activeTabKey ?? ''} onValueChange={activateTabKey} endActions={actions}>
-          {tabs.length === 0 ? (
-            <div className="flex h-full items-center px-3 text-[var(--nova-text-faint)]">{t('tab.empty')}</div>
-          ) : tabs.map((tab) => {
-            const key = tabKey(tab)
-            const label = formatTabLabel(tab, summary, t('tab.lore'))
-            const icon = tab.kind === 'lore'
-              ? <BookMarked className="size-3.5 text-emerald-500" />
-              : tab.kind === 'subagent' ? <Bot className="size-3.5 text-[var(--nova-text-muted)]" /> : undefined
+          {tabs.length === 0 ? <div className="flex h-full items-center px-3 text-[var(--nova-text-faint)]">{t('tab.empty')}</div> : tabs.map((tab) => {
+            const key = tabKey(tab), label = formatTabLabel(tab, summary, t('tab.lore'))
+            const icon = tab.kind === 'lore' ? <BookMarked className="size-3.5 text-emerald-500" /> : tab.kind === 'subagent' ? <Bot className="size-3.5 text-[var(--nova-text-muted)]" /> : undefined
             return (
               <WorkbenchDocumentTab
-                key={key}
-                sortableId={key}
-                value={key}
-                label={label}
-                icon={icon}
-                pinned={tab.pinned}
-                closeLabel={t('tab.close', { label })}
-                menuClassName="min-w-40"
-                onClose={() => onCloseTab(tab)}
+                key={key} sortableId={key} value={key} label={label} icon={icon} pinned={tab.pinned}
+                closeLabel={t('tab.close', { label })} menuClassName="min-w-40" onClose={() => onCloseTab(tab)}
                 menuContent={(
                   <>
-                    {tab.kind !== 'subagent' ? (
+                    {tab.kind !== 'subagent' && (
                       <>
                         <ContextMenuItem onSelect={() => onTogglePin(tab)}>{tab.pinned ? <PinOff /> : <Pin />}{t(tab.pinned ? 'tab.unpin' : 'tab.pin')}</ContextMenuItem>
-                        {tab.kind === 'file' && onOpenInReference ? <ContextMenuItem onSelect={() => onOpenInReference(tab)}><Columns2 />{t('tab.openInReference')}</ContextMenuItem> : null}
+                        {tab.kind === 'file' && onOpenInReference && <ContextMenuItem onSelect={() => onOpenInReference(tab)}><Columns2 />{t('tab.openInReference')}</ContextMenuItem>}
                         <ContextMenuSeparator />
                       </>
-                    ) : null}
+                    )}
                     <ContextMenuItem onSelect={() => onCloseTab(tab)}>{t('common.close')}</ContextMenuItem>
                   </>
                 )}

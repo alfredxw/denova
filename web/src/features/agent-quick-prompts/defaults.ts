@@ -2,20 +2,8 @@ import type { TFunction } from 'i18next'
 import type { AgentQuickPromptSettings } from '@/features/settings/types'
 
 export type AgentQuickPromptScope =
-  | 'writing'
-  | 'skills'
-  | 'agents'
-  | 'automation'
-  | 'lore'
-  | 'extensions'
-  | 'preset-teller'
-  | 'preset-event'
-  | 'preset-rule'
-  | 'preset-actor-state'
-  | 'preset-director'
-  | 'preset-image'
-
-type PresetQuickPromptScope = Extract<AgentQuickPromptScope, `preset-${string}`>
+  | 'writing' | 'skills' | 'agents' | 'automation' | 'lore' | 'extensions'
+  | 'preset-teller' | 'preset-event' | 'preset-rule' | 'preset-actor-state' | 'preset-director' | 'preset-image'
 
 export interface AgentQuickPromptDefaults {
   title: string
@@ -23,78 +11,49 @@ export interface AgentQuickPromptDefaults {
   prompts: AgentQuickPromptSettings[]
 }
 
-export function agentQuickPromptDefaults(
-  t: TFunction,
-  scope: AgentQuickPromptScope,
-): AgentQuickPromptDefaults {
-  // Quick prompts become user-visible drafts, so their names and content follow the user's language.
-  // The selected writing Skill owns file layout and execution workflow.
-  if (scope === 'writing') {
-    return {
-      title: t('chat.quickActions'),
-      scopeLabel: t('chat.quick.scope.writing'),
-      prompts: [
-        ['writing-next-group', 'chat.quick.nextGroup', 'chat.quick.nextGroupPrompt'],
-        ['writing-next-chapter', 'chat.quick.writeNextChapter', 'chat.quick.writeNextChapterPrompt'],
-        ['writing-brainstorm', 'chat.quick.brainstorm', 'chat.quick.brainstormPrompt'],
-        ['writing-humanize', 'chat.quick.humanize', 'chat.quick.humanizePrompt'],
-        ['writing-align-style', 'chat.quick.alignStyle', 'chat.quick.alignStylePrompt'],
-        ['writing-review', 'chat.quick.reviewChapter', 'chat.quick.reviewChapterPrompt'],
-      ].map(([id, nameKey, promptKey]) => quickPrompt(id, t(nameKey), t(promptKey))),
-    }
-  }
+const WRITING_ITEMS = [
+  ['writing-next-group', 'chat.quick.nextGroup'],
+  ['writing-next-chapter', 'chat.quick.writeNextChapter'],
+  ['writing-brainstorm', 'chat.quick.brainstorm'],
+  ['writing-humanize', 'chat.quick.humanize'],
+  ['writing-align-style', 'chat.quick.alignStyle'],
+  ['writing-review', 'chat.quick.reviewChapter'],
+] as const
 
-  if (isPresetQuickPromptScope(scope)) {
-    const resource = t(`chat.quick.scope.${scope}`)
+const CONFIG_GROUPS: Record<Exclude<AgentQuickPromptScope, 'writing' | `preset-${string}`>, readonly (readonly [string, string])[]> = {
+  extensions: [['develop', 'platform.quickDevelop'], ['repair', 'platform.quickRepair'], ['check', 'platform.quickCheck']],
+  skills: [['create', 'chat.quick.config.skills.create'], ['improve', 'chat.quick.config.skills.improve'], ['review', 'chat.quick.config.skills.review']],
+  agents: [['purpose', 'chat.quick.config.agents.purpose'], ['capabilities', 'chat.quick.config.agents.capabilities'], ['review', 'chat.quick.config.agents.review']],
+  automation: [['create', 'chat.quick.config.automation.create'], ['schedule', 'chat.quick.config.automation.schedule'], ['review', 'chat.quick.config.automation.review']],
+  lore: [['complete', 'chat.quick.config.lore.complete'], ['conflicts', 'chat.quick.config.lore.conflicts'], ['organize', 'chat.quick.config.lore.organize']],
+}
+
+const makePrompt = (id: string, name: string, prompt: string): AgentQuickPromptSettings => ({
+  id, name, prompt, behavior: 'fill', enabled: true,
+})
+
+export function agentQuickPromptDefaults(t: TFunction, scope: AgentQuickPromptScope): AgentQuickPromptDefaults {
+  // Quick prompts become user-visible drafts, so their names and content follow the user's language.
+  const scopeLabel = t(`chat.quick.scope.${scope}`)
+  if (scope === 'writing') {
+    return { title: t('chat.quickActions'), scopeLabel, prompts: WRITING_ITEMS.map(([id, key]) => makePrompt(id, t(key), t(`${key}Prompt`))) }
+  }
+  if (scope.startsWith('preset-')) {
+    const actions = ['create', 'improve', 'review'] as const
     return {
       title: t('chat.quickConfig'),
-      scopeLabel: resource,
-      prompts: [
-        quickPrompt(`${scope}-create`, t('chat.quick.config.createPreset', { resource }), t('chat.quick.config.createPresetPrompt', { resource })),
-        quickPrompt(`${scope}-improve`, t('chat.quick.config.improvePreset', { resource }), t('chat.quick.config.improvePresetPrompt', { resource })),
-        quickPrompt(`${scope}-review`, t('chat.quick.config.reviewPreset', { resource }), t('chat.quick.config.reviewPresetPrompt', { resource })),
-      ],
+      scopeLabel,
+      prompts: actions.map((action) => makePrompt(
+        `${scope}-${action}`,
+        t(`chat.quick.config.${action}Preset`, { resource: scopeLabel }),
+        t(`chat.quick.config.${action}PresetPrompt`, { resource: scopeLabel }),
+      )),
     }
   }
-
-  const groups: Record<Exclude<AgentQuickPromptScope, 'writing' | `preset-${string}`>, Array<[string, string, string]>> = {
-    extensions: [
-      ['extensions-develop', 'platform.quickDevelop', 'platform.quickDevelopPrompt'],
-      ['extensions-repair', 'platform.quickRepair', 'platform.quickRepairPrompt'],
-      ['extensions-check', 'platform.quickCheck', 'platform.quickCheckPrompt'],
-    ],
-    skills: [
-      ['skills-create', 'chat.quick.config.skills.create', 'chat.quick.config.skills.createPrompt'],
-      ['skills-improve', 'chat.quick.config.skills.improve', 'chat.quick.config.skills.improvePrompt'],
-      ['skills-review', 'chat.quick.config.skills.review', 'chat.quick.config.skills.reviewPrompt'],
-    ],
-    agents: [
-      ['agents-purpose', 'chat.quick.config.agents.purpose', 'chat.quick.config.agents.purposePrompt'],
-      ['agents-capabilities', 'chat.quick.config.agents.capabilities', 'chat.quick.config.agents.capabilitiesPrompt'],
-      ['agents-review', 'chat.quick.config.agents.review', 'chat.quick.config.agents.reviewPrompt'],
-    ],
-    automation: [
-      ['automation-create', 'chat.quick.config.automation.create', 'chat.quick.config.automation.createPrompt'],
-      ['automation-schedule', 'chat.quick.config.automation.schedule', 'chat.quick.config.automation.schedulePrompt'],
-      ['automation-review', 'chat.quick.config.automation.review', 'chat.quick.config.automation.reviewPrompt'],
-    ],
-    lore: [
-      ['lore-complete', 'chat.quick.config.lore.complete', 'chat.quick.config.lore.completePrompt'],
-      ['lore-conflicts', 'chat.quick.config.lore.conflicts', 'chat.quick.config.lore.conflictsPrompt'],
-      ['lore-organize', 'chat.quick.config.lore.organize', 'chat.quick.config.lore.organizePrompt'],
-    ],
-  }
+  const items = CONFIG_GROUPS[scope as keyof typeof CONFIG_GROUPS]
   return {
     title: t('chat.quickConfig'),
-    scopeLabel: t(`chat.quick.scope.${scope}`),
-    prompts: groups[scope].map(([id, nameKey, promptKey]) => quickPrompt(id, t(nameKey), t(promptKey))),
+    scopeLabel,
+    prompts: items.map(([suffix, key]) => makePrompt(`${scope}-${suffix}`, t(key), t(`${key}Prompt`))),
   }
-}
-
-function isPresetQuickPromptScope(scope: AgentQuickPromptScope): scope is PresetQuickPromptScope {
-  return scope.startsWith('preset-')
-}
-
-function quickPrompt(id: string, name: string, prompt: string): AgentQuickPromptSettings {
-  return { id, name, prompt, behavior: 'fill', enabled: true }
 }

@@ -21,36 +21,23 @@ import { loreImageURL, type LoreItem, type WorkspaceSummary } from '@/lib/api'
 import type { ProjectFileDocument } from '@/lib/api-client/project-files'
 import { workspaceFileKind } from '@/lib/workspace-file-kind'
 import { ImageFilePreview } from './ImageFilePreview'
-import {
-  canGoBackInReference, canGoForwardInReference, currentReferenceTarget, sameReferenceTarget,
-  type WritingReferencePaneState, type WritingReferenceTarget,
-} from './reference-pane-state'
+import { canGoBackInReference, canGoForwardInReference, currentReferenceTarget, sameReferenceTarget, type ReferenceFileLoadStatus, type WritingReferencePaneState, type WritingReferenceTarget } from './reference-pane-state'
 import type { Tab } from './TabController'
 
-export type ReferenceFileLoadStatus = 'idle' | 'loading' | 'ready' | 'missing' | 'error'
-
+export type { ReferenceFileLoadStatus }
 export interface WritingReferencePaneProps {
-  projectId: string
-  state: WritingReferencePaneState
-  selectedFile: string | null
-  tabs: readonly Tab[]
-  summary: WorkspaceSummary | null
-  loreItems: readonly LoreItem[]
-  fileDocument: ProjectFileDocument | null
-  fileLoadStatus: ReferenceFileLoadStatus
-  onOpenTarget: (target: WritingReferenceTarget) => void
-  onNavigateHistory: (direction: -1 | 1) => void
-  onSwapWithPrimary: (target: WritingReferenceTarget) => void | Promise<void>
-  onClose: () => void
-  onRetryFileLoad: (path: string) => void
-  onReferenceFile?: (path: string) => void
-  onReferenceLoreItem?: (itemId: string) => void
-  hideCloseButton?: boolean
+  projectId: string; state: WritingReferencePaneState; selectedFile: string | null; tabs: readonly Tab[]
+  summary: WorkspaceSummary | null; loreItems: readonly LoreItem[]; fileDocument: ProjectFileDocument | null
+  fileLoadStatus: ReferenceFileLoadStatus; onOpenTarget: (target: WritingReferenceTarget) => void
+  onNavigateHistory: (direction: -1 | 1) => void; onSwapWithPrimary: (target: WritingReferenceTarget) => void | Promise<void>
+  onClose: () => void; onRetryFileLoad: (path: string) => void; onReferenceFile?: (path: string) => void
+  onReferenceLoreItem?: (itemId: string) => void; hideCloseButton?: boolean
 }
 
 type QuickEntry = { key: string; label: string; subtitle: string; target: WritingReferenceTarget }
+const BTN_CLS = 'text-[var(--nova-text-muted)] hover:bg-[var(--nova-hover)] hover:text-[var(--nova-text)] disabled:opacity-35'
 
-function targetDisplayLabel(target: WritingReferenceTarget | null, summary: WorkspaceSummary | null, loreItems: readonly LoreItem[], t: (key: string) => string): string {
+function targetLabel(target: WritingReferenceTarget | null, summary: WorkspaceSummary | null, loreItems: readonly LoreItem[], t: (key: string) => string): string {
   if (!target) return t('workbench.referencePane.selectTarget')
   if (target.kind === 'lore-item') return loreItems.find((c) => c.id === target.itemId)?.name || target.itemId
   if (summary?.outline?.path === target.path) return summary.outline.title || t('command.doc.outline')
@@ -58,61 +45,29 @@ function targetDisplayLabel(target: WritingReferenceTarget | null, summary: Work
   const plan = summary?.chapter_plans?.find((c) => c.path === target.path)
   if (plan) return plan.title || target.path.split('/').pop() || target.path
   const chapter = summary?.chapters?.find((c) => c.path === target.path)
-  if (chapter) return chapter.display_title || chapter.file_name
-  return target.path.split('/').pop() || target.path
-}
-
-function ReferenceEmpty({ icon, title, action, onAction }: { icon: ReactNode; title: string; action: ReactNode; onAction: () => void }) {
-  return (
-    <Empty className="h-full border-0">
-      <EmptyHeader>
-        <EmptyMedia variant="icon">{icon}</EmptyMedia>
-        <EmptyTitle className="text-sm">{title}</EmptyTitle>
-      </EmptyHeader>
-      <EmptyContent>
-        <Button type="button" variant="outline" size="sm" onClick={onAction}>{action}</Button>
-      </EmptyContent>
-    </Empty>
-  )
+  return chapter ? chapter.display_title || chapter.file_name : target.path.split('/').pop() || target.path
 }
 
 /** Read-only side-by-side reference pane for outlines, chapters, assets, and Lore entries. */
 export const WritingReferencePane = memo(function WritingReferencePane({
   projectId, state, selectedFile, tabs, summary, loreItems, fileDocument, fileLoadStatus,
-  onOpenTarget, onNavigateHistory, onSwapWithPrimary, onClose, onRetryFileLoad,
-  onReferenceFile, onReferenceLoreItem, hideCloseButton = false,
+  onOpenTarget, onNavigateHistory, onSwapWithPrimary, onClose, onRetryFileLoad, onReferenceFile, onReferenceLoreItem, hideCloseButton = false,
 }: WritingReferencePaneProps) {
   const { t } = useTranslation()
   const [pickerOpen, setPickerOpen] = useState(false)
   const categories = useOptionalLoreCategories(projectId)
-
   const target = currentReferenceTarget(state)
-  const label = targetDisplayLabel(target, summary, loreItems, t)
-  const activeLoreItem = useMemo(
-    () => (target?.kind === 'lore-item' ? loreItems.find((item) => item.id === target.itemId) ?? null : null),
-    [loreItems, target],
-  )
+  const activeLoreItem = useMemo(() => (target?.kind === 'lore-item' ? loreItems.find((i) => i.id === target.itemId) ?? null : null), [loreItems, target])
 
   const fileGroups = useMemo(() => {
-    const planning: QuickEntry[] = []
-    if (summary?.outline) planning.push({ key: `plan:${summary.outline.path}`, label: summary.outline.title || t('command.doc.outline'), subtitle: summary.outline.path, target: { kind: 'file', path: summary.outline.path } })
-    if (summary?.ideas) planning.push({ key: `plan:${summary.ideas.path}`, label: summary.ideas.title || t('command.doc.ideas'), subtitle: summary.ideas.path, target: { kind: 'file', path: summary.ideas.path } })
-    for (const plan of summary?.chapter_plans ?? []) {
-      planning.push({ key: `plan:${plan.path}`, label: plan.title || plan.path.split('/').pop() || plan.path, subtitle: plan.path, target: { kind: 'file', path: plan.path } })
-    }
-    const seen = new Set(planning.map((e) => (e.target.kind === 'file' ? e.target.path : '')))
-    const openFiles: QuickEntry[] = []
-    for (const tab of tabs) {
-      if (tab.kind !== 'file' || seen.has(tab.path)) continue
-      seen.add(tab.path)
-      openFiles.push({ key: `tab:${tab.path}`, label: targetDisplayLabel({ kind: 'file', path: tab.path }, summary, loreItems, t), subtitle: tab.path, target: { kind: 'file', path: tab.path } })
-    }
-    const chapters: QuickEntry[] = []
-    for (const ch of summary?.chapters ?? []) {
-      if (seen.has(ch.path)) continue
-      seen.add(ch.path)
-      chapters.push({ key: `ch:${ch.path}`, label: ch.display_title || ch.file_name, subtitle: ch.volume || ch.path, target: { kind: 'file', path: ch.path } })
-    }
+    const seen = new Set<string>()
+    const add = (list: QuickEntry[], prefix: string, path: string, label: string, subtitle = path) => { if (!seen.has(path)) { seen.add(path); list.push({ key: `${prefix}:${path}`, label, subtitle, target: { kind: 'file', path } }) } }
+    const planning: QuickEntry[] = [], openFiles: QuickEntry[] = [], chapters: QuickEntry[] = []
+    if (summary?.outline) add(planning, 'plan', summary.outline.path, summary.outline.title || t('command.doc.outline'))
+    if (summary?.ideas) add(planning, 'plan', summary.ideas.path, summary.ideas.title || t('command.doc.ideas'))
+    for (const p of summary?.chapter_plans ?? []) add(planning, 'plan', p.path, p.title || p.path.split('/').pop() || p.path)
+    for (const tab of tabs) if (tab.kind === 'file') add(openFiles, 'tab', tab.path, targetLabel({ kind: 'file', path: tab.path }, summary, loreItems, t))
+    for (const ch of summary?.chapters ?? []) add(chapters, 'ch', ch.path, ch.display_title || ch.file_name, ch.volume || ch.path)
     return [
       { heading: t('workbench.referencePane.groupPlanning'), entries: planning, markCurrent: true },
       { heading: t('workbench.referencePane.groupOpenTabs'), entries: openFiles, markCurrent: false },
@@ -120,34 +75,27 @@ export const WritingReferencePane = memo(function WritingReferencePane({
     ]
   }, [loreItems, summary, t, tabs])
 
-  const selectFromPicker = (next: WritingReferenceTarget) => { setPickerOpen(false); onOpenTarget(next) }
-  const openReferencedLoreName = (name: string) => {
-    const matched = loreItems.find((item) => loreNameKey(item.name) === loreNameKey(name))
-    if (matched) onOpenTarget({ kind: 'lore-item', itemId: matched.id })
-  }
-  const referenceAction = target?.kind === 'file' && onReferenceFile
-    ? () => onReferenceFile(target.path)
-    : target?.kind === 'lore-item' && activeLoreItem && onReferenceLoreItem
-      ? () => onReferenceLoreItem(activeLoreItem.id)
-      : null
-  const iconButtonClass = 'text-[var(--nova-text-muted)] hover:bg-[var(--nova-hover)] hover:text-[var(--nova-text)] disabled:opacity-35'
+  const select = (next: WritingReferenceTarget) => { setPickerOpen(false); onOpenTarget(next) }
+  const openLoreName = (name: string) => { const m = loreItems.find((i) => loreNameKey(i.name) === loreNameKey(name)); if (m) onOpenTarget({ kind: 'lore-item', itemId: m.id }) }
+  const referenceAction = target?.kind === 'file' && onReferenceFile ? () => onReferenceFile(target.path)
+    : target?.kind === 'lore-item' && activeLoreItem && onReferenceLoreItem ? () => onReferenceLoreItem(activeLoreItem.id) : null
+  const loreImage = activeLoreItem ? loreImageURL(projectId, activeLoreItem) : null
+  const emptyView = (icon: ReactNode, title: string, action: ReactNode = t('workbench.referencePane.selectTarget'), onAction = () => setPickerOpen(true)) => (
+    <Empty className="h-full border-0"><EmptyHeader><EmptyMedia variant="icon">{icon}</EmptyMedia><EmptyTitle className="text-sm">{title}</EmptyTitle></EmptyHeader><EmptyContent><Button type="button" variant="outline" size="sm" onClick={onAction}>{action}</Button></EmptyContent></Empty>
+  )
 
   return (
     <section data-testid="writing-reference-pane" aria-label={t('workbench.referencePane.title')} className="flex h-full min-h-0 min-w-0 flex-col bg-[var(--nova-surface)] text-[var(--nova-text)]">
       <TooltipProvider>
         <header className="flex h-9 shrink-0 items-center justify-between gap-1.5 border-b border-[var(--nova-border-soft)] bg-[var(--nova-surface)] px-2">
           <div className="flex min-w-0 flex-1 items-center gap-0.5">
-            <TooltipIconButton label={t('workbench.referencePane.back')} size="icon-xs" tooltipSide="bottom" useTooltipProvider={false} disabled={!canGoBackInReference(state)} onClick={() => onNavigateHistory(-1)} className={iconButtonClass}>
-              <ChevronLeft className="h-3.5 w-3.5" />
-            </TooltipIconButton>
-            <TooltipIconButton label={t('workbench.referencePane.forward')} size="icon-xs" tooltipSide="bottom" useTooltipProvider={false} disabled={!canGoForwardInReference(state)} onClick={() => onNavigateHistory(1)} className={iconButtonClass}>
-              <ChevronRight className="h-3.5 w-3.5" />
-            </TooltipIconButton>
+            <TooltipIconButton label={t('workbench.referencePane.back')} size="icon-xs" tooltipSide="bottom" useTooltipProvider={false} disabled={!canGoBackInReference(state)} onClick={() => onNavigateHistory(-1)} className={BTN_CLS}><ChevronLeft className="h-3.5 w-3.5" /></TooltipIconButton>
+            <TooltipIconButton label={t('workbench.referencePane.forward')} size="icon-xs" tooltipSide="bottom" useTooltipProvider={false} disabled={!canGoForwardInReference(state)} onClick={() => onNavigateHistory(1)} className={BTN_CLS}><ChevronRight className="h-3.5 w-3.5" /></TooltipIconButton>
             <Popover open={pickerOpen} onOpenChange={setPickerOpen}>
               <PopoverTrigger asChild>
                 <button type="button" data-testid="reference-pane-picker" className="ml-0.5 flex h-6 min-w-0 max-w-[220px] items-center gap-1.5 rounded-[var(--nova-radius)] border border-[var(--nova-border-soft)] bg-[var(--nova-surface-2)] px-2 text-xs font-medium text-[var(--nova-text)] transition-colors hover:border-[var(--nova-border)] hover:bg-[var(--nova-hover)]">
                   {target?.kind === 'lore-item' ? <BookMarked className="h-3 w-3 shrink-0 text-emerald-500" /> : <FileText className="h-3 w-3 shrink-0 text-[var(--nova-text-faint)]" />}
-                  <span className="min-w-0 flex-1 truncate text-left">{label}</span>
+                  <span className="min-w-0 flex-1 truncate text-left">{targetLabel(target, summary, loreItems, t)}</span>
                   <ChevronDown className="h-3 w-3 shrink-0 text-[var(--nova-text-faint)]" />
                 </button>
               </PopoverTrigger>
@@ -156,130 +104,79 @@ export const WritingReferencePane = memo(function WritingReferencePane({
                   <CommandInput placeholder={t('workbench.referencePane.searchPlaceholder')} />
                   <CommandList className="max-h-72">
                     <CommandEmpty>{t('command.empty')}</CommandEmpty>
-                    {fileGroups.map((group) => group.entries.length > 0 ? (
+                    {fileGroups.map((group) => group.entries.length > 0 && (
                       <CommandGroup key={group.heading} heading={group.heading}>
                         {group.entries.map((entry) => (
-                          <CommandItem key={entry.key} value={`${entry.label} ${entry.subtitle}`} onSelect={() => selectFromPicker(entry.target)}>
-                            <FileText className="h-3.5 w-3.5 text-[var(--nova-text-muted)]" />
-                            <span className="min-w-0 flex-1 truncate">{entry.label}</span>
-                            {group.markCurrent && sameReferenceTarget(target, entry.target) ? <span className="text-[10px] text-[var(--nova-text-faint)]">{t('common.current')}</span> : null}
+                          <CommandItem key={entry.key} value={`${entry.label} ${entry.subtitle}`} onSelect={() => select(entry.target)}>
+                            <FileText className="h-3.5 w-3.5 text-[var(--nova-text-muted)]" /><span className="min-w-0 flex-1 truncate">{entry.label}</span>
+                            {group.markCurrent && sameReferenceTarget(target, entry.target) && <span className="text-[10px] text-[var(--nova-text-faint)]">{t('common.current')}</span>}
                           </CommandItem>
                         ))}
                       </CommandGroup>
-                    ) : null)}
-                    {loreItems.length > 0 ? (
+                    ))}
+                    {loreItems.length > 0 && (
                       <CommandGroup heading={t('workbench.referencePane.groupLore')}>
                         {loreItems.map((item) => {
-                          const loreTarget: WritingReferenceTarget = { kind: 'lore-item', itemId: item.id }
+                          const lt: WritingReferenceTarget = { kind: 'lore-item', itemId: item.id }
                           return (
-                            <CommandItem key={`lore:${item.id}`} value={`${item.name} ${item.brief_description || ''} ${(item.tags || []).join(' ')}`} onSelect={() => selectFromPicker(loreTarget)}>
-                              <BookMarked className="h-3.5 w-3.5 text-emerald-500" />
-                              <span className="min-w-0 flex-1 truncate">{item.name}</span>
-                              {sameReferenceTarget(target, loreTarget) ? <span className="text-[10px] text-[var(--nova-text-faint)]">{t('common.current')}</span> : null}
+                            <CommandItem key={`lore:${item.id}`} value={`${item.name} ${item.brief_description || ''} ${(item.tags || []).join(' ')}`} onSelect={() => select(lt)}>
+                              <BookMarked className="h-3.5 w-3.5 text-emerald-500" /><span className="min-w-0 flex-1 truncate">{item.name}</span>
+                              {sameReferenceTarget(target, lt) && <span className="text-[10px] text-[var(--nova-text-faint)]">{t('common.current')}</span>}
                             </CommandItem>
                           )
                         })}
                       </CommandGroup>
-                    ) : null}
+                    )}
                   </CommandList>
                 </Command>
               </PopoverContent>
             </Popover>
-            <span className="ml-1 shrink-0 rounded-full border border-[var(--nova-border)] px-1.5 py-0.5 text-[10px] leading-none text-[var(--nova-text-faint)]">
-              {t('workbench.referencePane.readOnlyBadge')}
-            </span>
+            <span className="ml-1 shrink-0 rounded-full border border-[var(--nova-border)] px-1.5 py-0.5 text-[10px] leading-none text-[var(--nova-text-faint)]">{t('workbench.referencePane.readOnlyBadge')}</span>
           </div>
           <div className="flex shrink-0 items-center gap-0.5">
-            {target ? (
-              <TooltipIconButton label={t(target.kind === 'lore-item' ? 'workbench.referencePane.editLore' : 'workbench.referencePane.swapWithEditor')} size="icon-xs" tooltipSide="bottom" useTooltipProvider={false} onClick={() => { void onSwapWithPrimary(target) }} className={iconButtonClass}>
-                <ArrowLeftRight className="h-3.5 w-3.5" />
-              </TooltipIconButton>
-            ) : null}
-            {!hideCloseButton ? (
-              <TooltipIconButton label={t('workbench.referencePane.close')} size="icon-xs" tooltipSide="bottom" useTooltipProvider={false} onClick={onClose} className={iconButtonClass}>
-                <X className="h-3.5 w-3.5" />
-              </TooltipIconButton>
-            ) : null}
+            {target && <TooltipIconButton label={t(target.kind === 'lore-item' ? 'workbench.referencePane.editLore' : 'workbench.referencePane.swapWithEditor')} size="icon-xs" tooltipSide="bottom" useTooltipProvider={false} onClick={() => { void onSwapWithPrimary(target) }} className={BTN_CLS}><ArrowLeftRight className="h-3.5 w-3.5" /></TooltipIconButton>}
+            {!hideCloseButton && <TooltipIconButton label={t('workbench.referencePane.close')} size="icon-xs" tooltipSide="bottom" useTooltipProvider={false} onClick={onClose} className={BTN_CLS}><X className="h-3.5 w-3.5" /></TooltipIconButton>}
           </div>
         </header>
       </TooltipProvider>
 
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-        {!target ? (
-          <ReferenceEmpty icon={<Columns2 />} title={t('workbench.referencePane.emptyTitle')} action={t('workbench.referencePane.selectTarget')} onAction={() => setPickerOpen(true)} />
-        ) : target.kind === 'lore-item' ? (
-          activeLoreItem ? (
-            <ReferenceLoreView projectId={projectId} item={activeLoreItem} items={loreItems} categoryLabel={categories.find((c) => c.id === activeLoreItem.type)?.name || loreTypeLabel(activeLoreItem.type, t)} onOpenReference={openReferencedLoreName} />
-          ) : (
-            <ReferenceEmpty icon={<BookMarked />} title={t('workbench.referencePane.loreMissing')} action={t('workbench.referencePane.selectTarget')} onAction={() => setPickerOpen(true)} />
-          )
-        ) : fileLoadStatus === 'missing' ? (
-          <ReferenceEmpty icon={<FileText />} title={t('workbench.referencePane.fileMissing')} action={t('workbench.referencePane.selectTarget')} onAction={() => setPickerOpen(true)} />
-        ) : fileLoadStatus === 'error' && !fileDocument ? (
-          <ReferenceEmpty icon={<FileText />} title={t('workbench.referencePane.loadFailed')} action={<><RefreshCw className="h-3.5 w-3.5" data-icon="inline-start" />{t('common.retry')}</>} onAction={() => onRetryFileLoad(target.path)} />
-        ) : !fileDocument ? (
-          <LoadingState label={t('router.loading')} variant="panel" className="h-full min-h-0" />
-        ) : fileDocument.kind === 'image' ? (
-          <ImageFilePreview projectId={projectId} path={target.path} revision={fileDocument.revision} />
-        ) : fileDocument.kind === 'binary' ? (
-          <ProjectBinaryPreview />
-        ) : workspaceFileKind(target.path) === 'markdown' ? (
-          <ProjectMarkdownPreview projectId={projectId} path={target.path} content={fileDocument.content ?? ''} onOpenFile={(nextPath) => onOpenTarget({ kind: 'file', path: nextPath })} className="min-h-0 flex-1 overflow-y-auto bg-[var(--nova-surface)] px-5 py-4" />
-        ) : target.path.trim().toLowerCase().endsWith('.txt') ? (
-          <div className="min-h-0 flex-1 overflow-y-auto bg-[var(--nova-surface)] px-5 py-4">
-            <div className="mx-auto max-w-3xl whitespace-pre-wrap break-words text-sm leading-7 text-[var(--nova-text)]">{fileDocument.content ?? ''}</div>
-          </div>
-        ) : (
-          <div className="min-h-0 flex-1 overflow-auto bg-[var(--nova-surface)] p-4">
-            <pre className="whitespace-pre-wrap break-words font-mono text-xs leading-6 text-[var(--nova-text-muted)]">{fileDocument.content ?? ''}</pre>
-          </div>
-        )}
+        {!target ? emptyView(<Columns2 />, t('workbench.referencePane.emptyTitle'))
+          : target.kind === 'lore-item' ? (activeLoreItem ? (
+            <div className="flex min-h-0 flex-1 flex-col overflow-y-auto" key={activeLoreItem.id}>
+              <div className="flex flex-col gap-2.5 px-4 pt-4 pb-2">
+                <div className="break-words text-base font-semibold tracking-tight text-[var(--nova-text)]">{activeLoreItem.name}</div>
+                <div className="flex flex-wrap gap-1">
+                  <Badge variant="secondary">{categories.find((c) => c.id === activeLoreItem.type)?.name || loreTypeLabel(activeLoreItem.type, t)}</Badge>
+                  {!activeLoreItem.enabled && <Badge variant="outline">{t('lore.references.disabled')}</Badge>}
+                  {activeLoreItem.tags.map((tag) => <Badge key={tag} variant="outline">{tag}</Badge>)}
+                </div>
+                {activeLoreItem.brief_description && <p className="whitespace-pre-wrap break-words text-xs leading-5 text-[var(--nova-text-muted)]">{activeLoreItem.brief_description}</p>}
+                {loreImage && <div className="max-h-56 max-w-full self-start overflow-hidden rounded-md border border-[var(--nova-border-soft)] bg-[var(--nova-surface-2)]"><MaterialImage src={loreImage} alt={activeLoreItem.image?.alt_text || activeLoreItem.name} className="max-h-56 max-w-full object-contain" /></div>}
+              </div>
+              {activeLoreItem.content
+                ? <LoreMarkdownEditor projectId={projectId} mode="rich" value={activeLoreItem.content} onChange={() => {}} readOnly items={[...loreItems]} onOpenReference={openLoreName} aria-label={t('lore.references.content', { name: activeLoreItem.name })} className="px-4 pb-3 [&_.tiptap]:outline-none" />
+                : <p className="px-4 py-2 text-xs text-[var(--nova-text-faint)]">{t('lore.references.emptyContent')}</p>}
+              <LoreReferences items={[...loreItems]} id={activeLoreItem.id} content={activeLoreItem.content} onOpen={openLoreName} />
+            </div>
+          ) : emptyView(<BookMarked />, t('workbench.referencePane.loreMissing')))
+            : fileLoadStatus === 'missing' ? emptyView(<FileText />, t('workbench.referencePane.fileMissing'))
+              : fileLoadStatus === 'error' && !fileDocument ? emptyView(<FileText />, t('workbench.referencePane.loadFailed'), <><RefreshCw className="h-3.5 w-3.5" data-icon="inline-start" />{t('common.retry')}</>, () => onRetryFileLoad(target.path))
+                : !fileDocument ? <LoadingState label={t('router.loading')} variant="panel" className="h-full min-h-0" />
+                  : fileDocument.kind === 'image' ? <ImageFilePreview projectId={projectId} path={target.path} revision={fileDocument.revision} />
+                    : fileDocument.kind === 'binary' ? <ProjectBinaryPreview />
+                      : workspaceFileKind(target.path) === 'markdown' ? <ProjectMarkdownPreview projectId={projectId} path={target.path} content={fileDocument.content ?? ''} onOpenFile={(p) => onOpenTarget({ kind: 'file', path: p })} className="min-h-0 flex-1 overflow-y-auto bg-[var(--nova-surface)] px-5 py-4" />
+                        : target.path.trim().toLowerCase().endsWith('.txt')
+                          ? <div className="min-h-0 flex-1 overflow-y-auto bg-[var(--nova-surface)] px-5 py-4"><div className="mx-auto max-w-3xl whitespace-pre-wrap break-words text-sm leading-7 text-[var(--nova-text)]">{fileDocument.content ?? ''}</div></div>
+                          : <div className="min-h-0 flex-1 overflow-auto bg-[var(--nova-surface)] p-4"><pre className="whitespace-pre-wrap break-words font-mono text-xs leading-6 text-[var(--nova-text-muted)]">{fileDocument.content ?? ''}</pre></div>}
       </div>
 
-      {target && (target.kind === 'lore-item' ? activeLoreItem : Boolean(fileDocument)) ? (
+      {target && (target.kind === 'lore-item' ? activeLoreItem : Boolean(fileDocument)) && (
         <footer className="flex h-9 shrink-0 items-center justify-between gap-2 border-t border-[var(--nova-border-soft)] bg-[var(--nova-surface)] px-3 text-[11px] text-[var(--nova-text-faint)]">
-          <span className="min-w-0 flex-1 truncate">
-            {target.kind === 'file' ? (target.path === selectedFile ? t('workbench.referencePane.sameFileMirror') : target.path) : t('tab.loreTitle')}
-          </span>
-          {referenceAction ? (
-            <Button type="button" variant="outline" size="xs" className="h-6 shrink-0 gap-1 px-2 text-[11px]" onClick={referenceAction}>
-              <AtSign className="h-3 w-3" />
-              {t('workbench.referencePane.referenceInAgent')}
-            </Button>
-          ) : null}
+          <span className="min-w-0 flex-1 truncate">{target.kind === 'file' ? (target.path === selectedFile ? t('workbench.referencePane.sameFileMirror') : target.path) : t('tab.loreTitle')}</span>
+          {referenceAction && <Button type="button" variant="outline" size="xs" className="h-6 shrink-0 gap-1 px-2 text-[11px]" onClick={referenceAction}><AtSign className="h-3 w-3" />{t('workbench.referencePane.referenceInAgent')}</Button>}
         </footer>
-      ) : null}
+      )}
     </section>
   )
 })
-
-function ReferenceLoreView({ projectId, item, items, categoryLabel, onOpenReference }: {
-  projectId: string; item: LoreItem; items: readonly LoreItem[]; categoryLabel: string; onOpenReference: (name: string) => void
-}) {
-  const { t } = useTranslation()
-  const image = loreImageURL(projectId, item)
-  return (
-    <div className="flex min-h-0 flex-1 flex-col overflow-y-auto" key={item.id}>
-      <div className="flex flex-col gap-2.5 px-4 pt-4 pb-2">
-        <div className="break-words text-base font-semibold tracking-tight text-[var(--nova-text)]">{item.name}</div>
-        <div className="flex flex-wrap gap-1">
-          <Badge variant="secondary">{categoryLabel}</Badge>
-          {!item.enabled ? <Badge variant="outline">{t('lore.references.disabled')}</Badge> : null}
-          {item.tags.map((tag) => <Badge key={tag} variant="outline">{tag}</Badge>)}
-        </div>
-        {item.brief_description ? <p className="whitespace-pre-wrap break-words text-xs leading-5 text-[var(--nova-text-muted)]">{item.brief_description}</p> : null}
-        {image ? (
-          <div className="max-h-56 max-w-full self-start overflow-hidden rounded-md border border-[var(--nova-border-soft)] bg-[var(--nova-surface-2)]">
-            <MaterialImage src={image} alt={item.image?.alt_text || item.name} className="max-h-56 max-w-full object-contain" />
-          </div>
-        ) : null}
-      </div>
-      {item.content ? (
-        <LoreMarkdownEditor projectId={projectId} mode="rich" value={item.content} onChange={() => {}} readOnly items={[...items]} onOpenReference={onOpenReference} aria-label={t('lore.references.content', { name: item.name })} className="px-4 pb-3 [&_.tiptap]:outline-none" />
-      ) : (
-        <p className="px-4 py-2 text-xs text-[var(--nova-text-faint)]">{t('lore.references.emptyContent')}</p>
-      )}
-      <LoreReferences items={[...items]} id={item.id} content={item.content} onOpen={onOpenReference} />
-    </div>
-  )
-}

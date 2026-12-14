@@ -7,25 +7,15 @@ export function createStablePortalHost(className: string): HTMLDivElement | null
   return host
 }
 
-interface StablePortalSlotProps extends HTMLAttributes<HTMLDivElement> {
-  host: HTMLDivElement | null
-  fallback: ReactNode
-  wrapFallback?: boolean
-}
-
 /** Keeps a mounted subtree stable while its host moves between responsive layouts. */
-export function StablePortalSlot({ host, fallback, wrapFallback = true, ...props }: StablePortalSlotProps) {
+export function StablePortalSlot({ host, fallback, wrapFallback = true, ...props }: HTMLAttributes<HTMLDivElement> & { host: HTMLDivElement | null; fallback: ReactNode; wrapFallback?: boolean }) {
   const slotRef = useRef<HTMLDivElement>(null)
-
   useLayoutEffect(() => {
     const slot = slotRef.current
     if (!host || !slot) return
     slot.appendChild(host)
-    return () => {
-      if (host.parentNode === slot) host.remove()
-    }
+    return () => { if (host.parentNode === slot) host.remove() }
   }, [host])
-
   if (!host) return wrapFallback ? <div {...props}>{fallback}</div> : fallback
   return <div ref={slotRef} {...props} />
 }

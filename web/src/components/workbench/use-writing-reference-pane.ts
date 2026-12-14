@@ -6,24 +6,16 @@ import {
   EMPTY_REFERENCE_PANE_STATE, closeReferencePane, currentReferenceTarget, navigateReferenceHistory,
   openReferenceTarget, persistReferencePanePreference, readReferencePanePreference,
   resolveDefaultReferenceTarget, rewriteReferencePanePaths, shouldAutoCollapseOutlineForSplit,
-  type WritingReferencePaneState, type WritingReferenceTarget,
+  type ReferenceFileLoadStatus, type WritingReferencePaneState, type WritingReferenceTarget,
 } from './reference-pane-state'
-import type { ReferenceFileLoadStatus } from './WritingReferencePane'
-
-const MOBILE_BREAKPOINT_PX = 768
 
 export interface UseWritingReferencePaneOptions {
-  projectId: string
-  state: WritingReferencePaneState
-  setState: Dispatch<SetStateAction<WritingReferencePaneState>>
-  summary: WorkspaceSummary | null
-  selectedFile: string | null
-  loreItems: readonly LoreItem[]
+  projectId: string; state: WritingReferencePaneState; setState: Dispatch<SetStateAction<WritingReferencePaneState>>
+  summary: WorkspaceSummary | null; selectedFile: string | null; loreItems: readonly LoreItem[]
   fileDocuments: ReadonlyMap<string, ProjectFileDocument>
   ensureFileDocument: (path: string) => Promise<'loaded' | 'missing' | 'unavailable'>
   selectPrimaryFile: (path: string) => Promise<boolean>
-  outlineVisible: boolean
-  setOutlineVisible: Dispatch<SetStateAction<boolean>>
+  outlineVisible: boolean; setOutlineVisible: Dispatch<SetStateAction<boolean>>
 }
 
 /** Coordinates writing split-reference pane persistence, background loading, and narrow-screen outline yield. */
@@ -33,17 +25,15 @@ export function useWritingReferencePane({
 }: UseWritingReferencePaneOptions) {
   const [fileLoadStatus, setFileLoadStatus] = useState<ReferenceFileLoadStatus>('idle')
   const [reloadNonce, setReloadNonce] = useState(0)
-  const autoCollapsedOutlineRef = useRef(false)
+  const autoCollapsedRef = useRef(false)
   const centerWidthGetterRef = useRef<(() => number) | null>(null)
   const hydratedProjectRef = useRef('')
   const loadRequestRef = useRef(0)
-  const stateRef = useRef(state)
-  stateRef.current = state
-  const outlineVisibleRef = useRef(outlineVisible)
-  outlineVisibleRef.current = outlineVisible
+  const latestRef = useRef({ state, outlineVisible })
+  latestRef.current = { state, outlineVisible }
 
   useEffect(() => {
-    autoCollapsedOutlineRef.current = false
+    autoCollapsedRef.current = false
     loadRequestRef.current += 1
     setFileLoadStatus('idle')
     hydratedProjectRef.current = projectId
@@ -57,77 +47,65 @@ export function useWritingReferencePane({
   const activeTarget = state.open ? currentReferenceTarget(state) : null
   const activeFilePath = activeTarget?.kind === 'file' ? activeTarget.path : ''
   const cachedDoc = activeFilePath ? fileDocuments.get(activeFilePath) : undefined
-  const cachedMissing = Boolean(cachedDoc && cachedDoc.project_id === projectId && cachedDoc.revision === MISSING_WORKSPACE_REVISION)
-  const hasValidCached = Boolean(cachedDoc && cachedDoc.project_id === projectId && !cachedMissing)
+  const cachedMissing = Boolean(cachedDoc?.project_id === projectId && cachedDoc.revision === MISSING_WORKSPACE_REVISION)
+  const hasValidCached = Boolean(cachedDoc?.project_id === projectId && !cachedMissing)
 
   useEffect(() => {
     if (!projectId || !activeFilePath) { setFileLoadStatus('idle'); return }
     if (cachedMissing) { setFileLoadStatus('missing'); return }
-    const requestId = ++loadRequestRef.current
+    const reqId = ++loadRequestRef.current
     if (!hasValidCached) setFileLoadStatus('loading')
     let cancelled = false
-    void ensureFileDocument(activeFilePath).then((result) => {
-      if (cancelled || requestId !== loadRequestRef.current) return
-      setFileLoadStatus(result === 'loaded' ? 'ready' : result === 'missing' ? 'missing' : 'error')
+    void ensureFileDocument(activeFilePath).then((res) => {
+      if (!cancelled && reqId === loadRequestRef.current) setFileLoadStatus(res === 'loaded' ? 'ready' : res === 'missing' ? 'missing' : 'error')
     })
     return () => { cancelled = true }
   }, [activeFilePath, cachedMissing, ensureFileDocument, hasValidCached, projectId, reloadNonce])
 
-  const effectiveFileLoadStatus: ReferenceFileLoadStatus = !activeFilePath
-    ? 'idle'
-    : cachedMissing || fileLoadStatus === 'missing' ? 'missing' : hasValidCached ? 'ready' : fileLoadStatus
-
   const maybeAutoCollapseOutline = useCallback(() => {
-    if (typeof window === 'undefined' || window.innerWidth < MOBILE_BREAKPOINT_PX) return
-    if (shouldAutoCollapseOutlineForSplit({ centerWidthPx: centerWidthGetterRef.current?.() ?? 0, outlineVisible: outlineVisibleRef.current })) {
-      autoCollapsedOutlineRef.current = true
+    if (typeof window === 'undefined' || window.innerWidth < 768) return
+    if (shouldAutoCollapseOutlineForSplit({ centerWidthPx: centerWidthGetterRef.current?.() ?? 0, outlineVisible: latestRef.current.outlineVisible })) {
+      autoCollapsedRef.current = true
       setOutlineVisible(false)
     }
   }, [setOutlineVisible])
 
   const openTarget = useCallback((target: WritingReferenceTarget) => {
-    const wasOpen = stateRef.current.open
+    const wasOpen = latestRef.current.state.open
     setState((cur) => openReferenceTarget(cur, target))
     if (!wasOpen) maybeAutoCollapseOutline()
   }, [maybeAutoCollapseOutline, setState])
 
   const closePane = useCallback(() => {
-    if (!stateRef.current.open) return
-    setState((cur) => closeReferencePane(cur))
-    if (autoCollapsedOutlineRef.current) {
-      autoCollapsedOutlineRef.current = false
-      if (!outlineVisibleRef.current) setOutlineVisible(true)
-    }
+    if (!latestRef.current.state.open) return
+    setState(closeReferencePane)
+    if (autoCollapsedRef.current) { autoCollapsedRef.current = false; if (!latestRef.current.outlineVisible) setOutlineVisible(true) }
   }, [setOutlineVisible, setState])
 
   const togglePane = useCallback(() => {
-    const current = stateRef.current
+    const current = latestRef.current.state
     if (current.open) { closePane(); return }
     const defaultTarget = currentReferenceTarget(current) ? null : resolveDefaultReferenceTarget({ summary, selectedFile, loreItems })
     setState((prev) => (defaultTarget ? openReferenceTarget(prev, defaultTarget) : { ...prev, open: true }))
     maybeAutoCollapseOutline()
   }, [closePane, loreItems, maybeAutoCollapseOutline, selectedFile, setState, summary])
 
-  const navigateHistory = useCallback((direction: -1 | 1) => setState((cur) => navigateReferenceHistory(cur, direction)), [setState])
-
   const swapWithPrimary = useCallback(async (target: WritingReferenceTarget) => {
-    if (target.kind !== 'file') return
-    const previousPrimary = selectedFile
-    if (!(await selectPrimaryFile(target.path))) return
-    if (previousPrimary && previousPrimary !== target.path) setState((cur) => openReferenceTarget(cur, { kind: 'file', path: previousPrimary }))
+    if (target.kind !== 'file' || !(await selectPrimaryFile(target.path))) return
+    if (selectedFile && selectedFile !== target.path) setState((cur) => openReferenceTarget(cur, { kind: 'file', path: selectedFile }))
   }, [selectPrimaryFile, selectedFile, setState])
 
-  const retryFileLoad = useCallback((_path: string) => { setFileLoadStatus('loading'); setReloadNonce((v) => v + 1) }, [])
-  const registerCenterWidthGetter = useCallback((getter: (() => number) | null) => { centerWidthGetterRef.current = getter }, [])
-  const clearAutoCollapsedOutline = useCallback(() => { autoCollapsedOutlineRef.current = false }, [])
-  const rewritePaths = useCallback((from: string, to: string) => setState((cur) => rewriteReferencePanePaths(cur, from, to)), [setState])
-  const handleDeletedPath = useCallback((deletedPath: string) => {
-    const cur = currentReferenceTarget(stateRef.current)
-    if (cur?.kind === 'file' && (cur.path === deletedPath || cur.path.startsWith(`${deletedPath}/`))) setFileLoadStatus('missing')
-  }, [])
-
   return {
-    fileLoadStatus: effectiveFileLoadStatus, togglePane, openTarget, navigateHistory, closePane,
-    swapWithPrimary, retryFileLoad, registerCenterWidthGetter, clearAutoCollapsedOutline, rewritePaths, handleDeletedPath,
+    fileLoadStatus: (!activeFilePath ? 'idle' : cachedMissing || fileLoadStatus === 'missing' ? 'missing' : hasValidCached ? 'ready' : fileLoadStatus) as ReferenceFileLoadStatus,
+    togglePane, openTarget, closePane, swapWithPrimary,
+    navigateHistory: useCallback((direction: -1 | 1) => setState((cur) => navigateReferenceHistory(cur, direction)), [setState]),
+    retryFileLoad: useCallback((_path: string) => { setFileLoadStatus('loading'); setReloadNonce((v) => v + 1) }, []),
+    registerCenterWidthGetter: useCallback((getter: (() => number) | null) => { centerWidthGetterRef.current = getter }, []),
+    clearAutoCollapsedOutline: useCallback(() => { autoCollapsedRef.current = false }, []),
+    rewritePaths: useCallback((from: string, to: string) => setState((cur) => rewriteReferencePanePaths(cur, from, to)), [setState]),
+    handleDeletedPath: useCallback((deletedPath: string) => {
+      const cur = currentReferenceTarget(latestRef.current.state)
+      if (cur?.kind === 'file' && (cur.path === deletedPath || cur.path.startsWith(`${deletedPath}/`))) setFileLoadStatus('missing')
+    }, []),
   }
 }

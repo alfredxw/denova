@@ -1,134 +1,73 @@
-import { MOBILE_PROJECT_OPEN_EVENT, showMobileWritingView } from '@/components/layout/mobile-pane-events'
-import { useIsMobile } from '@/hooks/useIsMobile'
-import { memo, useCallback, useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, type ComponentProps, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import loadable from '@loadable/component'
-import type { ComponentProps, ReactNode } from 'react'
 import { ArrowRight, Columns2, FolderOpen, PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen, PenLine, Sparkles } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { Panel } from 'react-resizable-panels'
+import { MOBILE_PROJECT_OPEN_EVENT, showMobileWritingView } from '@/components/layout/mobile-pane-events'
 import { CollapsiblePanelSeparator, CollapsibleResizablePanel, PanelMotionGroup } from '@/components/layout/panel-motion'
 import { createStablePortalHost, StablePortalSlot } from '@/components/layout/stable-portal-slot'
 import { resolvePanelInitialSize, usePersistedPanelLayout } from '@/components/layout/use-persisted-panel-layout'
-import { ImageFilePreview } from './ImageFilePreview'
+import { AgentSubAgentSessionPanel } from '@/components/Chat/AgentSubAgentSessionPanel'
+import type { ToolNavigationIntent } from '@/components/Chat/tool-navigation'
 import type { WritingDocumentEditor } from '@/components/Editor/WritingDocumentEditor'
 import type { EditorFlushHandler } from '@/components/Editor/useEditorDraftPersistence'
-import type { ChangeReviewWorkspace } from '@/features/changes/review/ChangeReviewWorkspace'
-import type { ProjectFileExplorerNode } from '@/features/project-explorer/model'
-import type { LoreItem, TextSelection, WorkspaceSummary } from '@/lib/api'
-import type { ProjectFileDocument } from '@/lib/api-client/project-files'
-import { workspaceFileKind } from '@/lib/workspace-file-kind'
-import type { ReviewFeedbackNavigationTarget } from './use-review-feedback-navigation'
-import type { Tab } from './TabController'
-import { TabController } from './TabController'
-import { RetainedWorkbenchRouteLayer, WorkbenchRouteLayer, workbenchLoadingOptions } from './WorkbenchRouteHost'
-import type { ToolNavigationIntent } from '@/components/Chat/tool-navigation'
-import { AgentSubAgentSessionPanel } from '@/components/Chat/AgentSubAgentSessionPanel'
 import { Button } from '@/components/ui/button'
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty'
 import { Sheet, SheetContent, SheetTitle } from '@/components/ui/sheet'
 import type { AgentChatConversationState } from '@/features/agent-chat/AgentChatConversationTab'
-import { EMPTY_REFERENCE_PANE_STATE, currentReferenceTarget, type WritingReferencePaneState, type WritingReferenceTarget } from './reference-pane-state'
-import type { ReferenceFileLoadStatus } from './WritingReferencePane'
+import type { ChangeReviewWorkspace } from '@/features/changes/review/ChangeReviewWorkspace'
+import type { ProjectFileExplorerNode } from '@/features/project-explorer/model'
+import { useIsMobile } from '@/hooks/useIsMobile'
+import type { LoreItem, TextSelection, WorkspaceSummary } from '@/lib/api'
+import type { ProjectFileDocument } from '@/lib/api-client/project-files'
+import { workspaceFileKind } from '@/lib/workspace-file-kind'
+import { ImageFilePreview } from './ImageFilePreview'
+import { EMPTY_REFERENCE_PANE_STATE, currentReferenceTarget, type ReferenceFileLoadStatus, type WritingReferencePaneState, type WritingReferenceTarget } from './reference-pane-state'
+import { TabController, type Tab } from './TabController'
+import type { ReviewFeedbackNavigationTarget } from './use-review-feedback-navigation'
+import { lazyWorkbenchView, RetainedWorkbenchRouteLayer, WorkbenchRouteLayer } from './WorkbenchRouteHost'
 
-const LoreWorkspaceTab = memo(loadable(() => import('@/features/lore/LoreWorkspaceTab').then((m) => ({ default: m.LoreWorkspaceTab })), workbenchLoadingOptions))
-const StableWritingReferencePane = memo(loadable(() => import('./WritingReferencePane').then((m) => ({ default: m.WritingReferencePane })), workbenchLoadingOptions))
-const StableImageFilePreview = memo(ImageFilePreview)
-const StableWritingDocumentEditor = memo(loadable(() => import('@/components/Editor/WritingDocumentEditor').then((m) => ({ default: m.WritingDocumentEditor })), workbenchLoadingOptions))
-const StableWritingSourceEditor = memo(loadable(() => import('@/components/Editor/WritingSourceEditor').then((m) => ({ default: m.WritingSourceEditor })), workbenchLoadingOptions))
-const StableProjectBinaryPreview = memo(loadable(() => import('@/features/files/ProjectSourceEditor').then((m) => ({ default: m.ProjectBinaryPreview })), workbenchLoadingOptions))
-const StableChangeReviewWorkspace = memo(loadable(() => import('@/features/changes/review/ChangeReviewWorkspace').then((m) => ({ default: m.ChangeReviewWorkspace })), workbenchLoadingOptions))
-const StableTabController = memo(TabController)
+const LoreWorkspaceTab = lazyWorkbenchView(() => import('@/features/lore/LoreWorkspaceTab').then((m) => m.LoreWorkspaceTab))
+const WritingReferencePane = lazyWorkbenchView(() => import('./WritingReferencePane').then((m) => m.WritingReferencePane))
+const WritingDocumentEditorView = lazyWorkbenchView(() => import('@/components/Editor/WritingDocumentEditor').then((m) => m.WritingDocumentEditor))
+const WritingSourceEditorView = lazyWorkbenchView(() => import('@/components/Editor/WritingSourceEditor').then((m) => m.WritingSourceEditor))
+const ProjectBinaryPreview = lazyWorkbenchView(() => import('@/features/files/ProjectSourceEditor').then((m) => m.ProjectBinaryPreview))
+const ChangeReviewWorkspaceView = lazyWorkbenchView(() => import('@/features/changes/review/ChangeReviewWorkspace').then((m) => m.ChangeReviewWorkspace))
 
 type ChangeReviewProps = ComponentProps<typeof ChangeReviewWorkspace>
 type EditorProps = ComponentProps<typeof WritingDocumentEditor>
 type LoreWorkspaceProps = ComponentProps<typeof LoreWorkspaceTab>
 
 export interface WritingMainRouteProps {
-  visible: boolean
-  loadingLabel: string
-  projectId: string
-  workspace: string
-  fileTree: readonly ProjectFileExplorerNode[]
-  activeReviewThreadID: string
-  activeReviewRequest: ChangeReviewProps['scopeRequest']
-  submittedReviewCommentIDs: ChangeReviewProps['hiddenCommentIDs']
-  isStreaming: boolean
-  selectedFile: string | null
-  agentVisible: boolean
-  tabs: Tab[]
-  activeTabKey: string | null
-  activeTab: Tab | null
-  subAgentConversation: AgentChatConversationState
-  summary: WorkspaceSummary | null
-  tabActions: ReactNode
-  fileDocument: ProjectFileDocument | null
-  fileDocuments?: ReadonlyMap<string, ProjectFileDocument>
-  saveSignal: number
-  editorAutoSaveEnabled: boolean
-  editorAutoSaveDelayMs: number
-  editorSearchIntent: EditorProps['searchIntent']
-  illustrationInsertSignal: EditorProps['illustrationInsertSignal']
-  documentReview: NonNullable<EditorProps['documentReview']>
-  documentReviewNavigationTarget: ReviewFeedbackNavigationTarget | null
-  toolNavigationIntent: ToolNavigationIntent | null
-  readingTypography: EditorProps['readingTypography']
-  loreEmpty: boolean
-  loreItems?: readonly LoreItem[]
-  referencePaneState?: WritingReferencePaneState
-  referenceFileLoadStatus?: ReferenceFileLoadStatus
-  onToggleAgent: () => void
-  onCloseReview: () => void
-  onOpenReviewFile: ChangeReviewProps['onOpenFile']
-  onWorkspaceChanged: (paths: string[]) => void | Promise<void>
-  onFeedbackCommentsChange: ChangeReviewProps['onFeedbackCommentsChange']
-  onActivateTab: (tab: Tab) => void
-  onCloseTab: (tab: Tab) => void
-  onToggleTabPin: (tab: Tab) => void
-  onMoveTab: (sourceKey: string, targetKey: string) => void
-  onEditorFlushHandlerChange: (handler: EditorFlushHandler | null) => void
-  onOpenLoreLibrary: () => void
-  onReferenceFile?: (path: string) => void
-  onReferenceLoreItem: LoreWorkspaceProps['onReferenceItem']
-  onOpenReferenceTarget?: (target: WritingReferenceTarget) => void
-  onNavigateReferenceHistory?: (direction: -1 | 1) => void
-  onSwapReferenceWithPrimary?: (target: WritingReferenceTarget) => void | Promise<void>
-  onCloseReferencePane?: () => void
-  onRetryReferenceFile?: (path: string) => void
-  onRegisterCenterWidthGetter?: (getter: (() => number) | null) => void
-  onSelectFile: (path: string) => unknown
-  onSaveCurrentFile: EditorProps['onSave']
-  onQuoteSelection: (selection: TextSelection) => void
-  onRevealChapter: EditorProps['onRevealChapter']
-  onGenerateIllustration: EditorProps['onGenerateIllustration']
-  emptyText: string
-  emptyLoreTitle: string
-  emptyLoreDescription: string
-  emptyLoreAction: string
-  onRequestWritingInit: () => void
+  visible: boolean; loadingLabel: string; projectId: string; workspace: string
+  fileTree: readonly ProjectFileExplorerNode[]; activeReviewThreadID: string
+  activeReviewRequest: ChangeReviewProps['scopeRequest']; submittedReviewCommentIDs: ChangeReviewProps['hiddenCommentIDs']
+  isStreaming: boolean; selectedFile: string | null; agentVisible: boolean; tabs: Tab[]
+  activeTabKey: string | null; activeTab: Tab | null; subAgentConversation: AgentChatConversationState
+  summary: WorkspaceSummary | null; tabActions: ReactNode; fileDocument: ProjectFileDocument | null
+  fileDocuments?: ReadonlyMap<string, ProjectFileDocument>; saveSignal: number
+  editorAutoSaveEnabled: boolean; editorAutoSaveDelayMs: number; editorSearchIntent: EditorProps['searchIntent']
+  illustrationInsertSignal: EditorProps['illustrationInsertSignal']; documentReview: NonNullable<EditorProps['documentReview']>
+  documentReviewNavigationTarget: ReviewFeedbackNavigationTarget | null; toolNavigationIntent: ToolNavigationIntent | null
+  readingTypography: EditorProps['readingTypography']; loreEmpty: boolean; loreItems?: readonly LoreItem[]
+  referencePaneState?: WritingReferencePaneState; referenceFileLoadStatus?: ReferenceFileLoadStatus
+  onToggleAgent: () => void; onCloseReview: () => void; onOpenReviewFile: ChangeReviewProps['onOpenFile']
+  onWorkspaceChanged: (paths: string[]) => void | Promise<void>; onFeedbackCommentsChange: ChangeReviewProps['onFeedbackCommentsChange']
+  onActivateTab: (tab: Tab) => void; onCloseTab: (tab: Tab) => void; onToggleTabPin: (tab: Tab) => void
+  onMoveTab: (sourceKey: string, targetKey: string) => void; onEditorFlushHandlerChange: (handler: EditorFlushHandler | null) => void
+  onOpenLoreLibrary: () => void; onReferenceFile?: (path: string) => void; onReferenceLoreItem: LoreWorkspaceProps['onReferenceItem']
+  onOpenReferenceTarget?: (target: WritingReferenceTarget) => void; onNavigateReferenceHistory?: (direction: -1 | 1) => void
+  onSwapReferenceWithPrimary?: (target: WritingReferenceTarget) => void | Promise<void>; onCloseReferencePane?: () => void
+  onRetryReferenceFile?: (path: string) => void; onRegisterCenterWidthGetter?: (getter: (() => number) | null) => void
+  onSelectFile: (path: string) => unknown; onSaveCurrentFile: EditorProps['onSave']; onQuoteSelection: (selection: TextSelection) => void
+  onRevealChapter: EditorProps['onRevealChapter']; onGenerateIllustration: EditorProps['onGenerateIllustration']
+  emptyText: string; emptyLoreTitle: string; emptyLoreDescription: string; emptyLoreAction: string; onRequestWritingInit: () => void
 }
 
 export function WritingMainRoute(props: WritingMainRouteProps) {
-  const {
-    visible, loadingLabel, projectId, workspace, fileTree, activeReviewThreadID, activeReviewRequest,
-    submittedReviewCommentIDs, isStreaming, selectedFile, agentVisible, tabs, activeTabKey, activeTab,
-    subAgentConversation, summary, tabActions, fileDocument, fileDocuments, saveSignal, editorAutoSaveEnabled,
-    editorAutoSaveDelayMs, editorSearchIntent, illustrationInsertSignal, documentReview, documentReviewNavigationTarget,
-    toolNavigationIntent, readingTypography, loreEmpty, loreItems = [], referencePaneState = EMPTY_REFERENCE_PANE_STATE,
-    referenceFileLoadStatus = 'idle', onToggleAgent, onCloseReview, onOpenReviewFile, onWorkspaceChanged,
-    onFeedbackCommentsChange, onActivateTab, onCloseTab, onToggleTabPin, onMoveTab, onEditorFlushHandlerChange,
-    onOpenLoreLibrary, onReferenceFile, onReferenceLoreItem, onOpenReferenceTarget, onNavigateReferenceHistory,
-    onSwapReferenceWithPrimary, onCloseReferencePane, onRetryReferenceFile, onRegisterCenterWidthGetter, onSelectFile,
-    onSaveCurrentFile, onQuoteSelection, onRevealChapter, onGenerateIllustration, emptyText, emptyLoreTitle,
-    emptyLoreDescription, emptyLoreAction, onRequestWritingInit,
-  } = props
+  const { visible, loadingLabel, projectId, workspace, fileTree, activeReviewThreadID, activeTab, tabs, summary, fileDocument, fileDocuments, loreEmpty, loreItems = [], referencePaneState = EMPTY_REFERENCE_PANE_STATE, referenceFileLoadStatus = 'idle', onRegisterCenterWidthGetter, onOpenReferenceTarget } = props
   const isMobile = useIsMobile()
   const { t } = useTranslation()
-  const quoteInAgent = useCallback((selection: TextSelection) => { onQuoteSelection(selection); showMobileWritingView('agent') }, [onQuoteSelection])
-  const referenceInAgent = useCallback((id: string) => { onReferenceLoreItem?.(id); showMobileWritingView('agent') }, [onReferenceLoreItem])
-  const referenceFileInAgent = useCallback((path: string) => { onReferenceFile?.(path); showMobileWritingView('agent') }, [onReferenceFile])
-  const toggleAgent = useCallback(() => { if (isMobile) showMobileWritingView('agent'); else onToggleAgent() }, [isMobile, onToggleAgent])
-
   const splitContainerRef = useRef<HTMLDivElement | null>(null)
   useEffect(() => {
     if (!onRegisterCenterWidthGetter) return
@@ -140,81 +79,44 @@ export function WritingMainRoute(props: WritingMainRouteProps) {
   const referencePaneOpen = referencePaneState.open
   const referenceTarget = currentReferenceTarget(referencePaneState)
   const rawRefDoc = referenceTarget?.kind === 'file' ? (fileDocuments?.get(referenceTarget.path) ?? (fileDocument?.path === referenceTarget.path ? fileDocument : null)) : null
-  const validReferenceDocument = rawRefDoc && rawRefDoc.project_id === projectId ? rawRefDoc : null
-  const openTabInReference = useCallback((tab: Tab) => { if (tab.kind === 'file') onOpenReferenceTarget?.({ kind: 'file', path: tab.path }) }, [onOpenReferenceTarget])
-  const pinLoreToReference = useCallback((itemId: string) => { onOpenReferenceTarget?.({ kind: 'lore-item', itemId }) }, [onOpenReferenceTarget])
+  const validReferenceDocument = rawRefDoc?.project_id === projectId ? rawRefDoc : null
   const reviewVisible = Boolean(activeReviewThreadID)
   const [primaryViewportHost] = useState(() => createStablePortalHost('relative flex h-full min-h-0 w-full min-w-0 flex-1 flex-col'))
+  const quoteInAgent = (selection: TextSelection) => { props.onQuoteSelection(selection); showMobileWritingView('agent') }
+  const referenceInAgent = props.onReferenceLoreItem ? (id: string) => { props.onReferenceLoreItem?.(id); showMobileWritingView('agent') } : undefined
 
   const primaryViewport = (
     <>
-      {tabs.some((tab) => tab.kind === 'lore') ? (
+      {tabs.some((tab) => tab.kind === 'lore') && (
         <RetainedWorkbenchRouteLayer visible={activeTab?.kind === 'lore'} loadingLabel={loadingLabel} retentionKey={projectId}>
-          <LoreWorkspaceTab
-            key={projectId}
-            active={activeTab?.kind === 'lore'}
-            projectId={projectId}
-            documentReview={documentReview}
-            navigationIntent={documentReviewNavigationTarget?.target.kind === 'lore_item' ? documentReviewNavigationTarget : null}
-            toolNavigationIntent={toolNavigationIntent}
-            onEditorFlushHandlerChange={onEditorFlushHandlerChange}
-            onOpenLibrary={onOpenLoreLibrary}
-            onReferenceItem={onReferenceLoreItem ? referenceInAgent : undefined}
-          />
+          <LoreWorkspaceTab key={projectId} active={activeTab?.kind === 'lore'} projectId={projectId} documentReview={props.documentReview} navigationIntent={props.documentReviewNavigationTarget?.target.kind === 'lore_item' ? props.documentReviewNavigationTarget : null} toolNavigationIntent={props.toolNavigationIntent} onEditorFlushHandlerChange={props.onEditorFlushHandlerChange} onOpenLibrary={props.onOpenLoreLibrary} onReferenceItem={referenceInAgent} />
         </RetainedWorkbenchRouteLayer>
-      ) : null}
+      )}
       {tabs.flatMap((tab) => {
         if (tab.kind !== 'file') return []
         const doc = fileDocuments?.get(tab.path) ?? (fileDocument?.path === tab.path ? fileDocument : null)
         if (!doc || doc.project_id !== projectId) return []
         const active = activeTab?.kind === 'file' && activeTab.path === tab.path
         const chapter = summary?.chapters?.find((c) => c.path === tab.path)
+        const sharedEditor = { active, projectId, onSave: props.onSaveCurrentFile, onQuoteSelection: quoteInAgent, saveSignal: props.saveSignal, autoSaveEnabled: props.editorAutoSaveEnabled, autoSaveDelayMs: props.editorAutoSaveDelayMs, searchIntent: active ? props.editorSearchIntent : null, onFlushHandlerChange: props.onEditorFlushHandlerChange }
         return (
           <WorkbenchRouteLayer key={`${projectId}:${tab.path}`} visible={active} loadingLabel={loadingLabel}>
-            {doc.kind === 'image' ? (
-              <StableImageFilePreview projectId={projectId} path={tab.path} revision={doc.revision} />
-            ) : doc.kind === 'binary' ? (
-              <StableProjectBinaryPreview />
-            ) : workspaceFileKind(tab.path) !== 'markdown' ? (
-              <StableWritingSourceEditor
-                active={active} projectId={projectId} workspace={workspace} fileTree={fileTree} document={doc}
-                onSelectFile={onSelectFile} onSave={onSaveCurrentFile} onQuoteSelection={quoteInAgent}
-                saveSignal={saveSignal} autoSaveEnabled={editorAutoSaveEnabled} autoSaveDelayMs={editorAutoSaveDelayMs}
-                searchIntent={active ? editorSearchIntent : null} onFlushHandlerChange={onEditorFlushHandlerChange}
-              />
-            ) : (
-              <StableWritingDocumentEditor
-                active={active} projectId={projectId} fileName={tab.path} content={doc.content ?? ''} revision={doc.revision}
-                onSave={onSaveCurrentFile} onQuoteSelection={quoteInAgent} saveSignal={saveSignal}
-                autoSaveEnabled={editorAutoSaveEnabled} autoSaveDelayMs={editorAutoSaveDelayMs}
-                chapterSummary={chapter} onRevealChapter={onRevealChapter} searchIntent={active ? editorSearchIntent : null}
-                onGenerateIllustration={onGenerateIllustration} generateIllustrationDisabled={isStreaming || !chapter}
-                illustrationInsertSignal={active ? illustrationInsertSignal : null} onFlushHandlerChange={onEditorFlushHandlerChange}
-                documentReview={documentReview}
-                documentReviewNavigationIntent={active && documentReviewNavigationTarget?.target.kind === 'workspace_file' && documentReviewNavigationTarget.target.id === tab.path ? documentReviewNavigationTarget : null}
-                readingTypography={readingTypography}
-                onPinLoreToReference={onOpenReferenceTarget ? pinLoreToReference : undefined}
-              />
-            )}
+            {doc.kind === 'image' ? <ImageFilePreview projectId={projectId} path={tab.path} revision={doc.revision} />
+              : doc.kind === 'binary' ? <ProjectBinaryPreview />
+                : workspaceFileKind(tab.path) !== 'markdown'
+                  ? <WritingSourceEditorView {...sharedEditor} workspace={workspace} fileTree={fileTree} document={doc} onSelectFile={props.onSelectFile} />
+                  : <WritingDocumentEditorView {...sharedEditor} fileName={tab.path} content={doc.content ?? ''} revision={doc.revision} chapterSummary={chapter} onRevealChapter={props.onRevealChapter} onGenerateIllustration={props.onGenerateIllustration} generateIllustrationDisabled={props.isStreaming || !chapter} illustrationInsertSignal={active ? props.illustrationInsertSignal : null} documentReview={props.documentReview} readingTypography={props.readingTypography} documentReviewNavigationIntent={active && props.documentReviewNavigationTarget?.target.kind === 'workspace_file' && props.documentReviewNavigationTarget.target.id === tab.path ? props.documentReviewNavigationTarget : null} onPinLoreToReference={onOpenReferenceTarget ? (itemId) => onOpenReferenceTarget({ kind: 'lore-item', itemId }) : undefined} />}
           </WorkbenchRouteLayer>
         )
       })}
       {activeTab ? (
-        activeTab.kind === 'subagent' ? (
-          <AgentSubAgentSessionPanel chrome="tab" projectId={projectId} messages={subAgentConversation.messages} sessionKey={activeTab.sessionKey} onResolveAsk={subAgentConversation.onResolveAsk} />
-        ) : null
+        activeTab.kind === 'subagent' && <AgentSubAgentSessionPanel chrome="tab" projectId={projectId} messages={props.subAgentConversation.messages} sessionKey={activeTab.sessionKey} onResolveAsk={props.subAgentConversation.onResolveAsk} />
       ) : isMobile ? (
         <Empty className="nova-mobile-writing-empty h-full overflow-y-auto">
-          <EmptyHeader>
-            <EmptyMedia variant="icon"><PenLine /></EmptyMedia>
-            <EmptyTitle>{t(loreEmpty ? 'router.mobileEmptyIdeaTitle' : 'router.mobileEmptyContinueTitle')}</EmptyTitle>
-            <EmptyDescription>{t(loreEmpty ? 'router.mobileEmptyIdeaDescription' : 'router.chooseFileMobile')}</EmptyDescription>
-          </EmptyHeader>
+          <EmptyHeader><EmptyMedia variant="icon"><PenLine /></EmptyMedia><EmptyTitle>{t(loreEmpty ? 'router.mobileEmptyIdeaTitle' : 'router.mobileEmptyContinueTitle')}</EmptyTitle><EmptyDescription>{t(loreEmpty ? 'router.mobileEmptyIdeaDescription' : 'router.chooseFileMobile')}</EmptyDescription></EmptyHeader>
           <EmptyContent>
-            {loreEmpty ? <Button size="lg" onClick={onRequestWritingInit}>{t('router.mobileEmptyStart')}<ArrowRight data-icon="inline-end" /></Button> : null}
-            <Button variant={loreEmpty ? 'ghost' : 'default'} size="lg" onClick={() => window.dispatchEvent(new Event(MOBILE_PROJECT_OPEN_EVENT))}>
-              <FolderOpen data-icon="inline-start" />{t('router.mobileEmptyOpenFiles')}
-            </Button>
+            {loreEmpty && <Button size="lg" onClick={props.onRequestWritingInit}>{t('router.mobileEmptyStart')}<ArrowRight data-icon="inline-end" /></Button>}
+            <Button variant={loreEmpty ? 'ghost' : 'default'} size="lg" onClick={() => window.dispatchEvent(new Event(MOBILE_PROJECT_OPEN_EVENT))}><FolderOpen data-icon="inline-start" />{t('router.mobileEmptyOpenFiles')}</Button>
           </EmptyContent>
         </Empty>
       ) : loreEmpty ? (
@@ -222,114 +124,71 @@ export function WritingMainRoute(props: WritingMainRouteProps) {
           <div className="flex max-w-md flex-col items-center gap-3 rounded-[var(--nova-radius)] border border-dashed border-[var(--nova-border)] bg-[var(--nova-surface)] px-6 py-5 shadow-[inset_0_1px_0_rgba(255,255,255,0.03)]">
             <Sparkles className="h-4 w-4 text-[var(--nova-text-muted)]" />
             <div className="space-y-1">
-              <div className="text-xs text-[var(--nova-text-faint)]">{emptyText}</div>
-              <div className="text-sm font-medium text-[var(--nova-text)]">{emptyLoreTitle}</div>
-              <div className="text-xs leading-5 text-[var(--nova-text-faint)]">{emptyLoreDescription}</div>
+              <div className="text-xs text-[var(--nova-text-faint)]">{props.emptyText}</div>
+              <div className="text-sm font-medium text-[var(--nova-text)]">{props.emptyLoreTitle}</div>
+              <div className="text-xs leading-5 text-[var(--nova-text-faint)]">{props.emptyLoreDescription}</div>
             </div>
-            <button type="button" className="nova-nav-item rounded-[var(--nova-radius)] border border-[var(--nova-border)] bg-[var(--nova-surface-2)] px-3 py-1.5 text-xs text-[var(--nova-text-muted)] hover:text-[var(--nova-text)]" onClick={onRequestWritingInit}>
-              {emptyLoreAction}
-            </button>
+            <button type="button" className="nova-nav-item rounded-[var(--nova-radius)] border border-[var(--nova-border)] bg-[var(--nova-surface-2)] px-3 py-1.5 text-xs text-[var(--nova-text-muted)] hover:text-[var(--nova-text)]" onClick={props.onRequestWritingInit}>{props.emptyLoreAction}</button>
           </div>
         </div>
-      ) : (
-        <div className="flex h-full items-center justify-center text-xs text-[var(--nova-text-muted)]">{emptyText}</div>
-      )}
+      ) : <div className="flex h-full items-center justify-center text-xs text-[var(--nova-text-muted)]">{props.emptyText}</div>}
     </>
   )
 
-  const referencePaneContent = referencePaneOpen && onOpenReferenceTarget && onNavigateReferenceHistory && onSwapReferenceWithPrimary && onCloseReferencePane ? (
-    <StableWritingReferencePane
-      projectId={projectId} state={referencePaneState} selectedFile={selectedFile} tabs={tabs} summary={summary}
-      loreItems={loreItems} fileDocument={validReferenceDocument} fileLoadStatus={referenceFileLoadStatus}
-      onOpenTarget={onOpenReferenceTarget} onNavigateHistory={onNavigateReferenceHistory}
-      onSwapWithPrimary={onSwapReferenceWithPrimary} onClose={onCloseReferencePane}
-      onRetryFileLoad={onRetryReferenceFile ?? (() => undefined)}
-      onReferenceFile={onReferenceFile ? referenceFileInAgent : undefined}
-      onReferenceLoreItem={onReferenceLoreItem ? referenceInAgent : undefined}
-      hideCloseButton={isMobile}
+  const referencePaneContent = referencePaneOpen && onOpenReferenceTarget && props.onNavigateReferenceHistory && props.onSwapReferenceWithPrimary && props.onCloseReferencePane ? (
+    <WritingReferencePane
+      projectId={projectId} state={referencePaneState} selectedFile={props.selectedFile} tabs={tabs} summary={summary} loreItems={loreItems}
+      fileDocument={validReferenceDocument} fileLoadStatus={referenceFileLoadStatus} onOpenTarget={onOpenReferenceTarget}
+      onNavigateHistory={props.onNavigateReferenceHistory} onSwapWithPrimary={props.onSwapReferenceWithPrimary} onClose={props.onCloseReferencePane}
+      onRetryFileLoad={props.onRetryReferenceFile ?? (() => undefined)}
+      onReferenceFile={props.onReferenceFile ? (path) => { props.onReferenceFile?.(path); showMobileWritingView('agent') } : undefined}
+      onReferenceLoreItem={referenceInAgent} hideCloseButton={isMobile}
     />
   ) : null
-
-  const primaryViewportPortal = primaryViewportHost ? createPortal(primaryViewport, primaryViewportHost) : null
   const primaryViewportSlot = <StablePortalSlot host={primaryViewportHost} fallback={primaryViewport} className="relative flex h-full min-h-0 w-full min-w-0 flex-1 flex-col" />
 
   return (
     <WorkbenchRouteLayer visible={visible} loadingLabel={loadingLabel}>
-      <div
-        data-writing-content-layer="true"
-        aria-hidden={reviewVisible}
-        inert={reviewVisible}
-        className={`absolute inset-0 z-0 flex min-h-0 flex-col ${reviewVisible ? 'pointer-events-none' : ''}`}
-      >
-        <StableTabController
-          tabs={tabs} activeTabKey={activeTabKey} summary={summary} actions={isMobile ? undefined : tabActions}
-          onActivateTab={onActivateTab} onCloseTab={onCloseTab} onTogglePin={onToggleTabPin} onMoveTab={onMoveTab}
-          onOpenInReference={onOpenReferenceTarget ? openTabInReference : undefined}
+      <div data-writing-content-layer="true" aria-hidden={reviewVisible} inert={reviewVisible} className={`absolute inset-0 z-0 flex min-h-0 flex-col ${reviewVisible ? 'pointer-events-none' : ''}`}>
+        <TabController
+          tabs={tabs} activeTabKey={props.activeTabKey} summary={summary} actions={isMobile ? undefined : props.tabActions}
+          onActivateTab={props.onActivateTab} onCloseTab={props.onCloseTab} onTogglePin={props.onToggleTabPin} onMoveTab={props.onMoveTab}
+          onOpenInReference={onOpenReferenceTarget ? (tab) => { if (tab.kind === 'file') onOpenReferenceTarget({ kind: 'file', path: tab.path }) } : undefined}
         />
-        {isMobile ? (
-          <div ref={splitContainerRef} className="relative flex min-h-0 flex-1 flex-col">
-            {primaryViewportSlot}
-            <Sheet open={referencePaneOpen} onOpenChange={(open) => { if (!open) onCloseReferencePane?.() }}>
-              <SheetContent side="right" className="w-[min(92vw,420px)] max-w-none gap-0 p-0">
-                <SheetTitle className="sr-only">{t('workbench.referencePane.title')}</SheetTitle>
-                {referencePaneContent}
-              </SheetContent>
-            </Sheet>
-          </div>
-        ) : (
-          <div ref={splitContainerRef} className="relative flex min-h-0 flex-1">
-            <PanelMotionGroup
-              id="nova-writing-split-horizontal"
-              orientation="horizontal"
-              defaultLayout={referencePaneOpen ? splitPanelLayout.defaultLayout : undefined}
-              onLayoutChanged={(layout) => { if (referencePaneOpen) splitPanelLayout.persistUserLayout(layout) }}
-              resizeTargetMinimumSize={{ coarse: 16, fine: 1 }}
-              className="min-h-0 min-w-0 flex-1"
-            >
+        <div ref={splitContainerRef} className={`relative flex min-h-0 flex-1 ${isMobile ? 'flex-col' : ''}`}>
+          {isMobile ? (
+            <>
+              {primaryViewportSlot}
+              <Sheet open={referencePaneOpen} onOpenChange={(open) => { if (!open) props.onCloseReferencePane?.() }}>
+                <SheetContent side="right" className="w-[min(92vw,420px)] max-w-none gap-0 p-0"><SheetTitle className="sr-only">{t('workbench.referencePane.title')}</SheetTitle>{referencePaneContent}</SheetContent>
+              </Sheet>
+            </>
+          ) : (
+            <PanelMotionGroup id="nova-writing-split-horizontal" orientation="horizontal" defaultLayout={referencePaneOpen ? splitPanelLayout.defaultLayout : undefined} onLayoutChanged={(layout) => { if (referencePaneOpen) splitPanelLayout.persistUserLayout(layout) }} resizeTargetMinimumSize={{ coarse: 16, fine: 1 }} className="min-h-0 min-w-0 flex-1">
               <Panel id="writing-primary" minSize="280px" className="relative flex min-h-0 min-w-0 flex-col">{primaryViewportSlot}</Panel>
-              <CollapsiblePanelSeparator
-                visible={referencePaneOpen}
-                aria-label={t('layout.resize.referencePane')}
-                className="nova-resize-handle nova-resize-divider nova-resize-divider-vertical relative z-30 -mx-1 w-2 shrink-0 touch-none cursor-col-resize select-none"
-                {...splitPanelLayout.resizeHandleIntentProps}
-              />
-              <CollapsibleResizablePanel
-                id="writing-reference"
-                visible={referencePaneOpen}
-                side="right"
-                defaultSize="360px"
-                initialExpandSize={resolvePanelInitialSize(splitPanelLayout.defaultLayout, 'writing-reference', '360px')}
-                minSize="260px"
-                maxSize="55%"
-                groupResizeBehavior="preserve-pixel-size"
-                className="min-w-0 border-l border-[var(--nova-border-soft)]"
-              >
-                {referencePaneContent}
-              </CollapsibleResizablePanel>
+              <CollapsiblePanelSeparator visible={referencePaneOpen} aria-label={t('layout.resize.referencePane')} className="nova-resize-handle nova-resize-divider nova-resize-divider-vertical relative z-30 -mx-1 w-2 shrink-0 touch-none cursor-col-resize select-none" {...splitPanelLayout.resizeHandleIntentProps} />
+              <CollapsibleResizablePanel id="writing-reference" visible={referencePaneOpen} side="right" defaultSize="360px" initialExpandSize={resolvePanelInitialSize(splitPanelLayout.defaultLayout, 'writing-reference', '360px')} minSize="260px" maxSize="55%" groupResizeBehavior="preserve-pixel-size" className="min-w-0 border-l border-[var(--nova-border-soft)]">{referencePaneContent}</CollapsibleResizablePanel>
             </PanelMotionGroup>
-          </div>
-        )}
+          )}
+        </div>
       </div>
-      {activeReviewThreadID ? (
+      {activeReviewThreadID && (
         <div data-change-review-layer="true" className="nova-change-review-layer absolute inset-0 z-10 min-h-0">
-          <StableChangeReviewWorkspace
-            projectId={projectId} threadID={activeReviewThreadID} scopeRequest={activeReviewRequest}
-            disabled={isStreaming} selectedPath={selectedFile} agentVisible={agentVisible} onToggleAgent={toggleAgent}
-            onClose={onCloseReview} onOpenFile={onOpenReviewFile} onWorkspaceChanged={onWorkspaceChanged}
-            onFeedbackCommentsChange={onFeedbackCommentsChange} hiddenCommentIDs={submittedReviewCommentIDs}
+          <ChangeReviewWorkspaceView
+            projectId={projectId} threadID={activeReviewThreadID} scopeRequest={props.activeReviewRequest} disabled={props.isStreaming} selectedPath={props.selectedFile}
+            agentVisible={props.agentVisible} onToggleAgent={() => { if (isMobile) showMobileWritingView('agent'); else props.onToggleAgent() }}
+            onClose={props.onCloseReview} onOpenFile={props.onOpenReviewFile} onWorkspaceChanged={props.onWorkspaceChanged}
+            onFeedbackCommentsChange={props.onFeedbackCommentsChange} hiddenCommentIDs={props.submittedReviewCommentIDs}
           />
         </div>
-      ) : null}
-      {primaryViewportPortal}
+      )}
+      {primaryViewportHost && createPortal(primaryViewport, primaryViewportHost)}
     </WorkbenchRouteLayer>
   )
 }
 
-export function IdeWritingInfoActions({
-  projectVisible, referencePaneOpen = false, aiVisible, onToggleProjectVisible, onToggleReferencePane, onToggleAgent,
-}: {
-  projectVisible: boolean; referencePaneOpen?: boolean; aiVisible: boolean
-  onToggleProjectVisible: () => void; onToggleReferencePane?: () => void; onToggleAgent: () => void
+export function IdeWritingInfoActions({ projectVisible, referencePaneOpen = false, aiVisible, onToggleProjectVisible, onToggleReferencePane, onToggleAgent }: {
+  projectVisible: boolean; referencePaneOpen?: boolean; aiVisible: boolean; onToggleProjectVisible: () => void; onToggleReferencePane?: () => void; onToggleAgent: () => void
 }) {
   const { t } = useTranslation()
   const items = [
@@ -337,13 +196,5 @@ export function IdeWritingInfoActions({
     ...(onToggleReferencePane ? [{ key: 'ref', testId: 'toggle-reference-pane', active: referencePaneOpen, label: t(referencePaneOpen ? 'router.hideReferencePane' : 'router.showReferencePane'), Icon: Columns2, onClick: onToggleReferencePane }] : []),
     { key: 'agent', active: aiVisible, label: t(aiVisible ? 'router.hideAgent' : 'router.showAgent'), Icon: aiVisible ? PanelRightClose : PanelRightOpen, onClick: onToggleAgent },
   ]
-  return (
-    <>
-      {items.map(({ key, testId, active, label, Icon, onClick }) => (
-        <button key={key} type="button" data-testid={testId} onClick={onClick} aria-label={label} title={label} aria-pressed={active} className={`nova-nav-item flex h-7 w-7 items-center justify-center ${active ? 'is-active' : ''}`}>
-          <Icon className="h-3.5 w-3.5" />
-        </button>
-      ))}
-    </>
-  )
+  return <>{items.map(({ key, testId, active, label, Icon, onClick }) => <button key={key} type="button" data-testid={testId} onClick={onClick} aria-label={label} title={label} aria-pressed={active} className={`nova-nav-item flex h-7 w-7 items-center justify-center ${active ? 'is-active' : ''}`}><Icon className="h-3.5 w-3.5" /></button>)}</>
 }

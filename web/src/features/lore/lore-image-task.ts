@@ -3,11 +3,7 @@ import type { LoreItemImageGenerateRequest } from '@/lib/api'
 export type LoreBatchImageMode = 'missing_covers' | 'additional'
 
 /** The existing configuration Agent owns execution, cancellation and its journal. */
-export function loreImageTaskInstruction(
-  ids: string[],
-  request: LoreItemImageGenerateRequest,
-  mode: LoreBatchImageMode,
-) {
+export function loreImageTaskInstruction(ids: string[], request: LoreItemImageGenerateRequest, mode: LoreBatchImageMode) {
   return [
     'Generate images for the selected lore items as one managed task.',
     `Exact lore item IDs: ${JSON.stringify(ids)}`,

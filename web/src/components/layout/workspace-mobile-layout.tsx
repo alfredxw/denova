@@ -1,50 +1,35 @@
+import { Check, ChevronRight } from 'lucide-react'
 import { useEffect, useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Check, ChevronRight } from 'lucide-react'
-import { MobilePaneHost, type MobilePane } from './mobile-pane-host'
-import { closeMobilePanes, MOBILE_NAVIGATION_OPEN_EVENT, MOBILE_PROJECT_OPEN_EVENT } from './mobile-pane-events'
-import { useMobileViewport } from '@/hooks/useMobileViewport'
 import { Button } from '@/components/ui/button'
+import { useMobileViewport } from '@/hooks/useMobileViewport'
+import { closeMobilePanes, MOBILE_NAVIGATION_OPEN_EVENT, MOBILE_PROJECT_OPEN_EVENT } from './mobile-pane-events'
+import { MobilePaneHost, type MobilePane } from './mobile-pane-host'
 
 export { MOBILE_NAVIGATION_OPEN_EVENT, MOBILE_PROJECT_OPEN_EVENT } from './mobile-pane-events'
 
 export interface MobileNavItem {
-  id: string
-  label: string
-  icon: ReactNode
-  active?: boolean
-  disabled?: boolean
-  onClick: () => void
+  id: string; label: string; icon: ReactNode; active?: boolean; disabled?: boolean; onClick: () => void
 }
 
 export function WorkspaceMobileLayout({ topBar, navigationTools, main, activityItems, settingsItem, projectDrawer, closeLabel, navigationLabel }: {
-  topBar: ReactNode
-  navigationTools: ReactNode
-  main: ReactNode
-  activityItems: MobileNavItem[]
-  settingsItem: MobileNavItem
-  projectDrawer?: MobilePane
-  closeLabel: string
-  navigationLabel: string
+  topBar: ReactNode; navigationTools: ReactNode; main: ReactNode; activityItems: MobileNavItem[]
+  settingsItem: MobileNavItem; projectDrawer?: MobilePane; closeLabel: string; navigationLabel: string
 }) {
   const { t } = useTranslation()
   useMobileViewport()
   const [openPaneId, setOpenPaneId] = useState<string | null>(null)
   useEffect(() => {
-    const open = (id: string) => () => { closeMobilePanes(); setOpenPaneId(id) }
-    const openNav = open('navigation')
-    const openProj = open('project')
+    const openNav = () => { closeMobilePanes(); setOpenPaneId('navigation') }
+    const openProj = () => { closeMobilePanes(); setOpenPaneId('project') }
     window.addEventListener(MOBILE_NAVIGATION_OPEN_EVENT, openNav)
     window.addEventListener(MOBILE_PROJECT_OPEN_EVENT, openProj)
-    return () => {
-      window.removeEventListener(MOBILE_NAVIGATION_OPEN_EVENT, openNav)
-      window.removeEventListener(MOBILE_PROJECT_OPEN_EVENT, openProj)
-    }
+    return () => { window.removeEventListener(MOBILE_NAVIGATION_OPEN_EVENT, openNav); window.removeEventListener(MOBILE_PROJECT_OPEN_EVENT, openProj) }
   }, [])
 
   const groups = [
-    { id: 'creation', title: t('workbench.mobile.creation'), items: activityItems.filter((item) => item.id === 'writing' || item.id === 'story') },
-    { id: 'tools', title: t('workbench.mobile.tools'), items: activityItems.filter((item) => item.id !== 'writing' && item.id !== 'story') },
+    { id: 'creation', title: t('workbench.mobile.creation'), items: activityItems.filter((i) => i.id === 'writing' || i.id === 'story') },
+    { id: 'tools', title: t('workbench.mobile.tools'), items: activityItems.filter((i) => i.id !== 'writing' && i.id !== 'story') },
     { id: 'settings', title: undefined, items: [settingsItem] },
   ]
   const navigation: MobilePane = {

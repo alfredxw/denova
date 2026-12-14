@@ -1,10 +1,6 @@
 const HEARTBEAT_INTERVAL_MS = 25_000
 
-export type TerminalControlFrame =
-  | { type: 'ready' }
-  | { type: 'exit'; code: number; error: string }
-  | { type: 'error'; error: string }
-  | { type: 'pong' }
+export type TerminalControlFrame = { type: 'ready' } | { type: 'exit'; code: number; error: string } | { type: 'error'; error: string } | { type: 'pong' }
 
 export interface TerminalConnectionHandlers {
   onOutput: (chunk: Uint8Array) => void
@@ -27,9 +23,7 @@ export class TerminalConnection {
     socket.binaryType = 'arraybuffer'
     socket.onopen = () => {
       this.stopHeartbeat()
-      this.heartbeatTimer = window.setInterval(() => {
-        if (this.isOpen()) this.socket?.send(JSON.stringify({ type: 'ping' }))
-      }, HEARTBEAT_INTERVAL_MS)
+      this.heartbeatTimer = window.setInterval(() => { if (this.isOpen()) this.socket?.send(JSON.stringify({ type: 'ping' })) }, HEARTBEAT_INTERVAL_MS)
     }
     socket.onmessage = (event) => {
       if (event.data instanceof ArrayBuffer) { this.handlers.onOutput(new Uint8Array(event.data)); return }
@@ -44,20 +38,16 @@ export class TerminalConnection {
   resize(cols: number, rows: number) { if (this.isOpen()) this.socket?.send(JSON.stringify({ type: 'resize', cols, rows })) }
 
   close() {
-    this.closedByClient = true
-    this.stopHeartbeat()
-    const socket = this.socket
-    this.socket = null
-    socket?.close()
-    this.reportClosed()
+    this.closedByClient = true; this.stopHeartbeat()
+    const socket = this.socket; this.socket = null
+    socket?.close(); this.reportClosed()
   }
 
   private isOpen() { return this.socket?.readyState === WebSocket.OPEN }
   private stopHeartbeat() { if (this.heartbeatTimer !== null) { window.clearInterval(this.heartbeatTimer); this.heartbeatTimer = null } }
   private reportClosed() {
     if (this.closeReported) return
-    this.closeReported = true
-    this.stopHeartbeat()
+    this.closeReported = true; this.stopHeartbeat()
     this.handlers.onClosed(this.closedByClient ? 'local' : 'remote')
   }
 }

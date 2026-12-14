@@ -1,7 +1,7 @@
-import { describe, expect, it } from 'vitest'
+import { TableKit } from '@tiptap/extension-table'
 import { MarkdownManager } from '@tiptap/markdown'
 import StarterKit from '@tiptap/starter-kit'
-import { TableKit } from '@tiptap/extension-table'
+import { describe, expect, it } from 'vitest'
 import { createMarkdownParser } from '@/components/Editor/markdownParser'
 import { LoreReference, loreReferenceNames } from './lore-reference'
 
@@ -15,7 +15,7 @@ describe('Lore name references in Markdown', () => {
     ].join('\n\n'))).toEqual(['旧车站', 'white tower', 'Station [East]'])
   })
 
-  it('preserves resolved and missing references through repeated rich/source round trips', () => {
+  it('preserves resolved and missing references through round trips without leaking into unrelated parsers', () => {
     const manager = new MarkdownManager({ marked: createMarkdownParser(), extensions: [StarterKit, TableKit, LoreReference] })
     const source = 'Meets [[白塔议会]] and [[Missing *Name*]]. Literal \\[[Not a Link]].\n\n`[[Code]]`'
     const once = manager.serialize(manager.parse(source))
@@ -24,13 +24,8 @@ describe('Lore name references in Markdown', () => {
     expect(loreReferenceNames(twice)).toEqual(['白塔议会', 'Missing *Name*'])
     expect(twice).toContain('[[Missing *Name*]]')
     expect(twice).toContain('`[[Code]]`')
-  })
 
-  it('does not install Lore tokenizers into unrelated Markdown parsers', () => {
-    loreReferenceNames('[[Reference]]')
     const ordinary = new MarkdownManager({ marked: createMarkdownParser(), extensions: [StarterKit] })
-    expect(ordinary.parse('[[Reference]]')).toMatchObject({
-      content: [{ content: [{ type: 'text', text: '[[Reference]]' }] }],
-    })
+    expect(ordinary.parse('[[Reference]]')).toMatchObject({ content: [{ content: [{ type: 'text', text: '[[Reference]]' }] }] })
   })
 })

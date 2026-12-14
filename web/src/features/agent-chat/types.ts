@@ -7,11 +7,8 @@ import type { AgentChatProjectType } from './api'
 
 export type AgentChatPageId = 'reader' | 'lore' | 'versions'
 export const AGENT_CHAT_PAGE_IDS: readonly AgentChatPageId[] = ['reader', 'lore', 'versions']
-const BOOK_PAGES: readonly AgentChatPageId[] = ['reader', 'lore']
-const VERSION_ONLY_PAGES: readonly AgentChatPageId[] = ['versions']
-
 export const agentChatPageIdsForProjectType = (projectType: AgentChatProjectType): readonly AgentChatPageId[] =>
-  projectType === 'book' ? BOOK_PAGES : VERSION_ONLY_PAGES
+  projectType === 'book' ? ['reader', 'lore'] : ['versions']
 
 export interface AgentChatDocumentReviewNavigation extends DocumentReviewNavigationIntent {
   projectId: string
@@ -35,39 +32,16 @@ export type AgentChatGroupId = 'primary' | 'secondary'
 export const AGENT_CHAT_GROUP_IDS: readonly AgentChatGroupId[] = ['primary', 'secondary']
 
 interface AgentChatTabCommon {
-  id: string
-  projectId: string
-  workspace: string
-  customTitle?: string
-  pinned?: boolean
-  group: AgentChatGroupId
+  id: string; projectId: string; workspace: string; customTitle?: string; pinned?: boolean; group: AgentChatGroupId
 }
 
-export interface AgentChatAgentTab extends AgentChatTabCommon {
-  kind: 'agent'
-  sessionId: string
-  draft?: boolean
-  pendingTitle?: string
-}
-
+export interface AgentChatAgentTab extends AgentChatTabCommon { kind: 'agent'; sessionId: string; draft?: boolean; pendingTitle?: string }
 export interface AgentChatSubAgentTab extends AgentChatTabCommon {
-  kind: 'subagent'
-  parentTabId: string
-  parentSessionId: string
-  sessionKey: string
-  title: string
-  customTitle?: never
-  pinned?: never
+  kind: 'subagent'; parentTabId: string; parentSessionId: string; sessionKey: string; title: string; customTitle?: never; pinned?: never
 }
-
 export interface AgentChatTerminalTab extends AgentChatTabCommon {
-  kind: 'terminal'
-  profileId: TerminalProfileId
-  profileName?: string
-  title: string
-  terminalSessionId?: string
+  kind: 'terminal'; profileId: TerminalProfileId; profileName?: string; title: string; terminalSessionId?: string
 }
-
 export interface AgentChatPageTab extends AgentChatTabCommon { kind: 'page'; pageId: AgentChatPageId }
 export interface AgentChatFilesTab extends AgentChatTabCommon { kind: 'files'; selectedPath?: string }
 export interface AgentChatReviewTab extends AgentChatTabCommon { kind: 'review'; threadID: string; groupID?: string }

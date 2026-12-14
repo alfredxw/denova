@@ -1,5 +1,4 @@
-import { createContext, useContext } from 'react'
-import type { ReactNode } from 'react'
+import { createContext, useContext, type ReactNode } from 'react'
 
 export interface TrajectoryNavigationTarget {
   projectId: string
@@ -16,18 +15,13 @@ interface TrajectoryNavigationContextValue {
   open: (target: TrajectoryNavigationTarget) => void
 }
 
-const disabledTrajectoryNavigation: TrajectoryNavigationContextValue = {
+const TrajectoryNavigationContext = createContext<TrajectoryNavigationContextValue>({
   enabled: false,
   intent: null,
   open: () => undefined,
-}
+})
 
-const TrajectoryNavigationContext = createContext<TrajectoryNavigationContextValue>(disabledTrajectoryNavigation)
-
-export function TrajectoryNavigationProvider({ value, children }: {
-  value: TrajectoryNavigationContextValue
-  children: ReactNode
-}) {
+export function TrajectoryNavigationProvider({ value, children }: { value: TrajectoryNavigationContextValue; children: ReactNode }) {
   return <TrajectoryNavigationContext.Provider value={value}>{children}</TrajectoryNavigationContext.Provider>
 }
 

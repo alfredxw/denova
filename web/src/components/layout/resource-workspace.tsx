@@ -1,16 +1,15 @@
+import { List } from 'lucide-react'
 import { useEffect, useRef, useState, type ComponentProps, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import { List } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { Button } from '@/components/ui/button'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { useIsMobile } from '@/hooks/useIsMobile'
 import { AdaptiveSurface } from './adaptive-surface'
-import { MobileWorkspaceHeader } from './mobile-workspace-header'
 import { MOBILE_PANES_CLOSE_EVENT } from './mobile-pane-events'
+import { MobileWorkspaceHeader } from './mobile-workspace-header'
 import { createStablePortalHost, StablePortalSlot } from './stable-portal-slot'
 
-/** Phone view selection is independent of the desktop inspector's visibility. */
 export function useResponsiveAgentOpen() {
   const isMobile = useIsMobile()
   const desktop = useState(false)
@@ -21,21 +20,10 @@ export function useResponsiveAgentOpen() {
 interface ResourceWorkspaceProps extends ComponentProps<typeof AdaptiveSurface> {
   title: string
   embedded?: boolean
-  secondaryView?: {
-    label: string
-    returnToContentOnSelection?: boolean
-    available: boolean
-    open: boolean
-    onOpenChange: (open: boolean) => void
-  }
-  contentViews?: {
-    value: string
-    items: Array<{ value: string; label: string }>
-    onValueChange: (value: string) => void
-  }
+  secondaryView?: { label: string; returnToContentOnSelection?: boolean; available: boolean; open: boolean; onOpenChange: (open: boolean) => void }
+  contentViews?: { value: string; items: Array<{ value: string; label: string }>; onValueChange: (value: string) => void }
 }
 
-/** Resource directories are transient; editors and Agent conversations are retained views. */
 export function ResourceWorkspace({ title, embedded = false, secondaryView, contentViews, left, right, children, ...props }: ResourceWorkspaceProps) {
   const { t } = useTranslation()
   const isPhone = useIsMobile()
@@ -49,21 +37,15 @@ export function ResourceWorkspace({ title, embedded = false, secondaryView, cont
   const views = contentViews?.items ?? [{ value: 'content', label: t('workbench.mobile.content') }]
 
   useEffect(() => {
-    const selected = () => {
-      if (directoryOpen.current && secondaryView?.returnToContentOnSelection !== false) secondaryView?.onOpenChange(false)
-    }
+    const selected = () => { if (directoryOpen.current && secondaryView?.returnToContentOnSelection !== false) secondaryView?.onOpenChange(false) }
     window.addEventListener(MOBILE_PANES_CLOSE_EVENT, selected)
     return () => window.removeEventListener(MOBILE_PANES_CLOSE_EVENT, selected)
   }, [secondaryView?.onOpenChange, secondaryView?.returnToContentOnSelection])
 
   const secondarySlot = <StablePortalSlot host={secondaryHost} fallback={secondaryContent} className="h-full min-h-0" />
   return (
-    <Tabs
-      value={view}
-      onValueChange={(value) => { secondaryView?.onOpenChange(value === 'secondary'); if (value !== 'secondary') contentViews?.onValueChange(value) }}
-      className="flex h-full min-h-0 min-w-0 flex-1 flex-col gap-0"
-      data-mobile-resource-workspace={isPhone ? 'true' : undefined}
-    >
+    <Tabs value={view} onValueChange={(v) => { secondaryView?.onOpenChange(v === 'secondary'); if (v !== 'secondary') contentViews?.onValueChange(v) }}
+      className="flex h-full min-h-0 min-w-0 flex-1 flex-col gap-0" data-mobile-resource-workspace={isPhone ? 'true' : undefined}>
       <AdaptiveSurface {...props} left={left && { ...left, side: isPhone ? 'right' : left.side }} right={isPhone ? undefined : right && { ...right, content: secondarySlot }}>
         {(controls) => {
           directoryOpen.current = controls.openPaneId === left?.id
@@ -77,11 +59,7 @@ export function ResourceWorkspace({ title, embedded = false, secondaryView, cont
                   </TabsList>
                 </div>
               ) : <h2 className="nova-mobile-page-title min-w-0 flex-1 truncate text-center">{title}</h2>}
-              {left && (
-                <Button variant="ghost" size="icon" aria-label={t('workbench.mobile.directory', { label: left.title })} aria-haspopup="dialog" aria-expanded={controls.openPaneId === left.id} onClick={controls.openLeft}>
-                  <List />
-                </Button>
-              )}
+              {left && <Button variant="ghost" size="icon" aria-label={t('workbench.mobile.directory', { label: left.title })} aria-haspopup="dialog" aria-expanded={controls.openPaneId === left.id} onClick={controls.openLeft}><List /></Button>}
             </>
           )
           const effectiveControls = isPhone && secondaryView ? {
@@ -107,7 +85,7 @@ export function ResourceWorkspace({ title, embedded = false, secondaryView, cont
           )
         }}
       </AdaptiveSurface>
-      {secondaryHost && secondaryContent ? createPortal(secondaryContent, secondaryHost, 'resource-secondary') : null}
+      {secondaryHost && secondaryContent && createPortal(secondaryContent, secondaryHost, 'resource-secondary')}
     </Tabs>
   )
 }

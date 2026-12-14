@@ -1,28 +1,14 @@
-import ReactMarkdown from 'react-markdown'
-import type { Components } from 'react-markdown'
+import ReactMarkdown, { type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { cn } from '@/lib/utils'
 
 export type MarkdownRendererComponents = Components
 
-interface MarkdownRendererProps {
-  content: string
-  components?: Components
+export function MarkdownRenderer({ content, components }: { content: string; components?: Components }) {
+  return <ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>{content}</ReactMarkdown>
 }
 
-export function MarkdownRenderer({ content, components }: MarkdownRendererProps) {
-  return (
-    <ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>
-      {content}
-    </ReactMarkdown>
-  )
-}
-
-interface ThemedMarkdownRendererProps extends MarkdownRendererProps {
-  className?: string
-}
-
-export function ThemedMarkdownRenderer({ content, components, className }: ThemedMarkdownRendererProps) {
+export function ThemedMarkdownRenderer({ content, components, className }: { content: string; components?: Components; className?: string }) {
   return (
     <div className={cn('chat-agent-message min-w-0 text-[var(--nova-text)]', className)}>
       <MarkdownRenderer content={content} components={components} />

@@ -4,18 +4,11 @@ import { BookOpen, Bot, Folder, Globe, History, Image, Languages, Settings2, Shi
 export const MODEL_ENDPOINT_FIELD_KEYS: readonly string[] = ['settings.model.endpointAliasLabel', 'settings.model.profileProviderLabel', 'settings.model.profileProtocolLabel', 'common.baseUrl', 'settings.model.profileKeyLabel', 'settings.model.sessionKeyMappingLabel', 'settings.model.sessionKeyFieldLabel']
 export const MODEL_PROFILE_FIELD_KEYS: readonly string[] = ['settings.model.profileModelLabel', 'settings.model.profileAliasLabel', 'settings.model.profileTemperatureLabel', 'settings.model.maxTokens', 'settings.model.contextWindow']
 export const IMAGE_ENDPOINT_FIELD_KEYS: readonly string[] = ['settings.imageApi.endpointAliasLabel', 'settings.imageApi.provider', 'settings.imageApi.protocol', 'common.baseUrl', 'settings.imageApi.profileKeyLabel']
-
 export const DECISION_ENDPOINT_FIELD_KEYS: readonly string[] = ['settings.model.endpointAliasLabel', 'settings.decision.endpoint', 'settings.decision.apiKey']
 export const DECISION_PROFILE_FIELD_KEYS: readonly string[] = ['settings.decision.model', 'settings.model.profileAliasLabel']
 
 type SettingsGroup = 'preferences' | 'creation' | 'models' | 'tools' | 'system'
-type SettingsSectionDefinition = {
-  id: string
-  group: SettingsGroup
-  titleKey: string
-  icon: LucideIcon
-  fieldKeys: readonly string[]
-}
+type SettingsSectionDefinition = { id: string; group: SettingsGroup; titleKey: string; icon: LucideIcon; fieldKeys: readonly string[] }
 
 /** Navigation and search share one ordered definition; groups do not change a setting's scope. */
 export const SETTINGS_SECTIONS = [
@@ -52,9 +45,5 @@ export const SETTINGS_SECTIONS = [
 ] as const satisfies readonly SettingsSectionDefinition[]
 
 export type SettingsSectionId = (typeof SETTINGS_SECTIONS)[number]['id']
-
 /** A transient navigation request also reveals fields inside collapsed editors. */
-export interface SettingsFieldRequest {
-  id: SettingsSectionId
-  fieldKey?: string
-}
+export interface SettingsFieldRequest { id: SettingsSectionId; fieldKey?: string }

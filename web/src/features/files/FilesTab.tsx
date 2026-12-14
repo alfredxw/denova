@@ -1,7 +1,6 @@
 import { FileCode2, FileWarning, PanelRightClose, PanelRightOpen, Save, WrapText } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { toast } from '@/lib/toast'
 import { EmptyState } from '@/components/common/EmptyState'
 import { LoadingState } from '@/components/common/LoadingState'
 import { MarkdownViewToggle } from '@/components/common/MarkdownEditPreview'
@@ -13,344 +12,131 @@ import type { WorkspaceChangeMetadata } from '@/features/changes/types'
 import { ProjectExplorerPane } from '@/features/project-explorer/ProjectExplorerPane'
 import { useProjectExplorerPreferences } from '@/features/project-explorer/preferences'
 import { useProjectExplorer } from '@/features/project-explorer/use-project-explorer'
-import { ProjectMarkdownPreview } from './ProjectMarkdownPreview'
-import { ProjectFileBreadcrumb } from './ProjectFileBreadcrumb'
-import { ProjectSourceEditor } from './ProjectSourceEditor'
+import { toast } from '@/lib/toast'
 import { isPreviewableMarkdown } from './file-language'
-import {
-  persistProjectFileEditorPreferences,
-  readProjectFileEditorPreferences,
-  type ProjectFileEditorPreferences,
-} from './preferences'
+import { persistProjectFileEditorPreferences, readProjectFileEditorPreferences, type ProjectFileEditorPreferences } from './preferences'
+import { ProjectFileBreadcrumb } from './ProjectFileBreadcrumb'
+import { ProjectMarkdownPreview } from './ProjectMarkdownPreview'
+import { ProjectSourceEditor } from './ProjectSourceEditor'
 import { useProjectFileEditor } from './use-project-file-editor'
 
-interface FilesTabProps {
-  projectId: string
-  workspace: string
-  selectedPath: string | null
-  autoSaveEnabled: boolean
-  autoSaveDelayMs: number
-  editorRefreshSignal?: number
-  treeRefreshSignal?: number
-  onSelectedPathChange: (path: string | null) => void
+const GHOST_BTN = 'text-[var(--nova-text-muted)] hover:bg-[var(--nova-hover)] hover:text-[var(--nova-text)]'
+
+export function FilesTab({ projectId, workspace, selectedPath, autoSaveEnabled, autoSaveDelayMs, editorRefreshSignal = 0, treeRefreshSignal = 0, onSelectedPathChange, onFlushHandlerChange, onWorkspaceChanged }: {
+  projectId: string; workspace: string; selectedPath: string | null; autoSaveEnabled: boolean; autoSaveDelayMs: number
+  editorRefreshSignal?: number; treeRefreshSignal?: number; onSelectedPathChange: (path: string | null) => void
   onFlushHandlerChange?: (handler: EditorFlushHandler | null) => void
   onWorkspaceChanged?: (workspace: string, paths: string[], metadata: WorkspaceChangeMetadata) => void | Promise<void>
-}
-
-/** A general project tab: Monaco on the left, an adaptive project file tree on the right. */
-export function FilesTab({
-  projectId,
-  workspace,
-  selectedPath,
-  autoSaveEnabled,
-  autoSaveDelayMs,
-  editorRefreshSignal = 0,
-  treeRefreshSignal = 0,
-  onSelectedPathChange,
-  onFlushHandlerChange,
-  onWorkspaceChanged,
-}: FilesTabProps) {
+}) {
   const { t } = useTranslation()
-  const {
-    preferences,
-    setTreeVisible,
-    setDirectoryExpanded,
-    collapseAll,
-    removeBranch,
-    relocateBranch,
-  } = useProjectExplorerPreferences(projectId)
+  const { preferences, setTreeVisible, setDirectoryExpanded, collapseAll, removeBranch, relocateBranch } = useProjectExplorerPreferences(projectId)
   const [editorPreferences, setEditorPreferences] = useState<ProjectFileEditorPreferences>(readProjectFileEditorPreferences)
   const [markdownViews, setMarkdownViews] = useState<ReadonlyMap<string, boolean>>(() => new Map())
-  const tree = useProjectExplorer({
-    projectId,
-    expandedPaths: preferences.expandedPaths,
-    selectedPath,
-  })
+  const tree = useProjectExplorer({ projectId, expandedPaths: preferences.expandedPaths, selectedPath })
   const editor = useProjectFileEditor({
-    projectId,
-    selectedPath,
-    autoSaveEnabled,
-    autoSaveDelayMs,
-    onSaved: (path) => onWorkspaceChanged?.(workspace, [path], {
-      impact: 'content',
-      origin: 'files-tab',
-    }),
+    projectId, selectedPath, autoSaveEnabled, autoSaveDelayMs,
+    onSaved: (path) => onWorkspaceChanged?.(workspace, [path], { impact: 'content', origin: 'files-tab' }),
   })
-  const editorRefreshSignalRef = useRef(editorRefreshSignal)
-  const treeRefreshSignalRef = useRef(treeRefreshSignal)
+  const signalsRef = useRef({ editor: editorRefreshSignal, tree: treeRefreshSignal })
 
+  useEffect(() => { persistProjectFileEditorPreferences(editorPreferences) }, [editorPreferences])
+  useEffect(() => { onFlushHandlerChange?.(editor.flush); return () => onFlushHandlerChange?.(null) }, [editor.flush, onFlushHandlerChange])
   useEffect(() => {
-    persistProjectFileEditorPreferences(editorPreferences)
-  }, [editorPreferences])
-
-  useEffect(() => {
-    onFlushHandlerChange?.(editor.flush)
-    return () => onFlushHandlerChange?.(null)
-  }, [editor.flush, onFlushHandlerChange])
+    if (signalsRef.current.editor !== editorRefreshSignal) {
+      signalsRef.current.editor = editorRefreshSignal
+      void editor.reload().catch((cause) => console.error('[features/files/FilesTab.tsx] synchronizing the selected file failed', { projectId, cause }))
+    }
+    if (signalsRef.current.tree !== treeRefreshSignal) {
+      signalsRef.current.tree = treeRefreshSignal
+      void tree.refresh().catch((cause) => console.error('[features/files/FilesTab.tsx] synchronizing the project tree failed', { projectId, cause }))
+    }
+  }, [editor.reload, editorRefreshSignal, projectId, tree.refresh, treeRefreshSignal])
 
   const refresh = useCallback(async () => {
-    try {
-      await Promise.all([tree.refresh(), editor.reload()])
-    } catch (cause) {
-      console.error('[features/files/FilesTab.tsx] refreshing files failed', { projectId, cause })
-      toast.error(t('files.tree.refreshFailed'), {
-        description: cause instanceof Error ? cause.message : String(cause),
-      })
-    }
+    try { await Promise.all([tree.refresh(), editor.reload()]) }
+    catch (cause) { console.error('[features/files/FilesTab.tsx] refreshing files failed', { projectId, cause }); toast.error(t('files.tree.refreshFailed'), { description: cause instanceof Error ? cause.message : String(cause) }) }
   }, [editor.reload, projectId, t, tree.refresh])
 
-  useEffect(() => {
-    if (editorRefreshSignalRef.current === editorRefreshSignal) return
-    editorRefreshSignalRef.current = editorRefreshSignal
-    void editor.reload().catch((cause) => {
-      console.error('[features/files/FilesTab.tsx] synchronizing the selected file failed', { projectId, cause })
-    })
-  }, [editor.reload, editorRefreshSignal, projectId])
-
-  useEffect(() => {
-    if (treeRefreshSignalRef.current === treeRefreshSignal) return
-    treeRefreshSignalRef.current = treeRefreshSignal
-    void tree.refresh().catch((cause) => {
-      console.error('[features/files/FilesTab.tsx] synchronizing the project tree failed', { projectId, cause })
-    })
-  }, [projectId, tree.refresh, treeRefreshSignal])
-
   const selectFile = useCallback(async (path: string) => {
-    if (path === selectedPath) return
-    if (!await editor.flush()) return
-    onSelectedPathChange(path)
+    if (path !== selectedPath && await editor.flush()) onSelectedPathChange(path)
   }, [editor.flush, onSelectedPathChange, selectedPath])
 
-  const markdownDocument = editor.document?.kind === 'text' && isPreviewableMarkdown(editor.document.path)
-    ? editor.document
-    : null
-  const markdownPreview = markdownDocument ? (markdownViews.get(markdownDocument.path) ?? true) : false
-  const setMarkdownPreview = useCallback((preview: boolean) => {
-    if (!markdownDocument) return
-    setMarkdownViews((current) => new Map(current).set(markdownDocument.path, preview))
-  }, [markdownDocument])
-  const toggleWordWrap = useCallback(() => {
-    setEditorPreferences((current) => ({ ...current, wordWrap: !current.wordWrap }))
-  }, [])
-  const openMarkdownFile = useCallback((path: string) => {
-    void selectFile(path)
-  }, [selectFile])
-
-  const runOperation = useCallback(async <Result,>(paths: string[], operation: () => Promise<Result>): Promise<Result> => {
+  const runOp = useCallback(async <R,>(paths: string[], op: () => Promise<R>, flushPath?: string): Promise<R> => {
+    if (flushPath && (selectedPath === flushPath || selectedPath?.startsWith(`${flushPath}/`)) && !await editor.flush()) throw new Error(t('files.operation.failed'))
     try {
-      const result = await operation()
-      await onWorkspaceChanged?.(workspace, paths, {
-        impact: 'structure',
-        origin: 'files-tab',
-      })
+      const result = await op()
+      await onWorkspaceChanged?.(workspace, paths, { impact: 'structure', origin: 'files-tab' })
       return result
     } catch (cause) {
       console.error('[features/files/FilesTab.tsx] project file operation failed', { projectId, paths, cause })
-      toast.error(t('files.operation.failed'), {
-        description: cause instanceof Error ? cause.message : String(cause),
-      })
+      toast.error(t('files.operation.failed'), { description: cause instanceof Error ? cause.message : String(cause) })
       throw cause
     }
-  }, [onWorkspaceChanged, projectId, t, workspace])
+  }, [editor.flush, onWorkspaceChanged, projectId, selectedPath, t, workspace])
 
-  const createItem = useCallback(async (path: string, type: 'file' | 'dir') => {
-    await runOperation([path], () => tree.createItem(path, type))
-    if (type === 'file') onSelectedPathChange(path)
-  }, [onSelectedPathChange, runOperation, tree.createItem])
-
-  const deleteItem = useCallback(async (path: string) => {
-    if (selectedPath === path || selectedPath?.startsWith(`${path}/`)) {
-      if (!await editor.flush()) throw new Error(t('files.operation.failed'))
-    }
-    await runOperation([path], () => tree.deleteItem(path))
-    removeBranch(path)
-    if (selectedPath === path || selectedPath?.startsWith(`${path}/`)) onSelectedPathChange(null)
-  }, [editor.flush, onSelectedPathChange, removeBranch, runOperation, selectedPath, t, tree.deleteItem])
-
-  const renameItem = useCallback(async (path: string, newName: string) => {
-    if (selectedPath === path || selectedPath?.startsWith(`${path}/`)) {
-      if (!await editor.flush()) throw new Error(t('files.operation.failed'))
-    }
-    const renamedPath = await runOperation([path], () => tree.renameItem(path, newName))
-    relocateBranch(path, renamedPath)
-    if (selectedPath === path) onSelectedPathChange(renamedPath)
-    else if (selectedPath?.startsWith(`${path}/`)) onSelectedPathChange(`${renamedPath}${selectedPath.slice(path.length)}`)
-  }, [editor.flush, onSelectedPathChange, relocateBranch, runOperation, selectedPath, t, tree.renameItem])
-
-  const copyItem = useCallback(async (from: string, to: string) => {
-    await runOperation([from, to], () => tree.copyItem(from, to))
-  }, [runOperation, tree.copyItem])
-
-  const moveItem = useCallback(async (from: string, to: string) => {
-    if (selectedPath === from || selectedPath?.startsWith(`${from}/`)) {
-      if (!await editor.flush()) throw new Error(t('files.operation.failed'))
-    }
-    await runOperation([from, to], () => tree.moveItem(from, to))
-    relocateBranch(from, to)
+  const relocateSelection = (from: string, to: string | null) => {
     if (selectedPath === from) onSelectedPathChange(to)
-    else if (selectedPath?.startsWith(`${from}/`)) onSelectedPathChange(`${to}${selectedPath.slice(from.length)}`)
-  }, [editor.flush, onSelectedPathChange, relocateBranch, runOperation, selectedPath, t, tree.moveItem])
+    else if (selectedPath?.startsWith(`${from}/`)) onSelectedPathChange(to === null ? null : `${to}${selectedPath.slice(from.length)}`)
+  }
 
-  const sidebar = (
-    <ProjectExplorerPane
-      projectId={projectId}
-      nodes={tree.nodes}
-      workspace={workspace}
-      selectedPath={selectedPath}
-      expandedPaths={preferences.expandedPaths}
-      gitStatus={tree.gitStatus}
-      loading={tree.loading}
-      loadingPaths={tree.loadingPaths}
-      error={tree.error}
-      onSelectFile={selectFile}
-      onDirectoryExpand={tree.loadDirectory}
-      onDirectoryExpandedChange={setDirectoryExpanded}
-      onCollapseAll={collapseAll}
-      onLoadMore={tree.loadMore}
-      onCreateItem={createItem}
-      onDeleteItem={deleteItem}
-      onRenameItem={renameItem}
-      onCopyItem={copyItem}
-      onMoveItem={moveItem}
-      onRefresh={refresh}
-    />
-  )
+  const markdownDoc = editor.document?.kind === 'text' && isPreviewableMarkdown(editor.document.path) ? editor.document : null
+  const markdownPreview = markdownDoc ? (markdownViews.get(markdownDoc.path) ?? true) : false
+  const toggleWordWrap = useCallback(() => setEditorPreferences((c) => ({ ...c, wordWrap: !c.wordWrap })), [])
+  const isEditableText = editor.document?.kind === 'text' && editor.document.editable
 
   return (
     <AdaptiveSurface
-      className="h-full min-h-0"
-      collapseAt={700}
-      mobilePaneScope="surface"
-      rightResize={{
-        layoutKey: `nova-project-files-layout:v1:${projectId}`,
-        label: t('layout.resize.right'),
-        defaultSize: '280px',
-        minSize: '210px',
-        maxSize: '45%',
-        mainMinSize: '300px',
-      }}
+      className="h-full min-h-0" collapseAt={700} mobilePaneScope="surface"
+      rightResize={{ layoutKey: `nova-project-files-layout:v1:${projectId}`, label: t('layout.resize.right'), defaultSize: '280px', minSize: '210px', maxSize: '45%', mainMinSize: '300px' }}
       right={{
-        id: `project-files-tree-${projectId}`,
-        side: 'right',
-        title: t('files.tree.title'),
-        content: sidebar,
-        desktopVisible: preferences.treeVisible,
-        desktopClassName: 'h-full min-h-0 min-w-0 border-l border-[var(--nova-border)]',
-        mobileClassName: 'w-[min(88vw,360px)]',
-        onOpen: () => setTreeVisible(true),
-        onClose: () => setTreeVisible(false),
+        id: `project-files-tree-${projectId}`, side: 'right', title: t('files.tree.title'), desktopVisible: preferences.treeVisible,
+        desktopClassName: 'h-full min-h-0 min-w-0 border-l border-[var(--nova-border)]', mobileClassName: 'w-[min(88vw,360px)]',
+        onOpen: () => setTreeVisible(true), onClose: () => setTreeVisible(false),
+        content: (
+          <ProjectExplorerPane
+            projectId={projectId} nodes={tree.nodes} workspace={workspace} selectedPath={selectedPath} expandedPaths={preferences.expandedPaths}
+            gitStatus={tree.gitStatus} loading={tree.loading} loadingPaths={tree.loadingPaths} error={tree.error}
+            onSelectFile={selectFile} onDirectoryExpand={tree.loadDirectory} onDirectoryExpandedChange={setDirectoryExpanded}
+            onCollapseAll={collapseAll} onLoadMore={tree.loadMore} onRefresh={refresh}
+            onCreateItem={async (path, type) => { await runOp([path], () => tree.createItem(path, type)); if (type === 'file') onSelectedPathChange(path) }}
+            onDeleteItem={async (path) => { await runOp([path], () => tree.deleteItem(path), path); removeBranch(path); relocateSelection(path, null) }}
+            onRenameItem={async (path, newName) => { const renamed = await runOp([path], () => tree.renameItem(path, newName), path); relocateBranch(path, renamed); relocateSelection(path, renamed) }}
+            onCopyItem={async (from, to) => { await runOp([from, to], () => tree.copyItem(from, to)) }}
+            onMoveItem={async (from, to) => { await runOp([from, to], () => tree.moveItem(from, to), from); relocateBranch(from, to); relocateSelection(from, to) }}
+          />
+        ),
       }}
     >
       {(controls) => (
         <main className="flex h-full min-h-0 min-w-0 flex-col bg-[var(--nova-bg)] text-[var(--nova-text)]">
           <div className="nova-files-toolbar flex h-11 shrink-0 items-center gap-2 border-b border-[var(--nova-border)] bg-[var(--nova-surface)] px-2.5 sm:px-3">
-            <ProjectFileBreadcrumb
-              workspace={workspace}
-              nodes={tree.nodes}
-              selectedPath={selectedPath}
-              loading={tree.loading}
-              gitStatus={tree.gitStatus}
-              onSelectFile={selectFile}
-              onDirectoryExpand={tree.loadDirectory}
-              onLoadMore={tree.loadMore}
-            />
-            {markdownDocument ? (
-              <MarkdownViewToggle
-                preview={markdownPreview}
-                onPreviewChange={setMarkdownPreview}
-                sourceLabel={t('files.editor.sourceMode')}
-              />
-            ) : null}
-            {editor.document?.kind === 'text' && !markdownPreview ? (
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon-sm"
-                aria-pressed={editorPreferences.wordWrap}
-                onClick={toggleWordWrap}
+            <ProjectFileBreadcrumb workspace={workspace} nodes={tree.nodes} selectedPath={selectedPath} loading={tree.loading} gitStatus={tree.gitStatus} onSelectFile={selectFile} onDirectoryExpand={tree.loadDirectory} onLoadMore={tree.loadMore} />
+            {markdownDoc && <MarkdownViewToggle preview={markdownPreview} onPreviewChange={(p) => setMarkdownViews((c) => new Map(c).set(markdownDoc.path, p))} sourceLabel={t('files.editor.sourceMode')} />}
+            {editor.document?.kind === 'text' && !markdownPreview && (
+              <Button type="button" variant="ghost" size="icon-sm" aria-pressed={editorPreferences.wordWrap} onClick={toggleWordWrap}
                 aria-label={t(editorPreferences.wordWrap ? 'files.editor.disableWordWrap' : 'files.editor.enableWordWrap')}
-                className={editorPreferences.wordWrap ? 'bg-[var(--nova-active)] text-[var(--nova-text)]' : 'text-[var(--nova-text-muted)] hover:bg-[var(--nova-hover)] hover:text-[var(--nova-text)]'}
-              >
-                <WrapText />
-              </Button>
-            ) : null}
-            {editor.document?.kind === 'text' && editor.document.editable ? (
-              <AutosaveStatusIndicator
-                className="nova-files-autosave"
-                status={editor.status}
-                error={editor.autoSaveError}
-                onRetry={editor.retry}
-                showSavedLabel={false}
-              />
-            ) : editor.document ? (
-              <span className="hidden shrink-0 rounded border border-[var(--nova-border)] bg-[var(--nova-surface-2)] px-1.5 py-0.5 text-[10px] text-[var(--nova-text-faint)] sm:inline">
-                {t('files.editor.readOnly')}
-              </span>
-            ) : null}
-            {editor.document?.kind === 'text' && editor.document.editable ? (
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon-sm"
-                disabled={!editor.dirty || editor.status === 'saving'}
-                onClick={() => void editor.flush(true)}
-                aria-label={t('files.editor.save')}
-                className="text-[var(--nova-text-muted)] hover:bg-[var(--nova-hover)] hover:text-[var(--nova-text)]"
-              >
-                <Save />
-              </Button>
-            ) : null}
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon-sm"
-              onClick={() => {
-                if (controls.isMobile) controls.openRight()
-                else setTreeVisible(!preferences.treeVisible)
-              }}
-              aria-label={t(preferences.treeVisible && !controls.isMobile ? 'files.tree.hide' : 'files.tree.open')}
-              className="text-[var(--nova-text-muted)] hover:bg-[var(--nova-hover)] hover:text-[var(--nova-text)]"
-            >
+                className={editorPreferences.wordWrap ? 'bg-[var(--nova-active)] text-[var(--nova-text)]' : GHOST_BTN}><WrapText /></Button>
+            )}
+            {isEditableText ? (
+              <>
+                <AutosaveStatusIndicator className="nova-files-autosave" status={editor.status} error={editor.autoSaveError} onRetry={editor.retry} showSavedLabel={false} />
+                <Button type="button" variant="ghost" size="icon-sm" disabled={!editor.dirty || editor.status === 'saving'} onClick={() => void editor.flush(true)} aria-label={t('files.editor.save')} className={GHOST_BTN}><Save /></Button>
+              </>
+            ) : editor.document && (
+              <span className="hidden shrink-0 rounded border border-[var(--nova-border)] bg-[var(--nova-surface-2)] px-1.5 py-0.5 text-[10px] text-[var(--nova-text-faint)] sm:inline">{t('files.editor.readOnly')}</span>
+            )}
+            <Button type="button" variant="ghost" size="icon-sm" className={GHOST_BTN}
+              onClick={() => (controls.isMobile ? controls.openRight() : setTreeVisible(!preferences.treeVisible))}
+              aria-label={t(preferences.treeVisible && !controls.isMobile ? 'files.tree.hide' : 'files.tree.open')}>
               {preferences.treeVisible && !controls.isMobile ? <PanelRightClose /> : <PanelRightOpen />}
             </Button>
           </div>
           <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-            {editor.loading ? (
-              <LoadingState label={t('files.editor.loading')} className="h-full min-h-0" />
-            ) : editor.error ? (
-              <EmptyState
-                variant="page"
-                icon={FileWarning}
-                title={t('files.editor.loadFailed')}
-                description={editor.error}
-                action={{ label: t('common.retry'), onClick: () => void editor.reload() }}
-              />
-            ) : markdownDocument && markdownPreview ? (
-              <ProjectMarkdownPreview
-                projectId={projectId}
-                path={markdownDocument.path}
-                content={editor.draft}
-                onOpenFile={openMarkdownFile}
-              />
-            ) : editor.document ? (
-              <ProjectSourceEditor
-                key={`${projectId}:${editor.document.path}`}
-                projectId={projectId}
-                document={editor.document}
-                value={editor.draft}
-                wordWrap={editorPreferences.wordWrap}
-                onWordWrapToggle={toggleWordWrap}
-                onChange={editor.setDraft}
-                onSave={() => void editor.flush(true)}
-              />
-            ) : (
-              <EmptyState
-                variant="page"
-                icon={FileCode2}
-                title={t('files.editor.noSelection')}
-                description={t('files.editor.noSelectionDescription')}
-              />
-            )}
+            {editor.loading ? <LoadingState label={t('files.editor.loading')} className="h-full min-h-0" />
+              : editor.error ? <EmptyState variant="page" icon={FileWarning} title={t('files.editor.loadFailed')} description={editor.error} action={{ label: t('common.retry'), onClick: () => void editor.reload() }} />
+              : markdownDoc && markdownPreview ? <ProjectMarkdownPreview projectId={projectId} path={markdownDoc.path} content={editor.draft} onOpenFile={(p) => void selectFile(p)} />
+              : editor.document ? <ProjectSourceEditor key={`${projectId}:${editor.document.path}`} projectId={projectId} document={editor.document} value={editor.draft} wordWrap={editorPreferences.wordWrap} onWordWrapToggle={toggleWordWrap} onChange={editor.setDraft} onSave={() => void editor.flush(true)} />
+              : <EmptyState variant="page" icon={FileCode2} title={t('files.editor.noSelection')} description={t('files.editor.noSelectionDescription')} />}
           </div>
         </main>
       )}

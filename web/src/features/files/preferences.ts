@@ -2,32 +2,25 @@ export interface ProjectFileEditorPreferences {
   wordWrap: boolean
 }
 
-const PROJECT_FILE_EDITOR_PREFERENCES_VERSION = 1
+const PREFERENCES_KEY = 'nova.project-file-editor.preferences.v1'
 
-export function defaultProjectFileEditorPreferences(): ProjectFileEditorPreferences {
-  return { wordWrap: true }
-}
+export const defaultProjectFileEditorPreferences = (): ProjectFileEditorPreferences => ({ wordWrap: true })
 
 export function readProjectFileEditorPreferences(): ProjectFileEditorPreferences {
-  const fallback = defaultProjectFileEditorPreferences()
   try {
-    const raw = window.localStorage.getItem(editorPreferencesKey())
-    if (!raw) return fallback
+    const raw = window.localStorage.getItem(PREFERENCES_KEY)
+    if (!raw) return defaultProjectFileEditorPreferences()
     const parsed = JSON.parse(raw) as Partial<ProjectFileEditorPreferences>
     return { wordWrap: parsed.wordWrap !== false }
   } catch {
-    return fallback
+    return defaultProjectFileEditorPreferences()
   }
 }
 
 export function persistProjectFileEditorPreferences(preferences: ProjectFileEditorPreferences) {
   try {
-    window.localStorage.setItem(editorPreferencesKey(), JSON.stringify({ wordWrap: preferences.wordWrap }))
+    window.localStorage.setItem(PREFERENCES_KEY, JSON.stringify({ wordWrap: preferences.wordWrap }))
   } catch {
-    // The editor remains usable with defaults in restricted webviews.
+    // Keep defaults in restricted webviews.
   }
-}
-
-function editorPreferencesKey() {
-  return `nova.project-file-editor.preferences.v${PROJECT_FILE_EDITOR_PREFERENCES_VERSION}`
 }

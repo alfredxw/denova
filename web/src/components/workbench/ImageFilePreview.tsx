@@ -10,7 +10,6 @@ export function ImageFilePreview({ projectId, path, revision = '' }: { projectId
   const name = path.split('/').pop() || path
   const src = projectFileAssetURL(projectId, path, revision)
   const imageTitle = t('editor.preview.imageTitle', { file: name })
-
   return (
     <div className="flex h-full min-h-0 flex-col bg-[var(--nova-bg)] text-[var(--nova-text)]">
       <div className="flex min-h-11 shrink-0 items-center gap-2 border-b border-[var(--nova-border)] bg-[var(--nova-surface)] px-3">
@@ -19,30 +18,19 @@ export function ImageFilePreview({ projectId, path, revision = '' }: { projectId
           <div className="truncate text-sm font-medium">{name}</div>
           <div className="truncate font-mono text-[11px] text-[var(--nova-text-faint)]">{path}</div>
         </div>
-        <span className="shrink-0 rounded-md border border-[var(--nova-border)] bg-[var(--nova-surface-2)] px-2 py-1 text-[11px] text-[var(--nova-text-muted)]">
-          {t('editor.preview.readOnly')}
-        </span>
+        <span className="shrink-0 rounded-md border border-[var(--nova-border)] bg-[var(--nova-surface-2)] px-2 py-1 text-[11px] text-[var(--nova-text-muted)]">{t('editor.preview.readOnly')}</span>
       </div>
-      {revision === MISSING_WORKSPACE_REVISION ? (
+      {revision === MISSING_WORKSPACE_REVISION && (
         <div role="alert" className="flex shrink-0 items-start gap-2 border-b border-[var(--nova-warning)]/30 bg-[var(--nova-warning-bg)] px-3 py-2 text-[11px] text-[var(--nova-text-muted)]">
           <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-[var(--nova-warning)]" />
-          <div className="min-w-0">
-            <div className="font-medium text-[var(--nova-text)]">{t('editor.orphaned.title')}</div>
-            <div className="mt-0.5 text-[var(--nova-text-faint)]">{t('editor.orphaned.readOnlyDescription')}</div>
-          </div>
+          <div className="min-w-0"><div className="font-medium text-[var(--nova-text)]">{t('editor.orphaned.title')}</div><div className="mt-0.5 text-[var(--nova-text-faint)]">{t('editor.orphaned.readOnlyDescription')}</div></div>
         </div>
-      ) : null}
+      )}
       <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto bg-[var(--nova-surface-2)] p-4">
         <ImagePreviewDialog src={src} title={imageTitle} alt={imageTitle} path={path}>
-          <button
-            type="button"
-            className="group relative flex max-h-full max-w-full items-center justify-center rounded-lg border border-[var(--nova-border)] bg-black/80 p-2 shadow-[var(--nova-shadow)] transition hover:border-[var(--nova-accent)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--nova-accent)]"
-            aria-label={t('editor.preview.openImage')}
-          >
+          <button type="button" aria-label={t('editor.preview.openImage')} className="group relative flex max-h-full max-w-full items-center justify-center rounded-lg border border-[var(--nova-border)] bg-black/80 p-2 shadow-[var(--nova-shadow)] transition hover:border-[var(--nova-accent)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--nova-accent)]">
             <img src={src} alt={imageTitle} className="max-h-[calc(100vh-8rem)] max-w-full rounded-md object-contain" />
-            <span className="absolute right-3 top-3 rounded-md border border-white/20 bg-black/50 p-1.5 text-white opacity-0 backdrop-blur transition group-hover:opacity-100 group-focus-visible:opacity-100">
-              <Maximize2 className="h-4 w-4" />
-            </span>
+            <span className="absolute right-3 top-3 rounded-md border border-white/20 bg-black/50 p-1.5 text-white opacity-0 backdrop-blur transition group-hover:opacity-100 group-focus-visible:opacity-100"><Maximize2 className="h-4 w-4" /></span>
           </button>
         </ImagePreviewDialog>
       </div>
