@@ -133,9 +133,6 @@ func (p restorePlanner) ApplyLocked(id string, paths []string, settings VersionA
 		return VersionRestoreResult{}, err
 	}
 
-	if err := assetstore.MigrateRestored(s.workspace, s.repository); err != nil {
-		return VersionRestoreResult{}, fmt.Errorf("migrate restored creative assets: %w", err)
-	}
 	nextStatus, statusErr := s.statusLocked(context.Background(), settings)
 	target := plan.Target
 	restoredPaths := make([]string, 0, len(plan.Changes))

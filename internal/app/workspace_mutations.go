@@ -11,58 +11,6 @@ import (
 	"denova/internal/workspace/autosave"
 )
 
-// workspaceMutationRuntime is a workspace-scoped snapshot of the services
-// needed by unmanaged filesystem mutations. Callers must use these captured
-// services instead of resolving the active runtime again while the lease is held.
-type workspaceMutationRuntime struct {
-	bookService     *book.Service
-	versionService  *book.VersionService
-	versionSettings book.VersionAutoSettings
-}
-
-// withExclusiveWorkspaceMutation binds an unmanaged filesystem mutation to
-// both the active App runtime and the shared workspace-change write lease.
-func (s *workspaceService) withExclusiveWorkspaceMutation(
-	ctx context.Context,
-	action func(workspaceMutationRuntime) error,
-) error {
-	a := s.app
-	a.mu.RLock()
-	defer a.mu.RUnlock()
-
-	if a.workspace == "" || a.bookService == nil || a.versionService == nil {
-		return ErrNoWorkspace
-	}
-	stateRoot := ""
-	if a.cfg != nil {
-		stateRoot = a.cfg.ProjectStoreDir
-	}
-	fsSvc, err := workspaceFSService(a.workspace, stateRoot)
-	if err != nil {
-		return err
-	}
-	runtime := workspaceMutationRuntime{
-		bookService:     a.bookService,
-		versionService:  a.versionService,
-		versionSettings: versionAutoSettingsForConfig(a.cfg),
-	}
-	return fsSvc.WithWriteLock(ctx, func() error {
-		return action(runtime)
-	})
-}
-
-// CreateWorkspaceItem creates one file or directory under the same workspace
-// lease used by editor, Agent, review, undo, and redo mutations.
-func (a *App) CreateWorkspaceItem(ctx context.Context, path, itemType, content string) error {
-	return a.workspaceService().withExclusiveWorkspaceMutation(ctx, func(runtime workspaceMutationRuntime) error {
-		if err := runtime.bookService.Create(path, itemType, content); err != nil {
-			return err
-		}
-		scheduleAutoVersion(runtime.versionService, runtime.versionSettings)
-		return nil
-	})
-}
-
 // RecordAutosaveConflict durably preserves every side of a merge conflict in
 // the process-wide Denova data directory before a caller resolves it.
 func (a *App) RecordAutosaveConflict(ctx context.Context, input autosave.Input) (autosave.AppendResult, error) {

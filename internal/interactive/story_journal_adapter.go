@@ -28,12 +28,6 @@ func (s *Store) openStoryJournalLocked(storyID string) (*storyJournalHandle, err
 		return nil, err
 	}
 	defer releaseStory()
-	if _, err := s.migrateReleasedStoryCompactionJournal(storyID); err != nil {
-		return nil, err
-	}
-	if _, err := s.migrateReleasedStoryContinuationJournal(storyID); err != nil {
-		return nil, err
-	}
 	meta, err := readStoryJournalHeader(s.storyPath(storyID))
 	if err != nil {
 		return nil, err
@@ -62,14 +56,6 @@ func (s *Store) openStoryJournalLocked(storyID string) (*storyJournalHandle, err
 		s.storyJournals = make(map[string]*storyJournalHandle)
 	}
 	s.storyJournals[storyID] = handle
-	if strings.TrimSpace(handle.projection.Meta.StoryDirectorID) != "" {
-		meta := handle.projection.Meta
-		if err := s.migrateReleasedGamePresetLocked(storyID, &meta); err != nil {
-			delete(s.storyJournals, storyID)
-			_ = journal.Close()
-			return nil, err
-		}
-	}
 	return handle, nil
 }
 

@@ -1,9 +1,6 @@
 package interactive
 
 import (
-	"encoding/json"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -52,85 +49,6 @@ func TestGamePlanningGuideDefinesFutureBlueprintBoundary(t *testing.T) {
 		if !strings.Contains(guide, required) {
 			t.Fatalf("planning guide missing %q:\n%s", required, guide)
 		}
-	}
-}
-
-func TestReleasedGamePresetMigrationPreservesEffectiveStoryChoices(t *testing.T) {
-	novaDir := t.TempDir()
-	workspace := t.TempDir()
-	legacyRefs := DefaultStoryDirectorModuleRefs()
-	legacyRefs.EventPackagesDisabled = true
-	legacy, err := NewStoryDirectorLibrary(novaDir).Create(StoryDirector{
-		ID: "legacy-mystery", Name: "Legacy mystery", ModuleRefs: legacyRefs,
-		Strategy: StoryDirectorStrategy{
-			RuleStateConsumptionMode: RuleStateConsumptionModeSuggestionsOnly,
-			RuleVisibilityMode:       RuleVisibilityModePublicRoll,
-			PromptMarkdown:           "## Legacy private outline\n\nDo not infer a new structure from this text.",
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	store := NewStoreWithNovaDir(workspace, novaDir)
-	story, err := store.CreateStory(CreateStoryRequest{Title: "Released story", ModuleRefs: &legacyRefs})
-	if err != nil {
-		t.Fatal(err)
-	}
-	storyPath := store.storyPath(story.ID)
-	data, err := os.ReadFile(storyPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	lines := strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
-	var header map[string]any
-	if err := json.Unmarshal([]byte(lines[0]), &header); err != nil {
-		t.Fatal(err)
-	}
-	delete(header, "planning_template_id")
-	delete(header, "module_refs")
-	delete(header, "check_settings")
-	header["story_director_id"] = legacy.ID
-	headerJSON, err := json.Marshal(header)
-	if err != nil {
-		t.Fatal(err)
-	}
-	lines[0] = string(headerJSON)
-	if err := os.WriteFile(storyPath, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	migratedStore := NewStoreWithNovaDir(workspace, novaDir)
-	if _, err := migratedStore.Snapshot(story.ID, "main"); err != nil {
-		t.Fatal(err)
-	}
-	meta, _, err := migratedStore.readStoryLocked(story.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if meta.StoryDirectorID != "" || meta.PlanningTemplateID != DefaultGamePlanningTemplateID {
-		t.Fatalf("migrated planning identity = legacy:%q template:%q", meta.StoryDirectorID, meta.PlanningTemplateID)
-	}
-	if meta.ModuleRefs == nil || !meta.ModuleRefs.EventPackagesDisabled {
-		t.Fatalf("migrated module refs = %#v", meta.ModuleRefs)
-	}
-	if meta.CheckSettings.RuleStateConsumptionMode != RuleStateConsumptionModeSuggestionsOnly || meta.CheckSettings.RuleVisibilityMode != RuleVisibilityModePublicRoll {
-		t.Fatalf("migrated check settings = %#v", meta.CheckSettings)
-	}
-	backupDir := filepath.Join(workspace, "interactive", "story", "migrations", "v0.3.3-game-planning")
-	for _, name := range []string{"story-" + story.ID + ".jsonl.bak", "game-preset-" + legacy.ID + ".json.bak"} {
-		if _, err := os.Stat(filepath.Join(backupDir, name)); err != nil {
-			t.Fatalf("missing migration backup %s: %v", name, err)
-		}
-	}
-	presetBackup, err := os.ReadFile(filepath.Join(backupDir, "game-preset-"+legacy.ID+".json.bak"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(presetBackup), "Legacy private outline") {
-		t.Fatalf("legacy planning Markdown missing from preset backup:\n%s", presetBackup)
-	}
-	if _, err := migratedStore.Snapshot(story.ID, "main"); err != nil {
-		t.Fatalf("idempotent reload: %v", err)
 	}
 }
 

@@ -59,9 +59,6 @@ func ForStore(stateRoot string) (*Service, error) {
 		return existing, nil
 	}
 	filePath := filepath.Join(abs, commentsRelDir, commentsFileName)
-	if err := migrateLegacyLedgers(abs, filePath); err != nil {
-		return nil, fmt.Errorf("migrate legacy review ledgers: %w", err)
-	}
 	items, err := readCommentsFile(filePath)
 	if err != nil {
 		return nil, err

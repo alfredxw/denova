@@ -34,9 +34,3 @@ func RuleSystems(dataRoot string) string {
 func ActorStates(dataRoot string) string {
 	return filepath.Join(Root(dataRoot), "actor-states")
 }
-
-// LegacyGamePresets retains the v0.3.3 composition presets while stories lazily
-// migrate to independent planning, narrative, event, rule, state, and image IDs.
-func LegacyGamePresets(dataRoot string) string {
-	return filepath.Join(Root(dataRoot), "legacy", "v0.3.3-game-presets")
-}

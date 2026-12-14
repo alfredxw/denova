@@ -278,8 +278,8 @@ func (a *App) verifiedWorkspaceMutationCallback(
 	automationCallback := a.automationMutationCallback(source)
 	return func(ctx context.Context, mutations []agenttool.Mutation, verification agenttool.Verification) {
 		automationCallback(ctx, mutations, verification)
-		if len(mutations) > 0 {
-			scheduleAutoVersion(versionService, settings)
+		if len(mutations) > 0 && versionService != nil {
+			versionService.ScheduleAutoVersion(settings)
 		}
 	}
 }

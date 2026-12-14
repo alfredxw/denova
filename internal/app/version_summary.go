@@ -50,13 +50,6 @@ func (a *App) versionSummaryGeneratorSnapshot() versionSummaryGeneratorFunc {
 	return generator
 }
 
-func (s *workspaceService) inferVersionMessage(ctx context.Context, explicitMessage, source string, runtime *versionCreateRuntime) (string, error) {
-	return s.app.inferVersionMessageForResources(ctx, explicitMessage, source, versionSummaryResources{
-		workspace: runtime.workspace, cfg: &runtime.cfg, bookService: runtime.bookService,
-		versionService: runtime.versionService, sessionStore: runtime.sessionStore, settings: runtime.settings,
-	})
-}
-
 type versionSummaryResources struct {
 	workspace      string
 	cfg            *config.Config

@@ -182,9 +182,6 @@ func New(ctx context.Context, cfg *config.Config) (_ *App, err error) {
 	if err != nil {
 		return nil, fmt.Errorf("load registered Projects for metadata migration: %w", err)
 	}
-	if err := migratePortableApprovalSettings(dataDir, registry); err != nil {
-		return nil, fmt.Errorf("migrate Agent approval rules: %w", err)
-	}
 	if rules, changed := portableApprovalRules(registeredProjects, cfg.AgentApprovalRules); changed {
 		cfg.AgentApprovalRules = rules
 	}

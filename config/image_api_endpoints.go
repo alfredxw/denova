@@ -146,8 +146,7 @@ func clearImageProfileEndpoint(profile ImageAPIProfileSettings) ImageAPIProfileS
 }
 
 func migrateImageAPIEndpointSettings(settings Settings) (Settings, bool) {
-	settings, legacyMigrated := migrateLegacyImageSettings(settings)
-	migrated := legacyMigrated || hasEmbeddedImageAPIEndpointSettings(settings)
+	migrated := hasEmbeddedImageAPIEndpointSettings(settings)
 	endpoints := sanitizeImageAPIEndpoints(settings.ImageAPIEndpoints)
 	profiles := make([]ImageAPIProfileSettings, 0, len(settings.ImageAPIProfiles))
 	for _, profile := range settings.ImageAPIProfiles {

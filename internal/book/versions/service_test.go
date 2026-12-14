@@ -651,46 +651,6 @@ func TestGoGitVersionRestorePathsRollsBackOnApplyFailure(t *testing.T) {
 	}
 }
 
-func TestProjectRepositoryMigratesReleasedHistoryAndSurvivesRelink(t *testing.T) {
-	workspaceA := t.TempDir()
-	writeFile(t, workspaceA, "chapters/ch0001.md", "released content")
-	legacyRepository := filepath.Join(workspaceA, ".git")
-	legacy := NewService(workspaceA, legacyRepository)
-	first, err := legacy.Create("released version", VersionSourceManual, DefaultAutoSettings())
-	if err != nil {
-		t.Fatalf("create released workspace-local version: %v", err)
-	}
-	legacy.Close()
-
-	stateRepository := filepath.Join(t.TempDir(), "stores", "versions", "repository")
-	migrated, err := MigrateLegacyRepository(workspaceA, stateRepository)
-	if err != nil || !migrated {
-		t.Fatalf("migrate released version repository: migrated=%v err=%v", migrated, err)
-	}
-	if _, err := os.Stat(legacyRepository); err != nil {
-		t.Fatalf("released repository must remain as rollback source: %v", err)
-	}
-
-	workspaceB := t.TempDir()
-	writeFile(t, workspaceB, "chapters/ch0001.md", "relinked content")
-	relinked := NewService(workspaceB, stateRepository)
-	history, err := relinked.History(10)
-	if err != nil || len(history) != 1 || history[0].ID != first.Version.ID {
-		t.Fatalf("relinked Project history=%#v err=%v", history, err)
-	}
-	second, err := relinked.Create("version after relink", VersionSourceManual, DefaultAutoSettings())
-	if err != nil || second.Version == nil {
-		t.Fatalf("create version after relink: result=%#v err=%v", second, err)
-	}
-	history, err = relinked.History(10)
-	if err != nil || len(history) != 2 {
-		t.Fatalf("Project history after relink=%#v err=%v", history, err)
-	}
-	if _, err := os.Stat(filepath.Join(workspaceB, ".git")); !os.IsNotExist(err) {
-		t.Fatalf("relinked content directory must not receive a .git repository, err=%v", err)
-	}
-}
-
 func newVersionTestService(t *testing.T, workspace string) *Service {
 	t.Helper()
 	return NewService(workspace, filepath.Join(t.TempDir(), "repository"))

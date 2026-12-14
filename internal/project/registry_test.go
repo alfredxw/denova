@@ -1,6 +1,7 @@
 package project
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -56,6 +57,17 @@ func TestRegistryManagedProjectSurvivesDataDirectoryRelocation(t *testing.T) {
 	readJSONFileForTest(t, filepath.Join(secondRoot, "projects.json"), &persisted)
 	if len(persisted.Projects) != 1 || persisted.Projects[0].WorkspacePath != "" {
 		t.Fatalf("registry persisted a runtime absolute path: %#v", persisted.Projects)
+	}
+}
+
+func readJSONFileForTest(t *testing.T, path string, target any) {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(data, target); err != nil {
+		t.Fatal(err)
 	}
 }
 

@@ -1,11 +1,6 @@
 package project
 
-import (
-	"os"
-	"path/filepath"
-	"strings"
-	"testing"
-)
+import "testing"
 
 func TestStoreDirNameBaseProducesPortableReadableNames(t *testing.T) {
 	tests := map[string]string{
@@ -30,34 +25,5 @@ func TestStoreDirNameValidationUsesCaseInsensitiveCollisionKeys(t *testing.T) {
 	}
 	if err := validateStoreDirNames(projects); err == nil {
 		t.Fatal("case-insensitive Store directory collision was accepted")
-	}
-}
-
-func TestProjectIDStoreDirectoryMigrationNeverMergesExistingStores(t *testing.T) {
-	denovaDir := t.TempDir()
-	registry := NewRegistry(denovaDir)
-	record := Record{ID: "project-one", Type: TypeGeneral, StoreDirName: "Book"}
-	source := filepath.Join(denovaDir, storeDirectoryName, record.ID)
-	destination := filepath.Join(denovaDir, storeDirectoryName, record.StoreDirName)
-	for _, path := range []string{source, destination} {
-		if err := os.MkdirAll(path, 0o700); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := os.WriteFile(filepath.Join(source, "source.txt"), []byte("source"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(destination, "destination.txt"), []byte("destination"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	err := registry.migrateProjectIDStoreDirectories([]Record{record})
-	if err == nil || !strings.Contains(err.Error(), "destination already exists") {
-		t.Fatalf("Store migration conflict error = %v", err)
-	}
-	for _, path := range []string{filepath.Join(source, "source.txt"), filepath.Join(destination, "destination.txt")} {
-		if _, err := os.Stat(path); err != nil {
-			t.Fatalf("Store migration conflict changed %s: %v", path, err)
-		}
 	}
 }

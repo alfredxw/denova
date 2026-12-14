@@ -1,18 +1,11 @@
 package interactive
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
-	"reflect"
 	"strings"
 	"time"
-
-	"denova/internal/presetlayout"
-	"denova/internal/revisionjson"
 )
 
 const (
@@ -26,10 +19,6 @@ const (
 )
 
 var ErrStoryDirectorRevisionConflict = errors.New("游戏预设已被其他操作更新，请重新加载后再保存 / Game Preset changed elsewhere; reload before saving")
-
-type StoryDirectorLibrary struct {
-	novaDir string
-}
 
 type StoryDirector struct {
 	Version           int                           `json:"version"`
@@ -60,127 +49,6 @@ type StoryDirectorStrategy struct {
 
 type StoryDirectorTRPGSystem struct {
 	RuleTemplates []RuleCheck `json:"rule_templates,omitempty"`
-}
-
-func NewStoryDirectorLibrary(novaDir string) *StoryDirectorLibrary {
-	return &StoryDirectorLibrary{novaDir: novaDir}
-}
-
-func (l *StoryDirectorLibrary) Create(director StoryDirector) (StoryDirector, error) {
-	if err := os.MkdirAll(l.dir(), 0o755); err != nil {
-		return StoryDirector{}, err
-	}
-	if err := validateStoryDirectorWriteBounds(director); err != nil {
-		return StoryDirector{}, err
-	}
-	director = normalizeStoryDirector(director)
-	if director.ID == "" {
-		director.ID = newStoryDirectorID(director.Name)
-	}
-	director.BuiltinOverridden = false
-	if err := validateStoryDirectorID(director.ID); err != nil {
-		return StoryDirector{}, err
-	}
-	path := filepath.Join(l.dir(), director.ID+".json")
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	director.CreatedAt = firstNonEmptyString(director.CreatedAt, now)
-	director.UpdatedAt = now
-	director = ResolveStoryDirectorModules(l.novaDir, director)
-	document, err := storyDirectorFileStore(path).Create(context.Background(), director)
-	if errors.Is(err, revisionjson.ErrAlreadyExists) {
-		return StoryDirector{}, fmt.Errorf("游戏预设已存在 / Game Preset already exists: %s", director.ID)
-	}
-	if err != nil {
-		return StoryDirector{}, err
-	}
-	director = document.Value
-	director.Path, director.Revision = path, document.Revision
-	return applyStoryDirectorOwnership(director), nil
-}
-
-func (l *StoryDirectorLibrary) dir() string {
-	return presetlayout.LegacyGamePresets(l.novaDir)
-}
-
-func parseStoryDirectorFile(path string) (StoryDirector, error) {
-	document, err := storyDirectorFileStore(path).Read(context.Background())
-	if err != nil {
-		return StoryDirector{}, err
-	}
-	director := document.Value
-	director.Path = path
-	director.Revision = document.Revision
-	return applyStoryDirectorOwnership(director), nil
-}
-
-func decodeStoryDirectorJSON(data []byte) (StoryDirector, error) {
-	var director StoryDirector
-	if err := json.Unmarshal(data, &director); err != nil {
-		return StoryDirector{}, err
-	}
-	return director, nil
-}
-
-func storyDirectorFileStore(path string) revisionjson.Store[StoryDirector] {
-	return revisionjson.NewStore(path, revisionjson.Codec[StoryDirector]{
-		Decode: func(data []byte) (StoryDirector, error) {
-			director, err := decodeStoryDirectorJSON(data)
-			if err != nil {
-				return StoryDirector{}, fmt.Errorf("解析游戏预设 JSON 失败 / Failed to parse Game Preset JSON: %w", err)
-			}
-			director = normalizeStoryDirector(director)
-			return director, validatePersistedStoryDirector(director)
-		},
-		Encode: func(director StoryDirector) ([]byte, error) {
-			director = normalizeStoryDirector(director)
-			if err := validatePersistedStoryDirector(director); err != nil {
-				return nil, err
-			}
-			director.Path, director.Revision, director.Error = "", "", ""
-			director.Invalid, director.Custom = false, false
-			data, err := json.MarshalIndent(director, "", "  ")
-			return append(data, '\n'), err
-		},
-	})
-}
-
-func validatePersistedStoryDirector(director StoryDirector) error {
-	if err := validateStoryDirectorID(director.ID); err != nil {
-		return err
-	}
-	return validateStoryDirectorWriteBounds(director)
-}
-
-func applyStoryDirectorOwnership(director StoryDirector) StoryDirector {
-	if !IsBuiltinStoryDirectorID(director.ID) {
-		director.Custom = true
-		director.BuiltinOverridden = false
-		return director
-	}
-	director.Custom = false
-	director.BuiltinOverridden = director.BuiltinOverridden || storyDirectorDiffersFromBuiltin(director)
-	return director
-}
-
-func storyDirectorDiffersFromBuiltin(director StoryDirector) bool {
-	return !reflect.DeepEqual(storyDirectorComparable(director), storyDirectorComparable(DefaultStoryDirector()))
-}
-
-func storyDirectorComparable(director StoryDirector) StoryDirector {
-	director = normalizeStoryDirector(director)
-	if snapshot := FreezeActorStateSchema(director.ActorState, false); snapshot != nil {
-		director.ActorState = snapshot.System
-	}
-	director.Path = ""
-	director.Custom = false
-	director.BuiltinOverridden = false
-	director.Invalid = false
-	director.Error = ""
-	director.CreatedAt = ""
-	director.UpdatedAt = ""
-	director.Revision = ""
-	director.ResolvedSnapshot = StoryDirectorResolvedSnapshot{}
-	return director
 }
 
 func DefaultStoryDirector() StoryDirector {

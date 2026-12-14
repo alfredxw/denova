@@ -662,7 +662,7 @@ func decodeSettingsFileWithMigration(path string, data []byte) (Settings, bool, 
 	}
 	s := document.Settings
 	migrated := document.ChapterGroupMin != nil || document.ChapterGroupMax != nil ||
-		hasLegacyImageSettings(s) || hasEmbeddedModelEndpointSettings(s) || hasEmbeddedImageAPIEndpointSettings(s)
+		hasEmbeddedModelEndpointSettings(s) || hasEmbeddedImageAPIEndpointSettings(s)
 	if err := validateSettingsRuntimes(s); err != nil {
 		return Settings{}, false, fmt.Errorf("validate settings %s: %w", path, err)
 	}

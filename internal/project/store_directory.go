@@ -3,7 +3,6 @@ package project
 import (
 	"errors"
 	"fmt"
-	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -178,104 +177,6 @@ func validateStoreDirNames(projects []Record) error {
 			)
 		}
 		seen[key] = record.ID
-	}
-	return nil
-}
-
-// migrateLegacyProjectStoreRoot atomically adopts the unreleased project-state
-// root. A conflicting stores root is never merged or overwritten.
-func (registry *Registry) migrateLegacyProjectStoreRoot() error {
-	source := filepath.Join(registry.denovaDir, legacyProjectStateDirectoryName)
-	destination := filepath.Join(registry.denovaDir, storeDirectoryName)
-	sourceInfo, sourceErr := os.Lstat(source)
-	destinationInfo, destinationErr := os.Lstat(destination)
-	if sourceErr != nil && !errors.Is(sourceErr, os.ErrNotExist) {
-		return fmt.Errorf("inspect legacy Project Store root %s: %w", source, sourceErr)
-	}
-	if destinationErr != nil && !errors.Is(destinationErr, os.ErrNotExist) {
-		return fmt.Errorf("inspect Project Store root %s: %w", destination, destinationErr)
-	}
-	if sourceErr != nil {
-		if destinationErr == nil && (destinationInfo.Mode()&os.ModeSymlink != 0 || !destinationInfo.IsDir()) {
-			return fmt.Errorf("Project Store root is not a directory: %s", destination)
-		}
-		return nil
-	}
-	if sourceInfo.Mode()&os.ModeSymlink != 0 || !sourceInfo.IsDir() {
-		return fmt.Errorf("legacy Project Store root is not a directory: %s", source)
-	}
-	if destinationErr == nil {
-		return fmt.Errorf("Project Store migration destination already exists: %s", destination)
-	}
-	if err := os.Rename(source, destination); err != nil {
-		return fmt.Errorf("move Project Store root to %s: %w", destination, err)
-	}
-	slog.Info(
-		"[internal/project/store_directory.go] migrated Project Store root",
-		"source", source,
-		"destination", destination,
-	)
-	return nil
-}
-
-// migrateLegacyProjectStores finishes the coupled metadata migration only
-// when loading an older Registry schema. Current-schema reads stay lazy.
-func (registry *Registry) migrateLegacyProjectStores(projects []Record) error {
-	if err := registry.migrateProjectIDStoreDirectories(projects); err != nil {
-		return err
-	}
-	for _, record := range projects {
-		receipt := filepath.Join(registry.denovaDir, storeDirectoryName, record.StoreDirName, "migration.json")
-		if _, err := ensureCurrentStoreMigrationReceipt(receipt, record.ID); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// migrateProjectIDStoreDirectories moves the unreleased ID-named layout to
-// the persisted readable directory. It never merges or overwrites Store data.
-func (registry *Registry) migrateProjectIDStoreDirectories(projects []Record) error {
-	storesRoot := filepath.Join(registry.denovaDir, storeDirectoryName)
-	for _, record := range projects {
-		source := filepath.Join(storesRoot, record.ID)
-		destination := filepath.Join(storesRoot, record.StoreDirName)
-		if filepath.Clean(source) == filepath.Clean(destination) {
-			continue
-		}
-
-		sourceInfo, sourceErr := os.Lstat(source)
-		destinationInfo, destinationErr := os.Lstat(destination)
-		if sourceErr != nil && !errors.Is(sourceErr, os.ErrNotExist) {
-			return fmt.Errorf("inspect legacy Project Store %s: %w", source, sourceErr)
-		}
-		if destinationErr != nil && !errors.Is(destinationErr, os.ErrNotExist) {
-			return fmt.Errorf("inspect readable Project Store %s: %w", destination, destinationErr)
-		}
-		if sourceErr != nil {
-			if destinationErr == nil && (destinationInfo.Mode()&os.ModeSymlink != 0 || !destinationInfo.IsDir()) {
-				return fmt.Errorf("Project Store destination is not a directory: %s", destination)
-			}
-			continue
-		}
-		if sourceInfo.Mode()&os.ModeSymlink != 0 || !sourceInfo.IsDir() {
-			return fmt.Errorf("legacy Project Store is not a directory: %s", source)
-		}
-		if destinationErr == nil {
-			if os.SameFile(sourceInfo, destinationInfo) {
-				continue
-			}
-			return fmt.Errorf("Project Store migration destination already exists: %s", destination)
-		}
-		if err := os.Rename(source, destination); err != nil {
-			return fmt.Errorf("move Project Store to %s: %w", destination, err)
-		}
-		slog.Info(
-			"[internal/project/store_directory.go] migrated Project Store directory",
-			"project_id", record.ID,
-			"source", source,
-			"destination", destination,
-		)
 	}
 	return nil
 }

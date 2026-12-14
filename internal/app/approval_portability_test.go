@@ -53,47 +53,6 @@ func TestPortableApprovalRulesUseProjectIDForManagedProjects(t *testing.T) {
 	}
 }
 
-func TestMigratePortableApprovalSettingsBacksUpAndRemovesManagedRoot(t *testing.T) {
-	t.Parallel()
-	dataRoot := t.TempDir()
-	managedRoot := filepath.Join(dataRoot, "projects", "Portable Book")
-	if err := os.MkdirAll(managedRoot, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	registry := projectdomain.NewRegistry(dataRoot)
-	record, err := registry.Add(managedRoot, projectdomain.TypeBook, "Portable Book")
-	if err != nil {
-		t.Fatal(err)
-	}
-	settingsPath := config.UserConfigPath(dataRoot)
-	if err := config.WriteSettingsFile(settingsPath, config.Settings{
-		AgentApprovalRules: []config.AgentApprovalRule{portableApprovalTestRule("managed", record.ID, managedRoot)},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := migratePortableApprovalSettings(dataRoot, registry); err != nil {
-		t.Fatal(err)
-	}
-	settings, err := config.ReadSettingsFile(settingsPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(settings.AgentApprovalRules) != 1 || settings.AgentApprovalRules[0].ProjectID != record.ID || settings.AgentApprovalRules[0].Workspace != "" {
-		t.Fatalf("migrated approval rules = %#v", settings.AgentApprovalRules)
-	}
-	backups, err := filepath.Glob(filepath.Join(dataRoot, "backups", portableDataBackupDirectory, "config-*.toml"))
-	if err != nil || len(backups) != 1 {
-		t.Fatalf("approval backups=%#v err=%v", backups, err)
-	}
-	backup, err := os.ReadFile(backups[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(backup), managedRoot) {
-		t.Fatalf("backup did not preserve the previous workspace path: %s", backup)
-	}
-}
-
 func portableApprovalTestRule(id, projectID, workspace string) config.AgentApprovalRule {
 	return config.AgentApprovalRule{
 		ID: "approval-" + id, Scope: config.AgentApprovalRuleWorkspace,
