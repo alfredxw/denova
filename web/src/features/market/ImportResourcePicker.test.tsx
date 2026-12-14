@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { fireEvent, render, screen, within } from '@testing-library/react'
 import { expect, it, vi } from 'vitest'
-import { ImportResourcePicker } from './ImportResourcePicker'
+import { ImportResourcePicker } from './ResourcePicker'
 import type { PackagePreview } from './api'
 vi.mock('./ResourcePreview', () => ({ ResourcePreview: () => <p>Readable content</p> }))
 const candidate: PackagePreview = {

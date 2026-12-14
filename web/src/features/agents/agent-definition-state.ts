@@ -1,61 +1,45 @@
 import { imageAPIProfileID, imageAPIProfileLabel, imageAPIProfilesWithDefault } from '@/features/settings/image-profiles'
 import { modelEndpointID, modelProfileID, modelProfileLabel, modelProfilesWithDefault, selectableModelProfiles } from '@/features/settings/model-profiles'
 import type {
-  AgentSkillOverride,
-  AgentSkillPolicy,
-  AgentToolOverride,
-  CustomAgentConfig,
-  ImageAPIProfileSettings,
-  LayeredSettings,
-  ModelProfileSettings,
-  Settings,
-  SettingsLayer,
+  AgentSkillOverride, AgentSkillPolicy, AgentToolOverride, CustomAgentConfig,
+  LayeredSettings, Settings, SettingsLayer,
 } from '@/features/settings/types'
-import { runtimeKindForContract } from './agent-contracts'
 import { mergeAgentModelOverride, mergeAgentPromptOverride } from './agent-configuration-sections'
+import { runtimeKindForContract } from './agent-registry'
 
 type Translate = (key: string, options?: Record<string, unknown>) => string
 type ProfileOption = { id: string; label: string }
 
+const formatProfileOptions = (profiles: Map<string, string>, t: Translate): ProfileOption[] =>
+  Array.from(profiles.entries()).map(([id, label]) => ({
+    id, label: id === 'default' ? t('agents.option.defaultProfile', { label }) : t('agents.option.profile', { id, label }),
+  }))
+
 export function resolveInheritedImageProfileID(layered: LayeredSettings | null, layer: SettingsLayer): string {
+  const layers = layer === 'workspace' ? [layered?.default, layered?.global, layered?.user] : [layered?.default, layered?.global]
   let value = 'default'
-  for (const settings of inheritedLayers(layered, layer)) {
-    const candidate = settings?.default_image_api_profile_id?.trim()
-    if (candidate) value = candidate
-  }
+  for (const s of layers) { const c = s?.default_image_api_profile_id?.trim(); if (c) value = c }
   return value
 }
 
 export function buildProfileOptions(draft: Settings, effective: Settings, t: Translate): ProfileOption[] {
   const profiles = new Map<string, string>()
-  function add(profile?: ModelProfileSettings): void {
-    const id = modelProfileID(profile)
-    if (id) profiles.set(id, modelProfileLabel(profile))
-  }
-  const endpoints = new Map((effective.model_endpoints ?? []).map(endpoint => [modelEndpointID(endpoint), endpoint]))
-  const models = new Map(modelProfilesWithDefault(effective).map(profile => [modelProfileID(profile), profile]))
-  for (const endpoint of draft.model_endpoints ?? []) {
-    const id = modelEndpointID(endpoint)
-    endpoints.set(id, { ...endpoints.get(id), ...endpoint })
-  }
-  for (const profile of draft.model_profiles ?? []) {
-    const id = modelProfileID(profile)
-    models.set(id, { ...models.get(id), ...profile })
-  }
+  const endpoints = new Map((effective.model_endpoints ?? []).map((e) => [modelEndpointID(e), e]))
+  const models = new Map(modelProfilesWithDefault(effective).map((p) => [modelProfileID(p), p]))
+  for (const e of draft.model_endpoints ?? []) { const id = modelEndpointID(e); endpoints.set(id, { ...endpoints.get(id), ...e }) }
+  for (const p of draft.model_profiles ?? []) { const id = modelProfileID(p); models.set(id, { ...models.get(id), ...p }) }
   const settings = { ...effective, model_endpoints: [...endpoints.values()], model_profiles: [...models.values()] }
-  selectableModelProfiles(settings).forEach(add)
+  selectableModelProfiles(settings).forEach((p) => { const id = modelProfileID(p); if (id) profiles.set(id, modelProfileLabel(p)) })
   if (modelProfilesWithDefault(settings).length === 0) profiles.set('default', t('agents.option.defaultModel'))
   return formatProfileOptions(profiles, t)
 }
 
 export function buildImageProfileOptions(draft: Settings, effective: Settings, t: Translate): ProfileOption[] {
   const profiles = new Map<string, string>()
-  function add(profile?: ImageAPIProfileSettings): void {
-    const id = imageAPIProfileID(profile)
-    if (id) profiles.set(id, imageAPIProfileLabel(profile))
+  for (const p of [...imageAPIProfilesWithDefault(effective), ...(draft.image_api_profiles ?? [])]) {
+    const id = imageAPIProfileID(p)
+    if (id) profiles.set(id, imageAPIProfileLabel(p))
   }
-  imageAPIProfilesWithDefault(effective).forEach(add)
-  ;(draft.image_api_profiles ?? []).forEach(add)
   return formatProfileOptions(profiles, t)
 }
 
@@ -70,26 +54,16 @@ export function skillOverrideToPolicy(value: AgentSkillOverride): AgentSkillPoli
 }
 
 export function cloneBuiltInAgent(
-  seed: CustomAgentConfig & { id: string },
-  layered: LayeredSettings,
-  effective: Settings,
+  seed: CustomAgentConfig & { id: string }, layered: LayeredSettings, effective: Settings,
 ): CustomAgentConfig & { id: string } {
   const runtimeKind = runtimeKindForContract(seed.contract) ?? 'ide'
   const prompt = mergeAgentPromptOverride(effective.agent_prompts?.default ?? {}, effective.agent_prompts?.[runtimeKind] ?? {})
-  const builtInFlow = layered.builtin_agent_prompt_sources?.[runtimeKind]?.sources?.find((source) => source.field === 'flow_prompt')?.content
-    ?? layered.builtin_agent_prompt_blocks?.[runtimeKind]?.editable_system_prompt
-    ?? ''
-  const instructions = [prompt.flow_prompt?.trim() || builtInFlow.trim(), prompt.system_prompt?.trim()]
-    .filter(Boolean)
-    .join('\n\n## Additional Agent Rules\n\n')
+  const builtInFlow = layered.builtin_agent_prompt_sources?.[runtimeKind]?.sources?.find((s) => s.field === 'flow_prompt')?.content
+    ?? layered.builtin_agent_prompt_blocks?.[runtimeKind]?.editable_system_prompt ?? ''
+  const instructions = [prompt.flow_prompt?.trim() || builtInFlow.trim(), prompt.system_prompt?.trim()].filter(Boolean).join('\n\n## Additional Agent Rules\n\n')
   const model = mergeAgentModelOverride(effective.agent_models?.default ?? {}, effective.agent_models?.[runtimeKind] ?? {})
-  const manifest = layered.resolved_agent_tool_manifests?.[runtimeKind] ?? []
-  const tools = Object.fromEntries(manifest.map((entry) => [entry.capability, entry.allowed])) as AgentToolOverride
-  const skillOverrides = {
-    ...(effective.agent_skills?.default ?? {}),
-    ...(effective.agent_skills?.[runtimeKind] ?? {}),
-  }
-  const context = layered.resolved_agent_contexts?.[runtimeKind]
+  const tools = Object.fromEntries((layered.resolved_agent_tool_manifests?.[runtimeKind] ?? []).map((e) => [e.capability, e.allowed])) as AgentToolOverride
+  const ctx = layered.resolved_agent_contexts?.[runtimeKind]
 
   return {
     ...seed,
@@ -100,33 +74,16 @@ export function cloneBuiltInAgent(
     model: { ...model, profile_id: model.profile_id || 'default' },
     tools,
     tool_guidance: {},
-    skill_policy: skillOverrideToPolicy(skillOverrides),
-    runtime_context: context ? {
-      compaction_enabled: context.compaction_enabled,
-      compaction_threshold: context.compaction_threshold,
-      checkpoint_guidance: context.checkpoint_guidance,
-      tool_result_context_enabled: context.tool_result_context_enabled,
-      max_fragment_bytes: context.max_fragment_bytes,
-      max_total_injected_bytes: context.max_total_injected_bytes,
-      max_fragments: context.max_fragments,
-      max_metadata_field_bytes: context.max_metadata_field_bytes,
-      max_provider_input_bytes: context.max_provider_input_bytes,
+    skill_policy: skillOverrideToPolicy({ ...(effective.agent_skills?.default ?? {}), ...(effective.agent_skills?.[runtimeKind] ?? {}) }),
+    runtime_context: ctx ? {
+      compaction_enabled: ctx.compaction_enabled, compaction_threshold: ctx.compaction_threshold,
+      checkpoint_guidance: ctx.checkpoint_guidance, tool_result_context_enabled: ctx.tool_result_context_enabled,
+      max_fragment_bytes: ctx.max_fragment_bytes, max_total_injected_bytes: ctx.max_total_injected_bytes,
+      max_fragments: ctx.max_fragments, max_metadata_field_bytes: ctx.max_metadata_field_bytes,
+      max_provider_input_bytes: ctx.max_provider_input_bytes,
     } : {},
     context_bindings: [],
     delegation: { mode: 'compatible', agent_ids: [] },
     image_api_profile_id: runtimeKind === 'image' ? effective.default_image_api_profile_id || 'default' : undefined,
   }
-}
-
-function inheritedLayers(layered: LayeredSettings | null, layer: SettingsLayer): Array<Settings | undefined> {
-  return layer === 'workspace'
-    ? [layered?.default, layered?.global, layered?.user]
-    : [layered?.default, layered?.global]
-}
-
-function formatProfileOptions(profiles: Map<string, string>, t: Translate): ProfileOption[] {
-  return Array.from(profiles.entries()).map(([id, label]) => ({
-    id,
-    label: id === 'default' ? t('agents.option.defaultProfile', { label }) : t('agents.option.profile', { id, label }),
-  }))
 }

@@ -1,43 +1,18 @@
 import {
-  ArrowUpRight,
-  BookOpen,
-  Compass,
-  Gamepad2,
-  Library,
-  Package,
-  Palette,
-  Puzzle,
-  Plug,
-  RefreshCw,
-  SlidersHorizontal,
-  Sparkles,
+  ArrowUpRight, BookOpen, Compass, Gamepad2, Library, Package, Palette, Plug, Puzzle, RefreshCw, SlidersHorizontal, Sparkles,
 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { EmbeddedSidebar } from '@/components/navigation/embedded-sidebar'
 import { closeMobilePanes } from '@/components/layout/mobile-pane-events'
 import {
-  SidebarContent,
-  SidebarFooter,
-  SidebarGroup,
-  SidebarGroupContent,
-  SidebarGroupLabel,
-  SidebarMenu,
-  SidebarMenuBadge,
-  SidebarMenuButton,
-  SidebarMenuItem,
-  SidebarSeparator,
+  SidebarContent, SidebarFooter, SidebarGroup, SidebarGroupContent, SidebarGroupLabel,
+  SidebarMenu, SidebarMenuBadge, SidebarMenuButton, SidebarMenuItem, SidebarSeparator,
 } from '@/components/ui/sidebar'
 import { submissionURL, type MarketEntry } from './api'
 
 export type MarketSection = 'discover' | 'acquired' | 'extensions' | 'updates'
-export type MarketCategory =
-  | 'all'
-  | 'presets'
-  | 'styles'
-  | 'skills'
-  | 'content'
-  | 'plugins'
-  | 'games'
+export type MarketCategory = 'all' | 'presets' | 'styles' | 'skills' | 'content' | 'plugins' | 'games'
+
 const categories = [
   { id: 'presets', icon: SlidersHorizontal },
   { id: 'styles', icon: Palette },
@@ -47,60 +22,34 @@ const categories = [
   { id: 'games', icon: Gamepad2 },
 ] as const
 
-export function matchesCategory(
-  entry: MarketEntry,
-  category: MarketCategory,
-): boolean {
+export function matchesCategory(entry: MarketEntry, category: MarketCategory): boolean {
   switch (category) {
-    case 'all':
-      return true
-    case 'presets':
-      return entry.kinds.some((kind) => kind.startsWith('preset.'))
-    case 'styles':
-      return entry.kinds.includes('style.reference')
-    case 'skills':
-      return entry.kinds.includes('skill')
-    case 'content':
-      return entry.kinds.some((kind) =>
-        ['lore.collection', 'game.openings', 'project.cover', 'project.creator'].includes(kind),
-      )
-    case 'plugins':
-      return entry.kinds.includes('extension.plugin')
-    case 'games':
-      return entry.kinds.includes('extension.game')
+    case 'all': return true
+    case 'presets': return entry.kinds.some((k) => k.startsWith('preset.'))
+    case 'styles': return entry.kinds.includes('style.reference')
+    case 'skills': return entry.kinds.includes('skill')
+    case 'content': return entry.kinds.some((k) => ['lore.collection', 'game.openings', 'project.cover', 'project.creator'].includes(k))
+    case 'plugins': return entry.kinds.includes('extension.plugin')
+    case 'games': return entry.kinds.includes('extension.game')
   }
 }
 
-export function MarketSidebar({
-  section,
-  category,
-  entries,
-  acquiredCount,
-  extensionCount,
-  updateCount,
-  onSelect,
-  officialRegistry = true,
-}: {
-  section: MarketSection
-  category: MarketCategory
-  entries: MarketEntry[]
-  acquiredCount: number
-  extensionCount: number
-  updateCount: number
-  onSelect: (section: MarketSection, category: MarketCategory) => void
-  officialRegistry?: boolean
+export function MarketSidebar({ section, category, entries, acquiredCount, extensionCount, updateCount, onSelect, officialRegistry = true }: {
+  section: MarketSection; category: MarketCategory; entries: MarketEntry[]
+  acquiredCount: number; extensionCount: number; updateCount: number
+  onSelect: (section: MarketSection, category: MarketCategory) => void; officialRegistry?: boolean
 }) {
   const { t } = useTranslation()
-  const select = (next: MarketSection, selected: MarketCategory = 'all') => {
-    onSelect(next, selected)
-    closeMobilePanes()
-  }
+  const select = (next: MarketSection, selected: MarketCategory = 'all') => { onSelect(next, selected); closeMobilePanes() }
+  const installedItems = [
+    { id: 'acquired', icon: Library, count: acquiredCount },
+    { id: 'extensions', icon: Puzzle, count: extensionCount },
+    { id: 'updates', icon: RefreshCw, count: updateCount },
+  ] as const
+
   return (
     <EmbeddedSidebar className="nova-sidebar">
-      <nav
-        aria-label={t('market.navigation')}
-        className="flex h-full min-h-0 flex-col"
-      >
+      <nav aria-label={t('market.navigation')} className="flex h-full min-h-0 flex-col">
         <SidebarContent>
           <SidebarGroup role="group" aria-label={t('market.discovery.title')}>
             <SidebarGroupLabel>{t('market.discovery.title')}</SidebarGroupLabel>
@@ -114,14 +63,10 @@ export function MarketSidebar({
                 </SidebarMenuItem>
                 {categories.map(({ id, icon: Icon }) => (
                   <SidebarMenuItem key={id}>
-                    <SidebarMenuButton
-                      isActive={section === 'discover' && category === id}
-                      aria-current={section === 'discover' && category === id ? 'page' : undefined}
-                      onClick={() => select('discover', id)}
-                    >
+                    <SidebarMenuButton isActive={section === 'discover' && category === id} aria-current={section === 'discover' && category === id ? 'page' : undefined} onClick={() => select('discover', id)}>
                       <Icon /><span>{t(`market.category.${id}`)}</span>
                     </SidebarMenuButton>
-                    <SidebarMenuBadge>{entries.filter(entry => matchesCategory(entry, id)).length}</SidebarMenuBadge>
+                    <SidebarMenuBadge>{entries.filter((e) => matchesCategory(e, id)).length}</SidebarMenuBadge>
                   </SidebarMenuItem>
                 ))}
               </SidebarMenu>
@@ -130,14 +75,18 @@ export function MarketSidebar({
           <SidebarSeparator />
           <SidebarGroup role="group" aria-label={t('market.installed')}>
             <SidebarGroupLabel>{t('market.installed')}</SidebarGroupLabel>
-            <SidebarGroupContent><SidebarMenu>
-              {([{ id: 'acquired', icon: Library, count: acquiredCount }, { id: 'extensions', icon: Puzzle, count: extensionCount }, { id: 'updates', icon: RefreshCw, count: updateCount }] as const).map(({ id, icon: Icon, count }) => <SidebarMenuItem key={id}>
-                <SidebarMenuButton isActive={section === id} aria-current={section === id ? 'page' : undefined} onClick={() => select(id)}>
-                  <Icon /><span>{t(`market.${id}`)}</span>
-                </SidebarMenuButton>
-                <SidebarMenuBadge>{count}</SidebarMenuBadge>
-              </SidebarMenuItem>)}
-            </SidebarMenu></SidebarGroupContent>
+            <SidebarGroupContent>
+              <SidebarMenu>
+                {installedItems.map(({ id, icon: Icon, count }) => (
+                  <SidebarMenuItem key={id}>
+                    <SidebarMenuButton isActive={section === id} aria-current={section === id ? 'page' : undefined} onClick={() => select(id)}>
+                      <Icon /><span>{t(`market.${id}`)}</span>
+                    </SidebarMenuButton>
+                    <SidebarMenuBadge>{count}</SidebarMenuBadge>
+                  </SidebarMenuItem>
+                ))}
+              </SidebarMenu>
+            </SidebarGroupContent>
           </SidebarGroup>
         </SidebarContent>
         {officialRegistry && (
@@ -148,9 +97,7 @@ export function MarketSidebar({
                 <SidebarMenuItem>
                   <SidebarMenuButton asChild>
                     <a href={submissionURL} target="_blank" rel="noreferrer">
-                      <Package />
-                      <span>{t('market.submit')}</span>
-                      <ArrowUpRight className="ml-auto" />
+                      <Package /><span>{t('market.submit')}</span><ArrowUpRight className="ml-auto" />
                     </a>
                   </SidebarMenuButton>
                 </SidebarMenuItem>

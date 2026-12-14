@@ -8,8 +8,7 @@ import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 import { checkAgentEngine, fetchAgentEngines, fetchEngineModels } from '@/features/agent-runtime/api'
 import { AGENT_ENGINE_IDS, resolveRuntimePreferences, runtimeModelKey, runtimeModelFromKey, type AgentEngineID, type EngineDescriptor, type EngineModels, type RuntimePreferences } from '@/features/agent-runtime/types'
 import { useRuntimeProfiles } from '@/features/agent-runtime/api-profiles'
-import { Field } from './agent-form-controls'
-import { AgentConfigurationDisclosure } from './agent-configuration-disclosure'
+import { AgentConfigurationDisclosure, Field } from './agent-form-controls'
 
 export function AgentEngineSection({ value, inherited, onChange, beforeSwitch, onCatalog }: {
   value: RuntimePreferences

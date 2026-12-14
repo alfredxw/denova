@@ -2,7 +2,7 @@ import { fireEvent, render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import i18next from '@/i18n'
 import type { ResolvedAgentContextSettings } from '@/features/settings/types'
-import { AgentCheckpointSection } from './AgentCheckpointSection'
+import { AgentCheckpointSection } from './AgentRuntimeContextSection'
 
 const resolvedContext: ResolvedAgentContextSettings = {
   compaction_enabled: true,

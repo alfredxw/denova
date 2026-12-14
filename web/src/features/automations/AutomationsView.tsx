@@ -1,107 +1,62 @@
-import { closeMobilePanes } from '@/components/layout/mobile-pane-events'
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { Bot, Clock3, Inbox, Loader2, Play, Plus, RefreshCw, Settings2 } from 'lucide-react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Clock3, Inbox, Loader2, Play, Plus, RefreshCw, Settings2 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
-import { ConfirmDialog } from '@/components/common/ConfirmDialog'
 import { EmptyState } from '@/components/common/EmptyState'
-import { LoadingState } from '@/components/common/LoadingState'
-import { AutosaveStatusIndicator } from '@/components/forms/autosave-status'
-import { ResourceWorkspace, useResponsiveAgentOpen } from '@/components/layout/resource-workspace'
-import { FeaturePageShell } from '@/components/layout/feature-page-shell'
-import { SidebarVisibilityToggle } from '@/components/layout/sidebar-visibility-toggle'
-import { ConfigManagerChat } from '@/components/Chat/ConfigManagerChat'
-import { ConfigManagerToggle } from '@/components/Chat/ConfigManagerToggle'
+import { closeMobilePanes } from '@/components/layout/mobile-pane-events'
+import { useResponsiveAgentOpen } from '@/components/layout/resource-workspace'
+import { ResourceManagerShell } from '@/components/resource-manager/ResourceManagerShell'
 import { Button } from '@/components/ui/button'
-import {
-  createAutomation,
-  deleteAutomation,
-  checkAutomation,
-  dismissAutomationInboxItem,
-  getAutomationInbox,
-  getAutomationTemplates,
-  getAutomationCatalog,
-  markAutomationInboxItemRead,
-  startAutomationRun,
-  updateAutomation,
-  createAgentCommandID,
-  type AutomationInboxItem,
-  type AutomationRunRecord,
-  type AutomationTask,
-  type AutomationTaskTemplate,
-  type AutomationTriggerDefinition,
-} from '@/lib/api'
-import { fetchProjectSettings } from '@/features/settings/api'
 import { getAgentChatProjects, type AgentChatProjectType } from '@/features/agent-chat/api'
 import { requestAgentChatSessionNavigation } from '@/features/agent-chat/session-navigation'
+import { isProjectChangeForProject, workspaceChangePaths, type WorkspaceChangeEvent } from '@/features/changes/types'
+import { fetchProjectSettings } from '@/features/settings/api'
 import type { Settings } from '@/features/settings/types'
-import {
-  isProjectChangeForProject,
-  workspaceChangePaths,
-  type WorkspaceChangeEvent,
-} from '@/features/changes/types'
-import { InboxPanel } from './AutomationInboxPanel'
-import { AutomationConfigPanel } from './AutomationConfigPanel'
-import { AutomationTaskCatalog } from './AutomationTaskCatalog'
-import { automationTaskKey, findAutomationTaskByTarget, findAutomationTaskForRun } from './automation-catalog'
-import {
-  AUTOMATION_NAVIGATION_EVENT,
-  consumeAutomationNavigation,
-  type AutomationNavigationTarget,
-} from './automation-navigation'
 import { useAutoSave } from '@/hooks/useAutoSave'
 import {
-  automationTaskDraftSignature,
-  automationTaskUpdate,
-  cloneAutomationTask,
-  defaultAutomationTarget,
-  newAutomationTask,
-  newAutomationTaskFromTemplate,
-  normalizeAutomationTaskShape,
-  upsertAutomationTask,
-} from './automation-task-draft'
-import { buildAutomationModelProfileOptions, inheritedAutomationModelProfileLabel } from './automation-model-profiles'
+  checkAutomation, createAgentCommandID, createAutomation, deleteAutomation, dismissAutomationInboxItem,
+  getAutomationCatalog, getAutomationInbox, getAutomationTemplates, markAutomationInboxItemRead,
+  startAutomationRun, updateAutomation, type AutomationInboxItem, type AutomationRunRecord,
+  type AutomationTask, type AutomationTaskTemplate, type AutomationTriggerDefinition,
+} from '@/lib/api'
+import { AutomationConfigPanel } from './AutomationConfigPanel'
+import { AutomationTaskCatalog, InboxPanel } from './AutomationPanels'
 import {
-  automationProjectOptions,
-  automationProjectTarget,
-  automationTaskProjectID,
-  defaultAutomationProject,
-  type AutomationProjectOption,
-} from './automation-projects'
+  automationProjectOptions, automationProjectTarget, automationTaskDraftSignature, automationTaskKey,
+  automationTaskProjectID, automationTaskUpdate, buildAutomationModelProfileOptions, cloneAutomationTask,
+  defaultAutomationProject, defaultAutomationTarget, findAutomationTaskByTarget, findAutomationTaskForRun,
+  inheritedAutomationModelProfileLabel, newAutomationTask, newAutomationTaskFromTemplate,
+  normalizeAutomationTaskShape, upsertAutomationTask, type AutomationProjectOption,
+} from './automation-helpers'
+import { AUTOMATION_NAVIGATION_EVENT, consumeAutomationNavigation, type AutomationNavigationTarget } from './automation-navigation'
 
 type AutomationPanelView = 'config' | 'inbox'
+const isAutomationTaskFile = (path: string) => {
+  const n = path.replaceAll('\\', '/').toLowerCase()
+  return n === 'automations/tasks.json' || n.endsWith('/automations/tasks.json')
+}
 
-export function AutomationsView({
-  projectId = '',
-  projectType = 'book',
-  onOpenAgentChat,
-}: {
-  projectId?: string
-  projectType?: AgentChatProjectType
-  workspace: string
-  onOpenAgentChat?: () => void
+export function AutomationsView({ projectId = '', projectType = 'book', onOpenAgentChat }: {
+  projectId?: string; projectType?: AgentChatProjectType; workspace: string; onOpenAgentChat?: () => void
 }) {
   const { t, i18n } = useTranslation()
-  const unassignedProjectTarget = useMemo(
-    () => defaultAutomationTarget({ projectId: '', workspace: '' }),
-    [],
-  )
+  const unassignedTarget = useMemo(() => defaultAutomationTarget({ projectId: '', workspace: '' }), [])
   const [tasks, setTasks] = useState<AutomationTask[]>([])
   const [projects, setProjects] = useState<AutomationProjectOption[]>([])
   const [templates, setTemplates] = useState<AutomationTaskTemplate[]>([])
   const [inboxItems, setInboxItems] = useState<AutomationInboxItem[]>([])
   const [effectiveSettings, setEffectiveSettings] = useState<Settings | null>(null)
-  const [activeId, setActiveId] = useState<string>('')
-  const activeIdRef = useRef('')
-  const [draft, setDraft] = useState<AutomationTask>(() => newAutomationTask(unassignedProjectTarget, t('automations.defaultName')))
+  const [activeId, setActiveId] = useState('')
+  const [draft, setDraft] = useState<AutomationTask>(() => newAutomationTask(unassignedTarget, t('automations.defaultName')))
   const [creating, setCreating] = useState(false)
   const [panelView, setPanelView] = useState<AutomationPanelView>('config')
   const [agentOpen, setAgentOpen] = useResponsiveAgentOpen()
-  const [sidebarVisible, setSidebarVisible] = useState(true)
   const [saving, setSaving] = useState(false)
   const [initialLoadComplete, setInitialLoadComplete] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [deleteTarget, setDeleteTarget] = useState<{ id: string; name: string } | null>(null)
   const [navigationTarget, setNavigationTarget] = useState<AutomationNavigationTarget | null>(null)
+
+  const activeIdRef = useRef('')
   const mountedRef = useRef(true)
   const loadSequenceRef = useRef(0)
   const draftDirtyRef = useRef(false)
@@ -110,9 +65,16 @@ export function AutomationsView({
   draftRef.current = draft
   creatingRef.current = creating
 
+  const applySelection = useCallback((task: AutomationTask | null, nextCreating = false, dirty = false) => {
+    const key = task ? automationTaskKey(task) : ''
+    const nextDraft = task ? cloneAutomationTask(task, unassignedTarget) : newAutomationTask(unassignedTarget, t('automations.defaultName'))
+    activeIdRef.current = key; setActiveId(key)
+    draftRef.current = nextDraft; setDraft(nextDraft)
+    draftDirtyRef.current = dirty; setCreating(nextCreating)
+  }, [t, unassignedTarget])
+
   const load = useCallback(async () => {
-    const sequence = loadSequenceRef.current + 1
-    loadSequenceRef.current = sequence
+    const sequence = ++loadSequenceRef.current
     try {
       const locale = i18n.resolvedLanguage || i18n.language || 'zh-CN'
       const [projectEntries, taskTemplates, catalog] = await Promise.all([
@@ -120,67 +82,39 @@ export function AutomationsView({
       ])
       const projectDirectory = automationProjectOptions(projectEntries)
       if (!mountedRef.current || sequence !== loadSequenceRef.current) return
-      const groups = new Map(catalog.map(group => [group.project_id, group]))
-      const failedProjects: AutomationProjectOption[] = []
+      const groups = new Map(catalog.map((g) => [g.project_id, g]))
+      let failedCount = 0
       const normalized: AutomationTask[] = []
       const inbox: AutomationInboxItem[] = []
       for (const project of projectDirectory) {
         const group = groups.get(project.id)
         if (!group) continue
-        if (group.error) {
-          failedProjects.push(project)
-          console.error(`[automations] failed to load Project catalog project_id=${project.id}`, group.error)
-          continue
-        }
+        if (group.error) { failedCount++; console.error(`[automations] failed to load Project catalog project_id=${project.id}`, group.error); continue }
         const target = automationProjectTarget(project)
-        normalized.push(...group.tasks.map(task => normalizeAutomationTaskShape(task, target)))
+        normalized.push(...group.tasks.map((task) => normalizeAutomationTaskShape(task, target)))
         inbox.push(...group.inbox)
       }
-      // A Project switch must not discard an existing dirty definition while
-      // the current request is still settling.
+      // A Project switch must not discard an existing dirty definition while the request settles.
       const preserveDraft = draftDirtyRef.current && Boolean(activeIdRef.current || creatingRef.current)
-      setTasks(normalized)
-      setProjects(projectDirectory)
-      setTemplates(taskTemplates)
-      setInboxItems(inbox)
-      setError(failedProjects.length > 0
-        ? t('automations.project.loadPartial', { count: failedProjects.length })
-        : null)
-      const selected = normalized.find((task) => automationTaskKey(task) === activeIdRef.current) ?? normalized[0]
+      setTasks(normalized); setProjects(projectDirectory); setTemplates(taskTemplates); setInboxItems(inbox)
+      setError(failedCount > 0 ? t('automations.project.loadPartial', { count: failedCount }) : null)
       if (!preserveDraft) {
-        draftDirtyRef.current = false
-        if (selected) {
-          const key = automationTaskKey(selected)
-          activeIdRef.current = key
-          setActiveId(key)
-          const clonedDraft = cloneAutomationTask(selected, unassignedProjectTarget)
-          draftRef.current = clonedDraft
-          setDraft(clonedDraft)
-          setCreating(false)
-        } else {
-          activeIdRef.current = ''
-          setActiveId('')
-          const emptyDraft = newAutomationTask(unassignedProjectTarget, t('automations.defaultName'))
-          draftRef.current = emptyDraft
-          setDraft(emptyDraft)
-          setCreating(false)
-        }
+        applySelection(normalized.find((task) => automationTaskKey(task) === activeIdRef.current) ?? normalized[0] ?? null)
       }
     } catch (e) {
-      if (!mountedRef.current || sequence !== loadSequenceRef.current) return
-      setError((e as Error).message)
+      if (mountedRef.current && sequence === loadSequenceRef.current) setError((e as Error).message)
     } finally {
       if (mountedRef.current && sequence === loadSequenceRef.current) setInitialLoadComplete(true)
     }
-  }, [i18n.language, i18n.resolvedLanguage, t, unassignedProjectTarget])
+  }, [applySelection, i18n.language, i18n.resolvedLanguage, t])
 
-  const draftProject = projects.find((project) => project.id === automationTaskProjectID(draft))
+  const draftProject = projects.find((p) => p.id === automationTaskProjectID(draft))
   useEffect(() => {
     let cancelled = false
     setEffectiveSettings(null)
     if (!draftProject) return () => { cancelled = true }
     void fetchProjectSettings(draftProject.id)
-      .then((settings) => { if (!cancelled) setEffectiveSettings(settings.effective) })
+      .then((s) => { if (!cancelled) setEffectiveSettings(s.effective) })
       .catch((cause) => {
         if (cancelled) return
         console.error('[automations] failed to load selected Project settings', cause)
@@ -189,88 +123,51 @@ export function AutomationsView({
     return () => { cancelled = true }
   }, [draftProject?.id])
 
-  const catalogActiveRuns = useMemo(() => {
-    return tasks.flatMap((task) => (task.recent_runs || [])
-      .filter((run) => run.status === 'running')
-      .map((run) => ({ task_id: run.task_id, run })))
-  }, [tasks])
-  const selectedActiveRun = catalogActiveRuns.find((active) => {
-    const task = findAutomationTaskForRun(tasks, active.run)
-    return task ? automationTaskKey(task) === activeId : false
-  })?.run
+  const catalogActiveRuns = useMemo(() => tasks.flatMap((task) => (task.recent_runs || []).filter((r) => r.status === 'running').map((run) => ({ task_id: run.task_id, run }))), [tasks])
+  const selectedActiveRun = catalogActiveRuns.find((a) => { const task = findAutomationTaskForRun(tasks, a.run); return task ? automationTaskKey(task) === activeId : false })?.run
   const running = Boolean(selectedActiveRun)
-  const activeRunId = selectedActiveRun?.id || ''
 
   useEffect(() => {
-    mountedRef.current = true
-    void load()
-    return () => {
-      mountedRef.current = false
-      loadSequenceRef.current += 1
-    }
+    mountedRef.current = true; void load()
+    return () => { mountedRef.current = false; loadSequenceRef.current += 1 }
   }, [load])
 
   useEffect(() => {
-    const receiveNavigation = (event: Event) => {
-      const queued = consumeAutomationNavigation()
-      const detail = (event as CustomEvent<AutomationNavigationTarget>).detail
-      setNavigationTarget(queued || detail)
-    }
-    window.addEventListener(AUTOMATION_NAVIGATION_EVENT, receiveNavigation)
+    const onNav = (e: Event) => setNavigationTarget(consumeAutomationNavigation() || (e as CustomEvent<AutomationNavigationTarget>).detail)
+    window.addEventListener(AUTOMATION_NAVIGATION_EVENT, onNav)
     const queued = consumeAutomationNavigation()
     if (queued) setNavigationTarget(queued)
-    return () => window.removeEventListener(AUTOMATION_NAVIGATION_EVENT, receiveNavigation)
+    return () => window.removeEventListener(AUTOMATION_NAVIGATION_EVENT, onNav)
   }, [])
 
   useEffect(() => {
-    const reloadChangedAutomation = (event: Event) => {
-      const detail = (event as CustomEvent<WorkspaceChangeEvent>).detail
-      if (!projects.some((project) => isProjectChangeForProject(detail, project.id))) return
+    const onChange = (e: Event) => {
+      const detail = (e as CustomEvent<WorkspaceChangeEvent>).detail
+      if (!projects.some((p) => isProjectChangeForProject(detail, p.id))) return
       const paths = workspaceChangePaths(detail)
       if (paths.length > 0 && !paths.some(isAutomationTaskFile)) return
       void load()
     }
-    window.addEventListener('nova:workspace-change', reloadChangedAutomation)
-    return () => window.removeEventListener('nova:workspace-change', reloadChangedAutomation)
+    window.addEventListener('nova:workspace-change', onChange)
+    return () => window.removeEventListener('nova:workspace-change', onChange)
   }, [load, projects])
 
-  const unreadInboxCount = useMemo(() => inboxItems.filter((item) => !item.read_at && item.status !== 'dismissed').length, [inboxItems])
+  const unreadInboxCount = useMemo(() => inboxItems.filter((i) => !i.read_at && i.status !== 'dismissed').length, [inboxItems])
   const modelProfileOptions = useMemo(() => buildAutomationModelProfileOptions(effectiveSettings, draft.model_profile_id, t), [draft.model_profile_id, effectiveSettings, t])
-  const inheritedAutomationProfile = useMemo(
-    () => inheritedAutomationModelProfileLabel(effectiveSettings, draftProject?.type || projectType, t),
-    [draftProject?.type, effectiveSettings, projectType, t],
-  )
+  const inheritedProfile = useMemo(() => inheritedAutomationModelProfileLabel(effectiveSettings, draftProject?.type || projectType, t), [draftProject?.type, effectiveSettings, projectType, t])
 
-  const automationBaseline = useMemo(() => {
-    if (!activeId || creating) return null
-    const base = tasks.find((task) => automationTaskKey(task) === activeId) ?? draftRef.current
-    return { ...base, id: activeId }
-  }, [activeId, creating, tasks])
-  const automationDraft = useMemo(
-    () => (activeId && !creating ? { ...draft, id: activeId } : null),
-    [activeId, creating, draft],
-  )
+  const automationBaseline = useMemo(() => activeId && !creating ? { ...(tasks.find((task) => automationTaskKey(task) === activeId) ?? draftRef.current), id: activeId } : null, [activeId, creating, tasks])
+  const automationDraft = useMemo(() => activeId && !creating ? { ...draft, id: activeId } : null, [activeId, creating, draft])
   const automationAutosave = useAutoSave<AutomationTask & { id: string }, ReturnType<typeof automationTaskUpdate>, AutomationTask>({
-    draft: automationDraft,
-    baseline: automationBaseline,
-    active: Boolean(activeId && !creating),
-    scopeKey: activeId,
-    delayMs: 600,
-    makePayload: automationTaskUpdate,
-    signature: (value) => automationTaskDraftSignature(value as AutomationTask),
+    draft: automationDraft, baseline: automationBaseline, active: Boolean(activeId && !creating), scopeKey: activeId, delayMs: 600,
+    makePayload: automationTaskUpdate, signature: (v) => automationTaskDraftSignature(v as AutomationTask),
     baselineFromSaved: (saved) => ({ ...saved, id: activeId }),
-    save: async (id, payload) => {
-      const saved = await updateAutomation(id, payload)
-      const target = draftRef.current.target?.kind ? draftRef.current.target : unassignedProjectTarget
-      return normalizeAutomationTaskShape(saved, target)
-    },
+    save: async (id, payload) => normalizeAutomationTaskShape(await updateAutomation(id, payload), draftRef.current.target?.kind ? draftRef.current.target : unassignedTarget),
     onSaved: (saved, _mode, submitted) => {
-      setTasks((current) => upsertAutomationTask(current, saved))
+      setTasks((cur) => upsertAutomationTask(cur, saved))
       if (automationTaskDraftSignature(draftRef.current) === automationTaskDraftSignature(submitted)) {
-        const nextDraft = cloneAutomationTask(saved, unassignedProjectTarget)
-        draftRef.current = nextDraft
-        setDraft(nextDraft)
-        draftDirtyRef.current = false
+        const nextDraft = cloneAutomationTask(saved, unassignedTarget)
+        draftRef.current = nextDraft; setDraft(nextDraft); draftDirtyRef.current = false
       }
     },
     onAutoSaveError: (cause) => {
@@ -278,7 +175,8 @@ export function AutomationsView({
       setError(cause instanceof Error ? cause.message : String(cause))
     },
   })
-  const flushAutomationAutosave = useCallback(async () => {
+
+  const flushAutosave = useCallback(async () => {
     setError(null)
     if (!activeIdRef.current || creatingRef.current) return true
     try {
@@ -293,156 +191,9 @@ export function AutomationsView({
     }
   }, [automationAutosave.flushPending, automationAutosave.saveNow, automationAutosave.status])
 
-  const selectTask = async (task: AutomationTask) => {
-    if (!(await flushAutomationAutosave())) return
-    const key = automationTaskKey(task)
-    activeIdRef.current = key
-    setActiveId(key)
-    const nextDraft = cloneAutomationTask(task, unassignedProjectTarget)
-    draftRef.current = nextDraft
-    setDraft(nextDraft)
-    draftDirtyRef.current = false
-    setCreating(false)
-    setPanelView('config')
-    closeMobilePanes()
-  }
-
-  const createNew = async (owner?: AutomationProjectOption) => {
-    if (!(await flushAutomationAutosave())) return
-    const project = owner?.status === 'available' ? owner : defaultAutomationProject(projects, projectId)
-    const target = project ? automationProjectTarget(project) : unassignedProjectTarget
-    activeIdRef.current = ''
-    setActiveId('')
-    const nextDraft = newAutomationTask(target, t('automations.defaultName'))
-    draftRef.current = nextDraft
-    setDraft(nextDraft)
-    draftDirtyRef.current = true
-    setCreating(true)
-    setPanelView('config')
-    closeMobilePanes()
-  }
-
-  const setDraftTemplate = (templateId: string | null) => {
-    if (!creating) return
-    const target = draftRef.current.target?.kind ? draftRef.current.target : unassignedProjectTarget
-    const template = templateId ? templates.find((candidate) => candidate.id === templateId) : null
-    if (templateId && !template) return
-    const nextDraft = template
-      ? newAutomationTaskFromTemplate(template, target)
-      : newAutomationTask(target, t('automations.defaultName'))
-    draftRef.current = nextDraft
-    setDraft(nextDraft)
-    draftDirtyRef.current = true
-  }
-
-  const createDraft = async () => {
-    if (!creating) return
-    const submitted = draftRef.current
-    if (!automationTaskProjectID(submitted)) {
-      setError(t('automations.project.required'))
-      return
-    }
-    setSaving(true)
-    setError(null)
-    try {
-      const saved = await createAutomation(submitted)
-      const normalized = normalizeAutomationTaskShape(saved, unassignedProjectTarget)
-      const key = automationTaskKey(normalized)
-      activeIdRef.current = key
-      setActiveId(key)
-      const canonical = cloneAutomationTask(normalized, unassignedProjectTarget)
-      draftRef.current = canonical
-      setDraft(canonical)
-      draftDirtyRef.current = false
-      setTasks((current) => upsertAutomationTask(current, normalized))
-      setCreating(false)
-    } catch (e) {
-      setError((e as Error).message)
-    } finally {
-      setSaving(false)
-    }
-  }
-
-  const requestRemove = async () => {
-    if (!activeId) return
-    if (!(await flushAutomationAutosave())) return
-    setDeleteTarget({ id: activeId, name: draft.name || activeId })
-  }
-
-  const confirmRemove = async () => {
-    if (!deleteTarget) return
-    setSaving(true)
-    setError(null)
-    try {
-      await deleteAutomation(deleteTarget.id)
-      const next = tasks.filter((task) => automationTaskKey(task) !== deleteTarget.id)
-      setTasks(next)
-      const fallback = next[0]
-      const fallbackID = fallback ? automationTaskKey(fallback) : ''
-      activeIdRef.current = fallbackID
-      setActiveId(fallbackID)
-      const nextDraft = fallback ? cloneAutomationTask(fallback, unassignedProjectTarget) : newAutomationTask(unassignedProjectTarget, t('automations.defaultName'))
-      draftRef.current = nextDraft
-      setDraft(nextDraft)
-      draftDirtyRef.current = false
-      setCreating(false)
-    } catch (e) {
-      setError((e as Error).message)
-      throw e
-    } finally {
-      setSaving(false)
-    }
-  }
-
-  const runNow = async () => {
-    if (!activeId) return
-    if (!(await flushAutomationAutosave())) return
-    setError(null)
-    setSaving(true)
-    try {
-      const run = await startAutomationRun(activeId, createAgentCommandID())
-      if (!run.project_id || !run.session_id) {
-        throw new Error(t('automations.run.missingConversation'))
-      }
-      requestAgentChatSessionNavigation({ projectId: run.project_id, sessionId: run.session_id })
-      onOpenAgentChat?.()
-      void load()
-    } catch (e) {
-      setError((e as Error).message)
-    } finally {
-      setSaving(false)
-    }
-  }
-
-  const checkTriggers = async () => {
-    if (!activeId) return
-    if (!(await flushAutomationAutosave())) return
-    setSaving(true)
-    setError(null)
-    try {
-      await checkAutomation(activeId)
-      const target = draftRef.current.target
-      if (!target?.kind) throw new Error(t('automations.project.required'))
-      const inbox = await getAutomationInbox(target)
-      const targetProjectID = target.kind === 'workspace' ? target.project_id : ''
-      setInboxItems((current) => [
-        ...current.filter((item) => !targetProjectID || item.project_id !== targetProjectID),
-        ...inbox,
-      ])
-      setPanelView('inbox')
-    } catch (e) {
-      setError((e as Error).message)
-    } finally {
-      setSaving(false)
-    }
-  }
-
   const openRun = useCallback((run: AutomationRunRecord) => {
     setError(null)
-    if (!run.project_id || !run.session_id) {
-      setError(t('automations.run.missingConversation'))
-      return
-    }
+    if (!run.project_id || !run.session_id) { setError(t('automations.run.missingConversation')); return }
     requestAgentChatSessionNavigation({ projectId: run.project_id, sessionId: run.session_id })
     onOpenAgentChat?.()
   }, [onOpenAgentChat, t])
@@ -451,294 +202,200 @@ export function AutomationsView({
     if (!navigationTarget || tasks.length === 0) return
     let cancelled = false
     void (async () => {
-      if (!await flushAutomationAutosave() || cancelled) return
-      const task = tasks.find((candidate) => automationTaskKey(candidate) === navigationTarget.taskId)
+      if (!await flushAutosave() || cancelled) return
+      const task = tasks.find((c) => automationTaskKey(c) === navigationTarget.taskId)
         || findAutomationTaskByTarget(tasks, navigationTarget.taskId, navigationTarget.workspace, navigationTarget.projectId)
       if (!task || cancelled) return
-      const key = automationTaskKey(task)
-      activeIdRef.current = key
-      setActiveId(key)
-      const nextDraft = cloneAutomationTask(task, unassignedProjectTarget)
-      draftRef.current = nextDraft
-      setDraft(nextDraft)
-      draftDirtyRef.current = false
-      setCreating(false)
-      if (navigationTarget.inboxId) {
-        setPanelView('inbox')
-      } else if (navigationTarget.runId) {
-        const run = task.recent_runs?.find((candidate) => candidate.id === navigationTarget.runId)
-        if (run) openRun(run)
-        else setPanelView('config')
-      } else {
-        setPanelView('config')
-      }
+      applySelection(task)
+      if (navigationTarget.inboxId) setPanelView('inbox')
+      else if (navigationTarget.runId) {
+        const run = task.recent_runs?.find((r) => r.id === navigationTarget.runId)
+        if (run) openRun(run); else setPanelView('config')
+      } else setPanelView('config')
       setNavigationTarget(null)
     })()
     return () => { cancelled = true }
-  }, [flushAutomationAutosave, navigationTarget, openRun, tasks, unassignedProjectTarget])
+  }, [applySelection, flushAutosave, navigationTarget, openRun, tasks])
 
-  const dismissInboxItem = async (item: AutomationInboxItem) => {
-    setError(null)
-    try {
-      const updated = await dismissAutomationInboxItem(item.id)
-      setInboxItems((current) => current.map((candidate) => candidate.id === updated.id ? updated : candidate))
-    } catch (e) {
-      setError((e as Error).message)
-    }
+  const selectTask = async (task: AutomationTask) => {
+    if (!(await flushAutosave())) return
+    applySelection(task); setPanelView('config'); closeMobilePanes()
   }
 
-  const readInboxItem = async (item: AutomationInboxItem) => {
-    if (item.read_at) return
-    try {
-      const updated = await markAutomationInboxItemRead(item.id)
-      setInboxItems((current) => current.map((candidate) => candidate.id === updated.id ? updated : candidate))
-    } catch (e) {
-      setError((e as Error).message)
-    }
+  const createNew = async (owner?: AutomationProjectOption) => {
+    if (!(await flushAutosave())) return
+    const project = owner?.status === 'available' ? owner : defaultAutomationProject(projects, projectId)
+    const target = project ? automationProjectTarget(project) : unassignedTarget
+    activeIdRef.current = ''; setActiveId('')
+    const nextDraft = newAutomationTask(target, t('automations.defaultName'))
+    draftRef.current = nextDraft; setDraft(nextDraft); draftDirtyRef.current = true
+    setCreating(true); setPanelView('config'); closeMobilePanes()
+  }
+
+  const runSaving = async (action: () => Promise<void>, rethrow = false) => {
+    setSaving(true); setError(null)
+    try { await action() }
+    catch (e) { setError((e as Error).message); if (rethrow) throw e }
+    finally { setSaving(false) }
   }
 
   const setDraftField = (patch: Partial<AutomationTask>) => {
     draftDirtyRef.current = true
-    setDraft((current) => {
-      const next = { ...current, ...patch }
-      draftRef.current = next
-      return next
-    })
+    setDraft((cur) => { const next = { ...cur, ...patch }; draftRef.current = next; return next })
   }
+
   const setDraftTriggers = (triggers: AutomationTriggerDefinition[]) => {
     draftDirtyRef.current = true
-    setDraft((current) => {
-      const schedule = triggers.find((trigger) => trigger.type === 'schedule')?.schedule ?? current.schedule
-      const next = { ...current, schedule, triggers }
-      draftRef.current = next
-      return next
+    setDraft((cur) => {
+      const next = { ...cur, schedule: triggers.find((tr) => tr.type === 'schedule')?.schedule ?? cur.schedule, triggers }
+      draftRef.current = next; return next
     })
   }
-  const setDraftProject = (nextProjectId: string) => {
-    if (!creating) return
-    const project = projects.find((candidate) => candidate.id === nextProjectId && candidate.status === 'available')
-    if (!project) return
-    setDraftField({ scope: 'workspace', target: automationProjectTarget(project) })
-  }
-  const hasEditableDraft = Boolean(activeId) || creating
-  const taskListPanel = (
-    <AutomationTaskCatalog
-      tasks={tasks}
-      projects={projects}
-      activeRuns={catalogActiveRuns}
-      activeId={activeId}
-      onSelect={selectTask}
-      onCreate={() => void createNew()}
-      onCreateForProject={(project) => void createNew(project)}
-    />
-  )
 
-  let panelContent: ReactNode
-  if (panelView === 'inbox') {
-    panelContent = (
-      <InboxPanel
-        items={inboxItems}
-        tasks={tasks}
-        onRead={readInboxItem}
-        onDismiss={dismissInboxItem}
-        onOpenRun={(runId) => {
-          const run = tasks.flatMap((task) => task.recent_runs || []).find((candidate) => candidate.id === runId)
-          if (run) void openRun(run)
-        }}
-      />
-    )
-  } else if (hasEditableDraft) {
-    panelContent = (
-      <AutomationConfigPanel
-        activeId={activeId}
-        activeRunId={activeRunId}
-        draft={draft}
-        inheritedModelProfile={inheritedAutomationProfile}
-        modelProfileOptions={modelProfileOptions}
-        projects={projects}
-        templates={templates}
-        creating={creating}
-        running={running}
-        saving={saving}
-        onChange={setDraftField}
-        onOpenRun={openRun}
-        onProjectChange={setDraftProject}
-        onTemplateChange={setDraftTemplate}
-        onRemove={() => void requestRemove()}
-        onTriggersChange={setDraftTriggers}
-      />
-    )
-  } else {
-    panelContent = (
-      <EmptyState
-        variant="page"
-        icon={Plus}
-        title={t('automations.empty.title')}
-        description={t('automations.empty.description')}
-        action={{ label: t('automations.newTask'), onClick: () => void createNew() }}
-        className="min-h-0 flex-1 overflow-y-auto px-4 py-10"
-      />
-    )
+  const updateInboxItem = async (action: () => Promise<AutomationInboxItem>) => {
+    try { const updated = await action(); setInboxItems((cur) => cur.map((c) => c.id === updated.id ? updated : c)) }
+    catch (e) { setError((e as Error).message) }
   }
+
+  const hasEditableDraft = Boolean(activeId) || creating
 
   return (
-    <FeaturePageShell
-      mobileHeader={agentOpen ? 'hidden' : 'toolbar'}
+    <ResourceManagerShell
       icon={Clock3}
       title={t('automations.title')}
-      leadingContent={(
-        <SidebarVisibilityToggle
-          visible={sidebarVisible}
-          onToggle={() => setSidebarVisible((visible) => !visible)}
-        />
-      )}
       subtitle={t('automations.summary', { tasks: tasks.length, running: catalogActiveRuns.length })}
       error={error}
       errorTitle={t('automations.error')}
-      onSaveShortcut={activeId && !creating ? flushAutomationAutosave : undefined}
-      className="bg-[var(--nova-bg)] text-[var(--nova-text)]"
-      actions={(
+      onSaveShortcut={activeId && !creating ? flushAutosave : undefined}
+      loading={!initialLoadComplete}
+      autosave={activeId && !creating ? { status: automationAutosave.status, error: automationAutosave.error, onRetry: flushAutosave } : null}
+      actions={
         <>
-          {activeId && !creating ? (
-            <AutosaveStatusIndicator
-              status={automationAutosave.status}
-              error={automationAutosave.error}
-              onRetry={flushAutomationAutosave}
-            />
-          ) : null}
-          <ConfigManagerToggle
-            open={agentOpen}
-            label={t('automations.view.agent')}
-            onToggle={() => setAgentOpen((open) => !open)}
-          />
-          <Button type="button" size="sm" variant="outline" onClick={checkTriggers} disabled={!activeId || running || saving} className="nova-nav-item border-[var(--nova-border)] bg-[var(--nova-surface-2)] text-[var(--nova-text-muted)]" aria-label={t('automations.checkTriggers')}>
-            <RefreshCw data-icon="inline-start" />
-            <span className="hidden sm:inline">{t('automations.checkTriggers')}</span>
+          <Button type="button" size="sm" variant="outline" disabled={!activeId || running || saving} className="nova-nav-item border-[var(--nova-border)] bg-[var(--nova-surface-2)] text-[var(--nova-text-muted)]" aria-label={t('automations.checkTriggers')} onClick={async () => {
+            if (!activeId || !(await flushAutosave())) return
+            await runSaving(async () => {
+              await checkAutomation(activeId)
+              const target = draftRef.current.target
+              if (!target?.kind) throw new Error(t('automations.project.required'))
+              const inbox = await getAutomationInbox(target)
+              const targetProjectID = target.kind === 'workspace' ? target.project_id : ''
+              setInboxItems((cur) => [...cur.filter((i) => !targetProjectID || i.project_id !== targetProjectID), ...inbox])
+              setPanelView('inbox')
+            })
+          }}>
+            <RefreshCw data-icon="inline-start" /><span className="hidden sm:inline">{t('automations.checkTriggers')}</span>
           </Button>
-          <Button type="button" size="sm" variant="secondary" onClick={runNow} disabled={!activeId || running || saving} className="nova-nav-item border border-[var(--nova-border)] bg-[var(--nova-active)]" aria-label={running ? t('automations.running') : t('automations.runNow')}>
-            <Play data-icon="inline-start" />
-            <span className="hidden sm:inline">{running ? t('automations.running') : t('automations.runNow')}</span>
+          <Button type="button" size="sm" variant="secondary" disabled={!activeId || running || saving} className="nova-nav-item border border-[var(--nova-border)] bg-[var(--nova-active)]" aria-label={t(running ? 'automations.running' : 'automations.runNow')} onClick={async () => {
+            if (!activeId || !(await flushAutosave())) return
+            await runSaving(async () => {
+              const run = await startAutomationRun(activeId, createAgentCommandID())
+              if (!run.project_id || !run.session_id) throw new Error(t('automations.run.missingConversation'))
+              requestAgentChatSessionNavigation({ projectId: run.project_id, sessionId: run.session_id })
+              onOpenAgentChat?.(); void load()
+            })
+          }}>
+            <Play data-icon="inline-start" /><span className="hidden sm:inline">{t(running ? 'automations.running' : 'automations.runNow')}</span>
           </Button>
-          {creating ? (
-            <Button type="button" size="sm" variant="secondary" onClick={createDraft} disabled={saving || running} className="nova-nav-item border border-[var(--nova-border)] bg-[var(--nova-active)]" aria-label={t('common.create')}>
+          {creating && (
+            <Button type="button" size="sm" variant="secondary" disabled={saving || running} className="nova-nav-item border border-[var(--nova-border)] bg-[var(--nova-active)]" aria-label={t('common.create')} onClick={async () => {
+              if (!creating) return
+              if (!automationTaskProjectID(draftRef.current)) { setError(t('automations.project.required')); return }
+              await runSaving(async () => {
+                const normalized = normalizeAutomationTaskShape(await createAutomation(draftRef.current), unassignedTarget)
+                applySelection(normalized); setTasks((cur) => upsertAutomationTask(cur, normalized))
+              })
+            }}>
               {saving ? <Loader2 data-icon="inline-start" className="animate-spin" /> : <Plus data-icon="inline-start" />}
-              <span className="hidden sm:inline">{saving ? t('common.creating') : t('common.create')}</span>
+              <span className="hidden sm:inline">{t(saving ? 'common.creating' : 'common.create')}</span>
             </Button>
-          ) : null}
+          )}
         </>
-      )}
+      }
+      contentViews={{
+        value: panelView,
+        items: [{ value: 'config', label: t('automations.mobile.task') }, { value: 'inbox', label: t('automations.mobile.inbox') }],
+        onValueChange: (v) => { if (v === 'config' || v === 'inbox') setPanelView(v) },
+      }}
+      sidebar={{
+        id: 'automation-tasks', title: t('automations.title'), icon: <Clock3 className="h-4 w-4" />, mobileClassName: 'w-[min(90vw,360px)]',
+        resize: { layoutKey: 'nova-automations-task-list-layout', label: t('layout.resize.sidebar'), defaultSize: '288px', minSize: '220px', maxSize: '40%' },
+        content: <AutomationTaskCatalog tasks={tasks} projects={projects} activeRuns={catalogActiveRuns} activeId={activeId} onSelect={selectTask} onCreate={() => void createNew()} onCreateForProject={(p) => void createNew(p)} />,
+      }}
+      agent={{
+        available: true, open: agentOpen, onOpenChange: setAgentOpen, toggleLabel: t('automations.view.agent'),
+        panelId: 'automations-config-manager', panelTitle: t('automations.view.agent'), panelMobileClassName: 'w-[min(92vw,420px)]',
+        resize: { layoutKey: 'nova-automations-config-manager-layout', label: t('layout.resize.right'), defaultSize: '420px', minSize: '300px', maxSize: '65%', mainMinSize: '240px' },
+        chat: {
+          projectId: draftProject?.id || projectId, origin: 'automation', resourceId: activeId, onMutated: () => void load(),
+          context: { active_automation_id: activeId, active_automation_name: draft.name || '', automation_scope: draft.scope, automation_target_kind: draft.target?.kind || '', automation_target_workspace: draft.target?.workspace || '' },
+        },
+      }}
+      confirm={{
+        open: Boolean(deleteTarget),
+        onOpenChange: (open) => { if (!open) setDeleteTarget(null) },
+        title: t('automations.deleteTask.title'),
+        description: t('automations.deleteTask.confirm', { name: deleteTarget?.name || '' }),
+        confirmLabel: t('automations.deleteTask'),
+        tone: 'danger',
+        onConfirm: async () => {
+          if (!deleteTarget) return
+          await runSaving(async () => {
+            await deleteAutomation(deleteTarget.id)
+            const next = tasks.filter((task) => automationTaskKey(task) !== deleteTarget.id)
+            setTasks(next); applySelection(next[0] ?? null)
+          }, true)
+        },
+      }}
     >
-      {!initialLoadComplete ? (
-        <LoadingState label={t('common.loading')} className="min-h-0 flex-1" />
-      ) : (
-      <ResourceWorkspace
-        title={t('automations.title')}
-        contentViews={{
-          value: panelView,
-          items: [{ value: 'config', label: t('automations.mobile.task') }, { value: 'inbox', label: t('automations.mobile.inbox') }],
-          onValueChange: (value) => { if (value === 'config' || value === 'inbox') setPanelView(value) },
-        }}
-        secondaryView={{ label: t('workbench.mobile.agent'), available: true, open: agentOpen, onOpenChange: setAgentOpen }}
-        left={{
-          id: 'automation-tasks',
-          title: t('automations.title'),
-          side: 'left',
-          icon: <Clock3 className="h-4 w-4" />,
-          content: taskListPanel,
-          desktopClassName: 'min-h-0 border-r border-[var(--nova-border)]',
-          desktopVisible: sidebarVisible,
-          mobileClassName: 'w-[min(90vw,360px)]',
-        }}
-        right={agentOpen ? {
-          id: 'automations-config-manager',
-          title: t('automations.view.agent'),
-          side: 'right',
-          icon: <Bot className="h-4 w-4" />,
-          content: (
-            <ConfigManagerChat
-              projectId={draftProject?.id || projectId}
-              origin="automation"
-              resourceId={activeId}
-              context={{
-                active_automation_id: activeId,
-                active_automation_name: draft.name || '',
-                automation_scope: draft.scope,
-                automation_target_kind: draft.target?.kind || '',
-                automation_target_workspace: draft.target?.workspace || '',
-              }}
-              onMutated={() => void load()}
-            />
-          ),
-          desktopClassName: 'min-h-0 border-l border-[var(--nova-border)]',
-          mobileClassName: 'w-[min(92vw,420px)]',
-        } : undefined}
-        className="flex-1 text-xs"
-        mainClassName="min-h-0 min-w-0"
-        leftResize={{
-          layoutKey: 'nova-automations-task-list-layout',
-          label: t('layout.resize.sidebar'),
-          defaultSize: '288px',
-          minSize: '220px',
-          maxSize: '40%',
-        }}
-        rightResize={{
-          layoutKey: 'nova-automations-config-manager-layout',
-          label: t('layout.resize.right'),
-          defaultSize: '420px',
-          minSize: '300px',
-          maxSize: '65%',
-          mainMinSize: '240px',
-        }}
-      >
-        {() => (
-          <main className="flex h-full min-h-0 flex-col">
-            <div className="hidden h-10 shrink-0 items-center gap-2 overflow-x-auto lg:flex border-b border-[var(--nova-border)] bg-[var(--nova-surface)] px-3 sm:px-4">
-              <div className="flex h-7 items-center rounded-[var(--nova-radius)] border border-[var(--nova-border)] bg-[var(--nova-surface-2)] p-0.5">
-                <button
-                  type="button"
-                  onClick={() => setPanelView('config')}
-                  className={`inline-flex items-center gap-1.5 rounded-[6px] px-2 py-0.5 text-[11px] transition-colors ${panelView === 'config' ? 'bg-[var(--nova-active)] text-[var(--nova-text)]' : 'text-[var(--nova-text-faint)] hover:text-[var(--nova-text-muted)]'}`}
-                >
-                  <Settings2 className="h-3.5 w-3.5" />
-                  {t('automations.view.config')}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setPanelView('inbox')}
-                  className={`inline-flex items-center gap-1.5 rounded-[6px] px-2 py-0.5 text-[11px] transition-colors ${panelView === 'inbox' ? 'bg-[var(--nova-active)] text-[var(--nova-text)]' : 'text-[var(--nova-text-faint)] hover:text-[var(--nova-text-muted)]'}`}
-                >
-                  <Inbox className="h-3.5 w-3.5" />
-                  {t('automations.view.inbox')}
-                  {unreadInboxCount > 0 && <span className="rounded-full bg-[var(--nova-danger-border)] px-1.5 text-[10px] text-white">{unreadInboxCount}</span>}
-                </button>
-              </div>
-              <div className="min-w-0 flex-1" />
-              {selectedActiveRun && (
-                <span className="truncate rounded border border-[var(--nova-border)] bg-[var(--nova-surface-2)] px-2 py-0.5 font-mono text-[11px] text-[var(--nova-text-faint)]">
-                  {selectedActiveRun.status} · {selectedActiveRun.id}
-                </span>
-              )}
-            </div>
-
-            {panelContent}
-          </main>
+      <main className="flex h-full min-h-0 flex-col">
+        <div className="hidden h-10 shrink-0 items-center gap-2 overflow-x-auto border-b border-[var(--nova-border)] bg-[var(--nova-surface)] px-3 sm:px-4 lg:flex">
+          <div className="flex h-7 items-center rounded-[var(--nova-radius)] border border-[var(--nova-border)] bg-[var(--nova-surface-2)] p-0.5">
+            {([['config', Settings2, 'automations.view.config'], ['inbox', Inbox, 'automations.view.inbox']] as const).map(([v, Icon, labelKey]) => (
+              <button key={v} type="button" onClick={() => setPanelView(v)} className={`inline-flex items-center gap-1.5 rounded-[6px] px-2 py-0.5 text-[11px] transition-colors ${panelView === v ? 'bg-[var(--nova-active)] text-[var(--nova-text)]' : 'text-[var(--nova-text-faint)] hover:text-[var(--nova-text-muted)]'}`}>
+                <Icon className="h-3.5 w-3.5" />{t(labelKey)}
+                {v === 'inbox' && unreadInboxCount > 0 && <span className="rounded-full bg-[var(--nova-danger-border)] px-1.5 text-[10px] text-white">{unreadInboxCount}</span>}
+              </button>
+            ))}
+          </div>
+          <div className="min-w-0 flex-1" />
+          {selectedActiveRun && (
+            <span className="truncate rounded border border-[var(--nova-border)] bg-[var(--nova-surface-2)] px-2 py-0.5 font-mono text-[11px] text-[var(--nova-text-faint)]">
+              {selectedActiveRun.status} · {selectedActiveRun.id}
+            </span>
+          )}
+        </div>
+        {panelView === 'inbox' ? (
+          <InboxPanel
+            items={inboxItems} tasks={tasks}
+            onRead={(item) => { if (!item.read_at) void updateInboxItem(() => markAutomationInboxItemRead(item.id)) }}
+            onDismiss={(item) => { setError(null); void updateInboxItem(() => dismissAutomationInboxItem(item.id)) }}
+            onOpenRun={(runId) => { const run = tasks.flatMap((t) => t.recent_runs || []).find((r) => r.id === runId); if (run) openRun(run) }}
+          />
+        ) : hasEditableDraft ? (
+          <AutomationConfigPanel
+            activeId={activeId} activeRunId={selectedActiveRun?.id || ''} draft={draft}
+            inheritedModelProfile={inheritedProfile} modelProfileOptions={modelProfileOptions}
+            projects={projects} templates={templates} creating={creating} running={running} saving={saving}
+            onChange={setDraftField} onOpenRun={openRun} onTriggersChange={setDraftTriggers}
+            onProjectChange={(nextId) => {
+              if (!creating) return
+              const p = projects.find((c) => c.id === nextId && c.status === 'available')
+              if (p) setDraftField({ scope: 'workspace', target: automationProjectTarget(p) })
+            }}
+            onTemplateChange={(tplId) => {
+              if (!creating) return
+              const target = draftRef.current.target?.kind ? draftRef.current.target : unassignedTarget
+              const tpl = tplId ? templates.find((c) => c.id === tplId) : null
+              if (tplId && !tpl) return
+              const nextDraft = tpl ? newAutomationTaskFromTemplate(tpl, target) : newAutomationTask(target, t('automations.defaultName'))
+              draftRef.current = nextDraft; setDraft(nextDraft); draftDirtyRef.current = true
+            }}
+            onRemove={async () => { if (activeId && await flushAutosave()) setDeleteTarget({ id: activeId, name: draft.name || activeId }) }}
+          />
+        ) : (
+          <EmptyState variant="page" icon={Plus} title={t('automations.empty.title')} description={t('automations.empty.description')} action={{ label: t('automations.newTask'), onClick: () => void createNew() }} className="min-h-0 flex-1 overflow-y-auto px-4 py-10" />
         )}
-      </ResourceWorkspace>
-      )}
-      <ConfirmDialog
-        open={Boolean(deleteTarget)}
-        onOpenChange={(open) => { if (!open) setDeleteTarget(null) }}
-        title={t('automations.deleteTask.title')}
-        description={t('automations.deleteTask.confirm', { name: deleteTarget?.name || '' })}
-        confirmLabel={t('automations.deleteTask')}
-        tone="danger"
-        onConfirm={confirmRemove}
-      />
-    </FeaturePageShell>
+      </main>
+    </ResourceManagerShell>
   )
-}
-
-function isAutomationTaskFile(path: string): boolean {
-  const normalized = path.replaceAll('\\', '/').toLowerCase()
-  return normalized === 'automations/tasks.json' || normalized.endsWith('/automations/tasks.json')
 }

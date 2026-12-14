@@ -1,17 +1,16 @@
 import { useContext, useEffect, useId, useRef, useState } from 'react'
 import { ExternalLink, Loader2, Plus, Search, Trash2 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
-
-import { APIError } from '@/lib/api-client'
-import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import { Field, FieldDescription, FieldGroup, FieldLabel } from '@/components/ui/field'
 import { Input } from '@/components/ui/input'
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
+import { APIError } from '@/lib/api-client'
 import { ApiKeyInput } from './ApiKeyInput'
-import { Num, Text } from './SettingsFields'
 import { SettingsDisclosureCard } from './SettingsDisclosureCard'
+import { Num, Text } from './SettingsFields'
 import { SettingsPageVisibility } from './SettingsPageFrame'
 import { testWebSearch } from './api'
 import type { SettingsFieldRequest } from './settings-sections'
@@ -23,17 +22,13 @@ const SERVICES = [
   { id: 'tavily', name: 'Tavily', host: 'api.tavily.com', docs: 'https://docs.tavily.com/documentation/quickstart' },
   { id: 'searxng', name: 'SearXNG', host: '', docs: 'https://docs.searxng.org/' },
 ] as const
-
 const EMPTY_SETTINGS: WebAccessSettings = {}
 const ADVANCED_FIELDS = ['searchMaxResults', 'searchProviderTimeoutSeconds', 'fallback', 'fetchMaxResponseKB', 'fetchMaxContentChars']
 
 /** User-scoped search routing shared by writing and game. Saved credentials do
  * not imply a verified connection; preview results belong to one exact draft. */
 export function WebAccessSettingsEditor({ value = EMPTY_SETTINGS, inherited = EMPTY_SETTINGS, onChange, fieldRequest }: {
-  value?: WebAccessSettings
-  inherited?: WebAccessSettings
-  onChange: (settings: WebAccessSettings) => void
-  fieldRequest?: SettingsFieldRequest
+  value?: WebAccessSettings; inherited?: WebAccessSettings; onChange: (settings: WebAccessSettings) => void; fieldRequest?: SettingsFieldRequest
 }) {
   const { t, i18n } = useTranslation()
   const visible = useContext(SettingsPageVisibility)
@@ -49,43 +44,29 @@ export function WebAccessSettingsEditor({ value = EMPTY_SETTINGS, inherited = EM
   const fallback = settings.search_fallback || (settings.search_provider ? 'none' : 'builtin')
   const fingerprint = JSON.stringify(settings)
   const fieldKey = fieldRequest?.fieldKey || ''
-  const added = SERVICES.filter(service => service.id === 'searxng'
-    ? addingSearXNG || Boolean(settings.searxng_base_url) || selected === 'searxng'
-    : Boolean(settings[service.id]) || selected === service.id)
-  const available = SERVICES.filter(service => !added.includes(service))
-  const providerLabel = (provider: string) => provider === 'builtin' ? t('settings.webAccess.builtin')
-    : SERVICES.find(service => service.id === provider)?.name || provider
+  const added = SERVICES.filter(s => s.id === 'searxng' ? addingSearXNG || Boolean(settings.searxng_base_url) || selected === 'searxng' : Boolean(settings[s.id]) || selected === s.id)
+  const available = SERVICES.filter(s => !added.includes(s))
+  const providerLabel = (provider: string) => provider === 'builtin' ? t('settings.webAccess.builtin') : SERVICES.find(s => s.id === provider)?.name || provider
 
   useEffect(() => {
-    requestRef.current?.abort()
-    requestRef.current = null
-    setPending(false)
-    setResult(null)
-    setError('')
+    requestRef.current?.abort(); requestRef.current = null; setPending(false); setResult(null); setError('')
     return () => { requestRef.current?.abort() }
   }, [fingerprint, query, visible, i18n.language])
 
   const change = <K extends keyof WebAccessSettings>(key: K, next: WebAccessSettings[K]) => onChange({ ...value, [key]: next })
-  const changeService = (service: 'deepseek' | 'perplexity' | 'tavily', patch: SearchServiceSettings) =>
-    change(service, { ...settings[service], ...patch })
+  const changeService = (service: 'deepseek' | 'perplexity' | 'tavily', patch: SearchServiceSettings) => change(service, { ...settings[service], ...patch })
   const add = (service: typeof SERVICES[number]['id']) => {
     if (service === 'searxng') setAddingSearXNG(true)
     // Adding a service must not silently activate legacy SearXNG auto-selection.
-    onChange({ ...value, search_provider: selected, search_fallback: settings.search_fallback || (selected === 'searxng' ? 'builtin' : 'none'),
-      ...(service === 'searxng' ? {} : { [service]: {} }) })
+    onChange({ ...value, search_provider: selected, search_fallback: settings.search_fallback || (selected === 'searxng' ? 'builtin' : 'none'), ...(service === 'searxng' ? {} : { [service]: {} }) })
   }
   const remove = (service: typeof SERVICES[number]['id']) => {
-    if (service === 'searxng') { setAddingSearXNG(false); change('searxng_base_url', '') }
-    else change(service, undefined)
+    if (service === 'searxng') { setAddingSearXNG(false); change('searxng_base_url', '') } else change(service, undefined)
   }
   const test = async () => {
     if (!query.trim() || pending) return
     const request = new AbortController()
-    requestRef.current?.abort()
-    requestRef.current = request
-    setPending(true)
-    setError('')
-    setResult(null)
+    requestRef.current?.abort(); requestRef.current = request; setPending(true); setError(''); setResult(null)
     try {
       const response = await testWebSearch(settings, query.trim(), request.signal)
       if (!request.signal.aborted) setResult(response)
@@ -102,8 +83,8 @@ export function WebAccessSettingsEditor({ value = EMPTY_SETTINGS, inherited = EM
 
   return (
     <div className="space-y-4" data-web-search-settings>
-      <SearchSelect label={t('settings.webAccess.defaultService')} description={t('settings.webAccess.description')}
-        value={selected} options={['builtin', ...added.map(service => service.id)].map(provider => ({ value: provider, label: providerLabel(provider) }))}
+      <SearchSelect label={t('settings.webAccess.defaultService')} description={t('settings.webAccess.description')} value={selected}
+        options={['builtin', ...added.map(s => s.id)].map(p => ({ value: p, label: providerLabel(p) }))}
         onChange={provider => onChange({ ...value, search_provider: provider as WebSearchProvider, search_fallback: settings.search_fallback || 'none' })} />
 
       <div className="space-y-2">
@@ -111,9 +92,7 @@ export function WebAccessSettingsEditor({ value = EMPTY_SETTINGS, inherited = EM
           <h3 className="text-xs font-semibold">{t('settings.webAccess.services')}</h3>
           <DropdownMenu>
             <DropdownMenuTrigger asChild><Button variant="outline" size="sm" disabled={!available.length}><Plus />{t('settings.webAccess.addService')}</Button></DropdownMenuTrigger>
-            <DropdownMenuContent align="end">
-              {available.map(service => <DropdownMenuItem key={service.id} onSelect={() => add(service.id)}>{service.name}</DropdownMenuItem>)}
-            </DropdownMenuContent>
+            <DropdownMenuContent align="end">{available.map(s => <DropdownMenuItem key={s.id} onSelect={() => add(s.id)}>{s.name}</DropdownMenuItem>)}</DropdownMenuContent>
           </DropdownMenu>
         </div>
         <div className="flex flex-wrap items-center gap-2 rounded-[var(--nova-radius)] border border-border bg-muted/30 px-3 py-2.5">
@@ -134,16 +113,16 @@ export function WebAccessSettingsEditor({ value = EMPTY_SETTINGS, inherited = EM
                 title={t(selected === service.id ? 'settings.webAccess.removeDefaultHint' : 'settings.webAccess.removeService', { service: service.name })}
                 disabled={selected === service.id} onClick={() => remove(service.id)}><Trash2 className="size-3.5" /></Button>}>
               <FieldGroup className="gap-3 p-3">
-                {service.id === 'searxng' ? <Text label={t('settings.webAccess.searxngBaseUrl')} value={value.searxng_base_url}
-                  placeholder="https://search.example.com" onChange={url => change('searxng_base_url', url)} /> : <>
-                  <Field><FieldLabel>{t(serviceField)}</FieldLabel><ApiKeyInput label={t(serviceField)} value={settings[service.id]?.api_key || ''}
-                    placeholder={t('settings.webAccess.keyPlaceholder')} onChange={api_key => changeService(service.id as 'deepseek' | 'perplexity' | 'tavily', { api_key })} /></Field>
-                  {service.id === 'deepseek' ? <FieldDescription>{t('settings.webAccess.deepseekHint')}</FieldDescription> : <SearchSelect
-                    label={t('settings.webAccess.mode')} value={settings[service.id]?.mode || (service.id === 'perplexity' ? 'web' : 'basic')}
-                    description={t(service.id === 'perplexity' ? 'settings.webAccess.perplexityHint' : 'settings.webAccess.tavilyHint')}
-                    options={(service.id === 'perplexity' ? ['web', 'fast'] : ['basic', 'advanced']).map(mode => ({ value: mode, label: t(`settings.webAccess.mode.${mode}`) }))}
-                    onChange={mode => changeService(service.id as 'perplexity' | 'tavily', { mode: mode as SearchServiceSettings['mode'] })} />}
-                </>}
+                {service.id === 'searxng'
+                  ? <Text label={t('settings.webAccess.searxngBaseUrl')} value={value.searxng_base_url} placeholder="https://search.example.com" onChange={url => change('searxng_base_url', url)} />
+                  : <>
+                      <Field><FieldLabel>{t(serviceField)}</FieldLabel><ApiKeyInput label={t(serviceField)} value={settings[service.id]?.api_key || ''} placeholder={t('settings.webAccess.keyPlaceholder')} onChange={api_key => changeService(service.id as 'deepseek' | 'perplexity' | 'tavily', { api_key })} /></Field>
+                      {service.id === 'deepseek' ? <FieldDescription>{t('settings.webAccess.deepseekHint')}</FieldDescription> : <SearchSelect
+                        label={t('settings.webAccess.mode')} value={settings[service.id]?.mode || (service.id === 'perplexity' ? 'web' : 'basic')}
+                        description={t(service.id === 'perplexity' ? 'settings.webAccess.perplexityHint' : 'settings.webAccess.tavilyHint')}
+                        options={(service.id === 'perplexity' ? ['web', 'fast'] : ['basic', 'advanced']).map(m => ({ value: m, label: t(`settings.webAccess.mode.${m}`) }))}
+                        onChange={mode => changeService(service.id as 'perplexity' | 'tavily', { mode: mode as SearchServiceSettings['mode'] })} />}
+                    </>}
                 <a className="inline-flex w-fit items-center gap-1 text-xs text-muted-foreground underline underline-offset-4 hover:text-foreground" href={service.docs} target="_blank" rel="noreferrer">
                   {t('settings.webAccess.serviceDocs', { service: service.name })}<ExternalLink className="size-3" aria-hidden="true" />
                 </a>
@@ -156,11 +135,10 @@ export function WebAccessSettingsEditor({ value = EMPTY_SETTINGS, inherited = EM
       <div className="space-y-3 rounded-[var(--nova-radius)] border border-border p-3">
         <Field>
           <FieldLabel htmlFor={`${id}-query`}>{t('settings.webAccess.testTitle')}</FieldLabel>
-          <FieldDescription>{t('settings.webAccess.testHint', { service: providerLabel(selected) })}
-            {selected !== 'builtin' && selected !== 'searxng' && ` ${t('settings.webAccess.testChargeHint')}`}</FieldDescription>
+          <FieldDescription>{t('settings.webAccess.testHint', { service: providerLabel(selected) })}{selected !== 'builtin' && selected !== 'searxng' && ` ${t('settings.webAccess.testChargeHint')}`}</FieldDescription>
           <div className="flex flex-col gap-2 sm:flex-row">
             <Input id={`${id}-query`} value={query} placeholder={t('settings.webAccess.queryPlaceholder')} className="min-w-0 flex-1"
-              onChange={event => setQuery(event.target.value)} onKeyDown={event => { if (event.key === 'Enter' && !event.nativeEvent.isComposing) { event.preventDefault(); void test() } }} />
+              onChange={e => setQuery(e.target.value)} onKeyDown={e => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) { e.preventDefault(); void test() } }} />
             <Button variant="outline" disabled={pending || !query.trim()} onClick={() => void test()}>
               {pending ? <Loader2 className="animate-spin" /> : <Search />}{t(pending ? 'settings.webAccess.testing' : 'settings.webAccess.testButton')}
             </Button>
@@ -169,36 +147,34 @@ export function WebAccessSettingsEditor({ value = EMPTY_SETTINGS, inherited = EM
         </Field>
         <div aria-live="polite" aria-atomic="true">
           {error && <p role="alert" className="break-words text-xs text-destructive">{error}</p>}
-          {result && <p className="text-xs text-muted-foreground">{t(result.status === 'no_results' ? 'settings.webAccess.noResults' : 'settings.webAccess.testSucceeded', {
-            service: providerLabel(result.provider), count: result.results?.length || 0, ms: result.elapsed_ms,
-          })}</p>}
+          {result && <p className="text-xs text-muted-foreground">{t(result.status === 'no_results' ? 'settings.webAccess.noResults' : 'settings.webAccess.testSucceeded', { service: providerLabel(result.provider), count: result.results?.length || 0, ms: result.elapsed_ms })}</p>}
         </div>
-        {!!result?.results?.length && <ol className="space-y-3">
-          {result.results.map(item => <li key={item.url} className="min-w-0 border-t border-border pt-3">
-            <a href={item.url} target="_blank" rel="noreferrer" className="break-words text-xs font-medium underline underline-offset-4">{item.title}</a>
-            <p className="mt-1 truncate text-[11px] text-muted-foreground">{item.url}</p>
-            {item.summary && <p className="mt-1 line-clamp-3 break-words text-xs leading-5 text-muted-foreground">{item.summary}</p>}
-          </li>)}
-        </ol>}
+        {!!result?.results?.length && (
+          <ol className="space-y-3">
+            {result.results.map(item => (
+              <li key={item.url} className="min-w-0 border-t border-border pt-3">
+                <a href={item.url} target="_blank" rel="noreferrer" className="break-words text-xs font-medium underline underline-offset-4">{item.title}</a>
+                <p className="mt-1 truncate text-[11px] text-muted-foreground">{item.url}</p>
+                {item.summary && <p className="mt-1 line-clamp-3 break-words text-xs leading-5 text-muted-foreground">{item.summary}</p>}
+              </li>
+            ))}
+          </ol>
+        )}
       </div>
 
       <SettingsDisclosureCard level="connection" badge={t('settings.webAccess.advancedBadge')} title={t('settings.webAccess.advancedTitle')}
         subtitle={t('settings.webAccess.advancedHint')} defaultOpen={false}
-        revealRequest={ADVANCED_FIELDS.some(key => fieldKey === `settings.webAccess.${key}`) ? fieldRequest : undefined}>
+        revealRequest={ADVANCED_FIELDS.some(k => fieldKey === `settings.webAccess.${k}`) ? fieldRequest : undefined}>
         <div className="space-y-3 p-3">
-          <SearchSelect label={t('settings.webAccess.fallback')} value={fallback} description={t(selected === 'searxng' && !settings.search_provider && !settings.search_fallback
-            ? 'settings.webAccess.legacyFallbackHint' : 'settings.webAccess.fallbackHint')}
-            options={['none', 'builtin'].map(option => ({ value: option, label: t(`settings.webAccess.fallback.${option}`) }))}
-            onChange={option => onChange({ ...value, search_provider: selected, search_fallback: option as 'none' | 'builtin' })} />
-          <Num label={t('settings.webAccess.searchMaxResults')} value={value.search_max_results ?? null} placeholder={placeholder('search_max_results')}
-            min={1} max={20} onChange={next => change('search_max_results', next)} />
-          <Num label={t('settings.webAccess.searchProviderTimeoutSeconds')} value={value.search_provider_timeout_seconds ?? null} placeholder={placeholder('search_provider_timeout_seconds')}
-            min={0} onChange={next => change('search_provider_timeout_seconds', next)} />
+          <SearchSelect label={t('settings.webAccess.fallback')} value={fallback}
+            description={t(selected === 'searxng' && !settings.search_provider && !settings.search_fallback ? 'settings.webAccess.legacyFallbackHint' : 'settings.webAccess.fallbackHint')}
+            options={['none', 'builtin'].map(o => ({ value: o, label: t(`settings.webAccess.fallback.${o}`) }))}
+            onChange={o => onChange({ ...value, search_provider: selected, search_fallback: o as 'none' | 'builtin' })} />
+          <Num label={t('settings.webAccess.searchMaxResults')} value={value.search_max_results ?? null} placeholder={placeholder('search_max_results')} min={1} max={20} onChange={v => change('search_max_results', v)} />
+          <Num label={t('settings.webAccess.searchProviderTimeoutSeconds')} value={value.search_provider_timeout_seconds ?? null} placeholder={placeholder('search_provider_timeout_seconds')} min={0} onChange={v => change('search_provider_timeout_seconds', v)} />
           <div className="border-t border-border pt-3">
-            <Num label={t('settings.webAccess.fetchMaxResponseKB')} value={value.fetch_max_response_kb ?? null} placeholder={placeholder('fetch_max_response_kb')}
-              min={1} max={65536} onChange={next => change('fetch_max_response_kb', next)} />
-            <Num label={t('settings.webAccess.fetchMaxContentChars')} value={value.fetch_max_content_chars ?? null} placeholder={placeholder('fetch_max_content_chars')}
-              min={1} max={262144} onChange={next => change('fetch_max_content_chars', next)} />
+            <Num label={t('settings.webAccess.fetchMaxResponseKB')} value={value.fetch_max_response_kb ?? null} placeholder={placeholder('fetch_max_response_kb')} min={1} max={65536} onChange={v => change('fetch_max_response_kb', v)} />
+            <Num label={t('settings.webAccess.fetchMaxContentChars')} value={value.fetch_max_content_chars ?? null} placeholder={placeholder('fetch_max_content_chars')} min={1} max={262144} onChange={v => change('fetch_max_content_chars', v)} />
             <p className="mt-2 text-xs leading-5 text-muted-foreground">{t('settings.webAccess.hint')}</p>
           </div>
         </div>
@@ -211,12 +187,14 @@ function SearchSelect({ label, description, value, options, onChange }: {
   label: string; description?: string; value: string; options: { value: string; label: string }[]; onChange: (value: string) => void
 }) {
   const id = useId()
-  return <Field>
-    <FieldLabel htmlFor={id}>{label}</FieldLabel>
-    <Select value={value} onValueChange={onChange}>
-      <SelectTrigger id={id} className="w-full"><SelectValue /></SelectTrigger>
-      <SelectContent><SelectGroup>{options.map(option => <SelectItem key={option.value} value={option.value}>{option.label}</SelectItem>)}</SelectGroup></SelectContent>
-    </Select>
-    {description && <FieldDescription>{description}</FieldDescription>}
-  </Field>
+  return (
+    <Field>
+      <FieldLabel htmlFor={id}>{label}</FieldLabel>
+      <Select value={value} onValueChange={onChange}>
+        <SelectTrigger id={id} className="w-full"><SelectValue /></SelectTrigger>
+        <SelectContent><SelectGroup>{options.map(o => <SelectItem key={o.value} value={o.value}>{o.label}</SelectItem>)}</SelectGroup></SelectContent>
+      </Select>
+      {description && <FieldDescription>{description}</FieldDescription>}
+    </Field>
+  )
 }

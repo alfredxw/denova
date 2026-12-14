@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
-import { MaterialAudio } from './LoreMaterialDialog'
+import { MaterialAudio } from './LoreMediaDialogs'
 import { speechPlayer } from '@/features/speech/player'
 import { claimAudioFocus, releaseAudioFocus } from '@/features/speech/audio-focus'
 

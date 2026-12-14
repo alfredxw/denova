@@ -1,5 +1,3 @@
-import { LoreIndexMemberships } from "./LoreIndexMemberships"
-import type { LoreIndexMembership } from "@/lib/api-client/types"
 import { useEffect, useId, useRef, useState } from 'react'
 import { BookMarked, X } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
@@ -7,21 +5,20 @@ import { Button } from '@/components/ui/button'
 import { Field, FieldDescription, FieldError, FieldGroup, FieldLabel } from '@/components/ui/field'
 import { Input } from '@/components/ui/input'
 import { createProjectLoreItem, type LoreItem, type LoreItemInput } from '@/lib/api'
+import type { LoreIndexMembership } from '@/lib/api-client/types'
+import { LoreIndexMemberships } from './LoreIndexMemberships'
 import { notifyLoreUpdated } from './events'
 
-/** A title-only creation surface. No item or permanent identity exists until
- * the user finishes naming it; persisted editors never receive a temporary ID. */
-export function LoreCreateEditor({
-  projectId, category, categoryLabel, importance, loadMode, items, onCreated, onCancel,
-}: {
-  projectId: string
-  category: string
-  categoryLabel: string
-  importance: LoreItemInput['importance']
-  loadMode: LoreItemInput['load_mode']
-  items: LoreItem[]
-  onCreated: (item: LoreItem) => void
-  onCancel: () => void
+export function validateLoreItemName(title: string, items: readonly LoreItem[], t: (key: string) => string): string {
+  if (!/[\p{L}\p{Nd}]/u.test(title) || title.includes('[[') || title.includes(']]')) return t('lore.create.invalidName')
+  if (items.some(item => item.name.trim().toLowerCase() === title.toLowerCase())) return t('lore.create.duplicateName')
+  return ''
+}
+
+/** A title-only creation surface; no permanent identity exists until naming finishes. */
+export function LoreCreateEditor({ projectId, category, categoryLabel, importance, loadMode, items, onCreated, onCancel }: {
+  projectId: string; category: string; categoryLabel: string; importance: LoreItemInput['importance']
+  loadMode: LoreItemInput['load_mode']; items: LoreItem[]; onCreated: (item: LoreItem) => void; onCancel: () => void
 }) {
   const { t } = useTranslation()
   const inputId = useId()
@@ -33,9 +30,9 @@ export function LoreCreateEditor({
   const [memberships, setMemberships] = useState<LoreIndexMembership[]>([])
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
+
   useEffect(() => {
     mounted.current = true
-    // Dropdown menus restore focus when closing; focus the title afterwards.
     const frame = requestAnimationFrame(() => input.current?.focus())
     return () => { mounted.current = false; cancelAnimationFrame(frame) }
   }, [])
@@ -43,36 +40,20 @@ export function LoreCreateEditor({
   const create = async () => {
     if (submitting.current || composing.current) return
     const title = name.trim()
-    const validation = !/[\p{L}\p{Nd}]/u.test(title) || title.includes('[[') || title.includes(']]')
-      ? t('lore.create.invalidName')
-      : items.some((item) => item.name.trim().toLowerCase() === title.toLowerCase())
-        ? t('lore.create.duplicateName') : ''
-    if (validation) {
-      setError(validation)
-      input.current?.focus()
-      return
-    }
-    submitting.current = true
-    setSaving(true)
-    setError('')
+    const validation = validateLoreItemName(title, items, t)
+    if (validation) { setError(validation); input.current?.focus(); return }
+    submitting.current = true; setSaving(true); setError('')
     try {
       const item = await createProjectLoreItem(projectId, {
         name: title, type: category, enabled: true, importance, load_mode: loadMode,
         tags: [], keywords: [], brief_description: '', content: '', index_memberships: memberships,
       })
       console.info('[lore-create] created item', { projectId, itemId: item.id })
-      if (mounted.current) onCreated(item)
-      else notifyLoreUpdated({ projectId })
+      if (mounted.current) onCreated(item); else notifyLoreUpdated({ projectId })
     } catch (cause) {
       console.error('[lore-create] failed to create item', { projectId, category, cause })
-      if (mounted.current) {
-        setError(t('lore.create.failed'))
-        input.current?.focus()
-      }
-    } finally {
-      submitting.current = false
-      if (mounted.current) setSaving(false)
-    }
+      if (mounted.current) { setError(t('lore.create.failed')); input.current?.focus() }
+    } finally { submitting.current = false; if (mounted.current) setSaving(false) }
   }
 
   return (
@@ -82,22 +63,15 @@ export function LoreCreateEditor({
         <FieldGroup className="min-w-0 flex-1">
           <Field data-invalid={Boolean(error)}>
             <FieldLabel htmlFor={inputId} className="sr-only">{t('settingPanel.field.name')}</FieldLabel>
-            <Input
-              ref={input} id={inputId} value={name} readOnly={saving}
-              aria-invalid={Boolean(error)} aria-describedby={`${inputId}-hint`}
+            <Input ref={input} id={inputId} value={name} readOnly={saving} aria-invalid={Boolean(error)} aria-describedby={`${inputId}-hint`}
               placeholder={t('lore.create.namePlaceholder', { category: categoryLabel })}
-              onChange={(event) => { setName(event.target.value); setError('') }}
-              onCompositionStart={() => { composing.current = true }}
-              onCompositionEnd={() => { composing.current = false }}
-              onKeyDown={(event) => {
-                if (composing.current || event.nativeEvent.isComposing || event.keyCode === 229) return
-                if (event.key === 'Escape' && !saving) { event.preventDefault(); onCancel() }
-                if (event.key === 'Enter' || (event.key === 'Tab' && !event.shiftKey && name.trim())) {
-                  event.preventDefault()
-                  void create()
-                }
-              }}
-            />
+              onChange={e => { setName(e.target.value); setError('') }}
+              onCompositionStart={() => { composing.current = true }} onCompositionEnd={() => { composing.current = false }}
+              onKeyDown={e => {
+                if (composing.current || e.nativeEvent.isComposing || e.keyCode === 229) return
+                if (e.key === 'Escape' && !saving) { e.preventDefault(); onCancel() }
+                if (e.key === 'Enter' || (e.key === 'Tab' && !e.shiftKey && name.trim())) { e.preventDefault(); void create() }
+              }} />
             <FieldDescription id={`${inputId}-hint`}>{t('lore.create.nameHint')}</FieldDescription>
             {error && <FieldError role="alert">{error}</FieldError>}
           </Field>
@@ -106,11 +80,8 @@ export function LoreCreateEditor({
       </div>
       <div className="w-full max-w-sm shrink-0 px-4 py-3"><LoreIndexMemberships projectId={projectId} memberships={memberships} onChange={setMemberships} /></div>
       <div className="flex min-h-0 flex-1 p-2 sm:p-3">
-        <div
-          role="textbox" aria-label={t('settingPanel.field.content')} aria-readonly="true"
-          tabIndex={0} onFocus={() => { void create() }}
-          className="min-h-32 min-w-0 flex-1 cursor-text rounded-md border p-3 text-sm text-muted-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
-        >
+        <div role="textbox" aria-label={t('settingPanel.field.content')} aria-readonly="true" tabIndex={0} onFocus={() => void create()}
+          className="min-h-32 min-w-0 flex-1 cursor-text rounded-md border p-3 text-sm text-muted-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring">
           {saving ? t('common.saving') : t('lore.create.contentHint')}
         </div>
       </div>

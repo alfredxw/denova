@@ -5,8 +5,7 @@ import { CSS } from '@dnd-kit/utilities'
 import { useTranslation } from 'react-i18next'
 import { cn } from '@/lib/utils'
 
-/** Saved positions only affect present entries. Missing entries retain their
- * place in storage; newly discovered entries follow the backend's default order. */
+/** Saved positions only affect present entries; missing entries retain their place. */
 export function orderIndexEntries<T>(entries: T[], order: string[] | undefined, key: (entry: T) => string): T[] {
   const ranks = new Map(order?.map((id, position) => [id, position]))
   return [...entries].sort((a, b) => (ranks.get(key(a)) ?? ranks.size) - (ranks.get(key(b)) ?? ranks.size))
@@ -16,13 +15,9 @@ export function orderIndexEntries<T>(entries: T[], order: string[] | undefined, 
 export function mergeIndexOrder(saved: string[] | undefined, visible: string[]): string[] {
   const visibleIDs = new Set(visible)
   let position = 0
-  const order = (saved ?? []).map(id => visibleIDs.has(id) ? visible[position++] : id)
-  return [...order, ...visible.slice(position)]
+  return [...(saved ?? []).map(id => visibleIDs.has(id) ? visible[position++] : id), ...visible.slice(position)]
 }
 
-// Each group has an independent nested context, so dragging a card never moves
-// its section or changes membership. Mouse movement and touch hold distinguish
-// dragging from clicking and scrolling without adding a handle to the card.
 export function LoreIndexSortArea({ ids, layout, onReorder, children }: {
   ids: string[]; layout: 'list' | 'grid'; onReorder: (ids: string[]) => void; children: ReactNode
 }) {
@@ -37,37 +32,34 @@ export function LoreIndexSortArea({ ids, layout, onReorder, children }: {
         const { active, over, collisionRect, droppableRects } = args.context
         if (!active || !collisionRect || (event.code !== 'ArrowUp' && event.code !== 'ArrowDown')) return
         event.preventDefault()
-        const position = ids.indexOf(String(over?.id ?? active.id)) + (event.code === 'ArrowUp' ? -1 : 1)
-        const target = droppableRects.get(ids[position])
-        // Center alignment keeps one keypress equal to one section, even when
-        // an expanded section is much taller than its collapsed neighbor.
+        const target = droppableRects.get(ids[ids.indexOf(String(over?.id ?? active.id)) + (event.code === 'ArrowUp' ? -1 : 1)])
         if (target) return { x: target.left, y: target.top + (target.height - collisionRect.height) / 2 }
       },
     }),
   )
-  return <DndContext sensors={sensors} collisionDetection={args => {
-    // Expanded groups have different heights. Follow the pointer's destination
-    // rather than the dragged section's center, which may be far below its title.
-    if (layout === 'list' && args.pointerCoordinates) return pointerWithin({ ...args, droppableContainers: args.droppableContainers.filter(container => container.id !== args.active.id) })
-    return closestCenter(args)
-  }}
-    accessibility={{
-      screenReaderInstructions: { draggable: t('lore.index.dragInstructions') },
-      announcements: {
-        onDragStart: () => t('common.reorderStarted'),
-        onDragOver: ({ over }) => over ? t('lore.index.dragPosition', { position: ids.indexOf(String(over.id)) + 1, count: ids.length }) : undefined,
-        onDragEnd: () => t('common.reorderFinished'),
-        onDragCancel: () => t('common.reorderCancelled'),
-      },
-    }}
-    onDragEnd={({ active, over }) => {
-      if (!over || active.id === over.id) return
-      const from = ids.indexOf(String(active.id)), to = ids.indexOf(String(over.id))
-      if (from >= 0 && to >= 0) onReorder(arrayMove(ids, from, to))
-    }}
-  >
-    <SortableContext items={ids} strategy={layout === 'grid' ? rectSortingStrategy : verticalListSortingStrategy}>{children}</SortableContext>
-  </DndContext>
+  return (
+    <DndContext sensors={sensors}
+      collisionDetection={args => layout === 'list' && args.pointerCoordinates
+        ? pointerWithin({ ...args, droppableContainers: args.droppableContainers.filter(c => c.id !== args.active.id) })
+        : closestCenter(args)}
+      accessibility={{
+        screenReaderInstructions: { draggable: t('lore.index.dragInstructions') },
+        announcements: {
+          onDragStart: () => t('common.reorderStarted'),
+          onDragOver: ({ over }) => over ? t('lore.index.dragPosition', { position: ids.indexOf(String(over.id)) + 1, count: ids.length }) : undefined,
+          onDragEnd: () => t('common.reorderFinished'),
+          onDragCancel: () => t('common.reorderCancelled'),
+        },
+      }}
+      onDragEnd={({ active, over }) => {
+        if (!over || active.id === over.id) return
+        const from = ids.indexOf(String(active.id)), to = ids.indexOf(String(over.id))
+        if (from >= 0 && to >= 0) onReorder(arrayMove(ids, from, to))
+      }}
+    >
+      <SortableContext items={ids} strategy={layout === 'grid' ? rectSortingStrategy : verticalListSortingStrategy}>{children}</SortableContext>
+    </DndContext>
+  )
 }
 
 /** Bind the activator to the existing header button or complete card. */
@@ -83,9 +75,9 @@ export function useIndexSortable(id: string, disabled: boolean) {
       ...attributes,
       ref: setActivatorNodeRef,
       'aria-roledescription': t('common.reorderRole'),
-      onMouseDown: (event: MouseEvent<HTMLElement>) => listeners?.onMouseDown?.(event),
-      onTouchStart: (event: TouchEvent<HTMLElement>) => listeners?.onTouchStart?.(event),
-      onKeyDown: (event: KeyboardEvent<HTMLElement>) => listeners?.onKeyDown?.(event),
+      onMouseDown: (e: MouseEvent<HTMLElement>) => listeners?.onMouseDown?.(e),
+      onTouchStart: (e: TouchEvent<HTMLElement>) => listeners?.onTouchStart?.(e),
+      onKeyDown: (e: KeyboardEvent<HTMLElement>) => listeners?.onKeyDown?.(e),
     },
   }
 }
@@ -94,20 +86,20 @@ export function LoreIndexSortableCard({ id, name, disabled, children }: { id: st
   const { t } = useTranslation()
   const { containerProps, activatorProps } = useIndexSortable(id, disabled)
   const { ref: activatorRef, onMouseDown, onTouchStart, onKeyDown, ...attributes } = activatorProps
-  // Disabling sorting must not mark the card's selection and loading controls
-  // disabled through their ancestor. Each control owns its busy state.
-  return <div {...containerProps} {...attributes}
-    ref={node => { containerProps.ref(node); activatorRef(node) }}
-    role={disabled ? undefined : attributes.role}
-    tabIndex={disabled ? undefined : attributes.tabIndex}
-    aria-disabled={undefined}
-    aria-roledescription={disabled ? undefined : attributes['aria-roledescription']}
-    aria-describedby={disabled ? undefined : attributes['aria-describedby']}
-    aria-label={t('lore.index.sortItem', { name })}
-    className={cn('min-w-0 rounded-lg outline-none focus-visible:ring-2 focus-visible:ring-ring [&>[data-slot=card]]:h-full', !disabled && '[&>[data-slot=card]]:cursor-grab [&>[data-slot=card]]:active:cursor-grabbing')}
-    onMouseDown={event => { if (!(event.target as Element).closest('[data-index-control]')) onMouseDown?.(event) }}
-    onTouchStart={event => { if (!(event.target as Element).closest('[data-index-control]')) onTouchStart?.(event) }}
-    onKeyDown={event => { if (event.target === event.currentTarget) onKeyDown?.(event) }}
-    onDragStart={event => event.preventDefault()}
-  >{children}</div>
+  return (
+    <div {...containerProps} {...attributes}
+      ref={node => { containerProps.ref(node); activatorRef(node) }}
+      role={disabled ? undefined : attributes.role}
+      tabIndex={disabled ? undefined : attributes.tabIndex}
+      aria-disabled={undefined}
+      aria-roledescription={disabled ? undefined : attributes['aria-roledescription']}
+      aria-describedby={disabled ? undefined : attributes['aria-describedby']}
+      aria-label={t('lore.index.sortItem', { name })}
+      className={cn('min-w-0 rounded-lg outline-none focus-visible:ring-2 focus-visible:ring-ring [&>[data-slot=card]]:h-full', !disabled && '[&>[data-slot=card]]:cursor-grab [&>[data-slot=card]]:active:cursor-grabbing')}
+      onMouseDown={e => { if (!(e.target as Element).closest('[data-index-control]')) onMouseDown?.(e) }}
+      onTouchStart={e => { if (!(e.target as Element).closest('[data-index-control]')) onTouchStart?.(e) }}
+      onKeyDown={e => { if (e.target === e.currentTarget) onKeyDown?.(e) }}
+      onDragStart={e => e.preventDefault()}
+    >{children}</div>
+  )
 }

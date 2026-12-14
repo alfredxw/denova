@@ -2,7 +2,7 @@ import { render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 
 import { discoverModels } from './api'
-import { ModelDiscoveryPicker } from './ModelDiscoveryPicker'
+import { ModelDiscoveryPicker } from './ModelDiscovery'
 
 vi.mock('./api', () => ({
   discoverModels: vi.fn(),
