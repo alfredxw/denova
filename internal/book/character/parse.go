@@ -1,3 +1,5 @@
+// Package character imports third-party character cards into Denova's native
+// lore and interactive-opening formats.
 package character
 
 import (
@@ -15,9 +17,19 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"denova/internal/assetstore"
+	"denova/internal/book"
+	"denova/internal/book/lore"
+)
+
+const (
+	tavernCardCoverPath          = assetstore.CoverPath
+	interactiveOpeningPresetPath = "setting/interactive-openings.json"
 )
 
 var (
+	pngSignature        = []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}
 	cardRuntimeCleaners = []*regexp.Regexp{
 		regexp.MustCompile(`(?s)<!--.*?-->`),
 		regexp.MustCompile(`(?is)<(?:script|style)\b[^>]*>.*?</(?:script|style)>`),
@@ -38,10 +50,148 @@ var (
 	}
 )
 
+type Service struct{ workspace string }
+
+func NewService(workspace string) *Service { return &Service{workspace: workspace} }
+
+type ImportResult struct {
+	ProjectID            string                   `json:"project_id,omitempty"`
+	Name                 string                   `json:"name"`
+	TargetPath           string                   `json:"target_path"`
+	EntryCount           int                      `json:"entry_count"`
+	ItemCount            int                      `json:"item_count"`
+	ItemIDs              []string                 `json:"item_ids"`
+	CoverPath            string                   `json:"cover_path,omitempty"`
+	OpeningPresetPath    string                   `json:"opening_preset_path,omitempty"`
+	OpeningPresetCount   int                      `json:"opening_preset_count"`
+	UserPlaceholderFound bool                     `json:"user_placeholder_found"`
+	UserCharacterName    string                   `json:"user_character_name,omitempty"`
+	Workspace            string                   `json:"workspace,omitempty"`
+	BookMeta             *book.BookMeta           `json:"book_meta,omitempty"`
+	Compatibility        CompatibilityReport      `json:"compatibility"`
+	Message              string                   `json:"message"`
+	ResidentLoreBytes    int                      `json:"resident_lore_bytes"`
+	ClassificationMode   string                   `json:"classification_mode"`
+	ClassificationCounts map[string]int           `json:"classification_counts"`
+	UncertainTypeCount   int                      `json:"uncertain_type_count"`
+	Overridden           []string                 `json:"overridden,omitempty"`
+	Skipped              []string                 `json:"skipped,omitempty"`
+	PendingOverrides     []ImportDuplicatePreview `json:"pending_overrides,omitempty"`
+	ReviewPlanID         string                   `json:"review_plan_id,omitempty"`
+	ReviewChanged        bool                     `json:"review_changed,omitempty"`
+}
+
+type ImportDuplicatePreview struct {
+	Name            string `json:"name"`
+	ExistingPreview string `json:"existing_preview"`
+	IncomingPreview string `json:"incoming_preview"`
+	Suggested       string `json:"suggested"`
+	ExistingID      string `json:"existing_id"`
+	ExistingVersion string `json:"existing_version"`
+}
+
+type Preview struct {
+	Name                  string              `json:"name"`
+	EntryCount            int                 `json:"entry_count"`
+	Tags                  []string            `json:"tags"`
+	OpeningPresetCount    int                 `json:"opening_preset_count"`
+	UserPlaceholderFound  bool                `json:"user_placeholder_found"`
+	WillImportCover       bool                `json:"will_import_cover"`
+	Compatibility         CompatibilityReport `json:"compatibility"`
+	EnabledEntryCount     int                 `json:"enabled_entry_count"`
+	DisabledEntryCount    int                 `json:"disabled_entry_count"`
+	ResidentEntryCount    int                 `json:"resident_entry_count"`
+	ResidentEntryBytes    int                 `json:"resident_entry_bytes"`
+	ResidentLoreBytes     int                 `json:"resident_lore_bytes"`
+	AutoEntryCount        int                 `json:"auto_entry_count"`
+	RemovedRuntimeCount   int                 `json:"removed_runtime_entry_count"`
+	SanitizedMixedCount   int                 `json:"sanitized_mixed_entry_count"`
+	OpeningTruncatedCount int                 `json:"opening_truncated_count"`
+	ResidentLoreWarning   bool                `json:"resident_lore_warning"`
+	ResidentLoreWarningKB int                 `json:"resident_lore_warning_threshold_kb"`
+	ClassificationMode    string              `json:"classification_mode"`
+	ClassificationCounts  map[string]int      `json:"classification_counts"`
+	UncertainTypeCount    int                 `json:"uncertain_type_count"`
+}
+
+type CompatibilityReport struct {
+	Capabilities        []string `json:"capabilities"`
+	SanitizedRuntime    []string `json:"sanitized_runtime"`
+	DiscardedExtensions []string `json:"discarded_extensions"`
+	Warnings            []string `json:"warnings"`
+	IgnoredLoadingRules bool     `json:"ignored_loading_rules"`
+}
+
+type ImportOptions struct {
+	UserCharacterName  string
+	ClassificationMode string
+	ClassifyLore       lore.SemanticClassifier
+}
+
+type tavernCardData struct {
+	Name                    string               `json:"name"`
+	Description             string               `json:"description"`
+	Personality             string               `json:"personality"`
+	Scenario                string               `json:"scenario"`
+	FirstMes                string               `json:"first_mes"`
+	MesExample              string               `json:"mes_example"`
+	CreatorNotes            string               `json:"creator_notes"`
+	SystemPrompt            string               `json:"system_prompt"`
+	PostHistoryInstructions string               `json:"post_history_instructions"`
+	Creator                 string               `json:"creator"`
+	CharacterVersion        string               `json:"character_version"`
+	Extensions              map[string]any       `json:"extensions"`
+	Tags                    []string             `json:"tags"`
+	AlternateGreetings      []string             `json:"alternate_greetings"`
+	CharacterBook           *tavernCharacterBook `json:"character_book"`
+}
+
+type tavernCharacterBook struct {
+	Name    string            `json:"name"`
+	Entries []tavernBookEntry `json:"entries"`
+}
+
+type tavernBookEntry struct {
+	ID                  int      `json:"id"`
+	Keys                []string `json:"keys"`
+	SecondaryKeys       []string `json:"secondary_keys"`
+	Comment             string   `json:"comment"`
+	Content             string   `json:"content"`
+	Constant            bool     `json:"constant"`
+	Selective           bool     `json:"selective"`
+	Enabled             *bool    `json:"enabled"`
+	Position            any      `json:"position"`
+	InsertionOrder      int      `json:"insertion_order"`
+	SelectiveLogic      any      `json:"selectiveLogic"`
+	Probability         any      `json:"probability"`
+	UseProbability      bool     `json:"useProbability"`
+	Group               string   `json:"group"`
+	Depth               any      `json:"depth"`
+	Role                any      `json:"role"`
+	PreventRecursion    bool     `json:"preventRecursion"`
+	DelayUntilRecursion bool     `json:"delayUntilRecursion"`
+	Sticky              any      `json:"sticky"`
+	Cooldown            any      `json:"cooldown"`
+	Vectorized          any      `json:"vectorized"`
+}
+
+type normalizedTavernCard struct {
+	tavernCardData
+	CreatorComment            string
+	Warnings                  []string
+	IsPNG, HasUserPlaceholder bool
+}
+
 type sanitizedTavernEntry struct {
-	Content      string
-	Removed      bool
-	MixedCleaned bool
+	Content               string
+	Removed, MixedCleaned bool
+}
+
+func (c normalizedTavernCard) entryCount() int {
+	if c.CharacterBook == nil {
+		return 0
+	}
+	return len(c.CharacterBook.Entries)
 }
 
 func parseTavernCharacterCard(filename string, data []byte) (normalizedTavernCard, error) {
@@ -63,22 +213,69 @@ func parseTavernCharacterCard(filename string, data []byte) (normalizedTavernCar
 	default:
 		return normalizedTavernCard{}, errors.New("仅支持导入 PNG 或 JSON 格式的酒馆角色卡")
 	}
-	card, err := decodeTavernCardJSON(rawJSON)
-	if err != nil {
-		return normalizedTavernCard{}, err
+	var raw struct {
+		tavernCardData
+		CreatorComment string          `json:"creatorcomment"`
+		Data           *tavernCardData `json:"data"`
 	}
-	if card.Name == "" {
+	if err := json.Unmarshal(rawJSON, &raw); err != nil {
+		return normalizedTavernCard{}, fmt.Errorf("解析角色卡 JSON 失败: %w", err)
+	}
+	card := normalizedTavernCard{tavernCardData: raw.tavernCardData, CreatorComment: raw.CreatorComment, IsPNG: isPNG, Warnings: warnings}
+	if d := raw.Data; d != nil {
+		for _, pair := range [][2]*string{
+			{&card.Name, &d.Name}, {&card.Description, &d.Description}, {&card.Personality, &d.Personality},
+			{&card.Scenario, &d.Scenario}, {&card.FirstMes, &d.FirstMes}, {&card.MesExample, &d.MesExample},
+			{&card.CreatorNotes, &d.CreatorNotes}, {&card.SystemPrompt, &d.SystemPrompt},
+			{&card.PostHistoryInstructions, &d.PostHistoryInstructions},
+		} {
+			*pair[0] = firstNonEmpty(*pair[1], *pair[0])
+		}
+		card.Creator, card.CharacterVersion = strings.TrimSpace(d.Creator), strings.TrimSpace(d.CharacterVersion)
+		if len(d.Extensions) > 0 {
+			card.Extensions = d.Extensions
+		}
+		if len(d.Tags) > 0 {
+			card.Tags = d.Tags
+		}
+		if len(d.AlternateGreetings) > 0 {
+			card.AlternateGreetings = d.AlternateGreetings
+		}
+		if d.CharacterBook != nil {
+			card.CharacterBook = d.CharacterBook
+		}
+	}
+	if card.Name = strings.TrimSpace(card.Name); card.Name == "" {
 		return normalizedTavernCard{}, errors.New("角色卡缺少 name 字段")
 	}
-	card.IsPNG, card.Warnings = isPNG, append(card.Warnings, warnings...)
 	card.HasUserPlaceholder = tavernCardContainsUserPlaceholder(card)
 	return card, nil
 }
 
 func extractTavernPayloadFromPNG(data []byte) ([]byte, []string, error) {
-	encoded, err := extractPNGCardChunks(data)
-	if err != nil {
-		return nil, nil, err
+	if !bytes.HasPrefix(data, pngSignature) {
+		return nil, nil, errors.New("不是有效的 PNG 文件")
+	}
+	encoded := map[string]string{}
+	for offset := len(pngSignature); offset+12 <= len(data); {
+		length := int(binary.BigEndian.Uint32(data[offset : offset+4]))
+		chunkType := string(data[offset+4 : offset+8])
+		offset += 8
+		if length < 0 || offset+length+4 > len(data) {
+			return nil, nil, errors.New("PNG 数据块长度不合法")
+		}
+		chunkData := data[offset : offset+length]
+		offset += length + 4
+		if chunkType == "IEND" {
+			break
+		}
+		kw, text, err := parsePNGTextChunk(chunkType, chunkData)
+		if err != nil {
+			return nil, nil, err
+		}
+		if kw == "chara" || kw == "ccv3" {
+			encoded[kw] = text
+		}
 	}
 	if text, ok := encoded["ccv3"]; ok {
 		payload, err := decodeTavernTextPayload(text)
@@ -101,44 +298,6 @@ func extractTavernPayloadFromPNG(data []byte) ([]byte, []string, error) {
 		return payload, nil, nil
 	}
 	return nil, nil, errors.New("PNG 中未找到酒馆角色卡 ccv3 或 chara 元数据")
-}
-
-func jsonPayloadEqual(left, right []byte) bool {
-	var a, b any
-	if json.Unmarshal(left, &a) == nil && json.Unmarshal(right, &b) == nil {
-		l, _ := json.Marshal(a)
-		r, _ := json.Marshal(b)
-		return bytes.Equal(l, r)
-	}
-	return bytes.Equal(bytes.TrimSpace(left), bytes.TrimSpace(right))
-}
-
-func extractPNGCardChunks(data []byte) (map[string]string, error) {
-	if !bytes.HasPrefix(data, pngSignature) {
-		return nil, errors.New("不是有效的 PNG 文件")
-	}
-	out := map[string]string{}
-	for offset := len(pngSignature); offset+12 <= len(data); {
-		length := int(binary.BigEndian.Uint32(data[offset : offset+4]))
-		chunkType := string(data[offset+4 : offset+8])
-		offset += 8
-		if length < 0 || offset+length+4 > len(data) {
-			return nil, errors.New("PNG 数据块长度不合法")
-		}
-		chunkData := data[offset : offset+length]
-		offset += length + 4
-		if chunkType == "IEND" {
-			break
-		}
-		kw, text, err := parsePNGTextChunk(chunkType, chunkData)
-		if err != nil {
-			return nil, err
-		}
-		if kw == "chara" || kw == "ccv3" {
-			out[kw] = text
-		}
-	}
-	return out, nil
 }
 
 func parsePNGTextChunk(chunkType string, data []byte) (string, string, error) {
@@ -185,16 +344,26 @@ func parsePNGTextChunk(chunkType string, data []byte) (string, string, error) {
 }
 
 func inflateZlib(data []byte) (string, error) {
-	reader, err := zlib.NewReader(bytes.NewReader(data))
+	r, err := zlib.NewReader(bytes.NewReader(data))
 	if err != nil {
 		return "", fmt.Errorf("解压 PNG 文本块失败: %w", err)
 	}
-	defer reader.Close()
-	out, err := io.ReadAll(reader)
+	defer r.Close()
+	out, err := io.ReadAll(r)
 	if err != nil {
 		return "", fmt.Errorf("读取 PNG 文本块失败: %w", err)
 	}
 	return string(out), nil
+}
+
+func jsonPayloadEqual(left, right []byte) bool {
+	var a, b any
+	if json.Unmarshal(left, &a) == nil && json.Unmarshal(right, &b) == nil {
+		l, _ := json.Marshal(a)
+		r, _ := json.Marshal(b)
+		return bytes.Equal(l, r)
+	}
+	return bytes.Equal(bytes.TrimSpace(left), bytes.TrimSpace(right))
 }
 
 func decodeTavernTextPayload(text string) ([]byte, error) {
@@ -217,44 +386,6 @@ func decodeTavernTextPayload(text string) ([]byte, error) {
 		}
 	}
 	return nil, lastErr
-}
-
-func decodeTavernCardJSON(data []byte) (normalizedTavernCard, error) {
-	var raw tavernCard
-	if err := json.Unmarshal(data, &raw); err != nil {
-		return normalizedTavernCard{}, fmt.Errorf("解析角色卡 JSON 失败: %w", err)
-	}
-	card := normalizedTavernCard{
-		tavernCardData: raw.tavernCardData,
-		Spec:           raw.Spec, SpecVersion: raw.SpecVersion, CreatorComment: raw.CreatorComment,
-		Avatar: raw.Avatar, Talkativeness: raw.Talkativeness, Fav: raw.Fav, CreateDate: raw.CreateDate,
-	}
-	if d := raw.Data; d != nil {
-		card.Name = firstNonEmpty(d.Name, card.Name)
-		card.Description = firstNonEmpty(d.Description, card.Description)
-		card.Personality = firstNonEmpty(d.Personality, card.Personality)
-		card.Scenario = firstNonEmpty(d.Scenario, card.Scenario)
-		card.FirstMes = firstNonEmpty(d.FirstMes, card.FirstMes)
-		card.MesExample = firstNonEmpty(d.MesExample, card.MesExample)
-		card.CreatorNotes = firstNonEmpty(d.CreatorNotes, card.CreatorNotes)
-		card.SystemPrompt = firstNonEmpty(d.SystemPrompt, card.SystemPrompt)
-		card.PostHistoryInstructions = firstNonEmpty(d.PostHistoryInstructions, card.PostHistoryInstructions)
-		card.Creator, card.CharacterVersion = strings.TrimSpace(d.Creator), strings.TrimSpace(d.CharacterVersion)
-		if len(d.Extensions) > 0 {
-			card.Extensions = d.Extensions
-		}
-		if len(d.Tags) > 0 {
-			card.Tags = d.Tags
-		}
-		if len(d.AlternateGreetings) > 0 {
-			card.AlternateGreetings = d.AlternateGreetings
-		}
-		if d.CharacterBook != nil {
-			card.CharacterBook = d.CharacterBook
-		}
-	}
-	card.Name = strings.TrimSpace(card.Name)
-	return card, nil
 }
 
 func sanitizeTavernBookEntry(entry tavernBookEntry) sanitizedTavernEntry {
@@ -308,8 +439,7 @@ func isPureTavernRuntimeEntry(entry tavernBookEntry, cleaned string) bool {
 
 func compactCardBlankLines(value string) string {
 	lines := strings.Split(normalizeCardText(value), "\n")
-	out := make([]string, 0, len(lines))
-	blank := false
+	out, blank := make([]string, 0, len(lines)), false
 	for _, line := range lines {
 		if line = strings.TrimRight(line, " \t"); strings.TrimSpace(line) == "" {
 			if !blank && len(out) > 0 {
@@ -379,11 +509,11 @@ func tavernCardCompatibility(card normalizedTavernCard) CompatibilityReport {
 			if sanitized.Removed {
 				continue
 			}
+			capName := "on_demand_lore"
 			if e.Constant {
-				report.Capabilities = dedupeTrimmed(report.Capabilities, "resident_lore")
-			} else {
-				report.Capabilities = dedupeTrimmed(report.Capabilities, "on_demand_lore")
+				capName = "resident_lore"
 			}
+			report.Capabilities = dedupeTrimmed(report.Capabilities, capName)
 			if e.Enabled != nil && !*e.Enabled {
 				report.Capabilities = dedupeTrimmed(report.Capabilities, "disabled_lore")
 			}
@@ -414,4 +544,33 @@ func tavernCardCompatibility(card normalizedTavernCard) CompatibilityReport {
 	}
 	sort.Strings(report.DiscardedExtensions)
 	return report
+}
+
+func dedupeTrimmed(existing []string, values ...string) []string {
+	seen := make(map[string]bool, len(existing)+len(values))
+	out := make([]string, 0, len(existing)+len(values))
+	for _, v := range existing {
+		seen[v] = true
+		out = append(out, v)
+	}
+	for _, v := range values {
+		if v = strings.TrimSpace(v); v != "" && !seen[v] {
+			seen[v] = true
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+func normalizeCardText(text string) string {
+	return strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(text, "\r\n", "\n"), "\r", "\n"))
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if v = strings.TrimSpace(v); v != "" {
+			return v
+		}
+	}
+	return ""
 }

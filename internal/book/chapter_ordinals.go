@@ -64,13 +64,10 @@ type chapterSortKey struct {
 	order int
 }
 
-// Single unified set of manuscript/chapter/volume ordinal patterns shared by
-// summary, chapter_numbering, and novel_import.
 var (
 	formatOrderPlaceholderRe = regexp.MustCompile(`\{order(?::0?(\d+))?\}`)
 	invalidFilenameCharsRe   = regexp.MustCompile(`[\\/:*?"<>|{}\x00]`)
-
-	hiddenPrefixPatterns = []struct {
+	hiddenPrefixPatterns     = []struct {
 		kind    string
 		pattern *regexp.Regexp
 	}{
@@ -78,25 +75,22 @@ var (
 		{"ch", regexp.MustCompile(`(?i)^ch(\d{5})[-_ ]+(.*)$`)},
 		{"v", regexp.MustCompile(`(?i)^v(\d{5})[-_ ]+(.*)$`)},
 	}
-
 	specialUnnumberedCNRe     = regexp.MustCompile(`^(序章|序幕|序言|楔子|引子|前言|尾声|后记|番外|正文)(?:$|[-_ 、.．:：\s0-9零〇一二三四五六七八九十百千万两])`)
 	specialUnnumberedENRe     = regexp.MustCompile(`(?i)^(prologue|epilogue|preface|afterword|interlude|extra)(?:$|[-_ .:：\s0-9ivxlcdm])`)
 	prefaceChapterNamePattern = regexp.MustCompile(`^(序章|序幕|楔子|引子|前言|正文)[-_ 、.．]*(.*)$`)
 	shortChNamePattern        = regexp.MustCompile(`(?i)^ch(\d+)[-_ ]*(.*)$`)
-
-	cnChapterOrdinalRe   = regexp.MustCompile(`^第([0-9零〇一二三四五六七八九十百千万两]+)([章节回集])(.*)$`)
-	cnVolumeOrdinalRe    = regexp.MustCompile(`^第([0-9零〇一二三四五六七八九十百千万两]+)([卷部辑篇])(.*)$`)
-	cnVolumeShortRe      = regexp.MustCompile(`^卷([0-9零〇一二三四五六七八九十百千万两]+)((?:$|[-_ 、.．:：\s].*))$`)
-	cnVolumeExtraRe      = regexp.MustCompile(`^(?:[0-9零〇一二三四五六七八九十百千万两]+卷|[上下前后终][卷部])`)
-	enChapterDigitsRe    = regexp.MustCompile(`(?i)^(chapter|ch|section)([-_ ]*)([0-9]+)((?:$|[-_ .:：\s].*))$`)
-	enChapterRomanRe     = regexp.MustCompile(`(?i)^(chapter|ch|section)([-_ ]+)([ivxlcdm]+)((?:$|[-_ .:：\s].*))$`)
-	enVolumeDigitsRe     = regexp.MustCompile(`(?i)^(volume|vol|part|book)([-_ ]*)([0-9]+)((?:$|[-_ .:：\s].*))$`)
-	enVolumeRomanRe      = regexp.MustCompile(`(?i)^(volume|vol|part|book)([-_ ]+)([ivxlcdm]+)((?:$|[-_ .:：\s].*))$`)
-	numericPrefixRe      = regexp.MustCompile(`^(\d{1,6})([-_ 、.．]+)(.*)$`)
-	markdownATXHeadingRe = regexp.MustCompile(`^(\s*#{1,6}[ \t]+)(.+?)([ \t]*)$`)
-	groupNamePattern     = regexp.MustCompile(`(?i)^group(\d+)[-_ ]*(.*)$`)
-
-	omitChapterTokenReplacer = strings.NewReplacer(
+	cnChapterOrdinalRe        = regexp.MustCompile(`^第([0-9零〇一二三四五六七八九十百千万两]+)([章节回集])(.*)$`)
+	cnVolumeOrdinalRe         = regexp.MustCompile(`^第([0-9零〇一二三四五六七八九十百千万两]+)([卷部辑篇])(.*)$`)
+	cnVolumeShortRe           = regexp.MustCompile(`^卷([0-9零〇一二三四五六七八九十百千万两]+)((?:$|[-_ 、.．:：\s].*))$`)
+	cnVolumeExtraRe           = regexp.MustCompile(`^(?:[0-9零〇一二三四五六七八九十百千万两]+卷|[上下前后终][卷部])`)
+	enChapterDigitsRe         = regexp.MustCompile(`(?i)^(chapter|ch|section)([-_ ]*)([0-9]+)((?:$|[-_ .:：\s].*))$`)
+	enChapterRomanRe          = regexp.MustCompile(`(?i)^(chapter|ch|section)([-_ ]+)([ivxlcdm]+)((?:$|[-_ .:：\s].*))$`)
+	enVolumeDigitsRe          = regexp.MustCompile(`(?i)^(volume|vol|part|book)([-_ ]*)([0-9]+)((?:$|[-_ .:：\s].*))$`)
+	enVolumeRomanRe           = regexp.MustCompile(`(?i)^(volume|vol|part|book)([-_ ]+)([ivxlcdm]+)((?:$|[-_ .:：\s].*))$`)
+	numericPrefixRe           = regexp.MustCompile(`^(\d{1,6})([-_ 、.．]+)(.*)$`)
+	markdownATXHeadingRe      = regexp.MustCompile(`^(\s*#{1,6}[ \t]+)(.+?)([ \t]*)$`)
+	groupNamePattern          = regexp.MustCompile(`(?i)^group(\d+)[-_ ]*(.*)$`)
+	omitChapterTokenReplacer  = strings.NewReplacer(
 		"-{chapter}-", "-", "_{chapter}_", "_", " {chapter} ", " ",
 		"{chapter}-", "", "{chapter}_", "", "{chapter} ", "",
 		"-{chapter}", "", "_{chapter}", "", " {chapter}", "", "{chapter}", "",
@@ -108,8 +102,6 @@ var (
 	}{{1000, "M"}, {900, "CM"}, {500, "D"}, {400, "CD"}, {100, "C"}, {90, "XC"}, {50, "L"}, {40, "XL"}, {10, "X"}, {9, "IX"}, {5, "V"}, {4, "IV"}, {1, "I"}}
 )
 
-// ManuscriptPathRename describes one completed or planned rename from its
-// original workspace-relative path to its final workspace-relative path.
 type ManuscriptPathRename struct {
 	From           string `json:"from"`
 	To             string `json:"to"`
@@ -119,11 +111,7 @@ type ManuscriptPathRename struct {
 	HeadingUpdated bool   `json:"heading_updated,omitempty"`
 }
 
-// RemapManuscriptPath maps a workspace-relative path across simultaneous renames.
-func RemapManuscriptPath(path string, renames []ManuscriptPathRename) string {
-	if path == "" || len(renames) == 0 {
-		return path
-	}
+func remapManuscriptPath(path string, renames []ManuscriptPathRename) string {
 	bestFrom, bestTo := "", ""
 	for _, r := range renames {
 		if r.From == path {
@@ -147,8 +135,7 @@ func isSpecialUnnumberedTitle(base string) bool {
 func splitHiddenPrefix(base string) (prefixKind string, order int, sep, visible string, ok bool) {
 	for _, item := range hiddenPrefixPatterns {
 		if idx := item.pattern.FindStringSubmatchIndex(base); len(idx) == 6 {
-			sep = base[idx[3]:idx[4]]
-			if sep == "" {
+			if sep = base[idx[3]:idx[4]]; sep == "" {
 				sep = "-"
 			}
 			return item.kind, parsePositiveInt(base[idx[2]:idx[3]]), sep, base[idx[4]:idx[5]], true
@@ -317,10 +304,10 @@ func compareChapterLikeNames(left, right string) int {
 	l, r := chapterSortKeyForName(left), chapterSortKeyForName(right)
 	switch {
 	case l.ok && r.ok:
-		switch {
-		case l.order < r.order:
+		if l.order < r.order {
 			return -1
-		case l.order > r.order:
+		}
+		if l.order > r.order {
 			return 1
 		}
 		return 0
@@ -359,7 +346,7 @@ func detectNumeralStyle(raw string) ordinalStyle {
 		}
 		return ordinalStyle{kind: numeralArabic, width: width}
 	}
-	if isASCIIRoman(raw) {
+	if raw != "" && !strings.ContainsFunc(raw, func(r rune) bool { return !strings.ContainsRune("IVXLCDMivxlcdm", r) }) {
 		if raw == strings.ToLower(raw) {
 			return ordinalStyle{kind: numeralRomanLower}
 		}
@@ -368,58 +355,37 @@ func detectNumeralStyle(raw string) ordinalStyle {
 	return ordinalStyle{kind: numeralChinese}
 }
 
-func allASCIIDigits(value string) bool {
-	for _, ch := range value {
-		if ch < '0' || ch > '9' {
-			return false
-		}
-	}
-	return value != ""
+func allASCIIDigits(v string) bool {
+	return v != "" && !strings.ContainsFunc(v, func(r rune) bool { return r < '0' || r > '9' })
 }
 
-func isASCIIRoman(value string) bool {
-	if value == "" {
-		return false
+func parsePositiveInt(v string) int {
+	if !allASCIIDigits(v) {
+		return 0
 	}
-	for i := 0; i < len(value); i++ {
-		if !strings.ContainsRune("IVXLCDMivxlcdm", rune(value[i])) {
-			return false
-		}
-	}
-	return true
-}
-
-func parsePositiveInt(value string) int {
-	n := 0
-	for _, ch := range value {
-		if ch < '0' || ch > '9' {
-			return 0
-		}
-		n = n*10 + int(ch-'0')
-	}
+	n, _ := strconv.Atoi(v)
 	return n
 }
 
-func parseChapterOrdinal(value string) int {
-	value = strings.TrimSpace(value)
-	if value == "" {
+func parseChapterOrdinal(v string) int {
+	if v = strings.TrimSpace(v); v == "" {
 		return 0
 	}
-	if allASCIIDigits(value) {
-		return parsePositiveInt(value)
+	if allASCIIDigits(v) {
+		return parsePositiveInt(v)
 	}
-	if n := parseRomanNumeral(value); n > 0 {
+	if n := parseRomanNumeral(v); n > 0 {
 		return n
 	}
-	return parseChineseNumber(value)
+	return parseChineseNumber(v)
 }
 
-func parseRomanNumeral(value string) int {
-	values := map[rune]int{'I': 1, 'V': 5, 'X': 10, 'L': 50, 'C': 100, 'D': 500, 'M': 1000}
-	value = strings.ToUpper(value)
+func parseRomanNumeral(v string) int {
+	values := map[byte]int{'I': 1, 'V': 5, 'X': 10, 'L': 50, 'C': 100, 'D': 500, 'M': 1000}
+	v = strings.ToUpper(v)
 	total, prev := 0, 0
-	for i := len(value) - 1; i >= 0; i-- {
-		cur := values[rune(value[i])]
+	for i := len(v) - 1; i >= 0; i-- {
+		cur := values[v[i]]
 		if cur == 0 {
 			return 0
 		}
@@ -447,14 +413,10 @@ func parseChineseNumber(value string) int {
 		}
 		seen = true
 		if u == 10000 {
-			section = max(section+number, 1)
-			total, section, number = total+section*u, 0, 0
+			total, section, number = total+max(section+number, 1)*u, 0, 0
 			continue
 		}
-		if number == 0 {
-			number = 1
-		}
-		section, number = section+number*u, 0
+		section, number = section+max(number, 1)*u, 0
 	}
 	if !seen {
 		return 0
@@ -498,47 +460,44 @@ func formatChineseNumber(n int) string {
 	if n <= 0 || n >= 100000000 {
 		return strconv.Itoa(n)
 	}
+	formatSec := func(sec int, hasHigher bool) string {
+		units := [...]struct {
+			div   int
+			label string
+		}{{1000, "千"}, {100, "百"}, {10, "十"}, {1, ""}}
+		var b strings.Builder
+		zeroPending, started := false, false
+		for _, u := range units {
+			d := sec / u.div
+			sec %= u.div
+			if d == 0 {
+				zeroPending = zeroPending || started
+				continue
+			}
+			if zeroPending {
+				b.WriteString("零")
+				zeroPending = false
+			}
+			if !(u.div == 10 && d == 1 && !started && !hasHigher) {
+				b.WriteString(chineseDigits[d])
+			}
+			b.WriteString(u.label)
+			started = true
+		}
+		return b.String()
+	}
 	high, low := n/10000, n%10000
 	if high == 0 {
-		return formatChineseSection(low, false)
+		return formatSec(low, false)
 	}
-	out := formatChineseSection(high, false) + "万"
+	out := formatSec(high, false) + "万"
 	if low == 0 {
 		return out
 	}
 	if low < 1000 {
 		out += "零"
 	}
-	return out + formatChineseSection(low, true)
-}
-
-func formatChineseSection(n int, hasHigher bool) string {
-	units := [...]struct {
-		div   int
-		label string
-	}{{1000, "千"}, {100, "百"}, {10, "十"}, {1, ""}}
-	var b strings.Builder
-	zeroPending, started := false, false
-	for _, u := range units {
-		d := n / u.div
-		n %= u.div
-		if d == 0 {
-			if started {
-				zeroPending = true
-			}
-			continue
-		}
-		if zeroPending {
-			b.WriteString("零")
-			zeroPending = false
-		}
-		if !(u.div == 10 && d == 1 && !started && !hasHigher) {
-			b.WriteString(chineseDigits[d])
-		}
-		b.WriteString(u.label)
-		started = true
-	}
-	return b.String()
+	return out + formatSec(low, true)
 }
 
 type OrdinalLabels struct {
@@ -614,36 +573,33 @@ func rewriteLeadingChapterHeading(content string, oldOrdinal, newOrdinal int, ol
 			offset += len(lineWithEnding)
 			continue
 		}
-		updatedLine, changed := rewriteHeadingLineOrdinal(line, oldOrdinal, newOrdinal, oldDisplayTitle)
-		if !changed {
+		if idx := markdownATXHeadingRe.FindStringSubmatchIndex(line); len(idx) == 8 {
+			if body := line[idx[4]:idx[5]]; func() bool {
+				p, ok := parseChapterVisibleOrdinal(body, false, 0, 0)
+				if ok && p.value == oldOrdinal {
+					line = line[idx[2]:idx[3]] + p.replaceIn(body, newOrdinal) + line[idx[6]:idx[7]]
+					return true
+				}
+				return false
+			}() {
+				return bom + rest[:offset] + line + ending + rest[offset+len(lineWithEnding):], true
+			}
 			return content, false
 		}
-		return bom + rest[:offset] + updatedLine + ending + rest[offset+len(lineWithEnding):], true
+		if !sameExportTitle(strings.TrimSpace(line), oldDisplayTitle) {
+			return content, false
+		}
+		leading, trailing := len(line)-len(strings.TrimLeft(line, " \t")), len(line)-len(strings.TrimRight(line, " \t"))
+		core := line[leading : len(line)-trailing]
+		if p, ok := parseChapterVisibleOrdinal(core, false, 0, 0); ok && p.value == oldOrdinal {
+			return bom + rest[:offset] + line[:leading] + p.replaceIn(core, newOrdinal) + line[len(line)-trailing:] + ending + rest[offset+len(lineWithEnding):], true
+		}
+		return content, false
 	}
 	return content, false
 }
 
-func rewriteHeadingLineOrdinal(line string, oldOrdinal, newOrdinal int, oldDisplayTitle string) (string, bool) {
-	if idx := markdownATXHeadingRe.FindStringSubmatchIndex(line); len(idx) == 8 {
-		body := line[idx[4]:idx[5]]
-		if parsed, ok := parseChapterVisibleOrdinal(body, false, 0, 0); ok && parsed.value == oldOrdinal {
-			return line[idx[2]:idx[3]] + parsed.replaceIn(body, newOrdinal) + line[idx[6]:idx[7]], true
-		}
-		return line, false
-	}
-	if !sameExportTitle(strings.TrimSpace(line), oldDisplayTitle) {
-		return line, false
-	}
-	leading := len(line) - len(strings.TrimLeft(line, " \t"))
-	trailing := len(line) - len(strings.TrimRight(line, " \t"))
-	core := line[leading : len(line)-trailing]
-	if parsed, ok := parseChapterVisibleOrdinal(core, false, 0, 0); ok && parsed.value == oldOrdinal {
-		return line[:leading] + parsed.replaceIn(core, newOrdinal) + line[len(line)-trailing:], true
-	}
-	return line, false
-}
-
-func rewriteEntryName(oldName string, isDir bool, hiddenKind string, sortOrder, visibleOrdinal int, isVolume, forceHiddenPrefix bool, maxNumericHint int) (newName string, oldVisibleOrdinal int, hasVisibleOrdinal bool) {
+func rewriteEntryName(oldName string, isDir bool, hiddenKind string, sortOrder, visibleOrdinal int, isVolume, forceHiddenPrefix bool, maxNumericHint int) (string, int, bool) {
 	ext, base := "", oldName
 	if !isDir {
 		ext = filepath.Ext(oldName)
@@ -651,22 +607,24 @@ func rewriteEntryName(oldName string, isDir bool, hiddenKind string, sortOrder, 
 	}
 	_, existingHiddenOrder, sep, visible, hasHidden := splitHiddenPrefix(base)
 	var parsed parsedVisibleOrdinal
+	var hasVisible bool
 	if isVolume {
-		parsed, hasVisibleOrdinal = parseVolumeVisibleOrdinal(visible)
+		parsed, hasVisible = parseVolumeVisibleOrdinal(visible)
 	} else {
-		parsed, hasVisibleOrdinal = parseChapterVisibleOrdinal(visible, hasHidden, existingHiddenOrder, maxNumericHint)
+		parsed, hasVisible = parseChapterVisibleOrdinal(visible, hasHidden, existingHiddenOrder, maxNumericHint)
 	}
-	if hasVisibleOrdinal {
-		oldVisibleOrdinal = parsed.value
+	oldVisible := 0
+	if hasVisible {
+		oldVisible = parsed.value
 		if visibleOrdinal > 0 && parsed.value != visibleOrdinal {
 			visible = parsed.replaceIn(visible, visibleOrdinal)
 		}
 	}
 	if hasHidden {
-		return fmt.Sprintf("%s%05d%s%s%s", hiddenKind, sortOrder, sep, visible, ext), oldVisibleOrdinal, hasVisibleOrdinal
+		return fmt.Sprintf("%s%05d%s%s%s", hiddenKind, sortOrder, sep, visible, ext), oldVisible, hasVisible
 	}
 	if forceHiddenPrefix {
-		return fmt.Sprintf("%s%05d-%s%s", hiddenKind, sortOrder, visible, ext), oldVisibleOrdinal, hasVisibleOrdinal
+		return fmt.Sprintf("%s%05d-%s%s", hiddenKind, sortOrder, visible, ext), oldVisible, hasVisible
 	}
-	return visible + ext, oldVisibleOrdinal, hasVisibleOrdinal
+	return visible + ext, oldVisible, hasVisible
 }

@@ -75,60 +75,101 @@ type portableMaterial struct {
 	Description  string `json:"description,omitempty"`
 }
 
+type kindSpec struct {
+	scope, projectPath, fixedID, exportFile string
+	isDir, isCollection, autoUpdatable      bool
+	portableFields, extraAllowed            []string
+}
+
 type presetAdapter struct {
-	kind           string
-	portableFields []string
-	list           func(*resourcecatalog.Service) ([]ExportResource, error)
-	get            func(*resourcecatalog.Service, string) (any, error)
-	stage          func(*resourcecatalog.Service, string, []byte, map[string]string) (string, error)
+	kind  string
+	list  func(*resourcecatalog.Service) ([]ExportResource, error)
+	get   func(*resourcecatalog.Service, string) (any, error)
+	stage func(*resourcecatalog.Service, string, []byte, map[string]string) (string, error)
+}
+
+var kindSpecs = map[string]kindSpec{
+	"preset.narrative":     {scope: "global", autoUpdatable: true, exportFile: "resource.json", portableFields: []string{"name", "description", "style_refs", "style_rules", "context_policy", "slots"}},
+	"preset.image":         {scope: "global", autoUpdatable: true, exportFile: "resource.json", portableFields: []string{"name", "description", "prompt", "slots"}},
+	"preset.game_planning": {scope: "global", autoUpdatable: true, exportFile: "resource.json", portableFields: []string{"name", "description", "sections"}},
+	"preset.events":        {scope: "global", autoUpdatable: true, exportFile: "resource.json", portableFields: []string{"name", "description", "events"}},
+	"preset.rules":         {scope: "global", autoUpdatable: true, exportFile: "resource.json", portableFields: []string{"name", "description", "actor_state_id", "trpg_system"}, extraAllowed: []string{"actor_state_ref"}},
+	"preset.actor_state":   {scope: "global", autoUpdatable: true, exportFile: "resource.json", portableFields: []string{"name", "description", "actor_state"}},
+	"style.reference":      {scope: "global", autoUpdatable: true, exportFile: "resource.md"},
+	"skill":                {scope: "skill", isDir: true, autoUpdatable: true},
+	"lore.collection":      {scope: "project", projectPath: lore.ItemsRelativePath, isCollection: true, exportFile: "resource.json"},
+	"game.openings":        {scope: "project", projectPath: openingPath, isCollection: true, exportFile: "resource.json"},
+	"project.cover":        {scope: "project", projectPath: coverPath, fixedID: "cover", exportFile: "resource.json", extraAllowed: []string{"asset_path", "alt_text"}},
+	"project.creator":      {scope: "project", projectPath: book.CreatorFileName, fixedID: "creator", exportFile: book.CreatorFileName},
+	"extension.plugin":     {scope: "global", isDir: true},
+	"extension.game":       {scope: "global", isDir: true},
+}
+
+var loreEntryPortableFields = []string{"id", "enabled", "type", "name", "importance", "tags", "brief_description", "keywords", "load_mode", "content", "index_memberships", "detail_fields"}
+
+func validKind(kind string) bool { _, ok := kindSpecs[kind]; return ok }
+func isDirKind(kind string) bool { return kindSpecs[kind].isDir }
+func collectionPath(kind string) string {
+	if s := kindSpecs[kind]; s.isCollection {
+		return s.projectPath
+	}
+	return ""
+}
+
+func indexBy[T any, K comparable](items []T, key func(T) K) map[K]T {
+	out := make(map[K]T, len(items))
+	for _, it := range items {
+		out[key(it)] = it
+	}
+	return out
 }
 
 func makePresetAdapter[T any](
 	kind string,
-	fields []string,
 	list func(*resourcecatalog.Service) ([]T, error),
 	get func(*resourcecatalog.Service, string) (T, error),
-	prepare func(*T, string, []byte, map[string]string) error,
+	idField func(*T) *string,
+	prepare func(*T, []byte, map[string]string) error,
 	create func(*resourcecatalog.Service, T) (string, error),
 ) presetAdapter {
 	return presetAdapter{
-		kind: kind, portableFields: fields,
+		kind: kind,
 		list: func(c *resourcecatalog.Service) ([]ExportResource, error) {
 			items, err := list(c)
 			if err != nil {
 				return nil, err
 			}
+			raw, err := json.Marshal(items)
+			if err != nil {
+				return nil, err
+			}
+			rows, err := fromJSON[[]struct {
+				ID, Name, Description string
+				Invalid, Custom       bool
+				BuiltinOverridden     bool `json:"builtin_overridden"`
+			}](raw)
+			if err != nil {
+				return nil, err
+			}
 			out := []ExportResource{}
-			for _, item := range items {
-				raw, err := json.Marshal(item)
-				if err != nil {
-					return nil, err
-				}
-				var id struct {
-					ID                string `json:"id"`
-					Name              string `json:"name"`
-					Description       string `json:"description"`
-					Invalid           bool   `json:"invalid"`
-					Custom            bool   `json:"custom"`
-					BuiltinOverridden bool   `json:"builtin_overridden"`
-				}
-				if err := json.Unmarshal(raw, &id); err != nil {
-					return nil, err
-				}
-				if !id.Invalid && (id.Custom || id.BuiltinOverridden) {
-					out = append(out, ExportResource{Local: LocalRef{Kind: kind, Scope: "global", ID: id.ID}, Name: id.Name, Description: id.Description})
+			for _, r := range rows {
+				if !r.Invalid && (r.Custom || r.BuiltinOverridden) {
+					out = append(out, ExportResource{Local: LocalRef{Kind: kind, Scope: "global", ID: r.ID}, Name: r.Name, Description: r.Description})
 				}
 			}
 			return out, nil
 		},
 		get: func(c *resourcecatalog.Service, id string) (any, error) { return get(c, id) },
 		stage: func(c *resourcecatalog.Service, id string, raw []byte, refs map[string]string) (string, error) {
-			var v T
-			if err := json.Unmarshal(raw, &v); err != nil {
+			v, err := fromJSON[T](raw)
+			if err != nil {
 				return "", err
 			}
-			if err := prepare(&v, id, raw, refs); err != nil {
-				return "", err
+			*idField(&v) = id
+			if prepare != nil {
+				if err := prepare(&v, raw, refs); err != nil {
+					return "", err
+				}
 			}
 			return create(c, v)
 		},
@@ -136,10 +177,9 @@ func makePresetAdapter[T any](
 }
 
 var presetAdapters = []presetAdapter{
-	makePresetAdapter("preset.narrative", []string{"name", "description", "style_refs", "style_rules", "context_policy", "slots"},
-		(*resourcecatalog.Service).Tellers, (*resourcecatalog.Service).Teller,
-		func(v *teller.Definition, id string, _ []byte, refs map[string]string) error {
-			v.ID = id
+	makePresetAdapter("preset.narrative", (*resourcecatalog.Service).Tellers, (*resourcecatalog.Service).Teller,
+		func(v *teller.Definition) *string { return &v.ID },
+		func(v *teller.Definition, _ []byte, refs map[string]string) error {
 			rewrite := func(vals []string) error {
 				for i, ref := range vals {
 					mapped, ok := refs["style.reference:"+ref]
@@ -160,37 +200,42 @@ var presetAdapters = []presetAdapter{
 			}
 			return nil
 		},
-		func(c *resourcecatalog.Service, v teller.Definition) (string, error) { out, err := c.CreateTeller(v); return out.Path, err },
+		func(c *resourcecatalog.Service, v teller.Definition) (string, error) {
+			out, err := c.CreateTeller(v)
+			return out.Path, err
+		},
 	),
-	makePresetAdapter("preset.image", []string{"name", "description", "prompt", "slots"},
-		(*resourcecatalog.Service).ImagePresets, (*resourcecatalog.Service).ImagePreset,
-		func(v *imagepreset.Preset, id string, _ []byte, _ map[string]string) error { v.ID = id; return nil },
-		func(c *resourcecatalog.Service, v imagepreset.Preset) (string, error) { out, err := c.CreateImagePreset(v); return out.Path, err },
+	makePresetAdapter("preset.image", (*resourcecatalog.Service).ImagePresets, (*resourcecatalog.Service).ImagePreset,
+		func(v *imagepreset.Preset) *string { return &v.ID }, nil,
+		func(c *resourcecatalog.Service, v imagepreset.Preset) (string, error) {
+			out, err := c.CreateImagePreset(v)
+			return out.Path, err
+		},
 	),
-	makePresetAdapter("preset.game_planning", []string{"name", "description", "sections"},
-		(*resourcecatalog.Service).GamePlanningTemplates, (*resourcecatalog.Service).GamePlanningTemplate,
-		func(v *interactive.GamePlanningTemplate, id string, _ []byte, _ map[string]string) error { v.ID = id; return nil },
-		func(c *resourcecatalog.Service, v interactive.GamePlanningTemplate) (string, error) { out, err := c.CreateGamePlanningTemplate(v); return out.Path, err },
+	makePresetAdapter("preset.game_planning", (*resourcecatalog.Service).GamePlanningTemplates, (*resourcecatalog.Service).GamePlanningTemplate,
+		func(v *interactive.GamePlanningTemplate) *string { return &v.ID }, nil,
+		func(c *resourcecatalog.Service, v interactive.GamePlanningTemplate) (string, error) {
+			out, err := c.CreateGamePlanningTemplate(v)
+			return out.Path, err
+		},
 	),
-	makePresetAdapter("preset.events", []string{"name", "description", "events"},
-		(*resourcecatalog.Service).EventPackages, (*resourcecatalog.Service).EventPackage,
-		func(v *interactive.EventPackageModule, id string, _ []byte, _ map[string]string) error { v.ID = id; return nil },
-		func(c *resourcecatalog.Service, v interactive.EventPackageModule) (string, error) { out, err := c.CreateEventPackage(v); return out.Path, err },
+	makePresetAdapter("preset.events", (*resourcecatalog.Service).EventPackages, (*resourcecatalog.Service).EventPackage,
+		func(v *interactive.EventPackageModule) *string { return &v.ID }, nil,
+		func(c *resourcecatalog.Service, v interactive.EventPackageModule) (string, error) {
+			out, err := c.CreateEventPackage(v)
+			return out.Path, err
+		},
 	),
-	makePresetAdapter("preset.rules", []string{"name", "description", "actor_state_id", "trpg_system"},
-		(*resourcecatalog.Service).RuleSystems, (*resourcecatalog.Service).RuleSystem,
-		func(v *interactive.RuleSystemModule, id string, raw []byte, refs map[string]string) error {
-			v.ID = id
-			var ref struct {
+	makePresetAdapter("preset.rules", (*resourcecatalog.Service).RuleSystems, (*resourcecatalog.Service).RuleSystem,
+		func(v *interactive.RuleSystemModule) *string { return &v.ID },
+		func(v *interactive.RuleSystemModule, raw []byte, refs map[string]string) error {
+			ref, err := fromJSON[struct {
 				ActorStateRef string `json:"actor_state_ref"`
-			}
-			if err := json.Unmarshal(raw, &ref); err != nil {
+			}](raw)
+			if err != nil {
 				return err
 			}
-			if ref.ActorStateRef != "" {
-				v.ActorStateID = ref.ActorStateRef
-			}
-			if v.ActorStateID != "" {
+			if v.ActorStateID = firstNonEmpty(ref.ActorStateRef, v.ActorStateID); v.ActorStateID != "" {
 				mapped, ok := refs["preset.actor_state:"+v.ActorStateID]
 				if !ok {
 					return fmt.Errorf("unresolved actor state %s", v.ActorStateID)
@@ -199,33 +244,27 @@ var presetAdapters = []presetAdapter{
 			}
 			return nil
 		},
-		func(c *resourcecatalog.Service, v interactive.RuleSystemModule) (string, error) { out, err := c.CreateRuleSystem(v); return out.Path, err },
+		func(c *resourcecatalog.Service, v interactive.RuleSystemModule) (string, error) {
+			out, err := c.CreateRuleSystem(v)
+			return out.Path, err
+		},
 	),
-	makePresetAdapter("preset.actor_state", []string{"name", "description", "actor_state"},
-		(*resourcecatalog.Service).ActorStates, (*resourcecatalog.Service).ActorState,
-		func(v *interactive.ActorStateModule, id string, _ []byte, _ map[string]string) error { v.ID = id; return nil },
-		func(c *resourcecatalog.Service, v interactive.ActorStateModule) (string, error) { out, err := c.CreateActorState(v); return out.Path, err },
+	makePresetAdapter("preset.actor_state", (*resourcecatalog.Service).ActorStates, (*resourcecatalog.Service).ActorState,
+		func(v *interactive.ActorStateModule) *string { return &v.ID }, nil,
+		func(c *resourcecatalog.Service, v interactive.ActorStateModule) (string, error) {
+			out, err := c.CreateActorState(v)
+			return out.Path, err
+		},
 	),
 }
 
-var presetAdapterByKind = func() map[string]presetAdapter {
-	m := make(map[string]presetAdapter, len(presetAdapters))
-	for _, a := range presetAdapters {
-		m[a.kind] = a
-	}
-	return m
-}()
-
-var loreEntryPortableFields = []string{"id", "enabled", "type", "name", "importance", "tags", "brief_description", "keywords", "load_mode", "content", "index_memberships", "detail_fields"}
+var presetAdapterByKind = indexBy(presetAdapters, func(a presetAdapter) string { return a.kind })
 
 func portableFieldsFor(kind string) []string {
-	if a, ok := presetAdapterByKind[kind]; ok {
-		return a.portableFields
-	}
 	if kind == "lore.entry" {
 		return loreEntryPortableFields
 	}
-	return nil
+	return kindSpecs[kind].portableFields
 }
 
 func portableJSON(kind string, value any) ([]byte, error) {
@@ -233,8 +272,8 @@ func portableJSON(kind string, value any) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &fields); err != nil {
+	fields, err := fromJSON[map[string]json.RawMessage](raw)
+	if err != nil {
 		return nil, err
 	}
 	out := map[string]json.RawMessage{}
@@ -246,23 +285,6 @@ func portableJSON(kind string, value any) ([]byte, error) {
 	return json.MarshalIndent(out, "", "  ")
 }
 
-func validKind(kind string) bool {
-	if _, ok := presetAdapterByKind[kind]; ok {
-		return true
-	}
-	return slices.Contains([]string{"style.reference", "skill", "lore.collection", "game.openings", "project.cover", "project.creator", "extension.plugin", "extension.game"}, kind)
-}
-
-func collectionPath(kind string) string {
-	switch kind {
-	case "lore.collection":
-		return lore.ItemsRelativePath
-	case "game.openings":
-		return openingPath
-	}
-	return ""
-}
-
 func resourceAsset(dir string, resource PreviewResource, name string) ([]byte, error) {
 	if err := portablepath.Validate(name); err != nil {
 		return nil, err
@@ -271,7 +293,7 @@ func resourceAsset(dir string, resource PreviewResource, name string) ([]byte, e
 	if !slices.Contains(resource.Assets, full) {
 		return nil, fmt.Errorf("image reference is not a declared asset")
 	}
-	return os.ReadFile(filepath.Join(dir, "files", filepath.FromSlash(full)))
+	return os.ReadFile(previewFile(dir, full))
 }
 
 func stageDefinition(resource PreviewResource, id string, raw []byte, refs map[string]string) (string, []byte, error) {
@@ -304,7 +326,7 @@ func stageDefinition(resource PreviewResource, id string, raw []byte, refs map[s
 }
 
 func (s *Service) stageProject(ctx context.Context, previewDir string, extra *[]FileTarget, resource PreviewResource, binding *Binding, raw []byte, review *updateReview, staged map[FileTarget][]byte, expected map[FileTarget]string, importedAssets map[FileTarget]lore.Asset) (FileTarget, error) {
-	relPath := map[string]string{"lore.collection": lore.ItemsRelativePath, "game.openings": openingPath, "project.creator": book.CreatorFileName, "project.cover": coverPath}[resource.Kind]
+	relPath := kindSpecs[resource.Kind].projectPath
 	if relPath == "" {
 		return FileTarget{}, fmt.Errorf("invalid Project resource")
 	}
@@ -378,26 +400,43 @@ func (s *Service) validateCreatorForProject(projectID string, raw []byte) error 
 	return nil
 }
 
-func (s *Service) skillLocalState(ctx context.Context, binding Binding) (string, error) {
-	prefix := path.Join("skills", binding.Local.ID)
-	dir, err := resolveTarget(s.root, s.registry, FileTarget{ProjectID: binding.Local.ProjectID, Path: prefix})
+func (s *Service) readSkillBaseline(projectID, skillID string) (map[string]string, bool, error) {
+	prefix := path.Join("skills", skillID)
+	dir, err := resolveTarget(s.root, s.registry, FileTarget{ProjectID: projectID, Path: prefix})
 	if err != nil {
-		return "unavailable", err
+		return nil, false, err
 	}
 	files, err := readFiles(dir)
 	if os.IsNotExist(err) {
-		return "missing", nil
+		return nil, false, nil
 	}
+	if err != nil {
+		return nil, false, err
+	}
+	out := make(map[string]string, len(files))
+	for name, content := range files {
+		if !strings.HasPrefix(name, ".denova-locks/") {
+			out[path.Join(prefix, name)] = revisionfile.Revision(content)
+		}
+	}
+	return out, true, nil
+}
+
+func (s *Service) skillLocalState(ctx context.Context, binding Binding) (string, error) {
+	current, exists, err := s.readSkillBaseline(binding.Local.ProjectID, binding.Local.ID)
 	if err != nil {
 		return "unavailable", err
 	}
-	for name, content := range files {
-		if !strings.HasPrefix(name, ".denova-locks/") && binding.Baseline[path.Join(prefix, name)] != revisionfile.Revision(content) {
+	if !exists {
+		return "missing", nil
+	}
+	for name, rev := range current {
+		if binding.Baseline[name] != rev {
 			return "modified", nil
 		}
 	}
 	for name := range binding.Baseline {
-		if _, ok := files[strings.TrimPrefix(name, prefix+"/")]; !ok {
+		if _, ok := current[name]; !ok {
 			return "missing", nil
 		}
 	}
@@ -414,17 +453,15 @@ func inferReferences(dir string, candidate *PackagePreview) error {
 		if r.Kind != "preset.narrative" && r.Kind != "preset.rules" {
 			continue
 		}
-		raw, err := os.ReadFile(filepath.Join(dir, "files", filepath.FromSlash(r.Path)))
+		fields, err := readJSONFile[struct {
+			StyleRefs  []string `json:"style_refs"`
+			StyleRules []struct {
+				StyleRefs []string `json:"style_refs"`
+			} `json:"style_rules"`
+			ActorStateRef string `json:"actor_state_ref"`
+			ActorStateID  string `json:"actor_state_id"`
+		}](previewFile(dir, r.Path))
 		if err != nil {
-			return err
-		}
-		var fields struct {
-			StyleRefs     []string                             `json:"style_refs"`
-			StyleRules    []struct{ StyleRefs []string `json:"style_refs"` } `json:"style_rules"`
-			ActorStateRef string                               `json:"actor_state_ref"`
-			ActorStateID  string                               `json:"actor_state_id"`
-		}
-		if err := json.Unmarshal(raw, &fields); err != nil {
 			return err
 		}
 		deps := map[string]string{}
@@ -490,7 +527,8 @@ func validateResourcePaths(resources []Resource) error {
 }
 
 func validateLocalRef(ref LocalRef) error {
-	if !validKind(ref.Kind) || portablepath.ValidateComponent(ref.ID) != nil {
+	spec, ok := kindSpecs[ref.Kind]
+	if !ok || portablepath.ValidateComponent(ref.ID) != nil {
 		return fmt.Errorf("invalid resource reference")
 	}
 	if ref.ProjectID != "" {
@@ -498,13 +536,13 @@ func validateLocalRef(ref LocalRef) error {
 			return err
 		}
 	}
-	switch ref.Kind {
+	switch spec.scope {
 	case "skill":
 		if !slices.Contains([]string{"builtin", "user", "workspace", "shared"}, ref.Scope) || (ref.Scope == "workspace") != (ref.ProjectID != "") {
 			return fmt.Errorf("invalid Skill scope or Project pairing")
 		}
-	case "lore.collection", "game.openings", "project.cover", "project.creator":
-		if (ref.Kind == "project.creator" && ref.ID != "creator") || ref.Scope != "project" || ref.ProjectID == "" {
+	case "project":
+		if (spec.fixedID == "creator" && ref.ID != "creator") || ref.Scope != "project" || ref.ProjectID == "" {
 			return fmt.Errorf("invalid Project resource identity or scope")
 		}
 	default:
@@ -526,18 +564,13 @@ func validatePayload(kind string, raw []byte) error {
 		_, err := readOpeningCollection(raw)
 		return err
 	}
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &fields); err != nil {
+	fields, err := fromJSON[map[string]json.RawMessage](raw)
+	if err != nil {
 		return err
 	}
-	allowed := slices.Clone(portableFieldsFor(kind))
-	switch kind {
-	case "preset.rules":
-		allowed = append(allowed, "actor_state_ref")
-	case "lore.entry":
+	allowed := append(slices.Clone(portableFieldsFor(kind)), kindSpecs[kind].extraAllowed...)
+	if kind == "lore.entry" {
 		allowed = append(allowed, "materials")
-	case "project.cover":
-		allowed = []string{"asset_path", "alt_text"}
 	}
 	for key := range fields {
 		if !slices.Contains(allowed, key) {
@@ -549,21 +582,22 @@ func validatePayload(kind string, raw []byte) error {
 
 func fileContentDigest(kind string, content []byte) string {
 	if strings.HasPrefix(kind, "preset.") {
-		var value map[string]json.RawMessage
-		if json.Unmarshal(content, &value) == nil {
-			delete(value, "created_at")
-			delete(value, "updated_at")
-			content, _ = json.Marshal(value)
+		if m, err := fromJSON[map[string]json.RawMessage](content); err == nil {
+			delete(m, "created_at")
+			delete(m, "updated_at")
+			if stripped, err := json.Marshal(m); err == nil {
+				content = stripped
+			}
 		}
 	}
 	return revisionfile.Revision(content)
 }
 
 func decodePortableMaterials(raw json.RawMessage) (*portableMaterials, error) {
-	var p struct {
+	p, err := fromJSON[struct {
 		Materials *portableMaterials `json:"materials"`
-	}
-	return p.Materials, json.Unmarshal(raw, &p)
+	}](raw)
+	return p.Materials, err
 }
 
 func exportedMaterialPath(projectID, localPath string) string {
@@ -581,22 +615,31 @@ func collectionMembersState(digests map[string]string, binding Binding) string {
 	return "unchanged"
 }
 
+func markUpstreamRemoved(binding *Binding, present map[string]bool, review *updateReview) {
+	for id, m := range binding.Members {
+		if !present[id] {
+			m.UpstreamRemoved = true
+			binding.Members[id] = m
+			review.items = append(review.items, UpdateItem{ResourceID: binding.ResourceID, MemberID: id, Name: id, State: "upstream_removed"})
+		}
+	}
+}
+
 func (s *Service) collectionLocalState(ctx context.Context, binding Binding) (string, error) {
+	digests := map[string]string{}
 	switch binding.Local.Kind {
 	case "lore.collection":
-		_, layout, err := s.registry.Resolve(binding.Local.ProjectID, true)
+		store, err := s.loreStore(binding.Local.ProjectID)
 		if err != nil {
 			return "", err
 		}
-		items, err := lore.NewStore(layout.ContentRoot).ListAll()
+		items, err := store.ListAll()
 		if err != nil {
 			return "", err
 		}
-		digests := make(map[string]string, len(items))
 		for _, it := range items {
 			digests[it.ID] = loreDigest(it)
 		}
-		return collectionMembersState(digests, binding), nil
 	case "game.openings":
 		snap, err := s.snapshot(ctx, FileTarget{ProjectID: binding.Local.ProjectID, Path: openingPath})
 		if err != nil {
@@ -605,18 +648,17 @@ func (s *Service) collectionLocalState(ctx context.Context, binding Binding) (st
 		if !snap.Exists {
 			return "missing", nil
 		}
-		var cur openings
-		if err := json.Unmarshal(snap.Content, &cur); err != nil {
+		cur, err := fromJSON[openings](snap.Content)
+		if err != nil {
 			return "", err
 		}
-		digests := make(map[string]string, len(cur.Presets))
 		for _, it := range cur.Presets {
 			digests[it.ID] = openingDigest(it)
 		}
-		return collectionMembersState(digests, binding), nil
 	default:
 		return "", fmt.Errorf("invalid collection kind %s", binding.Local.Kind)
 	}
+	return collectionMembersState(digests, binding), nil
 }
 
 func (s *Service) collectionSourceIDs(ctx context.Context, ref LocalRef) (map[string]string, error) {
@@ -628,24 +670,21 @@ func (s *Service) collectionSourceIDs(ctx context.Context, ref LocalRef) (map[st
 		return nil, err
 	}
 	for _, inst := range installs {
-		for _, b := range inst.Bindings {
-			if b.Local == ref {
-				ids := make(map[string]string, len(b.Members))
-				for src, m := range b.Members {
-					ids[m.ID] = src
-				}
-				return ids, nil
+		if b, ok := findBy(inst.Bindings, func(b Binding) bool { return b.Local == ref }); ok {
+			ids := make(map[string]string, len(b.Members))
+			for src, m := range b.Members {
+				ids[m.ID] = src
 			}
+			return ids, nil
 		}
 	}
 	return nil, fmt.Errorf("collection not found")
 }
 
 func collectionSourceID(raw json.RawMessage) string {
-	var v struct {
+	v, _ := fromJSON[struct {
 		ID string `json:"id"`
-	}
-	_ = json.Unmarshal(raw, &v)
+	}](raw)
 	return v.ID
 }
 
@@ -686,16 +725,17 @@ func stageOpeningCollection(binding *Binding, raw, current []byte, review *updat
 	if binding.Members == nil {
 		binding.Members = map[string]CollectionMember{}
 	}
+	present := make(map[string]bool, len(incoming.Items))
 	for _, it := range incoming.Items {
 		sourceID := it.ID
+		present[sourceID] = true
 		m, found := binding.Members[sourceID]
 		if !found {
 			m.ID = uuid.NewString()
 		}
 		srcDigest := openingDigest(it)
 		it.ID = m.ID
-		idx := slices.IndexFunc(next.Presets, func(ex opening) bool { return ex.ID == it.ID })
-		curDigest := "missing"
+		idx, curDigest := slices.IndexFunc(next.Presets, func(ex opening) bool { return ex.ID == it.ID }), "missing"
 		if idx >= 0 {
 			curDigest = openingDigest(next.Presets[idx])
 		}
@@ -717,13 +757,7 @@ func stageOpeningCollection(binding *Binding, raw, current []byte, review *updat
 		m.UpstreamRemoved = false
 		binding.Members[sourceID] = m
 	}
-	for id, m := range binding.Members {
-		if !slices.ContainsFunc(incoming.Items, func(it opening) bool { return it.ID == id }) {
-			m.UpstreamRemoved = true
-			binding.Members[id] = m
-			review.items = append(review.items, UpdateItem{ResourceID: binding.ResourceID, MemberID: id, Name: id, State: "upstream_removed"})
-		}
-	}
+	markUpstreamRemoved(binding, present, review)
 	return json.MarshalIndent(next, "", "  ")
 }
 
@@ -732,8 +766,8 @@ func (s *Service) exportOpeningCollection(ctx context.Context, ref LocalRef) (ma
 	if err != nil {
 		return nil, err
 	}
-	var native openings
-	if err := json.Unmarshal(snap.Content, &native); err != nil {
+	native, err := fromJSON[openings](snap.Content)
+	if err != nil {
 		return nil, err
 	}
 	sourceIDs, err := s.collectionSourceIDs(ctx, ref)
@@ -779,8 +813,8 @@ func readLoreCollection(raw []byte) (portableCollection[json.RawMessage], []lore
 		if err := validatePayload("lore.entry", rawItem); err != nil {
 			return col, nil, err
 		}
-		var item lore.Item
-		if err := json.Unmarshal(rawItem, &item); err != nil {
+		item, err := fromJSON[lore.Item](rawItem)
+		if err != nil {
 			return col, nil, err
 		}
 		if item.ID == "" || item.ID != strings.TrimSpace(item.ID) {
@@ -858,7 +892,7 @@ func loreUpdateDigest(item lore.Item, mats portableMaterials, read func(string) 
 	return revisionfile.Revision(raw), nil
 }
 
-func (s *Service) localLoreUpdateDigest(ctx context.Context, projectID string, item lore.Item) (string, error) {
+func localLoreUpdateDigest(item lore.Item, cache map[string][]byte) (string, error) {
 	mats := portableMaterials{}
 	for _, m := range item.ResolvedMaterials {
 		mats.Entries = append(mats.Entries, portableMaterial{AssetPath: m.Path, URL: m.URL, SourceURL: m.Source.URL, OriginalName: m.OriginalName, Name: m.Name, Description: m.Description})
@@ -867,23 +901,31 @@ func (s *Service) localLoreUpdateDigest(ctx context.Context, projectID string, i
 		}
 	}
 	return loreUpdateDigest(item, mats, func(name string) ([]byte, error) {
-		snap, err := s.snapshot(ctx, FileTarget{ProjectID: projectID, Path: name})
-		if err != nil {
-			return nil, err
+		if raw, ok := cache[name]; ok {
+			return raw, nil
 		}
-		if !snap.Exists {
-			return nil, fmt.Errorf("lore material missing: %s: %w", name, os.ErrNotExist)
-		}
-		return snap.Content, nil
+		return nil, fmt.Errorf("lore material missing: %s: %w", name, os.ErrNotExist)
+	})
+}
+
+func encodePortableLoreEntry(item lore.Item, mats *portableMaterials) ([]byte, error) {
+	raw, err := portableJSON("lore.entry", item)
+	if err != nil || mats == nil {
+		return raw, err
+	}
+	return editJSONObject(raw, func(body map[string]json.RawMessage) error {
+		delete(body, "image")
+		var mErr error
+		body["materials"], mErr = json.Marshal(*mats)
+		return mErr
 	})
 }
 
 func (s *Service) exportLoreCollection(ctx context.Context, ref LocalRef) (map[string][]byte, error) {
-	_, layout, err := s.registry.Resolve(ref.ProjectID, true)
+	store, err := s.loreStore(ref.ProjectID)
 	if err != nil {
 		return nil, err
 	}
-	store := lore.NewStore(layout.ContentRoot)
 	items, err := store.ListAll()
 	if err != nil {
 		return nil, err
@@ -911,17 +953,34 @@ func (s *Service) exportLoreCollection(ctx context.Context, ref LocalRef) (map[s
 			}
 		}
 		usedCats[item.Type], exportedIDs[item.ID], item.ID = true, sourceID, sourceID
-		raw, err := portableJSON("lore.entry", item)
+		payload := portableMaterials{Entries: []portableMaterial{}}
+		for _, m := range item.ResolvedMaterials {
+			if m.URL != "" {
+				payload.Entries = append(payload.Entries, portableMaterial{URL: m.URL, OriginalName: m.OriginalName, Name: m.Name, Description: m.Description})
+				if item.Materials != nil && item.Materials.CoverAssetID == m.ID {
+					payload.CoverURL = m.URL
+				}
+				continue
+			}
+			snap, err := s.snapshot(ctx, FileTarget{ProjectID: ref.ProjectID, Path: m.Path})
+			if err != nil {
+				return nil, err
+			}
+			if !snap.Exists {
+				return nil, fmt.Errorf("lore material missing: %s", m.Path)
+			}
+			name := exportedMaterialPath(ref.ProjectID, m.Path)
+			files[name] = snap.Content
+			payload.Entries = append(payload.Entries, portableMaterial{AssetPath: name, SourceURL: m.Source.URL, OriginalName: m.OriginalName, Name: m.Name, Description: m.Description})
+			if item.Image != nil && item.Image.ImagePath == m.Path {
+				payload.CoverPath = name
+			}
+		}
+		entryRaw, err := encodePortableLoreEntry(item, &payload)
 		if err != nil {
 			return nil, err
 		}
-		payload, err := s.exportLoreMaterials(ctx, ref, item, raw)
-		if err != nil {
-			return nil, err
-		}
-		col.Items = append(col.Items, payload["resource.json"])
-		delete(payload, "resource.json")
-		maps.Copy(files, payload)
+		col.Items = append(col.Items, entryRaw)
 	}
 	if len(col.Items) == 0 {
 		return nil, fmt.Errorf("Lore collection is empty")
@@ -933,41 +992,6 @@ func (s *Service) exportLoreCollection(ctx context.Context, ref LocalRef) (map[s
 		}
 	}
 	files["resource.json"], err = json.MarshalIndent(col, "", "  ")
-	return files, err
-}
-
-func (s *Service) exportLoreMaterials(ctx context.Context, ref LocalRef, item lore.Item, raw []byte) (map[string][]byte, error) {
-	files, payload := map[string][]byte{}, portableMaterials{Entries: []portableMaterial{}}
-	for _, m := range item.ResolvedMaterials {
-		if m.URL != "" {
-			payload.Entries = append(payload.Entries, portableMaterial{URL: m.URL, OriginalName: m.OriginalName, Name: m.Name, Description: m.Description})
-			if item.Materials != nil && item.Materials.CoverAssetID == m.ID {
-				payload.CoverURL = m.URL
-			}
-			continue
-		}
-		snap, err := s.snapshot(ctx, FileTarget{ProjectID: ref.ProjectID, Path: m.Path})
-		if err != nil {
-			return nil, err
-		}
-		if !snap.Exists {
-			return nil, fmt.Errorf("lore material missing: %s", m.Path)
-		}
-		name := exportedMaterialPath(ref.ProjectID, m.Path)
-		files[name] = snap.Content
-		payload.Entries = append(payload.Entries, portableMaterial{AssetPath: name, SourceURL: m.Source.URL, OriginalName: m.OriginalName, Name: m.Name, Description: m.Description})
-		if item.Image != nil && item.Image.ImagePath == m.Path {
-			payload.CoverPath = name
-		}
-	}
-	var body map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &body); err != nil {
-		return nil, err
-	}
-	delete(body, "image")
-	body["materials"], _ = json.Marshal(payload)
-	var err error
-	files["resource.json"], err = json.MarshalIndent(body, "", "  ")
 	return files, err
 }
 
@@ -1004,25 +1028,28 @@ func (s *Service) stageLoreCollection(ctx context.Context, previewDir string, re
 	for _, m := range binding.Members {
 		reserved = append(reserved, lore.Item{ID: m.ID})
 	}
-	existingByName, currentByID := make(map[string]lore.Item, len(collection.Items)), make(map[string]lore.Item, len(current))
+	existingByName := map[string]lore.Item{}
 	for _, it := range collection.Items {
 		if key := lore.NameKey(it.Name); key != "" {
 			existingByName[key] = it
 		}
 	}
-	for _, it := range current {
-		currentByID[it.ID] = it
-	}
-	applied, decodedMats := map[string]bool{}, make([]*portableMaterials, len(incoming))
+	currentByID := indexBy(current, func(it lore.Item) string { return it.ID })
+	applied, present, decodedMats := map[string]bool{}, make(map[string]bool, len(incoming)), make([]*portableMaterials, len(incoming))
 	for i := range incoming {
 		sourceID := incoming[i].ID
+		present[sourceID] = true
 		member, found := binding.Members[sourceID]
 		if !found {
 			reviewed, wasReviewed := review.confirmDuplicate(incoming[i].Name)
 			if existing, ok := existingByName[lore.NameKey(incoming[i].Name)]; ok && review.overrideByDetail {
+				suggested := "keep"
+				if moreDetailed(incoming[i], existing) {
+					suggested = "override"
+				}
 				dup := ImportDuplicate{
 					Name: incoming[i].Name, ExistingPreview: duplicatePreview(existing), IncomingPreview: duplicatePreview(incoming[i]),
-					Suggested: overrideResolution(moreDetailed(incoming[i], existing)), ExistingID: existing.ID, ExistingVersion: loreDigest(existing),
+					Suggested: suggested, ExistingID: existing.ID, ExistingVersion: loreDigest(existing),
 				}
 				review.duplicates = append(review.duplicates, dup)
 				switch {
@@ -1066,6 +1093,7 @@ func (s *Service) stageLoreCollection(ctx context.Context, previewDir string, re
 		curItem, hasCur := currentByID[member.ID]
 		if hasCur {
 			currentDigest = loreDigest(curItem)
+			matBytes := map[string][]byte{}
 			for _, m := range curItem.ResolvedMaterials {
 				if m.Path == "" {
 					continue
@@ -1075,11 +1103,14 @@ func (s *Service) stageLoreCollection(ctx context.Context, previewDir string, re
 					return readErr
 				}
 				localBaselines[m.Path] = snap.Revision
+				if snap.Exists {
+					matBytes[m.Path] = snap.Content
+				}
 				if base, tracked := binding.Baseline[m.Path]; tracked && snap.Revision != base {
 					currentDigest = "modified-material:" + snap.Revision
 				}
 			}
-			if localComparable, err = s.localLoreUpdateDigest(ctx, binding.Local.ProjectID, curItem); err != nil {
+			if localComparable, err = localLoreUpdateDigest(curItem, matBytes); err != nil {
 				if !os.IsNotExist(err) {
 					return err
 				}
@@ -1146,9 +1177,6 @@ func (s *Service) stageLoreCollection(ctx context.Context, previewDir string, re
 	if err := writeFiles(dir, map[string][]byte{target.Path: content}); err != nil {
 		return err
 	}
-	if _, err := store.ListAll(); err != nil {
-		return err
-	}
 	for i, item := range incoming {
 		if !applied[collectionSourceID(portable.Items[i])] {
 			continue
@@ -1167,10 +1195,7 @@ func (s *Service) stageLoreCollection(ctx context.Context, previewDir string, re
 	if err != nil {
 		return err
 	}
-	byID := make(map[string]lore.Item, len(items))
-	for _, it := range items {
-		byID[it.ID] = it
-	}
+	byID := indexBy(items, func(it lore.Item) string { return it.ID })
 	for i, rawItem := range portable.Items {
 		if srcID := collectionSourceID(rawItem); applied[srcID] {
 			m := binding.Members[srcID]
@@ -1186,18 +1211,8 @@ func (s *Service) stageLoreCollection(ctx context.Context, previewDir string, re
 			}
 		}
 	}
-	for name := range binding.Baseline {
-		if !retained[name] {
-			delete(binding.Baseline, name)
-		}
-	}
-	for id, m := range binding.Members {
-		if !slices.ContainsFunc(portable.Items, func(r json.RawMessage) bool { return collectionSourceID(r) == id }) {
-			m.UpstreamRemoved = true
-			binding.Members[id] = m
-			review.items = append(review.items, UpdateItem{ResourceID: binding.ResourceID, MemberID: id, Name: id, State: "upstream_removed"})
-		}
-	}
+	maps.DeleteFunc(binding.Baseline, func(name, _ string) bool { return !retained[name] })
+	markUpstreamRemoved(binding, present, review)
 	staged[target], err = os.ReadFile(filepath.Join(dir, filepath.FromSlash(target.Path)))
 	return err
 }
@@ -1285,11 +1300,8 @@ func importLoreMaterials(ctx context.Context, dir, previewDir string, resource P
 			if err != nil {
 				return err
 			}
-			for _, mat := range linked.ResolvedMaterials {
-				if mat.URL == m.URL {
-					asset = mat.Asset
-					break
-				}
+			if found, ok := findBy(linked.ResolvedMaterials, func(mat lore.Material) bool { return mat.URL == m.URL }); ok {
+				asset = found.Asset
 			}
 		} else {
 			data, err := resourceAsset(previewDir, resource, m.AssetPath)
@@ -1361,13 +1373,6 @@ func moreDetailed(a, b lore.Item) bool {
 		return af > bf
 	}
 	return utf8.RuneCountInString(a.Content) > utf8.RuneCountInString(b.Content)
-}
-
-func overrideResolution(override bool) string {
-	if override {
-		return "override"
-	}
-	return "keep"
 }
 
 func duplicatePreview(item lore.Item) string {

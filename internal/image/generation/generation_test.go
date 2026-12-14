@@ -64,7 +64,7 @@ func TestComfyUIWorkflowDiscoveryLoadAndBindings(t *testing.T) {
 	for _, wf := range cat.Workflows {
 		got[wf.Path] = wf.Status
 	}
-	if want := map[string]string{"invalid.json": ComfyUIWorkflowStatusInvalid, "never-run.json": ComfyUIWorkflowStatusNotRun, "ready.json": ComfyUIWorkflowStatusReady, "stale.json": ComfyUIWorkflowStatusStale}; !reflect.DeepEqual(got, want) {
+	if want := map[string]string{"invalid.json": comfyUIWorkflowStatusInvalid, "never-run.json": comfyUIWorkflowStatusNotRun, "ready.json": comfyUIWorkflowStatusReady, "stale.json": comfyUIWorkflowStatusStale}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("statuses = %#v, want %#v", got, want)
 	}
 
@@ -82,7 +82,7 @@ func TestComfyUIWorkflowDiscoveryLoadAndBindings(t *testing.T) {
 		t.Fatalf("unexpected api workflow preparation: %#v err=%v", apiWF, err)
 	}
 
-	ambig, _ := decodeComfyUIWorkflowJSON(raw)
+	ambig, _ := parseComfyUIWorkflow(raw)
 	ambig["6"] = map[string]any{"class_type": "CLIPTextEncode", "inputs": map[string]any{"text": "second positive", "clip": []any{"1", 1}}}
 	ambig["5"].(map[string]any)["inputs"].(map[string]any)["positive"] = []any{"7", 0}
 	ambig["7"] = map[string]any{"class_type": "ConditioningCombine", "inputs": map[string]any{"conditioning_1": []any{"2", 0}, "conditioning_2": []any{"6", 0}}}
@@ -143,11 +143,8 @@ func TestImageEditsDeliverSourcesReferencesAndSelection(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			adapters := map[string]Adapter{
-				config.ImageProtocolOpenAI: NewOpenAIAdapter(server.Client()), config.ImageProtocolGemini: NewGeminiAdapter(server.Client()),
-				config.ImageProtocolArk: NewArkAdapter(server.Client()), config.ImageProtocolXAI: NewXAIAdapter(server.Client()),
-			}
-			res, err := adapters[protocol].Generate(context.Background(), config.ResolvedImageAPIProfile{BaseURL: server.URL, Model: "test", Protocol: protocol}, prepared)
+			svc := &Service{httpClient: server.Client()}
+			res, err := svc.generateProtocol(context.Background(), config.ResolvedImageAPIProfile{BaseURL: server.URL, Model: "test", Protocol: protocol}, prepared)
 			if err != nil || len(res.Images) != 1 || !bytes.Equal(res.Images[0].Data, pngData.Bytes()) {
 				t.Fatalf("edit failed: %v %+v", err, res)
 			}

@@ -36,14 +36,11 @@ func (s *Service) previewPath(id string) (string, error) {
 }
 
 func findOwnedExtension(items []Installation, kind, id string) (Installation, bool) {
-	for _, it := range items {
-		if it.Tracking == "tracked" && slices.ContainsFunc(it.Bindings, func(b Binding) bool {
+	return findBy(items, func(it Installation) bool {
+		return it.Tracking == "tracked" && slices.ContainsFunc(it.Bindings, func(b Binding) bool {
 			return b.Ownership == "owned" && b.Local.Kind == kind && b.Local.ID == id
-		}) {
-			return it, true
-		}
-	}
-	return Installation{}, false
+		})
+	})
 }
 
 func (s *Service) Preview(ctx context.Context, source Source, data []byte) (Preview, error) {
@@ -59,7 +56,7 @@ func (s *Service) Preview(ctx context.Context, source Source, data []byte) (Prev
 			return Preview{}, err
 		}
 		if source.Kind == "github" {
-			resolved, downloaded, dlErr := s.platform.SourceFiles(ctx, platform.GitHubSource{URL: source.URL, Ref: source.Ref, Path: source.Path, Commit: source.Commit})
+			resolved, downloaded, dlErr := s.platform.SourceFiles(ctx, toGitHubSource(source))
 			if dlErr != nil {
 				return Preview{}, dlErr
 			}
@@ -210,13 +207,13 @@ func (s *Service) preparePackage(ctx context.Context, dir, root string, manifest
 				return result, err
 			}
 			res.Assets[i] = path.Join(root, asset)
-			if info, err := os.Stat(filepath.Join(dir, "files", filepath.FromSlash(res.Assets[i]))); err != nil {
+			if info, err := os.Stat(previewFile(dir, res.Assets[i])); err != nil {
 				return result, err
 			} else if !info.Mode().IsRegular() {
 				return result, fmt.Errorf("asset must be a regular file")
 			}
 		}
-		item, location := PreviewResource{Resource: res, Root: root}, filepath.Join(dir, "files", filepath.FromSlash(res.Path))
+		item, location := PreviewResource{Resource: res, Root: root}, previewFile(dir, res.Path)
 		var raw []byte
 		switch res.Kind {
 		case "extension.plugin", "extension.game":
@@ -263,8 +260,8 @@ func (s *Service) preparePackage(ctx context.Context, dir, root string, manifest
 			}
 			switch {
 			case collectionPath(res.Kind) != "":
-				var col portableCollection[json.RawMessage]
-				if err := json.Unmarshal(raw, &col); err != nil {
+				col, err := fromJSON[portableCollection[json.RawMessage]](raw)
+				if err != nil {
 					return result, err
 				}
 				item.Name, item.ItemCount = manifest.Package.Name, len(col.Items)
@@ -275,13 +272,11 @@ func (s *Service) preparePackage(ctx context.Context, dir, root string, manifest
 			case res.Kind == "style.reference":
 				item.Name = path.Base(res.Path)
 			default:
-				var meta struct {
-					Name             string `json:"name"`
-					Title            string `json:"title"`
-					Description      string `json:"description"`
-					BriefDescription string `json:"brief_description"`
-				}
-				if err := json.Unmarshal(raw, &meta); err != nil {
+				meta, err := fromJSON[struct {
+					Name, Title, Description string
+					BriefDescription         string `json:"brief_description"`
+				}](raw)
+				if err != nil {
 					return result, err
 				}
 				item.Name, item.Description = firstNonEmpty(meta.Name, meta.Title), firstNonEmpty(meta.Description, meta.BriefDescription)
@@ -291,7 +286,7 @@ func (s *Service) preparePackage(ctx context.Context, dir, root string, manifest
 			if len(res.Assets) > 0 {
 				digestFiles := map[string][]byte{"resource": raw}
 				for _, asset := range res.Assets {
-					data, err := os.ReadFile(filepath.Join(dir, "files", filepath.FromSlash(asset)))
+					data, err := os.ReadFile(previewFile(dir, asset))
 					if err != nil {
 						return result, err
 					}
@@ -319,9 +314,6 @@ func (s *Service) preparePackage(ctx context.Context, dir, root string, manifest
 			}
 		}
 	}
-	if _, err := selectResources(result.Resources, []string{result.Resources[0].ID}); err != nil {
-		return result, err
-	}
 	if err := inferReferences(dir, &result); err != nil {
 		return result, err
 	}
@@ -334,10 +326,7 @@ func (s *Service) preparePackage(ctx context.Context, dir, root string, manifest
 }
 
 func selectResources(resources []PreviewResource, selected []string) ([]PreviewResource, error) {
-	byID := make(map[string]PreviewResource, len(resources))
-	for _, r := range resources {
-		byID[r.ID] = r
-	}
+	byID := indexBy(resources, func(r PreviewResource) string { return r.ID })
 	state, result := map[string]int{}, []PreviewResource{}
 	var visit func(string) error
 	visit = func(id string) error {
@@ -376,18 +365,26 @@ func (s *Service) loadPreview(id string) (Preview, string, error) {
 	if err != nil {
 		return Preview{}, "", err
 	}
-	raw, err := os.ReadFile(filepath.Join(dir, "preview.json"))
+	preview, err := readJSONFile[Preview](filepath.Join(dir, "preview.json"))
 	if err != nil {
-		return Preview{}, "", err
-	}
-	var preview Preview
-	if err := json.Unmarshal(raw, &preview); err != nil {
 		return Preview{}, "", err
 	}
 	if preview.ID != id || time.Now().After(preview.ExpiresAt) {
 		return Preview{}, "", fmt.Errorf("import preview expired")
 	}
 	return preview, dir, nil
+}
+
+func (s *Service) loadCandidate(previewID, candidateID string) (Preview, PackagePreview, string, error) {
+	preview, dir, err := s.loadPreview(previewID)
+	if err != nil {
+		return Preview{}, PackagePreview{}, "", err
+	}
+	cand, ok := findBy(preview.Candidates, func(it PackagePreview) bool { return it.ID == candidateID })
+	if !ok {
+		return Preview{}, PackagePreview{}, "", fmt.Errorf("package candidate not found")
+	}
+	return preview, cand, dir, nil
 }
 
 func (s *Service) ReadPreview(_ context.Context, id string) (Preview, error) {
@@ -419,22 +416,15 @@ func (s *Service) DiscardPreview(id string) error {
 func (s *Service) PreviewFiles(ctx context.Context, previewID, candidateID, resID, selected, itemID string) (ResourceFiles, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	preview, dir, err := s.loadPreview(previewID)
+	_, cand, dir, err := s.loadCandidate(previewID, candidateID)
 	if err != nil {
 		return ResourceFiles{}, err
 	}
-	var resource *PreviewResource
-	for _, cand := range preview.Candidates {
-		if cand.ID == candidateID {
-			if idx := slices.IndexFunc(cand.Resources, func(r PreviewResource) bool { return r.ID == resID }); idx >= 0 {
-				resource = &cand.Resources[idx]
-			}
-		}
-	}
-	if resource == nil {
+	resource, ok := findBy(cand.Resources, func(r PreviewResource) bool { return r.ID == resID })
+	if !ok {
 		return ResourceFiles{}, fmt.Errorf("resource candidate unavailable")
 	}
-	files, location := map[string][]byte{}, filepath.Join(dir, "files", filepath.FromSlash(resource.Path))
+	files, location := map[string][]byte{}, previewFile(dir, resource.Path)
 	if isDirKind(resource.Kind) {
 		if files, err = readFiles(location); err != nil {
 			return ResourceFiles{}, err
@@ -453,16 +443,16 @@ func (s *Service) PreviewFiles(ctx context.Context, previewID, candidateID, resI
 	slices.SortFunc(result.Files, func(a, b PreviewFile) int { return strings.Compare(a.Path, b.Path) })
 	var itemContent []byte
 	if collectionPath(resource.Kind) != "" {
-		var col portableCollection[json.RawMessage]
-		if err := json.Unmarshal(files[resource.Path], &col); err != nil {
+		col, err := fromJSON[portableCollection[json.RawMessage]](files[resource.Path])
+		if err != nil {
 			return ResourceFiles{}, err
 		}
 		for _, raw := range col.Items {
-			var it struct {
+			it, err := fromJSON[struct {
 				CollectionPreviewItem
 				Title string `json:"title"`
-			}
-			if err := json.Unmarshal(raw, &it); err != nil {
+			}](raw)
+			if err != nil {
 				return ResourceFiles{}, err
 			}
 			if resource.Kind == "game.openings" {
@@ -524,23 +514,14 @@ func (s *Service) PreviewCharacter(ctx context.Context, source Source, data []by
 	files, col := map[string][]byte{}, portableCollection[json.RawMessage]{Version: 1, Categories: categories, Items: []json.RawMessage{}}
 	var loreAssets []string
 	for _, item := range items {
-		raw, err := portableJSON("lore.entry", item)
+		var mats *portableMaterials
+		if item.Image != nil {
+			mats = &portableMaterials{Entries: []portableMaterial{{AssetPath: "cover.png", OriginalName: source.Filename, Name: item.Name}}, CoverPath: "cover.png"}
+			loreAssets = append(loreAssets, "cover.png")
+		}
+		raw, err := encodePortableLoreEntry(item, mats)
 		if err != nil {
 			return Preview{}, err
-		}
-		if item.Image != nil {
-			var body map[string]json.RawMessage
-			if err := json.Unmarshal(raw, &body); err != nil {
-				return Preview{}, err
-			}
-			delete(body, "image")
-			if body["materials"], err = json.Marshal(portableMaterials{Entries: []portableMaterial{{AssetPath: "cover.png", OriginalName: source.Filename, Name: item.Name}}, CoverPath: "cover.png"}); err != nil {
-				return Preview{}, err
-			}
-			if raw, err = json.Marshal(body); err != nil {
-				return Preview{}, err
-			}
-			loreAssets = append(loreAssets, "cover.png")
 		}
 		col.Items = append(col.Items, raw)
 	}
@@ -551,12 +532,8 @@ func (s *Service) PreviewCharacter(ctx context.Context, source Source, data []by
 		manifest.Resources = append(manifest.Resources, Resource{ID: "lore", Kind: "lore.collection", Path: "lore.json", Assets: loreAssets})
 	}
 	if result.OpeningPresetCount > 0 {
-		raw, err := os.ReadFile(filepath.Join(dir, "setting", "interactive-openings.json"))
+		native, err := readJSONFile[openings](filepath.Join(dir, "setting", "interactive-openings.json"))
 		if err != nil {
-			return Preview{}, err
-		}
-		var native openings
-		if err := json.Unmarshal(raw, &native); err != nil {
 			return Preview{}, err
 		}
 		if files["openings.json"], err = json.Marshal(portableCollection[opening]{Version: 1, Items: native.Presets}); err != nil {
@@ -625,7 +602,7 @@ func (s *Service) PlanExtension(ctx context.Context, id string, grants []string)
 	return s.Plan(ctx, req)
 }
 
-func (s *Service) ExtensionOwner(ctx context.Context, ref platform.PackageRef) (Installation, error) {
+func (s *Service) extensionOwner(ctx context.Context, ref platform.PackageRef) (Installation, error) {
 	items, err := s.Installations(ctx)
 	if err != nil {
 		return Installation{}, err
@@ -647,15 +624,15 @@ func (s *Service) ExtensionCatalog(ctx context.Context) ([]platform.CatalogEntry
 	}
 	for i := range entries {
 		if it, ok := findOwnedExtension(items, "extension."+string(entries[i].Kind), entries[i].ID); ok && it.Source.Kind == "github" {
-			src := it.Source
-			entries[i].Source = &platform.GitHubSource{URL: src.URL, Ref: src.Ref, Path: src.Path, Commit: src.Commit}
+			gh := toGitHubSource(it.Source)
+			entries[i].Source = &gh
 		}
 	}
 	return entries, nil
 }
 
 func (s *Service) CheckExtensionUpdate(ctx context.Context, ref platform.PackageRef) (platform.GitHubUpdate, error) {
-	item, err := s.ExtensionOwner(ctx, ref)
+	item, err := s.extensionOwner(ctx, ref)
 	if err != nil {
 		return platform.GitHubUpdate{}, err
 	}
@@ -674,12 +651,11 @@ func (s *Service) CheckExtensionUpdate(ctx context.Context, ref platform.Package
 	} else if cur.RemoteState != "unchanged" {
 		return platform.GitHubUpdate{}, fmt.Errorf("upstream package identity changed")
 	}
-	src := preview.Source
-	return platform.GitHubUpdate{Status: status, Source: platform.GitHubSource{URL: src.URL, Ref: src.Ref, Path: src.Path, Commit: src.Commit}}, nil
+	return platform.GitHubUpdate{Status: status, Source: toGitHubSource(preview.Source)}, nil
 }
 
 func (s *Service) PreviewExtensionUpdate(ctx context.Context, ref platform.PackageRef, commit string) (platform.Candidate, error) {
-	item, err := s.ExtensionOwner(ctx, ref)
+	item, err := s.extensionOwner(ctx, ref)
 	if err != nil {
 		return platform.Candidate{}, err
 	}
@@ -689,7 +665,9 @@ func (s *Service) PreviewExtensionUpdate(ctx context.Context, ref platform.Packa
 	if item.Source.Kind != "github" {
 		return platform.Candidate{}, fmt.Errorf("extension has no GitHub source")
 	}
-	cand, err := s.platform.PreviewGitHub(ctx, platform.GitHubSource{URL: item.Source.URL, Ref: item.Source.Ref, Path: item.Source.Path, Commit: commit})
+	gh := toGitHubSource(item.Source)
+	gh.Commit = commit
+	cand, err := s.platform.PreviewGitHub(ctx, gh)
 	if err != nil {
 		return cand, err
 	}
@@ -741,21 +719,19 @@ func (s *Service) ExportResources(ctx context.Context, projectID string) ([]Expo
 			if it.Removed {
 				continue
 			}
-			for _, rel := range it.Releases {
-				if rel.Digest == it.CurrentRelease {
-					result = append(result, ExportResource{Local: LocalRef{Kind: "extension." + string(kind), Scope: "global", ID: it.ID}, Name: rel.Manifest.Name.English})
-				}
+			if rel, ok := findBy(it.Releases, func(r platform.Release) bool { return r.Digest == it.CurrentRelease }); ok {
+				result = append(result, ExportResource{Local: LocalRef{Kind: "extension." + string(kind), Scope: "global", ID: it.ID}, Name: rel.Manifest.Name.English})
 			}
 		}
 	}
 	if projectID == "" {
 		return result, nil
 	}
-	_, layout, err := s.registry.Resolve(projectID, true)
+	store, err := s.loreStore(projectID)
 	if err != nil {
 		return nil, err
 	}
-	if items, err := lore.NewStore(layout.ContentRoot).ListAll(); err != nil {
+	if items, err := store.ListAll(); err != nil {
 		return nil, err
 	} else if len(items) > 0 {
 		result = append(result, ExportResource{Local: LocalRef{Kind: "lore.collection", Scope: "project", ProjectID: projectID, ID: "all"}, Name: "Lore", ItemCount: len(items)})
@@ -774,8 +750,8 @@ func (s *Service) ExportResources(ctx context.Context, projectID string) ([]Expo
 	if snap, err := s.snapshot(ctx, FileTarget{ProjectID: projectID, Path: openingPath}); err != nil {
 		return nil, err
 	} else if snap.Exists {
-		var col openings
-		if err := json.Unmarshal(snap.Content, &col); err != nil {
+		col, err := fromJSON[openings](snap.Content)
+		if err != nil {
 			return nil, err
 		}
 		if len(col.Presets) > 0 {
@@ -816,25 +792,24 @@ func (s *Service) exportResource(ctx context.Context, ref LocalRef) (map[string]
 		if err != nil {
 			return nil, err
 		}
-		idx := slices.IndexFunc(snap.Skills, func(sk skills.SkillSummary) bool { return sk.Name == ref.ID && string(sk.Scope) == ref.Scope })
-		if idx < 0 {
+		sk, ok := findBy(snap.Skills, func(sk skills.SkillSummary) bool { return sk.Name == ref.ID && string(sk.Scope) == ref.Scope })
+		if !ok {
 			return nil, fmt.Errorf("Skill not found")
 		}
-		files, err := readFiles(filepath.Dir(snap.Skills[idx].Path))
+		files, err := readFiles(filepath.Dir(sk.Path))
 		delete(files, ".denova-source.json")
 		return files, err
 	case "extension.plugin", "extension.game":
 		kind := extKind(ref.Kind)
-		items, err := s.platform.List(kind)
+		ext, ok, err := s.findExtension(kind, ref.ID)
 		if err != nil {
 			return nil, err
 		}
-		idx := slices.IndexFunc(items, func(it platform.Installed) bool { return it.ID == ref.ID && !it.Removed })
-		if idx < 0 {
+		if !ok {
 			return nil, fmt.Errorf("extension not found")
 		}
 		var buf bytes.Buffer
-		if err := s.platform.ExportInstalled(platform.ReleaseRef{Package: platform.PackageRef{Kind: kind, ID: ref.ID}, ReleaseID: items[idx].CurrentRelease}, &buf); err != nil {
+		if err := s.platform.ExportInstalled(platform.ReleaseRef{Package: platform.PackageRef{Kind: kind, ID: ref.ID}, ReleaseID: ext.CurrentRelease}, &buf); err != nil {
 			return nil, err
 		}
 		return platform.ArchiveFiles(buf.Bytes())
@@ -894,11 +869,11 @@ func (s *Service) Export(ctx context.Context, request ExportRequest) ([]byte, er
 		gameDefaults = inst.GameDefaults
 		for _, b := range inst.Bindings {
 			for _, id := range b.Requires {
-				at := slices.IndexFunc(inst.Bindings, func(o Binding) bool { return o.ResourceID == id })
-				if at < 0 {
+				dep, ok := findBy(inst.Bindings, func(o Binding) bool { return o.ResourceID == id })
+				if !ok {
 					return nil, fmt.Errorf("installed dependency missing: %s", id)
 				}
-				dependencies[b.Local] = append(dependencies[b.Local], inst.Bindings[at].Local)
+				dependencies[b.Local] = append(dependencies[b.Local], dep.Local)
 			}
 			if request.Package.ID == inst.Package.ID {
 				resourceIDs[b.Local] = b.ResourceID
@@ -935,6 +910,9 @@ func (s *Service) Export(ctx context.Context, request ExportRequest) ([]byte, er
 		seen[ref] = id
 		prefix := "resources/" + id
 		res := Resource{ID: id, Kind: ref.Kind, Path: prefix}
+		if ef := kindSpecs[ref.Kind].exportFile; ef != "" {
+			res.Path = path.Join(prefix, ef)
+		}
 		addDep := func(dep LocalRef) (string, error) {
 			depID, err := add(dep)
 			if err != nil {
@@ -955,8 +933,8 @@ func (s *Service) Export(ctx context.Context, request ExportRequest) ([]byte, er
 			if ref.Kind == "extension.game" {
 				mFile = "denova.game.json"
 			}
-			var ext platform.Manifest
-			if err := json.Unmarshal(content[mFile], &ext); err != nil {
+			ext, err := fromJSON[platform.Manifest](content[mFile])
+			if err != nil {
 				return "", err
 			}
 			deps, err := s.platform.ExportDependencies(ext)
@@ -969,79 +947,10 @@ func (s *Service) Export(ctx context.Context, request ExportRequest) ([]byte, er
 				}
 			}
 		}
-		if raw, ok := content["resource.json"]; ok && !isDirKind(ref.Kind) {
-			res.Path = path.Join(prefix, "resource.json")
-			var body map[string]json.RawMessage
-			if err := json.Unmarshal(raw, &body); err != nil {
+		if raw, ok := content["resource.json"]; ok && !isDirKind(ref.Kind) && (ref.Kind == "project.cover" || ref.Kind == "preset.rules" || ref.Kind == "preset.narrative") {
+			if content["resource.json"], err = rewriteExportJSON(ref.Kind, prefix, raw, &res, addDep); err != nil {
 				return "", err
 			}
-			switch ref.Kind {
-			case "project.cover":
-				var img portableImage
-				if err := json.Unmarshal(raw, &img); err != nil {
-					return "", err
-				}
-				img.AssetPath = path.Join(prefix, img.AssetPath)
-				res.Assets = []string{img.AssetPath}
-				body["asset_path"], _ = json.Marshal(img.AssetPath)
-			case "preset.rules":
-				var key string
-				_ = json.Unmarshal(body["actor_state_id"], &key)
-				if key != "" {
-					depID, err := addDep(LocalRef{Kind: "preset.actor_state", Scope: "global", ID: key})
-					if err != nil {
-						return "", err
-					}
-					body["actor_state_ref"], _ = json.Marshal(depID)
-					delete(body, "actor_state_id")
-				}
-			case "preset.narrative":
-				rewrite := func(raw json.RawMessage) (json.RawMessage, error) {
-					if len(raw) == 0 {
-						return raw, nil
-					}
-					var keys []string
-					if err := json.Unmarshal(raw, &keys); err != nil {
-						return nil, err
-					}
-					for i, k := range keys {
-						if keys[i], err = addDep(LocalRef{Kind: "style.reference", Scope: "global", ID: filepath.Base(k)}); err != nil {
-							return nil, err
-						}
-					}
-					return json.Marshal(keys)
-				}
-				if body["style_refs"], err = rewrite(body["style_refs"]); err != nil {
-					return "", err
-				}
-				if len(body["style_refs"]) == 0 {
-					delete(body, "style_refs")
-				}
-				if len(body["style_rules"]) > 0 {
-					var rules []map[string]json.RawMessage
-					if err := json.Unmarshal(body["style_rules"], &rules); err != nil {
-						return "", err
-					}
-					for _, rule := range rules {
-						if rule["style_refs"], err = rewrite(rule["style_refs"]); err != nil {
-							return "", err
-						}
-						if len(rule["style_refs"]) == 0 {
-							delete(rule, "style_refs")
-						}
-					}
-					body["style_rules"], _ = json.Marshal(rules)
-				}
-			}
-			if content["resource.json"], err = json.MarshalIndent(body, "", "  "); err != nil {
-				return "", err
-			}
-		} else if ref.Kind == "project.creator" {
-			res.Path = path.Join(prefix, book.CreatorFileName)
-		} else if ref.Kind == "style.reference" {
-			res.Path = path.Join(prefix, "resource.md")
-		} else if ref.Kind == "project.cover" {
-			res.Path = path.Join(prefix, "resource.png")
 		}
 		if ref.Kind == "lore.collection" {
 			for name, data := range content {
@@ -1085,6 +994,66 @@ func (s *Service) Export(ctx context.Context, request ExportRequest) ([]byte, er
 	return result, err
 }
 
+func rewriteExportJSON(kind, prefix string, raw []byte, res *Resource, addDep func(LocalRef) (string, error)) ([]byte, error) {
+	return editJSONObject(raw, func(body map[string]json.RawMessage) error {
+		switch kind {
+		case "project.cover":
+			img, err := fromJSON[portableImage](raw)
+			if err != nil {
+				return err
+			}
+			img.AssetPath = path.Join(prefix, img.AssetPath)
+			res.Assets = []string{img.AssetPath}
+			body["asset_path"], _ = json.Marshal(img.AssetPath)
+		case "preset.rules":
+			var key string
+			_ = json.Unmarshal(body["actor_state_id"], &key)
+			if key != "" {
+				depID, err := addDep(LocalRef{Kind: "preset.actor_state", Scope: "global", ID: key})
+				if err != nil {
+					return err
+				}
+				body["actor_state_ref"], _ = json.Marshal(depID)
+				delete(body, "actor_state_id")
+			}
+		case "preset.narrative":
+			rewrite := func(obj map[string]json.RawMessage) error {
+				if len(obj["style_refs"]) == 0 {
+					delete(obj, "style_refs")
+					return nil
+				}
+				keys, err := fromJSON[[]string](obj["style_refs"])
+				if err != nil {
+					return err
+				}
+				for i, k := range keys {
+					if keys[i], err = addDep(LocalRef{Kind: "style.reference", Scope: "global", ID: filepath.Base(k)}); err != nil {
+						return err
+					}
+				}
+				obj["style_refs"], err = json.Marshal(keys)
+				return err
+			}
+			if err := rewrite(body); err != nil {
+				return err
+			}
+			if len(body["style_rules"]) > 0 {
+				rules, err := fromJSON[[]map[string]json.RawMessage](body["style_rules"])
+				if err != nil {
+					return err
+				}
+				for _, rule := range rules {
+					if err := rewrite(rule); err != nil {
+						return err
+					}
+				}
+				body["style_rules"], _ = json.Marshal(rules)
+			}
+		}
+		return nil
+	})
+}
+
 func (s *Service) exportDefinitionPath(id string) (string, error) {
 	if !resourceID.MatchString(id) || portablepath.ValidateComponent(id) != nil {
 		return "", fmt.Errorf("invalid export definition ID")
@@ -1094,24 +1063,18 @@ func (s *Service) exportDefinitionPath(id string) (string, error) {
 
 func (s *Service) ExportDefinitions(ctx context.Context) ([]ExportDefinition, error) {
 	dir := filepath.Join(s.root, "resource-exchange", "exports", "definitions")
-	entries, err := os.ReadDir(dir)
-	if os.IsNotExist(err) {
-		return []ExportDefinition{}, nil
-	}
+	names, err := readDirSuffix(dir, ".json")
 	if err != nil {
 		return nil, err
 	}
-	result := []ExportDefinition{}
-	for _, entry := range entries {
-		if entry.IsDir() || filepath.Ext(entry.Name()) != ".json" {
-			continue
-		}
-		snap, err := revisionfile.Read(ctx, filepath.Join(dir, entry.Name()))
+	result := make([]ExportDefinition, 0, len(names))
+	for _, name := range names {
+		snap, err := revisionfile.Read(ctx, filepath.Join(dir, name))
 		if err != nil {
 			return nil, err
 		}
-		var item ExportDefinition
-		if err := json.Unmarshal(snap.Content, &item); err != nil {
+		item, err := fromJSON[ExportDefinition](snap.Content)
+		if err != nil {
 			return nil, err
 		}
 		item.Revision = snap.Revision
@@ -1171,8 +1134,8 @@ func (s *Service) PrepareExport(ctx context.Context, request ExportRequest) (Exp
 	}
 	plan := ExportPlan{ID: uuid.NewString(), Package: request.Package, Resources: []Resource{}, Files: len(files), Bytes: len(raw), ExpiresAt: time.Now().UTC().Add(time.Hour)}
 	if mRaw, ok := files["denova-pack.json"]; ok {
-		var m Manifest
-		if err := json.Unmarshal(mRaw, &m); err != nil {
+		m, err := fromJSON[Manifest](mRaw)
+		if err != nil {
 			return ExportPlan{}, err
 		}
 		plan.Package, plan.Resources = m.Package, m.Resources
@@ -1197,8 +1160,8 @@ func (s *Service) ReadExport(ctx context.Context, id string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	var plan ExportPlan
-	if err := json.Unmarshal(meta.Content, &plan); err != nil {
+	plan, err := fromJSON[ExportPlan](meta.Content)
+	if err != nil {
 		return nil, err
 	}
 	if time.Now().After(plan.ExpiresAt) {

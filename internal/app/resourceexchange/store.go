@@ -10,6 +10,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -21,6 +22,7 @@ import (
 
 	"denova/config"
 	"denova/internal/assetstore"
+	"denova/internal/book/lore"
 	"denova/internal/hostruntime"
 	"denova/internal/localfs"
 	"denova/internal/platform"
@@ -73,46 +75,46 @@ func sameRemoteSource(a, b Source) bool {
 }
 
 func extKind(kind string) platform.Kind { return platform.Kind(strings.TrimPrefix(kind, "extension.")) }
-func isDirKind(kind string) bool        { return kind == "skill" || strings.HasPrefix(kind, "extension.") }
 
-func resolveTarget(root string, registry *project.Registry, target FileTarget) (string, error) {
-	if err := portablepath.Validate(target.Path); err != nil {
-		return "", err
-	}
-	base := root
-	if target.ProjectID != "" {
-		if registry == nil {
-			return "", fmt.Errorf("project registry is unavailable")
-		}
-		_, layout, err := registry.Resolve(target.ProjectID, true)
-		if err != nil {
-			return "", err
-		}
-		base = layout.ContentRoot
-	}
-	if err := portablepath.CheckPath(base, target.Path); err != nil {
-		return "", err
-	}
-	return filepath.Join(base, filepath.FromSlash(target.Path)), nil
+func toGitHubSource(s Source) platform.GitHubSource {
+	return platform.GitHubSource{URL: s.URL, Ref: s.Ref, Path: s.Path, Commit: s.Commit}
 }
 
-func (s *Service) snapshot(ctx context.Context, target FileTarget) (revisionfile.Snapshot, error) {
-	file, err := resolveTarget(s.root, s.registry, target)
+func previewFile(dir, rel string) string {
+	return filepath.Join(dir, "files", filepath.FromSlash(rel))
+}
+
+func findBy[T any](items []T, pred func(T) bool) (T, bool) {
+	if i := slices.IndexFunc(items, pred); i >= 0 {
+		return items[i], true
+	}
+	var zero T
+	return zero, false
+}
+
+func fromJSON[T any](raw []byte) (T, error) {
+	var v T
+	return v, json.Unmarshal(raw, &v)
+}
+
+func readJSONFile[T any](file string) (T, error) {
+	raw, err := os.ReadFile(file)
 	if err != nil {
-		return revisionfile.Snapshot{}, err
+		var zero T
+		return zero, err
 	}
-	return revisionfile.Read(ctx, file)
+	return fromJSON[T](raw)
 }
 
-func installationTarget(id string) FileTarget {
-	return FileTarget{Path: "resource-exchange/installations/" + id + ".json"}
-}
-
-func uuidSubPath(root, subDir, id, ext string) (string, error) {
-	if _, err := uuid.Parse(id); err != nil {
-		return "", err
+func editJSONObject(raw []byte, edit func(map[string]json.RawMessage) error) ([]byte, error) {
+	body, err := fromJSON[map[string]json.RawMessage](raw)
+	if err != nil {
+		return nil, err
 	}
-	return resolveTarget(root, nil, FileTarget{Path: "resource-exchange/" + subDir + "/" + id + ext})
+	if err := edit(body); err != nil {
+		return nil, err
+	}
+	return json.MarshalIndent(body, "", "  ")
 }
 
 func decode(raw []byte, value any) error {
@@ -135,15 +137,84 @@ func writeJSONFile(ctx context.Context, file, expected string, v any) (revisionf
 	return revisionfile.ReplaceIfRevision(ctx, file, expected, raw, revisionfile.Options{})
 }
 
+func readDirSuffix(dir, suffix string) ([]string, error) {
+	entries, err := os.ReadDir(dir)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var names []string
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), suffix) {
+			names = append(names, e.Name())
+		}
+	}
+	return names, nil
+}
+
+func resolveTarget(root string, registry *project.Registry, target FileTarget) (string, error) {
+	if err := portablepath.Validate(target.Path); err != nil {
+		return "", err
+	}
+	base := root
+	if target.ProjectID != "" {
+		if registry == nil {
+			return "", fmt.Errorf("project registry is unavailable")
+		}
+		_, layout, err := registry.Resolve(target.ProjectID, true)
+		if err != nil {
+			return "", err
+		}
+		base = layout.ContentRoot
+	}
+	if err := portablepath.CheckPath(base, target.Path); err != nil {
+		return "", err
+	}
+	return filepath.Join(base, filepath.FromSlash(target.Path)), nil
+}
+
+func (s *Service) loreStore(projectID string) (*lore.Store, error) {
+	_, layout, err := s.registry.Resolve(projectID, true)
+	if err != nil {
+		return nil, err
+	}
+	return lore.NewStore(layout.ContentRoot), nil
+}
+
+func (s *Service) findExtension(kind platform.Kind, id string) (platform.Installed, bool, error) {
+	items, err := s.platform.List(kind)
+	if err != nil {
+		return platform.Installed{}, false, err
+	}
+	ext, ok := findBy(items, func(e platform.Installed) bool { return e.ID == id && !e.Removed })
+	return ext, ok, nil
+}
+
+func (s *Service) snapshot(ctx context.Context, target FileTarget) (revisionfile.Snapshot, error) {
+	file, err := resolveTarget(s.root, s.registry, target)
+	if err != nil {
+		return revisionfile.Snapshot{}, err
+	}
+	return revisionfile.Read(ctx, file)
+}
+
+func installationTarget(id string) FileTarget {
+	return FileTarget{Path: "resource-exchange/installations/" + id + ".json"}
+}
+
+func uuidSubPath(root, subDir, id, ext string) (string, error) {
+	if _, err := uuid.Parse(id); err != nil {
+		return "", err
+	}
+	return resolveTarget(root, nil, FileTarget{Path: "resource-exchange/" + subDir + "/" + id + ext})
+}
+
 func archiveBytes(files map[string][]byte) ([]byte, error) {
 	var buf bytes.Buffer
 	w := zip.NewWriter(&buf)
-	names := make([]string, 0, len(files))
-	for name := range files {
-		names = append(names, name)
-	}
-	slices.Sort(names)
-	for _, name := range names {
+	for _, name := range slices.Sorted(maps.Keys(files)) {
 		entry, err := w.Create(name)
 		if err != nil {
 			return nil, err
@@ -270,24 +341,18 @@ func (s *Service) loadInstallation(ctx context.Context, id string) (Installation
 	if err != nil {
 		return Installation{}, snap, err
 	}
-	var value Installation
-	return value, snap, json.Unmarshal(snap.Content, &value)
+	value, err := fromJSON[Installation](snap.Content)
+	return value, snap, err
 }
 
 func (s *Service) installations(ctx context.Context) ([]Installation, error) {
-	entries, err := os.ReadDir(filepath.Join(s.root, "resource-exchange", "installations"))
-	if os.IsNotExist(err) {
-		return []Installation{}, nil
-	}
+	names, err := readDirSuffix(filepath.Join(s.root, "resource-exchange", "installations"), ".json")
 	if err != nil {
 		return nil, err
 	}
-	result := []Installation{}
-	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
-			continue
-		}
-		item, _, err := s.loadInstallation(ctx, strings.TrimSuffix(e.Name(), ".json"))
+	result := make([]Installation, 0, len(names))
+	for _, name := range names {
+		item, _, err := s.loadInstallation(ctx, strings.TrimSuffix(name, ".json"))
 		if err != nil {
 			return nil, err
 		}
@@ -411,12 +476,11 @@ func isCommitted(root, id string) (bool, error) {
 	} else if !os.IsNotExist(err) {
 		return false, err
 	}
-	if _, err := os.Stat(zipFile); err == nil {
-		return true, nil
-	} else if !os.IsNotExist(err) {
-		return false, err
+	_, err = os.Stat(zipFile)
+	if os.IsNotExist(err) {
+		return false, nil
 	}
-	return false, nil
+	return err == nil, err
 }
 
 func readBackupArchive(zipFile string) (backupManifest, map[string][]byte, error) {
@@ -428,31 +492,25 @@ func readBackupArchive(zipFile string) (backupManifest, map[string][]byte, error
 	if err != nil {
 		return backupManifest{}, nil, err
 	}
-	var manifest backupManifest
-	return manifest, files, json.Unmarshal(files["restore.json"], &manifest)
+	manifest, err := fromJSON[backupManifest](files["restore.json"])
+	return manifest, files, err
 }
 
 // Recover rolls back any interrupted apply recorded under resource-exchange/staging.
 func Recover(root string, registry *project.Registry) error {
-	dir := filepath.Join(root, "resource-exchange", "staging")
 	if err := portablepath.CheckPath(root, "resource-exchange/staging"); err != nil {
 		return err
 	}
-	entries, err := os.ReadDir(dir)
-	if os.IsNotExist(err) {
-		return nil
-	}
+	dir := filepath.Join(root, "resource-exchange", "staging")
+	names, err := readDirSuffix(dir, ".json")
 	if err != nil {
 		return err
 	}
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
-			continue
-		}
-		id := strings.TrimSuffix(entry.Name(), ".json")
+	for _, name := range names {
+		id := strings.TrimSuffix(name, ".json")
 		zipFile, err := uuidSubPath(root, "backups", id, ".zip")
 		if err != nil {
-			return fmt.Errorf("invalid staging marker %q", entry.Name())
+			return fmt.Errorf("invalid staging marker %q", name)
 		}
 		manifest, files, err := readBackupArchive(zipFile)
 		if err != nil {
@@ -484,7 +542,7 @@ func Recover(root string, registry *project.Registry) error {
 		}); err != nil {
 			return err
 		}
-		_ = os.Remove(filepath.Join(dir, entry.Name()))
+		_ = os.Remove(filepath.Join(dir, name))
 		_ = os.Remove(zipFile)
 		_ = localfs.SyncDirectory(dir)
 		slog.Info("resource_exchange_recovered", "operation", id)
@@ -499,22 +557,17 @@ func (s *Service) Backups(ctx context.Context, installationID string) ([]Backup,
 	if err := portablepath.CheckPath(s.root, "resource-exchange/backups"); err != nil {
 		return nil, err
 	}
-	entries, err := os.ReadDir(filepath.Join(s.root, "resource-exchange", "backups"))
-	if os.IsNotExist(err) {
-		return []Backup{}, nil
-	}
+	dir := filepath.Join(s.root, "resource-exchange", "backups")
+	names, err := readDirSuffix(dir, ".zip")
 	if err != nil {
 		return nil, err
 	}
 	result := []Backup{}
-	for _, e := range entries {
-		if e.IsDir() || filepath.Ext(e.Name()) != ".zip" {
+	for _, name := range names {
+		if _, err := s.ReadPlan(ctx, strings.TrimSuffix(name, ".zip")); err != nil {
 			continue
 		}
-		if _, err := s.ReadPlan(ctx, strings.TrimSuffix(e.Name(), ".zip")); err != nil {
-			continue
-		}
-		if manifest, _, err := readBackupArchive(filepath.Join(s.root, "resource-exchange", "backups", e.Name())); err == nil && manifest.InstallationID == installationID {
+		if manifest, _, err := readBackupArchive(filepath.Join(dir, name)); err == nil && manifest.InstallationID == installationID {
 			result = append(result, manifest.Backup)
 		}
 	}
@@ -551,10 +604,9 @@ func (s *Service) PlanRestore(ctx context.Context, id string) (Plan, error) {
 	if manifest.State != "committed" {
 		return Plan{}, fmt.Errorf("backup is not a committed installation")
 	}
-	plan := Plan{ID: uuid.NewString(), BackupID: id, ExpiresAt: time.Now().UTC().Add(time.Hour), Installation: original.Installation, Items: make([]PlanItem, 0, len(original.Items))}
-	for _, item := range original.Items {
-		item.Action = "restore"
-		plan.Items = append(plan.Items, item)
+	plan := Plan{ID: uuid.NewString(), BackupID: id, ExpiresAt: time.Now().UTC().Add(time.Hour), Installation: original.Installation, Items: slices.Clone(original.Items)}
+	for i := range plan.Items {
+		plan.Items[i].Action = "restore"
 	}
 	for _, entry := range manifest.Entries {
 		if entry.Target.ProjectID != "" && !entry.Existed && assetstore.IsRetained(entry.Target.Path) {
@@ -647,16 +699,24 @@ func (m *Market) fetch(ctx context.Context, registryURL string) (Catalog, error)
 	if len(raw) > maxCatalogBytes {
 		return Catalog{}, fmt.Errorf("catalog exceeds byte limit")
 	}
-	var catalog Catalog
-	if err := json.Unmarshal(raw, &catalog); err != nil {
+	catalog, err := fromJSON[Catalog](raw)
+	if err != nil {
 		return Catalog{}, err
 	}
 	return catalog, validateCatalog(catalog)
 }
 
+func parseHTTPSURL(raw string) (*url.URL, error) {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil {
+		return nil, fmt.Errorf("invalid HTTPS URL")
+	}
+	return u, nil
+}
+
 func validateSource(source Source) error {
-	u, err := url.Parse(source.URL)
-	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Fragment != "" {
+	u, err := parseHTTPSURL(source.URL)
+	if err != nil || u.Fragment != "" {
 		return fmt.Errorf("invalid HTTPS source")
 	}
 	if source.Path != "" {
@@ -720,8 +780,7 @@ func validateCatalog(catalog Catalog) error {
 			return fmt.Errorf("catalog cannot inject installation provenance")
 		}
 		if e.Cover != "" {
-			u, err := url.Parse(e.Cover)
-			if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || !slices.Contains([]string{".png", ".jpg", ".jpeg", ".webp"}, strings.ToLower(filepath.Ext(u.Path))) {
+			if u, err := parseHTTPSURL(e.Cover); err != nil || !slices.Contains([]string{".png", ".jpg", ".jpeg", ".webp"}, strings.ToLower(filepath.Ext(u.Path))) {
 				return fmt.Errorf("invalid cover URL or type")
 			}
 		}

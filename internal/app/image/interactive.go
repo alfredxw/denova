@@ -1,6 +1,7 @@
 package imageapp
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -18,10 +19,9 @@ import (
 )
 
 const (
-	interactiveImageToolName     = "generate_interactive_image"
-	interactiveImageSkill        = "interactive-image"
-	interactiveImageSourceAuto   = "auto"
-	interactiveImageSourceManual = "manual"
+	interactiveImageToolName   = "generate_interactive_image"
+	interactiveImageSkill      = "interactive-image"
+	interactiveImageSourceAuto = "auto"
 )
 
 type InteractiveGenerateResult struct {
@@ -53,7 +53,7 @@ func (s *Service) GenerateInteractiveImage(ctx context.Context, storyID string, 
 	if err != nil {
 		return InteractiveGenerateResult{}, err
 	}
-	source := interactiveImageSourceManual
+	source := "manual"
 	if strings.TrimSpace(req.Source) == interactiveImageSourceAuto {
 		source = interactiveImageSourceAuto
 	}
@@ -77,12 +77,11 @@ func (s *Service) GenerateInteractiveImage(ctx context.Context, storyID string, 
 	}
 
 	argsRaw, _ := json.Marshal(map[string]any{"command_id": req.CommandID, "source": source, "force": req.Force})
-	argsJSON := string(argsRaw)
 	appendEvent := func(status, result string) error {
 		pres := agenttool.UniformToolPresentation(agenttool.ToolPresentationInteractiveMedia)
 		return store.AppendTurnDisplayEvent(storyID, storyCtx.Snapshot.BranchID, turn.ID, interactive.DisplayEvent{
 			ID: eventID, Role: "tool_call", Content: interactiveImageToolName, Name: interactiveImageToolName,
-			Status: status, Args: argsJSON, Result: result, ToolPresentation: &pres,
+			Status: status, Args: string(argsRaw), Result: result, ToolPresentation: &pres,
 		})
 	}
 	appendErr := func(cause error) error {
@@ -96,7 +95,7 @@ func (s *Service) GenerateInteractiveImage(ctx context.Context, storyID string, 
 	}
 	appendSuccess := func(image *imageasset.InteractiveResult) error {
 		if image == nil {
-			return fmt.Errorf("image Agent returned no interactive image")
+			return errors.New("image Agent returned no interactive image")
 		}
 		raw, err := json.Marshal(image)
 		if err != nil {
@@ -106,10 +105,10 @@ func (s *Service) GenerateInteractiveImage(ctx context.Context, storyID string, 
 	}
 
 	preset := loadImagePreset(runtime.Config.DataDir(), storyCtx.Meta.ImageSettings.PresetID)
-	altTitle := firstNonEmpty(storyCtx.Meta.Title, "互动图像")
-	altText := altTitle + " 互动图像"
-	if turnIndex >= 0 {
-		altText = fmt.Sprintf("%s 第 %d 轮互动图像", altTitle, turnIndex+1)
+	altTitle := cmp.Or(strings.TrimSpace(storyCtx.Meta.Title), "互动图像")
+	altText := fmt.Sprintf("%s 第 %d 轮互动图像", altTitle, turnIndex+1)
+	if turnIndex < 0 {
+		altText = altTitle + " 互动图像"
 	}
 	result, err := s.generateWithAgentUsingHooks(runtime, AgentGenerateRequest{
 		CommandID: req.CommandID, Purpose: "interactive_image",
@@ -124,13 +123,10 @@ func (s *Service) GenerateInteractiveImage(ctx context.Context, storyID string, 
 		if errors.Is(err, apptask.ErrCommandConflict) {
 			return InteractiveGenerateResult{}, err
 		}
-		if runtime.Context().Err() != nil {
-			err = runtime.Context().Err()
-		}
-		return InteractiveGenerateResult{}, appendErr(err)
+		return InteractiveGenerateResult{}, appendErr(cmp.Or(runtime.Context().Err(), err))
 	}
 	if result.InteractiveImage == nil {
-		return InteractiveGenerateResult{}, appendErr(fmt.Errorf("image Agent returned no interactive image"))
+		return InteractiveGenerateResult{}, appendErr(errors.New("image Agent returned no interactive image"))
 	}
 	if err := runtime.Context().Err(); err != nil {
 		return InteractiveGenerateResult{}, fmt.Errorf("%w: %v", ErrExecution, err)
@@ -144,7 +140,7 @@ func (s *Service) GenerateInteractiveImage(ctx context.Context, storyID string, 
 func interactiveImageTargetTurn(turns []interactive.TurnEvent, turnID string) (interactive.TurnEvent, int, error) {
 	if turnID = strings.TrimSpace(turnID); turnID == "" {
 		if len(turns) == 0 {
-			return interactive.TurnEvent{}, -1, fmt.Errorf("interactive image target turn is required")
+			return interactive.TurnEvent{}, -1, errors.New("interactive image target turn is required")
 		}
 		return turns[len(turns)-1], len(turns) - 1, nil
 	}
@@ -163,9 +159,7 @@ func shouldGenerateInteractiveImage(settings interactive.StoryImageSettings, tur
 	if settings.Mode == "every_turn" {
 		settings.Mode, settings.IntervalTurns = interactive.StoryImageModeInterval, 1
 	}
-	if settings.Mode == "" {
-		settings.Mode = interactive.StoryImageModeManual
-	}
+	settings.Mode = cmp.Or(settings.Mode, interactive.StoryImageModeManual)
 	if settings.IntervalTurns <= 0 {
 		settings.IntervalTurns = 3
 	}
@@ -199,7 +193,7 @@ func interactiveImageCommandProjection(events []interactive.DisplayEvent, eventI
 				return nil, true, fmt.Errorf("decode interactive image display result: %w", err)
 			}
 			if strings.TrimSpace(img.ImagePath) == "" {
-				return nil, true, fmt.Errorf("interactive image display result has no image path")
+				return nil, true, errors.New("interactive image display result has no image path")
 			}
 			return &img, true, nil
 		case "error":
@@ -207,7 +201,7 @@ func interactiveImageCommandProjection(events []interactive.DisplayEvent, eventI
 				Error string `json:"error"`
 			}
 			_ = json.Unmarshal([]byte(ev.Result), &p)
-			return nil, true, errors.New(firstNonEmpty(p.Error, "interactive image generation failed"))
+			return nil, true, errors.New(cmp.Or(strings.TrimSpace(p.Error), "interactive image generation failed"))
 		}
 		return nil, false, nil
 	}
@@ -215,7 +209,7 @@ func interactiveImageCommandProjection(events []interactive.DisplayEvent, eventI
 }
 
 func loadImagePreset(novaDir, id string) imagepreset.Preset {
-	presetID := firstNonEmpty(imagepreset.NormalizeID(id), imagepreset.DefaultID)
+	presetID := cmp.Or(imagepreset.NormalizeID(id), imagepreset.DefaultID)
 	if strings.TrimSpace(novaDir) == "" {
 		return imagepreset.DefaultPreset()
 	}
@@ -232,13 +226,12 @@ func interactiveImageSystemPrompt(preset imagepreset.Preset) string {
 	sb.WriteString("This request is for an interactive-story image. Generate exactly one image from events already established in the interactive turns. Do not reveal future plot or rewrite the narrative prose.")
 	if sys := strings.TrimSpace(preset.PromptForTargets(imagepreset.TargetAgentSystem)); sys != "" {
 		sb.WriteString("\n\n## Image Preset\n\n")
-		if v := limitInteractiveImageRunes(preset.ID, 120); v != "" {
-			fmt.Fprintf(&sb, "- ID: %s\n", v)
+		for _, kv := range [][2]string{{"ID", limitRunes(preset.ID, 120)}, {"Name", limitRunes(preset.Name, 120)}} {
+			if kv[1] != "" {
+				fmt.Fprintf(&sb, "- %s: %s\n", kv[0], kv[1])
+			}
 		}
-		if v := limitInteractiveImageRunes(preset.Name, 120); v != "" {
-			fmt.Fprintf(&sb, "- Name: %s\n", v)
-		}
-		sb.WriteString("\n" + limitInteractiveImageRunes(sys, imagepreset.MaxPromptChars))
+		sb.WriteString("\n" + limitRunes(sys, imagepreset.MaxPromptChars))
 	}
 	return sb.String()
 }
@@ -246,29 +239,27 @@ func interactiveImageSystemPrompt(preset imagepreset.Preset) string {
 func interactiveImageSourceContext(meta interactive.StoryMeta, turns []interactive.TurnEvent, turnIndex int) string {
 	var sb strings.Builder
 	for _, kv := range [][2]string{{"Story title", meta.Title}, {"Story origin", meta.Origin}, {"Narrative style", meta.StoryTellerID}} {
-		if v := limitInteractiveImageRunes(kv[1], 600); v != "" {
+		if v := limitRunes(kv[1], 600); v != "" {
 			fmt.Fprintf(&sb, "- %s: %s\n", kv[0], v)
 		}
 	}
 	if start := max(turnIndex-2, 0); start < turnIndex {
 		sb.WriteString("\n## Preceding Turns\n\n")
 		for i := start; i < turnIndex; i++ {
-			fmt.Fprintf(&sb, "### Turn %d\nUser: %s\nNarrative: %s\n\n", i+1, limitInteractiveImageRunes(turns[i].User, 600), limitInteractiveImageRunes(turns[i].Narrative, 1200))
+			fmt.Fprintf(&sb, "### Turn %d\nUser: %s\nNarrative: %s\n\n", i+1, limitRunes(turns[i].User, 600), limitRunes(turns[i].Narrative, 1200))
 		}
 	}
 	if turnIndex >= 0 && turnIndex < len(turns) {
 		turn := turns[turnIndex]
-		fmt.Fprintf(&sb, "\n## Current Turn\n\nUser: %s\n\nNarrative: %s\n", limitInteractiveImageRunes(turn.User, 800), limitInteractiveImageRunes(turn.Narrative, 2400))
+		fmt.Fprintf(&sb, "\n## Current Turn\n\nUser: %s\n\nNarrative: %s\n", limitRunes(turn.User, 800), limitRunes(turn.Narrative, 2400))
 	}
 	return strings.TrimSpace(sb.String())
 }
 
-func limitInteractiveImageRunes(value string, limit int) string {
-	if value = strings.TrimSpace(value); limit <= 0 || value == "" {
-		return ""
-	}
+func limitRunes(value string, limit int) string {
+	value = strings.TrimSpace(value)
 	if runes := []rune(value); len(runes) > limit {
-		return string(runes[:limit])
+		return string(runes[:max(limit, 0)])
 	}
 	return value
 }

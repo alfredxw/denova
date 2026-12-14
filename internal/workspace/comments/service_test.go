@@ -10,27 +10,18 @@ func TestCommentsCRUDConsumeIdempotencyAndReload(t *testing.T) {
 	}
 	t.Cleanup(func() { ForgetStore(stateRoot) })
 
-	content := "First line\nSecond target line\n"
-	rev := "sha256:0123456789abcdef"
+	snap := &Snapshot{Content: "First line\nSecond target line\n", Revision: "sha256:0123456789abcdef"}
 	created, err := store.Add(AddRequest{
-		Target: Target{Kind: TargetKindFile, Path: "chapters/ch01.md"},
-		Body:   "Tighten wording",
-		Anchor: Anchor{
-			Kind: AnchorKindTextRange, Encoding: AnchorEncodingUTF8, ContentSHA256: rev,
-			Start: len("First line\nSecond "), End: len("First line\nSecond target"),
-			Quote: "target", Prefix: "Second ", Suffix: " line\n",
-		},
-	}, &Snapshot{Content: content, Revision: rev})
+		Target: Target{Kind: TargetKindFile, Path: "chapters/ch01.md"}, Body: "Tighten wording",
+		Anchor: Anchor{Kind: AnchorKindTextRange, Encoding: AnchorEncodingUTF8, ContentSHA256: snap.Revision, Start: len("First line\nSecond "), End: len("First line\nSecond target"), Quote: "target", Prefix: "Second ", Suffix: " line\n"},
+	}, snap)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.Update(created.ID, "Tighten phrasing"); err != nil {
 		t.Fatal(err)
 	}
-	extra, err := store.Add(AddRequest{
-		Target: Target{Kind: TargetKindFile, Path: "chapters/ch01.md"},
-		Body:   "Drop me",
-	}, &Snapshot{Content: content, Revision: rev})
+	extra, err := store.Add(AddRequest{Target: Target{Kind: TargetKindFile, Path: "chapters/ch01.md"}, Body: "Drop me"}, snap)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -40,7 +31,6 @@ func TestCommentsCRUDConsumeIdempotencyAndReload(t *testing.T) {
 	if pending := store.List(Filter{}); len(pending) != 1 || pending[0].Body != "Tighten phrasing" {
 		t.Fatalf("pending = %#v", pending)
 	}
-
 	if err := store.Consume([]string{created.ID}, "effect-1"); err != nil {
 		t.Fatalf("first consume: %v", err)
 	}
@@ -50,7 +40,6 @@ func TestCommentsCRUDConsumeIdempotencyAndReload(t *testing.T) {
 	if err := store.Consume([]string{created.ID}, "effect-2"); err == nil {
 		t.Fatal("expected conflict on mismatched effectID")
 	}
-
 	ForgetStore(stateRoot)
 	reloaded, err := ForStore(stateRoot)
 	if err != nil {

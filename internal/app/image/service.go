@@ -64,19 +64,12 @@ func (r *Runtime) Release() {
 	}
 }
 
-func (r *Runtime) requireAgentAdapters() error {
-	if r == nil || r.BookState == nil || r.BookService == nil || r.ExecutionRuntime == nil {
-		return fmt.Errorf("image Agent workspace runtime is incomplete")
-	}
-	return nil
-}
-
 type Host interface {
 	AcquireImageRuntime(context.Context, string) (*Runtime, error)
 	AcquireProjectImageRuntime(context.Context, string) (*Runtime, error)
+	ImageConfigSnapshot() config.Config
 }
 
-type ConfigHost interface{ ImageConfigSnapshot() config.Config }
 type Service struct{ host Host }
 
 func NewService(host Host) *Service { return &Service{host: host} }
@@ -123,36 +116,19 @@ type PingResult struct {
 	Model     string `json:"model"`
 }
 
-type ProviderRequestError struct{ cause error }
+type providerRequestError struct{ cause error }
 
-func (err *ProviderRequestError) Error() string {
+func (err *providerRequestError) Error() string {
 	if err == nil || err.cause == nil {
 		return "image provider request failed"
 	}
 	return err.cause.Error()
 }
-
-func (err *ProviderRequestError) Unwrap() error {
-	if err == nil {
-		return nil
-	}
-	return err.cause
-}
+func (err *providerRequestError) Unwrap() error { return err.cause }
 
 func IsProviderRequestError(err error) bool {
-	var target *ProviderRequestError
+	var target *providerRequestError
 	return errors.As(err, &target)
-}
-
-func (s *Service) configSnapshot() (config.Config, error) {
-	if s == nil || s.host == nil {
-		return config.Config{}, fmt.Errorf("image service host is unavailable")
-	}
-	host, ok := s.host.(ConfigHost)
-	if !ok {
-		return config.Config{}, fmt.Errorf("configuration snapshot is unavailable")
-	}
-	return host.ImageConfigSnapshot(), nil
 }
 
 func (s *Service) Generate(ctx context.Context, request imagegen.GenerateRequest) (GenerateResult, error) {
@@ -165,9 +141,6 @@ func (s *Service) Generate(ctx context.Context, request imagegen.GenerateRequest
 	if err != nil {
 		return GenerateResult{}, err
 	}
-	if err := runtime.Context().Err(); err != nil {
-		return GenerateResult{}, err
-	}
 	saved := GenerateResult{
 		ProfileID: result.ProfileID, Provider: result.Provider, Model: result.Model,
 		Created: result.Created, Size: result.Size, Quality: result.Quality,
@@ -176,7 +149,7 @@ func (s *Service) Generate(ctx context.Context, request imagegen.GenerateRequest
 	}
 	for _, img := range result.Images {
 		if img.Extension == "" {
-			return GenerateResult{}, fmt.Errorf("cannot save an image with an unknown format")
+			return GenerateResult{}, errors.New("cannot save an image with an unknown format")
 		}
 		if err := runtime.Context().Err(); err != nil {
 			return GenerateResult{}, err
@@ -197,65 +170,64 @@ func (s *Service) Generate(ctx context.Context, request imagegen.GenerateRequest
 	return saved, nil
 }
 
-func (s *Service) Ping(ctx context.Context, endpoint config.ImageAPIEndpointSettings, profile config.ImageAPIProfileSettings) (PingResult, error) {
-	snapshot, err := s.configSnapshot()
-	if err != nil {
-		return PingResult{}, fmt.Errorf("image ping: %w", err)
+func (s *Service) resolveDraftProfile(endpoint config.ImageAPIEndpointSettings, profile config.ImageAPIProfileSettings, comfyOnly bool) (config.ResolvedImageAPIProfile, error) {
+	if s == nil || s.host == nil {
+		return config.ResolvedImageAPIProfile{}, errors.New("image service host is unavailable")
 	}
-	resolved, err := config.ResolveImageAPIProfileEndpointDraft(&snapshot, endpoint, profile)
-	if err != nil {
-		return PingResult{}, fmt.Errorf("image ping: %w", err)
-	}
-	const id = "__image_ping__"
-	validationCfg := config.Config{
-		DefaultImageAPIProfileID: id,
-		ImageAPIEndpoints:        []config.ImageAPIEndpointSettings{{ID: id, Name: endpoint.Name, Provider: resolved.Provider, Protocol: resolved.Protocol, APIKey: resolved.APIKey, BaseURL: resolved.BaseURL, Headers: resolved.Headers}},
-		ImageAPIProfiles:         []config.ImageAPIProfileSettings{{ID: id, Name: resolved.Name, EndpointID: id, Model: resolved.Model, DefaultSize: resolved.Size, DefaultAspectRatio: resolved.AspectRatio, DefaultResolution: resolved.Resolution, DefaultQuality: resolved.Quality, DefaultOutputFormat: resolved.OutputFormat, ComfyUI: &resolved.ComfyUI}},
-	}
-	started := time.Now()
-	if _, err = imagegen.NewService().Generate(ctx, &validationCfg, imagegen.GenerateRequest{ProfileID: id, Prompt: "A plain white square on a plain white background.", N: 1}); err != nil {
-		return PingResult{}, &ProviderRequestError{cause: fmt.Errorf("image ping: %w", err)}
-	}
-	return PingResult{OK: true, LatencyMS: time.Since(started).Milliseconds(), ProfileID: resolved.ProfileID, Provider: resolved.Provider, BaseURL: resolved.BaseURL, Model: resolved.Model}, nil
-}
-
-func (s *Service) DiscoverComfyUIWorkflows(ctx context.Context, endpoint config.ImageAPIEndpointSettings, profile config.ImageAPIProfileSettings) (imagegen.ComfyUIWorkflowCatalog, error) {
-	resolved, err := s.resolveComfyUIConnection(endpoint, profile)
-	if err != nil {
-		return imagegen.ComfyUIWorkflowCatalog{}, fmt.Errorf("discover ComfyUI workflows: %w", err)
-	}
-	catalog, err := imagegen.NewComfyUIAdapter(nil).DiscoverWorkflows(ctx, resolved)
-	if err != nil {
-		return imagegen.ComfyUIWorkflowCatalog{}, &ProviderRequestError{cause: fmt.Errorf("discover ComfyUI workflows: %w", err)}
-	}
-	slog.InfoContext(ctx, fmt.Sprintf("[image-comfyui] discovered saved workflows profile_id=%s count=%d", resolved.ProfileID, len(catalog.Workflows)))
-	return catalog, nil
-}
-
-func (s *Service) LoadComfyUIWorkflow(ctx context.Context, endpoint config.ImageAPIEndpointSettings, profile config.ImageAPIProfileSettings, workflowPath string) (imagegen.ComfyUIWorkflowSnapshot, error) {
-	resolved, err := s.resolveComfyUIConnection(endpoint, profile)
-	if err != nil {
-		return imagegen.ComfyUIWorkflowSnapshot{}, fmt.Errorf("load ComfyUI workflow: %w", err)
-	}
-	snapshot, err := imagegen.NewComfyUIAdapter(nil).LoadWorkflow(ctx, resolved, strings.TrimSpace(workflowPath))
-	if err != nil {
-		return imagegen.ComfyUIWorkflowSnapshot{}, &ProviderRequestError{cause: fmt.Errorf("load ComfyUI workflow: %w", err)}
-	}
-	slog.InfoContext(ctx, fmt.Sprintf("[image-comfyui] loaded workflow snapshot profile_id=%s workflow_id=%s prompt_candidates=%d", resolved.ProfileID, snapshot.WorkflowID, len(snapshot.Candidates.Prompt)))
-	return snapshot, nil
-}
-
-func (s *Service) resolveComfyUIConnection(endpoint config.ImageAPIEndpointSettings, profile config.ImageAPIProfileSettings) (config.ResolvedImageAPIProfile, error) {
-	snapshot, err := s.configSnapshot()
-	if err != nil {
-		return config.ResolvedImageAPIProfile{}, err
+	snapshot := s.host.ImageConfigSnapshot()
+	if !comfyOnly {
+		return config.ResolveImageAPIProfileEndpointDraft(&snapshot, endpoint, profile)
 	}
 	resolved, err := config.ResolveImageAPIConnectionEndpointDraft(&snapshot, endpoint, profile)
 	if err != nil {
 		return config.ResolvedImageAPIProfile{}, err
 	}
 	if resolved.Protocol != config.ImageProtocolComfyUI {
-		return config.ResolvedImageAPIProfile{}, fmt.Errorf("image profile does not use the ComfyUI workflow protocol")
+		return config.ResolvedImageAPIProfile{}, errors.New("image profile does not use the ComfyUI workflow protocol")
 	}
 	return resolved, nil
+}
+
+func (s *Service) Ping(ctx context.Context, endpoint config.ImageAPIEndpointSettings, profile config.ImageAPIProfileSettings) (PingResult, error) {
+	resolved, err := s.resolveDraftProfile(endpoint, profile, false)
+	if err != nil {
+		return PingResult{}, fmt.Errorf("image ping: %w", err)
+	}
+	const id = "__image_ping__"
+	cfg := config.Config{
+		DefaultImageAPIProfileID: id,
+		ImageAPIEndpoints:        []config.ImageAPIEndpointSettings{{ID: id, Name: endpoint.Name, Provider: resolved.Provider, Protocol: resolved.Protocol, APIKey: resolved.APIKey, BaseURL: resolved.BaseURL, Headers: resolved.Headers}},
+		ImageAPIProfiles:         []config.ImageAPIProfileSettings{{ID: id, Name: resolved.Name, EndpointID: id, Model: resolved.Model, DefaultSize: resolved.Size, DefaultAspectRatio: resolved.AspectRatio, DefaultResolution: resolved.Resolution, DefaultQuality: resolved.Quality, DefaultOutputFormat: resolved.OutputFormat, ComfyUI: &resolved.ComfyUI}},
+	}
+	started := time.Now()
+	if _, err = imagegen.NewService().Generate(ctx, &cfg, imagegen.GenerateRequest{ProfileID: id, Prompt: "A plain white square on a plain white background.", N: 1}); err != nil {
+		return PingResult{}, &providerRequestError{cause: fmt.Errorf("image ping: %w", err)}
+	}
+	return PingResult{OK: true, LatencyMS: time.Since(started).Milliseconds(), ProfileID: resolved.ProfileID, Provider: resolved.Provider, BaseURL: resolved.BaseURL, Model: resolved.Model}, nil
+}
+
+func (s *Service) DiscoverComfyUIWorkflows(ctx context.Context, endpoint config.ImageAPIEndpointSettings, profile config.ImageAPIProfileSettings) (imagegen.ComfyUIWorkflowCatalog, error) {
+	resolved, err := s.resolveDraftProfile(endpoint, profile, true)
+	if err != nil {
+		return imagegen.ComfyUIWorkflowCatalog{}, fmt.Errorf("discover ComfyUI workflows: %w", err)
+	}
+	catalog, err := imagegen.NewComfyUIAdapter(nil).DiscoverWorkflows(ctx, resolved)
+	if err != nil {
+		return imagegen.ComfyUIWorkflowCatalog{}, &providerRequestError{cause: fmt.Errorf("discover ComfyUI workflows: %w", err)}
+	}
+	slog.InfoContext(ctx, fmt.Sprintf("[image-comfyui] discovered saved workflows profile_id=%s count=%d", resolved.ProfileID, len(catalog.Workflows)))
+	return catalog, nil
+}
+
+func (s *Service) LoadComfyUIWorkflow(ctx context.Context, endpoint config.ImageAPIEndpointSettings, profile config.ImageAPIProfileSettings, workflowPath string) (imagegen.ComfyUIWorkflowSnapshot, error) {
+	resolved, err := s.resolveDraftProfile(endpoint, profile, true)
+	if err != nil {
+		return imagegen.ComfyUIWorkflowSnapshot{}, fmt.Errorf("load ComfyUI workflow: %w", err)
+	}
+	snapshot, err := imagegen.NewComfyUIAdapter(nil).LoadWorkflow(ctx, resolved, strings.TrimSpace(workflowPath))
+	if err != nil {
+		return imagegen.ComfyUIWorkflowSnapshot{}, &providerRequestError{cause: fmt.Errorf("load ComfyUI workflow: %w", err)}
+	}
+	slog.InfoContext(ctx, fmt.Sprintf("[image-comfyui] loaded workflow snapshot profile_id=%s workflow_id=%s prompt_candidates=%d", resolved.ProfileID, snapshot.WorkflowID, len(snapshot.Candidates.Prompt)))
+	return snapshot, nil
 }

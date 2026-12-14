@@ -93,14 +93,10 @@ func (r *updateReview) validate() error {
 }
 
 func (r *updateReview) confirmDuplicate(name string) (ImportDuplicate, bool) {
-	if r.confirm != nil {
-		for _, dup := range r.confirm.Duplicates {
-			if dup.Name == name {
-				return dup, true
-			}
-		}
+	if r.confirm == nil {
+		return ImportDuplicate{}, false
 	}
-	return ImportDuplicate{}, false
+	return findBy(r.confirm.Duplicates, func(d ImportDuplicate) bool { return d.Name == name })
 }
 
 func reviewedSource(candidate PackagePreview) string {
@@ -108,9 +104,9 @@ func reviewedSource(candidate PackagePreview) string {
 		Resource
 		Digest string
 	}
-	resources := make([]entry, 0, len(candidate.Resources))
-	for _, r := range candidate.Resources {
-		resources = append(resources, entry{r.Resource, r.Digest})
+	resources := make([]entry, len(candidate.Resources))
+	for i, r := range candidate.Resources {
+		resources[i] = entry{r.Resource, r.Digest}
 	}
 	slices.SortFunc(resources, func(a, b entry) int { return strings.Compare(a.ID, b.ID) })
 	raw, _ := json.Marshal(struct {
@@ -140,8 +136,8 @@ func (s *Service) ReadPlan(ctx context.Context, id string) (Plan, error) {
 	if err != nil {
 		return Plan{}, err
 	}
-	var plan Plan
-	if err := json.Unmarshal(snap.Content, &plan); err != nil {
+	plan, err := fromJSON[Plan](snap.Content)
+	if err != nil {
 		return Plan{}, err
 	}
 	if plan.ID != id {
@@ -166,15 +162,10 @@ func (s *Service) DiscardPlan(id string) error {
 func (s *Service) Plan(ctx context.Context, request PlanRequest) (Plan, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	preview, dir, err := s.loadPreview(request.PreviewID)
+	preview, candidate, dir, err := s.loadCandidate(request.PreviewID, request.CandidateID)
 	if err != nil {
 		return Plan{}, err
 	}
-	idx := slices.IndexFunc(preview.Candidates, func(it PackagePreview) bool { return it.ID == request.CandidateID })
-	if idx < 0 {
-		return Plan{}, fmt.Errorf("package candidate not found")
-	}
-	candidate := preview.Candidates[idx]
 	selected, err := selectResources(candidate.Resources, request.Resources)
 	if err != nil {
 		return Plan{}, err
@@ -236,10 +227,7 @@ func (s *Service) Plan(ctx context.Context, request PlanRequest) (Plan, error) {
 			}
 		}
 	}
-	oldBindings := make(map[string]Binding, len(old.Bindings))
-	for _, b := range old.Bindings {
-		oldBindings[b.ResourceID] = b
-	}
+	oldBindings := indexBy(old.Bindings, func(b Binding) string { return b.ResourceID })
 
 	// Pass 1: resolve identities and reference mappings independently of order.
 	for _, res := range selected {
@@ -249,14 +237,10 @@ func (s *Service) Plan(ctx context.Context, request PlanRequest) (Plan, error) {
 		}
 		refs[res.Kind+":"+res.ID], refs[res.Kind+":"+res.Path] = local.ID, local.ID
 		if !isDirKind(res.Kind) && res.Kind != "project.cover" && res.Kind != "project.creator" && res.Kind != "style.reference" {
-			raw, err := os.ReadFile(filepath.Join(dir, "files", filepath.FromSlash(res.Path)))
-			if err != nil {
-				return Plan{}, err
-			}
-			var identity struct {
+			identity, err := readJSONFile[struct {
 				ID string `json:"id"`
-			}
-			if err := json.Unmarshal(raw, &identity); err != nil {
+			}](previewFile(dir, res.Path))
+			if err != nil {
 				return Plan{}, err
 			}
 			if identity.ID != "" {
@@ -298,7 +282,7 @@ func (s *Service) Plan(ctx context.Context, request PlanRequest) (Plan, error) {
 			}
 			continue
 		}
-		location := filepath.Join(dir, "files", filepath.FromSlash(res.Path))
+		location := previewFile(dir, res.Path)
 		if res.Extension != nil {
 			if prev, ok := oldBindings[res.ID]; ok && prev.Ownership == "owned" {
 				if err := s.reviewExtension(prev, b, &plan.Items[i], review); err != nil {
@@ -314,34 +298,11 @@ func (s *Service) Plan(ctx context.Context, request PlanRequest) (Plan, error) {
 			continue
 		}
 		if res.Kind == "skill" {
-			files, err := readFiles(location)
+			tList, err := stageSkill(location, res.Name, b.Local, oldBindings[res.ID].Baseline, staged)
 			if err != nil {
 				return Plan{}, err
 			}
-			delete(files, ".denova-source.json")
-			if b.Local.ID != res.Name {
-				renamed, err := skills.RenameDocument(string(files["SKILL.md"]), b.Local.ID)
-				if err != nil {
-					return Plan{}, err
-				}
-				files["SKILL.md"] = []byte(renamed)
-			}
-			if _, ok := files["SKILL.md"]; !ok {
-				return Plan{}, fmt.Errorf("Skill resource must point at its SKILL.md directory")
-			}
-			prefix := path.Join("skills", b.Local.ID)
-			for name, content := range files {
-				t := FileTarget{ProjectID: b.Local.ProjectID, Path: path.Join(prefix, name)}
-				staged[t], targets[res.ID] = content, append(targets[res.ID], t)
-			}
-			if oldB, ok := oldBindings[res.ID]; ok {
-				for name := range oldB.Baseline {
-					t := FileTarget{ProjectID: b.Local.ProjectID, Path: name}
-					if _, exists := staged[t]; !exists {
-						targets[res.ID], staged[t] = append(targets[res.ID], t), nil
-					}
-				}
-			}
+			targets[res.ID] = tList
 		} else {
 			raw, err := os.ReadFile(location)
 			if err != nil {
@@ -363,11 +324,13 @@ func (s *Service) Plan(ctx context.Context, request PlanRequest) (Plan, error) {
 			}
 			targets[res.ID] = append(targets[res.ID], t)
 		}
+		snaps := make(map[FileTarget]revisionfile.Snapshot, len(targets[res.ID]))
 		for _, t := range targets[res.ID] {
 			snap, err := s.snapshot(ctx, t)
 			if err != nil {
 				return Plan{}, err
 			}
+			snaps[t] = snap
 			if _, ok := expected[t]; !ok {
 				expected[t] = snap.Revision
 			}
@@ -386,7 +349,7 @@ func (s *Service) Plan(ctx context.Context, request PlanRequest) (Plan, error) {
 		}
 		if prev, ok := oldBindings[res.ID]; ok {
 			if collectionPath(res.Kind) == "" {
-				if err := s.reviewFiles(ctx, prev, b, &plan.Items[i], targets[res.ID], staged, expected, review, &plan); err != nil {
+				if err := s.reviewFiles(prev, b, &plan.Items[i], targets[res.ID], snaps, staged, expected, review, &plan); err != nil {
 					return Plan{}, err
 				}
 			} else if review.pending(res.ID) {
@@ -433,10 +396,7 @@ func (s *Service) Plan(ctx context.Context, request PlanRequest) (Plan, error) {
 	}
 	recTarget := installationTarget(installation.ID)
 	staged[recTarget], expected[recTarget] = record, recordRevision
-	keys := make([]FileTarget, 0, len(staged))
-	for k := range staged {
-		keys = append(keys, k)
-	}
+	keys := slices.Collect(maps.Keys(staged))
 	slices.SortFunc(keys, func(a, b FileTarget) int { return strings.Compare(a.ProjectID+"/"+a.Path, b.ProjectID+"/"+b.Path) })
 	for _, k := range keys {
 		plan.Changes = append(plan.Changes, fileChange{Target: k, Expected: expected[k], After: staged[k], Delete: staged[k] == nil})
@@ -444,10 +404,42 @@ func (s *Service) Plan(ctx context.Context, request PlanRequest) (Plan, error) {
 	return s.savePlan(ctx, plan)
 }
 
+func stageSkill(location, origName string, local LocalRef, oldBaseline map[string]string, staged map[FileTarget][]byte) ([]FileTarget, error) {
+	files, err := readFiles(location)
+	if err != nil {
+		return nil, err
+	}
+	delete(files, ".denova-source.json")
+	if local.ID != origName {
+		renamed, err := skills.RenameDocument(string(files["SKILL.md"]), local.ID)
+		if err != nil {
+			return nil, err
+		}
+		files["SKILL.md"] = []byte(renamed)
+	}
+	if _, ok := files["SKILL.md"]; !ok {
+		return nil, fmt.Errorf("Skill resource must point at its SKILL.md directory")
+	}
+	var out []FileTarget
+	prefix := path.Join("skills", local.ID)
+	for name, content := range files {
+		t := FileTarget{ProjectID: local.ProjectID, Path: path.Join(prefix, name)}
+		staged[t], out = content, append(out, t)
+	}
+	for name := range oldBaseline {
+		t := FileTarget{ProjectID: local.ProjectID, Path: name}
+		if _, exists := staged[t]; !exists {
+			staged[t], out = nil, append(out, t)
+		}
+	}
+	return out, nil
+}
+
 func (s *Service) resolvePlanIdentity(ctx context.Context, res PreviewResource, req PlanRequest, inst, old Installation, oldBindings map[string]Binding, all []Installation, localOwners map[LocalRef]string, selectedLocals map[LocalRef]bool) (LocalRef, string, string, map[string]string, error) {
+	spec := kindSpecs[res.Kind]
 	local, ownership, action := LocalRef{Kind: res.Kind, Scope: "global", ID: uuid.NewString()}, "owned", "create"
-	switch res.Kind {
-	case "skill":
+	switch {
+	case res.Kind == "skill":
 		if local.Scope = firstNonEmpty(req.SkillScope, "user"); local.Scope != "user" && local.Scope != "workspace" {
 			return local, "", "", nil, fmt.Errorf("invalid Skill scope")
 		}
@@ -457,16 +449,11 @@ func (s *Service) resolvePlanIdentity(ctx context.Context, res PreviewResource, 
 		if local.Scope == "workspace" {
 			local.ProjectID = inst.ProjectID
 		}
-	case "style.reference":
+	case res.Kind == "style.reference":
 		local.ID += ".md"
-	case "lore.collection", "game.openings", "project.cover", "project.creator":
-		if res.Kind == "project.cover" {
-			local.ID = "cover"
-		} else if res.Kind == "project.creator" {
-			local.ID = "creator"
-		}
-		local.Scope, local.ProjectID = "project", inst.ProjectID
-	case "extension.plugin", "extension.game":
+	case spec.scope == "project":
+		local.ID, local.Scope, local.ProjectID = firstNonEmpty(spec.fixedID, local.ID), "project", inst.ProjectID
+	case res.Extension != nil:
 		local.ID = res.Extension.Manifest.ID
 	}
 	if b, ok := oldBindings[res.ID]; ok {
@@ -505,21 +492,21 @@ func (s *Service) resolvePlanIdentity(ctx context.Context, res PreviewResource, 
 		return local, "", "", nil, ErrResourceOwned
 	}
 	if res.Extension != nil {
-		items, err := s.platform.List(res.Extension.Kind)
+		ext, found, err := s.findExtension(res.Extension.Kind, local.ID)
 		if err != nil {
 			return local, "", "", nil, err
 		}
-		at, owner := slices.IndexFunc(items, func(it platform.Installed) bool { return it.ID == local.ID && !it.Removed }), localOwners[local]
+		owner := localOwners[local]
 		switch {
 		case ownership == "reference":
-			if at < 0 || items[at].CurrentRelease != res.Extension.Digest || !items[at].Enabled {
+			if !found || ext.CurrentRelease != res.Extension.Digest || !ext.Enabled {
 				return local, "", "", nil, ErrReferenceChanged
 			}
 			action = "reference"
-		case at >= 0 && old.ID == "":
+		case found && old.ID == "":
 			if owner == "" {
 				action = "update"
-			} else if items[at].CurrentRelease != res.Extension.Digest || !items[at].Enabled {
+			} else if ext.CurrentRelease != res.Extension.Digest || !ext.Enabled {
 				return local, "", "", nil, fmt.Errorf("extension identity already exists with different content or state: %s", local.ID)
 			} else {
 				ownership, action = "reference", "reference"
@@ -582,22 +569,12 @@ func (s *Service) sharedImport(ctx context.Context, local LocalRef, res PreviewR
 	}
 	if existing := occupied[strings.ToLower(local.ID)]; existing != "" && choice != "copy" {
 		local.ID = existing
-		loc, err := resolveTarget(s.root, s.registry, FileTarget{Path: path.Join("skills", existing)})
+		baseline, exists, err := s.readSkillBaseline("", existing)
 		if err != nil {
 			return local, nil, false, err
 		}
-		files, err := readFiles(loc)
-		if err != nil {
-			return local, nil, false, err
-		}
-		if _, ok := files["SKILL.md"]; !ok {
+		if !exists || baseline[path.Join("skills", existing, "SKILL.md")] == "" {
 			return local, nil, false, ErrSkillExists
-		}
-		baseline := map[string]string{}
-		for name, raw := range files {
-			if !strings.HasPrefix(name, ".denova-locks/") {
-				baseline[path.Join("skills", existing, name)] = revisionfile.Revision(raw)
-			}
 		}
 		return local, baseline, true, nil
 	}
@@ -612,13 +589,10 @@ func (s *Service) sharedImport(ctx context.Context, local LocalRef, res PreviewR
 	return local, nil, false, nil
 }
 
-func (s *Service) reviewFiles(ctx context.Context, old Binding, next *Binding, item *PlanItem, targets []FileTarget, staged map[FileTarget][]byte, expected map[FileTarget]string, review *updateReview, plan *Plan) error {
+func (s *Service) reviewFiles(old Binding, next *Binding, item *PlanItem, targets []FileTarget, snaps map[FileTarget]revisionfile.Snapshot, staged map[FileTarget][]byte, expected map[FileTarget]string, review *updateReview, plan *Plan) error {
 	current, incoming := map[string]string{}, map[string]string{}
 	for _, t := range targets {
-		snap, err := s.snapshot(ctx, t)
-		if err != nil {
-			return err
-		}
+		snap := snaps[t]
 		expected[t] = snap.Revision
 		if snap.Exists {
 			current[t.Path] = fileContentDigest(next.Local.Kind, snap.Content)
@@ -628,24 +602,15 @@ func (s *Service) reviewFiles(ctx context.Context, old Binding, next *Binding, i
 		}
 	}
 	if next.Local.Kind == "skill" {
-		prefix := path.Join("skills", next.Local.ID)
-		dir, err := resolveTarget(s.root, s.registry, FileTarget{ProjectID: next.Local.ProjectID, Path: prefix})
+		existing, _, err := s.readSkillBaseline(next.Local.ProjectID, next.Local.ID)
 		if err != nil {
 			return err
 		}
-		files, err := readFiles(dir)
-		if err != nil && !os.IsNotExist(err) {
-			return err
-		}
-		for name, content := range files {
-			if strings.HasPrefix(name, ".denova-locks/") {
-				continue
-			}
-			full := path.Join(prefix, name)
-			current[full] = revisionfile.Revision(content)
+		for full, rev := range existing {
+			current[full] = rev
 			if _, ok := incoming[full]; !ok {
 				t := FileTarget{ProjectID: next.Local.ProjectID, Path: full}
-				targets, staged[t], expected[t] = append(targets, t), nil, current[full]
+				targets, staged[t], expected[t] = append(targets, t), nil, rev
 			}
 		}
 	}
@@ -676,15 +641,13 @@ func (s *Service) reviewFiles(ctx context.Context, old Binding, next *Binding, i
 }
 
 func (s *Service) reviewExtension(old Binding, next *Binding, item *PlanItem, review *updateReview) error {
-	installed, err := s.platform.List(item.Extension.Kind)
+	ext, found, err := s.findExtension(item.Extension.Kind, next.Local.ID)
 	if err != nil {
 		return err
 	}
 	current := "missing"
-	for _, ext := range installed {
-		if ext.ID == next.Local.ID && !ext.Removed {
-			current = ext.CurrentRelease
-		}
+	if found {
+		current = ext.CurrentRelease
 	}
 	base := firstNonEmpty(old.AppliedRelease, old.SourceDigest)
 	apply, ack := review.decide(next.ResourceID, "", item.Name, old.SourceDigest, next.SourceDigest, base, current, item.Extension.Digest)
@@ -701,6 +664,28 @@ func (s *Service) reviewExtension(old Binding, next *Binding, item *PlanItem, re
 		next.SourceDigest = old.SourceDigest
 	}
 	return nil
+}
+
+type gameDefaultField struct {
+	kind string
+	pkg  *string
+	cfg  **string
+}
+
+func gameDefaultFields(p *PackageGameDefaults, c *config.GameCreationDefaults) [5]gameDefaultField {
+	if p == nil {
+		p = &PackageGameDefaults{}
+	}
+	if c == nil {
+		c = &config.GameCreationDefaults{}
+	}
+	return [5]gameDefaultField{
+		{"preset.narrative", &p.NarrativeStyleID, &c.NarrativeStyleID},
+		{"preset.image", &p.ImagePresetID, &c.ImagePresetID},
+		{"preset.game_planning", &p.PlanningTemplateID, &c.PlanningTemplateID},
+		{"preset.actor_state", &p.ActorStateID, &c.ActorStateID},
+		{"preset.rules", &p.RuleSystemID, &c.RuleSystemID},
+	}
 }
 
 func (s *Service) finalizePlanGameDefaults(ctx context.Context, request PlanRequest, candidate PackagePreview, selected []PreviewResource, old Installation, review *updateReview, importedAssets map[FileTarget]lore.Asset, plan *Plan, staged map[FileTarget][]byte, expected map[FileTarget]string) error {
@@ -810,11 +795,8 @@ func validatePackageGameDefaults(dir string, candidate PackagePreview) error {
 		}
 		return nil
 	}
-	for _, ref := range [][2]string{
-		{d.NarrativeStyleID, "preset.narrative"}, {d.ImagePresetID, "preset.image"},
-		{d.PlanningTemplateID, "preset.game_planning"}, {d.ActorStateID, "preset.actor_state"}, {d.RuleSystemID, "preset.rules"},
-	} {
-		if err := check(ref[0], ref[1]); err != nil {
+	for _, f := range gameDefaultFields(d, nil) {
+		if err := check(*f.pkg, f.kind); err != nil {
 			return err
 		}
 	}
@@ -833,8 +815,8 @@ func validatePackageGameDefaults(dir string, candidate PackagePreview) error {
 		if err := check(bg.ResourceID, "lore.collection"); err != nil {
 			return err
 		}
-		res := candidate.Resources[slices.IndexFunc(candidate.Resources, func(r PreviewResource) bool { return r.ID == bg.ResourceID })]
-		raw, err := os.ReadFile(filepath.Join(dir, "files", filepath.FromSlash(res.Path)))
+		res, _ := findBy(candidate.Resources, func(r PreviewResource) bool { return r.ID == bg.ResourceID })
+		raw, err := os.ReadFile(previewFile(dir, res.Path))
 		if err != nil {
 			return err
 		}
@@ -866,17 +848,15 @@ func resolvePackageGameDefaults(candidate PackagePreview, bindings []Binding, as
 		return nil, nil
 	}
 	resolve := func(id string) *string {
-		for _, b := range bindings {
-			if id != "" && b.ResourceID == id {
-				v := b.Local.ID
-				return &v
-			}
+		if b, ok := findBy(bindings, func(b Binding) bool { return id != "" && b.ResourceID == id }); ok {
+			v := b.Local.ID
+			return &v
 		}
 		return nil
 	}
-	result := &config.GameCreationDefaults{
-		NarrativeStyleID: resolve(d.NarrativeStyleID), ImagePresetID: resolve(d.ImagePresetID),
-		PlanningTemplateID: resolve(d.PlanningTemplateID), ActorStateID: resolve(d.ActorStateID), RuleSystemID: resolve(d.RuleSystemID),
+	result := &config.GameCreationDefaults{}
+	for _, f := range gameDefaultFields(d, result) {
+		*f.cfg = resolve(*f.pkg)
 	}
 	if len(d.EventPackageIDs) > 0 {
 		ids := make([]string, 0, len(d.EventPackageIDs))
@@ -897,7 +877,7 @@ func resolvePackageGameDefaults(candidate PackagePreview, bindings []Binding, as
 			if b.ResourceID != bg.ResourceID {
 				continue
 			}
-			res := candidate.Resources[slices.IndexFunc(candidate.Resources, func(r PreviewResource) bool { return r.ID == bg.ResourceID })]
+			res, _ := findBy(candidate.Resources, func(r PreviewResource) bool { return r.ID == bg.ResourceID })
 			asset := assets[FileTarget{ProjectID: b.Local.ProjectID, Path: path.Join(res.Root, bg.AssetPath)}]
 			if asset.ID == "" {
 				continue
@@ -925,18 +905,18 @@ func (s *Service) exportGameDefaults(ctx context.Context, defaults *config.GameC
 		}
 		return exported[LocalRef{Kind: kind, Scope: "global", ID: *id}]
 	}
-	result := &PackageGameDefaults{
-		NarrativeStyleID: ref("preset.narrative", defaults.NarrativeStyleID), ImagePresetID: ref("preset.image", defaults.ImagePresetID),
-		PlanningTemplateID: ref("preset.game_planning", defaults.PlanningTemplateID), ActorStateID: ref("preset.actor_state", defaults.ActorStateID), RuleSystemID: ref("preset.rules", defaults.RuleSystemID),
+	result := &PackageGameDefaults{}
+	for _, f := range gameDefaultFields(result, defaults) {
+		*f.pkg = ref(f.kind, *f.cfg)
 	}
 	if defaults.EventPackageIDs != nil {
 		for _, id := range *defaults.EventPackageIDs {
-			mapped := ref("preset.events", &id)
-			if mapped == "" {
+			if mapped := ref("preset.events", &id); mapped == "" {
 				result.EventPackageIDs = nil
 				break
+			} else {
+				result.EventPackageIDs = append(result.EventPackageIDs, mapped)
 			}
-			result.EventPackageIDs = append(result.EventPackageIDs, mapped)
 		}
 	}
 	if bg := defaults.DefaultBackground; bg != nil && bg.Mode == "image" {
@@ -955,22 +935,17 @@ func (s *Service) exportGameDefaults(ctx context.Context, defaults *config.GameC
 					continue
 				}
 			}
-			_, layout, err := s.registry.Resolve(local.ProjectID, true)
+			store, err := s.loreStore(local.ProjectID)
 			if err != nil {
 				return nil, err
 			}
-			items, err := lore.NewStore(layout.ContentRoot).ListAll()
+			items, err := store.ListAll()
 			if err != nil {
 				return nil, err
 			}
-			for _, it := range items {
-				if it.ID != bg.ItemID || !it.Enabled {
-					continue
-				}
-				for _, asset := range it.ResolvedMaterials {
-					if asset.ID == bg.AssetID && asset.Path != "" {
-						result.DefaultBackground = &PackageDefaultBackground{ResourceID: resID, ItemID: sourceID, AssetPath: exportedMaterialPath(local.ProjectID, asset.Path)}
-					}
+			if it, ok := findBy(items, func(it lore.Item) bool { return it.ID == bg.ItemID && it.Enabled }); ok {
+				if asset, ok := findBy(it.ResolvedMaterials, func(a lore.Material) bool { return a.ID == bg.AssetID && a.Path != "" }); ok {
+					result.DefaultBackground = &PackageDefaultBackground{ResourceID: resID, ItemID: sourceID, AssetPath: exportedMaterialPath(local.ProjectID, asset.Path)}
 				}
 				if result.DefaultBackground == nil {
 					return nil, fmt.Errorf("default background is no longer available for export")
@@ -1001,16 +976,12 @@ func (s *Service) Apply(ctx context.Context, id string) (Installation, error) {
 		return Installation{}, ErrImportReviewRequired
 	}
 	var (
-		preview Preview
-		dir     string
-		at      int
+		cand PackagePreview
+		dir  string
 	)
 	if plan.BackupID == "" {
-		if preview, dir, err = s.loadPreview(plan.PreviewID); err != nil {
+		if _, cand, dir, err = s.loadCandidate(plan.PreviewID, plan.CandidateID); err != nil {
 			return Installation{}, err
-		}
-		if at = slices.IndexFunc(preview.Candidates, func(it PackagePreview) bool { return it.ID == plan.CandidateID }); at < 0 {
-			return Installation{}, fmt.Errorf("package candidate missing")
 		}
 	}
 	var selections []platform.InstallSelection
@@ -1020,23 +991,23 @@ func (s *Service) Apply(ctx context.Context, id string) (Installation, error) {
 			continue
 		}
 		if item.Extension != nil && plan.BackupID == "" {
-			idx := slices.IndexFunc(preview.Candidates[at].Resources, func(r PreviewResource) bool { return r.ID == item.ResourceID })
-			if idx < 0 {
+			res, ok := findBy(cand.Resources, func(r PreviewResource) bool { return r.ID == item.ResourceID })
+			if !ok {
 				return Installation{}, fmt.Errorf("extension resource missing")
 			}
-			files, err := readFiles(filepath.Join(dir, "files", filepath.FromSlash(preview.Candidates[at].Resources[idx].Path)))
+			files, err := readFiles(previewFile(dir, res.Path))
 			if err != nil {
 				return Installation{}, err
 			}
-			cand, _, err := s.platform.PreviewFiles(item.Extension.Kind, files, false)
+			extCand, _, err := s.platform.PreviewFiles(item.Extension.Kind, files, false)
 			if err != nil {
 				return Installation{}, err
 			}
-			defer s.platform.DiscardCandidate(cand.ID)
-			if cand.Digest != item.Extension.Digest {
+			defer s.platform.DiscardCandidate(extCand.ID)
+			if extCand.Digest != item.Extension.Digest {
 				return Installation{}, fmt.Errorf("frozen extension content changed")
 			}
-			selections = append(selections, platform.InstallSelection{CandidateID: cand.ID, Grants: item.Grants, Reference: item.Action == "reference"})
+			selections = append(selections, platform.InstallSelection{CandidateID: extCand.ID, Grants: item.Grants, Reference: item.Action == "reference"})
 		}
 		if item.Local.Kind == "skill" {
 			base := s.root
@@ -1082,11 +1053,11 @@ func (s *Service) Apply(ctx context.Context, id string) (Installation, error) {
 		})
 	}
 	if slices.ContainsFunc(plan.Items, func(it PlanItem) bool { return it.Local.Kind == "lore.collection" }) {
-		_, layout, err := s.registry.Resolve(plan.Installation.ProjectID, true)
+		store, err := s.loreStore(plan.Installation.ProjectID)
 		if err != nil {
 			return Installation{}, err
 		}
-		if err := lore.NewStore(layout.ContentRoot).WithMutationLock(mutate); err != nil {
+		if err := store.WithMutationLock(mutate); err != nil {
 			return Installation{}, err
 		}
 	} else if err := mutate(); err != nil {
@@ -1133,15 +1104,15 @@ func (s *Service) Installations(ctx context.Context) ([]Installation, error) {
 				}
 			}
 			if strings.HasPrefix(b.Local.Kind, "extension.") {
-				installed, err := s.platform.List(extKind(b.Local.Kind))
+				ext, found, err := s.findExtension(extKind(b.Local.Kind), b.Local.ID)
 				if err != nil {
 					return nil, err
 				}
-				if found := slices.IndexFunc(installed, func(v platform.Installed) bool { return v.ID == b.Local.ID && !v.Removed }); found < 0 {
+				if !found {
 					items[i].LocalState = "missing"
-				} else if installed[found].CurrentRelease != firstNonEmpty(b.AppliedRelease, b.SourceDigest) {
+				} else if ext.CurrentRelease != firstNonEmpty(b.AppliedRelease, b.SourceDigest) {
 					items[i].LocalState = "modified"
-				} else if b.Ownership == "reference" && !installed[found].Enabled {
+				} else if b.Ownership == "reference" && !ext.Enabled {
 					items[i].LocalState = "unavailable"
 				}
 			}
@@ -1183,12 +1154,7 @@ func (s *Service) SetUpdateMode(ctx context.Context, id, mode string) error {
 }
 
 func automaticKinds(bindings []Binding) bool {
-	for _, b := range bindings {
-		if k := b.Local.Kind; k != "skill" && k != "style.reference" && !strings.HasPrefix(k, "preset.") {
-			return false
-		}
-	}
-	return len(bindings) > 0
+	return len(bindings) > 0 && !slices.ContainsFunc(bindings, func(b Binding) bool { return !kindSpecs[b.Local.Kind].autoUpdatable })
 }
 
 func validateUpdateMode(mode string, item Installation) error {
@@ -1253,11 +1219,9 @@ func (s *Service) CheckUpdate(ctx context.Context, id string) (Preview, error) {
 		if state == "update_available" {
 			cur.PendingPreviewID = preview.ID
 		}
-		for _, cand := range preview.Candidates {
-			if cand.Package.ID == cur.Package.ID {
-				for i := range cur.Bindings {
-					cur.Bindings[i].UpstreamRemoved = !slices.ContainsFunc(cand.Resources, func(r PreviewResource) bool { return r.ID == cur.Bindings[i].ResourceID })
-				}
+		if cand, ok := findBy(preview.Candidates, func(c PackagePreview) bool { return c.Package.ID == cur.Package.ID }); ok {
+			for i := range cur.Bindings {
+				cur.Bindings[i].UpstreamRemoved = !slices.ContainsFunc(cand.Resources, func(r PreviewResource) bool { return r.ID == cur.Bindings[i].ResourceID })
 			}
 		}
 		return nil
@@ -1299,11 +1263,10 @@ func (s *Service) UpdateDue(ctx context.Context, now time.Time, apply func(conte
 			if err != nil || cur.RemoteState != "update_available" || cur.UpdateMode != "auto_apply" || !automaticKinds(cur.Bindings) {
 				return
 			}
-			at := slices.IndexFunc(preview.Candidates, func(c PackagePreview) bool { return c.Package.ID == cur.Package.ID })
-			if at < 0 {
+			cand, ok := findBy(preview.Candidates, func(c PackagePreview) bool { return c.Package.ID == cur.Package.ID })
+			if !ok {
 				return
 			}
-			cand := preview.Candidates[at]
 			var selected []string
 			for _, b := range cur.Bindings {
 				closure, err := selectResources(cand.Resources, []string{b.ResourceID})

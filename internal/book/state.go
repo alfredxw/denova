@@ -3,8 +3,12 @@ package book
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -16,14 +20,19 @@ import (
 
 	"denova/internal/book/lore"
 	"denova/internal/book/versions"
+	"denova/internal/portablepath"
 	"denova/internal/revisionfile"
 	workspacelayout "denova/internal/workspace"
+	workspacefs "denova/internal/workspace/fs"
 )
 
 const (
-	IdeasFileName              = "ideas.md"
-	LegacyBrainstormFileName   = "brainstorm.md"
-	CharacterStatesFileName    = "character-states.md"
+	AgentInstructionsFileName         = "AGENTS.md"
+	CreatorFileName                   = "CREATOR.md"
+	CreatorInstructionsHeading        = "# Creative instructions"
+	IdeasFileName                     = "ideas.md"
+	LegacyBrainstormFileName          = "brainstorm.md"
+	CharacterStatesFileName           = "character-states.md"
 	workspaceContextChapterGroupLimit = 2
 	workspaceContextChapterLimit      = 12
 
@@ -73,6 +82,12 @@ func NewVersionService(workspace, repository string) *VersionService {
 	return versions.NewService(workspace, repository)
 }
 func DefaultVersionAutoSettings() VersionAutoSettings { return versions.DefaultAutoSettings() }
+
+// ProjectInstructionsContent is the shared instruction envelope used for context
+// injection and import capacity checks. It never truncates user instructions.
+func ProjectInstructionsContent(heading, raw string) string {
+	return heading + "\n\n" + strings.TrimSpace(raw) + "\n\nA later explicit user request takes precedence."
+}
 
 const IdeasTemplate = `# 灵感
 
@@ -124,27 +139,202 @@ const CreatorTemplate = `# 创作者指令
 - （自定义）
 `
 
+// --- Book metadata & MetaStore ---
+
+type BookMeta struct {
+	Title       string `json:"title"`
+	Author      string `json:"author"`
+	Description string `json:"description"`
+	CreatedAt   string `json:"created_at"`
+	UpdatedAt   string `json:"updated_at"`
+}
+
+type StoredMeta struct {
+	Path string `json:"path"`
+	BookMeta
+}
+
+type MetaStore struct{ dataRoot, legacyDir string }
+
+func NewMetaStore(denovaDir string) *MetaStore {
+	return &MetaStore{dataRoot: denovaDir, legacyDir: filepath.Join(denovaDir, "book_meta")}
+}
+
+func readBookMetaFromDir(dir string) BookMeta {
+	var meta BookMeta
+	if data, err := os.ReadFile(filepath.Join(dir, "book.json")); err == nil && json.Unmarshal(data, &meta) == nil {
+		return meta
+	}
+	return BookMeta{Title: filepath.Base(dir)}
+}
+
+func (s *MetaStore) Read(contentRoot, stateRoot string) (BookMeta, error) {
+	if err := s.MigrateLegacy(contentRoot, stateRoot); err != nil {
+		return BookMeta{}, err
+	}
+	data, err := os.ReadFile(filepath.Join(stateRoot, "meta.json"))
+	if errors.Is(err, os.ErrNotExist) {
+		return readBookMetaFromDir(contentRoot), nil
+	}
+	if err != nil {
+		return BookMeta{}, fmt.Errorf("read Book metadata: %w", err)
+	}
+	var meta BookMeta
+	if err := json.Unmarshal(data, &meta); err != nil {
+		return BookMeta{}, fmt.Errorf("decode Book metadata: %w", err)
+	}
+	return meta, nil
+}
+
+func (s *MetaStore) Write(contentRoot, stateRoot string, meta BookMeta) (BookMeta, error) {
+	now := time.Now().Format(time.RFC3339)
+	if meta.CreatedAt == "" {
+		if existing, err := s.Read(contentRoot, stateRoot); err == nil && existing.CreatedAt != "" {
+			meta.CreatedAt = existing.CreatedAt
+		} else {
+			meta.CreatedAt = now
+		}
+	}
+	meta.UpdatedAt = now
+	if meta.Title == "" {
+		meta.Title = filepath.Base(contentRoot)
+	}
+	return meta, s.write(stateRoot, meta)
+}
+
+func (s *MetaStore) MigrateLegacy(contentRoot, stateRoot string) error {
+	if err := portablepath.CheckPath(stateRoot, "meta.json"); err != nil {
+		return err
+	}
+	if _, err := os.Stat(filepath.Join(stateRoot, "meta.json")); err == nil {
+		return nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	meta, found, err := s.findLegacy(contentRoot)
+	if err != nil {
+		return err
+	}
+	if !found {
+		if err := portablepath.CheckPath(contentRoot, "book.json"); err != nil {
+			return err
+		}
+		if _, err := os.Stat(filepath.Join(contentRoot, "book.json")); err == nil {
+			meta, found = readBookMetaFromDir(contentRoot), true
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	if !found {
+		return nil
+	}
+	return s.write(stateRoot, meta)
+}
+
+func (s *MetaStore) findLegacy(contentRoot string) (BookMeta, bool, error) {
+	abs, err := filepath.Abs(contentRoot)
+	if err != nil {
+		return BookMeta{}, false, err
+	}
+	digest := sha256.Sum256([]byte(abs))
+	legacyPath := filepath.Join(s.legacyDir, hex.EncodeToString(digest[:])+".json")
+	rel, err := filepath.Rel(s.dataRoot, legacyPath)
+	if err != nil {
+		return BookMeta{}, false, err
+	}
+	if err := portablepath.CheckPath(s.dataRoot, filepath.ToSlash(rel)); err != nil {
+		return BookMeta{}, false, err
+	}
+	if data, err := os.ReadFile(legacyPath); err == nil {
+		var stored StoredMeta
+		if err := json.Unmarshal(data, &stored); err != nil {
+			return BookMeta{}, false, fmt.Errorf("decode v0.3.3 Book metadata: %w", err)
+		}
+		return stored.BookMeta, true, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return BookMeta{}, false, err
+	}
+	entries, err := os.ReadDir(s.legacyDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return BookMeta{}, false, nil
+	}
+	if err != nil {
+		return BookMeta{}, false, err
+	}
+	var matched *BookMeta
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".json") {
+			continue
+		}
+		if err := portablepath.CheckPath(s.legacyDir, e.Name()); err != nil {
+			return BookMeta{}, false, err
+		}
+		data, err := os.ReadFile(filepath.Join(s.legacyDir, e.Name()))
+		if err != nil {
+			return BookMeta{}, false, err
+		}
+		var stored StoredMeta
+		if json.Unmarshal(data, &stored) != nil || !s.legacyOwnerMatches(stored.Path, abs) {
+			continue
+		}
+		if matched != nil {
+			return BookMeta{}, false, fmt.Errorf("multiple v0.3.3 metadata records match Book %s", contentRoot)
+		}
+		v := stored.BookMeta
+		matched = &v
+	}
+	if matched == nil {
+		return BookMeta{}, false, nil
+	}
+	return *matched, true, nil
+}
+
+func (s *MetaStore) legacyOwnerMatches(legacyPath, contentRoot string) bool {
+	if legacyPath = strings.TrimSpace(legacyPath); legacyPath == "" {
+		return false
+	}
+	if filepath.IsAbs(legacyPath) && strings.EqualFold(filepath.Clean(legacyPath), filepath.Clean(contentRoot)) {
+		return true
+	}
+	rel, err := filepath.Rel(s.dataRoot, contentRoot)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) &&
+		strings.HasSuffix(strings.ToLower(strings.ReplaceAll(legacyPath, `\`, "/")), strings.ToLower("/"+filepath.ToSlash(rel)))
+}
+
+func (s *MetaStore) write(stateRoot string, meta BookMeta) error {
+	if err := portablepath.CheckPath(stateRoot, "meta.json"); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(meta, "", "  ")
+	if err != nil {
+		return fmt.Errorf("encode Book metadata: %w", err)
+	}
+	_, err = revisionfile.ReplaceIfRevision(context.Background(), filepath.Join(stateRoot, "meta.json"), "", append(data, '\n'), revisionfile.Options{FileMode: 0o600})
+	return err
+}
+
+// --- Book workspace State & context projection ---
+
 type State struct {
 	workspace              string
 	chapterPathMu          sync.Mutex
 	chapterPathDirty       bool
-	chapterPathEntries     []chapterPathEntry
+	chapterPathEntries     []string
 	chapterPathDirectories map[string][]chapterDirectoryEntry
 }
 
-func NewState(workspace string) *State { return &State{workspace: workspace, chapterPathDirty: true} }
+type WorkspaceContext struct{ Stable, Dynamic string }
 
-func (s *State) Workspace() string       { return s.workspace }
-func (s *State) NovaDir() string         { return workspacelayout.Dir(s.workspace) }
-func (s *State) SessionDir() string      { return workspacelayout.Path(s.workspace, "sessions") }
-func (s *State) BackupDir() string       { return workspacelayout.Path(s.workspace, "backups") }
-func (s *State) SettingDir() string      { return filepath.Join(s.workspace, "setting") }
-func (s *State) LoreDir() string         { return filepath.Join(s.SettingDir(), "lore") }
-func (s *State) ChapterGroupDir() string { return filepath.Join(s.SettingDir(), "chapter-groups") }
-func (s *State) IdeasPath() string       { return filepath.Join(s.workspace, IdeasFileName) }
+func NewState(workspace string) *State { return &State{workspace: workspace, chapterPathDirty: true} }
+func (s *State) Workspace() string     { return s.workspace }
+func (s *State) SessionDir() string    { return workspacelayout.Path(s.workspace, "sessions") }
 
 func (s *State) InitWorkspace() error {
-	for _, dir := range []string{s.NovaDir(), s.LoreDir(), s.SettingDir(), s.ChapterGroupDir(), filepath.Join(s.workspace, "chapters")} {
+	settingDir := filepath.Join(s.workspace, "setting")
+	for _, dir := range []string{
+		workspacelayout.Dir(s.workspace), filepath.Join(settingDir, "lore"),
+		settingDir, filepath.Join(settingDir, "chapter-groups"), filepath.Join(s.workspace, "chapters"),
+	} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return fmt.Errorf("创建目录 %s 失败: %w", dir, err)
 		}
@@ -166,7 +356,7 @@ func (s *State) HasState() bool {
 		return false
 	}
 	for _, name := range []string{"outline.md", "progress.md", CharacterStatesFileName} {
-		if _, err := os.Stat(filepath.Join(s.SettingDir(), name)); err == nil {
+		if _, err := os.Stat(filepath.Join(s.workspace, "setting", name)); err == nil {
 			return true
 		}
 	}
@@ -175,13 +365,12 @@ func (s *State) HasState() bool {
 }
 
 func (s *State) ensureIdeasFile() error {
-	ideasPath := s.IdeasPath()
+	ideasPath, legacyPath := filepath.Join(s.workspace, IdeasFileName), filepath.Join(s.workspace, LegacyBrainstormFileName)
 	if _, err := os.Stat(ideasPath); err == nil {
 		return nil
 	} else if !os.IsNotExist(err) {
 		return fmt.Errorf("检查 %s 失败: %w", IdeasFileName, err)
 	}
-	legacyPath := filepath.Join(s.workspace, LegacyBrainstormFileName)
 	if _, err := os.Stat(legacyPath); err == nil {
 		if err := os.Rename(legacyPath, ideasPath); err != nil {
 			return fmt.Errorf("迁移 %s 到 %s 失败: %w", LegacyBrainstormFileName, IdeasFileName, err)
@@ -203,8 +392,7 @@ func ensureCreatorTemplate(workspace string) error {
 		if !current.Exists {
 			return []byte(CreatorTemplate), nil
 		}
-		canonical := bytes.ReplaceAll(current.Content, []byte("\r\n"), []byte("\n"))
-		if revisionfile.Revision(canonical) != "sha256:f7751f17a30b5819fc0ed2d88345dddb4e3af53ce808ef70617041666f3eaf04" {
+		if revisionfile.Revision(bytes.ReplaceAll(current.Content, []byte("\r\n"), []byte("\n"))) != "sha256:f7751f17a30b5819fc0ed2d88345dddb4e3af53ce808ef70617041666f3eaf04" {
 			return current.Content, nil
 		}
 		if _, err := revisionfile.Mutate(context.Background(), backupPath, revisionfile.Options{FileMode: 0o600}, func(backup revisionfile.Snapshot) ([]byte, error) {
@@ -225,49 +413,6 @@ func ensureCreatorTemplate(workspace string) error {
 		slog.Info("Replaced released default creator instructions after preserving the original", "path", path, "backup", backupPath)
 	}
 	return nil
-}
-
-type BookMeta struct {
-	Title       string `json:"title"`
-	Author      string `json:"author"`
-	Description string `json:"description"`
-	CreatedAt   string `json:"created_at"`
-	UpdatedAt   string `json:"updated_at"`
-}
-
-func (s *State) ReadBookMeta() BookMeta { return ReadBookMetaFromDir(s.workspace) }
-
-func (s *State) WriteBookMeta(meta BookMeta) error {
-	now := time.Now().Format(time.RFC3339)
-	if meta.CreatedAt == "" {
-		meta.CreatedAt = now
-	}
-	meta.UpdatedAt = now
-	data, err := json.MarshalIndent(meta, "", "  ")
-	if err != nil {
-		return fmt.Errorf("序列化 book.json 失败: %w", err)
-	}
-	if err := os.WriteFile(filepath.Join(s.workspace, "book.json"), data, 0o644); err != nil {
-		return fmt.Errorf("写入 book.json 失败: %w", err)
-	}
-	return nil
-}
-
-func ReadBookMetaFromDir(dir string) BookMeta {
-	data, err := os.ReadFile(filepath.Join(dir, "book.json"))
-	if err != nil {
-		return BookMeta{Title: filepath.Base(dir)}
-	}
-	var meta BookMeta
-	if json.Unmarshal(data, &meta) != nil {
-		return BookMeta{Title: filepath.Base(dir)}
-	}
-	return meta
-}
-
-type WorkspaceContext struct {
-	Stable  string
-	Dynamic string
 }
 
 func (c WorkspaceContext) Markdown() string {
@@ -292,8 +437,7 @@ func (s *State) WorkspaceContext() WorkspaceContext {
 			return ""
 		}
 		var sb strings.Builder
-		fmt.Fprintf(&sb, "## %s\n\n", title)
-		sb.WriteString("Source: current book workspace snapshot. Entries are workspace-relative discovery paths only; file contents are intentionally omitted. Use `read` for known files, `glob` to discover additional paths, and `grep` for targeted searches. Read only the sources required by the current request and writing workflow. A path's presence does not prove that its file is non-empty or finalized.\n")
+		fmt.Fprintf(&sb, "## %s\n\nSource: current book workspace snapshot. Entries are workspace-relative discovery paths only; file contents are intentionally omitted. Use `read` for known files, `glob` to discover additional paths, and `grep` for targeted searches. Read only the sources required by the current request and writing workflow. A path's presence does not prove that its file is non-empty or finalized.\n", title)
 		for _, sec := range sections {
 			if len(sec.paths) == 0 {
 				continue
@@ -306,9 +450,9 @@ func (s *State) WorkspaceContext() WorkspaceContext {
 		return strings.TrimSpace(sb.String())
 	}
 	wrap := func(purpose string, paths []string) []ctxPath {
-		out := make([]ctxPath, 0, len(paths))
-		for _, p := range paths {
-			out = append(out, ctxPath{purpose, p})
+		out := make([]ctxPath, len(paths))
+		for i, p := range paths {
+			out[i] = ctxPath{purpose, p}
 		}
 		return out
 	}
@@ -343,7 +487,7 @@ func (s *State) WorkspaceContext() WorkspaceContext {
 		{"Recent chapter paths", wrap("Chapter path", s.recentChapterPaths(workspaceContextChapterLimit))},
 	})
 	_, structureErr := os.Stat(filepath.Join(s.workspace, structureFile))
-	if structure, err := ReadChapterStructure(s.workspace); err == nil && (dynamic != "" || structureErr == nil) {
+	if structure, err := readChapterStructure(s.workspace); err == nil && (dynamic != "" || structureErr == nil) {
 		layout := "chapters/ch00001-Title.md"
 		if structure == StructureVolumes {
 			layout = "chapters/v00001-Volume/ch00001-Title.md"
@@ -356,20 +500,16 @@ func (s *State) WorkspaceContext() WorkspaceContext {
 }
 
 func (s *State) hasMeaningfulIdeas() bool {
-	info, err := os.Stat(s.IdeasPath())
+	p := filepath.Join(s.workspace, IdeasFileName)
+	info, err := os.Stat(p)
 	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
 		return false
 	}
-	tmpl := []byte(IdeasTemplate)
-	if info.Size() != int64(len(tmpl)) {
+	if info.Size() != int64(len(IdeasTemplate)) {
 		return true
 	}
-	data, err := os.ReadFile(s.IdeasPath())
-	if err != nil {
-		return false
-	}
-	content := bytes.TrimSpace(data)
-	return len(content) > 0 && !bytes.Equal(content, bytes.TrimSpace(tmpl))
+	data, err := os.ReadFile(p)
+	return err == nil && len(bytes.TrimSpace(data)) > 0 && !bytes.Equal(bytes.TrimSpace(data), bytes.TrimSpace([]byte(IdeasTemplate)))
 }
 
 func (s *State) hasNonEmptyFile(rel string) bool {
@@ -378,14 +518,14 @@ func (s *State) hasNonEmptyFile(rel string) bool {
 }
 
 func (s *State) recentChapterGroupPaths(limit int) []string {
-	entries, err := os.ReadDir(s.ChapterGroupDir())
+	entries, err := os.ReadDir(filepath.Join(s.workspace, "setting", "chapter-groups"))
 	if err != nil {
 		return nil
 	}
 	var paths []string
 	for _, e := range entries {
 		if name := e.Name(); !e.IsDir() && !strings.HasPrefix(name, ".") && isChapterTextFile(name) {
-			paths = append(paths, filepath.ToSlash(filepath.Join("setting", "chapter-groups", name)))
+			paths = append(paths, "setting/chapter-groups/"+name)
 		}
 	}
 	sort.Strings(paths)
@@ -396,11 +536,7 @@ func (s *State) recentChapterGroupPaths(limit int) []string {
 }
 
 func (s *State) recentChapterPaths(limit int) []string {
-	entries := s.chapterPaths()
-	paths := make([]string, 0, len(entries))
-	for _, e := range entries {
-		paths = append(paths, e.Path)
-	}
+	paths := s.chapterPaths()
 	if limit > 0 && len(paths) > limit {
 		return paths[len(paths)-limit:]
 	}
@@ -415,4 +551,335 @@ func nonEmptyContextValues(values ...string) []string {
 		}
 	}
 	return out
+}
+
+// --- Book file Service ---
+
+type FileNode struct {
+	Name     string      `json:"name"`
+	Type     string      `json:"type"`
+	Children []*FileNode `json:"children,omitempty"`
+}
+
+type Service struct {
+	workspace           string
+	summaryMu           sync.Mutex
+	chapters            map[string]cachedChapterSummary
+	invalidatedChapters map[string]struct{}
+}
+
+func NewService(workspace string) *Service {
+	return &Service{workspace: workspace, chapters: map[string]cachedChapterSummary{}, invalidatedChapters: map[string]struct{}{}}
+}
+
+func (s *Service) Workspace() string          { return s.workspace }
+func (s *Service) Tree() ([]*FileNode, error) { return buildFileTree(s.workspace) }
+
+func (s *Service) readBytes(relPath string) ([]byte, error) {
+	absPath, err := SafePath(s.workspace, relPath)
+	if err != nil {
+		return nil, err
+	}
+	info, err := os.Stat(absPath)
+	if err != nil {
+		return nil, err
+	}
+	if info.IsDir() {
+		return nil, errors.New("路径是目录而非文件")
+	}
+	return os.ReadFile(absPath)
+}
+
+func (s *Service) ReadFile(relPath string) (string, error) {
+	data, err := s.readBytes(relPath)
+	return string(data), err
+}
+
+func (s *Service) FileRevision(relPath string) (string, error) {
+	data, err := s.readBytes(relPath)
+	if err != nil {
+		return "", err
+	}
+	return workspacefs.Revision(data), nil
+}
+
+func (s *Service) WriteFile(relPath, content string) error {
+	return s.WriteBinaryFile(relPath, []byte(content))
+}
+
+func (s *Service) WriteBinaryFile(relPath string, data []byte) error {
+	absPath, err := SafePath(s.workspace, relPath)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(absPath), 0o755); err != nil {
+		return err
+	}
+	if err := os.WriteFile(absPath, data, 0o644); err != nil {
+		return err
+	}
+	s.InvalidateSummary([]string{relPath}, false)
+	return nil
+}
+
+func (s *Service) Create(relPath, itemType, content string) error {
+	if itemType != "file" && itemType != "dir" {
+		return errors.New("type 只能是 file 或 dir")
+	}
+	absPath, err := SafePath(s.workspace, relPath)
+	if err != nil {
+		return err
+	}
+	if err := ensureNotExists(absPath); err != nil {
+		return err
+	}
+	if itemType == "dir" {
+		if err := os.MkdirAll(absPath, 0o755); err != nil {
+			return err
+		}
+		if strings.HasPrefix(filepath.ToSlash(relPath), "chapters/") {
+			if err := os.WriteFile(filepath.Join(absPath, ".keep"), nil, 0o644); err != nil {
+				return err
+			}
+		}
+	} else {
+		if err := os.MkdirAll(filepath.Dir(absPath), 0o755); err != nil {
+			return err
+		}
+		if err := os.WriteFile(absPath, []byte(content), 0o644); err != nil {
+			return err
+		}
+	}
+	s.InvalidateSummary([]string{relPath}, false)
+	return nil
+}
+
+func (s *Service) Delete(relPath string) error {
+	absPath, err := SafePath(s.workspace, relPath)
+	if err != nil {
+		return err
+	}
+	if absPath, err = filepath.Abs(absPath); err != nil {
+		return err
+	}
+	info, err := os.Lstat(absPath)
+	if err != nil {
+		return err
+	}
+	if info.IsDir() {
+		err = os.RemoveAll(absPath)
+	} else {
+		err = os.Remove(absPath)
+	}
+	if err != nil {
+		return err
+	}
+	s.InvalidateSummary([]string{relPath}, false)
+	return nil
+}
+
+func (s *Service) Rename(relPath, newName string) (string, error) {
+	if err := ValidateNewName(newName); err != nil {
+		return "", err
+	}
+	toRel := filepath.ToSlash(filepath.Join(filepath.Dir(relPath), newName))
+	from, to, err := s.safePair(relPath, toRel)
+	if err != nil {
+		return "", err
+	}
+	if err := os.Rename(from, to); err != nil {
+		return "", err
+	}
+	s.InvalidateSummary([]string{relPath, toRel}, false)
+	return toRel, nil
+}
+
+func (s *Service) Copy(fromRel, toRel string) error {
+	from, to, err := s.safePair(fromRel, toRel)
+	if err != nil {
+		return err
+	}
+	if err := copyPath(from, to); err != nil {
+		return err
+	}
+	s.InvalidateSummary([]string{toRel}, false)
+	return nil
+}
+
+func (s *Service) Move(fromRel, toRel string) error {
+	from, to, err := s.safePair(fromRel, toRel)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(to), 0o755); err != nil {
+		return err
+	}
+	if err := os.Rename(from, to); err != nil {
+		return err
+	}
+	s.InvalidateSummary([]string{fromRel, toRel}, false)
+	return nil
+}
+
+func (s *Service) safePair(fromRel, toRel string) (string, string, error) {
+	from, err := SafePath(s.workspace, fromRel)
+	if err != nil {
+		return "", "", err
+	}
+	to, err := SafePath(s.workspace, toRel)
+	if err != nil {
+		return "", "", err
+	}
+	return from, to, ensureNotExists(to)
+}
+
+func ensureNotExists(absPath string) error {
+	if _, err := os.Stat(absPath); err == nil {
+		return os.ErrExist
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+func (s *Service) InvalidateSummary(paths []string, resync bool) {
+	if s == nil {
+		return
+	}
+	s.summaryMu.Lock()
+	defer s.summaryMu.Unlock()
+	if resync {
+		s.chapters, s.invalidatedChapters = map[string]cachedChapterSummary{}, map[string]struct{}{}
+		return
+	}
+	for _, p := range paths {
+		p = filepath.ToSlash(filepath.Clean(filepath.FromSlash(strings.TrimSpace(p))))
+		if p == "chapters" || strings.HasPrefix(p, "chapters/") {
+			s.invalidatedChapters[p] = struct{}{}
+		}
+	}
+}
+
+func SafePath(workspace, relPath string) (string, error) {
+	if strings.TrimSpace(relPath) == "" {
+		return "", errors.New("路径不能为空")
+	}
+	if filepath.IsAbs(relPath) {
+		return "", errors.New("不允许使用绝对路径")
+	}
+	if strings.Contains(relPath, `\`) {
+		return "", errors.New("project paths must use forward slashes")
+	}
+	cleanRel := filepath.Clean(filepath.FromSlash(relPath))
+	if cleanRel == "." || cleanRel == ".." || strings.HasPrefix(cleanRel, ".."+string(filepath.Separator)) {
+		return "", errors.New("路径不在 workspace 范围内")
+	}
+	for _, part := range strings.Split(cleanRel, string(filepath.Separator)) {
+		if part == "" || strings.HasPrefix(part, ".") {
+			return "", errors.New("不允许操作隐藏文件或隐藏目录")
+		}
+	}
+	portableRel := filepath.ToSlash(cleanRel)
+	if err := portablepath.Validate(portableRel); err != nil {
+		return "", err
+	}
+	if err := portablepath.CheckNoCollision(workspace, portableRel); err != nil {
+		return "", err
+	}
+	cleanWS := filepath.Clean(workspace)
+	absPath := filepath.Clean(filepath.Join(cleanWS, cleanRel))
+	if absPath != cleanWS && !strings.HasPrefix(absPath, cleanWS+string(filepath.Separator)) {
+		return "", errors.New("路径不在 workspace 范围内")
+	}
+	return absPath, nil
+}
+
+func ValidateNewName(name string) error {
+	if strings.TrimSpace(name) == "" {
+		return errors.New("新名称不能为空")
+	}
+	if name != filepath.Base(name) || strings.ContainsAny(name, `/\`) {
+		return errors.New("新名称不能包含路径分隔符")
+	}
+	if strings.HasPrefix(name, ".") {
+		return errors.New("不允许使用隐藏文件名")
+	}
+	return portablepath.ValidateComponent(name)
+}
+
+func buildFileTree(dir string) ([]*FileNode, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	var nodes []*FileNode
+	for _, entry := range entries {
+		name := entry.Name()
+		if strings.HasPrefix(name, ".") {
+			continue
+		}
+		node := &FileNode{Name: name, Type: "file"}
+		if entry.IsDir() {
+			node.Type = "dir"
+			if children, err := buildFileTree(filepath.Join(dir, name)); err == nil {
+				node.Children = children
+			}
+		}
+		nodes = append(nodes, node)
+	}
+	sort.Slice(nodes, func(i, j int) bool {
+		if nodes[i].Type != nodes[j].Type {
+			return nodes[i].Type == "dir"
+		}
+		return CompareFileNodeNames(nodes[i].Name, nodes[j].Name) < 0
+	})
+	return nodes, nil
+}
+
+func CompareFileNodeNames(left, right string) int {
+	if cmp := compareChapterLikeNames(left, right); cmp != 0 {
+		return cmp
+	}
+	if cmp := strings.Compare(strings.ToLower(left), strings.ToLower(right)); cmp != 0 {
+		return cmp
+	}
+	return strings.Compare(left, right)
+}
+
+func copyPath(from, to string) error {
+	info, err := os.Stat(from)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		if err := os.MkdirAll(filepath.Dir(to), 0o755); err != nil {
+			return err
+		}
+		src, err := os.Open(from)
+		if err != nil {
+			return err
+		}
+		defer src.Close()
+		dst, err := os.OpenFile(to, os.O_WRONLY|os.O_CREATE|os.O_EXCL, info.Mode())
+		if err != nil {
+			return err
+		}
+		_, cerr := io.Copy(dst, src)
+		return errors.Join(cerr, dst.Close())
+	}
+	if err := os.MkdirAll(to, info.Mode()); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(from)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if !strings.HasPrefix(entry.Name(), ".") {
+			if err := copyPath(filepath.Join(from, entry.Name()), filepath.Join(to, entry.Name())); err != nil {
+				return fmt.Errorf("%s: %w", entry.Name(), err)
+			}
+		}
+	}
+	return nil
 }

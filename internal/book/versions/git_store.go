@@ -13,7 +13,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -46,62 +46,49 @@ var (
 	excludedSubdirs  = []string{"runs", "changes", "reviews", "interactive"}
 )
 
-type GitStore struct {
-	workspace, repository string
-}
-
 type detachedStorage struct{ gitstorage.Storer }
-
-func (s *Service) gitStore() GitStore { return GitStore{s.workspace, s.repository} }
-
-func (g GitStore) OpenExisting() (*git.Repository, error) {
-	repo, err := openStateRepository(g.workspace, g.repository)
-	if errors.Is(err, git.ErrRepositoryNotExists) {
-		return nil, nil
-	}
-	return repo, err
-}
-
-func (g GitStore) Open() (*git.Repository, error) {
-	if repo, err := g.OpenExisting(); repo != nil || err != nil {
-		return repo, err
-	}
-	return initializeStateRepository(g.workspace, g.repository)
-}
-
-func (g GitStore) CheckoutWhole(repo *git.Repository, id string) error {
-	wt, err := repo.Worktree()
-	if err != nil {
-		return err
-	}
-	return wt.Checkout(&git.CheckoutOptions{Hash: plumbing.NewHash(strings.TrimSpace(id)), Force: true})
-}
 
 func detachedRepositoryStorage(repository string) gitstorage.Storer {
 	return detachedStorage{Storer: filesystem.NewStorage(osfs.New(repository), cache.NewObjectLRUDefault())}
 }
 
-func openStateRepository(workspace, repository string) (*git.Repository, error) {
-	if strings.TrimSpace(workspace) == "" || strings.TrimSpace(repository) == "" {
-		return nil, fmt.Errorf("version workspace and repository are required")
+func encodeGitObject(repo *git.Repository, obj interface {
+	Encode(plumbing.EncodedObject) error
+}) (plumbing.Hash, error) {
+	enc := repo.Storer.NewEncodedObject()
+	if err := obj.Encode(enc); err != nil {
+		return plumbing.ZeroHash, err
 	}
-	if _, err := os.Stat(repository); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, git.ErrRepositoryNotExists
-		}
-		return nil, err
-	}
-	return git.Open(detachedRepositoryStorage(repository), osfs.New(workspace))
+	return repo.Storer.SetEncodedObject(enc)
 }
 
-func initializeStateRepository(workspace, repository string) (*git.Repository, error) {
-	if strings.TrimSpace(workspace) == "" || strings.TrimSpace(repository) == "" {
-		return nil, fmt.Errorf("version workspace and repository are required")
-	}
-	if err := os.MkdirAll(filepath.Dir(repository), 0o700); err != nil {
+func readCloser(rc io.ReadCloser, err error) ([]byte, error) {
+	if err != nil {
 		return nil, err
 	}
-	temp, err := os.MkdirTemp(filepath.Dir(repository), ".version-repository-*")
+	defer rc.Close()
+	return io.ReadAll(rc)
+}
+
+func cleanSlashPath(p string) string {
+	return filepath.ToSlash(filepath.Clean(filepath.FromSlash(strings.TrimSpace(p))))
+}
+
+func (s *Service) openRepo(create bool) (*git.Repository, error) {
+	if strings.TrimSpace(s.workspace) == "" || strings.TrimSpace(s.repository) == "" {
+		return nil, fmt.Errorf("version workspace and repository are required")
+	}
+	if _, err := os.Stat(s.repository); err == nil {
+		return git.Open(detachedRepositoryStorage(s.repository), osfs.New(s.workspace))
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	} else if !create {
+		return nil, nil
+	}
+	if err := os.MkdirAll(filepath.Dir(s.repository), 0o700); err != nil {
+		return nil, err
+	}
+	temp, err := os.MkdirTemp(filepath.Dir(s.repository), ".version-repository-*")
 	if err != nil {
 		return nil, err
 	}
@@ -111,27 +98,22 @@ func initializeStateRepository(workspace, repository string) (*git.Repository, e
 			_ = os.RemoveAll(temp)
 		}
 	}()
-	if _, err := git.Init(detachedRepositoryStorage(temp), osfs.New(workspace)); err != nil {
+	if _, err := git.Init(detachedRepositoryStorage(temp), osfs.New(s.workspace)); err != nil {
 		return nil, err
 	}
-	if err := os.Rename(temp, repository); err != nil {
-		if existing, openErr := openStateRepository(workspace, repository); openErr == nil {
+	if err := os.Rename(temp, s.repository); err != nil {
+		if existing, openErr := git.Open(detachedRepositoryStorage(s.repository), osfs.New(s.workspace)); openErr == nil {
 			return existing, nil
 		}
 		return nil, err
 	}
 	removeTemp = false
-	return openStateRepository(workspace, repository)
+	return git.Open(detachedRepositoryStorage(s.repository), osfs.New(s.workspace))
 }
-
-func (s *Service) openExistingVersionRepo() (*git.Repository, error) {
-	return s.gitStore().OpenExisting()
-}
-func (s *Service) openVersionRepo() (*git.Repository, error) { return s.gitStore().Open() }
 
 func (s *Service) commitWorkspaceSnapshot(repo *git.Repository, snapshot workspaceSnapshot, message, source string, metadata versionCommitMetadata, now time.Time) (plumbing.Hash, error) {
 	var parents []plumbing.Hash
-	if parent, err := versionHistoryHeadHash(repo); err == nil {
+	if parent, err := versionRefOrHead(repo, versionHistoryReference); err == nil {
 		parents = []plumbing.Hash{parent}
 	} else if !errors.Is(err, plumbing.ErrReferenceNotFound) {
 		return plumbing.ZeroHash, err
@@ -163,11 +145,7 @@ func writeSnapshotCommit(repo *git.Repository, snapshot workspaceSnapshot, paren
 		return plumbing.ZeroHash, err
 	}
 	sig := object.Signature{Name: "Denova", Email: "denova@local", When: now}
-	encoded := repo.Storer.NewEncodedObject()
-	if err := (&object.Commit{Author: sig, Committer: sig, Message: message, TreeHash: treeHash, ParentHashes: parents}).Encode(encoded); err != nil {
-		return plumbing.ZeroHash, err
-	}
-	return repo.Storer.SetEncodedObject(encoded)
+	return encodeGitObject(repo, &object.Commit{Author: sig, Committer: sig, Message: message, TreeHash: treeHash, ParentHashes: parents})
 }
 
 func writeSnapshotTree(repo *git.Repository, files []versionFileData) (plumbing.Hash, error) {
@@ -189,7 +167,7 @@ func writeSnapshotTree(repo *git.Repository, files []versionFileData) (plumbing.
 	}
 	var encode func(*node) (plumbing.Hash, error)
 	encode = func(n *node) (plumbing.Hash, error) {
-		entries := append([]object.TreeEntry(nil), n.files...)
+		entries := slices.Clone(n.files)
 		for name, child := range n.subdirs {
 			h, err := encode(child)
 			if err != nil {
@@ -197,21 +175,17 @@ func writeSnapshotTree(repo *git.Repository, files []versionFileData) (plumbing.
 			}
 			entries = append(entries, object.TreeEntry{Name: name, Mode: filemode.Dir, Hash: h})
 		}
-		sort.Slice(entries, func(i, j int) bool {
-			l, r := entries[i].Name, entries[j].Name
-			if entries[i].Mode == filemode.Dir {
+		slices.SortFunc(entries, func(a, b object.TreeEntry) int {
+			l, r := a.Name, b.Name
+			if a.Mode == filemode.Dir {
 				l += "/"
 			}
-			if entries[j].Mode == filemode.Dir {
+			if b.Mode == filemode.Dir {
 				r += "/"
 			}
-			return l < r
+			return strings.Compare(l, r)
 		})
-		enc := repo.Storer.NewEncodedObject()
-		if err := (&object.Tree{Entries: entries}).Encode(enc); err != nil {
-			return plumbing.ZeroHash, err
-		}
-		return repo.Storer.SetEncodedObject(enc)
+		return encodeGitObject(repo, &object.Tree{Entries: entries})
 	}
 	return encode(root)
 }
@@ -221,34 +195,21 @@ func removeVersionExcludedIndexEntries(repo *git.Repository) error {
 	if err != nil {
 		return err
 	}
-	kept, changed := idx.Entries[:0], false
+	origLen := len(idx.Entries)
+	kept := idx.Entries[:0]
 	for _, e := range idx.Entries {
-		if isVersionExcludedRelPath(e.Name) {
-			changed = true
-			continue
+		if !isVersionExcludedRelPath(e.Name) {
+			kept = append(kept, e)
 		}
-		kept = append(kept, e)
 	}
-	if !changed {
+	if len(kept) == origLen {
 		return nil
 	}
 	idx.Entries = kept
 	return repo.Storer.SetIndex(idx)
 }
 
-func (s *Service) commitFiles(id string) (map[string]versionFileData, error) {
-	return s.loadCommitFiles(id, true)
-}
-
-func (s *Service) commitFileIndex(id string) (map[string]versionFileData, error) {
-	return s.loadCommitFiles(id, false)
-}
-
-func (s *Service) loadCommitFiles(id string, readContent bool) (map[string]versionFileData, error) {
-	repo, err := s.openVersionRepo()
-	if err != nil {
-		return nil, err
-	}
+func commitFilesFromRepo(repo *git.Repository, id string) (map[string]versionFileData, error) {
 	commit, err := repo.CommitObject(plumbing.NewHash(strings.TrimSpace(id)))
 	if err != nil {
 		return nil, err
@@ -259,41 +220,31 @@ func (s *Service) loadCommitFiles(id string, readContent bool) (map[string]versi
 	}
 	files := map[string]versionFileData{}
 	err = iter.ForEach(func(file *object.File) error {
-		if !readContent {
-			if isVersionExcludedRelPath(file.Name) {
-				return nil
-			}
+		if !isVersionExcludedRelPath(file.Name) {
 			files[file.Name] = versionFileData{Path: file.Name, Hash: file.Hash.String(), Size: file.Size, Mode: file.Mode}
-			return nil
 		}
-		reader, err := file.Reader()
-		if err != nil {
-			return err
-		}
-		data, rerr := io.ReadAll(reader)
-		cerr := reader.Close()
-		if rerr != nil {
-			return rerr
-		}
-		if cerr != nil {
-			return cerr
-		}
-		text := isTextBytes(data)
-		chars := 0
-		if text {
-			chars = utf8.RuneCount(data)
-		}
-		files[file.Name] = versionFileData{Path: file.Name, Hash: file.Hash.String(), Size: int64(len(data)), Chars: chars, Text: text}
 		return nil
 	})
 	return files, err
 }
 
-func (s *Service) readCommitFile(id, rel string) ([]byte, error) {
-	repo, err := s.openVersionRepo()
+func (s *Service) commitFiles(id string) (map[string]versionFileData, error) {
+	repo, err := s.openRepo(true)
 	if err != nil {
 		return nil, err
 	}
+	return commitFilesFromRepo(repo, id)
+}
+
+func readBlobBytes(repo *git.Repository, hash string) ([]byte, error) {
+	blob, err := repo.BlobObject(plumbing.NewHash(hash))
+	if err != nil {
+		return nil, err
+	}
+	return readCloser(blob.Reader())
+}
+
+func readCommitFileFromRepo(repo *git.Repository, id, rel string) ([]byte, error) {
 	commit, err := repo.CommitObject(plumbing.NewHash(strings.TrimSpace(id)))
 	if err != nil {
 		return nil, err
@@ -302,142 +253,49 @@ func (s *Service) readCommitFile(id, rel string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	reader, err := file.Reader()
-	if err != nil {
-		return nil, err
-	}
-	defer reader.Close()
-	return io.ReadAll(reader)
+	return readCloser(file.Reader())
 }
 
-// --- Workspace visibility, stat cache, and status scanning ---
+// --- Workspace scanning, stat cache, and path safety ---
 
-type WorkspaceFileSet struct{ root string }
-
-func (w WorkspaceFileSet) Collect() ([]versionFileData, error) {
-	snap, err := collectVersionFilesWithCache(context.Background(), w.root, w.root, nil, nil, "")
-	return snap.files, err
-}
-
-func (s *Service) collectVisibleFiles() ([]versionFileData, error) {
-	snap, err := s.collectWorkspaceSnapshot(nil)
-	return snap.files, err
-}
-
-func (s *Service) collectWorkspaceSnapshot(store gitstorer.EncodedObjectStorer) (workspaceSnapshot, error) {
-	return s.collectWorkspaceSnapshotCtx(context.Background(), store)
-}
-
-func (s *Service) collectWorkspaceSnapshotCtx(ctx context.Context, store gitstorer.EncodedObjectStorer) (workspaceSnapshot, error) {
+func (s *Service) scanWorkspace(ctx context.Context, store gitstorer.EncodedObjectStorer) (workspaceSnapshot, error) {
 	cache := loadStatCache(s.repository)
-	snap, err := collectVersionFilesWithCache(ctx, s.workspace, s.workspace, store, cache, s.nestedExcludedRel())
-	if err == nil {
-		cache.save()
-	}
-	return snap, err
-}
-
-func (s *Service) nestedExcludedRel() string {
-	if s == nil || strings.TrimSpace(s.workspace) == "" || strings.TrimSpace(s.repository) == "" {
-		return ""
-	}
-	ws, target := resolveExistingPath(s.workspace), resolveExistingPath(s.repository)
-	if filepath.Base(filepath.Dir(target)) == "versions" {
-		target = filepath.Dir(target)
-	}
-	rel, err := filepath.Rel(ws, target)
-	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return ""
-	}
-	return filepath.ToSlash(rel)
-}
-
-func resolveExistingPath(input string) string {
-	abs, err := filepath.Abs(input)
-	if err != nil {
-		return filepath.Clean(input)
-	}
-	abs = filepath.Clean(abs)
-	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
-		return filepath.Clean(resolved)
-	}
-	var suffix []string
-	for curr := abs; ; {
-		parent := filepath.Dir(curr)
-		if parent == curr {
-			return abs
-		}
-		suffix = append(suffix, filepath.Base(curr))
-		curr = parent
-		if resolved, err := filepath.EvalSymlinks(curr); err == nil {
-			parts := make([]string, 0, len(suffix)+1)
-			parts = append(parts, resolved)
-			for i := len(suffix) - 1; i >= 0; i-- {
-				parts = append(parts, suffix[i])
-			}
-			return filepath.Clean(filepath.Join(parts...))
-		}
-	}
-}
-
-func collectVersionFilesWithCache(ctx context.Context, root, base string, store gitstorer.EncodedObjectStorer, cache *statCache, extraExcludedRel string) (workspaceSnapshot, error) {
 	files, byPath, seen := []versionFileData{}, map[string]versionFileData{}, map[string]bool{}
 	var totalBytes int64
-	err := walkVersionFiles(ctx, root, base, extraExcludedRel, func(p, rel string, info os.FileInfo) error {
-		if info.Size() > MaxVersionFileBytes {
-			slog.DebugContext(ctx, "[versions] skipping oversized file during snapshot", "path", rel, "size", info.Size())
-			return nil
-		}
-		mode, err := filemode.NewFromOSFileMode(info.Mode())
-		if err != nil {
-			return fmt.Errorf("map version file mode %q: %w", p, err)
-		}
-		slashRel := filepath.ToSlash(rel)
-		seen[slashRel] = true
-		if cachedHash, ok := cache.lookup(slashRel, info, mode); ok && (store == nil || store.HasEncodedObject(plumbing.NewHash(cachedHash)) == nil) {
-			f := versionFileData{Path: slashRel, Abs: p, Hash: cachedHash, Size: info.Size(), Mode: mode, ModifiedAt: info.ModTime()}
-			files, byPath[f.Path], totalBytes = append(files, f), f, totalBytes+f.Size
-			return nil
-		}
-		data, err := os.ReadFile(p)
-		if err != nil {
-			return fmt.Errorf("read version file %q: %w", p, err)
-		}
-		hash := plumbing.ComputeHash(plumbing.BlobObject, data)
-		if store != nil {
-			if hash, err = storeGitBlob(store, data); err != nil {
-				return err
+	err := walkVersionFiles(ctx, s.workspace, s.nestedExcludedRel(), func(p, rel string, info os.FileInfo, mode filemode.FileMode) error {
+		seen[rel] = true
+		hash, ok := cache.lookup(rel, info, mode)
+		if !ok || (store != nil && store.HasEncodedObject(plumbing.NewHash(hash)) != nil) {
+			data, err := os.ReadFile(p)
+			if err != nil {
+				return fmt.Errorf("read version file %q: %w", p, err)
 			}
+			h := plumbing.ComputeHash(plumbing.BlobObject, data)
+			if store != nil {
+				if h, err = storeGitBlob(store, data); err != nil {
+					return err
+				}
+			}
+			hash = h.String()
+			cache.put(rel, info, mode, hash)
 		}
-		text := isTextBytes(data)
-		chars := 0
-		if text {
-			chars = utf8.RuneCount(data)
-		}
-		cache.put(slashRel, info, mode, hash.String())
-		f := versionFileData{Path: slashRel, Abs: p, Hash: hash.String(), Size: info.Size(), Chars: chars, Text: text, Mode: mode, ModifiedAt: info.ModTime()}
-		files, byPath[f.Path], totalBytes = append(files, f), f, totalBytes+f.Size
+		f := versionFileData{Path: rel, Abs: p, Hash: hash, Size: info.Size(), Mode: mode}
+		files, byPath[rel], totalBytes = append(files, f), f, totalBytes+f.Size
 		return nil
 	})
 	if err != nil {
 		return workspaceSnapshot{}, err
 	}
 	cache.pruneMissing(seen)
-	sort.SliceStable(files, func(i, j int) bool { return files[i].Path < files[j].Path })
+	cache.save()
+	slices.SortStableFunc(files, func(a, b versionFileData) int { return strings.Compare(a.Path, b.Path) })
 	return workspaceSnapshot{files: files, byPath: byPath, totalBytes: totalBytes}, nil
 }
 
 func (s *Service) statusChanges(ctx context.Context, baseline map[string]versionFileData) ([]VersionChange, error) {
 	cache := loadStatCache(s.repository)
 	current, seen, buf := make(map[string]versionFileData), make(map[string]bool), make([]byte, 64*1024)
-	err := walkVersionFiles(ctx, s.workspace, s.workspace, s.nestedExcludedRel(), func(p, rel string, info os.FileInfo) error {
-		if info.Size() > MaxVersionFileBytes {
-			return nil
-		}
-		mode, err := filemode.NewFromOSFileMode(info.Mode())
-		if err != nil {
-			return fmt.Errorf("map version file mode %q: %w", p, err)
-		}
+	err := walkVersionFiles(ctx, s.workspace, s.nestedExcludedRel(), func(p, rel string, info os.FileInfo, mode filemode.FileMode) error {
 		seen[rel] = true
 		f := versionFileData{Path: rel, Size: info.Size(), Mode: mode}
 		if old, exists := baseline[rel]; exists && old.Size == f.Size && old.Mode == mode {
@@ -490,7 +348,7 @@ func hashVersionContent(ctx context.Context, r io.Reader, size int64, buf []byte
 	}
 }
 
-func walkVersionFiles(ctx context.Context, root, base, extraExcludedRel string, visit func(p, rel string, info os.FileInfo) error) error {
+func walkVersionFiles(ctx context.Context, root, extraExcludedRel string, visit func(p, rel string, info os.FileInfo, mode filemode.FileMode) error) error {
 	var patterns []gitignore.Pattern
 	readGitignoreInto(filepath.Join(root, ".gitignore"), nil, &patterns)
 	matcher := gitignore.NewMatcher(patterns)
@@ -504,7 +362,7 @@ func walkVersionFiles(ctx context.Context, root, base, extraExcludedRel string, 
 		if p == root {
 			return nil
 		}
-		rel, err := filepath.Rel(base, p)
+		rel, err := filepath.Rel(root, p)
 		if err != nil {
 			return err
 		}
@@ -533,10 +391,17 @@ func walkVersionFiles(ctx context.Context, root, base, extraExcludedRel string, 
 		if err != nil {
 			return fmt.Errorf("inspect version file %q: %w", p, err)
 		}
-		if !info.Mode().IsRegular() {
+		if !info.Mode().IsRegular() || info.Size() > MaxVersionFileBytes {
+			if info.Size() > MaxVersionFileBytes {
+				slog.DebugContext(ctx, "[versions] skipping oversized file during snapshot", "path", rel, "size", info.Size())
+			}
 			return nil
 		}
-		return visit(p, rel, info)
+		mode, err := filemode.NewFromOSFileMode(info.Mode())
+		if err != nil {
+			return fmt.Errorf("map version file mode %q: %w", p, err)
+		}
+		return visit(p, rel, info, mode)
 	})
 }
 
@@ -549,13 +414,47 @@ func readGitignoreInto(filePath string, domain []string, patterns *[]gitignore.P
 	added, scanner := false, bufio.NewScanner(f)
 	for scanner.Scan() {
 		line := strings.TrimRight(scanner.Text(), "\r")
-		if trim := strings.TrimSpace(line); trim == "" || strings.HasPrefix(trim, "#") {
-			continue
+		if trim := strings.TrimSpace(line); trim != "" && !strings.HasPrefix(trim, "#") {
+			*patterns = append(*patterns, gitignore.ParsePattern(line, domain))
+			added = true
 		}
-		*patterns = append(*patterns, gitignore.ParsePattern(line, domain))
-		added = true
 	}
 	return added
+}
+
+func (s *Service) nestedExcludedRel() string {
+	if s == nil || strings.TrimSpace(s.workspace) == "" || strings.TrimSpace(s.repository) == "" {
+		return ""
+	}
+	ws, target := resolveExistingPath(s.workspace), resolveExistingPath(s.repository)
+	if filepath.Base(filepath.Dir(target)) == "versions" {
+		target = filepath.Dir(target)
+	}
+	rel, err := filepath.Rel(ws, target)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return ""
+	}
+	return filepath.ToSlash(rel)
+}
+
+func resolveExistingPath(input string) string {
+	abs, err := filepath.Abs(input)
+	if err != nil {
+		return filepath.Clean(input)
+	}
+	abs = filepath.Clean(abs)
+	var suffix []string
+	for curr := abs; ; {
+		if resolved, err := filepath.EvalSymlinks(curr); err == nil {
+			slices.Reverse(suffix)
+			return filepath.Clean(filepath.Join(append([]string{resolved}, suffix...)...))
+		}
+		parent := filepath.Dir(curr)
+		if parent == curr {
+			return abs
+		}
+		suffix, curr = append(suffix, filepath.Base(curr)), parent
+	}
 }
 
 func storeGitBlob(store gitstorer.EncodedObjectStorer, data []byte) (plumbing.Hash, error) {
@@ -594,7 +493,7 @@ func versionProtectedExcludedDirs() []string {
 }
 
 func isVersionExcludedRelPath(relPath string) bool {
-	clean := filepath.ToSlash(filepath.Clean(filepath.FromSlash(relPath)))
+	clean := cleanSlashPath(relPath)
 	if journalLeaseName.MatchString(filepath.Base(clean)) || clean == ".git" || strings.HasPrefix(clean, ".git/") {
 		return true
 	}
@@ -620,17 +519,31 @@ func safeVisiblePath(workspace, relPath string) (string, error) {
 	if isVersionExcludedRelPath(filepath.ToSlash(cleanRel)) {
 		return "", errors.New("path is excluded from version snapshots")
 	}
-	for _, part := range strings.Split(cleanRel, string(filepath.Separator)) {
-		if part == "" {
-			return "", errors.New("path cannot be empty")
-		}
-	}
 	cleanWs := filepath.Clean(workspace)
 	abs := filepath.Clean(filepath.Join(cleanWs, cleanRel))
 	if abs != cleanWs && !strings.HasPrefix(abs, cleanWs+string(filepath.Separator)) {
 		return "", errors.New("path is outside the workspace")
 	}
 	return abs, nil
+}
+
+func writeAtomicJSON(dst string, v any) error {
+	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+		return err
+	}
+	data, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	tmp := dst + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 // --- Stat cache (rebuildable index alongside repository) ---
@@ -641,6 +554,11 @@ type statCacheEntry struct {
 	CachedAtNano int64             `json:"c"`
 	Mode         filemode.FileMode `json:"p"`
 	Hash         string            `json:"h"`
+}
+
+type statCacheDoc struct {
+	Version int                       `json:"version"`
+	Entries map[string]statCacheEntry `json:"entries"`
 }
 
 type statCache struct {
@@ -655,24 +573,14 @@ func loadStatCache(repository string) *statCache {
 		return c
 	}
 	c.path = filepath.Join(filepath.Dir(repository), "stat-cache.idx.json")
-	data, err := os.ReadFile(c.path)
-	if err != nil {
-		return c
-	}
-	var doc struct {
-		Version int                       `json:"version"`
-		Entries map[string]statCacheEntry `json:"entries"`
-	}
-	if json.Unmarshal(data, &doc) == nil && doc.Version == statCacheVersion && doc.Entries != nil {
+	var doc statCacheDoc
+	if data, err := os.ReadFile(c.path); err == nil && json.Unmarshal(data, &doc) == nil && doc.Version == statCacheVersion && doc.Entries != nil {
 		c.entries = doc.Entries
 	}
 	return c
 }
 
 func (c *statCache) lookup(rel string, info os.FileInfo, mode filemode.FileMode) (string, bool) {
-	if c == nil {
-		return "", false
-	}
 	e, ok := c.entries[rel]
 	if !ok || e.Hash == "" || e.Size != info.Size() || e.ModTimeNano != info.ModTime().UnixNano() || e.Mode != mode || e.CachedAtNano-e.ModTimeNano < int64(racyCleanWindow) {
 		return "", false
@@ -681,7 +589,7 @@ func (c *statCache) lookup(rel string, info os.FileInfo, mode filemode.FileMode)
 }
 
 func (c *statCache) put(rel string, info os.FileInfo, mode filemode.FileMode, hash string) {
-	if c == nil || hash == "" {
+	if hash == "" {
 		return
 	}
 	next := statCacheEntry{Size: info.Size(), ModTimeNano: info.ModTime().UnixNano(), CachedAtNano: time.Now().UnixNano(), Mode: mode, Hash: hash}
@@ -692,9 +600,6 @@ func (c *statCache) put(rel string, info os.FileInfo, mode filemode.FileMode, ha
 }
 
 func (c *statCache) pruneMissing(seen map[string]bool) {
-	if c == nil {
-		return
-	}
 	for rel := range c.entries {
 		if !seen[rel] {
 			delete(c.entries, rel)
@@ -704,25 +609,7 @@ func (c *statCache) pruneMissing(seen map[string]bool) {
 }
 
 func (c *statCache) save() {
-	if c == nil || !c.dirty || c.path == "" {
-		return
-	}
-	if os.MkdirAll(filepath.Dir(c.path), 0o700) != nil {
-		return
-	}
-	data, err := json.Marshal(struct {
-		Version int                       `json:"version"`
-		Entries map[string]statCacheEntry `json:"entries"`
-	}{statCacheVersion, c.entries})
-	if err != nil {
-		return
-	}
-	tmp := c.path + ".tmp"
-	if os.WriteFile(tmp, data, 0o600) == nil {
-		if os.Rename(tmp, c.path) == nil {
-			c.dirty = false
-		} else {
-			_ = os.Remove(tmp)
-		}
+	if c.dirty && c.path != "" && writeAtomicJSON(c.path, statCacheDoc{statCacheVersion, c.entries}) == nil {
+		c.dirty = false
 	}
 }

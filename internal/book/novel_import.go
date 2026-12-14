@@ -18,31 +18,27 @@ import (
 )
 
 const (
-	NovelImportMaxPreviewChapters = 12
-	NovelImportDefaultSampleChars = 20000
-	NovelImportMinSampleChars     = 2000
-	NovelImportMaxSampleChars     = 100000
-
-	NovelImportSplitStrategyBuiltin = "builtin"
-	NovelImportSplitStrategyLocal   = "local_regex"
-	NovelImportSplitStrategyAgent   = "tool_agent_regex"
-	NovelImportSplitStrategyCustom  = "custom_regex"
-
+	NovelImportMaxPreviewChapters         = 12
+	NovelImportDefaultSampleChars         = 20000
+	NovelImportMinSampleChars             = 2000
+	NovelImportMaxSampleChars             = 100000
+	NovelImportSplitStrategyBuiltin       = "builtin"
+	NovelImportSplitStrategyLocal         = "local_regex"
+	NovelImportSplitStrategyAgent         = "tool_agent_regex"
+	NovelImportSplitStrategyCustom        = "custom_regex"
 	NovelImportSingleChapterWarning       = "novel_import_single_chapter"
 	NovelImportAgentFallbackWarning       = "novel_import_agent_fallback"
 	NovelImportRegexFewChaptersWarning    = "novel_import_regex_few_chapters"
 	NovelImportRegexFallbackWarningPrefix = "novel_import_regex_fallback:"
-
-	NovelImportLanguageChinese = "zh"
-	NovelImportLanguageEnglish = "en"
-	NovelImportLanguageUnknown = "unknown"
+	NovelImportLanguageChinese            = "zh"
+	NovelImportLanguageEnglish            = "en"
+	NovelImportLanguageUnknown            = "unknown"
 )
 
 var (
-	prefaceLineRe    = regexp.MustCompile(`^(?:(?:序章|楔子|引子|前言|序幕|序言|尾声|后记|番外)(?:\s*[0-9零〇一二三四五六七八九十百千万两]*\s*(?:[:：、\-—.．]\s*)?[^\n\r]{0,80})?|序(?:\s*[:：、\-—.．]\s*[^\n\r]{0,80})?)$`)
-	numberedLineRe   = regexp.MustCompile(`^[0-9]{1,4}[\.、]\s*[^\n\r]{1,80}$`)
-	blankLinePattern = regexp.MustCompile(`\n{3,}`)
-
+	prefaceLineRe               = regexp.MustCompile(`^(?:(?:序章|楔子|引子|前言|序幕|序言|尾声|后记|番外)(?:\s*[0-9零〇一二三四五六七八九十百千万两]*\s*(?:[:：、\-—.．]\s*)?[^\n\r]{0,80})?|序(?:\s*[:：、\-—.．]\s*[^\n\r]{0,80})?)$`)
+	numberedLineRe              = regexp.MustCompile(`^[0-9]{1,4}[\.、]\s*[^\n\r]{1,80}$`)
+	blankLinePattern            = regexp.MustCompile(`\n{3,}`)
 	localChapterRegexCandidates = []struct{ name, pattern string }{
 		{"common_novel_title", `(?i)^\s*((?:第[0-9零〇一二三四五六七八九十百千万两]+[章节卷回部集]|卷[0-9零〇一二三四五六七八九十百千万两]+|[0-9零〇一二三四五六七八九十百千万两]+卷|[上下前后终][卷部]|序章|楔子|引子|前言|序幕|序言|尾声|后记|番外|chapter\s+[0-9ivxlcdm]+|part\s+[0-9ivxlcdm]+|volume\s+[0-9ivxlcdm]+|section\s+[0-9ivxlcdm]+)[^\n\r]{0,80})$`},
 		{"markdown", `^\s{0,3}#{1,6}\s+(.+?)\s*$`},
@@ -134,10 +130,7 @@ type novelImportMarker struct {
 
 func PreviewNovelImport(filename string, data []byte, opts ...NovelImportOptions) (NovelImportPreview, error) {
 	parsed, err := parseNovelImport(filename, data, mergeNovelImportOptions(opts...))
-	if err != nil {
-		return NovelImportPreview{}, err
-	}
-	return parsed.Preview, nil
+	return parsed.Preview, err
 }
 
 func ImportNovelToWorkspace(workspace, filename string, data []byte, opts ...NovelImportOptions) (NovelImportPreview, []string, error) {
@@ -152,13 +145,13 @@ func ImportNovelToWorkspace(workspace, filename string, data []byte, opts ...Nov
 		return NovelImportPreview{}, nil, err
 	}
 	svc := NewService(workspace)
-	for _, path := range parsed.containers {
-		if err := svc.Create(path, "dir", ""); err != nil && !os.IsExist(err) {
+	for _, p := range parsed.containers {
+		if err := svc.Create(p, "dir", ""); err != nil && !os.IsExist(err) {
 			return NovelImportPreview{}, nil, err
 		}
 	}
-	paths := make([]string, 0, len(parsed.Chapters))
-	for _, ch := range parsed.Chapters {
+	paths := make([]string, len(parsed.Chapters))
+	for i, ch := range parsed.Chapters {
 		dst := filepath.Join(workspace, filepath.FromSlash(ch.Path))
 		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 			return NovelImportPreview{}, nil, fmt.Errorf("创建章节子目录失败: %w", err)
@@ -166,7 +159,7 @@ func ImportNovelToWorkspace(workspace, filename string, data []byte, opts ...Nov
 		if err := os.WriteFile(dst, []byte(ch.Content), 0o644); err != nil {
 			return NovelImportPreview{}, nil, fmt.Errorf("写入章节失败 %s: %w", ch.Path, err)
 		}
-		paths = append(paths, ch.Path)
+		paths[i] = ch.Path
 	}
 	preview := parsed.Preview
 	for i := range preview.Chapters {
@@ -193,13 +186,12 @@ func parseNovelImport(filename string, data []byte, opts NovelImportOptions) (pa
 	if err != nil {
 		return parsedNovel{}, fmt.Errorf("只支持 UTF-8、UTF-16 或 GB18030 编码的 txt/md 文件")
 	}
-	text := normalizeNovelText(decoded)
-	if strings.TrimSpace(text) == "" {
+	text := strings.TrimSpace(blankLinePattern.ReplaceAllString(strings.TrimPrefix(strings.ReplaceAll(strings.ReplaceAll(decoded, "\r\n", "\n"), "\r", "\n"), "\ufeff"), "\n\n"))
+	if text == "" {
 		return parsedNovel{}, fmt.Errorf("文件内容为空")
 	}
 	opts.sourceExt = ext
-	language := detectNovelImportLanguage(text)
-	title := strings.TrimSuffix(filepath.Base(name), filepath.Ext(name))
+	language, title := detectNovelImportLanguage(text), strings.TrimSuffix(filepath.Base(name), filepath.Ext(name))
 	chapters, splitStrategy, splitRegex, warnings, err := splitNovelChaptersWithOptions(text, opts)
 	if err != nil {
 		slog.ErrorContext(context.Background(), fmt.Sprintf("[novel-import] parse failed filename=%q err=%v", name, err))
@@ -213,16 +205,14 @@ func parseNovelImport(filename string, data []byte, opts NovelImportOptions) (pa
 	chapters, structure, containers := reshapeNovelChapters(chapters, opts.Structure, language)
 	totalChars := 0
 	for i := range chapters {
-		chapters[i].Index = i + 1
-		chapters[i].Chars = utf8.RuneCountInString(chapters[i].Content)
+		chapters[i].Index, chapters[i].Chars = i+1, utf8.RuneCountInString(chapters[i].Content)
 		totalChars += chapters[i].Chars
 	}
 	if len(chapters) == 1 {
 		warnings = append(warnings, NovelImportSingleChapterWarning)
 	}
-	previewCount := min(len(chapters), NovelImportMaxPreviewChapters)
-	previewChapters := make([]NovelImportChapter, previewCount)
-	for i := 0; i < previewCount; i++ {
+	previewChapters := make([]NovelImportChapter, min(len(chapters), NovelImportMaxPreviewChapters))
+	for i := range previewChapters {
 		previewChapters[i] = chapters[i].NovelImportChapter
 	}
 	return parsedNovel{
@@ -248,11 +238,6 @@ func mergeNovelImportOptions(opts ...NovelImportOptions) NovelImportOptions {
 	out.SampleChars = min(max(out.SampleChars, NovelImportMinSampleChars), NovelImportMaxSampleChars)
 	out.SplitStrategy, out.SplitRegex = strings.TrimSpace(out.SplitStrategy), strings.TrimSpace(out.SplitRegex)
 	return out
-}
-
-func normalizeNovelText(text string) string {
-	text = strings.TrimPrefix(strings.ReplaceAll(strings.ReplaceAll(text, "\r\n", "\n"), "\r", "\n"), "\ufeff")
-	return strings.TrimSpace(blankLinePattern.ReplaceAllString(text, "\n\n"))
 }
 
 func formatPlainTextChapterForMarkdown(content string) string {
@@ -348,10 +333,7 @@ func splitNovelChapters(text string, allowMarkdownHeadings bool) []parsedNovelCh
 	if len(markers) == 0 {
 		return []parsedNovelChapter{{NovelImportChapter: NovelImportChapter{Title: "正文"}, Content: text + "\n"}}
 	}
-	if chapters, err := chaptersFromMarkers(lines, markers); err == nil {
-		return chapters
-	}
-	return []parsedNovelChapter{{NovelImportChapter: NovelImportChapter{Title: "正文"}, Content: text + "\n"}}
+	return chaptersFromMarkers(lines, markers)
 }
 
 func splitNovelChaptersByRegex(text, pattern string) ([]parsedNovelChapter, error) {
@@ -366,7 +348,7 @@ func splitNovelChaptersByRegex(text, pattern string) ([]parsedNovelChapter, erro
 	if len(markers) == 0 {
 		return []parsedNovelChapter{{NovelImportChapter: NovelImportChapter{Title: "正文"}, Content: text + "\n"}}, nil
 	}
-	return chaptersFromMarkers(lines, markers)
+	return chaptersFromMarkers(lines, markers), nil
 }
 
 func inferLocalChapterSplitRegex(sample string, allowMarkdownHeadings bool) (string, bool) {
@@ -434,45 +416,57 @@ func isLikelyStandaloneChapterTitle(title string) bool {
 	return title != "" && utf8.RuneCountInString(title) <= 100 && !strings.ContainsAny(title, "。！？；!?;")
 }
 
-func chaptersFromMarkers(lines []string, markers []novelImportMarker) ([]parsedNovelChapter, error) {
+func chaptersFromMarkers(lines []string, markers []novelImportMarker) []parsedNovelChapter {
 	classifyMarkdownStructure(lines, markers)
+	threeLevel := false
 	for _, m := range markers {
 		if m.info.kind == novelImportTitleSection {
-			return threeLevelChaptersFromMarkers(lines, markers), nil
+			threeLevel = true
+			break
 		}
 	}
 	chapters := []parsedNovelChapter{}
-	currentVolume, volumeOrder := "", 0
 	if preface := strings.TrimSpace(strings.Join(lines[:markers[0].line], "\n")); preface != "" {
 		chapters = append(chapters, parsedNovelChapter{NovelImportChapter: NovelImportChapter{Title: "序章"}, Content: preface + "\n"})
 	}
-	for i, cur := range markers {
+	volume, parent, volumeOrder, parentOrder := "", "", 0, 0
+	for i, m := range markers {
 		end := len(lines)
 		if i+1 < len(markers) {
 			end = markers[i+1].line
 		}
-		if cur.info.kind == novelImportTitleVolume {
-			currentVolume, volumeOrder = cur.info.title, volumeOrder+1
-			if strings.TrimSpace(strings.Join(lines[cur.line+1:end], "\n")) == "" {
-				continue
+		body := strings.TrimSpace(strings.Join(lines[m.line+1:end], "\n"))
+		full := strings.TrimSpace(strings.Join(lines[m.line:end], "\n"))
+		if !threeLevel {
+			if m.info.kind == novelImportTitleVolume {
+				volume, volumeOrder = m.info.title, volumeOrder+1
+				if body == "" {
+					continue
+				}
 			}
-			chapters = append(chapters, parsedNovelChapter{
-				volumeOrder: volumeOrder, NovelImportChapter: NovelImportChapter{Title: cur.info.title, Volume: currentVolume},
-				Content: strings.TrimSpace(strings.Join(lines[cur.line:end], "\n")) + "\n",
-			})
+			if full != "" {
+				chapters = append(chapters, parsedNovelChapter{volumeOrder: volumeOrder, NovelImportChapter: NovelImportChapter{Title: m.info.title, Volume: volume}, Content: full + "\n"})
+			}
 			continue
 		}
-		if content := strings.TrimSpace(strings.Join(lines[cur.line:end], "\n")); content != "" {
-			chapters = append(chapters, parsedNovelChapter{
-				volumeOrder: volumeOrder, NovelImportChapter: NovelImportChapter{Title: cur.info.title, Volume: currentVolume},
-				Content: content + "\n",
-			})
+		entry := parsedNovelChapter{NovelImportChapter: NovelImportChapter{Title: m.info.title}, Content: full + "\n"}
+		switch m.info.kind {
+		case novelImportTitleVolume:
+			volume, parent, volumeOrder, parentOrder, entry.volumeOnly = m.info.title, "", volumeOrder+1, parentOrder+1, body == ""
+		case novelImportTitleChapter:
+			parent, parentOrder, entry.emptyContainer = m.info.title, parentOrder+1, body == ""
+		case novelImportTitleSection:
+			if parent == "" {
+				parent, parentOrder = m.info.title, parentOrder+1
+			}
 		}
+		entry.Volume, entry.volumeOrder, entry.parent, entry.parentOrder = volume, volumeOrder, parent, parentOrder
+		chapters = append(chapters, entry)
 	}
 	if len(chapters) == 0 {
-		return []parsedNovelChapter{{NovelImportChapter: NovelImportChapter{Title: "正文"}, Content: strings.TrimSpace(strings.Join(lines, "\n")) + "\n"}}, nil
+		return []parsedNovelChapter{{NovelImportChapter: NovelImportChapter{Title: "正文"}, Content: strings.TrimSpace(strings.Join(lines, "\n")) + "\n"}}
 	}
-	return chapters, nil
+	return chapters
 }
 
 func isNovelVolumeTitle(title string) bool {
@@ -577,38 +571,6 @@ func classifyMarkdownStructure(lines []string, markers []novelImportMarker) {
 	}
 }
 
-func threeLevelChaptersFromMarkers(lines []string, markers []novelImportMarker) []parsedNovelChapter {
-	chapters := []parsedNovelChapter{}
-	volume, parent, volumeOrder, parentOrder := "", "", 0, 0
-	if preface := strings.TrimSpace(strings.Join(lines[:markers[0].line], "\n")); preface != "" {
-		chapters = append(chapters, parsedNovelChapter{NovelImportChapter: NovelImportChapter{Title: "序章"}, Content: preface + "\n"})
-	}
-	for i, m := range markers {
-		end := len(lines)
-		if i+1 < len(markers) {
-			end = markers[i+1].line
-		}
-		body := strings.TrimSpace(strings.Join(lines[m.line+1:end], "\n"))
-		entry := parsedNovelChapter{
-			NovelImportChapter: NovelImportChapter{Title: m.info.title},
-			Content:            strings.TrimSpace(strings.Join(lines[m.line:end], "\n")) + "\n",
-		}
-		switch m.info.kind {
-		case novelImportTitleVolume:
-			volume, parent, volumeOrder, parentOrder, entry.volumeOnly = m.info.title, "", volumeOrder+1, parentOrder+1, body == ""
-		case novelImportTitleChapter:
-			parent, parentOrder, entry.emptyContainer = m.info.title, parentOrder+1, body == ""
-		case novelImportTitleSection:
-			if parent == "" {
-				parent, parentOrder = m.info.title, parentOrder+1
-			}
-		}
-		entry.Volume, entry.volumeOrder, entry.parent, entry.parentOrder = volume, volumeOrder, parent, parentOrder
-		chapters = append(chapters, entry)
-	}
-	return chapters
-}
-
 func reshapeNovelChapters(chapters []parsedNovelChapter, target ChapterStructure, language string) ([]parsedNovelChapter, ChapterStructure, []string) {
 	detected := StructureChapters
 	for _, ch := range chapters {
@@ -654,8 +616,7 @@ func reshapeNovelChapters(chapters []parsedNovelChapter, target ChapterStructure
 			continue
 		}
 		if src.parent == "" || src.parent != lastParent || src.parentOrder != lastOrder || len(vol.chapters) == 0 {
-			title := firstNonEmptyText(src.parent, src.Title)
-			vol.chapters = append(vol.chapters, manuscriptChapter{title: title, container: src.parent != ""})
+			vol.chapters = append(vol.chapters, manuscriptChapter{title: firstNonEmptyText(src.parent, src.Title), container: src.parent != ""})
 			lastParent, lastOrder = src.parent, src.parentOrder
 		}
 		if ch := &vol.chapters[len(vol.chapters)-1]; !src.emptyContainer {
@@ -685,29 +646,27 @@ func reshapeNovelChapters(chapters []parsedNovelChapter, target ChapterStructure
 	return result, target, containers
 }
 
-func firstRunes(value string, max int) string {
-	if max <= 0 || utf8.RuneCountInString(value) <= max {
-		return value
+func firstRunes(v string, max int) string {
+	if max <= 0 || utf8.RuneCountInString(v) <= max {
+		return v
 	}
-	return string([]rune(value)[:max])
+	return string([]rune(v)[:max])
 }
 
 func chapterFilename(index int, title, language string) string {
-	cleanTitle := firstNonEmptyText(safeFilenamePart(title), "chapter")
-	chapterPart, titlePart := cleanTitle, ""
+	chapterPart, titlePart := firstNonEmptyText(safeFilenamePart(title), "chapter"), ""
 	if ch, rest := splitChapterTitleForFilename(title, language); ch != "" {
 		chapterPart, titlePart = safeFilenamePart(ch), safeFilenamePart(rest)
 	}
-	parts := []string{fmt.Sprintf("ch%05d", index), chapterPart}
 	if titlePart != "" {
-		parts = append(parts, titlePart)
+		return fmt.Sprintf("ch%05d-%s-%s.md", index, chapterPart, titlePart)
 	}
-	return strings.Join(parts, "-") + ".md"
+	return fmt.Sprintf("ch%05d-%s.md", index, chapterPart)
 }
 
 func prefixedVolumePath(index int, volume string) string {
 	if clean := safeFilenamePart(volume); clean != "" {
-		return filepath.ToSlash(filepath.Join("chapters", fmt.Sprintf("v%05d-%s", index, clean)))
+		return fmt.Sprintf("chapters/v%05d-%s", index, clean)
 	}
 	return "chapters"
 }
@@ -716,16 +675,16 @@ func splitChapterTitleForFilename(title, language string) (string, string) {
 	title = strings.TrimSpace(strings.Trim(title, "# \t"))
 	const trimCutset = " \t:：、-—.．"
 	if language == NovelImportLanguageEnglish {
-		if parsed, ok := parseEnglishOrdinal(title, enChapterDigitsRe, enChapterRomanRe); ok && parsed.separator != "" && !strings.EqualFold(parsed.word, "section") {
-			return strings.TrimSpace(title[:parsed.numEnd]), strings.TrimLeft(parsed.rest, trimCutset)
+		if p, ok := parseEnglishOrdinal(title, enChapterDigitsRe, enChapterRomanRe); ok && p.separator != "" && !strings.EqualFold(p.word, "section") {
+			return strings.TrimSpace(title[:p.numEnd]), strings.TrimLeft(p.rest, trimCutset)
 		}
 		if m := specialUnnumberedENRe.FindStringSubmatch(title); len(m) == 2 && (strings.EqualFold(m[1], "prologue") || strings.EqualFold(m[1], "epilogue")) {
 			return m[1], strings.TrimLeft(title[len(m[1]):], trimCutset)
 		}
 		return "", ""
 	}
-	if parsed, ok := parseChapterVisibleOrdinal(title, false, 0, 0); ok && parsed.kind == visibleOrdinalChinese {
-		return title[:parsed.numEnd] + parsed.unit, strings.TrimLeft(parsed.rest, trimCutset)
+	if p, ok := parseChapterVisibleOrdinal(title, false, 0, 0); ok && p.kind == visibleOrdinalChinese {
+		return title[:p.numEnd] + p.unit, strings.TrimLeft(p.rest, trimCutset)
 	}
 	if m := specialUnnumberedCNRe.FindStringSubmatch(title); len(m) == 2 && m[1] != "正文" {
 		return m[1], strings.TrimLeft(title[len(m[1]):], trimCutset)
@@ -736,10 +695,9 @@ func splitChapterTitleForFilename(title, language string) (string, string) {
 func detectNovelImportLanguage(text string) string {
 	han, latin := 0, 0
 	for _, r := range text {
-		switch {
-		case unicode.Is(unicode.Han, r):
+		if unicode.Is(unicode.Han, r) {
 			han++
-		case (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z'):
+		} else if (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') {
 			latin++
 		}
 		if han+latin >= 4000 {
@@ -795,8 +753,19 @@ func decodeNovelTextBytes(data []byte) (string, error) {
 			return decodeWith(textunicode.UTF16(textunicode.BigEndian, textunicode.ExpectBOM).NewDecoder().Bytes)
 		}
 	}
+	penalty := func(text string) int {
+		score := 0
+		for _, r := range text {
+			if r == utf8.RuneError {
+				score += 100
+			} else if r < 0x20 && r != '\n' && r != '\r' && r != '\t' {
+				score += 20
+			}
+		}
+		return score
+	}
 	if utf8.Valid(data) {
-		if text := string(data); decodedTextPenalty(text) == 0 {
+		if text := string(data); penalty(text) == 0 {
 			return text, nil
 		}
 	}
@@ -807,7 +776,7 @@ func decodeNovelTextBytes(data []byte) (string, error) {
 		textunicode.UTF16(textunicode.BigEndian, textunicode.IgnoreBOM).NewDecoder().Bytes,
 	} {
 		if text, err := decodeWith(fn); err == nil {
-			if score := decodedTextPenalty(text); score < bestScore {
+			if score := penalty(text); score < bestScore {
 				bestText, bestScore = text, score
 			}
 		}
@@ -816,18 +785,4 @@ func decodeNovelTextBytes(data []byte) (string, error) {
 		return "", fmt.Errorf("不支持的文本编码")
 	}
 	return bestText, nil
-}
-
-func decodedTextPenalty(text string) int {
-	score := 0
-	for _, r := range text {
-		switch {
-		case r == utf8.RuneError:
-			score += 100
-		case r == '\n' || r == '\r' || r == '\t':
-		case r < 0x20:
-			score += 20
-		}
-	}
-	return score
 }

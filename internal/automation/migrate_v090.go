@@ -1,10 +1,8 @@
 package automation
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
-	"io"
 	"io/fs"
 	"log/slog"
 	"os"
@@ -69,39 +67,17 @@ type legacyDurableRunFile struct {
 	Run      legacyRunRecord `json:"run"`
 }
 
-type legacyInboxFile struct {
-	Items []legacyInboxItem `json:"items"`
-}
-
-type legacyInboxItem struct {
-	ID           string            `json:"id"`
-	TaskID       string            `json:"task_id"`
-	TriggerID    string            `json:"trigger_id"`
-	ProjectID    string            `json:"project_id,omitempty"`
-	Status       string            `json:"status"`
-	NotifyPolicy string            `json:"notify_policy"`
-	Title        string            `json:"title"`
-	Summary      string            `json:"summary"`
-	Evidence     []TriggerEvidence `json:"evidence"`
-	RunID        string            `json:"run_id,omitempty"`
-	CreatedAt    time.Time         `json:"created_at"`
-	UpdatedAt    time.Time         `json:"updated_at"`
-	ReadAt       *time.Time        `json:"read_at,omitempty"`
-}
-
 // CleanupLegacyHostEffects removes the obsolete global host-effects outbox
 // directory left by v0.9.0. Failures are logged and never block startup.
 func CleanupLegacyHostEffects(dataDir string) {
-	dataDir = strings.TrimSpace(dataDir)
-	if dataDir == "" {
+	if dataDir = strings.TrimSpace(dataDir); dataDir == "" {
 		return
 	}
 	legacyDir := filepath.Join(dataDir, "automations", "host-effects")
-	if _, err := os.Stat(legacyDir); err != nil {
-		return
-	}
-	if err := os.RemoveAll(legacyDir); err != nil {
-		slog.Warn("[automation] failed to remove legacy host-effects directory", "path", legacyDir, "err", err)
+	if _, err := os.Stat(legacyDir); err == nil {
+		if err := os.RemoveAll(legacyDir); err != nil {
+			slog.Warn("[automation] failed to remove legacy host-effects directory", "path", legacyDir, "err", err)
+		}
 	}
 }
 
@@ -117,13 +93,11 @@ func migrateDirV090Locked(dir, projectID string) error {
 	if err != nil {
 		return err
 	}
-	var header struct {
-		Version int `json:"version"`
-	}
-	if err := json.Unmarshal(raw, &header); err != nil {
+	var legacy legacyTaskStoreFile
+	if err := json.Unmarshal(raw, &legacy); err != nil {
 		return fmt.Errorf("inspect automation tasks version: %w", err)
 	}
-	if header.Version >= StoreFormatVersion {
+	if legacy.Version >= storeFormatVersion {
 		return nil
 	}
 
@@ -134,16 +108,10 @@ func migrateDirV090Locked(dir, projectID string) error {
 		}
 	}
 
-	var legacy legacyTaskStoreFile
-	if err := json.Unmarshal(raw, &legacy); err != nil {
-		return fmt.Errorf("decode v0.9.0 automation tasks: %w", err)
-	}
-
 	now := time.Now().UTC()
 	activeTaskIDs := make(map[string]bool, len(legacy.Tasks))
 	migratedTasks := make([]Task, 0, len(legacy.Tasks))
-	mergedRuns := make(map[string]RunRecord)
-	mergedRevisions := make(map[string]uint64)
+	mergedRuns, mergedRevisions := make(map[string]RunRecord), make(map[string]uint64)
 
 	considerRun := func(rec legacyRunRecord, rev uint64) {
 		id := strings.TrimSpace(rec.ID)
@@ -153,15 +121,11 @@ func migrateDirV090Locked(dir, projectID string) error {
 		converted := convertLegacyRun(rec, projectID, now)
 		if existing, exists := mergedRuns[id]; exists {
 			prevRev := mergedRevisions[id]
-			if rev < prevRev {
-				return
-			}
-			if rev == prevRev && existing.Status != RunStatusFailed && converted.Status == RunStatusFailed {
+			if rev < prevRev || (rev == prevRev && existing.Status != RunStatusFailed && converted.Status == RunStatusFailed) {
 				return
 			}
 		}
-		mergedRuns[id] = converted
-		mergedRevisions[id] = rev
+		mergedRuns[id], mergedRevisions[id] = converted, rev
 	}
 
 	for _, old := range legacy.Tasks {
@@ -174,45 +138,25 @@ func migrateDirV090Locked(dir, projectID string) error {
 			if idx := strings.Index(triggerID, "@workspace:"); idx > 0 {
 				triggerID = triggerID[:idx]
 			}
-			if triggerID == "" {
-				continue
-			}
-			watermarks[triggerID] = TriggerWatermark{
-				LastCheckedAt: state.LastCheckedAt,
-				LastFiredAt:   state.LastMatchedAt,
+			if triggerID != "" {
+				watermarks[triggerID] = TriggerWatermark{LastCheckedAt: state.LastCheckedAt, LastFiredAt: state.LastMatchedAt}
 			}
 		}
-		task := Task{
-			ID:                strings.TrimSpace(old.ID),
-			Scope:             ScopeWorkspace,
-			Target:            ExecutionTarget{Kind: TargetKindWorkspace, ProjectID: strings.TrimSpace(projectID)},
-			Enabled:           old.Enabled,
-			Name:              old.Name,
-			Template:          old.Template,
-			Prompt:            old.Prompt,
-			ModelProfileID:    old.ModelProfileID,
-			Schedule:          old.Schedule,
-			Triggers:          old.Triggers,
-			TriggerWatermarks: watermarks,
-			SessionStrategy:   old.SessionStrategy,
-			CreatedAt:         old.CreatedAt,
-			UpdatedAt:         old.UpdatedAt,
-		}
-		if task.Target.ProjectID == "" {
-			task.Target.ProjectID = strings.TrimSpace(old.Target.ProjectID)
-		}
-		normalized, normErr := NormalizeTask(task)
+		normalized, normErr := normalizeTask(Task{
+			ID: strings.TrimSpace(old.ID), Scope: ScopeWorkspace,
+			Target:  ExecutionTarget{Kind: TargetKindWorkspace, ProjectID: firstNonEmpty(projectID, old.Target.ProjectID)},
+			Enabled: old.Enabled, Name: old.Name, Template: old.Template, Prompt: old.Prompt,
+			ModelProfileID: old.ModelProfileID, Schedule: old.Schedule, Triggers: old.Triggers,
+			TriggerWatermarks: watermarks, SessionStrategy: old.SessionStrategy,
+			CreatedAt: old.CreatedAt, UpdatedAt: old.UpdatedAt,
+		})
 		if normErr != nil {
 			slog.Warn("[automation] skip invalid v0.9.0 task during migration", "task_id", old.ID, "err", normErr)
 			continue
 		}
-		normalized.Target.Workspace = ""
-		normalized.CatalogID = ""
-		normalized.LastRun = nil
-		normalized.RecentRuns = nil
+		normalized.Target.Workspace, normalized.CatalogID, normalized.LastRun, normalized.RecentRuns = "", "", nil, nil
 		activeTaskIDs[normalized.ID] = true
 		migratedTasks = append(migratedTasks, normalized)
-
 		for _, run := range old.RecentRuns {
 			considerRun(run, 0)
 		}
@@ -222,56 +166,34 @@ func migrateDirV090Locked(dir, projectID string) error {
 	}
 
 	for _, subDir := range []string{"runs", "run-obligations"} {
-		entries, readErr := os.ReadDir(filepath.Join(dir, subDir))
-		if readErr != nil {
-			continue
-		}
+		entries, _ := os.ReadDir(filepath.Join(dir, subDir))
 		for _, entry := range entries {
 			if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
 				continue
 			}
-			data, fileErr := os.ReadFile(filepath.Join(dir, subDir, entry.Name()))
-			if fileErr != nil {
-				continue
+			if record, err := readJSONFile[legacyDurableRunFile](filepath.Join(dir, subDir, entry.Name()), "legacy run"); err == nil {
+				considerRun(record.Run, record.Revision)
 			}
-			var record legacyDurableRunFile
-			if jsonErr := json.Unmarshal(data, &record); jsonErr != nil {
-				continue
-			}
-			considerRun(record.Run, record.Revision)
 		}
 	}
 
 	runs := make([]RunRecord, 0, len(mergedRuns))
 	for _, run := range mergedRuns {
-		if len(activeTaskIDs) > 0 && !activeTaskIDs[run.TaskID] {
-			continue
+		if len(activeTaskIDs) == 0 || activeTaskIDs[run.TaskID] {
+			runs = append(runs, run)
 		}
-		runs = append(runs, run)
 	}
-	sort.SliceStable(runs, func(i, j int) bool {
-		return runs[i].StartedAt.Before(runs[j].StartedAt)
-	})
+	sort.SliceStable(runs, func(i, j int) bool { return runs[i].StartedAt.Before(runs[j].StartedAt) })
 	if err := writeRunsJSONL(filepath.Join(dir, "runs.jsonl"), compactRuns(runs)); err != nil {
 		return fmt.Errorf("write migrated automation runs: %w", err)
 	}
-
 	if err := migrateInboxV090Locked(dir, projectID); err != nil {
 		return fmt.Errorf("migrate v0.9.0 automation inbox: %w", err)
 	}
-
 	if err := writeTasksFile(tasksPath, migratedTasks); err != nil {
 		return fmt.Errorf("write migrated automation tasks: %w", err)
 	}
-
-	for _, obsolete := range []string{
-		"runs",
-		"run-obligations",
-		".run-leases",
-		".trigger-leases",
-		"tasks.json.lock",
-		"inbox.json.lock",
-	} {
+	for _, obsolete := range []string{"runs", "run-obligations", ".run-leases", ".trigger-leases", "tasks.json.lock", "inbox.json.lock"} {
 		_ = os.RemoveAll(filepath.Join(dir, obsolete))
 	}
 	slog.Info("[automation] migrated v0.9.0 automation store", "dir", dir, "tasks", len(migratedTasks), "runs", len(runs))
@@ -279,105 +201,68 @@ func migrateDirV090Locked(dir, projectID string) error {
 }
 
 func convertLegacyRun(old legacyRunRecord, projectID string, now time.Time) RunRecord {
-	pid := strings.TrimSpace(projectID)
-	if pid == "" {
-		pid = strings.TrimSpace(old.ProjectID)
+	trigger := strings.TrimSpace(old.Trigger)
+	switch trigger {
+	case TriggerSchedule, TriggerChapterBatch, TriggerSemantic, TriggerManual:
+	case "condition":
+		trigger = TriggerSemantic
+	default:
+		trigger = TriggerManual
 	}
 	run := RunRecord{
-		ID:              strings.TrimSpace(old.ID),
-		TaskID:          strings.TrimSpace(old.TaskID),
-		Trigger:         normalizeLegacyTrigger(old.Trigger),
-		SessionID:       strings.TrimSpace(old.SessionID),
-		SessionStrategy: normalizeSessionStrategy(old.SessionStrategy),
-		TurnID:          strings.TrimSpace(old.TurnID),
-		ProjectID:       pid,
-		Summary:         strings.TrimSpace(old.Summary),
-		Error:           strings.TrimSpace(old.Error),
-		TriggerEvidence: old.TriggerEvidence,
-		StartedAt:       old.StartedAt,
-		FinishedAt:      old.FinishedAt,
+		ID: strings.TrimSpace(old.ID), TaskID: strings.TrimSpace(old.TaskID),
+		Trigger: trigger, SessionID: strings.TrimSpace(old.SessionID),
+		SessionStrategy: normalizeSessionStrategy(old.SessionStrategy), TurnID: strings.TrimSpace(old.TurnID),
+		ProjectID: firstNonEmpty(projectID, old.ProjectID), Summary: strings.TrimSpace(old.Summary),
+		Error: strings.TrimSpace(old.Error), TriggerEvidence: old.TriggerEvidence,
+		StartedAt: old.StartedAt, FinishedAt: old.FinishedAt,
 	}
 	hasReceipt := strings.TrimSpace(old.RootRuntimeCommandID) != "" ||
-		strings.TrimSpace(old.RootRuntimeOperationID) != "" ||
-		old.RootRuntimeReceiptCursor > 0
-	switch {
-	case old.DeliveryStatus == "pending" && !hasReceipt:
+		strings.TrimSpace(old.RootRuntimeOperationID) != "" || old.RootRuntimeReceiptCursor > 0
+	markFailed := func(defaultErr string) {
 		run.Status = RunStatusFailed
 		if run.Error == "" {
-			run.Error = "Interrupted pending delivery migrated from v0.9.0"
+			run.Error = defaultErr
 		}
 		if run.FinishedAt.IsZero() {
 			run.FinishedAt = now
 		}
+	}
+	switch {
+	case old.DeliveryStatus == "pending" && !hasReceipt:
+		markFailed("Interrupted pending delivery migrated from v0.9.0")
 	case old.DeliveryStatus == "accepted" || hasReceipt:
 		run.Status = RunStatusAccepted
 	case old.Status == RunStatusSuccess || old.Status == RunStatusFailed || old.Status == RunStatusAborted:
 		run.Status = old.Status
 	default:
-		run.Status = RunStatusFailed
-		if run.Error == "" {
-			run.Error = "Interrupted automation run migrated from v0.9.0"
-		}
-		if run.FinishedAt.IsZero() {
-			run.FinishedAt = now
-		}
+		markFailed("Interrupted automation run migrated from v0.9.0")
 	}
 	return run
 }
 
-func normalizeLegacyTrigger(trigger string) string {
-	switch strings.TrimSpace(trigger) {
-	case TriggerSchedule, TriggerChapterBatch, TriggerSemantic, TriggerManual:
-		return strings.TrimSpace(trigger)
-	case "condition":
-		return TriggerSemantic
-	default:
-		return TriggerManual
-	}
-}
-
 func migrateInboxV090Locked(dir, projectID string) error {
 	inboxPath := filepath.Join(dir, "inbox.json")
-	raw, err := os.ReadFile(inboxPath)
-	if os.IsNotExist(err) {
+	if _, err := os.Stat(inboxPath); os.IsNotExist(err) {
 		return nil
 	}
+	old, err := readJSONFile[inboxFile](inboxPath, "v0.9.0 automation inbox")
 	if err != nil {
-		return err
-	}
-	var old legacyInboxFile
-	if err := json.Unmarshal(raw, &old); err != nil {
 		return err
 	}
 	items := make([]TriggerInboxItem, 0, len(old.Items))
 	for _, entry := range old.Items {
-		status := entry.Status
-		if status == "confirmed" {
-			status = InboxStatusAutoRun
+		if entry.Status == "confirmed" {
+			entry.Status = InboxStatusAutoRun
 		}
-		item, normErr := NormalizeInboxItem(TriggerInboxItem{
-			ID:           entry.ID,
-			TaskID:       entry.TaskID,
-			TriggerID:    entry.TriggerID,
-			ProjectID:    firstNonEmpty(projectID, entry.ProjectID),
-			Status:       status,
-			NotifyPolicy: entry.NotifyPolicy,
-			Title:        entry.Title,
-			Summary:      entry.Summary,
-			Evidence:     entry.Evidence,
-			RunID:        entry.RunID,
-			CreatedAt:    entry.CreatedAt,
-			UpdatedAt:    entry.UpdatedAt,
-			ReadAt:       entry.ReadAt,
-		})
-		if normErr != nil {
-			continue
+		entry.ProjectID, entry.Workspace = firstNonEmpty(projectID, entry.ProjectID), ""
+		if item, normErr := normalizeInboxItem(entry); normErr == nil {
+			item.Workspace = ""
+			items = append(items, item)
 		}
-		item.Workspace = ""
-		items = append(items, item)
 	}
-	if len(items) > MaxInboxItems {
-		items = items[:MaxInboxItems]
+	if len(items) > maxInboxItems {
+		items = items[:maxInboxItems]
 	}
 	return writeInboxFile(inboxPath, items)
 }
@@ -398,46 +283,13 @@ func copyDirTree(src, dst string) error {
 		if !entry.Type().IsRegular() {
 			return nil
 		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
 		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 			return err
 		}
-		in, err := os.Open(path)
-		if err != nil {
-			return err
-		}
-		defer in.Close()
-		out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
-		if err != nil {
-			return err
-		}
-		if _, err := io.Copy(out, in); err != nil {
-			_ = out.Close()
-			return err
-		}
-		return out.Close()
+		return os.WriteFile(target, data, 0o644)
 	})
-}
-
-func writeRunsJSONL(path string, runs []RunRecord) error {
-	var buf bytes.Buffer
-	for _, run := range runs {
-		persisted := run
-		persisted.Workspace = ""
-		line, err := json.Marshal(persisted)
-		if err != nil {
-			return err
-		}
-		buf.Write(line)
-		buf.WriteByte('\n')
-	}
-	return atomicWriteFile(path, buf.Bytes(), 0o644)
-}
-
-func firstNonEmpty(values ...string) string {
-	for _, v := range values {
-		if s := strings.TrimSpace(v); s != "" {
-			return s
-		}
-	}
-	return ""
 }

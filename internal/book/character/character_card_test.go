@@ -18,7 +18,7 @@ import (
 
 func TestParseAndPreviewTavernCards(t *testing.T) {
 	jsonCard, err := parseTavernCharacterCard("linqing.json", []byte(`{"spec":"chara_card_v2","data":{"name":"林青","description":"剑修","character_book":{"entries":[{"keys":["宗门"],"comment":"出身","content":"青岚宗内门弟子","enabled":true}]}}}`))
-	if err != nil || jsonCard.Name != "林青" || characterBookEntryCount(jsonCard.CharacterBook) != 1 {
+	if err != nil || jsonCard.Name != "林青" || jsonCard.entryCount() != 1 {
 		t.Fatalf("unexpected json card: %#v err=%v", jsonCard, err)
 	}
 	pngCard, err := parseTavernCharacterCard("xumian.png", makeTestPNGTextChunk("chara", base64.StdEncoding.EncodeToString([]byte(`{"name":"许眠","description":"医生"}`))))
@@ -122,8 +122,8 @@ func TestWorldbookSanitizationClassificationAndOpenings(t *testing.T) {
 	if ctx, err := store.ProgressiveContextMarkdown(); err != nil || strings.Contains(ctx, "card.json") || strings.Contains(ctx, loc.Provenance.SourceHash) {
 		t.Fatalf("provenance leaked into context: %v\n%s", err, ctx)
 	}
-	if idx, err := store.SearchIndexMarkdown(lore.IndexOptions{Keywords: []string{"旧港"}, Match: lore.IndexMatchAny}); err != nil || !strings.Contains(idx, "keywords: 旧港, 港口, 雨夜") {
-		t.Fatalf("keywords missing from search index: %v\n%s", err, idx)
+	if q, err := store.Query(lore.QueryOptions{IndexOptions: lore.IndexOptions{Keywords: []string{"旧港"}, Match: lore.IndexMatchAny}}); err != nil || len(q.Items) == 0 || strings.Join(q.Items[0].Keywords, ", ") != "旧港, 港口, 雨夜" {
+		t.Fatalf("keywords missing from query: %v\n%+v", err, q)
 	}
 
 	presets := tavernCardOpeningPresets(normalizedTavernCard{

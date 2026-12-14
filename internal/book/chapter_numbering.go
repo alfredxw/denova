@@ -22,7 +22,9 @@ const (
 	ManuscriptItemSection ManuscriptItemKind = "section"
 )
 
-func (k ManuscriptItemKind) Valid() bool { return k == ManuscriptItemChapter || k == ManuscriptItemSection }
+func (k ManuscriptItemKind) Valid() bool {
+	return k == ManuscriptItemChapter || k == ManuscriptItemSection
+}
 
 type InsertPosition string
 
@@ -32,7 +34,9 @@ const (
 	InsertAppend InsertPosition = "append"
 )
 
-func (p InsertPosition) Valid() bool { return p == InsertBefore || p == InsertAfter || p == InsertAppend }
+func (p InsertPosition) Valid() bool {
+	return p == InsertBefore || p == InsertAfter || p == InsertAppend
+}
 
 type ChapterNumberingMode string
 
@@ -90,26 +94,10 @@ type manuscriptMutationPlan struct {
 func (p manuscriptMutationPlan) NeedsBackup() bool {
 	return p.deletedRel != "" || len(p.renames) > 0 || len(p.headingUpdates) > 0
 }
-func (p manuscriptMutationPlan) NodesBefore() []ManuscriptNode      { return p.nodesBefore }
-func (p ManuscriptRenumberPreview) NodesBefore() []ManuscriptNode   { return p.plan.nodesBefore }
+func (p manuscriptMutationPlan) NodesBefore() []ManuscriptNode    { return p.nodesBefore }
+func (p ManuscriptRenumberPreview) NodesBefore() []ManuscriptNode { return p.plan.nodesBefore }
 func (s *Service) ApplyRenumber(p ManuscriptRenumberPreview) (ManuscriptMutationResult, error) {
 	return s.ApplyManuscriptPlan(p.plan)
-}
-
-func (s *Service) InsertManuscriptItem(opts ManuscriptInsertOptions) (ManuscriptMutationResult, error) {
-	plan, err := s.PlanInsertManuscriptItem(opts)
-	if err != nil {
-		return ManuscriptMutationResult{}, err
-	}
-	return s.ApplyManuscriptPlan(plan)
-}
-
-func (s *Service) DeleteManuscriptItem(relPath string, renumber bool) (ManuscriptMutationResult, error) {
-	plan, err := s.PlanDeleteManuscriptItem(relPath, renumber)
-	if err != nil {
-		return ManuscriptMutationResult{}, err
-	}
-	return s.ApplyManuscriptPlan(plan)
 }
 
 func (s *Service) PlanInsertManuscriptItem(opts ManuscriptInsertOptions) (manuscriptMutationPlan, error) {
@@ -124,10 +112,7 @@ func (s *Service) PlanInsertManuscriptItem(opts ManuscriptInsertOptions) (manusc
 	if err != nil {
 		return manuscriptMutationPlan{}, err
 	}
-	if opts.Kind == ManuscriptItemSection && structure != StructureSections {
-		return manuscriptMutationPlan{}, ErrInvalidManuscriptTarget
-	}
-	if strings.Contains(opts.AnchorPath, `\`) || strings.Contains(opts.ParentPath, `\`) {
+	if (opts.Kind == ManuscriptItemSection && structure != StructureSections) || strings.Contains(opts.AnchorPath, `\`) || strings.Contains(opts.ParentPath, `\`) {
 		return manuscriptMutationPlan{}, ErrInvalidManuscriptTarget
 	}
 	anchor, parent := cleanRelInput(opts.AnchorPath), cleanRelInput(opts.ParentPath)
@@ -164,11 +149,9 @@ func (s *Service) PlanInsertManuscriptItem(opts ManuscriptInsertOptions) (manusc
 			return manuscriptMutationPlan{}, err
 		}
 		spec = seqPlanSpec{hidden: "s", insert: &seqInsertSpec{
-			parentRel: parent, groupKey: parent, depth: 3,
-			format: DefaultSectionFilenameFormat, title: title, labelFn: opts.Labels.sectionLabel,
+			parentRel: parent, groupKey: parent, depth: 3, format: DefaultSectionFilenameFormat, title: title, labelFn: opts.Labels.sectionLabel,
 		}}
 	} else {
-		chapterFormat := firstNonEmptyText(opts.ChapterFilenameFormat, DefaultChapterFilenameFormat)
 		var groups [][]seqItem
 		if entries, groups, err = collectChapterSequence(nodes, structure); err != nil {
 			return manuscriptMutationPlan{}, err
@@ -177,7 +160,8 @@ func (s *Service) PlanInsertManuscriptItem(opts ManuscriptInsertOptions) (manusc
 			hidden: "ch", perGroup: structure != StructureChapters && detectPerVolumeRestart(groups),
 			insert: &seqInsertSpec{
 				parentRel: parent, groupKey: parent, depth: strings.Count(parent, "/") + 1,
-				format: chapterFormat, title: title, isDir: structure == StructureSections, labelFn: opts.Labels.chapterLabel,
+				format: firstNonEmptyText(opts.ChapterFilenameFormat, DefaultChapterFilenameFormat), title: title,
+				isDir: structure == StructureSections, labelFn: opts.Labels.chapterLabel,
 			},
 		}
 	}
@@ -220,8 +204,7 @@ func (s *Service) PlanDeleteManuscriptItem(relPath string, renumber bool) (manus
 	if !renumber {
 		return plan, nil
 	}
-	remaining := pruneManuscriptNode(nodes, target)
-	depth := strings.Count(target, "/")
+	remaining, depth := pruneManuscriptNode(nodes, target), strings.Count(target, "/")
 	if structure == StructureSections && depth == 3 && !info.IsDir() {
 		parentRel := filepath.ToSlash(filepath.Dir(filepath.FromSlash(target)))
 		if parentNode, ok := findManuscriptNode(remaining, parentRel); ok {
@@ -235,9 +218,8 @@ func (s *Service) PlanDeleteManuscriptItem(relPath string, renumber bool) (manus
 	if err != nil {
 		return manuscriptMutationPlan{}, err
 	}
-	includeVolumes := structure != StructureChapters && depth == 1 && info.IsDir()
 	perVol := structure != StructureChapters && detectPerVolumeRestart(origGroups)
-	if err := s.planTreeRenumber(&plan, remaining, structure, perVol, includeVolumes, false); err != nil {
+	if err := s.planTreeRenumber(&plan, remaining, structure, perVol, structure != StructureChapters && depth == 1 && info.IsDir(), false); err != nil {
 		return manuscriptMutationPlan{}, err
 	}
 	return plan, s.validatePlanCollisions(plan)
@@ -279,14 +261,16 @@ func (s *Service) PreviewRenumber(mode ChapterNumberingMode) (ManuscriptRenumber
 }
 
 func (s *Service) loadManuscriptForPlanning() (ChapterStructure, []ManuscriptNode, error) {
-	if err := s.ensureNoManuscriptSymlinks(); err != nil {
+	if info, err := os.Lstat(filepath.Join(s.workspace, "chapters")); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return "", nil, fmt.Errorf("%w: chapters", ErrUnsupportedStructure)
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return "", nil, err
 	}
-	structure, err := ReadChapterStructure(s.workspace)
+	structure, err := readChapterStructure(s.workspace)
 	if err != nil {
 		return "", nil, err
 	}
-	nodes, err := s.ManuscriptTree()
+	nodes, err := s.manuscriptTree()
 	return structure, nodes, err
 }
 
@@ -314,28 +298,18 @@ func (s *Service) ApplyManuscriptPlan(plan manuscriptMutationPlan) (res Manuscri
 		if err != nil {
 			var rb []error
 			if statusWritten {
-				if e := s.writeChapterStatusStore(oldStatus); e != nil {
-					rb = append(rb, e)
-				}
+				rb = append(rb, s.writeChapterStatusStore(oldStatus))
 			}
 			for i := len(undoContents) - 1; i >= 0; i-- {
-				if e := os.WriteFile(undoContents[i].path, undoContents[i].data, 0o644); e != nil {
-					rb = append(rb, e)
-				}
+				rb = append(rb, os.WriteFile(undoContents[i].path, undoContents[i].data, 0o644))
 			}
 			if createdAbs != "" {
-				if e := os.RemoveAll(createdAbs); e != nil {
-					rb = append(rb, e)
-				}
+				rb = append(rb, os.RemoveAll(createdAbs))
 			}
 			for i := len(undoRenames) - 1; i >= 0; i-- {
-				if e := os.Rename(undoRenames[i].from, undoRenames[i].to); e != nil {
-					rb = append(rb, e)
-				}
+				rb = append(rb, os.Rename(undoRenames[i].from, undoRenames[i].to))
 			}
-			if len(rb) > 0 {
-				err = errors.Join(append([]error{err}, rb...)...)
-			}
+			err = errors.Join(append([]error{err}, rb...)...)
 		} else if deletedTempAbs != "" {
 			_ = os.RemoveAll(deletedTempAbs)
 		}
@@ -348,8 +322,7 @@ func (s *Service) ApplyManuscriptPlan(plan manuscriptMutationPlan) (res Manuscri
 		if err = os.Rename(absDel, tempDel); err != nil {
 			return ManuscriptMutationResult{}, err
 		}
-		deletedTempAbs = tempDel
-		undoRenames = append(undoRenames, renameUndo{tempDel, absDel})
+		deletedTempAbs, undoRenames = tempDel, append(undoRenames, renameUndo{tempDel, absDel})
 	}
 
 	tempSeq := 0
@@ -448,18 +421,13 @@ type seqPlanSpec struct {
 	insert      *seqInsertSpec
 }
 
-// planSequence is the single unified sequence planner shared by chapter/section
-// insert, delete-renumber, and full-tree renumber operations.
 func (s *Service) planSequence(plan *manuscriptMutationPlan, existing []seqItem, spec seqPlanSpec) error {
 	if spec.insert != nil {
 		ins := spec.insert
 		appendingAtTail := ins.idx == len(existing)
-		if spec.perGroup && appendingAtTail {
-			for i := ins.idx; i < len(existing); i++ {
-				if existing[i].groupKey == ins.groupKey {
-					appendingAtTail = false
-					break
-				}
+		for i := ins.idx; spec.perGroup && appendingAtTail && i < len(existing); i++ {
+			if existing[i].groupKey == ins.groupKey {
+				appendingAtTail = false
 			}
 		}
 		if appendingAtTail {
@@ -557,13 +525,12 @@ func (s *Service) planSequence(plan *manuscriptMutationPlan, existing []seqItem,
 		planned[i] = plannedEntry{item: item, sortOrder: sortOrder, visibleOrdinal: targetVis, oldVisOrdinal: oldVis, newName: newName, hasHiddenPrefix: hasHidden}
 	}
 
-	// Ensure adjacent siblings stay strictly ordered under CompareManuscriptPaths.
 	for i := 1; i < len(planned); i++ {
 		if planned[i-1].item.parentRel != planned[i].item.parentRel {
 			continue
 		}
 		prevKey, currKey := chapterSortKeyForName(planned[i-1].newName), chapterSortKeyForName(planned[i].newName)
-		if !prevKey.ok || !currKey.ok || prevKey.order >= currKey.order || CompareManuscriptPaths(planned[i-1].newName, planned[i].newName) >= 0 {
+		if !prevKey.ok || !currKey.ok || prevKey.order >= currKey.order || compareManuscriptPaths(planned[i-1].newName, planned[i].newName) >= 0 {
 			parent := planned[i].item.parentRel
 			for j := range planned {
 				if planned[j].item.parentRel != parent {
@@ -599,8 +566,12 @@ func planTailAppend(plan *manuscriptMutationPlan, existing []seqItem, perGroup b
 	newIsSpecial := isSpecialUnnumberedTitle(ins.title)
 	siblingStyle, hasSiblingStyle := findSiblingOrdinalStyle(existing, ins.idx, ins.groupKey)
 	maxSort, maxVisible, hasAnyVisible, allPrecedingSpecial := 0, 0, false, true
+	siblingNames := map[string]bool{}
 	for _, item := range existing {
 		maxSort = max(maxSort, chapterIndex(item.oldName))
+		if item.parentRel == ins.parentRel {
+			siblingNames[strings.ToLower(item.oldName)] = true
+		}
 		if perGroup && item.groupKey != ins.groupKey {
 			continue
 		}
@@ -610,18 +581,11 @@ func planTailAppend(plan *manuscriptMutationPlan, existing []seqItem, perGroup b
 			allPrecedingSpecial = false
 		}
 	}
-	sortOrder := maxSort + 1
-	visibleOrdinal := sortOrder
+	sortOrder, visibleOrdinal := maxSort+1, maxSort+1
 	if hasAnyVisible {
 		visibleOrdinal = maxVisible + 1
 	} else if allPrecedingSpecial {
 		visibleOrdinal = 1
-	}
-	siblingNames := map[string]bool{}
-	for _, item := range existing {
-		if item.parentRel == ins.parentRel {
-			siblingNames[strings.ToLower(item.oldName)] = true
-		}
 	}
 	attempted := map[string]bool{}
 	for {
@@ -638,9 +602,7 @@ func planTailAppend(plan *manuscriptMutationPlan, existing []seqItem, perGroup b
 		if attempted[lower] {
 			return fmt.Errorf("%w: format cannot allocate a unique path", ErrInvalidManuscriptFormat)
 		}
-		attempted[lower] = true
-		sortOrder++
-		visibleOrdinal++
+		attempted[lower], sortOrder, visibleOrdinal = true, sortOrder+1, visibleOrdinal+1
 	}
 }
 
@@ -682,16 +644,12 @@ func (s *Service) planTreeRenumber(plan *manuscriptMutationPlan, nodes []Manuscr
 			}
 		}
 		for _, vol := range nodes {
-			if !vol.Directory {
-				continue
-			}
 			for _, ch := range vol.Children {
-				if !ch.Directory {
-					continue
-				}
-				finalCh := firstNonEmptyText(chapterFinal[ch.Path], parentFinal[vol.Path]+"/"+filepath.Base(ch.Path))
-				if err := s.planSectionsRenumber(plan, ch, finalCh); err != nil {
-					return err
+				if vol.Directory && ch.Directory {
+					finalCh := firstNonEmptyText(chapterFinal[ch.Path], parentFinal[vol.Path]+"/"+filepath.Base(ch.Path))
+					if err := s.planSectionsRenumber(plan, ch, finalCh); err != nil {
+						return err
+					}
 				}
 			}
 		}
@@ -739,9 +697,7 @@ func (s *Service) appendItemRename(plan *manuscriptMutationPlan, oldParentRel, f
 		if isDir {
 			fromTitle, toTitle = manuscriptDisplayTitle(oldName), manuscriptDisplayTitle(newName)
 		}
-		plan.renames = append(plan.renames, ManuscriptPathRename{
-			From: oldRel, To: finalRel, FromTitle: fromTitle, ToTitle: toTitle, Directory: isDir, HeadingUpdated: headingUpdated,
-		})
+		plan.renames = append(plan.renames, ManuscriptPathRename{From: oldRel, To: finalRel, FromTitle: fromTitle, ToTitle: toTitle, Directory: isDir, HeadingUpdated: headingUpdated})
 	}
 	return nil
 }
@@ -800,8 +756,7 @@ func detectPerVolumeRestart(groups [][]seqItem) bool {
 		if firstOrdinal == 0 {
 			continue
 		}
-		numberedGroups++
-		if numberedGroups >= 2 && firstOrdinal != 1 {
+		if numberedGroups++; numberedGroups >= 2 && firstOrdinal != 1 {
 			return false
 		}
 	}
@@ -817,13 +772,12 @@ func findSiblingOrdinalStyle(existing []seqItem, insertIdx int, groupKey string)
 	maxHint := len(existing)*2 + 10
 	for _, sameGroup := range []bool{true, false} {
 		for delta := 0; delta < len(existing); delta++ {
-			for _, candidate := range []int{insertIdx + delta, insertIdx - 1 - delta} {
-				if candidate < 0 || candidate >= len(existing) || (sameGroup && existing[candidate].groupKey != groupKey) {
+			for _, c := range []int{insertIdx + delta, insertIdx - 1 - delta} {
+				if c < 0 || c >= len(existing) || (sameGroup && existing[c].groupKey != groupKey) {
 					continue
 				}
-				if parsed, ok := extractItemVisibleOrdinal(existing[candidate].oldName, existing[candidate].isDir, maxHint); ok &&
-					(parsed.kind == visibleOrdinalChinese || parsed.kind == visibleOrdinalEnglish) {
-					return parsed, true
+				if p, ok := extractItemVisibleOrdinal(existing[c].oldName, existing[c].isDir, maxHint); ok && (p.kind == visibleOrdinalChinese || p.kind == visibleOrdinalEnglish) {
+					return p, true
 				}
 			}
 		}
@@ -855,7 +809,7 @@ func resolveInsertIndex(entries []seqItem, parent, anchor string, pos InsertPosi
 			return last + 1, nil
 		}
 		for i, item := range entries {
-			if CompareManuscriptPaths(parent, item.parentRel) < 0 {
+			if compareManuscriptPaths(parent, item.parentRel) < 0 {
 				return i, nil
 			}
 		}
@@ -932,16 +886,16 @@ func (s *Service) validatePlanCollisions(plan manuscriptMutationPlan) error {
 			return fmt.Errorf("%w: %v", ErrInvalidManuscriptFormat, err)
 		}
 	}
-	affectedParents, renameByParent := map[string]struct{}{}, map[string]map[string]string{}
+	affectedParents, renameByParent := map[string]bool{}, map[string]map[string]string{}
 	for _, op := range plan.dirOps {
-		affectedParents[op.parentOldRel] = struct{}{}
+		affectedParents[op.parentOldRel] = true
 		if renameByParent[op.parentOldRel] == nil {
 			renameByParent[op.parentOldRel] = map[string]string{}
 		}
 		renameByParent[op.parentOldRel][op.oldName] = op.newName
 	}
 	if plan.createdRel != "" {
-		affectedParents[filepath.ToSlash(filepath.Dir(filepath.FromSlash(plan.createdRel)))] = struct{}{}
+		affectedParents[filepath.ToSlash(filepath.Dir(filepath.FromSlash(plan.createdRel)))] = true
 	}
 	for parentRel := range affectedParents {
 		entries, err := os.ReadDir(filepath.Join(s.workspace, filepath.FromSlash(parentRel)))
@@ -975,30 +929,6 @@ func (s *Service) validatePlanCollisions(plan manuscriptMutationPlan) error {
 	return nil
 }
 
-func (s *Service) ensureNoManuscriptSymlinks() error {
-	root := filepath.Join(s.workspace, "chapters")
-	info, err := os.Lstat(root)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("%w: chapters", ErrUnsupportedStructure)
-	}
-	return filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if entry.Type()&os.ModeSymlink != 0 {
-			rel, _ := filepath.Rel(s.workspace, path)
-			return fmt.Errorf("%w: %s", ErrUnsupportedStructure, filepath.ToSlash(rel))
-		}
-		return nil
-	})
-}
-
 func (s *Service) hashManuscript(strict bool) (string, chapterStatusStore, error) {
 	status, err := s.readChapterStatusStore()
 	if err != nil {
@@ -1008,14 +938,14 @@ func (s *Service) hashManuscript(strict bool) (string, chapterStatusStore, error
 	statusData, _ := json.Marshal(status)
 	hash.Write(statusData)
 	root := filepath.Join(s.workspace, "chapters")
-	err = filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
-		if errors.Is(walkErr, os.ErrNotExist) && path == root {
+	err = filepath.WalkDir(root, func(p string, entry os.DirEntry, walkErr error) error {
+		if errors.Is(walkErr, os.ErrNotExist) && p == root {
 			return nil
 		}
 		if walkErr != nil {
 			return walkErr
 		}
-		rel, _ := filepath.Rel(s.workspace, path)
+		rel, _ := filepath.Rel(s.workspace, p)
 		rel = filepath.ToSlash(rel)
 		fmt.Fprintf(hash, "%s\x00%t\x00", rel, entry.IsDir())
 		if entry.Type()&os.ModeSymlink != 0 {
@@ -1028,14 +958,13 @@ func (s *Service) hashManuscript(strict bool) (string, chapterStatusStore, error
 			return nil
 		}
 		if strict {
-			allowed := entry.Type().IsRegular() && (rel == structureFile || entry.Name() == ".keep" || (!strings.HasPrefix(entry.Name(), ".") && isChapterTextFile(entry.Name())))
-			if !allowed {
+			if !(entry.Type().IsRegular() && (rel == structureFile || entry.Name() == ".keep" || (!strings.HasPrefix(entry.Name(), ".") && isChapterTextFile(entry.Name())))) {
 				return fmt.Errorf("%w: %s", ErrUnsupportedStructure, rel)
 			}
 		} else if rel != structureFile && !isChapterTextFile(entry.Name()) {
 			return nil
 		}
-		data, err := os.ReadFile(path)
+		data, err := os.ReadFile(p)
 		if err != nil {
 			return err
 		}
@@ -1086,13 +1015,13 @@ func remapChapterStatuses(current map[string]bool, deletedRel string, renames []
 		return map[string]bool{}, false
 	}
 	next, changed := make(map[string]bool, len(current)), false
-	for path, confirmed := range current {
-		if deletedRel != "" && (path == deletedRel || strings.HasPrefix(path, deletedRel+"/")) {
+	for p, confirmed := range current {
+		if deletedRel != "" && (p == deletedRel || strings.HasPrefix(p, deletedRel+"/")) {
 			changed = true
 			continue
 		}
-		mapped := RemapManuscriptPath(path, renames)
-		if mapped != path {
+		mapped := remapManuscriptPath(p, renames)
+		if mapped != p {
 			changed = true
 		}
 		if confirmed {
@@ -1103,11 +1032,10 @@ func remapChapterStatuses(current map[string]bool, deletedRel string, renames []
 }
 
 func cleanRelInput(raw string) string {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return ""
+	if trimmed := strings.TrimSpace(raw); trimmed != "" {
+		return strings.TrimSuffix(filepath.ToSlash(filepath.Clean(filepath.FromSlash(trimmed))), "/")
 	}
-	return strings.TrimSuffix(filepath.ToSlash(filepath.Clean(filepath.FromSlash(trimmed))), "/")
+	return ""
 }
 
 func trimExt(name string, isDir bool) string {

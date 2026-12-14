@@ -1,6 +1,7 @@
 package imageapp
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -80,10 +81,7 @@ func (s *Service) generateWithAgentUsingHooks(runtime *Runtime, req AgentGenerat
 	if err := validateAgentCommandID(req.CommandID); err != nil {
 		return AgentGenerateResult{}, err
 	}
-	if err := runtime.requireAgentAdapters(); err != nil {
-		return AgentGenerateResult{}, err
-	}
-	cycle, conversation, err := s.prepareAgentCycle(runtime, req)
+	cycle, conv, err := s.prepareAgentCycle(runtime, req)
 	if err != nil {
 		return AgentGenerateResult{}, err
 	}
@@ -96,25 +94,33 @@ func (s *Service) generateWithAgentUsingHooks(runtime *Runtime, req AgentGenerat
 		Emit: func(ev agentrun.Event) {
 			switch ev.Type {
 			case "tool_result":
-				if payload, ok := ev.Data.(map[string]any); ok && payload["name"] == agenttools.GenerateImageToolName {
+				payload, ok := ev.Data.(map[string]any)
+				if !ok {
+					return
+				}
+				toolName, _ := payload["name"].(string)
+				content, _ := payload["content"].(string)
+				if toolName == agenttools.GenerateImageToolName {
 					result.imageToolCalled = true
 					if status, _ := payload["status"].(string); status == "success" {
 						result.imageToolError = nil
 					} else {
-						detail, _ := payload["content"].(string)
-						if detail = strings.TrimSpace(detail); len(detail) > 4*1024 {
+						detail := strings.TrimSpace(content)
+						if len(detail) > 4*1024 {
 							detail = strings.ToValidUTF8(detail[:4*1024], "") + "..."
 						}
 						result.imageToolError = &ImageToolError{Detail: detail}
 					}
 				}
-				if image := eventInteractiveImage(ev.Data); image != nil {
-					result.InteractiveImage = image
+				if img := eventInteractiveImage(payload, toolName, content); img != nil {
+					result.InteractiveImage = img
 					if hooks.OnInteractiveImage != nil && hookErr == nil {
-						hookErr = hooks.OnInteractiveImage(image)
+						hookErr = hooks.OnInteractiveImage(img)
 					}
 				}
-				if cover := eventBookCover(ev.Data); cover != nil {
+				if cover, err := agenttools.ParseBookCoverResult(toolName, content); err != nil {
+					slog.WarnContext(context.Background(), "[image-agent] decode book cover ToolResult failed", "tool", strings.TrimSpace(toolName), "error", err)
+				} else if cover != nil {
 					result.BookCover = cover
 				}
 			case "error":
@@ -138,27 +144,20 @@ func (s *Service) generateWithAgentUsingHooks(runtime *Runtime, req AgentGenerat
 		}
 	}
 	outcome := accepted.Wait(runCtx)
-	result.AssistantText = firstNonEmpty(conversation.assistant, outcome.Content)
-	if hookErr != nil {
-		return result, hookErr
-	}
-	if runErr != nil {
-		return result, runErr
+	result.AssistantText = cmp.Or(strings.TrimSpace(conv.assistant), strings.TrimSpace(outcome.Content))
+	if err := cmp.Or(hookErr, runErr); err != nil {
+		return result, err
 	}
 	if outcome.Status != agentrun.OutcomeCompleted {
-		if outcome.Error != nil {
-			return result, outcome.Error
-		}
-		return result, fmt.Errorf("image Agent did not complete: status=%s reason=%s", outcome.Status, strings.TrimSpace(outcome.Reason))
+		return result, cmp.Or(outcome.Error, fmt.Errorf("image Agent did not complete: status=%s reason=%s", outcome.Status, strings.TrimSpace(outcome.Reason)))
 	}
 	if err := runtime.Context().Err(); err != nil {
 		return result, err
 	}
-	if strings.TrimSpace(req.Purpose) == "interactive_image" && result.InteractiveImage == nil {
-		return result, fmt.Errorf("image Agent did not generate an interactive image")
-	}
-	if strings.TrimSpace(req.Purpose) == "book_cover" && result.BookCover == nil {
-		return result, fmt.Errorf("image Agent did not generate a book cover")
+	if purpose := strings.TrimSpace(req.Purpose); purpose == "interactive_image" && result.InteractiveImage == nil {
+		return result, errors.New("image Agent did not generate an interactive image")
+	} else if purpose == "book_cover" && result.BookCover == nil {
+		return result, errors.New("image Agent did not generate a book cover")
 	}
 	if result.InteractiveImage != nil {
 		slog.InfoContext(context.Background(), fmt.Sprintf("[image-agent] generated interactive image workspace=%s story_id=%s branch_id=%s turn_id=%s path=%s", runtime.Workspace, result.InteractiveImage.StoryID, result.InteractiveImage.BranchID, result.InteractiveImage.TurnID, result.InteractiveImage.ImagePath))
@@ -168,9 +167,9 @@ func (s *Service) generateWithAgentUsingHooks(runtime *Runtime, req AgentGenerat
 	return result, nil
 }
 
-func (s *Service) prepareAgentCycle(runtime *Runtime, request AgentGenerateRequest) (agentexecution.Cycle, *imageAgentConversation, error) {
-	if err := runtime.requireAgentAdapters(); err != nil {
-		return agentexecution.Cycle{}, nil, err
+func (s *Service) prepareAgentCycle(runtime *Runtime, req AgentGenerateRequest) (agentexecution.Cycle, *imageAgentConversation, error) {
+	if runtime == nil || runtime.BookState == nil || runtime.BookService == nil || runtime.ExecutionRuntime == nil {
+		return agentexecution.Cycle{}, nil, errors.New("image Agent workspace runtime is incomplete")
 	}
 	cfg := runtime.Config
 	if layered, err := config.LoadLayeredWithStartupConfigAt(cfg.DataDir(), runtime.Workspace, config.ProjectConfigPath(cfg.ProjectStoreDir)); err == nil {
@@ -178,52 +177,52 @@ func (s *Service) prepareAgentCycle(runtime *Runtime, request AgentGenerateReque
 	} else {
 		slog.ErrorContext(runtime.Context(), fmt.Sprintf("[image-agent] load layered settings failed workspace=%s err=%v", runtime.Workspace, err))
 	}
-	usingDefault := strings.TrimSpace(request.CustomAgentID) == ""
+	usingDefault := strings.TrimSpace(req.CustomAgentID) == ""
 	if usingDefault {
-		request.CustomAgentID = cfg.DefaultImageAgentID
+		req.CustomAgentID = cfg.DefaultImageAgentID
 	}
-	if err := config.ApplyCustomAgent(&cfg, config.AgentKindImage, request.CustomAgentID); err != nil {
+	if err := config.ApplyCustomAgent(&cfg, config.AgentKindImage, req.CustomAgentID); err != nil {
 		if !usingDefault || !errors.Is(err, config.ErrCustomAgentNotFound) {
 			return agentexecution.Cycle{}, nil, err
 		}
-		slog.WarnContext(runtime.Context(), fmt.Sprintf("[image-agent] configured default custom Agent is unavailable; using built-in Image Agent custom_agent_id=%q error=%v", request.CustomAgentID, err))
-		request.CustomAgentID = ""
+		slog.WarnContext(runtime.Context(), fmt.Sprintf("[image-agent] configured default custom Agent is unavailable; using built-in Image Agent custom_agent_id=%q error=%v", req.CustomAgentID, err))
+		req.CustomAgentID = ""
 		if fallbackErr := config.ApplyCustomAgent(&cfg, config.AgentKindImage, ""); fallbackErr != nil {
 			return agentexecution.Cycle{}, nil, fallbackErr
 		}
 	}
-	if presetID := strings.TrimSpace(request.ImagePresetID); presetID != "" {
+	if presetID := strings.TrimSpace(req.ImagePresetID); presetID != "" {
 		preset := loadImagePreset(cfg.DataDir(), presetID)
-		request.SystemPrompt = firstNonEmpty(request.SystemPrompt, preset.PromptForTargets(imagepreset.TargetAgentSystem))
-		request.ToolPrompt = firstNonEmpty(request.ToolPrompt, preset.PromptForTargets(imagepreset.TargetToolRequest))
+		req.SystemPrompt = cmp.Or(strings.TrimSpace(req.SystemPrompt), preset.PromptForTargets(imagepreset.TargetAgentSystem))
+		req.ToolPrompt = cmp.Or(strings.TrimSpace(req.ToolPrompt), preset.PromptForTargets(imagepreset.TargetToolRequest))
 	}
-	cfg.ImagePresetToolPrompt = strings.TrimSpace(request.ToolPrompt)
+	cfg.ImagePresetToolPrompt = strings.TrimSpace(req.ToolPrompt)
 	sel := config.ResolveAgentModel(&cfg, config.AgentKindImage)
 	slog.InfoContext(runtime.Context(), fmt.Sprintf("[image-agent] preparing run workspace=%s custom_agent_id=%q profile_id=%s thinking_level=%s", runtime.Workspace, cfg.ActiveCustomAgentID, strings.TrimSpace(sel.ProfileID), strings.TrimSpace(sel.ThinkingLevel)))
 	sess, err := session.AgentInstanceSession(runtime.SessionStore, config.AgentKindImage, cfg.ActiveCustomAgentID)
 	if err != nil {
 		return agentexecution.Cycle{}, nil, fmt.Errorf("initialize Image Agent session: %w", err)
 	}
-	builtAgent, err := appagentruntime.BuildImageAgent(runtime.Context(), &cfg, runtime.BookState, request.SystemPrompt)
+	builtAgent, err := appagentruntime.BuildImageAgent(runtime.Context(), &cfg, runtime.BookState, req.SystemPrompt)
 	if err != nil {
 		return agentexecution.Cycle{}, nil, err
 	}
 	conv := &imageAgentConversation{
-		journal: agentconversation.NewSessionConversationForAgent(sess, &cfg, config.AgentKindImage),
-		message: imageAgentMessage(request), sourceContext: strings.TrimSpace(request.SourceContext),
-		sourceSummary: imageAgentSourceSummary(request), contextBudget: agentcontext.ContextBudgetForAgent(&cfg, config.AgentKindImage), skillConfig: cfg,
+		journal:       agentconversation.NewSessionConversationForAgent(sess, &cfg, config.AgentKindImage),
+		message:       imageAgentMessage(req),
+		sourceContext: strings.TrimSpace(req.SourceContext),
 	}
-	encoded, err := json.Marshal(request)
+	encoded, err := json.Marshal(req)
 	if err != nil {
 		return agentexecution.Cycle{}, nil, fmt.Errorf("encode Image Agent restore data: %w", err)
 	}
 	return agentexecution.Cycle{
 		Definition: builtAgent.Definition, Conversation: conv, BookService: runtime.BookService,
-		Request: agentchat.ChatRequest{CommandID: request.CommandID, Message: conv.message},
+		Request: agentchat.ChatRequest{CommandID: req.CommandID, Message: conv.message},
 		Options: agentrun.Options{
 			AgentKind: config.AgentKindImage, ProjectID: runtime.ProjectID, StateRoot: cfg.ProjectStoreDir,
-			SessionID: sess.ID, Workspace: runtime.Workspace, StoryID: request.StoryID, BranchID: request.BranchID,
-			TurnID: request.TurnID, Mode: "image",
+			SessionID: sess.ID, Workspace: runtime.Workspace, StoryID: req.StoryID, BranchID: req.BranchID,
+			TurnID: req.TurnID, Mode: "image",
 			RestoreData: &agentrun.RestoreData{Type: imageAgentRestoreDataType, Version: imageAgentRestoreDataVersion, Data: encoded},
 			IdleTimeout: appagentruntime.IdleTimeout(cfg), ToolResultMaxBytes: appagentruntime.ToolResultMaxBytes(cfg),
 			SystemPromptLog: builtAgent.Composition,
@@ -263,10 +262,8 @@ func validateAgentCommandID(commandID string) error {
 }
 
 type imageAgentConversation struct {
-	journal                                      *agentconversation.SessionConversation
-	message, sourceContext, sourceSummary, assistant string
-	contextBudget                                agentcontext.Budget
-	skillConfig                                  config.Config
+	journal                           *agentconversation.SessionConversation
+	message, sourceContext, assistant string
 }
 
 type imageAgentContextCommitState struct {
@@ -275,20 +272,20 @@ type imageAgentContextCommitState struct {
 }
 
 func (c *imageAgentConversation) ModelContextBudget() agentcontext.Budget {
-	if c == nil {
+	if c == nil || c.journal == nil {
 		return agentcontext.DefaultBudget()
 	}
-	return c.contextBudget
+	return c.journal.ModelContextBudget()
 }
 func (c *imageAgentConversation) ResolveExplicitSkills(ctx context.Context, message string) ([]novaskills.Invocation, error) {
-	if c == nil {
+	if c == nil || c.journal == nil {
 		return nil, nil
 	}
-	return novaskills.ResolveConfiguredInvocations(ctx, &c.skillConfig, config.AgentKindImage, message)
+	return c.journal.ResolveExplicitSkills(ctx, message)
 }
 func (c *imageAgentConversation) AssembleModelContext(ctx context.Context, _ string, input agentcontext.ModelContextInput) (agentcontext.ModelContextResult, error) {
 	if strings.TrimSpace(c.message) == "" {
-		return agentcontext.ModelContextResult{}, fmt.Errorf("image Agent input is empty")
+		return agentcontext.ModelContextResult{}, errors.New("image Agent input is empty")
 	}
 	fragments := append([]agentcontext.Fragment(nil), input.Fragments...)
 	if c.sourceContext != "" {
@@ -313,16 +310,9 @@ func (c *imageAgentConversation) AssembleModelContext(ctx context.Context, _ str
 func (c *imageAgentConversation) AppendAssistant(content string) error {
 	c.assistant = strings.TrimSpace(content)
 	if c.journal == nil {
-		return fmt.Errorf("Image Agent journal is unavailable")
+		return errors.New("Image Agent journal is unavailable")
 	}
 	return c.journal.AppendAssistant(content)
-}
-func (c *imageAgentConversation) AppendAssistantWithMetadata(content, thinking string, metadata session.MessageMetadata) error {
-	c.assistant = strings.TrimSpace(content)
-	if c.journal == nil {
-		return fmt.Errorf("Image Agent journal is unavailable")
-	}
-	return c.journal.AppendAssistantWithMetadata(content, thinking, metadata)
 }
 func (c *imageAgentConversation) BindAgentCycleIdentity(id agentrun.CycleIdentity) {
 	if c != nil && c.journal != nil {
@@ -334,28 +324,9 @@ func (c *imageAgentConversation) BindAgentKind(kind string) {
 		c.journal.BindAgentKind(kind)
 	}
 }
-func (c *imageAgentConversation) PendingAgentCycleCommit(stage agentrun.DomainCommitStage) (agentrun.DomainCommitIntent, bool, error) {
-	if c == nil || c.journal == nil {
-		return agentrun.DomainCommitIntent{}, false, nil
-	}
-	return c.journal.PendingAgentCycleCommit(stage)
-}
-func (c *imageAgentConversation) CommitAgentCycleStage(ctx context.Context, stage agentrun.DomainCommitStage, outcome agentrun.Outcome) error {
-	if c == nil || c.journal == nil {
-		return nil
-	}
-	return c.journal.CommitAgentCycleStage(ctx, stage, outcome)
-}
-func (c *imageAgentConversation) LastAgentCycleCommitReceipt(stage agentrun.DomainCommitStage) (agentrun.DomainCommitReceipt, bool) {
-	if c == nil || c.journal == nil {
-		return agentrun.DomainCommitReceipt{}, false
-	}
-	return c.journal.LastAgentCycleCommitReceipt(stage)
-}
 func (c *imageAgentConversation) MarkInterrupted(_, _, _ string) error       { return nil }
 func (c *imageAgentConversation) PendingInterruption() *session.Interruption { return nil }
 func (c *imageAgentConversation) ResolveInterruption(string) error           { return nil }
-func (c *imageAgentConversation) ContextSourceSummary() string               { return c.sourceSummary }
 
 func (c *imageAgentConversation) NewAgentConversationCommitter(options agentrun.Options) (agentlifecycle.ConversationCommitter, error) {
 	delegate, err := agentlifecycle.NewSessionConversationCommitter(agentlifecycle.SessionCommitterConfig{
@@ -384,11 +355,8 @@ func (cm *imageAgentConversationCommitter) ApplyPreparedContext(ctx context.Cont
 	if cm == nil || cm.conversation == nil {
 		return errors.New("Image Agent context committer is unavailable")
 	}
-	state, ok := prepared.ModelContext.CommitState.(imageAgentContextCommitState)
-	if !ok || state.conversation == nil || state.messageHash == "" {
-		return errors.New("Image Agent context is missing commit state")
-	}
-	if state.conversation != cm.conversation || state.messageHash != imageAgentSemanticHash(cm.conversation.message) {
+	want := imageAgentContextCommitState{conversation: cm.conversation, messageHash: imageAgentSemanticHash(cm.conversation.message)}
+	if state, ok := prepared.ModelContext.CommitState.(imageAgentContextCommitState); !ok || state != want {
 		return errors.New("Image Agent context commit state does not match the current request")
 	}
 	return nil
@@ -429,52 +397,16 @@ func imageAgentMessage(req AgentGenerateRequest) string {
 }
 
 func imageAgentSemanticHash(value string) string {
-	sum := sha256.Sum256([]byte(strings.TrimSpace(value)))
-	return fmt.Sprintf("%x", sum[:])
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(strings.TrimSpace(value))))
 }
 
-func imageAgentSourceSummary(req AgentGenerateRequest) string {
-	var parts []string
-	if v := strings.TrimSpace(req.Purpose); v != "" {
-		parts = append(parts, "purpose="+v)
-	}
-	if v := strings.TrimSpace(req.SkillName); v != "" {
-		parts = append(parts, "skill="+v)
-	}
-	if strings.TrimSpace(req.SourceContext) != "" {
-		parts = append(parts, fmt.Sprintf("source_context_chars=%d", len([]rune(req.SourceContext))))
-	}
-	return strings.Join(parts, " ")
-}
-
-func eventBookCover(data any) *imageasset.CoverResult {
-	payload, ok := data.(map[string]any)
-	if !ok {
-		return nil
-	}
-	toolName, _ := payload["name"].(string)
-	content, _ := payload["content"].(string)
-	cover, err := agenttools.ParseBookCoverResult(toolName, content)
-	if err != nil {
-		slog.WarnContext(context.Background(), "[image-agent] decode book cover ToolResult failed", "tool", strings.TrimSpace(toolName), "error", err)
-		return nil
-	}
-	return cover
-}
-
-func eventInteractiveImage(data any) *imageasset.InteractiveResult {
-	payload, ok := data.(map[string]any)
-	if !ok {
-		return nil
-	}
+func eventInteractiveImage(payload map[string]any, toolName, content string) *imageasset.InteractiveResult {
 	switch v := payload["interactive_image"].(type) {
 	case *imageasset.InteractiveResult:
 		return v
 	case imageasset.InteractiveResult:
 		return &v
 	}
-	toolName, _ := payload["name"].(string)
-	content, _ := payload["content"].(string)
 	img, err := agenttools.ParseInteractiveImageResult(toolName, content)
 	if err != nil {
 		slog.WarnContext(context.Background(), "[image-agent] decode interactive image ToolResult failed", "tool", strings.TrimSpace(toolName), "error", err)
@@ -486,20 +418,11 @@ func eventInteractiveImage(data any) *imageasset.InteractiveResult {
 func eventErrorMessage(data any) string {
 	switch p := data.(type) {
 	case map[string]string:
-		return firstNonEmpty(p["message"], p["error"], "image Agent execution failed")
+		return cmp.Or(strings.TrimSpace(p["message"]), strings.TrimSpace(p["error"]), "image Agent execution failed")
 	case map[string]any:
 		m, _ := p["message"].(string)
 		e, _ := p["error"].(string)
-		return firstNonEmpty(m, e, "image Agent execution failed")
+		return cmp.Or(strings.TrimSpace(m), strings.TrimSpace(e), "image Agent execution failed")
 	}
 	return "image Agent execution failed"
-}
-
-func firstNonEmpty(values ...string) string {
-	for _, v := range values {
-		if v = strings.TrimSpace(v); v != "" {
-			return v
-		}
-	}
-	return ""
 }

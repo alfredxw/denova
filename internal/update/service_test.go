@@ -28,11 +28,8 @@ func TestVersionsAndAssetSelection(t *testing.T) {
 	for _, tc := range []struct {
 		a, b string
 		want int
-	}{
-		{"v0.1.10", "0.1.10", 0}, {"0.1.9", "0.1.10", -1}, {"0.2.0", "0.1.99", 1}, {"1.0", "1.0.0", 0},
-	} {
-		got := compareVersions(tc.a, tc.b)
-		if (tc.want == 0 && got != 0) || (tc.want < 0 && got >= 0) || (tc.want > 0 && got <= 0) {
+	}{{"v0.1.10", "0.1.10", 0}, {"0.1.9", "0.1.10", -1}, {"0.2.0", "0.1.99", 1}, {"1.0", "1.0.0", 0}} {
+		if got := compareVersions(tc.a, tc.b); (tc.want == 0) != (got == 0) || (tc.want < 0 && got >= 0) || (tc.want > 0 && got <= 0) {
 			t.Fatalf("compareVersions(%q,%q)=%d want %d", tc.a, tc.b, got, tc.want)
 		}
 	}
@@ -60,8 +57,7 @@ func TestVersionsAndAssetSelection(t *testing.T) {
 		{"darwin-arm64", "denova-webui-v0.7.1-macos-arm64.tar.gz"}, {"darwin-x64", "denova-webui-v0.7.1-macos-x64.tar.gz"},
 		{"linux-x64", "denova-webui-v0.7.1-linux-x64.tar.gz"}, {"windows-x64", "denova-webui-v0.7.1-windows-x64.zip"}, {"linux-arm64", ""},
 	} {
-		got := selectAsset(assets, tc.platform)
-		if (tc.want == "" && got != nil) || (tc.want != "" && (got == nil || got.Name != tc.want)) {
+		if got := selectAsset(assets, tc.platform); (tc.want == "" && got != nil) || (tc.want != "" && (got == nil || got.Name != tc.want)) {
 			t.Fatalf("selectAsset(%s) = %#v want %q", tc.platform, got, tc.want)
 		}
 	}
@@ -80,7 +76,7 @@ func TestValidateReleasePackageAndUnsafeArchives(t *testing.T) {
 	dir := t.TempDir()
 	_ = os.WriteFile(filepath.Join(dir, "denova"), []byte("exe"), 0o755)
 	_ = os.MkdirAll(filepath.Join(dir, "skills"), 0o755)
-	if err := validateReleasePackage(dir, "denova", updaterExecutableName()); err == nil {
+	if validateReleasePackage(dir, "denova", updaterExecutableName()) == nil {
 		t.Fatal("expected missing updater error")
 	}
 	_ = os.WriteFile(filepath.Join(dir, updaterExecutableName()), []byte("u"), 0o755)
@@ -112,10 +108,7 @@ func TestValidateReleasePackageAndUnsafeArchives(t *testing.T) {
 			t.Fatalf("accepted unsafe zip entry %s", tc.name)
 		}
 	}
-	for _, h := range []*tar.Header{
-		{Name: "denova/link", Typeflag: tar.TypeSymlink, Linkname: "../outside"},
-		{Name: "denova/huge", Typeflag: tar.TypeReg, Size: 2<<30 + 1},
-	} {
+	for _, h := range []*tar.Header{{Name: "denova/link", Typeflag: tar.TypeSymlink, Linkname: "../outside"}, {Name: "denova/huge", Typeflag: tar.TypeReg, Size: 2<<30 + 1}} {
 		var buf bytes.Buffer
 		gz := gzip.NewWriter(&buf)
 		_ = tar.NewWriter(gz).WriteHeader(h)
@@ -138,11 +131,8 @@ func TestProxyAndDownloadResume(t *testing.T) {
 		http.Error(w, "unavailable", http.StatusBadGateway)
 	}))
 	t.Cleanup(proxy.Close)
-	for _, k := range []string{"HTTPS_PROXY", "https_proxy"} {
-		t.Setenv(k, proxy.URL)
-	}
-	for _, k := range []string{"NO_PROXY", "no_proxy"} {
-		t.Setenv(k, "")
+	for _, kv := range [][2]string{{"HTTPS_PROXY", proxy.URL}, {"https_proxy", proxy.URL}, {"NO_PROXY", ""}, {"no_proxy", ""}} {
+		t.Setenv(kv[0], kv[1])
 	}
 	svc := NewService()
 	client := svc.downloadHTTPClient()
@@ -169,8 +159,7 @@ func TestProxyAndDownloadResume(t *testing.T) {
 			}
 			http.ServeContent(w, r, "release.zip", time.Time{}, bytes.NewReader(payload))
 		}))
-		p := filepath.Join(t.TempDir(), "release.zip")
-		partial := append([]byte(nil), payload[:500]...)
+		p, partial := filepath.Join(t.TempDir(), "release.zip"), append([]byte(nil), payload[:500]...)
 		if corrupt {
 			partial[0] ^= 0xff
 		}
@@ -185,17 +174,18 @@ func TestProxyAndDownloadResume(t *testing.T) {
 
 func TestInstallDownloadPinningAndAutomaticPolicy(t *testing.T) {
 	assetName := "denova-v0.2.0-" + platformKey(runtime.GOOS, runtime.GOARCH) + ".tar.gz"
-	archive := testReleaseArchive(t, "denova", defaultPackageFiles("denova"))
+	archive := buildTestArchive(t, "denova", defaultPackageFiles("denova"), ".tar.gz")
 	sum := sha256.Sum256(archive)
 	checksums := hex.EncodeToString(sum[:]) + "  " + assetName + "\n"
 	var apiHits, checks, downloads atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		urlFor := func(p string) string { return "http://" + r.Host + p }
 		switch r.URL.Path {
 		case "/repos/owner/repo/releases/latest":
 			checks.Add(1)
 			_ = json.NewEncoder(w).Encode(githubRelease{TagName: "v0.2.0", PublishedAt: time.Now(), Assets: []githubAsset{
-				{Name: assetName, Size: int64(len(archive)), DownloadURL: serverURL(r, "/api"), BrowserDownloadURL: serverURL(r, "/dl")},
-				{Name: "checksums.txt", DownloadURL: serverURL(r, "/api"), BrowserDownloadURL: serverURL(r, "/sums")},
+				{Name: assetName, Size: int64(len(archive)), DownloadURL: urlFor("/api"), BrowserDownloadURL: urlFor("/dl")},
+				{Name: "checksums.txt", DownloadURL: urlFor("/api"), BrowserDownloadURL: urlFor("/sums")},
 			}})
 		case "/api":
 			apiHits.Add(1)
@@ -211,9 +201,7 @@ func TestInstallDownloadPinningAndAutomaticPolicy(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	// 1. InstallWithProgress stages without overwriting running exe and emits progress phases.
-	installDir := t.TempDir()
-	exe := filepath.Join(installDir, "denova")
+	exe := filepath.Join(t.TempDir(), "denova")
 	_ = os.WriteFile(exe, []byte("old executable"), 0o755)
 	svc := &Service{repository: "owner/repo", currentVersion: "0.1.0", httpClient: srv.Client(), executablePath: exe, githubAPIBase: srv.URL + "/repos"}
 	canceled, cancel := context.WithCancel(context.Background())
@@ -229,7 +217,6 @@ func TestInstallDownloadPinningAndAutomaticPolicy(t *testing.T) {
 		t.Fatalf("progress events: %#v", events)
 	}
 
-	// 2. Automatic policy honors consent, avoids re-downloading staged, and bounds retries.
 	checks.Store(0)
 	downloads.Store(0)
 	auto := &Service{repository: "owner/repo", currentVersion: "0.1.0", httpClient: srv.Client(), executablePath: filepath.Join(t.TempDir(), "denova"), githubAPIBase: srv.URL + "/repos"}
@@ -243,11 +230,10 @@ func TestInstallDownloadPinningAndAutomaticPolicy(t *testing.T) {
 	if err := auto.updateDue(ctx, Policy{Check: true, Download: true}, time.Now()); err != nil || downloads.Load() != 1 {
 		t.Fatalf("auto download: err=%v dl=%d", err, downloads.Load())
 	}
-	st, _ := auto.Status()
-	if st.Phase != PhaseStaged || st.Version != "0.2.0" {
+	if st, _ := auto.Status(); st.Phase != PhaseStaged || st.Version != "0.2.0" {
 		t.Fatalf("auto status: %+v", st)
 	}
-	if _, err := auto.Install(ctx); !errors.Is(err, ErrUpdateBusy) {
+	if _, err := auto.InstallWithProgress(ctx, nil); !errors.Is(err, ErrUpdateBusy) {
 		t.Fatalf("install overwrote staged: %v", err)
 	}
 	if _, err := auto.Apply(ctx, func() { t.Error("unexpected shutdown") }, 0, "stale-id"); err == nil {
@@ -255,7 +241,7 @@ func TestInstallDownloadPinningAndAutomaticPolicy(t *testing.T) {
 	}
 
 	var errChecks atomic.Int32
-	failSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	failSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		errChecks.Add(1)
 		http.Error(w, "down", http.StatusServiceUnavailable)
 	}))
@@ -270,7 +256,7 @@ func TestInstallDownloadPinningAndAutomaticPolicy(t *testing.T) {
 	if errChecks.Load() != 1 {
 		t.Fatalf("unbounded retries: %d", errChecks.Load())
 	}
-	if _, err := failing.Install(canceled); err == nil {
+	if _, err := failing.InstallWithProgress(canceled, nil); err == nil {
 		t.Fatal("ignored canceled ctx")
 	}
 }
@@ -280,15 +266,11 @@ func TestInstallLocalAndConcurrencyAndChangelog(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		exeName, ext = "denova.exe", ".zip"
 	}
-	files := defaultPackageFiles(exeName)
-	archive := localTestArchive(t, files, ext)
-	plat := platformKey(runtime.GOOS, runtime.GOARCH)
+	archive, plat := buildTestArchive(t, exeName, defaultPackageFiles(exeName), ext), platformKey(runtime.GOOS, runtime.GOARCH)
 	for _, name := range []string{"denova-v0.5.0-" + plat + ext, "denova-webui-v0.5.0-" + strings.Replace(plat, "darwin-", "macos-", 1) + ext} {
-		installDir := t.TempDir()
-		svc := &Service{currentVersion: "0.4.5", executablePath: filepath.Join(installDir, exeName)}
+		svc := &Service{currentVersion: "0.4.5", executablePath: filepath.Join(t.TempDir(), exeName)}
 		_ = os.WriteFile(svc.executablePath, []byte("current"), 0o755)
-		res, err := svc.InstallLocal(context.Background(), name, bytes.NewReader(archive))
-		if err != nil || !res.Staged || res.InstalledVersion != "0.5.0" {
+		if res, err := svc.InstallLocal(context.Background(), name, bytes.NewReader(archive)); err != nil || !res.Staged || res.InstalledVersion != "0.5.0" {
 			t.Fatalf("InstallLocal(%s): %#v err=%v", name, res, err)
 		}
 		for _, tc := range []struct {
@@ -315,13 +297,12 @@ func TestInstallLocalAndConcurrencyAndChangelog(t *testing.T) {
 		}
 	}
 
-	// Concurrent lock rejection.
 	updateOperation.Lock()
 	svc := NewService()
 	if _, err := svc.InstallLocal(context.Background(), "p.zip", strings.NewReader("")); !errors.Is(err, ErrUpdateBusy) {
 		t.Fatal(err)
 	}
-	if _, err := svc.Install(context.Background()); !errors.Is(err, ErrUpdateBusy) {
+	if _, err := svc.InstallWithProgress(context.Background(), nil); !errors.Is(err, ErrUpdateBusy) {
 		t.Fatal(err)
 	}
 	if _, err := svc.Apply(context.Background(), nil, 0, ""); !errors.Is(err, ErrUpdateBusy) {
@@ -329,19 +310,16 @@ func TestInstallLocalAndConcurrencyAndChangelog(t *testing.T) {
 	}
 	updateOperation.Unlock()
 
-	// Completed update & offline/remote changelog survive move.
 	root := t.TempDir()
-	install := filepath.Join(root, "orig")
+	install, src1, src2 := filepath.Join(root, "orig"), filepath.Join(root, "first"), filepath.Join(root, "next")
 	s := &Service{currentVersion: "0.5.1", executablePath: filepath.Join(install, "nova")}
 	writeUpdateTestPackage(t, install, updateTestPackageContents{Executable: "old"})
-	src1 := filepath.Join(root, "first")
 	writeUpdateTestPackage(t, src1, updateTestPackageContents{Executable: "new"})
 	_, _ = s.stageUpdate(src1, "0.6.3")
 	mp, _ := readPendingManifestRef(updateDataDir(install))
 	m, _ := readManifest(mp)
-	_ = setPhase(mp, &m, PhaseSucceeded, nil)
+	_ = setPhase(mp, &m, phaseSucceeded, nil)
 	s.currentVersion = "0.6.3"
-	src2 := filepath.Join(root, "next")
 	writeUpdateTestPackage(t, src2, updateTestPackageContents{Executable: "next"})
 	const notes = "## [v0.6.4]\n- Next\n"
 	_ = os.WriteFile(filepath.Join(src2, "CHANGELOG.md"), []byte(notes), 0o600)
@@ -349,8 +327,7 @@ func TestInstallLocalAndConcurrencyAndChangelog(t *testing.T) {
 	moved := filepath.Join(root, "moved")
 	_ = os.Rename(install, moved)
 	s.executablePath = filepath.Join(moved, "nova")
-	st, err := s.Status()
-	if err != nil || st.Phase != PhaseStaged || st.CompletedUpdate == nil || st.CompletedUpdate.ID != m.ID || st.CompletedUpdate.PreviousVersion != "0.5.1" {
+	if st, err := s.Status(); err != nil || st.Phase != PhaseStaged || st.CompletedUpdate == nil || st.CompletedUpdate.ID != m.ID || st.CompletedUpdate.PreviousVersion != "0.5.1" {
 		t.Fatalf("moved status: %+v err=%v", st, err)
 	}
 	if got, err := s.Changelog(context.Background(), "0.6.4"); err != nil || got != notes {
@@ -378,9 +355,20 @@ func defaultPackageFiles(exeName string) map[string]string {
 	}
 }
 
-func testReleaseArchive(t *testing.T, exeName string, files map[string]string) []byte {
+func buildTestArchive(t *testing.T, exeName string, files map[string]string, ext string) []byte {
 	t.Helper()
 	var buf bytes.Buffer
+	if ext == ".zip" {
+		w := zip.NewWriter(&buf)
+		for name, content := range files {
+			h := &zip.FileHeader{Name: "denova/" + name, Method: zip.Deflate}
+			h.SetMode(0o755)
+			e, _ := w.CreateHeader(h)
+			_, _ = e.Write([]byte(content))
+		}
+		_ = w.Close()
+		return buf.Bytes()
+	}
 	gz := gzip.NewWriter(&buf)
 	tw := tar.NewWriter(gz)
 	for name, content := range files {
@@ -395,22 +383,3 @@ func testReleaseArchive(t *testing.T, exeName string, files map[string]string) [
 	_ = gz.Close()
 	return buf.Bytes()
 }
-
-func localTestArchive(t *testing.T, files map[string]string, ext string) []byte {
-	t.Helper()
-	if ext == ".tar.gz" {
-		return testReleaseArchive(t, "denova", files)
-	}
-	var out bytes.Buffer
-	w := zip.NewWriter(&out)
-	for name, content := range files {
-		h := &zip.FileHeader{Name: "denova/" + name, Method: zip.Deflate}
-		h.SetMode(0o755)
-		e, _ := w.CreateHeader(h)
-		_, _ = e.Write([]byte(content))
-	}
-	_ = w.Close()
-	return out.Bytes()
-}
-
-func serverURL(r *http.Request, path string) string { return "http://" + r.Host + path }

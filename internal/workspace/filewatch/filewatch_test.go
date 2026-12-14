@@ -26,11 +26,20 @@ func newTestWatcher(t *testing.T, root string) (*workspaceWatcher, *fsnotify.Wat
 	return &workspaceWatcher{root: root, native: &testNativeWatcher{Watcher: nw}, known: make(map[string]bool)}, nw
 }
 
+func mustSubscribe(t *testing.T, svc *Service, projectID, dir string) (<-chan Event, func()) {
+	t.Helper()
+	ev, unsub, err := svc.Subscribe(projectID, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(unsub)
+	return ev, unsub
+}
+
 func TestCoalescerAndPathFilters(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		in   []Change
-		want []Change
+		name     string
+		in, want []Change
 	}{
 		{"create+writes", []Change{{Path: "chapters/new.md", Type: ChangeAdded}, {Path: "chapters/new.md", Type: ChangeUpdated}, {Path: "chapters/new.md", Type: ChangeUpdated}}, []Change{{Path: "chapters/new.md", Type: ChangeAdded}}},
 		{"transient", []Change{{Path: "chapters/t.md", Type: ChangeAdded}, {Path: "chapters/t.md", Type: ChangeDeleted}}, nil},
@@ -38,40 +47,32 @@ func TestCoalescerAndPathFilters(t *testing.T) {
 		{"delete wins", []Change{{Path: "chapters/ch01.md", Type: ChangeUpdated}, {Path: "chapters/ch01.md", Type: ChangeDeleted}}, []Change{{Path: "chapters/ch01.md", Type: ChangeDeleted}}},
 		{"parent delete", []Change{{Path: "chapters/vol/ch01.md", Type: ChangeDeleted}, {Path: "chapters/vol", Type: ChangeDeleted}, {Path: "ideas.md", Type: ChangeUpdated}}, []Change{{Path: "chapters/vol", Type: ChangeDeleted}, {Path: "ideas.md", Type: ChangeUpdated}}},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			c := newChangeCoalescer()
-			for _, ch := range tc.in {
-				c.add(ch)
-			}
-			if got := c.take(); !reflect.DeepEqual(got, tc.want) {
-				t.Fatalf("got %#v, want %#v", got, tc.want)
-			}
-		})
-	}
-	for _, p := range []string{".git/config", "chapters/.draft.md", "setting/.cache/item"} {
-		if !hasHiddenSegment(p) {
-			t.Fatalf("hasHiddenSegment(%q)=false", p)
+		c := newChangeCoalescer()
+		for _, ch := range tc.in {
+			c.add(ch)
+		}
+		if got := c.take(); !reflect.DeepEqual(got, tc.want) {
+			t.Fatalf("%s: got %#v, want %#v", tc.name, got, tc.want)
 		}
 	}
-	if hasHiddenSegment("chapters/draft.md") || isIgnoredPath("chapters/building-a-world.md") {
-		t.Fatal("visible path misclassified")
-	}
-	for _, p := range []string{"node_modules/pkg/index.js", "app/dist/bundle.js", "vendor/module.go"} {
+	for _, p := range []string{".git/config", "chapters/.draft.md", "setting/.cache/item", "node_modules/pkg/index.js", "app/dist/bundle.js", "vendor/module.go"} {
 		if !isIgnoredPath(p) {
 			t.Fatalf("isIgnoredPath(%q)=false", p)
 		}
 	}
+	if isIgnoredPath("chapters/draft.md") || isIgnoredPath("chapters/building-a-world.md") {
+		t.Fatal("visible path misclassified")
+	}
 }
 
 func TestWorkspaceWatcherNormalizationAndFiltering(t *testing.T) {
-	// Directory symlink stays leaf
+	failOnResync := func(err error) { t.Fatal(err) }
 	root, external := t.TempDir(), t.TempDir()
 	link := filepath.Join(root, "linked")
-	if err := os.Symlink(external, link); err == nil {
+	if os.Symlink(external, link) == nil {
 		w, nw := newTestWatcher(t, root)
-		changes := w.normalizeEvent(fsnotify.Event{Name: link, Op: fsnotify.Create}, func(err error) { t.Fatal(err) })
-		if len(changes) != 1 || changes[0] != (Change{Path: "linked", Type: ChangeAdded}) {
-			t.Fatalf("symlink changes = %#v", changes)
+		if ch := w.normalizeEvent(fsnotify.Event{Name: link, Op: fsnotify.Create}, failOnResync); len(ch) != 1 || ch[0] != (Change{Path: "linked", Type: ChangeAdded}) {
+			t.Fatalf("symlink changes = %#v", ch)
 		}
 		for _, watched := range nw.WatchList() {
 			if filepath.Clean(watched) == filepath.Clean(link) {
@@ -80,14 +81,13 @@ func TestWorkspaceWatcherNormalizationAndFiltering(t *testing.T) {
 		}
 	}
 
-	// Moved directory removes watches
 	root2 := t.TempDir()
 	_ = os.MkdirAll(filepath.Join(root2, "chapters", "volume"), 0o755)
 	w2, nw2 := newTestWatcher(t, root2)
 	if _, err := w2.watchDirectoryTree(root2, false); err != nil {
 		t.Fatal(err)
 	}
-	w2.normalizeEvent(fsnotify.Event{Name: filepath.Join(root2, "chapters"), Op: fsnotify.Rename}, func(err error) { t.Fatal(err) })
+	w2.normalizeEvent(fsnotify.Event{Name: filepath.Join(root2, "chapters"), Op: fsnotify.Rename}, failOnResync)
 	prefix := filepath.Clean(filepath.Join(root2, "chapters"))
 	for _, watched := range nw2.WatchList() {
 		if c := filepath.Clean(watched); c == prefix || strings.HasPrefix(c, prefix+string(filepath.Separator)) {
@@ -95,7 +95,6 @@ func TestWorkspaceWatcherNormalizationAndFiltering(t *testing.T) {
 		}
 	}
 
-	// Skips generated dirs & coalesced remove+create stays update
 	root3 := t.TempDir()
 	for _, rel := range []string{"chapters/ch01.md", "node_modules/pkg/index.js", "dist/app.js", ".git/config"} {
 		p := filepath.Join(root3, filepath.FromSlash(rel))
@@ -114,9 +113,8 @@ func TestWorkspaceWatcherNormalizationAndFiltering(t *testing.T) {
 			t.Fatalf("ignored path indexed: %q", ignored)
 		}
 	}
-	changes := w3.normalizeEvent(fsnotify.Event{Name: filepath.Join(root3, "chapters", "ch01.md"), Op: fsnotify.Create | fsnotify.Remove}, func(err error) { t.Fatal(err) })
-	if len(changes) != 1 || changes[0] != (Change{Path: "chapters/ch01.md", Type: ChangeUpdated}) {
-		t.Fatalf("coalesced replace = %#v", changes)
+	if ch := w3.normalizeEvent(fsnotify.Event{Name: filepath.Join(root3, "chapters", "ch01.md"), Op: fsnotify.Create | fsnotify.Remove}, failOnResync); len(ch) != 1 || ch[0] != (Change{Path: "chapters/ch01.md", Type: ChangeUpdated}) {
+		t.Fatalf("coalesced replace = %#v", ch)
 	}
 }
 
@@ -129,11 +127,7 @@ func TestServiceRecursiveAtomicLaggingAndRelink(t *testing.T) {
 
 	svc := NewService()
 	t.Cleanup(svc.Close)
-	events, unsub, err := svc.Subscribe("project-one", root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(unsub)
+	events, _ := mustSubscribe(t, svc, "project-one", root)
 	if initial := <-events; !initial.Resync || initial.ProjectID != "project-one" || initial.Workspace != root {
 		t.Fatalf("initial event = %#v", initial)
 	}
@@ -161,20 +155,15 @@ func TestServiceRecursiveAtomicLaggingAndRelink(t *testing.T) {
 	_ = os.MkdirAll(vol, 0o755)
 	_ = os.WriteFile(filepath.Join(vol, "ch02.md"), []byte("nested"), 0o644)
 	waitFor("chapters/volume-1/ch02.md", ChangeAdded)
-
 	tmp := filepath.Join(chapters, ".ch01.denova-test.tmp")
 	_ = os.WriteFile(tmp, []byte("atomic"), 0o644)
 	_ = os.Rename(tmp, chapter)
 	waitFor("chapters/ch01.md", ChangeUpdated)
 
-	// Lagging subscriber gets single resync
+	// Lagging subscriber gets single resync.
 	svc2 := NewService()
 	t.Cleanup(svc2.Close)
-	ev2, unsub2, err := svc2.Subscribe("project-demo", t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(unsub2)
+	ev2, _ := mustSubscribe(t, svc2, "project-demo", t.TempDir())
 	<-ev2
 	svc2.mu.Lock()
 	for range 9 {
@@ -185,25 +174,18 @@ func TestServiceRecursiveAtomicLaggingAndRelink(t *testing.T) {
 		t.Fatalf("lagging subscriber got %#v remaining=%d", resync, len(ev2))
 	}
 
-	// Relink rejects previous generation
+	// Relink rejects previous generation.
 	svc3 := NewService()
 	t.Cleanup(svc3.Close)
 	first, second := t.TempDir(), t.TempDir()
-	e1, u1, err := svc3.Subscribe("project-one", first)
-	if err != nil {
-		t.Fatal(err)
-	}
+	e1, u1 := mustSubscribe(t, svc3, "project-one", first)
 	<-e1
 	svc3.mu.Lock()
 	prevGen := svc3.projects["project-one"].generation
 	svc3.mu.Unlock()
 	svc3.CloseProject("project-one")
 	u1()
-	e2, u2, err := svc3.Subscribe("project-one", second)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(u2)
+	e2, _ := mustSubscribe(t, svc3, "project-one", second)
 	if relink := <-e2; !relink.Resync || relink.Workspace != second {
 		t.Fatalf("relink event = %#v", relink)
 	}

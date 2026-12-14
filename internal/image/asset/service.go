@@ -2,7 +2,9 @@ package asset
 
 import (
 	"bytes"
+	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	imagepkg "image"
 	_ "image/jpeg"
@@ -25,7 +27,7 @@ import (
 const (
 	CoverResultSchema        = "book_cover.v1"
 	CoverPath                = assetstore.CoverPath
-	LoreResultSchema         = "lore_item_image.v1"
+	loreResultSchema         = "lore_item_image.v1"
 	IllustrationResultSchema = "chapter_illustration.v1"
 	InteractiveResultSchema  = "interactive_image.v1"
 
@@ -38,17 +40,17 @@ const (
 	maxInstructionChars = 1000
 )
 
-type Generator interface {
+type generator interface {
 	Generate(ctx context.Context, cfg *config.Config, request imagegen.GenerateRequest) (imagegen.Result, error)
 }
 
 type Service struct {
-	generator Generator
+	generator generator
 	now       func() time.Time
 }
 
-func NewService() *Service                          { return NewServiceWithGenerator(imagegen.NewService()) }
-func NewServiceWithGenerator(g Generator) *Service  { return &Service{generator: g, now: time.Now} }
+func NewService() *Service                         { return newServiceWithGenerator(imagegen.NewService()) }
+func newServiceWithGenerator(g generator) *Service { return &Service{generator: g, now: time.Now} }
 
 type ProvenanceStorage uint8
 
@@ -70,25 +72,21 @@ type generationMeta struct {
 	CreatedAt     string `json:"created_at,omitempty"`
 }
 
-type AssetSpec struct {
-	Directory     assetstore.Directory
-	SaveLabel     string
-	Provenance    ProvenanceStorage
-	ImagePresetID string
-	DefaultFormat string
-	Request       imagegen.GenerateRequest
+type assetSpec struct {
+	directory                               assetstore.Directory
+	saveLabel, imagePresetID, defaultFormat string
+	provenance                              ProvenanceStorage
+	request                                 imagegen.GenerateRequest
 }
 
-type StoredAsset struct {
-	Path, MetaPath, Extension                                            string
-	Data                                                                 []byte
-	CreatedTime                                                          time.Time
-	CreatedAt, ProfileID, Provider, Model, Size, Quality, OutputFormat   string
-	RevisedPrompt, MIMEType                                              string
-	SizeBytes                                                            int
+type storedAsset struct {
+	path, metaPath, extension, createdAt, profileID, provider, model, size, quality, outputFormat, revisedPrompt, mimeType string
+	data                                                                                                                   []byte
+	createdTime                                                                                                            time.Time
+	sizeBytes                                                                                                              int
 }
 
-func (s *Service) GenerateAndStoreAsset(ctx context.Context, cfg *config.Config, bookService *book.Service, spec AssetSpec) (StoredAsset, error) {
+func (s *Service) generateAndStoreAsset(ctx context.Context, cfg *config.Config, bookService *book.Service, spec assetSpec) (storedAsset, error) {
 	if s == nil {
 		s = NewService()
 	}
@@ -96,74 +94,68 @@ func (s *Service) GenerateAndStoreAsset(ctx context.Context, cfg *config.Config,
 		s.generator = imagegen.NewService()
 	}
 	if cfg == nil {
-		return StoredAsset{}, fmt.Errorf("运行配置不可用")
+		return storedAsset{}, errors.New("runtime configuration is unavailable")
 	}
 	if bookService == nil || strings.TrimSpace(bookService.Workspace()) == "" {
-		return StoredAsset{}, fmt.Errorf("workspace 不可用")
+		return storedAsset{}, errors.New("workspace is unavailable")
 	}
-	prompt := strings.TrimSpace(spec.Request.Prompt)
-	if prompt == "" {
-		return StoredAsset{}, imagegen.ErrPromptRequired
+	req := spec.request
+	if req.Prompt = strings.TrimSpace(req.Prompt); req.Prompt == "" {
+		return storedAsset{}, imagegen.ErrPromptRequired
 	}
-	req := spec.Request
-	req.Prompt, req.N = prompt, 1
+	req.N = 1
 	req.ProfileID, req.Size, req.AspectRatio, req.Resolution, req.Quality, req.OutputFormat =
 		strings.TrimSpace(req.ProfileID), strings.TrimSpace(req.Size), strings.TrimSpace(req.AspectRatio),
 		strings.TrimSpace(req.Resolution), strings.TrimSpace(req.Quality), strings.TrimSpace(req.OutputFormat)
 
 	generated, err := s.generator.Generate(ctx, cfg, req)
 	if err != nil {
-		return StoredAsset{}, err
+		return storedAsset{}, err
 	}
-	if len(generated.Images) == 0 {
-		return StoredAsset{}, fmt.Errorf("图像模型未返回图像")
-	}
-	img := generated.Images[0]
-	if len(img.Data) == 0 {
-		return StoredAsset{}, fmt.Errorf("图像模型返回了空图像")
+	if len(generated.Images) == 0 || len(generated.Images[0].Data) == 0 {
+		return storedAsset{}, errors.New("image model returned no image data")
 	}
 	if err := ctx.Err(); err != nil {
-		return StoredAsset{}, err
+		return storedAsset{}, err
 	}
-	ext := normalizeImageExtension(img.Extension, generated.OutputFormat, req.OutputFormat, spec.DefaultFormat)
+	img := generated.Images[0]
+	ext := normalizeImageExtension(img.Extension, generated.OutputFormat, req.OutputFormat, spec.defaultFormat)
 	if ext == "" {
-		return StoredAsset{}, fmt.Errorf("无法识别图像格式")
+		return storedAsset{}, errors.New("unrecognized generated image format")
 	}
 	createdTime := s.now().UTC()
-	createdAt, outputFormat := createdTime.Format(time.RFC3339), firstNonEmpty(generated.OutputFormat, ext)
-	imagePath := assetstore.NewPath(spec.Directory, ext)
+	createdAt, outputFormat := createdTime.Format(time.RFC3339), cmp.Or(strings.TrimSpace(generated.OutputFormat), ext)
+	imagePath := assetstore.NewPath(spec.directory, ext)
 	file := assetstore.File{Path: imagePath, Data: img.Data}
-	switch spec.Provenance {
+	switch spec.provenance {
 	case ProvenanceJournal:
 	case ProvenanceDirectory:
 		file.Generation = generationMeta{
-			Prompt: prompt, RevisedPrompt: img.RevisedPrompt, ImagePresetID: strings.TrimSpace(spec.ImagePresetID),
+			Prompt: req.Prompt, RevisedPrompt: img.RevisedPrompt, ImagePresetID: strings.TrimSpace(spec.imagePresetID),
 			ProfileID: generated.ProfileID, Provider: generated.Provider, Model: generated.Model,
 			Size: generated.Size, Quality: generated.Quality, OutputFormat: outputFormat, CreatedAt: createdAt,
 		}
 	default:
-		return StoredAsset{}, fmt.Errorf("unknown generation provenance storage: %d", spec.Provenance)
+		return storedAsset{}, fmt.Errorf("unknown generation provenance storage: %d", spec.provenance)
 	}
 	if err := assetstore.Save(ctx, bookService.Workspace(), file); err != nil {
-		return StoredAsset{}, fmt.Errorf("save %s: %w", firstNonEmpty(spec.SaveLabel, "image asset"), err)
+		return storedAsset{}, fmt.Errorf("save %s: %w", cmp.Or(spec.saveLabel, "image asset"), err)
 	}
 	metaPath := ""
 	if file.Generation != nil {
 		metaPath = assetstore.MetaPath(imagePath)
 	}
-	return StoredAsset{
-		Path: imagePath, MetaPath: metaPath, Extension: ext, Data: img.Data,
-		CreatedTime: createdTime, CreatedAt: createdAt, ProfileID: generated.ProfileID,
-		Provider: generated.Provider, Model: generated.Model, Size: generated.Size,
-		Quality: generated.Quality, OutputFormat: outputFormat, RevisedPrompt: img.RevisedPrompt,
-		MIMEType: img.MIMEType, SizeBytes: len(img.Data),
+	return storedAsset{
+		path: imagePath, metaPath: metaPath, extension: ext, data: img.Data, createdTime: createdTime, createdAt: createdAt,
+		profileID: generated.ProfileID, provider: generated.Provider, model: generated.Model, size: generated.Size,
+		quality: generated.Quality, outputFormat: outputFormat, revisedPrompt: img.RevisedPrompt, mimeType: img.MIMEType, sizeBytes: len(img.Data),
 	}, nil
 }
 
 // --- Book Cover ---
 
 type CoverGenerateRequest struct {
-	Provenance                                                                 ProvenanceStorage
+	Provenance                                                                           ProvenanceStorage
 	Title, Description, Prompt, Instruction, ImagePresetID, ImagePresetPrompt, ProfileID string
 }
 
@@ -193,36 +185,30 @@ type CoverResult struct {
 }
 
 func (s *Service) GenerateCover(ctx context.Context, cfg *config.Config, bookService *book.Service, req CoverGenerateRequest) (CoverResult, error) {
-	stored, err := s.GenerateAndStoreAsset(ctx, cfg, bookService, AssetSpec{
-		Directory: assetstore.Covers, SaveLabel: "book cover source", Provenance: req.Provenance,
-		ImagePresetID: req.ImagePresetID, DefaultFormat: defaultOutputFormat,
-		Request: imagegen.GenerateRequest{ProfileID: req.ProfileID, Prompt: BuildCoverPrompt(req), Size: defaultCoverSize, OutputFormat: defaultOutputFormat},
+	stored, err := s.generateAndStoreAsset(ctx, cfg, bookService, assetSpec{
+		directory: assetstore.Covers, saveLabel: "book cover source", provenance: req.Provenance,
+		imagePresetID: req.ImagePresetID, defaultFormat: defaultOutputFormat,
+		request: imagegen.GenerateRequest{ProfileID: req.ProfileID, Prompt: buildCoverPrompt(req), Size: defaultCoverSize, OutputFormat: defaultOutputFormat},
 	})
 	if err != nil {
 		return CoverResult{}, err
 	}
-	displayData := stored.Data
-	if stored.Extension != defaultOutputFormat {
-		decoded, _, err := imagepkg.Decode(bytes.NewReader(stored.Data))
-		if err != nil {
-			return CoverResult{}, fmt.Errorf("decode generated cover for PNG conversion: %w", err)
-		}
-		var converted bytes.Buffer
-		if err := png.Encode(&converted, decoded); err != nil {
+	displayData := stored.data
+	if stored.extension != defaultOutputFormat {
+		if displayData, _, err = encodePNG(stored.data); err != nil {
 			return CoverResult{}, fmt.Errorf("convert generated cover to PNG: %w", err)
 		}
-		displayData = converted.Bytes()
 	}
-	backupPath, coverUpdatedAt, err := publishDisplayCover(bookService, displayData, stored.CreatedTime)
+	backupPath, coverUpdatedAt, err := publishDisplayCover(bookService, displayData, stored.createdTime)
 	if err != nil {
 		return CoverResult{}, err
 	}
 	return CoverResult{
-		Schema: CoverResultSchema, CoverPath: CoverPath, SourcePath: stored.Path, MetaPath: stored.MetaPath,
+		Schema: CoverResultSchema, CoverPath: CoverPath, SourcePath: stored.path, MetaPath: stored.metaPath,
 		BackupPath: backupPath, CoverUpdatedAt: coverUpdatedAt, ImagePresetID: strings.TrimSpace(req.ImagePresetID),
-		ProfileID: stored.ProfileID, Provider: stored.Provider, Model: stored.Model, Size: stored.Size,
-		Quality: stored.Quality, OutputFormat: stored.OutputFormat, CreatedAt: stored.CreatedAt,
-		RevisedPrompt: stored.RevisedPrompt, MIMEType: stored.MIMEType, SizeBytes: stored.SizeBytes,
+		ProfileID: stored.profileID, Provider: stored.provider, Model: stored.model, Size: stored.size,
+		Quality: stored.quality, OutputFormat: stored.outputFormat, CreatedAt: stored.createdAt,
+		RevisedPrompt: stored.revisedPrompt, MIMEType: stored.mimeType, SizeBytes: stored.sizeBytes,
 	}, nil
 }
 
@@ -231,37 +217,45 @@ func (s *Service) UploadCover(bookService *book.Service, req CoverUploadRequest)
 		s = NewService()
 	}
 	if bookService == nil || strings.TrimSpace(bookService.Workspace()) == "" {
-		return CoverResult{}, fmt.Errorf("workspace 不可用")
+		return CoverResult{}, errors.New("workspace is unavailable")
 	}
 	if len(req.Data) == 0 {
-		return CoverResult{}, fmt.Errorf("上传封面为空")
+		return CoverResult{}, errors.New("uploaded cover is empty")
 	}
-	decoded, format, err := imagepkg.Decode(bytes.NewReader(req.Data))
+	pngBytes, format, err := encodePNG(req.Data)
 	if err != nil {
-		return CoverResult{}, fmt.Errorf("无法解析封面图片: %w", err)
+		return CoverResult{}, fmt.Errorf("decode uploaded cover: %w", err)
 	}
 	sourceExt := normalizeImageExtension(filepath.Ext(req.Filename), format)
 	if sourceExt == "" {
-		return CoverResult{}, fmt.Errorf("仅支持 PNG 或 JPEG 封面")
-	}
-	var pngData bytes.Buffer
-	if err := png.Encode(&pngData, decoded); err != nil {
-		return CoverResult{}, fmt.Errorf("转换封面为 PNG 失败: %w", err)
+		return CoverResult{}, errors.New("only PNG, JPEG, or WebP covers are supported")
 	}
 	createdAt := s.now().UTC()
 	sourcePath := assetstore.NewPath(assetstore.Covers, sourceExt)
 	if err := assetstore.Save(context.Background(), bookService.Workspace(), assetstore.File{Path: sourcePath, Data: req.Data}); err != nil {
 		return CoverResult{}, fmt.Errorf("save uploaded cover source: %w", err)
 	}
-	backupPath, coverUpdatedAt, err := publishDisplayCover(bookService, pngData.Bytes(), createdAt)
+	backupPath, coverUpdatedAt, err := publishDisplayCover(bookService, pngBytes, createdAt)
 	if err != nil {
 		return CoverResult{}, err
 	}
 	return CoverResult{
 		Schema: CoverResultSchema, CoverPath: CoverPath, SourcePath: sourcePath, BackupPath: backupPath,
 		CoverUpdatedAt: coverUpdatedAt, ProfileID: "manual", Provider: "user_upload", Model: "manual",
-		OutputFormat: defaultOutputFormat, CreatedAt: createdAt.Format(time.RFC3339), MIMEType: "image/png", SizeBytes: pngData.Len(),
+		OutputFormat: defaultOutputFormat, CreatedAt: createdAt.Format(time.RFC3339), MIMEType: "image/png", SizeBytes: len(pngBytes),
 	}, nil
+}
+
+func encodePNG(raw []byte) ([]byte, string, error) {
+	decoded, format, err := imagepkg.Decode(bytes.NewReader(raw))
+	if err != nil {
+		return nil, "", err
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, decoded); err != nil {
+		return nil, format, err
+	}
+	return buf.Bytes(), format, nil
 }
 
 func publishDisplayCover(bookService *book.Service, displayPNG []byte, createdAt time.Time) (string, string, error) {
@@ -276,7 +270,7 @@ func publishDisplayCover(bookService *book.Service, displayPNG []byte, createdAt
 			return "", "", fmt.Errorf("backup previous cover: %w", err)
 		}
 	} else if err != nil && !os.IsNotExist(err) {
-		return "", "", fmt.Errorf("读取旧封面失败: %w", err)
+		return "", "", fmt.Errorf("read existing cover: %w", err)
 	}
 	if err := bookService.WriteBinaryFile(CoverPath, displayPNG); err != nil {
 		return "", "", fmt.Errorf("write display cover: %w", err)
@@ -288,7 +282,7 @@ func publishDisplayCover(bookService *book.Service, displayPNG []byte, createdAt
 	return backupPath, updatedAt, nil
 }
 
-func BuildCoverPrompt(req CoverGenerateRequest) string {
+func buildCoverPrompt(req CoverGenerateRequest) string {
 	if prompt := strings.TrimSpace(req.Prompt); prompt != "" {
 		return prompt
 	}
@@ -308,43 +302,36 @@ func BuildCoverPrompt(req CoverGenerateRequest) string {
 // --- Lore Image ---
 
 type LoreGenerateRequest struct {
-	Provenance                                                                                 ProvenanceStorage
-	Item                                                                                       lore.Item
+	Provenance                                                                                    ProvenanceStorage
+	Item                                                                                          lore.Item
 	Prompt, Instruction, ImagePresetID, ImagePresetPrompt, ProfileID, Size, Quality, OutputFormat string
 }
 
 func (s *Service) GenerateLore(ctx context.Context, cfg *config.Config, bookService *book.Service, req LoreGenerateRequest) (lore.Image, error) {
-	if strings.TrimSpace(req.Item.ID) == "" {
-		return lore.Image{}, fmt.Errorf("资料 ID 不能为空")
+	if strings.TrimSpace(req.Item.ID) == "" || strings.TrimSpace(req.Item.Name) == "" {
+		return lore.Image{}, errors.New("lore item id and name are required")
 	}
-	if strings.TrimSpace(req.Item.Name) == "" {
-		return lore.Image{}, fmt.Errorf("资料名称不能为空")
-	}
-	stored, err := s.GenerateAndStoreAsset(ctx, cfg, bookService, AssetSpec{
-		Directory: assetstore.Lore, SaveLabel: "lore image", Provenance: req.Provenance,
-		ImagePresetID: req.ImagePresetID, DefaultFormat: defaultOutputFormat,
-		Request: imagegen.GenerateRequest{
-			ProfileID: req.ProfileID, Prompt: BuildLorePrompt(req), Size: firstNonEmpty(req.Size, defaultImageSize),
-			Quality: req.Quality, OutputFormat: firstNonEmpty(req.OutputFormat, defaultOutputFormat),
+	stored, err := s.generateAndStoreAsset(ctx, cfg, bookService, assetSpec{
+		directory: assetstore.Lore, saveLabel: "lore image", provenance: req.Provenance,
+		imagePresetID: req.ImagePresetID, defaultFormat: defaultOutputFormat,
+		request: imagegen.GenerateRequest{
+			ProfileID: req.ProfileID, Prompt: buildLorePrompt(req), Size: cmp.Or(strings.TrimSpace(req.Size), defaultImageSize),
+			Quality: req.Quality, OutputFormat: cmp.Or(strings.TrimSpace(req.OutputFormat), defaultOutputFormat),
 		},
 	})
 	if err != nil {
 		return lore.Image{}, err
 	}
-	altText := "资料项图片"
-	if name := strings.TrimSpace(req.Item.Name); name != "" {
-		altText += "：" + name
-	}
 	return lore.Image{
-		Schema: LoreResultSchema, ImagePath: stored.Path, MetaPath: stored.MetaPath,
-		AltText: altText, ImagePresetID: strings.TrimSpace(req.ImagePresetID),
-		ProfileID: stored.ProfileID, Provider: stored.Provider, Model: stored.Model, Size: stored.Size,
-		Quality: stored.Quality, OutputFormat: stored.OutputFormat, CreatedAt: stored.CreatedAt,
-		RevisedPrompt: stored.RevisedPrompt, MIMEType: stored.MIMEType, SizeBytes: stored.SizeBytes,
+		Schema: loreResultSchema, ImagePath: stored.path, MetaPath: stored.metaPath,
+		AltText: "资料项图片：" + strings.TrimSpace(req.Item.Name), ImagePresetID: strings.TrimSpace(req.ImagePresetID),
+		ProfileID: stored.profileID, Provider: stored.provider, Model: stored.model, Size: stored.size,
+		Quality: stored.quality, OutputFormat: stored.outputFormat, CreatedAt: stored.createdAt,
+		RevisedPrompt: stored.revisedPrompt, MIMEType: stored.mimeType, SizeBytes: stored.sizeBytes,
 	}, nil
 }
 
-func BuildLorePrompt(req LoreGenerateRequest) string {
+func buildLorePrompt(req LoreGenerateRequest) string {
 	if prompt := strings.TrimSpace(req.Prompt); prompt != "" {
 		return prompt
 	}
@@ -354,19 +341,12 @@ func BuildLorePrompt(req LoreGenerateRequest) string {
 		sb.WriteString("# Image Style Requirements\n\n" + preset + "\n\n")
 	}
 	sb.WriteString("# Current Lore Image Request\n\nGenerate one visual reference for this lore item that works as a setting-card preview and creative reference. Emphasize the subject, identity, or rule imagery so the item is recognizable in a lore list. Do not generate text, titles, author names, watermarks, logos, UI panels, or QR codes.\n\n")
-	for _, kv := range [][2]string{
-		{"Lore type", item.Type}, {"Lore name", item.Name},
-		{"Tags", strings.Join(item.Tags, ", ")}, {"Keywords", strings.Join(item.Keywords, ", ")},
-	} {
+	for _, kv := range [][2]string{{"Lore type", item.Type}, {"Lore name", item.Name}, {"Tags", strings.Join(item.Tags, ", ")}, {"Keywords", strings.Join(item.Keywords, ", ")}} {
 		if v := strings.TrimSpace(kv[1]); v != "" {
 			sb.WriteString("- " + kv[0] + ": " + v + "\n")
 		}
 	}
-	for _, sec := range [][2]string{
-		{"Brief", trimRunes(item.BriefDescription, maxBriefChars)},
-		{"Lore Body Excerpt", trimRunes(item.Content, maxContentChars)},
-		{"Additional User Requirements", trimRunes(req.Instruction, maxInstructionChars)},
-	} {
+	for _, sec := range [][2]string{{"Brief", trimRunes(item.BriefDescription, maxBriefChars)}, {"Lore Body Excerpt", trimRunes(item.Content, maxContentChars)}, {"Additional User Requirements", trimRunes(req.Instruction, maxInstructionChars)}} {
 		if sec[1] != "" {
 			sb.WriteString("\n## " + sec[0] + "\n\n" + sec[1] + "\n")
 		}
@@ -407,21 +387,18 @@ type IllustrationResult struct {
 
 func (s *Service) GenerateIllustration(ctx context.Context, cfg *config.Config, bookService *book.Service, req IllustrationGenerateRequest) (IllustrationResult, error) {
 	if bookService == nil || strings.TrimSpace(bookService.Workspace()) == "" {
-		return IllustrationResult{}, fmt.Errorf("workspace 不可用")
+		return IllustrationResult{}, errors.New("workspace is unavailable")
 	}
 	chapterPath := filepath.ToSlash(strings.TrimSpace(req.ChapterPath))
 	if chapterPath == "" {
-		return IllustrationResult{}, fmt.Errorf("chapter_path 不能为空")
+		return IllustrationResult{}, errors.New("chapter_path is required")
 	}
 	if _, err := bookService.FileRevision(chapterPath); err != nil {
-		return IllustrationResult{}, fmt.Errorf("读取章节路径失败: %w", err)
+		return IllustrationResult{}, fmt.Errorf("read chapter path: %w", err)
 	}
-	stored, err := s.GenerateAndStoreAsset(ctx, cfg, bookService, AssetSpec{
-		Directory: assetstore.Writing, SaveLabel: "chapter illustration",
-		Request: imagegen.GenerateRequest{
-			ProfileID: req.ProfileID, Prompt: req.Prompt, Size: req.Size, AspectRatio: req.AspectRatio,
-			Resolution: req.Resolution, Quality: req.Quality, OutputFormat: req.OutputFormat,
-		},
+	stored, err := s.generateAndStoreAsset(ctx, cfg, bookService, assetSpec{
+		directory: assetstore.Writing, saveLabel: "chapter illustration",
+		request: imagegen.GenerateRequest{ProfileID: req.ProfileID, Prompt: req.Prompt, Size: req.Size, AspectRatio: req.AspectRatio, Resolution: req.Resolution, Quality: req.Quality, OutputFormat: req.OutputFormat},
 	})
 	if err != nil {
 		return IllustrationResult{}, err
@@ -430,14 +407,14 @@ func (s *Service) GenerateIllustration(ctx context.Context, cfg *config.Config, 
 	if base := strings.TrimSpace(strings.TrimSuffix(filepath.Base(filepath.FromSlash(chapterPath)), filepath.Ext(chapterPath))); base != "" {
 		defaultAlt += "：" + base
 	}
-	altText := firstNonEmpty(req.AltText, defaultAlt)
+	altText := cmp.Or(strings.TrimSpace(req.AltText), defaultAlt)
 	escapedAlt := strings.ReplaceAll(strings.ReplaceAll(altText, "\\", "\\\\"), "]", "\\]")
 	return IllustrationResult{
-		Schema: IllustrationResultSchema, ChapterPath: chapterPath, ImagePath: stored.Path,
-		Markdown: fmt.Sprintf("![%s](%s)", escapedAlt, stored.Path), AltText: altText,
-		ProfileID: stored.ProfileID, Provider: stored.Provider, Model: stored.Model, Size: stored.Size,
-		Quality: stored.Quality, OutputFormat: stored.OutputFormat, CreatedAt: stored.CreatedAt,
-		RevisedPrompt: stored.RevisedPrompt, MIMEType: stored.MIMEType, SizeBytes: stored.SizeBytes,
+		Schema: IllustrationResultSchema, ChapterPath: chapterPath, ImagePath: stored.path,
+		Markdown: fmt.Sprintf("![%s](%s)", escapedAlt, stored.path), AltText: altText,
+		ProfileID: stored.profileID, Provider: stored.provider, Model: stored.model, Size: stored.size,
+		Quality: stored.quality, OutputFormat: stored.outputFormat, CreatedAt: stored.createdAt,
+		RevisedPrompt: stored.revisedPrompt, MIMEType: stored.mimeType, SizeBytes: stored.sizeBytes,
 	}, nil
 }
 
@@ -468,28 +445,25 @@ type InteractiveResult struct {
 func (s *Service) GenerateInteractive(ctx context.Context, cfg *config.Config, bookService *book.Service, req InteractiveGenerateRequest) (InteractiveResult, error) {
 	storyID, branchID, turnID := strings.TrimSpace(req.StoryID), strings.TrimSpace(req.BranchID), strings.TrimSpace(req.TurnID)
 	if storyID == "" || branchID == "" || turnID == "" {
-		return InteractiveResult{}, fmt.Errorf("互动图像缺少 story_id、branch_id 或 turn_id")
+		return InteractiveResult{}, errors.New("interactive image requires story_id, branch_id, and turn_id")
 	}
 	directory, err := assetstore.GameDirectory(storyID)
 	if err != nil {
 		return InteractiveResult{}, err
 	}
-	stored, err := s.GenerateAndStoreAsset(ctx, cfg, bookService, AssetSpec{
-		Directory: directory, SaveLabel: "game image",
-		Request: imagegen.GenerateRequest{
-			ProfileID: req.ProfileID, Prompt: req.Prompt, Size: req.Size, AspectRatio: req.AspectRatio,
-			Resolution: req.Resolution, Quality: req.Quality, OutputFormat: req.OutputFormat,
-		},
+	stored, err := s.generateAndStoreAsset(ctx, cfg, bookService, assetSpec{
+		directory: directory, saveLabel: "game image",
+		request: imagegen.GenerateRequest{ProfileID: req.ProfileID, Prompt: req.Prompt, Size: req.Size, AspectRatio: req.AspectRatio, Resolution: req.Resolution, Quality: req.Quality, OutputFormat: req.OutputFormat},
 	})
 	if err != nil {
 		return InteractiveResult{}, err
 	}
 	return InteractiveResult{
 		Schema: InteractiveResultSchema, StoryID: storyID, BranchID: branchID, TurnID: turnID,
-		ImagePath: stored.Path, AltText: strings.TrimSpace(req.AltText),
-		ProfileID: stored.ProfileID, Provider: stored.Provider, Model: stored.Model, Size: stored.Size,
-		Quality: stored.Quality, OutputFormat: stored.OutputFormat, CreatedAt: stored.CreatedAt,
-		RevisedPrompt: stored.RevisedPrompt, MIMEType: stored.MIMEType, SizeBytes: stored.SizeBytes,
+		ImagePath: stored.path, AltText: strings.TrimSpace(req.AltText),
+		ProfileID: stored.profileID, Provider: stored.provider, Model: stored.model, Size: stored.size,
+		Quality: stored.quality, OutputFormat: stored.outputFormat, CreatedAt: stored.createdAt,
+		RevisedPrompt: stored.revisedPrompt, MIMEType: stored.mimeType, SizeBytes: stored.sizeBytes,
 	}, nil
 }
 
@@ -505,21 +479,10 @@ func normalizeImageExtension(values ...string) string {
 	return ""
 }
 
-func firstNonEmpty(values ...string) string {
-	for _, v := range values {
-		if v = strings.TrimSpace(v); v != "" {
-			return v
-		}
-	}
-	return ""
-}
-
-func trimRunes(value string, max int) string {
-	if value = strings.TrimSpace(value); max <= 0 {
-		return ""
-	}
-	if runes := []rune(value); len(runes) > max {
-		return string(runes[:max])
+func trimRunes(value string, maximum int) string {
+	value = strings.TrimSpace(value)
+	if runes := []rune(value); len(runes) > maximum {
+		return string(runes[:max(maximum, 0)])
 	}
 	return value
 }

@@ -61,7 +61,7 @@ func TestCoverGenerationConversionBackupAndUpload(t *testing.T) {
 		ProfileID: "cover-profile", Provider: "openai", Model: "gpt-image-1", Size: "1728x2304", OutputFormat: "png",
 		Images: []imagegen.Image{{Data: []byte("new-cover"), MIMEType: "image/png", Extension: "png", RevisedPrompt: "revised"}},
 	}}
-	svc := NewServiceWithGenerator(gen)
+	svc := newServiceWithGenerator(gen)
 	svc.now = func() time.Time { return time.Date(2026, 6, 28, 12, 0, 0, 0, time.UTC) }
 
 	res, err := svc.GenerateCover(context.Background(), &config.Config{}, bookSvc, CoverGenerateRequest{
@@ -70,7 +70,7 @@ func TestCoverGenerationConversionBackupAndUpload(t *testing.T) {
 	if err != nil || res.CoverPath != CoverPath || res.MetaPath != "assets/covers/meta.json" || filepath.ToSlash(filepath.Dir(res.BackupPath)) != "assets/covers" {
 		t.Fatalf("unexpected cover result: %#v err=%v", res, err)
 	}
-	if gen.request.Size != "1728x2304" || !strings.Contains(gen.request.Prompt, "星河边境") || BuildCoverPrompt(CoverGenerateRequest{Prompt: "custom", Title: "ignored"}) != "custom" {
+	if gen.request.Size != "1728x2304" || !strings.Contains(gen.request.Prompt, "星河边境") || buildCoverPrompt(CoverGenerateRequest{Prompt: "custom", Title: "ignored"}) != "custom" {
 		t.Fatalf("unexpected cover prompt: %#v", gen.request)
 	}
 	if raw, _ := os.ReadFile(filepath.Join(ws, filepath.FromSlash(res.BackupPath))); string(raw) != "old-cover" {
@@ -97,7 +97,7 @@ func TestCoverGenerationConversionBackupAndUpload(t *testing.T) {
 
 	jpgWS := t.TempDir()
 	jpgGen := &fakeGenerator{result: imagegen.Result{OutputFormat: "jpeg", Images: []imagegen.Image{{Data: encodeTestImage(t, true), MIMEType: "image/jpeg", Extension: "jpeg"}}}}
-	if jpgRes, err := NewServiceWithGenerator(jpgGen).GenerateCover(context.Background(), &config.Config{}, book.NewService(jpgWS), CoverGenerateRequest{Title: "J"}); err != nil || !strings.HasSuffix(jpgRes.SourcePath, ".jpeg") || jpgRes.BackupPath != "" {
+	if jpgRes, err := newServiceWithGenerator(jpgGen).GenerateCover(context.Background(), &config.Config{}, book.NewService(jpgWS), CoverGenerateRequest{Title: "J"}); err != nil || !strings.HasSuffix(jpgRes.SourcePath, ".jpeg") || jpgRes.BackupPath != "" {
 		t.Fatalf("jpeg cover failed: %#v err=%v", jpgRes, err)
 	}
 	if f, err := os.Open(filepath.Join(jpgWS, filepath.FromSlash(CoverPath))); err != nil {
@@ -113,7 +113,7 @@ func TestCoverGenerationConversionBackupAndUpload(t *testing.T) {
 	upWS := t.TempDir()
 	upBook := book.NewService(upWS)
 	_ = upBook.WriteBinaryFile(CoverPath, []byte("old"))
-	if upRes, err := NewServiceWithGenerator(nil).UploadCover(upBook, CoverUploadRequest{Filename: "c.png", Data: encodeTestImage(t, false)}); err != nil || upRes.MetaPath != "" || upRes.BackupPath == "" {
+	if upRes, err := newServiceWithGenerator(nil).UploadCover(upBook, CoverUploadRequest{Filename: "c.png", Data: encodeTestImage(t, false)}); err != nil || upRes.MetaPath != "" || upRes.BackupPath == "" {
 		t.Fatalf("upload failed: %#v err=%v", upRes, err)
 	}
 	if _, err := os.Stat(filepath.Join(upWS, "assets/covers/meta.json")); !os.IsNotExist(err) {
@@ -127,7 +127,7 @@ func TestLoreIllustrationAndInteractiveAssets(t *testing.T) {
 		ProfileID: "default", Provider: "openai", Model: "gpt-image-1", Size: "2048x2048", OutputFormat: "png",
 		Images: []imagegen.Image{{Data: []byte("img"), Extension: "png", MIMEType: "image/png", RevisedPrompt: "revised"}},
 	}}
-	svc := NewServiceWithGenerator(gen)
+	svc := newServiceWithGenerator(gen)
 	bookSvc := book.NewService(ws)
 
 	// Lore generation, directory metadata preservation, bounded prompt, and cancellation guard.
@@ -135,7 +135,7 @@ func TestLoreIllustrationAndInteractiveAssets(t *testing.T) {
 		Provenance: ProvenanceDirectory, Item: lore.Item{ID: "hero", Type: "character", Name: "林川", Tags: []string{"主角"}, BriefDescription: "谨慎", Content: "内容"},
 		Instruction: "夜色", ImagePresetID: "game-cg", ImagePresetPrompt: "电影感",
 	})
-	if err != nil || lRes.Schema != LoreResultSchema || lRes.MetaPath != "assets/lore/meta.json" {
+	if err != nil || lRes.Schema != loreResultSchema || lRes.MetaPath != "assets/lore/meta.json" {
 		t.Fatalf("lore generation failed: %#v err=%v", lRes, err)
 	}
 	if _, err := svc.GenerateLore(context.Background(), &config.Config{}, bookSvc, LoreGenerateRequest{Provenance: ProvenanceDirectory, Item: lore.Item{ID: "other", Name: "Other"}, Prompt: "second"}); err != nil {
@@ -145,12 +145,12 @@ func TestLoreIllustrationAndInteractiveAssets(t *testing.T) {
 	if meta, err := assetstore.DecodeMetadata(metaRaw); err != nil || len(meta.Files) != 2 || strings.Contains(string(metaRaw), `"item_id"`) {
 		t.Fatalf("lore metadata corrupted: %+v err=%v", meta, err)
 	}
-	if bounded := BuildLorePrompt(LoreGenerateRequest{Item: lore.Item{ID: "r", Type: "world", Name: "规则", Content: strings.Repeat("正文", 5000)}}); len([]rune(bounded)) > maxPresetChars+maxBriefChars+maxContentChars+maxInstructionChars+600 {
+	if bounded := buildLorePrompt(LoreGenerateRequest{Item: lore.Item{ID: "r", Type: "world", Name: "规则", Content: strings.Repeat("正文", 5000)}}); len([]rune(bounded)) > maxPresetChars+maxBriefChars+maxContentChars+maxInstructionChars+600 {
 		t.Fatalf("lore prompt unbounded: %d", len([]rune(bounded)))
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancelWS := t.TempDir()
-	if _, err := NewServiceWithGenerator(&fakeGenerator{cancel: cancel, result: gen.result}).GenerateLore(ctx, &config.Config{}, book.NewService(cancelWS), LoreGenerateRequest{Item: lore.Item{ID: "h", Name: "H"}}); !errors.Is(err, context.Canceled) {
+	if _, err := newServiceWithGenerator(&fakeGenerator{cancel: cancel, result: gen.result}).GenerateLore(ctx, &config.Config{}, book.NewService(cancelWS), LoreGenerateRequest{Item: lore.Item{ID: "h", Name: "H"}}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled, got %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(cancelWS, "assets")); !os.IsNotExist(err) {

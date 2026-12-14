@@ -2,6 +2,7 @@ package workspacefs
 
 import (
 	"cmp"
+	cryptorand "crypto/rand"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -9,7 +10,7 @@ import (
 	"unicode/utf8"
 )
 
-const ToolResultSchema = "workspace_change.tool_result.v1"
+const toolResultSchema = "workspace_change.tool_result.v1"
 
 // ToolReceipt records one committed write/edit/delete tool mutation.
 type ToolReceipt struct {
@@ -30,35 +31,19 @@ type ToolReceipt struct {
 	Warnings       []string      `json:"warnings,omitempty"`
 }
 
-type modelToolReceipt struct {
-	Schema        string        `json:"schema"`
-	Status        string        `json:"status"`
-	ChangeGroupID string        `json:"change_group_id,omitempty"`
-	ChangeSetID   string        `json:"change_set_id,omitempty"`
-	RunID         string        `json:"run_id,omitempty"`
-	Path          string        `json:"path"`
-	Edits         []AppliedEdit `json:"edits,omitempty"`
-	FileStats     *FileStats    `json:"file_stats,omitempty"`
-	Warnings      []string      `json:"warnings,omitempty"`
-}
-
-func NewToolReceipt(result MutationResult, warnings ...string) ToolReceipt {
-	groupID := cmp.Or(strings.TrimSpace(result.RunID), strings.TrimSpace(result.ToolCallID))
+func MarshalToolReceipt(result MutationResult, warnings ...string) (string, error) {
 	var stats *FileStats
 	if result.FileStats != nil {
 		copied := *result.FileStats
 		stats = &copied
 	}
-	return ToolReceipt{
-		Schema: ToolResultSchema, Status: "applied", ChangeGroupID: groupID, ChangeSetID: result.ID,
-		RunID: strings.TrimSpace(result.RunID), Path: result.Path, BaseRevision: result.BaseRevision,
-		Revision: result.Revision, ApplyState: "applied",
+	data, err := json.Marshal(ToolReceipt{
+		Schema: toolResultSchema, Status: "applied",
+		ChangeGroupID: cmp.Or(strings.TrimSpace(result.RunID), strings.TrimSpace(result.ToolCallID)),
+		ChangeSetID:   result.ID, RunID: strings.TrimSpace(result.RunID),
+		Path: result.Path, BaseRevision: result.BaseRevision, Revision: result.Revision, ApplyState: "applied",
 		Edits: slices.Clone(result.Edits), FileStats: stats, Warnings: slices.Clone(warnings),
-	}
-}
-
-func MarshalToolReceipt(result MutationResult, warnings ...string) (string, error) {
-	data, err := json.Marshal(NewToolReceipt(result, warnings...))
+	})
 	return string(data), err
 }
 
@@ -66,20 +51,15 @@ func ParseToolReceipt(toolName, content string) (ToolReceipt, bool) {
 	if name := strings.ToLower(strings.TrimSpace(toolName)); name != "edit" && name != "write" {
 		return ToolReceipt{}, false
 	}
-	content = strings.TrimSpace(content)
-	if !strings.HasPrefix(content, "{") {
+	if content = strings.TrimSpace(content); !strings.HasPrefix(content, "{") {
 		return ToolReceipt{}, false
 	}
 	var r ToolReceipt
-	if err := json.Unmarshal([]byte(content), &r); err != nil || r.Schema != ToolResultSchema || strings.TrimSpace(r.Path) == "" {
+	if json.Unmarshal([]byte(content), &r) != nil || r.Schema != toolResultSchema || strings.TrimSpace(r.Path) == "" {
 		return ToolReceipt{}, false
 	}
-	if r.RunID == "" {
-		r.RunID = strings.TrimSpace(r.ChangeGroupID)
-	}
-	if r.ChangeGroupID == "" {
-		r.ChangeGroupID = r.RunID
-	}
+	r.RunID = cmp.Or(r.RunID, strings.TrimSpace(r.ChangeGroupID))
+	r.ChangeGroupID = cmp.Or(r.ChangeGroupID, r.RunID)
 	return r, true
 }
 
@@ -89,14 +69,11 @@ func ToolReceiptForModel(toolName, content string) string {
 	if !ok {
 		return content
 	}
-	projected, err := json.Marshal(modelToolReceipt{
-		Schema: r.Schema, Status: r.Status, ChangeGroupID: r.ChangeGroupID, ChangeSetID: r.ChangeSetID,
-		RunID: r.RunID, Path: r.Path, Edits: r.Edits, FileStats: r.FileStats, Warnings: r.Warnings,
-	})
-	if err != nil {
-		return content
+	r.Workspace, r.ReviewThreadID, r.BaseRevision, r.Revision, r.ReviewStatus, r.ApplyState = "", "", "", "", "", ""
+	if projected, err := json.Marshal(r); err == nil {
+		return string(projected)
 	}
-	return string(projected)
+	return content
 }
 
 type plannedSpan struct{ editIndex, start, end int }
@@ -142,24 +119,21 @@ func (is editValidationIssues) err(path string) *Error {
 }
 
 func planTextEdits(path, base string, requested []TextEdit) (string, []AppliedEdit, error) {
-	if len(requested) == 0 {
+	switch {
+	case len(requested) == 0:
 		return "", nil, newError(ErrorCodeInvalidEdit, "at least one edit is required", map[string]any{"path": path, "workspace_mutated": false})
-	}
-	if len(base) > MaxMutationFileBytes {
-		return "", nil, newError(ErrorCodeInvalidEdit, "workspace file exceeds the mutation limit", map[string]any{"path": path, "max_bytes": MaxMutationFileBytes, "workspace_mutated": false})
-	}
-	if len(requested) > maxMutationEdits {
+	case len(base) > maxMutationFileBytes:
+		return "", nil, newError(ErrorCodeInvalidEdit, "workspace file exceeds the mutation limit", map[string]any{"path": path, "max_bytes": maxMutationFileBytes, "workspace_mutated": false})
+	case len(requested) > maxMutationEdits:
 		return "", nil, newError(ErrorCodeInvalidEdit, "too many edits in one mutation", map[string]any{"path": path, "max_edits": maxMutationEdits, "workspace_mutated": false})
 	}
 
-	applied := make([]AppliedEdit, len(requested))
-	spans := make([]plannedSpan, 0, len(requested))
-	seenIDs := make(map[string]int, len(requested))
+	applied, spans, seenIDs := make([]AppliedEdit, len(requested)), make([]plannedSpan, 0, len(requested)), make(map[string]int, len(requested))
 	var issues editValidationIssues
 	scannedBytes := 0
 
 	for i, edit := range requested {
-		editID := cmp.Or(strings.TrimSpace(edit.ID), newID("edit"))
+		editID := cmp.Or(strings.TrimSpace(edit.ID), "edit_"+cryptorand.Text())
 		applied[i] = AppliedEdit{ID: editID}
 		if other, dup := seenIDs[editID]; dup {
 			issues.add(i, editID, "duplicate_id", "duplicate edit id", map[string]any{"other_edit_index": other})
@@ -219,10 +193,7 @@ func planTextEdits(path, base string, requested []TextEdit) (string, []AppliedEd
 	}
 
 	slices.SortStableFunc(spans, func(a, b plannedSpan) int {
-		if c := cmp.Compare(a.start, b.start); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.end, b.end)
+		return cmp.Or(cmp.Compare(a.start, b.start), cmp.Compare(a.end, b.end))
 	})
 	if len(spans) > 1 {
 		furthest := spans[0]
@@ -244,8 +215,8 @@ func planTextEdits(path, base string, requested []TextEdit) (string, []AppliedEd
 	resultBytes := int64(len(base))
 	for _, sp := range spans {
 		resultBytes += int64(len(requested[sp.editIndex].NewString) - (sp.end - sp.start))
-		if resultBytes < 0 || resultBytes > MaxMutationFileBytes {
-			return "", nil, newError(ErrorCodeInvalidEdit, "edited file exceeds the workspace mutation file limit", map[string]any{"path": path, "max_bytes": MaxMutationFileBytes, "workspace_mutated": false})
+		if resultBytes < 0 || resultBytes > maxMutationFileBytes {
+			return "", nil, newError(ErrorCodeInvalidEdit, "edited file exceeds the workspace mutation file limit", map[string]any{"path": path, "max_bytes": maxMutationFileBytes, "workspace_mutated": false})
 		}
 	}
 	var out strings.Builder
@@ -296,8 +267,7 @@ func editMatchContexts(base string, matches []int) []editMatchContext {
 		for end < len(base) && !utf8.RuneStart(base[end]) {
 			end--
 		}
-		line := 1 + strings.Count(base[:off], "\n")
-		lineStart := strings.LastIndexByte(base[:off], '\n') + 1
+		line, lineStart := 1+strings.Count(base[:off], "\n"), strings.LastIndexByte(base[:off], '\n')+1
 		out = append(out, editMatchContext{
 			Line: line, Column: 1 + utf8.RuneCountInString(base[lineStart:off]),
 			ContextStartLine: line - strings.Count(base[start:off], "\n"),

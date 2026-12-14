@@ -17,7 +17,7 @@ func TestStoreCRUDPreservesWatermarksAndOmitsWorkspaceOnDisk(t *testing.T) {
 		Scope: ScopeWorkspace, Target: ExecutionTarget{Kind: TargetKindWorkspace, ProjectID: "proj-1"},
 		Enabled: true, Name: "Batch review", Template: TemplateReview, Prompt: "Check continuity",
 		SessionStrategy: SessionStrategyPerTask,
-		Triggers:        []TriggerDefinition{{ID: "batch_1", Type: TriggerTypeChapterBatch, Enabled: true, ChapterBatchSize: 5}},
+		Triggers:        []TriggerDefinition{{ID: "batch_1", Type: TriggerChapterBatch, Enabled: true, ChapterBatchSize: 5}},
 	})
 	if err != nil || created.CatalogID != "proj-1:"+created.ID {
 		t.Fatalf("Create failed: task=%+v err=%v", created, err)
@@ -105,7 +105,7 @@ func TestBuildRunUserMessage(t *testing.T) {
 		}
 	}
 	fallback := BuildRunUserMessage(Task{Name: "Scheduled Task", Target: ExecutionTarget{Kind: TargetKindWorkspace}}, RunRecord{Trigger: TriggerSchedule})
-	if !strings.Contains(fallback, GenericTaskPrompt) {
-		t.Fatalf("empty prompt should fall back to GenericTaskPrompt:\n%s", fallback)
+	if !strings.Contains(fallback, genericTaskPrompt) {
+		t.Fatalf("empty prompt should fall back to genericTaskPrompt:\n%s", fallback)
 	}
 }

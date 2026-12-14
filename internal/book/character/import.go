@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"denova/internal/book"
 	"denova/internal/book/lore"
@@ -57,12 +58,8 @@ func (s *Service) ImportTavernCard(filename string, data []byte, opts ...ImportO
 	}
 	var options ImportOptions
 	for _, opt := range opts {
-		if v := strings.TrimSpace(opt.UserCharacterName); v != "" {
-			options.UserCharacterName = v
-		}
-		if v := strings.TrimSpace(opt.ClassificationMode); v != "" {
-			options.ClassificationMode = v
-		}
+		options.UserCharacterName = firstNonEmpty(opt.UserCharacterName, options.UserCharacterName)
+		options.ClassificationMode = firstNonEmpty(opt.ClassificationMode, options.ClassificationMode)
 		if opt.ClassifyLore != nil {
 			options.ClassifyLore = opt.ClassifyLore
 		}
@@ -122,20 +119,19 @@ func (s *Service) ImportTavernCard(filename string, data []byte, opts ...ImportO
 			return rollback(err)
 		}
 	}
-	itemIDs := make([]string, 0, len(applyResult.Created))
-	for _, item := range applyResult.Created {
-		itemIDs = append(itemIDs, item.ID)
+	itemIDs := make([]string, len(applyResult.Created))
+	for i, item := range applyResult.Created {
+		itemIDs[i] = item.ID
 	}
-	openingPath := ""
+	openingPath, userName := "", ""
 	if openingCount > 0 {
 		openingPath = interactiveOpeningPresetPath
 	}
-	userName := ""
 	if card.HasUserPlaceholder {
 		userName = firstNonEmpty(options.UserCharacterName, "玩家角色")
 	}
 	result := ImportResult{
-		Name: card.Name, TargetPath: lore.ItemsRelativePath, EntryCount: characterBookEntryCount(card.CharacterBook),
+		Name: card.Name, TargetPath: lore.ItemsRelativePath, EntryCount: card.entryCount(),
 		ItemCount: len(itemIDs), ItemIDs: itemIDs, CoverPath: coverPath, OpeningPresetPath: openingPath,
 		OpeningPresetCount: openingCount, UserPlaceholderFound: card.HasUserPlaceholder, UserCharacterName: userName,
 		Compatibility: tavernCardCompatibility(card), Message: fmt.Sprintf("已导入酒馆角色卡「%s」到互动资料库", card.Name),
@@ -159,7 +155,7 @@ func PreviewTavernCard(filename string, data []byte) (Preview, error) {
 		}
 	}
 	return Preview{
-		Name: card.Name, EntryCount: characterBookEntryCount(card.CharacterBook), Tags: dedupeTrimmed(nil, card.Tags...),
+		Name: card.Name, EntryCount: card.entryCount(), Tags: dedupeTrimmed(nil, card.Tags...),
 		OpeningPresetCount: len(tavernCardOpeningPresets(card)), UserPlaceholderFound: card.HasUserPlaceholder,
 		WillImportCover: card.IsPNG, Compatibility: tavernCardCompatibility(card),
 		EnabledEntryCount: stats.EnabledEntryCount, DisabledEntryCount: stats.DisabledEntryCount,
@@ -226,8 +222,8 @@ func buildTavernCardLoreOperations(card normalizedTavernCard, source, userCharac
 		if sanitized.MixedCleaned {
 			stats.SanitizedMixedCount++
 		}
-		title, content := names.Claim(tavernBookEntryTitle(entry, i)), sanitized.Content
-		loadMode := lore.LoadModeAuto
+		title := names.Claim(firstNonEmpty(entry.Comment, strings.Join(entry.Keys, "、"), fmt.Sprintf("条目 %d", i+1)))
+		content, loadMode := sanitized.Content, lore.LoadModeAuto
 		if entry.Constant {
 			loadMode = lore.LoadModeResident
 			stats.ResidentEntryCount++
@@ -316,10 +312,22 @@ func applySemanticTavernLoreClassification(ops []lore.Operation, stats *tavernIm
 			continue
 		}
 		item, token := ops[opIndex].Item, fmt.Sprintf("entry-%d", opIndex)
+		body := item.Content
+		if len(body) > semanticLoreClassificationBodyBytes {
+			end := 0
+			for i, r := range body {
+				if next := i + utf8.RuneLen(r); next <= semanticLoreClassificationBodyBytes {
+					end = next
+				} else {
+					break
+				}
+			}
+			body = body[:end]
+		}
 		input := lore.ClassificationInput{
 			ID: token, Name: item.Name, Tags: append([]string(nil), item.Tags...),
 			Keywords: append([]string(nil), item.Keywords...), BriefDescription: item.BriefDescription,
-			Content: truncateStringBytes(item.Content, semanticLoreClassificationBodyBytes), CurrentType: item.Type,
+			Content: body, CurrentType: item.Type,
 		}
 		encoded, err := json.Marshal(input)
 		if err != nil {
@@ -503,10 +511,7 @@ func readOpeningPresetFile(absPath string) ([]openingPreset, error) {
 }
 
 func tavernCardOpeningPresets(card normalizedTavernCard) []openingPreset {
-	baseID := "tavern-" + sanitizeOpeningPresetID(card.Name)
-	if baseID == "tavern-" {
-		baseID = "tavern-card"
-	}
+	baseID := "tavern-" + firstNonEmpty(sanitizeOpeningPresetID(card.Name), "card")
 	presets := make([]openingPreset, 0, 1+len(card.AlternateGreetings))
 	if text, _ := sanitizeTavernOpening(card.FirstMes); text != "" {
 		presets = append(presets, openingPreset{ID: baseID + "-main", Title: card.Name + " · 主开场白", Content: text})
@@ -529,10 +534,7 @@ func normalizeOpeningPresets(presets []openingPreset) []openingPreset {
 		if title == "" && content == "" {
 			continue
 		}
-		id := sanitizeOpeningPresetID(p.ID)
-		if id == "" {
-			id = fmt.Sprintf("opening-%d", i+1)
-		}
+		id := firstNonEmpty(sanitizeOpeningPresetID(p.ID), fmt.Sprintf("opening-%d", i+1))
 		for base, suffix := id, 2; seen[id]; suffix++ {
 			id = fmt.Sprintf("%s-%d", base, suffix)
 		}

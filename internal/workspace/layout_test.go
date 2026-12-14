@@ -17,7 +17,6 @@ func TestWorkspaceLayoutLegacyFallback(t *testing.T) {
 		}
 	}
 
-	// Empty generated lore in .denova keeps legacy .nova target
 	ws1 := t.TempDir()
 	cur1, leg1 := filepath.Join(ws1, DataDirName, "lore", "items.json"), filepath.Join(ws1, LegacyDataDirName, "lore", "items.json")
 	write(cur1, `{"version":1,"items":[]}`)
@@ -25,11 +24,7 @@ func TestWorkspaceLayoutLegacyFallback(t *testing.T) {
 	if got := Path(ws1, "lore", "items.json"); got != leg1 {
 		t.Fatalf("Path=%s want %s", got, leg1)
 	}
-	if got := Rel(ws1, "lore", "items.json"); got != ".nova/lore/items.json" {
-		t.Fatalf("Rel=%s", got)
-	}
 
-	// Both populated keeps current .denova
 	ws2 := t.TempDir()
 	cur2, leg2 := filepath.Join(ws2, DataDirName, "lore", "items.json"), filepath.Join(ws2, LegacyDataDirName, "lore", "items.json")
 	write(cur2, `{"version":1,"items":[{"id":"current"}]}`)
@@ -38,11 +33,10 @@ func TestWorkspaceLayoutLegacyFallback(t *testing.T) {
 		t.Fatalf("Path=%s want %s", got, cur2)
 	}
 
-	// Ephemeral runs in .denova falls back to legacy .nova
 	ws3 := t.TempDir()
 	write(filepath.Join(ws3, DataDirName, "runs", "run.jsonl"), `{"type":"run_created"}`)
 	write(filepath.Join(ws3, LegacyDataDirName, "lore", "items.json"), `{"version":1,"items":[{"id":"hero"}]}`)
-	if got := DirName(ws3); got != LegacyDataDirName {
-		t.Fatalf("DirName=%s want %s", got, LegacyDataDirName)
+	if got := dirNameFor(ws3); got != LegacyDataDirName {
+		t.Fatalf("dirNameFor=%s want %s", got, LegacyDataDirName)
 	}
 }

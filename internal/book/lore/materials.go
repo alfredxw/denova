@@ -36,7 +36,6 @@ var (
 	ErrMaterialRemoteImage = errors.New("remote material must contain a valid PNG, JPEG, WebP or GIF image")
 )
 
-// Materials distinguishes untouched legacy data (nil) from an explicitly empty collection.
 type Materials struct {
 	Entries      []MaterialEntry `json:"entries"`
 	CoverAssetID string          `json:"cover_asset_id,omitempty"`
@@ -48,7 +47,6 @@ type MaterialEntry struct {
 	Description string `json:"description,omitempty"`
 }
 
-// CoverPolicy applies to a newly generated image under the collection lock.
 type CoverPolicy string
 
 const (
@@ -67,7 +65,6 @@ type AssetSource struct {
 	URL      string `json:"url,omitempty"`
 }
 
-// Asset has exactly one location: a project-relative Path or an HTTPS URL.
 type Asset struct {
 	ID           string      `json:"id"`
 	Path         string      `json:"path,omitempty"`
@@ -79,14 +76,12 @@ type Asset struct {
 	Source       AssetSource `json:"source"`
 }
 
-// Material is the resolved read view shared by UI, tools and resource exchange.
 type Material struct {
 	Asset
 	Name        string `json:"name"`
 	Description string `json:"description,omitempty"`
 }
 
-// MaterialMutation changes only the requested association or cover under lock.
 type MaterialMutation struct {
 	Op          string `json:"op"`
 	AssetID     string `json:"asset_id,omitempty"`
@@ -96,7 +91,6 @@ type MaterialMutation struct {
 	SaveLocally bool   `json:"save_locally,omitempty"`
 }
 
-// MaterialFile is a ready payload from an upload or generator.
 type MaterialFile struct {
 	Filename       string
 	Data           []byte
@@ -106,33 +100,32 @@ type MaterialFile struct {
 	Cover          CoverPolicy
 }
 
-func assetFromImage(image *Image) Asset {
-	mime := image.MIMEType
+func assetFromImage(img *Image) Asset {
+	mime := img.MIMEType
 	if mime == "" {
 		mime = "image/png"
-		if ext := strings.ToLower(path.Ext(image.ImagePath)); ext == ".jpg" || ext == ".jpeg" {
+		if ext := strings.ToLower(path.Ext(img.ImagePath)); ext == ".jpg" || ext == ".jpeg" {
 			mime = "image/jpeg"
 		}
 	}
-	kind := "generated"
-	if image.Provider == "user_upload" {
+	kind, id := "generated", ""
+	if img.Provider == "user_upload" {
 		kind = "upload"
 	}
-	id := ""
-	if strings.HasPrefix(image.ImagePath, "assets/lore/media/asset_") {
-		id = path.Base(path.Dir(image.ImagePath))
+	if strings.HasPrefix(img.ImagePath, "assets/lore/media/asset_") {
+		id = path.Base(path.Dir(img.ImagePath))
 	}
-	return Asset{ID: id, Path: image.ImagePath, OriginalName: path.Base(image.ImagePath), MIMEType: mime, SizeBytes: image.SizeBytes, CreatedAt: image.CreatedAt, Source: AssetSource{Kind: kind, MetaPath: image.MetaPath}}
+	return Asset{ID: id, Path: img.ImagePath, OriginalName: path.Base(img.ImagePath), MIMEType: mime, SizeBytes: img.SizeBytes, CreatedAt: img.CreatedAt, Source: AssetSource{Kind: kind, MetaPath: img.MetaPath}}
 }
 
 func legacyMaterial(item Item) Material {
-	asset := assetFromImage(item.Image)
-	asset.ID = "legacy:" + item.ID + ":" + asset.Path
-	return Material{Asset: asset, Name: asset.OriginalName, Description: item.Image.AltText}
+	a := assetFromImage(item.Image)
+	a.ID = "legacy:" + item.ID + ":" + a.Path
+	return Material{Asset: a, Name: a.OriginalName, Description: item.Image.AltText}
 }
 
 func resolveItem(item Item, assets []Asset) Item {
-	item.ResolvedMaterials = make([]Material, 0)
+	item.ResolvedMaterials = []Material{}
 	if item.Materials == nil {
 		if item.Image != nil {
 			item.ResolvedMaterials = append(item.ResolvedMaterials, legacyMaterial(item))
@@ -145,19 +138,18 @@ func resolveItem(item Item, assets []Asset) Item {
 		byID[a.ID] = a
 	}
 	for _, entry := range item.Materials.Entries {
-		asset := byID[entry.AssetID]
-		name := firstNonEmptyLoreValue(entry.Name, asset.OriginalName)
-		item.ResolvedMaterials = append(item.ResolvedMaterials, Material{Asset: asset, Name: name, Description: entry.Description})
+		a := byID[entry.AssetID]
+		name := firstNonEmpty(entry.Name, a.OriginalName)
+		item.ResolvedMaterials = append(item.ResolvedMaterials, Material{Asset: a, Name: name, Description: entry.Description})
 		if entry.AssetID == item.Materials.CoverAssetID {
-			item.Image = &Image{ImagePath: asset.Path, ImageURL: asset.URL, MetaPath: asset.Source.MetaPath, AltText: firstNonEmptyLoreValue(entry.Description, name), MIMEType: asset.MIMEType, SizeBytes: asset.SizeBytes, CreatedAt: asset.CreatedAt}
+			item.Image = &Image{ImagePath: a.Path, ImageURL: a.URL, MetaPath: a.Source.MetaPath, AltText: firstNonEmpty(entry.Description, name), MIMEType: a.MIMEType, SizeBytes: a.SizeBytes, CreatedAt: a.CreatedAt}
 		}
 	}
 	return item
 }
 
 func validateMaterials(c Collection) error {
-	byID := make(map[string]Asset, len(c.Assets))
-	paths, urls := map[string]bool{}, map[string]bool{}
+	byID, paths, urls := make(map[string]Asset, len(c.Assets)), map[string]bool{}, map[string]bool{}
 	for _, a := range c.Assets {
 		if a.ID == "" || strings.HasPrefix(a.ID, "legacy:") || byID[a.ID].ID != "" {
 			return fmt.Errorf("invalid or duplicate lore asset ID: %q", a.ID)
@@ -192,46 +184,40 @@ func validateMaterials(c Collection) error {
 			}
 		}
 		if a.Source.MetaPath != "" {
-			if err := portablepath.Validate(a.Source.MetaPath); err != nil {
-				return err
-			}
-			if !strings.HasPrefix(a.Source.MetaPath, "assets/") {
+			if err := portablepath.Validate(a.Source.MetaPath); err != nil || !strings.HasPrefix(a.Source.MetaPath, "assets/") {
 				return fmt.Errorf("invalid asset source path")
 			}
 		}
-		if !strings.HasPrefix(a.MIMEType, "image/") && !strings.HasPrefix(a.MIMEType, "audio/") {
-			return fmt.Errorf("unsupported lore media type: %s", a.MIMEType)
-		}
-		if a.SizeBytes < 0 {
-			return fmt.Errorf("negative lore asset size")
+		if (!strings.HasPrefix(a.MIMEType, "image/") && !strings.HasPrefix(a.MIMEType, "audio/")) || a.SizeBytes < 0 {
+			return fmt.Errorf("unsupported lore media type or size: %s", a.MIMEType)
 		}
 		byID[a.ID] = a
 	}
-	for _, item := range c.Items {
-		if item.Materials == nil {
+	for _, it := range c.Items {
+		if it.Materials == nil {
 			continue
 		}
-		if item.Materials.Entries == nil {
-			return fmt.Errorf("lore %s materials.entries must be an array", item.ID)
+		if it.Materials.Entries == nil {
+			return fmt.Errorf("lore %s materials.entries must be an array", it.ID)
 		}
 		seen := map[string]bool{}
-		for _, entry := range item.Materials.Entries {
-			if byID[entry.AssetID].ID == "" || seen[entry.AssetID] {
-				return fmt.Errorf("lore %s has a missing or duplicate asset: %s", item.ID, entry.AssetID)
+		for _, e := range it.Materials.Entries {
+			if byID[e.AssetID].ID == "" || seen[e.AssetID] {
+				return fmt.Errorf("lore %s has a missing or duplicate asset: %s", it.ID, e.AssetID)
 			}
-			seen[entry.AssetID] = true
+			seen[e.AssetID] = true
 		}
-		if cover := item.Materials.CoverAssetID; cover != "" && (!seen[cover] || !strings.HasPrefix(byID[cover].MIMEType, "image/")) {
-			return fmt.Errorf("lore %s cover must reference a linked image", item.ID)
+		if cover := it.Materials.CoverAssetID; cover != "" && (!seen[cover] || !strings.HasPrefix(byID[cover].MIMEType, "image/")) {
+			return fmt.Errorf("lore %s cover must reference a linked image", it.ID)
 		}
 	}
 	return nil
 }
 
 func registerAsset(c *Collection, a Asset) Asset {
-	for _, existing := range c.Assets {
-		if (a.Path != "" && existing.Path == a.Path) || (a.URL != "" && existing.URL == a.URL) {
-			return existing
+	for _, ex := range c.Assets {
+		if (a.Path != "" && ex.Path == a.Path) || (a.URL != "" && ex.URL == a.URL) {
+			return ex
 		}
 	}
 	if a.ID == "" || strings.HasPrefix(a.ID, "legacy:") {
@@ -257,28 +243,26 @@ func promoteMaterials(c *Collection, item *Item) (oldID, newID string) {
 }
 
 func (s *Store) mutateMaterials(id string, change func(*Collection, *Item) error) (Item, error) {
-	s.mutationMu.Lock()
-	defer s.mutationMu.Unlock()
-	c, err := s.loadOrCreate()
+	var updated Item
+	c, err := s.mutate(func(col *Collection) error {
+		idx := loreItemIndex(col.Items, id)
+		if idx < 0 {
+			return fmt.Errorf("lore item not found: %s", id)
+		}
+		it := &col.Items[idx]
+		if err := change(col, it); err != nil {
+			return err
+		}
+		it.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
+		updated = *it
+		return nil
+	})
 	if err != nil {
 		return Item{}, err
 	}
-	idx := loreItemIndex(c.Items, id)
-	if idx < 0 {
-		return Item{}, fmt.Errorf("lore item not found: %s", id)
-	}
-	item := &c.Items[idx]
-	if err := change(&c, item); err != nil {
-		return Item{}, err
-	}
-	item.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
-	if err := s.save(c); err != nil {
-		return Item{}, err
-	}
-	return resolveItem(*item, c.Assets), nil
+	return resolveItem(updated, c.Assets), nil
 }
 
-// AttachAsset registers a ready resource and its association atomically.
 func (s *Store) AttachAsset(id string, asset Asset, entry MaterialEntry) (Item, error) {
 	return s.attachAsset(id, asset, entry, materialAttachment{})
 }
@@ -389,29 +373,25 @@ func (s *Store) MutateMaterial(id string, m MaterialMutation) (Item, error) {
 	})
 }
 
-// Assets includes unlinked files and read-only legacy projections for reuse.
 func (s *Store) Assets() ([]Asset, error) {
 	c, err := s.loadOrCreate()
 	if err != nil {
 		return nil, err
 	}
-	out := slices.Clone(c.Assets)
-	seen := make(map[string]bool, len(out))
+	out, seen := slices.Clone(c.Assets), make(map[string]bool, len(c.Assets))
 	for _, a := range out {
 		seen[a.Path] = true
 	}
-	for _, item := range c.Items {
-		if item.Materials == nil && item.Image != nil {
-			if a := legacyMaterial(item).Asset; !seen[a.Path] {
-				out = append(out, a)
-				seen[a.Path] = true
+	for _, it := range c.Items {
+		if it.Materials == nil && it.Image != nil {
+			if a := legacyMaterial(it).Asset; !seen[a.Path] {
+				out, seen[a.Path] = append(out, a), true
 			}
 		}
 	}
 	return out, nil
 }
 
-// MaterialFilePaths resolves version dependencies without rewriting legacy data.
 func MaterialFilePaths(data []byte) ([]string, error) {
 	c, err := DecodeCollection(data)
 	if err != nil {
@@ -422,8 +402,7 @@ func MaterialFilePaths(data []byte) ([]string, error) {
 	add := func(a Asset) {
 		for _, p := range []string{a.Path, a.Source.MetaPath} {
 			if p != "" && !seen[p] {
-				paths = append(paths, p)
-				seen[p] = true
+				paths, seen[p] = append(paths, p), true
 			}
 		}
 	}
@@ -442,7 +421,6 @@ func (s *Store) UploadMaterial(ctx context.Context, id, filename string, data []
 	return s.SaveMaterial(ctx, id, MaterialFile{Filename: filename, Data: data, Source: AssetSource{Kind: "upload"}})
 }
 
-// SaveMaterial publishes an immutable file before committing its association in items.json.
 func (s *Store) SaveMaterial(ctx context.Context, id string, file MaterialFile) (Item, error) {
 	if file.Cover != CoverPreserve && file.Cover != CoverIfMissing {
 		return Item{}, errors.New("unknown lore cover policy")
@@ -461,13 +439,9 @@ func (s *Store) SaveMaterial(ctx context.Context, id string, file MaterialFile) 
 		return Item{}, err
 	}
 	a := Asset{
-		ID:           "asset_" + uuid.NewString(),
-		Path:         assetstore.NewPath(assetstore.Lore, ext),
-		OriginalName: path.Base(strings.ReplaceAll(file.Filename, `\`, "/")),
-		MIMEType:     mime,
-		SizeBytes:    len(file.Data),
-		CreatedAt:    time.Now().UTC().Format(time.RFC3339Nano),
-		Source:       file.Source,
+		ID: "asset_" + uuid.NewString(), Path: assetstore.NewPath(assetstore.Lore, ext),
+		OriginalName: path.Base(strings.ReplaceAll(file.Filename, `\`, "/")), MIMEType: mime,
+		SizeBytes: len(file.Data), CreatedAt: time.Now().UTC().Format(time.RFC3339Nano), Source: file.Source,
 	}
 	if err := assetstore.Save(ctx, s.workspace, assetstore.File{Path: a.Path, Data: file.Data}); err != nil {
 		return Item{}, err
@@ -503,16 +477,12 @@ func (s *Store) DiscardUnlinkedMaterial(ctx context.Context, name string) error 
 	return assetstore.Discard(ctx, s.workspace, name)
 }
 
-// MaterialFormat validates supported upload containers and returns canonical MIME and extension.
 func MaterialFormat(data []byte) (mime, ext string, err error) {
 	if len(data) == 0 {
 		return "", "", ErrMaterialInvalid
 	}
-	if _, format, e := image.DecodeConfig(bytes.NewReader(data)); e == nil {
-		switch format {
-		case "png", "jpeg", "webp", "gif":
-			return "image/" + format, format, nil
-		}
+	if _, format, e := image.DecodeConfig(bytes.NewReader(data)); e == nil && slices.Contains([]string{"png", "jpeg", "webp", "gif"}, format) {
+		return "image/" + format, format, nil
 	}
 	if len(data) >= 12 && string(data[:4]) == "RIFF" && string(data[8:12]) == "WAVE" {
 		end := int64(binary.LittleEndian.Uint32(data[4:8])) + 8
@@ -521,8 +491,7 @@ func MaterialFormat(data []byte) (mime, ext string, err error) {
 		}
 		formatOK, audioOK := false, false
 		for off := int64(12); off+8 <= end; {
-			n := int64(binary.LittleEndian.Uint32(data[off+4 : off+8]))
-			start := off + 8
+			n, start := int64(binary.LittleEndian.Uint32(data[off+4:off+8])), off+8
 			if start+n > end {
 				return "", "", ErrMaterialInvalid
 			}
@@ -558,12 +527,10 @@ func MaterialFormat(data []byte) (mime, ext string, err error) {
 		h := binary.BigEndian.Uint32(data[offset : offset+4])
 		version, bitrate, rate := (h>>19)&3, (h>>12)&15, (h>>10)&3
 		if h&0xffe00000 == 0xffe00000 && version != 1 && (h>>17)&3 == 1 && bitrate > 0 && bitrate < 15 && rate < 3 {
-			rates := [3]int{44100, 48000, 32000}
+			sampleRate, factor := [3]int{44100, 48000, 32000}[rate], 144
 			bps := [15]int{0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320}
-			sampleRate, factor := rates[rate], 144
 			if version != 3 {
-				sampleRate /= 2
-				factor = 72
+				sampleRate, factor = sampleRate/2, 72
 				bps = [15]int{0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160}
 				if version == 0 {
 					sampleRate /= 2
@@ -585,14 +552,13 @@ func parseMaterialURL(raw string) (*url.URL, error) {
 	return u, nil
 }
 
-// RemoteMaterial applies an explicit remote add, association replacement, or local copy.
 func (s *Store) RemoteMaterial(ctx context.Context, id string, m MaterialMutation) (Item, error) {
 	item, err := s.ReadAny(id)
 	if err != nil {
 		return Item{}, err
 	}
 	if m.Op == "localize" {
-		m.URL = ""
+		m.URL, m.SaveLocally = "", true
 		for _, mat := range item.ResolvedMaterials {
 			if mat.ID == m.AssetID {
 				m.URL = mat.URL
@@ -602,7 +568,6 @@ func (s *Store) RemoteMaterial(ctx context.Context, id string, m MaterialMutatio
 		if m.URL == "" {
 			return Item{}, fmt.Errorf("remote material no longer linked: %s", m.AssetID)
 		}
-		m.SaveLocally = true
 	} else if m.Op != "remote" {
 		return Item{}, fmt.Errorf("unknown remote material operation: %s", m.Op)
 	}
@@ -615,8 +580,7 @@ func (s *Store) RemoteMaterial(ctx context.Context, id string, m MaterialMutatio
 	if filename == "." || filename == "/" || filename == "" {
 		filename = u.Hostname()
 	}
-	entry := MaterialEntry{Name: strings.TrimSpace(m.Name), Description: strings.TrimSpace(m.Description)}
-	source := AssetSource{Kind: "web", URL: raw}
+	entry, source := MaterialEntry{Name: strings.TrimSpace(m.Name), Description: strings.TrimSpace(m.Description)}, AssetSource{Kind: "web", URL: raw}
 	if m.SaveLocally {
 		data, err := downloadMaterial(ctx, materialHTTPClient(), raw)
 		if err != nil {
@@ -676,8 +640,7 @@ func downloadMaterial(ctx context.Context, client *http.Client, raw string) ([]b
 	if len(data) > MaxMaterialUploadBytes {
 		return nil, ErrMaterialTooLarge
 	}
-	mime, _, err := MaterialFormat(data)
-	if err != nil || !strings.HasPrefix(mime, "image/") {
+	if mime, _, err := MaterialFormat(data); err != nil || !strings.HasPrefix(mime, "image/") {
 		return nil, ErrMaterialRemoteImage
 	}
 	return data, nil

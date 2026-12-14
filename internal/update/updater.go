@@ -1,7 +1,11 @@
 package update
 
 import (
+	"cmp"
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,35 +15,49 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
 
-	"denova/internal/buildinfo"
+	"denova/internal/localfs"
 )
 
 const (
-	defaultWaitInterval = 500 * time.Millisecond
-	applyRestartDelay   = 500 * time.Millisecond
-	applyHandoffTimeout = 5 * time.Second
-	readyTimeout        = 90 * time.Second
+	updateDataDirName      = ".denova-updates"
+	releasePackageRootName = "denova"
+	manifestFileName       = "manifest.json"
+	pendingManifestRefName = "pending-manifest.json"
+	applyLogFileName       = "apply.log"
+	defaultWaitInterval    = 500 * time.Millisecond
+	applyRestartDelay      = 500 * time.Millisecond
+	applyHandoffTimeout    = 5 * time.Second
+	readyTimeout           = 90 * time.Second
 )
 
-type ApplyInvocation struct {
-	Executable string
-	Args       []string
-	Env        []string
+// applyManifest is the updater contract written by Denova and consumed by
+// denova-updater. Only transaction data is persisted; runtime paths are derived
+// from the manifest's location, so the whole installation remains portable.
+type applyManifest struct {
+	ID                string   `json:"id,omitempty"`
+	State             Phase    `json:"state,omitempty"`
+	Error             string   `json:"error,omitempty"`
+	PreviousVersion   string   `json:"previous_version,omitempty"`
+	OriginalEntries   []string `json:"original_entries,omitempty"`
+	ExecutableName    string   `json:"executable_name"`
+	SourceDir         string   `json:"-"`
+	InstallDir        string   `json:"-"`
+	BackupDir         string   `json:"-"`
+	CurrentPID        int      `json:"current_pid"`
+	TargetExecutable  string   `json:"-"`
+	UpdaterExecutable string   `json:"-"`
+	RelaunchArgs      []string `json:"relaunch_args"`
+	Version           string   `json:"version"`
+	LogPath           string   `json:"-"`
 }
 
-type ApplyScheduler struct {
-	Shutdown     func()
-	Delay        time.Duration
-	ManifestPath string
-	Manifest     ApplyManifest
-	Start        func(ApplyInvocation) error
-	Exit         func(int)
-	Sleep        func(time.Duration)
-	Logger       *slog.Logger
+type pendingManifestRef struct {
+	ManifestPath string `json:"manifest_path"`
 }
 
 type UpdaterOptions struct {
@@ -49,125 +67,97 @@ type UpdaterOptions struct {
 	ReadyTimeout time.Duration
 }
 
+type applySchedule struct {
+	manifestPath, updaterExe string
+	shutdown                 func()
+	delay                    time.Duration
+	start                    func(exe string, args, env []string) error
+	exit                     func(int)
+	sleep                    func(time.Duration)
+	logger                   *slog.Logger
+}
+
 type replaceEntry struct {
 	Source, Target, Backup string
 	Dir, Optional          bool
 }
 
-func (s ApplyScheduler) Schedule(ctx context.Context) error {
-	if s.Manifest.UpdaterExecutable == "" {
-		return fmt.Errorf("update manifest is missing updater_executable")
-	}
-	if _, err := os.Stat(s.Manifest.UpdaterExecutable); err != nil {
+func (a applySchedule) run(ctx context.Context) error {
+	if _, err := os.Stat(a.updaterExe); err != nil {
 		return fmt.Errorf("start updater: %w", err)
 	}
-	if s.ManifestPath == "" {
-		return fmt.Errorf("update manifest path is required")
-	}
-	if _, err := os.Stat(s.ManifestPath); err != nil {
+	if _, err := os.Stat(a.manifestPath); err != nil {
 		return fmt.Errorf("update manifest is missing: %w", err)
 	}
-	delay := s.Delay
-	if delay <= 0 {
-		delay = applyRestartDelay
+	delay := cmp.Or(a.delay, applyRestartDelay)
+	if a.start == nil {
+		a.start = startApplyProcess
 	}
-	start, exit, sleep, logger := s.Start, s.Exit, s.Sleep, s.Logger
-	if start == nil {
-		start = startApplyProcess
+	if a.exit == nil {
+		a.exit = os.Exit
 	}
-	if exit == nil {
-		exit = os.Exit
-	}
-	if sleep == nil {
-		sleep = time.Sleep
+	if a.sleep == nil {
+		a.sleep = time.Sleep
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if logger == nil {
-		logger = slog.Default()
+	if a.logger == nil {
+		a.logger = slog.Default()
 	}
-	invocation := ApplyInvocation{
-		Executable: s.Manifest.UpdaterExecutable,
-		Args:       []string{s.Manifest.UpdaterExecutable, "--manifest", s.ManifestPath},
-		Env:        append([]string(nil), os.Environ()...),
-	}
-	if err := start(invocation); err != nil {
+	if err := a.start(a.updaterExe, []string{a.updaterExe, "--manifest", a.manifestPath}, append([]string(nil), os.Environ()...)); err != nil {
 		return err
 	}
 	go func() {
 		defer func() {
 			if recovered := recover(); recovered != nil {
-				logger.ErrorContext(ctx, "updater_schedule_panic_recovered", "error", recovered)
+				a.logger.ErrorContext(ctx, "updater_schedule_panic_recovered", "error", recovered)
 			}
 		}()
-		logger.InfoContext(ctx, "updater_scheduled", "executable", invocation.Executable, "manifest", s.ManifestPath, "delay", delay)
-		sleep(delay)
-		if s.Shutdown != nil {
-			s.Shutdown()
+		a.logger.InfoContext(ctx, "updater_scheduled", "executable", a.updaterExe, "manifest", a.manifestPath, "delay", delay)
+		a.sleep(delay)
+		if a.shutdown != nil {
+			a.shutdown()
 		}
-		exit(0)
+		a.exit(0)
 	}()
 	return nil
 }
 
 func (s *Service) Apply(ctx context.Context, shutdown func(), port int, expectedID string) (ApplyResult, error) {
-	if buildinfo.Distribution == "desktop" {
-		return ApplyResult{}, errors.New("desktop updates are managed by the desktop application")
-	}
-	if !updateOperation.TryLock() {
-		return ApplyResult{}, ErrUpdateBusy
-	}
-	defer updateOperation.Unlock()
-	unlock, err := s.lockOperation()
-	if err != nil {
-		return ApplyResult{}, err
-	}
-	locked := true
-	defer func() {
-		if locked {
-			unlock()
+	var result ApplyResult
+	err := s.withLockedOperation("", func(_ Status, releaseFileLock func()) error {
+		manifestPath, manifest, err := s.pendingManifest()
+		if err != nil {
+			return err
 		}
-	}()
-	if s.executablePath == "" {
-		return ApplyResult{}, fmt.Errorf("cannot locate the current executable")
-	}
-	installDir := filepath.Dir(s.executablePath)
-	manifestPath, err := readPendingManifestRef(updateDataDir(installDir))
-	if err != nil {
-		return ApplyResult{}, err
-	}
-	manifest, err := readManifest(manifestPath)
-	if err != nil {
-		return ApplyResult{}, err
-	}
-	if manifest.State != PhaseStaged || manifest.ID != expectedID {
-		return ApplyResult{}, fmt.Errorf("no staged update to apply")
-	}
-	manifest.CurrentPID = os.Getpid()
-	manifest.RelaunchArgs = relaunchArgs(os.Args, s.executablePath)
-	if port > 0 {
-		manifest.RelaunchArgs = append(manifest.RelaunchArgs, "--port", fmt.Sprint(port))
-	}
-	if err := setPhase(manifestPath, &manifest, PhaseWaiting, nil); err != nil {
-		return ApplyResult{}, err
-	}
-	unlock()
-	locked = false
-	if err := (ApplyScheduler{ManifestPath: manifestPath, Manifest: manifest, Shutdown: shutdown}).Schedule(ctx); err != nil {
-		unlock, lockErr := lockInstallation(installDir)
-		if lockErr != nil {
-			return ApplyResult{}, errors.Join(err, lockErr)
+		if manifest.State != PhaseStaged || manifest.ID != expectedID {
+			return fmt.Errorf("no staged update to apply")
 		}
-		defer unlock()
-		return ApplyResult{}, errors.Join(err, setPhase(manifestPath, &manifest, PhaseStaged, err))
-	}
-	return ApplyResult{Status: "restarting", ID: manifest.ID, Version: manifest.Version, LogPath: manifest.LogPath}, nil
+		manifest.CurrentPID, manifest.RelaunchArgs = os.Getpid(), relaunchArgs(os.Args, s.executablePath)
+		if port > 0 {
+			manifest.RelaunchArgs = append(manifest.RelaunchArgs, "--port", fmt.Sprint(port))
+		}
+		if err := setPhase(manifestPath, &manifest, phaseWaiting, nil); err != nil {
+			return err
+		}
+		releaseFileLock()
+		if err := (applySchedule{manifestPath: manifestPath, updaterExe: manifest.UpdaterExecutable, shutdown: shutdown}).run(ctx); err != nil {
+			unlock, lockErr := lockInstallation(manifest.InstallDir)
+			if lockErr != nil {
+				return errors.Join(err, lockErr)
+			}
+			defer unlock()
+			return errors.Join(err, setPhase(manifestPath, &manifest, PhaseStaged, err))
+		}
+		result = ApplyResult{Status: "restarting", ID: manifest.ID, Version: manifest.Version, LogPath: manifest.LogPath}
+		return nil
+	})
+	return result, err
 }
 
-func startApplyProcess(invocation ApplyInvocation) error {
-	args := invocation.Args[min(1, len(invocation.Args)):]
-	manifestPath := invocation.Args[len(invocation.Args)-1]
+func startApplyProcess(executable string, args, env []string) error {
+	manifestPath := args[len(args)-1]
 	if err := os.Remove(manifestPath + ".accepted"); err != nil && !os.IsNotExist(err) {
 		return err
 	}
@@ -175,8 +165,8 @@ func startApplyProcess(invocation ApplyInvocation) error {
 	if err != nil {
 		return err
 	}
-	cmd := exec.Command(invocation.Executable, args...)
-	cmd.Env = invocation.Env
+	cmd := exec.Command(executable, args[min(1, len(args)):]...)
+	cmd.Env = env
 	output, err := os.OpenFile(manifest.LogPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 	if err != nil {
 		return fmt.Errorf("open updater output log %s: %w", manifest.LogPath, err)
@@ -186,24 +176,17 @@ func startApplyProcess(invocation ApplyInvocation) error {
 	if err := cmd.Start(); err != nil {
 		return err
 	}
-	accepted := false
-	defer func() {
-		if !accepted {
-			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
-		} else {
-			_ = cmd.Process.Release()
-		}
-	}()
-	deadline := time.Now().Add(applyHandoffTimeout)
-	for time.Now().Before(deadline) {
+	ctx, cancel := context.WithTimeout(context.Background(), applyHandoffTimeout)
+	defer cancel()
+	if err := pollUntil(ctx, 50*time.Millisecond, func() (bool, error) {
 		var id string
-		if err := readJSONFile(manifestPath+".accepted", &id); err == nil && id == manifest.ID {
-			accepted = true
-			return nil
-		}
-		time.Sleep(50 * time.Millisecond)
+		return readJSONFile(manifestPath+".accepted", &id) == nil && id == manifest.ID, nil
+	}); err == nil {
+		_ = cmd.Process.Release()
+		return nil
 	}
+	_ = cmd.Process.Kill()
+	_ = cmd.Wait()
 	return fmt.Errorf("updater did not acknowledge handoff; see %s", manifest.LogPath)
 }
 
@@ -220,11 +203,9 @@ func PrepareStartup() (bool, error) {
 		return false, err
 	}
 	m, err := readManifest(path)
-	if err != nil {
+	if err != nil || m.State == PhaseStaged || m.State == phaseSucceeded || m.State == phaseFailed ||
+		(m.State == phaseStarting && os.Getenv("DENOVA_UPDATE_ID") == m.ID && os.Getenv("DENOVA_UPDATE_MANIFEST") == path) {
 		return false, err
-	}
-	if (m.State == PhaseStarting && os.Getenv("DENOVA_UPDATE_ID") == m.ID && os.Getenv("DENOVA_UPDATE_MANIFEST") == path) || m.State == PhaseStaged || m.State == PhaseSucceeded || m.State == PhaseFailed {
-		return false, nil
 	}
 	unlock, err := lockInstallation(m.InstallDir)
 	if err != nil {
@@ -235,30 +216,30 @@ func PrepareStartup() (bool, error) {
 		return false, err
 	}
 	switch m.State {
-	case PhaseStaged, PhaseSucceeded, PhaseFailed:
+	case PhaseStaged, phaseSucceeded, phaseFailed:
 		unlock()
 		return false, nil
-	case PhaseStarting:
+	case phaseStarting:
 		var readyID string
 		if readJSONFile(path+".ready", &readyID) == nil && readyID == m.ID {
-			err = setPhase(path, &m, PhaseSucceeded, nil)
+			err = setPhase(path, &m, phaseSucceeded, nil)
 		} else {
-			err = setPhase(path, &m, PhaseFailed, fmt.Errorf("update startup was interrupted; inspect %s", m.LogPath))
+			err = setPhase(path, &m, phaseFailed, fmt.Errorf("update startup was interrupted; inspect %s", m.LogPath))
 		}
 		unlock()
 		return false, err
-	case PhaseWaiting, PhaseBackingUp:
-		err = setPhase(path, &m, PhaseFailed, fmt.Errorf("update interrupted in phase %s; inspect %s", m.State, m.LogPath))
+	case phaseWaiting, phaseBackingUp:
+		err = setPhase(path, &m, phaseFailed, fmt.Errorf("update interrupted in phase %s; inspect %s", m.State, m.LogPath))
 		unlock()
 		return false, err
-	case PhaseApplying, PhaseRollingBack:
+	case phaseApplying, phaseRollingBack:
 		m.CurrentPID = os.Getpid()
 		err = writeManifest(path, m)
 		unlock()
 		if err != nil {
 			return false, err
 		}
-		err = startApplyProcess(ApplyInvocation{Executable: m.UpdaterExecutable, Args: []string{m.UpdaterExecutable, "--manifest", path}, Env: os.Environ()})
+		err = startApplyProcess(m.UpdaterExecutable, []string{m.UpdaterExecutable, "--manifest", path}, os.Environ())
 		return err == nil, err
 	default:
 		unlock()
@@ -275,47 +256,26 @@ func ConfirmReady(ctx context.Context, baseURL, version string) error {
 	defer cancel()
 	client := &http.Client{Timeout: time.Second, Transport: &http.Transport{Proxy: nil}}
 	defer client.CloseIdleConnections()
-	for {
+	if err := pollUntil(ctx, 200*time.Millisecond, func() (bool, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/api/update/status", nil)
 		if err != nil {
-			return err
+			return false, err
 		}
-		if resp, err := client.Do(req); err == nil {
-			var status Status
-			decodeErr := json.NewDecoder(resp.Body).Decode(&status)
-			_ = resp.Body.Close()
-			if resp.StatusCode == http.StatusOK && decodeErr == nil && status.ID == id && status.Phase == PhaseStarting && sameVersion(status.CurrentVersion, version) && sameVersion(status.Version, version) {
-				return writeJSONFile(path+".ready", id, 0o600)
-			}
+		resp, err := client.Do(req)
+		if err != nil {
+			return false, nil
 		}
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("confirm update readiness: %w", ctx.Err())
-		case <-time.After(200 * time.Millisecond):
+		var status Status
+		decodeErr := json.NewDecoder(resp.Body).Decode(&status)
+		_ = resp.Body.Close()
+		if resp.StatusCode == http.StatusOK && decodeErr == nil && status.ID == id && status.Phase == phaseStarting && sameVersion(status.CurrentVersion, version) && sameVersion(status.Version, version) {
+			return true, writeJSONFile(path+".ready", id, 0o600)
 		}
+		return false, nil
+	}); err != nil {
+		return fmt.Errorf("confirm update readiness: %w", err)
 	}
-}
-
-func waitForReady(ctx context.Context, path string, m ApplyManifest, options UpdaterOptions) error {
-	timeout := options.ReadyTimeout
-	if timeout <= 0 {
-		timeout = readyTimeout
-	}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	for {
-		var id string
-		if err := readJSONFile(path+".ready", &id); err == nil && id == m.ID {
-			return nil
-		} else if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		select {
-		case <-ctx.Done():
-			return errors.New("new version did not confirm readiness; program and backup retained; see " + m.LogPath)
-		case <-time.After(100 * time.Millisecond):
-		}
-	}
+	return nil
 }
 
 func RunUpdater(ctx context.Context, manifestPath string, options UpdaterOptions) (resultErr error) {
@@ -342,16 +302,17 @@ func RunUpdater(ctx context.Context, manifestPath string, options UpdaterOptions
 		return err
 	}
 	logger.InfoContext(ctx, "updater_started", "manifest", manifestPath, "version", manifest.Version)
+	step := func(phase Phase, cause error) error { return setPhase(manifestPath, &manifest, phase, cause) }
 	switch manifest.State {
-	case PhaseStaged, PhaseWaiting:
+	case PhaseStaged, phaseWaiting:
 		if err := validateApplyManifest(manifest); err != nil {
-			_ = setPhase(manifestPath, &manifest, PhaseFailed, err)
+			_ = step(phaseFailed, err)
 			return err
 		}
-		if err := setPhase(manifestPath, &manifest, PhaseWaiting, nil); err != nil {
+		if err := step(phaseWaiting, nil); err != nil {
 			return err
 		}
-	case PhaseApplying, PhaseRollingBack:
+	case phaseApplying, phaseRollingBack:
 	default:
 		return fmt.Errorf("cannot run updater in state %q", manifest.State)
 	}
@@ -362,54 +323,95 @@ func RunUpdater(ctx context.Context, manifestPath string, options UpdaterOptions
 		return err
 	}
 	if err := waitForProcessExit(ctx, manifest.CurrentPID, options, logger); err != nil {
-		if manifest.State == PhaseWaiting {
-			_ = setPhase(manifestPath, &manifest, PhaseFailed, err)
+		if manifest.State == phaseWaiting {
+			_ = step(phaseFailed, err)
 		}
 		return err
 	}
 	restore := func(cause error) error {
-		if err := setPhase(manifestPath, &manifest, PhaseRollingBack, cause); err != nil {
+		if err := step(phaseRollingBack, cause); err != nil {
 			return errors.Join(cause, err)
 		}
 		if err := rollbackUpdate(ctx, manifest, logger); err != nil {
 			return errors.Join(cause, err)
 		}
-		if err := setPhase(manifestPath, &manifest, PhaseFailed, cause); err != nil {
+		if err := step(phaseFailed, cause); err != nil {
 			return errors.Join(cause, err)
 		}
 		return errors.Join(cause, startRelaunch(ctx, manifestPath, manifest, options, logger))
 	}
-	if manifest.State == PhaseApplying || manifest.State == PhaseRollingBack {
+	if manifest.State == phaseApplying || manifest.State == phaseRollingBack {
 		return restore(fmt.Errorf("recovered an interrupted update; previous program files restored"))
 	}
-	if err := setPhase(manifestPath, &manifest, PhaseBackingUp, nil); err != nil {
+	if err := step(phaseBackingUp, nil); err != nil {
 		return err
 	}
 	if err := backupUpdate(&manifest); err != nil {
-		_ = setPhase(manifestPath, &manifest, PhaseFailed, err)
+		_ = step(phaseFailed, err)
 		return errors.Join(err, startRelaunch(ctx, manifestPath, manifest, options, logger))
 	}
-	if err := setPhase(manifestPath, &manifest, PhaseApplying, nil); err != nil {
+	if err := step(phaseApplying, nil); err != nil {
 		return err
 	}
 	if err := applyStagedUpdate(ctx, manifest, logger); err != nil {
 		return restore(err)
 	}
-	if err := setPhase(manifestPath, &manifest, PhaseStarting, nil); err != nil {
+	if err := step(phaseStarting, nil); err != nil {
 		return restore(err)
 	}
 	if err := startRelaunch(ctx, manifestPath, manifest, options, logger); err != nil {
 		return restore(err)
 	}
 	if err := waitForReady(ctx, manifestPath, manifest, options); err != nil {
-		_ = setPhase(manifestPath, &manifest, PhaseFailed, err)
+		_ = step(phaseFailed, err)
 		return err
 	}
-	if err := setPhase(manifestPath, &manifest, PhaseSucceeded, nil); err != nil {
+	if err := step(phaseSucceeded, nil); err != nil {
 		return err
 	}
 	pruneCompletedUpdates(manifest, logger)
 	return nil
+}
+
+func waitForProcessExit(ctx context.Context, pid int, options UpdaterOptions, logger *slog.Logger) error {
+	alive := options.ProcessAlive
+	if alive == nil {
+		alive = processRunning
+	}
+	logger.InfoContext(ctx, "updater_waiting_for_process_exit", "pid", pid)
+	return pollUntil(ctx, defaultWaitInterval, func() (bool, error) { return !alive(pid), nil })
+}
+
+func waitForReady(ctx context.Context, path string, m applyManifest, options UpdaterOptions) error {
+	ctx, cancel := context.WithTimeout(ctx, cmp.Or(options.ReadyTimeout, readyTimeout))
+	defer cancel()
+	err := pollUntil(ctx, 100*time.Millisecond, func() (bool, error) {
+		var id string
+		if err := readJSONFile(path+".ready", &id); err == nil {
+			return id == m.ID, nil
+		} else if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		} else {
+			return false, err
+		}
+	})
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return errors.New("new version did not confirm readiness; program and backup retained; see " + m.LogPath)
+	}
+	return err
+}
+
+func pollUntil(ctx context.Context, interval time.Duration, check func() (bool, error)) error {
+	for {
+		if done, err := check(); err != nil || done {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(interval):
+		}
+	}
 }
 
 func updaterLogger(logPath string, extra io.Writer) (*slog.Logger, func(), error) {
@@ -422,8 +424,7 @@ func updaterLogger(logPath string, extra io.Writer) (*slog.Logger, func(), error
 		if err != nil {
 			return nil, closeLog, err
 		}
-		writers = append(writers, f)
-		closeLog = func() { _ = f.Close() }
+		writers, closeLog = append(writers, f), func() { _ = f.Close() }
 	}
 	if extra != nil {
 		writers = append(writers, extra)
@@ -434,23 +435,7 @@ func updaterLogger(logPath string, extra io.Writer) (*slog.Logger, func(), error
 	return slog.New(slog.NewTextHandler(io.MultiWriter(writers...), &slog.HandlerOptions{AddSource: true, Level: slog.LevelInfo})).With("component", "denova-updater"), closeLog, nil
 }
 
-func waitForProcessExit(ctx context.Context, pid int, options UpdaterOptions, logger *slog.Logger) error {
-	alive := options.ProcessAlive
-	if alive == nil {
-		alive = processRunning
-	}
-	logger.InfoContext(ctx, "updater_waiting_for_process_exit", "pid", pid)
-	for alive(pid) {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(defaultWaitInterval):
-		}
-	}
-	return nil
-}
-
-func applyStagedUpdate(ctx context.Context, manifest ApplyManifest, logger *slog.Logger) error {
+func applyStagedUpdate(ctx context.Context, manifest applyManifest, logger *slog.Logger) error {
 	if err := validateApplyManifest(manifest); err != nil {
 		return err
 	}
@@ -468,31 +453,25 @@ func applyStagedUpdate(ctx context.Context, manifest ApplyManifest, logger *slog
 	return nil
 }
 
-func validateApplyManifest(m ApplyManifest) error {
+func validateApplyManifest(m applyManifest) error {
 	if m.SourceDir == "" || m.InstallDir == "" || m.BackupDir == "" || m.TargetExecutable == "" || m.UpdaterExecutable == "" {
 		return fmt.Errorf("update manifest fields are incomplete")
 	}
 	return validateReleasePackage(m.SourceDir, filepath.Base(m.TargetExecutable), filepath.Base(m.UpdaterExecutable))
 }
 
-func updateEntries(m ApplyManifest) []replaceEntry {
-	entry := func(target, name string, dir, optional bool) replaceEntry {
-		return replaceEntry{Source: filepath.Join(m.SourceDir, name), Target: target, Backup: filepath.Join(m.BackupDir, name), Dir: dir, Optional: optional}
+func updateEntries(m applyManifest) []replaceEntry {
+	mk := func(name string, dir, opt bool) replaceEntry {
+		return replaceEntry{Source: filepath.Join(m.SourceDir, name), Target: filepath.Join(m.InstallDir, name), Backup: filepath.Join(m.BackupDir, name), Dir: dir, Optional: opt}
 	}
 	return []replaceEntry{
-		entry(m.TargetExecutable, filepath.Base(m.TargetExecutable), false, false),
-		entry(installUpdaterTarget(m.InstallDir, m.UpdaterExecutable), filepath.Base(m.UpdaterExecutable), false, false),
-		entry(filepath.Join(m.InstallDir, "skills"), "skills", true, false),
-		entry(filepath.Join(m.InstallDir, "tools"), "tools", true, false),
-		entry(filepath.Join(m.InstallDir, "licenses"), "licenses", true, false),
-		entry(filepath.Join(m.InstallDir, "README.md"), "README.md", false, true),
-		entry(filepath.Join(m.InstallDir, "README.en.md"), "README.en.md", false, true),
-		entry(filepath.Join(m.InstallDir, "CHANGELOG.md"), "CHANGELOG.md", false, true),
-		entry(filepath.Join(m.InstallDir, "LICENSE"), "LICENSE", false, true),
+		mk(filepath.Base(m.TargetExecutable), false, false), mk(filepath.Base(m.UpdaterExecutable), false, false),
+		mk("skills", true, false), mk("tools", true, false), mk("licenses", true, false),
+		mk("README.md", false, true), mk("README.en.md", false, true), mk("CHANGELOG.md", false, true), mk("LICENSE", false, true),
 	}
 }
 
-func backupUpdate(m *ApplyManifest) error {
+func backupUpdate(m *applyManifest) error {
 	m.OriginalEntries = nil
 	for _, entry := range updateEntries(*m) {
 		info, err := os.Stat(entry.Target)
@@ -536,7 +515,7 @@ func copyEntry(entry replaceEntry) error {
 	return nil
 }
 
-func rollbackUpdate(ctx context.Context, m ApplyManifest, logger *slog.Logger) error {
+func rollbackUpdate(ctx context.Context, m applyManifest, logger *slog.Logger) error {
 	entries := updateEntries(m)
 	for _, entry := range append(entries[1:], entries[0]) {
 		logger.InfoContext(ctx, "updater_rolling_back_entry", "target", entry.Target)
@@ -554,10 +533,14 @@ func rollbackUpdate(ctx context.Context, m ApplyManifest, logger *slog.Logger) e
 	return nil
 }
 
-func startRelaunch(ctx context.Context, manifestPath string, m ApplyManifest, options UpdaterOptions, logger *slog.Logger) error {
+func startRelaunch(ctx context.Context, manifestPath string, m applyManifest, options UpdaterOptions, logger *slog.Logger) error {
 	start := options.StartProcess
 	if start == nil {
-		start = startProcess
+		start = func(executable string, args, env []string) error {
+			cmd := exec.Command(executable, args[min(1, len(args)):]...)
+			cmd.Env, cmd.Stdout, cmd.Stderr = env, os.Stdout, os.Stderr
+			return cmd.Start()
+		}
 	}
 	args := m.RelaunchArgs
 	if len(args) == 0 {
@@ -568,14 +551,201 @@ func startRelaunch(ctx context.Context, manifestPath string, m ApplyManifest, op
 		key, _, _ := strings.Cut(item, "=")
 		return strings.EqualFold(key, "DENOVA_UPDATE_MANIFEST") || strings.EqualFold(key, "DENOVA_UPDATE_ID") || strings.EqualFold(key, "DENOVA_UPDATE_FROM_VERSION")
 	})
-	if m.State == PhaseStarting {
+	if m.State == phaseStarting {
 		env = append(env, "DENOVA_UPDATE_MANIFEST="+manifestPath, "DENOVA_UPDATE_ID="+m.ID, "DENOVA_UPDATE_FROM_VERSION="+m.PreviousVersion)
 	}
 	return start(m.TargetExecutable, args, env)
 }
 
-func startProcess(executable string, args, env []string) error {
-	cmd := exec.Command(executable, args[min(1, len(args)):]...)
-	cmd.Env, cmd.Stdout, cmd.Stderr = env, os.Stdout, os.Stderr
-	return cmd.Start()
+func pruneCompletedUpdates(m applyManifest, logger *slog.Logger) {
+	root := updateDataDir(m.InstallDir)
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		logger.Warn("update_cleanup_failed", "error", err)
+		return
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() || (entry.Name() != "downloads" && !strings.HasPrefix(entry.Name(), "pending-")) {
+			continue
+		}
+		if p := filepath.Join(root, entry.Name()); filepath.Clean(p) != filepath.Dir(m.SourceDir) {
+			if err := os.RemoveAll(p); err != nil {
+				logger.Warn("update_cleanup_failed", "path", p, "error", err)
+			}
+		}
+	}
+}
+
+func updaterExecutableName() string {
+	if runtime.GOOS == "windows" {
+		return "denova-updater.exe"
+	}
+	return "denova-updater"
+}
+
+func relaunchArgs(args []string, executable string) []string {
+	next := []string{executable}
+	for _, arg := range args[min(1, len(args)):] {
+		if arg == "--no-open" || arg == "-no-open" || strings.HasPrefix(arg, "--no-open=") || strings.HasPrefix(arg, "-no-open=") {
+			continue
+		}
+		next = append(next, arg)
+	}
+	return append(next, "--no-open")
+}
+
+func updateDataDir(installDir string) string { return filepath.Join(installDir, updateDataDirName) }
+
+func setPhase(path string, m *applyManifest, phase Phase, cause error) error {
+	m.State, m.Error = phase, ""
+	if cause != nil {
+		m.Error = cause.Error()
+	}
+	slog.Info("update_state_changed", "id", m.ID, "version", m.Version, "phase", phase, "error", m.Error)
+	return writeManifest(path, *m)
+}
+
+func writeManifest(path string, m applyManifest) error {
+	m.ExecutableName = filepath.Base(m.TargetExecutable)
+	if len(m.RelaunchArgs) > 0 {
+		m.RelaunchArgs = append([]string{m.ExecutableName}, m.RelaunchArgs[1:]...)
+	}
+	if err := writeJSONFile(path, m, 0o644); err != nil {
+		return fmt.Errorf("write update manifest: %w", err)
+	}
+	return nil
+}
+
+func readManifest(path string) (applyManifest, error) {
+	var m applyManifest
+	if err := readJSONFile(path, &m); err != nil {
+		return applyManifest{}, fmt.Errorf("read update manifest: %w", err)
+	}
+	m.ID = cmp.Or(m.ID, rand.Text())
+	if _, err := checkPhaseState(m.State); err != nil || m.State == "idle" {
+		return applyManifest{}, fmt.Errorf("unsupported update state %q", m.State)
+	}
+	if !filepath.IsLocal(m.ExecutableName) || filepath.Base(m.ExecutableName) != m.ExecutableName || m.ExecutableName == "." {
+		return applyManifest{}, fmt.Errorf("invalid update executable name %q", m.ExecutableName)
+	}
+	root := filepath.Dir(path)
+	if filepath.Base(filepath.Dir(root)) != updateDataDirName || !strings.HasPrefix(filepath.Base(root), "pending-") {
+		return applyManifest{}, fmt.Errorf("manifest is outside an update transaction: %s", path)
+	}
+	m.InstallDir = filepath.Dir(filepath.Dir(root))
+	m.SourceDir, m.BackupDir, m.LogPath = filepath.Join(root, releasePackageRootName), filepath.Join(root, "backup"), filepath.Join(root, applyLogFileName)
+	m.TargetExecutable, m.UpdaterExecutable = filepath.Join(m.InstallDir, m.ExecutableName), filepath.Join(m.SourceDir, updaterExecutableName())
+	if len(m.RelaunchArgs) > 0 {
+		m.RelaunchArgs[0] = m.TargetExecutable
+	}
+	return m, nil
+}
+
+func writePendingManifestRef(updateDir, manifestPath string) error {
+	rel, err := filepath.Rel(updateDir, manifestPath)
+	if err != nil || !filepath.IsLocal(rel) {
+		return fmt.Errorf("manifest is outside update directory: %s", manifestPath)
+	}
+	if err := writeJSONFile(filepath.Join(updateDir, pendingManifestRefName), pendingManifestRef{ManifestPath: filepath.ToSlash(rel)}, 0o644); err != nil {
+		return fmt.Errorf("record pending update: %w", err)
+	}
+	return nil
+}
+
+func readPendingManifestRef(updateDir string) (string, error) {
+	var ref pendingManifestRef
+	if err := readJSONFile(filepath.Join(updateDir, pendingManifestRefName), &ref); err != nil {
+		return "", fmt.Errorf("read pending update: %w", err)
+	}
+	if dir := filepath.Dir(ref.ManifestPath); !filepath.IsLocal(ref.ManifestPath) || filepath.Base(ref.ManifestPath) != manifestFileName || !strings.HasPrefix(dir, "pending-") || filepath.Base(dir) != dir {
+		return "", fmt.Errorf("invalid pending update reference %q", ref.ManifestPath)
+	}
+	return filepath.Join(updateDir, ref.ManifestPath), nil
+}
+
+func writeFileAtomic(target string, mode os.FileMode, write func(*os.File) error) error {
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		return err
+	}
+	out, err := os.CreateTemp(filepath.Dir(target), ".update-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(out.Name())
+	defer out.Close()
+	if err := out.Chmod(mode); err != nil {
+		return err
+	}
+	if err := write(out); err != nil {
+		return err
+	}
+	if err := errors.Join(out.Sync(), out.Close()); err != nil {
+		return err
+	}
+	if err := renameUpdatePath(out.Name(), target); err != nil {
+		return err
+	}
+	return localfs.SyncDirectory(filepath.Dir(target))
+}
+
+func writeJSONFile(path string, value any, mode os.FileMode) error {
+	data, err := json.MarshalIndent(value, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(path, mode, func(out *os.File) error { _, err := out.Write(append(data, '\n')); return err })
+}
+
+func readJSONFile(path string, value any) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(data, value)
+}
+
+func copyFile(source, target string, mode os.FileMode) error {
+	in, err := os.Open(source)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	return writeFileAtomic(target, mode, func(out *os.File) error { _, err := io.Copy(out, in); return err })
+}
+
+func copyDir(source, target string) error {
+	return filepath.WalkDir(source, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(source, p)
+		if err != nil {
+			return err
+		}
+		dest := filepath.Join(target, rel)
+		if d.IsDir() {
+			return os.MkdirAll(dest, 0o755)
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("unsupported update entry: %s", p)
+		}
+		return copyFile(p, dest, info.Mode().Perm())
+	})
+}
+
+func fileSHA256(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }

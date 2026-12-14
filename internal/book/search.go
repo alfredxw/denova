@@ -22,7 +22,7 @@ const (
 )
 
 var (
-	searchableTextExtensions = map[string]struct{}{".csv": {}, ".json": {}, ".md": {}, ".toml": {}, ".txt": {}, ".yaml": {}, ".yml": {}}
+	searchableTextExtensions = map[string]bool{".csv": true, ".json": true, ".md": true, ".toml": true, ".txt": true, ".yaml": true, ".yml": true}
 	ErrInvalidSearchRegex    = errors.New("invalid search regex")
 	ErrRegexMatchesEmpty     = errors.New("regex matches empty string")
 	errSearchLimitReached    = errors.New("search limit reached")
@@ -56,10 +56,6 @@ type Replacer struct {
 	replacement string
 }
 
-func (s *Service) Search(query string, limit int, opts SearchOptions) ([]SearchResult, error) {
-	return SearchWorkspace(s.workspace, query, limit, opts)
-}
-
 func SearchWorkspace(workspace, query string, limit int, opts SearchOptions) ([]SearchResult, error) {
 	q := strings.TrimSpace(query)
 	if q == "" {
@@ -82,17 +78,13 @@ func SearchWorkspace(workspace, query string, limit int, opts SearchOptions) ([]
 		if !opts.TextMentions {
 			if spans := matcher.findAll(rel); len(spans) > 0 {
 				runes := []rune(rel)
-				results = append(results, SearchResult{
-					Path: rel, Line: 0, Column: spans[0][0] + 1, Preview: rel, MatchText: string(runes[spans[0][0]:spans[0][1]]),
-				})
+				results = append(results, SearchResult{Path: rel, Column: spans[0][0] + 1, Preview: rel, MatchText: string(runes[spans[0][0]:spans[0][1]])})
 			}
 		}
 		if len(results) >= limit {
 			return errSearchLimitReached
 		}
-		if fileRes := searchFile(path, rel, matcher, limit-len(results)); len(fileRes) > 0 {
-			results = append(results, fileRes...)
-		}
+		results = append(results, searchFile(path, rel, matcher, limit-len(results))...)
 		if len(results) >= limit {
 			return errSearchLimitReached
 		}
@@ -110,10 +102,7 @@ func SearchWorkspace(workspace, query string, limit int, opts SearchOptions) ([]
 		}
 		return results[i].Column < results[j].Column
 	})
-	if len(results) > limit {
-		results = results[:limit]
-	}
-	return results, nil
+	return results[:min(len(results), limit)], nil
 }
 
 func walkVisibleWorkspaceFiles(workspace string, visit func(absPath, rel string) error) error {
@@ -121,8 +110,7 @@ func walkVisibleWorkspaceFiles(workspace string, visit func(absPath, rel string)
 		if err != nil {
 			return nil
 		}
-		name := entry.Name()
-		if name != "." && strings.HasPrefix(name, ".") {
+		if name := entry.Name(); name != "." && strings.HasPrefix(name, ".") {
 			if entry.IsDir() {
 				return filepath.SkipDir
 			}
@@ -135,8 +123,7 @@ func walkVisibleWorkspaceFiles(workspace string, visit func(absPath, rel string)
 		if err != nil {
 			return nil
 		}
-		rel = filepath.ToSlash(rel)
-		if _, err := SafePath(workspace, rel); err != nil {
+		if rel = filepath.ToSlash(rel); func() bool { _, e := SafePath(workspace, rel); return e != nil }() {
 			return nil
 		}
 		return visit(path, rel)
@@ -156,14 +143,12 @@ func newSearchMatcher(query string, opts SearchOptions) (*searchMatcher, error) 
 
 func (m *searchMatcher) findAll(text string) [][2]int {
 	if m.regex != nil {
-		matches := m.regex.FindAllStringIndex(text, -1)
-		spans := make([][2]int, 0, len(matches))
-		for _, match := range matches {
-			if match[0] == match[1] {
-				continue
+		var spans [][2]int
+		for _, match := range m.regex.FindAllStringIndex(text, -1) {
+			if match[0] != match[1] {
+				start := utf8.RuneCountInString(text[:match[0]])
+				spans = append(spans, [2]int{start, start + utf8.RuneCountInString(text[match[0]:match[1]])})
 			}
-			start := utf8.RuneCountInString(text[:match[0]])
-			spans = append(spans, [2]int{start, start + utf8.RuneCountInString(text[match[0]:match[1]])})
 		}
 		return spans
 	}
@@ -174,17 +159,16 @@ func (m *searchMatcher) findAll(text string) [][2]int {
 	var spans [][2]int
 	for i := 0; i <= len(textRunes)-len(queryRunes); {
 		if foldMatchAt(textRunes, queryRunes, i) {
-			spans = append(spans, [2]int{i, i + len(queryRunes)})
-			i += len(queryRunes)
-			continue
+			spans, i = append(spans, [2]int{i, i + len(queryRunes)}), i+len(queryRunes)
+		} else {
+			i++
 		}
-		i++
 	}
 	return spans
 }
 
 func searchFile(path, relPath string, matcher *searchMatcher, limit int) []SearchResult {
-	if limit <= 0 || !isSearchableTextFile(relPath) {
+	if limit <= 0 || !searchableTextExtensions[strings.ToLower(filepath.Ext(relPath))] {
 		return nil
 	}
 	info, err := os.Stat(path)
@@ -200,10 +184,15 @@ func searchFile(path, relPath string, matcher *searchMatcher, limit int) []Searc
 		lineRunes := []rune(line)
 		for _, span := range matcher.findAll(line) {
 			s, e := span[0], span[1]
-			results = append(results, SearchResult{
-				Path: relPath, Line: lineIdx + 1, Column: s + 1,
-				Preview: buildSearchPreview(lineRunes, s, e), MatchText: string(lineRunes[s:e]),
-			})
+			from, to := max(s-searchPreviewRunes, 0), min(e+searchPreviewRunes, len(lineRunes))
+			preview := strings.TrimSpace(string(lineRunes[from:to]))
+			if from > 0 {
+				preview = "..." + preview
+			}
+			if to < len(lineRunes) {
+				preview += "..."
+			}
+			results = append(results, SearchResult{Path: relPath, Line: lineIdx + 1, Column: s + 1, Preview: preview, MatchText: string(lineRunes[s:e])})
 			if len(results) >= limit {
 				return results
 			}
@@ -212,20 +201,8 @@ func searchFile(path, relPath string, matcher *searchMatcher, limit int) []Searc
 	return results
 }
 
-func isSearchableTextFile(path string) bool {
-	_, ok := searchableTextExtensions[strings.ToLower(filepath.Ext(path))]
-	return ok
-}
-
 func IsSearchableContent(data []byte) bool {
-	if !utf8.Valid(data) {
-		return false
-	}
-	sample := data
-	if len(sample) > 4096 {
-		sample = sample[:4096]
-	}
-	return bytes.IndexByte(sample, 0) < 0
+	return utf8.Valid(data) && bytes.IndexByte(data[:min(len(data), 4096)], 0) < 0
 }
 
 func foldMatchAt(textRunes, queryRunes []rune, i int) bool {
@@ -235,18 +212,6 @@ func foldMatchAt(textRunes, queryRunes []rune, i int) bool {
 		}
 	}
 	return true
-}
-
-func buildSearchPreview(lineRunes []rune, start, end int) string {
-	from, to := max(start-searchPreviewRunes, 0), min(end+searchPreviewRunes, len(lineRunes))
-	preview := strings.TrimSpace(string(lineRunes[from:to]))
-	if from > 0 {
-		preview = "..." + preview
-	}
-	if to < len(lineRunes) {
-		preview += "..."
-	}
-	return preview
 }
 
 func NewReplacer(query, replacement string, opts SearchOptions) (*Replacer, error) {
@@ -331,10 +296,10 @@ func (r *Replacer) ReplaceAll(content string) (string, int) {
 		if foldMatchAt(runes, queryRunes, i) {
 			b.WriteString(r.replacement)
 			i, count = i+len(queryRunes), count+1
-			continue
+		} else {
+			b.WriteRune(runes[i])
+			i++
 		}
-		b.WriteRune(runes[i])
-		i++
 	}
 	if count == 0 {
 		return content, 0
@@ -362,11 +327,10 @@ func ListReplaceCandidateFiles(workspace string, excludedRoots ...string) ([]str
 				return nil
 			}
 		}
-		if !isSearchableTextFile(rel) {
-			return nil
-		}
-		if info, err := os.Stat(absPath); err == nil && !info.IsDir() && info.Size() <= maxSearchFileSize {
-			paths = append(paths, rel)
+		if searchableTextExtensions[strings.ToLower(filepath.Ext(rel))] {
+			if info, err := os.Stat(absPath); err == nil && !info.IsDir() && info.Size() <= maxSearchFileSize {
+				paths = append(paths, rel)
+			}
 		}
 		return nil
 	})
