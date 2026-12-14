@@ -6,7 +6,6 @@ import { cn } from '@/lib/utils'
 import type { ToolResultSeverity } from '@/lib/tool-result-envelope'
 import { toolDisplayName } from './message-tool'
 import { interactiveTurnToolDetailAdapters } from './tool-detail/interactive-turn'
-import { generalToolDetailAdapters } from './tool-detail/general'
 import {
   DetailPre,
   formatMaybeJSON,
@@ -18,7 +17,6 @@ import { workspaceToolDetailAdapters } from './tool-detail/workspace'
 
 const toolDetailAdapters: Record<string, ToolDetailAdapter> = {
   ...workspaceToolDetailAdapters,
-  ...generalToolDetailAdapters,
   ...interactiveTurnToolDetailAdapters,
 }
 
