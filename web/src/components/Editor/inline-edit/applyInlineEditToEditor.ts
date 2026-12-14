@@ -2,140 +2,60 @@ import type { JSONContent } from '@tiptap/core'
 import type { Editor } from '@tiptap/react'
 
 export type InlineEditApplyAction = 'replace' | 'insert_below'
+export interface InlineEditTargetRange { from: number; to: number }
 
-export interface InlineEditTargetRange {
-  from: number
-  to: number
-}
-
-function hasBlockMarkdownStructure(text: string): boolean {
-  if (/\n\s*\n/.test(text)) return true
-  const lines = text.split('\n')
-  if (lines.length > 1) return true
-  const trimmed = text.trimStart()
-  return /^(?:#{1,6}\s|>\s|[-*+]\s|\d+\.\s|```|---+$|\*\*\*+$)/.test(trimmed)
-}
-
-function extractInlineContentFromParsedDoc(parsed: JSONContent): JSONContent[] | null {
-  if (parsed.type !== 'doc' || !Array.isArray(parsed.content) || parsed.content.length !== 1) {
-    return null
-  }
-  const onlyBlock = parsed.content[0]
-  if (onlyBlock?.type !== 'paragraph') return null
-  return Array.isArray(onlyBlock.content) ? onlyBlock.content : []
-}
-
-function resolveContainingBlockEnd(editor: Editor, pos: number): number {
-  const { doc } = editor.state
-  const clamped = Math.max(0, Math.min(pos, doc.content.size))
-  const resolved = doc.resolve(clamped)
-  if (resolved.depth >= 1) {
-    return resolved.after(1)
-  }
-  return clamped
+function hasBlockMarkdown(text: string): boolean {
+  return /\n/.test(text) || /^(?:#{1,6}\s|>\s|[-*+]\s|\d+\.\s|```|---+$|\*\*\*+$)/.test(text.trimStart())
 }
 
 function buildBlockNodes(editor: Editor, text: string, isMarkdown: boolean): JSONContent[] {
-  const normalized = text.replace(/\r\n/g, '\n')
   if (isMarkdown && editor.markdown) {
-    const parsed = editor.markdown.parse(normalized)
-    if (parsed?.type === 'doc' && Array.isArray(parsed.content) && parsed.content.length > 0) {
-      return parsed.content
-    }
+    const parsed = editor.markdown.parse(text)
+    if (parsed?.type === 'doc' && Array.isArray(parsed.content) && parsed.content.length > 0) return parsed.content
   }
-  return normalized.split(/\n{2,}/).map((para) => {
-    const lines = para.split('\n')
+  return text.split(/\n{2,}/).map((para) => {
     const content: JSONContent[] = []
-    lines.forEach((line, index) => {
-      if (index > 0) content.push({ type: 'hardBreak' })
+    para.split('\n').forEach((line, i) => {
+      if (i > 0) content.push({ type: 'hardBreak' })
       if (line) content.push({ type: 'text', text: line })
     })
     return content.length > 0 ? { type: 'paragraph', content } : { type: 'paragraph' }
   })
 }
 
-/**
- * Applies an accepted inline AI edit to TipTap as one atomic transaction so
- * native Cmd/Ctrl+Z reverts the entire edit in a single undo step.
- */
-export function applyInlineEditToTipTap(
-  editor: Editor,
-  range: InlineEditTargetRange,
-  text: string,
-  action: InlineEditApplyAction,
-  isMarkdown: boolean,
-): boolean {
+/** Applies an accepted inline AI edit in a single atomic transaction for native undo. */
+export function applyInlineEditToTipTap(editor: Editor, range: InlineEditTargetRange, text: string, action: InlineEditApplyAction, isMarkdown: boolean): boolean {
   if (editor.isDestroyed) return false
   const normalized = text.replace(/\r\n/g, '\n')
   if (!normalized.trim()) return false
-
-  const maxPos = editor.state.doc.content.size
-  const from = Math.max(0, Math.min(range.from, maxPos))
-  const to = Math.max(from, Math.min(range.to, maxPos))
+  const { doc } = editor.state
+  const from = Math.max(0, Math.min(range.from, doc.content.size))
+  const to = Math.max(from, Math.min(range.to, doc.content.size))
 
   if (action === 'insert_below') {
-    const insertPos = resolveContainingBlockEnd(editor, to)
-    const nodes = buildBlockNodes(editor, normalized, isMarkdown)
-    return editor
-      .chain()
-      .focus()
-      .insertContentAt(insertPos, nodes, { updateSelection: true })
-      .run()
+    const resolved = doc.resolve(to)
+    const insertPos = resolved.depth >= 1 ? resolved.after(1) : to
+    return editor.chain().focus().insertContentAt(insertPos, buildBlockNodes(editor, normalized, isMarkdown), { updateSelection: true }).run()
   }
 
-  const sameParentBlock = editor.state.doc.resolve(from).sameParent(editor.state.doc.resolve(to))
-  if (sameParentBlock && !hasBlockMarkdownStructure(normalized)) {
-    if (isMarkdown && editor.markdown) {
-      const parsed = editor.markdown.parse(normalized)
-      const inlineNodes = extractInlineContentFromParsedDoc(parsed)
-      if (inlineNodes && inlineNodes.length > 0) {
-        return editor
-          .chain()
-          .focus()
-          .insertContentAt({ from, to }, inlineNodes, { updateSelection: true })
-          .run()
-      }
-    }
-    return editor
-      .chain()
-      .focus()
-      .insertContentAt({ from, to }, { type: 'text', text: normalized }, { updateSelection: true })
-      .run()
+  if (doc.resolve(from).sameParent(doc.resolve(to)) && !hasBlockMarkdown(normalized)) {
+    const parsed = isMarkdown && editor.markdown ? editor.markdown.parse(normalized) : null
+    const onlyPara = parsed?.type === 'doc' && parsed.content?.length === 1 && parsed.content[0]?.type === 'paragraph' ? parsed.content[0].content : null
+    const content = Array.isArray(onlyPara) && onlyPara.length > 0 ? onlyPara : { type: 'text', text: normalized }
+    return editor.chain().focus().insertContentAt({ from, to }, content, { updateSelection: true }).run()
   }
 
-  const nodes = buildBlockNodes(editor, normalized, isMarkdown)
-  return editor
-    .chain()
-    .focus()
-    .insertContentAt({ from, to }, nodes, { updateSelection: true })
-    .run()
+  return editor.chain().focus().insertContentAt({ from, to }, buildBlockNodes(editor, normalized, isMarkdown), { updateSelection: true }).run()
 }
 
-/**
- * Extracts bounded surrounding context (`before`, `selection`, `after`) around
- * a ProseMirror range without serializing the full document on every trigger.
- */
-export function extractTipTapInlineEditContext(
-  editor: Editor,
-  range: InlineEditTargetRange,
-  beforeBudget: number,
-  afterBudget: number,
-): { before: string; selection: string; after: string } {
+/** Extracts bounded surrounding context around a ProseMirror range without serializing the full doc. */
+export function extractTipTapInlineEditContext(editor: Editor, range: InlineEditTargetRange, beforeBudget: number, afterBudget: number) {
   const { doc } = editor.state
-  const maxPos = doc.content.size
-  const from = Math.max(0, Math.min(range.from, maxPos))
-  const to = Math.max(from, Math.min(range.to, maxPos))
-
-  const beforeStart = Math.max(0, from - beforeBudget * 2)
-  const afterEnd = Math.min(maxPos, to + afterBudget * 2)
-
-  const beforeRaw = doc.textBetween(beforeStart, from, '\n\n')
-  const selection = from < to ? doc.textBetween(from, to, '\n\n') : ''
-  const afterRaw = doc.textBetween(to, afterEnd, '\n\n')
-
+  const from = Math.max(0, Math.min(range.from, doc.content.size))
+  const to = Math.max(from, Math.min(range.to, doc.content.size))
   return {
-    before: beforeRaw.slice(-beforeBudget),
-    selection,
-    after: afterRaw.slice(0, afterBudget),
+    before: doc.textBetween(Math.max(0, from - beforeBudget * 2), from, '\n\n').slice(-beforeBudget),
+    selection: from < to ? doc.textBetween(from, to, '\n\n') : '',
+    after: doc.textBetween(to, Math.min(doc.content.size, to + afterBudget * 2), '\n\n').slice(0, afterBudget),
   }
 }

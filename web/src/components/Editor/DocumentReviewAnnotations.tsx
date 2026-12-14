@@ -1,6 +1,10 @@
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react'
 import { createPortal } from 'react-dom'
 import { Loader2, Plus } from 'lucide-react'
+import { Extension } from '@tiptap/core'
+import type { Node as ProseMirrorNode } from '@tiptap/pm/model'
+import { Plugin, PluginKey } from '@tiptap/pm/state'
+import { Decoration, DecorationSet } from '@tiptap/pm/view'
 import type { Editor } from '@tiptap/react'
 import { useTranslation } from 'react-i18next'
 import { toast } from '@/lib/toast'
@@ -8,73 +12,122 @@ import { InlineCommentThread } from '@/components/review/InlineCommentThread'
 import type { CreateDocumentCommentRequest, DocumentReviewAnchor, DocumentReviewComment, DocumentReviewTarget } from '@/features/document-review/types'
 import { withErrorLogID } from '@/lib/api-client'
 import {
-  commentWidgetPosition,
-  documentReviewAnchorKey,
-  type DocumentReviewSnapshot,
-  type EditorReviewRange,
+  commentWidgetPosition, documentReviewAnchorKey, richMarkdownReviewAdapter, textBlockRangeAtPosition,
+  type DocumentReviewAnchorAdapter, type DocumentReviewSnapshot, type EditorReviewRange,
 } from './documentReviewAnchors'
-import { richMarkdownReviewAdapter, type DocumentReviewAnchorAdapter } from './documentReviewAdapter'
-import { documentReviewKeysFromElement, documentReviewPluginKey, type DocumentReviewDecoration, type DocumentReviewDecorationState, type DocumentReviewPortalTarget } from './documentReviewDecorations'
-import { documentReviewRangeAtCoordinates } from './documentReviewHover'
 import './document-review.css'
 
-export interface DocumentReviewAnnotationsHandle {
-  startSelectionComment: () => void
-  revealComment: (commentID: string) => boolean
+export interface DocumentReviewDecoration { key: string; coordinateSpace: string; from?: number; to?: number; widgetPos: number; outdated?: boolean; showWidget?: boolean }
+export interface DocumentReviewDecorationState { enabled: boolean; decorations: DocumentReviewDecoration[]; onHighlightClick?: (keys: readonly string[]) => void; expandLabel?: string; collapseLabel?: string }
+export type DocumentReviewPortalTarget = { key: string; element: HTMLElement }
+export interface DocumentReviewAnnotationsHandle { startSelectionComment: () => void; revealComment: (commentID: string) => boolean }
+
+export const documentReviewPluginKey = new PluginKey<DecorationSet>('nova-document-review')
+export const sameReviewPortalTargets = (l: DocumentReviewPortalTarget[], r: DocumentReviewPortalTarget[]) =>
+  l.length === r.length && l.every((item, i) => item.key === r[i].key && item.element === r[i].element)
+
+const reviewKeysFromEl = (el: HTMLElement | null): string[] => {
+  if (!el) return []
+  try { const p = JSON.parse(el.dataset.documentReviewKeys || '[]'); return Array.isArray(p) ? p.filter((k): k is string => typeof k === 'string' && Boolean(k)) : [] } catch { return [] }
 }
 
-interface DocumentReviewAnnotationsProps {
-  editor: Editor
-  target: DocumentReviewTarget
-  resourceLabel: string
-  containerRef: RefObject<HTMLDivElement | null>
-  comments: DocumentReviewComment[]
-  decorationStateRef: { current: DocumentReviewDecorationState }
-  portalTargets: DocumentReviewPortalTarget[]
-  anchorAdapter?: DocumentReviewAnchorAdapter
-  enableBlockComments?: boolean
+export function createDocumentReviewExtension(stateRef: { current: DocumentReviewDecorationState }, onTargetsChange: (targets: DocumentReviewPortalTarget[]) => void) {
+  const keysAt = (target: EventTarget | null) => reviewKeysFromEl(target instanceof Element ? target.closest<HTMLElement>('[data-document-review-keys]') : null)
+  return Extension.create({
+    name: 'novaDocumentReview',
+    addProseMirrorPlugins: () => [new Plugin<DecorationSet>({
+      key: documentReviewPluginKey,
+      state: {
+        init: (_, s) => buildReviewDecorations(s.doc, stateRef.current),
+        apply: (tr, prev, _o, next) => tr.getMeta(documentReviewPluginKey) ? buildReviewDecorations(next.doc, stateRef.current) : tr.docChanged ? prev.map(tr.mapping, tr.doc) : prev,
+      },
+      props: {
+        decorations: (s) => documentReviewPluginKey.getState(s) ?? DecorationSet.empty,
+        handleClick: (_v, _p, e) => { if (e.button === 0 && e.detail <= 1) { const k = keysAt(e.target); if (k.length) stateRef.current.onHighlightClick?.(k) } return false },
+        handleKeyDown: (_v, e) => {
+          if (e.key !== 'Enter' && e.key !== ' ') return false
+          const k = keysAt(e.target)
+          if (!k.length) return false
+          e.preventDefault(); stateRef.current.onHighlightClick?.(k); return true
+        },
+      },
+      view: (view) => {
+        let frame = 0
+        const publish = () => {
+          if (frame) cancelAnimationFrame(frame)
+          frame = requestAnimationFrame(() => onTargetsChange(
+            Array.from(view.dom.querySelectorAll<HTMLElement>('[data-document-review-target]')).map((el) => ({ key: el.dataset.documentReviewTarget || '', element: el })).filter((t) => t.key),
+          ))
+        }
+        publish()
+        return { update: publish, destroy: () => { if (frame) cancelAnimationFrame(frame); onTargetsChange([]) } }
+      },
+    })],
+  })
+}
+
+function buildReviewDecorations(doc: ProseMirrorNode, state: DocumentReviewDecorationState) {
+  if (!state.enabled || !state.decorations.length) return DecorationSet.empty
+  const valid = state.decorations.filter((d) => !d.outdated && (d.from ?? 0) >= 0 && (d.to ?? 0) > (d.from ?? 0) && (d.to ?? 0) <= doc.content.size)
+  const decorations: Decoration[] = []
+  const disclosed = new Set<string>()
+  const targetId = (key: string) => `nova-document-review-${encodeURIComponent(key)}`
+
+  doc.descendants((node, pos) => {
+    if (!node.isTextblock) return
+    const bFrom = pos + 1, bTo = bFrom + node.content.size
+    const hits = valid.filter((d) => (d.from ?? 0) < bTo && (d.to ?? 0) > bFrom)
+    if (!hits.length) return false
+    const bounds = [...new Set(hits.flatMap((d) => [Math.max(bFrom, d.from ?? bFrom), Math.min(bTo, d.to ?? bTo)]))].sort((a, b) => a - b)
+    for (let i = 0; i < bounds.length - 1; i += 1) {
+      const from = bounds[i], to = bounds[i + 1]
+      if (to <= from) continue
+      const items = hits.filter((d) => (d.from ?? 0) < to && (d.to ?? 0) > from).sort((a, b) => ((a.to ?? 0) - (a.from ?? 0)) - ((b.to ?? 0) - (b.from ?? 0)) || a.key.localeCompare(b.key))
+      if (!items.length) continue
+      const undisclosed = items.filter((d) => !disclosed.has(d.key))
+      const interactive = undisclosed.length ? undisclosed : [items[0]]
+      undisclosed.forEach((d) => disclosed.add(d.key))
+      const expanded = interactive.every((d) => d.showWidget)
+      decorations.push(Decoration.inline(from, to, {
+        class: 'nova-document-review-highlight',
+        'data-document-review-keys': JSON.stringify(interactive.map((d) => d.key)),
+        ...(undisclosed.length ? {
+          role: 'button', tabindex: '0', 'aria-expanded': String(expanded),
+          'aria-controls': interactive.map((d) => targetId(d.key)).join(' '),
+          'aria-label': expanded ? state.collapseLabel || 'Collapse comment' : state.expandLabel || 'Expand comment',
+        } : {}),
+      }, { documentReviewKeys: items.map((d) => d.key), documentReviewCoordinateSpace: items[0].coordinateSpace, kind: 'highlight' }))
+    }
+    return false
+  })
+
+  for (const item of state.decorations) {
+    if (!item.showWidget) continue
+    decorations.push(Decoration.widget(Math.max(0, Math.min(doc.content.size, item.widgetPos)), () => {
+      const el = document.createElement('div')
+      el.className = `nova-document-review-widget${item.outdated ? ' is-outdated' : ''}`
+      el.id = targetId(item.key); el.dataset.documentReviewTarget = item.key; el.contentEditable = 'false'
+      return el
+    }, { key: item.key, side: 1, stopEvent: () => true, ignoreSelection: true }))
+  }
+  return DecorationSet.create(doc, decorations)
+}
+
+interface DraftComment extends EditorReviewRange { key: string; body: string; submitting: boolean; anchor: DocumentReviewAnchor }
+interface AnnotationGroup { key: string; range: EditorReviewRange; comments: DocumentReviewComment[]; quote: string; outdated: boolean; showWidget: boolean; draft?: DraftComment }
+
+/** Renders durable comments into ProseMirror widget hosts without changing Markdown. */
+export const DocumentReviewAnnotations = forwardRef<DocumentReviewAnnotationsHandle, {
+  editor: Editor; target: DocumentReviewTarget; resourceLabel: string; containerRef: RefObject<HTMLDivElement | null>
+  comments: DocumentReviewComment[]; decorationStateRef: { current: DocumentReviewDecorationState }
+  portalTargets: DocumentReviewPortalTarget[]; anchorAdapter?: DocumentReviewAnchorAdapter; enableBlockComments?: boolean
   onPrepareSnapshot: () => Promise<DocumentReviewSnapshot>
   onCreate: (request: CreateDocumentCommentRequest) => Promise<DocumentReviewComment>
   onUpdate: (comment: DocumentReviewComment, body: string) => Promise<DocumentReviewComment>
   onDelete: (comment: DocumentReviewComment) => Promise<DocumentReviewComment>
-}
-
-interface DraftComment extends EditorReviewRange {
-  key: string
-  body: string
-  submitting: boolean
-  anchor: DocumentReviewAnchor
-}
-
-interface AnnotationGroup {
-  key: string
-  range: EditorReviewRange
-  comments: DocumentReviewComment[]
-  quote: string
-  outdated: boolean
-  showWidget: boolean
-  draft?: DraftComment
-}
-
-const QUICK_ACTION_WIDTH_PX = 28
-const QUICK_ACTION_EDGE_GAP_PX = 8
-const QUICK_ACTION_REVEAL_MARGIN_PX = 8
-
-/** Renders durable comments into ProseMirror widget hosts without changing Markdown. */
-export const DocumentReviewAnnotations = forwardRef<DocumentReviewAnnotationsHandle, DocumentReviewAnnotationsProps>(function DocumentReviewAnnotations({
-  editor,
-  target,
-  resourceLabel,
-  containerRef,
-  comments,
-  decorationStateRef,
-  portalTargets,
-  anchorAdapter = richMarkdownReviewAdapter,
-  enableBlockComments = true,
-  onPrepareSnapshot,
-  onCreate,
-  onUpdate,
-  onDelete,
+}>(function DocumentReviewAnnotations({
+  editor, target, resourceLabel, containerRef, comments, decorationStateRef, portalTargets,
+  anchorAdapter = richMarkdownReviewAdapter, enableBlockComments = true, onPrepareSnapshot, onCreate, onUpdate, onDelete,
 }, ref) {
   const { t } = useTranslation()
   const [draft, setDraft] = useState<DraftComment | null>(null)
@@ -82,308 +135,197 @@ export const DocumentReviewAnnotations = forwardRef<DocumentReviewAnnotationsHan
   const [preparing, setPreparing] = useState(false)
   const [quickAction, setQuickAction] = useState<{ top: number; left: number; range: EditorReviewRange } | null>(null)
   const [revealSignal, setRevealSignal] = useState(0)
-  const preparationRequestRef = useRef(0)
-  const pendingRevealKeyRef = useRef('')
-  const decorationLayoutCacheRef = useRef<{ key: string; decorations: DocumentReviewDecoration[] }>({ key: '', decorations: [] })
+  const prepReqRef = useRef(0)
+  const pendingRevealRef = useRef('')
+  const layoutCacheRef = useRef<{ key: string; decorations: DocumentReviewDecoration[] }>({ key: '', decorations: [] })
 
   const startDraft = useCallback(async (range: EditorReviewRange) => {
     if (preparing) return
-    const request = ++preparationRequestRef.current
-    console.debug('[DocumentReviewAnnotations.startDraft] preparing document comment anchor', {
-      target,
-      kind: range.kind,
-      editorFrom: range.from,
-      editorTo: range.to,
-    })
-    setPreparing(true)
-    setQuickAction(null)
+    const req = ++prepReqRef.current
+    setPreparing(true); setQuickAction(null)
     try {
       const selection = anchorAdapter.captureSelection(editor, range)
       const snapshot = await onPrepareSnapshot()
-      if (request !== preparationRequestRef.current) return
+      if (req !== prepReqRef.current) return
       const anchor = anchorAdapter.createAnchor(editor, snapshot, selection)
-      console.debug('[DocumentReviewAnnotations.startDraft] document comment anchor prepared', {
-        target,
-        revision: anchor.revision,
-        byteStart: anchor.start,
-        byteEnd: anchor.end,
-      })
-      // 草稿与创建后的评论共用同一分组 key：提交时 widget 宿主与 Portal 原地复用，避免闪一下
       setDraft({ ...range, anchor, key: documentReviewAnchorKey(anchor), body: '', submitting: false })
     } catch (error) {
-      if (request !== preparationRequestRef.current) return
+      if (req !== prepReqRef.current) return
       console.error('Failed to prepare text resource review comments:', error instanceof Error ? error.message : String(error), { target, error })
       toast.error(withErrorLogID(t('editor.review.prepareFailed'), error))
-    } finally {
-      if (request === preparationRequestRef.current) setPreparing(false)
-    }
+    } finally { if (req === prepReqRef.current) setPreparing(false) }
   }, [anchorAdapter, editor, onPrepareSnapshot, preparing, t, target])
 
   const startSelectionComment = useCallback(() => {
     const { from, to } = editor.state.selection
-    if (from === to) return
-    const displayQuote = editor.state.doc.textBetween(from, to, '\n').trim()
+    const displayQuote = from === to ? '' : editor.state.doc.textBetween(from, to, '\n').trim()
     if (!displayQuote) return
-    // 弹层打开后折叠选区，让浮动评论按钮立即消失；评论范围由审阅高亮继续标记
     editor.chain().setTextSelection(to).run()
     void startDraft({ from, to, widgetPos: commentWidgetPosition(editor.state.doc, to), kind: 'text-range', displayQuote })
   }, [editor, startDraft])
 
   const revealComment = useCallback((commentID: string) => {
-    const comment = comments.find((item) => item.id === commentID)
+    const comment = comments.find((c) => c.id === commentID)
     if (!comment) return false
-    const key = documentCommentGroupKey(comment)
-    pendingRevealKeyRef.current = key
-    setExpandedKeys((current) => current.has(key) ? current : new Set(current).add(key))
-    setRevealSignal((current) => current + 1)
+    const key = documentReviewAnchorKey(comment.anchor)
+    pendingRevealRef.current = key
+    setExpandedKeys((cur) => cur.has(key) ? cur : new Set(cur).add(key))
+    setRevealSignal((n) => n + 1)
     return true
   }, [comments])
 
   useImperativeHandle(ref, () => ({ revealComment, startSelectionComment }), [revealComment, startSelectionComment])
 
   useEffect(() => {
-    preparationRequestRef.current += 1
-    setDraft(null)
-    setExpandedKeys(new Set())
-    setPreparing(false)
-    setQuickAction(null)
-    return () => {
-      preparationRequestRef.current += 1
-    }
+    prepReqRef.current += 1
+    setDraft(null); setExpandedKeys(new Set()); setPreparing(false); setQuickAction(null)
+    return () => { prepReqRef.current += 1 }
   }, [anchorAdapter.coordinateSpace, target.kind, target.id, target.kind === 'lore_item' ? target.field : ''])
 
-  const toggleExpandedComments = useCallback((keys: readonly string[]) => {
-    setExpandedKeys((current) => {
-      const next = new Set(current)
-      const uniqueKeys = [...new Set(keys)]
-      if (!uniqueKeys.length) return current
-      if (uniqueKeys.every((key) => next.has(key))) {
-        for (const key of uniqueKeys) next.delete(key)
-      } else {
-        for (const key of uniqueKeys) next.add(key)
-      }
+  const toggleExpanded = useCallback((keys: readonly string[]) => {
+    setExpandedKeys((cur) => {
+      const uniq = [...new Set(keys)]
+      if (!uniq.length) return cur
+      const next = new Set(cur)
+      if (uniq.every((k) => next.has(k))) uniq.forEach((k) => next.delete(k))
+      else uniq.forEach((k) => next.add(k))
       return next
     })
   }, [])
-  const groups = useMemo(
-    () => buildGroups(editor, comments, draft, expandedKeys, anchorAdapter),
-    [anchorAdapter, comments, draft, editor, expandedKeys],
-  )
-  const decorationLayoutKey = JSON.stringify(groups.map((group) => [
-    anchorAdapter.coordinateSpace,
-    group.key,
-    group.outdated ? null : group.range.from,
-    group.outdated ? null : group.range.to,
-    group.range.widgetPos,
-    group.outdated,
-    group.showWidget,
-  ]))
-  if (decorationLayoutCacheRef.current.key !== decorationLayoutKey) {
-    decorationLayoutCacheRef.current = {
-      key: decorationLayoutKey,
-      decorations: groups.map((group) => ({
-        key: group.key,
-        coordinateSpace: anchorAdapter.coordinateSpace,
-        from: group.outdated ? undefined : group.range.from,
-        to: group.outdated ? undefined : group.range.to,
-        widgetPos: group.range.widgetPos,
-        outdated: group.outdated,
-        showWidget: group.showWidget,
-      })),
+
+  const groups = useMemo(() => buildGroups(editor, comments, draft, expandedKeys, anchorAdapter), [anchorAdapter, comments, draft, editor, expandedKeys])
+  const layoutKey = JSON.stringify(groups.map((g) => [anchorAdapter.coordinateSpace, g.key, g.outdated ? null : g.range.from, g.outdated ? null : g.range.to, g.range.widgetPos, g.outdated, g.showWidget]))
+  if (layoutCacheRef.current.key !== layoutKey) {
+    layoutCacheRef.current = {
+      key: layoutKey,
+      decorations: groups.map((g) => ({ key: g.key, coordinateSpace: anchorAdapter.coordinateSpace, from: g.outdated ? undefined : g.range.from, to: g.outdated ? undefined : g.range.to, widgetPos: g.range.widgetPos, outdated: g.outdated, showWidget: g.showWidget })),
     }
   }
-  const reviewDecorations = decorationLayoutCacheRef.current.decorations
+  const reviewDecorations = layoutCacheRef.current.decorations
 
   useEffect(() => {
-    decorationStateRef.current = {
-      enabled: true,
-      decorations: reviewDecorations,
-      onHighlightClick: toggleExpandedComments,
-      expandLabel: t('editor.review.expandComment'),
-      collapseLabel: t('editor.review.collapseComment'),
-    }
+    decorationStateRef.current = { enabled: true, decorations: reviewDecorations, onHighlightClick: toggleExpanded, expandLabel: t('editor.review.expandComment'), collapseLabel: t('editor.review.collapseComment') }
     if (!editor.isDestroyed) editor.view.dispatch(editor.state.tr.setMeta(documentReviewPluginKey, true))
-  }, [decorationStateRef, editor, reviewDecorations, t, toggleExpandedComments])
+  }, [decorationStateRef, editor, reviewDecorations, t, toggleExpanded])
 
-  useEffect(() => {
-    return () => {
-      decorationStateRef.current = { enabled: false, decorations: [] }
-      if (!editor.isDestroyed) editor.view.dispatch(editor.state.tr.setMeta(documentReviewPluginKey, true))
-    }
+  useEffect(() => () => {
+    decorationStateRef.current = { enabled: false, decorations: [] }
+    if (!editor.isDestroyed) editor.view.dispatch(editor.state.tr.setMeta(documentReviewPluginKey, true))
   }, [decorationStateRef, editor])
 
   useEffect(() => {
-    const availableKeys = new Set(groups.map((group) => group.key))
-    setExpandedKeys((current) => {
-      const next = new Set([...current].filter((key) => availableKeys.has(key)))
-      return next.size === current.size ? current : next
-    })
+    const avail = new Set(groups.map((g) => g.key))
+    setExpandedKeys((cur) => { const next = new Set([...cur].filter((k) => avail.has(k))); return next.size === cur.size ? cur : next })
   }, [groups])
 
   useLayoutEffect(() => {
     if (!portalTargets.length) return
-    const align = () => alignCommentThreads(editor, portalTargets)
+    const align = () => {
+      const byKey = new Map<string, HTMLElement>()
+      for (const el of editor.view.dom.querySelectorAll<HTMLElement>('[data-document-review-keys]')) for (const k of reviewKeysFromEl(el)) if (!byKey.has(k)) byKey.set(k, el)
+      for (const tgt of portalTargets) {
+        const hl = byKey.get(tgt.key)
+        if (!hl) { tgt.element.style.setProperty('--nova-document-review-anchor-offset', '0px'); continue }
+        const hRect = hl.getClientRects()[0] ?? hl.getBoundingClientRect(), tRect = tgt.element.getBoundingClientRect()
+        tgt.element.style.setProperty('--nova-document-review-anchor-offset', `${Math.max(0, Math.min(Math.max(0, tRect.width - Math.min(288, tRect.width)), hRect.left - tRect.left))}px`)
+      }
+    }
     align()
-    const resizeObserver = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(align)
-    resizeObserver?.observe(editor.view.dom)
-    return () => resizeObserver?.disconnect()
+    const ro = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(align)
+    ro?.observe(editor.view.dom)
+    return () => ro?.disconnect()
   }, [editor, portalTargets])
 
   useLayoutEffect(() => {
-    const key = pendingRevealKeyRef.current
+    const key = pendingRevealRef.current
     if (!key || !expandedKeys.has(key)) return
-    const highlight = Array.from(editor.view.dom.querySelectorAll<HTMLElement>('[data-document-review-keys]'))
-      .find((element) => documentReviewKeysFromElement(element).includes(key))
-    const target = highlight || portalTargets.find((item) => item.key === key)?.element
-    if (!target) return
-    pendingRevealKeyRef.current = ''
-    target.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' })
+    const highlight = Array.from(editor.view.dom.querySelectorAll<HTMLElement>('[data-document-review-keys]')).find((el) => reviewKeysFromEl(el).includes(key))
+    const targetEl = highlight || portalTargets.find((item) => item.key === key)?.element
+    if (!targetEl) return
+    pendingRevealRef.current = ''
+    targetEl.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' })
     highlight?.focus({ preventScroll: true })
   }, [editor, expandedKeys, portalTargets, revealSignal])
 
   useEffect(() => {
-    if (!enableBlockComments || draft || preparing) {
-      setQuickAction(null)
-      return
-    }
-    const container = containerRef.current
-    if (!container) return
-    const onPointerMove = (event: PointerEvent) => {
-      const target = event.target as HTMLElement | null
-      if (target?.closest('[data-document-review-quick-action]')) return
-      if (target?.closest('.nova-review-comment-thread')) {
-        setQuickAction(null)
-        return
-      }
-      if (!target) {
-        setQuickAction(null)
-        return
-      }
-      const containerRect = container.getBoundingClientRect()
-      const editorRect = editor.view.dom.getBoundingClientRect()
-      const left = Math.max(
-        4,
-        Math.min(
-          container.clientWidth - QUICK_ACTION_WIDTH_PX - 4,
-          editorRect.right - containerRect.left + QUICK_ACTION_EDGE_GAP_PX,
-        ),
-      )
-      const viewportLeft = containerRect.left + left - container.scrollLeft
-      if (event.clientX < viewportLeft - QUICK_ACTION_REVEAL_MARGIN_PX
-        || event.clientX > viewportLeft + QUICK_ACTION_WIDTH_PX + QUICK_ACTION_REVEAL_MARGIN_PX) {
-        setQuickAction(null)
-        return
-      }
-      const range = documentReviewRangeAtCoordinates(editor, event.clientX, event.clientY)
-      if (!range) {
-        setQuickAction(null)
-        return
-      }
+    if (!enableBlockComments || draft || preparing || !containerRef.current) { setQuickAction(null); return }
+    const container = containerRef.current, clear = () => setQuickAction(null)
+    const onPointerMove = (e: PointerEvent) => {
+      const el = e.target as HTMLElement | null
+      if (el?.closest('[data-document-review-quick-action]')) return
+      if (!el || el.closest('.nova-review-comment-thread')) { clear(); return }
+      const cRect = container.getBoundingClientRect(), eRect = editor.view.dom.getBoundingClientRect()
+      const left = Math.max(4, Math.min(container.clientWidth - 32, eRect.right - cRect.left + 8))
+      const vLeft = cRect.left + left - container.scrollLeft
+      if (e.clientX < vLeft - 8 || e.clientX > vLeft + 36) { clear(); return }
+      const style = getComputedStyle(editor.view.dom)
+      const cLeft = Math.min(eRect.right - 1, eRect.left + Math.max(0, Number.parseFloat(style.paddingLeft) || 0) + 1)
+      const cRight = Math.max(cLeft, eRect.right - Math.max(0, Number.parseFloat(style.paddingRight) || 0) - 1)
+      const pos = eRect.width > 2 && e.clientY >= eRect.top && e.clientY <= eRect.bottom ? editor.view.posAtCoords({ left: Math.max(cLeft, Math.min(cRight, e.clientX)), top: e.clientY })?.pos : undefined
+      const range = pos === undefined ? null : textBlockRangeAtPosition(editor.state.doc, pos)
+      if (!range) { clear(); return }
       const line = editor.view.coordsAtPos(range.from)
-      const top = (line.top + line.bottom) / 2 - containerRect.top + container.scrollTop - 12
-      setQuickAction((current) => {
-        if (current?.range.from === range.from
-          && current.range.to === range.to
-          && Math.abs(current.top - top) < 0.5
-          && Math.abs(current.left - left) < 0.5) return current
-        return { top, left, range }
-      })
+      const top = (line.top + line.bottom) / 2 - cRect.top + container.scrollTop - 12
+      setQuickAction((cur) => cur?.range.from === range.from && cur.range.to === range.to && Math.abs(cur.top - top) < 0.5 && Math.abs(cur.left - left) < 0.5 ? cur : { top, left, range })
     }
-    const clearQuickAction = () => setQuickAction(null)
-    const clearOutsideContainer = (event: PointerEvent) => {
-      const target = event.target
-      if (!(target instanceof Node) || !container.contains(target)) setQuickAction(null)
-    }
-    container.addEventListener('pointermove', onPointerMove)
-    container.addEventListener('pointerleave', clearQuickAction)
-    container.addEventListener('scroll', clearQuickAction, { passive: true })
-    document.addEventListener('pointermove', clearOutsideContainer, true)
-    const resizeObserver = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(clearQuickAction)
-    resizeObserver?.observe(container)
-    return () => {
-      container.removeEventListener('pointermove', onPointerMove)
-      container.removeEventListener('pointerleave', clearQuickAction)
-      container.removeEventListener('scroll', clearQuickAction)
-      document.removeEventListener('pointermove', clearOutsideContainer, true)
-      resizeObserver?.disconnect()
-    }
+    const clearOutside = (e: PointerEvent) => { if (!(e.target instanceof Node) || !container.contains(e.target)) clear() }
+    container.addEventListener('pointermove', onPointerMove); container.addEventListener('pointerleave', clear); container.addEventListener('scroll', clear, { passive: true })
+    document.addEventListener('pointermove', clearOutside, true)
+    const ro = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(clear)
+    ro?.observe(container)
+    return () => { container.removeEventListener('pointermove', onPointerMove); container.removeEventListener('pointerleave', clear); container.removeEventListener('scroll', clear); document.removeEventListener('pointermove', clearOutside, true); ro?.disconnect() }
   }, [containerRef, draft, editor, enableBlockComments, preparing])
 
   const submitDraft = async () => {
-    if (!draft || !draft.body.trim()) return
-    setDraft((current) => current ? { ...current, submitting: true } : current)
+    if (!draft?.body.trim()) return
+    setDraft((c) => c ? { ...c, submitting: true } : c)
     try {
       const created = await onCreate({ target, body: draft.body.trim(), anchor: draft.anchor })
-      setExpandedKeys((current) => new Set(current).add(documentCommentGroupKey(created)))
+      setExpandedKeys((c) => new Set(c).add(documentReviewAnchorKey(created.anchor)))
       setDraft(null)
     } catch (error) {
       console.error('Failed to create text resource review comment', { target, error })
       toast.error(withErrorLogID(t('editor.review.createFailed'), error))
-      setDraft((current) => current ? { ...current, submitting: false } : current)
+      setDraft((c) => c ? { ...c, submitting: false } : c)
     }
   }
 
-  const targets = new Map(portalTargets.map((target) => [target.key, target.element]))
+  const wrapAction = <T,>(action: 'update' | 'delete', fn: () => Promise<T>, commentID: string) => fn().catch((error) => {
+    console.error(`Failed to ${action} text resource review comment`, { target, resourceLabel, commentID, error })
+    toast.error(withErrorLogID(t(action === 'update' ? 'editor.review.updateFailed' : 'editor.review.deleteFailed'), error))
+    throw error
+  })
 
+  const targetMap = new Map(portalTargets.map((item) => [item.key, item.element]))
   return (
     <>
       {quickAction && (
         <button
-          type="button"
-          data-document-review-quick-action
+          type="button" data-document-review-quick-action style={{ top: quickAction.top, left: quickAction.left }}
+          aria-label={t('editor.review.commentCurrentLine')} disabled={preparing}
+          onPointerDown={(e) => e.preventDefault()} onClick={() => void startDraft(quickAction.range)}
           className="absolute z-20 flex h-6 w-7 items-center justify-center rounded-md border-0 bg-transparent p-0 text-[var(--nova-text-faint)] shadow-none outline-none transition-[color,background-color,transform] hover:bg-[var(--nova-hover)] hover:text-[var(--nova-text)] focus-visible:bg-[var(--nova-hover)] focus-visible:text-[var(--nova-text)] active:scale-95 disabled:cursor-wait disabled:opacity-70"
-          style={{ top: quickAction.top, left: quickAction.left }}
-          aria-label={t('editor.review.commentCurrentLine')}
-          disabled={preparing}
-          onPointerDown={(event) => event.preventDefault()}
-          onClick={() => { void startDraft(quickAction.range) }}
         >
           {preparing ? <Loader2 className="size-3.5 animate-spin" /> : <Plus className="size-4" />}
         </button>
       )}
       {groups.map((group) => {
-        if (!group.showWidget) return null
-        const target = targets.get(group.key)
-        if (!target) return null
+        const host = group.showWidget ? targetMap.get(group.key) : undefined
+        if (!host) return null
         return createPortal(
           <div className="nova-document-review-thread-anchor">
             <InlineCommentThread
               comments={group.comments}
               quote={group.outdated ? group.quote : undefined}
-              anchorLabel={group.outdated ? t('editor.review.outdated') : t('editor.review.comment')}
+              anchorLabel={t(group.outdated ? 'editor.review.outdated' : 'editor.review.comment')}
               anchorDescription={group.outdated ? t('editor.review.historicalDescription') : undefined}
-              draft={group.draft ? {
-                body: group.draft.body,
-                submitting: group.draft.submitting,
-                onChange: (body) => setDraft((current) => current ? { ...current, body } : current),
-                onSubmit: () => { void submitDraft() },
-                onCancel: () => setDraft(null),
-              } : undefined}
-              onUpdate={async (comment, body) => {
-                try { await onUpdate(comment, body) } catch (error) {
-                  console.error('Failed to update text resource review comment', { target, resourceLabel, commentID: comment.id, error })
-                  toast.error(withErrorLogID(t('editor.review.updateFailed'), error))
-                  throw error
-                }
-              }}
-              onDelete={async (comment) => {
-                try { await onDelete(comment) } catch (error) {
-                  console.error('Failed to delete text resource review comment', { target, resourceLabel, commentID: comment.id, error })
-                  toast.error(withErrorLogID(t('editor.review.deleteFailed'), error))
-                  throw error
-                }
-              }}
-              onCollapse={!group.outdated && !group.draft ? () => {
-                setExpandedKeys((current) => {
-                  if (!current.has(group.key)) return current
-                  const next = new Set(current)
-                  next.delete(group.key)
-                  return next
-                })
-              } : undefined}
+              draft={group.draft ? { body: group.draft.body, submitting: group.draft.submitting, onChange: (body) => setDraft((c) => c ? { ...c, body } : c), onSubmit: () => void submitDraft(), onCancel: () => setDraft(null) } : undefined}
+              onUpdate={async (comment, body) => { await wrapAction('update', () => onUpdate(comment, body), comment.id) }}
+              onDelete={async (comment) => { await wrapAction('delete', () => onDelete(comment), comment.id) }}
+              onCollapse={!group.outdated && !group.draft ? () => setExpandedKeys((cur) => { if (!cur.has(group.key)) return cur; const next = new Set(cur); next.delete(group.key); return next }) : undefined}
             />
           </div>,
-          target,
+          host,
           group.key,
         )
       })}
@@ -391,91 +333,20 @@ export const DocumentReviewAnnotations = forwardRef<DocumentReviewAnnotationsHan
   )
 })
 
-function buildGroups(
-  editor: Editor,
-  comments: DocumentReviewComment[],
-  draft: DraftComment | null,
-  expandedKeys: ReadonlySet<string>,
-  anchorAdapter: DocumentReviewAnchorAdapter,
-): AnnotationGroup[] {
-  const groups = new Map<string, AnnotationGroup>()
+function buildGroups(editor: Editor, comments: DocumentReviewComment[], draft: DraftComment | null, expandedKeys: ReadonlySet<string>, adapter: DocumentReviewAnchorAdapter): AnnotationGroup[] {
+  const groups = new Map<string, AnnotationGroup>(), pluginDecos = documentReviewPluginKey.getState(editor.state)
   for (const comment of comments) {
-    const key = documentCommentGroupKey(comment)
-    const mappedRange = mappedCommentRange(editor, key, anchorAdapter.coordinateSpace)
-    const resolvedRange = mappedRange ?? anchorAdapter.resolveRange(editor, comment.anchor)
-    const from = resolvedRange?.from ?? 0
-    const to = resolvedRange?.to ?? 0
-    const displayQuote = comment.anchor.display_quote || comment.anchor.quote
-    const visibleQuote = from > 0 && to > from && to <= editor.state.doc.content.size
-      ? editor.state.doc.textBetween(from, to, '\n').trim()
-      : ''
-    const validRange = Boolean(displayQuote.trim()) && visibleQuote === displayQuote.trim()
-    const existing = groups.get(key)
-    if (existing) {
-      existing.comments.push(comment)
-      continue
-    }
+    const key = documentReviewAnchorKey(comment.anchor), existing = groups.get(key)
+    if (existing) { existing.comments.push(comment); continue }
+    const hits = pluginDecos?.find(0, editor.state.doc.content.size, (s) => Array.isArray(s.documentReviewKeys) && s.documentReviewKeys.includes(key) && s.documentReviewCoordinateSpace === adapter.coordinateSpace && s.kind === 'highlight').filter((d) => d.to > d.from) ?? []
+    const mapped = hits.length ? { from: Math.min(...hits.map((d) => d.from)), to: Math.max(...hits.map((d) => d.to)) } : adapter.resolveRange(editor, comment.anchor)
+    const from = mapped?.from ?? 0, to = mapped?.to ?? 0, quote = comment.anchor.display_quote || comment.anchor.quote
+    const valid = Boolean(quote.trim()) && from > 0 && to > from && to <= editor.state.doc.content.size && editor.state.doc.textBetween(from, to, '\n').trim() === quote.trim()
     groups.set(key, {
-      key,
-      comments: [comment],
-      quote: displayQuote,
-      outdated: !validRange,
-      showWidget: !validRange || expandedKeys.has(key),
-      range: {
-        from: validRange ? from : 0,
-        to: validRange ? to : 0,
-        widgetPos: validRange ? commentWidgetPosition(editor.state.doc, to) : editor.state.doc.content.size,
-        kind: comment.anchor.kind,
-        displayQuote,
-      },
+      key, comments: [comment], quote, outdated: !valid, showWidget: !valid || expandedKeys.has(key),
+      range: { from: valid ? from : 0, to: valid ? to : 0, widgetPos: valid ? commentWidgetPosition(editor.state.doc, to) : editor.state.doc.content.size, kind: comment.anchor.kind, displayQuote: quote },
     })
   }
-  if (draft) {
-    groups.set(draft.key, { key: draft.key, range: draft, comments: [], quote: draft.displayQuote, outdated: false, showWidget: true, draft })
-  }
-  return [...groups.values()].sort((left, right) => left.range.widgetPos - right.range.widgetPos || left.key.localeCompare(right.key))
-}
-
-function documentCommentGroupKey(comment: DocumentReviewComment): string {
-  return documentReviewAnchorKey(comment.anchor)
-}
-
-function mappedCommentRange(editor: Editor, key: string, coordinateSpace: string): { from: number; to: number } | null {
-  const decorations = documentReviewPluginKey.getState(editor.state)?.find(
-    0,
-    editor.state.doc.content.size,
-    (spec) => Array.isArray(spec.documentReviewKeys)
-      && spec.documentReviewKeys.includes(key)
-      && spec.documentReviewCoordinateSpace === coordinateSpace
-      && spec.kind === 'highlight',
-  )
-  const highlights = decorations?.filter((decoration) => decoration.to > decoration.from) ?? []
-  if (!highlights.length) return null
-  return {
-    from: Math.min(...highlights.map((highlight) => highlight.from)),
-    to: Math.max(...highlights.map((highlight) => highlight.to)),
-  }
-}
-
-function alignCommentThreads(editor: Editor, targets: DocumentReviewPortalTarget[]): void {
-  const highlights = Array.from(editor.view.dom.querySelectorAll<HTMLElement>('[data-document-review-keys]'))
-  const highlightByKey = new Map<string, HTMLElement>()
-  for (const highlight of highlights) {
-    for (const key of documentReviewKeysFromElement(highlight)) {
-      if (!highlightByKey.has(key)) highlightByKey.set(key, highlight)
-    }
-  }
-  for (const target of targets) {
-    const highlight = highlightByKey.get(target.key)
-    if (!highlight) {
-      target.element.style.setProperty('--nova-document-review-anchor-offset', '0px')
-      continue
-    }
-    const highlightRect = highlight.getClientRects()[0] ?? highlight.getBoundingClientRect()
-    const targetRect = target.element.getBoundingClientRect()
-    const minimumThreadWidth = Math.min(288, targetRect.width)
-    const maximumOffset = Math.max(0, targetRect.width - minimumThreadWidth)
-    const offset = Math.max(0, Math.min(maximumOffset, highlightRect.left - targetRect.left))
-    target.element.style.setProperty('--nova-document-review-anchor-offset', `${offset}px`)
-  }
+  if (draft) groups.set(draft.key, { key: draft.key, range: draft, comments: [], quote: draft.displayQuote, outdated: false, showWidget: true, draft })
+  return [...groups.values()].sort((a, b) => a.range.widgetPos - b.range.widgetPos || a.key.localeCompare(b.key))
 }

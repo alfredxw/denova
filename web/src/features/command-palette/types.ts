@@ -2,18 +2,8 @@ import type { ReactNode } from 'react'
 import type { InteractiveSubmode } from '@/features/interactive/types'
 
 export type CommandPaletteScope = 'all' | 'commands' | 'lore' | 'content' | 'navigate'
-
 export type CommandPaletteEntryScope = Exclude<CommandPaletteScope, 'all'>
-
-export type CommandPaletteGroupId =
-  | 'recent'
-  | 'actions'
-  | 'chapters'
-  | 'lore'
-  | 'stories'
-  | 'routes'
-  | 'books'
-  | 'settings'
+export type CommandPaletteGroupId = 'recent' | 'actions' | 'chapters' | 'lore' | 'stories' | 'routes' | 'books' | 'settings'
 
 export interface CommandPaletteEntry {
   id: string

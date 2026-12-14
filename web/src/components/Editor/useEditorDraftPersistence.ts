@@ -11,7 +11,7 @@ import {
   useAutoSaveQueue,
   WorkspaceFileRevisionConflictError,
 } from '@/hooks/useAutoSave'
-import type { SaveStatus } from './EditorSaveStatus'
+import type { SaveStatus } from './EditorToolbar'
 
 export type EditorFlushHandler = () => Promise<boolean>
 

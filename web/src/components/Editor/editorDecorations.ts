@@ -1,219 +1,260 @@
 import { Extension } from '@tiptap/core'
 import type { Editor } from '@tiptap/react'
 import type { Node as ProseMirrorNode } from '@tiptap/pm/model'
-import { Plugin, PluginKey, TextSelection as PmTextSelection } from '@tiptap/pm/state'
-import { Decoration, DecorationSet } from '@tiptap/pm/view'
+import { Plugin, PluginKey, TextSelection as PmTextSelection, type Transaction } from '@tiptap/pm/state'
+import { Decoration, DecorationSet, type EditorView } from '@tiptap/pm/view'
+import { LORE_LENS_ATTR, LORE_LENS_CLASS, type LoreEntityMatcher } from '@/features/lore/lore-entity-matcher'
+import { findDialogueHighlightRanges } from '@/lib/dialogue-highlight'
 
-import { createDialogueHighlightPlugin } from './editorDialogueDecorations'
-import { createLoreLensPlugin, loreLensPluginKey } from './editorLoreLensDecorations'
-import type { LoreEntityMatcher } from '@/features/lore/lore-entity-matcher'
+export interface SearchState { query: string; index: number; useRegex: boolean }
+export interface SearchMatch { from: number; to: number }
 
-export { loreLensPluginKey }
-
-export interface SearchState {
-  query: string
-  index: number
-  useRegex: boolean
-}
-
-export interface SearchMatch {
-  from: number
-  to: number
-}
+interface IncrementalState { decorations: DecorationSet; complete: boolean; signature: string }
+interface IncrementalMeta { rebuild?: boolean; completed?: { document: ProseMirrorNode; signature: string; decorations: DecorationSet } }
+interface DocRange { from: number; to: number }
 
 export const searchPluginKey = new PluginKey<DecorationSet>('nova-search-highlight')
+export const dialogueHighlightPluginKey = new PluginKey<IncrementalState>('nova-editor-dialogue-highlight')
+export const loreLensPluginKey = new PluginKey<IncrementalState>('nova-editor-lore-lens')
 
-/** 创建编辑器搜索高亮扩展，使用 ProseMirror Decoration 标记匹配项。 */
+const DEFERRED_REBUILD_MIN_SIZE = 32 * 1024
+const EXCLUDED_BLOCKS = new Set(['codeBlock'])
+const EXCLUDED_MARKS = new Set(['code', 'link'])
+
+/** Highlight search matches in ProseMirror decorations. */
 export function createSearchHighlightExtension(searchStateRef: { current: SearchState }) {
   return Extension.create({
     name: 'novaSearchHighlight',
-
-    addProseMirrorPlugins() {
-      return [
-        new Plugin<DecorationSet>({
-          key: searchPluginKey,
-          state: {
-            init: (_, state) => createSearchDecorations(state.doc, searchStateRef.current),
-            apply: (tr, previousDecorations, _oldState, newState) => {
-              if (tr.docChanged || tr.getMeta(searchPluginKey)) {
-                return createSearchDecorations(newState.doc, searchStateRef.current)
-              }
-              return previousDecorations.map(tr.mapping, tr.doc)
-            },
-          },
-          props: {
-            decorations: (state) => searchPluginKey.getState(state) ?? DecorationSet.empty,
-          },
-        }),
-      ]
-    },
+    addProseMirrorPlugins: () => [new Plugin<DecorationSet>({
+      key: searchPluginKey,
+      state: {
+        init: (_, s) => createSearchDecorations(s.doc, searchStateRef.current),
+        apply: (tr, prev, _o, next) => tr.docChanged || tr.getMeta(searchPluginKey) ? createSearchDecorations(next.doc, searchStateRef.current) : prev.map(tr.mapping, tr.doc),
+      },
+      props: { decorations: (s) => searchPluginKey.getState(s) ?? DecorationSet.empty },
+    })],
   })
 }
 
-/** 创建编辑器对白高亮扩展，不改变正文内容，仅用 Decoration 标记可视样式。 */
+/** Non-destructive incremental dialogue highlight overlay. */
 export function createDialogueHighlightExtension() {
+  const push = (text: string, pos: number, out: Decoration[]) => {
+    for (const r of findDialogueHighlightRanges(text)) out.push(Decoration.inline(pos + r.from, pos + r.to, { class: 'nova-editor-dialogue-highlight' }))
+  }
   return Extension.create({
     name: 'novaEditorDialogueHighlight',
-
-    addProseMirrorPlugins() {
-      return [
-        createDialogueHighlightPlugin(),
-      ]
-    },
+    addProseMirrorPlugins: () => [createIncrementalDecorationPlugin({
+      key: dialogueHighlightPluginKey,
+      getSource: () => ({ signature: 'dialogue' }),
+      appendNode: (node, pos, _src, out) => {
+        if (node.isText && node.text) push(node.text, pos, out)
+        else node.descendants((d, rel) => { if (d.isText && d.text) push(d.text, pos + 1 + rel, out) })
+      },
+      collectRange: (doc, range, _src, out) => doc.nodesBetween(range.from, range.to, (n, p) => { if (n.isText && n.text) push(n.text, p, out) }),
+    })],
   })
 }
 
-/** 创建正文资料库实体透视扩展，仅在装饰层标注已启用资料，绝不修改 Markdown 正文。 */
+/** Non-destructive incremental Lore entity overlay; defers rebuilds during CJK IME composition. */
 export function createLoreLensExtension(matcherRef: { current: LoreEntityMatcher | null }) {
+  const visit = (node: ProseMirrorNode, pos: number, matcher: LoreEntityMatcher, out: Decoration[]): boolean => {
+    if (EXCLUDED_BLOCKS.has(node.type.name)) return false
+    if (!node.isTextblock) return true
+    const seen = new Set<string>()
+    node.forEach((child, offset) => {
+      if (!child.isText || !child.text || child.marks.some((m) => EXCLUDED_MARKS.has(m.type.name))) return
+      for (const m of matcher.findMatches(child.text, seen)) {
+        out.push(Decoration.inline(pos + 1 + offset + m.from, pos + 1 + offset + m.to, { class: LORE_LENS_CLASS, [LORE_LENS_ATTR]: m.itemId }))
+      }
+    })
+    return false
+  }
   return Extension.create({
     name: 'novaEditorLoreLens',
+    addProseMirrorPlugins: () => [createIncrementalDecorationPlugin<LoreEntityMatcher>({
+      key: loreLensPluginKey,
+      deferDuringComposition: true,
+      getSource: () => (matcherRef.current?.hasTerms ? matcherRef.current : null),
+      appendNode: (node, pos, matcher, out) => { if (visit(node, pos, matcher, out)) node.descendants((d, rel) => visit(d, pos + 1 + rel, matcher, out)) },
+      collectRange: (doc, range, matcher, out) => doc.nodesBetween(range.from, range.to, (n, p) => visit(n, p, matcher, out)),
+    })],
+  })
+}
 
-    addProseMirrorPlugins() {
-      return [
-        createLoreLensPlugin(matcherRef),
-      ]
+function createIncrementalDecorationPlugin<TSource extends { signature: string }>(opts: {
+  key: PluginKey<IncrementalState>
+  getSource: () => TSource | null
+  deferDuringComposition?: boolean
+  appendNode: (node: ProseMirrorNode, pos: number, source: TSource, out: Decoration[]) => void
+  collectRange: (doc: ProseMirrorNode, range: DocRange, source: TSource, out: Decoration[]) => void
+}) {
+  let composing = false
+  return new Plugin<IncrementalState>({
+    key: opts.key,
+    state: {
+      init: () => { const src = opts.getSource(); return { decorations: DecorationSet.empty, complete: !src, signature: src?.signature ?? '' } },
+      apply: (tr, prev, _o, next) => {
+        const meta = tr.getMeta(opts.key) as IncrementalMeta | undefined
+        const src = opts.getSource()
+        const sig = src?.signature ?? ''
+        if (meta?.completed) return meta.completed.document === next.doc && meta.completed.signature === sig ? { decorations: meta.completed.decorations, complete: true, signature: sig } : prev
+        if (meta?.rebuild) return src ? { decorations: DecorationSet.empty, complete: false, signature: sig } : { decorations: DecorationSet.empty, complete: true, signature: '' }
+        if (!src) return prev.decorations === DecorationSet.empty && prev.complete && prev.signature === '' ? prev : { decorations: DecorationSet.empty, complete: true, signature: '' }
+        if (prev.signature !== sig) return { decorations: DecorationSet.empty, complete: false, signature: sig }
+        if (!tr.docChanged) return prev
+
+        const mapped = prev.decorations.map(tr.mapping, tr.doc)
+        if ((opts.deferDuringComposition && composing) || !prev.complete) return { decorations: mapped, complete: false, signature: sig }
+        const ranges = changedTextblockRanges(tr, next.doc)
+        let decorations = ranges.reduce((set, r) => set.remove(set.find(r.from, r.to)), mapped)
+        const changed = ranges.reduce((sum, r) => sum + r.to - r.from, 0)
+        if (changed >= DEFERRED_REBUILD_MIN_SIZE && changed >= next.doc.content.size / 4) return { decorations, complete: false, signature: sig }
+        for (const r of ranges) {
+          const additions: Decoration[] = []
+          opts.collectRange(next.doc, r, src, additions)
+          if (additions.length) decorations = decorations.add(next.doc, additions)
+        }
+        return { decorations, complete: true, signature: sig }
+      },
+    },
+    props: {
+      decorations: (s) => opts.key.getState(s)?.decorations ?? DecorationSet.empty,
+      ...(opts.deferDuringComposition ? {
+        handleDOMEvents: {
+          compositionstart: () => { composing = true; return false },
+          compositionend: (view) => {
+            composing = false
+            const st = opts.key.getState(view.state)
+            if (st && !st.complete && opts.getSource()) view.dispatch(view.state.tr.setMeta(opts.key, { rebuild: true } satisfies IncrementalMeta).setMeta('addToHistory', false))
+            return false
+          },
+        },
+      } : {}),
+    },
+    view: (view) => {
+      let buildDoc: ProseMirrorNode | null = null, buildSig = '', cancel: (() => void) | null = null
+      const stop = () => { cancel?.(); cancel = null; buildDoc = null; buildSig = '' }
+      const ensureComplete = (v: EditorView) => {
+        const src = opts.getSource()
+        if (!src || opts.key.getState(v.state)?.complete || (opts.deferDuringComposition && v.composing)) { stop(); return }
+        const doc = v.state.doc
+        if (buildDoc === doc && buildSig === src.signature) return
+        stop(); buildDoc = doc; buildSig = src.signature
+        let idx = 0, offset = 0, cancelled = false, decorations = DecorationSet.empty, cancelSlice: (() => void) | null = null
+        const schedule = (cb: (d?: IdleDeadline) => void) => typeof window.requestIdleCallback === 'function'
+          ? ((id) => () => window.cancelIdleCallback(id))(window.requestIdleCallback(cb))
+          : ((id) => () => window.cancelAnimationFrame(id))(window.requestAnimationFrame(() => cb()))
+        const run = (deadline?: IdleDeadline) => {
+          cancelSlice = null
+          const out: Decoration[] = []
+          for (let n = 0; idx < doc.childCount && n < (deadline ? Infinity : 32) && (n === 0 || !deadline || deadline.timeRemaining() > 1); n++) {
+            const child = doc.child(idx++)
+            opts.appendNode(child, offset, src, out)
+            offset += child.nodeSize
+          }
+          if (out.length) decorations = decorations.add(doc, out)
+          if (cancelled) return
+          if (idx < doc.childCount) { cancelSlice = schedule(run); return }
+          if (buildDoc !== doc || buildSig !== src.signature || v.state.doc !== doc || opts.getSource()?.signature !== src.signature) return
+          buildDoc = null; buildSig = ''; cancel = null
+          v.dispatch(v.state.tr.setMeta(opts.key, { completed: { document: doc, signature: src.signature, decorations } } satisfies IncrementalMeta).setMeta('addToHistory', false))
+        }
+        cancelSlice = schedule(run)
+        cancel = () => { cancelled = true; cancelSlice?.(); cancelSlice = null }
+      }
+      ensureComplete(view)
+      return { update: ensureComplete, destroy: stop }
     },
   })
 }
 
-function createSearchDecorations(doc: ProseMirrorNode, searchState: SearchState) {
-  const matches = findSearchMatchesInDoc(doc, searchState.query, searchState.useRegex)
-  if (matches.length === 0) return DecorationSet.empty
-
-  const currentIndex = clampIndex(searchState.index, matches.length)
-  const decorations = matches.map((match, index) =>
-    Decoration.inline(match.from, match.to, {
-      class: index === currentIndex ? 'nova-search-match nova-search-current' : 'nova-search-match',
-    }),
-  )
-  return DecorationSet.create(doc, decorations)
+function changedTextblockRanges(tr: Transaction, doc: ProseMirrorNode): DocRange[] {
+  const clamp = (p: number) => Math.max(0, Math.min(doc.content.size, p))
+  const blockNear = (pos: number, dir: -1 | 1): DocRange | null => {
+    for (const c of [pos, pos + dir, pos - dir]) {
+      if (c < 0 || c > doc.content.size) continue
+      const r = doc.resolve(c)
+      for (let d = r.depth; d > 0; d -= 1) if (r.node(d).isTextblock) return { from: r.start(d), to: r.end(d) }
+    }
+    return null
+  }
+  const ranges: DocRange[] = []
+  tr.mapping.maps.forEach((stepMap, i) => stepMap.forEach((_of, _ot, nf, nt) => {
+    const rem = tr.mapping.slice(i + 1)
+    const a = clamp(Math.min(rem.map(nf, -1), rem.map(nt, 1))), b = clamp(Math.max(rem.map(nf, -1), rem.map(nt, 1)))
+    ranges.push({ from: blockNear(a, 1)?.from ?? a, to: blockNear(b, -1)?.to ?? Math.max(a, b) })
+  }))
+  const merged: DocRange[] = []
+  for (const r of ranges.filter((x) => x.to >= x.from).sort((a, b) => a.from - b.from)) {
+    const prev = merged.at(-1)
+    if (!prev || r.from > prev.to) merged.push({ ...r }); else prev.to = Math.max(prev.to, r.to)
+  }
+  return merged
 }
 
-export function findSearchMatches(editor: Editor, query: string, useRegex = false): SearchMatch[] {
-  return findSearchMatchesInDoc(editor.state.doc, query, useRegex)
-}
+const compileSearchRegex = (q: string) => { try { return q.trim() ? new RegExp(q.trim(), 'gi') : null } catch { return null } }
 
 function findSearchMatchesInDoc(doc: ProseMirrorNode, query: string, useRegex: boolean): SearchMatch[] {
-  const trimmedQuery = query.trim()
-  if (!trimmedQuery) return []
-
-  let regex: RegExp | null = null
-  if (useRegex) {
-    try {
-      regex = new RegExp(trimmedQuery, 'gi')
-    } catch {
-      return []
-    }
-  }
-
+  const trimmed = query.trim()
+  if (!trimmed) return []
+  const regex = useRegex ? compileSearchRegex(trimmed) : null
+  if (useRegex && !regex) return []
+  const lower = trimmed.toLowerCase()
   const matches: SearchMatch[] = []
   doc.descendants((node, pos) => {
     if (!node.isText || !node.text) return
-
     if (regex) {
       regex.lastIndex = 0
-      let match: RegExpExecArray | null
-      while ((match = regex.exec(node.text)) !== null) {
-        if (match[0].length === 0) {
-          regex.lastIndex++
-          continue
-        }
-        matches.push({
-          from: pos + match.index,
-          to: pos + match.index + match[0].length,
-        })
+      for (let m = regex.exec(node.text); m; m = regex.exec(node.text)) {
+        if (!m[0].length) { regex.lastIndex++; continue }
+        matches.push({ from: pos + m.index, to: pos + m.index + m[0].length })
       }
-    } else {
-      const lowerText = node.text.toLowerCase()
-      const lowerQuery = trimmedQuery.toLowerCase()
-      let searchFrom = 0
-      while (searchFrom < lowerText.length) {
-        const index = lowerText.indexOf(lowerQuery, searchFrom)
-        if (index === -1) break
-        matches.push({
-          from: pos + index,
-          to: pos + index + lowerQuery.length,
-        })
-        searchFrom = index + lowerQuery.length
-      }
+      return
+    }
+    const text = node.text.toLowerCase()
+    for (let idx = text.indexOf(lower); idx !== -1; idx = text.indexOf(lower, idx + lower.length)) {
+      matches.push({ from: pos + idx, to: pos + idx + lower.length })
     }
   })
   return matches
 }
 
+function createSearchDecorations(doc: ProseMirrorNode, state: SearchState) {
+  const matches = findSearchMatchesInDoc(doc, state.query, state.useRegex)
+  if (!matches.length) return DecorationSet.empty
+  const cur = clampIndex(state.index, matches.length)
+  return DecorationSet.create(doc, matches.map((m, i) => Decoration.inline(m.from, m.to, { class: i === cur ? 'nova-search-match nova-search-current' : 'nova-search-match' })))
+}
+
+export const findSearchMatches = (editor: Editor, query: string, useRegex = false) => findSearchMatchesInDoc(editor.state.doc, query, useRegex)
+export const clampIndex = (index: number, length: number) => ((index % length) + length) % length
+
 export function selectSearchMatch(editor: Editor, match: SearchMatch) {
-  const selection = PmTextSelection.create(editor.state.doc, match.from, match.to)
-  editor.view.dispatch(editor.state.tr.setSelection(selection).scrollIntoView())
-  // 额外使用 DOM scrollIntoView 确保 scroll-margin-top 生效（避免被 sticky 搜索栏遮挡）
-  requestAnimationFrame(() => {
-    const el = editor.view.dom.querySelector('.nova-search-current') as HTMLElement | null
-    el?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
-  })
+  editor.view.dispatch(editor.state.tr.setSelection(PmTextSelection.create(editor.state.doc, match.from, match.to)).scrollIntoView())
+  requestAnimationFrame(() => (editor.view.dom.querySelector('.nova-search-current') as HTMLElement | null)?.scrollIntoView({ block: 'nearest', behavior: 'smooth' }))
 }
 
-/** 编译搜索正则；无效正则返回 null。 */
-function compileSearchRegex(query: string): RegExp | null {
-  const trimmed = query.trim()
-  if (!trimmed) return null
-  try {
-    return new RegExp(trimmed, 'gi')
-  } catch {
-    return null
-  }
+const buildReplacement = (matched: string, query: string, replacement: string, useRegex: boolean) => {
+  const regex = useRegex ? compileSearchRegex(query) : null
+  return regex ? matched.replace(regex, replacement) : replacement
 }
 
-/** 根据匹配文本和替换模板生成最终替换文本（正则模式下支持 $1 等捕获组引用）。 */
-function buildReplacementText(matchedText: string, query: string, replacement: string, useRegex: boolean): string {
-  if (!useRegex) return replacement
-  const regex = compileSearchRegex(query)
-  if (!regex) return replacement
-  regex.lastIndex = 0
-  return matchedText.replace(regex, replacement)
-}
-
-/** 替换当前选中的匹配项，返回是否执行了替换。 */
-export function replaceCurrentSearchMatch(
-  editor: Editor,
-  query: string,
-  replacement: string,
-  useRegex: boolean,
-  currentIndex: number,
-): boolean {
+export function replaceCurrentSearchMatch(editor: Editor, query: string, replacement: string, useRegex: boolean, currentIndex: number): boolean {
   const matches = findSearchMatches(editor, query, useRegex)
-  if (matches.length === 0) return false
-
-  const index = clampIndex(currentIndex, matches.length)
-  const match = matches[index]
-  const matchedText = editor.state.doc.textBetween(match.from, match.to)
-  const newText = buildReplacementText(matchedText, query, replacement, useRegex)
-
-  const tr = editor.state.tr
-  tr.replaceRangeWith(match.from, match.to, editor.state.schema.text(newText))
-  editor.view.dispatch(tr)
+  if (!matches.length) return false
+  const m = matches[clampIndex(currentIndex, matches.length)]
+  editor.view.dispatch(editor.state.tr.replaceRangeWith(m.from, m.to, editor.state.schema.text(buildReplacement(editor.state.doc.textBetween(m.from, m.to), query, replacement, useRegex))))
   return true
 }
 
-/** 批量替换所有匹配项，返回替换数量。从后向前替换以避免位置偏移。 */
-export function replaceAllSearchMatches(
-  editor: Editor,
-  query: string,
-  replacement: string,
-  useRegex: boolean,
-): number {
+export function replaceAllSearchMatches(editor: Editor, query: string, replacement: string, useRegex: boolean): number {
   const matches = findSearchMatches(editor, query, useRegex)
-  if (matches.length === 0) return 0
-
+  if (!matches.length) return 0
   const tr = editor.state.tr
   for (let i = matches.length - 1; i >= 0; i--) {
-    const match = matches[i]
-    const matchedText = editor.state.doc.textBetween(match.from, match.to)
-    const newText = buildReplacementText(matchedText, query, replacement, useRegex)
-    tr.replaceRangeWith(match.from, match.to, editor.state.schema.text(newText))
+    const m = matches[i]
+    tr.replaceRangeWith(m.from, m.to, editor.state.schema.text(buildReplacement(editor.state.doc.textBetween(m.from, m.to), query, replacement, useRegex)))
   }
   editor.view.dispatch(tr)
   return matches.length
-}
-
-export function clampIndex(index: number, length: number) {
-  return ((index % length) + length) % length
 }

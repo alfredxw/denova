@@ -5,7 +5,6 @@ import type { Setup } from './RuntimeSetup'
 
 export interface GameChoice { id: string; name: string; manifest?: Manifest; releaseId?: string }
 
-/** New-story preferences and navigation only. Saves own their immutable game bindings. */
 export interface GameStoryContextValue {
   projectId: string
   creating: boolean
