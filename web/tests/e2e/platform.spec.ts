@@ -45,58 +45,48 @@ async function navigate(page: Page, name: string) {
   await page.getByLabel('工作台侧边栏').getByRole('button', { name: name === '扩展' ? '资源中心' : name, exact: true }).click()
 }
 
-for (const language of ['zh-CN'] as const) {
-  test(`offers neutral plugin and game initialization in ${language}`, async ({ page, request }) => {
-    const chinese = language === 'zh-CN'
-    const theme = chinese ? 'dark' : 'light'
-    await request.patch('/api/settings', { data: { layer: 'user', changes: { language, theme } } })
-    await page.addInitScript(() => localStorage.setItem('nova:mode', 'extensions'))
-    await page.route('**/api/platform/manage/catalog', route => route.fulfill({ json: [] }))
-    await page.goto('/')
-    const createLabel = chinese ? '创建扩展' : 'Create extension'
-    const addLabel = chinese ? '添加资源' : 'Add resources'
-    const templateLabel = chinese ? '模板' : 'Template'
-    await expect(page.getByRole('button', { name: addLabel, exact: true })).toHaveCount(1)
-    await page.getByRole('button', { name: addLabel, exact: true }).click()
-    await expect(page.getByRole('dialog', { name: addLabel, exact: true })).toBeVisible()
-    await page.keyboard.press('Escape')
-    for (const width of [1440, 390]) {
-      await page.setViewportSize({ width, height: 900 })
-      for (const kind of ['plugin', 'game'] as const) {
-        await page.getByRole('button', { name: chinese ? '开发扩展' : 'Develop extensions', exact: true }).click()
-        const label = chinese ? (kind === 'game' ? '创建游戏' : '创建插件') : (kind === 'game' ? 'Create game' : 'Create plugin')
-        await page.getByRole('menuitem', { name: label, exact: true }).click()
-        const create = page.getByRole('dialog', { name: createLabel })
-        await expect(create.getByLabel(templateLabel, { exact: true })).toHaveCount(0)
-        const types = create.getByRole('radiogroup', { name: chinese ? '扩展类型' : 'Extension type', exact: true })
-        const plugin = types.getByRole('radio', { name: chinese ? '插件' : 'Plugin', exact: true })
-        const game = types.getByRole('radio', { name: chinese ? '游戏' : 'Game', exact: true })
-        await expect(kind === 'game' ? game : plugin).toBeChecked()
-        await game.click()
-        await game.click()
-        await expect(game).toBeChecked()
-        await expect(plugin).not.toBeChecked()
-        const name = create.getByLabel(chinese ? '扩展名称' : 'Extension name')
-        await name.fill(width === 390 ? 'A long example project name '.repeat(8) : '')
-        const bounds = (await create.boundingBox())!
-        expect(bounds.x).toBeGreaterThanOrEqual(0)
-        expect(bounds.x + bounds.width).toBeLessThanOrEqual(width)
-        const pluginBounds = (await plugin.boundingBox())!
-        const gameBounds = (await game.boundingBox())!
-        expect(pluginBounds.y).toBe(gameBounds.y)
-        expect(pluginBounds.x + pluginBounds.width).toBeLessThanOrEqual(gameBounds.x)
-        await page.keyboard.press('Escape')
-      }
+test('offers neutral plugin and game initialization in zh-CN', async ({ page, request }) => {
+  await request.patch('/api/settings', { data: { layer: 'user', changes: { language: 'zh-CN', theme: 'dark' } } })
+  await page.addInitScript(() => localStorage.setItem('nova:mode', 'extensions'))
+  await page.route('**/api/platform/manage/catalog', route => route.fulfill({ json: [] }))
+  await page.goto('/')
+  await expect(page.getByRole('button', { name: '添加资源', exact: true })).toHaveCount(1)
+  await page.getByRole('button', { name: '添加资源', exact: true }).click()
+  await expect(page.getByRole('dialog', { name: '添加资源', exact: true })).toBeVisible()
+  await page.keyboard.press('Escape')
+  for (const width of [1440, 390]) {
+    await page.setViewportSize({ width, height: 900 })
+    for (const kind of ['plugin', 'game'] as const) {
+      await page.getByRole('button', { name: '开发扩展', exact: true }).click()
+      await page.getByRole('menuitem', { name: kind === 'game' ? '创建游戏' : '创建插件', exact: true }).click()
+      const create = page.getByRole('dialog', { name: '创建扩展' })
+      await expect(create.getByLabel('模板', { exact: true })).toHaveCount(0)
+      const types = create.getByRole('radiogroup', { name: '扩展类型', exact: true })
+      const plugin = types.getByRole('radio', { name: '插件', exact: true })
+      const game = types.getByRole('radio', { name: '游戏', exact: true })
+      await expect(kind === 'game' ? game : plugin).toBeChecked()
+      await game.click()
+      await game.click()
+      await expect(game).toBeChecked()
+      await expect(plugin).not.toBeChecked()
+      await create.getByLabel('扩展名称').fill(width === 390 ? 'A long example project name '.repeat(8) : '')
+      const bounds = (await create.boundingBox())!
+      expect(bounds.x).toBeGreaterThanOrEqual(0)
+      expect(bounds.x + bounds.width).toBeLessThanOrEqual(width)
+      const pluginBounds = (await plugin.boundingBox())!
+      const gameBounds = (await game.boundingBox())!
+      expect(pluginBounds.y).toBe(gameBounds.y)
+      expect(pluginBounds.x + pluginBounds.width).toBeLessThanOrEqual(gameBounds.x)
+      await page.keyboard.press('Escape')
     }
-    await page.setViewportSize({ width: 1440, height: 900 })
-    await page.getByLabel(chinese ? '工作台侧边栏' : 'Workbench sidebar').getByRole('button', { name: chinese ? '工作台' : 'Workspace', exact: true }).click()
-    await page.getByRole('button', { name: chinese ? '添加项目' : 'Add project', exact: true }).filter({ visible: true }).first().click()
-    const directoryLabel = chinese ? '新建工作目录' : 'New working directory'
-    await page.getByRole('dialog', { name: chinese ? '添加项目' : 'Add project', exact: true }).getByRole('button', { name: new RegExp(directoryLabel) }).click()
-    const directory = page.getByRole('dialog', { name: directoryLabel })
-    await expect(directory.getByLabel(templateLabel, { exact: true })).toHaveCount(0)
-  })
-}
+  }
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.getByLabel('工作台侧边栏').getByRole('button', { name: '工作台', exact: true }).click()
+  await page.getByRole('button', { name: '添加项目', exact: true }).filter({ visible: true }).first().click()
+  await page.getByRole('dialog', { name: '添加项目', exact: true }).getByRole('button', { name: /新建工作目录/ }).click()
+  const directory = page.getByRole('dialog', { name: '新建工作目录' })
+  await expect(directory.getByLabel('模板', { exact: true })).toHaveCount(0)
+})
 
 test('creates from Extensions and develops, previews and installs in one workbench conversation', async ({ page, request, browserDiagnostics }) => {
   test.slow()

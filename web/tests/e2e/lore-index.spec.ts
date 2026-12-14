@@ -2,15 +2,14 @@ import { expect, test } from '../support/fixtures'
 import { createAndOpenBook } from '../support/api'
 import type { LoreItem } from '../../src/lib/api'
 
-for (const theme of ['dark']) {
-  test(`edits direct Lore injection with automatic groups and live preview in ${theme}`, async ({ page, request, browserDiagnostics }) => {
-    const book = await createAndOpenBook(request, `Lore index ${theme}`)
-    const base = `/api/projects/${book.projectId}/book/lore`
-    const snapshot = async () => (await (await request.get(`${base}/index`)).json())
-    const entries = async (): Promise<LoreItem[]> => (await (await request.get(`${base}/items`)).json()).items
-    const settings = await (await request.get('/api/settings')).json()
-    await request.patch('/api/settings', { data: { layer: 'user', base_revision: settings.revisions.user, changes: { theme, language: 'zh-CN', motion_intensity: 'system' } } })
-    await page.emulateMedia({ reducedMotion: theme === 'dark' ? 'no-preference' : 'reduce' })
+test('edits direct Lore injection with automatic groups and live preview in dark', async ({ page, request, browserDiagnostics }) => {
+  const book = await createAndOpenBook(request, 'Lore index dark')
+  const base = `/api/projects/${book.projectId}/book/lore`
+  const snapshot = async () => (await (await request.get(`${base}/index`)).json())
+  const entries = async (): Promise<LoreItem[]> => (await (await request.get(`${base}/items`)).json()).items
+  const settings = await (await request.get('/api/settings')).json()
+  await request.patch('/api/settings', { data: { layer: 'user', base_revision: settings.revisions.user, changes: { theme: 'dark', language: 'zh-CN', motion_intensity: 'system' } } })
+  await page.emulateMedia({ reducedMotion: 'no-preference' })
     await page.setViewportSize({ width: 1680, height: 1000 })
     await page.goto('/')
     const sidebar = page.getByLabel('工作台侧边栏')
@@ -86,7 +85,7 @@ for (const theme of ['dark']) {
     const trigger = characters.locator('[data-slot="collapsible-trigger"]')
     expect((await trigger.boundingBox())!.height).toBe((await characters.getByRole('radiogroup').boundingBox())!.height)
     // Exercise both transition directions with full and reduced motion.
-    expect(await page.evaluate(() => matchMedia('(prefers-reduced-motion: reduce)').matches)).toBe(theme === 'light')
+    expect(await page.evaluate(() => matchMedia('(prefers-reduced-motion: reduce)').matches)).toBe(false)
     for (const expanded of [true, false]) {
       const heights = await characters.evaluate(async group => {
         const content = group.querySelector<HTMLElement>('[data-slot="collapsible-content"]')!
@@ -113,7 +112,7 @@ for (const theme of ['dark']) {
       expect(heights.at(-1)! > 0).toBe(expanded)
       const min = Math.min(heights[0], heights.at(-1)!)
       const max = Math.max(heights[0], heights.at(-1)!)
-      expect(heights.some(height => height > min + 0.5 && height < max - 0.5), `Disclosure heights: ${heights.join(', ')}`).toBe(theme === 'dark')
+      expect(heights.some(height => height > min + 0.5 && height < max - 0.5), `Disclosure heights: ${heights.join(', ')}`).toBe(true)
     }
     await characters.getByRole('radio', { name: '简介', exact: true }).click()
     await expect(preview).toContainText('摘要 港口人物')
@@ -156,20 +155,16 @@ for (const theme of ['dark']) {
       return box.x + box.width
     }).toBeLessThanOrEqual(320)
     await page.setViewportSize({ width: 1680, height: 1000 })
-    if (theme === 'dark') {
-      browserDiagnostics.allow(/console\.error:.*409 \(Conflict\).*opaque-storage-world-resident/)
-      browserDiagnostics.allow(/console\.error: \[lore-index\] item update failed/)
-      await page.route(`**${base}/items/opaque-storage-world-resident`, async route => {
-        await route.fulfill({ status: 409, json: { error: 'Test revision conflict', code: 'api.resource.revisionConflict' } })
-      }, { times: 1 })
-    }
+    browserDiagnostics.allow(/console\.error:.*409 \(Conflict\).*opaque-storage-world-resident/)
+    browserDiagnostics.allow(/console\.error: \[lore-index\] item update failed/)
+    await page.route(`**${base}/items/opaque-storage-world-resident`, async route => {
+      await route.fulfill({ status: 409, json: { error: 'Test revision conflict', code: 'api.resource.revisionConflict' } })
+    }, { times: 1 })
     await picker.getByRole('button', { name: '关联所选', exact: true }).click()
-    if (theme === 'dark') {
-      await expect(picker.getByText('已选 1 项', { exact: true })).toBeVisible()
-      await expect(picker.getByRole('checkbox', { name: '港口人物', exact: true })).toHaveCount(0)
-      await expect(picker.getByRole('checkbox', { name: '世界法则', exact: true })).toBeChecked()
-      await picker.getByRole('button', { name: '关联所选', exact: true }).click()
-    }
+    await expect(picker.getByText('已选 1 项', { exact: true })).toBeVisible()
+    await expect(picker.getByRole('checkbox', { name: '港口人物', exact: true })).toHaveCount(0)
+    await expect(picker.getByRole('checkbox', { name: '世界法则', exact: true })).toBeChecked()
+    await picker.getByRole('button', { name: '关联所选', exact: true }).click()
     await expect(picker).toBeHidden()
     // Name-only groups publish their member names without a group-reading hop.
     for (const name of ['港口人物', '世界法则']) {
@@ -299,5 +294,4 @@ for (const theme of ['dark']) {
     await expect(doc.getByRole('button', { name: 'Add group', exact: true })).toBeVisible()
     await expect(indexToolbar.getByRole('button', { name: 'Hide live preview', exact: true })).toBeVisible()
     await expect.poll(async () => (await previewPane.boundingBox())!.width).toBeCloseTo(preferredWidth, 0)
-  })
-}
+})

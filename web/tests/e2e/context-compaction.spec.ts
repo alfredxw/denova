@@ -92,41 +92,31 @@ for (const mode of ['Writing', 'Game'] as const) {
 
     if (story) {
       await expect(page.locator('[data-action="stop"]').filter({ visible: true })).toHaveCount(0)
-      for (const theme of ['dark']) {
-        const settings = await request.patch('/api/settings', { data: { layer: 'user', changes: { theme } } })
-        expect(settings.ok(), await settings.text()).toBe(true)
-        await page.reload()
-        await openComposer(page, mode)
-        await expect(page.locator('html')).toHaveAttribute('data-theme', theme)
-        const dialog = await openAnalysis(page)
-        for (const width of [390, 1280]) {
-          await page.setViewportSize({ width, height: 844 })
-          await expect(dialog.getByRole('button', { name: '移除压缩', exact: true })).toBeVisible()
-          await expect(dialog.getByText(/^第 \d+ 版摘要$/)).toBeVisible()
-          expect(await dialog.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true)
-        }
-        await page.keyboard.press('Escape')
+      const themeSettings = await request.patch('/api/settings', { data: { layer: 'user', changes: { theme: 'dark' } } })
+      expect(themeSettings.ok(), await themeSettings.text()).toBe(true)
+      await page.reload()
+      await openComposer(page, mode)
+      await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark')
+      const dialog = await openAnalysis(page)
+      for (const width of [390, 1280]) {
+        await page.setViewportSize({ width, height: 844 })
+        await expect(dialog.getByRole('button', { name: '移除压缩', exact: true })).toBeVisible()
+        await expect(dialog.getByText(/^第 \d+ 版摘要$/)).toBeVisible()
+        expect(await dialog.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true)
       }
-      const dialog = await openAnalysis(page)
-      const remove = dialog.getByRole('button', { name: '移除压缩', exact: true })
-      const restored = page.waitForResponse(response => response.request().method() === 'POST' && response.url().endsWith('/api/interactive/chat/context-analysis'))
-      await remove.click()
-      const analysis = await (await restored).json() as { compaction_active?: boolean; context_messages: unknown[] }
-      expect(analysis.compaction_active ?? false).toBe(false)
-      expect(JSON.stringify(analysis.context_messages)).toContain('Historical archive detail about the station.')
-      expect(JSON.stringify(analysis.context_messages)).toContain(evidence)
-    } else {
-      const dialog = await openAnalysis(page)
-      await expect(dialog.getByText(/^第 \d+ 版摘要$/)).toBeVisible()
-      const remove = dialog.getByRole('button', { name: '移除压缩', exact: true })
-      await expect(remove).toBeVisible()
-      const restored = page.waitForResponse(response => response.request().method() === 'POST' && response.url().includes('/agent-chat/chat/context-analysis'))
-      await remove.click()
-      const analysis = await (await restored).json() as { compaction_active?: boolean; context_messages: unknown[] }
-      expect(analysis.compaction_active ?? false).toBe(false)
-      expect(JSON.stringify(analysis.context_messages)).toContain('Historical archive detail about the station.')
-      expect(JSON.stringify(analysis.context_messages)).toContain(evidence)
+      await page.keyboard.press('Escape')
     }
+    const dialog = await openAnalysis(page)
+    await expect(dialog.getByText(/^第 \d+ 版摘要$/)).toBeVisible()
+    const remove = dialog.getByRole('button', { name: '移除压缩', exact: true })
+    await expect(remove).toBeVisible()
+    const analysisPath = story ? '/api/interactive/chat/context-analysis' : '/agent-chat/chat/context-analysis'
+    const restored = page.waitForResponse(response => response.request().method() === 'POST' && response.url().includes(analysisPath))
+    await remove.click()
+    const analysis = await (await restored).json() as { compaction_active?: boolean; context_messages: unknown[] }
+    expect(analysis.compaction_active ?? false).toBe(false)
+    expect(JSON.stringify(analysis.context_messages)).toContain('Historical archive detail about the station.')
+    expect(JSON.stringify(analysis.context_messages)).toContain(evidence)
   })
 }
 
