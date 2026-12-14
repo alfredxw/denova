@@ -16,10 +16,10 @@ import (
 	agenttool "github.com/alfredxw/denova/agent/tool"
 )
 
-// displaySegmentIDEventKey carries the stable identity shared by the live
-// stream adapter and the persisted display transcript for one contiguous part.
-const displaySegmentIDEventKey = "display_segment_id"
-const displayPhaseEventKey = "display_phase"
+const (
+	displaySegmentIDEventKey = "display_segment_id"
+	displayPhaseEventKey     = "display_phase"
+)
 
 type displayEventAppender interface {
 	AppendDisplayEvent(event session.DisplayEvent) error
@@ -30,12 +30,9 @@ type displayAskRecorder interface {
 }
 
 type displayEventSourceKey struct {
-	runID             string
-	cycle             int
-	agentName         string
-	runPath           string
-	subAgent          bool
-	subAgentSessionID string
+	runID, agentName, runPath, subAgentSessionID string
+	cycle                                        int
+	subAgent                                     bool
 }
 
 type displayTextSegment struct {
@@ -45,8 +42,7 @@ type displayTextSegment struct {
 }
 
 type displayPendingTool struct {
-	id           string
-	name         string
+	id, name     string
 	args         strings.Builder
 	meta         agentEventMetadata
 	presentation *agenttool.ToolPresentation
@@ -58,37 +54,29 @@ type displaySealedSegment struct {
 }
 
 type displaySourceRecorder struct {
-	sealed                []displaySealedSegment
-	thinking              displayTextSegment
-	assistant             displayTextSegment
-	pendingFinalThinking  displayTextSegment
-	pendingFinalAssistant displayTextSegment
+	sealed                                                           []displaySealedSegment
+	thinking, assistant, pendingFinalThinking, pendingFinalAssistant displayTextSegment
 }
 
 type displayEventRecorder struct {
 	appender                      displayEventAppender
 	sources                       map[displayEventSourceKey]*displaySourceRecorder
 	sourceOrder                   []displayEventSourceKey
-	segmentSeq                    int
-	cycle                         int
+	segmentSeq, cycle             int
 	pendingTools                  map[string]*displayPendingTool
 	pendingToolOrder              []string
 	suppressRootAssistantSegments bool
 }
 
 type displayEventRecorderOptions struct {
-	// Plan protocol output replaces root prose with structured plan cards. Keep
-	// assigning live segment IDs, but do not restore that transient prose later.
 	SuppressRootAssistantSegments bool
 }
 
 func newDisplayEventRecorder(conversation Conversation, options displayEventRecorderOptions) *displayEventRecorder {
 	appender, _ := conversation.(displayEventAppender)
 	return &displayEventRecorder{
-		appender:                      appender,
-		sources:                       make(map[displayEventSourceKey]*displaySourceRecorder),
-		pendingTools:                  make(map[string]*displayPendingTool),
-		suppressRootAssistantSegments: options.SuppressRootAssistantSegments,
+		appender: appender, sources: make(map[displayEventSourceKey]*displaySourceRecorder),
+		pendingTools: make(map[string]*displayPendingTool), suppressRootAssistantSegments: options.SuppressRootAssistantSegments,
 	}
 }
 
@@ -99,68 +87,53 @@ func (r *displayEventRecorder) Record(ev agentrun.Event) {
 	switch ev.Type {
 	case "thinking", interactiveContentReclassifiedEvent:
 		meta := eventMetadataFromData(ev.Data)
-		source := r.source(meta)
-		r.promotePendingFinal(source)
-		sealAssistant(source)
+		src := r.source(meta)
+		r.promotePendingFinal(src, session.DisplayPhaseProgress)
+		sealSegment(&src.sealed, "assistant", &src.assistant)
 		content := eventDataString(ev.Data, "content")
 		if content == "" {
 			return
 		}
-		if source.thinking.Len() == 0 {
-			source.thinking.id = r.nextTextSegmentID(meta, "thinking")
+		if src.thinking.Len() == 0 {
+			src.thinking.id = r.nextTextSegmentID(meta, "thinking")
 		}
-		setEventDataString(ev.Data, displaySegmentIDEventKey, source.thinking.id)
-		source.thinking.meta = meta
-		source.thinking.WriteString(content)
+		setEventDataString(ev.Data, displaySegmentIDEventKey, src.thinking.id)
+		src.thinking.meta = meta
+		src.thinking.WriteString(content)
 	case "chunk":
 		meta := eventMetadataFromData(ev.Data)
-		source := r.source(meta)
-		r.promotePendingFinal(source)
+		src := r.source(meta)
+		r.promotePendingFinal(src, session.DisplayPhaseProgress)
 		if meta.SubAgent {
-			sealThinking(source)
+			sealSegment(&src.sealed, "thinking", &src.thinking)
 		}
 		content := eventDataString(ev.Data, "content")
 		if content == "" {
 			return
 		}
-		if source.assistant.Len() == 0 {
-			source.assistant.id = r.nextTextSegmentID(meta, "assistant")
+		if src.assistant.Len() == 0 {
+			src.assistant.id = r.nextTextSegmentID(meta, "assistant")
 		}
-		setEventDataString(ev.Data, displaySegmentIDEventKey, source.assistant.id)
+		setEventDataString(ev.Data, displaySegmentIDEventKey, src.assistant.id)
 		if !meta.SubAgent {
 			setEventDataString(ev.Data, displayPhaseEventKey, session.DisplayPhaseCandidate)
 		}
-		source.assistant.meta = meta
-		source.assistant.WriteString(content)
+		src.assistant.meta = meta
+		src.assistant.WriteString(content)
 	case "tool_call":
 		meta := eventMetadataFromData(ev.Data)
-		source := r.source(meta)
-		r.promotePendingFinal(source)
-		// Seal open text in memory instead of flushing to disk: ToolInputStarted
-		// arrives while the model response is still streaming and may still be
-		// retracted by ModelRetry before ModelCompleted accepts the step.
-		sealThinking(source)
-		sealAssistant(source)
-		id := eventDataString(ev.Data, "id")
-		name := eventDataString(ev.Data, "name")
-		args := eventDataString(ev.Data, "args")
+		src := r.source(meta)
+		r.promotePendingFinal(src, session.DisplayPhaseProgress)
+		sealSegment(&src.sealed, "thinking", &src.thinking)
+		sealSegment(&src.sealed, "assistant", &src.assistant)
+		id, name, args := eventDataString(ev.Data, "id"), eventDataString(ev.Data, "name"), eventDataString(ev.Data, "args")
 		if agentplan.IsToolName(name) {
 			if handled, _ := agentplan.EmitToolCall(name, args, meta.planMetadata(), planEventEmitter(r.Record)); handled {
 				return
 			}
 		}
-		if strings.TrimSpace(name) == "" {
-			name = "unknown_tool"
-		}
-		pending := &displayPendingTool{
-			id:           id,
-			name:         name,
-			meta:         meta,
-			presentation: eventDataToolPresentation(ev.Data),
-		}
-		if args != "" {
-			pending.args.WriteString(args)
-		}
+		pending := &displayPendingTool{id: id, name: firstNonEmpty(name, "unknown_tool"), meta: meta, presentation: eventDataToolPresentation(ev.Data)}
+		pending.args.WriteString(args)
 		if id != "" {
 			if _, exists := r.pendingTools[id]; !exists {
 				r.pendingToolOrder = append(r.pendingToolOrder, id)
@@ -168,192 +141,120 @@ func (r *displayEventRecorder) Record(ev agentrun.Event) {
 			r.pendingTools[id] = pending
 		}
 	case "tool_args_delta":
-		id := eventDataString(ev.Data, "id")
-		name := eventDataString(ev.Data, "name")
-		delta := eventDataString(ev.Data, "delta")
-		if agentplan.IsToolName(name) || delta == "" || id == "" {
-			return
-		}
-		if pending := r.pendingTools[id]; pending != nil {
-			pending.args.WriteString(delta)
+		id, name, delta := eventDataString(ev.Data, "id"), eventDataString(ev.Data, "name"), eventDataString(ev.Data, "delta")
+		if !agentplan.IsToolName(name) && delta != "" && id != "" {
+			if pending := r.pendingTools[id]; pending != nil {
+				pending.args.WriteString(delta)
+			}
 		}
 	case "tool_result":
 		meta := eventMetadataFromData(ev.Data)
-		source := r.source(meta)
-		r.promotePendingFinal(source)
-		phase := session.DisplayPhaseProgress
-		if meta.SubAgent {
-			phase = ""
-		}
-		r.flushSourceSegments(source, phase)
-		id := eventDataString(ev.Data, "id")
-		name := eventDataString(ev.Data, "name")
-		result := eventDataString(ev.Data, "content")
-		status := eventDataString(ev.Data, "status")
-		if status == "" {
-			status = "success"
-		}
+		src := r.source(meta)
+		r.promotePendingFinal(src, session.DisplayPhaseProgress)
+		r.flushSourceSegments(src, phaseForSource(meta.SubAgent, session.DisplayPhaseProgress))
+		id, name, result, status := eventDataString(ev.Data, "id"), eventDataString(ev.Data, "name"), eventDataString(ev.Data, "content"), firstNonEmpty(eventDataString(ev.Data, "status"), "success")
 		if agentplan.IsToolName(name) {
 			return
 		}
 		var args string
-		presentation := eventDataToolPresentation(ev.Data)
+		pres := eventDataToolPresentation(ev.Data)
 		if id != "" {
 			if pending := r.pendingTools[id]; pending != nil {
-				args = pending.args.String()
-				if strings.TrimSpace(name) == "" {
-					name = pending.name
-				}
-				if presentation == nil {
-					presentation = pending.presentation
+				args, name = pending.args.String(), firstNonEmpty(name, pending.name)
+				if pres == nil {
+					pres = pending.presentation
 				}
 				delete(r.pendingTools, id)
 			}
 		}
-		if strings.TrimSpace(name) == "" {
-			name = "unknown_tool"
-		}
+		name = firstNonEmpty(name, "unknown_tool")
 		evOut := baseDisplayEvent(meta, id, "tool_call")
-		evOut.Content, evOut.Name, evOut.Args, evOut.Status, evOut.Result = name, name, args, status, result
-		evOut.ToolPresentation = presentation
-		evOut.Illustration = eventDataChapterIllustration(ev.Data, "illustration")
+		evOut.Content, evOut.Name, evOut.Args, evOut.Status, evOut.Result, evOut.ToolPresentation, evOut.Illustration =
+			name, name, args, status, result, pres, eventDataChapterIllustration(ev.Data, "illustration")
 		if err := r.appender.AppendDisplayEvent(evOut); err != nil {
 			slog.ErrorContext(context.Background(), fmt.Sprintf("[agent-run] persist display tool_result failed name=%s id=%s err=%v", name, id, err))
 		}
 	case "ask_pending", "ask_resolved":
 		meta := eventMetadataFromData(ev.Data)
-		source := r.source(meta)
-		r.promotePendingFinal(source)
-		phase := session.DisplayPhaseProgress
-		if meta.SubAgent {
-			phase = ""
-		}
-		r.flushSourceSegments(source, phase)
+		src := r.source(meta)
+		r.promotePendingFinal(src, session.DisplayPhaseProgress)
+		r.flushSourceSegments(src, phaseForSource(meta.SubAgent, session.DisplayPhaseProgress))
 		ask := eventDataAskInteraction(ev.Data)
 		if ask == nil {
 			slog.ErrorContext(context.Background(), fmt.Sprintf("[agent-run] ignore invalid display Ask event type=%s", ev.Type))
 			return
 		}
-		recorder, ok := r.appender.(displayAskRecorder)
-		if !ok {
-			return
-		}
-		evOut := baseDisplayEvent(meta, ask.ID, "ask")
-		evOut.Status, evOut.Ask, evOut.CreatedAt = ask.Status, ask, ask.CreatedAt
-		if err := recorder.RecordDisplayAsk(evOut); err != nil {
-			slog.ErrorContext(context.Background(), fmt.Sprintf("[agent-run] persist display Ask failed id=%s status=%s err=%v", ask.ID, ask.Status, err))
+		if recorder, ok := r.appender.(displayAskRecorder); ok {
+			evOut := baseDisplayEvent(meta, ask.ID, "ask")
+			evOut.Status, evOut.Ask, evOut.CreatedAt = ask.Status, ask, ask.CreatedAt
+			if err := recorder.RecordDisplayAsk(evOut); err != nil {
+				slog.ErrorContext(context.Background(), fmt.Sprintf("[agent-run] persist display Ask failed id=%s status=%s err=%v", ask.ID, ask.Status, err))
+			}
 		}
 	case "subagent_settled":
-		r.flushSubAgentSource(eventMetadataFromData(ev.Data))
+		r.flushSourceSegments(r.sources[r.sourceKey(eventMetadataFromData(ev.Data))], "")
 	case "context_compaction":
 		status := eventDataString(ev.Data, "status")
 		if status != "completed" && status != "failed" {
 			return
 		}
-		r.flushAllIntermediateText()
+		r.flushAllSources(true, session.DisplayPhaseProgress)
 		displayStatus := "success"
 		if status != "completed" {
 			displayStatus = "error"
 		}
 		meta := eventMetadataFromData(ev.Data)
-		tokensBefore := eventDataInt(ev.Data, "tokens_before")
-		if tokensBefore == 0 {
-			tokensBefore = eventDataInt(ev.Data, "observed_prompt_tokens")
-		}
-		if tokensBefore == 0 {
-			tokensBefore = eventDataInt(ev.Data, "estimated_tokens_before")
-		}
-		tokensAfter := eventDataInt(ev.Data, "tokens_after")
-		if tokensAfter == 0 {
-			tokensAfter = eventDataInt(ev.Data, "estimated_tokens_after")
-		}
+		tokensBefore := firstNonZeroInt(eventDataInt(ev.Data, "tokens_before"), eventDataInt(ev.Data, "observed_prompt_tokens"), eventDataInt(ev.Data, "estimated_tokens_before"))
+		tokensAfter := firstNonZeroInt(eventDataInt(ev.Data, "tokens_after"), eventDataInt(ev.Data, "estimated_tokens_after"))
 		if err := r.appender.AppendDisplayEvent(session.DisplayEvent{
-			ID:                       eventDataString(ev.Data, "id"),
-			Role:                     "context_compaction",
-			Status:                   displayStatus,
-			Phase:                    eventDataString(ev.Data, "phase"),
-			RuntimeManaged:           eventDataBool(ev.Data, "runtime_managed"),
-			Content:                  eventDataString(ev.Data, "summary"),
-			RunID:                    meta.RunID,
-			AgentKind:                meta.AgentKind,
-			AgentCycle:               meta.AgentCycle,
-			TokensBefore:             tokensBefore,
-			TokensAfter:              tokensAfter,
-			ProjectedTokensBefore:    eventDataInt(ev.Data, "projected_tokens_before"),
-			ProjectedTokensAfter:     eventDataInt(ev.Data, "projected_tokens_after"),
-			ReservedCompletionTokens: eventDataInt(ev.Data, "reserved_completion_tokens"),
-			ReservedToolResultTokens: eventDataInt(ev.Data, "reserved_tool_result_tokens"),
-			ContextWindowTokens:      eventDataInt(ev.Data, "context_window_tokens"),
-			Threshold:                eventDataFloat(ev.Data, "threshold"),
-			TargetRatio:              eventDataFloat(ev.Data, "target_ratio"),
-			CompactionRevision:       eventDataInt(ev.Data, "revision"),
-			SourceMessageCount:       eventDataInt(ev.Data, "source_message_count"),
-			MessageCountBefore:       eventDataInt(ev.Data, "message_count_before"),
-			MessageCountAfter:        eventDataInt(ev.Data, "message_count_after"),
-			CompactionReason:         eventDataString(ev.Data, "reason"),
+			ID: eventDataString(ev.Data, "id"), Role: "context_compaction", Status: displayStatus, Phase: eventDataString(ev.Data, "phase"),
+			RuntimeManaged: eventDataBool(ev.Data, "runtime_managed"), Content: eventDataString(ev.Data, "summary"),
+			RunID: meta.RunID, AgentKind: meta.AgentKind, AgentCycle: meta.AgentCycle, TokensBefore: tokensBefore, TokensAfter: tokensAfter,
+			ProjectedTokensBefore: eventDataInt(ev.Data, "projected_tokens_before"), ProjectedTokensAfter: eventDataInt(ev.Data, "projected_tokens_after"),
+			ReservedCompletionTokens: eventDataInt(ev.Data, "reserved_completion_tokens"), ReservedToolResultTokens: eventDataInt(ev.Data, "reserved_tool_result_tokens"),
+			ContextWindowTokens: eventDataInt(ev.Data, "context_window_tokens"), Threshold: eventDataFloat(ev.Data, "threshold"),
+			TargetRatio: eventDataFloat(ev.Data, "target_ratio"), CompactionRevision: eventDataInt(ev.Data, "revision"),
+			SourceMessageCount: eventDataInt(ev.Data, "source_message_count"), MessageCountBefore: eventDataInt(ev.Data, "message_count_before"),
+			MessageCountAfter: eventDataInt(ev.Data, "message_count_after"), CompactionReason: eventDataString(ev.Data, "reason"),
 		}); err != nil {
 			slog.ErrorContext(context.Background(), "Persist compaction display failed", "error", err)
 		}
 	case "token_usage":
-		r.flushActiveTextWithoutPromotingFinal()
+		r.flushAllSources(false, session.DisplayPhaseProgress)
 		stats := runTokenUsage{
-			RunID:                  eventDataString(ev.Data, "run_id"),
-			AgentKind:              eventDataString(ev.Data, "agent_kind"),
-			PromptTokens:           eventDataInt(ev.Data, "prompt_tokens"),
-			CachedPromptTokens:     eventDataInt(ev.Data, "cached_prompt_tokens"),
-			CacheWritePromptTokens: eventDataInt(ev.Data, "cache_write_prompt_tokens"),
-			UncachedPromptTokens:   eventDataInt(ev.Data, "uncached_prompt_tokens"),
-			CacheHitRate:           eventDataFloat(ev.Data, "cache_hit_rate"),
-			CompletionTokens:       eventDataInt(ev.Data, "completion_tokens"),
-			ReasoningTokens:        eventDataInt(ev.Data, "reasoning_tokens"),
-			TotalTokens:            eventDataInt(ev.Data, "total_tokens"),
-			ModelCalls:             eventDataInt(ev.Data, "model_calls"),
-			GeneratedBytes:         eventDataInt(ev.Data, "generated_bytes"),
-			Calls:                  eventDataUsageCalls(ev.Data, "usage_calls"),
+			RunID: eventDataString(ev.Data, "run_id"), AgentKind: eventDataString(ev.Data, "agent_kind"),
+			PromptTokens: eventDataInt(ev.Data, "prompt_tokens"), CachedPromptTokens: eventDataInt(ev.Data, "cached_prompt_tokens"),
+			CacheWritePromptTokens: eventDataInt(ev.Data, "cache_write_prompt_tokens"), UncachedPromptTokens: eventDataInt(ev.Data, "uncached_prompt_tokens"),
+			CacheHitRate: eventDataFloat(ev.Data, "cache_hit_rate"), CompletionTokens: eventDataInt(ev.Data, "completion_tokens"),
+			ReasoningTokens: eventDataInt(ev.Data, "reasoning_tokens"), TotalTokens: eventDataInt(ev.Data, "total_tokens"),
+			ModelCalls: eventDataInt(ev.Data, "model_calls"), GeneratedBytes: eventDataInt(ev.Data, "generated_bytes"),
+			Calls: eventDataUsageCalls(ev.Data, "usage_calls"),
 		}
 		if err := r.appender.AppendDisplayEvent(session.DisplayEvent{
-			ID:                     stats.RunID,
-			Role:                   "token_usage",
-			Content:                tokenUsageContent(stats),
-			Name:                   "token_usage",
-			CreatedAt:              eventDataTime(ev.Data, "created_at"),
-			RunID:                  stats.RunID,
-			AgentKind:              stats.AgentKind,
-			PromptTokens:           stats.PromptTokens,
-			CachedPromptTokens:     stats.CachedPromptTokens,
-			CacheWritePromptTokens: stats.CacheWritePromptTokens,
-			UncachedPromptTokens:   stats.UncachedPromptTokens,
-			CacheHitRate:           stats.CacheHitRate,
-			CompletionTokens:       stats.CompletionTokens,
-			ReasoningTokens:        stats.ReasoningTokens,
-			TotalTokens:            stats.TotalTokens,
-			ModelCalls:             stats.ModelCalls,
-			GeneratedBytes:         stats.GeneratedBytes,
-			UsageCalls:             append([]session.TokenUsageCall(nil), stats.Calls...),
+			ID: stats.RunID, Role: "token_usage", Content: tokenUsageContent(stats), Name: "token_usage", CreatedAt: eventDataTime(ev.Data, "created_at"),
+			RunID: stats.RunID, AgentKind: stats.AgentKind, PromptTokens: stats.PromptTokens, CachedPromptTokens: stats.CachedPromptTokens,
+			CacheWritePromptTokens: stats.CacheWritePromptTokens, UncachedPromptTokens: stats.UncachedPromptTokens, CacheHitRate: stats.CacheHitRate,
+			CompletionTokens: stats.CompletionTokens, ReasoningTokens: stats.ReasoningTokens, TotalTokens: stats.TotalTokens,
+			ModelCalls: stats.ModelCalls, GeneratedBytes: stats.GeneratedBytes, UsageCalls: append([]session.TokenUsageCall(nil), stats.Calls...),
 		}); err != nil {
 			slog.ErrorContext(context.Background(), fmt.Sprintf("[agent-run] persist token_usage failed run_id=%s err=%v", stats.RunID, err))
 		}
 	case "execution_summary":
-		r.flushActiveTextWithoutPromotingFinal()
+		r.flushAllSources(false, session.DisplayPhaseProgress)
 		meta := eventMetadataFromData(ev.Data)
 		if err := r.appender.AppendDisplayEvent(session.DisplayEvent{
-			ID:            eventDataString(ev.Data, "run_id"),
-			Role:          "execution_summary",
-			RunID:         meta.RunID,
-			AgentKind:     meta.AgentKind,
-			RunStartedAt:  eventDataString(ev.Data, "run_started_at"),
-			RunFinishedAt: eventDataString(ev.Data, "run_finished_at"),
-			DurationMS:    eventDataInt64(ev.Data, "duration_ms"),
-			RunStatus:     eventDataString(ev.Data, "status"),
+			ID: eventDataString(ev.Data, "run_id"), Role: "execution_summary", RunID: meta.RunID, AgentKind: meta.AgentKind,
+			RunStartedAt: eventDataString(ev.Data, "run_started_at"), RunFinishedAt: eventDataString(ev.Data, "run_finished_at"),
+			DurationMS: eventDataInt64(ev.Data, "duration_ms"), RunStatus: eventDataString(ev.Data, "status"),
 		}); err != nil {
 			slog.ErrorContext(context.Background(), fmt.Sprintf("[agent-run] persist execution summary failed run_id=%s err=%v", meta.RunID, err))
 		}
 	case "proposed_plan":
 		meta := eventMetadataFromData(ev.Data)
-		source := r.source(meta)
-		r.promotePendingFinal(source)
-		r.flushSealedSegments(source, session.DisplayPhaseProgress)
-		r.flushThinking(source)
+		src := r.source(meta)
+		r.promotePendingFinal(src, session.DisplayPhaseProgress)
+		r.flushSealedSegments(src, session.DisplayPhaseProgress)
+		r.flushThinking(src)
 		content := eventDataString(ev.Data, "content")
 		if strings.TrimSpace(content) == "" {
 			return
@@ -364,15 +265,15 @@ func (r *displayEventRecorder) Record(ev agentrun.Event) {
 			slog.ErrorContext(context.Background(), fmt.Sprintf("[agent-run] persist display plan event failed role=%s bytes=%d err=%v", ev.Type, len(content), err))
 		}
 	case "error", "aborted", "suspended":
-		r.flushAllPartialText()
+		r.flushAllSources(true, session.DisplayPhasePartial)
 		status := "error"
 		if ev.Type == "aborted" && ev.DataString("reason") == agentrun.AbortReasonUserRequested {
 			status = "cancelled"
 		}
 		r.flushPendingTools(status)
 	case "done":
-		r.discardRootPendingFinal()
-		r.flushActiveTextWithoutPromotingFinal()
+		r.clearRootSources(false)
+		r.flushAllSources(false, session.DisplayPhaseProgress)
 		r.flushPendingTools("success")
 	}
 }
@@ -381,46 +282,33 @@ func (r *displayEventRecorder) completeModelStep(meta agentEventMetadata, hasToo
 	if r == nil || r.appender == nil {
 		return
 	}
-	source := r.sources[r.sourceKey(meta)]
-	if source == nil {
+	src := r.sources[r.sourceKey(meta)]
+	if src == nil {
 		return
 	}
 	if meta.SubAgent {
-		r.flushSourceSegments(source, "")
+		r.flushSourceSegments(src, "")
 		return
 	}
 	if meta.AgentKind == agentrun.AgentKindInteractiveStory {
-		// Interactive stories store chronological display events around the
-		// narrative anchor instead of a Writing Session canonical messageRecord.
-		// Flush thinking at step completion so post-narrative reasoning stays
-		// anchored after submit_interactive_turn instead of falling back above
-		// the narrative.
-		r.promotePendingFinal(source)
-		r.flushSealedSegments(source, "")
-		r.flushThinking(source)
-		source.assistant = displayTextSegment{}
+		r.promotePendingFinal(src, session.DisplayPhaseProgress)
+		r.flushSealedSegments(src, "")
+		r.flushThinking(src)
+		src.assistant = displayTextSegment{}
 		return
 	}
 	if hasTools {
-		r.promotePendingFinal(source)
-		r.flushSourceSegments(source, session.DisplayPhaseProgress)
+		r.promotePendingFinal(src, session.DisplayPhaseProgress)
+		r.flushSourceSegments(src, session.DisplayPhaseProgress)
 		return
 	}
-	if len(source.sealed) == 0 && source.thinking.Len() == 0 && source.assistant.Len() == 0 {
-		// Usage-only ModelCompleted (e.g. Goal evaluation) carries no new assistant
-		// output and must not disturb pendingFinal from the actual response.
+	if len(src.sealed) == 0 && src.thinking.Len() == 0 && src.assistant.Len() == 0 {
 		return
 	}
-	// Terminal step without tool calls: Engine.Run commits canonical
-	// messageRecord (with both ReasoningContent and Content) synchronously.
-	// Hold this step in memory only in case the run aborts before CommitOutput
-	// or enters a continuation step.
-	r.promotePendingFinal(source)
-	r.flushSealedSegments(source, session.DisplayPhaseProgress)
-	source.pendingFinalThinking = source.thinking
-	source.thinking = displayTextSegment{}
-	source.pendingFinalAssistant = source.assistant
-	source.assistant = displayTextSegment{}
+	r.promotePendingFinal(src, session.DisplayPhaseProgress)
+	r.flushSealedSegments(src, session.DisplayPhaseProgress)
+	src.pendingFinalThinking, src.thinking = src.thinking, displayTextSegment{}
+	src.pendingFinalAssistant, src.assistant = src.assistant, displayTextSegment{}
 }
 
 func (r *displayEventRecorder) discardPreview(meta agentEventMetadata, discardIDs []string, discardProse bool) {
@@ -430,13 +318,10 @@ func (r *displayEventRecorder) discardPreview(meta agentEventMetadata, discardID
 	for _, id := range discardIDs {
 		delete(r.pendingTools, id)
 	}
-	if !discardProse {
-		return
-	}
-	if source := r.sources[r.sourceKey(meta)]; source != nil {
-		source.sealed = nil
-		source.thinking = displayTextSegment{}
-		source.assistant = displayTextSegment{}
+	if discardProse {
+		if src := r.sources[r.sourceKey(meta)]; src != nil {
+			src.sealed, src.thinking, src.assistant = nil, displayTextSegment{}, displayTextSegment{}
+		}
 	}
 }
 
@@ -445,30 +330,26 @@ func (r *displayEventRecorder) finalizeCycle(status agentschema.ResultStatus) {
 		return
 	}
 	if status == agentschema.ResultCompleted {
-		r.discardRootFinalText()
-		r.flushSubAgentText()
+		r.clearRootSources(true)
+		for _, key := range r.sourceOrder {
+			if key.subAgent {
+				r.flushSourceSegments(r.sources[key], "")
+			}
+		}
 		return
 	}
-	r.flushAllPartialText()
+	r.flushAllSources(true, session.DisplayPhasePartial)
 }
 
 func (r *displayEventRecorder) source(meta agentEventMetadata) *displaySourceRecorder {
 	key := r.sourceKey(meta)
-	if source := r.sources[key]; source != nil {
-		return source
+	if src := r.sources[key]; src != nil {
+		return src
 	}
-	source := &displaySourceRecorder{}
-	r.sources[key] = source
+	src := &displaySourceRecorder{}
+	r.sources[key] = src
 	r.sourceOrder = append(r.sourceOrder, key)
-	return source
-}
-
-func (r *displayEventRecorder) flushSubAgentSource(meta agentEventMetadata) {
-	if r == nil {
-		return
-	}
-	source := r.sources[r.sourceKey(meta)]
-	r.flushSourceSegments(source, "")
+	return src
 }
 
 func (r *displayEventRecorder) sourceKey(meta agentEventMetadata) displayEventSourceKey {
@@ -476,169 +357,99 @@ func (r *displayEventRecorder) sourceKey(meta agentEventMetadata) displayEventSo
 	if cycle == 0 && r != nil && r.cycle > 0 {
 		cycle = r.cycle
 	}
-	return displayEventSourceKey{
-		runID: meta.RunID, cycle: cycle, agentName: meta.AgentName,
-		runPath: strings.Join(meta.RunPath, "\x00"), subAgent: meta.SubAgent, subAgentSessionID: meta.SubAgentSessionID,
-	}
+	return displayEventSourceKey{runID: meta.RunID, cycle: cycle, agentName: meta.AgentName, runPath: strings.Join(meta.RunPath, "\x00"), subAgent: meta.SubAgent, subAgentSessionID: meta.SubAgentSessionID}
 }
 
-func sealThinking(source *displaySourceRecorder) {
-	if source == nil || source.thinking.Len() == 0 {
-		return
+func phaseForSource(subAgent bool, phase string) string {
+	if subAgent {
+		return ""
 	}
-	source.sealed = append(source.sealed, displaySealedSegment{role: "thinking", segment: source.thinking})
-	source.thinking = displayTextSegment{}
+	return phase
 }
 
-func sealAssistant(source *displaySourceRecorder) {
-	if source == nil || source.assistant.Len() == 0 {
+func sealSegment(sealed *[]displaySealedSegment, role string, seg *displayTextSegment) {
+	if seg.Len() == 0 {
 		return
 	}
-	source.sealed = append(source.sealed, displaySealedSegment{role: "assistant", segment: source.assistant})
-	source.assistant = displayTextSegment{}
+	*sealed = append(*sealed, displaySealedSegment{role: role, segment: *seg})
+	*seg = displayTextSegment{}
 }
 
-func (r *displayEventRecorder) flushSealedSegments(source *displaySourceRecorder, assistantPhase string) {
-	if r == nil || source == nil || len(source.sealed) == 0 {
+func (r *displayEventRecorder) flushSealedSegments(src *displaySourceRecorder, assistantPhase string) {
+	if r == nil || src == nil || len(src.sealed) == 0 {
 		return
 	}
-	sealed := source.sealed
-	source.sealed = nil
+	sealed := src.sealed
+	src.sealed = nil
 	for _, item := range sealed {
 		if item.role == "thinking" {
-			r.persistThinkingSegment(item.segment)
+			r.persistTextSegment(item.segment, "thinking", "")
 		} else {
-			r.persistAssistantSegment(item.segment, assistantPhase)
+			r.persistTextSegment(item.segment, "assistant", assistantPhase)
 		}
 	}
 }
 
-func (r *displayEventRecorder) flushSourceSegments(source *displaySourceRecorder, assistantPhase string) {
-	if r == nil || source == nil {
+func (r *displayEventRecorder) flushThinking(src *displaySourceRecorder) {
+	if r == nil || src == nil || src.thinking.Len() == 0 {
 		return
 	}
-	r.flushSealedSegments(source, assistantPhase)
-	r.flushThinking(source)
-	r.flushAssistantWithPhase(source, assistantPhase)
+	seg := src.thinking
+	src.thinking = displayTextSegment{}
+	r.persistTextSegment(seg, "thinking", "")
 }
 
-func (r *displayEventRecorder) promotePendingFinal(source *displaySourceRecorder) {
-	if r == nil || source == nil {
+func (r *displayEventRecorder) flushSourceSegments(src *displaySourceRecorder, assistantPhase string) {
+	if r == nil || src == nil {
 		return
 	}
-	if source.pendingFinalThinking.Len() > 0 {
-		segment := source.pendingFinalThinking
-		source.pendingFinalThinking = displayTextSegment{}
-		r.persistThinkingSegment(segment)
-	}
-	if source.pendingFinalAssistant.Len() > 0 {
-		segment := source.pendingFinalAssistant
-		source.pendingFinalAssistant = displayTextSegment{}
-		r.persistAssistantSegment(segment, session.DisplayPhaseProgress)
+	r.flushSealedSegments(src, assistantPhase)
+	r.flushThinking(src)
+	if src.assistant.Len() > 0 {
+		seg := src.assistant
+		src.assistant = displayTextSegment{}
+		r.persistTextSegment(seg, "assistant", assistantPhase)
 	}
 }
 
-func (r *displayEventRecorder) discardRootPendingFinal() {
-	if r == nil {
+func (r *displayEventRecorder) promotePendingFinal(src *displaySourceRecorder, assistantPhase string) {
+	if r == nil || src == nil {
 		return
 	}
+	if src.pendingFinalThinking.Len() > 0 {
+		seg := src.pendingFinalThinking
+		src.pendingFinalThinking = displayTextSegment{}
+		r.persistTextSegment(seg, "thinking", "")
+	}
+	if src.pendingFinalAssistant.Len() > 0 {
+		seg := src.pendingFinalAssistant
+		src.pendingFinalAssistant = displayTextSegment{}
+		r.persistTextSegment(seg, "assistant", assistantPhase)
+	}
+}
+
+func (r *displayEventRecorder) clearRootSources(includeActive bool) {
 	for _, key := range r.sourceOrder {
 		if key.subAgent {
 			continue
 		}
-		if source := r.sources[key]; source != nil {
-			source.pendingFinalThinking = displayTextSegment{}
-			source.pendingFinalAssistant = displayTextSegment{}
-		}
-	}
-}
-
-func (r *displayEventRecorder) discardRootFinalText() {
-	if r == nil {
-		return
-	}
-	for _, key := range r.sourceOrder {
-		if key.subAgent {
-			continue
-		}
-		if source := r.sources[key]; source != nil {
-			source.pendingFinalThinking = displayTextSegment{}
-			source.pendingFinalAssistant = displayTextSegment{}
-			source.sealed = nil
-			source.thinking = displayTextSegment{}
-			source.assistant = displayTextSegment{}
-		}
-	}
-}
-
-func (r *displayEventRecorder) flushSubAgentText() {
-	if r == nil {
-		return
-	}
-	for _, key := range r.sourceOrder {
-		if !key.subAgent {
-			continue
-		}
-		r.flushSourceSegments(r.sources[key], "")
-	}
-}
-
-func (r *displayEventRecorder) flushActiveTextWithoutPromotingFinal() {
-	if r == nil {
-		return
-	}
-	for _, key := range r.sourceOrder {
-		phase := session.DisplayPhaseProgress
-		if key.subAgent {
-			phase = ""
-		}
-		r.flushSourceSegments(r.sources[key], phase)
-	}
-}
-
-func (r *displayEventRecorder) flushAllIntermediateText() {
-	if r == nil {
-		return
-	}
-	for _, key := range r.sourceOrder {
-		source := r.sources[key]
-		r.promotePendingFinal(source)
-		phase := session.DisplayPhaseProgress
-		if key.subAgent {
-			phase = ""
-		}
-		r.flushSourceSegments(source, phase)
-	}
-}
-
-func (r *displayEventRecorder) flushAllPartialText() {
-	if r == nil {
-		return
-	}
-	for _, key := range r.sourceOrder {
-		source := r.sources[key]
-		if source == nil {
-			continue
-		}
-		if source.pendingFinalThinking.Len() > 0 {
-			segment := source.pendingFinalThinking
-			source.pendingFinalThinking = displayTextSegment{}
-			r.persistThinkingSegment(segment)
-		}
-		if source.pendingFinalAssistant.Len() > 0 {
-			segment := source.pendingFinalAssistant
-			source.pendingFinalAssistant = displayTextSegment{}
-			if key.subAgent {
-				r.persistAssistantSegment(segment, "")
-			} else {
-				r.persistAssistantSegment(segment, session.DisplayPhasePartial)
+		if src := r.sources[key]; src != nil {
+			src.pendingFinalThinking, src.pendingFinalAssistant = displayTextSegment{}, displayTextSegment{}
+			if includeActive {
+				src.sealed, src.thinking, src.assistant = nil, displayTextSegment{}, displayTextSegment{}
 			}
 		}
-		phase := session.DisplayPhasePartial
-		if key.subAgent {
-			phase = ""
+	}
+}
+
+func (r *displayEventRecorder) flushAllSources(promoteFinal bool, rootPhase string) {
+	for _, key := range r.sourceOrder {
+		src := r.sources[key]
+		phase := phaseForSource(key.subAgent, rootPhase)
+		if promoteFinal {
+			r.promotePendingFinal(src, phase)
 		}
-		r.flushSourceSegments(source, phase)
+		r.flushSourceSegments(src, phase)
 	}
 }
 
@@ -647,155 +458,109 @@ func (r *displayEventRecorder) flushPendingTools(status string) {
 		return
 	}
 	for _, id := range r.pendingToolOrder {
-		pending, exists := r.pendingTools[id]
-		if !exists || pending == nil {
+		pending := r.pendingTools[id]
+		if pending == nil {
 			continue
 		}
 		delete(r.pendingTools, id)
 		evOut := baseDisplayEvent(pending.meta, pending.id, "tool_call")
-		evOut.Content, evOut.Name, evOut.Args, evOut.Status = pending.name, pending.name, pending.args.String(), status
-		evOut.ToolPresentation = pending.presentation
+		evOut.Content, evOut.Name, evOut.Args, evOut.Status, evOut.ToolPresentation = pending.name, pending.name, pending.args.String(), status, pending.presentation
 		if err := r.appender.AppendDisplayEvent(evOut); err != nil {
 			slog.ErrorContext(context.Background(), fmt.Sprintf("[agent-run] persist display tool terminal status failed name=%s id=%s status=%s err=%v", pending.name, pending.id, status, err))
 		}
 	}
-	r.pendingTools = make(map[string]*displayPendingTool)
-	r.pendingToolOrder = nil
+	r.pendingTools, r.pendingToolOrder = make(map[string]*displayPendingTool), nil
 }
 
-func (r *displayEventRecorder) flushThinking(source *displaySourceRecorder) {
-	if r == nil || r.appender == nil || source == nil || source.thinking.Len() == 0 {
+func (r *displayEventRecorder) persistTextSegment(seg displayTextSegment, role, phase string) {
+	if r == nil || r.appender == nil || seg.Len() == 0 {
 		return
 	}
-	segment := source.thinking
-	source.thinking = displayTextSegment{}
-	r.persistThinkingSegment(segment)
-}
-
-func (r *displayEventRecorder) persistThinkingSegment(segment displayTextSegment) {
-	if r == nil || r.appender == nil || segment.Len() == 0 {
+	content := seg.String()
+	if strings.TrimSpace(content) == "" || (role == "assistant" && r.suppressRootAssistantSegments && !seg.meta.SubAgent) {
 		return
 	}
-	content := segment.String()
-	if strings.TrimSpace(content) == "" {
-		return
-	}
-	evOut := baseDisplayEvent(segment.meta, segment.id, "thinking")
+	evOut := baseDisplayEvent(seg.meta, seg.id, role)
 	evOut.Content = content
+	if role == "assistant" && !seg.meta.SubAgent {
+		evOut.DisplayPhase = phase
+	}
 	if err := r.appender.AppendDisplayEvent(evOut); err != nil {
-		slog.ErrorContext(context.Background(), fmt.Sprintf("[agent-run] persist display thinking failed bytes=%d err=%v", len(content), err))
-	}
-}
-
-func (r *displayEventRecorder) flushAssistantWithPhase(source *displaySourceRecorder, phase string) {
-	if r == nil || r.appender == nil || source == nil || source.assistant.Len() == 0 {
-		return
-	}
-	segment := source.assistant
-	source.assistant = displayTextSegment{}
-	r.persistAssistantSegment(segment, phase)
-}
-
-func (r *displayEventRecorder) persistAssistantSegment(segment displayTextSegment, phase string) {
-	if r == nil || r.appender == nil || segment.Len() == 0 {
-		return
-	}
-	content := segment.String()
-	if strings.TrimSpace(content) == "" {
-		return
-	}
-	if r.suppressRootAssistantSegments && !segment.meta.SubAgent {
-		return
-	}
-	displayPhase := ""
-	if !segment.meta.SubAgent {
-		displayPhase = phase
-	}
-	evOut := baseDisplayEvent(segment.meta, segment.id, "assistant")
-	evOut.DisplayPhase, evOut.Content = displayPhase, content
-	if err := r.appender.AppendDisplayEvent(evOut); err != nil {
-		slog.ErrorContext(context.Background(), fmt.Sprintf("[agent-run] persist display assistant segment failed bytes=%d err=%v", len(content), err))
+		slog.ErrorContext(context.Background(), fmt.Sprintf("[agent-run] persist display %s failed bytes=%d err=%v", role, len(content), err))
 	}
 }
 
 func baseDisplayEvent(meta agentEventMetadata, id, role string) session.DisplayEvent {
 	return session.DisplayEvent{
-		ID:                id,
-		Role:              role,
-		RunID:             meta.RunID,
-		AgentCycle:        meta.AgentCycle,
-		AgentKind:         meta.AgentKind,
-		AgentName:         meta.AgentName,
-		RootAgentName:     meta.RootAgentName,
-		RunPath:           append([]string(nil), meta.RunPath...),
-		SubAgent:          meta.SubAgent,
-		SubAgentSessionID: meta.SubAgentSessionID,
-		SubAgentType:      meta.SubAgentType,
+		ID: id, Role: role, RunID: meta.RunID, AgentCycle: meta.AgentCycle, AgentKind: meta.AgentKind,
+		AgentName: meta.AgentName, RootAgentName: meta.RootAgentName, RunPath: append([]string(nil), meta.RunPath...),
+		SubAgent: meta.SubAgent, SubAgentSessionID: meta.SubAgentSessionID, SubAgentType: meta.SubAgentType,
 	}
 }
 
 func (r *displayEventRecorder) nextTextSegmentID(meta agentEventMetadata, role string) string {
 	r.segmentSeq++
-	runID := sanitizeSubAgentSessionPart(meta.RunID)
-	if runID == "" {
-		runID = "run"
-	}
+	runID := firstNonEmpty(sanitizeSubAgentSessionPart(meta.RunID), "run")
 	if meta.ResponseOrdinal > 0 {
 		return fmt.Sprintf("%s-cycle-%03d-response-%03d-display-%03d-%s", runID, r.cycle, meta.ResponseOrdinal, r.segmentSeq, role)
 	}
 	return fmt.Sprintf("%s-cycle-%03d-display-%03d-%s", runID, r.cycle, r.segmentSeq, role)
 }
 
-func setEventDataString(data interface{}, key, value string) {
+func firstNonZeroInt(values ...int) int {
+	for _, v := range values {
+		if v != 0 {
+			return v
+		}
+	}
+	return 0
+}
+
+func setEventDataString(data any, key, value string) {
 	if key == "" || value == "" {
 		return
 	}
-	switch typed := data.(type) {
+	switch m := data.(type) {
 	case map[string]string:
-		typed[key] = value
-	case map[string]interface{}:
-		typed[key] = value
+		m[key] = value
+	case map[string]any:
+		m[key] = value
 	}
 }
 
-func eventDataString(data interface{}, key string) string {
-	switch typed := data.(type) {
+func eventDataString(data any, key string) string {
+	switch m := data.(type) {
 	case map[string]string:
-		return typed[key]
-	case map[string]interface{}:
-		if value, ok := typed[key]; ok {
-			return fmt.Sprint(value)
+		return m[key]
+	case map[string]any:
+		if v, ok := m[key]; ok {
+			return fmt.Sprint(v)
 		}
 	}
 	return ""
 }
 
-func eventDataTime(data interface{}, key string) time.Time {
-	raw := strings.TrimSpace(eventDataString(data, key))
-	if raw == "" {
-		return time.Time{}
+func eventDataTime(data any, key string) time.Time {
+	if parsed, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(eventDataString(data, key))); err == nil {
+		return parsed.UTC()
 	}
-	parsed, err := time.Parse(time.RFC3339Nano, raw)
-	if err != nil {
-		return time.Time{}
-	}
-	return parsed.UTC()
+	return time.Time{}
 }
 
-func eventDataInt(data interface{}, key string) int       { return int(eventDataFloat(data, key)) }
-func eventDataInt64(data interface{}, key string) int64   { return int64(eventDataFloat(data, key)) }
+func eventDataInt(data any, key string) int     { return int(eventDataFloat(data, key)) }
+func eventDataInt64(data any, key string) int64 { return int64(eventDataFloat(data, key)) }
 
-func eventDataFloat(data interface{}, key string) float64 {
+func eventDataFloat(data any, key string) float64 {
 	var raw any
-	switch typed := data.(type) {
+	switch m := data.(type) {
 	case map[string]float64:
-		return typed[key]
+		return m[key]
 	case map[string]int:
-		return float64(typed[key])
+		return float64(m[key])
 	case map[string]int64:
-		return float64(typed[key])
+		return float64(m[key])
 	case map[string]any:
-		raw = typed[key]
+		raw = m[key]
 	default:
 		return 0
 	}
@@ -813,14 +578,14 @@ func eventDataFloat(data interface{}, key string) float64 {
 	}
 }
 
-func eventDataBool(data interface{}, key string) bool {
-	switch typed := data.(type) {
+func eventDataBool(data any, key string) bool {
+	switch m := data.(type) {
 	case map[string]bool:
-		return typed[key]
+		return m[key]
 	case map[string]string:
-		return strings.EqualFold(typed[key], "true")
+		return strings.EqualFold(m[key], "true")
 	case map[string]any:
-		switch v := typed[key].(type) {
+		switch v := m[key].(type) {
 		case bool:
 			return v
 		case string:
@@ -828,6 +593,13 @@ func eventDataBool(data interface{}, key string) bool {
 		}
 	}
 	return false
+}
+
+func eventDataField(data any, key string) any {
+	if m, ok := data.(map[string]any); ok {
+		return m[key]
+	}
+	return nil
 }
 
 func decodeEventJSON[T any](value any) (T, bool) {
@@ -838,70 +610,49 @@ func decodeEventJSON[T any](value any) (T, bool) {
 	if direct, ok := value.(T); ok {
 		return direct, true
 	}
-	raw, err := json.Marshal(value)
-	if err != nil || json.Unmarshal(raw, &out) != nil {
-		return out, false
+	if raw, err := json.Marshal(value); err == nil && json.Unmarshal(raw, &out) == nil {
+		return out, true
 	}
-	return out, true
+	return out, false
 }
 
-func eventDataField(data any, key string) any {
-	m, ok := data.(map[string]any)
-	if !ok {
-		return nil
-	}
-	return m[key]
-}
-
-func eventDataUsageCalls(data interface{}, key string) []runTokenUsageCall {
-	calls, _ := decodeEventJSON[[]runTokenUsageCall](eventDataField(data, key))
+func eventDataUsageCalls(data any, key string) []session.TokenUsageCall {
+	calls, _ := decodeEventJSON[[]session.TokenUsageCall](eventDataField(data, key))
 	return calls
 }
 
-func eventDataChapterIllustration(data interface{}, key string) *session.ChapterIllustration {
-	result, ok := decodeEventJSON[session.ChapterIllustration](eventDataField(data, key))
-	if !ok || strings.TrimSpace(result.Schema) == "" || strings.TrimSpace(result.ImagePath) == "" {
-		return nil
+func eventDataChapterIllustration(data any, key string) *session.ChapterIllustration {
+	if res, ok := decodeEventJSON[session.ChapterIllustration](eventDataField(data, key)); ok && strings.TrimSpace(res.Schema) != "" && strings.TrimSpace(res.ImagePath) != "" {
+		return &res
 	}
-	return &result
+	return nil
 }
 
-func eventDataAskInteraction(data interface{}) *session.AskInteraction {
-	interaction, ok := decodeEventJSON[session.AskInteraction](data)
+func eventDataAskInteraction(data any) *session.AskInteraction {
+	ask, ok := decodeEventJSON[session.AskInteraction](data)
 	if !ok {
 		return nil
 	}
-	interaction.ID = strings.TrimSpace(interaction.ID)
-	interaction.ToolCallID = strings.TrimSpace(interaction.ToolCallID)
-	interaction.AgentKind = strings.TrimSpace(interaction.AgentKind)
-	interaction.Status = strings.TrimSpace(interaction.Status)
-	if interaction.ID == "" || interaction.ToolCallID == "" || interaction.AgentKind == "" {
+	ask.ID, ask.ToolCallID, ask.AgentKind, ask.Status = strings.TrimSpace(ask.ID), strings.TrimSpace(ask.ToolCallID), strings.TrimSpace(ask.AgentKind), strings.TrimSpace(ask.Status)
+	if ask.ID == "" || ask.ToolCallID == "" || ask.AgentKind == "" || (ask.Status != session.AskPending && ask.Status != session.AskAnswered && ask.Status != session.AskCancelled) {
 		return nil
 	}
-	if interaction.Status != session.AskPending && interaction.Status != session.AskAnswered && interaction.Status != session.AskCancelled {
-		return nil
-	}
-	return &interaction
+	return &ask
 }
 
-func eventDataToolPresentation(data interface{}) *agenttool.ToolPresentation {
-	presentation, ok := decodeEventJSON[agenttool.ToolPresentation](eventDataField(data, "tool_presentation"))
-	if !ok {
-		return nil
+func eventDataToolPresentation(data any) *agenttool.ToolPresentation {
+	if pres, ok := decodeEventJSON[agenttool.ToolPresentation](eventDataField(data, "tool_presentation")); ok {
+		if norm, err := pres.Normalize(); err == nil {
+			return &norm
+		}
 	}
-	normalized, err := presentation.Normalize()
-	if err != nil {
-		return nil
-	}
-	return &normalized
+	return nil
 }
 
 func parseWriteLoreItemsToolResult(toolName, content string) ([]string, []string) {
 	if toolName != "write_lore_items" {
 		return nil, nil
 	}
-	var itemIDs []string
-	var deletedIDs []string
 	var structured struct {
 		ItemIDs    []string `json:"item_ids"`
 		DeletedIDs []string `json:"deleted_ids"`
@@ -909,13 +660,12 @@ func parseWriteLoreItemsToolResult(toolName, content string) ([]string, []string
 	if json.Unmarshal([]byte(content), &structured) == nil && (structured.ItemIDs != nil || structured.DeletedIDs != nil) {
 		return structured.ItemIDs, structured.DeletedIDs
 	}
+	var itemIDs, deletedIDs []string
 	for _, line := range strings.Split(content, "\n") {
 		line = strings.TrimSpace(line)
 		if raw, ok := strings.CutPrefix(line, "item_ids:"); ok {
 			_ = json.Unmarshal([]byte(strings.TrimSpace(raw)), &itemIDs)
-			continue
-		}
-		if raw, ok := strings.CutPrefix(line, "deleted_ids:"); ok {
+		} else if raw, ok := strings.CutPrefix(line, "deleted_ids:"); ok {
 			_ = json.Unmarshal([]byte(strings.TrimSpace(raw)), &deletedIDs)
 		}
 	}
