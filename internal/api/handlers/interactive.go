@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
 	"strings"
 
 	"github.com/cloudwego/hertz/pkg/app"
@@ -391,9 +393,7 @@ func (h *Handlers) handleInteractiveChatCommand(ctx context.Context, c *app.Requ
 		return
 	}
 	kind := appsvc.CommandKind(strings.TrimSpace(body.Type))
-	switch kind {
-	case appsvc.CommandFollowUp, appsvc.CommandSteerQueued, appsvc.CommandCancelQueued, appsvc.CommandAbort, appsvc.CommandSuspend:
-	default:
+	if !slices.Contains([]appsvc.CommandKind{appsvc.CommandFollowUp, appsvc.CommandSteerQueued, appsvc.CommandCancelQueued, appsvc.CommandAbort, appsvc.CommandSuspend}, kind) {
 		kind = ""
 	}
 	switch {
@@ -434,9 +434,7 @@ func registerPresetCRUD[T any](
 	g.GET(base, callJSON(500, func(_ context.Context, _ *app.RequestContext) (any, error) {
 		items, err := list()
 		resp := map[string]any{listKey: items}
-		for k, v := range extra {
-			resp[k] = v
-		}
+		maps.Copy(resp, extra)
 		return resp, err
 	}))
 	g.POST(base, bindCall("detail:", 400, func(_ context.Context, _ *app.RequestContext, body T) (T, error) { return create(body) }))

@@ -150,12 +150,10 @@ func TestErrorEnvelopeDiagnosticsAndCompression(t *testing.T) {
 		t.Fatalf("expected gzip, got %q", gzResp.Header().Get("Content-Encoding"))
 	}
 	zr := must(gzip.NewReader(bytes.NewReader(gzResp.Body.Bytes())))(t)
-	decoded, err := io.ReadAll(zr)
+	decoded := must(io.ReadAll(zr))(t)
 	_ = zr.Close()
-	if err != nil || !strings.Contains(string(decoded), "request_id") || !strings.Contains(string(decoded), "图像方案至少需要一个启用且非空的注入规则") ||
-		!strings.Contains(logs.String(), "error=") || !strings.Contains(logs.String(), "图像方案至少需要一个启用且非空的注入规则") {
-		t.Fatalf("compressed diagnostics/log mismatch: err=%v body=%s logs=%s", err, decoded, logs.String())
-	}
+	assertContains(t, string(decoded), "request_id", "图像方案至少需要一个启用且非空的注入规则")
+	assertContains(t, logs.String(), "error=", "图像方案至少需要一个启用且非空的注入规则")
 
 	errResp := mustStatus(t, ut.PerformRequest(h.Engine, "POST", "/files/private-title", nil), 500)
 	body := mustDecode[map[string]any](t, errResp, 500)
@@ -166,11 +164,7 @@ func TestErrorEnvelopeDiagnosticsAndCompression(t *testing.T) {
 		!strings.Contains(details["detail"].(string), "disk full") {
 		t.Fatalf("incomplete HTTP diagnostics: %s", errResp.Body.String())
 	}
-	for _, secret := range []string{"alice", "private-key", "private-title"} {
-		if strings.Contains(errResp.Body.String(), secret) {
-			t.Fatalf("diagnostic exposed %q: %s", secret, errResp.Body.String())
-		}
-	}
+	assertNotContains(t, errResp.Body.String(), "alice", "private-key", "private-title")
 }
 
 func TestAnalyticsAPIRejectsContentAndKeepsHostPreferencesIndependentOfProjects(t *testing.T) {
@@ -191,14 +185,10 @@ func TestAnalyticsAPIRejectsContentAndKeepsHostPreferencesIndependentOfProjects(
 	for _, f := range []string{"writing", "game"} {
 		mustStatus(t, performJSONRequest(t, server, "POST", "/api/analytics/activity", map[string]string{"feature": f}), 200)
 	}
-	for _, p := range []string{"/api/analytics/open", "/api/analytics/error"} {
-		body := map[string]string{}
-		if p == "/api/analytics/error" {
-			body["error_code"] = "react_error"
-		}
-		mustStatus(t, performJSONRequest(t, server, "POST", p, body), 200)
+	for path, body := range map[string]map[string]string{"/api/analytics/open": {}, "/api/analytics/error": {"error_code": "react_error"}} {
+		mustStatus(t, performJSONRequest(t, server, "POST", path, body), 200)
 		body["content"] = "private manuscript"
-		mustStatus(t, performJSONRequest(t, server, "POST", p, body), 400)
+		mustStatus(t, performJSONRequest(t, server, "POST", path, body), 400)
 	}
 	for _, code := range []string{"unknown", "authentication", "private manuscript"} {
 		mustStatus(t, performJSONRequest(t, server, "POST", "/api/analytics/error", map[string]string{"error_code": code}), 400)

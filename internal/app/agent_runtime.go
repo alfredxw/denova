@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -35,6 +36,11 @@ import (
 	agentcanonical "github.com/alfredxw/denova/agent/session/canonical"
 )
 
+type (
+	AgentRuntimeRecoveryRequest = appagentruntime.RecoveryRequest
+	AgentRuntimeRecoveryResult  = appagentruntime.RecoveryResult
+)
+
 type InteractiveAgentActiveView struct {
 	Task                  *apptask.Snapshot
 	Info                  InteractiveTaskInfo
@@ -50,99 +56,73 @@ func (a *App) InteractiveAgentActiveView(ctx context.Context, storyID, branchID 
 		return InteractiveAgentActiveView{}
 	}
 	storyID, branchID = strings.TrimSpace(storyID), strings.TrimSpace(branchID)
-	a.mu.RLock()
-	workspace, projectID := strings.TrimSpace(a.workspace), ""
-	if a.cfg != nil {
-		projectID = strings.TrimSpace(a.cfg.ProjectID)
-	}
-	a.mu.RUnlock()
-	if workspace == "" || storyID == "" {
+	ws, projectID, _, _ := a.workspaceRuntimeSnapshot()
+	if ws == "" || storyID == "" {
 		return InteractiveAgentActiveView{}
 	}
-	operation, err := a.acquireWorkspaceOperation(ctx, workspace, true)
+	op, err := a.acquireWorkspaceOperation(ctx, ws, true)
 	if err != nil {
 		return InteractiveAgentActiveView{}
 	}
-	defer operation.Release()
+	defer op.Release()
 
 	a.mu.RLock()
-	executionRuntime, store := a.executionRuntime, a.interactive
+	execRT, store := a.executionRuntime, a.interactive
 	task, info := activeInteractiveTaskLocked(a, storyID, branchID)
 	a.mu.RUnlock()
-	projectionBranch := branchID
+	projBranch := branchID
 	if task != nil && strings.TrimSpace(info.BranchID) != "" {
-		projectionBranch = info.BranchID
+		projBranch = info.BranchID
 	}
-	resolved, err := resolveInteractiveProjectionBranch(store, storyID, projectionBranch)
+	resolved, err := resolveInteractiveProjectionBranch(store, storyID, projBranch)
 	if err != nil {
-		slog.ErrorContext(ctx, fmt.Sprintf("[agent-runtime-projection] resolve game binding failed workspace=%s story_id=%s branch_id=%s err=%v", workspace, storyID, projectionBranch, err))
+		slog.ErrorContext(ctx, fmt.Sprintf("[agent-runtime-projection] resolve game binding failed workspace=%s story_id=%s branch_id=%s err=%v", ws, storyID, projBranch, err))
 		resolved = ""
 	}
-	var runtimeSnapshot agentrun.RuntimeStatus
+	var runtimeSnap agentrun.RuntimeStatus
 	projected, externalSelected := false, false
 	if resolved != "" {
-		if snapshot, found, err := store.BranchRuntimeConfig(storyID, resolved); err == nil && found {
-			externalSelected = snapshot.Engine().Kind != config.RuntimeNative
+		if snap, found, err := store.BranchRuntimeConfig(storyID, resolved); err == nil && found {
+			externalSelected = snap.Engine().Kind != config.RuntimeNative
+		}
+		if execRT != nil {
+			opts := agentrun.Options{AgentKind: agentrun.AgentKindInteractiveStory, ProjectID: projectID, Workspace: ws, StoryID: storyID, BranchID: resolved}
+			if bound, err := a.agentSession(opts, execRT); err == nil {
+				runtimeSnap, err = bound.Status(op.Context())
+				projected = err == nil
+			}
 		}
 	}
-	if resolved != "" && executionRuntime != nil {
-		options := agentrun.Options{
-			AgentKind: agentrun.AgentKindInteractiveStory, ProjectID: projectID,
-			Workspace: workspace, StoryID: storyID, BranchID: resolved,
-		}
-		if bound, err := a.agentSession(options, executionRuntime); err == nil {
-			runtimeSnapshot, err = bound.Status(operation.Context())
-			projected = err == nil
-		}
-	}
-	pendingInterruptionID := ""
+	pendingIntID := ""
 	if resolved != "" && store != nil {
 		pending, pendingErr := store.PendingTurnInterruption(storyID, resolved)
 		if externalSelected && (task == nil || task.Finished()) {
 			pending, pendingErr = interactiveapp.ExternalTurnInterruption(store, storyID, resolved)
 		}
 		if pendingErr != nil {
-			slog.ErrorContext(ctx, fmt.Sprintf("[agent-runtime-projection] load paused game turn failed workspace=%s story_id=%s branch_id=%s err=%v", workspace, storyID, resolved, pendingErr))
+			slog.ErrorContext(ctx, fmt.Sprintf("[agent-runtime-projection] load paused game turn failed workspace=%s story_id=%s branch_id=%s err=%v", ws, storyID, resolved, pendingErr))
 		} else if pending != nil {
-			pendingInterruptionID = strings.TrimSpace(pending.ID)
+			pendingIntID = strings.TrimSpace(pending.ID)
 		}
 	}
-
 	a.mu.RLock()
-	currentTask, currentInfo := activeInteractiveTaskLocked(a, storyID, branchID)
-	if lifecycleWorkspaceKey(a.workspace) != lifecycleWorkspaceKey(workspace) || a.executionRuntime != executionRuntime || a.interactive != store || currentTask != task || !sameInteractiveTaskInfo(currentInfo, info) {
-		a.mu.RUnlock()
+	defer a.mu.RUnlock()
+	curTask, curInfo := activeInteractiveTaskLocked(a, storyID, branchID)
+	if lifecycleWorkspaceKey(a.workspace) != lifecycleWorkspaceKey(ws) || a.executionRuntime != execRT || a.interactive != store || curTask != task || !sameInteractiveTaskInfo(curInfo, info) {
 		return InteractiveAgentActiveView{}
 	}
-	var taskSnapshot *apptask.Snapshot
+	var taskSnap *apptask.Snapshot
 	if task != nil {
-		snapshot := task.Snapshot()
-		taskSnapshot = &snapshot
+		snap := task.Snapshot()
+		taskSnap = &snap
 	}
-	a.mu.RUnlock()
-	return InteractiveAgentActiveView{
-		Task: taskSnapshot, Info: info, Runtime: runtimeSnapshot, RuntimeProjectionOK: projected,
-		PendingInterruptionID: pendingInterruptionID,
-	}
+	return InteractiveAgentActiveView{Task: taskSnap, Info: info, Runtime: runtimeSnap, RuntimeProjectionOK: projected, PendingInterruptionID: pendingIntID}
 }
 
-func sameInteractiveTaskInfo(left, right InteractiveTaskInfo) bool {
-	if left.TaskID != right.TaskID || left.CommandID != right.CommandID || left.ProjectID != right.ProjectID || left.Workspace != right.Workspace ||
-		left.StoryID != right.StoryID || left.BranchID != right.BranchID || left.Message != right.Message ||
-		left.RegenerateFromTurnID != right.RegenerateFromTurnID || len(left.Attachments) != len(right.Attachments) {
-		return false
-	}
-	for index := range left.Attachments {
-		if left.Attachments[index] != right.Attachments[index] {
-			return false
-		}
-	}
-	return true
-}
-
-func (a *App) InteractiveAgentRuntimeProjection(ctx context.Context, storyID, branchID string) (agentrun.RuntimeStatus, bool) {
-	view := a.InteractiveAgentActiveView(ctx, storyID, branchID)
-	return view.Runtime, view.RuntimeProjectionOK
+func sameInteractiveTaskInfo(l, r InteractiveTaskInfo) bool {
+	return l.TaskID == r.TaskID && l.CommandID == r.CommandID && l.ProjectID == r.ProjectID &&
+		l.Workspace == r.Workspace && l.StoryID == r.StoryID && l.BranchID == r.BranchID &&
+		l.Message == r.Message && l.RegenerateFromTurnID == r.RegenerateFromTurnID && slices.Equal(l.Attachments, r.Attachments)
 }
 
 func activeInteractiveTaskLocked(a *App, storyID, branchID string) (*apptask.Task, InteractiveTaskInfo) {
@@ -156,7 +136,7 @@ func activeInteractiveTaskLocked(a *App, storyID, branchID string) (*apptask.Tas
 	return run.task, run.info
 }
 
-func resolveInteractiveProjectionBranch(store *interactive.Store, storyID, requestedBranch string) (string, error) {
+func resolveInteractiveProjectionBranch(store *interactive.Store, storyID, requested string) (string, error) {
 	if store == nil {
 		return "", ErrNoWorkspace
 	}
@@ -164,73 +144,68 @@ func resolveInteractiveProjectionBranch(store *interactive.Store, storyID, reque
 	if err != nil {
 		return "", err
 	}
-	for _, branch := range branches {
-		if (requestedBranch != "" && branch.ID == requestedBranch) || (requestedBranch == "" && branch.Current) {
-			return strings.TrimSpace(branch.ID), nil
+	for _, b := range branches {
+		if (requested != "" && b.ID == requested) || (requested == "" && b.Current) {
+			return strings.TrimSpace(b.ID), nil
 		}
 	}
-	if requestedBranch != "" {
+	if requested != "" {
 		return "", errors.New("interactive story branch does not exist")
 	}
 	return "", errors.New("interactive story has no current branch")
 }
 
-func projectAgentRuntime(ctx context.Context, executionRuntime *agentexecution.Runtime, options agentrun.Options) (agentrun.RuntimeStatus, bool) {
-	return appagentruntime.RuntimeProjection(ctx, executionRuntime, options)
-}
-
-func (a *App) agentSession(options agentrun.Options, native *agentexecution.Runtime) (*agentruntime.Session, error) {
-	if options.AgentKind != agentrun.AgentKindInteractiveStory {
+func (a *App) agentSession(opts agentrun.Options, native *agentexecution.Runtime) (*agentruntime.Session, error) {
+	if opts.AgentKind != agentrun.AgentKindInteractiveStory {
 		a.mu.RLock()
 		sessions := a.sessionStore
 		a.mu.RUnlock()
-		journal, err := sessions.Get(options.SessionID)
+		journal, err := sessions.Get(opts.SessionID)
 		if err != nil {
 			return nil, err
 		}
-		snapshot, _ := journal.RuntimeConfig()
-		return a.AgentEngines().ConversationSession(native, options, journal, snapshot.Engine())
+		snap, _ := journal.RuntimeConfig()
+		return a.AgentEngines().ConversationSession(native, opts, journal, snap.Engine())
 	}
-	state, selected, err := a.externalProductState(options)
+	state, selected, err := a.externalProductState(opts)
 	if err != nil {
 		return nil, err
 	}
 	if !selected {
-		return agentruntime.NativeSession(native, options), nil
+		return agentruntime.NativeSession(native, opts), nil
 	}
-	return a.AgentEngines().ExternalSession(options, state, nil)
+	return a.AgentEngines().ExternalSession(opts, state, nil)
 }
 
-func (a *App) externalProductState(options agentrun.Options) (agentruntime.ProductState, bool, error) {
+func (a *App) externalProductState(opts agentrun.Options) (agentruntime.ProductState, bool, error) {
 	a.mu.RLock()
 	sessions, stories := a.sessionStore, a.interactive
 	a.mu.RUnlock()
-	if options.AgentKind == agentrun.AgentKindInteractiveStory {
-		snapshot, found, err := stories.BranchRuntimeConfig(options.StoryID, options.BranchID)
-		if err != nil || !found || snapshot.Engine().Kind == config.RuntimeNative {
+	if opts.AgentKind == agentrun.AgentKindInteractiveStory {
+		snap, found, err := stories.BranchRuntimeConfig(opts.StoryID, opts.BranchID)
+		if err != nil || !found || snap.Engine().Kind == config.RuntimeNative {
 			return agentruntime.ProductState{}, false, err
 		}
-		state, err := agentruntime.GameState(options, stories)
+		state, err := agentruntime.GameState(opts, stories)
 		return state, true, err
 	}
-	sess, err := sessions.Get(options.SessionID)
+	sess, err := sessions.Get(opts.SessionID)
 	if err != nil {
 		return agentruntime.ProductState{}, false, err
 	}
-	snapshot, found := sess.RuntimeConfig()
-	if !found || snapshot.Engine().Kind == config.RuntimeNative {
+	if snap, found := sess.RuntimeConfig(); !found || snap.Engine().Kind == config.RuntimeNative {
 		return agentruntime.ProductState{}, false, nil
 	}
-	state, err := agentruntime.SessionState(options, sess)
+	state, err := agentruntime.SessionState(opts, sess)
 	return state, true, err
 }
 
-func (a *App) externalController(options agentrun.Options) (*agentruntime.ExternalController, bool, error) {
-	state, selected, err := a.externalProductState(options)
+func (a *App) externalController(opts agentrun.Options) (*agentruntime.ExternalController, bool, error) {
+	state, selected, err := a.externalProductState(opts)
 	if err != nil || !selected {
 		return nil, selected, err
 	}
-	control, err := a.AgentEngines().ExternalControl(options, state)
+	control, err := a.AgentEngines().ExternalControl(opts, state)
 	return control, true, err
 }
 
@@ -238,25 +213,24 @@ func (a *App) AgentHostCapabilities(_ context.Context, cfg *config.Config, agent
 	host := agents.AgentHostCapabilities{Interactive: true}
 	if a != nil && a.platform != nil {
 		var err error
-		if host.PluginTools, err = a.platform.HostAgentTools(cfg, agentKind); err != nil {
-			return host, err
-		}
+		host.PluginTools, err = a.platform.HostAgentTools(cfg, agentKind)
+		return host, err
 	}
 	return host, nil
 }
 
-func (a *App) AgentsProjectAgentHostCapabilities(ctx context.Context, cfg *config.Config, agentKind string) (agents.AgentHostCapabilities, error) {
+func (a *App) agentsProjectAgentHostCapabilities(ctx context.Context, cfg *config.Config, agentKind string) (agents.AgentHostCapabilities, error) {
 	host, err := a.AgentHostCapabilities(ctx, cfg, agentKind)
 	if err != nil || a == nil {
 		return host, err
 	}
 	adapter, err := trajectory.NewReadAdapter(trajectory.Catalog{
 		Sources: func(ctx context.Context) ([]trajectory.Source, error) {
-			sources, issues, sourceErr := a.globalTrajectorySources(ctx)
+			sources, issues, err := a.globalTrajectorySources(ctx)
 			for _, issue := range issues {
 				slog.WarnContext(ctx, "[trajectory] skip unavailable Project source", "project_id", issue.ProjectID, "error", issue.Message)
 			}
-			return sources, sourceErr
+			return sources, err
 		},
 		Outcomes: a.trajectoryOutcomes,
 		Limit:    100,
@@ -272,52 +246,51 @@ func (a *App) AgentsProjectAgentHostCapabilities(ctx context.Context, cfg *confi
 	return host, nil
 }
 
-func (a *App) prepareChildDefinition(ctx context.Context, request agentexecution.ChildDefinitionRequest) (agentexecution.ChildDefinition, error) {
-	binding, err := agentrun.RuntimeBindingFromAgentSessionKey(request.Parent)
+func (a *App) prepareChildDefinition(ctx context.Context, req agentexecution.ChildDefinitionRequest) (agentexecution.ChildDefinition, error) {
+	binding, err := agentrun.RuntimeBindingFromAgentSessionKey(req.Parent)
 	if err != nil {
 		return agentexecution.ChildDefinition{}, fmt.Errorf("decode delegated parent Session: %w", err)
 	}
 	var parentText string
-	if request.HostData != nil {
-		var envelope struct {
+	if req.HostData != nil {
+		var env struct {
 			Caller struct {
 				Message string `json:"message"`
 			} `json:"caller"`
 		}
-		_ = json.Unmarshal(request.HostData.Data, &envelope)
-		parentText = envelope.Caller.Message
+		_ = json.Unmarshal(req.HostData.Data, &env)
+		parentText = env.Caller.Message
 	}
-	turn, err := agentlifecycle.DecodeTurnHostData(agent.Input{Text: parentText, HostData: request.HostData})
+	turn, err := agentlifecycle.DecodeTurnHostData(agent.Input{Text: parentText, HostData: req.HostData})
 	if err != nil {
 		return agentexecution.ChildDefinition{}, fmt.Errorf("decode delegated parent input: %w", err)
 	}
-	parentRequest := turn.ChatRequest()
-	finalize := func(definition agent.Definition, definitionErr error) (agentexecution.ChildDefinition, error) {
-		if definitionErr != nil {
-			return agentexecution.ChildDefinition{}, definitionErr
+	parentReq := turn.ChatRequest()
+	finalize := func(def agent.Definition, defErr error) (agentexecution.ChildDefinition, error) {
+		if defErr != nil {
+			return agentexecution.ChildDefinition{}, defErr
 		}
 		if a == nil || a.projectRegistry == nil {
 			return agentexecution.ChildDefinition{}, agentexecution.ErrCyclePreparationUnavailable
 		}
-		record, err := a.projectRegistry.Get(binding.ProjectID)
+		rec, err := a.projectRegistry.Get(binding.ProjectID)
 		if err != nil {
 			return agentexecution.ChildDefinition{}, err
 		}
-		layout, err := a.projectRegistry.EnsureStore(record)
+		layout, err := a.projectRegistry.EnsureStore(rec)
 		if err != nil {
 			return agentexecution.ChildDefinition{}, err
 		}
-		definition.AttachmentRoot = layout.StoreRoot
-		return agentexecution.ChildDefinition{Definition: definition, Workspace: layout.ContentRoot}, nil
+		def.AttachmentRoot = layout.StoreRoot
+		return agentexecution.ChildDefinition{Definition: def, Workspace: layout.ContentRoot}, nil
 	}
 	switch binding.AgentKind {
 	case agentrun.AgentKindGeneral, agentrun.AgentKindIDE:
-		return finalize(a.AgentChat().PrepareChildDefinition(ctx, binding, request.Child, parentRequest))
+		return finalize(a.AgentChat().PrepareChildDefinition(ctx, binding, req.Child, parentReq))
 	case agentrun.AgentKindInteractiveStory:
-		cycle, err := a.prepareInteractiveAgentCycle(ctx, interactiveAgentCycleRequest{
-			CommandID: parentRequest.CommandID, StoryID: binding.StoryID, BranchID: binding.BranchID,
-			Message: parentRequest.Message, StyleScenes: parentRequest.StyleScenes, Locale: parentRequest.Locale,
-			InputVisibility: parentRequest.InputVisibility,
+		cycle, err := a.prepareInteractiveAgentCycle(ctx, InteractiveAgentStartRequest{
+			CommandID: parentReq.CommandID, StoryID: binding.StoryID, BranchID: binding.BranchID,
+			Message: parentReq.Message, StyleScenes: parentReq.StyleScenes, Locale: parentReq.Locale, InputVisibility: parentReq.InputVisibility,
 		})
 		if err != nil {
 			return agentexecution.ChildDefinition{}, err
@@ -325,27 +298,27 @@ func (a *App) prepareChildDefinition(ctx context.Context, request agentexecution
 		if cycle.externalAssembly != nil {
 			return agentexecution.ChildDefinition{}, fmt.Errorf("%w: external Game does not support Native delegation", agentexecution.ErrCyclePreparationUnavailable)
 		}
-		return finalize(agentdelegation.ChildDefinition(cycle.definition, request.Child))
+		return finalize(agentdelegation.ChildDefinition(cycle.definition, req.Child))
 	default:
 		return agentexecution.ChildDefinition{}, fmt.Errorf("%w: Agent kind %q does not support delegation", agentexecution.ErrCyclePreparationUnavailable, binding.AgentKind)
 	}
 }
 
-func (a *App) prepareInteractiveProfileCycle(ctx context.Context, request agentexecution.CycleRestoreRequest, binding agentrun.RuntimeBinding) (agentexecution.Cycle, error) {
+func (a *App) prepareInteractiveProfileCycle(ctx context.Context, req agentexecution.CycleRestoreRequest, binding agentrun.RuntimeBinding) (agentexecution.Cycle, error) {
 	var target interactiveAgentCommandTarget
-	if strings.TrimSpace(request.Options.TaskID) != "" {
+	if taskID := strings.TrimSpace(req.Options.TaskID); taskID != "" {
 		var err error
 		if target, err = a.activeAgentCommandTarget(binding.StoryID, binding.BranchID); err != nil {
 			return agentexecution.Cycle{}, err
 		}
-		if target.task.ID() != strings.TrimSpace(request.Options.TaskID) {
+		if target.task.ID() != taskID {
 			return agentexecution.Cycle{}, ErrAgentContextChanged
 		}
 	}
-	cycle, err := a.prepareInteractiveAgentCycle(ctx, interactiveAgentCycleRequest{
-		CommandID: string(request.CommandID), StoryID: binding.StoryID, BranchID: binding.BranchID,
-		Message: request.Request.Message, StyleScenes: request.Request.StyleScenes,
-		Locale: request.Request.Locale, InputVisibility: request.Request.InputVisibility,
+	cycle, err := a.prepareInteractiveAgentCycle(ctx, InteractiveAgentStartRequest{
+		CommandID: string(req.CommandID), StoryID: binding.StoryID, BranchID: binding.BranchID,
+		Message: req.Request.Message, StyleScenes: req.Request.StyleScenes,
+		Locale: req.Request.Locale, InputVisibility: req.Request.InputVisibility,
 	})
 	if err != nil {
 		return agentexecution.Cycle{}, err
@@ -354,18 +327,16 @@ func (a *App) prepareInteractiveProfileCycle(ctx context.Context, request agente
 		return agentexecution.Cycle{}, fmt.Errorf("%w: prepared game runtime does not match durable binding", agentexecution.ErrCyclePreparationUnavailable)
 	}
 	if target.task != nil {
-		if cycle.executionRuntime != target.executionRuntime {
-			return agentexecution.Cycle{}, ErrAgentContextChanged
-		}
-		if err := a.confirmActiveAgentCommandTarget(target); err != nil {
+		cur, err := a.activeAgentCommandTarget(target.info.StoryID, target.info.BranchID)
+		if err != nil {
 			return agentexecution.Cycle{}, err
 		}
+		if cycle.executionRuntime != target.executionRuntime || cur.task != target.task || cur.executionRuntime != target.executionRuntime || cur.info.Workspace != target.info.Workspace {
+			return agentexecution.Cycle{}, ErrAgentContextChanged
+		}
 	}
-	cycle.bindCommit(request.Emit)
-	return agentexecution.Cycle{
-		Definition: cycle.definition, Conversation: cycle.conversation, BookService: cycle.bookService,
-		Request: cycle.request, Options: cycle.options(request.Options.TaskID),
-	}, nil
+	cycle.bindCommit(req.Emit)
+	return cycle.executionCycle(req.Options.TaskID), nil
 }
 
 type queuedExecutionProfile struct {
@@ -376,15 +347,9 @@ type queuedExecutionProfile struct {
 
 func (p queuedExecutionProfile) ID() agentexecution.ProfileID { return p.id }
 func (p queuedExecutionProfile) PrepareCycle(ctx context.Context, req agentexecution.CycleRestoreRequest) (agentexecution.Cycle, error) {
-	if p.prepare == nil {
-		return agentexecution.Cycle{}, fmt.Errorf("%w: profile %q cannot prepare a cycle", agentexecution.ErrProfileInvalid, p.id)
-	}
 	return p.prepare(ctx, req)
 }
 func (p queuedExecutionProfile) CanonicalInput(ctx context.Context, req agentexecution.CanonicalInputRequest) (agentcanonical.CanonicalAdapter, error) {
-	if p.canonical == nil {
-		return nil, fmt.Errorf("%w: profile %q has no canonical input boundary", agentexecution.ErrProfileInvalid, p.id)
-	}
 	return p.canonical(ctx, req)
 }
 
@@ -404,60 +369,60 @@ func (a *App) executionProfiles() []agentexecution.Profile {
 	}
 }
 
-func (a *App) sessionCanonicalInput(ctx context.Context, request agentexecution.CanonicalInputRequest) (agentcanonical.CanonicalAdapter, error) {
-	resolved := request.Request
+func (a *App) sessionCanonicalInput(ctx context.Context, req agentexecution.CanonicalInputRequest) (agentcanonical.CanonicalAdapter, error) {
+	resolved := req.Request
 	if len(resolved.CommentIDs) > 0 {
-		workspace, stateRoot := strings.TrimSpace(request.Binding.Workspace), ""
-		var versionSvc *book.VersionService
-		if projectID := strings.TrimSpace(request.Binding.ProjectID); projectID != "" {
-			_, layout, err := a.resolveProject(projectID, true)
+		ws, stateRoot := strings.TrimSpace(req.Binding.Workspace), ""
+		var verSvc *book.VersionService
+		if pid := strings.TrimSpace(req.Binding.ProjectID); pid != "" {
+			_, layout, err := a.resolveProject(pid, true)
 			if err != nil {
 				return nil, err
 			}
-			workspace, stateRoot = layout.ContentRoot, layout.StoreRoot
-			if res, vErr := a.ProjectFiles().ProjectVersions(projectID); vErr == nil {
-				versionSvc = res.VersionService
+			ws, stateRoot = layout.ContentRoot, layout.StoreRoot
+			if res, err := a.ProjectFiles().ProjectVersions(pid); err == nil {
+				verSvc = res.VersionService
 			}
 		} else {
 			a.mu.RLock()
 			if a.cfg != nil {
 				stateRoot = a.cfg.ProjectStoreDir
 			}
-			versionSvc = a.versionService
+			verSvc = a.versionService
 			a.mu.RUnlock()
 		}
 		if err := reviewapp.Resolve(ctx, reviewapp.Runtime{
-			Workspace: workspace, StateRoot: stateRoot, SessionID: request.Binding.SessionID,
-			BookService: book.NewService(workspace), VersionService: versionSvc,
+			Workspace: ws, StateRoot: stateRoot, SessionID: req.Binding.SessionID,
+			BookService: book.NewService(ws), VersionService: verSvc,
 		}, &resolved); err != nil {
 			return nil, err
 		}
 	}
-	request.Request = resolved
+	req.Request = resolved
 	return agentcanonical.CanonicalAdapterFuncs{
-		CapabilityIdentity: request.Identity,
+		CapabilityIdentity: req.Identity,
 		MaterializeInputFn: func(ctx context.Context, input agentcanonical.InputCommitRequest) (agentcanonical.CommitReceipt, error) {
-			if request.Input.Text != agentchat.CallerView(request.Request).Message {
+			if req.Input.Text != agentchat.CallerView(req.Request).Message {
 				return agentcanonical.CommitReceipt{}, errors.New("accepted Session input changed after admission")
 			}
 			intent, err := session.NewDomainCommitIntent(session.DomainCommitIdentity{
-				CommandID: string(request.CommandID), OperationID: string(request.RunID), Cycle: request.Cycle,
-			}, agentschema.UserMessageWithAttachments(request.Input.Text, request.Input.Attachments), session.MessageMetadata{
-				AgentKind:      request.Options.AgentKind,
-				UserReferences: append([]AgentSessionUserMessageReference(nil), agentchat.UserMessageReferencesForRequest(request.Request)...),
-				DisplayContent: request.Request.DisplayMessage,
-				ContextOnly:    request.Request.InputVisibility == agentrun.InputModelOnly,
+				CommandID: string(req.CommandID), OperationID: string(req.RunID), Cycle: req.Cycle,
+			}, agentschema.UserMessageWithAttachments(req.Input.Text, req.Input.Attachments), session.MessageMetadata{
+				AgentKind:      req.Options.AgentKind,
+				UserReferences: slices.Clone(agentchat.UserMessageReferencesForRequest(req.Request)),
+				DisplayContent: req.Request.DisplayMessage,
+				ContextOnly:    req.Request.InputVisibility == agentrun.InputModelOnly,
 			})
 			if err != nil {
 				return agentcanonical.CommitReceipt{}, err
 			}
 			intent.Checkpoint = input.Checkpoint
-			receipt, err := a.commitSessionAcceptedInput(ctx, request.Binding, intent)
+			receipt, err := a.commitSessionAcceptedInput(ctx, req.Binding, intent)
 			if err != nil {
 				return agentcanonical.CommitReceipt{}, err
 			}
-			if request.Options.InputCommitEffect != nil {
-				if err := request.Options.InputCommitEffect.Apply(ctx, agentrun.InputCommitEffectRequest{
+			if req.Options.InputCommitEffect != nil {
+				if err := req.Options.InputCommitEffect.Apply(ctx, agentrun.InputCommitEffectRequest{
 					CommandID: input.Identity.CommandID, OperationID: input.Identity.RunID, Cycle: input.Identity.Cycle, Hash: input.Hash,
 				}); err != nil {
 					return agentcanonical.CommitReceipt{}, fmt.Errorf("run Denova input-commit callback: %w", err)
@@ -471,12 +436,12 @@ func (a *App) sessionCanonicalInput(ctx context.Context, request agentexecution.
 func (a *App) commitSessionAcceptedInput(ctx context.Context, binding agentrun.RuntimeBinding, intent session.DomainCommitIntent) (session.DomainCommitReceipt, error) {
 	if a != nil {
 		a.mu.RLock()
-		projectID, store := "", a.sessionStore
+		pid, store := "", a.sessionStore
 		if a.cfg != nil {
-			projectID = strings.TrimSpace(a.cfg.ProjectID)
+			pid = strings.TrimSpace(a.cfg.ProjectID)
 		}
 		a.mu.RUnlock()
-		if store != nil && projectID != "" && projectID == strings.TrimSpace(binding.ProjectID) {
+		if store != nil && pid != "" && pid == strings.TrimSpace(binding.ProjectID) {
 			sess, err := store.Get(binding.SessionID)
 			if err != nil {
 				return session.DomainCommitReceipt{}, err
@@ -491,34 +456,31 @@ func (a *App) commitSessionAcceptedInput(ctx context.Context, binding agentrun.R
 	return session.CommitStoredDomainMessage(ctx, dir, binding.SessionID, intent)
 }
 
-func (a *App) gameCanonicalInput(_ context.Context, request agentexecution.CanonicalInputRequest) (agentcanonical.CanonicalAdapter, error) {
-	_, layout, err := a.resolveProject(request.Binding.ProjectID, true)
+func (a *App) gameCanonicalInput(_ context.Context, req agentexecution.CanonicalInputRequest) (agentcanonical.CanonicalAdapter, error) {
+	_, layout, err := a.resolveProject(req.Binding.ProjectID, true)
 	if err != nil {
 		return nil, err
 	}
 	return agentcanonical.CanonicalAdapterFuncs{
-		CapabilityIdentity: request.Identity,
+		CapabilityIdentity: req.Identity,
 		MaterializeInputFn: func(_ context.Context, input agentcanonical.InputCommitRequest) (agentcanonical.CommitReceipt, error) {
 			intent, err := interactive.NewPlayerInputIntent(interactive.DomainCommitIdentity{
-				CommandID: string(request.CommandID), OperationID: string(request.RunID), Cycle: request.Cycle,
-			}, request.Binding.BranchID, request.Input.Text)
+				CommandID: string(req.CommandID), OperationID: string(req.RunID), Cycle: req.Cycle,
+			}, req.Binding.BranchID, req.Input.Text)
 			if err != nil {
 				return agentcanonical.CommitReceipt{}, err
 			}
-			if intent, err = intent.WithAttachments(request.Input.Attachments); err != nil {
+			if intent, err = intent.WithAttachments(req.Input.Attachments); err != nil {
 				return agentcanonical.CommitReceipt{}, err
 			}
-			if request.Request.InputVisibility == agentrun.InputModelOnly {
+			if req.Request.InputVisibility == agentrun.InputModelOnly {
 				if intent, err = intent.WithContextOnly(); err != nil {
 					return agentcanonical.CommitReceipt{}, err
 				}
 			}
 			intent.Checkpoint = input.Checkpoint
-			receipt, err := interactive.NewStore(layout.ContentRoot).CommitPlayerInput(request.Binding.StoryID, intent)
-			if err != nil {
-				return agentcanonical.CommitReceipt{}, err
-			}
-			return agentcanonical.CommitReceipt{Revision: receipt.Revision}, nil
+			receipt, err := interactive.NewStore(layout.ContentRoot).CommitPlayerInput(req.Binding.StoryID, intent)
+			return agentcanonical.CommitReceipt{Revision: receipt.Revision}, err
 		},
 	}, nil
 }
@@ -527,37 +489,25 @@ func (a *App) sessionDirectoryForBinding(binding agentrun.RuntimeBinding) (strin
 	if strings.TrimSpace(binding.SessionID) == "" {
 		return "", errors.New("Session canonical input binding has no session id")
 	}
+	ws := strings.TrimSpace(binding.Workspace)
 	if a != nil && a.projectRegistry != nil {
-		if projectID := strings.TrimSpace(binding.ProjectID); projectID != "" {
-			record, err := a.projectRegistry.Get(projectID)
-			if err != nil {
-				return "", err
-			}
-			layout, err := a.projectRegistry.EnsureStore(record)
-			if err != nil {
-				return "", err
-			}
-			return layout.SessionsDir(), nil
+		if pid := strings.TrimSpace(binding.ProjectID); pid != "" {
+			_, layout, err := a.projectRegistry.Resolve(pid, false)
+			return layout.SessionsDir(), err
 		}
-		if workspace := strings.TrimSpace(binding.Workspace); workspace != "" {
-			record, found, err := a.projectRegistry.FindByPath(workspace, true)
-			if err != nil {
+		if ws != "" {
+			if rec, found, err := a.projectRegistry.FindByPath(ws, true); err != nil {
 				return "", err
-			}
-			if found {
-				layout, err := a.projectRegistry.EnsureStore(record)
-				if err != nil {
-					return "", err
-				}
-				return layout.SessionsDir(), nil
+			} else if found {
+				layout, err := a.projectRegistry.EnsureStore(rec)
+				return layout.SessionsDir(), err
 			}
 		}
 	}
-	workspace := strings.TrimSpace(binding.Workspace)
-	if workspace == "" {
+	if ws == "" {
 		return "", errors.New("Session canonical input binding has no workspace")
 	}
-	return book.NewState(workspace).SessionDir(), nil
+	return book.NewState(ws).SessionDir(), nil
 }
 
 func portableApprovalRules(records []projectdomain.Record, rules []config.AgentApprovalRule) ([]config.AgentApprovalRule, bool) {
@@ -566,90 +516,273 @@ func portableApprovalRules(records []projectdomain.Record, rules []config.AgentA
 		return nil, false
 	}
 	byID, managed := make(map[string]projectdomain.Record, len(records)), make([]projectdomain.Record, 0, len(records))
-	for _, record := range records {
-		byID[strings.TrimSpace(record.ID)] = record
-		if record.Location.Kind == projectdomain.LocationManaged {
-			managed = append(managed, record)
+	for _, r := range records {
+		byID[strings.TrimSpace(r.ID)] = r
+		if r.Location.Kind == projectdomain.LocationManaged {
+			managed = append(managed, r)
 		}
 	}
-	result, changed := make([]config.AgentApprovalRule, 0, len(rules)), false
+	out, changed := make([]config.AgentApprovalRule, 0, len(rules)), false
 	for _, rule := range rules {
-		original := rule
-		if record, found := byID[rule.ProjectID]; found {
-			switch record.Location.Kind {
-			case projectdomain.LocationManaged:
+		orig := rule
+		if rec, found := byID[rule.ProjectID]; found {
+			if rec.Location.Kind == projectdomain.LocationManaged {
 				rule.Workspace = ""
-			case projectdomain.LocationExternal:
-				if rule.Workspace == "" {
-					changed = true
-					continue
-				}
+			} else if rec.Location.Kind == projectdomain.LocationExternal && rule.Workspace == "" {
+				changed = true
+				continue
 			}
 		} else if rule.ProjectID == "" && rule.Workspace != "" {
-			if projectID, found := managedProjectForApprovalPath(managed, rule.Workspace); found {
-				rule.ProjectID, rule.Workspace = projectID, ""
+			if pid, found := managedProjectForApprovalPath(managed, rule.Workspace); found {
+				rule.ProjectID, rule.Workspace = pid, ""
 			}
 		}
-		if rule != original {
-			changed = true
-		}
-		result = append(result, rule)
+		changed = changed || rule != orig
+		out = append(out, rule)
 	}
-	return result, changed
+	return out, changed
 }
 
-func managedProjectForApprovalPath(records []projectdomain.Record, workspace string) (string, bool) {
-	if workspace = strings.TrimSpace(workspace); workspace == "" {
+func managedProjectForApprovalPath(records []projectdomain.Record, ws string) (string, bool) {
+	if ws = strings.TrimSpace(ws); ws == "" {
 		return "", false
 	}
-	workspaceSlash, match := strings.TrimSuffix(strings.ReplaceAll(workspace, `\`, "/"), "/"), ""
-	for _, record := range records {
-		currentSlash := strings.TrimSuffix(strings.ReplaceAll(record.WorkspacePath, `\`, "/"), "/")
-		locationSlash := strings.Trim(strings.ReplaceAll(record.Location.Path, `\`, "/"), "/")
-		exact := currentSlash != "" && strings.EqualFold(workspaceSlash, currentSlash)
-		movedRoot := locationSlash != "" && strings.HasSuffix(strings.ToLower(workspaceSlash), "/"+strings.ToLower(locationSlash))
-		if !exact && !movedRoot {
+	wsSlash, match := strings.TrimSuffix(strings.ReplaceAll(ws, `\`, "/"), "/"), ""
+	for _, rec := range records {
+		curSlash := strings.TrimSuffix(strings.ReplaceAll(rec.WorkspacePath, `\`, "/"), "/")
+		locSlash := strings.Trim(strings.ReplaceAll(rec.Location.Path, `\`, "/"), "/")
+		if (curSlash == "" || !strings.EqualFold(wsSlash, curSlash)) && (locSlash == "" || !strings.HasSuffix(strings.ToLower(wsSlash), "/"+strings.ToLower(locSlash))) {
 			continue
 		}
-		if match != "" && match != record.ID {
+		if match != "" && match != rec.ID {
 			return "", false
 		}
-		match = record.ID
+		match = rec.ID
 	}
 	return match, match != ""
 }
 
 func canonicalApprovalRuleForPersistence(registry *projectdomain.Registry, rule config.AgentApprovalRule) config.AgentApprovalRule {
-	if registry == nil || strings.TrimSpace(rule.ProjectID) == "" {
-		return rule
-	}
-	if record, err := registry.Get(rule.ProjectID); err == nil && record.Location.Kind == projectdomain.LocationManaged {
-		rule.Workspace = ""
+	if registry != nil && strings.TrimSpace(rule.ProjectID) != "" {
+		if rec, err := registry.Get(rule.ProjectID); err == nil && rec.Location.Kind == projectdomain.LocationManaged {
+			rule.Workspace = ""
+		}
 	}
 	return rule
 }
 
 // InferNovelSplitRegex runs the model-only Tool Agent for novel import chapter splitting.
 func (a *App) InferNovelSplitRegex(ctx context.Context, sample string) (string, error) {
-	a.mu.RLock()
-	var runtimeCfg config.Config
-	if a.cfg != nil {
-		runtimeCfg = *a.cfg
-	}
-	workspace := a.workspace
-	a.mu.RUnlock()
-	runtimeCfg.Workspace = workspace
-	if layered, err := config.LoadLayeredWithStartupConfigAt(runtimeCfg.DataDir(), workspace, config.ProjectConfigPath(runtimeCfg.ProjectStoreDir)); err == nil {
+	runtimeCfg, _ := a.configCopy()
+	ws := a.Workspace()
+	runtimeCfg.Workspace = ws
+	if layered, err := config.LoadLayeredWithStartupConfigAt(runtimeCfg.DataDir(), ws, config.ProjectConfigPath(runtimeCfg.ProjectStoreDir)); err == nil {
 		appsettings.ApplyLayered(&runtimeCfg, layered)
 	} else {
-		slog.ErrorContext(ctx, fmt.Sprintf("[tool-agent] Failed to load layered settings workspace=%s err=%v", workspace, err))
+		slog.ErrorContext(ctx, fmt.Sprintf("[tool-agent] Failed to load layered settings workspace=%s err=%v", ws, err))
 	}
 	regex, err := agentmodeltask.InferChapterSplitRegex(ctx, &runtimeCfg, sample)
 	if err != nil {
-		slog.ErrorContext(ctx, fmt.Sprintf("[tool-agent] Novel import chapter regex inference failed workspace=%s err=%v", workspace, err))
+		slog.ErrorContext(ctx, fmt.Sprintf("[tool-agent] Novel import chapter regex inference failed workspace=%s err=%v", ws, err))
 		a.persistAgentCall(config.AgentKindToolAgent, sample, "执行失败："+err.Error())
 		return "", err
 	}
 	a.persistAgentCall(config.AgentKindToolAgent, sample, regex)
 	return regex, nil
+}
+
+func (a *App) RecoverInteractiveAgent(ctx context.Context, req AgentRuntimeRecoveryRequest) (AgentRuntimeRecoveryResult, error) {
+	if a == nil {
+		return AgentRuntimeRecoveryResult{}, ErrNoWorkspace
+	}
+	req.StoryID, req.BranchID = strings.TrimSpace(req.StoryID), strings.TrimSpace(req.BranchID)
+	if req.StoryID == "" {
+		return AgentRuntimeRecoveryResult{}, fmt.Errorf("interactive story is required")
+	}
+	a.interactiveAdmission.Lock()
+	defer a.interactiveAdmission.Unlock()
+	ws, projectID, store, execRT := a.workspaceRuntimeSnapshot()
+	a.mu.RLock()
+	existing := a.activeInteractiveRun
+	a.mu.RUnlock()
+	if ws == "" || execRT == nil || store == nil {
+		return AgentRuntimeRecoveryResult{}, ErrNoWorkspace
+	}
+	op, err := a.acquireWorkspaceOperation(ctx, ws, true)
+	if err != nil {
+		return AgentRuntimeRecoveryResult{}, err
+	}
+	defer op.Release()
+	branchID, err := resolveInteractiveProjectionBranch(store, req.StoryID, req.BranchID)
+	if err != nil {
+		return AgentRuntimeRecoveryResult{}, err
+	}
+	if existing != nil && existing.task != nil && existing.info.Workspace == ws && existing.info.StoryID == req.StoryID && existing.info.BranchID == branchID {
+		key := agentruntime.RecoveryActionKey(req.Action)
+		if existing.recovery == nil {
+			if receipt, ok := existing.recoveryActions[key]; ok {
+				return AgentRuntimeRecoveryResult{Task: existing.task, Action: req.Action, Receipt: receipt}, nil
+			}
+		} else if current, err := appagentruntime.FinishedRecoveryActionStillCurrent(op.Context(), existing.task, existing.recovery, req.Action); err != nil {
+			return AgentRuntimeRecoveryResult{}, err
+		} else if !current {
+			if receipt, ok := existing.recoveryActions[key]; ok {
+				return AgentRuntimeRecoveryResult{Task: existing.task, Action: req.Action, Receipt: receipt}, nil
+			}
+			if existing.task.Finished() {
+				return AgentRuntimeRecoveryResult{}, fmt.Errorf("%w: recovery display task is already settled", agentexecution.ErrRecoveryActionChanged)
+			}
+			receipt, err := existing.recovery.Resume(op.Context(), req.Action, existing.task.ID(), existing.task.Emit)
+			if err != nil {
+				return AgentRuntimeRecoveryResult{}, err
+			}
+			existing.recoveryActions[key] = receipt
+			return AgentRuntimeRecoveryResult{Task: existing.task, Action: req.Action, Receipt: receipt}, nil
+		}
+	}
+	if existing != nil && existing.task != nil && !existing.task.Finished() {
+		return AgentRuntimeRecoveryResult{}, ErrAgentOperationActive
+	}
+	opts := agentrun.Options{AgentKind: agentrun.AgentKindInteractiveStory, ProjectID: projectID, Workspace: ws, StoryID: req.StoryID, BranchID: branchID, Mode: "interactive"}
+	if control, selected, err := a.externalController(opts); selected || err != nil {
+		if err != nil {
+			return AgentRuntimeRecoveryResult{}, err
+		}
+		return a.recoverExternal(op.Context(), control, opts, req.Action)
+	}
+	recovery, err := execRT.OpenRecoveryObservation(op.Context(), opts)
+	if err != nil {
+		return AgentRuntimeRecoveryResult{}, err
+	}
+	if err := agentruntime.ValidateRecoveryAction(recovery.InitialStatus(), req.Action); err != nil {
+		recovery.Close()
+		return AgentRuntimeRecoveryResult{}, err
+	}
+	display, err := recovery.DisplayMetadata(op.Context(), req.Action)
+	if err != nil {
+		recovery.Close()
+		return AgentRuntimeRecoveryResult{}, err
+	}
+	info := InteractiveTaskInfo{
+		CommandID: string(req.Action.CommandID), ProjectID: projectID, Workspace: ws, StoryID: req.StoryID, BranchID: branchID,
+		Message: display.Message, RegenerateFromTurnID: display.RegenerateFromTurnID, Attachments: display.Attachments,
+	}
+	task, run, err := a.admitInteractiveTask(ctx, ws, func() error {
+		if a.workspaceTransition || a.workspace != ws || a.interactive != store || a.executionRuntime != execRT {
+			return ErrAgentContextChanged
+		}
+		if a.activeInteractiveRun != existing && a.interactiveRunActiveLocked() {
+			return ErrAgentOperationActive
+		}
+		return nil
+	}, func(task *apptask.Task) *interactiveTaskRun {
+		info.TaskID = task.ID()
+		return &interactiveTaskRun{task: task, info: info, recovery: recovery, recoveryActions: map[string]agentrun.CommandReceipt{}}
+	})
+	if err != nil {
+		recovery.Close()
+		return AgentRuntimeRecoveryResult{}, err
+	}
+	receipt, err := recovery.Resume(op.Context(), req.Action, task.ID(), task.Emit)
+	if err == nil {
+		run.recoveryActions[agentruntime.RecoveryActionKey(req.Action)] = receipt
+		err = task.Start(func(taskCtx context.Context, task *apptask.Task, emit func(agentrun.Event)) {
+			defer a.unregisterWorkspaceTask(task)
+			defer recovery.Close()
+			outcome := recovery.Wait(taskCtx, emit)
+			slog.InfoContext(taskCtx, fmt.Sprintf("[agent-recovery] game task settled task_id=%s story_id=%s branch_id=%s action=%s command_id=%s operation_id=%s outcome=%s", task.ID(), req.StoryID, branchID, req.Action.Kind, req.Action.CommandID, req.Action.OperationID, outcome.Status))
+		})
+	}
+	if err != nil {
+		recovery.Close()
+		rollbackInteractiveAttachTask(a, task, err)
+		return AgentRuntimeRecoveryResult{}, err
+	}
+	return AgentRuntimeRecoveryResult{Task: task, Action: req.Action, Receipt: receipt}, nil
+}
+
+func (a *App) recoverExternal(ctx context.Context, control *agentruntime.ExternalController, opts agentrun.Options, action agentexecution.RuntimeRecoveryAction) (AgentRuntimeRecoveryResult, error) {
+	input, err := control.RecoveryInput(ctx)
+	if err != nil {
+		return AgentRuntimeRecoveryResult{}, err
+	}
+	pending, err := interactiveapp.ExternalTurnInterruption(a.interactiveStore(), opts.StoryID, opts.BranchID)
+	if err != nil {
+		return AgentRuntimeRecoveryResult{}, err
+	}
+	resumeID := ""
+	if pending != nil {
+		resumeID = pending.ID
+	}
+	var cycle *interactiveAgentCycle
+	if action.Kind == agentexecution.RuntimeRecoveryAbort {
+		// Abort is bookkeeping; a disconnected model must not block settling.
+		a.mu.RLock()
+		cycle = &interactiveAgentCycle{store: a.interactive, workspace: a.workspace, storyID: opts.StoryID, branchID: opts.BranchID}
+		a.mu.RUnlock()
+	} else if cycle, err = a.prepareInteractiveAgentCycle(ctx, InteractiveAgentStartRequest{
+		CommandID: input.Request.CommandID, ResumeInterruptionID: resumeID, StoryID: opts.StoryID, BranchID: opts.BranchID,
+		Message: input.Request.Message, Locale: input.Request.Locale, StyleScenes: input.Request.StyleScenes,
+		AttachedFiles: input.Request.AttachedFiles, InputVisibility: input.Request.InputVisibility, RegenerateFromTurnID: input.RegenerateFromTurnID,
+	}); err != nil {
+		return AgentRuntimeRecoveryResult{}, err
+	}
+	task, runEntry, err := a.admitInteractiveTask(ctx, cycle.workspace, func() error {
+		if a.workspaceTransition || a.workspace != cycle.workspace || a.interactive != cycle.store {
+			return ErrAgentContextChanged
+		}
+		return nil
+	}, func(task *apptask.Task) *interactiveTaskRun {
+		return &interactiveTaskRun{
+			task: task,
+			info: InteractiveTaskInfo{
+				TaskID: task.ID(), ProjectID: opts.ProjectID, Workspace: opts.Workspace,
+				StoryID: opts.StoryID, BranchID: opts.BranchID, CommandID: input.Request.CommandID,
+				Message: input.Request.Message, RegenerateFromTurnID: input.RegenerateFromTurnID, Attachments: input.Request.AttachedFiles,
+			},
+			recoveryActions: map[string]agentrun.CommandReceipt{},
+		}
+	})
+	if err != nil {
+		return AgentRuntimeRecoveryResult{}, err
+	}
+	run, err := control.Resume(ctx, action, a.externalGameFactory(cycle, task.ID()), task.Emit)
+	if err != nil {
+		rollbackInteractiveAttachTask(a, task, err)
+		return AgentRuntimeRecoveryResult{}, err
+	}
+	if action.Kind == agentexecution.RuntimeRecoveryAbort {
+		if settleErr := settleRecoveredAbortedGameInput(ctx, control, cycle.store, opts.StoryID, opts.BranchID, action); settleErr != nil {
+			run.Wait(context.WithoutCancel(ctx))
+			rollbackInteractiveAttachTask(a, task, settleErr)
+			return AgentRuntimeRecoveryResult{}, settleErr
+		}
+	}
+	a.mu.Lock()
+	runEntry.recoveryActions[agentruntime.RecoveryActionKey(action)] = run.Receipt()
+	a.mu.Unlock()
+	if err := task.Start(func(ctx context.Context, task *apptask.Task, _ func(agentrun.Event)) {
+		defer a.unregisterWorkspaceTask(task)
+		run.Wait(ctx)
+	}); err != nil {
+		task.Abort()
+		run.Wait(task.Context())
+		rollbackInteractiveAttachTask(a, task, err)
+		return AgentRuntimeRecoveryResult{}, err
+	}
+	return AgentRuntimeRecoveryResult{Task: task, Action: action, Receipt: run.Receipt()}, nil
+}
+
+func rollbackInteractiveAttachTask(a *App, task *apptask.Task, err error) {
+	task.RejectStart(err)
+	clearActiveInteractiveTask(a, task)
+}
+
+func clearActiveInteractiveTask(a *App, task *apptask.Task) {
+	a.unregisterWorkspaceTask(task)
+	a.mu.Lock()
+	if a.activeInteractiveRun != nil && a.activeInteractiveRun.task == task {
+		a.activeInteractiveRun = nil
+	}
+	a.mu.Unlock()
 }

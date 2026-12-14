@@ -8,6 +8,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"maps"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -42,128 +43,103 @@ const (
 	maxCachedProjectSessionStores = 16
 )
 
-// Host supplies process-wide policy that cannot be owned by one Project runtime.
-type Host interface {
-	BeginUsageRun(config.Config, string) analytics.Run
-	BaseRuntime() (config.Config, *agentexecution.Runtime)
-	PageInstructions(context.Context, string, string, string) (string, error)
-	AgentEngines() *agentruntime.Engines
-	ProjectVersionService(string) (*book.VersionService, error)
-	CurrentWorkspace() string
-	OnVerifiedMutations(context.Context, string, *book.VersionService, config.Config, []agenttool.Mutation, agenttool.Verification)
-	ProjectAgentHostCapabilities(context.Context, projectdomain.Type, *config.Config, string) (agents.AgentHostCapabilities, error)
-}
-
-// Binding is the explicit Project conversation identity carried by every AgentChat operation.
-type Binding struct {
-	ProjectID string `json:"project_id"`
-	SessionID string `json:"session_id"`
-	Workspace string `json:"-"`
-
-	agentKind string
-	stateRoot string
-}
-
-type ProjectRuntime struct {
-	Conversation conversationapp.Runtime
-	SessionStore *session.Store
-}
-
-type ActiveView struct {
-	Task                  *apptask.Snapshot
-	Runtime               agentrun.RuntimeStatus
-	RuntimeProjectionOK   bool
-	StreamAttached        bool
-	PendingAsks           []*session.AskInteraction
-	PendingInterruptionID string
-}
-
-type Session struct {
-	ID            string    `json:"id"`
-	CustomAgentID string    `json:"custom_agent_id,omitempty"`
-	Title         string    `json:"title"`
-	CreatedAt     time.Time `json:"created_at"`
-	UpdatedAt     time.Time `json:"updated_at"`
-	MessageCount  int       `json:"message_count"`
-	Active        bool      `json:"active"`
-	Running       bool      `json:"running"`
-}
-
-type Project struct {
-	ID       string               `json:"id"`
-	Type     projectdomain.Type   `json:"type"`
-	Path     string               `json:"path"`
-	Name     string               `json:"name"`
-	Status   projectdomain.Status `json:"status"`
-	Current  bool                 `json:"current"`
-	Total    int                  `json:"total"`
-	Sessions []Session            `json:"sessions"`
-	Error    string               `json:"error,omitempty"`
-}
-
-type HistoryItem struct {
-	ProjectID   string  `json:"project_id"`
-	ProjectName string  `json:"project_name"`
-	Session     Session `json:"session"`
-	Excerpt     string  `json:"excerpt,omitempty"`
-}
-
-type HistoryPage struct {
-	Items   []HistoryItem `json:"items"`
-	Total   int           `json:"total"`
-	Offset  int           `json:"offset"`
-	HasMore bool          `json:"has_more"`
-}
-
-type HistoryQuery struct {
-	ProjectID string
-	Search    string
-	Offset    int
-	Limit     int
-}
-
-type BranchSessionRequest struct {
-	ProjectID string
-	SessionID string
-	MessageID string
-	Title     string
-	Locale    string
-}
-
-type ChatRequest = chatagent.ChatRequest
-
-type TurnPolicy struct {
-	Origin               string
-	OriginID             string
-	TraceID              string
-	SessionTitle         string
-	ModelProfileID       string
-	DisabledCapabilities []string
-}
-
-type TurnRequest struct {
-	Binding Binding
-	ChatRequest
-	Task   *apptask.Task
-	Policy TurnPolicy
-	Emit   func(agentrun.Event)
-}
+type (
+	// Host supplies process-wide policy that cannot be owned by one Project runtime.
+	Host interface {
+		BeginUsageRun(config.Config, string) analytics.Run
+		BaseRuntime() (config.Config, *agentexecution.Runtime)
+		PageInstructions(context.Context, string, string, string) (string, error)
+		AgentEngines() *agentruntime.Engines
+		ProjectVersionService(string) (*book.VersionService, error)
+		CurrentWorkspace() string
+		OnVerifiedMutations(context.Context, string, *book.VersionService, config.Config, []agenttool.Mutation, agenttool.Verification)
+		ProjectAgentHostCapabilities(context.Context, projectdomain.Type, *config.Config, string) (agents.AgentHostCapabilities, error)
+	}
+	// Binding is the explicit Project conversation identity carried by every AgentChat operation.
+	Binding struct {
+		ProjectID            string `json:"project_id"`
+		SessionID            string `json:"session_id"`
+		Workspace            string `json:"-"`
+		agentKind, stateRoot string
+	}
+	ProjectRuntime struct {
+		Conversation conversationapp.Runtime
+		SessionStore *session.Store
+	}
+	ActiveView struct {
+		Task                  *apptask.Snapshot
+		Runtime               agentrun.RuntimeStatus
+		RuntimeProjectionOK   bool
+		StreamAttached        bool
+		PendingAsks           []*session.AskInteraction
+		PendingInterruptionID string
+	}
+	Session struct {
+		ID            string    `json:"id"`
+		CustomAgentID string    `json:"custom_agent_id,omitempty"`
+		Title         string    `json:"title"`
+		CreatedAt     time.Time `json:"created_at"`
+		UpdatedAt     time.Time `json:"updated_at"`
+		MessageCount  int       `json:"message_count"`
+		Active        bool      `json:"active"`
+		Running       bool      `json:"running"`
+	}
+	Project struct {
+		ID       string               `json:"id"`
+		Type     projectdomain.Type   `json:"type"`
+		Path     string               `json:"path"`
+		Name     string               `json:"name"`
+		Status   projectdomain.Status `json:"status"`
+		Current  bool                 `json:"current"`
+		Total    int                  `json:"total"`
+		Sessions []Session            `json:"sessions"`
+		Error    string               `json:"error,omitempty"`
+	}
+	HistoryItem struct {
+		ProjectID   string  `json:"project_id"`
+		ProjectName string  `json:"project_name"`
+		Session     Session `json:"session"`
+		Excerpt     string  `json:"excerpt,omitempty"`
+	}
+	HistoryPage struct {
+		Items   []HistoryItem `json:"items"`
+		Total   int           `json:"total"`
+		Offset  int           `json:"offset"`
+		HasMore bool          `json:"has_more"`
+	}
+	HistoryQuery struct {
+		ProjectID, Search string
+		Offset, Limit     int
+	}
+	BranchSessionRequest struct {
+		ProjectID, SessionID, MessageID, Title, Locale string
+	}
+	ChatRequest = chatagent.ChatRequest
+	TurnPolicy  struct {
+		Origin, OriginID, TraceID, SessionTitle, ModelProfileID string
+		DisabledCapabilities                                    []string
+	}
+	TurnRequest struct {
+		Binding Binding
+		ChatRequest
+		Task   *apptask.Task
+		Policy TurnPolicy
+		Emit   func(agentrun.Event)
+	}
+)
 
 type projectRuntime struct {
-	pageInstructions func(context.Context, string, string, string) (string, error)
-	projectID        string
-	projectType      projectdomain.Type
-	agentKind        string
-	stateRoot        string
-	workspace        string
-	state            *book.State
-	store            *session.Store
-	bookService      *book.Service
-	versionService   *book.VersionService
-	executionRuntime *agentexecution.Runtime
-	cfg              config.Config
-	used             uint64
-	closeOnce        sync.Once
+	pageInstructions                           func(context.Context, string, string, string) (string, error)
+	projectID, agentKind, stateRoot, workspace string
+	projectType                                projectdomain.Type
+	state                                      *book.State
+	store                                      *session.Store
+	bookService                                *book.Service
+	versionService                             *book.VersionService
+	executionRuntime                           *agentexecution.Runtime
+	cfg                                        config.Config
+	used                                       uint64
+	closeOnce                                  sync.Once
 }
 
 func (rt *projectRuntime) conversation(sess *session.Session) conversationapp.Runtime {
@@ -210,6 +186,8 @@ type run struct {
 	recoveryActions map[string]agentrun.CommandReceipt
 }
 
+func (r *run) running() bool { return r != nil && r.task != nil && !r.task.Finished() }
+
 type cachedProjectSessionStore struct {
 	dir    string
 	store  *session.Store
@@ -220,33 +198,24 @@ type cachedProjectSessionStore struct {
 // Service owns project runtime caching, scoped admission, reconnectable tasks,
 // and durable Agent commands for every AgentChat conversation.
 type Service struct {
-	host         Host
-	registry     *projectdomain.Registry
-	onRunSettled func()
-
-	admission     sync.Mutex
-	projectBuild  sync.Mutex
-	storeMu       sync.Mutex
-	storeSequence uint64
-	starts        apptask.StartRegistry
-
-	mu              sync.RWMutex
-	closed          bool
-	projects        map[string]*projectRuntime
-	projectSequence uint64
-	active          map[string]*run
-	stores          map[string]cachedProjectSessionStore
+	host                             Host
+	registry                         *projectdomain.Registry
+	onRunSettled                     func()
+	admission, projectBuild, storeMu sync.Mutex
+	storeSequence, projectSequence   uint64
+	starts                           apptask.StartRegistry
+	mu                               sync.RWMutex
+	closed                           bool
+	projects                         map[string]*projectRuntime
+	active                           map[string]*run
+	stores                           map[string]cachedProjectSessionStore
 }
 
 func NewService(host Host, registry *projectdomain.Registry) *Service {
 	return &Service{
 		host: host, registry: registry,
-		starts: apptask.NewStartRegistry(apptask.StartRegistryOptions{
-			Label: "Agent Chat", ReplayByteLimit: apptask.DefaultActiveReplayByteLimit,
-		}),
-		projects: make(map[string]*projectRuntime),
-		active:   make(map[string]*run),
-		stores:   make(map[string]cachedProjectSessionStore),
+		starts:   apptask.NewStartRegistry(apptask.StartRegistryOptions{Label: "Agent Chat", ReplayByteLimit: apptask.DefaultActiveReplayByteLimit}),
+		projects: map[string]*projectRuntime{}, active: map[string]*run{}, stores: map[string]cachedProjectSessionStore{},
 	}
 }
 
@@ -266,12 +235,22 @@ func (s *Service) MaterializeAttachments(ctx context.Context, binding Binding, c
 	if err != nil {
 		return fmt.Errorf("materialize AgentChat attachments: %w", err)
 	}
-	request.AttachmentUploads, request.AttachedFiles = nil, files
-	request.AttachmentIDs = make([]string, 0, len(files))
-	for _, f := range files {
-		request.AttachmentIDs = append(request.AttachmentIDs, f.ID)
+	request.AttachmentUploads, request.AttachedFiles, request.AttachmentIDs = nil, files, make([]string, len(files))
+	for i, f := range files {
+		request.AttachmentIDs[i] = f.ID
 	}
 	return nil
+}
+
+func agentKindForProjectType(kind projectdomain.Type) (string, error) {
+	switch kind {
+	case projectdomain.TypeBook:
+		return agentrun.AgentKindIDE, nil
+	case projectdomain.TypeGeneral, projectdomain.TypeAgents:
+		return agentrun.AgentKindGeneral, nil
+	default:
+		return "", fmt.Errorf("unsupported project type %q", kind)
+	}
 }
 
 func (s *Service) ResolveBinding(binding Binding) (Binding, error) {
@@ -286,17 +265,12 @@ func (s *Service) ResolveBinding(binding Binding) (Binding, error) {
 	if err != nil {
 		return Binding{}, err
 	}
-	binding.ProjectID, binding.Workspace, binding.stateRoot = record.ID, layout.ContentRoot, layout.StoreRoot
-	switch record.Type {
-	case projectdomain.TypeBook:
-		binding.agentKind = agentrun.AgentKindIDE
-	case projectdomain.TypeGeneral, projectdomain.TypeAgents:
-		binding.agentKind = agentrun.AgentKindGeneral
-	default:
-		return Binding{}, fmt.Errorf("unsupported project type %q", record.Type)
+	agentKind, err := agentKindForProjectType(record.Type)
+	if err != nil {
+		return Binding{}, err
 	}
-	binding.SessionID = strings.TrimSpace(binding.SessionID)
-	if binding.SessionID == "" {
+	binding.ProjectID, binding.Workspace, binding.stateRoot, binding.agentKind = record.ID, layout.ContentRoot, layout.StoreRoot, agentKind
+	if binding.SessionID = strings.TrimSpace(binding.SessionID); binding.SessionID == "" {
 		return Binding{}, fmt.Errorf("AgentChat session is required / AgentChat 会话不能为空")
 	}
 	if agentconversation.IsReservedSessionID(binding.SessionID) {
@@ -345,18 +319,16 @@ func (s *Service) projectRuntime(ctx context.Context, projectID string) (*projec
 	if err != nil {
 		return nil, err
 	}
+	agentKind, err := agentKindForProjectType(record.Type)
+	if err != nil {
+		return nil, err
+	}
 	var state *book.State
-	agentKind := agentrun.AgentKindGeneral
-	switch record.Type {
-	case projectdomain.TypeBook:
-		agentKind = agentrun.AgentKindIDE
+	if record.Type == projectdomain.TypeBook {
 		state = book.NewState(workspace)
 		if err := fsSvc.WithWriteLock(ctx, state.InitWorkspace); err != nil {
 			return nil, err
 		}
-	case projectdomain.TypeGeneral, projectdomain.TypeAgents:
-	default:
-		return nil, fmt.Errorf("unsupported project type %q", record.Type)
 	}
 	versionService, err := s.host.ProjectVersionService(record.ID)
 	if err != nil {
@@ -367,9 +339,8 @@ func (s *Service) projectRuntime(ctx context.Context, projectID string) (*projec
 		return nil, err
 	}
 	runtimeCfg.Workspace, runtimeCfg.ProjectID, runtimeCfg.ProjectStoreDir = workspace, record.ID, layout.StoreRoot
-	runtimeCfg, err = appsettings.RefreshProject(runtimeCfg, workspace, layout.StoreRoot)
-	if err != nil {
-		s.evictProjectSessionStore(record.ID, store)
+	if runtimeCfg, err = appsettings.RefreshProject(runtimeCfg, workspace, layout.StoreRoot); err != nil {
+		s.dropProjectSessionStore(record.ID, store)
 		_ = store.Close()
 		return nil, err
 	}
@@ -382,7 +353,7 @@ func (s *Service) projectRuntime(ctx context.Context, projectID string) (*projec
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
-		s.evictProjectSessionStore(record.ID, store)
+		s.dropProjectSessionStore(record.ID, store)
 		project.close()
 		return nil, fmt.Errorf("AgentChat service is closed")
 	}
@@ -394,14 +365,26 @@ func (s *Service) projectRuntime(ctx context.Context, projectID string) (*projec
 		return existing, nil
 	}
 	s.projectSequence++
-	project.used = s.projectSequence
-	s.projects[projectID] = project
+	project.used, s.projects[projectID] = s.projectSequence, project
 	evictedID, evicted := s.evictProjectRuntimeLocked(projectID)
 	s.mu.Unlock()
 	if evicted != nil {
-		s.evictProjectSessionStore(evictedID, evicted.store)
+		s.dropProjectSessionStore(evictedID, evicted.store)
 	}
 	return project, nil
+}
+
+func oldestEvictableKey[V any](m map[string]V, skip func(string, V) bool, used func(V) uint64) string {
+	victim, oldest := "", uint64(0)
+	for k, v := range m {
+		if skip(k, v) {
+			continue
+		}
+		if u := used(v); victim == "" || u < oldest {
+			victim, oldest = k, u
+		}
+	}
+	return victim
 }
 
 func (s *Service) projectSessionStore(projectID, dir string, pin bool) (*session.Store, error) {
@@ -419,14 +402,9 @@ func (s *Service) projectSessionStore(projectID, dir string, pin bool) (*session
 		return nil, err
 	}
 	s.storeSequence++
-	s.stores[projectID] = cachedProjectSessionStore{dir: dir, store: store, used: s.storeSequence, pinned: pin}
+	s.stores[projectID] = cachedProjectSessionStore{dir, store, s.storeSequence, pin}
 	for len(s.stores) > maxCachedProjectSessionStores {
-		victim, oldest := "", uint64(0)
-		for candidate, cached := range s.stores {
-			if candidate != projectID && !cached.pinned && (victim == "" || cached.used < oldest) {
-				victim, oldest = candidate, cached.used
-			}
-		}
+		victim := oldestEvictableKey(s.stores, func(k string, c cachedProjectSessionStore) bool { return k == projectID || c.pinned }, func(c cachedProjectSessionStore) uint64 { return c.used })
 		if victim == "" {
 			break
 		}
@@ -435,20 +413,14 @@ func (s *Service) projectSessionStore(projectID, dir string, pin bool) (*session
 	return store, nil
 }
 
-func (s *Service) evictProjectSessionStore(projectID string, store *session.Store) {
-	s.storeMu.Lock()
-	if key := strings.TrimSpace(projectID); s.stores[key].store == store {
-		delete(s.stores, key)
-	}
-	s.storeMu.Unlock()
-}
-
-func (s *Service) discardProjectSessionStore(projectID string) *session.Store {
+func (s *Service) dropProjectSessionStore(projectID string, match *session.Store) *session.Store {
 	s.storeMu.Lock()
 	defer s.storeMu.Unlock()
 	key := strings.TrimSpace(projectID)
 	cached := s.stores[key]
-	delete(s.stores, key)
+	if match == nil || cached.store == match {
+		delete(s.stores, key)
+	}
 	return cached.store
 }
 
@@ -456,15 +428,9 @@ func (s *Service) evictProjectRuntimeLocked(protected string) (string, *projectR
 	if len(s.projects) <= maxCachedProjectRuntimes {
 		return "", nil
 	}
-	victim, oldest := "", uint64(0)
-	for projectID, project := range s.projects {
-		if projectID == protected || project == nil || s.projectHasActiveRunLocked(projectID) {
-			continue
-		}
-		if victim == "" || project.used < oldest {
-			victim, oldest = projectID, project.used
-		}
-	}
+	victim := oldestEvictableKey(s.projects, func(id string, p *projectRuntime) bool {
+		return id == protected || p == nil || s.projectHasActiveRunLocked(id)
+	}, func(p *projectRuntime) uint64 { return p.used })
 	if victim == "" {
 		return "", nil
 	}
@@ -475,7 +441,7 @@ func (s *Service) evictProjectRuntimeLocked(protected string) (string, *projectR
 
 func (s *Service) projectHasActiveRunLocked(projectID string) bool {
 	for _, active := range s.active {
-		if active != nil && active.binding.ProjectID == projectID && active.task != nil && !active.task.Finished() {
+		if active.running() && active.binding.ProjectID == projectID {
 			return true
 		}
 	}
@@ -498,7 +464,7 @@ func (s *Service) installActiveRun(active *run) error {
 	if s.closed {
 		return fmt.Errorf("AgentChat service is closed")
 	}
-	if cur := s.active[key]; cur != nil && cur.task != nil && !cur.task.Finished() {
+	if s.active[key].running() {
 		return agentruntime.ErrOperationActive
 	}
 	s.active[key] = active
@@ -506,12 +472,11 @@ func (s *Service) installActiveRun(active *run) error {
 }
 
 func (s *Service) SetOnRunSettled(fn func()) {
-	if s == nil {
-		return
+	if s != nil {
+		s.mu.Lock()
+		s.onRunSettled = fn
+		s.mu.Unlock()
 	}
-	s.mu.Lock()
-	s.onRunSettled = fn
-	s.mu.Unlock()
 }
 
 func (s *Service) releaseActiveRun(active *run) {
@@ -527,7 +492,7 @@ func (s *Service) releaseActiveRun(active *run) {
 	onSettled := s.onRunSettled
 	s.mu.Unlock()
 	if evicted != nil {
-		s.evictProjectSessionStore(evictedID, evicted.store)
+		s.dropProjectSessionStore(evictedID, evicted.store)
 	}
 	if onSettled != nil {
 		onSettled()
@@ -554,8 +519,7 @@ func (s *Service) CloseProject(ctx context.Context, projectID string) error {
 	if s == nil {
 		return nil
 	}
-	projectID = strings.TrimSpace(projectID)
-	if projectID == "" {
+	if projectID = strings.TrimSpace(projectID); projectID == "" {
 		return fmt.Errorf("project ID is required")
 	}
 	s.admission.Lock()
@@ -568,7 +532,7 @@ func (s *Service) CloseProject(ctx context.Context, projectID string) error {
 	project := s.projects[projectID]
 	delete(s.projects, projectID)
 	s.mu.Unlock()
-	store := s.discardProjectSessionStore(projectID)
+	store := s.dropProjectSessionStore(projectID, nil)
 	if project != nil {
 		defer project.close()
 	} else if store != nil {
@@ -598,23 +562,13 @@ func (s *Service) Close(ctx context.Context) {
 		return
 	}
 	s.closed = true
-	runs := make([]*run, 0, len(s.active))
-	for _, active := range s.active {
-		runs = append(runs, active)
-	}
-	projects := make([]*projectRuntime, 0, len(s.projects))
-	for _, project := range s.projects {
-		projects = append(projects, project)
-	}
+	runs, projects := slices.Collect(maps.Values(s.active)), slices.Collect(maps.Values(s.projects))
 	s.mu.Unlock()
 	s.admission.Unlock()
 
 	s.storeMu.Lock()
-	stores := make([]*session.Store, 0, len(s.stores))
-	for _, cached := range s.stores {
-		stores = append(stores, cached.store)
-	}
-	s.stores = make(map[string]cachedProjectSessionStore)
+	cachedStores := slices.Collect(maps.Values(s.stores))
+	s.stores = map[string]cachedProjectSessionStore{}
 	s.storeMu.Unlock()
 
 	for _, active := range runs {
@@ -635,9 +589,9 @@ func (s *Service) Close(ctx context.Context) {
 	for _, project := range projects {
 		project.close()
 	}
-	for _, store := range stores {
-		if store != nil {
-			if err := store.Close(); err != nil {
+	for _, cached := range cachedStores {
+		if cached.store != nil {
+			if err := cached.store.Close(); err != nil {
 				slog.ErrorContext(context.Background(), fmt.Sprintf("[app/agentchat] close cached project session store failed err=%v", err))
 			}
 		}
@@ -649,39 +603,29 @@ func (s *Service) ActiveView(ctx context.Context, binding Binding) ActiveView {
 	if err != nil || s.host == nil {
 		return ActiveView{}
 	}
-	var runtime agentrun.RuntimeStatus
-	projected := false
+	var view ActiveView
 	active := s.activeRun(binding)
 	if active == nil || active.kind != compactionRun || active.task.Finished() {
 		if bound, err := s.agentSession(ctx, binding, ""); err == nil {
-			runtime, err = bound.Status(ctx)
-			projected = err == nil
+			view.Runtime, err = bound.Status(ctx)
+			view.RuntimeProjectionOK = err == nil
 		}
 	}
-	var taskSnapshot *apptask.Snapshot
-	var pendingAsks []*session.AskInteraction
-	streamAttached := false
 	if active != nil && active.kind == turnRun && active.task != nil {
 		snap := active.task.Snapshot()
-		taskSnapshot, streamAttached = &snap, !snap.Finished
+		view.Task, view.StreamAttached = &snap, !snap.Finished
 	}
-	if projected {
-		for _, req := range runtime.PendingInteractions {
-			pendingAsks = append(pendingAsks, chatagent.ProjectPendingInteraction(req, runtime))
+	if view.RuntimeProjectionOK {
+		for _, req := range view.Runtime.PendingInteractions {
+			view.PendingAsks = append(view.PendingAsks, chatagent.ProjectPendingInteraction(req, view.Runtime))
 		}
 	}
-	pendingInterruptionID := ""
-	if project, err := s.projectRuntime(ctx, binding.ProjectID); err == nil {
-		if conv, err := project.store.Get(binding.SessionID); err == nil {
-			if pending := conv.PendingInterruption(); pending != nil {
-				pendingInterruptionID = strings.TrimSpace(pending.ID)
-			}
+	if _, conv, err := s.loadSession(ctx, binding); err == nil {
+		if pending := conv.PendingInterruption(); pending != nil {
+			view.PendingInterruptionID = strings.TrimSpace(pending.ID)
 		}
 	}
-	return ActiveView{
-		Task: taskSnapshot, Runtime: runtime, RuntimeProjectionOK: projected,
-		StreamAttached: streamAttached, PendingAsks: pendingAsks, PendingInterruptionID: pendingInterruptionID,
-	}
+	return view
 }
 
 func (s *Service) DisplayTask(binding Binding, taskID string) *apptask.Task {
@@ -752,15 +696,14 @@ func (s *Service) SessionBusy(binding Binding) bool {
 		binding = resolved
 	}
 	binding.SessionID = strings.TrimSpace(binding.SessionID)
-	active := s.activeRun(binding)
-	return active != nil && active.task != nil && !active.task.Finished()
+	return s.activeRun(binding).running()
 }
 
 func (s *Service) Activity() []Binding {
 	s.mu.RLock()
 	bindings := make([]Binding, 0, len(s.active))
 	for _, active := range s.active {
-		if active != nil && active.task != nil && !active.task.Finished() {
+		if active.running() {
 			bindings = append(bindings, active.binding)
 		}
 	}
@@ -771,22 +714,16 @@ func (s *Service) Activity() []Binding {
 	return bindings
 }
 
-func (s *Service) runningBindingKeys() map[string]struct{} {
+func (s *Service) runningBindingKeys() map[string]bool {
 	if s == nil {
 		return nil
 	}
 	s.mu.RLock()
-	runs := make(map[string]*apptask.Task, len(s.active))
+	defer s.mu.RUnlock()
+	keys := make(map[string]bool, len(s.active))
 	for key, active := range s.active {
-		if active != nil && active.task != nil {
-			runs[key] = active.task
-		}
-	}
-	s.mu.RUnlock()
-	keys := make(map[string]struct{}, len(runs))
-	for key, tsk := range runs {
-		if !tsk.Finished() {
-			keys[key] = struct{}{}
+		if active.running() {
+			keys[key] = true
 		}
 	}
 	return keys
@@ -799,28 +736,26 @@ func (s *Service) requireIdle(binding Binding) error {
 	return nil
 }
 
+func (s *Service) loadSession(ctx context.Context, binding Binding) (*projectRuntime, *session.Session, error) {
+	project, err := s.projectRuntime(ctx, binding.ProjectID)
+	if err != nil {
+		return nil, nil, err
+	}
+	sess, err := project.store.Get(binding.SessionID)
+	return project, sess, err
+}
+
 func (s *Service) openProjectSession(ctx context.Context, binding Binding) (Binding, *projectRuntime, *session.Session, error) {
 	resolved, err := s.ResolveBinding(binding)
 	if err != nil {
 		return Binding{}, nil, nil, err
 	}
-	project, err := s.projectRuntime(ctx, resolved.ProjectID)
-	if err != nil {
-		return Binding{}, nil, nil, err
-	}
-	sess, err := project.store.Get(resolved.SessionID)
-	if err != nil {
-		return Binding{}, nil, nil, err
-	}
-	return resolved, project, sess, nil
+	project, sess, err := s.loadSession(ctx, resolved)
+	return resolved, project, sess, err
 }
 
 func (s *Service) agentSession(ctx context.Context, binding Binding, taskID string) (*agentruntime.Session, error) {
-	project, err := s.projectRuntime(ctx, binding.ProjectID)
-	if err != nil {
-		return nil, err
-	}
-	sess, err := project.store.Get(binding.SessionID)
+	project, sess, err := s.loadSession(ctx, binding)
 	if err != nil {
 		return nil, err
 	}
@@ -829,11 +764,7 @@ func (s *Service) agentSession(ctx context.Context, binding Binding, taskID stri
 }
 
 func (s *Service) externalController(ctx context.Context, binding Binding) (*agentruntime.ExternalController, bool, error) {
-	project, err := s.projectRuntime(ctx, binding.ProjectID)
-	if err != nil {
-		return nil, false, err
-	}
-	sess, err := project.store.Get(binding.SessionID)
+	_, sess, err := s.loadSession(ctx, binding)
 	if err != nil {
 		return nil, false, err
 	}
@@ -862,18 +793,16 @@ func runtimeOptions(b Binding, taskID string) agentrun.Options {
 }
 
 func canonicalWorkspaceKey(path string) string {
-	path = strings.TrimSpace(path)
-	if path == "" {
+	if path = strings.TrimSpace(path); path == "" {
 		return ""
 	}
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		return filepath.Clean(path)
+	if abs, err := filepath.Abs(path); err == nil {
+		path = abs
 	}
-	if canonical, err := filepath.EvalSymlinks(abs); err == nil {
-		abs = canonical
+	if canonical, err := filepath.EvalSymlinks(path); err == nil {
+		path = canonical
 	}
-	return filepath.Clean(abs)
+	return filepath.Clean(path)
 }
 
 func refreshRuntimeConfig(project *projectRuntime) (config.Config, error) {

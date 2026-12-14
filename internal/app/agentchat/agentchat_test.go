@@ -27,6 +27,34 @@ import (
 	git "github.com/go-git/go-git/v5"
 )
 
+func must[T any](v T, err error) func(testing.TB) T {
+	return func(tb testing.TB) T {
+		tb.Helper()
+		if err != nil {
+			tb.Fatal(err)
+		}
+		return v
+	}
+}
+
+func mustOK(t testing.TB, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func awaitErr(t testing.TB, ch <-chan error, label string) error {
+	t.Helper()
+	select {
+	case err := <-ch:
+		return err
+	case <-time.After(5 * time.Second):
+		t.Fatal(label)
+		return nil
+	}
+}
+
 type testHost struct {
 	prepare func(context.Context) error
 	engines *agentruntime.Engines
@@ -53,23 +81,11 @@ func newTestProjectStore(t *testing.T) (string, *projectdomain.Registry, project
 	t.Helper()
 	root := t.TempDir()
 	ws := filepath.Join(root, "workspace")
-	if err := os.MkdirAll(ws, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	mustOK(t, os.MkdirAll(ws, 0o755))
 	reg := projectdomain.NewRegistry(filepath.Join(root, "denova"))
-	rec, err := reg.Add(ws, projectdomain.TypeGeneral, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	layout, err := reg.EnsureStore(rec)
-	if err != nil {
-		t.Fatal(err)
-	}
-	store, err := session.NewStore(layout.SessionsDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	return root, reg, rec, layout, store
+	rec := must(reg.Add(ws, projectdomain.TypeGeneral, ""))(t)
+	layout := must(reg.EnsureStore(rec))(t)
+	return root, reg, rec, layout, must(session.NewStore(layout.SessionsDir()))(t)
 }
 
 func assertProjectSessionIDs(t *testing.T, projects []Project, wantIDs ...string) {
@@ -91,42 +107,32 @@ func assertProjectSessionIDs(t *testing.T, projects []Project, wantIDs ...string
 func TestServiceBranchSessionTitleDeduplicationAndProjectVisibility(t *testing.T) {
 	ctx := context.Background()
 	_, reg, rec, _, store := newTestProjectStore(t)
-	seed := conversationconfig.Config{
+	src := must(store.CreateWithRuntimeConfig("主角设定讨论", conversationconfig.Config{
 		AgentKind: config.AgentKindGeneral, CustomAgentID: "story-coach",
 		ProfileID: "default", ThinkingLevel: "medium", ApprovalMode: config.AgentApprovalWrite,
-	}
-	src, err := store.CreateWithRuntimeConfig("主角设定讨论", seed)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := src.AppendWithMetadata(agentschema.UserMessage("先聊主角背景"), session.MessageMetadata{MessageID: "u-1"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := src.AppendWithMetadata(agentschema.AssistantMessage("主角背景设定完成", nil), session.MessageMetadata{MessageID: "a-1"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.Close(); err != nil {
-		t.Fatal(err)
-	}
+	}))(t)
+	mustOK(t, src.AppendWithMetadata(agentschema.UserMessage("先聊主角背景"), session.MessageMetadata{MessageID: "u-1"}))
+	mustOK(t, src.AppendWithMetadata(agentschema.AssistantMessage("主角背景设定完成", nil), session.MessageMetadata{MessageID: "a-1"}))
+	mustOK(t, store.Close())
 
 	svc := NewService(testHost{}, reg)
 	t.Cleanup(func() { svc.Close(ctx) })
 
-	first, err := svc.BranchSession(ctx, BranchSessionRequest{ProjectID: rec.ID, SessionID: src.ID, MessageID: "a-1", Locale: "zh-CN"})
-	if err != nil || first.Title != "主角设定讨论（分支）" || first.CustomAgentID != "story-coach" || first.MessageCount != 2 {
-		t.Fatalf("first branch = %+v err=%v", first, err)
+	first := must(svc.BranchSession(ctx, BranchSessionRequest{ProjectID: rec.ID, SessionID: src.ID, MessageID: "a-1", Locale: "zh-CN"}))(t)
+	if first.Title != "主角设定讨论（分支）" || first.CustomAgentID != "story-coach" || first.MessageCount != 2 {
+		t.Fatalf("first branch = %+v", first)
 	}
-	second, err := svc.BranchSession(ctx, BranchSessionRequest{ProjectID: rec.ID, SessionID: first.ID, MessageID: "a-1", Locale: "zh-CN"})
-	if err != nil || second.Title != "主角设定讨论（分支 2）" {
-		t.Fatalf("second branch = %+v err=%v", second, err)
+	second := must(svc.BranchSession(ctx, BranchSessionRequest{ProjectID: rec.ID, SessionID: first.ID, MessageID: "a-1", Locale: "zh-CN"}))(t)
+	if second.Title != "主角设定讨论（分支 2）" {
+		t.Fatalf("second branch = %+v", second)
 	}
-	third, err := svc.BranchSession(ctx, BranchSessionRequest{ProjectID: rec.ID, SessionID: second.ID, MessageID: "a-1", Locale: "en-US"})
-	if err != nil || third.Title != "主角设定讨论 (Branch)" {
-		t.Fatalf("third branch = %+v err=%v", third, err)
+	third := must(svc.BranchSession(ctx, BranchSessionRequest{ProjectID: rec.ID, SessionID: second.ID, MessageID: "a-1", Locale: "en-US"}))(t)
+	if third.Title != "主角设定讨论 (Branch)" {
+		t.Fatalf("third branch = %+v", third)
 	}
-	custom, err := svc.BranchSession(ctx, BranchSessionRequest{ProjectID: rec.ID, SessionID: src.ID, MessageID: "a-1", Title: "轻喜剧试写", Locale: "zh-CN"})
-	if err != nil || custom.Title != "轻喜剧试写" {
-		t.Fatalf("custom branch = %+v err=%v", custom, err)
+	custom := must(svc.BranchSession(ctx, BranchSessionRequest{ProjectID: rec.ID, SessionID: src.ID, MessageID: "a-1", Title: "轻喜剧试写", Locale: "zh-CN"}))(t)
+	if custom.Title != "轻喜剧试写" {
+		t.Fatalf("custom branch = %+v", custom)
 	}
 	assertProjectSessionIDs(t, svc.Projects(rec.ID), src.ID, first.ID, second.ID, third.ID, custom.ID)
 	if _, err := svc.BranchSession(ctx, BranchSessionRequest{ProjectID: rec.ID, SessionID: src.ID, MessageID: "missing-reply", Locale: "zh-CN"}); !errors.Is(err, session.ErrBranchTargetNotFound) {
@@ -136,22 +142,12 @@ func TestServiceBranchSessionTitleDeduplicationAndProjectVisibility(t *testing.T
 
 func TestProjectsAndHistoryShareEveryProjectSession(t *testing.T) {
 	root, reg, rec, _, store := newTestProjectStore(t)
-	ordinary, err := store.Create("Ordinary conversation")
-	if err != nil {
-		t.Fatal(err)
-	}
-	configured, err := store.CreateWithRuntimeConfig("Configured conversation", conversationconfig.Config{
+	ordinary := must(store.Create("Ordinary conversation"))(t)
+	configured := must(store.CreateWithRuntimeConfig("Configured conversation", conversationconfig.Config{
 		AgentKind: config.AgentKindGeneral, ProfileID: "default", ThinkingLevel: "medium", ApprovalMode: config.AgentApprovalWrite,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.GetOrCreate("platform-owned-npc"); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.Close(); err != nil {
-		t.Fatal(err)
-	}
+	}))(t)
+	_ = must(store.GetOrCreate("platform-owned-npc"))(t)
+	mustOK(t, store.Close())
 
 	svc := NewService(testHost{}, reg)
 	t.Cleanup(func() { svc.Close(context.Background()) })
@@ -159,9 +155,9 @@ func TestProjectsAndHistoryShareEveryProjectSession(t *testing.T) {
 		t.Fatal("adopted reserved session")
 	}
 	assertProjectSessionIDs(t, svc.Projects(""), ordinary.ID, configured.ID)
-	history, err := svc.History(context.Background(), HistoryQuery{Limit: 10})
-	if err != nil || history.Total != 2 || len(history.Items) != 2 {
-		t.Fatalf("history = %#v err=%v", history, err)
+	history := must(svc.History(context.Background(), HistoryQuery{Limit: 10}))(t)
+	if history.Total != 2 || len(history.Items) != 2 {
+		t.Fatalf("history = %#v", history)
 	}
 	ids := map[string]bool{}
 	for _, item := range history.Items {
@@ -171,13 +167,8 @@ func TestProjectsAndHistoryShareEveryProjectSession(t *testing.T) {
 		t.Fatalf("history IDs = %#v", ids)
 	}
 	unrelatedPath := filepath.Join(root, "unrelated")
-	if err := os.MkdirAll(unrelatedPath, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	unrelated, err := reg.Add(unrelatedPath, projectdomain.TypeGeneral, "Unrelated")
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustOK(t, os.MkdirAll(unrelatedPath, 0o755))
+	unrelated := must(reg.Add(unrelatedPath, projectdomain.TypeGeneral, "Unrelated"))(t)
 	assertProjectSessionIDs(t, svc.Projects(rec.ID), ordinary.ID, configured.ID)
 	if _, opened := svc.stores[unrelated.ID]; opened {
 		t.Fatal("opened unrelated session store")
@@ -186,89 +177,60 @@ func TestProjectsAndHistoryShareEveryProjectSession(t *testing.T) {
 
 func TestAddCodeProjectWithUserDataDirectory(t *testing.T) {
 	for _, retry := range []bool{false, true} {
-		name := "new"
-		if retry {
-			name = "retry"
-		}
+		name := map[bool]string{false: "new", true: "retry"}[retry]
 		t.Run(name, func(t *testing.T) {
 			workspace, dataRoot := t.TempDir(), t.TempDir()
 			for rel, content := range map[string]string{
 				"projects.json": `{"version":5,"projects":[]}`, "config.toml": "global", "automations/tasks.json": "auto",
 			} {
 				p := filepath.Join(workspace, ".denova", filepath.FromSlash(rel))
-				if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
-					t.Fatal(err)
-				}
+				mustOK(t, os.MkdirAll(filepath.Dir(p), 0o700))
+				mustOK(t, os.WriteFile(p, []byte(content), 0o600))
 			}
-			if _, err := git.PlainInit(workspace, false); err != nil {
-				t.Fatal(err)
-			}
+			_ = must(git.PlainInit(workspace, false))(t)
 			gitConfigPath := filepath.Join(workspace, ".git", "config")
 			gitConfig := []byte("[core]\nrepositoryformatversion = 0\nbare = false\n[extensions]\nworktreeConfig = true\n")
-			if err := os.WriteFile(gitConfigPath, gitConfig, 0o600); err != nil {
-				t.Fatal(err)
-			}
+			mustOK(t, os.WriteFile(gitConfigPath, gitConfig, 0o600))
 			var previous projectdomain.Record
 			var registryBefore []byte
 			if retry {
 				reg := projectdomain.NewRegistry(dataRoot)
-				var err error
-				if previous, err = reg.Add(workspace, projectdomain.TypeBook, "My code"); err != nil {
-					t.Fatal(err)
-				}
-				layout, err := reg.Layout(previous)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if err := os.MkdirAll(layout.ArtifactsDir(), 0o700); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.WriteFile(filepath.Join(layout.ArtifactsDir(), "keep.txt"), []byte("existing"), 0o600); err != nil {
-					t.Fatal(err)
-				}
-				if registryBefore, err = os.ReadFile(filepath.Join(dataRoot, "projects.json")); err != nil {
-					t.Fatal(err)
-				}
+				previous = must(reg.Add(workspace, projectdomain.TypeBook, "My code"))(t)
+				layout := must(reg.Layout(previous))(t)
+				mustOK(t, os.MkdirAll(layout.ArtifactsDir(), 0o700))
+				mustOK(t, os.WriteFile(filepath.Join(layout.ArtifactsDir(), "keep.txt"), []byte("existing"), 0o600))
+				registryBefore = must(os.ReadFile(filepath.Join(dataRoot, "projects.json")))(t)
 			}
 			reg := projectdomain.NewRegistry(dataRoot)
 			svc := NewService(testHost{}, reg)
 			t.Cleanup(func() { svc.Close(context.Background()) })
-			rec, err := svc.AddProject(workspace)
-			if err != nil || rec.Type != projectdomain.TypeGeneral {
-				t.Fatalf("AddProject = %+v err=%v", rec, err)
+			rec := must(svc.AddProject(workspace))(t)
+			if rec.Type != projectdomain.TypeGeneral {
+				t.Fatalf("AddProject = %+v", rec)
 			}
-			layout, err := reg.Layout(rec)
-			if err != nil {
-				t.Fatal(err)
-			}
+			layout := must(reg.Layout(rec))(t)
 			for _, p := range []string{layout.ConfigPath(), layout.AutomationsDir(), layout.VersionRepositoryDir()} {
 				if _, err := os.Stat(p); !os.IsNotExist(err) {
 					t.Fatalf("unexpected store path %s: %v", p, err)
 				}
 			}
-			if got, err := os.ReadFile(gitConfigPath); err != nil || !bytes.Equal(got, gitConfig) {
-				t.Fatalf("git config changed: %q err=%v", got, err)
+			if got := must(os.ReadFile(gitConfigPath))(t); !bytes.Equal(got, gitConfig) {
+				t.Fatalf("git config changed: %q", got)
 			}
 			if retry {
-				if got, err := os.ReadFile(filepath.Join(layout.ArtifactsDir(), "keep.txt")); err != nil || string(got) != "existing" {
-					t.Fatalf("store artifact changed: %q err=%v", got, err)
+				if got := must(os.ReadFile(filepath.Join(layout.ArtifactsDir(), "keep.txt")))(t); string(got) != "existing" {
+					t.Fatalf("store artifact changed: %q", got)
 				}
 				if rec.ID != previous.ID || rec.StoreDirName != previous.StoreDirName || rec.Name != previous.Name {
 					t.Fatalf("retry changed identity: %+v -> %+v", previous, rec)
 				}
-				backups, err := filepath.Glob(filepath.Join(dataRoot, "backups", "project-classification-v1", "projects-*.json"))
-				if err != nil || len(backups) != 1 {
-					t.Fatalf("backups = %v err=%v", backups, err)
-				}
-				if got, err := os.ReadFile(backups[0]); err != nil || !bytes.Equal(got, registryBefore) {
-					t.Fatalf("backup mismatch")
+				backups := must(filepath.Glob(filepath.Join(dataRoot, "backups", "project-classification-v1", "projects-*.json")))(t)
+				if len(backups) != 1 || !bytes.Equal(must(os.ReadFile(backups[0]))(t), registryBefore) {
+					t.Fatalf("backup mismatch: %v", backups)
 				}
 			}
-			if again, err := svc.AddProject(workspace); err != nil || again.ID != rec.ID || again.Type != rec.Type {
-				t.Fatalf("repeated add = %+v err=%v", again, err)
+			if again := must(svc.AddProject(workspace))(t); again.ID != rec.ID || again.Type != rec.Type {
+				t.Fatalf("repeated add = %+v", again)
 			}
 		})
 	}
@@ -277,13 +239,8 @@ func TestAddCodeProjectWithUserDataDirectory(t *testing.T) {
 func TestActiveViewProjectsPendingInterruptionForIdleAgentChat(t *testing.T) {
 	_, reg, rec, layout, store := newTestProjectStore(t)
 	t.Cleanup(func() { _ = store.Close() })
-	sess, err := store.GetOrCreate("session-1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := sess.MarkInterrupted("Draft a scene", "Partial scene", "user_requested"); err != nil {
-		t.Fatal(err)
-	}
+	sess := must(store.GetOrCreate("session-1"))(t)
+	mustOK(t, sess.MarkInterrupted("Draft a scene", "Partial scene", "user_requested"))
 	pending := sess.PendingInterruption()
 	if pending == nil {
 		t.Fatal("expected pending interruption")
@@ -322,10 +279,7 @@ func TestCompactionLifecycleReleasesConversation(t *testing.T) {
 			}
 			root, reg, rec, layout, store := newTestProjectStore(t)
 			t.Cleanup(func() { _ = store.Close() })
-			conv, err := store.GetOrCreate("compacting")
-			if err != nil {
-				t.Fatal(err)
-			}
+			conv := must(store.GetOrCreate("compacting"))(t)
 			svc := NewService(host, reg)
 			svc.projects[rec.ID] = &projectRuntime{
 				projectID: rec.ID, projectType: rec.Type, agentKind: "general",
@@ -334,25 +288,12 @@ func TestCompactionLifecycleReleasesConversation(t *testing.T) {
 			}
 			binding := Binding{ProjectID: rec.ID, SessionID: conv.ID}
 			if exit == "external_locked" {
-				seed := conversationconfig.Config{
+				_ = must(conv.EnsureRuntimeConfig(conversationconfig.Config{
 					AgentKind: config.AgentKindGeneral, ProfileID: "default",
 					Runtime: &config.RuntimeSelection{Kind: config.RuntimeCodex, Codex: &config.CodexRuntimeSettings{Model: "fixture-external"}},
-				}
-				if _, err := conv.EnsureRuntimeConfig(seed); err != nil {
-					t.Fatal(err)
-				}
-				resolved, err := svc.ResolveBinding(binding)
-				if err != nil {
-					t.Fatal(err)
-				}
-				state, err := agentruntime.SessionState(runtimeOptions(resolved, ""), conv)
-				if err != nil {
-					t.Fatal(err)
-				}
-				control, err := engines.ExternalControl(runtimeOptions(resolved, ""), state)
-				if err != nil {
-					t.Fatal(err)
-				}
+				}))(t)
+				opts := runtimeOptions(must(svc.ResolveBinding(binding))(t), "")
+				control := must(engines.ExternalControl(opts, must(agentruntime.SessionState(opts, conv))(t)))(t)
 				basePrepare := host.prepare
 				host.prepare = func(ctx context.Context) error {
 					_, err := control.Maintain(ctx, "external-maintenance", func() (agentcompaction.Result, error) {
@@ -401,37 +342,23 @@ func TestCompactionLifecycleReleasesConversation(t *testing.T) {
 				_, err := svc.SubmitCommand(ctx, binding, agentruntime.Command{Kind: agentexecution.CommandSuspend, CommandID: "conflicting-suspend", OperationID: "old-operation"})
 				observed <- err
 			}()
-			select {
-			case err := <-observed:
-				if !errors.Is(err, agentruntime.ErrOperationActive) {
-					t.Fatalf("maintenance control = %v", err)
-				}
-			case <-time.After(5 * time.Second):
-				t.Fatal("maintenance observation timed out")
+			if err := awaitErr(t, observed, "maintenance observation timed out"); !errors.Is(err, agentruntime.ErrOperationActive) {
+				t.Fatalf("maintenance control = %v", err)
 			}
 			switch exit {
 			case "cancel":
 				cancel()
 			case "shutdown":
-				closed := make(chan struct{})
-				go func() { svc.Close(ctx); close(closed) }()
-				select {
-				case <-closed:
-				case <-time.After(5 * time.Second):
-					t.Fatal("shutdown waited for compaction barrier")
-				}
+				closed := make(chan error, 1)
+				go func() { svc.Close(ctx); closed <- nil }()
+				_ = awaitErr(t, closed, "shutdown waited for compaction barrier")
 			default:
 				close(release)
 			}
-			select {
-			case err := <-compacted:
-				if err == nil || (exit == "error" && !errors.Is(err, failure)) ||
-					(exit == "panic" && !strings.Contains(err.Error(), "panicked")) ||
-					((exit == "cancel" || exit == "shutdown") && !errors.Is(err, context.Canceled)) {
-					t.Fatalf("compaction err = %v", err)
-				}
-			case <-time.After(5 * time.Second):
-				t.Fatal("compaction did not settle")
+			if err := awaitErr(t, compacted, "compaction did not settle"); err == nil || (exit == "error" && !errors.Is(err, failure)) ||
+				(exit == "panic" && !strings.Contains(err.Error(), "panicked")) ||
+				((exit == "cancel" || exit == "shutdown") && !errors.Is(err, context.Canceled)) {
+				t.Fatalf("compaction err = %v", err)
 			}
 			wantStatus := apptask.Failed
 			if exit == "cancel" || exit == "shutdown" {
@@ -441,9 +368,7 @@ func TestCompactionLifecycleReleasesConversation(t *testing.T) {
 				t.Fatalf("post-compaction busy=%v finished=%v status=%q", svc.SessionBusy(binding), active.task.Finished(), active.task.Status())
 			}
 			if exit != "shutdown" {
-				if _, err := svc.PatchConversationConfig(t.Context(), binding, conversationconfig.Patch{}, 1); err != nil {
-					t.Fatalf("still fenced after compaction: %v", err)
-				}
+				_ = must(svc.PatchConversationConfig(t.Context(), binding, conversationconfig.Patch{}, 1))(t)
 			}
 		})
 	}

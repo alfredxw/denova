@@ -24,20 +24,13 @@ func mustNoErr(t *testing.T, err error) {
 }
 
 func must[T any](v T, err error) func(*testing.T) T {
-	return func(t *testing.T) T {
-		t.Helper()
-		mustNoErr(t, err)
-		return v
-	}
+	return func(t *testing.T) T { t.Helper(); mustNoErr(t, err); return v }
 }
 
 func newTestAppWithConfig(t *testing.T, mutate func(cfg *config.Config)) *runtimeapp.App {
 	t.Helper()
 	root := t.TempDir()
-	cfg := &config.Config{
-		OpenAIModel: "test-model", NovaDir: root, Workspace: root,
-		ResumeLastWorkspace: false, OpenAIBaseURL: "http://127.0.0.1:1/v1",
-	}
+	cfg := &config.Config{OpenAIModel: "test-model", NovaDir: root, Workspace: root, OpenAIBaseURL: "http://127.0.0.1:1/v1"}
 	if mutate != nil {
 		mutate(cfg)
 	}
@@ -92,6 +85,24 @@ func mustStatus(t *testing.T, r *ut.ResponseRecorder, want int) *ut.ResponseReco
 	return r
 }
 
+func assertContains(t *testing.T, haystack string, needles ...string) {
+	t.Helper()
+	for _, n := range needles {
+		if !strings.Contains(haystack, n) {
+			t.Fatalf("missing %q in %q", n, haystack)
+		}
+	}
+}
+
+func assertNotContains(t *testing.T, haystack string, needles ...string) {
+	t.Helper()
+	for _, n := range needles {
+		if strings.Contains(haystack, n) {
+			t.Fatalf("unexpected %q in %q", n, haystack)
+		}
+	}
+}
+
 func decodeResponse(t *testing.T, data []byte, target any) {
 	t.Helper()
 	if err := json.Unmarshal(data, target); err != nil {
@@ -109,10 +120,7 @@ func mustDecode[T any](t *testing.T, r *ut.ResponseRecorder, want int) T {
 
 func assertAgentRuntimeErrorCode(t *testing.T, body []byte, want string) {
 	t.Helper()
-	var resp struct {
-		Error string `json:"error"`
-		Code  string `json:"code"`
-	}
+	var resp struct{ Error, Code string }
 	decodeResponse(t, body, &resp)
 	if resp.Code != want || resp.Error == "" {
 		t.Fatalf("runtime error = %#v, want code %q body=%s", resp, want, body)

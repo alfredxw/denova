@@ -56,7 +56,7 @@ func (h *Handlers) registerImportRoutes(api, projects *route.RouterGroup) {
 			if preview, err := character.PreviewTavernCard(fn, data); err != nil {
 				writeErrorKey(c, 400, "api.characterCard.parseFailed", "detail", err.Error())
 			} else {
-				writeJSON(c, 200, preview)
+				c.JSON(200, preview)
 			}
 		}
 	})
@@ -131,13 +131,13 @@ func parseOverrideReview(raw string) ([]characterCardOverrideReview, error) {
 
 func (fields characterCardImportFields) confirmedReview(held resourceexchange.Plan) (*resourceexchange.ConfirmReview, error) {
 	confirm := &resourceexchange.ConfirmReview{Duplicates: held.ImportDuplicates, Choices: map[string]string{}}
-	for _, entry := range fields.overrideReview {
+	for _, e := range fields.overrideReview {
 		if !slices.ContainsFunc(held.ImportDuplicates, func(d resourceexchange.ImportDuplicate) bool {
-			return d.Name == entry.Name && d.ExistingID == entry.ExistingID && d.ExistingVersion == entry.ExistingVersion
+			return d.Name == e.Name && d.ExistingID == e.ExistingID && d.ExistingVersion == e.ExistingVersion
 		}) {
 			return nil, errCharacterCardReviewUnavailable
 		}
-		confirm.Choices[entry.Name] = entry.Choice
+		confirm.Choices[e.Name] = e.Choice
 	}
 	return confirm, nil
 }
@@ -155,7 +155,7 @@ func (h *Handlers) writeCharacterCardImportResult(ctx context.Context, c *app.Re
 	}
 	res.Message = messageKey(c, "api.characterCard.imported", "name", res.Name)
 	slog.InfoContext(ctx, "[imports] character card import completed", "project_id", res.ProjectID, "name", res.Name, "target", res.TargetPath, "entries", res.EntryCount, "items", res.ItemCount)
-	writeJSON(c, 200, res)
+	c.JSON(200, res)
 }
 
 func (h *Handlers) importCharacterCardToNewBook(ctx context.Context, fn string, data []byte, fields characterCardImportFields) (character.ImportResult, error) {
@@ -361,7 +361,7 @@ func (h *Handlers) handlePreviewNovelImport(ctx context.Context, c *app.RequestC
 		slog.InfoContext(ctx, "novel_import_preview_begin", "filename", fn, "size", len(data), "strategy", opts.SplitStrategy)
 		if preview, ok := h.previewNovelImport(ctx, c, fn, data, opts); ok {
 			localizeNovelImportWarnings(requestLocalizer(c).T, &preview)
-			writeJSON(c, 200, preview)
+			c.JSON(200, preview)
 		}
 	}
 }
@@ -372,21 +372,11 @@ func (h *Handlers) handlePreviewNovelImportStream(ctx context.Context, c *app.Re
 		return
 	}
 	localizer := requestLocalizer(c)
-	c.Response.Header.Set("Content-Type", "text/event-stream")
-	c.Response.Header.Set("Cache-Control", "no-cache")
-	c.Response.Header.Set("Connection", "keep-alive")
-	c.Response.ImmediateHeaderFlush = true
-
-	pr, pw := io.Pipe()
-	go func() {
-		defer func() {
-			if r := recover(); r != nil {
-				slog.ErrorContext(ctx, "novel_import_stream_panic", "filename", fn, "error", r)
-				_ = writeSSE(pw, "error", map[string]string{"error": fmt.Sprint(r)})
-			}
-			_ = pw.Close()
-		}()
-		progress := func(step string) error { return writeSSE(pw, "progress", map[string]string{"step": step}) }
+	startSSE(ctx, c, nil, func(w io.Writer, r any) {
+		slog.ErrorContext(ctx, "novel_import_stream_panic", "filename", fn, "error", r)
+		_ = writeSSE(w, "error", map[string]string{"error": fmt.Sprint(r)})
+	}, func(w io.Writer) {
+		progress := func(step string) error { return writeSSE(w, "progress", map[string]string{"step": step}) }
 		if progress("uploaded") != nil {
 			return
 		}
@@ -409,15 +399,14 @@ func (h *Handlers) handlePreviewNovelImportStream(ctx context.Context, c *app.Re
 		}
 		if preview, err := book.PreviewNovelImport(fn, data, opts); err != nil {
 			slog.ErrorContext(ctx, "novel_import_stream_failed", "filename", fn, "error", err)
-			_ = writeSSE(pw, "error", map[string]string{"error": err.Error()})
+			_ = writeSSE(w, "error", map[string]string{"error": err.Error()})
 		} else {
 			localizeNovelImportWarnings(localizer.T, &preview)
-			if writeSSE(pw, "preview", preview) == nil {
-				_ = writeSSE(pw, "done", map[string]string{"status": "ok"})
+			if writeSSE(w, "preview", preview) == nil {
+				_ = writeSSE(w, "done", map[string]string{"status": "ok"})
 			}
 		}
-	}()
-	c.Response.SetBodyStream(pr, -1)
+	})
 }
 
 func (h *Handlers) handleNovelImport(ctx context.Context, c *app.RequestContext) {
@@ -440,7 +429,7 @@ func (h *Handlers) handleNovelImport(ctx context.Context, c *app.RequestContext)
 		slog.ErrorContext(ctx, "novel_import_failed", "filename", fn, "workspace", created.Workspace, "error", err)
 		writeErrorKey(c, 500, "api.novelImport.importFailed", "detail", err.Error())
 	} else {
-		writeJSON(c, 200, book.NovelImportResult{
+		c.JSON(200, book.NovelImportResult{
 			Workspace: created.Workspace, BookMeta: &created.Meta, Title: importPreview.Title,
 			ChapterCount: importPreview.ChapterCount, TotalChars: importPreview.TotalChars,
 			ChapterPaths: paths, Message: messageKey(c, "api.novelImport.imported"),

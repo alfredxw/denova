@@ -17,6 +17,7 @@ import (
 	"github.com/cloudwego/hertz/pkg/app"
 	"github.com/cloudwego/hertz/pkg/route"
 
+	"denova/internal/api/sse"
 	novaApp "denova/internal/app"
 	appsettings "denova/internal/app/settings"
 	"denova/internal/concurrency"
@@ -51,12 +52,10 @@ func (h *Handlers) RegisterRoutes(api, projects *route.RouterGroup, local app.Ha
 	h.registerAgentChatRoutes(api, projects)
 	h.registerBooksRoutes(api, projects)
 	h.registerImportRoutes(api, projects)
-	h.registerLoreRoutes(projects)
 	h.registerWorkspaceRoutes(api, projects, local)
 	h.registerInteractiveRoutes(api, projects)
 	h.registerSettingsRoutes(api, projects)
-	h.registerTerminalRoutes(api, projects)
-	h.registerSystemRoutes(api)
+	h.registerSystemRoutes(api, projects)
 }
 
 func scoped(fn func(context.Context, *app.RequestContext, projectdomain.Layout)) app.HandlerFunc {
@@ -385,6 +384,23 @@ func writeSSE(w io.Writer, event string, payload any) error {
 	return err
 }
 
+// startSSE runs a streaming producer goroutine with panic recovery and guaranteed pipe close.
+func startSSE(ctx context.Context, c *app.RequestContext, onClose func(), onPanic func(io.Writer, any), run func(io.Writer)) {
+	if onClose == nil {
+		onClose = func() {}
+	}
+	pw := sse.NewSubscriptionStream(ctx, c, onClose)
+	go func() {
+		defer func() {
+			if r := recover(); r != nil && onPanic != nil {
+				onPanic(pw, r)
+			}
+			_ = pw.Close()
+		}()
+		run(pw)
+	}()
+}
+
 func writeAttachment(c *app.RequestContext, contentType, filename string, data []byte) {
 	encoded := strings.ReplaceAll(url.PathEscape(filename), "+", "%20")
 	c.Response.Header.Set("Content-Disposition", `attachment; filename="`+asciiDownloadFilename(filename)+`"; filename*=UTF-8''`+encoded)
@@ -431,11 +447,7 @@ func writeWorkspaceFSError(c *app.RequestContext, err error) {
 		writeError(c, 500, err.Error())
 		return
 	}
-	status := workspaceFSStatusByCode[code]
-	if status == 0 {
-		status = 500
-	}
-	writeJSON(c, status, agentRuntimeErrorResponse{msg, code, details})
+	writeJSON(c, choose(workspaceFSStatusByCode[code] != 0, workspaceFSStatusByCode[code], 500), agentRuntimeErrorResponse{msg, code, details})
 }
 
 func fileReadStatus(err error) int {

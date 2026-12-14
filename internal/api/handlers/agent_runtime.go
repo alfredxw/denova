@@ -383,7 +383,7 @@ var (
 		{409, "agent_runtime.no_workspace", "尚未选择工作区 / No workspace is open", true, []error{appsvc.ErrNoWorkspace}},
 	}
 	agentRecoveryErrRules = append([]runtimeErrRule{
-		{409, "agent_runtime.recovery_changed", "可恢复操作已变化，请刷新状态 / The recoverable action changed; refresh runtime status", false, []error{appsvc.ErrAgentRecoveryActionChanged, appsvc.ErrAgentRuntimeRecoveryActionChanged}},
+		{409, "agent_runtime.recovery_changed", "可恢复操作已变化，请刷新状态 / The recoverable action changed; refresh runtime status", false, []error{appsvc.ErrAgentRecoveryActionChanged}},
 		{409, "agent_runtime.stream_attached", "该运行已有展示流 / This runtime already has an attached display stream", false, []error{appsvc.ErrAgentOperationActive}},
 		{400, "agent_runtime.invalid_recovery", "Agent 恢复请求无效 / Invalid agent recovery request", false, []error{appsvc.ErrInvalidAgentCommand, appsvc.ErrInvalidAgentBinding}},
 	}, sharedRuntimeErrRules...)

@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,20 +13,22 @@ import (
 	"strconv"
 	"strings"
 
+	agentmodel "github.com/alfredxw/denova/agent/model"
 	"github.com/cloudwego/hertz/pkg/app"
 	"github.com/cloudwego/hertz/pkg/route"
 
 	"denova/internal/agents/modelio"
 	"denova/internal/agents/modeltask"
 	"denova/internal/analytics"
-	"denova/internal/api/sse"
 	appsvc "denova/internal/app"
 	bookapp "denova/internal/app/book"
 	imageapp "denova/internal/app/image"
+	loreapp "denova/internal/app/lore"
 	projectbookapp "denova/internal/app/projectbook"
 	"denova/internal/book"
-	booklore "denova/internal/book/lore"
+	"denova/internal/book/lore"
 	projectdomain "denova/internal/project"
+	"denova/internal/speech"
 )
 
 const MaxBookCoverUploadBytes int64 = 16 * 1024 * 1024
@@ -37,10 +40,20 @@ func scopedBook[T any](errKey string, fn func(context.Context, *app.RequestConte
 	})
 }
 
+func scopedLore[T any](fn func(context.Context, *app.RequestContext, projectdomain.Layout) (T, error)) app.HandlerFunc {
+	return scopedBook("api.projectBook.loreFailed", fn)
+}
+
+func respondLoreRules[T any](c *app.RequestContext, val T, err error, rules []errRule) {
+	if err == nil || !writeErrRules(c, err, rules) {
+		respondProjectBook(c, val, err, "api.projectBook.loreFailed")
+	}
+}
+
 func (h *Handlers) registerBooksRoutes(api, projects *route.RouterGroup) {
 	b, ba := api.Group("/books"), h.app.BookAssets()
 	b.GET("", func(_ context.Context, c *app.RequestContext) {
-		writeJSON(c, 200, map[string]any{"books": ba.Books(), "sort_mode": ba.SortMode()})
+		c.JSON(200, map[string]any{"books": ba.Books(), "sort_mode": ba.SortMode()})
 	})
 	b.POST("/create", h.handleCreateBook)
 	b.GET("/cover", func(_ context.Context, c *app.RequestContext) {
@@ -94,7 +107,9 @@ func (h *Handlers) registerBooksRoutes(api, projects *route.RouterGroup) {
 		}
 	})
 	b.PUT("/info", func(_ context.Context, c *app.RequestContext) {
-		if req, ok := bindJSON[bookInfoReq](c, "api.common.invalidRequest"); ok {
+		if req, ok := bindJSON[struct {
+			Path, Title, Author, Description string
+		}](c, "api.common.invalidRequest"); ok {
 			if req.Path == "" {
 				writeErrorKey(c, 400, "api.books.pathRequired")
 			} else {
@@ -141,6 +156,77 @@ func (h *Handlers) registerBooksRoutes(api, projects *route.RouterGroup) {
 	pb.POST("/chapters/renumber/preview", scopedBind("?detail:", h.handleBookChapterRenumber))
 	pb.PUT("/chapters/renumber", scopedBind("?detail:", h.handleBookChapterRenumber))
 	projects.POST("/inline-edit/stream", scoped(h.handleProjectInlineEditStream))
+
+	l, loreSvc := pb.Group("/lore"), h.app.Lore()
+	l.GET("/items", scopedLore(func(ctx context.Context, _ *app.RequestContext, s projectdomain.Layout) (any, error) {
+		items, err := loreSvc.Items(ctx, s.ProjectID)
+		return map[string]any{"project_id": s.ProjectID, "items": items}, err
+	}))
+	l.POST("/items", scopedBind("detail:", func(ctx context.Context, c *app.RequestContext, s projectdomain.Layout, in lore.ItemInput) {
+		item, err := loreSvc.CreateItem(ctx, s.ProjectID, in)
+		respondProjectBook(c, map[string]any{"project_id": s.ProjectID, "item": item}, err, "api.projectBook.loreFailed")
+	}))
+	l.PUT("/items/:id", scopedBind("detail:", h.handleProjectLoreItemUpdate))
+	l.DELETE("/items/:id", scopedLore(func(ctx context.Context, c *app.RequestContext, s projectdomain.Layout) (any, error) {
+		return map[string]string{"project_id": s.ProjectID, "status": "ok"}, loreSvc.DeleteItem(ctx, s.ProjectID, c.Param("id"))
+	}))
+	l.GET("/categories", scopedLore(func(ctx context.Context, _ *app.RequestContext, s projectdomain.Layout) (any, error) {
+		return loreSvc.Categories(ctx, s.ProjectID)
+	}))
+	l.POST("/categories", scopedBind("api.common.invalidRequest", func(ctx context.Context, c *app.RequestContext, s projectdomain.Layout, in lore.CategoryMutation) {
+		items, err := loreSvc.MutateCategory(ctx, s.ProjectID, in)
+		if err != nil {
+			slog.WarnContext(ctx, "[lore] category mutation failed", "project_id", s.ProjectID, "operation", in.Op, "error", err)
+		}
+		respondLoreRules(c, items, err, []errRule{{400, "lore.categories.invalid", []error{lore.ErrCategory}}})
+	}))
+	l.GET("/index", scopedLore(func(ctx context.Context, _ *app.RequestContext, s projectdomain.Layout) (any, error) {
+		return loreSvc.IndexGuide(ctx, s.ProjectID)
+	}))
+	l.PUT("/index", scopedBind("api.common.invalidRequest", func(ctx context.Context, c *app.RequestContext, s projectdomain.Layout, in lore.IndexGuideUpdate) {
+		res, err := loreSvc.UpdateIndexGuide(ctx, s.ProjectID, in)
+		if err != nil {
+			slog.WarnContext(ctx, "[lore] index update failed", "project_id", s.ProjectID, "error", err)
+		}
+		respondLoreRules(c, res, err, []errRule{
+			{409, "api.resource.revisionConflict", []error{lore.ErrRevisionConflict}},
+			{400, "lore.index.invalid", []error{lore.ErrIndexGuide}},
+		})
+	}))
+	l.POST("/index/preview", scopedBind("api.common.invalidRequest", func(ctx context.Context, c *app.RequestContext, s projectdomain.Layout, guide lore.IndexGuide) {
+		if preview, err := loreSvc.PreviewIndexGuide(ctx, s.ProjectID, guide); err != nil {
+			slog.WarnContext(ctx, "[lore] index preview failed", "project_id", s.ProjectID, "error", err)
+			writeErrorKey(c, 400, "lore.index.previewFailed")
+		} else {
+			c.JSON(200, struct {
+				lore.IndexPreview
+				TokenEstimate int `json:"token_estimate"`
+			}{preview, agentmodel.EstimateTextTokens(preview.Markdown)})
+		}
+	}))
+	l.POST("/classification/preview", scopedBind("?detail:", func(ctx context.Context, c *app.RequestContext, s projectdomain.Layout, body loreapp.ClassificationPreviewRequest) {
+		preview, err := loreSvc.PreviewClassification(ctx, s.ProjectID, body)
+		respondProjectBook(c, preview, err, "api.projectBook.loreFailed")
+	}))
+	l.POST("/classification/apply", scopedBind("detail:", func(ctx context.Context, c *app.RequestContext, s projectdomain.Layout, body loreapp.ClassificationApplyRequest) {
+		res, err := loreSvc.ApplyClassification(ctx, s.ProjectID, body)
+		respondLoreRules(c, res, err, []errRule{{409, "api.resource.revisionConflict", []error{lore.ErrRevisionConflict}}})
+	}))
+	l.POST("/items/:id/image/generate", scopedBind("?detail:", h.handleLoreItemImageGenerate))
+	l.POST("/items/:id/speech/generate", scoped(h.handleLoreItemSpeechGenerate))
+	l.POST("/items/:id/materials/upload", scoped(func(ctx context.Context, c *app.RequestContext, s projectdomain.Layout) {
+		if fn, data, ok := readUploadedFile(c, lore.MaxMaterialUploadBytes, "api.lore.materialUploadRequired", "api.lore.materialTooLarge", "api.lore.materialReadFailed"); ok {
+			item, err := loreSvc.UploadItemMaterial(ctx, s.ProjectID, c.Param("id"), fn, data)
+			respondLoreRules(c, item, err, loreMaterialErrRules)
+		}
+	}))
+	l.POST("/items/:id/materials", scopedBind("api.common.invalidRequest", func(ctx context.Context, c *app.RequestContext, s projectdomain.Layout, body lore.MaterialMutation) {
+		item, err := loreSvc.MutateMaterial(ctx, s.ProjectID, c.Param("id"), body)
+		respondLoreRules(c, item, err, loreMaterialErrRules)
+	}))
+	l.GET("/assets", scopedLore(func(ctx context.Context, _ *app.RequestContext, s projectdomain.Layout) (any, error) {
+		return loreSvc.MaterialAssets(ctx, s.ProjectID)
+	}))
 }
 
 func (h *Handlers) handleCreateBook(ctx context.Context, c *app.RequestContext) {
@@ -170,27 +256,15 @@ func (h *Handlers) handleCreateBook(ctx context.Context, c *app.RequestContext) 
 		writeError(c, choose(strings.Contains(err.Error(), "已存在"), 409, 500), err.Error())
 	} else {
 		h.app.Analytics().ActionCompleted(analytics.BookCreated)
-		writeJSON(c, 200, map[string]any{"project_id": created.ProjectID, "workspace": created.Workspace, "book_meta": created.Meta})
+		c.JSON(200, map[string]any{"project_id": created.ProjectID, "workspace": created.Workspace, "book_meta": created.Meta})
 	}
-}
-
-type bookInfoReq struct {
-	Path        string `json:"path"`
-	Title       string `json:"title"`
-	Author      string `json:"author"`
-	Description string `json:"description"`
 }
 
 func resolveBookAuthor(author string, current *user.User) string {
-	if author = strings.TrimSpace(author); author != "" {
-		return author
-	}
 	if current != nil {
-		if name := firstNonEmpty(current.Name, current.Username); name != "" {
-			return name
-		}
+		return firstNonEmpty(author, current.Name, current.Username, "User")
 	}
-	return "User"
+	return firstNonEmpty(author, "User")
 }
 
 func (h *Handlers) handleBookCoverGenerate(ctx context.Context, c *app.RequestContext) {
@@ -257,15 +331,11 @@ func (h *Handlers) serveBookExport(ctx context.Context, c *app.RequestContext, p
 }
 
 func respondProjectBook[T any](c *app.RequestContext, val T, err error, fallbackKey string) {
-	if err != nil {
-		writeProjectBookError(c, err, fallbackKey)
-	} else {
-		writeJSON(c, 200, val)
+	if err == nil {
+		c.JSON(200, val)
+		return
 	}
-}
-
-func writeProjectBookError(c *app.RequestContext, err error, fallbackKey string) {
-	if errors.Is(err, booklore.ErrNameRequiredForID) {
+	if errors.Is(err, lore.ErrNameRequiredForID) {
 		writeErrorKey(c, 400, "api.lore.nameRequiredForID")
 		return
 	}
@@ -277,15 +347,24 @@ func writeProjectBookError(c *app.RequestContext, err error, fallbackKey string)
 	}
 }
 
-var bookChaptersErrRules = []errRule{
-	{400, "api.projectBook.bookRequired", []error{projectbookapp.ErrBookProjectRequired}},
-	{409, "api.bookChapters.conflict", []error{book.ErrRenumberConflict}},
-	{400, "api.bookChapters.invalidFormat", []error{book.ErrInvalidManuscriptFormat}},
-	{400, "api.bookChapters.invalidTarget", []error{book.ErrInvalidManuscriptTarget}},
-	{400, "api.bookChapters.unsupported", []error{book.ErrUnsupportedStructure}},
-	{404, "api.projectFiles.notFound", []error{os.ErrNotExist}},
-	{409, "api.workspace.targetExists", []error{os.ErrExist}},
-}
+var (
+	bookChaptersErrRules = []errRule{
+		{400, "api.projectBook.bookRequired", []error{projectbookapp.ErrBookProjectRequired}},
+		{409, "api.bookChapters.conflict", []error{book.ErrRenumberConflict}},
+		{400, "api.bookChapters.invalidFormat", []error{book.ErrInvalidManuscriptFormat}},
+		{400, "api.bookChapters.invalidTarget", []error{book.ErrInvalidManuscriptTarget}},
+		{400, "api.bookChapters.unsupported", []error{book.ErrUnsupportedStructure}},
+		{404, "api.projectFiles.notFound", []error{os.ErrNotExist}},
+		{409, "api.workspace.targetExists", []error{os.ErrExist}},
+	}
+	loreMaterialErrRules = []errRule{
+		{400, "api.lore.materialInvalid", []error{lore.ErrMaterialInvalid}},
+		{400, "api.lore.materialTooLarge", []error{lore.ErrMaterialTooLarge}},
+		{400, "api.lore.materialURL", []error{lore.ErrMaterialURL}},
+		{400, "api.lore.materialDownload", []error{lore.ErrMaterialDownload}},
+		{400, "api.lore.materialRemoteImage", []error{lore.ErrMaterialRemoteImage}},
+	}
+)
 
 func writeBookChaptersError(ctx context.Context, c *app.RequestContext, op, projectID string, err error) {
 	slog.WarnContext(ctx, "Book chapter "+op+" failed", "project_id", projectID, "error", err)
@@ -298,10 +377,7 @@ func preparePreviewOrApplyRevision(c *app.RequestContext, revision, conflictKey 
 		writeErrorKey(c, 409, conflictKey)
 		return "", false
 	}
-	if string(c.Method()) == "POST" {
-		return "", true
-	}
-	return revision, true
+	return choose(string(c.Method()) == "POST", "", revision), true
 }
 
 func (h *Handlers) handleBookChapterInsert(ctx context.Context, c *app.RequestContext, scope projectdomain.Layout, in struct {
@@ -311,12 +387,8 @@ func (h *Handlers) handleBookChapterInsert(ctx context.Context, c *app.RequestCo
 	AnchorPath string                  `json:"anchor_path"`
 	Position   book.InsertPosition     `json:"position"`
 }) {
-	if in.Kind == "" {
-		in.Kind = book.ManuscriptItemChapter
-	}
-	if in.Position == "" {
-		in.Position = book.InsertAppend
-	}
+	in.Kind = cmp.Or(in.Kind, book.ManuscriptItemChapter)
+	in.Position = cmp.Or(in.Position, book.InsertAppend)
 	if !in.Kind.Valid() || !in.Position.Valid() {
 		writeErrorKey(c, 400, "api.bookChapters.invalidTarget")
 		return
@@ -335,7 +407,7 @@ func (h *Handlers) handleBookChapterInsert(ctx context.Context, c *app.RequestCo
 	if res, err := h.app.InsertBookChapter(ctx, scope.ProjectID, opts, messageKey(c, "api.bookChapters.insertBackup")); err != nil {
 		writeBookChaptersError(ctx, c, "insert", scope.ProjectID, err)
 	} else {
-		writeJSON(c, 200, map[string]any{"project_id": scope.ProjectID, "created_path": res.CreatedPath, "renames": res.Renames, "backup_id": res.BackupID})
+		c.JSON(200, map[string]any{"project_id": scope.ProjectID, "created_path": res.CreatedPath, "renames": res.Renames, "backup_id": res.BackupID})
 	}
 }
 
@@ -351,7 +423,7 @@ func (h *Handlers) handleBookChapterDelete(ctx context.Context, c *app.RequestCo
 	if res, err := h.app.DeleteBookChapter(ctx, scope.ProjectID, in.Path, in.Renumber, messageKey(c, backupKey)); err != nil {
 		writeBookChaptersError(ctx, c, "delete", scope.ProjectID, err)
 	} else {
-		writeJSON(c, 200, map[string]any{"project_id": scope.ProjectID, "deleted_path": res.DeletedPath, "renames": res.Renames, "backup_id": res.BackupID})
+		c.JSON(200, map[string]any{"project_id": scope.ProjectID, "deleted_path": res.DeletedPath, "renames": res.Renames, "backup_id": res.BackupID})
 	}
 }
 
@@ -369,7 +441,7 @@ func (h *Handlers) handleBookChapterRenumber(ctx context.Context, c *app.Request
 			if backupID != "" {
 				payload["backup_id"] = backupID
 			}
-			writeJSON(c, 200, payload)
+			c.JSON(200, payload)
 		}
 	}
 }
@@ -391,7 +463,7 @@ func (h *Handlers) handleBookStructure(ctx context.Context, c *app.RequestContex
 			}, 500, "api.bookStructure.failed")
 			writeErrorKey(c, status, key)
 		} else {
-			writeJSON(c, 200, preview)
+			c.JSON(200, preview)
 		}
 	}
 }
@@ -431,20 +503,15 @@ func (h *Handlers) handleProjectInlineEditStream(ctx context.Context, c *app.Req
 	}
 	localizer := requestLocalizer(c)
 	streamCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
-	writer := sse.NewSubscriptionStream(ctx, c, cancel)
-	go func() {
-		defer func() {
-			if r := recover(); r != nil {
-				slog.ErrorContext(streamCtx, "[api/inline-edit] stream panic recovered", "project_id", layout.ProjectID, "error", r)
-				_ = writeSSE(writer, "error", map[string]string{"code": "api.inlineEdit.failed", "error": localizer.T("api.inlineEdit.failed", "detail", fmt.Sprint(r))})
-			}
-			cancel()
-			_ = writer.Close()
-		}()
-		if writeSSE(writer, "meta", prepared.Meta) != nil {
+	startSSE(ctx, c, cancel, func(w io.Writer, r any) {
+		slog.ErrorContext(streamCtx, "[api/inline-edit] stream panic recovered", "project_id", layout.ProjectID, "error", r)
+		_ = writeSSE(w, "error", map[string]string{"code": "api.inlineEdit.failed", "error": localizer.T("api.inlineEdit.failed", "detail", fmt.Sprint(r))})
+	}, func(w io.Writer) {
+		defer cancel()
+		if writeSSE(w, "meta", prepared.Meta) != nil {
 			return
 		}
-		finalText, streamErr := h.app.StreamPreparedInlineEdit(streamCtx, prepared, func(delta string) error { return writeSSE(writer, "delta", map[string]string{"text": delta}) })
+		finalText, streamErr := h.app.StreamPreparedInlineEdit(streamCtx, prepared, func(delta string) error { return writeSSE(w, "delta", map[string]string{"text": delta}) })
 		if streamErr != nil {
 			if errors.Is(streamErr, context.Canceled) || errors.Is(streamErr, io.ErrClosedPipe) || streamCtx.Err() != nil {
 				return
@@ -456,9 +523,77 @@ func (h *Handlers) handleProjectInlineEditStream(ctx context.Context, c *app.Req
 			} else if modelio.ClassifyModelError(streamErr).Class == modelio.ModelErrorAuthentication {
 				code, msg = "api.inlineEdit.authFailed", localizer.T("api.inlineEdit.authFailed", "detail", streamErr.Error())
 			}
-			_ = writeSSE(writer, "error", map[string]string{"code": code, "error": msg})
+			_ = writeSSE(w, "error", map[string]string{"code": code, "error": msg})
 			return
 		}
-		_ = writeSSE(writer, "done", map[string]string{"text": finalText})
-	}()
+		_ = writeSSE(w, "done", map[string]string{"text": finalText})
+	})
+}
+
+func (h *Handlers) handleProjectLoreItemUpdate(ctx context.Context, c *app.RequestContext, scope projectdomain.Layout, input lore.ItemInput) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(c.Request.Body(), &fields); err != nil {
+		writeErrorKey(c, 400, "api.common.invalidRequestWithDetail", "detail", err.Error())
+		return
+	}
+	var missing []string
+	for _, f := range [...]string{"enabled", "type", "name", "importance", "tags", "brief_description", "keywords", "load_mode", "content"} {
+		if _, exists := fields[f]; !exists {
+			missing = append(missing, f)
+		}
+	}
+	if len(missing) > 0 {
+		writeErrorKey(c, 400, "api.projectBook.loreFieldsRequired", "fields", strings.Join(missing, ", "))
+		return
+	}
+	if bodyID := strings.TrimSpace(input.ID); bodyID != "" && bodyID != strings.TrimSpace(c.Param("id")) {
+		writeErrorKey(c, 400, "api.projectBook.loreIDMismatch")
+		return
+	}
+	item, err := h.app.Lore().UpdateItem(ctx, scope.ProjectID, c.Param("id"), input)
+	respondLoreRules(c, map[string]any{"project_id": scope.ProjectID, "item": item}, err, []errRule{
+		{409, "api.resource.revisionConflict", []error{lore.ErrRevisionConflict}},
+	})
+}
+
+func (h *Handlers) handleLoreItemImageGenerate(ctx context.Context, c *app.RequestContext, scope projectdomain.Layout, body loreapp.ItemImageGenerateRequest) {
+	item, err := h.app.Lore().GenerateItemImage(ctx, scope.ProjectID, c.Param("id"), body)
+	if err == nil {
+		c.JSON(200, item)
+		return
+	}
+	var toolErr *imageapp.ImageToolError
+	switch {
+	case errors.Is(err, imageapp.ErrImageToolNotCalled):
+		writeErrorKey(c, 400, "api.lore.imageAgentNotCalled")
+	case errors.Is(err, imageapp.ErrImageOutputMissing):
+		writeErrorKey(c, 400, "api.lore.imageAgentOutputMissing")
+	case errors.As(err, &toolErr):
+		if toolErr.Detail == "" {
+			writeErrorKey(c, 400, "api.lore.imageAgentToolFailed")
+		} else {
+			writeErrorKey(c, 400, "api.lore.imageAgentToolFailedWithDetail", "detail", toolErr.Detail)
+		}
+	default:
+		respondProjectBook(c, item, err, "api.projectBook.loreFailed")
+	}
+}
+
+func (h *Handlers) handleLoreItemSpeechGenerate(ctx context.Context, c *app.RequestContext, scope projectdomain.Layout) {
+	var body loreapp.ItemSpeechGenerateRequest
+	if decodeStrictJSONRequest(c.Request.Body(), &body) != nil {
+		writeSpeechError(c, 400, speech.InvalidInput)
+		return
+	}
+	settings, ok := h.resolveSpeechSettings(c, nil)
+	if !ok {
+		return
+	}
+	item, err := h.app.Lore().GenerateItemSpeech(ctx, scope.ProjectID, c.Param("id"), body, settings)
+	var speechErr speech.Error
+	if errors.As(err, &speechErr) {
+		writeSpeechError(c, choose(speechErr == speech.Unconfigured || speechErr == speech.InvalidInput || speechErr == speech.InvalidURL, 400, 502), err)
+		return
+	}
+	respondProjectBook(c, item, err, "api.projectBook.loreFailed")
 }

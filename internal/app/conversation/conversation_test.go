@@ -27,6 +27,23 @@ import (
 	agentschema "github.com/alfredxw/denova/agent/schema"
 )
 
+func must[T any](v T, err error) func(testing.TB) T {
+	return func(tb testing.TB) T {
+		tb.Helper()
+		if err != nil {
+			tb.Fatal(err)
+		}
+		return v
+	}
+}
+
+func mustOK(t testing.TB, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 type recoveryAdapter func(context.Context, external.Input, external.Host) (external.Result, error)
 
 func (recoveryAdapter) Version() string { return "fixture" }
@@ -42,13 +59,16 @@ type externalFixture struct {
 	options   agentrun.Options
 }
 
+func (fx externalFixture) prepare(t *testing.T, req agentchat.ChatRequest, continuesID string) external.StartRequest {
+	t.Helper()
+	return must(prepareExternal(t.Context(), fx.runtime, req, ProjectConversation(fx.runtime, req), *fx.built.external, fx.options, continuesID, nil))(t)
+}
+
 func newExternalFixture(t *testing.T, kind string, engine config.RuntimeID, sessionCfg conversationconfig.Config, mutateCfg func(*config.Config)) externalFixture {
 	t.Helper()
 	root := t.TempDir()
 	workspace := filepath.Join(root, "project")
-	if err := os.MkdirAll(workspace, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	mustOK(t, os.MkdirAll(workspace, 0o700))
 	sel := config.RuntimeSelection{Kind: engine}
 	switch engine {
 	case config.RuntimeCodex:
@@ -64,32 +84,21 @@ func newExternalFixture(t *testing.T, kind string, engine config.RuntimeID, sess
 	if mutateCfg != nil {
 		mutateCfg(&cfg)
 	}
-	store, err := session.NewStore(filepath.Join(cfg.ProjectStoreDir, "sessions"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	store := must(session.NewStore(filepath.Join(cfg.ProjectStoreDir, "sessions")))(t)
 	t.Cleanup(func() { _ = store.Close() })
 	sessionCfg.AgentKind, sessionCfg.Runtime = kind, &sel
-	sess, err := store.GetOrCreateWithRuntimeConfig("session", sessionCfg)
-	if err != nil {
-		t.Fatal(err)
-	}
+	sess := must(store.GetOrCreateWithRuntimeConfig("session", sessionCfg))(t)
 	rt := Runtime{
 		ProjectID: cfg.ProjectID, ProjectStore: cfg.ProjectStoreDir, ProjectType: projectdomain.TypeGeneral,
 		AgentKind: kind, Session: sess, Config: cfg, Workspace: workspace, BookService: book.NewService(workspace),
 	}
 	if kind == config.AgentKindIDE {
 		rt.ProjectType, rt.State = projectdomain.TypeBook, book.NewState(workspace)
-		if err := rt.State.InitWorkspace(); err != nil {
-			t.Fatal(err)
-		}
+		mustOK(t, rt.State.InitWorkspace())
 	}
 	engines := agentruntime.NewEngines()
 	t.Cleanup(func() { _ = engines.Close() })
-	built, err := BuildExecution(t.Context(), rt, agents.AgentHostCapabilities{}, engines, "")
-	if err != nil {
-		t.Fatal(err)
-	}
+	built := must(BuildExecution(t.Context(), rt, agents.AgentHostCapabilities{}, engines, ""))(t)
 	return externalFixture{
 		runtime: rt, built: built, engines: engines, selection: sel,
 		options: agentrun.Options{ProjectID: cfg.ProjectID, SessionID: sess.ID, AgentKind: kind, Mode: "agent_chat"},
@@ -107,9 +116,7 @@ func TestExternalPreparationUsesProductContextWithoutNativeModel(t *testing.T) {
 			}
 			foundAsk := false
 			for _, def := range fx.built.external.Tools {
-				if info, err := def.Tool.Info(t.Context()); err != nil {
-					t.Fatal(err)
-				} else if info.Name == "ask" {
+				if info := must(def.Tool.Info(t.Context()))(t); info.Name == "ask" {
 					foundAsk = true
 				}
 			}
@@ -128,19 +135,12 @@ func TestExternalPreparationDefersCanonicalHistory(t *testing.T) {
 		for _, engine := range []config.RuntimeID{config.RuntimeCodex, config.RuntimeClaude} {
 			t.Run(fmt.Sprintf("%s/%s", kind, engine), func(t *testing.T) {
 				fx := newExternalFixture(t, kind, engine, conversationconfig.Config{}, nil)
-				if err := fx.runtime.Session.Append(agentschema.UserMessage("Keep the original ending.")); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.WriteFile(filepath.Join(fx.runtime.Workspace, "reference.txt"), []byte("The ending stays at the harbor."), 0o600); err != nil {
-					t.Fatal(err)
-				}
+				mustOK(t, fx.runtime.Session.Append(agentschema.UserMessage("Keep the original ending.")))
+				mustOK(t, os.WriteFile(filepath.Join(fx.runtime.Workspace, "reference.txt"), []byte("The ending stays at the harbor."), 0o600))
 				cacheRoot := t.TempDir()
 				for turn := range 3 {
 					req := agentchat.ChatRequest{CommandID: fmt.Sprintf("continue-%d", turn), Message: fmt.Sprintf("Continue scene %d.", turn)}
-					prep, err := prepareExternal(t.Context(), fx.runtime, req, ProjectConversation(fx.runtime, req), *fx.built.external, fx.options, "", nil)
-					if err != nil {
-						t.Fatal(err)
-					}
+					prep := fx.prepare(t, req, "")
 					if len(prep.Input.History) != 0 {
 						t.Fatalf("admission eagerly loaded %d historical messages", len(prep.Input.History))
 					}
@@ -188,10 +188,7 @@ func TestExternalPreparationDefersCanonicalHistory(t *testing.T) {
 						Selection: fx.selection, CacheRoot: cacheRoot,
 						Acquire: func(context.Context) (external.Adapter, func(), error) { return adapter, func() {}, nil },
 					}
-					op, err := fx.engines.Operations.Start(t.Context(), prep)
-					if err != nil {
-						t.Fatal(err)
-					}
+					op := must(fx.engines.Operations.Start(t.Context(), prep))(t)
 					if outcome := op.Wait(t.Context()); outcome.Status != agentrun.OutcomeCompleted {
 						t.Fatalf("turn %d failed: %+v", turn, outcome)
 					}
@@ -216,11 +213,7 @@ func TestExternalRecoveryAndConfigRevisionBump(t *testing.T) {
 		initial := agentchat.ChatRequest{CommandID: "initial", Message: "Inspect the result"}
 		continuesID := ""
 		for idx, cmd := range []string{"initial", "resumed-attempt"} {
-			req := agentchat.ChatRequest{CommandID: cmd, Message: "Inspect the result"}
-			prep, err := prepareExternal(t.Context(), fx.runtime, req, ProjectConversation(fx.runtime, req), *fx.built.external, fx.options, continuesID, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
+			prep := fx.prepare(t, agentchat.ChatRequest{CommandID: cmd, Message: "Inspect the result"}, continuesID)
 			ctx, cancel := context.WithCancelCause(t.Context())
 			defer cancel(context.Canceled)
 			prep.InputCommandID, prep.GuidanceCount = initial.CommandID, idx
@@ -231,10 +224,7 @@ func TestExternalRecoveryAndConfigRevisionBump(t *testing.T) {
 				}
 				return external.Result{Text: "Confirmed completion"}, nil
 			})
-			op, err := fx.engines.Operations.Start(ctx, prep)
-			if err != nil {
-				t.Fatal(err)
-			}
+			op := must(fx.engines.Operations.Start(ctx, prep))(t)
 			outcome := op.Wait(ctx)
 			if idx == 0 {
 				continuesID = string(op.Receipt().OperationID)
@@ -242,35 +232,26 @@ func TestExternalRecoveryAndConfigRevisionBump(t *testing.T) {
 				t.Fatalf("continuation failed: %+v", outcome)
 			}
 		}
-		before, err := fx.runtime.Session.ReadCanonicalMessages(t.Context())
-		if err != nil {
-			t.Fatal(err)
-		}
-		cycle, err := fx.built.ExternalFactory(initial, ProjectConversation(fx.runtime, initial), fx.options)(t.Context(), agentruntime.ExternalCycleInput{
+		before := must(fx.runtime.Session.ReadCanonicalMessages(t.Context()))(t)
+		cycle := must(fx.built.ExternalFactory(initial, ProjectConversation(fx.runtime, initial), fx.options)(t.Context(), agentruntime.ExternalCycleInput{
 			Request: initial, Resume: true,
 			Guidance: []agentchat.ChatRequest{{CommandID: "first", Message: "Check it"}, {CommandID: "late", Message: "Check one more item"}},
-		}, nil, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
+		}, nil, nil))(t)
 		if outcome := cycle.Wait(t.Context()); outcome.Status != agentrun.OutcomeCompleted {
 			t.Fatalf("canonical continuation re-executed: %+v", outcome)
 		}
 		if receipt, ok := cycle.(interface{ ConsumedGuidance() int }); !ok || receipt.ConsumedGuidance() != 1 {
 			t.Fatal("late guidance incorrectly acknowledged")
 		}
-		if after, err := fx.runtime.Session.ReadCanonicalMessages(t.Context()); err != nil || len(after) != len(before) {
-			t.Fatalf("recovery wrote extra messages: %d -> %d, %v", len(before), len(after), err)
+		if after := must(fx.runtime.Session.ReadCanonicalMessages(t.Context()))(t); len(after) != len(before) {
+			t.Fatalf("recovery wrote extra messages: %d -> %d", len(before), len(after))
 		}
 	})
 
 	t.Run("config_revision_bump_after_interruption", func(t *testing.T) {
 		fx := newExternalFixture(t, config.AgentKindGeneral, config.RuntimeCodex, conversationconfig.Config{}, nil)
 		firstReq := agentchat.ChatRequest{CommandID: "cmd-1", Message: "Start task"}
-		prep, err := prepareExternal(t.Context(), fx.runtime, firstReq, ProjectConversation(fx.runtime, firstReq), *fx.built.external, fx.options, "", nil)
-		if err != nil {
-			t.Fatal(err)
-		}
+		prep := fx.prepare(t, firstReq, "")
 		pauseCtx, pause := context.WithCancelCause(t.Context())
 		defer pause(context.Canceled)
 		prep.InputCommandID = firstReq.CommandID
@@ -278,33 +259,22 @@ func TestExternalRecoveryAndConfigRevisionBump(t *testing.T) {
 			pause(external.ErrSuspended)
 			return external.Result{Text: "Partial"}, pauseCtx.Err()
 		})
-		op1, err := fx.engines.Operations.Start(pauseCtx, prep)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if outcome := op1.Wait(pauseCtx); outcome.Status != agentrun.OutcomeSuspended {
+		if outcome := must(fx.engines.Operations.Start(pauseCtx, prep))(t).Wait(pauseCtx); outcome.Status != agentrun.OutcomeSuspended {
 			t.Fatalf("first outcome = %+v, want suspended", outcome)
 		}
 		snap, _ := fx.runtime.Session.RuntimeConfig()
 		nextCfg := snap.Config.Clone()
 		nextCfg.Runtime.Codex.Model = "model-2"
-		if _, err := fx.runtime.Session.SetRuntimeConfig(nextCfg, snap.Revision); err != nil {
-			t.Fatal(err)
-		}
+		_ = must(fx.runtime.Session.SetRuntimeConfig(nextCfg, snap.Revision))(t)
 		fx.runtime.Config.ActiveAgentRuntime = nextCfg.Runtime
-		secondReq := agentchat.ChatRequest{CommandID: "cmd-2", Message: "New task after abort"}
-		prep2, err := prepareExternal(t.Context(), fx.runtime, secondReq, ProjectConversation(fx.runtime, secondReq), *fx.built.external, fx.options, "", nil)
-		if err != nil || prep2.ContinuesOperationID != "" || prep2.Revision != 2 {
-			t.Fatalf("prepare after bump: cont=%q rev=%d err=%v", prep2.ContinuesOperationID, prep2.Revision, err)
+		prep2 := fx.prepare(t, agentchat.ChatRequest{CommandID: "cmd-2", Message: "New task after abort"}, "")
+		if prep2.ContinuesOperationID != "" || prep2.Revision != 2 {
+			t.Fatalf("prepare after bump: cont=%q rev=%d", prep2.ContinuesOperationID, prep2.Revision)
 		}
 		prep2.Adapter = recoveryAdapter(func(context.Context, external.Input, external.Host) (external.Result, error) {
 			return external.Result{Text: "Completed"}, nil
 		})
-		op2, err := fx.engines.Operations.Start(t.Context(), prep2)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if outcome := op2.Wait(t.Context()); outcome.Status != agentrun.OutcomeCompleted {
+		if outcome := must(fx.engines.Operations.Start(t.Context(), prep2))(t).Wait(t.Context()); outcome.Status != agentrun.OutcomeCompleted {
 			t.Fatalf("second outcome = %+v", outcome)
 		}
 	})
@@ -320,41 +290,26 @@ func TestExternalRetryRestartsProviderThroughRecoveryEntry(t *testing.T) {
 		}
 		return external.Result{Text: "Confirmed completion"}, nil
 	})
-	prep, err := prepareExternal(t.Context(), fx.runtime, initial, ProjectConversation(fx.runtime, initial), *fx.built.external, fx.options, "", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	prep := fx.prepare(t, initial, "")
 	prep.InputCommandID, prep.Adapter = initial.CommandID, adapter
-	first, err := fx.engines.Operations.Start(t.Context(), prep)
-	if err != nil {
-		t.Fatal(err)
-	}
+	first := must(fx.engines.Operations.Start(t.Context(), prep))(t)
 	if outcome := first.Wait(t.Context()); outcome.Status != agentrun.OutcomeFailed {
 		t.Fatalf("first outcome=%+v", outcome)
 	}
-	replayed, err := fx.engines.Operations.Start(t.Context(), prep)
-	if err != nil || !replayed.Replayed() || replayed.Wait(t.Context()).Status != agentrun.OutcomeFailed || providerCalls.Load() != 1 {
+	if replayed, err := fx.engines.Operations.Start(t.Context(), prep); err != nil || !replayed.Replayed() || replayed.Wait(t.Context()).Status != agentrun.OutcomeFailed || providerCalls.Load() != 1 {
 		t.Fatalf("replayed failure mismatch: err=%v calls=%d", err, providerCalls.Load())
 	}
-	resume := agentchat.ChatRequest{CommandID: "resume-retry", Message: "Continue the accepted task.", InputVisibility: agentrun.InputModelOnly}
-	prep2, err := prepareExternal(t.Context(), fx.runtime, resume, ProjectConversation(fx.runtime, resume), *fx.built.external, fx.options, "", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	prep2 := fx.prepare(t, agentchat.ChatRequest{CommandID: "resume-retry", Message: "Continue the accepted task.", InputVisibility: agentrun.InputModelOnly}, "")
 	prep2.InputCommandID, prep2.Adapter = initial.CommandID, adapter
-	second, err := fx.engines.Operations.Start(t.Context(), prep2)
-	if err != nil || second.Replayed() || second.Receipt().OperationID == first.Receipt().OperationID {
-		t.Fatalf("recovery did not start fresh op: err=%v", err)
+	second := must(fx.engines.Operations.Start(t.Context(), prep2))(t)
+	if second.Replayed() || second.Receipt().OperationID == first.Receipt().OperationID {
+		t.Fatal("recovery did not start fresh op")
 	}
 	if outcome := second.Wait(t.Context()); outcome.Status != agentrun.OutcomeCompleted || providerCalls.Load() != 2 {
 		t.Fatalf("recovery outcome=%+v calls=%d", outcome, providerCalls.Load())
 	}
-	messages, err := fx.runtime.Session.ReadCanonicalMessages(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
 	userInputs := 0
-	for _, m := range messages {
+	for _, m := range must(fx.runtime.Session.ReadCanonicalMessages(t.Context()))(t) {
 		if m.Role == "user" && m.Content == initial.Message {
 			userInputs++
 		}
@@ -363,7 +318,7 @@ func TestExternalRetryRestartsProviderThroughRecoveryEntry(t *testing.T) {
 		t.Fatalf("user inputs = %d, want 1", userInputs)
 	}
 	failed, completed := 0, 0
-	if err := fx.runtime.Session.ReadExternal(t.Context(), func(state session.ExternalState) error {
+	mustOK(t, fx.runtime.Session.ReadExternal(t.Context(), func(state session.ExternalState) error {
 		for _, op := range state.Projection.Operations {
 			if op.CommandID != initial.CommandID && op.InputCommandID != initial.CommandID {
 				continue
@@ -376,8 +331,9 @@ func TestExternalRetryRestartsProviderThroughRecoveryEntry(t *testing.T) {
 			}
 		}
 		return nil
-	}); err != nil || failed != 1 || completed != 1 {
-		t.Fatalf("projection failed=%d completed=%d err=%v", failed, completed, err)
+	}))
+	if failed != 1 || completed != 1 {
+		t.Fatalf("projection failed=%d completed=%d", failed, completed)
 	}
 }
 
@@ -392,14 +348,9 @@ func TestExternalStandingInstructionsUseSystemChannel(t *testing.T) {
 					ContextBindings: []config.AgentContextBinding{{ID: "voice", Slot: config.AgentContextSlotTurn, Purpose: "Apply voice", Content: turnNote, HardLimitBytes: 1024}},
 				}}
 			})
-			if err := os.WriteFile(filepath.Join(fx.runtime.Workspace, book.CreatorFileName), []byte(sentinel), 0o600); err != nil {
-				t.Fatal(err)
-			}
+			mustOK(t, os.WriteFile(filepath.Join(fx.runtime.Workspace, book.CreatorFileName), []byte(sentinel), 0o600))
 			req := agentchat.ChatRequest{CommandID: "turn", Message: "Continue the scene."}
-			prep, err := prepareExternal(t.Context(), fx.runtime, req, ProjectConversation(fx.runtime, req), *fx.built.external, fx.options, "", nil)
-			if err != nil {
-				t.Fatal(err)
-			}
+			prep := fx.prepare(t, req, "")
 			inInstr, inText := strings.Contains(prep.Input.Instructions, sentinel), strings.Contains(prep.Input.Text, sentinel)
 			if wantSystem := engine != config.RuntimeGrok; wantSystem && (!inInstr || inText) || !wantSystem && (inInstr || !inText) {
 				t.Fatalf("%s channel mismatch: instructions=%v text=%v", engine, inInstr, inText)
@@ -424,30 +375,18 @@ func TestPageContextSurvivesDurableInputAndUsesProjectPreparation(t *testing.T) 
 	if !strings.Contains(string(restored.PageContext.Data), "page-one") {
 		t.Fatal("page changed after admission")
 	}
-	input, err := lifecycle.TurnInput(lifecycle.TurnStart, restored, agentrun.Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	input := must(lifecycle.TurnInput(lifecycle.TurnStart, restored, agentrun.Options{}))(t)
 	if native, err := lifecycle.DecodeTurnHostData(input); err != nil || native.ChatRequest().PageContext == nil || string(native.ChatRequest().PageContext.Data) != string(restored.PageContext.Data) {
 		t.Fatalf("Native recovery lost page snapshot: %v", err)
 	}
-	encoded, err := json.Marshal(agentruntime.ExternalCycleInput{Request: restored})
-	if err != nil {
-		t.Fatal(err)
-	}
+	encoded := must(json.Marshal(agentruntime.ExternalCycleInput{Request: restored}))(t)
 	var cold agentruntime.ExternalCycleInput
 	if err := json.Unmarshal(encoded, &cold); err != nil || string(cold.Request.PageContext.Data) != string(restored.PageContext.Data) {
 		t.Fatalf("cold recovery lost page snapshot: %v", err)
 	}
-	store, err := session.NewStore(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	store := must(session.NewStore(t.TempDir()))(t)
 	defer store.Close()
-	sess, err := store.GetOrCreate("page-test")
-	if err != nil {
-		t.Fatal(err)
-	}
+	sess := must(store.GetOrCreate("page-test"))(t)
 	called := false
 	adapter := Runtime{
 		ProjectID: "project-one", ProjectType: projectdomain.TypeGeneral, AgentKind: config.AgentKindGeneral,

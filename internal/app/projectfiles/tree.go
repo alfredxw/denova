@@ -17,8 +17,8 @@ import (
 	"denova/internal/portablepath"
 )
 
-var defaultIgnoredDirectories = map[string]struct{}{
-	"build": {}, "coverage": {}, "dist": {}, "node_modules": {}, "target": {}, "vendor": {},
+var defaultIgnoredDirectories = map[string]bool{
+	"build": true, "coverage": true, "dist": true, "node_modules": true, "target": true, "vendor": true,
 }
 
 type treeCursor struct {
@@ -35,8 +35,7 @@ type treeResolveFailure struct {
 func (f *treeResolveFailure) Error() string { return f.err.Error() }
 func (f *treeResolveFailure) Unwrap() error { return f.err }
 
-// ResolveTree resolves several explorer branches in one bounded request. Each
-// target is isolated so a stale restored path does not discard valid siblings.
+// ResolveTree resolves several explorer branches in one bounded request.
 func (s *Service) ResolveTree(ctx context.Context, projectID string, request TreeResolveRequest) (TreeResolveResponse, error) {
 	rt, err := s.resolve(projectID)
 	if err != nil {
@@ -55,30 +54,24 @@ func (s *Service) ResolveTree(ctx context.Context, projectID string, request Tre
 	defer root.Close()
 
 	response := TreeResolveResponse{ProjectID: rt.record.ID, Results: make([]TreeResolveResult, 0, len(request.Targets))}
-	remainingBudget := resolveTreeEntryBudget(request.EntryBudget, s.treeEntryLimit)
+	remaining := resolveTreeEntryBudget(request.EntryBudget, s.treeEntryLimit)
 	for i, target := range request.Targets {
 		if err := ctx.Err(); err != nil {
 			return TreeResolveResponse{}, err
 		}
-		if remainingBudget == 0 {
-			response.Results = append(response.Results, TreeResolveResult{
-				ID: target.ID, Path: strings.TrimSpace(target.Path),
-				Code: "budget_exhausted", Error: "project tree entry budget was exhausted",
-			})
+		if remaining == 0 {
+			response.Results = append(response.Results, TreeResolveResult{ID: target.ID, Path: strings.TrimSpace(target.Path), Code: "budget_exhausted", Error: "project tree entry budget was exhausted"})
 			continue
 		}
-		targetBudget := max(remainingBudget/(len(request.Targets)-i), 1)
-		result, used := resolveTreeTarget(ctx, root, target, request.IncludeIgnored, request.FollowSingleChildDirectories, request.Recursive, targetBudget)
+		budget := max(remaining/(len(request.Targets)-i), 1)
+		result, used := resolveTreeTarget(ctx, root, target, request.IncludeIgnored, request.FollowSingleChildDirectories, request.Recursive, budget)
 		if err := ctx.Err(); err != nil {
 			return TreeResolveResponse{}, err
 		}
-		remainingBudget = max(remainingBudget-used, 0)
+		remaining = max(remaining-used, 0)
 		response.Results = append(response.Results, result)
 		if request.Recursive {
-			attrs := []any{
-				"project_id", rt.record.ID, "target_path", result.Path,
-				"resolved_entries", used, "resolved_directories", len(result.Directories), "entry_limit", targetBudget,
-			}
+			attrs := []any{"project_id", rt.record.ID, "target_path", result.Path, "resolved_entries", used, "resolved_directories", len(result.Directories), "entry_limit", budget}
 			if recursiveTreeResultComplete(result) {
 				slog.DebugContext(ctx, "recursively resolved project file tree", attrs...)
 			} else if result.OK {
@@ -111,29 +104,22 @@ func resolveTreeTarget(ctx context.Context, root *os.Root, target TreeResolveTar
 		result.Directories = append(result.Directories, page)
 		used += len(page.Entries)
 		budget -= len(page.Entries)
-		if cursor != "" || !followSingle || page.ChildrenState == DirectoryChildrenPartial || len(page.Entries) != 1 {
+		if cursor != "" || !followSingle || page.ChildrenState == DirectoryChildrenPartial || len(page.Entries) != 1 ||
+			page.Entries[0].Type != EntryDirectory || page.Entries[0].Symlink {
 			break
 		}
-		if child := page.Entries[0]; child.Type != EntryDirectory || child.Symlink {
-			break
-		} else {
-			currentPath = child.Path
-		}
+		currentPath = page.Entries[0].Path
 	}
 	result.OK = true
 	return result, used
 }
 
-// resolveTreeTargetRecursive uses breadth-first traversal so hitting the entry
-// ceiling leaves a coherent shallow tree while isolating descendant errors.
 func resolveTreeTargetRecursive(ctx context.Context, root *os.Root, result TreeResolveResult, path, cursor string, includeIgnored bool, budget int) (TreeResolveResult, int) {
 	type pending struct {
 		path, cursor string
 		root         bool
 	}
-	queue := []pending{{path: path, cursor: cursor, root: true}}
-	queued := map[string]struct{}{path: {}}
-	used := 0
+	queue, queued, used := []pending{{path, cursor, true}}, map[string]bool{path: true}, 0
 	for len(queue) > 0 && budget > 0 {
 		cur := queue[0]
 		queue = queue[1:]
@@ -149,13 +135,10 @@ func resolveTreeTargetRecursive(ctx context.Context, root *os.Root, result TreeR
 		result.Directories = append(result.Directories, page)
 		used += len(page.Entries)
 		budget -= len(page.Entries)
-		for _, entry := range page.Entries {
-			if entry.Type != EntryDirectory || entry.Symlink {
-				continue
-			}
-			if _, exists := queued[entry.Path]; !exists {
-				queued[entry.Path] = struct{}{}
-				queue = append(queue, pending{path: entry.Path})
+		for _, e := range page.Entries {
+			if e.Type == EntryDirectory && !e.Symlink && !queued[e.Path] {
+				queued[e.Path] = true
+				queue = append(queue, pending{path: e.Path})
 			}
 		}
 	}
@@ -176,12 +159,10 @@ func readDirectoryPage(ctx context.Context, root *os.Root, path string, includeI
 		return DirectoryPage{}, classifyTreeReadError(path, err)
 	}
 	defer dir.Close()
-	info, err := dir.Stat()
-	if err != nil {
+	if info, err := dir.Stat(); err != nil {
 		return DirectoryPage{}, classifyTreeReadError(path, err)
-	}
-	if !info.IsDir() {
-		return DirectoryPage{}, &treeResolveFailure{code: "not_directory", err: fmt.Errorf("project path %q is not a directory", path)}
+	} else if !info.IsDir() {
+		return DirectoryPage{}, &treeResolveFailure{"not_directory", fmt.Errorf("project path %q is not a directory", path)}
 	}
 	dirEntries, err := dir.ReadDir(-1)
 	if err != nil {
@@ -198,23 +179,18 @@ func readDirectoryPage(ctx context.Context, root *os.Root, path string, includeI
 		if strings.HasPrefix(name, ".") {
 			continue
 		}
-		_, ignored := defaultIgnoredDirectories[strings.ToLower(strings.TrimSpace(name))]
-		ignored = de.IsDir() && ignored
+		ignored := de.IsDir() && defaultIgnoredDirectories[strings.ToLower(strings.TrimSpace(name))]
 		if ignored && !includeIgnored {
 			continue
 		}
-		entryType := EntryFile
+		entryType, entryPath := EntryFile, name
 		if de.IsDir() {
 			entryType = EntryDirectory
 		}
-		entryPath := name
 		if path != "" {
 			entryPath = path + "/" + name
 		}
-		entries = append(entries, Entry{
-			Name: name, Path: entryPath, Type: entryType,
-			Ignored: ignored, Symlink: de.Type()&os.ModeSymlink != 0,
-		})
+		entries = append(entries, Entry{Name: name, Path: entryPath, Type: entryType, Ignored: ignored, Symlink: de.Type()&os.ModeSymlink != 0})
 	}
 	slices.SortFunc(entries, func(a, b Entry) int {
 		if a.Type != b.Type {
@@ -228,27 +204,23 @@ func readDirectoryPage(ctx context.Context, root *os.Root, path string, includeI
 	if err := ctx.Err(); err != nil {
 		return DirectoryPage{}, err
 	}
-	revision := directoryRevision(entries)
-	offset := 0
+	revision, offset := directoryRevision(entries), 0
 	if encodedCursor != "" {
-		cursor, err := decodeTreeCursor(encodedCursor)
-		if err != nil || cursor.Path != path || cursor.Offset < 0 || cursor.Offset > len(entries) {
-			return DirectoryPage{}, &treeResolveFailure{code: "invalid_cursor", err: fmt.Errorf("invalid project tree continuation for %q", path)}
+		raw, err := base64.RawURLEncoding.DecodeString(encodedCursor)
+		var cursor treeCursor
+		if err != nil || json.Unmarshal(raw, &cursor) != nil || cursor.Path != path || cursor.Offset < 0 || cursor.Offset > len(entries) {
+			return DirectoryPage{}, &treeResolveFailure{"invalid_cursor", fmt.Errorf("invalid project tree continuation for %q", path)}
 		}
 		if cursor.Revision != revision {
-			return DirectoryPage{}, &treeResolveFailure{code: "cursor_stale", err: fmt.Errorf("project directory %q changed while loading", path)}
+			return DirectoryPage{}, &treeResolveFailure{"cursor_stale", fmt.Errorf("project directory %q changed while loading", path)}
 		}
 		offset = cursor.Offset
 	}
 	end := min(offset+budget, len(entries))
-	page := DirectoryPage{
-		Path: path, Revision: revision,
-		Entries:       slices.Clone(entries[offset:end]),
-		ChildrenState: DirectoryChildrenComplete,
-	}
+	page := DirectoryPage{Path: path, Revision: revision, Entries: slices.Clone(entries[offset:end]), ChildrenState: DirectoryChildrenComplete}
 	if end < len(entries) {
 		page.ChildrenState = DirectoryChildrenPartial
-		data, _ := json.Marshal(treeCursor{Path: path, Revision: revision, Offset: end})
+		data, _ := json.Marshal(treeCursor{path, revision, end})
 		page.Continuation = base64.RawURLEncoding.EncodeToString(data)
 	}
 	return page, nil
@@ -262,27 +234,18 @@ func directoryRevision(entries []Entry) string {
 	return fmt.Sprintf("sha256:%x", hash.Sum(nil))
 }
 
-func decodeTreeCursor(encoded string) (treeCursor, error) {
-	data, err := base64.RawURLEncoding.DecodeString(encoded)
-	if err != nil {
-		return treeCursor{}, err
-	}
-	var cursor treeCursor
-	return cursor, json.Unmarshal(data, &cursor)
-}
-
 func classifyTreeReadError(path string, err error) error {
 	code := "read_failed"
 	if errors.Is(err, os.ErrNotExist) {
 		code = "not_found"
 	}
-	return &treeResolveFailure{code: code, err: fmt.Errorf("read project directory %q: %w", path, err)}
+	return &treeResolveFailure{code, fmt.Errorf("read project directory %q: %w", path, err)}
 }
 
 func treeResolveErrorCode(err error) string {
-	var failure *treeResolveFailure
-	if errors.As(err, &failure) {
-		return failure.code
+	var f *treeResolveFailure
+	if errors.As(err, &f) {
+		return f.code
 	}
 	return "read_failed"
 }
@@ -306,19 +269,17 @@ func recursiveTreeResultComplete(result TreeResolveResult) bool {
 	if !result.OK {
 		return false
 	}
-	loaded := make(map[string]struct{}, len(result.Directories))
+	loaded := make(map[string]bool, len(result.Directories))
 	for _, dir := range result.Directories {
-		loaded[dir.Path] = struct{}{}
+		loaded[dir.Path] = true
 		if dir.ChildrenState != DirectoryChildrenComplete {
 			return false
 		}
 	}
 	for _, dir := range result.Directories {
-		for _, entry := range dir.Entries {
-			if entry.Type == EntryDirectory && !entry.Symlink {
-				if _, ok := loaded[entry.Path]; !ok {
-					return false
-				}
+		for _, e := range dir.Entries {
+			if e.Type == EntryDirectory && !e.Symlink && !loaded[e.Path] {
+				return false
 			}
 		}
 	}

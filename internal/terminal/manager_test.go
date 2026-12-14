@@ -52,6 +52,9 @@ func collect(t *testing.T, history []byte, out <-chan []byte, want string) strin
 		select {
 		case chunk, ok := <-out:
 			if !ok {
+				if want != "" && !strings.Contains(b.String(), want) {
+					t.Fatalf("output closed without %q, got %q", want, b.String())
+				}
 				return b.String()
 			}
 			b.Write(chunk)
@@ -72,9 +75,7 @@ func TestSessionOutputInputReplayAndExit(t *testing.T) {
 	s := mustCreate(t, m, Spec{Args: []string{"-c", "echo denova-terminal-ok"}})
 	hist, out, detach := s.Attach(16)
 	defer detach()
-	if got := collect(t, hist, out, "denova-terminal-ok"); !strings.Contains(got, "denova-terminal-ok") {
-		t.Fatalf("unexpected output: %q", got)
-	}
+	collect(t, hist, out, "denova-terminal-ok")
 	waitExited(t, s)
 	if code, msg := s.ExitStatus(); code != 0 || msg != "" {
 		t.Fatalf("exit status = (%d, %q)", code, msg)
@@ -113,9 +114,7 @@ func TestSessionOutputInputReplayAndExit(t *testing.T) {
 	if err := s4.Write([]byte("ping\n")); err != nil {
 		t.Fatal(err)
 	}
-	if got := collect(t, hist4, out4, "got:ping"); !strings.Contains(got, "got:ping") {
-		t.Fatalf("stdin echo = %q", got)
-	}
+	collect(t, hist4, out4, "got:ping")
 }
 
 func TestCLIStartupReturnsToWorkspaceShell(t *testing.T) {

@@ -4,12 +4,10 @@ import (
 	"cmp"
 	"context"
 	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
-	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -43,10 +41,11 @@ const (
 )
 
 var (
-	taskSeq          atomic.Uint64
-	taskProcessNonce = newTaskProcessNonce()
-	ErrCursorAhead   = errors.New("task event cursor is ahead of the stream")
-	ErrCursorExpired = errors.New("task event cursor is older than the retained display window")
+	taskSeq             atomic.Uint64
+	taskProcessNonce    = rand.Text()
+	ErrCursorAhead      = errors.New("task event cursor is ahead of the stream")
+	ErrCursorExpired    = errors.New("task event cursor is older than the retained display window")
+	terminalEventStatus = map[string]Status{"done": Done, "error": Failed, "aborted": Aborted, "suspended": Suspended}
 )
 
 type Snapshot struct {
@@ -110,11 +109,10 @@ func (s *Subscription) close(reason SubscriptionEnd) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.end != SubscriptionActive {
-		return
+	if s.end == SubscriptionActive {
+		s.end = reason
+		close(s.events)
 	}
-	s.end = reason
-	close(s.events)
 }
 
 // Task represents a background Agent task independent of HTTP connection
@@ -127,14 +125,12 @@ type Task struct {
 	status                      Status
 	terminalReason              string
 	terminalReasonTruncated     bool
-	started                     bool
-	finished                    bool
+	started, finished           bool
 	cancelRequested             bool
 	events                      []Event
 	eventBytes                  []int
 	retainedBytes               int
-	eventBaseCursor             uint64
-	nextCursor                  uint64
+	eventBaseCursor, nextCursor uint64
 	retainedEventLimit          int
 	retainedByteLimit           int
 	checkpointEntries           []checkpointEntry
@@ -157,11 +153,7 @@ func New(run func(ctx context.Context, task *Task, emit func(agentrun.Event))) *
 }
 
 func NewRegistered(register func(*Task) error, run func(ctx context.Context, task *Task, emit func(agentrun.Event))) (*Task, error) {
-	return NewRegisteredWithContext(context.Background(), register, run)
-}
-
-func NewRegisteredWithContext(ctx context.Context, register func(*Task) error, run func(ctx context.Context, task *Task, emit func(agentrun.Event))) (*Task, error) {
-	t, err := NewDeferredWithContext(ctx, register)
+	t, err := NewDeferredWithContext(context.Background(), register)
 	if err != nil {
 		return nil, err
 	}
@@ -191,9 +183,7 @@ func NewDeferredWithContext(ctx context.Context, register func(*Task) error) (*T
 	if register != nil {
 		if err := register(t); err != nil {
 			t.mu.Lock()
-			t.status = Failed
-			t.terminalReason, t.terminalReasonTruncated = boundedTaskTerminalReason(err.Error())
-			t.settleLocked()
+			t.failStartLocked(err.Error())
 			t.mu.Unlock()
 			return nil, err
 		}
@@ -214,14 +204,14 @@ func (t *Task) Start(run func(ctx context.Context, task *Task, emit func(agentru
 	t.started = true
 	ctx := t.ctx
 	t.mu.Unlock()
-	slog.LogAttrs(ctx, slog.LevelInfo, "task_start", slog.String("component", "agent-task"), slog.String("task_id", t.id))
+	t.log(ctx, slog.LevelInfo, "task_start")
 	go func() {
 		defer func() {
-			if recovered := recover(); recovered != nil {
-				slog.LogAttrs(ctx, slog.LevelError, "task_panic_recovered", slog.String("component", "agent-task"), slog.String("task_id", t.id), slog.Any("error", recovered))
+			if r := recover(); r != nil {
+				t.log(ctx, slog.LevelError, "task_panic_recovered", slog.Any("error", r))
 				t.Emit(agentrun.Event{Type: "error", Data: map[string]any{
 					"message": "Agent task panicked", "error_key": "agentRuntime.operationFailed",
-					"code": "agent_runtime.panic", "details": map[string]any{"detail": fmt.Sprint(recovered)},
+					"code": "agent_runtime.panic", "details": map[string]any{"detail": fmt.Sprint(r)},
 				}})
 			}
 			t.Finish()
@@ -242,15 +232,19 @@ func (t *Task) RejectStart(err error) {
 		t.mu.Unlock()
 		return
 	}
-	t.status = Failed
 	msg := "task start rejected"
 	if err != nil {
 		msg = err.Error()
 	}
-	t.terminalReason, t.terminalReasonTruncated = boundedTaskTerminalReason(msg)
-	t.settleLocked()
+	t.failStartLocked(msg)
 	t.mu.Unlock()
-	slog.LogAttrs(t.ctx, slog.LevelError, "task_start_failed", slog.String("component", "agent-task"), slog.String("task_id", t.id), slog.Any("error", err))
+	t.log(t.ctx, slog.LevelError, "task_start_failed", slog.Any("error", err))
+}
+
+func (t *Task) failStartLocked(reason string) {
+	t.status = Failed
+	t.terminalReason, t.terminalReasonTruncated = boundedTaskTerminalReason(reason)
+	t.settleLocked()
 }
 
 func (t *Task) Emit(ev agentrun.Event) {
@@ -258,29 +252,18 @@ func (t *Task) Emit(ev agentrun.Event) {
 	t.mu.Lock()
 	if t.finished {
 		t.mu.Unlock()
-		slog.LogAttrs(t.ctx, slog.LevelWarn, "task_event_ignored", slog.String("component", "agent-task"), slog.String("task_id", t.id), slog.String("event_type", ev.Type), slog.String("reason", "task_finished"))
+		t.log(t.ctx, slog.LevelWarn, "task_event_ignored", slog.String("event_type", ev.Type), slog.String("reason", "task_finished"))
 		return
 	}
 	item := t.appendRetainedEventLocked(ev)
 	t.projectDisplayCheckpointLocked(item)
 	if t.status == Running {
-		switch ev.Type {
-		case "done":
-			t.status = Done
-		case "error":
-			t.status = Failed
-		case "aborted":
-			t.status = Aborted
-		case "suspended":
-			t.status = Suspended
-		}
-		if t.status != Running {
+		if next, ok := terminalEventStatus[ev.Type]; ok {
+			t.status = next
 			t.terminalReason, t.terminalReasonTruncated = taskTerminalReason(ev)
 		}
 	}
-	eventCount := int(t.nextCursor)
-	lagged := 0
-	kept := t.subs[:0]
+	eventCount, lagged, kept := int(t.nextCursor), 0, t.subs[:0]
 	for _, sub := range t.subs {
 		select {
 		case sub.events <- item:
@@ -293,12 +276,11 @@ func (t *Task) Emit(ev agentrun.Event) {
 	t.subs = kept
 	subCount := len(kept)
 	t.mu.Unlock()
-
-	if shouldLogEvent(ev.Type, eventCount) {
-		slog.LogAttrs(t.ctx, slog.LevelInfo, "task_event", slog.String("component", "agent-task"), slog.String("task_id", t.id), slog.String("event_type", ev.Type), slog.Int("events", eventCount), slog.Int("subscribers", subCount))
+	if (ev.Type != "chunk" && ev.Type != "thinking" && ev.Type != "tool_args_delta") || eventCount == 1 || eventCount%100 == 0 {
+		t.log(t.ctx, slog.LevelInfo, "task_event", slog.String("event_type", ev.Type), slog.Int("events", eventCount), slog.Int("subscribers", subCount))
 	}
 	if lagged > 0 {
-		slog.LogAttrs(t.ctx, slog.LevelWarn, "task_subscriber_disconnected", slog.String("component", "agent-task"), slog.String("task_id", t.id), slog.String("event_type", ev.Type), slog.String("reason", "subscriber_slow"), slog.Int("disconnected", lagged), slog.Int("subscribers", subCount))
+		t.log(t.ctx, slog.LevelWarn, "task_subscriber_disconnected", slog.String("event_type", ev.Type), slog.String("reason", "subscriber_slow"), slog.Int("disconnected", lagged), slog.Int("subscribers", subCount))
 	}
 }
 
@@ -309,19 +291,17 @@ func (t *Task) Finish() {
 		return
 	}
 	if t.status == Running {
+		t.status = Done
 		if t.cancelRequested {
 			t.status = Aborted
-		} else {
-			t.status = Done
 		}
 	}
 	t.settleLocked()
-	slog.LogAttrs(t.ctx, slog.LevelInfo, "task_finish", slog.String("component", "agent-task"), slog.String("task_id", t.id), slog.String("status", string(t.status)), slog.Uint64("events", t.nextCursor), slog.Int("retained_events", len(t.events)), slog.Duration("duration", time.Since(t.startedAt).Round(time.Millisecond)))
+	t.log(t.ctx, slog.LevelInfo, "task_finish", slog.String("status", string(t.status)), slog.Uint64("events", t.nextCursor), slog.Int("retained_events", len(t.events)), slog.Duration("duration", time.Since(t.startedAt).Round(time.Millisecond)))
 }
 
 // settleLocked marks the task finished, closes subscribers, cancels the task
-// context, and closes done in one atomic lock window so observers of Done
-// always see a canceled lifecycle context.
+// context, and closes done in one atomic lock window.
 func (t *Task) settleLocked() {
 	t.finished = true
 	for _, sub := range t.subs {
@@ -344,51 +324,33 @@ func (t *Task) Abort() {
 	t.cancelRequested = true
 	cancel := t.cancel
 	t.mu.Unlock()
-	slog.LogAttrs(t.ctx, slog.LevelWarn, "task_abort_requested", slog.String("component", "agent-task"), slog.String("task_id", t.id))
+	t.log(t.ctx, slog.LevelWarn, "task_abort_requested")
 	if cancel != nil {
 		cancel()
 	}
 }
 
-func (t *Task) Status() Status {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return t.status
-}
-
-func (t *Task) Finished() bool {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return t.finished
-}
-
+func (t *Task) Status() Status        { t.mu.Lock(); defer t.mu.Unlock(); return t.status }
+func (t *Task) Finished() bool        { t.mu.Lock(); defer t.mu.Unlock(); return t.finished }
 func (t *Task) Done() <-chan struct{} { return t.done }
 func (t *Task) ID() string            { return t.id }
-
+func (t *Task) Cursor() uint64        { t.mu.Lock(); defer t.mu.Unlock(); return t.nextCursor }
+func (t *Task) EarliestCursor() uint64 {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.eventBaseCursor + 1
+}
 func (t *Task) Context() context.Context {
 	if t == nil || t.ctx == nil {
 		return context.Background()
 	}
 	return t.ctx
 }
-
 func (t *Task) StartedAt() time.Time {
 	if t == nil {
 		return time.Time{}
 	}
 	return t.startedAt
-}
-
-func (t *Task) Cursor() uint64 {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return t.nextCursor
-}
-
-func (t *Task) EarliestCursor() uint64 {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return t.eventBaseCursor + 1
 }
 
 func (t *Task) Snapshot() Snapshot {
@@ -450,13 +412,14 @@ func (t *Task) SubscribeDisplayAfter(after uint64) (DisplayReplay, *Subscription
 
 func (t *Task) subscribeLocked(replayCount int, checkpoint bool) *Subscription {
 	sub := &Subscription{events: make(chan Event, 256), end: SubscriptionActive}
+	attrs := []slog.Attr{slog.String("status", string(t.status)), slog.Int("replay", replayCount), slog.Bool("checkpoint", checkpoint)}
 	if t.finished {
 		sub.close(SubscriptionTaskFinished)
-		slog.LogAttrs(t.ctx, slog.LevelInfo, "task_subscribe", slog.String("component", "agent-task"), slog.String("task_id", t.id), slog.String("status", string(t.status)), slog.Int("replay", replayCount), slog.Bool("checkpoint", checkpoint), slog.Bool("live", false))
+		t.log(t.ctx, slog.LevelInfo, "task_subscribe", append(attrs, slog.Bool("live", false))...)
 		return sub
 	}
 	t.subs = append(t.subs, sub)
-	slog.LogAttrs(t.ctx, slog.LevelInfo, "task_subscribe", slog.String("component", "agent-task"), slog.String("task_id", t.id), slog.String("status", string(t.status)), slog.Int("replay", replayCount), slog.Bool("checkpoint", checkpoint), slog.Int("subscribers", len(t.subs)), slog.Bool("live", true))
+	t.log(t.ctx, slog.LevelInfo, "task_subscribe", append(attrs, slog.Int("subscribers", len(t.subs)), slog.Bool("live", true))...)
 	return sub
 }
 
@@ -469,8 +432,12 @@ func (t *Task) Unsubscribe(subscription *Subscription) {
 	if i := slices.Index(t.subs, subscription); i >= 0 {
 		t.subs = slices.Delete(t.subs, i, i+1)
 		subscription.close(SubscriptionDetached)
-		slog.LogAttrs(t.ctx, slog.LevelInfo, "task_unsubscribe", slog.String("component", "agent-task"), slog.String("task_id", t.id), slog.Int("subscribers", len(t.subs)))
+		t.log(t.ctx, slog.LevelInfo, "task_unsubscribe", slog.Int("subscribers", len(t.subs)))
 	}
+}
+
+func (t *Task) log(ctx context.Context, level slog.Level, msg string, attrs ...slog.Attr) {
+	slog.LogAttrs(ctx, level, msg, append([]slog.Attr{slog.String("component", "agent-task"), slog.String("task_id", t.id)}, attrs...)...)
 }
 
 func (t *Task) retentionLimitsLocked() (int, int) {
@@ -481,9 +448,7 @@ func (t *Task) appendRetainedEventLocked(ev agentrun.Event) Event {
 	t.nextCursor++
 	item := Event{Cursor: t.nextCursor, Event: ev}
 	size := taskEventSize(item)
-	t.events = append(t.events, item)
-	t.eventBytes = append(t.eventBytes, size)
-	t.retainedBytes += size
+	t.events, t.eventBytes, t.retainedBytes = append(t.events, item), append(t.eventBytes, size), t.retainedBytes+size
 	eventLimit, byteLimit := t.retentionLimitsLocked()
 	for len(t.events) > 0 && (len(t.events) > eventLimit || t.retainedBytes > byteLimit) {
 		t.eventBaseCursor = t.events[0].Cursor
@@ -520,25 +485,8 @@ func newTaskID() string {
 	return "task-" + taskProcessNonce + "-" + strconv.FormatUint(taskSeq.Add(1), 36)
 }
 
-func newTaskProcessNonce() string {
-	var raw [16]byte
-	if _, err := rand.Read(raw[:]); err == nil {
-		return hex.EncodeToString(raw[:])
-	}
-	return strconv.FormatInt(time.Now().UTC().UnixNano(), 36) + "-" + strconv.Itoa(os.Getpid())
-}
-
-func shouldLogEvent(eventType string, eventCount int) bool {
-	switch eventType {
-	case "chunk", "thinking", "tool_args_delta":
-		return eventCount == 1 || eventCount%100 == 0
-	default:
-		return true
-	}
-}
-
 func taskTerminalReason(event agentrun.Event) (string, bool) {
-	data, ok := taskDisplayDataMap(event.Data)
+	data, ok := taskDisplayDataMap(event.Data, false)
 	if !ok {
 		return "", false
 	}
@@ -570,7 +518,7 @@ func boundedTaskTerminalReason(value string) (string, bool) {
 }
 
 func taskEventSize(item Event) int {
-	if size, ok := estimateEventDataSize(item.Event.Data); ok {
+	if size, ok := estimateValueSize(item.Event.Data, true); ok {
 		return len(item.Event.Type) + size + 16
 	}
 	data, err := json.Marshal(item.Event.Data)
@@ -580,47 +528,45 @@ func taskEventSize(item Event) int {
 	return len(item.Event.Type) + len(data) + 16
 }
 
-func estimateEventDataSize(value any) (int, bool) {
-	switch typed := value.(type) {
-	case nil:
-		return 4, true
-	case string:
-		return len(typed) + 2, true
-	case map[string]string:
-		size := 2
-		for k, v := range typed {
-			size += len(k) + len(v) + 6
-		}
-		return size, true
-	case map[string]any:
-		size := 2
-		for k, v := range typed {
-			elemSize, ok := estimateScalarSize(v)
-			if !ok {
-				return 0, false
-			}
-			size += len(k) + elemSize + 4
-		}
-		return size, true
-	default:
-		return 0, false
-	}
-}
-
-func estimateScalarSize(value any) (int, bool) {
+func estimateValueSize(value any, allowMap bool) (int, bool) {
 	switch typed := value.(type) {
 	case nil:
 		return 4, true
 	case string:
 		return len(typed) + 2, true
 	case bool:
-		return 5, true
+		return 5, !allowMap
 	case int, int32, int64, uint, uint32, uint64, float32, float64:
-		return 16, true
+		return 16, !allowMap
 	case []string:
+		if allowMap {
+			return 0, false
+		}
 		size := 2
 		for _, item := range typed {
 			size += len(item) + 3
+		}
+		return size, true
+	case map[string]string:
+		if !allowMap {
+			return 0, false
+		}
+		size := 2
+		for k, v := range typed {
+			size += len(k) + len(v) + 6
+		}
+		return size, true
+	case map[string]any:
+		if !allowMap {
+			return 0, false
+		}
+		size := 2
+		for k, v := range typed {
+			elemSize, ok := estimateValueSize(v, false)
+			if !ok {
+				return 0, false
+			}
+			size += len(k) + elemSize + 4
 		}
 		return size, true
 	default:

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -90,9 +91,9 @@ func (s *browserSessions) issueLocked(access config.RemoteAccessConfig) (string,
 		return "", s.loadErr
 	}
 	token, now, next := rand.Text(), time.Now(), map[string]browserSession{}
-	for digest, sess := range s.sessions {
+	for d, sess := range s.sessions {
 		if sess.valid(access, now) {
-			next[digest] = sess
+			next[d] = sess
 		}
 	}
 	next[browserTokenDigest(token)] = browserSession{access.Username, access.PasswordHash, now.Add(browserSessionLifetime)}
@@ -157,19 +158,20 @@ func (s *browserSessions) save(next map[string]browserSession) error {
 	}
 	name := f.Name()
 	defer os.Remove(name)
-	if err = f.Chmod(0o600); err == nil {
-		_, err = f.Write(data)
+	for _, fn := range []func() error{
+		func() error { return f.Chmod(0o600) },
+		func() error { _, err := f.Write(data); return err },
+		f.Sync,
+	} {
+		if err = fn(); err != nil {
+			_ = f.Close()
+			return err
+		}
 	}
-	if err == nil {
-		err = f.Sync()
+	if err = f.Close(); err != nil {
+		return err
 	}
-	if closeErr := f.Close(); err == nil {
-		err = closeErr
-	}
-	if err == nil {
-		err = os.Rename(name, s.path)
-	}
-	if err == nil {
+	if err = os.Rename(name, s.path); err == nil {
 		s.sessions = next
 	}
 	return err
@@ -177,13 +179,11 @@ func (s *browserSessions) save(next map[string]browserSession) error {
 
 // remoteAccessGate owns browser authentication and origin enforcement for one server.
 type remoteAccessGate struct {
-	desktopToken  string
-	desktopOrigin string
-	config        func() config.RemoteAccessConfig
-	sessions      *browserSessions
-	cookieName    string
-	port          int
-	listeningLAN  bool
+	desktopToken, desktopOrigin, cookieName string
+	config                                  func() config.RemoteAccessConfig
+	sessions                                *browserSessions
+	port                                    int
+	listeningLAN                            bool
 }
 
 func newRemoteAccessGate(readConfig func() config.RemoteAccessConfig, port string) *remoteAccessGate {
@@ -246,7 +246,7 @@ func sameOriginRequest(c *app.RequestContext, ws bool) bool {
 	}
 	host, scheme := string(c.Host()), string(c.Request.URI().Scheme())
 	if isLocalClientIP(directClientIP(c)) {
-		host, scheme = firstNonEmpty(string(c.GetHeader("X-Forwarded-Host")), host), firstNonEmpty(string(c.GetHeader("X-Forwarded-Proto")), scheme)
+		host, scheme = cmp.Or(string(c.GetHeader("X-Forwarded-Host")), host), cmp.Or(string(c.GetHeader("X-Forwarded-Proto")), scheme)
 	}
 	if ws && (scheme == "ws" || scheme == "wss") {
 		scheme = "http" + scheme[2:]
@@ -263,7 +263,7 @@ func (g *remoteAccessGate) registerRoutes(h *hertzserver.Hertz) {
 }
 
 func (g *remoteAccessGate) lanHTTPURL(c *app.RequestContext) string {
-	fallback, host, scheme := config.LANHTTPURL(g.port), string(c.GetHeader("X-Forwarded-Host")), firstNonEmpty(string(c.GetHeader("X-Forwarded-Proto")), "http")
+	fallback, host, scheme := config.LANHTTPURL(g.port), string(c.GetHeader("X-Forwarded-Host")), cmp.Or(string(c.GetHeader("X-Forwarded-Proto")), "http")
 	if !isLocalClientIP(directClientIP(c)) || host == "" || (scheme != "http" && scheme != "https") {
 		return fallback
 	}
@@ -304,10 +304,7 @@ func (g *remoteAccessGate) login(ctx context.Context, c *app.RequestContext) {
 	access := g.config()
 	if !access.AllowLANAccess {
 		abortWithLocalizedError(c, 403, "api.access.lanDisabled")
-	} else if in, ok := bindAuthJSON[struct {
-		Username string `json:"username"`
-		Password string `json:"password"`
-	}](c); ok {
+	} else if in, ok := bindAuthJSON[struct{ Username, Password string }](c); ok {
 		if subtle.ConstantTimeCompare([]byte(strings.TrimSpace(in.Username)), []byte(access.Username)) != 1 || !config.CheckRemoteAccessPassword(access.PasswordHash, in.Password) {
 			slog.InfoContext(ctx, "remote_login_rejected", "client_ip", requestClientIP(c))
 			abortWithLocalizedError(c, 401, "api.access.invalidCredentials")
@@ -344,9 +341,7 @@ func (g *remoteAccessGate) link(ctx context.Context, c *app.RequestContext) {
 }
 
 func (g *remoteAccessGate) pair(ctx context.Context, c *app.RequestContext) {
-	if in, ok := bindAuthJSON[struct {
-		Token string `json:"token"`
-	}](c); ok {
+	if in, ok := bindAuthJSON[struct{ Token string }](c); ok {
 		g.finishAuth(ctx, c, "remote_pairing_succeeded", func() (string, error) { return g.sessions.exchangePairing(in.Token, g.config()) })
 	}
 }

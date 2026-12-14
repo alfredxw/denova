@@ -14,6 +14,23 @@ import (
 	workspacefs "denova/internal/workspace/fs"
 )
 
+func must[T any](v T, err error) func(testing.TB) T {
+	return func(tb testing.TB) T {
+		tb.Helper()
+		if err != nil {
+			tb.Fatal(err)
+		}
+		return v
+	}
+}
+
+func mustOK(t testing.TB, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestServiceResolvesTreeBranchesPaginationAndLimits(t *testing.T) {
 	ctx := context.Background()
 
@@ -23,12 +40,12 @@ func TestServiceResolvesTreeBranchesPaginationAndLimits(t *testing.T) {
 		mustWrite(t, ws, "node_modules/pkg/index.js", "module.exports = 1\n")
 		mustWrite(t, ws, ".env.example", "TOKEN=\n")
 
-		res, err := svc.ResolveTree(ctx, id, TreeResolveRequest{
+		res := must(svc.ResolveTree(ctx, id, TreeResolveRequest{
 			Targets:                      []TreeResolveTarget{{ID: "root", Path: ""}, {ID: "source", Path: "src"}},
 			FollowSingleChildDirectories: true,
-		})
-		if err != nil || len(res.Results) != 2 || !res.Results[0].OK || !res.Results[1].OK {
-			t.Fatalf("resolve failed: %#v err=%v", res, err)
+		}))(t)
+		if len(res.Results) != 2 || !res.Results[0].OK || !res.Results[1].OK {
+			t.Fatalf("resolve failed: %#v", res)
 		}
 		root, src := res.Results[0].Directories, res.Results[1].Directories
 		if len(root) != 4 || len(root[0].Entries) != 1 || root[0].Entries[0].Path != "src" || root[3].Entries[0].Path != "src/components/editor/main.ts" {
@@ -37,13 +54,12 @@ func TestServiceResolvesTreeBranchesPaginationAndLimits(t *testing.T) {
 		if len(src) != 3 || src[0].Path != "src" || src[1].Path != "src/components" || src[2].Path != "src/components/editor" || src[2].Entries[0].Path != "src/components/editor/main.ts" {
 			t.Fatalf("unexpected chain: %#v", src)
 		}
-
-		all, err := svc.ResolveTree(ctx, id, TreeResolveRequest{Targets: []TreeResolveTarget{{Path: ""}}, IncludeIgnored: true})
-		if err != nil || len(all.Results[0].Directories[0].Entries) != 2 || all.Results[0].Directories[0].Entries[0].Path != "node_modules" || !all.Results[0].Directories[0].Entries[0].Ignored {
-			t.Fatalf("ignored dir missing: %#v err=%v", all, err)
+		all := must(svc.ResolveTree(ctx, id, TreeResolveRequest{Targets: []TreeResolveTarget{{Path: ""}}, IncludeIgnored: true}))(t)
+		if len(all.Results[0].Directories[0].Entries) != 2 || all.Results[0].Directories[0].Entries[0].Path != "node_modules" || !all.Results[0].Directories[0].Entries[0].Ignored {
+			t.Fatalf("ignored dir missing: %#v", all)
 		}
-		if hidden, err := svc.ResolveTree(ctx, id, TreeResolveRequest{Targets: []TreeResolveTarget{{Path: ".git"}}}); err != nil || hidden.Results[0].Code != "invalid_path" {
-			t.Fatalf("hidden target: %#v err=%v", hidden, err)
+		if hidden := must(svc.ResolveTree(ctx, id, TreeResolveRequest{Targets: []TreeResolveTarget{{Path: ".git"}}}))(t); hidden.Results[0].Code != "invalid_path" {
+			t.Fatalf("hidden target: %#v", hidden)
 		}
 	})
 
@@ -52,9 +68,9 @@ func TestServiceResolvesTreeBranchesPaginationAndLimits(t *testing.T) {
 		mustWrite(t, ws, "a/nested/one.md", "one")
 		mustWrite(t, ws, "a/two.md", "two")
 		mustWrite(t, ws, "b/three.md", "three")
-		res, err := svc.ResolveTree(ctx, id, TreeResolveRequest{Targets: []TreeResolveTarget{{Path: ""}}, Recursive: true})
-		if err != nil || len(res.Results) != 1 || !res.Results[0].OK {
-			t.Fatalf("recursive failed: %#v err=%v", res, err)
+		res := must(svc.ResolveTree(ctx, id, TreeResolveRequest{Targets: []TreeResolveTarget{{Path: ""}}, Recursive: true}))(t)
+		if len(res.Results) != 1 || !res.Results[0].OK {
+			t.Fatalf("recursive failed: %#v", res)
 		}
 		var paths []string
 		for _, dir := range res.Results[0].Directories {
@@ -71,17 +87,12 @@ func TestServiceResolvesTreeBranchesPaginationAndLimits(t *testing.T) {
 		mustWrite(t, lws, "a/one.md", "one")
 		mustWrite(t, lws, "a/two.md", "two")
 		mustWrite(t, lws, "b/three.md", "three")
-		lres, err := limited.ResolveTree(ctx, lid, TreeResolveRequest{Targets: []TreeResolveTarget{{Path: ""}}, Recursive: true})
-		if err != nil {
-			t.Fatal(err)
-		}
-		dirs := lres.Results[0].Directories
+		dirs := must(limited.ResolveTree(ctx, lid, TreeResolveRequest{Targets: []TreeResolveTarget{{Path: ""}}, Recursive: true}))(t).Results[0].Directories
 		if len(dirs) != 2 || dirs[0].Path != "" || dirs[1].Path != "a" || dirs[1].ChildrenState != DirectoryChildrenPartial || len(dirs[1].Entries) != 1 || dirs[1].Continuation == "" {
 			t.Fatalf("unexpected limited dirs: %#v", dirs)
 		}
-		branch, err := limited.ResolveTree(ctx, lid, TreeResolveRequest{Targets: []TreeResolveTarget{{Path: "b"}}, Recursive: true})
-		if err != nil || !branch.Results[0].OK || len(branch.Results[0].Directories) != 1 || branch.Results[0].Directories[0].Entries[0].Path != "b/three.md" {
-			t.Fatalf("unresolved branch failed: %#v err=%v", branch, err)
+		if branch := must(limited.ResolveTree(ctx, lid, TreeResolveRequest{Targets: []TreeResolveTarget{{Path: "b"}}, Recursive: true}))(t); !branch.Results[0].OK || len(branch.Results[0].Directories) != 1 || branch.Results[0].Directories[0].Entries[0].Path != "b/three.md" {
+			t.Fatalf("unresolved branch failed: %#v", branch)
 		}
 	})
 
@@ -90,40 +101,27 @@ func TestServiceResolvesTreeBranchesPaginationAndLimits(t *testing.T) {
 		for _, name := range []string{"a.txt", "b.txt", "c.txt"} {
 			mustWrite(t, ws, name, name)
 		}
-		p1, err := svc.ResolveTree(ctx, id, TreeResolveRequest{Targets: []TreeResolveTarget{{Path: ""}}, EntryBudget: 2})
-		if err != nil {
-			t.Fatal(err)
-		}
-		first := p1.Results[0].Directories[0]
+		first := must(svc.ResolveTree(ctx, id, TreeResolveRequest{Targets: []TreeResolveTarget{{Path: ""}}, EntryBudget: 2}))(t).Results[0].Directories[0]
 		if first.ChildrenState != DirectoryChildrenPartial || len(first.Entries) != 2 || first.Continuation == "" {
 			t.Fatalf("first page: %#v", first)
 		}
-		p2, err := svc.ResolveTree(ctx, id, TreeResolveRequest{Targets: []TreeResolveTarget{{Path: "", Cursor: first.Continuation}}, EntryBudget: 2})
-		if err != nil || p2.Results[0].Directories[0].ChildrenState != DirectoryChildrenComplete || p2.Results[0].Directories[0].Entries[0].Path != "c.txt" {
-			t.Fatalf("second page: %#v err=%v", p2, err)
+		if p2 := must(svc.ResolveTree(ctx, id, TreeResolveRequest{Targets: []TreeResolveTarget{{Path: "", Cursor: first.Continuation}}, EntryBudget: 2}))(t); p2.Results[0].Directories[0].ChildrenState != DirectoryChildrenComplete || p2.Results[0].Directories[0].Entries[0].Path != "c.txt" {
+			t.Fatalf("second page: %#v", p2)
 		}
 		mustWrite(t, ws, "d.txt", "d")
-		if stale, err := svc.ResolveTree(ctx, id, TreeResolveRequest{Targets: []TreeResolveTarget{{Path: "", Cursor: first.Continuation}}}); err != nil || stale.Results[0].OK || stale.Results[0].Code != "cursor_stale" {
-			t.Fatalf("stale cursor: %#v err=%v", stale, err)
+		if stale := must(svc.ResolveTree(ctx, id, TreeResolveRequest{Targets: []TreeResolveTarget{{Path: "", Cursor: first.Continuation}}}))(t); stale.Results[0].OK || stale.Results[0].Code != "cursor_stale" {
+			t.Fatalf("stale cursor: %#v", stale)
 		}
 
 		wsvc, wid, wws := newProjectFilesTest(t, projectdomain.TypeGeneral)
 		for _, name := range []string{"第十一章-潮声.md", "第一章-开局.md", "序章.md", "第十章-交锋.md"} {
 			mustWrite(t, wws, name, name)
 		}
-		wp1, err := wsvc.ResolveTree(ctx, wid, TreeResolveRequest{Targets: []TreeResolveTarget{{Path: ""}}, EntryBudget: 2})
-		if err != nil {
-			t.Fatal(err)
-		}
-		d1 := wp1.Results[0].Directories[0]
+		d1 := must(wsvc.ResolveTree(ctx, wid, TreeResolveRequest{Targets: []TreeResolveTarget{{Path: ""}}, EntryBudget: 2}))(t).Results[0].Directories[0]
 		if got := []string{d1.Entries[0].Name, d1.Entries[1].Name}; !slices.Equal(got, []string{"序章.md", "第一章-开局.md"}) {
 			t.Fatalf("writing page 1 = %v", got)
 		}
-		wp2, err := wsvc.ResolveTree(ctx, wid, TreeResolveRequest{Targets: []TreeResolveTarget{{Path: "", Cursor: d1.Continuation}}, EntryBudget: 2})
-		if err != nil {
-			t.Fatal(err)
-		}
-		d2 := wp2.Results[0].Directories[0]
+		d2 := must(wsvc.ResolveTree(ctx, wid, TreeResolveRequest{Targets: []TreeResolveTarget{{Path: "", Cursor: d1.Continuation}}, EntryBudget: 2}))(t).Results[0].Directories[0]
 		if got := []string{d2.Entries[0].Name, d2.Entries[1].Name}; !slices.Equal(got, []string{"第十章-交锋.md", "第十一章-潮声.md"}) {
 			t.Fatalf("writing page 2 = %v", got)
 		}
@@ -133,22 +131,18 @@ func TestServiceResolvesTreeBranchesPaginationAndLimits(t *testing.T) {
 		svc, id, ws := newProjectFilesTest(t, projectdomain.TypeGeneral)
 		mustWrite(t, ws, "a/file.txt", "a")
 		mustWrite(t, ws, "b/file.txt", "b")
-		if r, err := svc.ResolveTree(ctx, id, TreeResolveRequest{Targets: []TreeResolveTarget{{ID: "bad", Path: "../outside"}, {ID: "root", Path: ""}}}); err != nil || r.Results[0].Code != "invalid_path" || !r.Results[1].OK {
-			t.Fatalf("partial target error: %#v err=%v", r, err)
+		if r := must(svc.ResolveTree(ctx, id, TreeResolveRequest{Targets: []TreeResolveTarget{{ID: "bad", Path: "../outside"}, {ID: "root", Path: ""}}}))(t); r.Results[0].Code != "invalid_path" || !r.Results[1].OK {
+			t.Fatalf("partial target error: %#v", r)
 		}
-		if r, err := svc.ResolveTree(ctx, id, TreeResolveRequest{Targets: []TreeResolveTarget{{Path: "a"}, {Path: "b"}}, EntryBudget: 1}); err != nil || !r.Results[0].OK || r.Results[1].Code != "budget_exhausted" {
-			t.Fatalf("budget error: %#v err=%v", r, err)
+		if r := must(svc.ResolveTree(ctx, id, TreeResolveRequest{Targets: []TreeResolveTarget{{Path: "a"}, {Path: "b"}}, EntryBudget: 1}))(t); !r.Results[0].OK || r.Results[1].Code != "budget_exhausted" {
+			t.Fatalf("budget error: %#v", r)
 		}
 		cpath := ""
 		for i := range maximumResolvedDirChain + 8 {
 			cpath = filepath.Join(cpath, fmt.Sprintf("dir-%03d", i))
 		}
 		mustWrite(t, ws, filepath.Join(cpath, "leaf.txt"), "leaf")
-		r, err := svc.ResolveTree(ctx, id, TreeResolveRequest{Targets: []TreeResolveTarget{{Path: "dir-000"}}, FollowSingleChildDirectories: true})
-		if err != nil {
-			t.Fatal(err)
-		}
-		dirs := r.Results[0].Directories
+		dirs := must(svc.ResolveTree(ctx, id, TreeResolveRequest{Targets: []TreeResolveTarget{{Path: "dir-000"}}, FollowSingleChildDirectories: true}))(t).Results[0].Directories
 		if len(dirs) != maximumResolvedDirChain || len(dirs[len(dirs)-1].Entries) != 1 || dirs[len(dirs)-1].Entries[0].Type != EntryDirectory {
 			t.Fatalf("chain bound: len=%d last=%#v", len(dirs), dirs[len(dirs)-1])
 		}
@@ -162,61 +156,51 @@ func TestServiceReadSaveAssetsHostPathAndOperations(t *testing.T) {
 	mustWrite(t, ws, "cover.png", "\x89PNG\r\n\x1a\n")
 	mustWrite(t, ws, "diagram.svg", `<svg xmlns="http://www.w3.org/2000/svg"></svg>`)
 
-	resolved, err := svc.ResolveHostPath(id, "src/main.ts")
-	if err != nil {
-		t.Fatal(err)
-	}
-	canon, err := filepath.EvalSymlinks(ws)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if want := filepath.Join(canon, "src", "main.ts"); resolved != want {
-		t.Fatalf("host path = %q, want %q", resolved, want)
+	if resolved, canon := must(svc.ResolveHostPath(id, "src/main.ts"))(t), must(filepath.EvalSymlinks(ws))(t); resolved != filepath.Join(canon, "src", "main.ts") {
+		t.Fatalf("host path = %q", resolved)
 	}
 	if _, err := svc.ResolveHostPath(id, "../outside.md"); err == nil {
 		t.Fatal("parent traversal should fail")
 	}
 
-	doc, err := svc.ReadFile(ctx, id, "src/main.ts")
-	if err != nil || doc.Content != "before\n" || doc.Kind != DocumentText || !doc.Editable {
-		t.Fatalf("read text: %#v err=%v", doc, err)
+	doc := must(svc.ReadFile(ctx, id, "src/main.ts"))(t)
+	if doc.Content != "before\n" || doc.Kind != DocumentText || !doc.Editable {
+		t.Fatalf("read text: %#v", doc)
 	}
-	saved, err := svc.SaveFile(ctx, id, SaveRequest{Path: "src/main.ts", Content: "after\n", BaseRevision: doc.Revision})
-	if err != nil || !saved.Changed || saved.Revision == doc.Revision {
-		t.Fatalf("save: %#v err=%v", saved, err)
+	if saved := must(svc.SaveFile(ctx, id, SaveRequest{Path: "src/main.ts", Content: "after\n", BaseRevision: doc.Revision}))(t); !saved.Changed || saved.Revision == doc.Revision {
+		t.Fatalf("save: %#v", saved)
 	}
 	var fsErr *workspacefs.Error
 	if _, err := svc.SaveFile(ctx, id, SaveRequest{Path: "src/main.ts", Content: "stale\n", BaseRevision: doc.Revision}); !errors.As(err, &fsErr) || fsErr.Code != workspacefs.ErrorCodeRevisionConflict {
 		t.Fatalf("expected revision conflict, got %v", err)
 	}
 
-	if img, err := svc.ReadFile(ctx, id, "cover.png"); err != nil || img.Kind != DocumentImage || img.Editable {
-		t.Fatalf("raster read: %#v err=%v", img, err)
+	if img := must(svc.ReadFile(ctx, id, "cover.png"))(t); img.Kind != DocumentImage || img.Editable {
+		t.Fatalf("raster read: %#v", img)
 	}
 	if _, ct, err := svc.ReadAsset(ctx, id, "cover.png"); err != nil || ct != "image/png" {
 		t.Fatalf("raster asset: %q err=%v", ct, err)
 	}
-	if svg, err := svc.ReadFile(ctx, id, "diagram.svg"); err != nil || svg.Kind != DocumentText || !svg.Editable {
-		t.Fatalf("svg read: %#v err=%v", svg, err)
+	if svg := must(svc.ReadFile(ctx, id, "diagram.svg"))(t); svg.Kind != DocumentText || !svg.Editable {
+		t.Fatalf("svg read: %#v", svg)
 	}
-	if _, _, err := svc.ReadAsset(ctx, id, "diagram.svg"); err == nil {
-		t.Fatal("svg asset should fail")
-	}
-	if _, _, err := svc.ReadAsset(ctx, id, "images/../cover.png"); err == nil {
-		t.Fatal("parent segment should fail")
+	for _, bad := range []string{"diagram.svg", "images/../cover.png"} {
+		if _, _, err := svc.ReadAsset(ctx, id, bad); err == nil {
+			t.Fatalf("ReadAsset(%q) should fail", bad)
+		}
 	}
 
 	mustWrite(t, ws, "existing.txt", "existing")
-	ops, err := svc.ApplyOperations(ctx, id, []Operation{
+	ops := must(svc.ApplyOperations(ctx, id, []Operation{
 		{ID: "create", Kind: OperationCreate, Path: "created.txt", Type: "file", Content: "created"},
 		{ID: "dup", Kind: OperationCreate, Path: "existing.txt", Type: "file"},
 		{ID: "rename", Kind: OperationRename, Path: "created.txt", NewName: "renamed.txt"},
-	})
-	if err != nil || len(ops) != 3 || !ops[0].OK || ops[1].Code != "target_exists" || !ops[2].OK {
-		t.Fatalf("ops: %#v err=%v", ops, err)
+	}))(t)
+	if len(ops) != 3 || !ops[0].OK || ops[1].Code != "target_exists" || !ops[2].OK {
+		t.Fatalf("ops: %#v", ops)
 	}
-	if data, err := os.ReadFile(filepath.Join(ws, "renamed.txt")); err != nil || string(data) != "created" {
-		t.Fatalf("renamed content=%q err=%v", data, err)
+	if data := must(os.ReadFile(filepath.Join(ws, "renamed.txt")))(t); string(data) != "created" {
+		t.Fatalf("renamed content=%q", data)
 	}
 }
 
@@ -224,35 +208,30 @@ func TestServiceSymlinkBoundaries(t *testing.T) {
 	ctx := context.Background()
 	svc, id, ws := newProjectFilesTest(t, projectdomain.TypeGeneral)
 	external := filepath.Join(t.TempDir(), "external")
-	if err := os.MkdirAll(external, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	mustOK(t, os.MkdirAll(external, 0o755))
 	target := filepath.Join(external, "keep.txt")
-	if err := os.WriteFile(target, []byte("keep"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	mustOK(t, os.WriteFile(target, []byte("keep"), 0o644))
 	if err := os.Symlink(external, filepath.Join(ws, "linked")); err != nil {
 		t.Skipf("create symlink: %v", err)
 	}
 
-	escape, err := svc.ApplyOperations(ctx, id, []Operation{{Kind: OperationCreate, Path: "linked/outside.txt", Type: "file", Content: "escaped"}})
-	if err != nil || len(escape) != 1 || escape[0].Code != "symlink_path" {
-		t.Fatalf("escape result: %#v err=%v", escape, err)
+	if escape := must(svc.ApplyOperations(ctx, id, []Operation{{Kind: OperationCreate, Path: "linked/outside.txt", Type: "file", Content: "escaped"}}))(t); len(escape) != 1 || escape[0].Code != "symlink_path" {
+		t.Fatalf("escape result: %#v", escape)
 	}
 	if _, err := os.Stat(filepath.Join(external, "outside.txt")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("escaped outside root: %v", err)
 	}
 
-	manage, err := svc.ApplyOperations(ctx, id, []Operation{
+	manage := must(svc.ApplyOperations(ctx, id, []Operation{
 		{Kind: OperationRename, Path: "linked", NewName: "renamed"},
 		{Kind: OperationMove, Path: "renamed", To: "folder/moved"},
 		{Kind: OperationDelete, Path: "folder/moved"},
-	})
-	if err != nil || len(manage) != 3 || !manage[0].OK || !manage[1].OK || !manage[2].OK {
-		t.Fatalf("symlink ops: %#v err=%v", manage, err)
+	}))(t)
+	if len(manage) != 3 || !manage[0].OK || !manage[1].OK || !manage[2].OK {
+		t.Fatalf("symlink ops: %#v", manage)
 	}
-	if data, err := os.ReadFile(target); err != nil || string(data) != "keep" {
-		t.Fatalf("symlink target changed: %q err=%v", data, err)
+	if data := must(os.ReadFile(target))(t); string(data) != "keep" {
+		t.Fatalf("symlink target changed: %q", data)
 	}
 	if _, err := os.Lstat(filepath.Join(ws, "folder", "moved")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("symlink leaf still exists: %v", err)
@@ -266,30 +245,17 @@ func TestServiceVersioningAcrossBookRelinkAgentsAndGeneral(t *testing.T) {
 		root := t.TempDir()
 		wsA, wsB := filepath.Join(root, "book-a"), filepath.Join(root, "book-b")
 		for _, ws := range []string{wsA, wsB} {
-			if err := book.NewState(ws).InitWorkspace(); err != nil {
-				t.Fatal(err)
-			}
+			mustOK(t, book.NewState(ws).InitWorkspace())
 		}
 		reg := projectdomain.NewRegistry(filepath.Join(root, "denova"))
-		rec, err := reg.Add(wsA, projectdomain.TypeBook, "Book")
-		if err != nil {
-			t.Fatal(err)
-		}
-		layout, err := reg.EnsureStore(rec)
-		if err != nil {
-			t.Fatal(err)
-		}
+		rec := must(reg.Add(wsA, projectdomain.TypeBook, "Book"))(t)
+		layout := must(reg.EnsureStore(rec))(t)
 		svc := NewService(reg)
 		t.Cleanup(svc.Close)
 
 		mustWrite(t, wsA, "chapters/ch01.md", "before\n")
-		doc, err := svc.ReadFile(ctx, rec.ID, "chapters/ch01.md")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := svc.SaveFile(ctx, rec.ID, SaveRequest{Path: "chapters/ch01.md", Content: "after\n", BaseRevision: doc.Revision}); err != nil {
-			t.Fatal(err)
-		}
+		doc := must(svc.ReadFile(ctx, rec.ID, "chapters/ch01.md"))(t)
+		_ = must(svc.SaveFile(ctx, rec.ID, SaveRequest{Path: "chapters/ch01.md", Content: "after\n", BaseRevision: doc.Revision}))(t)
 		svc.versions.mu.Lock()
 		cached := svc.versions.entries[rec.ID]
 		svc.versions.mu.Unlock()
@@ -297,27 +263,23 @@ func TestServiceVersioningAcrossBookRelinkAgentsAndGeneral(t *testing.T) {
 			t.Fatalf("scheduler not cached: %#v", cached)
 		}
 
-		first, err := svc.CreateVersion(ctx, rec.ID, "before relink", book.VersionSourceManual)
-		if err != nil || first.Version == nil {
-			t.Fatalf("create version: %#v err=%v", first, err)
+		first := must(svc.CreateVersion(ctx, rec.ID, "before relink", book.VersionSourceManual))(t)
+		if first.Version == nil {
+			t.Fatalf("create version: %#v", first)
 		}
 		svc.CloseProject(rec.ID)
-		if _, err := reg.Relink(rec.ID, wsB); err != nil {
-			t.Fatal(err)
-		}
+		_ = must(reg.Relink(rec.ID, wsB))(t)
 		mustWrite(t, wsB, "chapters/ch01.md", "after relink\n")
-		if hist, err := svc.VersionHistory(rec.ID, 10); err != nil || len(hist) != 1 || hist[0].ID != first.Version.ID {
-			t.Fatalf("history after relink: %#v err=%v", hist, err)
+		if hist := must(svc.VersionHistory(rec.ID, 10))(t); len(hist) != 1 || hist[0].ID != first.Version.ID {
+			t.Fatalf("history after relink: %#v", hist)
 		}
-		if second, err := svc.CreateVersion(ctx, rec.ID, "after relink", book.VersionSourceManual); err != nil || second.Version == nil {
-			t.Fatalf("second version: %#v err=%v", second, err)
+		if second := must(svc.CreateVersion(ctx, rec.ID, "after relink", book.VersionSourceManual))(t); second.Version == nil {
+			t.Fatalf("second version: %#v", second)
 		}
-		if hist, err := svc.VersionHistory(rec.ID, 10); err != nil || len(hist) != 2 {
-			t.Fatalf("history after second: %#v err=%v", hist, err)
+		if hist := must(svc.VersionHistory(rec.ID, 10))(t); len(hist) != 2 {
+			t.Fatalf("history after second: %#v", hist)
 		}
-		if _, err := os.Stat(layout.VersionRepositoryDir()); err != nil {
-			t.Fatalf("version repo missing: %v", err)
-		}
+		_ = must(os.Stat(layout.VersionRepositoryDir()))(t)
 		for _, ws := range []string{wsA, wsB} {
 			if _, err := os.Stat(filepath.Join(ws, ".git")); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("unexpected .git in %s: %v", ws, err)
@@ -329,31 +291,21 @@ func TestServiceVersioningAcrossBookRelinkAgentsAndGeneral(t *testing.T) {
 		root := t.TempDir()
 		dataDir := filepath.Join(root, "denova")
 		profiles := filepath.Join(dataDir, "agents")
-		if err := os.MkdirAll(filepath.Join(profiles, "main"), 0o755); err != nil {
-			t.Fatal(err)
-		}
+		mustOK(t, os.MkdirAll(filepath.Join(profiles, "main"), 0o755))
 		reg := projectdomain.NewRegistry(dataDir)
-		rec, err := reg.EnsureAgents(profiles)
-		if err != nil {
-			t.Fatal(err)
-		}
-		layout, err := reg.EnsureStore(rec)
-		if err != nil {
-			t.Fatal(err)
-		}
+		rec := must(reg.EnsureAgents(profiles))(t)
+		layout := must(reg.EnsureStore(rec))(t)
 		svc := NewService(reg)
 		t.Cleanup(svc.Close)
 		mustWrite(t, profiles, "main/general.toml", "enabled = true\n")
-		created, err := svc.CreateVersion(ctx, rec.ID, "Initial profiles", book.VersionSourceManual)
-		if err != nil || created.Version == nil {
-			t.Fatalf("agents version: %#v err=%v", created, err)
+		created := must(svc.CreateVersion(ctx, rec.ID, "Initial profiles", book.VersionSourceManual))(t)
+		if created.Version == nil {
+			t.Fatalf("agents version: %#v", created)
 		}
-		if hist, err := svc.VersionHistory(rec.ID, 10); err != nil || len(hist) != 1 || hist[0].ID != created.Version.ID {
-			t.Fatalf("agents history: %#v err=%v", hist, err)
+		if hist := must(svc.VersionHistory(rec.ID, 10))(t); len(hist) != 1 || hist[0].ID != created.Version.ID {
+			t.Fatalf("agents history: %#v", hist)
 		}
-		if _, err := os.Stat(layout.VersionRepositoryDir()); err != nil {
-			t.Fatal(err)
-		}
+		_ = must(os.Stat(layout.VersionRepositoryDir()))(t)
 		if _, err := os.Stat(filepath.Join(profiles, ".git")); !errors.Is(err, os.ErrNotExist) {
 			t.Fatal("unexpected .git in profiles")
 		}
@@ -361,17 +313,15 @@ func TestServiceVersioningAcrossBookRelinkAgentsAndGeneral(t *testing.T) {
 		gsvc, gid, gws := newProjectFilesTest(t, projectdomain.TypeGeneral)
 		mustWrite(t, gws, "denova.game.json", "original source")
 		mustWrite(t, gws, ".git/config", "user repository")
-		gv, err := gsvc.CreateVersion(ctx, gid, "Initial source", book.VersionSourceManual)
-		if err != nil || gv.Version == nil {
-			t.Fatalf("general version: %#v err=%v", gv, err)
+		gv := must(gsvc.CreateVersion(ctx, gid, "Initial source", book.VersionSourceManual))(t)
+		if gv.Version == nil {
+			t.Fatalf("general version: %#v", gv)
 		}
 		mustWrite(t, gws, "denova.game.json", "changed source")
-		if _, err := gsvc.RestoreVersion(ctx, gid, gv.Version.ID, []string{"denova.game.json"}); err != nil {
-			t.Fatal(err)
-		}
+		_ = must(gsvc.RestoreVersion(ctx, gid, gv.Version.ID, []string{"denova.game.json"}))(t)
 		for rel, want := range map[string]string{"denova.game.json": "original source", ".git/config": "user repository"} {
-			if data, err := os.ReadFile(filepath.Join(gws, filepath.FromSlash(rel))); err != nil || string(data) != want {
-				t.Fatalf("restored %s = %q err=%v", rel, data, err)
+			if data := must(os.ReadFile(filepath.Join(gws, filepath.FromSlash(rel))))(t); string(data) != want {
+				t.Fatalf("restored %s = %q", rel, data)
 			}
 		}
 	})
@@ -381,17 +331,10 @@ func newProjectFilesTest(t *testing.T, kind projectdomain.Type, opts ...ServiceO
 	t.Helper()
 	root := t.TempDir()
 	ws := filepath.Join(root, "workspace")
-	if err := os.MkdirAll(ws, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	mustOK(t, os.MkdirAll(ws, 0o755))
 	reg := projectdomain.NewRegistry(filepath.Join(root, "denova"))
-	rec, err := reg.Add(ws, kind, "Project")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := reg.EnsureStore(rec); err != nil {
-		t.Fatal(err)
-	}
+	rec := must(reg.Add(ws, kind, "Project"))(t)
+	_ = must(reg.EnsureStore(rec))(t)
 	svc := NewService(reg, opts...)
 	t.Cleanup(svc.Close)
 	return svc, rec.ID, ws
@@ -400,10 +343,6 @@ func newProjectFilesTest(t *testing.T, kind projectdomain.Type, opts ...ServiceO
 func mustWrite(t *testing.T, root, rel, content string) {
 	t.Helper()
 	p := filepath.Join(root, filepath.FromSlash(rel))
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	mustOK(t, os.MkdirAll(filepath.Dir(p), 0o755))
+	mustOK(t, os.WriteFile(p, []byte(content), 0o644))
 }

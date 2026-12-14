@@ -11,6 +11,7 @@ import (
 	agentrun "denova/internal/agents/run"
 	apptask "denova/internal/app/task"
 	"denova/internal/buildinfo"
+	"denova/internal/concurrency"
 	"denova/internal/i18n"
 	"denova/internal/observability"
 	"denova/internal/update"
@@ -19,11 +20,9 @@ import (
 func (a *App) CheckUpdate(ctx context.Context) (update.CheckResult, error) {
 	return a.updateService().Check(ctx)
 }
-
 func (a *App) InstallUpdate(ctx context.Context) (update.InstallResult, error) {
 	return a.installUpdate(ctx, nil)
 }
-
 func (a *App) InstallLocalUpdate(ctx context.Context, name string, archive io.Reader) (update.InstallResult, error) {
 	return a.updateService().InstallLocal(ctx, name, archive)
 }
@@ -40,12 +39,12 @@ func (a *App) installUpdate(ctx context.Context, progress func(update.InstallPro
 	if a == nil {
 		return a.updateService().InstallWithProgress(ctx, progress)
 	}
-	operation, err := a.acquireRootOperation(context.WithoutCancel(ctx))
+	op, err := a.acquireRootOperation(context.WithoutCancel(ctx))
 	if err != nil {
 		return update.InstallResult{}, err
 	}
-	defer operation.Release()
-	return a.updateService().InstallWithProgress(operation.Context(), progress)
+	defer op.Release()
+	return a.updateService().InstallWithProgress(op.Context(), progress)
 }
 
 func (a *App) StartInstallUpdateTask(locale string) *apptask.Task {
@@ -54,7 +53,7 @@ func (a *App) StartInstallUpdateTask(locale string) *apptask.Task {
 			emit(agentrun.Event{Type: "update_progress", Data: progress})
 		})
 		if err != nil {
-			slog.ErrorContext(ctx, "[app/updates.go] update installation failed", "error", err)
+			slog.ErrorContext(ctx, "[app/updates] update installation failed", "error", err)
 			emit(agentrun.Event{Type: "error", Data: map[string]any{
 				"message": i18n.New(locale).T("api.update.installFailed"), "code": "api.update.installFailed",
 				"details": map[string]any{"operation": "update.install", "detail": observability.ErrorCause(err)},
@@ -107,10 +106,7 @@ func (a *App) startResourceUpdates(ctx context.Context) {
 }
 
 func (a *App) updatePolicy() (update.Policy, error) {
-	a.mu.RLock()
-	dataDir := a.cfg.DataDir()
-	a.mu.RUnlock()
-	layers, err := config.LoadLayeredWithStartupConfigAt(dataDir, "", "")
+	layers, err := config.LoadLayeredWithStartupConfigAt(a.dataDir(), "", "")
 	if err != nil {
 		return update.Policy{}, err
 	}
@@ -166,14 +162,11 @@ func (a *App) updateWorkActiveLocked(ctx context.Context) (bool, error) {
 	if a.workspaceTransition || len(a.projectTransitions) != 0 {
 		return true, nil
 	}
-	for _, scope := range a.workspaceScopes {
-		if scope.ActiveLeases() != 0 {
-			return true, nil
-		}
-	}
-	for _, scope := range a.projectScopes {
-		if scope.ActiveLeases() != 0 {
-			return true, nil
+	for _, scopes := range []map[string]*concurrency.Scope{a.workspaceScopes, a.projectScopes} {
+		for _, scope := range scopes {
+			if scope.ActiveLeases() != 0 {
+				return true, nil
+			}
 		}
 	}
 	for task := range a.workspaceTasks {
@@ -196,38 +189,29 @@ func (a *App) ScheduleUpdateRestart(ctx context.Context, when string) (update.Ap
 		return update.ApplyResult{}, err
 	}
 	result := update.ApplyResult{ID: status.ID, Version: status.Version, LogPath: status.LogPath}
-	switch when {
-	case "cancel":
-		a.mu.Lock()
-		if a.closed || a.updateRestarting {
-			a.mu.Unlock()
-			return result, update.ErrUpdateBusy
-		}
-		a.updateWaitID, a.updateRestartError = "", ""
-		a.mu.Unlock()
-		result.Status = "canceled"
-		slog.Info("update_restart_wait_canceled", "id", status.ID)
-		return result, nil
-	case "when_idle", "now":
-	default:
+	if when != "cancel" && when != "when_idle" && when != "now" {
 		return result, fmt.Errorf("unsupported update restart mode %q", when)
 	}
-	if status.Phase != update.PhaseStaged || status.Operation != "" {
+	if when != "cancel" && (status.Phase != update.PhaseStaged || status.Operation != "") {
 		return result, update.ErrUpdateBusy
 	}
-	if when == "when_idle" {
-		a.mu.Lock()
-		if a.closed || a.updateRestarting {
-			a.mu.Unlock()
-			return result, update.ErrUpdateBusy
-		}
-		a.updateWaitID, a.updateRestartError = status.ID, ""
-		a.mu.Unlock()
-		result.Status = "waiting_for_idle"
-		slog.Info("update_restart_wait_started", "id", status.ID)
-		return result, nil
+	if when == "now" {
+		return a.applyUpdateNow(ctx, status.ID)
 	}
-	return a.applyUpdateNow(ctx, status.ID)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closed || a.updateRestarting {
+		return result, update.ErrUpdateBusy
+	}
+	a.updateRestartError = ""
+	if when == "cancel" {
+		a.updateWaitID, result.Status = "", "canceled"
+		slog.Info("update_restart_wait_canceled", "id", status.ID)
+	} else {
+		a.updateWaitID, result.Status = status.ID, "waiting_for_idle"
+		slog.Info("update_restart_wait_started", "id", status.ID)
+	}
+	return result, nil
 }
 
 func (a *App) applyUpdateNow(ctx context.Context, id string) (update.ApplyResult, error) {

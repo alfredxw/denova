@@ -1,6 +1,7 @@
 package desktop
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -86,10 +87,7 @@ func Run() error {
 	if err != nil {
 		return err
 	}
-	if override := os.Getenv("DENOVA_DESKTOP_RESOURCES"); override != "" {
-		resources = override
-	}
-	s := &shell{userData: userData, resources: resources}
+	s := &shell{userData: userData, resources: cmp.Or(os.Getenv("DENOVA_DESKTOP_RESOURCES"), resources)}
 	if data, err := os.ReadFile(filepath.Join(userData, "desktop.json")); err == nil {
 		if err = json.Unmarshal(data, &s.preferences); err != nil {
 			return err
@@ -98,15 +96,12 @@ func Run() error {
 		return err
 	}
 	if s.preferences.Locale == "" {
+		s.preferences.Locale = "en-US"
 		if strings.HasPrefix(mygo.App.Locale(), "zh") {
 			s.preferences.Locale = "zh-CN"
-		} else {
-			s.preferences.Locale = "en-US"
 		}
 	}
-	if s.preferences.Theme == "" {
-		s.preferences.Theme = "dark"
-	}
+	s.preferences.Theme = cmp.Or(s.preferences.Theme, "dark")
 	if dir := os.Getenv("DENOVA_DIR"); dir != "" {
 		if s.preferences.DataDir, err = filepath.Abs(dir); err != nil {
 			return err
@@ -205,7 +200,7 @@ func (s *shell) startup() error {
 			return nil
 		}
 	}
-	if err := s.savePreferences(); err != nil {
+	if err := s.updatePrefs(func(*preferences) bool { return true }); err != nil {
 		return err
 	}
 	if runtime.GOOS == "windows" {
@@ -231,19 +226,18 @@ func (s *shell) startup() error {
 	return nil
 }
 
-func (s *shell) t(key string) string {
+func (s *shell) prefs() preferences {
 	s.preferencesMu.Lock()
 	defer s.preferencesMu.Unlock()
-	return locales.Catalog.Format(s.preferences.Locale, key, nil)
+	return s.preferences
 }
 
-func (s *shell) savePreferences() error {
+func (s *shell) updatePrefs(fn func(*preferences) bool) error {
 	s.preferencesMu.Lock()
 	defer s.preferencesMu.Unlock()
-	return s.savePreferencesLocked()
-}
-
-func (s *shell) savePreferencesLocked() error {
+	if !fn(&s.preferences) {
+		return nil
+	}
 	data, err := json.Marshal(s.preferences)
 	if err != nil {
 		return err
@@ -253,6 +247,10 @@ func (s *shell) savePreferencesLocked() error {
 		return err
 	}
 	return os.Rename(file+".tmp", file)
+}
+
+func (s *shell) t(key string) string {
+	return locales.Catalog.Format(s.prefs().Locale, key, nil)
 }
 
 func (s *shell) quitNow() {
@@ -304,17 +302,11 @@ func (s *shell) chooseDirectory(initial string) (DirectorySelection, error) {
 }
 
 func (s *shell) chooseData() (bool, error) {
-	s.preferencesMu.Lock()
-	dir := s.preferences.DataDir
-	s.preferencesMu.Unlock()
-	selection, err := s.chooseDirectory(dir)
+	selection, err := s.chooseDirectory(s.prefs().DataDir)
 	if err != nil || selection.Canceled {
 		return false, err
 	}
-	s.preferencesMu.Lock()
-	s.preferences.DataDir = selection.Path
-	err = s.savePreferencesLocked()
-	s.preferencesMu.Unlock()
+	err = s.updatePrefs(func(p *preferences) bool { p.DataDir = selection.Path; return true })
 	return err == nil, err
 }
 
@@ -408,26 +400,23 @@ func (s *shell) menus() {
 }
 
 func (s *shell) start() error {
-	s.preferencesMu.Lock()
-	dir := s.preferences.DataDir
-	s.preferencesMu.Unlock()
-	b, err := startBackend(s.resources, s.userData, dir, desktopOrigin(), mygo.IsDev() || slices.Contains(os.Args[1:], "--dev-mode"))
+	b, err := startBackend(s.resources, s.userData, s.prefs().DataDir, desktopOrigin(), mygo.IsDev() || slices.Contains(os.Args[1:], "--dev-mode"))
 	if err != nil {
 		return err
 	}
 	s.backend.Store(b)
-	s.preferencesMu.Lock()
-	if b.locale == "en-US" || b.locale == "zh-CN" {
-		s.preferences.Locale = b.locale
-	}
-	locale, version := s.preferences.Locale, mygo.App.Version()
-	if s.preferences.Version != "" && s.preferences.Version != version {
-		s.preferences.CompletedUpdate = &update.CompletedUpdate{ID: "desktop-" + version, PreviousVersion: s.preferences.Version, Version: version, CompletedAt: time.Now().UTC()}
-	}
-	s.preferences.Version = version
-	err = s.savePreferencesLocked()
-	s.preferencesMu.Unlock()
-	if err != nil {
+	var locale string
+	version := mygo.App.Version()
+	if err = s.updatePrefs(func(p *preferences) bool {
+		if b.locale == "en-US" || b.locale == "zh-CN" {
+			p.Locale = b.locale
+		}
+		if p.Version != "" && p.Version != version {
+			p.CompletedUpdate = &update.CompletedUpdate{ID: "desktop-" + version, PreviousVersion: p.Version, Version: version, CompletedAt: time.Now().UTC()}
+		}
+		p.Version, locale = version, p.Locale
+		return true
+	}); err != nil {
 		b.stop()
 		return err
 	}
@@ -479,11 +468,8 @@ func (s *shell) start() error {
 		w.Hide()
 		if runtime.GOOS == "windows" {
 			s.async("background notice", func() error {
-				s.preferencesMu.Lock()
-				show := !s.preferences.BackgroundExplained
-				s.preferences.BackgroundExplained = true
-				err := s.savePreferencesLocked()
-				s.preferencesMu.Unlock()
+				var show bool
+				err := s.updatePrefs(func(p *preferences) bool { show = !p.BackgroundExplained; p.BackgroundExplained = true; return true })
 				if show {
 					_ = mygo.NewNotification(mygo.NotificationOptions{Title: s.t("background"), Body: s.t("backgroundDetail")}).Show()
 				}

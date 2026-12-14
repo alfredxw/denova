@@ -14,21 +14,24 @@ import (
 	stats "denova/internal/statistics"
 )
 
+func must[T any](v T, err error) func(testing.TB) T {
+	return func(tb testing.TB) T {
+		tb.Helper()
+		if err != nil {
+			tb.Fatal(err)
+		}
+		return v
+	}
+}
+
 func setupStatsProject(t *testing.T, root string, reg *project.Registry, kind project.Type, name string) (project.Record, project.Layout) {
 	t.Helper()
 	content := filepath.Join(root, "projects", name)
 	if err := os.MkdirAll(content, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	rec, err := reg.Add(content, kind, name)
-	if err != nil {
-		t.Fatal(err)
-	}
-	layout, err := reg.EnsureStore(rec)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return rec, layout
+	rec := must(reg.Add(content, kind, name))(t)
+	return rec, must(reg.EnsureStore(rec))(t)
 }
 
 func TestObservedSavedChangesAndBaselines(t *testing.T) {
@@ -41,16 +44,10 @@ func TestObservedSavedChangesAndBaselines(t *testing.T) {
 	t.Cleanup(svc.Close)
 
 	save := func(words int) {
-		t.Helper()
 		_ = os.WriteFile(filepath.Join(layout.ContentRoot, "chapters", "chapter1.md"), []byte(strings.Repeat("文", words)), 0o600)
 		books.InvalidateSummary(rec.ID, nil, true)
 	}
-	observe := func(mode observationMode) {
-		t.Helper()
-		if _, err := svc.observe(ctx, rec, layout, mode); err != nil {
-			t.Fatal(err)
-		}
-	}
+	observe := func(mode observationMode) { t.Helper(); _ = must(svc.observe(ctx, rec, layout, mode))(t) }
 	save(100)
 	observe(resyncBaseline)
 	save(130)
@@ -68,9 +65,9 @@ func TestObservedSavedChangesAndBaselines(t *testing.T) {
 	save(190)
 	observe(savedChange)
 
-	report, err := svc.Query(ctx, rec.ID, 1, time.UTC, time.Now())
-	if err != nil || len(report.Writing.Projects) != 1 || report.Writing.Projects[0].Words != 190 {
-		t.Fatalf("manuscript = %+v err=%v", report.Writing.Projects, err)
+	report := must(svc.Query(ctx, rec.ID, 1, time.UTC, time.Now()))(t)
+	if len(report.Writing.Projects) != 1 || report.Writing.Projects[0].Words != 190 {
+		t.Fatalf("manuscript = %+v", report.Writing.Projects)
 	}
 	if delta := report.Writing.Days[0].Delta; delta == nil || *delta != -10 {
 		t.Fatalf("delta = %v want -10", delta)
@@ -92,26 +89,21 @@ func TestProjectScopeViewerMidnightAndPercentiles(t *testing.T) {
 	}
 	svc := New(reg, projectbook.NewService(reg))
 	defer svc.Close()
-	sh := time.FixedZone("Asia/Shanghai", 480*60)
-	now := time.Date(2026, 10, 26, 1, 0, 0, 0, time.UTC)
-	if rep, err := svc.Query(context.Background(), recA.ID, 1, sh, now); err != nil || rep.Usage.Totals.Requests != 1 || rep.Usage.Totals.Tokens != 10 || rep.Usage.Days[0].Date != "2026-10-26" || len(rep.Usage.Models) != 1 {
-		t.Fatalf("scoped midnight = %+v err=%v", rep.Usage, err)
+	sh, now := time.FixedZone("Asia/Shanghai", 480*60), time.Date(2026, 10, 26, 1, 0, 0, 0, time.UTC)
+	if rep := must(svc.Query(context.Background(), recA.ID, 1, sh, now))(t); rep.Usage.Totals.Requests != 1 || rep.Usage.Totals.Tokens != 10 || rep.Usage.Days[0].Date != "2026-10-26" || len(rep.Usage.Models) != 1 {
+		t.Fatalf("scoped midnight = %+v", rep.Usage)
 	}
-	if rep, err := svc.Query(context.Background(), "", 1, sh, now); err != nil || rep.Usage.Totals.Requests != 2 || rep.Usage.Totals.Tokens != 20 {
-		t.Fatalf("global usage = %+v err=%v", rep.Usage.Totals, err)
+	if rep := must(svc.Query(context.Background(), "", 1, sh, now))(t); rep.Usage.Totals.Requests != 2 || rep.Usage.Totals.Tokens != 20 {
+		t.Fatalf("global usage = %+v", rep.Usage.Totals)
 	}
-	ny, err := time.LoadLocation("America/New_York")
-	if err != nil {
-		t.Fatal(err)
-	}
+	ny := must(time.LoadLocation("America/New_York"))(t)
 	for _, at := range []time.Time{time.Date(2026, 11, 1, 3, 59, 0, 0, time.UTC), time.Date(2026, 11, 1, 4, 1, 0, 0, time.UTC), time.Date(2026, 11, 2, 4, 59, 0, 0, time.UTC)} {
 		_ = stats.AppendCall(layA.StoreRoot, stats.Call{ID: "dst", At: at, Kind: stats.ModelCall, Runtime: "native"})
 	}
-	if rep, err := svc.Query(context.Background(), recA.ID, 1, ny, time.Date(2026, 11, 1, 17, 0, 0, 0, time.UTC)); err != nil || rep.Usage.Totals.Requests != 2 {
-		t.Fatalf("DST usage = %+v err=%v", rep.Usage.Totals, err)
+	if rep := must(svc.Query(context.Background(), recA.ID, 1, ny, time.Date(2026, 11, 1, 17, 0, 0, 0, time.UTC)))(t); rep.Usage.Totals.Requests != 2 {
+		t.Fatalf("DST usage = %+v", rep.Usage.Totals)
 	}
 
-	// Percentiles & runtime/date boundaries
 	root2 := t.TempDir()
 	reg2 := project.NewRegistry(root2)
 	recU, layU := setupStatsProject(t, root2, reg2, project.TypeGeneral, "Usage")
@@ -129,10 +121,7 @@ func TestProjectScopeViewerMidnightAndPercentiles(t *testing.T) {
 			t.Fatalf("latency = %+v, want %d/%d", sum, p50, p95)
 		}
 	}
-	rep, err := svc2.Query(context.Background(), recU.ID, 1, time.UTC, at)
-	if err != nil {
-		t.Fatal(err)
-	}
+	rep := must(svc2.Query(context.Background(), recU.ID, 1, time.UTC, at))(t)
 	checkLat(rep.Usage.Totals, 1000, 1900)
 	checkLat(rep.Usage.Days[0].UsageSummary, 1000, 1900)
 	if rep.Usage.Totals.Requests != 20 || rep.Usage.Totals.ExternalTurns != 1 || rep.Usage.Totals.UnknownUsage != 1 || rep.Usage.Totals.FailedRequests != 1 || rep.Usage.Totals.Tokens != 240 || len(rep.Usage.Models) != 2 {
@@ -145,10 +134,9 @@ func TestProjectScopeViewerMidnightAndPercentiles(t *testing.T) {
 			t.Fatalf("opaque turn has latency: %+v", m)
 		}
 	}
-	rep, _ = svc2.Query(context.Background(), recU.ID, 1, time.UTC, at.Add(-24*time.Hour))
-	checkLat(rep.Usage.Totals, 0, 0)
-	if rep, err = svc2.Query(context.Background(), recU.ID, 1, time.UTC, at.Add(-48*time.Hour)); err != nil || rep.Usage.Totals.LatencyP50MS != nil || rep.Usage.Totals.LatencyP95MS != nil {
-		t.Fatalf("empty period = %+v err=%v", rep.Usage.Totals, err)
+	checkLat(must(svc2.Query(context.Background(), recU.ID, 1, time.UTC, at.Add(-24*time.Hour)))(t).Usage.Totals, 0, 0)
+	if rep = must(svc2.Query(context.Background(), recU.ID, 1, time.UTC, at.Add(-48*time.Hour)))(t); rep.Usage.Totals.LatencyP50MS != nil || rep.Usage.Totals.LatencyP95MS != nil {
+		t.Fatalf("empty period = %+v", rep.Usage.Totals)
 	}
 }
 
@@ -162,17 +150,9 @@ func TestGameStatisticsProjectScopePreviewAndPartialSources(t *testing.T) {
 		projects, layouts = append(projects, rec), append(layouts, lay)
 		st := interactive.NewStore(lay.ContentRoot)
 		for _, preview := range []bool{false, true} {
-			story, err := st.CreateStory(interactive.CreateStoryRequest{Title: "Same title", Preview: preview})
-			if err != nil {
-				t.Fatal(err)
-			}
-			turn, err := st.AppendTurn(story.ID, interactive.AppendTurnRequest{BranchID: "main", Narrative: "Opening."})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := st.CreateBranch(story.ID, interactive.CreateBranchRequest{ParentEventID: turn.ID, Title: "Alternative"}); err != nil {
-				t.Fatal(err)
-			}
+			story := must(st.CreateStory(interactive.CreateStoryRequest{Title: "Same title", Preview: preview}))(t)
+			turn := must(st.AppendTurn(story.ID, interactive.AppendTurnRequest{BranchID: "main", Narrative: "Opening."}))(t)
+			_ = must(st.CreateBranch(story.ID, interactive.CreateBranchRequest{ParentEventID: turn.ID, Title: "Alternative"}))(t)
 		}
 		_ = st.Close()
 	}
@@ -181,10 +161,7 @@ func TestGameStatisticsProjectScopePreviewAndPartialSources(t *testing.T) {
 	loc := time.FixedZone("Asia/Shanghai", 480*60)
 	read := func(id string, wantStories, wantTurns, wantIssues int) {
 		t.Helper()
-		rep, err := svc.Query(context.Background(), id, 7, loc, time.Now())
-		if err != nil {
-			t.Fatal(err)
-		}
+		rep := must(svc.Query(context.Background(), id, 7, loc, time.Now()))(t)
 		turns, today := 0, time.Now().In(loc).Format(time.DateOnly)
 		for _, d := range rep.Game.Days {
 			turns += d.Turns

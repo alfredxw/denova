@@ -1,6 +1,7 @@
 package app
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -11,12 +12,13 @@ import (
 	"time"
 
 	"denova/config"
-	agentexecution "denova/internal/agents/execution"
 	agentrun "denova/internal/agents/run"
 	"denova/internal/agents/session"
 	"denova/internal/analytics"
+	projectbookapp "denova/internal/app/projectbook"
 	projectfilesapp "denova/internal/app/projectfiles"
 	reviewapp "denova/internal/app/review"
+	appsettings "denova/internal/app/settings"
 	statisticsapp "denova/internal/app/statistics"
 	"denova/internal/book"
 	"denova/internal/interactive"
@@ -28,65 +30,48 @@ import (
 	workspacefs "denova/internal/workspace/fs"
 )
 
-// ErrWorkspaceChanged means a mutation was submitted for a workspace that is
-// no longer active. Callers must not silently redirect it to the new workspace.
+// ErrWorkspaceChanged means a mutation was submitted for a workspace that is no longer active.
 var ErrWorkspaceChanged = errors.New("workspace changed during request")
 
-func (a *App) HasWorkspace() bool                      { a.mu.RLock(); defer a.mu.RUnlock(); return a.workspace != "" }
-func (a *App) Workspace() string                       { a.mu.RLock(); defer a.mu.RUnlock(); return a.workspace }
-func (a *App) BookService() *book.Service              { a.mu.RLock(); defer a.mu.RUnlock(); return a.bookService }
-func (a *App) Session() *session.Session               { a.mu.RLock(); defer a.mu.RUnlock(); return a.session }
-func (a *App) ExecutionRuntime() *agentexecution.Runtime { return a.executionRuntime }
-
-func (a *App) ProjectID() string {
-	a.mu.RLock()
-	defer a.mu.RUnlock()
-	if a.cfg == nil {
-		return ""
-	}
-	return a.cfg.ProjectID
-}
-
 func (a *App) drainWorkspaceTransition(ctx context.Context, targets ...string) (string, func(), error) {
-	tasks, scopes, currentWorkspace, err := a.beginWorkspaceTransitionTo(targets...)
+	tasks, scopes, current, err := a.beginWorkspaceTransitionTo(targets...)
 	if err != nil {
 		return "", nil, err
 	}
 	fail := func(err error) (string, func(), error) {
-		a.restoreWorkspaceGenerationAfterFailedTransition(currentWorkspace, targets...)
+		a.restoreWorkspaceGenerationAfterFailedTransition(current, targets...)
 		a.endWorkspaceTransition()
 		return "", nil, err
 	}
-	if err := abortAndWaitTasks(ctx, tasks, currentWorkspace); err != nil {
-		drainErr := waitLifecycleScopes(context.Background(), scopes)
-		return fail(errors.Join(err, drainErr))
+	if err := abortAndWaitTasks(ctx, tasks, current); err != nil {
+		return fail(errors.Join(err, waitLifecycleScopes(context.Background(), scopes)))
 	}
 	if err := waitLifecycleScopes(context.Background(), scopes); err != nil {
 		return fail(err)
 	}
-	if err := a.closeWorkspaceRuntimeBindings(context.Background(), append([]string{currentWorkspace}, targets...)...); err != nil {
+	if err := a.closeWorkspaceRuntimeBindings(context.Background(), append([]string{current}, targets...)...); err != nil {
 		return fail(err)
 	}
-	return currentWorkspace, a.endWorkspaceTransition, nil
+	return current, a.endWorkspaceTransition, nil
 }
 
-func closeDetachedStores(ctx context.Context, label, workspace string, interactiveStore *interactive.Store, sessionStore *session.Store, versionService *book.VersionService) {
-	if interactiveStore != nil {
-		if err := interactiveStore.Close(); err != nil {
-			slog.ErrorContext(ctx, fmt.Sprintf("[app] flush %s interactive journals failed workspace=%s err=%v", label, workspace, err))
+func closeDetachedStores(ctx context.Context, label, ws string, intStore *interactive.Store, sessStore *session.Store, verSvc *book.VersionService) {
+	if intStore != nil {
+		if err := intStore.Close(); err != nil {
+			slog.ErrorContext(ctx, fmt.Sprintf("[app] flush %s interactive journals failed workspace=%s err=%v", label, ws, err))
 		}
 	}
-	if sessionStore != nil {
-		if err := sessionStore.Close(); err != nil {
-			slog.ErrorContext(ctx, fmt.Sprintf("[app] flush %s session journals failed workspace=%s err=%v", label, workspace, err))
+	if sessStore != nil {
+		if err := sessStore.Close(); err != nil {
+			slog.ErrorContext(ctx, fmt.Sprintf("[app] flush %s session journals failed workspace=%s err=%v", label, ws, err))
 		}
 	}
-	if versionService != nil {
-		versionService.Close()
+	if verSvc != nil {
+		verSvc.Close()
 	}
 }
 
-// SwitchWorkspace switches the workspace and rebuilds state, sessions, and the Agent runtime.
+// SwitchWorkspace switches the foreground workspace and rebuilds its runtime state.
 func (a *App) SwitchWorkspace(ctx context.Context, path string) (string, error) {
 	absPath, err := filepath.Abs(path)
 	if err != nil {
@@ -95,53 +80,43 @@ func (a *App) SwitchWorkspace(ctx context.Context, path string) (string, error) 
 	if info, err := os.Stat(absPath); err != nil || !info.IsDir() {
 		return "", fmt.Errorf("目录不存在: %s", absPath)
 	}
-	currentWorkspace, endTransition, err := a.drainWorkspaceTransition(ctx, absPath)
+	current, endTransition, err := a.drainWorkspaceTransition(ctx, absPath)
 	if err != nil {
 		return "", err
 	}
 	defer endTransition()
-	projectRecord, err := a.projectRegistry.EnsureBook(absPath)
-	if err != nil {
-		a.restoreWorkspaceGenerationAfterFailedTransition(currentWorkspace, absPath)
+	restore := func(err error) (string, error) {
+		a.restoreWorkspaceGenerationAfterFailedTransition(current, absPath)
 		return "", err
 	}
-	layout, err := a.projectRegistry.EnsureStore(projectRecord)
+	rt, err := a.buildBookRuntime(ctx, a.cfg, absPath)
 	if err != nil {
-		a.restoreWorkspaceGenerationAfterFailedTransition(currentWorkspace, absPath)
-		return "", err
+		return restore(err)
 	}
-	runtime, err := buildRuntimeExclusively(ctx, a.cfg, layout)
-	if err != nil {
-		a.restoreWorkspaceGenerationAfterFailedTransition(currentWorkspace, absPath)
-		return "", err
-	}
-
 	a.mu.Lock()
-	if err := a.replaceWorkspaceScopeLocked(runtime.workspace); err != nil {
+	if err := a.replaceWorkspaceScopeLocked(rt.workspace); err != nil {
 		a.mu.Unlock()
-		a.restoreWorkspaceGenerationAfterFailedTransition(currentWorkspace, absPath)
-		return "", err
+		return restore(err)
 	}
-	if oldKey := lifecycleWorkspaceKey(currentWorkspace); oldKey != "" && oldKey != lifecycleWorkspaceKey(runtime.workspace) {
+	if oldKey := lifecycleWorkspaceKey(current); oldKey != "" && oldKey != lifecycleWorkspaceKey(rt.workspace) {
 		delete(a.workspaceScopes, oldKey)
 	}
-	prevVer, prevInteractive, prevSession := a.versionService, a.interactive, a.sessionStore
-	a.applyRuntime(runtime)
-	a.cfg.Workspace = runtime.workspace
+	prevVer, prevInt, prevSess := a.versionService, a.interactive, a.sessionStore
+	a.applyRuntime(rt)
+	a.cfg.Workspace = rt.workspace
 	a.mu.Unlock()
-
-	if prevInteractive == runtime.interactive {
-		prevInteractive = nil
+	if prevInt == rt.interactive {
+		prevInt = nil
 	}
-	if prevSession == runtime.sessionStore {
-		prevSession = nil
+	if prevSess == rt.sessionStore {
+		prevSess = nil
 	}
-	if prevVer == runtime.versionService {
+	if prevVer == rt.versionService {
 		prevVer = nil
 	}
-	closeDetachedStores(ctx, "previous", currentWorkspace, prevInteractive, prevSession, prevVer)
-	_, _ = a.projectRegistry.TouchBook(runtime.workspace)
-	return runtime.workspace, nil
+	closeDetachedStores(ctx, "previous", current, prevInt, prevSess, prevVer)
+	_, _ = a.projectRegistry.TouchBook(rt.workspace)
+	return rt.workspace, nil
 }
 
 // RemoveBook removes a book record without deleting its directory on disk.
@@ -151,50 +126,50 @@ func (a *App) RemoveBook(path string) (string, error) {
 		return "", fmt.Errorf("路径无效: %w", err)
 	}
 	wasCurrent := a.Workspace() == absPath
-	record, found, err := a.projectRegistry.FindByPath(absPath, false)
+	rec, found, err := a.projectRegistry.FindByPath(absPath, false)
 	if err != nil {
 		return "", err
 	}
-	resultWorkspace := a.Workspace()
-	if found && record.Type == projectdomain.TypeBook {
+	result := a.Workspace()
+	if found && rec.Type == projectdomain.TypeBook {
 		if wasCurrent {
-			if resultWorkspace, err = a.activateFallbackWorkspaceExcluding(context.Background(), record.ID); err != nil {
+			if result, err = a.activateFallbackWorkspaceExcluding(context.Background(), rec.ID); err != nil {
 				return "", err
 			}
 		}
-		if _, err := a.ArchiveProject(context.Background(), record.ID); err != nil {
+		if _, err := a.ArchiveProject(context.Background(), rec.ID); err != nil {
 			return "", err
 		}
 	}
-	return resultWorkspace, nil
+	return result, nil
 }
 
-func (a *App) activateFallbackWorkspaceExcluding(ctx context.Context, excludedProjectID string) (string, error) {
+func (a *App) activateFallbackWorkspaceExcluding(ctx context.Context, excludedID string) (string, error) {
 	records, err := a.projectRegistry.Books()
 	if err != nil {
 		return "", err
 	}
-	for _, record := range records {
-		if record.WorkspacePath == "" || record.ID == excludedProjectID {
+	for _, rec := range records {
+		if rec.WorkspacePath == "" || rec.ID == excludedID {
 			continue
 		}
-		if workspace, err := a.SwitchWorkspace(ctx, record.WorkspacePath); err == nil {
-			return workspace, nil
+		if ws, err := a.SwitchWorkspace(ctx, rec.WorkspacePath); err == nil {
+			return ws, nil
 		} else {
-			slog.ErrorContext(ctx, fmt.Sprintf("[app/runtime_manager.go] switch to fallback Book failed path=%s err=%v", record.WorkspacePath, err))
+			slog.ErrorContext(ctx, fmt.Sprintf("[app/workspace] switch to fallback Book failed path=%s err=%v", rec.WorkspacePath, err))
 		}
 	}
-	currentWorkspace, endTransition, err := a.drainWorkspaceTransition(ctx)
+	current, endTransition, err := a.drainWorkspaceTransition(ctx)
 	if err != nil {
 		return "", err
 	}
 	defer endTransition()
 	a.mu.Lock()
-	prevVer, prevInteractive, prevSession := a.versionService, a.interactive, a.sessionStore
-	delete(a.workspaceScopes, lifecycleWorkspaceKey(currentWorkspace))
+	prevVer, prevInt, prevSess := a.versionService, a.interactive, a.sessionStore
+	delete(a.workspaceScopes, lifecycleWorkspaceKey(current))
 	a.clearRuntime()
 	a.mu.Unlock()
-	closeDetachedStores(ctx, "cleared", currentWorkspace, prevInteractive, prevSession, prevVer)
+	closeDetachedStores(ctx, "cleared", current, prevInt, prevSess, prevVer)
 	return "", nil
 }
 
@@ -207,35 +182,30 @@ type BookCreationResult struct {
 
 // CreateBook creates and selects a new Book Project below parentDir.
 func (a *App) CreateBook(ctx context.Context, parentDir, title, author, description string, structure book.ChapterStructure) (BookCreationResult, error) {
-	if structure == "" {
-		structure = book.StructureChapters
-	}
+	structure = cmp.Or(structure, book.StructureChapters)
 	if !structure.Valid() {
 		return BookCreationResult{}, book.ErrInvalidStructure
 	}
-	novaDir := ""
-	if a.cfg != nil {
-		novaDir = strings.TrimSpace(a.cfg.DataDir())
-	}
+	novaDir := a.dataDir()
 	absParent, err := projectdomain.BookCreationParent(parentDir, novaDir)
 	if err != nil {
 		return BookCreationResult{}, fmt.Errorf("路径无效: %w", err)
 	}
-	directoryName, err := portablepath.NormalizeComponent(title)
+	dirName, err := portablepath.NormalizeComponent(title)
 	if err != nil {
 		return BookCreationResult{}, fmt.Errorf("书名不能作为跨平台目录名: %w", err)
 	}
-	if err := portablepath.CheckNoCollision(absParent, directoryName); err != nil {
+	if err := portablepath.CheckNoCollision(absParent, dirName); err != nil {
 		return BookCreationResult{}, fmt.Errorf("书籍目录名在其他平台会发生冲突: %w", err)
 	}
-	title, dir := directoryName, filepath.Join(absParent, directoryName)
+	title, dir := dirName, filepath.Join(absParent, dirName)
 	if _, err := os.Stat(dir); err == nil {
 		return BookCreationResult{}, fmt.Errorf("目录已存在: %s", dir)
 	}
 	if novaDir != "" {
 		if absNovaDir, err := filepath.Abs(novaDir); err == nil && absParent == filepath.Join(absNovaDir, projectdomain.ContentDirectoryName) {
 			legacyDir := filepath.Join(absNovaDir, title)
-			if legacyType, detectErr := projectdomain.DetectType(legacyDir); legacyDir != dir && detectErr == nil && legacyType == projectdomain.TypeBook {
+			if legacyType, err := projectdomain.DetectType(legacyDir); legacyDir != dir && err == nil && legacyType == projectdomain.TypeBook {
 				return BookCreationResult{}, fmt.Errorf("目录已存在: %s", legacyDir)
 			}
 		}
@@ -249,11 +219,11 @@ func (a *App) CreateBook(ctx context.Context, parentDir, title, author, descript
 	if err := book.InitializeChapterStructure(dir, structure); err != nil {
 		return BookCreationResult{}, err
 	}
-	project, err := a.projectRegistry.EnsureBook(dir)
+	proj, err := a.projectRegistry.EnsureBook(dir)
 	if err != nil {
 		return BookCreationResult{}, fmt.Errorf("注册书籍 Project 失败: %w", err)
 	}
-	layout, err := a.projectRegistry.EnsureStore(project)
+	layout, err := a.projectRegistry.EnsureStore(proj)
 	if err != nil {
 		return BookCreationResult{}, fmt.Errorf("初始化书籍状态失败: %w", err)
 	}
@@ -264,14 +234,14 @@ func (a *App) CreateBook(ctx context.Context, parentDir, title, author, descript
 	if _, err := interactive.NewStore(dir).CreateStory(interactive.CreateStoryRequest{}); err != nil {
 		return BookCreationResult{}, fmt.Errorf("初始化默认故事线失败: %w", err)
 	}
-	workspace, err := a.SwitchWorkspace(ctx, dir)
+	ws, err := a.SwitchWorkspace(ctx, dir)
 	if err != nil {
 		return BookCreationResult{}, fmt.Errorf("切换工作区失败: %w", err)
 	}
-	if project, _, err = a.resolveProjectByWorkspace(workspace); err != nil {
+	if proj, _, err = a.resolveProjectByWorkspace(ws); err != nil {
 		return BookCreationResult{}, fmt.Errorf("resolve created Book Project: %w", err)
 	}
-	return BookCreationResult{ProjectID: project.ID, Workspace: workspace, Meta: meta}, nil
+	return BookCreationResult{ProjectID: proj.ID, Workspace: ws, Meta: meta}, nil
 }
 
 func (a *App) Status() (bool, string) {
@@ -300,235 +270,342 @@ func (a *App) SubscribeProjectFileChanges(projectID string) (<-chan filewatch.Ev
 	return a.workspaceFiles.Subscribe(layout.ProjectID, layout.ContentRoot)
 }
 
-func (a *App) observeProjectFileChange(event filewatch.Event) {
+func (a *App) observeProjectFileChange(ev filewatch.Event) {
 	if a == nil {
 		return
 	}
 	a.mu.RLock()
-	activeFiles, activeState, activeWorkspace := a.bookService, a.bookState, a.workspace
-	projectBook, agentChat := a.projectBook, a.agentChatApp
+	files, state, ws, projBook, chat := a.bookService, a.bookState, a.workspace, a.projectBook, a.agentChatApp
 	a.mu.RUnlock()
-	if filepath.Clean(activeWorkspace) == filepath.Clean(event.Workspace) {
-		if activeFiles != nil {
-			activeFiles.InvalidateSummary(event.Paths, event.Resync)
+	if filepath.Clean(ws) == filepath.Clean(ev.Workspace) {
+		if files != nil {
+			files.InvalidateSummary(ev.Paths, ev.Resync)
 		}
-		if activeState != nil {
-			activeState.InvalidateChapterPaths(event.Paths, event.Resync)
+		if state != nil {
+			state.InvalidateChapterPaths(ev.Paths, ev.Resync)
 		}
 	}
-	if projectBook != nil {
-		projectBook.InvalidateSummary(event.ProjectID, event.Paths, event.Resync)
+	if projBook != nil {
+		projBook.InvalidateSummary(ev.ProjectID, ev.Paths, ev.Resync)
 	}
 	if a.statisticsApp != nil {
-		a.statisticsApp.Queue(event)
+		a.statisticsApp.Queue(ev)
 	}
-	if agentChat != nil {
-		agentChat.InvalidateBookSummary(event.ProjectID, event.Paths, event.Resync)
+	if chat != nil {
+		chat.InvalidateBookSummary(ev.ProjectID, ev.Paths, ev.Resync)
 	}
 }
 
 func (a *App) WorkspaceFSService() (*workspacefs.Service, error) {
 	a.mu.RLock()
-	workspace, stateRoot := a.workspace, ""
+	ws, stateRoot := a.workspace, ""
 	if a.cfg != nil {
 		stateRoot = a.cfg.ProjectStoreDir
 	}
 	a.mu.RUnlock()
-	if workspace == "" {
+	if ws == "" {
 		return nil, ErrNoWorkspace
 	}
-	return workspaceFSService(workspace, stateRoot)
-}
-
-func workspaceFSService(workspace, stateRoot string) (*workspacefs.Service, error) {
 	if strings.TrimSpace(stateRoot) != "" {
-		return workspacefs.ForWorkspaceAt(workspace, stateRoot)
+		return workspacefs.ForWorkspaceAt(ws, stateRoot)
 	}
-	return workspacefs.ForWorkspace(workspace)
+	return workspacefs.ForWorkspace(ws)
 }
 
-// WorkspaceMutationHooks describes post-mutation side effects bound to a Project lease.
-type WorkspaceMutationHooks struct {
+type workspaceMutationHooks struct {
 	ScheduleAutoVersion bool
 	AutomationSource    string
 	Paths               []string
 }
 
-func (a *App) WithProjectFSMutation(ctx context.Context, projectID string, action func(*workspacefs.Service) (WorkspaceMutationHooks, error)) (projectdomain.Layout, error) {
+func (a *App) withProjectFSMutation(ctx context.Context, projectID string, action func(*workspacefs.Service) (workspaceMutationHooks, error)) (projectdomain.Layout, error) {
 	a.ensureServices()
-	operation, err := a.AcquireProjectOperation(ctx, projectID)
-	if err != nil {
-		return projectdomain.Layout{}, err
-	}
-	defer operation.Release()
-	layout := operation.Layout()
-	svc, err := workspaceFSService(layout.ContentRoot, layout.StoreRoot)
-	if err != nil {
-		return projectdomain.Layout{}, err
-	}
-	hooks, err := action(svc)
-	if err != nil {
-		return projectdomain.Layout{}, err
-	}
-	if err := operation.Context().Err(); err != nil {
-		return projectdomain.Layout{}, err
-	}
-	if hooks.ScheduleAutoVersion {
-		if err := a.ProjectFiles().ScheduleAutoVersion(layout.ProjectID); err != nil {
+	return withProjectOp(a, ctx, projectID, func(op *ProjectOperation) (projectdomain.Layout, error) {
+		layout := op.Layout()
+		svc, err := workspacefs.ForWorkspaceAt(layout.ContentRoot, layout.StoreRoot)
+		if err != nil {
 			return projectdomain.Layout{}, err
 		}
-	}
-	if strings.TrimSpace(hooks.AutomationSource) != "" && len(hooks.Paths) > 0 {
-		a.Automation().CheckTriggersAfterProjectMutation(operation.Context(), layout.ProjectID, hooks.AutomationSource, hooks.Paths)
-	}
-	return layout, nil
+		hooks, err := action(svc)
+		if err != nil || op.Context().Err() != nil {
+			return projectdomain.Layout{}, errors.Join(err, op.Context().Err())
+		}
+		if hooks.ScheduleAutoVersion {
+			if err := a.ProjectFiles().ScheduleAutoVersion(layout.ProjectID); err != nil {
+				return projectdomain.Layout{}, err
+			}
+		}
+		if strings.TrimSpace(hooks.AutomationSource) != "" && len(hooks.Paths) > 0 {
+			a.Automation().CheckTriggersAfterProjectMutation(op.Context(), layout.ProjectID, hooks.AutomationSource, hooks.Paths)
+		}
+		return layout, nil
+	})
 }
 
 func (a *App) RecordAutosaveConflict(ctx context.Context, input autosave.Input) (autosave.AppendResult, error) {
 	if a == nil {
 		return autosave.AppendResult{}, fmt.Errorf("record autosave conflict: app is nil")
 	}
-	a.mu.RLock()
-	dataDir := ""
-	if a.cfg != nil {
-		dataDir = strings.TrimSpace(a.cfg.DataDir())
-	}
-	a.mu.RUnlock()
+	dataDir := a.dataDir()
 	if dataDir == "" {
 		return autosave.AppendResult{}, fmt.Errorf("record autosave conflict: Denova data directory is not configured")
 	}
-	result, err := autosave.NewStore(dataDir).Append(ctx, input)
+	res, err := autosave.NewStore(dataDir).Append(ctx, input)
 	if err != nil {
 		return autosave.AppendResult{}, fmt.Errorf("record autosave conflict: %w", err)
 	}
-	slog.InfoContext(ctx, fmt.Sprintf("[autosave-conflict] recorded resource=%q scope=%q id=%q record_id=%q path=%q", input.Resource, input.Scope, input.ID, result.Record.ID, result.Path))
-	return result, nil
+	slog.InfoContext(ctx, fmt.Sprintf("[autosave-conflict] recorded resource=%q scope=%q id=%q record_id=%q path=%q", input.Resource, input.Scope, input.ID, res.Record.ID, res.Path))
+	return res, nil
 }
 
-func (a *App) SearchProjectWorkspace(ctx context.Context, projectID, query string, limit int, options book.SearchOptions) ([]book.SearchResult, error) {
-	operation, err := a.AcquireProjectOperation(ctx, projectID)
-	if err != nil {
-		return nil, err
-	}
-	defer operation.Release()
-	return a.ProjectFiles().Search(operation.Context(), operation.Layout().ProjectID, query, limit, options)
+func (a *App) SearchProjectWorkspace(ctx context.Context, projectID, query string, limit int, opts book.SearchOptions) ([]book.SearchResult, error) {
+	return withProjectOp(a, ctx, projectID, func(op *ProjectOperation) ([]book.SearchResult, error) {
+		return a.ProjectFiles().Search(op.Context(), op.Layout().ProjectID, query, limit, opts)
+	})
 }
 
-func (a *App) ReplaceProjectWorkspace(ctx context.Context, projectID string, request projectfilesapp.ReplaceRequest) (projectfilesapp.ReplaceResult, error) {
-	operation, err := a.AcquireProjectOperation(ctx, projectID)
-	if err != nil {
-		return projectfilesapp.ReplaceResult{}, err
-	}
-	defer operation.Release()
-	result, err := a.ProjectFiles().Replace(operation.Context(), operation.Layout().ProjectID, request)
-	if err != nil {
-		return projectfilesapp.ReplaceResult{}, err
-	}
-	if len(result.Files) > 0 {
-		paths := make([]string, 0, len(result.Files))
-		for _, file := range result.Files {
-			paths = append(paths, file.Path)
+func (a *App) ReplaceProjectWorkspace(ctx context.Context, projectID string, req projectfilesapp.ReplaceRequest) (projectfilesapp.ReplaceResult, error) {
+	return withProjectOp(a, ctx, projectID, func(op *ProjectOperation) (projectfilesapp.ReplaceResult, error) {
+		res, err := a.ProjectFiles().Replace(op.Context(), op.Layout().ProjectID, req)
+		if err == nil && len(res.Files) > 0 {
+			paths := make([]string, len(res.Files))
+			for i, f := range res.Files {
+				paths[i] = f.Path
+			}
+			a.Automation().CheckTriggersAfterProjectMutation(op.Context(), op.Layout().ProjectID, "workspace_replace", paths)
 		}
-		a.Automation().CheckTriggersAfterProjectMutation(operation.Context(), operation.Layout().ProjectID, "workspace_replace", paths)
-	}
-	return result, nil
+		return res, err
+	})
 }
 
 func (a *App) WithProjectComments(ctx context.Context, projectID string, action func(*comments.Service, comments.SnapshotResolver) error) (string, error) {
 	if action == nil {
 		return "", errors.New("comments action is nil")
 	}
-	operation, err := a.AcquireProjectOperation(ctx, projectID)
-	if err != nil {
-		return "", err
-	}
-	defer operation.Release()
-	layout := operation.Layout()
-	store, err := comments.ForStore(layout.StoreRoot)
-	if err != nil {
-		return "", err
-	}
-	var versionService *book.VersionService
-	if res, vErr := a.ProjectFiles().ProjectVersions(layout.ProjectID); vErr == nil {
-		versionService = res.VersionService
-	}
-	if err := action(store, reviewapp.NewTargetResolver(layout.ContentRoot, layout.StoreRoot, book.NewService(layout.ContentRoot), versionService)); err != nil {
-		return "", err
-	}
-	return layout.ContentRoot, nil
+	return withProjectOp(a, ctx, projectID, func(op *ProjectOperation) (string, error) {
+		layout := op.Layout()
+		store, err := comments.ForStore(layout.StoreRoot)
+		if err != nil {
+			return "", err
+		}
+		var verSvc *book.VersionService
+		if res, err := a.ProjectFiles().ProjectVersions(layout.ProjectID); err == nil {
+			verSvc = res.VersionService
+		}
+		return layout.ContentRoot, action(store, reviewapp.NewTargetResolver(layout.ContentRoot, layout.StoreRoot, book.NewService(layout.ContentRoot), verSvc))
+	})
 }
 
-func (a *App) withProjectStoryRead(ctx context.Context, projectID string, read func(context.Context, *interactive.Store) error) error {
-	operation, err := a.AcquireProjectOperation(ctx, projectID)
-	if err != nil {
-		return err
+func withProjectStoryRead[T any](a *App, ctx context.Context, projectID string, read func(context.Context, *interactive.Store) (T, error)) (T, error) {
+	return withProjectOp(a, ctx, projectID, func(op *ProjectOperation) (T, error) {
+		var zero T
+		store := a.projectInteractiveStore(projectID)
+		if store == nil {
+			store = interactive.NewStore(op.Layout().ContentRoot)
+			defer func() {
+				if err := store.Close(); err != nil {
+					slog.WarnContext(ctx, "[project-story-read] close temporary story store failed", "project_id", projectID, "error", err)
+				}
+			}()
+		}
+		if err := op.Context().Err(); err != nil {
+			return zero, err
+		}
+		return read(op.Context(), store)
+	})
+}
+
+func filterVisibleStories(stories []interactive.StorySummary) []interactive.StorySummary {
+	visible := make([]interactive.StorySummary, 0, len(stories))
+	for _, s := range stories {
+		if !s.Preview {
+			visible = append(visible, s)
+		}
 	}
-	defer operation.Release()
-	a.mu.RLock()
-	var store *interactive.Store
-	if a.cfg != nil && a.cfg.ProjectID == projectID {
-		store = a.interactive
-	}
-	a.mu.RUnlock()
-	if store == nil {
-		store = interactive.NewStore(operation.Layout().ContentRoot)
-		defer func() {
-			if err := store.Close(); err != nil {
-				slog.WarnContext(ctx, "[project-story-read] close temporary story store failed", "project_id", projectID, "error", err)
-			}
-		}()
-	}
-	if err := operation.Context().Err(); err != nil {
-		return err
-	}
-	return read(operation.Context(), store)
+	return visible
 }
 
 func (a *App) ProjectStoryIndex(ctx context.Context, projectID string) (interactive.Index, error) {
-	var result interactive.Index
-	err := a.withProjectStoryRead(ctx, projectID, func(_ context.Context, store *interactive.Store) error {
+	return withProjectStoryRead(a, ctx, projectID, func(_ context.Context, store *interactive.Store) (interactive.Index, error) {
+		idx, err := store.Index()
+		idx.Stories = filterVisibleStories(idx.Stories)
+		return idx, err
+	})
+}
+func (a *App) ProjectStoryBranches(ctx context.Context, projectID, storyID string) ([]interactive.BranchSummary, error) {
+	return withProjectStoryRead(a, ctx, projectID, func(_ context.Context, store *interactive.Store) ([]interactive.BranchSummary, error) {
+		return store.Branches(storyID)
+	})
+}
+func (a *App) ProjectStoryMentions(ctx context.Context, projectID, storyID, branchID, query, before string) (interactive.NarrativeMentionPage, error) {
+	return withProjectStoryRead(a, ctx, projectID, func(ctx context.Context, store *interactive.Store) (interactive.NarrativeMentionPage, error) {
+		return store.FindNarrativeMentions(ctx, storyID, branchID, query, before)
+	})
+}
+func (a *App) ProjectStoryNarrative(ctx context.Context, projectID, storyID, branchID, turnID, revision string) (interactive.NarrativeSource, error) {
+	return withProjectStoryRead(a, ctx, projectID, func(ctx context.Context, store *interactive.Store) (interactive.NarrativeSource, error) {
+		scene, err := store.ReadSceneAtTurn(ctx, storyID, branchID, turnID, revision)
+		return interactive.NarrativeSource{TurnID: scene.Turn.ID, Timestamp: scene.Turn.Ts, Narrative: scene.Turn.Narrative}, err
+	})
+}
+
+func (a *App) withBookManuscriptLock(ctx context.Context, projectID string, write bool, nonBookErr error, action func(projectfilesapp.VersionResources) error) (projectfilesapp.VersionResources, error) {
+	return withProjectOp(a, ctx, projectID, func(op *ProjectOperation) (projectfilesapp.VersionResources, error) {
+		if op.Layout().Type != projectdomain.TypeBook {
+			return projectfilesapp.VersionResources{}, nonBookErr
+		}
+		res, err := a.ProjectFiles().ProjectVersions(projectID)
+		if err != nil {
+			return projectfilesapp.VersionResources{}, err
+		}
+		fsSvc, err := workspacefs.ForWorkspaceAt(res.Workspace, res.StateRoot)
+		if err != nil {
+			return projectfilesapp.VersionResources{}, err
+		}
+		lockFn := fsSvc.WithReadLock
+		if write {
+			lockFn = fsSvc.WithWriteLock
+		}
+		return res, lockFn(op.Context(), func() error { return action(res) })
+	})
+}
+
+func createManuscriptBackup(res projectfilesapp.VersionResources, before []book.ManuscriptNode, msg string) (string, error) {
+	if err := res.Files.PreserveEmptyManuscriptDirectories(before); err != nil {
+		return "", err
+	}
+	v, err := res.VersionService.Create(msg, book.VersionSourceRollbackBackup, res.Settings)
+	if err != nil {
+		return "", err
+	}
+	return v.Version.ID, nil
+}
+
+func (a *App) applyManuscriptMutation(ctx context.Context, projectID, backupMsg string, fn func(*book.Service, func([]book.ManuscriptNode) (string, error)) (book.ManuscriptMutationResult, error)) (book.ManuscriptMutationResult, projectfilesapp.VersionResources, error) {
+	var result book.ManuscriptMutationResult
+	res, err := a.withBookManuscriptLock(ctx, projectID, true, projectbookapp.ErrBookProjectRequired, func(res projectfilesapp.VersionResources) error {
 		var err error
-		result, err = store.Index()
-		visible := make([]interactive.StorySummary, 0, len(result.Stories))
-		for _, story := range result.Stories {
-			if !story.Preview {
-				visible = append(visible, story)
+		result, err = fn(res.Files, func(before []book.ManuscriptNode) (string, error) {
+			return createManuscriptBackup(res, before, backupMsg)
+		})
+		return err
+	})
+	return result, res, err
+}
+
+func (a *App) finishManuscriptMutation(projectID string, res projectfilesapp.VersionResources, resync bool, path string) {
+	a.invalidateBookManuscript(projectID, res.Workspace, resync, path)
+	res.VersionService.ScheduleAutoVersion(res.Settings)
+}
+
+func (a *App) InsertBookChapter(ctx context.Context, projectID string, opts book.ManuscriptInsertOptions, backupMessage string) (book.ManuscriptMutationResult, error) {
+	if opts.ChapterFilenameFormat == "" {
+		if layered, err := a.SettingsService().Snapshot(appsettings.Project(projectID)); err == nil {
+			opts.ChapterFilenameFormat = layered.Effective.ChapterFilenameFormat
+		}
+	}
+	result, res, err := a.applyManuscriptMutation(ctx, projectID, backupMessage, func(files *book.Service, backup func([]book.ManuscriptNode) (string, error)) (book.ManuscriptMutationResult, error) {
+		p, err := files.PlanInsertManuscriptItem(opts)
+		if err != nil {
+			return book.ManuscriptMutationResult{}, err
+		}
+		var backupID string
+		if p.NeedsBackup() {
+			if backupID, err = backup(p.NodesBefore()); err != nil {
+				return book.ManuscriptMutationResult{}, err
 			}
 		}
-		result.Stories = visible
-		return err
+		r, err := files.ApplyManuscriptPlan(p)
+		r.BackupID = backupID
+		return r, err
 	})
+	if err == nil {
+		a.finishManuscriptMutation(projectID, res, len(result.Renames) > 0, result.CreatedPath)
+		slog.InfoContext(ctx, "Inserted book manuscript item", "project_id", projectID, "kind", opts.Kind, "position", opts.Position, "created_path", result.CreatedPath, "renamed", len(result.Renames))
+	}
 	return result, err
 }
 
-func (a *App) ProjectStoryBranches(ctx context.Context, projectID, storyID string) ([]interactive.BranchSummary, error) {
-	var result []interactive.BranchSummary
-	err := a.withProjectStoryRead(ctx, projectID, func(_ context.Context, store *interactive.Store) error {
+func (a *App) DeleteBookChapter(ctx context.Context, projectID, relPath string, renumber bool, backupMessage string) (book.ManuscriptMutationResult, error) {
+	result, res, err := a.applyManuscriptMutation(ctx, projectID, backupMessage, func(files *book.Service, backup func([]book.ManuscriptNode) (string, error)) (book.ManuscriptMutationResult, error) {
+		p, err := files.PlanDeleteManuscriptItem(relPath, renumber)
+		if err != nil {
+			return book.ManuscriptMutationResult{}, err
+		}
+		backupID, err := backup(p.NodesBefore())
+		if err != nil {
+			return book.ManuscriptMutationResult{}, err
+		}
+		r, err := files.ApplyManuscriptPlan(p)
+		r.BackupID = backupID
+		return r, err
+	})
+	if err == nil {
+		a.finishManuscriptMutation(projectID, res, true, result.DeletedPath)
+		slog.InfoContext(ctx, "Deleted book manuscript item", "project_id", projectID, "path", relPath, "renumber", renumber, "renamed", len(result.Renames))
+	}
+	return result, err
+}
+
+func (a *App) BookChapterRenumber(ctx context.Context, projectID string, mode book.ChapterNumberingMode, revision, backupMessage string) (book.ManuscriptRenumberPreview, string, error) {
+	var preview book.ManuscriptRenumberPreview
+	var backupID string
+	res, err := a.withBookManuscriptLock(ctx, projectID, revision != "", projectbookapp.ErrBookProjectRequired, func(res projectfilesapp.VersionResources) error {
 		var err error
-		result, err = store.Branches(storyID)
+		if preview, err = res.Files.PreviewRenumber(mode); err != nil || revision == "" {
+			return err
+		}
+		if revision != preview.Revision {
+			return book.ErrRenumberConflict
+		}
+		if len(preview.Renames) == 0 {
+			return nil
+		}
+		if backupID, err = createManuscriptBackup(res, preview.NodesBefore(), backupMessage); err != nil {
+			return err
+		}
+		_, err = res.Files.ApplyRenumber(preview)
 		return err
 	})
-	return result, err
+	if err == nil && revision != "" && len(preview.Renames) > 0 {
+		a.finishManuscriptMutation(projectID, res, true, "chapters")
+		slog.InfoContext(ctx, "Renumbered book manuscript", "project_id", projectID, "mode", preview.Mode, "renamed", len(preview.Renames))
+	}
+	return preview, backupID, err
 }
 
-func (a *App) ProjectStoryMentions(ctx context.Context, projectID, storyID, branchID, query, before string) (interactive.NarrativeMentionPage, error) {
-	var result interactive.NarrativeMentionPage
-	err := a.withProjectStoryRead(ctx, projectID, func(ctx context.Context, store *interactive.Store) error {
+func (a *App) BookStructure(ctx context.Context, projectID string, target book.ChapterStructure, revision string, titles book.StructureTitles, backupMessage string) (book.StructurePreview, error) {
+	var preview book.StructurePreview
+	res, err := a.withBookManuscriptLock(ctx, projectID, revision != "", errors.New("book project required"), func(res projectfilesapp.VersionResources) error {
 		var err error
-		result, err = store.FindNarrativeMentions(ctx, storyID, branchID, query, before)
-		return err
+		if preview, err = res.Files.PreviewStructure(target, titles); err != nil || revision == "" {
+			return err
+		}
+		if revision != preview.Revision {
+			return book.ErrStructureConflict
+		}
+		if target == preview.From {
+			return nil
+		}
+		if _, err := createManuscriptBackup(res, preview.Before, backupMessage); err != nil {
+			return err
+		}
+		return res.Files.ApplyStructure(preview)
 	})
-	return result, err
+	if err == nil && revision != "" {
+		a.ProjectBook().InvalidateSummary(projectID, nil, true)
+		res.VersionService.ScheduleAutoVersion(res.Settings)
+		slog.InfoContext(ctx, "Changed book chapter structure", "project_id", projectID, "from", preview.From, "to", target)
+	}
+	return preview, err
 }
 
-func (a *App) ProjectStoryNarrative(ctx context.Context, projectID, storyID, branchID, turnID, revision string) (interactive.NarrativeSource, error) {
-	var result interactive.NarrativeSource
-	err := a.withProjectStoryRead(ctx, projectID, func(ctx context.Context, store *interactive.Store) error {
-		scene, err := store.ReadSceneAtTurn(ctx, storyID, branchID, turnID, revision)
-		result = interactive.NarrativeSource{TurnID: scene.Turn.ID, Timestamp: scene.Turn.Ts, Narrative: scene.Turn.Narrative}
-		return err
-	})
-	return result, err
+func (a *App) invalidateBookManuscript(projectID, ws string, resync bool, path string) {
+	var paths []string
+	if path != "" {
+		paths = []string{path}
+	}
+	a.observeProjectFileChange(filewatch.Event{ProjectID: projectID, Workspace: ws, Paths: paths, Resync: resync})
 }
 
 func (a *App) Statistics(ctx context.Context, projectID string, days int, location *time.Location) (statisticsapp.Report, error) {
@@ -538,55 +615,43 @@ func (a *App) Statistics(ctx context.Context, projectID string, days int, locati
 
 // StartAnalytics installs the optional host service at process startup.
 func (a *App) StartAnalytics(version string) {
-	service, err := analytics.Open(analytics.Options{Version: version, Development: a.cfg.DevMode})
+	svc, err := analytics.Open(analytics.Options{Version: version, Development: a.cfg.DevMode})
 	if err != nil {
 		slog.Warn("analytics_initialization_failed", "error", err)
 		return
 	}
 	a.mu.Lock()
-	a.analytics = service
+	a.analytics = svc
 	a.mu.Unlock()
 }
 
-func (a *App) Analytics() *analytics.Service {
-	a.mu.RLock()
-	defer a.mu.RUnlock()
-	return a.analytics
+var analyticsEngineMap = map[config.RuntimeID]analytics.Engine{
+	"": analytics.Native, config.RuntimeNative: analytics.Native, config.RuntimeCodex: analytics.Codex,
+	config.RuntimeClaude: analytics.Claude, config.RuntimeGrok: analytics.Grok, config.RuntimeAntigravity: analytics.Antigravity,
 }
 
 func analyticsEngine(cfg config.Config) analytics.Engine {
 	if cfg.ActiveAgentRuntime == nil {
 		return analytics.Native
 	}
-	switch cfg.ActiveAgentRuntime.Kind {
-	case "", config.RuntimeNative:
-		return analytics.Native
-	case config.RuntimeCodex:
-		return analytics.Codex
-	case config.RuntimeClaude:
-		return analytics.Claude
-	case config.RuntimeGrok:
-		return analytics.Grok
-	case config.RuntimeAntigravity:
-		return analytics.Antigravity
+	if engine, ok := analyticsEngineMap[cfg.ActiveAgentRuntime.Kind]; ok {
+		return engine
 	}
 	slog.Error("analytics_runtime_unknown", "runtime", cfg.ActiveAgentRuntime.Kind)
 	return ""
 }
 
+var analyticsOutcomeMap = map[agentrun.OutcomeStatus]analytics.Result{
+	agentrun.OutcomeCompleted: analytics.Success, agentrun.OutcomeAborted: analytics.Cancelled,
+	agentrun.OutcomePreempted: analytics.Preempted, agentrun.OutcomeSuspended: analytics.Suspended,
+}
+
 func finishAnalyticsRun(run analytics.Run, outcome agentrun.Outcome) {
-	switch outcome.Status {
-	case agentrun.OutcomeCompleted:
-		run.Finish(analytics.Success)
-	case agentrun.OutcomeFailed:
+	if outcome.Status == agentrun.OutcomeFailed {
 		run.Fail(outcome.Error)
-	case agentrun.OutcomeAborted:
-		run.Finish(analytics.Cancelled)
-	case agentrun.OutcomePreempted:
-		run.Finish(analytics.Preempted)
-	case agentrun.OutcomeSuspended:
-		run.Finish(analytics.Suspended)
-	default:
+	} else if res, ok := analyticsOutcomeMap[outcome.Status]; ok {
+		run.Finish(res)
+	} else {
 		slog.Error("analytics_outcome_unknown", "status", outcome.Status)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -49,30 +50,30 @@ const (
 
 // ItemMetadata is the canonical metadata envelope for a timeline item.
 type ItemMetadata struct {
-	CreatedAt          string                                   `json:"created_at,omitempty"`
-	DisplayRole        string                                   `json:"display_role,omitempty"`
-	DisplayPhase       string                                   `json:"display_phase,omitempty"`
-	HistoryType        string                                   `json:"history_type,omitempty"`
-	RunID              string                                   `json:"run_id,omitempty"`
-	AgentCycle         int                                      `json:"agent_cycle,omitempty"`
-	DisplaySegmentID   string                                   `json:"display_segment_id,omitempty"`
-	CanonicalMessageID string                                   `json:"canonical_message_id,omitempty"`
-	AgentKind          string                                   `json:"agent_kind,omitempty"`
-	AgentName          string                                   `json:"agent_name,omitempty"`
-	RootAgentName      string                                   `json:"root_agent_name,omitempty"`
-	RunPath            []string                                 `json:"run_path,omitempty"`
-	SubAgent           bool                                     `json:"subagent,omitempty"`
-	SubAgentSessionID  string                                   `json:"subagent_session_id,omitempty"`
-	SubAgentType       string                                   `json:"subagent_type,omitempty"`
-	ProviderCallID     string                                   `json:"provider_call_id,omitempty"`
-	ParentCallID       string                                   `json:"parent_call_id,omitempty"`
-	TurnID             string                                   `json:"turn_id,omitempty"`
-	NavigationTurnID   string                                   `json:"navigation_turn_id,omitempty"`
-	TurnVersions       any                                      `json:"turn_versions,omitempty"`
-	TurnVersionIndex   *int                                     `json:"turn_version_index,omitempty"`
+	CreatedAt          string                                    `json:"created_at,omitempty"`
+	DisplayRole        string                                    `json:"display_role,omitempty"`
+	DisplayPhase       string                                    `json:"display_phase,omitempty"`
+	HistoryType        string                                    `json:"history_type,omitempty"`
+	RunID              string                                    `json:"run_id,omitempty"`
+	AgentCycle         int                                       `json:"agent_cycle,omitempty"`
+	DisplaySegmentID   string                                    `json:"display_segment_id,omitempty"`
+	CanonicalMessageID string                                    `json:"canonical_message_id,omitempty"`
+	AgentKind          string                                    `json:"agent_kind,omitempty"`
+	AgentName          string                                    `json:"agent_name,omitempty"`
+	RootAgentName      string                                    `json:"root_agent_name,omitempty"`
+	RunPath            []string                                  `json:"run_path,omitempty"`
+	SubAgent           bool                                      `json:"subagent,omitempty"`
+	SubAgentSessionID  string                                    `json:"subagent_session_id,omitempty"`
+	SubAgentType       string                                    `json:"subagent_type,omitempty"`
+	ProviderCallID     string                                    `json:"provider_call_id,omitempty"`
+	ParentCallID       string                                    `json:"parent_call_id,omitempty"`
+	TurnID             string                                    `json:"turn_id,omitempty"`
+	NavigationTurnID   string                                    `json:"navigation_turn_id,omitempty"`
+	TurnVersions       any                                       `json:"turn_versions,omitempty"`
+	TurnVersionIndex   *int                                      `json:"turn_version_index,omitempty"`
 	UserReferences     []appsvc.AgentSessionUserMessageReference `json:"user_references,omitempty"`
-	ToolPresentation   *agenttool.ToolPresentation              `json:"tool_presentation,omitempty"`
-	Attachments        []agentattachment.Descriptor             `json:"attachments,omitempty"`
+	ToolPresentation   *agenttool.ToolPresentation               `json:"tool_presentation,omitempty"`
+	Attachments        []agentattachment.Descriptor              `json:"attachments,omitempty"`
 }
 
 func (m *ItemMetadata) isEmpty() bool {
@@ -83,8 +84,7 @@ func (m *ItemMetadata) isEmpty() bool {
 	return err == nil && string(raw) == "{}"
 }
 
-// Item is the single strongly-typed timeline unit shared by history pagination
-// and live SSE streaming.
+// Item is the single strongly-typed timeline unit shared by history pagination and live SSE streaming.
 type Item struct {
 	ID               string         `json:"id"`
 	Kind             ItemKind       `json:"kind"`
@@ -103,13 +103,10 @@ type Item struct {
 	Metadata         *ItemMetadata  `json:"metadata,omitempty"`
 }
 
-// ItemsFromHistory converts durable session history into flat timeline items at read time.
 func ItemsFromHistory(entries []appsvc.AgentSessionHistoryEntry) []Item {
 	return ItemsFromHistoryAtOffset(entries, 0)
 }
 
-// ItemsFromHistoryAtOffset preserves deterministic position-derived IDs for
-// paginated windows of a session's history.
 func ItemsFromHistoryAtOffset(entries []appsvc.AgentSessionHistoryEntry, offset int) []Item {
 	result := make([]Item, 0, len(entries))
 	for i, entry := range entries {
@@ -122,20 +119,17 @@ func itemsFromHistoryEntry(entry appsvc.AgentSessionHistoryEntry, index int) []I
 	if entry.Status == "discarded" {
 		return nil
 	}
-	fallbackID := historyEntryID(entry, index)
-	meta := metadataFromHistoryEntry(entry)
-
+	id, meta := historyEntryID(entry, index), metadataFromHistoryEntry(entry)
 	if entry.Type == "clear" {
-		return []Item{{ID: fallbackID, Kind: KindClear, Data: map[string]any{"created_at": formatEntryTime(entry)}, Metadata: meta}}
+		return []Item{{ID: id, Kind: KindClear, Data: map[string]any{"created_at": formatEntryTime(entry)}, Metadata: meta}}
 	}
 	if entry.Content == "" && entry.ReasoningContent == "" && len(entry.Attachments) == 0 &&
-		entry.Role != "tool_call" && entry.Role != "ask" && entry.Role != "context_compaction" {
-		if entry.Role == "execution_summary" {
-			return []Item{{ID: executionSummaryItemID(entry.RunID, fallbackID), Kind: KindExecutionSummary, Data: entryPayload(entry), Metadata: meta}}
-		}
+		entry.Role != "tool_call" && entry.Role != "ask" && entry.Role != "context_compaction" && entry.Role != "execution_summary" {
 		return nil
 	}
-
+	payloadItem := func(itemID string, kind ItemKind, status ItemStatus, text string) []Item {
+		return []Item{{ID: itemID, Kind: kind, Text: text, Status: status, Data: entryPayload(entry), Metadata: meta}}
+	}
 	switch entry.Role {
 	case "user":
 		if len(entry.Attachments) > 0 {
@@ -144,35 +138,34 @@ func itemsFromHistoryEntry(entry appsvc.AgentSessionHistoryEntry, index int) []I
 			}
 			meta.Attachments = agentattachment.Descriptors(entry.Attachments)
 		}
-		return []Item{{ID: fallbackID, Kind: KindUser, Text: entry.Content, Metadata: meta}}
+		return []Item{{ID: id, Kind: KindUser, Text: entry.Content, Metadata: meta}}
 	case "assistant":
-		items := make([]Item, 0, 2)
-		baseID := firstNonEmpty(entry.DisplaySegmentID, fallbackID)
+		items, baseID := make([]Item, 0, 2), firstNonEmpty(entry.DisplaySegmentID, id)
 		if entry.ReasoningContent != "" {
-			reasonID := baseID
+			rid := baseID
 			if entry.Content != "" {
-				reasonID = baseID + ":reasoning"
+				rid += ":reasoning"
 			}
-			items = append(items, Item{ID: reasonID, Kind: KindReasoning, Text: entry.ReasoningContent, Metadata: cloneItemMetadata(meta)})
+			items = append(items, Item{ID: rid, Kind: KindReasoning, Text: entry.ReasoningContent, Metadata: cloneItemMetadata(meta)})
 		}
 		if entry.Content != "" {
-			assistantMeta := cloneItemMetadata(meta)
+			am := cloneItemMetadata(meta)
 			if entry.Canonical {
-				if assistantMeta == nil {
-					assistantMeta = &ItemMetadata{}
+				if am == nil {
+					am = &ItemMetadata{}
 				}
-				assistantMeta.CanonicalMessageID = fallbackID
+				am.CanonicalMessageID = id
 			}
-			items = append(items, Item{ID: baseID, Kind: KindAssistant, Text: entry.Content, Metadata: assistantMeta})
+			items = append(items, Item{ID: baseID, Kind: KindAssistant, Text: entry.Content, Metadata: am})
 		}
 		return items
 	case "thinking":
-		return []Item{{ID: firstNonEmpty(entry.DisplaySegmentID, fallbackID), Kind: KindReasoning, Text: entry.Content, Metadata: meta}}
+		return []Item{{ID: firstNonEmpty(entry.DisplaySegmentID, id), Kind: KindReasoning, Text: entry.Content, Metadata: meta}}
 	case "tool_call":
 		return []Item{toolItemFromHistory(entry, meta)}
 	case "tool_result":
 		return []Item{{
-			ID: fallbackID, Kind: KindToolResult, ToolName: entry.Name, Text: entry.Content,
+			ID: id, Kind: KindToolResult, ToolName: entry.Name, Text: entry.Content,
 			Output: firstNonEmpty(entry.Result, entry.Content), Status: normalizeItemStatus(entry.Status),
 			Illustration: entry.Illustration, Data: entryPayload(entry), Metadata: meta,
 		}}
@@ -181,35 +174,35 @@ func itemsFromHistoryEntry(entry appsvc.AgentSessionHistoryEntry, index int) []I
 			return nil
 		}
 		return []Item{{
-			ID: askItemID(firstNonEmpty(entry.Ask.ID, fallbackID)), Kind: KindAsk,
+			ID: askItemID(firstNonEmpty(entry.Ask.ID, id)), Kind: KindAsk,
 			Status: normalizeItemStatus(entry.Ask.Status), Streaming: strings.EqualFold(strings.TrimSpace(entry.Ask.Status), "pending"),
 			Data: toMap(entry.Ask), Metadata: meta,
 		}}
-	case "rule_roll":
-		return []Item{{ID: fallbackID, Kind: KindRuleRoll, Text: entry.Content, Data: entryPayload(entry), Metadata: meta}}
 	case "interactive_image":
-		return []Item{{ID: fallbackID, Kind: KindInteractiveImage, ToolName: firstNonEmpty(entry.Name, "generate_interactive_image"), Text: entry.Content, Status: normalizeItemStatus(entry.Status), Data: entryPayload(entry), Metadata: meta}}
+		return []Item{{ID: id, Kind: KindInteractiveImage, ToolName: firstNonEmpty(entry.Name, "generate_interactive_image"), Text: entry.Content, Status: normalizeItemStatus(entry.Status), Data: entryPayload(entry), Metadata: meta}}
 	case "context_compaction":
 		status := normalizeItemStatus(entry.Status)
 		if status == "" {
 			status = StatusSuccess
 		}
-		return []Item{{ID: fallbackID, Kind: KindContextCompaction, Text: entry.Content, Status: status, Data: entryPayload(entry), Metadata: meta}}
+		return payloadItem(id, KindContextCompaction, status, entry.Content)
 	case "token_usage":
-		return []Item{{ID: tokenUsageItemID(entry.ID, entry.RunID, entry.SubAgentSessionID, fallbackID), Kind: KindTokenUsage, Text: entry.Content, Data: entryPayload(entry), Metadata: meta}}
+		return payloadItem(tokenUsageItemID(entry.ID, entry.RunID, entry.SubAgentSessionID, id), KindTokenUsage, "", entry.Content)
 	case "execution_summary":
-		return []Item{{ID: executionSummaryItemID(entry.RunID, fallbackID), Kind: KindExecutionSummary, Data: entryPayload(entry), Metadata: meta}}
-	case "proposed_plan":
-		return []Item{{ID: fallbackID, Kind: KindProposedPlan, Text: entry.Content, Status: normalizeItemStatus(entry.Status), Data: entryPayload(entry), Metadata: meta}}
+		return payloadItem(executionSummaryItemID(entry.RunID, id), KindExecutionSummary, "", "")
 	case "todo_updated":
 		todoData, _ := parseJSONValue(entry.Content).(map[string]any)
-		return []Item{{ID: fallbackID, Kind: KindTodo, Status: StatusSuccess, Data: todoData, Metadata: meta}}
+		return []Item{{ID: id, Kind: KindTodo, Status: StatusSuccess, Data: todoData, Metadata: meta}}
+	case "rule_roll":
+		return payloadItem(id, KindRuleRoll, "", entry.Content)
+	case "proposed_plan":
+		return payloadItem(id, KindProposedPlan, normalizeItemStatus(entry.Status), entry.Content)
 	case "system":
-		return []Item{{ID: fallbackID, Kind: KindSystem, Text: entry.Content, Data: entryPayload(entry), Metadata: meta}}
+		return payloadItem(id, KindSystem, "", entry.Content)
 	case "error":
-		return []Item{{ID: fallbackID, Kind: KindError, Text: entry.Content, Status: StatusError, Data: entryPayload(entry), Metadata: meta}}
+		return payloadItem(id, KindError, StatusError, entry.Content)
 	default:
-		return []Item{{ID: fallbackID, Kind: KindActivity, Text: entry.Content, Status: normalizeItemStatus(entry.Status), Data: entryPayload(entry), Metadata: meta}}
+		return payloadItem(id, KindActivity, normalizeItemStatus(entry.Status), entry.Content)
 	}
 }
 
@@ -259,13 +252,13 @@ func executionSummaryItemID(runID, fallback string) string {
 	return fallback
 }
 
-func tokenUsageItemID(id, runID, subAgentSessionID, fallback string) string {
+func tokenUsageItemID(id, runID, subID, fallback string) string {
 	if id = strings.TrimSpace(id); id != "" {
 		return id
 	}
 	if runID = strings.TrimSpace(runID); runID != "" {
-		if sub := strings.TrimSpace(subAgentSessionID); sub != "" {
-			return "token_usage:" + runID + ":" + sub
+		if subID = strings.TrimSpace(subID); subID != "" {
+			return "token_usage:" + runID + ":" + subID
 		}
 		return "token_usage:" + runID
 	}
@@ -287,19 +280,14 @@ func metadataFromHistoryEntry(entry appsvc.AgentSessionHistoryEntry) *ItemMetada
 		CreatedAt: formatEntryTime(entry), HistoryType: entry.Type, DisplayRole: entry.Role, DisplayPhase: entry.DisplayPhase,
 		RunID: entry.RunID, AgentCycle: entry.AgentCycle, AgentKind: entry.AgentKind, AgentName: entry.AgentName,
 		RootAgentName: entry.RootAgentName, SubAgent: entry.SubAgent, SubAgentSessionID: entry.SubAgentSessionID, SubAgentType: entry.SubAgentType,
+		RunPath: slices.Clone(entry.RunPath), UserReferences: slices.Clone(entry.UserReferences),
 	}
 	if entry.DisplaySegmentID != "" && (entry.Role == "assistant" || entry.Role == "thinking") {
 		meta.DisplaySegmentID = entry.DisplaySegmentID
 	}
-	if len(entry.RunPath) > 0 {
-		meta.RunPath = append([]string(nil), entry.RunPath...)
-	}
-	if len(entry.UserReferences) > 0 {
-		meta.UserReferences = append([]appsvc.AgentSessionUserMessageReference(nil), entry.UserReferences...)
-	}
 	if entry.ToolPresentation != nil {
-		if normalized, err := entry.ToolPresentation.Normalize(); err == nil {
-			meta.ToolPresentation = &normalized
+		if n, err := entry.ToolPresentation.Normalize(); err == nil {
+			meta.ToolPresentation = &n
 		}
 	}
 	if meta.isEmpty() {
@@ -313,94 +301,75 @@ func cloneItemMetadata(in *ItemMetadata) *ItemMetadata {
 		return nil
 	}
 	copied := *in
-	if len(in.RunPath) > 0 {
-		copied.RunPath = append([]string(nil), in.RunPath...)
-	}
-	if len(in.UserReferences) > 0 {
-		copied.UserReferences = append([]appsvc.AgentSessionUserMessageReference(nil), in.UserReferences...)
-	}
-	if len(in.Attachments) > 0 {
-		copied.Attachments = append([]agentattachment.Descriptor(nil), in.Attachments...)
-	}
+	copied.RunPath, copied.UserReferences, copied.Attachments = slices.Clone(in.RunPath), slices.Clone(in.UserReferences), slices.Clone(in.Attachments)
 	if in.ToolPresentation != nil {
-		tp := *in.ToolPresentation
-		copied.ToolPresentation = &tp
+		copied.ToolPresentation = new(*in.ToolPresentation)
 	}
 	if in.TurnVersionIndex != nil {
-		v := *in.TurnVersionIndex
-		copied.TurnVersionIndex = &v
+		copied.TurnVersionIndex = new(*in.TurnVersionIndex)
 	}
 	return &copied
 }
 
-func setIfPosInt(m map[string]any, k string, v int) {
-	if v > 0 {
-		m[k] = v
+func entryPayload(e appsvc.AgentSessionHistoryEntry) map[string]any {
+	p := map[string]any{
+		"type": e.Type, "id": e.ID, "role": e.Role, "content": e.Content,
+		"name": e.Name, "args": e.Args, "status": e.Status, "result": e.Result, "created_at": formatEntryTime(e),
 	}
-}
-
-func setIfPosFloat(m map[string]any, k string, v float64) {
-	if v > 0 {
-		m[k] = v
-	}
-}
-
-func entryPayload(entry appsvc.AgentSessionHistoryEntry) map[string]any {
-	payload := map[string]any{
-		"type": entry.Type, "id": entry.ID, "role": entry.Role, "content": entry.Content,
-		"name": entry.Name, "args": entry.Args, "status": entry.Status, "result": entry.Result, "created_at": formatEntryTime(entry),
-	}
-	if entry.Role == "context_compaction" {
-		payload["phase"], payload["runtime_managed"] = entry.Phase, entry.RuntimeManaged
-		setIfPosInt(payload, "tokens_before", entry.TokensBefore)
-		setIfPosInt(payload, "tokens_after", entry.TokensAfter)
-		setIfPosInt(payload, "projected_tokens_before", entry.ProjectedTokensBefore)
-		setIfPosInt(payload, "projected_tokens_after", entry.ProjectedTokensAfter)
-		setIfPosInt(payload, "reserved_completion_tokens", entry.ReservedCompletionTokens)
-		setIfPosInt(payload, "reserved_tool_result_tokens", entry.ReservedToolResultTokens)
-		setIfPosInt(payload, "context_window_tokens", entry.ContextWindowTokens)
-		setIfPosFloat(payload, "threshold", entry.Threshold)
-		setIfPosFloat(payload, "target_ratio", entry.TargetRatio)
-		setIfPosInt(payload, "revision", entry.CompactionRevision)
-		setIfPosInt(payload, "source_message_count", entry.SourceMessageCount)
-		setIfPosInt(payload, "message_count_before", entry.MessageCountBefore)
-		setIfPosInt(payload, "message_count_after", entry.MessageCountAfter)
-		if entry.CompactionReason != "" {
-			payload["reason"] = entry.CompactionReason
+	putInts := func(vals map[string]int) {
+		for k, v := range vals {
+			if v > 0 {
+				p[k] = v
+			}
 		}
 	}
-	if entry.Role == "execution_summary" {
-		payload["run_id"], payload["run_started_at"], payload["run_finished_at"] = entry.RunID, entry.RunStartedAt, entry.RunFinishedAt
-		payload["duration_ms"], payload["run_status"] = entry.DurationMS, entry.RunStatus
-	}
-	if entry.Illustration != nil {
-		payload["illustration"] = entry.Illustration
-	}
-	if entry.ToolPresentation != nil {
-		if p, err := entry.ToolPresentation.Normalize(); err == nil {
-			payload["tool_presentation"] = p
+	putPos := func(k string, v float64) {
+		if v > 0 {
+			p[k] = v
 		}
 	}
-	setIfPosInt(payload, "prompt_tokens", entry.PromptTokens)
-	setIfPosInt(payload, "cached_prompt_tokens", entry.CachedPromptTokens)
-	setIfPosInt(payload, "cache_write_prompt_tokens", entry.CacheWritePromptTokens)
-	setIfPosInt(payload, "uncached_prompt_tokens", entry.UncachedPromptTokens)
-	setIfPosFloat(payload, "cache_hit_rate", entry.CacheHitRate)
-	setIfPosInt(payload, "completion_tokens", entry.CompletionTokens)
-	setIfPosInt(payload, "reasoning_tokens", entry.ReasoningTokens)
-	setIfPosInt(payload, "total_tokens", entry.TotalTokens)
-	setIfPosInt(payload, "model_calls", entry.ModelCalls)
-	setIfPosInt(payload, "generated_bytes", entry.GeneratedBytes)
-	if len(entry.UsageCalls) > 0 {
-		payload["usage_calls"] = entry.UsageCalls
+	putStr := func(k, v string) {
+		if v != "" {
+			p[k] = v
+		}
 	}
-	if entry.RunID != "" {
-		payload["run_id"] = entry.RunID
+	if e.Role == "context_compaction" {
+		p["phase"], p["runtime_managed"] = e.Phase, e.RuntimeManaged
+		putInts(map[string]int{
+			"tokens_before": e.TokensBefore, "tokens_after": e.TokensAfter,
+			"projected_tokens_before": e.ProjectedTokensBefore, "projected_tokens_after": e.ProjectedTokensAfter,
+			"reserved_completion_tokens": e.ReservedCompletionTokens, "reserved_tool_result_tokens": e.ReservedToolResultTokens,
+			"context_window_tokens": e.ContextWindowTokens, "revision": e.CompactionRevision,
+			"source_message_count": e.SourceMessageCount, "message_count_before": e.MessageCountBefore, "message_count_after": e.MessageCountAfter,
+		})
+		putPos("threshold", e.Threshold)
+		putPos("target_ratio", e.TargetRatio)
+		putStr("reason", e.CompactionReason)
 	}
-	if entry.AgentKind != "" {
-		payload["agent_kind"] = entry.AgentKind
+	if e.Role == "execution_summary" {
+		p["run_id"], p["run_started_at"], p["run_finished_at"], p["duration_ms"], p["run_status"] = e.RunID, e.RunStartedAt, e.RunFinishedAt, e.DurationMS, e.RunStatus
 	}
-	return payload
+	if e.Illustration != nil {
+		p["illustration"] = e.Illustration
+	}
+	if e.ToolPresentation != nil {
+		if norm, err := e.ToolPresentation.Normalize(); err == nil {
+			p["tool_presentation"] = norm
+		}
+	}
+	putInts(map[string]int{
+		"prompt_tokens": e.PromptTokens, "cached_prompt_tokens": e.CachedPromptTokens,
+		"cache_write_prompt_tokens": e.CacheWritePromptTokens, "uncached_prompt_tokens": e.UncachedPromptTokens,
+		"completion_tokens": e.CompletionTokens, "reasoning_tokens": e.ReasoningTokens,
+		"total_tokens": e.TotalTokens, "model_calls": e.ModelCalls, "generated_bytes": e.GeneratedBytes,
+	})
+	putPos("cache_hit_rate", e.CacheHitRate)
+	if len(e.UsageCalls) > 0 {
+		p["usage_calls"] = e.UsageCalls
+	}
+	putStr("run_id", e.RunID)
+	putStr("agent_kind", e.AgentKind)
+	return p
 }
 
 func normalizeItemStatus(raw string) ItemStatus {
@@ -419,12 +388,11 @@ func normalizeItemStatus(raw string) ItemStatus {
 }
 
 func parseJSONValue(raw string) any {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
+	if raw = strings.TrimSpace(raw); raw == "" {
 		return map[string]any{}
 	}
 	var value any
-	if err := json.Unmarshal([]byte(raw), &value); err == nil {
+	if json.Unmarshal([]byte(raw), &value) == nil {
 		return value
 	}
 	return raw
@@ -438,20 +406,17 @@ func toMap(value any) map[string]any {
 		return maps.Clone(m)
 	}
 	raw, err := json.Marshal(value)
-	if err != nil {
-		return map[string]any{}
-	}
 	var out map[string]any
-	if err := json.Unmarshal(raw, &out); err != nil || out == nil {
+	if err != nil || json.Unmarshal(raw, &out) != nil || out == nil {
 		return map[string]any{}
 	}
 	return out
 }
 
 func firstNonEmpty(values ...string) string {
-	for _, value := range values {
-		if strings.TrimSpace(value) != "" {
-			return value
+	for _, v := range values {
+		if strings.TrimSpace(v) != "" {
+			return v
 		}
 	}
 	return ""

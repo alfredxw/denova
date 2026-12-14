@@ -22,80 +22,72 @@ import (
 
 var ErrDisabled = errors.New("local statistics are disabled")
 
-type Project struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
-}
-
-type WritingProject struct {
-	Project
-	Words     int64 `json:"words"`
-	Chapters  int   `json:"chapters"`
-	Confirmed int   `json:"confirmed"`
-}
-
-type WritingDay struct {
-	Date  string `json:"date"`
-	Delta *int64 `json:"delta"`
-}
-
-type GameStory struct {
-	ID             string `json:"id"`
-	ProjectID      string `json:"project_id"`
-	Name           string `json:"name"`
-	Turns          int    `json:"turns"`
-	ActiveDays     int    `json:"active_days"`
-	LastActiveDate string `json:"last_active_date"`
-	NewBranches    int    `json:"new_branches"`
-}
-
-type GameDay struct {
-	Date  string `json:"date"`
-	Turns int    `json:"turns"`
-}
-
-type GameReport struct {
-	Stories     []GameStory `json:"stories"`
-	Days        []GameDay   `json:"days"`
-	NewBranches int         `json:"new_branches"`
-}
-
-type UsageSummary struct {
-	stats.Totals
-	LatencyP50MS *int64 `json:"latency_p50_ms"`
-	LatencyP95MS *int64 `json:"latency_p95_ms"`
-}
-
-type UsageDay struct {
-	Date string `json:"date"`
-	UsageSummary
-}
-
-type Model struct {
-	Name    string `json:"name"`
-	Runtime string `json:"runtime"`
-	UsageSummary
-}
-
-type Report struct {
-	Projects []Project  `json:"projects"`
-	Game     GameReport `json:"game"`
-	Writing  struct {
-		Projects []WritingProject `json:"projects"`
-		Days     []WritingDay     `json:"days"`
-	} `json:"writing"`
-	Usage struct {
-		Totals UsageSummary `json:"totals"`
-		Days   []UsageDay   `json:"days"`
-		Models []Model      `json:"models"`
-	} `json:"usage"`
-	Issues int `json:"issues"`
-}
-
-type usageAccumulator struct {
-	totals    stats.Totals
-	durations []int64
-}
+type (
+	Project struct {
+		ID   string `json:"id"`
+		Name string `json:"name"`
+	}
+	WritingProject struct {
+		Project
+		Words     int64 `json:"words"`
+		Chapters  int   `json:"chapters"`
+		Confirmed int   `json:"confirmed"`
+	}
+	WritingDay struct {
+		Date  string `json:"date"`
+		Delta *int64 `json:"delta"`
+	}
+	GameStory struct {
+		ID             string `json:"id"`
+		ProjectID      string `json:"project_id"`
+		Name           string `json:"name"`
+		Turns          int    `json:"turns"`
+		ActiveDays     int    `json:"active_days"`
+		LastActiveDate string `json:"last_active_date"`
+		NewBranches    int    `json:"new_branches"`
+	}
+	GameDay struct {
+		Date  string `json:"date"`
+		Turns int    `json:"turns"`
+	}
+	GameReport struct {
+		Stories     []GameStory `json:"stories"`
+		Days        []GameDay   `json:"days"`
+		NewBranches int         `json:"new_branches"`
+	}
+	UsageSummary struct {
+		stats.Totals
+		LatencyP50MS *int64 `json:"latency_p50_ms"`
+		LatencyP95MS *int64 `json:"latency_p95_ms"`
+	}
+	UsageDay struct {
+		Date string `json:"date"`
+		UsageSummary
+	}
+	Model struct {
+		Name    string `json:"name"`
+		Runtime string `json:"runtime"`
+		UsageSummary
+	}
+	Report struct {
+		Projects []Project  `json:"projects"`
+		Game     GameReport `json:"game"`
+		Writing  struct {
+			Projects []WritingProject `json:"projects"`
+			Days     []WritingDay     `json:"days"`
+		} `json:"writing"`
+		Usage struct {
+			Totals UsageSummary `json:"totals"`
+			Days   []UsageDay   `json:"days"`
+			Models []Model      `json:"models"`
+		} `json:"usage"`
+		Issues int `json:"issues"`
+	}
+	usageAccumulator struct {
+		totals    stats.Totals
+		durations []int64
+	}
+)
 
 func (u *usageAccumulator) add(call stats.Call) {
 	u.totals.Add(call)
@@ -110,8 +102,7 @@ func (u *usageAccumulator) summary() UsageSummary {
 		return res
 	}
 	slices.Sort(u.durations)
-	p50 := u.durations[int(math.Ceil(float64(len(u.durations))*0.50))-1]
-	p95 := u.durations[int(math.Ceil(float64(len(u.durations))*0.95))-1]
+	p50, p95 := u.durations[int(math.Ceil(float64(len(u.durations))*0.50))-1], u.durations[int(math.Ceil(float64(len(u.durations))*0.95))-1]
 	res.LatencyP50MS, res.LatencyP95MS = &p50, &p95
 	return res
 }
@@ -126,24 +117,19 @@ const (
 
 // Service coalesces ephemeral invalidations into saved-state observations.
 type Service struct {
-	registry      *project.Registry
-	books         *projectbook.Service
-	mu            sync.Mutex
-	pending       map[string]bool
-	closed        bool
-	wake          chan struct{}
-	stop          chan struct{}
-	done          chan struct{}
-	drainMu       sync.Mutex
-	observationMu sync.Mutex
-	baselines     map[string]int64
+	registry               *project.Registry
+	books                  *projectbook.Service
+	mu, drainMu, observeMu sync.Mutex
+	pending                map[string]bool
+	closed                 bool
+	wake, stop, done       chan struct{}
+	baselines              map[string]int64
 }
 
 func New(registry *project.Registry, books *projectbook.Service) *Service {
 	s := &Service{
-		registry: registry, books: books, pending: make(map[string]bool),
-		wake: make(chan struct{}, 1), stop: make(chan struct{}), done: make(chan struct{}),
-		baselines: make(map[string]int64),
+		registry: registry, books: books, pending: map[string]bool{},
+		wake: make(chan struct{}, 1), stop: make(chan struct{}), done: make(chan struct{}), baselines: map[string]int64{},
 	}
 	go s.run()
 	return s
@@ -162,8 +148,8 @@ func (s *Service) Queue(event filewatch.Event) {
 func (s *Service) SetEnabled(enabled bool) {
 	s.drainMu.Lock()
 	defer s.drainMu.Unlock()
-	s.observationMu.Lock()
-	defer s.observationMu.Unlock()
+	s.observeMu.Lock()
+	defer s.observeMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !stats.SetEnabled(enabled) {
@@ -208,8 +194,8 @@ func (s *Service) signalWake() {
 func (s *Service) run() {
 	defer close(s.done)
 	defer func() {
-		if value := recover(); value != nil {
-			slog.Error("Statistics observer panic recovered", "error", value)
+		if v := recover(); v != nil {
+			slog.Error("Statistics observer panic recovered", "error", v)
 		}
 	}()
 	for {
@@ -228,7 +214,7 @@ func (s *Service) drain() {
 	defer s.drainMu.Unlock()
 	s.mu.Lock()
 	pending := s.pending
-	s.pending = make(map[string]bool)
+	s.pending = map[string]bool{}
 	s.mu.Unlock()
 	for id, reset := range pending {
 		rec, layout, err := s.registry.Resolve(id, true)
@@ -246,8 +232,8 @@ func (s *Service) drain() {
 }
 
 func (s *Service) observe(ctx context.Context, record project.Record, layout project.Layout, mode observationMode) (book.WorkspaceSummary, error) {
-	s.observationMu.Lock()
-	defer s.observationMu.Unlock()
+	s.observeMu.Lock()
+	defer s.observeMu.Unlock()
 	if !stats.Enabled() {
 		return book.WorkspaceSummary{}, ErrDisabled
 	}
@@ -300,7 +286,7 @@ func (s *Service) Query(ctx context.Context, projectID string, days int, locatio
 	var usage usageAccumulator
 	usageDays := make([]usageAccumulator, days)
 	type modelKey struct{ name, runtime string }
-	models := make(map[modelKey]*usageAccumulator)
+	models := map[modelKey]*usageAccumulator{}
 	for _, rec := range records {
 		if !stats.Enabled() {
 			return Report{}, ErrDisabled
@@ -321,7 +307,7 @@ func (s *Service) Query(ctx context.Context, projectID string, days int, locatio
 			if summary, err := s.observe(ctx, rec, layout, snapshotOnly); err != nil {
 				report.Issues++
 			} else {
-				item := WritingProject{Project: Project{ID: rec.ID, Name: rec.Name}, Words: int64(summary.TotalWords), Chapters: summary.ChapterCount}
+				item := WritingProject{Project: Project{rec.ID, rec.Name}, Words: int64(summary.TotalWords), Chapters: summary.ChapterCount}
 				for _, ch := range summary.Chapters {
 					if ch.Confirmed {
 						item.Confirmed++
@@ -367,7 +353,7 @@ func (s *Service) Query(ctx context.Context, projectID string, days int, locatio
 		report.Usage.Days[i].UsageSummary = usageDays[i].summary()
 	}
 	for key, m := range models {
-		report.Usage.Models = append(report.Usage.Models, Model{Name: key.name, Runtime: key.runtime, UsageSummary: m.summary()})
+		report.Usage.Models = append(report.Usage.Models, Model{key.name, key.runtime, m.summary()})
 	}
 	if err := ctx.Err(); err != nil {
 		return report, err
@@ -413,12 +399,11 @@ func (r *Report) readGame(ctx context.Context, record project.Record, layout pro
 		if act.Story.Preview {
 			continue
 		}
-		item := GameStory{ID: act.Story.ID, ProjectID: record.ID, Name: act.Story.Title, Turns: len(act.TurnTimes), NewBranches: act.NewBranches}
-		activeDays := make(map[string]struct{})
+		item, activeDays := GameStory{ID: act.Story.ID, ProjectID: record.ID, Name: act.Story.Title, Turns: len(act.TurnTimes), NewBranches: act.NewBranches}, map[string]bool{}
 		r.Game.NewBranches += act.NewBranches
 		for _, at := range act.TurnTimes {
 			date := at.In(from.Location()).Format(time.DateOnly)
-			activeDays[date] = struct{}{}
+			activeDays[date] = true
 			if date > item.LastActiveDate {
 				item.LastActiveDate = date
 			}

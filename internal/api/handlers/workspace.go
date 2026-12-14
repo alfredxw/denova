@@ -38,7 +38,7 @@ func (h *Handlers) registerWorkspaceRoutes(api, projects *route.RouterGroup, loc
 	})
 	api.GET("/workspace/current", func(_ context.Context, c *app.RequestContext) {
 		hasState, _ := h.app.Status()
-		writeJSON(c, 200, map[string]any{"workspace": h.app.Workspace(), "project_id": h.app.ProjectID(), "has_state": hasState})
+		c.JSON(200, map[string]any{"workspace": h.app.Workspace(), "project_id": h.app.ProjectID(), "has_state": hasState})
 	})
 	api.POST("/host/dialogs/directory", local, func(ctx context.Context, c *app.RequestContext) {
 		if req, ok := bindJSON[struct {
@@ -49,14 +49,14 @@ func (h *Handlers) registerWorkspaceRoutes(api, projects *route.RouterGroup, loc
 			}); err != nil {
 				writeHostDialogError(ctx, c, err, "api.hostDialog.unavailable", "api.hostDialog.failed")
 			} else {
-				writeJSON(c, 200, sel)
+				c.JSON(200, sel)
 			}
 		}
 	})
 	api.POST("/autosave-conflicts", func(ctx context.Context, c *app.RequestContext) {
 		if input, ok := bindJSON[autosave.Input](c, "detail:"); ok {
 			if res, err := h.app.RecordAutosaveConflict(ctx, input); err == nil {
-				writeJSON(c, 201, map[string]string{"id": res.Record.ID, "path": res.Path})
+				c.JSON(201, map[string]string{"id": res.Record.ID, "path": res.Path})
 			} else if errors.Is(err, autosave.ErrInvalidInput) {
 				writeErrorKey(c, 400, "api.common.invalidRequestWithDetail", "detail", err.Error())
 			} else {
@@ -90,7 +90,7 @@ func (h *Handlers) registerWorkspaceRoutes(api, projects *route.RouterGroup, loc
 		}); err != nil {
 			writeCommentError(c, err)
 		} else {
-			writeJSON(c, 200, map[string]any{"project_id": s.ProjectID, "workspace": ws, "comments": items})
+			c.JSON(200, map[string]any{"project_id": s.ProjectID, "workspace": ws, "comments": items})
 		}
 	}))
 	cm.POST("", scopedBind("detail:", func(ctx context.Context, c *app.RequestContext, s projectdomain.Layout, req comments.AddRequest) {
@@ -162,7 +162,7 @@ func (h *Handlers) handleWorkspaceSearch(ctx context.Context, c *app.RequestCont
 	if limit, ok := queryInt(c, "limit", book.DefaultSearchLimit, 0, 0, false, "api.workspace.limitInvalid"); ok {
 		opts := book.SearchOptions{Regex: isTruthyQueryFlag(c.Query("regex")), TextMentions: isTruthyQueryFlag(c.Query("text_mentions"))}
 		if results, err := h.app.SearchProjectWorkspace(ctx, scope.ProjectID, c.Query("q"), limit, opts); err == nil {
-			writeJSON(c, 200, map[string]any{"results": results})
+			c.JSON(200, map[string]any{"results": results})
 		} else if errors.Is(err, book.ErrInvalidSearchRegex) {
 			writeErrorKey(c, 400, "api.workspace.invalidRegex", "detail", err.Error())
 		} else {
@@ -179,7 +179,7 @@ func (h *Handlers) handleWorkspaceReplace(ctx context.Context, c *app.RequestCon
 	}
 	res, err := h.app.ReplaceProjectWorkspace(ctx, scope.ProjectID, req)
 	if err == nil {
-		writeJSON(c, 200, res)
+		c.JSON(200, res)
 		return
 	}
 	var fsErr *workspacefs.Error
@@ -199,37 +199,30 @@ func (h *Handlers) handleProjectFileEvents(ctx context.Context, c *app.RequestCo
 	if err != nil {
 		slog.WarnContext(ctx, "[filewatch-sse] Project watcher unavailable", "project_id", scope.ProjectID, "workspace", scope.ContentRoot, "error", err)
 	}
-	pid, ws, writer := scope.ProjectID, scope.ContentRoot, sse.NewSubscriptionStream(ctx, c, unsubscribe)
-	go func() {
+	pid, ws := scope.ProjectID, scope.ContentRoot
+	startSSE(ctx, c, unsubscribe, func(_ io.Writer, r any) {
+		slog.ErrorContext(ctx, fmt.Sprintf("[filewatch-sse] stream panic recovered project_id=%q workspace=%q err=%v", pid, ws, r))
+	}, func(w io.Writer) {
 		heartbeat := time.NewTicker(sse.HeartbeatInterval)
-		defer func() {
-			heartbeat.Stop()
-			if r := recover(); r != nil {
-				slog.ErrorContext(ctx, fmt.Sprintf("[filewatch-sse] stream panic recovered project_id=%q workspace=%q err=%v", pid, ws, r))
-			}
-			_ = writer.Close()
-		}()
+		defer heartbeat.Stop()
 		slog.InfoContext(ctx, fmt.Sprintf("[filewatch-sse] stream connected project_id=%q workspace=%q", pid, ws))
 		for {
 			select {
 			case ev, ok := <-events:
-				if !ok || writeProjectFileEvent(writer, ev) != nil {
+				if !ok || writeProjectFileEvent(w, ev) != nil {
 					return
 				}
 			case <-heartbeat.C:
-				if sse.WriteHeartbeat(writer) != nil {
+				if sse.WriteHeartbeat(w) != nil {
 					return
 				}
 			}
 		}
-	}()
+	})
 }
 
 func writeProjectFileEvent(writer io.Writer, event filewatch.Event) error {
-	if err := writeSSE(writer, "workspace-change", event); err != nil {
-		return fmt.Errorf("write Project file event: %w", err)
-	}
-	return nil
+	return writeSSE(writer, "workspace-change", event)
 }
 
 func (h *Handlers) handleProjectFileTreeResolve(ctx context.Context, c *app.RequestContext, scope projectdomain.Layout) {
@@ -244,7 +237,7 @@ func (h *Handlers) handleProjectFileTreeResolve(ctx context.Context, c *app.Requ
 				resp.Results[i].Error = projectFileCodeMessage(c, resp.Results[i].Code, resp.Results[i].Error, treeResolveMessageKeys, "api.projectFiles.resolveFailed")
 			}
 		}
-		writeJSON(c, 200, resp)
+		c.JSON(200, resp)
 	}
 }
 
@@ -254,14 +247,14 @@ func (h *Handlers) handleProjectFileRead(ctx context.Context, c *app.RequestCont
 		if doc, err := h.app.ProjectFiles().ReadFile(ctx, scope.ProjectID, p); err != nil {
 			var fsErr *workspacefs.Error
 			if optional && (os.IsNotExist(err) || (errors.As(err, &fsErr) && fsErr.Code == workspacefs.ErrorCodeNotFound)) {
-				writeJSON(c, 200, map[string]any{"project_id": scope.ProjectID, "path": p, "found": false})
+				c.JSON(200, map[string]any{"project_id": scope.ProjectID, "path": p, "found": false})
 			} else {
 				writeProjectFilesError(c, err, "api.projectFiles.readFailed")
 			}
 		} else if optional {
-			writeJSON(c, 200, map[string]any{"project_id": doc.ProjectID, "path": doc.Path, "found": true, "document": doc})
+			c.JSON(200, map[string]any{"project_id": doc.ProjectID, "path": doc.Path, "found": true, "document": doc})
 		} else {
-			writeJSON(c, 200, doc)
+			c.JSON(200, doc)
 		}
 	}
 }
@@ -300,7 +293,7 @@ func (h *Handlers) handleProjectFileSave(ctx context.Context, c *app.RequestCont
 		if res.Changed && scope.Type == projectdomain.TypeBook && strings.HasPrefix(res.Path, "chapters/") && strings.HasSuffix(strings.ToLower(res.Path), ".md") {
 			h.app.Analytics().ContentEdited()
 		}
-		writeJSON(c, 200, map[string]any{"project_id": res.ProjectID, "path": res.Path, "revision": res.Revision, "changed": res.Changed, "message": messageKey(c, "api.projectFiles.saved")})
+		c.JSON(200, map[string]any{"project_id": res.ProjectID, "path": res.Path, "revision": res.Revision, "changed": res.Changed, "message": messageKey(c, "api.projectFiles.saved")})
 	}
 }
 
@@ -320,7 +313,7 @@ func (h *Handlers) handleProjectFileOperations(ctx context.Context, c *app.Reque
 				items[i]["code"], items[i]["error"] = r.Code, projectFileCodeMessage(c, r.Code, r.Error, fileOpMessageKeys, "api.projectFiles.operationFailed")
 			}
 		}
-		writeJSON(c, 200, map[string]any{"project_id": scope.ProjectID, "results": items})
+		c.JSON(200, map[string]any{"project_id": scope.ProjectID, "results": items})
 	}
 }
 
@@ -359,7 +352,7 @@ func writeProjectFilesError(c *app.RequestContext, err error, fallbackKey string
 			msg = messageKey(c, "api.workspace.fileRevisionConflict")
 		}
 	}
-	writeJSON(c, status, agentRuntimeErrorResponse{msg, code, details})
+	c.JSON(status, agentRuntimeErrorResponse{msg, code, details})
 }
 
 func writeHostDialogError(ctx context.Context, c *app.RequestContext, err error, unavailKey, failKey string) {
@@ -380,7 +373,7 @@ func (h *Handlers) handleProjectFileReveal(ctx context.Context, c *app.RequestCo
 	} else if err := h.pathRevealer.RevealPath(ctx, hostPath); err != nil {
 		writeHostDialogError(ctx, c, err, "api.hostReveal.unavailable", "api.hostReveal.failed")
 	} else {
-		writeJSON(c, 200, map[string]any{"project_id": scope.ProjectID, "path": req.Path})
+		c.JSON(200, map[string]any{"project_id": scope.ProjectID, "path": req.Path})
 	}
 }
 
@@ -392,7 +385,7 @@ type snapshotRestoreRequest struct {
 func respondSnapshot[T any](c *app.RequestContext, val T, err error) {
 	switch {
 	case err == nil:
-		writeJSON(c, 200, val)
+		c.JSON(200, val)
 	case errors.Is(err, book.ErrVersionNotFound):
 		writeError(c, 404, err.Error())
 	case errors.Is(err, book.ErrVersionClean):
@@ -446,7 +439,7 @@ func (h *Handlers) mutateProjectComment(ctx context.Context, c *app.RequestConte
 	}); err != nil {
 		writeCommentError(c, err)
 	} else {
-		writeJSON(c, status, map[string]any{"project_id": scope.ProjectID, "workspace": ws, "comment": item, "comments": all})
+		c.JSON(status, map[string]any{"project_id": scope.ProjectID, "workspace": ws, "comment": item, "comments": all})
 	}
 }
 
@@ -457,7 +450,7 @@ func writeCommentError(c *app.RequestContext, err error) {
 	case errors.As(err, &cmtErr) || errors.As(err, &fsErr):
 		writeWorkspaceFSError(c, err)
 	case errors.Is(err, os.ErrNotExist):
-		writeJSON(c, 404, map[string]any{"error": err.Error(), "code": comments.ErrorCodeNotFound})
+		c.JSON(404, map[string]any{"error": err.Error(), "code": comments.ErrorCodeNotFound})
 	default:
 		writeErrorKey(c, 400, "api.projectBook.reviewFailed", "detail", err.Error())
 	}

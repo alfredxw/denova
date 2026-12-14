@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"denova/internal/book"
@@ -26,10 +27,12 @@ import (
 	workspacefs "denova/internal/workspace/fs"
 )
 
-type EntryType string
-type DirectoryChildrenState string
-type DocumentKind string
-type OperationKind string
+type (
+	EntryType              string
+	DirectoryChildrenState string
+	DocumentKind           string
+	OperationKind          string
+)
 
 const (
 	EntryFile                 EntryType              = "file"
@@ -45,153 +48,138 @@ const (
 	OperationCopy             OperationKind          = "copy"
 	OperationMove             OperationKind          = "move"
 
-	maxAssetBytes = lore.MaxMaterialUploadBytes
-	// DefaultTreeEntryLimit sits above ordinary creator projects to bound
-	// response size without forcing repeated round trips for normal trees.
+	maxAssetBytes            = lore.MaxMaterialUploadBytes
 	DefaultTreeEntryLimit    = 100_000
 	MaximumTreeEntryLimit    = 1_000_000
 	maximumTreeResolveTarget = 256
 	maximumResolvedDirChain  = 64
 )
 
-type Entry struct {
-	Name    string    `json:"name"`
-	Path    string    `json:"path"`
-	Type    EntryType `json:"type"`
-	Ignored bool      `json:"ignored,omitempty"`
-	Symlink bool      `json:"symlink,omitempty"`
-}
+var (
+	ErrVersionsUnsupported = errors.New("project does not support versions")
+	errSymlinkMutation     = errors.New("project file operations do not follow symbolic links")
+)
 
-type DirectoryPage struct {
-	Path          string                 `json:"path"`
-	Revision      string                 `json:"revision"`
-	Entries       []Entry                `json:"entries"`
-	ChildrenState DirectoryChildrenState `json:"children_state"`
-	Continuation  string                 `json:"continuation,omitempty"`
-}
-
-type TreeResolveTarget struct {
-	ID     string `json:"id,omitempty"`
-	Path   string `json:"path"`
-	Cursor string `json:"cursor,omitempty"`
-}
-
-type TreeResolveRequest struct {
-	Targets                      []TreeResolveTarget `json:"targets"`
-	IncludeIgnored               bool                `json:"include_ignored,omitempty"`
-	FollowSingleChildDirectories bool                `json:"follow_single_child_directories,omitempty"`
-	Recursive                    bool                `json:"recursive,omitempty"`
-	EntryBudget                  int                 `json:"entry_budget,omitempty"`
-}
-
-type TreeResolveResult struct {
-	ID          string          `json:"id,omitempty"`
-	Path        string          `json:"path"`
-	OK          bool            `json:"ok"`
-	Directories []DirectoryPage `json:"directories,omitempty"`
-	Code        string          `json:"code,omitempty"`
-	Error       string          `json:"error,omitempty"`
-}
-
-type TreeResolveResponse struct {
-	ProjectID string              `json:"project_id"`
-	Results   []TreeResolveResult `json:"results"`
-}
-
-type Document struct {
-	ProjectID string       `json:"project_id"`
-	Path      string       `json:"path"`
-	Content   string       `json:"content,omitempty"`
-	Revision  string       `json:"revision"`
-	Kind      DocumentKind `json:"kind"`
-	MIMEType  string       `json:"mime_type"`
-	Size      int          `json:"size"`
-	Editable  bool         `json:"editable"`
-}
-
-type SaveRequest struct {
-	Path         string `json:"path"`
-	Content      string `json:"content"`
-	BaseRevision string `json:"base_revision"`
-}
-
-type SaveResult struct {
-	ProjectID string `json:"project_id"`
-	Path      string `json:"path"`
-	Revision  string `json:"revision"`
-	Changed   bool   `json:"changed"`
-}
-
-type Operation struct {
-	ID      string        `json:"id,omitempty"`
-	Kind    OperationKind `json:"kind"`
-	Path    string        `json:"path"`
-	Type    string        `json:"type,omitempty"`
-	Content string        `json:"content,omitempty"`
-	NewName string        `json:"new_name,omitempty"`
-	To      string        `json:"to,omitempty"`
-}
-
-type OperationResult struct {
-	ID    string        `json:"id,omitempty"`
-	Kind  OperationKind `json:"kind"`
-	OK    bool          `json:"ok"`
-	Path  string        `json:"path,omitempty"`
-	Code  string        `json:"code,omitempty"`
-	Error string        `json:"error,omitempty"`
-}
-
-type ReplaceRequest struct {
-	Query       string
-	Replacement string
-	Regex       bool
-}
-
-type ReplaceResult struct {
-	ProjectID         string                   `json:"project_id"`
-	Workspace         string                   `json:"workspace"`
-	Files             []book.ReplaceFileResult `json:"files"`
-	TotalReplacements int                      `json:"total_replacements"`
-	Skipped           []string                 `json:"skipped"`
-}
-
-type Service struct {
-	registry           *projectdomain.Registry
-	versioningProvider MutationVersioningProvider
-	treeEntryLimit     int
-	versions           bookVersioningCache
-}
-
-type ServiceOption func(*Service)
+type (
+	Entry struct {
+		Name    string    `json:"name"`
+		Path    string    `json:"path"`
+		Type    EntryType `json:"type"`
+		Ignored bool      `json:"ignored,omitempty"`
+		Symlink bool      `json:"symlink,omitempty"`
+	}
+	DirectoryPage struct {
+		Path          string                 `json:"path"`
+		Revision      string                 `json:"revision"`
+		Entries       []Entry                `json:"entries"`
+		ChildrenState DirectoryChildrenState `json:"children_state"`
+		Continuation  string                 `json:"continuation,omitempty"`
+	}
+	TreeResolveTarget struct {
+		ID     string `json:"id,omitempty"`
+		Path   string `json:"path"`
+		Cursor string `json:"cursor,omitempty"`
+	}
+	TreeResolveRequest struct {
+		Targets                      []TreeResolveTarget `json:"targets"`
+		IncludeIgnored               bool                `json:"include_ignored,omitempty"`
+		FollowSingleChildDirectories bool                `json:"follow_single_child_directories,omitempty"`
+		Recursive                    bool                `json:"recursive,omitempty"`
+		EntryBudget                  int                 `json:"entry_budget,omitempty"`
+	}
+	TreeResolveResult struct {
+		ID          string          `json:"id,omitempty"`
+		Path        string          `json:"path"`
+		OK          bool            `json:"ok"`
+		Directories []DirectoryPage `json:"directories,omitempty"`
+		Code        string          `json:"code,omitempty"`
+		Error       string          `json:"error,omitempty"`
+	}
+	TreeResolveResponse struct {
+		ProjectID string              `json:"project_id"`
+		Results   []TreeResolveResult `json:"results"`
+	}
+	Document struct {
+		ProjectID string       `json:"project_id"`
+		Path      string       `json:"path"`
+		Content   string       `json:"content,omitempty"`
+		Revision  string       `json:"revision"`
+		Kind      DocumentKind `json:"kind"`
+		MIMEType  string       `json:"mime_type"`
+		Size      int          `json:"size"`
+		Editable  bool         `json:"editable"`
+	}
+	SaveRequest struct {
+		Path         string `json:"path"`
+		Content      string `json:"content"`
+		BaseRevision string `json:"base_revision"`
+	}
+	SaveResult struct {
+		ProjectID string `json:"project_id"`
+		Path      string `json:"path"`
+		Revision  string `json:"revision"`
+		Changed   bool   `json:"changed"`
+	}
+	Operation struct {
+		ID      string        `json:"id,omitempty"`
+		Kind    OperationKind `json:"kind"`
+		Path    string        `json:"path"`
+		Type    string        `json:"type,omitempty"`
+		Content string        `json:"content,omitempty"`
+		NewName string        `json:"new_name,omitempty"`
+		To      string        `json:"to,omitempty"`
+	}
+	OperationResult struct {
+		ID    string        `json:"id,omitempty"`
+		Kind  OperationKind `json:"kind"`
+		OK    bool          `json:"ok"`
+		Path  string        `json:"path,omitempty"`
+		Code  string        `json:"code,omitempty"`
+		Error string        `json:"error,omitempty"`
+	}
+	ReplaceRequest struct {
+		Query       string
+		Replacement string
+		Regex       bool
+	}
+	ReplaceResult struct {
+		ProjectID         string                   `json:"project_id"`
+		Workspace         string                   `json:"workspace"`
+		Files             []book.ReplaceFileResult `json:"files"`
+		TotalReplacements int                      `json:"total_replacements"`
+		Skipped           []string                 `json:"skipped"`
+	}
+	MutationVersioning struct {
+		Service  *book.VersionService
+		Settings book.VersionAutoSettings
+	}
+	MutationVersioningProvider interface {
+		ProjectFileMutationVersioning(projectID, workspace, stateRoot string) MutationVersioning
+	}
+	VersionResources struct {
+		ProjectID, Workspace, StateRoot string
+		Files                           *book.Service
+		VersionService                  *book.VersionService
+		Settings                        book.VersionAutoSettings
+	}
+	ServiceOption func(*Service)
+	Service       struct {
+		registry           *projectdomain.Registry
+		versioningProvider MutationVersioningProvider
+		treeEntryLimit     int
+		versions           bookVersioningCache
+	}
+	projectRuntime struct {
+		record projectdomain.Record
+		layout projectdomain.Layout
+		files  *book.Service
+		fs     *workspacefs.Service
+	}
+)
 
 func WithTreeEntryLimit(limit int) ServiceOption {
 	return func(s *Service) { s.treeEntryLimit = normalizeTreeEntryLimit(limit) }
 }
-
-type MutationVersioning struct {
-	Service  *book.VersionService
-	Settings book.VersionAutoSettings
-}
-
-type MutationVersioningProvider interface {
-	ProjectFileMutationVersioning(projectID, workspace, stateRoot string) MutationVersioning
-}
-
-type projectRuntime struct {
-	record projectdomain.Record
-	layout projectdomain.Layout
-	files  *book.Service
-	fs     *workspacefs.Service
-}
-
-var errSymlinkMutation = errors.New("project file operations do not follow symbolic links")
-
-type symlinkPathBoundary uint8
-
-const (
-	symlinkPathIncludesLeaf symlinkPathBoundary = iota
-	symlinkPathParentsOnly
-)
 
 func NewService(registry *projectdomain.Registry, options ...ServiceOption) *Service {
 	return NewServiceWithVersioning(registry, nil, options...)
@@ -219,17 +207,13 @@ func (s *Service) ReadFile(_ context.Context, projectID, path string) (Document,
 		return Document{}, err
 	}
 	data := []byte(content)
-	mimeType := detectMIMEType(rel, data)
-	kind, editable := DocumentText, true
+	mimeType, kind, editable := detectMIMEType(rel, data), DocumentText, true
 	if isPreviewableImageMIME(mimeType) {
 		kind, editable, content = DocumentImage, false, ""
 	} else if !utf8.Valid(data) || strings.IndexByte(content, 0) >= 0 {
 		kind, editable, content = DocumentBinary, false, ""
 	}
-	return Document{
-		ProjectID: rt.record.ID, Path: rel, Content: content, Revision: revision,
-		Kind: kind, MIMEType: mimeType, Size: len(data), Editable: editable,
-	}, nil
+	return Document{ProjectID: rt.record.ID, Path: rel, Content: content, Revision: revision, Kind: kind, MIMEType: mimeType, Size: len(data), Editable: editable}, nil
 }
 
 func (s *Service) ReadAsset(_ context.Context, projectID, path string) ([]byte, string, error) {
@@ -250,11 +234,9 @@ func (s *Service) ReadAsset(_ context.Context, projectID, path string) ([]byte, 
 		return nil, "", err
 	}
 	defer file.Close()
-	info, err := file.Stat()
-	if err != nil {
+	if info, err := file.Stat(); err != nil {
 		return nil, "", err
-	}
-	if !info.Mode().IsRegular() {
+	} else if !info.Mode().IsRegular() {
 		return nil, "", fmt.Errorf("project path %q is not a regular file", rel)
 	}
 	data, err := io.ReadAll(io.LimitReader(file, maxAssetBytes+1))
@@ -275,14 +257,13 @@ func (s *Service) ReadAsset(_ context.Context, projectID, path string) ([]byte, 
 	return data, contentType, nil
 }
 
-// ResolveHostPath converts a project-relative tree item into an existing host
-// path for an explicitly user-triggered native UI effect.
+// ResolveHostPath converts a project-relative tree item into an existing host path.
 func (s *Service) ResolveHostPath(projectID, path string) (string, error) {
 	rt, rel, err := s.resolveFile(projectID, path)
 	if err != nil {
 		return "", err
 	}
-	if err := rejectSymlinkPath(rt.layout.ContentRoot, rel, symlinkPathParentsOnly); err != nil {
+	if err := rejectSymlinkPath(rt.layout.ContentRoot, rel, false); err != nil {
 		return "", err
 	}
 	hostPath := filepath.Join(rt.layout.ContentRoot, filepath.FromSlash(rel))
@@ -307,8 +288,7 @@ func (s *Service) SaveFile(ctx context.Context, projectID string, request SaveRe
 	return SaveResult{ProjectID: rt.record.ID, Path: rel, Revision: saved.Revision, Changed: saved.Changed}, nil
 }
 
-// CreateAsset adopts an immutable media result under the same workspace lock
-// and portable path boundary as editor changes. It never replaces user content.
+// CreateAsset adopts an immutable media result without replacing user content.
 func (s *Service) CreateAsset(ctx context.Context, projectID, path string, data []byte) (SaveResult, error) {
 	rt, rel, err := s.resolveFile(projectID, path)
 	if err != nil {
@@ -320,7 +300,7 @@ func (s *Service) CreateAsset(ctx context.Context, projectID, path string, data 
 		if err := portablepath.CheckNoCollision(rt.layout.ContentRoot, rel); err != nil {
 			return err
 		}
-		if err := rejectSymlinkPath(rt.layout.ContentRoot, rel, symlinkPathIncludesLeaf); err != nil {
+		if err := rejectSymlinkPath(rt.layout.ContentRoot, rel, true); err != nil {
 			return err
 		}
 		saved, err := revisionfile.ReplaceIfRevision(ctx, fullPath, revisionfile.MissingRevision, data, revisionfile.Options{FileMode: 0600, DirectoryMode: 0700})
@@ -340,20 +320,17 @@ func (s *Service) CreateAsset(ctx context.Context, projectID, path string, data 
 	return SaveResult{ProjectID: projectID, Path: rel, Revision: revision, Changed: true}, nil
 }
 
-// ApplyOperations executes every item independently and keeps successful
-// results even when neighbours are malformed or fail on disk.
+// ApplyOperations executes each item independently so malformed neighbours do not fail valid work.
 func (s *Service) ApplyOperations(ctx context.Context, projectID string, operations []Operation) ([]OperationResult, error) {
 	rt, err := s.resolve(projectID)
 	if err != nil {
 		return nil, err
 	}
-	versioning := s.mutationVersioning(rt)
-	changed := false
+	versioning, changed := s.mutationVersioning(rt), false
 	results := make([]OperationResult, 0, len(operations))
 	for _, op := range operations {
 		res := OperationResult{ID: op.ID, Kind: op.Kind}
-		res.Path, err = s.applyOperation(ctx, rt, versioning, op)
-		if err == nil {
+		if res.Path, err = s.applyOperation(ctx, rt, versioning, op); err == nil {
 			res.OK, changed = true, true
 		} else {
 			res.Code, res.Error = operationErrorCode(err), err.Error()
@@ -376,7 +353,7 @@ func (s *Service) applyOperation(ctx context.Context, rt projectRuntime, version
 		root := rt.layout.ContentRoot
 		switch op.Kind {
 		case OperationCreate:
-			if err := rejectSymlinkPath(root, path, symlinkPathIncludesLeaf); err != nil {
+			if err := rejectSymlinkPath(root, path, true); err != nil {
 				return err
 			}
 			if op.Type != "file" && op.Type != "dir" {
@@ -384,7 +361,7 @@ func (s *Service) applyOperation(ctx context.Context, rt projectRuntime, version
 			}
 			return rt.files.Create(path, op.Type, op.Content)
 		case OperationDelete:
-			if err := rejectSymlinkPath(root, path, symlinkPathParentsOnly); err != nil {
+			if err := rejectSymlinkPath(root, path, false); err != nil {
 				return err
 			}
 			if versioning.Service != nil {
@@ -394,42 +371,37 @@ func (s *Service) applyOperation(ctx context.Context, rt projectRuntime, version
 			}
 			return rt.files.Delete(path)
 		case OperationRename:
-			if err := rejectSymlinkPath(root, path, symlinkPathParentsOnly); err != nil {
+			if err := rejectSymlinkPath(root, path, false); err != nil {
 				return err
 			}
 			if err := book.ValidateNewName(op.NewName); err != nil {
 				return err
 			}
 			target := filepath.ToSlash(filepath.Join(filepath.Dir(filepath.FromSlash(path)), op.NewName))
-			if err := rejectSymlinkPath(root, target, symlinkPathIncludesLeaf); err != nil {
+			if err := rejectSymlinkPath(root, target, true); err != nil {
 				return err
 			}
 			var renameErr error
 			resultPath, renameErr = rt.files.Rename(path, op.NewName)
 			return renameErr
 		case OperationCopy, OperationMove:
-			boundary := symlinkPathParentsOnly
-			if op.Kind == OperationCopy {
-				boundary = symlinkPathIncludesLeaf
-			}
-			if err := rejectSymlinkPath(root, path, boundary); err != nil {
+			if err := rejectSymlinkPath(root, path, op.Kind == OperationCopy); err != nil {
 				return err
 			}
 			to, err := normalizeRelativePath(op.To, false)
 			if err != nil {
 				return err
 			}
-			if err := rejectSymlinkPath(root, to, symlinkPathIncludesLeaf); err != nil {
+			if err := rejectSymlinkPath(root, to, true); err != nil {
 				return err
 			}
+			resultPath = to
 			if op.Kind == OperationCopy {
 				if err := rejectSymlinksBelow(root, path); err != nil {
 					return err
 				}
-				resultPath = to
 				return rt.files.Copy(path, to)
 			}
-			resultPath = to
 			return rt.files.Move(path, to)
 		default:
 			return fmt.Errorf("unsupported project file operation %q", op.Kind)
@@ -444,16 +416,14 @@ func (s *Service) Search(ctx context.Context, projectID, query string, limit int
 		return nil, err
 	}
 	var results []book.SearchResult
-	err = rt.fs.WithReadLock(ctx, func() error {
+	return results, rt.fs.WithReadLock(ctx, func() error {
 		var searchErr error
 		results, searchErr = book.SearchWorkspace(rt.layout.ContentRoot, query, limit, options)
 		return searchErr
 	})
-	return results, err
 }
 
-// Replace performs one Project-wide CAS replacement and creates a recoverable
-// Book version before the first visible write.
+// Replace performs one Project-wide CAS replacement and creates a recoverable version before the first write.
 func (s *Service) Replace(ctx context.Context, projectID string, request ReplaceRequest) (ReplaceResult, error) {
 	rt, err := s.resolve(projectID)
 	if err != nil {
@@ -467,36 +437,12 @@ func (s *Service) Replace(ctx context.Context, projectID string, request Replace
 	if err != nil {
 		return ReplaceResult{}, err
 	}
-	result := ReplaceResult{
-		ProjectID: rt.record.ID, Workspace: rt.layout.ContentRoot,
-		Files: []book.ReplaceFileResult{}, Skipped: []string{},
-	}
-	var hasMatch bool
-	err = rt.fs.WithReadLock(ctx, func() error {
-		var matchErr error
-		hasMatch, matchErr = projectHasReplacement(rt, replacer)
-		return matchErr
-	})
-	if err != nil || !hasMatch {
-		return result, err
-	}
-	if supportsVersions(rt.record.Type) {
-		if v := s.mutationVersioning(rt); v.Service != nil {
-			err = rt.fs.WithReadLock(ctx, func() error {
-				if _, createErr := v.Service.Create("Backup before replace all / 全局替换前自动备份", book.VersionSourceManual, v.Settings); createErr != nil && !errors.Is(createErr, book.ErrVersionClean) {
-					return createErr
-				}
-				return nil
-			})
-			if err != nil {
-				return ReplaceResult{}, fmt.Errorf("create replacement backup: %w", err)
-			}
-		}
-	}
+	result := ReplaceResult{ProjectID: rt.record.ID, Workspace: rt.layout.ContentRoot, Files: []book.ReplaceFileResult{}, Skipped: []string{}}
 	candidates, err := book.ListReplaceCandidateFiles(rt.layout.ContentRoot, rt.layout.StoreRoot)
 	if err != nil {
 		return ReplaceResult{}, err
 	}
+	backedUp := false
 	for _, path := range candidates {
 		if err := ctx.Err(); err != nil {
 			return ReplaceResult{}, err
@@ -508,6 +454,20 @@ func (s *Service) Replace(ctx context.Context, projectID string, request Replace
 		next, count := replacer.ReplaceAll(content)
 		if count == 0 || next == content {
 			continue
+		}
+		if !backedUp {
+			backedUp = true
+			if v := s.mutationVersioning(rt); v.Service != nil {
+				if err := rt.fs.WithReadLock(ctx, func() error {
+					_, createErr := v.Service.Create("Backup before replace all / 全局替换前自动备份", book.VersionSourceManual, v.Settings)
+					if errors.Is(createErr, book.ErrVersionClean) {
+						return nil
+					}
+					return createErr
+				}); err != nil {
+					return ReplaceResult{}, fmt.Errorf("create replacement backup: %w", err)
+				}
+			}
 		}
 		saved, saveErr := rt.fs.SaveFile(ctx, path, next, revision)
 		if saveErr != nil {
@@ -530,29 +490,197 @@ func (s *Service) Replace(ctx context.Context, projectID string, request Replace
 	return result, nil
 }
 
-func projectHasReplacement(rt projectRuntime, replacer *book.Replacer) (bool, error) {
-	candidates, err := book.ListReplaceCandidateFiles(rt.layout.ContentRoot, rt.layout.StoreRoot)
+func (s *Service) ProjectVersions(projectID string) (VersionResources, error) {
+	if s == nil {
+		return VersionResources{}, fmt.Errorf("project-file service is unavailable")
+	}
+	rt, err := s.resolve(projectID)
 	if err != nil {
-		return false, err
+		return VersionResources{}, err
 	}
-	for _, path := range candidates {
-		data, readErr := os.ReadFile(filepath.Join(rt.layout.ContentRoot, filepath.FromSlash(path)))
-		if readErr != nil || !book.IsSearchableContent(data) {
-			continue
-		}
-		if next, count := replacer.ReplaceAll(string(data)); count > 0 && next != string(data) {
-			return true, nil
+	if !supportsVersions(rt.record.Type) {
+		return VersionResources{}, ErrVersionsUnsupported
+	}
+	v := s.mutationVersioning(rt)
+	if v.Service == nil {
+		return VersionResources{}, fmt.Errorf("Project version service is unavailable")
+	}
+	return VersionResources{rt.record.ID, rt.layout.ContentRoot, rt.layout.StoreRoot, rt.files, v.Service, v.Settings}, nil
+}
+
+func withVersionOp[T any](s *Service, ctx context.Context, projectID string, mode int, fn func(VersionResources) (T, error)) (T, error) {
+	var zero T
+	res, err := s.ProjectVersions(projectID)
+	if err != nil {
+		return zero, err
+	}
+	if mode == 0 {
+		return fn(res)
+	}
+	fsSvc, err := workspacefs.ForWorkspaceAt(res.Workspace, res.StateRoot)
+	if err != nil {
+		return zero, err
+	}
+	var out T
+	lock := fsSvc.WithReadLock
+	if mode > 0 {
+		lock = fsSvc.WithWriteLock
+	}
+	err = lock(ctx, func() error { var callErr error; out, callErr = fn(res); return callErr })
+	if err == nil && mode > 0 {
+		res.VersionService.ScheduleAutoVersion(res.Settings)
+	}
+	return out, err
+}
+
+func (s *Service) VersionStatus(ctx context.Context, projectID string) (book.VersionStatus, error) {
+	return withVersionOp(s, ctx, projectID, -1, func(r VersionResources) (book.VersionStatus, error) { return r.VersionService.Status(ctx, r.Settings) })
+}
+func (s *Service) ListSnapshots(projectID string, filter book.SnapshotFilter) ([]book.VersionEntry, error) {
+	return withVersionOp(s, context.Background(), projectID, 0, func(r VersionResources) ([]book.VersionEntry, error) { return r.VersionService.ListSnapshots(filter) })
+}
+func (s *Service) DismissSnapshot(projectID, id string) (book.VersionEntry, error) {
+	return withVersionOp(s, context.Background(), projectID, 0, func(r VersionResources) (book.VersionEntry, error) { return r.VersionService.DismissSnapshot(id) })
+}
+func (s *Service) VersionHistory(projectID string, limit int) ([]book.VersionEntry, error) {
+	return withVersionOp(s, context.Background(), projectID, 0, func(r VersionResources) ([]book.VersionEntry, error) { return r.VersionService.History(limit) })
+}
+func (s *Service) UndoTurn(ctx context.Context, projectID, id string, paths []string) (book.VersionRestoreResult, error) {
+	return withVersionOp(s, ctx, projectID, 1, func(r VersionResources) (book.VersionRestoreResult, error) {
+		return r.VersionService.UndoTurn(id, paths, r.Settings)
+	})
+}
+func (s *Service) CreateVersion(ctx context.Context, projectID, message, source string) (book.VersionCommandResult, error) {
+	return withVersionOp(s, ctx, projectID, -1, func(r VersionResources) (book.VersionCommandResult, error) {
+		return r.VersionService.Create(message, source, r.Settings)
+	})
+}
+func (s *Service) VersionDiff(ctx context.Context, projectID, versionID string, options book.VersionDiffOptions) (book.VersionDiff, error) {
+	return withVersionOp(s, ctx, projectID, -1, func(r VersionResources) (book.VersionDiff, error) { return r.VersionService.Diff(versionID, options) })
+}
+func (s *Service) VersionRestorePlan(ctx context.Context, projectID, versionID string, paths []string) (book.VersionRestorePlan, error) {
+	return withVersionOp(s, ctx, projectID, -1, func(r VersionResources) (book.VersionRestorePlan, error) {
+		return r.VersionService.RestorePlan(versionID, paths, r.Settings)
+	})
+}
+func (s *Service) RestoreVersion(ctx context.Context, projectID, versionID string, paths []string) (book.VersionRestoreResult, error) {
+	return withVersionOp(s, ctx, projectID, 1, func(r VersionResources) (book.VersionRestoreResult, error) {
+		return r.VersionService.RestoreWithPaths(versionID, paths, r.Settings)
+	})
+}
+
+func (s *Service) ScheduleAutoVersion(projectID string) error {
+	rt, err := s.resolve(projectID)
+	if err != nil {
+		return err
+	}
+	s.scheduleAutoVersion(rt)
+	return nil
+}
+
+func (s *Service) scheduleAutoVersion(rt projectRuntime) {
+	if v := s.mutationVersioning(rt); v.Service != nil {
+		v.Service.ScheduleAutoVersion(v.Settings)
+	}
+}
+
+func (s *Service) Close() {
+	if s != nil {
+		s.versions.close()
+	}
+}
+
+func (s *Service) CloseProject(projectID string) {
+	if s != nil {
+		s.versions.closeProject(projectID)
+	}
+}
+
+func supportsVersions(t projectdomain.Type) bool {
+	return t == projectdomain.TypeBook || t == projectdomain.TypeAgents || t == projectdomain.TypeGeneral
+}
+
+func (s *Service) mutationVersioning(rt projectRuntime) MutationVersioning {
+	if !supportsVersions(rt.record.Type) {
+		return MutationVersioning{}
+	}
+	settings := book.DefaultVersionAutoSettings()
+	if s.versioningProvider != nil {
+		host := s.versioningProvider.ProjectFileMutationVersioning(rt.record.ID, rt.layout.ContentRoot, rt.layout.StoreRoot)
+		settings = host.Settings
+		if host.Service != nil {
+			return host
 		}
 	}
-	return false, nil
+	return MutationVersioning{Service: s.versions.resolve(rt.record.ID, rt.layout.ContentRoot, rt.layout.VersionRepositoryDir()), Settings: settings}
+}
+
+type bookVersioningCache struct {
+	mu      sync.Mutex
+	closed  bool
+	entries map[string]cachedBookVersioning
+}
+
+type cachedBookVersioning struct {
+	workspace, repository string
+	service               *book.VersionService
+}
+
+func (c *bookVersioningCache) resolve(projectID, workspace, repository string) *book.VersionService {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return nil
+	}
+	if c.entries == nil {
+		c.entries = make(map[string]cachedBookVersioning)
+	}
+	cached := c.entries[projectID]
+	if cached.service == nil || filepath.Clean(cached.workspace) != filepath.Clean(workspace) || filepath.Clean(cached.repository) != filepath.Clean(repository) {
+		if cached.service != nil {
+			cached.service.Close()
+		}
+		vs := book.NewVersionService(workspace, repository)
+		if fsSvc, err := workspacefs.ForWorkspaceAt(workspace, filepath.Dir(filepath.Dir(repository))); err == nil {
+			vs.SetSnapshotGuard(fsSvc.WithReadLock)
+		}
+		cached = cachedBookVersioning{workspace, repository, vs}
+		c.entries[projectID] = cached
+	}
+	return cached.service
+}
+
+func (c *bookVersioningCache) closeProject(projectID string) {
+	c.mu.Lock()
+	cached := c.entries[projectID]
+	delete(c.entries, projectID)
+	c.mu.Unlock()
+	if cached.service != nil {
+		cached.service.Close()
+	}
+}
+
+func (c *bookVersioningCache) close() {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	entries := c.entries
+	c.closed, c.entries = true, nil
+	c.mu.Unlock()
+	for _, cached := range entries {
+		if cached.service != nil {
+			cached.service.Close()
+		}
+	}
 }
 
 func (s *Service) resolve(projectID string) (projectRuntime, error) {
 	if s == nil || s.registry == nil {
 		return projectRuntime{}, fmt.Errorf("project registry is unavailable")
 	}
-	projectID = strings.TrimSpace(projectID)
-	if projectID == "" {
+	if projectID = strings.TrimSpace(projectID); projectID == "" {
 		return projectRuntime{}, fmt.Errorf("project ID is required")
 	}
 	record, layout, err := s.registry.Resolve(projectID, true)
@@ -563,7 +691,7 @@ func (s *Service) resolve(projectID string) (projectRuntime, error) {
 	if err != nil {
 		return projectRuntime{}, err
 	}
-	return projectRuntime{record: record, layout: layout, files: book.NewService(layout.ContentRoot), fs: fsSvc}, nil
+	return projectRuntime{record, layout, book.NewService(layout.ContentRoot), fsSvc}, nil
 }
 
 func (s *Service) resolveFile(projectID, path string) (projectRuntime, string, error) {
@@ -572,10 +700,7 @@ func (s *Service) resolveFile(projectID, path string) (projectRuntime, string, e
 		return projectRuntime{}, "", err
 	}
 	rel, err := normalizeRelativePath(path, false)
-	if err != nil {
-		return projectRuntime{}, "", err
-	}
-	return rt, rel, nil
+	return rt, rel, err
 }
 
 func normalizeRelativePath(path string, allowRoot bool) (string, error) {
@@ -592,10 +717,9 @@ func normalizeRelativePath(path string, allowRoot bool) (string, error) {
 	if strings.Contains(path, `\`) {
 		return "", fmt.Errorf("project file paths must use forward slashes")
 	}
-	raw := filepath.FromSlash(path)
-	sep := string(filepath.Separator)
-	for _, component := range strings.Split(raw, sep) {
-		if component == ".." {
+	raw, sep := filepath.FromSlash(path), string(filepath.Separator)
+	for c := range strings.SplitSeq(raw, sep) {
+		if c == ".." {
 			return "", fmt.Errorf("project file path cannot contain parent directory segments")
 		}
 	}
@@ -606,8 +730,8 @@ func normalizeRelativePath(path string, allowRoot bool) (string, error) {
 	if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+sep) {
 		return "", fmt.Errorf("project file path is outside the project")
 	}
-	for _, component := range strings.Split(rel, sep) {
-		if component == "" || strings.HasPrefix(component, ".") {
+	for c := range strings.SplitSeq(rel, sep) {
+		if c == "" || strings.HasPrefix(c, ".") {
 			return "", fmt.Errorf("hidden project paths are not available")
 		}
 	}
@@ -630,24 +754,19 @@ func isPreviewableImageMIME(mimeType string) bool {
 	switch strings.ToLower(strings.TrimSpace(base)) {
 	case "image/avif", "image/gif", "image/jpeg", "image/png", "image/webp":
 		return true
-	default:
-		return false
 	}
+	return false
 }
 
-func rejectSymlinkPath(contentRoot, rel string, boundary symlinkPathBoundary) error {
+func rejectSymlinkPath(contentRoot, rel string, includeLeaf bool) error {
 	root, err := os.OpenRoot(contentRoot)
 	if err != nil {
 		return err
 	}
 	defer root.Close()
 	components := strings.Split(filepath.FromSlash(rel), string(filepath.Separator))
-	switch boundary {
-	case symlinkPathIncludesLeaf:
-	case symlinkPathParentsOnly:
+	if !includeLeaf {
 		components = components[:len(components)-1]
-	default:
-		return fmt.Errorf("invalid symbolic-link path boundary %d", boundary)
 	}
 	for i := range components {
 		candidate := filepath.Join(components[:i+1]...)

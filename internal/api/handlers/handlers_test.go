@@ -17,13 +17,23 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alfredxw/denova/agent"
+	agentmodel "github.com/alfredxw/denova/agent/model"
+	agentstream "github.com/alfredxw/denova/agent/model/stream"
+	agentschema "github.com/alfredxw/denova/agent/schema"
+	agentsession "github.com/alfredxw/denova/agent/session"
 	"github.com/cloudwego/hertz/pkg/app"
 
 	"denova/config"
 	"denova/internal/agentprofiles"
+	"denova/internal/agents/conversationconfig"
+	"denova/internal/agents/runtime/external/claude"
+	"denova/internal/agents/runtime/external/codex"
+	appsvc "denova/internal/app"
 	"denova/internal/app/resourceexchange"
 	"denova/internal/buildinfo"
 	"denova/internal/platform"
+	"denova/internal/project"
 	"denova/internal/workspace/filewatch"
 )
 
@@ -75,7 +85,6 @@ func TestLocalizedErrorKeysAndHelpers(t *testing.T) {
 			}
 		}
 	}
-
 	for _, tc := range []struct {
 		author, want string
 		current      *user.User
@@ -89,7 +98,6 @@ func TestLocalizedErrorKeysAndHelpers(t *testing.T) {
 			t.Fatalf("resolveBookAuthor(%q) = %q, want %q", tc.author, got, tc.want)
 		}
 	}
-
 	var out bytes.Buffer
 	if err := writeProjectFileEvent(&out, filewatch.Event{
 		ProjectID: "project-demo", Workspace: "/books/demo", Source: "watcher",
@@ -133,11 +141,8 @@ func TestWebSearchSettingsAndExchangeErrors(t *testing.T) {
 			t.Fatal("mutation error not handled")
 		}
 		resp := decodeCtxJSON[struct {
-			Error   string `json:"error"`
-			Code    string `json:"code"`
-			Details struct {
-				Files []agentprofiles.FileResult `json:"files"`
-			} `json:"details"`
+			Error, Code string
+			Details     struct{ Files []agentprofiles.FileResult }
 		}](t, c)
 		if c.Response.StatusCode() != 400 || resp.Code != "settings_file_save_failed" || !reflect.DeepEqual(resp.Details.Files, files) ||
 			!strings.Contains(resp.Error, phrase) || !strings.Contains(resp.Error, files[0].Path) || strings.Contains(resp.Error, "private storage") || strings.Contains(resp.Error, "{paths}") {
@@ -195,11 +200,15 @@ func TestUpdateHandlersUseRequestLocale(t *testing.T) {
 			"安装更新失败，请重试或从 GitHub Releases 手动下载安装包。详细原因请查看服务端日志。"},
 	} {
 		t.Run(tc.locale, func(t *testing.T) {
+			checkErr := func(c *app.RequestContext, status int, code, msg string) {
+				t.Helper()
+				if b := decodeCtxJSON[agentRuntimeErrorResponse](t, c); (status != 0 && c.Response.StatusCode() != status) || (code != "" && b.Code != code) || b.Error != msg {
+					t.Fatalf("status=%d body=%+v want=(%d,%q,%q)", c.Response.StatusCode(), b, status, code, msg)
+				}
+			}
 			c := newLocaleCtx(tc.locale)
 			h.HandleUpdateUpload(context.Background(), c)
-			if b := decodeCtxJSON[map[string]any](t, c); c.Response.StatusCode() != 400 || b["error"] != tc.missing {
-				t.Fatalf("missing upload: %d %s", c.Response.StatusCode(), c.Response.Body())
-			}
+			checkErr(c, 400, "", tc.missing)
 			var upload bytes.Buffer
 			w := multipart.NewWriter(&upload)
 			f, _ := w.CreateFormFile("file", "source.zip")
@@ -209,19 +218,13 @@ func TestUpdateHandlersUseRequestLocale(t *testing.T) {
 			c.Request.SetBody(upload.Bytes())
 			c.Response.Reset()
 			h.HandleUpdateUpload(context.Background(), c)
-			if b := decodeCtxJSON[map[string]any](t, c); c.Response.StatusCode() != 400 || b["error"] != tc.invalid {
-				t.Fatalf("invalid upload: %d %s", c.Response.StatusCode(), c.Response.Body())
-			}
+			checkErr(c, 400, "", tc.invalid)
 			c = newLocaleCtx(tc.locale)
 			h.HandleUpdateCheck(context.Background(), c)
-			if b := decodeCtxJSON[map[string]any](t, c); c.Response.StatusCode() != 502 || b["code"] != "api.update.checkFailed" || b["error"] != tc.check {
-				t.Fatalf("check: %d %s", c.Response.StatusCode(), c.Response.Body())
-			}
+			checkErr(c, 502, "api.update.checkFailed", tc.check)
 			c.Response.Reset()
 			h.HandleUpdateInstall(context.Background(), c)
-			if b := decodeCtxJSON[map[string]any](t, c); b["error"] != tc.install {
-				t.Fatalf("install: %s", c.Response.Body())
-			}
+			checkErr(c, 0, "", tc.install)
 			task := h.app.StartInstallUpdateTask(tc.locale)
 			select {
 			case <-task.Done():
@@ -233,7 +236,7 @@ func TestUpdateHandlersUseRequestLocale(t *testing.T) {
 			found := false
 			for _, ev := range events {
 				if ev.Event.Type == "error" {
-					if data, ok := ev.Event.Data.(map[string]any); !ok || data["message"] != tc.install {
+					if data, _ := ev.Event.Data.(map[string]any); data["message"] != tc.install {
 						t.Fatalf("stream error = %#v", ev)
 					}
 					found = true
@@ -252,22 +255,18 @@ func TestCharacterCardOverrideReviewAndBinding(t *testing.T) {
 		want    []characterCardOverrideReview
 		wantErr bool
 	}{
-		{"", nil, false},
-		{"  ", nil, false},
+		{"", nil, false}, {"  ", nil, false},
 		{`[{"name":"Hero","existing_id":"id-1","existing_version":"rev-1","choice":"override"},{"name":"Lily","existing_id":"id-2","existing_version":"rev-2","choice":"keep"}]`,
 			[]characterCardOverrideReview{{"Hero", "id-1", "rev-1", "override"}, {"Lily", "id-2", "rev-2", "keep"}}, false},
-		{`[{"choice":"override"}]`, nil, true},
-		{`[{"name":"Hero","choice":"replace"}]`, nil, true},
+		{`[{"choice":"override"}]`, nil, true}, {`[{"name":"Hero","choice":"replace"}]`, nil, true},
 		{`[{"name":"Hero","choice":"override"},{"name":"Hero","choice":"keep"}]`, nil, true},
-		{`[{"name":"Hero",`, nil, true},
-		{`{"Hero":"override"}`, nil, true},
+		{`[{"name":"Hero",`, nil, true}, {`{"Hero":"override"}`, nil, true},
 	} {
 		got, err := parseOverrideReview(tt.raw)
 		if (err != nil) != tt.wantErr || (!tt.wantErr && !slices.Equal(got, tt.want)) {
 			t.Fatalf("parseOverrideReview(%q) = %v, %v", tt.raw, got, err)
 		}
 	}
-
 	held := resourceexchange.Plan{ImportDuplicates: []resourceexchange.ImportDuplicate{
 		{Name: "Hero", ExistingID: "id-1", ExistingVersion: "rev-1", Suggested: "keep"},
 		{Name: "Lily", ExistingID: "id-2", ExistingVersion: "rev-2", Suggested: "override"},
@@ -286,5 +285,132 @@ func TestCharacterCardOverrideReviewAndBinding(t *testing.T) {
 	}
 	if empty, err := (characterCardImportFields{}).confirmedReview(resourceexchange.Plan{ImportDuplicates: held.ImportDuplicates[:1]}); err != nil || empty == nil || !slices.Equal(empty.Duplicates, held.ImportDuplicates[:1]) || len(empty.Choices) != 0 {
 		t.Fatalf("empty review binding failed: %+v err=%v", empty, err)
+	}
+}
+
+type historyErrorModel struct{}
+
+func (historyErrorModel) Generate(context.Context, []*agentschema.Message, ...agentmodel.ModelOption) (*agentschema.Message, error) {
+	return nil, fmt.Errorf("history validation must not call the model")
+}
+func (historyErrorModel) Stream(context.Context, []*agentschema.Message, ...agentmodel.ModelOption) (*agentstream.StreamReader[*agentschema.Message], error) {
+	return nil, fmt.Errorf("history validation must not call the model")
+}
+
+func assertLocaleErr(t *testing.T, status int, code string, want map[string]string, run func(*app.RequestContext)) {
+	t.Helper()
+	for locale, msg := range want {
+		c := newLocaleCtx(locale)
+		run(c)
+		if b := decodeCtxJSON[agentRuntimeErrorResponse](t, c); c.Response.StatusCode() != status || (code != "" && b.Code != code) || b.Error != msg {
+			t.Fatalf("%s/%s: status=%d body=%+v want=%q", code, locale, c.Response.StatusCode(), b, msg)
+		}
+	}
+}
+
+func TestAgentAskChatPreparationCommandAndRuntimeErrors(t *testing.T) {
+	for _, tt := range []struct {
+		err    error
+		status int
+		code   string
+	}{
+		{fmt.Errorf("approval validation: %w", agentschema.ErrDefinitionMismatch), 409, "agent_runtime.definition_mismatch"},
+		{fmt.Errorf("unknown approval choice: %w", agentschema.ErrInvalidInteractionResponse), 400, "agent_runtime.invalid_ask_answer"},
+		{errors.New("persist approval: disk full"), 500, "agent_runtime.ask_failed"},
+	} {
+		c := newLocaleCtx("zh-CN")
+		writeAskResolutionError(context.Background(), c, tt.err)
+		if b := decodeCtxJSON[agentRuntimeErrorResponse](t, c); c.Response.StatusCode() != tt.status || b.Code != tt.code || b.Details["detail"] == "" {
+			t.Fatalf("ask error: status=%d body=%+v", c.Response.StatusCode(), b)
+		}
+	}
+	assertLocaleErr(t, 409, "agent_runtime.operation_paused", map[string]string{
+		"": "上一轮已暂停，请继续生成或放弃该轮后再发送", "zh-CN": "上一轮已暂停，请继续生成或放弃该轮后再发送",
+		"en-US": "The previous turn is paused; resume or discard it before sending",
+	}, func(c *app.RequestContext) {
+		(&Handlers{}).writeChatPreparationError(c, fmt.Errorf("suspend: %w", appsvc.ErrAgentOperationPaused))
+	})
+	owner, err := agent.New(context.Background(), agent.Definition{Name: "history-test", Model: historyErrorModel{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = owner.Close(context.Background()) })
+	sess, err := owner.Session(context.Background(), agentsession.Named("broken"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	histErr := sess.LoadCanonicalMessages(context.Background(), []*agentschema.Message{
+		agentschema.AssistantMessage("", []agentschema.ToolCall{{ID: "missing", Function: agentschema.FunctionCall{Name: "read", Arguments: `{}`}}}),
+		agentschema.UserMessage("continue"),
+	})
+	if histErr == nil {
+		t.Fatal("incomplete historical tool batch was accepted")
+	}
+	assertLocaleErr(t, 409, "agent_runtime.invalid_history", map[string]string{
+		"zh-CN": "当前会话或故事分支的历史记录异常，暂时无法继续。原始记录已保留，你仍可使用其他会话或分支。",
+		"en-US": "This conversation or story branch cannot continue because its history is invalid. The original records are preserved. Other conversations and branches remain available.",
+	}, func(c *app.RequestContext) {
+		(&Handlers{}).writeChatPreparationError(c, fmt.Errorf("prepare conversation: %w", histErr))
+	})
+	assertLocaleErr(t, 400, "agent_runtime.capability_unsupported", map[string]string{
+		"zh-CN": "当前引擎不支持此操作或参数。", "en-US": "This runtime does not support the requested operation or parameters.",
+	}, func(c *app.RequestContext) {
+		(&Handlers{}).writeAgentCommandError(context.Background(), c, fmt.Errorf("suspend: %w", conversationconfig.ErrRuntimeCapabilityUnsupported), "external-test")
+		if b := decodeCtxJSON[agentRuntimeErrorResponse](t, c); b.Details["target_operation_id"] != "external-test" {
+			t.Fatalf("missing target_operation_id: %s", c.Response.Body())
+		}
+	})
+	for input, want := range map[string]appsvc.CommandKind{
+		"steer": appsvc.CommandSteer, "follow_up": appsvc.CommandFollowUp, "next_turn": appsvc.CommandNextTurn,
+		"abort": appsvc.CommandAbort, "steer_queued": appsvc.CommandSteerQueued, "cancel_queued": appsvc.CommandCancelQueued,
+	} {
+		if got, err := writingAgentCommandKind(input); err != nil || got != want {
+			t.Fatalf("writingAgentCommandKind(%q) = %q, %v; want %q", input, got, err, want)
+		}
+	}
+	if got, err := writingAgentCommandKind("queue"); err == nil {
+		t.Fatalf("writingAgentCommandKind(queue) = %q, want error", got)
+	}
+
+	root := t.TempDir()
+	application, err := appsvc.New(context.Background(), &config.Config{OpenAIModel: "test-model", NovaDir: root, Workspace: root, OpenAIBaseURL: "http://127.0.0.1:1/v1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(application.Close)
+	h := &Handlers{app: application}
+	assertLocaleErr(t, 409, "api.session.onlySession", map[string]string{
+		"zh-CN": "不能删除当前项目的唯一会话。", "en-US": "The only conversation in this project cannot be deleted.",
+	}, func(c *app.RequestContext) {
+		c.Request.Header.Set("Content-Type", "application/json")
+		c.Request.SetBodyString(fmt.Sprintf(`{"session_id":%q}`, application.Session().ID))
+		c.Set(projectScopeContextKey, project.Layout{ProjectID: application.ProjectID()})
+		h.HandleAgentChatSessionDelete(context.Background(), c)
+	})
+	for _, p := range []struct {
+		name, min, cmd string
+		err            error
+	}{
+		{"Codex CLI", codex.MinimumVersion, "codex update", codex.ErrVersionUnsupported},
+		{"Claude Code", claude.MinimumVersion, "claude update", claude.ErrVersionUnsupported},
+	} {
+		for _, locale := range []string{"zh-CN", "en-US"} {
+			for _, writeFn := range []func(*app.RequestContext, error){
+				func(c *app.RequestContext, err error) { writeEngineError(context.Background(), c, err) },
+				writeConversationConfigError,
+			} {
+				c := newLocaleCtx(locale)
+				writeFn(c, fmt.Errorf("connect runtime: %w", p.err))
+				body := decodeCtxJSON[struct{ Error string }](t, c)
+				if c.Response.StatusCode() != 503 {
+					t.Fatalf("status = %d", c.Response.StatusCode())
+				}
+				for _, want := range []string{p.name, p.min, p.cmd} {
+					if !strings.Contains(body.Error, want) {
+						t.Fatalf("error %q missing %q", body.Error, want)
+					}
+				}
+			}
+		}
 	}
 }

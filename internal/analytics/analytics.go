@@ -1,12 +1,18 @@
+// Package analytics owns optional, content-free product usage statistics.
+// Callers supply closed categories, never creative content or raw diagnostics.
 package analytics
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -19,14 +25,197 @@ import (
 
 	"denova/internal/localfs"
 	"denova/internal/revisionfile"
+
+	"github.com/alfredxw/denova/agent/model/providers"
 	"github.com/google/uuid"
 )
 
-// Public capture-only ingestion credentials for PostHog; management keys must never go here.
+type (
+	Feature     string
+	Engine      string
+	Trigger     string
+	Result      string
+	Action      string
+	ErrorCode   string
+	ErrorSource string
+)
+
 const (
+	Writing    Feature = "writing"
+	Game       Feature = "game"
+	Chat       Feature = "chat"
+	Image      Feature = "image"
+	Library    Feature = "library"
+	Versions   Feature = "versions"
+	Automation Feature = "automation"
+	Projects   Feature = "projects"
+	Resources  Feature = "resources"
+
+	Native      Engine = "native"
+	Codex       Engine = "codex"
+	Claude      Engine = "claude"
+	Grok        Engine = "grok"
+	Antigravity Engine = "antigravity"
+
+	User      Trigger = "user"
+	Scheduled Trigger = "automation"
+
+	Success   Result = "success"
+	Failure   Result = "failure"
+	Cancelled Result = "cancelled"
+	Suspended Result = "suspended"
+	Preempted Result = "preempted"
+
+	BookCreated     Action = "book_created"
+	ContentExported Action = "content_exported"
+	VersionRestored Action = "version_restored"
+
+	ErrorUnknown        ErrorCode = "unknown"
+	ErrorTimeout        ErrorCode = "timeout"
+	ErrorCancelled      ErrorCode = "cancelled"
+	ErrorNetwork        ErrorCode = "network"
+	ErrorAuthentication ErrorCode = "authentication"
+	ErrorRateLimit      ErrorCode = "rate_limit"
+	ErrorProvider       ErrorCode = "provider_unavailable"
+	ErrorInvalidRequest ErrorCode = "invalid_request"
+	ErrorPermission     ErrorCode = "permission_denied"
+	ErrorNotFound       ErrorCode = "not_found"
+	ErrorHTTP           ErrorCode = "http_error"
+	ErrorLocalOnly      ErrorCode = "local_only"
+	ErrorConflict       ErrorCode = "conflict"
+	ErrorNotConfigured  ErrorCode = "not_configured"
+	ErrorPanic          ErrorCode = "panic_recovered"
+	ErrorRender         ErrorCode = "react_error"
+	ErrorWindow         ErrorCode = "window_error"
+	ErrorRejection      ErrorCode = "unhandled_rejection"
+	ErrorWhiteScreen    ErrorCode = "white_screen"
+	ErrorStartup        ErrorCode = "startup"
+
+	Frontend ErrorSource = "frontend"
+	Backend  ErrorSource = "backend"
+	API      ErrorSource = "api"
+
+	// Public capture-only ingestion credentials for PostHog; management keys must never go here.
 	projectToken    = "phc_wUGQrsGajzL87CtoFEDvbSyc95NaES7Yw6B2bWY4ShNV"
 	captureEndpoint = "https://us.i.posthog.com/i/v0/e"
 )
+
+var (
+	validFeatures  = []Feature{Writing, Game, Chat, Image, Library, Versions, Automation, Projects, Resources}
+	validEngines   = []Engine{Native, Codex, Claude, Grok, Antigravity}
+	validResults   = []Result{Success, Failure, Cancelled, Suspended, Preempted}
+	validAPIOps    = []string{"read", "create", "update", "delete", "other", "book_cover", "plugin_pages", "extension_catalog", "extension_development", "extension_runtimes", "game_instances", "game_preferences"}
+	validAPICodes  = []ErrorCode{ErrorHTTP, ErrorLocalOnly, ErrorConflict, ErrorNotConfigured, ErrorAuthentication, ErrorPermission, ErrorNotFound, ErrorRateLimit, ErrorTimeout, ErrorInvalidRequest}
+	actionFeatures = map[Action]Feature{BookCreated: Projects, ContentExported: Writing, VersionRestored: Versions}
+	settingValues  = map[string][]string{"theme": {"dark", "light", "system"}, "language": {"zh-CN", "en-US", "auto"}}
+	versionPattern = regexp.MustCompile(`^v?\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$`)
+)
+
+func (f Feature) Valid() bool { return slices.Contains(validFeatures, f) }
+
+// ValidClientError accepts only fixed browser failure classes.
+func ValidClientError(code ErrorCode) bool {
+	return slices.Contains([]ErrorCode{ErrorRender, ErrorWindow, ErrorRejection, ErrorWhiteScreen, ErrorStartup}, code)
+}
+
+// Preferences is the public host-level settings projection.
+type Preferences struct {
+	Enabled    bool `json:"enabled"`
+	NoticeSeen bool `json:"notice_seen"`
+	Available  bool `json:"available"`
+}
+
+// Run represents one admitted execution; Finish and Fail are idempotent and
+// mutually exclusive, and opt-out invalidates existing handles.
+type Run struct {
+	service    *Service
+	generation uint64
+	feature    Feature
+	engine     Engine
+	trigger    Trigger
+	started    time.Time
+	id         string
+	once       *sync.Once
+}
+
+func (r Run) Finish(result Result) {
+	if r.service != nil && slices.Contains(validResults, result) {
+		r.once.Do(func() { r.service.recordRun(r, result, "") })
+	}
+}
+
+// Fail classifies a local error without serializing its message or stack.
+func (r Run) Fail(err error) {
+	if r.service != nil {
+		r.once.Do(func() { r.service.recordRun(r, Failure, classifyError(err)) })
+	}
+}
+
+func classifyError(err error) ErrorCode {
+	var upstream *providers.APIError
+	var network net.Error
+	switch {
+	case errors.Is(err, context.Canceled):
+		return ErrorCancelled
+	case errors.Is(err, context.DeadlineExceeded):
+		return ErrorTimeout
+	case errors.Is(err, fs.ErrPermission):
+		return ErrorPermission
+	case errors.Is(err, fs.ErrNotExist):
+		return ErrorNotFound
+	case errors.As(err, &upstream):
+		switch {
+		case upstream.StatusCode == 401 || upstream.StatusCode == 403:
+			return ErrorAuthentication
+		case upstream.StatusCode == 429:
+			return ErrorRateLimit
+		case upstream.StatusCode == 408 || upstream.StatusCode == 504:
+			return ErrorTimeout
+		case upstream.StatusCode >= 500:
+			return ErrorProvider
+		case upstream.StatusCode >= 400:
+			return ErrorInvalidRequest
+		}
+	case errors.As(err, &network):
+		if network.Timeout() {
+			return ErrorTimeout
+		}
+		return ErrorNetwork
+	}
+	return ErrorUnknown
+}
+
+type event struct {
+	APIKey     string    `json:"api_key"`
+	Event      string    `json:"event"`
+	DistinctID string    `json:"distinct_id"`
+	Timestamp  time.Time `json:"timestamp"`
+	Properties eventData `json:"properties"`
+}
+
+type eventData struct {
+	AppVersion      string      `json:"app_version"`
+	OS              string      `json:"os"`
+	Source          string      `json:"source"`
+	SchemaVersion   int         `json:"schema_version"`
+	CohortDate      string      `json:"cohort_date,omitempty"`
+	FirstSeenDate   string      `json:"first_seen_date,omitempty"`
+	CohortOrigin    string      `json:"cohort_origin,omitempty"`
+	FirstAppVersion string      `json:"first_app_version,omitempty"`
+	Feature         Feature     `json:"feature_name,omitempty"`
+	Operation       string      `json:"operation,omitempty"`
+	Runtime         Engine      `json:"runtime,omitempty"`
+	Trigger         Trigger     `json:"trigger,omitempty"`
+	Outcome         Result      `json:"outcome,omitempty"`
+	DurationMS      *int64      `json:"duration_ms,omitempty"`
+	RunID           string      `json:"run_id,omitempty"`
+	Action          Action      `json:"action,omitempty"`
+	ErrorCode       ErrorCode   `json:"error_code,omitempty"`
+	ErrorSource     ErrorSource `json:"error_source,omitempty"`
+	StatusCode      int         `json:"status_code,omitempty"`
+	SettingName     string      `json:"setting_name,omitempty"`
+	SettingValue    string      `json:"value,omitempty"`
+}
 
 // Options configures host analytics at application composition or in tests.
 type Options struct {
@@ -62,15 +251,6 @@ type state struct {
 	CoreFeatures      []Feature `json:"core_features,omitempty"`
 }
 
-var (
-	versionPattern = regexp.MustCompile(`^v?\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$`)
-	validEngines   = []Engine{Native, Codex, Claude, Grok, Antigravity}
-	validAPIOps    = []string{"read", "create", "update", "delete", "other", "book_cover", "plugin_pages", "extension_catalog", "extension_development", "extension_runtimes", "game_instances", "game_preferences"}
-	validAPICodes  = []ErrorCode{ErrorHTTP, ErrorLocalOnly, ErrorConflict, ErrorNotConfigured, ErrorAuthentication, ErrorPermission, ErrorNotFound, ErrorRateLimit, ErrorTimeout, ErrorInvalidRequest}
-	actionFeatures = map[Action]Feature{BookCreated: Projects, ContentExported: Writing, VersionRestored: Versions}
-	settingValues  = map[string][]string{"theme": {"dark", "light", "system"}, "language": {"zh-CN", "en-US", "auto"}}
-)
-
 type Service struct {
 	mu              sync.Mutex
 	state           state
@@ -98,16 +278,17 @@ func Open(options Options) (*Service, error) {
 		version: options.Version, available: available, path: options.StatePath,
 		state: state{Format: 1, Enabled: true, NoticeSeen: !available},
 		queue: make(chan queuedEvent, 128), done: make(chan struct{}),
-		client: options.Client, endpoint: options.Endpoint,
+		client:   cmp.Or(options.Client, &http.Client{Timeout: 5 * time.Second}),
+		endpoint: cmp.Or(options.Endpoint, captureEndpoint),
 	}
 	if available {
 		var err error
 		if s.path == "" {
-			if dir, err := os.UserConfigDir(); err != nil {
+			dir, err := os.UserConfigDir()
+			if err != nil {
 				return nil, err
-			} else {
-				s.path = filepath.Join(dir, "Denova", "analytics.json")
 			}
+			s.path = filepath.Join(dir, "Denova", "analytics.json")
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 		s.releaseLease, err = localfs.AcquireLease(ctx, s.path+".lock")
@@ -123,12 +304,6 @@ func Open(options Options) (*Service, error) {
 		if s.state.Enabled && s.state.CollectorNotice != "posthog" {
 			s.state.NoticeSeen = false
 		}
-	}
-	if s.client == nil {
-		s.client = &http.Client{Timeout: 5 * time.Second}
-	}
-	if s.endpoint == "" {
-		s.endpoint = captureEndpoint
 	}
 	s.stop, s.cancelStop = context.WithCancel(context.Background())
 	s.sendContext, s.cancelSends = context.WithCancel(s.stop)
@@ -166,14 +341,13 @@ func (s *Service) SetEnabled(enabled bool) (Preferences, error) {
 	s.generation++
 	s.cancelSends()
 	s.sendContext, s.cancelSends = context.WithCancel(s.stop)
-	for len(s.queue) > 0 {
+	for drained := false; !drained; {
 		select {
 		case <-s.queue:
 		default:
-			goto drained
+			drained = true
 		}
 	}
-drained:
 	if s.available {
 		if err := saveState(s.path, next); err != nil {
 			s.state.Enabled, s.state.NoticeSeen, s.preferenceDirty = false, true, true
@@ -218,12 +392,9 @@ func (s *Service) Opened() {
 }
 
 func (s *Service) Activity(feature Feature) {
-	if !feature.Valid() {
-		return
+	if feature.Valid() {
+		s.whenCollecting(func(now time.Time) { s.trackUseLocked(feature, eventData{Operation: "read", Trigger: User}, now) })
 	}
-	s.whenCollecting(func(now time.Time) {
-		s.trackUseLocked(feature, eventData{Operation: "read", Trigger: User}, now)
-	})
 }
 
 func (s *Service) ContentEdited() {
@@ -257,24 +428,21 @@ func (s *Service) BeginRun(feature Feature, engine Engine, trigger Trigger) Run 
 }
 
 func (s *Service) ActionCompleted(action Action) {
-	feature, ok := actionFeatures[action]
-	if !ok {
-		return
+	if feature, ok := actionFeatures[action]; ok {
+		s.whenCollecting(func(now time.Time) {
+			if s.trackUseLocked(feature, eventData{Operation: string(action), Trigger: User}, now) {
+				s.enqueueLocked(s.newEvent("action_completed", eventData{Feature: feature, Action: action}, now))
+			}
+		})
 	}
-	s.whenCollecting(func(now time.Time) {
-		if s.trackUseLocked(feature, eventData{Operation: string(action), Trigger: User}, now) {
-			s.enqueueLocked(s.newEvent("action_completed", eventData{Feature: feature, Action: action}, now))
-		}
-	})
 }
 
 func (s *Service) SettingChanged(name, value string) {
-	if !slices.Contains(settingValues[name], value) {
-		return
+	if slices.Contains(settingValues[name], value) {
+		s.whenCollecting(func(now time.Time) {
+			s.enqueueLocked(s.newEvent("settings_changed", eventData{SettingName: name, SettingValue: value}, now))
+		})
 	}
-	s.whenCollecting(func(now time.Time) {
-		s.enqueueLocked(s.newEvent("settings_changed", eventData{SettingName: name, SettingValue: value}, now))
-	})
 }
 
 func (s *Service) ClientError(code ErrorCode) {
@@ -284,11 +452,10 @@ func (s *Service) ClientError(code ErrorCode) {
 }
 
 func (s *Service) APIError(feature Feature, operation string, code ErrorCode, status int) {
-	if status < 400 || status > 599 || (feature != "" && !feature.Valid()) ||
-		!slices.Contains(validAPIOps, operation) || !slices.Contains(validAPICodes, code) {
-		return
+	if status >= 400 && status <= 599 && (feature == "" || feature.Valid()) &&
+		slices.Contains(validAPIOps, operation) && slices.Contains(validAPICodes, code) {
+		s.recordError(API, code, feature, operation, status)
 	}
-	s.recordError(API, code, feature, operation, status)
 }
 
 func (s *Service) RecoveredPanic() { s.recordError(Backend, ErrorPanic, "", "", 0) }
@@ -345,11 +512,10 @@ func (s *Service) trackUseLocked(feature Feature, data eventData, now time.Time)
 		return false
 	}
 	next, day := s.state, now.Format("2006-01-02")
-	first := next.FirstActive == ""
+	first, newDay := next.FirstActive == "", next.Day != day
 	if first {
 		next.FirstActive = day
 	}
-	newDay := next.Day != day
 	if newDay {
 		next.Day, next.Features = day, nil
 	}
@@ -379,8 +545,7 @@ func (s *Service) valueLocked(feature Feature, now time.Time) {
 	if next.CoreDay != day {
 		next.CoreDay, next.CoreFeatures = day, nil
 	}
-	first := !slices.Contains(next.ActivatedFeatures, feature)
-	newDay := !slices.Contains(next.CoreFeatures, feature)
+	first, newDay := !slices.Contains(next.ActivatedFeatures, feature), !slices.Contains(next.CoreFeatures, feature)
 	if !first && !newDay {
 		return
 	}
@@ -408,18 +573,13 @@ func (s *Service) recordRun(r Run, result Result, code ErrorCode) {
 		return
 	}
 	now := time.Now().UTC()
-	duration := now.Sub(r.started).Milliseconds()
-	data := eventData{Feature: r.feature, Operation: "run", Runtime: r.engine, Trigger: r.trigger, Outcome: result, DurationMS: &duration, RunID: r.id}
+	data := eventData{Feature: r.feature, Operation: "run", Runtime: r.engine, Trigger: r.trigger, Outcome: result, DurationMS: new(now.Sub(r.started).Milliseconds()), RunID: r.id}
 	name := "feature_ended"
 	switch result {
 	case Success:
 		name = "feature_completed"
 	case Failure:
-		name = "feature_failed"
-		if code == "" {
-			code = ErrorUnknown
-		}
-		data.ErrorCode = code
+		name, data.ErrorCode = "feature_failed", cmp.Or(code, ErrorUnknown)
 	case Cancelled, Suspended, Preempted:
 	}
 	s.enqueueLocked(s.newEvent(name, data, now))
@@ -523,11 +683,7 @@ func loadState(path string) (state, error) {
 		return state{}, fmt.Errorf("invalid analytics state")
 	}
 	if st.ID != "" {
-		raw, ok := strings.CutPrefix(st.ID, "app_")
-		if !ok {
-			return state{}, fmt.Errorf("invalid analytics identity")
-		}
-		if _, err := uuid.Parse(raw); err != nil {
+		if raw, ok := strings.CutPrefix(st.ID, "app_"); !ok || uuid.Validate(raw) != nil {
 			return state{}, fmt.Errorf("invalid analytics identity")
 		}
 	}
@@ -539,16 +695,12 @@ func loadState(path string) (state, error) {
 		}
 	}
 	for _, list := range [][]Feature{st.Features, st.ActivatedFeatures, st.CoreFeatures} {
-		for _, f := range list {
-			if !f.Valid() {
-				return state{}, fmt.Errorf("invalid analytics feature")
-			}
+		if slices.ContainsFunc(list, func(f Feature) bool { return !f.Valid() }) {
+			return state{}, fmt.Errorf("invalid analytics feature")
 		}
 	}
-	for _, day := range st.Retention {
-		if !slices.Contains([]int{1, 7, 30}, day) {
-			return state{}, fmt.Errorf("invalid analytics retention milestone")
-		}
+	if slices.ContainsFunc(st.Retention, func(day int) bool { return !slices.Contains([]int{1, 7, 30}, day) }) {
+		return state{}, fmt.Errorf("invalid analytics retention milestone")
 	}
 	return st, nil
 }

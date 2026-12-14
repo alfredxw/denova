@@ -1,6 +1,7 @@
 package api
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -48,7 +49,7 @@ func requestObservabilityMiddleware(ctx context.Context, c *app.RequestContext) 
 	}
 	attrs := []slog.Attr{
 		slog.String("method", string(c.Request.Method())),
-		slog.String("route", firstNonEmpty(strings.TrimSpace(c.FullPath()), string(c.Request.Path()))),
+		slog.String("route", cmp.Or(strings.TrimSpace(c.FullPath()), string(c.Request.Path()))),
 		slog.Int("status", status), slog.Duration("duration", time.Since(started)),
 	}
 	for _, pair := range [][2]string{{"error_code", diag.code}, {"error", diag.message}, {"error_detail", diag.detail}} {
@@ -153,7 +154,7 @@ func analyticsOperation(c *app.RequestContext) string {
 			}
 		}
 	}
-	return firstNonEmpty(analyticsMethodOps[method], "other")
+	return cmp.Or(analyticsMethodOps[method], "other")
 }
 
 func analyticsAPIError(c *app.RequestContext) analytics.ErrorCode {
@@ -190,53 +191,53 @@ type hertzSlogLogger struct{ minimumLevel atomic.Int32 }
 
 var _ hlog.FullLogger = (*hertzSlogLogger)(nil)
 
-func (l *hertzSlogLogger) Trace(v ...any)             { l.p(hlog.LevelTrace, v) }
-func (l *hertzSlogLogger) Debug(v ...any)             { l.p(hlog.LevelDebug, v) }
-func (l *hertzSlogLogger) Info(v ...any)              { l.p(hlog.LevelInfo, v) }
-func (l *hertzSlogLogger) Notice(v ...any)            { l.p(hlog.LevelNotice, v) }
-func (l *hertzSlogLogger) Warn(v ...any)              { l.p(hlog.LevelWarn, v) }
-func (l *hertzSlogLogger) Error(v ...any)             { l.p(hlog.LevelError, v) }
-func (l *hertzSlogLogger) Fatal(v ...any)             { l.p(hlog.LevelFatal, v) }
-func (l *hertzSlogLogger) Tracef(f string, v ...any)  { l.pf(hlog.LevelTrace, f, v) }
-func (l *hertzSlogLogger) Debugf(f string, v ...any)  { l.pf(hlog.LevelDebug, f, v) }
-func (l *hertzSlogLogger) Infof(f string, v ...any)   { l.pf(hlog.LevelInfo, f, v) }
-func (l *hertzSlogLogger) Noticef(f string, v ...any) { l.pf(hlog.LevelNotice, f, v) }
-func (l *hertzSlogLogger) Warnf(f string, v ...any)   { l.pf(hlog.LevelWarn, f, v) }
-func (l *hertzSlogLogger) Errorf(f string, v ...any)  { l.pf(hlog.LevelError, f, v) }
-func (l *hertzSlogLogger) Fatalf(f string, v ...any)  { l.pf(hlog.LevelFatal, f, v) }
+func (l *hertzSlogLogger) Trace(v ...any)  { l.log(nil, hlog.LevelTrace, fmt.Sprint(v...)) }
+func (l *hertzSlogLogger) Debug(v ...any)  { l.log(nil, hlog.LevelDebug, fmt.Sprint(v...)) }
+func (l *hertzSlogLogger) Info(v ...any)   { l.log(nil, hlog.LevelInfo, fmt.Sprint(v...)) }
+func (l *hertzSlogLogger) Notice(v ...any) { l.log(nil, hlog.LevelNotice, fmt.Sprint(v...)) }
+func (l *hertzSlogLogger) Warn(v ...any)   { l.log(nil, hlog.LevelWarn, fmt.Sprint(v...)) }
+func (l *hertzSlogLogger) Error(v ...any)  { l.log(nil, hlog.LevelError, fmt.Sprint(v...)) }
+func (l *hertzSlogLogger) Fatal(v ...any)  { l.log(nil, hlog.LevelFatal, fmt.Sprint(v...)) }
+func (l *hertzSlogLogger) Tracef(f string, v ...any) {
+	l.log(nil, hlog.LevelTrace, fmt.Sprintf(f, v...))
+}
+func (l *hertzSlogLogger) Debugf(f string, v ...any) {
+	l.log(nil, hlog.LevelDebug, fmt.Sprintf(f, v...))
+}
+func (l *hertzSlogLogger) Infof(f string, v ...any) { l.log(nil, hlog.LevelInfo, fmt.Sprintf(f, v...)) }
+func (l *hertzSlogLogger) Noticef(f string, v ...any) {
+	l.log(nil, hlog.LevelNotice, fmt.Sprintf(f, v...))
+}
+func (l *hertzSlogLogger) Warnf(f string, v ...any) { l.log(nil, hlog.LevelWarn, fmt.Sprintf(f, v...)) }
+func (l *hertzSlogLogger) Errorf(f string, v ...any) {
+	l.log(nil, hlog.LevelError, fmt.Sprintf(f, v...))
+}
+func (l *hertzSlogLogger) Fatalf(f string, v ...any) {
+	l.log(nil, hlog.LevelFatal, fmt.Sprintf(f, v...))
+}
 func (l *hertzSlogLogger) CtxTracef(c context.Context, f string, v ...any) {
-	l.cf(c, hlog.LevelTrace, f, v)
+	l.log(c, hlog.LevelTrace, fmt.Sprintf(f, v...))
 }
 func (l *hertzSlogLogger) CtxDebugf(c context.Context, f string, v ...any) {
-	l.cf(c, hlog.LevelDebug, f, v)
+	l.log(c, hlog.LevelDebug, fmt.Sprintf(f, v...))
 }
 func (l *hertzSlogLogger) CtxInfof(c context.Context, f string, v ...any) {
-	l.cf(c, hlog.LevelInfo, f, v)
+	l.log(c, hlog.LevelInfo, fmt.Sprintf(f, v...))
 }
 func (l *hertzSlogLogger) CtxNoticef(c context.Context, f string, v ...any) {
-	l.cf(c, hlog.LevelNotice, f, v)
+	l.log(c, hlog.LevelNotice, fmt.Sprintf(f, v...))
 }
 func (l *hertzSlogLogger) CtxWarnf(c context.Context, f string, v ...any) {
-	l.cf(c, hlog.LevelWarn, f, v)
+	l.log(c, hlog.LevelWarn, fmt.Sprintf(f, v...))
 }
 func (l *hertzSlogLogger) CtxErrorf(c context.Context, f string, v ...any) {
-	l.cf(c, hlog.LevelError, f, v)
+	l.log(c, hlog.LevelError, fmt.Sprintf(f, v...))
 }
 func (l *hertzSlogLogger) CtxFatalf(c context.Context, f string, v ...any) {
-	l.cf(c, hlog.LevelFatal, f, v)
+	l.log(c, hlog.LevelFatal, fmt.Sprintf(f, v...))
 }
 func (l *hertzSlogLogger) SetLevel(level hlog.Level) { l.minimumLevel.Store(int32(level)) }
 func (*hertzSlogLogger) SetOutput(io.Writer)         {}
-
-func (l *hertzSlogLogger) p(lv hlog.Level, v []any) {
-	l.log(context.Background(), lv, fmt.Sprint(v...))
-}
-func (l *hertzSlogLogger) pf(lv hlog.Level, f string, v []any) {
-	l.log(context.Background(), lv, fmt.Sprintf(f, v...))
-}
-func (l *hertzSlogLogger) cf(c context.Context, lv hlog.Level, f string, v []any) {
-	l.log(c, lv, fmt.Sprintf(f, v...))
-}
 
 func (l *hertzSlogLogger) log(ctx context.Context, level hlog.Level, message string) {
 	if ctx == nil {

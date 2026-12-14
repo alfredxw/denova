@@ -1,6 +1,7 @@
 package app
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -8,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strings"
 
 	agentconversation "denova/internal/agents/conversation"
@@ -19,20 +19,19 @@ import (
 	agentschema "github.com/alfredxw/denova/agent/schema"
 )
 
-type AgentAskAnswer = agentconversation.HostAskAnswer
-type AgentAskSelectedOption = agentconversation.HostAskSelectedOption
-type AgentAskAnswerResult = agentconversation.HostAskAnswerResult
-type AgentAskResolution = agentconversation.HostAskResolution
+type (
+	AgentAskAnswer     = agentconversation.HostAskAnswer
+	AgentAskResolution = agentconversation.HostAskResolution
+)
 
-var ErrAgentAskNotFound = agentschema.ErrInteractionStale
+var (
+	ErrAgentAskNotFound      = agentschema.ErrInteractionStale
+	ErrDeveloperModeDisabled = errors.New("Developer Mode is disabled")
+)
 
 const defaultGlobalAgentRunTraceLimit = 100
 
-var ErrDeveloperModeDisabled = errors.New("Developer Mode is disabled")
-
-// GlobalAgentRunTraceSummary identifies a Run without relying on the foreground
-// Project. TrajectoryURI is generated at the application boundary so clients do
-// not duplicate the model-visible resource addressing contract.
+// GlobalAgentRunTraceSummary identifies a Run without relying on the foreground Project.
 type GlobalAgentRunTraceSummary struct {
 	agentrun.RunTraceSummary
 	ProjectID     string `json:"project_id"`
@@ -52,8 +51,6 @@ type GlobalAgentRunTraceCatalog struct {
 	Issues []GlobalAgentRunTraceIssue   `json:"issues"`
 }
 
-// GlobalAgentRunTraceTarget keeps an explicitly opened Run in the bounded
-// global catalog even when newer Runs would otherwise push it past the limit.
 type GlobalAgentRunTraceTarget struct {
 	ProjectID string
 	RunID     string
@@ -76,11 +73,18 @@ func persistAgentCallWithStore(store *session.Store, agentKind, instruction, res
 	}
 }
 
-func (a *App) AgentSessionMessages(agentKind string) ([]session.HistoryEntry, error) {
+func (a *App) agentSessionForKind(agentKind string) (*session.Session, error) {
 	a.mu.RLock()
 	store := a.sessionStore
 	a.mu.RUnlock()
-	sess, err := agentSessionFromStore(store, agentKind)
+	if store == nil {
+		return nil, ErrNoWorkspace
+	}
+	return session.AgentSession(store, agentKind)
+}
+
+func (a *App) AgentSessionMessages(agentKind string) ([]session.HistoryEntry, error) {
+	sess, err := a.agentSessionForKind(agentKind)
 	if err != nil {
 		return nil, err
 	}
@@ -88,41 +92,14 @@ func (a *App) AgentSessionMessages(agentKind string) ([]session.HistoryEntry, er
 }
 
 func (a *App) AgentSessionMessagesPage(ctx context.Context, agentKind string, before, limit int) (session.HistoryPage, error) {
-	a.mu.RLock()
-	store := a.sessionStore
-	a.mu.RUnlock()
-	sess, err := agentSessionFromStore(store, agentKind)
+	sess, err := a.agentSessionForKind(agentKind)
 	if err != nil {
 		return session.HistoryPage{}, err
 	}
 	return sess.ReadHistoryPage(ctx, before, limit)
 }
 
-func persistAgentCallInStore(store *session.Store, agentKind, instruction, response string) error {
-	return session.PersistAgentCall(store, agentKind, instruction, response)
-}
-
-func agentSessionFromStore(store *session.Store, agentKind string) (*session.Session, error) {
-	if store == nil {
-		return nil, ErrNoWorkspace
-	}
-	return session.AgentSession(store, agentKind)
-}
-
-func agentSessionID(agentKind string) (string, bool) {
-	return session.AgentSessionID(agentKind)
-}
-
-func (a *App) AgentRunTraces(limit int) ([]agentrun.RunTraceSummary, error) {
-	location, ok := a.agentRunTraceLocation()
-	if !ok {
-		return []agentrun.RunTraceSummary{}, nil
-	}
-	return agentrun.ListRunTraces(location, limit)
-}
-
-// GlobalAgentRunTraces merges recent Runs from every registered Project. A
-// broken Project is reported independently and never hides healthy Runs.
+// GlobalAgentRunTraces merges recent Runs from every registered Project.
 func (a *App) GlobalAgentRunTraces(ctx context.Context, limit int, target GlobalAgentRunTraceTarget) (GlobalAgentRunTraceCatalog, error) {
 	if !a.DeveloperModeEnabled() {
 		return GlobalAgentRunTraceCatalog{}, ErrDeveloperModeDisabled
@@ -130,21 +107,18 @@ func (a *App) GlobalAgentRunTraces(ctx context.Context, limit int, target Global
 	if limit <= 0 || limit > defaultGlobalAgentRunTraceLimit {
 		limit = defaultGlobalAgentRunTraceLimit
 	}
-	target.ProjectID = strings.TrimSpace(target.ProjectID)
-	target.RunID = strings.TrimSpace(target.RunID)
+	target.ProjectID, target.RunID = strings.TrimSpace(target.ProjectID), strings.TrimSpace(target.RunID)
 	sources, issues, err := a.globalTrajectorySources(ctx)
 	if err != nil {
 		return GlobalAgentRunTraceCatalog{}, err
 	}
-	result := GlobalAgentRunTraceCatalog{
-		Runs:   make([]GlobalAgentRunTraceSummary, 0),
-		Issues: append([]GlobalAgentRunTraceIssue(nil), issues...),
-	}
+	result := GlobalAgentRunTraceCatalog{Runs: []GlobalAgentRunTraceSummary{}, Issues: slices.Clone(issues)}
 	for _, source := range sources {
 		if err := ctx.Err(); err != nil {
 			return GlobalAgentRunTraceCatalog{}, err
 		}
-		runs, listErr := agentrun.ListRunTraces(agentrun.TraceLocation{Workspace: source.Workspace, StateRoot: source.StateRoot}, limit)
+		loc := agentrun.TraceLocation{Workspace: source.Workspace, StateRoot: source.StateRoot}
+		runs, listErr := agentrun.ListRunTraces(loc, limit)
 		if listErr != nil {
 			slog.WarnContext(ctx, "[trajectory] Project Run catalog read failed", "project_id", source.ProjectID, "error", listErr)
 			result.Issues = append(result.Issues, GlobalAgentRunTraceIssue{
@@ -152,11 +126,8 @@ func (a *App) GlobalAgentRunTraces(ctx context.Context, limit int, target Global
 			})
 			continue
 		}
-		if source.ProjectID == target.ProjectID && target.RunID != "" && !slices.ContainsFunc(runs, func(run agentrun.RunTraceSummary) bool {
-			return run.ID == target.RunID
-		}) {
-			trace, targetErr := agentrun.ReadRunTrace(agentrun.TraceLocation{Workspace: source.Workspace, StateRoot: source.StateRoot}, target.RunID)
-			if targetErr == nil {
+		if source.ProjectID == target.ProjectID && target.RunID != "" && !slices.ContainsFunc(runs, func(r agentrun.RunTraceSummary) bool { return r.ID == target.RunID }) {
+			if trace, targetErr := agentrun.ReadRunTrace(loc, target.RunID); targetErr == nil {
 				runs = append(runs, trace.Summary)
 			} else if !os.IsNotExist(targetErr) {
 				slog.WarnContext(ctx, "[trajectory] targeted Run read failed", "project_id", source.ProjectID, "run_id", target.RunID, "error", targetErr)
@@ -169,61 +140,35 @@ func (a *App) GlobalAgentRunTraces(ctx context.Context, limit int, target Global
 		for _, run := range runs {
 			run.Path = ""
 			result.Runs = append(result.Runs, GlobalAgentRunTraceSummary{
-				RunTraceSummary: run,
-				ProjectID:       source.ProjectID,
-				ProjectName:     source.Name,
-				SessionTitle:    sessionTitles[run.SessionID],
-				TrajectoryURI:   trajectory.RunURI(source.ProjectID, run.ID),
+				RunTraceSummary: run, ProjectID: source.ProjectID, ProjectName: source.Name,
+				SessionTitle: sessionTitles[run.SessionID], TrajectoryURI: trajectory.RunURI(source.ProjectID, run.ID),
 			})
 		}
 	}
-	sort.SliceStable(result.Runs, func(i, j int) bool {
-		left, right := result.Runs[i], result.Runs[j]
-		if !left.CreatedAt.Equal(right.CreatedAt) {
-			return left.CreatedAt.After(right.CreatedAt)
-		}
-		if left.ProjectID != right.ProjectID {
-			return left.ProjectID < right.ProjectID
-		}
-		return left.ID < right.ID
+	slices.SortStableFunc(result.Runs, func(l, r GlobalAgentRunTraceSummary) int {
+		return cmp.Or(r.CreatedAt.Compare(l.CreatedAt), cmp.Compare(l.ProjectID, r.ProjectID), cmp.Compare(l.ID, r.ID))
 	})
-	result.Runs = boundedGlobalRunCatalog(result.Runs, limit, target)
+	if len(result.Runs) > limit {
+		idx := slices.IndexFunc(result.Runs, func(r GlobalAgentRunTraceSummary) bool {
+			return r.ProjectID == target.ProjectID && r.ID == target.RunID
+		})
+		if idx >= limit {
+			result.Runs[limit-1] = result.Runs[idx]
+		}
+		result.Runs = result.Runs[:limit]
+	}
 	return result, nil
 }
 
-func boundedGlobalRunCatalog(runs []GlobalAgentRunTraceSummary, limit int, target GlobalAgentRunTraceTarget) []GlobalAgentRunTraceSummary {
-	if len(runs) <= limit {
-		return runs
-	}
-	targetIndex := -1
-	for index, run := range runs {
-		if run.ProjectID == target.ProjectID && run.ID == target.RunID {
-			targetIndex = index
-			break
-		}
-	}
-	if targetIndex < limit || targetIndex < 0 {
-		return runs[:limit]
-	}
-	bounded := append([]GlobalAgentRunTraceSummary(nil), runs[:limit]...)
-	bounded[limit-1] = runs[targetIndex]
-	return bounded
-}
-
-// projectSessionTitles reads only existing Session projections. Missing or
-// damaged metadata must never hide Runs; callers can fall back to Session IDs.
 func projectSessionTitles(stateRoot string, runs []agentrun.RunTraceSummary) (map[string]string, error) {
 	wanted := make(map[string]struct{})
 	for _, run := range runs {
-		if sessionID := strings.TrimSpace(run.SessionID); sessionID != "" {
-			wanted[sessionID] = struct{}{}
+		if id := strings.TrimSpace(run.SessionID); id != "" {
+			wanted[id] = struct{}{}
 		}
 	}
-	if len(wanted) == 0 {
-		return nil, nil
-	}
 	stateRoot = strings.TrimSpace(stateRoot)
-	if stateRoot == "" {
+	if len(wanted) == 0 || stateRoot == "" {
 		return nil, nil
 	}
 	directory := filepath.Join(stateRoot, "sessions")
@@ -248,23 +193,18 @@ func projectSessionTitles(stateRoot string, runs []agentrun.RunTraceSummary) (ma
 	}
 	titles := make(map[string]string, len(wanted))
 	for _, meta := range metas {
-		if _, ok := wanted[meta.ID]; !ok {
-			continue
-		}
-		if title := strings.TrimSpace(meta.Title); title != "" {
-			titles[meta.ID] = title
+		if _, ok := wanted[meta.ID]; ok {
+			if title := strings.TrimSpace(meta.Title); title != "" {
+				titles[meta.ID] = title
+			}
 		}
 	}
 	return titles, nil
 }
 
 func (a *App) DeveloperModeEnabled() bool {
-	if a == nil {
-		return false
-	}
-	a.mu.RLock()
-	defer a.mu.RUnlock()
-	return a.cfg != nil && a.cfg.Labs.DeveloperMode
+	cfg, ok := a.configCopy()
+	return ok && cfg.Labs.DeveloperMode
 }
 
 func (a *App) globalTrajectorySources(ctx context.Context) ([]trajectory.Source, []GlobalAgentRunTraceIssue, error) {
@@ -275,100 +215,53 @@ func (a *App) globalTrajectorySources(ctx context.Context) ([]trajectory.Source,
 	if err != nil {
 		return nil, nil, err
 	}
-	sources := make([]trajectory.Source, 0, len(records))
-	issues := make([]GlobalAgentRunTraceIssue, 0)
+	sources, issues := make([]trajectory.Source, 0, len(records)), make([]GlobalAgentRunTraceIssue, 0)
 	for _, record := range records {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, err
 		}
-		name := strings.TrimSpace(record.Name)
-		if name == "" {
-			name = record.ID
-		}
-		// Trajectory discovery must not open, migrate, or switch a dormant
-		// Project. Its durable StateRoot is sufficient even when content is
-		// archived or temporarily unavailable.
+		name := cmp.Or(strings.TrimSpace(record.Name), record.ID)
 		layout, layoutErr := a.projectRegistry.Layout(record)
 		if layoutErr != nil {
-			issues = append(issues, GlobalAgentRunTraceIssue{
-				ProjectID: record.ID, ProjectName: name, Message: "Project trajectory state is unavailable",
-			})
+			issues = append(issues, GlobalAgentRunTraceIssue{ProjectID: record.ID, ProjectName: name, Message: "Project trajectory state is unavailable"})
 			continue
 		}
-		sources = append(sources, trajectory.Source{
-			ProjectID: record.ID, Name: name, Workspace: layout.ContentRoot, StateRoot: layout.StoreRoot,
-		})
+		sources = append(sources, trajectory.Source{ProjectID: record.ID, Name: name, Workspace: layout.ContentRoot, StateRoot: layout.StoreRoot})
 	}
 	return sources, issues, nil
 }
 
-func (a *App) AgentRunTrace(id string) (agentrun.RunTrace, error) {
-	location, ok := a.agentRunTraceLocation()
-	if !ok {
-		return agentrun.RunTrace{}, ErrNoWorkspace
-	}
-	return agentrun.ReadRunTrace(location, id)
-}
-
-func (a *App) ExportAgentRunTrace(id string) (agentrun.RunTraceExport, error) {
-	location, ok := a.agentRunTraceLocation()
-	if !ok {
-		return agentrun.RunTraceExport{}, ErrNoWorkspace
-	}
-	return agentrun.ExportRunTrace(location, id)
-}
-
-// ProjectAgentRunTraces reads trace summaries from one stable Project without
-// consulting or switching the foreground Book.
-func (a *App) ProjectAgentRunTraces(projectID string, limit int) ([]agentrun.RunTraceSummary, error) {
-	location, err := a.projectAgentRunTraceLocation(projectID)
-	if err != nil {
-		return nil, err
-	}
-	return agentrun.ListRunTraces(location, limit)
-}
-
-func (a *App) ProjectAgentRunTrace(projectID, id string) (agentrun.RunTrace, error) {
-	location, err := a.projectAgentRunTraceLocation(projectID)
-	if err != nil {
-		return agentrun.RunTrace{}, err
-	}
-	return agentrun.ReadRunTrace(location, id)
-}
-
-func (a *App) ExportProjectAgentRunTrace(projectID, id string) (agentrun.RunTraceExport, error) {
-	location, err := a.projectAgentRunTraceLocation(projectID)
-	if err != nil {
-		return agentrun.RunTraceExport{}, err
-	}
-	return agentrun.ExportRunTrace(location, id)
-}
-
-func (a *App) projectAgentRunTraceLocation(projectID string) (agentrun.TraceLocation, error) {
+func withProjectRunTrace[T any](a *App, projectID string, fn func(agentrun.TraceLocation) (T, error)) (T, error) {
+	var zero T
 	if a == nil || a.projectRegistry == nil {
-		return agentrun.TraceLocation{}, fmt.Errorf("Project registry is unavailable")
+		return zero, fmt.Errorf("Project registry is unavailable")
 	}
 	record, err := a.projectRegistry.Get(strings.TrimSpace(projectID))
 	if err != nil {
-		return agentrun.TraceLocation{}, err
+		return zero, err
 	}
 	layout, err := a.projectRegistry.Layout(record)
 	if err != nil {
-		return agentrun.TraceLocation{}, err
+		return zero, err
 	}
-	return agentrun.TraceLocation{Workspace: layout.ContentRoot, StateRoot: layout.StoreRoot}, nil
+	return fn(agentrun.TraceLocation{Workspace: layout.ContentRoot, StateRoot: layout.StoreRoot})
 }
 
-func (a *App) agentRunTraceLocation() (agentrun.TraceLocation, bool) {
-	a.mu.RLock()
-	defer a.mu.RUnlock()
-	workspace := strings.TrimSpace(a.workspace)
-	if workspace == "" {
-		return agentrun.TraceLocation{}, false
-	}
-	stateRoot := ""
-	if a.cfg != nil {
-		stateRoot = strings.TrimSpace(a.cfg.ProjectStoreDir)
-	}
-	return agentrun.TraceLocation{Workspace: workspace, StateRoot: stateRoot}, true
+// ProjectAgentRunTraces reads trace summaries from one stable Project without consulting the foreground Book.
+func (a *App) ProjectAgentRunTraces(projectID string, limit int) ([]agentrun.RunTraceSummary, error) {
+	return withProjectRunTrace(a, projectID, func(loc agentrun.TraceLocation) ([]agentrun.RunTraceSummary, error) {
+		return agentrun.ListRunTraces(loc, limit)
+	})
+}
+
+func (a *App) ProjectAgentRunTrace(projectID, id string) (agentrun.RunTrace, error) {
+	return withProjectRunTrace(a, projectID, func(loc agentrun.TraceLocation) (agentrun.RunTrace, error) {
+		return agentrun.ReadRunTrace(loc, id)
+	})
+}
+
+func (a *App) ExportProjectAgentRunTrace(projectID, id string) (agentrun.RunTraceExport, error) {
+	return withProjectRunTrace(a, projectID, func(loc agentrun.TraceLocation) (agentrun.RunTraceExport, error) {
+		return agentrun.ExportRunTrace(loc, id)
+	})
 }

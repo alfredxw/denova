@@ -34,8 +34,7 @@ func createBookFiles(t *testing.T, application *runtimeapp.App, files map[string
 
 func recordTurnCheckpoint(t *testing.T, application *runtimeapp.App, runID string, mutate func(*workspacefs.Service) []string) {
 	t.Helper()
-	ctx := context.Background()
-	fsSvc := must(application.WorkspaceFSService())(t)
+	ctx, fsSvc := context.Background(), must(application.WorkspaceFSService())(t)
 	vSvc := book.NewVersionService(application.Workspace(), filepath.Join(fsSvc.StateRoot(), "versions", "repository"))
 	handle := must(vSvc.BeginTurnCheckpoint(ctx, runID, "default"))(t)
 	if entry, err := vSvc.FinishTurnCheckpoint(ctx, handle, mutate(fsSvc)); err != nil || entry == nil {
@@ -43,9 +42,9 @@ func recordTurnCheckpoint(t *testing.T, application *runtimeapp.App, runID strin
 	}
 }
 
-func TestBookChaptersHTTPWorkflow(t *testing.T) {
+func TestBookChaptersAndExportHTTPWorkflow(t *testing.T) {
 	application := newTestApplication(t)
-	server, projectID := NewServer(application, "0"), application.ProjectID()
+	server, projectID, workspace := NewServer(application, "0"), application.ProjectID(), application.Workspace()
 	createBookFiles(t, application, map[string]string{
 		"chapters/ch00001-第1章-启程.md": "# 第1章 启程\n\n甲。\n",
 		"chapters/ch00002-第2章-相遇.md": "# 第2章 相遇\n\n乙。\n",
@@ -54,10 +53,9 @@ func TestBookChaptersHTTPWorkflow(t *testing.T) {
 		ProjectID   string `json:"project_id"`
 		CreatedPath string `json:"created_path"`
 		Renames     []struct {
-			From           string `json:"from"`
-			To             string `json:"to"`
-			HeadingUpdated bool   `json:"heading_updated"`
-		} `json:"renames"`
+			From, To       string
+			HeadingUpdated bool `json:"heading_updated"`
+		}
 		BackupID string `json:"backup_id"`
 	}](t, performProjectRequest(t, server, "POST", projectID, "/book/chapters/insert", map[string]any{
 		"kind": "chapter", "title": "过渡", "anchor_path": "chapters/ch00002-第2章-相遇.md", "position": "before",
@@ -69,21 +67,18 @@ func TestBookChaptersHTTPWorkflow(t *testing.T) {
 	mustStatus(t, performProjectRequest(t, server, "POST", projectID, "/book/chapters/delete", map[string]any{"path": "chapters/ch00002-第2章-过渡.md", "renumber": false}), 200)
 	mustStatus(t, performProjectRequest(t, server, "PUT", projectID, "/book/chapters/renumber", map[string]any{"mode": "auto"}), 409)
 	preview := mustDecode[struct {
-		Revision string                      `json:"revision"`
-		Mode     string                      `json:"mode"`
-		Renames  []struct{ From, To string } `json:"renames"`
+		Revision, Mode string
+		Renames        []struct{ From, To string }
 	}](t, performProjectRequest(t, server, "POST", projectID, "/book/chapters/renumber/preview", map[string]any{"mode": "auto"}), 200)
 	if preview.Revision == "" || len(preview.Renames) != 1 || preview.Renames[0].To != "chapters/ch00002-第2章-相遇.md" {
 		t.Fatalf("unexpected preview: %+v", preview)
 	}
 	mustStatus(t, performProjectRequest(t, server, "PUT", projectID, "/book/chapters/renumber", map[string]any{"mode": preview.Mode, "revision": preview.Revision}), 200)
-}
 
-func TestBookExportHTTPScopedAndProjectRoutes(t *testing.T) {
-	application := newTestApplication(t)
-	server, projectID, workspace := NewServer(application, "0"), application.ProjectID(), application.Workspace()
-	must(application.BookAssets().UpdateInfo(workspace, "星河边境", "Denova", ""))(t)
-	createBookFiles(t, application, map[string]string{
+	expApp := newTestApplication(t)
+	expSrv, expPID, expWS := NewServer(expApp, "0"), expApp.ProjectID(), expApp.Workspace()
+	must(expApp.BookAssets().UpdateInfo(expWS, "星河边境", "Denova", ""))(t)
+	createBookFiles(t, expApp, map[string]string{
 		"chapters/v00001-第一卷-风起/ch00001-第一章-开局.md":               "# 第一章 开局\n\n卷一甲。",
 		"chapters/v00001-第一卷-风起/ch00002-第二章-追光.md":               "# 第二章 追光\n\n卷一乙。",
 		"chapters/v00001-第一卷-风起/ch00003-第三章-破晓.md":               "# 第三章 破晓\n\n卷一丙。",
@@ -92,15 +87,15 @@ func TestBookExportHTTPScopedAndProjectRoutes(t *testing.T) {
 		"chapters/v00002-第二卷-云涌/ch00002-第二章-启航/s00002-第二节-夜色.md": "# 第二节 夜色\n\n夜色正文。",
 		"chapters/v00003-第三卷-空卷/ch00001-第一章-空章.md":               "",
 	})
-	proj := "/api/projects/" + projectID + "/book/export?"
+	_ = workspace
+	proj := "/api/projects/" + expPID + "/book/export?"
 	for _, tc := range []struct {
-		name, base string
-		query      url.Values
-		status     int
-		disp, has  []string
-		notHas     []string
+		name, base        string
+		query             url.Values
+		status            int
+		disp, has, notHas []string
 	}{
-		{"full", "/api/books/export?", url.Values{"path": {workspace}, "format": {"txt"}}, 200,
+		{"full", "/api/books/export?", url.Values{"path": {expWS}, "format": {"txt"}}, 200,
 			[]string{`filename="book.txt"`, "filename*=UTF-8''" + url.PathEscape("星河边境.txt")},
 			[]string{"卷一甲。", "卷一丙。", "上篇甲。", "清晨正文。", "夜色正文。"}, nil},
 		{"group", proj, url.Values{"format": {"txt"}, "target": {"chapters/v00002-第二卷-云涌/g01-上篇"}}, 200,
@@ -109,7 +104,7 @@ func TestBookExportHTTPScopedAndProjectRoutes(t *testing.T) {
 			nil, []string{"清晨正文。", "夜色正文。"}, []string{"上篇甲。"}},
 		{"section", proj, url.Values{"format": {"txt"}, "target": {"chapters/v00002-第二卷-云涌/ch00002-第二章-启航/s00002-第二节-夜色.md"}}, 200,
 			nil, []string{"夜色正文。"}, []string{"清晨正文。"}},
-		{"range", "/api/books/export?", url.Values{"path": {workspace}, "format": {"txt"}, "from": {"chapters/v00001-第一卷-风起/ch00002-第二章-追光.md"}, "to": {"chapters/v00001-第一卷-风起/ch00003-第三章-破晓.md"}}, 200,
+		{"range", "/api/books/export?", url.Values{"path": {expWS}, "format": {"txt"}, "from": {"chapters/v00001-第一卷-风起/ch00002-第二章-追光.md"}, "to": {"chapters/v00001-第一卷-风起/ch00003-第三章-破晓.md"}}, 200,
 			[]string{`filename="book.txt"`, "filename*=UTF-8''" + url.PathEscape("星河边境-第二章 追光-第三章 破晓.txt")},
 			[]string{"卷一乙。", "卷一丙。"}, []string{"卷一甲。", "上篇甲。"}},
 		{"invalid range", proj, url.Values{"format": {"txt"}, "from": {"chapters/v00001-第一卷-风起/ch00003-第三章-破晓.md"}, "to": {"chapters/v00001-第一卷-风起/ch00001-第一章-开局.md"}}, 400, nil, nil, nil},
@@ -117,22 +112,10 @@ func TestBookExportHTTPScopedAndProjectRoutes(t *testing.T) {
 		{"empty scope", proj, url.Values{"format": {"txt"}, "target": {"chapters/v00003-第三卷-空卷"}}, 400, nil, nil, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			res := mustStatus(t, performJSONRequest(t, server, "GET", tc.base+tc.query.Encode(), nil), tc.status)
-			for _, d := range tc.disp {
-				if !strings.Contains(res.Header().Get("Content-Disposition"), d) {
-					t.Fatalf("Content-Disposition=%q missing %q", res.Header().Get("Content-Disposition"), d)
-				}
-			}
-			for _, s := range tc.has {
-				if !strings.Contains(res.Body.String(), s) {
-					t.Fatalf("body missing %q", s)
-				}
-			}
-			for _, s := range tc.notHas {
-				if strings.Contains(res.Body.String(), s) {
-					t.Fatalf("body unexpectedly contains %q", s)
-				}
-			}
+			res := mustStatus(t, performJSONRequest(t, expSrv, "GET", tc.base+tc.query.Encode(), nil), tc.status)
+			assertContains(t, res.Header().Get("Content-Disposition"), tc.disp...)
+			assertContains(t, res.Body.String(), tc.has...)
+			assertNotContains(t, res.Body.String(), tc.notHas...)
 		})
 	}
 }
@@ -171,21 +154,16 @@ func TestInlineEditStreamRoundtripAndValidation(t *testing.T) {
 	if enc := string(rec.Header().Peek("Content-Encoding")); enc != "" {
 		t.Fatalf("SSE bypassed gzip failed: %q", enc)
 	}
-	for _, needle := range []string{"event: meta\n", `"lore_count":1`, "event: delta\n", "event: done\n", "夜风掠过栈桥，温照野低声道：“潮汐将至。”"} {
-		if !strings.Contains(rec.Body.String(), needle) {
-			t.Fatalf("SSE missing %q:\n%s", needle, rec.Body.String())
-		}
-	}
+	assertContains(t, rec.Body.String(), "event: meta\n", `"lore_count":1`, "event: delta\n", "event: done\n", "夜风掠过栈桥，温照野低声道：“潮汐将至。”")
 	if after := mustStatus(t, performJSONRequest(t, server, "GET", messagesPath, nil), 200); after.Body.String() != before.Body.String() {
 		t.Fatal("inline edit mutated session history")
 	}
 	unconfigured := newTestAppWithConfig(t, func(cfg *config.Config) {
 		cfg.OpenAIModel, cfg.OpenAIBaseURL, cfg.OpenAIAPIKey = "gpt-5", "https://api.openai.com/v1", ""
 	})
-	payload := mustDecode[map[string]any](t, performJSONRequest(t, NewServer(unconfigured, "0"), "POST", "/api/projects/"+unconfigured.ProjectID()+"/inline-edit/stream", map[string]any{
+	if payload := mustDecode[map[string]any](t, performJSONRequest(t, NewServer(unconfigured, "0"), "POST", "/api/projects/"+unconfigured.ProjectID()+"/inline-edit/stream", map[string]any{
 		"mode": "writing", "instruction": "润色", "selection": "这是一段测试正文。",
-	}), 422)
-	if payload["code"] != "api.inlineEdit.modelRequired" {
+	}), 422); payload["code"] != "api.inlineEdit.modelRequired" {
 		t.Fatalf("error code = %v", payload["code"])
 	}
 }
@@ -198,28 +176,25 @@ func TestUnifiedSnapshotsCommentsAndWorkspaceFS(t *testing.T) {
 	recordTurnCheckpoint(t, application, "run-1", func(fsSvc *workspacefs.Service) []string {
 		_, baseRev, err := fsSvc.ReadFile("chapters/ch01.md")
 		mustNoErr(t, err)
-		res := must(fsSvc.ApplyEdits(ctx, workspacefs.ApplyEditsRequest{
+		editRev = must(fsSvc.ApplyEdits(ctx, workspacefs.ApplyEditsRequest{
 			Path: "chapters/ch01.md", BaseRevision: baseRev,
 			Edits:    []workspacefs.TextEdit{{ID: "edit-1", OldString: "第二段", NewString: "Agent 第二段"}},
 			Metadata: workspacefs.Metadata{RunID: "run-1", SessionID: "default"},
-		}))(t)
-		editRev = res.Revision
+		}))(t).Revision
 		return []string{"chapters/ch01.md"}
 	})
-	list := mustDecode[struct {
+	if list := mustDecode[struct {
 		ProjectID string              `json:"project_id"`
 		Snapshots []book.VersionEntry `json:"snapshots"`
-	}](t, performProjectRequest(t, server, "GET", projectID, "/snapshots?source=turn", nil), 200)
-	if list.ProjectID != projectID || len(list.Snapshots) != 1 || list.Snapshots[0].RunID != "run-1" || len(list.Snapshots[0].Files) != 1 {
+	}](t, performProjectRequest(t, server, "GET", projectID, "/snapshots?source=turn", nil), 200); list.ProjectID != projectID || len(list.Snapshots) != 1 || list.Snapshots[0].RunID != "run-1" || len(list.Snapshots[0].Files) != 1 {
 		t.Fatalf("unexpected snapshots: %#v", list)
 	}
-	diff := mustDecode[book.VersionDiff](t, performProjectRequest(t, server, "GET", projectID, "/snapshots/run-1/diff?comparison=parent", nil), 200)
-	if len(diff.Files) != 1 || diff.Files[0].Original != "第一段\n第二段" || diff.Files[0].Modified != "第一段\nAgent 第二段" || diff.Files[0].AfterSHA256 != editRev {
+	if diff := mustDecode[book.VersionDiff](t, performProjectRequest(t, server, "GET", projectID, "/snapshots/run-1/diff?comparison=parent", nil), 200); len(diff.Files) != 1 || diff.Files[0].Original != "第一段\n第二段" || diff.Files[0].Modified != "第一段\nAgent 第二段" || diff.Files[0].AfterSHA256 != editRev {
 		t.Fatalf("unexpected diff: %#v", diff.Files)
 	}
 	cmt := mustDecode[struct {
-		Workspace string           `json:"workspace"`
-		Comment   comments.Comment `json:"comment"`
+		Workspace string
+		Comment   comments.Comment
 	}](t, performProjectRequest(t, server, "POST", projectID, "/comments", map[string]any{
 		"target":     map[string]any{"kind": "diff", "path": "chapters/ch01.md", "snapshot_id": "run-1", "side": "after"},
 		"session_id": "default", "body": "这里的人称需要确认",
@@ -228,9 +203,7 @@ func TestUnifiedSnapshotsCommentsAndWorkspaceFS(t *testing.T) {
 	if cmt.Workspace != workspace || cmt.Comment.Body != "这里的人称需要确认" {
 		t.Fatalf("unexpected comment: %#v", cmt)
 	}
-	if cl := mustDecode[struct {
-		Comments []comments.Comment `json:"comments"`
-	}](t, performProjectRequest(t, server, "GET", projectID, "/comments?snapshot_id=run-1", nil), 200); len(cl.Comments) != 1 || cl.Comments[0].ID != cmt.Comment.ID {
+	if cl := mustDecode[struct{ Comments []comments.Comment }](t, performProjectRequest(t, server, "GET", projectID, "/comments?snapshot_id=run-1", nil), 200); len(cl.Comments) != 1 || cl.Comments[0].ID != cmt.Comment.ID {
 		t.Fatalf("unexpected comments list: %#v", cl)
 	}
 	analysis := mustDecode[agentchat.ContextAnalysis](t, performProjectRequest(t, server, "POST", projectID, "/agent-chat/chat/context-analysis", map[string]any{
@@ -248,9 +221,7 @@ func TestUnifiedSnapshotsCommentsAndWorkspaceFS(t *testing.T) {
 	if len(trusted) != 1 || trusted[0].Target.Kind != comments.TargetKindDiff || trusted[0].Body != "这里的人称需要确认" {
 		t.Fatalf("review feedback not resolved: %#v", trusted)
 	}
-	if r := mustStatus(t, performProjectRequest(t, server, "POST", projectID, "/agent-chat/chat/context-analysis", map[string]any{"session_id": "default", "message": "请处理审阅意见", "comment_ids": []string{"forged-comment"}}), 404); !strings.Contains(r.Body.String(), `"code":"not_found"`) {
-		t.Fatalf("forged feedback: %s", r.Body.String())
-	}
+	assertContains(t, mustStatus(t, performProjectRequest(t, server, "POST", projectID, "/agent-chat/chat/context-analysis", map[string]any{"session_id": "default", "message": "请处理审阅意见", "comment_ids": []string{"forged-comment"}}), 404).Body.String(), `"code":"not_found"`)
 	mustStatus(t, performProjectRequest(t, server, "PATCH", projectID, "/comments/"+cmt.Comment.ID, map[string]any{"body": "这里的人称已经确认"}), 200)
 	mustStatus(t, performProjectRequest(t, server, "DELETE", projectID, "/comments/"+cmt.Comment.ID, nil), 200)
 	mustStatus(t, performProjectRequest(t, server, "POST", projectID, "/snapshots/run-1/dismiss", nil), 200)
@@ -258,76 +229,64 @@ func TestUnifiedSnapshotsCommentsAndWorkspaceFS(t *testing.T) {
 	if content := must(application.BookService().ReadFile("chapters/ch01.md"))(t); content != "第一段\n第二段" {
 		t.Fatalf("undo content=%q", content)
 	}
-	conflict := mustDecode[struct {
-		Code    string         `json:"code"`
-		Details map[string]any `json:"details"`
+	if conflict := mustDecode[struct {
+		Code    string
+		Details map[string]any
 	}](t, performProjectRequest(t, server, "PUT", projectID, "/files/file", map[string]any{
 		"path": "chapters/ch01.md", "content": "stale write", "base_revision": "sha256:stale",
-	}), 409)
-	if conflict.Code != workspacefs.ErrorCodeRevisionConflict || conflict.Details["actual_revision"] == "" {
+	}), 409); conflict.Code != workspacefs.ErrorCodeRevisionConflict || conflict.Details["actual_revision"] == "" {
 		t.Fatalf("structured conflict missing: %#v", conflict)
 	}
-}
 
-func TestSnapshotSelectiveUndoBackgroundScopingAndSymlinkSwitch(t *testing.T) {
-	ctx := context.Background()
 	t.Run("single path undo", func(t *testing.T) {
-		application := newTestApplication(t)
-		server := NewServer(application, "0")
-		createBookFiles(t, application, map[string]string{"chapters/ch01.md": "chapter draft", "setting/world.md": "world draft"})
-		recordTurnCheckpoint(t, application, "selective-run", func(fsSvc *workspacefs.Service) []string {
+		a := newTestApplication(t)
+		createBookFiles(t, a, map[string]string{"chapters/ch01.md": "chapter draft", "setting/world.md": "world draft"})
+		recordTurnCheckpoint(t, a, "selective-run", func(fsSvc *workspacefs.Service) []string {
 			for p, c := range map[string]string{"chapters/ch01.md": "chapter agent", "setting/world.md": "world agent"} {
 				must(fsSvc.ReplaceFile(ctx, workspacefs.ReplaceFileRequest{Path: p, Content: c}))(t)
 			}
 			return []string{"chapters/ch01.md", "setting/world.md"}
 		})
-		mustStatus(t, performProjectRequest(t, server, "POST", application.ProjectID(), "/snapshots/selective-run/restore", map[string]any{"mode": "undo_turn", "paths": []string{"chapters/ch01.md"}}), 200)
-		if c := must(application.BookService().ReadFile("chapters/ch01.md"))(t); c != "chapter draft" {
-			t.Fatalf("restored chapter=%q", c)
-		}
-		if c := must(application.BookService().ReadFile("setting/world.md"))(t); c != "world agent" {
-			t.Fatalf("unselected file=%q", c)
+		mustStatus(t, performProjectRequest(t, NewServer(a, "0"), "POST", a.ProjectID(), "/snapshots/selective-run/restore", map[string]any{"mode": "undo_turn", "paths": []string{"chapters/ch01.md"}}), 200)
+		if must(a.BookService().ReadFile("chapters/ch01.md"))(t) != "chapter draft" || must(a.BookService().ReadFile("setting/world.md"))(t) != "world agent" {
+			t.Fatal("selective undo mismatch")
 		}
 	})
 	t.Run("background project scoped", func(t *testing.T) {
 		t.Setenv("DENOVA_DIR", "")
-		application := newTestApplication(t)
-		server, projectID, workspace := NewServer(application, "0"), application.ProjectID(), application.Workspace()
-		createBookFiles(t, application, map[string]string{"chapters/ch01.md": "base"})
-		recordTurnCheckpoint(t, application, "background-run", func(fsSvc *workspacefs.Service) []string {
+		a := newTestApplication(t)
+		s, pid, ws := NewServer(a, "0"), a.ProjectID(), a.Workspace()
+		createBookFiles(t, a, map[string]string{"chapters/ch01.md": "base"})
+		recordTurnCheckpoint(t, a, "background-run", func(fsSvc *workspacefs.Service) []string {
 			must(fsSvc.ReplaceFile(ctx, workspacefs.ReplaceFileRequest{Path: "chapters/ch01.md", Content: "background"}))(t)
 			return []string{"chapters/ch01.md"}
 		})
-		mustStatus(t, performJSONRequest(t, server, "POST", "/api/books/create", map[string]string{"title": "Foreground Book"}), 200)
-		if application.ProjectID() == projectID {
+		mustStatus(t, performJSONRequest(t, s, "POST", "/api/books/create", map[string]string{"title": "Foreground Book"}), 200)
+		if a.ProjectID() == pid {
 			t.Fatal("foreground project did not switch")
 		}
-		body := mustDecode[struct {
-			ProjectID string              `json:"project_id"`
-			Snapshots []book.VersionEntry `json:"snapshots"`
-		}](t, performProjectRequest(t, server, "GET", projectID, "/snapshots?source=turn", nil), 200)
-		if body.ProjectID != projectID || len(body.Snapshots) != 1 || body.Snapshots[0].RunID != "background-run" {
+		if body := mustDecode[struct {
+			ProjectID string `json:"project_id"`
+			Snapshots []book.VersionEntry
+		}](t, performProjectRequest(t, s, "GET", pid, "/snapshots?source=turn", nil), 200); body.ProjectID != pid || len(body.Snapshots) != 1 || body.Snapshots[0].RunID != "background-run" {
 			t.Fatalf("background snapshots: %#v", body)
 		}
-		if _, err := application.BookService().ReadFile("chapters/ch01.md"); !os.IsNotExist(err) {
+		if _, err := a.BookService().ReadFile("chapters/ch01.md"); !os.IsNotExist(err) {
 			t.Fatalf("foreground Book not isolated, err=%v", err)
 		}
-		if data := must(os.ReadFile(filepath.Join(workspace, "chapters", "ch01.md")))(t); string(data) != "background" {
-			t.Fatalf("background content=%q", data)
+		if string(must(os.ReadFile(filepath.Join(ws, "chapters", "ch01.md")))(t)) != "background" {
+			t.Fatal("background content mismatch")
 		}
 	})
 	t.Run("symlink canonicalization", func(t *testing.T) {
 		if runtime.GOOS == "windows" {
 			t.Skip("requires optional Windows symlink privileges")
 		}
-		application := newTestApplication(t)
-		ws, link := application.Workspace(), filepath.Join(t.TempDir(), "workspace-link")
+		a := newTestApplication(t)
+		ws, link := a.Workspace(), filepath.Join(t.TempDir(), "workspace-link")
 		mustNoErr(t, os.Symlink(ws, link))
-		if got := must(application.SwitchWorkspace(ctx, link))(t); got != ws || application.Workspace() != ws {
-			t.Fatalf("symlink not canonicalized: got=%q current=%q want=%q", got, application.Workspace(), ws)
-		}
-		if fsSvc := must(application.WorkspaceFSService())(t); fsSvc.Workspace() != ws {
-			t.Fatalf("fs service identity=%q want=%q", fsSvc.Workspace(), ws)
+		if got := must(a.SwitchWorkspace(ctx, link))(t); got != ws || a.Workspace() != ws || must(a.WorkspaceFSService())(t).Workspace() != ws {
+			t.Fatalf("symlink not canonicalized: got=%q want=%q", got, ws)
 		}
 	})
 }

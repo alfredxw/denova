@@ -138,7 +138,7 @@ var settingsFieldErrRules = []errRule{
 }
 
 func writeSettingsSnapshot(c *app.RequestContext, layered config.LayeredSettings) {
-	writeJSON(c, 200, struct {
+	c.JSON(200, struct {
 		config.LayeredSettings
 		AgentConfiguration map[string]agentruntime.AgentConfiguration `json:"agent_configuration"`
 	}{layered, agentruntime.ProjectAgentConfiguration(layered.Effective)})
@@ -156,14 +156,8 @@ func writeSettingsMutationError(c *app.RequestContext, err error) bool {
 	if !errors.As(err, &partial) {
 		return false
 	}
-	status := 500
-	if errors.Is(err, config.ErrInvalidAgentProfile) {
-		status = 400
-	}
-	if errors.Is(err, config.ErrSettingsRevisionConflict) {
-		status = 409
-	}
-	writeJSON(c, status, map[string]any{
+	status := choose(errors.Is(err, config.ErrSettingsRevisionConflict), 409, choose(errors.Is(err, config.ErrInvalidAgentProfile), 400, 500))
+	c.JSON(status, map[string]any{
 		"error": messageKey(c, "api.settings.fileSaveFailed", "paths", strings.Join(partial.FailedPaths(), ", ")),
 		"code":  "settings_file_save_failed", "details": map[string]any{"files": partial.Files},
 	})
@@ -224,7 +218,7 @@ func probeHandler[Req, Res any](isProviderErr func(error) bool, run func(context
 	return func(ctx context.Context, c *app.RequestContext) {
 		if body, ok := bindStrict[Req](c, "detail:"); ok {
 			if res, err := run(ctx, body); err == nil {
-				writeJSON(c, 200, res)
+				c.JSON(200, res)
 			} else if isProviderErr(err) {
 				writeError(c, 422, err.Error())
 			} else {
@@ -259,8 +253,24 @@ func (h *Handlers) handleImageGenerate(ctx context.Context, c *app.RequestContex
 		}
 	} else {
 		usageRun.Finish(analytics.Success)
-		writeJSON(c, 200, res)
+		c.JSON(200, res)
 	}
+}
+
+func (h *Handlers) resolveSpeechSettings(c *app.RequestContext, preview *config.SpeechSettings) (config.SpeechSettings, bool) {
+	if preview != nil {
+		return *preview, true
+	}
+	layered, err := h.app.SettingsService().Snapshot(appsettings.Global())
+	if err != nil {
+		writeSpeechError(c, 500, speech.Service)
+		return config.SpeechSettings{}, false
+	}
+	if layered.Effective.Speech == nil {
+		writeSpeechError(c, 400, speech.Unconfigured)
+		return config.SpeechSettings{}, false
+	}
+	return *layered.Effective.Speech, true
 }
 
 func (h *Handlers) handleSpeech(ctx context.Context, c *app.RequestContext) {
@@ -273,20 +283,11 @@ func (h *Handlers) handleSpeech(ctx context.Context, c *app.RequestContext) {
 		writeSpeechError(c, 400, speech.InvalidInput)
 		return
 	}
-	settings := body.Preview
-	if settings == nil {
-		layered, err := h.app.SettingsService().Snapshot(appsettings.Global())
-		if err != nil {
-			writeSpeechError(c, 500, speech.Service)
-			return
-		}
-		settings = layered.Effective.Speech
-	}
-	if settings == nil {
-		writeSpeechError(c, 400, speech.Unconfigured)
+	settings, ok := h.resolveSpeechSettings(c, body.Preview)
+	if !ok {
 		return
 	}
-	if data, err := h.speechRequests.Synthesize(ctx, body.ID, *settings, body.Input); errors.Is(err, context.Canceled) {
+	if data, err := h.speechRequests.Synthesize(ctx, body.ID, settings, body.Input); errors.Is(err, context.Canceled) {
 		c.Status(204)
 	} else if err != nil {
 		slog.Warn("Speech synthesis failed", "reason", speech.ErrorKey(err))

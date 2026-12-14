@@ -1,16 +1,21 @@
+// Package conversationapp owns the shared project conversation runtime policy
+// used by foreground Writing and independent AgentChat sessions.
 package conversationapp
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 	"time"
 
 	"denova/config"
-	agents "denova/internal/agents"
+	"denova/internal/agents"
 	agentchat "denova/internal/agents/chat"
 	agentcompaction "denova/internal/agents/context/compaction"
 	agentstructural "denova/internal/agents/context/structural"
@@ -23,15 +28,227 @@ import (
 	"denova/internal/agents/runtime/external"
 	externaljournal "denova/internal/agents/runtime/external/journal"
 	"denova/internal/agents/session"
+	novaskills "denova/internal/agents/skills"
 	"denova/internal/agents/toolruntime"
 	appagentruntime "denova/internal/app/agentruntime"
+	interactiveapp "denova/internal/app/interactive"
+	reviewapp "denova/internal/app/review"
+	appsettings "denova/internal/app/settings"
+	"denova/internal/book"
+	booklore "denova/internal/book/lore"
+	imagepreset "denova/internal/image/preset"
+	projectdomain "denova/internal/project"
+	"denova/internal/style"
 
+	"github.com/alfredxw/denova/agent"
 	agentschema "github.com/alfredxw/denova/agent/schema"
 )
 
+// Runtime is an immutable project adapter snapshot.
+type Runtime struct {
+	PageInstructions func(context.Context, string, string, string) (string, error)
+	ProjectID        string
+	ProjectType      projectdomain.Type
+	ProjectStore     string
+	AgentKind        string
+	Session          *session.Session
+	State            *book.State
+	BookService      *book.Service
+	ExecutionRuntime *agentexecution.Runtime
+	Workspace        string
+	VersionService   *book.VersionService
+	Config           config.Config
+	IDETeller        prompts.IDEStoryTeller
+}
+
+// InspectedTurn is the read-only prospective provider request and prompt composition.
+type InspectedTurn struct {
+	Inspection  agent.Inspection
+	Composition prompts.SystemPromptComposition
+}
+
+func InspectPrepared(ctx context.Context, runtime Runtime, request agentchat.ChatRequest, options agentrun.Options) (InspectedTurn, error) {
+	if runtime.ExecutionRuntime == nil {
+		return InspectedTurn{}, fmt.Errorf("conversation Agent runtime is unavailable")
+	}
+	built, err := appagentruntime.BuildConversationAgent(ctx, &runtime.Config, runtime.State, runtime.IDETeller, runtime.AgentKind, agents.AgentHostCapabilities{Interactive: true})
+	if err != nil {
+		return InspectedTurn{}, err
+	}
+	options.IdleTimeout, options.ToolResultMaxBytes, options.SystemPromptLog = appagentruntime.IdleTimeout(runtime.Config), appagentruntime.ToolResultMaxBytes(runtime.Config), built.Composition
+	inspection, err := runtime.ExecutionRuntime.Inspect(ctx, agentexecution.Cycle{
+		Definition: built.Definition, Conversation: ProjectConversation(runtime, request),
+		BookService: runtime.BookService, Request: request, Options: options,
+	})
+	return InspectedTurn{Inspection: inspection, Composition: built.Composition}, err
+}
+
+func Prepare(ctx context.Context, runtime Runtime, request agentchat.ChatRequest) (Runtime, agentchat.ChatRequest, error) {
+	if page := request.PageContext; page != nil {
+		if page.PluginID == "" || page.PageID == "" || len(page.Data) > 32<<10 || !json.Valid(page.Data) || runtime.PageInstructions == nil {
+			return Runtime{}, request, fmt.Errorf("invalid plugin page context")
+		}
+		var err error
+		if request.PageInstructions, err = runtime.PageInstructions(ctx, runtime.ProjectID, page.PluginID, page.PageID); err != nil {
+			return Runtime{}, request, err
+		}
+		request.WritingSkill = ""
+	}
+	switch runtime.ProjectType {
+	case projectdomain.TypeGeneral, projectdomain.TypeAgents, projectdomain.TypeBook:
+	default:
+		return Runtime{}, request, fmt.Errorf("unsupported project type %q", runtime.ProjectType)
+	}
+	dataDir := runtime.Config.DataDir()
+	isBook := runtime.ProjectType == projectdomain.TypeBook
+	if !isBook {
+		if err := ctx.Err(); err != nil {
+			return Runtime{}, request, err
+		}
+		runtime.Config.Workspace, runtime.Config.ProjectID, runtime.Config.ProjectStoreDir = runtime.Workspace, runtime.ProjectID, runtime.ProjectStore
+	} else {
+		runtime.Config.Workspace = runtime.Workspace
+		runtime.IDETeller = appagentruntime.WritingTellerForConfig(&runtime.Config)
+	}
+	storeDir := runtime.ProjectStore
+	if isBook {
+		storeDir = runtime.Config.ProjectStoreDir
+	}
+	layered, loadErr := config.LoadLayeredWithStartupConfigAt(dataDir, runtime.Workspace, config.ProjectConfigPath(storeDir))
+	if loadErr != nil && !isBook {
+		return Runtime{}, request, fmt.Errorf("load General Agent project settings: %w", loadErr)
+	}
+	if loadErr == nil {
+		appsettings.ApplyLayered(&runtime.Config, layered)
+	} else {
+		slog.ErrorContext(ctx, fmt.Sprintf("[agent-task] load layered settings failed workspace=%s err=%v", runtime.Workspace, loadErr))
+	}
+	if !isBook {
+		runtime.Config.Workspace, runtime.Config.ProjectID, runtime.Config.ProjectStoreDir = runtime.Workspace, runtime.ProjectID, runtime.ProjectStore
+	}
+	appsettings.ApplyLocale(&runtime.Config, request.Locale)
+	if isBook {
+		if loadErr == nil {
+			runtime.Config.IDEStoryTellerID = cmp.Or(strings.TrimSpace(request.TellerID), layered.Effective.IDEStoryTellerID, style.DefaultID)
+			teller := interactiveapp.LoadWritingTeller(dataDir, runtime.Config.IDEStoryTellerID)
+			runtime.Config.IDEStoryTellerID = cmp.Or(teller.ID, runtime.Config.IDEStoryTellerID)
+			request.TellerID = runtime.Config.IDEStoryTellerID
+			slog.InfoContext(ctx, fmt.Sprintf("[agent-task] load ide narrative style id=%s workspace=%s", runtime.Config.IDEStoryTellerID, runtime.Workspace))
+			if len(teller.StyleRefs) > 0 || len(teller.StyleRules) > 0 {
+				request.StyleRules = appagentruntime.StyleRules(dataDir, teller.StyleRefs, teller.StyleRules)
+				slog.InfoContext(ctx, fmt.Sprintf("[agent-task] inject teller style rules teller_id=%s scenes=%q count=%d rules=%q", teller.ID, request.StyleScenes, len(request.StyleRules), appagentruntime.StyleRuleNames(request.StyleRules)))
+			}
+			runtime.IDETeller = appagentruntime.WritingTeller(teller, request.StyleRules)
+		}
+		if request.PageContext == nil {
+			applyImagePresetPolicy(&runtime, &request)
+			if err := ApplyWritingSkillPolicy(ctx, &runtime, &request); err != nil {
+				return Runtime{}, request, err
+			}
+		}
+	}
+	if err := reviewapp.Resolve(ctx, ReviewRuntime(runtime), &request); err != nil {
+		return Runtime{}, request, err
+	}
+	if isBook {
+		if _, err := booklore.NewStore(runtime.Workspace).ProgressiveContextMarkdown(); err != nil {
+			return Runtime{}, request, fmt.Errorf("prepare lore index context: %w", err)
+		}
+	}
+	if _, err := agentconversation.ApplySession(runtime.Session, &runtime.Config, runtime.AgentKind); err != nil {
+		return Runtime{}, request, err
+	}
+	return runtime, request, nil
+}
+
+func ProjectConversation(runtime Runtime, request agentchat.ChatRequest) *agentconversation.SessionConversation {
+	if runtime.AgentKind == agentrun.AgentKindGeneral {
+		return agentconversation.NewSessionConversationForAgent(runtime.Session, &runtime.Config, runtime.AgentKind).
+			WithInputVisibility(request.InputVisibility).WithInputDisplayContent(request.DisplayMessage)
+	}
+	rc := prompts.IDEWorkspaceRuntimeContextsForContext(runtime.State, request.IDEContext)
+	return agentconversation.NewSessionConversationForAgentWithRuntimeContexts(
+		runtime.Session, &runtime.Config, config.AgentKindIDE, rc.StableTitle, rc.Stable, rc.DynamicTitle, rc.Dynamic,
+	).WithInputVisibility(request.InputVisibility).WithInputDisplayContent(request.DisplayMessage)
+}
+
+func BindReviewFeedback(options agentrun.Options, runtime Runtime, request agentchat.ChatRequest) agentrun.Options {
+	return reviewapp.BindInputCommit(options, ReviewRuntime(runtime), request)
+}
+
+func ReviewRuntime(runtime Runtime) reviewapp.Runtime {
+	sessionID := ""
+	if runtime.Session != nil {
+		sessionID = runtime.Session.ID
+	}
+	return reviewapp.Runtime{
+		Workspace: runtime.Workspace, StateRoot: runtime.ProjectStore, SessionID: sessionID,
+		BookService: runtime.BookService, VersionService: runtime.VersionService,
+	}
+}
+
+func applyImagePresetPolicy(runtime *Runtime, request *agentchat.ChatRequest) {
+	if runtime == nil || request == nil {
+		return
+	}
+	presetID := cmp.Or(imagepreset.NormalizeID(request.ImagePresetID), imagepreset.NormalizeID(runtime.Config.IDEImagePresetID), imagepreset.DefaultID)
+	request.ImagePresetID = presetID
+	preset := imagepreset.DefaultPreset()
+	if strings.TrimSpace(runtime.Config.DataDir()) != "" {
+		if loaded, err := imagepreset.NewLibrary(runtime.Config.DataDir()).Get(presetID); err != nil {
+			slog.ErrorContext(context.Background(), fmt.Sprintf("[agent-task] load image preset failed id=%s workspace=%s err=%v; fallback=%s", presetID, runtime.Workspace, err, imagepreset.DefaultID))
+		} else {
+			preset = loaded
+		}
+	}
+	sysPrompt, toolPrompt := preset.PromptForTargets(imagepreset.TargetAgentSystem), preset.PromptForTargets(imagepreset.TargetToolRequest)
+	request.ImagePreset = agentchat.ImagePresetContext{ID: preset.ID, Name: preset.Name, AgentSystemPrompt: sysPrompt, ToolRequestPrompt: toolPrompt}
+	runtime.Config.ImagePresetToolPrompt = toolPrompt
+	runtime.IDETeller.ImagePresetID, runtime.IDETeller.ImagePresetName, runtime.IDETeller.ImagePresetSystemPrompt = preset.ID, preset.Name, sysPrompt
+	slog.InfoContext(context.Background(), fmt.Sprintf("[agent-task] selected image preset id=%s name=%q workspace=%s agent_system_chars=%d tool_request_chars=%d", preset.ID, preset.Name, runtime.Workspace, len([]rune(sysPrompt)), len([]rune(toolPrompt))))
+}
+
+func ApplyWritingSkillPolicy(ctx context.Context, runtime *Runtime, request *agentchat.ChatRequest) error {
+	if runtime == nil || request == nil {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	selected := novaskills.ResolveWritingSkillName(&runtime.Config, request.WritingSkill)
+	backend := novaskills.NewAgentBackend(
+		novaskills.NewDirectories(runtime.Config.SkillsDir, runtime.Config.DataDir(), runtime.Workspace),
+		config.AgentKindIDE, config.ResolveAgentSkillOverrides(&runtime.Config, config.AgentKindIDE),
+	)
+	available, err := backend.List(ctx)
+	if err != nil {
+		return fmt.Errorf("list available writing Skills: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	availableNames := make(map[string]bool, len(available))
+	for _, skill := range available {
+		if skill.HasCapability(novaskills.CapabilityWritingWorkflow) {
+			availableNames[skill.Name] = true
+		}
+	}
+	switch {
+	case availableNames[selected]:
+		request.WritingSkill = selected
+		slog.InfoContext(ctx, fmt.Sprintf("[agent-task] selected writing skill name=%s workspace=%s", request.WritingSkill, runtime.Workspace))
+	case selected != config.DefaultWritingSkillName && availableNames[config.DefaultWritingSkillName]:
+		request.WritingSkill = config.DefaultWritingSkillName
+		slog.WarnContext(ctx, fmt.Sprintf("[agent-task] writing skill unavailable name=%s workspace=%s; fallback=%s", selected, runtime.Workspace, config.DefaultWritingSkillName))
+	default:
+		request.WritingSkill = ""
+		slog.InfoContext(ctx, fmt.Sprintf("[agent-task] no active writing skill available requested=%s workspace=%s; continue without writing skill", selected, runtime.Workspace))
+	}
+	return nil
+}
+
 // Execution keeps product preparation and task lifecycle common while selecting
-// one executor. Only foreground entries may use external runtimes; automation
-// must stay on the Native lane.
+// one executor. Automation stays on the Native lane.
 type Execution struct {
 	Composition prompts.SystemPromptComposition
 	runtime     Runtime
@@ -101,10 +318,7 @@ func (e Execution) Start(ctx context.Context, request agentchat.ChatRequest, con
 	op := &Operation{conversation: conversation}
 	if e.external == nil {
 		accepted, err := e.runtime.ExecutionRuntime.Start(ctx, agentexecution.StartRequest{
-			Cycle: agentexecution.Cycle{
-				Definition: e.native.Definition, Conversation: conversation,
-				BookService: e.runtime.BookService, Request: request, Options: options,
-			}, Emit: emit,
+			Cycle: agentexecution.Cycle{Definition: e.native.Definition, Conversation: conversation, BookService: e.runtime.BookService, Request: request, Options: options}, Emit: emit,
 		})
 		op.accepted = accepted
 		return op, err
@@ -118,11 +332,7 @@ func (e Execution) Start(ctx context.Context, request agentchat.ChatRequest, con
 	if err := e.engines.RecoverAndReconcile(ctx, e.runtime.ProjectID, e.runtime.Session, e.runtime.Workspace, e.runtime.ProjectStore); err != nil {
 		return nil, err
 	}
-	state, err := agentruntime.SessionState(options, e.runtime.Session)
-	if err != nil {
-		return nil, err
-	}
-	control, err := e.engines.ExternalControl(options, state)
+	control, err := e.externalControl(options)
 	if err != nil {
 		return nil, err
 	}
@@ -132,6 +342,14 @@ func (e Execution) Start(ctx context.Context, request agentchat.ChatRequest, con
 	}
 	op.accepted, op.external = accepted, true
 	return op, nil
+}
+
+func (e Execution) externalControl(options agentrun.Options) (*agentruntime.ExternalController, error) {
+	state, err := agentruntime.SessionState(options, e.runtime.Session)
+	if err != nil {
+		return nil, err
+	}
+	return e.engines.ExternalControl(options, state)
 }
 
 // ExternalFactory rebuilds product context at each accepted input boundary.
@@ -161,11 +379,9 @@ func (e Execution) ExternalFactory(initial agentchat.ChatRequest, conversation *
 		}
 		if resumeAccepted {
 			request = agentchat.CallerView(input.Request).Request()
-			request.CommandID = "resume-" + rand.Text()
+			request.CommandID, request.DisplayMessage = "resume-"+rand.Text(), ""
 			request.Message = "Continue the accepted task from the confirmed conversation and tool outcomes. Do not repeat effects that already succeeded."
-			request.InputVisibility = agentrun.InputModelOnly
-			request.AttachedFiles = input.Request.AttachedFiles
-			request.DisplayMessage = ""
+			request.InputVisibility, request.AttachedFiles = agentrun.InputModelOnly, input.Request.AttachedFiles
 		}
 		if previous == nil || resumeAccepted {
 			consumed := 0
@@ -181,8 +397,7 @@ func (e Execution) ExternalFactory(initial agentchat.ChatRequest, conversation *
 			if len(guidance) > 0 {
 				joined := strings.Join(guidance, "\n\n")
 				request.Message += "\n\nAdditional user instructions:\n" + joined
-				request.DisplayMessage = joined
-				request.InputVisibility = agentrun.InputVisible
+				request.DisplayMessage, request.InputVisibility = joined, agentrun.InputVisible
 			}
 		}
 		request = agentchat.CaptureChatRequestCallerInput(request)
@@ -229,11 +444,7 @@ func (e Execution) Compact(ctx context.Context, commandID string, options agentr
 		})
 		return res.Compaction, err
 	}
-	state, err := agentruntime.SessionState(options, e.runtime.Session)
-	if err != nil {
-		return agentcompaction.Result{}, err
-	}
-	control, err := e.engines.ExternalControl(options, state)
+	control, err := e.externalControl(options)
 	if err != nil {
 		return agentcompaction.Result{}, err
 	}
@@ -273,9 +484,7 @@ func (e Execution) RemoveCompaction(ctx context.Context, commandID string, optio
 	if e.external != nil {
 		return false, fmt.Errorf("external runtime compaction cannot be removed through Native checkpoint controls")
 	}
-	res, err := e.runtime.ExecutionRuntime.ExecuteStructuralOperation(ctx, e.nativeStructuralCycle(options), agentstructural.Spec{
-		CommandID: commandID, Action: agentstructural.Remove,
-	})
+	res, err := e.runtime.ExecutionRuntime.ExecuteStructuralOperation(ctx, e.nativeStructuralCycle(options), agentstructural.Spec{CommandID: commandID, Action: agentstructural.Remove})
 	return res.Removed, err
 }
 

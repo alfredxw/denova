@@ -1,152 +1,111 @@
 package app
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"denova/config"
+	"denova/internal/agents/attachment"
 	"denova/internal/agents/skills"
 	apptask "denova/internal/app/task"
+	"denova/internal/automation"
 	"denova/internal/book"
+	"denova/internal/interactive"
 	projectdomain "denova/internal/project"
+
+	agentschema "github.com/alfredxw/denova/agent/schema"
 )
 
 func TestBookChaptersInsertDeleteRenumberAndBackupRestore(t *testing.T) {
-	ctx, root := context.Background(), t.TempDir()
-	application, err := New(ctx, &config.Config{OpenAIModel: "test-model", DenovaDir: root})
-	if err != nil {
-		t.Fatal(err)
-	}
+	ctx, root := t.Context(), t.TempDir()
+	application := must(New(ctx, &config.Config{OpenAIModel: "test-model", DenovaDir: root}))(t)
 	defer application.Close()
 
-	created, err := application.CreateBook(ctx, root, "Numbering Book", "", "", book.StructureChapters)
-	if err != nil {
-		t.Fatal(err)
-	}
+	created := must(application.CreateBook(ctx, root, "Numbering Book", "", "", book.StructureChapters))(t)
 	files := book.NewService(created.Workspace)
 	for path, body := range map[string]string{
 		"chapters/ch00001-第1章-启程.md": "# 第1章 启程\n\n甲。\n",
 		"chapters/ch00002-第2章-相遇.md": "# 第2章 相遇\n\n乙。\n",
 	} {
-		if err := files.Create(path, "file", body); err != nil {
-			t.Fatal(err)
-		}
+		mustOK(t, files.Create(path, "file", body))
 	}
-	if err := files.SetChapterConfirmed("chapters/ch00002-第2章-相遇.md", true); err != nil {
-		t.Fatal(err)
-	}
+	mustOK(t, files.SetChapterConfirmed("chapters/ch00002-第2章-相遇.md", true))
 
-	inserted, err := application.InsertBookChapter(ctx, created.ProjectID, book.ManuscriptInsertOptions{
+	inserted := must(application.InsertBookChapter(ctx, created.ProjectID, book.ManuscriptInsertOptions{
 		Kind: book.ManuscriptItemChapter, Title: "插章", AnchorPath: "chapters/ch00002-第2章-相遇.md", Position: book.InsertBefore,
 		Labels: book.OrdinalLabels{
 			Chapter: func(order int) string { return fmt.Sprintf("第%d章", order) },
 			Section: func(order int) string { return fmt.Sprintf("第%d节", order) },
 		},
-	}, "Before inserting chapter")
-	if err != nil || inserted.BackupID == "" || inserted.CreatedPath != "chapters/ch00002-第2章-插章.md" || len(inserted.Renames) != 1 {
-		t.Fatalf("inserted=%+v err=%v", inserted, err)
+	}, "Before inserting chapter"))(t)
+	if inserted.BackupID == "" || inserted.CreatedPath != "chapters/ch00002-第2章-插章.md" || len(inserted.Renames) != 1 {
+		t.Fatalf("inserted=%+v", inserted)
 	}
 	if _, summary, err := application.ProjectBook().Summary(ctx, created.ProjectID); err != nil || len(summary.Chapters) != 3 || summary.Chapters[2].Path != "chapters/ch00003-第3章-相遇.md" || !summary.Chapters[2].Confirmed {
 		t.Fatalf("summary=%+v err=%v", summary.Chapters, err)
 	}
-	if _, err := application.DeleteBookChapter(ctx, created.ProjectID, "chapters/ch00002-第2章-插章.md", false, "Before delete"); err != nil {
-		t.Fatal(err)
-	}
+	_ = must(application.DeleteBookChapter(ctx, created.ProjectID, "chapters/ch00002-第2章-插章.md", false, "Before delete"))(t)
 	preview, _, err := application.BookChapterRenumber(ctx, created.ProjectID, book.NumberingModeAuto, "", "Before renumber")
 	if err != nil || len(preview.Renames) != 1 || preview.Renames[0].To != "chapters/ch00002-第2章-相遇.md" {
 		t.Fatalf("preview=%+v err=%v", preview, err)
 	}
-	if err := files.WriteFile("chapters/ch00003-第3章-相遇.md", "# 第3章 相遇\n\n乙改。\n"); err != nil {
-		t.Fatal(err)
-	}
+	mustOK(t, files.WriteFile("chapters/ch00003-第3章-相遇.md", "# 第3章 相遇\n\n乙改。\n"))
 	if _, _, err := application.BookChapterRenumber(ctx, created.ProjectID, book.NumberingModeAuto, preview.Revision, "Before renumber"); !errors.Is(err, book.ErrRenumberConflict) {
 		t.Fatalf("expected ErrRenumberConflict, got %v", err)
 	}
 	fresh, _, err := application.BookChapterRenumber(ctx, created.ProjectID, book.NumberingModeAuto, "", "Before renumber")
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustOK(t, err)
 	if _, backupID, err := application.BookChapterRenumber(ctx, created.ProjectID, book.NumberingModeAuto, fresh.Revision, "Before renumber"); err != nil || backupID == "" {
 		t.Fatalf("apply err=%v backupID=%q", err, backupID)
 	}
-	if body, err := files.ReadFile("chapters/ch00002-第2章-相遇.md"); err != nil || body != "# 第2章 相遇\n\n乙改。\n" {
-		t.Fatalf("body=%q err=%v", body, err)
+	if body := must(files.ReadFile("chapters/ch00002-第2章-相遇.md"))(t); body != "# 第2章 相遇\n\n乙改。\n" {
+		t.Fatalf("body=%q", body)
 	}
-	if _, err := application.RestoreProjectVersion(ctx, created.ProjectID, inserted.BackupID, nil); err != nil {
-		t.Fatal(err)
-	}
-	if restored, err := files.ReadFile("chapters/ch00002-第2章-相遇.md"); err != nil || restored != "# 第2章 相遇\n\n乙。\n" {
-		t.Fatalf("restored=%q err=%v", restored, err)
+	_ = must(application.RestoreProjectVersion(ctx, created.ProjectID, inserted.BackupID, nil))(t)
+	if restored := must(files.ReadFile("chapters/ch00002-第2章-相遇.md"))(t); restored != "# 第2章 相遇\n\n乙。\n" {
+		t.Fatalf("restored=%q", restored)
 	}
 }
 
 func TestBookStructureRejectsStalePreviewAndRestoresWholeBook(t *testing.T) {
-	ctx, root := context.Background(), t.TempDir()
-	application, err := New(ctx, &config.Config{OpenAIModel: "test-model", DenovaDir: root})
-	if err != nil {
-		t.Fatal(err)
-	}
+	ctx, root := t.Context(), t.TempDir()
+	application := must(New(ctx, &config.Config{OpenAIModel: "test-model", DenovaDir: root}))(t)
 	defer application.Close()
-	created, err := application.CreateBook(ctx, root, "Structure Book", "", "", book.StructureVolumes)
-	if err != nil {
-		t.Fatal(err)
-	}
-	files := book.NewService(created.Workspace)
-	path := "chapters/v00001-Volume/ch00001-Chapter.md"
-	if err := files.Create(path, "file", "Original prose"); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Join(created.Workspace, "chapters/v00002-Empty"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := files.SetChapterConfirmed(path, true); err != nil {
-		t.Fatal(err)
-	}
+	created := must(application.CreateBook(ctx, root, "Structure Book", "", "", book.StructureVolumes))(t)
+	files, path := book.NewService(created.Workspace), "chapters/v00001-Volume/ch00001-Chapter.md"
+	mustOK(t, files.Create(path, "file", "Original prose"))
+	mustOK(t, os.MkdirAll(filepath.Join(created.Workspace, "chapters/v00002-Empty"), 0o755))
+	mustOK(t, files.SetChapterConfirmed(path, true))
+
 	titles := book.StructureTitles{Volume: "Volume 1", Section: "Section 1"}
-	preview, err := application.BookStructure(ctx, created.ProjectID, book.StructureSections, "", titles, "Before chapter structure change")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := files.WriteFile(path, "Edited prose"); err != nil {
-		t.Fatal(err)
-	}
+	preview := must(application.BookStructure(ctx, created.ProjectID, book.StructureSections, "", titles, "Before chapter structure change"))(t)
+	mustOK(t, files.WriteFile(path, "Edited prose"))
 	if _, err := application.BookStructure(ctx, created.ProjectID, book.StructureSections, preview.Revision, titles, "Before chapter structure change"); !errors.Is(err, book.ErrStructureConflict) {
 		t.Fatalf("stale preview error=%v", err)
 	}
-	if preview, err = application.BookStructure(ctx, created.ProjectID, book.StructureSections, "", titles, "Before chapter structure change"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := application.BookStructure(ctx, created.ProjectID, book.StructureSections, preview.Revision, titles, "Before chapter structure change"); err != nil {
-		t.Fatal(err)
-	}
-	history, err := application.ProjectFiles().VersionHistory(created.ProjectID, 10)
-	if err != nil {
-		t.Fatal(err)
-	}
-	backup := ""
-	for _, v := range history {
-		if v.Message == "Before chapter structure change" {
-			backup = v.ID
-			break
-		}
-	}
-	if backup == "" {
+	preview = must(application.BookStructure(ctx, created.ProjectID, book.StructureSections, "", titles, "Before chapter structure change"))(t)
+	_ = must(application.BookStructure(ctx, created.ProjectID, book.StructureSections, preview.Revision, titles, "Before chapter structure change"))(t)
+	history := must(application.ProjectFiles().VersionHistory(created.ProjectID, 10))(t)
+	idx := slices.IndexFunc(history, func(v book.VersionEntry) bool { return v.Message == "Before chapter structure change" })
+	if idx < 0 {
 		t.Fatal("missing explicit structure backup")
 	}
-	if _, err := application.RestoreProjectVersion(ctx, created.ProjectID, backup, nil); err != nil {
-		t.Fatal(err)
-	}
+	_ = must(application.RestoreProjectVersion(ctx, created.ProjectID, history[idx].ID, nil))(t)
 	if summary, err := files.Summary(); err != nil || summary.Structure != book.StructureVolumes || len(summary.Chapters) != 1 || summary.Chapters[0].Path != path || !summary.Chapters[0].Confirmed || len(summary.Manuscript) != 2 || len(summary.Manuscript[1].Children) != 0 {
 		t.Fatalf("restored summary=%+v err=%v", summary, err)
 	}
-	if content, err := files.ReadFile(path); err != nil || content != "Edited prose" {
-		t.Fatalf("restored content=%q err=%v", content, err)
+	if content := must(files.ReadFile(path))(t); content != "Edited prose" {
+		t.Fatalf("restored content=%q", content)
 	}
 }
 
@@ -154,22 +113,11 @@ func TestPortableApprovalRulesUseProjectIDForManagedProjects(t *testing.T) {
 	t.Parallel()
 	dataRoot, externalRoot := t.TempDir(), t.TempDir()
 	managedRoot := filepath.Join(dataRoot, "projects", "Portable Book")
-	if err := os.MkdirAll(managedRoot, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	mustOK(t, os.MkdirAll(managedRoot, 0o755))
 	registry := projectdomain.NewRegistry(dataRoot)
-	managed, err := registry.Add(managedRoot, projectdomain.TypeBook, "Portable Book")
-	if err != nil {
-		t.Fatal(err)
-	}
-	external, err := registry.Add(externalRoot, projectdomain.TypeBook, "External Book")
-	if err != nil {
-		t.Fatal(err)
-	}
-	records, err := registry.List(true)
-	if err != nil {
-		t.Fatal(err)
-	}
+	managed := must(registry.Add(managedRoot, projectdomain.TypeBook, "Portable Book"))(t)
+	external := must(registry.Add(externalRoot, projectdomain.TypeBook, "External Book"))(t)
+	records := must(registry.List(true))(t)
 	makeRule := func(id, projectID, workspace string) config.AgentApprovalRule {
 		return config.AgentApprovalRule{
 			ID: "approval-" + id, Scope: config.AgentApprovalRuleWorkspace, ProjectID: projectID, Workspace: workspace,
@@ -191,55 +139,33 @@ func TestPortableApprovalRulesUseProjectIDForManagedProjects(t *testing.T) {
 func TestArchiveProjectCancelsReadsAndPreservesContentAndStore(t *testing.T) {
 	root, workspace := t.TempDir(), t.TempDir()
 	registry := projectdomain.NewRegistry(root)
-	record, err := registry.Add(workspace, projectdomain.TypeGeneral, "Archive test")
-	if err != nil {
-		t.Fatal(err)
-	}
-	layout, err := registry.EnsureStore(record)
-	if err != nil {
-		t.Fatal(err)
-	}
+	record := must(registry.Add(workspace, projectdomain.TypeGeneral, "Archive test"))(t)
+	layout := must(registry.EnsureStore(record))(t)
 	paths := []string{filepath.Join(workspace, "draft.md"), filepath.Join(layout.StoreRoot, "preserved.jsonl")}
 	for _, p := range paths {
-		if err := os.WriteFile(p, []byte("preserved"), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, p, []byte("preserved"))
 	}
 	application := &App{cfg: &config.Config{NovaDir: root}, projectRegistry: registry}
 	t.Cleanup(application.Close)
-	operation, err := application.AcquireProjectOperation(context.Background(), record.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
+	operation := must(application.AcquireProjectOperation(t.Context(), record.ID))(t)
 	defer operation.Release()
 	done := make(chan error, 1)
 	runAppErrorTestGoroutine(done, "archive Project", func() error {
-		_, err := application.ArchiveProject(context.Background(), record.ID)
+		_, err := application.ArchiveProject(t.Context(), record.ID)
 		return err
 	})
-	select {
-	case <-operation.Context().Done():
-	case <-time.After(time.Second):
-		t.Fatal("archive did not cancel Project read")
-	}
+	awaitDone(t, operation.Context().Done(), time.Second, "archive did not cancel Project read")
 	if _, err := application.ProjectVersionStatus(operation.Context(), record.ID); !errors.Is(err, context.Canceled) {
 		t.Fatalf("version read after archive began = %v", err)
 	}
 	operation.Release()
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatal(err)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("archive did not finish after canceled read exited")
-	}
-	if record, err = registry.Get(record.ID); err != nil || record.ArchivedAt == nil {
+	mustOK(t, awaitErr(t, done, time.Second, "archive did not finish after canceled read exited"))
+	if record, err := registry.Get(record.ID); err != nil || record.ArchivedAt == nil {
 		t.Fatalf("Project not archived: %#v %v", record, err)
 	}
 	for _, p := range paths {
-		if data, err := os.ReadFile(p); err != nil || string(data) != "preserved" {
-			t.Fatalf("archive changed user data: %q %v", data, err)
+		if data := must(os.ReadFile(p))(t); string(data) != "preserved" {
+			t.Fatalf("archive changed user data: %q", data)
 		}
 	}
 }
@@ -248,66 +174,36 @@ func TestInactiveProjectsUntouchedByStartupAndSkillScan(t *testing.T) {
 	t.Run("skill_scan", func(t *testing.T) {
 		data, workspace := t.TempDir(), t.TempDir()
 		registry := projectdomain.NewRegistry(data)
-		record, err := registry.Add(workspace, projectdomain.TypeGeneral, "Inactive project")
-		if err != nil {
-			t.Fatal(err)
-		}
-		layout, err := registry.Layout(record)
-		if err != nil {
-			t.Fatal(err)
-		}
+		record := must(registry.Add(workspace, projectdomain.TypeGeneral, "Inactive project"))(t)
+		layout := must(registry.Layout(record))(t)
 		legacy := filepath.Join(workspace, ".nova", "skills", "legacy", skills.SkillFileName)
 		content := skills.DefaultContent("legacy", "Local Skill")
-		if err := os.MkdirAll(filepath.Dir(legacy), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(legacy, []byte(content), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, legacy, []byte(content))
 		application := &App{cfg: &config.Config{DenovaDir: data}, projectRegistry: registry}
-		application.ResourceExchange().UpdateDue(context.Background(), time.Now(), application.ApplyResourcePlan)
+		application.ResourceExchange().UpdateDue(t.Context(), time.Now(), application.ApplyResourcePlan)
 		for _, p := range []string{filepath.Join(workspace, "skills"), layout.StoreRoot} {
 			if _, err := os.Stat(p); !os.IsNotExist(err) {
 				t.Fatalf("background scan created %s: %v", p, err)
 			}
 		}
-		if got, err := os.ReadFile(legacy); err != nil || string(got) != content {
-			t.Fatalf("background scan changed legacy content: %v", err)
+		if got := must(os.ReadFile(legacy))(t); string(got) != content {
+			t.Fatalf("background scan changed legacy content: %q", got)
 		}
 	})
 
 	t.Run("startup_lazy_project", func(t *testing.T) {
 		root := t.TempDir()
 		workspace := filepath.Join(root, "projects", "Unused")
-		if err := os.MkdirAll(filepath.Join(workspace, "history"), 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(workspace, "history", "CON.txt"), []byte("retained"), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		mustWriteFile(t, filepath.Join(workspace, "history", "CON.txt"), []byte("retained"))
 		registry := projectdomain.NewRegistry(root)
-		record, err := registry.Add(workspace, projectdomain.TypeBook, "Unused")
-		if err != nil {
-			t.Fatal(err)
-		}
-		layout, err := registry.Layout(record)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.MkdirAll(layout.StoreRoot, 0o700); err != nil {
-			t.Fatal(err)
-		}
+		record := must(registry.Add(workspace, projectdomain.TypeBook, "Unused"))(t)
+		layout := must(registry.Layout(record))(t)
 		receipt := filepath.Join(layout.StoreRoot, "migration.json")
-		if err := os.WriteFile(receipt, []byte("unreadable migration receipt"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		application, err := New(context.Background(), &config.Config{DenovaDir: root, OpenAIModel: "test-model"})
-		if err != nil {
-			t.Fatalf("unused Project blocked startup: %v", err)
-		}
+		mustWriteFile(t, receipt, []byte("unreadable migration receipt"))
+		application := must(New(t.Context(), &config.Config{DenovaDir: root, OpenAIModel: "test-model"}))(t)
 		application.Close()
-		if raw, err := os.ReadFile(receipt); err != nil || string(raw) != "unreadable migration receipt" {
-			t.Fatalf("startup modified unused Project Store: %q %v", raw, err)
+		if raw := must(os.ReadFile(receipt))(t); string(raw) != "unreadable migration receipt" {
+			t.Fatalf("startup modified unused Project Store: %q", raw)
 		}
 		if _, _, err := registry.Resolve(record.ID, true); err == nil {
 			t.Fatal("using the Project did not validate its migration receipt")
@@ -316,18 +212,12 @@ func TestInactiveProjectsUntouchedByStartupAndSkillScan(t *testing.T) {
 }
 
 func TestUpdateRestartWaitsForWorkAndFencesAdmission(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	a := &App{cfg: &config.Config{NovaDir: t.TempDir()}, workspace: t.TempDir()}
 	a.ensureServices()
-	background, err := a.acquireRootOperation(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
+	background := must(a.acquireRootOperation(ctx))(t)
 	defer background.Release()
-	image, err := a.acquireWorkspaceOperation(ctx, a.workspace, true)
-	if err != nil {
-		t.Fatal(err)
-	}
+	image := must(a.acquireWorkspaceOperation(ctx, a.workspace, true))(t)
 	fence := func() (bool, error) {
 		a.mu.Lock()
 		defer a.mu.Unlock()
@@ -337,14 +227,8 @@ func TestUpdateRestartWaitsForWorkAndFencesAdmission(t *testing.T) {
 		t.Fatalf("restarted during image operation: %v %v", ready, err)
 	}
 	image.Release()
-	task, err := apptask.NewDeferred(func(task *apptask.Task) error {
-		a.mu.Lock()
-		defer a.mu.Unlock()
-		return a.registerWorkspaceTaskLocked(task, a.workspace, true)
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	register := func(task *apptask.Task) error { return registerWorkspaceTaskForTest(a, task) }
+	task := must(apptask.NewDeferred(register))(t)
 	if ready, err := fence(); err != nil || ready {
 		t.Fatalf("restarted during registered Task: %v %v", ready, err)
 	}
@@ -357,19 +241,78 @@ func TestUpdateRestartWaitsForWorkAndFencesAdmission(t *testing.T) {
 		op.Release()
 		t.Fatal("image operation slipped past restart fence")
 	}
-	if _, err := apptask.NewDeferred(func(task *apptask.Task) error {
-		a.mu.Lock()
-		defer a.mu.Unlock()
-		return a.registerWorkspaceTaskLocked(task, a.workspace, true)
-	}); err == nil {
+	if _, err := apptask.NewDeferred(register); err == nil {
 		t.Fatal("Task slipped past restart fence")
 	}
 	if _, err := a.applyUpdateNow(ctx, "missing"); err == nil {
 		t.Fatal("applied without a transaction")
 	}
-	op, err := a.acquireWorkspaceOperation(ctx, a.workspace, true)
-	if err != nil {
-		t.Fatalf("failed update stranded admission: %v", err)
+	must(a.acquireWorkspaceOperation(ctx, a.workspace, true))(t).Release()
+}
+
+func TestManagedDataDirectoryRunsAfterCopyingToAnotherRoot(t *testing.T) {
+	ctx, parent := t.Context(), t.TempDir()
+	firstRoot, secondRoot := filepath.Join(parent, "denova-first"), filepath.Join(parent, "denova-second")
+	firstApp := must(New(ctx, &config.Config{OpenAIModel: "test-model", DenovaDir: firstRoot, ResumeLastWorkspace: false}))(t)
+	t.Cleanup(firstApp.Close)
+	created := must(firstApp.CreateBook(ctx, firstRoot, "Portable Book", "Writer", "Move test", ""))(t)
+	projectID := created.ProjectID
+	firstLayout := must(firstApp.projectRegistry.Layout(must(firstApp.projectRegistry.Get(projectID))(t)))(t)
+	sess := must(must(firstApp.AgentChat().ProjectRuntime(ctx, projectID))(t).SessionStore.GetOrCreate("portable-session"))(t)
+	attachments := must(attachment.Materialize(
+		firstLayout.StoreRoot, attachment.SessionScope(sess.ID), "portable-command",
+		[]attachment.Upload{{
+			Name: "note.txt", MediaType: "text/plain",
+			DataURL: "data:text/plain;base64," + base64.StdEncoding.EncodeToString([]byte("portable attachment")),
+		}},
+	))(t)
+	mustOK(t, sess.Append(agentschema.UserMessageWithAttachments("Keep this conversation", attachments)))
+	createdTask := must(automation.NewProjectStore(firstRoot, projectID, firstLayout.ContentRoot, firstLayout.StoreRoot).Create(automation.TaskDefinition{
+		Scope: automation.ScopeWorkspace, Name: "Portable task", Template: automation.TemplateCustomPrompt,
+	}))(t)
+	firstApp.Close()
+
+	// A byte-for-byte copy models a fully stopped process moving the tree.
+	mustOK(t, os.CopyFS(secondRoot, os.DirFS(firstRoot)))
+	secondApp := must(New(ctx, &config.Config{OpenAIModel: "test-model", DenovaDir: secondRoot, ResumeLastWorkspace: true}))(t)
+	t.Cleanup(secondApp.Close)
+	wantWorkspace := filepath.Join(secondRoot, "projects", "Portable Book")
+	canonicalWorkspace := must(filepath.EvalSymlinks(wantWorkspace))(t)
+	if secondApp.ProjectID() != projectID || secondApp.Workspace() != canonicalWorkspace {
+		t.Fatalf("moved app identity/workspace = %q / %q, want %q / %q", secondApp.ProjectID(), secondApp.Workspace(), projectID, canonicalWorkspace)
 	}
-	op.Release()
+	secondLayout := must(secondApp.projectRegistry.Layout(must(secondApp.projectRegistry.Get(projectID))(t)))(t)
+	if meta, err := secondApp.bookMetaStore.Read(secondLayout.ContentRoot, secondLayout.StoreRoot); err != nil || meta.Title != "Portable Book" || meta.Author != "Writer" {
+		t.Fatalf("moved Book metadata=%#v err=%v", meta, err)
+	}
+	history := must(must(secondApp.AgentChat().ProjectRuntime(ctx, projectID))(t).SessionStore.Get("portable-session"))(t).History()
+	if len(history) != 1 || history[0].Content != "Keep this conversation" || len(history[0].Attachments) != 1 {
+		t.Fatalf("moved Session history=%#v", history)
+	}
+	if content := must(os.ReadFile(filepath.Join(secondLayout.StoreRoot, filepath.FromSlash(history[0].Attachments[0].Path))))(t); string(content) != "portable attachment" {
+		t.Fatalf("moved attachment=%q", content)
+	}
+	if tasks, err := automation.NewProjectStore(secondRoot, projectID, secondLayout.ContentRoot, secondLayout.StoreRoot).ListInScope(automation.ScopeWorkspace); err != nil || len(tasks) != 1 || tasks[0].ID != createdTask.ID || tasks[0].Target.Workspace != canonicalWorkspace {
+		t.Fatalf("moved automation tasks=%#v err=%v", tasks, err)
+	}
+	storyStore := interactive.NewStore(secondLayout.ContentRoot)
+	t.Cleanup(func() { _ = storyStore.Close() })
+	if storyIndex, err := storyStore.Index(); err != nil || len(storyIndex.Stories) != 1 {
+		t.Fatalf("moved Game state=%#v err=%v", storyIndex, err)
+	}
+	needles := [][]byte{[]byte(firstRoot), []byte(filepath.ToSlash(firstRoot)), []byte(strings.ReplaceAll(firstRoot, `\`, `\\`))}
+	mustOK(t, filepath.WalkDir(secondRoot, func(path string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil || entry.IsDir() {
+			return walkErr
+		}
+		content, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if slices.ContainsFunc(needles, func(n []byte) bool { return len(n) > 0 && bytes.Contains(content, n) }) {
+			rel, _ := filepath.Rel(secondRoot, path)
+			return fmt.Errorf("moved Denova file %s retained obsolete runtime root", rel)
+		}
+		return nil
+	}))
 }

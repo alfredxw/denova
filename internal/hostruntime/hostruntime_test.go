@@ -33,6 +33,22 @@ func exeName(name string) string {
 	return name
 }
 
+func assertSameFile(t *testing.T, got, want string) {
+	t.Helper()
+	gi, ge := os.Stat(got)
+	wi, we := os.Stat(want)
+	if ge != nil || we != nil || !os.SameFile(gi, wi) {
+		t.Fatalf("got %q, want same file as %q", got, want)
+	}
+}
+
+func setEnvs(t *testing.T, val string, keys ...string) {
+	t.Helper()
+	for _, k := range keys {
+		t.Setenv(k, val)
+	}
+}
+
 func TestAgentCLIsDiscoverNativeExecutablesAndRejectIDELauncher(t *testing.T) {
 	dir := t.TempDir()
 	if runtime.GOOS == "windows" {
@@ -119,12 +135,7 @@ func TestCodexDiscoveryAndHome(t *testing.T) {
 		t.Fatalf("missing executable resolved to %q", got)
 	}
 	if installed := os.Getenv("DENOVA_TEST_CODEX_EXE"); installed != "" {
-		got := DiscoverCodex([]string{"PATH=" + filepath.Dir(installed)})
-		gi, ge := os.Stat(got)
-		wi, we := os.Stat(installed)
-		if ge != nil || we != nil || !os.SameFile(gi, wi) {
-			t.Fatalf("DiscoverCodex = %q, want installed %q", got, installed)
-		}
+		assertSameFile(t, DiscoverCodex([]string{"PATH=" + filepath.Dir(installed)}), installed)
 	}
 }
 
@@ -165,11 +176,7 @@ func TestEnvironmentAndExecutablesFallbacks(t *testing.T) {
 	dir := t.TempDir()
 	bashPath := writeFixture(t, filepath.Join(dir, exeName("bash")), "test executable")
 	discovered := DiscoverForExecutableWithEnvironment("", []string{"PATH=" + dir, "PATHEXT=.EXE"}, filepath.Join(dir, "missing-bash"))
-	di, de := os.Stat(discovered.Bash)
-	wi, we := os.Stat(bashPath)
-	if de != nil || we != nil || !os.SameFile(di, wi) {
-		t.Fatalf("Bash = %q, want fallback %q", discovered.Bash, bashPath)
-	}
+	assertSameFile(t, discovered.Bash, bashPath)
 }
 
 func TestResolveEnvironmentCoalescesConcurrentCaptures(t *testing.T) {
@@ -295,27 +302,20 @@ func TestProxySelectionAndParsing(t *testing.T) {
 }
 
 func TestNewHTTPProxySnapshotsAndHostDefaults(t *testing.T) {
-	for _, key := range []string{"NO_PROXY", "no_proxy"} {
-		t.Setenv(key, "")
-	}
+	setEnvs(t, "", "NO_PROXY", "no_proxy")
 	first := NewHTTPProxy()
-	for _, key := range []string{"HTTPS_PROXY", "https_proxy"} {
-		t.Setenv(key, "http://first:7890")
-	}
+	setEnvs(t, "http://first:7890", "HTTPS_PROXY", "https_proxy")
 	req, _ := http.NewRequest(http.MethodGet, "https://api.github.com", nil)
 	if got, err := first(req); err != nil || got == nil || got.Host != "first:7890" {
 		t.Fatalf("initial proxy=%v err=%v", got, err)
 	}
-	for _, key := range []string{"HTTPS_PROXY", "https_proxy"} {
-		t.Setenv(key, "http://second:7890")
-	}
+	setEnvs(t, "http://second:7890", "HTTPS_PROXY", "https_proxy")
 	if got, err := first(req); err != nil || got == nil || got.Host != "first:7890" {
 		t.Fatalf("existing client lost snapshot: %v %v", got, err)
 	}
 	if got, err := NewHTTPProxy()(req); err != nil || got == nil || got.Host != "second:7890" {
 		t.Fatalf("new client reused cache: %v %v", got, err)
 	}
-
 	for _, key := range []string{"HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"} {
 		t.Setenv(key, "")
 		_ = os.Unsetenv(key)

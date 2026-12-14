@@ -1,20 +1,63 @@
-// Package lifecycle provides hierarchical admission scopes for long-lived
-// application work. Closing a scope first fences new work, then cancels and
-// waits for every admitted lease and child scope.
+// Package concurrency provides reference-counted keyed locks and hierarchical
+// admission scopes for long-lived application work.
 package concurrency
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"sync"
 )
 
+// KeyFunc canonicalizes a key before locking (e.g. symlinked paths).
+type KeyFunc func(string) string
+
+// KeyedLock is a reference-counted, key-addressable mutex.
+type KeyedLock struct {
+	mu      sync.Mutex
+	entries map[string]*lockEntry
+	keyFunc KeyFunc
+}
+
+type lockEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
+func NewKeyedLock(keyFunc KeyFunc) *KeyedLock {
+	if keyFunc == nil {
+		keyFunc = func(key string) string { return key }
+	}
+	return &KeyedLock{entries: make(map[string]*lockEntry), keyFunc: keyFunc}
+}
+
+func (l *KeyedLock) Lock(key string) func() {
+	key = l.keyFunc(key)
+	l.mu.Lock()
+	e := l.entries[key]
+	if e == nil {
+		e = &lockEntry{}
+		l.entries[key] = e
+	}
+	e.refs++
+	l.mu.Unlock()
+
+	e.mu.Lock()
+	return func() {
+		e.mu.Unlock()
+		l.mu.Lock()
+		if e.refs--; e.refs == 0 {
+			delete(l.entries, key)
+		}
+		l.mu.Unlock()
+	}
+}
+
 var (
-	// ErrClosing reports that a scope has fenced new work and is draining.
 	ErrClosing = errors.New("lifecycle scope is closing")
-	// ErrClosed reports that a scope has finished draining.
-	ErrClosed = errors.New("lifecycle scope is closed")
+	ErrClosed  = errors.New("lifecycle scope is closed")
 )
 
 type scopeState uint8
@@ -25,16 +68,12 @@ const (
 	scopeClosed
 )
 
-// Scope is a hierarchical admission and cancellation boundary. A Lease must
-// be released exactly once when its operation has stopped touching resources
-// owned by the scope.
+// Scope is a hierarchical admission and cancellation boundary.
 type Scope struct {
-	name   string
-	parent *Scope
-
-	ctx    context.Context
-	cancel context.CancelFunc
-
+	name     string
+	parent   *Scope
+	ctx      context.Context
+	cancel   context.CancelFunc
 	mu       sync.Mutex
 	state    scopeState
 	leases   int
@@ -51,19 +90,13 @@ type Lease struct {
 	stop   func() bool
 }
 
-// NewRoot creates an open root scope.
-func NewRoot(name string) *Scope {
-	ctx, cancel := context.WithCancel(context.Background())
-	return &Scope{
-		name:     name,
-		ctx:      ctx,
-		cancel:   cancel,
-		children: make(map[*Scope]struct{}),
-		done:     make(chan struct{}),
-	}
+func newScope(name string, parent *Scope, parentCtx context.Context) *Scope {
+	ctx, cancel := context.WithCancel(parentCtx)
+	return &Scope{name: name, parent: parent, ctx: ctx, cancel: cancel, children: make(map[*Scope]struct{}), done: make(chan struct{})}
 }
 
-// Child creates an open child. Closing the parent closes and waits for it.
+func NewRoot(name string) *Scope { return newScope(name, nil, context.Background()) }
+
 func (s *Scope) Child(name string) (*Scope, error) {
 	if s == nil {
 		return nil, ErrClosed
@@ -73,20 +106,11 @@ func (s *Scope) Child(name string) (*Scope, error) {
 	if err := s.admissionErrorLocked(); err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithCancel(s.ctx)
-	child := &Scope{
-		name:     name,
-		parent:   s,
-		ctx:      ctx,
-		cancel:   cancel,
-		children: make(map[*Scope]struct{}),
-		done:     make(chan struct{}),
-	}
+	child := newScope(name, s, s.ctx)
 	s.children[child] = struct{}{}
 	return child, nil
 }
 
-// Acquire atomically admits one operation.
 func (s *Scope) Acquire() (*Lease, error) {
 	if s == nil {
 		return nil, ErrClosed
@@ -100,9 +124,6 @@ func (s *Scope) Acquire() (*Lease, error) {
 	return &Lease{scope: s}, nil
 }
 
-// AcquireContext admits one operation and returns a context canceled by
-// either the caller or the scope. Releasing the lease also releases the
-// derived context resources.
 func (s *Scope) AcquireContext(parent context.Context) (context.Context, *Lease, error) {
 	if parent == nil {
 		parent = context.Background()
@@ -112,13 +133,10 @@ func (s *Scope) AcquireContext(parent context.Context) (context.Context, *Lease,
 		return nil, nil, err
 	}
 	ctx, cancel := context.WithCancel(parent)
-	lease.cancel = cancel
-	lease.stop = context.AfterFunc(s.Context(), cancel)
+	lease.cancel, lease.stop = cancel, context.AfterFunc(s.Context(), cancel)
 	return ctx, lease, nil
 }
 
-// Context is canceled as soon as scope closing begins. It must not be used as
-// evidence that all owners have exited; Wait provides that barrier.
 func (s *Scope) Context() context.Context {
 	if s == nil {
 		ctx, cancel := context.WithCancel(context.Background())
@@ -128,7 +146,6 @@ func (s *Scope) Context() context.Context {
 	return s.ctx
 }
 
-// Name returns the diagnostic name of the scope.
 func (s *Scope) Name() string {
 	if s == nil {
 		return ""
@@ -136,15 +153,12 @@ func (s *Scope) Name() string {
 	return s.name
 }
 
-// ActiveLeases counts operations on this scope, excluding its children. The
-// caller must also fence admission when using this observation for a transition.
 func (s *Scope) ActiveLeases() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.leases
 }
 
-// Release ends an admitted operation. It is idempotent.
 func (l *Lease) Release() {
 	if l == nil || l.scope == nil {
 		return
@@ -166,9 +180,6 @@ func (l *Lease) Release() {
 	})
 }
 
-// BeginClose synchronously fences new work and cancels the scope. Draining
-// proceeds independently, so a caller that stops waiting cannot strand a
-// half-closed scope.
 func (s *Scope) BeginClose() {
 	if s == nil {
 		return
@@ -177,21 +188,15 @@ func (s *Scope) BeginClose() {
 		s.mu.Lock()
 		s.state = scopeClosing
 		s.cancel()
-		children := make([]*Scope, 0, len(s.children))
-		for child := range s.children {
-			children = append(children, child)
-		}
+		children := slices.Collect(maps.Keys(s.children))
 		s.tryFinishLocked()
 		s.mu.Unlock()
-
 		for _, child := range children {
 			child.BeginClose()
 		}
 	})
 }
 
-// Wait waits until every admitted operation and child has exited. The caller
-// context only controls waiting; it never reopens or abandons the close.
 func (s *Scope) Wait(ctx context.Context) error {
 	if s == nil {
 		return nil
@@ -207,7 +212,6 @@ func (s *Scope) Wait(ctx context.Context) error {
 	}
 }
 
-// Close fences, cancels, and waits for the full subtree.
 func (s *Scope) Close(ctx context.Context) error {
 	s.BeginClose()
 	return s.Wait(ctx)
@@ -230,12 +234,10 @@ func (s *Scope) tryFinishLocked() {
 	}
 	s.state = scopeClosed
 	close(s.done)
-	parent := s.parent
-	if parent == nil {
-		return
+	if parent := s.parent; parent != nil {
+		parent.mu.Lock()
+		delete(parent.children, s)
+		parent.tryFinishLocked()
+		parent.mu.Unlock()
 	}
-	parent.mu.Lock()
-	delete(parent.children, s)
-	parent.tryFinishLocked()
-	parent.mu.Unlock()
 }

@@ -3,7 +3,6 @@ package handlers
 import (
 	"context"
 	"errors"
-	"io"
 	"log/slog"
 	"os"
 	"strings"
@@ -276,22 +275,11 @@ func (h *Handlers) handleResourcePreview(ctx context.Context, c *app.RequestCont
 	var source resourceexchange.Source
 	var raw []byte
 	if strings.HasPrefix(string(c.ContentType()), "multipart/form-data") {
-		header, err := c.FormFile("file")
-		if err != nil || header.Size > platform.MaxPackageBytes {
-			writeErrorKey(c, 400, "market.errors.invalidFile")
+		fn, data, ok := readUploadedFile(c, platform.MaxPackageBytes, "market.errors.invalidFile", "market.errors.invalidFile", "market.errors.invalidFile")
+		if !ok {
 			return
 		}
-		file, err := header.Open()
-		if err != nil {
-			exchangeError(ctx, c, err)
-			return
-		}
-		defer file.Close()
-		if raw, err = io.ReadAll(io.LimitReader(file, platform.MaxPackageBytes+1)); err != nil || len(raw) > platform.MaxPackageBytes {
-			writeErrorKey(c, 400, "market.errors.invalidFile")
-			return
-		}
-		source = resourceexchange.Source{Kind: "file", Filename: header.Filename}
+		raw, source = data, resourceexchange.Source{Kind: "file", Filename: fn}
 	} else {
 		var in struct {
 			resourceexchange.Source

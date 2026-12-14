@@ -1,11 +1,12 @@
 package app
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"log/slog"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -23,8 +24,6 @@ const (
 	versionSummaryMaxPromptRunes  = 7000
 )
 
-type versionSummaryGeneratorFunc func(context.Context, *config.Config, string) (string, error)
-
 type versionSummaryResources struct {
 	workspace      string
 	cfg            *config.Config
@@ -36,11 +35,11 @@ type versionSummaryResources struct {
 
 func (a *App) ProjectFileMutationVersioning(projectID, workspace, stateRoot string) projectfilesapp.MutationVersioning {
 	fallback := projectfilesapp.MutationVersioning{Settings: book.DefaultVersionAutoSettings()}
-	if a == nil {
+	if a == nil || strings.TrimSpace(projectID) == "" {
 		return fallback
 	}
 	a.mu.RLock()
-	if a.cfg == nil || strings.TrimSpace(projectID) == "" {
+	if a.cfg == nil {
 		a.mu.RUnlock()
 		return fallback
 	}
@@ -101,16 +100,6 @@ func (a *App) DismissProjectSnapshot(ctx context.Context, projectID, snapshotID 
 	})
 }
 
-func (a *App) UndoProjectTurn(ctx context.Context, projectID, snapshotID string, paths []string) (book.VersionRestoreResult, error) {
-	return withProjectOp(a, ctx, projectID, func(op *ProjectOperation) (book.VersionRestoreResult, error) {
-		result, err := a.ProjectFiles().UndoTurn(op.Context(), op.Layout().ProjectID, snapshotID, paths)
-		if err == nil && len(result.RestoredPaths) > 0 {
-			a.Automation().CheckTriggersAfterProjectMutation(op.Context(), op.Layout().ProjectID, "snapshot_undo", result.RestoredPaths)
-		}
-		return result, err
-	})
-}
-
 func (a *App) ProjectVersionDiff(ctx context.Context, projectID, versionID string, options book.VersionDiffOptions) (book.VersionDiff, error) {
 	return withProjectOp(a, ctx, projectID, func(op *ProjectOperation) (book.VersionDiff, error) {
 		return a.ProjectFiles().VersionDiff(op.Context(), op.Layout().ProjectID, versionID, options)
@@ -123,13 +112,25 @@ func (a *App) ProjectVersionRestorePlan(ctx context.Context, projectID, versionI
 	})
 }
 
-func (a *App) RestoreProjectVersion(ctx context.Context, projectID, versionID string, paths []string) (book.VersionRestoreResult, error) {
+func (a *App) restoreProjectFiles(ctx context.Context, projectID, source string, fn func(context.Context, string) (book.VersionRestoreResult, error)) (book.VersionRestoreResult, error) {
 	return withProjectOp(a, ctx, projectID, func(op *ProjectOperation) (book.VersionRestoreResult, error) {
-		result, err := a.ProjectFiles().RestoreVersion(op.Context(), op.Layout().ProjectID, versionID, paths)
+		result, err := fn(op.Context(), op.Layout().ProjectID)
 		if err == nil && len(result.RestoredPaths) > 0 {
-			a.Automation().CheckTriggersAfterProjectMutation(op.Context(), op.Layout().ProjectID, "version_restore", result.RestoredPaths)
+			a.Automation().CheckTriggersAfterProjectMutation(op.Context(), op.Layout().ProjectID, source, result.RestoredPaths)
 		}
 		return result, err
+	})
+}
+
+func (a *App) UndoProjectTurn(ctx context.Context, projectID, snapshotID string, paths []string) (book.VersionRestoreResult, error) {
+	return a.restoreProjectFiles(ctx, projectID, "snapshot_undo", func(ctx context.Context, pid string) (book.VersionRestoreResult, error) {
+		return a.ProjectFiles().UndoTurn(ctx, pid, snapshotID, paths)
+	})
+}
+
+func (a *App) RestoreProjectVersion(ctx context.Context, projectID, versionID string, paths []string) (book.VersionRestoreResult, error) {
+	return a.restoreProjectFiles(ctx, projectID, "version_restore", func(ctx context.Context, pid string) (book.VersionRestoreResult, error) {
+		return a.ProjectFiles().RestoreVersion(ctx, pid, versionID, paths)
 	})
 }
 
@@ -162,7 +163,7 @@ func (a *App) CreateProjectVersion(ctx context.Context, projectID, message strin
 			}
 			defer func() { _ = store.Close() }()
 		}
-		message, err = a.inferVersionMessageForResources(op.Context(), message, book.VersionSourceManual, versionSummaryResources{
+		message, err = inferVersionMessageForResources(op.Context(), message, book.VersionSourceManual, versionSummaryResources{
 			workspace: resources.Workspace, cfg: &runtimeConfig, bookService: resources.Files,
 			versionService: resources.VersionService, sessionStore: store, settings: resources.Settings,
 		})
@@ -176,34 +177,7 @@ func (a *App) CreateProjectVersion(ctx context.Context, projectID, message strin
 	})
 }
 
-func (a *App) setVersionSummaryGeneratorForTest(generator versionSummaryGeneratorFunc) func() {
-	if a == nil {
-		return func() {}
-	}
-	a.mu.Lock()
-	previous := a.versionSummaryGenerator
-	a.versionSummaryGenerator = generator
-	a.mu.Unlock()
-	return func() {
-		a.mu.Lock()
-		a.versionSummaryGenerator = previous
-		a.mu.Unlock()
-	}
-}
-
-func (a *App) versionSummaryGeneratorSnapshot() versionSummaryGeneratorFunc {
-	if a != nil {
-		a.mu.RLock()
-		generator := a.versionSummaryGenerator
-		a.mu.RUnlock()
-		if generator != nil {
-			return generator
-		}
-	}
-	return agentmodeltask.GenerateVersionSummary
-}
-
-func (a *App) inferVersionMessageForResources(ctx context.Context, explicitMessage, source string, runtime versionSummaryResources) (string, error) {
+func inferVersionMessageForResources(ctx context.Context, explicitMessage, source string, runtime versionSummaryResources) (string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -219,7 +193,7 @@ func (a *App) inferVersionMessageForResources(ctx context.Context, explicitMessa
 		return fallbackVersionMessage(source, nil), nil
 	}
 	if instruction := buildVersionSummaryInstruction(status, source, runtime.bookService, runtime.versionService); instruction != "" {
-		if summary, err := a.versionSummaryGeneratorSnapshot()(ctx, runtime.cfg, instruction); err == nil && strings.TrimSpace(summary) != "" {
+		if summary, err := agentmodeltask.GenerateVersionSummary(ctx, runtime.cfg, instruction); err == nil && strings.TrimSpace(summary) != "" {
 			persistAgentCallWithStore(runtime.sessionStore, config.AgentKindVersionSummary, instruction, summary)
 			return strings.TrimSpace(summary), nil
 		} else if err != nil {
@@ -234,31 +208,28 @@ func (a *App) inferVersionMessageForResources(ctx context.Context, explicitMessa
 }
 
 func buildVersionSummaryInstruction(status book.VersionStatus, source string, bookService *book.Service, versionService *book.VersionService) string {
-	changes := append([]book.VersionChange(nil), status.Changes...)
+	changes := slices.Clone(status.Changes)
 	if len(changes) == 0 {
 		return ""
 	}
-	sort.SliceStable(changes, func(i, j int) bool { return changes[i].Path < changes[j].Path })
+	slices.SortStableFunc(changes, func(a, b book.VersionChange) int { return cmp.Compare(a.Path, b.Path) })
 
 	var sb strings.Builder
 	sb.WriteString("请根据以下 Denova 小说工程变更，推理这次版本保存说明。\n")
 	sb.WriteString("要求：只概括对创作内容或工程文件最关键的变化；不要逐文件罗列；不要提到 Git、diff、快照。\n")
 	fmt.Fprintf(&sb, "保存来源：%s\n变更数量：%d\n变更文件：\n", versionSourceLabel(source), len(changes))
-	for i, change := range changes {
-		if i >= versionSummaryMaxChanges {
-			fmt.Fprintf(&sb, "- 另有 %d 个文件变更\n", len(changes)-i)
-			break
-		}
+	shown := changes[:min(len(changes), versionSummaryMaxChanges)]
+	for _, change := range shown {
 		fmt.Fprintf(&sb, "- %s %s\n", versionStatusLabel(change.Status), change.Path)
+	}
+	if extra := len(changes) - len(shown); extra > 0 {
+		fmt.Fprintf(&sb, "- 另有 %d 个文件变更\n", extra)
 	}
 	if bookService == nil || versionService == nil {
 		return limitRunes(sb.String(), versionSummaryMaxPromptRunes)
 	}
 	sb.WriteString("\n变更内容摘要：\n")
-	for i, change := range changes {
-		if i >= versionSummaryMaxChanges {
-			break
-		}
+	for _, change := range shown {
 		sb.WriteString(versionChangeContext(bookService, versionService, status.Latest, change))
 	}
 	return limitRunes(sb.String(), versionSummaryMaxPromptRunes)
@@ -317,33 +288,16 @@ func fallbackVersionMessage(source string, changes []book.VersionChange) string 
 	return fmt.Sprintf("%s：%s文件（%s）", prefix, strings.Join(parts, "、"), strings.Join(paths, "、"))
 }
 
-func versionSourceLabel(source string) string {
-	switch source {
-	case book.VersionSourceManual:
-		return "手动保存"
-	case book.VersionSourceTimer:
-		return "自动版本"
-	case book.VersionSourceAgent:
-		return "Agent 自动保存"
-	case book.VersionSourceRollbackBackup:
-		return "回滚前备份"
-	default:
-		return "保存版本"
-	}
+var versionSourceLabels = map[string]string{
+	book.VersionSourceManual: "手动保存", book.VersionSourceTimer: "自动版本",
+	book.VersionSourceAgent: "Agent 自动保存", book.VersionSourceRollbackBackup: "回滚前备份",
 }
+var versionStatusLabels = map[string]string{"added": "新增", "modified": "修改", "deleted": "删除"}
 
-func versionStatusLabel(status string) string {
-	switch status {
-	case "added":
-		return "新增"
-	case "modified":
-		return "修改"
-	case "deleted":
-		return "删除"
-	default:
-		return status
-	}
+func versionSourceLabel(source string) string {
+	return cmp.Or(versionSourceLabels[source], "保存版本")
 }
+func versionStatusLabel(status string) string { return cmp.Or(versionStatusLabels[status], status) }
 
 func limitRunes(value string, max int) string {
 	if max <= 0 || utf8.RuneCountInString(value) <= max {

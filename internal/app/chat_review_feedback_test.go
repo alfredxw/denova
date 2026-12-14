@@ -4,9 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -26,240 +26,134 @@ import (
 	agentmodel "github.com/alfredxw/denova/agent/model"
 )
 
-func bookReviewRuntime(workspace string, sess *session.Session) reviewapp.Runtime {
-	sessionID := ""
-	if sess != nil {
-		sessionID = sess.ID
-	}
+func bookReviewRuntime(workspace, sessionID string) reviewapp.Runtime {
 	return reviewapp.Runtime{
-		Workspace:   workspace,
-		StateRoot:   workspacelayout.Dir(workspace),
-		SessionID:   sessionID,
-		BookService: book.NewService(workspace),
+		Workspace: workspace, StateRoot: workspacelayout.Dir(workspace), SessionID: sessionID, BookService: book.NewService(workspace),
 	}
 }
 
-func TestDocumentReviewFeedbackResolvesCurrentAnchorAndConsumesAfterCommit(t *testing.T) {
+func newTestCommentsStore(t *testing.T) (string, string, *comments.Service) {
+	t.Helper()
 	workspace := t.TempDir()
 	stateRoot := workspacelayout.Dir(workspace)
-	path := "chapters/ch01.md"
-	before := "Alpha target Omega\n"
-	if err := os.MkdirAll(filepath.Join(workspace, "chapters"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(workspace, filepath.FromSlash(path)), []byte(before), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	store, err := comments.ForStore(stateRoot)
-	if err != nil {
-		t.Fatal(err)
-	}
+	store := must(comments.ForStore(stateRoot))(t)
 	t.Cleanup(func() { comments.ForgetStore(stateRoot) })
-	start := len("Alpha ")
-	beforeRev := workspacefs.Revision([]byte(before))
-	comment, err := store.Add(comments.AddRequest{
-		Target: comments.Target{Kind: comments.TargetKindFile, Path: path},
-		Body:   "Make this image more specific.",
+	return workspace, stateRoot, store
+}
+
+func addFileComment(t *testing.T, store *comments.Service, path, content, body, quote, prefix, suffix string, start int) comments.Comment {
+	t.Helper()
+	rev := workspacefs.Revision([]byte(content))
+	return must(store.Add(comments.AddRequest{
+		Target: comments.Target{Kind: comments.TargetKindFile, Path: path}, Body: body,
 		Anchor: comments.Anchor{
 			Kind: comments.AnchorKindTextRange, Encoding: comments.AnchorEncodingUTF8,
-			ContentSHA256: beforeRev, Start: start, End: start + len("target"), Quote: "target",
-			Prefix: "Alpha ", Suffix: " Omega\n", DisplayQuote: "target", EditorFrom: 7, EditorTo: 13,
+			ContentSHA256: rev, Start: start, End: start + len(quote), Quote: quote,
+			Prefix: prefix, Suffix: suffix, DisplayQuote: quote, EditorFrom: 7, EditorTo: 13,
 		},
-	}, &comments.Snapshot{Content: before, Revision: beforeRev})
-	if err != nil {
-		t.Fatal(err)
-	}
-	after := "Intro\n" + before
-	if err := os.WriteFile(filepath.Join(workspace, filepath.FromSlash(path)), []byte(after), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	}, &comments.Snapshot{Content: content, Revision: rev}))(t)
+}
 
-	runtime := bookReviewRuntime(workspace, nil)
+func addDiffComment(t *testing.T, store *comments.Service, path, body, quote string, start int) comments.Comment {
+	t.Helper()
+	rev := workspacefs.Revision([]byte("after"))
+	return must(store.Add(comments.AddRequest{
+		Target:    comments.Target{Kind: comments.TargetKindDiff, Path: path, SnapshotID: "run-1", Side: comments.SideAfter},
+		SessionID: "session-1", Body: body,
+		Anchor: comments.Anchor{Encoding: comments.AnchorEncodingUTF8, ContentSHA256: rev, Start: start, End: start + len(quote), Quote: quote},
+	}, &comments.Snapshot{Content: "after", Revision: rev}))(t)
+}
+
+func TestDocumentReviewFeedbackResolvesCurrentAnchorAndConsumesAfterCommit(t *testing.T) {
+	workspace, _, store := newTestCommentsStore(t)
+	path, before := "chapters/ch01.md", "Alpha target Omega\n"
+	mustWriteFile(t, filepath.Join(workspace, filepath.FromSlash(path)), []byte(before))
+	comment := addFileComment(t, store, path, before, "Make this image more specific.", "target", "Alpha ", " Omega\n", len("Alpha "))
+	after := "Intro\n" + before
+	mustWriteFile(t, filepath.Join(workspace, filepath.FromSlash(path)), []byte(after))
+
+	runtime := bookReviewRuntime(workspace, "")
 	req := agentchat.ChatRequest{CommentIDs: []string{comment.ID}}
-	if err := reviewapp.Resolve(context.Background(), runtime, &req); err != nil {
-		t.Fatal(err)
-	}
+	mustOK(t, reviewapp.Resolve(t.Context(), runtime, &req))
 	if len(req.ResolvedReviewFeedback) != 1 {
 		t.Fatalf("resolved document feedback = %#v", req.ResolvedReviewFeedback)
 	}
-	resolved := req.ResolvedReviewFeedback[0]
-	if resolved.Target.Kind != comments.TargetKindFile || resolved.Target.Path != path || resolved.Body != comment.Body || resolved.Anchor.ContentSHA256 != workspacefs.Revision([]byte(after)) || resolved.Anchor.Start != len("Intro\nAlpha ") {
-		t.Fatalf("document anchor was not projected from the canonical file: %#v", resolved)
+	if r := req.ResolvedReviewFeedback[0]; r.Target.Kind != comments.TargetKindFile || r.Target.Path != path || r.Body != comment.Body || r.Anchor.ContentSHA256 != workspacefs.Revision([]byte(after)) || r.Anchor.Start != len("Intro\nAlpha ") {
+		t.Fatalf("document anchor was not projected from the canonical file: %#v", r)
 	}
-	if err := reviewapp.Consume(context.Background(), runtime, req, "effect-doc-review"); err != nil {
-		t.Fatal(err)
-	}
+	mustOK(t, reviewapp.Consume(t.Context(), runtime, req, "effect-doc-review"))
 	if pending := store.List(comments.Filter{}); len(pending) != 0 {
 		t.Fatalf("document feedback remained pending after commit: %#v", pending)
 	}
 }
 
 func TestLoreReviewFeedbackResolvesStructuredTargetAndCurrentAnchor(t *testing.T) {
-	workspace := t.TempDir()
-	stateRoot := workspacelayout.Dir(workspace)
-	loreStore := lore.NewStore(workspace)
-	disabled := false
-	item, err := loreStore.Create(lore.ItemInput{
+	workspace, _, commentStore := newTestCommentsStore(t)
+	loreStore, disabled := lore.NewStore(workspace), false
+	item := must(loreStore.Create(lore.ItemInput{
 		ID: "hero", Enabled: &disabled, Type: "character", Name: "林川", Content: "谨慎的旅人。\n他害怕失去同伴。",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	quote := "害怕失去同伴"
-	start := len("谨慎的旅人。\n他")
-	commentStore, err := comments.ForStore(stateRoot)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { comments.ForgetStore(stateRoot) })
-	beforeRev := workspacefs.Revision([]byte(item.Content))
-	comment, err := commentStore.Add(comments.AddRequest{
+	}))(t)
+	quote, start, beforeRev := "害怕失去同伴", len("谨慎的旅人。\n他"), workspacefs.Revision([]byte(item.Content))
+	comment := must(commentStore.Add(comments.AddRequest{
 		Target: comments.Target{Kind: comments.TargetKindLore, LoreID: item.ID, Field: comments.TargetFieldLoreContent},
 		Body:   "说明这种恐惧来自哪次事件。",
 		Anchor: comments.Anchor{
 			Kind: comments.AnchorKindTextRange, Encoding: comments.AnchorEncodingUTF8,
-			ContentSHA256: beforeRev, Start: start, End: start + len(quote), Quote: quote,
-			Prefix: "。\n他", Suffix: "。", DisplayQuote: quote,
+			ContentSHA256: beforeRev, Start: start, End: start + len(quote), Quote: quote, Prefix: "。\n他", Suffix: "。", DisplayQuote: quote,
 		},
-	}, &comments.Snapshot{Content: item.Content, Revision: beforeRev})
-	if err != nil {
-		t.Fatal(err)
-	}
+	}, &comments.Snapshot{Content: item.Content, Revision: beforeRev}))(t)
 	updatedContent := "角色底色：\n" + item.Content
-	if _, err := loreStore.Update(item.ID, lore.ItemInput{
-		Type: item.Type, Name: item.Name, Content: updatedContent, BaseRevision: item.UpdatedAt,
-	}); err != nil {
-		t.Fatal(err)
-	}
+	_ = must(loreStore.Update(item.ID, lore.ItemInput{Type: item.Type, Name: item.Name, Content: updatedContent, BaseRevision: item.UpdatedAt}))(t)
 	afterRev := workspacefs.Revision([]byte(updatedContent))
 
-	runtime := bookReviewRuntime(workspace, nil)
 	req := agentchat.ChatRequest{CommentIDs: []string{comment.ID}}
-	if err := reviewapp.Resolve(context.Background(), runtime, &req); err != nil {
-		t.Fatal(err)
+	mustOK(t, reviewapp.Resolve(t.Context(), bookReviewRuntime(workspace, ""), &req))
+	r := req.ResolvedReviewFeedback[0]
+	if r.Target.Kind != comments.TargetKindLore || r.Target.LoreID != item.ID || r.Target.Field != comments.TargetFieldLoreContent || r.Target.Name != item.Name {
+		t.Fatalf("resolved lore target = %#v", r.Target)
 	}
-	resolved := req.ResolvedReviewFeedback[0]
-	if resolved.Target.Kind != comments.TargetKindLore || resolved.Target.LoreID != item.ID || resolved.Target.Field != comments.TargetFieldLoreContent || resolved.Target.Name != item.Name {
-		t.Fatalf("resolved lore target = %#v", resolved.Target)
+	if r.Target.Snapshot == nil || r.Target.Snapshot.Revision != afterRev || r.Target.Snapshot.Content != updatedContent {
+		t.Fatalf("disabled lore target is missing its canonical review snapshot: %#v", r.Target)
 	}
-	if resolved.Target.Snapshot == nil || resolved.Target.Snapshot.Revision != afterRev || resolved.Target.Snapshot.Content != updatedContent {
-		t.Fatalf("disabled lore target is missing its canonical review snapshot: %#v", resolved.Target)
-	}
-	if resolved.Anchor.ContentSHA256 != afterRev || resolved.Anchor.Start != len("角色底色：\n")+start || resolved.Body != comment.Body {
-		t.Fatalf("resolved lore feedback = %#v", resolved)
+	if r.Anchor.ContentSHA256 != afterRev || r.Anchor.Start != len("角色底色：\n")+start || r.Body != comment.Body {
+		t.Fatalf("resolved lore feedback = %#v", r)
 	}
 }
 
 func TestReviewFeedbackResolvesAndConsumesDocumentAndDiffSelectionsTogether(t *testing.T) {
-	workspace := t.TempDir()
-	stateRoot := workspacelayout.Dir(workspace)
-	changePath := "chapters/change.md"
-	documentPath := "chapters/document.md"
-	if err := os.MkdirAll(filepath.Join(workspace, "chapters"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	documentContent := "Alpha target Omega\n"
-	if err := os.WriteFile(filepath.Join(workspace, filepath.FromSlash(documentPath)), []byte(documentContent), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	workspace, _, store := newTestCommentsStore(t)
+	documentPath, documentContent := "chapters/document.md", "Alpha target Omega\n"
+	mustWriteFile(t, filepath.Join(workspace, filepath.FromSlash(documentPath)), []byte(documentContent))
+	diffComment := addDiffComment(t, store, "chapters/change.md", "Clarify the diff transition.", "after", 0)
+	docComment := addFileComment(t, store, documentPath, documentContent, "Make the document image more specific.", "target", "Alpha ", " Omega\n", len("Alpha "))
 
-	store, err := comments.ForStore(stateRoot)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { comments.ForgetStore(stateRoot) })
-
-	afterRev := workspacefs.Revision([]byte("after"))
-	diffComment, err := store.Add(comments.AddRequest{
-		Target:    comments.Target{Kind: comments.TargetKindDiff, Path: changePath, SnapshotID: "run-1", Side: comments.SideAfter},
-		SessionID: "session-1",
-		Body:      "Clarify the diff transition.",
-		Anchor: comments.Anchor{
-			Encoding: comments.AnchorEncodingUTF8, ContentSHA256: afterRev,
-			Start: 0, End: len("after"), Quote: "after",
-		},
-	}, &comments.Snapshot{Content: "after", Revision: afterRev})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	docRev := workspacefs.Revision([]byte(documentContent))
-	documentStart := len("Alpha ")
-	documentComment, err := store.Add(comments.AddRequest{
-		Target: comments.Target{Kind: comments.TargetKindFile, Path: documentPath},
-		Body:   "Make the document image more specific.",
-		Anchor: comments.Anchor{
-			Kind: comments.AnchorKindTextRange, Encoding: comments.AnchorEncodingUTF8,
-			ContentSHA256: docRev, Start: documentStart, End: documentStart + len("target"),
-			Quote: "target", Prefix: "Alpha ", Suffix: " Omega\n", DisplayQuote: "target",
-		},
-	}, &comments.Snapshot{Content: documentContent, Revision: docRev})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	runtime := bookReviewRuntime(workspace, &session.Session{ID: "session-1"})
-	req := agentchat.ChatRequest{CommentIDs: []string{" " + diffComment.ID, diffComment.ID, documentComment.ID}}
-	if err := reviewapp.Resolve(context.Background(), runtime, &req); err != nil {
-		t.Fatal(err)
-	}
+	runtime := bookReviewRuntime(workspace, "session-1")
+	req := agentchat.ChatRequest{CommentIDs: []string{" " + diffComment.ID, diffComment.ID, docComment.ID}}
+	mustOK(t, reviewapp.Resolve(t.Context(), runtime, &req))
 	if len(req.CommentIDs) != 2 || len(req.ResolvedReviewFeedback) != 2 || req.ResolvedReviewFeedback.CommentCount() != 2 {
 		t.Fatalf("resolved feedback = %#v ids=%#v", req.ResolvedReviewFeedback, req.CommentIDs)
 	}
-	if err := reviewapp.Consume(context.Background(), runtime, req, "effect-mixed-review"); err != nil {
-		t.Fatal(err)
-	}
+	mustOK(t, reviewapp.Consume(t.Context(), runtime, req, "effect-mixed-review"))
 	if pending := store.List(comments.Filter{}); len(pending) != 0 {
 		t.Fatalf("feedback was not consumed atomically: %#v", pending)
 	}
 }
 
 func TestCommittedReviewFeedbackPersistsWithUserMessageAndDisappearsAfterReload(t *testing.T) {
-	workspace := t.TempDir()
-	stateRoot := workspacelayout.Dir(workspace)
+	workspace, stateRoot, store := newTestCommentsStore(t)
 	path := "chapters/ch01.md"
-	store, err := comments.ForStore(stateRoot)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { comments.ForgetStore(stateRoot) })
-	afterRev := workspacefs.Revision([]byte("after"))
-	comment, err := store.Add(comments.AddRequest{
-		Target:    comments.Target{Kind: comments.TargetKindDiff, Path: path, SnapshotID: "run-1", Side: comments.SideAfter},
-		SessionID: "session-1",
-		Body:      "Clarify the transition.",
-		Anchor:    comments.Anchor{Encoding: comments.AnchorEncodingUTF8, ContentSHA256: afterRev, Start: 2, End: 5, Quote: "ter"},
-	}, &comments.Snapshot{Content: "after", Revision: afterRev})
-	if err != nil {
-		t.Fatal(err)
-	}
+	comment := addDiffComment(t, store, path, "Clarify the transition.", "ter", 2)
 
 	sessionDir := filepath.Join(t.TempDir(), "sessions")
-	sessionStore, err := session.NewStore(sessionDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sess, err := sessionStore.GetOrCreate("session-1")
-	if err != nil {
-		t.Fatal(err)
-	}
+	sessionStore := must(session.NewStore(sessionDir))(t)
+	sess := must(sessionStore.GetOrCreate("session-1"))(t)
 	runtime := reviewapp.Runtime{Workspace: workspace, StateRoot: stateRoot, SessionID: sess.ID}
-	req := agentchat.ChatRequest{
-		CommandID: "review-feedback-commit", Message: "Please handle this review comment.",
-		CommentIDs: []string{comment.ID},
-	}
-	if err := reviewapp.Resolve(context.Background(), runtime, &req); err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
+	req := agentchat.ChatRequest{CommandID: "review-feedback-commit", Message: "Please handle this review comment.", CommentIDs: []string{comment.ID}}
+	mustOK(t, reviewapp.Resolve(t.Context(), runtime, &req))
+
 	var callbackSawDurableReference bool
 	var emittedEventTypes []string
-	options := reviewapp.BindInputCommit(agentrun.Options{
-		AgentKind: agentrun.AgentKindIDE,
-		ProjectID: "project-test",
-		SessionID: sess.ID,
-		Workspace: workspace,
-	}, runtime, req)
+	options := reviewapp.BindInputCommit(agentrun.Options{AgentKind: agentrun.AgentKindIDE, ProjectID: "project-test", SessionID: sess.ID, Workspace: workspace}, runtime, req)
 	consumeFeedback := options.InputCommitEffect
 	options.InputCommitEffect = agentrun.InputCommitEffectFuncs{ApplyFunc: func(ctx context.Context, effect agentrun.InputCommitEffectRequest) error {
 		history := sess.History()
@@ -271,60 +165,32 @@ func TestCommittedReviewFeedbackPersistsWithUserMessageAndDisappearsAfterReload(
 	}}
 	executionRuntime := agentexecution.NewEphemeralRuntime()
 	t.Cleanup(func() { _ = executionRuntime.Close(context.Background()) })
-	operation, err := startPublicExecutionCycle(
-		executionRuntime, ctx, &reviewFeedbackCommitChatModel{},
+	operation := must(startPublicExecutionCycle(
+		executionRuntime, t.Context(), &reviewFeedbackCommitChatModel{},
 		agentconversation.NewSessionConversation(sess), nil, req, options,
 		func(event agentrun.Event) { emittedEventTypes = append(emittedEventTypes, event.Type) },
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if outcome := operation.Wait(ctx); outcome.Status != agentrun.OutcomeCompleted {
+	))(t)
+	if outcome := operation.Wait(t.Context()); outcome.Status != agentrun.OutcomeCompleted {
 		t.Fatalf("review feedback execution outcome = %#v", outcome)
 	}
 	if !callbackSawDurableReference {
 		t.Fatal("comment consumption ran before the durable user-message reference was visible")
 	}
-	workspaceChangeIndex, doneIndex := -1, -1
-	for index, eventType := range emittedEventTypes {
-		switch eventType {
-		case "workspace_change":
-			if workspaceChangeIndex < 0 {
-				workspaceChangeIndex = index
-			}
-		case "done":
-			if doneIndex < 0 {
-				doneIndex = index
-			}
-		}
-	}
-	if workspaceChangeIndex < 0 || doneIndex < 0 || workspaceChangeIndex >= doneIndex {
+	wsChangeIdx, doneIdx := slices.Index(emittedEventTypes, "workspace_change"), slices.Index(emittedEventTypes, "done")
+	if wsChangeIdx < 0 || doneIdx < 0 || wsChangeIdx >= doneIdx {
 		t.Fatalf("review consumption event must precede terminal done: %v", emittedEventTypes)
 	}
 
-	reloadedStore, err := session.NewStore(sessionDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	reloadedSession, err := reloadedStore.Get("session-1")
-	if err != nil {
-		t.Fatal(err)
-	}
+	reloadedSession := must(must(session.NewStore(sessionDir))(t).Get("session-1"))(t)
 	history := reloadedSession.History()
 	if len(history) != 3 || len(history[0].UserReferences) != 1 || history[1].Role != "assistant" || history[2].Role != "execution_summary" {
 		t.Fatalf("reloaded user message lost review references: %#v", history)
 	}
-	reference := history[0].UserReferences[0]
-	if reference.Kind != "review_comment" || reference.ID != comment.ID || reference.Label != path || reference.Detail != comment.Body {
-		t.Fatalf("reloaded review reference = %#v", reference)
+	if ref := history[0].UserReferences[0]; ref.Kind != "review_comment" || ref.ID != comment.ID || ref.Label != path || ref.Detail != comment.Body {
+		t.Fatalf("reloaded review reference = %#v", ref)
 	}
-
 	comments.ForgetStore(stateRoot)
-	reloadedComments, err := comments.ForStore(stateRoot)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if pending := reloadedComments.List(comments.Filter{}); len(pending) != 0 {
+	if pending := must(comments.ForStore(stateRoot))(t).List(comments.Filter{}); len(pending) != 0 {
 		t.Fatalf("submitted comment reappeared after store reload: %#v", pending)
 	}
 }
@@ -340,19 +206,14 @@ func (*reviewFeedbackCommitChatModel) Stream(context.Context, []*agents.Message,
 }
 
 func TestResolveReviewFeedbackRejectsForgedCommentWithinCapturedRuntime(t *testing.T) {
-	workspace := t.TempDir()
-	stateRoot := workspacelayout.Dir(workspace)
-	t.Cleanup(func() { comments.ForgetStore(stateRoot) })
+	workspace, stateRoot, _ := newTestCommentsStore(t)
 	req := agentchat.ChatRequest{CommentIDs: []string{"forged"}}
 	var cmtErr *comments.Error
 	runtime := reviewapp.Runtime{Workspace: workspace, StateRoot: stateRoot, SessionID: "session-1"}
-	if err := reviewapp.Resolve(context.Background(), runtime, &req); !errors.As(err, &cmtErr) || cmtErr.Code != comments.ErrorCodeNotFound {
-		t.Fatalf("forged feedback error=%v", err)
-	}
-
-	err := reviewapp.Resolve(context.Background(), runtime, &req)
-	if !errors.As(err, &cmtErr) || cmtErr.Code != comments.ErrorCodeNotFound || errors.Is(err, ErrWorkspaceChanged) {
-		t.Fatalf("captured runtime lookup error=%v", err)
+	for range 2 {
+		if err := reviewapp.Resolve(t.Context(), runtime, &req); !errors.As(err, &cmtErr) || cmtErr.Code != comments.ErrorCodeNotFound || errors.Is(err, ErrWorkspaceChanged) {
+			t.Fatalf("forged feedback error=%v", err)
+		}
 	}
 }
 
@@ -365,54 +226,28 @@ func TestDocumentReviewFeedbackRetainsHistoricalQuotesAfterEdits(t *testing.T) {
 		{"quoted context duplicated", "Alpha target Omega\nAlpha target Omega\nUnchanged note\n"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			ctx, workspace := context.Background(), t.TempDir()
-			stateRoot, path := workspacelayout.Dir(workspace), "chapter.md"
+			workspace, _, store := newTestCommentsStore(t)
+			path := "chapter.md"
 			file := filepath.Join(workspace, path)
-			if err := os.WriteFile(file, []byte(before), 0o644); err != nil {
-				t.Fatal(err)
-			}
-			store, err := comments.ForStore(stateRoot)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { comments.ForgetStore(stateRoot) })
-			snapshot := comments.Snapshot{Content: before, Revision: workspacefs.Revision([]byte(before))}
-			anchor := comments.Anchor{
-				Kind: comments.AnchorKindTextRange, Encoding: comments.AnchorEncodingUTF8, ContentSHA256: snapshot.Revision,
-				Start: len("Alpha "), End: len("Alpha target"), Quote: "target", Prefix: "Alpha ", Suffix: " Omega\n", DisplayQuote: "target",
-			}
-			historical, err := store.Add(comments.AddRequest{Target: comments.Target{Kind: comments.TargetKindFile, Path: path}, Body: "Make this image more specific.", Anchor: anchor}, &snapshot)
-			if err != nil {
-				t.Fatal(err)
-			}
-			current, err := store.Add(comments.AddRequest{
-				Target: historical.Target, Body: "Keep this note.",
-				Anchor: comments.Anchor{Kind: anchor.Kind, Encoding: anchor.Encoding, ContentSHA256: anchor.ContentSHA256, Start: len("Alpha target Omega\n"), End: len(before) - 1, Quote: "Unchanged note", DisplayQuote: "Unchanged note"},
-			}, &snapshot)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(file, []byte(test.after), 0o644); err != nil {
-				t.Fatal(err)
-			}
-			runtime := bookReviewRuntime(workspace, nil)
+			mustWriteFile(t, file, []byte(before))
+			historical := addFileComment(t, store, path, before, "Make this image more specific.", "target", "Alpha ", " Omega\n", len("Alpha "))
+			current := addFileComment(t, store, path, before, "Keep this note.", "Unchanged note", "", "", len("Alpha target Omega\n"))
+			mustWriteFile(t, file, []byte(test.after))
+
+			runtime := bookReviewRuntime(workspace, "")
 			request := agentchat.ChatRequest{CommentIDs: []string{historical.ID, current.ID}}
-			if err := reviewapp.Resolve(ctx, runtime, &request); err != nil {
-				t.Fatalf("edited source blocked feedback submission: %v", err)
-			}
+			mustOK(t, reviewapp.Resolve(t.Context(), runtime, &request))
 			resolved := request.ResolvedReviewFeedback
-			if len(resolved) != 2 || resolved[0].Body != historical.Body || resolved[0].Anchor.Quote != anchor.Quote || resolved[0].Anchor.ContentSHA256 != anchor.ContentSHA256 || resolved[1].Body != current.Body {
+			if len(resolved) != 2 || resolved[0].Body != historical.Body || resolved[0].Anchor.Quote != historical.Anchor.Quote || resolved[0].Anchor.ContentSHA256 != historical.Anchor.ContentSHA256 || resolved[1].Body != current.Body {
 				t.Fatalf("review instructions or original quote lost: %#v", resolved)
 			}
-			if block, ok := request.ResolvedReviewFeedback.ModelContextBlock(); !ok || !strings.Contains(block, `"anchor_status":"historical"`) || !strings.Contains(block, `"anchor_status":"current"`) {
+			if block, ok := resolved.ModelContextBlock(); !ok || !strings.Contains(block, `"anchor_status":"historical"`) || !strings.Contains(block, `"anchor_status":"current"`) {
 				t.Fatalf("model cannot distinguish historical and current anchors: %s", block)
 			}
 			if stored, err := store.GetPendingByIDs([]string{historical.ID}); err != nil || len(stored) != 1 || !reflect.DeepEqual(stored[0].Anchor, historical.Anchor) {
 				t.Fatalf("projection changed stored quote: %#v err=%v", stored, err)
 			}
-			if err := reviewapp.Consume(ctx, runtime, request, "effect-historical-review"); err != nil {
-				t.Fatal(err)
-			}
+			mustOK(t, reviewapp.Consume(t.Context(), runtime, request, "effect-historical-review"))
 			if pending := store.List(comments.Filter{}); len(pending) != 0 {
 				t.Fatalf("submitted historical feedback remained pending: %#v", pending)
 			}
