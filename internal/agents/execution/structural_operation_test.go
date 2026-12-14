@@ -14,14 +14,15 @@ import (
 func TestStructuralOperationRejectsInvalidPublicRequestBeforeOpeningSession(t *testing.T) {
 	t.Parallel()
 
-	backend := new(publicBackend)
+	rt := NewEphemeralRuntime()
+	t.Cleanup(func() { _ = rt.Close(context.Background()) })
 	for _, spec := range []agentstructural.Spec{
 		{Action: agentstructural.Compact},
 		{Action: agentstructural.Compact, CommandID: strings.Repeat("x", 4<<10+1)},
 		{Action: agentstructural.Action("future-action"), CommandID: "unsupported-structural-action"},
 	} {
-		if _, err := backend.executeStructural(context.Background(), Cycle{}, spec); !errors.Is(err, agentschema.ErrInvalidInput) {
-			t.Fatalf("executeStructural(%#v) error = %v, want ErrInvalidInput", spec, err)
+		if _, err := rt.ExecuteStructuralOperation(context.Background(), Cycle{}, spec); !errors.Is(err, agentschema.ErrInvalidInput) {
+			t.Fatalf("ExecuteStructuralOperation(%#v) error = %v, want ErrInvalidInput", spec, err)
 		}
 	}
 }

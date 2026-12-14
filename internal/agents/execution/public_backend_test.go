@@ -659,9 +659,9 @@ func TestAgentRuntimeCommitsARealDenovaSessionAndFinalizesDisplay(t *testing.T) 
 	if outcome.Status != agentrun.OutcomeCompleted || outcome.Content != "public runtime answer" {
 		t.Fatalf("outcome = %#v", outcome)
 	}
-	runtime.public.mu.RLock()
-	runs, cycles, registrations := len(runtime.public.runs), len(runtime.public.cycles), len(runtime.public.registrations)
-	runtime.public.mu.RUnlock()
+	runtime.mu.RLock()
+	runs, cycles, registrations := len(runtime.runs), len(runtime.cycles), len(runtime.registrations)
+	runtime.mu.RUnlock()
 	if runs != 0 || cycles != 0 || registrations != 0 {
 		t.Fatalf("completed display state remains resident: runs=%d cycles=%d registrations=%d", runs, cycles, registrations)
 	}
@@ -1333,9 +1333,9 @@ func TestAgentRuntimeCancelQueuedRemovesAcceptedFollowUp(t *testing.T) {
 	if outcome.Status != agentrun.OutcomeCompleted || outcome.Content != "first answer" {
 		t.Fatalf("outcome after cancelling queued input = %#v", outcome)
 	}
-	runtime.public.mu.RLock()
-	retained := len(runtime.public.registrations)
-	runtime.public.mu.RUnlock()
+	runtime.mu.RLock()
+	retained := len(runtime.registrations)
+	runtime.mu.RUnlock()
 	if retained != 0 {
 		t.Fatalf("cancelled input remains in runtime registry: %d registrations", retained)
 	}

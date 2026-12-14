@@ -112,12 +112,12 @@ func TestStatusReadsOnlyPendingChildren(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer owner.Close(context.Background())
-			backend := &publicBackend{agent: owner}
+			runtime := &Runtime{agent: owner}
 			options := agentrun.Options{AgentKind: binding.AgentKind, ProjectID: binding.ProjectID, SessionID: root.ID, Workspace: workspace}
 			for query := range 4 {
 				counted.lists, counted.readers, counted.writers = 0, 0, 0
 				started := time.Now()
-				status, err := backend.status(ctx, options)
+				status, err := runtime.RuntimeStatusProjection(ctx, options)
 				if err != nil {
 					t.Fatal(err)
 				}

@@ -79,8 +79,8 @@ func TestChildEffectVerificationRoutesAfterRootCompletionWithoutExecution(t *tes
 					t.Fatal(err)
 				}
 				options := agentrun.Options{AgentKind: kind, ProjectID: "project", Workspace: t.TempDir(), SessionID: "session", StoryID: "story", BranchID: "main"}
-				backend := &publicBackend{agent: owner}
-				root, _, err := backend.openSession(ctx, options)
+				runtime := &Runtime{agent: owner}
+				root, _, err := runtime.openSession(ctx, options)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -115,12 +115,11 @@ func TestChildEffectVerificationRoutesAfterRootCompletionWithoutExecution(t *tes
 					t.Fatal(err)
 				}
 				t.Cleanup(func() { _ = owner.Close(context.Background()) })
-				backend = &publicBackend{agent: owner}
-				runtime := &Runtime{public: backend}
+				runtime = &Runtime{agent: owner}
 				if err := runtime.ReleaseIdleForEngineSwitch(ctx, options); !errors.Is(err, agentschema.ErrSessionBusy) {
 					t.Fatalf("engine switch ignored the detached child's unknown effect: %v", err)
 				}
-				status, err := backend.status(ctx, options)
+				status, err := runtime.RuntimeStatusProjection(ctx, options)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -148,7 +147,7 @@ func TestChildEffectVerificationRoutesAfterRootCompletionWithoutExecution(t *tes
 						t.Fatalf("answer=%#v error=%v", result, err)
 					}
 				}
-				status, err = backend.status(ctx, options)
+				status, err = runtime.RuntimeStatusProjection(ctx, options)
 				if err != nil || len(status.PendingInteractions) != 0 {
 					t.Fatalf("pending=%#v error=%v", status.PendingInteractions, err)
 				}

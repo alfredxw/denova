@@ -45,7 +45,7 @@ func TestRejectedCommandsPreserveAcceptedRoutesAndReleaseTheirOwn(t *testing.T) 
 	if _, err := runtime.Start(ctx, invalid); err == nil {
 		t.Fatal("empty input was accepted")
 	}
-	if count := len(runtime.public.registrations); count != 0 {
+	if count := len(runtime.registrations); count != 0 {
 		t.Fatalf("invalid input retained %d registrations", count)
 	}
 	operation, err := runtime.Start(ctx, start)
@@ -57,7 +57,7 @@ func TestRejectedCommandsPreserveAcceptedRoutesAndReleaseTheirOwn(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	accepted := runtime.public.registration(key, "accepted")
+	accepted := runtime.registration(key, "accepted")
 	if accepted == nil {
 		t.Fatal("accepted input has no route")
 	}
@@ -68,7 +68,7 @@ func TestRejectedCommandsPreserveAcceptedRoutesAndReleaseTheirOwn(t *testing.T) 
 	if !errors.Is(err, agent.ErrIdempotencyConflict) {
 		t.Fatalf("conflicting command: %v", err)
 	}
-	if runtime.public.registration(key, "accepted") != accepted {
+	if runtime.registration(key, "accepted") != accepted {
 		t.Fatal("rejected retry replaced or removed an accepted route")
 	}
 	type admission struct {
@@ -104,7 +104,7 @@ func TestRejectedCommandsPreserveAcceptedRoutesAndReleaseTheirOwn(t *testing.T) 
 		}
 		admitted = result
 	}
-	route := runtime.public.registration(key, "concurrent-input")
+	route := runtime.registration(key, "concurrent-input")
 	if admitted.message == "" || route == nil || route.request.Message != admitted.message {
 		t.Fatal("routing does not match the durably accepted input")
 	}
@@ -125,9 +125,9 @@ func TestRejectedCommandsPreserveAcceptedRoutesAndReleaseTheirOwn(t *testing.T) 
 	if !errors.Is(err, agentschema.ErrRunSettled) {
 		t.Fatalf("late steering: %v", err)
 	}
-	runtime.public.mu.RLock()
-	retained := len(runtime.public.registrations)
-	runtime.public.mu.RUnlock()
+	runtime.mu.RLock()
+	retained := len(runtime.registrations)
+	runtime.mu.RUnlock()
 	if retained != 0 {
 		t.Fatalf("rejected commands retained %d registrations", retained)
 	}

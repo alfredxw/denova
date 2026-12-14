@@ -91,7 +91,7 @@ func TestInvalidHistoryIsolatesAdmissionToSessionOrBranch(t *testing.T) {
 				t.Fatalf("invalid history inspection error=%v", err)
 			}
 			if !reflect.DeepEqual(messages, original) || len(model.inputs) != 0 ||
-				len(runtime.public.runs) != 0 || len(runtime.public.registrations) != 0 {
+				len(runtime.runs) != 0 || len(runtime.registrations) != 0 {
 				t.Fatal("rejection changed history, called a model, or retained a live run/registration")
 			}
 			cycle.Conversation = agentconversation.NewSessionConversationForAgent(healthy, nil, kind)

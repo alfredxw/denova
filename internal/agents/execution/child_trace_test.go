@@ -98,20 +98,20 @@ func testChildTracesAfterParentStops(t *testing.T, kind string) {
 			t.Fatal("child did not start")
 		}
 	}
-	if _, err := operation.publicHandle.run.Abort(ctx, agentevent.AbortRequest{Reason: "stop parent only"}); err != nil {
+	if _, err := operation.handle.run.Abort(ctx, agentevent.AbortRequest{Reason: "stop parent only"}); err != nil {
 		t.Fatal(err)
 	}
 	if result := operation.Wait(ctx); result.Status != agentrun.OutcomeAborted {
 		t.Fatalf("parent = %#v", result)
 	}
-	handles := map[string]*publicRunHandle{}
-	runtime.public.mu.RLock()
-	for _, handle := range runtime.public.runs {
-		if handle != operation.publicHandle {
+	handles := map[string]*runHandle{}
+	runtime.mu.RLock()
+	for _, handle := range runtime.runs {
+		if handle != operation.handle {
 			handles[handle.registration.options.RootAgentName] = handle
 		}
 	}
-	runtime.public.mu.RUnlock()
+	runtime.mu.RUnlock()
 	if len(handles) != 2 {
 		t.Fatalf("child handles = %d", len(handles))
 	}
@@ -129,7 +129,7 @@ func testChildTracesAfterParentStops(t *testing.T, kind string) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if trace.Summary.ParentRunID != operation.publicHandle.run.ID() || trace.Summary.AgentName != name || !trace.Summary.ContentCaptured {
+		if trace.Summary.ParentRunID != operation.handle.run.ID() || trace.Summary.AgentName != name || !trace.Summary.ContentCaptured {
 			t.Fatalf("child identity = %#v", trace.Summary)
 		}
 		if name == "writer" && (trace.Summary.Status != "success" || trace.Summary.LLMCalls != 2) {

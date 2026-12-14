@@ -180,7 +180,7 @@ func TestDelegatedWorkspaceMutationCompletesAndKeepsItsOwnJournal(t *testing.T) 
 			}
 		}
 	}
-	keys, err := runtime.public.agent.ListSessions(ctx, agentsession.Selector{All: true})
+	keys, err := runtime.agent.ListSessions(ctx, agentsession.Selector{All: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -238,7 +238,7 @@ func TestDelegatedWorkspaceMutationCompletesAndKeepsItsOwnJournal(t *testing.T) 
 	}
 	defer reopened.Close(ctx)
 	assertMutationSettlement(reopened)
-	childSession, err := reopened.public.agent.Session(ctx, childKey)
+	childSession, err := reopened.agent.Session(ctx, childKey)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -264,7 +264,7 @@ func TestDelegatedWorkspaceMutationCompletesAndKeepsItsOwnJournal(t *testing.T) 
 		t.Fatalf("reopened child retained %d tool results, want both write and edit", toolResults)
 	}
 	executor, err := publictools.NewLocalTasks(publictools.LocalTaskOptions{Parallelism: 1}, publictools.LocalTaskAgent{
-		Name: "writer", Opener: reopened.public.agent, Identity: catalog.Children()[0].Identity,
+		Name: "writer", Opener: reopened.agent, Identity: catalog.Children()[0].Identity,
 		Attributes: childKey.Attributes,
 	})
 	if err != nil {
@@ -276,7 +276,7 @@ func TestDelegatedWorkspaceMutationCompletesAndKeepsItsOwnJournal(t *testing.T) 
 	if err != nil || replayed.Ref.Run != snapshot.RecentRuns[0].ID || len(committed) != 2 {
 		t.Fatalf("replayed delegated task = %#v, error = %v", replayed, err)
 	}
-	childSession, err = reopened.public.agent.Session(ctx, childKey)
+	childSession, err = reopened.agent.Session(ctx, childKey)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -313,9 +313,9 @@ func TestDelegatedWorkspaceMutationCompletesAndKeepsItsOwnJournal(t *testing.T) 
 
 func waitForChildTrace(t *testing.T, runtime *Runtime, runID string) {
 	t.Helper()
-	runtime.public.mu.RLock()
-	handle := runtime.public.runs[runID]
-	runtime.public.mu.RUnlock()
+	runtime.mu.RLock()
+	handle := runtime.runs[runID]
+	runtime.mu.RUnlock()
 	if handle == nil {
 		// Completed consumers leave the live registry only after flushing their trace.
 		return
