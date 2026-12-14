@@ -464,7 +464,7 @@ function buildRenderMessage(view: AgentMessageView, options: { forceDone?: boole
     case 'rule-roll':
       return { id, role: 'rule_roll', content: view.content, rule_roll: readRuleRoll(data.rule_roll) || readRuleRoll(data), streaming, ...meta }
     case 'context-compaction':
-      return { id, role: 'context_compaction', content: view.content, status, streaming, ...contextFields(data), ...meta }
+      return { ...contextFields(data), id, role: 'context_compaction', content: view.content, status, streaming, ...meta }
     case 'token-usage':
       return { id, role: 'token_usage', content: view.content, ...tokenUsageFields(data), ...meta }
     case 'execution-summary':
@@ -651,146 +651,49 @@ function readTimestamp(value: unknown): number | undefined {
 }
 
 function metadataToChatFields(view: AgentMessageView): Partial<ChatMessage> {
-  const metadata = view.metadata
+  const m = view.metadata
   return {
-    created_at: metadata.created_at,
-    run_id: metadata.run_id,
-    agent_kind: metadata.agent_kind,
-    agent_name: metadata.agent_name,
-    root_agent_name: metadata.root_agent_name,
-    run_path: metadata.run_path,
-    subagent: metadata.subagent,
-    subagent_session_id: metadata.subagent_session_id,
-    subagent_type: metadata.subagent_type,
-    parent_call_id: metadata.parent_call_id,
-    streaming_target_content: metadata.streaming_target_content,
-    turn_id: metadata.turn_id,
-    navigation_turn_id: metadata.navigation_turn_id,
-    canonical_message_id: metadata.canonical_message_id,
-    turn_versions: metadata.turn_versions,
-    turn_version_index: metadata.turn_version_index,
-    user_references: metadata.user_references,
-    attachments: metadata.attachments,
-    tool_presentation: metadata.tool_presentation,
+    created_at: m.created_at, run_id: m.run_id, agent_kind: m.agent_kind, agent_name: m.agent_name,
+    root_agent_name: m.root_agent_name, run_path: m.run_path, subagent: m.subagent,
+    subagent_session_id: m.subagent_session_id, subagent_type: m.subagent_type,
+    parent_call_id: m.parent_call_id, streaming_target_content: m.streaming_target_content,
+    turn_id: m.turn_id, navigation_turn_id: m.navigation_turn_id, canonical_message_id: m.canonical_message_id,
+    turn_versions: m.turn_versions, turn_version_index: m.turn_version_index,
+    user_references: m.user_references, attachments: m.attachments, tool_presentation: m.tool_presentation,
   }
 }
 
 function contextFields(data: Record<string, unknown>): Partial<ChatMessage> {
-  return {
-    runtime_managed: data.runtime_managed === true,
-    phase: readString(data.phase),
-    attempt: readNumber(data.attempt),
-    tokens_before: readNumber(data.tokens_before),
-    tokens_after: readNumber(data.tokens_after),
-    projected_tokens_before: readNumber(data.projected_tokens_before),
-    projected_tokens_after: readNumber(data.projected_tokens_after),
-    reserved_completion_tokens: readNumber(data.reserved_completion_tokens),
-    reserved_tool_result_tokens: readNumber(data.reserved_tool_result_tokens),
-    context_window_tokens: readNumber(data.context_window_tokens),
-    threshold: readNumber(data.threshold),
-    target_ratio: readNumber(data.target_ratio),
-    revision: readNumber(data.revision),
-    source_message_count: readNumber(data.source_message_count),
-    message_count_before: readNumber(data.message_count_before),
-    message_count_after: readNumber(data.message_count_after),
-    skipped_reason: readString(data.skipped_reason),
-  }
+  return { ...(data as Partial<ChatMessage>), runtime_managed: data.runtime_managed === true }
 }
 
 function tokenUsageFields(data: Record<string, unknown>): Partial<ChatMessage> {
-  return {
-    run_id: readString(data.run_id),
-    agent_kind: readString(data.agent_kind),
-    prompt_tokens: readNumber(data.prompt_tokens),
-    cached_prompt_tokens: readNumber(data.cached_prompt_tokens),
-    cache_write_prompt_tokens: readNumber(data.cache_write_prompt_tokens),
-    uncached_prompt_tokens: readNumber(data.uncached_prompt_tokens),
-    cache_hit_rate: readNumber(data.cache_hit_rate),
-    completion_tokens: readNumber(data.completion_tokens),
-    reasoning_tokens: readNumber(data.reasoning_tokens),
-    total_tokens: readNumber(data.total_tokens),
-    model_calls: readNumber(data.model_calls),
-    generated_bytes: readNumber(data.generated_bytes),
-    usage_calls: readUsageCalls(data.usage_calls),
-  }
+  return data as Partial<ChatMessage>
 }
 
 function stringifyInput(input: unknown) {
   if (input === undefined) return ''
   if (typeof input === 'string') return input
-  try {
-    return JSON.stringify(input)
-  } catch {
-    return String(input)
-  }
+  try { return JSON.stringify(input) } catch { return String(input) }
 }
 
 function stringifyOutput(output: unknown) {
   if (output === undefined) return ''
   if (typeof output === 'string') return output
-  try {
-    return JSON.stringify(output, null, 2)
-  } catch {
-    return String(output)
-  }
+  try { return JSON.stringify(output, null, 2) } catch { return String(output) }
 }
 
 function readChapterIllustration(value: unknown): ChapterIllustration | undefined {
   let data = objectData(value)
   if (typeof value === 'string') {
-    try {
-      data = objectData(JSON.parse(value))
-    } catch {
-      return undefined
-    }
+    try { data = objectData(JSON.parse(value)) } catch { return undefined }
   }
-  const schema = readString(data.schema)
-  const imagePath = readString(data.image_path)
-  if (!schema || !imagePath) return undefined
-  return {
-    schema,
-    chapter_path: readString(data.chapter_path),
-    image_path: imagePath,
-    meta_path: readString(data.meta_path),
-    markdown: readString(data.markdown),
-    alt_text: readString(data.alt_text),
-    profile_id: readString(data.profile_id),
-    provider: readString(data.provider),
-    model: readString(data.model),
-    size: readString(data.size) || undefined,
-    quality: readString(data.quality) || undefined,
-    output_format: readString(data.output_format) || undefined,
-    created_at: readString(data.created_at) || undefined,
-    revised_prompt: readString(data.revised_prompt) || undefined,
-    mime_type: readString(data.mime_type) || undefined,
-    size_bytes: readNumber(data.size_bytes),
-  }
+  return readString(data.schema) && readString(data.image_path) ? data as unknown as ChapterIllustration : undefined
 }
 
 function readInteractiveImage(value: unknown): InteractiveImage | undefined {
   const data = objectData(value)
-  const schema = readString(data.schema)
-  const imagePath = readString(data.image_path)
-  if (!schema || !imagePath) return undefined
-  return {
-    schema,
-    story_id: readString(data.story_id),
-    branch_id: readString(data.branch_id),
-    turn_id: readString(data.turn_id),
-    image_path: imagePath,
-    meta_path: readString(data.meta_path),
-    alt_text: readString(data.alt_text),
-    profile_id: readString(data.profile_id),
-    provider: readString(data.provider),
-    model: readString(data.model),
-    size: readString(data.size),
-    quality: readString(data.quality),
-    output_format: readString(data.output_format),
-    created_at: readString(data.created_at),
-    revised_prompt: readString(data.revised_prompt),
-    mime_type: readString(data.mime_type),
-    size_bytes: readNumber(data.size_bytes),
-  }
+  return readString(data.schema) && readString(data.image_path) ? data as unknown as InteractiveImage : undefined
 }
 
 function readInteractiveImages(value: unknown): InteractiveImage[] | undefined {
@@ -801,53 +704,12 @@ function readInteractiveImages(value: unknown): InteractiveImage[] | undefined {
 
 function readInteractiveImageError(value: unknown): InteractiveImageError | undefined {
   const data = objectData(value)
-  const schema = readString(data.schema)
-  if (!schema) return undefined
-  return {
-    schema,
-    story_id: readString(data.story_id),
-    branch_id: readString(data.branch_id),
-    turn_id: readString(data.turn_id),
-    message: readString(data.message),
-    created_at: readString(data.created_at),
-  }
+  return readString(data.schema) ? data as unknown as InteractiveImageError : undefined
 }
 
 function readRuleRoll(value: unknown): PublicRuleRoll | undefined {
   const data = objectData(value)
-  if (Object.keys(data).length === 0) return undefined
-  const rolls = Array.isArray(data.rolls)
-    ? data.rolls.map(item => readNumber(item)).filter((item): item is number => item !== undefined)
-    : undefined
-  const stateChanges = Array.isArray(data.state_changes)
-    ? data.state_changes
-        .map((item) => {
-          const change = objectData(item)
-          const actorId = readString(change.actor_id)
-          const fieldId = readString(change.field_id)
-          if (!actorId || !fieldId) return null
-          return { actor_id: actorId, field_id: fieldId, change: readNumber(change.change) || 0, reason: readString(change.reason) }
-        })
-        .filter((item): item is NonNullable<typeof item> => Boolean(item))
-    : undefined
-  return {
-    resolution_id: readString(data.resolution_id),
-    label: readString(data.label),
-    difficulty: readString(data.difficulty),
-    dice: readString(data.dice),
-    roll_mode: readString(data.roll_mode),
-    rolls,
-    kept_roll: readNumber(data.kept_roll),
-    base_target: readNumber(data.base_target),
-    target: readNumber(data.target),
-    bonus_total: readNumber(data.bonus_total),
-    total: readNumber(data.total),
-    outcome: readString(data.outcome),
-    result: readString(data.result),
-    cost: readString(data.cost),
-    stakes: readString(data.stakes),
-    state_changes: stateChanges,
-  }
+  return Object.keys(data).length > 0 ? data as unknown as PublicRuleRoll : undefined
 }
 
 function readInteractiveImageStatus(data: Record<string, unknown>): InteractiveImageStatus | undefined {
@@ -863,49 +725,13 @@ function readPlanAction(value: unknown): ChatPlanAction | undefined {
 function agentTokenUsageRecordFromView(view: AgentMessageView): AgentTokenUsageRecord {
   const data = view.data
   return {
+    ...(data as AgentTokenUsageRecord),
     id: view.partId,
     role: 'token_usage',
     run_id: readString(data.run_id) || view.metadata.run_id,
     agent_kind: readString(data.agent_kind) || view.metadata.agent_kind,
     created_at: readString(data.created_at) || view.metadata.created_at,
-    prompt_tokens: readNumber(data.prompt_tokens),
-    cached_prompt_tokens: readNumber(data.cached_prompt_tokens),
-    cache_write_prompt_tokens: readNumber(data.cache_write_prompt_tokens),
-    uncached_prompt_tokens: readNumber(data.uncached_prompt_tokens),
-    cache_hit_rate: readNumber(data.cache_hit_rate),
-    completion_tokens: readNumber(data.completion_tokens),
-    reasoning_tokens: readNumber(data.reasoning_tokens),
-    total_tokens: readNumber(data.total_tokens),
-    model_calls: readNumber(data.model_calls),
-    generated_bytes: readNumber(data.generated_bytes),
-    usage_calls: readUsageCalls(data.usage_calls),
   }
-}
-
-function readUsageCalls(value: unknown): TokenUsageCall[] | undefined {
-  if (!Array.isArray(value)) return undefined
-  const calls = value
-    .map((item) => {
-      if (!item || typeof item !== 'object' || Array.isArray(item)) return null
-      const data = item as Record<string, unknown>
-      return {
-        index: readNumber(data.index),
-        created_at: readString(data.created_at),
-        finish_reason: readString(data.finish_reason),
-        requested_tools: readStringArray(data.requested_tools),
-        after_tools: readStringArray(data.after_tools),
-        prompt_tokens: readNumber(data.prompt_tokens),
-        cached_prompt_tokens: readNumber(data.cached_prompt_tokens),
-        cache_write_prompt_tokens: readNumber(data.cache_write_prompt_tokens),
-        uncached_prompt_tokens: readNumber(data.uncached_prompt_tokens),
-        cache_hit_rate: readNumber(data.cache_hit_rate),
-        completion_tokens: readNumber(data.completion_tokens),
-        reasoning_tokens: readNumber(data.reasoning_tokens),
-        total_tokens: readNumber(data.total_tokens),
-      }
-    })
-    .filter((item): item is NonNullable<typeof item> => Boolean(item))
-  return calls.length ? calls as TokenUsageCall[] : undefined
 }
 
 function firstAskQuestion(data: Record<string, unknown>) {
@@ -948,12 +774,6 @@ function readString(value: unknown) {
 function readNumber(value: unknown) {
   const numberValue = typeof value === 'number' ? value : Number(value)
   return Number.isFinite(numberValue) ? numberValue : undefined
-}
-
-function readStringArray(value: unknown): string[] | undefined {
-  if (!Array.isArray(value)) return undefined
-  const result = value.map(item => readString(item)).filter(Boolean)
-  return result.length ? result : undefined
 }
 
 function firstNonEmpty(...values: string[]) {

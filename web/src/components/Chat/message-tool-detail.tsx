@@ -5,7 +5,7 @@ import { ScrollArea } from '@/components/ui/scroll-area'
 import { cn } from '@/lib/utils'
 import type { ToolResultSeverity } from '@/lib/tool-result-envelope'
 import { toolDisplayName } from './tool-display-name'
-import { domainToolDetailAdapters } from './tool-detail/domain'
+import { interactiveTurnToolDetailAdapters } from './tool-detail/interactive-turn'
 import { generalToolDetailAdapters } from './tool-detail/general'
 import {
   DetailPre,
@@ -19,7 +19,7 @@ import { workspaceToolDetailAdapters } from './tool-detail/workspace'
 const toolDetailAdapters: Record<string, ToolDetailAdapter> = {
   ...workspaceToolDetailAdapters,
   ...generalToolDetailAdapters,
-  ...domainToolDetailAdapters,
+  ...interactiveTurnToolDetailAdapters,
 }
 
 interface ToolCallDetailProps {
