@@ -1,12 +1,16 @@
 package conversationjournal
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -17,386 +21,330 @@ type countingProjection struct {
 	Sum   int `json:"sum"`
 }
 
-func (projection *countingProjection) Reset() error {
-	*projection = countingProjection{}
-	return nil
-}
-
-func (projection *countingProjection) Restore(data json.RawMessage) error {
-	return json.Unmarshal(data, projection)
-}
-
-func (projection *countingProjection) Apply(record Record) error {
-	var payload struct {
+func (p *countingProjection) Reset() error                         { *p = countingProjection{}; return nil }
+func (p *countingProjection) Restore(d json.RawMessage) error      { return json.Unmarshal(d, p) }
+func (p *countingProjection) Checkpoint() (json.RawMessage, error) { return json.Marshal(p) }
+func (p *countingProjection) Apply(record Record) error {
+	var v struct {
 		N int `json:"n"`
 	}
-	if err := json.Unmarshal(record.Payload, &payload); err != nil {
+	if err := json.Unmarshal(record.Payload, &v); err != nil {
 		return err
 	}
-	if payload.N != 0 {
-		projection.Count++
-		projection.Sum += payload.N
+	if v.N != 0 {
+		p.Count++
+		p.Sum += v.N
 	}
 	return nil
 }
 
-func (projection *countingProjection) Checkpoint() (json.RawMessage, error) {
-	return json.Marshal(projection)
-}
+var testIdentity = Identity{ID: "session-test", Generation: "generation-1"}
 
-func writeLegacyJournal(t *testing.T, path string, values ...int) []byte {
-	t.Helper()
-	data := []byte(`{"type":"session","id":"test"}` + "\n")
-	for _, value := range values {
-		line, err := json.Marshal(map[string]int{"n": value})
-		if err != nil {
-			t.Fatal(err)
-		}
-		data = append(data, line...)
-		data = append(data, '\n')
-	}
-	if err := os.WriteFile(path, data, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	return data
-}
-
-func rawValue(t *testing.T, value int) json.RawMessage {
-	t.Helper()
-	data, err := json.Marshal(map[string]int{"n": value})
+func mustOK(tb testing.TB, err error) {
+	tb.Helper()
 	if err != nil {
-		t.Fatal(err)
+		tb.Fatal(err)
 	}
+}
+
+func writeLegacyJournal(tb testing.TB, path string, values ...int) []byte {
+	tb.Helper()
+	data := []byte(`{"type":"session","id":"test"}` + "\n")
+	for _, v := range values {
+		data = append(append(data, rawValue(tb, v)...), '\n')
+	}
+	mustOK(tb, os.WriteFile(path, data, 0o600))
 	return data
 }
 
-func TestJournalAppendsWithoutChangingCanonicalPrefixAndRestoresIndex(t *testing.T) {
+func rawValue(tb testing.TB, v int) json.RawMessage {
+	tb.Helper()
+	data, err := json.Marshal(map[string]int{"n": v})
+	mustOK(tb, err)
+	return data
+}
+
+func openCounting(tb testing.TB, path string, opts Options) (*Journal, *countingProjection) {
+	tb.Helper()
+	proj := &countingProjection{}
+	j, err := Open(context.Background(), path, testIdentity, proj, opts)
+	mustOK(tb, err)
+	return j, proj
+}
+
+func appendRaw(tb testing.TB, path, suffix string) {
+	tb.Helper()
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
+	mustOK(tb, err)
+	_, err = f.WriteString(suffix)
+	mustOK(tb, errors.Join(err, f.Close()))
+}
+
+func largeJournal(tb testing.TB, txs, payloadBytes int) (*Journal, string) {
+	tb.Helper()
+	path := filepath.Join(tb.TempDir(), "session.jsonl")
+	writeLegacyJournal(tb, path)
+	j, _ := openCounting(tb, path, Options{FlushEvery: 1 << 20})
+	chapter := strings.Repeat("章", payloadBytes/3)
+	for v := 1; v <= txs; v++ {
+		payload, err := json.Marshal(map[string]any{"n": v, "text": chapter})
+		mustOK(tb, err)
+		_, err = j.Append(context.Background(), Guard{Cursor: j.Head().Cursor}, payload)
+		mustOK(tb, err)
+	}
+	return j, path
+}
+
+func TestJournalAppendRestoreAndCAS(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "session.jsonl")
 	prefix := writeLegacyJournal(t, path, 1, 2)
-	identity := Identity{ID: "session-test", Generation: "generation-1"}
-	projection := &countingProjection{}
-	journal, err := Open(context.Background(), path, identity, projection, Options{FlushEvery: 1})
-	if err != nil {
-		t.Fatal(err)
+	j, proj := openCounting(t, path, Options{FlushEvery: 1})
+	if proj.Count != 2 || proj.Sum != 3 {
+		t.Fatalf("legacy projection = %#v", proj)
 	}
-	if projection.Count != 2 || projection.Sum != 3 {
-		t.Fatalf("legacy projection = %#v", projection)
-	}
-	commit, err := journal.Append(context.Background(), Guard{Cursor: journal.Head().Cursor}, rawValue(t, 3), rawValue(t, 4))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if commit.Head.Cursor != 4 || projection.Count != 4 || projection.Sum != 10 {
-		t.Fatalf("commit=%#v projection=%#v", commit, projection)
+	commit, err := j.Append(t.Context(), Guard{Cursor: j.Head().Cursor}, rawValue(t, 3), rawValue(t, 4))
+	mustOK(t, err)
+	if commit.Head.Cursor != 4 || proj.Count != 4 || proj.Sum != 10 {
+		t.Fatalf("commit=%#v projection=%#v", commit, proj)
 	}
 	after, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustOK(t, err)
 	if !strings.HasPrefix(string(after), string(prefix)) {
-		t.Fatal("append changed the canonical legacy prefix")
+		t.Fatal("append changed canonical legacy prefix")
 	}
-	if err := journal.Close(); err != nil {
-		t.Fatal(err)
-	}
+	mustOK(t, j.Close())
 
-	restored := &countingProjection{}
-	reopened, err := Open(context.Background(), path, identity, restored, Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer reopened.Close()
+	reopened, restored := openCounting(t, path, Options{})
 	if restored.Count != 4 || restored.Sum != 10 {
 		t.Fatalf("restored projection = %#v", restored)
 	}
-	stats := reopened.ReplayStats()
-	if !stats.IndexLoaded || stats.IndexRebuilt || stats.TailRecordsRead != 0 {
-		t.Fatalf("reopen stats = %#v", stats)
+	if s := reopened.ReplayStats(); !s.IndexLoaded || s.IndexRebuilt || s.TailRecordsRead != 0 {
+		t.Fatalf("reopen stats = %#v", s)
 	}
 	index, err := os.ReadFile(SidecarPath(path))
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustOK(t, err)
 	if strings.Contains(string(index), `"n":4`) || strings.Contains(string(index), `"n":3`) {
 		t.Fatalf("derived index leaked canonical payload: %s", index)
 	}
-}
-
-func TestJournalRefreshesIndependentHandleBeforeCAS(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "session.jsonl")
-	writeLegacyJournal(t, path)
-	identity := Identity{ID: "session-test", Generation: "generation-1"}
-	firstProjection := &countingProjection{}
-	first, err := Open(context.Background(), path, identity, firstProjection, Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer first.Close()
-	secondProjection := &countingProjection{}
-	second, err := Open(context.Background(), path, identity, secondProjection, Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	second, secondProj := openCounting(t, path, Options{})
 	defer second.Close()
 	stale := second.Head()
-	if _, err := first.Append(context.Background(), Guard{Cursor: first.Head().Cursor}, rawValue(t, 7)); err != nil {
-		t.Fatal(err)
-	}
-	_, err = second.Append(context.Background(), Guard{Cursor: stale.Cursor}, rawValue(t, 8))
-	if !errors.Is(err, ErrConflict) {
+	_, err = reopened.Append(t.Context(), Guard{Cursor: reopened.Head().Cursor}, rawValue(t, 7))
+	mustOK(t, err)
+	mustOK(t, reopened.Close())
+	if _, err = second.Append(t.Context(), Guard{Cursor: stale.Cursor}, rawValue(t, 8)); !errors.Is(err, ErrConflict) {
 		t.Fatalf("stale append error = %v", err)
 	}
-	if secondProjection.Count != 1 || secondProjection.Sum != 7 {
-		t.Fatalf("stale handle did not replay canonical tail: %#v", secondProjection)
+	if secondProj.Count != 5 || secondProj.Sum != 17 {
+		t.Fatalf("stale handle did not replay canonical tail: %#v", secondProj)
 	}
 }
 
-func TestJournalRepairsOnlyAnIncompleteFinalRecord(t *testing.T) {
-	directory := t.TempDir()
-	path := filepath.Join(directory, "session.jsonl")
-	writeLegacyJournal(t, path, 1)
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := file.WriteString(`{"n":`); err != nil {
-		t.Fatal(err)
-	}
-	if err := file.Close(); err != nil {
-		t.Fatal(err)
-	}
-	identity := Identity{ID: "session-test", Generation: "generation-1"}
-	projection := &countingProjection{}
-	journal, err := Open(context.Background(), path, identity, projection, Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := journal.Append(context.Background(), Guard{Cursor: journal.Head().Cursor}, rawValue(t, 2)); err != nil {
-		t.Fatal(err)
-	}
-	if err := journal.Close(); err != nil {
-		t.Fatal(err)
-	}
-	backups, err := filepath.Glob(path + ".incomplete-*")
-	if err != nil || len(backups) != 1 {
-		t.Fatalf("tail backups=%v error=%v", backups, err)
-	}
-	restored := &countingProjection{}
-	reopened, err := Open(context.Background(), path, identity, restored, Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer reopened.Close()
-	if restored.Count != 2 || restored.Sum != 3 {
-		t.Fatalf("repaired projection = %#v", restored)
+func TestJournalRepairsIncompleteTailOnOpenAndLiveAppend(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		beforeOpen bool
+		torn       string
+	}{
+		{"before_open", true, `{"n":`},
+		{"external_live_append", false, `{"type":"value","n":99`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "session.jsonl")
+			writeLegacyJournal(t, path, 1)
+			if tc.beforeOpen {
+				appendRaw(t, path, tc.torn)
+			}
+			j, _ := openCounting(t, path, Options{})
+			if !tc.beforeOpen {
+				appendRaw(t, path, tc.torn)
+			}
+			_, err := j.Append(t.Context(), Guard{Cursor: j.Head().Cursor}, rawValue(t, 2))
+			mustOK(t, err)
+			mustOK(t, j.Close())
+			if backups, err := filepath.Glob(path + ".incomplete-*"); err != nil || len(backups) != 1 {
+				t.Fatalf("tail backups=%v error=%v", backups, err)
+			}
+			reopened, restored := openCounting(t, path, Options{})
+			defer reopened.Close()
+			if restored.Count != 2 || restored.Sum != 3 {
+				t.Fatalf("repaired projection = %#v", restored)
+			}
+		})
 	}
 }
 
-func TestJournalRebuildsCorruptIndexAndReadsSparseRange(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "session.jsonl")
-	writeLegacyJournal(t, path)
-	identity := Identity{ID: "session-test", Generation: "generation-1"}
-	projection := &countingProjection{}
-	journal, err := Open(context.Background(), path, identity, projection, Options{FlushEvery: 1, SparseEvery: 2})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for value := 1; value <= 8; value++ {
-		if _, err := journal.Append(context.Background(), Guard{Cursor: journal.Head().Cursor}, rawValue(t, value)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	records, err := journal.ReadRange(context.Background(), Range{After: 5, Through: 8, Limit: 3})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(records) != 3 {
-		t.Fatalf("range records = %d", len(records))
-	}
-	if err := journal.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(SidecarPath(path), []byte("not-json\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	rebuiltProjection := &countingProjection{}
-	rebuilt, err := Open(context.Background(), path, identity, rebuiltProjection, Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer rebuilt.Close()
-	if !rebuilt.ReplayStats().IndexRebuilt || rebuiltProjection.Count != 8 || rebuiltProjection.Sum != 36 {
-		t.Fatalf("rebuild stats=%#v projection=%#v", rebuilt.ReplayStats(), rebuiltProjection)
-	}
-}
-
-func TestJournalReplaysAndImmediatelyCheckpointsOnlyCompleteUnindexedTail(t *testing.T) {
+func TestJournalIndexLifecycleAndCorruptionChecks(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "session.jsonl")
 	writeLegacyJournal(t, path, 1)
-	identity := Identity{ID: "session-test", Generation: "generation-1"}
-	journal, err := Open(context.Background(), path, identity, &countingProjection{}, Options{FlushEvery: 1})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := journal.Close(); err != nil {
-		t.Fatal(err)
-	}
-	file, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := file.WriteString("{\"n\":2}\n"); err != nil {
-		t.Fatal(err)
-	}
-	if err := file.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	projection := &countingProjection{}
-	reopened, err := Open(context.Background(), path, identity, projection, Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	stats := reopened.ReplayStats()
-	if !stats.IndexLoaded || stats.IndexRebuilt || stats.TailRecordsRead != 1 || projection.Count != 2 || projection.Sum != 3 {
-		t.Fatalf("stale index tail replay stats=%#v projection=%#v", stats, projection)
-	}
-
-	checkpointedProjection := &countingProjection{}
-	checkpointed, err := Open(context.Background(), path, identity, checkpointedProjection, Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer checkpointed.Close()
-	checkpointedStats := checkpointed.ReplayStats()
-	if !checkpointedStats.IndexLoaded || checkpointedStats.IndexRebuilt || checkpointedStats.TailRecordsRead != 0 {
-		t.Fatalf("replayed tail was not checkpointed on close: %#v", checkpointedStats)
-	}
-	if checkpointedProjection.Count != 2 || checkpointedProjection.Sum != 3 {
-		t.Fatalf("checkpointed tail projection = %#v", checkpointedProjection)
-	}
-	if err := reopened.Close(); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestJournalCleanCloseDoesNotRewriteIndex(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "session.jsonl")
-	writeLegacyJournal(t, path, 1)
-	identity := Identity{ID: "session-test", Generation: "generation-1"}
-	journal, err := Open(context.Background(), path, identity, &countingProjection{}, Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := journal.Close(); err != nil {
-		t.Fatal(err)
-	}
+	j, _ := openCounting(t, path, Options{FlushEvery: 1, SparseEvery: 2})
+	mustOK(t, j.Close())
 
 	indexPath := SidecarPath(path)
-	fixedTime := time.Unix(1_700_000_000, 0)
-	if err := os.Chtimes(indexPath, fixedTime, fixedTime); err != nil {
-		t.Fatal(err)
+	fixed := time.Unix(1_700_000_000, 0)
+	mustOK(t, os.Chtimes(indexPath, fixed, fixed))
+	clean, _ := openCounting(t, path, Options{})
+	mustOK(t, clean.Close())
+	if info, err := os.Stat(indexPath); err != nil || !info.ModTime().Equal(fixed) {
+		t.Fatalf("clean close rewrote index: %v", err)
 	}
-	reopened, err := Open(context.Background(), path, identity, &countingProjection{}, Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := reopened.Close(); err != nil {
-		t.Fatal(err)
-	}
-	info, err := os.Stat(indexPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !info.ModTime().Equal(fixedTime) {
-		t.Fatalf("clean close rewrote index: got=%s want=%s", info.ModTime(), fixedTime)
-	}
-}
 
-func TestJournalRejectsCanonicalChecksumCorruption(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "session.jsonl")
-	writeLegacyJournal(t, path)
-	identity := Identity{ID: "session-test", Generation: "generation-1"}
-	journal, err := Open(context.Background(), path, identity, &countingProjection{}, Options{})
-	if err != nil {
-		t.Fatal(err)
+	appendRaw(t, path, "{\"n\":2}\n")
+	tail, proj := openCounting(t, path, Options{})
+	if s := tail.ReplayStats(); !s.IndexLoaded || s.IndexRebuilt || s.TailRecordsRead != 1 || proj.Sum != 3 {
+		t.Fatalf("stale index tail replay stats=%#v projection=%#v", s, proj)
 	}
-	if _, err := journal.Append(context.Background(), Guard{Cursor: journal.Head().Cursor}, rawValue(t, 7)); err != nil {
-		t.Fatal(err)
+	cp, cpProj := openCounting(t, path, Options{})
+	if s := cp.ReplayStats(); !s.IndexLoaded || s.IndexRebuilt || s.TailRecordsRead != 0 || cpProj.Sum != 3 {
+		t.Fatalf("checkpointed tail stats=%#v projection=%#v", s, cpProj)
 	}
-	if err := journal.Close(); err != nil {
-		t.Fatal(err)
+	mustOK(t, cp.Close())
+	for v := 3; v <= 8; v++ {
+		_, err := tail.Append(t.Context(), Guard{Cursor: tail.Head().Cursor}, rawValue(t, v))
+		mustOK(t, err)
 	}
+	if recs, err := tail.ReadRange(t.Context(), Range{After: 5, Through: 8, Limit: 3}); err != nil || len(recs) != 3 {
+		t.Fatalf("range records=%d err=%v", len(recs), err)
+	}
+	mustOK(t, tail.Close())
+
+	mustOK(t, os.WriteFile(indexPath, []byte("not-json\n"), 0o600))
+	rebuilt, rProj := openCounting(t, path, Options{})
+	if !rebuilt.ReplayStats().IndexRebuilt || rProj.Count != 8 || rProj.Sum != 36 {
+		t.Fatalf("rebuild stats=%#v projection=%#v", rebuilt.ReplayStats(), rProj)
+	}
+	mustOK(t, rebuilt.Close())
+
 	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
+	mustOK(t, err)
+	mustOK(t, os.WriteFile(path, bytes.Replace(data, []byte(`"n":8`), []byte(`"n":9`), 1), 0o600))
+	if _, err := Open(t.Context(), path, testIdentity, &countingProjection{}, Options{}); err == nil || !strings.Contains(err.Error(), "checksum") {
+		t.Fatalf("checksum corruption error=%v", err)
 	}
-	corrupt := bytes.Replace(data, []byte(`"n":7`), []byte(`"n":9`), 1)
-	if bytes.Equal(corrupt, data) {
-		t.Fatal("fixture did not contain transaction payload")
-	}
-	if err := os.WriteFile(path, corrupt, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := Open(context.Background(), path, identity, &countingProjection{}, Options{}); err == nil || !strings.Contains(err.Error(), "checksum") {
-		t.Fatalf("canonical checksum corruption error=%v", err)
+
+	path2 := filepath.Join(t.TempDir(), "session2.jsonl")
+	writeLegacyJournal(t, path2, 1)
+	j2, _ := openCounting(t, path2, Options{})
+	mustOK(t, os.WriteFile(path2, []byte("{\"type\":\"session\",\"id\":\"replacement\"}\n"), 0o600))
+	if _, err := j2.Append(t.Context(), Guard{Cursor: j2.Head().Cursor}, rawValue(t, 2)); err == nil || !strings.Contains(err.Error(), "incarnation changed") {
+		t.Fatalf("incarnation error=%v", err)
 	}
 }
 
-func TestJournalRejectsOldHandleAfterFileRecreation(t *testing.T) {
+func TestFormatBackupPrecedesAppendAndSurvivesRetry(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "session.jsonl")
-	writeLegacyJournal(t, path, 1)
-	identity := Identity{ID: "session-test", Generation: "generation-1"}
-	journal, err := Open(context.Background(), path, identity, &countingProjection{}, Options{})
-	if err != nil {
-		t.Fatal(err)
+	original := writeLegacyJournal(t, path, 1, 2)
+	j, _ := openCounting(t, path, Options{})
+	backupPath := path + ".pre-resilience-v1.bak"
+	mustOK(t, os.Mkdir(backupPath, 0o700))
+	if _, err := j.AppendWithBackup(t.Context(), Guard{Cursor: j.Head().Cursor}, "resilience-v1", rawValue(t, 3)); err == nil {
+		t.Fatal("append bypassed its required backup")
 	}
-	replacement := []byte("{\"type\":\"session\",\"id\":\"replacement\"}\n")
-	if err := os.WriteFile(path, replacement, 0o600); err != nil {
-		t.Fatal(err)
+	if unchanged, err := os.ReadFile(path); err != nil || !bytes.Equal(unchanged, original) {
+		t.Fatalf("failed upgrade changed journal: %v", err)
 	}
-	if _, err := journal.Append(context.Background(), Guard{Cursor: journal.Head().Cursor}, rawValue(t, 2)); err == nil || !strings.Contains(err.Error(), "incarnation changed") {
-		t.Fatalf("old handle recreation error=%v", err)
+	mustOK(t, os.Remove(backupPath))
+	_, err := j.AppendWithBackup(t.Context(), Guard{Cursor: j.Head().Cursor}, "resilience-v1", rawValue(t, 3))
+	mustOK(t, err)
+	mustOK(t, j.Close())
+
+	j, _ = openCounting(t, path, Options{})
+	_, err = j.AppendWithBackup(t.Context(), Guard{Cursor: j.Head().Cursor}, "resilience-v1", rawValue(t, 4))
+	mustOK(t, err)
+	if backup, err := os.ReadFile(backupPath); err != nil || !bytes.Equal(backup, original) {
+		t.Fatalf("format backup replaced original data: %v", err)
+	}
+	mustOK(t, j.Close())
+}
+
+func TestVisitRangeAndPredecessorChainVerification(t *testing.T) {
+	j, path := largeJournal(t, 40, 512)
+	defer j.Close()
+	sel := Range{After: 3, Through: 11, Limit: 4}
+	want, err := j.ReadRange(t.Context(), sel)
+	mustOK(t, err)
+	var got []Record
+	mustOK(t, j.VisitRange(t.Context(), sel, func(r Record) error {
+		r.Payload = bytes.Clone(r.Payload)
+		got = append(got, r)
+		return nil
+	}))
+	if !reflect.DeepEqual(got, want) {
+		t.Fatal("streamed range differs from collected range")
+	}
+	stop := errors.New("stop")
+	visits := 0
+	if err := j.VisitRange(t.Context(), sel, func(Record) error { visits++; return stop }); !errors.Is(err, stop) || visits != 1 {
+		t.Fatalf("visitor failure: visits=%d err=%v", visits, err)
+	}
+	mustOK(t, j.Close())
+
+	reopened, _ := openCounting(t, path, Options{SparseEvery: 1024, RecentRecords: 1})
+	if recs, err := reopened.ReadRange(t.Context(), Range{After: 29, Through: 30}); err != nil || len(recs) != 1 || recs[0].Location.Cursor != 30 {
+		t.Fatalf("range recs=%#v err=%v", recs, err)
+	}
+	mustOK(t, reopened.Close())
+
+	data, err := os.ReadFile(path)
+	mustOK(t, err)
+	mustOK(t, os.WriteFile(path, bytes.Replace(data, []byte(`"n":29,`), []byte(`"n":92,`), 1), 0o600))
+	reopened2, _ := openCounting(t, path, Options{SparseEvery: 1024, RecentRecords: 1})
+	defer reopened2.Close()
+	if _, err := reopened2.ReadRange(t.Context(), Range{After: 29, Through: 30}); err == nil {
+		t.Fatal("corrupt predecessor was accepted")
 	}
 }
 
-func TestJournalAppendRepairsNewlyObservedTornTail(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "session.jsonl")
-	writeLegacyJournal(t, path, 1)
-	identity := Identity{ID: "session-test", Generation: "generation-1"}
-	journal, err := Open(context.Background(), path, identity, &countingProjection{}, Options{})
-	if err != nil {
-		t.Fatal(err)
+func TestCodecAndSkipOrHashLine(t *testing.T) {
+	id := Identity{ID: "session-codec", Generation: "gen-1"}
+	encoded, err := encodeTransaction(id, 7, "abc123", []json.RawMessage{json.RawMessage(`{"kind":"msg","text":"hello ` + transactionKind + `"}`)})
+	mustOK(t, err)
+	var dec transaction
+	mustOK(t, json.Unmarshal(encoded, &dec))
+	bodyJSON, err := json.Marshal(dec.transactionBody)
+	mustOK(t, err)
+	sum := sha256.Sum256(bodyJSON)
+	want, err := json.Marshal(transaction{transactionBody: dec.transactionBody, Checksum: hex.EncodeToString(sum[:])})
+	mustOK(t, err)
+	if !bytes.Equal(encoded, want) {
+		t.Fatalf("encoded differs:\ngot:  %s\nwant: %s", encoded, want)
 	}
-	defer journal.Close()
+	if body, common, err := decodeTransaction(encoded); err != nil || !common || body.Cursor != 7 {
+		t.Fatalf("canonical decode: body=%+v common=%v err=%v", body, common, err)
+	}
+	var indented bytes.Buffer
+	mustOK(t, json.Indent(&indented, encoded, "", "  "))
+	if body, common, err := decodeTransaction(indented.Bytes()); err != nil || !common || body.Cursor != 7 {
+		t.Fatalf("indented decode: body=%+v common=%v err=%v", body, common, err)
+	}
+	if _, common, err := decodeTransaction([]byte(`{"version":"legacy-text","note":"mentions ` + transactionKind + `"}`)); err != nil || common {
+		t.Fatalf("legacy decode: common=%v err=%v", common, err)
+	}
+	hasher := sha256.New()
+	for _, raw := range []string{
+		strings.Repeat("a", 15) + "\r\n", strings.Repeat("b", 15) + "\r\r\n",
+		strings.Repeat("c", 16) + "\r\n", strings.Repeat("d", 15) + "\r",
+		strings.Repeat("e", 37) + "\n", strings.Repeat("f", 25), "   \r\n",
+	} {
+		rawLen, blank, digest, _, err := skipOrHashLine(bufio.NewReaderSize(strings.NewReader(raw), 16), hasher, true)
+		mustOK(t, err)
+		trimmed := trimRecord([]byte(raw))
+		wantBlank := len(bytes.TrimSpace(trimmed)) == 0
+		if rawLen != int64(len(raw)) || blank != wantBlank || (!wantBlank && digest != recordSHA256(trimmed)) {
+			t.Fatalf("input %q: len=%d blank=%v digest=%s", raw, rawLen, blank, digest)
+		}
+	}
+}
 
-	// Simulate another handle/process crashing mid-write without a trailing newline.
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := file.WriteString(`{"type":"value","n":99`); err != nil {
-		file.Close()
-		t.Fatal(err)
-	}
-	if err := file.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	if _, err := journal.Append(context.Background(), Guard{Cursor: journal.Head().Cursor}, rawValue(t, 2)); err != nil {
-		t.Fatalf("append after external torn tail failed: %v", err)
-	}
-	if err := journal.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	reopenedProjection := &countingProjection{}
-	reopened, err := Open(context.Background(), path, identity, reopenedProjection, Options{})
-	if err != nil {
-		t.Fatalf("reopen after torn-tail append failed: %v", err)
-	}
-	defer reopened.Close()
-	if reopenedProjection.Count != 2 || reopenedProjection.Sum != 3 {
-		t.Fatalf("reopened projection=%+v want={Count:2 Sum:3}", *reopenedProjection)
+func BenchmarkReadRangeOldTransactions(b *testing.B) {
+	j, _ := largeJournal(b, 1300, 40<<10)
+	defer j.Close()
+	b.ResetTimer()
+	for range b.N {
+		for cursor := Cursor(800); cursor < 820; cursor++ {
+			if _, err := j.ReadRange(context.Background(), Range{After: cursor - 1, Through: cursor}); err != nil {
+				b.Fatal(err)
+			}
+		}
 	}
 }

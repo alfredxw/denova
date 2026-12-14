@@ -3,26 +3,30 @@
 package sessionjournal
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
-	"sort"
+	"maps"
+	"slices"
 	"strings"
 
 	"denova/internal/agents/conversationjournal"
 
 	"github.com/alfredxw/denova/agent"
 	agentsession "github.com/alfredxw/denova/agent/session"
+	agentcanonical "github.com/alfredxw/denova/agent/session/canonical"
 )
 
 const (
-	RecordType            = "agent_session"
-	messageCheckpointKind = "session.message_checkpoint"
-	capabilitySetKind     = "session.capability_set"
-	capabilityDeleteKind  = "session.capability_delete"
-	turnStartedKind       = "turn.started"
-	turnFinishedKind      = "turn.finished"
-	turnInterruptedKind   = "turn.interrupted"
+	RecordType               = "agent_session"
+	messageCheckpointKind    = "session.message_checkpoint"
+	capabilitySetKind        = "session.capability_set"
+	capabilityDeleteKind     = "session.capability_delete"
+	turnStartedKind          = "turn.started"
+	turnFinishedKind         = "turn.finished"
+	turnInterruptedKind      = "turn.interrupted"
+	currentProjectionVersion = 2
 )
 
 type Envelope struct {
@@ -53,6 +57,10 @@ type Projection struct {
 	Streams map[string]*streamProjection `json:"streams,omitempty"`
 }
 
+// CapabilityReader reads one state from the transaction's canonical snapshot.
+// It is valid only inside the mutation callback and must not be retained.
+type CapabilityReader func(string) (json.RawMessage, bool, error)
+
 func (projection *Projection) Reset() { projection.Streams = make(map[string]*streamProjection) }
 
 func (projection *Projection) Normalize() error {
@@ -63,8 +71,7 @@ func (projection *Projection) Normalize() error {
 		if stream == nil {
 			return fmt.Errorf("Agent recovery stream is nil")
 		}
-		key, err := agentsession.CanonicalKey(stream.Key)
-		if err != nil || key != canonical {
+		if key, err := agentsession.CanonicalKey(stream.Key); err != nil || key != canonical {
 			return fmt.Errorf("Agent recovery key mismatch")
 		}
 		if stream.Start.Cursor == 0 || stream.Start.RecordIndex < 0 {
@@ -81,8 +88,8 @@ func (projection *Projection) Normalize() error {
 		if stream.Locations == nil {
 			stream.Locations = make(map[agentsession.Revision]recordLocator)
 		}
-		for revision, location := range stream.Locations {
-			if revision == 0 || revision > stream.Recovery.Revision || location.Cursor == 0 || location.RecordIndex < 0 {
+		for rev, loc := range stream.Locations {
+			if rev == 0 || rev > stream.Recovery.Revision || loc.Cursor == 0 || loc.RecordIndex < 0 {
 				return fmt.Errorf("Agent history locator is invalid")
 			}
 		}
@@ -100,11 +107,11 @@ func (projection *Projection) Apply(physical conversationjournal.Record) (bool, 
 	if typed.Type != RecordType {
 		return false, nil
 	}
-	var envelope Envelope
-	if err := json.Unmarshal(physical.Payload, &envelope); err != nil {
+	var env Envelope
+	if err := json.Unmarshal(physical.Payload, &env); err != nil {
 		return true, err
 	}
-	key, err := agentsession.NormalizeKey(envelope.Key)
+	key, err := agentsession.NormalizeKey(env.Key)
 	if err != nil {
 		return true, err
 	}
@@ -113,38 +120,34 @@ func (projection *Projection) Apply(physical conversationjournal.Record) (bool, 
 		projection.Reset()
 	}
 	stream := projection.Streams[canonical]
-	current := agentsession.Revision(0)
+	var current agentsession.Revision
 	if stream != nil {
 		current = stream.Recovery.Revision
 	}
-	if envelope.Revision != current+1 {
-		return true, fmt.Errorf("Agent session revision gap: have=%d want=%d", envelope.Revision, current+1)
+	if env.Revision != current+1 {
+		return true, fmt.Errorf("Agent session revision gap: have=%d want=%d", env.Revision, current+1)
 	}
-	if envelope.Deleted {
-		if envelope.Kind != "" || envelope.Version != 0 || len(envelope.Data) != 0 {
+	if env.Deleted {
+		if env.Kind != "" || env.Version != 0 || len(env.Data) != 0 {
 			return true, fmt.Errorf("Agent session deletion record is invalid")
 		}
 		delete(projection.Streams, canonical)
 		return true, nil
 	}
-	record := agentsession.Record{Revision: envelope.Revision, Kind: envelope.Kind, Version: envelope.Version, Data: envelope.Data}
-	if err := validateEmbeddedRecord(record); err != nil {
+	rec := agentsession.Record{Revision: env.Revision, Kind: env.Kind, Version: env.Version, Data: env.Data}
+	if err := validateEmbeddedRecord(rec); err != nil {
 		return true, err
 	}
+	loc := recordLocator{Cursor: physical.Location.Cursor, RecordIndex: physical.Location.RecordIndex}
 	if stream == nil {
-		stream = &streamProjection{Key: key, Start: recordLocator{Cursor: physical.Location.Cursor, RecordIndex: physical.Location.RecordIndex}, Locations: make(map[agentsession.Revision]recordLocator)}
+		stream = &streamProjection{Key: key, Start: loc, Locations: make(map[agentsession.Revision]recordLocator)}
 		projection.Streams[canonical] = stream
 	}
-	// Only historical bodies read by an explicit lookup need physical locators.
-	// Active tool results remain in Recovery until their Run settles.
-	switch record.Kind {
+	switch rec.Kind {
 	case "session.input", turnFinishedKind, turnInterruptedKind, "turn.interaction", "turn.interaction_response":
-		stream.Locations[record.Revision] = recordLocator{Cursor: physical.Location.Cursor, RecordIndex: physical.Location.RecordIndex}
+		stream.Locations[rec.Revision] = loc
 	}
-	if err := stream.Recovery.Apply(record); err != nil {
-		return true, err
-	}
-	return true, nil
+	return true, stream.Recovery.Apply(rec)
 }
 
 func (projection *Projection) Revision(key agentsession.Key) (agentsession.Revision, error) {
@@ -159,13 +162,13 @@ func (projection *Projection) Keys() []agentsession.Key {
 	keys := make([]agentsession.Key, 0, len(projection.Streams))
 	for _, stream := range projection.Streams {
 		key := stream.Key
-		key.Attributes = cloneStringMap(key.Attributes)
+		key.Attributes = maps.Clone(key.Attributes)
 		keys = append(keys, key)
 	}
-	sort.Slice(keys, func(i, j int) bool {
-		left, _ := agentsession.CanonicalKey(keys[i])
-		right, _ := agentsession.CanonicalKey(keys[j])
-		return left < right
+	slices.SortFunc(keys, func(a, b agentsession.Key) int {
+		ka, _ := agentsession.CanonicalKey(a)
+		kb, _ := agentsession.CanonicalKey(b)
+		return strings.Compare(ka, kb)
 	})
 	return keys
 }
@@ -178,8 +181,7 @@ func (projection *Projection) stream(key agentsession.Key) (*streamProjection, e
 	return projection.Streams[canonical], nil
 }
 
-// ReadRecord resolves only the requested historical body through the canonical
-// journal. It is also used by the product Ask display without opening an Agent.
+// ReadRecord resolves only the requested historical body through the canonical journal.
 func (projection *Projection) ReadRecord(ctx context.Context, journal *conversationjournal.Journal, key agentsession.Key, revision agentsession.Revision) (agentsession.Record, error) {
 	stream, err := projection.stream(key)
 	if err != nil {
@@ -190,115 +192,146 @@ func (projection *Projection) ReadRecord(ctx context.Context, journal *conversat
 	}
 	for _, entry := range stream.Recovery.Records {
 		if entry.Record.Revision == revision {
-			return cloneRecord(entry.Record), nil
+			r := entry.Record
+			r.Data = bytes.Clone(r.Data)
+			return r, nil
 		}
 	}
-	location, ok := stream.Locations[revision]
+	loc, ok := stream.Locations[revision]
 	if !ok {
 		return agentsession.Record{}, fmt.Errorf("Agent history revision %d is missing", revision)
 	}
-	records, err := journal.ReadRange(ctx, conversationjournal.Range{After: location.Cursor - 1, Through: location.Cursor})
+	records, err := journal.ReadRange(ctx, conversationjournal.Range{After: loc.Cursor - 1, Through: loc.Cursor})
 	if err != nil {
 		return agentsession.Record{}, err
 	}
+	expected, _ := agentsession.CanonicalKey(key)
 	for _, physical := range records {
-		if physical.Location.Cursor != location.Cursor || physical.Location.RecordIndex != location.RecordIndex {
+		if physical.Location.Cursor != loc.Cursor || physical.Location.RecordIndex != loc.RecordIndex {
 			continue
 		}
-		var envelope Envelope
-		if err := json.Unmarshal(physical.Payload, &envelope); err != nil {
+		var env Envelope
+		if err := json.Unmarshal(physical.Payload, &env); err != nil {
 			return agentsession.Record{}, err
 		}
-		canonical, _ := agentsession.CanonicalKey(envelope.Key)
-		expected, _ := agentsession.CanonicalKey(key)
-		if envelope.Revision != revision || canonical != expected || envelope.Deleted {
+		if canonical, _ := agentsession.CanonicalKey(env.Key); env.Revision != revision || canonical != expected || env.Deleted {
 			return agentsession.Record{}, fmt.Errorf("Agent history locator identity mismatch")
 		}
-		return agentsession.Record{Revision: envelope.Revision, Kind: envelope.Kind, Version: envelope.Version, Data: envelope.Data}, nil
+		return agentsession.Record{Revision: env.Revision, Kind: env.Kind, Version: env.Version, Data: env.Data}, nil
 	}
 	return agentsession.Record{}, fmt.Errorf("Agent history locator record is missing")
 }
 
-func validateEmbeddedRecord(record agentsession.Record) error {
-	if record.Version != 1 {
-		return fmt.Errorf("unsupported embedded Agent Session record version %d", record.Version)
+// Capability reads the latest versioned state from the owning product journal.
+func (projection *Projection) Capability(key agentsession.Key, capability string) (json.RawMessage, bool, error) {
+	stream, err := projection.stream(key)
+	if err != nil || stream == nil {
+		return nil, false, err
 	}
-	switch record.Kind {
-	case messageCheckpointKind:
-		var value struct {
-			Hash         string `json:"hash"`
-			MessageCount int    `json:"message_count"`
-		}
-		if err := json.Unmarshal(record.Data, &value); err != nil {
-			return fmt.Errorf("decode Agent message checkpoint: %w", err)
-		}
-		// An empty hash marks a checkpoint with no retained canonical window
-		// (initial state or a repair-cleared checkpoint); recovery rebuilds it
-		// from the canonical source. Only a negative message count is invalid.
-		if value.MessageCount < 0 {
-			return fmt.Errorf("Agent message checkpoint is invalid")
-		}
-	case capabilitySetKind, capabilityDeleteKind:
-		var value struct {
-			Capability string          `json:"capability"`
-			State      json.RawMessage `json:"state"`
-		}
-		if err := json.Unmarshal(record.Data, &value); err != nil {
-			return fmt.Errorf("decode Agent capability record: %w", err)
-		}
-		if strings.TrimSpace(value.Capability) == "" {
-			return fmt.Errorf("Agent capability identity is empty")
-		}
-		if record.Kind == capabilitySetKind && !json.Valid(value.State) {
-			return fmt.Errorf("Agent capability state is invalid")
-		}
-	case turnStartedKind, turnFinishedKind, turnInterruptedKind:
-		var value struct {
-			RunID     string `json:"run_id"`
-			CommandID string `json:"command_id"`
-			At        string `json:"at"`
-		}
-		if err := json.Unmarshal(record.Data, &value); err != nil {
-			return fmt.Errorf("decode Agent turn record: %w", err)
-		}
-		if strings.TrimSpace(value.RunID) == "" || strings.TrimSpace(value.CommandID) == "" || strings.TrimSpace(value.At) == "" {
-			return fmt.Errorf("Agent turn record is invalid")
-		}
-	case "session.input", "session.input_update", "session.control", "turn.checkpoint",
-		"turn.tool", "turn.interaction", "turn.interaction_response", "session.task_completion_delivery", "session.child_tasks":
-		if !json.Valid(record.Data) {
-			return fmt.Errorf("invalid Agent continuation record %q", record.Kind)
-		}
-	default:
-		return fmt.Errorf("unsupported Agent Session record %q", record.Kind)
+	rec, found := stream.Recovery.CapabilityRecord(capability)
+	if !found || rec.Kind == capabilityDeleteKind {
+		return nil, false, nil
 	}
-	return nil
+	var v struct {
+		State json.RawMessage `json:"state"`
+	}
+	if err := json.Unmarshal(rec.Data, &v); err != nil {
+		return nil, false, err
+	}
+	return v.State, true, nil
 }
 
-func cloneRecord(record agentsession.Record) agentsession.Record {
-	record.Data = append(json.RawMessage(nil), record.Data...)
-	return record
+// CapabilityUpdate prepares an atomic state replacement under the product's canonical mutation fence.
+func (projection *Projection) CapabilityUpdate(key agentsession.Key, capability string, update func(json.RawMessage, bool) (json.RawMessage, error)) (*Envelope, error) {
+	raw, present, err := projection.Capability(key, capability)
+	if err != nil {
+		return nil, err
+	}
+	next, err := update(raw, present)
+	if err != nil || next == nil || bytes.Equal(next, raw) {
+		return nil, err
+	}
+	if !json.Valid(next) {
+		return nil, fmt.Errorf("invalid capability state for %s", capability)
+	}
+	data, err := json.Marshal(struct {
+		Capability string          `json:"capability"`
+		State      json.RawMessage `json:"state"`
+	}{capability, next})
+	if err != nil {
+		return nil, err
+	}
+	rev, err := projection.Revision(key)
+	if err != nil {
+		return nil, err
+	}
+	return &Envelope{Type: RecordType, Key: key, Revision: rev + 1, Kind: capabilitySetKind, Version: 1, Data: data}, nil
 }
 
-func cloneStringMap(input map[string]string) map[string]string {
-	if input == nil {
-		return nil
+// CapabilityChanges prepares related state replacements in one transaction.
+func (projection *Projection) CapabilityChanges(key agentsession.Key, update func(CapabilityReader) (map[string]json.RawMessage, error)) ([]*Envelope, error) {
+	changes, err := update(func(cap string) (json.RawMessage, bool, error) { return projection.Capability(key, cap) })
+	if err != nil {
+		return nil, err
 	}
-	result := make(map[string]string, len(input))
-	for key, value := range input {
-		result[key] = value
+	var records []*Envelope
+	for _, cap := range slices.Sorted(maps.Keys(changes)) {
+		rec, err := projection.CapabilityUpdate(key, cap, func(json.RawMessage, bool) (json.RawMessage, error) { return changes[cap], nil })
+		if err != nil {
+			return nil, err
+		}
+		if rec != nil {
+			rec.Revision += agentsession.Revision(len(records))
+			records = append(records, rec)
+		}
 	}
-	return result
+	return records, nil
+}
+
+// CheckpointRecords prepares the embedded Agent half of a product transaction.
+func CheckpointRecords(projection *Projection, checkpoint agentcanonical.CanonicalCheckpoint, revision string) ([]any, error) {
+	if checkpoint == nil {
+		return nil, nil
+	}
+	value, err := checkpoint(agentcanonical.CommitReceipt{Revision: revision})
+	if err != nil {
+		return nil, err
+	}
+	current, err := projection.Revision(value.Session)
+	if err != nil {
+		return nil, err
+	}
+	if current != value.ExpectedRevision {
+		return nil, &agentsession.RevisionConflictError{Expected: value.ExpectedRevision, Actual: current}
+	}
+	if len(value.Records) == 0 {
+		return nil, fmt.Errorf("canonical Agent checkpoint is empty")
+	}
+	records := make([]any, len(value.Records))
+	for i, rec := range value.Records {
+		if err := agentsession.ValidateRecord(rec); err != nil {
+			return nil, err
+		}
+		if err := validateEmbeddedRecord(rec); err != nil {
+			return nil, err
+		}
+		records[i] = Envelope{
+			Type: RecordType, Key: value.Session, Revision: current + agentsession.Revision(i) + 1,
+			Kind: rec.Kind, Version: rec.Version, Data: bytes.Clone(rec.Data),
+		}
+	}
+	return records, nil
 }
 
 // CurrentCheckpoint excludes historical receipts and locators from status reads.
 func (projection *Projection) CurrentCheckpoint() (json.RawMessage, error) {
 	current := Projection{Streams: make(map[string]*streamProjection, len(projection.Streams))}
 	for key, stream := range projection.Streams {
-		current.Streams[key] = &streamProjection{Start: stream.Start, Key: stream.Key, Recovery: *stream.Recovery.Current(), Locations: make(map[agentsession.Revision]recordLocator)}
+		locs := make(map[agentsession.Revision]recordLocator, len(stream.Recovery.Recent))
 		for _, run := range stream.Recovery.Recent {
-			current.Streams[key].Locations[run.Settlement] = stream.Locations[run.Settlement]
+			locs[run.Settlement] = stream.Locations[run.Settlement]
 		}
+		current.Streams[key] = &streamProjection{Start: stream.Start, Key: stream.Key, Recovery: *stream.Recovery.Current(), Locations: locs}
 	}
 	return json.Marshal(currentCheckpoint{Version: currentProjectionVersion, Projection: current})
 }
@@ -311,4 +344,88 @@ func (projection *Projection) CurrentReadCursors() []conversationjournal.Cursor 
 		}
 	}
 	return result
+}
+
+type currentCheckpoint struct {
+	Version int `json:"version"`
+	Projection
+}
+
+// CurrentProjection reduces only Agent lifecycle facts for read-only status.
+type CurrentProjection struct{ Projection }
+
+func (p *CurrentProjection) Reset() error { p.Projection.Reset(); return nil }
+
+func (p *CurrentProjection) Restore(data json.RawMessage) error {
+	var cp currentCheckpoint
+	if err := json.Unmarshal(data, &cp); err != nil {
+		return err
+	}
+	if cp.Version != currentProjectionVersion {
+		return fmt.Errorf("unsupported current projection version %d", cp.Version)
+	}
+	p.Projection = cp.Projection
+	return p.Normalize()
+}
+
+func (p *CurrentProjection) Apply(record conversationjournal.Record) error {
+	_, err := p.Projection.Apply(record)
+	return err
+}
+
+func (p *CurrentProjection) Checkpoint() (json.RawMessage, error) {
+	data, err := p.CurrentCheckpoint()
+	if err != nil {
+		return nil, err
+	}
+	return data, p.Restore(data)
+}
+
+func validateEmbeddedRecord(record agentsession.Record) error {
+	if record.Version != 1 {
+		return fmt.Errorf("unsupported embedded Agent Session record version %d", record.Version)
+	}
+	switch record.Kind {
+	case messageCheckpointKind:
+		var v struct {
+			MessageCount int `json:"message_count"`
+		}
+		if err := json.Unmarshal(record.Data, &v); err != nil {
+			return fmt.Errorf("decode Agent message checkpoint: %w", err)
+		}
+		if v.MessageCount < 0 {
+			return fmt.Errorf("Agent message checkpoint is invalid")
+		}
+	case capabilitySetKind, capabilityDeleteKind:
+		var v struct {
+			Capability string          `json:"capability"`
+			State      json.RawMessage `json:"state"`
+		}
+		if err := json.Unmarshal(record.Data, &v); err != nil {
+			return fmt.Errorf("decode Agent capability record: %w", err)
+		}
+		if strings.TrimSpace(v.Capability) == "" || (record.Kind == capabilitySetKind && !json.Valid(v.State)) {
+			return fmt.Errorf("Agent capability record is invalid")
+		}
+	case turnStartedKind, turnFinishedKind, turnInterruptedKind:
+		var v struct {
+			RunID     string `json:"run_id"`
+			CommandID string `json:"command_id"`
+			At        string `json:"at"`
+		}
+		if err := json.Unmarshal(record.Data, &v); err != nil {
+			return fmt.Errorf("decode Agent turn record: %w", err)
+		}
+		if strings.TrimSpace(v.RunID) == "" || strings.TrimSpace(v.CommandID) == "" || strings.TrimSpace(v.At) == "" {
+			return fmt.Errorf("Agent turn record is invalid")
+		}
+	case "session.input", "session.input_update", "session.control", "turn.checkpoint",
+		"turn.tool", "turn.interaction", "turn.interaction_response", "session.task_completion_delivery", "session.child_tasks":
+		if !json.Valid(record.Data) {
+			return fmt.Errorf("invalid Agent continuation record %q", record.Kind)
+		}
+	default:
+		return fmt.Errorf("unsupported Agent Session record %q", record.Kind)
+	}
+	return nil
 }

@@ -1,11 +1,20 @@
 package session
 
 import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
+	"denova/config"
 	agentcontext "denova/internal/agents/context"
 	"denova/internal/agents/conversationconfig"
+	"denova/internal/agents/toolartifact"
 
 	agentinteraction "github.com/alfredxw/denova/agent/lifecycle/interaction"
 	agentschema "github.com/alfredxw/denova/agent/schema"
@@ -13,9 +22,10 @@ import (
 )
 
 const (
-	defaultSessionID           = "default"
-	defaultSessionTitle        = "新会话"
-	maxTokenUsageDisplayEvents = 10
+	defaultSessionID                   = "default"
+	defaultSessionTitle                = "新会话"
+	maxTokenUsageDisplayEvents         = 10
+	sessionToolArtifactDirectorySuffix = ".artifacts"
 
 	entryKindMessage        = "message"
 	entryKindContextMessage = "context_message"
@@ -53,32 +63,26 @@ const (
 
 // HistoryEntry represents one UI-visible timeline entry projected from storage.
 type HistoryEntry struct {
-	Type string `json:"type"`
-	ID   string `json:"id,omitempty"`
-	// Canonical marks a completed root assistant reply persisted as a canonical
-	// conversation message (eligible for conversation branching). Internal only;
-	// HTTP UI projection translates this into metadata.canonical_message_id.
-	Canonical bool `json:"-"`
-	// DisplaySegmentID distinguishes display transcript identity from a
-	// canonical message ID when both are projected as ordinary history rows.
-	DisplaySegmentID string                      `json:"display_segment_id,omitempty"`
-	DisplayPhase     string                      `json:"display_phase,omitempty"`
-	Phase            string                      `json:"phase,omitempty"`
-	RuntimeManaged   bool                        `json:"runtime_managed,omitempty"`
-	Role             string                      `json:"role,omitempty"`
-	Content          string                      `json:"content,omitempty"`
-	ReasoningContent string                      `json:"reasoning_content,omitempty"`
-	Attachments      []agentschema.Attachment    `json:"attachments,omitempty"`
-	Name             string                      `json:"name,omitempty"`
-	Args             string                      `json:"args,omitempty"`
-	Status           string                      `json:"status,omitempty"`
-	Result           string                      `json:"result,omitempty"`
-	ToolPresentation *agenttool.ToolPresentation `json:"tool_presentation,omitempty"`
-	Illustration     *ChapterIllustration        `json:"illustration,omitempty"`
-	Ask              *AskInteraction             `json:"ask,omitempty"`
-	Message          *agentschema.Message        `json:"-"`
-	CreatedAt        time.Time                   `json:"created_at,omitempty"`
-
+	Type                     string                       `json:"type"`
+	ID                       string                       `json:"id,omitempty"`
+	Canonical                bool                         `json:"-"`
+	DisplaySegmentID         string                       `json:"display_segment_id,omitempty"`
+	DisplayPhase             string                       `json:"display_phase,omitempty"`
+	Phase                    string                       `json:"phase,omitempty"`
+	RuntimeManaged           bool                         `json:"runtime_managed,omitempty"`
+	Role                     string                       `json:"role,omitempty"`
+	Content                  string                       `json:"content,omitempty"`
+	ReasoningContent         string                       `json:"reasoning_content,omitempty"`
+	Attachments              []agentschema.Attachment     `json:"attachments,omitempty"`
+	Name                     string                       `json:"name,omitempty"`
+	Args                     string                       `json:"args,omitempty"`
+	Status                   string                       `json:"status,omitempty"`
+	Result                   string                       `json:"result,omitempty"`
+	ToolPresentation         *agenttool.ToolPresentation  `json:"tool_presentation,omitempty"`
+	Illustration             *ChapterIllustration         `json:"illustration,omitempty"`
+	Ask                      *AskInteraction              `json:"ask,omitempty"`
+	Message                  *agentschema.Message         `json:"-"`
+	CreatedAt                time.Time                    `json:"created_at,omitempty"`
 	RunID                    string                       `json:"run_id,omitempty"`
 	AgentKind                string                       `json:"agent_kind,omitempty"`
 	AgentName                string                       `json:"agent_name,omitempty"`
@@ -124,14 +128,10 @@ type HistoryEntry struct {
 }
 
 type MessageMetadata struct {
-	// MessageID and the coordinator identity form the stable canonical key for
-	// one Agent cycle. They are model-invisible but survive reload.
-	MessageID        string `json:"message_id,omitempty"`
-	AgentCommandID   string `json:"agent_command_id,omitempty"`
-	AgentOperationID string `json:"agent_operation_id,omitempty"`
-	AgentCycle       int    `json:"agent_cycle,omitempty"`
-	// ResolveInterruptionID is committed in the same SQLite transaction as
-	// the canonical assistant output.
+	MessageID             string                       `json:"message_id,omitempty"`
+	AgentCommandID        string                       `json:"agent_command_id,omitempty"`
+	AgentOperationID      string                       `json:"agent_operation_id,omitempty"`
+	AgentCycle            int                          `json:"agent_cycle,omitempty"`
 	ResolveInterruptionID string                       `json:"resolve_interruption_id,omitempty"`
 	ContextRevision       uint64                       `json:"context_revision,omitempty"`
 	RunID                 string                       `json:"run_id,omitempty"`
@@ -143,18 +143,10 @@ type MessageMetadata struct {
 	SubAgentSessionID     string                       `json:"subagent_session_id,omitempty"`
 	SubAgentType          string                       `json:"subagent_type,omitempty"`
 	UserReferences        []agentcontext.UserReference `json:"user_references,omitempty"`
-	// DisplayContent overrides only the creator-facing transcript projection.
-	// The canonical Message content remains the model/recovery source of truth.
-	DisplayContent string `json:"display_content,omitempty"`
-	// DisplayPhase classifies canonical root assistant replies ("final") without
-	// writing a duplicate display record.
-	DisplayPhase string `json:"display_phase,omitempty"`
-	// ContextOnly keeps host-owned continuation instructions in model history
-	// without projecting them as user-authored chat messages.
-	ContextOnly bool `json:"context_only,omitempty"`
-	// ProviderContinuation is process-local model-visible state copied onto the
-	// canonical assistant Message.
-	ProviderContinuation map[string]any `json:"-"`
+	DisplayContent        string                       `json:"display_content,omitempty"`
+	DisplayPhase          string                       `json:"display_phase,omitempty"`
+	ContextOnly           bool                         `json:"context_only,omitempty"`
+	ProviderContinuation  map[string]any               `json:"-"`
 }
 
 type messageEntryPayload struct {
@@ -179,61 +171,65 @@ type clearEntryPayload struct {
 	ContextRevision uint64    `json:"context_revision,omitempty"`
 }
 
+type capabilityPayload struct {
+	Capability string          `json:"capability"`
+	State      json.RawMessage `json:"state,omitempty"`
+}
+
 // DisplayEvent represents UI-only non-context events such as thinking and tool cards.
 type DisplayEvent struct {
-	Phase            string                      `json:"phase,omitempty"`
-	RuntimeManaged   bool                        `json:"runtime_managed,omitempty"`
-	AgentCycle       int                         `json:"agent_cycle,omitempty"`
-	ID               string                      `json:"id,omitempty"`
-	Role             string                      `json:"role"`
-	DisplayPhase     string                      `json:"display_phase,omitempty"`
-	Content          string                      `json:"content,omitempty"`
-	Name             string                      `json:"name,omitempty"`
-	Args             string                      `json:"args,omitempty"`
-	Status           string                      `json:"status,omitempty"`
-	Result           string                      `json:"result,omitempty"`
-	ToolPresentation *agenttool.ToolPresentation `json:"tool_presentation,omitempty"`
-	Illustration     *ChapterIllustration        `json:"illustration,omitempty"`
-	Ask              *AskInteraction             `json:"ask,omitempty"`
-	CreatedAt        time.Time                   `json:"created_at,omitempty"`
-
-	RunID                    string           `json:"run_id,omitempty"`
-	AgentKind                string           `json:"agent_kind,omitempty"`
-	AgentName                string           `json:"agent_name,omitempty"`
-	RootAgentName            string           `json:"root_agent_name,omitempty"`
-	RunPath                  []string         `json:"run_path,omitempty"`
-	SubAgent                 bool             `json:"subagent,omitempty"`
-	SubAgentSessionID        string           `json:"subagent_session_id,omitempty"`
-	SubAgentType             string           `json:"subagent_type,omitempty"`
-	PromptTokens             int              `json:"prompt_tokens,omitempty"`
-	CachedPromptTokens       int              `json:"cached_prompt_tokens,omitempty"`
-	CacheWritePromptTokens   int              `json:"cache_write_prompt_tokens,omitempty"`
-	UncachedPromptTokens     int              `json:"uncached_prompt_tokens,omitempty"`
-	CacheHitRate             float64          `json:"cache_hit_rate,omitempty"`
-	CompletionTokens         int              `json:"completion_tokens,omitempty"`
-	ReasoningTokens          int              `json:"reasoning_tokens,omitempty"`
-	TotalTokens              int              `json:"total_tokens,omitempty"`
-	ModelCalls               int              `json:"model_calls,omitempty"`
-	GeneratedBytes           int              `json:"generated_bytes,omitempty"`
-	UsageCalls               []TokenUsageCall `json:"usage_calls,omitempty"`
-	RunStartedAt             string           `json:"run_started_at,omitempty"`
-	RunFinishedAt            string           `json:"run_finished_at,omitempty"`
-	DurationMS               int64            `json:"duration_ms,omitempty"`
-	RunStatus                string           `json:"run_status,omitempty"`
-	TokensBefore             int              `json:"tokens_before,omitempty"`
-	TokensAfter              int              `json:"tokens_after,omitempty"`
-	ProjectedTokensBefore    int              `json:"projected_tokens_before,omitempty"`
-	ProjectedTokensAfter     int              `json:"projected_tokens_after,omitempty"`
-	ReservedCompletionTokens int              `json:"reserved_completion_tokens,omitempty"`
-	ReservedToolResultTokens int              `json:"reserved_tool_result_tokens,omitempty"`
-	ContextWindowTokens      int              `json:"context_window_tokens,omitempty"`
-	Threshold                float64          `json:"threshold,omitempty"`
-	TargetRatio              float64          `json:"target_ratio,omitempty"`
-	CompactionRevision       int              `json:"revision,omitempty"`
-	SourceMessageCount       int              `json:"source_message_count,omitempty"`
-	MessageCountBefore       int              `json:"message_count_before,omitempty"`
-	MessageCountAfter        int              `json:"message_count_after,omitempty"`
-	CompactionReason         string           `json:"reason,omitempty"`
+	Phase                    string                      `json:"phase,omitempty"`
+	RuntimeManaged           bool                        `json:"runtime_managed,omitempty"`
+	AgentCycle               int                         `json:"agent_cycle,omitempty"`
+	ID                       string                      `json:"id,omitempty"`
+	Role                     string                      `json:"role"`
+	DisplayPhase             string                      `json:"display_phase,omitempty"`
+	Content                  string                      `json:"content,omitempty"`
+	Name                     string                      `json:"name,omitempty"`
+	Args                     string                      `json:"args,omitempty"`
+	Status                   string                      `json:"status,omitempty"`
+	Result                   string                      `json:"result,omitempty"`
+	ToolPresentation         *agenttool.ToolPresentation `json:"tool_presentation,omitempty"`
+	Illustration             *ChapterIllustration        `json:"illustration,omitempty"`
+	Ask                      *AskInteraction             `json:"ask,omitempty"`
+	CreatedAt                time.Time                   `json:"created_at,omitempty"`
+	RunID                    string                      `json:"run_id,omitempty"`
+	AgentKind                string                      `json:"agent_kind,omitempty"`
+	AgentName                string                      `json:"agent_name,omitempty"`
+	RootAgentName            string                      `json:"root_agent_name,omitempty"`
+	RunPath                  []string                    `json:"run_path,omitempty"`
+	SubAgent                 bool                        `json:"subagent,omitempty"`
+	SubAgentSessionID        string                      `json:"subagent_session_id,omitempty"`
+	SubAgentType             string                      `json:"subagent_type,omitempty"`
+	PromptTokens             int                         `json:"prompt_tokens,omitempty"`
+	CachedPromptTokens       int                         `json:"cached_prompt_tokens,omitempty"`
+	CacheWritePromptTokens   int                         `json:"cache_write_prompt_tokens,omitempty"`
+	UncachedPromptTokens     int                         `json:"uncached_prompt_tokens,omitempty"`
+	CacheHitRate             float64                     `json:"cache_hit_rate,omitempty"`
+	CompletionTokens         int                         `json:"completion_tokens,omitempty"`
+	ReasoningTokens          int                         `json:"reasoning_tokens,omitempty"`
+	TotalTokens              int                         `json:"total_tokens,omitempty"`
+	ModelCalls               int                         `json:"model_calls,omitempty"`
+	GeneratedBytes           int                         `json:"generated_bytes,omitempty"`
+	UsageCalls               []TokenUsageCall            `json:"usage_calls,omitempty"`
+	RunStartedAt             string                      `json:"run_started_at,omitempty"`
+	RunFinishedAt            string                      `json:"run_finished_at,omitempty"`
+	DurationMS               int64                       `json:"duration_ms,omitempty"`
+	RunStatus                string                      `json:"run_status,omitempty"`
+	TokensBefore             int                         `json:"tokens_before,omitempty"`
+	TokensAfter              int                         `json:"tokens_after,omitempty"`
+	ProjectedTokensBefore    int                         `json:"projected_tokens_before,omitempty"`
+	ProjectedTokensAfter     int                         `json:"projected_tokens_after,omitempty"`
+	ReservedCompletionTokens int                         `json:"reserved_completion_tokens,omitempty"`
+	ReservedToolResultTokens int                         `json:"reserved_tool_result_tokens,omitempty"`
+	ContextWindowTokens      int                         `json:"context_window_tokens,omitempty"`
+	Threshold                float64                     `json:"threshold,omitempty"`
+	TargetRatio              float64                     `json:"target_ratio,omitempty"`
+	CompactionRevision       int                         `json:"revision,omitempty"`
+	SourceMessageCount       int                         `json:"source_message_count,omitempty"`
+	MessageCountBefore       int                         `json:"message_count_before,omitempty"`
+	MessageCountAfter        int                         `json:"message_count_after,omitempty"`
+	CompactionReason         string                      `json:"reason,omitempty"`
 }
 
 type ChapterIllustration struct {
@@ -379,16 +375,147 @@ type SessionMeta struct {
 }
 
 type sessionHeaderRow struct {
-	ID                    string
-	Incarnation           string
-	Title                 string
-	ParentSessionID       string
-	BranchEntryID         string
-	RuntimeConfig         *conversationconfig.Config
-	RuntimeConfigRevision uint64
-	ContextRevision       uint64
-	ClearAfterSeq         int64
-	PendingInterrupt      *Interruption
-	CreatedAt             time.Time
-	UpdatedAt             time.Time
+	ID, Incarnation, Title, ParentSessionID, BranchEntryID string
+	RuntimeConfig                                          *conversationconfig.Config
+	RuntimeConfigRevision, ContextRevision                 uint64
+	ClearAfterSeq                                          int64
+	PendingInterrupt                                       *Interruption
+	CreatedAt, UpdatedAt                                   time.Time
 }
+
+// ProjectInteractionRequest is a display-only projection shared by live Native
+// interactions and external journal replay. Ownership is filled by the caller.
+func ProjectInteractionRequest(request agentinteraction.InteractionRequest, createdAt time.Time) *AskInteraction {
+	if strings.TrimSpace(request.ID) == "" {
+		return nil
+	}
+	projected := &AskInteraction{
+		Schema: "ask.pending.v1", ID: request.ID, Kind: AskKindQuestion, ToolCallID: request.ID,
+		Status: AskPending, AllowOther: request.AllowOther, CreatedAt: createdAt, Verification: request.Verification,
+	}
+	if request.Kind == agentinteraction.InteractionPermission && request.Permission != nil {
+		p := request.Permission
+		projected.Kind = AskKindToolApproval
+		if strings.TrimSpace(p.CallID) != "" {
+			projected.ToolCallID = p.CallID
+		}
+		projected.Approval = &ToolApprovalPresentation{
+			Mode: p.Mode, ToolName: p.Tool, Command: p.Command, Details: p.Details, Cwd: p.Cwd,
+			Risk: p.Risk, RuleID: p.RuleID, ArgsHash: p.ArgsHash, CanRemember: p.CanRemember,
+			RuleMatcherVersion: p.RuleMatcherVersion, RuleMatchKey: p.RuleMatchKey, RuleDisplayPattern: p.RuleDisplayPattern,
+		}
+	}
+	projected.Questions = make([]AskQuestion, len(request.Questions))
+	for i, q := range request.Questions {
+		item := AskQuestion{ID: q.ID, Question: strings.TrimSpace(q.Prompt), MultiSelect: q.Multiple, Options: make([]AskOption, len(q.Options))}
+		for j, opt := range q.Options {
+			item.Options[j] = AskOption{ID: opt.Value, Label: strings.TrimSpace(opt.Label), Description: strings.TrimSpace(opt.Description)}
+			if opt.Recommended && item.RecommendedOptionID == "" {
+				item.RecommendedOptionID = opt.Value
+			}
+		}
+		projected.Questions[i] = item
+	}
+	return projected
+}
+
+// ToolArtifactStore returns the filesystem adapter bound to this canonical session.
+func (s *Session) ToolArtifactStore() agenttool.ToolArtifactBackend {
+	basePath := s.artifactBasePath()
+	if basePath == "" {
+		return nil
+	}
+	store, err := toolartifact.NewBoundedStore(filepath.Dir(basePath), sessionToolArtifactDirectory(basePath))
+	if err != nil {
+		return failedToolArtifactStore{err: err}
+	}
+	return store
+}
+
+type failedToolArtifactStore struct{ err error }
+
+func (s failedToolArtifactStore) BeginToolArtifact(context.Context, agenttool.ToolArtifactRequest) (agenttool.ToolArtifactWriter, error) {
+	return nil, fmt.Errorf("initialize session tool artifact store: %w", s.err)
+}
+
+func (s failedToolArtifactStore) VerifyToolArtifact(context.Context, agentschema.ToolArtifactRef, agenttool.ToolArtifactRequest) error {
+	return fmt.Errorf("initialize session tool artifact store: %w", s.err)
+}
+
+func sessionToolArtifactDirectory(journalPath string) string {
+	return filepath.Clean(journalPath) + sessionToolArtifactDirectorySuffix
+}
+
+// AgentSessionID resolves the fixed journal session for a built-in background Agent.
+func AgentSessionID(agentKind string) (string, bool) {
+	def, ok := config.LookupAgentKind(agentKind)
+	return def.SessionID, ok && def.SessionID != ""
+}
+
+// AgentInstanceSession isolates a custom background Agent's journal while
+// preserving the built-in session identity when no instance is selected.
+func AgentInstanceSession(store *Store, agentKind, instanceID string) (*Session, error) {
+	if store == nil {
+		return nil, fmt.Errorf("session store is nil")
+	}
+	baseID, ok := AgentSessionID(agentKind)
+	if !ok {
+		return nil, fmt.Errorf("Agent session is not configured: %s", agentKind)
+	}
+	if instanceID = config.NormalizeCustomAgentID(instanceID); instanceID != "" {
+		return store.GetOrCreate(strings.TrimSuffix(baseID, "-") + "-" + instanceID)
+	}
+	return store.GetOrCreate(baseID)
+}
+
+// AgentSession returns the fixed background Agent journal session.
+func AgentSession(store *Store, agentKind string) (*Session, error) {
+	return AgentInstanceSession(store, agentKind, "")
+}
+
+// PersistAgentCall appends a full input/output pair to a background Agent journal.
+func PersistAgentCall(store *Store, agentKind, instruction, response string) error {
+	sess, err := AgentSession(store, agentKind)
+	if err != nil {
+		return err
+	}
+	if instruction == "" {
+		instruction = "(empty input)"
+	}
+	if err := sess.Append(agentschema.UserMessage(instruction)); err != nil {
+		return fmt.Errorf("write Agent input: %w", err)
+	}
+	if response == "" {
+		response = "(empty output)"
+	}
+	if err := sess.Append(agentschema.AssistantMessage(response, nil)); err != nil {
+		return fmt.Errorf("write Agent output: %w", err)
+	}
+	return nil
+}
+
+func validateSessionID(id string) error {
+	if strings.TrimSpace(id) == "" {
+		return fmt.Errorf("session ID is required")
+	}
+	for _, r := range id {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_') {
+			return fmt.Errorf("session ID contains invalid character: %s", id)
+		}
+	}
+	return nil
+}
+
+func newSessionID() string {
+	var b [6]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		return "s-" + time.Now().UTC().Format("20060102150405") + "-" + hex.EncodeToString(b[:])
+	}
+	return fmt.Sprintf("s-%d", time.Now().UTC().UnixNano())
+}
+
+func newSessionJournalIncarnationID() string {
+	return "journal-" + strings.TrimPrefix(newSessionID(), "s-")
+}
+func newInterruptionID() string  { return strings.TrimPrefix(newSessionID(), "s-") }
+func newDisplayRecordID() string { return "display-" + strings.TrimPrefix(newSessionID(), "s-") }

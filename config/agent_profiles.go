@@ -15,7 +15,6 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
-	"sort"
 	"strings"
 
 	"denova/internal/revisionfile"
@@ -97,16 +96,18 @@ type agentCollectionDocument[T any] struct {
 
 type fixedAgentProfile struct{ Kind, FileKind, Filename string }
 
-var allMainAgentProfiles = []fixedAgentProfile{
-	{"default", "defaults", agentProfileDefaultsFilename},
-	{AgentKindGeneral, AgentKindGeneral, "general.toml"},
-	{AgentKindIDE, AgentKindIDE, "writing.toml"},
-	{AgentKindInteractiveStory, AgentKindInteractiveStory, "game.toml"},
-	{AgentKindImage, AgentKindImage, "image.toml"},
-	{AgentKindVersionSummary, AgentKindVersionSummary, "version-summary.toml"},
-	{AgentKindToolAgent, AgentKindToolAgent, "tool-agent.toml"},
-}
-var agentProfileDirs = []string{"main", "custom", "subagents"}
+var (
+	allMainAgentProfiles = []fixedAgentProfile{
+		{"default", "defaults", agentProfileDefaultsFilename},
+		{AgentKindGeneral, AgentKindGeneral, "general.toml"},
+		{AgentKindIDE, AgentKindIDE, "writing.toml"},
+		{AgentKindInteractiveStory, AgentKindInteractiveStory, "game.toml"},
+		{AgentKindImage, AgentKindImage, "image.toml"},
+		{AgentKindVersionSummary, AgentKindVersionSummary, "version-summary.toml"},
+		{AgentKindToolAgent, AgentKindToolAgent, "tool-agent.toml"},
+	}
+	agentProfileDirs = []string{"main", "custom", "subagents"}
+)
 
 func AgentProfilesRoot(dataDir string) string {
 	return filepath.Join(strings.TrimSpace(dataDir), AgentProfilesDirectoryName)
@@ -305,15 +306,15 @@ func loadAgentProfileSettingsFromSnapshots(root string, files map[string]revisio
 				s.CustomAgents = append(s.CustomAgents, agent)
 			}
 		case "subagents":
-			if agent, err := decodeSubAgentProfile(abs, snap.Content); err != nil {
+			if agent, _, err := decodeProfileItem(abs, snap.Content, "SubAgent Profile", "subagent", false, SanitizeSubAgents); err != nil {
 				slog.Warn("[config/agent_profiles.go] ignored invalid SubAgent Profile", "path", abs, "error", err)
 			} else {
 				s.SubAgents = append(s.SubAgents, agent)
 			}
 		}
 	}
-	sort.Slice(s.CustomAgents, func(i, j int) bool { return s.CustomAgents[i].ID < s.CustomAgents[j].ID })
-	sort.Slice(s.SubAgents, func(i, j int) bool { return s.SubAgents[i].ID < s.SubAgents[j].ID })
+	slices.SortFunc(s.CustomAgents, func(a, b CustomAgentConfig) int { return strings.Compare(a.ID, b.ID) })
+	slices.SortFunc(s.SubAgents, func(a, b SubAgentConfig) int { return strings.Compare(a.ID, b.ID) })
 	return sanitizeEditableSettings(s)
 }
 
@@ -334,17 +335,14 @@ func encodeMainAgentProfile(s Settings, p fixedAgentProfile) ([]byte, error) {
 	if ptr := s.GeneralSubAgents.slotPtr(p.Kind); ptr != nil {
 		doc.GeneralSubAgent = *ptr
 	}
-	if ptr := s.AgentRuntimes.slotPtr(p.Kind); ptr != nil {
-		doc.Runtime = *ptr
+	if ptr := s.AgentRuntimes.slotPtr(p.Kind); ptr != nil && *ptr != nil {
+		doc.Runtime, doc.SchemaVersion = *ptr, agentRuntimeProfileSchemaVersion
 	}
 	switch p.Kind {
 	case AgentKindInteractiveStory:
 		doc.ToolParallelism, doc.SubAgentParallelism = s.AgentToolParallelism, s.AgentSubAgentParallelism
 	case AgentKindImage:
 		doc.ImageAPIProfileID, doc.DefaultImageAgentID = strings.TrimSpace(s.DefaultImageAPIProfileID), s.DefaultImageAgentID
-	}
-	if doc.Runtime != nil {
-		doc.SchemaVersion = agentRuntimeProfileSchemaVersion
 	}
 	return toml.Marshal(doc)
 }
@@ -445,11 +443,6 @@ func decodeCustomAgentProfile(path string, content []byte) (CustomAgentConfig, e
 		return CustomAgentConfig{}, fmt.Errorf("validate Custom Main Agent Profile %s: %w", path, err)
 	}
 	return agent, nil
-}
-
-func decodeSubAgentProfile(path string, content []byte) (SubAgentConfig, error) {
-	agent, _, err := decodeProfileItem(path, content, "SubAgent Profile", "subagent", false, SanitizeSubAgents)
-	return agent, err
 }
 
 func extractAgentProfileSettings(s Settings) Settings {
@@ -699,7 +692,7 @@ func validateAgentProfileFile(path string, content []byte) error {
 		_, err := decodeCustomAgentProfile(path, content)
 		return err
 	case "subagents":
-		_, err := decodeSubAgentProfile(path, content)
+		_, _, err := decodeProfileItem(path, content, "SubAgent Profile", "subagent", false, SanitizeSubAgents)
 		return err
 	}
 	return fmt.Errorf("unknown Agent Profile path %q", strings.TrimSpace(path))
