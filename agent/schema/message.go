@@ -236,6 +236,18 @@ func clonePtr[T any](v *T) *T {
 	return &cp
 }
 
+func (tr *ToolResultSummary) clone() *ToolResultSummary {
+	if tr == nil {
+		return nil
+	}
+	cp := *tr
+	cp.Artifacts = append([]ToolArtifactRef(nil), tr.Artifacts...)
+	cp.ContextHints = cloneToolResultContextHints(tr.ContextHints)
+	cp.ArtifactPersistence = clonePtr(tr.ArtifactPersistence)
+	cp.ProtectedReceipt = clonePtr(tr.ProtectedReceipt)
+	return &cp
+}
+
 func (m *Message) Clone() *Message {
 	if m == nil {
 		return nil
@@ -246,14 +258,7 @@ func (m *Message) Clone() *Message {
 	cp.UserInputMultiContent = cloneRawMessages(m.UserInputMultiContent)
 	cp.AssistantGenMultiContent = cloneRawMessages(m.AssistantGenMultiContent)
 	cp.ToolCalls = CloneToolCalls(m.ToolCalls)
-	if m.ToolResult != nil {
-		tr := *m.ToolResult
-		tr.Artifacts = append([]ToolArtifactRef(nil), m.ToolResult.Artifacts...)
-		tr.ContextHints = cloneToolResultContextHints(m.ToolResult.ContextHints)
-		tr.ArtifactPersistence = clonePtr(m.ToolResult.ArtifactPersistence)
-		tr.ProtectedReceipt = clonePtr(m.ToolResult.ProtectedReceipt)
-		cp.ToolResult = &tr
-	}
+	cp.ToolResult = m.ToolResult.clone()
 	cp.Extra = CloneStringAnyMap(m.Extra)
 	cp.ResponseMeta = cloneResponseMeta(m.ResponseMeta)
 	cp.AgentMeta = clonePtr(m.AgentMeta)

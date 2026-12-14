@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -78,6 +80,12 @@ const (
 	ToolPresentationScript           ToolPresentationKind = "script"
 )
 
+var validPresentations = []ToolPresentationKind{
+	ToolPresentationGeneric, ToolPresentationFile, ToolPresentationSearch, ToolPresentationTerminal,
+	ToolPresentationWeb, ToolPresentationBrowser, ToolPresentationImage, ToolPresentationInteractiveMedia,
+	ToolPresentationTodo, ToolPresentationInteraction, ToolPresentationDelegation, ToolPresentationScript,
+}
+
 type ToolPresentation struct {
 	Call   ToolPresentationKind `json:"call"`
 	Result ToolPresentationKind `json:"result"`
@@ -94,17 +102,11 @@ func (p ToolPresentation) Normalize() (ToolPresentation, error) {
 	if p.Result == "" {
 		p.Result = p.Call
 	}
-	for _, pair := range []struct {
-		field string
-		kind  ToolPresentationKind
-	}{{"call", p.Call}, {"result", p.Result}} {
-		switch pair.kind {
-		case ToolPresentationGeneric, ToolPresentationFile, ToolPresentationSearch, ToolPresentationTerminal,
-			ToolPresentationWeb, ToolPresentationBrowser, ToolPresentationImage, ToolPresentationInteractiveMedia,
-			ToolPresentationTodo, ToolPresentationInteraction, ToolPresentationDelegation, ToolPresentationScript:
-		default:
-			return ToolPresentation{}, fmt.Errorf("invalid tool %s presentation %q", pair.field, pair.kind)
-		}
+	if !slices.Contains(validPresentations, p.Call) {
+		return ToolPresentation{}, fmt.Errorf("invalid tool call presentation %q", p.Call)
+	}
+	if !slices.Contains(validPresentations, p.Result) {
+		return ToolPresentation{}, fmt.Errorf("invalid tool result presentation %q", p.Result)
 	}
 	return p, nil
 }
@@ -124,6 +126,36 @@ type ToolDescriptor struct {
 	Presentation       ToolPresentation                    `json:"-"`
 }
 
+var (
+	validMutation = []ToolMutationScope{
+		ToolMutationNone, ToolMutationWorkspace, ToolMutationSession, ToolMutationConfig, ToolMutationExternal,
+	}
+	validPostCheck = []ToolPostCheckPolicy{
+		ToolPostCheckNone, ToolPostCheckWorkspaceChange, ToolPostCheckSessionState, ToolPostCheckConfigRevision, ToolPostCheckExternalReceipt,
+	}
+	validRecovery = []ToolRecoveryClass{
+		ToolRecoveryReadOnly, ToolRecoveryIdempotent, ToolRecoveryReconcilable, ToolRecoveryNonIdempotent,
+	}
+	validRetention = []agentschema.ToolResultRetentionMode{
+		agentschema.ToolResultDeferred, agentschema.ToolResultEagerCandidate, agentschema.ToolResultProtected,
+	}
+	mutationPostCheck = map[ToolMutationScope]ToolPostCheckPolicy{
+		ToolMutationNone:      ToolPostCheckNone,
+		ToolMutationWorkspace: ToolPostCheckWorkspaceChange,
+		ToolMutationSession:   ToolPostCheckSessionState,
+		ToolMutationConfig:    ToolPostCheckConfigRevision,
+		ToolMutationExternal:  ToolPostCheckExternalReceipt,
+	}
+	executionMutationAllowed = map[ToolExecutionClass][]ToolMutationScope{
+		ToolExecutionParallelRead:       {ToolMutationNone},
+		ToolExecutionChild:              {ToolMutationNone},
+		ToolExecutionWorkspaceExclusive: {ToolMutationWorkspace, ToolMutationExternal},
+		ToolExecutionSessionExclusive:   {ToolMutationSession, ToolMutationExternal},
+		ToolExecutionConfigExclusive:    {ToolMutationConfig},
+		ToolExecutionInteractiveWait:    {ToolMutationNone, ToolMutationSession},
+	}
+)
+
 func (d ToolDescriptor) Validate() error {
 	if _, err := d.Presentation.Normalize(); err != nil {
 		return err
@@ -131,41 +163,29 @@ func (d ToolDescriptor) Validate() error {
 	if !validToolSource(d.Source) {
 		return fmt.Errorf("invalid tool source %q", d.Source)
 	}
-	switch d.Execution {
-	case ToolExecutionParallelRead, ToolExecutionWorkspaceExclusive, ToolExecutionSessionExclusive,
-		ToolExecutionConfigExclusive, ToolExecutionInteractiveWait, ToolExecutionChild:
-	default:
+	allowedMutations, ok := executionMutationAllowed[d.Execution]
+	if !ok {
 		return fmt.Errorf("invalid tool execution class %q", d.Execution)
 	}
-	switch d.MutationScope {
-	case ToolMutationNone, ToolMutationWorkspace, ToolMutationSession, ToolMutationConfig, ToolMutationExternal:
-	default:
+	if !slices.Contains(validMutation, d.MutationScope) {
 		return fmt.Errorf("invalid tool mutation scope %q", d.MutationScope)
 	}
-	switch d.PostCheck {
-	case ToolPostCheckNone, ToolPostCheckWorkspaceChange, ToolPostCheckSessionState,
-		ToolPostCheckConfigRevision, ToolPostCheckExternalReceipt:
-	default:
+	if !slices.Contains(validPostCheck, d.PostCheck) {
 		return fmt.Errorf("invalid tool post-check policy %q", d.PostCheck)
 	}
-	switch d.Recovery {
-	case ToolRecoveryReadOnly, ToolRecoveryIdempotent, ToolRecoveryReconcilable, ToolRecoveryNonIdempotent:
-	default:
+	if !slices.Contains(validRecovery, d.Recovery) {
 		return fmt.Errorf("invalid tool recovery class %q", d.Recovery)
 	}
-	switch d.ResultRecoveryKind {
-	case "", agentschema.ToolResultRecoveryRead, agentschema.ToolResultRecoveryRefetch, agentschema.ToolResultRecoveryRerun:
-	case agentschema.ToolResultRecoveryArtifact:
+	if d.ResultRecoveryKind == agentschema.ToolResultRecoveryArtifact {
 		return errors.New("artifact result recovery is runtime output metadata, not a descriptor capability")
-	default:
+	}
+	if !slices.Contains([]agentschema.ToolResultRecoveryKind{"", agentschema.ToolResultRecoveryRead, agentschema.ToolResultRecoveryRefetch, agentschema.ToolResultRecoveryRerun}, d.ResultRecoveryKind) {
 		return fmt.Errorf("invalid tool result recovery kind %q", d.ResultRecoveryKind)
 	}
 	if d.ResultProjection != agentschema.ToolResultBoundedModelContext {
 		return fmt.Errorf("invalid tool result projection %q", d.ResultProjection)
 	}
-	switch d.ResultRetention {
-	case agentschema.ToolResultDeferred, agentschema.ToolResultEagerCandidate, agentschema.ToolResultProtected:
-	default:
+	if !slices.Contains(validRetention, d.ResultRetention) {
 		return fmt.Errorf("invalid tool result retention %q", d.ResultRetention)
 	}
 	if d.ResultRetention == agentschema.ToolResultEagerCandidate && d.ResultRecoveryKind == "" {
@@ -177,42 +197,13 @@ func (d ToolDescriptor) Validate() error {
 	if d.MaxResultBytes <= 0 {
 		return errors.New("tool result limit must be positive")
 	}
-	if d.Execution == ToolExecutionParallelRead && d.MutationScope != ToolMutationNone {
-		return errors.New("parallel read tool cannot mutate state")
-	}
 	if d.Source == ToolSourceWrite && d.MutationScope == ToolMutationNone {
 		return errors.New("write-source tool must declare a mutation scope")
 	}
-	switch d.Execution {
-	case ToolExecutionParallelRead, ToolExecutionChild:
-		if d.MutationScope != ToolMutationNone {
-			return fmt.Errorf("execution class %q requires mutation scope %q", d.Execution, ToolMutationNone)
-		}
-	case ToolExecutionWorkspaceExclusive:
-		if d.MutationScope != ToolMutationWorkspace && d.MutationScope != ToolMutationExternal {
-			return fmt.Errorf("execution class %q requires workspace or external mutation", d.Execution)
-		}
-	case ToolExecutionSessionExclusive:
-		if d.MutationScope != ToolMutationSession && d.MutationScope != ToolMutationExternal {
-			return fmt.Errorf("execution class %q requires session or external mutation", d.Execution)
-		}
-	case ToolExecutionConfigExclusive:
-		if d.MutationScope != ToolMutationConfig {
-			return fmt.Errorf("execution class %q requires mutation scope %q", d.Execution, ToolMutationConfig)
-		}
-	case ToolExecutionInteractiveWait:
-		if d.MutationScope != ToolMutationNone && d.MutationScope != ToolMutationSession {
-			return fmt.Errorf("execution class %q requires no mutation or a session mutation", d.Execution)
-		}
+	if !slices.Contains(allowedMutations, d.MutationScope) {
+		return fmt.Errorf("execution class %q does not allow mutation scope %q", d.Execution, d.MutationScope)
 	}
-	wantPost := map[ToolMutationScope]ToolPostCheckPolicy{
-		ToolMutationNone:      ToolPostCheckNone,
-		ToolMutationWorkspace: ToolPostCheckWorkspaceChange,
-		ToolMutationSession:   ToolPostCheckSessionState,
-		ToolMutationConfig:    ToolPostCheckConfigRevision,
-		ToolMutationExternal:  ToolPostCheckExternalReceipt,
-	}[d.MutationScope]
-	if d.PostCheck != ToolPostCheckNone && d.PostCheck != wantPost {
+	if d.PostCheck != ToolPostCheckNone && d.PostCheck != mutationPostCheck[d.MutationScope] {
 		return fmt.Errorf("post-check policy %q does not match mutation scope %q", d.PostCheck, d.MutationScope)
 	}
 	if d.Steering == SteeringInterruptibleWait && (d.MutationScope != ToolMutationNone || d.Recovery != ToolRecoveryReadOnly) {
@@ -227,10 +218,9 @@ func validToolSource(source ToolSource) bool {
 		return false
 	}
 	for i, c := range []byte(s) {
-		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || (i > 0 && (c == '.' || c == '_' || c == '-')) {
-			continue
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || (i > 0 && (c == '.' || c == '_' || c == '-'))) {
+			return false
 		}
-		return false
 	}
 	return true
 }
@@ -295,20 +285,28 @@ func SyntheticToolResult(status agentschema.ToolResultStatus, reason agentschema
 	return agentschema.ToolResult{ModelContent: content, DisplayContent: content, Status: status, SyntheticReason: reason}
 }
 
+var (
+	validResultStatus = []agentschema.ToolResultStatus{
+		agentschema.ToolResultSuccess, agentschema.ToolResultError, agentschema.ToolResultBlocked, agentschema.ToolResultSkipped,
+	}
+	validSyntheticReason = []agentschema.ToolSyntheticReason{
+		"", agentschema.ToolSyntheticUnknownTool, agentschema.ToolSyntheticInvalidCall, agentschema.ToolSyntheticInvalidArguments,
+		agentschema.ToolSyntheticModelIncomplete, agentschema.ToolSyntheticPolicyBlocked, agentschema.ToolSyntheticSteeringBeforeStart,
+		agentschema.ToolSyntheticSteeringInterrupted, agentschema.ToolSyntheticEffectUnknown,
+	}
+	validArtifactPurpose = []agentschema.ToolArtifactPurpose{
+		"", agentschema.ToolArtifactPurposeCompleteModelOutput, agentschema.ToolArtifactPurposeCompleteToolOutput, agentschema.ToolArtifactPurposeAttachment,
+	}
+)
+
 func NormalizeToolResult(res agentschema.ToolResult, desc ToolDescriptor) (agentschema.ToolResult, error) {
 	if err := desc.Validate(); err != nil {
 		return agentschema.ToolResult{}, err
 	}
-	switch res.Status {
-	case agentschema.ToolResultSuccess, agentschema.ToolResultError, agentschema.ToolResultBlocked, agentschema.ToolResultSkipped:
-	default:
+	if !slices.Contains(validResultStatus, res.Status) {
 		return agentschema.ToolResult{}, fmt.Errorf("invalid tool result status %q", res.Status)
 	}
-	switch res.SyntheticReason {
-	case "", agentschema.ToolSyntheticUnknownTool, agentschema.ToolSyntheticInvalidCall, agentschema.ToolSyntheticInvalidArguments,
-		agentschema.ToolSyntheticModelIncomplete, agentschema.ToolSyntheticPolicyBlocked, agentschema.ToolSyntheticSteeringBeforeStart,
-		agentschema.ToolSyntheticSteeringInterrupted, agentschema.ToolSyntheticEffectUnknown:
-	default:
+	if !slices.Contains(validSyntheticReason, res.SyntheticReason) {
 		return agentschema.ToolResult{}, fmt.Errorf("invalid tool synthetic reason %q", res.SyntheticReason)
 	}
 	if res.Status == agentschema.ToolResultSuccess && res.SyntheticReason != "" {
@@ -330,11 +328,8 @@ func NormalizeToolResult(res agentschema.ToolResult, desc ToolDescriptor) (agent
 		if len(r.SanitizedArguments) > desc.MaxResultBytes || len(r.Outcome) > desc.MaxResultBytes {
 			return agentschema.ToolResult{}, fmt.Errorf("protected tool receipt exceeds %d bytes", desc.MaxResultBytes)
 		}
-		if r.SanitizedArguments != "" && !json.Valid([]byte(r.SanitizedArguments)) {
-			return agentschema.ToolResult{}, errors.New("protected tool receipt arguments must be valid JSON")
-		}
-		if r.Outcome != "" && !json.Valid([]byte(r.Outcome)) {
-			return agentschema.ToolResult{}, errors.New("protected tool receipt outcome must be valid JSON")
+		if (r.SanitizedArguments != "" && !json.Valid([]byte(r.SanitizedArguments))) || (r.Outcome != "" && !json.Valid([]byte(r.Outcome))) {
+			return agentschema.ToolResult{}, errors.New("protected tool receipt must contain valid JSON")
 		}
 		if r.SanitizedArguments == "" && r.Outcome == "" {
 			res.ProtectedReceipt = nil
@@ -345,21 +340,18 @@ func NormalizeToolResult(res agentschema.ToolResult, desc ToolDescriptor) (agent
 	if len(res.Artifacts) > agentschema.MaxToolResultArtifacts {
 		return agentschema.ToolResult{}, fmt.Errorf("tool result has %d artifacts; maximum is %d", len(res.Artifacts), agentschema.MaxToolResultArtifacts)
 	}
+	res.Artifacts = append([]agentschema.ToolArtifactRef(nil), res.Artifacts...)
 	for i := range res.Artifacts {
 		a := &res.Artifacts[i]
-		a.ID = strings.TrimSpace(a.ID)
-		a.Purpose = agentschema.ToolArtifactPurpose(strings.TrimSpace(string(a.Purpose)))
-		switch a.Purpose {
-		case "", agentschema.ToolArtifactPurposeCompleteModelOutput, agentschema.ToolArtifactPurposeCompleteToolOutput, agentschema.ToolArtifactPurposeAttachment:
-		default:
+		a.ID, a.Purpose = strings.TrimSpace(a.ID), agentschema.ToolArtifactPurpose(strings.TrimSpace(string(a.Purpose)))
+		if !slices.Contains(validArtifactPurpose, a.Purpose) {
 			return agentschema.ToolResult{}, fmt.Errorf("tool artifact %d has invalid purpose %q", i, a.Purpose)
 		}
 		a.ReadablePath = strings.TrimSpace(strings.ToValidUTF8(a.ReadablePath, "\uFFFD"))
-		a.ContentType = strings.TrimSpace(a.ContentType)
+		a.ContentType, a.SHA256 = strings.TrimSpace(a.ContentType), strings.ToLower(strings.TrimSpace(a.SHA256))
 		if a.EstimatedTokens == 0 && a.EstimatedBytes > 0 && !agentschema.IsNativeImageMediaType(a.ContentType) {
 			a.EstimatedTokens = agentschema.EstimateToolResultTokens(a.EstimatedBytes)
 		}
-		a.SHA256 = strings.ToLower(strings.TrimSpace(a.SHA256))
 		if a.ID == "" || a.ReadablePath == "" || a.ContentType == "" || a.EstimatedBytes < 0 || a.EstimatedTokens < 0 || strings.ContainsRune(a.ReadablePath, '\x00') {
 			return agentschema.ToolResult{}, fmt.Errorf("tool artifact %d is invalid", i)
 		}
@@ -375,10 +367,10 @@ func NormalizeToolResult(res agentschema.ToolResult, desc ToolDescriptor) (agent
 	} else if len(enc) > metaLimit {
 		return agentschema.ToolResult{}, fmt.Errorf("tool artifact metadata exceeds %d bytes", metaLimit)
 	}
-	res.Artifacts = append([]agentschema.ToolArtifactRef(nil), res.Artifacts...)
 	if len(res.Effects) > 64 {
 		return agentschema.ToolResult{}, fmt.Errorf("tool result has %d effects; maximum is 64", len(res.Effects))
 	}
+	res.Effects = append([]agentschema.Effect(nil), res.Effects...)
 	for i := range res.Effects {
 		res.Effects[i].Kind = strings.TrimSpace(res.Effects[i].Kind)
 		res.Effects[i].Data = append(json.RawMessage(nil), res.Effects[i].Data...)
@@ -386,7 +378,6 @@ func NormalizeToolResult(res agentschema.ToolResult, desc ToolDescriptor) (agent
 			return agentschema.ToolResult{}, fmt.Errorf("tool result effect %d is invalid", i)
 		}
 	}
-	res.Effects = append([]agentschema.Effect(nil), res.Effects...)
 	if res.Metadata.ArtifactPersistence != nil {
 		p := *res.Metadata.ArtifactPersistence
 		if err := agentschema.ValidateToolArtifactPersistence(p); err != nil {
@@ -425,18 +416,20 @@ func truncateToolResult(content string, limit int) (string, bool) {
 	}
 	const suffix = "\n[tool result truncated]"
 	end := limit - len(suffix)
-	if end <= 0 {
+	addSuffix := end > 0
+	if !addSuffix {
 		end = limit
-		for end > 0 && !utf8.RuneStart(content[end]) {
-			end--
-		}
-		return content[:end], true
 	}
 	for end > 0 && !utf8.RuneStart(content[end]) {
 		end--
 	}
+	if !addSuffix {
+		return content[:end], true
+	}
 	return strings.TrimRight(content[:end], "\n") + suffix, true
 }
+
+// --- Progress, steering, and artifact context services ---
 
 type (
 	toolProgressSink       func(string)
@@ -446,13 +439,22 @@ type (
 		pending func() bool
 	}
 	toolSteeringContextKey struct{}
+	toolArtifactContextKey struct{}
+	toolArtifactContext    struct {
+		store    ToolArtifactStore
+		verifier ToolArtifactVerifier
+	}
 )
 
-func ContextWithToolProgress(ctx context.Context, sink toolProgressSink) context.Context {
+func nonNilContext(ctx context.Context) context.Context {
 	if ctx == nil {
-		ctx = context.Background()
+		return context.Background()
 	}
-	return context.WithValue(ctx, toolProgressContextKey{}, sink)
+	return ctx
+}
+
+func ContextWithToolProgress(ctx context.Context, sink toolProgressSink) context.Context {
+	return context.WithValue(nonNilContext(ctx), toolProgressContextKey{}, sink)
 }
 
 func EmitToolProgress(ctx context.Context, delta string) bool {
@@ -467,10 +469,7 @@ func EmitToolProgress(ctx context.Context, delta string) bool {
 }
 
 func ContextWithToolSteering(ctx context.Context, done <-chan struct{}, pending func() bool) context.Context {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	return context.WithValue(ctx, toolSteeringContextKey{}, toolSteeringSignal{done: done, pending: pending})
+	return context.WithValue(nonNilContext(ctx), toolSteeringContextKey{}, toolSteeringSignal{done: done, pending: pending})
 }
 
 func ToolSteeringPending(ctx context.Context) bool {
@@ -487,4 +486,97 @@ func ToolSteeringDone(ctx context.Context) <-chan struct{} {
 	}
 	sig, _ := ctx.Value(toolSteeringContextKey{}).(toolSteeringSignal)
 	return sig.done
+}
+
+type (
+	ToolArtifactRequest struct {
+		ToolName    string
+		Purpose     agentschema.ToolArtifactPurpose
+		ToolCallID  string
+		MIMEType    string
+		Extension   string
+		Description string
+	}
+	ToolArtifactWriter interface {
+		io.Writer
+		Commit() (agentschema.ToolArtifactRef, error)
+		Abort() error
+	}
+	ToolArtifactStore interface {
+		BeginToolArtifact(context.Context, ToolArtifactRequest) (ToolArtifactWriter, error)
+	}
+	ToolArtifactVerifier interface {
+		VerifyToolArtifact(context.Context, agentschema.ToolArtifactRef, ToolArtifactRequest) error
+	}
+	ToolArtifactPathResolver interface {
+		ResolveToolArtifactPath(context.Context, string) (string, error)
+	}
+	ToolArtifactBackend interface {
+		ToolArtifactStore
+		ToolArtifactVerifier
+	}
+	ToolArtifactStorage interface {
+		ToolArtifactBackend
+		Identity() agentschema.CapabilityIdentity
+	}
+	identifiedToolArtifactStorage struct {
+		ToolArtifactBackend
+		identity agentschema.CapabilityIdentity
+	}
+)
+
+func (s identifiedToolArtifactStorage) Identity() agentschema.CapabilityIdentity { return s.identity }
+func (s identifiedToolArtifactStorage) ResolveToolArtifactPath(ctx context.Context, path string) (string, error) {
+	if r, ok := s.ToolArtifactBackend.(ToolArtifactPathResolver); ok {
+		return r.ResolveToolArtifactPath(ctx, path)
+	}
+	return path, nil
+}
+
+func IdentifyToolArtifactStorage(store ToolArtifactBackend, identity agentschema.CapabilityIdentity) (ToolArtifactStorage, error) {
+	if store == nil {
+		return nil, errors.New("ToolArtifactStorage store is nil")
+	}
+	if err := identity.Validate("ToolArtifactStorage"); err != nil {
+		return nil, err
+	}
+	return identifiedToolArtifactStorage{ToolArtifactBackend: store, identity: identity}, nil
+}
+
+func IdentityOfToolArtifactStorage(storage ToolArtifactStorage) agentschema.CapabilityIdentity {
+	if storage == nil {
+		return agentschema.CapabilityIdentity{Kind: "tool_artifact_storage.none", Version: 1}
+	}
+	return storage.Identity()
+}
+
+func toolArtifactsFromContext(ctx context.Context) toolArtifactContext {
+	if ctx == nil {
+		return toolArtifactContext{}
+	}
+	access, _ := ctx.Value(toolArtifactContextKey{}).(toolArtifactContext)
+	return access
+}
+
+func ContextWithToolArtifactStore(ctx context.Context, store ToolArtifactStore) context.Context {
+	ctx = nonNilContext(ctx)
+	access := toolArtifactsFromContext(ctx)
+	access.store = store
+	return context.WithValue(ctx, toolArtifactContextKey{}, access)
+}
+
+func ContextWithToolArtifactBackend(ctx context.Context, backend ToolArtifactBackend) context.Context {
+	return context.WithValue(nonNilContext(ctx), toolArtifactContextKey{}, toolArtifactContext{store: backend, verifier: backend})
+}
+
+func ContextWithDefinitionToolArtifactStorage(ctx context.Context, storage ToolArtifactStorage) context.Context {
+	return ContextWithToolArtifactBackend(ctx, storage)
+}
+
+func ToolArtifactStoreFromContext(ctx context.Context) ToolArtifactStore {
+	return toolArtifactsFromContext(ctx).store
+}
+
+func ToolArtifactVerifierFromContext(ctx context.Context) ToolArtifactVerifier {
+	return toolArtifactsFromContext(ctx).verifier
 }

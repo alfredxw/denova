@@ -6,7 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"sort"
+	"maps"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -93,12 +94,7 @@ func (params *ParamsOneOf) ToJSONSchemaMap() (map[string]any, error) {
 func parameterObjectMap(params map[string]*ParameterInfo) (map[string]any, []string) {
 	props := make(map[string]any, len(params))
 	var req []string
-	keys := make([]string, 0, len(params))
-	for k := range params {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	for _, k := range keys {
+	for _, k := range slices.Sorted(maps.Keys(params)) {
 		p := params[k]
 		props[k] = parameterSchemaMap(p)
 		if p != nil && p.Required {
@@ -448,11 +444,7 @@ func normalizeToolResultHintMap(values map[string]any, depth int) (map[string]an
 	if depth > toolResultHintMaxDepth {
 		return map[string]any{"_truncated": ToolResultHintTruncatedValue}, nil
 	}
-	keys := make([]string, 0, len(values))
-	for k := range values {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
+	keys := slices.Sorted(maps.Keys(values))
 	truncated := len(keys) > toolResultHintMaxCollectionEntries
 	if truncated {
 		keys = keys[:toolResultHintMaxCollectionEntries]
@@ -555,13 +547,8 @@ func IsSensitiveToolContextKey(key string) bool {
 
 func ContainsSensitiveToolContextMaterial(value string) bool {
 	low := strings.ToLower(value)
-	for _, m := range []string{
-		"authorization=", "authorization:", "password=", "password:", "passwd=", "passwd:",
-		"secret=", "secret:", "cookie=", "cookie:", "token=", "token:", "api_key=", "api_key:",
-		"apikey=", "apikey:", "credential=", "credential:", "private_key=", "private_key:",
-		"access_key=", "access_key:", "session_key=", "session_key:",
-	} {
-		if strings.Contains(low, m) {
+	for _, k := range []string{"authorization", "password", "passwd", "secret", "cookie", "token", "api_key", "apikey", "credential", "private_key", "access_key", "session_key"} {
+		if strings.Contains(low, k+"=") || strings.Contains(low, k+":") {
 			return true
 		}
 	}

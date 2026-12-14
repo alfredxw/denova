@@ -52,19 +52,23 @@ func runTestLoop(
 	locked := func(fn func()) error { rec.mu.Lock(); fn(); rec.mu.Unlock(); return nil }
 	obs := &loopObserver{
 		onModelAttempt:     func(o int) error { return locked(func() { rec.ordinals = append(rec.ordinals, o) }) },
-		onToolInputStarted: func(ev agentevent.ToolInputStarted) error { return locked(func() { rec.toolInputs = append(rec.toolInputs, ev) }) },
 		onAssistantMessage: func(m *agentschema.Message, _ int, _ bool) error { return locked(func() { rec.assistants = append(rec.assistants, m.Clone()) }) },
 		onToolMessage:      func(m *agentschema.Message, eid, pid string) error { return locked(func() { rec.toolMessages = append(rec.toolMessages, recordedToolMsg{m.Clone(), eid, pid}) }) },
 		onToolExecution:    func(ev *toolExecutionEvent) error { return locked(func() { rec.toolEvents = append(rec.toolEvents, *ev) }) },
-		onModelRetry:       func(r agentevent.ModelRetry) error { return locked(func() { rec.retries = append(rec.retries, r) }) },
-		onNestedEvent:      func(ev agentevent.NestedEvent) error { return locked(func() { rec.nested = append(rec.nested, ev) }) },
 		onToolBatch:        func(p toolBatchPhase, _ []*agentschema.Message) error { return locked(func() { rec.batches = append(rec.batches, p) }) },
-		onAssistantDelta: func(_ int, d string, thinking bool) error {
+		onLiveEvent: func(p agentevent.EventPayload) error {
 			return locked(func() {
-				if thinking {
-					rec.thinking.WriteString(d)
-				} else {
-					rec.deltas.WriteString(d)
+				switch ev := p.(type) {
+				case agentevent.AssistantDelta:
+					rec.deltas.WriteString(ev.Delta)
+				case agentevent.ThinkingDelta:
+					rec.thinking.WriteString(ev.Delta)
+				case agentevent.ToolInputStarted:
+					rec.toolInputs = append(rec.toolInputs, ev)
+				case agentevent.ModelRetry:
+					rec.retries = append(rec.retries, ev)
+				case agentevent.NestedEvent:
+					rec.nested = append(rec.nested, ev)
 				}
 			})
 		},
@@ -182,7 +186,7 @@ func TestNativeLoopMergesStreamingToolCalls(t *testing.T) {
 }
 
 func TestNativeLoopCancellationModes(t *testing.T) {
-	t.Run("immediate cancel interrupts blocking stream", func(t *testing.T) {
+	t.Run("cancelModel interrupts blocking stream", func(t *testing.T) {
 		started := make(chan struct{})
 		release := make(chan struct{})
 		defer close(release)
@@ -197,61 +201,16 @@ func TestNativeLoopCancellationModes(t *testing.T) {
 		done := runTestLoopAsync(t, t.Context(), loopConfig{Name: "block", Model: model},
 			&loopInput{Messages: []*agentschema.Message{agentschema.UserMessage("go")}, EnableStreaming: true}, ctrl, nil)
 		<-started
-		if !ctrl.request(cancelImmediately, 0) {
+		if !ctrl.request(cancelModel) {
 			t.Fatal("cancel did not contribute")
 		}
 		select {
 		case rec := <-done:
-			var cancelErr *cancelError
-			if !errors.As(rec.err, &cancelErr) || cancelErr.Info.Mode != cancelImmediately || ctrl.wait() != nil {
-				t.Fatalf("err=%#v wait=%v", rec.err, ctrl.wait())
+			if !errors.Is(rec.err, context.Canceled) {
+				t.Fatalf("err=%#v", rec.err)
 			}
 		case <-time.After(time.Second):
-			t.Fatal("immediate cancel timed out waiting for blocking model")
-		}
-	})
-
-	t.Run("immediate cancel escalates pending safe-point", func(t *testing.T) {
-		started, release := make(chan struct{}), make(chan struct{})
-		defer close(release)
-		model := testkit.NewHandlerModel(func(context.Context, int, []*agentschema.Message, ...agentmodel.ModelOption) testkit.ModelStep {
-			return testkit.ModelStep{StreamFn: func(context.Context, []*agentschema.Message, ...agentmodel.ModelOption) (*agentstream.StreamReader[*agentschema.Message], error) {
-				close(started)
-				<-release
-				return nil, nil
-			}}
-		})
-		ctrl := newLoopCancellation()
-		done := runTestLoopAsync(t, t.Context(), loopConfig{Name: "esc", Model: model},
-			&loopInput{Messages: []*agentschema.Message{agentschema.UserMessage("go")}, EnableStreaming: true}, ctrl, nil)
-		<-started
-		if !ctrl.request(cancelAfterModel|cancelAfterTools, 0) || !ctrl.request(cancelImmediately, 0) {
-			t.Fatal("cancel did not contribute")
-		}
-		var cancelErr *cancelError
-		if err := (<-done).err; !errors.As(err, &cancelErr) || cancelErr.Info.Mode != cancelImmediately || ctrl.wait() != nil {
-			t.Fatalf("err=%#v wait=%v", err, ctrl.wait())
-		}
-	})
-
-	t.Run("cancel timeout escalates only when configured", func(t *testing.T) {
-		started := make(chan struct{})
-		model := testkit.NewHandlerModel(func(ctx context.Context, _ int, _ []*agentschema.Message, _ ...agentmodel.ModelOption) testkit.ModelStep {
-			return testkit.ModelStep{GenerateFn: func(ctx context.Context, _ []*agentschema.Message, _ ...agentmodel.ModelOption) (*agentschema.Message, error) {
-				close(started)
-				<-ctx.Done()
-				return nil, ctx.Err()
-			}}
-		})
-		ctrl := newLoopCancellation()
-		done := runTestLoopAsync(t, t.Context(), loopConfig{Name: "timeout", Model: model}, nil, ctrl, nil)
-		<-started
-		if !ctrl.request(cancelAfterTools, 5*time.Millisecond) {
-			t.Fatal("cancel did not contribute")
-		}
-		var cancelErr *cancelError
-		if err := (<-done).err; !errors.As(err, &cancelErr) || !cancelErr.Info.Escalated || !cancelErr.Info.Timeout || cancelErr.Info.Mode != cancelAfterTools || !errors.Is(ctrl.wait(), errCancelTimeout) {
-			t.Fatalf("err=%#v wait=%v", err, ctrl.wait())
+			t.Fatal("cancelModel timed out waiting for blocking model")
 		}
 	})
 
@@ -274,19 +233,19 @@ func TestNativeLoopCancellationModes(t *testing.T) {
 			})},
 		}, nil, ctrl, nil)
 		<-started
-		ctrl.request(cancelAfterModel, 0)
+		ctrl.request(cancelAfterModel)
 		close(release)
 		var cancelErr *cancelError
-		if err := (<-done).err; !errors.As(err, &cancelErr) || cancelErr.Info.Mode != cancelAfterModel || toolCalls.Load() != 0 || ctrl.wait() != nil {
-			t.Fatalf("err=%#v toolCalls=%d wait=%v", err, toolCalls.Load(), ctrl.wait())
+		if err := (<-done).err; !errors.As(err, &cancelErr) || cancelErr.mode != cancelAfterModel || toolCalls.Load() != 0 {
+			t.Fatalf("err=%#v toolCalls=%d", err, toolCalls.Load())
 		}
 	})
 
 	t.Run("cancel after completion does not contribute", func(t *testing.T) {
 		ctrl := newLoopCancellation()
 		testkit.MustOK(t, runTestLoop(t, t.Context(), loopConfig{Name: "done", Model: testkit.NewScriptedModel(testkit.TextStep("done"))}, nil, ctrl, nil).err)
-		if ctrl.request(cancelImmediately, 0) || !errors.Is(ctrl.wait(), errExecutionEnded) {
-			t.Fatalf("wait=%v", ctrl.wait())
+		if ctrl.request(cancelAfterModel) {
+			t.Fatal("cancel contributed after completion")
 		}
 	})
 
@@ -503,7 +462,12 @@ func TestNativeLoopRetriesAndStreamFailureEdges(t *testing.T) {
 				return agentretry.RetryDecision{Action: agentretry.RetryAgain, Delay: time.Hour, Reason: "test_wait"}
 			}},
 		}, &loopInput{Messages: []*agentschema.Message{agentschema.UserMessage("go")}, EnableStreaming: true}, nil, func(obs *loopObserver, _ *recordedLoopRun) {
-			obs.onModelRetry = func(agentevent.ModelRetry) error { cancel(); return nil }
+			obs.onLiveEvent = func(p agentevent.EventPayload) error {
+				if _, ok := p.(agentevent.ModelRetry); ok {
+					cancel()
+				}
+				return nil
+			}
 		})
 		if rec.err == nil || model.CallCount() != 1 {
 			t.Fatalf("err=%v calls=%d", rec.err, model.CallCount())

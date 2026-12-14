@@ -42,12 +42,12 @@ func ModelSummarizer(cfg ModelSummarizerConfig) (Summarizer, error) {
 		sum := sha256.Sum256(enc)
 		cfg.Identity = agentschema.CapabilityIdentity{Kind: "compaction.model", Version: 1, ConfigHash: hex.EncodeToString(sum[:])}
 	}
-	if err := validateIdentity(cfg.Identity); err != nil {
+	if err := cfg.Identity.Validate("Compaction Summarizer"); err != nil {
 		return nil, err
 	}
 	if cfg.Execution.Retry != nil {
-		if err := validateIdentity(cfg.Execution.RetryIdentity); err != nil {
-			return nil, fmt.Errorf("Compaction retry identity: %w", err)
+		if err := cfg.Execution.RetryIdentity.Validate("Compaction retry"); err != nil {
+			return nil, err
 		}
 	}
 	return &modelSummarizer{config: cfg}, nil

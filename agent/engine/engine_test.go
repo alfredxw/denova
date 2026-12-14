@@ -36,8 +36,7 @@ func (*testPermissionPolicy) Identity() agentschema.CapabilityIdentity {
 }
 func (*testPermissionPolicy) Evaluate(context.Context, agentpermission.PermissionRequest) (agentpermission.PermissionDecision, error) {
 	return agentpermission.PermissionDecision{
-		Kind:    agentpermission.PermissionAsk,
-		Reason:  agentinteraction.LocalizedText{Chinese: "需要确认测试权限。", English: "Confirm the test permission."},
+		Kind: agentpermission.PermissionAsk, Reason: agentinteraction.LocalizedText{Chinese: "需要确认测试权限。", English: "Confirm the test permission."},
 		Details: agentpermission.PermissionDetails{CanRemember: true},
 	}, nil
 }
@@ -48,9 +47,7 @@ func (p *testPermissionPolicy) Resolve(context.Context, agentpermission.Permissi
 
 type testMutableToolset struct{ definitions []agenttool.ToolDefinition }
 
-func (*testMutableToolset) Identity() agentschema.CapabilityIdentity {
-	return agentschema.CapabilityIdentity{Kind: "tools.test", Version: 1}
-}
+func (*testMutableToolset) Identity() agentschema.CapabilityIdentity { return agentschema.CapabilityIdentity{Kind: "tools.test", Version: 1} }
 func (s *testMutableToolset) PrepareTools(context.Context, agenttool.ToolRequest) ([]agenttool.ToolDefinition, error) {
 	return append([]agenttool.ToolDefinition(nil), s.definitions...), nil
 }
@@ -77,15 +74,9 @@ func (s *testMutableContext) Materialize(context.Context, agentcontext.ContextRe
 
 type artifactStorageProbe struct{ calls int }
 
-func (*artifactStorageProbe) Identity() agentschema.CapabilityIdentity {
-	return agentschema.CapabilityIdentity{Kind: "test.artifact_storage", Version: 1}
-}
-func (*artifactStorageProbe) BeginToolArtifact(context.Context, agenttool.ToolArtifactRequest) (agenttool.ToolArtifactWriter, error) {
-	return nil, errors.New("unused")
-}
-func (*artifactStorageProbe) VerifyToolArtifact(context.Context, agentschema.ToolArtifactRef, agenttool.ToolArtifactRequest) error {
-	return nil
-}
+func (*artifactStorageProbe) Identity() agentschema.CapabilityIdentity { return agentschema.CapabilityIdentity{Kind: "test.artifact_storage", Version: 1} }
+func (*artifactStorageProbe) BeginToolArtifact(context.Context, agenttool.ToolArtifactRequest) (agenttool.ToolArtifactWriter, error) { return nil, errors.New("unused") }
+func (*artifactStorageProbe) VerifyToolArtifact(context.Context, agentschema.ToolArtifactRef, agenttool.ToolArtifactRequest) error { return nil }
 func (s *artifactStorageProbe) ResolveToolArtifactPath(context.Context, string) (string, error) {
 	s.calls++
 	return fmt.Sprintf("/runtime/artifacts/projection-%d.txt", s.calls), nil
@@ -144,12 +135,8 @@ type recoveryHistory struct {
 	messages []*agentschema.Message
 }
 
-func (s recoveryHistory) CanonicalHistoryHead(context.Context) (agentcanonical.CanonicalHistoryHead, error) {
-	return s.head, nil
-}
-func (s recoveryHistory) CanonicalMessages(context.Context) ([]*agentschema.Message, error) {
-	panic("recovery must use the streaming visitor")
-}
+func (s recoveryHistory) CanonicalHistoryHead(context.Context) (agentcanonical.CanonicalHistoryHead, error) { return s.head, nil }
+func (s recoveryHistory) CanonicalMessages(context.Context) ([]*agentschema.Message, error) { panic("recovery must use the streaming visitor") }
 func (s recoveryHistory) VisitCanonicalMessages(_ context.Context, visit func(*agentschema.Message) error) error {
 	for _, m := range s.messages {
 		if err := visit(m.Clone()); err != nil {
@@ -169,6 +156,18 @@ func compactionValidationSnapshot(messages []*agentschema.Message, stable int) *
 	return (&modelCall{Model: testkit.NewScriptedModel(), Messages: messages, stablePrefixMessages: stable}).Snapshot()
 }
 
+func materializeTestPrep(t *testing.T, ctx context.Context, def Definition, key agentsession.Key, text string, reason TurnReason) preparedDefinition {
+	t.Helper()
+	prep := testkit.Must(prepareDefinition(ctx, def, PrepareRequest{
+		Session: agentschema.SessionView{Key: key}, Run: agentschema.RunView{ID: "run", CommandID: "command", Cycle: 1},
+		Input: agentschema.Text(text), Reason: reason,
+	}))(t)
+	prep.state.DefinitionOperationID, prep.state.DefinitionCommandID, prep.state.DefinitionCycle = "run", "command", 1
+	prep.state.PreparationStage = enginePreparationMaterialized
+	prep.state.MaterializedFingerprint, _ = materializedDefinitionFingerprint(prep)
+	return prep
+}
+
 func TestResolveInteractionFences(t *testing.T) {
 	t.Run("persisted_ask_bypasses_materialized_check_while_permission_keeps_fence", func(t *testing.T) {
 		ctx, key := t.Context(), agentsession.Named("persisted-interaction")
@@ -178,7 +177,7 @@ func TestResolveInteractionFences(t *testing.T) {
 			Input: agentschema.Text("continue"), Reason: TurnReasonInteraction,
 		}))(t)
 		state, _ := json.Marshal(engineTranscript{
-			Version: engineTranscriptVersion, DefinitionKey: prep.definitionKey, BehaviorKey: prep.behaviorKey,
+			Version: engineTranscriptVersion, DefinitionKey: prep.state.DefinitionKey, BehaviorKey: prep.state.BehaviorKey,
 			PreparationStage: enginePreparationMaterialized, MaterializedFingerprint: "previous-materialized-definition",
 		})
 		eng := &Engine{source: def, key: key}
@@ -207,13 +206,8 @@ func TestResolveInteractionFences(t *testing.T) {
 				policy := &testPermissionPolicy{decision: agentpermission.PermissionResolvedDecision{Allowed: true}}
 				def := Definition{Key: "permission-contract", Name: "test", Model: testkit.NewScriptedModel(), Tools: tools, Context: ctxSrc, Permission: policy}
 				key := agentsession.Named("permission-contract")
-				prep := testkit.Must(prepareDefinition(ctx, def, PrepareRequest{
-					Session: agentschema.SessionView{Key: key}, Run: agentschema.RunView{ID: "run", CommandID: "command", Cycle: 1},
-					Input: agentschema.Text("inspect"), Reason: TurnReasonInteraction,
-				}))(t)
-				prep.materializedFingerprint, _ = materializedDefinitionFingerprint(prep)
-				prep.preparationStage = enginePreparationMaterialized
-				state, _ := encodeEngineTranscript(prep, nil)
+				prep := materializeTestPrep(t, ctx, def, key, "inspect", TurnReasonInteraction)
+				state, _ := prep.encode(nil, nil, 0)
 				pres := agentpermission.PermissionPresentation(agentpermission.PermissionRequest{Tool: "inspect", CallID: "call", Arguments: json.RawMessage(`{}`)},
 					agentpermission.PermissionDecision{Reason: agentinteraction.LocalizedText{Chinese: "需要确认", English: "Approval required"}})
 				pres.ToolDefinitionHash, _ = agentschema.HashCanonical(prep.toolSnapshots[0])
@@ -277,10 +271,7 @@ func TestPreparedContextAndFinalUserAssembly(t *testing.T) {
 		for _, tc := range []struct {
 			frags []agentschema.ContextFragment
 			want  string
-		}{
-			{frags, first.Content + sep + second.Content + sep + body.Content},
-			{[]agentschema.ContextFragment{first}, first.Content + sep + "# User request\n\nRaw request"},
-		} {
+		}{{frags, first.Content + sep + second.Content + sep + body.Content}, {[]agentschema.ContextFragment{first}, first.Content + sep + "# User request\n\nRaw request"}} {
 			if _, user, err := assembleCycleMessages(nil, "Raw request", nil, tc.frags, ""); err != nil || user.Content != tc.want {
 				t.Fatalf("user=%+v want=%q err=%v", user, tc.want, err)
 			}
@@ -294,12 +285,12 @@ func TestPreparedContextAndFinalUserAssembly(t *testing.T) {
 		src := &testMutableContext{body: "Original instruction"}
 		req := PrepareRequest{Session: agentschema.SessionView{Key: agentsession.Named("refresh")}, Input: agentschema.Text("work"), Reason: TurnReasonStart}
 		prep := testkit.Must(prepareDefinition(t.Context(), Definition{Name: "test", Model: testkit.NewScriptedModel(), Context: src}, req))(t)
-		prep.preparationStage = enginePreparationMaterialized
-		prep.materializedFingerprint, _ = materializedDefinitionFingerprint(prep)
-		prev := prep.materializedFingerprint
+		prep.state.PreparationStage = enginePreparationMaterialized
+		prep.state.MaterializedFingerprint, _ = materializedDefinitionFingerprint(prep)
+		prev := prep.state.MaterializedFingerprint
 		src.body = "Accepted post-compaction instruction"
 		testkit.MustOK(t, rematerializeDefinitionContext(t.Context(), req, &prep))
-		raw, _ := encodeEngineTranscript(prep, nil)
+		raw, _ := prep.encode(nil, nil, 0)
 		st, err := decodeEngineTranscript(raw)
 		if err != nil || prev == st.MaterializedFingerprint || st.PreparedContext == nil || !strings.Contains(st.PreparedContext.Fragments[0].Content, "post-compaction") {
 			t.Fatalf("refresh failed: %+v err=%v", st, err)
@@ -318,11 +309,9 @@ func TestPreparedContextAndFinalUserAssembly(t *testing.T) {
 		model := testkit.NewScriptedModel(testkit.TextStep("done"))
 		src := &testMutableContext{body: "Accepted project instruction"}
 		def, key := Definition{Name: "test", Model: model, Context: src}, agentsession.Named("repeated-preparation-suspend")
-		prep := testkit.Must(prepareDefinition(ctx, def, PrepareRequest{Session: agentschema.SessionView{Key: key}, Input: agentschema.Text("original input"), Reason: TurnReasonStart}))(t)
-		prep.definitionOperationID, prep.definitionCommandID, prep.definitionCycle, prep.preparationStage = "run", "command", 1, enginePreparationMaterialized
-		prep.materializedFingerprint, _ = materializedDefinitionFingerprint(prep)
+		prep := materializeTestPrep(t, ctx, def, key, "original input", TurnReasonStart)
 		orig := agentschema.UserMessage("original input")
-		raw, _ := encodeActiveEngineTranscript(prep, []*agentschema.Message{orig}, orig, 0)
+		raw, _ := prep.encodeActive([]*agentschema.Message{orig}, orig, 0)
 		src.unavailable = true
 		var prepCtx context.Context
 		eng := &Engine{key: key, cacheKeys: agentsession.CanonicalKey, source: SourceFunc(func(ctx context.Context, _ PrepareRequest) (Definition, error) {
@@ -365,20 +354,12 @@ func TestPreparedContextAndFinalUserAssembly(t *testing.T) {
 				ctx := t.Context()
 				src := &testMutableContext{body: "Original project instruction"}
 				model := testkit.NewScriptedModel(testkit.TextStep("done"))
-				tool, _ := agenttool.InferTool("inspect", "Inspect a chapter", func(context.Context, struct{}) (string, error) {
-					t.Error("unexpected tool execution")
-					return "", nil
-				})
+				tool, _ := agenttool.InferTool("inspect", "Inspect a chapter", func(context.Context, struct{}) (string, error) { t.Error("unexpected tool execution"); return "", nil })
 				tools := &testMutableToolset{definitions: []agenttool.ToolDefinition{testToolDefinition(tool)}}
 				def, key := Definition{Name: "test", Model: model, Context: src, Tools: tools}, agentsession.Named("restore-context")
-				prep := testkit.Must(prepareDefinition(ctx, def, PrepareRequest{
-					Session: agentschema.SessionView{Key: key}, Run: agentschema.RunView{ID: "run", CommandID: "command", Cycle: 1},
-					Input: agentschema.Text("original input"), Reason: TurnReasonStart,
-				}))(t)
-				prep.definitionOperationID, prep.definitionCommandID, prep.definitionCycle, prep.preparationStage = "run", "command", 1, enginePreparationMaterialized
-				prep.materializedFingerprint, _ = materializedDefinitionFingerprint(prep)
+				prep := materializeTestPrep(t, ctx, def, key, "original input", TurnReasonStart)
 				orig := agentschema.UserMessage("original input")
-				raw, _ := encodeActiveEngineTranscript(prep, []*agentschema.Message{orig}, orig, 0)
+				raw, _ := prep.encodeActive([]*agentschema.Message{orig}, orig, 0)
 				st, _ := decodeEngineTranscript(raw)
 				wantErr := true
 				switch sc {
@@ -532,8 +513,8 @@ func TestResultProcessorAndModelPreparation(t *testing.T) {
 			}, PrepareRequest{Session: agentschema.SessionView{Key: agentsession.Named("s"), Revision: 1}, Run: agentschema.RunView{ID: runID, CommandID: "cmd-" + runID, Cycle: 1}, Reason: TurnReasonStart}))(t)
 		}
 		a, same, pDiff, sDiff := prep("p1", "s1", "r1"), prep("p1", "s1", "r2"), prep("p2", "s1", "r3"), prep("p1", "s2", "r4")
-		if a.behaviorKey != same.behaviorKey || a.behaviorKey == pDiff.behaviorKey || a.behaviorKey == sDiff.behaviorKey ||
-			a.prefixFingerprint != pDiff.prefixFingerprint || a.prefixFingerprint != sDiff.prefixFingerprint {
+		if a.state.BehaviorKey != same.state.BehaviorKey || a.state.BehaviorKey == pDiff.state.BehaviorKey || a.state.BehaviorKey == sDiff.state.BehaviorKey ||
+			a.state.PrefixFingerprint != pDiff.state.PrefixFingerprint || a.state.PrefixFingerprint != sDiff.state.PrefixFingerprint {
 			t.Fatal("identity invariant violated")
 		}
 	})
@@ -635,7 +616,7 @@ func TestCanonicalCheckpointsAndRecovery(t *testing.T) {
 		if _, err := canonicalToolBatchAssistant(current, cand); err == nil {
 			t.Fatal("accepted mismatched model response ordinal")
 		}
-		raw, _ := encodeEngineTranscript(preparedDefinition{contextSequence: 4}, nil)
+		raw, _ := (preparedDefinition{state: engineTranscript{ContextSequence: 4}}).encode(nil, nil, 0)
 		if st, err := decodeEngineTranscript(raw); err != nil || st.ContextSequence != 4 {
 			t.Fatalf("context sequence=%d err=%v", st.ContextSequence, err)
 		}
@@ -725,7 +706,6 @@ func TestCanonicalCheckpointsAndRecovery(t *testing.T) {
 			t.Fatalf("refused window not declined: m=%t err=%v", m, err)
 		}
 
-		// Legacy unversioned checkpoint restores and migrates to canonical hash version.
 		ans := agentschema.AssistantMessage("recent prose", nil)
 		ans.Extra = map[string]any{"provider": "openai", "response_id": "resp-1", "provider-continuation": map[string]any{"payload": []any{map[string]any{"encrypted_content": "tok"}}}}
 		full := []*agentschema.Message{agentschema.UserMessage("a1"), agentschema.AssistantMessage("a2", nil), agentschema.UserMessage("r1"), ans}
@@ -782,7 +762,6 @@ func TestCompactionPostValidationAndElision(t *testing.T) {
 			t.Fatalf("hard-band err=%v", err)
 		}
 
-		// Calibrated post-context.
 		cb := compactionValidationSnapshot([]*agentschema.Message{agentschema.UserMessage(strings.Repeat("original history ", 300)), agentschema.AssistantMessage("prev", nil), agentschema.UserMessage("continue")}, 0)
 		ca := compactionValidationSnapshot([]*agentschema.Message{agentschema.UserMessage(strings.Repeat("resident lore remains exact ", 80)), agentschema.SystemMessage("bounded checkpoint"), agentschema.UserMessage("continue")}, 2)
 		lb, la := agentmodel.EstimateRequestTextTokens(cb.Messages(), nil), agentmodel.EstimateRequestTextTokens(ca.Messages(), nil)
@@ -795,7 +774,6 @@ func TestCompactionPostValidationAndElision(t *testing.T) {
 			t.Fatalf("calibrated=%#v err=%v", cm, err)
 		}
 
-		// Rejects no progress and insufficient progress.
 		np := agenthistory.CompactionPlan{GroupCount: 1, Validation: agenthistory.CompactionValidationPolicy{HardLimitBytes: 8 << 20}}
 		if _, err := validateCompactionProjection(
 			compactionValidationSnapshot([]*agentschema.Message{agentschema.UserMessage("small history")}, 0),
@@ -871,7 +849,6 @@ func TestCompactionPostValidationAndElision(t *testing.T) {
 			t.Fatal("re-elided already elided source")
 		}
 
-		// Clear fence, removed compaction absorption, receipts, prefix mutation guard, cancellation.
 		clr, _ := json.Marshal(agenthistory.ClearState{Revision: 1, ClearedAt: time.Now().UTC()})
 		if res, err := agenthistory.ElisionStateFrom(map[string]json.RawMessage{agenthistory.ElisionCapability: enc, agenthistory.ClearCapability: clr}); err != nil || len(res.Replacements) != 0 {
 			t.Fatalf("pre-clear elision active: %+v %v", res, err)

@@ -26,7 +26,10 @@ const (
 	maxGoalEvaluationOutputTokens = 512
 )
 
-type GoalStatus string
+type (
+	GoalStatus  string
+	GoalVerdict string
+)
 
 const (
 	GoalActive    GoalStatus = "active"
@@ -34,11 +37,7 @@ const (
 	GoalCompleted GoalStatus = "completed"
 	GoalBlocked   GoalStatus = "blocked"
 	GoalCleared   GoalStatus = "cleared"
-)
 
-type GoalVerdict string
-
-const (
 	GoalVerdictContinue GoalVerdict = "continue"
 	GoalVerdictComplete GoalVerdict = "complete"
 	GoalVerdictBlocked  GoalVerdict = "blocked"
@@ -174,9 +173,9 @@ func WithClock(clock Clock) Option {
 // Standard returns the built-in objective state machine and completion evaluator.
 func Standard(options ...Option) GoalManager {
 	m := &standardManager{clock: func() time.Time { return time.Now().UTC() }}
-	for _, option := range options {
-		if option != nil {
-			option(m)
+	for _, opt := range options {
+		if opt != nil {
+			opt(m)
 		}
 	}
 	return m
@@ -189,46 +188,92 @@ func (*standardManager) Identity() agentschema.CapabilityIdentity {
 }
 
 func (m *standardManager) Apply(_ context.Context, request GoalApplyRequest) (GoalState, error) {
-	current, mutation := request.Current, request.Mutation
-	if len(mutation.Data) != 0 {
+	current, mut := request.Current, request.Mutation
+	if len(mut.Data) != 0 {
 		return GoalState{}, errors.New("standard Goal does not accept custom mutation data")
 	}
-	if mutation.MutationID != "" && current.LastMutationID == mutation.MutationID {
+	if mut.MutationID != "" && current.LastMutationID == mut.MutationID {
 		return current, nil
 	}
 	now := m.clock().UTC()
-	var (
-		next GoalState
-		err  error
-	)
-	switch mutation.Kind {
-	case agentschema.GoalSet:
-		next, err = setGoalState(current, request.Present, mutation, now)
-	case agentschema.GoalPause:
-		next, err = transitionGoalState(current, mutation, now, GoalActive, GoalPaused)
-	case agentschema.GoalResume:
-		if current.Status != GoalPaused && current.Status != GoalBlocked {
-			err = fmt.Errorf("Goal cannot resume from status %q", current.Status)
-			break
+	advance := func(to GoalStatus, objective, report string) GoalState {
+		next := current
+		if current.Status == GoalActive && current.ActiveSince != nil {
+			next.ActiveDurationMillis += max(0, now.Sub(current.ActiveSince.UTC()).Milliseconds())
 		}
-		next, err = transitionGoalState(current, mutation, now, current.Status, GoalActive)
-	case agentschema.GoalComplete:
-		next, err = finishGoalState(current, mutation, now, GoalCompleted)
-	case agentschema.GoalBlock:
-		next, err = finishGoalState(current, mutation, now, GoalBlocked)
-	case agentschema.GoalClear:
-		next, err = transitionGoalState(current, mutation, now, current.Status, GoalCleared)
-		if err == nil {
-			next.Objective, next.Report = "", ""
+		next.Status, next.Objective, next.Report = to, objective, report
+		next.Revision++
+		next.UpdatedAt, next.ActiveSince, next.LastMutationID = now, nil, mut.MutationID
+		if to == GoalActive {
+			next.ActiveSince = &now
+		}
+		return next
+	}
+	switch mut.Kind {
+	case agentschema.GoalSet:
+		obj := strings.TrimSpace(mut.Objective)
+		if obj == "" || len(obj) > MaxObjectiveBytes {
+			return GoalState{}, fmt.Errorf("Goal objective must contain 1..%d bytes", MaxObjectiveBytes)
+		}
+		if !request.Present || !current.Visible() {
+			if mut.ExpectedRevision != 0 {
+				return GoalState{}, fmt.Errorf("%w: have=%d want=%d", ErrRevisionConflict, current.Revision, mut.ExpectedRevision)
+			}
+			var raw [16]byte
+			id := fmt.Sprintf("goal-fallback-%x", now.UnixNano())
+			if _, err := rand.Read(raw[:]); err == nil {
+				id = "goal-" + hex.EncodeToString(raw[:])
+			}
+			return GoalState{
+				ID: id, Objective: obj, Status: GoalActive, Revision: max(uint64(1), current.Revision+1),
+				CreatedAt: now, UpdatedAt: now, ActiveSince: &now, LastMutationID: mut.MutationID,
+			}, nil
+		}
+		if err := validateGoalRevision(current, mut); err != nil {
+			return GoalState{}, err
+		}
+		return advance(GoalActive, obj, ""), nil
+	case agentschema.GoalPause, agentschema.GoalResume, agentschema.GoalComplete, agentschema.GoalBlock, agentschema.GoalClear:
+		if mut.Kind == agentschema.GoalResume && current.Status != GoalPaused && current.Status != GoalBlocked {
+			return GoalState{}, fmt.Errorf("Goal cannot resume from status %q", current.Status)
+		}
+		if (mut.Kind == agentschema.GoalComplete || mut.Kind == agentschema.GoalBlock) && current.Status != GoalActive {
+			return GoalState{}, ErrNotActive
+		}
+		if err := validateGoalRevision(current, mut); err != nil {
+			return GoalState{}, err
+		}
+		switch mut.Kind {
+		case agentschema.GoalPause:
+			if current.Status != GoalActive {
+				return GoalState{}, fmt.Errorf("Goal cannot transition from %q to %q", current.Status, GoalPaused)
+			}
+			return advance(GoalPaused, current.Objective, current.Report), nil
+		case agentschema.GoalResume:
+			return advance(GoalActive, current.Objective, ""), nil
+		case agentschema.GoalComplete:
+			return advance(GoalCompleted, current.Objective, strings.TrimSpace(mut.Report)), nil
+		case agentschema.GoalBlock:
+			return advance(GoalBlocked, current.Objective, strings.TrimSpace(mut.Report)), nil
+		default:
+			return advance(GoalCleared, "", ""), nil
 		}
 	default:
-		err = fmt.Errorf("unsupported Goal mutation %q", mutation.Kind)
+		return GoalState{}, fmt.Errorf("unsupported Goal mutation %q", mut.Kind)
 	}
-	if err != nil {
-		return GoalState{}, err
+}
+
+func validateGoalRevision(current GoalState, mutation agentschema.GoalMutation) error {
+	if !current.Visible() {
+		return ErrNotFound
 	}
-	next.LastMutationID = mutation.MutationID
-	return next, nil
+	if mutation.ExpectedID != "" && mutation.ExpectedID != current.ID {
+		return fmt.Errorf("%w: Goal identity changed", ErrRevisionConflict)
+	}
+	if mutation.ExpectedRevision == 0 || mutation.ExpectedRevision != current.Revision {
+		return fmt.Errorf("%w: have=%d want=%d", ErrRevisionConflict, current.Revision, mutation.ExpectedRevision)
+	}
+	return nil
 }
 
 func (*standardManager) Prepare(_ context.Context, request GoalPrepareRequest) (GoalPreparation, error) {
@@ -279,7 +324,14 @@ func (*standardManager) AfterRun(ctx context.Context, request GoalAfterRunReques
 		return GoalAfterRunDecision{}, errors.New("Goal evaluation model request is unavailable")
 	}
 	response, err := fork.Generate(ctx)
-	decision := evaluationMetadata(response)
+	var decision GoalAfterRunDecision
+	if response != nil && response.ResponseMeta != nil {
+		decision.FinishReason = response.ResponseMeta.FinishReason
+		if response.ResponseMeta.Usage != nil {
+			u := *response.ResponseMeta.Usage
+			decision.Usage = &u
+		}
+	}
 	if err != nil {
 		return decision, err
 	}
@@ -298,18 +350,6 @@ func (*standardManager) AfterRun(ctx context.Context, request GoalAfterRunReques
 		decision.Input = agentschema.Input{Text: nextInstruction}
 	}
 	return decision, nil
-}
-
-func evaluationMetadata(response *agentschema.Message) GoalAfterRunDecision {
-	if response == nil || response.ResponseMeta == nil {
-		return GoalAfterRunDecision{}
-	}
-	decision := GoalAfterRunDecision{FinishReason: response.ResponseMeta.FinishReason}
-	if response.ResponseMeta.Usage != nil {
-		usage := *response.ResponseMeta.Usage
-		decision.Usage = &usage
-	}
-	return decision
 }
 
 func decodeEvaluationPayload(content string) (GoalVerdict, string, string, error) {
@@ -340,8 +380,7 @@ func decodeEvaluationPayload(content string) (GoalVerdict, string, string, error
 	default:
 		return "", "", "", errors.New("Goal evaluation response has an invalid verdict")
 	}
-	reason := strings.TrimSpace(payload.Reason)
-	nextInstruction := strings.TrimSpace(payload.NextInstruction)
+	reason, nextInstruction := strings.TrimSpace(payload.Reason), strings.TrimSpace(payload.NextInstruction)
 	if reason == "" || len(reason) > maxGoalEvaluationFieldBytes {
 		return "", "", "", fmt.Errorf("Goal evaluation reason must contain 1..%d bytes", maxGoalEvaluationFieldBytes)
 	}
@@ -354,88 +393,3 @@ func decodeEvaluationPayload(content string) (GoalVerdict, string, string, error
 	}
 	return verdict, reason, nextInstruction, nil
 }
-
-func setGoalState(current GoalState, present bool, mutation agentschema.GoalMutation, now time.Time) (GoalState, error) {
-	objective := strings.TrimSpace(mutation.Objective)
-	if objective == "" || len(objective) > MaxObjectiveBytes {
-		return GoalState{}, fmt.Errorf("Goal objective must contain 1..%d bytes", MaxObjectiveBytes)
-	}
-	if !present || !current.Visible() {
-		if mutation.ExpectedRevision != 0 {
-			return GoalState{}, fmt.Errorf("%w: have=%d want=%d", ErrRevisionConflict, current.Revision, mutation.ExpectedRevision)
-		}
-		return GoalState{
-			ID: newGoalID(), Objective: objective, Status: GoalActive, Revision: max(uint64(1), current.Revision+1),
-			CreatedAt: now, UpdatedAt: now, ActiveSince: &now,
-		}, nil
-	}
-	if err := validateGoalRevision(current, mutation); err != nil {
-		return GoalState{}, err
-	}
-	next := stopGoalClock(current, now)
-	next.Objective, next.Status, next.Report = objective, GoalActive, ""
-	next.Revision++
-	next.UpdatedAt, next.ActiveSince = now, &now
-	return next, nil
-}
-
-func transitionGoalState(current GoalState, mutation agentschema.GoalMutation, now time.Time, from, to GoalStatus) (GoalState, error) {
-	if err := validateGoalRevision(current, mutation); err != nil {
-		return GoalState{}, err
-	}
-	if current.Status != from {
-		return GoalState{}, fmt.Errorf("Goal cannot transition from %q to %q", current.Status, to)
-	}
-	next := stopGoalClock(current, now)
-	next.Status, next.UpdatedAt = to, now
-	next.Revision++
-	if to == GoalActive {
-		next.Report, next.ActiveSince = "", &now
-	}
-	return next, nil
-}
-
-func finishGoalState(current GoalState, mutation agentschema.GoalMutation, now time.Time, status GoalStatus) (GoalState, error) {
-	if current.Status != GoalActive {
-		return GoalState{}, ErrNotActive
-	}
-	if err := validateGoalRevision(current, mutation); err != nil {
-		return GoalState{}, err
-	}
-	next := stopGoalClock(current, now)
-	next.Status, next.Report, next.UpdatedAt = status, strings.TrimSpace(mutation.Report), now
-	next.Revision++
-	return next, nil
-}
-
-func validateGoalRevision(current GoalState, mutation agentschema.GoalMutation) error {
-	if !current.Visible() {
-		return ErrNotFound
-	}
-	if mutation.ExpectedID != "" && mutation.ExpectedID != current.ID {
-		return fmt.Errorf("%w: Goal identity changed", ErrRevisionConflict)
-	}
-	if mutation.ExpectedRevision == 0 || mutation.ExpectedRevision != current.Revision {
-		return fmt.Errorf("%w: have=%d want=%d", ErrRevisionConflict, current.Revision, mutation.ExpectedRevision)
-	}
-	return nil
-}
-
-func stopGoalClock(current GoalState, now time.Time) GoalState {
-	next := current
-	if current.Status == GoalActive && current.ActiveSince != nil {
-		next.ActiveDurationMillis += max(0, now.Sub(current.ActiveSince.UTC()).Milliseconds())
-	}
-	next.ActiveSince = nil
-	return next
-}
-
-func newGoalID() string {
-	var value [16]byte
-	if _, err := rand.Read(value[:]); err == nil {
-		return "goal-" + hex.EncodeToString(value[:])
-	}
-	return fmt.Sprintf("goal-fallback-%x", time.Now().UTC().UnixNano())
-}
-
-var _ GoalManager = (*standardManager)(nil)

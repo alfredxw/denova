@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	agentexecution "github.com/alfredxw/denova/agent/engine/execution"
@@ -159,10 +160,15 @@ func Todo(stores ...TodoStore) agenttool.Toolset {
 				var res TodoApplyResult
 				var err error
 				if input.Action == "read" {
-					if store == nil {
-						res.Items, res.Revision, err = loadSessionTodo(ctx)
-					} else {
+					if store != nil {
 						res.Items, res.Revision, err = store.Load(ctx)
+					} else {
+						var st agentevent.TodoState
+						if present, loadErr := agentexecution.LoadSessionState(ctx, agentexecution.TodoCapability, &st); loadErr != nil {
+							err = loadErr
+						} else if present {
+							res.Items, res.Revision = append([]TodoItem(nil), st.Items...), st.Revision
+						}
 					}
 				} else {
 					items := make([]TodoItem, len(input.Items))
@@ -170,10 +176,10 @@ func Todo(stores ...TodoStore) agenttool.Toolset {
 						items[i] = TodoItem{ID: it.ID, Text: it.Text, Status: it.Status}
 					}
 					req := TodoApplyRequest{ExpectedRevision: *input.ExpectedRevision, Mode: TodoApplyMode(input.Action), Mutations: input.Mutations, Items: items}
-					if store == nil {
-						res, err = applySessionTodo(ctx, req)
-					} else {
+					if store != nil {
 						res, err = store.Apply(ctx, req)
+					} else {
+						res, err = applySessionTodo(ctx, req)
 					}
 				}
 				if err != nil {
@@ -220,15 +226,6 @@ func (input todoToolInput) validate() error {
 	return nil
 }
 
-func loadSessionTodo(ctx context.Context) ([]TodoItem, uint64, error) {
-	var st agentevent.TodoState
-	present, err := agentexecution.LoadSessionState(ctx, agentexecution.TodoCapability, &st)
-	if err != nil || !present {
-		return nil, 0, err
-	}
-	return append([]TodoItem(nil), st.Items...), st.Revision, nil
-}
-
 func applySessionTodo(ctx context.Context, req TodoApplyRequest) (TodoApplyResult, error) {
 	var res TodoApplyResult
 	err := agentexecution.UpdateSessionState(ctx, agentexecution.TodoCapability, func(raw json.RawMessage, present bool) (json.RawMessage, bool, error) {
@@ -245,14 +242,7 @@ func applySessionTodo(ctx context.Context, req TodoApplyRequest) (TodoApplyResul
 		if err != nil {
 			return nil, false, err
 		}
-		anyOK := false
-		for _, o := range outcomes {
-			if o.Error == "" {
-				anyOK = true
-				break
-			}
-		}
-		if !anyOK {
+		if !slices.ContainsFunc(outcomes, func(o TodoMutationResult) bool { return o.Error == "" }) {
 			res = TodoApplyResult{Schema: TodoSchema, Items: append([]TodoItem(nil), st.Items...), Revision: st.Revision, Results: outcomes}
 			if !present {
 				return nil, false, nil
@@ -302,50 +292,27 @@ func applyTodoMutations(current []TodoItem, muts []TodoMutation) ([]TodoItem, []
 	seen := make(map[string]bool, len(muts))
 	results := make([]TodoMutationResult, len(muts))
 	valid := make([]bool, len(muts))
-	find := func(id string) int {
-		for i := range items {
-			if items[i].ID == id {
-				return i
-			}
-		}
-		return -1
-	}
+	find := func(id string) int { return slices.IndexFunc(items, func(it TodoItem) bool { return it.ID == id }) }
 	for i, m := range muts {
 		id := strings.TrimSpace(m.ID)
 		results[i] = TodoMutationResult{Index: i, ID: id}
-		if id == "" || len(id) > 256 || seen[id] {
-			results[i].Error = "Todo mutation requires a unique ID of at most 256 bytes"
-			continue
-		}
-		seen[id] = true
 		exists := find(id) >= 0
-		if m.Delete {
-			if !exists {
-				results[i].Error = "Todo item does not exist"
-			} else {
-				valid[i] = true
-			}
-			continue
-		}
-		if m.Text == nil && m.Status == nil {
+		switch {
+		case id == "" || len(id) > 256 || seen[id]:
+			results[i].Error = "Todo mutation requires a unique ID of at most 256 bytes"
+		case m.Delete && !exists:
+			results[i].Error = "Todo item does not exist"
+		case !m.Delete && m.Text == nil && m.Status == nil:
 			results[i].Error = "Todo mutation requires text, status, or delete"
-			continue
-		}
-		if !exists && m.Text == nil {
+		case !m.Delete && !exists && m.Text == nil:
 			results[i].Error = "New Todo item requires text"
-			continue
-		}
-		if m.Text != nil {
-			if t := strings.TrimSpace(*m.Text); t == "" || len(t) > 64<<10 {
-				results[i].Error = "Todo text must contain 1..65536 bytes"
-				continue
-			}
-		}
-		if m.Status != nil && *m.Status != TodoPending && *m.Status != TodoInProgress && *m.Status != TodoCompleted {
+		case !m.Delete && m.Text != nil && (strings.TrimSpace(*m.Text) == "" || len(strings.TrimSpace(*m.Text)) > 64<<10):
+			results[i].Error = "Todo text must contain 1..65536 bytes"
+		case !m.Delete && m.Status != nil && *m.Status != TodoPending && *m.Status != TodoInProgress && *m.Status != TodoCompleted:
 			results[i].Error = "Todo status is invalid"
-			continue
+		default:
+			seen[id], valid[i] = true, true
 		}
-		valid[i] = true
 	}
 	entersInProgress := func(m TodoMutation) bool {
 		if m.Delete {
@@ -391,14 +358,7 @@ func applyTodoMutations(current []TodoItem, muts []TodoMutation) ([]TodoItem, []
 			continue
 		}
 		id := strings.TrimSpace(m.ID)
-		conflict := false
-		for _, it := range items {
-			if it.ID != id && it.Status == TodoInProgress {
-				conflict = true
-				break
-			}
-		}
-		if conflict {
+		if slices.ContainsFunc(items, func(it TodoItem) bool { return it.ID != id && it.Status == TodoInProgress }) {
 			results[i].Error = "Todo plan may contain at most one in_progress item"
 			continue
 		}

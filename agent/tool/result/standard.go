@@ -16,28 +16,6 @@ import (
 	agenttool "github.com/alfredxw/denova/agent/tool"
 )
 
-type ToolResultProcessRequest struct {
-	ToolName       string
-	Arguments      string
-	ExecutionID    string
-	ProviderCallID string
-	BatchSize      int
-	Definition     agenttool.ToolDefinitionSnapshot
-	Result         agentschema.ToolResult
-}
-
-type ToolResultProcessor interface {
-	Identity() agentschema.CapabilityIdentity
-	Process(context.Context, ToolResultProcessRequest) (agentschema.ToolResult, error)
-}
-
-func IdentityOfToolResultProcessor(processor ToolResultProcessor) agentschema.CapabilityIdentity {
-	if processor == nil {
-		return agentschema.CapabilityIdentity{Kind: "tool_result_processor.none", Version: 1}
-	}
-	return processor.Identity()
-}
-
 const (
 	DefaultMaxBytes               = 128 * 1024
 	ProtectedArgumentsMaxBytes    = 4 * 1024
@@ -47,19 +25,39 @@ const (
 	redactedValue                 = "[redacted from retained tool context]"
 )
 
-type Policy struct {
-	MaxBytes            int
-	ContextWindowTokens int
-}
+type (
+	ToolResultProcessRequest struct {
+		ToolName       string
+		Arguments      string
+		ExecutionID    string
+		ProviderCallID string
+		BatchSize      int
+		Definition     agenttool.ToolDefinitionSnapshot
+		Result         agentschema.ToolResult
+	}
+	ToolResultProcessor interface {
+		Identity() agentschema.CapabilityIdentity
+		Process(context.Context, ToolResultProcessRequest) (agentschema.ToolResult, error)
+	}
+	Policy struct {
+		MaxBytes            int
+		ContextWindowTokens int
+	}
+	standardProcessor struct {
+		policy   Policy
+		identity agentschema.CapabilityIdentity
+	}
+)
 
-type standardProcessor struct {
-	policy   Policy
-	identity agentschema.CapabilityIdentity
+func IdentityOfToolResultProcessor(processor ToolResultProcessor) agentschema.CapabilityIdentity {
+	if processor == nil {
+		return agentschema.CapabilityIdentity{Kind: "tool_result_processor.none", Version: 1}
+	}
+	return processor.Identity()
 }
 
 func Standard(policy Policy) ToolResultProcessor {
-	policy.MaxBytes = normalizeLimit(policy.MaxBytes)
-	policy.ContextWindowTokens = max(0, policy.ContextWindowTokens)
+	policy.MaxBytes, policy.ContextWindowTokens = normalizeLimit(policy.MaxBytes), max(0, policy.ContextWindowTokens)
 	enc, _ := json.Marshal(policy)
 	hash := sha256.Sum256(enc)
 	return &standardProcessor{
@@ -106,22 +104,24 @@ func (p *standardProcessor) Process(ctx context.Context, req ToolResultProcessRe
 	res.Metadata.OriginalModelBytes = origBytes
 
 	art := recoverableArtifact(res.Artifacts)
-	upstreamLoss := res.Metadata.ModelTruncated && art == nil
 	oversized := visBytes > limit || agentmodel.EstimateTextTokens(res.ModelContent) > tokenLimit
-	if oversized && art == nil && !upstreamLoss {
+	if oversized && art == nil && !res.Metadata.ModelTruncated {
 		var failure string
 		if art, failure = materialize(ctx, req, res.ModelContent); art != nil {
 			res.Artifacts = appendArtifact(res.Artifacts, *art)
 			res.Metadata.ArtifactPersistence = &agentschema.ToolArtifactPersistence{Attempted: true, Complete: true}
 		} else {
-			res.Metadata.ArtifactPersistence = &agentschema.ToolArtifactPersistence{Attempted: true, Complete: false, FailureReason: failure}
+			res.Metadata.ArtifactPersistence = &agentschema.ToolArtifactPersistence{Attempted: true, FailureReason: failure}
 			res.ModelContent = headTail(res.ModelContent, limit, "complete output unavailable; failure="+failure)
 			res.Metadata.ModelTruncated = true
 		}
 	}
 	if art != nil {
 		res.Metadata.ArtifactPersistence = &agentschema.ToolArtifactPersistence{Attempted: true, Complete: true}
-		applyArtifactRecovery(&res, *art, origBytes, desc.ResultRetention)
+		applyRecoveryHints(&res, desc.ResultRetention, agentschema.ToolResultRecoveryHint{
+			Kind: agentschema.ToolResultRecoveryArtifact, ArtifactPath: art.ReadablePath,
+			EstimatedBytes: max(art.EstimatedBytes, int64(origBytes)), EstimatedTokens: max(art.EstimatedTokens, int((int64(origBytes)+3)/4)),
+		}, "")
 		if oversized || origBytes > limit {
 			preview, err := boundedPreview(res.ModelContent, limit, tokenLimit, "status="+string(res.Status)+"; complete=true; artifact="+art.ReadablePath)
 			if err != nil {
@@ -129,8 +129,18 @@ func (p *standardProcessor) Process(ctx context.Context, req ToolResultProcessRe
 			}
 			res.ModelContent, res.Metadata.ModelTruncated = preview, true
 		}
-	} else {
-		applyReplayRecovery(&res, req, origBytes)
+	} else if res.Status == agentschema.ToolResultSuccess {
+		var hint agentschema.ToolResultRecoveryHint
+		if desc.ResultRecoveryKind != "" {
+			if ref := boundedArguments(req.Arguments); len(ref) > 0 {
+				hint = agentschema.ToolResultRecoveryHint{
+					Kind: desc.ResultRecoveryKind, Reference: ref,
+					EstimatedBytes: int64(origBytes), EstimatedTokens: int((int64(origBytes) + 3) / 4),
+				}
+			}
+		}
+		hash := sha256.Sum256([]byte(strings.TrimSpace(req.Arguments)))
+		applyRecoveryHints(&res, desc.ResultRetention, hint, strings.ToLower(strings.TrimSpace(req.ToolName))+":"+hex.EncodeToString(hash[:8]))
 	}
 	applyProtectedReceipt(&res, req, desc, limit)
 	norm, err := agenttool.NormalizeToolResult(res, desc)
@@ -142,7 +152,7 @@ func (p *standardProcessor) Process(ctx context.Context, req ToolResultProcessRe
 		if pers := norm.Metadata.ArtifactPersistence; pers != nil && pers.FailureReason != "" {
 			failure = pers.FailureReason
 		} else {
-			norm.Metadata.ArtifactPersistence = &agentschema.ToolArtifactPersistence{Attempted: true, Complete: false, FailureReason: failure}
+			norm.Metadata.ArtifactPersistence = &agentschema.ToolArtifactPersistence{Attempted: true, FailureReason: failure}
 		}
 		applyProtectedReceipt(&norm, req, desc, limit)
 		if failed, nErr := agenttool.NormalizeToolResult(norm, desc); nErr == nil {
@@ -161,10 +171,8 @@ func verifiedArtifacts(ctx context.Context, req ToolResultProcessRequest, artifa
 	out := make([]agentschema.ToolArtifactRef, len(artifacts))
 	for i, a := range artifacts {
 		a = canonicalArtifact(a)
-		if recoverablePurpose(a.Purpose) {
-			if verifier == nil || verifier.VerifyToolArtifact(ctx, a, agenttool.ToolArtifactRequest{ToolName: req.ToolName, ToolCallID: callID, Purpose: a.Purpose}) != nil {
-				a.Purpose = agentschema.ToolArtifactPurposeAttachment
-			}
+		if recoverablePurpose(a.Purpose) && (verifier == nil || verifier.VerifyToolArtifact(ctx, a, agenttool.ToolArtifactRequest{ToolName: req.ToolName, ToolCallID: callID, Purpose: a.Purpose}) != nil) {
+			a.Purpose = agentschema.ToolArtifactPurposeAttachment
 		}
 		out[i] = a
 	}
@@ -207,10 +215,8 @@ func effectiveCallID(req ToolResultProcessRequest) string {
 }
 
 func canonicalArtifact(a agentschema.ToolArtifactRef) agentschema.ToolArtifactRef {
-	a.ID = strings.TrimSpace(a.ID)
-	a.Purpose = agentschema.ToolArtifactPurpose(strings.TrimSpace(string(a.Purpose)))
-	a.ReadablePath = strings.TrimSpace(strings.ToValidUTF8(a.ReadablePath, "\uFFFD"))
-	a.ContentType = strings.TrimSpace(a.ContentType)
+	a.ID, a.Purpose = strings.TrimSpace(a.ID), agentschema.ToolArtifactPurpose(strings.TrimSpace(string(a.Purpose)))
+	a.ReadablePath, a.ContentType = strings.TrimSpace(strings.ToValidUTF8(a.ReadablePath, "\uFFFD")), strings.TrimSpace(a.ContentType)
 	if a.EstimatedTokens == 0 && a.EstimatedBytes > 0 && !agentschema.IsNativeImageMediaType(a.ContentType) {
 		a.EstimatedTokens = int((a.EstimatedBytes + 3) / 4)
 	}
@@ -223,8 +229,7 @@ func recoverablePurpose(p agentschema.ToolArtifactPurpose) bool {
 
 func recoverableArtifact(artifacts []agentschema.ToolArtifactRef) *agentschema.ToolArtifactRef {
 	for _, a := range artifacts {
-		a = canonicalArtifact(a)
-		if a.Complete && a.ReadablePath != "" && a.ContentType != "" && recoverablePurpose(a.Purpose) {
+		if a = canonicalArtifact(a); a.Complete && a.ReadablePath != "" && a.ContentType != "" && recoverablePurpose(a.Purpose) {
 			return &a
 		}
 	}
@@ -241,50 +246,27 @@ func appendArtifact(artifacts []agentschema.ToolArtifactRef, a agentschema.ToolA
 	return append(artifacts, a)
 }
 
-func applyArtifactRecovery(res *agentschema.ToolResult, a agentschema.ToolArtifactRef, origBytes int, retention agentschema.ToolResultRetentionMode) {
-	if res.ContextHints == nil {
-		res.ContextHints = &agentschema.ToolResultContextHints{}
-	}
-	res.ContextHints.Recovery = agentschema.ToolResultRecoveryHint{
-		Kind: agentschema.ToolResultRecoveryArtifact, ArtifactPath: a.ReadablePath,
-		EstimatedBytes: max(a.EstimatedBytes, int64(origBytes)), EstimatedTokens: max(a.EstimatedTokens, int((int64(origBytes)+3)/4)),
-	}
-	if res.ContextHints.ContextValue == "" {
-		res.ContextHints.ContextValue = agentschema.ToolResultContextNormal
-		if retention == agentschema.ToolResultEagerCandidate {
-			res.ContextHints.ContextValue = agentschema.ToolResultContextDiscardable
-		}
-	}
-}
-
-func applyReplayRecovery(res *agentschema.ToolResult, req ToolResultProcessRequest, origBytes int) {
-	if res.Status != agentschema.ToolResultSuccess {
-		return
-	}
+func applyRecoveryHints(res *agentschema.ToolResult, retention agentschema.ToolResultRetentionMode, hint agentschema.ToolResultRecoveryHint, fallbackSupersession string) {
 	if res.ContextHints == nil {
 		res.ContextHints = &agentschema.ToolResultContextHints{}
 	}
 	h := res.ContextHints
-	if h.Recovery.Kind == "" && req.Definition.Descriptor.ResultRecoveryKind != "" {
-		if ref := boundedArguments(req.Arguments); len(ref) > 0 {
-			h.Recovery = agentschema.ToolResultRecoveryHint{
-				Kind: req.Definition.Descriptor.ResultRecoveryKind, Reference: ref,
-				EstimatedBytes: int64(origBytes), EstimatedTokens: int((int64(origBytes) + 3) / 4),
-			}
-		}
+	if hint.Kind == agentschema.ToolResultRecoveryArtifact || (h.Recovery.Kind == "" && hint.Kind != "") {
+		h.Recovery = hint
 	}
 	if h.ContextValue == "" {
 		h.ContextValue = agentschema.ToolResultContextNormal
-		if req.Definition.Descriptor.ResultRetention == agentschema.ToolResultEagerCandidate {
+		if retention == agentschema.ToolResultEagerCandidate {
 			h.ContextValue = agentschema.ToolResultContextDiscardable
 		}
 	}
-	if h.SupersessionKey == "" && h.Recovery.Kind != "" {
-		hash := sha256.Sum256([]byte(strings.TrimSpace(req.Arguments)))
-		h.SupersessionKey = strings.ToLower(strings.TrimSpace(req.ToolName)) + ":" + hex.EncodeToString(hash[:8])
-	}
-	if h.Recovery.Kind == "" && h.SupersessionKey == "" && h.ContextValue == agentschema.ToolResultContextNormal {
-		res.ContextHints = nil
+	if fallbackSupersession != "" {
+		if h.SupersessionKey == "" && h.Recovery.Kind != "" {
+			h.SupersessionKey = fallbackSupersession
+		}
+		if h.Recovery.Kind == "" && h.SupersessionKey == "" && h.ContextValue == agentschema.ToolResultContextNormal {
+			res.ContextHints = nil
+		}
 	}
 }
 
@@ -441,6 +423,19 @@ func normalizeLimit(limit int) int {
 	return limit
 }
 
+func middleOmit(content string, avail int) string {
+	if len(content) <= avail {
+		return content
+	}
+	const sep = "\n...[middle omitted]...\n"
+	if avail <= len(sep) {
+		return ""
+	}
+	body := avail - len(sep)
+	head := utf8Prefix(content, body/2)
+	return head + sep + utf8Suffix(content, body-len(head))
+}
+
 func boundedPreview(content string, byteLimit, tokenLimit int, status string) (string, error) {
 	notice := fmt.Sprintf("[tool result preview: original_bytes=%d; %s]\n", len(content), status)
 	if len(notice) > byteLimit || agentmodel.EstimateTextTokens(notice) > tokenLimit {
@@ -448,18 +443,7 @@ func boundedPreview(content string, byteLimit, tokenLimit int, status string) (s
 	}
 	avail := byteLimit - len(notice)
 	for {
-		excerpt := content
-		if len(excerpt) > avail {
-			const sep = "\n...[middle omitted]...\n"
-			if avail <= len(sep) {
-				excerpt = ""
-			} else {
-				body := avail - len(sep)
-				head := utf8Prefix(content, body/2)
-				excerpt = head + sep + utf8Suffix(content, body-len(head))
-			}
-		}
-		preview := notice + excerpt
+		preview := notice + middleOmit(content, avail)
 		tokens := agentmodel.EstimateTextTokens(preview)
 		if tokens <= tokenLimit {
 			return preview, nil
@@ -473,13 +457,10 @@ func headTail(content string, limit int, status string) string {
 		return content
 	}
 	note := fmt.Sprintf("\n[tool result truncated]\n[tool result preview: original_bytes=%d; %s]", len(content), strings.TrimSpace(status))
-	const sep = "\n...[middle omitted]...\n"
-	avail := limit - len(note) - len(sep)
-	if avail <= 0 {
-		return utf8Prefix(note, limit)
+	if body := middleOmit(content, limit-len(note)); body != "" {
+		return body + note
 	}
-	head := utf8Prefix(content, avail/2)
-	return head + sep + utf8Suffix(content, avail-len(head)) + note
+	return utf8Prefix(note, limit)
 }
 
 func utf8Prefix(s string, limit int) string {

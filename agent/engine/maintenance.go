@@ -12,7 +12,6 @@ import (
 	agentcompaction "github.com/alfredxw/denova/agent/context/compaction"
 	agenthistory "github.com/alfredxw/denova/agent/context/history"
 	agentexecution "github.com/alfredxw/denova/agent/engine/execution"
-	agentevent "github.com/alfredxw/denova/agent/lifecycle/event"
 	agentmodel "github.com/alfredxw/denova/agent/model"
 	agentschema "github.com/alfredxw/denova/agent/schema"
 	agentsession "github.com/alfredxw/denova/agent/session"
@@ -34,19 +33,17 @@ func normalizedAutomaticCompactionFailureLimit(policy agentexecution.ExecutionPo
 }
 
 type CompactionCall struct {
-	Session      agentschema.SessionView
-	CommandID    string
-	OperationID  string
-	State        json.RawMessage
-	Capabilities map[string]json.RawMessage
-	History      agentcanonical.CanonicalHistorySource
+	Session                agentschema.SessionView
+	CommandID, OperationID string
+	State                  json.RawMessage
+	Capabilities           map[string]json.RawMessage
+	History                agentcanonical.CanonicalHistorySource
 }
 
 type CompactionOutcome struct {
-	State           json.RawMessage
-	CompactionState json.RawMessage
-	Record          agenthistory.CompactionRecord
-	Changed         bool
+	State, CompactionState json.RawMessage
+	Record                 agenthistory.CompactionRecord
+	Changed                bool
 }
 
 type preparedCompaction struct {
@@ -67,18 +64,18 @@ func (engine *Engine) prepareCompactionCall(ctx context.Context, call Compaction
 	if err != nil {
 		return preparedCompaction{}, err
 	}
-	transcript, current, present, storageRev := hist.transcript, hist.comp, hist.compPresent, hist.compStorage.Revision
-	prepared, err := prepareDefinition(ctx, engine.source, PrepareRequest{
-		Session: call.Session, Run: structuralDefinitionRun(call.CommandID), Reason: TurnReasonStructural,
+	transcript, current, present := hist.transcript, hist.comp, hist.compPresent
+	prep, err := prepareDefinition(ctx, engine.source, PrepareRequest{
+		Session: call.Session, Run: agentschema.RunView{ID: call.CommandID, CommandID: call.CommandID, Cycle: 1}, Reason: TurnReasonStructural,
 		HostData: agentschema.CloneHostData(transcript.HostData), Compaction: agenthistory.CompactionStatePointer(current, present),
 	})
 	if err != nil {
 		return preparedCompaction{}, err
 	}
-	if prepared.definition.Compaction == nil {
+	if prep.definition.Compaction == nil {
 		return preparedCompaction{}, agentschema.ErrCapabilityUnsupported
 	}
-	if transcript.Archive != nil && (expandArchive || len(current.Summary) > prepared.definition.Compaction.SummaryLimitBytes()) {
+	if transcript.Archive != nil && (expandArchive || len(current.Summary) > prep.definition.Compaction.SummaryLimitBytes()) {
 		if transcript, err = expandCanonicalArchive(ctx, call.History, transcript); err != nil {
 			return preparedCompaction{}, err
 		}
@@ -86,12 +83,12 @@ func (engine *Engine) prepareCompactionCall(ctx context.Context, call Compaction
 			return preparedCompaction{}, err
 		}
 	}
-	prepared.contextState = agenthistory.CloneContextStateSnapshot(transcript.ContextState)
-	prepared.archive, prepared.historyHead = transcript.Archive, transcript.HistoryHead
-	if prepared.elision, err = agenthistory.ElisionStateFrom(call.Capabilities); err != nil {
+	prep.state.ContextState = agenthistory.CloneContextStateSnapshot(transcript.ContextState)
+	prep.state.Archive, prep.state.HistoryHead = transcript.Archive, transcript.HistoryHead
+	if prep.elision, err = agenthistory.ElisionStateFrom(call.Capabilities); err != nil {
 		return preparedCompaction{}, err
 	}
-	return preparedCompaction{prepared: prepared, transcript: transcript, state: state, current: current, present: present, storageRev: storageRev}, nil
+	return preparedCompaction{prep, transcript, state, current, present, hist.compStorage.Revision}, nil
 }
 
 func (engine *Engine) Compact(ctx context.Context, call CompactionCall, req agentcompaction.CompactionRequest, onStarted func(id string)) (CompactionOutcome, error) {
@@ -103,14 +100,16 @@ func (engine *Engine) Compact(ctx context.Context, call CompactionCall, req agen
 		req.ExpectedRevision != 0 && (!prep.present || prep.current.Revision != req.ExpectedRevision) {
 		return CompactionOutcome{}, agentschema.ErrDefinitionMismatch
 	}
-	if prep.current.ID == compactionID(call.OperationID) && !prep.current.Removed {
+	cpID := "compaction-" + call.OperationID
+	if prep.current.ID == cpID && !prep.current.Removed {
 		return CompactionOutcome{State: prep.state, Record: prep.current}, nil
 	}
 	forkCtx, err := contextWithProviderCacheKey(ctx, engine.key, engine.cacheKeys)
 	if err != nil {
 		return CompactionOutcome{}, err
 	}
-	modelSnap, err := prepareStructuralCompactionSnapshot(forkCtx, prep.prepared, call.Session, structuralDefinitionRun(call.CommandID), prep.transcript.Messages, prep.current, prep.present)
+	structRun := agentschema.RunView{ID: call.CommandID, CommandID: call.CommandID, Cycle: 1}
+	modelSnap, err := prepareStructuralCompactionSnapshot(forkCtx, prep.prepared, call.Session, structRun, prep.transcript.Messages, prep.current, prep.present)
 	if err != nil {
 		return CompactionOutcome{}, err
 	}
@@ -120,15 +119,15 @@ func (engine *Engine) Compact(ctx context.Context, call CompactionCall, req agen
 	buildAfter := func(next agenthistory.CompactionRecord) (*agentmodel.ModelRequestSnapshot, error) {
 		nextPrep := prep.prepared
 		if err := rematerializeDefinitionContext(ctx, PrepareRequest{
-			Session: call.Session, Run: structuralDefinitionRun(call.CommandID), Reason: TurnReasonStructural,
-			DefinitionKey: prep.prepared.definitionKey, BehaviorKey: prep.prepared.behaviorKey,
+			Session: call.Session, Run: structRun, Reason: TurnReasonStructural,
+			DefinitionKey: prep.prepared.state.DefinitionKey, BehaviorKey: prep.prepared.state.BehaviorKey,
 			HostData: agentschema.CloneHostData(prep.transcript.HostData), Compaction: agenthistory.CompactionStatePointer(next, true),
 		}, &nextPrep); err != nil {
 			return nil, err
 		}
-		return prepareStructuralCompactionSnapshot(forkCtx, nextPrep, call.Session, structuralDefinitionRun(call.CommandID), prep.transcript.Messages, next, true)
+		return prepareStructuralCompactionSnapshot(forkCtx, nextPrep, call.Session, structRun, prep.transcript.Messages, next, true)
 	}
-	ctxMsgs, err := agenthistory.ElisionForHistory(prep.prepared.elision, prep.current, prep.present).ProjectArchive(prep.transcript.Messages, prep.prepared.archive)
+	ctxMsgs, err := agenthistory.ElisionForHistory(prep.prepared.elision, prep.current, prep.present).ProjectArchive(prep.transcript.Messages, prep.prepared.state.Archive)
 	if err != nil {
 		return CompactionOutcome{}, err
 	}
@@ -138,18 +137,16 @@ func (engine *Engine) Compact(ctx context.Context, call CompactionCall, req agen
 	run := agentschema.RunView{ID: call.OperationID, CommandID: call.CommandID, Cycle: 1}
 	next, changed, _, err := executeCompaction(
 		ctx, prep.prepared, call.Session, run, prep.transcript.Messages, ctxMsgs,
-		prep.current, prep.present, prep.storageRev, req, compactionID(call.OperationID), modelSnap, buildAfter, nil, nil,
+		prep.current, prep.present, prep.storageRev, req, cpID, modelSnap, buildAfter, nil, nil,
 	)
 	if err != nil {
 		return CompactionOutcome{}, err
 	}
 	outcome := CompactionOutcome{State: prep.state, Record: next, Changed: changed}
 	if changed {
-		if outcome.CompactionState, err = json.Marshal(next); err != nil {
-			return CompactionOutcome{}, err
-		}
+		outcome.CompactionState, err = json.Marshal(next)
 	}
-	return outcome, nil
+	return outcome, err
 }
 
 func (engine *Engine) RemoveCompaction(ctx context.Context, call CompactionCall, req agentcompaction.CompactionRemoveRequest, onStarted func(id string)) (CompactionOutcome, error) {
@@ -172,54 +169,58 @@ func (engine *Engine) RemoveCompaction(ctx context.Context, call CompactionCall,
 	prep.current.Revision++
 	prep.current.Removed = true
 	encoded, err := json.Marshal(prep.current)
-	if err != nil {
-		return CompactionOutcome{}, err
-	}
-	return CompactionOutcome{State: prep.state, CompactionState: encoded, Record: prep.current, Changed: true}, nil
-}
-
-func structuralDefinitionRun(commandID string) agentschema.RunView {
-	return agentschema.RunView{ID: commandID, CommandID: commandID, Cycle: 1}
+	return CompactionOutcome{State: prep.state, CompactionState: encoded, Record: prep.current, Changed: true}, err
 }
 
 func contextWithProviderCacheKey(ctx context.Context, key agentsession.Key, generate agentschema.CacheKeyGenerator) (context.Context, error) {
 	if generate == nil {
-		generate = defaultCacheKey
+		generate = func(k agentsession.Key) (string, error) {
+			canonical, err := agentsession.CanonicalKey(k)
+			if err != nil {
+				return "", err
+			}
+			digest, err := agentschema.HashCanonical(struct {
+				Version uint16
+				Session string
+			}{1, canonical})
+			if err != nil {
+				return "", err
+			}
+			return "agent-" + digest[:32], nil
+		}
 	}
 	ck, err := generate(key)
 	if err != nil {
 		return nil, fmt.Errorf("derive Agent provider Cache Key: %w", err)
 	}
-	ck = strings.TrimSpace(ck)
-	if ck == "" || len(ck) > 256 {
+	if ck = strings.TrimSpace(ck); ck == "" || len(ck) > 256 {
 		return nil, errors.New("Agent provider Cache Key is empty or exceeds 256 bytes")
 	}
 	return agentmodel.ContextWithSessionKey(ctx, ck), nil
 }
 
 func prepareStructuralCompactionSnapshot(ctx context.Context, prep preparedDefinition, session agentschema.SessionView, run agentschema.RunView, raw []*agentschema.Message, comp agenthistory.CompactionRecord, compPresent bool) (*agentmodel.ModelRequestSnapshot, error) {
-	stateMsgs, nextCS, err := prep.archive.AdvanceContextState(raw, prep.fragments, prep.contextState, comp, compPresent)
+	stateMsgs, nextCS, err := prep.state.Archive.AdvanceContextState(raw, prep.fragments, prep.state.ContextState, comp, compPresent)
 	if err != nil {
 		return nil, err
 	}
-	prep.contextState = nextCS
+	prep.state.ContextState = nextCS
 	raw = append(agentschema.CloneMessages(raw), agentschema.CloneMessages(stateMsgs)...)
-	effective, err := prep.archive.EffectiveHistoryMessages(raw, prep.elision, comp, compPresent, prep.definition.Compaction.SummaryLimitBytes())
+	effective, err := prep.state.Archive.EffectiveHistoryMessages(raw, prep.elision, comp, compPresent, prep.definition.Compaction.SummaryLimitBytes())
 	visible := err == nil
 	if err != nil {
 		if !errors.Is(err, agentschema.ErrContextLimit) {
 			return nil, err
 		}
-		if effective, err = agenthistory.ElisionForHistory(prep.elision, comp, compPresent).ProjectArchive(raw, prep.archive); err != nil {
+		if effective, err = agenthistory.ElisionForHistory(prep.elision, comp, compPresent).ProjectArchive(raw, prep.state.Archive); err != nil {
 			return nil, err
 		}
 	}
-	msgs := append(leadingContextMessages(prep.fragments), effective...)
 	prefix := stableContextPrefixMessages(prep.fragments, comp, compPresent)
 	if !visible && compPresent && !comp.Removed && comp.ReplacementFrom == 0 {
 		prefix--
 	}
-	return prepareDefinitionModelRequest(ctx, prep, session, run, msgs, prefix)
+	return prepareDefinitionModelRequest(ctx, prep, session, run, append(leadingContextMessages(prep.fragments), effective...), prefix)
 }
 
 func executeCompaction(
@@ -236,15 +237,15 @@ func executeCompaction(
 		req.ExpectedRevision != 0 && (!present || current.Revision != req.ExpectedRevision) {
 		return agenthistory.CompactionRecord{}, false, agenthistory.CompactionMetrics{}, agentschema.ErrDefinitionMismatch
 	}
-	summaryLimit := prep.definition.Compaction.SummaryLimitBytes()
-	if len(contextMessages) != len(messages) || present && current.ReplacementTo > prep.archive.Count(messages) {
+	summaryLimit, archive := prep.definition.Compaction.SummaryLimitBytes(), prep.state.Archive
+	if len(contextMessages) != len(messages) || present && current.ReplacementTo > archive.Count(messages) {
 		return agenthistory.CompactionRecord{}, false, agenthistory.CompactionMetrics{}, errors.New("Compaction runtime source does not match journal coverage")
 	}
 	var err error
 	if contextMessages, err = agentschema.ResolveMessageAttachmentPaths(prep.definition.AttachmentRoot, contextMessages); err != nil {
 		return agenthistory.CompactionRecord{}, false, agenthistory.CompactionMetrics{}, err
 	}
-	groups, ends, retainedBytes := prep.archive.CompactionGroups(messages, contextMessages, current, present)
+	groups, ends, retainedBytes := archive.CompactionGroups(messages, contextMessages, current, present)
 	base := agenthistory.CompactionRecord{Version: 2, ID: checkpointID, Revision: max(uint64(1), revisionBase+1), CreatedAt: time.Now().UTC()}
 	if present {
 		base.Revision = max(base.Revision, current.Revision+1)
@@ -255,8 +256,8 @@ func executeCompaction(
 	recordThrough := func(end int) agenthistory.CompactionRecord {
 		next := base
 		next.ReplacementTo = end
-		if prep.activeModelUser != nil && prep.activeUserIndex >= next.ReplacementFrom && prep.activeUserIndex < end {
-			idx := prep.activeUserIndex
+		if prep.state.ActiveModelUser != nil && prep.state.ActiveUserIndex >= next.ReplacementFrom && prep.state.ActiveUserIndex < end {
+			idx := prep.state.ActiveUserIndex
 			next.RetainedUserFrom = &idx
 		}
 		return next
@@ -268,7 +269,7 @@ func executeCompaction(
 				return agentmodel.InputSize{}, errors.New("Compaction estimate requires an eligible group prefix and request projection")
 			}
 			next := recordThrough(ends[count-1])
-			next.Summary = agenthistory.MergeProtectedReceiptContext("", current.Summary, compactionReceiptMessages(contextMessages[prep.archive.Local(next.ReplacementFrom):prep.archive.Local(next.ReplacementTo)], modelSnap), summaryLimit)
+			next.Summary = agenthistory.MergeProtectedReceiptContext("", current.Summary, compactionReceiptMessages(contextMessages[archive.Local(next.ReplacementFrom):archive.Local(next.ReplacementTo)], modelSnap), summaryLimit)
 			after, err := buildAfter(next)
 			if err != nil {
 				return agentmodel.InputSize{}, err
@@ -296,10 +297,10 @@ func executeCompaction(
 		}
 		return current, false, plan.Metrics, nil
 	}
-	if plan.Action != agenthistory.CompactionCreate || plan.SourceFrom < 0 || plan.SourceTo <= plan.SourceFrom || plan.SourceTo > prep.archive.Count(messages) {
+	if plan.Action != agenthistory.CompactionCreate || plan.SourceFrom < 0 || plan.SourceTo <= plan.SourceFrom || plan.SourceTo > archive.Count(messages) {
 		return agenthistory.CompactionRecord{}, false, plan.Metrics, errors.New("Compaction Manager returned an invalid source range")
 	}
-	wantHash, err := agentschema.HashCanonical(messages[prep.archive.Local(plan.SourceFrom):prep.archive.Local(plan.SourceTo)])
+	wantHash, err := agentschema.HashCanonical(messages[archive.Local(plan.SourceFrom):archive.Local(plan.SourceTo)])
 	if err != nil {
 		return agenthistory.CompactionRecord{}, false, plan.Metrics, err
 	}
@@ -309,16 +310,16 @@ func executeCompaction(
 		}
 	}
 	cp, err := prep.definition.Compaction.Compact(ctx, agentcompaction.CompactionCompactRequest{
-		Session: session, Run: run, Messages: prep.archive.CompactionIncrementalSource(contextMessages, plan, current, present, summaryLimit),
+		Session: session, Run: run, Messages: archive.CompactionIncrementalSource(contextMessages, plan, current, present, summaryLimit),
 		ModelSnapshot: modelSnap, Current: agenthistory.CompactionStatePointer(current, present),
 	})
-	if err != nil {
+	if err != nil || ctx.Err() != nil {
+		if err == nil {
+			err = ctx.Err()
+		}
 		return agenthistory.CompactionRecord{}, false, plan.Metrics, err
 	}
-	if err := ctx.Err(); err != nil {
-		return agenthistory.CompactionRecord{}, false, plan.Metrics, err
-	}
-	cp.Summary = strings.TrimSpace(agenthistory.MergeProtectedReceiptContext(cp.Summary, current.Summary, compactionReceiptMessages(contextMessages[prep.archive.Local(plan.SourceFrom):prep.archive.Local(plan.SourceTo)], modelSnap), summaryLimit))
+	cp.Summary = strings.TrimSpace(agenthistory.MergeProtectedReceiptContext(cp.Summary, current.Summary, compactionReceiptMessages(contextMessages[archive.Local(plan.SourceFrom):archive.Local(plan.SourceTo)], modelSnap), summaryLimit))
 	if cp.Summary == "" {
 		return agenthistory.CompactionRecord{}, false, plan.Metrics, errors.New("Compaction Manager returned an invalid checkpoint")
 	}
@@ -349,11 +350,10 @@ func executeCompaction(
 }
 
 func validateCompactionProjection(before, after *agentmodel.ModelRequestSnapshot, plan agenthistory.CompactionExecutionPlan) (agenthistory.CompactionMetrics, error) {
-	m := plan.Metrics
+	m, p := plan.Metrics, plan.Validation
 	if before == nil || after == nil {
 		return m, errors.New("Compaction validation requires exact before and after model request snapshots")
 	}
-	p := plan.Validation
 	if p.ReservedTokens < 0 || p.ContextWindowTokens < 0 || p.HardLimitBytes < 0 {
 		return m, errors.New("Compaction validation policy contains negative limits")
 	}
@@ -412,55 +412,21 @@ func stableSnapshotTokens(snap *agentmodel.ModelRequestSnapshot) (int, error) {
 	return size.Tokens, err
 }
 
-func compactionID(op string) string { return "compaction-" + op }
-
-func (engine *Engine) prepareAutomaticCompaction(
-	ctx context.Context, req Request, prep preparedDefinition, messages, contextMessages []*agentschema.Message,
-	modelSnap *agentmodel.ModelRequestSnapshot, current agenthistory.CompactionRecord, present bool, storage agenthistory.CompactionRecord,
-	buildAfter func(agenthistory.CompactionRecord) (*agentmodel.ModelRequestSnapshot, error), emit EventSink,
-) (agenthistory.CompactionRecord, bool, bool, agenthistory.CompactionMetrics, error) {
-	if prep.definition.Compaction == nil {
-		return current, present, false, agenthistory.CompactionMetrics{}, nil
-	}
-	cpID := fmt.Sprintf("compaction-%s-%d-%d", req.Snapshot.OperationID, req.Snapshot.Cycle, max(current.Revision, storage.Revision)+1)
-	next, changed, metrics, err := executeCompaction(
-		ctx, prep, agentschema.SessionView{Key: engine.key, Revision: req.Snapshot.ContextCursor}, runViewForTurn(req.Snapshot),
-		messages, contextMessages, current, present, storage.Revision, agentcompaction.CompactionRequest{}, cpID, modelSnap, buildAfter,
-		func(reason string, m agenthistory.CompactionMetrics) error {
-			if reason != "degraded_no_progress_latch" {
-				return nil
-			}
-			return emit(LiveEvent{Payload: agentevent.CompactionSkipped{ID: cpID, Reason: reason, Automatic: true, Metrics: m}})
-		},
-		func(m agenthistory.CompactionMetrics) error {
-			return emit(LiveEvent{Payload: agentevent.CompactionStarted{ID: cpID, Automatic: true, Metrics: m}})
-		},
-	)
-	if err != nil {
-		return agenthistory.CompactionRecord{}, false, false, metrics, err
-	}
-	if !changed {
-		return current, present, false, metrics, nil
-	}
-	return next, true, true, metrics, nil
-}
-
 func automaticCompactionFingerprint(prep preparedDefinition, cur agenthistory.CompactionRecord, present bool, snap *agentmodel.ModelRequestSnapshot) (string, error) {
 	if snap == nil {
 		return "", errors.New("automatic Compaction requires a final model request snapshot")
 	}
 	fp, gen := agenthistory.CompactionCandidateIdentity(snap.Messages())
 	return agentschema.HashCanonical(struct {
-		Model                agentschema.CapabilityIdentity
-		Manager              agentschema.CapabilityIdentity
+		Model, Manager       agentschema.CapabilityIdentity
 		PrefixFingerprint    string
 		Options              *agentmodel.Options
 		Compaction           *agenthistory.CompactionState
 		CandidateFingerprint string
 		CandidateGeneration  uint64
 		ClearRevision        uint64
-	}{prep.definition.ModelIdentity, prep.definition.Compaction.Identity(), prep.prefixFingerprint, snap.ResolvedOptions(),
-		agenthistory.CompactionStatePointer(cur, present), fp, gen, prep.clearRevision})
+	}{prep.definition.ModelIdentity, prep.definition.Compaction.Identity(), prep.state.PrefixFingerprint, snap.ResolvedOptions(),
+		agenthistory.CompactionStatePointer(cur, present), fp, gen, prep.state.ClearRevision})
 }
 
 func compactionHealthStateFrom(states map[string]json.RawMessage) (compactionHealthState, bool, error) {
@@ -476,18 +442,6 @@ func compactionHealthStateFrom(states map[string]json.RawMessage) (compactionHea
 		return compactionHealthState{}, false, errors.New("durable Compaction health state is invalid")
 	}
 	return h, true, nil
-}
-
-func nextCompactionHealth(prev compactionHealthState, present bool, fp string, failure error) compactionHealthState {
-	n := 1
-	if present && prev.Fingerprint == fp {
-		n = prev.ConsecutiveFailures + 1
-	}
-	reason := strings.TrimSpace(failure.Error())
-	if len(reason) > 512 {
-		reason = reason[:512]
-	}
-	return compactionHealthState{Fingerprint: fp, ConsecutiveFailures: n, FailureCode: reason}
 }
 
 func compactionReceiptMessages(source []*agentschema.Message, snap *agentmodel.ModelRequestSnapshot) []*agentschema.Message {
@@ -506,21 +460,6 @@ func compactionReceiptMessages(source []*agentschema.Message, snap *agentmodel.M
 		}
 	}
 	return res
-}
-
-func defaultCacheKey(key agentsession.Key) (string, error) {
-	canonical, err := agentsession.CanonicalKey(key)
-	if err != nil {
-		return "", err
-	}
-	digest, err := agentschema.HashCanonical(struct {
-		Version uint16
-		Session string
-	}{1, canonical})
-	if err != nil {
-		return "", err
-	}
-	return "agent-" + digest[:32], nil
 }
 
 // --- Tool-output elision ---
@@ -547,7 +486,8 @@ func prepareElision(
 	if pressure < int(float64(policy.ContextWindowTokens)*policy.TriggerRatio) {
 		return prep.elision, nil, nil
 	}
-	projected, err := agenthistory.ElisionForHistory(prep.elision, comp, compPresent).ProjectArchive(raw, prep.archive)
+	archive := prep.state.Archive
+	projected, err := agenthistory.ElisionForHistory(prep.elision, comp, compPresent).ProjectArchive(raw, archive)
 	if err != nil {
 		return agenthistory.ElisionRecord{}, nil, err
 	}
@@ -560,14 +500,14 @@ func prepareElision(
 	}
 	start := 0
 	if compPresent && !comp.Removed {
-		start = prep.archive.Local(comp.ReplacementTo)
+		start = archive.Local(comp.ReplacementTo)
 	}
-	next := agenthistory.ElisionRecord{Version: 1, Revision: prep.elision.Revision + 1, ClearRevision: prep.clearRevision}
+	next := agenthistory.ElisionRecord{Version: 1, Revision: prep.elision.Revision + 1, ClearRevision: prep.state.ClearRevision}
 	selected := make(map[int]bool)
 	for _, rep := range prep.elision.Replacements {
-		if prep.archive.Local(rep.MessageIndex) >= start && prep.archive.Contains(rep.MessageIndex) {
+		if archive.Local(rep.MessageIndex) >= start && archive.Contains(rep.MessageIndex) {
 			next.Replacements = append(next.Replacements, rep)
-			selected[prep.archive.Local(rep.MessageIndex)] = true
+			selected[archive.Local(rep.MessageIndex)] = true
 		}
 	}
 	prevCount := len(next.Replacements)
@@ -581,8 +521,7 @@ func prepareElision(
 		if from < start {
 			break
 		}
-		calls := make(map[string]agentschema.ToolCall)
-		eligible := true
+		calls, eligible := make(map[string]agentschema.ToolCall), true
 		for _, m := range raw[from:to] {
 			if m == nil {
 				continue
@@ -604,7 +543,7 @@ func prepareElision(
 				continue
 			}
 			if gain := agentmodel.EstimateTextTokens(projected[i].Content) - agentmodel.EstimateTextTokens(agenthistory.ElisionPlaceholder(m)); gain >= 256 {
-				next.Replacements = append(next.Replacements, agenthistory.ElisionReplacement{MessageIndex: prep.archive.Raw(i)})
+				next.Replacements = append(next.Replacements, agenthistory.ElisionReplacement{MessageIndex: archive.Raw(i)})
 				selected[i] = true
 				saved += gain
 			}
@@ -651,28 +590,21 @@ func prepareElision(
 }
 
 func elisionRecoveryAvailable(msg *agentschema.Message, call agentschema.ToolCall, prep preparedDefinition) bool {
-	res := msg.ToolResult
-	kind := res.ContextHints.Recovery.Kind
-	origReadOnly := false
-	for _, d := range prep.toolSnapshots {
-		if d.Info != nil && d.Info.Name == call.Function.Name {
-			origReadOnly = d.Descriptor.Recovery == agenttool.ToolRecoveryReadOnly && d.Descriptor.MutationScope == agenttool.ToolMutationNone
-			break
-		}
-	}
+	res, kind := msg.ToolResult, msg.ToolResult.ContextHints.Recovery.Kind
+	origReadOnly, hasArtifactReader := false, false
 	for _, d := range prep.toolSnapshots {
 		if d.Info == nil {
 			continue
 		}
-		desc := d.Descriptor
-		if kind == agentschema.ToolResultRecoveryArtifact {
-			if desc.ResultRecoveryKind == agentschema.ToolResultRecoveryRead && desc.Recovery == agenttool.ToolRecoveryReadOnly &&
-				(origReadOnly || res.ProtectedReceipt != nil && res.ProtectedReceipt.Outcome != "") {
+		if d.Info.Name == call.Function.Name {
+			origReadOnly = d.Descriptor.Recovery == agenttool.ToolRecoveryReadOnly && d.Descriptor.MutationScope == agenttool.ToolMutationNone
+			if kind != agentschema.ToolResultRecoveryArtifact && d.Descriptor.ResultRecoveryKind == kind && origReadOnly {
 				return true
 			}
-		} else if d.Info.Name == call.Function.Name && desc.ResultRecoveryKind == kind && origReadOnly {
-			return true
+		}
+		if kind == agentschema.ToolResultRecoveryArtifact && d.Descriptor.ResultRecoveryKind == agentschema.ToolResultRecoveryRead && d.Descriptor.Recovery == agenttool.ToolRecoveryReadOnly {
+			hasArtifactReader = true
 		}
 	}
-	return false
+	return hasArtifactReader && (origReadOnly || res.ProtectedReceipt != nil && res.ProtectedReceipt.Outcome != "")
 }

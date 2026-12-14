@@ -8,7 +8,9 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 
+	agentcompaction "github.com/alfredxw/denova/agent/context/compaction"
 	agenthistory "github.com/alfredxw/denova/agent/context/history"
 	agentexecution "github.com/alfredxw/denova/agent/engine/execution"
 	agentgoal "github.com/alfredxw/denova/agent/engine/goal"
@@ -87,12 +89,10 @@ func New(config Config) (*Engine, error) {
 }
 
 type decodedHistoryState struct {
-	transcript   engineTranscript
-	clearState   agenthistory.ClearState
-	clearPresent bool
-	comp         agenthistory.CompactionRecord
-	compPresent  bool
-	compStorage  agenthistory.CompactionRecord
+	transcript                engineTranscript
+	clearState                agenthistory.ClearState
+	clearPresent, compPresent bool
+	comp, compStorage         agenthistory.CompactionRecord
 }
 
 func decodeHistoryState(rawState json.RawMessage, caps map[string]json.RawMessage, applyClear bool) (decodedHistoryState, error) {
@@ -101,13 +101,13 @@ func decodeHistoryState(rawState json.RawMessage, caps map[string]json.RawMessag
 	if out.transcript, err = decodeEngineTranscript(rawState); err != nil {
 		return out, err
 	}
-	if applyClear {
-		out.clearState, out.clearPresent, err = applyClearToTranscript(&out.transcript, caps)
-	} else {
-		out.clearState, out.clearPresent, err = agenthistory.ClearStateFrom(caps)
-	}
-	if err != nil {
+	if out.clearState, out.clearPresent, err = agenthistory.ClearStateFrom(caps); err != nil {
 		return out, err
+	}
+	if applyClear && out.clearPresent && out.clearState.Revision > out.transcript.ClearRevision {
+		out.transcript.Messages, out.transcript.Archive = nil, nil
+		out.transcript.ContextState = agenthistory.ContextStateSnapshot{}
+		out.transcript.ClearRevision = out.clearState.Revision
 	}
 	var storagePresent bool
 	if out.compStorage, storagePresent, err = agenthistory.CompactionStateFrom(caps); err != nil {
@@ -115,6 +115,57 @@ func decodeHistoryState(rawState json.RawMessage, caps map[string]json.RawMessag
 	}
 	out.comp, out.compPresent = agenthistory.ClearCompaction(out.compStorage, storagePresent, out.clearState, out.clearPresent)
 	return out, nil
+}
+
+// cycleRun holds mutable execution state for one Engine.Run invocation.
+type cycleRun struct {
+	engine                           *Engine
+	req                              Request
+	input                            agentschema.Input
+	prep                             preparedDefinition
+	prepReq                          PrepareRequest
+	transcript, baseTranscript       []*agentschema.Message
+	activeModelUser                  *agentschema.Message
+	activeUserIndex, pendingToolIdx  int
+	comp, compStorage                agenthistory.CompactionRecord
+	compPresent                      bool
+	clearState                       agenthistory.ClearState
+	clearPresent                     bool
+	final                            *agentschema.Message
+	finalModelRequest                *agentmodel.ModelRequestSnapshot
+	emit                             EventSink
+}
+
+func (engine *Engine) sessionView(snap TurnSnapshot) agentschema.SessionView {
+	return agentschema.SessionView{Key: engine.key, Revision: snap.ContextCursor}
+}
+
+func (r *cycleRun) controlledTranscript() []*agentschema.Message {
+	if r.pendingToolIdx >= 0 {
+		return agentschema.CloneMessages(r.transcript[:r.pendingToolIdx+1])
+	}
+	return agentschema.CloneMessages(r.transcript)
+}
+
+func (r *cycleRun) emitActive(ids []string) error {
+	cp, err := r.prep.encodeActive(r.transcript, r.activeModelUser, r.activeUserIndex)
+	if err != nil {
+		return err
+	}
+	return r.emit(TranscriptUpdated{State: cp, TaskCompletionIDs: ids})
+}
+
+func (r *cycleRun) commitAndEmit(ctx context.Context, msgs []*agentschema.Message, ids []string) error {
+	seq := r.prep.state.ContextSequence
+	r.prep.state.ContextSequence++
+	cp, err := r.prep.encodeActive(r.transcript, r.activeModelUser, r.activeUserIndex)
+	if err != nil {
+		return err
+	}
+	if err := r.engine.commitCanonicalContext(ctx, r.req, r.prep.definition.Canonical, seq, msgs, TranscriptUpdated{State: cp}); err != nil {
+		return err
+	}
+	return r.emit(TranscriptUpdated{State: cp, TaskCompletionIDs: ids})
 }
 
 func (engine *Engine) Run(ctx context.Context, request Request, emit EventSink) (result Result, resultErr error) {
@@ -150,9 +201,9 @@ func (engine *Engine) Run(ctx context.Context, request Request, emit EventSink) 
 	if err != nil {
 		return Result{}, err
 	}
-	state, clearState, clearPresent := hist.transcript, hist.clearState, hist.clearPresent
-	comp, compPresent, compStorage := hist.comp, hist.compPresent, hist.compStorage
-	continuingInput := state.ownsDefinition(request.Snapshot) && state.ActiveModelUser != nil
+	state := hist.transcript
+	sameCycle := state.ownsDefinition(request.Snapshot)
+	continuingInput := sameCycle && state.ActiveModelUser != nil
 	controlTranscript := agentschema.CloneMessages(state.Messages)
 	if !continuingInput {
 		controlTranscript = append(controlTranscript, agentschema.UserMessageWithAttachments(strings.TrimSpace(input.Text), input.Attachments))
@@ -162,7 +213,7 @@ func (engine *Engine) Run(ctx context.Context, request Request, emit EventSink) 
 		var enc json.RawMessage
 		var cpErr error
 		if controlPrepared != nil {
-			enc, cpErr = encodeEngineTranscript(*controlPrepared, controlTranscript)
+			enc, cpErr = controlPrepared.encode(controlTranscript, nil, 0)
 		} else {
 			interrupted := state
 			interrupted.Messages, interrupted.HostData = agentschema.CloneMessages(controlTranscript), agentschema.CloneHostData(input.HostData)
@@ -177,8 +228,7 @@ func (engine *Engine) Run(ctx context.Context, request Request, emit EventSink) 
 	if err != nil {
 		return Result{}, err
 	}
-	sameCycle := state.ownsDefinition(request.Snapshot)
-	prepReq := engine.prepareRequest(request.Snapshot, input, reason, state, agenthistory.CompactionStatePointer(comp, compPresent))
+	prepReq := engine.prepareRequest(request.Snapshot, input, reason, state, agenthistory.CompactionStatePointer(hist.comp, hist.compPresent))
 	if !sameCycle {
 		prepReq.DefinitionKey, prepReq.BehaviorKey = "", ""
 	}
@@ -187,28 +237,33 @@ func (engine *Engine) Run(ctx context.Context, request Request, emit EventSink) 
 		return Result{}, err
 	}
 	if sameCycle {
-		prepared.contextSequence, prepared.lastResponseOrdinal = state.ContextSequence, state.LastResponseOrdinal
-		prepared.activeModelUser, prepared.activeUserIndex = agentschema.CloneMessage(state.ActiveModelUser), state.ActiveUserIndex
+		prepared.state.ContextSequence, prepared.state.LastResponseOrdinal = state.ContextSequence, state.LastResponseOrdinal
+		prepared.state.ActiveModelUser, prepared.state.ActiveUserIndex = agentschema.CloneMessage(state.ActiveModelUser), state.ActiveUserIndex
 	}
-	prepared.hostData, prepared.clearRevision = agentschema.CloneHostData(input.HostData), state.ClearRevision
-	prepared.contextState = agenthistory.CloneContextStateSnapshot(state.ContextState)
-	prepared.archive, prepared.historyHead = state.Archive, state.HistoryHead
+	prepared.state.HostData, prepared.state.ClearRevision = agentschema.CloneHostData(input.HostData), state.ClearRevision
+	prepared.state.ContextState = agenthistory.CloneContextStateSnapshot(state.ContextState)
+	prepared.state.Archive, prepared.state.HistoryHead = state.Archive, state.HistoryHead
 	if prepared.elision, err = agenthistory.ElisionStateFrom(request.Snapshot.Capabilities); err != nil {
 		return Result{}, err
 	}
-	prepared.definitionOperationID, prepared.definitionCommandID, prepared.definitionCycle = request.Snapshot.OperationID, request.Snapshot.CommandID, request.Snapshot.Cycle
-	prepared.preparationStage = enginePreparationBase
+	prepared.state.DefinitionOperationID, prepared.state.DefinitionCommandID, prepared.state.DefinitionCycle = request.Snapshot.OperationID, request.Snapshot.CommandID, request.Snapshot.Cycle
+	prepared.state.PreparationStage = enginePreparationBase
 	resumeMaterialized := sameCycle && state.PreparationStage == enginePreparationMaterialized
 	if sameCycle {
 		if err := checkDefinitionIdentity(state, prepared); err != nil {
 			return Result{}, err
 		}
 	}
+	emitState := func(label string) error {
+		cp, err := prepared.encode(state.Messages, prepared.state.ActiveModelUser, prepared.state.ActiveUserIndex)
+		if err != nil {
+			return fmt.Errorf("encode %s Agent transcript: %w", label, err)
+		}
+		return emit(TranscriptUpdated{State: cp})
+	}
 	if !resumeMaterialized {
 		controlPrepared = &prepared
-		if cp, err := encodeEngineTranscriptState(prepared, state.Messages, prepared.activeModelUser, prepared.activeUserIndex); err != nil {
-			return Result{}, fmt.Errorf("encode pre-commit Agent transcript: %w", err)
-		} else if err := emit(TranscriptUpdated{State: cp}); err != nil {
+		if err := emitState("pre-commit"); err != nil {
 			return Result{}, err
 		}
 	}
@@ -232,11 +287,9 @@ func (engine *Engine) Run(ctx context.Context, request Request, emit EventSink) 
 	if sameCycle && state.PreparationStage == enginePreparationMaterialized && state.MaterializedFingerprint != matFP {
 		return Result{}, fmt.Errorf("%w: materialized Definition changed", agentschema.ErrDefinitionMismatch)
 	}
-	prepared.materializedFingerprint, prepared.preparationStage = matFP, enginePreparationMaterialized
+	prepared.state.MaterializedFingerprint, prepared.state.PreparationStage = matFP, enginePreparationMaterialized
 	controlPrepared = &prepared
-	if cp, err := encodeEngineTranscriptState(prepared, state.Messages, prepared.activeModelUser, prepared.activeUserIndex); err != nil {
-		return Result{}, fmt.Errorf("encode materialized Agent transcript: %w", err)
-	} else if err := emit(TranscriptUpdated{State: cp}); err != nil {
+	if err := emitState("materialized"); err != nil {
 		return Result{}, err
 	}
 	if continuingInput {
@@ -257,7 +310,7 @@ func (engine *Engine) Run(ctx context.Context, request Request, emit EventSink) 
 				if len(state.Messages) > 0 && state.Messages[len(state.Messages)-1] != nil && state.Messages[len(state.Messages)-1].Role == agentschema.ToolRole {
 					mode, commitWindow = commitOutputToolCompleted, agentschema.CloneMessages(state.Messages)
 				}
-				committed, err := engine.commitCanonicalOutput(ctx, request, final, commitWindow, prepared.archive.Local(state.ActiveUserIndex), prepared.definition.Canonical, mode)
+				committed, err := engine.commitCanonicalOutput(ctx, request, final, commitWindow, prepared.state.Archive.Local(state.ActiveUserIndex), prepared.definition.Canonical, mode)
 				if err != nil {
 					return Result{}, err
 				}
@@ -272,16 +325,16 @@ func (engine *Engine) Run(ctx context.Context, request Request, emit EventSink) 
 		}
 	}
 	request.Snapshot.State = nil
-	stateMessages, nextCS, err := prepared.archive.AdvanceContextState(state.Messages, prepared.fragments, prepared.contextState, comp, compPresent)
+	stateMessages, nextCS, err := prepared.state.Archive.AdvanceContextState(state.Messages, prepared.fragments, prepared.state.ContextState, hist.comp, hist.compPresent)
 	if err != nil {
 		return Result{}, err
 	}
-	prepared.contextState = nextCS
+	prepared.state.ContextState = nextCS
 	cycleStateTranscript := append(agentschema.CloneMessages(state.Messages), agentschema.CloneMessages(stateMessages)...)
 	if len(stateMessages) > 0 {
-		seq := prepared.contextSequence
-		prepared.contextSequence++
-		cp, err := encodeEngineTranscriptState(prepared, cycleStateTranscript, prepared.activeModelUser, prepared.activeUserIndex)
+		seq := prepared.state.ContextSequence
+		prepared.state.ContextSequence++
+		cp, err := prepared.encode(cycleStateTranscript, prepared.state.ActiveModelUser, prepared.state.ActiveUserIndex)
 		if err != nil {
 			return Result{}, err
 		}
@@ -289,19 +342,15 @@ func (engine *Engine) Run(ctx context.Context, request Request, emit EventSink) 
 			return Result{}, err
 		}
 	}
-	summaryLimit := 0
-	if prepared.definition.Compaction != nil {
-		summaryLimit = prepared.definition.Compaction.SummaryLimitBytes()
-	}
-	effectiveTranscript, err := prepared.archive.EffectiveHistoryMessages(cycleStateTranscript, prepared.elision, comp, compPresent, summaryLimit)
+	effectiveTranscript, err := prepared.state.Archive.EffectiveHistoryMessages(cycleStateTranscript, prepared.elision, hist.comp, hist.compPresent, prepared.summaryLimit())
 	if err != nil {
 		return Result{}, err
 	}
-	activeUserIndex := prepared.archive.Count(cycleStateTranscript)
+	activeUserIndex := prepared.state.Archive.Count(cycleStateTranscript)
 	var resumedTail []*agentschema.Message
 	if continuingInput {
 		activeUserIndex = state.ActiveUserIndex
-		modelUserIndex := prepared.archive.CompactionMessageIndex(cycleStateTranscript, comp, compPresent, activeUserIndex)
+		modelUserIndex := prepared.state.Archive.CompactionMessageIndex(cycleStateTranscript, hist.comp, hist.compPresent, activeUserIndex)
 		if modelUserIndex < 0 || modelUserIndex >= len(effectiveTranscript) {
 			return Result{}, errors.New("active Agent input was removed from the recoverable context")
 		}
@@ -313,301 +362,122 @@ func (engine *Engine) Run(ctx context.Context, request Request, emit EventSink) 
 		return Result{}, err
 	}
 	modelMessages = append(modelMessages, resumedTail...)
-	prepared.activeModelUser, prepared.activeUserIndex = activeModelUser, activeUserIndex
-	stablePrefixMessages := stableContextPrefixMessages(prepared.fragments, comp, compPresent)
+	prepared.state.ActiveModelUser, prepared.state.ActiveUserIndex = activeModelUser, activeUserIndex
+	stablePrefixMessages := stableContextPrefixMessages(prepared.fragments, hist.comp, hist.compPresent)
 	baseTranscript := agentschema.CloneMessages(cycleStateTranscript)
 	if !continuingInput {
 		baseTranscript = append(baseTranscript, agentschema.UserMessageWithAttachments(strings.TrimSpace(input.Text), input.Attachments))
 	}
-	if cp, err := encodeActiveEngineTranscript(prepared, baseTranscript, activeModelUser, activeUserIndex); err != nil {
+	if cp, err := prepared.encodeActive(baseTranscript, activeModelUser, activeUserIndex); err != nil {
 		return Result{}, err
 	} else if err := emit(TranscriptUpdated{State: cp}); err != nil {
 		return Result{}, err
 	}
 	controlTranscript = agentschema.CloneMessages(baseTranscript)
-	permissionStage := &permissionMiddleware{
-		BaseMiddleware: &agentmiddleware.BaseMiddleware{},
-		policy:         agentpermission.EffectivePermissionPolicy(prepared.definition.Permission),
-		session:        agentschema.SessionView{Key: engine.key, Revision: request.Snapshot.ContextCursor},
-		run:            runViewForTurn(request.Snapshot),
-		attachments:    agentschema.AttachmentsFromMessages(modelMessages),
+	cr := &cycleRun{
+		engine: engine, req: request, input: input, prep: prepared, prepReq: prepReq,
+		transcript: agentschema.CloneMessages(baseTranscript), baseTranscript: baseTranscript,
+		activeModelUser: activeModelUser, activeUserIndex: activeUserIndex, pendingToolIdx: -1,
+		comp: hist.comp, compStorage: hist.compStorage, compPresent: hist.compPresent,
+		clearState: hist.clearState, clearPresent: hist.clearPresent, emit: emit,
 	}
-	transcript := agentschema.CloneMessages(baseTranscript)
-	pendingToolIdx := -1
-	controlledTranscript := func() []*agentschema.Message {
-		if pendingToolIdx >= 0 {
-			return agentschema.CloneMessages(transcript[:pendingToolIdx+1])
-		}
-		return agentschema.CloneMessages(transcript)
-	}
-	var finalModelRequest *agentmodel.ModelRequestSnapshot
-	gate, err := engine.buildModelCallGate(request, &prepared, &prepReq, input, &transcript, &baseTranscript, &activeModelUser, activeUserIndex,
-		&comp, &compPresent, &compStorage, clearState, clearPresent, controlledTranscript, &finalModelRequest, emit)
+	gate, err := cr.buildModelCallGate()
 	if err != nil {
 		return Result{}, err
 	}
-	loop, err := newPreparedDefinitionLoop(ctx, prepared, append([]agentmiddleware.Middleware(nil), prepared.definition.Middlewares...), permissionStage, gate)
+	perm := &permissionChecker{
+		policy:      agentpermission.EffectivePermissionPolicy(cr.prep.definition.Permission),
+		session:     engine.sessionView(request.Snapshot),
+		run:         runViewForTurn(request.Snapshot),
+		attachments: agentschema.AttachmentsFromMessages(modelMessages),
+	}
+	loop, err := newPreparedDefinitionLoop(ctx, cr.prep, append([]agentmiddleware.Middleware(nil), cr.prep.definition.Middlewares...), perm, gate)
 	if err != nil {
 		return Result{}, err
 	}
 	cancelCtrl := newLoopCancellation()
-	completion := &runCompletionControl{cancel: cancelCtrl}
-	interactions := newEngineInteractionClient(agentinteraction.EffectiveInteractionPolicy(prepared.definition.Interaction), emit)
+	var completionRequested atomic.Bool
+	interactions := newEngineInteractionClient(agentinteraction.EffectiveInteractionPolicy(cr.prep.definition.Interaction), emit)
 	acceptedCtrl := controls.bindLoop(cancelCtrl, interactions)
 	loopBound = true
 	state.Messages, controlTranscript, cycleStateTranscript, effectiveTranscript = nil, nil, nil, nil
-	if res, ctrlErr, handled := engine.settledControl(acceptedCtrl, nil, prepared, baseTranscript, emit); handled {
+	if res, ctrlErr, handled := engine.settledControl(acceptedCtrl, nil, cr.prep, cr.baseTranscript, emit); handled {
 		return res, ctrlErr
 	}
 	capabilities := newCapabilityStateClient(request.Snapshot.Capabilities, emit)
 	scope, _ := agentsession.CanonicalKey(engine.key)
 	loopCtx := agentexecution.ContextWithCapabilityState(ctx, capabilities)
 	loopCtx = agentinteraction.ContextWithInteractionClient(loopCtx, interactions)
-	loopCtx = agentexecution.ContextWithCompletionRequest(loopCtx, completion.requestCompletion)
+	loopCtx = agentexecution.ContextWithCompletionRequest(loopCtx, func() bool {
+		completionRequested.Store(true)
+		return cancelCtrl.request(cancelAfterTools)
+	})
 	loopCtx = agentexecution.ContextWithInvocationIdentity(loopCtx, agentexecution.InvocationIdentity{Scope: scope, OperationID: request.Snapshot.OperationID, Cycle: request.Snapshot.Cycle})
-	loopCtx = context.WithValue(loopCtx, agentexecution.ModelResponseSeedKey{}, prepared.lastResponseOrdinal)
+	loopCtx = context.WithValue(loopCtx, agentexecution.ModelResponseSeedKey{}, cr.prep.state.LastResponseOrdinal)
 	if loopCtx, err = contextWithProviderCacheKey(loopCtx, engine.key, engine.cacheKeys); err != nil {
 		return Result{}, err
 	}
-	var final *agentschema.Message
-	observer := engine.buildLoopObserver(ctx, request, loop.eventSource(), &prepared, &transcript, &activeModelUser, activeUserIndex, &pendingToolIdx, &final, emit)
 	loopErr := loop.run(loopCtx, &loopInput{
 		Messages: modelMessages, EnableStreaming: true, stablePrefixMessages: stablePrefixMessages, activeUserMessage: activeModelUser,
-	}, cancelCtrl, observer)
+	}, cancelCtrl, cr.buildLoopObserver(ctx, loop.eventSource()))
 	controls.stop()
+	if res, ctrlErr, handled := engine.settledControl(controls.kind(), controls.err(), cr.prep, cr.controlledTranscript(), emit); handled {
+		return res, ctrlErr
+	}
 	if loopErr != nil {
-		if res, ctrlErr, handled := engine.settledControl(controls.kind(), controls.err(), prepared, controlledTranscript(), emit); handled {
-			return res, ctrlErr
-		}
 		var cancelErr *cancelError
-		if !completion.requestedCompletion() || !errors.As(loopErr, &cancelErr) || cancelErr.Info == nil || cancelErr.Info.Mode&cancelAfterTools == 0 {
+		if !completionRequested.Load() || !errors.As(loopErr, &cancelErr) || cancelErr.mode&cancelAfterTools == 0 {
 			return Result{}, loopErr
 		}
 	}
-	if res, ctrlErr, handled := engine.settledControl(controls.kind(), controls.err(), prepared, controlledTranscript(), emit); handled {
-		return res, ctrlErr
-	}
-	outputMode := commitOutputAssistant
-	if completion.requestedCompletion() && final != nil && len(final.ToolCalls) != 0 {
-		final, outputMode = toolCompletedOutputSummary(transcript[len(baseTranscript):], final), commitOutputToolCompleted
+	outputMode, final := commitOutputAssistant, cr.final
+	if completionRequested.Load() && final != nil && len(final.ToolCalls) != 0 {
+		final, outputMode = toolCompletedOutputSummary(cr.transcript[len(cr.baseTranscript):], final), commitOutputToolCompleted
 	}
 	if final == nil || len(final.ToolCalls) != 0 {
 		return Result{}, errors.New("Agent modelToolLoop completed without a final assistant message")
 	}
-	committed, err := engine.commitCanonicalOutput(ctx, request, final, transcript, prepared.archive.Local(activeUserIndex), prepared.definition.Canonical, outputMode)
+	committed, err := engine.commitCanonicalOutput(ctx, request, final, cr.transcript, cr.prep.state.Archive.Local(activeUserIndex), cr.prep.definition.Canonical, outputMode)
 	if err != nil {
 		return Result{}, err
 	}
 	final = committed.output
 	if outputMode == commitOutputAssistant {
-		if len(transcript) == 0 || transcript[len(transcript)-1] == nil || transcript[len(transcript)-1].Role != agentschema.Assistant {
+		if len(cr.transcript) == 0 || cr.transcript[len(cr.transcript)-1] == nil || cr.transcript[len(cr.transcript)-1].Role != agentschema.Assistant {
 			return Result{}, errors.New("Agent transcript lost the final assistant message")
 		}
-		transcript[len(transcript)-1] = agentschema.CloneMessage(final)
+		cr.transcript[len(cr.transcript)-1] = agentschema.CloneMessage(final)
 	}
 	if committed.canonicalMessages != nil {
-		transcript = committed.canonicalMessages
+		cr.transcript = committed.canonicalMessages
 	}
-	return engine.finalizeOutput(ctx, request, input, prepared, capabilities, finalModelRequest, final, transcript, emit)
+	return engine.finalizeOutput(ctx, request, input, cr.prep, capabilities, cr.finalModelRequest, final, cr.transcript, emit)
 }
 
-func (engine *Engine) buildModelCallGate(
-	request Request, prepared *preparedDefinition, prepReq *PrepareRequest, input agentschema.Input,
-	transcript, baseTranscript *[]*agentschema.Message, activeModelUser **agentschema.Message, activeUserIndex int,
-	comp *agenthistory.CompactionRecord, compPresent *bool, compStorage *agenthistory.CompactionRecord,
-	clearState agenthistory.ClearState, clearPresent bool, controlledTranscript func() []*agentschema.Message,
-	finalModelRequest **agentmodel.ModelRequestSnapshot, emit EventSink,
-) (modelCallGate, error) {
+func (r *cycleRun) buildModelCallGate() (modelCallGate, error) {
 	var maintenance modelCallGate
-	if len(prepared.definition.Middlewares) != 0 || prepared.definition.Compaction != nil || prepared.definition.Elision != nil {
-		maintenance = func(gateCtx context.Context, call *modelCall, mc *modelStepContext) (*preparedModelCall, error) {
-			if metrics, ok := mc.TakeContextNormalization(); ok {
-				if err := emit(LiveEvent{Payload: agentevent.ContextNormalized{
-					RepairCount: metrics.RepairCount, MessagesBefore: metrics.MessagesBefore, MessagesAfter: metrics.MessagesAfter,
-				}}); err != nil {
-					return nil, err
-				}
-			}
-			if call == nil {
-				return nil, errors.New("Agent maintenance gate received a nil model call")
-			}
-			provMsgs, err := projectToolArtifactPaths(gateCtx, prepared.definition.Artifacts, call.Messages)
-			if err != nil {
-				return nil, err
-			}
-			call.providerMessages = provMsgs
-			nextElision, elided, elisionErr := prepareElision(gateCtx, *prepared, controlledTranscript(), *comp, *compPresent, call.Snapshot(),
-				func(next agenthistory.ElisionRecord) (*preparedModelCall, error) {
-					np := *prepared
-					np.elision = next
-					cand, _, err := prepareHistoryModelCall(np, *transcript, *comp, *compPresent, input, activeUserIndex, mc)
-					return cand, err
-				})
-			if gateCtx.Err() != nil {
-				return nil, gateCtx.Err()
-			}
-			if elisionErr != nil {
-				slog.WarnContext(gateCtx, "Agent Elision preparation failed; retaining tool bodies", "session", engine.key, "error", elisionErr)
-			} else if elided != nil {
-				enc, err := json.Marshal(nextElision)
-				if err != nil {
-					return nil, err
-				}
-				if err := emit(CapabilityState{Capability: agenthistory.ElisionCapability, State: enc}); err != nil {
-					return nil, err
-				}
-				prepared.elision, call = nextElision, elided.call
-				slog.InfoContext(gateCtx, "Agent Elision committed", "session", engine.key, "revision", nextElision.Revision,
-					"results_elided", nextElision.Metrics.ResultsElided, "tokens_before", nextElision.Metrics.TokensBefore,
-					"tokens_after", nextElision.Metrics.TokensAfter, "cache_prefix_tokens", nextElision.Metrics.CacheExpectedPrefixTokens)
-			}
-			if prepared.definition.Compaction == nil {
-				return elided, nil
-			}
-			compCtx, err := agenthistory.ElisionForHistory(prepared.elision, *comp, *compPresent).ProjectArchive(controlledTranscript(), prepared.archive)
-			if err != nil {
-				return nil, err
-			}
-			compCtx[prepared.archive.Local(activeUserIndex)] = (*activeModelUser).Clone()
-			if compCtx, err = projectToolArtifactPaths(gateCtx, prepared.definition.Artifacts, compCtx); err != nil {
-				return nil, err
-			}
-			modelSnap := call.Snapshot()
-			fp, err := automaticCompactionFingerprint(*prepared, *comp, *compPresent, modelSnap)
-			if err != nil {
-				return nil, err
-			}
-			health, healthPresent, err := compactionHealthStateFrom(request.Snapshot.Capabilities)
-			if err != nil {
-				return nil, err
-			}
-			failureLimit := normalizedAutomaticCompactionFailureLimit(prepared.definition.Execution)
-			checkpointID := fmt.Sprintf("compaction-%s-%d-%d", request.Snapshot.OperationID, request.Snapshot.Cycle, max(comp.Revision, compStorage.Revision)+1)
-			if healthPresent && health.Fingerprint == fp && health.ConsecutiveFailures >= failureLimit {
-				if err := emit(LiveEvent{Payload: agentevent.CompactionSkipped{
-					ID: checkpointID, Reason: "consecutive_failure_fuse", Automatic: true,
-					ConsecutiveFailures: health.ConsecutiveFailures, FailureFuseOpen: true, Metrics: comp.Metrics,
-				}}); err != nil {
-					return nil, err
-				}
-				return elided, nil
-			}
-			var (
-				cand          *preparedModelCall
-				candPrepared  preparedDefinition
-				candStateMsgs []*agentschema.Message
-				candModelUser *agentschema.Message
-			)
-			buildAfter := func(next agenthistory.CompactionRecord) (*agentmodel.ModelRequestSnapshot, error) {
-				np, nr := *prepared, *prepReq
-				nr.Compaction = agenthistory.CompactionStatePointer(next, true)
-				if err := rematerializeDefinitionContext(gateCtx, nr, &np); err != nil {
-					return nil, err
-				}
-				sMsgs, cs, err := prepared.archive.AdvanceContextState(*transcript, np.fragments, np.contextState, next, true)
-				if err != nil {
-					return nil, err
-				}
-				np.contextState = cs
-				candRaw := append(agentschema.CloneMessages(*transcript), agentschema.CloneMessages(sMsgs)...)
-				var mu *agentschema.Message
-				if cand, mu, err = prepareHistoryModelCall(np, candRaw, next, true, input, activeUserIndex, mc); err != nil {
-					return nil, err
-				}
-				candPrepared, candStateMsgs, candModelUser = np, sMsgs, mu
-				return cand.call.Snapshot(), nil
-			}
-			next, nextPresent, changed, compactMetrics, compactErr := engine.prepareAutomaticCompaction(
-				gateCtx, request, *prepared, controlledTranscript(), compCtx, modelSnap, *comp, *compPresent, *compStorage, buildAfter, emit,
-			)
-			if compactErr != nil {
-				if gateCtx.Err() != nil {
-					return nil, gateCtx.Err()
-				}
-				nextHealth := nextCompactionHealth(health, healthPresent, fp, compactErr)
-				if enc, err := json.Marshal(nextHealth); err != nil {
-					return nil, err
-				} else if err := emit(CapabilityState{Capability: agenthistory.CompactionHealthCapability, State: enc}); err != nil {
-					return nil, err
-				} else {
-					if request.Snapshot.Capabilities == nil {
-						request.Snapshot.Capabilities = make(map[string]json.RawMessage)
-					}
-					request.Snapshot.Capabilities[agenthistory.CompactionHealthCapability] = enc
-				}
-				if err := emit(LiveEvent{Payload: agentevent.CompactionFailed{
-					ID: checkpointID, Reason: nextHealth.FailureCode, Automatic: true,
-					ConsecutiveFailures: nextHealth.ConsecutiveFailures, FailureFuseOpen: nextHealth.ConsecutiveFailures >= failureLimit, Metrics: compactMetrics,
-				}}); err != nil {
-					return nil, err
-				}
-				slog.WarnContext(gateCtx, "automatic Agent Compaction failed; continuing with the unchanged model request",
-					"session", engine.key, "run_id", request.Snapshot.OperationID, "cycle", request.Snapshot.Cycle,
-					"consecutive_failures", nextHealth.ConsecutiveFailures, "failure_fuse_open", nextHealth.ConsecutiveFailures >= failureLimit, "error", compactErr)
-				return elided, nil
-			}
-			if healthPresent {
-				if err := emit(CapabilityState{Capability: agenthistory.CompactionHealthCapability, Delete: true}); err != nil {
-					return nil, err
-				}
-			}
-			delete(request.Snapshot.Capabilities, agenthistory.CompactionHealthCapability)
-			next, nextPresent = agenthistory.ClearCompaction(next, nextPresent, clearState, clearPresent)
-			if !changed {
-				return elided, nil
-			}
-			candTranscript := append(agentschema.CloneMessages(*transcript), agentschema.CloneMessages(candStateMsgs)...)
-			seq := candPrepared.contextSequence
-			if len(candStateMsgs) > 0 {
-				candPrepared.contextSequence++
-			}
-			candPrepared.activeModelUser, candPrepared.activeUserIndex = candModelUser, activeUserIndex
-			cp, err := encodeActiveEngineTranscript(candPrepared, candTranscript, candModelUser, activeUserIndex)
-			if err != nil {
-				return nil, err
-			}
-			compState, err := json.Marshal(next)
-			if err != nil {
-				return nil, err
-			}
-			transition := TranscriptUpdated{State: cp, CapabilityStates: map[string]json.RawMessage{agenthistory.CompactionCapability: compState}}
-			if err := engine.commitCanonicalContext(gateCtx, request, prepared.definition.Canonical, seq, candStateMsgs, transition); err != nil {
-				return nil, err
-			}
-			if err := emit(transition); err != nil {
-				return nil, err
-			}
-			*comp, *compPresent, *compStorage = next, nextPresent, next
-			prepReq.Compaction = agenthistory.CompactionStatePointer(next, nextPresent)
-			*prepared, *transcript, *activeModelUser = candPrepared, candTranscript, candModelUser
-			if prepared.historyHead.Identity != "" {
-				*transcript, prepared.archive = agenthistory.ArchiveHistory(*transcript, prepared.archive, next, prepared.contextState)
-				*baseTranscript = (*transcript)[:prepared.archive.Local(activeUserIndex)+1]
-			}
-			return cand, nil
-		}
+	if len(r.prep.definition.Middlewares) != 0 || r.prep.definition.Compaction != nil || r.prep.definition.Elision != nil {
+		maintenance = r.runMaintenanceGate
 	}
-	if rawGoal, ok := request.Snapshot.Capabilities[agentgoal.GoalCapability]; prepared.definition.Goal != nil && ok {
-		activeGoal, err := agentgoal.DecodeGoalState(rawGoal)
+	if r.prep.definition.Goal != nil {
+		activeGoal, ok, err := decodeGoalCapability(r.req.Snapshot.Capabilities)
 		if err != nil {
 			return nil, err
 		}
-		if activeGoal.Active() {
+		if ok && activeGoal.Active() {
 			return func(gateCtx context.Context, call *modelCall, mc *modelStepContext) (*preparedModelCall, error) {
 				if maintenance != nil {
-					restart, err := maintenance(gateCtx, call, mc)
-					if err != nil {
+					if restart, err := maintenance(gateCtx, call, mc); err != nil {
 						return nil, err
-					}
-					if restart != nil {
-						*finalModelRequest = restart.call.Snapshot()
+					} else if restart != nil {
+						r.finalModelRequest = restart.call.Snapshot()
 						return restart, nil
 					}
 				}
 				if call == nil || call.Model == nil {
 					return nil, errors.New("Goal evaluation received no final model request")
 				}
-				*finalModelRequest = call.Snapshot()
+				r.finalModelRequest = call.Snapshot()
 				return nil, nil
 			}, nil
 		}
@@ -615,56 +485,220 @@ func (engine *Engine) buildModelCallGate(
 	return maintenance, nil
 }
 
-func (engine *Engine) buildLoopObserver(
-	ctx context.Context, request Request, source agentevent.EventSource, prepared *preparedDefinition,
-	transcript *[]*agentschema.Message, activeModelUser **agentschema.Message, activeUserIndex int,
-	pendingToolIdx *int, final **agentschema.Message, emit EventSink,
-) *loopObserver {
+func (r *cycleRun) runMaintenanceGate(gateCtx context.Context, call *modelCall, mc *modelStepContext) (*preparedModelCall, error) {
+	if metrics, ok := mc.TakeContextNormalization(); ok {
+		if err := r.emit(LiveEvent{Payload: agentevent.ContextNormalized{
+			RepairCount: metrics.RepairCount, MessagesBefore: metrics.MessagesBefore, MessagesAfter: metrics.MessagesAfter,
+		}}); err != nil {
+			return nil, err
+		}
+	}
+	if call == nil {
+		return nil, errors.New("Agent maintenance gate received a nil model call")
+	}
+	provMsgs, err := projectToolArtifactPaths(gateCtx, r.prep.definition.Artifacts, call.Messages)
+	if err != nil {
+		return nil, err
+	}
+	call.providerMessages = provMsgs
+	nextElision, elided, elisionErr := prepareElision(gateCtx, r.prep, r.controlledTranscript(), r.comp, r.compPresent, call.Snapshot(),
+		func(next agenthistory.ElisionRecord) (*preparedModelCall, error) {
+			np := r.prep
+			np.elision = next
+			cand, _, err := prepareHistoryModelCall(np, r.transcript, r.comp, r.compPresent, r.input, r.activeUserIndex, mc)
+			return cand, err
+		})
+	if gateCtx.Err() != nil {
+		return nil, gateCtx.Err()
+	}
+	if elisionErr != nil {
+		slog.WarnContext(gateCtx, "Agent Elision preparation failed; retaining tool bodies", "session", r.engine.key, "error", elisionErr)
+	} else if elided != nil {
+		enc, err := json.Marshal(nextElision)
+		if err != nil {
+			return nil, err
+		}
+		if err := r.emit(CapabilityState{Capability: agenthistory.ElisionCapability, State: enc}); err != nil {
+			return nil, err
+		}
+		r.prep.elision, call = nextElision, elided.call
+		slog.InfoContext(gateCtx, "Agent Elision committed", "session", r.engine.key, "revision", nextElision.Revision,
+			"results_elided", nextElision.Metrics.ResultsElided, "tokens_before", nextElision.Metrics.TokensBefore,
+			"tokens_after", nextElision.Metrics.TokensAfter, "cache_prefix_tokens", nextElision.Metrics.CacheExpectedPrefixTokens)
+	}
+	if r.prep.definition.Compaction == nil {
+		return elided, nil
+	}
+	compCtx, err := agenthistory.ElisionForHistory(r.prep.elision, r.comp, r.compPresent).ProjectArchive(r.controlledTranscript(), r.prep.state.Archive)
+	if err != nil {
+		return nil, err
+	}
+	compCtx[r.prep.state.Archive.Local(r.activeUserIndex)] = r.activeModelUser.Clone()
+	if compCtx, err = projectToolArtifactPaths(gateCtx, r.prep.definition.Artifacts, compCtx); err != nil {
+		return nil, err
+	}
+	modelSnap := call.Snapshot()
+	fp, err := automaticCompactionFingerprint(r.prep, r.comp, r.compPresent, modelSnap)
+	if err != nil {
+		return nil, err
+	}
+	health, healthPresent, err := compactionHealthStateFrom(r.req.Snapshot.Capabilities)
+	if err != nil {
+		return nil, err
+	}
+	failureLimit := normalizedAutomaticCompactionFailureLimit(r.prep.definition.Execution)
+	checkpointID := fmt.Sprintf("compaction-%s-%d-%d", r.req.Snapshot.OperationID, r.req.Snapshot.Cycle, max(r.comp.Revision, r.compStorage.Revision)+1)
+	if healthPresent && health.Fingerprint == fp && health.ConsecutiveFailures >= failureLimit {
+		if err := r.emit(LiveEvent{Payload: agentevent.CompactionSkipped{
+			ID: checkpointID, Reason: "consecutive_failure_fuse", Automatic: true,
+			ConsecutiveFailures: health.ConsecutiveFailures, FailureFuseOpen: true, Metrics: r.comp.Metrics,
+		}}); err != nil {
+			return nil, err
+		}
+		return elided, nil
+	}
+	var (
+		cand          *preparedModelCall
+		candPrepared  preparedDefinition
+		candStateMsgs []*agentschema.Message
+		candModelUser *agentschema.Message
+	)
+	buildAfter := func(next agenthistory.CompactionRecord) (*agentmodel.ModelRequestSnapshot, error) {
+		np, nr := r.prep, r.prepReq
+		nr.Compaction = agenthistory.CompactionStatePointer(next, true)
+		if err := rematerializeDefinitionContext(gateCtx, nr, &np); err != nil {
+			return nil, err
+		}
+		sMsgs, cs, err := r.prep.state.Archive.AdvanceContextState(r.transcript, np.fragments, np.state.ContextState, next, true)
+		if err != nil {
+			return nil, err
+		}
+		np.state.ContextState = cs
+		candRaw := append(agentschema.CloneMessages(r.transcript), agentschema.CloneMessages(sMsgs)...)
+		var mu *agentschema.Message
+		if cand, mu, err = prepareHistoryModelCall(np, candRaw, next, true, r.input, r.activeUserIndex, mc); err != nil {
+			return nil, err
+		}
+		candPrepared, candStateMsgs, candModelUser = np, sMsgs, mu
+		return cand.call.Snapshot(), nil
+	}
+	next, changed, compactMetrics, compactErr := executeCompaction(
+		gateCtx, r.prep, r.engine.sessionView(r.req.Snapshot), runViewForTurn(r.req.Snapshot),
+		r.controlledTranscript(), compCtx, r.comp, r.compPresent, r.compStorage.Revision,
+		agentcompaction.CompactionRequest{}, checkpointID, modelSnap, buildAfter,
+		func(reason string, m agenthistory.CompactionMetrics) error {
+			if reason != "degraded_no_progress_latch" {
+				return nil
+			}
+			return r.emit(LiveEvent{Payload: agentevent.CompactionSkipped{ID: checkpointID, Reason: reason, Automatic: true, Metrics: m}})
+		},
+		func(m agenthistory.CompactionMetrics) error {
+			return r.emit(LiveEvent{Payload: agentevent.CompactionStarted{ID: checkpointID, Automatic: true, Metrics: m}})
+		},
+	)
+	if compactErr != nil {
+		if gateCtx.Err() != nil {
+			return nil, gateCtx.Err()
+		}
+		n := 1
+		if healthPresent && health.Fingerprint == fp {
+			n = health.ConsecutiveFailures + 1
+		}
+		reason := strings.TrimSpace(compactErr.Error())
+		if len(reason) > 512 {
+			reason = reason[:512]
+		}
+		nextHealth := compactionHealthState{Fingerprint: fp, ConsecutiveFailures: n, FailureCode: reason}
+		enc, err := json.Marshal(nextHealth)
+		if err != nil {
+			return nil, err
+		}
+		if err := r.emit(CapabilityState{Capability: agenthistory.CompactionHealthCapability, State: enc}); err != nil {
+			return nil, err
+		}
+		if r.req.Snapshot.Capabilities == nil {
+			r.req.Snapshot.Capabilities = make(map[string]json.RawMessage)
+		}
+		r.req.Snapshot.Capabilities[agenthistory.CompactionHealthCapability] = enc
+		if err := r.emit(LiveEvent{Payload: agentevent.CompactionFailed{
+			ID: checkpointID, Reason: nextHealth.FailureCode, Automatic: true,
+			ConsecutiveFailures: nextHealth.ConsecutiveFailures, FailureFuseOpen: nextHealth.ConsecutiveFailures >= failureLimit, Metrics: compactMetrics,
+		}}); err != nil {
+			return nil, err
+		}
+		slog.WarnContext(gateCtx, "automatic Agent Compaction failed; continuing with the unchanged model request",
+			"session", r.engine.key, "run_id", r.req.Snapshot.OperationID, "cycle", r.req.Snapshot.Cycle,
+			"consecutive_failures", nextHealth.ConsecutiveFailures, "failure_fuse_open", nextHealth.ConsecutiveFailures >= failureLimit, "error", compactErr)
+		return elided, nil
+	}
+	if healthPresent {
+		if err := r.emit(CapabilityState{Capability: agenthistory.CompactionHealthCapability, Delete: true}); err != nil {
+			return nil, err
+		}
+	}
+	delete(r.req.Snapshot.Capabilities, agenthistory.CompactionHealthCapability)
+	if !changed {
+		return elided, nil
+	}
+	next, nextPresent := agenthistory.ClearCompaction(next, true, r.clearState, r.clearPresent)
+	candTranscript := append(agentschema.CloneMessages(r.transcript), agentschema.CloneMessages(candStateMsgs)...)
+	seq := candPrepared.state.ContextSequence
+	if len(candStateMsgs) > 0 {
+		candPrepared.state.ContextSequence++
+	}
+	candPrepared.state.ActiveModelUser, candPrepared.state.ActiveUserIndex = candModelUser, r.activeUserIndex
+	cp, err := candPrepared.encodeActive(candTranscript, candModelUser, r.activeUserIndex)
+	if err != nil {
+		return nil, err
+	}
+	compState, err := json.Marshal(next)
+	if err != nil {
+		return nil, err
+	}
+	transition := TranscriptUpdated{State: cp, CapabilityStates: map[string]json.RawMessage{agenthistory.CompactionCapability: compState}}
+	if err := r.engine.commitCanonicalContext(gateCtx, r.req, r.prep.definition.Canonical, seq, candStateMsgs, transition); err != nil {
+		return nil, err
+	}
+	if err := r.emit(transition); err != nil {
+		return nil, err
+	}
+	r.comp, r.compPresent, r.compStorage = next, nextPresent, next
+	r.prepReq.Compaction = agenthistory.CompactionStatePointer(next, nextPresent)
+	r.prep, r.transcript, r.activeModelUser = candPrepared, candTranscript, candModelUser
+	if r.prep.state.HistoryHead.Identity != "" {
+		r.transcript, r.prep.state.Archive = agenthistory.ArchiveHistory(r.transcript, r.prep.state.Archive, next, r.prep.state.ContextState)
+		r.baseTranscript = r.transcript[:r.prep.state.Archive.Local(r.activeUserIndex)+1]
+	}
+	return cand, nil
+}
+
+func (r *cycleRun) buildLoopObserver(ctx context.Context, source agentevent.EventSource) *loopObserver {
 	startedTools := make(map[string]bool)
-	emitActive := func(taskCompletionIDs []string) error {
-		cp, err := encodeActiveEngineTranscript(*prepared, *transcript, *activeModelUser, activeUserIndex)
-		if err != nil {
-			return err
-		}
-		return emit(TranscriptUpdated{State: cp, TaskCompletionIDs: taskCompletionIDs})
-	}
-	commitAndEmit := func(msgs []*agentschema.Message, ids []string) error {
-		seq := prepared.contextSequence
-		prepared.contextSequence++
-		cp, err := encodeActiveEngineTranscript(*prepared, *transcript, *activeModelUser, activeUserIndex)
-		if err != nil {
-			return err
-		}
-		if err := engine.commitCanonicalContext(ctx, request, prepared.definition.Canonical, seq, msgs, TranscriptUpdated{State: cp}); err != nil {
-			return err
-		}
-		return emit(TranscriptUpdated{State: cp, TaskCompletionIDs: ids})
-	}
 	return &loopObserver{
 		onModelAttempt: func(ordinal int) error {
-			prepared.lastResponseOrdinal = ordinal
-			return emitActive(nil)
+			r.prep.state.LastResponseOrdinal = ordinal
+			return r.emitActive(nil)
 		},
 		onTaskCompletions: func(comps []agentschema.TaskCompletion) error {
 			ids, msgs := make([]string, len(comps)), make([]*agentschema.Message, len(comps))
 			for i, c := range comps {
 				ids[i], msgs[i] = c.ID, c.Message.Clone()
 			}
-			*transcript = append(*transcript, agentschema.CloneMessages(msgs)...)
-			return commitAndEmit(msgs, ids)
+			r.transcript = append(r.transcript, agentschema.CloneMessages(msgs)...)
+			return r.commitAndEmit(ctx, msgs, ids)
 		},
 		onContinuation: func(msgs []*agentschema.Message) error {
-			if len(*transcript) == 0 || (*transcript)[len(*transcript)-1].Role != agentschema.Assistant || *pendingToolIdx >= 0 {
+			if len(r.transcript) == 0 || r.transcript[len(r.transcript)-1].Role != agentschema.Assistant || r.pendingToolIdx >= 0 {
 				return errors.New("Agent continuation has no accepted assistant response")
 			}
 			if err := agentcanonical.ValidateContextCommitMessages(msgs); err != nil {
 				return err
 			}
-			*transcript = append((*transcript)[:len(*transcript)-1], agentschema.CloneMessages(msgs)...)
-			return commitAndEmit(msgs, nil)
+			r.transcript = append(r.transcript[:len(r.transcript)-1], agentschema.CloneMessages(msgs)...)
+			return r.commitAndEmit(ctx, msgs, nil)
 		},
 		onToolBatch: func(phase toolBatchPhase, msgs []*agentschema.Message) error {
-			if *pendingToolIdx < 0 || *pendingToolIdx != len(*transcript)-1 {
+			if r.pendingToolIdx < 0 || r.pendingToolIdx != len(r.transcript)-1 {
 				return errors.New("canonical tool batch has no pending transcript owner")
 			}
 			switch phase {
@@ -672,33 +706,28 @@ func (engine *Engine) buildLoopObserver(
 				if len(msgs) != 1 {
 					return errors.New("prepared canonical tool batch requires one assistant message")
 				}
-				canon, err := canonicalToolBatchAssistant((*transcript)[*pendingToolIdx], msgs[0])
+				canon, err := canonicalToolBatchAssistant(r.transcript[r.pendingToolIdx], msgs[0])
 				if err != nil {
 					return err
 				}
-				(*transcript)[*pendingToolIdx], *final = canon, canon.Clone()
-				return emitActive(nil)
+				r.transcript[r.pendingToolIdx], r.final = canon, canon.Clone()
+				return r.emitActive(nil)
 			case toolBatchCompleted:
-				completed, err := completedCanonicalToolBatch((*transcript)[*pendingToolIdx], msgs)
+				completed, err := completedCanonicalToolBatch(r.transcript[r.pendingToolIdx], msgs)
 				if err != nil {
 					return err
 				}
-				*transcript, *final, *pendingToolIdx = append((*transcript)[:*pendingToolIdx], completed...), completed[0].Clone(), -1
-				return commitAndEmit(completed, nil)
+				r.transcript, r.final, r.pendingToolIdx = append(r.transcript[:r.pendingToolIdx], completed...), completed[0].Clone(), -1
+				return r.commitAndEmit(ctx, completed, nil)
 			default:
 				return fmt.Errorf("unsupported canonical tool batch phase %q", phase)
 			}
 		},
-		onNestedEvent:      func(n agentevent.NestedEvent) error { return emit(LiveEvent{Payload: agentevent.CloneNestedEvent(n)}) },
-		onModelRetry:       func(r agentevent.ModelRetry) error { r.Source = source; return emit(LiveEvent{Payload: r}) },
-		onToolExecution:    func(ev *toolExecutionEvent) error { return engine.emitToolExecution(ctx, request, ev, source, prepared.definition.Effects, startedTools, emit) },
-		onToolInputStarted: func(ev agentevent.ToolInputStarted) error { return emit(LiveEvent{Payload: ev}) },
-		onToolInputDelta:   func(ev agentevent.ToolInputDelta) error { return emit(LiveEvent{Payload: ev}) },
-		onAssistantDelta: func(ordinal int, delta string, thinking bool) error {
-			if thinking {
-				return emit(LiveEvent{Payload: agentevent.ThinkingDelta{Source: source, Delta: delta, ResponseOrdinal: ordinal}})
-			}
-			return emit(LiveEvent{Payload: agentevent.AssistantDelta{Source: source, Delta: delta, ResponseOrdinal: ordinal}})
+		onToolExecution: func(ev *toolExecutionEvent) error {
+			return r.engine.emitToolExecution(ctx, r.req, ev, source, r.prep.definition.Effects, startedTools, r.emit)
+		},
+		onLiveEvent: func(payload agentevent.EventPayload) error {
+			return r.emit(LiveEvent{Payload: payload})
 		},
 		onAssistantMessage: func(msg *agentschema.Message, ordinal int, discarded bool) error {
 			if msg == nil {
@@ -715,27 +744,27 @@ func (engine *Engine) buildLoopObserver(
 					usage = *msg.ResponseMeta.Usage
 				}
 			}
-			if err := emit(LiveEvent{Payload: agentevent.ModelCompleted{Usage: usage, FinishReason: finishReason, RequestedTools: modelRequestedToolNames(msg.ToolCalls), Source: source}}); err != nil {
+			if err := r.emit(LiveEvent{Payload: agentevent.ModelCompleted{Usage: usage, FinishReason: finishReason, RequestedTools: modelRequestedToolNames(msg.ToolCalls), Source: source}}); err != nil {
 				return err
 			}
 			if discarded {
 				return nil
 			}
-			*transcript = append(*transcript, agentschema.CloneMessage(msg))
+			r.transcript = append(r.transcript, agentschema.CloneMessage(msg))
 			if len(msg.ToolCalls) > 0 {
-				if *pendingToolIdx >= 0 {
+				if r.pendingToolIdx >= 0 {
 					return errors.New("assistant tool batch arrived before the prior batch completed")
 				}
-				*pendingToolIdx = len(*transcript) - 1
+				r.pendingToolIdx = len(r.transcript) - 1
 			}
-			*final = agentschema.CloneMessage(msg)
+			r.final = agentschema.CloneMessage(msg)
 			if len(msg.ToolCalls) > 0 {
-				return emitActive(nil)
+				return r.emitActive(nil)
 			}
 			return nil
 		},
 		onToolMessage: func(_ *agentschema.Message, _, _ string) error {
-			if *pendingToolIdx < 0 {
+			if r.pendingToolIdx < 0 {
 				return errors.New("tool result arrived without a canonical tool batch boundary")
 			}
 			return nil
@@ -750,10 +779,10 @@ var controlStatusMap = map[ControlKind]Status{
 }
 
 func checkDefinitionIdentity(state engineTranscript, prepared preparedDefinition) error {
-	if state.DefinitionKey != "" && state.DefinitionKey != prepared.definitionKey {
-		return fmt.Errorf("%w: definition_key have=%q want=%q", agentschema.ErrDefinitionMismatch, prepared.definitionKey, state.DefinitionKey)
+	if state.DefinitionKey != "" && state.DefinitionKey != prepared.state.DefinitionKey {
+		return fmt.Errorf("%w: definition_key have=%q want=%q", agentschema.ErrDefinitionMismatch, prepared.state.DefinitionKey, state.DefinitionKey)
 	}
-	if state.BehaviorKey != "" && state.BehaviorKey != prepared.behaviorKey {
+	if state.BehaviorKey != "" && state.BehaviorKey != prepared.state.BehaviorKey {
 		return fmt.Errorf("%w: behavior_key changed", agentschema.ErrDefinitionMismatch)
 	}
 	return nil
@@ -772,7 +801,7 @@ func (engine *Engine) finalizeOutput(
 			return Result{}, err
 		}
 	}
-	enc, err := encodeEngineTranscript(prepared, transcript)
+	enc, err := prepared.encode(transcript, nil, 0)
 	if err != nil {
 		return Result{}, err
 	}
@@ -793,7 +822,7 @@ func (engine *Engine) settledControl(kind ControlKind, ctrlErr error, prepared p
 	if !ok {
 		return Result{}, nil, false
 	}
-	enc, err := encodeEngineTranscriptState(prepared, msgs, prepared.activeModelUser, prepared.activeUserIndex)
+	enc, err := prepared.encode(msgs, prepared.state.ActiveModelUser, prepared.state.ActiveUserIndex)
 	if err != nil {
 		return Result{}, err, true
 	}
@@ -834,7 +863,7 @@ func (engine *Engine) evaluateGoal(
 		return nil, err
 	}
 	decision, err := manager.AfterRun(ctx, agentgoal.GoalAfterRunRequest{
-		Session: agentschema.SessionView{Key: engine.key, Revision: request.Snapshot.ContextCursor},
+		Session: engine.sessionView(request.Snapshot),
 		Run:     runViewForTurn(request.Snapshot), Input: acceptedInput,
 		State: state, Present: present, Result: agentschema.Result{Status: agentschema.ResultCompleted},
 		ModelRequest: modelRequest, Final: agentschema.CloneMessage(final),
@@ -865,9 +894,7 @@ func (engine *Engine) evaluateGoal(
 		if decision.Verdict == agentgoal.GoalVerdictBlocked {
 			kind = agentschema.GoalBlock
 		}
-		_, updErr := capabilities.updateGoal(ctx, manager,
-			agentschema.SessionView{Key: engine.key, Revision: request.Snapshot.ContextCursor},
-			runViewForTurn(request.Snapshot), agentschema.GoalMutation{
+		_, updErr := capabilities.updateGoal(ctx, manager, engine.sessionView(request.Snapshot), runViewForTurn(request.Snapshot), agentschema.GoalMutation{
 				Kind: kind, ExpectedID: state.ID, ExpectedRevision: state.Revision, Report: decision.Reason,
 				MutationID: fmt.Sprintf("goal-evaluation-%s-%d-%s", request.Snapshot.OperationID, request.Snapshot.Cycle, decision.Verdict),
 			})
@@ -913,10 +940,6 @@ func (engine *Engine) evaluateGoal(
 	return &Continuation{CommandID: "goal-continuation-" + fp[:32], Input: runInput, Autonomous: true}, nil
 }
 
-func encodeEngineTranscript(prepared preparedDefinition, messages []*agentschema.Message) (json.RawMessage, error) {
-	return encodeEngineTranscriptState(prepared, messages, nil, 0)
-}
-
 func validActiveUserBoundary(archive *agenthistory.HistoryArchive, messages []*agentschema.Message, activeModelUser *agentschema.Message, activeUserIndex int) bool {
 	if activeModelUser == nil || activeModelUser.Role != agentschema.User ||
 		activeUserIndex < 0 || activeUserIndex >= archive.Count(messages) || !archive.Contains(activeUserIndex) {
@@ -926,26 +949,22 @@ func validActiveUserBoundary(archive *agenthistory.HistoryArchive, messages []*a
 	return m != nil && m.Role == agentschema.User && !agenthistory.IsContextStateMessage(m)
 }
 
-func encodeActiveEngineTranscript(prepared preparedDefinition, messages []*agentschema.Message, activeModelUser *agentschema.Message, activeUserIndex int) (json.RawMessage, error) {
-	if !validActiveUserBoundary(prepared.archive, messages, activeModelUser, activeUserIndex) {
+func (p preparedDefinition) encodeActive(messages []*agentschema.Message, activeModelUser *agentschema.Message, activeUserIndex int) (json.RawMessage, error) {
+	if !validActiveUserBoundary(p.state.Archive, messages, activeModelUser, activeUserIndex) {
 		return nil, errors.New("encode active Agent transcript requires a valid model user boundary")
 	}
-	return encodeEngineTranscriptState(prepared, messages, activeModelUser, activeUserIndex)
+	return p.encode(messages, activeModelUser, activeUserIndex)
 }
 
-func encodeEngineTranscriptState(prepared preparedDefinition, messages []*agentschema.Message, activeModelUser *agentschema.Message, activeUserIndex int) (json.RawMessage, error) {
-	encoded, err := json.Marshal(engineTranscript{
-		Version: transcriptVersion(prepared.archive), HistoryHead: prepared.historyHead,
-		DefinitionKey: prepared.definitionKey, BehaviorKey: prepared.behaviorKey,
-		PrefixFingerprint: prepared.prefixFingerprint, MaterializedFingerprint: prepared.materializedFingerprint,
-		DefinitionOperationID: prepared.definitionOperationID, DefinitionCommandID: prepared.definitionCommandID,
-		DefinitionCycle: prepared.definitionCycle, PreparationStage: prepared.preparationStage,
-		PreparedContext: snapshotPreparedContext(prepared), Archive: prepared.archive,
-		Messages: agentschema.CloneMessages(messages), ContextState: agenthistory.CloneContextStateSnapshot(prepared.contextState),
-		ContextSequence: prepared.contextSequence, LastResponseOrdinal: prepared.lastResponseOrdinal,
-		ActiveModelUser: agentschema.CloneMessage(activeModelUser), ActiveUserIndex: activeUserIndex,
-		HostData: agentschema.CloneHostData(prepared.hostData), ClearRevision: prepared.clearRevision,
-	})
+func (p preparedDefinition) encode(messages []*agentschema.Message, activeModelUser *agentschema.Message, activeUserIndex int) (json.RawMessage, error) {
+	st := p.state
+	st.Version = transcriptVersion(st.Archive)
+	st.PreparedContext = snapshotPreparedContext(p)
+	st.Messages = agentschema.CloneMessages(messages)
+	st.ContextState = agenthistory.CloneContextStateSnapshot(st.ContextState)
+	st.ActiveModelUser, st.ActiveUserIndex = agentschema.CloneMessage(activeModelUser), activeUserIndex
+	st.HostData = agentschema.CloneHostData(st.HostData)
+	encoded, err := json.Marshal(st)
 	if err != nil {
 		return nil, fmt.Errorf("encode Agent transcript: %w", err)
 	}
@@ -958,7 +977,7 @@ func materializedDefinitionFingerprint(prepared preparedDefinition) (string, err
 		Tools              []agenttool.ToolDefinitionSnapshot
 		Context            []agenthistory.ContextFragmentIdentity
 		GoalReservedTokens int
-	}{prepared.behaviorKey, append([]agenttool.ToolDefinitionSnapshot(nil), prepared.toolSnapshots...), contextFragmentIdentities(prepared.fragments), prepared.goalReservedTokens})
+	}{prepared.state.BehaviorKey, append([]agenttool.ToolDefinitionSnapshot(nil), prepared.toolSnapshots...), contextFragmentIdentities(prepared.fragments), prepared.goalReservedTokens})
 }
 
 func decodeEngineTranscript(encoded json.RawMessage) (engineTranscript, error) {
@@ -969,10 +988,7 @@ func decodeEngineTranscript(encoded json.RawMessage) (engineTranscript, error) {
 	if err := json.Unmarshal(encoded, &state); err != nil {
 		return engineTranscript{}, fmt.Errorf("decode Agent transcript: %w", err)
 	}
-	if err := validateEngineTranscript(&state); err != nil {
-		return engineTranscript{}, err
-	}
-	return state, nil
+	return state, validateEngineTranscript(&state)
 }
 
 func validateEngineTranscript(state *engineTranscript) error {
@@ -1005,16 +1021,15 @@ func validateEngineTranscript(state *engineTranscript) error {
 
 // engineControls consumes run controls across preparation and loop execution.
 type engineControls struct {
-	ctx      context.Context
-	cancel   context.CancelFunc
-	done     chan struct{}
-	ended    chan struct{}
-	stopOnce sync.Once
-	mu       sync.Mutex
-	control  ControlKind
-	failure  error
-	loop     *cancelControl
-	client   *engineInteractionClient
+	ctx        context.Context
+	cancel     context.CancelFunc
+	done, ended chan struct{}
+	stopOnce   sync.Once
+	mu         sync.Mutex
+	control    ControlKind
+	failure    error
+	loop       *cancelControl
+	client     *engineInteractionClient
 }
 
 func startEngineControls(ctx context.Context, controls <-chan Control) (context.Context, *engineControls) {
@@ -1070,7 +1085,7 @@ func (w *engineControls) handle(c Control) {
 				client.interrupt()
 			}
 		}
-		loop.request(mode, 0)
+		loop.request(mode)
 	case ControlInteractionResolved:
 		w.mu.Lock()
 		client := w.client

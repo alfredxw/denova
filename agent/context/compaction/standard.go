@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 	"sync"
 
 	agenthistory "github.com/alfredxw/denova/agent/context/history"
@@ -128,30 +127,33 @@ type StandardConfig struct {
 
 type standardManager struct {
 	config   StandardConfig
+	once     sync.Once
 	identity agentschema.CapabilityIdentity
+	err      error
 }
 
-type standardDefinition struct {
-	config StandardConfig
-	once   sync.Once
-	value  *standardManager
-	err    error
+func Standard(config StandardConfig) CompactionManager { return &standardManager{config: config} }
+
+func (m *standardManager) InitializeDefinition(context.Context) error {
+	if m == nil {
+		return errors.New("standard Compaction Definition is nil")
+	}
+	m.once.Do(func() { m.config, m.identity, m.err = normalizeStandardConfig(m.config) })
+	return m.err
 }
 
-func Standard(config StandardConfig) CompactionManager { return &standardDefinition{config: config} }
-
-func newStandard(cfg StandardConfig) (*standardManager, error) {
+func normalizeStandardConfig(cfg StandardConfig) (StandardConfig, agentschema.CapabilityIdentity, error) {
 	if cfg.Summarizer == nil {
 		if cfg.ContextWindowTokens <= 0 {
-			return nil, errors.New("built-in Compaction requires ContextWindowTokens")
+			return cfg, agentschema.CapabilityIdentity{}, errors.New("built-in Compaction requires ContextWindowTokens")
 		}
 		var err error
 		if cfg.Summarizer, err = ModelSummarizer(ModelSummarizerConfig{Prompt: cfg.Prompt, Execution: cfg.Execution}); err != nil {
-			return nil, err
+			return cfg, agentschema.CapabilityIdentity{}, err
 		}
 	}
-	if err := validateIdentity(cfg.Summarizer.Identity()); err != nil {
-		return nil, fmt.Errorf("Compaction Summarizer: %w", err)
+	if err := cfg.Summarizer.Identity().Validate("Compaction Summarizer"); err != nil {
+		return cfg, agentschema.CapabilityIdentity{}, err
 	}
 	if cfg.TriggerBytes <= 0 {
 		cfg.TriggerBytes = 2 << 20
@@ -172,13 +174,13 @@ func newStandard(cfg StandardConfig) (*standardManager, error) {
 		cfg.SummaryLimitBytes = min(64<<10, cfg.HardLimitBytes)
 	}
 	if cfg.SummaryLimitBytes < 0 || cfg.SummaryLimitBytes > cfg.HardLimitBytes {
-		return nil, errors.New("Compaction SummaryLimitBytes must be positive and no larger than HardLimitBytes")
+		return cfg, agentschema.CapabilityIdentity{}, errors.New("Compaction SummaryLimitBytes must be positive and no larger than HardLimitBytes")
 	}
 	if cfg.TriggerBytes >= cfg.HardLimitBytes || cfg.ContextWindowTokens == 0 && cfg.KeepRecentBytes >= cfg.TriggerBytes {
-		return nil, errors.New("Compaction requires TriggerBytes < HardLimitBytes and, for byte-only policies, KeepRecentBytes < TriggerBytes")
+		return cfg, agentschema.CapabilityIdentity{}, errors.New("Compaction requires TriggerBytes < HardLimitBytes and, for byte-only policies, KeepRecentBytes < TriggerBytes")
 	}
 	if cfg.ContextWindowTokens < 0 || cfg.ReservedTokens < 0 || cfg.MinimumChangeTokens < 0 {
-		return nil, errors.New("Compaction token limits cannot be negative")
+		return cfg, agentschema.CapabilityIdentity{}, errors.New("Compaction token limits cannot be negative")
 	}
 	if cfg.ContextWindowTokens > 0 {
 		if cfg.TriggerRatio <= 0 || cfg.TriggerRatio >= 1 {
@@ -192,58 +194,35 @@ func newStandard(cfg StandardConfig) (*standardManager, error) {
 		}
 	}
 	encoded, _ := json.Marshal(struct {
-		Summarizer                                                                                 agentschema.CapabilityIdentity
-		TriggerBytes, KeepRecentBytes, KeepRecentGroups, HardLimitBytes, SummaryLimitBytes         int
-		ContextWindowTokens, ReservedTokens                                                        int
-		TriggerRatio, RecoveryBand                                                                 float64
-		MinimumChangeTokens                                                                        int
+		Summarizer                                                                         agentschema.CapabilityIdentity
+		TriggerBytes, KeepRecentBytes, KeepRecentGroups, HardLimitBytes, SummaryLimitBytes int
+		ContextWindowTokens, ReservedTokens                                                int
+		TriggerRatio, RecoveryBand                                                         float64
+		MinimumChangeTokens                                                                int
 	}{cfg.Summarizer.Identity(), cfg.TriggerBytes, cfg.KeepRecentBytes, cfg.KeepRecentGroups, cfg.HardLimitBytes, cfg.SummaryLimitBytes,
 		cfg.ContextWindowTokens, cfg.ReservedTokens, cfg.TriggerRatio, cfg.RecoveryBand, cfg.MinimumChangeTokens})
 	sum := sha256.Sum256(encoded)
-	return &standardManager{config: cfg, identity: agentschema.CapabilityIdentity{Kind: "compaction.standard", Version: 1, ConfigHash: hex.EncodeToString(sum[:])}}, nil
+	return cfg, agentschema.CapabilityIdentity{Kind: "compaction.standard", Version: 1, ConfigHash: hex.EncodeToString(sum[:])}, nil
 }
 
-func (d *standardDefinition) InitializeDefinition(context.Context) error {
-	if d == nil {
-		return errors.New("standard Compaction Definition is nil")
-	}
-	d.once.Do(func() { d.value, d.err = newStandard(d.config) })
-	return d.err
-}
-func (d *standardDefinition) Identity() agentschema.CapabilityIdentity {
-	if d.InitializeDefinition(context.Background()) != nil {
+func (m *standardManager) Identity() agentschema.CapabilityIdentity {
+	if m.InitializeDefinition(context.Background()) != nil {
 		return agentschema.CapabilityIdentity{}
 	}
-	return d.value.Identity()
-}
-func (d *standardDefinition) SummaryLimitBytes() int {
-	if d.InitializeDefinition(context.Background()) != nil {
-		return 0
-	}
-	return d.value.SummaryLimitBytes()
-}
-func (d *standardDefinition) Plan(ctx context.Context, req CompactionPlanRequest) (CompactionPlan, error) {
-	if err := d.InitializeDefinition(ctx); err != nil {
-		return CompactionPlan{}, err
-	}
-	return d.value.Plan(ctx, req)
-}
-func (d *standardDefinition) Compact(ctx context.Context, req CompactionCompactRequest) (CompactionCheckpoint, error) {
-	if err := d.InitializeDefinition(ctx); err != nil {
-		return CompactionCheckpoint{}, err
-	}
-	return d.value.Compact(ctx, req)
+	return m.identity
 }
 
-func (m *standardManager) Identity() agentschema.CapabilityIdentity { return m.identity }
 func (m *standardManager) SummaryLimitBytes() int {
-	if m == nil {
+	if m.InitializeDefinition(context.Background()) != nil {
 		return 0
 	}
 	return m.config.SummaryLimitBytes
 }
 
 func (m *standardManager) Plan(ctx context.Context, req CompactionPlanRequest) (CompactionPlan, error) {
+	if err := m.InitializeDefinition(ctx); err != nil {
+		return CompactionPlan{}, err
+	}
 	if req.LifecycleReservedTokens < 0 || req.LifecycleReservedTokens > int(^uint(0)>>1)-m.config.ReservedTokens {
 		return CompactionPlan{}, errors.New("Compaction lifecycle token reserve is invalid")
 	}
@@ -355,6 +334,9 @@ func compactionPlanMetrics(req CompactionPlanRequest, estimated int) (Compaction
 }
 
 func (m *standardManager) Compact(ctx context.Context, req CompactionCompactRequest) (CompactionCheckpoint, error) {
+	if err := m.InitializeDefinition(ctx); err != nil {
+		return CompactionCheckpoint{}, err
+	}
 	return m.config.Summarizer.Summarize(ctx, SummaryRequest{
 		Session: req.Session, Run: req.Run, Messages: agentschema.CloneMessages(req.Messages),
 		ModelSnapshot: req.ModelSnapshot, Current: req.Current,
@@ -392,15 +374,7 @@ func (*disabledManager) Compact(context.Context, CompactionCompactRequest) (Comp
 
 func messageBytes(msgs []*agentschema.Message) int { enc, _ := json.Marshal(msgs); return len(enc) }
 
-func validateIdentity(id agentschema.CapabilityIdentity) error {
-	if strings.TrimSpace(id.Kind) == "" || id.Version == 0 {
-		return errors.New("capability identity is incomplete")
-	}
-	return nil
-}
-
 var (
-	_ CompactionManager = (*standardDefinition)(nil)
 	_ CompactionManager = (*standardManager)(nil)
 	_ CompactionManager = (*disabledManager)(nil)
 )

@@ -45,7 +45,7 @@ func (stored persistedInteraction) pending(req agentinteraction.InteractionReque
 		request: req,
 		snapshot: agentengine.InteractionSnapshot{
 			ID: stored.InteractionID, OperationID: stored.RunID,
-			Cycle: stored.Cycle, ToolCallID: stored.ToolCallID, Request: append(json.RawMessage(nil), stored.Request...),
+			Cycle: stored.Cycle, ToolCallID: stored.ToolCallID, Request: cloneBytes(stored.Request),
 		},
 	}
 }
@@ -69,12 +69,12 @@ func (run *Run) recordInteraction(ev agentengine.InteractionRequested) (agentint
 
 func (s *Session) replayInteraction(rec agentsession.Record) error {
 	if rec.Kind == turnInteractionRecord {
-		var stored persistedInteraction
-		if err := json.Unmarshal(rec.Data, &stored); err != nil {
+		stored, err := decodeJSON[persistedInteraction](rec.Data)
+		if err != nil {
 			return err
 		}
-		var req agentinteraction.InteractionRequest
-		if err := json.Unmarshal(stored.Request, &req); err != nil {
+		req, err := decodeJSON[agentinteraction.InteractionRequest](stored.Request)
+		if err != nil {
 			return err
 		}
 		run := s.runs[stored.RunID]
@@ -84,8 +84,8 @@ func (s *Session) replayInteraction(rec agentsession.Record) error {
 		run.interactions[stored.InteractionID] = stored.pending(req)
 		return nil
 	}
-	var stored persistedInteractionResponse
-	if err := json.Unmarshal(rec.Data, &stored); err != nil {
+	stored, err := decodeJSON[persistedInteractionResponse](rec.Data)
+	if err != nil {
 		return err
 	}
 	run := s.runs[stored.RunID]
@@ -159,11 +159,10 @@ func (run *Run) Respond(ctx context.Context, interactionID string, response agen
 	var pubRes agentinteraction.InteractionResolution
 	if pending.request.Verification != nil {
 		pubRes, err = agentinteraction.ResolvePersistedStandardAsk(pending.snapshot.Request, response)
+	} else if snap, sErr := run.snapshotForCurrentCycle(); sErr != nil {
+		err = sErr
 	} else {
-		var snap agentengine.TurnSnapshot
-		if snap, err = run.snapshotForCurrentCycle(); err == nil {
-			pubRes, err = run.session.engine.ResolveInteraction(ctx, snap, pending.snapshot, response)
-		}
+		pubRes, err = run.session.engine.ResolveInteraction(ctx, snap, pending.snapshot, response)
 	}
 	if err != nil {
 		return err
@@ -176,8 +175,7 @@ func (run *Run) Respond(ctx context.Context, interactionID string, response agen
 	if pending.request.Verification != nil {
 		state = "pending"
 		if !pubRes.Cancelled && len(pubRes.Answers) == 1 && len(pubRes.Answers[0].Values) == 1 {
-			verifyChoice = pubRes.Answers[0].Values[0]
-			if verifyChoice == "executed" || verifyChoice == "not_executed" {
+			if verifyChoice = pubRes.Answers[0].Values[0]; verifyChoice == "executed" || verifyChoice == "not_executed" {
 				state = "answered"
 			}
 		}
@@ -211,7 +209,7 @@ func (run *Run) Respond(ctx context.Context, interactionID string, response agen
 			fact.Result, fact.Source = &r, "user_verified_"+verifyChoice
 			confirmed = &fact
 		} else if fact.Descriptor != nil && fact.Descriptor.Capability == "ask" {
-			r := agentschema.ToolResult{Status: agentschema.ToolResultSuccess, ModelContent: string(resBytes), DisplayContent: string(resBytes), Details: append(json.RawMessage(nil), resBytes...)}
+			r := agentschema.ToolResult{Status: agentschema.ToolResultSuccess, ModelContent: string(resBytes), DisplayContent: string(resBytes), Details: cloneBytes(resBytes)}
 			fact.Result, fact.Source = &r, "user_response"
 			confirmed = &fact
 		}
@@ -246,13 +244,12 @@ func (run *Run) Respond(ctx context.Context, interactionID string, response agen
 		return nil
 	}
 	run.publish(agentevent.InteractionResolved{ID: interactionID, Resolution: pubRes})
-	if suspended {
-		return nil
-	}
-	select {
-	case run.controls <- agentengine.Control{Kind: agentengine.ControlInteractionResolved, InteractionID: interactionID, Resolution: pubRes}:
-	case <-run.done:
-	case <-ctx.Done():
+	if !suspended {
+		select {
+		case run.controls <- agentengine.Control{Kind: agentengine.ControlInteractionResolved, InteractionID: interactionID, Resolution: pubRes}:
+		case <-run.done:
+		case <-ctx.Done():
+		}
 	}
 	return nil
 }
@@ -289,12 +286,8 @@ func (s *Session) historicalResponse(ctx context.Context, id string, response ag
 	if !found || entry.Response == 0 {
 		return agentinteraction.InteractionRequest{}, agentinteraction.InteractionResolution{}, agentschema.ErrInteractionStale
 	}
-	rec, err := s.readRecord(ctx, entry.Response)
+	stored, err := readDecoded[persistedInteractionResponse](ctx, s, entry.Response)
 	if err != nil {
-		return agentinteraction.InteractionRequest{}, agentinteraction.InteractionResolution{}, err
-	}
-	var stored persistedInteractionResponse
-	if err := json.Unmarshal(rec.Data, &stored); err != nil {
 		return agentinteraction.InteractionRequest{}, agentinteraction.InteractionResolution{}, err
 	}
 	hash, err := agentschema.HashCanonical(response)
@@ -304,20 +297,16 @@ func (s *Session) historicalResponse(ctx context.Context, id string, response ag
 	if stored.Hash != hash {
 		return agentinteraction.InteractionRequest{}, agentinteraction.InteractionResolution{}, ErrIdempotencyConflict
 	}
-	reqRec, err := s.readRecord(ctx, entry.Request)
+	orig, err := readDecoded[persistedInteraction](ctx, s, entry.Request)
 	if err != nil {
 		return agentinteraction.InteractionRequest{}, agentinteraction.InteractionResolution{}, err
 	}
-	var orig persistedInteraction
-	var req agentinteraction.InteractionRequest
-	var res agentinteraction.InteractionResolution
-	if err := json.Unmarshal(reqRec.Data, &orig); err != nil {
-		return req, res, err
+	req, err := decodeJSON[agentinteraction.InteractionRequest](orig.Request)
+	if err != nil {
+		return req, agentinteraction.InteractionResolution{}, err
 	}
-	if err := json.Unmarshal(orig.Request, &req); err != nil {
-		return req, res, err
-	}
-	return req, res, json.Unmarshal(stored.Resolution, &res)
+	res, err := decodeJSON[agentinteraction.InteractionResolution](stored.Resolution)
+	return req, res, err
 }
 
 func (run *Run) recordToolStart(ev agentengine.ToolStarted) error {
@@ -329,7 +318,7 @@ func (run *Run) recordToolStart(ev agentengine.ToolStarted) error {
 	if ev.Event.CallID == "" {
 		return errors.New("tool intent requires an execution ID")
 	}
-	args := append(json.RawMessage(nil), ev.Event.Arguments...)
+	args := cloneBytes(ev.Event.Arguments)
 	if len(args) == 0 {
 		args = json.RawMessage(`{}`)
 	}
@@ -381,8 +370,8 @@ func (run *Run) recordToolResult(ev agentevent.ToolFinished) error {
 }
 
 func (s *Session) replayTool(data json.RawMessage) error {
-	var fact agentengine.PersistedTool
-	if err := json.Unmarshal(data, &fact); err != nil {
+	fact, err := decodeJSON[agentengine.PersistedTool](data)
+	if err != nil {
 		return err
 	}
 	run := s.runs[fact.RunID]
@@ -428,7 +417,7 @@ func (run *Run) restoreEffectInteractions() error {
 					{Value: "unknown", Label: "I cannot determine yet", Recommended: true},
 				},
 			}},
-			Verification: &agentinteraction.ToolEffectVerification{ExecutionID: id, Tool: fact.Name, Arguments: append(json.RawMessage(nil), fact.Arguments...)},
+			Verification: &agentinteraction.ToolEffectVerification{ExecutionID: id, Tool: fact.Name, Arguments: cloneBytes(fact.Arguments)},
 		}
 		encoded, err := json.Marshal(req)
 		if err != nil {

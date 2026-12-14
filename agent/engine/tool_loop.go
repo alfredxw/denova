@@ -35,28 +35,43 @@ var fallbackToolResultDescriptor = agenttool.ToolDescriptor{
 }
 
 type toolExecutionResult struct {
-	message        *agentschema.Message
-	result         agentschema.ToolResult
-	executionID    string
-	providerCallID string
-	err            error
+	message                     *agentschema.Message
+	result                      agentschema.ToolResult
+	executionID, providerCallID string
+	err                         error
 }
 
 type preparedToolCall struct {
-	index        int
-	batchSize    int
-	call         agentschema.ToolCall
-	executionID  string
-	parentCallID string
-	registry     *agenttool.Registry
-	definition   agenttool.ToolDefinition
-	snapshot     agenttool.ToolDefinitionSnapshot
-	precomputed  *toolExecutionResult
+	index, batchSize          int
+	call                      agentschema.ToolCall
+	executionID, parentCallID string
+	registry                  *agenttool.Registry
+	definition                agenttool.ToolDefinition
+	snapshot                  agenttool.ToolDefinitionSnapshot
+	precomputed               *toolExecutionResult
 }
 
 type indexedToolExecutionResult struct {
 	index  int
 	result toolExecutionResult
+}
+
+func (p preparedToolCall) descriptor() agenttool.ToolDescriptor {
+	if p.snapshot.Info != nil {
+		return p.snapshot.Descriptor
+	}
+	return fallbackToolResultDescriptor
+}
+
+func finalizeToolResult(p preparedToolCall, raw agentschema.ToolResult, termErr error) toolExecutionResult {
+	norm, err := agenttool.NormalizeToolResult(raw, p.descriptor())
+	if err != nil {
+		norm, _ = agenttool.NormalizeToolResult(agenttool.ToolErrorResult(toolErrorContent(p.call, err), err.Error()), fallbackToolResultDescriptor)
+	}
+	return toolExecutionResult{
+		result: norm, message: agentschema.ToolMessage(norm, p.call.ID, agentschema.WithToolName(p.call.Function.Name)),
+		executionID: p.executionID, providerCallID: p.call.ID, err: termErr,
+	}
 }
 
 func (agent *modelToolLoop) executePreparedToolBatch(ctx context.Context, prepared []preparedToolCall, observer *loopObserver, cancel *cancelControl) ([]toolExecutionResult, error) {
@@ -67,12 +82,17 @@ func (agent *modelToolLoop) executePreparedToolBatch(ctx context.Context, prepar
 	for i := range prepared {
 		prepared[i].batchSize = len(prepared)
 	}
+	skip := func(slice []preparedToolCall, syn agentschema.ToolSyntheticReason, why string) error {
+		return agent.finishSyntheticTools(slice, results, observer, syn, true, func(p preparedToolCall) string {
+			return fmt.Sprintf("tool %q was not started because %s", p.call.Function.Name, why)
+		})
+	}
 	for i := 0; i < len(prepared); {
 		if err := ctx.Err(); err != nil {
 			return results, err
 		}
 		if cancel.pending(cancelAfterTools | cancelAfterModel) {
-			return results, agent.fillSkippedTools(prepared[i:], results, observer, agentschema.ToolSyntheticSteeringBeforeStart, "user steering is pending")
+			return results, skip(prepared[i:], agentschema.ToolSyntheticSteeringBeforeStart, "user steering is pending")
 		}
 		cur := prepared[i]
 		if cur.precomputed != nil {
@@ -89,7 +109,7 @@ func (agent *modelToolLoop) executePreparedToolBatch(ctx context.Context, prepar
 			comp := (<-done).result
 			results[i] = comp
 			if comp.err != nil {
-				_ = agent.fillSkippedTools(prepared[i+1:], results, observer, agentschema.ToolSyntheticPolicyBlocked, "a lifecycle or control failure stopped later tool stages")
+				_ = skip(prepared[i+1:], agentschema.ToolSyntheticPolicyBlocked, "a lifecycle or control failure stopped later tool stages")
 				return results, comp.err
 			}
 			i++
@@ -103,13 +123,13 @@ func (agent *modelToolLoop) executePreparedToolBatch(ctx context.Context, prepar
 		copy(results[i:end], stageResults)
 		if err != nil {
 			if started < end-i {
-				_ = agent.fillSkippedTools(prepared[i+started:end], results, observer, agentschema.ToolSyntheticPolicyBlocked, "a lifecycle or control failure stopped the parallel stage")
+				_ = skip(prepared[i+started:end], agentschema.ToolSyntheticPolicyBlocked, "a lifecycle or control failure stopped the parallel stage")
 			}
-			_ = agent.fillSkippedTools(prepared[end:], results, observer, agentschema.ToolSyntheticPolicyBlocked, "a lifecycle or control failure stopped later tool stages")
+			_ = skip(prepared[end:], agentschema.ToolSyntheticPolicyBlocked, "a lifecycle or control failure stopped later tool stages")
 			return results, err
 		}
 		if started < end-i {
-			return results, agent.fillSkippedTools(prepared[i+started:], results, observer, agentschema.ToolSyntheticSteeringBeforeStart, "user steering is pending")
+			return results, skip(prepared[i+started:], agentschema.ToolSyntheticSteeringBeforeStart, "user steering is pending")
 		}
 		i = end
 	}
@@ -126,48 +146,41 @@ func (agent *modelToolLoop) prepareToolCalls(ctx context.Context, registry *agen
 
 func prepareToolCall(registry *agenttool.Registry, call agentschema.ToolCall, index int, executionID, parentCallID string) preparedToolCall {
 	call = agentschema.CloneToolCalls([]agentschema.ToolCall{call})[0]
-	orig := agentschema.CloneToolCalls([]agentschema.ToolCall{call})[0]
-	canonicalArgs, argErr := agenttool.CanonicalizeToolArgumentsJSON(call.Function.Arguments)
+	origArgs := call.Function.Arguments
+	canonicalArgs, argErr := agenttool.CanonicalizeToolArgumentsJSON(origArgs)
 	if argErr != nil {
 		call.Function.Arguments = `{}`
 	} else {
 		call.Function.Arguments = canonicalArgs
 	}
 	item := preparedToolCall{index: index, call: call, executionID: executionID, parentCallID: parentCallID, registry: registry}
+	setSynthetic := func(reason agentschema.ToolSyntheticReason, msg string) {
+		r := finalizeToolResult(item, agenttool.SyntheticToolResult(agentschema.ToolResultError, reason, toolErrorContent(call, errors.New(msg))), nil)
+		item.precomputed = &r
+	}
 	name := call.Function.Name
 	switch {
 	case call.Type != "" && call.Type != "function":
-		r := syntheticCallResult(call, agentschema.ToolResultError, agentschema.ToolSyntheticInvalidCall, fmt.Sprintf("tool %q has unsupported call type %q", name, call.Type))
-		item.precomputed = &r
+		setSynthetic(agentschema.ToolSyntheticInvalidCall, fmt.Sprintf("tool %q has unsupported call type %q", name, call.Type))
 	case strings.TrimSpace(name) == "":
-		r := syntheticCallResult(call, agentschema.ToolResultError, agentschema.ToolSyntheticInvalidCall, "tool call has no name")
-		item.precomputed = &r
+		setSynthetic(agentschema.ToolSyntheticInvalidCall, "tool call has no name")
 	default:
 		def, exists := registry.Lookup(name)
 		if !exists {
-			r := syntheticCallResult(call, agentschema.ToolResultError, agentschema.ToolSyntheticUnknownTool, fmt.Sprintf("unknown tool %q", name))
-			item.precomputed = &r
+			setSynthetic(agentschema.ToolSyntheticUnknownTool, fmt.Sprintf("unknown tool %q", name))
 			break
 		}
 		snap, _ := registry.Snapshot(name)
 		item.definition, item.snapshot = def, snap
 		if argErr != nil {
-			r := invalidToolArgumentsResult(orig, argErr)
+			r := finalizeToolResult(item, invalidToolArgumentsToolResult(name, origArgs, argErr), nil)
 			item.precomputed = &r
 		} else if norm, err := agenttool.NormalizeToolArguments(snap.Info, call.Function.Arguments); err != nil {
-			r := invalidToolArgumentsResult(orig, err)
+			r := finalizeToolResult(item, invalidToolArgumentsToolResult(name, origArgs, err), nil)
 			item.precomputed = &r
 		} else {
 			item.call.Function.Arguments = norm
 		}
-	}
-	if item.precomputed != nil {
-		bindToolExecutionIdentity(item.precomputed, item)
-		desc := fallbackToolResultDescriptor
-		if item.snapshot.Info != nil {
-			desc = item.snapshot.Descriptor
-		}
-		normalizeToolExecutionResult(item.precomputed, desc)
 	}
 	return item
 }
@@ -182,7 +195,7 @@ func (agent *modelToolLoop) runParallelToolStage(ctx context.Context, calls []pr
 		started++
 		running++
 	}
-	for running < agent.toolParallelism && started < len(calls) && !cancel.pending(cancelAfterTools|cancelAfterModel) {
+	for running < agent.ToolParallelism && started < len(calls) && !cancel.pending(cancelAfterTools|cancelAfterModel) {
 		launch(started)
 	}
 	for running > 0 {
@@ -193,7 +206,7 @@ func (agent *modelToolLoop) runParallelToolStage(ctx context.Context, calls []pr
 			if terminalErr == nil && comp.result.err != nil {
 				terminalErr = comp.result.err
 			}
-			for terminalErr == nil && running < agent.toolParallelism && started < len(calls) && !cancel.pending(cancelAfterTools|cancelAfterModel) {
+			for terminalErr == nil && running < agent.ToolParallelism && started < len(calls) && !cancel.pending(cancelAfterTools|cancelAfterModel) {
 				launch(started)
 			}
 		case <-ctx.Done():
@@ -212,12 +225,18 @@ func (agent *modelToolLoop) launchToolCall(ctx context.Context, slot int, call p
 	agentasync.SafeGo(func() {
 		completed <- indexedToolExecutionResult{index: slot, result: agent.executePreparedTool(ctx, call, observer, cancel)}
 	}, func(err error) {
-		res := toolFailureResult(call.call, err)
-		normalizeToolExecutionResult(&res, call.snapshot.Descriptor)
-		bindToolExecutionIdentity(&res, call)
-		res.err = errors.Join(res.err, agent.emitToolFinished(observer, call, res.result))
-		completed <- indexedToolExecutionResult{index: slot, result: res}
+		completed <- indexedToolExecutionResult{index: slot, result: agent.failToolResult(observer, call, err)}
 	})
+}
+
+func (agent *modelToolLoop) failToolResult(observer *loopObserver, call preparedToolCall, err error) toolExecutionResult {
+	var termErr error
+	if agenttool.IsToolControlError(err) || errors.Is(err, context.Canceled) {
+		termErr = err
+	}
+	res := finalizeToolResult(call, agenttool.ToolErrorResult(toolErrorContent(call.call, err), err.Error()), termErr)
+	res.err = errors.Join(res.err, agent.emitToolFinished(observer, call, res.result))
+	return res
 }
 
 func (agent *modelToolLoop) executePreparedTool(ctx context.Context, prepared preparedToolCall, observer *loopObserver, cancel *cancelControl) toolExecutionResult {
@@ -228,7 +247,7 @@ func (agent *modelToolLoop) executePreparedTool(ctx context.Context, prepared pr
 		if cloned.ParentCallID == "" {
 			cloned.ParentCallID = prepared.executionID
 		}
-		return observer.nestedEvent(cloned)
+		return observer.liveEvent(cloned)
 	})
 	dispatcher := nestedToolDispatcher{loop: agent, registry: prepared.registry, observer: observer, cancel: cancel, parentCallID: prepared.executionID}
 	callCtx = agenttool.ContextWithNestedToolInvoker(callCtx, dispatcher.call)
@@ -236,8 +255,7 @@ func (agent *modelToolLoop) executePreparedTool(ctx context.Context, prepared pr
 
 	var progressMu sync.Mutex
 	var progress strings.Builder
-	progressTruncated := false
-	limit := prepared.snapshot.Descriptor.MaxResultBytes
+	progressTruncated, limit := false, prepared.snapshot.Descriptor.MaxResultBytes
 	callCtx = agenttool.ContextWithToolProgress(callCtx, func(delta string) {
 		delta = strings.ToValidUTF8(delta, "\uFFFD")
 		progressMu.Lock()
@@ -245,20 +263,17 @@ func (agent *modelToolLoop) executePreparedTool(ctx context.Context, prepared pr
 			progressMu.Unlock()
 			return
 		}
-		remaining := max(0, limit-progress.Len())
 		emitted := delta
-		if len(emitted) > remaining {
-			emitted = trimUTF8Prefix(emitted, remaining) + toolProgressTruncatedMarker
-			progressTruncated = true
+		if rem := max(0, limit-progress.Len()); len(emitted) > rem {
+			content := trimUTF8Prefix(emitted, rem)
+			progress.WriteString(content)
+			emitted, progressTruncated = content+toolProgressTruncatedMarker, true
+		} else {
+			progress.WriteString(emitted)
 		}
-		content := emitted
-		if progressTruncated {
-			content = strings.TrimSuffix(emitted, toolProgressTruncatedMarker)
-		}
-		progress.WriteString(content)
 		progressMu.Unlock()
 		if emitted != "" {
-			_ = observer.toolExecution(agent.buildToolExecutionEvent(prepared, toolExecutionProgress, emitted, nil))
+			_ = observer.toolExecution(buildToolExecutionEvent(prepared, toolExecutionProgress, emitted, nil))
 		}
 	})
 	if prepared.snapshot.Descriptor.Steering == agenttool.SteeringInterruptibleWait {
@@ -281,7 +296,7 @@ func (agent *modelToolLoop) executePreparedTool(ctx context.Context, prepared pr
 	var started sync.Once
 	var startErr error
 	endpoint := agentmiddleware.ToolCallEndpoint(func(runCtx context.Context, arguments string, options ...agenttool.ToolOption) (agentschema.ToolResult, error) {
-		runCtx = agenttool.ContextWithDefinitionToolArtifactStorage(runCtx, agent.artifacts)
+		runCtx = agenttool.ContextWithDefinitionToolArtifactStorage(runCtx, agent.Artifacts)
 		if err := runCtx.Err(); err != nil {
 			return agentschema.ToolResult{}, err
 		}
@@ -293,7 +308,7 @@ func (agent *modelToolLoop) executePreparedTool(ctx context.Context, prepared pr
 			return agentschema.ToolResult{}, fmt.Errorf("%w: tool %q", agentschema.ErrPermissionArgumentsChanged, prepared.call.Function.Name)
 		}
 		started.Do(func() {
-			ev := agent.buildToolExecutionEvent(prepared, toolExecutionStarted, "", nil)
+			ev := buildToolExecutionEvent(prepared, toolExecutionStarted, "", nil)
 			ev.Arguments = json.RawMessage(norm)
 			startErr = observer.toolExecution(ev)
 		})
@@ -322,31 +337,18 @@ func (agent *modelToolLoop) executePreparedTool(ctx context.Context, prepared pr
 		Index: prepared.index, Name: prepared.call.Function.Name, ExecutionID: prepared.executionID,
 		ProviderCallID: prepared.call.ID, ParentCallID: prepared.parentCallID, Definition: prepared.snapshot,
 	}
-	failWrap := func(err error) toolExecutionResult {
-		r := toolFailureResult(prepared.call, err)
-		bindToolExecutionIdentity(&r, prepared)
-		r.err = errors.Join(r.err, agent.emitToolFinished(observer, prepared, r.result))
-		return r
-	}
-	for i := len(agent.middlewares) - 1; i >= 0; i-- {
-		wrapped, err := agent.middlewares[i].WrapToolCall(callCtx, endpoint, toolCtx)
+	for i := len(agent.Middlewares) - 1; i >= 0; i-- {
+		wrapped, err := agent.Middlewares[i].WrapToolCall(callCtx, endpoint, toolCtx)
 		if err != nil {
-			return failWrap(fmt.Errorf("wrap tool %q: %w", prepared.call.Function.Name, err))
+			return agent.failToolResult(observer, prepared, fmt.Errorf("wrap tool %q: %w", prepared.call.Function.Name, err))
 		}
 		if wrapped == nil {
-			return failWrap(fmt.Errorf("wrap tool %q returned nil endpoint", prepared.call.Function.Name))
+			return agent.failToolResult(observer, prepared, fmt.Errorf("wrap tool %q returned nil endpoint", prepared.call.Function.Name))
 		}
 		endpoint = wrapped
 	}
 	if agent.permission != nil {
-		wrapped, err := agent.permission.WrapToolCall(callCtx, endpoint, toolCtx)
-		if err != nil {
-			return failWrap(fmt.Errorf("build permission fence for tool %q: %w", prepared.call.Function.Name, err))
-		}
-		if wrapped == nil {
-			return failWrap(fmt.Errorf("permission fence for tool %q returned nil endpoint", prepared.call.Function.Name))
-		}
-		endpoint = wrapped
+		endpoint = agent.permission.wrap(endpoint, toolCtx)
 	}
 
 	result, err := endpoint(callCtx, prepared.call.Function.Arguments)
@@ -356,7 +358,7 @@ func (agent *modelToolLoop) executePreparedTool(ctx context.Context, prepared pr
 		case prepared.snapshot.Descriptor.Steering == agenttool.SteeringInterruptibleWait &&
 			cancel.pending(cancelAfterTools|cancelAfterModel) && errors.Is(callCtx.Err(), context.Canceled):
 			if cancel.pending(cancelModel) {
-				return toolExecutionResult{executionID: prepared.executionID, providerCallID: prepared.call.ID, err: &cancelError{Info: &cancelInfo{Mode: cancelAfterTools | cancelModel}}}
+				return toolExecutionResult{executionID: prepared.executionID, providerCallID: prepared.call.ID, err: &cancelError{mode: cancelAfterTools | cancelModel}}
 			}
 			result = agenttool.SyntheticToolResult(agentschema.ToolResultSkipped, agentschema.ToolSyntheticSteeringInterrupted, fmt.Sprintf("tool %q was interrupted to apply pending user steering", prepared.call.Function.Name))
 		case agenttool.IsToolControlError(err):
@@ -373,8 +375,8 @@ func (agent *modelToolLoop) executePreparedTool(ctx context.Context, prepared pr
 	if result.Status == "" {
 		result.Status = agentschema.ToolResultSuccess
 	}
-	if agent.resultProcessor != nil {
-		processed, procErr := agent.resultProcessor.Process(callCtx, agenttoolresult.ToolResultProcessRequest{
+	if agent.ResultProcessor != nil {
+		processed, procErr := agent.ResultProcessor.Process(callCtx, agenttoolresult.ToolResultProcessRequest{
 			ToolName: prepared.call.Function.Name, Arguments: prepared.call.Function.Arguments,
 			ExecutionID: prepared.executionID, ProviderCallID: prepared.call.ID, BatchSize: prepared.batchSize,
 			Definition: prepared.snapshot, Result: result,
@@ -387,15 +389,8 @@ func (agent *modelToolLoop) executePreparedTool(ctx context.Context, prepared pr
 			result = retainToolResultProcessorFailure(prepared.call, result, procErr)
 		}
 	}
-	norm, normErr := agenttool.NormalizeToolResult(result, prepared.snapshot.Descriptor)
-	if normErr != nil {
-		norm, _ = agenttool.NormalizeToolResult(agenttool.ToolErrorResult(toolErrorContent(prepared.call, normErr), normErr.Error()), prepared.snapshot.Descriptor)
-	}
-	comp := toolExecutionResult{
-		result: norm, message: agentschema.ToolMessage(norm, prepared.call.ID, agentschema.WithToolName(prepared.call.Function.Name)),
-		executionID: prepared.executionID, providerCallID: prepared.call.ID, err: terminalErr,
-	}
-	comp.err = errors.Join(comp.err, agent.emitToolFinished(observer, prepared, norm))
+	comp := finalizeToolResult(prepared, result, terminalErr)
+	comp.err = errors.Join(comp.err, agent.emitToolFinished(observer, prepared, comp.result))
 	return comp
 }
 
@@ -437,20 +432,12 @@ func runToolSafely(tool agenttool.Tool, ctx context.Context, args string, opts .
 	return tool.Run(ctx, args, opts...)
 }
 
-func (agent *modelToolLoop) fillSkippedTools(calls []preparedToolCall, results []toolExecutionResult, observer *loopObserver, syntheticReason agentschema.ToolSyntheticReason, reason string) error {
+func (agent *modelToolLoop) finishSyntheticTools(calls []preparedToolCall, results []toolExecutionResult, observer *loopObserver, reason agentschema.ToolSyntheticReason, preferPrecomputed bool, msgFn func(preparedToolCall) string) error {
 	for _, p := range calls {
-		if p.precomputed != nil {
-			results[p.index] = *p.precomputed
-			if err := agent.emitToolFinished(observer, p, p.precomputed.result); err != nil {
-				return err
-			}
-			continue
+		r := finalizeToolResult(p, agenttool.SyntheticToolResult(agentschema.ToolResultSkipped, reason, toolErrorContent(p.call, errors.New(msgFn(p)))), nil)
+		if preferPrecomputed && p.precomputed != nil {
+			r = *p.precomputed
 		}
-		r := syntheticCallResult(p.call, agentschema.ToolResultSkipped, syntheticReason, fmt.Sprintf("tool %q was not started because %s", p.call.Function.Name, reason))
-		if norm, err := agenttool.NormalizeToolResult(r.result, p.snapshot.Descriptor); err == nil {
-			r.result, r.message = norm, agentschema.ToolMessage(norm, p.call.ID, agentschema.WithToolName(p.call.Function.Name))
-		}
-		bindToolExecutionIdentity(&r, p)
 		results[p.index] = r
 		if err := agent.emitToolFinished(observer, p, r.result); err != nil {
 			return err
@@ -460,10 +447,10 @@ func (agent *modelToolLoop) fillSkippedTools(calls []preparedToolCall, results [
 }
 
 func (agent *modelToolLoop) emitToolFinished(observer *loopObserver, p preparedToolCall, r agentschema.ToolResult) error {
-	return observer.toolExecution(agent.buildToolExecutionEvent(p, toolExecutionFinished, "", &r))
+	return observer.toolExecution(buildToolExecutionEvent(p, toolExecutionFinished, "", &r))
 }
 
-func (agent *modelToolLoop) buildToolExecutionEvent(p preparedToolCall, phase toolExecutionPhase, delta string, res *agentschema.ToolResult) *toolExecutionEvent {
+func buildToolExecutionEvent(p preparedToolCall, phase toolExecutionPhase, delta string, res *agentschema.ToolResult) *toolExecutionEvent {
 	var cloned *agentschema.ToolResult
 	if res != nil {
 		v := *res
@@ -482,16 +469,6 @@ func (agent *modelToolLoop) buildToolExecutionEvent(p preparedToolCall, phase to
 	}
 }
 
-func syntheticCallResult(call agentschema.ToolCall, status agentschema.ToolResultStatus, reason agentschema.ToolSyntheticReason, message string) toolExecutionResult {
-	r := agenttool.SyntheticToolResult(status, reason, toolErrorContent(call, errors.New(message)))
-	return toolExecutionResult{result: r, message: agentschema.ToolMessage(r, call.ID, agentschema.WithToolName(call.Function.Name))}
-}
-
-func invalidToolArgumentsResult(call agentschema.ToolCall, err error) toolExecutionResult {
-	r := invalidToolArgumentsToolResult(call.Function.Name, call.Function.Arguments, err)
-	return toolExecutionResult{result: r, message: agentschema.ToolMessage(r, call.ID, agentschema.WithToolName(call.Function.Name))}
-}
-
 func invalidToolArgumentsToolResult(toolName, received string, err error) agentschema.ToolResult {
 	issues := []agenttool.ToolArgumentIssue{{Code: "constraint_violation", Path: "$", Message: "invalid tool arguments"}}
 	var argErr *agenttool.ToolArgumentsError
@@ -500,25 +477,18 @@ func invalidToolArgumentsToolResult(toolName, received string, err error) agents
 	} else if err != nil {
 		issues[0].Message = err.Error()
 	}
-	var payload struct {
-		Error struct {
-			Code              string                        `json:"code"`
-			Tool              string                        `json:"tool"`
-			Message           string                        `json:"message"`
-			Issues            []agenttool.ToolArgumentIssue `json:"issues"`
-			ReceivedArguments *string                       `json:"received_arguments,omitempty"`
-		} `json:"error"`
+	errObj := map[string]any{
+		"code":    string(agentschema.ToolSyntheticInvalidArguments),
+		"tool":    strings.TrimSpace(toolName),
+		"message": "Tool arguments could not be normalized safely; correct the listed issues and retry.",
+		"issues":  issues,
 	}
-	payload.Error.Code = string(agentschema.ToolSyntheticInvalidArguments)
-	payload.Error.Tool = strings.TrimSpace(toolName)
-	payload.Error.Message = "Tool arguments could not be normalized safely; correct the listed issues and retry."
-	payload.Error.Issues = issues
-	displayEnc, mErr := json.Marshal(payload)
+	displayEnc, mErr := json.Marshal(map[string]any{"error": errObj})
 	if mErr != nil {
 		displayEnc = []byte(`{"error":{"code":"invalid_arguments","message":"invalid tool arguments"}}`)
 	}
-	payload.Error.ReceivedArguments = &received
-	modelEnc, mErr := json.Marshal(payload)
+	errObj["received_arguments"] = received
+	modelEnc, mErr := json.Marshal(map[string]any{"error": errObj})
 	if mErr != nil {
 		modelEnc = displayEnc
 	}
@@ -526,37 +496,6 @@ func invalidToolArgumentsToolResult(toolName, received string, err error) agents
 	r.DisplayContent = string(displayEnc)
 	r.Details = append(json.RawMessage(nil), displayEnc...)
 	return r
-}
-
-func toolFailureResult(call agentschema.ToolCall, err error) toolExecutionResult {
-	r := agenttool.ToolErrorResult(toolErrorContent(call, err), err.Error())
-	var termErr error
-	if agenttool.IsToolControlError(err) || errors.Is(err, context.Canceled) {
-		termErr = err
-	}
-	return toolExecutionResult{result: r, message: agentschema.ToolMessage(r, call.ID, agentschema.WithToolName(call.Function.Name)), err: termErr}
-}
-
-func normalizeToolExecutionResult(res *toolExecutionResult, desc agenttool.ToolDescriptor) {
-	if res == nil {
-		return
-	}
-	norm, err := agenttool.NormalizeToolResult(res.result, desc)
-	if err != nil {
-		norm, _ = agenttool.NormalizeToolResult(agenttool.ToolErrorResult(toolErrorContent(agentschema.ToolCall{}, err), err.Error()), fallbackToolResultDescriptor)
-	}
-	res.result = norm
-	name, id := "", ""
-	if res.message != nil {
-		name, id = res.message.ToolName, res.message.ToolCallID
-	}
-	res.message = agentschema.ToolMessage(norm, id, agentschema.WithToolName(name))
-}
-
-func bindToolExecutionIdentity(res *toolExecutionResult, p preparedToolCall) {
-	if res != nil {
-		res.executionID, res.providerCallID = p.executionID, p.call.ID
-	}
 }
 
 func toolErrorContent(call agentschema.ToolCall, err error) string {
@@ -569,28 +508,6 @@ func toolErrorContent(call agentschema.ToolCall, err error) string {
 		return fmt.Sprintf(`{"error":{"message":%q}}`, msg)
 	}
 	return string(b)
-}
-
-func (agent *modelToolLoop) incompleteModelToolResults(calls []preparedToolCall, finishReason string, observer *loopObserver) ([]toolExecutionResult, error) {
-	results := make([]toolExecutionResult, len(calls))
-	if finishReason = strings.TrimSpace(finishReason); finishReason == "" {
-		finishReason = "incomplete"
-	}
-	for i, p := range calls {
-		r := syntheticCallResult(p.call, agentschema.ToolResultSkipped, agentschema.ToolSyntheticModelIncomplete,
-			fmt.Sprintf("tool call was not executed because the model response ended with finish_reason %q; arguments may be incomplete", finishReason))
-		desc := fallbackToolResultDescriptor
-		if p.snapshot.Info != nil {
-			desc = p.snapshot.Descriptor
-		}
-		normalizeToolExecutionResult(&r, desc)
-		bindToolExecutionIdentity(&r, p)
-		results[i] = r
-		if err := agent.emitToolFinished(observer, p, r.result); err != nil {
-			return results, err
-		}
-	}
-	return results, nil
 }
 
 // --- Nested tool dispatch, artifact path projection, permission & interaction ---
@@ -669,8 +586,7 @@ func projectToolArtifactPaths(ctx context.Context, storage agenttool.ToolArtifac
 			if err != nil {
 				return nil, fmt.Errorf("resolve tool artifact %q: %w", msg.ToolResult.Artifacts[i].ID, err)
 			}
-			paths[stored] = resolved
-			msg.ToolResult.Artifacts[i].ReadablePath = resolved
+			paths[stored], msg.ToolResult.Artifacts[i].ReadablePath = resolved, resolved
 		}
 		for stored, resolved := range paths {
 			msg.Content = strings.ReplaceAll(msg.Content, stored, resolved)
@@ -714,18 +630,14 @@ func completedCanonicalToolBatch(current *agentschema.Message, messages []*agent
 	return res, nil
 }
 
-type permissionMiddleware struct {
-	*agentmiddleware.BaseMiddleware
+type permissionChecker struct {
 	policy      agentpermission.PermissionPolicy
 	session     agentschema.SessionView
 	run         agentschema.RunView
 	attachments []agentschema.Attachment
 }
 
-func (m *permissionMiddleware) WrapToolCall(_ context.Context, endpoint agentmiddleware.ToolCallEndpoint, tool *agentmiddleware.ToolContext) (agentmiddleware.ToolCallEndpoint, error) {
-	if m == nil || m.policy == nil || endpoint == nil || tool == nil {
-		return nil, errors.New("Permission middleware is incomplete")
-	}
+func (m *permissionChecker) wrap(endpoint agentmiddleware.ToolCallEndpoint, tool *agentmiddleware.ToolContext) agentmiddleware.ToolCallEndpoint {
 	return func(ctx context.Context, arguments string, options ...agenttool.ToolOption) (agentschema.ToolResult, error) {
 		req := agentpermission.PermissionRequest{
 			Session: m.session, Run: m.run, CallID: tool.ExecutionID, Tool: tool.Name,
@@ -767,7 +679,7 @@ func (m *permissionMiddleware) WrapToolCall(_ context.Context, endpoint agentmid
 		default:
 			return agentschema.ToolResult{}, fmt.Errorf("Permission Policy returned unsupported decision %q", decision.Kind)
 		}
-	}, nil
+	}
 }
 
 type engineInteractionClient struct {
@@ -802,7 +714,6 @@ func (c *engineInteractionClient) Request(ctx context.Context, req agentinteract
 	waiter := make(chan agentinteraction.InteractionResolution, 1)
 	c.waiters[req.ID] = waiter
 	c.mu.Unlock()
-
 	cleanup := func() {
 		c.mu.Lock()
 		delete(c.waiters, req.ID)

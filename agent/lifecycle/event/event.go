@@ -27,15 +27,8 @@ type CommandReceipt struct {
 	Cursor    Cursor `json:"cursor"`
 }
 
-type AbortRequest struct {
-	Reason         string
-	IdempotencyKey string
-}
-
-type QueueControlRequest struct {
-	IdempotencyKey string
-	Reason         string
-}
+type AbortRequest struct{ Reason, IdempotencyKey string }
+type QueueControlRequest struct{ IdempotencyKey, Reason string }
 
 type Event struct {
 	Cursor  Cursor
@@ -52,20 +45,47 @@ func PayloadType(p EventPayload) string {
 	return p.eventPayload()
 }
 
+// PayloadSource extracts the EventSource carried by a live event payload, if any.
+func PayloadSource(p EventPayload) EventSource {
+	switch v := p.(type) {
+	case AssistantDelta:
+		return v.Source
+	case ThinkingDelta:
+		return v.Source
+	case ToolStarted:
+		return v.Source
+	case ToolProgress:
+		return v.Source
+	case ToolFinished:
+		return v.Source
+	case ToolInputStarted:
+		return v.Source
+	case ToolInputDelta:
+		return v.Source
+	case ModelCompleted:
+		return v.Source
+	case ModelRetry:
+		return v.Source
+	case ArtifactProduced:
+		return v.Source
+	case NestedEvent:
+		return v.Source
+	default:
+		return EventSource{}
+	}
+}
+
 type EventSource struct {
-	Name           string
-	Path           []string
-	InvocationID   string
-	InvocationType string
+	Name, InvocationID, InvocationType string
+	Path                               []string
 }
 
 type RunAccepted struct{ CommandID string }
 
 type RunStarted struct {
-	Cycle     int
-	CommandID string
-	Delivery  string
-	StartedAt time.Time
+	Cycle               int
+	CommandID, Delivery string
+	StartedAt           time.Time
 }
 
 type AssistantDelta struct {
@@ -90,74 +110,53 @@ type ModelCompleted struct {
 }
 
 type ModelRetry struct {
-	Source          EventSource
-	Attempt         int
-	MaxAttempts     int
-	ResponseOrdinal int
-	OutputState     agentmodel.ModelOutputState
-	Delay           time.Duration
-	Reason          string
+	Source                                 EventSource
+	Attempt, MaxAttempts, ResponseOrdinal  int
+	OutputState                            agentmodel.ModelOutputState
+	Delay                                  time.Duration
+	Reason                                 string
 }
 
 type ContextNormalized struct {
-	RepairCount    int
-	MessagesBefore int
-	MessagesAfter  int
+	RepairCount, MessagesBefore, MessagesAfter int
 }
 
-type AssistantFinal struct {
-	Content  string
-	Thinking string
-}
+type AssistantFinal struct{ Content, Thinking string }
 
 type ToolInputStarted struct {
-	CallID         string
-	ProviderCallID string
-	ParentCallID   string
-	Name           string
-	Index          int
-	Descriptor     *agenttool.ToolDescriptor
-	Source         EventSource
+	CallID, ProviderCallID, ParentCallID, Name string
+	Index                                      int
+	Descriptor                                 *agenttool.ToolDescriptor
+	Source                                     EventSource
 }
 
 type ToolInputDelta struct {
-	CallID         string
-	ProviderCallID string
-	Name           string
-	Delta          string
-	Source         EventSource
+	CallID, ProviderCallID, Name, Delta string
+	Source                              EventSource
 }
 
 type ToolStarted struct {
-	CallID         string
-	ProviderCallID string
-	Name           string
-	Index          int
-	Arguments      json.RawMessage
-	Descriptor     *agenttool.ToolDescriptor
-	Source         EventSource
+	CallID, ProviderCallID, Name string
+	Index                        int
+	Arguments                    json.RawMessage
+	Descriptor                   *agenttool.ToolDescriptor
+	Source                       EventSource
 }
 
 type ToolProgress struct {
-	CallID         string
-	ProviderCallID string
-	Name           string
-	Index          int
-	Delta          string
-	Descriptor     *agenttool.ToolDescriptor
-	Source         EventSource
+	CallID, ProviderCallID, Name, Delta string
+	Index                               int
+	Descriptor                          *agenttool.ToolDescriptor
+	Source                              EventSource
 }
 
 type ToolFinished struct {
-	CallID         string
-	ProviderCallID string
-	Name           string
-	Index          int
-	IsError        bool
-	Result         string
-	Descriptor     *agenttool.ToolDescriptor
-	Projection     *agentschema.ToolResult
-	Source         EventSource
+	CallID, ProviderCallID, Name, Result string
+	Index                                int
+	IsError                              bool
+	Descriptor                           *agenttool.ToolDescriptor
+	Projection                           *agentschema.ToolResult
+	Source                               EventSource
 }
 
 type ArtifactProduced struct {
@@ -187,10 +186,8 @@ type GoalUpdated struct {
 const GoalEvaluationFailedCode = "agent_runtime.goal_evaluation_failed"
 
 type GoalEvaluationFailed struct {
-	GoalID       string
-	GoalRevision uint64
-	Code         string
-	Detail       string
+	GoalID, Code, Detail string
+	GoalRevision         uint64
 }
 
 type TodoStatus string
@@ -213,21 +210,16 @@ type TodoState struct {
 }
 
 type TodoUpdated struct{ State TodoState }
-
-type InteractionRequested struct {
-	Request agentinteraction.InteractionRequest
-}
-
+type InteractionRequested struct{ Request agentinteraction.InteractionRequest }
 type InteractionResolved struct {
 	ID         string
 	Resolution agentinteraction.InteractionResolution
 }
 
 type CompactionStarted struct {
-	ID        string
-	Remove    bool
-	Automatic bool
-	Metrics   agenthistory.CompactionMetrics
+	ID                string
+	Remove, Automatic bool
+	Metrics           agenthistory.CompactionMetrics
 }
 
 type CompactionCommitted struct {
@@ -242,40 +234,32 @@ type CompactionRemoved struct {
 }
 
 type CompactionFailed struct {
-	ID                  string
-	Reason              string
-	Automatic           bool
-	ConsecutiveFailures int
-	FailureFuseOpen     bool
-	Metrics             agenthistory.CompactionMetrics
+	ID, Reason                  string
+	Automatic, FailureFuseOpen  bool
+	ConsecutiveFailures         int
+	Metrics                     agenthistory.CompactionMetrics
 }
 
 type CompactionSkipped struct {
-	ID                  string
-	Reason              string
-	Automatic           bool
-	ConsecutiveFailures int
-	FailureFuseOpen     bool
-	Metrics             agenthistory.CompactionMetrics
+	ID, Reason                  string
+	Automatic, FailureFuseOpen  bool
+	ConsecutiveFailures         int
+	Metrics                     agenthistory.CompactionMetrics
 }
 
 type SessionCleared struct{ Revision uint64 }
-
 type ContextLimitReached struct {
 	Scope string
 	Limit int64
 }
-
 type RunSettled struct {
 	Status agentschema.ResultStatus
 	Reason string
 }
-
 type NestedEvent struct {
-	Source       EventSource
-	ParentCallID string
-	SessionID    string
-	Child        Event
+	Source                  EventSource
+	ParentCallID, SessionID string
+	Child                   Event
 }
 
 func (RunAccepted) eventPayload() string          { return "run_accepted" }
@@ -322,8 +306,8 @@ func ForwardNestedEvent(ctx context.Context, event NestedEvent) error {
 	if ctx == nil {
 		return errors.New("nested Agent event has no execution context")
 	}
-	forward, ok := ctx.Value(nestedEventForwarderContextKey{}).(nestedEventForwarder)
-	if !ok || forward == nil {
+	forward, _ := ctx.Value(nestedEventForwarderContextKey{}).(nestedEventForwarder)
+	if forward == nil {
 		return nil
 	}
 	event.SessionID = strings.TrimSpace(event.SessionID)
@@ -335,8 +319,7 @@ func ForwardNestedEvent(ctx context.Context, event NestedEvent) error {
 
 func CloneNestedEvent(event NestedEvent) NestedEvent {
 	event.Source.Path = append([]string(nil), event.Source.Path...)
-	event.ParentCallID = strings.TrimSpace(event.ParentCallID)
-	event.SessionID = strings.TrimSpace(event.SessionID)
+	event.ParentCallID, event.SessionID = strings.TrimSpace(event.ParentCallID), strings.TrimSpace(event.SessionID)
 	if nested, ok := event.Child.Payload.(NestedEvent); ok {
 		event.Child.Payload = CloneNestedEvent(nested)
 	}
@@ -344,65 +327,49 @@ func CloneNestedEvent(event NestedEvent) NestedEvent {
 }
 
 type ActiveOutputSnapshot struct {
-	Content           string
-	Thinking          string
-	ContentTruncated  bool
-	ThinkingTruncated bool
-	RehydrateRequired bool
+	Content, Thinking                                     string
+	ContentTruncated, ThinkingTruncated, RehydrateRequired bool
 }
 
 type ChildTaskSnapshot struct{ Key agentsession.Key }
 
 type SessionSnapshot struct {
-	ChildTasksInitialized bool
-	ChildTasks            []ChildTaskSnapshot
-	Key                   agentsession.Key
-	Cursor                Cursor
-	RetentionStart        Cursor
-	ActiveRunID           string
-	ActiveCommandID       string
-	ActiveAbortPending    bool
-	ActiveStatus          agentschema.ResultStatus
-	ActiveReceiptCursor   Cursor
-	ActiveCycle           int
-	ActiveOutput          ActiveOutputSnapshot
-	QueuedRuns            []QueuedRunSnapshot
-	OpenTools             []OpenToolSnapshot
-	RecentRuns            []RunSummary
-	Goal                  *agentgoal.GoalState
-	Todo                  *TodoState
-	Compaction            *agenthistory.CompactionState
-	ClearRevision         uint64
-	PendingInteractions   []agentinteraction.InteractionRequest
-	MessagesTruncated     bool
+	ChildTasksInitialized, ActiveAbortPending, MessagesTruncated bool
+	ChildTasks                                                   []ChildTaskSnapshot
+	Key                                                          agentsession.Key
+	Cursor, RetentionStart, ActiveReceiptCursor                  Cursor
+	ActiveRunID, ActiveCommandID                                 string
+	ActiveStatus                                                 agentschema.ResultStatus
+	ActiveCycle                                                  int
+	ActiveOutput                                                 ActiveOutputSnapshot
+	QueuedRuns                                                   []QueuedRunSnapshot
+	OpenTools                                                    []OpenToolSnapshot
+	RecentRuns                                                   []RunSummary
+	Goal                                                         *agentgoal.GoalState
+	Todo                                                         *TodoState
+	Compaction                                                   *agenthistory.CompactionState
+	ClearRevision                                                uint64
+	PendingInteractions                                          []agentinteraction.InteractionRequest
 }
 
 type RunSummary struct {
-	ID              string
-	CommandID       string
-	ReceiptCursor   Cursor
-	Status          agentschema.ResultStatus
-	Reason          string
-	ReasonTruncated bool
-	Output          string
+	ID, CommandID, Reason, Output string
+	ReceiptCursor                 Cursor
+	Status                        agentschema.ResultStatus
+	ReasonTruncated               bool
 }
 
 type QueuedRunSnapshot struct {
-	ID                 string
-	CommandID          string
-	ReceiptCursor      Cursor
-	Delivery           InputDelivery
-	Text               string
-	TextTruncated      bool
-	InterruptRequested bool
+	ID, CommandID, Text               string
+	ReceiptCursor                     Cursor
+	Delivery                          InputDelivery
+	TextTruncated, InterruptRequested bool
 }
 
 type OpenToolSnapshot struct {
-	CallID string
-	Name   string
-	RunID  string
-	Cycle  int
-	Source EventSource
+	CallID, Name, RunID string
+	Cycle               int
+	Source              EventSource
 }
 
 type Observation struct {

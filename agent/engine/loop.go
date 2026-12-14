@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -25,29 +26,23 @@ const (
 	maxToolParallelism     = 64
 )
 
-var (
-	errMaxIterations  = errors.New("agent reached configured maximum iterations")
-	errCancelTimeout  = errors.New("cancel timed out")
-	errExecutionEnded = errors.New("execution already ended")
-)
+var errMaxIterations = errors.New("agent reached configured maximum iterations")
 
 type loopConfig struct {
-	Name             string
-	Description      string
-	Instruction      string
-	Model            agentmodel.BaseChatModel
-	ModelIdentity    agentschema.CapabilityIdentity
-	Tools            []agenttool.ToolDefinition
-	ResultProcessor  agenttoolresult.ToolResultProcessor
-	Artifacts        agenttool.ToolArtifactStorage
-	Middlewares      []agentmiddleware.Middleware
-	Retry            *agentretry.RetryConfig
-	ModelMaxAttempts int
-	MaxIterations    int
-	IdleTimeout      time.Duration
-	ToolParallelism  int
-	modelCallGate    modelCallGate
-	permission       *permissionMiddleware
+	Name, Description, Instruction string
+	Model                          agentmodel.BaseChatModel
+	ModelIdentity                  agentschema.CapabilityIdentity
+	Tools                          []agenttool.ToolDefinition
+	ResultProcessor                agenttoolresult.ToolResultProcessor
+	Artifacts                      agenttool.ToolArtifactStorage
+	Middlewares                    []agentmiddleware.Middleware
+	Retry                          *agentretry.RetryConfig
+	ModelMaxAttempts               int
+	MaxIterations                  int
+	IdleTimeout                    time.Duration
+	ToolParallelism                int
+	modelCallGate                  modelCallGate
+	permission                     *permissionChecker
 }
 
 type preparedModelCall struct {
@@ -67,32 +62,27 @@ type loopInput struct {
 	activeUserMessage    *agentschema.Message
 }
 
-type toolBatchPhase string
-
-const (
-	toolBatchPrepared  toolBatchPhase = "prepared"
-	toolBatchCompleted toolBatchPhase = "completed"
+type (
+	toolBatchPhase     string
+	toolExecutionPhase string
 )
 
-type toolExecutionPhase string
-
 const (
+	toolBatchPrepared     toolBatchPhase     = "prepared"
+	toolBatchCompleted    toolBatchPhase     = "completed"
 	toolExecutionStarted  toolExecutionPhase = "started"
 	toolExecutionProgress toolExecutionPhase = "progress"
 	toolExecutionFinished toolExecutionPhase = "finished"
 )
 
 type toolExecutionEvent struct {
-	Phase          toolExecutionPhase
-	Index          int
-	ExecutionID    string
-	ProviderCallID string
-	ParentCallID   string
-	ToolName       string
-	Arguments      json.RawMessage
-	Definition     agenttool.ToolDefinitionSnapshot
-	Delta          string
-	Result         *agentschema.ToolResult
+	Phase                                     toolExecutionPhase
+	Index                                     int
+	ExecutionID, ProviderCallID, ParentCallID string
+	ToolName, Delta                           string
+	Arguments                                 json.RawMessage
+	Definition                                agenttool.ToolDefinitionSnapshot
+	Result                                    *agentschema.ToolResult
 }
 
 // loopObserver receives synchronous callbacks from modelToolLoop.
@@ -104,13 +94,9 @@ type loopObserver struct {
 	onContinuation     func(messages []*agentschema.Message) error
 	onToolBatch        func(phase toolBatchPhase, messages []*agentschema.Message) error
 	onToolExecution    func(event *toolExecutionEvent) error
-	onAssistantDelta   func(ordinal int, delta string, thinking bool) error
-	onToolInputStarted func(event agentevent.ToolInputStarted) error
-	onToolInputDelta   func(event agentevent.ToolInputDelta) error
+	onLiveEvent        func(payload agentevent.EventPayload) error
 	onAssistantMessage func(msg *agentschema.Message, ordinal int, discarded bool) error
 	onToolMessage      func(msg *agentschema.Message, executionID, providerCallID string) error
-	onModelRetry       func(retry agentevent.ModelRetry) error
-	onNestedEvent      func(event agentevent.NestedEvent) error
 }
 
 func (o *loopObserver) touch() {
@@ -118,6 +104,7 @@ func (o *loopObserver) touch() {
 		o.activity()
 	}
 }
+
 func (o *loopObserver) toolExecution(ev *toolExecutionEvent) error {
 	o.touch()
 	if o == nil || o.onToolExecution == nil {
@@ -127,124 +114,108 @@ func (o *loopObserver) toolExecution(ev *toolExecutionEvent) error {
 	defer o.mu.Unlock()
 	return o.onToolExecution(ev)
 }
-func (o *loopObserver) assistantDelta(n int, d string, thinking bool) error {
+
+func (o *loopObserver) liveEvent(payload agentevent.EventPayload) error {
 	o.touch()
-	if o == nil || o.onAssistantDelta == nil || d == "" {
-		return nil
-	}
-	return o.onAssistantDelta(n, d, thinking)
-}
-func (o *loopObserver) nestedEvent(ev agentevent.NestedEvent) error {
-	o.touch()
-	if o == nil || o.onNestedEvent == nil {
+	if o == nil || o.onLiveEvent == nil {
 		return nil
 	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	return o.onNestedEvent(ev)
+	return o.onLiveEvent(payload)
 }
 
-type modelToolLoop struct {
-	name             string
-	description      string
-	instruction      string
-	model            agentmodel.BaseChatModel
-	modelIdentity    agentschema.CapabilityIdentity
-	tools            []agenttool.ToolDefinition
-	middlewares      []agentmiddleware.Middleware
-	resultProcessor  agenttoolresult.ToolResultProcessor
-	artifacts        agenttool.ToolArtifactStorage
-	retry            *agentretry.RetryConfig
-	modelMaxAttempts int
-	maxIterations    int
-	idleTimeout      time.Duration
-	toolParallelism  int
-	modelCallGate    modelCallGate
-	permission       *permissionMiddleware
-}
+type modelToolLoop struct{ loopConfig }
 
-func newModelToolLoop(ctx context.Context, config loopConfig) (*modelToolLoop, error) {
+func newModelToolLoop(ctx context.Context, cfg loopConfig) (*modelToolLoop, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if config.Model == nil {
+	if cfg.Model == nil {
 		return nil, errors.New("new agent: model is required")
 	}
-	tools := append([]agenttool.ToolDefinition(nil), config.Tools...)
-	if _, err := agenttool.NewRegistry(ctx, tools...); err != nil {
+	cfg.Tools = append([]agenttool.ToolDefinition(nil), cfg.Tools...)
+	if _, err := agenttool.NewRegistry(ctx, cfg.Tools...); err != nil {
 		return nil, fmt.Errorf("new agent: %w", err)
 	}
-	middlewares := append([]agentmiddleware.Middleware(nil), config.Middlewares...)
-	for i, mw := range middlewares {
+	cfg.Middlewares = append([]agentmiddleware.Middleware(nil), cfg.Middlewares...)
+	for i, mw := range cfg.Middlewares {
 		if mw == nil {
 			return nil, fmt.Errorf("new agent: nil middleware at index %d", i)
 		}
 	}
-	if config.ResultProcessor != nil {
-		if err := config.ResultProcessor.Identity().Validate("ToolResultProcessor"); err != nil {
+	if cfg.ResultProcessor != nil {
+		if err := cfg.ResultProcessor.Identity().Validate("ToolResultProcessor"); err != nil {
 			return nil, fmt.Errorf("new agent: %w", err)
 		}
 	}
-	if config.Artifacts != nil {
-		if err := config.Artifacts.Identity().Validate("ToolArtifactStorage"); err != nil {
+	if cfg.Artifacts != nil {
+		if err := cfg.Artifacts.Identity().Validate("ToolArtifactStorage"); err != nil {
 			return nil, fmt.Errorf("new agent: %w", err)
 		}
 	}
-	if config.ModelMaxAttempts < 0 || config.MaxIterations < 0 || config.IdleTimeout < 0 {
+	if cfg.ModelMaxAttempts < 0 || cfg.MaxIterations < 0 || cfg.IdleTimeout < 0 {
 		return nil, errors.New("new agent: execution limits cannot be negative")
 	}
-	parallelism := config.ToolParallelism
-	if parallelism < 1 {
-		parallelism = defaultToolParallelism
-	} else if parallelism > maxToolParallelism {
-		parallelism = maxToolParallelism
+	cfg.ModelMaxAttempts = max(1, cfg.ModelMaxAttempts)
+	if cfg.ToolParallelism < 1 {
+		cfg.ToolParallelism = defaultToolParallelism
+	} else {
+		cfg.ToolParallelism = min(cfg.ToolParallelism, maxToolParallelism)
 	}
-	return &modelToolLoop{
-		name: config.Name, description: config.Description, instruction: config.Instruction,
-		model: config.Model, modelIdentity: config.ModelIdentity, tools: tools, middlewares: middlewares,
-		resultProcessor: config.ResultProcessor, artifacts: config.Artifacts, retry: config.Retry,
-		modelMaxAttempts: max(1, config.ModelMaxAttempts), maxIterations: config.MaxIterations,
-		idleTimeout: config.IdleTimeout, toolParallelism: parallelism,
-		modelCallGate: config.modelCallGate, permission: config.permission,
-	}, nil
+	return &modelToolLoop{loopConfig: cfg}, nil
 }
 
 func (agent *modelToolLoop) eventSource() agentevent.EventSource {
-	if agent == nil || agent.name == "" {
+	if agent == nil || agent.Name == "" {
 		return agentevent.EventSource{}
 	}
-	return agentevent.EventSource{Name: agent.name, Path: []string{agent.name}}
+	return agentevent.EventSource{Name: agent.Name, Path: []string{agent.Name}}
 }
 
-func (agent *modelToolLoop) prepareModelRequest(ctx context.Context, messages []*agentschema.Message, stablePrefixMessages int, enableStreaming bool) (*agentmodel.ModelRequestSnapshot, error) {
+func (agent *modelToolLoop) initRunState(ctx context.Context, messages []*agentschema.Message, stablePrefix int) (context.Context, *agentmiddleware.RunContext, *agenttool.Registry, *agentmiddleware.RunState, []*agentschema.Message, error) {
+	if stablePrefix < 0 || stablePrefix > len(messages) {
+		return ctx, nil, nil, nil, nil, errors.New("stable prefix boundary is outside messages")
+	}
+	if err := contextError(ctx); err != nil {
+		return ctx, nil, nil, nil, nil, err
+	}
+	runCtx := &agentmiddleware.RunContext{Instruction: agent.Instruction, Tools: append([]agenttool.ToolDefinition(nil), agent.Tools...)}
+	var err error
+	for _, mw := range agent.Middlewares {
+		if ctx, runCtx, err = mw.BeforeAgent(ctx, runCtx); err != nil {
+			return ctx, nil, nil, nil, nil, fmt.Errorf("before agent middleware: %w", err)
+		}
+		if ctx == nil || runCtx == nil {
+			return ctx, nil, nil, nil, nil, errors.New("before agent middleware returned nil context")
+		}
+	}
+	ctx = agenttool.ContextWithDefinitionToolArtifactStorage(ctx, agent.Artifacts)
+	registry, err := agenttool.NewRegistry(ctx, runCtx.Tools...)
+	if err != nil {
+		return ctx, nil, nil, nil, nil, fmt.Errorf("prepare tool registry: %w", err)
+	}
+	state := &agentmiddleware.RunState{ToolInfos: registry.Schemas()}
+	state.Messages, stablePrefix = prependInstruction(runCtx.Instruction, agentschema.CloneMessages(messages), stablePrefix)
+	return ctx, runCtx, registry, state, agentschema.CloneMessages(state.Messages[:stablePrefix]), nil
+}
+
+func (agent *modelToolLoop) prepareModelRequest(ctx context.Context, messages []*agentschema.Message, stablePrefix int, enableStreaming bool) (*agentmodel.ModelRequestSnapshot, error) {
 	if agent == nil {
 		return nil, errors.New("prepare model request: nil agent")
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if stablePrefixMessages < 0 || stablePrefixMessages > len(messages) {
-		return nil, errors.New("runner: stable prefix boundary is outside messages")
-	}
-	ctx, finish, err := agentexecution.BeginRootInvocation(ctx, agent.name)
+	ctx, finish, err := agentexecution.BeginRootInvocation(ctx, agent.Name)
 	if err != nil {
 		return nil, fmt.Errorf("start Agent invocation: %w", err)
 	}
 	defer func() { _ = finish() }()
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	ctx, runCtx, registry, err := agent.runBeforeAgent(ctx)
+	ctx, runCtx, _, state, seed, err := agent.initRunState(ctx, messages, stablePrefix)
 	if err != nil {
 		return nil, err
 	}
-	state := &agentmiddleware.RunState{ToolInfos: registry.Schemas()}
-	if runCtx.Instruction != "" {
-		state.Messages = append(state.Messages, agentschema.SystemMessage(runCtx.Instruction))
-		stablePrefixMessages++
-	}
-	state.Messages = append(state.Messages, agentschema.CloneMessages(messages)...)
-	seed := agentschema.CloneMessages(state.Messages[:stablePrefixMessages])
 	step, err := agent.prepareModelStep(ctx, state, &modelStepContext{
 		ModelContext:     agentmiddleware.ModelContext{Tools: agentschema.CloneToolInfos(state.ToolInfos)},
 		stablePrefixSeed: agentschema.CloneMessages(seed), instruction: runCtx.Instruction,
@@ -253,32 +224,13 @@ func (agent *modelToolLoop) prepareModelRequest(ctx context.Context, messages []
 		return nil, err
 	}
 	step.call.stablePrefixMessages = authenticatedStablePrefixMessages(step.call.Messages, seed)
-	projected, err := projectToolArtifactPaths(step.ctx, agent.artifacts, step.call.Messages)
+	projected, err := projectToolArtifactPaths(step.ctx, agent.Artifacts, step.call.Messages)
 	if err != nil {
 		return nil, err
 	}
 	call := *step.call
 	call.Messages = projected
 	return call.Snapshot(), nil
-}
-
-func (agent *modelToolLoop) runBeforeAgent(ctx context.Context) (context.Context, *agentmiddleware.RunContext, *agenttool.Registry, error) {
-	runCtx := &agentmiddleware.RunContext{Instruction: agent.instruction, Tools: append([]agenttool.ToolDefinition(nil), agent.tools...)}
-	var err error
-	for _, mw := range agent.middlewares {
-		if ctx, runCtx, err = mw.BeforeAgent(ctx, runCtx); err != nil {
-			return ctx, nil, nil, fmt.Errorf("before agent middleware: %w", err)
-		}
-		if ctx == nil || runCtx == nil {
-			return ctx, nil, nil, errors.New("before agent middleware returned nil context")
-		}
-	}
-	ctx = agenttool.ContextWithDefinitionToolArtifactStorage(ctx, agent.artifacts)
-	registry, err := agenttool.NewRegistry(ctx, runCtx.Tools...)
-	if err != nil {
-		return ctx, nil, nil, fmt.Errorf("prepare tool registry: %w", err)
-	}
-	return ctx, runCtx, registry, nil
 }
 
 func (agent *modelToolLoop) run(parent context.Context, input *loopInput, cancel *cancelControl, observer *loopObserver) (runErr error) {
@@ -296,17 +248,16 @@ func (agent *modelToolLoop) run(parent context.Context, input *loopInput, cancel
 	if observer == nil {
 		observer = &loopObserver{}
 	}
-	if agent != nil && agent.idleTimeout > 0 {
+	if agent != nil && agent.IdleTimeout > 0 {
 		var touch, stopIdle func()
-		ctx, touch, stopIdle = agentasync.StartIdleTimeout(ctx, agent.idleTimeout)
+		ctx, touch, stopIdle = agentasync.StartIdleTimeout(ctx, agent.IdleTimeout)
 		defer stopIdle()
 		observer.activity = touch
 	}
-	cancel.bind(stop)
 	if agent == nil || input == nil {
 		return errors.New("run agent: nil agent or input")
 	}
-	ctx, finish, err := agentexecution.BeginRootInvocation(ctx, agent.name)
+	ctx, finish, err := agentexecution.BeginRootInvocation(ctx, agent.Name)
 	if err != nil {
 		return fmt.Errorf("start Agent invocation: %w", err)
 	}
@@ -315,28 +266,14 @@ func (agent *modelToolLoop) run(parent context.Context, input *loopInput, cancel
 			runErr = fmt.Errorf("finish Agent invocation: %w", finishErr)
 		}
 	}()
-	if input.stablePrefixMessages < 0 || input.stablePrefixMessages > len(input.Messages) {
-		return errors.New("run agent: stable prefix boundary is outside input messages")
-	}
-	if err := agent.contextError(ctx, cancel); err != nil {
-		return err
-	}
-	ctx, runCtx, registry, err := agent.runBeforeAgent(ctx)
+	ctx, runCtx, registry, state, stableSeed, err := agent.initRunState(ctx, input.Messages, input.stablePrefixMessages)
 	if err != nil {
 		return err
 	}
-	state := &agentmiddleware.RunState{ToolInfos: registry.Schemas()}
-	stablePrefix := input.stablePrefixMessages
-	if runCtx.Instruction != "" {
-		state.Messages = append(state.Messages, agentschema.SystemMessage(runCtx.Instruction))
-		stablePrefix++
-	}
-	state.Messages = append(state.Messages, agentschema.CloneMessages(input.Messages)...)
-	stableSeed := agentschema.CloneMessages(state.Messages[:stablePrefix])
 	activeUser := agentschema.CloneMessage(input.activeUserMessage)
 
 	for iteration := 0; ; iteration++ {
-		if err := agent.contextError(ctx, cancel); err != nil {
+		if err := contextError(ctx); err != nil {
 			return err
 		}
 		if reader := completionReaderFromContext(ctx); reader != nil {
@@ -352,7 +289,7 @@ func (agent *modelToolLoop) run(parent context.Context, input *loopInput, cancel
 				}
 			}
 		}
-		if agent.maxIterations > 0 && iteration >= agent.maxIterations {
+		if agent.MaxIterations > 0 && iteration >= agent.MaxIterations {
 			return errMaxIterations
 		}
 		step, err := agent.prepareModelStep(ctx, state, &modelStepContext{
@@ -380,12 +317,11 @@ func (agent *modelToolLoop) run(parent context.Context, input *loopInput, cancel
 		reader := completionReaderFromContext(ctx)
 		deferFinal := reader != nil && reader.HasCompletions()
 		assistant, ordinal, accepted, nextCtx, err := agent.callModelWithRetry(ctx, call, modelCtx, registry, observer, cancel, deferFinal)
-		ctx = nextCtx
-		stableSeed = agentschema.CloneMessages(modelCtx.stablePrefixSeed)
+		ctx, stableSeed = nextCtx, agentschema.CloneMessages(modelCtx.stablePrefixSeed)
 		if err != nil {
 			var cancelErr *cancelError
 			if !errors.As(err, &cancelErr) {
-				if cErr := agent.contextError(ctx, cancel); cErr != nil {
+				if cErr := contextError(ctx); cErr != nil {
 					err = cErr
 				}
 			}
@@ -409,7 +345,7 @@ func (agent *modelToolLoop) run(parent context.Context, input *loopInput, cancel
 		}
 		assistant.AgentMeta = &agentschema.AgentMessageMeta{ModelResponseOrdinal: ordinal}
 		state.Messages = append(state.Messages, assistant.Clone())
-		for _, mw := range agent.middlewares {
+		for _, mw := range agent.Middlewares {
 			if ctx, state, err = mw.AfterModelRewriteState(ctx, state, &modelCtx.ModelContext); err != nil {
 				return fmt.Errorf("after model middleware: %w", err)
 			}
@@ -417,13 +353,10 @@ func (agent *modelToolLoop) run(parent context.Context, input *loopInput, cancel
 				return errors.New("after model middleware returned nil state or context")
 			}
 		}
-		for i := len(state.Messages) - 1; i >= 0; i-- {
-			if state.Messages[i] != nil && state.Messages[i].Role == agentschema.Assistant {
-				assistant = state.Messages[i].Clone()
-				break
-			}
+		if idx := lastAssistantIndex(state.Messages); idx >= 0 {
+			assistant = state.Messages[idx].Clone()
 		}
-		if err := agent.contextError(ctx, cancel); err != nil {
+		if err := contextError(ctx); err != nil {
 			return err
 		}
 		if len(assistant.ToolCalls) == 0 {
@@ -442,7 +375,7 @@ func (agent *modelToolLoop) run(parent context.Context, input *loopInput, cancel
 			} else if ready {
 				continue
 			}
-			for _, mw := range agent.middlewares {
+			for _, mw := range agent.Middlewares {
 				if ctx, err = mw.AfterAgent(ctx, state); err != nil {
 					return fmt.Errorf("after agent middleware: %w", err)
 				}
@@ -457,26 +390,32 @@ func (agent *modelToolLoop) run(parent context.Context, input *loopInput, cancel
 		for i := range preparedCalls {
 			assistant.ToolCalls[i] = preparedCalls[i].call
 		}
-		for i := len(state.Messages) - 1; i >= 0; i-- {
-			if state.Messages[i] != nil && state.Messages[i].Role == agentschema.Assistant {
-				state.Messages[i] = assistant.Clone()
-				break
-			}
+		if idx := lastAssistantIndex(state.Messages); idx >= 0 {
+			state.Messages[idx] = assistant.Clone()
 		}
 		if err := agent.publishToolBatchBoundary(toolBatchPrepared, []*agentschema.Message{assistant}, observer); err != nil {
 			return err
 		}
 		var toolResults []toolExecutionResult
 		if finishReason, class := agentmodel.ClassifyResponseFinishReason(assistant.ResponseMeta); class.Incomplete() {
-			toolResults, err = agent.incompleteModelToolResults(preparedCalls, finishReason, observer)
+			if finishReason = strings.TrimSpace(finishReason); finishReason == "" {
+				finishReason = "incomplete"
+			}
+			toolResults = make([]toolExecutionResult, len(preparedCalls))
+			err = agent.finishSyntheticTools(preparedCalls, toolResults, observer, agentschema.ToolSyntheticModelIncomplete, false, func(preparedToolCall) string {
+				return fmt.Sprintf("tool call was not executed because the model response ended with finish_reason %q; arguments may be incomplete", finishReason)
+			})
 		} else {
 			toolResults, err = agent.executePreparedToolBatch(ctx, preparedCalls, observer, cancel)
 		}
+		completedBatch := make([]*agentschema.Message, 1, len(toolResults)+1)
+		completedBatch[0] = assistant.Clone()
 		for _, r := range toolResults {
 			if r.message == nil {
 				continue
 			}
 			state.Messages = append(state.Messages, r.message.Clone())
+			completedBatch = append(completedBatch, r.message.Clone())
 			observer.touch()
 			if observer.onToolMessage != nil {
 				if emitErr := observer.onToolMessage(r.message.Clone(), r.executionID, r.providerCallID); emitErr != nil && err == nil {
@@ -485,17 +424,10 @@ func (agent *modelToolLoop) run(parent context.Context, input *loopInput, cancel
 			}
 		}
 		if err != nil {
-			if cErr := agent.contextError(ctx, cancel); cErr != nil {
+			if cErr := contextError(ctx); cErr != nil {
 				err = cErr
 			}
 			return err
-		}
-		completedBatch := make([]*agentschema.Message, 1, len(toolResults)+1)
-		completedBatch[0] = assistant.Clone()
-		for _, r := range toolResults {
-			if r.message != nil {
-				completedBatch = append(completedBatch, r.message.Clone())
-			}
 		}
 		if err := agent.publishToolBatchBoundary(toolBatchCompleted, completedBatch, observer); err != nil {
 			return err
@@ -503,15 +435,24 @@ func (agent *modelToolLoop) run(parent context.Context, input *loopInput, cancel
 		if cancelErr := cancel.safePoint(cancelAfterTools | cancelAfterModel); cancelErr != nil {
 			return cancelErr
 		}
-		if err := agent.contextError(ctx, cancel); err != nil {
+		if err := contextError(ctx); err != nil {
 			return err
 		}
 	}
 }
 
+func lastAssistantIndex(messages []*agentschema.Message) int {
+	for i := len(messages) - 1; i >= 0; i-- {
+		if messages[i] != nil && messages[i].Role == agentschema.Assistant {
+			return i
+		}
+	}
+	return -1
+}
+
 func (agent *modelToolLoop) continueAfterResponse(ctx context.Context, state *agentmiddleware.RunState, assistant *agentschema.Message, observer *loopObserver) (context.Context, bool, error) {
 	var feedback []*agentschema.Message
-	for _, mw := range agent.middlewares {
+	for _, mw := range agent.Middlewares {
 		nextCtx, frags, err := mw.BeforeAgentCompletion(ctx, state)
 		if err != nil {
 			return ctx, false, fmt.Errorf("before agent completion middleware: %w", err)
@@ -583,12 +524,9 @@ func (agent *modelToolLoop) publishToolBatchBoundary(phase toolBatchPhase, messa
 	return observer.onToolBatch(phase, agentschema.CloneMessages(messages))
 }
 
-func (agent *modelToolLoop) contextError(ctx context.Context, cancel *cancelControl) error {
+func contextError(ctx context.Context) error {
 	if ctx == nil || ctx.Err() == nil {
 		return nil
-	}
-	if cancelErr := cancel.immediateError(); cancelErr != nil {
-		return cancelErr
 	}
 	if cause := context.Cause(ctx); cause != nil {
 		return cause
@@ -596,103 +534,46 @@ func (agent *modelToolLoop) contextError(ctx context.Context, cancel *cancelCont
 	return ctx.Err()
 }
 
-// --- Cancellation & early completion control ---
+// --- Safe-point cancellation control ---
 
 type cancelMode int
 
 const (
-	cancelImmediately cancelMode = 0
-	cancelAfterModel  cancelMode = 1 << iota
+	cancelAfterModel cancelMode = 1 << iota
 	cancelAfterTools
 	cancelModel
 )
 
-type cancelInfo struct {
-	Mode      cancelMode
-	Escalated bool
-	Timeout   bool
-}
+type cancelError struct{ mode cancelMode }
 
-type cancelError struct{ Info *cancelInfo }
-
-func (e *cancelError) Error() string {
-	if e == nil || e.Info == nil {
-		return "agent canceled"
-	}
-	return fmt.Sprintf("agent canceled: mode=%v, escalated=%v", e.Info.Mode, e.Info.Escalated)
-}
+func (e *cancelError) Error() string { return fmt.Sprintf("agent canceled: mode=%v", e.mode) }
 
 type cancelControl struct {
 	mu            sync.Mutex
-	requested     bool
-	immediate     bool
 	mode          cancelMode
-	escalated     bool
-	timedOut      bool
-	cancel        context.CancelFunc
 	modelCancel   context.CancelFunc
-	timer         *time.Timer
 	terminal      bool
-	handled       bool
-	result        error
-	done          chan struct{}
 	requestedDone chan struct{}
 	requestedOnce sync.Once
 }
 
 func newLoopCancellation() *cancelControl {
-	return &cancelControl{done: make(chan struct{}), requestedDone: make(chan struct{})}
+	return &cancelControl{requestedDone: make(chan struct{})}
 }
 
-func (c *cancelControl) wait() error {
-	<-c.done
+func (c *cancelControl) request(mode cancelMode) bool {
+	if c == nil || mode == 0 {
+		return false
+	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.result
-}
-
-func (c *cancelControl) request(mode cancelMode, timeout time.Duration) bool {
-	c.mu.Lock()
-	if c.terminal || c.handled {
+	if c.terminal {
 		c.mu.Unlock()
 		return false
 	}
-	c.requested = true
-	if mode == cancelImmediately {
-		c.immediate = true
-		if c.timer != nil {
-			c.timer.Stop()
-			c.timer = nil
-		}
-	} else {
-		c.mode |= mode
-	}
-	cancel, modelCancel := c.cancel, c.modelCancel
-	stopModel, shouldCancel := c.mode&cancelModel != 0, c.immediate
-	if timeout > 0 && !c.immediate {
-		if c.timer != nil {
-			c.timer.Stop()
-		}
-		c.timer = time.AfterFunc(timeout, func() {
-			defer func() { _ = recover() }()
-			c.mu.Lock()
-			if c.terminal || c.handled || !c.requested {
-				c.mu.Unlock()
-				return
-			}
-			c.immediate, c.escalated, c.timedOut = true, true, true
-			fn := c.cancel
-			c.mu.Unlock()
-			if fn != nil {
-				fn()
-			}
-		})
-	}
+	c.mode |= mode
+	modelCancel, stopModel := c.modelCancel, c.mode&cancelModel != 0
 	c.mu.Unlock()
 	c.requestedOnce.Do(func() { close(c.requestedDone) })
-	if shouldCancel && cancel != nil {
-		cancel()
-	}
 	if stopModel && modelCancel != nil {
 		modelCancel()
 	}
@@ -706,7 +587,7 @@ func (c *cancelControl) bindModel(fn context.CancelFunc) context.CancelFunc {
 	c.mu.Lock()
 	prev := c.modelCancel
 	c.modelCancel = fn
-	stop := c.requested && c.mode&cancelModel != 0
+	stop := !c.terminal && c.mode&cancelModel != 0
 	c.mu.Unlock()
 	if stop && fn != nil {
 		fn()
@@ -720,7 +601,7 @@ func (c *cancelControl) pending(point cancelMode) bool {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.requested && !c.immediate && !c.terminal && !c.handled && c.mode&point != 0
+	return !c.terminal && c.mode&point != 0
 }
 
 func (c *cancelControl) requestedSignal() <-chan struct{} {
@@ -730,57 +611,17 @@ func (c *cancelControl) requestedSignal() <-chan struct{} {
 	return c.requestedDone
 }
 
-func (c *cancelControl) bind(fn context.CancelFunc) {
-	if c == nil {
-		return
-	}
-	c.mu.Lock()
-	c.cancel = fn
-	shouldCancel := c.requested && c.immediate && !c.terminal
-	c.mu.Unlock()
-	if shouldCancel {
-		fn()
-	}
-}
-
 func (c *cancelControl) safePoint(point cancelMode) *cancelError {
 	if c == nil {
 		return nil
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.requested || c.terminal || c.handled || (!c.immediate && c.mode&point == 0) {
+	if c.terminal || c.mode&point == 0 {
 		return nil
 	}
-	return c.markHandledLocked()
-}
-
-func (c *cancelControl) immediateError() *cancelError {
-	if c == nil {
-		return nil
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if !c.requested || !c.immediate || c.terminal || c.handled {
-		return nil
-	}
-	return c.markHandledLocked()
-}
-
-func (c *cancelControl) markHandledLocked() *cancelError {
-	c.handled, c.terminal = true, true
-	if c.timer != nil {
-		c.timer.Stop()
-	}
-	if c.timedOut {
-		c.result = errCancelTimeout
-	}
-	close(c.done)
-	mode := c.mode
-	if !c.escalated && c.immediate {
-		mode = cancelImmediately
-	}
-	return &cancelError{Info: &cancelInfo{Mode: mode, Escalated: c.escalated, Timeout: c.timedOut}}
+	c.terminal = true
+	return &cancelError{mode: c.mode}
 }
 
 func (c *cancelControl) finish() {
@@ -788,40 +629,6 @@ func (c *cancelControl) finish() {
 		return
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.terminal {
-		return
-	}
 	c.terminal = true
-	if c.timer != nil {
-		c.timer.Stop()
-	}
-	c.result = errExecutionEnded
-	close(c.done)
-}
-
-type runCompletionControl struct {
-	mu        sync.RWMutex
-	requested bool
-	cancel    *cancelControl
-}
-
-func (c *runCompletionControl) requestCompletion() bool {
-	c.mu.Lock()
-	c.requested = true
-	ctrl := c.cancel
 	c.mu.Unlock()
-	if ctrl == nil {
-		return false
-	}
-	return ctrl.request(cancelAfterTools, 0)
-}
-
-func (c *runCompletionControl) requestedCompletion() bool {
-	if c == nil {
-		return false
-	}
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.requested
 }

@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"sort"
-	"strings"
 
 	agentcompaction "github.com/alfredxw/denova/agent/context/compaction"
 	agenthistory "github.com/alfredxw/denova/agent/context/history"
@@ -17,6 +16,10 @@ import (
 	agentsession "github.com/alfredxw/denova/agent/session"
 	agentcanonical "github.com/alfredxw/denova/agent/session/canonical"
 )
+
+func (s *Session) isBusyLocked() bool {
+	return s.active != nil && !s.active.isSuspended() || s.maintenance
+}
 
 // LoadCanonicalHistory reuses an aligned active checkpoint or reconstructs it
 // from the canonical source. Call before admission and structural operations.
@@ -35,7 +38,7 @@ func (s *Session) LoadCanonicalHistory(ctx context.Context, source agentcanonica
 		return errors.New("canonical history head is incomplete")
 	}
 	s.mu.Lock()
-	if s.active != nil && !s.active.isSuspended() || s.maintenance {
+	if s.isBusyLocked() {
 		s.mu.Unlock()
 		return agentschema.ErrSessionBusy
 	}
@@ -64,7 +67,7 @@ func (s *Session) LoadCanonicalHistory(ctx context.Context, source agentcanonica
 			}
 			s.mu.Lock()
 			defer s.mu.Unlock()
-			if after != head || s.revision != rev || s.active != nil && !s.active.isSuspended() || s.maintenance {
+			if after != head || s.revision != rev || s.isBusyLocked() {
 				return agentschema.ErrSessionBusy
 			}
 			s.engineState = restored
@@ -94,7 +97,7 @@ func (s *Session) loadCanonicalMessages(ctx context.Context, messages []*agentsc
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.active != nil && !s.active.isSuspended() || s.maintenance {
+	if s.isBusyLocked() {
 		return agentschema.ErrSessionBusy
 	}
 	outputCommitted := false
@@ -112,7 +115,7 @@ func (s *Session) loadCanonicalMessages(ctx context.Context, messages []*agentsc
 		return err
 	}
 	if change.Persist {
-		var records []agentsession.Record
+		records := make([]agentsession.Record, 0, len(change.Invalidated)+1)
 		for _, capName := range change.Invalidated {
 			rec, err := sessionRecord(sessionCapabilityDeleteRecord, persistedCapability{Capability: capName})
 			if err != nil {
@@ -136,10 +139,7 @@ func (s *Session) loadCanonicalMessages(ctx context.Context, messages []*agentsc
 		delete(s.capabilities, capName)
 		delete(s.durableCapabilities, capName)
 	}
-	for _, id := range change.CompletionIDs {
-		s.taskCompletions.delivered[id] = struct{}{}
-		delete(s.taskCompletions.pending, id)
-	}
+	s.markCompletionsDeliveredLocked(change.CompletionIDs)
 	return nil
 }
 
@@ -178,11 +178,10 @@ func (run *Run) commitCanonical(_ context.Context, update agentengine.CanonicalU
 		nextState, nextSnap, cp = cand.State, cand.Snapshot, cand.Checkpoint
 		appendRec := func(kind string, v any) error {
 			rec, err := sessionRecord(kind, v)
-			if err != nil {
-				return err
+			if err == nil {
+				records = append(records, rec)
 			}
-			records = append(records, rec)
-			return nil
+			return err
 		}
 		if update.Stage == agentcanonical.CommitInput {
 			if err := appendRec(sessionInputUpdateRecord, persistedInputUpdate{
@@ -236,17 +235,12 @@ func (run *Run) commitCanonical(_ context.Context, update agentengine.CanonicalU
 	s.engineState, s.messageCheckpoint = nextState, cp
 	nextSnap.Capabilities = agentschema.CloneRawStateMap(s.capabilities)
 	for capName, val := range update.CapabilityStates {
-		s.capabilities[capName] = append(json.RawMessage(nil), val...)
-		s.durableCapabilities[capName] = append(json.RawMessage(nil), val...)
-		nextSnap.Capabilities[capName] = append(json.RawMessage(nil), val...)
+		s.capabilities[capName], s.durableCapabilities[capName], nextSnap.Capabilities[capName] = cloneBytes(val), cloneBytes(val), cloneBytes(val)
 	}
 	if update.Tool != nil {
 		run.tools[update.Tool.CallID] = *update.Tool
 	}
-	for _, id := range completionIDs {
-		s.taskCompletions.delivered[id] = struct{}{}
-		delete(s.taskCompletions.pending, id)
-	}
+	s.markCompletionsDeliveredLocked(completionIDs)
 	for _, rec := range records {
 		if rec.Kind == sessionInputUpdateRecord {
 			if err := s.replayInput(rec); err != nil {
@@ -254,7 +248,7 @@ func (run *Run) commitCanonical(_ context.Context, update agentengine.CanonicalU
 			}
 		}
 	}
-	nextSnap.State = append(json.RawMessage(nil), nextState...)
+	nextSnap.State = cloneBytes(nextState)
 	run.mu.Lock()
 	run.snapshot = nextSnap
 	run.mu.Unlock()
@@ -266,7 +260,7 @@ func (run *Run) commitProductAcceptance(ctx context.Context, result *agentschema
 		return errors.New("product acceptance requires an embedded canonical journal")
 	}
 	run.session.mu.RLock()
-	state := append(json.RawMessage(nil), run.session.engineState...)
+	state := cloneBytes(run.session.engineState)
 	var fact *agentengine.PersistedTool
 	if result != nil {
 		stored, found := run.tools[agentexecution.CurrentToolExecutionID(ctx)]
@@ -290,11 +284,9 @@ type runJournalPort struct{ run *Run }
 func (p runJournalPort) CommitCanonical(ctx context.Context, u agentengine.CanonicalUpdate, c func(agentcanonical.CanonicalCheckpoint) error) error {
 	return p.run.commitCanonical(ctx, u, c)
 }
-
 func (p runJournalPort) CommitProductAcceptance(ctx context.Context, r *agentschema.ToolResult, c func(agentcanonical.CanonicalCheckpoint) error) error {
 	return p.run.commitProductAcceptance(ctx, r, c)
 }
-
 func (p runJournalPort) ToolFacts() map[string]agentengine.PersistedTool { return p.run.toolFacts() }
 
 func contextCapabilityRecords(states map[string]json.RawMessage) ([]agentsession.Record, error) {
@@ -322,12 +314,12 @@ func (run *Run) commitContextCheckpoint(update agentengine.TranscriptUpdated) er
 		return err
 	}
 	run.mu.Lock()
-	run.snapshot.State = append(json.RawMessage(nil), state...)
+	run.snapshot.State = cloneBytes(state)
 	if run.snapshot.Capabilities == nil {
 		run.snapshot.Capabilities = make(map[string]json.RawMessage)
 	}
 	for k, v := range update.CapabilityStates {
-		run.snapshot.Capabilities[k] = append(json.RawMessage(nil), v...)
+		run.snapshot.Capabilities[k] = cloneBytes(v)
 	}
 	run.mu.Unlock()
 	for k, v := range update.CapabilityStates {
@@ -371,36 +363,58 @@ func (s *Session) commitContextCheckpointLocked(ctx context.Context, update agen
 		if err != nil {
 			return nil, err
 		}
-		s.engineState = append(json.RawMessage(nil), update.State...)
+		s.engineState = cloneBytes(update.State)
 		if s.canonicalMessages {
 			s.messageCheckpoint = cp
 		}
 		for k, v := range update.CapabilityStates {
-			s.capabilities[k] = append(json.RawMessage(nil), v...)
-			s.durableCapabilities[k] = append(json.RawMessage(nil), v...)
+			s.capabilities[k], s.durableCapabilities[k] = cloneBytes(v), cloneBytes(v)
 		}
 	}
 	return update.State, nil
 }
 
+func (s *Session) runCompactionOp(cmdID, prefix string, fn func(agentengine.CompactionCall) (agentengine.CompactionOutcome, error)) (agentengine.CompactionOutcome, error) {
+	if err := s.usable(); err != nil {
+		return agentengine.CompactionOutcome{}, err
+	}
+	s.mu.Lock()
+	if s.active != nil || s.maintenance {
+		s.mu.Unlock()
+		return agentengine.CompactionOutcome{}, agentschema.ErrSessionBusy
+	}
+	s.maintenance = true
+	call := agentengine.CompactionCall{
+		Session: agentschema.SessionView{Key: s.key, Revision: uint64(s.revision)}, CommandID: normalizeCommandID(cmdID, prefix),
+		OperationID: newPublicID("compaction"), State: cloneBytes(s.engineState),
+		Capabilities: agentschema.CloneRawStateMap(s.capabilities), History: s.canonicalSource,
+	}
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.maintenance = false
+		s.mu.Unlock()
+	}()
+	out, err := fn(call)
+	if err != nil || !out.Changed {
+		return out, err
+	}
+	s.mu.Lock()
+	_, err = s.commitContextCheckpointLocked(context.Background(), agentengine.TranscriptUpdated{
+		State: out.State, CapabilityStates: map[string]json.RawMessage{agenthistory.CompactionCapability: out.CompactionState},
+	})
+	s.mu.Unlock()
+	return out, err
+}
+
 func (s *Session) Compact(ctx context.Context, req agentcompaction.CompactionRequest) (agentcompaction.CompactionResult, error) {
-	cmdID := strings.TrimSpace(req.IdempotencyKey)
-	if cmdID == "" {
-		cmdID = newPublicID("compact")
-	}
-	call, release, err := s.acquireMaintenance(cmdID)
-	if err != nil {
-		return agentcompaction.CompactionResult{}, err
-	}
-	defer release()
-	out, err := s.engine.Compact(ctx, call, req, func(id string) { s.publishSessionEvent(agentevent.CompactionStarted{ID: id}) })
+	out, err := s.runCompactionOp(req.IdempotencyKey, "compact", func(call agentengine.CompactionCall) (agentengine.CompactionOutcome, error) {
+		return s.engine.Compact(ctx, call, req, func(id string) { s.publishSessionEvent(agentevent.CompactionStarted{ID: id}) })
+	})
 	if err != nil {
 		return agentcompaction.CompactionResult{}, err
 	}
 	if out.Changed {
-		if err := s.commitCompactionOutcome(out); err != nil {
-			return agentcompaction.CompactionResult{}, err
-		}
 		s.publishSessionEvent(agentevent.CompactionCommitted{State: *agenthistory.CompactionStatePointer(out.Record, true), Metrics: out.Record.Metrics})
 	}
 	res := agentcompaction.CompactionResult{Changed: out.Changed}
@@ -411,56 +425,14 @@ func (s *Session) Compact(ctx context.Context, req agentcompaction.CompactionReq
 }
 
 func (s *Session) RemoveCompaction(ctx context.Context, req agentcompaction.CompactionRemoveRequest) (bool, error) {
-	cmdID := strings.TrimSpace(req.IdempotencyKey)
-	if cmdID == "" {
-		cmdID = newPublicID("remove-compaction")
-	}
-	call, release, err := s.acquireMaintenance(cmdID)
-	if err != nil {
-		return false, err
-	}
-	defer release()
-	out, err := s.engine.RemoveCompaction(ctx, call, req, func(id string) { s.publishSessionEvent(agentevent.CompactionStarted{ID: id, Remove: true}) })
+	out, err := s.runCompactionOp(req.IdempotencyKey, "remove-compaction", func(call agentengine.CompactionCall) (agentengine.CompactionOutcome, error) {
+		return s.engine.RemoveCompaction(ctx, call, req, func(id string) { s.publishSessionEvent(agentevent.CompactionStarted{ID: id, Remove: true}) })
+	})
 	if err != nil || !out.Changed {
-		return false, err
-	}
-	if err := s.commitCompactionOutcome(out); err != nil {
 		return false, err
 	}
 	s.publishSessionEvent(agentevent.CompactionRemoved{ID: out.Record.ID, Revision: out.Record.Revision})
 	return true, nil
-}
-
-func (s *Session) acquireMaintenance(cmdID string) (agentengine.CompactionCall, func(), error) {
-	if err := s.usable(); err != nil {
-		return agentengine.CompactionCall{}, nil, err
-	}
-	s.mu.Lock()
-	if s.active != nil || s.maintenance {
-		s.mu.Unlock()
-		return agentengine.CompactionCall{}, nil, agentschema.ErrSessionBusy
-	}
-	s.maintenance = true
-	call := agentengine.CompactionCall{
-		Session: agentschema.SessionView{Key: s.key, Revision: uint64(s.revision)}, CommandID: cmdID,
-		OperationID: newPublicID("compaction"), State: append(json.RawMessage(nil), s.engineState...),
-		Capabilities: agentschema.CloneRawStateMap(s.capabilities), History: s.canonicalSource,
-	}
-	s.mu.Unlock()
-	return call, func() {
-		s.mu.Lock()
-		s.maintenance = false
-		s.mu.Unlock()
-	}, nil
-}
-
-func (s *Session) commitCompactionOutcome(out agentengine.CompactionOutcome) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	_, err := s.commitContextCheckpointLocked(context.Background(), agentengine.TranscriptUpdated{
-		State: out.State, CapabilityStates: map[string]json.RawMessage{agenthistory.CompactionCapability: out.CompactionState},
-	})
-	return err
 }
 
 func (s *Session) publishSessionEvent(payload agentevent.EventPayload) {

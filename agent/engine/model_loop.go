@@ -21,11 +21,10 @@ import (
 
 type modelStepContext struct {
 	agentmiddleware.ModelContext
-	prepareCompaction   func([]*agentschema.Message, int) (*preparedModelCall, error)
-	instruction         string
-	maintenanceMessages []*agentschema.Message
-	stablePrefixSeed    []*agentschema.Message
-	activeUserMessage   *agentschema.Message
+	prepareCompaction func([]*agentschema.Message, int) (*preparedModelCall, error)
+	instruction       string
+	stablePrefixSeed  []*agentschema.Message
+	activeUserMessage *agentschema.Message
 }
 
 type modelCall struct {
@@ -39,15 +38,11 @@ type modelCall struct {
 	providerMessages     []*agentschema.Message
 }
 
-func (c *modelCall) request() agentmodel.ModelCall {
-	return agentmodel.ModelCall{Model: c.Model, Messages: c.Messages, Options: c.Options, Streaming: c.Streaming}
-}
-
 func (c *modelCall) Snapshot() *agentmodel.ModelRequestSnapshot {
 	if c == nil {
 		return nil
 	}
-	req := c.request()
+	req := agentmodel.ModelCall{Model: c.Model, Messages: c.Messages, Options: c.Options, Streaming: c.Streaming}
 	if c.providerMessages != nil {
 		req.Messages = c.providerMessages
 	}
@@ -64,13 +59,10 @@ func (agent *modelToolLoop) applyModelCallGate(ctx context.Context, call *modelC
 }
 
 func (agent *modelToolLoop) prepareModelStep(ctx context.Context, state *agentmiddleware.RunState, modelCtx *modelStepContext, streaming bool) (*preparedModelCall, error) {
-	entryCtx := ctx
-	entryTools := agentschema.CloneToolInfos(state.ToolInfos)
-	entryExtra := agentschema.CloneStringAnyMap(state.Extra)
+	entryCtx, entryTools, entryExtra := ctx, agentschema.CloneToolInfos(state.ToolInfos), agentschema.CloneStringAnyMap(state.Extra)
 	var err error
-	for _, mw := range agent.middlewares {
-		ctx, state, err = mw.BeforeModelRewriteState(ctx, state, &modelCtx.ModelContext)
-		if err != nil {
+	for _, mw := range agent.Middlewares {
+		if ctx, state, err = mw.BeforeModelRewriteState(ctx, state, &modelCtx.ModelContext); err != nil {
 			return nil, fmt.Errorf("before model middleware: %w", err)
 		}
 		if ctx == nil || state == nil {
@@ -78,17 +70,11 @@ func (agent *modelToolLoop) prepareModelStep(ctx context.Context, state *agentmi
 		}
 	}
 	modelCtx.Tools = agentschema.CloneToolInfos(state.ToolInfos)
-	model, err := agent.modelForCall(ctx, modelCtx)
-	if err != nil {
-		return nil, err
-	}
 	opts := []agentmodel.ModelOption{agentmodel.WithTools(state.ToolInfos)}
 	if key, ok := agentmodel.SessionKeyFromContext(ctx); ok {
 		opts = append(opts, agentmodel.WithSessionKey(key))
 	}
-	call := &modelCall{Model: model, Messages: agentschema.CloneMessages(state.Messages), Options: opts, Streaming: streaming}
-	modelCtx.maintenanceMessages = agentschema.CloneMessages(call.Messages)
-	ctx, call, err = agent.beforeModelCall(ctx, call, modelCtx)
+	ctx, call, err := agent.buildModelCall(ctx, agentschema.CloneMessages(state.Messages), opts, streaming, modelCtx)
 	if err != nil {
 		return nil, err
 	}
@@ -111,22 +97,38 @@ func (agent *modelToolLoop) prepareModelStep(ctx context.Context, state *agentmi
 	return &preparedModelCall{ctx: ctx, call: call, modelContext: modelCtx, state: state}, nil
 }
 
-func (agent *modelToolLoop) beforeModelCall(ctx context.Context, call *modelCall, modelCtx *modelStepContext) (context.Context, *modelCall, error) {
-	var err error
-	for _, mw := range agent.middlewares {
-		req := call.request()
-		var rewritten *agentmodel.ModelCall
-		ctx, rewritten, err = mw.BeforeModelCall(ctx, &req, &modelCtx.ModelContext)
+func (agent *modelToolLoop) buildModelCall(ctx context.Context, messages []*agentschema.Message, opts []agentmodel.ModelOption, streaming bool, modelCtx *modelStepContext) (context.Context, *modelCall, error) {
+	model := agent.Model
+	if tc, ok := model.(agentmodel.ToolCallingChatModel); ok {
+		var err error
+		if model, err = tc.WithTools(modelCtx.Tools); err != nil {
+			return ctx, nil, fmt.Errorf("bind model tools: %w", err)
+		}
+	}
+	for i := len(agent.Middlewares) - 1; i >= 0; i-- {
+		wrapped, err := agent.Middlewares[i].WrapModel(ctx, model, &modelCtx.ModelContext)
+		if err != nil {
+			return ctx, nil, fmt.Errorf("wrap model middleware: %w", err)
+		}
+		if wrapped == nil {
+			return ctx, nil, errors.New("wrap model middleware returned nil model")
+		}
+		model = wrapped
+	}
+	call := &modelCall{Model: model, Messages: messages, Options: opts, Streaming: streaming}
+	for _, mw := range agent.Middlewares {
+		req := agentmodel.ModelCall{Model: call.Model, Messages: call.Messages, Options: call.Options, Streaming: call.Streaming}
+		rewrittenCtx, rewritten, err := mw.BeforeModelCall(ctx, &req, &modelCtx.ModelContext)
 		if err != nil {
 			return ctx, nil, fmt.Errorf("before model call middleware: %w", err)
 		}
-		if ctx == nil || rewritten == nil || rewritten.Model == nil {
+		if rewrittenCtx == nil || rewritten == nil || rewritten.Model == nil {
 			return ctx, nil, errors.New("before model call middleware returned nil context or model call")
 		}
+		ctx = rewrittenCtx
 		call.Model, call.Messages, call.Options, call.Streaming = rewritten.Model, rewritten.Messages, rewritten.Options, rewritten.Streaming
 	}
-	call.modelIdentity = agent.modelIdentity
-	call.inputEstimator = agentmodel.InputEstimatorForModel(agent.model)
+	call.modelIdentity, call.inputEstimator = agent.ModelIdentity, agentmodel.InputEstimatorForModel(agent.Model)
 	if m, ok := call.Model.(agentmodel.DefinitionModel); ok {
 		call.modelIdentity = m.ModelIdentity()
 	}
@@ -139,36 +141,29 @@ func (agent *modelToolLoop) beforeModelCall(ctx context.Context, call *modelCall
 
 func bindCachePrefix(call *modelCall, modelCtx *modelStepContext) {
 	call.stablePrefixMessages = authenticatedStablePrefixMessages(call.Messages, modelCtx.stablePrefixSeed)
-	call.Options = append(call.Options, agentmodel.WithCachePrefixMessages(
-		resolvedCachePrefixMessages(call.Messages, call.stablePrefixMessages, modelCtx.activeUserMessage),
-	))
+	prefix := min(max(0, call.stablePrefixMessages), len(call.Messages))
+	if modelCtx.activeUserMessage != nil {
+		for i := len(call.Messages) - 1; i >= prefix; i-- {
+			if m := call.Messages[i]; m != nil && m.Role == agentschema.User {
+				if eq, err := canonicalMessagesEqual(m, modelCtx.activeUserMessage); err == nil && eq {
+					prefix = i
+					break
+				}
+			}
+		}
+	}
+	call.Options = append(call.Options, agentmodel.WithCachePrefixMessages(prefix))
 }
 
 func prependInstruction(instruction string, messages []*agentschema.Message, prefix int) ([]*agentschema.Message, int) {
 	if instruction != "" {
-		messages = append([]*agentschema.Message{agentschema.SystemMessage(instruction)}, messages...)
-		prefix++
+		return append([]*agentschema.Message{agentschema.SystemMessage(instruction)}, messages...), prefix + 1
 	}
 	return messages, prefix
 }
 
-func resolvedCachePrefixMessages(messages []*agentschema.Message, stablePrefix int, activeUser *agentschema.Message) int {
-	prefix := min(max(0, stablePrefix), len(messages))
-	if activeUser == nil {
-		return prefix
-	}
-	for i := len(messages) - 1; i >= prefix; i-- {
-		if m := messages[i]; m != nil && m.Role == agentschema.User {
-			if eq, err := canonicalMessagesEqual(m, activeUser); err == nil && eq {
-				return i
-			}
-		}
-	}
-	return prefix
-}
-
 func (agent *modelToolLoop) freezeCompactionCall(step *preparedModelCall) (*preparedModelCall, error) {
-	msgs, err := projectToolArtifactPaths(step.ctx, agent.artifacts, step.call.Messages)
+	msgs, err := projectToolArtifactPaths(step.ctx, agent.Artifacts, step.call.Messages)
 	if err != nil {
 		return nil, err
 	}
@@ -176,26 +171,21 @@ func (agent *modelToolLoop) freezeCompactionCall(step *preparedModelCall) (*prep
 	return step, nil
 }
 
-func (agent *modelToolLoop) modelForCall(ctx context.Context, modelCtx *modelStepContext) (agentmodel.BaseChatModel, error) {
-	model := agent.model
-	if tc, ok := model.(agentmodel.ToolCallingChatModel); ok {
-		bound, err := tc.WithTools(modelCtx.Tools)
-		if err != nil {
-			return nil, fmt.Errorf("bind model tools: %w", err)
-		}
-		model = bound
+func emitAssistantChunk(chunk *agentschema.Message, ordinal int, source agentevent.EventSource, projector *toolInputProjector, observer *loopObserver) error {
+	if chunk == nil {
+		return nil
 	}
-	for i := len(agent.middlewares) - 1; i >= 0; i-- {
-		wrapped, err := agent.middlewares[i].WrapModel(ctx, model, &modelCtx.ModelContext)
-		if err != nil {
-			return nil, fmt.Errorf("wrap model middleware: %w", err)
+	if chunk.Content != "" {
+		if err := observer.liveEvent(agentevent.AssistantDelta{Source: source, Delta: chunk.Content, ResponseOrdinal: ordinal}); err != nil {
+			return err
 		}
-		if wrapped == nil {
-			return nil, errors.New("wrap model middleware returned nil model")
-		}
-		model = wrapped
 	}
-	return model, nil
+	if chunk.ReasoningContent != "" {
+		if err := observer.liveEvent(agentevent.ThinkingDelta{Source: source, Delta: chunk.ReasoningContent, ResponseOrdinal: ordinal}); err != nil {
+			return err
+		}
+	}
+	return projector.observeChunk(chunk, observer)
 }
 
 func (agent *modelToolLoop) callModelWithRetry(
@@ -216,7 +206,7 @@ func (agent *modelToolLoop) callModelWithRetry(
 		stablePrefixMessages: initial.stablePrefixMessages, providerMessages: agentschema.CloneMessages(initial.providerMessages),
 	}
 	accepted := agentschema.CloneMessages(initial.Messages)
-	stableOpts := initial.Snapshot().ResolvedOptions()
+	stableOpts, source := initial.Snapshot().ResolvedOptions(), agent.eventSource()
 	var retryFeedback []*agentschema.Message
 	ordinal := 0
 
@@ -224,23 +214,29 @@ func (agent *modelToolLoop) callModelWithRetry(
 		if m == nil || m.Role != agentschema.Assistant {
 			return nil
 		}
-		if err := observer.assistantDelta(ordinal, m.Content, false); err != nil {
-			return err
-		}
-		if err := observer.assistantDelta(ordinal, m.ReasoningContent, true); err != nil {
-			return err
-		}
-		return newToolInputProjector(ctx, ordinal, registry.Snapshots(), agent.eventSource()).observeChunk(m, observer)
+		return emitAssistantChunk(m, ordinal, source, newToolInputProjector(ctx, ordinal, registry.Snapshots(), source), observer)
 	}
 
-	msg, err := agentretry.ExecuteModelAttempts(modelCtx, agent.modelMaxAttempts, agent.retry,
+	msg, err := agentretry.ExecuteModelAttempts(modelCtx, agent.ModelMaxAttempts, agent.Retry,
 		func(attempt int) (agentretry.ModelAttemptResult, error) {
 			if attempt > 1 {
-				var prepErr error
-				ctx, current, accepted, prepErr = agent.prepareRetryModelCall(ctx, current, initialCtx, accepted, retryFeedback, stableOpts, attempt-1, cancel)
+				step, prepErr := agent.prepareRetryCall(ctx, current, initialCtx, accepted, retryFeedback, stableOpts, attempt-1)
 				if prepErr != nil {
 					return agentretry.ModelAttemptResult{}, prepErr
 				}
+				if agent.modelCallGate != nil {
+					if rep, gateErr := agent.applyModelCallGate(step.ctx, step.call, step.modelContext, cancel); gateErr != nil {
+						return agentretry.ModelAttemptResult{}, fmt.Errorf("agent model call gate: %w", gateErr)
+					} else if rep != nil {
+						step = rep
+					}
+				}
+				base, baseErr := removeRetryFeedbackIndexes(step.call.Messages, step.feedbackIndexes)
+				if baseErr != nil {
+					return agentretry.ModelAttemptResult{}, baseErr
+				}
+				initialCtx.stablePrefixSeed = agentschema.CloneMessages(step.modelContext.stablePrefixSeed)
+				ctx, current, accepted = step.ctx, step.call, base
 			}
 			ordinal = agentexecution.NextModelResponseOrdinal(ctx)
 			observer.touch()
@@ -252,8 +248,7 @@ func (agent *modelToolLoop) callModelWithRetry(
 			providerMsgs := current.providerMessages
 			if providerMsgs == nil {
 				var projErr error
-				providerMsgs, projErr = projectToolArtifactPaths(ctx, agent.artifacts, current.Messages)
-				if projErr != nil {
+				if providerMsgs, projErr = projectToolArtifactPaths(ctx, agent.Artifacts, current.Messages); projErr != nil {
 					return agentretry.ModelAttemptResult{}, projErr
 				}
 			}
@@ -273,7 +268,7 @@ func (agent *modelToolLoop) callModelWithRetry(
 			if fatalSinkErr != nil {
 				return agentretry.ModelAttemptResult{}, fatalSinkErr
 			}
-			if cErr := agent.contextError(ctx, cancel); cErr != nil {
+			if cErr := contextError(ctx); cErr != nil {
 				return agentretry.ModelAttemptResult{}, cErr
 			}
 			res := agentretry.ModelAttemptResult{Message: output, Failure: callErr, OutputState: agentretry.ModelOutputComplete, Review: agentretry.ModelOutputAccept}
@@ -284,7 +279,7 @@ func (agent *modelToolLoop) callModelWithRetry(
 				}
 				return res, nil
 			}
-			for _, mw := range agent.middlewares {
+			for _, mw := range agent.Middlewares {
 				review, rErr := mw.ReviewModelOutput(ctx, agentmodel.ModelOutput{Attempt: attempt, Message: output.Clone(), Request: current.Snapshot()})
 				if rErr != nil {
 					return res, fmt.Errorf("review model output: %w", rErr)
@@ -307,17 +302,13 @@ func (agent *modelToolLoop) callModelWithRetry(
 			return res, nil
 		},
 		func(attempt int, res agentretry.ModelAttemptResult, decision agentretry.RetryDecision) error {
-			if (!current.Streaming || deferFinal) && res.Message != nil && !deferFinal {
+			if !current.Streaming && !deferFinal && res.Message != nil {
 				if err := emitPreview(res.Message); err != nil {
 					return err
 				}
 			}
-			observer.touch()
-			if observer.onModelRetry == nil {
-				return nil
-			}
-			return observer.onModelRetry(agentevent.ModelRetry{
-				Source: agent.eventSource(), Attempt: attempt, MaxAttempts: agent.modelMaxAttempts,
+			return observer.liveEvent(agentevent.ModelRetry{
+				Source: source, Attempt: attempt, MaxAttempts: agent.ModelMaxAttempts,
 				ResponseOrdinal: ordinal, OutputState: res.OutputState, Delay: decision.Delay, Reason: decision.Reason,
 			})
 		},
@@ -340,31 +331,6 @@ func (agent *modelToolLoop) callModelWithRetry(
 	return msg, ordinal, accepted, ctx, nil
 }
 
-func (agent *modelToolLoop) prepareRetryModelCall(
-	ctx context.Context, current *modelCall, initial *modelStepContext,
-	accepted, feedback []*agentschema.Message, stable *agentmodel.Options, attempt int, cancel *cancelControl,
-) (context.Context, *modelCall, []*agentschema.Message, error) {
-	step, err := agent.prepareRetryCall(ctx, current, initial, accepted, feedback, stable, attempt)
-	if err != nil {
-		return ctx, nil, nil, err
-	}
-	if agent.modelCallGate != nil {
-		rep, gateErr := agent.applyModelCallGate(step.ctx, step.call, step.modelContext, cancel)
-		if gateErr != nil {
-			return ctx, nil, nil, fmt.Errorf("agent model call gate: %w", gateErr)
-		}
-		if rep != nil {
-			step = rep
-		}
-	}
-	base, err := removeRetryFeedbackIndexes(step.call.Messages, step.feedbackIndexes)
-	if err != nil {
-		return ctx, nil, nil, err
-	}
-	initial.stablePrefixSeed = agentschema.CloneMessages(step.modelContext.stablePrefixSeed)
-	return step.ctx, step.call, base, nil
-}
-
 func (agent *modelToolLoop) prepareRetryCall(
 	ctx context.Context, current *modelCall, initial *modelStepContext,
 	accepted, feedback []*agentschema.Message, stable *agentmodel.Options, attempt int,
@@ -376,24 +342,18 @@ func (agent *modelToolLoop) prepareRetryCall(
 		activeUserMessage: agentschema.CloneMessage(initial.activeUserMessage),
 		instruction:       initial.instruction,
 	}
-	opts := append(append([]agentmodel.ModelOption(nil), current.Options...), agentmodel.WithTools(modelCtx.Tools))
-	if stable != nil && stable.SessionKey != "" {
-		opts = append(opts, agentmodel.WithSessionKey(stable.SessionKey))
+	appendStableOpts := func(base []agentmodel.ModelOption) []agentmodel.ModelOption {
+		out := append(base, agentmodel.WithTools(modelCtx.Tools))
+		if stable != nil && stable.SessionKey != "" {
+			out = append(out, agentmodel.WithSessionKey(stable.SessionKey))
+		}
+		return out
 	}
-	model, err := agent.modelForCall(ctx, modelCtx)
+	ctx, call, err := agent.buildModelCall(ctx, markedRetryMessages(accepted, feedback), appendStableOpts(append([]agentmodel.ModelOption(nil), current.Options...)), current.Streaming, modelCtx)
 	if err != nil {
 		return nil, err
 	}
-	call := &modelCall{Model: model, Messages: markedRetryMessages(accepted, feedback), Options: opts, Streaming: current.Streaming}
-	modelCtx.maintenanceMessages = append(agentschema.CloneMessages(accepted), agentschema.CloneMessages(feedback)...)
-	ctx, call, err = agent.beforeModelCall(ctx, call, modelCtx)
-	if err != nil {
-		return nil, err
-	}
-	call.Options = append(call.Options, agentmodel.WithTools(modelCtx.Tools))
-	if stable != nil && stable.SessionKey != "" {
-		call.Options = append(call.Options, agentmodel.WithSessionKey(stable.SessionKey))
-	}
+	call.Options = appendStableOpts(call.Options)
 	cleaned, fbIdx, err := stripRetryFeedbackMarkers(call.Messages, len(feedback))
 	if err != nil {
 		return nil, err
@@ -446,9 +406,7 @@ func markedRetryMessages(accepted, feedback []*agentschema.Message) []*agentsche
 }
 
 func stripRetryFeedbackMarkers(messages []*agentschema.Message, want int) ([]*agentschema.Message, []int, error) {
-	res := agentschema.CloneMessages(messages)
-	indexes := make([]int, 0, want)
-	seen := make(map[int]struct{}, want)
+	res, indexes, seen := agentschema.CloneMessages(messages), make([]int, 0, want), make(map[int]struct{}, want)
 	for i, m := range res {
 		if m == nil || m.Extra == nil {
 			continue
@@ -458,11 +416,8 @@ func stripRetryFeedbackMarkers(messages []*agentschema.Message, want int) ([]*ag
 			continue
 		}
 		enc, ok := val.(string)
-		if !ok || !strings.HasPrefix(enc, retryFeedbackMarkerPrefix) {
-			return nil, nil, errors.New("retry middleware corrupted an ephemeral feedback marker")
-		}
 		ord, err := strconv.Atoi(strings.TrimPrefix(enc, retryFeedbackMarkerPrefix))
-		if err != nil || ord <= 0 || ord > want {
+		if !ok || !strings.HasPrefix(enc, retryFeedbackMarkerPrefix) || err != nil || ord <= 0 || ord > want {
 			return nil, nil, errors.New("retry middleware corrupted an ephemeral feedback marker")
 		}
 		if _, dup := seen[ord]; dup {
@@ -514,7 +469,7 @@ func (agent *modelToolLoop) callModel(
 	ctx context.Context, model agentmodel.BaseChatModel, registry *agenttool.Registry,
 	messages []*agentschema.Message, options []agentmodel.ModelOption,
 	streaming, streamDeltas bool, observer *loopObserver, responseOrdinal int, inputEstimate agentschema.ModelInputEstimate,
-) (assembled *agentschema.Message, callErr error, delivered bool, fatalSinkErr error) {
+) (*agentschema.Message, error, bool, error) {
 	if !streaming {
 		msg, err := agentasync.AwaitContextCall(ctx, func() (*agentschema.Message, error) {
 			return model.Generate(ctx, agentschema.CloneMessages(messages), options...)
@@ -548,20 +503,22 @@ func (agent *modelToolLoop) callModel(
 	if stream == nil {
 		return nil, errors.New("model Stream returned nil reader"), false, nil
 	}
-	if err := ctx.Err(); err != nil {
-		agentasync.SafeGo(stream.Close, func(error) {})
-		return nil, err, false, nil
-	}
-	defer func() {
+	closeStream := func() {
 		if ctx.Err() == nil {
 			stream.Close()
 		} else {
 			agentasync.SafeGo(stream.Close, func(error) {})
 		}
-	}()
+	}
+	if err := ctx.Err(); err != nil {
+		closeStream()
+		return nil, err, false, nil
+	}
+	defer closeStream()
+	source := agent.eventSource()
 	var projector *toolInputProjector
 	if streamDeltas {
-		projector = newToolInputProjector(ctx, responseOrdinal, registry.Snapshots(), agent.eventSource())
+		projector = newToolInputProjector(ctx, responseOrdinal, registry.Snapshots(), source)
 	}
 	chunks := make([]*agentschema.Message, 0, 16)
 	for {
@@ -590,13 +547,7 @@ func (agent *modelToolLoop) callModel(
 		bindModelInputEstimate(chunk, inputEstimate)
 		chunks = append(chunks, chunk)
 		if streamDeltas {
-			if err := observer.assistantDelta(responseOrdinal, chunk.Content, false); err != nil {
-				return nil, nil, true, err
-			}
-			if err := observer.assistantDelta(responseOrdinal, chunk.ReasoningContent, true); err != nil {
-				return nil, nil, true, err
-			}
-			if err := projector.observeChunk(chunk, observer); err != nil {
+			if err := emitAssistantChunk(chunk, responseOrdinal, source, projector, observer); err != nil {
 				return nil, nil, true, err
 			}
 		}
@@ -607,10 +558,9 @@ func bindModelInputEstimate(message *agentschema.Message, estimate agentschema.M
 	if message == nil || message.ResponseMeta == nil {
 		return
 	}
-	meta := message.ResponseMeta
-	meta.InputEstimate = nil
-	if meta.Usage != nil && meta.Usage.PromptTokens > 0 && estimate.Model.Validate("Model") == nil {
-		meta.InputEstimate = &estimate
+	message.ResponseMeta.InputEstimate = nil
+	if message.ResponseMeta.Usage != nil && message.ResponseMeta.Usage.PromptTokens > 0 && estimate.Model.Validate("Model") == nil {
+		message.ResponseMeta.InputEstimate = &estimate
 	}
 }
 
@@ -639,10 +589,7 @@ func newToolInputProjector(ctx context.Context, responseOrdinal int, defs []agen
 }
 
 func (p *toolInputProjector) observeChunk(chunk *agentschema.Message, observer *loopObserver) error {
-	if p == nil || chunk == nil || observer == nil || (observer.onToolInputStarted == nil && observer.onToolInputDelta == nil) {
-		return nil
-	}
-	if chunk.Role != "" && chunk.Role != agentschema.Assistant {
+	if p == nil || chunk == nil || observer == nil || observer.onLiveEvent == nil || (chunk.Role != "" && chunk.Role != agentschema.Assistant) {
 		return nil
 	}
 	for _, call := range chunk.ToolCalls {
@@ -688,21 +635,17 @@ func (p *toolInputProjector) observeChunk(chunk *agentschema.Message, observer *
 					break
 				}
 			}
-			observer.touch()
-			if observer.onToolInputStarted != nil {
-				if err := observer.onToolInputStarted(agentevent.ToolInputStarted{
-					CallID: callID, ProviderCallID: st.id, Name: st.name, Index: ord, Descriptor: desc, Source: p.source,
-				}); err != nil {
-					return err
-				}
+			if err := observer.liveEvent(agentevent.ToolInputStarted{
+				CallID: callID, ProviderCallID: st.id, Name: st.name, Index: ord, Descriptor: desc, Source: p.source,
+			}); err != nil {
+				return err
 			}
 			st.started = true
 		}
 		delta := st.pendingArgs + call.Function.Arguments
 		st.pendingArgs = ""
-		if delta != "" && observer.onToolInputDelta != nil {
-			observer.touch()
-			if err := observer.onToolInputDelta(agentevent.ToolInputDelta{
+		if delta != "" {
+			if err := observer.liveEvent(agentevent.ToolInputDelta{
 				CallID: callID, ProviderCallID: st.id, Name: st.name, Delta: delta, Source: p.source,
 			}); err != nil {
 				return err

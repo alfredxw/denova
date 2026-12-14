@@ -69,15 +69,31 @@ type recoveryCheckpoint struct {
 func (*RecoveryIndex) New() agentsession.CheckpointProjection { return &RecoveryIndex{} }
 func (idx *RecoveryIndex) Reset() error                       { *idx = RecoveryIndex{}; return nil }
 
+func (idx *RecoveryIndex) ensureMaps() {
+	if idx.Inputs == nil {
+		idx.Inputs = make(map[string]RecoveryInput)
+	}
+	if idx.Runs == nil {
+		idx.Runs = make(map[string]RecoveryRun)
+	}
+	if idx.Interactions == nil {
+		idx.Interactions = make(map[string]RecoveryInteraction)
+	}
+	if idx.Records == nil {
+		idx.Records = make(map[string]RecoveryRecord)
+	}
+}
+
 func (idx *RecoveryIndex) Restore(data json.RawMessage) error {
-	var cp recoveryCheckpoint
-	if err := json.Unmarshal(data, &cp); err != nil {
+	cp, err := decodeJSON[recoveryCheckpoint](data)
+	if err != nil {
 		return err
 	}
 	if cp.Version != recoveryCheckpointVersion {
 		return fmt.Errorf("unsupported Agent recovery checkpoint version %d", cp.Version)
 	}
 	*idx = cp.RecoveryIndex
+	idx.ensureMaps()
 	return nil
 }
 
@@ -93,7 +109,7 @@ func (idx *RecoveryIndex) CurrentCheckpoint() (json.RawMessage, error) {
 func (idx *RecoveryIndex) CapabilityRecord(capability string) (agentsession.Record, bool) {
 	entry, found := idx.Records["capability:"+capability]
 	rec := entry.Record
-	rec.Data = append(json.RawMessage(nil), rec.Data...)
+	rec.Data = cloneBytes(rec.Data)
 	return rec, found
 }
 
@@ -105,30 +121,19 @@ func (idx *RecoveryIndex) Apply(rec agentsession.Record) error {
 	if err := agentsession.ValidateRecord(rec); err != nil {
 		return err
 	}
-	if idx.Inputs == nil {
-		idx.Inputs = make(map[string]RecoveryInput)
-	}
-	if idx.Runs == nil {
-		idx.Runs = make(map[string]RecoveryRun)
-	}
-	if idx.Interactions == nil {
-		idx.Interactions = make(map[string]RecoveryInteraction)
-	}
-	if idx.Records == nil {
-		idx.Records = make(map[string]RecoveryRecord)
-	}
+	idx.ensureMaps()
 	key, runID, cmdID := rec.Kind, "", ""
 	switch rec.Kind {
 	case sessionTranscriptRecord, sessionMessageCheckpointRecord:
 	case sessionCapabilitySetRecord, sessionCapabilityDeleteRecord:
-		var v persistedCapability
-		if err := json.Unmarshal(rec.Data, &v); err != nil {
+		v, err := decodeJSON[persistedCapability](rec.Data)
+		if err != nil {
 			return err
 		}
 		key = "capability:" + v.Capability
 	case sessionInputRecord:
-		var v persistedInput
-		if err := json.Unmarshal(rec.Data, &v); err != nil {
+		v, err := decodeJSON[persistedInput](rec.Data)
+		if err != nil {
 			return err
 		}
 		if v.Receipt.CommandID == "" || v.Hash == "" {
@@ -142,8 +147,8 @@ func (idx *RecoveryIndex) Apply(rec agentsession.Record) error {
 		}
 		key += ":" + cmdID
 	case sessionInputUpdateRecord:
-		var v persistedInputUpdate
-		if err := json.Unmarshal(rec.Data, &v); err != nil {
+		v, err := decodeJSON[persistedInputUpdate](rec.Data)
+		if err != nil {
 			return err
 		}
 		in, found := idx.Inputs[v.CommandID]
@@ -166,8 +171,8 @@ func (idx *RecoveryIndex) Apply(rec agentsession.Record) error {
 		}
 		key += ":" + cmdID
 	case turnStartedRecord, turnFinishedRecord, turnInterruptedRecord:
-		var v persistedTurn
-		if err := json.Unmarshal(rec.Data, &v); err != nil {
+		v, err := decodeJSON[persistedTurn](rec.Data)
+		if err != nil {
 			return err
 		}
 		runID = v.RunID
@@ -198,28 +203,28 @@ func (idx *RecoveryIndex) Apply(rec agentsession.Record) error {
 		}
 		key += ":" + runID
 	case turnCheckpointRecord:
-		var v persistedCycle
-		if err := json.Unmarshal(rec.Data, &v); err != nil {
+		v, err := decodeJSON[persistedCycle](rec.Data)
+		if err != nil {
 			return err
 		}
 		runID = v.RunID
 		key += ":" + runID
 	case turnToolRecord:
-		var v struct {
+		v, err := decodeJSON[struct {
 			RunID  string `json:"run_id"`
 			CallID string `json:"call_id"`
-		}
-		if err := json.Unmarshal(rec.Data, &v); err != nil {
+		}](rec.Data)
+		if err != nil {
 			return err
 		}
 		runID = v.RunID
 		key += ":" + runID + ":" + v.CallID
 	case turnInteractionRecord, turnInteractionResponseRecord:
-		var v struct {
+		v, err := decodeJSON[struct {
 			RunID string `json:"run_id"`
 			ID    string `json:"interaction_id"`
-		}
-		if err := json.Unmarshal(rec.Data, &v); err != nil {
+		}](rec.Data)
+		if err != nil {
 			return err
 		}
 		runID = v.RunID
@@ -233,8 +238,8 @@ func (idx *RecoveryIndex) Apply(rec agentsession.Record) error {
 		idx.Interactions[v.ID] = inter
 		key += ":" + v.ID
 	case sessionControlRecord:
-		var v persistedSessionControl
-		if err := json.Unmarshal(rec.Data, &v); err != nil {
+		v, err := decodeJSON[persistedSessionControl](rec.Data)
+		if err != nil {
 			return err
 		}
 		idx.Cursor = max(idx.Cursor, v.Receipt.Cursor)
@@ -261,7 +266,7 @@ func (idx *RecoveryIndex) Apply(rec agentsession.Record) error {
 }
 
 func (idx *RecoveryIndex) keep(key string, rec agentsession.Record, runID, cmdID string) {
-	rec.Data = append(json.RawMessage(nil), rec.Data...)
+	rec.Data = cloneBytes(rec.Data)
 	idx.Records[key] = RecoveryRecord{Record: rec, RunID: runID, CommandID: cmdID}
 }
 
@@ -291,7 +296,7 @@ func (idx *RecoveryIndex) ReplayRecords() []agentsession.Record {
 	}
 	recs := make([]agentsession.Record, 0, len(unique))
 	for _, r := range unique {
-		r.Data = append(json.RawMessage(nil), r.Data...)
+		r.Data = cloneBytes(r.Data)
 		recs = append(recs, r)
 	}
 	sort.Slice(recs, func(i, j int) bool { return recs[i].Revision < recs[j].Revision })
@@ -309,9 +314,7 @@ func (idx *RecoveryIndex) Current() *RecoveryIndex {
 	for k, e := range idx.Records {
 		switch e.Record.Kind {
 		case sessionControlRecord:
-			var ctrl persistedSessionControl
-			_ = json.Unmarshal(e.Record.Data, &ctrl)
-			if isTreeControlKind(ctrl.Kind) {
+			if ctrl, _ := decodeJSON[persistedSessionControl](e.Record.Data); isTreeControlKind(ctrl.Kind) {
 				if e.Record.Revision > lastTree.Record.Revision {
 					lastTree = e
 				}

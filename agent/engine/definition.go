@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -38,14 +39,13 @@ const (
 )
 
 type PrepareRequest struct {
-	Session       agentschema.SessionView
-	Run           agentschema.RunView
-	Input         agentschema.Input
-	Reason        TurnReason
-	DefinitionKey string
-	BehaviorKey   string
-	HostData      *agentschema.HostData
-	Compaction    *agenthistory.CompactionState
+	Session                    agentschema.SessionView
+	Run                        agentschema.RunView
+	Input                      agentschema.Input
+	Reason                     TurnReason
+	DefinitionKey, BehaviorKey string
+	HostData                   *agentschema.HostData
+	Compaction                 *agenthistory.CompactionState
 }
 
 type Source interface {
@@ -71,26 +71,24 @@ type DefinitionInitializer interface {
 }
 
 type Definition struct {
-	Key             string
-	Name            string
-	Description     string
-	Model           agentmodel.BaseChatModel
-	ModelIdentity   agentschema.CapabilityIdentity
-	Instructions    string
-	AttachmentRoot  string
-	Tools           agenttool.Toolset
-	ResultProcessor agenttoolresult.ToolResultProcessor
-	Artifacts       agenttool.ToolArtifactStorage
-	Context         agentcontext.ContextSource
-	Goal            agentgoal.GoalManager
-	Compaction      agentcompaction.CompactionManager
-	Elision         *agenthistory.ElisionPolicy
-	Permission      agentpermission.PermissionPolicy
-	Interaction     agentinteraction.InteractionPolicy
-	Canonical       agentcanonical.CanonicalAdapter
-	Effects         agentcanonical.EffectApplier
-	Middlewares     []agentmiddleware.Middleware
-	Execution       agentexecution.ExecutionPolicy
+	Key, Name, Description string
+	Model                  agentmodel.BaseChatModel
+	ModelIdentity          agentschema.CapabilityIdentity
+	Instructions           string
+	AttachmentRoot         string
+	Tools                  agenttool.Toolset
+	ResultProcessor        agenttoolresult.ToolResultProcessor
+	Artifacts              agenttool.ToolArtifactStorage
+	Context                agentcontext.ContextSource
+	Goal                   agentgoal.GoalManager
+	Compaction             agentcompaction.CompactionManager
+	Elision                *agenthistory.ElisionPolicy
+	Permission             agentpermission.PermissionPolicy
+	Interaction            agentinteraction.InteractionPolicy
+	Canonical              agentcanonical.CanonicalAdapter
+	Effects                agentcanonical.EffectApplier
+	Middlewares            []agentmiddleware.Middleware
+	Execution              agentexecution.ExecutionPolicy
 }
 
 func (d Definition) Prepare(context.Context, PrepareRequest) (Definition, error) { return d, nil }
@@ -141,67 +139,47 @@ func InitializeDefinition(ctx context.Context, def Definition) (Definition, erro
 			return Definition{}, errors.New("agent Definition ModelIdentity does not match declarative Model")
 		}
 	}
-	if err := validateDefinition(def); err != nil {
-		return Definition{}, err
-	}
-	return def, nil
-}
-
-func validateDefinition(def Definition) error {
 	if def.Model == nil {
-		return errors.New("agent Definition Model is required")
+		return Definition{}, errors.New("agent Definition Model is required")
 	}
 	if def.Execution.MaxIterations < 0 || def.Execution.ModelMaxAttempts < 0 || def.Execution.IdleTimeout < 0 || def.Execution.MaxAutomaticCompactionFailures < 0 {
-		return errors.New("agent Definition execution limits cannot be negative")
+		return Definition{}, errors.New("agent Definition execution limits cannot be negative")
 	}
 	if strings.TrimSpace(def.Key) != def.Key {
-		return errors.New("agent Definition Key cannot contain surrounding whitespace")
+		return Definition{}, errors.New("agent Definition Key cannot contain surrounding whitespace")
 	}
 	if def.Compaction != nil && def.Compaction.SummaryLimitBytes() <= 0 {
-		return errors.New("agent Definition Compaction summary limit must be positive")
+		return Definition{}, errors.New("agent Definition Compaction summary limit must be positive")
 	}
 	for _, item := range []struct {
 		name string
 		cap  identifiedCapability
-	}{
-		{"ToolResultProcessor", def.ResultProcessor},
-		{"ToolArtifactStorage", def.Artifacts},
-		{"Effects", def.Effects},
-	} {
+	}{{"ToolResultProcessor", def.ResultProcessor}, {"ToolArtifactStorage", def.Artifacts}, {"Effects", def.Effects}} {
 		if item.cap != nil {
 			if err := item.cap.Identity().Validate(item.name); err != nil {
-				return err
+				return Definition{}, err
 			}
 		}
 	}
-	return nil
+	return def, nil
 }
 
 type preparedDefinition struct {
-	historyHead             agentcanonical.CanonicalHistoryHead
-	archive                 *agenthistory.HistoryArchive
-	activeModelUser         *agentschema.Message
-	activeUserIndex         int
-	lastResponseOrdinal     int
-	definition              Definition
-	tools                   []agenttool.ToolDefinition
-	toolSnapshots           []agenttool.ToolDefinitionSnapshot
-	fragments               []agentschema.ContextFragment
-	goalFragments           []agentschema.ContextFragment
-	goalReservedTokens      int
-	definitionKey           string
-	behaviorKey             string
-	prefixFingerprint       string
-	materializedFingerprint string
-	definitionOperationID   string
-	definitionCommandID     string
-	definitionCycle         int
-	preparationStage        enginePreparationStage
-	hostData                *agentschema.HostData
-	clearRevision           uint64
-	contextState            agenthistory.ContextStateSnapshot
-	contextSequence         int
-	elision                 agenthistory.ElisionRecord
+	state              engineTranscript
+	definition         Definition
+	tools              []agenttool.ToolDefinition
+	toolSnapshots      []agenttool.ToolDefinitionSnapshot
+	fragments          []agentschema.ContextFragment
+	goalFragments      []agentschema.ContextFragment
+	goalReservedTokens int
+	elision            agenthistory.ElisionRecord
+}
+
+func (p preparedDefinition) summaryLimit() int {
+	if p.definition.Compaction != nil {
+		return p.definition.Compaction.SummaryLimitBytes()
+	}
+	return 0
 }
 
 func prepareDefinition(ctx context.Context, source Source, req PrepareRequest) (preparedDefinition, error) {
@@ -209,10 +187,7 @@ func prepareDefinition(ctx context.Context, source Source, req PrepareRequest) (
 	if err != nil {
 		return preparedDefinition{}, err
 	}
-	if err := materializeDefinitionCapabilities(ctx, req, &prep); err != nil {
-		return preparedDefinition{}, err
-	}
-	return prep, nil
+	return prep, materializeDefinitionCapabilities(ctx, req, &prep)
 }
 
 func prepareDefinitionBase(ctx context.Context, source Source, req PrepareRequest) (preparedDefinition, error) {
@@ -231,7 +206,10 @@ func prepareDefinitionBase(ctx context.Context, source Source, req PrepareReques
 	if defKey == "" {
 		defKey = behaviorKey
 	}
-	return preparedDefinition{definition: def, definitionKey: defKey, behaviorKey: behaviorKey}, nil
+	return preparedDefinition{
+		definition: def,
+		state:      engineTranscript{Version: engineTranscriptVersion, DefinitionKey: defKey, BehaviorKey: behaviorKey},
+	}, nil
 }
 
 func DefinitionBehaviorIdentity(def Definition) (string, error) {
@@ -242,18 +220,58 @@ func DefinitionBehaviorIdentity(def Definition) (string, error) {
 	return definitionBehaviorIdentity(init)
 }
 
+type identifiedCapability interface {
+	Identity() agentschema.CapabilityIdentity
+}
+
+func identityOrDefault(c identifiedCapability, fallback string) agentschema.CapabilityIdentity {
+	if c == nil {
+		return agentschema.CapabilityIdentity{Kind: fallback, Version: 1}
+	}
+	return c.Identity()
+}
+
 func definitionBehaviorIdentity(def Definition) (string, error) {
-	return agentschema.HashCanonical(definitionIdentity{
+	retry := def.Execution.RetryIdentity
+	if def.Execution.Retry == nil {
+		retry = agentschema.CapabilityIdentity{Kind: "retry.none", Version: 1}
+	}
+	type executionIdentity struct {
+		Retry                          agentschema.CapabilityIdentity
+		ModelMaxAttempts               int
+		ToolParallelism                int
+		MaxIterations                  int
+		IdleTimeout                    time.Duration
+		MaxAutomaticCompactionFailures int
+	}
+	return agentschema.HashCanonical(struct {
+		DefinitionKey, Name                                            string
+		Model                                                          agentschema.CapabilityIdentity
+		Instructions                                                   string
+		Execution                                                      executionIdentity
+		Toolset, ResultProcessor, Artifacts, Context, Goal, Compaction agentschema.CapabilityIdentity
+		Elision                                                        *agenthistory.ElisionPolicy `json:",omitempty"`
+		Permission, Interaction, Canonical, Effects                    agentschema.CapabilityIdentity
+		Middlewares                                                    []agentschema.CapabilityIdentity
+	}{
 		DefinitionKey: def.Key, Name: def.Name, Model: def.ModelIdentity, Instructions: def.Instructions,
-		Execution: identityOfExecution(def.Execution), Toolset: identityOrDefault(def.Tools, "tools.none"),
+		Execution: executionIdentity{
+			Retry: retry, ModelMaxAttempts: max(1, def.Execution.ModelMaxAttempts), ToolParallelism: def.Execution.ToolParallelism,
+			MaxIterations: def.Execution.MaxIterations, IdleTimeout: def.Execution.IdleTimeout,
+			MaxAutomaticCompactionFailures: normalizedAutomaticCompactionFailureLimit(def.Execution),
+		},
+		Toolset:         identityOrDefault(def.Tools, "tools.none"),
 		ResultProcessor: agenttoolresult.IdentityOfToolResultProcessor(def.ResultProcessor),
 		Artifacts:       agenttool.IdentityOfToolArtifactStorage(def.Artifacts),
-		Context:         identityOrDefault(def.Context, "context.none"), Goal: identityOrDefault(def.Goal, "goal.none"),
-		Compaction:  identityOrDefault(def.Compaction, "compaction.none"), Elision: def.Elision,
-		Permission:  identityOrDefault(def.Permission, "permission.safe_default"),
-		Interaction: agentinteraction.EffectiveInteractionPolicy(def.Interaction).Identity(),
-		Canonical:   identityOrDefault(def.Canonical, "canonical.none"),
-		Effects:     identityOrDefault(def.Effects, "effects.none"), Middlewares: middlewareIdentities(def.Middlewares),
+		Context:         identityOrDefault(def.Context, "context.none"),
+		Goal:            identityOrDefault(def.Goal, "goal.none"),
+		Compaction:      identityOrDefault(def.Compaction, "compaction.none"),
+		Elision:         def.Elision,
+		Permission:      identityOrDefault(def.Permission, "permission.safe_default"),
+		Interaction:     agentinteraction.EffectiveInteractionPolicy(def.Interaction).Identity(),
+		Canonical:       identityOrDefault(def.Canonical, "canonical.none"),
+		Effects:         identityOrDefault(def.Effects, "effects.none"),
+		Middlewares:     middlewareIdentities(def.Middlewares),
 	})
 }
 
@@ -314,9 +332,9 @@ func rematerializeDefinitionContext(ctx context.Context, req PrepareRequest, pre
 	if err := materializeContext(ctx, req, prep, true); err != nil {
 		return err
 	}
-	if prep.preparationStage == enginePreparationMaterialized {
+	if prep.state.PreparationStage == enginePreparationMaterialized {
 		var err error
-		prep.materializedFingerprint, err = materializedDefinitionFingerprint(*prep)
+		prep.state.MaterializedFingerprint, err = materializedDefinitionFingerprint(*prep)
 		return err
 	}
 	return nil
@@ -333,7 +351,7 @@ func updatePreparedPrefixFingerprint(prep *preparedDefinition) error {
 		}
 	}
 	var err error
-	prep.prefixFingerprint, err = agentschema.HashCanonical(struct {
+	prep.state.PrefixFingerprint, err = agentschema.HashCanonical(struct {
 		Model        agentschema.CapabilityIdentity
 		Instructions string
 		Tools        []agenttool.ToolDefinitionSnapshot
@@ -341,47 +359,6 @@ func updatePreparedPrefixFingerprint(prep *preparedDefinition) error {
 		Middlewares  []agentschema.CapabilityIdentity
 	}{prep.definition.ModelIdentity, prep.definition.Instructions, prep.toolSnapshots, contextFragmentIdentities(stable), middlewareIdentities(prep.definition.Middlewares)})
 	return err
-}
-
-type definitionIdentity struct {
-	DefinitionKey   string
-	Name            string
-	Model           agentschema.CapabilityIdentity
-	Instructions    string
-	Execution       executionPolicyIdentity
-	Toolset         agentschema.CapabilityIdentity
-	ResultProcessor agentschema.CapabilityIdentity
-	Artifacts       agentschema.CapabilityIdentity
-	Context         agentschema.CapabilityIdentity
-	Goal            agentschema.CapabilityIdentity
-	Compaction      agentschema.CapabilityIdentity
-	Elision         *agenthistory.ElisionPolicy `json:",omitempty"`
-	Permission      agentschema.CapabilityIdentity
-	Interaction     agentschema.CapabilityIdentity
-	Canonical       agentschema.CapabilityIdentity
-	Effects         agentschema.CapabilityIdentity
-	Middlewares     []agentschema.CapabilityIdentity
-}
-
-type executionPolicyIdentity struct {
-	Retry                          agentschema.CapabilityIdentity
-	ModelMaxAttempts               int
-	ToolParallelism                int
-	MaxIterations                  int
-	IdleTimeout                    time.Duration
-	MaxAutomaticCompactionFailures int
-}
-
-func identityOfExecution(p agentexecution.ExecutionPolicy) executionPolicyIdentity {
-	retry := p.RetryIdentity
-	if p.Retry == nil {
-		retry = agentschema.CapabilityIdentity{Kind: "retry.none", Version: 1}
-	}
-	return executionPolicyIdentity{
-		ModelMaxAttempts: max(1, p.ModelMaxAttempts), Retry: retry, ToolParallelism: p.ToolParallelism,
-		MaxIterations: p.MaxIterations, IdleTimeout: p.IdleTimeout,
-		MaxAutomaticCompactionFailures: normalizedAutomaticCompactionFailureLimit(p),
-	}
 }
 
 func middlewareIdentities(mws []agentmiddleware.Middleware) []agentschema.CapabilityIdentity {
@@ -407,20 +384,16 @@ func contextFragmentIdentities(frags []agentschema.ContextFragment) []agenthisto
 	return ids
 }
 
-type identifiedCapability interface {
-	Identity() agentschema.CapabilityIdentity
-}
-
-func identityOrDefault(c identifiedCapability, fallback string) agentschema.CapabilityIdentity {
-	if c == nil {
-		return agentschema.CapabilityIdentity{Kind: fallback, Version: 1}
-	}
-	return c.Identity()
+var stabilityPlacements = map[agentschema.ContextStability][]agentschema.ContextPlacement{
+	agentschema.ContextStablePrefix: {agentschema.ContextLeadingMessage},
+	agentschema.ContextSessionState: {agentschema.ContextStateMessage},
+	agentschema.ContextTurn:         {agentschema.ContextFinalUserPrefix, agentschema.ContextFinalUserMessage},
+	agentschema.ContextCheckpoint:   {agentschema.ContextCompactionCheckpoint},
+	agentschema.ContextAudit:        {agentschema.ContextAuditOnly},
 }
 
 func validateContextFragments(fragments []agentschema.ContextFragment) error {
-	finalUsers := 0
-	stateIDs := make(map[string]int)
+	finalUsers, stateIDs := 0, make(map[string]int)
 	for i, f := range fragments {
 		if strings.TrimSpace(f.Source) == "" || strings.TrimSpace(f.Purpose) == "" || strings.TrimSpace(f.Resource) == "" || f.HardLimit <= 0 {
 			return fmt.Errorf("agent Context fragment %d requires source, purpose, resource, and HardLimit", i)
@@ -428,55 +401,34 @@ func validateContextFragments(fragments []agentschema.ContextFragment) error {
 		if len(f.Content) > f.HardLimit {
 			return fmt.Errorf("agent Context fragment %d exceeds its %d-byte hard limit", i, f.HardLimit)
 		}
-		switch f.Placement {
-		case agentschema.ContextLeadingMessage, agentschema.ContextStateMessage, agentschema.ContextFinalUserPrefix, agentschema.ContextCompactionCheckpoint, agentschema.ContextAuditOnly:
-		case agentschema.ContextFinalUserMessage:
-			finalUsers++
-		default:
-			return fmt.Errorf("agent Context fragment %d has invalid placement %q", i, f.Placement)
-		}
-		switch f.Stability {
-		case agentschema.ContextStablePrefix:
-			if f.Placement != agentschema.ContextLeadingMessage {
-				return fmt.Errorf("agent Context fragment %d stable_prefix requires leading_message placement", i)
-			}
-		case agentschema.ContextSessionState:
-			if f.Placement != agentschema.ContextStateMessage || strings.TrimSpace(f.StateID) == "" {
-				return fmt.Errorf("agent Context fragment %d session_state requires state_message placement and StateID", i)
-			}
-		case agentschema.ContextTurn:
-			if f.Placement != agentschema.ContextFinalUserPrefix && f.Placement != agentschema.ContextFinalUserMessage {
-				return fmt.Errorf("agent Context fragment %d turn stability requires final user placement", i)
-			}
-		case agentschema.ContextCheckpoint:
-			if f.Placement != agentschema.ContextCompactionCheckpoint {
-				return fmt.Errorf("agent Context fragment %d checkpoint stability requires compaction_checkpoint placement", i)
-			}
-		case agentschema.ContextAudit:
-			if f.Placement != agentschema.ContextAuditOnly {
-				return fmt.Errorf("agent Context fragment %d audit stability requires audit_only placement", i)
-			}
-		default:
+		allowed, ok := stabilityPlacements[f.Stability]
+		if !ok {
 			return fmt.Errorf("agent Context fragment %d requires an explicit stability", i)
 		}
-		switch agenthistory.EffectiveContextRendering(f.Rendering) {
-		case agentschema.ContextRenderAttributed, agentschema.ContextRenderVerbatim:
-		default:
-			return fmt.Errorf("agent Context fragment %d has invalid rendering %q", i, f.Rendering)
-		}
-		role := effectiveContextRole(f)
-		if f.Placement == agentschema.ContextLeadingMessage {
-			if role != agentschema.System && role != agentschema.User {
-				return fmt.Errorf("agent Context fragment %d has invalid leading message role %q", i, f.Role)
-			}
-		} else if f.Role != "" {
-			return fmt.Errorf("agent Context fragment %d sets a role outside leading_message placement", i)
+		if !slices.Contains(allowed, f.Placement) {
+			return fmt.Errorf("agent Context fragment %d stability %q is incompatible with placement %q", i, f.Stability, f.Placement)
 		}
 		if f.Placement == agentschema.ContextStateMessage {
+			if strings.TrimSpace(f.StateID) == "" {
+				return fmt.Errorf("agent Context fragment %d session_state requires state_message placement and StateID", i)
+			}
 			if prev, dup := stateIDs[f.StateID]; dup {
 				return fmt.Errorf("agent Context fragments %d and %d reuse StateID %q", prev, i, f.StateID)
 			}
 			stateIDs[f.StateID] = i
+		}
+		if f.Placement == agentschema.ContextFinalUserMessage {
+			finalUsers++
+		}
+		if r := agenthistory.EffectiveContextRendering(f.Rendering); r != agentschema.ContextRenderAttributed && r != agentschema.ContextRenderVerbatim {
+			return fmt.Errorf("agent Context fragment %d has invalid rendering %q", i, f.Rendering)
+		}
+		if f.Placement == agentschema.ContextLeadingMessage {
+			if role := effectiveContextRole(f); role != agentschema.System && role != agentschema.User {
+				return fmt.Errorf("agent Context fragment %d has invalid leading message role %q", i, f.Role)
+			}
+		} else if f.Role != "" {
+			return fmt.Errorf("agent Context fragment %d sets a role outside leading_message placement", i)
 		}
 	}
 	if finalUsers > 1 {
@@ -492,8 +444,6 @@ func effectiveContextRole(f agentschema.ContextFragment) agentschema.RoleType {
 	return f.Role
 }
 
-// --- Prepared context checkpoint & read-only session inspection ---
-
 type preparedContext struct {
 	Version            uint16                        `json:"version"`
 	Fragments          []agentschema.ContextFragment `json:"fragments,omitempty"`
@@ -502,7 +452,7 @@ type preparedContext struct {
 }
 
 func snapshotPreparedContext(prep preparedDefinition) *preparedContext {
-	if prep.preparationStage != enginePreparationMaterialized {
+	if prep.state.PreparationStage != enginePreparationMaterialized {
 		return nil
 	}
 	return &preparedContext{
@@ -525,7 +475,7 @@ func (engine *Engine) materializeCycleCapabilities(ctx context.Context, req Prep
 		if err := materializeDefinitionCapabilities(ctx, req, prep); err != nil {
 			return err
 		}
-		return engine.applyGoalPreparation(ctx, Request{Snapshot: snap}, prep)
+		return engine.applyGoalPreparation(ctx, snap, prep)
 	}
 	if err := saved.validate(); err != nil {
 		return fmt.Errorf("restore prepared Agent context: %w", err)
@@ -533,7 +483,7 @@ func (engine *Engine) materializeCycleCapabilities(ctx context.Context, req Prep
 	if err := materializeDefinitionTools(ctx, req, prep); err != nil {
 		return err
 	}
-	if err := engine.applyGoalPreparation(ctx, Request{Snapshot: snap}, prep); err != nil {
+	if err := engine.applyGoalPreparation(ctx, snap, prep); err != nil {
 		return err
 	}
 	prep.fragments = append(append([]agentschema.ContextFragment(nil), saved.Fragments...), saved.GoalFragments...)
@@ -543,18 +493,15 @@ func (engine *Engine) materializeCycleCapabilities(ctx context.Context, req Prep
 }
 
 type Inspection struct {
-	Session                 agentschema.SessionView
-	Run                     agentschema.RunView
-	DefinitionKey           string
-	BehaviorKey             string
-	MaterializedFingerprint string
-	PrefixFingerprint       string
-	ModelIdentity           agentschema.CapabilityIdentity
-	Compaction              *agenthistory.CompactionState
-	CompactionMetrics       agenthistory.CompactionMetrics
-	ElisionMetrics          agenthistory.ElisionMetrics
-	ContextFragments        []agentschema.ContextFragment
-	ModelRequest            agentmodel.ModelRequestInspection
+	Session                                                      agentschema.SessionView
+	Run                                                          agentschema.RunView
+	DefinitionKey, BehaviorKey, MaterializedFingerprint, PrefixFingerprint string
+	ModelIdentity                                                agentschema.CapabilityIdentity
+	Compaction                                                   *agenthistory.CompactionState
+	CompactionMetrics                                            agenthistory.CompactionMetrics
+	ElisionMetrics                                               agenthistory.ElisionMetrics
+	ContextFragments                                             []agentschema.ContextFragment
+	ModelRequest                                                 agentmodel.ModelRequestInspection
 }
 
 type InspectionRequest struct {
@@ -578,38 +525,32 @@ func Inspect(ctx context.Context, source Source, cacheKeys agentschema.CacheKeyG
 	if err != nil {
 		return Inspection{}, err
 	}
-	var goal agentgoal.GoalState
-	goalPresent := false
-	if raw, ok := req.Capabilities[agentgoal.GoalCapability]; ok {
-		if goal, err = agentgoal.DecodeGoalState(raw); err != nil {
-			return Inspection{}, err
-		}
-		goalPresent = true
+	goal, goalPresent, err := decodeGoalCapability(req.Capabilities)
+	if err != nil {
+		return Inspection{}, err
 	}
 	if err := applyPreparedGoal(ctx, &prep, req.Session, req.Run, goal, goalPresent); err != nil {
 		return Inspection{}, err
 	}
-	if prep.materializedFingerprint, err = materializedDefinitionFingerprint(prep); err != nil {
+	if prep.state.MaterializedFingerprint, err = materializedDefinitionFingerprint(prep); err != nil {
 		return Inspection{}, err
 	}
-	prep.contextState = agenthistory.CloneContextStateSnapshot(transcript.ContextState)
-	prep.archive = transcript.Archive
+	prep.state.ContextState = agenthistory.CloneContextStateSnapshot(transcript.ContextState)
+	prep.state.Archive = transcript.Archive
 	if prep.elision, err = agenthistory.ElisionStateFrom(req.Capabilities); err != nil {
 		return Inspection{}, err
 	}
-	stateMsgs, nextCS, err := prep.archive.AdvanceContextState(transcript.Messages, prep.fragments, prep.contextState, comp, compPresent)
+	stateMsgs, nextCS, err := prep.state.Archive.AdvanceContextState(transcript.Messages, prep.fragments, prep.state.ContextState, comp, compPresent)
 	if err != nil {
 		return Inspection{}, err
 	}
-	prep.contextState = nextCS
+	prep.state.ContextState = nextCS
 	inspTranscript := append(agentschema.CloneMessages(transcript.Messages), agentschema.CloneMessages(stateMsgs)...)
-	summaryLimit := 0
-	if prep.definition.Compaction != nil {
-		summaryLimit = prep.definition.Compaction.SummaryLimitBytes()
-	} else if compPresent && !comp.Removed {
+	summaryLimit := prep.summaryLimit()
+	if prep.definition.Compaction == nil && compPresent && !comp.Removed {
 		return Inspection{}, fmt.Errorf("%w: active Compaction has no Manager in the selected Definition", agentschema.ErrDefinitionMismatch)
 	}
-	effective, err := prep.archive.EffectiveHistoryMessages(inspTranscript, prep.elision, comp, compPresent, summaryLimit)
+	effective, err := prep.state.Archive.EffectiveHistoryMessages(inspTranscript, prep.elision, comp, compPresent, summaryLimit)
 	if err != nil {
 		return Inspection{}, err
 	}
@@ -625,8 +566,8 @@ func Inspect(ctx context.Context, source Source, cacheKeys agentschema.CacheKeyG
 		return Inspection{}, err
 	}
 	return Inspection{
-		Session: req.Session, Run: req.Run, DefinitionKey: prep.definitionKey, BehaviorKey: prep.behaviorKey,
-		MaterializedFingerprint: prep.materializedFingerprint, PrefixFingerprint: prep.prefixFingerprint,
+		Session: req.Session, Run: req.Run, DefinitionKey: prep.state.DefinitionKey, BehaviorKey: prep.state.BehaviorKey,
+		MaterializedFingerprint: prep.state.MaterializedFingerprint, PrefixFingerprint: prep.state.PrefixFingerprint,
 		ModelIdentity: prep.definition.ModelIdentity, Compaction: agenthistory.CompactionStatePointer(comp, compPresent),
 		CompactionMetrics: comp.Metrics, ElisionMetrics: agenthistory.ElisionForHistory(prep.elision, comp, compPresent).Metrics,
 		ContextFragments: append([]agentschema.ContextFragment(nil), prep.fragments...),

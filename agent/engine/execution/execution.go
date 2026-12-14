@@ -18,7 +18,10 @@ import (
 	agentschema "github.com/alfredxw/denova/agent/schema"
 )
 
-const TodoCapability = "agent.todo"
+const (
+	TodoCapability         = "agent.todo"
+	maxIdempotencyKeyBytes = 4 << 10
+)
 
 // ErrCapabilityStateConflict reports that a cycle-local capability decision was
 // derived from a Session value that changed before the decision committed.
@@ -44,25 +47,23 @@ type (
 	ModelResponseSeedKey      struct{}
 )
 
-// IsInspection reports whether Agent is preparing a read-only Session preview.
-func IsInspection(ctx context.Context) bool {
+func nonNilContext(ctx context.Context) context.Context {
 	if ctx == nil {
-		return false
+		return context.Background()
 	}
-	inspecting, _ := ctx.Value(inspectionContextKey{}).(bool)
-	return inspecting
+	return ctx
 }
 
+func IsInspection(ctx context.Context) bool {
+	v, _ := nonNilContext(ctx).Value(inspectionContextKey{}).(bool)
+	return v
+}
 func ContextWithInspection(ctx context.Context) context.Context {
 	return context.WithValue(nonNilContext(ctx), inspectionContextKey{}, true)
 }
 
-const maxIdempotencyKeyBytes = 4 << 10
-
-// ValidateIdempotencyKey enforces the Agent command-identity boundary.
 func ValidateIdempotencyKey(key string) error {
-	key = strings.TrimSpace(key)
-	if key == "" {
+	if key = strings.TrimSpace(key); key == "" {
 		return fmt.Errorf("%w: idempotency key is required for stable retry", agentschema.ErrInvalidInput)
 	}
 	if len(key) > maxIdempotencyKeyBytes {
@@ -71,7 +72,6 @@ func ValidateIdempotencyKey(key string) error {
 	return nil
 }
 
-// sessionStateAccess is the tool-facing capability transaction boundary.
 type sessionStateAccess interface {
 	LoadState(string, any) (bool, error)
 	UpdateState(string, func(json.RawMessage, bool) (json.RawMessage, bool, error)) error
@@ -82,19 +82,17 @@ func ContextWithCapabilityState(ctx context.Context, state sessionStateAccess) c
 }
 
 func LoadSessionState(ctx context.Context, capability string, target any) (bool, error) {
-	state, _ := nonNilContext(ctx).Value(capabilityStateContextKey{}).(sessionStateAccess)
-	if state == nil {
-		return false, agentschema.ErrCapabilityUnsupported
+	if state, _ := nonNilContext(ctx).Value(capabilityStateContextKey{}).(sessionStateAccess); state != nil {
+		return state.LoadState(capability, target)
 	}
-	return state.LoadState(capability, target)
+	return false, agentschema.ErrCapabilityUnsupported
 }
 
 func UpdateSessionState(ctx context.Context, capability string, update func(json.RawMessage, bool) (json.RawMessage, bool, error)) error {
-	state, _ := nonNilContext(ctx).Value(capabilityStateContextKey{}).(sessionStateAccess)
-	if state == nil {
-		return agentschema.ErrCapabilityUnsupported
+	if state, _ := nonNilContext(ctx).Value(capabilityStateContextKey{}).(sessionStateAccess); state != nil {
+		return state.UpdateState(capability, update)
 	}
-	return state.UpdateState(capability, update)
+	return agentschema.ErrCapabilityUnsupported
 }
 
 func ContextWithCompletionRequest(ctx context.Context, request func() bool) context.Context {
@@ -104,68 +102,40 @@ func ContextWithCompletionRequest(ctx context.Context, request func() bool) cont
 // RequestCompletionAfterTools asks the current root Agent to finish at the
 // next completed tool batch, after all accepted effects are checkpointed.
 func RequestCompletionAfterTools(ctx context.Context) bool {
-	if ctx == nil {
-		return false
-	}
-	request, _ := ctx.Value(completionRequestKey{}).(func() bool)
-	return request != nil && request()
+	req, _ := nonNilContext(ctx).Value(completionRequestKey{}).(func() bool)
+	return req != nil && req()
 }
 
-type toolCallContext struct {
-	providerCallID string
-	executionID    string
-	name           string
-}
+type toolCallContext struct{ providerCallID, executionID, name string }
 
 func ContextWithToolCall(ctx context.Context, callID, name string) context.Context {
-	return context.WithValue(nonNilContext(ctx), toolCallContextKey{}, toolCallContext{providerCallID: callID, name: name})
+	return ContextWithToolExecution(ctx, "", callID, name)
 }
 
 func ContextWithToolExecution(ctx context.Context, executionID, providerCallID, name string) context.Context {
-	return context.WithValue(nonNilContext(ctx), toolCallContextKey{}, toolCallContext{
-		executionID: executionID, providerCallID: providerCallID, name: name,
-	})
-}
-
-func ToolCallID(ctx context.Context) string {
-	metadata, _ := toolCallMetadata(ctx)
-	return metadata.providerCallID
-}
-
-func ToolName(ctx context.Context) string {
-	metadata, _ := toolCallMetadata(ctx)
-	return metadata.name
-}
-
-func CurrentToolExecutionID(ctx context.Context) string {
-	metadata, _ := toolCallMetadata(ctx)
-	return metadata.executionID
+	return context.WithValue(nonNilContext(ctx), toolCallContextKey{}, toolCallContext{providerCallID, executionID, name})
 }
 
 func toolCallMetadata(ctx context.Context) (toolCallContext, bool) {
-	if ctx == nil {
-		return toolCallContext{}, false
-	}
-	metadata, ok := ctx.Value(toolCallContextKey{}).(toolCallContext)
-	return metadata, ok
+	m, ok := nonNilContext(ctx).Value(toolCallContextKey{}).(toolCallContext)
+	return m, ok
 }
+
+func ToolCallID(ctx context.Context) string             { m, _ := toolCallMetadata(ctx); return m.providerCallID }
+func ToolName(ctx context.Context) string               { m, _ := toolCallMetadata(ctx); return m.name }
+func CurrentToolExecutionID(ctx context.Context) string { m, _ := toolCallMetadata(ctx); return m.executionID }
 
 // InvocationScope identifies one root or delegated Agent invocation.
 type InvocationScope struct {
-	ID            string
-	Depth         int
-	RunPath       []string
-	ToolNamespace string
-	OperationID   string
-	Cycle         int
+	ID, ToolNamespace, OperationID string
+	Depth, Cycle                   int
+	RunPath                        []string
 }
 
 // InvocationIdentity is the caller-owned stable identity of one root model cycle.
 type InvocationIdentity struct {
-	Scope       string
-	OperationID string
-	Cycle       int
-	RunID       string
+	Scope, OperationID, RunID string
+	Cycle                     int
 }
 
 type invocationContextValue struct {
@@ -179,12 +149,11 @@ type invocationResource struct {
 }
 
 type invocationResourceState struct {
-	mu        sync.Mutex
-	resources map[string]invocationResource
-	order     []string
-	closed    bool
-	children  uint64
-	responses uint64
+	mu                  sync.Mutex
+	resources           map[string]invocationResource
+	order               []string
+	closed              bool
+	children, responses uint64
 }
 
 var invocationSequence atomic.Uint64
@@ -192,28 +161,27 @@ var invocationSequence atomic.Uint64
 // BeginChildInvocation derives an isolated child scope from the current task tool call.
 func BeginChildInvocation(ctx context.Context, childName string) (context.Context, func() error, error) {
 	ctx = nonNilContext(ctx)
-	childName = strings.TrimSpace(childName)
-	if childName == "" {
+	if childName = strings.TrimSpace(childName); childName == "" {
 		return nil, nil, errors.New("child invocation requires an Agent name")
 	}
-	depth, runPath, parentNamespace, operationID, cycle, childOrdinal := 1, []string{childName}, "", "", 0, uint64(1)
+	depth, runPath, parentNS, opID, cycle, childOrd := 1, []string{childName}, "", "", 0, uint64(1)
 	if parent, ok := invocationValueFromContext(ctx); ok {
 		depth = parent.scope.Depth + 1
 		runPath = append(append([]string(nil), parent.scope.RunPath...), childName)
-		parentNamespace, operationID, cycle = parent.scope.ToolNamespace, parent.scope.OperationID, parent.scope.Cycle
+		parentNS, opID, cycle = parent.scope.ToolNamespace, parent.scope.OperationID, parent.scope.Cycle
 		parent.state.mu.Lock()
 		parent.state.children++
-		childOrdinal = parent.state.children
+		childOrd = parent.state.children
 		parent.state.mu.Unlock()
 	}
 	delegationID := strings.TrimSpace(CurrentToolExecutionID(ctx))
 	if delegationID == "" {
 		delegationID = ToolExecutionID(ctx, ToolCallID(ctx))
 	}
-	ns := HashedExecutionID("inv", strings.TrimSpace(parentNamespace), strings.TrimSpace(delegationID), childName, fmt.Sprintf("child:%d", childOrdinal))
+	ns := HashedExecutionID("inv", strings.TrimSpace(parentNS), strings.TrimSpace(delegationID), childName, fmt.Sprintf("child:%d", childOrd))
 	return beginInvocation(ctx, InvocationScope{
-		ID: nextInvocationID(), Depth: depth, RunPath: runPath,
-		ToolNamespace: ns, OperationID: operationID, Cycle: cycle,
+		ID: fmt.Sprintf("inv-%016x", invocationSequence.Add(1)), Depth: depth, RunPath: runPath,
+		ToolNamespace: ns, OperationID: opID, Cycle: cycle,
 	})
 }
 
@@ -240,8 +208,8 @@ func beginInvocation(ctx context.Context, scope InvocationScope) (context.Contex
 			state.responses = uint64(ordinal)
 		}
 	}
-	value := invocationContextValue{scope: cloneInvocationScope(scope), state: state}
-	invocationCtx, cancel := context.WithCancel(context.WithValue(ctx, invocationScopeKey{}, value))
+	scope.RunPath = append([]string(nil), scope.RunPath...)
+	invocationCtx, cancel := context.WithCancel(context.WithValue(ctx, invocationScopeKey{}, invocationContextValue{scope: scope, state: state}))
 	var once sync.Once
 	var closeErr error
 	return invocationCtx, func() error {
@@ -258,7 +226,9 @@ func InvocationScopeFromContext(ctx context.Context) (InvocationScope, bool) {
 	if !ok {
 		return InvocationScope{}, false
 	}
-	return cloneInvocationScope(value.scope), true
+	s := value.scope
+	s.RunPath = append([]string(nil), s.RunPath...)
+	return s, true
 }
 
 func IsRootInvocation(ctx context.Context) bool {
@@ -266,40 +236,28 @@ func IsRootInvocation(ctx context.Context) bool {
 	return !ok || scope.Depth == 0
 }
 
-func ContextWithInvocationIdentity(ctx context.Context, identity InvocationIdentity) context.Context {
-	identity.Scope = strings.TrimSpace(identity.Scope)
-	identity.OperationID = strings.TrimSpace(identity.OperationID)
-	identity.RunID = strings.TrimSpace(identity.RunID)
-	identity.Cycle = max(0, identity.Cycle)
-	return context.WithValue(nonNilContext(ctx), invocationIdentityKey{}, identity)
+func ContextWithInvocationIdentity(ctx context.Context, id InvocationIdentity) context.Context {
+	id.Scope, id.OperationID, id.RunID, id.Cycle = strings.TrimSpace(id.Scope), strings.TrimSpace(id.OperationID), strings.TrimSpace(id.RunID), max(0, id.Cycle)
+	return context.WithValue(nonNilContext(ctx), invocationIdentityKey{}, id)
 }
 
 func InvocationIdentityFromContext(ctx context.Context) (InvocationIdentity, bool) {
-	if ctx == nil {
-		return InvocationIdentity{}, false
-	}
-	identity, ok := ctx.Value(invocationIdentityKey{}).(InvocationIdentity)
-	if !ok {
-		return InvocationIdentity{}, false
-	}
-	return identity, identity.Scope != "" || identity.OperationID != "" || identity.RunID != ""
+	id, ok := nonNilContext(ctx).Value(invocationIdentityKey{}).(InvocationIdentity)
+	return id, ok && (id.Scope != "" || id.OperationID != "" || id.RunID != "")
 }
 
 func ToolExecutionID(ctx context.Context, providerCallID string) string {
 	providerCallID = strings.TrimSpace(providerCallID)
-	if metadata, ok := toolCallMetadata(ctx); ok && metadata.executionID != "" {
-		if providerCallID == "" || metadata.providerCallID == "" || providerCallID == metadata.providerCallID {
-			return metadata.executionID
-		}
+	if m, ok := toolCallMetadata(ctx); ok && m.executionID != "" && (providerCallID == "" || m.providerCallID == "" || providerCallID == m.providerCallID) {
+		return m.executionID
 	}
 	if providerCallID == "" {
 		return ""
 	}
-	scope, ok := InvocationScopeFromContext(ctx)
-	if !ok || strings.TrimSpace(scope.ToolNamespace) == "" {
-		return providerCallID
+	if scope, ok := InvocationScopeFromContext(ctx); ok && strings.TrimSpace(scope.ToolNamespace) != "" {
+		return HashedExecutionID("direct", scope.ToolNamespace, providerCallID)
 	}
-	return HashedExecutionID("direct", scope.ToolNamespace, providerCallID)
+	return providerCallID
 }
 
 func ToolExecutionIDForOrdinal(ctx context.Context, modelResponseOrdinal, toolOrdinal int) string {
@@ -332,7 +290,7 @@ func InvocationResource[T any](ctx context.Context, key string, create func(cont
 		return zero, errors.New("invocation resource factory is required")
 	}
 	value, ok := invocationValueFromContext(ctx)
-	if !ok || value.state == nil {
+	if !ok {
 		return zero, errors.New("invocation resource requires an active Agent invocation")
 	}
 	value.state.mu.Lock()
@@ -357,9 +315,6 @@ func InvocationResource[T any](ctx context.Context, key string, create func(cont
 }
 
 func (state *invocationResourceState) close(ctx context.Context) error {
-	if state == nil {
-		return nil
-	}
 	state.mu.Lock()
 	if state.closed {
 		state.mu.Unlock()
@@ -381,14 +336,9 @@ func (state *invocationResourceState) close(ctx context.Context) error {
 }
 
 func invocationValueFromContext(ctx context.Context) (invocationContextValue, bool) {
-	if ctx == nil {
-		return invocationContextValue{}, false
-	}
-	value, ok := ctx.Value(invocationScopeKey{}).(invocationContextValue)
-	return value, ok && value.state != nil
+	v, ok := nonNilContext(ctx).Value(invocationScopeKey{}).(invocationContextValue)
+	return v, ok && v.state != nil
 }
-
-func nextInvocationID() string { return fmt.Sprintf("inv-%016x", invocationSequence.Add(1)) }
 
 func RootToolNamespace(identity InvocationIdentity, agentName string) string {
 	if opID := strings.TrimSpace(identity.OperationID); opID != "" && identity.Cycle > 0 {
@@ -397,27 +347,14 @@ func RootToolNamespace(identity InvocationIdentity, agentName string) string {
 	if runID := strings.TrimSpace(identity.RunID); runID != "" {
 		return HashedExecutionID("inv", identity.Scope, "run:"+runID, agentName)
 	}
-	return HashedExecutionID("inv", "standalone", nextInvocationID(), agentName)
+	return HashedExecutionID("inv", "standalone", fmt.Sprintf("inv-%016x", invocationSequence.Add(1)), agentName)
 }
 
 func ExecutionIDForNamespace(namespace string, modelResponseOrdinal, toolOrdinal int) string {
-	return HashedExecutionID("tool", strings.TrimSpace(namespace),
-		fmt.Sprintf("response:%d", modelResponseOrdinal), fmt.Sprintf("tool:%d", toolOrdinal))
+	return HashedExecutionID("tool", strings.TrimSpace(namespace), fmt.Sprintf("response:%d", modelResponseOrdinal), fmt.Sprintf("tool:%d", toolOrdinal))
 }
 
 func HashedExecutionID(prefix string, parts ...string) string {
 	digest := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
 	return prefix + "-" + hex.EncodeToString(digest[:16])
-}
-
-func cloneInvocationScope(scope InvocationScope) InvocationScope {
-	scope.RunPath = append([]string(nil), scope.RunPath...)
-	return scope
-}
-
-func nonNilContext(ctx context.Context) context.Context {
-	if ctx == nil {
-		return context.Background()
-	}
-	return ctx
 }

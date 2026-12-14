@@ -35,19 +35,32 @@ const (
 	retainedSessionEvents               = 4096
 )
 
+func decodeJSON[T any](data json.RawMessage) (T, error) {
+	var v T
+	return v, json.Unmarshal(data, &v)
+}
+
+func cloneBytes(b json.RawMessage) json.RawMessage { return append(json.RawMessage(nil), b...) }
+
+func readDecoded[T any](ctx context.Context, s *Session, rev agentsession.Revision) (T, error) {
+	rec, err := s.readRecord(ctx, rev)
+	if err != nil {
+		var zero T
+		return zero, err
+	}
+	return decodeJSON[T](rec.Data)
+}
+
 type persistedSessionTranscript struct {
 	EngineState json.RawMessage `json:"engine_state,omitempty"`
 }
-
 type persistedCapability struct {
 	Capability string          `json:"capability"`
 	State      json.RawMessage `json:"state,omitempty"`
 }
-
 type persistedTaskCompletionDelivery struct {
 	IDs []string `json:"ids"`
 }
-
 type persistedTurn struct {
 	RunID     string                   `json:"run_id"`
 	CommandID string                   `json:"command_id"`
@@ -56,12 +69,10 @@ type persistedTurn struct {
 	Output    string                   `json:"output,omitempty"`
 	At        time.Time                `json:"at"`
 }
-
 type eventDropState struct {
 	count int
 	after agentevent.Cursor
 }
-
 type sessionObserver struct {
 	events chan agentevent.Event
 	errors chan error
@@ -79,35 +90,31 @@ type Session struct {
 	recovery *RecoveryIndex
 	runHook  func(context.Context, agentengine.Request, agentengine.EventSink) (agentengine.Result, error)
 
-	mu                  sync.RWMutex
-	closed              bool
-	closing             bool
-	closeDone           chan struct{}
-	closeErr            error
-	storageErr          error
-	revision            agentsession.Revision
-	engineState         json.RawMessage
-	capabilities        map[string]json.RawMessage
-	durableCapabilities map[string]json.RawMessage
-	canonicalMessages   bool
-	canonicalSource     agentcanonical.CanonicalHistorySource
-	messageCheckpoint   agentengine.PersistedMessageCheckpoint
-	active              *Run
-	maintenance         bool
-	pending             []*Run
-	runs                map[string]*Run
-	inputs              map[string]*acceptedInput
-	inputOrder          []*acceptedInput
-	controlReceipts     map[string]persistedControlReceipt
-	lastControl         persistedSessionControl
-	treeControl         persistedTreeControl
-	recent              []agentevent.RunSummary
-	cursor              agentevent.Cursor
-	history             []agentevent.Event
-	observers           map[uint64]*sessionObserver
-	nextObserver        uint64
-	taskCompletions     taskCompletionMailbox
-	childTasksMu        sync.Mutex
+	mu                                     sync.RWMutex
+	closed, closing, canonicalMessages     bool
+	maintenance                            bool
+	closeDone                              chan struct{}
+	closeErr, storageErr                   error
+	revision                               agentsession.Revision
+	engineState                            json.RawMessage
+	capabilities, durableCapabilities      map[string]json.RawMessage
+	canonicalSource                        agentcanonical.CanonicalHistorySource
+	messageCheckpoint                      agentengine.PersistedMessageCheckpoint
+	active                                 *Run
+	pending                                []*Run
+	runs                                   map[string]*Run
+	inputs                                 map[string]*acceptedInput
+	inputOrder                             []*acceptedInput
+	controlReceipts                        map[string]persistedControlReceipt
+	lastControl                            persistedSessionControl
+	treeControl                            persistedTreeControl
+	recent                                 []agentevent.RunSummary
+	cursor                                 agentevent.Cursor
+	history                                []agentevent.Event
+	observers                              map[uint64]*sessionObserver
+	nextObserver                           uint64
+	taskCompletions                        taskCompletionMailbox
+	childTasksMu                           sync.Mutex
 }
 
 func (s *Session) Key() agentsession.Key {
@@ -141,14 +148,14 @@ func (s *Session) replay(ctx context.Context, access sessionAccess) error {
 		case turnInteractionRecord, turnInteractionResponseRecord:
 			return s.replayInteraction(rec)
 		case sessionTranscriptRecord:
-			var t persistedSessionTranscript
-			if err := json.Unmarshal(rec.Data, &t); err != nil {
+			t, err := decodeJSON[persistedSessionTranscript](rec.Data)
+			if err != nil {
 				return fmt.Errorf("decode Agent Session transcript at revision %d: %w", rec.Revision, err)
 			}
-			s.engineState = append(json.RawMessage(nil), t.EngineState...)
+			s.engineState = cloneBytes(t.EngineState)
 		case sessionMessageCheckpointRecord:
-			var cp agentengine.PersistedMessageCheckpoint
-			if err := json.Unmarshal(rec.Data, &cp); err != nil {
+			cp, err := decodeJSON[agentengine.PersistedMessageCheckpoint](rec.Data)
+			if err != nil {
 				return fmt.Errorf("decode Agent Session message checkpoint at revision %d: %w", rec.Revision, err)
 			}
 			if cp.MessageCount < 0 {
@@ -156,36 +163,34 @@ func (s *Session) replay(ctx context.Context, access sessionAccess) error {
 			}
 			s.messageCheckpoint = cp
 		case sessionCapabilitySetRecord, sessionCapabilityDeleteRecord:
-			var capRec persistedCapability
-			if err := json.Unmarshal(rec.Data, &capRec); err != nil {
+			c, err := decodeJSON[persistedCapability](rec.Data)
+			if err != nil {
 				return fmt.Errorf("decode Agent Session capability at revision %d: %w", rec.Revision, err)
 			}
-			if strings.TrimSpace(capRec.Capability) == "" || (rec.Kind == sessionCapabilitySetRecord && !json.Valid(capRec.State)) {
+			if strings.TrimSpace(c.Capability) == "" || (rec.Kind == sessionCapabilitySetRecord && !json.Valid(c.State)) {
 				return fmt.Errorf("decode Agent Session capability at revision %d: invalid capability", rec.Revision)
 			}
 			if rec.Kind == sessionCapabilitySetRecord {
-				s.capabilities[capRec.Capability] = append(json.RawMessage(nil), capRec.State...)
-				s.durableCapabilities[capRec.Capability] = append(json.RawMessage(nil), capRec.State...)
+				s.capabilities[c.Capability], s.durableCapabilities[c.Capability] = cloneBytes(c.State), cloneBytes(c.State)
 			} else {
-				delete(s.capabilities, capRec.Capability)
-				delete(s.durableCapabilities, capRec.Capability)
+				delete(s.capabilities, c.Capability)
+				delete(s.durableCapabilities, c.Capability)
 			}
 		case sessionChildTasksRecord:
 		case sessionTaskCompletionDeliveryRecord:
-			var d persistedTaskCompletionDelivery
-			if err := json.Unmarshal(rec.Data, &d); err != nil || len(d.IDs) == 0 {
+			d, err := decodeJSON[persistedTaskCompletionDelivery](rec.Data)
+			if err != nil || len(d.IDs) == 0 {
 				return fmt.Errorf("decode Agent task completion delivery at revision %d: %v", rec.Revision, err)
 			}
 			for _, id := range d.IDs {
-				id = strings.TrimSpace(id)
-				if id == "" || len(id) > maxTaskCompletionIDBytes {
+				if id = strings.TrimSpace(id); id == "" || len(id) > maxTaskCompletionIDBytes {
 					return fmt.Errorf("decode Agent task completion delivery at revision %d: invalid completion ID", rec.Revision)
 				}
 				s.taskCompletions.delivered[id] = struct{}{}
 			}
 		case turnStartedRecord:
-			var turn persistedTurn
-			if err := json.Unmarshal(rec.Data, &turn); err != nil {
+			turn, err := decodeJSON[persistedTurn](rec.Data)
+			if err != nil {
 				return fmt.Errorf("decode Agent turn start at revision %d: %w", rec.Revision, err)
 			}
 			unfinished = &turn
@@ -195,8 +200,8 @@ func (s *Session) replay(ctx context.Context, access sessionAccess) error {
 				s.removePendingLocked(run)
 			}
 		case turnFinishedRecord, turnInterruptedRecord:
-			var turn persistedTurn
-			if err := json.Unmarshal(rec.Data, &turn); err != nil {
+			turn, err := decodeJSON[persistedTurn](rec.Data)
+			if err != nil {
 				return fmt.Errorf("decode Agent turn settlement at revision %d: %w", rec.Revision, err)
 			}
 			s.addRecentLocked(agentevent.RunSummary{ID: turn.RunID, CommandID: turn.CommandID, Status: turn.Status, Reason: turn.Reason, Output: turn.Output})
@@ -310,12 +315,8 @@ func (s *Session) RunInput(ctx context.Context, runID string) (agentschema.Input
 	if !found {
 		return agentschema.Input{}, false, nil
 	}
-	rec, err := s.readRecord(ctx, entry.Revision)
+	stored, err := readDecoded[persistedInput](ctx, s, entry.Revision)
 	if err != nil {
-		return agentschema.Input{}, false, err
-	}
-	var stored persistedInput
-	if err := json.Unmarshal(rec.Data, &stored); err != nil {
 		return agentschema.Input{}, false, err
 	}
 	input, err := agentengine.DecodeInput(stored.Input)
@@ -332,8 +333,7 @@ func (s *Session) Observe(ctx context.Context, after agentevent.Cursor) (agentev
 	}
 	s.mu.Lock()
 	snap := s.snapshotLocked()
-	events := make(chan agentevent.Event, len(s.history)+256)
-	errs := make(chan error, 1)
+	events, errs := make(chan agentevent.Event, len(s.history)+256), make(chan error, 1)
 	for _, ev := range s.history {
 		if ev.Cursor > after {
 			events <- ev
@@ -375,18 +375,13 @@ func (s *Session) snapshotLocked() agentevent.SessionSnapshot {
 	if len(s.history) > 0 {
 		snap.RetentionStart = s.history[0].Cursor
 	}
-	if s.active != nil {
-		snap.ActiveRunID = s.active.id
-		snap.ActiveCommandID = s.active.commandID
-		snap.ActiveAbortPending = s.active.abortRequested()
-		if s.active.isSuspended() {
+	if a := s.active; a != nil {
+		snap.ActiveRunID, snap.ActiveCommandID, snap.ActiveAbortPending = a.id, a.commandID, a.abortRequested()
+		if a.isSuspended() {
 			snap.ActiveStatus = agentschema.ResultSuspended
 		}
-		snap.ActiveReceiptCursor = s.active.Receipt().Cursor
-		snap.ActiveCycle = s.active.cycleValue()
-		snap.ActiveOutput = s.active.outputSnapshot()
-		snap.PendingInteractions = s.active.pendingInteractionRequests()
-		snap.OpenTools = s.active.openToolSnapshots()
+		snap.ActiveReceiptCursor, snap.ActiveCycle, snap.ActiveOutput = a.Receipt().Cursor, a.cycleValue(), a.outputSnapshot()
+		snap.PendingInteractions, snap.OpenTools = a.pendingInteractionRequests(), a.openToolSnapshots()
 	}
 	snap.QueuedRuns = s.queuedSnapshotsLocked()
 	for _, p := range s.pending {
@@ -401,8 +396,7 @@ func (s *Session) snapshotLocked() agentevent.SessionSnapshot {
 		}
 	}
 	if raw, ok := s.capabilities[agentexecution.TodoCapability]; ok {
-		var st agentevent.TodoState
-		if json.Unmarshal(raw, &st) == nil {
+		if st, err := decodeJSON[agentevent.TodoState](raw); err == nil {
 			snap.Todo = &st
 		}
 	}
@@ -435,9 +429,7 @@ func (s *Session) UpdateGoal(ctx context.Context, mutation agentschema.GoalMutat
 	if err := s.usable(); err != nil {
 		return agentgoal.GoalState{}, err
 	}
-	if mutation.MutationID == "" {
-		mutation.MutationID = newPublicID("goal-mutation")
-	}
+	mutation.MutationID = defaultString(mutation.MutationID, newPublicID("goal-mutation"))
 	def, err := s.agent.source.Prepare(ctx, agentengine.PrepareRequest{
 		Session: agentschema.SessionView{Key: s.key}, Input: agentschema.Input{Goal: agentschema.CloneGoalMutation(&mutation)},
 		Reason: agentengine.TurnReasonGoalMutation,
@@ -587,9 +579,7 @@ func (s *Session) persistTranscriptLocked(ctx context.Context) error {
 		s.messageCheckpoint = cp
 		return nil
 	}
-	return s.appendRecordLocked(ctx, sessionTranscriptRecord, persistedSessionTranscript{
-		EngineState: append(json.RawMessage(nil), s.engineState...),
-	})
+	return s.appendRecordLocked(ctx, sessionTranscriptRecord, persistedSessionTranscript{EngineState: cloneBytes(s.engineState)})
 }
 
 func (s *Session) persistCapabilitiesLocked(ctx context.Context) error {
@@ -614,7 +604,7 @@ func (s *Session) persistCapabilitiesLocked(ctx context.Context) error {
 		}
 		kind, val := sessionCapabilityDeleteRecord, persistedCapability{Capability: capName}
 		if present {
-			kind, val.State = sessionCapabilitySetRecord, append(json.RawMessage(nil), cur...)
+			kind, val.State = sessionCapabilitySetRecord, cloneBytes(cur)
 		}
 		rec, err := sessionRecord(kind, val)
 		if err != nil {
@@ -695,8 +685,7 @@ func (s *Session) readRecord(ctx context.Context, rev agentsession.Revision) (ag
 	var found agentsession.Record
 	_, err := s.log.Replay(ctx, func(rec agentsession.Record) error {
 		if rec.Revision == rev {
-			found = rec
-			found.Data = append(json.RawMessage(nil), rec.Data...)
+			found, found.Data = rec, cloneBytes(rec.Data)
 		}
 		return nil
 	})
@@ -716,8 +705,7 @@ func (s *Session) retireRunLocked(run *Run) {
 	delete(s.runs, run.id)
 	for _, in := range s.inputs {
 		if in.targetRunID == run.id {
-			in.status = s.recovery.Inputs[in.Receipt.CommandID].Status
-			if in.status != inputPending {
+			if in.status = s.recovery.Inputs[in.Receipt.CommandID].Status; in.status != inputPending {
 				in.input, in.Input, in.bytes = agentschema.Input{}, agentengine.UserInput{}, 0
 			}
 		}
@@ -737,15 +725,6 @@ func (s *Session) retireRunLocked(run *Run) {
 	run.mu.Unlock()
 }
 
-func (s *Session) readSettledTurn(ctx context.Context, rev agentsession.Revision) (persistedTurn, error) {
-	rec, err := s.readRecord(ctx, rev)
-	if err != nil {
-		return persistedTurn{}, err
-	}
-	var turn persistedTurn
-	return turn, json.Unmarshal(rec.Data, &turn)
-}
-
 func (s *Session) restoreRecent(ctx context.Context) error {
 	runs := make([]RecoveryRun, 0, len(s.recovery.Runs))
 	for _, run := range s.recovery.Runs {
@@ -758,7 +737,7 @@ func (s *Session) restoreRecent(ctx context.Context) error {
 		runs = runs[len(runs)-32:]
 	}
 	for _, run := range runs {
-		turn, err := s.readSettledTurn(ctx, run.Settlement)
+		turn, err := readDecoded[persistedTurn](ctx, s, run.Settlement)
 		if err != nil {
 			return err
 		}
@@ -841,12 +820,11 @@ func cloneInput(in agentschema.Input) agentschema.Input {
 
 // RunSnapshot is a read-only view of one exact accepted Run.
 type RunSnapshot struct {
-	Receipt    agentevent.CommandReceipt
-	Started    bool
-	Suspended  bool
-	Result     *agentschema.Result
-	Output     string
-	FinishedAt time.Time
+	Receipt            agentevent.CommandReceipt
+	Started, Suspended bool
+	Result             *agentschema.Result
+	Output             string
+	FinishedAt         time.Time
 }
 
 func (s *Session) AcceptedControl(commandID string) (agentevent.CommandReceipt, bool) {
@@ -916,7 +894,7 @@ func (s *Session) RunSnapshot(ctx context.Context, runID string) (RunSnapshot, b
 	if !found || entry.Settlement == 0 {
 		return RunSnapshot{}, false, nil
 	}
-	turn, err := s.readSettledTurn(ctx, entry.Settlement)
+	turn, err := readDecoded[persistedTurn](ctx, s, entry.Settlement)
 	if err != nil {
 		return RunSnapshot{}, false, err
 	}
@@ -975,7 +953,7 @@ func (s *Session) Inspect(ctx context.Context, input agentschema.Input) (agenten
 		s.mu.RUnlock()
 		return agentengine.Inspection{}, agentschema.ErrSessionBusy
 	}
-	rev, cpState, caps := s.revision, append([]byte(nil), s.engineState...), agentschema.CloneRawStateMap(s.capabilities)
+	rev, cpState, caps := s.revision, cloneBytes(s.engineState), agentschema.CloneRawStateMap(s.capabilities)
 	s.mu.RUnlock()
 	insp, err := agentengine.Inspect(ctx, s.agent.source, s.agent.cacheKeys, agentengine.InspectionRequest{
 		Session: agentschema.SessionView{Key: s.key, Revision: uint64(rev)},
@@ -986,7 +964,7 @@ func (s *Session) Inspect(ctx context.Context, input agentschema.Input) (agenten
 		return agentengine.Inspection{}, err
 	}
 	s.mu.RLock()
-	unchanged := s.active == nil && s.revision == rev && string(s.engineState) == string(cpState)
+	unchanged := s.active == nil && s.revision == rev && bytes.Equal(s.engineState, cpState)
 	s.mu.RUnlock()
 	if !unchanged {
 		return agentengine.Inspection{}, fmt.Errorf("%w: Agent Session changed during inspection", agentschema.ErrSessionBusy)

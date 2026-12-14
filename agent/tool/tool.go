@@ -19,55 +19,45 @@ import (
 
 const UnknownToolEffectResult = `{"schema":"agent.tool_result.recovery.v1","status":"effect_unknown","automatic_retry":false,"message":"The previous tool effect may have completed before the runtime stopped. Verify canonical state before deciding any next action; do not automatically retry."}`
 
-type Toolset interface {
-	Identity() agentschema.CapabilityIdentity
-	PrepareTools(context.Context, ToolRequest) ([]ToolDefinition, error)
-}
-
-type ToolRequest struct {
-	Session agentschema.SessionView
-	Run     agentschema.RunView
-	Input   agentschema.Input
-}
-
-type ToolOption struct {
-	Key   string
-	Value any
-}
-
-type InvokeFunc[T, D any] func(ctx context.Context, input T) (D, error)
-type SchemaModifierFn func(jsonTagName string, fieldType reflect.Type, tag reflect.StructTag, schema *jsonschema.Schema)
-
-type inferOptions struct {
-	schemaModifier SchemaModifierFn
-}
-
-type InferOption func(*inferOptions)
+type (
+	Toolset interface {
+		Identity() agentschema.CapabilityIdentity
+		PrepareTools(context.Context, ToolRequest) ([]ToolDefinition, error)
+	}
+	ToolRequest struct {
+		Session agentschema.SessionView
+		Run     agentschema.RunView
+		Input   agentschema.Input
+	}
+	ToolOption struct {
+		Key   string
+		Value any
+	}
+	InvokeFunc[T, D any] func(ctx context.Context, input T) (D, error)
+	SchemaModifierFn     func(jsonTagName string, fieldType reflect.Type, tag reflect.StructTag, schema *jsonschema.Schema)
+	InferOption          func(*inferOptions)
+	inferOptions         struct{ schemaModifier SchemaModifierFn }
+)
 
 func WithSchemaModifier(modifier SchemaModifierFn) InferOption {
 	return func(o *inferOptions) { o.schemaModifier = modifier }
 }
 
-func collectInferOptions(opts []InferOption) *inferOptions {
+func GoStruct2ParamsOneOf[T any](opts ...InferOption) (*agentschema.ParamsOneOf, error) {
 	o := &inferOptions{}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(o)
 		}
 	}
-	return o
-}
-
-func GoStruct2ParamsOneOf[T any](opts ...InferOption) (*agentschema.ParamsOneOf, error) {
-	options := collectInferOptions(opts)
-	typeOfT := reflect.TypeFor[T]()
-	schema := (&jsonschema.Reflector{Anonymous: true, DoNotReference: true}).ReflectFromType(typeOfT)
+	t := reflect.TypeFor[T]()
+	schema := (&jsonschema.Reflector{Anonymous: true, DoNotReference: true}).ReflectFromType(t)
 	if schema == nil {
-		return nil, fmt.Errorf("reflect tool schema for %v: empty schema", typeOfT)
+		return nil, fmt.Errorf("reflect tool schema for %v: empty schema", t)
 	}
 	schema.Version, schema.ID, schema.Ref, schema.Definitions = "", "", "", nil
-	if options.schemaModifier != nil {
-		applySchemaModifier(typeOfT, "", "_root", schema, options.schemaModifier)
+	if o.schemaModifier != nil {
+		applySchemaModifier(t, "", "_root", schema, o.schemaModifier)
 	}
 	return agentschema.NewParamsOneOfByJSONSchema(schema), nil
 }
@@ -98,7 +88,7 @@ func InferTool[T, D any](name, description string, invoke InvokeFunc[T, D], opts
 	return &inferredTool[T, D]{info: info, schema: schema, invoke: invoke}, nil
 }
 
-func NewTool[T, D any](info *agentschema.ToolInfo, invoke InvokeFunc[T, D], opts ...InferOption) Tool {
+func NewTool[T, D any](info *agentschema.ToolInfo, invoke InvokeFunc[T, D], _ ...InferOption) Tool {
 	var schema *jsonschema.Schema
 	if info != nil {
 		schema, _ = info.ToJSONSchema()
@@ -132,11 +122,13 @@ func (t *inferredTool[T, D]) Run(ctx context.Context, arguments string, _ ...Too
 	output, err := t.invoke(ctx, input)
 	if err != nil {
 		wrapped := fmt.Errorf("invoke tool %q: %w", name, err)
-		if v, ok := any(output).(agentschema.ToolResult); ok {
+		switch v := any(output).(type) {
+		case agentschema.ToolResult:
 			return v, wrapped
-		}
-		if v, ok := any(output).(*agentschema.ToolResult); ok && v != nil {
-			return *v, wrapped
+		case *agentschema.ToolResult:
+			if v != nil {
+				return *v, wrapped
+			}
 		}
 		return agentschema.ToolResult{}, wrapped
 	}
@@ -173,25 +165,23 @@ func checkSchemaBounds(path string, s *jsonschema.Schema) error {
 	if s == nil {
 		return nil
 	}
-	if s.MinLength != nil && s.MaxLength != nil && *s.MinLength > *s.MaxLength {
-		return fmt.Errorf("%s has minLength greater than maxLength", path)
+	for _, b := range []struct {
+		min, max *uint64
+		name     string
+	}{
+		{s.MinLength, s.MaxLength, "Length"},
+		{s.MinItems, s.MaxItems, "Items"},
+		{s.MinProperties, s.MaxProperties, "Properties"},
+	} {
+		if b.min != nil && b.max != nil && *b.min > *b.max {
+			return fmt.Errorf("%s has min%s greater than max%s", path, b.name, b.name)
+		}
 	}
-	if s.MinItems != nil && s.MaxItems != nil && *s.MinItems > *s.MaxItems {
-		return fmt.Errorf("%s has minItems greater than maxItems", path)
-	}
-	if s.MinProperties != nil && s.MaxProperties != nil && *s.MinProperties > *s.MaxProperties {
-		return fmt.Errorf("%s has minProperties greater than maxProperties", path)
-	}
-	for _, list := range [][]*jsonschema.Schema{s.AllOf, s.AnyOf, s.OneOf, s.PrefixItems} {
+	for _, list := range [][]*jsonschema.Schema{s.AllOf, s.AnyOf, s.OneOf, s.PrefixItems, {s.Not, s.If, s.Then, s.Else, s.Items, s.Contains, s.AdditionalProperties, s.PropertyNames, s.ContentSchema}} {
 		for _, child := range list {
 			if err := checkSchemaBounds(path, child); err != nil {
 				return err
 			}
-		}
-	}
-	for _, child := range []*jsonschema.Schema{s.Not, s.If, s.Then, s.Else, s.Items, s.Contains, s.AdditionalProperties, s.PropertyNames, s.ContentSchema} {
-		if err := checkSchemaBounds(path, child); err != nil {
-			return err
 		}
 	}
 	if s.Properties != nil {
@@ -227,19 +217,19 @@ func applySchemaModifier(t reflect.Type, tag reflect.StructTag, name string, sch
 		return
 	}
 	for i := 0; i < t.NumField(); i++ {
-		field := t.Field(i)
-		if field.PkgPath != "" {
+		f := t.Field(i)
+		if f.PkgPath != "" {
 			continue
 		}
-		jsonName := strings.Split(field.Tag.Get("json"), ",")[0]
+		jsonName := strings.Split(f.Tag.Get("json"), ",")[0]
 		if jsonName == "-" {
 			continue
 		}
 		if jsonName == "" {
-			jsonName = field.Name
+			jsonName = f.Name
 		}
 		if prop, ok := schema.Properties.Get(jsonName); ok {
-			applySchemaModifier(field.Type, field.Tag, jsonName, prop, modifier)
+			applySchemaModifier(f.Type, f.Tag, jsonName, prop, modifier)
 		}
 	}
 }
@@ -271,22 +261,22 @@ func IsToolControlError(err error) bool {
 	return errors.As(err, &c)
 }
 
-type NestedToolCall struct {
-	Name      string
-	Arguments json.RawMessage
-}
-
-type NestedToolOutcome struct {
-	Name      string
-	Status    agentschema.ToolResultStatus
-	Reason    agentschema.ToolSyntheticReason
-	Output    json.RawMessage
-	Truncated bool
-	Artifacts []agentschema.ToolArtifactRef
-}
-
-type nestedToolInvoker func(context.Context, []NestedToolCall) ([]NestedToolOutcome, error)
-type nestedToolInvokerContextKey struct{}
+type (
+	NestedToolCall struct {
+		Name      string
+		Arguments json.RawMessage
+	}
+	NestedToolOutcome struct {
+		Name      string
+		Status    agentschema.ToolResultStatus
+		Reason    agentschema.ToolSyntheticReason
+		Output    json.RawMessage
+		Truncated bool
+		Artifacts []agentschema.ToolArtifactRef
+	}
+	nestedToolInvoker           func(context.Context, []NestedToolCall) ([]NestedToolOutcome, error)
+	nestedToolInvokerContextKey struct{}
+)
 
 func ContextWithNestedToolInvoker(ctx context.Context, invoke nestedToolInvoker) context.Context {
 	return context.WithValue(ctx, nestedToolInvokerContextKey{}, invoke)

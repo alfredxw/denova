@@ -17,59 +17,55 @@ import (
 type PermissionDecisionKind string
 
 const (
-	PermissionAllow PermissionDecisionKind = "allow"
-	PermissionAsk   PermissionDecisionKind = "ask"
-	PermissionBlock PermissionDecisionKind = "deny"
-
-	permissionDetailsMaxBytes = 16 << 10
+	PermissionAllow           PermissionDecisionKind = "allow"
+	PermissionAsk             PermissionDecisionKind = "ask"
+	PermissionBlock           PermissionDecisionKind = "deny"
+	permissionDetailsMaxBytes                        = 16 << 10
 )
 
-type PermissionRequest struct {
-	Session     agentschema.SessionView
-	Run         agentschema.RunView
-	CallID      string
-	Tool        string
-	Arguments   json.RawMessage
-	Descriptor  agenttool.ToolDescriptor
-	Attachments []agentschema.Attachment
-}
-
-type PermissionDecision struct {
-	Kind    PermissionDecisionKind
-	Reason  agentinteraction.LocalizedText
-	Details PermissionDetails
-}
-
-type PermissionDetails struct {
-	Mode               string `json:"mode,omitempty"`
-	Command            string `json:"command,omitempty"`
-	Details            string `json:"details,omitempty"`
-	Cwd                string `json:"cwd,omitempty"`
-	Risk               string `json:"risk,omitempty"`
-	RuleID             string `json:"rule_id,omitempty"`
-	CanRemember        bool   `json:"can_remember,omitempty"`
-	RuleMatcherVersion int    `json:"rule_matcher_version,omitempty"`
-	RuleMatchKey       string `json:"rule_match_key,omitempty"`
-	RuleDisplayPattern string `json:"rule_display_pattern,omitempty"`
-}
-
-type PermissionResolveRequest struct {
-	Request    PermissionRequest
-	Resolution agentinteraction.InteractionResolution
-}
-
-type PermissionResolvedDecision struct {
-	Allowed    bool
-	Remembered bool
-}
-
-type PermissionPolicy interface {
-	Identity() agentschema.CapabilityIdentity
-	Evaluate(context.Context, PermissionRequest) (PermissionDecision, error)
-	Resolve(context.Context, PermissionResolveRequest) (PermissionResolvedDecision, error)
-}
-
-type SafeDefaultPermissionPolicy struct{}
+type (
+	PermissionRequest struct {
+		Session     agentschema.SessionView
+		Run         agentschema.RunView
+		CallID      string
+		Tool        string
+		Arguments   json.RawMessage
+		Descriptor  agenttool.ToolDescriptor
+		Attachments []agentschema.Attachment
+	}
+	PermissionDecision struct {
+		Kind    PermissionDecisionKind
+		Reason  agentinteraction.LocalizedText
+		Details PermissionDetails
+	}
+	PermissionDetails struct {
+		Mode               string `json:"mode,omitempty"`
+		Command            string `json:"command,omitempty"`
+		Details            string `json:"details,omitempty"`
+		Cwd                string `json:"cwd,omitempty"`
+		Risk               string `json:"risk,omitempty"`
+		RuleID             string `json:"rule_id,omitempty"`
+		CanRemember        bool   `json:"can_remember,omitempty"`
+		RuleMatcherVersion int    `json:"rule_matcher_version,omitempty"`
+		RuleMatchKey       string `json:"rule_match_key,omitempty"`
+		RuleDisplayPattern string `json:"rule_display_pattern,omitempty"`
+	}
+	PermissionResolveRequest struct {
+		Request    PermissionRequest
+		Resolution agentinteraction.InteractionResolution
+	}
+	PermissionResolvedDecision struct {
+		Allowed    bool
+		Remembered bool
+	}
+	PermissionPolicy interface {
+		Identity() agentschema.CapabilityIdentity
+		Evaluate(context.Context, PermissionRequest) (PermissionDecision, error)
+		Resolve(context.Context, PermissionResolveRequest) (PermissionResolvedDecision, error)
+	}
+	SafeDefaultPermissionPolicy struct{}
+	fullAccessPolicy            struct{}
+)
 
 func (SafeDefaultPermissionPolicy) Identity() agentschema.CapabilityIdentity {
 	return agentschema.CapabilityIdentity{Kind: "permission.safe_default", Version: 1}
@@ -101,8 +97,6 @@ func (SafeDefaultPermissionPolicy) Resolve(_ context.Context, req PermissionReso
 		return PermissionResolvedDecision{}, errors.New("permission resolution is invalid")
 	}
 }
-
-type fullAccessPolicy struct{}
 
 func FullAccess() PermissionPolicy { return fullAccessPolicy{} }
 func (fullAccessPolicy) Identity() agentschema.CapabilityIdentity {

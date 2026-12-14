@@ -86,11 +86,11 @@ func (*lateBoundTaskExecutor) Identity() agentschema.CapabilityIdentity {
 
 func TestLocalTasksCoreLifecycleAndRecovery(t *testing.T) {
 	t.Run("default_agent_status_and_cold_observation_with_route_stability", func(t *testing.T) {
-		if got := taskStatus(agentevent.SessionSnapshot{ActiveRunID: "run", PendingInteractions: []agentinteraction.InteractionRequest{{ID: "ask"}}}, "run"); got != "waiting_input" {
-			t.Fatalf("waiting=%q", got)
+		if got, err := taskFromSnapshot(TaskRef{Run: "run"}, agentevent.SessionSnapshot{ActiveRunID: "run", PendingInteractions: []agentinteraction.InteractionRequest{{ID: "ask"}}}); err != nil || got.Status != "waiting_input" {
+			t.Fatalf("waiting=%q err=%v", got.Status, err)
 		}
-		if got := taskStatus(agentevent.SessionSnapshot{ActiveRunID: "run", ActiveAbortPending: true}, "run"); got != "aborting" {
-			t.Fatalf("aborting=%q", got)
+		if got, err := taskFromSnapshot(TaskRef{Run: "run"}, agentevent.SessionSnapshot{ActiveRunID: "run", ActiveAbortPending: true}); err != nil || got.Status != "aborting" {
+			t.Fatalf("aborting=%q err=%v", got.Status, err)
 		}
 		// Default omitted agent -> general-purpose.
 		defOwner := newTaskAgent(t, agentsession.Memory(), testkit.NewScriptedModel(testkit.TextStep("default")))

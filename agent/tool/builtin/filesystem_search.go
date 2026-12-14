@@ -14,61 +14,58 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
-	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
 	"unicode/utf8"
 
+	agentasync "github.com/alfredxw/denova/agent/internal/async"
 	agentschema "github.com/alfredxw/denova/agent/schema"
 	agenttool "github.com/alfredxw/denova/agent/tool"
 	"github.com/bmatcuk/doublestar/v4"
 )
 
-type GlobRequest struct {
-	Paths     []string
-	Hidden    bool
-	Gitignore bool
-	Limit     int
-	Cursor    string
-}
-
-type GrepRequest struct {
-	Pattern      string   `json:"pattern"`
-	Paths        []string `json:"paths,omitempty"`
-	Glob         string   `json:"glob,omitempty"`
-	Type         string   `json:"type,omitempty"`
-	IgnoreCase   bool     `json:"ignore_case,omitempty"`
-	FixedStrings bool     `json:"fixed_strings,omitempty"`
-	Context      int      `json:"context,omitempty"`
-	OutputMode   string   `json:"output_mode,omitempty"`
-	Hidden       bool     `json:"hidden,omitempty"`
-	Gitignore    bool     `json:"gitignore,omitempty"`
-	Limit        int      `json:"limit,omitempty"`
-	Cursor       string   `json:"cursor,omitempty"`
-}
-
-type SearchResult struct {
-	Entries    []string
-	Truncated  bool
-	NextCursor string
-	Warnings   []string
-}
-
-type GlobSearcher interface {
-	Identity() agentschema.CapabilityIdentity
-	Glob(context.Context, GlobRequest) (SearchResult, error)
-}
-
-type GrepSearcher interface {
-	Identity() agentschema.CapabilityIdentity
-	Grep(context.Context, GrepRequest) (SearchResult, error)
-}
-
-type Searcher interface {
-	GlobSearcher
-	GrepSearcher
-}
+type (
+	GlobRequest struct {
+		Paths     []string
+		Hidden    bool
+		Gitignore bool
+		Limit     int
+		Cursor    string
+	}
+	GrepRequest struct {
+		Pattern      string   `json:"pattern"`
+		Paths        []string `json:"paths,omitempty"`
+		Glob         string   `json:"glob,omitempty"`
+		Type         string   `json:"type,omitempty"`
+		IgnoreCase   bool     `json:"ignore_case,omitempty"`
+		FixedStrings bool     `json:"fixed_strings,omitempty"`
+		Context      int      `json:"context,omitempty"`
+		OutputMode   string   `json:"output_mode,omitempty"`
+		Hidden       bool     `json:"hidden,omitempty"`
+		Gitignore    bool     `json:"gitignore,omitempty"`
+		Limit        int      `json:"limit,omitempty"`
+		Cursor       string   `json:"cursor,omitempty"`
+	}
+	SearchResult struct {
+		Entries    []string
+		Truncated  bool
+		NextCursor string
+		Warnings   []string
+	}
+	GlobSearcher interface {
+		Identity() agentschema.CapabilityIdentity
+		Glob(context.Context, GlobRequest) (SearchResult, error)
+	}
+	GrepSearcher interface {
+		Identity() agentschema.CapabilityIdentity
+		Grep(context.Context, GrepRequest) (SearchResult, error)
+	}
+	Searcher interface {
+		GlobSearcher
+		GrepSearcher
+	}
+)
 
 type globInput struct {
 	Paths     []string `json:"paths,omitempty" jsonschema:"minItems=1" jsonschema_description:"Project-relative or absolute local files, directories, or glob patterns. Omit to discover from the current Project root."`
@@ -88,9 +85,9 @@ func Glob(searcher GlobSearcher, options ...DefinitionOption) (agenttool.ToolDef
 	desc := readDescriptor(options...)
 	desc.ResultRecoveryKind = agentschema.ToolResultRecoveryRerun
 	tool, err := agenttool.InferTool("glob", `Find local files or directories by path. Relative paths use the current Project; absolute paths may identify other local locations and remain subject to permission. A call may include several files, directories, or glob patterns; results are de-duplicated and bounded. Use read on a directory when you need its structure.`, func(ctx context.Context, in globInput) (agentschema.ToolResult, error) {
-		res, err := searcher.Glob(ctx, normalizeGlobRequest(GlobRequest{
-			Paths: in.Paths, Hidden: boolDefault(in.Hidden, true), Gitignore: boolDefault(in.Gitignore, true), Limit: in.Limit, Cursor: in.Cursor,
-		}))
+		res, err := searcher.Glob(ctx, GlobRequest{
+			Paths: normalizeRequestedPaths(in.Paths), Hidden: boolDefault(in.Hidden, true), Gitignore: boolDefault(in.Gitignore, true), Limit: in.Limit, Cursor: in.Cursor,
+		})
 		if err != nil {
 			return agentschema.ToolResult{}, err
 		}
@@ -126,9 +123,8 @@ func (in grepInput) toRequest() GrepRequest {
 	if t := strings.TrimSpace(in.Path); t != "" {
 		paths = append(paths, t)
 	}
-	paths = append(paths, in.Paths...)
 	return normalizeGrepRequest(GrepRequest{
-		Pattern: in.Pattern, Paths: paths, Glob: in.Glob, Type: in.Type, IgnoreCase: in.IgnoreCase,
+		Pattern: in.Pattern, Paths: append(paths, in.Paths...), Glob: in.Glob, Type: in.Type, IgnoreCase: in.IgnoreCase,
 		FixedStrings: in.FixedStrings, Context: in.Context, OutputMode: in.OutputMode,
 		Hidden: in.Hidden, Gitignore: boolDefault(in.Gitignore, true), Limit: in.Limit, Cursor: in.Cursor,
 	})
@@ -172,25 +168,25 @@ func Grep(searcher GrepSearcher, options ...DefinitionOption) (agenttool.ToolDef
 	}, err
 }
 
-type searchEnvelope struct {
-	Schema   string          `json:"schema"`
-	Status   string          `json:"status"`
-	Source   searchSource    `json:"source"`
-	Limits   searchLimits    `json:"limits"`
-	Warnings []string        `json:"warnings,omitempty"`
-	Recovery *searchRecovery `json:"recovery,omitempty"`
-}
-type searchSource struct{ Kind string `json:"kind"` }
-type searchLimits struct {
-	Returned   int    `json:"returned"`
-	Unit       string `json:"unit"`
-	Truncated  bool   `json:"truncated"`
-	NextCursor string `json:"next_cursor,omitempty"`
-}
-type searchRecovery struct {
-	Retryable  bool   `json:"retryable"`
-	Suggestion string `json:"suggestion"`
-}
+type (
+	resultRecovery struct {
+		Retryable  bool   `json:"retryable"`
+		Suggestion string `json:"suggestion"`
+	}
+	searchEnvelope struct {
+		Schema   string `json:"schema"`
+		Status   string `json:"status"`
+		Source   struct{ Kind string `json:"kind"` } `json:"source"`
+		Limits   struct {
+			Returned   int    `json:"returned"`
+			Unit       string `json:"unit"`
+			Truncated  bool   `json:"truncated"`
+			NextCursor string `json:"next_cursor,omitempty"`
+		} `json:"limits"`
+		Warnings []string        `json:"warnings,omitempty"`
+		Recovery *resultRecovery `json:"recovery,omitempty"`
+	}
+)
 
 func searchToolResult(kind string, result SearchResult, maxResultBytes int, continuation func(int) (string, error)) (agentschema.ToolResult, error) {
 	unit := "output_entries"
@@ -208,16 +204,14 @@ func searchToolResult(kind string, result SearchResult, maxResultBytes int, cont
 		} else if visible < len(result.Entries) {
 			nextCursor = ""
 		}
-		status, rec := "success", (*searchRecovery)(nil)
+		env := searchEnvelope{Schema: "workspace.search.v1", Status: "success", Warnings: result.Warnings}
+		env.Source.Kind = kind
+		env.Limits.Returned, env.Limits.Unit, env.Limits.Truncated, env.Limits.NextCursor = visible, unit, truncated, nextCursor
 		if truncated {
-			status = "partial"
-			rec = &searchRecovery{Retryable: true, Suggestion: "Use next_cursor when present, otherwise narrow the search scope."}
+			env.Status = "partial"
+			env.Recovery = &resultRecovery{Retryable: true, Suggestion: "Use next_cursor when present, otherwise narrow the search scope."}
 		}
-		enc, err := json.Marshal(searchEnvelope{
-			Schema: "workspace.search.v1", Status: status, Source: searchSource{Kind: kind},
-			Limits: searchLimits{Returned: visible, Unit: unit, Truncated: truncated, NextCursor: nextCursor},
-			Warnings: result.Warnings, Recovery: rec,
-		})
+		enc, err := json.Marshal(env)
 		if err != nil {
 			return agentschema.ToolResult{}, fmt.Errorf("serialize %s result: %w", kind, err)
 		}
@@ -246,44 +240,19 @@ func boolDefault(v *bool, fallback bool) bool {
 	return *v
 }
 
-// --- Ripgrep process streaming & diagnostics ---
+// --- Ripgrep process streaming ---
 
-type processDiagnostic struct {
-	content string
-	err     error
-}
-
-func readProcessDiagnostics(reader io.Reader, limit int) <-chan processDiagnostic {
-	ch := make(chan processDiagnostic, 1)
-	go func() {
-		var d processDiagnostic
-		defer func() {
-			if r := recover(); r != nil {
-				d.err = fmt.Errorf("read process diagnostics panic: %v\n%s", r, debug.Stack())
-			}
-			ch <- d
-		}()
-		d.content, _, d.err = readBoundedProcessOutput(reader, limit)
-	}()
-	return ch
-}
-
-func readBoundedProcessOutput(reader io.Reader, limit int) (string, bool, error) {
-	data, err := io.ReadAll(&io.LimitedReader{R: reader, N: int64(limit + 1)})
-	if err != nil {
-		return "", false, err
+func ripgrepBaseArgs(hidden, gitignore bool, extra ...string) []string {
+	args := append([]string{"--no-config", "--no-messages", "--no-require-git", "--no-ignore-global", "--no-ignore-parent", "--sort=path", "--glob", "!.git/**"}, extra...)
+	if hidden {
+		args = append(args, "--hidden")
 	}
-	truncated := len(data) > limit
-	content := strings.ToValidUTF8(string(data), "\uFFFD")
-	if len(content) > limit {
-		content, truncated = truncateUTF8(content, limit), true
+	if !gitignore {
+		args = append(args, "--no-ignore")
 	}
-	_, err = io.Copy(io.Discard, reader)
-	return content, truncated, err
+	return args
 }
 
-// streamRipgrep executes rg in dir, delimiting stdout by delim, and calls onRecord.
-// Returning stop=true cleanly stops early; returning err aborts with error.
 func (ws *LocalWorkspace) streamRipgrep(ctx context.Context, dir string, args []string, delim byte, maxBytes int, onRecord func(string) (bool, error)) (bool, error) {
 	cmd := exec.CommandContext(ctx, ws.ripgrepExecutable, args...)
 	cmd.Dir = dir
@@ -296,7 +265,20 @@ func (ws *LocalWorkspace) streamRipgrep(ctx context.Context, dir string, args []
 		_ = stdout.Close()
 		return false, fmt.Errorf("create ripgrep stderr: %w", err)
 	}
-	diagCh := readProcessDiagnostics(stderr, maxBytes)
+	type diagRes struct {
+		content string
+		err     error
+	}
+	diagCh := make(chan diagRes, 1)
+	agentasync.SafeGo(func() {
+		data, rerr := io.ReadAll(io.LimitReader(stderr, int64(maxBytes+1)))
+		if rerr != nil {
+			diagCh <- diagRes{err: rerr}
+			return
+		}
+		_, drainErr := io.Copy(io.Discard, stderr)
+		diagCh <- diagRes{content: truncateUTF8(strings.ToValidUTF8(string(data), "\uFFFD"), maxBytes), err: drainErr}
+	}, func(err error) { diagCh <- diagRes{err: err} })
 	if err := cmd.Start(); err != nil {
 		_ = stdout.Close()
 		_ = stderr.Close()
@@ -323,13 +305,8 @@ func (ws *LocalWorkspace) streamRipgrep(ctx context.Context, dir string, args []
 				break
 			}
 			stop, cbErr := onRecord(rec)
-			if cbErr != nil {
-				loopErr = cbErr
-				_ = cmd.Process.Kill()
-				break
-			}
-			if stop {
-				stopped = true
+			if cbErr != nil || stop {
+				loopErr, stopped = cbErr, cbErr == nil
 				_ = cmd.Process.Kill()
 				break
 			}
@@ -373,24 +350,26 @@ const (
 	globTargetDirectory
 )
 
-type globTarget struct {
-	kind  globTargetKind
-	value string
-	grant *FilesystemReadGrant
-}
-type globDomain struct {
-	root     string
-	identity os.FileInfo
-	project  bool
-	targets  []globTarget
-}
+type (
+	globTarget struct {
+		kind  globTargetKind
+		value string
+		grant *FilesystemReadGrant
+	}
+	globDomain struct {
+		root     string
+		identity os.FileInfo
+		project  bool
+		targets  []globTarget
+	}
+)
 
 func (ws *LocalWorkspace) Glob(ctx context.Context, req GlobRequest) (SearchResult, error) {
 	if ws == nil || ws.Root() == "" {
 		return SearchResult{}, errors.New("workspace is not configured")
 	}
 	limits := ws.Limits()
-	req = normalizeGlobRequest(req)
+	req.Paths = normalizeRequestedPaths(req.Paths)
 	limit := req.Limit
 	if limit <= 0 {
 		limit = limits.DefaultDirectoryItems
@@ -400,14 +379,8 @@ func (ws *LocalWorkspace) Glob(ctx context.Context, req GlobRequest) (SearchResu
 	if err != nil {
 		return SearchResult{}, err
 	}
-	capLimit := min(limit, limits.MaxResultBytes)
-	if capLimit < limits.MaxResultBytes {
-		capLimit++
-	}
-	capLimit = min(capLimit, maxFilesystemScanEntries)
-	matches := make([]string, 0, min(capLimit, limits.DefaultDirectoryItems))
-	seenDirs := make(map[string]struct{})
-	eligible := 0
+	capLimit := min(min(limit, limits.MaxResultBytes)+1, maxFilesystemScanEntries)
+	matches, seenDirs, eligible := make([]string, 0, min(capLimit, limits.DefaultDirectoryItems)), make(map[string]struct{}), 0
 	add := func(cand string) {
 		if strings.HasSuffix(cand, "/") {
 			if _, ok := seenDirs[cand]; ok {
@@ -418,12 +391,11 @@ func (ws *LocalWorkspace) Glob(ctx context.Context, req GlobRequest) (SearchResu
 		if cand <= after {
 			return
 		}
-		eligible++
 		idx := sort.SearchStrings(matches, cand)
 		if idx < len(matches) && matches[idx] == cand {
-			eligible--
 			return
 		}
+		eligible++
 		if idx >= capLimit {
 			return
 		}
@@ -446,16 +418,9 @@ func (ws *LocalWorkspace) Glob(ctx context.Context, req GlobRequest) (SearchResu
 		if err := verifyFilesystemRoot(dom.root, dom.identity); err != nil {
 			return SearchResult{}, err
 		}
-		args := []string{"--files", "--null", "--no-config", "--no-messages", "--no-require-git", "--no-ignore-global", "--no-ignore-parent", "--sort=path", "--glob", "!.git/**"}
-		if req.Hidden {
-			args = append(args, "--hidden")
-		}
-		if !req.Gitignore {
-			args = append(args, "--no-ignore")
-		}
+		args := ripgrepBaseArgs(req.Hidden, req.Gitignore, "--files", "--null")
 		if _, err := ws.streamRipgrep(ctx, dom.root, args, 0, limits.MaxResultBytes, func(rec string) (bool, error) {
-			cand := filepath.ToSlash(rec)
-			for _, entry := range globCandidatePaths(cand) {
+			for _, entry := range globCandidatePaths(filepath.ToSlash(rec)) {
 				if matchesGlobTargets(entry, dom.targets) {
 					add(dom.display(entry))
 				}
@@ -487,11 +452,6 @@ func (ws *LocalWorkspace) Glob(ctx context.Context, req GlobRequest) (SearchResu
 	return res, nil
 }
 
-func normalizeGlobRequest(req GlobRequest) GlobRequest {
-	req.Paths = normalizeRequestedPaths(req.Paths)
-	return req
-}
-
 func normalizeRequestedPaths(paths []string) []string {
 	if len(paths) == 0 {
 		return []string{"."}
@@ -518,7 +478,7 @@ func (ws *LocalWorkspace) globDomains(inputs []string) ([]globDomain, []string, 
 		if hasResourceScheme(in) {
 			return nil, nil, FilesystemReadPlan{}, fmt.Errorf("glob only supports local filesystem paths: %s", in)
 		}
-		if hasGlobMeta(in) {
+		if strings.ContainsAny(in, "*?[{") {
 			dom, tgt, err := ws.globPatternDomain(in)
 			if err != nil {
 				if len(inputs) == 1 {
@@ -545,8 +505,7 @@ func (ws *LocalWorkspace) globDomains(inputs []string) ([]globDomain, []string, 
 		if resolved.info.IsDir() {
 			kind = globTargetDirectory
 		}
-		dom := globDomain{root: ws.root, identity: ws.rootIdentity, project: true}
-		tgt := globTarget{kind: kind, value: resolved.relative}
+		dom, tgt := globDomain{root: ws.root, identity: ws.rootIdentity, project: true}, globTarget{kind: kind, value: resolved.relative}
 		if resolved.scope == FilesystemScopeExternal {
 			g := readGrant(resolved)
 			tgt.grant = &g
@@ -585,7 +544,12 @@ func (ws *LocalWorkspace) globPatternDomain(input string) (globDomain, globTarge
 			anchor += "/"
 		}
 	}
-	if slicesContainsParent(pattern) || !doublestar.ValidatePathPattern(pattern) {
+	for _, seg := range strings.Split(filepath.ToSlash(pattern), "/") {
+		if seg == ".." {
+			return globDomain{}, globTarget{}, fmt.Errorf("glob pattern is invalid: %s", input)
+		}
+	}
+	if !doublestar.ValidatePathPattern(pattern) {
 		return globDomain{}, globTarget{}, fmt.Errorf("glob pattern is invalid: %s", input)
 	}
 	res, err := ws.resolveReadPath(anchor, true)
@@ -672,17 +636,6 @@ func globCandidatePaths(file string) []string {
 	return res
 }
 
-func hasGlobMeta(v string) bool { return strings.ContainsAny(v, "*?[{") }
-
-func slicesContainsParent(v string) bool {
-	for _, c := range strings.Split(filepath.ToSlash(v), "/") {
-		if c == ".." {
-			return true
-		}
-	}
-	return false
-}
-
 // --- LocalWorkspace.Grep & grep cursors ---
 
 func (ws *LocalWorkspace) Grep(ctx context.Context, req GrepRequest) (SearchResult, error) {
@@ -715,14 +668,16 @@ func (ws *LocalWorkspace) Grep(ctx context.Context, req GrepRequest) (SearchResu
 	if limit <= 0 {
 		limit = limits.DefaultDirectoryItems
 	}
-	entries := make([]string, 0, min(limit, 64))
-	seen := make(map[string]struct{}, min(limit, 64))
+	entries, seen := make([]string, 0, min(limit, 64)), make(map[string]struct{}, min(limit, 64))
 	eligible, outBytes, prefix := 0, 0, ""
 	truncated, oversized, stale, prefixOK := false, false, false, cursor.Offset == 0
 
 	consume := func(entry string) bool {
-		entry = normalizeGrepEntry(entry)
-		if entry == "" {
+		lines := strings.Split(strings.ReplaceAll(entry, "\r\n", "\n"), "\n")
+		for i, l := range lines {
+			lines[i] = strings.TrimPrefix(l, "./")
+		}
+		if entry = strings.Join(lines, "\n"); entry == "" {
 			return true
 		}
 		if _, dup := seen[entry]; dup {
@@ -752,9 +707,7 @@ func (ws *LocalWorkspace) Grep(ctx context.Context, req GrepRequest) (SearchResu
 			oversized, truncated = len(entries) == 0, true
 			return false
 		}
-		entries = append(entries, entry)
-		outBytes += add
-		eligible++
+		entries, outBytes, eligible = append(entries, entry), outBytes+add, eligible+1
 		return true
 	}
 
@@ -854,13 +807,7 @@ func (ws *LocalWorkspace) resolveGrepPaths(inputs []string) ([]string, []string,
 }
 
 func (ws *LocalWorkspace) buildGrepArgs(req GrepRequest, resolvedPaths []string) []string {
-	args := []string{"--no-config", "--no-messages", "--no-require-git", "--no-ignore-global", "--no-ignore-parent", "--color=never", "--path-separator=/", "--sort=path", "--glob", "!.git/**"}
-	if req.Hidden {
-		args = append(args, "--hidden")
-	}
-	if !req.Gitignore {
-		args = append(args, "--no-ignore")
-	}
+	args := ripgrepBaseArgs(req.Hidden, req.Gitignore, "--color=never", "--path-separator=/")
 	if req.IgnoreCase {
 		args = append(args, "--ignore-case")
 	}
@@ -887,14 +834,6 @@ func (ws *LocalWorkspace) buildGrepArgs(req GrepRequest, resolvedPaths []string)
 	return append(append(args, "--", req.Pattern), resolvedPaths...)
 }
 
-func normalizeGrepEntry(entry string) string {
-	lines := strings.Split(strings.ReplaceAll(entry, "\r\n", "\n"), "\n")
-	for i, l := range lines {
-		lines[i] = strings.TrimPrefix(l, "./")
-	}
-	return strings.Join(lines, "\n")
-}
-
 func normalizeGrepRequest(req GrepRequest) GrepRequest {
 	req.Pattern, req.Glob, req.Type, req.Cursor = strings.TrimSpace(req.Pattern), strings.TrimSpace(req.Glob), strings.TrimSpace(req.Type), strings.TrimSpace(req.Cursor)
 	if req.OutputMode = strings.ToLower(strings.TrimSpace(req.OutputMode)); req.OutputMode == "" {
@@ -910,19 +849,24 @@ func normalizeGrepRequest(req GrepRequest) GrepRequest {
 	return req
 }
 
-type grepCursor struct {
-	Version     int    `json:"v"`
-	Offset      int    `json:"o"`
-	Fingerprint string `json:"f"`
-	Prefix      string `json:"p,omitempty"`
-}
-type grepCursorState struct {
-	Offset int
-	Prefix string
-}
+type (
+	grepCursor struct {
+		Version     int    `json:"v"`
+		Offset      int    `json:"o"`
+		Fingerprint string `json:"f"`
+		Prefix      string `json:"p,omitempty"`
+	}
+	grepCursorState struct {
+		Offset int
+		Prefix string
+	}
+)
 
 func encodeGrepCursor(state grepCursorState, req GrepRequest) (string, error) {
 	return encodeGrepCursorFingerprint(state, grepRequestFingerprint(req))
+}
+func decodeGrepCursor(val string, req GrepRequest) (grepCursorState, error) {
+	return decodeGrepCursorFingerprint(val, grepRequestFingerprint(req))
 }
 func encodeGrepCursorFingerprint(state grepCursorState, fp string) (string, error) {
 	enc, err := json.Marshal(grepCursor{Version: 4, Offset: state.Offset, Prefix: state.Prefix, Fingerprint: fp})
@@ -930,9 +874,6 @@ func encodeGrepCursorFingerprint(state grepCursorState, fp string) (string, erro
 		return "", err
 	}
 	return base64.RawURLEncoding.EncodeToString(enc), nil
-}
-func decodeGrepCursor(val string, req GrepRequest) (grepCursorState, error) {
-	return decodeGrepCursorFingerprint(val, grepRequestFingerprint(req))
 }
 func decodeGrepCursorFingerprint(val, fp string) (grepCursorState, error) {
 	if val = strings.TrimSpace(val); val == "" {
@@ -949,12 +890,8 @@ func decodeGrepCursorFingerprint(val, fp string) (grepCursorState, error) {
 }
 func parseGrepCursor(val string) (grepCursor, error) {
 	raw, err := base64.RawURLEncoding.DecodeString(val)
-	if err != nil {
-		return grepCursor{}, errors.New("grep cursor is invalid")
-	}
 	var c grepCursor
-	if err := json.Unmarshal(raw, &c); err != nil || c.Version != 4 || c.Offset < 0 || strings.TrimSpace(c.Fingerprint) == "" ||
-		(c.Offset == 0 && c.Prefix != "") || (c.Offset > 0 && c.Prefix == "") {
+	if err != nil || json.Unmarshal(raw, &c) != nil || c.Version != 4 || c.Offset < 0 || strings.TrimSpace(c.Fingerprint) == "" || (c.Offset == 0) != (c.Prefix == "") {
 		return grepCursor{}, errors.New("grep cursor is invalid")
 	}
 	return c, nil

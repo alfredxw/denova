@@ -25,11 +25,32 @@ import (
 
 func (engine *Engine) prepareRequest(snap TurnSnapshot, input agentschema.Input, reason TurnReason, state engineTranscript, comp *agenthistory.CompactionState) PrepareRequest {
 	return PrepareRequest{
-		Session: agentschema.SessionView{Key: engine.key, Revision: snap.ContextCursor},
-		Run:     runViewForTurn(snap), Input: input, Reason: reason,
+		Session: engine.sessionView(snap), Run: runViewForTurn(snap), Input: input, Reason: reason,
 		DefinitionKey: state.DefinitionKey, BehaviorKey: state.BehaviorKey,
 		HostData: agentschema.CloneHostData(input.HostData), Compaction: comp,
 	}
+}
+
+func runCommitWithCheckpoint(ctx context.Context, host CanonicalHost, update CanonicalUpdate, label string, fn func(agentcanonical.CanonicalCheckpoint) (string, error)) (string, error) {
+	var rev string
+	call := func(cp agentcanonical.CanonicalCheckpoint) error {
+		var err error
+		rev, err = fn(cp)
+		return err
+	}
+	var err error
+	if host == nil {
+		err = call(nil)
+	} else {
+		err = host.CommitCanonical(ctx, update, call)
+	}
+	if err != nil {
+		return "", fmt.Errorf("%s: %w", label, err)
+	}
+	if rev = strings.TrimSpace(rev); rev == "" {
+		return "", fmt.Errorf("%s returned an empty revision", label)
+	}
+	return rev, nil
 }
 
 func (engine *Engine) EnsureInputMaterialized(ctx context.Context, journal CanonicalHost, snap TurnSnapshot) (*DomainCommitState, error) {
@@ -54,17 +75,13 @@ func (engine *Engine) EnsureInputMaterialized(ctx context.Context, journal Canon
 		return nil, err
 	}
 	id := canonicalCommitIdentity(engine.key, snap, agentcanonical.CommitInput)
-	var receipt agentcanonical.CommitReceipt
-	err = commitCheckpoint(ctx, journal, CanonicalUpdate{Stage: agentcanonical.CommitInput, Snapshot: snap, Hash: hash}, func(cp agentcanonical.CanonicalCheckpoint) error {
-		receipt, err = adapter.MaterializeInput(ctx, agentcanonical.InputCommitRequest{Identity: id, Hash: hash, Input: input, Checkpoint: cp})
-		return err
-	})
+	rev, err := runCommitWithCheckpoint(ctx, journal, CanonicalUpdate{Stage: agentcanonical.CommitInput, Snapshot: snap, Hash: hash}, "materialize canonical Agent input",
+		func(cp agentcanonical.CanonicalCheckpoint) (string, error) {
+			r, err := adapter.MaterializeInput(ctx, agentcanonical.InputCommitRequest{Identity: id, Hash: hash, Input: input, Checkpoint: cp})
+			return r.Revision, err
+		})
 	if err != nil {
-		return nil, fmt.Errorf("materialize canonical Agent input: %w", err)
-	}
-	rev := strings.TrimSpace(receipt.Revision)
-	if rev == "" {
-		return nil, errors.New("materialize canonical Agent input returned an empty revision")
+		return nil, err
 	}
 	return &DomainCommitState{Identity: domainCommitIdentity(snap, agentcanonical.CommitInput), Hash: hash, Revision: rev}, nil
 }
@@ -117,8 +134,7 @@ const (
 )
 
 func (engine *Engine) resumeCommittedOutput(ctx context.Context, req Request, input agentschema.Input, prepared preparedDefinition, state engineTranscript, emit EventSink) (Result, error) {
-	commit := req.Snapshot.OutputCommit
-	if commit.Identity != domainCommitIdentity(req.Snapshot, agentcanonical.CommitOutput) || commit.Revision == "" {
+	if commit := req.Snapshot.OutputCommit; commit.Identity != domainCommitIdentity(req.Snapshot, agentcanonical.CommitOutput) || commit.Revision == "" {
 		return Result{}, errors.New("persisted output commit does not belong to this Agent cycle")
 	}
 	return engine.settleCommittedOutput(ctx, req, input, prepared, state, emit)
@@ -137,31 +153,22 @@ func (engine *Engine) settleCommittedOutput(ctx context.Context, req Request, in
 		if err := agentcanonical.ValidateImportedTranscript(state.Messages); err != nil {
 			return Result{}, fmt.Errorf("committed tool-completed Agent output is invalid: %w", err)
 		}
-		cycle := trailingCycleMessages(state.Messages)
-		var lastAsst *agentschema.Message
-		for i := len(cycle) - 1; i >= 0; i-- {
-			if cycle[i] != nil && cycle[i].Role == agentschema.Assistant {
-				lastAsst = cycle[i]
+		cycle := state.Messages
+		for i := len(state.Messages) - 1; i >= 0; i-- {
+			if m := state.Messages[i]; m != nil && m.Role == agentschema.User && !agenthistory.IsContextStateMessage(m) && !agentschema.IsAgentContinuationMessage(m) && m.TaskCompletion == nil {
+				cycle = state.Messages[i+1:]
 				break
 			}
 		}
-		if lastAsst == nil {
+		idx := lastAssistantIndex(cycle)
+		if idx < 0 {
 			return Result{}, errors.New("committed tool-completed Agent output is missing an assistant message")
 		}
-		final = toolCompletedOutputSummary(cycle, lastAsst)
+		final = toolCompletedOutputSummary(cycle, cycle[idx])
 	default:
 		return Result{}, errors.New("committed Agent output is missing a final assistant message")
 	}
 	return engine.finalizeOutput(ctx, req, input, prepared, newCapabilityStateClient(req.Snapshot.Capabilities, emit), nil, final, state.Messages, emit)
-}
-
-func trailingCycleMessages(msgs []*agentschema.Message) []*agentschema.Message {
-	for i := len(msgs) - 1; i >= 0; i-- {
-		if m := msgs[i]; m != nil && m.Role == agentschema.User && !agenthistory.IsContextStateMessage(m) && !agentschema.IsAgentContinuationMessage(m) && m.TaskCompletion == nil {
-			return msgs[i+1:]
-		}
-	}
-	return msgs
 }
 
 func (engine *Engine) commitCanonicalOutput(ctx context.Context, req Request, msg *agentschema.Message, msgs []*agentschema.Message, activeUserIdx int, adapter agentcanonical.CanonicalAdapter, mode commitOutputMode) (committedOutput, error) {
@@ -178,18 +185,16 @@ func (engine *Engine) commitCanonicalOutput(ctx context.Context, req Request, ms
 		return committedOutput{}, err
 	}
 	var receipt agentcanonical.OutputCommitReceipt
-	err = commitCheckpoint(ctx, req.Journal, CanonicalUpdate{Stage: agentcanonical.CommitOutput, Snapshot: req.Snapshot, Hash: hash}, func(cp agentcanonical.CanonicalCheckpoint) error {
-		receipt, err = adapter.CommitOutput(ctx, agentcanonical.OutputCommitRequest{
-			Identity: id, Hash: hash, Message: *agentschema.CloneMessage(msg), CompletedByTool: byTool,
-			ContextMessages: agentschema.CloneMessages(msgs), ActiveUserIndex: activeUserIdx, Checkpoint: cp,
-		})
-		return err
-	})
-	if err != nil {
-		return committedOutput{}, fmt.Errorf("commit canonical Agent output: %w", err)
-	}
-	if strings.TrimSpace(receipt.Revision) == "" {
-		return committedOutput{}, errors.New("commit canonical Agent output returned an empty revision")
+	if _, err := runCommitWithCheckpoint(ctx, req.Journal, CanonicalUpdate{Stage: agentcanonical.CommitOutput, Snapshot: req.Snapshot, Hash: hash}, "commit canonical Agent output",
+		func(cp agentcanonical.CanonicalCheckpoint) (string, error) {
+			var cerr error
+			receipt, cerr = adapter.CommitOutput(ctx, agentcanonical.OutputCommitRequest{
+				Identity: id, Hash: hash, Message: *agentschema.CloneMessage(msg), CompletedByTool: byTool,
+				ContextMessages: agentschema.CloneMessages(msgs), ActiveUserIndex: activeUserIdx, Checkpoint: cp,
+			})
+			return receipt.Revision, cerr
+		}); err != nil {
+		return committedOutput{}, err
 	}
 	eff := agentschema.CloneMessage(msg)
 	if receipt.Transcript != nil {
@@ -234,21 +239,14 @@ func (engine *Engine) commitCanonicalContext(ctx context.Context, req Request, a
 		}
 		vals[i] = *m.Clone()
 	}
-	var receipt agentcanonical.CommitReceipt
-	err := commitCheckpoint(ctx, req.Journal, CanonicalUpdate{Stage: agentcanonical.CommitContext, Snapshot: req.Snapshot, State: cpState.State, CapabilityStates: cpState.CapabilityStates}, func(cp agentcanonical.CanonicalCheckpoint) error {
-		var err error
-		receipt, err = ctxAdapter.CommitContext(ctx, agentcanonical.ContextCommitRequest{
-			Identity: canonicalCommitIdentity(engine.key, req.Snapshot, agentcanonical.CommitContext), Sequence: seq, Messages: vals, Checkpoint: cp,
+	_, err := runCommitWithCheckpoint(ctx, req.Journal, CanonicalUpdate{Stage: agentcanonical.CommitContext, Snapshot: req.Snapshot, State: cpState.State, CapabilityStates: cpState.CapabilityStates}, "commit canonical Agent context",
+		func(cp agentcanonical.CanonicalCheckpoint) (string, error) {
+			r, err := ctxAdapter.CommitContext(ctx, agentcanonical.ContextCommitRequest{
+				Identity: canonicalCommitIdentity(engine.key, req.Snapshot, agentcanonical.CommitContext), Sequence: seq, Messages: vals, Checkpoint: cp,
+			})
+			return r.Revision, err
 		})
-		return err
-	})
-	if err != nil {
-		return fmt.Errorf("commit canonical Agent context: %w", err)
-	}
-	if strings.TrimSpace(receipt.Revision) == "" {
-		return errors.New("commit canonical Agent context returned an empty revision")
-	}
-	return nil
+	return err
 }
 
 func canonicalCommitIdentity(key agentsession.Key, snap TurnSnapshot, stage agentcanonical.CommitStage) agentcanonical.CommitIdentity {
@@ -299,7 +297,7 @@ func (engine *Engine) ResolveInteraction(ctx context.Context, snap TurnSnapshot,
 		if err := materializeDefinitionTools(ctx, prepReq, &prepared); err != nil {
 			return agentinteraction.InteractionResolution{}, err
 		}
-		if err := engine.applyGoalPreparation(ctx, Request{Snapshot: snap}, &prepared); err != nil {
+		if err := engine.applyGoalPreparation(ctx, snap, &prepared); err != nil {
 			return agentinteraction.InteractionResolution{}, err
 		}
 	} else {
@@ -333,11 +331,9 @@ func (engine *Engine) ResolveInteraction(ctx context.Context, snap TurnSnapshot,
 				continue
 			}
 			if toolBound {
-				hash, err := agentschema.HashCanonical(tool)
-				if err != nil {
+				if hash, err := agentschema.HashCanonical(tool); err != nil {
 					return agentinteraction.InteractionResolution{}, err
-				}
-				if hash != pres.ToolDefinitionHash {
+				} else if hash != pres.ToolDefinitionHash {
 					return agentinteraction.InteractionResolution{}, fmt.Errorf("%w: permission tool %q changed", agentschema.ErrDefinitionMismatch, pres.Tool)
 				}
 			}
@@ -363,8 +359,7 @@ func (engine *Engine) ResolveInteraction(ctx context.Context, snap TurnSnapshot,
 		}
 		resolved, err := agentpermission.EffectivePermissionPolicy(prepared.definition.Permission).Resolve(ctx, agentpermission.PermissionResolveRequest{
 			Request: agentpermission.PermissionRequest{
-				Session: agentschema.SessionView{Key: engine.key, Revision: snap.ContextCursor},
-				Run:     runViewForTurn(snap), CallID: pres.CallID, Tool: pres.Tool,
+				Session: engine.sessionView(snap), Run: runViewForTurn(snap), CallID: pres.CallID, Tool: pres.Tool,
 				Arguments: append(json.RawMessage(nil), pres.Arguments...), Descriptor: descriptor,
 			},
 			Resolution: resolution,
@@ -372,24 +367,33 @@ func (engine *Engine) ResolveInteraction(ctx context.Context, snap TurnSnapshot,
 		if err != nil {
 			return agentinteraction.InteractionResolution{}, err
 		}
-		switch resolution.Permission {
-		case agentinteraction.PermissionAllowOnce:
-			if !resolved.Allowed || resolved.Remembered {
-				return agentinteraction.InteractionResolution{}, errors.New("Permission Policy returned an inconsistent allow-once decision")
-			}
-		case agentinteraction.PermissionRemember:
-			if !resolved.Allowed || !resolved.Remembered {
-				return agentinteraction.InteractionResolution{}, errors.New("Permission Policy returned success before the remembered rule was durable")
-			}
-		case agentinteraction.PermissionDeny:
-			if resolved.Allowed || resolved.Remembered {
-				return agentinteraction.InteractionResolution{}, errors.New("Permission Policy returned an inconsistent deny decision")
-			}
-		default:
+		want, ok := permissionResolutionExpectations[resolution.Permission]
+		if !ok {
 			return agentinteraction.InteractionResolution{}, errors.New("Permission Policy received an invalid resolution")
+		}
+		if resolved.Allowed != want.allowed || resolved.Remembered != want.remembered {
+			return agentinteraction.InteractionResolution{}, errors.New(want.errMsg)
 		}
 	}
 	return resolution, nil
+}
+
+var permissionResolutionExpectations = map[agentinteraction.PermissionChoice]struct {
+	allowed, remembered bool
+	errMsg              string
+}{
+	agentinteraction.PermissionAllowOnce: {true, false, "Permission Policy returned an inconsistent allow-once decision"},
+	agentinteraction.PermissionRemember:  {true, true, "Permission Policy returned success before the remembered rule was durable"},
+	agentinteraction.PermissionDeny:      {false, false, "Permission Policy returned an inconsistent deny decision"},
+}
+
+func decodeGoalCapability(caps map[string]json.RawMessage) (agentgoal.GoalState, bool, error) {
+	raw, ok := caps[agentgoal.GoalCapability]
+	if !ok {
+		return agentgoal.GoalState{}, false, nil
+	}
+	st, err := agentgoal.DecodeGoalState(raw)
+	return st, err == nil, err
 }
 
 func (engine *Engine) PrepareAdmission(ctx context.Context, snap TurnSnapshot) ([]CapabilityState, error) {
@@ -413,41 +417,33 @@ func (engine *Engine) PrepareAdmission(ctx context.Context, snap TurnSnapshot) (
 	if prepared.definition.Goal == nil {
 		return nil, agentschema.ErrCapabilityUnsupported
 	}
-	raw, present := snap.Capabilities[agentgoal.GoalCapability]
-	var current agentgoal.GoalState
-	if present {
-		if current, err = agentgoal.DecodeGoalState(raw); err != nil {
-			return nil, err
-		}
+	current, present, err := decodeGoalCapability(snap.Capabilities)
+	if err != nil {
+		return nil, err
 	}
 	next, err := agentgoal.ApplyGoalMutation(ctx, prepared.definition.Goal, agentgoal.GoalApplyRequest{
-		Session: agentschema.SessionView{Key: engine.key, Revision: snap.ContextCursor},
-		Run:     runViewForTurn(snap), Current: current, Present: present, Mutation: *input.Goal,
+		Session: engine.sessionView(snap), Run: runViewForTurn(snap), Current: current, Present: present, Mutation: *input.Goal,
 	})
 	if err != nil {
 		return nil, err
 	}
 	enc, err := json.Marshal(next)
-	if err != nil || (present && string(enc) == string(raw)) {
+	if err != nil || (present && bytes.Equal(enc, snap.Capabilities[agentgoal.GoalCapability])) {
 		return nil, err
 	}
 	return []CapabilityState{{Capability: agentgoal.GoalCapability, State: enc}}, nil
 }
 
-func (engine *Engine) applyGoalPreparation(ctx context.Context, req Request, prepared *preparedDefinition) error {
+func (engine *Engine) applyGoalPreparation(ctx context.Context, snap TurnSnapshot, prepared *preparedDefinition) error {
 	if prepared == nil || prepared.definition.Goal == nil {
 		return nil
 	}
 	prepared.goalReservedTokens = 0
-	raw, present := req.Snapshot.Capabilities[agentgoal.GoalCapability]
-	var state agentgoal.GoalState
-	var err error
-	if present {
-		if state, err = agentgoal.DecodeGoalState(raw); err != nil {
-			return err
-		}
+	state, present, err := decodeGoalCapability(snap.Capabilities)
+	if err != nil {
+		return err
 	}
-	return applyPreparedGoal(ctx, prepared, agentschema.SessionView{Key: engine.key, Revision: req.Snapshot.ContextCursor}, runViewForTurn(req.Snapshot), state, present)
+	return applyPreparedGoal(ctx, prepared, engine.sessionView(snap), runViewForTurn(snap), state, present)
 }
 
 func applyPreparedGoal(ctx context.Context, prepared *preparedDefinition, session agentschema.SessionView, run agentschema.RunView, state agentgoal.GoalState, present bool) error {
@@ -520,15 +516,11 @@ func assembleCycleMessages(transcript []*agentschema.Message, userText string, a
 }
 
 func prepareHistoryModelCall(prepared preparedDefinition, raw []*agentschema.Message, comp agenthistory.CompactionRecord, present bool, input agentschema.Input, activeUserIdx int, mc *modelStepContext) (*preparedModelCall, *agentschema.Message, error) {
-	summaryLimit := 0
-	if prepared.definition.Compaction != nil {
-		summaryLimit = prepared.definition.Compaction.SummaryLimitBytes()
-	}
-	eff, err := prepared.archive.EffectiveHistoryMessages(raw, prepared.elision, comp, present, summaryLimit)
+	eff, err := prepared.state.Archive.EffectiveHistoryMessages(raw, prepared.elision, comp, present, prepared.summaryLimit())
 	if err != nil {
 		return nil, nil, err
 	}
-	userIdx := prepared.archive.CompactionMessageIndex(raw, comp, present, activeUserIdx)
+	userIdx := prepared.state.Archive.CompactionMessageIndex(raw, comp, present, activeUserIdx)
 	if userIdx < 0 || userIdx >= len(eff) {
 		return nil, nil, errors.New("context maintenance removed the active Agent input")
 	}
@@ -559,7 +551,7 @@ func leadingContextMessages(fragments []agentschema.ContextFragment) []*agentsch
 	return msgs
 }
 
-func newPreparedDefinitionLoop(ctx context.Context, prepared preparedDefinition, middlewares []agentmiddleware.Middleware, perm *permissionMiddleware, gate modelCallGate) (*modelToolLoop, error) {
+func newPreparedDefinitionLoop(ctx context.Context, prepared preparedDefinition, middlewares []agentmiddleware.Middleware, perm *permissionChecker, gate modelCallGate) (*modelToolLoop, error) {
 	return newModelToolLoop(ctx, loopConfig{
 		Name: prepared.definition.Name, Description: prepared.definition.Description, Instruction: prepared.definition.Instructions,
 		Model: prepared.definition.Model, ModelIdentity: prepared.definition.ModelIdentity, Tools: prepared.tools,
@@ -575,8 +567,8 @@ func prepareDefinitionModelRequest(ctx context.Context, prepared preparedDefinit
 	if msgs, err = agentschema.ResolveMessageAttachmentPaths(prepared.definition.AttachmentRoot, msgs); err != nil {
 		return nil, err
 	}
-	perm := &permissionMiddleware{
-		BaseMiddleware: &agentmiddleware.BaseMiddleware{}, policy: agentpermission.EffectivePermissionPolicy(prepared.definition.Permission),
+	perm := &permissionChecker{
+		policy: agentpermission.EffectivePermissionPolicy(prepared.definition.Permission),
 		session: session, run: run, attachments: agentschema.AttachmentsFromMessages(msgs),
 	}
 	loop, err := newPreparedDefinitionLoop(ctx, prepared, append([]agentmiddleware.Middleware(nil), prepared.definition.Middlewares...), perm, nil)
@@ -793,13 +785,9 @@ func (c *capabilityStateClient) updateGoal(ctx context.Context, mgr agentgoal.Go
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	curRaw, ok := c.states[agentgoal.GoalCapability]
-	var cur agentgoal.GoalState
-	var err error
-	if ok {
-		if cur, err = agentgoal.DecodeGoalState(curRaw); err != nil {
-			return agentgoal.GoalState{}, err
-		}
+	cur, ok, err := decodeGoalCapability(c.states)
+	if err != nil {
+		return agentgoal.GoalState{}, err
 	}
 	if mut.MutationID == "" {
 		mut.MutationID = agentexecution.CurrentToolExecutionID(ctx)
@@ -812,7 +800,7 @@ func (c *capabilityStateClient) updateGoal(ctx context.Context, mgr agentgoal.Go
 	if err != nil {
 		return agentgoal.GoalState{}, err
 	}
-	if err := c.emit(CapabilityState{Capability: agentgoal.GoalCapability, State: enc, CompareCurrent: true, ExpectedPresent: ok, ExpectedState: append(json.RawMessage(nil), curRaw...)}); err != nil {
+	if err := c.emit(CapabilityState{Capability: agentgoal.GoalCapability, State: enc, CompareCurrent: true, ExpectedPresent: ok, ExpectedState: append(json.RawMessage(nil), c.states[agentgoal.GoalCapability]...)}); err != nil {
 		return agentgoal.GoalState{}, err
 	}
 	c.states[agentgoal.GoalCapability] = append(json.RawMessage(nil), enc...)
@@ -835,10 +823,5 @@ func (c *capabilityStateClient) goal() (agentgoal.GoalState, bool, error) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	raw, ok := c.states[agentgoal.GoalCapability]
-	if !ok {
-		return agentgoal.GoalState{}, false, nil
-	}
-	st, err := agentgoal.DecodeGoalState(raw)
-	return st, ok, err
+	return decodeGoalCapability(c.states)
 }

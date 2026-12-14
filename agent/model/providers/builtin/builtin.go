@@ -39,16 +39,14 @@ func (d *modelDefinition) InitializeDefinition(ctx context.Context) error {
 		return errors.New("built-in Model Definition is nil")
 	}
 	d.once.Do(func() {
-		if d.configErr != nil {
-			d.err = d.configErr
+		if d.err = d.configErr; d.err != nil {
 			return
 		}
-		registry, err := NewRegistry()
-		if err != nil {
-			d.err = err
+		var reg *providers.Registry
+		if reg, d.err = NewRegistry(); d.err != nil {
 			return
 		}
-		if d.model, d.config, d.err = registry.NewChatModelWithResolvedConfig(ctx, d.config); d.err != nil {
+		if d.model, d.config, d.err = reg.NewChatModelWithResolvedConfig(ctx, d.config); d.err != nil {
 			return
 		}
 		d.identity, d.err = providers.ModelIdentity(d.config)
@@ -92,21 +90,19 @@ func (d *modelDefinition) WithTools(tools []*agentschema.ToolInfo) (agentmodel.T
 }
 
 var (
-	_ agent.DefinitionInitializer   = (*modelDefinition)(nil)
-	_ agentmodel.DefinitionModel    = (*modelDefinition)(nil)
+	_ agent.DefinitionInitializer     = (*modelDefinition)(nil)
+	_ agentmodel.DefinitionModel      = (*modelDefinition)(nil)
 	_ agentmodel.ToolCallingChatModel = (*modelDefinition)(nil)
 )
 
 // NewRegistry returns a fully validated, independent built-in registry.
 func NewRegistry() (*providers.Registry, error) {
-	registry := providers.NewRegistry()
+	reg := providers.NewRegistry()
 	for _, adapter := range []providers.ProtocolAdapter{
-		openaichatcompletions.NewAdapter(),
-		openairesponses.NewAdapter(),
-		anthropicmessages.NewAdapter(),
-		googlegenerativeai.NewAdapter(),
+		openaichatcompletions.NewAdapter(), openairesponses.NewAdapter(),
+		anthropicmessages.NewAdapter(), googlegenerativeai.NewAdapter(),
 	} {
-		if err := registry.RegisterProtocol(adapter); err != nil {
+		if err := reg.RegisterProtocol(adapter); err != nil {
 			return nil, fmt.Errorf("build provider registry: %w", err)
 		}
 	}
@@ -115,11 +111,11 @@ func NewRegistry() (*providers.Registry, error) {
 		return nil, fmt.Errorf("build provider presets: %w", err)
 	}
 	for _, preset := range presets {
-		if err := registry.RegisterProviderPreset(preset); err != nil {
+		if err := reg.RegisterProviderPreset(preset); err != nil {
 			return nil, fmt.Errorf("build provider registry: %w", err)
 		}
 	}
-	return registry, nil
+	return reg, nil
 }
 
 func providerPresets() ([]providers.ProviderPreset, error) {
@@ -129,9 +125,7 @@ func providerPresets() ([]providers.ProviderPreset, error) {
 			return nil
 		}
 		raw, err := providers.EncodeProtocolOptions(v)
-		if err != nil {
-			encErr = err
-		}
+		encErr = err
 		return raw
 	}
 	falseVal := false
@@ -145,34 +139,26 @@ func providerPresets() ([]providers.ProviderPreset, error) {
 		ReasoningContentField: "reasoning_content", EffortMap: map[string]string{"off": "", "medium": "high"},
 	})
 	deepSeekResponses := encode(openairesponses.Compatibility{
-		Store: openairesponses.StoreModeOmit, ReasoningSummary: openairesponses.ReasoningSummaryOmit,
-		EffortMap: map[string]string{"medium": "high"},
+		Store: openairesponses.StoreModeOmit, ReasoningSummary: openairesponses.ReasoningSummaryOmit, EffortMap: map[string]string{"medium": "high"},
 	})
 	minimaxChat := encode(openaichatcompletions.Compatibility{
 		ThinkingToggle: openaichatcompletions.ThinkingToggleAdaptive, SupportsReasoningEffort: &falseVal,
 		ReasoningContentField: "reasoning_content", ReasoningReplay: openaichatcompletions.ReasoningReplayToolCalls,
 		MaxTokensField: openaichatcompletions.MaxTokensFieldMaxCompletionTokens, RepairInlineThinking: true, RequestReasoningSplit: true,
 	})
-	minimaxAnthropic := encode(anthropicmessages.Compatibility{
-		ThinkingMode: anthropicmessages.ThinkingModeAdaptive, SupportsEffort: &falseVal, DefaultMaxOutputTokens: 65536,
-	})
-	anthropicNative := encode(anthropicmessages.Compatibility{
-		ThinkingMode: anthropicmessages.ThinkingModeAdaptive, DefaultMaxOutputTokens: 65536,
-	})
+	minimaxAnthropic := encode(anthropicmessages.Compatibility{ThinkingMode: anthropicmessages.ThinkingModeAdaptive, SupportsEffort: &falseVal, DefaultMaxOutputTokens: 65536})
+	anthropicNative := encode(anthropicmessages.Compatibility{ThinkingMode: anthropicmessages.ThinkingModeAdaptive, DefaultMaxOutputTokens: 65536})
 	deepSeekAnthropic := encode(anthropicmessages.Compatibility{
-		ThinkingMode: anthropicmessages.ThinkingModeBudget, DefaultThinkingBudget: 8192,
-		DefaultMaxOutputTokens: 65536, EffortMap: map[string]string{"medium": "high"},
+		ThinkingMode: anthropicmessages.ThinkingModeBudget, DefaultThinkingBudget: 8192, DefaultMaxOutputTokens: 65536, EffortMap: map[string]string{"medium": "high"},
 	})
-	anthropicCompatible := encode(anthropicmessages.Compatibility{
-		ThinkingMode: anthropicmessages.ThinkingModeNone, DefaultMaxOutputTokens: 65536,
-	})
+	anthropicCompatible := encode(anthropicmessages.Compatibility{ThinkingMode: anthropicmessages.ThinkingModeNone, DefaultMaxOutputTokens: 65536})
 	veniceChat := encode(openaichatcompletions.Compatibility{SupportsStreamUsage: &falseVal})
 	if encErr != nil {
 		return nil, encErr
 	}
-	chatEP := func(baseURL string, mapping *providers.SessionKeyMapping) map[providers.ProtocolID]providers.EndpointPreset {
+	chatEP := func(baseURL string, opts json.RawMessage, mapping *providers.SessionKeyMapping) map[providers.ProtocolID]providers.EndpointPreset {
 		return map[providers.ProtocolID]providers.EndpointPreset{
-			providers.ProtocolOpenAIChatCompletions: {BaseURL: baseURL, ProtocolOptions: openAIChat, SessionKeyMapping: mapping},
+			providers.ProtocolOpenAIChatCompletions: {BaseURL: baseURL, ProtocolOptions: opts, SessionKeyMapping: mapping},
 		}
 	}
 	openAISessionKey := &providers.SessionKeyMapping{Location: providers.SessionKeyLocationBody, Name: "prompt_cache_key"}
@@ -198,11 +184,9 @@ func providerPresets() ([]providers.ProviderPreset, error) {
 			providers.ProtocolOpenAIResponses:       {},
 			providers.ProtocolAnthropicMessages:     {ProtocolOptions: anthropicCompatible},
 		}},
-		{ID: "fireworks", Name: "Fireworks AI", DefaultProtocol: providers.ProtocolOpenAIChatCompletions, Endpoints: chatEP("https://api.fireworks.ai/inference/v1", &providers.SessionKeyMapping{Location: providers.SessionKeyLocationHeader, Name: "X-Session-Affinity"})},
-		{ID: "openrouter", Name: "OpenRouter", DefaultProtocol: providers.ProtocolOpenAIChatCompletions, Endpoints: chatEP("https://openrouter.ai/api/v1", &providers.SessionKeyMapping{Location: providers.SessionKeyLocationHeader, Name: "X-Session-Id"})},
-		{ID: "venice", Name: "Venice AI", DefaultProtocol: providers.ProtocolOpenAIChatCompletions, Endpoints: map[providers.ProtocolID]providers.EndpointPreset{
-			providers.ProtocolOpenAIChatCompletions: {BaseURL: "https://api.venice.ai/api/v1", ProtocolOptions: veniceChat},
-		}},
+		{ID: "fireworks", Name: "Fireworks AI", DefaultProtocol: providers.ProtocolOpenAIChatCompletions, Endpoints: chatEP("https://api.fireworks.ai/inference/v1", openAIChat, &providers.SessionKeyMapping{Location: providers.SessionKeyLocationHeader, Name: "X-Session-Affinity"})},
+		{ID: "openrouter", Name: "OpenRouter", DefaultProtocol: providers.ProtocolOpenAIChatCompletions, Endpoints: chatEP("https://openrouter.ai/api/v1", openAIChat, &providers.SessionKeyMapping{Location: providers.SessionKeyLocationHeader, Name: "X-Session-Id"})},
+		{ID: "venice", Name: "Venice AI", DefaultProtocol: providers.ProtocolOpenAIChatCompletions, Endpoints: chatEP("https://api.venice.ai/api/v1", veniceChat, nil)},
 		{ID: providers.ProviderMiniMax, Name: "MiniMax", DefaultProtocol: providers.ProtocolAnthropicMessages, Endpoints: map[providers.ProtocolID]providers.EndpointPreset{
 			providers.ProtocolOpenAIChatCompletions: {BaseURL: "https://api.minimax.io/v1", ProtocolOptions: minimaxChat},
 			providers.ProtocolAnthropicMessages:     {BaseURL: "https://api.minimax.io/anthropic", ProtocolOptions: minimaxAnthropic},
@@ -243,7 +227,7 @@ func providerPresets() ([]providers.ProviderPreset, error) {
 	} {
 		presets = append(presets, providers.ProviderPreset{
 			ID: spec.id, Name: spec.name, DefaultProtocol: providers.ProtocolOpenAIChatCompletions,
-			Endpoints: chatEP(spec.baseURL, nil),
+			Endpoints: chatEP(spec.baseURL, openAIChat, nil),
 		})
 	}
 	return presets, nil

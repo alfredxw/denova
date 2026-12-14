@@ -39,6 +39,13 @@ const (
 	inputSteer    sessionInputKind = "steer"
 )
 
+var inputKindDelivery = map[sessionInputKind]agentschema.TurnDelivery{
+	inputRun:      agentschema.TurnDeliveryStart,
+	inputFollowUp: agentschema.TurnDeliveryNextTurn,
+	inputQueue:    agentschema.TurnDeliveryFollowUp,
+	inputSteer:    agentschema.TurnDeliverySteer,
+}
+
 type inputStatus string
 
 const (
@@ -191,22 +198,20 @@ func (s *Session) receiveInput(ctx context.Context, input agentschema.Input, kin
 		s.mu.Unlock()
 		return agentevent.CommandReceipt{}, nil, agentschema.ErrRunSettled
 	}
-
+	delivery, validKind := inputKindDelivery[kind]
+	if !validKind {
+		s.mu.Unlock()
+		return agentevent.CommandReceipt{}, nil, fmt.Errorf("unsupported input action %q", kind)
+	}
 	receipt := agentevent.CommandReceipt{CommandID: input.IdempotencyKey, Cursor: s.cursor + 1}
 	var run, activate *Run
-	delivery := agentschema.TurnDeliveryFollowUp
-	switch kind {
-	case inputRun, inputFollowUp:
+	if kind == inputRun || kind == inputFollowUp {
 		id, err := s.agent.nextRunID(s.key)
 		if err != nil {
 			s.mu.Unlock()
 			return agentevent.CommandReceipt{}, nil, err
 		}
 		receipt.RunID = id
-		delivery = agentschema.TurnDeliveryStart
-		if kind == inputFollowUp {
-			delivery = agentschema.TurnDeliveryNextTurn
-		}
 		run = newPublicRun(s, id, input.IdempotencyKey, input, delivery, ownership)
 		if active == nil && !s.maintenance && !sealed {
 			activate = run
@@ -214,16 +219,8 @@ func (s *Session) receiveInput(ctx context.Context, input agentschema.Input, kin
 				activate = s.pending[0]
 			}
 		}
-	case inputQueue, inputSteer:
-		if active != nil && !active.isSettled() {
-			receipt.RunID, run = active.id, active
-		}
-		if kind == inputSteer {
-			delivery = agentschema.TurnDeliverySteer
-		}
-	default:
-		s.mu.Unlock()
-		return agentevent.CommandReceipt{}, nil, fmt.Errorf("unsupported input action %q", kind)
+	} else if active != nil && !active.isSettled() {
+		receipt.RunID, run = active.id, active
 	}
 	if (kind == inputQueue || kind == inputSteer) && active != nil && input.HostData == nil {
 		input.HostData = agentschema.CloneHostData(active.input.HostData)
@@ -252,7 +249,6 @@ func (s *Session) receiveInput(ctx context.Context, input agentschema.Input, kin
 		s.mu.Unlock()
 		return agentevent.CommandReceipt{}, nil, ErrInputQueueFull
 	}
-
 	records := []agentsession.Record{{Kind: sessionInputRecord, Version: sessionRecordVersion, Data: encoded}}
 	startedAt := time.Now().UTC()
 	if activate != nil {
@@ -285,16 +281,10 @@ func (s *Session) receiveInput(ctx context.Context, input agentschema.Input, kin
 		return agentevent.CommandReceipt{}, nil, err
 	}
 	item := &acceptedInput{persistedInput: stored, input: input, targetRunID: receipt.RunID, status: inputPending, delivery: delivery, bytes: len(encoded)}
-	s.inputs[receipt.CommandID] = item
-	if kind == inputSteer {
-		s.inputOrder = append([]*acceptedInput{item}, s.inputOrder...)
-	} else {
-		s.inputOrder = append(s.inputOrder, item)
-	}
-	s.cursor = receipt.Cursor
+	s.inputs[receipt.CommandID], s.cursor = item, receipt.Cursor
+	s.insertInputOrderLocked(item, kind == inputSteer)
 	if kind == inputRun || kind == inputFollowUp {
-		run.receipt = receipt.Cursor
-		s.runs[run.id] = run
+		run.receipt, s.runs[run.id] = receipt.Cursor, run
 		if activate != run {
 			s.pending = append(s.pending, run)
 		}
@@ -328,6 +318,14 @@ func (s *Session) receiveInput(ctx context.Context, input agentschema.Input, kin
 	return receipt, run, nil
 }
 
+func (s *Session) insertInputOrderLocked(item *acceptedInput, front bool) {
+	if front {
+		s.inputOrder = append([]*acceptedInput{item}, s.inputOrder...)
+	} else {
+		s.inputOrder = append(s.inputOrder, item)
+	}
+}
+
 func sessionRecord(kind string, value any) (agentsession.Record, error) {
 	encoded, err := json.Marshal(value)
 	if err != nil {
@@ -344,10 +342,9 @@ func (run *Run) requestPreemption() {
 }
 
 func (s *Session) replayInput(rec agentsession.Record) error {
-	switch rec.Kind {
-	case sessionInputRecord:
-		var stored persistedInput
-		if err := json.Unmarshal(rec.Data, &stored); err != nil {
+	if rec.Kind == sessionInputRecord {
+		stored, err := decodeJSON[persistedInput](rec.Data)
+		if err != nil {
 			return err
 		}
 		if stored.Receipt.CommandID == "" || stored.Hash == "" {
@@ -358,76 +355,58 @@ func (s *Session) replayInput(rec agentsession.Record) error {
 			return err
 		}
 		input.IdempotencyKey = stored.Receipt.CommandID
-		var delivery agentschema.TurnDelivery
-		switch stored.Kind {
-		case inputRun:
-			delivery = agentschema.TurnDeliveryStart
-		case inputFollowUp:
-			delivery = agentschema.TurnDeliveryNextTurn
-		case inputQueue:
-			delivery = agentschema.TurnDeliveryFollowUp
-		case inputSteer:
-			delivery = agentschema.TurnDeliverySteer
-		default:
+		delivery, ok := inputKindDelivery[stored.Kind]
+		if !ok {
 			return fmt.Errorf("unsupported persisted input kind %q", stored.Kind)
 		}
 		item := &acceptedInput{persistedInput: stored, input: input, targetRunID: stored.Receipt.RunID, status: inputPending, delivery: delivery, bytes: len(rec.Data)}
-		s.inputs[stored.Receipt.CommandID] = item
-		if stored.Kind == inputSteer {
-			s.inputOrder = append([]*acceptedInput{item}, s.inputOrder...)
-		} else {
-			s.inputOrder = append(s.inputOrder, item)
-		}
-		s.cursor = max(s.cursor, stored.Receipt.Cursor)
+		s.inputs[stored.Receipt.CommandID], s.cursor = item, max(s.cursor, stored.Receipt.Cursor)
+		s.insertInputOrderLocked(item, stored.Kind == inputSteer)
 		if stored.Kind == inputRun || stored.Kind == inputFollowUp {
 			run := newPublicRun(s, stored.Receipt.RunID, stored.Receipt.CommandID, input, delivery, runUsesSession)
 			run.receipt = stored.Receipt.Cursor
 			s.runs[run.id] = run
 			s.pending = append(s.pending, run)
 		}
-	case sessionInputUpdateRecord:
-		var upd persistedInputUpdate
-		if err := json.Unmarshal(rec.Data, &upd); err != nil {
+		return nil
+	}
+	upd, err := decodeJSON[persistedInputUpdate](rec.Data)
+	if err != nil {
+		return err
+	}
+	item := s.inputs[upd.CommandID]
+	if item == nil {
+		return errors.New("persisted input update has no accepted input")
+	}
+	if upd.Status != inputPending && upd.Status != inputConsumed && upd.Status != inputCancelled {
+		return errors.New("invalid persisted input status")
+	}
+	if item.input.Text == "" && len(item.input.Attachments) == 0 {
+		if upd.Control != nil {
+			s.controlReceipts[upd.Control.Receipt.CommandID], s.cursor = *upd.Control, max(s.cursor, upd.Control.Receipt.Cursor)
+		}
+		return nil
+	}
+	item.status, item.targetRunID = upd.Status, upd.RunID
+	if upd.HostData != nil {
+		if item.input.HostData != nil {
+			return errors.New("queued input host ownership is already bound")
+		}
+		item.input.HostData = agentschema.CloneHostData(upd.HostData)
+		_, payload, err := agentengine.EncodeInput(item.input)
+		if err != nil {
 			return err
 		}
-		item := s.inputs[upd.CommandID]
-		if item == nil {
-			return errors.New("persisted input update has no accepted input")
-		}
-		switch upd.Status {
-		case inputPending, inputConsumed, inputCancelled:
-		default:
-			return errors.New("invalid persisted input status")
-		}
-		if item.input.Text == "" && len(item.input.Attachments) == 0 {
-			if upd.Control != nil {
-				s.controlReceipts[upd.Control.Receipt.CommandID] = *upd.Control
-				s.cursor = max(s.cursor, upd.Control.Receipt.Cursor)
-			}
-			return nil
-		}
-		item.status, item.targetRunID = upd.Status, upd.RunID
-		if upd.HostData != nil {
-			if item.input.HostData != nil {
-				return errors.New("queued input host ownership is already bound")
-			}
-			item.input.HostData = agentschema.CloneHostData(upd.HostData)
-			_, payload, err := agentengine.EncodeInput(item.input)
-			if err != nil {
-				return err
-			}
-			item.Input = payload
-		}
-		if upd.Delivery != "" {
-			item.delivery = upd.Delivery
-		}
-		if item.status == inputPending && item.delivery == agentschema.TurnDeliverySteer {
-			s.promoteInputLocked(item)
-		}
-		if upd.Control != nil {
-			s.controlReceipts[upd.Control.Receipt.CommandID] = *upd.Control
-			s.cursor = max(s.cursor, upd.Control.Receipt.Cursor)
-		}
+		item.Input = payload
+	}
+	if upd.Delivery != "" {
+		item.delivery = upd.Delivery
+	}
+	if item.status == inputPending && item.delivery == agentschema.TurnDeliverySteer {
+		s.promoteInputLocked(item)
+	}
+	if upd.Control != nil {
+		s.controlReceipts[upd.Control.Receipt.CommandID], s.cursor = *upd.Control, max(s.cursor, upd.Control.Receipt.Cursor)
 	}
 	return nil
 }
@@ -503,19 +482,17 @@ func (q *QueuedInput) control(ctx context.Context, req agentevent.QueueControlRe
 		return prev, err
 	}
 	item := s.inputs[q.id]
-	if item == nil {
+	switch {
+	case item == nil:
 		s.mu.Unlock()
 		return agentevent.CommandReceipt{}, agentschema.ErrRunSettled
-	}
-	if item.status == inputConsumed {
+	case item.status == inputConsumed:
 		s.mu.Unlock()
 		return agentevent.CommandReceipt{}, ErrInputConsumed
-	}
-	if item.status == inputCancelled {
+	case item.status == inputCancelled:
 		s.mu.Unlock()
 		return agentevent.CommandReceipt{}, ErrInputCancelled
-	}
-	if status == inputPending && item.targetRunID != "" && (s.active == nil || s.active.id != item.targetRunID) {
+	case status == inputPending && item.targetRunID != "" && (s.active == nil || s.active.id != item.targetRunID):
 		s.mu.Unlock()
 		return agentevent.CommandReceipt{}, agentschema.ErrRunSettled
 	}

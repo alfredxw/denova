@@ -64,8 +64,7 @@ func cycleFact(s agentengine.TurnSnapshot) persistedCycle {
 // reattached while this process is alive.
 type Run struct {
 	session         *Session
-	id              string
-	commandID       string
+	id, commandID   string
 	receipt         agentevent.Cursor
 	input           agentschema.Input
 	events          chan agentevent.Event
@@ -82,29 +81,21 @@ type Run struct {
 	endOnce         sync.Once
 	finishMu        sync.Mutex
 
-	mu                   sync.RWMutex
-	result               agentschema.Result
-	err                  error
-	settled              bool
-	resuming             bool
-	treeResumeID         string
-	startedAt            time.Time
-	finishedAt           time.Time
-	abortReason          string
-	suspendReason        string
-	cycle                int
-	snapshot             agentengine.TurnSnapshot
-	delivery             agentschema.TurnDelivery
-	interactions         map[string]pendingInteraction
-	responses            map[string]persistedInteractionResponse
-	tools                map[string]agentengine.PersistedTool
-	content              strings.Builder
-	thinking             strings.Builder
-	modelResponseOrdinal int
-	modelContentStart    int
-	modelThinkingStart   int
-	toolSources          map[string]agentevent.EventSource
-	openTools            map[string]agentevent.OpenToolSnapshot
+	mu                                                           sync.RWMutex
+	result                                                       agentschema.Result
+	err                                                          error
+	settled, resuming                                            bool
+	treeResumeID, abortReason, suspendReason                     string
+	startedAt, finishedAt                                        time.Time
+	cycle, modelResponseOrdinal, modelContentStart, modelThinkingStart int
+	snapshot                                                     agentengine.TurnSnapshot
+	delivery                                                     agentschema.TurnDelivery
+	interactions                                                 map[string]pendingInteraction
+	responses                                                    map[string]persistedInteractionResponse
+	tools                                                        map[string]agentengine.PersistedTool
+	content, thinking                                            strings.Builder
+	toolSources                                                  map[string]agentevent.EventSource
+	openTools                                                    map[string]agentevent.OpenToolSnapshot
 }
 
 func newPublicRun(s *Session, id, commandID string, input agentschema.Input, delivery agentschema.TurnDelivery, ownership runSessionOwnership) *Run {
@@ -179,8 +170,7 @@ func (run *Run) Abort(ctx context.Context, req agentevent.AbortRequest) (agentev
 	if err := run.session.usable(); err != nil {
 		return agentevent.CommandReceipt{}, err
 	}
-	cmdID := normalizeCommandID(req.IdempotencyKey, "command")
-	reason := defaultString(req.Reason, "Agent Run aborted")
+	cmdID, reason := normalizeCommandID(req.IdempotencyKey, "command"), defaultString(req.Reason, "Agent Run aborted")
 	run.session.mu.Lock()
 	if run.session.closing {
 		run.session.mu.Unlock()
@@ -254,9 +244,7 @@ func (run *Run) startAsync() {
 
 func (run *Run) execute() {
 	defer close(run.executionDone)
-	fail := func(err error) {
-		run.finish(agentschema.Result{Status: agentschema.ResultFailed, Reason: err.Error()}, err)
-	}
+	fail := func(err error) { run.finish(agentschema.Result{Status: agentschema.ResultFailed, Reason: err.Error()}, err) }
 	if run.resuming {
 		status, err := run.awaitRecoveryInput()
 		if err != nil {
@@ -279,8 +267,7 @@ func (run *Run) execute() {
 	input, delivery, autonomous := cloneInput(run.input), run.delivery, false
 	if run.cycle > 0 {
 		input, _ = agentengine.DecodeInput(run.snapshot.Input)
-		input.IdempotencyKey = run.snapshot.CommandID
-		delivery, autonomous = run.snapshot.Delivery, run.snapshot.Autonomous
+		input.IdempotencyKey, delivery, autonomous = run.snapshot.CommandID, run.snapshot.Delivery, run.snapshot.Autonomous
 	}
 	for {
 		if err := run.admitWork(run.ctx); err != nil {
@@ -395,9 +382,7 @@ func (run *Run) executeCycle(input agentschema.Input, delivery agentschema.TurnD
 		}
 	}
 	run.session.mu.RLock()
-	snap.ContextCursor = uint64(run.session.revision)
-	snap.State = append(json.RawMessage(nil), run.session.engineState...)
-	snap.Capabilities = agentschema.CloneRawStateMap(run.session.capabilities)
+	snap.ContextCursor, snap.State, snap.Capabilities = uint64(run.session.revision), cloneBytes(run.session.engineState), agentschema.CloneRawStateMap(run.session.capabilities)
 	run.session.mu.RUnlock()
 
 	updates, err := run.session.engine.PrepareAdmission(cycleCtx, snap)
@@ -417,7 +402,7 @@ func (run *Run) executeCycle(input agentschema.Input, delivery agentschema.TurnD
 		}
 	}
 	run.session.mu.RLock()
-	snap.State = append(json.RawMessage(nil), run.session.engineState...)
+	snap.State = cloneBytes(run.session.engineState)
 	run.session.mu.RUnlock()
 	if err := run.checkpointCycle(run.ctx, snap); err != nil {
 		return agentengine.Result{}, nil, err
@@ -542,6 +527,22 @@ func (run *Run) handleEngineEvent(ev agentengine.Event) error {
 	return nil
 }
 
+func applyCapUpdatesToMap(target map[string]json.RawMessage, updates []agentengine.CapabilityState) bool {
+	changed := false
+	for _, u := range updates {
+		if u.CheckOnly {
+			continue
+		}
+		changed = true
+		if u.Delete {
+			delete(target, u.Capability)
+		} else {
+			target[u.Capability] = cloneBytes(u.State)
+		}
+	}
+	return changed
+}
+
 func (run *Run) applyCapabilityUpdates(updates []agentengine.CapabilityState) error {
 	if len(updates) == 0 {
 		return nil
@@ -556,18 +557,7 @@ func (run *Run) applyCapabilityUpdates(updates []agentengine.CapabilityState) er
 			}
 		}
 	}
-	changed := false
-	for _, u := range updates {
-		if u.CheckOnly {
-			continue
-		}
-		changed = true
-		if u.Delete {
-			delete(run.session.capabilities, u.Capability)
-		} else {
-			run.session.capabilities[u.Capability] = append(json.RawMessage(nil), u.State...)
-		}
-	}
+	changed := applyCapUpdatesToMap(run.session.capabilities, updates)
 	if changed {
 		if err := run.session.persistCapabilitiesLocked(context.Background()); err != nil {
 			run.session.mu.Unlock()
@@ -582,16 +572,7 @@ func (run *Run) applyCapabilityUpdates(updates []agentengine.CapabilityState) er
 	if run.snapshot.Capabilities == nil {
 		run.snapshot.Capabilities = make(map[string]json.RawMessage)
 	}
-	for _, u := range updates {
-		if u.CheckOnly {
-			continue
-		}
-		if u.Delete {
-			delete(run.snapshot.Capabilities, u.Capability)
-		} else {
-			run.snapshot.Capabilities[u.Capability] = append(json.RawMessage(nil), u.State...)
-		}
-	}
+	applyCapUpdatesToMap(run.snapshot.Capabilities, updates)
 	run.mu.Unlock()
 	for _, u := range updates {
 		if !u.CheckOnly {
@@ -610,8 +591,7 @@ func (run *Run) publishCapabilityUpdate(u agentengine.CapabilityState) {
 			run.publish(agentevent.GoalUpdated{State: st, Present: st.Visible()})
 		}
 	case agentexecution.TodoCapability:
-		var st agentevent.TodoState
-		if !u.Delete && json.Unmarshal(u.State, &st) == nil {
+		if st, err := decodeJSON[agentevent.TodoState](u.State); !u.Delete && err == nil {
 			run.publish(agentevent.TodoUpdated{State: st})
 		}
 	case agenthistory.CompactionCapability:
@@ -664,8 +644,8 @@ func (run *Run) checkpointCycle(ctx context.Context, snap agentengine.TurnSnapsh
 }
 
 func (s *Session) replayCycle(data json.RawMessage) error {
-	var c persistedCycle
-	if err := json.Unmarshal(data, &c); err != nil {
+	c, err := decodeJSON[persistedCycle](data)
+	if err != nil {
 		return err
 	}
 	run, item := s.runs[c.RunID], s.inputs[c.CommandID]
@@ -696,12 +676,12 @@ func (run *Run) updateEngineTranscript(state json.RawMessage, persist bool) erro
 			return err
 		}
 	}
-	run.session.engineState = append(json.RawMessage(nil), state...)
+	run.session.engineState = cloneBytes(state)
 	var err error
 	if persist {
 		err = run.session.persistTranscriptLocked(context.Background())
 	}
-	state = append(json.RawMessage(nil), run.session.engineState...)
+	state = cloneBytes(run.session.engineState)
 	run.session.mu.Unlock()
 	run.mu.Lock()
 	run.snapshot.State = state
@@ -711,9 +691,8 @@ func (run *Run) updateEngineTranscript(state json.RawMessage, persist bool) erro
 
 func (run *Run) persistEngineTranscript() error {
 	run.session.mu.Lock()
-	err := run.session.persistTranscriptLocked(context.Background())
-	run.session.mu.Unlock()
-	return err
+	defer run.session.mu.Unlock()
+	return run.session.persistTranscriptLocked(context.Background())
 }
 
 func (run *Run) persistTaskCompletionCheckpoint(state json.RawMessage, ids []string) error {
@@ -721,7 +700,7 @@ func (run *Run) persistTaskCompletionCheckpoint(state json.RawMessage, ids []str
 		return err
 	}
 	run.mu.Lock()
-	run.snapshot.State = append(json.RawMessage(nil), state...)
+	run.snapshot.State = cloneBytes(state)
 	run.mu.Unlock()
 	return nil
 }
@@ -729,8 +708,7 @@ func (run *Run) persistTaskCompletionCheckpoint(state json.RawMessage, ids []str
 func (run *Run) snapshotForCurrentCycle() (agentengine.TurnSnapshot, error) {
 	run.mu.RLock()
 	snap := run.snapshot
-	snap.State = append(json.RawMessage(nil), snap.State...)
-	snap.Capabilities = agentschema.CloneRawStateMap(snap.Capabilities)
+	snap.State, snap.Capabilities = cloneBytes(snap.State), agentschema.CloneRawStateMap(snap.Capabilities)
 	run.mu.RUnlock()
 	if snap.OperationID == "" {
 		return agentengine.TurnSnapshot{}, agentschema.ErrInteractionStale
@@ -846,12 +824,10 @@ func (s *Session) advancePendingLocked(completedID string) (*Run, error) {
 	if s.active != nil || len(s.pending) == 0 || s.closed || s.closing || s.treeControl.sealed() {
 		return nil, nil
 	}
-	done := s.recovery.Runs[completedID]
-	if done.Status != agentschema.ResultCompleted && done.Status != agentschema.ResultAborted {
+	if done := s.recovery.Runs[completedID]; done.Status != agentschema.ResultCompleted && done.Status != agentschema.ResultAborted {
 		return nil, nil
 	}
-	next := s.pending[0]
-	startedAt := time.Now().UTC()
+	next, startedAt := s.pending[0], time.Now().UTC()
 	if err := s.appendRecordLocked(context.Background(), turnStartedRecord, persistedTurn{RunID: next.id, CommandID: next.commandID, At: startedAt}); err != nil {
 		return nil, err
 	}
@@ -880,8 +856,6 @@ func (run *Run) endHandle() {
 	})
 }
 
-func (run *Run) suspensionRequested() bool { run.mu.RLock(); defer run.mu.RUnlock(); return run.suspendReason != "" }
-
 func (run *Run) abort(reason string) {
 	if run == nil || run.isSettled() {
 		return
@@ -894,6 +868,7 @@ func (run *Run) abort(reason string) {
 	}
 }
 
+func (run *Run) suspensionRequested() bool    { run.mu.RLock(); defer run.mu.RUnlock(); return run.suspendReason != "" }
 func (run *Run) setAbortReason(reason string) { run.mu.Lock(); run.abortReason = defaultString(reason, "Agent Run aborted"); run.mu.Unlock() }
 func (run *Run) abortRequested() bool         { return run != nil && func() bool { run.mu.RLock(); defer run.mu.RUnlock(); return run.abortReason != "" }() }
 func (run *Run) currentAbortReason() string   { run.mu.RLock(); defer run.mu.RUnlock(); return defaultString(run.abortReason, "Agent Run aborted") }
@@ -964,13 +939,12 @@ func (run *Run) openToolSnapshots() []agentevent.OpenToolSnapshot {
 func (s *Session) queuedSnapshotsLocked() []agentevent.QueuedRunSnapshot {
 	var out []agentevent.QueuedRunSnapshot
 	for _, item := range s.inputOrder {
-		if item.status != inputPending || (item.Kind != inputQueue && item.Kind != inputSteer) {
-			continue
+		if item.status == inputPending && (item.Kind == inputQueue || item.Kind == inputSteer) {
+			out = append(out, agentevent.QueuedRunSnapshot{
+				ID: item.targetRunID, CommandID: item.Receipt.CommandID, ReceiptCursor: item.Receipt.Cursor,
+				Delivery: publicInputDelivery(item.delivery), Text: item.input.Text, InterruptRequested: item.delivery == agentschema.TurnDeliverySteer,
+			})
 		}
-		out = append(out, agentevent.QueuedRunSnapshot{
-			ID: item.targetRunID, CommandID: item.Receipt.CommandID, ReceiptCursor: item.Receipt.Cursor,
-			Delivery: publicInputDelivery(item.delivery), Text: item.input.Text, InterruptRequested: item.delivery == agentschema.TurnDeliverySteer,
-		})
 	}
 	return out
 }

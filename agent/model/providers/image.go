@@ -52,10 +52,28 @@ type imagePolicy struct {
 	dimensions func(int, int) (int, int)
 }
 
+var modelImagePolicies = []struct {
+	prefixes []string
+	policy   imagePolicy
+}{
+	{[]string{"gpt-6-astra", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"}, patchImagePolicy(32, 65535, 0, 1.2)},
+	{[]string{"gpt-5.5"}, patchImagePolicy(32, 6000, 10000, 1.2)},
+	{[]string{"gpt-5.4"}, patchImagePolicy(32, 2048, 2500, 1.2)},
+	{[]string{"gpt-5.2"}, patchImagePolicy(32, 2048, 6144, 1.2)},
+	{[]string{"gpt-4.1-mini"}, patchImagePolicy(32, 2048, 6144, 1.62)},
+	{[]string{"gpt-4.1-nano"}, patchImagePolicy(32, 2048, 1536, 2.46)},
+	{[]string{"o4-mini"}, patchImagePolicy(32, 2048, 1536, 1.72)},
+	{[]string{"gpt-5-mini"}, patchImagePolicy(32, 2048, 1536, 1.2)},
+	{[]string{"gpt-5-nano"}, patchImagePolicy(32, 2048, 1536, 1.5)},
+	{[]string{"gpt-4o-mini"}, tileImagePolicy(2833, 5667)},
+	{[]string{"gpt-4o", "gpt-4.1"}, tileImagePolicy(85, 170)},
+	{[]string{"gpt-5.1"}, tileImagePolicy(70, 140)},
+	{[]string{"o1", "o3"}, tileImagePolicy(75, 150)},
+}
+
 func (config ModelConfig) imagePolicy() imagePolicy {
 	model := strings.ToLower(path.Base(strings.TrimSpace(config.Model)))
-	switch {
-	case strings.HasPrefix(model, "claude-"):
+	if strings.HasPrefix(model, "claude-") {
 		edge, patches := 1568, 1568
 		parts := strings.FieldsFunc(model, func(r rune) bool { return r == '-' || r == '.' })
 		if len(parts) >= 3 {
@@ -64,40 +82,21 @@ func (config ModelConfig) imagePolicy() imagePolicy {
 			if len(parts) >= 4 {
 				minor, _ = strconv.Atoi(parts[3])
 			}
-			if major >= 5 || major == 4 && minor >= 7 {
+			if major >= 5 || (major == 4 && minor >= 7) {
 				edge, patches = 2576, 4784
 			}
 		}
 		return patchImagePolicy(28, edge, patches, 1)
-	case hasModelPrefix(model, "gpt-6-astra", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"):
-		return patchImagePolicy(32, 65535, 0, 1.2)
-	case hasModelPrefix(model, "gpt-5.5"):
-		return patchImagePolicy(32, 6000, 10000, 1.2)
-	case hasModelPrefix(model, "gpt-5.4"):
-		return patchImagePolicy(32, 2048, 2500, 1.2)
-	case hasModelPrefix(model, "gpt-5.2"):
-		return patchImagePolicy(32, 2048, 6144, 1.2)
-	case hasModelPrefix(model, "gpt-4.1-mini"):
-		return patchImagePolicy(32, 2048, 6144, 1.62)
-	case hasModelPrefix(model, "gpt-4.1-nano"):
-		return patchImagePolicy(32, 2048, 1536, 2.46)
-	case hasModelPrefix(model, "o4-mini"):
-		return patchImagePolicy(32, 2048, 1536, 1.72)
-	case hasModelPrefix(model, "gpt-5-mini"):
-		return patchImagePolicy(32, 2048, 1536, 1.2)
-	case hasModelPrefix(model, "gpt-5-nano"):
-		return patchImagePolicy(32, 2048, 1536, 1.5)
-	case hasModelPrefix(model, "gpt-4o-mini"):
-		return tileImagePolicy(2833, 5667)
-	case hasModelPrefix(model, "gpt-4o", "gpt-4.1"):
-		return tileImagePolicy(85, 170)
-	case hasModelPrefix(model, "gpt-5.1") || model == "gpt-5" || strings.HasPrefix(model, "gpt-5-20"):
-		return tileImagePolicy(70, 140)
-	case hasModelPrefix(model, "o1", "o3"):
-		return tileImagePolicy(75, 150)
-	default:
-		return imagePolicy{}
 	}
+	for _, entry := range modelImagePolicies {
+		if hasModelPrefix(model, entry.prefixes...) {
+			return entry.policy
+		}
+	}
+	if model == "gpt-5" || strings.HasPrefix(model, "gpt-5-20") {
+		return tileImagePolicy(70, 140)
+	}
+	return imagePolicy{}
 }
 
 func patchImagePolicy(patch, edge, patches int, multiplier float64) imagePolicy {
@@ -127,27 +126,26 @@ func imageDimensions(w, h, patch, edge, limit int) (int, int) {
 	count := func(s float64) int {
 		return int(math.Ceil(max(1, math.Floor(width*s))/float64(patch)) * math.Ceil(max(1, math.Floor(height*s))/float64(patch)))
 	}
-	if limit == 0 || count(scale) <= limit {
-		return max(1, int(math.Floor(width*scale))), max(1, int(math.Floor(height*scale)))
-	}
-	low, high := 0.0, scale
-	for range 48 {
-		mid := (low + high) / 2
-		if count(mid) <= limit {
-			low = mid
-		} else {
-			high = mid
+	if limit > 0 && count(scale) > limit {
+		low, high := 0.0, scale
+		for range 48 {
+			if mid := (low + high) / 2; count(mid) <= limit {
+				low = mid
+			} else {
+				high = mid
+			}
 		}
+		scale = low
 	}
-	return max(1, int(math.Floor(width*low))), max(1, int(math.Floor(height*low)))
+	return max(1, int(math.Floor(width*scale))), max(1, int(math.Floor(height*scale)))
 }
 
 // PrepareImage resizes/normalizes an attached image according to the model's visual tier.
-func (config ModelConfig) PrepareImage(attachment agentschema.Attachment, requestImageCount int) (ImageInput, error) {
+func (config ModelConfig) PrepareImage(att agentschema.Attachment, requestImageCount int) (ImageInput, error) {
 	fail := func(detail string) (ImageInput, error) {
-		return ImageInput{}, &APIError{StatusCode: http.StatusBadRequest, Kind: "image_input_error", Message: fmt.Sprintf("attached image %q: %s", attachment.Name, detail)}
+		return ImageInput{}, &APIError{StatusCode: http.StatusBadRequest, Kind: "image_input_error", Message: fmt.Sprintf("attached image %q: %s", att.Name, detail)}
 	}
-	data, err := agentschema.ReadAttachmentImage(attachment)
+	data, err := agentschema.ReadAttachmentImage(att)
 	if err != nil {
 		return fail(err.Error())
 	}
@@ -159,8 +157,7 @@ func (config ModelConfig) PrepareImage(attachment agentschema.Attachment, reques
 	if !agentschema.IsNativeImageMediaType(mediaType) {
 		return fail("unsupported native image encoding")
 	}
-	width, height := dims.Width, dims.Height
-	policy := config.imagePolicy()
+	width, height, policy := dims.Width, dims.Height, config.imagePolicy()
 	if policy.dimensions != nil {
 		width, height = policy.dimensions(width, height)
 	}
@@ -189,7 +186,7 @@ func (config ModelConfig) PrepareImage(attachment agentschema.Attachment, reques
 		width, height = imageDimensions(width, height, 1, edge, 0)
 		maxEncodedBytes = 10 << 20
 	case "api.openai.com":
-		if requestImageCount > 1500 || policy.patchSize == 32 && ((int64(width)+31)/32)*((int64(height)+31)/32) > 30000 {
+		if requestImageCount > 1500 || (policy.patchSize == 32 && ((int64(width)+31)/32)*((int64(height)+31)/32) > 30000) {
 			return fail("request exceeds the image count or native image patch limit")
 		}
 	}
@@ -197,25 +194,25 @@ func (config ModelConfig) PrepareImage(attachment agentschema.Attachment, reques
 		if int64(dims.Width)*int64(dims.Height) > 64_000_000 {
 			return fail("image exceeds the 64 megapixel local conversion limit")
 		}
-		picture, err := imaging.Decode(bytes.NewReader(data), imaging.AutoOrientation(true))
+		pic, err := imaging.Decode(bytes.NewReader(data), imaging.AutoOrientation(true))
 		if err != nil {
 			return fail(fmt.Sprintf("decode image: %v", err))
 		}
-		if format == "gif" && picture.Bounds() != image.Rect(0, 0, dims.Width, dims.Height) {
+		if format == "gif" && pic.Bounds() != image.Rect(0, 0, dims.Width, dims.Height) {
 			canvas := image.NewNRGBA(image.Rect(0, 0, dims.Width, dims.Height))
-			draw.Draw(canvas, picture.Bounds(), picture, picture.Bounds().Min, draw.Src)
-			picture = canvas
+			draw.Draw(canvas, pic.Bounds(), pic, pic.Bounds().Min, draw.Src)
+			pic = canvas
 		}
-		if picture.Bounds().Dx() == dims.Height && picture.Bounds().Dy() == dims.Width {
+		if pic.Bounds().Dx() == dims.Height && pic.Bounds().Dy() == dims.Width {
 			width, height = height, width
 		}
-		picture = imaging.Resize(picture, width, height, imaging.Lanczos)
+		pic = imaging.Resize(pic, width, height, imaging.Lanczos)
 		var encoded bytes.Buffer
 		if format == "jpeg" {
-			err = jpeg.Encode(&encoded, picture, &jpeg.Options{Quality: 90})
+			err = jpeg.Encode(&encoded, pic, &jpeg.Options{Quality: 90})
 		} else {
 			mediaType = "image/png"
-			err = png.Encode(&encoded, picture)
+			err = png.Encode(&encoded, pic)
 		}
 		if err != nil {
 			return fail(fmt.Sprintf("encode sending image: %v", err))

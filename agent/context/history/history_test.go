@@ -165,7 +165,7 @@ func TestProtectedReceiptMergingAndBounds(t *testing.T) {
 		}
 		many[i] = protectedToolMsg(fmt.Sprintf("call-%02d", i), fmt.Sprintf(".agent/artifacts/%02d.txt", i), st)
 	}
-	bounded := receiptsFromMessages(many)
+	bounded := mergeProtectedReceipts(protectedReceiptBytes, many)
 	if lines := strings.Split(bounded, "\n"); len(lines) > protectedReceiptLimit+1 || len(bounded) > protectedReceiptBytes || !strings.Contains(lines[0], `"call_id":"call-00"`) || !strings.Contains(bounded, `"omitted_receipts"`) {
 		t.Fatalf("bounded selection failed: %s", bounded)
 	}

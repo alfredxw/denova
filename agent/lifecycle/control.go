@@ -87,8 +87,8 @@ func (s *Session) acceptControlLocked(ctx context.Context, kind, runID, id, reas
 }
 
 func (s *Session) replayControl(data json.RawMessage) error {
-	var ctrl persistedSessionControl
-	if err := json.Unmarshal(data, &ctrl); err != nil {
+	ctrl, err := decodeJSON[persistedSessionControl](data)
+	if err != nil {
 		return err
 	}
 	if ctrl.Receipt.CommandID == "" || ctrl.Hash == "" {
@@ -97,8 +97,8 @@ func (s *Session) replayControl(data json.RawMessage) error {
 	switch {
 	case ctrl.Kind == "suspend" || ctrl.Kind == "resume" || ctrl.Kind == "abort":
 	case isTreeControlKind(ctrl.Kind):
-		var tree persistedTreeControl
-		if err := json.Unmarshal(data, &tree); err != nil {
+		tree, err := decodeJSON[persistedTreeControl](data)
+		if err != nil {
 			return err
 		}
 		if tree.TreeID == "" {
@@ -399,8 +399,7 @@ func (owner *Agent) SuspendTree(ctx context.Context, key agentsession.Key, req S
 	if err != nil {
 		return Suspension{}, err
 	}
-	req.IdempotencyKey = normalizeCommandID(req.IdempotencyKey, "suspend-tree")
-	req.Reason = defaultString(req.Reason, "Agent task tree suspended")
+	req.IdempotencyKey, req.Reason = normalizeCommandID(req.IdempotencyKey, "suspend-tree"), defaultString(req.Reason, "Agent task tree suspended")
 	if req.RunID != "" {
 		root.mu.RLock()
 		ok := root.active != nil && root.active.id == req.RunID
@@ -449,11 +448,9 @@ func (owner *Agent) ResumeTree(ctx context.Context, key agentsession.Key, req Re
 	prev, repeated := root.controlReceipts[req.IdempotencyKey]
 	root.mu.RUnlock()
 	if repeated {
-		hash, err := agentschema.HashCanonical(struct{ Kind, TreeID, Reason string }{"resume_tree", ctrl.TreeID, ""})
-		if err != nil {
+		if hash, err := agentschema.HashCanonical(struct{ Kind, TreeID, Reason string }{"resume_tree", ctrl.TreeID, ""}); err != nil {
 			return nil, err
-		}
-		if prev.Hash != hash {
+		} else if prev.Hash != hash {
 			return nil, ErrIdempotencyConflict
 		}
 	}
@@ -507,8 +504,7 @@ func (owner *Agent) AbortTree(ctx context.Context, key agentsession.Key, req age
 	if err != nil {
 		return agentevent.CommandReceipt{}, err
 	}
-	req.IdempotencyKey = normalizeCommandID(req.IdempotencyKey, "abort-tree")
-	req.Reason = defaultString(req.Reason, "Agent task tree aborted")
+	req.IdempotencyKey, req.Reason = normalizeCommandID(req.IdempotencyKey, "abort-tree"), defaultString(req.Reason, "Agent task tree aborted")
 	ctrl, err := root.acceptTreeControl(ctx, "abort_tree", req.IdempotencyKey, req.IdempotencyKey, req.Reason)
 	if err != nil || ctrl.superseded {
 		return ctrl.Receipt, err

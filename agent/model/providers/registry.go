@@ -55,10 +55,7 @@ type Registry struct {
 }
 
 func NewRegistry() *Registry {
-	return &Registry{
-		presets:   make(map[ProviderID]ProviderPreset),
-		protocols: make(map[ProtocolID]ProtocolAdapter),
-	}
+	return &Registry{presets: make(map[ProviderID]ProviderPreset), protocols: make(map[ProtocolID]ProtocolAdapter)}
 }
 
 func (r *Registry) RegisterProviderPreset(preset ProviderPreset) error {
@@ -68,14 +65,8 @@ func (r *Registry) RegisterProviderPreset(preset ProviderPreset) error {
 	preset.ID = ProviderID(strings.TrimSpace(string(preset.ID)))
 	preset.Name = strings.TrimSpace(preset.Name)
 	preset.DefaultProtocol = ProtocolID(strings.TrimSpace(string(preset.DefaultProtocol)))
-	if preset.ID == "" {
-		return fmt.Errorf("register provider preset: id is required")
-	}
-	if preset.Name == "" {
-		return fmt.Errorf("register provider preset %q: name is required", preset.ID)
-	}
-	if preset.DefaultProtocol == "" {
-		return fmt.Errorf("register provider preset %q: default protocol is required", preset.ID)
+	if preset.ID == "" || preset.Name == "" || preset.DefaultProtocol == "" {
+		return fmt.Errorf("register provider preset %q: id, name, and default protocol are required", preset.ID)
 	}
 	if _, exists := r.presets[preset.ID]; exists {
 		return fmt.Errorf("register provider preset %q: duplicate id", preset.ID)
@@ -85,9 +76,8 @@ func (r *Registry) RegisterProviderPreset(preset ProviderPreset) error {
 		if proto = ProtocolID(strings.TrimSpace(string(proto))); proto == "" {
 			return fmt.Errorf("register provider preset %q: empty endpoint protocol", preset.ID)
 		}
+		ep = cloneEndpointPreset(ep)
 		ep.BaseURL = strings.TrimSpace(ep.BaseURL)
-		ep.Headers = maps.Clone(ep.Headers)
-		ep.ProtocolOptions = append(json.RawMessage(nil), ep.ProtocolOptions...)
 		var err error
 		if ep.SessionKeyMapping, err = normalizeSessionKeyMapping(ep.SessionKeyMapping); err != nil {
 			return fmt.Errorf("register provider preset %q protocol %q: %w", preset.ID, proto, err)
@@ -106,11 +96,8 @@ func (r *Registry) RegisterProviderPreset(preset ProviderPreset) error {
 }
 
 func (r *Registry) RegisterProtocol(adapter ProtocolAdapter) error {
-	if r == nil {
-		return fmt.Errorf("register protocol: nil registry")
-	}
-	if adapter == nil {
-		return fmt.Errorf("register protocol: adapter is required")
+	if r == nil || adapter == nil {
+		return fmt.Errorf("register protocol: registry and adapter are required")
 	}
 	id := ProtocolID(strings.TrimSpace(string(adapter.ID())))
 	if id == "" {
@@ -127,18 +114,12 @@ func (r *Registry) Catalog() Catalog {
 	if r == nil {
 		return Catalog{}
 	}
-	result := Catalog{
-		Providers: make([]ProviderPreset, 0, len(r.presets)),
-		Protocols: make([]ProtocolID, 0, len(r.protocols)),
-	}
+	result := Catalog{Providers: make([]ProviderPreset, 0, len(r.presets)), Protocols: make([]ProtocolID, 0, len(r.protocols))}
 	for _, preset := range r.presets {
 		clone := preset
 		clone.Endpoints = make(map[ProtocolID]EndpointPreset, len(preset.Endpoints))
 		for proto, ep := range preset.Endpoints {
-			ep.Headers = maps.Clone(ep.Headers)
-			ep.ProtocolOptions = append(json.RawMessage(nil), ep.ProtocolOptions...)
-			ep.SessionKeyMapping = cloneSessionKeyMapping(ep.SessionKeyMapping)
-			clone.Endpoints[proto] = ep
+			clone.Endpoints[proto] = cloneEndpointPreset(ep)
 		}
 		result.Providers = append(result.Providers, clone)
 	}
@@ -156,7 +137,7 @@ func (r *Registry) resolve(config ModelConfig, requireModel bool) (ModelConfig, 
 	if r == nil {
 		return ModelConfig{}, fmt.Errorf("resolve model: nil registry")
 	}
-	resolved, err := cloneModelConfig(config)
+	resolved, err := config.Clone()
 	if err != nil {
 		return ModelConfig{}, fmt.Errorf("resolve model: %w", err)
 	}
@@ -181,7 +162,7 @@ func (r *Registry) resolve(config ModelConfig, requireModel bool) (ModelConfig, 
 		}
 		resolved.Headers = mergeHeaders(ep.Headers, resolved.Headers)
 		if resolved.SessionKeyMapping == nil {
-			resolved.SessionKeyMapping = cloneSessionKeyMapping(ep.SessionKeyMapping)
+			resolved.SessionKeyMapping = clonePtr(ep.SessionKeyMapping)
 		}
 		if resolved.ProtocolOptions, err = mergeProtocolOptions(ep.ProtocolOptions, resolved.ProtocolOptions); err != nil {
 			return ModelConfig{}, fmt.Errorf("resolve model: %w", err)
@@ -195,8 +176,7 @@ func (r *Registry) resolve(config ModelConfig, requireModel bool) (ModelConfig, 
 	}
 	if resolved.MaxOutputTokens == nil {
 		if limits, ok := LookupModelLimits(resolved.Provider, resolved.Model); ok && limits.MaxOutputTokens > 0 {
-			v := limits.MaxOutputTokens
-			resolved.MaxOutputTokens = &v
+			resolved.MaxOutputTokens = clonePtr(&limits.MaxOutputTokens)
 		}
 	}
 	if resolved.MaxOutputTokens != nil && *resolved.MaxOutputTokens <= 0 {
@@ -241,6 +221,13 @@ func (r *Registry) NewChatModelWithResolvedConfig(ctx context.Context, config Mo
 	return model, resolved, nil
 }
 
+func cloneEndpointPreset(ep EndpointPreset) EndpointPreset {
+	ep.Headers = maps.Clone(ep.Headers)
+	ep.ProtocolOptions = append(json.RawMessage(nil), ep.ProtocolOptions...)
+	ep.SessionKeyMapping = clonePtr(ep.SessionKeyMapping)
+	return ep
+}
+
 func mergeHeaders(defaults, overrides map[string]string) map[string]string {
 	if len(defaults) == 0 && len(overrides) == 0 {
 		return nil
@@ -264,11 +251,8 @@ func validateOutputFormat(format *OutputFormat) error {
 	case "", OutputFormatText, OutputFormatJSONObject:
 		return nil
 	case OutputFormatJSONSchema:
-		if strings.TrimSpace(format.Name) == "" {
-			return fmt.Errorf("JSON Schema output name is required")
-		}
-		if format.Schema == nil {
-			return fmt.Errorf("JSON Schema output schema is required")
+		if strings.TrimSpace(format.Name) == "" || format.Schema == nil {
+			return fmt.Errorf("JSON Schema output requires name and schema")
 		}
 		return nil
 	default:

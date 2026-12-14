@@ -9,7 +9,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/alfredxw/denova/agent"
 	agentexecution "github.com/alfredxw/denova/agent/engine/execution"
@@ -32,80 +31,72 @@ const (
 	maxAgentErrorBytes   = 512
 )
 
-type TaskRef struct {
-	Agent   string `json:"agent,omitempty" jsonschema_description:"Delegated Agent name returned by send delegate."`
-	Session string `json:"session,omitempty" jsonschema_description:"Child Session ID returned by send delegate."`
-	Run     string `json:"run,omitempty" jsonschema_description:"Child Run ID returned by send delegate."`
-}
-
-type TaskRequest struct {
-	Agent          string `json:"agent,omitempty" jsonschema_description:"Optional stable delegated Agent name from list_agents definitions. Omit it to use the built-in general-purpose Agent."`
-	Prompt         string `json:"prompt,omitempty" jsonschema_description:"Self-contained goal, constraints, relevant references, expected output, and write scope."`
-	IdempotencyKey string `json:"idempotency_key,omitempty" jsonschema_description:"Stable retry identity; omit to derive it from this tool execution."`
-}
-
-type Task struct {
-	Ref     TaskRef                    `json:"ref"`
-	Status  string                     `json:"status"`
-	Reason  string                     `json:"reason,omitempty"`
-	Output  string                     `json:"output,omitempty"`
-	Receipt *agentevent.CommandReceipt `json:"receipt,omitempty"`
-}
-
-type TaskObservation struct {
-	Task       Task        `json:"task"`
-	Cursor     string      `json:"cursor,omitempty"`
-	Output     string      `json:"output,omitempty"`
-	Events     []TaskEvent `json:"events,omitempty"`
-	Incomplete bool        `json:"incomplete,omitempty"`
-}
-
-type TaskWaitOutcome struct {
-	Task  *Task
-	Ready bool
-	Err   error
-}
-
-type TaskEvent struct {
-	Cursor string           `json:"cursor,omitempty"`
-	Type   string           `json:"type"`
-	Run    string           `json:"run,omitempty"`
-	Text   string           `json:"text,omitempty"`
-	Tool   string           `json:"tool,omitempty"`
-	Event  agentevent.Event `json:"event"`
-}
-
-type TaskAgentInfo struct {
-	Name        string `json:"name"`
-	Description string `json:"description"`
-}
-
-type ListAgentsInput struct {
-	Kind   string `json:"kind,omitempty" jsonschema:"enum=instances,enum=definitions" jsonschema_description:"Default instances: existing children in the caller's delegation scope. definitions lists types available for delegation."`
-	Cursor string `json:"cursor,omitempty" jsonschema:"maxLength=8192" jsonschema_description:"Opaque next_cursor from the same kind and caller scope."`
-	Limit  int    `json:"limit,omitempty" jsonschema:"minimum=1,maximum=100" jsonschema_description:"Default 20, maximum 100."`
-}
-
-type AgentSummary struct {
-	Ref            TaskRef           `json:"ref"`
-	ActiveRun      *agentRunSnapshot `json:"active_run,omitempty"`
-	LastSettledRun *agentRunSnapshot `json:"last_settled_run,omitempty"`
-	QueuedCount    int               `json:"queued_count"`
-}
-
-type AgentDefinition struct {
-	Agent                string `json:"agent"`
-	Description          string `json:"description"`
-	DescriptionTruncated bool   `json:"description_truncated"`
-}
-
-type ListAgentsOutput struct {
-	Kind        string            `json:"kind"`
-	Self        TaskRef           `json:"self,omitempty"`
-	Agents      []AgentSummary    `json:"agents,omitempty"`
-	Definitions []AgentDefinition `json:"definitions,omitempty"`
-	NextCursor  string            `json:"next_cursor,omitempty"`
-}
+type (
+	TaskRef struct {
+		Agent   string `json:"agent,omitempty" jsonschema_description:"Delegated Agent name returned by send delegate."`
+		Session string `json:"session,omitempty" jsonschema_description:"Child Session ID returned by send delegate."`
+		Run     string `json:"run,omitempty" jsonschema_description:"Child Run ID returned by send delegate."`
+	}
+	TaskRequest struct {
+		Agent          string `json:"agent,omitempty" jsonschema_description:"Optional stable delegated Agent name from list_agents definitions. Omit it to use the built-in general-purpose Agent."`
+		Prompt         string `json:"prompt,omitempty" jsonschema_description:"Self-contained goal, constraints, relevant references, expected output, and write scope."`
+		IdempotencyKey string `json:"idempotency_key,omitempty" jsonschema_description:"Stable retry identity; omit to derive it from this tool execution."`
+	}
+	Task struct {
+		Ref     TaskRef                    `json:"ref"`
+		Status  string                     `json:"status"`
+		Reason  string                     `json:"reason,omitempty"`
+		Output  string                     `json:"output,omitempty"`
+		Receipt *agentevent.CommandReceipt `json:"receipt,omitempty"`
+	}
+	TaskObservation struct {
+		Task       Task        `json:"task"`
+		Cursor     string      `json:"cursor,omitempty"`
+		Output     string      `json:"output,omitempty"`
+		Events     []TaskEvent `json:"events,omitempty"`
+		Incomplete bool        `json:"incomplete,omitempty"`
+	}
+	TaskWaitOutcome struct {
+		Task  *Task
+		Ready bool
+		Err   error
+	}
+	TaskEvent struct {
+		Cursor string           `json:"cursor,omitempty"`
+		Type   string           `json:"type"`
+		Run    string           `json:"run,omitempty"`
+		Text   string           `json:"text,omitempty"`
+		Tool   string           `json:"tool,omitempty"`
+		Event  agentevent.Event `json:"event"`
+	}
+	TaskAgentInfo struct {
+		Name        string `json:"name"`
+		Description string `json:"description"`
+	}
+	ListAgentsInput struct {
+		Kind   string `json:"kind,omitempty" jsonschema:"enum=instances,enum=definitions" jsonschema_description:"Default instances: existing children in the caller's delegation scope. definitions lists types available for delegation."`
+		Cursor string `json:"cursor,omitempty" jsonschema:"maxLength=8192" jsonschema_description:"Opaque next_cursor from the same kind and caller scope."`
+		Limit  int    `json:"limit,omitempty" jsonschema:"minimum=1,maximum=100" jsonschema_description:"Default 20, maximum 100."`
+	}
+	AgentSummary struct {
+		Ref            TaskRef           `json:"ref"`
+		ActiveRun      *agentRunSnapshot `json:"active_run,omitempty"`
+		LastSettledRun *agentRunSnapshot `json:"last_settled_run,omitempty"`
+		QueuedCount    int               `json:"queued_count"`
+	}
+	AgentDefinition struct {
+		Agent                string `json:"agent"`
+		Description          string `json:"description"`
+		DescriptionTruncated bool   `json:"description_truncated"`
+	}
+	ListAgentsOutput struct {
+		Kind        string            `json:"kind"`
+		Self        TaskRef           `json:"self,omitempty"`
+		Agents      []AgentSummary    `json:"agents,omitempty"`
+		Definitions []AgentDefinition `json:"definitions,omitempty"`
+		NextCursor  string            `json:"next_cursor,omitempty"`
+	}
+)
 
 func (o ListAgentsOutput) MarshalJSON() ([]byte, error) {
 	if o.Kind == "definitions" {
@@ -227,12 +218,6 @@ func Tasks(executor TaskExecutor) agenttool.Toolset {
 		if err != nil {
 			return nil, err
 		}
-		sendDesc := writeDescriptor()
-		sendDesc.Source, sendDesc.Capability = agenttool.ToolSourceOther, "delegation"
-		sendDesc.Execution, sendDesc.MutationScope = agenttool.ToolExecutionChild, agenttool.ToolMutationNone
-		sendDesc.PostCheck, sendDesc.Recovery = agenttool.ToolPostCheckNone, agenttool.ToolRecoveryReconcilable
-		sendDesc.Presentation = agenttool.UniformToolPresentation(agenttool.ToolPresentationDelegation)
-
 		waitSchema, err := batchToolSchema[taskWaitInput]("targets")
 		if err != nil {
 			return nil, err
@@ -244,14 +229,6 @@ func Tasks(executor TaskExecutor) agenttool.Toolset {
 		if err != nil {
 			return nil, err
 		}
-		waitDef := agenttool.ToolDefinition{Tool: waitTool, Descriptor: agenttool.ToolDescriptor{
-			Source: agenttool.ToolSourceOther, Capability: "delegation", Execution: agenttool.ToolExecutionInteractiveWait,
-			MutationScope: agenttool.ToolMutationNone, PostCheck: agenttool.ToolPostCheckNone, Recovery: agenttool.ToolRecoveryReadOnly,
-			ResultProjection: agentschema.ToolResultBoundedModelContext, ResultRetention: agentschema.ToolResultProtected,
-			Steering: agenttool.SteeringInterruptibleWait, MaxResultBytes: defaultResultBytes,
-			Presentation: agenttool.UniformToolPresentation(agenttool.ToolPresentationDelegation),
-		}}
-
 		listTool, err := agenttool.InferTool("list_agents", "Discover existing child Agent instances or available delegation definitions in this caller's authorized scope. Listing never starts or resumes work. Instances expose active and latest settled Run refs plus queue counts, not transcripts. Follow next_cursor with the same kind to continue.",
 			func(ctx context.Context, input ListAgentsInput) (agentschema.ToolResult, error) {
 				output, err := executor.ListAgents(ctx, input)
@@ -263,30 +240,38 @@ func Tasks(executor TaskExecutor) agenttool.Toolset {
 		if err != nil {
 			return nil, err
 		}
-		listDesc := readDescriptor()
-		listDesc.Source, listDesc.Capability = agenttool.ToolSourceOther, "delegation"
-		listDesc.ResultRecoveryKind = agentschema.ToolResultRecoveryRerun
-		listDesc.Presentation = agenttool.UniformToolPresentation(agenttool.ToolPresentationDelegation)
-
+		pres := agenttool.UniformToolPresentation(agenttool.ToolPresentationDelegation)
+		sendDesc := writeDescriptor(WithCapability("delegation"), WithPresentation(agenttool.ToolPresentationDelegation))
+		sendDesc.Source, sendDesc.Execution, sendDesc.MutationScope, sendDesc.PostCheck = agenttool.ToolSourceOther, agenttool.ToolExecutionChild, agenttool.ToolMutationNone, agenttool.ToolPostCheckNone
+		listDesc := readDescriptor(WithCapability("delegation"), WithPresentation(agenttool.ToolPresentationDelegation))
+		listDesc.Source, listDesc.ResultRecoveryKind = agenttool.ToolSourceOther, agentschema.ToolResultRecoveryRerun
 		return agenttool.StaticToolsIdentified(toolsetIdentity("tools.tasks", executor.Identity()),
-			agenttool.ToolDefinition{Tool: sendTool, Descriptor: sendDesc}, waitDef,
+			agenttool.ToolDefinition{Tool: sendTool, Descriptor: sendDesc},
+			agenttool.ToolDefinition{Tool: waitTool, Descriptor: agenttool.ToolDescriptor{
+				Source: agenttool.ToolSourceOther, Capability: "delegation", Execution: agenttool.ToolExecutionInteractiveWait,
+				MutationScope: agenttool.ToolMutationNone, PostCheck: agenttool.ToolPostCheckNone, Recovery: agenttool.ToolRecoveryReadOnly,
+				ResultProjection: agentschema.ToolResultBoundedModelContext, ResultRetention: agentschema.ToolResultProtected,
+				Steering: agenttool.SteeringInterruptibleWait, MaxResultBytes: defaultResultBytes, Presentation: pres,
+			}},
 			agenttool.ToolDefinition{Tool: listTool, Descriptor: listDesc})
 	})
 }
 
-func (item *sendItem) UnmarshalJSON(data []byte) error {
-	type plain sendItem
+func decodeStrictJSON(data []byte, target any) error {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
-	item.invalid = dec.Decode((*plain)(item))
+	return dec.Decode(target)
+}
+
+func (item *sendItem) UnmarshalJSON(data []byte) error {
+	type plain sendItem
+	item.invalid = decodeStrictJSON(data, (*plain)(item))
 	return nil
 }
 
 func (target *taskWaitTarget) UnmarshalJSON(data []byte) error {
 	type plain taskWaitTarget
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.DisallowUnknownFields()
-	target.invalid = dec.Decode((*plain)(target))
+	target.invalid = decodeStrictJSON(data, (*plain)(target))
 	return nil
 }
 
@@ -300,12 +285,13 @@ func (item sendItem) validate() error {
 	}
 	switch item.Action {
 	case "delegate":
-		if item.To != nil || item.Reason != nil {
+		if item.To != nil || item.Reason != nil || item.Message == nil {
 			return invalid("delegate accepts agent and message only")
 		}
 		if item.Agent != nil && validateTaskString("agent", *item.Agent, 256) != nil {
 			return invalid("agent is invalid")
 		}
+		return validateTaskString("message", *item.Message, 1<<20)
 	case "message", "followup", "steer", "interrupt", "resume", "abort":
 		if item.Agent != nil || item.To == nil {
 			return invalid("existing targets require to and do not accept agent")
@@ -324,7 +310,7 @@ func (item sendItem) validate() error {
 		return invalid("unsupported send action")
 	}
 	switch item.Action {
-	case "delegate", "message", "followup", "steer":
+	case "message", "followup", "steer":
 		if item.Message == nil || item.Reason != nil {
 			return invalid("this action requires message and does not accept reason")
 		}
@@ -352,11 +338,9 @@ func executeSend(ctx context.Context, executor TaskExecutor, index int, item sen
 	if id == "" {
 		id = taskActionCommandID(ctx, item.Action, index)
 	}
-	var (
-		task    Task
-		receipt agentevent.CommandReceipt
-		err     error
-	)
+	var task Task
+	var receipt agentevent.CommandReceipt
+	var err error
 	if item.To != nil {
 		task.Ref = *item.To
 	}
@@ -394,16 +378,16 @@ func executeSend(ctx context.Context, executor TaskExecutor, index int, item sen
 }
 
 func sendReceiptsFit(ctx context.Context, items []sendItem, limit int) bool {
-	reserved := len(`{"results":[]}`)
+	reserved, pad128 := len(`{"results":[]}`), strings.Repeat("x", 128)
 	for index, item := range items {
-		ref := TaskRef{Agent: DefaultTaskAgentName, Session: strings.Repeat("x", 128), Run: strings.Repeat("x", 128)}
+		ref := TaskRef{Agent: DefaultTaskAgentName, Session: pad128, Run: pad128}
 		if item.Agent != nil {
 			ref.Agent = *item.Agent
 		}
 		if item.To != nil {
 			ref = *item.To
 			if item.Action == "followup" {
-				ref.Run = strings.Repeat("x", 128)
+				ref.Run = pad128
 			}
 		}
 		id := strings.TrimSpace(item.IdempotencyKey)
@@ -411,9 +395,10 @@ func sendReceiptsFit(ctx context.Context, items []sendItem, limit int) bool {
 			id = taskActionCommandID(ctx, item.Action, index)
 		}
 		if id == "" {
-			id = strings.Repeat("x", 128)
+			id = pad128
 		}
-		res := sendResult{Index: index, Outcome: "accepted", Ref: &ref, Status: "waiting_input",
+		res := sendResult{
+			Index: index, Outcome: "accepted", Ref: &ref, Status: "waiting_input",
 			Receipt: &agentReceipt{CommandID: id, Cursor: "18446744073709551615"},
 			Error:   &agentToolError{Code: "idempotency_conflict", Message: strings.Repeat("\x00", maxAgentErrorBytes)},
 		}
@@ -433,7 +418,7 @@ func awaitAgents(ctx context.Context, executor TaskExecutor, input taskWaitInput
 	if input.TimeoutMS != nil {
 		timeout = *input.TimeoutMS
 	}
-	if len(input.Targets) < 1 || len(input.Targets) > 32 || timeout < 0 || timeout > 60000 || input.Until != "" && input.Until != "any" && input.Until != "all" {
+	if len(input.Targets) < 1 || len(input.Targets) > 32 || timeout < 0 || timeout > 60000 || (input.Until != "" && input.Until != "any" && input.Until != "all") {
 		return agentFailure(fmt.Errorf("%w: await requires 1..32 targets, any/all, and timeout_ms in 0..60000", ErrTaskInvalidInput))
 	}
 	report := awaitReport{Reason: "error", Results: make([]awaitResult, len(input.Targets))}
@@ -475,25 +460,23 @@ func awaitAgents(ctx context.Context, executor TaskExecutor, input taskWaitInput
 		if len(outcomes) != len(pending) && err == nil {
 			err = errors.New("executor returned an incomplete wait result")
 		}
-		nextRefs, nextIndices := []TaskRef{}, []int{}
+		var nextRefs []TaskRef
+		var nextIndices []int
 		for offset, ref := range pending {
 			i := indices[offset]
-			if offset >= len(outcomes) {
+			switch {
+			case offset >= len(outcomes):
 				report.Results[i] = awaitResult{Index: i, Outcome: "error", Error: agentError(err)}
-				continue
-			}
-			out := outcomes[offset]
-			if out.Err != nil {
-				report.Results[i] = awaitResult{Index: i, Outcome: "error", Error: agentError(out.Err)}
-				continue
-			}
-			if out.Task == nil {
+			case outcomes[offset].Err != nil:
+				report.Results[i] = awaitResult{Index: i, Outcome: "error", Error: agentError(outcomes[offset].Err)}
+			case outcomes[offset].Task == nil:
 				report.Results[i] = awaitResult{Index: i, Outcome: "error", Error: agentError(errors.New("executor returned no Run snapshot"))}
-				continue
-			}
-			report.Results[i] = awaitObserved(i, *out.Task, out.Ready)
-			if !out.Ready {
-				nextRefs, nextIndices = append(nextRefs, ref), append(nextIndices, i)
+			default:
+				out := outcomes[offset]
+				report.Results[i] = awaitObserved(i, *out.Task, out.Ready)
+				if !out.Ready {
+					nextRefs, nextIndices = append(nextRefs, ref), append(nextIndices, i)
+				}
 			}
 		}
 		report.Reason = awaitReason(report.Results, input.Until)
@@ -614,13 +597,7 @@ func agentFailure(err error) (agentschema.ToolResult, error) {
 }
 
 func boundAgentText(text string, limit int) (string, bool) {
-	if len(text) <= limit {
-		return text, false
-	}
-	for limit > 0 && !utf8.RuneStart(text[limit]) {
-		limit--
-	}
-	return text[:limit], true
+	return truncateUTF8(text, limit), len(text) > limit
 }
 
 func validateTaskRef(ref TaskRef) error {
@@ -654,9 +631,8 @@ func validateTaskString(name, value string, maxBytes int) error {
 }
 
 func taskActionCommandID(ctx context.Context, action string, index int) string {
-	executionID := agentexecution.CurrentToolExecutionID(ctx)
-	if executionID == "" {
-		return ""
+	if id := agentexecution.CurrentToolExecutionID(ctx); id != "" {
+		return fmt.Sprintf("%s:%s:%d", id, strings.TrimSpace(action), index)
 	}
-	return fmt.Sprintf("%s:%s:%d", executionID, strings.TrimSpace(action), index)
+	return ""
 }

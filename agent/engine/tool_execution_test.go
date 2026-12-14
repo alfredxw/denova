@@ -97,8 +97,8 @@ func TestToolSchedulerParallelismBarriersAndOrdering(t *testing.T) {
 		model := testkit.NewScriptedModel(testkit.TextStep("done"))
 		for _, tc := range []struct{ in, want int }{{0, 8}, {-1, 8}, {1, 1}, {65, 64}} {
 			loop, err := newModelToolLoop(t.Context(), loopConfig{Model: model, ToolParallelism: tc.in})
-			if err != nil || loop.toolParallelism != tc.want {
-				t.Fatalf("in=%d got=%d want=%d err=%v", tc.in, loop.toolParallelism, tc.want, err)
+			if err != nil || loop.ToolParallelism != tc.want {
+				t.Fatalf("in=%d got=%d want=%d err=%v", tc.in, loop.ToolParallelism, tc.want, err)
 			}
 		}
 	})
@@ -262,19 +262,16 @@ func TestToolSteeringAndDurabilityBarriers(t *testing.T) {
 		ctrl := newLoopCancellation()
 		done := runTestLoopAsync(t, t.Context(), loopConfig{Model: model, Tools: tools, ToolParallelism: 1}, nil, ctrl, nil)
 		<-started
-		ctrl.request(cancelAfterTools, 0)
+		ctrl.request(cancelAfterTools)
 		close(rel)
 		rec := <-done
 		var cancelErr *cancelError
-		if !errors.As(rec.err, &cancelErr) || cancelErr.Info.Mode&cancelAfterTools == 0 || ran.Load() != 1 || len(rec.toolMessages) != 3 {
+		if !errors.As(rec.err, &cancelErr) || cancelErr.mode&cancelAfterTools == 0 || ran.Load() != 1 || len(rec.toolMessages) != 3 {
 			t.Fatalf("err=%v ran=%d msgs=%d", rec.err, ran.Load(), len(rec.toolMessages))
 		}
 		if rec.toolMessages[1].msg.ToolResult.SyntheticReason != agentschema.ToolSyntheticSteeringBeforeStart ||
 			rec.toolMessages[2].msg.ToolResult.SyntheticReason != agentschema.ToolSyntheticSteeringBeforeStart {
 			t.Fatalf("skipped reasons = %#v", rec.toolMessages)
-		}
-		if ctrl.wait() != nil {
-			t.Fatal("unexpected wait err")
 		}
 	})
 
@@ -305,7 +302,7 @@ func TestToolSteeringAndDurabilityBarriers(t *testing.T) {
 		done := runTestLoopAsync(t, t.Context(), loopConfig{Model: model, Tools: tools}, nil, ctrl, notifyOnToolFinished("wait", waitDone))
 		recvStart(t, starts)
 		recvStart(t, starts)
-		ctrl.request(cancelAfterTools, 0)
+		ctrl.request(cancelAfterTools)
 		<-waitDone
 		if writeCalls.Load() != 0 {
 			t.Fatal("exclusive stage crossed barrier")
@@ -318,7 +315,6 @@ func TestToolSteeringAndDurabilityBarriers(t *testing.T) {
 			rec.toolMessages[2].msg.ToolResult.SyntheticReason != agentschema.ToolSyntheticSteeringBeforeStart {
 			t.Fatalf("results = %#v", rec.toolMessages)
 		}
-		_ = ctrl.wait()
 	})
 
 	t.Run("durability control error waits started stage and pairs unstarted calls", func(t *testing.T) {

@@ -15,27 +15,27 @@ import (
 	agenttool "github.com/alfredxw/denova/agent/tool"
 )
 
-type LocalWorkspace struct {
-	root              string
-	rootIdentity      os.FileInfo
-	ripgrepExecutable string
-	limits            WorkspaceLimits
-}
-
-type WorkspaceOptions struct {
-	Root              string
-	RipgrepExecutable string
-	Limits            WorkspaceLimits
-}
-
-type WorkspaceLimits struct {
-	MaxResultBytes        int
-	MaxResultEntries      int
-	DefaultReadLines      int
-	DefaultDirectoryDepth int
-	DefaultDirectoryItems int
-	MaxDirectoryDepth     int
-}
+type (
+	LocalWorkspace struct {
+		root              string
+		rootIdentity      os.FileInfo
+		ripgrepExecutable string
+		limits            WorkspaceLimits
+	}
+	WorkspaceOptions struct {
+		Root              string
+		RipgrepExecutable string
+		Limits            WorkspaceLimits
+	}
+	WorkspaceLimits struct {
+		MaxResultBytes        int
+		MaxResultEntries      int
+		DefaultReadLines      int
+		DefaultDirectoryDepth int
+		DefaultDirectoryItems int
+		MaxDirectoryDepth     int
+	}
+)
 
 func OpenWorkspace(root string) (*LocalWorkspace, error) {
 	return OpenWorkspaceWithOptions(WorkspaceOptions{Root: root})
@@ -99,25 +99,18 @@ func (w *LocalWorkspace) Limits() WorkspaceLimits {
 }
 
 func normalizeWorkspaceLimits(l WorkspaceLimits) WorkspaceLimits {
-	if l.MaxResultBytes <= 0 {
-		l.MaxResultBytes = defaultResultBytes
+	def := func(v *int, d int) {
+		if *v <= 0 {
+			*v = d
+		}
 	}
-	if l.MaxResultEntries <= 0 {
-		l.MaxResultEntries = defaultResultEntries
-	}
-	if l.DefaultReadLines <= 0 {
-		l.DefaultReadLines = defaultReadLines
-	}
+	def(&l.MaxResultBytes, defaultResultBytes)
+	def(&l.MaxResultEntries, defaultResultEntries)
+	def(&l.DefaultReadLines, defaultReadLines)
+	def(&l.DefaultDirectoryDepth, defaultDirectoryDepth)
+	def(&l.DefaultDirectoryItems, defaultDirectoryItems)
+	def(&l.MaxDirectoryDepth, defaultMaxDirectoryDepth)
 	l.DefaultReadLines = min(l.DefaultReadLines, l.MaxResultEntries)
-	if l.DefaultDirectoryDepth <= 0 {
-		l.DefaultDirectoryDepth = defaultDirectoryDepth
-	}
-	if l.DefaultDirectoryItems <= 0 {
-		l.DefaultDirectoryItems = defaultDirectoryItems
-	}
-	if l.MaxDirectoryDepth <= 0 {
-		l.MaxDirectoryDepth = defaultMaxDirectoryDepth
-	}
 	l.DefaultDirectoryDepth = min(l.DefaultDirectoryDepth, l.MaxDirectoryDepth)
 	l.DefaultDirectoryItems = min(l.DefaultDirectoryItems, l.MaxResultEntries)
 	return l
@@ -151,46 +144,35 @@ func (w *LocalWorkspace) verifyRootIdentity() error {
 	return root.Close()
 }
 
-func (w *LocalWorkspace) relative(input string, allowRoot bool) (string, error) {
+func (w *LocalWorkspace) stat(input string, allowRoot bool) (string, os.FileInfo, error) {
 	if w == nil || w.root == "" {
-		return "", errors.New("workspace is not configured")
+		return "", nil, errors.New("workspace is not configured")
 	}
 	if input = strings.TrimSpace(input); input == "" {
-		return "", errors.New("workspace path is required")
+		return "", nil, errors.New("workspace path is required")
 	}
-	var rel string
-	if filepath.IsAbs(input) {
-		var err error
-		if rel, err = filepath.Rel(w.root, filepath.Clean(input)); err != nil {
-			return "", fmt.Errorf("resolve workspace-relative path: %w", err)
-		}
-	} else {
-		rel = filepath.Clean(filepath.FromSlash(input))
+	target := filepath.FromSlash(input)
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(w.root, target)
 	}
-	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
-		return "", fmt.Errorf("path is outside the active workspace: %s", input)
+	rel, inside := relativeInside(w.root, target)
+	if !inside {
+		return "", nil, fmt.Errorf("path is outside the active workspace: %s", input)
 	}
 	if rel == "." && !allowRoot {
-		return "", errors.New("path must identify an item inside the active workspace")
+		return "", nil, errors.New("path must identify an item inside the active workspace")
 	}
-	return filepath.ToSlash(rel), nil
-}
-
-func (w *LocalWorkspace) stat(input string, allowRoot bool) (string, os.FileInfo, error) {
-	rel, err := w.relative(input, allowRoot)
-	if err != nil {
-		return "", nil, err
-	}
+	relSlash := filepath.ToSlash(rel)
 	root, err := w.openRoot()
 	if err != nil {
 		return "", nil, err
 	}
 	defer root.Close()
-	info, err := root.Stat(filepath.FromSlash(rel))
+	info, err := root.Stat(filepath.FromSlash(relSlash))
 	if err != nil {
-		return "", nil, fmt.Errorf("inspect workspace path %s: %w", rel, err)
+		return "", nil, fmt.Errorf("inspect workspace path %s: %w", relSlash, err)
 	}
-	return rel, info, nil
+	return relSlash, info, nil
 }
 
 func validateExecutable(input string) (string, error) {
@@ -220,22 +202,20 @@ const (
 	FilesystemScopeExternal FilesystemScope = "external"
 )
 
-type FilesystemReadGrant struct {
-	Path      string `json:"path"`
-	Recursive bool   `json:"recursive,omitempty"`
-}
-
-type FilesystemReadPlan struct {
-	External []FilesystemReadGrant `json:"external,omitempty"`
-}
-
-type resolvedReadPath struct {
-	absolute string
-	display  string
-	relative string
-	scope    FilesystemScope
-	info     os.FileInfo
-}
+type (
+	FilesystemReadGrant struct {
+		Path      string `json:"path"`
+		Recursive bool   `json:"recursive,omitempty"`
+	}
+	FilesystemReadPlan struct {
+		External []FilesystemReadGrant `json:"external,omitempty"`
+	}
+	resolvedReadPath struct {
+		absolute, display, relative string
+		scope                       FilesystemScope
+		info                        os.FileInfo
+	}
+)
 
 func (w *LocalWorkspace) resolveReadPath(input string, allowProjectRoot bool) (resolvedReadPath, error) {
 	if w == nil || w.root == "" {
@@ -275,7 +255,8 @@ func (w *LocalWorkspace) resolveReadPath(input string, allowProjectRoot bool) (r
 		if err := w.verifyRootIdentity(); err != nil {
 			return resolvedReadPath{}, err
 		}
-		return resolvedReadPath{absolute: canonical, display: filepath.ToSlash(rel), relative: filepath.ToSlash(rel), scope: FilesystemScopeProject, info: info}, nil
+		relSlash := filepath.ToSlash(rel)
+		return resolvedReadPath{absolute: canonical, display: relSlash, relative: relSlash, scope: FilesystemScopeProject, info: info}, nil
 	}
 	return resolvedReadPath{absolute: canonical, display: filepath.ToSlash(canonical), scope: FilesystemScopeExternal, info: info}, nil
 }
@@ -290,11 +271,8 @@ func relativeInside(root, target string) (string, bool) {
 
 func isAbsoluteFilesystemPath(value string) bool {
 	value = strings.TrimSpace(value)
-	if filepath.IsAbs(filepath.FromSlash(value)) || strings.HasPrefix(value, "/") || strings.HasPrefix(value, `\\`) {
-		return true
-	}
-	return len(value) >= 3 && ((value[0] >= 'a' && value[0] <= 'z') || (value[0] >= 'A' && value[0] <= 'Z')) &&
-		value[1] == ':' && (value[2] == '/' || value[2] == '\\')
+	return filepath.IsAbs(filepath.FromSlash(value)) || strings.HasPrefix(value, "/") || strings.HasPrefix(value, `\\`) ||
+		(len(value) >= 3 && ((value[0] >= 'a' && value[0] <= 'z') || (value[0] >= 'A' && value[0] <= 'Z')) && value[1] == ':' && (value[2] == '/' || value[2] == '\\'))
 }
 
 func readGrant(target resolvedReadPath) FilesystemReadGrant {
@@ -354,9 +332,7 @@ func PlanFilesystemRead(projectRoot, toolName, arguments string) (FilesystemRead
 	}
 	switch strings.ToLower(strings.TrimSpace(toolName)) {
 	case "read":
-		var in struct {
-			Path string `json:"path"`
-		}
+		var in struct{ Path string `json:"path"` }
 		if err := json.Unmarshal([]byte(arguments), &in); err != nil {
 			return FilesystemReadPlan{}, true, fmt.Errorf("decode read access: %w", err)
 		}
@@ -364,13 +340,10 @@ func PlanFilesystemRead(projectRoot, toolName, arguments string) (FilesystemRead
 			return FilesystemReadPlan{}, false, nil
 		}
 		target, err := w.resolveReadPath(in.Path, true)
-		if err != nil {
+		if err != nil || target.scope != FilesystemScopeExternal {
 			return FilesystemReadPlan{}, true, err
 		}
-		if target.scope == FilesystemScopeExternal {
-			return FilesystemReadPlan{External: []FilesystemReadGrant{readGrant(target)}}, true, nil
-		}
-		return FilesystemReadPlan{}, true, nil
+		return FilesystemReadPlan{External: []FilesystemReadGrant{readGrant(target)}}, true, nil
 	case "glob":
 		var in globInput
 		if err := json.Unmarshal([]byte(arguments), &in); err != nil {
@@ -392,17 +365,6 @@ func PlanFilesystemRead(projectRoot, toolName, arguments string) (FilesystemRead
 
 // --- Workspace write & edit tools ---
 
-type WriteRequest struct {
-	Path    string
-	Content string
-}
-
-type EditReplacement struct {
-	OldString  string
-	NewString  string
-	ReplaceAll bool
-}
-
 type EditOperation string
 
 const (
@@ -410,18 +372,24 @@ const (
 	EditOperationDelete  EditOperation = "delete"
 )
 
-type EditRequest struct {
-	Path             string
-	Operation        EditOperation
-	Edits            []EditReplacement
-	IgnoredEditCount int
-}
-
-type MutationAdapter interface {
-	Identity() agentschema.CapabilityIdentity
-	Write(context.Context, WriteRequest) (agentschema.ToolResult, error)
-	Edit(context.Context, EditRequest) (agentschema.ToolResult, error)
-}
+type (
+	WriteRequest    struct{ Path, Content string }
+	EditReplacement struct {
+		OldString, NewString string
+		ReplaceAll           bool
+	}
+	EditRequest struct {
+		Path             string
+		Operation        EditOperation
+		Edits            []EditReplacement
+		IgnoredEditCount int
+	}
+	MutationAdapter interface {
+		Identity() agentschema.CapabilityIdentity
+		Write(context.Context, WriteRequest) (agentschema.ToolResult, error)
+		Edit(context.Context, EditRequest) (agentschema.ToolResult, error)
+	}
+)
 
 type writeInput struct {
 	Path    string `json:"path" jsonschema:"maxLength=4096" jsonschema_description:"Project-relative path, or absolute path inside the current Project, of the file to create or completely replace. Emit this field before content."`
@@ -436,14 +404,14 @@ func Write(adapter MutationAdapter, options ...DefinitionOption) (agenttool.Tool
 		return agenttool.ToolDefinition{}, err
 	}
 	tool, err := agenttool.InferTool("write", "Create or completely replace one workspace file through the configured mutation adapter. Use edit for localized changes.", func(ctx context.Context, input writeInput) (agentschema.ToolResult, error) {
-		path := strings.TrimSpace(input.Path)
-		if path == "" {
+		p := strings.TrimSpace(input.Path)
+		if p == "" {
 			return agentschema.ToolResult{}, errors.New("write path is required")
 		}
 		if len(input.Content) > maxMutationFileBytes {
 			return agentschema.ToolResult{}, fmt.Errorf("write content exceeds the %d-byte mutation limit", maxMutationFileBytes)
 		}
-		res, err := adapter.Write(ctx, WriteRequest{Path: path, Content: input.Content})
+		res, err := adapter.Write(ctx, WriteRequest{Path: p, Content: input.Content})
 		if err == nil && res.Status == "" {
 			res.Status = agentschema.ToolResultSuccess
 		}
@@ -452,17 +420,18 @@ func Write(adapter MutationAdapter, options ...DefinitionOption) (agenttool.Tool
 	return agenttool.ToolDefinition{Tool: tool, Descriptor: writeDescriptor(options...), ImplementationIdentity: toolsetIdentity("tools.write", adapter.Identity())}, err
 }
 
-type editInput struct {
-	Path      string           `json:"path" jsonschema:"maxLength=4096" jsonschema_description:"Project-relative path, or absolute path inside the current Project, of the single file to edit or delete. Emit this field before operation or edits."`
-	Operation EditOperation    `json:"operation,omitempty" jsonschema:"enum=replace,enum=delete" jsonschema_description:"Optional operation. Omit for replace. Explicit delete takes precedence over edits."`
-	Edits     []editEntryInput `json:"edits,omitempty" jsonschema:"minItems=1,maxItems=256" jsonschema_description:"Required for replace: non-overlapping exact replacements evaluated against the same original file snapshot and committed together. When operation=delete, supplied edits are ignored and reported in the successful result."`
-}
-
-type editEntryInput struct {
-	OldString  string `json:"old_string" jsonschema:"maxLength=4194304" jsonschema_description:"Exact non-empty text to replace in the original file snapshot."`
-	NewString  string `json:"new_string" jsonschema:"maxLength=4194304" jsonschema_description:"Replacement text; an empty string deletes the matched text."`
-	ReplaceAll bool   `json:"replace_all,omitempty" jsonschema_description:"Replace every exact occurrence in the original snapshot; otherwise old_string must match exactly once."`
-}
+type (
+	editInput struct {
+		Path      string           `json:"path" jsonschema:"maxLength=4096" jsonschema_description:"Project-relative path, or absolute path inside the current Project, of the single file to edit or delete. Emit this field before operation or edits."`
+		Operation EditOperation    `json:"operation,omitempty" jsonschema:"enum=replace,enum=delete" jsonschema_description:"Optional operation. Omit for replace. Explicit delete takes precedence over edits."`
+		Edits     []editEntryInput `json:"edits,omitempty" jsonschema:"minItems=1,maxItems=256" jsonschema_description:"Required for replace: non-overlapping exact replacements evaluated against the same original file snapshot and committed together. When operation=delete, supplied edits are ignored and reported in the successful result."`
+	}
+	editEntryInput struct {
+		OldString  string `json:"old_string" jsonschema:"maxLength=4194304" jsonschema_description:"Exact non-empty text to replace in the original file snapshot."`
+		NewString  string `json:"new_string" jsonschema:"maxLength=4194304" jsonschema_description:"Replacement text; an empty string deletes the matched text."`
+		ReplaceAll bool   `json:"replace_all,omitempty" jsonschema_description:"Replace every exact occurrence in the original snapshot; otherwise old_string must match exactly once."`
+	}
+)
 
 func Edit(adapter MutationAdapter, options ...DefinitionOption) (agenttool.ToolDefinition, error) {
 	if adapter == nil {
@@ -472,20 +441,16 @@ func Edit(adapter MutationAdapter, options ...DefinitionOption) (agenttool.ToolD
 		return agenttool.ToolDefinition{}, err
 	}
 	tool, err := agenttool.InferTool("edit", "Replace text in or delete one workspace file as one atomic, reviewable change. Omit operation for ordinary replacement and provide edits. Explicit operation=delete takes precedence: the file is deleted, supplied edits are ignored, and the successful result reports that normalization. For replacement, every edits item is matched against the same current file snapshot, not against earlier replacements in the list. Without replace_all, old_string must occur exactly once. All ranges must be non-overlapping; if any item is invalid, the file is not changed. The file may have changed since an earlier read as long as every old_string still matches the current content exactly as required.", func(ctx context.Context, input editInput) (agentschema.ToolResult, error) {
-		path := strings.TrimSpace(input.Path)
-		if path == "" {
+		p := strings.TrimSpace(input.Path)
+		if p == "" {
 			return agentschema.ToolResult{}, errors.New("edit path is required")
 		}
-		op := EditOperation(strings.TrimSpace(string(input.Operation)))
-		ignored := 0
+		op, ignored := EditOperation(strings.TrimSpace(string(input.Operation))), 0
 		switch op {
 		case "", EditOperationReplace:
 			op = EditOperationReplace
-			if len(input.Edits) == 0 {
-				return agentschema.ToolResult{}, errors.New("edit replace requires at least one edits item")
-			}
-			if len(input.Edits) > maxMutationEdits {
-				return agentschema.ToolResult{}, fmt.Errorf("edit exceeds the %d-item mutation limit", maxMutationEdits)
+			if len(input.Edits) == 0 || len(input.Edits) > maxMutationEdits {
+				return agentschema.ToolResult{}, fmt.Errorf("edit replace requires 1..%d edits items", maxMutationEdits)
 			}
 		case EditOperationDelete:
 			ignored, input.Edits = len(input.Edits), nil
@@ -496,7 +461,7 @@ func Edit(adapter MutationAdapter, options ...DefinitionOption) (agenttool.ToolD
 		for i, e := range input.Edits {
 			reps[i] = EditReplacement{OldString: e.OldString, NewString: e.NewString, ReplaceAll: e.ReplaceAll}
 		}
-		res, err := adapter.Edit(ctx, EditRequest{Path: path, Operation: op, Edits: reps, IgnoredEditCount: ignored})
+		res, err := adapter.Edit(ctx, EditRequest{Path: p, Operation: op, Edits: reps, IgnoredEditCount: ignored})
 		if err == nil && res.Status == "" {
 			res.Status = agentschema.ToolResultSuccess
 		}

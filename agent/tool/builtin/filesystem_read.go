@@ -30,46 +30,36 @@ const (
 	filesystemDirectoryReadBatch = 256
 )
 
-type ReadResult struct {
-	Path           string
-	Kind           string
-	Content        string
-	Attachments    []agentschema.Attachment
-	Artifacts      []agentschema.ToolArtifactRef
-	Offset         int
-	ByteOffset     int
-	Limit          int
-	Total          int
-	Truncated      bool
-	NextOffset     int
-	NextByteOffset int
-	Unit           string
-}
-
-type ReadMatcher func(context.Context, string) (bool, error)
-
-type ReadAdapter interface {
-	Identity() agentschema.CapabilityIdentity
-	Name() string
-	Parameters() *jsonschema.Schema
-	Match(context.Context, string) (bool, error)
-	Read(context.Context, string) (ReadResult, error)
-}
-
-type typedReadAdapter[T any] struct {
-	identity   agentschema.CapabilityIdentity
-	name       string
-	parameters *jsonschema.Schema
-	match      ReadMatcher
-	invoke     func(context.Context, T) (ReadResult, error)
-}
+type (
+	ReadResult struct {
+		Path, Kind, Content, Unit                                      string
+		Attachments                                                    []agentschema.Attachment
+		Artifacts                                                      []agentschema.ToolArtifactRef
+		Offset, ByteOffset, Limit, Total, NextOffset, NextByteOffset   int
+		Truncated                                                      bool
+	}
+	ReadMatcher func(context.Context, string) (bool, error)
+	ReadAdapter interface {
+		Identity() agentschema.CapabilityIdentity
+		Name() string
+		Parameters() *jsonschema.Schema
+		Match(context.Context, string) (bool, error)
+		Read(context.Context, string) (ReadResult, error)
+	}
+	typedReadAdapter[T any] struct {
+		identity   agentschema.CapabilityIdentity
+		name       string
+		parameters *jsonschema.Schema
+		match      ReadMatcher
+		invoke     func(context.Context, T) (ReadResult, error)
+	}
+)
 
 func NewReadAdapter[T any](identity agentschema.CapabilityIdentity, name string, match ReadMatcher, invoke func(context.Context, T) (ReadResult, error)) (ReadAdapter, error) {
 	if err := validateAdapterIdentity("read Adapter", identity); err != nil {
 		return nil, err
 	}
-	name = strings.TrimSpace(name)
-	if name == "" || match == nil || invoke == nil {
+	if name = strings.TrimSpace(name); name == "" || match == nil || invoke == nil {
 		return nil, fmt.Errorf("read adapter %q requires name, matcher, and implementation", name)
 	}
 	schema, err := reflectedToolSchema[T]()
@@ -140,8 +130,7 @@ func newReadTool(adapters []ReadAdapter, maxResultBytes int) (*readTool, error) 
 	if len(adapters) == 0 {
 		return nil, errors.New("read requires at least one adapter")
 	}
-	seen := make(map[string]struct{}, len(adapters))
-	selected, names := make([]ReadAdapter, 0, len(adapters)), make([]string, 0, len(adapters))
+	seen, names := make(map[string]struct{}, len(adapters)), make([]string, 0, len(adapters))
 	for _, a := range adapters {
 		if a == nil {
 			return nil, errors.New("read adapter is nil")
@@ -160,15 +149,15 @@ func newReadTool(adapters []ReadAdapter, maxResultBytes int) (*readTool, error) 
 			return nil, fmt.Errorf("read adapter %q has no parameter schema", name)
 		}
 		seen[name] = struct{}{}
-		selected, names = append(selected, a), append(names, name)
+		names = append(names, name)
 	}
-	schema, err := readAdapterSchema(selected)
+	schema, err := readAdapterSchema(adapters)
 	if err != nil {
 		return nil, err
 	}
 	sort.Strings(names)
 	return &readTool{
-		adapters: selected, schema: schema, maxResultBytes: maxResultBytes,
+		adapters: append([]ReadAdapter(nil), adapters...), schema: schema, maxResultBytes: maxResultBytes,
 		desc: "Read one bounded resource using the parameters supported by its registered adapter. HTTP(S) URLs are not supported; use web_fetch. Available adapters: " + strings.Join(names, ", ") + ".",
 	}, nil
 }
@@ -188,12 +177,15 @@ func (t *readTool) Run(ctx context.Context, args string, _ ...agenttool.ToolOpti
 	if args, err = agenttool.NormalizeToolArguments(info, args); err != nil {
 		return agentschema.ToolResult{}, fmt.Errorf("decode read arguments: %w", err)
 	}
-	resourcePath, err := readPathArgument(args)
-	if err != nil {
-		return agentschema.ToolResult{}, err
+	var pathIn struct{ Path string `json:"path"` }
+	if err := json.Unmarshal([]byte(args), &pathIn); err != nil {
+		return agentschema.ToolResult{}, fmt.Errorf("decode read path: %w", err)
 	}
-	lower := strings.ToLower(resourcePath)
-	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+	resourcePath := strings.TrimSpace(pathIn.Path)
+	if resourcePath == "" {
+		return agentschema.ToolResult{}, errors.New("read path is required")
+	}
+	if lower := strings.ToLower(resourcePath); strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
 		return agentschema.ToolResult{}, errors.New("read does not support HTTP(S) resources; use web_fetch")
 	}
 	var matched ReadAdapter
@@ -243,11 +235,33 @@ func (t *readTool) Run(ctx context.Context, args string, _ ...agenttool.ToolOpti
 	return projectReadResult(res, t.maxResultBytes)
 }
 
+type readEnvelope struct {
+	Schema string `json:"schema"`
+	Status string `json:"status"`
+	Source struct {
+		Kind string `json:"kind"`
+		Path string `json:"path"`
+	} `json:"source"`
+	Limits struct {
+		Offset         int    `json:"offset,omitempty"`
+		ByteOffset     int    `json:"byte_offset,omitempty"`
+		Returned       int    `json:"returned,omitempty"`
+		Total          int    `json:"total,omitempty"`
+		Truncated      bool   `json:"truncated"`
+		NextOffset     int    `json:"next_offset,omitempty"`
+		NextByteOffset int    `json:"next_byte_offset,omitempty"`
+		Unit           string `json:"unit,omitempty"`
+	} `json:"limits"`
+	Recovery *resultRecovery `json:"recovery,omitempty"`
+}
+
 func projectReadNotFound(resourcePath, kind string, cause error, maxResultBytes int) agentschema.ToolResult {
 	diag := strings.ToValidUTF8(cause.Error(), "\uFFFD")
 	modelContent := diag
 	var details json.RawMessage
-	if enc, err := json.Marshal(readEnvelope{Schema: "resource.read.v1", Status: "not_found", Source: readSource{Kind: kind, Path: resourcePath}}); err == nil {
+	env := readEnvelope{Schema: "resource.read.v1", Status: "not_found"}
+	env.Source.Kind, env.Source.Path = kind, resourcePath
+	if enc, err := json.Marshal(env); err == nil {
 		details = enc
 		if cand := string(enc) + "\n" + diag; maxResultBytes <= 0 || len(cand) <= maxResultBytes {
 			modelContent = cand
@@ -262,8 +276,22 @@ func projectReadNotFound(resourcePath, kind string, cause error, maxResultBytes 
 	return agentschema.ToolResult{ModelContent: modelContent, DisplayContent: modelContent, Details: details, Status: agentschema.ToolResultSuccess}
 }
 
-func encodeReadToolResult(projected ReadResult, content string) (agentschema.ToolResult, error) {
-	enc, err := json.Marshal(readResultEnvelope(projected))
+func encodeReadToolResult(r ReadResult, content string) (agentschema.ToolResult, error) {
+	env := readEnvelope{Schema: "resource.read.v1", Status: "success"}
+	env.Source.Kind, env.Source.Path = r.Kind, r.Path
+	env.Limits.Offset, env.Limits.ByteOffset, env.Limits.Returned, env.Limits.Total = r.Offset, r.ByteOffset, r.Limit, r.Total
+	env.Limits.Truncated, env.Limits.NextOffset, env.Limits.NextByteOffset, env.Limits.Unit = r.Truncated, r.NextOffset, r.NextByteOffset, r.Unit
+	if r.Truncated {
+		env.Status = "partial"
+		sug := "Narrow the resource path or requested limit."
+		if r.NextOffset > 0 && r.NextByteOffset > 0 {
+			sug = fmt.Sprintf("Continue with offset=%d and byte_offset=%d.", r.NextOffset, r.NextByteOffset)
+		} else if r.NextOffset > 0 {
+			sug = fmt.Sprintf("Continue with offset=%d.", r.NextOffset)
+		}
+		env.Recovery = &resultRecovery{Retryable: true, Suggestion: sug}
+	}
+	enc, err := json.Marshal(env)
 	if err != nil {
 		return agentschema.ToolResult{}, fmt.Errorf("serialize read result: %w", err)
 	}
@@ -271,11 +299,17 @@ func encodeReadToolResult(projected ReadResult, content string) (agentschema.Too
 	if content != "" {
 		mc += "\n" + content
 	}
-	return agentschema.ToolResult{ModelContent: mc, DisplayContent: mc, Details: enc, Attachments: projected.Attachments, Artifacts: projected.Artifacts, Status: agentschema.ToolResultSuccess}, nil
+	return agentschema.ToolResult{ModelContent: mc, DisplayContent: mc, Details: enc, Attachments: r.Attachments, Artifacts: r.Artifacts, Status: agentschema.ToolResultSuccess}, nil
 }
 
 func projectReadResult(result ReadResult, maxResultBytes int) (agentschema.ToolResult, error) {
-	lines := splitResultLines(result.Content)
+	var lines []string
+	if result.Content != "" {
+		lines = strings.SplitAfter(result.Content, "\n")
+		if lines[len(lines)-1] == "" {
+			lines = lines[:len(lines)-1]
+		}
+	}
 	returned := result.Limit
 	if returned <= 0 || returned > len(lines) {
 		returned = len(lines)
@@ -311,10 +345,7 @@ func projectReadLineFragment(result ReadResult, line string, maxResultBytes int)
 	var best agentschema.ToolResult
 	for low <= high {
 		probe := low + (high-low)/2
-		mid := probe
-		for mid > 0 && !utf8.ValidString(line[:mid]) {
-			mid--
-		}
+		mid := len(truncateUTF8(line, probe))
 		if mid == 0 {
 			low = probe + 1
 			continue
@@ -335,62 +366,6 @@ func projectReadLineFragment(result ReadResult, line string, maxResultBytes int)
 		return agentschema.ToolResult{}, fmt.Errorf("read result metadata leaves no room for a UTF-8 line fragment within the %d-byte result limit", maxResultBytes)
 	}
 	return best, nil
-}
-
-func splitResultLines(content string) []string {
-	if content == "" {
-		return nil
-	}
-	lines := strings.SplitAfter(content, "\n")
-	if lines[len(lines)-1] == "" {
-		lines = lines[:len(lines)-1]
-	}
-	return lines
-}
-
-type readSource struct {
-	Kind string `json:"kind"`
-	Path string `json:"path"`
-}
-type readLimits struct {
-	Offset         int    `json:"offset,omitempty"`
-	ByteOffset     int    `json:"byte_offset,omitempty"`
-	Returned       int    `json:"returned,omitempty"`
-	Total          int    `json:"total,omitempty"`
-	Truncated      bool   `json:"truncated"`
-	NextOffset     int    `json:"next_offset,omitempty"`
-	NextByteOffset int    `json:"next_byte_offset,omitempty"`
-	Unit           string `json:"unit,omitempty"`
-}
-type readRecovery struct {
-	Retryable  bool   `json:"retryable"`
-	Suggestion string `json:"suggestion"`
-}
-type readEnvelope struct {
-	Schema   string        `json:"schema"`
-	Status   string        `json:"status"`
-	Source   readSource    `json:"source"`
-	Limits   readLimits    `json:"limits"`
-	Recovery *readRecovery `json:"recovery,omitempty"`
-}
-
-func readResultEnvelope(r ReadResult) readEnvelope {
-	status, rec := "success", (*readRecovery)(nil)
-	if r.Truncated {
-		status = "partial"
-		sug := "Narrow the resource path or requested limit."
-		if r.NextOffset > 0 && r.NextByteOffset > 0 {
-			sug = fmt.Sprintf("Continue with offset=%d and byte_offset=%d.", r.NextOffset, r.NextByteOffset)
-		} else if r.NextOffset > 0 {
-			sug = fmt.Sprintf("Continue with offset=%d.", r.NextOffset)
-		}
-		rec = &readRecovery{Retryable: true, Suggestion: sug}
-	}
-	return readEnvelope{
-		Schema: "resource.read.v1", Status: status, Source: readSource{Kind: r.Kind, Path: r.Path},
-		Limits: readLimits{Offset: r.Offset, ByteOffset: r.ByteOffset, Returned: r.Limit, Total: r.Total, Truncated: r.Truncated, NextOffset: r.NextOffset, NextByteOffset: r.NextByteOffset, Unit: r.Unit},
-		Recovery: rec,
-	}
 }
 
 func readAdapterSchema(adapters []ReadAdapter) (*jsonschema.Schema, error) {
@@ -416,9 +391,15 @@ func readAdapterSchema(adapters []ReadAdapter) (*jsonschema.Schema, error) {
 			req[k] = true
 		}
 		for p := s.Properties.Oldest(); p != nil; p = p.Next() {
-			enc, err := canonicalReadPropertySchema(p.Value)
-			if err != nil {
-				return nil, fmt.Errorf("canonicalize read adapter %q parameter %q: %w", a.Name(), p.Key, err)
+			enc := "null"
+			if p.Value != nil {
+				cp := *p.Value
+				cp.Title, cp.Description = "", ""
+				b, err := json.Marshal(&cp)
+				if err != nil {
+					return nil, fmt.Errorf("canonicalize read adapter %q parameter %q: %w", a.Name(), p.Key, err)
+				}
+				enc = string(b)
 			}
 			c, exists := contracts[p.Key]
 			if exists && (c.schema != enc || c.required != req[p.Key]) {
@@ -451,27 +432,6 @@ func readAdapterSchema(adapters []ReadAdapter) (*jsonschema.Schema, error) {
 		}
 	}
 	return merged, nil
-}
-
-func canonicalReadPropertySchema(s *jsonschema.Schema) (string, error) {
-	if s == nil {
-		return "null", nil
-	}
-	cp := *s
-	cp.Title, cp.Description = "", ""
-	enc, err := json.Marshal(&cp)
-	return string(enc), err
-}
-
-func readPathArgument(args string) (string, error) {
-	var in struct{ Path string `json:"path"` }
-	if err := json.Unmarshal([]byte(args), &in); err != nil {
-		return "", fmt.Errorf("decode read path: %w", err)
-	}
-	if in.Path = strings.TrimSpace(in.Path); in.Path == "" {
-		return "", errors.New("read path is required")
-	}
-	return in.Path, nil
 }
 
 // --- LocalFileAdapter, DirectoryAdapter, Image reading & Directory scan ---
@@ -565,19 +525,23 @@ func readLocalImage(ctx context.Context, tgt resolvedReadPath, f *os.File) (Read
 	if err != nil {
 		return ReadResult{}, fmt.Errorf("begin image snapshot: %w", err)
 	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = w.Abort()
+		}
+	}()
 	if _, err := w.Write(data); err != nil {
-		_ = w.Abort()
 		return ReadResult{}, fmt.Errorf("write image snapshot: %w", err)
 	}
 	if err := contextError(ctx); err != nil {
-		_ = w.Abort()
 		return ReadResult{}, err
 	}
 	ref, err := w.Commit()
 	if err != nil {
-		_ = w.Abort()
 		return ReadResult{}, fmt.Errorf("commit image snapshot: %w", err)
 	}
+	committed = true
 	ref.EstimatedTokens = 0
 	rtPath, err := resolver.ResolveToolArtifactPath(ctx, ref.ReadablePath)
 	if err != nil {
@@ -729,8 +693,7 @@ func readFilesystemDirectory(ctx context.Context, root *os.Root, dir string, bud
 		}
 		batch, rerr := f.ReadDir(filesystemDirectoryReadBatch)
 		if len(batch) > 0 {
-			budget.entries += len(batch)
-			if budget.entries > maxFilesystemScanEntries {
+			if budget.entries += len(batch); budget.entries > maxFilesystemScanEntries {
 				return nil, fmt.Errorf("filesystem directory scan exceeds %d entries; narrow the path", maxFilesystemScanEntries)
 			}
 			entries = append(entries, batch...)
@@ -747,9 +710,9 @@ func readFilesystemDirectory(ctx context.Context, root *os.Root, dir string, bud
 }
 
 type readWindowSelection struct {
-	content                                string
-	returned, nextOffset, nextByteOffset   int
-	truncated                              bool
+	content                              string
+	returned, nextOffset, nextByteOffset int
+	truncated                            bool
 }
 
 func selectReadWindow(ctx context.Context, src io.Reader, offset, byteOffset, limit, maxBytes int) (readWindowSelection, error) {
@@ -777,10 +740,7 @@ func selectReadWindow(ctx context.Context, src io.Reader, offset, byteOffset, li
 				}
 				if len(vis) > maxBytes-selected.Len()-cur.Len() {
 					combined := cur.String() + string(vis)
-					pref := min(maxBytes-selected.Len(), len(combined))
-					for pref > 0 && !utf8.ValidString(combined[:pref]) {
-						pref--
-					}
+					pref := len(truncateUTF8(combined, min(maxBytes-selected.Len(), len(combined))))
 					if pref == 0 && selLines > 0 {
 						return readWindowSelection{content: selected.String(), returned: selLines, truncated: true, nextOffset: line}, nil
 					}
@@ -842,10 +802,7 @@ func hasResourceScheme(v string) bool {
 	if sep <= 0 {
 		return false
 	}
-	for _, ch := range v[:sep] {
-		if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '+' || ch == '-' || ch == '.') {
-			return false
-		}
-	}
-	return true
+	return strings.IndexFunc(v[:sep], func(ch rune) bool {
+		return !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '+' || ch == '-' || ch == '.')
+	}) < 0
 }

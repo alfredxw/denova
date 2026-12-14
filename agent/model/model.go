@@ -23,6 +23,7 @@ type (
 	RetryDecision     = agentretry.RetryDecision
 	RetryConfig       = agentretry.RetryConfig
 	ModelOutputAction = agentretry.ModelOutputAction
+	ToolChoice        string
 )
 
 const (
@@ -33,22 +34,16 @@ const (
 	RetryAgain          = agentretry.RetryAgain
 	ModelOutputAccept   = agentretry.ModelOutputAccept
 	ModelOutputRepair   = agentretry.ModelOutputRepair
+
+	ToolChoiceForbidden ToolChoice = "forbidden"
+	ToolChoiceAllowed   ToolChoice = "allowed"
+	ToolChoiceForced    ToolChoice = "forced"
 )
 
 func TransientRetry(ctx context.Context, attempt RetryContext) RetryDecision {
 	return agentretry.TransientRetry(ctx, attempt)
 }
 
-// ToolChoice controls whether a model may emit tool calls.
-type ToolChoice string
-
-const (
-	ToolChoiceForbidden ToolChoice = "forbidden"
-	ToolChoiceAllowed   ToolChoice = "allowed"
-	ToolChoiceForced    ToolChoice = "forced"
-)
-
-// Options contains provider-neutral per-call model options.
 type Options struct {
 	Tools               []*agentschema.ToolInfo
 	MaxTokens           *int
@@ -58,7 +53,6 @@ type Options struct {
 	CachePrefixMessages int
 }
 
-// ModelOption immutably describes one per-call model setting.
 type ModelOption struct{ apply func(*Options) }
 
 func WithTools(tools []*agentschema.ToolInfo) ModelOption {
@@ -71,9 +65,7 @@ func WithTools(tools []*agentschema.ToolInfo) ModelOption {
 
 func WithoutTools() ModelOption {
 	return ModelOption{apply: func(o *Options) {
-		o.Tools = []*agentschema.ToolInfo{}
-		o.ToolChoice = nil
-		o.AllowedToolNames = nil
+		o.Tools, o.ToolChoice, o.AllowedToolNames = []*agentschema.ToolInfo{}, nil, nil
 	}}
 }
 
@@ -100,37 +92,33 @@ func WithCachePrefixMessages(count int) ModelOption {
 	return ModelOption{apply: func(o *Options) { o.CachePrefixMessages = count }}
 }
 
+func clonePtr[T any](p *T) *T {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
 func GetCommonOptions(base *Options, opts ...ModelOption) *Options {
-	result := cloneModelOptions(base)
-	for _, option := range opts {
-		if option.apply != nil {
-			option.apply(result)
+	result := &Options{}
+	if base != nil {
+		*result = *base
+		result.Tools = agentschema.CloneToolInfos(base.Tools)
+		result.AllowedToolNames = append([]string(nil), base.AllowedToolNames...)
+		result.MaxTokens = clonePtr(base.MaxTokens)
+		result.ToolChoice = clonePtr(base.ToolChoice)
+	}
+	for _, opt := range opts {
+		if opt.apply != nil {
+			opt.apply(result)
 		}
 	}
 	return result
 }
 
-func cloneModelOptions(options *Options) *Options {
-	if options == nil {
-		return &Options{}
-	}
-	clone := *options
-	clone.Tools = agentschema.CloneToolInfos(options.Tools)
-	clone.AllowedToolNames = append([]string(nil), options.AllowedToolNames...)
-	if options.MaxTokens != nil {
-		v := *options.MaxTokens
-		clone.MaxTokens = &v
-	}
-	if options.ToolChoice != nil {
-		v := *options.ToolChoice
-		clone.ToolChoice = &v
-	}
-	return &clone
-}
-
 type sessionKeyContextKey struct{}
 
-// ContextWithSessionKey binds the stable conversation identity used for provider cache routing.
 func ContextWithSessionKey(ctx context.Context, sessionKey string) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
@@ -161,43 +149,38 @@ func BindContextSessionKey(ctx context.Context, base *Options, opts ...ModelOpti
 	return result
 }
 
-// BaseChatModel is the complete provider-neutral model seam.
 type BaseChatModel interface {
 	Generate(ctx context.Context, input []*agentschema.Message, opts ...ModelOption) (*agentschema.Message, error)
 	Stream(ctx context.Context, input []*agentschema.Message, opts ...ModelOption) (*agentstream.StreamReader[*agentschema.Message], error)
 }
 
-// DefinitionModel is a declarative model with a stable identity after Definition initialization.
 type DefinitionModel interface {
 	BaseChatModel
 	ModelIdentity() agentschema.CapabilityIdentity
 }
 
-// ToolCallingChatModel can derive an immutable model with bound tools.
 type ToolCallingChatModel interface {
 	BaseChatModel
 	WithTools(tools []*agentschema.ToolInfo) (ToolCallingChatModel, error)
 }
 
-// ConcatMessageStream drains and strictly merges a message stream.
 func ConcatMessageStream(stream *agentstream.StreamReader[*agentschema.Message]) (*agentschema.Message, error) {
 	defer stream.Close()
 	assembler := agentschema.NewMessageAssembler()
 	for {
-		message, err := stream.Recv()
+		msg, err := stream.Recv()
 		if errors.Is(err, io.EOF) {
 			return assembler.Message()
 		}
 		if err != nil {
 			return nil, err
 		}
-		if err := assembler.Append(message); err != nil {
+		if err := assembler.Append(msg); err != nil {
 			return nil, err
 		}
 	}
 }
 
-// ModelFinishReasonClass is the provider-neutral meaning of a raw finish reason.
 type ModelFinishReasonClass string
 
 const (
@@ -255,12 +238,10 @@ func IsModelIncompleteTerminalReason(reason string) bool {
 	case agentschema.ModelOutputTruncatedReason, agentschema.ModelContextWindowExceededReason,
 		agentschema.ModelOutputFilteredReason, agentschema.ModelOutputIncompleteReason:
 		return true
-	default:
-		return false
 	}
+	return false
 }
 
-// ModelCall is the final provider-neutral request before adapter invocation.
 type ModelCall struct {
 	Model     BaseChatModel
 	Messages  []*agentschema.Message
@@ -268,7 +249,6 @@ type ModelCall struct {
 	Streaming bool
 }
 
-// ModelRequestSnapshot is an immutable side-fork handle over one final model call.
 type ModelRequestSnapshot struct {
 	model                BaseChatModel
 	modelIdentity        agentschema.CapabilityIdentity
@@ -279,7 +259,6 @@ type ModelRequestSnapshot struct {
 	stablePrefixMessages int
 }
 
-// SnapshotMetadata carries runtime-verified request provenance.
 type SnapshotMetadata struct {
 	ModelIdentity        agentschema.CapabilityIdentity
 	InputEstimator       InputEstimator
@@ -294,11 +273,10 @@ func CaptureModelRequest(call *ModelCall, metadata SnapshotMetadata) *ModelReque
 	if call == nil {
 		return nil
 	}
-	identity := metadata.ModelIdentity
+	identity, estimator := metadata.ModelIdentity, metadata.InputEstimator
 	if m, ok := call.Model.(DefinitionModel); ok {
 		identity = m.ModelIdentity()
 	}
-	estimator := metadata.InputEstimator
 	if m, ok := call.Model.(ModelInputEstimator); ok {
 		estimator = m.InputEstimator()
 	}
@@ -359,8 +337,7 @@ func (s *ModelRequestSnapshot) Append(messages ...*agentschema.Message) *ModelRe
 	if s == nil {
 		return nil
 	}
-	appended := append(agentschema.CloneMessages(s.messages), agentschema.CloneMessages(messages)...)
-	return s.clone(appended, append([]ModelOption(nil), s.options...), s.StablePrefixMessages())
+	return s.clone(append(agentschema.CloneMessages(s.messages), agentschema.CloneMessages(messages)...), append([]ModelOption(nil), s.options...), s.StablePrefixMessages())
 }
 
 func (s *ModelRequestSnapshot) WithMessages(messages []*agentschema.Message) *ModelRequestSnapshot {
@@ -374,8 +351,7 @@ func (s *ModelRequestSnapshot) WithOptions(options ...ModelOption) *ModelRequest
 	if s == nil {
 		return nil
 	}
-	opts := append(append([]ModelOption(nil), s.options...), options...)
-	return s.clone(agentschema.CloneMessages(s.messages), opts, s.StablePrefixMessages())
+	return s.clone(agentschema.CloneMessages(s.messages), append(append([]ModelOption(nil), s.options...), options...), s.StablePrefixMessages())
 }
 
 func (s *ModelRequestSnapshot) Generate(ctx context.Context) (*agentschema.Message, error) {
@@ -392,15 +368,14 @@ func (s *ModelRequestSnapshot) Stream(ctx context.Context) (*agentstream.StreamR
 	return s.model.Stream(ctx, agentschema.CloneMessages(s.messages), s.options...)
 }
 
-// Complete executes one buffered side call with bounded retry.
 func (s *ModelRequestSnapshot) Complete(ctx context.Context, maximum int, retry *agentretry.RetryConfig) (*agentschema.Message, error) {
 	if s == nil || s.model == nil {
 		return nil, errors.New("model request snapshot is unavailable")
 	}
 	return agentretry.ExecuteModelAttempts(ctx, maximum, retry, func(int) (agentretry.ModelAttemptResult, error) {
-		result := agentretry.ModelAttemptResult{OutputState: agentretry.ModelOutputNone, Review: agentretry.ModelOutputAccept}
+		res := agentretry.ModelAttemptResult{OutputState: agentretry.ModelOutputNone, Review: agentretry.ModelOutputAccept}
 		if !s.Streaming() {
-			result.Message, result.Failure = agentasync.AwaitContextCall(ctx, func() (*agentschema.Message, error) { return s.Generate(ctx) }, nil, nil)
+			res.Message, res.Failure = agentasync.AwaitContextCall(ctx, func() (*agentschema.Message, error) { return s.Generate(ctx) }, nil, nil)
 		} else {
 			stream, err := agentasync.AwaitContextCall(ctx, func() (*agentstream.StreamReader[*agentschema.Message], error) { return s.Stream(ctx) }, nil, func(sr *agentstream.StreamReader[*agentschema.Message]) {
 				if sr != nil {
@@ -408,11 +383,11 @@ func (s *ModelRequestSnapshot) Complete(ctx context.Context, maximum int, retry 
 				}
 			})
 			if err != nil {
-				result.Failure = err
-				return result, nil
+				res.Failure = err
+				return res, nil
 			}
 			if stream == nil {
-				return result, errors.New("model side call returned a nil stream")
+				return res, errors.New("model side call returned a nil stream")
 			}
 			defer func() {
 				if ctx.Err() == nil {
@@ -425,30 +400,29 @@ func (s *ModelRequestSnapshot) Complete(ctx context.Context, maximum int, retry 
 			for {
 				chunk, err := agentasync.AwaitContextCall(ctx, stream.Recv, stream.Close, nil)
 				if errors.Is(err, io.EOF) {
-					result.Message, result.Failure = assembler.Message()
+					res.Message, res.Failure = assembler.Message()
 					break
 				}
 				if err != nil {
-					result.Failure = err
+					res.Failure = err
 					break
 				}
-				result.OutputState = agentretry.ModelOutputPartial
+				res.OutputState = agentretry.ModelOutputPartial
 				if err := assembler.Append(chunk); err != nil {
-					return result, err
+					return res, err
 				}
 			}
 		}
-		if result.Failure == nil {
-			if result.Message == nil {
-				return result, errors.New("model side call returned no response")
+		if res.Failure == nil {
+			if res.Message == nil {
+				return res, errors.New("model side call returned no response")
 			}
-			result.OutputState = agentretry.ModelOutputComplete
+			res.OutputState = agentretry.ModelOutputComplete
 		}
-		return result, nil
+		return res, nil
 	}, nil)
 }
 
-// ModelRequestInspection is a detached, non-executable view of a request assembled by Session.Inspect.
 type ModelRequestInspection struct {
 	Messages             []*agentschema.Message
 	Options              Options
@@ -472,14 +446,12 @@ func InspectModelRequest(snapshot *ModelRequestSnapshot) ModelRequestInspection 
 	}
 }
 
-// ModelOutput is a detached response and request snapshot for business review.
 type ModelOutput struct {
 	Attempt int
 	Message *agentschema.Message
 	Request *ModelRequestSnapshot
 }
 
-// ModelOutputReview permits only acceptance or bounded, attributed feedback.
 type ModelOutputReview struct {
 	Action   agentretry.ModelOutputAction
 	Feedback []agentschema.ContextFragment
@@ -488,7 +460,6 @@ type ModelOutputReview struct {
 
 const modelFeedbackMaxBytes = 64 * 1024
 
-// ModelFeedbackMessages renders bounded, attributed model feedback.
 func ModelFeedbackMessages(fragments []agentschema.ContextFragment) ([]*agentschema.Message, error) {
 	var messages []*agentschema.Message
 	total := 0
@@ -496,8 +467,7 @@ func ModelFeedbackMessages(fragments []agentschema.ContextFragment) ([]*agentsch
 		if f.Source == "" || f.Purpose == "" || f.HardLimit <= 0 {
 			return nil, errors.New("model output feedback requires source, purpose, and a positive hard limit")
 		}
-		total += len(f.Content)
-		if len(f.Content) > f.HardLimit || total > modelFeedbackMaxBytes {
+		if total += len(f.Content); len(f.Content) > f.HardLimit || total > modelFeedbackMaxBytes {
 			return nil, errors.New("model output feedback exceeds its byte limit")
 		}
 		role := f.Role
@@ -512,8 +482,6 @@ func ModelFeedbackMessages(fragments []agentschema.ContextFragment) ([]*agentsch
 	return messages, nil
 }
 
-// LatestPromptUsage returns the most recent assistant message's observed prompt
-// tokens, matching input estimate, and cached tokens for snap's model identity.
 func LatestPromptUsage(snap *ModelRequestSnapshot) (prompt, est, cached int) {
 	if snap == nil {
 		return 0, 0, 0

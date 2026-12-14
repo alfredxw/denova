@@ -13,9 +13,7 @@ import (
 type PanicError = agentasync.PanicError
 
 var (
-	// ErrNoValue tells a converting stream to drop the current item.
-	ErrNoValue = errors.New("no value")
-	// ErrRecvAfterClosed reports use of a reader after Close.
+	ErrNoValue         = errors.New("no value")
 	ErrRecvAfterClosed = errors.New("recv after stream closed")
 )
 
@@ -33,90 +31,66 @@ type pipeState[T any] struct {
 	readerClosed bool
 }
 
-func newPipeState[T any](capacity int) *pipeState[T] {
-	state := &pipeState[T]{capacity: capacity}
-	if capacity == 0 {
-		// A one-element handoff preserves the useful behavior of an unbuffered
-		// pipe without holding locks across a sender/receiver rendezvous.
-		state.capacity = 1
+func (s *pipeState[T]) send(value T, err error) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for s.capacity >= 0 && len(s.items) >= s.capacity && !s.readerClosed && !s.writerClosed {
+		s.changed.Wait()
 	}
-	state.changed = sync.NewCond(&state.mu)
-	return state
-}
-
-func (state *pipeState[T]) send(value T, err error) bool {
-	state.mu.Lock()
-	defer state.mu.Unlock()
-	for state.capacity >= 0 && len(state.items) >= state.capacity && !state.readerClosed && !state.writerClosed {
-		state.changed.Wait()
-	}
-	if state.readerClosed || state.writerClosed {
+	if s.readerClosed || s.writerClosed {
 		return true
 	}
-	state.items = append(state.items, streamItem[T]{value: value, err: err})
-	state.changed.Broadcast()
+	s.items = append(s.items, streamItem[T]{value: value, err: err})
+	s.changed.Broadcast()
 	return false
 }
 
-func (state *pipeState[T]) recv() (T, error) {
-	state.mu.Lock()
-	defer state.mu.Unlock()
-	for len(state.items) == 0 && !state.writerClosed && !state.readerClosed {
-		state.changed.Wait()
+func (s *pipeState[T]) recv() (T, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for len(s.items) == 0 && !s.writerClosed && !s.readerClosed {
+		s.changed.Wait()
 	}
 	var zero T
-	if state.readerClosed {
+	if s.readerClosed {
 		return zero, ErrRecvAfterClosed
 	}
-	if len(state.items) == 0 {
+	if len(s.items) == 0 {
 		return zero, io.EOF
 	}
-	item := state.items[0]
-	var empty streamItem[T]
-	state.items[0] = empty
-	state.items = state.items[1:]
-	state.changed.Broadcast()
+	item := s.items[0]
+	s.items[0] = streamItem[T]{}
+	s.items = s.items[1:]
+	s.changed.Broadcast()
 	return item.value, item.err
 }
 
-func (state *pipeState[T]) closeWriter() {
-	state.mu.Lock()
-	state.writerClosed = true
-	state.changed.Broadcast()
-	state.mu.Unlock()
+func (s *pipeState[T]) close(reader bool) {
+	s.mu.Lock()
+	if reader {
+		s.readerClosed, s.items = true, nil
+	} else {
+		s.writerClosed = true
+	}
+	s.changed.Broadcast()
+	s.mu.Unlock()
 }
 
-func (state *pipeState[T]) closeReader() {
-	state.mu.Lock()
-	state.readerClosed = true
-	state.items = nil
-	state.changed.Broadcast()
-	state.mu.Unlock()
-}
-
-// StreamWriter is the producer half of a Pipe.
 type StreamWriter[T any] struct {
 	state *pipeState[T]
 	once  sync.Once
 }
 
-// Send appends a value/error pair. It returns true when the stream is closed.
-func (writer *StreamWriter[T]) Send(value T, err error) bool {
-	if writer == nil || writer.state == nil {
-		return true
-	}
-	return writer.state.send(value, err)
+func (w *StreamWriter[T]) Send(value T, err error) bool {
+	return w == nil || w.state == nil || w.state.send(value, err)
 }
 
-// Close marks the producer complete. It is idempotent.
-func (writer *StreamWriter[T]) Close() {
-	if writer == nil || writer.state == nil {
-		return
+func (w *StreamWriter[T]) Close() {
+	if w != nil && w.state != nil {
+		w.once.Do(func() { w.state.close(false) })
 	}
-	writer.once.Do(writer.state.closeWriter)
 }
 
-// StreamReader is a read-once stream. Call Close when abandoning it early.
 type StreamReader[T any] struct {
 	recvFn  func() (T, error)
 	closeFn func()
@@ -124,63 +98,57 @@ type StreamReader[T any] struct {
 	closed  bool
 }
 
-// Recv returns the next value, stream error, or io.EOF.
-func (reader *StreamReader[T]) Recv() (T, error) {
-	reader.mu.Lock()
-	closed := reader.closed
-	reader.mu.Unlock()
+func (r *StreamReader[T]) Recv() (T, error) {
+	r.mu.Lock()
+	closed := r.closed
+	r.mu.Unlock()
 	if closed {
 		var zero T
 		return zero, ErrRecvAfterClosed
 	}
-	return reader.recvFn()
+	return r.recvFn()
 }
 
-// Close releases the reader and unblocks a connected writer.
-func (reader *StreamReader[T]) Close() {
-	if reader == nil {
+func (r *StreamReader[T]) Close() {
+	if r == nil {
 		return
 	}
-	reader.mu.Lock()
-	if reader.closed {
-		reader.mu.Unlock()
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
 		return
 	}
-	reader.closed = true
-	reader.mu.Unlock()
-	if reader.closeFn != nil {
-		reader.closeFn()
+	r.closed = true
+	r.mu.Unlock()
+	if r.closeFn != nil {
+		r.closeFn()
 	}
 }
 
-// Pipe creates a stream. A negative capacity selects an unbounded buffer.
 func Pipe[T any](capacity int) (*StreamReader[T], *StreamWriter[T]) {
-	state := newPipeState[T](capacity)
-	return &StreamReader[T]{recvFn: state.recv, closeFn: state.closeReader}, &StreamWriter[T]{state: state}
-}
-
-type arrayReader[T any] struct {
-	mu     sync.Mutex
-	values []T
-	index  int
-}
-
-func (reader *arrayReader[T]) recv() (T, error) {
-	reader.mu.Lock()
-	defer reader.mu.Unlock()
-	if reader.index >= len(reader.values) {
-		var zero T
-		return zero, io.EOF
+	if capacity == 0 {
+		capacity = 1
 	}
-	value := reader.values[reader.index]
-	reader.index++
-	return value, nil
+	s := &pipeState[T]{capacity: capacity}
+	s.changed = sync.NewCond(&s.mu)
+	return &StreamReader[T]{recvFn: s.recv, closeFn: func() { s.close(true) }}, &StreamWriter[T]{state: s}
 }
 
-// StreamReaderFromArray returns a reader over a snapshot of values.
 func StreamReaderFromArray[T any](values []T) *StreamReader[T] {
-	array := &arrayReader[T]{values: append([]T(nil), values...)}
-	return &StreamReader[T]{recvFn: array.recv}
+	snap := append([]T(nil), values...)
+	var mu sync.Mutex
+	idx := 0
+	return &StreamReader[T]{recvFn: func() (T, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if idx >= len(snap) {
+			var zero T
+			return zero, io.EOF
+		}
+		v := snap[idx]
+		idx++
+		return v, nil
+	}}
 }
 
 type convertOptions struct {
@@ -188,25 +156,16 @@ type convertOptions struct {
 	onEOF      func() (any, error)
 }
 
-// ConvertOption configures StreamReaderWithConvert.
 type ConvertOption func(*convertOptions)
 
-// WithErrWrapper transforms upstream stream errors. Returning nil drops the
-// error and continues reading.
 func WithErrWrapper(wrapper func(error) error) ConvertOption {
-	return func(options *convertOptions) {
-		options.errWrapper = wrapper
-	}
+	return func(o *convertOptions) { o.errWrapper = wrapper }
 }
 
-// WithOnEOF injects one final value or error when the source reaches EOF.
 func WithOnEOF(callback func() (any, error)) ConvertOption {
-	return func(options *convertOptions) {
-		options.onEOF = callback
-	}
+	return func(o *convertOptions) { o.onEOF = callback }
 }
 
-// StreamReaderWithConvert maps and optionally filters a stream.
 func StreamReaderWithConvert[T, D any](source *StreamReader[T], convert func(T) (D, error), opts ...ConvertOption) *StreamReader[D] {
 	options := &convertOptions{}
 	for _, opt := range opts {
@@ -216,36 +175,35 @@ func StreamReaderWithConvert[T, D any](source *StreamReader[T], convert func(T) 
 	}
 	var mu sync.Mutex
 	eofHandled := false
-	recv := func() (D, error) {
+	return &StreamReader[D]{closeFn: source.Close, recvFn: func() (D, error) {
 		for {
 			value, err := source.Recv()
 			if err != nil {
 				var zero D
 				if errors.Is(err, io.EOF) {
 					mu.Lock()
-					if options.onEOF != nil && !eofHandled {
-						eofHandled = true
-						callback := options.onEOF
+					cb := options.onEOF
+					if cb == nil || eofHandled {
 						mu.Unlock()
-						finalValue, finalErr := callback()
-						if errors.Is(finalErr, io.EOF) {
-							return zero, io.EOF
-						}
-						if finalValue == nil {
-							return zero, finalErr
-						}
-						converted, ok := finalValue.(D)
-						if !ok {
-							return zero, fmt.Errorf("stream onEOF returned %T, want destination type", finalValue)
-						}
-						return converted, finalErr
+						return zero, io.EOF
 					}
+					eofHandled = true
 					mu.Unlock()
-					return zero, io.EOF
+					finalVal, finalErr := cb()
+					if errors.Is(finalErr, io.EOF) {
+						return zero, io.EOF
+					}
+					if finalVal == nil {
+						return zero, finalErr
+					}
+					converted, ok := finalVal.(D)
+					if !ok {
+						return zero, fmt.Errorf("stream onEOF returned %T, want destination type", finalVal)
+					}
+					return converted, finalErr
 				}
 				if options.errWrapper != nil {
-					err = options.errWrapper(err)
-					if err == nil {
+					if err = options.errWrapper(err); err == nil {
 						continue
 					}
 				}
@@ -257,6 +215,5 @@ func StreamReaderWithConvert[T, D any](source *StreamReader[T], convert func(T) 
 			}
 			return converted, err
 		}
-	}
-	return &StreamReader[D]{recvFn: recv, closeFn: source.Close}
+	}}
 }

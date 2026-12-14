@@ -105,19 +105,6 @@ type InteractionResolution struct {
 	Cancelled  bool                `json:"cancelled,omitempty"`
 }
 
-type askResolutionContract struct {
-	ID         string
-	Questions  []askResolutionQuestion
-	AllowOther bool
-}
-
-type askResolutionQuestion struct {
-	ID            string
-	OptionValues  []string
-	Multiple      bool
-	AllowFreeText bool
-}
-
 type InteractionPolicy interface {
 	Identity() agentschema.CapabilityIdentity
 	ValidateRequest(context.Context, InteractionRequest) error
@@ -147,30 +134,11 @@ func (standardInteractionPolicy) ValidateRequest(_ context.Context, req Interact
 	}
 	switch req.Kind {
 	case InteractionAsk:
-		if req.Permission != nil || len(req.Questions) < 1 || len(req.Questions) > 3 {
+		if req.Permission != nil {
 			return errors.New("ask Interaction requires one to three questions")
 		}
-		if err := validateAskContract(askContractFromRequest(req)); err != nil {
+		if err := validateAskStructure(req, true); err != nil {
 			return err
-		}
-		for i, q := range req.Questions {
-			if strings.TrimSpace(q.Prompt) == "" {
-				return fmt.Errorf("Interaction question %d: prompt is required", i)
-			}
-			if len(q.Prompt) > maxInteractionQuestionTextBytes {
-				return fmt.Errorf("Interaction question %d: prompt exceeds %d bytes", i, maxInteractionQuestionTextBytes)
-			}
-			for _, o := range q.Options {
-				if strings.TrimSpace(o.Label) == "" {
-					return fmt.Errorf("Interaction question %d: option %q label is required", i, o.Value)
-				}
-				if o.Description != "" && strings.TrimSpace(o.Description) == "" {
-					return fmt.Errorf("Interaction question %d: option %q description cannot be blank", i, o.Value)
-				}
-				if len(o.Label)+len(o.Description) > maxInteractionOptionTextBytes {
-					return fmt.Errorf("Interaction question %d: option %q text exceeds %d bytes", i, o.Value, maxInteractionOptionTextBytes)
-				}
-			}
 		}
 		encoded, err := json.Marshal(req.Questions)
 		if err != nil {
@@ -212,15 +180,15 @@ func (standardInteractionPolicy) ValidateRequest(_ context.Context, req Interact
 	return nil
 }
 
-func validateAskContract(c askResolutionContract) error {
-	if err := validateInteractionStableID("Interaction Request ID", c.ID); err != nil {
+func validateAskStructure(req InteractionRequest, checkText bool) error {
+	if err := validateInteractionStableID("Interaction Request ID", req.ID); err != nil {
 		return err
 	}
-	if len(c.Questions) < 1 || len(c.Questions) > 3 {
+	if len(req.Questions) < 1 || len(req.Questions) > 3 {
 		return errors.New("ask Interaction requires one to three questions")
 	}
-	seenQ := make(map[string]struct{}, len(c.Questions))
-	for i, q := range c.Questions {
+	seenQ := make(map[string]struct{}, len(req.Questions))
+	for i, q := range req.Questions {
 		if err := validateInteractionStableID("ID", q.ID); err != nil {
 			return fmt.Errorf("Interaction question %d: %w", i, err)
 		}
@@ -228,27 +196,46 @@ func validateAskContract(c askResolutionContract) error {
 			return fmt.Errorf("Interaction question %q is duplicated", q.ID)
 		}
 		seenQ[q.ID] = struct{}{}
-		if len(q.OptionValues) == 0 {
+		if checkText {
+			if strings.TrimSpace(q.Prompt) == "" {
+				return fmt.Errorf("Interaction question %d: prompt is required", i)
+			}
+			if len(q.Prompt) > maxInteractionQuestionTextBytes {
+				return fmt.Errorf("Interaction question %d: prompt exceeds %d bytes", i, maxInteractionQuestionTextBytes)
+			}
+		}
+		if len(q.Options) == 0 {
 			if !q.AllowFreeText || q.Multiple {
 				return fmt.Errorf("free-text question %q must allow text and cannot be multi-select", q.ID)
 			}
 			continue
 		}
-		if len(q.OptionValues) < 2 || len(q.OptionValues) > maxInteractionChoiceOptions {
+		if len(q.Options) < 2 || len(q.Options) > maxInteractionChoiceOptions {
 			return fmt.Errorf("choice question %q requires two to four options", q.ID)
 		}
-		seenO := make(map[string]struct{}, len(q.OptionValues))
-		for _, val := range q.OptionValues {
-			if err := validateInteractionStableID("option value", val); err != nil {
+		seenO := make(map[string]struct{}, len(q.Options))
+		for _, o := range q.Options {
+			if err := validateInteractionStableID("option value", o.Value); err != nil {
 				return fmt.Errorf("Interaction question %q: %w", q.ID, err)
 			}
-			if strings.EqualFold(val, "other") {
-				return fmt.Errorf("option value %q is reserved for the host-provided Other choice", val)
+			if strings.EqualFold(o.Value, "other") {
+				return fmt.Errorf("option value %q is reserved for the host-provided Other choice", o.Value)
 			}
-			if _, dup := seenO[val]; dup {
-				return fmt.Errorf("option %q is duplicated", val)
+			if _, dup := seenO[o.Value]; dup {
+				return fmt.Errorf("option %q is duplicated", o.Value)
 			}
-			seenO[val] = struct{}{}
+			seenO[o.Value] = struct{}{}
+			if checkText {
+				if strings.TrimSpace(o.Label) == "" {
+					return fmt.Errorf("Interaction question %d: option %q label is required", i, o.Value)
+				}
+				if o.Description != "" && strings.TrimSpace(o.Description) == "" {
+					return fmt.Errorf("Interaction question %d: option %q description cannot be blank", i, o.Value)
+				}
+				if len(o.Label)+len(o.Description) > maxInteractionOptionTextBytes {
+					return fmt.Errorf("Interaction question %d: option %q text exceeds %d bytes", i, o.Value, maxInteractionOptionTextBytes)
+				}
+			}
 		}
 	}
 	return nil
@@ -284,41 +271,28 @@ func (policy standardInteractionPolicy) Resolve(ctx context.Context, req Interac
 			return InteractionResolution{}, fmt.Errorf("%w: permission response must allow once, remember, or deny", agentschema.ErrInvalidInteractionResponse)
 		}
 	case InteractionAsk:
-		return resolveAskResolution(askContractFromRequest(req), resp)
+		return resolveAskResolution(req, resp)
 	default:
 		return InteractionResolution{}, fmt.Errorf("unsupported Interaction kind %q", req.Kind)
 	}
-}
-
-func askContractFromRequest(req InteractionRequest) askResolutionContract {
-	c := askResolutionContract{ID: req.ID, AllowOther: req.AllowOther, Questions: make([]askResolutionQuestion, 0, len(req.Questions))}
-	for _, q := range req.Questions {
-		vals := make([]string, 0, len(q.Options))
-		for _, o := range q.Options {
-			vals = append(vals, o.Value)
-		}
-		c.Questions = append(c.Questions, askResolutionQuestion{ID: q.ID, OptionValues: vals, Multiple: q.Multiple, AllowFreeText: q.AllowFreeText})
-	}
-	return c
 }
 
 func ResolvePersistedStandardAsk(encoded json.RawMessage, resp InteractionResponse) (InteractionResolution, error) {
 	if len(encoded) > maxInteractionRequestBytes+(4<<10) {
 		return InteractionResolution{}, fmt.Errorf("persisted ask Interaction exceeds %d bytes", maxInteractionRequestBytes+(4<<10))
 	}
+	// Decode only structural fields so legacy persisted Ask JSON with object-typed prompts/labels still resolves.
 	var stored struct {
 		ID         string          `json:"id"`
 		Kind       InteractionKind `json:"kind"`
 		Permission json.RawMessage `json:"permission,omitempty"`
+		AllowOther bool            `json:"allow_other,omitempty"`
 		Questions  []struct {
 			ID            string `json:"id"`
 			Multiple      bool   `json:"multiple,omitempty"`
 			AllowFreeText bool   `json:"allow_free_text,omitempty"`
-			Options       []struct {
-				Value string `json:"value"`
-			} `json:"options,omitempty"`
+			Options       []struct{ Value string `json:"value"` } `json:"options,omitempty"`
 		} `json:"questions"`
-		AllowOther bool `json:"allow_other,omitempty"`
 	}
 	if err := json.Unmarshal(encoded, &stored); err != nil {
 		return InteractionResolution{}, fmt.Errorf("decode persisted Ask resolution contract: %w", err)
@@ -329,31 +303,31 @@ func ResolvePersistedStandardAsk(encoded json.RawMessage, resp InteractionRespon
 	if len(stored.Permission) != 0 && string(stored.Permission) != "null" {
 		return InteractionResolution{}, errors.New("persisted Ask Interaction contains a Permission presentation")
 	}
-	c := askResolutionContract{ID: stored.ID, AllowOther: stored.AllowOther, Questions: make([]askResolutionQuestion, 0, len(stored.Questions))}
-	for _, q := range stored.Questions {
-		vals := make([]string, 0, len(q.Options))
-		for _, o := range q.Options {
-			vals = append(vals, o.Value)
+	req := InteractionRequest{ID: stored.ID, Kind: InteractionAsk, AllowOther: stored.AllowOther, Questions: make([]InteractionQuestion, len(stored.Questions))}
+	for i, q := range stored.Questions {
+		opts := make([]InteractionOption, len(q.Options))
+		for j, o := range q.Options {
+			opts[j].Value = o.Value
 		}
-		c.Questions = append(c.Questions, askResolutionQuestion{ID: q.ID, OptionValues: vals, Multiple: q.Multiple, AllowFreeText: q.AllowFreeText})
+		req.Questions[i] = InteractionQuestion{ID: q.ID, Options: opts, Multiple: q.Multiple, AllowFreeText: q.AllowFreeText}
 	}
-	if err := validateAskContract(c); err != nil {
+	if err := validateAskStructure(req, false); err != nil {
 		return InteractionResolution{}, err
 	}
 	if resp.Cancelled {
 		return InteractionResolution{Cancelled: true}, nil
 	}
-	return resolveAskResolution(c, resp)
+	return resolveAskResolution(req, resp)
 }
 
-func resolveAskResolution(c askResolutionContract, resp InteractionResponse) (res InteractionResolution, err error) {
+func resolveAskResolution(req InteractionRequest, resp InteractionResponse) (res InteractionResolution, err error) {
 	defer func() {
 		if err != nil {
 			err = fmt.Errorf("%w: %w", agentschema.ErrInvalidInteractionResponse, err)
 		}
 	}()
-	questions := make(map[string]askResolutionQuestion, len(c.Questions))
-	for _, q := range c.Questions {
+	questions := make(map[string]InteractionQuestion, len(req.Questions))
+	for _, q := range req.Questions {
 		questions[q.ID] = q
 	}
 	answers := make(map[string]InteractionAnswer, len(resp.Answers))
@@ -368,9 +342,9 @@ func resolveAskResolution(c askResolutionContract, resp InteractionResponse) (re
 		if _, dup := answers[ans.QuestionID]; dup {
 			return InteractionResolution{}, fmt.Errorf("question %q has multiple answers", ans.QuestionID)
 		}
-		allowed := make(map[string]struct{}, len(q.OptionValues))
-		for _, v := range q.OptionValues {
-			allowed[v] = struct{}{}
+		allowed := make(map[string]struct{}, len(q.Options))
+		for _, o := range q.Options {
+			allowed[o.Value] = struct{}{}
 		}
 		if !q.Multiple && len(ans.Values) > 1 {
 			return InteractionResolution{}, fmt.Errorf("question %q accepts one option", ans.QuestionID)
@@ -386,12 +360,12 @@ func resolveAskResolution(c askResolutionContract, resp InteractionResponse) (re
 			seen[v] = struct{}{}
 		}
 		ans.Text = strings.TrimSpace(ans.Text)
-		if len(q.OptionValues) == 0 {
+		if len(q.Options) == 0 {
 			if len(ans.Values) != 0 || ans.Text == "" {
 				return InteractionResolution{}, fmt.Errorf("free-text question %q requires text and no option", ans.QuestionID)
 			}
 		} else if ans.Text != "" {
-			if !c.AllowOther {
+			if !req.AllowOther {
 				return InteractionResolution{}, fmt.Errorf("question %q does not accept free text", ans.QuestionID)
 			}
 			if len(ans.Values) != 0 && !q.Multiple {
@@ -404,12 +378,12 @@ func resolveAskResolution(c askResolutionContract, resp InteractionResponse) (re
 		ans.Values = append([]string(nil), ans.Values...)
 		answers[ans.QuestionID] = ans
 	}
-	if len(answers) != len(c.Questions) {
+	if len(answers) != len(req.Questions) {
 		return InteractionResolution{}, errors.New("every Interaction question requires an answer")
 	}
-	ordered := make([]InteractionAnswer, 0, len(c.Questions))
-	for _, q := range c.Questions {
-		ordered = append(ordered, answers[q.ID])
+	ordered := make([]InteractionAnswer, len(req.Questions))
+	for i, q := range req.Questions {
+		ordered[i] = answers[q.ID]
 	}
 	return InteractionResolution{Answers: ordered}, nil
 }
@@ -427,8 +401,8 @@ func RequestInteraction(ctx context.Context, req InteractionRequest) (Interactio
 	if ctx == nil {
 		return InteractionResolution{}, agentschema.ErrCapabilityUnsupported
 	}
-	client, ok := ctx.Value(interactionContextKey{}).(interactionClient)
-	if !ok || client == nil {
+	client, _ := ctx.Value(interactionContextKey{}).(interactionClient)
+	if client == nil {
 		return InteractionResolution{}, agentschema.ErrCapabilityUnsupported
 	}
 	return client.Request(ctx, req)
@@ -447,4 +421,4 @@ func IsStandardInteractionPolicy(policy InteractionPolicy) bool {
 }
 
 func StandardInteraction() InteractionPolicy { return standardInteractionPolicy{} }
-func Standard() InteractionPolicy            { return StandardInteraction() }
+func Standard() InteractionPolicy            { return standardInteractionPolicy{} }

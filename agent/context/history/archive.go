@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"sort"
 	"strings"
 	"time"
@@ -161,7 +162,7 @@ func ArchiveHistory(messages []*agentschema.Message, previous *HistoryArchive, c
 	for local, msg := range messages {
 		idx := previous.Raw(local)
 		if idx >= next.From && idx < next.To {
-			if !keep[idx] && !(compact.RetainedUserFrom != nil && idx >= *compact.RetainedUserFrom && msg.Role == agentschema.User && !IsContextStateMessage(msg)) {
+			if !keep[idx] && !isRetainedCompactionUser(compact, idx, msg) {
 				continue
 			}
 			next.Retained = append(next.Retained, idx)
@@ -208,15 +209,7 @@ func IsContextStateMessage(m *agentschema.Message) bool {
 }
 
 func CloneContextStateSnapshot(state ContextStateSnapshot) ContextStateSnapshot {
-	clone := ContextStateSnapshot{Generation: state.Generation}
-	if len(state.Sections) == 0 {
-		return clone
-	}
-	clone.Sections = make(map[string]contextStateSection, len(state.Sections))
-	for id, s := range state.Sections {
-		clone.Sections[id] = s
-	}
-	return clone
+	return ContextStateSnapshot{Generation: state.Generation, Sections: maps.Clone(state.Sections)}
 }
 
 func (archive *HistoryArchive) AdvanceContextState(raw []*agentschema.Message, fragments []agentschema.ContextFragment, current ContextStateSnapshot, compaction CompactionRecord, compactionPresent bool) ([]*agentschema.Message, ContextStateSnapshot, error) {

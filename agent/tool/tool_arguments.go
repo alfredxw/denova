@@ -62,12 +62,9 @@ func NormalizeToolArguments(info *agentschema.ToolInfo, arguments string) (strin
 }
 
 func normalizeToolArgumentsWithSchema(arguments string, schema *jsonschema.Schema) (string, error) {
-	if strings.TrimSpace(arguments) == "" {
-		return "", toolArgumentError("invalid_json", "$", "empty JSON input")
-	}
-	value, err := decodeToolArgumentsJSON(arguments)
+	value, err := decodeRepairedToolArguments(arguments)
 	if err != nil {
-		return "", toolArgumentError("invalid_json", "$", "%v", err)
+		return "", err
 	}
 	norm, err := normalizeJSONValue("$", value, schema)
 	if err != nil {
@@ -84,12 +81,9 @@ func normalizeToolArgumentsWithSchema(arguments string, schema *jsonschema.Schem
 }
 
 func CanonicalizeToolArgumentsJSON(arguments string) (string, error) {
-	if strings.TrimSpace(arguments) == "" {
-		return "", toolArgumentError("invalid_json", "$", "empty JSON input")
-	}
-	value, err := decodeToolArgumentsJSON(arguments)
+	value, err := decodeRepairedToolArguments(arguments)
 	if err != nil {
-		return "", toolArgumentError("invalid_json", "$", "%v", err)
+		return "", err
 	}
 	obj, ok := value.(map[string]any)
 	if !ok || obj == nil {
@@ -136,18 +130,17 @@ func NormalizeToolCallForModelContext(call agentschema.ToolCall, result *agentsc
 	return call, nil
 }
 
-func decodeToolArgumentsJSON(arguments string) (any, error) {
+func decodeRepairedToolArguments(arguments string) (any, error) {
+	if strings.TrimSpace(arguments) == "" {
+		return nil, toolArgumentError("invalid_json", "$", "empty JSON input")
+	}
 	if value, err := decodeJSONValue(arguments); err == nil {
 		return value, nil
+	} else if repaired, repairErr := jsonrepair.Repair(arguments); repairErr != nil {
+		return nil, toolArgumentError("invalid_json", "$", "strict JSON decode failed: %v; automatic repair failed: %v", err, repairErr)
+	} else if val, repErr := decodeJSONValue(repaired); repErr != nil {
+		return nil, toolArgumentError("invalid_json", "$", "strict JSON decode failed: %v; repaired JSON is still invalid: %v", err, repErr)
 	} else {
-		repaired, repairErr := jsonrepair.Repair(arguments)
-		if repairErr != nil {
-			return nil, fmt.Errorf("strict JSON decode failed: %v; automatic repair failed: %w", err, repairErr)
-		}
-		val, repErr := decodeJSONValue(repaired)
-		if repErr != nil {
-			return nil, fmt.Errorf("strict JSON decode failed: %v; repaired JSON is still invalid: %w", err, repErr)
-		}
 		return val, nil
 	}
 }
@@ -155,11 +148,10 @@ func decodeToolArgumentsJSON(arguments string) (any, error) {
 func decodeJSONValue(arguments string) (any, error) {
 	dec := json.NewDecoder(strings.NewReader(arguments))
 	dec.UseNumber()
-	var value any
+	var value, trailing any
 	if err := dec.Decode(&value); err != nil {
 		return nil, err
 	}
-	var trailing any
 	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
 		if err == nil {
 			return nil, errors.New("multiple JSON values are not allowed")
@@ -257,11 +249,8 @@ func coerceJSONPrimitive(value any, schema *jsonschema.Schema) any {
 	trimmed := strings.TrimSpace(text)
 	switch schema.Type {
 	case "boolean":
-		if trimmed == "true" {
-			return true
-		}
-		if trimmed == "false" {
-			return false
+		if trimmed == "true" || trimmed == "false" {
+			return trimmed == "true"
 		}
 	case "number", "integer":
 		v, err := decodeJSONValue(trimmed)
@@ -276,10 +265,10 @@ func coerceJSONPrimitive(value any, schema *jsonschema.Schema) any {
 			return value
 		}
 		if schema.Type == "integer" {
-			if !r.IsInt() {
-				return value
+			if r.IsInt() {
+				return json.Number(r.Num().String())
 			}
-			return json.Number(r.Num().String())
+			return value
 		}
 		return json.Number(trimmed)
 	}
@@ -320,18 +309,17 @@ func normalizeJSONObject(path string, value map[string]any, schema *jsonschema.S
 				continue
 			}
 			enc, err := json.Marshal(pair.Value.Default)
+			var dec any
+			if err == nil {
+				dec, err = decodeJSONValue(string(enc))
+			}
+			if err == nil {
+				dec, err = normalizeJSONValue(path+"."+pair.Key, dec, pair.Value)
+			}
 			if err != nil {
 				return nil, toolArgumentError("invalid_default", path+"."+pair.Key, "%v", err)
 			}
-			dec, err := decodeJSONValue(string(enc))
-			if err != nil {
-				return nil, toolArgumentError("invalid_default", path+"."+pair.Key, "%v", err)
-			}
-			norm, err := normalizeJSONValue(path+"."+pair.Key, dec, pair.Value)
-			if err != nil {
-				return nil, toolArgumentError("invalid_default", path+"."+pair.Key, "%v", err)
-			}
-			res[pair.Key] = norm
+			res[pair.Key] = dec
 		}
 	}
 	return res, nil
@@ -364,9 +352,8 @@ func compileToolSchema(schema *jsonschema.Schema) (*v6.Schema, error) {
 	if err != nil {
 		return nil, err
 	}
-	doc = stripIndependentBatchSubschemas(doc)
 	c := v6.NewCompiler()
-	if err := c.AddResource("schema.json", doc); err != nil {
+	if err := c.AddResource("schema.json", stripIndependentBatchSubschemas(doc)); err != nil {
 		return nil, err
 	}
 	compiled, err := c.Compile("schema.json")
@@ -415,25 +402,26 @@ func validationErrorToToolError(err error) error {
 	}
 done:
 	path := formatInstancePath(leaf.InstanceLocation)
+	msg := leaf.ErrorKind.LocalizedString(schemaErrorPrinter)
 	switch k := leaf.ErrorKind.(type) {
 	case *kind.Required:
 		if len(k.Missing) > 0 {
 			return toolArgumentError("missing_required", path+"."+k.Missing[0], "required property is missing")
 		}
-		return toolArgumentError("missing_required", path, "%s", k.LocalizedString(schemaErrorPrinter))
+		return toolArgumentError("missing_required", path, "%s", msg)
 	case *kind.Type:
-		return toolArgumentError("type_conflict", path, "%s", k.LocalizedString(schemaErrorPrinter))
+		return toolArgumentError("type_conflict", path, "%s", msg)
 	case *kind.OneOf:
 		if len(k.Subschemas) > 1 {
 			return toolArgumentError("branch_ambiguity", path, "matches %d oneOf branches", len(k.Subschemas))
 		}
-		return toolArgumentError("branch_no_match", path, "%s", k.LocalizedString(schemaErrorPrinter))
+		return toolArgumentError("branch_no_match", path, "%s", msg)
 	case *kind.AnyOf:
-		return toolArgumentError("branch_no_match", path, "%s", k.LocalizedString(schemaErrorPrinter))
+		return toolArgumentError("branch_no_match", path, "%s", msg)
 	case *kind.FalseSchema:
 		return toolArgumentError("schema_rejected", path, "value is not allowed by schema")
 	default:
-		return toolArgumentError("constraint_violation", path, "%s", leaf.ErrorKind.LocalizedString(schemaErrorPrinter))
+		return toolArgumentError("constraint_violation", path, "%s", msg)
 	}
 }
 
@@ -445,12 +433,9 @@ func formatInstancePath(location []string) string {
 	b.WriteByte('$')
 	for _, seg := range location {
 		if _, err := strconv.Atoi(seg); err == nil {
-			b.WriteByte('[')
-			b.WriteString(seg)
-			b.WriteByte(']')
+			b.WriteString("[" + seg + "]")
 		} else {
-			b.WriteByte('.')
-			b.WriteString(seg)
+			b.WriteString("." + seg)
 		}
 	}
 	return b.String()

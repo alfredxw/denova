@@ -17,8 +17,8 @@ import (
 
 const (
 	// ParentSessionAttribute is the reserved child Session identity edge used by lifecycle tree operations.
-	ParentSessionAttribute  = "parent_session"
-	sessionChildTasksRecord = "session.child_tasks"
+	ParentSessionAttribute   = "parent_session"
+	sessionChildTasksRecord  = "session.child_tasks"
 	maxTaskCompletionIDBytes = 1024
 )
 
@@ -45,8 +45,8 @@ func ParentSessionKey(child agentsession.Key) (agentsession.Key, error) {
 	if err != nil {
 		return agentsession.Key{}, fmt.Errorf("decode parent Agent Session: %w", err)
 	}
-	var parent agentsession.Key
-	if err := json.Unmarshal(data, &parent); err != nil {
+	parent, err := decodeJSON[agentsession.Key](data)
+	if err != nil {
 		return agentsession.Key{}, fmt.Errorf("decode parent Agent Session: %w", err)
 	}
 	if parent, err = agentsession.NormalizeKey(parent); err != nil {
@@ -103,6 +103,10 @@ func (s *Session) RegisterChildTask(ctx context.Context, child ChildTask) error 
 	return s.appendRecordLocked(ctx, sessionChildTasksRecord, next)
 }
 
+func childHasPendingWork(snap agentevent.SessionSnapshot, pending []ChildTask, results []agentevent.RunSummary) bool {
+	return snap.ActiveRunID != "" || len(snap.QueuedRuns) != 0 || len(snap.PendingInteractions) != 0 || len(pending) != 0 || len(results) != 0
+}
+
 func (s *Session) PendingChildTasks(ctx context.Context) ([]ChildTask, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -125,12 +129,11 @@ func (s *Session) PendingChildTasks(ctx context.Context) ([]ChildTask, error) {
 			}
 			catalog = make(map[string][]agentsession.Key)
 			for _, k := range keys {
-				if k.Attributes[ParentSessionAttribute] == "" {
-					continue
-				}
-				if parent, err := ParentSessionKey(k); err == nil {
-					canonical, _ := agentsession.CanonicalKey(parent)
-					catalog[canonical] = append(catalog[canonical], k)
+				if k.Attributes[ParentSessionAttribute] != "" {
+					if parent, err := ParentSessionKey(k); err == nil {
+						canonical, _ := agentsession.CanonicalKey(parent)
+						catalog[canonical] = append(catalog[canonical], k)
+					}
 				}
 			}
 			ctx = context.WithValue(ctx, childAdoptionCatalogKey{}, catalog)
@@ -153,7 +156,7 @@ func (s *Session) PendingChildTasks(ctx context.Context) ([]ChildTask, error) {
 			if err != nil {
 				return nil, err
 			}
-			if snap.ActiveRunID != "" || len(snap.QueuedRuns) != 0 || len(snap.PendingInteractions) != 0 || len(pending) != 0 || len(results) != 0 {
+			if childHasPendingWork(snap, pending, results) {
 				id, _ := agentsession.CanonicalKey(k)
 				state.Pending[id] = ChildTask{Key: k}
 			} else if err := child.Close(ctx); err != nil {
@@ -184,16 +187,12 @@ func (s *Session) releaseChildTask(ctx context.Context, key agentsession.Key) er
 	return s.appendRecordLocked(ctx, sessionChildTasksRecord, next)
 }
 
-func (s *Session) RetireChildTask(ctx context.Context, child *Session) (bool, error) {
+func (s *Session) finishChildTask(ctx context.Context, child *Session, discard bool) (bool, error) {
 	if child == nil || child.agent == nil {
 		return false, fmt.Errorf("child task Session is required")
 	}
 	child.agent.admissionMu.Lock()
 	defer child.agent.admissionMu.Unlock()
-	snap, err := child.Snapshot(ctx)
-	if err != nil {
-		return false, err
-	}
 	pending, err := child.PendingChildTasks(ctx)
 	if err != nil {
 		return false, err
@@ -202,7 +201,23 @@ func (s *Session) RetireChildTask(ctx context.Context, child *Session) (bool, er
 	if err != nil {
 		return false, err
 	}
-	if len(snap.RecentRuns) == 0 || snap.ActiveRunID != "" || len(snap.QueuedRuns) != 0 || len(snap.PendingInteractions) != 0 || len(pending) != 0 || len(results) != 0 {
+	if discard {
+		child.mu.RLock()
+		empty := len(child.recovery.Inputs) == 0 && len(child.recovery.Runs) == 0 && child.storageErr == nil
+		child.mu.RUnlock()
+		if !empty || len(pending) != 0 {
+			return false, nil
+		}
+		if err := s.releaseChildTask(ctx, child.key); err != nil {
+			return false, err
+		}
+		return true, child.Delete(ctx)
+	}
+	snap, err := child.Snapshot(ctx)
+	if err != nil {
+		return false, err
+	}
+	if len(snap.RecentRuns) == 0 || childHasPendingWork(snap, pending, results) {
 		return false, nil
 	}
 	if err := s.releaseChildTask(ctx, child.key); err != nil {
@@ -211,29 +226,12 @@ func (s *Session) RetireChildTask(ctx context.Context, child *Session) (bool, er
 	return true, child.Close(ctx)
 }
 
+func (s *Session) RetireChildTask(ctx context.Context, child *Session) (bool, error) {
+	return s.finishChildTask(ctx, child, false)
+}
+
 func (s *Session) DiscardRejectedChildTask(ctx context.Context, child *Session) (bool, error) {
-	if child == nil || child.agent == nil {
-		return false, fmt.Errorf("child task Session is required")
-	}
-	child.agent.admissionMu.Lock()
-	defer child.agent.admissionMu.Unlock()
-	if _, err := s.PendingChildTaskResults(ctx, child); err != nil {
-		return false, err
-	}
-	pending, err := child.PendingChildTasks(ctx)
-	if err != nil {
-		return false, err
-	}
-	child.mu.RLock()
-	empty := len(child.recovery.Inputs) == 0 && len(child.recovery.Runs) == 0 && child.storageErr == nil
-	child.mu.RUnlock()
-	if !empty || len(pending) != 0 {
-		return false, nil
-	}
-	if err := s.releaseChildTask(ctx, child.key); err != nil {
-		return false, err
-	}
-	return true, child.Delete(ctx)
+	return s.finishChildTask(ctx, child, true)
 }
 
 func (s *Session) PendingChildTaskResults(ctx context.Context, child *Session) ([]agentevent.RunSummary, error) {
@@ -261,7 +259,7 @@ func (s *Session) PendingChildTaskResults(ctx context.Context, child *Session) (
 		if delivered {
 			continue
 		}
-		turn, err := child.readSettledTurn(ctx, r.Settlement)
+		turn, err := readDecoded[persistedTurn](ctx, child, r.Settlement)
 		if err != nil {
 			return nil, err
 		}
@@ -290,8 +288,8 @@ func (st childTasks) values() []ChildTask {
 }
 
 func decodeChildTasks(data json.RawMessage) (childTasks, error) {
-	var st childTasks
-	if err := json.Unmarshal(data, &st); err != nil {
+	st, err := decodeJSON[childTasks](data)
+	if err != nil {
 		return st, err
 	}
 	if !st.Initialized {
@@ -334,8 +332,7 @@ func (s *Session) TrackTaskCompletion(ctx context.Context, id string) (bool, err
 	if err := s.checkCommandOpen(ctx); err != nil {
 		return false, err
 	}
-	id = strings.TrimSpace(id)
-	if id == "" || len(id) > maxTaskCompletionIDBytes {
+	if id = strings.TrimSpace(id); id == "" || len(id) > maxTaskCompletionIDBytes {
 		return false, fmt.Errorf("task completion ID must be 1..%d bytes", maxTaskCompletionIDBytes)
 	}
 	s.mu.Lock()
@@ -343,16 +340,17 @@ func (s *Session) TrackTaskCompletion(ctx context.Context, id string) (bool, err
 	if s.closed {
 		return false, agentschema.ErrSessionClosed
 	}
-	if _, ok := s.taskCompletions.delivered[id]; ok {
+	m := &s.taskCompletions
+	if _, ok := m.delivered[id]; ok {
 		return false, nil
 	}
-	if _, ok := s.taskCompletions.pending[id]; ok {
+	if _, ok := m.pending[id]; ok {
 		return false, nil
 	}
-	if _, ok := s.taskCompletions.outstanding[id]; ok {
+	if _, ok := m.outstanding[id]; ok {
 		return false, nil
 	}
-	s.taskCompletions.outstanding[id] = struct{}{}
+	m.outstanding[id] = struct{}{}
 	s.signalTaskCompletionActivityLocked()
 	return true, nil
 }
@@ -385,15 +383,16 @@ func (s *Session) EnqueueTaskCompletion(ctx context.Context, c agentschema.TaskC
 	if s.closed {
 		return false, agentschema.ErrSessionClosed
 	}
-	delete(s.taskCompletions.outstanding, c.ID)
-	if _, ok := s.taskCompletions.delivered[c.ID]; ok {
+	m := &s.taskCompletions
+	delete(m.outstanding, c.ID)
+	if _, ok := m.delivered[c.ID]; ok {
 		return false, nil
 	}
-	if _, ok := s.taskCompletions.pending[c.ID]; ok {
+	if _, ok := m.pending[c.ID]; ok {
 		return false, nil
 	}
-	s.taskCompletions.pending[c.ID] = c
-	s.taskCompletions.order = append(s.taskCompletions.order, c.ID)
+	m.pending[c.ID] = c
+	m.order = append(m.order, c.ID)
 	s.signalTaskCompletionActivityLocked()
 	return true, nil
 }
@@ -401,6 +400,25 @@ func (s *Session) EnqueueTaskCompletion(ctx context.Context, c agentschema.TaskC
 func (s *Session) signalTaskCompletionActivityLocked() {
 	close(s.taskCompletions.activity)
 	s.taskCompletions.activity = make(chan struct{})
+}
+
+func (s *Session) markCompletionsDeliveredLocked(ids []string) {
+	if len(ids) == 0 {
+		return
+	}
+	drop := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		s.taskCompletions.delivered[id] = struct{}{}
+		delete(s.taskCompletions.pending, id)
+		drop[id] = struct{}{}
+	}
+	retained := s.taskCompletions.order[:0]
+	for _, id := range s.taskCompletions.order {
+		if _, ok := drop[id]; !ok {
+			retained = append(retained, id)
+		}
+	}
+	s.taskCompletions.order = retained
 }
 
 func (s *Session) WatchTaskCompletions(ctx context.Context, ids []string) (agentschema.TaskCompletionWatch, error) {
@@ -412,14 +430,10 @@ func (s *Session) WatchTaskCompletions(ctx context.Context, ids []string) (agent
 	if s.closed {
 		return agentschema.TaskCompletionWatch{}, agentschema.ErrSessionClosed
 	}
-	pending := make([]string, 0, len(ids))
-	seen := make(map[string]struct{}, len(ids))
+	pending, seen := make([]string, 0, len(ids)), make(map[string]struct{}, len(ids))
 	for _, id := range ids {
 		id = strings.TrimSpace(id)
-		if id == "" {
-			continue
-		}
-		if _, dup := seen[id]; dup {
+		if _, dup := seen[id]; id == "" || dup {
 			continue
 		}
 		seen[id] = struct{}{}
@@ -431,11 +445,8 @@ func (s *Session) WatchTaskCompletions(ctx context.Context, ids []string) (agent
 }
 
 func validateTaskCompletion(c agentschema.TaskCompletion) error {
-	if c.ID == "" {
-		return errors.New("task completion requires an ID")
-	}
-	if len(c.ID) > maxTaskCompletionIDBytes {
-		return fmt.Errorf("task completion ID exceeds %d bytes", maxTaskCompletionIDBytes)
+	if c.ID == "" || len(c.ID) > maxTaskCompletionIDBytes {
+		return fmt.Errorf("task completion ID must be 1..%d bytes", maxTaskCompletionIDBytes)
 	}
 	m := c.Message
 	if m == nil || m.Role != agentschema.User || m.TaskCompletion == nil {
@@ -476,20 +487,15 @@ func (s *Session) commitTaskCompletionCheckpoint(ctx context.Context, state json
 	if len(state) == 0 || len(ids) == 0 {
 		return errors.New("task completion checkpoint requires state and delivery IDs")
 	}
-	unique := make([]string, 0, len(ids))
-	seen := make(map[string]struct{}, len(ids))
+	unique, seen := make([]string, 0, len(ids)), make(map[string]struct{}, len(ids))
 	for _, id := range ids {
-		id = strings.TrimSpace(id)
-		if id == "" || len(id) > maxTaskCompletionIDBytes {
+		if id = strings.TrimSpace(id); id == "" || len(id) > maxTaskCompletionIDBytes {
 			return errors.New("task completion checkpoint contains an invalid delivery ID")
 		}
 		if _, dup := seen[id]; !dup {
 			seen[id] = struct{}{}
 			unique = append(unique, id)
 		}
-	}
-	if len(unique) == 0 {
-		return errors.New("task completion checkpoint contains no delivery IDs")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -508,13 +514,13 @@ func (s *Session) commitTaskCompletionCheckpoint(ctx context.Context, state json
 	}
 	if s.canonicalMessages {
 		prev := s.engineState
-		s.engineState = append(json.RawMessage(nil), state...)
+		s.engineState = cloneBytes(state)
 		if err := s.persistTranscriptLocked(ctx); err != nil {
 			s.engineState = prev
 			return err
 		}
 	} else {
-		tRec, err := sessionRecord(sessionTranscriptRecord, persistedSessionTranscript{EngineState: append(json.RawMessage(nil), state...)})
+		tRec, err := sessionRecord(sessionTranscriptRecord, persistedSessionTranscript{EngineState: cloneBytes(state)})
 		if err != nil {
 			return fmt.Errorf("encode Agent Session transcript: %w", err)
 		}
@@ -526,18 +532,8 @@ func (s *Session) commitTaskCompletionCheckpoint(ctx context.Context, state json
 			return err
 		}
 	}
-	s.engineState = append(json.RawMessage(nil), state...)
-	for _, id := range unique {
-		s.taskCompletions.delivered[id] = struct{}{}
-		delete(s.taskCompletions.pending, id)
-	}
-	retained := s.taskCompletions.order[:0]
-	for _, id := range s.taskCompletions.order {
-		if _, ok := seen[id]; !ok {
-			retained = append(retained, id)
-		}
-	}
-	s.taskCompletions.order = retained
+	s.engineState = cloneBytes(state)
+	s.markCompletionsDeliveredLocked(unique)
 	return nil
 }
 

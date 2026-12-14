@@ -13,6 +13,7 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -70,11 +71,11 @@ var thinkingLevels = [...]ThinkingLevel{
 func ThinkingLevels() []ThinkingLevel { return append([]ThinkingLevel(nil), thinkingLevels[:]...) }
 
 func NormalizeThinkingLevel(value string) ThinkingLevel {
-	normalized := strings.NewReplacer("_", "-", " ", "-").Replace(strings.ToLower(strings.TrimSpace(value)))
-	for strings.Contains(normalized, "--") {
-		normalized = strings.ReplaceAll(normalized, "--", "-")
+	s := strings.NewReplacer("_", "-", " ", "-").Replace(strings.ToLower(strings.TrimSpace(value)))
+	for strings.Contains(s, "--") {
+		s = strings.ReplaceAll(s, "--", "-")
 	}
-	switch normalized {
+	switch s {
 	case "", "auto", "model-default", "provider-default":
 		return ThinkingLevelDefault
 	case "none", "disabled":
@@ -86,16 +87,13 @@ func NormalizeThinkingLevel(value string) ThinkingLevel {
 	case "maximum":
 		return ThinkingLevelMax
 	default:
-		return ThinkingLevel(normalized)
+		return ThinkingLevel(s)
 	}
 }
 
 func ParseThinkingLevel(value string) (ThinkingLevel, error) {
-	level := NormalizeThinkingLevel(value)
-	for _, candidate := range thinkingLevels {
-		if level == candidate {
-			return level, nil
-		}
+	if level := NormalizeThinkingLevel(value); slices.Contains(thinkingLevels[:], level) {
+		return level, nil
 	}
 	return "", fmt.Errorf("unsupported thinking level %q", value)
 }
@@ -130,23 +128,25 @@ type ModelConfig struct {
 	OutputFormat      *OutputFormat
 }
 
-func (config ModelConfig) Clone() (ModelConfig, error) { return cloneModelConfig(config) }
+func clonePtr[T any](p *T) *T {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
 
-func cloneModelConfig(config ModelConfig) (ModelConfig, error) {
+func (config ModelConfig) Clone() (ModelConfig, error) {
 	clone := config
 	clone.Headers = maps.Clone(config.Headers)
 	clone.ProtocolOptions = append(json.RawMessage(nil), config.ProtocolOptions...)
+	clone.Temperature = clonePtr(config.Temperature)
+	clone.MaxOutputTokens = clonePtr(config.MaxOutputTokens)
+	clone.Model = strings.TrimSpace(clone.Model)
+	clone.BaseURL = strings.TrimSpace(clone.BaseURL)
 	var err error
 	if clone.SessionKeyMapping, err = normalizeSessionKeyMapping(config.SessionKeyMapping); err != nil {
 		return ModelConfig{}, err
-	}
-	if config.Temperature != nil {
-		v := *config.Temperature
-		clone.Temperature = &v
-	}
-	if config.MaxOutputTokens != nil {
-		v := *config.MaxOutputTokens
-		clone.MaxOutputTokens = &v
 	}
 	if config.OutputFormat != nil {
 		of := *config.OutputFormat
@@ -162,13 +162,11 @@ func cloneModelConfig(config ModelConfig) (ModelConfig, error) {
 		}
 		clone.OutputFormat = &of
 	}
-	clone.Model = strings.TrimSpace(clone.Model)
-	clone.BaseURL = strings.TrimSpace(clone.BaseURL)
 	if len(clone.ProtocolOptions) != 0 {
-		var value any
 		if !json.Valid(clone.ProtocolOptions) {
 			return ModelConfig{}, fmt.Errorf("protocol options must be valid JSON")
 		}
+		var value any
 		if err := json.Unmarshal(clone.ProtocolOptions, &value); err != nil {
 			return ModelConfig{}, fmt.Errorf("decode protocol options: %w", err)
 		}
@@ -202,33 +200,15 @@ func normalizeSessionKeyMapping(mapping *SessionKeyMapping) (*SessionKeyMapping,
 		}
 		clone.Name = http.CanonicalHeaderKey(clone.Name)
 	case SessionKeyLocationBody:
-		if !validSessionKeyBodyFieldName(clone.Name) {
+		if clone.Name == "" || len(clone.Name) > 128 || strings.IndexFunc(clone.Name, func(c rune) bool {
+			return !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-')
+		}) >= 0 {
 			return nil, fmt.Errorf("invalid session key body field name %q", clone.Name)
 		}
 	default:
 		return nil, fmt.Errorf("unsupported session key mapping location %q", clone.Location)
 	}
 	return &clone, nil
-}
-
-func cloneSessionKeyMapping(mapping *SessionKeyMapping) *SessionKeyMapping {
-	if mapping == nil {
-		return nil
-	}
-	clone := *mapping
-	return &clone
-}
-
-func validSessionKeyBodyFieldName(name string) bool {
-	if name == "" || len(name) > 128 {
-		return false
-	}
-	for _, c := range name {
-		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
-			return false
-		}
-	}
-	return true
 }
 
 // ModelIdentity returns the stable, credential-free identity used by durable Sessions.
@@ -290,7 +270,6 @@ func identityHeaders(headers map[string]string) map[string]string {
 	return result
 }
 
-// ModelLimits contains documented limits for first-party model identities.
 type ModelLimits struct{ MaxOutputTokens int }
 
 func LookupModelLimits(provider ProviderID, model string) (ModelLimits, bool) {
@@ -324,7 +303,6 @@ func hasModelPrefix(model string, prefixes ...string) bool {
 	return false
 }
 
-// Protocol options encode/decode/merge.
 func EncodeProtocolOptions(value any) (json.RawMessage, error) {
 	if value == nil {
 		return nil, nil
@@ -343,16 +321,16 @@ func DecodeProtocolOptions(data json.RawMessage, target any) error {
 	if len(data) == 0 {
 		data = json.RawMessage(`{}`)
 	}
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(target); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(target); err != nil {
 		return fmt.Errorf("decode protocol options: %w", err)
 	}
 	var trailing any
-	if err := decoder.Decode(&trailing); err != nil && !errors.Is(err, io.EOF) {
-		return fmt.Errorf("decode protocol options: %w", err)
-	} else if err == nil {
+	if err := dec.Decode(&trailing); err == nil {
 		return fmt.Errorf("decode protocol options: unexpected trailing value")
+	} else if !errors.Is(err, io.EOF) {
+		return fmt.Errorf("decode protocol options: %w", err)
 	}
 	return nil
 }
@@ -427,10 +405,10 @@ func NewContinuation(config ModelConfig, payload any) (Continuation, error) {
 		return Continuation{}, fmt.Errorf("encode provider continuation: provider, protocol, and model are required")
 	}
 	data, err := json.Marshal(payload)
-	if err != nil {
-		return Continuation{}, fmt.Errorf("encode provider continuation: %w", err)
-	}
-	if len(data) == 0 || !json.Valid(data) {
+	if err != nil || len(data) == 0 || !json.Valid(data) {
+		if err != nil {
+			return Continuation{}, fmt.Errorf("encode provider continuation: %w", err)
+		}
 		return Continuation{}, fmt.Errorf("encode provider continuation: invalid JSON payload")
 	}
 	return Continuation{
@@ -494,64 +472,56 @@ func (err *APIError) Retryable() bool {
 	if err == nil {
 		return false
 	}
+	retryable := false
 	for _, v := range []string{err.Code, err.Kind} {
 		switch strings.ToLower(v) {
 		case "insufficient_quota", "billing_hard_limit_reached", "credit_balance_too_low",
 			"authentication_error", "permission_error", "invalid_api_key", "invalid_request_error":
 			return false
-		}
-	}
-	for _, v := range []string{err.Code, err.Kind} {
-		switch strings.ToLower(v) {
 		case "rate_limit_exceeded", "rate_limit_error", "server_error", "overloaded_error":
-			return true
+			retryable = true
 		}
 	}
-	return err.StatusCode == http.StatusRequestTimeout || err.StatusCode == http.StatusConflict ||
+	return retryable || err.StatusCode == http.StatusRequestTimeout || err.StatusCode == http.StatusConflict ||
 		err.StatusCode == http.StatusTooManyRequests || err.StatusCode >= http.StatusInternalServerError
 }
 
 func NewStreamAPIError(cause error, payload []byte) *APIError {
-	apiError := &APIError{Cause: cause}
+	apiErr := &APIError{Cause: cause}
 	if cause != nil {
-		apiError.Message = strings.TrimSpace(cause.Error())
+		apiErr.Message = strings.TrimSpace(cause.Error())
 	}
-	var envelope struct {
+	var env struct {
 		Error struct {
 			Code    json.RawMessage `json:"code"`
 			Type    json.RawMessage `json:"type"`
 			Message json.RawMessage `json:"message"`
 		} `json:"error"`
 	}
-	if len(payload) != 0 && json.Unmarshal(payload, &envelope) == nil {
-		apiError.Code = jsonScalarText(envelope.Error.Code)
-		apiError.Kind = jsonScalarText(envelope.Error.Type)
-		if message := jsonScalarText(envelope.Error.Message); message != "" {
-			apiError.Message = message
+	if len(payload) != 0 && json.Unmarshal(payload, &env) == nil {
+		apiErr.Code = jsonScalarText(env.Error.Code)
+		apiErr.Kind = jsonScalarText(env.Error.Type)
+		if msg := jsonScalarText(env.Error.Message); msg != "" {
+			apiErr.Message = msg
 		}
 	}
-	if status, err := strconv.Atoi(apiError.Code); err == nil && status >= 100 && status <= 599 {
-		apiError.StatusCode, apiError.Code = status, ""
+	if status, err := strconv.Atoi(apiErr.Code); err == nil && status >= 100 && status <= 599 {
+		apiErr.StatusCode, apiErr.Code = status, ""
 	}
-	if apiError.Code == "" && apiError.Kind == "" && apiError.StatusCode == 0 {
-		apiError.Kind = streamErrorKind
+	if apiErr.Code == "" && apiErr.Kind == "" && apiErr.StatusCode == 0 {
+		apiErr.Kind = streamErrorKind
 	}
-	return apiError
+	return apiErr
 }
 
 func jsonScalarText(raw json.RawMessage) string {
-	if len(raw) == 0 {
-		return ""
-	}
-	var text string
-	if json.Unmarshal(raw, &text) == nil {
-		return strings.TrimSpace(text)
-	}
 	var scalar any
-	if json.Unmarshal(raw, &scalar) != nil {
+	if len(raw) == 0 || json.Unmarshal(raw, &scalar) != nil {
 		return ""
 	}
 	switch v := scalar.(type) {
+	case string:
+		return strings.TrimSpace(v)
 	case float64:
 		return strconv.FormatFloat(v, 'f', -1, 64)
 	case bool:
@@ -568,14 +538,14 @@ func (err *APIError) RetryDelay() time.Duration {
 	return max(0, err.RetryAfter)
 }
 
-func RetryAfterDelay(response *http.Response) time.Duration {
-	if response == nil {
+func RetryAfterDelay(resp *http.Response) time.Duration {
+	if resp == nil {
 		return 0
 	}
-	if ms, err := strconv.ParseFloat(response.Header.Get("retry-after-ms"), 64); err == nil && ms > 0 && ms < float64(time.Duration(1<<63-1)/time.Millisecond) {
+	if ms, err := strconv.ParseFloat(resp.Header.Get("retry-after-ms"), 64); err == nil && ms > 0 && ms < float64(time.Duration(1<<63-1)/time.Millisecond) {
 		return time.Duration(ms * float64(time.Millisecond))
 	}
-	value := response.Header.Get("Retry-After")
+	value := resp.Header.Get("Retry-After")
 	if sec, err := strconv.ParseFloat(value, 64); err == nil && sec > 0 && sec < float64(time.Duration(1<<63-1)/time.Second) {
 		return time.Duration(sec * float64(time.Second))
 	}
@@ -629,7 +599,6 @@ func (err *APIError) ModelErrorReason() string {
 	return ""
 }
 
-// Shared adapter request helpers.
 var jsonPathKeyEscaper = strings.NewReplacer(`\`, `\\`, `.`, `\.`, `:`, `\:`, `#`, `\#`, `@`, `\@`)
 
 func EscapeJSONPathKey(key string) string { return jsonPathKeyEscaper.Replace(key) }

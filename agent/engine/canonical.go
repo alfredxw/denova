@@ -85,32 +85,6 @@ func transcriptVersion(archive *agenthistory.HistoryArchive) uint16 {
 	return engineTranscriptVersion
 }
 
-func applyClearToTranscript(transcript *engineTranscript, capabilities map[string]json.RawMessage) (agenthistory.ClearState, bool, error) {
-	clearState, present, err := agenthistory.ClearStateFrom(capabilities)
-	if err != nil || !present || transcript == nil {
-		return clearState, present, err
-	}
-	if clearState.Revision > transcript.ClearRevision {
-		transcript.Messages, transcript.Archive = nil, nil
-		transcript.ContextState = agenthistory.ContextStateSnapshot{}
-		transcript.ClearRevision = clearState.Revision
-	}
-	return clearState, true, nil
-}
-
-func activeCompactionFrom(capabilities map[string]json.RawMessage) (agenthistory.CompactionRecord, bool, error) {
-	clear, clearPresent, err := agenthistory.ClearStateFrom(capabilities)
-	if err != nil {
-		return agenthistory.CompactionRecord{}, false, err
-	}
-	compact, present, err := agenthistory.CompactionStateFrom(capabilities)
-	if err != nil {
-		return agenthistory.CompactionRecord{}, false, err
-	}
-	compact, present = agenthistory.ClearCompaction(compact, present, clear, clearPresent)
-	return compact, present, nil
-}
-
 func collectTaskCompletionIDs(messages []*agentschema.Message) []string {
 	var ids []string
 	for _, m := range messages {
@@ -127,14 +101,14 @@ func projectCanonicalWindow(state engineTranscript, capabilities map[string]json
 	if state.HistoryHead.Identity == "" && state.Archive == nil {
 		return state, nil
 	}
-	compact, present, err := activeCompactionFrom(capabilities)
+	hist, err := decodeHistoryState(nil, capabilities, false)
 	if err != nil {
 		return engineTranscript{}, err
 	}
-	if state.HistoryHead.Identity != "" && present && !compact.Removed {
-		state.Messages, state.Archive = agenthistory.ArchiveHistory(state.Messages, state.Archive, compact, state.ContextState)
+	if state.HistoryHead.Identity != "" && hist.compPresent && !hist.comp.Removed {
+		state.Messages, state.Archive = agenthistory.ArchiveHistory(state.Messages, state.Archive, hist.comp, state.ContextState)
 	}
-	if state.Archive != nil && (!present || compact.Removed) {
+	if state.Archive != nil && (!hist.compPresent || hist.comp.Removed) {
 		return engineTranscript{}, errors.New("canonical archive requires its accepted compaction")
 	}
 	state.Version = transcriptVersion(state.Archive)
@@ -372,9 +346,9 @@ func (engine *Engine) restorePendingToolBatch(ctx context.Context, request Reque
 		batch = append(batch, agentschema.ToolMessage(res, call.ID, agentschema.WithToolName(call.Function.Name)))
 	}
 	state.Messages = append(agentschema.CloneMessages(state.Messages[:cp.MessageCount]), batch...)
-	seq := prepared.contextSequence
-	prepared.contextSequence++
-	encoded, err := encodeEngineTranscriptState(*prepared, state.Messages, state.ActiveModelUser, state.ActiveUserIndex)
+	seq := prepared.state.ContextSequence
+	prepared.state.ContextSequence++
+	encoded, err := prepared.encode(state.Messages, state.ActiveModelUser, state.ActiveUserIndex)
 	if err != nil {
 		return err
 	}
@@ -388,9 +362,15 @@ func RestoreCanonicalCheckpoint(ctx context.Context, cp PersistedMessageCheckpoi
 	if len(cp.Metadata) == 0 || cp.Hash == "" {
 		return nil, false, nil
 	}
-	if cp.Version != messageCheckpointLegacyHashVersion && cp.Version != messageCheckpointCanonicalHashVersion {
-		declineCanonicalCheckpoint(ctx, head, cp, "unsupported checkpoint version", fmt.Errorf("%w: unsupported message checkpoint version %d", agentcanonical.ErrInvalidCanonicalMessages, cp.Version))
+	decline := func(reason string, err error) (json.RawMessage, bool, error) {
+		slog.WarnContext(ctx, "canonical Agent checkpoint declined; rebuilding from the canonical journal",
+			"reason", reason, "history_identity", head.Identity, "history_revision", head.Revision,
+			"checkpoint_message_count", cp.MessageCount, "checkpoint_has_archive", cp.Archive != nil,
+			"checkpoint_pending_messages", len(cp.Pending), "error", err)
 		return nil, false, nil
+	}
+	if cp.Version != messageCheckpointLegacyHashVersion && cp.Version != messageCheckpointCanonicalHashVersion {
+		return decline("unsupported checkpoint version", fmt.Errorf("%w: unsupported message checkpoint version %d", agentcanonical.ErrInvalidCanonicalMessages, cp.Version))
 	}
 	var state engineTranscript
 	if err := json.Unmarshal(cp.Metadata, &state); err != nil {
@@ -401,13 +381,13 @@ func RestoreCanonicalCheckpoint(ctx context.Context, cp PersistedMessageCheckpoi
 	}
 	state.Messages = nil
 	count := 0
+	var pendingUser *agentschema.Message
 	appendMsg := func(m *agentschema.Message) {
 		if cp.Archive.Contains(count) {
 			state.Messages = append(state.Messages, m)
 		}
 		count++
 	}
-	var pendingUser *agentschema.Message
 	visit := func(m *agentschema.Message) error {
 		if pendingUser != nil && !agenthistory.IsContextStateMessage(m) {
 			appendMsg(pendingUser)
@@ -420,43 +400,39 @@ func RestoreCanonicalCheckpoint(ctx context.Context, cp PersistedMessageCheckpoi
 		appendMsg(m)
 		return nil
 	}
-	if window, ok := source.(agentcanonical.CanonicalHistoryWindow); ok {
-		msgs, err := window.ReadCanonicalWindow(ctx, cp.MessageCount, cp.Archive)
+	switch src := source.(type) {
+	case agentcanonical.CanonicalHistoryWindow:
+		msgs, err := src.ReadCanonicalWindow(ctx, cp.MessageCount, cp.Archive)
 		if err != nil {
 			if errors.Is(err, agentcanonical.ErrInvalidCanonicalMessages) {
-				declineCanonicalCheckpoint(ctx, head, cp, "window coordinates changed", err)
-				return nil, false, nil
+				return decline("window coordinates changed", err)
 			}
 			return nil, false, err
 		}
 		state.Messages, count = msgs, cp.MessageCount
-	} else if visitor, ok := source.(agentcanonical.CanonicalHistoryVisitor); ok {
-		if err := visitor.VisitCanonicalMessages(ctx, visit); err != nil {
+	case agentcanonical.CanonicalHistoryVisitor:
+		if err := src.VisitCanonicalMessages(ctx, visit); err != nil {
 			return nil, false, err
 		}
-	} else {
+	default:
 		msgs, err := source.CanonicalMessages(ctx)
 		if err != nil {
 			return nil, false, err
 		}
 		for _, m := range msgs {
-			if err := visit(m); err != nil {
-				return nil, false, err
-			}
+			_ = visit(m)
 		}
 	}
 	if pendingUser != nil {
 		appendMsg(pendingUser)
 	}
 	if count != cp.MessageCount {
-		declineCanonicalCheckpoint(ctx, head, cp, "message count changed", fmt.Errorf("%w: aligned checkpoint message count changed (%d != %d)", agentcanonical.ErrInvalidCanonicalMessages, count, cp.MessageCount))
-		return nil, false, nil
+		return decline("message count changed", fmt.Errorf("%w: aligned checkpoint message count changed (%d != %d)", agentcanonical.ErrInvalidCanonicalMessages, count, cp.MessageCount))
 	}
 	if matched, err := checkpointHashMatches(cp, state.Messages); err != nil {
 		return nil, false, err
 	} else if !matched {
-		declineCanonicalCheckpoint(ctx, head, cp, "content changed", fmt.Errorf("%w: aligned checkpoint content changed", agentcanonical.ErrInvalidCanonicalMessages))
-		return nil, false, nil
+		return decline("content changed", fmt.Errorf("%w: aligned checkpoint content changed", agentcanonical.ErrInvalidCanonicalMessages))
 	}
 	state.Messages = append(state.Messages, agentschema.CloneMessages(cp.Pending)...)
 	if err := validateEngineTranscript(&state); err != nil {
@@ -466,23 +442,14 @@ func RestoreCanonicalCheckpoint(ctx context.Context, cp PersistedMessageCheckpoi
 	return encoded, err == nil, err
 }
 
-func declineCanonicalCheckpoint(ctx context.Context, head agentcanonical.CanonicalHistoryHead, cp PersistedMessageCheckpoint, reason string, err error) {
-	slog.WarnContext(ctx, "canonical Agent checkpoint declined; rebuilding from the canonical journal",
-		"reason", reason, "history_identity", head.Identity, "history_revision", head.Revision,
-		"checkpoint_message_count", cp.MessageCount, "checkpoint_has_archive", cp.Archive != nil,
-		"checkpoint_pending_messages", len(cp.Pending), "error", err)
-}
-
 type CanonicalImportRequest struct {
-	Session         agentsession.Key
-	Messages        []*agentschema.Message
-	Head            agentcanonical.CanonicalHistoryHead
-	State           json.RawMessage
-	Checkpoint      PersistedMessageCheckpoint
-	Capabilities    map[string]json.RawMessage
-	Active          bool
-	OutputCommitted bool
-	Canonical       bool
+	Session                           agentsession.Key
+	Messages                          []*agentschema.Message
+	Head                              agentcanonical.CanonicalHistoryHead
+	State                             json.RawMessage
+	Checkpoint                        PersistedMessageCheckpoint
+	Capabilities                      map[string]json.RawMessage
+	Active, OutputCommitted, Canonical bool
 }
 
 type CanonicalImport struct {
@@ -502,22 +469,20 @@ func PrepareCanonicalImport(ctx context.Context, req CanonicalImportRequest) (Ca
 	if err != nil {
 		return CanonicalImport{}, fmt.Errorf("%w: %v", agentcanonical.ErrInvalidCanonicalMessages, err)
 	}
-	result := CanonicalImport{}
-	caps := agentschema.CloneRawStateMap(req.Capabilities)
-	hadCurrent := len(req.State) != 0
-	currentCount, currentMatches, currentCompatible := 0, false, false
+	result, caps := CanonicalImport{}, agentschema.CloneRawStateMap(req.Capabilities)
+	headCompatible := func(id string) bool { return req.Head.Identity == "" || id == "" || req.Head.Identity == id }
+	hadCurrent, currentMatches, currentCompatible := len(req.State) != 0, false, false
 	if hadCurrent {
 		cur, err := decodeEngineTranscript(req.State)
 		if err != nil {
 			return CanonicalImport{}, err
 		}
-		currentCount = cur.Archive.Count(cur.Messages)
-		if currentCount <= len(ordered) && (req.Head.Identity == "" || cur.HistoryHead.Identity == "" || req.Head.Identity == cur.HistoryHead.Identity) {
+		if n := cur.Archive.Count(cur.Messages); n <= len(ordered) && headCompatible(cur.HistoryHead.Identity) {
 			curHash, err := agentschema.HashCanonicalMessages(cur.Messages)
 			if err != nil {
 				return CanonicalImport{}, err
 			}
-			prefix, err := cur.Archive.SelectMessages(ordered[:currentCount])
+			prefix, err := cur.Archive.SelectMessages(ordered[:n])
 			if err != nil {
 				return CanonicalImport{}, err
 			}
@@ -525,8 +490,7 @@ func PrepareCanonicalImport(ctx context.Context, req CanonicalImportRequest) (Ca
 			if err != nil {
 				return CanonicalImport{}, err
 			}
-			currentCompatible = curHash == prefHash
-			currentMatches = currentCompatible && currentCount == len(ordered)
+			currentCompatible, currentMatches = curHash == prefHash, curHash == prefHash && n == len(ordered)
 		}
 	}
 	hadCP, cpCompatible := strings.TrimSpace(req.Checkpoint.Hash) != "", false
@@ -536,7 +500,7 @@ func PrepareCanonicalImport(ctx context.Context, req CanonicalImportRequest) (Ca
 			return CanonicalImport{}, err
 		}
 	}
-	if hadCP && req.Checkpoint.MessageCount <= len(ordered) && (req.Head.Identity == "" || meta.HistoryHead.Identity == "" || req.Head.Identity == meta.HistoryHead.Identity) {
+	if hadCP && req.Checkpoint.MessageCount <= len(ordered) && headCompatible(meta.HistoryHead.Identity) {
 		prefix, err := req.Checkpoint.Archive.SelectMessages(ordered[:req.Checkpoint.MessageCount])
 		if err != nil {
 			return CanonicalImport{}, err
@@ -549,9 +513,9 @@ func PrepareCanonicalImport(ctx context.Context, req CanonicalImportRequest) (Ca
 		return CanonicalImport{}, fmt.Errorf("%w: canonical history changed under an unfinished Run (imported=%d checkpoint=%d)", agentcanonical.ErrInvalidCanonicalMessages, len(ordered), req.Checkpoint.MessageCount)
 	}
 	if (hadCurrent || hadCP) && !currentCompatible && !cpCompatible {
-		for _, capKey := range []string{agenthistory.ClearCapability, "agent.cleanup", agenthistory.ElisionCapability, agenthistory.CompactionCapability, agenthistory.CompactionHealthCapability} {
-			if _, ok := caps[capKey]; ok {
-				result.Invalidated = append(result.Invalidated, capKey)
+		for _, k := range []string{agenthistory.ClearCapability, "agent.cleanup", agenthistory.ElisionCapability, agenthistory.CompactionCapability, agenthistory.CompactionHealthCapability} {
+			if _, ok := caps[k]; ok {
+				result.Invalidated = append(result.Invalidated, k)
 			}
 		}
 		if len(result.Invalidated) > 0 {
@@ -560,8 +524,8 @@ func PrepareCanonicalImport(ctx context.Context, req CanonicalImportRequest) (Ca
 				"session_namespace", req.Session.Namespace, "session_id", req.Session.ID,
 				"reason", "canonical_history_prefix_mismatch", "capabilities", result.Invalidated,
 				"compaction_id", comp.ID, "compaction_decode_error", compErr, "message_count", len(ordered))
-			for _, capKey := range result.Invalidated {
-				delete(caps, capKey)
+			for _, k := range result.Invalidated {
+				delete(caps, k)
 			}
 		}
 	}
@@ -579,12 +543,10 @@ func PrepareCanonicalImport(ctx context.Context, req CanonicalImportRequest) (Ca
 	}
 	next.HistoryHead = req.Head
 	if req.Canonical && req.Head.Identity != "" {
-		compact, present, err := activeCompactionFrom(caps)
-		if err != nil {
+		if hist, err := decodeHistoryState(nil, caps, false); err != nil {
 			return CanonicalImport{}, err
-		}
-		if present {
-			next.Messages, next.Archive = agenthistory.ArchiveHistory(next.Messages, nil, compact, next.ContextState)
+		} else if hist.compPresent {
+			next.Messages, next.Archive = agenthistory.ArchiveHistory(next.Messages, nil, hist.comp, next.ContextState)
 			next.Version = transcriptVersion(next.Archive)
 		}
 	}
@@ -595,9 +557,7 @@ func PrepareCanonicalImport(ctx context.Context, req CanonicalImportRequest) (Ca
 		return CanonicalImport{}, fmt.Errorf("encode canonical Agent messages: %w", err)
 	}
 	result.Persist = req.Canonical || !currentMatches
-	if result.Checkpoint, err = canonicalMessageCheckpoint(next); err != nil {
-		return CanonicalImport{}, err
-	}
+	result.Checkpoint, err = canonicalMessageCheckpoint(next)
 	result.CompletionIDs = collectTaskCompletionIDs(ordered)
-	return result, nil
+	return result, err
 }

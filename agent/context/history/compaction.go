@@ -251,6 +251,10 @@ func EffectiveCompactionMessages(messages []*agentschema.Message, state Compacti
 	return (*HistoryArchive)(nil).EffectiveCompactionMessages(messages, state, present, summaryLimit)
 }
 
+func isRetainedCompactionUser(state CompactionRecord, rawIdx int, msg *agentschema.Message) bool {
+	return state.RetainedUserFrom != nil && rawIdx >= *state.RetainedUserFrom && msg != nil && msg.Role == agentschema.User && !IsContextStateMessage(msg)
+}
+
 func (archive *HistoryArchive) EffectiveCompactionMessages(messages []*agentschema.Message, state CompactionRecord, present bool, summaryLimit int) ([]*agentschema.Message, error) {
 	if !present || state.Removed || state.ReplacementFrom < 0 || state.ReplacementTo > archive.Count(messages) || state.ReplacementTo <= state.ReplacementFrom {
 		return agentschema.CloneMessages(messages), nil
@@ -265,7 +269,7 @@ func (archive *HistoryArchive) EffectiveCompactionMessages(messages []*agentsche
 	out = append(out, agentschema.CloneMessages(messages[:archive.Local(state.ReplacementFrom)])...)
 	out = append(out, compactionCheckpointMessage(state, summaryLimit))
 	for i := archive.Local(state.ReplacementFrom); i < archive.Local(state.ReplacementTo); i++ {
-		if state.RetainedUserFrom != nil && archive.Raw(i) >= *state.RetainedUserFrom && messages[i].Role == agentschema.User && !IsContextStateMessage(messages[i]) {
+		if isRetainedCompactionUser(state, archive.Raw(i), messages[i]) {
 			out = append(out, messages[i].Clone())
 		}
 	}
@@ -281,13 +285,12 @@ func (archive *HistoryArchive) CompactionMessageIndex(messages []*agentschema.Me
 	}
 	projected := archive.Local(state.ReplacementFrom) + 1
 	for local := archive.Local(state.ReplacementFrom); local < archive.Local(min(index, state.ReplacementTo)); local++ {
-		if state.RetainedUserFrom != nil && archive.Raw(local) >= *state.RetainedUserFrom && messages[local].Role == agentschema.User && !IsContextStateMessage(messages[local]) {
+		if isRetainedCompactionUser(state, archive.Raw(local), messages[local]) {
 			projected++
 		}
 	}
 	if index < state.ReplacementTo {
-		m := messages[archive.Local(index)]
-		if state.RetainedUserFrom == nil || index < *state.RetainedUserFrom || m.Role != agentschema.User || IsContextStateMessage(m) {
+		if !isRetainedCompactionUser(state, index, messages[archive.Local(index)]) {
 			return -1
 		}
 		return projected
@@ -341,7 +344,7 @@ func MergeProtectedReceiptContext(summary, previous string, removed []*agentsche
 	body = strings.TrimSpace(body)
 	prefix := "\n\n" + protectedReceiptTitle + "\n"
 	budget := min(protectedReceiptBytes, max(0, limit-len(body)-len(prefix)))
-	block := mergeProtectedReceiptBlocks(budget, receiptsFromMessages(removed), echoed, earlier)
+	block := mergeProtectedReceipts(budget, removed, echoed, earlier)
 	if block == "" {
 		return body
 	}
@@ -367,14 +370,21 @@ func splitProtectedReceipts(value string) (string, string) {
 	return strings.TrimSpace(value[:idx]), block
 }
 
-func receiptsFromMessages(messages []*agentschema.Message) string {
+func mergeProtectedReceipts(limit int, removed []*agentschema.Message, blocks ...string) string {
 	type cand struct {
-		index      int
-		unresolved bool
 		line       string
+		unresolved bool
 	}
 	var cands []cand
-	for i, m := range messages {
+	seen, omitted := make(map[string]struct{}), 0
+	add := func(line string, unresolved bool) {
+		if _, dup := seen[line]; !dup {
+			seen[line] = struct{}{}
+			cands = append(cands, cand{line: line, unresolved: unresolved})
+		}
+	}
+	for i := len(removed) - 1; i >= 0; i-- {
+		m := removed[i]
 		if m == nil || m.Role != agentschema.ToolRole || m.ToolResult == nil {
 			continue
 		}
@@ -402,36 +412,9 @@ func receiptsFromMessages(messages []*agentschema.Message) string {
 			}
 		}
 		if enc, err := json.Marshal(rec); err == nil && len(enc) <= protectedReceiptBytes {
-			cands = append(cands, cand{index: i, unresolved: r.Status != agentschema.ToolResultSuccess, line: string(enc)})
+			add(string(enc), r.Status != agentschema.ToolResultSuccess)
 		}
 	}
-	sort.SliceStable(cands, func(a, b int) bool {
-		if cands[a].unresolved != cands[b].unresolved {
-			return cands[a].unresolved
-		}
-		return cands[a].index > cands[b].index
-	})
-	lines, total := make([]string, 0, min(len(cands), protectedReceiptLimit)+1), 0
-	for _, c := range cands {
-		if len(lines) < protectedReceiptLimit && total+len(c.line)+1 <= protectedReceiptBytes {
-			lines, total = append(lines, c.line), total+len(c.line)+1
-		}
-	}
-	if omitted := len(cands) - len(lines); omitted > 0 {
-		if note, _ := json.Marshal(map[string]any{"omitted_receipts": omitted, "selection": "unresolved_then_latest"}); total+len(note)+1 <= protectedReceiptBytes {
-			lines = append(lines, string(note))
-		}
-	}
-	return strings.Join(lines, "\n")
-}
-
-func mergeProtectedReceiptBlocks(limit int, blocks ...string) string {
-	type cand struct {
-		line       string
-		unresolved bool
-	}
-	var cands []cand
-	seen, omitted := make(map[string]struct{}), 0
 	for _, block := range blocks {
 		for _, line := range strings.Split(block, "\n") {
 			line = strings.TrimSpace(line)
@@ -449,10 +432,7 @@ func mergeProtectedReceiptBlocks(limit int, blocks ...string) string {
 				omitted += meta.OmittedReceipts
 				continue
 			}
-			if _, dup := seen[line]; !dup {
-				seen[line] = struct{}{}
-				cands = append(cands, cand{line: line, unresolved: meta.Status != agentschema.ToolResultSuccess})
-			}
+			add(line, meta.Status != agentschema.ToolResultSuccess)
 		}
 	}
 	sort.SliceStable(cands, func(a, b int) bool { return cands[a].unresolved && !cands[b].unresolved })

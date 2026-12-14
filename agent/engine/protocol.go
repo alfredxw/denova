@@ -39,18 +39,17 @@ type DomainCommitState struct {
 }
 
 type TurnSnapshot struct {
-	CommandID     string
-	OperationID   string
-	Cycle         int
-	StartedAt     time.Time
-	Delivery      agentschema.TurnDelivery
-	Autonomous    bool
-	Input         UserInput
-	ContextCursor uint64
-	State         json.RawMessage
-	Capabilities  map[string]json.RawMessage
-	InputCommit   *DomainCommitState
-	OutputCommit  *DomainCommitState
+	CommandID, OperationID string
+	Cycle                  int
+	StartedAt              time.Time
+	Delivery               agentschema.TurnDelivery
+	Autonomous             bool
+	Input                  UserInput
+	ContextCursor          uint64
+	State                  json.RawMessage
+	Capabilities           map[string]json.RawMessage
+	InputCommit            *DomainCommitState
+	OutputCommit           *DomainCommitState
 }
 
 type ControlKind string
@@ -69,11 +68,9 @@ type Control struct {
 }
 
 type InteractionSnapshot struct {
-	ID          string
-	OperationID string
-	Cycle       int
-	ToolCallID  string
-	Request     json.RawMessage
+	ID, OperationID, ToolCallID string
+	Cycle                       int
+	Request                     json.RawMessage
 }
 
 type Request struct {
@@ -112,13 +109,6 @@ type CanonicalHost interface {
 	ToolFacts() map[string]PersistedTool
 }
 
-func commitCheckpoint(ctx context.Context, host CanonicalHost, update CanonicalUpdate, commit func(agentcanonical.CanonicalCheckpoint) error) error {
-	if host == nil {
-		return commit(nil)
-	}
-	return host.CommitCanonical(ctx, update, commit)
-}
-
 // CompletionReader is the model loop's read-only view of the parent's completion mailbox.
 type CompletionReader interface {
 	PendingCompletions() []agentschema.TaskCompletion
@@ -147,9 +137,8 @@ type ToolStarted struct {
 }
 type ToolFinished struct{ Event agentevent.ToolFinished }
 type InteractionRequested struct {
-	ID         string
-	ToolCallID string
-	Request    agentinteraction.InteractionRequest
+	ID, ToolCallID string
+	Request        agentinteraction.InteractionRequest
 }
 type TranscriptUpdated struct {
 	State             json.RawMessage
@@ -157,17 +146,13 @@ type TranscriptUpdated struct {
 	CapabilityStates  map[string]json.RawMessage
 }
 type CapabilityState struct {
-	Capability      string
-	State           json.RawMessage
-	Delete          bool
-	CompareCurrent  bool
-	ExpectedPresent bool
-	ExpectedState   json.RawMessage
-	CheckOnly       bool
+	Capability                                  string
+	State, ExpectedState                        json.RawMessage
+	Delete, CompareCurrent, ExpectedPresent     bool
+	CheckOnly                                   bool
 }
 type AssistantFinal struct {
-	Content           string
-	Thinking          string
+	Content, Thinking string
 	State             json.RawMessage
 	CapabilityUpdates []CapabilityState
 	Continuation      *Continuation

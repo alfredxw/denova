@@ -108,8 +108,6 @@ func JSONResult(value any) (agentschema.ToolResult, error) {
 	return agentschema.TextToolResult(string(encoded)), nil
 }
 
-// fitToolResultBudget finds the largest count in [0, total] whose built ToolResult
-// fits both ModelContent and Details within maxResultBytes.
 func fitToolResultBudget(total, maxResultBytes int, build func(int) (agentschema.ToolResult, error)) (agentschema.ToolResult, int, error) {
 	full, err := build(total)
 	if err != nil || (len(full.ModelContent) <= maxResultBytes && len(full.Details) <= maxResultBytes) {
@@ -151,9 +149,6 @@ func lineNumbers(content string, start int) string {
 }
 
 func boundedString(content string, limit int) string {
-	if len(content) <= limit {
-		return content
-	}
 	out, _ := truncateUTF8WithMarker(content, "\n"+resultTruncatedMarker, limit)
 	return out
 }
@@ -192,8 +187,6 @@ func contextError(ctx context.Context) error {
 	return ctx.Err()
 }
 
-// --- Lazy toolset definition & schema helpers ---
-
 type definitionToolset struct {
 	build   func(context.Context) (agenttool.Toolset, error)
 	once    sync.Once
@@ -222,7 +215,7 @@ func (d *definitionToolset) InitializeDefinition(ctx context.Context) error {
 }
 
 func (d *definitionToolset) Identity() agentschema.CapabilityIdentity {
-	if err := d.InitializeDefinition(context.Background()); err != nil {
+	if d.InitializeDefinition(context.Background()) != nil {
 		return agentschema.CapabilityIdentity{}
 	}
 	return d.toolset.Identity()

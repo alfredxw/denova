@@ -25,9 +25,7 @@ import (
 var publicIDFallback atomic.Uint64
 
 // RunIDRequest is the application-owned context available when Agent admits a new Run.
-type RunIDRequest struct {
-	Session agentsession.Key
-}
+type RunIDRequest struct{ Session agentsession.Key }
 
 // RunIDGenerator lets an embedding application define its Run identity policy.
 type RunIDGenerator func(RunIDRequest) (string, error)
@@ -89,13 +87,12 @@ type sessionOpening struct {
 // Agent owns Session handles and serializes task-tree admission. Journals own
 // accepted inputs and execution facts; handles and waiters are process-local.
 type Agent struct {
-	ctx       context.Context
-	cancel    context.CancelFunc
-	source    agentengine.Source
-	store     agentsession.Store
-	runIDs    RunIDGenerator
-	cacheKeys agentschema.CacheKeyGenerator
-
+	ctx         context.Context
+	cancel      context.CancelFunc
+	source      agentengine.Source
+	store       agentsession.Store
+	runIDs      RunIDGenerator
+	cacheKeys   agentschema.CacheKeyGenerator
 	mu          sync.RWMutex
 	sessions    map[string]*Session
 	opening     map[string]sessionOpening
@@ -110,18 +107,17 @@ func New(lifecycle context.Context, source agentengine.Source, options ...Option
 	if lifecycle == nil {
 		lifecycle = context.Background()
 	}
-	switch static := source.(type) {
-	case agentengine.Definition:
-		initDef, err := agentengine.InitializeDefinition(lifecycle, static)
+	if def, ok := source.(agentengine.Definition); ok {
+		initDef, err := agentengine.InitializeDefinition(lifecycle, def)
 		if err != nil {
 			return nil, err
 		}
 		source = initDef
-	case *agentengine.Definition:
-		if static == nil {
+	} else if ptr, ok := source.(*agentengine.Definition); ok {
+		if ptr == nil {
 			return nil, errors.New("Agent Definition Source is required")
 		}
-		initDef, err := agentengine.InitializeDefinition(lifecycle, *static)
+		initDef, err := agentengine.InitializeDefinition(lifecycle, *ptr)
 		if err != nil {
 			return nil, err
 		}
@@ -140,6 +136,36 @@ func New(lifecycle context.Context, source agentengine.Source, options ...Option
 		ctx: ctx, cancel: cancel, source: source, store: cfg.store,
 		runIDs: cfg.runIDs, cacheKeys: cfg.cacheKeys, sessions: make(map[string]*Session),
 	}, nil
+}
+
+func (a *Agent) checkOpen() error {
+	if a == nil {
+		return agentschema.ErrAgentClosed
+	}
+	a.mu.RLock()
+	closed := a.closed
+	a.mu.RUnlock()
+	if closed {
+		return agentschema.ErrAgentClosed
+	}
+	return nil
+}
+
+func (a *Agent) lookupLive(key agentsession.Key) (*Session, string, error) {
+	canonical, err := agentsession.CanonicalKey(key)
+	if err != nil {
+		return nil, "", err
+	}
+	if a == nil {
+		return nil, "", agentschema.ErrAgentClosed
+	}
+	a.mu.RLock()
+	live, closed := a.sessions[canonical], a.closed
+	a.mu.RUnlock()
+	if closed {
+		return nil, "", agentschema.ErrAgentClosed
+	}
+	return live, canonical, nil
 }
 
 func (a *Agent) nextRunID(key agentsession.Key) (string, error) {
@@ -250,13 +276,10 @@ func (a *Agent) loadSession(ctx context.Context, key agentsession.Key, log agent
 	}
 	s := &Session{
 		agent: a, key: key, engine: eng, log: log,
-		capabilities:        make(map[string]json.RawMessage),
-		durableCapabilities: make(map[string]json.RawMessage),
-		runs:                make(map[string]*Run),
-		inputs:              make(map[string]*acceptedInput),
-		controlReceipts:     make(map[string]persistedControlReceipt),
-		observers:           make(map[uint64]*sessionObserver),
-		taskCompletions:     newTaskCompletionMailbox(),
+		capabilities: make(map[string]json.RawMessage), durableCapabilities: make(map[string]json.RawMessage),
+		runs: make(map[string]*Run), inputs: make(map[string]*acceptedInput),
+		controlReceipts: make(map[string]persistedControlReceipt), observers: make(map[uint64]*sessionObserver),
+		taskCompletions: newTaskCompletionMailbox(),
 	}
 	if canonical, ok := log.(agentsession.CanonicalMessageLog); ok {
 		s.canonicalMessages = canonical.CanonicalMessages()
@@ -282,15 +305,9 @@ func (a *Agent) loadSession(ctx context.Context, key agentsession.Key, log agent
 // InspectSession reads live state or replays an existing journal without
 // registering an execution handle, taking a writer lease, or resuming work.
 func (a *Agent) InspectSession(ctx context.Context, key agentsession.Key) (agentevent.SessionSnapshot, error) {
-	canonical, err := agentsession.CanonicalKey(key)
+	live, _, err := a.lookupLive(key)
 	if err != nil {
 		return agentevent.SessionSnapshot{}, err
-	}
-	a.mu.RLock()
-	live, closed := a.sessions[canonical], a.closed
-	a.mu.RUnlock()
-	if closed {
-		return agentevent.SessionSnapshot{}, agentschema.ErrAgentClosed
 	}
 	if live != nil {
 		live.mu.RLock()
@@ -320,22 +337,16 @@ func (a *Agent) InspectSession(ctx context.Context, key agentsession.Key) (agent
 }
 
 func (a *Agent) ListSessions(ctx context.Context, selector agentsession.Selector) ([]agentsession.Key, error) {
-	if a == nil {
-		return nil, agentschema.ErrAgentClosed
-	}
-	a.mu.RLock()
-	closed := a.closed
-	a.mu.RUnlock()
-	if closed {
-		return nil, agentschema.ErrAgentClosed
+	if err := a.checkOpen(); err != nil {
+		return nil, err
 	}
 	return a.store.List(ctx, selector)
 }
 
 // CountActiveSessions reports matching in-process Runs without opening durable terminal Sessions.
 func (a *Agent) CountActiveSessions(ctx context.Context, selector agentsession.Selector) (int, error) {
-	if a == nil {
-		return 0, agentschema.ErrAgentClosed
+	if err := a.checkOpen(); err != nil {
+		return 0, err
 	}
 	if err := selector.Validate(); err != nil {
 		return 0, err
@@ -444,15 +455,9 @@ func (a *Agent) Close(ctx context.Context) error {
 
 // SessionExists checks one exact identity without replay or catalog discovery.
 func (a *Agent) SessionExists(ctx context.Context, key agentsession.Key) (bool, error) {
-	canonical, err := agentsession.CanonicalKey(key)
+	live, canonical, err := a.lookupLive(key)
 	if err != nil {
 		return false, err
-	}
-	a.mu.RLock()
-	live, closed := a.sessions[canonical], a.closed
-	a.mu.RUnlock()
-	if closed {
-		return false, agentschema.ErrAgentClosed
 	}
 	if live != nil {
 		return true, nil
@@ -501,16 +506,14 @@ func (a *Agent) DeleteSessions(ctx context.Context, selector agentsession.Select
 	if err != nil {
 		return err
 	}
-	byCanonical := make(map[string]agentsession.Key, len(keys))
-	queue := make([]string, 0, len(keys))
+	byCanonical, queue := make(map[string]agentsession.Key, len(keys)), make([]string, 0, len(keys))
 	remember := func(k agentsession.Key) error {
 		canonical, err := agentsession.CanonicalKey(k)
 		if err != nil {
 			return err
 		}
 		if _, exists := byCanonical[canonical]; !exists {
-			byCanonical[canonical] = k
-			queue = append(queue, canonical)
+			byCanonical[canonical], queue = k, append(queue, canonical)
 		}
 		return nil
 	}
@@ -548,9 +551,7 @@ func (a *Agent) DeleteSessions(ctx context.Context, selector agentsession.Select
 	for canonical := range byCanonical {
 		ordered = append(ordered, canonical)
 	}
-	sort.Slice(ordered, func(i, j int) bool {
-		return sessionTreeDepth(byCanonical[ordered[i]]) > sessionTreeDepth(byCanonical[ordered[j]])
-	})
+	sort.Slice(ordered, func(i, j int) bool { return sessionTreeDepth(byCanonical[ordered[i]]) > sessionTreeDepth(byCanonical[ordered[j]]) })
 	var res error
 	for _, canonical := range ordered {
 		a.mu.RLock()
@@ -569,22 +570,20 @@ func sessionSelectorMatchesTree(selector agentsession.Selector, key agentsession
 		if selector.Matches(key) {
 			return true
 		}
-		parent, err := ParentSessionKey(key)
-		if err != nil {
+		var err error
+		if key, err = ParentSessionKey(key); err != nil {
 			return false
 		}
-		key = parent
 	}
 	return false
 }
 
 func sessionTreeDepth(key agentsession.Key) int {
 	for depth := 0; depth <= agentsession.MaxAttributes; depth++ {
-		parent, err := ParentSessionKey(key)
-		if err != nil {
+		var err error
+		if key, err = ParentSessionKey(key); err != nil {
 			return depth
 		}
-		key = parent
 	}
 	return agentsession.MaxAttributes + 1
 }
