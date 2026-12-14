@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"strconv"
@@ -18,7 +19,42 @@ import (
 	"denova/internal/style"
 )
 
-func (h *Handlers) HandleInteractiveStories(ctx context.Context, c *app.RequestContext) {
+const defaultInteractiveHistoryPageSize = 10
+
+func writeInteractiveStoryError(c *app.RequestContext, err error, allowBusy bool) {
+	switch {
+	case errors.Is(err, interactive.ErrNarrativeStyleOverrides):
+		writeErrorKey(c, consts.StatusBadRequest, "api.interactive.invalidNarrativeStyleOverrides")
+	case errors.Is(err, interactive.ErrDefaultAmbient):
+		writeErrorKey(c, consts.StatusBadRequest, "api.interactive.invalidDefaultAmbient")
+	case errors.Is(err, interactive.ErrDefaultBackground):
+		writeErrorKey(c, consts.StatusBadRequest, "api.interactive.invalidDefaultBackground")
+	case errors.Is(err, interactive.ErrSpeechContentMode):
+		writeErrorKey(c, consts.StatusBadRequest, "api.interactive.invalidSpeechContentMode")
+	case allowBusy && errors.Is(err, appsvc.ErrAgentOperationActive):
+		writeErrorKey(c, consts.StatusConflict, "api.interactive.storyStructureBusy")
+	default:
+		writeError(c, consts.StatusBadRequest, err.Error())
+	}
+}
+
+func bindJSONOrBadRequest(c *app.RequestContext, dst any, allowEmpty bool) bool {
+	if err := c.BindJSON(dst); err != nil && (!allowEmpty || len(c.Request.Body()) > 0) {
+		writeErrorKey(c, consts.StatusBadRequest, "api.common.invalidRequestWithDetail", "detail", err.Error())
+		return false
+	}
+	return true
+}
+
+func writeStatusOKOrBadRequest(c *app.RequestContext, err error) {
+	if err != nil {
+		writeError(c, consts.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(c, consts.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (h *Handlers) HandleInteractiveStories(_ context.Context, c *app.RequestContext) {
 	index, err := h.app.InteractiveStories()
 	if err != nil {
 		writeError(c, consts.StatusConflict, err.Error())
@@ -29,34 +65,20 @@ func (h *Handlers) HandleInteractiveStories(ctx context.Context, c *app.RequestC
 
 func (h *Handlers) HandleInteractiveStoryCreate(ctx context.Context, c *app.RequestContext) {
 	var body interactive.CreateStoryRequest
-	if err := c.BindJSON(&body); err != nil {
-		writeErrorKey(c, consts.StatusBadRequest, "api.common.invalidRequestWithDetail", "detail", err.Error())
+	if !bindJSONOrBadRequest(c, &body, false) {
 		return
 	}
 	story, err := h.app.CreateInteractiveStoryContext(ctx, body)
 	if err != nil {
-		if errors.Is(err, interactive.ErrDefaultAmbient) {
-			writeErrorKey(c, consts.StatusBadRequest, "api.interactive.invalidDefaultAmbient")
-			return
-		}
-		if errors.Is(err, interactive.ErrDefaultBackground) {
-			writeErrorKey(c, consts.StatusBadRequest, "api.interactive.invalidDefaultBackground")
-			return
-		}
-		if errors.Is(err, interactive.ErrSpeechContentMode) {
-			writeErrorKey(c, consts.StatusBadRequest, "api.interactive.invalidSpeechContentMode")
-			return
-		}
-		writeError(c, consts.StatusBadRequest, err.Error())
+		writeInteractiveStoryError(c, err, false)
 		return
 	}
 	writeJSON(c, consts.StatusOK, story)
 }
 
-func (h *Handlers) HandleInteractiveActorTraitRoll(ctx context.Context, c *app.RequestContext) {
+func (h *Handlers) HandleInteractiveActorTraitRoll(_ context.Context, c *app.RequestContext) {
 	var body interactive.ActorTraitRollRequest
-	if err := c.BindJSON(&body); err != nil {
-		writeErrorKey(c, consts.StatusBadRequest, "api.common.invalidRequestWithDetail", "detail", err.Error())
+	if !bindJSONOrBadRequest(c, &body, false) {
 		return
 	}
 	result, err := h.app.RollInteractiveActorTraits(body)
@@ -67,57 +89,28 @@ func (h *Handlers) HandleInteractiveActorTraitRoll(ctx context.Context, c *app.R
 	writeJSON(c, consts.StatusOK, result)
 }
 
-func (h *Handlers) HandleInteractiveStoryUpdate(ctx context.Context, c *app.RequestContext) {
+func (h *Handlers) HandleInteractiveStoryUpdate(_ context.Context, c *app.RequestContext) {
 	var body interactive.UpdateStoryRequest
-	if err := c.BindJSON(&body); err != nil {
-		writeErrorKey(c, consts.StatusBadRequest, "api.common.invalidRequestWithDetail", "detail", err.Error())
+	if !bindJSONOrBadRequest(c, &body, false) {
 		return
 	}
 	story, err := h.app.UpdateInteractiveStory(c.Param("id"), body)
 	if err != nil {
-		if errors.Is(err, interactive.ErrNarrativeStyleOverrides) {
-			writeErrorKey(c, consts.StatusBadRequest, "api.interactive.invalidNarrativeStyleOverrides")
-			return
-		}
-		if errors.Is(err, interactive.ErrDefaultAmbient) {
-			writeErrorKey(c, consts.StatusBadRequest, "api.interactive.invalidDefaultAmbient")
-			return
-		}
-		if errors.Is(err, interactive.ErrDefaultBackground) {
-			writeErrorKey(c, consts.StatusBadRequest, "api.interactive.invalidDefaultBackground")
-			return
-		}
-		if errors.Is(err, interactive.ErrSpeechContentMode) {
-			writeErrorKey(c, consts.StatusBadRequest, "api.interactive.invalidSpeechContentMode")
-			return
-		}
-		if errors.Is(err, appsvc.ErrAgentOperationActive) {
-			writeErrorKey(c, consts.StatusConflict, "api.interactive.storyStructureBusy")
-			return
-		}
-		writeError(c, consts.StatusBadRequest, err.Error())
+		writeInteractiveStoryError(c, err, true)
 		return
 	}
 	writeJSON(c, consts.StatusOK, story)
 }
 
-func (h *Handlers) HandleInteractiveStorySelect(ctx context.Context, c *app.RequestContext) {
-	if err := h.app.SelectInteractiveStory(c.Param("id")); err != nil {
-		writeError(c, consts.StatusBadRequest, err.Error())
-		return
-	}
-	writeJSON(c, consts.StatusOK, map[string]string{"status": "ok"})
+func (h *Handlers) HandleInteractiveStorySelect(_ context.Context, c *app.RequestContext) {
+	writeStatusOKOrBadRequest(c, h.app.SelectInteractiveStory(c.Param("id")))
 }
 
-func (h *Handlers) HandleInteractiveStoryDelete(ctx context.Context, c *app.RequestContext) {
-	if err := h.app.DeleteInteractiveStory(c.Param("id")); err != nil {
-		writeError(c, consts.StatusBadRequest, err.Error())
-		return
-	}
-	writeJSON(c, consts.StatusOK, map[string]string{"status": "ok"})
+func (h *Handlers) HandleInteractiveStoryDelete(_ context.Context, c *app.RequestContext) {
+	writeStatusOKOrBadRequest(c, h.app.DeleteInteractiveStory(c.Param("id")))
 }
 
-func (h *Handlers) HandleInteractiveSnapshot(ctx context.Context, c *app.RequestContext) {
+func (h *Handlers) HandleInteractiveSnapshot(_ context.Context, c *app.RequestContext) {
 	snapshot, err := h.app.InteractiveSnapshot(c.Param("id"), c.Query("branch"))
 	if err != nil {
 		writeError(c, consts.StatusNotFound, err.Error())
@@ -126,7 +119,7 @@ func (h *Handlers) HandleInteractiveSnapshot(ctx context.Context, c *app.Request
 	writeJSON(c, consts.StatusOK, snapshot)
 }
 
-func (h *Handlers) HandleInteractiveHistory(ctx context.Context, c *app.RequestContext) {
+func (h *Handlers) HandleInteractiveHistory(_ context.Context, c *app.RequestContext) {
 	limit := defaultInteractiveHistoryPageSize
 	if raw := strings.TrimSpace(c.Query("limit")); raw != "" {
 		parsed, err := strconv.Atoi(raw)
@@ -144,8 +137,6 @@ func (h *Handlers) HandleInteractiveHistory(ctx context.Context, c *app.RequestC
 	writeJSON(c, consts.StatusOK, page)
 }
 
-const defaultInteractiveHistoryPageSize = 10
-
 func (h *Handlers) HandleInteractiveExecutionDetails(ctx context.Context, c *app.RequestContext) {
 	details, err := h.app.InteractiveExecutionDetails(c.Param("id"), c.Query("branch"), c.Query("cursor"))
 	if err != nil {
@@ -156,10 +147,9 @@ func (h *Handlers) HandleInteractiveExecutionDetails(ctx context.Context, c *app
 	writeJSON(c, consts.StatusOK, details)
 }
 
-func (h *Handlers) HandleInteractiveRuleResolutionReroll(ctx context.Context, c *app.RequestContext) {
+func (h *Handlers) HandleInteractiveRuleResolutionReroll(_ context.Context, c *app.RequestContext) {
 	var body interactive.RuleResolutionRerollRequest
-	if err := c.BindJSON(&body); err != nil && len(c.Request.Body()) > 0 {
-		writeErrorKey(c, consts.StatusBadRequest, "api.common.invalidRequestWithDetail", "detail", err.Error())
+	if !bindJSONOrBadRequest(c, &body, true) {
 		return
 	}
 	if body.BranchID == "" {
@@ -175,8 +165,7 @@ func (h *Handlers) HandleInteractiveRuleResolutionReroll(ctx context.Context, c 
 
 func (h *Handlers) HandleInteractiveImageGenerate(ctx context.Context, c *app.RequestContext) {
 	var body interactive.InteractiveImageGenerateRequest
-	if err := c.BindJSON(&body); err != nil && len(c.Request.Body()) > 0 {
-		writeErrorKey(c, consts.StatusBadRequest, "api.common.invalidRequestWithDetail", "detail", err.Error())
+	if !bindJSONOrBadRequest(c, &body, true) {
 		return
 	}
 	if strings.TrimSpace(body.CommandID) == "" {
@@ -209,7 +198,7 @@ func (h *Handlers) HandleInteractiveImageGenerate(ctx context.Context, c *app.Re
 	writeJSON(c, consts.StatusOK, result)
 }
 
-func (h *Handlers) HandleInteractiveBranches(ctx context.Context, c *app.RequestContext) {
+func (h *Handlers) HandleInteractiveBranches(_ context.Context, c *app.RequestContext) {
 	branches, err := h.app.InteractiveBranches(c.Param("id"))
 	if err != nil {
 		writeError(c, consts.StatusNotFound, err.Error())
@@ -218,10 +207,9 @@ func (h *Handlers) HandleInteractiveBranches(ctx context.Context, c *app.Request
 	writeJSON(c, consts.StatusOK, map[string]any{"branches": branches})
 }
 
-func (h *Handlers) HandleInteractiveBranchCreate(ctx context.Context, c *app.RequestContext) {
+func (h *Handlers) HandleInteractiveBranchCreate(_ context.Context, c *app.RequestContext) {
 	var body interactive.CreateBranchRequest
-	if err := c.BindJSON(&body); err != nil {
-		writeErrorKey(c, consts.StatusBadRequest, "api.common.invalidRequestWithDetail", "detail", err.Error())
+	if !bindJSONOrBadRequest(c, &body, false) {
 		return
 	}
 	branch, err := h.app.CreateInteractiveBranch(c.Param("id"), body)
@@ -232,46 +220,31 @@ func (h *Handlers) HandleInteractiveBranchCreate(ctx context.Context, c *app.Req
 	writeJSON(c, consts.StatusOK, branch)
 }
 
-func (h *Handlers) HandleInteractiveBranchDelete(ctx context.Context, c *app.RequestContext) {
-	if err := h.app.DeleteInteractiveBranch(c.Param("id"), c.Param("branch")); err != nil {
-		writeError(c, consts.StatusBadRequest, err.Error())
-		return
-	}
-	writeJSON(c, consts.StatusOK, map[string]string{"status": "ok"})
+func (h *Handlers) HandleInteractiveBranchDelete(_ context.Context, c *app.RequestContext) {
+	writeStatusOKOrBadRequest(c, h.app.DeleteInteractiveBranch(c.Param("id"), c.Param("branch")))
 }
 
-func (h *Handlers) HandleInteractiveBranchSwitch(ctx context.Context, c *app.RequestContext) {
+func (h *Handlers) HandleInteractiveBranchSwitch(_ context.Context, c *app.RequestContext) {
 	var body struct {
 		BranchID string `json:"branch_id"`
 	}
-	if err := c.BindJSON(&body); err != nil {
-		writeErrorKey(c, consts.StatusBadRequest, "api.common.invalidRequestWithDetail", "detail", err.Error())
+	if !bindJSONOrBadRequest(c, &body, false) {
 		return
 	}
-	if err := h.app.SwitchInteractiveBranch(c.Param("id"), body.BranchID); err != nil {
-		writeError(c, consts.StatusBadRequest, err.Error())
-		return
-	}
-	writeJSON(c, consts.StatusOK, map[string]string{"status": "ok"})
+	writeStatusOKOrBadRequest(c, h.app.SwitchInteractiveBranch(c.Param("id"), body.BranchID))
 }
 
-func (h *Handlers) HandleInteractiveTurnVersionSwitch(ctx context.Context, c *app.RequestContext) {
+func (h *Handlers) HandleInteractiveTurnVersionSwitch(_ context.Context, c *app.RequestContext) {
 	var body interactive.SwitchTurnVersionRequest
-	if err := c.BindJSON(&body); err != nil {
-		writeErrorKey(c, consts.StatusBadRequest, "api.common.invalidRequestWithDetail", "detail", err.Error())
+	if !bindJSONOrBadRequest(c, &body, false) {
 		return
 	}
-	if err := h.app.SwitchInteractiveTurnVersion(c.Param("id"), body); err != nil {
-		writeError(c, consts.StatusBadRequest, err.Error())
-		return
-	}
-	writeJSON(c, consts.StatusOK, map[string]string{"status": "ok"})
+	writeStatusOKOrBadRequest(c, h.app.SwitchInteractiveTurnVersion(c.Param("id"), body))
 }
 
-func (h *Handlers) HandleInteractiveTurnNarrativeUpdate(ctx context.Context, c *app.RequestContext) {
+func (h *Handlers) HandleInteractiveTurnNarrativeUpdate(_ context.Context, c *app.RequestContext) {
 	var body interactive.UpdateTurnNarrativeRequest
-	if err := c.BindJSON(&body); err != nil {
-		writeErrorKey(c, consts.StatusBadRequest, "api.common.invalidRequestWithDetail", "detail", err.Error())
+	if !bindJSONOrBadRequest(c, &body, false) {
 		return
 	}
 	body.TurnID = c.Param("turn_id")
@@ -287,10 +260,9 @@ func (h *Handlers) HandleInteractiveTurnNarrativeUpdate(ctx context.Context, c *
 	writeJSON(c, consts.StatusOK, result)
 }
 
-func (h *Handlers) HandleInteractiveBranchPlanUpdate(ctx context.Context, c *app.RequestContext) {
+func (h *Handlers) HandleInteractiveBranchPlanUpdate(_ context.Context, c *app.RequestContext) {
 	var body interactive.UpdateBranchPlanRequest
-	if err := c.BindJSON(&body); err != nil {
-		writeErrorKey(c, consts.StatusBadRequest, "api.common.invalidRequestWithDetail", "detail", err.Error())
+	if !bindJSONOrBadRequest(c, &body, false) {
 		return
 	}
 	body.BranchID = c.Param("branch")
@@ -312,8 +284,7 @@ func (h *Handlers) HandleInteractiveContextCompaction(ctx context.Context, c *ap
 		BranchID  string `json:"branch_id"`
 		Branch    string `json:"branch"`
 	}
-	if err := c.BindJSON(&body); err != nil && len(c.Request.Body()) > 0 {
-		writeErrorKey(c, consts.StatusBadRequest, "api.common.invalidRequestWithDetail", "detail", err.Error())
+	if !bindJSONOrBadRequest(c, &body, true) {
 		return
 	}
 	branchID := body.BranchID
@@ -347,51 +318,70 @@ func (h *Handlers) HandleInteractiveContextCompactionRemove(ctx context.Context,
 	writeJSON(c, consts.StatusOK, map[string]bool{"removed": removed})
 }
 
-func (h *Handlers) HandleInteractiveTellers(ctx context.Context, c *app.RequestContext) {
-	tellers, err := h.app.ResourceCatalog().Tellers()
+func (h *Handlers) HandleInteractiveTurnPresentationUpdate(_ context.Context, c *app.RequestContext) {
+	var body interactive.UpdateTurnPresentationRequest
+	if !bindJSONOrBadRequest(c, &body, false) {
+		return
+	}
+	body.TurnID = c.Param("turn_id")
+	if err := h.app.UpdateInteractiveTurnPresentation(c.Param("id"), body); err != nil {
+		writeErrorKey(c, consts.StatusConflict, "api.interactive.presentationUpdateFailed")
+		return
+	}
+	writeJSON(c, consts.StatusOK, map[string]string{"status": "ok"})
+}
+
+// Generic preset CRUD helpers shared by the 6 preset resource endpoints.
+
+func handlePresetList[T any](c *app.RequestContext, key string, extra map[string]any, list func() ([]T, error)) {
+	items, err := list()
 	if err != nil {
 		writeError(c, consts.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(c, consts.StatusOK, map[string]any{"tellers": tellers, "default_id": style.DefaultID})
+	resp := map[string]any{key: items}
+	for k, v := range extra {
+		resp[k] = v
+	}
+	writeJSON(c, consts.StatusOK, resp)
 }
 
-func (h *Handlers) HandleInteractiveTeller(ctx context.Context, c *app.RequestContext) {
-	id := c.Param("id")
-	teller, err := h.app.ResourceCatalog().Teller(id)
+func handlePresetGet[T any](c *app.RequestContext, get func(string) (T, error)) {
+	item, err := get(c.Param("id"))
 	if err != nil {
 		writeError(c, consts.StatusNotFound, err.Error())
 		return
 	}
-	writeJSON(c, consts.StatusOK, teller)
+	writeJSON(c, consts.StatusOK, item)
 }
 
-func (h *Handlers) HandleInteractiveTellerCreate(ctx context.Context, c *app.RequestContext) {
-	var body teller.Definition
-	if err := c.BindJSON(&body); err != nil {
-		writeErrorKey(c, consts.StatusBadRequest, "api.common.invalidRequestWithDetail", "detail", err.Error())
+func handlePresetCreate[T any](c *app.RequestContext, create func(T) (T, error)) {
+	var body T
+	if !bindJSONOrBadRequest(c, &body, false) {
 		return
 	}
-	teller, err := h.app.ResourceCatalog().CreateTeller(body)
+	item, err := create(body)
 	if err != nil {
 		writeError(c, consts.StatusBadRequest, err.Error())
 		return
 	}
-	writeJSON(c, consts.StatusOK, teller)
+	writeJSON(c, consts.StatusOK, item)
 }
 
-func (h *Handlers) HandleInteractiveTellerUpdate(ctx context.Context, c *app.RequestContext) {
-	var body struct {
-		teller.Definition
+func handlePresetUpdate[T any](c *app.RequestContext, conflictErr error, update func(string, T, string) (T, error)) {
+	raw := c.Request.Body()
+	var item T
+	var rev struct {
 		BaseRevision string `json:"base_revision"`
 	}
-	if err := c.BindJSON(&body); err != nil {
+	if err := json.Unmarshal(raw, &item); err != nil {
 		writeErrorKey(c, consts.StatusBadRequest, "api.common.invalidRequestWithDetail", "detail", err.Error())
 		return
 	}
-	updated, err := h.app.ResourceCatalog().UpdateTeller(c.Param("id"), body.Definition, body.BaseRevision)
+	_ = json.Unmarshal(raw, &rev)
+	updated, err := update(c.Param("id"), item, rev.BaseRevision)
 	if err != nil {
-		if errors.Is(err, teller.ErrRevisionConflict) {
+		if conflictErr != nil && errors.Is(err, conflictErr) {
 			writeErrorKey(c, consts.StatusConflict, "api.resource.revisionConflict")
 			return
 		}
@@ -401,329 +391,98 @@ func (h *Handlers) HandleInteractiveTellerUpdate(ctx context.Context, c *app.Req
 	writeJSON(c, consts.StatusOK, updated)
 }
 
-func (h *Handlers) HandleInteractiveTellerDelete(ctx context.Context, c *app.RequestContext) {
-	if err := h.app.ResourceCatalog().DeleteTeller(c.Param("id")); err != nil {
-		writeError(c, consts.StatusBadRequest, err.Error())
-		return
-	}
-	writeJSON(c, consts.StatusOK, map[string]string{"status": "ok"})
+func (h *Handlers) HandleInteractiveTellers(_ context.Context, c *app.RequestContext) {
+	handlePresetList(c, "tellers", map[string]any{"default_id": style.DefaultID}, h.app.ResourceCatalog().Tellers)
+}
+func (h *Handlers) HandleInteractiveTeller(_ context.Context, c *app.RequestContext) {
+	handlePresetGet(c, h.app.ResourceCatalog().Teller)
+}
+func (h *Handlers) HandleInteractiveTellerCreate(_ context.Context, c *app.RequestContext) {
+	handlePresetCreate(c, h.app.ResourceCatalog().CreateTeller)
+}
+func (h *Handlers) HandleInteractiveTellerUpdate(_ context.Context, c *app.RequestContext) {
+	handlePresetUpdate(c, teller.ErrRevisionConflict, h.app.ResourceCatalog().UpdateTeller)
+}
+func (h *Handlers) HandleInteractiveTellerDelete(_ context.Context, c *app.RequestContext) {
+	writeStatusOKOrBadRequest(c, h.app.ResourceCatalog().DeleteTeller(c.Param("id")))
 }
 
-func (h *Handlers) HandleGamePlanningTemplates(ctx context.Context, c *app.RequestContext) {
-	items, err := h.app.ResourceCatalog().GamePlanningTemplates()
-	if err != nil {
-		writeError(c, consts.StatusInternalServerError, err.Error())
-		return
-	}
-	writeJSON(c, consts.StatusOK, map[string]any{"game_planning_templates": items})
+func (h *Handlers) HandleGamePlanningTemplates(_ context.Context, c *app.RequestContext) {
+	handlePresetList(c, "game_planning_templates", nil, h.app.ResourceCatalog().GamePlanningTemplates)
+}
+func (h *Handlers) HandleGamePlanningTemplate(_ context.Context, c *app.RequestContext) {
+	handlePresetGet(c, h.app.ResourceCatalog().GamePlanningTemplate)
+}
+func (h *Handlers) HandleGamePlanningTemplateCreate(_ context.Context, c *app.RequestContext) {
+	handlePresetCreate(c, h.app.ResourceCatalog().CreateGamePlanningTemplate)
+}
+func (h *Handlers) HandleGamePlanningTemplateUpdate(_ context.Context, c *app.RequestContext) {
+	handlePresetUpdate(c, interactive.ErrGamePlanningTemplateRevisionConflict, h.app.ResourceCatalog().UpdateGamePlanningTemplate)
+}
+func (h *Handlers) HandleGamePlanningTemplateDelete(_ context.Context, c *app.RequestContext) {
+	writeStatusOKOrBadRequest(c, h.app.ResourceCatalog().DeleteGamePlanningTemplate(c.Param("id")))
 }
 
-func (h *Handlers) HandleGamePlanningTemplate(ctx context.Context, c *app.RequestContext) {
-	item, err := h.app.ResourceCatalog().GamePlanningTemplate(c.Param("id"))
-	if err != nil {
-		writeError(c, consts.StatusNotFound, err.Error())
-		return
-	}
-	writeJSON(c, consts.StatusOK, item)
+func (h *Handlers) HandleEventPackages(_ context.Context, c *app.RequestContext) {
+	handlePresetList(c, "event_packages", nil, h.app.ResourceCatalog().EventPackages)
+}
+func (h *Handlers) HandleEventPackage(_ context.Context, c *app.RequestContext) {
+	handlePresetGet(c, h.app.ResourceCatalog().EventPackage)
+}
+func (h *Handlers) HandleEventPackageCreate(_ context.Context, c *app.RequestContext) {
+	handlePresetCreate(c, h.app.ResourceCatalog().CreateEventPackage)
+}
+func (h *Handlers) HandleEventPackageUpdate(_ context.Context, c *app.RequestContext) {
+	handlePresetUpdate(c, interactive.ErrEventPackageRevisionConflict, h.app.ResourceCatalog().UpdateEventPackage)
+}
+func (h *Handlers) HandleEventPackageDelete(_ context.Context, c *app.RequestContext) {
+	writeStatusOKOrBadRequest(c, h.app.ResourceCatalog().DeleteEventPackage(c.Param("id")))
 }
 
-func (h *Handlers) HandleGamePlanningTemplateCreate(ctx context.Context, c *app.RequestContext) {
-	var body interactive.GamePlanningTemplate
-	if err := c.BindJSON(&body); err != nil {
-		writeErrorKey(c, consts.StatusBadRequest, "api.common.invalidRequestWithDetail", "detail", err.Error())
-		return
-	}
-	item, err := h.app.ResourceCatalog().CreateGamePlanningTemplate(body)
-	if err != nil {
-		writeError(c, consts.StatusBadRequest, err.Error())
-		return
-	}
-	writeJSON(c, consts.StatusOK, item)
+func (h *Handlers) HandleRuleSystems(_ context.Context, c *app.RequestContext) {
+	handlePresetList(c, "rule_systems", nil, h.app.ResourceCatalog().RuleSystems)
+}
+func (h *Handlers) HandleRuleSystem(_ context.Context, c *app.RequestContext) {
+	handlePresetGet(c, h.app.ResourceCatalog().RuleSystem)
+}
+func (h *Handlers) HandleRuleSystemCreate(_ context.Context, c *app.RequestContext) {
+	handlePresetCreate(c, h.app.ResourceCatalog().CreateRuleSystem)
+}
+func (h *Handlers) HandleRuleSystemUpdate(_ context.Context, c *app.RequestContext) {
+	handlePresetUpdate(c, interactive.ErrRuleSystemRevisionConflict, h.app.ResourceCatalog().UpdateRuleSystem)
+}
+func (h *Handlers) HandleRuleSystemDelete(_ context.Context, c *app.RequestContext) {
+	writeStatusOKOrBadRequest(c, h.app.ResourceCatalog().DeleteRuleSystem(c.Param("id")))
 }
 
-func (h *Handlers) HandleGamePlanningTemplateUpdate(ctx context.Context, c *app.RequestContext) {
-	var body struct {
-		interactive.GamePlanningTemplate
-		BaseRevision string `json:"base_revision"`
-	}
-	if err := c.BindJSON(&body); err != nil {
-		writeErrorKey(c, consts.StatusBadRequest, "api.common.invalidRequestWithDetail", "detail", err.Error())
-		return
-	}
-	item, err := h.app.ResourceCatalog().UpdateGamePlanningTemplate(c.Param("id"), body.GamePlanningTemplate, body.BaseRevision)
-	if err != nil {
-		if errors.Is(err, interactive.ErrGamePlanningTemplateRevisionConflict) {
-			writeErrorKey(c, consts.StatusConflict, "api.resource.revisionConflict")
-			return
-		}
-		writeError(c, consts.StatusBadRequest, err.Error())
-		return
-	}
-	writeJSON(c, consts.StatusOK, item)
+func (h *Handlers) HandleActorStates(_ context.Context, c *app.RequestContext) {
+	handlePresetList(c, "actor_states", nil, h.app.ResourceCatalog().ActorStates)
+}
+func (h *Handlers) HandleActorState(_ context.Context, c *app.RequestContext) {
+	handlePresetGet(c, h.app.ResourceCatalog().ActorState)
+}
+func (h *Handlers) HandleActorStateCreate(_ context.Context, c *app.RequestContext) {
+	handlePresetCreate(c, h.app.ResourceCatalog().CreateActorState)
+}
+func (h *Handlers) HandleActorStateUpdate(_ context.Context, c *app.RequestContext) {
+	handlePresetUpdate(c, interactive.ErrActorStateRevisionConflict, h.app.ResourceCatalog().UpdateActorState)
+}
+func (h *Handlers) HandleActorStateDelete(_ context.Context, c *app.RequestContext) {
+	writeStatusOKOrBadRequest(c, h.app.ResourceCatalog().DeleteActorState(c.Param("id")))
 }
 
-func (h *Handlers) HandleGamePlanningTemplateDelete(ctx context.Context, c *app.RequestContext) {
-	if err := h.app.ResourceCatalog().DeleteGamePlanningTemplate(c.Param("id")); err != nil {
-		writeError(c, consts.StatusBadRequest, err.Error())
-		return
-	}
-	writeJSON(c, consts.StatusOK, map[string]string{"status": "ok"})
+func (h *Handlers) HandleImagePresets(_ context.Context, c *app.RequestContext) {
+	handlePresetList(c, "presets", nil, h.app.ResourceCatalog().ImagePresets)
 }
-
-func (h *Handlers) HandleEventPackages(ctx context.Context, c *app.RequestContext) {
-	items, err := h.app.ResourceCatalog().EventPackages()
-	if err != nil {
-		writeError(c, consts.StatusInternalServerError, err.Error())
-		return
-	}
-	writeJSON(c, consts.StatusOK, map[string]any{"event_packages": items})
+func (h *Handlers) HandleImagePreset(_ context.Context, c *app.RequestContext) {
+	handlePresetGet(c, h.app.ResourceCatalog().ImagePreset)
 }
-
-func (h *Handlers) HandleEventPackage(ctx context.Context, c *app.RequestContext) {
-	item, err := h.app.ResourceCatalog().EventPackage(c.Param("id"))
-	if err != nil {
-		writeError(c, consts.StatusNotFound, err.Error())
-		return
-	}
-	writeJSON(c, consts.StatusOK, item)
+func (h *Handlers) HandleImagePresetCreate(_ context.Context, c *app.RequestContext) {
+	handlePresetCreate(c, h.app.ResourceCatalog().CreateImagePreset)
 }
-
-func (h *Handlers) HandleEventPackageCreate(ctx context.Context, c *app.RequestContext) {
-	var body interactive.EventPackageModule
-	if err := c.BindJSON(&body); err != nil {
-		writeErrorKey(c, consts.StatusBadRequest, "api.common.invalidRequestWithDetail", "detail", err.Error())
-		return
-	}
-	item, err := h.app.ResourceCatalog().CreateEventPackage(body)
-	if err != nil {
-		writeError(c, consts.StatusBadRequest, err.Error())
-		return
-	}
-	writeJSON(c, consts.StatusOK, item)
+func (h *Handlers) HandleImagePresetUpdate(_ context.Context, c *app.RequestContext) {
+	handlePresetUpdate(c, imagepreset.ErrPresetRevisionConflict, h.app.ResourceCatalog().UpdateImagePreset)
 }
-
-func (h *Handlers) HandleEventPackageUpdate(ctx context.Context, c *app.RequestContext) {
-	var body struct {
-		interactive.EventPackageModule
-		BaseRevision string `json:"base_revision"`
-	}
-	if err := c.BindJSON(&body); err != nil {
-		writeErrorKey(c, consts.StatusBadRequest, "api.common.invalidRequestWithDetail", "detail", err.Error())
-		return
-	}
-	item, err := h.app.ResourceCatalog().UpdateEventPackage(c.Param("id"), body.EventPackageModule, body.BaseRevision)
-	if err != nil {
-		if errors.Is(err, interactive.ErrEventPackageRevisionConflict) {
-			writeErrorKey(c, consts.StatusConflict, "api.resource.revisionConflict")
-			return
-		}
-		writeError(c, consts.StatusBadRequest, err.Error())
-		return
-	}
-	writeJSON(c, consts.StatusOK, item)
-}
-
-func (h *Handlers) HandleEventPackageDelete(ctx context.Context, c *app.RequestContext) {
-	if err := h.app.ResourceCatalog().DeleteEventPackage(c.Param("id")); err != nil {
-		writeError(c, consts.StatusBadRequest, err.Error())
-		return
-	}
-	writeJSON(c, consts.StatusOK, map[string]string{"status": "ok"})
-}
-
-func (h *Handlers) HandleRuleSystems(ctx context.Context, c *app.RequestContext) {
-	items, err := h.app.ResourceCatalog().RuleSystems()
-	if err != nil {
-		writeError(c, consts.StatusInternalServerError, err.Error())
-		return
-	}
-	writeJSON(c, consts.StatusOK, map[string]any{"rule_systems": items})
-}
-
-func (h *Handlers) HandleRuleSystem(ctx context.Context, c *app.RequestContext) {
-	item, err := h.app.ResourceCatalog().RuleSystem(c.Param("id"))
-	if err != nil {
-		writeError(c, consts.StatusNotFound, err.Error())
-		return
-	}
-	writeJSON(c, consts.StatusOK, item)
-}
-
-func (h *Handlers) HandleRuleSystemCreate(ctx context.Context, c *app.RequestContext) {
-	var body interactive.RuleSystemModule
-	if err := c.BindJSON(&body); err != nil {
-		writeErrorKey(c, consts.StatusBadRequest, "api.common.invalidRequestWithDetail", "detail", err.Error())
-		return
-	}
-	item, err := h.app.ResourceCatalog().CreateRuleSystem(body)
-	if err != nil {
-		writeError(c, consts.StatusBadRequest, err.Error())
-		return
-	}
-	writeJSON(c, consts.StatusOK, item)
-}
-
-func (h *Handlers) HandleRuleSystemUpdate(ctx context.Context, c *app.RequestContext) {
-	var body struct {
-		interactive.RuleSystemModule
-		BaseRevision string `json:"base_revision"`
-	}
-	if err := c.BindJSON(&body); err != nil {
-		writeErrorKey(c, consts.StatusBadRequest, "api.common.invalidRequestWithDetail", "detail", err.Error())
-		return
-	}
-	item, err := h.app.ResourceCatalog().UpdateRuleSystem(c.Param("id"), body.RuleSystemModule, body.BaseRevision)
-	if err != nil {
-		if errors.Is(err, interactive.ErrRuleSystemRevisionConflict) {
-			writeErrorKey(c, consts.StatusConflict, "api.resource.revisionConflict")
-			return
-		}
-		writeError(c, consts.StatusBadRequest, err.Error())
-		return
-	}
-	writeJSON(c, consts.StatusOK, item)
-}
-
-func (h *Handlers) HandleRuleSystemDelete(ctx context.Context, c *app.RequestContext) {
-	if err := h.app.ResourceCatalog().DeleteRuleSystem(c.Param("id")); err != nil {
-		writeError(c, consts.StatusBadRequest, err.Error())
-		return
-	}
-	writeJSON(c, consts.StatusOK, map[string]string{"status": "ok"})
-}
-
-func (h *Handlers) HandleActorStates(ctx context.Context, c *app.RequestContext) {
-	items, err := h.app.ResourceCatalog().ActorStates()
-	if err != nil {
-		writeError(c, consts.StatusInternalServerError, err.Error())
-		return
-	}
-	writeJSON(c, consts.StatusOK, map[string]any{"actor_states": items})
-}
-
-func (h *Handlers) HandleActorState(ctx context.Context, c *app.RequestContext) {
-	item, err := h.app.ResourceCatalog().ActorState(c.Param("id"))
-	if err != nil {
-		writeError(c, consts.StatusNotFound, err.Error())
-		return
-	}
-	writeJSON(c, consts.StatusOK, item)
-}
-
-func (h *Handlers) HandleActorStateCreate(ctx context.Context, c *app.RequestContext) {
-	var body interactive.ActorStateModule
-	if err := c.BindJSON(&body); err != nil {
-		writeErrorKey(c, consts.StatusBadRequest, "api.common.invalidRequestWithDetail", "detail", err.Error())
-		return
-	}
-	item, err := h.app.ResourceCatalog().CreateActorState(body)
-	if err != nil {
-		writeError(c, consts.StatusBadRequest, err.Error())
-		return
-	}
-	writeJSON(c, consts.StatusOK, item)
-}
-
-func (h *Handlers) HandleActorStateUpdate(ctx context.Context, c *app.RequestContext) {
-	var body struct {
-		interactive.ActorStateModule
-		BaseRevision string `json:"base_revision"`
-	}
-	if err := c.BindJSON(&body); err != nil {
-		writeErrorKey(c, consts.StatusBadRequest, "api.common.invalidRequestWithDetail", "detail", err.Error())
-		return
-	}
-	item, err := h.app.ResourceCatalog().UpdateActorState(c.Param("id"), body.ActorStateModule, body.BaseRevision)
-	if err != nil {
-		if errors.Is(err, interactive.ErrActorStateRevisionConflict) {
-			writeErrorKey(c, consts.StatusConflict, "api.resource.revisionConflict")
-			return
-		}
-		writeError(c, consts.StatusBadRequest, err.Error())
-		return
-	}
-	writeJSON(c, consts.StatusOK, item)
-}
-
-func (h *Handlers) HandleActorStateDelete(ctx context.Context, c *app.RequestContext) {
-	if err := h.app.ResourceCatalog().DeleteActorState(c.Param("id")); err != nil {
-		writeError(c, consts.StatusBadRequest, err.Error())
-		return
-	}
-	writeJSON(c, consts.StatusOK, map[string]string{"status": "ok"})
-}
-
-func (h *Handlers) HandleImagePresets(ctx context.Context, c *app.RequestContext) {
-	presets, err := h.app.ResourceCatalog().ImagePresets()
-	if err != nil {
-		writeError(c, consts.StatusInternalServerError, err.Error())
-		return
-	}
-	writeJSON(c, consts.StatusOK, map[string]any{"presets": presets})
-}
-
-func (h *Handlers) HandleImagePreset(ctx context.Context, c *app.RequestContext) {
-	preset, err := h.app.ResourceCatalog().ImagePreset(c.Param("id"))
-	if err != nil {
-		writeError(c, consts.StatusNotFound, err.Error())
-		return
-	}
-	writeJSON(c, consts.StatusOK, preset)
-}
-
-func (h *Handlers) HandleImagePresetCreate(ctx context.Context, c *app.RequestContext) {
-	var body imagepreset.Preset
-	if err := c.BindJSON(&body); err != nil {
-		writeErrorKey(c, consts.StatusBadRequest, "api.common.invalidRequestWithDetail", "detail", err.Error())
-		return
-	}
-	preset, err := h.app.ResourceCatalog().CreateImagePreset(body)
-	if err != nil {
-		writeError(c, consts.StatusBadRequest, err.Error())
-		return
-	}
-	writeJSON(c, consts.StatusOK, preset)
-}
-
-func (h *Handlers) HandleImagePresetUpdate(ctx context.Context, c *app.RequestContext) {
-	var body struct {
-		imagepreset.Preset
-		BaseRevision string `json:"base_revision"`
-	}
-	if err := c.BindJSON(&body); err != nil {
-		writeErrorKey(c, consts.StatusBadRequest, "api.common.invalidRequestWithDetail", "detail", err.Error())
-		return
-	}
-	preset, err := h.app.ResourceCatalog().UpdateImagePreset(c.Param("id"), body.Preset, body.BaseRevision)
-	if err != nil {
-		if errors.Is(err, imagepreset.ErrPresetRevisionConflict) {
-			writeErrorKey(c, consts.StatusConflict, "api.resource.revisionConflict")
-			return
-		}
-		writeError(c, consts.StatusBadRequest, err.Error())
-		return
-	}
-	writeJSON(c, consts.StatusOK, preset)
-}
-
-func (h *Handlers) HandleImagePresetDelete(ctx context.Context, c *app.RequestContext) {
-	if err := h.app.ResourceCatalog().DeleteImagePreset(c.Param("id")); err != nil {
-		writeError(c, consts.StatusBadRequest, err.Error())
-		return
-	}
-	writeJSON(c, consts.StatusOK, map[string]string{"status": "ok"})
-}
-
-func (h *Handlers) HandleInteractiveTurnPresentationUpdate(ctx context.Context, c *app.RequestContext) {
-	var body interactive.UpdateTurnPresentationRequest
-	if err := c.BindJSON(&body); err != nil {
-		writeErrorKey(c, consts.StatusBadRequest, "api.common.invalidRequestWithDetail", "detail", err.Error())
-		return
-	}
-	body.TurnID = c.Param("turn_id")
-	if err := h.app.UpdateInteractiveTurnPresentation(c.Param("id"), body); err != nil {
-		writeErrorKey(c, consts.StatusConflict, "api.interactive.presentationUpdateFailed")
-		return
-	}
-	writeJSON(c, consts.StatusOK, map[string]string{"status": "ok"})
+func (h *Handlers) HandleImagePresetDelete(_ context.Context, c *app.RequestContext) {
+	writeStatusOKOrBadRequest(c, h.app.ResourceCatalog().DeleteImagePreset(c.Param("id")))
 }

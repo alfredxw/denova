@@ -3,7 +3,6 @@ package handlers
 import (
 	"context"
 	"errors"
-	"io"
 
 	"github.com/cloudwego/hertz/pkg/app"
 	"github.com/cloudwego/hertz/pkg/protocol/consts"
@@ -90,31 +89,11 @@ func (h *Handlers) HandleLoreItemMaterialUpload(ctx context.Context, c *app.Requ
 	if !ok {
 		return
 	}
-	fileHeader, err := c.FormFile("file")
-	if err != nil {
-		writeErrorKey(c, consts.StatusBadRequest, "api.lore.materialUploadRequired")
+	filename, data, ok := readUploadedFile(c, lore.MaxMaterialUploadBytes, "api.lore.materialUploadRequired", "api.lore.materialTooLarge", "api.lore.materialReadFailed")
+	if !ok {
 		return
 	}
-	if fileHeader.Size > lore.MaxMaterialUploadBytes {
-		writeErrorKey(c, consts.StatusBadRequest, "api.lore.materialTooLarge")
-		return
-	}
-	file, err := fileHeader.Open()
-	if err != nil {
-		writeErrorKey(c, consts.StatusBadRequest, "api.lore.materialReadFailed", "detail", err.Error())
-		return
-	}
-	defer file.Close()
-	data, err := io.ReadAll(io.LimitReader(file, lore.MaxMaterialUploadBytes+1))
-	if err != nil {
-		writeErrorKey(c, consts.StatusBadRequest, "api.lore.materialReadFailed", "detail", err.Error())
-		return
-	}
-	if len(data) > lore.MaxMaterialUploadBytes {
-		writeErrorKey(c, consts.StatusBadRequest, "api.lore.materialTooLarge")
-		return
-	}
-	item, err := h.app.Lore().UploadItemMaterial(ctx, scope.ProjectID, c.Param("id"), fileHeader.Filename, data)
+	item, err := h.app.Lore().UploadItemMaterial(ctx, scope.ProjectID, c.Param("id"), filename, data)
 	if err != nil {
 		switch {
 		case errors.Is(err, lore.ErrMaterialInvalid):

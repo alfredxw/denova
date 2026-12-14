@@ -5,7 +5,6 @@ import (
 	"denova/internal/analytics"
 	"encoding/json"
 	"errors"
-	"io"
 	"log/slog"
 	"net/url"
 	"os"
@@ -176,7 +175,7 @@ func (h *Handlers) HandleBookCoverUpload(ctx context.Context, c *app.RequestCont
 		writeErrorKey(c, consts.StatusBadRequest, "api.books.pathRequired")
 		return
 	}
-	filename, data, ok := readBookCoverUpload(c)
+	filename, data, ok := readUploadedFile(c, MaxBookCoverUploadBytes, "api.books.coverUploadRequired", "api.books.coverTooLarge", "api.books.coverReadFailed")
 	if !ok {
 		return
 	}
@@ -301,36 +300,6 @@ func isSafeASCIIExt(ext string) bool {
 		}
 	}
 	return true
-}
-
-func readBookCoverUpload(c *app.RequestContext) (string, []byte, bool) {
-	fileHeader, err := c.FormFile("file")
-	if err != nil {
-		writeErrorKey(c, consts.StatusBadRequest, "api.books.coverUploadRequired")
-		return "", nil, false
-	}
-	if fileHeader.Size > MaxBookCoverUploadBytes {
-		writeErrorKey(c, consts.StatusBadRequest, "api.books.coverTooLarge")
-		return "", nil, false
-	}
-
-	file, err := fileHeader.Open()
-	if err != nil {
-		writeErrorKey(c, consts.StatusBadRequest, "api.books.coverReadFailed", "detail", err.Error())
-		return "", nil, false
-	}
-	defer file.Close()
-
-	data, err := io.ReadAll(io.LimitReader(file, MaxBookCoverUploadBytes+1))
-	if err != nil {
-		writeErrorKey(c, consts.StatusBadRequest, "api.books.coverReadFailed", "detail", err.Error())
-		return "", nil, false
-	}
-	if int64(len(data)) > MaxBookCoverUploadBytes {
-		writeErrorKey(c, consts.StatusBadRequest, "api.books.coverTooLarge")
-		return "", nil, false
-	}
-	return fileHeader.Filename, data, true
 }
 
 // handleBookRemove POST /api/books/remove — 移除书籍记录，不删除磁盘目录。

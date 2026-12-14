@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"log/slog"
 	"maps"
 	"os"
@@ -47,33 +46,7 @@ func (h *Handlers) HandleCharacterCardPreview(ctx context.Context, c *app.Reques
 }
 
 func readCharacterCardUpload(c *app.RequestContext) (string, []byte, bool) {
-	fileHeader, err := c.FormFile("file")
-	if err != nil {
-		writeErrorKey(c, consts.StatusBadRequest, "api.characterCard.uploadRequired")
-		return "", nil, false
-	}
-	if fileHeader.Size > MaxCharacterCardUploadBytes {
-		writeErrorKey(c, consts.StatusBadRequest, "api.characterCard.tooLarge")
-		return "", nil, false
-	}
-
-	file, err := fileHeader.Open()
-	if err != nil {
-		writeErrorKey(c, consts.StatusBadRequest, "api.characterCard.readFailed", "detail", err.Error())
-		return "", nil, false
-	}
-	defer file.Close()
-
-	data, err := io.ReadAll(io.LimitReader(file, MaxCharacterCardUploadBytes+1))
-	if err != nil {
-		writeErrorKey(c, consts.StatusBadRequest, "api.characterCard.readFailed", "detail", err.Error())
-		return "", nil, false
-	}
-	if int64(len(data)) > MaxCharacterCardUploadBytes {
-		writeErrorKey(c, consts.StatusBadRequest, "api.characterCard.tooLarge")
-		return "", nil, false
-	}
-	return fileHeader.Filename, data, true
+	return readUploadedFile(c, MaxCharacterCardUploadBytes, "api.characterCard.uploadRequired", "api.characterCard.tooLarge", "api.characterCard.readFailed")
 }
 
 type characterCardImportTarget string
