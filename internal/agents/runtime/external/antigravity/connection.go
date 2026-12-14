@@ -1,5 +1,4 @@
 // Package antigravity drives Antigravity CLI's native NDJSON headless protocol.
-// Product history and committed tool effects remain owned by external.Host.
 package antigravity
 
 import (
@@ -9,7 +8,6 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -21,81 +19,55 @@ import (
 	"github.com/Masterminds/semver/v3"
 )
 
-// MinimumVersion is the version verified for unlimited headless NDJSON turns.
-const MinimumVersion = "1.4.2"
+const (
+	MinimumVersion        = "1.4.2"
+	MinimumWindowsVersion = "1.4.4"
+	catalogTimeout        = 40 * time.Second
+)
 
-// MinimumWindowsVersion is the first CLI version supporting Windows AppContainer terminal sandboxing.
-const MinimumWindowsVersion = "1.4.4"
-const infrastructureTimeout = 15 * time.Second
+var (
+	ErrVersionUnsupported     = errors.New("unsupported Antigravity CLI version")
+	errAuthenticationRequired = errors.New("Antigravity authentication required")
+)
 
-// catalogTimeout covers the `models` command, which resolves the catalog over
-// the network and needs 5-11s on a container behind a proxy. The control-plane
-// timeout killed it mid-flight and surfaced as a failed connection.
-const catalogTimeout = 40 * time.Second
-
-var ErrVersionUnsupported = errors.New("unsupported Antigravity CLI version")
-var errAuthenticationRequired = errors.New("Antigravity authentication required")
-
-// ProcessOptions identifies an already discovered host-local CLI invocation.
 type ProcessOptions struct {
 	Executable string
 	Args       []string
 }
 
 type Client struct {
-	options ProcessOptions
-	env     []string
-	version string
-	mu      sync.Mutex
-	state   external.ConnectionState
-	closed  bool
-	active  map[*exec.Cmd]context.CancelFunc
-	bridges *bridgeServer
+	external.CLIClient
+	routerMu sync.Mutex
+	bridges  *external.MCPRouter
 }
 
 func Connect(ctx context.Context, options ProcessOptions) (*Client, error) {
 	if !filepath.IsAbs(options.Executable) {
 		return nil, errors.New("Antigravity executable must be absolute")
 	}
-	c := &Client{options: options, env: hostruntime.WithSystemProxy(ctx, os.Environ()),
-		state: external.ConnectionState{Status: "unchecked"}, active: map[*exec.Cmd]context.CancelFunc{}}
-	ctx, cancel := context.WithTimeout(ctx, infrastructureTimeout)
+	c := &Client{CLIClient: external.NewCLIClient(options.Executable, options.Args, hostruntime.WithSystemProxy(ctx, os.Environ()))}
+	setup, cancel := context.WithTimeout(ctx, external.InfrastructureTimeout)
 	defer cancel()
-	body, err := c.command(ctx, "--version").Output()
+	v, err := external.CheckVersion(setup, c.Command(setup, "--version"), "Antigravity CLI",
+		func(s string) (string, bool) { s = strings.TrimSpace(s); return s, s != "" }, MinimumVersion, ErrVersionUnsupported)
 	if err != nil {
-		return nil, fmt.Errorf("read Antigravity CLI version: %w", err)
+		return nil, err
 	}
-	version, err := semver.StrictNewVersion(strings.TrimSpace(string(body)))
-	if err != nil || version.LessThan(semver.MustParse(MinimumVersion)) {
+	if runtime.GOOS == "windows" && v.LessThan(semver.MustParse(MinimumWindowsVersion)) {
 		return nil, ErrVersionUnsupported
 	}
-	if runtime.GOOS == "windows" && version.LessThan(semver.MustParse(MinimumWindowsVersion)) {
-		return nil, ErrVersionUnsupported
-	}
-	helpCmd := c.command(ctx, "--help")
+	helpCmd := c.Command(setup, "--help")
 	helpCmd.Stderr = nil
 	helpOut, err := helpCmd.CombinedOutput()
 	if err != nil {
 		return nil, fmt.Errorf("read Antigravity CLI capabilities: %w", err)
 	}
-	help := string(helpOut)
-	if !strings.Contains(help, "--settings") || !strings.Contains(help, "--sandbox") {
+	if help := string(helpOut); !strings.Contains(help, "--settings") || !strings.Contains(help, "--sandbox") {
 		return nil, fmt.Errorf("%w: CLI lacks required --settings or --sandbox isolation flags", ErrVersionUnsupported)
 	}
-	c.version = version.String()
-	slog.InfoContext(ctx, "[external-runtime] detected Antigravity CLI", "version", c.version)
+	c.VersionStr = v.String()
+	slog.InfoContext(ctx, "[external-runtime] detected Antigravity CLI", "version", c.VersionStr)
 	return c, nil
-}
-
-func (c *Client) command(ctx context.Context, args ...string) *exec.Cmd {
-	return external.NewCLICommand(ctx, c.options.Executable, c.options.Args, c.env, infrastructureTimeout, args...)
-}
-
-func (c *Client) Version() string { return c.version }
-func (c *Client) Status() external.ConnectionState {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.state
 }
 
 func (c *Client) Check(ctx context.Context) (external.ConnectionState, error) {
@@ -103,108 +75,72 @@ func (c *Client) Check(ctx context.Context) (external.ConnectionState, error) {
 	return state, err
 }
 
-// Probe answers readiness and the catalog from the same `models` invocation. The
-// CLI exposes no separate account handshake, so probing twice would spawn the
-// process twice for one answer.
-func (c *Client) Probe(ctx context.Context) (state external.ConnectionState, models external.Models, err error) {
-	state = external.ConnectionState{Status: "unavailable", ReasonKey: "agentRuntime.connectionFailed"}
-	defer func() {
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		if c.closed {
-			state = external.ConnectionState{Status: "unavailable", ReasonKey: "agentRuntime.connectionLost"}
-			err = errors.New("Antigravity connection is closed")
-			models = external.Models{}
-			c.state = state
-			return
-		}
-		// Interrupted discovery retains the last confirmed readiness, while
-		// authentication, isolation and catalog errors replace it.
-		if state.Status == "unavailable" && c.state.Status == "ready" &&
-			!errors.Is(err, ErrUnsafeCustomization) &&
-			state.ReasonKey != "agentRuntime.antigravityIsolationUnsupported" &&
-			(errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
-			state = c.state
-			models = external.Models{}
-			return
-		}
-		c.state = state
-	}()
-	if err := checkIsolation(""); err != nil {
-		return external.ConnectionState{Status: "unavailable", ReasonKey: "agentRuntime.antigravityIsolationUnsupported"}, external.Models{}, err
-	}
-	models, err = c.Models(ctx)
-	if errors.Is(err, errAuthenticationRequired) {
-		return external.ConnectionState{Status: "auth_required"}, external.Models{}, nil
-	}
-	if err != nil {
-		return state, external.Models{}, err
-	}
-	return external.ConnectionState{Status: "ready"}, models, nil
+func (c *Client) Probe(ctx context.Context) (external.ConnectionState, external.Models, error) {
+	return c.ProbeCatalog(ctx, external.ProbeOptions{
+		ClosedErr: "Antigravity connection is closed",
+		Precheck: func() (external.ConnectionState, error) {
+			if err := checkIsolation(""); err != nil {
+				return external.ConnectionState{Status: "unavailable", ReasonKey: "agentRuntime.antigravityIsolationUnsupported"}, err
+			}
+			return external.ConnectionState{}, nil
+		},
+		Fetch:   c.Models,
+		AuthErr: errAuthenticationRequired,
+		PreserveOnInterrupt: func(state external.ConnectionState, err error) bool {
+			return !errors.Is(err, ErrUnsafeCustomization) && state.ReasonKey != "agentRuntime.antigravityIsolationUnsupported"
+		},
+	})
 }
 
 func (c *Client) Close() error {
-	c.mu.Lock()
-	c.closed = true
-	c.state = external.ConnectionState{Status: "unavailable", ReasonKey: "agentRuntime.connectionLost"}
-	for _, cancel := range c.active {
-		cancel()
-	}
-	bridges := c.bridges
-	c.bridges = nil
-	c.mu.Unlock()
-	if bridges != nil {
-		bridges.close()
-	}
-	return nil
+	return c.CLIClient.Close(func() {
+		c.routerMu.Lock()
+		bridges := c.bridges
+		c.bridges = nil
+		c.routerMu.Unlock()
+		bridges.Close()
+	})
 }
 
-func (c *Client) attachBridge(ctx context.Context, sessionID string, tools []external.Tool, host external.Host, runCancel context.CancelFunc) (*toolBridge, error) {
-	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
+func (c *Client) attachBridge(ctx context.Context, sessionID string, tools []external.Tool, host external.Host, runCancel context.CancelFunc) (*external.MCPRouteLease, error) {
+	c.routerMu.Lock()
+	if c.Status().ReasonKey == "agentRuntime.connectionLost" {
+		c.routerMu.Unlock()
 		return nil, errors.New("Antigravity connection is closed")
 	}
-	server := c.bridges
-	if server == nil {
+	router := c.bridges
+	if router == nil {
 		if sessionID != "" {
-			c.mu.Unlock()
+			c.routerMu.Unlock()
 			return nil, fmt.Errorf("%w: Antigravity MCP bridge for conversation %s is no longer available", external.ErrSessionUnavailable, sessionID)
 		}
-		created, err := startBridgeServer(c.dropBridgeServer)
+		created, err := external.StartMCPRouter("Antigravity", func(failed *external.MCPRouter) {
+			c.routerMu.Lock()
+			if c.bridges == failed {
+				c.bridges = nil
+			}
+			c.routerMu.Unlock()
+		})
 		if err != nil {
-			c.mu.Unlock()
+			c.routerMu.Unlock()
 			return nil, err
 		}
-		c.bridges = created
-		server = created
+		c.bridges, router = created, created
 	}
-	c.mu.Unlock()
-	return server.attach(ctx, sessionID, tools, host, runCancel)
+	c.routerMu.Unlock()
+	return router.Attach(ctx, sessionID, tools, host, runCancel)
 }
 
 func (c *Client) releaseBridgeSession(sessionID string) {
 	if sessionID == "" {
 		return
 	}
-	c.mu.Lock()
-	server := c.bridges
-	c.mu.Unlock()
-	if server != nil {
-		server.releaseSession(sessionID)
-	}
+	c.routerMu.Lock()
+	router := c.bridges
+	c.routerMu.Unlock()
+	router.ReleaseSession(sessionID)
 }
 
-func (c *Client) dropBridgeServer(failed *bridgeServer) {
-	c.mu.Lock()
-	if c.bridges == failed {
-		c.bridges = nil
-	}
-	c.mu.Unlock()
-}
-
-// Models uses the CLI's read-only catalog command, which currently exposes text
-// columns rather than JSON. It never sends a prompt or starts a model turn.
 func (c *Client) Models(ctx context.Context) (external.Models, error) {
 	ctx, cancel := context.WithTimeout(ctx, catalogTimeout)
 	defer cancel()
@@ -213,33 +149,27 @@ func (c *Client) Models(ctx context.Context) (external.Models, error) {
 		return external.Models{}, err
 	}
 	defer os.RemoveAll(dir)
-	cmd := c.command(ctx, "models")
-	cmd.Dir = dir
-	cmd.Stdin = strings.NewReader("")
-	var diagnostics bytes.Buffer
-	cmd.Stderr = &diagnostics
+	cmd := c.Command(ctx, "models")
+	var diag bytes.Buffer
+	cmd.Dir, cmd.Stdin, cmd.Stderr = dir, strings.NewReader(""), &diag
 	body, err := cmd.Output()
 	models, decodeErr := decodeModels(string(body))
-	// Native 1.4.2 writes its unauthenticated catalog diagnostic to stderr
-	// and exits 1; supported fixture/CLI variants also report it on stdout.
-	if errors.Is(decodeErr, errAuthenticationRequired) || strings.Contains(diagnostics.String(), "Please sign in") || strings.Contains(diagnostics.String(), "authentication required") {
+	if errors.Is(decodeErr, errAuthenticationRequired) || strings.Contains(diag.String(), "Please sign in") || strings.Contains(diag.String(), "authentication required") {
 		return external.Models{}, errAuthenticationRequired
 	}
 	if err != nil {
 		return external.Models{}, fmt.Errorf("read Antigravity models: %w", errors.Join(err, ctx.Err()))
 	}
 	if len(bytes.TrimSpace(body)) == 0 {
-		return decodeModels(diagnostics.String())
+		return decodeModels(diag.String())
 	}
 	return models, decodeErr
 }
 
 func decodeModels(body string) (external.Models, error) {
-	result := external.Models{Items: []external.Model{}}
-	seen := map[string]bool{}
+	result, seen := external.Models{Items: []external.Model{}}, map[string]bool{}
 	for _, line := range strings.Split(body, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || line == "Fetching available models..." {
+		if line = strings.TrimSpace(line); line == "" || line == "Fetching available models..." {
 			continue
 		}
 		if strings.Contains(line, "Please sign in") || strings.Contains(line, "authentication required") {
@@ -255,8 +185,6 @@ func decodeModels(body string) (external.Models, error) {
 	if len(result.Items) == 0 {
 		return result, errors.New("Antigravity returned an empty model catalog")
 	}
-	// Preserve runtime-owned slugs (including their effort suffix). The CLI does
-	// not mark a default in this catalog, so the first entry is only a UI choice.
 	result.DefaultID = result.Items[0].ID
 	return result, nil
 }

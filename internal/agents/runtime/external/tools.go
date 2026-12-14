@@ -10,10 +10,12 @@ import (
 	"fmt"
 	"log/slog"
 
+	"denova/config"
 	agentchat "denova/internal/agents/chat"
 	agentrun "denova/internal/agents/run"
 	externaljournal "denova/internal/agents/runtime/external/journal"
 	"denova/internal/agents/session"
+	"denova/internal/agents/toolapproval"
 	"denova/internal/agents/toolruntime"
 	"denova/internal/i18n"
 
@@ -38,11 +40,11 @@ type toolAttempt struct {
 func prepareTools(ctx context.Context, definitions []agenttool.ToolDefinition) (map[string]preparedTool, []Tool, error) {
 	prepared := make(map[string]preparedTool, len(definitions))
 	wire := make([]Tool, 0, len(definitions))
-	for _, definition := range definitions {
-		if err := definition.Validate(ctx); err != nil {
+	for _, def := range definitions {
+		if err := def.Validate(ctx); err != nil {
 			return nil, nil, err
 		}
-		info, err := definition.Tool.Info(ctx)
+		info, err := def.Tool.Info(ctx)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -57,7 +59,7 @@ func prepareTools(ctx context.Context, definitions []agenttool.ToolDefinition) (
 		if err != nil {
 			return nil, nil, err
 		}
-		prepared[info.Name] = preparedTool{definition: definition, snapshot: agenttool.ToolDefinitionSnapshot{Info: info, Descriptor: definition.Descriptor}}
+		prepared[info.Name] = preparedTool{definition: def, snapshot: agenttool.ToolDefinitionSnapshot{Info: info, Descriptor: def.Descriptor}}
 		wire = append(wire, Tool{Name: info.Name, Description: info.Desc, Schema: body})
 	}
 	if _, exists := prepared["ask"]; !exists {
@@ -66,21 +68,21 @@ func prepareTools(ctx context.Context, definitions []agenttool.ToolDefinition) (
 	return prepared, wire, nil
 }
 
-func (operation *Operation) CallTool(ctx context.Context, call ToolCall) (ToolResult, error) {
+func (op *Operation) CallTool(ctx context.Context, call ToolCall) (ToolResult, error) {
 	if call.ID == "" || len(call.ID) > 4096 || len(call.Arguments) > 4<<20 || !json.Valid(call.Arguments) {
-		return ToolResult{Text: "Invalid host tool call.", Success: false}, nil
+		return ToolResult{Text: "Invalid host tool call."}, nil
 	}
-	definition, found := operation.definitions[call.Name]
+	def, found := op.definitions[call.Name]
 	if !found {
-		return ToolResult{Text: "Unknown host tool.", Success: false}, nil
+		return ToolResult{Text: "Unknown host tool."}, nil
 	}
-	operation.mu.Lock()
-	if operation.closed {
-		operation.mu.Unlock()
+	op.mu.Lock()
+	if op.closed {
+		op.mu.Unlock()
 		return ToolResult{}, errors.New("external operation is closed")
 	}
-	if prior := operation.calls[call.ID]; prior != nil {
-		operation.mu.Unlock()
+	if prior := op.calls[call.ID]; prior != nil {
+		op.mu.Unlock()
 		if prior.call.Name != call.Name || !bytes.Equal(prior.call.Arguments, call.Arguments) {
 			return ToolResult{}, errors.New("provider call ID was reused with different arguments")
 		}
@@ -91,70 +93,66 @@ func (operation *Operation) CallTool(ctx context.Context, call ToolCall) (ToolRe
 			return prior.result, prior.err
 		}
 	}
-	if operation.calls == nil {
-		operation.calls = map[string]*toolAttempt{}
+	if op.calls == nil {
+		op.calls = map[string]*toolAttempt{}
 	}
 	attempt := &toolAttempt{call: call, done: make(chan struct{})}
-	operation.calls[call.ID] = attempt
-	operation.workers.Add(1)
-	runContext := operation.runContext
-	operation.mu.Unlock()
-	defer operation.workers.Done()
+	op.calls[call.ID] = attempt
+	op.workers.Add(1)
+	runContext := op.runContext
+	op.mu.Unlock()
+	defer op.workers.Done()
 	if runContext == nil {
 		attempt.err = errors.New("external operation has not started")
 		close(attempt.done)
 		return ToolResult{}, attempt.err
 	}
 	callCtx, cancel := context.WithCancel(ctx)
-	stop := context.AfterFunc(runContext, cancel)
-	defer stop()
+	defer context.AfterFunc(runContext, cancel)()
 	defer cancel()
 	func() {
 		defer close(attempt.done)
 		defer func() {
-			if value := recover(); value != nil {
-				attempt.err = fmt.Errorf("host tool panic: %v", value)
+			if v := recover(); v != nil {
+				attempt.err = fmt.Errorf("host tool panic: %v", v)
 			}
 		}()
-		attempt.result, attempt.err = operation.invoke(callCtx, call, definition)
+		attempt.result, attempt.err = op.invoke(callCtx, call, def)
 	}()
 	return attempt.result, attempt.err
 }
 
-func (operation *Operation) invoke(ctx context.Context, call ToolCall, tool preparedTool) (ToolResult, error) {
+func (op *Operation) invoke(ctx context.Context, call ToolCall, tool preparedTool) (ToolResult, error) {
 	digest := sha256.Sum256([]byte(call.ID))
-	executionID := operation.id + "-" + hex.EncodeToString(digest[:])
+	execID := op.id + "-" + hex.EncodeToString(digest[:])
 	var question agentinteraction.InteractionRequest
 	if call.Name == "ask" {
 		var err error
-		question, err = QuestionRequest(executionID, call.Arguments)
-		if err != nil {
+		if question, err = QuestionRequest(execID, call.Arguments); err != nil {
 			return ToolResult{Text: "Invalid question: " + err.Error()}, nil
 		}
 	}
-	recovery := externaljournal.NonReplayable
-	switch tool.definition.Descriptor.Recovery {
-	case agenttool.ToolRecoveryReadOnly:
-		recovery = externaljournal.ReadOnly
-	case agenttool.ToolRecoveryReconcilable:
-		recovery = externaljournal.ReceiptVerifiable
-	case agenttool.ToolRecoveryIdempotent, agenttool.ToolRecoveryNonIdempotent:
-		// Idempotency without a durable domain receipt is not crash recovery.
+	recovery := map[agenttool.ToolRecoveryClass]externaljournal.Recovery{
+		agenttool.ToolRecoveryReadOnly:     externaljournal.ReadOnly,
+		agenttool.ToolRecoveryReconcilable: externaljournal.ReceiptVerifiable,
+	}[tool.definition.Descriptor.Recovery]
+	if recovery == "" {
+		recovery = externaljournal.NonReplayable
 	}
-	if err := operation.transition(ctx, externaljournal.ToolStarted, externaljournal.StartedTool{ExecutionID: executionID, AgentKind: operation.request.ToolPolicy.AgentKind, Tool: call.Name, Arguments: call.Arguments, Recovery: recovery}); err != nil {
+	if err := op.transition(ctx, externaljournal.ToolStarted, externaljournal.StartedTool{
+		ExecutionID: execID, AgentKind: op.request.ToolPolicy.AgentKind, Tool: call.Name, Arguments: call.Arguments, Recovery: recovery,
+	}); err != nil {
 		return ToolResult{}, err
 	}
 	if call.Name == "ask" {
-		pending := agentchat.ProjectPendingInteraction(question, agentrun.RuntimeStatus{ActiveCommandID: agentrun.CommandID(operation.request.CommandID), ActiveOperation: agentrun.OperationID(operation.id)})
-		pending.ToolCallID = executionID
-		pending.AgentKind = operation.request.ToolPolicy.AgentKind
-		operation.send(agentrun.Event{Type: "ask_pending", Data: pending})
-		answer, err := operation.service.Interactions.Wait(ctx, operation.request.ProjectID, operation.request.Session, operation.id, executionID)
+		pending := agentchat.ProjectPendingInteraction(question, agentrun.RuntimeStatus{ActiveCommandID: agentrun.CommandID(op.request.CommandID), ActiveOperation: agentrun.OperationID(op.id)})
+		pending.ToolCallID, pending.AgentKind = execID, op.request.ToolPolicy.AgentKind
+		op.send(agentrun.Event{Type: "ask_pending", Data: pending})
+		answer, err := op.service.Interactions.Wait(ctx, op.request.ProjectID, op.request.Session, op.id, execID)
 		if err != nil && errors.Is(context.Cause(ctx), ErrInteractionWithdrawn) {
 			reason := "runtime_withdrawn"
-			answer, err = operation.service.Interactions.Resolve(context.WithoutCancel(ctx), operation.request.ProjectID, operation.request.Session, question.ID, nil, &reason)
-			if errors.Is(err, ErrAskConflict) {
-				answer, err = operation.service.Interactions.Wait(context.WithoutCancel(ctx), operation.request.ProjectID, operation.request.Session, operation.id, executionID)
+			if answer, err = op.service.Interactions.Resolve(context.WithoutCancel(ctx), op.request.ProjectID, op.request.Session, question.ID, nil, &reason); errors.Is(err, ErrAskConflict) {
+				answer, err = op.service.Interactions.Wait(context.WithoutCancel(ctx), op.request.ProjectID, op.request.Session, op.id, execID)
 			}
 		}
 		if err != nil {
@@ -164,30 +162,27 @@ func (operation *Operation) invoke(ctx context.Context, call ToolCall, tool prep
 		if err != nil {
 			return ToolResult{}, err
 		}
-		operation.send(agentrun.Event{Type: "ask_resolved", Data: answer})
+		op.send(agentrun.Event{Type: "ask_resolved", Data: answer})
 		return ToolResult{Text: string(body), Success: true}, nil
 	}
-	operation.send(agentrun.Event{Type: "tool_call", Data: map[string]any{"id": executionID, "name": call.Name, "args": string(call.Arguments), "run_id": operation.id, "tool_presentation": tool.definition.Descriptor.Presentation}})
-	ctx = agenttool.ContextWithToolArtifactBackend(ctx, operation.request.Session.ToolArtifactStore())
-	// Review groups must refer to the same run as the visible and persisted
-	// output. The controller's logical operation can span several such runs.
-	identity := toolruntime.HostToolIdentity{OperationID: operation.id, ExecutionID: executionID, ProviderCallID: call.ID, SessionID: operation.request.Session.ID, ReviewThreadID: operation.request.ReviewThreadID}
+	op.send(agentrun.Event{Type: "tool_call", Data: map[string]any{"id": execID, "name": call.Name, "args": string(call.Arguments), "run_id": op.id, "tool_presentation": tool.definition.Descriptor.Presentation}})
+	ctx = agenttool.ContextWithToolArtifactBackend(ctx, op.request.Session.ToolArtifactStore())
+	identity := toolruntime.HostToolIdentity{OperationID: op.id, ExecutionID: execID, ProviderCallID: call.ID, SessionID: op.request.Session.ID, ReviewThreadID: op.request.ReviewThreadID}
+
 	var result agentschema.ToolResult
 	var callErr error
 	var invocation toolruntime.HostToolInvocation
-	executionCall, artifactPath := operation.projectArtifactRead(ctx, call)
-	if reason := operation.hostPermissionError(executionCall, tool, artifactPath); reason != "" {
-		result = agenttool.ToolErrorResult(reason, i18n.New(operation.request.Locale).T("agentRuntime.toolPermissionDenied", "tool", call.Name))
+	executionCall, artifactPath := op.projectArtifactRead(ctx, call)
+	if reason := op.hostPermissionError(executionCall, tool, artifactPath); reason != "" {
+		result = agenttool.ToolErrorResult(reason, i18n.New(op.request.Locale).T("agentRuntime.toolPermissionDenied", "tool", call.Name))
 	} else {
-		outcome, err := toolruntime.InvokeHostTool(ctx, operation.request.ToolPolicy, identity, tool.definition, string(executionCall.Arguments))
+		outcome, err := toolruntime.InvokeHostTool(ctx, op.request.ToolPolicy, identity, tool.definition, string(executionCall.Arguments))
 		result, invocation, callErr = outcome.Result, outcome.Invocation, err
 	}
 	if callErr != nil {
 		if invocation == toolruntime.HostToolNotInvoked {
-			result = agenttool.ToolErrorResult("Tool execution did not start. No tool side effects occurred.", i18n.New(operation.request.Locale).T("agentRuntime.toolNotExecuted"))
+			result = agenttool.ToolErrorResult("Tool execution did not start. No tool side effects occurred.", i18n.New(op.request.Locale).T("agentRuntime.toolNotExecuted"))
 		} else if tool.definition.Descriptor.MutationScope != agenttool.ToolMutationNone && len(result.Details) == 0 && len(result.Effects) == 0 {
-			// No receipt can establish whether this call changed the domain. Keep
-			// its start unresolved and interrupt the operation; never replay it.
 			return ToolResult{}, callErr
 		}
 		if result.ModelContent == "" {
@@ -195,23 +190,20 @@ func (operation *Operation) invoke(ctx context.Context, call ToolCall, tool prep
 		}
 	}
 	settleCtx := context.WithoutCancel(ctx)
-	processor := publicresult.Standard(publicresult.Policy{MaxBytes: operation.request.ToolPolicy.ToolResultMaxBytes})
-	processed, processErr := processor.Process(settleCtx, publicresult.ToolResultProcessRequest{ToolName: call.Name, Arguments: string(call.Arguments), ExecutionID: executionID, ProviderCallID: call.ID, Definition: tool.snapshot, Result: result})
-	if processErr != nil {
-		return ToolResult{}, processErr
-	}
-	processed, err := agenttool.NormalizeToolResult(processed, tool.definition.Descriptor)
+	processed, err := publicresult.Standard(publicresult.Policy{MaxBytes: op.request.ToolPolicy.ToolResultMaxBytes}).Process(settleCtx, publicresult.ToolResultProcessRequest{
+		ToolName: call.Name, Arguments: string(call.Arguments), ExecutionID: execID, ProviderCallID: call.ID, Definition: tool.snapshot, Result: result,
+	})
 	if err != nil {
 		return ToolResult{}, err
 	}
-	// Domain receipts and portable artifact references survive independently of
-	// the bounded model text. No provider continuation or private reasoning is stored.
-	receipt := &externaljournal.ToolReceipt{
-		Details: processed.Details, Effects: processed.Effects,
-		Artifacts: processed.Artifacts, Attachments: processed.Attachments,
+	if processed, err = agenttool.NormalizeToolResult(processed, tool.definition.Descriptor); err != nil {
+		return ToolResult{}, err
 	}
-	finished := externaljournal.FinishedTool{ExecutionID: executionID, Success: !processed.IsError(), Result: processed.ModelContent, Receipt: receipt}
-	if err := operation.transition(settleCtx, externaljournal.ToolFinished, finished); err != nil {
+	finished := externaljournal.FinishedTool{
+		ExecutionID: execID, Success: !processed.IsError(), Result: processed.ModelContent,
+		Receipt: &externaljournal.ToolReceipt{Details: processed.Details, Effects: processed.Effects, Artifacts: processed.Artifacts, Attachments: processed.Attachments},
+	}
+	if err := op.transition(settleCtx, externaljournal.ToolFinished, finished); err != nil {
 		return ToolResult{}, err
 	}
 	for _, effect := range processed.Effects {
@@ -222,61 +214,98 @@ func (operation *Operation) invoke(ctx context.Context, call ToolCall, tool prep
 		if err != nil {
 			return ToolResult{}, err
 		}
-		operation.mu.Lock()
-		operation.mutations = append(operation.mutations, mutation)
-		operation.mu.Unlock()
+		op.mu.Lock()
+		op.mutations = append(op.mutations, mutation)
+		op.mu.Unlock()
 	}
-	data := map[string]any{"id": executionID, "name": call.Name, "content": processed.DisplayContent, "status": string(processed.Status), "run_id": operation.id, "tool_presentation": tool.definition.Descriptor.Presentation}
+	data := map[string]any{"id": execID, "name": call.Name, "content": processed.DisplayContent, "status": string(processed.Status), "run_id": op.id, "tool_presentation": tool.definition.Descriptor.Presentation}
 	domainPayload := processed.ModelContent
 	if len(processed.Details) != 0 && json.Valid(processed.Details) {
 		domainPayload = string(processed.Details)
 	}
-	for _, warning := range agentchat.ProjectToolResult(operation.request.ProjectID, call.Name, domainPayload, data, operation.send) {
+	for _, warning := range agentchat.ProjectToolResult(op.request.ProjectID, call.Name, domainPayload, data, op.send) {
 		slog.WarnContext(ctx, "[external-runtime] project ToolResult display data failed", "tool", call.Name, "error", warning)
 	}
-	operation.send(agentrun.Event{Type: "tool_result", Data: data})
-	images, err := projectToolImages(settleCtx, operation.request.Session, processed.Attachments)
+	op.send(agentrun.Event{Type: "tool_result", Data: data})
+	images, err := projectToolImages(settleCtx, op.request.Session, processed.Attachments)
 	if err != nil {
 		return ToolResult{}, err
 	}
 	return ToolResult{Text: finished.Result, Success: finished.Success, Images: images}, callErr
 }
 
-// Artifact references in live results and reconstructed history are relative to
-// the session store. Resolve those reads before permission checks and execution;
-// the canonical call above retains the original portable arguments. Other read
-// paths continue through their existing filesystem or URI adapter.
-func (operation *Operation) projectArtifactRead(ctx context.Context, call ToolCall) (ToolCall, string) {
-	if call.Name != "read" {
+func (op *Operation) projectArtifactRead(ctx context.Context, call ToolCall) (ToolCall, string) {
+	resolver, ok := op.request.Session.ToolArtifactStore().(agenttool.ToolArtifactPathResolver)
+	if call.Name != "read" || !ok {
 		return call, ""
 	}
-	resolver, ok := operation.request.Session.ToolArtifactStore().(agenttool.ToolArtifactPathResolver)
-	if !ok {
-		return call, ""
-	}
-	var arguments map[string]json.RawMessage
+	var args map[string]json.RawMessage
 	var path string
-	if json.Unmarshal(call.Arguments, &arguments) != nil || json.Unmarshal(arguments["path"], &path) != nil {
+	if json.Unmarshal(call.Arguments, &args) != nil || json.Unmarshal(args["path"], &path) != nil {
 		return call, ""
 	}
 	resolved, err := resolver.ResolveToolArtifactPath(ctx, path)
 	if err != nil {
 		return call, ""
 	}
-	arguments["path"], _ = json.Marshal(resolved)
-	call.Arguments, _ = json.Marshal(arguments)
+	args["path"], _ = json.Marshal(resolved)
+	call.Arguments, _ = json.Marshal(args)
 	return call, resolved
 }
 
-func (operation *Operation) transition(ctx context.Context, kind externaljournal.Kind, data any) error {
-	record, err := externaljournal.NewRecord(kind, operation.id, operation.request.Revision, data)
+func (op *Operation) transition(ctx context.Context, kind externaljournal.Kind, data any) error {
+	rec, err := externaljournal.NewRecord(kind, op.id, op.request.Revision, data)
 	if err != nil {
 		return err
 	}
-	return operation.request.Session.UpdateExternal(ctx, operation.request.Revision, func(state session.ExternalState) (session.ExternalTransaction, error) {
-		if _, err := operation.owned(state); err != nil {
-			return session.ExternalTransaction{}, err
-		}
-		return session.ExternalTransaction{Records: []externaljournal.Record{record}}, nil
+	return op.request.Session.UpdateExternal(ctx, op.request.Revision, func(state session.ExternalState) (session.ExternalTransaction, error) {
+		_, err := op.owned(state)
+		return session.ExternalTransaction{Records: []externaljournal.Record{rec}}, err
 	})
+}
+
+func (op *Operation) hostPermissionError(call ToolCall, tool preparedTool, artifactPath string) string {
+	op.mu.Lock()
+	files := append([]agentschema.Attachment(nil), op.request.Input.Attachments...)
+	op.mu.Unlock()
+	if artifactPath != "" {
+		files = append(files, agentschema.Attachment{RuntimePath: artifactPath})
+	}
+	return HostPermissionError(op.request.Input.Selection, op.request.ProjectID, op.request.ToolPolicy.Workspace, call, tool.definition.Descriptor, files)
+}
+
+func HostPermissionError(selection config.RuntimeSelection, projectID, workspace string, call ToolCall, descriptor agenttool.ToolDescriptor, files []agentschema.Attachment) string {
+	if selection.Kind != config.RuntimeCodex || selection.Codex == nil || (descriptor.Capability == "todo" && descriptor.MutationScope == agenttool.ToolMutationSession) {
+		return ""
+	}
+	sandbox := selection.Codex.EffectiveSandbox()
+	mode := map[config.CodexSandbox]config.AgentApprovalMode{config.CodexFullAccess: config.AgentApprovalFullAccess, config.CodexReadOnly: config.AgentApprovalAsk}[sandbox]
+	if mode == "" {
+		mode = config.AgentApprovalWrite
+	}
+	attachments := make([]string, 0, len(files))
+	for _, f := range files {
+		if f.RuntimePath != "" {
+			attachments = append(attachments, f.RuntimePath)
+		} else {
+			attachments = append(attachments, f.Path)
+		}
+	}
+	decision := toolapproval.Evaluate(toolapproval.Request{
+		Mode: mode, ProjectID: projectID, Workspace: workspace,
+		ToolName: call.Name, Arguments: string(call.Arguments), Descriptor: descriptor, AttachmentPaths: attachments,
+	})
+	denied := decision.Action != toolapproval.ActionAllow
+	if sandbox == config.CodexReadOnly {
+		if descriptor.Source == agenttool.ToolSourceShell {
+			denied = denied || decision.Risk != toolapproval.RiskLow
+		} else {
+			denied = denied || descriptor.MutationScope != agenttool.ToolMutationNone
+		}
+	}
+	if !denied {
+		return ""
+	}
+	slog.Info("External host tool blocked by execution permissions", "project_id", projectID, "tool", call.Name, "sandbox", sandbox, "rule", decision.RuleID)
+	return fmt.Sprintf("Tool %s is blocked by the selected %s execution permissions (rule: %s). The user can change permissions in the conversation before retrying.", call.Name, sandbox, decision.RuleID)
 }

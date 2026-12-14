@@ -1,30 +1,65 @@
+// Package agentruntime is Denova's runtime boundary. It binds product sessions
+// to Native execution or external adapters without modifying the agent module.
 package agentruntime
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 
 	"denova/config"
+	agentchat "denova/internal/agents/chat"
 	"denova/internal/agents/conversationconfig"
 	agentexecution "denova/internal/agents/execution"
 	agentrun "denova/internal/agents/run"
 	"denova/internal/agents/runtime/external"
+	externaljournal "denova/internal/agents/runtime/external/journal"
 	"denova/internal/agents/session"
+	"denova/internal/agents/sessionjournal"
+	"denova/internal/interactive"
 
+	sdkexecution "github.com/alfredxw/denova/agent/engine/execution"
 	agentgoal "github.com/alfredxw/denova/agent/engine/goal"
+	agentevent "github.com/alfredxw/denova/agent/lifecycle/event"
 	agentschema "github.com/alfredxw/denova/agent/schema"
 )
 
+var (
+	ErrOperationActive = errors.New("agent operation is already active")
+	ErrOperationPaused = errors.New("agent operation is paused")
+)
+
+type Command struct {
+	Kind            agentexecution.CommandKind
+	CommandID       string
+	OperationID     agentrun.OperationID
+	TargetCommandID agentrun.CommandID
+	Reason          string
+	Input           agentchat.ChatRequest
+}
+
+func RecoveryActionKey(action agentexecution.RuntimeRecoveryAction) string {
+	return strings.Join([]string{action.ActionID, string(action.Kind), string(action.CommandID), string(action.OperationID)}, "\x00")
+}
+
+func ValidateRecoveryAction(status agentrun.RuntimeStatus, selected agentexecution.RuntimeRecoveryAction) error {
+	for _, action := range agentexecution.RuntimeRecoveryActions(status) {
+		if action == selected {
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: action_id=%q kind=%q command_id=%q operation_id=%q",
+		agentexecution.ErrRecoveryActionChanged, selected.ActionID, selected.Kind, selected.CommandID, selected.OperationID)
+}
+
 // Session is the application control boundary for a bound product conversation.
-// It holds no additional state: commands and Goal mutations go to their owner.
-// Product turn preparation/commit stay with writing and game; protocol details
-// and context maintenance stay with the selected runtime adapter.
 type Session struct {
 	options    agentrun.Options
 	native     *agentexecution.Runtime
-	control    *ExternalController
+	control    *ExternalCoordinator
 	operations *external.Service
 	journal    *session.Session
 	engines    *Engines
@@ -44,8 +79,7 @@ func (engines *Engines) ConversationSession(runtime *agentexecution.Runtime, opt
 		if err != nil {
 			return nil, err
 		}
-		bound, err = engines.ExternalSession(options, state, journal)
-		if err != nil {
+		if bound, err = engines.ExternalSession(options, state, journal); err != nil {
 			return nil, err
 		}
 	}
@@ -73,9 +107,7 @@ func (bound *Session) Status(ctx context.Context) (status agentrun.RuntimeStatus
 	}
 	status, err = bound.control.Status(ctx)
 	if err == nil && bound.journal != nil {
-		var unit agentrun.RuntimeStatus
-		unit, _, err = bound.operations.Status(ctx, bound.options.ProjectID, bound.journal)
-		status.PendingInteractions, status.OpenToolCalls = unit.PendingInteractions, unit.OpenToolCalls
+		status.PendingInteractions, status.OpenToolCalls, err = bound.operations.OpenInteractions(ctx, bound.options.ProjectID, bound.journal)
 	}
 	return status, err
 }
@@ -112,8 +144,6 @@ func (bound *Session) UpdateGoal(ctx context.Context, mutation agentschema.GoalM
 	if !supportsGoal(bound.options.AgentKind) || bound.selection.Kind == config.RuntimeGrok || bound.selection.Kind == config.RuntimeAntigravity {
 		return agentgoal.GoalState{}, conversationconfig.ErrRuntimeCapabilityUnsupported
 	}
-	// Goal mutations share the same configuration fence as turn admission.
-	// Holding an old Session handle must not mutate a newly selected runtime.
 	if bound.engines != nil && bound.journal != nil {
 		release, err := bound.engines.AdmitExecution(ctx, bound.journal, &bound.selection)
 		if err != nil {
@@ -127,21 +157,166 @@ func (bound *Session) UpdateGoal(ctx context.Context, mutation agentschema.GoalM
 	return bound.native.UpdateGoal(ctx, bound.options, mutation)
 }
 
-// GoalMutation is shared by every UI surface; revision checking is performed by
-// the selected state owner, never by a stale frontend projection.
 func GoalMutation(action, objective string, revision uint64) (agentschema.GoalMutation, error) {
-	mutation := agentschema.GoalMutation{ExpectedRevision: revision}
+	m := agentschema.GoalMutation{ExpectedRevision: revision}
 	switch action {
 	case "set":
-		mutation.Kind, mutation.Objective = agentschema.GoalSet, objective
+		m.Kind, m.Objective = agentschema.GoalSet, objective
 	case "pause":
-		mutation.Kind = agentschema.GoalPause
+		m.Kind = agentschema.GoalPause
 	case "resume":
-		mutation.Kind = agentschema.GoalResume
+		m.Kind = agentschema.GoalResume
 	case "clear":
-		mutation.Kind = agentschema.GoalClear
+		m.Kind = agentschema.GoalClear
 	default:
 		return agentschema.GoalMutation{}, fmt.Errorf("unsupported goal action %q", action)
 	}
-	return mutation, nil
+	return m, nil
+}
+
+// ProductState gives a peer runtime atomic access to canonical product capability records.
+type ProductState struct {
+	engine   config.RuntimeID
+	Read     func(context.Context, string) (json.RawMessage, bool, error)
+	Transact func(context.Context, string, func(sessionjournal.CapabilityReader) (map[string]json.RawMessage, error)) error
+}
+
+func SessionState(options agentrun.Options, sess *session.Session) (ProductState, error) {
+	key, err := agentrun.AgentSessionKeyForOptions(options)
+	if err != nil {
+		return ProductState{}, err
+	}
+	selection, _ := sess.RuntimeConfig()
+	return ProductState{
+		engine: selection.Engine().Kind,
+		Read: func(ctx context.Context, cap string) (json.RawMessage, bool, error) {
+			return sess.LoadCapability(ctx, key, cap)
+		},
+		Transact: func(ctx context.Context, upgrade string, update func(sessionjournal.CapabilityReader) (map[string]json.RawMessage, error)) error {
+			return sess.UpdateCapabilities(ctx, key, upgrade, update)
+		},
+	}, nil
+}
+
+func GameState(options agentrun.Options, store *interactive.Store) (ProductState, error) {
+	key, err := agentrun.AgentSessionKeyForOptions(options)
+	if err != nil {
+		return ProductState{}, err
+	}
+	return ProductState{
+		Read: func(ctx context.Context, cap string) (json.RawMessage, bool, error) {
+			return store.LoadCapability(ctx, options.StoryID, key, cap)
+		},
+		Transact: func(ctx context.Context, upgrade string, update func(sessionjournal.CapabilityReader) (map[string]json.RawMessage, error)) error {
+			return store.UpdateCapabilities(ctx, options.StoryID, key, upgrade, update)
+		},
+	}, nil
+}
+
+func (store ProductState) Update(ctx context.Context, capability string, update func(json.RawMessage, bool) (json.RawMessage, error)) error {
+	return store.Transact(ctx, "runtime-controls-v1", func(read sessionjournal.CapabilityReader) (map[string]json.RawMessage, error) {
+		raw, present, err := read(capability)
+		if err != nil {
+			return nil, err
+		}
+		next, err := update(raw, present)
+		return map[string]json.RawMessage{capability: next}, err
+	})
+}
+
+func (store ProductState) Goal(ctx context.Context) (agentgoal.GoalState, bool, error) {
+	raw, present, err := store.Read(ctx, "agent.goal")
+	var state agentgoal.GoalState
+	if err == nil && present {
+		err = json.Unmarshal(raw, &state)
+	}
+	return state, present, err
+}
+
+func (store ProductState) UpdateGoal(ctx context.Context, mutation agentschema.GoalMutation) (agentgoal.GoalState, error) {
+	var result agentgoal.GoalState
+	err := store.Update(ctx, "agent.goal", func(raw json.RawMessage, present bool) (json.RawMessage, error) {
+		var current agentgoal.GoalState
+		if present {
+			if err := json.Unmarshal(raw, &current); err != nil {
+				return nil, err
+			}
+		}
+		var err error
+		if result, err = agentgoal.Standard().Apply(ctx, agentgoal.GoalApplyRequest{Current: current, Present: present, Mutation: mutation}); err != nil {
+			return nil, err
+		}
+		return json.Marshal(result)
+	})
+	return result, err
+}
+
+func (store ProductState) GoalContext(ctx context.Context) (string, error) {
+	if !store.supportsGoal() {
+		return "", nil
+	}
+	state, present, err := store.Goal(ctx)
+	if err != nil {
+		return "", err
+	}
+	prep, err := agentgoal.Standard().Prepare(ctx, agentgoal.GoalPrepareRequest{State: state, Present: present})
+	if err != nil {
+		return "", err
+	}
+	text := ""
+	for _, f := range prep.Context {
+		text += f.Content + "\n\n"
+	}
+	return text, nil
+}
+
+func (store ProductState) supportsGoal() bool {
+	return store.engine != config.RuntimeGrok && store.engine != config.RuntimeAntigravity
+}
+
+func (store ProductState) Plan(ctx context.Context) ([]agentevent.TodoItem, error) {
+	raw, present, err := store.Read(ctx, sdkexecution.TodoCapability)
+	var state agentevent.TodoState
+	if err == nil && present {
+		err = json.Unmarshal(raw, &state)
+	}
+	return state.Items, err
+}
+
+func (store ProductState) ObservePlan(ctx context.Context, event agentrun.Event) error {
+	if event.Type != "todo_updated" {
+		return nil
+	}
+	items, err := external.PlanItems(event)
+	if err != nil {
+		return err
+	}
+	return store.Update(ctx, sdkexecution.TodoCapability, func(raw json.RawMessage, present bool) (json.RawMessage, error) {
+		var state agentevent.TodoState
+		if present {
+			if err := json.Unmarshal(raw, &state); err != nil {
+				return nil, err
+			}
+		}
+		state.Revision++
+		state.Items = items
+		return json.Marshal(state)
+	})
+}
+
+func (store ProductState) PrepareExternalHistory(ctx context.Context, prep external.HistoryPreparation) (external.Input, error) {
+	const capability = "denova.external.checkpoint.v1"
+	if store.Read != nil {
+		if raw, found, err := store.Read(ctx, capability); err != nil {
+			return external.Input{}, err
+		} else if found {
+			if err := json.Unmarshal(raw, &prep.Checkpoint); err != nil {
+				return external.Input{}, err
+			}
+		}
+		prep.SaveCheckpoint = func(cp externaljournal.Checkpoint) error {
+			return store.Update(ctx, capability, func(json.RawMessage, bool) (json.RawMessage, error) { return json.Marshal(cp) })
+		}
+	}
+	return prep.Prepare(ctx)
 }

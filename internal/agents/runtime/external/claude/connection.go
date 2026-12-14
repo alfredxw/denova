@@ -1,5 +1,3 @@
-// Package claude drives disposable Claude Code CLI sessions. Canonical history,
-// tool effects and questions belong to external.Host, never CLI session files.
 package claude
 
 import (
@@ -8,43 +6,31 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
-	"sync"
-	"time"
 
 	"denova/config"
 	"denova/internal/agents/runtime/external"
 	"denova/internal/hostruntime"
-	"github.com/Masterminds/semver/v3"
+
+	agentmodel "github.com/alfredxw/denova/agent/model"
 )
 
-// MinimumVersion includes fail-closed sandbox startup for native Bash.
 const MinimumVersion = "2.1.314"
-const infrastructureTimeout = 15 * time.Second
 
 var ErrVersionUnsupported = errors.New("unsupported Claude Code version")
 
-// Client retains discovery and authentication state, not a shared CLI session.
-// Each Run owns its process and tool bridge, so concurrent conversations isolate.
-type Client struct {
-	launch   hostruntime.ClaudeLaunch
-	env      []string
-	version  string
-	mu       sync.Mutex
-	state    external.ConnectionState
-	closed   bool
-	active   map[*exec.Cmd]context.CancelFunc
-	apiModel string
-}
-
-// ProcessOptions carries host-local launch information and optional API routing.
-// API is never persisted; nil uses the CLI's existing credentials.
 type ProcessOptions struct {
 	Launch hostruntime.ClaudeLaunch
 	API    *config.ResolvedModelSettings
+}
+
+type Client struct {
+	external.CLIClient
+	apiModel string
 }
 
 func Connect(ctx context.Context, options ProcessOptions) (*Client, error) {
@@ -52,56 +38,54 @@ func Connect(ctx context.Context, options ProcessOptions) (*Client, error) {
 	if !filepath.IsAbs(launch.Executable) {
 		return nil, errors.New("Claude executable must be absolute")
 	}
-	c := &Client{launch: launch, env: hostruntime.WithSystemProxy(ctx, os.Environ()), active: map[*exec.Cmd]context.CancelFunc{}, state: external.ConnectionState{Status: "unchecked"}}
+	env, apiModel := hostruntime.WithSystemProxy(ctx, os.Environ()), ""
 	if options.API != nil {
-		c.env = apiEnvironment(c.env, *options.API)
-		c.apiModel = options.API.Model
+		env, apiModel = apiEnvironment(env, *options.API), options.API.Model
 	}
-	ctx, cancel := context.WithTimeout(ctx, infrastructureTimeout)
+	c := &Client{CLIClient: external.NewCLIClient(launch.Executable, launch.Args, env), apiModel: apiModel}
+	setup, cancel := context.WithTimeout(ctx, external.InfrastructureTimeout)
 	defer cancel()
-	body, err := c.command(ctx, "--version").Output()
+	v, err := external.CheckVersion(setup, c.Command(setup, "--version"), "Claude Code",
+		func(s string) (string, bool) {
+			if f := strings.Fields(s); len(f) > 0 {
+				return f[0], true
+			}
+			return "", false
+		}, MinimumVersion, ErrVersionUnsupported)
 	if err != nil {
-		return nil, fmt.Errorf("read Claude Code version: %w", err)
+		return nil, err
 	}
-	fields := strings.Fields(string(body))
-	if len(fields) == 0 {
-		return nil, ErrVersionUnsupported
-	}
-	v, err := semver.StrictNewVersion(fields[0])
-	if err != nil || v.LessThan(semver.MustParse(MinimumVersion)) {
-		return nil, ErrVersionUnsupported
-	}
-	c.version = v.String()
-	slog.InfoContext(ctx, "[external-runtime] detected Claude Code", "version", c.version)
+	c.VersionStr = v.String()
+	slog.InfoContext(ctx, "[external-runtime] detected Claude Code", "version", c.VersionStr)
 	return c, nil
 }
 
-func (c *Client) command(ctx context.Context, args ...string) *exec.Cmd {
-	return external.NewCLICommand(ctx, c.launch.Executable, c.launch.Args, c.env, infrastructureTimeout, args...)
-}
+func (c *Client) Close() error { return c.CLIClient.Close(nil) }
 
-func (c *Client) Version() string                  { return c.version }
-func (c *Client) Status() external.ConnectionState { c.mu.Lock(); defer c.mu.Unlock(); return c.state }
+func (c *Client) InputEstimator(input external.Input) agentmodel.InputEstimator {
+	model := ""
+	if input.Selection.Claude != nil {
+		model = input.Selection.Claude.Model
+	}
+	if input.Selection.ModelProfileID() != "" {
+		model = c.apiModel
+	}
+	return external.ModelInputEstimator(model)
+}
 
 func (c *Client) Check(ctx context.Context) (state external.ConnectionState, err error) {
 	state = external.ConnectionState{Status: "unavailable", ReasonKey: "agentRuntime.connectionFailed"}
 	defer func() {
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		if c.closed {
-			state = external.ConnectionState{Status: "unavailable", ReasonKey: "agentRuntime.connectionLost"}
-			err = errors.New("Claude connection is closed")
+		if s, setErr := c.SetState(state, "Claude connection is closed"); setErr != nil {
+			state, err = s, setErr
 		}
-		c.state = state
 	}()
-	ctx, cancel := context.WithTimeout(ctx, infrastructureTimeout)
+	ctx, cancel := context.WithTimeout(ctx, external.InfrastructureTimeout)
 	defer cancel()
-	// An explicit API route does not require a CLI subscription login. Actual
-	// endpoint authentication is checked by the request, never by auth status.
 	if c.apiModel != "" {
 		return external.ConnectionState{Status: "ready"}, nil
 	}
-	body, probeErr := c.command(ctx, "auth", "status").Output()
+	body, probeErr := c.Command(ctx, "auth", "status").Output()
 	var auth struct {
 		LoggedIn bool `json:"loggedIn"`
 	}
@@ -117,13 +101,116 @@ func (c *Client) Check(ctx context.Context) (state external.ConnectionState, err
 	return external.ConnectionState{Status: "ready"}, nil
 }
 
-func (c *Client) Close() error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.closed = true
-	c.state = external.ConnectionState{Status: "unavailable", ReasonKey: "agentRuntime.connectionLost"}
-	for _, cancel := range c.active {
-		cancel()
+func (c *Client) Models(ctx context.Context) (external.Models, error) {
+	ctx, cancel := context.WithTimeout(ctx, external.InfrastructureTimeout)
+	defer cancel()
+	dir, err := os.MkdirTemp("", "denova-claude-models-")
+	if err != nil {
+		return external.Models{}, err
 	}
-	return nil
+	defer os.RemoveAll(dir)
+	cmd := c.Command(ctx, append(streamArguments(""), "--mcp-config", `{"mcpServers":{}}`, "--no-session-persistence")...)
+	cmd.Dir, cmd.Env = dir, runEnvironment(cmd.Env)
+	input, err := cmd.StdinPipe()
+	if err != nil {
+		return external.Models{}, err
+	}
+	defer input.Close()
+	output, err := cmd.StdoutPipe()
+	if err != nil {
+		return external.Models{}, err
+	}
+	defer output.Close()
+	if err := cmd.Start(); err != nil {
+		return external.Models{}, err
+	}
+	defer func() { cancel(); _ = cmd.Wait() }()
+	if err := json.NewEncoder(input).Encode(map[string]any{
+		"type": "control_request", "request_id": "models", "request": map[string]any{"subtype": "initialize", "hooks": map[string]any{}},
+	}); err != nil {
+		return external.Models{}, err
+	}
+	var models external.Models
+	found := false
+	err = external.ScanNDJSON(output, 4<<20, func(line []byte) error {
+		var frame struct {
+			Type     string `json:"type"`
+			Response struct {
+				RequestID string          `json:"request_id"`
+				Subtype   string          `json:"subtype"`
+				Response  json.RawMessage `json:"response"`
+			} `json:"response"`
+		}
+		if err := json.Unmarshal(line, &frame); err != nil {
+			return err
+		}
+		if frame.Type != "control_response" || frame.Response.RequestID != "models" {
+			return nil
+		}
+		if frame.Response.Subtype != "success" {
+			return errors.New("Claude model discovery was rejected")
+		}
+		if models, err = decodeModels(frame.Response.Response); err != nil {
+			return err
+		}
+		found = true
+		return external.ErrStopScan
+	})
+	if err != nil {
+		return external.Models{}, err
+	}
+	if !found {
+		return external.Models{}, fmt.Errorf("Claude omitted its model catalog: %w", errors.Join(ctx.Err(), errors.New("initialization did not complete")))
+	}
+	return models, nil
+}
+
+func decodeModels(raw json.RawMessage) (external.Models, error) {
+	var init struct {
+		Models []struct {
+			Value         string   `json:"value"`
+			DisplayName   string   `json:"displayName"`
+			Efforts       []string `json:"supportedEffortLevels"`
+			DefaultEffort string   `json:"defaultEffort"`
+		} `json:"models"`
+	}
+	if err := json.Unmarshal(raw, &init); err != nil {
+		return external.Models{}, err
+	}
+	result := external.Models{Items: []external.Model{}}
+	for _, m := range init.Models {
+		if m.Value == "" || m.DisplayName == "" {
+			return external.Models{}, errors.New("Claude returned an invalid model identity")
+		}
+		result.Items = append(result.Items, external.Model{ID: m.Value, DisplayName: m.DisplayName, Efforts: append([]string{}, m.Efforts...), DefaultEffort: m.DefaultEffort})
+	}
+	if len(result.Items) == 0 {
+		return result, errors.New("Claude returned an empty model catalog")
+	}
+	result.DefaultID = result.Items[0].ID
+	return result, nil
+}
+
+func apiEnvironment(base []string, model config.ResolvedModelSettings) []string {
+	set := map[string]string{"ANTHROPIC_BASE_URL": strings.TrimSuffix(model.BaseURL, "/v1"), "ANTHROPIC_MODEL": model.Model}
+	for _, family := range []string{"OPUS", "SONNET", "HAIKU", "FABLE"} {
+		set["ANTHROPIC_DEFAULT_"+family+"_MODEL"] = model.Model
+	}
+	if model.APIKey != "" {
+		set["ANTHROPIC_API_KEY"] = model.APIKey
+	} else {
+		set["ANTHROPIC_AUTH_TOKEN"] = "denova-local"
+	}
+	if len(model.Headers) > 0 {
+		headers := make([]string, 0, len(model.Headers))
+		for _, name := range slices.Sorted(maps.Keys(model.Headers)) {
+			headers = append(headers, name+": "+model.Headers[name])
+		}
+		set["ANTHROPIC_CUSTOM_HEADERS"] = strings.Join(headers, "\n")
+	}
+	return external.FilterEnv(base, func(u string) bool {
+		return strings.HasPrefix(u, "ANTHROPIC_") || strings.HasPrefix(u, "CLAUDE_CODE_USE_") ||
+			strings.HasPrefix(u, "CLAUDE_CODE_SKIP_") || strings.HasPrefix(u, "CLAUDE_CODE_OAUTH_") ||
+			u == "CLAUDE_CODE_API_KEY_HELPER_TTL_MS" || u == "CLAUDE_CODE_SUBAGENT_MODEL"
+	}, set)
 }

@@ -3,7 +3,6 @@
 package codex
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -13,6 +12,8 @@ import (
 	"log/slog"
 	"sync"
 	"sync/atomic"
+
+	"denova/internal/agents/runtime/external"
 )
 
 const maxProtocolMessageBytes = 16 << 20
@@ -26,24 +27,15 @@ type rpcError struct {
 }
 
 func (err *rpcError) Error() string {
-	if detail := err.detail(); detail != "" {
-		return fmt.Sprintf("App Server RPC error %d: %s: %s", err.Code, err.Message, detail)
-	}
-	return fmt.Sprintf("App Server RPC error %d: %s", err.Code, err.Message)
-}
-
-// The App Server keeps the actionable cause in error data, which may be a plain
-// string or a structured object. Keeping it stops a bare message from hiding it.
-func (err *rpcError) detail() string {
 	raw := bytes.TrimSpace(err.Data)
 	if len(raw) == 0 || string(raw) == "null" {
-		return ""
+		return fmt.Sprintf("App Server RPC error %d: %s", err.Code, err.Message)
 	}
 	var text string
 	if json.Unmarshal(raw, &text) == nil {
-		return text
+		return fmt.Sprintf("App Server RPC error %d: %s: %s", err.Code, err.Message, text)
 	}
-	return string(raw)
+	return fmt.Sprintf("App Server RPC error %d: %s: %s", err.Code, err.Message, string(raw))
 }
 
 type packet struct {
@@ -68,50 +60,45 @@ func (sub *subscription) fail(err error) {
 // Client multiplexes a Denova-owned process. Close interrupts all attempts;
 // cancelling an individual Run interrupts only its disposable thread.
 type Client struct {
-	mu            sync.Mutex
-	pending       map[string]chan packet
-	threads       map[string]*subscription
-	out           chan packet
-	done          chan struct{}
-	err           error
-	once          sync.Once
-	next          atomic.Uint64
-	stop          func()
-	workers       sync.WaitGroup
-	cwd           string
-	version       string
-	apiModel      string
-	accountStatus string
+	mu                                    sync.Mutex
+	pending                               map[string]chan packet
+	threads                               map[string]*subscription
+	out                                   chan packet
+	done                                  chan struct{}
+	err                                   error
+	once                                  sync.Once
+	next                                  atomic.Uint64
+	stop                                  func()
+	workers                               sync.WaitGroup
+	cwd, version, apiModel, accountStatus string
 }
 
 func newClient(reader io.Reader, writer io.Writer, stop func()) *Client {
-	c := &Client{pending: make(map[string]chan packet), threads: make(map[string]*subscription), out: make(chan packet, 64), done: make(chan struct{}), stop: stop}
+	c := &Client{pending: map[string]chan packet{}, threads: map[string]*subscription{}, out: make(chan packet, 64), done: make(chan struct{}), stop: stop}
 	c.workers.Add(2)
 	go c.worker("read protocol", func() {
-		scanner := bufio.NewScanner(reader)
-		scanner.Buffer(make([]byte, 64<<10), maxProtocolMessageBytes)
-		for scanner.Scan() {
+		err := external.ScanNDJSON(reader, maxProtocolMessageBytes, func(line []byte) error {
 			var msg packet
-			if err := json.Unmarshal(scanner.Bytes(), &msg); err != nil {
-				c.fail(fmt.Errorf("decode App Server packet: %w", err))
-				return
+			if err := json.Unmarshal(line, &msg); err != nil {
+				return fmt.Errorf("decode App Server packet: %w", err)
 			}
 			c.dispatch(msg)
-		}
-		if err := scanner.Err(); err != nil {
+			return nil
+		})
+		if err != nil {
 			c.fail(fmt.Errorf("read App Server protocol: %w", err))
 			return
 		}
 		c.fail(ErrDisconnected)
 	})
 	go c.worker("write protocol", func() {
-		encoder := json.NewEncoder(writer)
+		enc := json.NewEncoder(writer)
 		for {
 			select {
 			case <-c.done:
 				return
 			case msg := <-c.out:
-				if err := encoder.Encode(msg); err != nil {
+				if err := enc.Encode(msg); err != nil {
 					c.fail(fmt.Errorf("write App Server protocol: %w", err))
 					return
 				}
@@ -142,11 +129,7 @@ func (c *Client) fail(err error) {
 	})
 }
 
-func (c *Client) Close() error {
-	c.fail(ErrDisconnected)
-	c.workers.Wait()
-	return nil
-}
+func (c *Client) Close() error { c.fail(ErrDisconnected); c.workers.Wait(); return nil }
 
 func (c *Client) send(ctx context.Context, msg packet) error {
 	select {
@@ -180,7 +163,6 @@ func (c *Client) call(ctx context.Context, method string, params, result any) er
 		return c.err
 	case reply := <-response:
 		if reply.Error != nil {
-			// One connection carries every RPC, so name the rejected method.
 			return fmt.Errorf("App Server %s: %w", method, reply.Error)
 		}
 		if result == nil {
@@ -196,11 +178,11 @@ func (c *Client) call(ctx context.Context, method string, params, result any) er
 func (c *Client) dispatch(msg packet) {
 	if msg.Method == "" {
 		c.mu.Lock()
-		response := c.pending[string(msg.ID)]
+		resp := c.pending[string(msg.ID)]
 		c.mu.Unlock()
-		if response != nil {
+		if resp != nil {
 			select {
-			case response <- msg:
+			case resp <- msg:
 			default:
 			}
 		}
@@ -229,7 +211,6 @@ func (c *Client) dispatch(msg packet) {
 		}
 	}
 	if len(msg.ID) != 0 {
-		// Late callbacks cannot escape to a different Session after unbinding.
 		select {
 		case c.out <- packet{ID: msg.ID, Error: &rpcError{Code: -32601, Message: "No active host for this request"}}:
 		default:

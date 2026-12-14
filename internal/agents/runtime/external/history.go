@@ -7,18 +7,19 @@ import (
 	"sort"
 
 	"denova/config"
+	"denova/internal/agents/attachment"
 	"denova/internal/agents/conversationjournal"
-	agentrun "denova/internal/agents/run"
 	externaljournal "denova/internal/agents/runtime/external/journal"
 	"denova/internal/agents/session"
 	agenttool "denova/internal/agents/tool"
 	"denova/internal/agents/toolruntime"
 
 	agentschema "github.com/alfredxw/denova/agent/schema"
+	sdktool "github.com/alfredxw/denova/agent/tool"
 )
 
-// History captures admission facts and a canonical source interval, without
-// loading its messages. Messages reconstructs that interval only when needed.
+// History captures admission facts and a canonical source interval without
+// eagerly loading its messages.
 type History struct {
 	Cursor               conversationjournal.Cursor
 	ContextCursor        conversationjournal.Cursor
@@ -31,91 +32,54 @@ type History struct {
 	source               session.ExternalContextSource
 }
 
-func CommandReceipt(ctx context.Context, sess *session.Session, commandID string) (agentrun.CommandReceipt, bool, error) {
-	var receipt agentrun.CommandReceipt
-	found := false
-	err := sess.ReadExternal(ctx, func(state session.ExternalState) error {
-		for _, operation := range state.Projection.Operations {
-			if operation.CommandID != commandID {
-				continue
-			}
-			receipt = agentrun.CommandReceipt{CommandID: agentrun.CommandID(commandID), OperationID: agentrun.OperationID(operation.ID), Cursor: agentrun.Cursor(operation.Accepted.Cursor)}
-			found = true
-			break
-		}
-		return nil
-	})
-	return receipt, found, err
-}
-
-// PrepareHistory requires an idle runtime and captures the pre-admission
-// boundary. Callers pass continuesOperationID only when explicitly resuming an
-// interrupted attempt; new or post-abort inputs pass "". Only checkpoint and
-// interrupted-ancestor receipts are read here; callers may load Messages after
-// admission while the Session remains open.
+// PrepareHistory requires an idle runtime and captures the pre-admission boundary.
 func PrepareHistory(ctx context.Context, sess *session.Session, continuesOperationID string) (History, error) {
 	history := History{session: sess, ContinuesOperationID: continuesOperationID}
 	err := sess.ReadExternal(ctx, func(state session.ExternalState) error {
 		history.Cursor, history.Revision, history.Selection = state.Cursor, state.Config.Revision, state.Config.Engine()
-		history.ContextCursor = state.ContextCursor
-		history.source = state.ContextSource
+		history.ContextCursor, history.source = state.ContextCursor, state.ContextSource
 		if state.Projection.Checkpoint != nil {
-			record, err := state.Read(*state.Projection.Checkpoint)
-			if err != nil {
+			var cp externaljournal.Checkpoint
+			if err := readRecordData(state, *state.Projection.Checkpoint, &cp); err != nil {
 				return err
 			}
-			var checkpoint externaljournal.Checkpoint
-			if err := json.Unmarshal(record.Data, &checkpoint); err != nil {
-				return err
-			}
-			history.Checkpoint = &checkpoint
+			history.Checkpoint = &cp
 		}
 		if err := state.Projection.RequireIdle(); err != nil {
 			return err
 		}
-		// Interrupted continuations inherit committed domain effects as well as
-		// prose, so the original post-run verification can finish after recovery.
 		ancestors := map[string]bool{}
 		var receipts []externaljournal.Locator
 		for id := history.ContinuesOperationID; id != ""; {
 			if ancestors[id] {
 				return fmt.Errorf("cyclic external continuation")
 			}
-			operation := state.Projection.Operations[id]
-			if operation == nil {
+			op := state.Projection.Operations[id]
+			if op == nil {
 				return fmt.Errorf("external continuation source is missing")
 			}
-			if operation.Status != externaljournal.Interrupted {
+			if op.Status != externaljournal.Interrupted {
 				return fmt.Errorf("external continuation requires an interrupted operation")
 			}
 			ancestors[id] = true
-			for _, tool := range operation.Tools {
+			for _, tool := range op.Tools {
 				receipts = append(receipts, *tool.Finished)
 			}
-			record, err := state.Read(operation.Accepted)
-			if err != nil {
-				return err
-			}
 			var accepted externaljournal.Accepted
-			if err := json.Unmarshal(record.Data, &accepted); err != nil {
+			if err := readRecordData(state, op.Accepted, &accepted); err != nil {
 				return err
 			}
 			id = accepted.ContinuesOperationID
 		}
-		// Preserve canonical effect order without scanning unrelated history.
 		sort.Slice(receipts, func(i, j int) bool {
 			if receipts[i].Cursor == receipts[j].Cursor {
 				return receipts[i].Index < receipts[j].Index
 			}
 			return receipts[i].Cursor < receipts[j].Cursor
 		})
-		for _, locator := range receipts {
-			record, err := state.Read(locator)
-			if err != nil {
-				return err
-			}
+		for _, loc := range receipts {
 			var finished externaljournal.FinishedTool
-			if err := json.Unmarshal(record.Data, &finished); err != nil {
+			if err := readRecordData(state, loc, &finished); err != nil {
 				return err
 			}
 			if finished.Receipt == nil {
@@ -137,23 +101,16 @@ func PrepareHistory(ctx context.Context, sess *session.Session, continuesOperati
 	return history, err
 }
 
-// Messages loads the captured pre-admission interval, including after a new
-// operation starts. It never includes that operation's input or later guidance.
+// Messages loads the captured pre-admission interval.
 func (history History) Messages(ctx context.Context) ([]Message, error) {
 	var messages []Message
 	err := history.session.ReadExternal(ctx, func(state session.ExternalState) error {
 		return state.ScanContext(history.source, func(source session.ExternalContextRecord) error {
-			if source.Message != nil {
-				message := source.Message
-				role, content := string(message.Role), message.Content
-				if message.Role == agentschema.ToolRole {
-					role, content = "user", "Confirmed tool observation ("+message.ToolName+"):\n"+content
-				}
-				projected := Message{Role: role, Text: content, Cursor: uint64(source.Cursor)}
-				if message.Role == agentschema.ToolRole {
-					projected.ToolImages = message.Attachments
-				} else {
-					projected.Attachments = message.Attachments
+			if m := source.Message; m != nil {
+				role, content := string(m.Role), m.Content
+				projected := Message{Role: role, Text: content, Cursor: uint64(source.Cursor), Attachments: m.Attachments}
+				if m.Role == agentschema.ToolRole {
+					projected = Message{Role: "user", Text: "Confirmed tool observation (" + m.ToolName + "):\n" + content, Cursor: uint64(source.Cursor), ToolImages: m.Attachments}
 				}
 				messages = append(messages, projected)
 			}
@@ -164,22 +121,19 @@ func (history History) Messages(ctx context.Context) ([]Message, error) {
 			if err := json.Unmarshal(source.Runtime.Data, &finished); err != nil {
 				return err
 			}
-			operation := state.Projection.Operations[source.Runtime.OperationID]
-			if operation == nil {
+			op := state.Projection.Operations[source.Runtime.OperationID]
+			if op == nil {
 				return nil
 			}
-			tool := operation.Tools[finished.ExecutionID]
-			// Arguments and outcome are facts, never provider-specific tool-call IDs.
-			start, err := state.Read(tool.Started)
-			if err != nil {
-				return err
-			}
+			tool := op.Tools[finished.ExecutionID]
 			var started externaljournal.StartedTool
-			if err := json.Unmarshal(start.Data, &started); err != nil {
+			if err := readRecordData(state, tool.Started, &started); err != nil {
 				return err
 			}
-			text := fmt.Sprintf("Confirmed tool observation: %s\nArguments: %s\nSuccess: %t\nResult: %s", tool.Name, started.Arguments, finished.Success, finished.Result)
-			projected := Message{Role: "user", Text: text, Cursor: uint64(source.Cursor)}
+			projected := Message{
+				Role: "user", Cursor: uint64(source.Cursor),
+				Text: fmt.Sprintf("Confirmed tool observation: %s\nArguments: %s\nSuccess: %t\nResult: %s", tool.Name, started.Arguments, finished.Success, finished.Result),
+			}
 			if finished.Receipt != nil {
 				projected.ToolImages = finished.Receipt.Attachments
 			}
@@ -187,8 +141,83 @@ func (history History) Messages(ctx context.Context) ([]Message, error) {
 			return nil
 		})
 	})
+	return messages, err
+}
+
+func readRecordData(state session.ExternalState, loc externaljournal.Locator, dst any) error {
+	rec, err := state.Read(loc)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	return messages, nil
+	return json.Unmarshal(rec.Data, dst)
+}
+
+// MediaProjection resolves product-scoped attachment and tool-artifact paths on a copy.
+type MediaProjection struct {
+	Root      string
+	Scope     attachment.Scope
+	Artifacts sdktool.ToolArtifactPathResolver
+}
+
+func (m MediaProjection) Resolve(ctx context.Context, input Input) (Input, error) {
+	project := func(files []agentschema.Attachment) ([]agentschema.Attachment, error) {
+		if len(files) == 0 {
+			return nil, nil
+		}
+		return attachment.ProjectFiles(m.Root, m.Scope, files)
+	}
+	var err error
+	if input.Attachments, err = project(input.Attachments); err != nil {
+		return Input{}, err
+	}
+	input.History = append([]Message(nil), input.History...)
+	for i := range input.History {
+		if input.History[i].Attachments, err = project(input.History[i].Attachments); err != nil {
+			return Input{}, err
+		}
+		if input.History[i].ToolImages, err = m.ResolveToolImages(ctx, input.History[i].ToolImages); err != nil {
+			return Input{}, err
+		}
+	}
+	return input, nil
+}
+
+func (m MediaProjection) ResolveToolImages(ctx context.Context, images []agentschema.Attachment) ([]agentschema.Attachment, error) {
+	res := append([]agentschema.Attachment(nil), images...)
+	if len(res) == 0 {
+		return res, nil
+	}
+	if m.Artifacts == nil {
+		return nil, fmt.Errorf("external tool images require the product artifact resolver")
+	}
+	for i := range res {
+		path, err := m.Artifacts.ResolveToolArtifactPath(ctx, res[i].Path)
+		if err != nil {
+			return nil, err
+		}
+		res[i].RuntimePath = path
+	}
+	return res, nil
+}
+
+func (m MediaProjection) Prepare(ctx context.Context, input Input, limit int) (Input, error) {
+	resolved, err := m.Resolve(ctx, input)
+	if err != nil {
+		return Input{}, err
+	}
+	return prepareInput(resolved, limit)
+}
+
+func (op *Operation) media() MediaProjection {
+	resolver, _ := op.request.Session.ToolArtifactStore().(sdktool.ToolArtifactPathResolver)
+	return MediaProjection{Root: op.request.AttachmentRoot, Scope: attachment.SessionScope(op.request.Session.ID), Artifacts: resolver}
+}
+
+func (op *Operation) projectMedia(ctx context.Context, input Input) (Input, error) {
+	return op.media().Prepare(ctx, input, op.request.ProviderInputMaxBytes)
+}
+
+func projectToolImages(ctx context.Context, sess *session.Session, images []agentschema.Attachment) ([]agentschema.Attachment, error) {
+	resolver, _ := sess.ToolArtifactStore().(sdktool.ToolArtifactPathResolver)
+	return (MediaProjection{Artifacts: resolver}).ResolveToolImages(ctx, images)
 }

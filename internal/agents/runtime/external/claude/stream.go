@@ -25,13 +25,12 @@ type contentBlock struct {
 	IsError   bool            `json:"is_error"`
 	Content   json.RawMessage `json:"content"`
 }
+
 type streamMessage struct {
 	ID      string        `json:"id"`
 	Content contentBlocks `json:"content"`
 }
 
-// Local slash-command replies and user mirrors use a string; assistant API
-// messages use blocks. Both are public CLI wire variants.
 type contentBlocks []contentBlock
 
 func (blocks *contentBlocks) UnmarshalJSON(data []byte) error {
@@ -45,14 +44,6 @@ func (blocks *contentBlocks) UnmarshalJSON(data []byte) error {
 	}
 	type plain contentBlocks
 	return json.Unmarshal(data, (*plain)(blocks))
-}
-
-type streamEvent struct {
-	Type    string        `json:"type"`
-	Index   int           `json:"index"`
-	Message streamMessage `json:"message"`
-	Delta   contentBlock  `json:"delta"`
-	Block   contentBlock  `json:"content_block"`
 }
 
 type streamFrame struct {
@@ -75,12 +66,10 @@ type streamFrame struct {
 	InputUUIDs    []string        `json:"user_message_uuids"`
 	ToolUseResult json.RawMessage `json:"tool_use_result"`
 	Message       streamMessage   `json:"message"`
-	// Event is an API stream event only in stream_event frames; other frames
-	// reuse the name for a string, such as ui_invalidate's "ui.render".
-	Event   json.RawMessage `json:"event"`
-	Result  string          `json:"result"`
-	IsError bool            `json:"is_error"`
-	Usage   *struct {
+	Event         json.RawMessage `json:"event"`
+	Result        string          `json:"result"`
+	IsError       bool            `json:"is_error"`
+	Usage         *struct {
 		Input      int `json:"input_tokens"`
 		Output     int `json:"output_tokens"`
 		CacheRead  int `json:"cache_read_input_tokens"`
@@ -88,29 +77,21 @@ type streamFrame struct {
 	} `json:"usage"`
 }
 
-// streamOutput merges block deltas with complete assistant wrappers regardless
-// of arrival order. Only a root result frame terminates the product attempt.
-// Tool observations never execute tools: MCP is the sole invocation path.
 type streamOutput struct {
-	sessionID        string
-	manualCompaction bool
-	tools            map[string]bool
-	initialized      bool
-	current          string
-	order            []string
-	replyStart       int
-	text             map[string]string
-	complete         map[string]bool
-	wrapperOffsets   map[string]int
-	seenWrappers     map[string]bool
-	terminal         bool
-	usage            *agentschema.TokenUsage
-	plan             []agentevent.TodoItem
-	planCalls        map[string]contentBlock
-	planObserved     bool
-	toolIDs          map[string]bool
-	native           *external.NativeObserver
-	ambientMCP       bool
+	sessionID, current            string
+	manualCompaction, initialized bool
+	terminal, planObserved        bool
+	ambientMCP                    bool
+	replyStart                    int
+	order                         []string
+	tools, complete, seenWrappers map[string]bool
+	toolIDs                       map[string]bool
+	text                          map[string]string
+	wrapperOffsets                map[string]int
+	usage                         *agentschema.TokenUsage
+	plan                          []agentevent.TodoItem
+	planCalls                     map[string]contentBlock
+	native                        *external.NativeObserver
 }
 
 func (s *streamOutput) feed(line []byte, host external.Host) error {
@@ -132,17 +113,20 @@ func (s *streamOutput) feedFrame(f streamFrame, host external.Host) error {
 		s.sessionID = f.SessionID
 	}
 	if s.text == nil {
-		s.text = map[string]string{}
-		s.complete = map[string]bool{}
-		s.wrapperOffsets = map[string]int{}
-		s.seenWrappers = map[string]bool{}
+		s.text, s.complete, s.wrapperOffsets, s.seenWrappers = map[string]string{}, map[string]bool{}, map[string]int{}, map[string]bool{}
 	}
 	if s.terminal {
 		return nil
 	}
 	switch f.Type {
 	case "stream_event":
-		var e streamEvent
+		var e struct {
+			Type    string        `json:"type"`
+			Index   int           `json:"index"`
+			Message streamMessage `json:"message"`
+			Delta   contentBlock  `json:"delta"`
+			Block   contentBlock  `json:"content_block"`
+		}
 		if err := json.Unmarshal(f.Event, &e); err != nil {
 			return fmt.Errorf("decode Claude stream event: %w", err)
 		}
@@ -160,7 +144,6 @@ func (s *streamOutput) feedFrame(f streamFrame, host external.Host) error {
 			if e.Delta.Type == "text_delta" {
 				return s.append(host, fmt.Sprintf("%s:%d", s.current, e.Index), e.Delta.Text, false)
 			}
-			// Private thinking is deliberately not copied into product history.
 		}
 	case "assistant":
 		if f.IsMeta {
@@ -175,9 +158,6 @@ func (s *streamOutput) feedFrame(f streamFrame, host external.Host) error {
 			}
 			s.seenWrappers[f.UUID] = true
 		}
-		// CLI wrappers contain newly completed blocks, not a cumulative message.
-		// Include thinking and tool blocks in the offset so wrapper positions
-		// match the original stream indices. Text equality is not block identity.
 		offset := s.wrapperOffsets[f.Message.ID]
 		s.wrapperOffsets[f.Message.ID] += len(f.Message.Content)
 		for i, block := range f.Message.Content {
@@ -199,14 +179,10 @@ func (s *streamOutput) feedFrame(f streamFrame, host external.Host) error {
 	case "result":
 		s.terminal = true
 		if u := f.Usage; u != nil {
-			if s.usage == nil {
-				s.usage = &agentschema.TokenUsage{}
-			}
 			prompt := u.Input + u.CacheRead + u.CacheWrite
-			s.usage.PromptTokens += prompt
-			s.usage.CompletionTokens += u.Output
-			s.usage.TotalTokens += prompt + u.Output
-			s.usage.PromptTokenDetails.CachedTokens += u.CacheRead
+			delta := &agentschema.TokenUsage{PromptTokens: prompt, CompletionTokens: u.Output, TotalTokens: prompt + u.Output}
+			delta.PromptTokenDetails.CachedTokens = u.CacheRead
+			s.usage = external.AddUsage(s.usage, delta)
 		}
 		if f.IsError || f.Subtype != "success" {
 			return fmt.Errorf("Claude attempt failed (%s)", f.Subtype)
@@ -226,9 +202,6 @@ func (s *streamOutput) feedFrame(f streamFrame, host external.Host) error {
 		}
 		if f.Subtype == "init" {
 			s.initialized = true
-			// dontAsk plus the explicit --allowedTools grant is the enforcement
-			// boundary: any tool outside it is rejected. EndConversation and
-			// non-denova ambient MCP tools are exempt.
 			for _, name := range f.Tools {
 				if !s.tools[name] && name != "EndConversation" && !(s.ambientMCP && strings.HasPrefix(name, "mcp__") && !strings.HasPrefix(name, "mcp__denova__")) {
 					return fmt.Errorf("Claude exposed an unscoped tool %q", name)
@@ -242,24 +215,15 @@ func (s *streamOutput) feedFrame(f streamFrame, host external.Host) error {
 		}
 	case "user":
 		for _, block := range f.Message.Content {
-			call, found := s.planCalls[block.ToolUseID]
-			if !found {
-				continue
-			}
-			delete(s.planCalls, block.ToolUseID)
-			if block.IsError {
-				continue
-			}
-			if err := s.observePlan(host, call, f.ToolUseResult); err != nil {
-				return err
+			if call, found := s.planCalls[block.ToolUseID]; found {
+				delete(s.planCalls, block.ToolUseID)
+				if !block.IsError {
+					if err := s.observePlan(host, call, f.ToolUseResult); err != nil {
+						return err
+					}
+				}
 			}
 		}
-	case "rate_limit_event":
-		// Initialization, tool-result mirrors and advisory limits are not
-		// canonical answers or terminal outcomes.
-	default:
-		// CLI adds diagnostic frames across versions. Completion still requires
-		// a recognized root result, so an unknown frame cannot fabricate success.
 	}
 	return nil
 }
@@ -280,8 +244,7 @@ func (s *streamOutput) append(host external.Host, key, value string, complete bo
 		if !strings.HasPrefix(value, prior) {
 			return errors.New("Claude final text disagrees with streamed text")
 		}
-		delta = strings.TrimPrefix(value, prior)
-		s.complete[key] = true
+		delta, s.complete[key] = strings.TrimPrefix(value, prior), true
 	}
 	s.text[key] = prior + delta
 	if delta == "" {
@@ -290,14 +253,97 @@ func (s *streamOutput) append(host external.Host, key, value string, complete bo
 	return host.Emit(agentrun.Event{Type: "chunk", Data: map[string]any{"content": delta, "display_segment_id": key}})
 }
 
+func (s *streamOutput) observePlan(host external.Host, call contentBlock, raw json.RawMessage) error {
+	if len(raw) == 0 {
+		return nil
+	}
+	var input struct {
+		TaskID  string `json:"taskId"`
+		Subject string `json:"subject"`
+		Status  string `json:"status"`
+	}
+	type task struct {
+		ID      string                `json:"id"`
+		Subject string                `json:"subject"`
+		Status  agentevent.TodoStatus `json:"status"`
+	}
+	var result struct {
+		Task          *task    `json:"task"`
+		Tasks         []task   `json:"tasks"`
+		Success       bool     `json:"success"`
+		UpdatedFields []string `json:"updatedFields"`
+	}
+	if err := json.Unmarshal(call.Input, &input); err != nil {
+		return err
+	}
+	if err := json.Unmarshal(raw, &result); err != nil {
+		return err
+	}
+	items := append([]agentevent.TodoItem(nil), s.plan...)
+	upsert := func(item agentevent.TodoItem) {
+		if idx := slices.IndexFunc(items, func(e agentevent.TodoItem) bool { return e.ID == item.ID }); idx >= 0 {
+			items[idx] = item
+		} else {
+			items = append(items, item)
+		}
+	}
+	switch call.Name {
+	case "TaskCreate":
+		if result.Task == nil || result.Task.ID == "" {
+			return nil
+		}
+		upsert(agentevent.TodoItem{ID: result.Task.ID, Text: result.Task.Subject, Status: agentevent.TodoPending})
+	case "TaskUpdate":
+		idx := slices.IndexFunc(items, func(item agentevent.TodoItem) bool { return item.ID == input.TaskID })
+		if !result.Success || idx < 0 {
+			return nil
+		}
+		if slices.Contains(result.UpdatedFields, "deleted") {
+			items = slices.Delete(items, idx, idx+1)
+		} else {
+			if slices.Contains(result.UpdatedFields, "subject") {
+				items[idx].Text = input.Subject
+			}
+			if slices.Contains(result.UpdatedFields, "status") {
+				items[idx].Status = agentevent.TodoStatus(input.Status)
+			}
+		}
+	case "TaskList":
+		if result.Tasks == nil {
+			return nil
+		}
+		items = make([]agentevent.TodoItem, 0, len(result.Tasks))
+		for _, t := range result.Tasks {
+			items = append(items, agentevent.TodoItem{ID: t.ID, Text: t.Subject, Status: t.Status})
+		}
+	case "TaskGet":
+		if result.Task == nil {
+			return nil
+		}
+		upsert(agentevent.TodoItem{ID: result.Task.ID, Text: result.Task.Subject, Status: result.Task.Status})
+	}
+	if s.planObserved && slices.Equal(items, s.plan) {
+		return nil
+	}
+	event := external.PlanEvent(items)
+	if _, err := external.PlanItems(event); err != nil {
+		return err
+	}
+	if err := host.Emit(event); err != nil {
+		return err
+	}
+	s.plan, s.planObserved = items, true
+	return nil
+}
+
 func (s *streamOutput) result() external.Result {
 	var text strings.Builder
 	for _, key := range s.order {
 		text.WriteString(s.text[key])
 	}
-	result := external.Result{Text: text.String(), Usage: s.usage, SessionID: s.sessionID}
+	res := external.Result{Text: text.String(), Usage: s.usage, SessionID: s.sessionID}
 	if s.planObserved {
-		result.Plan = &agentevent.TodoState{Items: append([]agentevent.TodoItem{}, s.plan...)}
+		res.Plan = &agentevent.TodoState{Items: append([]agentevent.TodoItem{}, s.plan...)}
 	}
-	return result
+	return res
 }

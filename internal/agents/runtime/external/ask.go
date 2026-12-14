@@ -21,24 +21,17 @@ var (
 	ErrAskConflict = errors.New("external runtime question has already been resolved differently")
 )
 
-// Interactions contains only wakeups. Pending questions and saved answers are
-// derived exclusively from tool.started/tool.finished in the Product journal.
-// A zero value is ready for use; restarting it does not lose any question.
+// Interactions holds live wakeups only; pending questions and saved answers
+// are derived exclusively from the canonical Product Session journal.
 type Interactions struct {
 	mu      sync.Mutex
 	waiters map[string]map[chan struct{}]struct{}
 }
 
-// QuestionRequest reuses the public Ask validator without invoking the Native
-// tool's Run-dependent waiting implementation. Free text and Other follow the
-// existing Ask schema even if the model supplies extra repairable fields.
 func QuestionRequest(executionID string, arguments json.RawMessage) (agentinteraction.InteractionRequest, error) {
 	return externaljournal.QuestionRequest(executionID, arguments)
 }
 
-// Wait registers before reading the journal, so an answer racing registration
-// cannot be lost. Cancelling this process-local waiter does not resolve the Ask;
-// the operation's durable cancellation transaction owns that transition.
 func (interactions *Interactions) Wait(ctx context.Context, projectID string, sess *session.Session, operationID, executionID string) (conversation.HostAskResolution, error) {
 	if strings.TrimSpace(projectID) == "" || sess == nil {
 		return conversation.HostAskResolution{}, errors.New("question requires a Project Session")
@@ -47,92 +40,66 @@ func (interactions *Interactions) Wait(ctx context.Context, projectID string, se
 	if err := sess.ReadExternal(ctx, func(state session.ExternalState) error { incarnation = state.Incarnation; return nil }); err != nil {
 		return conversation.HostAskResolution{}, err
 	}
-	key := askWaitKey(projectID, incarnation, operationID, executionID)
-	wake, release := interactions.subscribe(key)
+	wake, release := interactions.subscribe(askWaitKey(projectID, incarnation, operationID, executionID))
 	defer release()
 	for {
 		var result conversation.HostAskResolution
 		resolved := false
 		err := sess.ReadExternal(ctx, func(state session.ExternalState) error {
-			if state.Incarnation != incarnation {
+			op := state.Projection.Operations[operationID]
+			if state.Incarnation != incarnation || op == nil {
 				return ErrAskNotFound
 			}
-			operation := state.Projection.Operations[operationID]
-			if operation == nil {
-				return ErrAskNotFound
-			}
-			tool, exists := operation.Tools[executionID]
+			tool, exists := op.Tools[executionID]
 			if !exists || tool.Name != "ask" {
 				return ErrAskNotFound
 			}
 			if tool.Finished == nil {
 				return nil
 			}
-			value, err := readAskResult(state, *tool.Finished)
-			result, resolved = value, err == nil
+			var err error
+			result, err = readAskResult(state, *tool.Finished)
+			resolved = err == nil
 			return err
 		})
-		if err != nil {
-			return conversation.HostAskResolution{}, err
-		}
-		if resolved {
-			return result, nil
+		if err != nil || resolved {
+			return result, err
 		}
 		select {
 		case <-ctx.Done():
 			return conversation.HostAskResolution{}, ctx.Err()
 		case <-wake:
-			// The durable transition already committed before the wakeup. A
-			// clear or source invalidation is detected by the subsequent read.
 		}
 	}
 }
 
-// Resolve routes by the original execution identity, not the currently selected
-// engine. Same-answer retries return the saved result; conflicting answers fail.
 func (interactions *Interactions) Resolve(ctx context.Context, projectID string, sess *session.Session, askID string, answers []conversation.HostAskAnswer, cancelReason *string) (conversation.HostAskResolution, error) {
-	if projectID == "" || sess == nil {
-		return conversation.HostAskResolution{}, ErrAskNotFound
-	}
-	executionID := strings.TrimPrefix(askID, "ask-")
-	if executionID == askID || executionID == "" {
+	execID, ok := strings.CutPrefix(askID, "ask-")
+	if projectID == "" || sess == nil || !ok || execID == "" {
 		return conversation.HostAskResolution{}, ErrAskNotFound
 	}
 	var revision uint64
 	if err := sess.ReadExternal(ctx, func(state session.ExternalState) error {
-		op, _, err := findQuestion(state, executionID)
-		if err != nil {
-			return err
+		op, _, err := findQuestion(state, execID)
+		if err == nil {
+			revision = op.ConfigRevision
 		}
-		revision = op.ConfigRevision
-		return nil
+		return err
 	}); err != nil {
 		return conversation.HostAskResolution{}, err
 	}
 	var result conversation.HostAskResolution
 	var wakeKey string
 	err := sess.UpdateExternal(ctx, revision, func(state session.ExternalState) (session.ExternalTransaction, error) {
-		op, tool, err := findQuestion(state, executionID)
+		op, tool, err := findQuestion(state, execID)
 		if err != nil {
 			return session.ExternalTransaction{}, err
 		}
-		source, err := state.Read(tool.Started)
+		candidate, body, err := buildAskResolution(ctx, state, execID, tool.Started, answers, cancelReason)
 		if err != nil {
 			return session.ExternalTransaction{}, err
 		}
-		var start externaljournal.StartedTool
-		if err := json.Unmarshal(source.Data, &start); err != nil {
-			return session.ExternalTransaction{}, err
-		}
-		request, err := QuestionRequest(executionID, start.Arguments)
-		if err != nil {
-			return session.ExternalTransaction{}, err
-		}
-		candidate, err := resolveQuestion(ctx, request, answers, cancelReason)
-		if err != nil {
-			return session.ExternalTransaction{}, err
-		}
-		wakeKey = askWaitKey(projectID, state.Incarnation, op.ID, executionID)
+		wakeKey = askWaitKey(projectID, state.Incarnation, op.ID, execID)
 		if tool.Finished != nil {
 			saved, err := readAskResult(state, *tool.Finished)
 			if err != nil {
@@ -147,45 +114,55 @@ func (interactions *Interactions) Resolve(ctx context.Context, projectID string,
 		if op.Status != externaljournal.Running && op.Status != externaljournal.Interrupted {
 			return session.ExternalTransaction{}, ErrAskConflict
 		}
-		body, err := json.Marshal(candidate)
-		if err != nil {
-			return session.ExternalTransaction{}, err
-		}
 		if len(body) > 256<<10 {
 			return session.ExternalTransaction{}, errors.New("question result exceeds 256 KiB")
 		}
-		record, err := externaljournal.NewRecord(externaljournal.ToolFinished, op.ID, revision, externaljournal.FinishedTool{ExecutionID: executionID, Success: true, Result: string(body)})
-		if err != nil {
-			return session.ExternalTransaction{}, err
-		}
+		rec, err := externaljournal.NewRecord(externaljournal.ToolFinished, op.ID, revision, externaljournal.FinishedTool{ExecutionID: execID, Success: true, Result: string(body)})
 		result = candidate
-		return session.ExternalTransaction{Records: []externaljournal.Record{record}}, nil
+		return session.ExternalTransaction{Records: []externaljournal.Record{rec}}, err
 	})
-	if err != nil {
-		return conversation.HostAskResolution{}, err
-	}
-	if wakeKey != "" {
+	if err == nil && wakeKey != "" {
 		interactions.notify(wakeKey)
 	}
-	return result, nil
+	return result, err
 }
 
-func findQuestion(state session.ExternalState, executionID string) (*externaljournal.Operation, externaljournal.ToolState, error) {
-	for _, operation := range state.Projection.Operations {
-		if tool, exists := operation.Tools[executionID]; exists && tool.Name == "ask" {
-			return operation, tool, nil
+func buildAskResolution(ctx context.Context, state session.ExternalState, execID string, startedLoc externaljournal.Locator, answers []conversation.HostAskAnswer, cancelReason *string) (conversation.HostAskResolution, []byte, error) {
+	var start externaljournal.StartedTool
+	if err := readRecordData(state, startedLoc, &start); err != nil {
+		return conversation.HostAskResolution{}, nil, err
+	}
+	req, err := QuestionRequest(execID, start.Arguments)
+	if err != nil {
+		return conversation.HostAskResolution{}, nil, err
+	}
+	res, err := agentinteraction.StandardInteraction().Resolve(ctx, req, agentinteraction.InteractionResponse{
+		Cancelled: cancelReason != nil, Answers: conversation.InteractionAnswers(answers),
+	})
+	if err != nil {
+		return conversation.HostAskResolution{}, nil, err
+	}
+	reason := ""
+	if cancelReason != nil {
+		reason = *cancelReason
+	}
+	projected := conversation.ProjectAskResolution(req, res, reason)
+	body, err := json.Marshal(projected)
+	return projected, body, err
+}
+
+func findQuestion(state session.ExternalState, execID string) (*externaljournal.Operation, externaljournal.ToolState, error) {
+	for _, op := range state.Projection.Operations {
+		if tool, exists := op.Tools[execID]; exists && tool.Name == "ask" {
+			return op, tool, nil
 		}
 	}
 	return nil, externaljournal.ToolState{}, ErrAskNotFound
 }
 
-func readAskResult(state session.ExternalState, locator externaljournal.Locator) (conversation.HostAskResolution, error) {
-	record, err := state.Read(locator)
-	if err != nil {
-		return conversation.HostAskResolution{}, err
-	}
+func readAskResult(state session.ExternalState, loc externaljournal.Locator) (conversation.HostAskResolution, error) {
 	var finished externaljournal.FinishedTool
-	if err := json.Unmarshal(record.Data, &finished); err != nil {
+	if err := readRecordData(state, loc, &finished); err != nil {
 		return conversation.HostAskResolution{}, err
 	}
 	var result conversation.HostAskResolution
@@ -196,19 +173,6 @@ func readAskResult(state session.ExternalState, locator externaljournal.Locator)
 		return conversation.HostAskResolution{}, errors.New("invalid saved question result")
 	}
 	return result, nil
-}
-
-func resolveQuestion(ctx context.Context, request agentinteraction.InteractionRequest, answers []conversation.HostAskAnswer, cancelReason *string) (conversation.HostAskResolution, error) {
-	response := agentinteraction.InteractionResponse{Cancelled: cancelReason != nil, Answers: conversation.InteractionAnswers(answers)}
-	resolution, err := agentinteraction.StandardInteraction().Resolve(ctx, request, response)
-	if err != nil {
-		return conversation.HostAskResolution{}, err
-	}
-	reason := ""
-	if cancelReason != nil {
-		reason = *cancelReason
-	}
-	return conversation.ProjectAskResolution(request, resolution, reason), nil
 }
 
 func askWaitKey(projectID, incarnation, operationID, executionID string) string {

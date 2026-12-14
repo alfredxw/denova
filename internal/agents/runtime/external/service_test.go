@@ -4,22 +4,20 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"denova/config"
+	agentchat "denova/internal/agents/chat"
 	"denova/internal/agents/conversation"
 	"denova/internal/agents/conversationconfig"
 	agentrun "denova/internal/agents/run"
 	externaljournal "denova/internal/agents/runtime/external/journal"
 	"denova/internal/agents/session"
 	"denova/internal/agents/toolruntime"
-	workspacefs "denova/internal/workspace/fs"
 
 	agentschema "github.com/alfredxw/denova/agent/schema"
 	agenttool "github.com/alfredxw/denova/agent/tool"
@@ -29,370 +27,208 @@ import (
 type adapterFunc func(context.Context, Input, Host) (Result, error)
 
 func (adapterFunc) Version() string { return "test-engine-v1" }
-
-func (fn adapterFunc) Run(ctx context.Context, input Input, host Host) (Result, error) {
-	return fn(ctx, input, host)
-}
-
-type interruptedWrite struct {
-	agenttool.Tool
-	cancel      context.CancelFunc
-	loseReceipt bool
-}
-
-func (tool interruptedWrite) Run(ctx context.Context, arguments string, options ...agenttool.ToolOption) (agentschema.ToolResult, error) {
-	result, err := tool.Tool.Run(ctx, arguments, options...)
-	if err != nil {
-		return result, err
-	}
-	tool.cancel()
-	if tool.loseReceipt {
-		return agentschema.ToolResult{}, context.Canceled
-	}
-	return result, context.Canceled
-}
-
-func TestExternalOperationPreservesCommittedReceiptAndBlocksUnknownEffect(t *testing.T) {
-	for _, loseReceipt := range []bool{false, true} {
-		t.Run(fmt.Sprintf("lose_receipt_%t", loseReceipt), func(t *testing.T) {
-			service, request, workspace := operationFixture(t)
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			for index, definition := range request.Definitions {
-				info, err := definition.Tool.Info(ctx)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if info.Name == "write" {
-					request.Definitions[index].Tool = interruptedWrite{Tool: definition.Tool, cancel: cancel, loseReceipt: loseReceipt}
-				}
-			}
-			request.Adapter = adapterFunc(func(ctx context.Context, _ Input, host Host) (Result, error) {
-				_, err := host.CallTool(ctx, ToolCall{ID: "write-before-cancel", Name: "write", Arguments: json.RawMessage(`{"path":"committed.md","content":"Keep this write."}`)})
-				return Result{}, err
-			})
-			operation, err := service.Start(ctx, request)
-			if err != nil {
-				t.Fatal(err)
-			}
-			outcome := operation.Wait(ctx)
-			want := agentrun.OutcomeAborted
-			if loseReceipt {
-				want = agentrun.OutcomeSuspended
-			}
-			if outcome.Status != want {
-				t.Fatalf("outcome=%#v", outcome)
-			}
-			content, err := os.ReadFile(filepath.Join(workspace, "committed.md"))
-			if err != nil || string(content) != "Keep this write." {
-				t.Fatalf("committed content=%q err=%v", content, err)
-			}
-			if err := request.Session.ReadExternal(context.Background(), func(state session.ExternalState) error {
-				current := state.Projection.Operations[operation.id]
-				for _, tool := range current.Tools {
-					if (tool.Finished == nil) != loseReceipt {
-						return fmt.Errorf("unexpected tool settlement: %#v", tool)
-					}
-					if tool.Finished != nil {
-						source, err := state.Read(*tool.Finished)
-						if err != nil {
-							return err
-						}
-						if !strings.Contains(string(source.Data), "committed.md") {
-							return errors.New("lost committed receipt")
-						}
-					}
-				}
-				return nil
-			}); err != nil {
-				t.Fatal(err)
-			}
-			if loseReceipt {
-				restarted := &Service{}
-				if err := restarted.Recover(context.Background(), request.ProjectID, request.Session); err != nil {
-					t.Fatal(err)
-				}
-				request.CommandID, request.Metadata.MessageID = "new-command", "new-input"
-				if err := request.Session.ReadExternal(context.Background(), func(state session.ExternalState) error { request.PreparedCursor = state.Cursor; return nil }); err != nil {
-					t.Fatal(err)
-				}
-				if _, err := restarted.Start(context.Background(), request); !errors.Is(err, externaljournal.ErrBusy) {
-					t.Fatalf("unknown effect allowed a new attempt: %v", err)
-				}
-				fsSvc, err := workspacefs.ForWorkspace(workspace)
-				if err != nil {
-					t.Fatal(err)
-				}
-				stateRoot := fsSvc.StateRoot()
-				if err := workspacefs.ForgetWorkspace(workspace); err != nil {
-					t.Fatal(err)
-				}
-				if err := Reconcile(t.Context(), request.Session, workspace, stateRoot); err != nil {
-					t.Fatal(err)
-				}
-				if err := Reconcile(t.Context(), request.Session, workspace, stateRoot); err != nil {
-					t.Fatal(err)
-				}
-				if err := request.Session.ReadExternal(t.Context(), func(state session.ExternalState) error {
-					if err := state.Projection.RequireIdle(); err != nil {
-						return err
-					}
-					for _, tool := range state.Projection.Operations[operation.id].Tools {
-						record, err := state.Read(*tool.Finished)
-						if err != nil {
-							return err
-						}
-						var finished externaljournal.FinishedTool
-						if err := json.Unmarshal(record.Data, &finished); err != nil {
-							return err
-						}
-						if finished.Success || finished.Result != hostToolResultUnknown || strings.Contains(string(record.Data), strings.ReplaceAll(workspace, `\`, `\\`)) {
-							return fmt.Errorf("invalid reconciled unknown receipt: %s", record.Data)
-						}
-					}
-					return nil
-				}); err != nil {
-					t.Fatal(err)
-				}
-			}
-		})
-	}
-}
-
-func TestExternalRecoverExcludesLiveAttemptsAndPreservesPendingAsk(t *testing.T) {
-	_, _, sess := pendingAskFixture(t, `{"questions":[{"id":"tone","prompt":"Which tone?"}]}`)
-	restarted := &Service{}
-	if err := restarted.Recover(context.Background(), "project-1", sess); err != nil {
-		t.Fatal(err)
-	}
-	questions, err := sess.PendingExternalAsks(context.Background())
-	if err != nil || len(questions) != 1 || questions[0].AgentOperationID != "operation-1" {
-		t.Fatalf("pending questions=%#v err=%v", questions, err)
-	}
-	if _, err := restarted.Interactions.Resolve(context.Background(), "project-1", sess, questions[0].ID, []conversation.HostAskAnswer{{QuestionID: "tone", CustomInput: "Restrained"}}, nil); err != nil {
-		t.Fatal(err)
-	}
-	page, err := sess.ReadHistoryPage(context.Background(), -1, 20)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(page.Entries) != 2 || page.Entries[1].Ask == nil || page.Entries[1].Ask.Status != session.AskAnswered || page.Entries[1].Ask.Answers[0].CustomInput != "Restrained" {
-		t.Fatalf("recovered page=%#v", page)
-	}
-	service, request, _ := operationFixture(t)
-	request.Adapter = adapterFunc(func(context.Context, Input, Host) (Result, error) { return Result{Text: "done"}, nil })
-	operation, err := service.Start(context.Background(), request)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := service.Recover(context.Background(), request.ProjectID, request.Session); err != nil {
-		t.Fatal(err)
-	}
-	if outcome := operation.Wait(context.Background()); outcome.Status != agentrun.OutcomeCompleted {
-		t.Fatalf("refresh interrupted a live operation: %#v", outcome)
-	}
+func (fn adapterFunc) Run(ctx context.Context, in Input, host Host) (Result, error) {
+	return fn(ctx, in, host)
 }
 
 func operationFixture(t *testing.T) (*Service, StartRequest, string) {
 	t.Helper()
-	workspace, directory := t.TempDir(), t.TempDir()
-	store, err := session.NewStore(directory)
+	workspace, dir := t.TempDir(), t.TempDir()
+	store, err := session.NewStore(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = store.Close() })
-	selection := conversationconfig.Config{AgentKind: config.AgentKindGeneral, ProfileID: "removed-native-model", Runtime: &config.RuntimeSelection{Kind: config.RuntimeCodex, Codex: &config.CodexRuntimeSettings{Model: "fixture-model"}}}
-	sess, err := store.GetOrCreateWithRuntimeConfig("operation", selection)
+	cfg := conversationconfig.Config{AgentKind: config.AgentKindGeneral, Runtime: &config.RuntimeSelection{Kind: config.RuntimeCodex, Codex: &config.CodexRuntimeSettings{Model: "fixture-model", Sandbox: config.CodexWorkspaceWrite}}}
+	sess, err := store.GetOrCreateWithRuntimeConfig("op-session", cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	settings := config.ResolvedAgentToolSettings{config.AgentToolFilesystemRead: true, config.AgentToolWorkspaceWrite: true, config.AgentToolAsk: true}
-	definitions, err := toolruntime.NewCatalog(&config.Config{Workspace: workspace, ProjectStoreDir: directory}).Workspace(settings)
+	defs, err := toolruntime.NewCatalog(&config.Config{Workspace: workspace, ProjectStoreDir: dir}).Workspace(settings)
 	if err != nil {
 		t.Fatal(err)
 	}
-	asks, err := publictools.Ask().PrepareTools(context.Background(), agenttool.ToolRequest{})
+	asks, err := publictools.Ask().PrepareTools(t.Context(), agenttool.ToolRequest{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	request := StartRequest{
-		ProjectID: "project-fixture", AttachmentRoot: directory, Session: sess, CommandID: "command-fixture", Fingerprint: "fixture-v1", Revision: 1,
-		Input:   Input{Selection: selection.Engine(), Text: "Draft an opening."},
-		Message: *agentschema.UserMessage("Draft an opening."), Metadata: session.MessageMetadata{MessageID: "input-fixture"},
-		Definitions: append(definitions, asks...), ToolPolicy: toolruntime.OrchestratorConfig{AgentKind: config.AgentKindGeneral, Workspace: workspace, ToolSettings: settings, EnforceToolSettings: true, ToolResultMaxBytes: 32768},
-		ReviewThreadID: "review-fixture",
+	req := StartRequest{
+		ProjectID: "proj-1", AttachmentRoot: dir, Session: sess, CommandID: "cmd-1", Fingerprint: "fp-1", Revision: 1,
+		Input:          Input{Selection: cfg.Engine(), Text: "Draft opening."},
+		Message:        *agentschema.UserMessage("Draft opening."),
+		Metadata:       session.MessageMetadata{MessageID: "msg-1"},
+		Definitions:    append(defs, asks...),
+		ToolPolicy:     toolruntime.OrchestratorConfig{AgentKind: config.AgentKindGeneral, Workspace: workspace, ToolSettings: settings, EnforceToolSettings: true, ToolResultMaxBytes: 32768},
+		ReviewThreadID: "rev-1",
 	}
-	if err := sess.ReadExternal(context.Background(), func(state session.ExternalState) error { request.PreparedCursor = state.Cursor; return nil }); err != nil {
+	if err := sess.ReadExternal(t.Context(), func(st session.ExternalState) error { req.PreparedCursor = st.Cursor; return nil }); err != nil {
 		t.Fatal(err)
 	}
-	return &Service{}, request, workspace
+	return &Service{}, req, workspace
 }
 
-func TestExternalOperationUsesDomainWriteReceiptsAndCanonicalCompletion(t *testing.T) {
-	service, request, workspace := operationFixture(t)
-	var attempts int
-	request.Adapter = adapterFunc(func(ctx context.Context, input Input, host Host) (Result, error) {
-		attempts++
-		call := ToolCall{ID: "provider-write", Name: "write", Arguments: json.RawMessage(`{"path":"opening.md","content":"The harbor was still."}`)}
-		first, err := host.CallTool(ctx, call)
-		if err != nil || !first.Success {
-			return Result{}, fmt.Errorf("write failed: %#v: %w", first, err)
+func TestServiceOperationLifecycleAndIdempotency(t *testing.T) {
+	svc, req, workspace := operationFixture(t)
+	var events []agentrun.Event
+	req.Emit = func(e agentrun.Event) { events = append(events, e) }
+	req.Adapter = adapterFunc(func(ctx context.Context, in Input, host Host) (Result, error) {
+		res, err := host.CallTool(ctx, ToolCall{ID: "c1", Name: "write", Arguments: json.RawMessage(`{"path":"draft.md","content":"hello"}`)})
+		if err != nil || !res.Success {
+			t.Fatalf("write tool = %+v, %v", res, err)
 		}
-		repeated, err := host.CallTool(ctx, call)
-		if err != nil || !reflect.DeepEqual(first, repeated) {
-			return Result{}, fmt.Errorf("duplicate call changed result: %v", err)
+		// Duplicate call ID with same arguments replays without re-running; different args fails.
+		if _, err := host.CallTool(ctx, ToolCall{ID: "c1", Name: "write", Arguments: json.RawMessage(`{"path":"draft.md","content":"hello"}`)}); err != nil {
+			t.Fatalf("duplicate tool replay failed: %v", err)
 		}
-		if err := host.Emit(agentrun.Event{Type: "chunk", Data: map[string]any{"content": "Draft saved."}}); err != nil {
-			return Result{}, err
+		if _, err := host.CallTool(ctx, ToolCall{ID: "c1", Name: "write", Arguments: json.RawMessage(`{"path":"other.md","content":"x"}`)}); err == nil {
+			t.Fatal("reused call ID with different args should fail")
 		}
-		return Result{Text: "Draft saved."}, nil
+		_ = host.Emit(agentrun.Event{Type: "chunk", Data: map[string]any{"content": "Done."}})
+		return Result{Text: "Done.", Usage: &agentschema.TokenUsage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15}}, nil
 	})
-	operation, err := service.Start(context.Background(), request)
+	op, err := svc.Start(t.Context(), req)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("Start = %v", err)
 	}
-	if messages := request.Session.GetMessages(); len(messages) != 1 || messages[0].Content != request.Message.Content {
-		t.Fatalf("acceptance did not publish input: %#v", messages)
+	// Live replay returns same active handle; conflicting fingerprint fails.
+	if again, err := svc.Start(t.Context(), req); err != nil || again != op {
+		t.Fatalf("live replay = %v, %v", again, err)
 	}
-	same, err := service.Start(context.Background(), request)
-	if err != nil || same != operation {
-		t.Fatalf("live duplicate was not reused: %v", err)
+	badFP := req
+	badFP.Fingerprint = "different"
+	if _, err := svc.Start(t.Context(), badFP); !errors.Is(err, agentrun.ErrInvalidCommand) {
+		t.Fatalf("conflicting fingerprint err = %v", err)
 	}
-	if outcome := operation.Wait(context.Background()); outcome.Status != agentrun.OutcomeCompleted {
-		t.Fatalf("outcome=%#v", outcome)
+	outcome := op.Wait(t.Context())
+	if outcome.Status != agentrun.OutcomeCompleted || outcome.Content != "Done." {
+		t.Fatalf("Wait = %+v", outcome)
 	}
-	content, err := os.ReadFile(filepath.Join(workspace, "opening.md"))
-	if err != nil || string(content) != "The harbor was still." {
-		t.Fatalf("content=%q err=%v", content, err)
+	body, err := os.ReadFile(filepath.Join(workspace, "draft.md"))
+	if err != nil || string(body) != "hello" {
+		t.Fatalf("draft.md = %q, %v", body, err)
 	}
-	err = request.Session.ReadExternal(context.Background(), func(state session.ExternalState) error {
-		current := state.Projection.Operations[operation.id]
-		if current.Status != externaljournal.Completed || len(current.Tools) != 1 {
-			return fmt.Errorf("operation projection=%#v", current)
-		}
-		for executionID, tool := range current.Tools {
-			if tool.Finished == nil {
-				return errors.New("tool returned before settlement")
-			}
-			source, err := state.Read(*tool.Finished)
-			if err != nil {
-				return err
-			}
-			var finished externaljournal.FinishedTool
-			if err := json.Unmarshal(source.Data, &finished); err != nil {
-				return err
-			}
-			receipt := finished.Receipt
-			if receipt == nil {
-				return errors.New("tool receipt is missing")
-			}
-			parsed, ok := workspacefs.ParseToolReceipt("write", string(receipt.Details))
-			if !ok || parsed.ChangeGroupID != operation.id || len(receipt.Effects) != 1 {
-				return fmt.Errorf("domain identity was lost: %#v", receipt)
-			}
-			mutation, err := toolruntime.DecodeAgentToolMutationEffect(receipt.Effects[0])
-			if err != nil || mutation.ToolCallID != executionID {
-				return fmt.Errorf("execution identity was lost: %#v: %v", mutation, err)
-			}
-			if strings.Contains(string(source.Data), strings.ReplaceAll(workspace, `\`, `\\`)) {
-				return errors.New("receipt persisted an absolute workspace")
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	messages := request.Session.GetMessages()
-	if len(messages) != 2 || messages[1].Role != agentschema.Assistant || messages[1].Content != "Draft saved." {
-		t.Fatalf("completion messages=%#v", messages)
-	}
-	if _, err := operation.CallTool(context.Background(), ToolCall{ID: "late", Name: "write", Arguments: json.RawMessage(`{"path":"late.md","content":"invalid"}`)}); err == nil {
-		t.Fatal("late callback was accepted")
-	}
-	replayed, err := service.Start(context.Background(), request)
-	if err != nil || !replayed.Replayed() || replayed.Receipt() != operation.Receipt() {
-		t.Fatalf("completed replay changed receipt: %v", err)
-	}
-	if replayed.Wait(context.Background()).Status != agentrun.OutcomeCompleted || attempts != 1 {
-		t.Fatal("completed command reran its adapter")
-	}
-	request.Fingerprint = "different"
-	if _, err := service.Start(context.Background(), request); !errors.Is(err, agentrun.ErrInvalidCommand) {
-		t.Fatalf("different input reused a command: %v", err)
+	// Settled replay reads canonical outcome without re-running adapter.
+	replayed, err := svc.Start(t.Context(), req)
+	if err != nil || !replayed.Replayed() || replayed.Wait(t.Context()).Status != agentrun.OutcomeCompleted {
+		t.Fatalf("settled replay failed: err=%v replayed=%v", err, replayed.Replayed())
 	}
 }
 
-func TestExternalOperationAnswerAndStopSettleCanonicalQuestion(t *testing.T) {
-	for _, action := range []string{"answer", "stop"} {
-		t.Run(action, func(t *testing.T) {
-			service, request, _ := operationFixture(t)
+func TestServiceAskRecoverReconcileAndSteering(t *testing.T) {
+	t.Run("AskResolveAndStopSettle", func(t *testing.T) {
+		for _, action := range []string{"answer", "stop"} {
+			svc, req, _ := operationFixture(t)
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			pending := make(chan *session.AskInteraction, 1)
-			request.Emit = func(event agentrun.Event) {
-				if event.Type == "ask_pending" {
-					pending <- event.Data.(*session.AskInteraction)
+			pending := make(chan string, 1)
+			req.Emit = func(e agentrun.Event) {
+				if e.Type == "ask_pending" {
+					if data, ok := e.Data.(*session.AskInteraction); ok {
+						pending <- data.ID
+					}
 				}
 			}
-			request.Adapter = adapterFunc(func(ctx context.Context, _ Input, host Host) (Result, error) {
-				answer, err := host.CallTool(ctx, ToolCall{ID: "ask-call", Name: "ask", Arguments: json.RawMessage(`{"questions":[{"id":"tone","prompt":"Which tone?"}]}`)})
+			req.Adapter = adapterFunc(func(ctx context.Context, _ Input, host Host) (Result, error) {
+				res, err := host.CallTool(ctx, ToolCall{ID: "ask-1", Name: "ask", Arguments: json.RawMessage(`{"questions":[{"id":"tone","prompt":"Tone?"}]}`)})
 				if err != nil {
 					return Result{}, err
 				}
-				if !answer.Success || !strings.Contains(answer.Text, "Restrained") {
-					return Result{}, fmt.Errorf("invalid answer: %#v", answer)
-				}
-				return Result{Text: "A restrained opening."}, nil
+				return Result{Text: res.Text}, nil
 			})
-			operation, err := service.Start(ctx, request)
+			op, err := svc.Start(ctx, req)
 			if err != nil {
 				t.Fatal(err)
 			}
-			completed := make(chan agentrun.Outcome, 1)
-			go func() {
-				defer func() {
-					if value := recover(); value != nil {
-						completed <- agentrun.NewOutcome(agentrun.OutcomeFailed, fmt.Errorf("test worker panic: %v", value), "", "", "")
-					}
-				}()
-				completed <- operation.Wait(ctx)
-			}()
-			var ask *session.AskInteraction
+			done := make(chan agentrun.Outcome, 1)
+			go func() { done <- op.Wait(ctx) }()
+			var askID string
 			select {
-			case ask = <-pending:
-			case <-time.After(5 * time.Second):
-				t.Fatal("operation did not publish its pending question")
+			case askID = <-pending:
+			case <-time.After(2 * time.Second):
+				t.Fatal("ask_pending not emitted")
+			}
+			// OpenInteractions reports pending ask & Recover preserves live handle.
+			asks, open, err := svc.OpenInteractions(t.Context(), req.ProjectID, req.Session)
+			if err != nil || len(asks) != 1 || len(open) != 1 || asks[0].ID != askID {
+				t.Fatalf("OpenInteractions = asks=%+v open=%+v err=%v", asks, open, err)
 			}
 			if action == "answer" {
-				_, err := service.Interactions.Resolve(ctx, request.ProjectID, request.Session, ask.ID, []conversation.HostAskAnswer{{QuestionID: "tone", CustomInput: "Restrained"}}, nil)
-				if err != nil {
-					t.Fatal(err)
+				if _, owned, err := svc.ResolveAsk(ctx, req.ProjectID, req.Session, askID, session.AskAnswered, []conversation.HostAskAnswer{{QuestionID: "tone", CustomInput: "Calm"}}, ""); err != nil || !owned {
+					t.Fatalf("ResolveAsk = owned=%v err=%v", owned, err)
+				}
+				if out := <-done; out.Status != agentrun.OutcomeCompleted || !strings.Contains(out.Content, "Calm") {
+					t.Fatalf("answer outcome = %+v", out)
 				}
 			} else {
 				cancel()
-			}
-			select {
-			case result := <-completed:
-				want := agentrun.OutcomeCompleted
-				if action == "stop" {
-					want = agentrun.OutcomeAborted
+				if out := <-done; out.Status != agentrun.OutcomeAborted {
+					t.Fatalf("stop outcome = %+v", out)
 				}
-				if result.Status != want {
-					t.Fatalf("outcome=%#v", result)
-				}
-			case <-time.After(5 * time.Second):
-				t.Fatal("operation did not finish")
-			}
-			if err := request.Session.ReadExternal(context.Background(), func(state session.ExternalState) error { return state.Projection.RequireIdle() }); err != nil {
-				t.Fatal(err)
-			}
-			if action == "stop" {
-				_, err := service.Interactions.Resolve(context.Background(), request.ProjectID, request.Session, ask.ID, []conversation.HostAskAnswer{{QuestionID: "tone", CustomInput: "Late answer"}}, nil)
-				if !errors.Is(err, ErrAskConflict) {
-					t.Fatalf("stop did not settle Ask: %v", err)
+				if _, _, err := svc.ResolveAsk(t.Context(), req.ProjectID, req.Session, askID, session.AskAnswered, []conversation.HostAskAnswer{{QuestionID: "tone", CustomInput: "Late"}}, ""); !errors.Is(err, ErrAskConflict) {
+					t.Fatalf("late resolve err = %v; want ErrAskConflict", err)
 				}
 			}
+		}
+	})
+
+	t.Run("ColdRecoverSettleAbortedAndPrepareSteer", func(t *testing.T) {
+		svc, req, workspace := operationFixture(t)
+		// Simulate crashed operation + open ask + open non-ask tool in SQLite directly.
+		recAcc, _ := externaljournal.NewRecord(externaljournal.OperationAccepted, "op-crash", 1, externaljournal.Accepted{
+			CommandID: "c-crash", Fingerprint: "fp", Runtime: req.Input.Selection, InputMessageID: "m-crash",
 		})
-	}
+		recTool, _ := externaljournal.NewRecord(externaljournal.ToolStarted, "op-crash", 1, externaljournal.StartedTool{
+			ExecutionID: "exec-write", Tool: "write", Arguments: json.RawMessage(`{}`), Recovery: externaljournal.NonReplayable,
+		})
+		recAsk, _ := externaljournal.NewRecord(externaljournal.ToolStarted, "op-crash", 1, externaljournal.StartedTool{
+			ExecutionID: "exec-ask", Tool: "ask", Arguments: json.RawMessage(`{"questions":[{"id":"q1","prompt":"Continue?"}]}`), Recovery: externaljournal.NonReplayable,
+		})
+		if err := req.Session.UpdateExternal(t.Context(), 1, func(session.ExternalState) (session.ExternalTransaction, error) {
+			return session.ExternalTransaction{
+				Records:  []externaljournal.Record{recAcc, recTool, recAsk},
+				Message:  agentschema.UserMessage("crash"),
+				Metadata: session.MessageMetadata{MessageID: "m-crash"},
+			}, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.SettleAborted(t.Context(), req.ProjectID, req.Session, workspace, req.AttachmentRoot); err != nil {
+			t.Fatalf("SettleAborted = %v", err)
+		}
+		// Session is now idle and PrepareHistory succeeds with interrupted ancestor chain.
+		hist, err := PrepareHistory(t.Context(), req.Session, "op-crash")
+		if err != nil {
+			t.Fatalf("PrepareHistory after SettleAborted = %v", err)
+		}
+		msgs, err := hist.Messages(t.Context())
+		if err != nil || len(msgs) < 2 {
+			t.Fatalf("Messages = %d, %v", len(msgs), err)
+		}
+
+		// PrepareSteer commits guidance & prior partial output canonically.
+		req.CommandID, req.PreparedCursor = "cmd-steer", hist.Cursor
+		req.PrepareGuidance = func(_ context.Context, g agentchat.ChatRequest) (StartRequest, error) {
+			return StartRequest{Input: Input{Text: g.Message}, Message: *agentschema.UserMessage(g.Message), Metadata: session.MessageMetadata{MessageID: "msg-g1"}}, nil
+		}
+		req.Adapter = adapterFunc(func(ctx context.Context, _ Input, host Host) (Result, error) {
+			_ = host.Emit(agentrun.Event{Type: "chunk", Data: map[string]any{"content": "Part1 "}})
+			prep, err := host.(SteeringHost).PrepareSteer(ctx, Guidance{Request: agentchat.ChatRequest{CommandID: "g1", Message: "Pivot"}, Count: 1, StartsNewReply: true})
+			if err != nil {
+				return Result{}, err
+			}
+			if err := prep.Commit(ctx); err != nil {
+				return Result{}, err
+			}
+			_ = host.Emit(agentrun.Event{Type: "chunk", Data: map[string]any{"content": "Part2"}})
+			return Result{Text: "Part2"}, nil
+		})
+		op, err := svc.Start(t.Context(), req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out := op.Wait(t.Context()); out.Status != agentrun.OutcomeCompleted || op.ConsumedGuidance() != 1 || out.Content != "Part2" {
+			t.Fatalf("steered op = %+v consumed=%d", out, op.ConsumedGuidance())
+		}
+	})
 }

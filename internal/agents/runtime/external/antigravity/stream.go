@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 
 	agentrun "denova/internal/agents/run"
 	"denova/internal/agents/runtime/external"
@@ -19,11 +20,11 @@ type tokenUsage struct {
 	Total     int `json:"total_tokens"`
 }
 
-func (usage tokenUsage) tokens() *agentschema.TokenUsage {
-	result := &agentschema.TokenUsage{PromptTokens: usage.Input, CompletionTokens: usage.Output, TotalTokens: usage.Total}
-	result.PromptTokenDetails.CachedTokens = usage.CacheRead
-	result.CompletionTokensDetails.ReasoningTokens = usage.Thinking
-	return result
+func (u tokenUsage) tokens() *agentschema.TokenUsage {
+	res := &agentschema.TokenUsage{PromptTokens: u.Input, CompletionTokens: u.Output, TotalTokens: u.Total}
+	res.PromptTokenDetails.CachedTokens = u.CacheRead
+	res.CompletionTokensDetails.ReasoningTokens = u.Thinking
+	return res
 }
 
 type streamFrame struct {
@@ -50,11 +51,9 @@ type streamFrame struct {
 }
 
 type streamOutput struct {
-	initialized bool
-	terminal    bool
-	streamed    bool
-	allowed     map[string]bool
-	result      external.Result
+	initialized, terminal, streamed bool
+	allowed                         map[string]bool
+	result                          external.Result
 }
 
 func (s *streamOutput) feed(line []byte, host external.Host) error {
@@ -73,13 +72,6 @@ func (s *streamOutput) feed(line []byte, host external.Host) error {
 		if frame.Init.PermissionMode != "request-review" {
 			return fmt.Errorf("Antigravity permission mode %q is not isolated (want request-review)", frame.Init.PermissionMode)
 		}
-		// Verified on CLI 1.4.2: a scoped agent still receives the full native
-		// toolset in init (run_command, write_to_file, browser_*), because the
-		// frontmatter mounts components instead of filtering them. Provider tools
-		// are therefore an observation this adapter cannot refuse — --sandbox is
-		// what contains them — while product effects still reach the journal only
-		// through the host dispatcher. A scoped tool that is missing stays fatal:
-		// product tools would be unreachable.
 		var unscoped []string
 		for _, tool := range frame.Init.Tools {
 			if !s.allowed[tool] {
@@ -90,11 +82,7 @@ func (s *streamOutput) feed(line []byte, host external.Host) error {
 			slog.Warn("Antigravity advertised tools outside the scoped catalog", "tools", unscoped)
 		}
 		for name := range s.allowed {
-			found := false
-			for _, tool := range frame.Init.Tools {
-				found = found || name == tool
-			}
-			if !found {
+			if !slices.Contains(frame.Init.Tools, name) {
 				return fmt.Errorf("Antigravity did not expose scoped tool %q", name)
 			}
 		}
@@ -103,10 +91,6 @@ func (s *streamOutput) feed(line []byte, host external.Host) error {
 		if !s.initialized || frame.Step.ConversationID != s.result.SessionID {
 			return errors.New("Antigravity step lacks its initialized conversation identity")
 		}
-		// ACTIVE and DONE carry agent_response deltas. The CLI also reports a
-		// step-level terminal state before the attempt verdict: a failed or
-		// canceled step is an observation, not the attempt result, so keep
-		// streaming and let the result status decide success or failure.
 		switch frame.Step.State {
 		case "ACTIVE", "DONE":
 		case "ERROR", "CANCELED", "INTERRUPTED":
@@ -114,8 +98,6 @@ func (s *streamOutput) feed(line []byte, host external.Host) error {
 		default:
 			return fmt.Errorf("unknown Antigravity step state %q", frame.Step.State)
 		}
-		// Tool events are observations only: MCP is the sole tool execution path.
-		// Private reasoning and subagent traces never become product messages.
 		if frame.Step.Type == "agent_response" && frame.Step.TextDelta != "" {
 			s.streamed = true
 			s.result.Text += frame.Step.TextDelta
@@ -154,20 +136,8 @@ func (s *streamOutput) feed(line []byte, host external.Host) error {
 	return nil
 }
 
-// The CLI reports cumulative session usage, including resumed turns. Journal
-// accounting records the delta; the new total is only a disposable cache baseline.
 func (s *streamOutput) complete(previous *agentschema.TokenUsage) external.Result {
-	result := s.result
-	if result.CumulativeUsage != nil {
-		usage := *result.CumulativeUsage
-		if previous != nil {
-			usage.PromptTokens = max(0, usage.PromptTokens-previous.PromptTokens)
-			usage.CompletionTokens = max(0, usage.CompletionTokens-previous.CompletionTokens)
-			usage.TotalTokens = max(0, usage.TotalTokens-previous.TotalTokens)
-			usage.PromptTokenDetails.CachedTokens = max(0, usage.PromptTokenDetails.CachedTokens-previous.PromptTokenDetails.CachedTokens)
-			usage.CompletionTokensDetails.ReasoningTokens = max(0, usage.CompletionTokensDetails.ReasoningTokens-previous.CompletionTokensDetails.ReasoningTokens)
-		}
-		result.Usage = &usage
-	}
-	return result
+	res := s.result
+	res.Usage = external.DeltaUsage(res.CumulativeUsage, previous, true)
+	return res
 }

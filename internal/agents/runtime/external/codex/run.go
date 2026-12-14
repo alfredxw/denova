@@ -1,15 +1,14 @@
 package codex
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"reflect"
 	"strings"
 	"sync"
-	"time"
 
 	"denova/config"
 	agentrun "denova/internal/agents/run"
@@ -26,20 +25,39 @@ type threadReply struct {
 	ReasoningEffort string `json:"reasoningEffort"`
 }
 
+type turnState struct {
+	ID, Status string
+	Error      *struct {
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+type turnEvent struct {
+	RequestID    json.RawMessage                 `json:"requestId"`
+	ThreadID     string                          `json:"threadId"`
+	TurnID       string                          `json:"turnId"`
+	ItemID       string                          `json:"itemId"`
+	Delta        string                          `json:"delta"`
+	SummaryIndex int                             `json:"summaryIndex"`
+	Turn         turnState                       `json:"turn"`
+	Item         struct{ ID, Type, Text string } `json:"item"`
+	CallID       string                          `json:"callId"`
+	Tool         string                          `json:"tool"`
+	Arguments    json.RawMessage                 `json:"arguments"`
+	Plan         []struct{ Step, Status string } `json:"plan"`
+	TokenUsage   *struct {
+		Total struct {
+			Input     int `json:"inputTokens"`
+			Cached    int `json:"cachedInputTokens"`
+			Output    int `json:"outputTokens"`
+			Reasoning int `json:"reasoningOutputTokens"`
+			Total     int `json:"totalTokens"`
+		} `json:"total"`
+	} `json:"tokenUsage"`
+}
+
 func (c *Client) Version() string { return c.version }
 
-type turnState struct {
-	ID     string     `json:"id"`
-	Status string     `json:"status"`
-	Error  *turnError `json:"error"`
-}
-
-type turnError struct {
-	Message string `json:"message"`
-}
-
-// Run resumes aligned threads and forks read-only evaluations. Model and question waits
-// are bounded only by ctx; setup, interruption and cleanup have I/O deadlines.
 func (c *Client) Run(ctx context.Context, input external.Input, host external.Host) (external.Result, error) {
 	if input.Mode != external.OperationTurn {
 		ctx = external.WithSteering(ctx, nil)
@@ -47,27 +65,22 @@ func (c *Client) Run(ctx context.Context, input external.Input, host external.Ho
 	if input.Selection.Kind != config.RuntimeCodex || input.Selection.Codex == nil || host == nil {
 		return external.Result{}, errors.New("Codex attempt requires its own model settings and host")
 	}
+	if err := external.ValidateTools(input.Tools); err != nil {
+		return external.Result{}, err
+	}
 	toolSet := make(map[string]bool, len(input.Tools))
 	specs := make([]map[string]any, 0, len(input.Tools))
 	for _, tool := range input.Tools {
-		if tool.Name == "" || toolSet[tool.Name] || !json.Valid(tool.Schema) {
-			return external.Result{}, errors.New("invalid or duplicate host tool definition")
-		}
 		toolSet[tool.Name] = true
-		if tool.Name == "ask" {
-			continue
-		} // Native questions use the durable host interaction internally.
-		specs = append(specs, map[string]any{"name": tool.Name, "description": tool.Description, "inputSchema": tool.Schema})
+		if tool.Name != "ask" {
+			specs = append(specs, map[string]any{"name": tool.Name, "description": tool.Description, "inputSchema": tool.Schema})
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return external.Result{}, err
 	}
-	// Admission RPCs retain their replies after a user cancellation so cleanup
-	// still knows which remote thread/turn it must release. This deadline bounds
-	// infrastructure only, never model execution or the user's answer wait.
-	setup, cancelSetup := context.WithTimeout(context.WithoutCancel(ctx), infrastructureTimeout)
+	setup, cancelSetup := context.WithTimeout(context.WithoutCancel(ctx), external.InfrastructureTimeout)
 	defer cancelSetup()
-	var thread threadReply
 	model := input.Selection.Codex.Model
 	if input.Selection.ModelProfileID() != "" {
 		model = c.apiModel
@@ -79,37 +92,29 @@ func (c *Client) Run(ctx context.Context, input external.Input, host external.Ho
 	if cwd == "" {
 		cwd = c.cwd
 	}
-	method := "thread/start"
 	nativeSettings, err := c.nativeConfig(setup, input)
 	if err != nil {
 		return external.Result{}, err
 	}
+	method := "thread/start"
 	params := map[string]any{
 		"model": model, "cwd": cwd, "ephemeral": input.Directory == "",
 		"sandbox": config.CodexReadOnly, "approvalPolicy": "on-request", "config": nativeSettings,
-		// Keep the engine's base tool-use instructions. The filesystem sandbox
-		// contains native commands, not the separately authorized host callbacks.
-		"developerInstructions": input.NativeInstructions(),
-		"dynamicTools":          specs,
+		"developerInstructions": input.NativeInstructions(), "dynamicTools": specs,
 	}
 	if input.Mode != external.OperationTurn {
-		// Fork retains the source thread's dynamic tool schemas. The empty host
-		// allowlist rejects their execution; the sandbox also blocks built-in writes.
-		// Built-in plan updates stay in the fork and maintenanceHost discards them.
-		params["sandbox"] = config.CodexReadOnly
 		params["developerInstructions"] = "This is read-only context maintenance. Use only the supplied conversation and instructions. Do not call tools or ask questions."
 	}
 	if input.SessionID != "" {
-		method = "thread/resume"
-		params["threadId"] = input.SessionID
+		method, params["threadId"] = "thread/resume", input.SessionID
 		delete(params, "ephemeral")
 		if input.Mode == external.OperationEvaluate {
 			method = "thread/fork"
-			delete(params, "dynamicTools") // Fork has no dynamicTools override.
-			params["ephemeral"] = true
-			params["excludeTurns"] = true
+			delete(params, "dynamicTools")
+			params["ephemeral"], params["excludeTurns"] = true, true
 		}
 	}
+	var thread threadReply
 	if err := c.call(setup, method, params, &thread); err != nil {
 		var rpc *rpcError
 		if input.SessionID != "" && errors.As(err, &rpc) && (strings.Contains(strings.ToLower(rpc.Message), "not found") || strings.Contains(strings.ToLower(rpc.Message), "no rollout")) {
@@ -117,24 +122,22 @@ func (c *Client) Run(ctx context.Context, input external.Input, host external.Ho
 		}
 		return external.Result{}, err
 	}
-	if thread.Thread.ID == "" {
+	threadID := thread.Thread.ID
+	if threadID == "" {
 		return external.Result{}, errors.New("App Server returned an empty thread ID")
 	}
-	threadID := thread.Thread.ID
 	var turnID string
 	completed := false
 	defer func() {
-		cleanup, cancel := context.WithTimeout(context.Background(), infrastructureTimeout)
+		cleanup, cancel := context.WithTimeout(context.Background(), external.InfrastructureTimeout)
 		defer cancel()
 		if !completed && turnID == "" {
-			// A transport timeout can lose the turn/start reply even though the
-			// server accepted it. Read the disposable thread before releasing it.
 			var state struct {
 				Thread struct {
 					Turns []turnState `json:"turns"`
 				} `json:"thread"`
 			}
-			if err := c.call(cleanup, "thread/read", map[string]any{"threadId": threadID, "includeTurns": true}, &state); err == nil {
+			if c.call(cleanup, "thread/read", map[string]any{"threadId": threadID, "includeTurns": true}, &state) == nil {
 				for _, turn := range state.Thread.Turns {
 					if turn.Status == "inProgress" {
 						turnID = turn.ID
@@ -156,26 +159,23 @@ func (c *Client) Run(ctx context.Context, input external.Input, host external.Ho
 	}
 	if len(input.History) != 0 {
 		items := make([]map[string]any, 0, len(input.History))
-		for _, message := range input.History {
-			if message.Role != "user" && message.Role != "assistant" {
+		for _, m := range input.History {
+			if external.ValidateHistoryRole(m.Role) != nil {
 				return external.Result{}, errors.New("external history must contain public user or assistant content")
 			}
 			kind := "input_text"
-			if message.Role == "assistant" {
+			if m.Role == "assistant" {
 				kind = "output_text"
 			}
-			content := []map[string]string{{"type": kind, "text": message.Text}}
-			for _, attachment := range append(append([]agentschema.Attachment(nil), message.Attachments...), message.ToolImages...) {
-				if !agentschema.IsNativeImageMediaType(attachment.MediaType) {
-					continue
-				}
-				url, err := agentschema.AttachmentDataURL(attachment)
+			content := []map[string]string{{"type": kind, "text": m.Text}}
+			for _, att := range external.NativeImages(m.Attachments, m.ToolImages) {
+				url, err := agentschema.AttachmentDataURL(att)
 				if err != nil {
 					return external.Result{}, err
 				}
 				content = append(content, map[string]string{"type": "input_image", "image_url": url})
 			}
-			items = append(items, map[string]any{"type": "message", "role": message.Role, "content": content})
+			items = append(items, map[string]any{"type": "message", "role": m.Role, "content": content})
 		}
 		if err := c.call(setup, "thread/inject_items", map[string]any{"threadId": threadID, "items": items}, nil); err != nil {
 			return external.Result{}, err
@@ -194,22 +194,20 @@ func (c *Client) Run(ctx context.Context, input external.Input, host external.Ho
 			return external.Result{}, err
 		}
 		cancelSetup()
-		result, err := c.runTurn(ctx, sub, threadID, "", map[string]bool{}, host, input)
-		completed = err == nil
-		result.SessionID = threadID
-		result = turnUsage(result, input.CumulativeUsage)
-		return result, err
+		res, err := c.runTurn(ctx, sub, threadID, "", map[string]bool{}, host, input)
+		completed, res.SessionID = err == nil, threadID
+		res.CumulativeUsage, res.Usage = res.Usage, external.DeltaUsage(res.Usage, input.CumulativeUsage, false)
+		return res, err
 	}
 	content, err := userInput(input)
 	if err != nil {
 		return external.Result{}, err
 	}
 	params = map[string]any{"threadId": threadID, "input": content}
-	if input.Selection.Codex.Effort != "" {
-		params["effort"] = input.Selection.Codex.Effort
-	}
 	effort := input.Selection.Codex.Effort
-	if effort == "" {
+	if effort != "" {
+		params["effort"] = effort
+	} else {
 		effort = thread.ReasoningEffort
 	}
 	slog.InfoContext(ctx, "[external-runtime] starting Codex model turn", "model", model, "effort", effort, "resumed", input.SessionID != "")
@@ -219,40 +217,50 @@ func (c *Client) Run(ctx context.Context, input external.Input, host external.Ho
 	if err := c.call(setup, "turn/start", params, &started); err != nil {
 		return external.Result{}, err
 	}
-	turnID = started.Turn.ID
-	if turnID == "" {
+	if turnID = started.Turn.ID; turnID == "" {
 		return external.Result{}, errors.New("App Server returned an empty turn ID")
 	}
 	cancelSetup()
 	if err := ctx.Err(); err != nil {
 		return external.Result{}, err
 	}
-	result, err := c.runTurn(ctx, sub, threadID, turnID, toolSet, host, input)
-	completed = result.Settled
-	result.SessionID = threadID
-	result = turnUsage(result, input.CumulativeUsage)
-	return result, err
+	res, err := c.runTurn(ctx, sub, threadID, turnID, toolSet, host, input)
+	completed, res.SessionID = res.Settled, threadID
+	res.CumulativeUsage, res.Usage = res.Usage, external.DeltaUsage(res.Usage, input.CumulativeUsage, false)
+	return res, err
 }
 
-func turnUsage(result external.Result, previous *agentschema.TokenUsage) external.Result {
-	result.CumulativeUsage = result.Usage
-	if result.Usage == nil || previous == nil {
-		return result
+func userInput(input external.Input) ([]map[string]any, error) {
+	content := []map[string]any{{"type": "text", "text": input.Text, "text_elements": []any{}}}
+	for _, att := range external.NativeImages(input.Attachments) {
+		url, err := agentschema.AttachmentDataURL(att)
+		if err != nil {
+			return nil, err
+		}
+		content = append(content, map[string]any{"type": "image", "url": url})
 	}
-	delta := *result.Usage
-	delta.PromptTokens -= previous.PromptTokens
-	delta.PromptTokenDetails.CachedTokens -= previous.PromptTokenDetails.CachedTokens
-	delta.CompletionTokens -= previous.CompletionTokens
-	delta.CompletionTokensDetails.ReasoningTokens -= previous.CompletionTokensDetails.ReasoningTokens
-	delta.TotalTokens -= previous.TotalTokens
-	if delta.PromptTokens < 0 || delta.CompletionTokens < 0 || delta.TotalTokens < 0 {
-		// A provider reset its counter. Preserve an unknown increment instead of
-		// charging historical consumption a second time.
-		result.Usage = nil
-	} else {
-		result.Usage = &delta
+	return content, nil
+}
+
+func (c *Client) steer(ctx context.Context, threadID, turnID string, input external.Input) error {
+	content, err := userInput(input)
+	if err != nil {
+		return err
 	}
-	return result
+	ctx, cancel := context.WithTimeout(ctx, external.InfrastructureTimeout)
+	defer cancel()
+	var accepted struct {
+		TurnID string `json:"turnId"`
+	}
+	err = c.call(ctx, "turn/steer", map[string]any{"threadId": threadID, "expectedTurnId": turnID, "input": content}, &accepted)
+	var rpc *rpcError
+	if errors.As(err, &rpc) && (strings.Contains(strings.ToLower(rpc.Message), "no active turn") || strings.Contains(strings.ToLower(rpc.Message), "no active task")) {
+		return external.ErrSteerUnavailable
+	}
+	if err == nil && accepted.TurnID != turnID {
+		return errors.New("App Server accepted guidance for a different turn")
+	}
+	return err
 }
 
 type toolExecution struct {
@@ -261,35 +269,28 @@ type toolExecution struct {
 	result   json.RawMessage
 }
 
-type toolCompletion struct {
-	id     string
-	result external.ToolResult
-	err    error
-}
-
 func (c *Client) runTurn(ctx context.Context, sub *subscription, threadID, turnID string, tools map[string]bool, host external.Host, input external.Input) (result external.Result, runErr error) {
 	observer := external.NativeObserver{Input: input, Host: host}
 	defer func() { runErr = errors.Join(runErr, observer.Close()) }()
 	var usage *agentschema.TokenUsage
 	defer func() { result.Usage = usage }()
-	toolContext, cancelTools := context.WithCancel(ctx)
+	toolCtx, cancelTools := context.WithCancel(ctx)
 	var workers sync.WaitGroup
 	defer func() { cancelTools(); workers.Wait() }()
-	finishedTools := make(chan toolCompletion, 64)
-	type controlCompletion struct {
-		id     json.RawMessage
-		result json.RawMessage
+	type toolComp struct {
+		id     string
+		result external.ToolResult
 		err    error
 	}
-	finishedControls := make(chan controlCompletion, 64)
-	pendingControls := map[string]context.CancelCauseFunc{}
-	executions := map[string]*toolExecution{}
+	type ctrlComp struct {
+		id, result json.RawMessage
+		err        error
+	}
+	finishedTools, finishedControls := make(chan toolComp, 64), make(chan ctrlComp, 64)
+	pendingControls, executions := map[string]context.CancelCauseFunc{}, map[string]*toolExecution{}
 	output := messageOutput{items: map[string]string{}}
-	inFlight := 0
-	terminal := false
-	manualCompaction := turnID == ""
-	cancelled := ctx.Done()
-	transport := ctx
+	inFlight, terminal, manualCompaction := 0, false, turnID == ""
+	cancelled, transport := ctx.Done(), ctx
 	var drainDeadline <-chan struct{}
 	controls := external.SteeringFromContext(ctx)
 	var steering <-chan struct{}
@@ -305,19 +306,14 @@ func (c *Client) runTurn(ctx context.Context, sub *subscription, threadID, turnI
 		}
 		select {
 		case <-steering:
-			if err := controls.Deliver(ctx, host, func(ctx context.Context, input external.Input) error {
-				return c.steer(ctx, threadID, turnID, input)
-			}); err != nil {
+			if err := controls.Deliver(ctx, host, func(ctx context.Context, in external.Input) error { return c.steer(ctx, threadID, turnID, in) }); err != nil {
 				return external.Result{}, fmt.Errorf("steer native turn: %w", err)
 			}
 		case <-cancelled:
-			cancelled = nil
-			steering = nil
-			runErr = ctx.Err()
-			drainContext, releaseDrain := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+			cancelled, steering, runErr = nil, nil, ctx.Err()
+			drainCtx, releaseDrain := context.WithTimeout(context.WithoutCancel(ctx), external.InfrastructureTimeout)
 			defer releaseDrain()
-			transport = drainContext
-			drainDeadline = transport.Done()
+			transport, drainDeadline = drainCtx, drainCtx.Done()
 			if err := c.call(transport, "turn/interrupt", map[string]string{"threadId": threadID, "turnId": turnID}, nil); err != nil {
 				return external.Result{}, errors.Join(runErr, err)
 			}
@@ -327,81 +323,51 @@ func (c *Client) runTurn(ctx context.Context, sub *subscription, threadID, turnI
 			return external.Result{}, c.err
 		case <-sub.done:
 			return external.Result{}, sub.err
-		case completion := <-finishedTools:
+		case comp := <-finishedTools:
 			inFlight--
-			if completion.err != nil {
+			if comp.err != nil {
 				if ctx.Err() == nil {
-					return external.Result{}, completion.err
+					return external.Result{}, comp.err
 				}
-				completion.result = external.ToolResult{Text: "Execution interrupted; consult confirmed product tool outcomes before continuing."}
+				comp.result = external.ToolResult{Text: "Execution interrupted; consult confirmed product tool outcomes before continuing."}
 			}
-			execution := executions[completion.id]
-			content := []map[string]string{{"type": "inputText", "text": completion.result.Text}}
-			for _, attachment := range completion.result.Images {
-				url, err := agentschema.AttachmentDataURL(attachment)
+			exec := executions[comp.id]
+			content := []map[string]string{{"type": "inputText", "text": comp.result.Text}}
+			for _, att := range comp.result.Images {
+				url, err := agentschema.AttachmentDataURL(att)
 				if err != nil {
 					return external.Result{}, err
 				}
 				content = append(content, map[string]string{"type": "inputImage", "imageUrl": url})
 			}
-			body, err := json.Marshal(map[string]any{"success": completion.result.Success, "contentItems": content})
+			body, err := json.Marshal(map[string]any{"success": comp.result.Success, "contentItems": content})
 			if err != nil {
 				return external.Result{}, err
 			}
-			execution.result = body
-			for _, id := range execution.requests {
+			exec.result = body
+			for _, id := range exec.requests {
 				if err := c.send(transport, packet{ID: id, Result: body}); err != nil {
 					return external.Result{}, err
 				}
 			}
-			execution.requests = nil
-		case completion := <-finishedControls:
+			exec.requests = nil
+		case comp := <-finishedControls:
 			inFlight--
-			finish, pending := pendingControls[string(completion.id)]
+			finish, pending := pendingControls[string(comp.id)]
 			if !pending {
-				continue // The server withdrew this request; its worker has settled.
+				continue
 			}
 			finish(nil)
-			delete(pendingControls, string(completion.id))
-			response := packet{ID: completion.id, Result: completion.result}
-			if completion.err != nil {
-				response.Result = nil
-				response.Error = &rpcError{Code: -32000, Message: completion.err.Error()}
+			delete(pendingControls, string(comp.id))
+			resp := packet{ID: comp.id, Result: comp.result}
+			if comp.err != nil {
+				resp.Result, resp.Error = nil, &rpcError{Code: -32000, Message: comp.err.Error()}
 			}
-			if err := c.send(transport, response); err != nil {
+			if err := c.send(transport, resp); err != nil {
 				return external.Result{}, err
 			}
 		case msg := <-sub.events:
-			var event struct {
-				RequestID    json.RawMessage `json:"requestId"`
-				ThreadID     string          `json:"threadId"`
-				TurnID       string          `json:"turnId"`
-				ItemID       string          `json:"itemId"`
-				Delta        string          `json:"delta"`
-				SummaryIndex int             `json:"summaryIndex"`
-				Turn         turnState       `json:"turn"`
-				Item         struct {
-					ID   string `json:"id"`
-					Type string `json:"type"`
-					Text string `json:"text"`
-				} `json:"item"`
-				CallID    string          `json:"callId"`
-				Tool      string          `json:"tool"`
-				Arguments json.RawMessage `json:"arguments"`
-				Plan      []struct {
-					Step   string `json:"step"`
-					Status string `json:"status"`
-				} `json:"plan"`
-				TokenUsage *struct {
-					Total struct {
-						Input     int `json:"inputTokens"`
-						Cached    int `json:"cachedInputTokens"`
-						Output    int `json:"outputTokens"`
-						Reasoning int `json:"reasoningOutputTokens"`
-						Total     int `json:"totalTokens"`
-					} `json:"total"`
-				} `json:"tokenUsage"`
-			}
+			var event turnEvent
 			if err := json.Unmarshal(msg.Params, &event); err != nil {
 				return external.Result{}, fmt.Errorf("decode App Server %s event: %w", msg.Method, err)
 			}
@@ -419,29 +385,24 @@ func (c *Client) runTurn(ctx context.Context, sub *subscription, threadID, turnI
 				if len(msg.ID) != 0 {
 					return external.Result{}, fmt.Errorf("App Server %s request belongs to another turn", msg.Method)
 				}
-				// Resuming a persisted thread replays its last token/status edge.
-				// Only the newly admitted turn may produce display or usage facts.
 				continue
 			}
 			switch msg.Method {
 			case "item/tool/call":
-				if terminal {
-					return external.Result{}, errors.New("App Server requested a tool after turn completion")
-				}
-				if len(msg.ID) == 0 || event.CallID == "" || !tools[event.Tool] || !json.Valid(event.Arguments) {
+				if terminal || len(msg.ID) == 0 || event.CallID == "" || !tools[event.Tool] || !json.Valid(event.Arguments) {
 					return external.Result{}, errors.New("App Server requested an invalid or unregistered host tool")
 				}
 				call := external.ToolCall{ID: event.CallID, Name: event.Tool, Arguments: event.Arguments}
-				if previous := executions[call.ID]; previous != nil {
-					if previous.call.Name != call.Name || !equalArguments(previous.call.Arguments, call.Arguments) {
+				if prev := executions[call.ID]; prev != nil {
+					if prev.call.Name != call.Name || !equalArguments(prev.call.Arguments, call.Arguments) {
 						return external.Result{}, errors.New("App Server reused a call ID with different arguments")
 					}
-					if previous.result != nil {
-						if err := c.send(transport, packet{ID: msg.ID, Result: previous.result}); err != nil {
+					if prev.result != nil {
+						if err := c.send(transport, packet{ID: msg.ID, Result: prev.result}); err != nil {
 							return external.Result{}, err
 						}
 					} else {
-						previous.requests = append(previous.requests, msg.ID)
+						prev.requests = append(prev.requests, msg.ID)
 					}
 					continue
 				}
@@ -453,45 +414,44 @@ func (c *Client) runTurn(ctx context.Context, sub *subscription, threadID, turnI
 				workers.Add(1)
 				go func() {
 					defer workers.Done()
-					completion := toolCompletion{id: call.ID}
+					comp := toolComp{id: call.ID}
 					defer func() {
-						if recovered := recover(); recovered != nil {
-							slog.Error("[external-runtime] host tool panicked", "tool", call.Name, "panic", recovered)
-							completion.err = errors.New("external host tool panicked")
+						if r := recover(); r != nil {
+							slog.Error("[external-runtime] host tool panicked", "tool", call.Name, "panic", r)
+							comp.err = errors.New("external host tool panicked")
 						}
-						finishedTools <- completion
+						finishedTools <- comp
 					}()
-					completion.result, completion.err = host.CallTool(toolContext, call)
+					comp.result, comp.err = host.CallTool(toolCtx, call)
 				}()
 			case "item/commandExecution/requestApproval", "item/fileChange/requestApproval", "item/permissions/requestApproval", "item/tool/requestUserInput", "mcpServer/elicitation/request":
 				if terminal || len(msg.ID) == 0 || inFlight >= cap(finishedControls) || pendingControls[string(msg.ID)] != nil {
 					return external.Result{}, errors.New("invalid native interaction request")
 				}
-				requestCtx, finish := context.WithCancelCause(toolContext)
+				reqCtx, finish := context.WithCancelCause(toolCtx)
 				pendingControls[string(msg.ID)] = finish
 				inFlight++
 				workers.Add(1)
 				go func() {
 					defer workers.Done()
-					completion := controlCompletion{id: msg.ID}
+					comp := ctrlComp{id: msg.ID}
 					defer func() {
-						if value := recover(); value != nil {
-							completion.err = fmt.Errorf("native interaction panic: %v", value)
-							slog.Error("Native interaction panicked", "error", completion.err)
+						if v := recover(); v != nil {
+							comp.err = fmt.Errorf("native interaction panic: %v", v)
+							slog.Error("Native interaction panicked", "error", comp.err)
 						}
-						finishedControls <- completion
+						finishedControls <- comp
 					}()
 					switch msg.Method {
 					case "item/tool/requestUserInput":
-						completion.result, completion.err = nativeQuestion(requestCtx, host, input, string(msg.ID), msg.Params)
+						comp.result, comp.err = nativeQuestion(reqCtx, host, input, string(msg.ID), msg.Params)
 					case "mcpServer/elicitation/request":
-						var request external.NativeElicitation
-						completion.err = json.Unmarshal(msg.Params, &request)
-						if completion.err == nil {
-							completion.result, completion.err = external.ElicitNative(requestCtx, host, input, string(msg.ID), request)
+						var req external.NativeElicitation
+						if comp.err = json.Unmarshal(msg.Params, &req); comp.err == nil {
+							comp.result, comp.err = external.ElicitNative(reqCtx, host, input, string(msg.ID), req)
 						}
 					default:
-						completion.result, completion.err = nativeApproval(requestCtx, host, input, string(msg.ID), msg.Method, msg.Params)
+						comp.result, comp.err = nativeApproval(reqCtx, host, input, string(msg.ID), msg.Method, msg.Params)
 					}
 				}()
 			case "serverRequest/resolved":
@@ -504,8 +464,6 @@ func (c *Client) runTurn(ctx context.Context, sub *subscription, threadID, turnI
 					return external.Result{}, err
 				}
 			case "item/reasoning/summaryTextDelta":
-				// Only the provider's public summary is displayable. It belongs
-				// to Task replay, never canonical assistant content/model history.
 				if event.Delta != "" {
 					if err := host.Emit(agentrun.Event{Type: "thinking", Data: map[string]any{
 						"content": event.Delta, "display_segment_id": fmt.Sprintf("%s-summary-%s-%d", turnID, event.ItemID, event.SummaryIndex),
@@ -518,8 +476,7 @@ func (c *Client) runTurn(ctx context.Context, sub *subscription, threadID, turnI
 					return external.Result{}, err
 				}
 				if event.Item.Type == "contextCompaction" {
-					status := "started"
-					phase := "model_step"
+					status, phase := "started", "model_step"
 					if manualCompaction {
 						phase = "agent"
 					}
@@ -553,40 +510,37 @@ func (c *Client) runTurn(ctx context.Context, sub *subscription, threadID, turnI
 					return external.Result{}, fmt.Errorf("unknown App Server terminal status %q", event.Turn.Status)
 				}
 			case "error":
-				// An MCP startup notification can report a string at the same key.
-				var notification struct {
-					Error     turnError `json:"error"`
-					WillRetry bool      `json:"willRetry"`
+				var n struct {
+					Error struct {
+						Message string `json:"message"`
+					} `json:"error"`
+					WillRetry bool `json:"willRetry"`
 				}
-				if err := json.Unmarshal(msg.Params, &notification); err != nil {
+				if err := json.Unmarshal(msg.Params, &n); err != nil {
 					return external.Result{}, fmt.Errorf("decode App Server turn error: %w", err)
 				}
-				if !notification.WillRetry {
-					return external.Result{}, fmt.Errorf("App Server turn error: %s", notification.Error.Message)
+				if !n.WillRetry {
+					return external.Result{}, fmt.Errorf("App Server turn error: %s", n.Error.Message)
 				}
 			case "thread/tokenUsage/updated":
 				if event.TokenUsage != nil {
-					// Every operation owns a new thread. Notifications replace the
-					// cumulative total; adding them would count earlier requests twice.
-					total := event.TokenUsage.Total
-					usage = &agentschema.TokenUsage{PromptTokens: total.Input, CompletionTokens: total.Output, TotalTokens: total.Total}
-					usage.PromptTokenDetails.CachedTokens = total.Cached
-					usage.CompletionTokensDetails.ReasoningTokens = total.Reasoning
+					t := event.TokenUsage.Total
+					usage = &agentschema.TokenUsage{PromptTokens: t.Input, CompletionTokens: t.Output, TotalTokens: t.Total}
+					usage.PromptTokenDetails.CachedTokens, usage.CompletionTokensDetails.ReasoningTokens = t.Cached, t.Reasoning
 				}
 			case "turn/plan/updated":
 				items := make([]agentevent.TodoItem, 0, len(event.Plan))
-				for index, step := range event.Plan {
-					status := agentevent.TodoStatus(step.Status)
+				for i, step := range event.Plan {
+					st := agentevent.TodoStatus(step.Status)
 					if step.Status == "inProgress" {
-						status = agentevent.TodoInProgress
+						st = agentevent.TodoInProgress
 					}
-					items = append(items, agentevent.TodoItem{ID: fmt.Sprint(index + 1), Text: step.Step, Status: status})
+					items = append(items, agentevent.TodoItem{ID: fmt.Sprint(i + 1), Text: step.Step, Status: st})
 				}
 				if err := host.Emit(external.PlanEvent(items)); err != nil {
 					return external.Result{}, err
 				}
 			case "turn/started", "thread/status/changed", "turn/diff/updated", "item/reasoning/summaryPartAdded", "item/reasoning/textDelta":
-				// These are not completion facts. Private reasoning is omitted.
 			default:
 				if len(msg.ID) != 0 {
 					return external.Result{}, fmt.Errorf("unsupported App Server request %q", msg.Method)
@@ -599,12 +553,7 @@ func (c *Client) runTurn(ctx context.Context, sub *subscription, threadID, turnI
 
 func equalArguments(left, right json.RawMessage) bool {
 	var a, b any
-	if json.Unmarshal(left, &a) != nil || json.Unmarshal(right, &b) != nil {
-		return false
-	}
-	x, _ := json.Marshal(a)
-	y, _ := json.Marshal(b)
-	return bytes.Equal(x, y)
+	return json.Unmarshal(left, &a) == nil && json.Unmarshal(right, &b) == nil && reflect.DeepEqual(a, b)
 }
 
 type messageOutput struct {
@@ -612,39 +561,38 @@ type messageOutput struct {
 	order []string
 }
 
-func (output *messageOutput) append(host external.Host, id, text string) error {
+func (o *messageOutput) append(host external.Host, id, text string) error {
 	if id == "" {
 		return errors.New("App Server message has no item ID")
 	}
-	if _, exists := output.items[id]; !exists {
-		if len(output.order) > 0 {
+	if _, exists := o.items[id]; !exists {
+		if len(o.order) > 0 {
 			text = "\n\n" + text
 		}
-		output.order = append(output.order, id)
-		output.items[id] = ""
+		o.order, o.items[id] = append(o.order, id), ""
 	}
-	output.items[id] += text
+	o.items[id] += text
 	if text == "" {
 		return nil
 	}
 	return host.Emit(agentrun.Event{Type: "chunk", Data: map[string]any{"content": text}})
 }
 
-func (output *messageOutput) complete(host external.Host, id, full string) error {
-	previous := output.items[id]
-	if len(output.order) > 0 && output.order[0] != id {
-		previous = strings.TrimPrefix(previous, "\n\n")
+func (o *messageOutput) complete(host external.Host, id, full string) error {
+	prev := o.items[id]
+	if len(o.order) > 0 && o.order[0] != id {
+		prev = strings.TrimPrefix(prev, "\n\n")
 	}
-	if !strings.HasPrefix(full, previous) {
+	if !strings.HasPrefix(full, prev) {
 		return errors.New("App Server final message differs from streamed content")
 	}
-	return output.append(host, id, strings.TrimPrefix(full, previous))
+	return o.append(host, id, strings.TrimPrefix(full, prev))
 }
 
-func (output *messageOutput) text() string {
-	var text strings.Builder
-	for _, id := range output.order {
-		text.WriteString(output.items[id])
+func (o *messageOutput) text() string {
+	var sb strings.Builder
+	for _, id := range o.order {
+		sb.WriteString(o.items[id])
 	}
-	return text.String()
+	return sb.String()
 }

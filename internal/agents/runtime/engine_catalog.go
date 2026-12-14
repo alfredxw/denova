@@ -6,8 +6,6 @@ import (
 	"runtime"
 )
 
-// EngineCapabilities describe product operations, independently of the
-// engine's own configurable fields and current connection health.
 type EngineCapabilities struct {
 	AskUser             bool `json:"ask_user"`
 	Cancel              bool `json:"cancel"`
@@ -28,15 +26,13 @@ type EngineDescriptor struct {
 	ConfigurationSections []ConfigurationSection `json:"configuration_sections"`
 }
 
-// ForAgent applies product availability to runtime capabilities. HTTP and UI
-// callers consume this projection instead of interpreting provider identities.
 func (item EngineDescriptor) ForAgent(kind string) EngineCapabilities {
-	capabilities := item.Capabilities
-	capabilities.Goal = capabilities.Goal && supportsGoal(kind)
+	caps := item.Capabilities
+	caps.Goal = caps.Goal && supportsGoal(kind)
 	if kind == config.AgentKindInteractiveStory {
-		capabilities.AskUser = false
+		caps.AskUser = false
 	}
-	return capabilities
+	return caps
 }
 
 func supportsGoal(kind string) bool {
@@ -44,31 +40,21 @@ func supportsGoal(kind string) bool {
 }
 
 func engineDescriptor(id config.RuntimeID) EngineDescriptor {
-	item := EngineDescriptor{ID: id}
+	item := EngineDescriptor{ID: id, NameKey: "agentRuntime." + string(id), Status: "unchecked", ConfigurationSections: EngineConfigurationSections(id)}
 	switch id {
 	case config.RuntimeNative:
-		item.NameKey, item.Status = "agentRuntime.native", "ready"
+		item.Status = "ready"
 		item.Capabilities = EngineCapabilities{AskUser: true, Cancel: true, InteractiveApproval: true, Delegation: true, Goal: true, Queue: true, Steer: true, Pause: true}
 	case config.RuntimeCodex, config.RuntimeClaude:
-		item.NameKey, item.Status = "agentRuntime."+string(id), "unchecked"
 		item.Capabilities = EngineCapabilities{AskUser: true, Cancel: true, Goal: true, Queue: true, Steer: true, Pause: true}
 	case config.RuntimeGrok:
-		item.NameKey, item.Status = "agentRuntime."+string(id), "unchecked"
-		// A single-turn headless process can be cancelled and queued, but not
-		// steered or paused: there is no live channel into the running turn.
-		// Goal requires an isolated evaluation fork this adapter does not expose.
 		item.Capabilities = EngineCapabilities{AskUser: true, Cancel: true, Queue: true}
 	case config.RuntimeAntigravity:
-		item.NameKey, item.Status = "agentRuntime."+string(id), "unchecked"
-		// Goal requires an isolated evaluation fork, which this adapter does not expose.
 		item.Capabilities = EngineCapabilities{AskUser: true, Cancel: true, Queue: true, Steer: true, Pause: true}
 	}
-	item.ConfigurationSections = EngineConfigurationSections(id)
 	return item
 }
 
-// ConfigurationSection is a finite, typed UI component identifier. Values stay
-// in their original Settings paths; this projection is never persisted.
 type ConfigurationSection struct {
 	ID        ConfigurationSectionID `json:"id"`
 	Owner     string                 `json:"owner"`
@@ -98,8 +84,6 @@ const (
 	SectionAntigravityPolicy ConfigurationSectionID = "antigravity.execution_policy"
 )
 
-// AgentConfiguration is an inspection projection, never a second configuration
-// store. Missing model settings and disconnected engines remain editable.
 type AgentConfiguration struct {
 	Selected     config.RuntimeID                     `json:"selected"`
 	Sections     []ConfigurationSection               `json:"sections"`
@@ -107,9 +91,9 @@ type AgentConfiguration struct {
 }
 
 func ProjectAgentConfiguration(settings config.Settings) map[string]AgentConfiguration {
-	result := make(map[string]AgentConfiguration)
-	add := func(id, kind string, preferences config.RuntimePreferences) {
-		selected := preferences.Selected
+	result := map[string]AgentConfiguration{}
+	add := func(id, kind string, prefs config.RuntimePreferences) {
+		selected := prefs.Selected
 		if selected == "" {
 			selected = config.RuntimeNative
 		}
@@ -122,46 +106,45 @@ func ProjectAgentConfiguration(settings config.Settings) map[string]AgentConfigu
 	for _, kind := range []string{config.AgentKindIDE, config.AgentKindGeneral, config.AgentKindInteractiveStory} {
 		add(kind, kind, settings.AgentRuntimes.ForAgent(kind))
 	}
-	for _, definition := range settings.CustomAgents {
-		kind := config.CustomAgentRuntimeKind(definition)
+	for _, def := range settings.CustomAgents {
+		kind := config.CustomAgentRuntimeKind(def)
 		if kind != config.AgentKindIDE && kind != config.AgentKindGeneral && kind != config.AgentKindInteractiveStory {
 			continue
 		}
-		preferences := config.RuntimePreferences{}
-		if definition.Runtime != nil {
-			preferences = *definition.Runtime
+		var prefs config.RuntimePreferences
+		if def.Runtime != nil {
+			prefs = *def.Runtime
 		}
-		add(definition.ID, kind, preferences)
+		add(def.ID, kind, prefs)
 	}
 	return result
 }
 
 func EngineConfigurationSections(selected config.RuntimeID) []ConfigurationSection {
 	sections := []ConfigurationSection{
-		{ID: "shared.instructions", Owner: "shared", State: "editable"},
-		{ID: "shared.skills", Owner: "shared", State: "editable"},
-		{ID: "shared.context_sources", Owner: "shared", State: "editable"},
-		{ID: "shared.input_budget", Owner: "shared", State: "editable"},
+		{ID: SectionInstructions, Owner: "shared", State: "editable"},
+		{ID: SectionSkills, Owner: "shared", State: "editable"},
+		{ID: SectionContextSources, Owner: "shared", State: "editable"},
+		{ID: SectionInputBudget, Owner: "shared", State: "editable"},
 	}
 	for _, id := range []ConfigurationSectionID{SectionNativeModel, SectionNativePermissions, SectionNativeContext, SectionNativeCheckpoint, SectionNativeSubagents} {
-		section := ConfigurationSection{ID: id, Owner: "native", State: "editable"}
+		s := ConfigurationSection{ID: id, Owner: "native", State: "editable"}
 		if selected != config.RuntimeNative {
-			section.State, section.ReasonKey = "inactive", "agentRuntime.configuration.otherRuntime"
+			s.State, s.ReasonKey = "inactive", "agentRuntime.configuration.otherRuntime"
 		}
-		sections = append(sections, section)
+		sections = append(sections, s)
 	}
-	for _, engine := range []config.RuntimeID{config.RuntimeCodex, config.RuntimeClaude, config.RuntimeGrok, config.RuntimeAntigravity} {
+	for _, engine := range externalRuntimeOrder {
 		for _, suffix := range []string{"model", "execution_policy"} {
-			section := ConfigurationSection{ID: ConfigurationSectionID(string(engine) + "." + suffix), Owner: string(engine), State: "editable"}
+			s := ConfigurationSection{ID: ConfigurationSectionID(string(engine) + "." + suffix), Owner: string(engine), State: "editable"}
 			if suffix == "execution_policy" && engine != config.RuntimeCodex {
-				section.State, section.ReasonKey = "read_only", "agentRuntime.configuration.managedPolicy"
+				s.State, s.ReasonKey = "read_only", "agentRuntime.configuration.managedPolicy"
 			}
 			if selected != engine {
-				section.State, section.ReasonKey = "inactive", "agentRuntime.configuration.otherRuntime"
+				s.State, s.ReasonKey = "inactive", "agentRuntime.configuration.otherRuntime"
 			}
-			sections = append(sections, section)
+			sections = append(sections, s)
 		}
 	}
-
 	return sections
 }

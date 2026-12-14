@@ -8,6 +8,8 @@ import (
 	"os/exec"
 	"strings"
 	"syscall"
+
+	"denova/internal/agents/runtime/external"
 )
 
 func detectOSSandbox() error {
@@ -26,7 +28,7 @@ func detectOSSandbox() error {
 	if helper == "" {
 		return errors.New("cannot probe Linux user namespaces: true binary not found")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), infrastructureTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), external.InfrastructureTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, helper)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Cloneflags: syscall.CLONE_NEWUSER}
