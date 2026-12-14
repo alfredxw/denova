@@ -325,7 +325,7 @@ export function LoreLensOverlay({
           onClick={() => { void handleCopyName() }}
         >
           {copiedId === item.id ? <Check data-icon="inline-start" /> : <Copy data-icon="inline-start" />}
-          {t(copiedId === item.id ? 'lore.lens.copied' : 'lore.lens.copyName')}
+          {t(copiedId === item.id ? 'common.copied' : 'lore.lens.copyName')}
         </Button>
         {onPinToReference ? (
           <Button

@@ -20,7 +20,7 @@ export function TrajectoryRunHeader({ trace, trajectoryURI, onOpenRun }: Traject
   const copy = async (value: string) => {
     try {
       await navigator.clipboard.writeText(value)
-      toast.success(t('trajectory.copy.success'))
+      toast.success(t('common.copied'))
     } catch (error) {
       console.warn('[TrajectoryRunHeader.tsx] failed to copy Run reference', { runID: summary.id, error })
       toast.error(t('trajectory.copy.failed'))

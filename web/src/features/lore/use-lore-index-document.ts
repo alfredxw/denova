@@ -4,10 +4,8 @@ import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import { getLoreIndex, updateLoreIndex } from '@/lib/api-client/lore'
 import type { LoreIndexGuide, LoreIndexSnapshot } from '@/lib/api-client/types'
-import { useResourceAutosave } from '@/hooks/use-resource-autosave'
-import { isRevisionConflict } from '@/lib/revision-conflict'
-import { rebaseJSONWithRecovery } from '@/lib/autosave/rebase-with-recovery'
-import { rebaseJSONValue } from '@/lib/three-way-rebase'
+import { useAutoSave } from '@/hooks/useAutoSave'
+import { rebaseJSONValue, rebaseJSONWithRecovery } from '@/lib/three-way-rebase'
 import { loreIndexKey, useLoreIndex } from './use-lore-index'
 import { notifyLoreUpdated } from './events'
 
@@ -32,22 +30,20 @@ export function useLoreIndexDocument(projectId: string) {
     console.error('[lore-index] save failed', { projectId, error })
     toast.error(error instanceof Error ? error.message : t('editor.saveFailed'))
   }, [projectId, t])
-  const autosave = useResourceAutosave<IndexDraft, { guide: LoreIndexGuide }, IndexDraft>({
-    draft, active: Boolean(draft), valid, scopeKey: projectId,
+  const autosave = useAutoSave<IndexDraft, { guide: LoreIndexGuide }, IndexDraft>({
+    draft, baseline, active: Boolean(draft), valid, scopeKey: projectId,
     makePayload: value => ({ guide: value.guide }),
     signature: value => JSON.stringify(value.guide),
     save: async (_id, payload, revision) => toDraft(await updateLoreIndex(projectId, payload.guide, revision ?? '')),
     baselineFromSaved: saved => saved,
-    resolveConflict: async ({ error, baseline: previous, draft: submitted }) => {
-      if (!isRevisionConflict(error)) return null
-      const latest = toDraft(await getLoreIndex(projectId))
-      const guide = await rebaseJSONWithRecovery({
-        resource: 'lore_index', scope: projectId, id: 'index',
-        baseline: { revision: previous?.updated_at ?? submitted.updated_at, value: previous?.guide ?? submitted.guide },
-        local: { revision: submitted.updated_at, value: submitted.guide },
-        external: { revision: latest.updated_at, value: latest.guide },
-      })
-      return { payload: { guide }, baseRevision: latest.updated_at }
+    rebase: {
+      kind: 'json',
+      resource: 'lore_index',
+      scope: projectId,
+      loadLatest: async () => {
+        const latest = toDraft(await getLoreIndex(projectId))
+        return { value: latest, revision: latest.updated_at }
+      },
     },
     onSaved: (saved, _mode, submitted) => {
       const next = rebaseJSONValue(submitted, current.current ?? submitted, saved)
@@ -60,7 +56,6 @@ export function useLoreIndexDocument(projectId: string) {
     },
     onAutoSaveError: reportError,
   })
-  useEffect(() => { autosave.resetBaseline(baseline) }, [autosave.resetBaseline, baseline])
   useEffect(() => {
     if (!query.data) return
     const canonical = toDraft(query.data)

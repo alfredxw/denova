@@ -54,7 +54,7 @@ export function LoreIndexPreview({ preview, pending, error }: ReturnType<typeof 
       <div className="ml-auto flex min-w-0 flex-1 items-center justify-end gap-1">
         <span className="shrink-0 text-muted-foreground" title={t(pending ? 'lore.index.updating' : 'lore.index.live')}><RefreshCw className="size-3.5 data-[pending=true]:animate-spin" data-pending={pending} aria-label={t(pending ? 'lore.index.updating' : 'lore.index.live')} /></span>
         {preview && !failed && <span className="min-w-0 truncate text-xs tabular-nums text-muted-foreground" title={tokenEstimate} data-testid="lore-index-token-estimate">{tokenEstimate}</span>}
-        <ContextCopyButton content={failed ? '' : markdown} label={t('lore.index.copy')} copiedLabel={t('lore.index.copied')} failedLabel={t('lore.index.copyFailed')} />
+        <ContextCopyButton content={failed ? '' : markdown} label={t('lore.index.copy')} copiedLabel={t('common.copied')} failedLabel={t('lore.index.copyFailed')} />
       </div>
     </header>
     <div className="relative min-h-0 flex-1">

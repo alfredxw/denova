@@ -46,7 +46,7 @@ export function ErrorDiagnostic({ message, title = '' }: { message: string; titl
     <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 opacity-80">
       <span>{version}</span>
       <button type="button" className="inline-flex items-center gap-1 underline underline-offset-2" onClick={() => void copy()}>
-        <Copy className="h-3 w-3 shrink-0" />{t(copyState === 'copied' ? 'inlineError.copied' : 'inlineError.copy')}
+        <Copy className="h-3 w-3 shrink-0" />{t(copyState === 'copied' ? 'common.copied' : 'inlineError.copy')}
       </button>
     </div>
     {copyState === 'failed' && <div>{t('inlineError.copyFailed')}</div>}

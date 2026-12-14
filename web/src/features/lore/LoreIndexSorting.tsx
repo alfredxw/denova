@@ -54,10 +54,10 @@ export function LoreIndexSortArea({ ids, layout, onReorder, children }: {
     accessibility={{
       screenReaderInstructions: { draggable: t('lore.index.dragInstructions') },
       announcements: {
-        onDragStart: () => t('lore.index.dragStarted'),
+        onDragStart: () => t('common.reorderStarted'),
         onDragOver: ({ over }) => over ? t('lore.index.dragPosition', { position: ids.indexOf(String(over.id)) + 1, count: ids.length }) : undefined,
-        onDragEnd: () => t('lore.index.dragFinished'),
-        onDragCancel: () => t('lore.index.dragCancelled'),
+        onDragEnd: () => t('common.reorderFinished'),
+        onDragCancel: () => t('common.reorderCancelled'),
       },
     }}
     onDragEnd={({ active, over }) => {
@@ -82,7 +82,7 @@ export function useIndexSortable(id: string, disabled: boolean) {
     activatorProps: {
       ...attributes,
       ref: setActivatorNodeRef,
-      'aria-roledescription': t('lore.index.sortable'),
+      'aria-roledescription': t('common.reorderRole'),
       onMouseDown: (event: MouseEvent<HTMLElement>) => listeners?.onMouseDown?.(event),
       onTouchStart: (event: TouchEvent<HTMLElement>) => listeners?.onTouchStart?.(event),
       onKeyDown: (event: KeyboardEvent<HTMLElement>) => listeners?.onKeyDown?.(event),

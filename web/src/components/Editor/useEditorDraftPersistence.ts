@@ -1,21 +1,21 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react'
 import { toast } from '@/lib/toast'
 import { useTranslation } from 'react-i18next'
-
 import type { PreservedAutosaveConflict } from '@/lib/api-client/autosave-conflicts'
 import { APIError, withErrorLogID } from '@/lib/api-client'
-import { rebaseTextWithConflicts } from '@/lib/three-way-rebase'
-import { registerDirtyDraftGuard } from '@/lib/autosave/dirty-draft-guard'
-import { SaveLaneBlockedError } from '@/lib/autosave/save-lane'
-import { WorkspaceFileRevisionConflictError } from '@/lib/autosave/workspace-file-revision-conflict'
-import { useSaveLane } from '@/hooks/use-save-lane'
 import { MISSING_WORKSPACE_REVISION } from '@/lib/api-client/workspace'
+import { preserveRebaseConflict, rebaseTextWithConflicts } from '@/lib/three-way-rebase'
+import {
+  AutoSaveBlockedError,
+  registerDirtyDraftGuard,
+  useAutoSaveQueue,
+  WorkspaceFileRevisionConflictError,
+} from '@/hooks/useAutoSave'
 import type { SaveStatus } from './EditorSaveStatus'
-import { preserveEditorConflict } from './editorConflictRecovery'
 
 export type EditorFlushHandler = () => Promise<boolean>
 
-/** Minimal document-editor contract required by the shared draft save lane. */
+/** Minimal document-editor contract required by the shared draft save queue. */
 export interface EditorDraftAdapter {
   isAvailable: () => boolean
   readText: (fileName: string | null) => string
@@ -24,29 +24,9 @@ export interface EditorDraftAdapter {
 
 type EditorSaveResponse = boolean | { revision?: string }
 type SaveMode = 'manual' | 'auto'
-
-type SaveRequest = {
-  workspace: string
-  fileName: string
-  mode: SaveMode
-  force?: boolean
-  recovery?: Promise<PreservedAutosaveConflict>
-}
-
-type SaveResult = {
-  workspace: string
-  fileName: string
-  text: string
-  mode: SaveMode
-  conflictPaused?: boolean
-  unchanged?: boolean
-}
-
-type ConflictRecovery = {
-  key: string
-  promise: Promise<PreservedAutosaveConflict> | null
-  retry: () => Promise<PreservedAutosaveConflict>
-}
+type SaveRequest = { workspace: string; fileName: string; mode: SaveMode; force?: boolean; recovery?: Promise<PreservedAutosaveConflict> }
+type SaveResult = { workspace: string; fileName: string; text: string; mode: SaveMode; conflictPaused?: boolean; unchanged?: boolean }
+type ConflictRecovery = { key: string; promise: Promise<PreservedAutosaveConflict> | null; retry: () => Promise<PreservedAutosaveConflict> }
 
 export type ExternalContentConflict = {
   workspace: string
@@ -59,7 +39,6 @@ export type ExternalContentConflict = {
 }
 
 interface UseEditorDraftPersistenceOptions {
-  /** Inactive retained editors keep autosaving but do not own navigation or Save commands. */
   active?: boolean
   workspace: string
   fileName: string | null
@@ -71,263 +50,183 @@ interface UseEditorDraftPersistenceOptions {
   saveSignal: number
   autoSaveEnabled: boolean
   autoSaveDelayMs?: number
-  applyExternalContent: (
-    fileName: string | null,
-    content: string,
-    options: { resetHistory: boolean; preserveSelection: boolean },
-  ) => void
+  applyExternalContent: (fileName: string | null, content: string, options: { resetHistory: boolean; preserveSelection: boolean }) => void
   onExternalConflict?: (conflict: { fileName: string; localContent: string; externalContent: string }) => void
   onFlushHandlerChange?: (handler: EditorFlushHandler | null) => void
-}
-
-interface EditorDraftPersistence {
-  saveStatus: SaveStatus | null
-  externalConflict: ExternalContentConflict | null
-  externalConflictSaving: boolean
-  handleSave: () => Promise<void>
-  flushCurrentDraft: EditorFlushHandler
-  loadExternalVersion: () => void
-  keepLocalVersion: () => Promise<void>
 }
 
 const DEFAULT_AUTO_SAVE_DELAY_MS = 1500
 const MAX_CONFLICT_RECONCILE_ATTEMPTS = 3
 const AUTO_RETRY_DELAYS_MS = [2000, 4000, 8000, 16000, 30000] as const
-
-const documentSaveKey = (workspace: string, fileName: string) => `${workspace}\u0000${fileName}`
-
-function normalizeAutoSaveDelayMs(value: number | undefined): number {
-  return typeof value === 'number' && Number.isFinite(value) && value >= 0
-    ? Math.floor(value)
-    : DEFAULT_AUTO_SAVE_DELAY_MS
-}
+const docKey = (ws: string, file: string) => `${ws}\u0000${file}`
 
 function isRecoverableSaveError(error: unknown): boolean {
-  if (error instanceof WorkspaceFileRevisionConflictError || error instanceof SaveLaneBlockedError) return false
+  if (error instanceof WorkspaceFileRevisionConflictError || error instanceof AutoSaveBlockedError) return false
   if (error instanceof DOMException && error.name === 'AbortError') return false
-  if (error instanceof APIError) {
-    return error.status === 0 || error.status === 408 || error.status === 429 || error.status >= 500
-  }
+  if (error instanceof APIError) return error.status === 0 || error.status === 408 || error.status === 429 || error.status >= 500
   return true
 }
 
-/**
- * Single-document editor-first persistence controller.
- *
- * The live editor buffer is the sole source of draft truth. External reloads
- * and 409 CAS conflicts converge through reconcileExternalSnapshot so merged
- * content is always written to the editor before any follow-up save.
- */
-export function useEditorDraftPersistence({
-  active = true,
-  workspace,
-  fileName,
-  content,
-  revision,
-  editor,
-  editorContainerRef,
-  onSave,
-  saveSignal,
-  autoSaveEnabled,
-  autoSaveDelayMs,
-  applyExternalContent,
-  onExternalConflict,
-  onFlushHandlerChange,
-}: UseEditorDraftPersistenceOptions): EditorDraftPersistence {
+/** Single-document editor persistence controller with seamless 3-way rebase and durable conflict archival. */
+export function useEditorDraftPersistence(options: UseEditorDraftPersistenceOptions) {
+  const {
+    active = true, workspace, fileName, content, revision, editor,
+    editorContainerRef, saveSignal, autoSaveEnabled, autoSaveDelayMs, onFlushHandlerChange,
+  } = options
   const { t } = useTranslation()
   const [saveStatus, setSaveStatus] = useState<SaveStatus | null>(null)
   const [externalConflict, setExternalConflict] = useState<ExternalContentConflict | null>(null)
   const [externalConflictSaving, setExternalConflictSaving] = useState(false)
 
-  const statusTimerRef = useRef<number | null>(null)
-  const retryRef = useRef<{ timer: number | null; attempt: number; active: boolean }>({ timer: null, attempt: 0, active: false })
-  const currentRef = useRef({ workspace, fileName })
-  const syncedRef = useRef({ workspace, fileName: null as string | null, content: '', revision: '' })
-  const dirtyRef = useRef(false)
-  const inFlightRef = useRef<{ workspace: string; fileName: string; text: string } | null>(null)
-  const pendingModeRef = useRef<SaveMode | null>(null)
-  const conflictRef = useRef<ExternalContentConflict | null>(null)
-  const recoveryRef = useRef<ConflictRecovery | null>(null)
-  const filePositionsRef = useRef(new Map<string, { scrollTop: number }>())
-  const lastSaveSignalRef = useRef(saveSignal)
-  const cancelLaneRef = useRef<() => void>(() => {})
-  const scheduleRetryRef = useRef<() => void>(() => {})
-  const callbacksRef = useRef({ onSave, autoSaveEnabled, applyExternalContent, onExternalConflict, t })
-  callbacksRef.current = { onSave, autoSaveEnabled, applyExternalContent, onExternalConflict, t }
+  const optsRef = useRef({ ...options, t })
+  optsRef.current = { ...options, t }
+  const stateRef = useRef({
+    workspace,
+    fileName,
+    synced: { workspace, fileName: null as string | null, content: '', revision: '' },
+    dirty: false,
+    inFlight: null as { workspace: string; fileName: string; text: string } | null,
+    pendingMode: null as SaveMode | null,
+    conflict: null as ExternalContentConflict | null,
+    recovery: null as ConflictRecovery | null,
+    statusTimer: null as number | null,
+    retry: { timer: null as number | null, attempt: 0, active: false },
+    scrollPositions: new Map<string, number>(),
+    lastSaveSignal: saveSignal,
+    cancelQueue: () => {},
+    triggerRetry: () => {},
+  })
 
-  const isCurrentDocument = (ws: string, file: string | null) =>
-    currentRef.current.workspace === ws && currentRef.current.fileName === file
+  const isCurrent = (ws: string, file: string | null) =>
+    stateRef.current.workspace === ws && stateRef.current.fileName === file
 
-  const clearStatusTimer = useCallback(() => {
-    if (statusTimerRef.current !== null) {
-      window.clearTimeout(statusTimerRef.current)
-      statusTimerRef.current = null
+  const clearTimers = useCallback((clearRetryState = false) => {
+    const s = stateRef.current
+    if (s.statusTimer !== null) { window.clearTimeout(s.statusTimer); s.statusTimer = null }
+    if (clearRetryState) {
+      if (s.retry.timer !== null) window.clearTimeout(s.retry.timer)
+      s.retry = { timer: null, attempt: 0, active: false }
     }
   }, [])
 
-  const scheduleStatusClear = useCallback((status: SaveStatus, delay: number) => {
-    clearStatusTimer()
-    statusTimerRef.current = window.setTimeout(() => {
-      setSaveStatus(current => current === status ? null : current)
-      statusTimerRef.current = null
-    }, delay)
-  }, [clearStatusTimer])
-
-  const clearRetry = useCallback(() => {
-    if (retryRef.current.timer !== null) window.clearTimeout(retryRef.current.timer)
-    retryRef.current = { timer: null, attempt: 0, active: false }
-  }, [])
-
   const updateConflict = useCallback((next: ExternalContentConflict | null) => {
-    conflictRef.current = next
+    stateRef.current.conflict = next
     setExternalConflict(next)
   }, [])
 
   const archiveConflict = useCallback((
-    conflict: ExternalContentConflict,
-    baseContent: string,
-    baseRevision: string,
-    externalRevision: string,
-    conflictPaths: string[][] = [[]],
+    conflict: ExternalContentConflict, baseContent: string, baseRevision: string, externalRevision: string, conflictPaths: string[][] = [[]],
   ) => {
-    const key = documentSaveKey(conflict.workspace, conflict.fileName)
+    const key = docKey(conflict.workspace, conflict.fileName)
     const retry = (): Promise<PreservedAutosaveConflict> => {
-      const promise = preserveEditorConflict({
-        workspace: conflict.workspace,
-        fileName: conflict.fileName,
-        baseContent,
-        baseRevision,
-        localContent: conflict.localContent,
-        externalContent: conflict.externalContent,
-        externalRevision,
-        mergedContent: conflict.mergedContent,
-        conflictPaths,
-      })
-      recoveryRef.current = { key, promise, retry }
+      const promise = preserveRebaseConflict({
+        resource: 'workspace_file',
+        scope: conflict.workspace || 'editor',
+        id: conflict.fileName,
+        baseline: { revision: baseRevision, value: baseContent },
+        local: { revision: baseRevision, value: conflict.localContent },
+        external: { revision: externalRevision, value: conflict.externalContent },
+      }, conflict.mergedContent, conflictPaths)
+      stateRef.current.recovery = { key, promise, retry }
       void promise.then((saved) => {
-        const current = conflictRef.current
-        if (!current || documentSaveKey(current.workspace, current.fileName) !== key) return
-        updateConflict({ ...current, recoveryID: saved.id, recoveryPath: saved.path })
+        const cur = stateRef.current.conflict
+        if (!cur || docKey(cur.workspace, cur.fileName) !== key) return
+        updateConflict({ ...cur, recoveryID: saved.id, recoveryPath: saved.path })
       }).catch((error) => {
-        if (recoveryRef.current?.key === key && recoveryRef.current.promise === promise) {
-          recoveryRef.current = { key, promise: null, retry }
+        if (stateRef.current.recovery?.key === key && stateRef.current.recovery.promise === promise) {
+          stateRef.current.recovery = { key, promise: null, retry }
         }
-        console.error('[useEditorDraftPersistence.ts] failed to preserve concurrent editor versions', {
-          workspace: conflict.workspace, path: conflict.fileName, error,
-        })
-        if (isCurrentDocument(conflict.workspace, conflict.fileName)) {
-          clearStatusTimer()
+        console.error('[useEditorDraftPersistence.ts] failed to preserve concurrent editor versions', { workspace: conflict.workspace, path: conflict.fileName, error })
+        if (isCurrent(conflict.workspace, conflict.fileName)) {
+          clearTimers()
           setSaveStatus('error')
-          toast.error(withErrorLogID(callbacksRef.current.t('editor.externalConflict.archiveFailed'), error))
+          toast.error(withErrorLogID(optsRef.current.t('editor.externalConflict.archiveFailed'), error))
         }
       })
       return promise
     }
     return retry()
-  }, [clearStatusTimer, updateConflict])
+  }, [clearTimers, updateConflict])
 
-  /** Single entry point for both prop-driven external updates and 409 CAS reloads. */
   const reconcileExternalSnapshot = useCallback((
-    targetWorkspace: string,
-    targetFile: string,
-    externalContent: string,
-    externalRevision: string,
+    ws: string, file: string, externalContent: string, externalRevision: string,
   ): { kind: 'clean' | 'conflict' } | { kind: 'merged'; content: string; dirty: boolean } => {
-    if (!editor?.isAvailable() || !isCurrentDocument(targetWorkspace, targetFile)) return { kind: 'clean' }
-
-    if (!dirtyRef.current) {
-      const contentChanged = syncedRef.current.content !== externalContent
-      syncedRef.current = { ...syncedRef.current, content: externalContent, revision: externalRevision }
-      clearRetry()
-      recoveryRef.current = null
+    const s = stateRef.current
+    if (!editor?.isAvailable() || !isCurrent(ws, file)) return { kind: 'clean' }
+    if (!s.dirty) {
+      const changed = s.synced.content !== externalContent
+      s.synced = { ...s.synced, content: externalContent, revision: externalRevision }
+      clearTimers(true)
+      s.recovery = null
       updateConflict(null)
-      if (contentChanged) {
-        callbacksRef.current.applyExternalContent(targetFile, externalContent, { resetHistory: true, preserveSelection: true })
-      }
+      if (changed) optsRef.current.applyExternalContent(file, externalContent, { resetHistory: true, preserveSelection: true })
       return { kind: 'clean' }
     }
 
-    const { content: baseContent, revision: baseRevision } = syncedRef.current
-    const localContent = editor.readText(targetFile)
+    const { content: baseContent, revision: baseRevision } = s.synced
+    const localContent = editor.readText(file)
     const merged = rebaseTextWithConflicts(baseContent, localContent, externalContent)
-    syncedRef.current = { ...syncedRef.current, content: externalContent, revision: externalRevision }
-    dirtyRef.current = merged.value !== externalContent
-
+    s.synced = { ...s.synced, content: externalContent, revision: externalRevision }
+    s.dirty = merged.value !== externalContent
     if (merged.value !== localContent) {
-      callbacksRef.current.applyExternalContent(targetFile, merged.value, { resetHistory: false, preserveSelection: true })
+      optsRef.current.applyExternalContent(file, merged.value, { resetHistory: false, preserveSelection: true })
     }
-
     if (merged.conflicts.length > 0) {
-      const conflict: ExternalContentConflict = {
-        workspace: targetWorkspace,
-        fileName: targetFile,
-        localContent,
-        externalContent,
-        mergedContent: merged.value,
-      }
-      clearRetry()
-      cancelLaneRef.current()
-      clearStatusTimer()
+      const conflict: ExternalContentConflict = { workspace: ws, fileName: file, localContent, externalContent, mergedContent: merged.value }
+      clearTimers(true)
+      s.cancelQueue()
       setSaveStatus('dirty')
       updateConflict(conflict)
       setExternalConflictSaving(false)
-      callbacksRef.current.onExternalConflict?.({ fileName: targetFile, localContent, externalContent })
+      optsRef.current.onExternalConflict?.({ fileName: file, localContent, externalContent })
       void archiveConflict(conflict, baseContent, baseRevision, externalRevision, merged.conflicts.map(c => c.path))
       return { kind: 'conflict' }
     }
-
-    clearRetry()
-    recoveryRef.current = null
+    clearTimers(true)
+    s.recovery = null
     updateConflict(null)
-    return { kind: 'merged', content: merged.value, dirty: dirtyRef.current }
-  }, [archiveConflict, clearRetry, clearStatusTimer, editor, updateConflict])
+    return { kind: 'merged', content: merged.value, dirty: s.dirty }
+  }, [archiveConflict, clearTimers, editor, updateConflict])
 
-  const lane = useSaveLane<SaveRequest, SaveResult>({
-    scopeKey: documentSaveKey(workspace, fileName ?? ''),
-    delayMs: normalizeAutoSaveDelayMs(autoSaveDelayMs),
-    save: async ({ value: request }) => {
-      const unchanged = (text = syncedRef.current.content): SaveResult => ({
-        workspace: request.workspace, fileName: request.fileName, text, mode: request.mode, unchanged: true,
-      })
-      if (request.recovery) await request.recovery
-      if (!editor?.isAvailable() || !isCurrentDocument(request.workspace, request.fileName)) return unchanged()
+  const delayMs = typeof autoSaveDelayMs === 'number' && Number.isFinite(autoSaveDelayMs) && autoSaveDelayMs >= 0
+    ? Math.floor(autoSaveDelayMs) : DEFAULT_AUTO_SAVE_DELAY_MS
 
-      // Read the live editor buffer at send time so older queued saves can never
-      // overwrite freshly rebased content or newer edits.
-      let textToSave = editor.readText(request.fileName)
-      if (!request.force && textToSave === syncedRef.current.content) return unchanged(textToSave)
+  const queue = useAutoSaveQueue<SaveRequest, SaveResult>({
+    scopeKey: docKey(workspace, fileName ?? ''),
+    delayMs,
+    save: async ({ value: req }) => {
+      const s = stateRef.current
+      const unchanged = (text = s.synced.content): SaveResult => ({ workspace: req.workspace, fileName: req.fileName, text, mode: req.mode, unchanged: true })
+      if (req.recovery) await req.recovery
+      if (!editor?.isAvailable() || !isCurrent(req.workspace, req.fileName)) return unchanged()
 
-      clearRetry()
-      clearStatusTimer()
-      setSaveStatus(request.mode === 'auto' ? 'auto-saving' : 'manual-saving')
+      let textToSave = editor.readText(req.fileName)
+      if (!req.force && textToSave === s.synced.content) return unchanged(textToSave)
+
+      clearTimers(true)
+      setSaveStatus(req.mode === 'auto' ? 'auto-saving' : 'manual-saving')
 
       for (let attempt = 0; attempt < MAX_CONFLICT_RECONCILE_ATTEMPTS; attempt += 1) {
-        const baseRevision = syncedRef.current.revision
-        const inFlight = { workspace: request.workspace, fileName: request.fileName, text: textToSave }
-        inFlightRef.current = inFlight
+        const baseRevision = s.synced.revision
+        const inFlight = { workspace: req.workspace, fileName: req.fileName, text: textToSave }
+        s.inFlight = inFlight
         try {
-          const response = await callbacksRef.current.onSave(request.fileName, textToSave, baseRevision)
-          if (inFlightRef.current === inFlight) inFlightRef.current = null
-          if (response === false) throw new Error(callbacksRef.current.t('editor.saveFailed'))
+          const response = await optsRef.current.onSave(req.fileName, textToSave, baseRevision)
+          if (s.inFlight === inFlight) s.inFlight = null
+          if (response === false) throw new Error(optsRef.current.t('editor.saveFailed'))
           const savedRevision = typeof response === 'object' && response?.revision ? response.revision : baseRevision
-          if (isCurrentDocument(request.workspace, request.fileName)) {
-            syncedRef.current = { ...syncedRef.current, content: textToSave, revision: savedRevision }
-          }
-          return { workspace: request.workspace, fileName: request.fileName, text: textToSave, mode: request.mode }
+          if (isCurrent(req.workspace, req.fileName)) s.synced = { ...s.synced, content: textToSave, revision: savedRevision }
+          return { workspace: req.workspace, fileName: req.fileName, text: textToSave, mode: req.mode }
         } catch (error) {
-          if (inFlightRef.current === inFlight) inFlightRef.current = null
+          if (s.inFlight === inFlight) s.inFlight = null
           if (
             error instanceof WorkspaceFileRevisionConflictError
-            && error.latest.workspace === request.workspace
-            && isCurrentDocument(request.workspace, request.fileName)
+            && error.latest.workspace === req.workspace
+            && isCurrent(req.workspace, req.fileName)
             && attempt + 1 < MAX_CONFLICT_RECONCILE_ATTEMPTS
           ) {
-            const reconciled = reconcileExternalSnapshot(
-              request.workspace, request.fileName, error.latest.content, error.latest.revision,
-            )
-            if (reconciled.kind === 'conflict') {
-              return { workspace: request.workspace, fileName: request.fileName, text: textToSave, mode: request.mode, conflictPaused: true }
-            }
+            const reconciled = reconcileExternalSnapshot(req.workspace, req.fileName, error.latest.content, error.latest.revision)
+            if (reconciled.kind === 'conflict') return { workspace: req.workspace, fileName: req.fileName, text: textToSave, mode: req.mode, conflictPaused: true }
             if (reconciled.kind !== 'merged' || !reconciled.dirty) return unchanged(error.latest.content)
             textToSave = reconciled.content
             continue
@@ -335,234 +234,187 @@ export function useEditorDraftPersistence({
           throw error
         }
       }
-      throw new Error(callbacksRef.current.t('editor.saveFailed'))
+      throw new Error(optsRef.current.t('editor.saveFailed'))
     },
     onSaved: (_queued, result) => {
-      if (!isCurrentDocument(result.workspace, result.fileName) || result.conflictPaused) return
-      clearRetry()
+      const s = stateRef.current
+      if (!isCurrent(result.workspace, result.fileName) || result.conflictPaused) return
+      clearTimers(true)
       const submittedIsCurrent = !editor?.isAvailable() || editor.readText(result.fileName) === result.text
-      dirtyRef.current = !submittedIsCurrent
-      if (!submittedIsCurrent) {
-        clearStatusTimer()
-        setSaveStatus('dirty')
-        return
-      }
-      const conflict = conflictRef.current
-      if (conflict && conflict.workspace === result.workspace && conflict.fileName === result.fileName) {
-        recoveryRef.current = null
+      s.dirty = !submittedIsCurrent
+      if (!submittedIsCurrent) { setSaveStatus('dirty'); return }
+      if (s.conflict?.workspace === result.workspace && s.conflict.fileName === result.fileName) {
+        s.recovery = null
         updateConflict(null)
         setExternalConflictSaving(false)
       }
-      if (result.unchanged) {
-        clearStatusTimer()
-        setSaveStatus(null)
-        return
-      }
+      if (result.unchanged) { setSaveStatus(null); return }
       const status: SaveStatus = result.mode === 'auto' ? 'auto-saved' : 'manual-saved'
       setSaveStatus(status)
-      scheduleStatusClear(status, result.mode === 'auto' ? 1400 : 2000)
+      s.statusTimer = window.setTimeout(() => {
+        setSaveStatus(cur => cur === status ? null : cur)
+        s.statusTimer = null
+      }, result.mode === 'auto' ? 1400 : 2000)
     },
-    onError: ({ value: request }, error) => {
+    onError: ({ value: req }, error) => {
+      const s = stateRef.current
       console.error('[useEditorDraftPersistence.ts] editor save failed', {
-        workspace: request.workspace, path: request.fileName, baseRevision: syncedRef.current.revision, mode: request.mode, error,
+        workspace: req.workspace, path: req.fileName, baseRevision: s.synced.revision, mode: req.mode, error,
       })
-      if (!isCurrentDocument(request.workspace, request.fileName)) return
-      clearStatusTimer()
-      // Keep error visible until a subsequent edit or retry succeeds.
+      if (!isCurrent(req.workspace, req.fileName)) return
+      clearTimers()
       setSaveStatus('error')
-      if (request.mode === 'manual') toast.error(withErrorLogID(callbacksRef.current.t('editor.saveFailed'), error))
-      if (
-        callbacksRef.current.autoSaveEnabled
-        && isRecoverableSaveError(error)
-        && !conflictRef.current
-        && syncedRef.current.revision !== MISSING_WORKSPACE_REVISION
-      ) {
-        retryRef.current.active = true
-        scheduleRetryRef.current()
+      if (req.mode === 'manual') toast.error(withErrorLogID(optsRef.current.t('editor.saveFailed'), error))
+      if (optsRef.current.autoSaveEnabled && isRecoverableSaveError(error) && !s.conflict && s.synced.revision !== MISSING_WORKSPACE_REVISION) {
+        s.retry.active = true
+        if (s.retry.timer === null && s.retry.attempt < AUTO_RETRY_DELAYS_MS.length) {
+          const retryDelay = AUTO_RETRY_DELAYS_MS[s.retry.attempt++]
+          s.retry.timer = window.setTimeout(() => { s.retry.timer = null; s.triggerRetry() }, retryDelay)
+        }
       }
     },
   })
 
-  const { cancel: cancelLane, edit: editLane, flush, getSnapshot, hasWork, reload: reloadLane } = lane
-  const clearPendingLane = useCallback(() => {
-    pendingModeRef.current = null
-    cancelLane()
-  }, [cancelLane])
-  cancelLaneRef.current = clearPendingLane
+  const { cancel, edit, flush, getSnapshot, hasWork, reload } = queue
+  const clearPending = useCallback(() => { stateRef.current.pendingMode = null; cancel() }, [cancel])
+  stateRef.current.cancelQueue = clearPending
 
   const buildRequest = useCallback((mode: SaveMode, force = mode === 'manual'): SaveRequest | null => {
-    const { workspace: ws, fileName: file } = currentRef.current
-    if (!file) return null
-    const key = documentSaveKey(ws, file)
-    const recovery = recoveryRef.current?.key === key
-      ? (recoveryRef.current.promise ?? recoveryRef.current.retry())
-      : undefined
-    return { workspace: ws, fileName: file, mode, force, recovery }
+    const s = stateRef.current
+    if (!s.fileName) return null
+    const key = docKey(s.workspace, s.fileName)
+    const recovery = s.recovery?.key === key ? (s.recovery.promise ?? s.recovery.retry()) : undefined
+    return { workspace: s.workspace, fileName: s.fileName, mode, force, recovery }
   }, [])
 
   const triggerRecoveryRetry = useCallback(() => {
-    if (!retryRef.current.active) return
-    if (!callbacksRef.current.autoSaveEnabled || !dirtyRef.current || conflictRef.current || syncedRef.current.revision === MISSING_WORKSPACE_REVISION) {
-      clearRetry()
-      return
+    const s = stateRef.current
+    if (!s.retry.active) return
+    if (!optsRef.current.autoSaveEnabled || !s.dirty || s.conflict || s.synced.revision === MISSING_WORKSPACE_REVISION) {
+      clearTimers(true); return
     }
-    const request = buildRequest('auto', false)
-    if (!request) return
-    pendingModeRef.current = 'auto'
-    editLane(request)
+    const req = buildRequest('auto', false)
+    if (!req) return
+    s.pendingMode = 'auto'
+    edit(req)
     void flush()
-  }, [buildRequest, clearRetry, editLane, flush])
-
-  scheduleRetryRef.current = () => {
-    if (retryRef.current.timer !== null || retryRef.current.attempt >= AUTO_RETRY_DELAYS_MS.length) return
-    const delay = AUTO_RETRY_DELAYS_MS[retryRef.current.attempt++]
-    retryRef.current.timer = window.setTimeout(() => {
-      retryRef.current.timer = null
-      triggerRecoveryRetry()
-    }, delay)
-  }
+  }, [buildRequest, clearTimers, edit, flush])
+  stateRef.current.triggerRetry = triggerRecoveryRetry
 
   useEffect(() => {
     const retryOnRecovery = () => {
-      if (!retryRef.current.active) return
-      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
-      if (retryRef.current.timer !== null) {
-        window.clearTimeout(retryRef.current.timer)
-        retryRef.current.timer = null
-      }
-      retryRef.current.attempt = 0
+      const s = stateRef.current
+      if (!s.retry.active || (typeof document !== 'undefined' && document.visibilityState === 'hidden')) return
+      if (s.retry.timer !== null) { window.clearTimeout(s.retry.timer); s.retry.timer = null }
+      s.retry.attempt = 0
       triggerRecoveryRetry()
     }
     window.addEventListener('online', retryOnRecovery)
     document.addEventListener('visibilitychange', retryOnRecovery)
-    return () => {
-      window.removeEventListener('online', retryOnRecovery)
-      document.removeEventListener('visibilitychange', retryOnRecovery)
-    }
+    return () => { window.removeEventListener('online', retryOnRecovery); document.removeEventListener('visibilitychange', retryOnRecovery) }
   }, [triggerRecoveryRetry])
 
-  // Synchronize canonical props with the active editor.
+  // Synchronize canonical props with the live editor buffer.
   useLayoutEffect(() => {
     if (!editor?.isAvailable()) return
-
-    const prev = syncedRef.current
+    const s = stateRef.current
+    const prev = s.synced
     const fileChanged = prev.fileName !== fileName || prev.workspace !== workspace
     const contentChanged = prev.content !== content
     const revisionChanged = prev.revision !== revision
     if (!fileChanged && !contentChanged && !revisionChanged) return
 
     if (prev.workspace !== workspace) {
-      clearRetry()
-      clearStatusTimer()
+      clearTimers(true)
       setSaveStatus(null)
-      inFlightRef.current = null
-      recoveryRef.current = null
+      s.inFlight = null
+      s.recovery = null
       updateConflict(null)
       setExternalConflictSaving(false)
     }
+    if (!fileChanged && revision === MISSING_WORKSPACE_REVISION) { clearTimers(true); clearPending() }
 
-    if (!fileChanged && revision === MISSING_WORKSPACE_REVISION) {
-      clearRetry()
-      clearPendingLane()
-    }
-
-    // Recognize our own in-flight snapshot published early by the parent owner.
-    const inFlight = inFlightRef.current
-    if (!fileChanged && inFlight && inFlight.workspace === workspace && inFlight.fileName === fileName && inFlight.text === content) {
-      syncedRef.current = { workspace, fileName, content, revision: revision || prev.revision }
-      if (editor.readText(fileName) === content) dirtyRef.current = false
-      currentRef.current = { workspace, fileName }
+    if (!fileChanged && s.inFlight?.workspace === workspace && s.inFlight.fileName === fileName && s.inFlight.text === content) {
+      s.synced = { workspace, fileName, content, revision: revision || prev.revision }
+      if (editor.readText(fileName) === content) s.dirty = false
+      s.workspace = workspace
+      s.fileName = fileName
       return
     }
-
     if (!fileChanged && !contentChanged && revision !== MISSING_WORKSPACE_REVISION) {
-      syncedRef.current = { ...prev, revision }
-      currentRef.current = { workspace, fileName }
+      s.synced = { ...prev, revision }
+      s.workspace = workspace
+      s.fileName = fileName
       return
     }
-
-    if (!fileChanged && dirtyRef.current) {
-      currentRef.current = { workspace, fileName }
+    if (!fileChanged && s.dirty) {
+      s.workspace = workspace
+      s.fileName = fileName
       const reconciled = reconcileExternalSnapshot(workspace, fileName || '', content, revision)
-      if (reconciled.kind === 'merged' && reconciled.dirty && callbacksRef.current.autoSaveEnabled && fileName && revision !== MISSING_WORKSPACE_REVISION) {
+      if (reconciled.kind === 'merged' && reconciled.dirty && optsRef.current.autoSaveEnabled && fileName && revision !== MISSING_WORKSPACE_REVISION) {
         const next = buildRequest('auto', false)
-        if (next) {
-          pendingModeRef.current = 'auto'
-          if (!reloadLane(next)) editLane(next)
-        }
+        if (next) { s.pendingMode = 'auto'; if (!reload(next)) edit(next) }
       }
       return
     }
 
-    // Best-effort fallback if a caller swaps fileName directly in the same workspace while dirty.
-    if (fileChanged && prev.fileName && prev.workspace === workspace && dirtyRef.current && !conflictRef.current) {
+    if (fileChanged && prev.fileName && prev.workspace === workspace && s.dirty && !s.conflict) {
       const oldText = editor.readText(prev.fileName)
-      const sameInFlight = inFlightRef.current?.workspace === prev.workspace
-        && inFlightRef.current?.fileName === prev.fileName
-        && inFlightRef.current?.text === oldText
+      const sameInFlight = s.inFlight?.workspace === prev.workspace && s.inFlight.fileName === prev.fileName && s.inFlight.text === oldText
       if (!sameInFlight) {
-        void Promise.resolve(callbacksRef.current.onSave(prev.fileName, oldText, prev.revision)).catch((error) => {
-          console.error('[useEditorDraftPersistence.ts] fallback save on direct file swap failed', {
-            workspace: prev.workspace, path: prev.fileName, error,
-          })
+        void Promise.resolve(optsRef.current.onSave(prev.fileName, oldText, prev.revision)).catch((error) => {
+          console.error('[useEditorDraftPersistence.ts] fallback save on direct file swap failed', { workspace: prev.workspace, path: prev.fileName, error })
         })
       }
     }
 
     const scrollEl = editorContainerRef.current
-    if (fileChanged && prev.fileName) {
-      filePositionsRef.current.set(documentSaveKey(prev.workspace, prev.fileName), { scrollTop: scrollEl?.scrollTop ?? 0 })
-    }
+    if (fileChanged && prev.fileName) s.scrollPositions.set(docKey(prev.workspace, prev.fileName), scrollEl?.scrollTop ?? 0)
     if (fileChanged && scrollEl) scrollEl.style.visibility = 'hidden'
 
-    syncedRef.current = { workspace, fileName, content, revision }
-    currentRef.current = { workspace, fileName }
-    dirtyRef.current = false
-    clearRetry()
-    recoveryRef.current = null
+    s.synced = { workspace, fileName, content, revision }
+    s.workspace = workspace
+    s.fileName = fileName
+    s.dirty = false
+    clearTimers(true)
+    s.recovery = null
     updateConflict(null)
     setExternalConflictSaving(false)
-    if (fileChanged) {
-      clearStatusTimer()
-      setSaveStatus(null)
-    }
-    applyExternalContent(fileName, content, {
+    if (fileChanged) setSaveStatus(null)
+    optsRef.current.applyExternalContent(fileName, content, {
       resetHistory: fileChanged ? prev.fileName !== null : contentChanged,
       preserveSelection: !fileChanged,
     })
-
     if (fileChanged && scrollEl) {
-      const saved = fileName ? filePositionsRef.current.get(documentSaveKey(workspace, fileName)) : null
-      requestAnimationFrame(() => {
-        scrollEl.scrollTop = saved?.scrollTop ?? 0
-        scrollEl.style.visibility = ''
-      })
+      const savedTop = fileName ? s.scrollPositions.get(docKey(workspace, fileName)) : undefined
+      requestAnimationFrame(() => { scrollEl.scrollTop = savedTop ?? 0; scrollEl.style.visibility = '' })
     }
-  }, [applyExternalContent, buildRequest, clearPendingLane, clearRetry, clearStatusTimer, content, editLane, editor, editorContainerRef, fileName, reconcileExternalSnapshot, reloadLane, revision, updateConflict, workspace])
+  }, [buildRequest, clearPending, clearTimers, content, edit, editor, editorContainerRef, fileName, reconcileExternalSnapshot, reload, revision, updateConflict, workspace])
 
-  useEffect(() => () => { clearStatusTimer(); clearRetry() }, [clearRetry, clearStatusTimer])
+  useEffect(() => () => clearTimers(true), [clearTimers])
 
   useEffect(() => {
     if (autoSaveEnabled) return
-    clearRetry()
-    if (pendingModeRef.current === 'auto') clearPendingLane()
-  }, [autoSaveEnabled, clearPendingLane, clearRetry])
+    clearTimers(true)
+    if (stateRef.current.pendingMode === 'auto') clearPending()
+  }, [autoSaveEnabled, clearPending, clearTimers])
 
   const saveEditorContent = useCallback(async (mode: SaveMode): Promise<boolean> => {
-    const request = buildRequest(mode, mode === 'manual')
-    if (!editor?.isAvailable() || !request) return true
-    pendingModeRef.current = mode
-    editLane(request)
+    const req = buildRequest(mode, mode === 'manual')
+    if (!editor?.isAvailable() || !req) return true
+    stateRef.current.pendingMode = mode
+    edit(req)
     await flush()
-    return !conflictRef.current && getSnapshot().status !== 'error'
-  }, [buildRequest, editLane, editor, flush, getSnapshot])
+    return !stateRef.current.conflict && getSnapshot().status !== 'error'
+  }, [buildRequest, edit, editor, flush, getSnapshot])
 
   const flushCurrentDraft = useCallback<EditorFlushHandler>(async () => {
-    if (conflictRef.current) return false
-    if (!dirtyRef.current && !retryRef.current.active) {
+    const s = stateRef.current
+    if (s.conflict) return false
+    if (!s.dirty && !s.retry.active) {
       if (!hasWork()) return true
       await flush()
-      return !conflictRef.current && getSnapshot().status !== 'error'
+      return !s.conflict && getSnapshot().status !== 'error'
     }
     return saveEditorContent('manual')
   }, [flush, getSnapshot, hasWork, saveEditorContent])
@@ -575,99 +427,78 @@ export function useEditorDraftPersistence({
 
   useEffect(() => {
     if (!fileName) return
+    const s = stateRef.current
     return registerDirtyDraftGuard({
       workspace,
       fileName,
-      hasUnsavedChanges: () => Boolean(
-        currentRef.current.fileName
-        && (dirtyRef.current || hasWork() || retryRef.current.active || conflictRef.current),
-      ),
+      hasUnsavedChanges: () => Boolean(s.fileName && (s.dirty || hasWork() || s.retry.active || s.conflict)),
       flush: async () => {
-        if (conflictRef.current || syncedRef.current.revision === MISSING_WORKSPACE_REVISION) return false
-        if (!dirtyRef.current && !retryRef.current.active && !hasWork()) return true
-        return flushCurrentDraft()
+        if (s.conflict || s.synced.revision === MISSING_WORKSPACE_REVISION) return false
+        return (!s.dirty && !s.retry.active && !hasWork()) ? true : flushCurrentDraft()
       },
       flushOnHide: async () => {
-        if (!callbacksRef.current.autoSaveEnabled) return true
-        if (conflictRef.current || syncedRef.current.revision === MISSING_WORKSPACE_REVISION) return false
-        if (!dirtyRef.current && !retryRef.current.active && !hasWork()) return true
-        return saveEditorContent('auto')
+        if (!optsRef.current.autoSaveEnabled) return true
+        if (s.conflict || s.synced.revision === MISSING_WORKSPACE_REVISION) return false
+        return (!s.dirty && !s.retry.active && !hasWork()) ? true : saveEditorContent('auto')
       },
     })
   }, [fileName, flushCurrentDraft, hasWork, saveEditorContent, workspace])
 
-  // Last-resort unmount save bypasses useSaveLane so earlier hook cleanup cannot drop it.
   useEffect(() => () => {
-    const { workspace: ws, fileName: file } = currentRef.current
-    if (!editor?.isAvailable() || !file || !dirtyRef.current || conflictRef.current) return
-    const text = editor.readText(file)
-    const sameInFlight = inFlightRef.current?.workspace === ws
-      && inFlightRef.current?.fileName === file
-      && inFlightRef.current?.text === text
-    dirtyRef.current = false
+    const s = stateRef.current
+    if (!editor?.isAvailable() || !s.fileName || !s.dirty || s.conflict) return
+    const text = editor.readText(s.fileName)
+    const sameInFlight = s.inFlight?.workspace === s.workspace && s.inFlight.fileName === s.fileName && s.inFlight.text === text
+    s.dirty = false
     if (sameInFlight) return
-    void Promise.resolve(callbacksRef.current.onSave(file, text, syncedRef.current.revision)).catch((error) => {
-      console.error('[useEditorDraftPersistence.ts] unmount fallback save failed', { workspace: ws, path: file, error })
+    void Promise.resolve(optsRef.current.onSave(s.fileName, text, s.synced.revision)).catch((error) => {
+      console.error('[useEditorDraftPersistence.ts] unmount fallback save failed', { workspace: s.workspace, path: s.fileName, error })
     })
   }, [editor])
 
   const handleSave = useCallback(async () => { await saveEditorContent('manual') }, [saveEditorContent])
 
   useEffect(() => {
-    if (saveSignal === lastSaveSignalRef.current) return
-    lastSaveSignalRef.current = saveSignal
+    if (saveSignal === stateRef.current.lastSaveSignal) return
+    stateRef.current.lastSaveSignal = saveSignal
     if (active) void handleSave()
   }, [active, handleSave, saveSignal])
 
   useEffect(() => {
     if (!editor) return
     return editor.subscribe(() => {
-      const targetFile = currentRef.current.fileName
-      if (!targetFile) return
-      dirtyRef.current = true
-      clearRetry()
-      clearStatusTimer()
+      const s = stateRef.current
+      if (!s.fileName) return
+      s.dirty = true
+      clearTimers(true)
       setSaveStatus('dirty')
-      if (!callbacksRef.current.autoSaveEnabled) return
-      if (syncedRef.current.revision === MISSING_WORKSPACE_REVISION) return
-      const conflict = conflictRef.current
-      if (conflict?.workspace === currentRef.current.workspace && conflict.fileName === targetFile) return
-      const request = buildRequest('auto', false)
-      if (request) {
-        pendingModeRef.current = 'auto'
-        editLane(request)
-      }
+      if (!optsRef.current.autoSaveEnabled || s.synced.revision === MISSING_WORKSPACE_REVISION) return
+      if (s.conflict?.workspace === s.workspace && s.conflict.fileName === s.fileName) return
+      const req = buildRequest('auto', false)
+      if (req) { s.pendingMode = 'auto'; edit(req) }
     })
-  }, [buildRequest, clearRetry, clearStatusTimer, editLane, editor])
+  }, [buildRequest, clearTimers, edit, editor])
 
   const loadExternalVersion = useCallback(() => {
-    const conflict = conflictRef.current
-    if (!conflict || !editor?.isAvailable() || !isCurrentDocument(conflict.workspace, conflict.fileName)) return
-    dirtyRef.current = false
-    clearRetry()
-    recoveryRef.current = null
-    clearPendingLane()
+    const s = stateRef.current
+    const conflict = s.conflict
+    if (!conflict || !editor?.isAvailable() || !isCurrent(conflict.workspace, conflict.fileName)) return
+    s.dirty = false
+    clearTimers(true)
+    s.recovery = null
+    clearPending()
     updateConflict(null)
     setExternalConflictSaving(false)
-    clearStatusTimer()
     setSaveStatus(null)
-    applyExternalContent(conflict.fileName, conflict.externalContent, { resetHistory: true, preserveSelection: true })
-  }, [applyExternalContent, clearPendingLane, clearRetry, clearStatusTimer, editor, updateConflict])
+    optsRef.current.applyExternalContent(conflict.fileName, conflict.externalContent, { resetHistory: true, preserveSelection: true })
+  }, [clearPending, clearTimers, editor, updateConflict])
 
   const keepLocalVersion = useCallback(async () => {
-    if (!conflictRef.current || externalConflictSaving) return
+    if (!stateRef.current.conflict || externalConflictSaving) return
     setExternalConflictSaving(true)
     await saveEditorContent('manual')
     setExternalConflictSaving(false)
   }, [externalConflictSaving, saveEditorContent])
 
-  return {
-    saveStatus,
-    externalConflict,
-    externalConflictSaving,
-    handleSave,
-    flushCurrentDraft,
-    loadExternalVersion,
-    keepLocalVersion,
-  }
+  return { saveStatus, externalConflict, externalConflictSaving, handleSave, flushCurrentDraft, loadExternalVersion, keepLocalVersion }
 }

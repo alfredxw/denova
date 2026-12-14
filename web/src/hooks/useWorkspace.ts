@@ -11,7 +11,7 @@ import {
 import type { BookRecord, BookSortMode, ManuscriptMutationResult, WorkspaceSummary } from '@/lib/api'
 import { isManuscriptPathWithin, remapManuscriptPath } from '@/components/workbench/outline/manuscript-paths'
 import type { WorkspaceChangeEvent, WorkspaceChangeImpact, WorkspaceFileChange } from '@/features/changes/types'
-import { WorkspaceFileRevisionConflictError } from '@/lib/autosave/workspace-file-revision-conflict'
+import { WorkspaceFileRevisionConflictError } from '@/hooks/useAutoSave'
 import { workspaceFileKind } from '@/lib/workspace-file-kind'
 import { MISSING_WORKSPACE_REVISION } from '@/lib/api-client/workspace'
 import {

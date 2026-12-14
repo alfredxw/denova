@@ -172,7 +172,7 @@ export function BookSettingsShortcuts({
           ) : null}
           {onBackToTop ? (
             <TooltipIconButton
-              label={t('planning.backToTop')}
+              label={t('common.backToTop')}
               size="icon-sm"
               tooltipDelayMs={HEADER_ACTION_TOOLTIP_DELAY_MS}
               tooltipSide="bottom"

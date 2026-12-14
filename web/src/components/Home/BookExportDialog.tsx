@@ -316,7 +316,7 @@ export function BookExportDialog({ book, onClose, onBeforeExport }: BookExportDi
     if (!node.directory) return t('common.words', { count: formatNumber(node.words) })
     return isSections
       ? t('bookStructure.sectionCount', { count: node.nonEmptyCount })
-      : t('home.exportChapterCount', { count: node.nonEmptyCount })
+      : t('common.chapters', { count: node.nonEmptyCount })
   }
 
   const formatSummaryStats = (stats: ExportSelectionStats): string => (

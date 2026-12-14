@@ -81,7 +81,7 @@ export function DevelopmentPreviewDialog({ candidate, projectId, open, onClose, 
         {permissions.length > 0 && <p className="text-sm text-muted-foreground">{t('platform.previewPermissions', { permissions: permissions.map(permission => t(`platform.permission.${permission}`)).join(i18n.language.startsWith('zh') ? '、' : ', ') })}</p>}
       </fieldset>}
       <DialogFooter>
-        <Button variant="outline" disabled={busy} onClick={onClose}>{t('platform.close')}</Button>
+        <Button variant="outline" disabled={busy} onClick={onClose}>{t('common.close')}</Button>
         {!runtime && <Button disabled={busy || ((candidate.kind === 'plugin' || permissions.includes('agents.run') || storyPreview) && !previewProjectId)} onClick={() => void start()}>{t('platform.startPreview')}</Button>}
       </DialogFooter>
     </DialogContent>

@@ -1,4 +1,11 @@
 import { diff3Merge } from 'node-diff3'
+import {
+  preserveAutosaveConflict,
+  type AutosaveConflictSnapshot,
+  type PreservedAutosaveConflict,
+} from '@/lib/api-client/autosave-conflicts'
+
+export const AUTOSAVE_CONFLICT_PRESERVED_EVENT = 'nova:autosave-conflict-preserved'
 
 export interface RebaseConflict {
   path: string[]
@@ -10,6 +17,21 @@ export interface RebaseConflict {
 export interface RebaseResult<T> {
   value: T
   conflicts: RebaseConflict[]
+}
+
+export interface RebaseWithRecoveryOptions<T> {
+  resource: string
+  scope: string
+  id: string
+  baseline: AutosaveConflictSnapshot & { value: T }
+  local: AutosaveConflictSnapshot & { value: T }
+  external: AutosaveConflictSnapshot & { value: T }
+}
+
+export interface AutosaveConflictPreservedDetail extends PreservedAutosaveConflict {
+  resource: string
+  scope: string
+  resourceID: string
 }
 
 /** Replays local text edits over a newer external snapshot and exposes true overlaps to the caller. */
@@ -61,6 +83,49 @@ export function rebaseJSONValueWithConflicts<T>(previousSaved: T, currentDraft: 
   return { value: value as T, conflicts }
 }
 
+/** Durably archives both sides of an overlapping rebase and broadcasts a recovery event. */
+export async function preserveRebaseConflict<T>(
+  options: RebaseWithRecoveryOptions<T>,
+  merged: T,
+  conflictPaths: string[][],
+): Promise<PreservedAutosaveConflict> {
+  const saved = await preserveAutosaveConflict({
+    resource: options.resource,
+    scope: options.scope,
+    id: options.id,
+    base: options.baseline,
+    local: options.local,
+    external: options.external,
+    merged: { revision: options.external.revision, value: merged },
+    strategy: 'merge_non_overlap_prefer_local',
+    conflict_paths: conflictPaths,
+  })
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent<AutosaveConflictPreservedDetail>(AUTOSAVE_CONFLICT_PRESERVED_EVENT, {
+      detail: { ...saved, resource: options.resource, scope: options.scope, resourceID: options.id },
+    }))
+  }
+  return saved
+}
+
+/** Three-way text merge that durably archives true overlaps before returning. */
+export async function rebaseTextWithRecovery(options: RebaseWithRecoveryOptions<string>): Promise<string> {
+  const result = rebaseTextWithConflicts(options.baseline.value, options.local.value, options.external.value)
+  if (result.conflicts.length > 0) {
+    await preserveRebaseConflict(options, result.value, result.conflicts.map(c => c.path))
+  }
+  return result.value
+}
+
+/** Three-way structured merge that durably archives every overlapping leaf before returning. */
+export async function rebaseJSONWithRecovery<T>(options: RebaseWithRecoveryOptions<T>): Promise<T> {
+  const result = rebaseJSONValueWithConflicts(options.baseline.value, options.local.value, options.external.value)
+  if (result.conflicts.length > 0) {
+    await preserveRebaseConflict(options, result.value, result.conflicts.map(c => c.path))
+  }
+  return result.value
+}
+
 function rebaseJSONBranch(
   previousSaved: unknown,
   currentDraft: unknown,
@@ -87,12 +152,7 @@ function rebaseJSONBranch(
       const externalHasKey = Object.prototype.hasOwnProperty.call(nextSaved, key)
       const externalValue = nextSaved[key]
       if (externalHasKey && !jsonValueEqual(previousValue, externalValue)) {
-        conflicts.push({
-          path: [...path, key],
-          baseline: previousValue,
-          local: undefined,
-          external: externalValue,
-        })
+        conflicts.push({ path: [...path, key], baseline: previousValue, local: undefined, external: externalValue })
       }
       delete rebased[key]
       continue

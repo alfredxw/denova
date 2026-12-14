@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { Check, ChevronDown, Edit3, FileText, Loader2, Plus, Sparkles, Trash2, Upload } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { createAgentCommandID } from '@/lib/api'
@@ -11,10 +11,10 @@ import {
 import { buildConfigurationAgentMessage } from '@/features/agent-chat/configuration-message'
 import { readAgentChatActiveSession } from '@/features/agent-chat/session-preferences'
 import { agentCommandRetryKey, isKnownAgentCommandOutcome, rememberAgentCommandID } from '@/lib/agent-command'
-import { rebaseTextWithRecovery } from '@/lib/autosave/rebase-with-recovery'
 import { isSaveShortcut } from '@/lib/keyboard'
 import { readTextFile } from '@/lib/text-file'
-import { rebaseText } from '@/lib/three-way-rebase'
+import { rebaseText, rebaseTextWithRecovery } from '@/lib/three-way-rebase'
+import { useAutoSave } from '@/hooks/useAutoSave'
 import { MessageList } from '@/components/Chat/MessageList'
 import { AutosaveStatusIndicator } from '@/components/forms/autosave-status'
 import { agentViewContent, buildAgentMessageViews } from '@/lib/agent-message-view'
@@ -28,13 +28,12 @@ import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle } from '@/components/ui/dialog'
-import { getStyleReferences, readStyleReferenceFile, saveStyleReference } from '../api'
+import { getStyleReferences, readStyleReferenceFile, saveStyleReference, updateStyleReferenceFile } from '../api'
 import type { StyleReference, StyleReferenceFileDocument, StyleRule, Teller, TellerPromptSlot } from '../types'
 import { presetActionButtonClassName as actionButtonClassName, presetIconActionClassName as iconActionClassName, presetInputClassName as inputClassName, presetSelectClassName as selectClassName } from './preset-config/editor-styles'
 import { PresetEmptyState } from './preset-config/PresetEmptyState'
 import { PresetMetadataPanel } from './preset-config/PresetEditorChrome'
 import { PresetField as Field } from './preset-config/PresetField'
-import { useStyleReferenceAutosave } from './setting-panel/use-style-reference-autosave'
 
 const TELLER_TARGET_OPTIONS = [{ value: 'system' }, { value: 'turn_context' }] as const
 
@@ -336,6 +335,58 @@ function InteractiveStyleRuleRow({ projectId, references, refreshReferences, rul
   )
 }
 
+function useStyleDocAutoSave(
+  doc: StyleReferenceFileDocument | null,
+  content: string,
+  active: boolean,
+  onDocSaved: (saved: StyleReferenceFileDocument, submittedContent: string) => void,
+  onDocError: (message: string) => void,
+) {
+  type StyleDraft = { id: string; updated_at?: string; path: string; content: string }
+  type StyleSaved = StyleDraft & { document: StyleReferenceFileDocument }
+  const errRef = useRef(onDocError)
+  errRef.current = onDocError
+  const draft = useMemo<StyleDraft | null>(() => doc ? { id: doc.reference.display_path, updated_at: doc.revision, path: doc.reference.display_path, content } : null, [content, doc])
+  const baseline = useMemo<StyleDraft | null>(() => doc ? { id: doc.reference.display_path, updated_at: doc.revision, path: doc.reference.display_path, content: doc.content } : null, [doc])
+  const autosave = useAutoSave<StyleDraft, StyleDraft, StyleSaved>({
+    draft,
+    baseline,
+    active: active && Boolean(doc),
+    scopeKey: doc?.reference.display_path || '',
+    valid: Boolean(content.trim()),
+    baselineFromSaved: (saved, submitted) => ({ ...submitted, content: saved.document.content, updated_at: saved.document.revision }),
+    signature: (v) => `${(v as Partial<StyleDraft>).path || ''}\u0000${(v as Partial<StyleDraft>).content || ''}`,
+    save: async (_id, payload, baseRevision) => {
+      const saved = await updateStyleReferenceFile({ path: payload.path, content: payload.content, base_revision: baseRevision || payload.updated_at || '' })
+      return { ...payload, document: saved, updated_at: saved.revision }
+    },
+    rebase: {
+      kind: 'text',
+      resource: 'style_reference',
+      scope: 'user',
+      loadLatest: async (submitted) => {
+        const latest = await readStyleReferenceFile(submitted.path)
+        return { value: { ...submitted, content: latest.content, updated_at: latest.revision }, revision: latest.revision }
+      },
+    },
+    onSaved: (saved, _mode, submitted) => onDocSaved(saved.document, submitted.content),
+  })
+  const hasDoc = Boolean(doc)
+  const flush = useCallback(async (force = false) => {
+    if (!hasDoc) return true
+    try {
+      const pending = autosave.flushPending()
+      if (pending) await pending
+      else if (force || autosave.status === 'error') await autosave.saveNow('manual')
+      return true
+    } catch (err) {
+      errRef.current(err instanceof Error ? err.message : String(err))
+      return false
+    }
+  }, [autosave.flushPending, autosave.saveNow, autosave.status, hasDoc])
+  return { status: autosave.status, error: autosave.error, retry: autosave.retry, flush }
+}
+
 function StyleReferenceControls({ projectId, references, refreshReferences, refs, contents = [], onRefsChange, onContentsChange, prefix, extraActions }: { projectId: string; references: StyleReference[]; refreshReferences: () => Promise<StyleReference[]>; refs: string[]; contents?: string[]; onRefsChange: (refs: string[]) => void; onContentsChange?: (contents: string[]) => void; prefix?: ReactNode; extraActions?: ReactNode }) {
   const { t } = useTranslation()
   const fileInputRef = useRef<HTMLInputElement | null>(null)
@@ -363,11 +414,11 @@ function StyleReferenceControls({ projectId, references, refreshReferences, refs
   editPathRef.current = editPath
   const summary = refs.length === 0 && contents.length === 0 ? t('settingPanel.style.noSelected') : t('settingPanel.style.button', { count: refs.length + contents.length })
 
-  const uploadAutosave = useStyleReferenceAutosave({
-    document: uploadDocument,
-    content: uploadDraft?.content || '',
-    active: uploadOpen && uploading === null,
-    onSaved: (saved, submittedContent) => {
+  const uploadAutosave = useStyleDocAutoSave(
+    uploadDocument,
+    uploadDraft?.content || '',
+    uploadOpen && uploading === null,
+    (saved, submittedContent) => {
       setUploadDocument(saved)
       setUploadDraft((current) => current?.content === submittedContent
         ? { ...current, content: saved.content }
@@ -375,13 +426,13 @@ function StyleReferenceControls({ projectId, references, refreshReferences, refs
       notifyStyleReferencesUpdated(eventSource, saved.reference.display_path)
       void refreshReferences()
     },
-    onError: setUploadError,
-  })
-  const editAutosave = useStyleReferenceAutosave({
-    document: editDocument,
-    content: editContent,
-    active: editOpen && !editLoading,
-    onSaved: (saved, submittedContent) => {
+    setUploadError,
+  )
+  const editAutosave = useStyleDocAutoSave(
+    editDocument,
+    editContent,
+    editOpen && !editLoading,
+    (saved, submittedContent) => {
       editBaselineContentRef.current = saved.content
       editBaselineRevisionRef.current = saved.revision
       setEditDocument(saved)
@@ -389,8 +440,8 @@ function StyleReferenceControls({ projectId, references, refreshReferences, refs
       notifyStyleReferencesUpdated(eventSource, saved.reference.display_path)
       void refreshReferences()
     },
-    onError: setEditError,
-  })
+    setEditError,
+  )
 
   const addRef = (path: string) => {
     const normalized = path.trim()

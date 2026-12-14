@@ -177,7 +177,7 @@ function bookDetail(
       })
     }
     return typeof currentChapterCount === 'number'
-      ? t(structure === 'sections' ? 'bookStructure.sectionCount' : 'workbench.bookSwitcher.chapterCount', { count: formatLocaleNumber(currentChapterCount) })
+      ? t(structure === 'sections' ? 'bookStructure.sectionCount' : 'common.chapters', { count: formatLocaleNumber(currentChapterCount) })
       : t('workbench.bookSwitcher.current')
   }
   const lastOpened = formatDateTime(book.last_opened_at)

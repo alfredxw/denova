@@ -43,7 +43,7 @@ import {
   type WorkspaceSummary,
 } from '@/lib/api'
 import { applyProjectFileOperations, type ProjectFileDocument } from '@/lib/api-client/project-files'
-import { WorkspaceFileRevisionConflictError } from '@/lib/autosave/workspace-file-revision-conflict'
+import { WorkspaceFileRevisionConflictError } from '@/hooks/useAutoSave'
 
 interface ProjectWritingSurfaceProps {
   projectId: string

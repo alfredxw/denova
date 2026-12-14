@@ -260,7 +260,7 @@ export const WritingReferencePane = memo(function WritingReferencePane({
                             <FileText className="h-3.5 w-3.5 text-[var(--nova-text-muted)]" />
                             <span className="min-w-0 flex-1 truncate">{entry.label}</span>
                             {sameReferenceTarget(target, entry.target) ? (
-                              <span className="text-[10px] text-[var(--nova-text-faint)]">{t('command.currentBadge')}</span>
+                              <span className="text-[10px] text-[var(--nova-text-faint)]">{t('common.current')}</span>
                             ) : null}
                           </CommandItem>
                         ))}
@@ -307,7 +307,7 @@ export const WritingReferencePane = memo(function WritingReferencePane({
                               <BookMarked className="h-3.5 w-3.5 text-emerald-500" />
                               <span className="min-w-0 flex-1 truncate">{item.name}</span>
                               {sameReferenceTarget(target, loreTarget) ? (
-                                <span className="text-[10px] text-[var(--nova-text-faint)]">{t('command.currentBadge')}</span>
+                                <span className="text-[10px] text-[var(--nova-text-faint)]">{t('common.current')}</span>
                               ) : null}
                             </CommandItem>
                           )

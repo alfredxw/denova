@@ -75,7 +75,7 @@ export function StatisticsPage({ visible }: { visible: boolean }) {
           </header>
           {query.isPending ? <LoadingState label={t('statistics.loading')} variant="panel" /> : query.isError ? (
             <Empty><EmptyHeader><EmptyMedia variant="icon"><BarChart3 /></EmptyMedia><EmptyTitle>{t('statistics.loadFailed')}</EmptyTitle></EmptyHeader>
-              <Button variant="outline" onClick={() => void query.refetch()}>{t('statistics.retry')}</Button>
+              <Button variant="outline" onClick={() => void query.refetch()}>{t('common.retry')}</Button>
             </Empty>
           ) : query.data ? (
             <Tabs value={tab} onValueChange={setTab} aria-busy={query.isFetching} data-pending={query.isPlaceholderData || undefined} className="data-[pending]:opacity-50">

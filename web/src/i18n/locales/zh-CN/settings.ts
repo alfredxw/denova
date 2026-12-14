@@ -1,4 +1,4 @@
-const settings = {
+export default {
   'settings.updates.desktopManaged': '请在 Denova 桌面应用中管理更新。',
   'settings.updates.notes.thisUpgrade': '本次升级',
   'settings.updates.notes.availableTitle': '更新到 {{version}}',
@@ -41,7 +41,6 @@ const settings = {
   'settings.decision.fallback': '结果不确定或服务失败时，改用语言模型。开启游戏素材选择后，主模型专注于正文和状态。关闭时，主模型在提交回合时选择素材。',
   'settings.decision.incomplete': '选择一个已启用且连接可用的默认决策模型。当前使用语言模型。',
   'settings.decision.invalidEndpoint': '请填写有效的 HTTP 或 HTTPS 地址；密钥请填在独立字段中。',
-
   'settings.analytics.enabled': '分享匿名使用统计',
   'settings.statistics.enabled': '启用本地统计',
   'settings.statistics.description': '在本机记录稿量和模型用量。关闭后，所有项目停止记录并隐藏统计入口。已有记录保留。重新开启后，游戏统计仍会汇总已有故事日志。',
@@ -67,8 +66,7 @@ const settings = {
   'settings.search.clear': '清除搜索',
   'settings.search.empty': '没有匹配的设置',
   'settings.advanced.execution': '执行参数',
-
-  'settings.section.market': "资源中心",
+  'settings.section.market': '资源中心',
   'settings.market.registryURL': '注册点索引地址',
   'settings.market.githubToken': 'GitHub Token（可选）',
   'settings.market.githubTokenHint': '提高 GitHub 下载和检查更新的请求额度。Token 保存在用户设置中，仅发给 GitHub API。留空时使用环境变量 GITHUB_TOKEN 或 GH_TOKEN。',
@@ -497,5 +495,3 @@ const settings = {
   'settings.labs.developerMode': '开发者模式',
   'settings.labs.developerModeHint': '在写作和游戏中开启轨迹工作区，并在本地保存完整运行记录。记录可能包含敏感的项目内容，到期后按轨迹保留设置清理。',
 } as const
-
-export default settings

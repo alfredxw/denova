@@ -589,7 +589,7 @@ export function InlineEditPopover({
                       className="h-7 gap-1 px-2 text-xs text-[var(--nova-text-muted)] hover:text-[var(--nova-text)]"
                     >
                       <RefreshCw className="h-3 w-3" />
-                      {t('editor.inlineEdit.regenerate')}
+                      {t('common.retry')}
                     </Button>
                     {onHandOffToChat ? (
                       <Button

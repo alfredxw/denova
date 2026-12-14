@@ -1,12 +1,12 @@
 /** 方案预设 6 类资源的数据层：列表/选中 id/草稿 state、加载与外部同步、保存合并与刷新。 */
 import { useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react'
-import { rebaseJSONWithRecovery } from '@/lib/autosave/rebase-with-recovery'
-import { rebaseJSONValue } from '@/lib/three-way-rebase'
+import { rebaseJSONValue, rebaseJSONWithRecovery } from '@/lib/three-way-rebase'
 import { getActorStates, getEventPackages, getGamePlanningTemplates, getImagePresets, getInteractiveTellers, getRuleSystems } from '../../api'
 import { PRESET_RESOURCE_SCOPE } from '../../preset-ownership'
 import type { ActorStateModule, EventPackageModule, GamePlanningTemplate, ImagePreset, RuleSystemModule, Teller } from '../../types'
 import { cloneActorState, cloneEventPackage, cloneImagePreset, cloneRuleSystem, cloneStoryDirector, cloneTeller, EMPTY_ACTOR_STATES, EMPTY_EVENT_PACKAGES, EMPTY_IMAGE_PRESETS, EMPTY_RULE_SYSTEMS, EMPTY_STORY_DIRECTORS, EMPTY_TELLERS, type PresetDrafts } from './presetResources'
-import { presetResourceRevision } from './usePresetResourceAutosave'
+
+const presetResourceRevision = (value: { revision?: string }): string | undefined => value.revision
 
 /** 外部传入列表优先；未传入时加载用户级全局预设目录。 */
 export function usePresetResources({

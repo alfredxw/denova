@@ -27,7 +27,7 @@ import { LoreIndexSortArea, mergeIndexOrder, orderIndexEntries } from './LoreInd
 import { LoreIndexDisclosure } from './LoreIndexDisclosure'
 import { useLoreIndexDocument } from './use-lore-index-document'
 import { useLoreCategories } from './use-lore-categories'
-import { loreAutosaveDraft, loreAutosavePayload } from './use-lore-item-autosave'
+import { loreAutosaveDraft, loreAutosavePayload } from './use-lore-workspace'
 import { notifyLoreUpdated } from './events'
 
 export const LORE_INDEX_ID = '__lore_index__'

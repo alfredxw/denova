@@ -1,4 +1,4 @@
-const settings = {
+export default {
   'settings.updates.desktopManaged': 'Manage updates in the Denova desktop application.',
   'settings.updates.notes.thisUpgrade': 'This upgrade',
   'settings.updates.notes.availableTitle': 'Update to {{version}}',
@@ -41,7 +41,6 @@ const settings = {
   'settings.decision.fallback': 'Denova uses a language model if the decision is uncertain or the service fails. In Game, enabling media selection lets the main model focus on prose and state. Otherwise, the main model picks media when submitting the turn.',
   'settings.decision.incomplete': 'Choose an enabled decision model with an active connection. Denova uses the language model for now.',
   'settings.decision.invalidEndpoint': 'Enter a valid HTTP or HTTPS URL; put credentials in the separate API key field.',
-
   'settings.analytics.enabled': 'Share anonymous usage statistics',
   'settings.statistics.enabled': 'Enable local statistics',
   'settings.statistics.description': 'Track manuscript changes and model usage on this device. Turn off to stop tracking and hide Statistics across all projects. Existing records stay available when you turn it back on, including activity from saved stories.',
@@ -67,8 +66,7 @@ const settings = {
   'settings.search.clear': 'Clear search',
   'settings.search.empty': 'No matching settings',
   'settings.advanced.execution': 'Execution limits',
-
-  'settings.section.market': "Resource Center",
+  'settings.section.market': 'Resource Center',
   'settings.market.registryURL': 'Registry index URL',
   'settings.market.githubToken': 'GitHub token (optional)',
   'settings.market.githubTokenHint': 'Raise GitHub rate limits for downloads and update checks. Denova saves the token in user settings and sends it only to the GitHub API. Leave blank to use GITHUB_TOKEN or GH_TOKEN.',
@@ -497,5 +495,3 @@ const settings = {
   'settings.labs.developerMode': 'Developer Mode',
   'settings.labs.developerModeHint': 'Open the Trajectory workspace in Writing and Game and save full run records locally. Records may include sensitive project data. Trace retention settings control when Denova removes them.',
 } as const
-
-export default settings

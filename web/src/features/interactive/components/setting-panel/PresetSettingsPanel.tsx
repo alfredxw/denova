@@ -47,9 +47,9 @@ import { imagePresetDraftIsValid } from './ImagePresetEditor'
 import { PresetDirectorySidebar } from './PresetDirectorySidebar'
 import { buildPresetDirectorySections, presetDirectoryEntryId } from './preset-directory-sections'
 import { applyResourceDirectoryOrder, useResourceDirectoryOrder } from '@/components/resource-directory/use-resource-directory-order'
+import { useAutoSave } from '@/hooks/useAutoSave'
 import { usePresetDraftSync, usePresetResources } from './use-preset-resources'
 import { usePresetSelection } from './use-preset-selection'
-import { createPresetConflictResolver, usePresetResourceAutosave } from './usePresetResourceAutosave'
 import { currentPresetBuiltinOverridden, EMPTY_IMAGE_PRESETS, EMPTY_STORY_DIRECTORS, EMPTY_TELLERS, isPresetConfigResourceKind, makeActorStatePayload, makeEventPackagePayload, makeImagePresetPayload, makeRuleSystemPayload, makeStoryDirectorPayload, makeTellerPayload, newActorStateDraft, newEventPackageDraft, newImagePresetDraft, newRuleSystemDraft, newStoryDirectorDraft, newTellerDraft, presetEditorSubtitle, presetEditorTitle, presetResourceDraftSignature, PRESET_DELETE_COPY, type PresetDeleteTarget } from './presetResources'
 import type { ToolNavigationIntent } from '@/components/Chat/tool-navigation'
 import { NarrativePresetImportDialog } from './NarrativePresetImportDialog'
@@ -185,122 +185,106 @@ export function PresetSettingsPanel({
     setPresetConfigValid(true)
   }, [activeActorStateId, activeEventPackageId, activeRuleSystemId, activeStoryDirectorId, presetResourceKind])
 
-  const tellerAutosave = usePresetResourceAutosave<Teller, Partial<Teller>, Teller>({
+  const loadPresetLatest = <T extends { id: string; revision?: string }>(load: () => Promise<T[]>) =>
+    async (draft: T) => {
+      const latest = (await load()).find((item) => item.id === draft.id)
+      if (!latest) throw new Error(`Preset ${draft.id} no longer exists`)
+      if (!latest.revision) throw new Error(`Preset ${draft.id} has no content revision`)
+      return { value: latest, revision: latest.revision }
+    }
+
+  const tellerAutosave = useAutoSave<Teller, Partial<Teller>, Teller>({
     draft: tellerDraft,
     scopeKey: PRESET_RESOURCE_SCOPE,
     active: presetResourceKind === 'teller',
+    getRevision: (value) => value.revision,
     makePayload: makeTellerPayload,
     baselineFromSaved: (saved) => saved,
     signature: presetResourceDraftSignature,
     save: (id, payload, baseRevision) => updateInteractiveTeller(id, payload, baseRevision),
-    resolveConflict: createPresetConflictResolver(
-      getInteractiveTellers,
-      makeTellerPayload,
-      { resource: 'interactive_teller', scope: PRESET_RESOURCE_SCOPE },
-    ),
+    rebase: { kind: 'json', resource: 'interactive_teller', scope: PRESET_RESOURCE_SCOPE, loadLatest: loadPresetLatest(getInteractiveTellers) },
     onSaved: mergeSavedTeller,
     onAutoSaveError: (err) => reportPresetError('[teller-editor] Failed to autosave narrative style', t('editor.saveFailed'), err),
     onFlushError: (err) => console.warn('[teller-editor] Failed to autosave narrative style before selection change', err),
   })
 
-  const storyDirectorAutosave = usePresetResourceAutosave<
-    GamePlanningTemplate,
-    Partial<GamePlanningTemplate>,
-    GamePlanningTemplate
-  >({
+  const storyDirectorAutosave = useAutoSave<GamePlanningTemplate, Partial<GamePlanningTemplate>, GamePlanningTemplate>({
     draft: storyDirectorDraft,
     scopeKey: PRESET_RESOURCE_SCOPE,
     active: presetResourceKind === 'director',
     valid: presetConfigValid,
+    getRevision: (value) => value.revision,
     makePayload: makeStoryDirectorPayload,
     baselineFromSaved: (saved) => saved,
     signature: presetResourceDraftSignature,
     save: (id, payload, baseRevision) => updateGamePlanningTemplate(id, payload, baseRevision),
-    resolveConflict: createPresetConflictResolver(
-      getGamePlanningTemplates,
-      makeStoryDirectorPayload,
-      { resource: 'game_planning', scope: PRESET_RESOURCE_SCOPE },
-    ),
+    rebase: { kind: 'json', resource: 'game_planning', scope: PRESET_RESOURCE_SCOPE, loadLatest: loadPresetLatest(getGamePlanningTemplates) },
     onSaved: mergeSavedStoryDirector,
     onAutoSaveError: (err) => reportPresetError('[game-planning-editor] Failed to autosave Planning Template', t('editor.saveFailed'), err),
-    onFlushError: (err) => {
-      console.warn('[game-planning-editor] Failed to autosave Planning Template before selection change', err)
-    },
+    onFlushError: (err) => console.warn('[game-planning-editor] Failed to autosave Planning Template before selection change', err),
   })
 
   const imagePresetDraftValid = imagePresetDraftIsValid(imagePresetDraft)
 
-  const imagePresetAutosave = usePresetResourceAutosave<ImagePreset, Partial<ImagePreset>, ImagePreset>({
+  const imagePresetAutosave = useAutoSave<ImagePreset, Partial<ImagePreset>, ImagePreset>({
     draft: imagePresetDraft,
     scopeKey: PRESET_RESOURCE_SCOPE,
     active: presetResourceKind === 'image',
     valid: imagePresetDraftValid,
+    getRevision: (value) => value.revision,
     makePayload: makeImagePresetPayload,
     baselineFromSaved: (saved) => saved,
     signature: presetResourceDraftSignature,
     save: (id, payload, baseRevision) => updateImagePreset(id, payload, baseRevision),
-    resolveConflict: createPresetConflictResolver(
-      getImagePresets,
-      makeImagePresetPayload,
-      { resource: 'image_preset', scope: PRESET_RESOURCE_SCOPE },
-    ),
+    rebase: { kind: 'json', resource: 'image_preset', scope: PRESET_RESOURCE_SCOPE, loadLatest: loadPresetLatest(getImagePresets) },
     onSaved: mergeSavedImagePreset,
     onAutoSaveError: (err) => reportPresetError('[image-preset-editor] Failed to autosave image preset', t('editor.saveFailed'), err),
     onFlushError: (err) => console.warn('[image-preset-editor] Failed to autosave image preset before selection change', err),
   })
 
-  const eventPackageAutosave = usePresetResourceAutosave<EventPackageModule, Partial<EventPackageModule>, EventPackageModule>({
+  const eventPackageAutosave = useAutoSave<EventPackageModule, Partial<EventPackageModule>, EventPackageModule>({
     draft: eventPackageDraft,
     scopeKey: PRESET_RESOURCE_SCOPE,
     active: presetResourceKind === 'event',
     valid: presetConfigValid,
+    getRevision: (value) => value.revision,
     makePayload: makeEventPackagePayload,
     baselineFromSaved: (saved) => saved,
     signature: presetResourceDraftSignature,
     save: (id, payload, baseRevision) => updateEventPackage(id, payload, baseRevision),
-    resolveConflict: createPresetConflictResolver(
-      getEventPackages,
-      makeEventPackagePayload,
-      { resource: 'event_package', scope: PRESET_RESOURCE_SCOPE },
-    ),
+    rebase: { kind: 'json', resource: 'event_package', scope: PRESET_RESOURCE_SCOPE, loadLatest: loadPresetLatest(getEventPackages) },
     onSaved: mergeSavedEventPackage,
     onAutoSaveError: (err) => reportPresetError('[event-package-editor] Failed to autosave event package', t('editor.saveFailed'), err),
     onFlushError: (err) => console.warn('[event-package-editor] Failed to autosave event package before selection change', err),
   })
 
-  const ruleSystemAutosave = usePresetResourceAutosave<RuleSystemModule, Partial<RuleSystemModule>, RuleSystemModule>({
+  const ruleSystemAutosave = useAutoSave<RuleSystemModule, Partial<RuleSystemModule>, RuleSystemModule>({
     draft: ruleSystemDraft,
     scopeKey: PRESET_RESOURCE_SCOPE,
     active: presetResourceKind === 'rule',
     valid: presetConfigValid,
+    getRevision: (value) => value.revision,
     makePayload: makeRuleSystemPayload,
     baselineFromSaved: (saved) => saved,
     signature: presetResourceDraftSignature,
     save: (id, payload, baseRevision) => updateRuleSystem(id, payload, baseRevision),
-    resolveConflict: createPresetConflictResolver(
-      getRuleSystems,
-      makeRuleSystemPayload,
-      { resource: 'rule_system', scope: PRESET_RESOURCE_SCOPE },
-    ),
+    rebase: { kind: 'json', resource: 'rule_system', scope: PRESET_RESOURCE_SCOPE, loadLatest: loadPresetLatest(getRuleSystems) },
     onSaved: mergeSavedRuleSystem,
     onAutoSaveError: (err) => reportPresetError('[rule-system-editor] Failed to autosave TRPG rules', t('editor.saveFailed'), err),
     onFlushError: (err) => console.warn('[rule-system-editor] Failed to autosave TRPG rules before selection change', err),
   })
 
-  const actorStateAutosave = usePresetResourceAutosave<ActorStateModule, Partial<ActorStateModule>, ActorStateModule>({
+  const actorStateAutosave = useAutoSave<ActorStateModule, Partial<ActorStateModule>, ActorStateModule>({
     draft: actorStateDraft,
     scopeKey: PRESET_RESOURCE_SCOPE,
     active: presetResourceKind === 'actor-state',
     valid: presetConfigValid,
+    getRevision: (value) => value.revision,
     makePayload: makeActorStatePayload,
     baselineFromSaved: (saved) => saved,
     signature: presetResourceDraftSignature,
     save: (id, payload, baseRevision) => updateActorState(id, payload, baseRevision),
-    resolveConflict: createPresetConflictResolver(
-      getActorStates,
-      makeActorStatePayload,
-      { resource: 'actor_state', scope: PRESET_RESOURCE_SCOPE },
-    ),
+    rebase: { kind: 'json', resource: 'actor_state', scope: PRESET_RESOURCE_SCOPE, loadLatest: loadPresetLatest(getActorStates) },
     onSaved: mergeSavedActorState,
     onAutoSaveError: (err) => reportPresetError('[actor-state-editor] Failed to autosave actor state system', t('editor.saveFailed'), err),
     onFlushError: (err) => console.warn('[actor-state-editor] Failed to autosave actor state system before selection change', err),

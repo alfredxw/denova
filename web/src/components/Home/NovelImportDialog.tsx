@@ -189,7 +189,7 @@ export function NovelImportDialog({ open, novaDir, onOpenChange, onImported }: N
                   <div className="min-w-0 flex-1 truncate text-sm font-medium text-[var(--nova-text)]">{preview.title}</div>
                 </div>
                 <div className="flex flex-wrap items-center gap-2 text-[11px] text-[var(--nova-text-faint)]">
-                  <span>{t(preview.structure === 'sections' ? 'bookStructure.sectionCount' : 'novelImport.chapterCount', { count: preview.chapter_count })}</span>
+                  <span>{t(preview.structure === 'sections' ? 'bookStructure.sectionCount' : 'common.chapters', { count: preview.chapter_count })}</span>
                   <span>{t('novelImport.totalChars', { count: preview.total_chars.toLocaleString() })}</span>
                   <span>{t(`novelImport.strategy.${preview.split_strategy}`)}</span>
                 </div>

@@ -1,8 +1,7 @@
-const trajectory = {
+export default {
   'trajectory.title': 'Trajectory',
   'trajectory.copy.runId': 'Copy Run ID',
   'trajectory.copy.reference': 'Copy trajectory reference',
-  'trajectory.copy.success': 'Copied',
   'trajectory.copy.failed': 'Copy failed. Try again or select the Run ID to copy manually.',
   'trajectory.parentRun': 'Back to parent Run',
   'trajectory.children.title': 'Subagents ({{count}})',
@@ -56,7 +55,6 @@ const trajectory = {
   'trajectory.detailPlacement.inline': 'Inline',
   'trajectory.detailPlacement.side': 'Side',
   'trajectory.metric.total': 'Total',
-  'trajectory.metric.model': 'Model',
   'trajectory.metric.tools': 'Tools',
   'trajectory.metric.idle': 'Idle',
   'trajectory.metric.cache': 'Cache hit',
@@ -68,13 +66,11 @@ const trajectory = {
   'trajectory.timeline.mode.duration': 'Compress idle',
   'trajectory.timeline.mode.sequence': 'Equal steps',
   'trajectory.timeline.clearRange': 'Clear range',
-  'trajectory.timeline.resetZoom': 'Reset zoom',
   'trajectory.timeline.zoomHint': 'Wheel to zoom · right-drag to pan',
   'trajectory.timeline.empty': 'No timed records to display',
   'trajectory.timeline.duration': 'Duration {{duration}}',
   'trajectory.timeline.steps': '{{count}} steps',
   'trajectory.lane.input': 'Input',
-  'trajectory.lane.model': 'Model',
   'trajectory.lane.tools': 'Tools',
   'trajectory.records.title': 'Model-visible records',
   'trajectory.records.unavailable': 'Content was not captured for this run',
@@ -131,7 +127,6 @@ const trajectory = {
   'trajectory.ledger.rangeFocus': '{{count}} records overlap this range; their call-chain parents remain visible.',
   'trajectory.ledger.noMatches': 'No matching trajectory records',
   'trajectory.filter.all': 'All',
-  'trajectory.filter.model': 'Model',
   'trajectory.filter.tools': 'Tools',
   'trajectory.filter.context': 'Context',
   'trajectory.filter.errors': 'Errors',
@@ -192,5 +187,3 @@ const trajectory = {
   'trajectory.field.tools': 'Tools',
   'trajectory.field.tokens': 'Tokens',
 } as const
-
-export default trajectory

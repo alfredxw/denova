@@ -432,7 +432,7 @@ export function WorkbenchShell({
       sidebarLabel={t('workbench.sidebar.label')}
       settingsLabel={t('workbench.activity.settings')}
       settingsActive={settingsOpen}
-      toggleLabel={activityBarExpanded ? t('workbench.activity.toggleCollapse') : t('workbench.activity.toggleExpand')}
+      toggleLabel={activityBarExpanded ? t('workbench.activity.toggleCollapse') : t('common.expand')}
       resizeLabel={t('layout.resize.activityBar')}
       maxWidth={activityBarSizing.maxWidth}
       currentWidth={activityBarSizing.width}

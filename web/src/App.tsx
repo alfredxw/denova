@@ -59,8 +59,8 @@ import {
 import {
   AUTOSAVE_CONFLICT_PRESERVED_EVENT,
   type AutosaveConflictPreservedDetail,
-} from '@/lib/autosave/rebase-with-recovery'
-import { flushRegisteredDirtyDrafts } from '@/lib/autosave/dirty-draft-guard'
+} from '@/lib/three-way-rebase'
+import { flushRegisteredDirtyDrafts } from '@/hooks/useAutoSave'
 import { useWorkbenchNotice } from '@/features/notices/use-workbench-notice'
 import { LORE_UPDATED_EVENT, notifyLoreUpdated, type LoreUpdatedDetail } from '@/features/lore/events'
 import type { AgentChatConversationState } from '@/features/agent-chat/AgentChatConversationTab'

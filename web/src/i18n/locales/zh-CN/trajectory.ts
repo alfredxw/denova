@@ -1,8 +1,7 @@
-const trajectory = {
+export default {
   'trajectory.title': '轨迹',
   'trajectory.copy.runId': '复制 Run ID',
   'trajectory.copy.reference': '复制轨迹引用',
-  'trajectory.copy.success': '已复制',
   'trajectory.copy.failed': '复制失败，请重试或手动选择 Run ID 复制。',
   'trajectory.parentRun': '返回父 Run',
   'trajectory.children.title': '子 Agent（{{count}}）',
@@ -56,7 +55,6 @@ const trajectory = {
   'trajectory.detailPlacement.inline': '行内',
   'trajectory.detailPlacement.side': '侧栏',
   'trajectory.metric.total': '总耗时',
-  'trajectory.metric.model': '模型',
   'trajectory.metric.tools': '工具',
   'trajectory.metric.idle': '空闲',
   'trajectory.metric.cache': '缓存命中',
@@ -68,13 +66,11 @@ const trajectory = {
   'trajectory.timeline.mode.duration': '压缩空闲',
   'trajectory.timeline.mode.sequence': '等宽步骤',
   'trajectory.timeline.clearRange': '清除区间',
-  'trajectory.timeline.resetZoom': '重置缩放',
   'trajectory.timeline.zoomHint': '滚轮缩放 · 右键拖动平移',
   'trajectory.timeline.empty': '没有可展示的耗时记录',
   'trajectory.timeline.duration': '耗时 {{duration}}',
   'trajectory.timeline.steps': '{{count}} 步',
   'trajectory.lane.input': '输入',
-  'trajectory.lane.model': '模型',
   'trajectory.lane.tools': '工具',
   'trajectory.records.title': '模型可见记录',
   'trajectory.records.unavailable': '这次运行没有采集内容',
@@ -131,7 +127,6 @@ const trajectory = {
   'trajectory.ledger.rangeFocus': '时间区间内有 {{count}} 条记录；调用链父级会一并保留。',
   'trajectory.ledger.noMatches': '没有匹配的轨迹记录',
   'trajectory.filter.all': '全部',
-  'trajectory.filter.model': '模型',
   'trajectory.filter.tools': '工具',
   'trajectory.filter.context': '上下文',
   'trajectory.filter.errors': '错误',
@@ -192,5 +187,3 @@ const trajectory = {
   'trajectory.field.tools': '工具数',
   'trajectory.field.tokens': 'Tokens',
 } as const
-
-export default trajectory

@@ -12,10 +12,10 @@ import { ResourceWorkspace, useResponsiveAgentOpen } from '@/components/layout/r
 import { FeaturePageShell } from '@/components/layout/feature-page-shell'
 import { SidebarVisibilityToggle } from '@/components/layout/sidebar-visibility-toggle'
 import { Button } from '@/components/ui/button'
-import { useResourceAutosave } from '@/hooks/use-resource-autosave'
+import { useAutoSave } from '@/hooks/useAutoSave'
 import { deleteSkillDocument, getSkillDocument, getSkillFileDocument, getSkills, saveSkillDocument, saveSkillFileDocument, skillCatalogTargetKey } from '@/lib/api'
-import { isRevisionConflict, saveWithRevisionRecovery } from '@/lib/revision-conflict'
-import { rebaseTextWithRecovery } from '@/lib/autosave/rebase-with-recovery'
+import { saveWithRevisionRecovery } from '@/lib/revision-conflict'
+import { rebaseTextWithRecovery } from '@/lib/three-way-rebase'
 import type { SkillCatalogTarget, SkillDocument, SkillFileDocument, SkillInstallResult, SkillScope, SkillSnapshot, SkillSummary } from '@/lib/api'
 import { SkillConfigPanel, type SkillConfigPanelHandle } from './SkillConfigPanel'
 import { SkillCreatePanel } from './SkillCreatePanel'
@@ -141,11 +141,18 @@ export function SkillsView({ target, toolNavigationIntent }: SkillsViewProps) {
     return skillContentDraft(document, selectedFilePath, fileDraft, fileDocument.revision)
   }, [document, draft, editingEntryFile, fileDocument, fileDraft, mode, selectedFilePath])
 
-  const contentAutosave = useResourceAutosave<SkillContentAutosaveDraft, SkillContentAutosaveDraft, SkillContentAutosaveSaved>({
+  const baselineDraft = useMemo<SkillContentAutosaveDraft | null>(() => {
+    if (!document) return null
+    if (editingEntryFile) return skillContentDraft(document, skillEntryFile, document.content)
+    if (!fileDocument) return null
+    return skillContentDraft(document, selectedFilePath, fileDocument.content, fileDocument.revision)
+  }, [document, editingEntryFile, fileDocument, selectedFilePath])
+
+  const contentAutosave = useAutoSave<SkillContentAutosaveDraft, SkillContentAutosaveDraft, SkillContentAutosaveSaved>({
     draft: autosaveDraft,
+    baseline: baselineDraft,
     active: Boolean(autosaveDraft && activeEditable && !fileLoading),
     scopeKey: `${targetKey}\u0000${autosaveDraft?.id || selectedKey || ''}`,
-    makePayload: (value) => value,
     baselineFromSaved: (saved) => saved,
     signature: skillContentSignature,
     save: async (_id, payload, baseRevision) => {
@@ -156,44 +163,16 @@ export function SkillsView({ target, toolNavigationIntent }: SkillsViewProps) {
       const saved = await saveSkillFileDocument(catalogTarget, payload.scope, payload.name, payload.path, payload.content, baseRevision)
       return { ...payload, updated_at: saved.revision, fileDocument: saved }
     },
-    resolveConflict: async ({ error: saveError, baseline, draft: submitted }) => {
-      if (!isRevisionConflict(saveError)) return null
-      if (submitted.path === skillEntryFile) {
-        const latest = await getSkillDocument(catalogTarget, submitted.scope, submitted.name)
-        const content = await rebaseTextWithRecovery({
-          resource: 'skill_document',
-          scope: `${targetKey}:${submitted.scope}`,
-          id: submitted.id,
-          baseline: { revision: baseline?.updated_at, value: baseline?.content ?? latest.content },
-          local: { revision: baseline?.updated_at, value: submitted.content },
-          external: { revision: latest.revision, value: latest.content },
-        })
-        return {
-          payload: {
-            ...submitted,
-            content,
-            updated_at: latest.revision,
-          },
-          baseRevision: latest.revision,
-        }
-      }
-      const latest = await getSkillFileDocument(catalogTarget, submitted.scope, submitted.name, submitted.path)
-      const content = await rebaseTextWithRecovery({
-        resource: 'skill_file',
-        scope: `${targetKey}:${submitted.scope}`,
-        id: submitted.id,
-        baseline: { revision: baseline?.updated_at, value: baseline?.content ?? latest.content },
-        local: { revision: baseline?.updated_at, value: submitted.content },
-        external: { revision: latest.revision, value: latest.content },
-      })
-      return {
-        payload: {
-          ...submitted,
-          content,
-          updated_at: latest.revision,
-        },
-        baseRevision: latest.revision,
-      }
+    rebase: {
+      kind: 'text',
+      resource: editingEntryFile ? 'skill_document' : 'skill_file',
+      scope: (submitted) => `${targetKey}:${submitted.scope}`,
+      loadLatest: async (submitted) => {
+        const latest = submitted.path === skillEntryFile
+          ? await getSkillDocument(catalogTarget, submitted.scope, submitted.name)
+          : await getSkillFileDocument(catalogTarget, submitted.scope, submitted.name, submitted.path)
+        return { value: { ...submitted, content: latest.content, updated_at: latest.revision }, revision: latest.revision }
+      },
     },
     onSaved: (saved, _mode, submitted) => {
       if (saved.document) {
@@ -218,17 +197,6 @@ export function SkillsView({ target, toolNavigationIntent }: SkillsViewProps) {
       notifySkillsUpdated()
     },
   })
-
-  const baselineDraft = useMemo<SkillContentAutosaveDraft | null>(() => {
-    if (!document) return null
-    if (editingEntryFile) return skillContentDraft(document, skillEntryFile, document.content)
-    if (!fileDocument) return null
-    return skillContentDraft(document, selectedFilePath, fileDocument.content, fileDocument.revision)
-  }, [document, editingEntryFile, fileDocument, selectedFilePath])
-
-  useEffect(() => {
-    contentAutosave.resetBaseline(baselineDraft)
-  }, [baselineDraft, contentAutosave.resetBaseline])
 
   const flushContentAutosave = useCallback(async (force = false) => {
     try {

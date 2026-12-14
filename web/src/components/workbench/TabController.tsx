@@ -228,7 +228,7 @@ export function TabController({
               <DropdownMenuItem disabled={activeIndex === tabs.length - 1 || !!tabs[activeIndex + 1]?.pinned !== !!activeTab.pinned} onSelect={() => onMoveTab(activeTabKey!, tabKey(tabs[activeIndex + 1]))}><ArrowRight />{t('tab.moveRight')}</DropdownMenuItem>
             </DropdownMenuGroup>
             <DropdownMenuSeparator />
-            <DropdownMenuGroup><DropdownMenuItem onSelect={() => onCloseTab(activeTab)}><X />{t('tab.closeCurrent')}</DropdownMenuItem></DropdownMenuGroup>
+            <DropdownMenuGroup><DropdownMenuItem onSelect={() => onCloseTab(activeTab)}><X />{t('common.close')}</DropdownMenuItem></DropdownMenuGroup>
           </DropdownMenuContent>
         </DropdownMenu>
       )}>
@@ -319,7 +319,7 @@ export function TabController({
                         </>
                       ) : null}
                       <ContextMenuItem onSelect={() => onCloseTab(tab)}>
-                        {t('tab.closeCurrent')}
+                        {t('common.close')}
                       </ContextMenuItem>
                     </ContextMenuContent>
                   </ContextMenu>

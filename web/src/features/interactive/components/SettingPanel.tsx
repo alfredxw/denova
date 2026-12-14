@@ -6,9 +6,9 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ComponentProps 
 import { BookMarked, Bot, Database, LayoutGrid, SlidersHorizontal, Sparkles, Trash2 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { toast } from '@/lib/toast'
-import { APIError, deleteProjectLoreItem, getProjectLoreItems, loreImageURL, readOptionalProjectFile, readProjectFile, type LoreItem } from '@/lib/api'
-import { rebaseJSONValue, rebaseText } from '@/lib/three-way-rebase'
-import { rebaseJSONWithRecovery, rebaseTextWithRecovery } from '@/lib/autosave/rebase-with-recovery'
+import { APIError, deleteProjectLoreItem, getProjectLoreItems, loreImageURL, readOptionalProjectFile, readProjectFile, saveProjectFile, updateProjectLoreItem, type LoreItem, type LoreItemInput } from '@/lib/api'
+import { rebaseJSONValue, rebaseJSONWithRecovery, rebaseText, rebaseTextWithRecovery } from '@/lib/three-way-rebase'
+import { useAutoSave } from '@/hooks/useAutoSave'
 import { Button } from '@/components/ui/button'
 import { ConfigManagerChat } from '@/components/Chat/ConfigManagerChat'
 import { ConfigManagerToggle } from '@/components/Chat/ConfigManagerToggle'
@@ -34,10 +34,9 @@ import { loreImportanceLabel, loreLoadModeLabel, loreTypeLabel } from '@/feature
 import { LoreClassificationDialog } from './LoreClassificationDialog'
 import { presetIconActionClassName as iconActionClassName } from './preset-config/editor-styles'
 import { PresetSettingsPanel } from './setting-panel/PresetSettingsPanel'
-import { loreAutosaveDraft, useLoreItemAutosave, type LoreAutosaveDraft } from '@/features/lore/use-lore-item-autosave'
+import { loreAutosaveDraft, loreAutosavePayload, loreResourceSignature, type LoreAutosaveDraft } from '@/features/lore/use-lore-workspace'
 import { hasLoreProtagonistTag } from '@/features/lore/tags'
 import { LORE_UPDATED_EVENT, notifyLoreUpdated, type LoreUpdatedDetail } from '@/features/lore/events'
-import { useProjectFileAutosave } from './setting-panel/use-project-file-autosave'
 import { EMPTY_IMAGE_PRESETS, EMPTY_STORY_DIRECTORS, EMPTY_TELLERS } from './setting-panel/presetResources'
 import { sectionItems, type KnowledgeSection } from '@/features/lore/knowledge-sections'
 import { EMPTY_LORE_FILTERS, filterLoreItems, type LoreFilters } from '@/features/lore/lore-filters'
@@ -186,17 +185,34 @@ function LoreSettingPanel({
     if (draft?.enabled === false || draft?.load_mode !== 'resident') return persistedBytes
     return persistedBytes + UTF8_ENCODER.encode((draft.content || '').trim()).length
   }, [draft, items])
-  const loreAutosave = useLoreItemAutosave({
-    draft,
-    tagDraft,
+  const loreAutosaveDraftValue = useMemo<LoreAutosaveDraft | null>(
+    () => (draft ? { ...draft, tag_draft: tagDraft } : null),
+    [draft, tagDraft],
+  )
+  const loreAutosave = useAutoSave<LoreAutosaveDraft, LoreItemInput, LoreItem>({
+    draft: loreAutosaveDraftValue,
     baseline: selectedLoreBaseline,
     active: activeMode === 'lore'
       && Boolean(draft)
       && activeId !== LORE_OVERVIEW_ID
       && activeId !== CREATOR_ENTRY_ID
       && activeId !== INTERACTIVE_OPENING_PRESET_ENTRY_ID,
-    projectId,
-    onSaved: (item, submitted) => {
+    scopeKey: projectId,
+    makePayload: loreAutosavePayload,
+    baselineFromSaved: (saved) => loreAutosaveDraft(saved),
+    signature: loreResourceSignature,
+    save: (id, payload, baseRevision) => updateProjectLoreItem(projectId, id, payload, baseRevision),
+    rebase: {
+      kind: 'json',
+      resource: 'lore_item',
+      scope: projectId,
+      loadLatest: async (submitted) => {
+        const latest = (await getProjectLoreItems(projectId)).find((item) => item.id === submitted.id)
+        if (!latest) throw new Error(`Lore item ${submitted.id} no longer exists`)
+        return { value: loreAutosaveDraft(latest), revision: latest.updated_at }
+      },
+    },
+    onSaved: (item, _mode, submitted) => {
       setItems((current) => current.map((entry) => entry.id === item.id ? item : entry))
       const currentDraft = loreDraftRef.current
       const savedBaseline = loreAutosaveDraft(item)
@@ -215,14 +231,33 @@ function LoreSettingPanel({
     },
   })
 
-  const creatorAutosave = useProjectFileAutosave({
-    projectId,
-    path: CREATOR_PATH,
-    content: creatorContent,
-    revision: creatorRevision,
-    fileProjectId: creatorProjectId,
+  type ProjectFileDraft = { id: string; content: string; project_id: string; updated_at?: string }
+  const projectFileSig = (file: Partial<ProjectFileDraft>) => JSON.stringify({ content: file.content || '', project_id: file.project_id || '' })
+  const saveConfigFile = (path: string) => async (_id: string, file: ProjectFileDraft, baseRevision?: string) => {
+    const saved = await saveProjectFile(file.project_id, path, file.content, baseRevision || '')
+    return { ...file, project_id: saved.project_id, updated_at: saved.revision || '' }
+  }
+  const projectFileRebase = (path: string) => ({
+    kind: 'text' as const,
+    resource: 'project_file',
+    scope: (submitted: ProjectFileDraft) => submitted.project_id,
+    loadLatest: async (submitted: ProjectFileDraft) => {
+      const latest = await readProjectFile(submitted.project_id, path)
+      return { value: { ...submitted, content: latest.content || '', project_id: latest.project_id, updated_at: latest.revision || '' }, revision: latest.revision || '' }
+    },
+  })
+
+  const creatorAutosave = useAutoSave<ProjectFileDraft>({
+    draft: projectId && creatorProjectId === projectId && creatorRevision
+      ? { id: CREATOR_PATH, content: creatorContent, project_id: projectId, updated_at: creatorRevision }
+      : null,
     active: isCreatorActive,
-    onSaved: (saved, submitted) => {
+    scopeKey: projectId,
+    baselineFromSaved: (saved) => saved,
+    signature: projectFileSig,
+    save: saveConfigFile(CREATOR_PATH),
+    rebase: projectFileRebase(CREATOR_PATH),
+    onSaved: (saved, _mode, submitted) => {
       if (saved.project_id !== projectId) return
       creatorBaselineContentRef.current = saved.content
       creatorBaselineRevisionRef.current = saved.updated_at || ''
@@ -235,14 +270,18 @@ function LoreSettingPanel({
     },
   })
 
-  const openingPresetAutosave = useProjectFileAutosave({
-    projectId,
-    path: INTERACTIVE_OPENING_PRESET_PATH,
-    content: serializeBookOpeningPresets(openingPresets),
-    revision: openingPresetRevision,
-    fileProjectId: openingPresetProjectId,
+  const openingPresetContent = serializeBookOpeningPresets(openingPresets)
+  const openingPresetAutosave = useAutoSave<ProjectFileDraft>({
+    draft: projectId && openingPresetProjectId === projectId && openingPresetRevision
+      ? { id: INTERACTIVE_OPENING_PRESET_PATH, content: openingPresetContent, project_id: projectId, updated_at: openingPresetRevision }
+      : null,
     active: activeMode === 'lore' && activeId === INTERACTIVE_OPENING_PRESET_ENTRY_ID,
-    onSaved: (saved, submitted) => {
+    scopeKey: projectId,
+    baselineFromSaved: (saved) => saved,
+    signature: projectFileSig,
+    save: saveConfigFile(INTERACTIVE_OPENING_PRESET_PATH),
+    rebase: projectFileRebase(INTERACTIVE_OPENING_PRESET_PATH),
+    onSaved: (saved, _mode, submitted) => {
       if (saved.project_id !== projectId) return
       openingPresetBaselineContentRef.current = saved.content
       openingPresetBaselineRevisionRef.current = saved.updated_at || ''

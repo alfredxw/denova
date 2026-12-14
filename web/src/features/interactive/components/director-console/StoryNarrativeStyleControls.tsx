@@ -14,7 +14,7 @@ import { Input } from '@/components/ui/input'
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
-import { createSaveLane, type SaveLane } from '@/lib/autosave/save-lane'
+import { createAutoSaveQueue, type AutoSaveQueue } from '@/hooks/useAutoSave'
 import { errorMessage } from '@/lib/error-diagnostics'
 import { toast } from '@/lib/toast'
 import { createInteractiveTeller } from '../../api'
@@ -39,7 +39,7 @@ function NarrativeStyleControls({ story, tellers, teller, onUpdate, onOpenPreset
   const { t } = useTranslation()
   const [slots, setSlots] = useState(story?.narrative_style_overrides?.slots ?? {})
   const slotsRef = useRef(slots)
-  const laneRef = useRef<SaveLane<StoryNarrativeStyleOverrides['slots']> | null>(null)
+  const laneRef = useRef<AutoSaveQueue<StoryNarrativeStyleOverrides['slots']> | null>(null)
   const [status, setStatus] = useState<AutosaveStatus>('saved')
   const [search, setSearch] = useState('')
   const [onlyEnabled, setOnlyEnabled] = useState(false)
@@ -60,7 +60,7 @@ function NarrativeStyleControls({ story, tellers, teller, onUpdate, onOpenPreset
     if (!story || !teller || !onUpdate) return
     // The lane owns its original story callback. Leaving this panel flushes edits
     // to that story; it must never retarget pending work to the newly selected one.
-    const lane = createSaveLane<StoryNarrativeStyleOverrides['slots']>({
+    const lane = createAutoSaveQueue<StoryNarrativeStyleOverrides['slots']>({
       delayMs: 500,
       save: async ({ value }) => { await onUpdate({ narrative_style_overrides: { style_id: teller.id, slots: value } }) },
       onError: (_, error) => reportError(error),

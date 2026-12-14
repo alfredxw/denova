@@ -51,7 +51,7 @@ export function RemoteAccessGate({ children }: { children: ReactNode }) {
       <main data-nova-app-shell="true" className="flex min-h-dvh items-center justify-center bg-background p-4 text-foreground">
         <div className="flex w-full max-w-sm flex-col gap-4">
           <InlineErrorNotice title={t('remoteAccess.connectionFailed')} message={authentication.error.message} />
-          <Button onClick={() => void authentication.refetch()} disabled={authentication.isFetching}>{t('remoteAccess.retry')}</Button>
+          <Button onClick={() => void authentication.refetch()} disabled={authentication.isFetching}>{t('common.retry')}</Button>
         </div>
       </main>
     )

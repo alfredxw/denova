@@ -1,14 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { toast } from '@/lib/toast'
 import { useTranslation } from 'react-i18next'
+import { normalizeEditorText } from '@/components/Editor/editorDocument'
 import type { EditorFlushHandler } from '@/components/Editor/useEditorDraftPersistence'
+import { useAutoSave } from '@/hooks/useAutoSave'
 import {
   deleteProjectLoreItem,
   getProjectLoreItems,
+  updateProjectLoreItem,
   type LoreItem,
+  type LoreItemInput,
 } from '@/lib/api'
-import { rebaseJSONValue } from '@/lib/three-way-rebase'
-import { rebaseJSONWithRecovery } from '@/lib/autosave/rebase-with-recovery'
+import { rebaseJSONValue, rebaseJSONWithRecovery } from '@/lib/three-way-rebase'
 import type { DocumentReviewSnapshot } from '@/components/Editor/documentReviewAnchors'
 import { firstVisibleLoreItemId } from './knowledge-sections'
 import {
@@ -16,11 +19,30 @@ import {
   notifyLoreUpdated,
   type LoreUpdatedDetail,
 } from './events'
-import {
-  loreAutosaveDraft,
-  useLoreItemAutosave,
-  type LoreAutosaveDraft,
-} from './use-lore-item-autosave'
+import { splitLoreTags } from './tags'
+
+export interface LoreAutosaveDraft extends LoreItem {
+  tag_draft: string
+}
+
+export function loreAutosavePayload(draft: LoreAutosaveDraft): LoreItemInput {
+  const { tag_draft: tagDraft, created_at: _c, updated_at: _u, provenance: _p, image: _i, materials: _m, resolved_materials: _rm, ...item } = draft
+  return { ...item, content: normalizeEditorText(item.content || '').trimEnd(), tags: splitLoreTags(tagDraft) }
+}
+
+/** Matches the rich Markdown editor's canonical text so format-only updates never look user-authored. */
+export function loreAutosaveDraft(item: LoreItem): LoreAutosaveDraft {
+  return { ...item, content: normalizeEditorText(item.content || ''), tags: [...(item.tags || [])], tag_draft: (item.tags || []).join('，') }
+}
+
+export function loreResourceSignature(value: Partial<LoreAutosaveDraft> | Partial<LoreItem>) {
+  const { tag_draft: tagDraft, created_at: _c, updated_at: _u, provenance: _p, image: _i, materials: _m, resolved_materials: _rm, ...item } = value as Partial<LoreAutosaveDraft>
+  return JSON.stringify({
+    ...item,
+    content: typeof item.content === 'string' ? normalizeEditorText(item.content) : item.content,
+    tags: tagDraft === undefined ? item.tags || [] : splitLoreTags(tagDraft),
+  })
+}
 
 const SELECTION_STORAGE_PREFIX = 'nova.lore.project.selection:'
 let loreWorkspaceSourceSequence = 0
@@ -178,13 +200,30 @@ export function useLoreWorkspace({
     [applyCanonicalItems, projectId],
   )
 
-  const autosave = useLoreItemAutosave({
-    draft,
-    tagDraft,
+  const autosaveDraft = useMemo<LoreAutosaveDraft | null>(
+    () => (draft ? { ...draft, tag_draft: tagDraft } : null),
+    [draft, tagDraft],
+  )
+  const autosave = useAutoSave<LoreAutosaveDraft, LoreItemInput, LoreItem>({
+    draft: autosaveDraft,
     baseline,
     active: Boolean(projectId && draft),
-    projectId,
-    onSaved: (saved, submitted) => {
+    scopeKey: projectId,
+    makePayload: loreAutosavePayload,
+    baselineFromSaved: (saved) => loreAutosaveDraft(saved),
+    signature: loreResourceSignature,
+    save: (id, payload, baseRevision) => updateProjectLoreItem(projectId, id, payload, baseRevision),
+    rebase: {
+      kind: 'json',
+      resource: 'lore_item',
+      scope: projectId,
+      loadLatest: async (submitted) => {
+        const latest = (await getProjectLoreItems(projectId)).find((item) => item.id === submitted.id)
+        if (!latest) throw new Error(`Lore item ${submitted.id} no longer exists`)
+        return { value: loreAutosaveDraft(latest), revision: latest.updated_at }
+      },
+    },
+    onSaved: (saved, _mode, submitted) => {
       const savedBaseline = loreAutosaveDraft(saved)
       const current = draftRef.current
       const local =

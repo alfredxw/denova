@@ -49,7 +49,7 @@ export function EditorPersistenceNotices({
             <div className="mt-0.5 text-[var(--nova-text-faint)]">{t('editor.externalConflict.description')}</div>
             {visibleConflict.recoveryID ? (
               <div className="mt-0.5 font-mono text-[10px] text-[var(--nova-text-faint)]">
-                {t('editor.externalConflict.recovery', { id: visibleConflict.recoveryID })}
+                {t('common.autosave.conflictPreservedDetail', { id: visibleConflict.recoveryID })}
               </div>
             ) : null}
           </div>

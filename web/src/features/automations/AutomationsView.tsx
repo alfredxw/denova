@@ -22,6 +22,7 @@ import {
   getAutomationCatalog,
   markAutomationInboxItemRead,
   startAutomationRun,
+  updateAutomation,
   createAgentCommandID,
   type AutomationInboxItem,
   type AutomationRunRecord,
@@ -47,7 +48,10 @@ import {
   consumeAutomationNavigation,
   type AutomationNavigationTarget,
 } from './automation-navigation'
+import { useAutoSave } from '@/hooks/useAutoSave'
 import {
+  automationTaskDraftSignature,
+  automationTaskUpdate,
   cloneAutomationTask,
   defaultAutomationTarget,
   newAutomationTask,
@@ -55,7 +59,6 @@ import {
   normalizeAutomationTaskShape,
   upsertAutomationTask,
 } from './automation-task-draft'
-import { useAutomationAutosave } from './use-automation-autosave'
 import { buildAutomationModelProfileOptions, inheritedAutomationModelProfileLabel } from './automation-model-profiles'
 import {
   automationProjectOptions,
@@ -238,30 +241,57 @@ export function AutomationsView({
     [draftProject?.type, effectiveSettings, projectType, t],
   )
 
-  const automationAutosave = useAutomationAutosave({
-    activeId,
-    creating,
-    draft,
-    tasks,
-    fallbackTarget: draft.target?.kind ? draft.target : unassignedProjectTarget,
-    onSaved: (saved, _submitted, submittedIsCurrent) => {
+  const automationBaseline = useMemo(() => {
+    if (!activeId || creating) return null
+    const base = tasks.find((task) => automationTaskKey(task) === activeId) ?? draftRef.current
+    return { ...base, id: activeId }
+  }, [activeId, creating, tasks])
+  const automationDraft = useMemo(
+    () => (activeId && !creating ? { ...draft, id: activeId } : null),
+    [activeId, creating, draft],
+  )
+  const automationAutosave = useAutoSave<AutomationTask & { id: string }, ReturnType<typeof automationTaskUpdate>, AutomationTask>({
+    draft: automationDraft,
+    baseline: automationBaseline,
+    active: Boolean(activeId && !creating),
+    scopeKey: activeId,
+    delayMs: 600,
+    makePayload: automationTaskUpdate,
+    signature: (value) => automationTaskDraftSignature(value as AutomationTask),
+    baselineFromSaved: (saved) => ({ ...saved, id: activeId }),
+    save: async (id, payload) => {
+      const saved = await updateAutomation(id, payload)
+      const target = draftRef.current.target?.kind ? draftRef.current.target : unassignedProjectTarget
+      return normalizeAutomationTaskShape(saved, target)
+    },
+    onSaved: (saved, _mode, submitted) => {
       setTasks((current) => upsertAutomationTask(current, saved))
-      if (submittedIsCurrent) {
+      if (automationTaskDraftSignature(draftRef.current) === automationTaskDraftSignature(submitted)) {
         const nextDraft = cloneAutomationTask(saved, unassignedProjectTarget)
         draftRef.current = nextDraft
         setDraft(nextDraft)
         draftDirtyRef.current = false
       }
     },
-    onError: (cause) => {
+    onAutoSaveError: (cause) => {
       console.error('[automations] failed to autosave task configuration', cause)
       setError(cause instanceof Error ? cause.message : String(cause))
     },
   })
-  const flushAutomationAutosave = useCallback(() => {
+  const flushAutomationAutosave = useCallback(async () => {
     setError(null)
-    return automationAutosave.flush()
-  }, [automationAutosave.flush])
+    if (!activeIdRef.current || creatingRef.current) return true
+    try {
+      const pending = automationAutosave.flushPending()
+      if (pending) await pending
+      else if (automationAutosave.status === 'error') await automationAutosave.saveNow('manual')
+      return true
+    } catch (cause) {
+      console.error('[automations] failed to autosave task configuration', cause)
+      setError(cause instanceof Error ? cause.message : String(cause))
+      return false
+    }
+  }, [automationAutosave.flushPending, automationAutosave.saveNow, automationAutosave.status])
 
   const selectTask = async (task: AutomationTask) => {
     if (!(await flushAutomationAutosave())) return

@@ -1,4 +1,4 @@
-import { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useState } from 'react'
+import { forwardRef, useCallback, useImperativeHandle, useMemo, useState } from 'react'
 import { Bot, FileCode2, Loader2, Settings2, Tags, Trash2 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { InlineErrorNotice } from '@/components/common/inline-error-notice'
@@ -6,11 +6,11 @@ import { AutosaveStatusIndicator } from '@/components/forms/autosave-status'
 import { FormSectionHeader } from '@/components/forms/form-section-header'
 import { Button } from '@/components/ui/button'
 import type { VisibleAgentKey } from '@/features/agents/agent-registry'
-import { useResourceAutosave } from '@/hooks/use-resource-autosave'
+import { useAutoSave } from '@/hooks/useAutoSave'
 import { getSkillDocument, saveSkillDocument } from '@/lib/api'
 import { skillCatalogTargetKey, type SkillCatalogTarget, type SkillDocument, type SkillScope, type SkillScopeInfo } from '@/lib/api'
-import { isRevisionConflict, saveWithRevisionRecovery } from '@/lib/revision-conflict'
-import { rebaseTextWithRecovery } from '@/lib/autosave/rebase-with-recovery'
+import { saveWithRevisionRecovery } from '@/lib/revision-conflict'
+import { rebaseTextWithRecovery } from '@/lib/three-way-rebase'
 import { SkillAgentSelector, SkillClassificationFields } from './skill-form-fields'
 import { SkillIdentityFields } from './SkillIdentityFields'
 import { isValidSkillName, parseAgentKeys, skillFilePath, updateSkillConfigContent } from './skill-utils'
@@ -84,52 +84,35 @@ export const SkillConfigPanel = forwardRef<SkillConfigPanelHandle, SkillConfigPa
     content: configContent,
   }), [configContent, document.name, document.revision, document.scope])
 
-  const configAutosave = useResourceAutosave<SkillConfigAutosaveDraft, SkillConfigAutosaveDraft, SkillConfigAutosaveSaved>({
+  const configBaseline = useMemo<SkillConfigAutosaveDraft>(() => ({
+    id: `${document.scope}:${document.name}:config`,
+    updated_at: document.revision,
+    content,
+  }), [content, document.name, document.revision, document.scope])
+
+  const configAutosave = useAutoSave<SkillConfigAutosaveDraft, SkillConfigAutosaveDraft, SkillConfigAutosaveSaved>({
     draft: configDraft,
+    baseline: configBaseline,
     active: document.editable && !identityChanged,
     scopeKey: `${skillCatalogTargetKey(target)}\u0000${configDraft.id}`,
     valid: Boolean(trimmedDescription),
-    makePayload: (value) => value,
-    baselineFromSaved: (saved, submitted) => ({
-      ...submitted,
-      content: saved.content,
-      updated_at: saved.updated_at,
-    }),
+    baselineFromSaved: (saved, submitted) => ({ ...submitted, content: saved.content, updated_at: saved.updated_at }),
     signature: configSignature,
     save: async (_id, payload, baseRevision) => {
       const saved = await saveSkillDocument(target, document.scope, document.name, payload.content, undefined, baseRevision)
       return { content: saved.content, document: saved, updated_at: saved.revision }
     },
-    resolveConflict: async ({ error: saveError, baseline, draft: submitted }) => {
-      if (!isRevisionConflict(saveError)) return null
-      const latest = await getSkillDocument(target, document.scope, document.name)
-      const rebasedContent = await rebaseTextWithRecovery({
-        resource: 'skill_config',
-        scope: document.scope,
-        id: submitted.id,
-        baseline: { revision: baseline?.updated_at, value: baseline?.content ?? latest.content },
-        local: { revision: baseline?.updated_at, value: submitted.content },
-        external: { revision: latest.revision, value: latest.content },
-      })
-      return {
-        payload: {
-          ...submitted,
-          content: rebasedContent,
-          updated_at: latest.revision,
-        },
-        baseRevision: latest.revision,
-      }
+    rebase: {
+      kind: 'text',
+      resource: 'skill_config',
+      scope: document.scope,
+      loadLatest: async (submitted) => {
+        const latest = await getSkillDocument(target, document.scope, document.name)
+        return { value: { ...submitted, content: latest.content, updated_at: latest.revision }, revision: latest.revision }
+      },
     },
     onSaved: (saved) => onUpdated(saved.document),
   })
-
-  useEffect(() => {
-    configAutosave.resetBaseline({
-      id: `${document.scope}:${document.name}:config`,
-      updated_at: document.revision,
-      content,
-    })
-  }, [configAutosave.resetBaseline, content, document.name, document.revision, document.scope])
 
   const flushConfigAutosave = useCallback(async (force = false) => {
     if (identityChanged) return true

@@ -118,7 +118,7 @@ function InlineFieldBody({ value }: { value: unknown }) {
     return (
       <span className="inline-flex items-center gap-1.5 text-xs text-[var(--nova-text)]">
         <span className={cn('size-1.5 rounded-full', value ? 'bg-[var(--nova-success)]' : 'bg-[var(--nova-text-faint)]')} />
-        {value ? t('directorPanel.stateValue.yes') : t('directorPanel.stateValue.no')}
+        {value ? t('common.yes') : t('common.no')}
       </span>
     )
   }
@@ -143,7 +143,7 @@ function BlockFieldBody({ value }: { value: unknown }) {
           className="mt-0.5 text-[11px] text-[var(--nova-text-faint)] transition-colors hover:text-[var(--nova-text)]"
           onClick={() => setExpanded((next) => !next)}
         >
-          {expanded ? t('storyStage.state.collapseField') : t('storyStage.state.expandField')}
+          {expanded ? t('storyStage.state.collapseField') : t('common.expand')}
         </button>
       ) : null}
     </div>

@@ -1,10 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { AutosaveStatus } from '@/components/forms/autosave-status'
-import { useResourceAutosave } from '@/hooks/use-resource-autosave'
-import { registerDirtyDraftGuard } from '@/lib/autosave/dirty-draft-guard'
-import { rebaseTextWithRecovery } from '@/lib/autosave/rebase-with-recovery'
-import { isRevisionConflict } from '@/lib/revision-conflict'
-import { rebaseText } from '@/lib/three-way-rebase'
+import { registerDirtyDraftGuard, useAutoSave } from '@/hooks/useAutoSave'
+import { rebaseText, rebaseTextWithRecovery } from '@/lib/three-way-rebase'
 import { readProjectFile, saveProjectFile, type ProjectFileDocument } from '@/lib/api-client/project-files'
 
 interface ProjectFileDraft {
@@ -61,40 +58,33 @@ export function useProjectFileEditor({
       : null
   ), [document, draft])
 
-  const autosave = useResourceAutosave<ProjectFileDraft, ProjectFileDraft, ProjectFileDraft>({
+  const baselineDraft = useMemo<ProjectFileDraft | null>(() => (
+    document?.kind === 'text' && document.editable
+      ? { id: document.path, content: document.content ?? '', updated_at: document.revision }
+      : null
+  ), [document])
+
+  const autosave = useAutoSave<ProjectFileDraft>({
     draft: autosaveDraft,
-    // A loaded document is only a save baseline. The lane becomes active
-    // after its content actually diverges, so opening or model hydration can
-    // never manufacture an autosave request.
+    baseline: baselineDraft,
     active: Boolean(autoSaveEnabled && autosaveDraft && dirty && !loading),
     scopeKey: `${projectId}\u0000${selectedPath || ''}`,
     delayMs: autoSaveDelayMs,
-    makePayload: (value) => value,
     baselineFromSaved: (saved) => saved,
     signature: projectFileDraftSignature,
     save: async (path, payload, baseRevision) => {
       const saved = await saveProjectFile(projectId, path, payload.content, baseRevision || '')
       return { ...payload, updated_at: saved.revision }
     },
-    resolveConflict: async ({ error: saveError, baseline, draft: submitted, baseRevision }) => {
-      if (!isRevisionConflict(saveError)) return null
-      const latest = await readProjectFile(projectId, submitted.id)
-      if (latest.kind !== 'text' || !latest.editable) return null
-      const content = await rebaseTextWithRecovery({
-        resource: 'project_file',
-        scope: projectId,
-        id: submitted.id,
-        baseline: {
-          revision: baseline?.updated_at || baseRevision,
-          value: baseline?.content ?? latest.content ?? '',
-        },
-        local: { revision: baseRevision, value: submitted.content },
-        external: { revision: latest.revision, value: latest.content ?? '' },
-      })
-      return {
-        payload: { ...submitted, content, updated_at: latest.revision },
-        baseRevision: latest.revision,
-      }
+    rebase: {
+      kind: 'text',
+      resource: 'project_file',
+      scope: projectId,
+      loadLatest: async (submitted) => {
+        const latest = await readProjectFile(projectId, submitted.id)
+        if (latest.kind !== 'text' || !latest.editable) return null
+        return { value: { ...submitted, content: latest.content ?? '', updated_at: latest.revision }, revision: latest.revision }
+      },
     },
     onSaved: (saved, _mode, submitted) => {
       setDocument((current) => (
@@ -116,16 +106,6 @@ export function useProjectFileEditor({
       })
     },
   })
-
-  const baselineDraft = useMemo<ProjectFileDraft | null>(() => (
-    document?.kind === 'text' && document.editable
-      ? { id: document.path, content: document.content ?? '', updated_at: document.revision }
-      : null
-  ), [document])
-
-  useEffect(() => {
-    autosave.resetBaseline(baselineDraft)
-  }, [autosave.resetBaseline, baselineDraft])
 
   useEffect(() => {
     const version = ++readVersionRef.current

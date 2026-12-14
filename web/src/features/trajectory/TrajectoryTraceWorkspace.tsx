@@ -60,7 +60,7 @@ export function TrajectoryTraceWorkspace({ trace }: { trace: AgentRunTrace }) {
     <div className="flex h-full min-h-0 min-w-0 flex-col">
       <div className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1 border-b border-[var(--nova-border)] bg-[var(--nova-surface)] px-3 py-1.5 text-[10px]">
         <Metric label={t('trajectory.metric.total')} value={formatTrajectoryDuration(analysis.totalDurationMs)} />
-        <Metric label={t('trajectory.metric.model')} value={`${analysis.llmCalls} · ${formatTrajectoryDuration(analysis.llmDurationMs)}`} />
+        <Metric label={t('common.model')} value={`${analysis.llmCalls} · ${formatTrajectoryDuration(analysis.llmDurationMs)}`} />
         <Metric label={t('trajectory.metric.tools')} value={`${analysis.toolCalls} · ${formatTrajectoryDuration(analysis.toolDurationMs)}`} />
         <Metric label={t('trajectory.metric.cache')} value={cacheText} />
       </div>

@@ -2,9 +2,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createSettingsMergePatch, fetchSettings, patchSettings, refreshSettings } from '@/features/settings/api'
 import { GLOBAL_SETTINGS_TARGET, subscribeSettingsTarget } from '@/features/settings/query'
 import type { LayeredSettings, Settings } from '@/features/settings/types'
-import { useSaveLane } from '@/hooks/use-save-lane'
+import { useAutoSaveQueue } from '@/hooks/useAutoSave'
 import { saveWithRevisionRecovery } from '@/lib/revision-conflict'
-import { rebaseJSONWithRecovery } from '@/lib/autosave/rebase-with-recovery'
+import { rebaseJSONWithRecovery } from '@/lib/three-way-rebase'
 
 const PERSISTED_USER_SETTINGS_DELAY_MS = 1000
 
@@ -112,7 +112,7 @@ export function usePersistedUserSettings<TDefaults extends PersistedStringSettin
     }
   }, [])
 
-  const lane = useSaveLane<PersistedSettingsSaveRequest, PersistedSettingsSaveResult>({
+  const lane = useAutoSaveQueue<PersistedSettingsSaveRequest, PersistedSettingsSaveResult>({
     // User settings are global; keep this owner lane stable while workspace props change.
     scopeKey: `persisted-user-settings:${eventSource}`,
     delayMs: PERSISTED_USER_SETTINGS_DELAY_MS,
