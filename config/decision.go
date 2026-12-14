@@ -5,9 +5,6 @@ import (
 	"strings"
 )
 
-// DecisionSettings owns user-scoped System One connections and model choices.
-// All opted-in scenes use the selected default; unavailable choices leave the
-// existing LLM flow active instead of silently switching to another connection.
 type DecisionSettings struct {
 	Enabled            bool                       `toml:"enabled" json:"enabled"`
 	Endpoints          []DecisionEndpointSettings `toml:"endpoints" json:"endpoints"`
@@ -18,8 +15,6 @@ type DecisionSettings struct {
 	SemanticTriggers   bool                       `toml:"semantic_triggers" json:"semantic_triggers"`
 }
 
-// DecisionEndpointSettings shares one full request URL and credential across
-// its profiles. IDs are stable independently of display names and model names.
 type DecisionEndpointSettings struct {
 	ID       string `toml:"id" json:"id"`
 	Name     string `toml:"name" json:"name"`
@@ -36,7 +31,6 @@ type DecisionProfileSettings struct {
 	Model      string `toml:"model" json:"model"`
 }
 
-// ResolvedDecisionModel is the immutable route for one evaluation.
 type ResolvedDecisionModel struct {
 	Endpoint string
 	APIKey   string
@@ -47,33 +41,21 @@ func (s *DecisionSettings) Resolve() (ResolvedDecisionModel, bool) {
 	if s == nil || !s.Enabled || s.DefaultProfileID == "" {
 		return ResolvedDecisionModel{}, false
 	}
-	for _, profile := range s.Profiles {
-		if profile.ID != s.DefaultProfileID {
-			continue
-		}
-		if profile.Enabled != nil && !*profile.Enabled || profile.EndpointID == "" || strings.TrimSpace(profile.Model) == "" {
-			return ResolvedDecisionModel{}, false
-		}
-		for _, endpoint := range s.Endpoints {
-			if endpoint.ID != profile.EndpointID {
-				continue
-			}
-			if endpoint.Enabled != nil && !*endpoint.Enabled {
-				return ResolvedDecisionModel{}, false
-			}
-			address, err := url.Parse(strings.TrimSpace(endpoint.Endpoint))
-			if err != nil || address.Host == "" || (address.Scheme != "https" && address.Scheme != "http") || address.User != nil {
-				return ResolvedDecisionModel{}, false
-			}
-			return ResolvedDecisionModel{
-				Endpoint: address.String(),
-				APIKey:   strings.TrimSpace(endpoint.APIKey),
-				Model:    strings.TrimSpace(profile.Model),
-			}, true
-		}
+	profile, ok := findByID(s.Profiles, s.DefaultProfileID, func(p DecisionProfileSettings) string { return p.ID })
+	if !ok || !boolValue(profile.Enabled, true) || profile.EndpointID == "" || strings.TrimSpace(profile.Model) == "" {
 		return ResolvedDecisionModel{}, false
 	}
-	return ResolvedDecisionModel{}, false
+	ep, ok := findByID(s.Endpoints, profile.EndpointID, func(e DecisionEndpointSettings) string { return e.ID })
+	if !ok || !boolValue(ep.Enabled, true) {
+		return ResolvedDecisionModel{}, false
+	}
+	address, err := url.Parse(strings.TrimSpace(ep.Endpoint))
+	if err != nil || address.Host == "" || (address.Scheme != "https" && address.Scheme != "http") || address.User != nil {
+		return ResolvedDecisionModel{}, false
+	}
+	return ResolvedDecisionModel{
+		Endpoint: address.String(), APIKey: strings.TrimSpace(ep.APIKey), Model: strings.TrimSpace(profile.Model),
+	}, true
 }
 
 func (s *DecisionSettings) Configured() bool {

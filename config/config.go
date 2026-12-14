@@ -6,6 +6,8 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -14,189 +16,162 @@ import (
 	workspacelayout "denova/internal/workspace"
 )
 
-// Config 保存 Denova 的全局配置。
+// Config holds the resolved runtime configuration for Denova.
 type Config struct {
-	Decision                  *DecisionSettings       `toml:"decision,omitempty"`
-	OpenAIAPIKey              string                  `toml:"openai_api_key"`
-	OpenAIBaseURL             string                  `toml:"openai_base_url"`
-	OpenAIModel               string                  `toml:"openai_model"`
-	OpenAIContextWindowTokens int                     `toml:"openai_context_window_tokens"`
-	ModelEndpoints            []ModelEndpointSettings `toml:"model_endpoints"`
-	ModelProfiles             []ModelProfileSettings  `toml:"model_profiles"`
-	// LegacyImageAPI* keep startup config files readable while their values are
-	// projected into the canonical image profile schema.
-	LegacyImageAPIKey        *string                      `toml:"image_api_key"`
-	LegacyImageAPIBaseURL    *string                      `toml:"image_api_base_url"`
-	LegacyImageAPIModel      *string                      `toml:"image_api_model"`
-	DefaultImageAPIProfileID string                       `toml:"default_image_api_profile_id"`
-	ImageAPIEndpoints        []ImageAPIEndpointSettings   `toml:"image_api_endpoints"`
-	ImageAPIProfiles         []ImageAPIProfileSettings    `toml:"image_api_profiles"`
-	AgentModels              AgentModelSettings           `toml:"agent_models"`
-	AgentRuntimes            AgentRuntimeSettings         `toml:"agent_runtimes"`
-	AgentTools               AgentToolSettings            `toml:"agent_tools"`
-	AgentPrompts             AgentPromptSettings          `toml:"agent_prompts"`
-	AgentSkills              AgentSkillSettings           `toml:"agent_skills"`
-	AgentContexts            AgentContextSettings         `toml:"agent_context"`
-	GeneralSubAgents         AgentGeneralSubAgentSettings `toml:"general_sub_agents"`
-	SubAgents                []SubAgentConfig             `toml:"sub_agents"`
-	CustomAgents             []CustomAgentConfig          `toml:"custom_agents"`
-	DefaultImageAgentID      string                       `toml:"default_image_agent_id"`
-	WebAccess                WebAccessConfig              `toml:"web_access"`
-	Market                   MarketSettings               `toml:"market"`
-	Labs                     ResolvedLabs                 `toml:"labs"`
-	SkillsDir                string                       `toml:"skills_dir"`
-	BackendPort              int                          `toml:"backend_port"`
-	FrontendPort             int                          `toml:"frontend_port"`
-	AllowLANAccess           bool                         `toml:"allow_lan_access"`
-	RemoteAccessUsername     string                       `toml:"remote_access_username"`
-	RemoteAccessPasswordHash string                       `toml:"remote_access_password_hash"`
-	Language                 string                       `toml:"language"`
-	DenovaDir                string                       `toml:"denova_dir"`
-	NovaDir                  string                       `toml:"nova_dir"`
-	Workspace                string                       `toml:"workspace"`
-	// ProjectID and ProjectStoreDir are runtime-owned bindings. They never
-	// persist into user configuration or enter the content workspacelayout.
-	ProjectID           string `toml:"-"`
-	ProjectStoreDir     string `toml:"-"`
-	ActiveCustomAgentID string `toml:"-"`
-	// Plugin calls are scoped to the current conversation at runtime.
-	AgentPluginScope AgentPluginScope `toml:"-" json:"-"`
-	// ActiveAgentRuntime is request-local and is resolved from the conversation
-	// snapshot. Agent defaults must never override it during execution.
-	ActiveAgentRuntime          *RuntimeSelection         `toml:"-" json:"-"`
-	ActiveCustomAgentName       string                    `toml:"-"`
-	ActiveCustomAgentRevision   string                    `toml:"-"`
-	RuntimeWebPort              int                       `toml:"-"`
-	DevMode                     bool                      `toml:"-"`
-	LLMInputLogEnabled          bool                      `toml:"llm_input_log_enabled"`
-	TraceCaptureLevel           string                    `toml:"trace_capture_level"`
-	TraceExporter               string                    `toml:"trace_exporter"`
-	TraceRetentionRuns          int                       `toml:"trace_retention_runs"`
-	IDEStoryTellerID            string                    `toml:"-"`
-	IDEImagePresetID            string                    `toml:"-"`
-	ImagePresetToolPrompt       string                    `toml:"-"`
-	WritingSkillDefault         string                    `toml:"writing_skill_default"`
-	MaxIteration                int                       `toml:"max_iteration"`
-	ModelMaxRetries             int                       `toml:"model_max_retries"`
-	AgentIdleTimeoutSeconds     int                       `toml:"agent_idle_timeout_seconds"`
-	AgentToolResultLimitKB      int                       `toml:"agent_tool_result_limit_kb"`
-	AgentToolParallelism        int                       `toml:"agent_tool_parallelism"`
-	AgentSubAgentParallelism    int                       `toml:"agent_subagent_parallelism"`
-	AgentScriptTimeoutSeconds   int                       `toml:"agent_script_timeout_seconds"`
-	AgentApprovalMode           AgentApprovalMode         `toml:"agent_approval_mode"`
-	AgentApprovalRules          []AgentApprovalRule       `toml:"agent_approval_rules"`
-	ShellEnvironmentMode        ShellEnvironmentMode      `toml:"shell_environment_mode"`
-	ShellEnvironmentShell       string                    `toml:"shell_environment_shell"`
-	AgentBashPath               string                    `toml:"agent_bash_path"`
-	TerminalEnabled             bool                      `toml:"terminal_enabled"`
-	TerminalShell               string                    `toml:"terminal_shell"`
-	TerminalCommands            []TerminalCommandSettings `toml:"terminal_commands"`
-	TerminalMaxSessions         int                       `toml:"terminal_max_sessions"`
-	TerminalScrollbackKB        int                       `toml:"terminal_scrollback_kb"`
-	ProjectFileTreeEntryLimit   int                       `toml:"project_file_tree_entry_limit"`
-	ChapterFilenameFormat       string                    `toml:"-"`
-	VolumeDirFormat             string                    `toml:"-"`
-	VersionTimedEnabled         bool                      `toml:"-"`
-	VersionTimedIntervalMinutes int                       `toml:"-"`
-	InteractiveReplyTargetChars int                       `toml:"-"`
-	ResumeLastWorkspace         bool                      `toml:"-"`
-	UpdateCheckEnabled          bool                      `toml:"-"`
-	StatisticsEnabled           bool                      `toml:"-"`
+	Decision                    *DecisionSettings            `toml:"decision,omitempty"`
+	OpenAIAPIKey                string                       `toml:"openai_api_key"`
+	OpenAIBaseURL               string                       `toml:"openai_base_url"`
+	OpenAIModel                 string                       `toml:"openai_model"`
+	OpenAIContextWindowTokens   int                          `toml:"openai_context_window_tokens"`
+	ModelEndpoints              []ModelEndpointSettings      `toml:"model_endpoints"`
+	ModelProfiles               []ModelProfileSettings       `toml:"model_profiles"`
+	LegacyImageAPIKey           *string                      `toml:"image_api_key"`
+	LegacyImageAPIBaseURL       *string                      `toml:"image_api_base_url"`
+	LegacyImageAPIModel         *string                      `toml:"image_api_model"`
+	DefaultImageAPIProfileID    string                       `toml:"default_image_api_profile_id"`
+	ImageAPIEndpoints           []ImageAPIEndpointSettings   `toml:"image_api_endpoints"`
+	ImageAPIProfiles            []ImageAPIProfileSettings    `toml:"image_api_profiles"`
+	AgentModels                 AgentModelSettings           `toml:"agent_models"`
+	AgentRuntimes               AgentRuntimeSettings         `toml:"agent_runtimes"`
+	AgentTools                  AgentToolSettings            `toml:"agent_tools"`
+	AgentPrompts                AgentPromptSettings          `toml:"agent_prompts"`
+	AgentSkills                 AgentSkillSettings           `toml:"agent_skills"`
+	AgentContexts               AgentContextSettings         `toml:"agent_context"`
+	GeneralSubAgents            AgentGeneralSubAgentSettings `toml:"general_sub_agents"`
+	SubAgents                   []SubAgentConfig             `toml:"sub_agents"`
+	CustomAgents                []CustomAgentConfig          `toml:"custom_agents"`
+	DefaultImageAgentID         string                       `toml:"default_image_agent_id"`
+	WebAccess                   WebAccessConfig              `toml:"web_access"`
+	Market                      MarketSettings               `toml:"market"`
+	Labs                        ResolvedLabs                 `toml:"labs"`
+	SkillsDir                   string                       `toml:"skills_dir"`
+	BackendPort                 int                          `toml:"backend_port"`
+	FrontendPort                int                          `toml:"frontend_port"`
+	AllowLANAccess              bool                         `toml:"allow_lan_access"`
+	RemoteAccessUsername        string                       `toml:"remote_access_username"`
+	RemoteAccessPasswordHash    string                       `toml:"remote_access_password_hash"`
+	Language                    string                       `toml:"language"`
+	DenovaDir                   string                       `toml:"denova_dir"`
+	NovaDir                     string                       `toml:"nova_dir"`
+	Workspace                   string                       `toml:"workspace"`
+	ProjectID                   string                       `toml:"-"`
+	ProjectStoreDir             string                       `toml:"-"`
+	ActiveCustomAgentID         string                       `toml:"-"`
+	AgentPluginScope            AgentPluginScope             `toml:"-" json:"-"`
+	ActiveAgentRuntime          *RuntimeSelection            `toml:"-" json:"-"`
+	ActiveCustomAgentName       string                       `toml:"-"`
+	ActiveCustomAgentRevision   string                       `toml:"-"`
+	RuntimeWebPort              int                          `toml:"-"`
+	DevMode                     bool                         `toml:"-"`
+	LLMInputLogEnabled          bool                         `toml:"llm_input_log_enabled"`
+	TraceCaptureLevel           string                       `toml:"trace_capture_level"`
+	TraceExporter               string                       `toml:"trace_exporter"`
+	TraceRetentionRuns          int                          `toml:"trace_retention_runs"`
+	IDEStoryTellerID            string                       `toml:"-"`
+	IDEImagePresetID            string                       `toml:"-"`
+	ImagePresetToolPrompt       string                       `toml:"-"`
+	WritingSkillDefault         string                       `toml:"writing_skill_default"`
+	MaxIteration                int                          `toml:"max_iteration"`
+	ModelMaxRetries             int                          `toml:"model_max_retries"`
+	AgentIdleTimeoutSeconds     int                          `toml:"agent_idle_timeout_seconds"`
+	AgentToolResultLimitKB      int                          `toml:"agent_tool_result_limit_kb"`
+	AgentToolParallelism        int                          `toml:"agent_tool_parallelism"`
+	AgentSubAgentParallelism    int                          `toml:"agent_subagent_parallelism"`
+	AgentScriptTimeoutSeconds   int                          `toml:"agent_script_timeout_seconds"`
+	AgentApprovalMode           AgentApprovalMode            `toml:"agent_approval_mode"`
+	AgentApprovalRules          []AgentApprovalRule          `toml:"agent_approval_rules"`
+	ShellEnvironmentMode        ShellEnvironmentMode         `toml:"shell_environment_mode"`
+	ShellEnvironmentShell       string                       `toml:"shell_environment_shell"`
+	AgentBashPath               string                       `toml:"agent_bash_path"`
+	TerminalEnabled             bool                         `toml:"terminal_enabled"`
+	TerminalShell               string                       `toml:"terminal_shell"`
+	TerminalCommands            []TerminalCommandSettings    `toml:"terminal_commands"`
+	TerminalMaxSessions         int                          `toml:"terminal_max_sessions"`
+	TerminalScrollbackKB        int                          `toml:"terminal_scrollback_kb"`
+	ProjectFileTreeEntryLimit   int                          `toml:"project_file_tree_entry_limit"`
+	ChapterFilenameFormat       string                       `toml:"-"`
+	VolumeDirFormat             string                       `toml:"-"`
+	VersionTimedEnabled         bool                         `toml:"-"`
+	VersionTimedIntervalMinutes int                          `toml:"-"`
+	InteractiveReplyTargetChars int                          `toml:"-"`
+	ResumeLastWorkspace         bool                         `toml:"-"`
+	UpdateCheckEnabled          bool                         `toml:"-"`
+	StatisticsEnabled           bool                         `toml:"-"`
 }
 
-// LoadWithWorkspace 在已知 workspace 时读取分层配置（默认 < 用户级 < 工作区级 < 环境变量）。
+type intSanitizeKind uint8
+
+const (
+	sanNone intSanitizeKind = iota
+	sanPosDefault
+	sanPosNil
+	sanNonNegNil
+	sanToolLimit
+	sanPort
+)
+
+var configIntSpecs = []struct {
+	name                            string
+	def, min, max                   int
+	san                             intSanitizeKind
+	inLayer, resetZero, hasSentinel bool
+}{
+	{"OpenAIContextWindowTokens", DefaultContextWindowTokens, 1, MaxContextWindowTokens, sanPosNil, false, false, false},
+	{"BackendPort", 7789, 1, 0, sanPort, false, false, false},
+	{"FrontendPort", 7788, 1, 0, sanPort, false, false, false},
+	{"MaxIteration", 0, 1, 0, sanNone, true, true, false},
+	{"ModelMaxRetries", 5, 1, 0, sanNone, true, false, false},
+	{"AgentIdleTimeoutSeconds", DefaultAgentIdleTimeoutSeconds, 0, 0, sanNonNegNil, true, false, true},
+	{"AgentToolResultLimitKB", DefaultAgentToolResultLimitKB, 1, 0, sanToolLimit, true, false, true},
+	{"AgentToolParallelism", DefaultAgentToolParallelism, 1, MaxAgentToolParallelism, sanPosDefault, true, false, true},
+	{"AgentSubAgentParallelism", DefaultAgentSubAgentParallelism, 1, MaxAgentSubAgentParallelism, sanPosDefault, true, false, true},
+	{"AgentScriptTimeoutSeconds", DefaultAgentScriptTimeoutSecs, 0, 0, sanNonNegNil, false, false, true},
+	{"TerminalMaxSessions", DefaultTerminalMaxSessions, 1, MaxTerminalSessions, sanPosDefault, false, false, false},
+	{"TerminalScrollbackKB", DefaultTerminalScrollbackKB, 1, MaxTerminalScrollbackKB, sanPosDefault, false, false, false},
+	{"ProjectFileTreeEntryLimit", DefaultProjectFileTreeEntryLimit, 1, MaxProjectFileTreeEntryLimit, sanPosDefault, false, false, false},
+	{"TraceRetentionRuns", DefaultTraceRetentionRuns, 1, 0, sanNone, true, false, false},
+	{"VersionTimedIntervalMinutes", 10, 1, 0, sanNone, true, false, false},
+}
+
+var configBoolSpecs = []struct {
+	name         string
+	def, inLayer bool
+}{
+	{"AllowLANAccess", false, true},
+	{"TerminalEnabled", true, false},
+	{"LLMInputLogEnabled", false, true},
+	{"VersionTimedEnabled", true, true},
+	{"UpdateCheckEnabled", true, false},
+	{"StatisticsEnabled", true, false},
+}
+
+func Load() *Config {
+	cfg, _, err := LoadWithWorkspace("")
+	if err != nil || cfg == nil {
+		slog.ErrorContext(context.Background(), fmt.Sprintf("[config] LoadWithWorkspace failed, falling back to defaults: %v", err))
+		d := DefaultSettings()
+		return configFromLayered(normalizePath(d.DenovaDir), "", LayeredSettings{Effective: d})
+	}
+	return cfg
+}
+
 func LoadWithWorkspace(workspace string) (*Config, LayeredSettings, error) {
 	return LoadWithProject(startupNovaDir(), workspace, "")
 }
 
-// LoadWithProject constructs a clean runtime configuration for an explicit
-// Project Store path. It is the Project-ID-era equivalent of
-// LoadWithWorkspace and prevents a background Project from inheriting fields
-// already merged into the foreground runtime.
 func LoadWithProject(novaDir, workspace, projectConfigPath string) (*Config, LayeredSettings, error) {
 	layered, err := LoadLayeredWithStartupConfigAt(novaDir, workspace, projectConfigPath)
 	if err != nil {
 		return nil, LayeredSettings{}, err
 	}
-	novaDir = layered.Paths.DenovaDir
-	return configFromLayered(novaDir, workspace, layered), layered, nil
+	return configFromLayered(layered.Paths.DenovaDir, workspace, layered), layered, nil
 }
 
 func configFromLayered(novaDir, workspace string, layered LayeredSettings) *Config {
-	s := layered.Effective
-	cfg := &Config{
-		OpenAIAPIKey:                s.OpenAIAPIKey,
-		OpenAIBaseURL:               s.OpenAIBaseURL,
-		OpenAIModel:                 s.OpenAIModel,
-		OpenAIContextWindowTokens:   settingsInt(s.OpenAIContextWindowTokens, DefaultContextWindowTokens),
-		ModelEndpoints:              s.ModelEndpoints,
-		ModelProfiles:               s.ModelProfiles,
-		Decision:                    s.Decision,
-		DefaultImageAPIProfileID:    s.DefaultImageAPIProfileID,
-		ImageAPIEndpoints:           s.ImageAPIEndpoints,
-		ImageAPIProfiles:            s.ImageAPIProfiles,
-		AgentModels:                 s.AgentModels,
-		AgentRuntimes:               s.AgentRuntimes,
-		AgentTools:                  s.AgentTools,
-		AgentPrompts:                s.AgentPrompts,
-		AgentSkills:                 s.AgentSkills,
-		AgentContexts:               s.AgentContexts,
-		GeneralSubAgents:            s.GeneralSubAgents,
-		SubAgents:                   s.SubAgents,
-		CustomAgents:                s.CustomAgents,
-		DefaultImageAgentID:         settingsOptionalString(s.DefaultImageAgentID),
-		WebAccess:                   ResolveWebAccessSettings(s.WebAccess),
-		Market:                      s.Market,
-		Labs:                        ResolveLabs(s.Labs),
-		SkillsDir:                   s.SkillsDir,
-		BackendPort:                 settingsInt(s.BackendPort, 7789),
-		FrontendPort:                settingsInt(s.FrontendPort, 7788),
-		AllowLANAccess:              settingsBool(s.AllowLANAccess, false),
-		RemoteAccessUsername:        s.RemoteAccessUsername,
-		RemoteAccessPasswordHash:    s.RemoteAccessPasswordHash,
-		Language:                    s.Language,
-		DenovaDir:                   novaDir,
-		NovaDir:                     novaDir,
-		Workspace:                   workspace,
-		IDEStoryTellerID:            s.IDEStoryTellerID,
-		IDEImagePresetID:            s.IDEImagePresetID,
-		WritingSkillDefault:         s.WritingSkillDefault,
-		MaxIteration:                settingsInt(s.MaxIteration, 0),
-		ModelMaxRetries:             settingsInt(s.ModelMaxRetries, 5),
-		AgentIdleTimeoutSeconds:     settingsAgentIdleTimeoutSeconds(s.AgentIdleTimeoutSeconds),
-		AgentToolResultLimitKB:      settingsAgentToolResultLimitKB(s.AgentToolResultLimitKB),
-		AgentToolParallelism:        settingsAgentToolParallelism(s.AgentToolParallelism),
-		AgentSubAgentParallelism:    settingsAgentSubAgentParallelism(s.AgentSubAgentParallelism),
-		AgentScriptTimeoutSeconds:   settingsAgentScriptTimeoutSeconds(s.AgentScriptTimeoutSeconds),
-		AgentApprovalMode:           NormalizeAgentApprovalMode(s.AgentApprovalMode),
-		AgentApprovalRules:          NormalizeAgentApprovalRules(s.AgentApprovalRules),
-		ShellEnvironmentMode:        normalizeShellEnvironmentMode(s.ShellEnvironmentMode),
-		ShellEnvironmentShell:       s.ShellEnvironmentShell,
-		AgentBashPath:               s.AgentBashPath,
-		TerminalEnabled:             settingsBool(s.TerminalEnabled, true),
-		TerminalShell:               s.TerminalShell,
-		TerminalCommands:            cloneTerminalCommands(s.TerminalCommands),
-		TerminalMaxSessions:         settingsTerminalMaxSessions(s.TerminalMaxSessions),
-		TerminalScrollbackKB:        settingsTerminalScrollbackKB(s.TerminalScrollbackKB),
-		ProjectFileTreeEntryLimit:   settingsProjectFileTreeEntryLimit(s.ProjectFileTreeEntryLimit),
-		LLMInputLogEnabled:          settingsBool(s.LLMInputLogEnabled, false),
-		TraceCaptureLevel:           settingsString(s.TraceCaptureLevel, DefaultTraceCaptureLevel),
-		TraceExporter:               settingsString(s.TraceExporter, DefaultTraceExporter),
-		TraceRetentionRuns:          settingsInt(s.TraceRetentionRuns, DefaultTraceRetentionRuns),
-		ChapterFilenameFormat:       s.ChapterFilenameFormat,
-		VolumeDirFormat:             s.VolumeDirFormat,
-		VersionTimedEnabled:         settingsBool(s.VersionTimedEnabled, true),
-		VersionTimedIntervalMinutes: settingsInt(s.VersionTimedIntervalMinutes, 10),
-		InteractiveReplyTargetChars: 2000,
-		ResumeLastWorkspace:         true,
-		UpdateCheckEnabled:          settingsBool(s.UpdateCheckEnabled, true),
-		StatisticsEnabled:           settingsBool(s.StatisticsEnabled, true),
-	}
-
-	// 环境变量始终最高优先级
+	cfg := &Config{DenovaDir: novaDir, NovaDir: novaDir, Workspace: workspace, InteractiveReplyTargetChars: 2000, ResumeLastWorkspace: true}
+	applyEffectiveToConfig(cfg, layered.Effective, true)
 	overrideFromEnv(cfg)
 	syncLegacyModelProjection(cfg)
-
 	if cfg.Workspace != "" {
 		if abs, err := filepath.Abs(cfg.Workspace); err == nil {
 			cfg.Workspace = abs
@@ -205,60 +180,187 @@ func configFromLayered(novaDir, workspace string, layered LayeredSettings) *Conf
 	if cfg.SkillsDir != "" {
 		cfg.SkillsDir = normalizePath(cfg.SkillsDir)
 	}
-	normalizeConfigDataDir(cfg)
+	cfg.SetDataDir(normalizePath(firstNonEmpty(cfg.DenovaDir, cfg.NovaDir, defaultNovaDir())))
 	return cfg
 }
 
-// LoadLayeredWithStartupConfig reads layered settings with the same global
-// startup config layer used by LoadWithWorkspace.
-func LoadLayeredWithStartupConfig(novaDir, workspace string) (LayeredSettings, error) {
-	return LoadLayeredWithStartupConfigAt(novaDir, workspace, "")
+// ApplyLayered refreshes a runtime Config from a layered snapshot while
+// preserving process-local bindings and environment-variable precedence.
+func ApplyLayered(cfg *Config, layered LayeredSettings) {
+	if cfg == nil {
+		return
+	}
+	ApplyLayer(cfg, layered.User)
+	ApplyLayer(cfg, layered.Workspace)
+	applyEffectiveToConfig(cfg, layered.Effective, false)
+	if cfg.DataDir() == "" && layered.Paths.DenovaDir != "" {
+		cfg.SetDataDir(layered.Paths.DenovaDir)
+	}
+	ApplyModelEnvironment(cfg)
+	ApplyImageAPIEnvironment(cfg)
 }
 
-// LoadLayeredWithStartupConfigAt reads the Project layer from an explicit
-// user-state path. An empty path preserves the legacy workspace-local layout.
-func LoadLayeredWithStartupConfigAt(novaDir, workspace, projectConfigPath string) (LayeredSettings, error) {
-	if strings.TrimSpace(novaDir) == "" {
-		novaDir = startupNovaDir()
-	} else {
-		novaDir = normalizePath(novaDir)
+var (
+	effectiveSkipInitial = map[string]bool{"DenovaDir": true, "NovaDir": true, "LegacyImageAPIKey": true, "LegacyImageAPIBaseURL": true, "LegacyImageAPIModel": true}
+	effectiveSkipRefresh = map[string]bool{"DenovaDir": true, "NovaDir": true, "OpenAIAPIKey": true, "Decision": true, "Market": true, "ModelProfiles": true, "ModelEndpoints": true, "LegacyImageAPIKey": true, "LegacyImageAPIBaseURL": true, "LegacyImageAPIModel": true}
+	effectivePreserveSet = map[string]bool{"OpenAIBaseURL": true, "OpenAIModel": true, "SkillsDir": true, "IDEStoryTellerID": true}
+	effectiveNonEmpty    = map[string]bool{"DefaultImageAPIProfileID": true, "Language": true, "IDEImagePresetID": true, "TraceCaptureLevel": true, "TraceExporter": true, "ChapterFilenameFormat": true, "VolumeDirFormat": true}
+	applyLayerStrings    = []string{
+		"DefaultImageAPIProfileID", "RemoteAccessUsername", "RemoteAccessPasswordHash", "Language",
+		"IDEStoryTellerID", "IDEImagePresetID", "WritingSkillDefault", "ShellEnvironmentShell",
+		"AgentBashPath", "TraceCaptureLevel", "TraceExporter", "ChapterFilenameFormat", "VolumeDirFormat",
 	}
-	globalSettings := settingsFromConfig(loadGlobalConfig())
-	globalSettings.DenovaDir = novaDir
-	globalSettings.NovaDir = novaDir
-	return LoadLayeredWithGlobalAt(novaDir, workspace, projectConfigPath, globalSettings)
+)
+
+func applyEffectiveToConfig(cfg *Config, s Settings, initial bool) {
+	cv, sv := reflect.ValueOf(cfg).Elem(), reflect.ValueOf(&s).Elem()
+	skip := effectiveSkipRefresh
+	if initial {
+		skip = effectiveSkipInitial
+	}
+	for i := range cv.NumField() {
+		name := cv.Type().Field(i).Name
+		if sf := sv.FieldByName(name); !sf.IsValid() || sf.Type() != cv.Field(i).Type() || skip[name] {
+			continue
+		} else if !initial && effectivePreserveSet[name] {
+			if cv.Field(i).String() == "" && sf.String() != "" {
+				cv.Field(i).Set(sf)
+			}
+		} else if initial || !effectiveNonEmpty[name] || sf.String() != "" {
+			cv.Field(i).Set(sf)
+		}
+	}
+	if initial {
+		cfg.DefaultImageAgentID = settingsOptionalString(s.DefaultImageAgentID)
+		cfg.ShellEnvironmentMode = normalizeShellEnvironmentMode(s.ShellEnvironmentMode)
+		cfg.TraceCaptureLevel, cfg.TraceExporter = firstNonEmpty(s.TraceCaptureLevel, DefaultTraceCaptureLevel), firstNonEmpty(s.TraceExporter, DefaultTraceExporter)
+	} else {
+		if len(s.ModelProfiles) > 0 {
+			cfg.ModelProfiles = s.ModelProfiles
+		}
+		if len(s.ModelEndpoints) > 0 {
+			cfg.ModelEndpoints = s.ModelEndpoints
+		}
+		if s.DefaultImageAgentID != nil {
+			cfg.DefaultImageAgentID = NormalizeCustomAgentID(*s.DefaultImageAgentID)
+		}
+	}
+	cfg.ImageAPIEndpoints, cfg.ImageAPIProfiles, cfg.TerminalCommands = slices.Clone(s.ImageAPIEndpoints), slices.Clone(s.ImageAPIProfiles), slices.Clone(s.TerminalCommands)
+	cfg.WebAccess, cfg.Labs = ResolveWebAccessSettings(s.WebAccess), ResolveLabs(s.Labs)
+	cfg.AgentApprovalMode, cfg.AgentApprovalRules = NormalizeAgentApprovalMode(s.AgentApprovalMode), NormalizeAgentApprovalRules(s.AgentApprovalRules)
+	applyConfigSpecs(cv, sv, initial, false)
+}
+
+// ApplyLayer merges one persisted layer while preserving environment precedence.
+func ApplyLayer(cfg *Config, s Settings) {
+	if cfg == nil {
+		return
+	}
+	if s.OpenAIAPIKey != "" && os.Getenv("OPENAI_API_KEY") == "" {
+		cfg.OpenAIAPIKey = s.OpenAIAPIKey
+	}
+	if s.OpenAIBaseURL != "" && os.Getenv("OPENAI_BASE_URL") == "" {
+		cfg.OpenAIBaseURL = s.OpenAIBaseURL
+	}
+	if s.OpenAIModel != "" && os.Getenv("OPENAI_MODEL") == "" {
+		cfg.OpenAIModel = s.OpenAIModel
+	}
+	if s.SkillsDir != "" && envCompat("DENOVA_SKILLS_DIR", "NOVA_SKILLS_DIR") == "" {
+		cfg.SkillsDir = s.SkillsDir
+	}
+	cv, sv := reflect.ValueOf(cfg).Elem(), reflect.ValueOf(&s).Elem()
+	mergeDomainFields(cv, s)
+	ApplyImageAPIEnvironment(cfg)
+	if s.DefaultImageAgentID != nil {
+		cfg.DefaultImageAgentID = NormalizeCustomAgentID(*s.DefaultImageAgentID)
+	}
+	for _, name := range applyLayerStrings {
+		if v := sv.FieldByName(name).String(); v != "" {
+			cv.FieldByName(name).SetString(v)
+		}
+	}
+	applyConfigSpecs(cv, sv, false, true)
+}
+
+func mergeDomainFields(dst reflect.Value, s Settings) {
+	mergeField(dst, "ModelEndpoints", s.ModelEndpoints, modelCatalog.MergeEndpoints)
+	mergeField(dst, "ModelProfiles", s.ModelProfiles, modelCatalog.MergeProfiles)
+	mergeField(dst, "ImageAPIEndpoints", s.ImageAPIEndpoints, imageAPICatalog.MergeEndpoints)
+	mergeField(dst, "ImageAPIProfiles", s.ImageAPIProfiles, imageAPICatalog.MergeProfiles)
+	mergeField(dst, "AgentModels", s.AgentModels, MergeAgentModelSettings)
+	mergeField(dst, "AgentRuntimes", s.AgentRuntimes, MergeAgentRuntimeSettings)
+	mergeField(dst, "AgentTools", s.AgentTools, MergeAgentToolSettings)
+	mergeField(dst, "AgentPrompts", s.AgentPrompts, MergeAgentPromptSettings)
+	mergeField(dst, "AgentSkills", s.AgentSkills, MergeAgentSkillSettings)
+	mergeField(dst, "AgentContexts", s.AgentContexts, MergeAgentContextSettings)
+	mergeField(dst, "GeneralSubAgents", s.GeneralSubAgents, MergeAgentGeneralSubAgentSettings)
+	mergeField(dst, "SubAgents", s.SubAgents, MergeSubAgents)
+	mergeField(dst, "CustomAgents", s.CustomAgents, MergeCustomAgents)
+	if s.AgentApprovalMode != "" {
+		dst.FieldByName("AgentApprovalMode").Set(reflect.ValueOf(NormalizeAgentApprovalMode(s.AgentApprovalMode)))
+	}
+	if s.AgentApprovalRules != nil {
+		dst.FieldByName("AgentApprovalRules").Set(reflect.ValueOf(NormalizeAgentApprovalRules(s.AgentApprovalRules)))
+	}
+	if s.ShellEnvironmentMode != "" {
+		dst.FieldByName("ShellEnvironmentMode").Set(reflect.ValueOf(normalizeShellEnvironmentMode(s.ShellEnvironmentMode)))
+	}
+}
+
+func mergeField[T any](dst reflect.Value, name string, src T, fn func(T, T) T) {
+	f := dst.FieldByName(name)
+	f.Set(reflect.ValueOf(fn(f.Interface().(T), src)))
+}
+
+func applyConfigSpecs(cv, sv reflect.Value, initial, layerOnly bool) {
+	for _, spec := range configIntSpecs {
+		if layerOnly && !spec.inLayer {
+			continue
+		}
+		if ptr := sv.FieldByName(spec.name).Interface().(*int); initial || ptr != nil || (!layerOnly && spec.resetZero) {
+			cv.FieldByName(spec.name).SetInt(int64(resolveInt(ptr, spec.def, spec.min, spec.max)))
+		}
+	}
+	for _, spec := range configBoolSpecs {
+		if layerOnly && !spec.inLayer {
+			continue
+		}
+		if ptr := sv.FieldByName(spec.name).Interface().(*bool); initial {
+			cv.FieldByName(spec.name).SetBool(boolValue(ptr, spec.def))
+		} else if ptr != nil {
+			cv.FieldByName(spec.name).SetBool(*ptr)
+		}
+	}
+}
+
+func LoadLayeredWithStartupConfigAt(novaDir, workspace, projectConfigPath string) (LayeredSettings, error) {
+	novaDir = normalizePath(firstNonEmpty(novaDir, startupNovaDir()))
+	global := settingsFromConfig(loadGlobalConfig())
+	global.DenovaDir, global.NovaDir = novaDir, novaDir
+	return LoadLayeredWithGlobalAt(novaDir, workspace, projectConfigPath, global)
 }
 
 func startupNovaDir() string {
-	global := loadGlobalConfig()
-	novaDir := firstNonEmpty(global.DenovaDir, global.NovaDir)
-	if novaDir == "" {
-		novaDir = defaultNovaDir()
-	}
-	if v := envCompat("DENOVA_DIR", "NOVA_DIR"); v != "" {
-		novaDir = v
-	}
-	if novaDir == "" {
-		novaDir = defaultNovaDir()
-	}
-	return normalizePath(novaDir)
+	g := loadGlobalConfig()
+	return normalizePath(firstNonEmpty(envCompat("DENOVA_DIR", "NOVA_DIR"), g.DenovaDir, g.NovaDir, defaultNovaDir()))
 }
 
 func loadGlobalConfig() *Config {
-	cfg := &Config{
-		AgentIdleTimeoutSeconds: -1, AgentToolResultLimitKB: -1, AgentToolParallelism: -1, AgentSubAgentParallelism: -1,
-		AgentScriptTimeoutSeconds: -1,
-		Labs:                      ResolvedLabs{},
+	cfg := &Config{}
+	cv := reflect.ValueOf(cfg).Elem()
+	for _, spec := range configIntSpecs {
+		if spec.hasSentinel {
+			cv.FieldByName(spec.name).SetInt(-1)
+		}
 	}
-	for _, path := range globalConfigCandidates() {
-		data, err := os.ReadFile(path)
-		if err != nil {
-			continue
+	candidates := []string{"config.toml"}
+	if exe, err := os.Executable(); err == nil {
+		candidates = append(candidates, filepath.Join(filepath.Dir(exe), "config.toml"))
+	}
+	for _, path := range candidates {
+		if data, err := os.ReadFile(path); err == nil && toml.Unmarshal(data, cfg) == nil {
+			return cfg
 		}
-		if err := toml.Unmarshal(data, cfg); err != nil {
-			continue
-		}
-		return cfg
 	}
 	return cfg
 }
@@ -267,469 +369,122 @@ func settingsFromConfig(cfg *Config) Settings {
 	if cfg == nil {
 		return Settings{}
 	}
-	settings := Settings{
-		OpenAIAPIKey:             cfg.OpenAIAPIKey,
-		OpenAIBaseURL:            cfg.OpenAIBaseURL,
-		OpenAIModel:              cfg.OpenAIModel,
-		ModelEndpoints:           sanitizeModelEndpoints(cfg.ModelEndpoints),
-		ModelProfiles:            sanitizeModelProfiles(cfg.ModelProfiles),
-		Decision:                 cfg.Decision,
-		LegacyImageAPIKey:        cfg.LegacyImageAPIKey,
-		LegacyImageAPIBaseURL:    cfg.LegacyImageAPIBaseURL,
-		LegacyImageAPIModel:      cfg.LegacyImageAPIModel,
-		DefaultImageAPIProfileID: cfg.DefaultImageAPIProfileID,
-		ImageAPIEndpoints:        cfg.ImageAPIEndpoints,
-		ImageAPIProfiles:         cfg.ImageAPIProfiles,
-		AgentModels:              cfg.AgentModels,
-		AgentRuntimes:            cfg.AgentRuntimes,
-		AgentTools:               cfg.AgentTools,
-		AgentPrompts:             cfg.AgentPrompts,
-		AgentSkills:              cfg.AgentSkills,
-		AgentContexts:            cfg.AgentContexts,
-		GeneralSubAgents:         cfg.GeneralSubAgents,
-		SubAgents:                cfg.SubAgents,
-		CustomAgents:             cfg.CustomAgents,
-		DefaultImageAgentID:      stringPtr(cfg.DefaultImageAgentID),
-		WebAccess:                settingsFromWebAccessConfig(cfg.WebAccess),
-		Market:                   cfg.Market,
-		Labs: LabSettings{
-			DeveloperMode: boolPtr(cfg.Labs.DeveloperMode),
-		},
-		SkillsDir:                cfg.SkillsDir,
-		DenovaDir:                firstNonEmpty(cfg.DenovaDir, cfg.NovaDir),
-		NovaDir:                  firstNonEmpty(cfg.DenovaDir, cfg.NovaDir),
-		RemoteAccessUsername:     cfg.RemoteAccessUsername,
-		RemoteAccessPasswordHash: cfg.RemoteAccessPasswordHash,
-		Language:                 cfg.Language,
-		ChapterFilenameFormat:    cfg.ChapterFilenameFormat,
-		VolumeDirFormat:          cfg.VolumeDirFormat,
-		IDEStoryTellerID:         cfg.IDEStoryTellerID,
-		IDEImagePresetID:         cfg.IDEImagePresetID,
-		WritingSkillDefault:      cfg.WritingSkillDefault,
-		TerminalCommands:         cloneTerminalCommands(cfg.TerminalCommands),
-		AgentApprovalMode:        cfg.AgentApprovalMode,
-		AgentApprovalRules:       NormalizeAgentApprovalRules(cfg.AgentApprovalRules),
-		ShellEnvironmentMode:     cfg.ShellEnvironmentMode,
-		ShellEnvironmentShell:    cfg.ShellEnvironmentShell,
-		AgentBashPath:            cfg.AgentBashPath,
-	}
-	if cfg.BackendPort > 0 {
-		settings.BackendPort = &cfg.BackendPort
-	}
-	if cfg.FrontendPort > 0 {
-		settings.FrontendPort = &cfg.FrontendPort
-	}
-	settings.AllowLANAccess = &cfg.AllowLANAccess
-	if cfg.MaxIteration > 0 {
-		settings.MaxIteration = &cfg.MaxIteration
-	}
-	if cfg.ModelMaxRetries > 0 {
-		settings.ModelMaxRetries = &cfg.ModelMaxRetries
-	}
-	if cfg.AgentIdleTimeoutSeconds >= 0 {
-		settings.AgentIdleTimeoutSeconds = &cfg.AgentIdleTimeoutSeconds
-	}
-	if cfg.AgentToolResultLimitKB >= 0 {
-		settings.AgentToolResultLimitKB = &cfg.AgentToolResultLimitKB
-	}
-	if cfg.AgentToolParallelism >= 0 {
-		settings.AgentToolParallelism = &cfg.AgentToolParallelism
-	}
-	if cfg.AgentSubAgentParallelism >= 0 {
-		settings.AgentSubAgentParallelism = &cfg.AgentSubAgentParallelism
-	}
-	if cfg.AgentScriptTimeoutSeconds >= 0 {
-		settings.AgentScriptTimeoutSeconds = &cfg.AgentScriptTimeoutSeconds
-	}
-	if cfg.TerminalMaxSessions > 0 {
-		settings.TerminalMaxSessions = &cfg.TerminalMaxSessions
-	}
-	if cfg.TerminalScrollbackKB > 0 {
-		settings.TerminalScrollbackKB = &cfg.TerminalScrollbackKB
-	}
-	if cfg.ProjectFileTreeEntryLimit > 0 {
-		settings.ProjectFileTreeEntryLimit = &cfg.ProjectFileTreeEntryLimit
-	}
-	if cfg.TerminalShell != "" {
-		settings.TerminalShell = cfg.TerminalShell
-	}
+	var s Settings
+	sv, cv := reflect.ValueOf(&s).Elem(), reflect.ValueOf(cfg).Elem()
+	copyMatchingFields(sv, cv, nil)
+	dir := firstNonEmpty(cfg.DenovaDir, cfg.NovaDir)
+	s.DenovaDir, s.NovaDir, s.DefaultImageAgentID = dir, dir, stringPtr(cfg.DefaultImageAgentID)
+	s.ModelEndpoints, s.ModelProfiles = modelCatalog.SanitizeEndpoints(cfg.ModelEndpoints), sanitizeModelProfiles(cfg.ModelProfiles)
+	s.WebAccess, s.Labs = settingsFromWebAccessConfig(cfg.WebAccess), LabSettings{DeveloperMode: boolPtr(cfg.Labs.DeveloperMode)}
+	s.AllowLANAccess, s.TerminalCommands, s.AgentApprovalRules = &cfg.AllowLANAccess, slices.Clone(cfg.TerminalCommands), NormalizeAgentApprovalRules(cfg.AgentApprovalRules)
 	if cfg.LLMInputLogEnabled {
-		settings.LLMInputLogEnabled = &cfg.LLMInputLogEnabled
+		s.LLMInputLogEnabled = &cfg.LLMInputLogEnabled
 	}
-	if cfg.TraceCaptureLevel != "" {
-		settings.TraceCaptureLevel = cfg.TraceCaptureLevel
-	}
-	if cfg.TraceExporter != "" {
-		settings.TraceExporter = cfg.TraceExporter
-	}
-	if cfg.TraceRetentionRuns > 0 {
-		settings.TraceRetentionRuns = &cfg.TraceRetentionRuns
-	}
-	if cfg.OpenAIContextWindowTokens > 0 {
-		settings.OpenAIContextWindowTokens = &cfg.OpenAIContextWindowTokens
-	}
-	settings, _ = migrateModelEndpointSettings(settings)
-	settings, _ = migrateImageAPIEndpointSettings(settings)
-	settings.ModelEndpoints = sanitizeModelEndpoints(settings.ModelEndpoints)
-	settings.ImageAPIProfiles = sanitizeImageAPIProfiles(settings.ImageAPIProfiles)
-	settings.ImageAPIEndpoints = sanitizeImageAPIEndpoints(settings.ImageAPIEndpoints)
-	return preserveTerminalCommandRegistryPresence(settings)
-}
-
-func globalConfigCandidates() []string {
-	candidates := []string{"config.toml"}
-	if exe, err := os.Executable(); err == nil {
-		candidates = append(candidates, filepath.Join(filepath.Dir(exe), "config.toml"))
-	}
-	return candidates
-}
-
-// Load 加载启动配置；默认不指定 workspace，让 App 恢复上次打开的书籍或进入无书籍状态。
-func Load() *Config {
-	cfg, _, err := LoadWithWorkspace("")
-	if err != nil || cfg == nil {
-		slog.ErrorContext(context.Background(), fmt.Sprintf("[config] LoadWithWorkspace failed, falling back to defaults: %v", err))
-		// fallback：返回纯默认值 + env，保持启动不挂
-		d := DefaultSettings()
-		cfg = &Config{
-			OpenAIBaseURL:               d.OpenAIBaseURL,
-			OpenAIModel:                 d.OpenAIModel,
-			OpenAIContextWindowTokens:   settingsInt(d.OpenAIContextWindowTokens, DefaultContextWindowTokens),
-			ModelEndpoints:              d.ModelEndpoints,
-			ModelProfiles:               d.ModelProfiles,
-			Decision:                    d.Decision,
-			DefaultImageAPIProfileID:    d.DefaultImageAPIProfileID,
-			ImageAPIEndpoints:           d.ImageAPIEndpoints,
-			ImageAPIProfiles:            d.ImageAPIProfiles,
-			AgentModels:                 d.AgentModels,
-			AgentRuntimes:               d.AgentRuntimes,
-			AgentTools:                  d.AgentTools,
-			AgentPrompts:                d.AgentPrompts,
-			AgentSkills:                 d.AgentSkills,
-			AgentContexts:               d.AgentContexts,
-			GeneralSubAgents:            d.GeneralSubAgents,
-			SubAgents:                   d.SubAgents,
-			CustomAgents:                d.CustomAgents,
-			DefaultImageAgentID:         settingsOptionalString(d.DefaultImageAgentID),
-			WebAccess:                   ResolveWebAccessSettings(d.WebAccess),
-			Market:                      d.Market,
-			Labs:                        ResolveLabs(d.Labs),
-			SkillsDir:                   d.SkillsDir,
-			BackendPort:                 settingsInt(d.BackendPort, 7789),
-			FrontendPort:                settingsInt(d.FrontendPort, 7788),
-			AllowLANAccess:              settingsBool(d.AllowLANAccess, false),
-			RemoteAccessUsername:        d.RemoteAccessUsername,
-			RemoteAccessPasswordHash:    d.RemoteAccessPasswordHash,
-			Language:                    d.Language,
-			DenovaDir:                   normalizePath(d.DenovaDir),
-			NovaDir:                     normalizePath(d.NovaDir),
-			IDEStoryTellerID:            d.IDEStoryTellerID,
-			IDEImagePresetID:            d.IDEImagePresetID,
-			WritingSkillDefault:         d.WritingSkillDefault,
-			MaxIteration:                settingsInt(d.MaxIteration, 0),
-			ModelMaxRetries:             settingsInt(d.ModelMaxRetries, 5),
-			AgentIdleTimeoutSeconds:     settingsAgentIdleTimeoutSeconds(d.AgentIdleTimeoutSeconds),
-			AgentToolResultLimitKB:      settingsAgentToolResultLimitKB(d.AgentToolResultLimitKB),
-			AgentToolParallelism:        settingsAgentToolParallelism(d.AgentToolParallelism),
-			AgentSubAgentParallelism:    settingsAgentSubAgentParallelism(d.AgentSubAgentParallelism),
-			AgentScriptTimeoutSeconds:   settingsAgentScriptTimeoutSeconds(d.AgentScriptTimeoutSeconds),
-			AgentApprovalMode:           NormalizeAgentApprovalMode(d.AgentApprovalMode),
-			AgentApprovalRules:          NormalizeAgentApprovalRules(d.AgentApprovalRules),
-			ShellEnvironmentMode:        normalizeShellEnvironmentMode(d.ShellEnvironmentMode),
-			ShellEnvironmentShell:       d.ShellEnvironmentShell,
-			AgentBashPath:               d.AgentBashPath,
-			TerminalEnabled:             settingsBool(d.TerminalEnabled, true),
-			TerminalShell:               d.TerminalShell,
-			TerminalCommands:            cloneTerminalCommands(d.TerminalCommands),
-			TerminalMaxSessions:         settingsTerminalMaxSessions(d.TerminalMaxSessions),
-			TerminalScrollbackKB:        settingsTerminalScrollbackKB(d.TerminalScrollbackKB),
-			ProjectFileTreeEntryLimit:   settingsProjectFileTreeEntryLimit(d.ProjectFileTreeEntryLimit),
-			LLMInputLogEnabled:          settingsBool(d.LLMInputLogEnabled, false),
-			TraceCaptureLevel:           settingsString(d.TraceCaptureLevel, DefaultTraceCaptureLevel),
-			TraceExporter:               settingsString(d.TraceExporter, DefaultTraceExporter),
-			TraceRetentionRuns:          settingsInt(d.TraceRetentionRuns, DefaultTraceRetentionRuns),
-			ChapterFilenameFormat:       d.ChapterFilenameFormat,
-			VolumeDirFormat:             d.VolumeDirFormat,
-			VersionTimedEnabled:         settingsBool(d.VersionTimedEnabled, true),
-			VersionTimedIntervalMinutes: settingsInt(d.VersionTimedIntervalMinutes, 10),
-			InteractiveReplyTargetChars: 2000,
-			ResumeLastWorkspace:         true,
-			UpdateCheckEnabled:          settingsBool(d.UpdateCheckEnabled, true),
-			StatisticsEnabled:           settingsBool(d.StatisticsEnabled, true),
+	for _, spec := range configIntSpecs {
+		if v := int(cv.FieldByName(spec.name).Int()); (spec.hasSentinel && v >= 0) || (!spec.hasSentinel && v > 0) {
+			sv.FieldByName(spec.name).Set(reflect.ValueOf(intPtr(v)))
 		}
-		overrideFromEnv(cfg)
-		if cfg.Workspace != "" {
-			if abs, err := filepath.Abs(cfg.Workspace); err == nil {
-				cfg.Workspace = abs
-			}
-		}
-		if cfg.SkillsDir != "" {
-			cfg.SkillsDir = normalizePath(cfg.SkillsDir)
-		}
-		normalizeConfigDataDir(cfg)
 	}
-	return cfg
+	s, _ = migrateModelEndpointSettings(s)
+	s, _ = migrateImageAPIEndpointSettings(s)
+	s.ModelEndpoints, s.ImageAPIProfiles, s.ImageAPIEndpoints = modelCatalog.SanitizeEndpoints(s.ModelEndpoints), sanitizeImageAPIProfiles(s.ImageAPIProfiles), imageAPICatalog.SanitizeEndpoints(s.ImageAPIEndpoints)
+	return preserveTerminalCommandRegistryPresence(s)
 }
 
-func settingsInt(v *int, fallback int) int {
-	if v == nil || *v <= 0 {
-		return fallback
-	}
-	return *v
-}
-
-func settingsAgentIdleTimeoutSeconds(v *int) int {
-	if v == nil || *v < 0 {
-		return DefaultAgentIdleTimeoutSeconds
-	}
-	return *v
-}
-
-func settingsAgentToolResultLimitKB(v *int) int {
-	if v == nil || *v <= 0 {
-		return DefaultAgentToolResultLimitKB
-	}
-	return *v
-}
-
-func settingsAgentToolParallelism(value *int) int {
-	if value == nil || *value <= 0 {
-		return DefaultAgentToolParallelism
-	}
-	if *value > MaxAgentToolParallelism {
-		return MaxAgentToolParallelism
-	}
-	return *value
-}
-
-func settingsAgentSubAgentParallelism(value *int) int {
-	if value == nil || *value <= 0 {
-		return DefaultAgentSubAgentParallelism
-	}
-	if *value > MaxAgentSubAgentParallelism {
-		return MaxAgentSubAgentParallelism
-	}
-	return *value
-}
-
-func settingsAgentScriptTimeoutSeconds(value *int) int {
-	if value == nil || *value < 0 {
-		return DefaultAgentScriptTimeoutSecs
-	}
-	return *value
-}
-
-// settingsTerminalMaxSessions clamps the concurrent session count: non-positive values fall back
-// to the default and anything above the hard ceiling is truncated.
-func settingsTerminalMaxSessions(value *int) int {
-	if value == nil || *value <= 0 {
-		return DefaultTerminalMaxSessions
-	}
-	if *value > MaxTerminalSessions {
-		return MaxTerminalSessions
-	}
-	return *value
-}
-
-// settingsTerminalScrollbackKB clamps the scrollback size so memory usage stays bounded.
-func settingsTerminalScrollbackKB(value *int) int {
-	if value == nil || *value <= 0 {
-		return DefaultTerminalScrollbackKB
-	}
-	if *value > MaxTerminalScrollbackKB {
-		return MaxTerminalScrollbackKB
-	}
-	return *value
-}
-
-func settingsProjectFileTreeEntryLimit(value *int) int {
-	if value == nil || *value <= 0 {
-		return DefaultProjectFileTreeEntryLimit
-	}
-	if *value > MaxProjectFileTreeEntryLimit {
-		return MaxProjectFileTreeEntryLimit
-	}
-	return *value
-}
-
-func settingsBool(v *bool, fallback bool) bool {
-	if v == nil {
-		return fallback
-	}
-	return *v
-}
-
-func settingsString(v, fallback string) string {
-	if strings.TrimSpace(v) == "" {
-		return fallback
-	}
-	return v
-}
-
-func settingsOptionalString(value *string) string {
-	if value == nil {
-		return ""
-	}
-	return strings.TrimSpace(*value)
-}
-
-// overrideFromEnv 用环境变量覆盖配置
 func overrideFromEnv(cfg *Config) {
 	ApplyModelEnvironment(cfg)
 	ApplyImageAPIEnvironment(cfg)
-	if v := envCompat("DENOVA_SKILLS_DIR", "NOVA_SKILLS_DIR"); v != "" {
-		cfg.SkillsDir = v
-	}
-	if v := envCompat("DENOVA_DIR", "NOVA_DIR"); v != "" {
-		cfg.DenovaDir = v
-		cfg.NovaDir = v
-	}
-	if v := envCompat("DENOVA_WORKSPACE", "NOVA_WORKSPACE"); v != "" {
-		cfg.Workspace = v
-	}
-	if v := envCompat("DENOVA_BACKEND_PORT", "NOVA_BACKEND_PORT"); v != "" {
-		if port, err := strconv.Atoi(v); err == nil && port >= 1 && port <= 65535 {
-			cfg.BackendPort = port
+	for _, e := range []struct {
+		cur, leg string
+		set      func(string)
+	}{
+		{"DENOVA_SKILLS_DIR", "NOVA_SKILLS_DIR", func(v string) { cfg.SkillsDir = v }},
+		{"DENOVA_DIR", "NOVA_DIR", cfg.SetDataDir},
+		{"DENOVA_WORKSPACE", "NOVA_WORKSPACE", func(v string) { cfg.Workspace = v }},
+	} {
+		if v := envCompat(e.cur, e.leg); v != "" {
+			e.set(v)
 		}
 	}
-	if v := envCompat("DENOVA_FRONTEND_PORT", "NOVA_FRONTEND_PORT"); v != "" {
-		if port, err := strconv.Atoi(v); err == nil && port >= 1 && port <= 65535 {
-			cfg.FrontendPort = port
+	for _, p := range []struct {
+		cur, leg string
+		dst      *int
+	}{
+		{"DENOVA_BACKEND_PORT", "NOVA_BACKEND_PORT", &cfg.BackendPort},
+		{"DENOVA_FRONTEND_PORT", "NOVA_FRONTEND_PORT", &cfg.FrontendPort},
+	} {
+		if port, err := strconv.Atoi(envCompat(p.cur, p.leg)); err == nil && port >= 1 && port <= 65535 {
+			*p.dst = port
 		}
 	}
-	if v := strings.TrimSpace(os.Getenv("DENOVA_PROJECT_FILE_TREE_ENTRY_LIMIT")); v != "" {
-		if limit, err := strconv.Atoi(v); err == nil {
-			cfg.ProjectFileTreeEntryLimit = settingsProjectFileTreeEntryLimit(&limit)
-		}
+	if limit, err := strconv.Atoi(strings.TrimSpace(os.Getenv("DENOVA_PROJECT_FILE_TREE_ENTRY_LIMIT"))); err == nil {
+		cfg.ProjectFileTreeEntryLimit = resolveInt(&limit, DefaultProjectFileTreeEntryLimit, 1, MaxProjectFileTreeEntryLimit)
 	}
-	if v := envCompat("DENOVA_AGENT_IDLE_TIMEOUT_SECONDS", "NOVA_AGENT_IDLE_TIMEOUT_SECONDS"); v != "" {
-		if seconds, err := strconv.Atoi(v); err == nil && seconds >= 0 {
-			cfg.AgentIdleTimeoutSeconds = seconds
-		}
+	if seconds, err := strconv.Atoi(envCompat("DENOVA_AGENT_IDLE_TIMEOUT_SECONDS", "NOVA_AGENT_IDLE_TIMEOUT_SECONDS")); err == nil && seconds >= 0 {
+		cfg.AgentIdleTimeoutSeconds = seconds
 	}
 	if v := strings.TrimSpace(os.Getenv("DENOVA_SEARXNG_BASE_URL")); v != "" {
 		cfg.WebAccess.SearXNGBaseURL = strings.TrimRight(v, "/")
 	}
 }
 
-// ApplyModelEnvironment reapplies the released model environment variables
-// after persisted settings refreshes so their highest-precedence contract is
-// identical for writing and game runtimes.
 func ApplyModelEnvironment(cfg *Config) {
 	if cfg == nil {
 		return
 	}
-	endpointOverride := ModelEndpointSettings{ID: DefaultModelEndpointID}
-	profileOverride := ModelProfileSettings{ID: DefaultModelEndpointID}
+	ep, prof := ModelEndpointSettings{ID: DefaultModelEndpointID}, ModelProfileSettings{ID: DefaultModelEndpointID}
 	if v := os.Getenv("OPENAI_API_KEY"); v != "" {
-		cfg.OpenAIAPIKey = v
-		endpointOverride.APIKey = v
+		cfg.OpenAIAPIKey, ep.APIKey = v, v
 	}
 	if v := os.Getenv("OPENAI_BASE_URL"); v != "" {
-		cfg.OpenAIBaseURL = v
-		endpointOverride.BaseURL = v
+		cfg.OpenAIBaseURL, ep.BaseURL = v, v
 	}
 	if v := os.Getenv("OPENAI_MODEL"); v != "" {
-		cfg.OpenAIModel = v
-		profileOverride.Model = v
+		cfg.OpenAIModel, prof.Model = v, v
 	}
-	if endpointOverride.APIKey != "" || endpointOverride.BaseURL != "" {
-		found := false
-		for index, endpoint := range cfg.ModelEndpoints {
-			if modelEndpointID(endpoint) == DefaultModelEndpointID {
-				cfg.ModelEndpoints[index] = mergeModelEndpoint(endpoint, endpointOverride)
-				found = true
-				break
-			}
-		}
-		if !found {
-			cfg.ModelEndpoints = append(cfg.ModelEndpoints, mergeModelEndpoint(legacyModelEndpoint(cfg), endpointOverride))
-		}
-	}
-	if profileOverride.Model != "" {
-		found := false
-		for index, profile := range cfg.ModelProfiles {
-			if modelProfileID(profile) == DefaultModelEndpointID {
-				cfg.ModelProfiles[index] = mergeModelProfile(profile, profileOverride)
-				found = true
-				break
-			}
-		}
-		if !found {
-			profileOverride.EndpointID = DefaultModelEndpointID
-			cfg.ModelProfiles = append(cfg.ModelProfiles, profileOverride)
-		}
-	}
+	modelCatalog.ApplyEnvOverride(
+		&cfg.ModelEndpoints, &cfg.ModelProfiles,
+		ep, ep.APIKey != "" || ep.BaseURL != "", legacyModelEndpoint(cfg),
+		prof, prof.Model != "", ModelProfileSettings{ID: DefaultModelEndpointID, EndpointID: DefaultModelEndpointID},
+	)
 	syncLegacyModelProjection(cfg)
 }
 
 func syncLegacyModelProjection(cfg *Config) {
-	if cfg == nil {
-		return
+	if cfg != nil {
+		r := ResolveAgentModel(cfg, "")
+		cfg.OpenAIAPIKey, cfg.OpenAIBaseURL, cfg.OpenAIModel, cfg.OpenAIContextWindowTokens = r.APIKey, r.BaseURL, r.Model, r.ContextWindowTokens
 	}
-	resolved := ResolveAgentModel(cfg, "")
-	cfg.OpenAIAPIKey = resolved.APIKey
-	cfg.OpenAIBaseURL = resolved.BaseURL
-	cfg.OpenAIModel = resolved.Model
-	cfg.OpenAIContextWindowTokens = resolved.ContextWindowTokens
 }
 
 func (cfg *Config) RemoteAccessConfig() RemoteAccessConfig {
 	if cfg == nil {
 		return RemoteAccessConfig{}
 	}
-	return RemoteAccessConfig{
-		DataDir:        cfg.DataDir(),
-		AllowLANAccess: cfg.AllowLANAccess,
-		Username:       cfg.RemoteAccessUsername,
-		PasswordHash:   cfg.RemoteAccessPasswordHash,
-	}
+	return RemoteAccessConfig{DataDir: cfg.DataDir(), AllowLANAccess: cfg.AllowLANAccess, Username: cfg.RemoteAccessUsername, PasswordHash: cfg.RemoteAccessPasswordHash}
 }
 
-// DataDir returns the canonical Denova data directory. DenovaDir is the
-// authoritative field; the legacy NovaDir name remains accepted only as a
-// deserialization alias for older config files, so this accessor bridges the
-// two during the rename. Runtime code should read through DataDir instead of
-// touching DenovaDir/NovaDir directly so the fallback lives in one seam.
 func (cfg *Config) DataDir() string {
 	if cfg == nil {
 		return ""
 	}
-	if dir := strings.TrimSpace(cfg.DenovaDir); dir != "" {
-		return dir
-	}
-	return strings.TrimSpace(cfg.NovaDir)
+	return firstNonEmpty(cfg.DenovaDir, cfg.NovaDir)
 }
 
-// SetDataDir sets the canonical Denova data directory, keeping the deprecated
-// NovaDir field mirrored so any legacy reader still resolves the same value.
 func (cfg *Config) SetDataDir(dir string) {
-	if cfg == nil {
-		return
+	if cfg != nil {
+		dir = strings.TrimSpace(dir)
+		cfg.DenovaDir, cfg.NovaDir = dir, dir
 	}
-	dir = strings.TrimSpace(dir)
-	cfg.DenovaDir = dir
-	cfg.NovaDir = dir
 }
 
 func defaultNovaDir() string {
-	if dirExists(workspacelayout.LegacyDataDirName) && !dirExists(workspacelayout.DataDirName) {
-		return "./" + workspacelayout.LegacyDataDirName
+	if info, err := os.Stat(workspacelayout.LegacyDataDirName); err == nil && info.IsDir() {
+		if cur, err := os.Stat(workspacelayout.DataDirName); err != nil || !cur.IsDir() {
+			return "./" + workspacelayout.LegacyDataDirName
+		}
 	}
 	return "./" + workspacelayout.DataDirName
-}
-
-func normalizeConfigDataDir(cfg *Config) {
-	if cfg == nil {
-		return
-	}
-	dataDir := firstNonEmpty(cfg.DenovaDir, cfg.NovaDir)
-	if dataDir == "" {
-		dataDir = defaultNovaDir()
-	}
-	dataDir = normalizePath(dataDir)
-	cfg.DenovaDir = dataDir
-	cfg.NovaDir = dataDir
 }
 
 func envCompat(current, legacy string) string {
@@ -740,38 +495,22 @@ func envCompat(current, legacy string) string {
 }
 
 func firstNonEmpty(values ...string) string {
-	for _, value := range values {
-		if strings.TrimSpace(value) != "" {
-			return strings.TrimSpace(value)
+	for _, v := range values {
+		if t := strings.TrimSpace(v); t != "" {
+			return t
 		}
 	}
 	return ""
 }
 
-func dirExists(path string) bool {
-	info, err := os.Stat(path)
-	return err == nil && info.IsDir()
-}
-
 func normalizePath(path string) string {
-	path = expandHome(path)
+	if path == "~" || (len(path) > 2 && path[:2] == "~/") {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			path = filepath.Join(home, strings.TrimPrefix(strings.TrimPrefix(path, "~"), "/"))
+		}
+	}
 	if abs, err := filepath.Abs(path); err == nil {
 		return abs
-	}
-	return path
-}
-
-func expandHome(path string) string {
-	if path == "~" {
-		if home, err := os.UserHomeDir(); err == nil && home != "" {
-			return home
-		}
-		return path
-	}
-	if len(path) > 2 && path[:2] == "~/" {
-		if home, err := os.UserHomeDir(); err == nil && home != "" {
-			return filepath.Join(home, path[2:])
-		}
 	}
 	return path
 }

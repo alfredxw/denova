@@ -2,6 +2,8 @@ package config
 
 import (
 	"fmt"
+	"reflect"
+	"slices"
 	"strings"
 )
 
@@ -15,9 +17,6 @@ const (
 	MaxWebFetchMaxContentChars             = 256 * 1024
 )
 
-// WebAccessSettings is the persisted user-level web access configuration.
-// Pointer limits preserve the layered-settings distinction between inheritance
-// and an explicit value. Workspace settings intentionally cannot override it.
 type WebAccessSettings struct {
 	SearchProvider               string                 `toml:"search_provider,omitempty" json:"search_provider,omitempty"`
 	SearchFallback               string                 `toml:"search_fallback,omitempty" json:"search_fallback,omitempty"`
@@ -31,9 +30,6 @@ type WebAccessSettings struct {
 	FetchMaxContentChars         *int                   `toml:"fetch_max_content_chars,omitempty" json:"fetch_max_content_chars,omitempty"`
 }
 
-// WebAccessConfig is the resolved runtime configuration consumed by the
-// web-access module. Data-size limits are positive and bounded; a zero provider
-// timeout explicitly allows an unlimited external search request.
 type WebAccessConfig struct {
 	SearchProvider               string                 `toml:"search_provider,omitempty" json:"search_provider,omitempty"`
 	SearchFallback               string                 `toml:"search_fallback,omitempty" json:"search_fallback,omitempty"`
@@ -47,45 +43,39 @@ type WebAccessConfig struct {
 	FetchMaxContentChars         int                    `toml:"fetch_max_content_chars" json:"fetch_max_content_chars"`
 }
 
-// SearchServiceSettings stores one account per hosted search service. Mode is
-// service-specific: Perplexity web/fast, Tavily basic/advanced; DeepSeek has none.
-// Presence represents a saved service, including an unfinished configuration.
 type SearchServiceSettings struct {
 	APIKey string `toml:"api_key,omitempty" json:"api_key,omitempty"`
 	Mode   string `toml:"mode,omitempty" json:"mode,omitempty"`
 }
 
-// Validate permits unfinished credentials while rejecting unknown routing and
-// billing modes. An unfinished service must never prevent Agent/Fetch startup.
-func (settings WebAccessSettings) Validate() error {
-	switch settings.SearchProvider {
-	case "", "builtin", "searxng", "deepseek", "perplexity", "tavily":
-	default:
-		return fmt.Errorf("unsupported search provider %q", settings.SearchProvider)
+var webAccessIntSpecs = []struct {
+	name          string
+	def, min, max int
+}{
+	{"SearchMaxResults", DefaultWebSearchMaxResults, 1, MaxWebSearchMaxResults},
+	{"SearchProviderTimeoutSeconds", DefaultWebSearchProviderTimeoutSeconds, 0, 0},
+	{"FetchMaxResponseKB", DefaultWebFetchMaxResponseKB, 1, MaxWebFetchMaxResponseKB},
+	{"FetchMaxContentChars", DefaultWebFetchMaxContentChars, 1, MaxWebFetchMaxContentChars},
+}
+
+func (s WebAccessSettings) Validate() error {
+	if !slices.Contains([]string{"", "builtin", "searxng", "deepseek", "perplexity", "tavily"}, s.SearchProvider) {
+		return fmt.Errorf("unsupported search provider %q", s.SearchProvider)
 	}
-	switch settings.SearchFallback {
-	case "", "none", "builtin":
-	default:
-		return fmt.Errorf("unsupported search fallback %q", settings.SearchFallback)
+	if !slices.Contains([]string{"", "none", "builtin"}, s.SearchFallback) {
+		return fmt.Errorf("unsupported search fallback %q", s.SearchFallback)
 	}
-	for _, service := range []struct {
-		name     string
-		settings *SearchServiceSettings
-		modes    []string
+	for _, svc := range []struct {
+		name  string
+		cfg   *SearchServiceSettings
+		modes []string
 	}{
-		{"deepseek", settings.DeepSeek, []string{""}},
-		{"perplexity", settings.Perplexity, []string{"", "web", "fast"}},
-		{"tavily", settings.Tavily, []string{"", "basic", "advanced"}},
+		{"deepseek", s.DeepSeek, []string{""}},
+		{"perplexity", s.Perplexity, []string{"", "web", "fast"}},
+		{"tavily", s.Tavily, []string{"", "basic", "advanced"}},
 	} {
-		if service.settings == nil {
-			continue
-		}
-		valid := false
-		for _, mode := range service.modes {
-			valid = valid || service.settings.Mode == mode
-		}
-		if !valid {
-			return fmt.Errorf("unsupported %s search mode %q", service.name, service.settings.Mode)
+		if svc.cfg != nil && !slices.Contains(svc.modes, svc.cfg.Mode) {
+			return fmt.Errorf("unsupported %s search mode %q", svc.name, svc.cfg.Mode)
 		}
 	}
 	return nil
@@ -93,163 +83,81 @@ func (settings WebAccessSettings) Validate() error {
 
 func DefaultWebAccessConfig() WebAccessConfig {
 	return WebAccessConfig{
-		SearchMaxResults:             DefaultWebSearchMaxResults,
-		SearchProviderTimeoutSeconds: DefaultWebSearchProviderTimeoutSeconds,
-		FetchMaxResponseKB:           DefaultWebFetchMaxResponseKB,
-		FetchMaxContentChars:         DefaultWebFetchMaxContentChars,
+		SearchMaxResults: DefaultWebSearchMaxResults, SearchProviderTimeoutSeconds: DefaultWebSearchProviderTimeoutSeconds,
+		FetchMaxResponseKB: DefaultWebFetchMaxResponseKB, FetchMaxContentChars: DefaultWebFetchMaxContentChars,
 	}
 }
 
 func DefaultWebAccessSettings() WebAccessSettings {
-	defaults := DefaultWebAccessConfig()
-	return WebAccessSettings{
-		SearchMaxResults:             intPtr(defaults.SearchMaxResults),
-		SearchProviderTimeoutSeconds: intPtr(defaults.SearchProviderTimeoutSeconds),
-		FetchMaxResponseKB:           intPtr(defaults.FetchMaxResponseKB),
-		FetchMaxContentChars:         intPtr(defaults.FetchMaxContentChars),
-	}
+	return settingsFromWebAccessConfig(DefaultWebAccessConfig())
 }
 
 func MergeWebAccessSettings(parent, child WebAccessSettings) WebAccessSettings {
-	out := parent
+	out := mergePtrStruct(parent, child)
 	if child.SearchProvider != "" {
 		out.SearchProvider = child.SearchProvider
 	}
 	if child.SearchFallback != "" {
 		out.SearchFallback = child.SearchFallback
 	}
-	if child.DeepSeek != nil {
-		out.DeepSeek = child.DeepSeek
-	}
-	if child.Perplexity != nil {
-		out.Perplexity = child.Perplexity
-	}
-	if child.Tavily != nil {
-		out.Tavily = child.Tavily
-	}
 	if strings.TrimSpace(child.SearXNGBaseURL) != "" {
 		out.SearXNGBaseURL = child.SearXNGBaseURL
-	}
-	if child.SearchMaxResults != nil {
-		out.SearchMaxResults = child.SearchMaxResults
-	}
-	if child.SearchProviderTimeoutSeconds != nil {
-		out.SearchProviderTimeoutSeconds = child.SearchProviderTimeoutSeconds
-	}
-	if child.FetchMaxResponseKB != nil {
-		out.FetchMaxResponseKB = child.FetchMaxResponseKB
-	}
-	if child.FetchMaxContentChars != nil {
-		out.FetchMaxContentChars = child.FetchMaxContentChars
 	}
 	return out
 }
 
-func ResolveWebAccessSettings(settings WebAccessSettings) WebAccessConfig {
-	settings = sanitizeWebAccessSettings(settings)
-	defaults := DefaultWebAccessConfig()
-	return WebAccessConfig{
-		SearchProvider: settings.SearchProvider, SearchFallback: settings.SearchFallback,
-		DeepSeek: settings.DeepSeek, Perplexity: settings.Perplexity, Tavily: settings.Tavily,
-		SearXNGBaseURL:               settings.SearXNGBaseURL,
-		SearchMaxResults:             boundedSettingsInt(settings.SearchMaxResults, defaults.SearchMaxResults, 1, MaxWebSearchMaxResults),
-		SearchProviderTimeoutSeconds: settingsNonNegativeInt(settings.SearchProviderTimeoutSeconds, defaults.SearchProviderTimeoutSeconds),
-		FetchMaxResponseKB:           boundedSettingsInt(settings.FetchMaxResponseKB, defaults.FetchMaxResponseKB, 1, MaxWebFetchMaxResponseKB),
-		FetchMaxContentChars:         boundedSettingsInt(settings.FetchMaxContentChars, defaults.FetchMaxContentChars, 1, MaxWebFetchMaxContentChars),
+func ResolveWebAccessSettings(s WebAccessSettings) WebAccessConfig {
+	s = sanitizeWebAccessSettings(s)
+	var out WebAccessConfig
+	ov, sv := reflect.ValueOf(&out).Elem(), reflect.ValueOf(&s).Elem()
+	copyMatchingFields(ov, sv, nil)
+	for _, spec := range webAccessIntSpecs {
+		ov.FieldByName(spec.name).SetInt(int64(resolveInt(sv.FieldByName(spec.name).Interface().(*int), spec.def, spec.min, spec.max)))
 	}
+	return out
 }
 
-// ResolveWebAccessConfig normalizes a runtime value assembled directly in
-// tests or by a host, filling omitted fields with the same persisted defaults.
-func ResolveWebAccessConfig(runtime WebAccessConfig) WebAccessConfig {
-	return ResolveWebAccessSettings(settingsFromWebAccessConfig(runtime))
+func ResolveWebAccessConfig(rt WebAccessConfig) WebAccessConfig {
+	return ResolveWebAccessSettings(settingsFromWebAccessConfig(rt))
 }
 
-func settingsFromWebAccessConfig(runtime WebAccessConfig) WebAccessSettings {
-	settings := WebAccessSettings{
-		SearXNGBaseURL: strings.TrimSpace(runtime.SearXNGBaseURL),
-		SearchProvider: runtime.SearchProvider, SearchFallback: runtime.SearchFallback,
-		DeepSeek: runtime.DeepSeek, Perplexity: runtime.Perplexity, Tavily: runtime.Tavily,
-	}
-	if runtime.SearchMaxResults > 0 {
-		settings.SearchMaxResults = intPtr(runtime.SearchMaxResults)
-	}
-	if runtime.SearchProviderTimeoutSeconds >= 0 {
-		settings.SearchProviderTimeoutSeconds = intPtr(runtime.SearchProviderTimeoutSeconds)
-	}
-	if runtime.FetchMaxResponseKB > 0 {
-		settings.FetchMaxResponseKB = intPtr(runtime.FetchMaxResponseKB)
-	}
-	if runtime.FetchMaxContentChars > 0 {
-		settings.FetchMaxContentChars = intPtr(runtime.FetchMaxContentChars)
-	}
-	return sanitizeWebAccessSettings(settings)
-}
-
-func sanitizeWebAccessSettings(settings WebAccessSettings) WebAccessSettings {
-	settings.SearchProvider = strings.TrimSpace(settings.SearchProvider)
-	settings.SearchFallback = strings.TrimSpace(settings.SearchFallback)
-	for _, service := range []**SearchServiceSettings{&settings.DeepSeek, &settings.Perplexity, &settings.Tavily} {
-		if *service != nil {
-			copy := **service
-			copy.APIKey = strings.TrimSpace(copy.APIKey)
-			copy.Mode = strings.TrimSpace(copy.Mode)
-			*service = &copy
+func settingsFromWebAccessConfig(rt WebAccessConfig) WebAccessSettings {
+	var s WebAccessSettings
+	sv, rv := reflect.ValueOf(&s).Elem(), reflect.ValueOf(&rt).Elem()
+	copyMatchingFields(sv, rv, nil)
+	s.SearXNGBaseURL = strings.TrimSpace(rt.SearXNGBaseURL)
+	for _, spec := range webAccessIntSpecs {
+		if v := int(rv.FieldByName(spec.name).Int()); v >= spec.min {
+			sv.FieldByName(spec.name).Set(reflect.ValueOf(intPtr(v)))
 		}
 	}
-	settings.SearXNGBaseURL = normalizeSearXNGBaseURL(settings.SearXNGBaseURL)
-	settings.SearchMaxResults = normalizeBoundedPositiveInt(settings.SearchMaxResults, MaxWebSearchMaxResults)
-	settings.SearchProviderTimeoutSeconds = normalizeNonNegativeInt(settings.SearchProviderTimeoutSeconds)
-	settings.FetchMaxResponseKB = normalizeBoundedPositiveInt(settings.FetchMaxResponseKB, MaxWebFetchMaxResponseKB)
-	settings.FetchMaxContentChars = normalizeBoundedPositiveInt(settings.FetchMaxContentChars, MaxWebFetchMaxContentChars)
-	return settings
+	return sanitizeWebAccessSettings(s)
 }
 
-func normalizeSearXNGBaseURL(value string) string {
-	value = strings.TrimRight(strings.TrimSpace(value), "/")
-	if value == "" || strings.Contains(value, "://") {
-		return value
+func sanitizeWebAccessSettings(s WebAccessSettings) WebAccessSettings {
+	s.SearchProvider, s.SearchFallback = strings.TrimSpace(s.SearchProvider), strings.TrimSpace(s.SearchFallback)
+	for _, svc := range []**SearchServiceSettings{&s.DeepSeek, &s.Perplexity, &s.Tavily} {
+		if *svc != nil {
+			cp := **svc
+			cp.APIKey, cp.Mode = strings.TrimSpace(cp.APIKey), strings.TrimSpace(cp.Mode)
+			*svc = &cp
+		}
 	}
-	if strings.HasPrefix(value, "//") {
-		return "https:" + value
+	if v := strings.TrimRight(strings.TrimSpace(s.SearXNGBaseURL), "/"); v == "" || strings.Contains(v, "://") {
+		s.SearXNGBaseURL = v
+	} else if strings.HasPrefix(v, "//") {
+		s.SearXNGBaseURL = "https:" + v
+	} else {
+		s.SearXNGBaseURL = "https://" + v
 	}
-	return "https://" + value
-}
-
-func normalizeNonNegativeInt(value *int) *int {
-	if value == nil || *value < 0 {
-		return nil
+	sv := reflect.ValueOf(&s).Elem()
+	for _, spec := range webAccessIntSpecs {
+		f := sv.FieldByName(spec.name)
+		if next := clampIntPtr(f.Interface().(*int), spec.min, spec.max); next == nil {
+			f.SetZero()
+		} else {
+			f.Set(reflect.ValueOf(next))
+		}
 	}
-	return value
-}
-
-func settingsNonNegativeInt(value *int, fallback int) int {
-	if value == nil || *value < 0 {
-		return fallback
-	}
-	return *value
-}
-
-func normalizeBoundedPositiveInt(value *int, maximum int) *int {
-	if value == nil || *value <= 0 {
-		return nil
-	}
-	if *value > maximum {
-		bounded := maximum
-		return &bounded
-	}
-	return value
-}
-
-func boundedSettingsInt(value *int, fallback, minimum, maximum int) int {
-	if value == nil {
-		return fallback
-	}
-	if *value < minimum {
-		return minimum
-	}
-	if *value > maximum {
-		return maximum
-	}
-	return *value
+	return s
 }

@@ -2,34 +2,30 @@ package config
 
 import (
 	"fmt"
-	"net/url"
+	"maps"
+	"slices"
 	"strings"
 
 	"github.com/alfredxw/denova/agent/model/providers"
 )
 
 const (
+	DefaultModelEndpointID     = "default"
 	DefaultContextWindowTokens = 400000
 	MaxContextWindowTokens     = 2000000
 )
 
 type ModelProfileSettings struct {
-	ID   string `toml:"id,omitempty" json:"id,omitempty"`
-	Name string `toml:"name,omitempty" json:"name,omitempty"`
-	// Enabled controls availability in model pickers; omitted values are enabled.
+	ID         string `toml:"id,omitempty" json:"id,omitempty"`
+	Name       string `toml:"name,omitempty" json:"name,omitempty"`
 	Enabled    *bool  `toml:"enabled,omitempty" json:"enabled,omitempty"`
 	EndpointID string `toml:"endpoint_id,omitempty" json:"endpoint_id,omitempty"`
 	Model      string `toml:"model,omitempty" json:"model,omitempty"`
-	// Provider, Protocol, APIKey, BaseURL and route options are decode-only
-	// fields from the released profile schema. Settings migration moves them to
-	// ModelEndpointSettings so one connection can serve multiple models.
-	Provider string `toml:"provider,omitempty" json:"provider,omitempty"`
-	Protocol string `toml:"protocol,omitempty" json:"protocol,omitempty"`
-	APIKey   string `toml:"api_key,omitempty" json:"api_key,omitempty"`
-	BaseURL  string `toml:"base_url,omitempty" json:"base_url,omitempty"`
-	// LegacyOpenAI* are decode-only aliases for profiles persisted before the
-	// provider/protocol split. Sanitization moves them into the generic fields
-	// and clears them, so every subsequent write uses the canonical schema.
+	// Decode-only embedded route fields migrated to ModelEndpointSettings.
+	Provider            string                       `toml:"provider,omitempty" json:"provider,omitempty"`
+	Protocol            string                       `toml:"protocol,omitempty" json:"protocol,omitempty"`
+	APIKey              string                       `toml:"api_key,omitempty" json:"api_key,omitempty"`
+	BaseURL             string                       `toml:"base_url,omitempty" json:"base_url,omitempty"`
 	LegacyOpenAIAPIKey  string                       `toml:"openai_api_key,omitempty" json:"openai_api_key,omitempty"`
 	LegacyOpenAIBaseURL string                       `toml:"openai_base_url,omitempty" json:"openai_base_url,omitempty"`
 	LegacyOpenAIModel   string                       `toml:"openai_model,omitempty" json:"openai_model,omitempty"`
@@ -41,9 +37,6 @@ type ModelProfileSettings struct {
 	MaxTokens           *int                         `toml:"max_tokens,omitempty" json:"max_tokens,omitempty"`
 }
 
-// ModelEndpointSettings owns one language-model network route and its
-// credentials. Profiles reference it by ID and contain only model-specific
-// behavior, allowing any number of models to reuse one authenticated endpoint.
 type ModelEndpointSettings struct {
 	ID                string                       `toml:"id,omitempty" json:"id,omitempty"`
 	Name              string                       `toml:"name,omitempty" json:"name,omitempty"`
@@ -57,17 +50,7 @@ type ModelEndpointSettings struct {
 	SessionKeyMapping *providers.SessionKeyMapping `toml:"session_key_mapping,omitempty" json:"session_key_mapping,omitempty"`
 }
 
-type AgentModelSettings struct {
-	Default          AgentModelOverride `toml:"default,omitempty" json:"default,omitempty"`
-	General          AgentModelOverride `toml:"general,omitempty" json:"general,omitempty"`
-	IDE              AgentModelOverride `toml:"ide,omitempty" json:"ide,omitempty"`
-	InteractiveStory AgentModelOverride `toml:"interactive_story,omitempty" json:"interactive_story,omitempty"`
-	// ConfigManager preserves retired v0.3.3 settings during unrelated writes.
-	ConfigManager  AgentModelOverride `toml:"config_manager,omitempty" json:"config_manager,omitempty"`
-	VersionSummary AgentModelOverride `toml:"version_summary,omitempty" json:"version_summary,omitempty"`
-	ToolAgent      AgentModelOverride `toml:"tool_agent,omitempty" json:"tool_agent,omitempty"`
-	Image          AgentModelOverride `toml:"image,omitempty" json:"image,omitempty"`
-}
+type AgentModelSettings = AgentKindSlots[AgentModelOverride]
 
 type AgentModelOverride struct {
 	ProfileID     string   `toml:"profile_id,omitempty" json:"profile_id,omitempty"`
@@ -76,600 +59,321 @@ type AgentModelOverride struct {
 }
 
 type ResolvedModelSettings struct {
-	ProfileID           string
-	Provider            string
-	Protocol            string
-	APIKey              string
-	BaseURL             string
-	Model               string
-	Headers             map[string]string
-	ProtocolOptions     map[string]any
-	SessionKeyMapping   *providers.SessionKeyMapping
-	Temperature         *float64
-	ContextWindowTokens int
-	MaxTokens           *int
-	ThinkingLevel       string
+	ProfileID, Provider, Protocol, APIKey, BaseURL, Model string
+	Headers                                               map[string]string
+	ProtocolOptions                                       map[string]any
+	SessionKeyMapping                                     *providers.SessionKeyMapping
+	Temperature                                           *float64
+	ContextWindowTokens                                   int
+	MaxTokens                                             *int
+	ThinkingLevel                                         string
+}
+
+var modelCatalog = EndpointProfileCatalog[ModelEndpointSettings, ModelProfileSettings]{
+	DefaultID: DefaultModelEndpointID, DefaultEndpointBase: "endpoint",
+	MergeProfile: mergeModelProfile, NormalizeProfile: normalizeModelProfileRouting,
+	MissingEndpoint: func(p ModelProfileSettings) ModelProfileSettings { p.Provider = "__missing_endpoint__"; return p },
 }
 
 func MergeAgentModelSettings(parent, child AgentModelSettings) AgentModelSettings {
-	return AgentModelSettings{
-		Default:          mergeAgentModelOverride(parent.Default, child.Default),
-		General:          mergeAgentModelOverride(parent.General, child.General),
-		IDE:              mergeAgentModelOverride(parent.IDE, child.IDE),
-		InteractiveStory: mergeAgentModelOverride(parent.InteractiveStory, child.InteractiveStory),
-		ConfigManager:    mergeAgentModelOverride(parent.ConfigManager, child.ConfigManager),
-		VersionSummary:   mergeAgentModelOverride(parent.VersionSummary, child.VersionSummary),
-		ToolAgent:        mergeAgentModelOverride(parent.ToolAgent, child.ToolAgent),
-		Image:            mergeAgentModelOverride(parent.Image, child.Image),
-	}
+	return mergeAgentSlots(parent, child, mergeAgentModelOverride)
 }
 
 func ResolveAgentModel(cfg *Config, agentKind string) ResolvedModelSettings {
 	if cfg == nil {
 		return ResolvedModelSettings{}
 	}
-	legacyProfile := legacyModelProfile(cfg)
-	profiles := map[string]ModelProfileSettings{
-		"default": legacyProfile,
+	legacy := legacyModelProfile(cfg)
+	profiles := modelCatalog.BuildProfileMap(cfg.ModelEndpoints, cfg.ModelProfiles, func() ModelEndpointSettings { return legacyModelEndpoint(cfg) }, legacy)
+	def := profiles[DefaultModelEndpointID]
+	if def.BaseURL == "" && def.Provider == "" {
+		def.BaseURL = cfg.OpenAIBaseURL
 	}
-	for _, profile := range cfg.ModelProfiles {
-		id := modelProfileID(profile)
-		if id == "" {
-			continue
-		}
-		profile = modelProfileWithEndpoint(cfg, profile)
-		base := profiles[id]
-		profile = normalizeModelProfileRouting(profile)
-		profile.ID = id
-		profiles[id] = mergeModelProfile(base, profile)
+	if def.APIKey == "" && originCredentialScope(def.BaseURL, def.Provider) == originCredentialScope(legacy.BaseURL, legacy.Provider) {
+		def.APIKey = legacy.APIKey
 	}
-	defaultProfile := profiles["default"]
-	if defaultProfile.BaseURL == "" {
-		if defaultProfile.Provider == "" {
-			defaultProfile.BaseURL = cfg.OpenAIBaseURL
-		}
+	def.Model = firstNonEmpty(def.Model, cfg.OpenAIModel)
+	if def.ContextWindowTokens == nil {
+		def.ContextWindowTokens = intPtr(resolveInt(&cfg.OpenAIContextWindowTokens, DefaultContextWindowTokens, 1, 0))
 	}
-	if defaultProfile.APIKey == "" && sameModelCredentialScope(defaultProfile, legacyProfile) {
-		defaultProfile.APIKey = legacyProfile.APIKey
-	}
-	if defaultProfile.Model == "" {
-		defaultProfile.Model = cfg.OpenAIModel
-	}
-	if defaultProfile.ContextWindowTokens == nil {
-		contextWindowTokens := cfg.OpenAIContextWindowTokens
-		if contextWindowTokens <= 0 {
-			contextWindowTokens = DefaultContextWindowTokens
-		}
-		defaultProfile.ContextWindowTokens = intPtr(contextWindowTokens)
-	}
-	profiles["default"] = defaultProfile
+	profiles[DefaultModelEndpointID] = def
 
-	defaultOverride := cfg.AgentModels.Default
-	agentOverride := mergeAgentModelOverride(defaultOverride, agentModelOverrideFor(cfg.AgentModels, agentKind))
-	profileID := normalizeModelProfileID(agentOverride.ProfileID)
-	if profileID == "" {
-		profileID = "default"
-	}
+	override := mergeAgentModelOverride(cfg.AgentModels.Default, cfg.AgentModels.activeSlot(agentKind))
+	profileID := firstNonEmpty(override.ProfileID, DefaultModelEndpointID)
 	profile, ok := profiles[profileID]
 	if !ok {
-		profileID = "default"
-		profile = profiles[profileID]
+		profileID, profile = DefaultModelEndpointID, def
 	}
-	if profile.Provider == "" {
-		profile.Provider = defaultProfile.Provider
+	profile.Provider = firstNonEmpty(profile.Provider, def.Provider)
+	if profile.Provider == "" || profile.Provider == def.Provider {
+		profile.Protocol, profile.BaseURL = firstNonEmpty(profile.Protocol, def.Protocol), firstNonEmpty(profile.BaseURL, def.BaseURL)
 	}
-	if profile.Protocol == "" {
-		if profile.Provider == "" || profile.Provider == defaultProfile.Provider {
-			profile.Protocol = defaultProfile.Protocol
-		}
+	if profile.APIKey == "" && originCredentialScope(profile.BaseURL, profile.Provider) == originCredentialScope(def.BaseURL, def.Provider) {
+		profile.APIKey = def.APIKey
 	}
-	if profile.BaseURL == "" {
-		if profile.Provider == "" || profile.Provider == defaultProfile.Provider {
-			profile.BaseURL = defaultProfile.BaseURL
-		}
-	}
-	if profile.APIKey == "" && sameModelCredentialScope(profile, defaultProfile) {
-		profile.APIKey = defaultProfile.APIKey
-	}
-	if profile.Model == "" {
-		profile.Model = defaultProfile.Model
-	}
+	profile.Model = firstNonEmpty(profile.Model, def.Model)
 	if profile.ContextWindowTokens == nil {
-		profile.ContextWindowTokens = defaultProfile.ContextWindowTokens
+		profile.ContextWindowTokens = def.ContextWindowTokens
 	}
-	temperature := profile.Temperature
-	if agentOverride.Temperature != nil {
-		temperature = agentOverride.Temperature
+	temp := profile.Temperature
+	coalescePtr(&temp, override.Temperature)
+	thinking := string(providers.ThinkingLevelDefault)
+	if strings.TrimSpace(override.ThinkingLevel) != "" {
+		thinking = normalizeThinkingLevel(override.ThinkingLevel)
 	}
 	return ResolvedModelSettings{
-		ProfileID:           profileID,
-		Provider:            profile.Provider,
-		Protocol:            profile.Protocol,
-		APIKey:              profile.APIKey,
-		BaseURL:             profile.BaseURL,
-		Model:               profile.Model,
-		Headers:             cloneModelProfileHeaders(profile.Headers),
-		ProtocolOptions:     cloneModelProfileOptions(profile.ProtocolOptions),
-		SessionKeyMapping:   cloneModelProfileSessionKeyMapping(profile.SessionKeyMapping),
-		Temperature:         temperature,
-		ContextWindowTokens: *profile.ContextWindowTokens,
-		MaxTokens:           profile.MaxTokens,
-		ThinkingLevel:       resolvedThinkingLevel(agentOverride.ThinkingLevel),
+		ProfileID: profileID, Provider: profile.Provider, Protocol: profile.Protocol, APIKey: profile.APIKey,
+		BaseURL: profile.BaseURL, Model: profile.Model, Headers: maps.Clone(profile.Headers),
+		ProtocolOptions: cloneAnyMap(profile.ProtocolOptions), SessionKeyMapping: clonePtr(profile.SessionKeyMapping),
+		Temperature: temp, ContextWindowTokens: *profile.ContextWindowTokens, MaxTokens: profile.MaxTokens, ThinkingLevel: thinking,
 	}
 }
 
-// ResolveModelProfileDraft validates an unsaved model together with its shared
-// endpoint. Empty credentials inherit only from the stored endpoint with the
-// same ID and unchanged credential scope.
 func ResolveModelProfileDraft(cfg *Config, endpoint ModelEndpointSettings, profile ModelProfileSettings) (ResolvedModelSettings, error) {
 	if cfg == nil {
 		return ResolvedModelSettings{}, fmt.Errorf("config is nil")
 	}
-	endpoint.ID = firstNonEmpty(modelEndpointID(endpoint), strings.TrimSpace(profile.EndpointID), "__model_endpoint_draft__")
-	if stored, ok := findModelEndpoint(cfg, endpoint.ID); ok {
-		endpoint = mergeModelEndpoint(stored, endpoint)
-	}
-	profile.EndpointID = endpoint.ID
-	temporary := *cfg
-	temporary.ModelEndpoints = append([]ModelEndpointSettings(nil), cfg.ModelEndpoints...)
-	replaced := false
-	for index, current := range temporary.ModelEndpoints {
-		if modelEndpointID(current) == endpoint.ID {
-			temporary.ModelEndpoints[index] = endpoint
-			replaced = true
-			break
-		}
-	}
-	if !replaced {
-		temporary.ModelEndpoints = append(temporary.ModelEndpoints, endpoint)
-	}
-	return ResolveModelProfile(&temporary, profile)
+	tmp := *cfg
+	tmp.ModelEndpoints = modelCatalog.PrepareEndpointDraft(cfg.ModelEndpoints, endpoint, &profile, "__model_endpoint_draft__")
+	return ResolveModelProfile(&tmp, profile)
 }
 
-// ResolveModelProfile resolves an inline profile using the same inheritance as
-// an Agent selection. It is intended for validating unsaved settings drafts:
-// omitted secrets inherit from the stored profile/default, while routing and
-// model fields in the draft take precedence.
 func ResolveModelProfile(cfg *Config, draft ModelProfileSettings) (ResolvedModelSettings, error) {
 	if cfg == nil {
 		return ResolvedModelSettings{}, fmt.Errorf("config is nil")
 	}
-	originalID := modelProfileID(draft)
+	originalID := modelCatalog.ProfileID(draft)
 	if originalID == "" {
 		return ResolvedModelSettings{}, fmt.Errorf("model profile requires an id or model")
 	}
-	base := ModelProfileSettings{}
-	for _, profile := range cfg.ModelProfiles {
-		if modelProfileID(profile) == originalID {
-			base = profile
-			break
-		}
-	}
+	base, _ := findByID(cfg.ModelProfiles, originalID, modelCatalog.ProfileID)
 	draft = mergeModelProfile(base, draft)
-	const validationProfileID = "__model_validation__"
-	draft.ID = validationProfileID
-	temporary := *cfg
-	temporary.ModelProfiles = append(append([]ModelProfileSettings(nil), cfg.ModelProfiles...), draft)
-	temporary.AgentModels = AgentModelSettings{
-		Default: AgentModelOverride{ProfileID: validationProfileID},
-	}
-	resolved := ResolveAgentModel(&temporary, "")
+	const validationID = "__model_validation__"
+	draft.ID = validationID
+	tmp := *cfg
+	tmp.ModelProfiles = append(slices.Clone(cfg.ModelProfiles), draft)
+	tmp.AgentModels = AgentModelSettings{Default: AgentModelOverride{ProfileID: validationID}}
+	resolved := ResolveAgentModel(&tmp, "")
 	resolved.ProfileID = originalID
 	return resolved, nil
 }
 
-// ApplyAgentModelSelection overrides only the model identity and reasoning
-// effort for one Agent kind. Other per-Agent policy, such as temperature,
-// remains owned by Settings.
 func ApplyAgentModelSelection(cfg *Config, agentKind, profileID, thinkingLevel string) error {
 	if cfg == nil {
 		return fmt.Errorf("config is nil")
 	}
-	definition, ok := LookupAgentKind(strings.TrimSpace(agentKind))
-	if !ok || definition.ModelOverride == nil || definition.SetModelOverride == nil {
+	kind := strings.TrimSpace(agentKind)
+	if _, ok := LookupAgentKind(kind); !ok {
 		return fmt.Errorf("unsupported Agent kind %q", agentKind)
 	}
-	profileID = normalizeModelProfileID(profileID)
-	if !ModelProfileExists(cfg, profileID) {
+	if profileID = strings.TrimSpace(profileID); !ModelProfileExists(cfg, profileID) {
 		return fmt.Errorf("model profile %q does not exist", profileID)
 	}
 	level, err := providers.ParseThinkingLevel(thinkingLevel)
 	if err != nil {
 		return err
 	}
-	override := definition.ModelOverride(cfg.AgentModels)
-	override.ProfileID = profileID
-	override.ThinkingLevel = string(level)
-	definition.SetModelOverride(&cfg.AgentModels, override)
+	override := cfg.AgentModels.activeSlot(kind)
+	override.ProfileID, override.ThinkingLevel = profileID, string(level)
+	cfg.AgentModels.setActiveSlot(kind, override)
 	return nil
 }
 
-// ModelProfileExists reports whether a stable selectable profile ID exists.
-// The legacy/default profile is always present even when no explicit profiles
-// have been configured.
 func ModelProfileExists(cfg *Config, profileID string) bool {
-	profileID = normalizeModelProfileID(profileID)
-	if profileID == "default" {
+	if profileID = strings.TrimSpace(profileID); profileID == DefaultModelEndpointID {
 		return true
 	}
 	if cfg == nil || profileID == "" {
 		return false
 	}
-	for _, profile := range cfg.ModelProfiles {
-		if modelProfileID(profile) == profileID {
-			return true
-		}
-	}
-	return false
-}
-
-func mergeModelProfiles(parent, child []ModelProfileSettings) []ModelProfileSettings {
-	if len(child) == 0 {
-		return parent
-	}
-	out := make([]ModelProfileSettings, 0, len(parent)+len(child))
-	index := make(map[string]int, len(parent)+len(child))
-	for _, profile := range parent {
-		id := modelProfileID(profile)
-		if id == "" {
-			continue
-		}
-		profile.ID = id
-		index[id] = len(out)
-		out = append(out, profile)
-	}
-	for _, profile := range child {
-		id := modelProfileID(profile)
-		if id == "" {
-			continue
-		}
-		profile.ID = id
-		if i, ok := index[id]; ok {
-			out[i] = mergeModelProfile(out[i], profile)
-		} else {
-			index[id] = len(out)
-			out = append(out, profile)
-		}
-	}
-	return out
+	_, ok := findByID(cfg.ModelProfiles, profileID, modelCatalog.ProfileID)
+	return ok
 }
 
 func sanitizeModelProfiles(profiles []ModelProfileSettings) []ModelProfileSettings {
-	if len(profiles) == 0 {
-		return profiles
+	return modelCatalog.SanitizeProfiles(
+		profiles,
+		func(p *ModelProfileSettings) {
+			p.EndpointID, p.Model, p.Name = strings.TrimSpace(p.EndpointID), strings.TrimSpace(p.Model), strings.TrimSpace(p.Name)
+			p.ContextWindowTokens = clampIntPtr(p.ContextWindowTokens, 1, MaxContextWindowTokens)
+			p.MaxTokens = clampIntPtr(p.MaxTokens, 1, 0)
+		},
+		func(p ModelProfileSettings) bool {
+			return p.Name != "" || profileHasRouting[ModelEndpointSettings](p) || p.Temperature != nil || p.ContextWindowTokens != nil || p.MaxTokens != nil
+		},
+		nil,
+	)
+}
+
+func migrateModelEndpointSettings(settings Settings) (Settings, bool) {
+	migrated, hasLegacy := hasEmbeddedModelEndpointSettings(settings), hasLegacyTopLevelModelSettings(settings)
+	legacyDefault := migrateLegacyModelProfile(ModelProfileSettings{
+		ID: DefaultModelEndpointID, Name: "Default model", APIKey: settings.OpenAIAPIKey,
+		BaseURL: settings.OpenAIBaseURL, Model: settings.OpenAIModel, ContextWindowTokens: settings.OpenAIContextWindowTokens,
+	})
+	defaultEp := modelCatalog.EndpointFromProfile(legacyDefault, DefaultModelEndpointID)
+	rawEndpoints := settings.ModelEndpoints
+	if hasLegacy {
+		rawEndpoints = upsertByID(modelCatalog.SanitizeEndpoints(rawEndpoints), defaultEp, modelCatalog.EndpointID, modelCatalog.MergeEndpoint)
 	}
-	out := make([]ModelProfileSettings, 0, len(profiles))
-	for _, profile := range profiles {
-		profile.EndpointID = strings.TrimSpace(profile.EndpointID)
-		profile.Model = strings.TrimSpace(profile.Model)
-		profile.ID = modelProfileID(profile)
-		if profile.ID == "" {
-			// Settings autosave persists a newly added profile before the user has
-			// supplied its model identifier. Keep any meaningful partial draft so a
-			// successful save cannot make that active form disappear. Resolution and
-			// inheritance still ignore id-less profiles, so drafts cannot be selected
-			// by an Agent until the user fills in a model name or explicit ID.
-			if !hasModelProfileDraftFields(profile) {
-				continue
+	endpoints, profiles, hasDefaultProfile := modelCatalog.MigrateEmbedded(rawEndpoints, settings.ModelProfiles, defaultEp, func(raw ModelProfileSettings) ModelProfileSettings {
+		p := migrateLegacyModelProfile(raw)
+		if hasLegacy && strings.TrimSpace(raw.EndpointID) == "" && !profileHasRouting[ModelEndpointSettings](raw) {
+			if p.APIKey == "" {
+				p.APIKey = legacyDefault.APIKey
 			}
-			profile.Name = strings.TrimSpace(profile.Name)
-			profile.BaseURL = strings.TrimSpace(profile.BaseURL)
-			profile.ContextWindowTokens = normalizeModelProfileContextWindow(profile.ContextWindowTokens)
-			profile.MaxTokens = normalizeModelProfileMaxTokens(profile.MaxTokens)
-			out = append(out, profile)
-			continue
+			p.BaseURL = firstNonEmpty(p.BaseURL, legacyDefault.BaseURL)
 		}
-		if profile.Model == "" && profile.ID != "default" {
-			profile.Model = profile.ID
-		}
-		profile.Name = strings.TrimSpace(profile.Name)
-		profile.ContextWindowTokens = normalizeModelProfileContextWindow(profile.ContextWindowTokens)
-		profile.MaxTokens = normalizeModelProfileMaxTokens(profile.MaxTokens)
-		out = append(out, profile)
+		return p
+	})
+	if hasLegacy && !hasDefaultProfile {
+		legacyDefault.EndpointID = DefaultModelEndpointID
+		profiles = append([]ModelProfileSettings{modelCatalog.ClearProfileRoute(legacyDefault)}, profiles...)
 	}
-	return out
+	settings.OpenAIAPIKey, settings.OpenAIBaseURL, settings.OpenAIModel, settings.OpenAIContextWindowTokens = "", "", "", nil
+	settings.ModelEndpoints, settings.ModelProfiles = endpoints, profiles
+	return settings, migrated
 }
 
-// migrateLegacyModelProfile accepts the released OpenAI-prefixed profile
-// fields without overriding canonical values.
-func migrateLegacyModelProfile(profile ModelProfileSettings) ModelProfileSettings {
-	if profile.APIKey == "" {
-		profile.APIKey = profile.LegacyOpenAIAPIKey
-	}
-	if strings.TrimSpace(profile.BaseURL) == "" {
-		profile.BaseURL = profile.LegacyOpenAIBaseURL
-	}
-	if strings.TrimSpace(profile.Model) == "" {
-		profile.Model = profile.LegacyOpenAIModel
-	}
-	profile.LegacyOpenAIAPIKey = ""
-	profile.LegacyOpenAIBaseURL = ""
-	profile.LegacyOpenAIModel = ""
-	return profile
+func hasLegacyTopLevelModelSettings(s Settings) bool {
+	return s.OpenAIAPIKey != "" || strings.TrimSpace(s.OpenAIBaseURL) != "" ||
+		strings.TrimSpace(s.OpenAIModel) != "" || s.OpenAIContextWindowTokens != nil
 }
 
-func hasModelProfileDraftFields(profile ModelProfileSettings) bool {
-	return strings.TrimSpace(profile.Name) != "" ||
-		strings.TrimSpace(profile.Provider) != "" ||
-		strings.TrimSpace(profile.Protocol) != "" ||
-		profile.APIKey != "" ||
-		strings.TrimSpace(profile.BaseURL) != "" ||
-		len(profile.Headers) != 0 ||
-		len(profile.ProtocolOptions) != 0 ||
-		profile.SessionKeyMapping != nil ||
-		profile.Temperature != nil ||
-		profile.ContextWindowTokens != nil ||
-		profile.MaxTokens != nil
+func hasEmbeddedModelEndpointSettings(s Settings) bool {
+	return hasLegacyTopLevelModelSettings(s) || slices.ContainsFunc(s.ModelProfiles, func(p ModelProfileSettings) bool {
+		return profileHasRouting[ModelEndpointSettings](p) || p.LegacyOpenAIAPIKey != "" || p.LegacyOpenAIBaseURL != "" || p.LegacyOpenAIModel != "" ||
+			(strings.TrimSpace(p.EndpointID) == "" && firstNonEmpty(p.ID, p.Model) != "")
+	})
 }
 
-func normalizeModelProfileContextWindow(tokens *int) *int {
-	if tokens == nil {
-		return nil
-	}
-	if *tokens <= 0 {
-		return nil
-	}
-	if *tokens > MaxContextWindowTokens {
-		*tokens = MaxContextWindowTokens
-	}
-	return tokens
+func legacyModelProfile(cfg *Config) ModelProfileSettings {
+	return normalizeModelProfileRouting(ModelProfileSettings{
+		ID: DefaultModelEndpointID, Name: "默认模型", APIKey: cfg.OpenAIAPIKey, BaseURL: cfg.OpenAIBaseURL,
+		Model: cfg.OpenAIModel, ContextWindowTokens: intPtr(resolveInt(&cfg.OpenAIContextWindowTokens, DefaultContextWindowTokens, 1, 0)),
+	})
 }
 
-func normalizeModelProfileMaxTokens(tokens *int) *int {
-	if tokens == nil || *tokens <= 0 {
-		return nil
+func legacyModelEndpoint(cfg *Config) ModelEndpointSettings {
+	if cfg == nil {
+		return ModelEndpointSettings{ID: DefaultModelEndpointID}
 	}
-	return tokens
+	return modelCatalog.EndpointFromProfile(legacyModelProfile(cfg), DefaultModelEndpointID)
+}
+
+func migrateLegacyModelProfile(p ModelProfileSettings) ModelProfileSettings {
+	if p.APIKey == "" {
+		p.APIKey = p.LegacyOpenAIAPIKey
+	}
+	p.BaseURL, p.Model = firstNonEmpty(p.BaseURL, p.LegacyOpenAIBaseURL), firstNonEmpty(p.Model, p.LegacyOpenAIModel)
+	p.LegacyOpenAIAPIKey, p.LegacyOpenAIBaseURL, p.LegacyOpenAIModel = "", "", ""
+	return p
 }
 
 func mergeModelProfile(parent, child ModelProfileSettings) ModelProfileSettings {
 	out := parent
-	previousProvider := strings.TrimSpace(out.Provider)
-	previousProtocol := strings.TrimSpace(out.Protocol)
-	previousScope := modelCredentialScope(out)
-	if id := modelProfileID(child); id != "" {
+	prevProvider, prevProtocol := strings.TrimSpace(out.Provider), strings.TrimSpace(out.Protocol)
+	prevScope := originCredentialScope(out.BaseURL, out.Provider)
+	if id := firstNonEmpty(child.ID, child.Model); id != "" {
 		out.ID = id
 	}
 	out.Name = strings.TrimSpace(child.Name)
-	if child.Enabled != nil {
-		out.Enabled = child.Enabled
-	}
-	if child.EndpointID != "" {
-		out.EndpointID = strings.TrimSpace(child.EndpointID)
-	}
+	coalescePtr(&out.Enabled, child.Enabled)
+	overrideTrim(&out.EndpointID, child.EndpointID)
 	if child.Provider != "" {
-		inheritedProvider := strings.TrimSpace(out.Provider)
-		if inheritedProvider == "" && strings.TrimSpace(out.BaseURL) != "" {
-			inheritedProvider = inferModelProvider(out.BaseURL)
+		inherited := strings.TrimSpace(out.Provider)
+		if inherited == "" && strings.TrimSpace(out.BaseURL) != "" {
+			inherited = inferModelProvider(out.BaseURL)
 		}
-		providerChanged := inheritedProvider != "" && strings.TrimSpace(child.Provider) != inheritedProvider
-		if providerChanged && child.BaseURL == "" {
-			out.BaseURL = ""
-		}
-		if providerChanged && child.Protocol == "" {
-			out.Protocol = ""
+		if inherited != "" && strings.TrimSpace(child.Provider) != inherited {
+			if child.BaseURL == "" {
+				out.BaseURL = ""
+			}
+			if child.Protocol == "" {
+				out.Protocol = ""
+			}
 		}
 		out.Provider = strings.TrimSpace(child.Provider)
 	}
-	if child.Protocol != "" {
-		out.Protocol = strings.TrimSpace(child.Protocol)
-	}
+	overrideTrim(&out.Protocol, child.Protocol)
 	if child.BaseURL != "" {
 		out.BaseURL = child.BaseURL
 	}
-	// Credentials and compatibility settings may be inherited across settings
-	// layers, but never silently cross an endpoint origin. Protocol options are
-	// additionally scoped to their wire protocol. Explicit child values below
-	// can establish the new route after inherited values have been discarded.
-	if previousScope != modelCredentialScope(out) {
-		out.APIKey = ""
-		out.Headers = nil
-		out.ProtocolOptions = nil
-		out.SessionKeyMapping = nil
-	} else if previousProtocol != strings.TrimSpace(out.Protocol) {
-		out.ProtocolOptions = nil
-		out.SessionKeyMapping = nil
+	if prevScope != originCredentialScope(out.BaseURL, out.Provider) {
+		out.APIKey, out.Headers, out.ProtocolOptions, out.SessionKeyMapping = "", nil, nil, nil
+	} else if prevProtocol != strings.TrimSpace(out.Protocol) {
+		out.ProtocolOptions, out.SessionKeyMapping = nil, nil
 	}
-	if previousProvider != strings.TrimSpace(out.Provider) {
+	if prevProvider != strings.TrimSpace(out.Provider) {
 		out.SessionKeyMapping = nil
 	}
 	if child.APIKey != "" {
 		out.APIKey = child.APIKey
 	}
-	if child.Model != "" {
-		out.Model = strings.TrimSpace(child.Model)
-	}
+	overrideTrim(&out.Model, child.Model)
 	if child.Headers != nil {
-		out.Headers = mergeModelProfileHeaders(out.Headers, child.Headers)
+		if out.Headers == nil {
+			out.Headers = maps.Clone(child.Headers)
+		} else {
+			out.Headers = maps.Clone(out.Headers)
+			maps.Copy(out.Headers, child.Headers)
+		}
 	}
 	if child.ProtocolOptions != nil {
-		out.ProtocolOptions = mergeModelProfileOptions(out.ProtocolOptions, child.ProtocolOptions)
+		out.ProtocolOptions = mergeAnyMap(out.ProtocolOptions, child.ProtocolOptions)
 	}
 	if child.SessionKeyMapping != nil {
-		out.SessionKeyMapping = cloneModelProfileSessionKeyMapping(child.SessionKeyMapping)
+		out.SessionKeyMapping = clonePtr(child.SessionKeyMapping)
 	}
-	if child.Temperature != nil {
-		out.Temperature = child.Temperature
-	}
-	if child.ContextWindowTokens != nil {
-		out.ContextWindowTokens = child.ContextWindowTokens
-	}
-	if child.MaxTokens != nil {
-		out.MaxTokens = child.MaxTokens
-	}
+	coalescePtr(&out.Temperature, child.Temperature)
+	coalescePtr(&out.ContextWindowTokens, child.ContextWindowTokens)
+	coalescePtr(&out.MaxTokens, child.MaxTokens)
 	return out
-}
-
-func sameModelCredentialScope(left, right ModelProfileSettings) bool {
-	return modelCredentialScope(left) == modelCredentialScope(right)
-}
-
-func modelCredentialScope(profile ModelProfileSettings) string {
-	baseURL := strings.TrimSpace(profile.BaseURL)
-	if baseURL != "" {
-		if parsed, err := url.Parse(baseURL); err == nil && parsed.Scheme != "" && parsed.Host != "" {
-			// API credentials are generally valid across protocol paths on one
-			// origin (for example DeepSeek's root and /anthropic endpoints), but
-			// must not follow a draft to another network destination.
-			return "origin:" + strings.ToLower(parsed.Scheme) + "://" + strings.ToLower(parsed.Host)
-		}
-		return "endpoint:" + strings.ToLower(strings.TrimRight(baseURL, "/"))
-	}
-	return "provider:" + strings.ToLower(strings.TrimSpace(profile.Provider))
 }
 
 func mergeAgentModelOverride(parent, child AgentModelOverride) AgentModelOverride {
-	out := parent
-	if child.ProfileID != "" {
-		out.ProfileID = normalizeModelProfileID(child.ProfileID)
-	}
-	if child.Temperature != nil {
-		out.Temperature = child.Temperature
-	}
+	overrideTrim(&parent.ProfileID, child.ProfileID)
+	coalescePtr(&parent.Temperature, child.Temperature)
 	if child.ThinkingLevel != "" {
-		out.ThinkingLevel = normalizeThinkingLevel(child.ThinkingLevel)
+		parent.ThinkingLevel = normalizeThinkingLevel(child.ThinkingLevel)
 	}
-	return out
+	return parent
 }
 
-func agentModelOverrideFor(settings AgentModelSettings, agentKind string) AgentModelOverride {
-	if definition, ok := LookupAgentKind(agentKind); ok && definition.ModelOverride != nil {
-		return definition.ModelOverride(settings)
+func normalizeModelProfileRouting(p ModelProfileSettings) ModelProfileSettings {
+	p = migrateLegacyModelProfile(p)
+	p.Provider, p.Protocol = strings.TrimSpace(p.Provider), strings.TrimSpace(p.Protocol)
+	if p.SessionKeyMapping != nil {
+		m := *p.SessionKeyMapping
+		m.Location, m.Name = providers.SessionKeyLocation(strings.ToLower(strings.TrimSpace(string(m.Location)))), strings.TrimSpace(m.Name)
+		p.SessionKeyMapping = &m
 	}
-	return AgentModelOverride{}
-}
-
-func legacyModelProfile(cfg *Config) ModelProfileSettings {
-	contextWindowTokens := cfg.OpenAIContextWindowTokens
-	if contextWindowTokens <= 0 {
-		contextWindowTokens = DefaultContextWindowTokens
+	explicitProvider := p.Provider != ""
+	if !explicitProvider && strings.TrimSpace(p.BaseURL) != "" {
+		p.Provider = inferModelProvider(p.BaseURL)
 	}
-	return normalizeModelProfileRouting(ModelProfileSettings{
-		ID:                  "default",
-		Name:                "默认模型",
-		APIKey:              cfg.OpenAIAPIKey,
-		BaseURL:             cfg.OpenAIBaseURL,
-		Model:               cfg.OpenAIModel,
-		ContextWindowTokens: intPtr(contextWindowTokens),
-	})
-}
-
-func normalizeModelProfileRouting(profile ModelProfileSettings) ModelProfileSettings {
-	profile = migrateLegacyModelProfile(profile)
-	profile.Provider = strings.TrimSpace(profile.Provider)
-	profile.Protocol = strings.TrimSpace(profile.Protocol)
-	if profile.SessionKeyMapping != nil {
-		profile.SessionKeyMapping = cloneModelProfileSessionKeyMapping(profile.SessionKeyMapping)
-		profile.SessionKeyMapping.Location = providers.SessionKeyLocation(strings.ToLower(strings.TrimSpace(string(profile.SessionKeyMapping.Location))))
-		profile.SessionKeyMapping.Name = strings.TrimSpace(profile.SessionKeyMapping.Name)
+	if p.Protocol == "" && p.Provider != "" && !explicitProvider {
+		p.Protocol = string(providers.ProtocolOpenAIChatCompletions)
 	}
-	explicitProvider := profile.Provider != ""
-	if profile.Provider == "" && strings.TrimSpace(profile.BaseURL) != "" {
-		profile.Provider = inferModelProvider(profile.BaseURL)
-	}
-	if profile.Protocol == "" && profile.Provider != "" && !explicitProvider {
-		// Profiles written before provider/protocol existed always used Chat
-		// Completions. Preserve that behavior only when provider was inferred;
-		// explicit providers let the central registry select their preset default.
-		profile.Protocol = string(providers.ProtocolOpenAIChatCompletions)
-	}
-	return profile
+	return p
 }
 
 func inferModelProvider(baseURL string) string {
 	normalized := strings.ToLower(strings.TrimSpace(baseURL))
-	switch {
-	case strings.Contains(normalized, "api.deepseek.com"):
-		return string(providers.ProviderDeepSeek)
-	case strings.Contains(normalized, "api.openai.com"):
-		return string(providers.ProviderOpenAI)
-	case strings.Contains(normalized, "ark.cn-beijing.volces.com"):
-		return string(providers.ProviderVolcengine)
-	case strings.Contains(normalized, "generativelanguage.googleapis.com"):
-		return string(providers.ProviderGoogle)
-	default:
-		return string(providers.ProviderOpenAICompatible)
-	}
-}
-
-func normalizeModelProfileID(id string) string {
-	return strings.TrimSpace(id)
-}
-
-func cloneModelProfileHeaders(headers map[string]string) map[string]string {
-	if headers == nil {
-		return nil
-	}
-	clone := make(map[string]string, len(headers))
-	for key, value := range headers {
-		clone[key] = value
-	}
-	return clone
-}
-
-func cloneModelProfileSessionKeyMapping(mapping *providers.SessionKeyMapping) *providers.SessionKeyMapping {
-	if mapping == nil {
-		return nil
-	}
-	clone := *mapping
-	return &clone
-}
-
-func mergeModelProfileHeaders(parent, child map[string]string) map[string]string {
-	result := cloneModelProfileHeaders(parent)
-	if result == nil {
-		result = make(map[string]string, len(child))
-	}
-	for key, value := range child {
-		result[key] = value
-	}
-	return result
-}
-
-func cloneModelProfileOptions(options map[string]any) map[string]any {
-	if options == nil {
-		return nil
-	}
-	return mergeModelProfileOptions(nil, options)
-}
-
-func mergeModelProfileOptions(parent, child map[string]any) map[string]any {
-	result := make(map[string]any, len(parent)+len(child))
-	for key, value := range parent {
-		if nested, ok := value.(map[string]any); ok {
-			result[key] = mergeModelProfileOptions(nil, nested)
-		} else {
-			result[key] = value
+	for _, host := range []struct {
+		match string
+		id    providers.ProviderID
+	}{
+		{"api.deepseek.com", providers.ProviderDeepSeek},
+		{"api.openai.com", providers.ProviderOpenAI},
+		{"ark.cn-beijing.volces.com", providers.ProviderVolcengine},
+		{"generativelanguage.googleapis.com", providers.ProviderGoogle},
+	} {
+		if strings.Contains(normalized, host.match) {
+			return string(host.id)
 		}
 	}
-	for key, value := range child {
-		if nested, ok := value.(map[string]any); ok {
-			if base, ok := result[key].(map[string]any); ok {
-				result[key] = mergeModelProfileOptions(base, nested)
-			} else {
-				result[key] = mergeModelProfileOptions(nil, nested)
-			}
-		} else {
-			result[key] = value
-		}
-	}
-	return result
+	return string(providers.ProviderOpenAICompatible)
 }
 
-func modelProfileID(profile ModelProfileSettings) string {
-	if id := normalizeModelProfileID(profile.ID); id != "" {
-		return id
-	}
-	return strings.TrimSpace(profile.Model)
-}
-
-func normalizeThinkingLevel(value string) string {
-	return string(providers.NormalizeThinkingLevel(value))
-}
-
-func resolvedThinkingLevel(value string) string {
-	if strings.TrimSpace(value) == "" {
-		return string(providers.ThinkingLevelDefault)
-	}
-	return normalizeThinkingLevel(value)
-}
+func normalizeThinkingLevel(v string) string { return string(providers.NormalizeThinkingLevel(v)) }

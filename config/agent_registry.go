@@ -1,7 +1,11 @@
 package config
 
 import (
+	"maps"
+	"reflect"
 	"runtime"
+	"slices"
+	"strings"
 
 	agentschema "github.com/alfredxw/denova/agent/schema"
 	agenttool "github.com/alfredxw/denova/agent/tool"
@@ -11,254 +15,307 @@ const (
 	AgentKindIDE              = "ide"
 	AgentKindGeneral          = "general"
 	AgentKindInteractiveStory = "interactive_story"
-	// AgentKindConfigManager is retained only to decode Beta settings and
-	// journals. Configuration work now runs in General or Writing Project Agents.
+	// AgentKindConfigManager is retained only to decode Beta settings and journals.
 	AgentKindConfigManager  = "config_manager"
 	AgentKindVersionSummary = "version_summary"
 	AgentKindToolAgent      = "tool_agent"
 	AgentKindImage          = "image"
+
+	AgentContractGeneralProject = "project.general.v1"
+	AgentContractWritingPrimary = "writing.primary.v1"
+	AgentContractGameNarrator   = "game.narrator.v1"
+	AgentContractImageCreator   = "image.creator.v1"
 )
 
-// AgentKindDefinition is the registry entry for one runtime Agent kind.
-// Config accessors keep the persisted TOML/JSON shape stable while avoiding
-// scattered agent-kind switches for model, tool, prompt and session behavior.
+var agentSlotNames = [8]string{
+	"default", AgentKindGeneral, AgentKindIDE, AgentKindInteractiveStory,
+	AgentKindConfigManager, AgentKindVersionSummary, AgentKindToolAgent, AgentKindImage,
+}
+
+// AgentKindSlots holds one slot per built-in Agent kind plus Default and the
+// retired ConfigManager tombstone, preserving the exact persisted TOML/JSON shape.
+type AgentKindSlots[T any] struct {
+	Default          T `toml:"default,omitempty" json:"default,omitempty"`
+	General          T `toml:"general,omitempty" json:"general,omitempty"`
+	IDE              T `toml:"ide,omitempty" json:"ide,omitempty"`
+	InteractiveStory T `toml:"interactive_story,omitempty" json:"interactive_story,omitempty"`
+	ConfigManager    T `toml:"config_manager,omitempty" json:"config_manager,omitempty"`
+	VersionSummary   T `toml:"version_summary,omitempty" json:"version_summary,omitempty"`
+	ToolAgent        T `toml:"tool_agent,omitempty" json:"tool_agent,omitempty"`
+	Image            T `toml:"image,omitempty" json:"image,omitempty"`
+}
+
+func (s *AgentKindSlots[T]) allPtrs() [8]*T {
+	return [8]*T{&s.Default, &s.General, &s.IDE, &s.InteractiveStory, &s.ConfigManager, &s.VersionSummary, &s.ToolAgent, &s.Image}
+}
+
+func (s *AgentKindSlots[T]) slotPtr(kind string) *T {
+	ptrs := s.allPtrs()
+	for i, name := range agentSlotNames {
+		if name != AgentKindConfigManager && name == kind {
+			return ptrs[i]
+		}
+	}
+	return nil
+}
+
+func (s AgentKindSlots[T]) activeSlot(kind string) T {
+	if kind != "default" {
+		if ptr := s.slotPtr(kind); ptr != nil {
+			return *ptr
+		}
+	}
+	var zero T
+	return zero
+}
+
+func (s *AgentKindSlots[T]) setActiveSlot(kind string, value T) {
+	if kind != "default" {
+		if ptr := s.slotPtr(kind); ptr != nil {
+			*ptr = value
+		}
+	}
+}
+
+func mergeAgentSlots[T any](parent, child AgentKindSlots[T], merge func(T, T) T) AgentKindSlots[T] {
+	var out AgentKindSlots[T]
+	dp, pp, cp := out.allPtrs(), parent.allPtrs(), child.allPtrs()
+	for i := range dp {
+		*dp[i] = merge(*pp[i], *cp[i])
+	}
+	return out
+}
+
+func mapAgentSlots[T any](s AgentKindSlots[T], fn func(T) T) AgentKindSlots[T] {
+	for _, p := range s.allPtrs() {
+		*p = fn(*p)
+	}
+	return s
+}
+
+func replaceActiveAgentSlots[T any](dst *AgentKindSlots[T], src AgentKindSlots[T]) {
+	cm := dst.ConfigManager
+	*dst = src
+	dst.ConfigManager = cm
+}
+
 type AgentKindDefinition struct {
-	Kind      string
-	SessionID string
-	// ToolCapabilities is the authoritative capability ceiling for this
-	// Agent kind, as well as the stable display order of its tool manifest.
-	ToolCapabilities   []string
-	ModelOverride      func(AgentModelSettings) AgentModelOverride
-	SetModelOverride   func(*AgentModelSettings, AgentModelOverride)
-	ToolOverride       func(AgentToolSettings) AgentToolOverride
-	SetToolOverride    func(*AgentToolSettings, AgentToolOverride)
-	PromptOverride     func(AgentPromptSettings) AgentPromptOverride
-	SetPromptOverride  func(*AgentPromptSettings, AgentPromptOverride)
-	SkillOverride      func(AgentSkillSettings) AgentSkillOverride
-	SetSkillOverride   func(*AgentSkillSettings, AgentSkillOverride)
-	ContextOverride    func(AgentContextSettings) AgentContextOverride
-	SetContextOverride func(*AgentContextSettings, AgentContextOverride)
+	Kind, SessionID  string
+	ToolCapabilities []string
+}
+
+var commonPrimaryToolCaps = []string{
+	AgentToolFilesystemRead, AgentToolWorkspaceWrite, AgentToolShell, AgentToolWebSearch, AgentToolWebFetch,
+	AgentToolBrowser, AgentToolAsk, AgentToolTodo, AgentToolSkills, AgentToolDelegation, AgentToolScript,
+	AgentToolConfigRead, AgentToolConfigApply,
 }
 
 var agentKindRegistry = []AgentKindDefinition{
-	{
-		Kind: AgentKindGeneral,
-		ToolCapabilities: []string{
-			AgentToolFilesystemRead, AgentToolWorkspaceWrite, AgentToolShell,
-			AgentToolWebSearch, AgentToolWebFetch, AgentToolBrowser,
-			AgentToolAsk, AgentToolTodo, AgentToolSkills, AgentToolDelegation,
-			AgentToolScript, AgentToolTrajectory,
-			AgentToolConfigRead, AgentToolConfigApply,
-		},
-		ModelOverride:      func(settings AgentModelSettings) AgentModelOverride { return settings.General },
-		SetModelOverride:   func(settings *AgentModelSettings, override AgentModelOverride) { settings.General = override },
-		ToolOverride:       func(settings AgentToolSettings) AgentToolOverride { return settings.General },
-		SetToolOverride:    func(settings *AgentToolSettings, override AgentToolOverride) { settings.General = override },
-		PromptOverride:     func(settings AgentPromptSettings) AgentPromptOverride { return settings.General },
-		SetPromptOverride:  func(settings *AgentPromptSettings, override AgentPromptOverride) { settings.General = override },
-		SkillOverride:      func(settings AgentSkillSettings) AgentSkillOverride { return settings.General },
-		SetSkillOverride:   func(settings *AgentSkillSettings, override AgentSkillOverride) { settings.General = override },
-		ContextOverride:    func(settings AgentContextSettings) AgentContextOverride { return settings.General },
-		SetContextOverride: func(settings *AgentContextSettings, override AgentContextOverride) { settings.General = override },
-	},
-	{
-		Kind: AgentKindIDE,
-		ToolCapabilities: []string{
-			AgentToolFilesystemRead, AgentToolWorkspaceWrite, AgentToolShell,
-			AgentToolWebSearch, AgentToolWebFetch, AgentToolBrowser,
-			AgentToolAsk, AgentToolTodo, AgentToolSkills, AgentToolDelegation,
-			AgentToolScript,
-			AgentToolConfigRead, AgentToolConfigApply,
-			AgentToolLoreRead, AgentToolLoreWrite, AgentToolImageGeneration,
-		},
-		ModelOverride:      func(settings AgentModelSettings) AgentModelOverride { return settings.IDE },
-		SetModelOverride:   func(settings *AgentModelSettings, override AgentModelOverride) { settings.IDE = override },
-		ToolOverride:       func(settings AgentToolSettings) AgentToolOverride { return settings.IDE },
-		SetToolOverride:    func(settings *AgentToolSettings, override AgentToolOverride) { settings.IDE = override },
-		PromptOverride:     func(settings AgentPromptSettings) AgentPromptOverride { return settings.IDE },
-		SetPromptOverride:  func(settings *AgentPromptSettings, override AgentPromptOverride) { settings.IDE = override },
-		SkillOverride:      func(settings AgentSkillSettings) AgentSkillOverride { return settings.IDE },
-		SetSkillOverride:   func(settings *AgentSkillSettings, override AgentSkillOverride) { settings.IDE = override },
-		ContextOverride:    func(settings AgentContextSettings) AgentContextOverride { return settings.IDE },
-		SetContextOverride: func(settings *AgentContextSettings, override AgentContextOverride) { settings.IDE = override },
-	},
-	{
-		Kind: AgentKindInteractiveStory,
-		ToolCapabilities: []string{
-			AgentToolFilesystemRead, AgentToolWebSearch, AgentToolWebFetch, AgentToolBrowser,
-			AgentToolSkills, AgentToolDelegation, AgentToolLoreRead,
-			AgentToolScript, AgentToolTodo,
-		},
-		ModelOverride:    func(settings AgentModelSettings) AgentModelOverride { return settings.InteractiveStory },
-		SetModelOverride: func(settings *AgentModelSettings, override AgentModelOverride) { settings.InteractiveStory = override },
-		ToolOverride:     func(settings AgentToolSettings) AgentToolOverride { return settings.InteractiveStory },
-		SetToolOverride:  func(settings *AgentToolSettings, override AgentToolOverride) { settings.InteractiveStory = override },
-		PromptOverride:   func(settings AgentPromptSettings) AgentPromptOverride { return settings.InteractiveStory },
-		SetPromptOverride: func(settings *AgentPromptSettings, override AgentPromptOverride) {
-			settings.InteractiveStory = override
-		},
-		SkillOverride:    func(settings AgentSkillSettings) AgentSkillOverride { return settings.InteractiveStory },
-		SetSkillOverride: func(settings *AgentSkillSettings, override AgentSkillOverride) { settings.InteractiveStory = override },
-		ContextOverride:  func(settings AgentContextSettings) AgentContextOverride { return settings.InteractiveStory },
-		SetContextOverride: func(settings *AgentContextSettings, override AgentContextOverride) {
-			settings.InteractiveStory = override
-		},
-	},
-	{
-		Kind:             AgentKindVersionSummary,
-		SessionID:        "version-summary-agent",
-		ModelOverride:    func(settings AgentModelSettings) AgentModelOverride { return settings.VersionSummary },
-		SetModelOverride: func(settings *AgentModelSettings, override AgentModelOverride) { settings.VersionSummary = override },
-		ToolOverride:     func(settings AgentToolSettings) AgentToolOverride { return settings.VersionSummary },
-		PromptOverride:   func(settings AgentPromptSettings) AgentPromptOverride { return settings.VersionSummary },
-		SkillOverride:    func(settings AgentSkillSettings) AgentSkillOverride { return settings.VersionSummary },
-		ContextOverride:  func(settings AgentContextSettings) AgentContextOverride { return settings.VersionSummary },
-	},
-	{
-		Kind:             AgentKindToolAgent,
-		SessionID:        "tool-agent",
-		ModelOverride:    func(settings AgentModelSettings) AgentModelOverride { return settings.ToolAgent },
-		SetModelOverride: func(settings *AgentModelSettings, override AgentModelOverride) { settings.ToolAgent = override },
-		ToolOverride:     func(settings AgentToolSettings) AgentToolOverride { return settings.ToolAgent },
-		PromptOverride:   func(settings AgentPromptSettings) AgentPromptOverride { return settings.ToolAgent },
-		SkillOverride:    func(settings AgentSkillSettings) AgentSkillOverride { return settings.ToolAgent },
-		ContextOverride:  func(settings AgentContextSettings) AgentContextOverride { return settings.ToolAgent },
-	},
-	{
-		Kind:      AgentKindImage,
-		SessionID: "image-agent",
-		ToolCapabilities: []string{
-			AgentToolFilesystemRead, AgentToolWorkspaceWrite, AgentToolShell,
-			AgentToolWebSearch, AgentToolWebFetch, AgentToolBrowser,
-			AgentToolSkills, AgentToolImageGeneration,
-		},
-		ModelOverride:      func(settings AgentModelSettings) AgentModelOverride { return settings.Image },
-		SetModelOverride:   func(settings *AgentModelSettings, override AgentModelOverride) { settings.Image = override },
-		ToolOverride:       func(settings AgentToolSettings) AgentToolOverride { return settings.Image },
-		SetToolOverride:    func(settings *AgentToolSettings, override AgentToolOverride) { settings.Image = override },
-		PromptOverride:     func(settings AgentPromptSettings) AgentPromptOverride { return settings.Image },
-		SetPromptOverride:  func(settings *AgentPromptSettings, override AgentPromptOverride) { settings.Image = override },
-		SkillOverride:      func(settings AgentSkillSettings) AgentSkillOverride { return settings.Image },
-		SetSkillOverride:   func(settings *AgentSkillSettings, override AgentSkillOverride) { settings.Image = override },
-		ContextOverride:    func(settings AgentContextSettings) AgentContextOverride { return settings.Image },
-		SetContextOverride: func(settings *AgentContextSettings, override AgentContextOverride) { settings.Image = override },
-	},
+	{Kind: AgentKindGeneral, ToolCapabilities: append(slices.Clone(commonPrimaryToolCaps[:11]), AgentToolTrajectory, AgentToolConfigRead, AgentToolConfigApply)},
+	{Kind: AgentKindIDE, ToolCapabilities: append(slices.Clone(commonPrimaryToolCaps), AgentToolLoreRead, AgentToolLoreWrite, AgentToolImageGeneration)},
+	{Kind: AgentKindInteractiveStory, ToolCapabilities: []string{
+		AgentToolFilesystemRead, AgentToolWebSearch, AgentToolWebFetch, AgentToolBrowser,
+		AgentToolSkills, AgentToolDelegation, AgentToolLoreRead, AgentToolScript, AgentToolTodo,
+	}},
+	{Kind: AgentKindVersionSummary, SessionID: "version-summary-agent"},
+	{Kind: AgentKindToolAgent, SessionID: "tool-agent"},
+	{Kind: AgentKindImage, SessionID: "image-agent", ToolCapabilities: []string{
+		AgentToolFilesystemRead, AgentToolWorkspaceWrite, AgentToolShell, AgentToolWebSearch,
+		AgentToolWebFetch, AgentToolBrowser, AgentToolSkills, AgentToolImageGeneration,
+	}},
 }
 
-// AgentKindDefinitions returns all registered Agent kinds in stable UI/runtime order.
 func AgentKindDefinitions() []AgentKindDefinition {
 	out := make([]AgentKindDefinition, len(agentKindRegistry))
-	for index, definition := range agentKindRegistry {
-		out[index] = cloneAgentKindDefinition(definition)
+	for i, d := range agentKindRegistry {
+		d.ToolCapabilities = slices.Clone(d.ToolCapabilities)
+		out[i] = d
 	}
 	return out
 }
 
 func LookupAgentKind(kind string) (AgentKindDefinition, bool) {
-	for _, definition := range agentKindRegistry {
-		if definition.Kind == kind {
-			return cloneAgentKindDefinition(definition), true
-		}
+	if def, ok := findByID(agentKindRegistry, kind, func(d AgentKindDefinition) string { return d.Kind }); ok {
+		def.ToolCapabilities = slices.Clone(def.ToolCapabilities)
+		return def, true
 	}
 	return AgentKindDefinition{}, false
 }
 
-func cloneAgentKindDefinition(definition AgentKindDefinition) AgentKindDefinition {
-	definition.ToolCapabilities = append([]string(nil), definition.ToolCapabilities...)
-	return definition
+type AgentContractDefinition struct {
+	ID             string `json:"id"`
+	RuntimeKind    string `json:"runtime_kind"`
+	TitleKey       string `json:"title_key"`
+	DescriptionKey string `json:"description_key"`
 }
 
-// AgentToolCapability describes one configurable model-callable tool family.
+var agentContractRegistry = []AgentContractDefinition{
+	{AgentContractGeneralProject, AgentKindGeneral, "agents.general.title", "agents.contract.general"},
+	{AgentContractWritingPrimary, AgentKindIDE, "agents.ide.title", "agents.contract.writing"},
+	{AgentContractGameNarrator, AgentKindInteractiveStory, "agents.interactiveStory.title", "agents.contract.game"},
+	{AgentContractImageCreator, AgentKindImage, "agents.image.title", "agents.contract.image"},
+}
+
+func AgentContractDefinitions() []AgentContractDefinition { return slices.Clone(agentContractRegistry) }
+func LookupAgentContract(id string) (AgentContractDefinition, bool) {
+	return findByID(agentContractRegistry, strings.TrimSpace(id), func(d AgentContractDefinition) string { return d.ID })
+}
+func AgentContractForRuntimeKind(kind string) (AgentContractDefinition, bool) {
+	return findByID(agentContractRegistry, strings.TrimSpace(kind), func(d AgentContractDefinition) string { return d.RuntimeKind })
+}
+func IsReservedAgentID(id string) bool {
+	return slices.Contains(agentSlotNames[1:], strings.TrimSpace(id))
+}
+
 type AgentToolCapability struct {
-	Source         string
-	TitleKey       string
-	DescriptionKey string
-	Descriptor     AgentToolDescriptorSummary
-
-	toolNames           []string
-	toolDescriptors     map[string]agenttool.ToolDescriptor
-	windowsToolNames    []string
-	runtimeAvailability bool
-	runtimeResultLimits map[string]struct{}
-	subAgentUnavailable bool
+	Source, TitleKey, DescriptionKey string
+	Descriptor                       AgentToolDescriptorSummary
+	toolNames, windowsToolNames      []string
+	toolDescriptors                  map[string]AgentToolDescriptorSummary
+	runtimeAvailability, noSubAgent  bool
+	runtimeResultLimits              map[string]struct{}
 }
 
-var agentToolCapabilities = []AgentToolCapability{
-	withRuntimeResultLimit(capabilityDefinitionWithToolDescriptors(AgentToolFilesystemRead, "agents.tool.filesystemRead.title", "agents.tool.filesystemRead.subtitle", []string{"read", "glob", "grep"},
-		descriptorWithSource(readOnlyDescriptor(agenttool.ToolPresentationGeneric, agentschema.ToolResultRecoveryRead), agenttool.ToolSourceRead),
-		map[string]agenttool.ToolDescriptor{
-			"glob": descriptorWithSource(readOnlyDescriptor(agenttool.ToolPresentationGeneric, agentschema.ToolResultRecoveryRerun), agenttool.ToolSourceRead),
-			"grep": descriptorWithSource(readOnlyDescriptor(agenttool.ToolPresentationSearch, agentschema.ToolResultRecoveryRerun), agenttool.ToolSourceRead),
-		})),
-	withRuntimeResultLimit(capabilityDefinition(AgentToolWorkspaceWrite, "agents.tool.workspaceWrite.title", "agents.tool.workspaceWrite.subtitle", []string{"write", "edit"}, descriptorWithSource(workspaceWriteDescriptor(agenttool.ToolRecoveryReconcilable, agenttool.ToolPresentationFile), agenttool.ToolSourceWrite))),
-	withRuntimeResultLimit(runtimePlatformCapabilityDefinition(AgentToolShell, "agents.tool.shell.title", "agents.tool.shell.subtitle", []string{"bash"}, []string{"pwsh"}, descriptorWithSource(descriptorSummary(
-		agenttool.ToolExecutionWorkspaceExclusive, agenttool.ToolMutationExternal, agenttool.ToolPostCheckExternalReceipt,
-		agenttool.ToolRecoveryNonIdempotent, agenttool.SteeringFinishCurrent, agenttool.ToolPresentationTerminal,
-	), agenttool.ToolSourceShell))),
-	capabilityDefinition(AgentToolWebSearch, "agents.tool.webSearch.title", "agents.tool.webSearch.subtitle", []string{"web_search"}, descriptorWithSource(interruptibleReadDescriptor(agenttool.ToolPresentationSearch, agentschema.ToolResultRecoveryRerun, agentschema.ToolResultDeferred), agenttool.ToolSourceWeb)),
-	capabilityDefinition(AgentToolWebFetch, "agents.tool.webFetch.title", "agents.tool.webFetch.subtitle", []string{"web_fetch"}, descriptorWithSource(interruptibleReadDescriptor(agenttool.ToolPresentationWeb, agentschema.ToolResultRecoveryRefetch, agentschema.ToolResultEagerCandidate), agenttool.ToolSourceWeb)),
-	withRuntimeResultLimit(runtimeCapabilityDefinition(AgentToolBrowser, "agents.tool.browser.title", "agents.tool.browser.subtitle", []string{"browser"}, descriptorWithSource(descriptorSummary(
-		agenttool.ToolExecutionSessionExclusive, agenttool.ToolMutationExternal, agenttool.ToolPostCheckExternalReceipt,
-		agenttool.ToolRecoveryNonIdempotent, agenttool.SteeringFinishCurrent, agenttool.ToolPresentationBrowser,
-	), agenttool.ToolSourceWeb))),
-	runtimeSubAgentUnavailableCapabilityDefinition(AgentToolAsk, "agents.tool.ask.title", "agents.tool.ask.subtitle", []string{"ask"}, descriptorWithMaxResultBytes(descriptorWithRetention(descriptorSummary(
-		agenttool.ToolExecutionInteractiveWait, agenttool.ToolMutationNone, agenttool.ToolPostCheckNone,
-		agenttool.ToolRecoveryReadOnly, agenttool.SteeringInterruptibleWait, agenttool.ToolPresentationInteraction,
-	), agentschema.ToolResultProtected), 256<<10)),
-	subAgentUnavailableCapabilityDefinition(AgentToolTodo, "agents.tool.todo.title", "agents.tool.todo.subtitle", []string{"todo"}, descriptorWithSource(descriptorSummary(
-		agenttool.ToolExecutionSessionExclusive, agenttool.ToolMutationSession, agenttool.ToolPostCheckSessionState,
-		agenttool.ToolRecoveryIdempotent, agenttool.SteeringFinishCurrent, agenttool.ToolPresentationTodo,
-	), agenttool.ToolSourceWrite)),
-	withRuntimeResultLimit(runtimeCapabilityDefinitionWithToolDescriptors(AgentToolSkills, "agents.tool.skills.title", "agents.tool.skills.subtitle", []string{"skill", "read"}, readOnlyDescriptor(agenttool.ToolPresentationGeneric, agentschema.ToolResultRecoveryRerun), map[string]agenttool.ToolDescriptor{
-		"read": descriptorWithSource(readOnlyDescriptor(agenttool.ToolPresentationGeneric, agentschema.ToolResultRecoveryRead), agenttool.ToolSourceRead),
-	}), "read"),
-	withRuntimeResultLimit(runtimeSubAgentUnavailableCapabilityDefinitionWithToolDescriptors(
-		AgentToolDelegation, "agents.tool.delegation.title", "agents.tool.delegation.subtitle", []string{"send", "await", "list_agents"},
-		descriptorWithRetention(descriptorSummary(
-			agenttool.ToolExecutionChild, agenttool.ToolMutationNone, agenttool.ToolPostCheckNone,
-			agenttool.ToolRecoveryReconcilable, agenttool.SteeringFinishCurrent, agenttool.ToolPresentationDelegation,
-		), agentschema.ToolResultProtected),
-		map[string]agenttool.ToolDescriptor{
-			"await": descriptorWithRetention(descriptorSummary(
-				agenttool.ToolExecutionInteractiveWait, agenttool.ToolMutationNone, agenttool.ToolPostCheckNone,
-				agenttool.ToolRecoveryReadOnly, agenttool.SteeringInterruptibleWait, agenttool.ToolPresentationDelegation,
-			), agentschema.ToolResultProtected),
-			"list_agents": readOnlyDescriptor(agenttool.ToolPresentationDelegation, agentschema.ToolResultRecoveryRerun),
-		},
-	)),
-	withRuntimeResultLimit(capabilityDefinition(AgentToolScript, "agents.tool.script.title", "agents.tool.script.subtitle", []string{"script"}, descriptorWithRetention(descriptorSummary(
-		agenttool.ToolExecutionChild, agenttool.ToolMutationNone, agenttool.ToolPostCheckNone,
-		agenttool.ToolRecoveryNonIdempotent, agenttool.SteeringFinishCurrent, agenttool.ToolPresentationScript,
-	), agentschema.ToolResultProtected))),
-	withRuntimeResultLimit(runtimeSubAgentUnavailableCapabilityDefinitionWithToolDescriptors(
-		AgentToolTrajectory, "agents.tool.trajectory.title", "agents.tool.trajectory.subtitle",
-		[]string{"read"},
-		descriptorWithSource(readOnlyDescriptor(agenttool.ToolPresentationFile, agentschema.ToolResultRecoveryRead), agenttool.ToolSourceRead),
-		map[string]agenttool.ToolDescriptor{
-			"read": descriptorWithSource(readOnlyDescriptor(agenttool.ToolPresentationFile, agentschema.ToolResultRecoveryRead), agenttool.ToolSourceRead),
-		},
-	)),
-	withRuntimeResultLimit(capabilityDefinition(AgentToolConfigRead, "agents.tool.configRead.title", "agents.tool.configRead.subtitle", []string{"config_read"}, descriptorWithSource(readOnlyDescriptor(agenttool.ToolPresentationGeneric, agentschema.ToolResultRecoveryRerun), agenttool.ToolSourceRead))),
-	withRuntimeResultLimit(capabilityDefinition(AgentToolConfigApply, "agents.tool.configApply.title", "agents.tool.configApply.subtitle", []string{"config_apply"}, descriptorWithSource(descriptorSummary(
-		agenttool.ToolExecutionConfigExclusive, agenttool.ToolMutationConfig, agenttool.ToolPostCheckConfigRevision,
-		agenttool.ToolRecoveryReconcilable, agenttool.SteeringFinishCurrent, agenttool.ToolPresentationGeneric,
-	), agenttool.ToolSourceWrite))),
-	withRuntimeResultLimit(runtimeSubAgentUnavailableCapabilityDefinition(AgentToolEventRead, "agents.tool.eventRead.title", "agents.tool.eventRead.subtitle", []string{"read"}, descriptorWithSource(readOnlyDescriptor(agenttool.ToolPresentationGeneric, agentschema.ToolResultRecoveryRead), agenttool.ToolSourceRead))),
-	capabilityDefinition(AgentToolLoreRead, "agents.tool.loreRead.title", "agents.tool.loreRead.subtitle", []string{"query_lore_items", "list_lore_materials"}, descriptorWithSource(readOnlyDescriptor(agenttool.ToolPresentationGeneric, agentschema.ToolResultRecoveryRerun), agenttool.ToolSource("denova.lore"))),
-	capabilityDefinition(AgentToolLoreWrite, "agents.tool.loreWrite.title", "agents.tool.loreWrite.subtitle", []string{"write_lore_items"}, descriptorWithSource(workspaceWriteDescriptor(agenttool.ToolRecoveryReconcilable, agenttool.ToolPresentationFile), agenttool.ToolSource("denova.lore"))),
-	capabilityDefinition(AgentToolImageGeneration, "agents.tool.imageGeneration.title", "agents.tool.imageGeneration.subtitle", []string{"generate_image"}, descriptorWithSource(workspaceWriteDescriptor(agenttool.ToolRecoveryNonIdempotent, agenttool.ToolPresentationImage), agenttool.ToolSourceImage)),
-}
+type toolCapFlag uint8
+
+const (
+	capRuntime toolCapFlag = 1 << iota
+	capNoSub
+	capLimitAll
+)
+
+var agentToolCapabilities = func() []AgentToolCapability {
+	type spec struct {
+		source, key     string
+		tools, winTools []string
+		flags           toolCapFlag
+		limitOnly       []string
+		desc            agenttool.ToolDescriptor
+		overrides       map[string]agenttool.ToolDescriptor
+	}
+	mk := func(src agenttool.ToolSource, exec agenttool.ToolExecutionClass, mut agenttool.ToolMutationScope, post agenttool.ToolPostCheckPolicy, rec agenttool.ToolRecoveryClass, steer agenttool.SteeringPolicy, pres agenttool.ToolPresentationKind) agenttool.ToolDescriptor {
+		ret := agentschema.ToolResultDeferred
+		if mut != agenttool.ToolMutationNone || rec == agenttool.ToolRecoveryNonIdempotent {
+			ret = agentschema.ToolResultProtected
+		}
+		return agenttool.ToolDescriptor{
+			Source: src, Execution: exec, MutationScope: mut, PostCheck: post, Recovery: rec,
+			ResultProjection: agentschema.ToolResultBoundedModelContext, ResultRetention: ret,
+			Steering: steer, MaxResultBytes: 128 << 10, Presentation: agenttool.UniformToolPresentation(pres),
+		}
+	}
+	rd := func(src agenttool.ToolSource, pres agenttool.ToolPresentationKind, rk agentschema.ToolResultRecoveryKind) agenttool.ToolDescriptor {
+		d := mk(src, agenttool.ToolExecutionParallelRead, agenttool.ToolMutationNone, agenttool.ToolPostCheckNone, agenttool.ToolRecoveryReadOnly, agenttool.SteeringFinishCurrent, pres)
+		d.ResultRecoveryKind = rk
+		return d
+	}
+	webRd := func(pres agenttool.ToolPresentationKind, rk agentschema.ToolResultRecoveryKind, ret agentschema.ToolResultRetentionMode) agenttool.ToolDescriptor {
+		d := rd(agenttool.ToolSourceWeb, pres, rk)
+		d.Steering, d.ResultRetention = agenttool.SteeringInterruptibleWait, ret
+		return d
+	}
+	wr := func(src agenttool.ToolSource, rec agenttool.ToolRecoveryClass, pres agenttool.ToolPresentationKind) agenttool.ToolDescriptor {
+		return mk(src, agenttool.ToolExecutionWorkspaceExclusive, agenttool.ToolMutationWorkspace, agenttool.ToolPostCheckWorkspaceChange, rec, agenttool.SteeringFinishCurrent, pres)
+	}
+	prot := func(exec agenttool.ToolExecutionClass, rec agenttool.ToolRecoveryClass, steer agenttool.SteeringPolicy, pres agenttool.ToolPresentationKind, maxBytes int) agenttool.ToolDescriptor {
+		d := mk(agenttool.ToolSourceOther, exec, agenttool.ToolMutationNone, agenttool.ToolPostCheckNone, rec, steer, pres)
+		d.ResultRetention, d.MaxResultBytes = agentschema.ToolResultProtected, maxBytes
+		return d
+	}
+	mustSum := func(d agenttool.ToolDescriptor) AgentToolDescriptorSummary {
+		s, err := SummarizeAgentToolDescriptor(d)
+		if err != nil {
+			panic(err)
+		}
+		return s
+	}
+	specs := []spec{
+		{source: AgentToolFilesystemRead, key: "filesystemRead", tools: []string{"read", "glob", "grep"}, flags: capLimitAll,
+			desc: rd(agenttool.ToolSourceRead, agenttool.ToolPresentationGeneric, agentschema.ToolResultRecoveryRead),
+			overrides: map[string]agenttool.ToolDescriptor{
+				"glob": rd(agenttool.ToolSourceRead, agenttool.ToolPresentationGeneric, agentschema.ToolResultRecoveryRerun),
+				"grep": rd(agenttool.ToolSourceRead, agenttool.ToolPresentationSearch, agentschema.ToolResultRecoveryRerun),
+			}},
+		{source: AgentToolWorkspaceWrite, key: "workspaceWrite", tools: []string{"write", "edit"}, flags: capLimitAll,
+			desc: wr(agenttool.ToolSourceWrite, agenttool.ToolRecoveryReconcilable, agenttool.ToolPresentationFile)},
+		{source: AgentToolShell, key: "shell", tools: []string{"bash"}, winTools: []string{"pwsh"}, flags: capRuntime | capLimitAll,
+			desc: mk(agenttool.ToolSourceShell, agenttool.ToolExecutionWorkspaceExclusive, agenttool.ToolMutationExternal, agenttool.ToolPostCheckExternalReceipt, agenttool.ToolRecoveryNonIdempotent, agenttool.SteeringFinishCurrent, agenttool.ToolPresentationTerminal)},
+		{source: AgentToolWebSearch, key: "webSearch", tools: []string{"web_search"},
+			desc: webRd(agenttool.ToolPresentationSearch, agentschema.ToolResultRecoveryRerun, agentschema.ToolResultDeferred)},
+		{source: AgentToolWebFetch, key: "webFetch", tools: []string{"web_fetch"},
+			desc: webRd(agenttool.ToolPresentationWeb, agentschema.ToolResultRecoveryRefetch, agentschema.ToolResultEagerCandidate)},
+		{source: AgentToolBrowser, key: "browser", tools: []string{"browser"}, flags: capRuntime | capLimitAll,
+			desc: mk(agenttool.ToolSourceWeb, agenttool.ToolExecutionSessionExclusive, agenttool.ToolMutationExternal, agenttool.ToolPostCheckExternalReceipt, agenttool.ToolRecoveryNonIdempotent, agenttool.SteeringFinishCurrent, agenttool.ToolPresentationBrowser)},
+		{source: AgentToolAsk, key: "ask", tools: []string{"ask"}, flags: capRuntime | capNoSub,
+			desc: prot(agenttool.ToolExecutionInteractiveWait, agenttool.ToolRecoveryReadOnly, agenttool.SteeringInterruptibleWait, agenttool.ToolPresentationInteraction, 256<<10)},
+		{source: AgentToolTodo, key: "todo", tools: []string{"todo"}, flags: capNoSub,
+			desc: mk(agenttool.ToolSourceWrite, agenttool.ToolExecutionSessionExclusive, agenttool.ToolMutationSession, agenttool.ToolPostCheckSessionState, agenttool.ToolRecoveryIdempotent, agenttool.SteeringFinishCurrent, agenttool.ToolPresentationTodo)},
+		{source: AgentToolSkills, key: "skills", tools: []string{"skill", "read"}, flags: capRuntime, limitOnly: []string{"read"},
+			desc:      rd(agenttool.ToolSourceOther, agenttool.ToolPresentationGeneric, agentschema.ToolResultRecoveryRerun),
+			overrides: map[string]agenttool.ToolDescriptor{"read": rd(agenttool.ToolSourceRead, agenttool.ToolPresentationGeneric, agentschema.ToolResultRecoveryRead)}},
+		{source: AgentToolDelegation, key: "delegation", tools: []string{"send", "await", "list_agents"}, flags: capRuntime | capNoSub | capLimitAll,
+			desc: prot(agenttool.ToolExecutionChild, agenttool.ToolRecoveryReconcilable, agenttool.SteeringFinishCurrent, agenttool.ToolPresentationDelegation, 128<<10),
+			overrides: map[string]agenttool.ToolDescriptor{
+				"await":       prot(agenttool.ToolExecutionInteractiveWait, agenttool.ToolRecoveryReadOnly, agenttool.SteeringInterruptibleWait, agenttool.ToolPresentationDelegation, 128<<10),
+				"list_agents": rd(agenttool.ToolSourceOther, agenttool.ToolPresentationDelegation, agentschema.ToolResultRecoveryRerun),
+			}},
+		{source: AgentToolScript, key: "script", tools: []string{"script"}, flags: capLimitAll,
+			desc: prot(agenttool.ToolExecutionChild, agenttool.ToolRecoveryNonIdempotent, agenttool.SteeringFinishCurrent, agenttool.ToolPresentationScript, 128<<10)},
+		{source: AgentToolTrajectory, key: "trajectory", tools: []string{"read"}, flags: capRuntime | capNoSub | capLimitAll,
+			desc: rd(agenttool.ToolSourceRead, agenttool.ToolPresentationFile, agentschema.ToolResultRecoveryRead)},
+		{source: AgentToolConfigRead, key: "configRead", tools: []string{"config_read"}, flags: capLimitAll,
+			desc: rd(agenttool.ToolSourceRead, agenttool.ToolPresentationGeneric, agentschema.ToolResultRecoveryRerun)},
+		{source: AgentToolConfigApply, key: "configApply", tools: []string{"config_apply"}, flags: capLimitAll,
+			desc: mk(agenttool.ToolSourceWrite, agenttool.ToolExecutionConfigExclusive, agenttool.ToolMutationConfig, agenttool.ToolPostCheckConfigRevision, agenttool.ToolRecoveryReconcilable, agenttool.SteeringFinishCurrent, agenttool.ToolPresentationGeneric)},
+		{source: AgentToolEventRead, key: "eventRead", tools: []string{"read"}, flags: capRuntime | capNoSub | capLimitAll,
+			desc: rd(agenttool.ToolSourceRead, agenttool.ToolPresentationGeneric, agentschema.ToolResultRecoveryRead)},
+		{source: AgentToolLoreRead, key: "loreRead", tools: []string{"query_lore_items", "list_lore_materials"},
+			desc: rd(agenttool.ToolSource("denova.lore"), agenttool.ToolPresentationGeneric, agentschema.ToolResultRecoveryRerun)},
+		{source: AgentToolLoreWrite, key: "loreWrite", tools: []string{"write_lore_items"},
+			desc: wr(agenttool.ToolSource("denova.lore"), agenttool.ToolRecoveryReconcilable, agenttool.ToolPresentationFile)},
+		{source: AgentToolImageGeneration, key: "imageGeneration", tools: []string{"generate_image"},
+			desc: wr(agenttool.ToolSourceImage, agenttool.ToolRecoveryNonIdempotent, agenttool.ToolPresentationImage)},
+	}
+	out := make([]AgentToolCapability, 0, len(specs))
+	for _, s := range specs {
+		allNames, sum := append(slices.Clone(s.tools), s.winTools...), mustSum(s.desc)
+		descs := make(map[string]AgentToolDescriptorSummary, len(allNames))
+		for _, n := range allNames {
+			descs[n] = sum
+		}
+		for n, d := range s.overrides {
+			descs[n] = mustSum(d)
+		}
+		limitNames := s.limitOnly
+		if s.flags&capLimitAll != 0 {
+			limitNames = allNames
+		}
+		var limits map[string]struct{}
+		if len(limitNames) > 0 {
+			limits = make(map[string]struct{}, len(limitNames))
+			for _, n := range limitNames {
+				limits[n] = struct{}{}
+			}
+		}
+		out = append(out, AgentToolCapability{
+			Source: s.source, TitleKey: "agents.tool." + s.key + ".title", DescriptionKey: "agents.tool." + s.key + ".subtitle",
+			Descriptor: sum, toolNames: slices.Clone(s.tools), windowsToolNames: slices.Clone(s.winTools),
+			toolDescriptors: descs, runtimeAvailability: s.flags&capRuntime != 0, noSubAgent: s.flags&capNoSub != 0, runtimeResultLimits: limits,
+		})
+	}
+	return out
+}()
 
 func AgentToolCapabilities() []AgentToolCapability {
 	out := make([]AgentToolCapability, len(agentToolCapabilities))
-	for index, capability := range agentToolCapabilities {
-		out[index] = cloneAgentToolCapability(capability)
+	for i, c := range agentToolCapabilities {
+		c.toolNames, c.windowsToolNames = slices.Clone(c.toolNames), slices.Clone(c.windowsToolNames)
+		c.toolDescriptors, c.runtimeResultLimits = maps.Clone(c.toolDescriptors), maps.Clone(c.runtimeResultLimits)
+		out[i] = c
 	}
 	return out
 }
 
-// AgentToolDescriptorSummary is the complete stable execution, recovery, and
-// presentation contract for one concrete model-visible tool.
 type AgentToolDescriptorSummary struct {
 	Source             agenttool.ToolSource                `json:"source"`
 	Execution          agenttool.ToolExecutionClass        `json:"execution"`
@@ -274,9 +331,6 @@ type AgentToolDescriptorSummary struct {
 	ResultPresentation agenttool.ToolPresentationKind      `json:"result_presentation"`
 }
 
-// AgentToolCapabilityCatalogEntry is one platform-resolved capability. Its
-// order comes from the registry and its concrete tool names match the target
-// GOOS (bash on Unix-like hosts, pwsh on Windows).
 type AgentToolCapabilityCatalogEntry struct {
 	Capability           string                                `json:"capability"`
 	TitleKey             string                                `json:"title_key"`
@@ -290,11 +344,10 @@ type AgentToolCapabilityCatalogEntry struct {
 type AgentToolAvailability string
 
 const (
-	AgentToolAvailabilityAvailable    AgentToolAvailability = "available"
-	AgentToolAvailabilityRuntimeCheck AgentToolAvailability = "runtime_check"
-	AgentToolAvailabilityUnavailable  AgentToolAvailability = "unavailable"
-
-	AgentToolUnavailableDisabledByPolicy = "agents.tool.unavailable.disabledByPolicy"
+	AgentToolAvailabilityAvailable       AgentToolAvailability = "available"
+	AgentToolAvailabilityRuntimeCheck    AgentToolAvailability = "runtime_check"
+	AgentToolAvailabilityUnavailable     AgentToolAvailability = "unavailable"
+	AgentToolUnavailableDisabledByPolicy                       = "agents.tool.unavailable.disabledByPolicy"
 )
 
 type ResolvedAgentToolCapability struct {
@@ -304,343 +357,201 @@ type ResolvedAgentToolCapability struct {
 	UnavailableReasonKey string                `json:"unavailable_reason_key,omitempty"`
 }
 
-// AgentToolCapabilityCatalogForGOOS returns the complete capability catalog
-// in stable display order. It is metadata only; use an Agent manifest for the
-// capabilities that a concrete Agent can actually assemble.
 func AgentToolCapabilityCatalogForGOOS(goos string) []AgentToolCapabilityCatalogEntry {
-	capabilities := AgentToolCapabilities()
-	result := make([]AgentToolCapabilityCatalogEntry, 0, len(capabilities))
-	for _, capability := range capabilities {
-		result = append(result, catalogEntryForCapability(capability, goos, 0))
+	out := make([]AgentToolCapabilityCatalogEntry, len(agentToolCapabilities))
+	for i, c := range agentToolCapabilities {
+		out[i] = catalogEntryForCapability(c, goos, 0)
 	}
-	return result
+	return out
 }
 
-// ResolveAgentToolManifest retains the complete catalog view for callers that
-// do not select an Agent kind. Product settings should use the per-Agent form.
-func ResolveAgentToolManifest(settings ResolvedAgentToolSettings) []ResolvedAgentToolCapability {
-	return resolveAgentToolCapabilities(settings, AgentToolCapabilities(), runtime.GOOS, 0)
-}
-
-// ResolveAgentToolManifestForGOOS resolves only capabilities supported by the
-// selected Agent assembly. Dynamic host dependencies remain runtime_check
-// instead of being guessed by the config package.
 func ResolveAgentToolManifestForGOOS(settings ResolvedAgentToolSettings, agentKind, goos string, maxResultBytes ...int) []ResolvedAgentToolCapability {
-	definition, ok := LookupAgentKind(agentKind)
+	def, ok := LookupAgentKind(agentKind)
 	if !ok {
 		return []ResolvedAgentToolCapability{}
 	}
-	capabilities := make([]AgentToolCapability, 0, len(definition.ToolCapabilities))
-	for _, source := range definition.ToolCapabilities {
-		if capability, found := lookupAgentToolCapability(source); found {
-			capabilities = append(capabilities, capability)
+	limit := 0
+	for _, v := range maxResultBytes {
+		if v > 0 {
+			limit = v
+			break
 		}
 	}
-	return resolveAgentToolCapabilities(settings, capabilities, goos, firstPositiveInt(maxResultBytes...))
+	out := make([]ResolvedAgentToolCapability, 0, len(def.ToolCapabilities))
+	for _, src := range def.ToolCapabilities {
+		if c, found := findByID(agentToolCapabilities, src, func(c AgentToolCapability) string { return c.Source }); found {
+			allowed, avail, reason := AgentToolAllowed(settings, c.Source), AgentToolAvailabilityAvailable, ""
+			if !allowed {
+				avail, reason = AgentToolAvailabilityUnavailable, AgentToolUnavailableDisabledByPolicy
+			} else if c.runtimeAvailability {
+				avail = AgentToolAvailabilityRuntimeCheck
+			}
+			out = append(out, ResolvedAgentToolCapability{
+				AgentToolCapabilityCatalogEntry: catalogEntryForCapability(c, goos, limit),
+				Allowed:                         allowed, Availability: avail, UnavailableReasonKey: reason,
+			})
+		}
+	}
+	return out
 }
 
-// ResolveAgentToolManifestsForGOOS builds the settings API projection for all
-// registered Agent kinds, including explicit empty manifests for model-only
-// Agents.
 func ResolveAgentToolManifestsForGOOS(cfg *Config, goos string) map[string][]ResolvedAgentToolCapability {
+	limit := DefaultAgentToolResultLimitKB * 1024
+	if cfg != nil && cfg.AgentToolResultLimitKB > 0 {
+		limit = cfg.AgentToolResultLimitKB * 1024
+	}
 	result := make(map[string][]ResolvedAgentToolCapability, len(agentKindRegistry))
-	for _, definition := range AgentKindDefinitions() {
-		settings := ResolveAgentTools(cfg, definition.Kind)
-		result[definition.Kind] = ResolveAgentToolManifestForGOOS(settings, definition.Kind, goos, agentToolResultLimitBytes(cfg))
+	for _, def := range agentKindRegistry {
+		result[def.Kind] = ResolveAgentToolManifestForGOOS(ResolveAgentTools(cfg, def.Kind), def.Kind, goos, limit)
 	}
 	return result
 }
 
 func AgentToolAllowed(settings ResolvedAgentToolSettings, source string) bool {
-	for _, capability := range agentToolCapabilities {
-		if capability.Source == source {
-			return settings[source]
-		}
-	}
-	return false
+	_, ok := findByID(agentToolCapabilities, source, func(c AgentToolCapability) string { return c.Source })
+	return ok && settings[source]
 }
 
-func resolveAgentToolCapabilities(settings ResolvedAgentToolSettings, capabilities []AgentToolCapability, goos string, maxResultBytes int) []ResolvedAgentToolCapability {
-	result := make([]ResolvedAgentToolCapability, 0, len(capabilities))
-	for _, capability := range capabilities {
-		allowed := AgentToolAllowed(settings, capability.Source)
-		availability := AgentToolAvailabilityAvailable
-		reasonKey := ""
-		switch {
-		case !allowed:
-			availability = AgentToolAvailabilityUnavailable
-			reasonKey = AgentToolUnavailableDisabledByPolicy
-		case capability.runtimeAvailability:
-			availability = AgentToolAvailabilityRuntimeCheck
-		}
-		result = append(result, ResolvedAgentToolCapability{
-			AgentToolCapabilityCatalogEntry: catalogEntryForCapability(capability, goos, maxResultBytes),
-			Allowed:                         allowed,
-			Availability:                    availability,
-			UnavailableReasonKey:            reasonKey,
-		})
+func catalogEntryForCapability(c AgentToolCapability, goos string, maxResultBytes int) AgentToolCapabilityCatalogEntry {
+	if goos == "" {
+		goos = runtime.GOOS
 	}
-	return result
-}
-
-func lookupAgentToolCapability(source string) (AgentToolCapability, bool) {
-	for _, capability := range agentToolCapabilities {
-		if capability.Source == source {
-			return cloneAgentToolCapability(capability), true
-		}
+	names := c.toolNames
+	if goos == "windows" && len(c.windowsToolNames) != 0 {
+		names = c.windowsToolNames
 	}
-	return AgentToolCapability{}, false
-}
-
-func catalogEntryForCapability(capability AgentToolCapability, goos string, maxResultBytes int) AgentToolCapabilityCatalogEntry {
-	names := capability.toolNames
-	if normalizedGOOS(goos) == "windows" && len(capability.windowsToolNames) != 0 {
-		names = capability.windowsToolNames
+	desc, toolDescs := c.Descriptor, make(map[string]AgentToolDescriptorSummary, len(names))
+	for _, name := range names {
+		s := c.toolDescriptors[name]
+		if maxResultBytes > 0 && hasKey(c.runtimeResultLimits, name) {
+			s.MaxResultBytes = maxResultBytes
+		}
+		toolDescs[name] = s
 	}
-	descriptor := capability.Descriptor
-	toolDescriptors := summarizeToolDescriptors(capability.toolDescriptors, names)
-	if maxResultBytes > 0 {
-		for name, summary := range toolDescriptors {
-			if _, dynamic := capability.runtimeResultLimits[name]; !dynamic {
-				continue
-			}
-			summary.MaxResultBytes = maxResultBytes
-			toolDescriptors[name] = summary
-		}
-		if len(capability.runtimeResultLimits) == len(capability.toolDescriptors) {
-			descriptor.MaxResultBytes = maxResultBytes
-		}
+	if maxResultBytes > 0 && len(c.runtimeResultLimits) == len(c.toolDescriptors) {
+		desc.MaxResultBytes = maxResultBytes
 	}
 	return AgentToolCapabilityCatalogEntry{
-		Capability:           capability.Source,
-		TitleKey:             capability.TitleKey,
-		DescriptionKey:       capability.DescriptionKey,
-		ToolNames:            append([]string{}, names...),
-		Descriptor:           descriptor,
-		ToolDescriptors:      toolDescriptors,
-		AvailableToSubAgents: !capability.subAgentUnavailable,
+		Capability: c.Source, TitleKey: c.TitleKey, DescriptionKey: c.DescriptionKey,
+		ToolNames: slices.Clone(names), Descriptor: desc, ToolDescriptors: toolDescs, AvailableToSubAgents: !c.noSubAgent,
 	}
 }
 
-func agentToolResultLimitBytes(cfg *Config) int {
-	if cfg == nil || cfg.AgentToolResultLimitKB <= 0 {
-		return DefaultAgentToolResultLimitKB * 1024
+func SummarizeAgentToolDescriptor(d agenttool.ToolDescriptor) (AgentToolDescriptorSummary, error) {
+	if err := d.Validate(); err != nil {
+		return AgentToolDescriptorSummary{}, err
 	}
-	return cfg.AgentToolResultLimitKB * 1024
+	pres, err := d.Presentation.Normalize()
+	if err != nil {
+		return AgentToolDescriptorSummary{}, err
+	}
+	var out AgentToolDescriptorSummary
+	copyMatchingFields(reflect.ValueOf(&out).Elem(), reflect.ValueOf(&d).Elem(), nil)
+	out.CallPresentation, out.ResultPresentation = pres.Call, pres.Result
+	return out, nil
 }
 
-func firstPositiveInt(values ...int) int {
-	for _, value := range values {
-		if value > 0 {
-			return value
+func clonePtr[T any](p *T) *T {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func coalescePtr[T any](dst **T, src *T) {
+	if src != nil {
+		*dst = src
+	}
+}
+
+func mergePtrStruct[T any](parent, child T) T {
+	pv, cv := reflect.ValueOf(&parent).Elem(), reflect.ValueOf(&child).Elem()
+	for i := range pv.NumField() {
+		if f := cv.Field(i); f.Kind() == reflect.Pointer && !f.IsNil() {
+			pv.Field(i).Set(f)
 		}
 	}
-	return 0
+	return parent
 }
 
-func normalizedGOOS(goos string) string {
-	if goos == "" {
-		return runtime.GOOS
+func boolValue(value *bool, fallback bool) bool {
+	if value == nil {
+		return fallback
 	}
-	return goos
+	return *value
 }
 
-func cloneAgentToolCapability(capability AgentToolCapability) AgentToolCapability {
-	capability.toolNames = append([]string(nil), capability.toolNames...)
-	capability.toolDescriptors = cloneToolDescriptors(capability.toolDescriptors)
-	capability.windowsToolNames = append([]string(nil), capability.windowsToolNames...)
-	capability.runtimeResultLimits = cloneStringSet(capability.runtimeResultLimits)
-	return capability
-}
-
-func capabilityDefinition(source, titleKey, descriptionKey string, toolNames []string, descriptor agenttool.ToolDescriptor) AgentToolCapability {
-	toolDescriptors := make(map[string]agenttool.ToolDescriptor, len(toolNames))
-	for _, name := range toolNames {
-		toolDescriptors[name] = descriptor
+func mergeBoolMap(parent, child map[string]bool, normalize func(string) string) map[string]bool {
+	if len(parent) == 0 && len(child) == 0 {
+		return nil
 	}
-	return AgentToolCapability{
-		Source: source, TitleKey: titleKey, DescriptionKey: descriptionKey,
-		toolNames: append([]string(nil), toolNames...), Descriptor: mustSummarizeAgentToolDescriptor(descriptor),
-		toolDescriptors: toolDescriptors,
+	out := make(map[string]bool, len(parent)+len(child))
+	for _, m := range []map[string]bool{parent, child} {
+		for k, v := range m {
+			if normalize != nil {
+				if k = normalize(k); k == "" {
+					continue
+				}
+			}
+			out[k] = v
+		}
 	}
+	return out
 }
 
-func capabilityDefinitionWithToolDescriptors(source, titleKey, descriptionKey string, toolNames []string, descriptor agenttool.ToolDescriptor, overrides map[string]agenttool.ToolDescriptor) AgentToolCapability {
-	definition := capabilityDefinition(source, titleKey, descriptionKey, toolNames, descriptor)
-	for name, override := range overrides {
-		definition.toolDescriptors[name] = override
+func mergeNamedSlice[T any](parent, child []T, idOf func(T) string, setID func(*T, string), merge func(T, T) T, keepEmpty func(T) bool) []T {
+	if len(child) == 0 {
+		return parent
 	}
-	return definition
-}
-
-func platformCapabilityDefinition(source, titleKey, descriptionKey string, toolNames, windowsToolNames []string, descriptor agenttool.ToolDescriptor) AgentToolCapability {
-	definition := capabilityDefinition(source, titleKey, descriptionKey, toolNames, descriptor)
-	definition.windowsToolNames = append([]string(nil), windowsToolNames...)
-	for _, name := range windowsToolNames {
-		definition.toolDescriptors[name] = descriptor
+	out, index := make([]T, 0, len(parent)+len(child)), make(map[string]int, len(parent)+len(child))
+	put := func(item T, allowEmpty, allowMerge bool) {
+		id := idOf(item)
+		if id == "" {
+			if allowEmpty && keepEmpty != nil && keepEmpty(item) {
+				out = append(out, item)
+			}
+			return
+		}
+		if setID != nil {
+			setID(&item, id)
+		}
+		if i, ok := index[id]; ok && allowMerge {
+			out[i] = merge(out[i], item)
+			return
+		}
+		index[id] = len(out)
+		out = append(out, item)
 	}
-	return definition
-}
-
-func runtimePlatformCapabilityDefinition(source, titleKey, descriptionKey string, toolNames, windowsToolNames []string, descriptor agenttool.ToolDescriptor) AgentToolCapability {
-	definition := platformCapabilityDefinition(source, titleKey, descriptionKey, toolNames, windowsToolNames, descriptor)
-	definition.runtimeAvailability = true
-	return definition
-}
-
-func runtimeCapabilityDefinition(source, titleKey, descriptionKey string, toolNames []string, descriptor agenttool.ToolDescriptor) AgentToolCapability {
-	definition := capabilityDefinition(source, titleKey, descriptionKey, toolNames, descriptor)
-	definition.runtimeAvailability = true
-	return definition
-}
-
-func runtimeCapabilityDefinitionWithToolDescriptors(source, titleKey, descriptionKey string, toolNames []string, descriptor agenttool.ToolDescriptor, overrides map[string]agenttool.ToolDescriptor) AgentToolCapability {
-	definition := capabilityDefinitionWithToolDescriptors(source, titleKey, descriptionKey, toolNames, descriptor, overrides)
-	definition.runtimeAvailability = true
-	return definition
-}
-
-func subAgentUnavailableCapabilityDefinition(source, titleKey, descriptionKey string, toolNames []string, descriptor agenttool.ToolDescriptor) AgentToolCapability {
-	definition := capabilityDefinition(source, titleKey, descriptionKey, toolNames, descriptor)
-	definition.subAgentUnavailable = true
-	return definition
-}
-
-func runtimeSubAgentUnavailableCapabilityDefinition(source, titleKey, descriptionKey string, toolNames []string, descriptor agenttool.ToolDescriptor) AgentToolCapability {
-	definition := runtimeCapabilityDefinition(source, titleKey, descriptionKey, toolNames, descriptor)
-	definition.subAgentUnavailable = true
-	return definition
-}
-
-func runtimeSubAgentUnavailableCapabilityDefinitionWithToolDescriptors(
-	source, titleKey, descriptionKey string,
-	toolNames []string,
-	descriptor agenttool.ToolDescriptor,
-	overrides map[string]agenttool.ToolDescriptor,
-) AgentToolCapability {
-	definition := runtimeCapabilityDefinitionWithToolDescriptors(source, titleKey, descriptionKey, toolNames, descriptor, overrides)
-	definition.subAgentUnavailable = true
-	return definition
-}
-
-func withRuntimeResultLimit(definition AgentToolCapability, toolNames ...string) AgentToolCapability {
-	if len(toolNames) == 0 {
-		toolNames = append(append([]string(nil), definition.toolNames...), definition.windowsToolNames...)
+	for _, item := range parent {
+		put(item, false, false)
 	}
-	definition.runtimeResultLimits = make(map[string]struct{}, len(toolNames))
-	for _, name := range toolNames {
-		definition.runtimeResultLimits[name] = struct{}{}
+	for _, item := range child {
+		put(item, true, true)
 	}
-	return definition
+	return out
 }
 
-func descriptorSummary(execution agenttool.ToolExecutionClass, mutation agenttool.ToolMutationScope, postCheck agenttool.ToolPostCheckPolicy, recovery agenttool.ToolRecoveryClass, steering agenttool.SteeringPolicy, presentation agenttool.ToolPresentationKind) agenttool.ToolDescriptor {
-	retention := agentschema.ToolResultDeferred
-	if mutation != agenttool.ToolMutationNone || recovery == agenttool.ToolRecoveryNonIdempotent {
-		retention = agentschema.ToolResultProtected
+func findByID[T any](items []T, id string, idOf func(T) string) (T, bool) {
+	for _, item := range items {
+		if idOf(item) == id {
+			return item, true
+		}
 	}
-	return agenttool.ToolDescriptor{
-		Source:    agenttool.ToolSourceOther,
-		Execution: execution, MutationScope: mutation, PostCheck: postCheck,
-		Recovery: recovery, ResultProjection: agentschema.ToolResultBoundedModelContext,
-		ResultRetention: retention, Steering: steering, MaxResultBytes: 128 << 10,
-		Presentation: agenttool.UniformToolPresentation(presentation),
+	var zero T
+	return zero, false
+}
+
+func upsertByID[T any](items []T, next T, idOf func(T) string, merge func(T, T) T) []T {
+	for i, cur := range items {
+		if idOf(cur) == idOf(next) {
+			if merge != nil {
+				items[i] = merge(cur, next)
+			} else {
+				items[i] = next
+			}
+			return items
+		}
 	}
-}
-
-func descriptorWithRetention(descriptor agenttool.ToolDescriptor, retention agentschema.ToolResultRetentionMode) agenttool.ToolDescriptor {
-	descriptor.ResultRetention = retention
-	return descriptor
-}
-
-func descriptorWithSource(descriptor agenttool.ToolDescriptor, source agenttool.ToolSource) agenttool.ToolDescriptor {
-	descriptor.Source = source
-	return descriptor
-}
-
-func descriptorWithMaxResultBytes(descriptor agenttool.ToolDescriptor, maxResultBytes int) agenttool.ToolDescriptor {
-	descriptor.MaxResultBytes = maxResultBytes
-	return descriptor
-}
-
-func readOnlyDescriptor(presentation agenttool.ToolPresentationKind, recoveryKind agentschema.ToolResultRecoveryKind) agenttool.ToolDescriptor {
-	descriptor := descriptorSummary(
-		agenttool.ToolExecutionParallelRead, agenttool.ToolMutationNone, agenttool.ToolPostCheckNone,
-		agenttool.ToolRecoveryReadOnly, agenttool.SteeringFinishCurrent, presentation,
-	)
-	descriptor.ResultRecoveryKind = recoveryKind
-	return descriptor
-}
-
-func interruptibleReadDescriptor(presentation agenttool.ToolPresentationKind, recoveryKind agentschema.ToolResultRecoveryKind, retention agentschema.ToolResultRetentionMode) agenttool.ToolDescriptor {
-	descriptor := readOnlyDescriptor(presentation, recoveryKind)
-	descriptor.Steering = agenttool.SteeringInterruptibleWait
-	descriptor.ResultRetention = retention
-	return descriptor
-}
-
-func workspaceWriteDescriptor(recovery agenttool.ToolRecoveryClass, presentation agenttool.ToolPresentationKind) agenttool.ToolDescriptor {
-	return descriptorSummary(
-		agenttool.ToolExecutionWorkspaceExclusive, agenttool.ToolMutationWorkspace, agenttool.ToolPostCheckWorkspaceChange,
-		recovery, agenttool.SteeringFinishCurrent, presentation,
-	)
-}
-
-// SummarizeAgentToolDescriptor derives the settings/catalog projection from
-// the same runtime descriptor shape used by Agent execution. Display-only
-// presentation is normalized here but remains excluded from model identity.
-func SummarizeAgentToolDescriptor(descriptor agenttool.ToolDescriptor) (AgentToolDescriptorSummary, error) {
-	if err := descriptor.Validate(); err != nil {
-		return AgentToolDescriptorSummary{}, err
-	}
-	presentation, err := descriptor.Presentation.Normalize()
-	if err != nil {
-		return AgentToolDescriptorSummary{}, err
-	}
-	return AgentToolDescriptorSummary{
-		Source:             descriptor.Source,
-		Execution:          descriptor.Execution,
-		MutationScope:      descriptor.MutationScope,
-		PostCheck:          descriptor.PostCheck,
-		Recovery:           descriptor.Recovery,
-		ResultRecoveryKind: descriptor.ResultRecoveryKind,
-		ResultProjection:   descriptor.ResultProjection,
-		ResultRetention:    descriptor.ResultRetention,
-		Steering:           descriptor.Steering,
-		MaxResultBytes:     descriptor.MaxResultBytes,
-		CallPresentation:   presentation.Call,
-		ResultPresentation: presentation.Result,
-	}, nil
-}
-
-func summarizeToolDescriptors(descriptors map[string]agenttool.ToolDescriptor, names []string) map[string]AgentToolDescriptorSummary {
-	result := make(map[string]AgentToolDescriptorSummary, len(names))
-	for _, name := range names {
-		result[name] = mustSummarizeAgentToolDescriptor(descriptors[name])
-	}
-	return result
-}
-
-func cloneStringSet(values map[string]struct{}) map[string]struct{} {
-	result := make(map[string]struct{}, len(values))
-	for value := range values {
-		result[value] = struct{}{}
-	}
-	return result
-}
-
-func cloneToolDescriptors(descriptors map[string]agenttool.ToolDescriptor) map[string]agenttool.ToolDescriptor {
-	result := make(map[string]agenttool.ToolDescriptor, len(descriptors))
-	for name, descriptor := range descriptors {
-		result[name] = descriptor
-	}
-	return result
-}
-
-func mustSummarizeAgentToolDescriptor(descriptor agenttool.ToolDescriptor) AgentToolDescriptorSummary {
-	summary, err := SummarizeAgentToolDescriptor(descriptor)
-	if err != nil {
-		panic(err)
-	}
-	return summary
+	return append(items, next)
 }

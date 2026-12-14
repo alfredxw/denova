@@ -3,7 +3,9 @@ package config
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"os"
+	"slices"
 	"strings"
 )
 
@@ -23,12 +25,10 @@ const (
 	ImageProtocolArk     = "ark-images"
 	ImageProtocolGemini  = "gemini-images"
 
-	DefaultImageAPIProvider = ImageProviderOpenAI
-	DefaultImageAPIProtocol = ImageProtocolOpenAI
-	DefaultImageAPIBaseURL  = "https://api.openai.com/v1"
-	DefaultImageAPIModel    = "gpt-image-2"
-	// MaxImagePromptGuideBytes bounds one model-authored context fragment while
-	// leaving enough room for detailed examples and model-specific syntax.
+	DefaultImageAPIProvider  = ImageProviderOpenAI
+	DefaultImageAPIProtocol  = ImageProtocolOpenAI
+	DefaultImageAPIBaseURL   = "https://api.openai.com/v1"
+	DefaultImageAPIModel     = "gpt-image-2"
 	MaxImagePromptGuideBytes = 64 * 1024
 
 	ComfyUIWorkflowAPI    = "api"
@@ -44,17 +44,11 @@ var (
 	ErrImageProtocolInvalid    = errors.New("image protocol is invalid")
 )
 
-// ComfyUIInputBinding points one provider-neutral image input at a writable
-// ComfyUI API-graph input. The workflow snapshot remains the source of every
-// static value; bindings contain no duplicated workflow configuration.
 type ComfyUIInputBinding struct {
 	NodeID    string `toml:"node_id" json:"node_id"`
 	InputName string `toml:"input_name" json:"input_name"`
 }
 
-// ComfyUIBindings is the complete public control surface Denova projects onto
-// a discovered workflow. Width and height form the optional size capability;
-// random seed handling remains an adapter policy rather than a user binding.
 type ComfyUIBindings struct {
 	Prompt *ComfyUIInputBinding `toml:"prompt,omitempty" json:"prompt,omitempty"`
 	Count  *ComfyUIInputBinding `toml:"count,omitempty" json:"count,omitempty"`
@@ -62,9 +56,6 @@ type ComfyUIBindings struct {
 	Height *ComfyUIInputBinding `toml:"height,omitempty" json:"height,omitempty"`
 }
 
-// ComfyUIProfileSettings owns the executable graph used by the ComfyUI
-// protocol. API mode executes an imported API-format graph, while remote mode
-// executes a cached snapshot discovered from a saved ComfyUI workflow.
 type ComfyUIProfileSettings struct {
 	WorkflowMode     string           `toml:"workflow_mode,omitempty" json:"workflow_mode,omitempty"`
 	Workflow         string           `toml:"workflow,omitempty" json:"workflow,omitempty"`
@@ -77,26 +68,17 @@ type ComfyUIProfileSettings struct {
 	Bindings         *ComfyUIBindings `toml:"bindings,omitempty" json:"bindings,omitempty"`
 }
 
-// ImageAPIProfileSettings is provider-neutral persistent configuration. A
-// provider supplies ergonomic defaults while Protocol selects the wire format.
-// Custom profiles can combine their own endpoint with any installed protocol.
 type ImageAPIProfileSettings struct {
 	ID         string `toml:"id,omitempty" json:"id,omitempty"`
 	Name       string `toml:"name,omitempty" json:"name,omitempty"`
 	EndpointID string `toml:"endpoint_id,omitempty" json:"endpoint_id,omitempty"`
 	Model      string `toml:"model,omitempty" json:"model,omitempty"`
-	// Provider, Protocol, APIKey, BaseURL and Headers are decode-only fields
-	// from the released profile schema. Migration moves them to a shared image
-	// endpoint before settings are persisted again.
-	Provider string `toml:"provider,omitempty" json:"provider,omitempty"`
-	Protocol string `toml:"protocol,omitempty" json:"protocol,omitempty"`
-	APIKey   string `toml:"api_key,omitempty" json:"api_key,omitempty"`
-	BaseURL  string `toml:"base_url,omitempty" json:"base_url,omitempty"`
-	// PromptGuide teaches prompt-authoring Agents the selected model's native
-	// syntax. It is model context only and is never sent to the image provider.
-	PromptGuide string `toml:"prompt_guide,omitempty" json:"prompt_guide,omitempty"`
-	// LegacyOpenAI* are presence-aware decode aliases for image profiles saved
-	// before provider/protocol adapters. Migration clears them before writes.
+	// Decode-only embedded route fields migrated to ImageAPIEndpointSettings.
+	Provider            string                  `toml:"provider,omitempty" json:"provider,omitempty"`
+	Protocol            string                  `toml:"protocol,omitempty" json:"protocol,omitempty"`
+	APIKey              string                  `toml:"api_key,omitempty" json:"api_key,omitempty"`
+	BaseURL             string                  `toml:"base_url,omitempty" json:"base_url,omitempty"`
+	PromptGuide         string                  `toml:"prompt_guide,omitempty" json:"prompt_guide,omitempty"`
 	LegacyOpenAIAPIKey  *string                 `toml:"openai_api_key,omitempty" json:"openai_api_key,omitempty"`
 	LegacyOpenAIBaseURL *string                 `toml:"openai_base_url,omitempty" json:"openai_base_url,omitempty"`
 	LegacyOpenAIModel   *string                 `toml:"openai_model,omitempty" json:"openai_model,omitempty"`
@@ -109,8 +91,6 @@ type ImageAPIProfileSettings struct {
 	ComfyUI             *ComfyUIProfileSettings `toml:"comfyui,omitempty" json:"comfyui,omitempty"`
 }
 
-// ImageAPIEndpointSettings owns one image API route and its credentials. Image
-// profiles keep model, output, prompt-guide, and workflow settings only.
 type ImageAPIEndpointSettings struct {
 	ID       string            `toml:"id,omitempty" json:"id,omitempty"`
 	Name     string            `toml:"name,omitempty" json:"name,omitempty"`
@@ -122,31 +102,24 @@ type ImageAPIEndpointSettings struct {
 }
 
 type ResolvedImageAPIProfile struct {
-	ProfileID    string
-	Name         string
-	Provider     string
-	Protocol     string
-	APIKey       string
-	BaseURL      string
-	Model        string
-	PromptGuide  string
-	Headers      map[string]string
-	Size         string
-	AspectRatio  string
-	Resolution   string
-	Quality      string
-	OutputFormat string
-	ComfyUI      ComfyUIProfileSettings
+	ProfileID, Name, Provider, Protocol, APIKey, BaseURL, Model, PromptGuide string
+	Headers                                                                  map[string]string
+	Size, AspectRatio, Resolution, Quality, OutputFormat                     string
+	ComfyUI                                                                  ComfyUIProfileSettings
 }
 
 type imageProviderDefaults struct {
-	Protocol     string
-	BaseURL      string
-	Model        string
-	Size         string
-	Resolution   string
-	Quality      string
-	OutputFormat string
+	Protocol, BaseURL, Model, Size, Resolution, Quality, OutputFormat string
+	RequiresAPIKey                                                    bool
+}
+
+var imageProviderDefaultTable = map[string]imageProviderDefaults{
+	ImageProviderOpenAI:     {Protocol: ImageProtocolOpenAI, BaseURL: DefaultImageAPIBaseURL, Model: DefaultImageAPIModel, Quality: "auto", OutputFormat: "png", RequiresAPIKey: true},
+	ImageProviderXAI:        {Protocol: ImageProtocolXAI, BaseURL: "https://api.x.ai/v1", Model: "grok-imagine-image-2.0", Resolution: "1k", Quality: "medium", RequiresAPIKey: true},
+	ImageProviderComfyUI:    {Protocol: ImageProtocolComfyUI, BaseURL: "http://127.0.0.1:8188", Size: "1024x1024"},
+	ImageProviderVolcengine: {Protocol: ImageProtocolArk, BaseURL: "https://ark.cn-beijing.volces.com/api/v3", Model: "doubao-seedream-5-0-260128", Resolution: "2K", OutputFormat: "png", RequiresAPIKey: true},
+	ImageProviderGoogle:     {Protocol: ImageProtocolGemini, BaseURL: "https://generativelanguage.googleapis.com/v1", Model: "gemini-3.1-flash-image", Resolution: "1K", RequiresAPIKey: true},
+	ImageProviderCustom:     {Protocol: ImageProtocolOpenAI},
 }
 
 type imageProfileResolutionPurpose int
@@ -156,254 +129,119 @@ const (
 	imageProfileForConnection
 )
 
-func DefaultImageAPIProfile() ImageAPIProfileSettings {
-	return ImageAPIProfileSettings{
-		ID:                  DefaultImageAPIProfileID,
-		Name:                "Default image model",
-		EndpointID:          DefaultImageAPIProfileID,
-		Model:               DefaultImageAPIModel,
-		DefaultQuality:      "auto",
-		DefaultOutputFormat: "png",
+var imageAPICatalog = EndpointProfileCatalog[ImageAPIEndpointSettings, ImageAPIProfileSettings]{
+	DefaultID: DefaultImageAPIProfileID, DefaultEndpointBase: "image-endpoint",
+	MergeProfile: mergeImageAPIProfile, KeepDraft: hasImageAPIProfileDraftFields,
+	NormalizeEndpoint: func(e ImageAPIEndpointSettings) ImageAPIEndpointSettings {
+		e.Provider, e.Protocol = normalizeImageAPIProvider(e.Provider), normalizeImageAPIProtocol(e.Protocol)
+		return e
+	},
+	SanitizeEndpoint: func(e ImageAPIEndpointSettings, id string) ImageAPIEndpointSettings {
+		e.ID, e.Name, e.BaseURL = id, strings.TrimSpace(e.Name), strings.TrimSpace(e.BaseURL)
+		e.Provider, e.Protocol, e.Headers = normalizeImageAPIProvider(e.Provider), normalizeImageAPIProtocol(e.Protocol), sanitizeTrimmedStringMap(e.Headers, false)
+		return e
+	},
+}
+
+func DefaultImageAPIEndpoint() ImageAPIEndpointSettings {
+	return ImageAPIEndpointSettings{
+		ID: DefaultImageAPIProfileID, Name: "Default image endpoint",
+		Provider: DefaultImageAPIProvider, Protocol: DefaultImageAPIProtocol, BaseURL: DefaultImageAPIBaseURL,
 	}
 }
 
-// ApplyImageAPIEnvironment applies process-local overrides to the default
-// image profile without leaking environment secrets into persisted settings.
+func DefaultImageAPIProfile() ImageAPIProfileSettings {
+	return ImageAPIProfileSettings{
+		ID: DefaultImageAPIProfileID, Name: "Default image model", EndpointID: DefaultImageAPIProfileID,
+		Model: DefaultImageAPIModel, DefaultQuality: "auto", DefaultOutputFormat: "png",
+	}
+}
+
 func ApplyImageAPIEnvironment(cfg *Config) {
 	if cfg == nil {
 		return
 	}
-	provider := strings.TrimSpace(os.Getenv("DENOVA_IMAGE_PROVIDER"))
-	protocol := strings.TrimSpace(os.Getenv("DENOVA_IMAGE_PROTOCOL"))
-	allowLegacyOpenAI := (provider == "" || normalizeImageAPIProvider(provider) == ImageProviderOpenAI) &&
+	provider, protocol := strings.TrimSpace(os.Getenv("DENOVA_IMAGE_PROVIDER")), strings.TrimSpace(os.Getenv("DENOVA_IMAGE_PROTOCOL"))
+	allowLegacy := (provider == "" || normalizeImageAPIProvider(provider) == ImageProviderOpenAI) &&
 		(protocol == "" || normalizeImageAPIProtocol(protocol) == ImageProtocolOpenAI)
-	apiKey, legacyKey := imageEnvironmentValue("DENOVA_IMAGE_API_KEY", "OPENAI_IMAGE_API_KEY", allowLegacyOpenAI)
-	baseURL, legacyBaseURL := imageEnvironmentValue("DENOVA_IMAGE_BASE_URL", "OPENAI_IMAGE_BASE_URL", allowLegacyOpenAI)
-	model, legacyModel := imageEnvironmentValue("DENOVA_IMAGE_MODEL", "OPENAI_IMAGE_MODEL", allowLegacyOpenAI)
-	if legacyKey || legacyBaseURL || legacyModel {
-		if provider == "" {
-			provider = ImageProviderOpenAI
+	var usedLegacy bool
+	envVal := func(cur, leg string) string {
+		if v, ok := os.LookupEnv(cur); ok {
+			return v
 		}
-		if protocol == "" {
-			protocol = ImageProtocolOpenAI
+		if allowLegacy {
+			if v, ok := os.LookupEnv(leg); ok {
+				usedLegacy = true
+				return v
+			}
 		}
+		return ""
 	}
-	endpointOverride := ImageAPIEndpointSettings{
-		ID:       DefaultImageAPIProfileID,
-		Provider: provider,
-		Protocol: protocol,
-		APIKey:   apiKey,
-		BaseURL:  strings.TrimSpace(baseURL),
+	apiKey, baseURL, model := envVal("DENOVA_IMAGE_API_KEY", "OPENAI_IMAGE_API_KEY"), strings.TrimSpace(envVal("DENOVA_IMAGE_BASE_URL", "OPENAI_IMAGE_BASE_URL")), strings.TrimSpace(envVal("DENOVA_IMAGE_MODEL", "OPENAI_IMAGE_MODEL"))
+	if usedLegacy {
+		provider, protocol = firstNonEmpty(provider, ImageProviderOpenAI), firstNonEmpty(protocol, ImageProtocolOpenAI)
 	}
-	model = strings.TrimSpace(model)
-	if endpointOverride.Provider == "" && endpointOverride.Protocol == "" && endpointOverride.APIKey == "" && endpointOverride.BaseURL == "" && model == "" {
+	epOverride := ImageAPIEndpointSettings{ID: DefaultImageAPIProfileID, Provider: provider, Protocol: protocol, APIKey: apiKey, BaseURL: baseURL}
+	if epOverride.Provider == "" && epOverride.Protocol == "" && epOverride.APIKey == "" && epOverride.BaseURL == "" && model == "" {
 		return
 	}
-	foundEndpoint := false
-	for index, endpoint := range cfg.ImageAPIEndpoints {
-		if imageAPIEndpointID(endpoint) != DefaultImageAPIProfileID {
-			continue
-		}
-		cfg.ImageAPIEndpoints[index] = mergeImageAPIEndpoint(endpoint, endpointOverride)
-		foundEndpoint = true
-		break
-	}
-	if !foundEndpoint {
-		cfg.ImageAPIEndpoints = append(cfg.ImageAPIEndpoints, mergeImageAPIEndpoint(DefaultImageAPIEndpoint(), endpointOverride))
-	}
-	if model == "" {
-		return
-	}
-	foundProfile := false
-	for index, profile := range cfg.ImageAPIProfiles {
-		if imageAPIProfileID(profile) != DefaultImageAPIProfileID {
-			continue
-		}
-		cfg.ImageAPIProfiles[index] = mergeImageAPIProfile(profile, ImageAPIProfileSettings{ID: DefaultImageAPIProfileID, Model: model})
-		foundProfile = true
-		break
-	}
-	if !foundProfile {
-		cfg.ImageAPIProfiles = append(cfg.ImageAPIProfiles, mergeImageAPIProfile(DefaultImageAPIProfile(), ImageAPIProfileSettings{ID: DefaultImageAPIProfileID, Model: model}))
-	}
-}
-
-func imageEnvironmentValue(current, legacy string, allowLegacy bool) (string, bool) {
-	if value, exists := os.LookupEnv(current); exists {
-		return value, false
-	}
-	if allowLegacy {
-		if value, exists := os.LookupEnv(legacy); exists {
-			return value, true
-		}
-	}
-	return "", false
+	imageAPICatalog.ApplyEnvOverride(
+		&cfg.ImageAPIEndpoints, &cfg.ImageAPIProfiles,
+		epOverride, true, DefaultImageAPIEndpoint(),
+		ImageAPIProfileSettings{ID: DefaultImageAPIProfileID, Model: model}, model != "", DefaultImageAPIProfile(),
+	)
 }
 
 func ResolveImageAPIProfile(cfg *Config, requestedID string) (ResolvedImageAPIProfile, error) {
 	if cfg == nil {
 		return ResolvedImageAPIProfile{}, ErrImageAPIProfileNotFound
 	}
-	profiles := map[string]ImageAPIProfileSettings{
-		DefaultImageAPIProfileID: imageProfileWithEndpoint(cfg, DefaultImageAPIProfile()),
-	}
-	for _, profile := range cfg.ImageAPIProfiles {
-		id := imageAPIProfileID(profile)
-		if id == "" {
-			continue
-		}
-		profile = imageProfileWithEndpoint(cfg, profile)
-		base := profiles[id]
-		profile.ID = id
-		profiles[id] = mergeImageAPIProfile(base, profile)
-	}
-
-	profileID := normalizeImageAPIProfileID(requestedID)
-	if profileID == "" {
-		profileID = normalizeImageAPIProfileID(cfg.DefaultImageAPIProfileID)
-	}
-	if profileID == "" {
-		profileID = DefaultImageAPIProfileID
-	}
+	defaultProfile := imageAPICatalog.WithEndpoint(cfg.ImageAPIEndpoints, DefaultImageAPIEndpoint, DefaultImageAPIProfile())
+	profiles := imageAPICatalog.BuildProfileMap(cfg.ImageAPIEndpoints, cfg.ImageAPIProfiles, DefaultImageAPIEndpoint, defaultProfile)
+	profileID := firstNonEmpty(requestedID, cfg.DefaultImageAPIProfileID, DefaultImageAPIProfileID)
 	profile, ok := profiles[profileID]
 	if !ok {
 		return ResolvedImageAPIProfile{}, fmt.Errorf("%w: %s", ErrImageAPIProfileNotFound, profileID)
 	}
-	return resolveImageAPIProfile(profileID, profile)
-}
-
-func resolveImageAPIProfile(profileID string, profile ImageAPIProfileSettings) (ResolvedImageAPIProfile, error) {
 	return resolveImageAPIProfileForPurpose(profileID, profile, imageProfileForGeneration)
 }
 
-func resolveImageAPIProfileForPurpose(profileID string, profile ImageAPIProfileSettings, purpose imageProfileResolutionPurpose) (ResolvedImageAPIProfile, error) {
-	provider := normalizeImageAPIProvider(profile.Provider)
-	if provider == "" {
-		return ResolvedImageAPIProfile{}, fmt.Errorf("%w: %s", ErrImageProviderInvalid, profile.Provider)
-	}
-	defaults, ok := imageDefaultsForProvider(provider)
-	if !ok {
-		return ResolvedImageAPIProfile{}, fmt.Errorf("%w: %s", ErrImageProviderInvalid, provider)
-	}
-	protocol := normalizeImageAPIProtocol(profile.Protocol)
-	if protocol == "" {
-		protocol = defaults.Protocol
-	}
-	if !isSupportedImageAPIProtocol(protocol) {
-		return ResolvedImageAPIProfile{}, fmt.Errorf("%w: %s", ErrImageProtocolInvalid, protocol)
-	}
-
-	baseURL := firstNonEmpty(strings.TrimSpace(profile.BaseURL), defaults.BaseURL)
-	model := firstNonEmpty(strings.TrimSpace(profile.Model), defaults.Model)
-	comfy := normalizeComfyUIProfile(profile.ComfyUI)
-	if purpose == imageProfileForGeneration {
-		if protocol == ImageProtocolComfyUI && comfy.Workflow == "" {
-			return ResolvedImageAPIProfile{}, ErrComfyUIWorkflowMissing
-		}
-		if protocol != ImageProtocolComfyUI && model == "" {
-			return ResolvedImageAPIProfile{}, ErrImageAPIModelMissing
-		}
-	}
-	if imageProviderRequiresAPIKey(provider) && strings.TrimSpace(profile.APIKey) == "" {
-		return ResolvedImageAPIProfile{}, ErrImageAPIKeyMissing
-	}
-	if baseURL == "" {
-		return ResolvedImageAPIProfile{}, fmt.Errorf("image model base URL is missing")
-	}
-	promptGuide := strings.TrimSpace(profile.PromptGuide)
-	if len([]byte(promptGuide)) > MaxImagePromptGuideBytes {
-		return ResolvedImageAPIProfile{}, fmt.Errorf("image model prompt guide exceeds %d bytes", MaxImagePromptGuideBytes)
-	}
-
-	return ResolvedImageAPIProfile{
-		ProfileID:    profileID,
-		Name:         strings.TrimSpace(profile.Name),
-		Provider:     provider,
-		Protocol:     protocol,
-		APIKey:       strings.TrimSpace(profile.APIKey),
-		BaseURL:      baseURL,
-		Model:        model,
-		PromptGuide:  promptGuide,
-		Headers:      cloneImageHeaders(profile.Headers),
-		Size:         firstNonEmpty(normalizeImageAPISize(profile.DefaultSize), defaults.Size),
-		AspectRatio:  normalizeImageAPIAspectRatio(profile.DefaultAspectRatio),
-		Resolution:   firstNonEmpty(normalizeImageAPIResolution(profile.DefaultResolution), defaults.Resolution),
-		Quality:      firstNonEmpty(normalizeImageAPIQuality(profile.DefaultQuality), defaults.Quality),
-		OutputFormat: firstNonEmpty(normalizeImageAPIOutputFormat(profile.DefaultOutputFormat), defaults.OutputFormat),
-		ComfyUI:      comfy,
-	}, nil
-}
-
-// ResolveImageAPIProfileDraft resolves an inline, potentially unsaved profile
-// for connection validation. Stored credentials may follow edits on the same
-// endpoint origin, but are never copied to a different network destination.
 func ResolveImageAPIProfileDraft(cfg *Config, draft ImageAPIProfileSettings) (ResolvedImageAPIProfile, error) {
-	return resolveImageAPIProfileDraftForPurpose(cfg, draft, imageProfileForGeneration)
+	return resolveImageAPIProfileDraft(cfg, draft, imageProfileForGeneration)
 }
-
-// ResolveImageAPIProfileEndpointDraft validates an unsaved image model with a
-// shared endpoint. Stored secrets can be inherited only through the same
-// endpoint ID and credential scope.
-func ResolveImageAPIProfileEndpointDraft(cfg *Config, endpoint ImageAPIEndpointSettings, draft ImageAPIProfileSettings) (ResolvedImageAPIProfile, error) {
-	return resolveImageAPIProfileEndpointDraftForPurpose(cfg, endpoint, draft, imageProfileForGeneration)
+func ResolveImageAPIProfileEndpointDraft(cfg *Config, ep ImageAPIEndpointSettings, draft ImageAPIProfileSettings) (ResolvedImageAPIProfile, error) {
+	return resolveImageAPIEndpointDraft(cfg, ep, draft, imageProfileForGeneration)
 }
-
-// ResolveImageAPIProfileConnectionDraft resolves endpoint credentials and
-// protocol defaults without requiring a runnable model or workflow. Discovery
-// services use it before the user has selected a remote workflow snapshot.
 func ResolveImageAPIProfileConnectionDraft(cfg *Config, draft ImageAPIProfileSettings) (ResolvedImageAPIProfile, error) {
-	return resolveImageAPIProfileDraftForPurpose(cfg, draft, imageProfileForConnection)
+	return resolveImageAPIProfileDraft(cfg, draft, imageProfileForConnection)
+}
+func ResolveImageAPIConnectionEndpointDraft(cfg *Config, ep ImageAPIEndpointSettings, draft ImageAPIProfileSettings) (ResolvedImageAPIProfile, error) {
+	return resolveImageAPIEndpointDraft(cfg, ep, draft, imageProfileForConnection)
 }
 
-func ResolveImageAPIConnectionEndpointDraft(cfg *Config, endpoint ImageAPIEndpointSettings, draft ImageAPIProfileSettings) (ResolvedImageAPIProfile, error) {
-	return resolveImageAPIProfileEndpointDraftForPurpose(cfg, endpoint, draft, imageProfileForConnection)
-}
-
-func resolveImageAPIProfileEndpointDraftForPurpose(cfg *Config, endpoint ImageAPIEndpointSettings, draft ImageAPIProfileSettings, purpose imageProfileResolutionPurpose) (ResolvedImageAPIProfile, error) {
+func resolveImageAPIEndpointDraft(cfg *Config, ep ImageAPIEndpointSettings, draft ImageAPIProfileSettings, purpose imageProfileResolutionPurpose) (ResolvedImageAPIProfile, error) {
 	if cfg == nil {
 		return ResolvedImageAPIProfile{}, fmt.Errorf("config is nil")
 	}
-	endpoint.ID = firstNonEmpty(imageAPIEndpointID(endpoint), strings.TrimSpace(draft.EndpointID), "__image_endpoint_draft__")
-	if stored, ok := findImageAPIEndpoint(cfg, endpoint.ID); ok {
-		endpoint = mergeImageAPIEndpoint(stored, endpoint)
-	}
-	draft.EndpointID = endpoint.ID
-	temporary := *cfg
-	temporary.ImageAPIEndpoints = append([]ImageAPIEndpointSettings(nil), cfg.ImageAPIEndpoints...)
-	replaced := false
-	for index, current := range temporary.ImageAPIEndpoints {
-		if imageAPIEndpointID(current) == endpoint.ID {
-			temporary.ImageAPIEndpoints[index] = endpoint
-			replaced = true
-			break
-		}
-	}
-	if !replaced {
-		temporary.ImageAPIEndpoints = append(temporary.ImageAPIEndpoints, endpoint)
-	}
-	return resolveImageAPIProfileDraftForPurpose(&temporary, draft, purpose)
+	tmp := *cfg
+	tmp.ImageAPIEndpoints = imageAPICatalog.PrepareEndpointDraft(cfg.ImageAPIEndpoints, ep, &draft, "__image_endpoint_draft__")
+	return resolveImageAPIProfileDraft(&tmp, draft, purpose)
 }
 
-func resolveImageAPIProfileDraftForPurpose(cfg *Config, draft ImageAPIProfileSettings, purpose imageProfileResolutionPurpose) (ResolvedImageAPIProfile, error) {
+func resolveImageAPIProfileDraft(cfg *Config, draft ImageAPIProfileSettings, purpose imageProfileResolutionPurpose) (ResolvedImageAPIProfile, error) {
 	if cfg == nil {
 		return ResolvedImageAPIProfile{}, fmt.Errorf("config is nil")
 	}
-	originalID := imageAPIProfileID(draft)
+	originalID := imageAPICatalog.ProfileID(draft)
 	if originalID == "" {
 		return ResolvedImageAPIProfile{}, fmt.Errorf("image model profile requires an id or model")
 	}
-	base := ImageAPIProfileSettings{}
-	if originalID == DefaultImageAPIProfileID {
+	base, ok := findByID(cfg.ImageAPIProfiles, originalID, imageAPICatalog.ProfileID)
+	if !ok && originalID == DefaultImageAPIProfileID {
 		base = DefaultImageAPIProfile()
 	}
-	for _, profile := range cfg.ImageAPIProfiles {
-		if imageAPIProfileID(profile) == originalID {
-			base = profile
-			break
-		}
-	}
-	base = imageProfileWithEndpoint(cfg, base)
-	draft = imageProfileWithEndpoint(cfg, draft)
+	base = imageAPICatalog.WithEndpoint(cfg.ImageAPIEndpoints, DefaultImageAPIEndpoint, base)
+	draft = imageAPICatalog.WithEndpoint(cfg.ImageAPIEndpoints, DefaultImageAPIEndpoint, draft)
 	merged := mergeImageAPIProfile(base, draft)
 	if draft.APIKey == "" {
 		merged.APIKey = ""
@@ -412,4 +250,223 @@ func resolveImageAPIProfileDraftForPurpose(cfg *Config, draft ImageAPIProfileSet
 		}
 	}
 	return resolveImageAPIProfileForPurpose(originalID, merged, purpose)
+}
+
+func resolveImageAPIProfileForPurpose(profileID string, p ImageAPIProfileSettings, purpose imageProfileResolutionPurpose) (ResolvedImageAPIProfile, error) {
+	provider := normalizeImageAPIProvider(p.Provider)
+	defaults, ok := imageProviderDefaultTable[provider]
+	if provider == "" || !ok {
+		return ResolvedImageAPIProfile{}, fmt.Errorf("%w: %s", ErrImageProviderInvalid, p.Provider)
+	}
+	protocol := firstNonEmpty(normalizeImageAPIProtocol(p.Protocol), defaults.Protocol)
+	if !slices.Contains([]string{ImageProtocolOpenAI, ImageProtocolXAI, ImageProtocolComfyUI, ImageProtocolArk, ImageProtocolGemini}, protocol) {
+		return ResolvedImageAPIProfile{}, fmt.Errorf("%w: %s", ErrImageProtocolInvalid, protocol)
+	}
+	baseURL, model, comfy := firstNonEmpty(p.BaseURL, defaults.BaseURL), firstNonEmpty(p.Model, defaults.Model), normalizeComfyUIProfile(p.ComfyUI)
+	if purpose == imageProfileForGeneration {
+		if protocol == ImageProtocolComfyUI && comfy.Workflow == "" {
+			return ResolvedImageAPIProfile{}, ErrComfyUIWorkflowMissing
+		}
+		if protocol != ImageProtocolComfyUI && model == "" {
+			return ResolvedImageAPIProfile{}, ErrImageAPIModelMissing
+		}
+	}
+	if defaults.RequiresAPIKey && strings.TrimSpace(p.APIKey) == "" {
+		return ResolvedImageAPIProfile{}, ErrImageAPIKeyMissing
+	}
+	if baseURL == "" {
+		return ResolvedImageAPIProfile{}, fmt.Errorf("image model base URL is missing")
+	}
+	promptGuide := strings.TrimSpace(p.PromptGuide)
+	if len(promptGuide) > MaxImagePromptGuideBytes {
+		return ResolvedImageAPIProfile{}, fmt.Errorf("image model prompt guide exceeds %d bytes", MaxImagePromptGuideBytes)
+	}
+	return ResolvedImageAPIProfile{
+		ProfileID: profileID, Name: strings.TrimSpace(p.Name), Provider: provider, Protocol: protocol,
+		APIKey: strings.TrimSpace(p.APIKey), BaseURL: baseURL, Model: model, PromptGuide: promptGuide,
+		Headers:      maps.Clone(p.Headers),
+		Size:         firstNonEmpty(trimNonAuto(p.DefaultSize, false), defaults.Size),
+		AspectRatio:  trimNonAuto(p.DefaultAspectRatio, true),
+		Resolution:   firstNonEmpty(strings.TrimSpace(p.DefaultResolution), defaults.Resolution),
+		Quality:      firstNonEmpty(normalizeImageAPIQuality(p.DefaultQuality), defaults.Quality),
+		OutputFormat: firstNonEmpty(normalizeImageAPIOutputFormat(p.DefaultOutputFormat), defaults.OutputFormat),
+		ComfyUI:      comfy,
+	}, nil
+}
+
+func normalizeImageOutputFields(p *ImageAPIProfileSettings) {
+	p.DefaultSize, p.DefaultAspectRatio = trimNonAuto(p.DefaultSize, false), trimNonAuto(p.DefaultAspectRatio, true)
+	p.DefaultResolution = strings.TrimSpace(p.DefaultResolution)
+	p.DefaultQuality, p.DefaultOutputFormat = normalizeImageAPIQuality(p.DefaultQuality), normalizeImageAPIOutputFormat(p.DefaultOutputFormat)
+	if p.ComfyUI != nil {
+		n := normalizeComfyUIProfile(p.ComfyUI)
+		p.ComfyUI = &n
+	}
+}
+
+func sanitizeImageAPIProfiles(profiles []ImageAPIProfileSettings) []ImageAPIProfileSettings {
+	return imageAPICatalog.SanitizeProfiles(
+		profiles,
+		func(p *ImageAPIProfileSettings) {
+			p.Name, p.EndpointID = strings.TrimSpace(p.Name), strings.TrimSpace(p.EndpointID)
+			if p.Provider != "" {
+				p.Provider = firstNonEmpty(normalizeImageAPIProvider(p.Provider), strings.ToLower(strings.TrimSpace(p.Provider)))
+			}
+			p.Protocol = normalizeImageAPIProtocol(p.Protocol)
+			p.BaseURL, p.Model, p.PromptGuide = strings.TrimSpace(p.BaseURL), strings.TrimSpace(p.Model), strings.TrimSpace(p.PromptGuide)
+			p.Headers = sanitizeTrimmedStringMap(p.Headers, false)
+			normalizeImageOutputFields(p)
+		},
+		hasImageAPIProfileDraftFields,
+		func(p ImageAPIProfileSettings) bool { return p.Provider != ImageProviderComfyUI },
+	)
+}
+
+func migrateImageAPIEndpointSettings(settings Settings) (Settings, bool) {
+	migrated := hasEmbeddedImageAPIEndpointSettings(settings)
+	settings.ImageAPIEndpoints, settings.ImageAPIProfiles, _ = imageAPICatalog.MigrateEmbedded(settings.ImageAPIEndpoints, settings.ImageAPIProfiles, DefaultImageAPIEndpoint(), nil)
+	return settings, migrated
+}
+
+func hasEmbeddedImageAPIEndpointSettings(s Settings) bool {
+	return slices.ContainsFunc(s.ImageAPIProfiles, func(p ImageAPIProfileSettings) bool {
+		return profileHasRouting[ImageAPIEndpointSettings](p) ||
+			(strings.TrimSpace(p.EndpointID) == "" && (firstNonEmpty(p.ID, p.Model) != "" || p.ComfyUI != nil))
+	})
+}
+
+func hasImageAPIProfileDraftFields(p ImageAPIProfileSettings) bool {
+	return profileHasRouting[ImageAPIEndpointSettings](p) || p.ComfyUI != nil || firstNonEmpty(
+		p.Name, p.Model, p.PromptGuide, p.DefaultSize, p.DefaultAspectRatio,
+		p.DefaultResolution, p.DefaultQuality, p.DefaultOutputFormat,
+	) != ""
+}
+
+func mergeImageAPIProfile(parent, child ImageAPIProfileSettings) ImageAPIProfileSettings {
+	out := parent
+	prevProtocol := firstNonEmpty(normalizeImageAPIProtocol(out.Protocol), imageProviderDefaultTable[normalizeImageAPIProvider(out.Provider)].Protocol)
+	prevScope := imageAPICredentialScope(out)
+	if id := firstNonEmpty(child.ID, child.Model); id != "" {
+		out.ID = id
+	}
+	out.Name = strings.TrimSpace(child.Name)
+	overrideTrim(&out.EndpointID, child.EndpointID)
+	resetOutput := func() {
+		out.Model, out.PromptGuide, out.ComfyUI = "", "", nil
+		out.DefaultSize, out.DefaultAspectRatio, out.DefaultResolution, out.DefaultQuality, out.DefaultOutputFormat = "", "", "", "", ""
+	}
+	if child.Provider != "" {
+		provider := firstNonEmpty(normalizeImageAPIProvider(child.Provider), strings.ToLower(strings.TrimSpace(child.Provider)))
+		if normalizeImageAPIProvider(out.Provider) != provider {
+			out.Protocol, out.BaseURL = "", ""
+			resetOutput()
+		}
+		out.Provider = provider
+	}
+	if child.Protocol != "" {
+		if protocol := normalizeImageAPIProtocol(child.Protocol); prevProtocol != "" && protocol != prevProtocol {
+			resetOutput()
+		}
+		out.Protocol = normalizeImageAPIProtocol(child.Protocol)
+	}
+	overrideTrim(&out.BaseURL, child.BaseURL)
+	if prevScope != imageAPICredentialScope(out) {
+		out.APIKey, out.Headers = "", nil
+	}
+	if child.APIKey != "" {
+		out.APIKey = child.APIKey
+	}
+	overrideTrim(&out.Model, child.Model)
+	overrideTrim(&out.PromptGuide, child.PromptGuide)
+	if child.Headers != nil {
+		out.Headers = maps.Clone(child.Headers)
+	}
+	for _, pair := range [5]struct {
+		dst *string
+		src string
+	}{
+		{&out.DefaultSize, child.DefaultSize}, {&out.DefaultAspectRatio, child.DefaultAspectRatio},
+		{&out.DefaultResolution, child.DefaultResolution}, {&out.DefaultQuality, child.DefaultQuality},
+		{&out.DefaultOutputFormat, child.DefaultOutputFormat},
+	} {
+		if pair.src != "" {
+			*pair.dst = pair.src
+		}
+	}
+	if child.ComfyUI != nil {
+		out.ComfyUI = child.ComfyUI
+	}
+	normalizeImageOutputFields(&out)
+	return out
+}
+
+func imageAPICredentialScope(p ImageAPIProfileSettings) string {
+	return originCredentialScope(firstNonEmpty(p.BaseURL, imageProviderDefaultTable[normalizeImageAPIProvider(p.Provider)].BaseURL), "")
+}
+
+func normalizeImageAPIProvider(provider string) string {
+	if p := strings.ToLower(strings.TrimSpace(provider)); p == "" {
+		return ImageProviderOpenAI
+	} else {
+		return allowedString(p, ImageProviderOpenAI, ImageProviderXAI, ImageProviderComfyUI, ImageProviderVolcengine, ImageProviderGoogle, ImageProviderCustom)
+	}
+}
+
+func normalizeImageAPIProtocol(protocol string) string {
+	return strings.ToLower(strings.TrimSpace(protocol))
+}
+
+func trimNonAuto(v string, lower bool) string {
+	if v = strings.TrimSpace(v); lower {
+		v = strings.ToLower(v)
+	}
+	if strings.EqualFold(v, "auto") {
+		return ""
+	}
+	return v
+}
+
+func normalizeImageAPIQuality(q string) string {
+	return allowedString(strings.ToLower(strings.TrimSpace(q)), "standard", "hd", "low", "medium", "high")
+}
+
+func normalizeImageAPIOutputFormat(f string) string {
+	if f = strings.ToLower(strings.TrimSpace(f)); f == "jpg" {
+		return "jpeg"
+	}
+	return allowedString(f, "jpeg", "png", "webp")
+}
+
+func normalizeComfyUIProfile(s *ComfyUIProfileSettings) ComfyUIProfileSettings {
+	if s == nil {
+		return ComfyUIProfileSettings{WorkflowMode: ComfyUIWorkflowRemote}
+	}
+	out := ComfyUIProfileSettings{
+		WorkflowMode: firstNonEmpty(strings.ToLower(strings.TrimSpace(s.WorkflowMode)), ComfyUIWorkflowRemote),
+		Workflow:     strings.TrimSpace(s.Workflow), WorkflowName: strings.TrimSpace(s.WorkflowName),
+		WorkflowID: strings.TrimSpace(s.WorkflowID), WorkflowPath: strings.TrimSpace(s.WorkflowPath),
+		WorkflowModified: s.WorkflowModified, WorkflowJobID: strings.TrimSpace(s.WorkflowJobID), WorkflowJobTime: s.WorkflowJobTime,
+	}
+	if s.Bindings != nil {
+		norm := func(in *ComfyUIInputBinding) *ComfyUIInputBinding {
+			if in == nil {
+				return nil
+			}
+			if n := (&ComfyUIInputBinding{strings.TrimSpace(in.NodeID), strings.TrimSpace(in.InputName)}); n.NodeID != "" && n.InputName != "" {
+				return n
+			}
+			return nil
+		}
+		if b := (&ComfyUIBindings{norm(s.Bindings.Prompt), norm(s.Bindings.Count), norm(s.Bindings.Width), norm(s.Bindings.Height)}); b.Prompt != nil || b.Count != nil || b.Width != nil || b.Height != nil {
+			out.Bindings = b
+		}
+	}
+	switch out.WorkflowMode {
+	case ComfyUIWorkflowAPI:
+		return ComfyUIProfileSettings{WorkflowMode: ComfyUIWorkflowAPI, Workflow: out.Workflow, WorkflowName: out.WorkflowName}
+	case ComfyUIWorkflowRemote:
+		return out
+	default:
+		return ComfyUIProfileSettings{WorkflowMode: ComfyUIWorkflowRemote}
+	}
 }
