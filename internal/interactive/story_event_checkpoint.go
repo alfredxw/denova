@@ -19,15 +19,11 @@ type storyEventCheckpoint struct {
 	Plan           *BranchPlan
 }
 
-// checkpointAtStoryEventLocked resolves an exact parent, including state and
-// plan edits between turns. The indexed links keep historical turn bodies out
-// of memory; the journal supplies the actual state and plan changes.
 func (s *Store) checkpointAtStoryEventLocked(handle *storyJournalHandle, eventID string) (storyEventCheckpoint, error) {
 	if eventID == "" {
 		return storyEventCheckpoint{State: initialStoryState()}, nil
 	}
-	checkpoint := storyEventCheckpoint{}
-	ancestorIDs := make(map[string]bool)
+	cp, ancestorIDs := storyEventCheckpoint{}, map[string]bool{}
 	for id := eventID; id != ""; {
 		node, found := handle.projection.ModelNodes[id]
 		if !found || ancestorIDs[id] {
@@ -35,198 +31,139 @@ func (s *Store) checkpointAtStoryEventLocked(handle *storyJournalHandle, eventID
 		}
 		ancestorIDs[id] = true
 		if node.TurnAt != "" {
-			checkpoint.Depth++
-			if checkpoint.LatestTurnID == "" {
-				checkpoint.LatestTurnID = id
+			cp.Depth++
+			if cp.LatestTurnID == "" {
+				cp.LatestTurnID = id
 			}
 		}
 		id = node.Parent
 	}
 	var err error
-	checkpoint.State, err = s.stateForStoryAncestorsLocked(handle, ancestorIDs)
-	if err != nil {
-		return storyEventCheckpoint{}, err
-	}
-	checkpoint.Plan, err = s.planForStoryAncestorsLocked(handle, ancestorIDs)
-	if err != nil {
-		return storyEventCheckpoint{}, err
-	}
-	return checkpoint, nil
+	cp.State, cp.Plan, cp.SourceBranchID, err = reduceStoryAncestorsContextLocked(context.Background(), handle, ancestorIDs, eventID, true)
+	return cp, err
 }
 
-// checkpointAtTurnLocked resolves one historical turn without materializing
-// the story. The backwards pass retains only ancestor IDs; two forward
-// streaming passes then account for append-only state revisions and build the
-// exact branch checkpoint in chronological order.
 func (s *Store) checkpointAtTurnLocked(storyID, turnID string) (storyEventCheckpoint, error) {
-	turnID = strings.TrimSpace(turnID)
-	if turnID == "" {
-		return storyEventCheckpoint{}, fmt.Errorf("父回合不能为空 / Parent turn is required")
+	if turnID = strings.TrimSpace(turnID); turnID == "" {
+		return storyEventCheckpoint{}, fmt.Errorf("parent turn is required")
 	}
 	handle, err := s.refreshStoryJournalLocked(storyID, true)
 	if err != nil {
 		return storyEventCheckpoint{}, err
 	}
 	branchIDs := make([]string, 0, len(handle.projection.Meta.Branches))
-	for branchID := range handle.projection.Meta.Branches {
-		branchIDs = append(branchIDs, branchID)
+	for id := range handle.projection.Meta.Branches {
+		branchIDs = append(branchIDs, id)
 	}
 	sort.Strings(branchIDs)
-
-	for _, pathBranchID := range branchIDs {
-		ancestorIDs := make(map[string]bool)
-		cursor := ""
-		found := false
-		sourceBranchID := ""
-		depth := 0
-		for {
-			loaded, readErr := s.readStoryHistoryPageLocked(storyID, pathBranchID, cursor, maxStoryHistoryPageTurns, true)
-			if readErr != nil {
-				return storyEventCheckpoint{}, readErr
-			}
-			path, _ := eventPath(loaded.pageHeadID, eventsByID(loaded.records))
-			through := len(path)
-			if !found {
-				through = 0
-				for index, record := range path {
-					if record.Envelope.Type != StoryEventTypeTurn || record.Envelope.ID != turnID {
-						continue
-					}
-					found = true
-					through = index + 1
-					sourceBranchID = record.Envelope.BranchID
-					break
-				}
-			}
-			if found {
-				for _, record := range path[:through] {
-					if ancestorIDs[record.Envelope.ID] {
-						continue
-					}
-					ancestorIDs[record.Envelope.ID] = true
-					if record.Envelope.Type == StoryEventTypeTurn {
-						depth++
-					}
-				}
-			}
-			if !loaded.page.HasMore || strings.TrimSpace(loaded.page.BeforeCursor) == "" {
+	for _, bid := range branchIDs {
+		seen, found := map[string]bool{}, false
+		for id := strings.TrimSpace(handle.projection.Meta.Branches[bid].Head); id != "" && !seen[id]; {
+			seen[id] = true
+			node, ok := handle.projection.ModelNodes[id]
+			if !ok {
 				break
 			}
-			cursor = loaded.page.BeforeCursor
+			if id == turnID && node.TurnAt != "" {
+				found = true
+				break
+			}
+			id = node.Parent
 		}
 		if !found {
 			continue
 		}
-		state, stateErr := s.stateForStoryAncestorsLocked(handle, ancestorIDs)
-		if stateErr != nil {
-			return storyEventCheckpoint{}, stateErr
+		cp, err := s.checkpointAtStoryEventLocked(handle, turnID)
+		if err != nil {
+			return storyEventCheckpoint{}, err
 		}
-		plan, planErr := s.planForStoryAncestorsLocked(handle, ancestorIDs)
-		if planErr != nil {
-			return storyEventCheckpoint{}, planErr
+		if b := handle.projection.Branches[bid]; b != nil && b.LatestTurnID == turnID {
+			cp.Plan = cloneBranchPlan(b.Plan)
 		}
-		// A creator can revise the plan after the latest Turn without adding a
-		// new Turn. Forking that current Turn should inherit the live revision;
-		// forks from older Turns must keep their historical checkpoint instead.
-		if branch := handle.projection.Branches[pathBranchID]; branch != nil && branch.LatestTurnID == turnID {
-			plan = cloneBranchPlan(branch.Plan)
-		}
-		return storyEventCheckpoint{
-			SourceBranchID: sourceBranchID,
-			LatestTurnID:   turnID,
-			Depth:          depth,
-			State:          state,
-			Plan:           plan,
-		}, nil
+		return cp, nil
 	}
-	return storyEventCheckpoint{}, fmt.Errorf("父回合不存在 / Parent turn not found: %s", turnID)
+	return storyEventCheckpoint{}, fmt.Errorf("parent turn not found: %s", turnID)
 }
 
-func (s *Store) planForStoryAncestorsLocked(handle *storyJournalHandle, ancestorIDs map[string]bool) (*BranchPlan, error) {
-	var plan *BranchPlan
-	if err := scanStoryEventsLocked(handle, func(record StoryEventRecord) error {
-		if record.Envelope.Type != StoryEventTypeBranchPlanUpdated && record.Envelope.Type != StoryEventTypeBranchPlanRevised {
-			return nil
-		}
-		var event BranchPlanUpdatedEvent
-		if err := mapToStruct(record.Raw, &event); err != nil {
-			return err
-		}
-		belongsToPath := ancestorIDs[event.TurnID]
-		if record.Envelope.Type == StoryEventTypeBranchPlanRevised {
-			belongsToPath = ancestorIDs[event.ID]
-		}
-		if belongsToPath {
-			plan = &BranchPlan{Markdown: event.Markdown, UpdatedTurnID: event.TurnID, UpdatedAt: event.Ts, Revision: event.ID}
-		}
-		return nil
-	}); err != nil {
-		return nil, err
-	}
-	return plan, nil
-}
-
-func (s *Store) stateForStoryAncestorsLocked(handle *storyJournalHandle, ancestorIDs map[string]bool) (map[string]any, error) {
-	return s.stateForStoryAncestorsContextLocked(context.Background(), handle, ancestorIDs)
-}
-
-// The context variant serves cancellable read-only projections without changing
-// the checkpoint reducer used by existing branch creation and recovery paths.
 func (s *Store) stateForStoryAncestorsContextLocked(ctx context.Context, handle *storyJournalHandle, ancestorIDs map[string]bool) (map[string]any, error) {
-	revisions := make(map[string]TurnStateRevisedEvent)
-	if err := scanStoryEventsContextLocked(ctx, handle, func(record StoryEventRecord) error {
-		if record.Envelope.Type != StoryEventTypeTurnStateRevised {
-			return nil
+	state, _, _, err := reduceStoryAncestorsContextLocked(ctx, handle, ancestorIDs, "", false)
+	return state, err
+}
+
+func reduceStoryAncestorsContextLocked(ctx context.Context, handle *storyJournalHandle, ancestorIDs map[string]bool, targetID string, includePlan bool) (map[string]any, *BranchPlan, string, error) {
+	type stateEntry struct {
+		id     string
+		isTurn bool
+		delta  *StateDelta
+	}
+	var entries []stateEntry
+	revisions, sourceBranchID := map[string]TurnStateRevisedEvent{}, ""
+	var plan *BranchPlan
+	err := scanStoryEventsContextLocked(ctx, handle, func(rec StoryEventRecord) error {
+		if targetID != "" && rec.Envelope.ID == targetID {
+			sourceBranchID = rec.Envelope.BranchID
 		}
-		var revision TurnStateRevisedEvent
-		if err := mapToStruct(record.Raw, &revision); err != nil {
-			return err
-		}
-		if ancestorIDs[revision.TurnID] {
-			revisions[revision.TurnID] = revision
+		switch rec.Envelope.Type {
+		case StoryEventTypeTurnStateRevised:
+			var rev TurnStateRevisedEvent
+			if err := mapToStruct(rec.Raw, &rev); err != nil {
+				return err
+			}
+			if ancestorIDs[rev.TurnID] {
+				revisions[rev.TurnID] = rev
+			}
+		case StoryEventTypeStateDelta:
+			if ancestorIDs[rec.Envelope.ID] {
+				var d StateDeltaEvent
+				if err := mapToStruct(rec.Raw, &d); err != nil {
+					return err
+				}
+				delta := StateDelta{SchemaVersion: d.SchemaVersion, Ops: d.Ops, ActorOps: d.ActorOps}
+				entries = append(entries, stateEntry{id: rec.Envelope.ID, delta: &delta})
+			}
+		case StoryEventTypeTurn:
+			if ancestorIDs[rec.Envelope.ID] {
+				var t TurnEvent
+				if err := mapToStruct(map[string]any{"id": rec.Envelope.ID, "state_delta": rec.Raw["state_delta"]}, &t); err != nil {
+					return err
+				}
+				entries = append(entries, stateEntry{id: rec.Envelope.ID, isTurn: true, delta: t.StateDelta})
+			}
+		case StoryEventTypeBranchPlanUpdated, StoryEventTypeBranchPlanRevised:
+			if !includePlan {
+				return nil
+			}
+			var ev BranchPlanUpdatedEvent
+			if err := mapToStruct(rec.Raw, &ev); err != nil {
+				return err
+			}
+			if (rec.Envelope.Type == StoryEventTypeBranchPlanRevised && ancestorIDs[ev.ID]) || (rec.Envelope.Type == StoryEventTypeBranchPlanUpdated && ancestorIDs[ev.TurnID]) {
+				plan = &BranchPlan{Markdown: ev.Markdown, UpdatedTurnID: ev.TurnID, UpdatedAt: ev.Ts, Revision: ev.ID}
+			}
 		}
 		return nil
-	}); err != nil {
-		return nil, err
+	})
+	if err != nil {
+		return nil, nil, "", err
 	}
-
 	state := initialStoryState()
-	if err := scanStoryEventsContextLocked(ctx, handle, func(record StoryEventRecord) error {
-		if !ancestorIDs[record.Envelope.ID] {
-			return nil
-		}
-		switch record.Envelope.Type {
-		case StoryEventTypeStateDelta:
-			var delta StateDeltaEvent
-			if err := mapToStruct(record.Raw, &delta); err != nil {
-				return err
-			}
-			applyStateDeltaToProjection(state, StateDelta{SchemaVersion: delta.SchemaVersion, Ops: delta.Ops, ActorOps: delta.ActorOps})
-		case StoryEventTypeTurn:
-			var turn TurnEvent
-			// State reduction needs no narrative, thinking or model context.
-			if err := mapToStruct(map[string]any{"id": record.Envelope.ID, "state_delta": record.Raw["state_delta"]}, &turn); err != nil {
-				return err
-			}
-			if revision, ok := revisions[turn.ID]; ok {
-				if revision.ClearStateDelta {
-					turn.StateDelta = nil
-				} else if revision.StateDelta != nil {
-					value := *revision.StateDelta
-					turn.StateDelta = &value
+	for _, e := range entries {
+		delta := e.delta
+		if e.isTurn {
+			if rev, ok := revisions[e.id]; ok {
+				if rev.ClearStateDelta {
+					delta = nil
+				} else if rev.StateDelta != nil {
+					v := *rev.StateDelta
+					delta = &v
 				}
 			}
-			applyTurnState(state, turn)
 		}
-		return nil
-	}); err != nil {
-		return nil, err
+		if delta != nil {
+			applyStateDeltaToProjection(state, *delta)
+		}
 	}
-	return state, nil
-}
-
-func scanStoryEventsLocked(handle *storyJournalHandle, visit func(StoryEventRecord) error) error {
-	return scanStoryEventsContextLocked(context.Background(), handle, visit)
+	return state, plan, sourceBranchID, nil
 }
 
 func scanStoryEventsContextLocked(ctx context.Context, handle *storyJournalHandle, visit func(StoryEventRecord) error) error {
@@ -238,26 +175,24 @@ func scanStoryEventsContextLocked(ctx context.Context, handle *storyJournalHandl
 	}
 	head := handle.journal.Head().Cursor
 	for after := conversationjournal.Cursor(0); after < head; {
-		records, err := handle.journal.ReadRange(ctx, conversationjournal.Range{
-			After: after, Through: head, Limit: storyCheckpointScanTransactions,
-		})
+		recs, err := handle.journal.ReadRange(ctx, conversationjournal.Range{After: after, Through: head, Limit: storyCheckpointScanTransactions})
 		if err != nil {
 			return err
 		}
 		next := after
-		for _, physical := range records {
+		for _, phys := range recs {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if physical.Location.Cursor > next {
-				next = physical.Location.Cursor
+			if phys.Location.Cursor > next {
+				next = phys.Location.Cursor
 			}
-			_, events, decodeErr := decodeStoryProjectionPayload(physical.Payload)
-			if decodeErr != nil {
-				return decodeErr
+			_, events, err := decodeStoryProjectionPayload(phys.Payload)
+			if err != nil {
+				return err
 			}
-			for _, record := range events {
-				if err := visit(record); err != nil {
+			for _, rec := range events {
+				if err := visit(rec); err != nil {
 					return err
 				}
 			}

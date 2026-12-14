@@ -2,9 +2,9 @@ package interactive
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 
 	interactivestate "denova/internal/interactive/state"
@@ -18,325 +18,179 @@ func sanitizeDisplayEvents(events []DisplayEvent) []DisplayEvent {
 	if len(events) == 0 {
 		return nil
 	}
-	result := make([]DisplayEvent, 0, len(events))
-	for _, event := range events {
-		role := strings.TrimSpace(event.Role)
-		if role == "" {
+	out := make([]DisplayEvent, 0, len(events))
+	for _, e := range events {
+		role := strings.TrimSpace(e.Role)
+		if role == "" || (!slices.Contains([]string{"context_compaction", "todo_updated", "tool_call", "tool_result", "thinking", DisplayEventRoleNarrative}, role) && !(role == "assistant" && e.SubAgent)) {
 			continue
 		}
-		if role != "context_compaction" && role != "todo_updated" && role != "tool_call" && role != "tool_result" && role != "thinking" && role != DisplayEventRoleNarrative && !(role == "assistant" && event.SubAgent) {
-			continue
-		}
-		name := strings.TrimSpace(event.Name)
-		content := strings.TrimSpace(event.Content)
-		status := strings.TrimSpace(event.Status)
+		name, content, status := strings.TrimSpace(e.Name), strings.TrimSpace(e.Content), strings.TrimSpace(e.Status)
 		if role == "tool_call" {
-			if name == "" {
-				name = content
-			}
-			if name == "" {
-				name = "unknown_tool"
-			}
-			content = name
-			if status == "" {
-				status = "running"
+			name = firstNonEmptyString(name, content, "unknown_tool")
+			content, status = name, firstNonEmptyString(status, "running")
+		}
+		var tp *agenttool.ToolPresentation
+		if e.ToolPresentation != nil {
+			if norm, err := e.ToolPresentation.Normalize(); err == nil {
+				tp = &norm
 			}
 		}
-		next := DisplayEvent{
-			Phase: event.Phase, RuntimeManaged: event.RuntimeManaged,
-			ID:                strings.TrimSpace(event.ID),
-			Role:              role,
-			Content:           content,
-			Name:              name,
-			Args:              event.Args,
-			Status:            status,
-			Result:            event.Result,
-			ToolPresentation:  normalizedToolPresentation(event.ToolPresentation),
-			CreatedAt:         strings.TrimSpace(event.CreatedAt),
-			AgentKind:         strings.TrimSpace(event.AgentKind),
-			AgentName:         strings.TrimSpace(event.AgentName),
-			RootAgentName:     strings.TrimSpace(event.RootAgentName),
-			RunPath:           trimStringSlice(event.RunPath),
-			SubAgent:          event.SubAgent,
-			RunID:             strings.TrimSpace(event.RunID),
-			SubAgentSessionID: strings.TrimSpace(event.SubAgentSessionID),
-			SubAgentType:      strings.TrimSpace(event.SubAgentType),
-		}
-		result = append(result, next)
+		out = append(out, DisplayEvent{
+			Phase: e.Phase, RuntimeManaged: e.RuntimeManaged, ID: strings.TrimSpace(e.ID), Role: role, Content: content,
+			Name: name, Args: e.Args, Status: status, Result: e.Result, ToolPresentation: tp,
+			CreatedAt: strings.TrimSpace(e.CreatedAt), AgentKind: strings.TrimSpace(e.AgentKind),
+			AgentName: strings.TrimSpace(e.AgentName), RootAgentName: strings.TrimSpace(e.RootAgentName),
+			RunPath: trimStringSlice(e.RunPath), SubAgent: e.SubAgent, RunID: strings.TrimSpace(e.RunID),
+			SubAgentSessionID: strings.TrimSpace(e.SubAgentSessionID), SubAgentType: strings.TrimSpace(e.SubAgentType),
+		})
 	}
-	if len(result) == 0 {
+	if len(out) == 0 {
 		return nil
 	}
-	return result
-}
-
-func normalizedToolPresentation(presentation *agenttool.ToolPresentation) *agenttool.ToolPresentation {
-	if presentation == nil {
-		return nil
-	}
-	normalized, err := presentation.Normalize()
-	if err != nil {
-		return nil
-	}
-	return &normalized
+	return out
 }
 
 func trimStringSlice(values []string) []string {
-	if len(values) == 0 {
-		return nil
-	}
-	result := make([]string, 0, len(values))
-	for _, value := range values {
-		value = strings.TrimSpace(value)
-		if value != "" {
-			result = append(result, value)
+	var out []string
+	for _, v := range values {
+		if v = strings.TrimSpace(v); v != "" {
+			out = append(out, v)
 		}
 	}
-	if len(result) == 0 {
-		return nil
-	}
-	return result
+	return out
 }
 
 func sanitizeModelContextMessages(messages []ModelContextMessage) []ModelContextMessage {
 	if len(messages) == 0 {
 		return nil
 	}
-	result := make([]ModelContextMessage, 0, len(messages))
+	out := make([]ModelContextMessage, 0, len(messages))
 	for _, msg := range messages {
-		message := AgentMessageFromModelContext(msg)
-		if message == nil {
+		m := AgentMessageFromModelContext(msg)
+		if m == nil {
 			continue
 		}
-		switch message.Role {
+		switch m.Role {
 		case agentschema.Assistant:
 		case agentschema.ToolRole:
-			if strings.TrimSpace(message.ToolCallID) == "" && strings.TrimSpace(message.ToolName) == "" {
+			if strings.TrimSpace(m.ToolCallID) == "" && strings.TrimSpace(m.ToolName) == "" {
 				continue
 			}
 		case agentschema.User:
-			if message.TaskCompletion == nil && !agentcontext.IsContextStateMessage(message) && !agentschema.IsAgentContinuationMessage(message) && UserGuidanceCommand(message) == "" {
+			if m.TaskCompletion == nil && !agentcontext.IsContextStateMessage(m) && !agentschema.IsAgentContinuationMessage(m) && UserGuidanceCommand(m) == "" {
 				continue
 			}
 		default:
 			continue
 		}
-		result = append(result, ModelContextMessageFromAgent(message, msg.ProviderContinuation))
+		out = append(out, ModelContextMessageFromAgent(m, msg.ProviderContinuation))
 	}
-	if len(result) == 0 {
+	if len(out) == 0 {
 		return nil
 	}
-	return result
+	return out
 }
 
-// AgentMessageFromModelContext reconstructs the complete provider-neutral
-// Agent message stored by a Game context event.
 func AgentMessageFromModelContext(msg ModelContextMessage) *agentschema.Message {
-	calls := sanitizeModelContextToolCalls(msg.ToolCalls)
-	var toolCalls []agentschema.ToolCall
-	if len(calls) > 0 {
-		toolCalls = make([]agentschema.ToolCall, len(calls))
-	}
-	for index, call := range calls {
-		toolCalls[index] = agentschema.ToolCall{
-			Index: call.Index, ID: call.ID, Type: call.Type,
-			Function: agentschema.FunctionCall{Name: call.Function.Name, Arguments: call.Function.Arguments},
-			Extra:    call.Extra,
-		}
-	}
 	return (&agentschema.Message{
 		Role: agentschema.RoleType(strings.TrimSpace(msg.Role)), Content: msg.Content,
 		Attachments: msg.Attachments, MultiContent: msg.MultiContent,
 		UserInputMultiContent: msg.UserInputMultiContent, AssistantGenMultiContent: msg.AssistantGenMultiContent,
-		Name: strings.TrimSpace(msg.Name), ToolCalls: toolCalls,
+		Name: strings.TrimSpace(msg.Name), ToolCalls: sanitizeModelContextToolCalls(msg.ToolCalls),
 		ToolCallID: strings.TrimSpace(msg.ToolCallID), ToolName: strings.TrimSpace(msg.ToolName), ToolResult: msg.ToolResult,
 		ResponseMeta: msg.ResponseMeta, AgentMeta: msg.AgentMeta, TaskCompletion: msg.TaskCompletion,
 		ReasoningContent: msg.ReasoningContent, Extra: msg.Extra,
 	}).Clone()
 }
 
-// ModelContextMessageFromAgent stores all provider-neutral Agent fields while
-// keeping provider continuation in the existing private side-event lane.
-func ModelContextMessageFromAgent(message *agentschema.Message, continuation map[string]any) ModelContextMessage {
-	cloned := message.Clone()
-	var calls []ModelContextToolCall
-	if len(cloned.ToolCalls) > 0 {
-		calls = make([]ModelContextToolCall, len(cloned.ToolCalls))
-	}
-	for index, call := range cloned.ToolCalls {
-		calls[index] = ModelContextToolCall{
-			Index: call.Index, ID: call.ID, Type: call.Type,
-			Function: ModelContextFunctionCall{Name: call.Function.Name, Arguments: call.Function.Arguments}, Extra: call.Extra,
-		}
-	}
+func ModelContextMessageFromAgent(m *agentschema.Message, continuation map[string]any) ModelContextMessage {
+	c := m.Clone()
 	return ModelContextMessage{
-		Role: string(cloned.Role), Content: cloned.Content, Attachments: cloned.Attachments,
-		MultiContent: cloned.MultiContent, UserInputMultiContent: cloned.UserInputMultiContent,
-		AssistantGenMultiContent: cloned.AssistantGenMultiContent, Name: cloned.Name,
-		ToolCalls: calls, ToolCallID: cloned.ToolCallID, ToolName: cloned.ToolName, ToolResult: cloned.ToolResult,
-		ResponseMeta: cloned.ResponseMeta, AgentMeta: cloned.AgentMeta, TaskCompletion: cloned.TaskCompletion,
-		ReasoningContent: cloned.ReasoningContent, Extra: cloned.Extra,
+		Role: string(c.Role), Content: c.Content, Attachments: c.Attachments,
+		MultiContent: c.MultiContent, UserInputMultiContent: c.UserInputMultiContent,
+		AssistantGenMultiContent: c.AssistantGenMultiContent, Name: c.Name,
+		ToolCalls: c.ToolCalls, ToolCallID: c.ToolCallID, ToolName: c.ToolName, ToolResult: c.ToolResult,
+		ResponseMeta: c.ResponseMeta, AgentMeta: c.AgentMeta, TaskCompletion: c.TaskCompletion,
+		ReasoningContent: c.ReasoningContent, Extra: c.Extra,
 		ProviderContinuation: cloneProviderContinuation(continuation),
 	}
 }
 
-// CloneModelContextMessages returns the same bounded model-only projection used
-// by story persistence, including independently mutable tool-result and
-// provider-continuation state.
 func CloneModelContextMessages(messages []ModelContextMessage) []ModelContextMessage {
 	return sanitizeModelContextMessages(messages)
-}
-
-func cloneModelContextToolResult(summary *agentschema.ToolResultSummary) *agentschema.ToolResultSummary {
-	if summary == nil {
-		return nil
-	}
-	return agentschema.CloneMessage(&agentschema.Message{ToolResult: summary}).ToolResult
 }
 
 func sanitizeModelContextToolCalls(calls []ModelContextToolCall) []ModelContextToolCall {
 	if len(calls) == 0 {
 		return nil
 	}
-	result := make([]ModelContextToolCall, 0, len(calls))
-	for _, call := range calls {
-		name := strings.TrimSpace(call.Function.Name)
-		if name == "" {
+	out := make([]ModelContextToolCall, 0, len(calls))
+	for _, c := range calls {
+		if c.Function.Name = strings.TrimSpace(c.Function.Name); c.Function.Name == "" {
 			continue
 		}
-		call.ID = strings.TrimSpace(call.ID)
-		if call.Index != nil {
-			index := *call.Index
-			call.Index = &index
+		c.ID = strings.TrimSpace(c.ID)
+		if c.Index != nil {
+			idx := *c.Index
+			c.Index = &idx
 		}
-		if call.Extra != nil {
-			data, err := json.Marshal(call.Extra)
-			var extra map[string]any
-			if err == nil {
-				err = json.Unmarshal(data, &extra)
-			}
-			if err != nil {
-				call.Extra = nil
+		if c.Extra != nil {
+			if cloned, err := jsonClone(c.Extra); err == nil {
+				c.Extra = cloned
 			} else {
-				call.Extra = extra
+				c.Extra = nil
 			}
 		}
-		if call.Type == "" {
-			call.Type = "function"
+		if c.Type == "" {
+			c.Type = "function"
 		}
-		call.Function.Name = name
-		result = append(result, call)
+		out = append(out, c)
 	}
-	return result
+	return out
 }
 
-func nonNegativeInt(value int) int {
-	if value < 0 {
-		return 0
+func sanitizeTokenUsageEvent(e TokenUsageEvent) TokenUsageEvent {
+	var calls []TokenUsageCall
+	for _, c := range e.UsageCalls {
+		c.Index, c.PromptTokens, c.CachedPromptTokens = max(0, c.Index), max(0, c.PromptTokens), max(0, c.CachedPromptTokens)
+		c.CacheWritePromptTokens, c.UncachedPromptTokens = max(0, c.CacheWritePromptTokens), max(0, c.UncachedPromptTokens)
+		c.CompletionTokens, c.ReasoningTokens, c.TotalTokens = max(0, c.CompletionTokens), max(0, c.ReasoningTokens), max(0, c.TotalTokens)
+		c.CacheHitRate = max(0.0, min(1.0, c.CacheHitRate))
+		c.RequestedTools, c.AfterTools = append([]string(nil), c.RequestedTools...), append([]string(nil), c.AfterTools...)
+		if c.PromptTokens != 0 || c.CompletionTokens != 0 || c.TotalTokens != 0 {
+			calls = append(calls, c)
+		}
 	}
-	return value
-}
-
-func boundedRate(value float64) float64 {
-	if value < 0 {
-		return 0
-	}
-	if value > 1 {
-		return 1
-	}
-	return value
-}
-
-func sanitizeTokenUsageEvent(event TokenUsageEvent) TokenUsageEvent {
 	next := TokenUsageEvent{
-		V:                    schemaVersion,
-		Type:                 TokenUsageEventType,
-		ID:                   strings.TrimSpace(event.ID),
-		StoryID:              strings.TrimSpace(event.StoryID),
-		BranchID:             strings.TrimSpace(event.BranchID),
-		CreatedAt:            strings.TrimSpace(event.CreatedAt),
-		RunID:                strings.TrimSpace(event.RunID),
-		AgentKind:            strings.TrimSpace(event.AgentKind),
-		PromptTokens:           nonNegativeInt(event.PromptTokens),
-		CachedPromptTokens:     nonNegativeInt(event.CachedPromptTokens),
-		CacheWritePromptTokens: nonNegativeInt(event.CacheWritePromptTokens),
-		UncachedPromptTokens:   nonNegativeInt(event.UncachedPromptTokens),
-		CacheHitRate:         boundedRate(event.CacheHitRate),
-		CompletionTokens:     nonNegativeInt(event.CompletionTokens),
-		ReasoningTokens:      nonNegativeInt(event.ReasoningTokens),
-		TotalTokens:          nonNegativeInt(event.TotalTokens),
-		ModelCalls:           nonNegativeInt(event.ModelCalls),
-		GeneratedBytes:       nonNegativeInt(event.GeneratedBytes),
-		UsageCalls:           sanitizeTokenUsageCalls(event.UsageCalls),
+		V: schemaVersion, Type: TokenUsageEventType, ID: firstNonEmptyString(e.ID, e.RunID),
+		StoryID: strings.TrimSpace(e.StoryID), BranchID: strings.TrimSpace(e.BranchID), CreatedAt: strings.TrimSpace(e.CreatedAt),
+		RunID: strings.TrimSpace(e.RunID), AgentKind: strings.TrimSpace(e.AgentKind),
+		PromptTokens: max(0, e.PromptTokens), CachedPromptTokens: max(0, e.CachedPromptTokens),
+		CacheWritePromptTokens: max(0, e.CacheWritePromptTokens), UncachedPromptTokens: max(0, e.UncachedPromptTokens),
+		CacheHitRate: max(0.0, min(1.0, e.CacheHitRate)), CompletionTokens: max(0, e.CompletionTokens),
+		ReasoningTokens: max(0, e.ReasoningTokens), TotalTokens: max(0, e.TotalTokens),
+		ModelCalls: max(0, e.ModelCalls), GeneratedBytes: max(0, e.GeneratedBytes), UsageCalls: calls,
 	}
 	if next.ID == "" {
-		if next.RunID != "" {
-			next.ID = next.RunID
-		} else {
-			next.ID = newID("usage")
-		}
+		next.ID = newID("usage")
 	}
 	return next
 }
 
-func sanitizeTokenUsageCalls(calls []TokenUsageCall) []TokenUsageCall {
-	if len(calls) == 0 {
-		return nil
-	}
-	result := make([]TokenUsageCall, 0, len(calls))
-	for _, call := range calls {
-		next := TokenUsageCall{
-			Index:                nonNegativeInt(call.Index),
-			CreatedAt:            call.CreatedAt,
-			FinishReason:         call.FinishReason,
-			RequestedTools:       append([]string(nil), call.RequestedTools...),
-			AfterTools:           append([]string(nil), call.AfterTools...),
-			PromptTokens:           nonNegativeInt(call.PromptTokens),
-			CachedPromptTokens:     nonNegativeInt(call.CachedPromptTokens),
-			CacheWritePromptTokens: nonNegativeInt(call.CacheWritePromptTokens),
-			UncachedPromptTokens:   nonNegativeInt(call.UncachedPromptTokens),
-			CacheHitRate:         boundedRate(call.CacheHitRate),
-			CompletionTokens:     nonNegativeInt(call.CompletionTokens),
-			ReasoningTokens:      nonNegativeInt(call.ReasoningTokens),
-			TotalTokens:          nonNegativeInt(call.TotalTokens),
-		}
-		if next.PromptTokens == 0 && next.CompletionTokens == 0 && next.TotalTokens == 0 {
-			continue
-		}
-		result = append(result, next)
-	}
-	if len(result) == 0 {
-		return nil
-	}
-	return result
-}
-
 func appendDisplayEvent(existing []DisplayEvent, next DisplayEvent) []DisplayEvent {
 	events := sanitizeDisplayEvents(append(append([]DisplayEvent(nil), existing...), next))
-	if len(events) == 0 {
-		return nil
-	}
-	key := displayEventKey(next)
-	if key == "" {
+	if len(events) == 0 || strings.TrimSpace(next.ID) == "" {
 		return events
 	}
+	key := strings.TrimSpace(next.Role) + ":" + strings.TrimSpace(next.ID)
 	last := events[len(events)-1]
 	for i := 0; i < len(events)-1; i++ {
-		if displayEventKey(events[i]) != key {
-			continue
+		if strings.TrimSpace(events[i].Role)+":"+strings.TrimSpace(events[i].ID) == key {
+			events[i] = last
+			return events[:len(events)-1]
 		}
-		events[i] = last
-		return events[:len(events)-1]
 	}
 	return events
-}
-
-func displayEventKey(event DisplayEvent) string {
-	role := strings.TrimSpace(event.Role)
-	if id := strings.TrimSpace(event.ID); id != "" {
-		return role + ":" + id
-	}
-	return ""
 }
 
 func applyStateOp(state map[string]any, op interactivestate.Op) {
@@ -344,54 +198,51 @@ func applyStateOp(state map[string]any, op interactivestate.Op) {
 	switch op.Op {
 	case "set":
 		if op.Value == nil {
-			slog.WarnContext(context.Background(), fmt.Sprintf("[interactive-state] skip legacy set operation without value path=%q location=internal/interactive/story_state.go", op.Path))
+			slog.WarnContext(context.Background(), fmt.Sprintf("[interactive-state] skip legacy set operation without value path=%q", op.Path))
 			return
 		}
 		setPath(state, op.Path, op.Value)
 	case "merge":
-		current, _ := getPath(state, op.Path).(map[string]any)
-		if current == nil {
-			current = map[string]any{}
+		cur, _ := getPath(state, op.Path).(map[string]any)
+		if cur == nil {
+			cur = map[string]any{}
 		}
-		if value, ok := op.Value.(map[string]any); ok {
-			for k, v := range value {
-				current[k] = v
+		if m, ok := op.Value.(map[string]any); ok {
+			for k, v := range m {
+				cur[k] = v
 			}
 		}
-		setPath(state, op.Path, current)
+		setPath(state, op.Path, cur)
 	case "push":
-		current, _ := getPath(state, op.Path).([]any)
-		setPath(state, op.Path, append(current, op.Value))
+		cur, _ := getPath(state, op.Path).([]any)
+		setPath(state, op.Path, append(cur, op.Value))
 	case "pull":
-		current, _ := getPath(state, op.Path).([]any)
-		next := current[:0]
-		for _, item := range current {
+		cur, _ := getPath(state, op.Path).([]any)
+		next := cur[:0]
+		for _, item := range cur {
 			if fmt.Sprint(item) != fmt.Sprint(op.Value) {
 				next = append(next, item)
 			}
 		}
 		setPath(state, op.Path, next)
 	case "inc":
-		current := numberFromAny(getPath(state, op.Path))
 		by := 1.0
-		if value, ok := actorStateNumber(op.Value); ok {
-			by = value
+		if v, ok := actorStateNumber(op.Value); ok {
+			by = v
 		}
-		setPath(state, op.Path, current+by)
+		setPath(state, op.Path, numberFromAny(getPath(state, op.Path))+by)
 	case "unset":
 		unsetPath(state, op.Path)
 	}
 }
 
 func applyActorStateOp(state map[string]any, op ActorStateOp) {
-	actorID := normalizeStatePanelActorID(op.ActorID)
-	fieldID := normalizeActorStateFieldName(op.FieldID)
-	if actorID == "" || fieldID == "" {
+	aid, fid, opName := normalizeStatePanelActorID(op.ActorID), normalizeActorStateFieldName(op.FieldID), strings.TrimSpace(op.Op)
+	if aid == "" || fid == "" {
 		return
 	}
-	opName := strings.TrimSpace(op.Op)
 	if opName == "set" && op.Value == nil {
-		slog.WarnContext(context.Background(), fmt.Sprintf("[interactive-state] skip legacy Actor set operation without value actor_id=%q field_id=%q location=internal/interactive/story_state.go", actorID, fieldID))
+		slog.WarnContext(context.Background(), fmt.Sprintf("[interactive-state] skip legacy Actor set operation without value actor_id=%q field_id=%q", aid, fid))
 		return
 	}
 	actors, _ := state[actorStateRoot].(map[string]any)
@@ -399,10 +250,10 @@ func applyActorStateOp(state map[string]any, op ActorStateOp) {
 		actors = map[string]any{}
 		state[actorStateRoot] = actors
 	}
-	actor, _ := actors[actorID].(map[string]any)
+	actor, _ := actors[aid].(map[string]any)
 	if actor == nil {
-		actor = map[string]any{"id": actorID}
-		actors[actorID] = actor
+		actor = map[string]any{"id": aid}
+		actors[aid] = actor
 	}
 	fields, _ := actor["state"].(map[string]any)
 	if fields == nil {
@@ -411,46 +262,34 @@ func applyActorStateOp(state map[string]any, op ActorStateOp) {
 	}
 	switch opName {
 	case "set":
-		fields[fieldID] = op.Value
+		fields[fid] = op.Value
 	case "inc":
-		current := numberFromAny(fields[fieldID])
 		by := 1.0
-		if value, ok := actorStateNumber(op.Value); ok {
-			by = value
+		if v, ok := actorStateNumber(op.Value); ok {
+			by = v
 		}
-		fields[fieldID] = current + by
+		fields[fid] = numberFromAny(fields[fid]) + by
 	case "unset":
-		delete(fields, fieldID)
+		delete(fields, fid)
 	}
 }
 
 func normalizeActorStateOps(ops []ActorStateOp) []ActorStateOp {
-	if len(ops) == 0 {
-		return nil
-	}
-	result := make([]ActorStateOp, 0, len(ops))
+	var out []ActorStateOp
 	for _, op := range ops {
-		op.Op = strings.TrimSpace(op.Op)
-		op.ActorID = normalizeStatePanelActorID(op.ActorID)
-		op.FieldID = normalizeActorStateFieldName(op.FieldID)
-		op.Reason = trimBytes(op.Reason, maxInteractiveTextBytes)
-		op.SourceTurnID = trimBytes(op.SourceTurnID, 128)
-		op.SourceKind = trimBytes(op.SourceKind, 128)
-		op.SourceID = trimBytes(op.SourceID, 128)
+		op.Op, op.ActorID, op.FieldID = strings.TrimSpace(op.Op), normalizeStatePanelActorID(op.ActorID), normalizeActorStateFieldName(op.FieldID)
+		op.Reason, op.SourceTurnID, op.SourceKind, op.SourceID = trimBytes(op.Reason, maxInteractiveTextBytes), trimBytes(op.SourceTurnID, 128), trimBytes(op.SourceKind, 128), trimBytes(op.SourceID, 128)
 		if validateActorStateOp(op) == nil {
-			result = append(result, op)
+			out = append(out, op)
 		}
 	}
-	if len(result) == 0 {
-		return nil
-	}
-	return result
+	return out
 }
 
 func getPath(root map[string]any, path string) any {
 	path = strings.TrimSpace(path)
-	if value := getPathExact(root, path); value != nil {
-		return value
+	if v := getPathExact(root, path); v != nil {
+		return v
 	}
 	if next, ok := legacyActorStatePath(path); ok {
 		return getPathExact(root, next)
@@ -459,43 +298,40 @@ func getPath(root map[string]any, path string) any {
 }
 
 func getPathExact(root map[string]any, path string) any {
-	parts := strings.Split(path, ".")
-	var current any = root
-	for _, part := range parts {
-		obj, ok := current.(map[string]any)
+	var cur any = root
+	for _, part := range strings.Split(path, ".") {
+		obj, ok := cur.(map[string]any)
 		if !ok {
 			return nil
 		}
-		current = obj[part]
+		cur = obj[part]
 	}
-	return current
+	return cur
 }
 
 func setPath(root map[string]any, path string, value any) {
-	path = canonicalStatePath(path)
-	parts := strings.Split(path, ".")
-	current := root
+	parts := strings.Split(canonicalStatePath(path), ".")
+	cur := root
 	for _, part := range parts[:len(parts)-1] {
-		next, _ := current[part].(map[string]any)
+		next, _ := cur[part].(map[string]any)
 		if next == nil {
 			next = map[string]any{}
-			current[part] = next
+			cur[part] = next
 		}
-		current = next
+		cur = next
 	}
-	current[parts[len(parts)-1]] = value
+	cur[parts[len(parts)-1]] = value
 }
 
 func unsetPath(root map[string]any, path string) {
-	path = canonicalStatePath(path)
-	parts := strings.Split(path, ".")
-	current := root
+	parts := strings.Split(canonicalStatePath(path), ".")
+	cur := root
 	for _, part := range parts[:len(parts)-1] {
-		next, _ := current[part].(map[string]any)
+		next, _ := cur[part].(map[string]any)
 		if next == nil {
 			return
 		}
-		current = next
+		cur = next
 	}
-	delete(current, parts[len(parts)-1])
+	delete(cur, parts[len(parts)-1])
 }

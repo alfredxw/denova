@@ -38,7 +38,6 @@ type Store struct {
 	root                    string
 	novaDir                 string
 	mu                      sync.Mutex
-	rewriteJSONL            func(string, []any) error
 	writeIndex              func(Index) error
 	lastStoryReplayByStory  map[string]StoryJournalReplayStats
 	storyProjectionFailures map[string]error

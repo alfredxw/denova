@@ -12,16 +12,12 @@ import (
 	"time"
 
 	"denova/internal/agents/sessionjournal"
-
 	agentschema "github.com/alfredxw/denova/agent/schema"
 	agentcanonical "github.com/alfredxw/denova/agent/session/canonical"
 )
 
 var ErrModelContextBatchIdentityConflict = errors.New("model context batch identity conflict")
 
-// ModelContextBatchIntent is one complete Agent context batch staged after
-// its player input and before the final Turn exists. Sequence is
-// scoped to the durable Agent cycle and makes retries deterministic.
 type ModelContextBatchIntent struct {
 	Identity      DomainCommitIdentity               `json:"identity"`
 	BranchID      string                             `json:"branch_id"`
@@ -29,14 +25,9 @@ type ModelContextBatchIntent struct {
 	Sequence      int                                `json:"sequence"`
 	Messages      []ModelContextMessage              `json:"messages"`
 	Checkpoint    agentcanonical.CanonicalCheckpoint `json:"-"`
-	// Draft accepts the first narrative in the same transaction as its model
-	// messages and checkpoint. Product selection stays with the caller.
-	Draft *TurnDraft `json:"-"`
+	Draft         *TurnDraft                         `json:"-"`
 }
 
-// ModelContextBatchEvent is an append-only side event. It deliberately does
-// not advance branch.Head: a tool call is durable model evidence, but it is
-// not a completed story Turn.
 type ModelContextBatchEvent struct {
 	V                int                   `json:"v"`
 	Type             string                `json:"type"`
@@ -58,17 +49,9 @@ type ModelContextBatchReceipt struct {
 	Event    ModelContextBatchEvent `json:"event"`
 }
 
-// NewModelContextBatchIntents splits a model-context sequence into complete
-// assistant+tool-result batches and assigns consecutive durable sequences.
-func NewModelContextBatchIntents(
-	identity DomainCommitIdentity,
-	branchID string,
-	startSequence int,
-	messages []ModelContextMessage,
-) ([]ModelContextBatchIntent, error) {
-	identity = normalizeDomainCommitIdentity(identity)
-	branchID = strings.TrimSpace(branchID)
-	if identity.CommandID == "" || identity.OperationID == "" || identity.Cycle <= 0 || branchID == "" || startSequence < 0 {
+func NewModelContextBatchIntents(identity DomainCommitIdentity, branchID string, startSeq int, messages []ModelContextMessage) ([]ModelContextBatchIntent, error) {
+	identity, branchID = normalizeDomainCommitIdentity(identity), strings.TrimSpace(branchID)
+	if identity.CommandID == "" || identity.OperationID == "" || identity.Cycle <= 0 || branchID == "" || startSeq < 0 {
 		return nil, fmt.Errorf("%w: command_id, operation_id, positive cycle, branch_id, and non-negative sequence are required", ErrModelContextBatchIdentityConflict)
 	}
 	batches, err := splitCanonicalModelContextBatches(messages)
@@ -76,9 +59,8 @@ func NewModelContextBatchIntents(
 		return nil, err
 	}
 	intents := make([]ModelContextBatchIntent, 0, len(batches))
-	for index, batch := range batches {
-		sequence := startSequence + index
-		intent, err := newAgentContextBatchIntent(identity, branchID, sequence, batch)
+	for i, batch := range batches {
+		intent, err := NewAgentContextBatchIntent(identity, branchID, startSeq+i, batch)
 		if err != nil {
 			return nil, err
 		}
@@ -87,102 +69,64 @@ func NewModelContextBatchIntents(
 	return intents, nil
 }
 
-// NewAgentContextBatchIntent creates one exact canonical batch for context
-// state, tool protocol, accepted continuations, or delegated task completions.
-func NewAgentContextBatchIntent(
-	identity DomainCommitIdentity,
-	branchID string,
-	sequence int,
-	messages []ModelContextMessage,
-) (ModelContextBatchIntent, error) {
-	return newAgentContextBatchIntent(identity, branchID, sequence, messages)
-}
-
-func newAgentContextBatchIntent(
-	identity DomainCommitIdentity,
-	branchID string,
-	sequence int,
-	messages []ModelContextMessage,
-) (ModelContextBatchIntent, error) {
-	identity = normalizeDomainCommitIdentity(identity)
-	branchID = strings.TrimSpace(branchID)
-	messages = sanitizeModelContextMessages(messages)
-	if identity.CommandID == "" || identity.OperationID == "" || identity.Cycle <= 0 || branchID == "" || sequence < 0 || len(messages) == 0 {
+func NewAgentContextBatchIntent(identity DomainCommitIdentity, branchID string, seq int, messages []ModelContextMessage) (ModelContextBatchIntent, error) {
+	identity, branchID, messages = normalizeDomainCommitIdentity(identity), strings.TrimSpace(branchID), sanitizeModelContextMessages(messages)
+	if identity.CommandID == "" || identity.OperationID == "" || identity.Cycle <= 0 || branchID == "" || seq < 0 || len(messages) == 0 {
 		return ModelContextBatchIntent{}, fmt.Errorf("%w: invalid Agent context batch identity", ErrModelContextBatchIdentityConflict)
 	}
-	if err := validateAgentContextMessages(messages); err != nil {
-		return ModelContextBatchIntent{}, err
-	}
-	playerInputID := deterministicPlayerInputID(identity)
-	return ModelContextBatchIntent{
-		Identity: identity, BranchID: branchID, PlayerInputID: playerInputID,
-		Sequence: sequence, Messages: messages,
-	}, nil
-}
-
-func validateAgentContextMessages(messages []ModelContextMessage) error {
 	values := make([]*agentschema.Message, 0, len(messages))
-	for _, message := range messages {
-		value := AgentMessageFromModelContext(message)
-		if UserGuidanceCommand(value) != "" {
-			continue
+	for _, m := range messages {
+		if v := AgentMessageFromModelContext(m); UserGuidanceCommand(v) == "" {
+			values = append(values, v)
 		}
-		values = append(values, value)
 	}
-	if len(values) == 0 {
-		return nil
+	if len(values) > 0 {
+		if err := agentcanonical.ValidateContextCommitMessages(values); err != nil {
+			return ModelContextBatchIntent{}, fmt.Errorf("%w: %v", ErrModelContextBatchIdentityConflict, err)
+		}
 	}
-	if err := agentcanonical.ValidateContextCommitMessages(values); err != nil {
-		return fmt.Errorf("%w: %v", ErrModelContextBatchIdentityConflict, err)
-	}
-	return nil
+	return ModelContextBatchIntent{Identity: identity, BranchID: branchID, PlayerInputID: deterministicPlayerInputID(identity), Sequence: seq, Messages: messages}, nil
 }
 
 func splitCanonicalModelContextBatches(messages []ModelContextMessage) ([][]ModelContextMessage, error) {
-	sanitized := sanitizeModelContextMessages(messages)
-	if len(sanitized) != len(messages) || len(sanitized) == 0 {
+	san := sanitizeModelContextMessages(messages)
+	if len(san) != len(messages) || len(san) == 0 {
 		return nil, fmt.Errorf("%w: context must contain one or more complete tool batches", ErrModelContextBatchIdentityConflict)
 	}
-	batches := make([][]ModelContextMessage, 0)
-	for offset := 0; offset < len(sanitized); {
-		assistant := sanitized[offset]
-		if assistant.Role != "assistant" || len(assistant.ToolCalls) == 0 {
+	var batches [][]ModelContextMessage
+	for off := 0; off < len(san); {
+		asst := san[off]
+		if asst.Role != "assistant" || len(asst.ToolCalls) == 0 {
 			return nil, fmt.Errorf("%w: batch %d must start with an assistant tool call", ErrModelContextBatchIdentityConflict, len(batches))
 		}
-		callIDs := make(map[string]bool, len(assistant.ToolCalls))
-		for _, call := range assistant.ToolCalls {
-			callID := strings.TrimSpace(call.ID)
-			if callID == "" || callIDs[callID] {
+		seen := make(map[string]bool, len(asst.ToolCalls))
+		for _, c := range asst.ToolCalls {
+			cid, args := strings.TrimSpace(c.ID), strings.TrimSpace(c.Function.Arguments)
+			if cid == "" || seen[cid] {
 				return nil, fmt.Errorf("%w: batch %d has an empty or duplicate tool call id", ErrModelContextBatchIdentityConflict, len(batches))
 			}
-			callIDs[callID] = true
-			arguments := strings.TrimSpace(call.Function.Arguments)
-			if arguments != "" && !json.Valid([]byte(arguments)) {
-				return nil, fmt.Errorf("%w: tool call %q arguments are not valid JSON", ErrModelContextBatchIdentityConflict, callID)
+			if args != "" && !json.Valid([]byte(args)) {
+				return nil, fmt.Errorf("%w: tool call %q arguments are not valid JSON", ErrModelContextBatchIdentityConflict, cid)
 			}
+			seen[cid] = true
 		}
-		end := offset + 1 + len(assistant.ToolCalls)
-		if end > len(sanitized) {
+		end := off + 1 + len(asst.ToolCalls)
+		if end > len(san) {
 			return nil, fmt.Errorf("%w: batch %d is missing tool results", ErrModelContextBatchIdentityConflict, len(batches))
 		}
-		for index, call := range assistant.ToolCalls {
-			result := sanitized[offset+1+index]
-			if result.Role != "tool" || strings.TrimSpace(result.ToolCallID) != strings.TrimSpace(call.ID) {
-				return nil, fmt.Errorf("%w: batch %d result %d does not match tool call %q", ErrModelContextBatchIdentityConflict, len(batches), index, call.ID)
+		for i, c := range asst.ToolCalls {
+			if r := san[off+1+i]; r.Role != "tool" || strings.TrimSpace(r.ToolCallID) != strings.TrimSpace(c.ID) {
+				return nil, fmt.Errorf("%w: batch %d result %d does not match tool call %q", ErrModelContextBatchIdentityConflict, len(batches), i, c.ID)
 			}
 		}
-		batch := make([]ModelContextMessage, end-offset)
-		copy(batch, sanitized[offset:end])
-		batches = append(batches, batch)
-		offset = end
+		batches = append(batches, append([]ModelContextMessage(nil), san[off:end]...))
+		off = end
 	}
 	return batches, nil
 }
 
-// AppendModelContextBatch durably publishes one complete context batch without
-// advancing the story branch. Exact retries return the original receipt.
 func (s *Store) AppendModelContextBatch(storyID string, intent ModelContextBatchIntent) (ModelContextBatchReceipt, error) {
-	canonical, err := newAgentContextBatchIntent(intent.Identity, intent.BranchID, intent.Sequence, intent.Messages)
+	canonical, err := NewAgentContextBatchIntent(intent.Identity, intent.BranchID, intent.Sequence, intent.Messages)
 	if err != nil {
 		return ModelContextBatchReceipt{}, err
 	}
@@ -193,151 +137,141 @@ func (s *Store) AppendModelContextBatch(storyID string, intent ModelContextBatch
 	if canonical.PlayerInputID != strings.TrimSpace(intent.PlayerInputID) || !equal {
 		return ModelContextBatchReceipt{}, fmt.Errorf("%w: staged model context batch changed", ErrModelContextBatchIdentityConflict)
 	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	releaseStory, err := s.acquireStoryMutationLeaseLocked(storyID)
-	if err != nil {
-		return ModelContextBatchReceipt{}, err
-	}
-	defer releaseStory()
-	meta, lines, err := s.readStoryRecentLocked(storyID, canonical.BranchID)
-	if err != nil {
-		return ModelContextBatchReceipt{}, err
-	}
-	branch, ok := meta.Branches[canonical.BranchID]
-	if !ok {
-		return ModelContextBatchReceipt{}, fmt.Errorf("分支不存在: %s", canonical.BranchID)
-	}
-	if receipt, found, err := findModelContextBatchInLines(lines, canonical); err != nil || found {
-		return receipt, err
-	}
-	existingBatches, err := modelContextBatchesForPlayerInput(lines, canonical.BranchID, canonical.PlayerInputID)
-	if err != nil {
-		return ModelContextBatchReceipt{}, err
-	}
-	if canonical.Sequence != len(existingBatches) {
-		return ModelContextBatchReceipt{}, fmt.Errorf(
-			"%w: batch sequence %d is not the next sequence %d",
-			ErrModelContextBatchIdentityConflict, canonical.Sequence, len(existingBatches),
-		)
-	}
-	playerInput, found, err := modelContextBatchPlayerInput(lines, canonical)
-	if err != nil {
-		return ModelContextBatchReceipt{}, err
-	}
-	if !found {
-		return ModelContextBatchReceipt{}, fmt.Errorf("%w: canonical player input is missing", ErrPlayerInputIdentityConflict)
-	}
-	if modelContextPlayerInputConsumed(lines, canonical.PlayerInputID) {
-		return ModelContextBatchReceipt{}, fmt.Errorf("%w: player input %s already belongs to a completed turn", ErrModelContextBatchIdentityConflict, canonical.PlayerInputID)
-	}
-	_, activeAncestry := eventPath(branch.Head, eventsByID(lines))
-	if parentID := strings.TrimSpace(playerInput.ParentID); parentID != "" && !activeAncestry[parentID] {
-		return ModelContextBatchReceipt{}, fmt.Errorf("%w: player input is no longer on the active branch ancestry", ErrStoryContextRevisionConflict)
-	}
-
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	event := ModelContextBatchEvent{
-		V: schemaVersion, Type: StoryEventTypeModelContextBatch,
-		ID: deterministicModelContextBatchID(canonical.Identity, canonical.Sequence), ParentID: playerInput.ParentID,
-		BranchID: canonical.BranchID, Ts: now, PlayerInputID: canonical.PlayerInputID,
-		AgentCommandID: canonical.Identity.CommandID, AgentOperationID: canonical.Identity.OperationID,
-		AgentCycle: canonical.Identity.Cycle, Sequence: canonical.Sequence, Messages: canonical.Messages,
-	}
-	continuationEvents, err := newModelContextProviderContinuationEvents(event.ID, event.BranchID, event.Ts, event.Messages)
-	if err != nil {
-		return ModelContextBatchReceipt{}, err
-	}
-	meta.UpdatedAt = now
-	newEvents := []any{event}
-	if intent.Draft != nil {
-		draft := *intent.Draft
-		if draft.Identity != canonical.Identity {
-			return ModelContextBatchReceipt{}, errors.New("context batch draft belongs to a different Agent cycle")
+	var receipt ModelContextBatchReceipt
+	err = s.withStoryMutation(storyID, func() error {
+		meta, lines, err := s.readStoryRecentLocked(storyID, canonical.BranchID)
+		if err != nil {
+			return err
 		}
-		if err := validateTurnDraft(draft); err != nil {
-			return ModelContextBatchReceipt{}, err
+		branch, ok := meta.Branches[canonical.BranchID]
+		if !ok {
+			return fmt.Errorf("branch does not exist: %s", canonical.BranchID)
 		}
-		newEvents = append(newEvents, TurnDraftEvent{V: schemaVersion, Type: StoryEventTypeTurnDraft, ID: newID("draft"), ParentID: branch.Head, BranchID: canonical.BranchID, Ts: now, Draft: draft})
-	}
-	newEvents = append(newEvents, continuationEvents...)
-	agentRecords, err := sessionjournal.CheckpointRecords(&s.storyJournals[storyID].projection.AgentSessions, intent.Checkpoint, event.ID)
-	if err != nil {
-		return ModelContextBatchReceipt{}, err
-	}
-	newEvents = append(newEvents, agentRecords...)
-	if err := s.appendStoryTransactionLocked(storyID, meta, newEvents...); err != nil {
-		return ModelContextBatchReceipt{}, err
-	}
-	s.syncStoryIndexProjectionLocked(storyID)
-	return modelContextBatchReceipt(canonical.Identity, event), nil
+		if existing, found, err := findModelContextBatchInLines(lines, canonical); err != nil || found {
+			receipt = existing
+			return err
+		}
+		existingBatches, err := modelContextBatchesForPlayerInput(lines, canonical.BranchID, canonical.PlayerInputID)
+		if err != nil {
+			return err
+		}
+		if canonical.Sequence != len(existingBatches) {
+			return fmt.Errorf("%w: batch sequence %d is not the next sequence %d", ErrModelContextBatchIdentityConflict, canonical.Sequence, len(existingBatches))
+		}
+		playerInput, found, err := modelContextBatchPlayerInput(lines, canonical)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return fmt.Errorf("%w: canonical player input is missing", ErrPlayerInputIdentityConflict)
+		}
+		if modelContextPlayerInputConsumed(lines, canonical.PlayerInputID) {
+			return fmt.Errorf("%w: player input %s already belongs to a completed turn", ErrModelContextBatchIdentityConflict, canonical.PlayerInputID)
+		}
+		_, activeAncestry := eventPath(branch.Head, eventsByID(lines))
+		if p := strings.TrimSpace(playerInput.ParentID); p != "" && !activeAncestry[p] {
+			return fmt.Errorf("%w: player input is no longer on the active branch ancestry", ErrStoryContextRevisionConflict)
+		}
+		now := time.Now().UTC().Format(time.RFC3339Nano)
+		ev := ModelContextBatchEvent{
+			V: schemaVersion, Type: StoryEventTypeModelContextBatch, ID: deterministicModelContextBatchID(canonical.Identity, canonical.Sequence),
+			ParentID: playerInput.ParentID, BranchID: canonical.BranchID, Ts: now, PlayerInputID: canonical.PlayerInputID,
+			AgentCommandID: canonical.Identity.CommandID, AgentOperationID: canonical.Identity.OperationID, AgentCycle: canonical.Identity.Cycle,
+			Sequence: canonical.Sequence, Messages: canonical.Messages,
+		}
+		contEvents, err := newModelContextProviderContinuationEvents(ev.ID, ev.BranchID, ev.Ts, ev.Messages)
+		if err != nil {
+			return err
+		}
+		meta.UpdatedAt = now
+		newEvents := []any{ev}
+		if intent.Draft != nil {
+			draft := *intent.Draft
+			if draft.Identity != canonical.Identity {
+				return errors.New("context batch draft belongs to a different Agent cycle")
+			}
+			if err := validateTurnDraft(draft); err != nil {
+				return err
+			}
+			newEvents = append(newEvents, TurnDraftEvent{V: schemaVersion, Type: StoryEventTypeTurnDraft, ID: newID("draft"), ParentID: branch.Head, BranchID: canonical.BranchID, Ts: now, Draft: draft})
+		}
+		newEvents = append(newEvents, contEvents...)
+		agentRecs, err := sessionjournal.CheckpointRecords(&s.storyJournals[storyID].projection.AgentSessions, intent.Checkpoint, ev.ID)
+		if err != nil {
+			return err
+		}
+		if err := s.appendStoryTransactionLocked(storyID, meta, append(newEvents, agentRecs...)...); err != nil {
+			return err
+		}
+		s.syncStoryIndexProjectionLocked(storyID)
+		receipt = ModelContextBatchReceipt{Identity: canonical.Identity, Revision: ev.ID, Event: ev}
+		return nil
+	})
+	return receipt, err
 }
 
 func findModelContextBatchInLines(lines []StoryEventRecord, intent ModelContextBatchIntent) (ModelContextBatchReceipt, bool, error) {
 	expectedID := deterministicModelContextBatchID(intent.Identity, intent.Sequence)
-	for _, record := range lines {
-		if record.Envelope.Type != StoryEventTypeModelContextBatch || record.Envelope.ID != expectedID {
+	for _, rec := range lines {
+		if rec.Envelope.Type != StoryEventTypeModelContextBatch || rec.Envelope.ID != expectedID {
 			continue
 		}
-		var event ModelContextBatchEvent
-		if err := mapToStruct(record.Raw, &event); err != nil {
+		var ev ModelContextBatchEvent
+		if err := mapToStruct(rec.Raw, &ev); err != nil {
 			return ModelContextBatchReceipt{}, false, err
 		}
-		normalized, err := normalizeModelContextBatchEvent(event)
+		norm, err := normalizeModelContextBatchEvent(ev)
 		if err != nil {
 			return ModelContextBatchReceipt{}, false, err
 		}
-		continuations, err := modelContextProviderContinuationsByOwner(lines)
+		conts, err := modelContextProviderContinuationsByOwner(lines)
 		if err != nil {
 			return ModelContextBatchReceipt{}, false, err
 		}
-		normalized.Messages, err = hydrateModelContextProviderContinuations(normalized.Messages, normalized.ID, continuations)
+		if norm.Messages, err = hydrateModelContextProviderContinuations(norm.Messages, norm.ID, conts); err != nil {
+			return ModelContextBatchReceipt{}, false, err
+		}
+		eq, err := modelContextMessagesEqual(norm.Messages, intent.Messages)
 		if err != nil {
 			return ModelContextBatchReceipt{}, false, err
 		}
-		equal, err := modelContextMessagesEqual(normalized.Messages, intent.Messages)
-		if err != nil {
-			return ModelContextBatchReceipt{}, false, err
-		}
-		if normalized.BranchID != intent.BranchID || normalized.PlayerInputID != intent.PlayerInputID || !equal {
+		if norm.BranchID != intent.BranchID || norm.PlayerInputID != intent.PlayerInputID || !eq {
 			return ModelContextBatchReceipt{}, false, fmt.Errorf("%w: batch sequence %d has different content", ErrModelContextBatchIdentityConflict, intent.Sequence)
 		}
-		return modelContextBatchReceipt(intent.Identity, normalized), true, nil
+		return ModelContextBatchReceipt{Identity: intent.Identity, Revision: norm.ID, Event: norm}, true, nil
 	}
 	return ModelContextBatchReceipt{}, false, nil
 }
 
 func modelContextBatchPlayerInput(lines []StoryEventRecord, intent ModelContextBatchIntent) (PlayerInputAcceptedEvent, bool, error) {
-	for _, record := range lines {
-		if record.Envelope.Type != StoryEventTypePlayerInput || record.Envelope.ID != intent.PlayerInputID {
+	for _, rec := range lines {
+		if rec.Envelope.Type != StoryEventTypePlayerInput || rec.Envelope.ID != intent.PlayerInputID {
 			continue
 		}
-		var event PlayerInputAcceptedEvent
-		if err := mapToStruct(record.Raw, &event); err != nil {
+		var ev PlayerInputAcceptedEvent
+		if err := mapToStruct(rec.Raw, &ev); err != nil {
 			return PlayerInputAcceptedEvent{}, false, err
 		}
-		if event.AgentCommandID != intent.Identity.CommandID || event.AgentOperationID != intent.Identity.OperationID ||
-			event.AgentCycle != intent.Identity.Cycle || event.BranchID != intent.BranchID {
+		if ev.AgentCommandID != intent.Identity.CommandID || ev.AgentOperationID != intent.Identity.OperationID || ev.AgentCycle != intent.Identity.Cycle || ev.BranchID != intent.BranchID {
 			return PlayerInputAcceptedEvent{}, false, fmt.Errorf("%w: model context batch does not match accepted player input", ErrModelContextBatchIdentityConflict)
 		}
-		return event, true, nil
+		return ev, true, nil
 	}
 	return PlayerInputAcceptedEvent{}, false, nil
 }
 
 func modelContextPlayerInputConsumed(lines []StoryEventRecord, playerInputID string) bool {
-	for _, record := range lines {
-		if record.Envelope.Type != StoryEventTypeTurn {
+	for _, rec := range lines {
+		if rec.Envelope.Type != StoryEventTypeTurn {
 			continue
 		}
 		var turn TurnEvent
-		if mapToStruct(record.Raw, &turn) == nil {
+		if mapToStruct(rec.Raw, &turn) == nil {
 			if strings.TrimSpace(turn.PlayerInputID) == playerInputID {
 				return true
 			}
-			for _, consumed := range turn.ConsumedPlayerInputIDs {
-				if strings.TrimSpace(consumed) == playerInputID {
+			for _, id := range turn.ConsumedPlayerInputIDs {
+				if strings.TrimSpace(id) == playerInputID {
 					return true
 				}
 			}
@@ -346,89 +280,69 @@ func modelContextPlayerInputConsumed(lines []StoryEventRecord, playerInputID str
 	return false
 }
 
-func normalizeModelContextBatchEvent(event ModelContextBatchEvent) (ModelContextBatchEvent, error) {
-	if event.V <= 0 || event.V > schemaVersion || strings.TrimSpace(event.Type) != StoryEventTypeModelContextBatch || strings.TrimSpace(event.Ts) == "" {
+func normalizeModelContextBatchEvent(ev ModelContextBatchEvent) (ModelContextBatchEvent, error) {
+	if ev.V <= 0 || ev.V > schemaVersion || strings.TrimSpace(ev.Type) != StoryEventTypeModelContextBatch || strings.TrimSpace(ev.Ts) == "" {
 		return ModelContextBatchEvent{}, fmt.Errorf("%w: persisted batch envelope is invalid", ErrModelContextBatchIdentityConflict)
 	}
-	identity := normalizeDomainCommitIdentity(DomainCommitIdentity{
-		CommandID: event.AgentCommandID, OperationID: event.AgentOperationID, Cycle: event.AgentCycle,
-	})
-	intent, err := newAgentContextBatchIntent(identity, event.BranchID, event.Sequence, event.Messages)
+	id := normalizeDomainCommitIdentity(DomainCommitIdentity{CommandID: ev.AgentCommandID, OperationID: ev.AgentOperationID, Cycle: ev.AgentCycle})
+	intent, err := NewAgentContextBatchIntent(id, ev.BranchID, ev.Sequence, ev.Messages)
 	if err != nil {
 		return ModelContextBatchEvent{}, err
 	}
-	if strings.TrimSpace(event.ID) != deterministicModelContextBatchID(identity, event.Sequence) ||
-		strings.TrimSpace(event.PlayerInputID) != intent.PlayerInputID {
+	if strings.TrimSpace(ev.ID) != deterministicModelContextBatchID(id, ev.Sequence) || strings.TrimSpace(ev.PlayerInputID) != intent.PlayerInputID {
 		return ModelContextBatchEvent{}, fmt.Errorf("%w: persisted batch identity changed", ErrModelContextBatchIdentityConflict)
 	}
-	event.Type = StoryEventTypeModelContextBatch
-	event.ID = strings.TrimSpace(event.ID)
-	event.ParentID = strings.TrimSpace(event.ParentID)
-	event.BranchID = intent.BranchID
-	event.PlayerInputID = intent.PlayerInputID
-	event.AgentCommandID = identity.CommandID
-	event.AgentOperationID = identity.OperationID
-	event.Sequence = intent.Sequence
-	event.Messages = intent.Messages
-	return event, nil
+	ev.Type, ev.ID, ev.ParentID = StoryEventTypeModelContextBatch, strings.TrimSpace(ev.ID), strings.TrimSpace(ev.ParentID)
+	ev.BranchID, ev.PlayerInputID, ev.AgentCommandID, ev.AgentOperationID, ev.Sequence, ev.Messages = intent.BranchID, intent.PlayerInputID, id.CommandID, id.OperationID, intent.Sequence, intent.Messages
+	return ev, nil
 }
 
-func normalizeDomainCommitIdentity(identity DomainCommitIdentity) DomainCommitIdentity {
-	identity.CommandID = strings.TrimSpace(identity.CommandID)
-	identity.OperationID = strings.TrimSpace(identity.OperationID)
-	return identity
+func normalizeDomainCommitIdentity(id DomainCommitIdentity) DomainCommitIdentity {
+	id.CommandID, id.OperationID = strings.TrimSpace(id.CommandID), strings.TrimSpace(id.OperationID)
+	return id
 }
 
-func deterministicModelContextBatchID(identity DomainCommitIdentity, sequence int) string {
-	identity = normalizeDomainCommitIdentity(identity)
-	sum := sha256.Sum256([]byte(identity.CommandID + "\x00" + identity.OperationID + "\x00" + fmt.Sprint(identity.Cycle) + "\x00" + fmt.Sprint(sequence)))
+func deterministicModelContextBatchID(id DomainCommitIdentity, seq int) string {
+	id = normalizeDomainCommitIdentity(id)
+	sum := sha256.Sum256([]byte(id.CommandID + "\x00" + id.OperationID + "\x00" + fmt.Sprint(id.Cycle) + "\x00" + fmt.Sprint(seq)))
 	return "model-context-batch-" + hex.EncodeToString(sum[:16])
 }
 
-func modelContextBatchReceipt(identity DomainCommitIdentity, event ModelContextBatchEvent) ModelContextBatchReceipt {
-	return ModelContextBatchReceipt{Identity: identity, Revision: event.ID, Event: event}
-}
-
 func modelContextBatchesForPlayerInput(lines []StoryEventRecord, branchID, playerInputID string) ([]ModelContextBatchEvent, error) {
-	batches := make([]ModelContextBatchEvent, 0)
-	continuations, err := modelContextProviderContinuationsByOwner(lines)
+	conts, err := modelContextProviderContinuationsByOwner(lines)
 	if err != nil {
 		return nil, err
 	}
-	for _, record := range lines {
-		if record.Envelope.Type != StoryEventTypeModelContextBatch || record.Envelope.BranchID != branchID {
+	batches := []ModelContextBatchEvent{}
+	for _, rec := range lines {
+		if rec.Envelope.Type != StoryEventTypeModelContextBatch || rec.Envelope.BranchID != branchID {
 			continue
 		}
-		var event ModelContextBatchEvent
-		if err := mapToStruct(record.Raw, &event); err != nil {
+		var ev ModelContextBatchEvent
+		if err := mapToStruct(rec.Raw, &ev); err != nil {
 			return nil, err
 		}
-		normalized, err := normalizeModelContextBatchEvent(event)
+		norm, err := normalizeModelContextBatchEvent(ev)
 		if err != nil {
 			return nil, err
 		}
-		normalized.Messages, err = hydrateModelContextProviderContinuations(normalized.Messages, normalized.ID, continuations)
-		if err != nil {
+		if norm.Messages, err = hydrateModelContextProviderContinuations(norm.Messages, norm.ID, conts); err != nil {
 			return nil, err
 		}
-		if normalized.PlayerInputID == playerInputID {
-			batches = append(batches, normalized)
+		if norm.PlayerInputID == playerInputID {
+			batches = append(batches, norm)
 		}
 	}
 	sort.SliceStable(batches, func(i, j int) bool { return batches[i].Sequence < batches[j].Sequence })
-	for index, batch := range batches {
-		if batch.Sequence != index {
+	for i, b := range batches {
+		if b.Sequence != i {
 			return nil, fmt.Errorf("%w: player input %s has a missing or duplicate batch sequence", ErrModelContextBatchIdentityConflict, playerInputID)
 		}
 	}
 	return batches, nil
 }
 
-func mergeModelContextBatchesForPlayerInput(
-	lines []StoryEventRecord,
-	branchID, playerInputID string,
-	requested []ModelContextMessage,
-) ([]ModelContextMessage, error) {
+func mergeModelContextBatchesForPlayerInput(lines []StoryEventRecord, branchID, playerInputID string, requested []ModelContextMessage) ([]ModelContextMessage, error) {
 	durable, err := modelContextBatchesForPlayerInput(lines, branchID, playerInputID)
 	if err != nil {
 		return nil, err
@@ -436,58 +350,46 @@ func mergeModelContextBatchesForPlayerInput(
 	if len(durable) == 0 {
 		return sanitizeModelContextMessages(requested), nil
 	}
-	result := make([]ModelContextMessage, 0, len(requested))
-	for _, batch := range durable {
-		result = append(result, batch.Messages...)
+	res := make([]ModelContextMessage, 0, len(requested))
+	for _, b := range durable {
+		res = append(res, b.Messages...)
 	}
 	if len(requested) == 0 {
-		return result, nil
+		return res, nil
 	}
-	sanitized := sanitizeModelContextMessages(requested)
-	equal, compareErr := modelContextMessagesEqual(sanitized, result)
-	if compareErr != nil {
-		return nil, compareErr
+	san := sanitizeModelContextMessages(requested)
+	eq, err := modelContextMessagesEqual(san, res)
+	if err != nil {
+		return nil, err
 	}
-	if len(sanitized) != len(requested) || !equal {
+	if len(san) != len(requested) || !eq {
 		return nil, fmt.Errorf("%w: completed Turn context differs from its durable batches", ErrModelContextBatchIdentityConflict)
 	}
-	return result, nil
+	return res, nil
 }
 
 func modelContextMessagesEqual(left, right []ModelContextMessage) (bool, error) {
-	type comparableMessages struct {
-		Messages      []ModelContextMessage `json:"messages"`
-		Continuations []map[string]any      `json:"provider_continuations"`
-	}
-	comparable := func(messages []ModelContextMessage) (comparableMessages, error) {
-		value := comparableMessages{
-			Messages:      append([]ModelContextMessage(nil), messages...),
-			Continuations: make([]map[string]any, len(messages)),
-		}
-		for index, message := range messages {
-			continuation, err := normalizeProviderContinuation(message.ProviderContinuation)
+	encode := func(msgs []ModelContextMessage) ([]byte, error) {
+		v := struct {
+			Messages      []ModelContextMessage `json:"messages"`
+			Continuations []map[string]any      `json:"provider_continuations"`
+		}{append([]ModelContextMessage(nil), msgs...), make([]map[string]any, len(msgs))}
+		for i, m := range msgs {
+			cont, err := normalizeProviderContinuation(m.ProviderContinuation)
 			if err != nil {
-				return comparableMessages{}, err
+				return nil, err
 			}
-			value.Continuations[index] = continuation
+			v.Continuations[i] = cont
 		}
-		return value, nil
+		return json.Marshal(v)
 	}
-	leftValue, err := comparable(left)
+	lj, err := encode(left)
 	if err != nil {
 		return false, err
 	}
-	rightValue, err := comparable(right)
+	rj, err := encode(right)
 	if err != nil {
 		return false, err
 	}
-	leftJSON, err := json.Marshal(leftValue)
-	if err != nil {
-		return false, err
-	}
-	rightJSON, err := json.Marshal(rightValue)
-	if err != nil {
-		return false, err
-	}
-	return bytes.Equal(leftJSON, rightJSON), nil
+	return bytes.Equal(lj, rj), nil
 }

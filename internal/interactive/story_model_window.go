@@ -19,18 +19,17 @@ type storyResolvedModelSpan struct {
 	Boundary int `json:"boundary"`
 	Count    int `json:"count"`
 }
+
 type storyModelNode struct {
 	Parent        string
 	Cursor        conversationjournal.Cursor
 	Count         int
-	TurnAt        string // Original Turn timestamp for activity queries without reading history bodies.
+	TurnAt        string
 	Resolved      []storyResolvedModelSpan
 	Narratives    map[string]conversationjournal.Cursor
 	Continuations []conversationjournal.Cursor
 }
 
-// Compact tuples keep per-event locators small even for short legacy Turns.
-// Field names stay explicit in memory; this versioned cache is rebuildable.
 func (node storyModelNode) MarshalJSON() ([]byte, error) {
 	fields := []any{node.Parent, node.Cursor, node.Count, node.TurnAt}
 	if len(node.Resolved)+len(node.Narratives)+len(node.Continuations) > 0 {
@@ -38,6 +37,7 @@ func (node storyModelNode) MarshalJSON() ([]byte, error) {
 	}
 	return json.Marshal(fields)
 }
+
 func (node *storyModelNode) UnmarshalJSON(data []byte) error {
 	var fields []json.RawMessage
 	if err := json.Unmarshal(data, &fields); err != nil {
@@ -47,78 +47,78 @@ func (node *storyModelNode) UnmarshalJSON(data []byte) error {
 		return fmt.Errorf("invalid Game model locator")
 	}
 	targets := []any{&node.Parent, &node.Cursor, &node.Count, &node.TurnAt, &node.Resolved, &node.Narratives, &node.Continuations}
-	for index, field := range fields {
-		if err := json.Unmarshal(field, targets[index]); err != nil {
+	for i, field := range fields {
+		if err := json.Unmarshal(field, targets[i]); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (projection *storyJournalProjection) indexModelEvent(cursor conversationjournal.Cursor, record StoryEventRecord) error {
-	if projection.ModelNodes == nil {
-		projection.ModelNodes = make(map[string]storyModelNode)
+func (p *storyJournalProjection) indexModelEvent(cursor conversationjournal.Cursor, rec StoryEventRecord) error {
+	if p.ModelNodes == nil {
+		p.ModelNodes = map[string]storyModelNode{}
 	}
-	node := projection.ModelNodes[record.Envelope.ID]
-	node.Parent, node.Cursor = parentIDFromRaw(record.Raw), cursor
+	node := p.ModelNodes[rec.Envelope.ID]
+	node.Parent, node.Cursor = parentIDFromRaw(rec.Raw), cursor
 	policy := toolresult.ContextPolicy{Enabled: true}
-	switch record.Envelope.Type {
+	switch rec.Envelope.Type {
 	case StoryEventTypeTurn:
 		var turn TurnEvent
-		if err := mapToStruct(record.Raw, &turn); err != nil {
+		if err := mapToStruct(rec.Raw, &turn); err != nil {
 			return err
 		}
 		resolved, err := normalizeResolvedPlayerInputContexts(turn.ResolvedPlayerInputContexts, turn.BranchID, turn.PlayerInputID, turn.ConsumedPlayerInputIDs)
 		if err != nil {
 			return err
 		}
-		node.Count = len(ModelTurnMessages(modelTurnFromEvent(turn), policy))
-		node.TurnAt = turn.Ts
-		for _, context := range resolved {
-			messages := PlayerInputContextMessages(context.ModelContextBatches, agentschema.UserMessageWithAttachments(context.Input.Text, context.Input.Attachments))
-			node.Resolved = append(node.Resolved, storyResolvedModelSpan{Boundary: context.Input.AcceptedTurnCount, Count: len(toolresult.ApplyContextPolicy(messages, policy))})
+		node.Count, node.TurnAt = len(ModelTurnMessages(modelTurnFromEvent(turn), policy)), turn.Ts
+		for _, rc := range resolved {
+			msgs := PlayerInputContextMessages(rc.ModelContextBatches, agentschema.UserMessageWithAttachments(rc.Input.Text, rc.Input.Attachments))
+			node.Resolved = append(node.Resolved, storyResolvedModelSpan{Boundary: rc.Input.AcceptedTurnCount, Count: len(toolresult.ApplyContextPolicy(msgs, policy))})
 		}
 	case StoryEventTypeTurnNarrativeRevised:
-		var revision TurnNarrativeRevisedEvent
-		if err := mapToStruct(record.Raw, &revision); err != nil {
+		var rev TurnNarrativeRevisedEvent
+		if err := mapToStruct(rec.Raw, &rev); err != nil {
 			return err
 		}
-		owner := projection.ModelNodes[revision.TurnID]
+		owner := p.ModelNodes[rev.TurnID]
 		if owner.Narratives == nil {
-			owner.Narratives = make(map[string]conversationjournal.Cursor)
+			owner.Narratives = map[string]conversationjournal.Cursor{}
 		}
-		owner.Narratives[record.Envelope.BranchID] = cursor
-		projection.ModelNodes[revision.TurnID] = owner
+		owner.Narratives[rec.Envelope.BranchID] = cursor
+		p.ModelNodes[rev.TurnID] = owner
 	case StoryEventTypeModelContextProviderContinuation:
-		var continuation modelContextProviderContinuationEvent
-		if err := mapToStruct(record.Raw, &continuation); err != nil {
+		var cont modelContextProviderContinuationEvent
+		if err := mapToStruct(rec.Raw, &cont); err != nil {
 			return err
 		}
-		owner := projection.ModelNodes[continuation.OwnerID]
+		owner := p.ModelNodes[cont.OwnerID]
 		if len(owner.Continuations) == 0 || owner.Continuations[len(owner.Continuations)-1] != cursor {
 			owner.Continuations = append(owner.Continuations, cursor)
 		}
-		projection.ModelNodes[continuation.OwnerID] = owner
+		p.ModelNodes[cont.OwnerID] = owner
 	}
-	projection.ModelNodes[record.Envelope.ID] = node
+	p.ModelNodes[rec.Envelope.ID] = node
 	return nil
 }
 
 func modelTurnFromEvent(turn TurnEvent) StoryModelTurn {
-	return StoryModelTurn{ID: turn.ID, BranchID: turn.BranchID, PlayerInputID: turn.PlayerInputID, Ts: turn.Ts, User: turn.User, Attachments: turn.Attachments, Narrative: turn.Narrative,
-		NarrativeRevised: strings.TrimSpace(turn.NarrativeRevision) != "", ResolvedPlayerInputContexts: turn.ResolvedPlayerInputContexts, ModelContextMessages: turn.ModelContextMessages}
+	return StoryModelTurn{
+		ID: turn.ID, BranchID: turn.BranchID, PlayerInputID: turn.PlayerInputID, Ts: turn.Ts,
+		User: turn.User, Attachments: turn.Attachments, Narrative: turn.Narrative,
+		NarrativeRevised: strings.TrimSpace(turn.NarrativeRevision) != "",
+		ResolvedPlayerInputContexts: turn.ResolvedPlayerInputContexts, ModelContextMessages: turn.ModelContextMessages,
+	}
 }
 
 type storyModelBlock struct {
 	turnID   string
-	resolved int // -1 selects the settled Turn; non-negative selects its resolved input.
+	resolved int
 	count    int
-	messages []*agentschema.Message // Only unfinished inputs already present in the bounded snapshot.
+	messages []*agentschema.Message
 }
 
-// ReadCanonicalWindow reads only selected model-message blocks on the exact
-// branch ancestry. The index contains counts and locators; selected bodies,
-// narrative revisions and provider continuations come from Story JSONL.
 func (s *Store) ReadCanonicalWindow(ctx context.Context, storyID string, snapshot Snapshot, count int, archive *agenthistory.HistoryArchive) ([]*agentschema.Message, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -127,12 +127,11 @@ func (s *Store) ReadCanonicalWindow(ctx context.Context, storyID string, snapsho
 		if archive.From < 0 || archive.To <= archive.From || archive.To > count {
 			return nil, fmt.Errorf("%w: invalid Game archive", agentcanonical.ErrInvalidCanonicalMessages)
 		}
-		previous := archive.From - 1
-		for _, index := range archive.Retained {
-			if index <= previous || index >= archive.To {
+		for prev, i := archive.From-1, 0; i < len(archive.Retained); i++ {
+			if archive.Retained[i] <= prev || archive.Retained[i] >= archive.To {
 				return nil, fmt.Errorf("%w: invalid retained Game coordinate", agentcanonical.ErrInvalidCanonicalMessages)
 			}
-			previous = index
+			prev = archive.Retained[i]
 		}
 	}
 	s.mu.Lock()
@@ -154,7 +153,7 @@ func (s *Store) ReadCanonicalWindow(ctx context.Context, storyID string, snapsho
 		return nil, fmt.Errorf("%w: Game context revision changed", ErrStoryContextRevisionConflict)
 	}
 	var path []string
-	seen := make(map[string]bool)
+	seen := map[string]bool{}
 	for id := branch.Head; id != ""; {
 		node, found := handle.projection.ModelNodes[id]
 		if !found || seen[id] {
@@ -172,84 +171,80 @@ func (s *Store) ReadCanonicalWindow(ctx context.Context, storyID string, snapsho
 	if len(path) != branch.Depth {
 		return nil, fmt.Errorf("%w: Game ancestry depth changed", agentcanonical.ErrInvalidCanonicalMessages)
 	}
-	path = path[:snapshot.TurnCount] // Regeneration reads the target's parent prefix.
-	resolvedAt := make(map[int][]storyModelBlock)
+	path = path[:snapshot.TurnCount]
+	resolvedAt, pendingAt := map[int][]storyModelBlock{}, map[int][]storyModelBlock{}
 	for owner, id := range path {
-		for index, resolved := range handle.projection.ModelNodes[id].Resolved {
-			boundary := resolved.Boundary
-			if boundary == owner+1 {
-				boundary = owner
+		for idx, r := range handle.projection.ModelNodes[id].Resolved {
+			b := r.Boundary
+			if b == owner+1 {
+				b = owner
 			}
-			if boundary < 0 || boundary > owner {
+			if b < 0 || b > owner {
 				return nil, fmt.Errorf("%w: invalid resolved Game input boundary", agentcanonical.ErrInvalidCanonicalMessages)
 			}
-			resolvedAt[boundary] = append(resolvedAt[boundary], storyModelBlock{turnID: id, resolved: index, count: resolved.Count})
+			resolvedAt[b] = append(resolvedAt[b], storyModelBlock{turnID: id, resolved: idx, count: r.Count})
 		}
 	}
 	policy := toolresult.ContextPolicy{Enabled: true}
-	batches := make(map[string][]ModelContextBatchEvent)
-	for _, batch := range snapshot.PendingModelContextBatches {
-		batches[batch.PlayerInputID] = append(batches[batch.PlayerInputID], batch)
+	batches := map[string][]ModelContextBatchEvent{}
+	for _, b := range snapshot.PendingModelContextBatches {
+		batches[b.PlayerInputID] = append(batches[b.PlayerInputID], b)
 	}
-	pendingAt := make(map[int][]storyModelBlock)
-	for _, input := range snapshot.PendingPlayerInputs {
-		if input.AcceptedTurnCount < 0 || input.AcceptedTurnCount > branch.Depth {
+	for _, in := range snapshot.PendingPlayerInputs {
+		if in.AcceptedTurnCount < 0 || in.AcceptedTurnCount > branch.Depth {
 			return nil, fmt.Errorf("%w: invalid pending Game input boundary", agentcanonical.ErrInvalidCanonicalMessages)
 		}
-		messages := toolresult.ApplyContextPolicy(PlayerInputContextMessages(batches[input.ID], agentschema.UserMessageWithAttachments(input.Text, input.Attachments)), policy)
-		pendingAt[input.AcceptedTurnCount] = append(pendingAt[input.AcceptedTurnCount], storyModelBlock{count: len(messages), messages: messages})
+		msgs := toolresult.ApplyContextPolicy(PlayerInputContextMessages(batches[in.ID], agentschema.UserMessageWithAttachments(in.Text, in.Attachments)), policy)
+		pendingAt[in.AcceptedTurnCount] = append(pendingAt[in.AcceptedTurnCount], storyModelBlock{count: len(msgs), messages: msgs})
 	}
 	var blocks []storyModelBlock
 	actual := 0
-	for boundary := 0; boundary <= len(path); boundary++ {
-		blocks = append(blocks, resolvedAt[boundary]...)
-		blocks = append(blocks, pendingAt[boundary]...)
-		if boundary < len(path) {
-			id := path[boundary]
-			blocks = append(blocks, storyModelBlock{turnID: id, resolved: -1, count: handle.projection.ModelNodes[id].Count})
+	for b := 0; b <= len(path); b++ {
+		blocks = append(blocks, resolvedAt[b]...)
+		blocks = append(blocks, pendingAt[b]...)
+		if b < len(path) {
+			blocks = append(blocks, storyModelBlock{turnID: path[b], resolved: -1, count: handle.projection.ModelNodes[path[b]].Count})
 		}
 	}
-	for _, block := range blocks {
-		actual += block.count
+	for _, blk := range blocks {
+		actual += blk.count
 	}
 	if actual != count {
 		return nil, fmt.Errorf("%w: aligned Game message count changed (%d != %d)", agentcanonical.ErrInvalidCanonicalMessages, actual, count)
 	}
-	loaded := make(map[string]StoryModelTurn)
-	var stats StoryJournalReplayStats
+	loaded, stats := map[string]StoryModelTurn{}, StoryJournalReplayStats{}
 	var result []*agentschema.Message
 	ordinal := 0
-	for _, block := range blocks {
-		end := ordinal + block.count
-		selected := archive == nil || ordinal < archive.From || end > archive.To
-		if !selected {
-			index := sort.SearchInts(archive.Retained, ordinal)
-			selected = index < len(archive.Retained) && archive.Retained[index] < end
+	for _, blk := range blocks {
+		end := ordinal + blk.count
+		sel := archive == nil || ordinal < archive.From || end > archive.To
+		if !sel {
+			idx := sort.SearchInts(archive.Retained, ordinal)
+			sel = idx < len(archive.Retained) && archive.Retained[idx] < end
 		}
-		if selected {
-			messages := block.messages
-			if block.turnID != "" {
-				turn, found := loaded[block.turnID]
+		if sel {
+			msgs := blk.messages
+			if blk.turnID != "" {
+				turn, found := loaded[blk.turnID]
 				if !found {
-					turn, err = readIndexedModelTurn(ctx, handle, block.turnID, snapshot.BranchID, branch.TailCursor, &stats)
-					if err != nil {
+					if turn, err = readIndexedModelTurn(ctx, handle, blk.turnID, snapshot.BranchID, branch.TailCursor, &stats); err != nil {
 						return nil, err
 					}
-					loaded[block.turnID] = turn
+					loaded[blk.turnID] = turn
 				}
-				if block.resolved < 0 {
-					messages = ModelTurnMessages(turn, policy)
+				if blk.resolved < 0 {
+					msgs = ModelTurnMessages(turn, policy)
 				} else {
-					resolved := turn.ResolvedPlayerInputContexts[block.resolved]
-					messages = toolresult.ApplyContextPolicy(PlayerInputContextMessages(resolved.ModelContextBatches, agentschema.UserMessageWithAttachments(resolved.Input.Text, resolved.Input.Attachments)), policy)
+					r := turn.ResolvedPlayerInputContexts[blk.resolved]
+					msgs = toolresult.ApplyContextPolicy(PlayerInputContextMessages(r.ModelContextBatches, agentschema.UserMessageWithAttachments(r.Input.Text, r.Input.Attachments)), policy)
 				}
 			}
-			if len(messages) != block.count {
+			if len(msgs) != blk.count {
 				return nil, fmt.Errorf("%w: Game model block changed", agentcanonical.ErrInvalidCanonicalMessages)
 			}
-			for index, message := range agentcanonical.CanonicalContextStateOrder(messages) {
-				if archive.Contains(ordinal + index) {
-					result = append(result, message)
+			for i, msg := range agentcanonical.CanonicalContextStateOrder(msgs) {
+				if archive.Contains(ordinal + i) {
+					result = append(result, msg)
 				}
 			}
 		}
@@ -262,40 +257,40 @@ func (s *Store) ReadCanonicalWindow(ctx context.Context, storyID string, snapsho
 func readIndexedModelTurn(ctx context.Context, handle *storyJournalHandle, id, branchID string, through conversationjournal.Cursor, stats *StoryJournalReplayStats) (StoryModelTurn, error) {
 	node := handle.projection.ModelNodes[id]
 	cursors := append([]conversationjournal.Cursor{node.Cursor}, node.Continuations...)
-	if cursor := node.Narratives[branchID]; cursor != 0 && cursor <= through {
-		cursors = append(cursors, cursor)
+	if c := node.Narratives[branchID]; c != 0 && c <= through {
+		cursors = append(cursors, c)
 	}
 	sort.Slice(cursors, func(i, j int) bool { return cursors[i] < cursors[j] })
 	var lines []StoryEventRecord
-	for index, cursor := range cursors {
-		if cursor > through || (index > 0 && cursor == cursors[index-1]) {
+	for i, c := range cursors {
+		if c > through || (i > 0 && c == cursors[i-1]) {
 			continue
 		}
-		records, err := handle.journal.ReadRange(ctx, conversationjournal.Range{After: cursor - 1, Through: cursor})
+		recs, err := handle.journal.ReadRange(ctx, conversationjournal.Range{After: c - 1, Through: c})
 		if err != nil {
 			return StoryModelTurn{}, err
 		}
 		stats.BytesRead += handle.journal.ReplayStats().LastRangeBytesRead
-		stats.RecordsRead += int64(len(records))
-		located, err := decodeLocatedStoryRecords(records)
+		stats.RecordsRead += int64(len(recs))
+		located, err := decodeLocatedStoryRecords(recs)
 		if err != nil {
 			return StoryModelTurn{}, err
 		}
 		for _, item := range located {
-			record := item.record
-			if record.Envelope.ID != id && record.Envelope.BranchID != branchID {
+			rec := item.record
+			if rec.Envelope.ID != id && rec.Envelope.BranchID != branchID {
 				continue
 			}
-			include := record.Envelope.ID == id || (record.Envelope.Type == StoryEventTypeTurnNarrativeRevised && storyRevisionTurnID(record) == id)
-			if record.Envelope.Type == StoryEventTypeModelContextProviderContinuation {
-				var event modelContextProviderContinuationEvent
-				if err := mapToStruct(record.Raw, &event); err != nil {
+			inc := rec.Envelope.ID == id || (rec.Envelope.Type == StoryEventTypeTurnNarrativeRevised && storyRevisionTurnID(rec) == id)
+			if rec.Envelope.Type == StoryEventTypeModelContextProviderContinuation {
+				var ev modelContextProviderContinuationEvent
+				if err := mapToStruct(rec.Raw, &ev); err != nil {
 					return StoryModelTurn{}, err
 				}
-				include = event.OwnerID == id
+				inc = ev.OwnerID == id
 			}
-			if include {
-				lines = append(lines, record)
+			if inc {
+				lines = append(lines, rec)
 			}
 		}
 	}
@@ -303,24 +298,22 @@ func readIndexedModelTurn(ctx context.Context, handle *storyJournalHandle, id, b
 	if err != nil {
 		return StoryModelTurn{}, err
 	}
-	contextContinuations, err := modelContextProviderContinuationsByOwner(lines)
+	conts, err := modelContextProviderContinuationsByOwner(lines)
 	if err != nil {
 		return StoryModelTurn{}, err
 	}
-	for _, record := range lines {
-		if record.Envelope.ID != id || record.Envelope.Type != StoryEventTypeTurn {
+	for _, rec := range lines {
+		if rec.Envelope.ID != id || rec.Envelope.Type != StoryEventTypeTurn {
 			continue
 		}
 		var turn TurnEvent
-		if err := mapToStruct(record.Raw, &turn); err != nil {
+		if err := mapToStruct(rec.Raw, &turn); err != nil {
 			return StoryModelTurn{}, err
 		}
-		turn.ModelContextMessages, err = hydrateModelContextProviderContinuations(turn.ModelContextMessages, id, contextContinuations)
-		if err != nil {
+		if turn.ModelContextMessages, err = hydrateModelContextProviderContinuations(turn.ModelContextMessages, id, conts); err != nil {
 			return StoryModelTurn{}, err
 		}
-		turn.ResolvedPlayerInputContexts, err = normalizeResolvedPlayerInputContexts(turn.ResolvedPlayerInputContexts, turn.BranchID, turn.PlayerInputID, turn.ConsumedPlayerInputIDs)
-		if err != nil {
+		if turn.ResolvedPlayerInputContexts, err = normalizeResolvedPlayerInputContexts(turn.ResolvedPlayerInputContexts, turn.BranchID, turn.PlayerInputID, turn.ConsumedPlayerInputIDs); err != nil {
 			return StoryModelTurn{}, err
 		}
 		return modelTurnFromEvent(turn), nil

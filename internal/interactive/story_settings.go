@@ -1,0 +1,418 @@
+package interactive
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	imagepreset "denova/internal/image/preset"
+
+	agentexecution "github.com/alfredxw/denova/agent/engine/execution"
+	agentschema "github.com/alfredxw/denova/agent/schema"
+)
+
+const (
+	StoryTitleSourcePending   = "pending"
+	StoryTitleSourceGenerated = "generated"
+	StoryTitleSourceUser      = "user"
+	maxGeneratedStoryTitleRunes = 32
+
+	MinStoryCheckDifficultyShift = -2
+	MaxStoryCheckDifficultyShift = 2
+	MinStoryCheckRollModifier    = -20
+	MaxStoryCheckRollModifier    = 20
+
+	StoryProtagonistModeDefault = "default"
+	StoryProtagonistModeCustom  = "custom"
+	StoryProtagonistModeLore    = "lore"
+
+	storyNarrativeOverridesMaxBytes = 512 << 10
+	userGuidanceKey                 = "denova.user_guidance"
+)
+
+var (
+	ErrSpeechContentMode       = errors.New("invalid speech content mode")
+	ErrNarrativeStyleOverrides = errors.New("invalid story narrative style overrides")
+)
+
+type StorySpeechSettings struct {
+	AutoRead        bool   `json:"auto_read"`
+	Mode            string `json:"mode"`
+	IgnoreAsterisks bool   `json:"ignore_asterisks"`
+}
+
+type StoryCheckSettings struct {
+	DifficultyShift          int    `json:"difficulty_shift,omitempty"`
+	RollModifier             int    `json:"roll_modifier,omitempty"`
+	RuleStateConsumptionMode string `json:"rule_state_consumption_mode,omitempty"`
+	RuleVisibilityMode       string `json:"rule_visibility_mode,omitempty"`
+}
+
+type StoryNarrativeStyleOverrides struct {
+	StyleID string                           `json:"style_id"`
+	Slots   map[string]NarrativeSlotOverride `json:"slots"`
+}
+
+type NarrativeSlotOverride struct {
+	Enabled *bool   `json:"enabled,omitempty"`
+	Content *string `json:"content,omitempty"`
+}
+
+func jsonClone[T any](v T) (T, error) {
+	var out T
+	data, err := json.Marshal(v)
+	if err != nil {
+		return out, err
+	}
+	err = json.Unmarshal(data, &out)
+	return out, err
+}
+
+func normalizeStoryTitleSource(source string) string {
+	switch s := strings.ToLower(strings.TrimSpace(source)); s {
+	case StoryTitleSourcePending, StoryTitleSourceGenerated, StoryTitleSourceUser:
+		return s
+	default:
+		return StoryTitleSourceUser
+	}
+}
+
+func generatedStoryTitle(narrative string) string {
+	s := strings.TrimSpace(narrative)
+	if end := strings.IndexAny(s, "。！？.!?…\r\n"); end >= 0 {
+		s = s[:end]
+	}
+	s = strings.Trim(strings.Join(strings.Fields(s), " "), " \t\r\n#*_~'\"“”‘’「」『』《》〈〉[]【】（）()")
+	if runes := []rune(s); len(runes) > maxGeneratedStoryTitleRunes {
+		return strings.TrimSpace(string(runes[:maxGeneratedStoryTitleRunes-1])) + "…"
+	}
+	return s
+}
+
+func generatePendingStoryTitle(meta *StoryMeta, narrative string) bool {
+	if meta == nil || normalizeStoryTitleSource(meta.TitleSource) != StoryTitleSourcePending {
+		return false
+	}
+	title := generatedStoryTitle(narrative)
+	if title == "" {
+		return false
+	}
+	meta.Title, meta.TitleSource = title, StoryTitleSourceGenerated
+	return true
+}
+
+func defaultStoryTitle(stories []StorySummary) string {
+	if len(stories) == 0 {
+		return defaultFirstStoryTitle
+	}
+	next := max(2, len(stories)+1)
+	for _, st := range stories {
+		if raw, ok := strings.CutPrefix(strings.TrimSpace(st.Title), "故事线"); ok {
+			if n, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && n >= next {
+				next = n + 1
+			}
+		}
+	}
+	return fmt.Sprintf("故事线 %d", next)
+}
+
+func normalizeStorySpeechSettings(s StorySpeechSettings) StorySpeechSettings {
+	if s.Mode == "" {
+		s.Mode = "all"
+	}
+	return s
+}
+
+func validateStorySpeechSettings(s StorySpeechSettings) error {
+	if s.Mode != "" && s.Mode != "all" && s.Mode != "quoted" {
+		return ErrSpeechContentMode
+	}
+	return nil
+}
+
+func normalizeStoryCheckSettings(s StoryCheckSettings) StoryCheckSettings {
+	s.DifficultyShift = max(MinStoryCheckDifficultyShift, min(MaxStoryCheckDifficultyShift, s.DifficultyShift))
+	s.RollModifier = max(MinStoryCheckRollModifier, min(MaxStoryCheckRollModifier, s.RollModifier))
+	s.RuleStateConsumptionMode = normalizeRuleStateConsumptionMode(s.RuleStateConsumptionMode)
+	s.RuleVisibilityMode = normalizeRuleVisibilityMode(s.RuleVisibilityMode)
+	return s
+}
+
+func validateStoryCheckSettings(s StoryCheckSettings) error {
+	if s.DifficultyShift < MinStoryCheckDifficultyShift || s.DifficultyShift > MaxStoryCheckDifficultyShift {
+		return fmt.Errorf("story check difficulty shift must be between %d and %d", MinStoryCheckDifficultyShift, MaxStoryCheckDifficultyShift)
+	}
+	if s.RollModifier < MinStoryCheckRollModifier || s.RollModifier > MaxStoryCheckRollModifier {
+		return fmt.Errorf("story check roll modifier must be between %d and %d", MinStoryCheckRollModifier, MaxStoryCheckRollModifier)
+	}
+	if raw := strings.TrimSpace(s.RuleStateConsumptionMode); raw != "" && normalizeRuleStateConsumptionMode(raw) != raw {
+		return fmt.Errorf("unsupported rule state consumption mode: %q", raw)
+	}
+	if raw := strings.TrimSpace(s.RuleVisibilityMode); raw != "" && normalizeRuleVisibilityMode(raw) != raw {
+		return fmt.Errorf("unsupported rule visibility mode: %q", raw)
+	}
+	return nil
+}
+
+func storyCheckDifficulty(value string, shift int) string {
+	diffs := []string{"very_easy", "easy", "normal", "hard", "very_hard"}
+	idx := slices.Index(diffs, normalizeTurnCheckDifficulty(value))
+	if idx < 0 {
+		idx = 2
+	}
+	idx += normalizeStoryCheckSettings(StoryCheckSettings{DifficultyShift: shift}).DifficultyShift
+	return diffs[max(0, min(len(diffs)-1, idx))]
+}
+
+func cloneNarrativeStyleOverrides(v *StoryNarrativeStyleOverrides) *StoryNarrativeStyleOverrides {
+	if v == nil {
+		return nil
+	}
+	cloned, _ := jsonClone(*v)
+	if cloned.Slots == nil {
+		cloned.Slots = map[string]NarrativeSlotOverride{}
+	}
+	return &cloned
+}
+
+func validateNarrativeStyleOverrides(v *StoryNarrativeStyleOverrides, styleID string) error {
+	if v.StyleID != styleID {
+		return fmt.Errorf("%w: selected style changed", ErrNarrativeStyleOverrides)
+	}
+	if data, err := json.Marshal(v); err != nil || len(data) > storyNarrativeOverridesMaxBytes {
+		return fmt.Errorf("%w: rules exceed 512 KiB", ErrNarrativeStyleOverrides)
+	}
+	return nil
+}
+
+func normalizeStoryProtagonist(p StoryProtagonist) StoryProtagonist {
+	mode := strings.ToLower(strings.TrimSpace(p.Mode))
+	if mode == "" {
+		mode = StoryProtagonistModeDefault
+	}
+	if mode == StoryProtagonistModeDefault {
+		return StoryProtagonist{Mode: StoryProtagonistModeDefault}
+	}
+	res := StoryProtagonist{
+		Mode: mode, Name: strings.TrimSpace(p.Name), Profile: strings.TrimSpace(p.Profile),
+		SourceLoreItemID: strings.TrimSpace(p.SourceLoreItemID), SourceLoreUpdatedAt: strings.TrimSpace(p.SourceLoreUpdatedAt),
+	}
+	if mode == StoryProtagonistModeCustom {
+		res.SourceLoreItemID, res.SourceLoreUpdatedAt = "", ""
+	}
+	return res
+}
+
+func validateStoryProtagonist(p StoryProtagonist) error {
+	switch p.Mode {
+	case StoryProtagonistModeDefault:
+		return nil
+	case StoryProtagonistModeCustom:
+		if p.Name == "" {
+			return fmt.Errorf("custom protagonist name is required")
+		}
+	case StoryProtagonistModeLore:
+		if p.SourceLoreItemID == "" || p.Name == "" {
+			return fmt.Errorf("lore protagonist source and name are required")
+		}
+	default:
+		return fmt.Errorf("invalid protagonist mode: %q", p.Mode)
+	}
+	return nil
+}
+
+func applyStoryProtagonistToActorState(system StoryDirectorActorStateSystem, p StoryProtagonist) StoryDirectorActorStateSystem {
+	system, p = normalizeActorStateSystem(system), normalizeStoryProtagonist(p)
+	if p.Name != "" {
+		if idx := actorStateInitialActorIndex(system.InitialActors, DefaultActorID); idx >= 0 {
+			system.InitialActors[idx].Name = p.Name
+		}
+	}
+	return system
+}
+
+func StoryProtagonistContext(p StoryProtagonist) string {
+	p = normalizeStoryProtagonist(p)
+	if p.Mode == StoryProtagonistModeDefault {
+		return ""
+	}
+	out := "The player controls this story-owned protagonist. Treat this snapshot as canonical for identity and backstory.\n" +
+		"Reuse the existing state Actor for this character when present. Otherwise, use the normal Actor creation rules when state tracking is needed.\nName: " + p.Name
+	if p.Profile != "" {
+		out += "\nProfile:\n" + p.Profile
+	}
+	return out
+}
+
+func StoryOpeningInstruction(meta StoryMeta) (string, error) {
+	meta = normalizeStoryMeta(meta)
+	var source string
+	switch meta.Opening.Mode {
+	case StoryOpeningModeAI:
+		source = "Create the opening from the story premise."
+	case StoryOpeningModePreset:
+		if meta.Opening.PresetText == "" {
+			return "", fmt.Errorf("preset opening text is required")
+		}
+		source = "Preserve the core scene and hook from this story-owned preset snapshot:\n" + meta.Opening.PresetText
+	case StoryOpeningModeCustom:
+		if meta.Opening.CustomText == "" {
+			return "", fmt.Errorf("custom opening text is required")
+		}
+		source = "Treat this user-authored opening as authoritative and continue from it:\n" + meta.Opening.CustomText
+	default:
+		return "", fmt.Errorf("unsupported story opening mode: %q", meta.Opening.Mode)
+	}
+	premise := firstNonEmptyString(meta.Origin, "No additional premise was provided.")
+	parts := []string{"[Source: story opening configuration; purpose: generate the first playable turn]"}
+	if meta.TitleSource != StoryTitleSourcePending {
+		parts = append(parts, "Story title: "+strings.TrimSpace(meta.Title))
+	}
+	parts = append(parts, "Story premise: "+premise, source)
+	if meta.Protagonist.Mode == StoryProtagonistModeDefault {
+		parts = append(parts, "No protagonist tag matched. Before writing prose, choose the best player-controlled protagonist from the provided enabled Lore character catalog and call select_story_protagonist with that character's exact Lore item ID. Every enabled Lore character is eligible; tags are recommendations, never restrictions.")
+	}
+	parts = append(parts, "Generate the first playable interactive-story scene. Establish the immediate situation, a meaningful objective or pressure, and actionable space for the protagonist. Do not explain rules or provide an outline. Output narrative only and stop at a meaningful decision point.")
+	return strings.Join(parts, "\n\n"), nil
+}
+
+func UserGuidanceMessage(commandID, text string, attachments []agentschema.Attachment) *agentschema.Message {
+	m := agentschema.UserMessage(text)
+	m.Attachments, m.Extra = attachments, map[string]any{userGuidanceKey: commandID}
+	return m
+}
+
+func UserGuidanceCommand(m *agentschema.Message) string {
+	if m == nil || m.Role != agentschema.User {
+		return ""
+	}
+	if id, _ := m.Extra[userGuidanceKey].(string); strings.TrimSpace(id) != "" && agentexecution.ValidateIdempotencyKey(id) == nil {
+		return id
+	}
+	return ""
+}
+
+func normalizeStoryReplyTargetChars(v int) int {
+	if v <= 0 {
+		return DefaultStoryReplyTargetChars
+	}
+	return v
+}
+
+func normalizeStoryChoiceCount(v int) int {
+	if v == 0 {
+		return DefaultStoryChoiceCount
+	}
+	return v
+}
+
+func validateStoryChoiceCount(v int) error {
+	if v < MinStoryChoiceCount || v > MaxStoryChoiceCount {
+		return fmt.Errorf("story choice count must be between %d and %d", MinStoryChoiceCount, MaxStoryChoiceCount)
+	}
+	return nil
+}
+
+func normalizedGamePlanningTemplateID(id string) string {
+	return firstNonEmptyString(NormalizeGamePlanningTemplateID(id), DefaultGamePlanningTemplateID)
+}
+
+func normalizeStorySummary(s StorySummary) StorySummary {
+	s.TitleSource = normalizeStoryTitleSource(s.TitleSource)
+	s.PlanningTemplateID = firstNonEmptyString(NormalizeGamePlanningTemplateID(s.PlanningTemplateID), DefaultGamePlanningTemplateID)
+	s.LegacyStoryDirectorID = ""
+	s.PlanningMode = normalizeStoryPlanningMode(s.PlanningMode)
+	s.ReplyTargetChars, s.ChoiceCount = normalizeStoryReplyTargetChars(s.ReplyTargetChars), normalizeStoryChoiceCount(s.ChoiceCount)
+	s.Protagonist, s.Opening = normalizeStoryProtagonist(s.Protagonist), normalizeStoryOpeningConfig(s.Opening)
+	s.ImageSettings, s.PresentationSettings = normalizeStoryImageSettings(s.ImageSettings), NormalizeStoryPresentationSettings(s.PresentationSettings)
+	s.SpeechSettings, s.CheckSettings = normalizeStorySpeechSettings(s.SpeechSettings), normalizeStoryCheckSettings(s.CheckSettings)
+	s.ModuleRefs = cloneStoryDirectorModuleRefs(s.ModuleRefs)
+	if s.StateSchemaPolicy == nil {
+		s.StateSchemaPolicy = fixedStoryStateSchemaPolicy()
+	} else {
+		s.StateSchemaPolicy = cloneStoryStateSchemaPolicy(s.StateSchemaPolicy)
+	}
+	return s
+}
+
+func normalizeStoryMeta(m StoryMeta) StoryMeta {
+	legacyFixed := m.StateSchemaPolicy == nil
+	m.TitleSource = normalizeStoryTitleSource(m.TitleSource)
+	m.PlanningTemplateID = firstNonEmptyString(NormalizeGamePlanningTemplateID(firstNonEmptyString(m.PlanningTemplateID, m.StoryDirectorID)), DefaultGamePlanningTemplateID)
+	m.PlanningMode = normalizeStoryPlanningMode(m.PlanningMode)
+	m.ReplyTargetChars, m.ChoiceCount = normalizeStoryReplyTargetChars(m.ReplyTargetChars), normalizeStoryChoiceCount(m.ChoiceCount)
+	m.Protagonist, m.Opening = normalizeStoryProtagonist(m.Protagonist), normalizeStoryOpeningConfig(m.Opening)
+	m.ImageSettings, m.PresentationSettings = normalizeStoryImageSettings(m.ImageSettings), NormalizeStoryPresentationSettings(m.PresentationSettings)
+	m.SpeechSettings, m.CheckSettings = normalizeStorySpeechSettings(m.SpeechSettings), normalizeStoryCheckSettings(m.CheckSettings)
+	m.ActorStateSchema, m.ModuleRefs = normalizeActorStateSchemaSnapshot(m.ActorStateSchema), cloneStoryDirectorModuleRefs(m.ModuleRefs)
+	if legacyFixed {
+		m.StateSchemaPolicy = fixedStoryStateSchemaPolicy()
+	} else {
+		m.StateSchemaPolicy = cloneStoryStateSchemaPolicy(m.StateSchemaPolicy)
+	}
+	normalizeFixedStoryStateSchemaInitialization(&m)
+	return m
+}
+
+func storyContainsTurn(events []StoryEventRecord) bool {
+	return slices.ContainsFunc(events, func(e StoryEventRecord) bool { return e.Envelope.Type == StoryEventTypeTurn })
+}
+
+func cloneStoryDirectorModuleRefs(refs *StoryDirectorModuleRefs) *StoryDirectorModuleRefs {
+	if refs == nil {
+		return nil
+	}
+	c := NormalizeStoryDirectorModuleRefs(*refs)
+	c.EventPackageIDs = append([]string(nil), c.EventPackageIDs...)
+	return &c
+}
+
+func normalizeStoryOpeningConfig(cfg StoryOpeningConfig) StoryOpeningConfig {
+	trunc := func(s string) string {
+		s = strings.TrimSpace(s)
+		if r := []rune(s); len(r) > maxStoryOpeningTextRunes {
+			return string(r[:maxStoryOpeningTextRunes])
+		}
+		return s
+	}
+	mode := strings.TrimSpace(cfg.Mode)
+	if mode != StoryOpeningModePreset && mode != StoryOpeningModeCustom {
+		mode = StoryOpeningModeAI
+	}
+	out := StoryOpeningConfig{Mode: mode}
+	if mode == StoryOpeningModePreset {
+		out.PresetID, out.PresetText = strings.TrimSpace(cfg.PresetID), trunc(cfg.PresetText)
+	} else if mode == StoryOpeningModeCustom {
+		out.CustomText = trunc(cfg.CustomText)
+	}
+	return out
+}
+
+func normalizeStoryImageSettings(s StoryImageSettings) StoryImageSettings {
+	mode, interval := StoryImageModeManual, s.IntervalTurns
+	switch strings.TrimSpace(s.Mode) {
+	case "every_turn":
+		mode, interval = StoryImageModeInterval, 1
+	case StoryImageModeInterval:
+		mode = StoryImageModeInterval
+	}
+	if interval <= 0 {
+		interval = 3
+	}
+	return StoryImageSettings{
+		Mode: mode, IntervalTurns: min(50, interval),
+		PresetID: firstNonEmptyString(imagepreset.NormalizeID(s.PresetID), imagepreset.DefaultID),
+	}
+}
+
+func newID(prefix string) string {
+	var b [4]byte
+	_, _ = rand.Read(b[:])
+	return prefix + "_" + strconv.FormatInt(time.Now().UnixNano(), 36) + hex.EncodeToString(b[:])
+}

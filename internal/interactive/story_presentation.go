@@ -3,13 +3,23 @@ package interactive
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
 	"math"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"denova/internal/book"
+	"denova/internal/book/lore"
 )
 
-// StoryPresentationSettings is story-owned. Background enables dynamic selection;
-// DefaultBackground seeds the opening only. Characters controls selection and visibility.
-// Neither switch erases a committed turn's presentation.
+var (
+	ErrDefaultBackground = errors.New("default background must be an enabled associated local image")
+	ErrDefaultAmbient    = errors.New("default ambient must be an enabled associated local audio file")
+)
+
 type StoryPresentationSettings struct {
 	Background        bool                  `json:"background"`
 	DefaultBackground *PresentationMaterial `json:"default_background,omitempty"`
@@ -22,28 +32,24 @@ func NormalizeStoryPresentationSettings(settings *StoryPresentationSettings) *St
 	if settings == nil {
 		return &StoryPresentationSettings{Background: true, Characters: true}
 	}
-	copy := *settings
+	cp := *settings
 	if settings.DefaultBackground != nil {
-		background := settings.DefaultBackground.clone()
-		copy.DefaultBackground = &background
+		bg := settings.DefaultBackground.clone()
+		cp.DefaultBackground = &bg
 	}
 	if settings.DefaultAmbient != nil {
-		ambient := settings.DefaultAmbient.clone()
-		copy.DefaultAmbient = &ambient
+		amb := settings.DefaultAmbient.clone()
+		cp.DefaultAmbient = &amb
 	}
-	return &copy
+	return &cp
 }
 
-// PresentationMaterial pins a Lore image or audio association to its concrete
-// project-relative file. History never resolves the item's current materials.
 type PresentationMaterial struct {
-	ItemID  string `json:"item_id"`
-	AssetID string `json:"asset_id"`
-	Path    string `json:"path"`
-	Name    string `json:"name"`
-	// Focus is a user-selected point in the original image, normalized to [0,1].
-	// Omission means center. It is pinned with the presentation, never model-authored.
-	Focus *ImageFocus `json:"focus,omitempty"`
+	ItemID  string      `json:"item_id"`
+	AssetID string      `json:"asset_id"`
+	Path    string      `json:"path"`
+	Name    string      `json:"name"`
+	Focus   *ImageFocus `json:"focus,omitempty"`
 }
 
 type ImageFocus struct {
@@ -53,8 +59,8 @@ type ImageFocus struct {
 
 func (m PresentationMaterial) clone() PresentationMaterial {
 	if m.Focus != nil {
-		focus := *m.Focus
-		m.Focus = &focus
+		f := *m.Focus
+		m.Focus = &f
 	}
 	return m
 }
@@ -63,7 +69,6 @@ func (f *ImageFocus) valid() bool {
 	return f == nil || (!math.IsNaN(f.X) && !math.IsNaN(f.Y) && f.X >= 0 && f.X <= 1 && f.Y >= 0 && f.Y <= 1)
 }
 
-// TurnPresentation is a full snapshot, committed atomically with the turn.
 type TurnPresentation struct {
 	Background *PresentationMaterial  `json:"background,omitempty"`
 	Characters []PresentationMaterial `json:"characters,omitempty"`
@@ -74,24 +79,22 @@ func (p *TurnPresentation) Clone() *TurnPresentation {
 	if p == nil {
 		return nil
 	}
-	copy := *p
+	cp := *p
 	if p.Background != nil {
-		background := p.Background.clone()
-		copy.Background = &background
+		bg := p.Background.clone()
+		cp.Background = &bg
 	}
 	if p.Ambient != nil {
-		ambient := p.Ambient.clone()
-		copy.Ambient = &ambient
+		amb := p.Ambient.clone()
+		cp.Ambient = &amb
 	}
-	copy.Characters = append([]PresentationMaterial(nil), p.Characters...)
-	for i := range copy.Characters {
-		copy.Characters[i] = copy.Characters[i].clone()
+	cp.Characters = append([]PresentationMaterial(nil), p.Characters...)
+	for i := range cp.Characters {
+		cp.Characters[i] = cp.Characters[i].clone()
 	}
-	return &copy
+	return &cp
 }
 
-// PresentationPatchSchema documents the model-facing patch. Decoding uses raw
-// JSON to distinguish omission, explicit null, and malformed individual slots.
 type PresentationPatchSchema struct {
 	Background *PresentationReferenceSchema  `json:"background,omitempty" jsonschema_description:"Replace the background with an enabled Lore image reference. null clears it; omission preserves it."`
 	Characters []PresentationReferenceSchema `json:"characters,omitempty" jsonschema_description:"Patch characters by Lore item_id. Omitted characters and an empty array preserve the cast. Existing characters keep their position; new ones append. At most 16 characters can be on stage."`
@@ -109,9 +112,6 @@ type PresentationReceipt struct {
 	Reasons []string `json:"reasons,omitempty"`
 }
 
-// ApplyPresentationPatch accepts independent media changes without affecting
-// turn readiness. resolve must validate enabled Lore ownership and a readable
-// file of the requested MIME prefix; it never accepts a model-provided path.
 func ApplyPresentationPatch(base *TurnPresentation, raw json.RawMessage, settings *StoryPresentationSettings, resolve func(itemID, assetID, mimePrefix string) (PresentationMaterial, error)) (*TurnPresentation, *PresentationReceipt) {
 	result := base.Clone()
 	if result == nil {
@@ -159,16 +159,16 @@ func ApplyPresentationPatch(base *TurnPresentation, raw json.RawMessage, setting
 			ignore(label + ": item_id and asset_id are required")
 			return
 		}
-		position := -1
-		for i, character := range result.Characters {
-			if character.ItemID == ref.ItemID {
-				position = i
+		pos := -1
+		for i, c := range result.Characters {
+			if c.ItemID == ref.ItemID {
+				pos = i
 				break
 			}
 		}
 		if layer == "characters" && bytes.Equal(bytes.TrimSpace(ref.AssetID), []byte("null")) {
-			if position >= 0 {
-				result.Characters = append(result.Characters[:position], result.Characters[position+1:]...)
+			if pos >= 0 {
+				result.Characters = append(result.Characters[:pos], result.Characters[pos+1:]...)
 			}
 			receipt.Applied++
 			return
@@ -178,47 +178,129 @@ func ApplyPresentationPatch(base *TurnPresentation, raw json.RawMessage, setting
 			ignore(label + ": invalid asset_id")
 			return
 		}
-		mimePrefix := "image/"
+		mime := "image/"
 		if layer == "ambient" {
-			mimePrefix = "audio/"
+			mime = "audio/"
 		}
-		material, err := resolve(ref.ItemID, assetID, mimePrefix)
+		mat, err := resolve(ref.ItemID, assetID, mime)
 		if err != nil {
 			ignore(label + ": " + err.Error())
 			return
 		}
-		if layer == "background" {
-			if previous := result.Background; previous != nil && previous.ItemID == material.ItemID && previous.AssetID == material.AssetID && previous.Path == material.Path {
-				material.Focus = previous.Focus
+		switch {
+		case layer == "background":
+			if prev := result.Background; prev != nil && prev.ItemID == mat.ItemID && prev.AssetID == mat.AssetID && prev.Path == mat.Path {
+				mat.Focus = prev.Focus
 			}
-			result.Background = &material
-		} else if layer == "ambient" {
-			result.Ambient = &material
-		} else if position >= 0 {
-			result.Characters[position] = material
-		} else if len(result.Characters) < 16 {
-			result.Characters = append(result.Characters, material)
-		} else {
+			result.Background = &mat
+		case layer == "ambient":
+			result.Ambient = &mat
+		case pos >= 0:
+			result.Characters[pos] = mat
+		case len(result.Characters) < 16:
+			result.Characters = append(result.Characters, mat)
+		default:
 			ignore(label + ": stage supports at most 16 characters")
 			return
 		}
 		receipt.Applied++
 	}
-	if background, exists := patch["background"]; exists {
-		apply(background, "background", 0)
+	if bg, ok := patch["background"]; ok {
+		apply(bg, "background", 0)
 	}
-	if ambient, exists := patch["ambient"]; exists {
-		apply(ambient, "ambient", 0)
+	if amb, ok := patch["ambient"]; ok {
+		apply(amb, "ambient", 0)
 	}
-	if rawCharacters, exists := patch["characters"]; exists {
-		var characters []json.RawMessage
-		if err := json.Unmarshal(rawCharacters, &characters); err != nil || bytes.Equal(bytes.TrimSpace(rawCharacters), []byte("null")) {
+	if rawChars, ok := patch["characters"]; ok {
+		var chars []json.RawMessage
+		if err := json.Unmarshal(rawChars, &chars); err != nil || bytes.Equal(bytes.TrimSpace(rawChars), []byte("null")) {
 			ignore("characters must be an array; previous cast retained")
 		} else {
-			for i, character := range characters {
-				apply(character, "characters", i)
+			for i, c := range chars {
+				apply(c, "characters", i)
 			}
 		}
 	}
 	return result, receipt
+}
+
+func (s *Store) resolveStoryPresentationSettings(input, current *StoryPresentationSettings) (*StoryPresentationSettings, error) {
+	settings := NormalizeStoryPresentationSettings(input)
+	if sel := settings.DefaultAmbient; sel != nil {
+		if current != nil && current.DefaultAmbient != nil && sel.ItemID == current.DefaultAmbient.ItemID && sel.AssetID == current.DefaultAmbient.AssetID {
+			settings.DefaultAmbient = NormalizeStoryPresentationSettings(current).DefaultAmbient
+		} else {
+			raw, _ := json.Marshal(map[string]any{"ambient": sel})
+			stage, receipt := ResolvePresentationPatch(s.root, nil, raw, &StoryPresentationSettings{Ambient: true})
+			if receipt.Ignored > 0 {
+				slog.Warn("[interactive-presentation] default ambient rejected", "item_id", sel.ItemID, "asset_id", sel.AssetID, "reasons", receipt.Reasons)
+				return nil, ErrDefaultAmbient
+			}
+			settings.DefaultAmbient = stage.Ambient
+		}
+	}
+	sel := settings.DefaultBackground
+	if sel == nil {
+		return settings, nil
+	}
+	if !sel.Focus.valid() {
+		return nil, ErrDefaultBackground
+	}
+	if current != nil && current.DefaultBackground != nil && sel.ItemID == current.DefaultBackground.ItemID && sel.AssetID == current.DefaultBackground.AssetID {
+		settings.DefaultBackground = NormalizeStoryPresentationSettings(current).DefaultBackground
+		settings.DefaultBackground.Focus = sel.Focus
+		return settings, nil
+	}
+	raw, _ := json.Marshal(map[string]any{"background": sel})
+	stage, receipt := ResolvePresentationPatch(s.root, nil, raw, nil)
+	if receipt.Ignored > 0 {
+		slog.Warn("[interactive-presentation] default background rejected", "item_id", sel.ItemID, "asset_id", sel.AssetID, "reasons", receipt.Reasons)
+		return nil, ErrDefaultBackground
+	}
+	settings.DefaultBackground = stage.Background
+	settings.DefaultBackground.Focus = sel.Focus
+	return settings, nil
+}
+
+func ResolvePresentationPatch(workspace string, base *TurnPresentation, raw json.RawMessage, settings *StoryPresentationSettings) (*TurnPresentation, *PresentationReceipt) {
+	var items []lore.Item
+	var loadErr error
+	loaded := false
+	return ApplyPresentationPatch(base, raw, settings, func(itemID, assetID, mimePrefix string) (PresentationMaterial, error) {
+		if !loaded {
+			items, loadErr = lore.NewStore(workspace).List()
+			loaded = true
+		}
+		if loadErr != nil {
+			slog.Warn("[interactive-presentation] failed to read Lore materials", "error", loadErr)
+			return PresentationMaterial{}, fmt.Errorf("material catalog unavailable")
+		}
+		for _, item := range items {
+			if item.ID != itemID {
+				continue
+			}
+			for _, m := range item.ResolvedMaterials {
+				if m.ID != assetID || !strings.HasPrefix(m.MIMEType, mimePrefix) {
+					continue
+				}
+				full, err := book.SafePath(workspace, m.Path)
+				if err != nil {
+					break
+				}
+				root, rErr := filepath.EvalSymlinks(workspace)
+				res, pErr := filepath.EvalSymlinks(full)
+				info, sErr := os.Stat(full)
+				if rErr != nil || pErr != nil || sErr != nil || !info.Mode().IsRegular() || res != filepath.Join(root, filepath.FromSlash(m.Path)) {
+					break
+				}
+				sel := PresentationMaterial{ItemID: item.ID, AssetID: m.ID, Path: m.Path, Name: m.Name}
+				if enc, _ := json.Marshal(sel); len(enc) > 2048 {
+					return PresentationMaterial{}, fmt.Errorf("material identity exceeds 2048 bytes")
+				}
+				return sel, nil
+			}
+			break
+		}
+		return PresentationMaterial{}, fmt.Errorf("enabled associated %s material or local file unavailable", mimePrefix)
+	})
 }

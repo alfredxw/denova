@@ -2,22 +2,16 @@ package interactive
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
-	"reflect"
-	"sort"
 	"strings"
 	"time"
 
 	imagepreset "denova/internal/image/preset"
+	"denova/internal/interactive/modulelib"
 	"denova/internal/interactive/teller"
 	"denova/internal/presetlayout"
-	"denova/internal/revisionfile"
-	"denova/internal/revisionjson"
 	"denova/internal/style"
 )
 
@@ -34,14 +28,13 @@ const (
 )
 
 var (
-	ErrEventPackageRevisionConflict = errors.New("事件包已被其他操作更新，请重新加载后再保存")
-	ErrRuleSystemRevisionConflict   = errors.New("TRPG 检定已被其他操作更新，请重新加载后再保存")
-	ErrActorStateRevisionConflict   = errors.New("状态系统已被其他操作更新，请重新加载后再保存")
+	ErrEventPackageRevisionConflict = errors.New("event package changed elsewhere; reload before saving")
+	ErrRuleSystemRevisionConflict   = errors.New("rule system changed elsewhere; reload before saving")
+	ErrActorStateRevisionConflict   = errors.New("actor state preset changed elsewhere; reload before saving")
 )
 
 // StoryDirectorModuleRefs is the legacy storage type for the reusable resources
-// a story combines at runtime. Changing a referenced module affects
-// future resolution.
+// a story combines at runtime. Changing a referenced module affects future resolution.
 type StoryDirectorModuleRefs struct {
 	NarrativeStyleID       string   `json:"narrative_style_id,omitempty"`
 	NarrativeStyleDisabled bool     `json:"narrative_style_disabled,omitempty"`
@@ -62,8 +55,6 @@ type StoryDirectorModuleWarning struct {
 }
 
 // StoryDirectorResolvedSnapshot is the last known-good expanded module graph.
-// It lets presets and stories keep working when a referenced module is
-// deleted, renamed, or temporarily invalid.
 type StoryDirectorResolvedSnapshot struct {
 	Version          int                           `json:"version"`
 	ResolvedAt       string                        `json:"resolved_at,omitempty"`
@@ -127,243 +118,109 @@ type ActorStateModule struct {
 }
 
 type EventPackageLibrary struct {
-	novaDir string
+	*modulelib.Library[EventPackageModule]
 }
 
 type RuleSystemLibrary struct {
-	novaDir string
+	*modulelib.Library[RuleSystemModule]
 }
 
 type ActorStateLibrary struct {
-	novaDir string
+	*modulelib.Library[ActorStateModule]
 }
 
 func NewEventPackageLibrary(novaDir string) *EventPackageLibrary {
-	return &EventPackageLibrary{novaDir: novaDir}
+	return &EventPackageLibrary{
+		Library: modulelib.New(modulelib.Spec[EventPackageModule]{
+			Dir:                 presetlayout.EventPackages(novaDir),
+			DefaultID:           DefaultEventPackageID,
+			TypeLabel:           "event package",
+			RevisionConflictErr: ErrEventPackageRevisionConflict,
+			Builtins:            builtinEventPackageModules,
+			GetMeta: func(m EventPackageModule) modulelib.Meta {
+				return modulelib.Meta{ID: m.ID, Path: m.Path, Custom: m.Custom, BuiltinOverridden: m.BuiltinOverridden, Invalid: m.Invalid, Error: m.Error, CreatedAt: m.CreatedAt, UpdatedAt: m.UpdatedAt, Revision: m.Revision}
+			},
+			SetMeta: func(m *EventPackageModule, meta modulelib.Meta) {
+				m.ID, m.Path, m.Custom, m.BuiltinOverridden = meta.ID, meta.Path, meta.Custom, meta.BuiltinOverridden
+				m.Invalid, m.Error, m.CreatedAt, m.UpdatedAt, m.Revision = meta.Invalid, meta.Error, meta.CreatedAt, meta.UpdatedAt, meta.Revision
+			},
+			NormalizeID:   normalizeDirectorModuleID,
+			ValidateID:    func(id string) error { return validateDirectorModuleID(id, "event package") },
+			NewID:         func(EventPackageModule) string { return newDirectorModuleID("event-package") },
+			ValidateWrite: func(m EventPackageModule) error { return validateDirectorModuleWriteBounds(m.Name, m.Description) },
+			Normalize:     normalizeEventPackageModule,
+			Validate:      validateEventPackageModule,
+			KeepBuiltin: func(current, builtin EventPackageModule, _ int, _ func() bool) bool {
+				return current.BuiltinOverridden || current.Version == builtin.Version
+			},
+			Less: func(a, b EventPackageModule, _ map[string]int) bool {
+				if a.Custom != b.Custom {
+					return !a.Custom
+				}
+				return a.ID < b.ID
+			},
+		}),
+	}
 }
 
 func NewRuleSystemLibrary(novaDir string) *RuleSystemLibrary {
-	return &RuleSystemLibrary{novaDir: novaDir}
+	return &RuleSystemLibrary{
+		Library: modulelib.New(modulelib.Spec[RuleSystemModule]{
+			Dir:                 presetlayout.RuleSystems(novaDir),
+			DefaultID:           DefaultRuleSystemID,
+			TypeLabel:           "rule system",
+			RevisionConflictErr: ErrRuleSystemRevisionConflict,
+			Builtins:            builtinRuleSystemModules,
+			GetMeta: func(m RuleSystemModule) modulelib.Meta {
+				return modulelib.Meta{ID: m.ID, Path: m.Path, Custom: m.Custom, BuiltinOverridden: m.BuiltinOverridden, Invalid: m.Invalid, Error: m.Error, CreatedAt: m.CreatedAt, UpdatedAt: m.UpdatedAt, Revision: m.Revision}
+			},
+			SetMeta: func(m *RuleSystemModule, meta modulelib.Meta) {
+				m.ID, m.Path, m.Custom, m.BuiltinOverridden = meta.ID, meta.Path, meta.Custom, meta.BuiltinOverridden
+				m.Invalid, m.Error, m.CreatedAt, m.UpdatedAt, m.Revision = meta.Invalid, meta.Error, meta.CreatedAt, meta.UpdatedAt, meta.Revision
+			},
+			NormalizeID:   normalizeDirectorModuleID,
+			ValidateID:    func(id string) error { return validateDirectorModuleID(id, "rule system") },
+			NewID:         func(RuleSystemModule) string { return newDirectorModuleID("rule-system") },
+			ValidateWrite: func(m RuleSystemModule) error { return validateDirectorModuleWriteBounds(m.Name, m.Description) },
+			Normalize:     normalizeRuleSystemModule,
+			Validate:      validateRuleSystemModule,
+			KeepBuiltin: func(current, _ RuleSystemModule, _ int, differs func() bool) bool {
+				return current.BuiltinOverridden || (current.Version == storyDirectorModuleVersion && !differs())
+			},
+		}),
+	}
 }
 
 func NewActorStateLibrary(novaDir string) *ActorStateLibrary {
-	return &ActorStateLibrary{novaDir: novaDir}
-}
-
-func (l *EventPackageLibrary) List() ([]EventPackageModule, error) {
-	return listDirectorModuleFiles(l.dir(), l.ensureBuiltins, parseEventPackageFile,
-		func(id, path string, err error) EventPackageModule {
-			return EventPackageModule{ID: id, Path: path, Invalid: true, Error: err.Error(), Custom: !IsBuiltinEventPackageID(id)}
-		}, applyEventPackageOwnership, sortEventPackages)
-}
-
-func (l *EventPackageLibrary) Get(id string) (EventPackageModule, error) {
-	id = normalizeDirectorModuleID(id)
-	if id == "" {
-		id = DefaultEventPackageID
+	return &ActorStateLibrary{
+		Library: modulelib.New(modulelib.Spec[ActorStateModule]{
+			Dir:                 presetlayout.ActorStates(novaDir),
+			DefaultID:           DefaultActorStateModuleID,
+			TypeLabel:           "actor state preset",
+			RevisionConflictErr: ErrActorStateRevisionConflict,
+			Builtins:            builtinActorStateModules,
+			GetMeta: func(m ActorStateModule) modulelib.Meta {
+				return modulelib.Meta{ID: m.ID, Path: m.Path, Custom: m.Custom, BuiltinOverridden: m.BuiltinOverridden, Invalid: m.Invalid, Error: m.Error, CreatedAt: m.CreatedAt, UpdatedAt: m.UpdatedAt, Revision: m.Revision}
+			},
+			SetMeta: func(m *ActorStateModule, meta modulelib.Meta) {
+				m.ID, m.Path, m.Custom, m.BuiltinOverridden = meta.ID, meta.Path, meta.Custom, meta.BuiltinOverridden
+				m.Invalid, m.Error, m.CreatedAt, m.UpdatedAt, m.Revision = meta.Invalid, meta.Error, meta.CreatedAt, meta.UpdatedAt, meta.Revision
+			},
+			NormalizeID:   normalizeDirectorModuleID,
+			ValidateID:    func(id string) error { return validateDirectorModuleID(id, "actor state preset") },
+			NewID:         func(ActorStateModule) string { return newDirectorModuleID("actor-state") },
+			ValidateWrite: func(m ActorStateModule) error { return validateDirectorModuleWriteBounds(m.Name, m.Description) },
+			Normalize:     normalizeActorStateModule,
+			AfterDecode: func(m ActorStateModule) ActorStateModule {
+				m.ActorState = attachBuiltinActorStateLegacyPaths(m.ID, m.ActorState)
+				return m
+			},
+			Validate: validateActorStateModule,
+			KeepBuiltin: func(current, builtin ActorStateModule, _ int, differs func() bool) bool {
+				return current.BuiltinOverridden || (current.ID == builtin.ID && current.Version == storyDirectorModuleVersion && !differs())
+			},
+		}),
 	}
-	if err := validateDirectorModuleID(id, "事件包"); err != nil {
-		return EventPackageModule{}, err
-	}
-	return getDirectorModuleFile(l.dir(), id, l.ensureBuiltins, parseEventPackageFile, applyEventPackageOwnership)
-}
-
-func (l *EventPackageLibrary) Create(item EventPackageModule) (EventPackageModule, error) {
-	if err := l.ensureBuiltins(); err != nil {
-		return EventPackageModule{}, err
-	}
-	if err := validateDirectorModuleWriteBounds(item.Name, item.Description); err != nil {
-		return EventPackageModule{}, err
-	}
-	item = normalizeEventPackageModule(item)
-	if item.ID == "" {
-		item.ID = newDirectorModuleID("event-package")
-	}
-	item.BuiltinOverridden = false
-	if err := validateEventPackageModule(item); err != nil {
-		return EventPackageModule{}, err
-	}
-	path := filepath.Join(l.dir(), item.ID+".json")
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	item.CreatedAt = now
-	item.UpdatedAt = now
-	document, err := eventPackageFileStore(path).Create(context.Background(), item)
-	if errors.Is(err, revisionjson.ErrAlreadyExists) {
-		return EventPackageModule{}, fmt.Errorf("事件包已存在: %s", item.ID)
-	}
-	if err != nil {
-		return EventPackageModule{}, err
-	}
-	item = document.Value
-	item.Path, item.Revision = path, document.Revision
-	return applyEventPackageOwnership(item), nil
-}
-
-func (l *EventPackageLibrary) Update(id string, item EventPackageModule, baseRevision string) (EventPackageModule, error) {
-	if err := l.ensureBuiltins(); err != nil {
-		return EventPackageModule{}, err
-	}
-	id = normalizeDirectorModuleID(id)
-	if err := validateDirectorModuleID(id, "事件包"); err != nil {
-		return EventPackageModule{}, err
-	}
-	if err := validateDirectorModuleWriteBounds(item.Name, item.Description); err != nil {
-		return EventPackageModule{}, err
-	}
-	item = normalizeEventPackageModule(item)
-	item.ID = id
-	if err := validateEventPackageModule(item); err != nil {
-		return EventPackageModule{}, err
-	}
-	path := filepath.Join(l.dir(), id+".json")
-	document, err := eventPackageFileStore(path).Update(context.Background(), baseRevision, func(current EventPackageModule) (EventPackageModule, error) {
-		item.CreatedAt = firstNonEmptyString(current.CreatedAt, item.CreatedAt)
-		item.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
-		item.BuiltinOverridden = IsBuiltinEventPackageID(id)
-		return item, validateEventPackageModule(item)
-	})
-	if err != nil {
-		if errors.Is(err, revisionfile.ErrRevisionConflict) || errors.Is(err, revisionjson.ErrRevisionRequired) {
-			return EventPackageModule{}, fmt.Errorf("%w: %v", ErrEventPackageRevisionConflict, err)
-		}
-		return EventPackageModule{}, err
-	}
-	item = document.Value
-	item.Path, item.Revision = path, document.Revision
-	return applyEventPackageOwnership(item), nil
-}
-
-func (l *EventPackageLibrary) Delete(id string) error {
-	id = normalizeDirectorModuleID(id)
-	if err := validateDirectorModuleID(id, "事件包"); err != nil {
-		return err
-	}
-	if IsBuiltinEventPackageID(id) {
-		item, ok := builtinEventPackageModuleByID(id)
-		if !ok {
-			return fmt.Errorf("内置事件包不存在: %s", id)
-		}
-		return writeEventPackageFile(filepath.Join(l.dir(), id+".json"), item)
-	}
-	return os.Remove(filepath.Join(l.dir(), id+".json"))
-}
-
-func (l *EventPackageLibrary) dir() string {
-	return presetlayout.EventPackages(l.novaDir)
-}
-
-func (l *EventPackageLibrary) ensureBuiltins() error {
-	return ensureBuiltinModuleFiles(l.dir(), builtinEventPackageModules(),
-		func(item EventPackageModule) string { return item.ID }, parseEventPackageFile,
-		func(current, builtin EventPackageModule) bool {
-			return current.BuiltinOverridden || current.Version == builtin.Version
-		}, writeEventPackageFile)
-}
-
-func (l *RuleSystemLibrary) List() ([]RuleSystemModule, error) {
-	return listDirectorModuleFiles(l.dir(), l.ensureBuiltins, parseRuleSystemFile,
-		func(id, path string, err error) RuleSystemModule {
-			return RuleSystemModule{ID: id, Path: path, Invalid: true, Error: err.Error(), Custom: !IsBuiltinRuleSystemID(id)}
-		}, applyRuleSystemOwnership, sortRuleSystems)
-}
-
-func (l *RuleSystemLibrary) Get(id string) (RuleSystemModule, error) {
-	id = normalizeDirectorModuleID(id)
-	if id == "" {
-		id = DefaultRuleSystemID
-	}
-	if err := validateDirectorModuleID(id, "TRPG 检定"); err != nil {
-		return RuleSystemModule{}, err
-	}
-	return getDirectorModuleFile(l.dir(), id, l.ensureBuiltins, parseRuleSystemFile, applyRuleSystemOwnership)
-}
-
-func (l *RuleSystemLibrary) Create(item RuleSystemModule) (RuleSystemModule, error) {
-	if err := l.ensureBuiltins(); err != nil {
-		return RuleSystemModule{}, err
-	}
-	if err := validateDirectorModuleWriteBounds(item.Name, item.Description); err != nil {
-		return RuleSystemModule{}, err
-	}
-	item = normalizeRuleSystemModule(item)
-	if item.ID == "" {
-		item.ID = newDirectorModuleID("rule-system")
-	}
-	item.BuiltinOverridden = false
-	if err := validateRuleSystemModule(item); err != nil {
-		return RuleSystemModule{}, err
-	}
-	path := filepath.Join(l.dir(), item.ID+".json")
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	item.CreatedAt = now
-	item.UpdatedAt = now
-	document, err := ruleSystemFileStore(path).Create(context.Background(), item)
-	if errors.Is(err, revisionjson.ErrAlreadyExists) {
-		return RuleSystemModule{}, fmt.Errorf("TRPG 检定已存在: %s", item.ID)
-	}
-	if err != nil {
-		return RuleSystemModule{}, err
-	}
-	item = document.Value
-	item.Path, item.Revision = path, document.Revision
-	return applyRuleSystemOwnership(item), nil
-}
-
-func (l *RuleSystemLibrary) Update(id string, item RuleSystemModule, baseRevision string) (RuleSystemModule, error) {
-	if err := l.ensureBuiltins(); err != nil {
-		return RuleSystemModule{}, err
-	}
-	id = normalizeDirectorModuleID(id)
-	if err := validateDirectorModuleID(id, "TRPG 检定"); err != nil {
-		return RuleSystemModule{}, err
-	}
-	if err := validateDirectorModuleWriteBounds(item.Name, item.Description); err != nil {
-		return RuleSystemModule{}, err
-	}
-	item = normalizeRuleSystemModule(item)
-	item.ID = id
-	if err := validateRuleSystemModule(item); err != nil {
-		return RuleSystemModule{}, err
-	}
-	path := filepath.Join(l.dir(), id+".json")
-	document, err := ruleSystemFileStore(path).Update(context.Background(), baseRevision, func(current RuleSystemModule) (RuleSystemModule, error) {
-		item.CreatedAt = firstNonEmptyString(current.CreatedAt, item.CreatedAt)
-		item.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
-		item.BuiltinOverridden = IsBuiltinRuleSystemID(id)
-		return item, validateRuleSystemModule(item)
-	})
-	if err != nil {
-		if errors.Is(err, revisionfile.ErrRevisionConflict) || errors.Is(err, revisionjson.ErrRevisionRequired) {
-			return RuleSystemModule{}, fmt.Errorf("%w: %v", ErrRuleSystemRevisionConflict, err)
-		}
-		return RuleSystemModule{}, err
-	}
-	item = document.Value
-	item.Path, item.Revision = path, document.Revision
-	return applyRuleSystemOwnership(item), nil
-}
-
-func (l *RuleSystemLibrary) Delete(id string) error {
-	id = normalizeDirectorModuleID(id)
-	if err := validateDirectorModuleID(id, "TRPG 检定"); err != nil {
-		return err
-	}
-	if builtin, ok := builtinRuleSystemModuleByID(id); ok {
-		return writeRuleSystemFile(filepath.Join(l.dir(), id+".json"), builtin)
-	}
-	return os.Remove(filepath.Join(l.dir(), id+".json"))
-}
-
-func (l *RuleSystemLibrary) dir() string {
-	return presetlayout.RuleSystems(l.novaDir)
-}
-
-func (l *RuleSystemLibrary) ensureBuiltins() error {
-	return ensureBuiltinModuleFiles(l.dir(), builtinRuleSystemModules(),
-		func(item RuleSystemModule) string { return item.ID }, parseRuleSystemFile,
-		func(current, _ RuleSystemModule) bool {
-			return current.BuiltinOverridden || current.Version == storyDirectorModuleVersion && !ruleSystemDiffersFromBuiltin(current)
-		}, writeRuleSystemFile)
 }
 
 func DefaultStoryDirectorModuleRefs() StoryDirectorModuleRefs {
@@ -393,24 +250,14 @@ func NormalizeStoryDirectorModuleRefs(refs StoryDirectorModuleRefs) StoryDirecto
 
 func StoryDirectorModuleRefsEmpty(refs StoryDirectorModuleRefs) bool {
 	refs = NormalizeStoryDirectorModuleRefs(refs)
-	return refs.NarrativeStyleID == "" &&
-		len(refs.EventPackageIDs) == 0 &&
-		refs.RuleSystemID == "" &&
-		refs.ActorStateID == "" &&
-		refs.ImagePresetID == "" &&
-		!refs.NarrativeStyleDisabled &&
-		!refs.EventPackagesDisabled &&
-		!refs.RuleSystemDisabled &&
-		!refs.ActorStateDisabled &&
-		!refs.ImagePresetDisabled
+	return refs.NarrativeStyleID == "" && len(refs.EventPackageIDs) == 0 && refs.RuleSystemID == "" &&
+		refs.ActorStateID == "" && refs.ImagePresetID == "" &&
+		!refs.NarrativeStyleDisabled && !refs.EventPackagesDisabled &&
+		!refs.RuleSystemDisabled && !refs.ActorStateDisabled && !refs.ImagePresetDisabled
 }
 
 func StoryDirectorNarrativeStyleEnabled(director StoryDirector) bool {
 	return !NormalizeStoryDirectorModuleRefs(director.ModuleRefs).NarrativeStyleDisabled
-}
-
-func StoryDirectorEventPackagesEnabled(director StoryDirector) bool {
-	return !NormalizeStoryDirectorModuleRefs(director.ModuleRefs).EventPackagesDisabled
 }
 
 func StoryDirectorImagePresetEnabled(director StoryDirector) bool {
@@ -429,65 +276,48 @@ func ResolveStoryDirectorModules(novaDir string, director StoryDirector) StoryDi
 		director.ModuleRefs = refs
 	}
 
-	warnings := []StoryDirectorModuleWarning{}
-	snapshot := normalizeStoryDirectorResolvedSnapshot(director.ResolvedSnapshot)
+	warnings, snapshot := []StoryDirectorModuleWarning{}, normalizeStoryDirectorResolvedSnapshot(director.ResolvedSnapshot)
 	effective := director
 	effective.ModuleRefs = refs
-	// Some pure in-memory callers intentionally have no .denova directory. In
-	// that case the director already carries its built-in or frozen resources;
-	// avoid materializing resource libraries relative to the process cwd.
+	if refs.EventPackagesDisabled {
+		effective.EventPackages = []EventPackage{}
+	}
+	if refs.RuleSystemDisabled {
+		effective.TRPGSystem = StoryDirectorTRPGSystem{RuleTemplates: []RuleCheck{}}
+	}
+	if refs.ActorStateDisabled {
+		effective.ActorState = StoryDirectorActorStateSystem{Templates: []ActorStateTemplate{}, InitialActors: []ActorStateInitialActor{}}
+	}
 	if strings.TrimSpace(novaDir) == "" {
-		if refs.EventPackagesDisabled {
-			effective.EventPackages = []EventPackage{}
-		}
-		if refs.RuleSystemDisabled {
-			effective.TRPGSystem = StoryDirectorTRPGSystem{RuleTemplates: []RuleCheck{}}
-		}
-		if refs.ActorStateDisabled {
-			effective.ActorState = StoryDirectorActorStateSystem{Templates: []ActorStateTemplate{}, InitialActors: []ActorStateInitialActor{}}
-		}
 		effective.ResolvedSnapshot = snapshotFromEffectiveDirector(effective, refs, warnings)
 		return normalizeStoryDirector(effective)
 	}
-
-	if refs.EventPackagesDisabled {
-		effective.EventPackages = []EventPackage{}
-	} else if len(refs.EventPackageIDs) > 0 {
+	if !refs.EventPackagesDisabled && len(refs.EventPackageIDs) > 0 {
 		packages, packageWarnings := resolveEventPackages(novaDir, refs.EventPackageIDs)
-		if len(packageWarnings) > 0 {
-			warnings = append(warnings, packageWarnings...)
-		}
-		if len(packages) > 0 && len(packageWarnings) == 0 {
-			effective.EventPackages = packages
-		} else if len(snapshot.EventPackages) > 0 {
+		warnings = append(warnings, packageWarnings...)
+		if (len(packages) == 0 || len(packageWarnings) > 0) && len(snapshot.EventPackages) > 0 {
 			effective.EventPackages = snapshot.EventPackages
 		} else {
 			effective.EventPackages = packages
 		}
 	}
-	if refs.RuleSystemDisabled {
-		effective.TRPGSystem = StoryDirectorTRPGSystem{RuleTemplates: []RuleCheck{}}
-	} else if refs.RuleSystemID != "" {
+	if !refs.RuleSystemDisabled && refs.RuleSystemID != "" {
 		if module, err := NewRuleSystemLibrary(novaDir).Get(refs.RuleSystemID); err == nil {
-			// A rule preset's linked state template is a recommendation;
-			// the Story owns its state selection and disabled state.
 			effective.TRPGSystem = module.TRPGSystem
-		} else if !ruleSystemEmpty(snapshot.TRPGSystem) {
-			effective.TRPGSystem = snapshot.TRPGSystem
-			warnings = append(warnings, moduleWarning("rule_system", refs.RuleSystemID, err))
 		} else {
+			if len(snapshot.TRPGSystem.RuleTemplates) > 0 {
+				effective.TRPGSystem = snapshot.TRPGSystem
+			}
 			warnings = append(warnings, moduleWarning("rule_system", refs.RuleSystemID, err))
 		}
 	}
-	if refs.ActorStateDisabled {
-		effective.ActorState = StoryDirectorActorStateSystem{Templates: []ActorStateTemplate{}, InitialActors: []ActorStateInitialActor{}}
-	} else if refs.ActorStateID != "" {
+	if !refs.ActorStateDisabled && refs.ActorStateID != "" {
 		if module, err := NewActorStateLibrary(novaDir).Get(refs.ActorStateID); err == nil {
 			effective.ActorState = module.ActorState
-		} else if !actorStateEmpty(snapshot.ActorState) {
-			effective.ActorState = snapshot.ActorState
-			warnings = append(warnings, moduleWarning("actor_state", refs.ActorStateID, err))
 		} else {
+			if !actorStateEmpty(snapshot.ActorState) {
+				effective.ActorState = snapshot.ActorState
+			}
 			warnings = append(warnings, moduleWarning("actor_state", refs.ActorStateID, err))
 		}
 	}
@@ -537,7 +367,7 @@ func storyDirectorResolvedSnapshotsEqual(left, right StoryDirectorResolvedSnapsh
 }
 
 func moduleWarning(module, id string, err error) StoryDirectorModuleWarning {
-	message := "模块不可用，已尝试使用最近可用快照。"
+	message := "module unavailable; fell back to last known-good snapshot"
 	if err != nil {
 		message = err.Error()
 	}
@@ -694,31 +524,6 @@ func DefaultActorStateModule() ActorStateModule {
 	return actorStatePresetModule(defaultActorStatePresetSpec())
 }
 
-func IsBuiltinEventPackageID(id string) bool {
-	_, ok := builtinEventPackageModuleByID(id)
-	return ok
-}
-
-func IsBuiltinRuleSystemID(id string) bool {
-	_, ok := builtinRuleSystemModuleByID(id)
-	return ok
-}
-
-func IsBuiltinActorStateID(id string) bool {
-	_, ok := builtinActorStateModuleByID(id)
-	return ok
-}
-
-func builtinEventPackageModuleByID(id string) (EventPackageModule, bool) {
-	id = normalizeDirectorModuleID(id)
-	for _, item := range builtinEventPackageModules() {
-		if item.ID == id {
-			return item, true
-		}
-	}
-	return EventPackageModule{}, false
-}
-
 func builtinRuleSystemModuleByID(id string) (RuleSystemModule, bool) {
 	id = normalizeDirectorModuleID(id)
 	for _, item := range builtinRuleSystemModules() {
@@ -729,116 +534,52 @@ func builtinRuleSystemModuleByID(id string) (RuleSystemModule, bool) {
 	return RuleSystemModule{}, false
 }
 
-func applyEventPackageOwnership(item EventPackageModule) EventPackageModule {
-	if !IsBuiltinEventPackageID(item.ID) {
-		item.Custom = true
-		item.BuiltinOverridden = false
-		return item
-	}
-	item.Custom = false
-	item.BuiltinOverridden = item.BuiltinOverridden || eventPackageDiffersFromBuiltin(item)
-	return item
-}
-
-func eventPackageDiffersFromBuiltin(item EventPackageModule) bool {
-	builtin, ok := builtinEventPackageModuleByID(item.ID)
+func attachBuiltinActorStateLegacyPaths(id string, system StoryDirectorActorStateSystem) StoryDirectorActorStateSystem {
+	builtin, ok := builtinActorStateModuleByID(id)
 	if !ok {
-		return false
+		return system
 	}
-	return !reflect.DeepEqual(eventPackageComparable(item), eventPackageComparable(builtin))
-}
-
-func eventPackageComparable(item EventPackageModule) EventPackageModule {
-	item = normalizeEventPackageModule(item)
-	item.Path = ""
-	item.Custom = false
-	item.BuiltinOverridden = false
-	item.Invalid = false
-	item.Error = ""
-	item.CreatedAt = ""
-	item.UpdatedAt = ""
-	item.Revision = ""
-	return item
-}
-
-func applyRuleSystemOwnership(item RuleSystemModule) RuleSystemModule {
-	if !IsBuiltinRuleSystemID(item.ID) {
-		item.Custom = true
-		item.BuiltinOverridden = false
-		return item
+	legacy := map[string]map[string]string{}
+	for _, tmpl := range builtin.ActorState.Templates {
+		legacy[tmpl.ID] = map[string]string{}
+		for _, field := range tmpl.Fields {
+			legacy[tmpl.ID][actorStateFieldNameKey(field.Name)] = field.LegacyPath
+		}
 	}
-	item.Custom = false
-	item.BuiltinOverridden = item.BuiltinOverridden || ruleSystemDiffersFromBuiltin(item)
-	return item
-}
-
-func ruleSystemDiffersFromBuiltin(item RuleSystemModule) bool {
-	builtin, ok := builtinRuleSystemModuleByID(item.ID)
-	if !ok {
-		return false
+	for ti := range system.Templates {
+		tmpl := &system.Templates[ti]
+		for fi := range tmpl.Fields {
+			if lp := legacy[tmpl.ID][actorStateFieldNameKey(tmpl.Fields[fi].Name)]; lp != "" {
+				tmpl.Fields[fi].LegacyPath, tmpl.Fields[fi].Path = lp, lp
+			}
+		}
 	}
-	return !reflect.DeepEqual(ruleSystemComparable(item), ruleSystemComparable(builtin))
+	return system
 }
 
-func ruleSystemComparable(item RuleSystemModule) RuleSystemModule {
-	item = normalizeRuleSystemModule(item)
-	item.Path = ""
-	item.Custom = false
-	item.BuiltinOverridden = false
-	item.Invalid = false
-	item.Error = ""
-	item.CreatedAt = ""
-	item.UpdatedAt = ""
-	item.Revision = ""
-	return item
+func normalizeDirectorModuleHeader(version *int, id, name, desc *string, fallbackName string) {
+	*version, *id = storyDirectorModuleVersion, normalizeDirectorModuleID(*id)
+	*name, *desc = trimBytes(firstNonEmptyString(*name, *id, fallbackName), 256), trimBytes(*desc, 1024)
 }
 
-func applyActorStateOwnership(item ActorStateModule) ActorStateModule {
-	if !IsBuiltinActorStateID(item.ID) {
-		item.Custom = true
-		item.BuiltinOverridden = false
-		return item
+func validateDirectorModuleHeader(id, name, label string) error {
+	if err := validateDirectorModuleID(id, label); err != nil {
+		return err
 	}
-	item.Custom = false
-	item.BuiltinOverridden = item.BuiltinOverridden || actorStateDiffersFromBuiltin(item)
-	return item
-}
-
-func actorStateDiffersFromBuiltin(item ActorStateModule) bool {
-	builtin, ok := builtinActorStateModuleByID(item.ID)
-	if !ok {
-		return false
+	if strings.TrimSpace(name) == "" {
+		return fmt.Errorf("%s name is required", label)
 	}
-	return !reflect.DeepEqual(actorStateComparable(item), actorStateComparable(builtin))
-}
-
-func actorStateComparable(item ActorStateModule) ActorStateModule {
-	item = normalizeActorStateModule(item)
-	item.Path = ""
-	item.Custom = false
-	item.BuiltinOverridden = false
-	item.Invalid = false
-	item.Error = ""
-	item.CreatedAt = ""
-	item.UpdatedAt = ""
-	item.Revision = ""
-	return item
+	return nil
 }
 
 func normalizeEventPackageModule(item EventPackageModule) EventPackageModule {
-	item.Version = storyDirectorModuleVersion
-	item.ID = normalizeDirectorModuleID(item.ID)
-	item.Name = trimBytes(firstNonEmptyString(item.Name, item.ID, "事件包"), 256)
-	item.Description = trimBytes(item.Description, 1024)
+	normalizeDirectorModuleHeader(&item.Version, &item.ID, &item.Name, &item.Description, "事件包")
 	item.Events = normalizeEventCards(item.Events, item.ID)
 	return item
 }
 
 func normalizeRuleSystemModule(item RuleSystemModule) RuleSystemModule {
-	item.Version = storyDirectorModuleVersion
-	item.ID = normalizeDirectorModuleID(item.ID)
-	item.Name = trimBytes(firstNonEmptyString(item.Name, item.ID, "TRPG 检定"), 256)
-	item.Description = trimBytes(item.Description, 1024)
+	normalizeDirectorModuleHeader(&item.Version, &item.ID, &item.Name, &item.Description, "TRPG 检定")
 	item.ActorStateID = normalizeDirectorModuleID(item.ActorStateID)
 	item.TRPGSystem.RuleTemplates = normalizeRuleChecks(item.TRPGSystem.RuleTemplates)
 	if len(item.TRPGSystem.RuleTemplates) == 0 {
@@ -848,10 +589,7 @@ func normalizeRuleSystemModule(item RuleSystemModule) RuleSystemModule {
 }
 
 func normalizeActorStateModule(item ActorStateModule) ActorStateModule {
-	item.Version = storyDirectorModuleVersion
-	item.ID = normalizeDirectorModuleID(item.ID)
-	item.Name = trimBytes(firstNonEmptyString(item.Name, item.ID, "状态系统"), 256)
-	item.Description = trimBytes(item.Description, 1024)
+	normalizeDirectorModuleHeader(&item.Version, &item.ID, &item.Name, &item.Description, "状态系统")
 	item.ActorState = normalizeActorStateSystem(item.ActorState)
 	return item
 }
@@ -873,55 +611,47 @@ func normalizeStoryDirectorResolvedSnapshot(snapshot StoryDirectorResolvedSnapsh
 		snapshot.ActorState = normalizeActorStateSystem(snapshot.ActorState)
 	}
 	outWarnings := make([]StoryDirectorModuleWarning, 0, len(snapshot.Warnings))
-	for _, warning := range snapshot.Warnings {
-		warning.Module = trimBytes(warning.Module, 128)
-		warning.ID = trimBytes(warning.ID, 128)
-		warning.Message = trimBytes(warning.Message, 512)
-		if warning.Module != "" || warning.Message != "" {
-			outWarnings = append(outWarnings, warning)
-		}
-		if len(outWarnings) >= maxInteractiveListItems {
-			break
+	for _, w := range snapshot.Warnings {
+		w.Module, w.ID, w.Message = trimBytes(w.Module, 128), trimBytes(w.ID, 128), trimBytes(w.Message, 512)
+		if w.Module != "" || w.Message != "" {
+			outWarnings = append(outWarnings, w)
+			if len(outWarnings) >= maxInteractiveListItems {
+				break
+			}
 		}
 	}
 	snapshot.Warnings = outWarnings
 	return snapshot
 }
 
-func validateEventPackageModule(item EventPackageModule) error {
-	if err := validateDirectorModuleID(item.ID, "事件包"); err != nil {
-		return err
+func validateDirectorModuleWriteBounds(name, description string) error {
+	if len([]byte(strings.TrimSpace(name))) > 256 {
+		return errors.New("name exceeds 256 bytes")
 	}
-	if strings.TrimSpace(item.Name) == "" {
-		return errors.New("事件包名称不能为空")
+	if len([]byte(strings.TrimSpace(description))) > 1024 {
+		return errors.New("description exceeds 1024 bytes")
+	}
+	return nil
+}
+
+func validateEventPackageModule(item EventPackageModule) error {
+	if err := validateDirectorModuleHeader(item.ID, item.Name, "event package"); err != nil {
+		return err
 	}
 	for index, event := range item.Events {
 		if len([]rune(event.DescriptionMarkdown)) > MaxEventCardDescriptionChars {
-			return fmt.Errorf("events[%d].description_markdown 超过 %d 字符 / exceeds %d characters", index, MaxEventCardDescriptionChars, MaxEventCardDescriptionChars)
+			return fmt.Errorf("events[%d].description_markdown exceeds %d characters", index, MaxEventCardDescriptionChars)
 		}
 	}
 	return nil
 }
 
-func validateDirectorModuleWriteBounds(name, description string) error {
-	if len([]byte(strings.TrimSpace(name))) > 256 {
-		return errors.New("name 超过 256 字节 / exceeds 256 bytes")
-	}
-	if len([]byte(strings.TrimSpace(description))) > 1024 {
-		return errors.New("description 超过 1024 字节 / exceeds 1024 bytes")
-	}
-	return nil
-}
-
 func validateRuleSystemModule(item RuleSystemModule) error {
-	if err := validateDirectorModuleID(item.ID, "TRPG 检定"); err != nil {
+	if err := validateDirectorModuleHeader(item.ID, item.Name, "rule system"); err != nil {
 		return err
 	}
-	if strings.TrimSpace(item.Name) == "" {
-		return errors.New("TRPG 检定名称不能为空")
-	}
 	if ruleChecksHaveStateBindings(item.TRPGSystem.RuleTemplates) && item.ActorStateID == "" {
-		return errors.New("配置 state_bindings 的 TRPG 检定必须绑定状态系统 actor_state_id")
+		return errors.New("rule system with state_bindings requires actor_state_id")
 	}
 	for _, check := range item.TRPGSystem.RuleTemplates {
 		if err := validateRuleCheck(check); err != nil {
@@ -932,231 +662,40 @@ func validateRuleSystemModule(item RuleSystemModule) error {
 }
 
 func validateActorStateModule(item ActorStateModule) error {
-	if err := validateDirectorModuleID(item.ID, "状态系统"); err != nil {
+	if err := validateDirectorModuleHeader(item.ID, item.Name, "actor state preset"); err != nil {
 		return err
 	}
-	if strings.TrimSpace(item.Name) == "" {
-		return errors.New("状态系统名称不能为空")
-	}
 	if len(item.ActorState.Templates) == 0 {
-		return errors.New("状态系统至少需要一个 actor 类型模板")
+		return errors.New("actor state preset requires at least one actor template")
 	}
 	if err := validateActorStateSystem(item.ActorState); err != nil {
 		return err
 	}
-	if err := validateActorTraitSystem(item.ActorState); err != nil {
-		return err
-	}
-	return nil
+	return validateActorTraitSystem(item.ActorState)
 }
 
-func parseEventPackageFile(path string) (EventPackageModule, error) {
-	document, err := eventPackageFileStore(path).Read(context.Background())
-	if err != nil {
-		return EventPackageModule{}, err
-	}
-	item := document.Value
-	item.Path = path
-	item.Revision = document.Revision
-	return item, nil
-}
-
-func parseRuleSystemFile(path string) (RuleSystemModule, error) {
-	document, err := ruleSystemFileStore(path).Read(context.Background())
-	if err != nil {
-		return RuleSystemModule{}, err
-	}
-	item := document.Value
-	item.Path = path
-	item.Revision = document.Revision
-	return item, nil
-}
-
-func parseActorStateFile(path string) (ActorStateModule, error) {
-	document, err := actorStateFileStore(path).Read(context.Background())
-	if err != nil {
-		return ActorStateModule{}, err
-	}
-	item := document.Value
-	item.Path = path
-	item.Revision = document.Revision
-	return item, nil
-}
-
-func writeEventPackageFile(path string, item EventPackageModule) error {
-	_, err := eventPackageFileStore(path).Replace(context.Background(), item)
-	return err
-}
-
-func writeRuleSystemFile(path string, item RuleSystemModule) error {
-	_, err := ruleSystemFileStore(path).Replace(context.Background(), item)
-	return err
-}
-
-func eventPackageFileStore(path string) revisionjson.Store[EventPackageModule] {
-	return revisionjson.NewStore(path, revisionjson.Codec[EventPackageModule]{
-		Decode: func(data []byte) (EventPackageModule, error) {
-			var item EventPackageModule
-			if err := json.Unmarshal(data, &item); err != nil {
-				return EventPackageModule{}, fmt.Errorf("解析事件包 JSON 失败: %w", err)
-			}
-			item = normalizeEventPackageModule(item)
-			return item, validateEventPackageModule(item)
-		},
-		Encode: func(item EventPackageModule) ([]byte, error) {
-			item = normalizeEventPackageModule(item)
-			if err := validateEventPackageModule(item); err != nil {
-				return nil, err
-			}
-			item.Path, item.Revision, item.Error = "", "", ""
-			item.Invalid, item.Custom = false, false
-			data, err := json.MarshalIndent(item, "", "  ")
-			return append(data, '\n'), err
-		},
-	})
-}
-
-func ruleSystemFileStore(path string) revisionjson.Store[RuleSystemModule] {
-	return revisionjson.NewStore(path, revisionjson.Codec[RuleSystemModule]{
-		Decode: func(data []byte) (RuleSystemModule, error) {
-			var item RuleSystemModule
-			if err := json.Unmarshal(data, &item); err != nil {
-				return RuleSystemModule{}, fmt.Errorf("解析 TRPG 检定 JSON 失败: %w", err)
-			}
-			item = normalizeRuleSystemModule(item)
-			return item, validateRuleSystemModule(item)
-		},
-		Encode: func(item RuleSystemModule) ([]byte, error) {
-			item = normalizeRuleSystemModule(item)
-			if err := validateRuleSystemModule(item); err != nil {
-				return nil, err
-			}
-			item.Path, item.Revision, item.Error = "", "", ""
-			item.Invalid, item.Custom = false, false
-			data, err := json.MarshalIndent(item, "", "  ")
-			return append(data, '\n'), err
-		},
-	})
-}
-
-func writeActorStateFile(path string, item ActorStateModule) error {
-	_, err := actorStateFileStore(path).Replace(context.Background(), item)
-	return err
-}
-
-func actorStateFileStore(path string) revisionjson.Store[ActorStateModule] {
-	return revisionjson.NewStore(path, revisionjson.Codec[ActorStateModule]{
-		Decode: func(data []byte) (ActorStateModule, error) {
-			var item ActorStateModule
-			if err := json.Unmarshal(data, &item); err != nil {
-				return ActorStateModule{}, fmt.Errorf("解析状态系统 JSON 失败: %w", err)
-			}
-			item = normalizeActorStateModule(item)
-			item.ActorState = attachBuiltinActorStateLegacyPaths(item.ID, item.ActorState)
-			return item, validateActorStateModule(item)
-		},
-		Encode: func(item ActorStateModule) ([]byte, error) {
-			item = normalizeActorStateModule(item)
-			if err := validateActorStateModule(item); err != nil {
-				return nil, err
-			}
-			item.Path, item.Revision, item.Error = "", "", ""
-			item.Invalid, item.Custom = false, false
-			data, err := json.MarshalIndent(item, "", "  ")
-			return append(data, '\n'), err
-		},
-	})
-}
-
-func normalizeDirectorModuleID(id string) string {
-	return NormalizeStoryDirectorID(id)
-}
+func normalizeDirectorModuleID(id string) string { return NormalizeStoryDirectorID(id) }
 
 func validateDirectorModuleID(id, label string) error {
 	if strings.TrimSpace(id) == "" {
-		return fmt.Errorf("%s ID 不能为空", label)
+		return fmt.Errorf("%s ID is required", label)
 	}
 	if id != normalizeDirectorModuleID(id) {
-		return fmt.Errorf("%s ID 只能包含小写字母、数字和连字符: %s", label, id)
+		return fmt.Errorf("%s ID may contain only lowercase letters, digits, and hyphens: %s", label, id)
 	}
 	return nil
 }
 
-func newDirectorModuleID(prefix string) string {
-	return fmt.Sprintf("%s-%d", prefix, time.Now().Unix())
-}
-
-func sortEventPackages(items []EventPackageModule) {
-	sort.Slice(items, func(i, j int) bool {
-		if items[i].Custom != items[j].Custom {
-			return !items[i].Custom
-		}
-		return items[i].ID < items[j].ID
-	})
-}
-
-func sortRuleSystems(items []RuleSystemModule) {
-	sort.Slice(items, func(i, j int) bool {
-		if items[i].Custom != items[j].Custom {
-			return !items[i].Custom
-		}
-		if !items[i].Custom {
-			leftRank := ruleSystemBuiltinSortRank(items[i].ID)
-			rightRank := ruleSystemBuiltinSortRank(items[j].ID)
-			if leftRank != rightRank {
-				return leftRank < rightRank
-			}
-		}
-		return items[i].ID < items[j].ID
-	})
-}
-
-func ruleSystemBuiltinSortRank(id string) int {
-	id = normalizeDirectorModuleID(id)
-	for index, item := range builtinRuleSystemModules() {
-		if item.ID == id {
-			return index
-		}
-	}
-	return len(builtinRuleSystemModules())
-}
-
-func sortActorStates(items []ActorStateModule) {
-	sort.Slice(items, func(i, j int) bool {
-		if items[i].Custom != items[j].Custom {
-			return !items[i].Custom
-		}
-		if !items[i].Custom {
-			leftRank := actorStateBuiltinSortRank(items[i].ID)
-			rightRank := actorStateBuiltinSortRank(items[j].ID)
-			if leftRank != rightRank {
-				return leftRank < rightRank
-			}
-		}
-		return items[i].ID < items[j].ID
-	})
-}
-
-func actorStateBuiltinSortRank(id string) int {
-	id = normalizeDirectorModuleID(id)
-	for index, item := range builtinActorStateModules() {
-		if item.ID == id {
-			return index
-		}
-	}
-	return len(builtinActorStateModules())
-}
+func newDirectorModuleID(prefix string) string { return fmt.Sprintf("%s-%d", prefix, time.Now().Unix()) }
 
 func normalizeEventPackageIDs(ids []string) []string {
 	out := make([]string, 0, len(ids))
 	seen := map[string]bool{}
 	for _, id := range ids {
-		id = normalizeDirectorModuleID(id)
-		if id == "" || seen[id] {
-			continue
+		if id = normalizeDirectorModuleID(id); id != "" && !seen[id] {
+			seen[id] = true
+			out = append(out, id)
 		}
-		seen[id] = true
-		out = append(out, id)
 	}
 	return out
 }
@@ -1178,14 +717,5 @@ func resolveEventPackages(novaDir string, ids []string) ([]EventPackage, []Story
 
 func tellerEventPackageFromModule(module EventPackageModule) EventPackage {
 	module = normalizeEventPackageModule(module)
-	return EventPackage{
-		ID:      module.ID,
-		Name:    module.Name,
-		Enabled: true,
-		Events:  module.Events,
-	}
-}
-
-func ruleSystemEmpty(trpg StoryDirectorTRPGSystem) bool {
-	return len(trpg.RuleTemplates) == 0
+	return EventPackage{ID: module.ID, Name: module.Name, Enabled: true, Events: module.Events}
 }

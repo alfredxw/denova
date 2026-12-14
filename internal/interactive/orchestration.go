@@ -5,25 +5,24 @@ import (
 	"encoding/binary"
 	"fmt"
 	mathrand "math/rand"
-	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 )
 
 const (
-	maxInteractiveTextBytes = 4000
-	maxInteractiveListItems = 24
-)
-
-const (
+	maxInteractiveTextBytes      = 4000
+	maxInteractiveListItems      = 24
 	turnCheckAllowedDifficulties = "very_easy/easy/normal/hard/very_hard"
 	turnCheckAllowedTemplates    = "dice_check"
 	turnCheckAllowedDice         = "1d20"
 	turnCheckAllowedRollModes    = "normal/advantage/disadvantage"
 )
 
-var diceExprPattern = regexp.MustCompile(`^\s*(\d*)d(\d+)\s*$`)
+var turnCheckD20DifficultyTargets = map[string]float64{
+	"very_easy": 2, "easy": 5, "normal": 10, "hard": 15, "very_hard": 20,
+}
 
 type DirectorEvent struct {
 	ID                      string   `json:"id,omitempty"`
@@ -85,7 +84,6 @@ type TurnCheckAdjudication struct {
 	StateRefs        []ActorStateRef `json:"state_refs,omitempty" jsonschema_description:"State fields directly used in adjudication. Each item uses actor_id and a field_id from the story's frozen schema."`
 }
 
-// ActorStateRef identifies one field without encoding it into a dotted path.
 type ActorStateRef struct {
 	ActorID string `json:"actor_id" jsonschema_description:"Actor ID."`
 	FieldID string `json:"field_id" jsonschema_description:"State name/ID from the story's frozen schema."`
@@ -192,9 +190,6 @@ type RuleResolutionToolOutput struct {
 	StateChanges        []TurnStateChange `json:"state_changes,omitempty"`
 }
 
-// RuleResolutionModelOutput contains only the ruling the Game Agent must
-// follow. Roll math stays in the creator-facing audit projection so hidden
-// story tuning cannot be reconstructed from model-visible tool results.
 type RuleResolutionModelOutput struct {
 	ResolutionID      string             `json:"resolution_id"`
 	Outcome           string             `json:"outcome"`
@@ -219,131 +214,102 @@ type TerminalOutcome struct {
 	RestartSuggestions    []string `json:"restart_suggestions,omitempty"`
 }
 
-func normalizeRuleResolutionPointer(resolution *RuleResolution) *RuleResolution {
-	if resolution == nil {
+func normalizeRuleResolutionPointer(r *RuleResolution) *RuleResolution {
+	if r == nil {
 		return nil
 	}
-	normalized := *resolution
-	normalized.Request = NormalizeTurnCheckRequest(normalized.Request)
-	normalized.Result.BonusDetails = normalizeTurnCheckBonuses(normalized.Result.BonusDetails)
-	normalized.Result.StateChanges = normalizeTurnStateChanges(normalized.Result.StateChanges)
-	normalized.StateConsumption = normalizeRuleStateConsumptionPointer(normalized.StateConsumption)
-	normalized.StateBinding = normalizeRuleStateBindingAuditPointer(normalized.StateBinding)
-	normalized.RuleConstraints = normalizeStringListLimit(normalized.RuleConstraints, maxInteractiveListItems)
-	return &normalized
+	n := *r
+	n.Request = NormalizeTurnCheckRequest(n.Request)
+	n.Result.BonusDetails = normalizeTurnCheckBonuses(n.Result.BonusDetails)
+	n.Result.StateChanges = normalizeTurnStateChanges(n.Result.StateChanges)
+	n.StateConsumption = normalizeRuleStateConsumptionPointer(n.StateConsumption)
+	n.StateBinding = normalizeRuleStateBindingAuditPointer(n.StateBinding)
+	n.RuleConstraints = normalizeStringListLimit(n.RuleConstraints, maxInteractiveListItems)
+	return &n
 }
 
-func normalizeTerminalOutcomePointer(outcome *TerminalOutcome) *TerminalOutcome {
-	if outcome == nil || !outcome.Terminal {
+func normalizeTerminalOutcomePointer(o *TerminalOutcome) *TerminalOutcome {
+	if o == nil || !o.Terminal {
 		return nil
 	}
-	normalized := *outcome
-	normalized.Type = trimBytes(normalized.Type, 128)
-	normalized.Reason = trimBytes(normalized.Reason, maxInteractiveTextBytes)
-	normalized.FinalNarrativeSummary = trimBytes(normalized.FinalNarrativeSummary, maxInteractiveTextBytes)
-	normalized.CausedByTurnID = trimBytes(normalized.CausedByTurnID, 128)
-	normalized.RuleResolutionID = trimBytes(normalized.RuleResolutionID, 128)
-	normalized.RestartSuggestions = normalizeStringListLimit(normalized.RestartSuggestions, 5)
-	if len(normalized.RestartSuggestions) == 0 {
-		normalized.RestartSuggestions = DefaultTerminalRestartSuggestions()
+	n := *o
+	n.Type, n.Reason, n.FinalNarrativeSummary = trimBytes(n.Type, 128), trimBytes(n.Reason, maxInteractiveTextBytes), trimBytes(n.FinalNarrativeSummary, maxInteractiveTextBytes)
+	n.CausedByTurnID, n.RuleResolutionID = trimBytes(n.CausedByTurnID, 128), trimBytes(n.RuleResolutionID, 128)
+	n.RestartSuggestions = normalizeStringListLimit(n.RestartSuggestions, 5)
+	if len(n.RestartSuggestions) == 0 {
+		n.RestartSuggestions = DefaultTerminalRestartSuggestions()
 	}
-	return &normalized
+	return &n
 }
 
 func DefaultTerminalRestartSuggestions() []string {
-	return []string{
-		"从上一安全回合创建新分支，改用更稳妥的行动。",
-		"从关键选择前创建新分支，先收集情报、资源或盟友。",
-	}
+	return []string{"从上一安全回合创建新分支，改用更稳妥的行动。", "从关键选择前创建新分支，先收集情报、资源或盟友。"}
 }
 
 func NormalizeTurnCheckRequest(req TurnCheckRequest) TurnCheckRequest {
-	req.Action = trimBytes(req.Action, maxInteractiveTextBytes)
-	req.Intent = trimBytes(req.Intent, maxInteractiveTextBytes)
-	req.Challenge = trimBytes(req.Challenge, maxInteractiveTextBytes)
-	req.Cost = trimBytes(req.Cost, maxInteractiveTextBytes)
-	req.State = trimBytes(req.State, maxInteractiveTextBytes)
-	req.Adjudication = normalizeTurnCheckAdjudication(req.Adjudication)
-	req.Rule.Template = normalizeTurnCheckTemplate(req.Rule.Template)
-	req.Rule.TemplateID = trimBytes(req.Rule.TemplateID, 128)
-	req.Rule.Label = trimBytes(req.Rule.Label, 256)
-	req.Rule.FailurePolicy = normalizeRuleCheckFailurePolicyOptional(req.Rule.FailurePolicy)
-	req.Rule.RollMode = normalizeTurnCheckRollMode(req.Rule.RollMode)
-	req.Rule.BindingID = normalizeInteractiveID(req.Rule.BindingID)
-	req.Rule.ActorID = normalizeStatePanelActorID(req.Rule.ActorID)
-	req.Rule.TargetActorID = normalizeStatePanelActorID(req.Rule.TargetActorID)
-	req.Difficulty = normalizeTurnCheckDifficulty(req.Difficulty)
+	req.Action, req.Intent = trimBytes(req.Action, maxInteractiveTextBytes), trimBytes(req.Intent, maxInteractiveTextBytes)
+	req.Challenge, req.Cost, req.State = trimBytes(req.Challenge, maxInteractiveTextBytes), trimBytes(req.Cost, maxInteractiveTextBytes), trimBytes(req.State, maxInteractiveTextBytes)
+	req.Adjudication = TurnCheckAdjudication{
+		Reason: trimBytes(req.Adjudication.Reason, maxInteractiveTextBytes), Stakes: trimBytes(req.Adjudication.Stakes, maxInteractiveTextBytes),
+		DifficultyReason: trimBytes(req.Adjudication.DifficultyReason, maxInteractiveTextBytes), RollModeReason: trimBytes(req.Adjudication.RollModeReason, maxInteractiveTextBytes),
+		StateRefs: normalizeActorStateRefs(req.Adjudication.StateRefs),
+	}
+	req.Rule.Template = firstNonEmptyString(normalizeTurnCheckEnumToken(req.Rule.Template), "dice_check")
+	req.Rule.TemplateID, req.Rule.Label = trimBytes(req.Rule.TemplateID, 128), trimBytes(req.Rule.Label, 256)
+	if strings.TrimSpace(req.Rule.FailurePolicy) != "" {
+		req.Rule.FailurePolicy = normalizeTurnCheckEnumToken(req.Rule.FailurePolicy)
+	}
+	req.Rule.RollMode = firstNonEmptyString(normalizeTurnCheckEnumToken(req.Rule.RollMode), "normal")
+	req.Rule.BindingID, req.Rule.ActorID, req.Rule.TargetActorID = normalizeInteractiveID(req.Rule.BindingID), normalizeStatePanelActorID(req.Rule.ActorID), normalizeStatePanelActorID(req.Rule.TargetActorID)
+	req.Difficulty = firstNonEmptyString(normalizeTurnCheckEnumToken(req.Difficulty), "normal")
 	req.Bonuses = normalizeTurnCheckBonuses(req.Bonuses)
-	req.Outcomes.CriticalSuccess = normalizeTurnCheckOutcome(req.Outcomes.CriticalSuccess)
-	req.Outcomes.Success = normalizeTurnCheckOutcome(req.Outcomes.Success)
-	req.Outcomes.Failure = normalizeTurnCheckOutcome(req.Outcomes.Failure)
-	req.Outcomes.CriticalFailure = normalizeTurnCheckOutcome(req.Outcomes.CriticalFailure)
+	normOut := func(o TurnCheckOutcome) TurnCheckOutcome {
+		return TurnCheckOutcome{Result: trimBytes(o.Result, maxInteractiveTextBytes), StateChanges: normalizeTurnStateChanges(o.StateChanges)}
+	}
+	req.Outcomes = TurnCheckOutcomes{
+		CriticalSuccess: normOut(req.Outcomes.CriticalSuccess), Success: normOut(req.Outcomes.Success),
+		Failure: normOut(req.Outcomes.Failure), CriticalFailure: normOut(req.Outcomes.CriticalFailure),
+	}
 	return req
 }
 
 func ValidateTurnCheckRequest(req TurnCheckRequest) error {
-	if strings.TrimSpace(req.Action) == "" {
-		return fmt.Errorf("prepare_interactive_turn 缺少 action")
+	for _, f := range []struct{ name, val string }{{"action", req.Action}, {"intent", req.Intent}, {"challenge", req.Challenge}, {"cost", req.Cost}, {"state", req.State}} {
+		if strings.TrimSpace(f.val) == "" {
+			return fmt.Errorf("prepare_interactive_turn is missing %s", f.name)
+		}
 	}
-	if strings.TrimSpace(req.Intent) == "" {
-		return fmt.Errorf("prepare_interactive_turn 缺少 intent")
-	}
-	if strings.TrimSpace(req.Challenge) == "" {
-		return fmt.Errorf("prepare_interactive_turn 缺少 challenge")
-	}
-	if strings.TrimSpace(req.Cost) == "" {
-		return fmt.Errorf("prepare_interactive_turn 缺少 cost")
-	}
-	if strings.TrimSpace(req.State) == "" {
-		return fmt.Errorf("prepare_interactive_turn 缺少 state")
-	}
-	if req.Rule.Template != "" && normalizeTurnCheckTemplate(req.Rule.Template) != "dice_check" {
-		return fmt.Errorf("prepare_interactive_turn rule.template 无效: %s，合法值: %s", req.Rule.Template, turnCheckAllowedTemplates)
+	if req.Rule.Template != "" && normalizeTurnCheckEnumToken(req.Rule.Template) != "dice_check" {
+		return fmt.Errorf("prepare_interactive_turn invalid rule.template: %s (allowed: %s)", req.Rule.Template, turnCheckAllowedTemplates)
 	}
 	if req.Rule.FailurePolicy != "" && !validRuleCheckFailurePolicy(req.Rule.FailurePolicy) {
-		return fmt.Errorf("prepare_interactive_turn rule.failure_policy 无效: %s", req.Rule.FailurePolicy)
+		return fmt.Errorf("prepare_interactive_turn invalid rule.failure_policy: %s", req.Rule.FailurePolicy)
 	}
-	if _, ok := turnCheckDifficultyTarget(req.Difficulty); !ok {
-		return fmt.Errorf("prepare_interactive_turn difficulty 无效: %s，合法值: %s", req.Difficulty, turnCheckAllowedDifficulties)
+	if _, ok := turnCheckD20DifficultyTargets[firstNonEmptyString(normalizeTurnCheckEnumToken(req.Difficulty), "normal")]; !ok {
+		return fmt.Errorf("prepare_interactive_turn invalid difficulty: %s (allowed: %s)", req.Difficulty, turnCheckAllowedDifficulties)
 	}
-	for name, outcome := range map[string]TurnCheckOutcome{
-		"critical_success": req.Outcomes.CriticalSuccess,
-		"success":          req.Outcomes.Success,
-		"failure":          req.Outcomes.Failure,
-		"critical_failure": req.Outcomes.CriticalFailure,
+	for name, o := range map[string]TurnCheckOutcome{
+		"critical_success": req.Outcomes.CriticalSuccess, "success": req.Outcomes.Success,
+		"failure": req.Outcomes.Failure, "critical_failure": req.Outcomes.CriticalFailure,
 	} {
-		if strings.TrimSpace(outcome.Result) == "" {
-			return fmt.Errorf("prepare_interactive_turn outcomes.%s 缺少 result", name)
+		if strings.TrimSpace(o.Result) == "" {
+			return fmt.Errorf("prepare_interactive_turn outcomes.%s is missing result", name)
 		}
-		for _, change := range outcome.StateChanges {
-			if change.ActorID == "" || change.FieldID == "" {
-				return fmt.Errorf("prepare_interactive_turn outcomes.%s.state_changes 必须提供 actor_id 和 field_id", name)
+		for _, ch := range o.StateChanges {
+			if ch.ActorID == "" || ch.FieldID == "" {
+				return fmt.Errorf("prepare_interactive_turn outcomes.%s.state_changes requires actor_id and field_id", name)
 			}
 		}
 	}
 	return nil
 }
 
-func ResolveTurnRules(storyID, branchID string, state map[string]any, req TurnCheckRequest) (RuleResolution, error) {
-	return resolveTurnRulesWithSeed(storyID, branchID, state, req, 0)
-}
-
-func resolveTurnRulesWithSeed(storyID, branchID string, state map[string]any, req TurnCheckRequest, seed int64) (RuleResolution, error) {
-	return resolveTurnRulesWithSeedAndDirector(storyID, branchID, state, StoryDirector{}, req, seed)
-}
-
-func ResolveTurnRulesWithDirector(storyID, branchID string, state map[string]any, director StoryDirector, req TurnCheckRequest) (RuleResolution, error) {
-	return resolveTurnRulesWithSeedAndDirector(storyID, branchID, state, director, req, 0)
-}
-
-// ResolveTurnRulesWithStorySettings applies story-owned tuning after the Game
-// Agent proposes a fictional difficulty and before the deterministic roll.
 func ResolveTurnRulesWithStorySettings(storyID, branchID string, state map[string]any, director StoryDirector, settings StoryCheckSettings, req TurnCheckRequest) (RuleResolution, error) {
 	return resolveTurnRulesWithSeedAndDirectorAndSettings(storyID, branchID, state, director, settings, req, 0)
 }
 
-func resolveTurnRulesWithSeedAndDirector(storyID, branchID string, state map[string]any, director StoryDirector, req TurnCheckRequest, seed int64) (RuleResolution, error) {
-	return resolveTurnRulesWithSeedAndDirectorAndSettings(storyID, branchID, state, director, StoryCheckSettings{}, req, seed)
+func resolveTurnRulesWithSeed(storyID, branchID string, state map[string]any, req TurnCheckRequest, seed int64) (RuleResolution, error) {
+	return resolveTurnRulesWithSeedAndDirectorAndSettings(storyID, branchID, state, StoryDirector{}, StoryCheckSettings{}, req, seed)
 }
 
 func resolveTurnRulesWithSeedAndDirectorAndSettings(storyID, branchID string, state map[string]any, director StoryDirector, settings StoryCheckSettings, req TurnCheckRequest, seed int64) (RuleResolution, error) {
@@ -351,8 +317,7 @@ func resolveTurnRulesWithSeedAndDirectorAndSettings(storyID, branchID string, st
 	if err := ValidateTurnCheckRequest(req); err != nil {
 		return RuleResolution{}, err
 	}
-	settings = normalizeStoryCheckSettings(settings)
-	director = normalizeStoryDirector(director)
+	settings, director = normalizeStoryCheckSettings(settings), normalizeStoryDirector(director)
 	templateModifier, err := applyTurnCheckTemplate(&req, director.TRPGSystem.RuleTemplates)
 	if err != nil {
 		return RuleResolution{}, err
@@ -362,95 +327,56 @@ func resolveTurnRulesWithSeedAndDirectorAndSettings(storyID, branchID string, st
 		return RuleResolution{}, err
 	}
 	if seed == 0 {
-		seed = newRuleSeed(storyID, branchID, req.Action, req.Challenge)
+		seed = newRuleSeed()
 	}
-	const dice = "1d20"
-	rolls, keptRoll, err := rollTurnCheck(seed, dice, req.Rule.RollMode)
+	rolls, keptRoll, err := rollTurnCheck(seed, req.Rule.RollMode)
 	if err != nil {
 		return RuleResolution{}, err
 	}
-	manualBonusTotal := turnCheckBonusTotal(req.Bonuses)
-	advantageTotal := 0.0
-	resistanceTotal := 0.0
+	manualBonus, advTotal, resTotal := 0.0, 0.0, 0.0
+	for _, b := range req.Bonuses {
+		manualBonus += b.Value
+	}
 	bonusDetails := append([]TurnCheckBonus(nil), req.Bonuses...)
 	if bindingAudit != nil {
-		advantageTotal = bindingAudit.BindingBonusTotal
-		resistanceTotal = bindingAudit.BindingResistanceTotal
-		bindingAudit.ManualBonusTotal = manualBonusTotal
+		advTotal, resTotal = bindingAudit.BindingBonusTotal, bindingAudit.BindingResistanceTotal
+		bindingAudit.ManualBonusTotal = manualBonus
 		bonusDetails = append(bonusDetails, bindingAudit.BonusDetails...)
 	}
-	bonusTotal := manualBonusTotal + advantageTotal
-	requestedDifficulty := req.Difficulty
-	effectiveDifficulty := storyCheckDifficulty(requestedDifficulty, settings.DifficultyShift)
-	baseTarget, _ := turnCheckDifficultyTarget(effectiveDifficulty)
+	bonusTotal := manualBonus + advTotal
+	reqDiff, effDiff := req.Difficulty, storyCheckDifficulty(req.Difficulty, settings.DifficultyShift)
+	baseTarget := turnCheckD20DifficultyTargets[effDiff]
 	if settings.RollModifier != 0 {
 		bonusTotal += float64(settings.RollModifier)
-		bonusDetails = append(bonusDetails, TurnCheckBonus{
-			Kind: "story", Reason: "Story-wide roll modifier.", Value: float64(settings.RollModifier),
-		})
+		bonusDetails = append(bonusDetails, TurnCheckBonus{Kind: "story", Reason: "Story-wide roll modifier.", Value: float64(settings.RollModifier)})
 	}
-	target := turnCheckTarget(baseTarget, templateModifier+resistanceTotal)
-	total := turnCheckTotal(keptRoll, bonusTotal)
+	target, total := baseTarget+templateModifier+resTotal, float64(keptRoll)+bonusTotal
 	outcomeName := resolveTurnCheckOutcome(keptRoll, total, target)
 	outcome := req.outcomeByName(outcomeName)
-	resultStateChanges := normalizeTurnStateChanges(outcome.StateChanges)
+	stateChanges := normalizeTurnStateChanges(outcome.StateChanges)
 	if bindingAudit != nil {
 		configured, warnings, err := computeBindingOutcomeStateChanges(state, director.ActorState, bindingAudit, outcomeName)
 		if err != nil {
 			return RuleResolution{}, err
 		}
 		bindingAudit.ComputedStateChanges = configured
-		bindingAudit.ManualStateChanges = append([]TurnStateChange(nil), resultStateChanges...)
-		bindingAudit.Warnings = append(bindingAudit.Warnings, warnings...)
-		resultStateChanges = mergeBindingStateChanges(configured, resultStateChanges)
-		bindingAudit.Warnings = append(bindingAudit.Warnings, duplicateStateChangeWarnings(configured, outcome.StateChanges)...)
+		bindingAudit.ManualStateChanges = append([]TurnStateChange(nil), stateChanges...)
+		bindingAudit.Warnings = append(append(bindingAudit.Warnings, warnings...), duplicateStateChangeWarnings(configured, outcome.StateChanges)...)
+		stateChanges = mergeBindingStateChanges(configured, stateChanges)
 	}
-	constraint := turnCheckConstraint(firstNonEmptyString(req.Challenge, req.Action), dice, outcomeName, total, target)
-	result := RuleResult{
-		ID:                  "check_1",
-		Label:               firstNonEmptyString(req.Rule.Label, req.Challenge, req.Action),
-		Kind:                "dice_check",
-		Mode:                turnCheckMode(),
-		Dice:                dice,
-		Rolls:               rolls,
-		RollTotal:           float64(keptRoll),
-		Modifier:            templateModifier + resistanceTotal,
-		Difficulty:          target,
-		Total:               total,
-		Outcome:             outcomeName,
-		Seed:                seed,
-		Constraints:         []string{constraint},
-		RollMode:            req.Rule.RollMode,
-		KeptRoll:            float64(keptRoll),
-		BonusTotal:          bonusTotal,
-		BonusDetails:        bonusDetails,
-		BaseTarget:          baseTarget,
-		Target:              target,
-		RequestedDifficulty: requestedDifficulty,
-		EffectiveDifficulty: effectiveDifficulty,
-		DifficultyShift:     settings.DifficultyShift,
-		StoryRollModifier:   settings.RollModifier,
-		Result:              outcome.Result,
-		StateChanges:        resultStateChanges,
-	}
-	resolution := RuleResolution{
-		ID:              newID("rr"),
-		Request:         req,
-		Result:          result,
-		StateBinding:    bindingAudit,
-		RuleConstraints: []string{constraint},
-		CreatedAt:       time.Now().UTC().Format(time.RFC3339Nano),
-		Seed:            seed,
-	}
-	return resolution, nil
-}
-
-var turnCheckD20DifficultyTargets = map[string]float64{
-	"very_easy": 2,
-	"easy":      5,
-	"normal":    10,
-	"hard":      15,
-	"very_hard": 20,
+	constraint := fmt.Sprintf("%s：%s，总值 %.0f / 目标 %.0f。", firstNonEmptyString(req.Challenge, req.Action), turnCheckOutcomeText(outcomeName), total, target)
+	return RuleResolution{
+		ID: newID("rr"), Request: req, StateBinding: bindingAudit, RuleConstraints: []string{constraint},
+		CreatedAt: time.Now().UTC().Format(time.RFC3339Nano), Seed: seed,
+		Result: RuleResult{
+			ID: "check_1", Label: firstNonEmptyString(req.Rule.Label, req.Challenge, req.Action), Kind: "dice_check", Mode: "d20_dc",
+			Dice: "1d20", Rolls: rolls, RollTotal: float64(keptRoll), Modifier: templateModifier + resTotal, Difficulty: target, Total: total,
+			Outcome: outcomeName, Seed: seed, Constraints: []string{constraint}, RollMode: req.Rule.RollMode, KeptRoll: float64(keptRoll),
+			BonusTotal: bonusTotal, BonusDetails: bonusDetails, BaseTarget: baseTarget, Target: target,
+			RequestedDifficulty: reqDiff, EffectiveDifficulty: effDiff, DifficultyShift: settings.DifficultyShift,
+			StoryRollModifier: settings.RollModifier, Result: outcome.Result, StateChanges: stateChanges,
+		},
+	}, nil
 }
 
 func (req TurnCheckRequest) outcomeByName(name string) TurnCheckOutcome {
@@ -466,42 +392,23 @@ func (req TurnCheckRequest) outcomeByName(name string) TurnCheckOutcome {
 	}
 }
 
-func (resolution RuleResolution) ToolOutput() RuleResolutionToolOutput {
-	keptRoll := int(resolution.Result.KeptRoll)
-	if keptRoll == 0 {
-		keptRoll = int(resolution.Result.RollTotal)
+func (r RuleResolution) ToolOutput() RuleResolutionToolOutput {
+	kept := int(r.Result.KeptRoll)
+	if kept == 0 {
+		kept = int(r.Result.RollTotal)
 	}
 	return RuleResolutionToolOutput{
-		ResolutionID:        resolution.ID,
-		Label:               resolution.Result.Label,
-		Dice:                firstNonEmptyString(resolution.Result.Dice, "1d20"),
-		RollMode:            firstNonEmptyString(resolution.Result.RollMode, "normal"),
-		Rolls:               append([]int(nil), resolution.Result.Rolls...),
-		KeptRoll:            keptRoll,
-		BonusTotal:          resolution.Result.BonusTotal,
-		BonusDetails:        append([]TurnCheckBonus(nil), resolution.Result.BonusDetails...),
-		BaseTarget:          resolution.Result.BaseTarget,
-		Total:               resolution.Result.Total,
-		Difficulty:          firstNonEmptyString(resolution.Result.EffectiveDifficulty, resolution.Request.Difficulty),
-		RequestedDifficulty: resolution.Result.RequestedDifficulty,
-		DifficultyShift:     resolution.Result.DifficultyShift,
-		Target:              resolution.Result.Target,
-		Outcome:             resolution.Result.Outcome,
-		Result:              resolution.Result.Result,
-		Cost:                resolution.Request.Cost,
-		Stakes:              resolution.Request.Adjudication.Stakes,
-		StateChanges:        append([]TurnStateChange(nil), resolution.Result.StateChanges...),
+		ResolutionID: r.ID, Label: r.Result.Label, Dice: firstNonEmptyString(r.Result.Dice, "1d20"), RollMode: firstNonEmptyString(r.Result.RollMode, "normal"),
+		Rolls: append([]int(nil), r.Result.Rolls...), KeptRoll: kept, BonusTotal: r.Result.BonusTotal, BonusDetails: append([]TurnCheckBonus(nil), r.Result.BonusDetails...),
+		BaseTarget: r.Result.BaseTarget, Total: r.Result.Total, Difficulty: firstNonEmptyString(r.Result.EffectiveDifficulty, r.Request.Difficulty),
+		RequestedDifficulty: r.Result.RequestedDifficulty, DifficultyShift: r.Result.DifficultyShift, Target: r.Result.Target,
+		Outcome: r.Result.Outcome, Result: r.Result.Result, Cost: r.Request.Cost, Stakes: r.Request.Adjudication.Stakes,
+		StateChanges: append([]TurnStateChange(nil), r.Result.StateChanges...),
 	}
 }
 
-func (resolution RuleResolution) ModelToolOutput() RuleResolutionModelOutput {
-	return RuleResolutionModelOutput{
-		ResolutionID:      resolution.ID,
-		Outcome:           resolution.Result.Outcome,
-		Result:            resolution.Result.Result,
-		StateChanges:      append([]TurnStateChange(nil), resolution.Result.StateChanges...),
-		TerminalCandidate: resolution.TerminalCandidate,
-	}
+func (r RuleResolution) ModelToolOutput() RuleResolutionModelOutput {
+	return RuleResolutionModelOutput{ResolutionID: r.ID, Outcome: r.Result.Outcome, Result: r.Result.Result, StateChanges: append([]TurnStateChange(nil), r.Result.StateChanges...), TerminalCandidate: r.TerminalCandidate}
 }
 
 func applyTurnCheckTemplate(req *TurnCheckRequest, checks []RuleCheck) (float64, error) {
@@ -509,234 +416,105 @@ func applyTurnCheckTemplate(req *TurnCheckRequest, checks []RuleCheck) (float64,
 		return 0, nil
 	}
 	if len(checks) == 1 {
-		// A sole active template is unambiguous even when the Agent omits or
-		// mistypes its ID, so resolve it without an expensive tool retry.
-		check := checks[0]
-		req.Rule.TemplateID = check.ID
-		req.Rule.Label = check.Label
-		req.Rule.FailurePolicy = check.FailurePolicy
-		return check.Modifier, nil
+		req.Rule.TemplateID, req.Rule.Label, req.Rule.FailurePolicy = checks[0].ID, checks[0].Label, checks[0].FailurePolicy
+		return checks[0].Modifier, nil
 	}
-	for _, check := range checks {
-		if check.ID != req.Rule.TemplateID {
-			continue
+	ids := make([]string, 0, len(checks))
+	for _, c := range checks {
+		if c.ID == req.Rule.TemplateID {
+			req.Rule.Label, req.Rule.FailurePolicy = c.Label, c.FailurePolicy
+			return c.Modifier, nil
 		}
-		// Template-owned values are authoritative. The Agent supplies the ID
-		// and cannot override the fixed modifier or its audit metadata.
-		req.Rule.Label = check.Label
-		req.Rule.FailurePolicy = check.FailurePolicy
-		return check.Modifier, nil
+		ids = append(ids, c.ID)
 	}
-	available := make([]string, 0, len(checks))
-	for _, check := range checks {
-		available = append(available, check.ID)
-	}
-	return 0, fmt.Errorf("prepare_interactive_turn rule.template_id must match one of: %s", strings.Join(available, ", "))
-}
-
-func normalizeTurnCheckOutcome(outcome TurnCheckOutcome) TurnCheckOutcome {
-	outcome.Result = trimBytes(outcome.Result, maxInteractiveTextBytes)
-	outcome.StateChanges = normalizeTurnStateChanges(outcome.StateChanges)
-	return outcome
-}
-
-func normalizeTurnCheckAdjudication(value TurnCheckAdjudication) TurnCheckAdjudication {
-	value.Reason = trimBytes(value.Reason, maxInteractiveTextBytes)
-	value.Stakes = trimBytes(value.Stakes, maxInteractiveTextBytes)
-	value.DifficultyReason = trimBytes(value.DifficultyReason, maxInteractiveTextBytes)
-	value.RollModeReason = trimBytes(value.RollModeReason, maxInteractiveTextBytes)
-	value.StateRefs = normalizeActorStateRefs(value.StateRefs)
-	return value
+	return 0, fmt.Errorf("prepare_interactive_turn rule.template_id must match one of: %s", strings.Join(ids, ", "))
 }
 
 func normalizeTurnCheckBonuses(values []TurnCheckBonus) []TurnCheckBonus {
-	if len(values) > maxInteractiveListItems {
-		values = values[:maxInteractiveListItems]
-	}
-	out := make([]TurnCheckBonus, 0, len(values))
-	for _, value := range values {
-		value.Kind = normalizeTurnCheckEnumToken(value.Kind)
-		value.ActorID = normalizeStatePanelActorID(value.ActorID)
-		value.FieldID = normalizeActorStateFieldName(value.FieldID)
-		value.Reason = trimBytes(value.Reason, 512)
-		out = append(out, value)
-	}
-	if len(out) == 0 {
+	if len(values) == 0 {
 		return nil
+	}
+	out := make([]TurnCheckBonus, 0, min(len(values), maxInteractiveListItems))
+	for _, v := range values[:min(len(values), maxInteractiveListItems)] {
+		v.Kind, v.ActorID, v.FieldID, v.Reason = normalizeTurnCheckEnumToken(v.Kind), normalizeStatePanelActorID(v.ActorID), normalizeActorStateFieldName(v.FieldID), trimBytes(v.Reason, 512)
+		out = append(out, v)
 	}
 	return out
 }
 
 func normalizeTurnStateChanges(values []TurnStateChange) []TurnStateChange {
-	if len(values) > maxInteractiveListItems {
-		values = values[:maxInteractiveListItems]
-	}
-	out := make([]TurnStateChange, 0, len(values))
-	for _, value := range values {
-		value.ActorID = normalizeStatePanelActorID(value.ActorID)
-		value.FieldID = normalizeActorStateFieldName(value.FieldID)
-		value.Reason = trimBytes(value.Reason, 512)
-		out = append(out, value)
-	}
-	if len(out) == 0 {
+	if len(values) == 0 {
 		return nil
+	}
+	out := make([]TurnStateChange, 0, min(len(values), maxInteractiveListItems))
+	for _, v := range values[:min(len(values), maxInteractiveListItems)] {
+		v.ActorID, v.FieldID, v.Reason = normalizeStatePanelActorID(v.ActorID), normalizeActorStateFieldName(v.FieldID), trimBytes(v.Reason, 512)
+		out = append(out, v)
 	}
 	return out
 }
 
 func normalizeActorStateRefs(values []ActorStateRef) []ActorStateRef {
-	if len(values) > maxInteractiveListItems {
-		values = values[:maxInteractiveListItems]
-	}
-	out := make([]ActorStateRef, 0, len(values))
+	var out []ActorStateRef
 	seen := map[string]bool{}
-	for _, value := range values {
-		value.ActorID = normalizeStatePanelActorID(value.ActorID)
-		value.FieldID = normalizeActorStateFieldName(value.FieldID)
-		key := value.ActorID + "\x00" + actorStateFieldNameKey(value.FieldID)
-		if value.ActorID == "" || value.FieldID == "" || seen[key] {
-			continue
+	for _, v := range values[:min(len(values), maxInteractiveListItems)] {
+		v.ActorID, v.FieldID = normalizeStatePanelActorID(v.ActorID), normalizeActorStateFieldName(v.FieldID)
+		key := v.ActorID + "\x00" + actorStateFieldNameKey(v.FieldID)
+		if v.ActorID != "" && v.FieldID != "" && !seen[key] {
+			seen[key] = true
+			out = append(out, v)
 		}
-		seen[key] = true
-		out = append(out, value)
-	}
-	if len(out) == 0 {
-		return nil
 	}
 	return out
 }
 
-func normalizeTurnCheckRollMode(value string) string {
-	switch normalizeTurnCheckEnumToken(value) {
-	case "", "normal":
-		return "normal"
-	case "advantage", "disadvantage":
-		return normalizeTurnCheckEnumToken(value)
-	default:
-		return normalizeTurnCheckEnumToken(value)
-	}
+func turnCheckDifficultyTarget(difficulty string) (float64, bool) {
+	t, ok := turnCheckD20DifficultyTargets[normalizeTurnCheckDifficulty(difficulty)]
+	return t, ok
 }
 
 func normalizeTurnCheckDifficulty(value string) string {
-	switch normalizeTurnCheckEnumToken(value) {
-	case "", "normal":
-		return "normal"
-	case "very_easy", "easy", "hard", "very_hard":
-		return normalizeTurnCheckEnumToken(value)
-	default:
-		return normalizeTurnCheckEnumToken(value)
-	}
-}
-
-func normalizeTurnCheckTemplate(value string) string {
-	switch normalizeTurnCheckEnumToken(value) {
-	case "", "dice_check":
-		return "dice_check"
-	default:
-		return normalizeTurnCheckEnumToken(value)
-	}
-}
-
-func normalizeTurnCheckDice(value string) string {
-	value = strings.ToLower(strings.TrimSpace(value))
-	switch value {
-	case "", "1d20":
-		return "1d20"
-	default:
-		return value
-	}
-}
-
-func validTurnCheckDice(value string) bool {
-	switch normalizeTurnCheckDice(value) {
-	case "1d20":
-		return true
-	default:
-		return false
-	}
+	return firstNonEmptyString(normalizeTurnCheckEnumToken(value), "normal")
 }
 
 func normalizeTurnCheckEnumToken(value string) string {
-	value = strings.ToLower(strings.TrimSpace(value))
-	value = strings.ReplaceAll(value, "-", " ")
-	return strings.Join(strings.Fields(value), "_")
+	return strings.Join(strings.Fields(strings.ReplaceAll(strings.ToLower(strings.TrimSpace(value)), "-", " ")), "_")
 }
 
-func rollTurnCheck(seed int64, dice string, rollMode string) ([]int, int, error) {
-	count := 1
-	switch normalizeTurnCheckRollMode(rollMode) {
+func rollTurnCheck(seed int64, rollMode string) ([]int, int, error) {
+	mode, count := firstNonEmptyString(normalizeTurnCheckEnumToken(rollMode), "normal"), 1
+	switch mode {
 	case "normal":
-		count = 1
 	case "advantage", "disadvantage":
 		count = 2
 	default:
-		return nil, 0, fmt.Errorf("prepare_interactive_turn rule.roll_mode 无效: %s，合法值: %s", rollMode, turnCheckAllowedRollModes)
+		return nil, 0, fmt.Errorf("prepare_interactive_turn invalid rule.roll_mode: %s (allowed: %s)", rollMode, turnCheckAllowedRollModes)
 	}
-	sides := 20
-	rolls, _, err := rollDice(seed, fmt.Sprintf("%dd%d", count, sides))
-	if err != nil {
-		return nil, 0, err
+	rng := mathrand.New(mathrand.NewSource(seed))
+	rolls := make([]int, count)
+	for i := range rolls {
+		rolls[i] = rng.Intn(20) + 1
 	}
 	kept := rolls[0]
-	normalizedRollMode := normalizeTurnCheckRollMode(rollMode)
-	if normalizedRollMode == "advantage" {
-		for _, roll := range rolls[1:] {
-			if roll > kept {
-				kept = roll
-			}
-		}
-	}
-	if normalizedRollMode == "disadvantage" {
-		for _, roll := range rolls[1:] {
-			if roll < kept {
-				kept = roll
-			}
-		}
+	if mode == "advantage" && len(rolls) > 1 && rolls[1] > kept {
+		kept = rolls[1]
+	} else if mode == "disadvantage" && len(rolls) > 1 && rolls[1] < kept {
+		kept = rolls[1]
 	}
 	return rolls, kept, nil
 }
 
-func turnCheckBonusTotal(bonuses []TurnCheckBonus) float64 {
-	total := 0.0
-	for _, bonus := range bonuses {
-		total += bonus.Value
-	}
-	return total
-}
-
-func turnCheckDifficultyTarget(difficulty string) (float64, bool) {
-	normalizedDifficulty := normalizeTurnCheckDifficulty(difficulty)
-	target, ok := turnCheckD20DifficultyTargets[normalizedDifficulty]
-	return target, ok
-}
-
-func turnCheckTarget(baseTarget, modifier float64) float64 {
-	return baseTarget + modifier
-}
-
-func turnCheckTotal(keptRoll int, bonusTotal float64) float64 {
-	return float64(keptRoll) + bonusTotal
-}
-
-func turnCheckMode() string {
-	return "d20_dc"
-}
-
-func turnCheckConstraint(challenge, dice, outcome string, total, target float64) string {
-	return fmt.Sprintf("%s：%s，总值 %.0f / 目标 %.0f。", challenge, turnCheckOutcomeText(outcome), total, target)
-}
-
 func resolveTurnCheckOutcome(keptRoll int, total, target float64) string {
-	if keptRoll == 20 {
+	switch {
+	case keptRoll == 20:
 		return "critical_success"
-	}
-	if keptRoll == 1 {
+	case keptRoll == 1:
 		return "critical_failure"
-	}
-	if total >= target {
+	case total >= target:
 		return "success"
+	default:
+		return "failure"
 	}
-	return "failure"
 }
 
 func turnCheckOutcomeText(outcome string) string {
@@ -753,111 +531,34 @@ func turnCheckOutcomeText(outcome string) string {
 }
 
 func normalizeRuleCheck(check RuleCheck, index int) RuleCheck {
-	check.ID = strings.TrimSpace(check.ID)
-	if check.ID == "" {
+	if check.ID = strings.TrimSpace(check.ID); check.ID == "" {
 		check.ID = fmt.Sprintf("check_%d", index+1)
 	}
 	check.Label = strings.TrimSpace(firstNonEmptyString(check.Label, check.ID))
-	check.Dice = normalizeTurnCheckDice(check.Dice)
-	check.FailurePolicy = normalizeRuleCheckFailurePolicy(check.FailurePolicy)
-	check.DifficultyGuidance = strings.TrimSpace(check.DifficultyGuidance)
-	check.StateEffectGuidance = strings.TrimSpace(check.StateEffectGuidance)
-	check.Trigger = strings.TrimSpace(check.Trigger)
-	check.MustCheckExamples = normalizeStringList(check.MustCheckExamples)
-	check.SkipCheckExamples = normalizeStringList(check.SkipCheckExamples)
-	check.SuccessHint = strings.TrimSpace(check.SuccessHint)
-	check.FailureHint = strings.TrimSpace(check.FailureHint)
+	check.Dice = firstNonEmptyString(strings.ToLower(strings.TrimSpace(check.Dice)), "1d20")
+	check.FailurePolicy = firstNonEmptyString(normalizeTurnCheckEnumToken(check.FailurePolicy), "fail_forward")
+	check.DifficultyGuidance, check.StateEffectGuidance, check.Trigger = strings.TrimSpace(check.DifficultyGuidance), strings.TrimSpace(check.StateEffectGuidance), strings.TrimSpace(check.Trigger)
+	check.MustCheckExamples, check.SkipCheckExamples = normalizeStringList(check.MustCheckExamples), normalizeStringList(check.SkipCheckExamples)
+	check.SuccessHint, check.FailureHint = strings.TrimSpace(check.SuccessHint), strings.TrimSpace(check.FailureHint)
 	check.StateBindings = normalizeRuleStateBindings(check.StateBindings)
 	return check
 }
 
 func validateRuleCheck(check RuleCheck) error {
-	if !validTurnCheckDice(check.Dice) {
-		return fmt.Errorf("规则检定 dice 无效: %s，合法值: %s", check.Dice, turnCheckAllowedDice)
+	if firstNonEmptyString(strings.ToLower(strings.TrimSpace(check.Dice)), "1d20") != "1d20" {
+		return fmt.Errorf("invalid rule check dice: %s (allowed: %s)", check.Dice, turnCheckAllowedDice)
 	}
 	if !validRuleCheckFailurePolicy(check.FailurePolicy) {
-		return fmt.Errorf("规则检定 failure_policy 无效: %s", check.FailurePolicy)
+		return fmt.Errorf("invalid rule check failure_policy: %s", check.FailurePolicy)
 	}
-	if err := validateRuleStateBindings(check.StateBindings); err != nil {
-		return err
-	}
-	return nil
+	return validateRuleStateBindings(check.StateBindings)
 }
 
-func normalizeRuleCheckFailurePolicy(value string) string {
-	switch normalizeTurnCheckEnumToken(value) {
-	case "", "fail_forward":
-		return "fail_forward"
-	case "success_at_cost":
-		return "success_at_cost"
-	case "blocked":
-		return "blocked"
-	case "hard_failure":
-		return "hard_failure"
-	default:
-		return normalizeTurnCheckEnumToken(value)
-	}
+func validRuleCheckFailurePolicy(v string) bool {
+	return slices.Contains([]string{"fail_forward", "success_at_cost", "blocked", "hard_failure"}, v)
 }
 
-func normalizeRuleCheckFailurePolicyOptional(value string) string {
-	if strings.TrimSpace(value) == "" {
-		return ""
-	}
-	return normalizeRuleCheckFailurePolicy(value)
-}
-
-func validRuleCheckFailurePolicy(value string) bool {
-	switch value {
-	case "fail_forward", "success_at_cost", "blocked", "hard_failure":
-		return true
-	default:
-		return false
-	}
-}
-
-func rollDice(seed int64, expr string) ([]int, float64, error) {
-	count, sides, err := parseDice(expr)
-	if err != nil {
-		return nil, 0, err
-	}
-	rng := mathrand.New(mathrand.NewSource(seed))
-	rolls := make([]int, 0, count)
-	total := 0
-	for i := 0; i < count; i++ {
-		roll := rng.Intn(sides) + 1
-		rolls = append(rolls, roll)
-		total += roll
-	}
-	return rolls, float64(total), nil
-}
-
-func parseDice(expr string) (int, int, error) {
-	matches := diceExprPattern.FindStringSubmatch(expr)
-	if matches == nil {
-		return 0, 0, fmt.Errorf("骰子表达式仅支持 NdM，例如 1d20")
-	}
-	count := 1
-	if matches[1] != "" {
-		parsed, err := strconv.Atoi(matches[1])
-		if err != nil {
-			return 0, 0, fmt.Errorf("骰子数量无效: %s", matches[1])
-		}
-		count = parsed
-	}
-	sides, err := strconv.Atoi(matches[2])
-	if err != nil {
-		return 0, 0, fmt.Errorf("骰子面数无效: %s", matches[2])
-	}
-	if count <= 0 || count > 20 {
-		return 0, 0, fmt.Errorf("骰子数量必须在 1 到 20 之间")
-	}
-	if sides <= 1 || sides > 1000 {
-		return 0, 0, fmt.Errorf("骰子面数必须在 2 到 1000 之间")
-	}
-	return count, sides, nil
-}
-
-func newRuleSeed(parts ...string) int64 {
+func newRuleSeed() int64 {
 	var buf [8]byte
 	if _, err := rand.Read(buf[:]); err == nil {
 		return int64(binary.LittleEndian.Uint64(buf[:]))
@@ -866,57 +567,42 @@ func newRuleSeed(parts ...string) int64 {
 }
 
 func numberFromAny(value any) float64 {
-	switch typed := value.(type) {
-	case int:
-		return float64(typed)
-	case int64:
-		return float64(typed)
-	case float64:
-		return typed
-	case float32:
-		return float64(typed)
-	case string:
-		out, _ := strconv.ParseFloat(strings.TrimSpace(typed), 64)
-		return out
-	default:
-		return 0
+	if n, ok := actorStateNumber(value); ok {
+		return n
 	}
+	if s, ok := value.(string); ok {
+		out, _ := strconv.ParseFloat(strings.TrimSpace(s), 64)
+		return out
+	}
+	return 0
 }
 
 func normalizeStringListLimit(values []string, limit int) []string {
 	if limit <= 0 {
 		limit = maxInteractiveListItems
 	}
-	out := make([]string, 0, len(values))
-	seen := map[string]bool{}
-	for _, value := range values {
-		value = trimBytes(value, 512)
-		key := strings.ToLower(value)
-		if value == "" || seen[key] {
-			continue
-		}
-		seen[key] = true
-		out = append(out, value)
-		if len(out) >= limit {
-			break
+	out, seen := make([]string, 0, len(values)), map[string]bool{}
+	for _, v := range values {
+		v = trimBytes(v, 512)
+		if key := strings.ToLower(v); v != "" && !seen[key] {
+			seen[key] = true
+			out = append(out, v)
+			if len(out) >= limit {
+				break
+			}
 		}
 	}
 	return out
 }
 
-// normalizeStringList canonicalizes persisted configuration collections
-// without imposing runtime projection limits or truncating user content.
 func normalizeStringList(values []string) []string {
-	out := make([]string, 0, len(values))
-	seen := map[string]bool{}
-	for _, value := range values {
-		value = strings.TrimSpace(value)
-		key := strings.ToLower(value)
-		if value == "" || seen[key] {
-			continue
+	out, seen := make([]string, 0, len(values)), map[string]bool{}
+	for _, v := range values {
+		v = strings.TrimSpace(v)
+		if key := strings.ToLower(v); v != "" && !seen[key] {
+			seen[key] = true
+			out = append(out, v)
 		}
-		seen[key] = true
-		out = append(out, value)
 	}
 	return out
 }
@@ -926,19 +612,13 @@ func trimBytes(value string, limit int) string {
 	if limit <= 0 || len(value) <= limit {
 		return value
 	}
-	trimmed := truncateUTF8(value, limit)
-	return strings.TrimSpace(trimmed)
-}
-
-func validStatePathSyntax(path string) bool {
-	path = strings.TrimSpace(path)
-	return path != "" && !strings.HasPrefix(path, ".") && !strings.HasSuffix(path, ".") && !strings.Contains(path, "..")
+	return strings.TrimSpace(truncateUTF8(value, limit))
 }
 
 func firstNonEmptyString(values ...string) string {
-	for _, value := range values {
-		if strings.TrimSpace(value) != "" {
-			return strings.TrimSpace(value)
+	for _, v := range values {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
 		}
 	}
 	return ""
@@ -947,9 +627,6 @@ func firstNonEmptyString(values ...string) string {
 func truncateUTF8(value string, limit int) string {
 	if limit <= 0 || len(value) <= limit {
 		return value
-	}
-	if limit > len(value) {
-		limit = len(value)
 	}
 	for limit > 0 && (value[limit]&0xC0) == 0x80 {
 		limit--

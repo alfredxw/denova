@@ -1,20 +1,13 @@
 package interactive
 
 import (
-	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
-	"reflect"
-	"sort"
 	"strings"
 	"time"
 
+	"denova/internal/interactive/modulelib"
 	"denova/internal/presetlayout"
-	"denova/internal/revisionfile"
-	"denova/internal/revisionjson"
 )
 
 const (
@@ -35,9 +28,7 @@ type GamePlanningSection struct {
 	Description string `json:"description"`
 }
 
-// GamePlanningTemplate is a reusable outline for a story's current plan. It
-// deliberately owns no narrative, rule, state, image, or event module choices;
-// those selections belong to each story.
+// GamePlanningTemplate is a reusable outline for a story's current plan.
 type GamePlanningTemplate struct {
 	Version           int                   `json:"version"`
 	ID                string                `json:"id"`
@@ -55,249 +46,49 @@ type GamePlanningTemplate struct {
 }
 
 type GamePlanningTemplateLibrary struct {
+	*modulelib.Library[GamePlanningTemplate]
 	novaDir string
 }
 
 func NewGamePlanningTemplateLibrary(novaDir string) *GamePlanningTemplateLibrary {
-	return &GamePlanningTemplateLibrary{novaDir: strings.TrimSpace(novaDir)}
+	novaDir = strings.TrimSpace(novaDir)
+	return &GamePlanningTemplateLibrary{
+		novaDir: novaDir,
+		Library: modulelib.New(modulelib.Spec[GamePlanningTemplate]{
+			Dir:                   presetlayout.GamePlanning(novaDir),
+			DefaultID:             DefaultGamePlanningTemplateID,
+			TypeLabel:             "planning template",
+			RevisionConflictErr:   ErrGamePlanningTemplateRevisionConflict,
+			DisallowBuiltinCreate: true,
+			Builtins:              builtinGamePlanningTemplates,
+			GetMeta: func(t GamePlanningTemplate) modulelib.Meta {
+				return modulelib.Meta{
+					ID: t.ID, Path: t.Path, Custom: t.Custom, BuiltinOverridden: t.BuiltinOverridden,
+					Invalid: t.Invalid, Error: t.Error, CreatedAt: t.CreatedAt, UpdatedAt: t.UpdatedAt, Revision: t.Revision,
+				}
+			},
+			SetMeta: func(t *GamePlanningTemplate, m modulelib.Meta) {
+				t.ID, t.Path, t.Custom, t.BuiltinOverridden = m.ID, m.Path, m.Custom, m.BuiltinOverridden
+				t.Invalid, t.Error, t.CreatedAt, t.UpdatedAt, t.Revision = m.Invalid, m.Error, m.CreatedAt, m.UpdatedAt, m.Revision
+			},
+			NormalizeID:   NormalizeGamePlanningTemplateID,
+			ValidateID:    validateGamePlanningTemplateID,
+			NewID:         func(t GamePlanningTemplate) string { return newGamePlanningTemplateID(t.Name) },
+			ValidateWrite: validateGamePlanningTemplateWriteBounds,
+			Normalize:     normalizeGamePlanningTemplate,
+			Validate:      validateGamePlanningTemplate,
+			KeepBuiltin: func(current, builtin GamePlanningTemplate, _ int, _ func() bool) bool {
+				return current.BuiltinOverridden || current.Version == builtin.Version
+			},
+		}),
+	}
 }
 
-func (l *GamePlanningTemplateLibrary) List() ([]GamePlanningTemplate, error) {
-	if err := l.ensureBuiltins(); err != nil {
-		return nil, err
-	}
-	files, err := filepath.Glob(filepath.Join(l.dir(), "*.json"))
-	if err != nil {
-		return nil, err
-	}
-	items := make([]GamePlanningTemplate, 0, len(files))
-	for _, path := range files {
-		item, readErr := readGamePlanningTemplate(path)
-		if readErr != nil {
-			items = append(items, GamePlanningTemplate{
-				ID: strings.TrimSuffix(filepath.Base(path), ".json"), Path: path,
-				Custom:  !IsBuiltinGamePlanningTemplateID(strings.TrimSuffix(filepath.Base(path), ".json")),
-				Invalid: true, Error: readErr.Error(),
-			})
-			continue
-		}
-		items = append(items, applyGamePlanningTemplateOwnership(item))
-	}
-	builtinOrder := make(map[string]int, len(builtinGamePlanningTemplates()))
-	for index, item := range builtinGamePlanningTemplates() {
-		builtinOrder[item.ID] = index
-	}
-	sort.Slice(items, func(i, j int) bool {
-		leftOrder, leftBuiltin := builtinOrder[items[i].ID]
-		rightOrder, rightBuiltin := builtinOrder[items[j].ID]
-		if leftBuiltin != rightBuiltin {
-			return leftBuiltin
-		}
-		if leftBuiltin {
-			return leftOrder < rightOrder
-		}
-		return items[i].ID < items[j].ID
-	})
-	return items, nil
-}
-
-func (l *GamePlanningTemplateLibrary) Get(id string) (GamePlanningTemplate, error) {
-	id = NormalizeGamePlanningTemplateID(id)
-	if id == "" {
-		id = DefaultGamePlanningTemplateID
-	}
-	if err := validateGamePlanningTemplateID(id); err != nil {
-		return GamePlanningTemplate{}, err
-	}
-	if err := l.ensureBuiltins(); err != nil {
-		return GamePlanningTemplate{}, err
-	}
-	item, err := readGamePlanningTemplate(filepath.Join(l.dir(), id+".json"))
-	if err != nil {
-		return GamePlanningTemplate{}, err
-	}
-	return applyGamePlanningTemplateOwnership(item), nil
-}
-
-func (l *GamePlanningTemplateLibrary) Create(item GamePlanningTemplate) (GamePlanningTemplate, error) {
-	if err := l.ensureBuiltins(); err != nil {
-		return GamePlanningTemplate{}, err
-	}
-	if err := validateGamePlanningTemplateWriteBounds(item); err != nil {
-		return GamePlanningTemplate{}, err
-	}
-	item = normalizeGamePlanningTemplate(item)
-	if item.ID == "" {
-		item.ID = newGamePlanningTemplateID(item.Name)
-	}
-	if err := validateGamePlanningTemplateID(item.ID); err != nil {
-		return GamePlanningTemplate{}, err
-	}
-	if IsBuiltinGamePlanningTemplateID(item.ID) {
-		return GamePlanningTemplate{}, fmt.Errorf("built-in planning templates must be updated in place: %s", item.ID)
-	}
-	item.BuiltinOverridden = false
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	item.CreatedAt = firstNonEmptyString(item.CreatedAt, now)
-	item.UpdatedAt = now
-	path := filepath.Join(l.dir(), item.ID+".json")
-	document, err := gamePlanningTemplateStore(path).Create(context.Background(), item)
-	if errors.Is(err, revisionjson.ErrAlreadyExists) {
-		return GamePlanningTemplate{}, fmt.Errorf("planning template already exists: %s", item.ID)
-	}
-	if err != nil {
-		return GamePlanningTemplate{}, err
-	}
-	item = document.Value
-	item.Path, item.Revision = path, document.Revision
-	return applyGamePlanningTemplateOwnership(item), nil
-}
-
-func (l *GamePlanningTemplateLibrary) Update(id string, item GamePlanningTemplate, baseRevision string) (GamePlanningTemplate, error) {
-	id = NormalizeGamePlanningTemplateID(id)
-	if err := validateGamePlanningTemplateID(id); err != nil {
-		return GamePlanningTemplate{}, err
-	}
-	if err := l.ensureBuiltins(); err != nil {
-		return GamePlanningTemplate{}, err
-	}
-	if err := validateGamePlanningTemplateWriteBounds(item); err != nil {
-		return GamePlanningTemplate{}, err
-	}
-	item = normalizeGamePlanningTemplate(item)
-	item.ID = id
-	path := filepath.Join(l.dir(), id+".json")
-	document, err := gamePlanningTemplateStore(path).Update(context.Background(), baseRevision, func(current GamePlanningTemplate) (GamePlanningTemplate, error) {
-		now := time.Now().UTC().Format(time.RFC3339Nano)
-		item.CreatedAt = firstNonEmptyString(current.CreatedAt, item.CreatedAt, now)
-		item.UpdatedAt = now
-		item.BuiltinOverridden = IsBuiltinGamePlanningTemplateID(id)
-		return item, validateGamePlanningTemplate(item)
-	})
-	if err != nil {
-		if errors.Is(err, revisionfile.ErrRevisionConflict) || errors.Is(err, revisionjson.ErrRevisionRequired) {
-			return GamePlanningTemplate{}, fmt.Errorf("%w: %v", ErrGamePlanningTemplateRevisionConflict, err)
-		}
-		return GamePlanningTemplate{}, err
-	}
-	item = document.Value
-	item.Path, item.Revision = path, document.Revision
-	return applyGamePlanningTemplateOwnership(item), nil
-}
-
-func (l *GamePlanningTemplateLibrary) Delete(id string) error {
-	id = NormalizeGamePlanningTemplateID(id)
-	if err := validateGamePlanningTemplateID(id); err != nil {
-		return err
-	}
-	if IsBuiltinGamePlanningTemplateID(id) {
-		return l.restoreBuiltin(id)
-	}
-	return os.Remove(filepath.Join(l.dir(), id+".json"))
-}
-
-func (l *GamePlanningTemplateLibrary) restoreBuiltin(id string) error {
-	item, ok := builtinGamePlanningTemplateByID(id)
-	if !ok {
-		return fmt.Errorf("built-in planning template does not exist: %s", id)
-	}
-	if err := os.MkdirAll(l.dir(), 0o755); err != nil {
-		return err
-	}
-	return writeGamePlanningTemplateFile(filepath.Join(l.dir(), id+".json"), item)
-}
-
-func (l *GamePlanningTemplateLibrary) dir() string {
-	return presetlayout.GamePlanning(l.novaDir)
-}
-
-func readGamePlanningTemplate(path string) (GamePlanningTemplate, error) {
-	document, err := gamePlanningTemplateStore(path).Read(context.Background())
-	if err != nil {
-		return GamePlanningTemplate{}, err
-	}
-	item := document.Value
-	item.Path, item.Revision = path, document.Revision
-	return item, nil
-}
-
-func writeGamePlanningTemplateFile(path string, item GamePlanningTemplate) error {
-	_, err := gamePlanningTemplateStore(path).Replace(context.Background(), item)
-	return err
-}
-
-func (l *GamePlanningTemplateLibrary) ensureBuiltins() error {
-	return ensureBuiltinModuleFiles(
-		l.dir(),
-		builtinGamePlanningTemplates(),
-		func(item GamePlanningTemplate) string { return item.ID },
-		readGamePlanningTemplate,
-		func(current, builtin GamePlanningTemplate) bool {
-			return current.BuiltinOverridden || current.Version == builtin.Version
-		},
-		writeGamePlanningTemplateFile,
-	)
-}
-
-func gamePlanningTemplateStore(path string) revisionjson.Store[GamePlanningTemplate] {
-	return revisionjson.NewStore(path, revisionjson.Codec[GamePlanningTemplate]{
-		Decode: func(data []byte) (GamePlanningTemplate, error) {
-			var item GamePlanningTemplate
-			if err := json.Unmarshal(data, &item); err != nil {
-				return GamePlanningTemplate{}, fmt.Errorf("parse planning template JSON: %w", err)
-			}
-			item = normalizeGamePlanningTemplate(item)
-			return item, validateGamePlanningTemplate(item)
-		},
-		Encode: func(item GamePlanningTemplate) ([]byte, error) {
-			item = normalizeGamePlanningTemplate(item)
-			if err := validateGamePlanningTemplate(item); err != nil {
-				return nil, err
-			}
-			item.Path, item.Revision, item.Error = "", "", ""
-			item.Custom, item.Invalid = false, false
-			data, err := json.MarshalIndent(item, "", "  ")
-			return append(data, '\n'), err
-		},
-	})
-}
-
-func NormalizeGamePlanningTemplateID(id string) string {
-	return NormalizeStoryDirectorID(id)
-}
+func NormalizeGamePlanningTemplateID(id string) string { return NormalizeStoryDirectorID(id) }
 
 func IsBuiltinGamePlanningTemplateID(id string) bool {
 	_, ok := builtinGamePlanningTemplateByID(NormalizeGamePlanningTemplateID(id))
 	return ok
-}
-
-func applyGamePlanningTemplateOwnership(item GamePlanningTemplate) GamePlanningTemplate {
-	if !IsBuiltinGamePlanningTemplateID(item.ID) {
-		item.Custom = true
-		item.BuiltinOverridden = false
-		return item
-	}
-	item.Custom = false
-	item.BuiltinOverridden = item.BuiltinOverridden || gamePlanningTemplateDiffersFromBuiltin(item)
-	return item
-}
-
-func gamePlanningTemplateDiffersFromBuiltin(item GamePlanningTemplate) bool {
-	builtin, ok := builtinGamePlanningTemplateByID(item.ID)
-	return ok && !reflect.DeepEqual(gamePlanningTemplateComparable(item), gamePlanningTemplateComparable(builtin))
-}
-
-func gamePlanningTemplateComparable(item GamePlanningTemplate) GamePlanningTemplate {
-	item = normalizeGamePlanningTemplate(item)
-	item.Path = ""
-	item.Custom = false
-	item.BuiltinOverridden = false
-	item.Invalid = false
-	item.Error = ""
-	item.CreatedAt = ""
-	item.UpdatedAt = ""
-	item.Revision = ""
-	return item
 }
 
 func validateGamePlanningTemplateID(id string) error {
@@ -397,8 +188,7 @@ func newGamePlanningTemplateID(name string) string {
 	return fmt.Sprintf("%s-%d", base, time.Now().UTC().Unix())
 }
 
-// RenderGamePlanningTemplateMarkdown keeps the persisted template structured
-// while providing the Markdown document expected by branch-plan tooling.
+// RenderGamePlanningTemplateMarkdown projects structured sections into Markdown.
 func RenderGamePlanningTemplateMarkdown(item GamePlanningTemplate) string {
 	item = normalizeGamePlanningTemplate(item)
 	var sb strings.Builder
