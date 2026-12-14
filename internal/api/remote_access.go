@@ -2,23 +2,180 @@ package api
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"log/slog"
+	"maps"
 	"net"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
-	"denova/config"
 	"github.com/cloudwego/hertz/pkg/app"
 	hertzserver "github.com/cloudwego/hertz/pkg/app/server"
 	"github.com/cloudwego/hertz/pkg/protocol"
-	"github.com/cloudwego/hertz/pkg/protocol/consts"
+
+	"denova/config"
 )
 
-// remoteAccessGate owns browser authentication for one server. Static application
-// assets and explicit auth endpoints bootstrap the UI; all user resources stay behind the gate.
+const (
+	browserSessionLifetime = 30 * 24 * time.Hour
+	pairingLinkLifetime    = 5 * time.Minute
+)
+
+var errPairingInvalid = errors.New("pairing link is invalid or expired")
+
+type browserSession struct {
+	Username     string    `json:"username"`
+	PasswordHash string    `json:"password_hash"`
+	ExpiresAt    time.Time `json:"expires_at"`
+}
+
+func (s browserSession) valid(access config.RemoteAccessConfig, now time.Time) bool {
+	return access.AllowLANAccess && s.Username == access.Username && s.PasswordHash == access.PasswordHash && now.Before(s.ExpiresAt)
+}
+
+type browserSessions struct {
+	mu            sync.Mutex
+	path          string
+	sessions      map[string]browserSession
+	loadErr       error
+	pairingDigest string
+	pairing       browserSession
+}
+
+func newBrowserSessions(dataDir string) *browserSessions {
+	s := &browserSessions{path: filepath.Join(dataDir, "remote-access-sessions.json"), sessions: map[string]browserSession{}}
+	if dataDir == "" {
+		s.loadErr = errors.New("remote access data directory is required")
+	} else if data, err := os.ReadFile(s.path); err == nil {
+		if err = json.Unmarshal(data, &s.sessions); err == nil && s.sessions == nil {
+			err = errors.New("invalid browser session store")
+		}
+		s.loadErr = err
+	} else if !errors.Is(err, os.ErrNotExist) {
+		s.loadErr = err
+	}
+	return s
+}
+
+func browserTokenDigest(token string) string {
+	d := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(d[:])
+}
+
+func (s *browserSessions) authorized(token string, access config.RemoteAccessConfig) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sess, ok := s.sessions[browserTokenDigest(token)]
+	return s.loadErr == nil && token != "" && ok && sess.valid(access, time.Now())
+}
+
+func (s *browserSessions) issue(access config.RemoteAccessConfig) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.issueLocked(access)
+}
+
+func (s *browserSessions) issueLocked(access config.RemoteAccessConfig) (string, error) {
+	if s.loadErr != nil {
+		return "", s.loadErr
+	}
+	token, now, next := rand.Text(), time.Now(), map[string]browserSession{}
+	for digest, sess := range s.sessions {
+		if sess.valid(access, now) {
+			next[digest] = sess
+		}
+	}
+	next[browserTokenDigest(token)] = browserSession{access.Username, access.PasswordHash, now.Add(browserSessionLifetime)}
+	if err := s.save(next); err != nil {
+		return "", err
+	}
+	return token, nil
+}
+
+func (s *browserSessions) revoke(token string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.loadErr != nil {
+		return s.loadErr
+	}
+	digest := browserTokenDigest(token)
+	if _, ok := s.sessions[digest]; !ok {
+		return nil
+	}
+	next := maps.Clone(s.sessions)
+	delete(next, digest)
+	return s.save(next)
+}
+
+func (s *browserSessions) createPairing(access config.RemoteAccessConfig) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.loadErr != nil {
+		return "", s.loadErr
+	}
+	token := rand.Text()
+	s.pairingDigest = browserTokenDigest(token)
+	s.pairing = browserSession{access.Username, access.PasswordHash, time.Now().Add(pairingLinkLifetime)}
+	return token, nil
+}
+
+func (s *browserSessions) exchangePairing(token string, access config.RemoteAccessConfig) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if token == "" || s.pairingDigest != browserTokenDigest(token) || !s.pairing.valid(access, time.Now()) {
+		return "", errPairingInvalid
+	}
+	cred, err := s.issueLocked(access)
+	if err == nil {
+		s.pairingDigest = ""
+	}
+	return cred, err
+}
+
+func (s *browserSessions) save(next map[string]browserSession) error {
+	data, err := json.Marshal(next)
+	if err != nil {
+		return err
+	}
+	dir := filepath.Dir(s.path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".remote-access-*.tmp")
+	if err != nil {
+		return err
+	}
+	name := f.Name()
+	defer os.Remove(name)
+	if err = f.Chmod(0o600); err == nil {
+		_, err = f.Write(data)
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err == nil {
+		err = os.Rename(name, s.path)
+	}
+	if err == nil {
+		s.sessions = next
+	}
+	return err
+}
+
+// remoteAccessGate owns browser authentication and origin enforcement for one server.
 type remoteAccessGate struct {
 	desktopToken  string
 	desktopOrigin string
@@ -32,35 +189,31 @@ type remoteAccessGate struct {
 func newRemoteAccessGate(readConfig func() config.RemoteAccessConfig, port string) *remoteAccessGate {
 	access := readConfig()
 	number, _ := strconv.Atoi(port)
-	return &remoteAccessGate{config: readConfig, sessions: newBrowserSessions(access.DataDir), cookieName: "denova_session_" + port, port: number, listeningLAN: access.AllowLANAccess}
+	return &remoteAccessGate{
+		config: readConfig, sessions: newBrowserSessions(access.DataDir),
+		cookieName: "denova_session_" + port, port: number, listeningLAN: access.AllowLANAccess,
+	}
 }
 
 func (g *remoteAccessGate) middleware(ctx context.Context, c *app.RequestContext) {
-	// Isolated plugin/game views must not read legacy APIs through the host's
-	// cookies or embed private resources as images, frames, or scripts.
 	c.Response.Header.Set("Cross-Origin-Resource-Policy", "same-origin")
+	ws := strings.EqualFold(string(c.GetHeader("Upgrade")), "websocket")
 	if g.desktopToken != "" && isLocalClientIP(directClientIP(c)) && string(c.GetHeader("Origin")) == g.desktopOrigin {
-		authenticated := subtle.ConstantTimeCompare(c.GetHeader("X-Denova-Desktop"), []byte(g.desktopToken)) == 1
-		// WebViews cannot attach private headers to WebSockets. Only this
-		// endpoint may use its existing per-session attach token instead.
-		// The handler checks the token before upgrading the connection.
+		authed := subtle.ConstantTimeCompare(c.GetHeader("X-Denova-Desktop"), []byte(g.desktopToken)) == 1
 		parts := strings.Split(string(c.Path()), "/")
-		terminal := string(c.Method()) == "GET" && len(parts) == 6 && parts[1] == "api" && parts[2] == "terminal" && parts[3] == "sessions" && parts[4] != "" && parts[5] == "attach" && strings.EqualFold(string(c.GetHeader("Upgrade")), "websocket")
-		if authenticated || terminal {
-			if terminal {
+		termWS := ws && string(c.Method()) == "GET" && len(parts) == 6 && parts[1] == "api" && parts[2] == "terminal" && parts[3] == "sessions" && parts[4] != "" && parts[5] == "attach"
+		if authed || termWS {
+			if termWS {
 				c.Request.Header.Set("Origin", "http://"+string(c.Host()))
 			}
 			c.Next(ctx)
 			return
 		}
 	}
-	if strings.HasPrefix(string(c.Path()), "/api/") && (len(c.GetHeader("Origin")) > 0 || len(c.GetHeader("Referer")) > 0) && !sameOriginRequest(c) {
-		abortWithLocalizedError(c, consts.StatusForbidden, "api.access.originRejected")
-		return
-	}
-	// Cookies also accompany browser-initiated writes and WebSocket upgrades.
-	if needsOriginCheck(c) && !sameOriginRequest(c) {
-		abortWithLocalizedError(c, consts.StatusForbidden, "api.access.originRejected")
+	m := string(c.Method())
+	needOrigin := (m != "GET" && m != "HEAD" && m != "OPTIONS") || ws
+	if (strings.HasPrefix(string(c.Path()), "/api/") && (len(c.GetHeader("Origin")) > 0 || len(c.GetHeader("Referer")) > 0) || needOrigin) && !sameOriginRequest(c, ws) {
+		abortWithLocalizedError(c, 403, "api.access.originRejected")
 		return
 	}
 	if isLocalClientIP(requestClientIP(c)) {
@@ -69,40 +222,21 @@ func (g *remoteAccessGate) middleware(ctx context.Context, c *app.RequestContext
 	}
 	access := g.config()
 	if !access.AllowLANAccess {
-		abortWithLocalizedError(c, consts.StatusForbidden, "api.access.lanDisabled")
+		abortWithLocalizedError(c, 403, "api.access.lanDisabled")
 		return
 	}
-	path := string(c.Request.Path())
-	if !strings.HasPrefix(path, "/api/") && path != "/api" {
-		c.Next(ctx)
-		return
-	}
-	switch path {
-	case "/api/auth/status", "/api/auth/login", "/api/auth/pair", "/api/auth/logout":
-		c.Next(ctx)
-		return
-	}
-	if g.sessions.authorized(string(c.Cookie(g.cookieName)), access) {
+	p := string(c.Request.Path())
+	if (!strings.HasPrefix(p, "/api/") && p != "/api") || p == "/api/auth/status" || p == "/api/auth/login" || p == "/api/auth/pair" || p == "/api/auth/logout" || g.sessions.authorized(string(c.Cookie(g.cookieName)), access) {
 		c.Next(ctx)
 		return
 	}
 	c.Response.Header.Set("Cache-Control", "no-store")
-	// A machine-readable challenge avoids browser-native Basic Auth dialogs.
 	c.Response.Header.Set("X-Denova-Auth", "required")
-	abortWithLocalizedError(c, consts.StatusUnauthorized, "api.access.authRequired")
+	abortWithLocalizedError(c, 401, "api.access.authRequired")
 }
 
-func needsOriginCheck(c *app.RequestContext) bool {
-	method := string(c.Method())
-	return (method != "GET" && method != "HEAD" && method != "OPTIONS") || strings.EqualFold(string(c.GetHeader("Upgrade")), "websocket")
-}
-
-func sameOriginRequest(c *app.RequestContext) bool {
-	origin := string(c.GetHeader("Origin"))
-	if origin == "" {
-		origin = string(c.GetHeader("Referer"))
-	}
-	// Non-browser clients may omit both; browser form/fetch writes carry Origin.
+func sameOriginRequest(c *app.RequestContext, ws bool) bool {
+	origin := firstHeader(c, "Origin", "Referer")
 	if origin == "" {
 		return true
 	}
@@ -110,25 +244,12 @@ func sameOriginRequest(c *app.RequestContext) bool {
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") {
 		return false
 	}
-	host := string(c.Host())
-	scheme := string(c.Request.URI().Scheme())
+	host, scheme := string(c.Host()), string(c.Request.URI().Scheme())
 	if isLocalClientIP(directClientIP(c)) {
-		if forwarded := string(c.GetHeader("X-Forwarded-Host")); forwarded != "" {
-			host = forwarded
-		}
-		if forwarded := string(c.GetHeader("X-Forwarded-Proto")); forwarded != "" {
-			scheme = forwarded
-		}
+		host, scheme = firstNonEmpty(string(c.GetHeader("X-Forwarded-Host")), host), firstNonEmpty(string(c.GetHeader("X-Forwarded-Proto")), scheme)
 	}
-	// HTTP proxy WebSocket upgrades report ws/wss, while the browser Origin
-	// remains the embedding page's http/https origin.
-	if strings.EqualFold(string(c.GetHeader("Upgrade")), "websocket") {
-		switch scheme {
-		case "ws":
-			scheme = "http"
-		case "wss":
-			scheme = "https"
-		}
+	if ws && (scheme == "ws" || scheme == "wss") {
+		scheme = "http" + scheme[2:]
 	}
 	return strings.EqualFold(parsed.Host, host) && strings.EqualFold(parsed.Scheme, scheme)
 }
@@ -141,145 +262,115 @@ func (g *remoteAccessGate) registerRoutes(h *hertzserver.Hertz) {
 	h.POST("/api/auth/link", localHostEffectMiddleware, g.link)
 }
 
-// A loopback proxy may serve the browser on a different port (for example Vite).
-// Keep its HTTP endpoint while replacing only the host with the LAN address;
-// forwarded headers from direct remote peers are never trusted.
 func (g *remoteAccessGate) lanHTTPURL(c *app.RequestContext) string {
-	fallback := config.LANHTTPURL(g.port)
-	if !isLocalClientIP(directClientIP(c)) {
-		return fallback
-	}
-	host := string(c.GetHeader("X-Forwarded-Host"))
-	if host == "" {
-		return fallback
-	}
-	scheme := string(c.GetHeader("X-Forwarded-Proto"))
-	if scheme == "" {
-		scheme = "http"
-	}
-	if scheme != "http" && scheme != "https" {
+	fallback, host, scheme := config.LANHTTPURL(g.port), string(c.GetHeader("X-Forwarded-Host")), firstNonEmpty(string(c.GetHeader("X-Forwarded-Proto")), "http")
+	if !isLocalClientIP(directClientIP(c)) || host == "" || (scheme != "http" && scheme != "https") {
 		return fallback
 	}
 	endpoint, err := url.Parse(scheme + "://" + host)
 	if err != nil || endpoint.Host != host || endpoint.Hostname() == "" {
 		return fallback
 	}
-	address := config.LANAddress()
+	addr := config.LANAddress()
 	if port := endpoint.Port(); port != "" {
-		number, err := strconv.Atoi(port)
-		if err != nil || number < 1 || number > 65535 {
+		if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
 			return fallback
 		}
-		address = net.JoinHostPort(address, port)
+		addr = net.JoinHostPort(addr, port)
 	}
-	return scheme + "://" + address
+	return scheme + "://" + addr
+}
+
+func bindAuthJSON[T any](c *app.RequestContext) (T, bool) {
+	var in T
+	if len(c.Request.Body()) > 4096 || c.BindJSON(&in) != nil {
+		abortWithLocalizedError(c, 400, "api.common.invalidBody")
+		return in, false
+	}
+	return in, true
 }
 
 func (g *remoteAccessGate) status(_ context.Context, c *app.RequestContext) {
-	local := isLocalClientIP(requestClientIP(c))
-	access := g.config()
-	result := map[string]any{"local": local, "authenticated": local || g.sessions.authorized(string(c.Cookie(g.cookieName)), access)}
+	local, access := isLocalClientIP(requestClientIP(c)), g.config()
+	res := map[string]any{"local": local, "authenticated": local || g.sessions.authorized(string(c.Cookie(g.cookieName)), access)}
 	if local && access.AllowLANAccess && g.listeningLAN {
-		result["lan_url"] = g.lanHTTPURL(c) + "/"
+		res["lan_url"] = g.lanHTTPURL(c) + "/"
 	}
 	c.Response.Header.Set("Cache-Control", "no-store")
-	c.JSON(consts.StatusOK, result)
+	c.JSON(200, res)
 }
 
 func (g *remoteAccessGate) login(ctx context.Context, c *app.RequestContext) {
-	var input struct {
-		Username string `json:"username"`
-		Password string `json:"password"`
-	}
 	access := g.config()
 	if !access.AllowLANAccess {
-		abortWithLocalizedError(c, consts.StatusForbidden, "api.access.lanDisabled")
-		return
+		abortWithLocalizedError(c, 403, "api.access.lanDisabled")
+	} else if in, ok := bindAuthJSON[struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}](c); ok {
+		if subtle.ConstantTimeCompare([]byte(strings.TrimSpace(in.Username)), []byte(access.Username)) != 1 || !config.CheckRemoteAccessPassword(access.PasswordHash, in.Password) {
+			slog.InfoContext(ctx, "remote_login_rejected", "client_ip", requestClientIP(c))
+			abortWithLocalizedError(c, 401, "api.access.invalidCredentials")
+		} else {
+			g.finishAuth(ctx, c, "remote_login_succeeded", func() (string, error) { return g.sessions.issue(access) })
+		}
 	}
-	if len(c.Request.Body()) > 4096 || c.BindJSON(&input) != nil {
-		abortWithLocalizedError(c, consts.StatusBadRequest, "api.common.invalidBody")
-		return
-	}
-	if subtle.ConstantTimeCompare([]byte(strings.TrimSpace(input.Username)), []byte(access.Username)) != 1 || !config.CheckRemoteAccessPassword(access.PasswordHash, input.Password) {
-		slog.InfoContext(ctx, "remote_login_rejected", "client_ip", requestClientIP(c))
-		abortWithLocalizedError(c, consts.StatusUnauthorized, "api.access.invalidCredentials")
-		return
-	}
-	token, err := g.sessions.issue(access)
-	if err != nil {
-		g.storeFailure(ctx, c, err)
-		return
-	}
-	g.setCookie(c, token, int(browserSessionLifetime.Seconds()))
-	slog.InfoContext(ctx, "remote_login_succeeded", "client_ip", requestClientIP(c))
-	c.JSON(consts.StatusOK, map[string]any{"local": isLocalClientIP(requestClientIP(c)), "authenticated": true})
 }
 
 func (g *remoteAccessGate) logout(ctx context.Context, c *app.RequestContext) {
 	if err := g.sessions.revoke(string(c.Cookie(g.cookieName))); err != nil {
 		g.storeFailure(ctx, c, err)
-		return
+	} else {
+		g.setCookie(c, "", -1)
+		c.Status(204)
+		slog.InfoContext(ctx, "remote_logout_succeeded", "client_ip", requestClientIP(c))
 	}
-	g.setCookie(c, "", -1)
-	c.Status(consts.StatusNoContent)
-	slog.InfoContext(ctx, "remote_logout_succeeded", "client_ip", requestClientIP(c))
 }
 
 func (g *remoteAccessGate) link(ctx context.Context, c *app.RequestContext) {
-	// Link creation grants access without a password; require a loopback host as well as a local peer.
 	host, err := url.Parse("http://" + string(c.Host()))
-	if err != nil || (host.Hostname() != "localhost" && !isLocalClientIP(host.Hostname())) {
-		abortWithLocalizedError(c, consts.StatusForbidden, "api.access.localHostEffect")
-		return
-	}
 	access := g.config()
-	if !access.AllowLANAccess || !g.listeningLAN {
-		abortWithLocalizedError(c, consts.StatusForbidden, "api.access.lanDisabled")
-		return
-	}
-	token, err := g.sessions.createPairing(access)
-	if err != nil {
+	if err != nil || (host.Hostname() != "localhost" && !isLocalClientIP(host.Hostname())) {
+		abortWithLocalizedError(c, 403, "api.access.localHostEffect")
+	} else if !access.AllowLANAccess || !g.listeningLAN {
+		abortWithLocalizedError(c, 403, "api.access.lanDisabled")
+	} else if token, err := g.sessions.createPairing(access); err != nil {
 		g.storeFailure(ctx, c, err)
-		return
+	} else {
+		c.Response.Header.Set("Cache-Control", "no-store")
+		c.JSON(200, map[string]any{"url": g.lanHTTPURL(c) + "/#pair=" + token, "expires_in": int(pairingLinkLifetime.Seconds())})
+		slog.InfoContext(ctx, "remote_pairing_link_created")
 	}
-	c.Response.Header.Set("Cache-Control", "no-store")
-	// The fragment never reaches access logs or Referer headers.
-	c.JSON(consts.StatusOK, map[string]any{"url": g.lanHTTPURL(c) + "/#pair=" + token, "expires_in": int(pairingLinkLifetime.Seconds())})
-	slog.InfoContext(ctx, "remote_pairing_link_created")
 }
 
 func (g *remoteAccessGate) pair(ctx context.Context, c *app.RequestContext) {
-	var input struct {
+	if in, ok := bindAuthJSON[struct {
 		Token string `json:"token"`
+	}](c); ok {
+		g.finishAuth(ctx, c, "remote_pairing_succeeded", func() (string, error) { return g.sessions.exchangePairing(in.Token, g.config()) })
 	}
-	if len(c.Request.Body()) > 4096 || c.BindJSON(&input) != nil {
-		abortWithLocalizedError(c, consts.StatusBadRequest, "api.common.invalidBody")
-		return
-	}
-	token, err := g.sessions.exchangePairing(input.Token, g.config())
-	if errors.Is(err, errPairingInvalid) {
-		abortWithLocalizedError(c, consts.StatusUnauthorized, "api.access.pairingInvalid")
-		return
-	}
-	if err != nil {
+}
+
+func (g *remoteAccessGate) finishAuth(ctx context.Context, c *app.RequestContext, event string, issue func() (string, error)) {
+	if token, err := issue(); errors.Is(err, errPairingInvalid) {
+		abortWithLocalizedError(c, 401, "api.access.pairingInvalid")
+	} else if err != nil {
 		g.storeFailure(ctx, c, err)
-		return
+	} else {
+		g.setCookie(c, token, int(browserSessionLifetime.Seconds()))
+		slog.InfoContext(ctx, event, "client_ip", requestClientIP(c))
+		c.JSON(200, map[string]any{"local": isLocalClientIP(requestClientIP(c)), "authenticated": true})
 	}
-	g.setCookie(c, token, int(browserSessionLifetime.Seconds()))
-	slog.InfoContext(ctx, "remote_pairing_succeeded", "client_ip", requestClientIP(c))
-	c.JSON(consts.StatusOK, map[string]any{"local": isLocalClientIP(requestClientIP(c)), "authenticated": true})
 }
 
 func (g *remoteAccessGate) setCookie(c *app.RequestContext, token string, maxAge int) {
-	secure := string(c.Request.URI().Scheme()) == "https"
-	if isLocalClientIP(directClientIP(c)) && strings.EqualFold(string(c.GetHeader("X-Forwarded-Proto")), "https") {
-		secure = true
-	}
+	secure := string(c.Request.URI().Scheme()) == "https" ||
+		(isLocalClientIP(directClientIP(c)) && strings.EqualFold(string(c.GetHeader("X-Forwarded-Proto")), "https"))
 	c.SetCookie(g.cookieName, token, maxAge, "/", "", protocol.CookieSameSiteLaxMode, secure, true)
 	c.Response.Header.Set("Cache-Control", "no-store")
 }
 
 func (g *remoteAccessGate) storeFailure(ctx context.Context, c *app.RequestContext, err error) {
 	slog.ErrorContext(ctx, "remote_access_store_failed", "error", err)
-	abortWithLocalizedError(c, consts.StatusServiceUnavailable, "api.access.storeFailed")
+	abortWithLocalizedError(c, 503, "api.access.storeFailed")
 }
