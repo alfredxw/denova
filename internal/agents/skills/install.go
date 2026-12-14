@@ -1,49 +1,48 @@
 package skills
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
+	"net/http"
+	urlpkg "net/url"
 	"os"
 	"path"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
+
+	"denova/internal/hostruntime"
+	"denova/internal/localfs"
+	"denova/internal/publicnet"
+	workspacelayout "denova/internal/workspace"
 )
 
 const (
-	// MaxInstallArchiveBytes bounds Skill ZIP archive downloads.
-	MaxInstallArchiveBytes int64 = 32 * 1024 * 1024
-
+	MaxInstallArchiveBytes   int64 = 32 * 1024 * 1024
 	maxInstallExtractedBytes int64 = 128 * 1024 * 1024
 	maxInstallExtractedFiles       = 4096
-
-	// remoteStateFile remains hidden from Skill file listings/revisions if present on disk.
-	remoteStateFile = ".denova-source.json"
+	remoteStateFile                = ".denova-source.json"
 )
 
-var installSkillContainers = []string{
-	"skills",
-	"skills/.curated",
-	"skills/.experimental",
-	"skills/.system",
-	".agents/skills",
-	".codex/skills",
-	".claude/skills",
-	".aider-desk/skills",
-	"data/skills",
-	"agent/skills",
-	".continue/skills",
-	".cursor/skills",
-	".goose/skills",
-	".qwen/skills",
-	".roo/skills",
-}
+var (
+	installSkillContainers = []string{
+		"skills", "skills/.curated", "skills/.experimental", "skills/.system",
+		".agents/skills", ".codex/skills", ".claude/skills", ".aider-desk/skills",
+		"data/skills", "agent/skills", ".continue/skills", ".cursor/skills",
+		".goose/skills", ".qwen/skills", ".roo/skills",
+	}
+	skillInstallHTTPClient     = newSkillInstallHTTPClient()
+	workspaceSkillMigrateLocks sync.Map
+)
 
-// InstallCandidate describes one Skill directory discovered in an import source.
 type InstallCandidate struct {
 	ID            string `json:"id"`
 	Name          string `json:"name,omitempty"`
@@ -53,17 +52,15 @@ type InstallCandidate struct {
 	InvalidReason string `json:"invalid_reason,omitempty"`
 }
 
-// InstallPreview lists Skill candidates discovered before installation.
 type InstallPreview struct {
 	Candidates []InstallCandidate `json:"candidates"`
 }
 
 func PreviewDirectory(ctx context.Context, dirs []Directory, scope Scope, root string) (InstallPreview, error) {
-	if ctx.Err() != nil {
-		return InstallPreview{}, ctx.Err()
+	if err := ctx.Err(); err != nil {
+		return InstallPreview{}, err
 	}
-	root = normalizePath(root)
-	if root == "" {
+	if root = normalizePath(root); root == "" {
 		return InstallPreview{}, errors.New("skill source directory is required")
 	}
 	if fi, err := os.Stat(root); err != nil {
@@ -71,252 +68,282 @@ func PreviewDirectory(ctx context.Context, dirs []Directory, scope Scope, root s
 	} else if !fi.IsDir() {
 		return InstallPreview{}, fmt.Errorf("skill source is not a directory: %s", root)
 	}
-
 	skillDirs, err := discoverSkillDirs(root)
 	if err != nil {
 		return InstallPreview{}, err
 	}
-	candidates := make([]InstallCandidate, 0, len(skillDirs))
-	for _, skillDir := range skillDirs {
-		candidates = append(candidates, parseInstallCandidate(ctx, root, skillDir))
+	cands, counts := make([]InstallCandidate, len(skillDirs)), map[string]int{}
+	for i, dir := range skillDirs {
+		src := "."
+		if rel, err := filepath.Rel(root, dir); err == nil && rel != "." {
+			src = filepath.ToSlash(rel)
+		}
+		sum := sha256.Sum256([]byte(src))
+		c := InstallCandidate{ID: hex.EncodeToString(sum[:8]), SourcePath: src}
+		if data, err := os.ReadFile(filepath.Join(dir, SkillFileName)); err != nil {
+			c.InvalidReason = err.Error()
+		} else if rec, err := parseRecord(ctx, Directory{Scope: ScopeUser, Path: root}, filepath.Join(dir, SkillFileName), string(data)); err != nil {
+			c.InvalidReason = err.Error()
+		} else {
+			c.Name, c.Description = rec.summary.Name, rec.summary.Description
+			counts[c.Name]++
+		}
+		cands[i] = c
 	}
-	markCandidateNameConflicts(candidates)
-	markTargetScopeConflicts(candidates, dirs, scope)
-	sort.Slice(candidates, func(i, j int) bool {
-		return candidates[i].SourcePath < candidates[j].SourcePath
-	})
-	return InstallPreview{Candidates: candidates}, nil
+	targetDir, targetErr := directoryForScope(dirs, scope)
+	for i := range cands {
+		if cands[i].InvalidReason != "" || cands[i].Name == "" {
+			continue
+		}
+		if counts[cands[i].Name] > 1 {
+			cands[i].Conflict = true
+		} else if scope != "" && targetErr == nil {
+			_, err := os.Stat(filepath.Join(targetDir.Path, cands[i].Name))
+			cands[i].Conflict = err == nil
+		}
+	}
+	sort.Slice(cands, func(i, j int) bool { return cands[i].SourcePath < cands[j].SourcePath })
+	return InstallPreview{Candidates: cands}, nil
 }
 
 func discoverSkillDirs(root string) ([]string, error) {
-	seen := map[string]bool{}
-	var out []string
-	add := func(skillDir string) {
-		skillDir = filepath.Clean(skillDir)
-		if seen[skillDir] {
-			return
+	seen, out := map[string]bool{}, []string{}
+	add := func(d string) {
+		if d = filepath.Clean(d); !seen[d] {
+			seen[d] = true
+			out = append(out, d)
 		}
-		seen[skillDir] = true
-		out = append(out, skillDir)
 	}
-	if fileExists(filepath.Join(root, SkillFileName)) {
+	var walk func(dir string, depth int) error
+	walk = func(dir string, depth int) error {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return err
+		}
+		for _, e := range entries {
+			if !e.IsDir() {
+				continue
+			}
+			child := filepath.Join(dir, e.Name())
+			if info, err := os.Stat(filepath.Join(child, SkillFileName)); err == nil && !info.IsDir() {
+				add(child)
+			} else if depth < 2 {
+				if err := walk(child, depth+1); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	if info, err := os.Stat(filepath.Join(root, SkillFileName)); err == nil && !info.IsDir() {
 		add(root)
 	}
-	for _, container := range installSkillContainers {
-		containerPath := filepath.Join(root, filepath.FromSlash(container))
-		if fi, err := os.Stat(containerPath); err != nil || !fi.IsDir() {
-			continue
-		}
-		if err := discoverContainerSkillDirs(containerPath, add); err != nil {
-			return nil, err
+	for _, c := range installSkillContainers {
+		cp := filepath.Join(root, filepath.FromSlash(c))
+		if fi, err := os.Stat(cp); err == nil && fi.IsDir() {
+			if err := walk(cp, 1); err != nil {
+				return nil, err
+			}
 		}
 	}
 	sort.Strings(out)
 	return out, nil
 }
 
-func discoverContainerSkillDirs(containerPath string, add func(string)) error {
-	entries, err := os.ReadDir(containerPath)
-	if err != nil {
-		return err
+func newSkillInstallHTTPClient() *http.Client {
+	client := publicnet.NewHTTPClientWithProxy(hostruntime.NewHTTPProxy())
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return errors.New("remote Skill archive redirect limit exceeded")
+		}
+		return validateArchiveURL(req.URL)
 	}
-	sort.Slice(entries, func(i, j int) bool {
-		return entries[i].Name() < entries[j].Name()
-	})
-	for _, entry := range entries {
-		if !entry.IsDir() {
-			continue
-		}
-		child := filepath.Join(containerPath, entry.Name())
-		if fileExists(filepath.Join(child, SkillFileName)) {
-			add(child)
-			continue
-		}
-		grandchildren, err := os.ReadDir(child)
-		if err != nil {
-			return err
-		}
-		sort.Slice(grandchildren, func(i, j int) bool {
-			return grandchildren[i].Name() < grandchildren[j].Name()
-		})
-		for _, grandchild := range grandchildren {
-			if !grandchild.IsDir() {
-				continue
-			}
-			grandchildPath := filepath.Join(child, grandchild.Name())
-			if fileExists(filepath.Join(grandchildPath, SkillFileName)) {
-				add(grandchildPath)
-			}
-		}
+	return client
+}
+
+func validateArchiveURL(u *urlpkg.URL) error {
+	if u == nil || u.Scheme != "https" || u.Hostname() == "" {
+		return errors.New("remote Skill archive URL must be an absolute https:// URL")
+	}
+	if u.User != nil {
+		return errors.New("remote Skill archive URL must not contain user credentials")
 	}
 	return nil
 }
 
-func parseInstallCandidate(ctx context.Context, root, skillDir string) InstallCandidate {
-	sourcePath := relativeInstallSourcePath(root, skillDir)
-	candidate := InstallCandidate{
-		ID:         candidateID(sourcePath),
-		SourcePath: sourcePath,
+// DownloadRemoteArchive downloads and validates an HTTPS Skill ZIP archive.
+func DownloadRemoteArchive(ctx context.Context, archiveURL string) ([]byte, error) {
+	u, err := urlpkg.Parse(strings.TrimSpace(archiveURL))
+	if err != nil || validateArchiveURL(u) != nil {
+		return nil, errors.Join(err, validateArchiveURL(u))
 	}
-	data, err := os.ReadFile(filepath.Join(skillDir, SkillFileName))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
-		candidate.InvalidReason = err.Error()
-		return candidate
+		return nil, err
 	}
-	rec, err := parseRecord(ctx, Directory{Scope: ScopeUser, Path: root, Writable: false}, filepath.Join(skillDir, SkillFileName), string(data))
+	req.Header.Set("Accept", "application/zip, application/octet-stream, */*")
+	req.Header.Set("User-Agent", "denova-skill-installer")
+	resp, err := skillInstallHTTPClient.Do(req)
 	if err != nil {
-		candidate.InvalidReason = err.Error()
-		return candidate
+		return nil, fmt.Errorf("download Remote Skill archive failed: %w", err)
 	}
-	candidate.Name = rec.summary.Name
-	candidate.Description = rec.summary.Description
-	return candidate
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return nil, fmt.Errorf("download Remote Skill archive failed: HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	sizeErr := fmt.Errorf("Remote Skill archive must be %dMB or smaller", MaxInstallArchiveBytes/(1024*1024))
+	if resp.ContentLength > MaxInstallArchiveBytes {
+		return nil, sizeErr
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, MaxInstallArchiveBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > MaxInstallArchiveBytes {
+		return nil, sizeErr
+	}
+	if _, err := zip.NewReader(bytes.NewReader(data), int64(len(data))); err != nil {
+		return nil, errors.New("download Remote Skill archive failed: response is not a ZIP archive; use a GitHub repository/tree URL such as owner/repo, or an HTTPS URL that downloads a .zip file directly")
+	}
+	return data, nil
 }
 
-func markCandidateNameConflicts(candidates []InstallCandidate) {
-	counts := map[string]int{}
-	for _, candidate := range candidates {
-		if candidate.InvalidReason == "" && candidate.Name != "" {
-			counts[candidate.Name]++
-		}
+// MigrateWorkspaceSkills copies legacy book-owned Skill bundles into <book>/skills.
+func MigrateWorkspaceSkills(workspace string) error {
+	if workspace = normalizePath(workspace); workspace == "" {
+		return nil
 	}
-	for i := range candidates {
-		if candidates[i].Name != "" && counts[candidates[i].Name] > 1 {
-			candidates[i].Conflict = true
-		}
-	}
-}
-
-func markTargetScopeConflicts(candidates []InstallCandidate, dirs []Directory, scope Scope) {
-	if scope == "" {
-		return
-	}
-	dir, err := directoryForScope(dirs, scope)
-	if err != nil {
-		return
-	}
-	for i := range candidates {
-		if candidates[i].InvalidReason != "" || candidates[i].Name == "" {
+	lockVal, _ := workspaceSkillMigrateLocks.LoadOrStore(workspace, &sync.Mutex{})
+	mu := lockVal.(*sync.Mutex)
+	mu.Lock()
+	defer mu.Unlock()
+	targetRoot := filepath.Join(workspace, "skills")
+	var errs []error
+	for _, dirName := range []string{workspacelayout.DataDirName, workspacelayout.LegacyDataDirName} {
+		srcRoot := filepath.Join(workspace, dirName, "skills")
+		if workspacelayout.IsUserDataRoot(filepath.Dir(srcRoot)) {
 			continue
 		}
-		if _, err := os.Stat(filepath.Join(dir.Path, candidates[i].Name)); err == nil {
-			candidates[i].Conflict = true
+		entries, err := os.ReadDir(srcRoot)
+		if err != nil {
+			if !os.IsNotExist(err) {
+				errs = append(errs, fmt.Errorf("read legacy Skills %s: %w", srcRoot, err))
+			}
+			continue
+		}
+		for _, e := range entries {
+			if !e.IsDir() {
+				continue
+			}
+			srcSkill, dstSkill := filepath.Join(srcRoot, e.Name()), filepath.Join(targetRoot, e.Name())
+			if info, err := os.Stat(filepath.Join(srcSkill, SkillFileName)); err != nil || !info.Mode().IsRegular() {
+				continue
+			}
+			if _, err := os.Lstat(dstSkill); err == nil {
+				continue
+			} else if !os.IsNotExist(err) {
+				errs = append(errs, err)
+				continue
+			}
+			if err := publishMigratedBundle(srcSkill, targetRoot, dstSkill, e.Name()); err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			slog.InfoContext(context.Background(), fmt.Sprintf("[skills] migrated legacy workspace Skill source=%s target=%s", srcSkill, dstSkill))
 		}
 	}
+	return errors.Join(errs...)
 }
 
-func relativeInstallSourcePath(root, skillDir string) string {
-	rel, err := filepath.Rel(root, skillDir)
-	if err != nil || rel == "." {
-		return "."
+func publishMigratedBundle(srcSkill, targetRoot, dstSkill, name string) error {
+	if err := os.MkdirAll(targetRoot, 0o755); err != nil {
+		return err
 	}
-	return filepath.ToSlash(rel)
-}
-
-func candidateID(sourcePath string) string {
-	sum := sha256.Sum256([]byte(filepath.ToSlash(sourcePath)))
-	return hex.EncodeToString(sum[:8])
+	stage, err := os.MkdirTemp(targetRoot, ".migrate-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(stage)
+	staged := filepath.Join(stage, name)
+	if err := copySkillDir(srcSkill, staged); err != nil {
+		return err
+	}
+	if _, err := os.Stat(dstSkill); err == nil {
+		return nil
+	}
+	if err := os.Rename(staged, dstSkill); err != nil {
+		if _, statErr := os.Stat(dstSkill); statErr == nil {
+			return nil
+		}
+		return err
+	}
+	if err := localfs.SyncDirectory(targetRoot); err != nil {
+		slog.ErrorContext(context.Background(), fmt.Sprintf("[skills] migrated Skill directory durability failed path=%s err=%v", targetRoot, err))
+	}
+	return nil
 }
 
 func copySkillDir(src, dst string) error {
 	var total int64
 	files := 0
-	return filepath.WalkDir(src, func(filePath string, entry os.DirEntry, walkErr error) error {
+	return filepath.WalkDir(src, func(fp string, e os.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
-		rel, err := filepath.Rel(src, filePath)
+		rel, err := filepath.Rel(src, fp)
 		if err != nil {
 			return err
 		}
-		target, err := safeInstallJoin(dst, filepath.ToSlash(rel))
-		if err != nil {
-			return err
+		cleaned := path.Clean(strings.ReplaceAll(filepath.ToSlash(rel), "\\", "/"))
+		target := filepath.Clean(dst)
+		if cleaned != "." {
+			if path.IsAbs(cleaned) || !filepath.IsLocal(filepath.FromSlash(cleaned)) {
+				return fmt.Errorf("Skill archive contains invalid path: %s", rel)
+			}
+			target = filepath.Join(target, filepath.FromSlash(cleaned))
 		}
-		info, err := entry.Info()
+		info, err := e.Info()
 		if err != nil {
 			return err
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
 			return fmt.Errorf("Skill contains symlink: %s", rel)
 		}
-		if entry.IsDir() {
+		if e.IsDir() {
 			return os.MkdirAll(target, 0o755)
 		}
 		if !info.Mode().IsRegular() {
 			return fmt.Errorf("Skill contains unsupported file: %s", rel)
 		}
-		files++
-		if files > maxInstallExtractedFiles {
-			return fmt.Errorf("Skill contains too many files")
+		if files++; files > maxInstallExtractedFiles {
+			return errors.New("Skill contains too many files")
 		}
-		in, err := os.Open(filePath)
+		in, err := os.Open(fp)
 		if err != nil {
 			return err
 		}
-		written, writeErr := writeLimitedInstallFile(target, in, info.Mode().Perm(), maxInstallExtractedBytes-total)
-		closeErr := in.Close()
-		if writeErr != nil {
-			return writeErr
+		defer in.Close()
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			return err
 		}
-		if closeErr != nil {
-			return closeErr
+		perm := info.Mode().Perm()
+		if perm == 0 {
+			perm = 0o644
 		}
-		total += written
-		if total > maxInstallExtractedBytes {
-			return fmt.Errorf("Skill content is too large")
+		out, err := os.OpenFile(target, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, perm)
+		if err != nil {
+			return err
+		}
+		rem := maxInstallExtractedBytes - total
+		n, copyErr := io.Copy(out, io.LimitReader(in, rem+1))
+		if err := errors.Join(copyErr, out.Close()); err != nil {
+			return err
+		}
+		total += n
+		if n > rem || total > maxInstallExtractedBytes {
+			return errors.New("Skill content is too large")
 		}
 		return nil
 	})
-}
-
-func writeLimitedInstallFile(target string, reader io.Reader, mode os.FileMode, remaining int64) (int64, error) {
-	if remaining < 0 {
-		return 0, fmt.Errorf("Skill content is too large")
-	}
-	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-		return 0, err
-	}
-	perm := mode.Perm()
-	if perm == 0 {
-		perm = 0o644
-	}
-	out, err := os.OpenFile(target, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, perm)
-	if err != nil {
-		return 0, err
-	}
-	defer out.Close()
-	written, err := io.Copy(out, io.LimitReader(reader, remaining+1))
-	if err != nil {
-		return written, err
-	}
-	if written > remaining {
-		return written, fmt.Errorf("Skill content is too large")
-	}
-	return written, nil
-}
-
-func safeInstallJoin(root, name string) (string, error) {
-	root = filepath.Clean(root)
-	cleaned := path.Clean(strings.ReplaceAll(strings.TrimSpace(name), "\\", "/"))
-	if cleaned == "." || cleaned == "/" {
-		return root, nil
-	}
-	if path.IsAbs(cleaned) || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
-		return "", fmt.Errorf("Skill archive contains invalid path: %s", name)
-	}
-	target := filepath.Join(root, filepath.FromSlash(cleaned))
-	rel, err := filepath.Rel(root, target)
-	if err != nil {
-		return "", err
-	}
-	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("Skill archive contains invalid path: %s", name)
-	}
-	return target, nil
-}
-
-func fileExists(path string) bool {
-	info, err := os.Stat(path)
-	return err == nil && !info.IsDir()
 }

@@ -1,6 +1,4 @@
-// Package configresources provides the single routing seam used by the
-// Config Manager agent. Product resources implement Adapter; the model only
-// sees the stable config_read/config_apply protocol built on top of Registry.
+// Package configresource exposes the typed config_read and config_apply tools.
 package configresource
 
 import (
@@ -12,25 +10,30 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"unicode/utf8"
+
+	"denova/config"
+
+	agentschema "github.com/alfredxw/denova/agent/schema"
+	agenttool "github.com/alfredxw/denova/agent/tool"
+	"github.com/invopop/jsonschema"
 )
 
 const (
-	ReadDescribe = "describe"
-	ReadList     = "list"
-	ReadGet      = "get"
-
-	ApplyCreate = "create"
-	ApplyUpdate = "update"
-	ApplyDelete = "delete"
+	opDescribe, opList, opGet, opCreate, opUpdate, opDelete = "describe", "list", "get", "create", "update", "delete"
+	defaultToolResultMaxBytes                               = config.DefaultAgentToolResultLimitKB * 1024
 )
 
-// Descriptor is the bounded, model-readable contract for one resource type.
-// Details that change frequently belong in the configuration Skill reference,
-// not in this routing type.
-type Descriptor struct {
+var (
+	errMissing = errors.New("config resource not found")
+	crudOps    = []string{opList, opGet, opCreate, opUpdate, opDelete}
+)
+
+type descriptor struct {
 	Name          string   `json:"name"`
 	Description   string   `json:"description"`
 	Scopes        []string `json:"scopes,omitempty"`
@@ -39,566 +42,387 @@ type Descriptor struct {
 	Reference     string   `json:"reference,omitempty"`
 }
 
-// ReadRequest describes a metadata, catalog, or exact-item read. Cursor and
-// ResultMaxBytes are transport concerns: adapters only own resource access.
-type ReadRequest struct {
-	Operation      string
-	Resource       string
-	IDs            []string
-	Scope          string
-	Query          string
-	Cursor         string
-	Limit          int
-	ResultMaxBytes int
+type readRequest struct {
+	Operation, Resource, Scope, Query, Cursor string
+	IDs                                       []string
+	Limit, ResultMaxBytes                     int
 }
 
-// Catalog is the adapter-neutral input for a paginated list response.
-// Metadata carries small resource-wide context such as editable Skill scopes.
-type Catalog struct {
+type mutation struct {
+	Operation, Resource, ID, Scope, Revision string
+	Value                                    map[string]any
+}
+
+type catalog struct {
 	Items    []any
 	Metadata any
 }
 
-// NewCatalog converts a typed resource catalog without forcing adapters to
-// encode and decode their values through JSON.
-func NewCatalog[T any](items []T) Catalog {
-	result := make([]any, len(items))
-	for index := range items {
-		result[index] = items[index]
+func newCatalog[T any](items []T) catalog {
+	out := make([]any, len(items))
+	for i := range items {
+		out[i] = items[i]
 	}
-	return Catalog{Items: result}
+	return catalog{Items: out}
 }
 
-type ReadFailure struct {
+type readFailure struct {
 	ID      string `json:"id"`
 	Message string `json:"message"`
 }
 
-type ListResult struct {
-	Schema     string `json:"schema"`
-	Status     string `json:"status"`
-	Resource   string `json:"resource"`
-	Scope      string `json:"scope,omitempty"`
-	Metadata   any    `json:"metadata,omitempty"`
-	Items      []any  `json:"items"`
-	Returned   int    `json:"returned"`
-	Total      int    `json:"total"`
-	Truncated  bool   `json:"truncated"`
-	NextCursor string `json:"next_cursor,omitempty"`
+type mutationReceipt struct {
+	Resource  string `json:"resource"`
+	Operation string `json:"operation"`
+	ID        string `json:"id"`
+	Revision  string `json:"revision,omitempty"`
 }
 
-type GetResult struct {
+type resourceHandler struct {
+	desc  descriptor
+	list  func(context.Context, readRequest) (catalog, error)
+	get   func(context.Context, readRequest) (any, error)
+	apply func(context.Context, mutation) (mutationReceipt, error)
+}
+
+type registry struct {
+	handlers map[string]resourceHandler
+	names    []string
+}
+
+func newRegistry(handlers ...resourceHandler) *registry {
+	r := &registry{handlers: make(map[string]resourceHandler, len(handlers)), names: make([]string, 0, len(handlers))}
+	for _, h := range handlers {
+		r.handlers[h.desc.Name] = h
+		r.names = append(r.names, h.desc.Name)
+	}
+	sort.Strings(r.names)
+	return r
+}
+
+type configReadInput struct {
+	Operation string   `json:"operation" jsonschema:"enum=describe,enum=list,enum=get" jsonschema_description:"describe returns resource contracts; list returns a cursor-paginated catalog; get reads exact IDs with partial-success reporting."`
+	Resource  string   `json:"resource,omitempty" jsonschema_description:"Exact registered resource name from the enum, not a UI page name. Omit only when operation=describe to inspect every available resource."`
+	IDs       []string `json:"ids,omitempty" jsonschema_description:"Exact resource IDs for operation=get. There is no arbitrary item-count limit; large responses continue with next_cursor."`
+	Scope     string   `json:"scope,omitempty" jsonschema_description:"Optional resource scope, such as user or workspace."`
+	Query     string   `json:"query,omitempty" jsonschema_description:"Optional adapter-specific catalog filter."`
+	Cursor    string   `json:"cursor,omitempty" jsonschema_description:"Opaque continuation cursor returned by an earlier identical list or get request."`
+	Limit     int      `json:"limit,omitempty" jsonschema:"minimum=1" jsonschema_description:"Optional page size. The shared tool-result byte budget may return fewer items with next_cursor."`
+}
+
+type configApplyInput struct {
+	Operation string         `json:"operation" jsonschema:"enum=create,enum=update,enum=delete" jsonschema_description:"One independently committed mutation."`
+	Resource  string         `json:"resource" jsonschema_description:"Exact registered resource name from the enum and config_read describe, not a UI page name."`
+	ID        string         `json:"id,omitempty" jsonschema_description:"Exact resource ID; required for update and delete."`
+	Scope     string         `json:"scope,omitempty" jsonschema_description:"Required for scoped resources such as skill and agent_profile."`
+	Revision  string         `json:"revision,omitempty" jsonschema_description:"Required for update and delete, and for agent_profile SubAgent create; custom Agent create has the same exact-scope revision requirement. Copy it from config_read."`
+	Value     map[string]any `json:"value,omitempty" jsonschema_description:"Complete create/update value documented by the resource Skill reference; agent_profile delete requires value.kind."`
+}
+
+// NewTools constructs the shared configuration tools over the typed resource registry.
+func NewTools(cfg *config.Config, maxResultBytes int) ([]agenttool.ToolDefinition, error) {
+	if cfg == nil {
+		cfg = &config.Config{}
+	}
+	if maxResultBytes <= 0 {
+		maxResultBytes = defaultToolResultMaxBytes
+	}
+	reg := buildRegistry(cfg)
+	enumOpt := agenttool.WithSchemaModifier(func(name string, _ reflect.Type, _ reflect.StructTag, s *jsonschema.Schema) {
+		if name == "resource" {
+			s.Enum = make([]any, len(reg.names))
+			for i, n := range reg.names {
+				s.Enum[i] = n
+			}
+		}
+	})
+	readTool, err := agenttool.InferTool("config_read",
+		"Inspect, list, or read Denova configuration resources through one typed registry. List and large exact reads return stable continuation cursors. A single oversized item occupies its own page; when the result includes a complete-output artifact, use read on its path to retrieve the full page and continuation cursor. Exact reads return existing items plus missing_ids/failures; only an entirely unsuccessful completed request fails. Call operation=describe before using an unfamiliar resource and keep returned revisions for later mutations.",
+		func(ctx context.Context, in configReadInput) (string, error) {
+			val, err := reg.read(ctx, readRequest{in.Operation, in.Resource, in.Scope, in.Query, in.Cursor, in.IDs, in.Limit, maxResultBytes})
+			if err != nil {
+				return "", err
+			}
+			b, err := json.Marshal(val)
+			return string(b), err
+		}, enumOpt)
+	if err != nil {
+		return nil, err
+	}
+	applyTool, err := agenttool.InferTool("config_apply",
+		"Create, update, or delete exactly one Denova configuration resource. Updates, deletes, and agent_profile SubAgent creates require the latest revision from config_read; custom Agent creates use the same requirement. agent_profile deletes require value.kind. Resource-specific value shapes live in the configuration Skill references.",
+		func(ctx context.Context, in configApplyInput) (agentschema.ToolResult, error) {
+			rec, err := reg.apply(ctx, mutation{in.Operation, in.Resource, in.ID, in.Scope, in.Revision, in.Value})
+			if err != nil {
+				return agentschema.ToolResult{}, err
+			}
+			b, err := json.Marshal(struct {
+				Schema string `json:"schema"`
+				Status string `json:"status"`
+				mutationReceipt
+			}{"config.mutation_receipt.v1", "applied", rec})
+			if err != nil {
+				return agentschema.ToolResult{}, err
+			}
+			res := agentschema.TextToolResult(string(b))
+			res.Details, res.Metadata.Target = b, rec.ID
+			return res, nil
+		}, enumOpt)
+	if err != nil {
+		return nil, err
+	}
+	defs := []agenttool.ToolDefinition{
+		{Tool: readTool, Descriptor: agenttool.ToolDescriptor{
+			Source: agenttool.ToolSourceRead, Capability: config.AgentToolConfigRead, Execution: agenttool.ToolExecutionParallelRead,
+			MutationScope: agenttool.ToolMutationNone, PostCheck: agenttool.ToolPostCheckNone, Recovery: agenttool.ToolRecoveryReadOnly,
+			ResultRecoveryKind: agentschema.ToolResultRecoveryRerun, ResultProjection: agentschema.ToolResultBoundedModelContext,
+			ResultRetention: agentschema.ToolResultDeferred, Steering: agenttool.SteeringFinishCurrent, MaxResultBytes: maxResultBytes,
+		}},
+		{Tool: applyTool, Descriptor: agenttool.ToolDescriptor{
+			Source: agenttool.ToolSourceWrite, Capability: config.AgentToolConfigApply, Execution: agenttool.ToolExecutionConfigExclusive,
+			MutationScope: agenttool.ToolMutationConfig, PostCheck: agenttool.ToolPostCheckConfigRevision, Recovery: agenttool.ToolRecoveryReconcilable,
+			ResultProjection: agentschema.ToolResultBoundedModelContext, ResultRetention: agentschema.ToolResultProtected,
+			Steering: agenttool.SteeringFinishCurrent, MaxResultBytes: maxResultBytes,
+		}},
+	}
+	for i := range defs {
+		if err := defs[i].Validate(context.Background()); err != nil {
+			return nil, err
+		}
+	}
+	return defs, nil
+}
+
+func (r *registry) resolve(name, op, scope string) (resourceHandler, error) {
+	if name = strings.TrimSpace(name); name == "" {
+		return resourceHandler{}, errors.New("config resource is required")
+	}
+	h, ok := r.handlers[name]
+	if !ok {
+		return resourceHandler{}, fmt.Errorf("unknown config resource %q; available: %s", name, strings.Join(r.names, ", "))
+	}
+	if op != "" && !slices.Contains(h.desc.Operations, op) {
+		return resourceHandler{}, fmt.Errorf("config resource %q does not support operation %q", name, op)
+	}
+	if scope != "" && len(h.desc.Scopes) != 0 && !slices.Contains(h.desc.Scopes, scope) {
+		return resourceHandler{}, fmt.Errorf("config resource %q does not support scope %q; available: %s", name, scope, strings.Join(h.desc.Scopes, ", "))
+	}
+	return h, nil
+}
+
+func (r *registry) read(ctx context.Context, req readRequest) (any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if req.Operation = strings.TrimSpace(req.Operation); req.Operation == "" {
+		req.Operation = opList
+	}
+	req.Resource, req.Scope, req.Query, req.Cursor = strings.TrimSpace(req.Resource), strings.TrimSpace(req.Scope), strings.TrimSpace(req.Query), strings.TrimSpace(req.Cursor)
+	seen := make(map[string]bool, len(req.IDs))
+	ids := make([]string, 0, len(req.IDs))
+	for _, v := range req.IDs {
+		if v = strings.TrimSpace(v); v != "" && !seen[v] {
+			seen[v] = true
+			ids = append(ids, v)
+		}
+	}
+	req.IDs = ids
+	if req.Limit < 0 {
+		return nil, errors.New("config_read limit cannot be negative")
+	}
+	if req.Operation == opDescribe {
+		if req.Resource != "" {
+			h, err := r.resolve(req.Resource, "", "")
+			return []descriptor{h.desc}, err
+		}
+		out := make([]descriptor, len(r.names))
+		for i, n := range r.names {
+			out[i] = r.handlers[n].desc
+		}
+		return out, nil
+	}
+	if req.Operation != opList && req.Operation != opGet {
+		return nil, fmt.Errorf("unsupported config read operation %q", req.Operation)
+	}
+	if req.Operation == opGet && len(req.IDs) == 0 {
+		return nil, errors.New("config_read get requires at least one id")
+	}
+	h, err := r.resolve(req.Resource, req.Operation, req.Scope)
+	if err != nil {
+		return nil, err
+	}
+	return paginateRead(ctx, h, req)
+}
+
+func (r *registry) apply(ctx context.Context, m mutation) (mutationReceipt, error) {
+	if err := ctx.Err(); err != nil {
+		return mutationReceipt{}, err
+	}
+	m.Operation, m.Resource = strings.TrimSpace(m.Operation), strings.TrimSpace(m.Resource)
+	m.ID, m.Scope, m.Revision = strings.TrimSpace(m.ID), strings.TrimSpace(m.Scope), strings.TrimSpace(m.Revision)
+	switch m.Operation {
+	case opCreate:
+		if len(m.Value) == 0 {
+			return mutationReceipt{}, errors.New("config_apply create requires value")
+		}
+	case opUpdate:
+		if m.ID == "" || m.Revision == "" || len(m.Value) == 0 {
+			return mutationReceipt{}, errors.New("config_apply update requires id, revision from config_read, and value")
+		}
+	case opDelete:
+		if m.ID == "" || m.Revision == "" {
+			return mutationReceipt{}, errors.New("config_apply delete requires id and revision from config_read")
+		}
+	default:
+		return mutationReceipt{}, fmt.Errorf("unsupported config mutation operation %q", m.Operation)
+	}
+	h, err := r.resolve(m.Resource, m.Operation, m.Scope)
+	if err != nil {
+		return mutationReceipt{}, err
+	}
+	return h.apply(ctx, m)
+}
+
+type readCursor struct {
+	V  int    `json:"v"`
+	Op string `json:"op"`
+	O  int    `json:"o"`
+	S  int    `json:"s,omitempty"`
+	F  string `json:"f"`
+	H  string `json:"h,omitempty"`
+}
+
+type readPage struct {
 	Schema     string        `json:"schema"`
 	Status     string        `json:"status"`
 	Resource   string        `json:"resource"`
 	Scope      string        `json:"scope,omitempty"`
+	Metadata   any           `json:"metadata,omitempty"`
 	Items      []any         `json:"items"`
 	MissingIDs []string      `json:"missing_ids,omitempty"`
-	Failures   []ReadFailure `json:"failures,omitempty"`
-	Processed  int           `json:"processed"`
+	Failures   []readFailure `json:"failures,omitempty"`
+	Returned   *int          `json:"returned,omitempty"`
+	Processed  *int          `json:"processed,omitempty"`
 	Total      int           `json:"total"`
 	Truncated  bool          `json:"truncated"`
 	NextCursor string        `json:"next_cursor,omitempty"`
 }
 
-type missingResourceError struct{ err error }
+func paginateRead(ctx context.Context, h resourceHandler, req readRequest) (readPage, error) {
+	isList := req.Operation == opList
+	var cat catalog
+	var catHash string
+	total := len(req.IDs)
+	if isList {
+		var err error
+		if cat, err = h.list(ctx, req); err != nil {
+			return readPage{}, err
+		}
+		if catHash, err = shortHash(cat); err != nil {
+			return readPage{}, err
+		}
+		total = len(cat.Items)
+	}
+	fp, _ := shortHash([]any{req.Operation, req.Resource, req.IDs, req.Scope, req.Query})
+	cur := readCursor{V: 1, Op: req.Operation, F: fp}
+	if req.Cursor != "" {
+		raw, err := base64.RawURLEncoding.DecodeString(req.Cursor)
+		if err != nil || json.Unmarshal(raw, &cur) != nil || cur.V != 1 || cur.Op != req.Operation || cur.O < 0 || cur.S < 0 {
+			return readPage{}, errors.New("config_read cursor is invalid")
+		}
+		if cur.F != fp {
+			return readPage{}, errors.New("config_read cursor does not belong to this request")
+		}
+		if isList && cur.H != "" && cur.H != catHash {
+			return readPage{}, errors.New("config_read cursor is stale because the catalog changed; restart list from the first page")
+		}
+		if cur.O > total {
+			return readPage{}, errors.New("config_read cursor is outside the current result set")
+		}
+	}
+	encCur := func(off, ok int) string {
+		b, _ := json.Marshal(readCursor{1, req.Operation, off, ok, fp, catHash})
+		return base64.RawURLEncoding.EncodeToString(b)
+	}
+	setN := func(p *readPage, n int) {
+		v := n
+		if isList {
+			p.Returned = &v
+		} else {
+			p.Processed = &v
+		}
+	}
+	page := readPage{Schema: "config.read.v1", Status: "success", Resource: req.Resource, Scope: req.Scope, Items: []any{}, Total: total}
+	if isList {
+		page.Schema, page.Metadata = "config.catalog.v1", cat.Metadata
+	}
+	setN(&page, 0)
 
-func (err missingResourceError) Error() string { return err.err.Error() }
-func (err missingResourceError) Unwrap() error { return err.err }
-
-// Missing marks an adapter error as an exact-ID absence. Storage and decoding
-// failures remain ordinary failures and are never mislabeled as missing.
-func Missing(err error) error {
-	if err == nil {
-		return nil
-	}
-	return missingResourceError{err: err}
-}
-
-// Mutation is one independently committed resource change. A single mutation
-// avoids pretending that heterogeneous resource writes can be atomic.
-type Mutation struct {
-	Operation string
-	Resource  string
-	ID        string
-	Scope     string
-	Revision  string
-	Value     map[string]any
-}
-
-// Adapter owns the storage and validation rules for exactly one resource.
-// Returning application values rather than encoded strings keeps serialization
-// and output limits at the tool boundary.
-type Adapter interface {
-	Descriptor() Descriptor
-	List(context.Context, ReadRequest) (any, error)
-	Get(context.Context, ReadRequest) (any, error)
-	Apply(context.Context, Mutation) (any, error)
-}
-
-// Registry routes stable resource names to implementations. It is immutable
-// after construction and therefore safe to share across concurrent reads.
-type Registry struct {
-	adapters    map[string]Adapter
-	descriptors map[string]Descriptor
-	names       []string
-}
-
-func New(adapters ...Adapter) (*Registry, error) {
-	registry := &Registry{
-		adapters:    make(map[string]Adapter, len(adapters)),
-		descriptors: make(map[string]Descriptor, len(adapters)),
-	}
-	for _, adapter := range adapters {
-		if adapter == nil {
-			return nil, errors.New("config resource adapter is nil")
-		}
-		descriptor := normalizeDescriptor(adapter.Descriptor())
-		if descriptor.Name == "" {
-			return nil, errors.New("config resource adapter name is empty")
-		}
-		if _, exists := registry.adapters[descriptor.Name]; exists {
-			return nil, fmt.Errorf("duplicate config resource adapter %q", descriptor.Name)
-		}
-		if err := validateDescriptor(descriptor); err != nil {
-			return nil, err
-		}
-		registry.adapters[descriptor.Name] = adapter
-		registry.descriptors[descriptor.Name] = descriptor
-		registry.names = append(registry.names, descriptor.Name)
-	}
-	sort.Strings(registry.names)
-	return registry, nil
-}
-
-func (r *Registry) Describe(resource string) ([]Descriptor, error) {
-	if r == nil {
-		return nil, errors.New("config resource registry is nil")
-	}
-	resource = strings.TrimSpace(resource)
-	if resource != "" {
-		if _, err := r.adapter(resource); err != nil {
-			return nil, err
-		}
-		return []Descriptor{r.descriptors[resource]}, nil
-	}
-	result := make([]Descriptor, 0, len(r.names))
-	for _, name := range r.names {
-		result = append(result, r.descriptors[name])
-	}
-	return result, nil
-}
-
-func (r *Registry) Read(ctx context.Context, request ReadRequest) (any, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	request.Operation = strings.TrimSpace(request.Operation)
-	if request.Operation == "" {
-		request.Operation = ReadList
-	}
-	request.Resource = strings.TrimSpace(request.Resource)
-	request.Scope = strings.TrimSpace(request.Scope)
-	request.Query = strings.TrimSpace(request.Query)
-	request.Cursor = strings.TrimSpace(request.Cursor)
-	request.IDs = compactStrings(request.IDs)
-	if request.Limit < 0 {
-		return nil, errors.New("config_read limit cannot be negative")
-	}
-	switch request.Operation {
-	case ReadDescribe:
-		return r.Describe(request.Resource)
-	case ReadList:
-		adapter, err := r.adapter(request.Resource)
-		if err != nil {
-			return nil, err
-		}
-		if err := r.validateRequest(request.Resource, request.Operation, request.Scope); err != nil {
-			return nil, err
-		}
-		catalog, err := adapter.List(ctx, request)
-		if err != nil {
-			return nil, err
-		}
-		value, ok := catalog.(Catalog)
-		if !ok {
-			return nil, fmt.Errorf("config resource %q returned %T from list, want Catalog", request.Resource, catalog)
-		}
-		return paginateCatalog(value, request)
-	case ReadGet:
-		if len(request.IDs) == 0 {
-			return nil, errors.New("config_read get requires at least one id")
-		}
-		adapter, err := r.adapter(request.Resource)
-		if err != nil {
-			return nil, err
-		}
-		if err := r.validateRequest(request.Resource, request.Operation, request.Scope); err != nil {
-			return nil, err
-		}
-		return r.readExactItems(ctx, adapter, request)
-	default:
-		return nil, fmt.Errorf("unsupported config read operation %q", request.Operation)
-	}
-}
-
-type readCursor struct {
-	Version     int    `json:"v"`
-	Operation   string `json:"op"`
-	Offset      int    `json:"o"`
-	Successes   int    `json:"s,omitempty"`
-	Fingerprint string `json:"f"`
-	CatalogHash string `json:"h,omitempty"`
-}
-
-func paginateCatalog(catalog Catalog, request ReadRequest) (ListResult, error) {
-	catalogHash, err := hashCatalog(catalog)
-	if err != nil {
-		return ListResult{}, fmt.Errorf("hash config catalog: %w", err)
-	}
-	cursor, err := decodeReadCursor(request.Cursor, request, ReadList)
-	if err != nil {
-		return ListResult{}, err
-	}
-	if cursor.CatalogHash != "" && cursor.CatalogHash != catalogHash {
-		return ListResult{}, errors.New("config_read cursor is stale because the catalog changed; restart list from the first page")
-	}
-	if cursor.Offset > len(catalog.Items) {
-		return ListResult{}, errors.New("config_read cursor is outside the current catalog")
-	}
-
-	result := ListResult{
-		Schema: "config.catalog.v1", Status: "success", Resource: request.Resource,
-		Scope: request.Scope, Metadata: catalog.Metadata, Items: []any{}, Total: len(catalog.Items),
-	}
-	for index := cursor.Offset; index < len(catalog.Items); index++ {
-		if request.Limit > 0 && len(result.Items) >= request.Limit {
-			break
-		}
-		candidate := result
-		candidate.Items = append(append([]any(nil), result.Items...), catalog.Items[index])
-		candidate.Returned = len(candidate.Items)
-		candidate.Truncated = index+1 < len(catalog.Items)
-		if candidate.Truncated {
-			candidate.Status = "partial"
-			candidate.NextCursor, err = encodeReadCursor(readCursor{
-				Version: 1, Operation: ReadList, Offset: index + 1,
-				Fingerprint: readRequestFingerprint(request, ReadList), CatalogHash: catalogHash,
-			})
-			if err != nil {
-				return ListResult{}, err
+	count, successes := 0, cur.S
+	for i := cur.O; i < total && (req.Limit <= 0 || count < req.Limit); i++ {
+		cand := page
+		cand.Items, cand.MissingIDs, cand.Failures = append([]any(nil), page.Items...), append([]string(nil), page.MissingIDs...), append([]readFailure(nil), page.Failures...)
+		candOK := successes
+		if isList {
+			cand.Items = append(cand.Items, cat.Items[i])
+		} else {
+			id := req.IDs[i]
+			item, err := h.get(ctx, readRequest{Operation: req.Operation, Resource: req.Resource, IDs: []string{id}, Scope: req.Scope, Query: req.Query})
+			switch {
+			case err == nil:
+				cand.Items, candOK = append(cand.Items, item), candOK+1
+			case errors.Is(err, errMissing) || errors.Is(err, fs.ErrNotExist):
+				cand.MissingIDs = append(cand.MissingIDs, id)
+			default:
+				cand.Failures = append(cand.Failures, readFailure{ID: id, Message: boundedError(err)})
 			}
 		}
-		if exceedsReadBudget(candidate, request.ResultMaxBytes) {
-			if len(result.Items) == 0 {
-				// One oversized item must still make progress. The shared result
-				// processor stores the complete page before bounding model context.
-				result = candidate
-			}
-			break
+		setN(&cand, count+1)
+		cand.Truncated = i+1 < total
+		cand.Status, cand.NextCursor = "success", ""
+		if cand.Truncated {
+			cand.Status, cand.NextCursor = "partial", encCur(i+1, candOK)
 		}
-		result = candidate
-	}
-	result.Returned = len(result.Items)
-	nextOffset := cursor.Offset + result.Returned
-	result.Truncated = nextOffset < len(catalog.Items)
-	if result.Truncated {
-		result.Status = "partial"
-		result.NextCursor, err = encodeReadCursor(readCursor{
-			Version: 1, Operation: ReadList, Offset: nextOffset,
-			Fingerprint: readRequestFingerprint(request, ReadList), CatalogHash: catalogHash,
-		})
-		if err != nil {
-			return ListResult{}, err
-		}
-	} else {
-		result.Status = "success"
-		result.NextCursor = ""
-	}
-	return result, nil
-}
-
-func (r *Registry) readExactItems(ctx context.Context, adapter Adapter, request ReadRequest) (GetResult, error) {
-	cursor, err := decodeReadCursor(request.Cursor, request, ReadGet)
-	if err != nil {
-		return GetResult{}, err
-	}
-	if cursor.Offset > len(request.IDs) {
-		return GetResult{}, errors.New("config_read cursor is outside the requested ids")
-	}
-	result := GetResult{
-		Schema: "config.read.v1", Status: "success", Resource: request.Resource,
-		Scope: request.Scope, Items: []any{}, Total: len(request.IDs),
-	}
-	successes := cursor.Successes
-	for index := cursor.Offset; index < len(request.IDs); index++ {
-		if request.Limit > 0 && result.Processed >= request.Limit {
-			break
-		}
-		id := request.IDs[index]
-		exact := request
-		exact.IDs = []string{id}
-		exact.Cursor = ""
-		exact.Limit = 0
-		exact.ResultMaxBytes = 0
-		item, itemErr := adapter.Get(ctx, exact)
-		candidate := result
-		candidate.Items = append([]any(nil), result.Items...)
-		candidate.MissingIDs = append([]string(nil), result.MissingIDs...)
-		candidate.Failures = append([]ReadFailure(nil), result.Failures...)
-		candidate.Processed++
-		candidateSuccesses := successes
-		switch {
-		case itemErr == nil:
-			candidate.Items = append(candidate.Items, item)
-			candidateSuccesses++
-		case isMissing(itemErr):
-			candidate.MissingIDs = append(candidate.MissingIDs, id)
-		default:
-			candidate.Failures = append(candidate.Failures, ReadFailure{ID: id, Message: boundedError(itemErr)})
-		}
-		candidate.Truncated = index+1 < len(request.IDs)
-		if candidate.Truncated {
-			candidate.Status = "partial"
-			candidate.NextCursor, err = encodeReadCursor(readCursor{
-				Version: 1, Operation: ReadGet, Offset: index + 1, Successes: candidateSuccesses,
-				Fingerprint: readRequestFingerprint(request, ReadGet),
-			})
-			if err != nil {
-				return GetResult{}, err
+		if req.ResultMaxBytes > 0 {
+			if b, err := json.Marshal(cand); err != nil || len(b) > req.ResultMaxBytes {
+				if count == 0 {
+					page, count, successes = cand, 1, candOK
+				}
+				break
 			}
 		}
-		if exceedsReadBudget(candidate, request.ResultMaxBytes) {
-			if result.Processed == 0 {
-				// Keep the item intact for the shared result processor and advance
-				// both counters so an oversized final success is not lost.
-				result = candidate
-				successes = candidateSuccesses
-			}
-			break
-		}
-		result = candidate
-		successes = candidateSuccesses
+		page, count, successes = cand, count+1, candOK
 	}
-	nextOffset := cursor.Offset + result.Processed
-	result.Truncated = nextOffset < len(request.IDs)
-	if result.Truncated {
-		result.Status = "partial"
-		result.NextCursor, err = encodeReadCursor(readCursor{
-			Version: 1, Operation: ReadGet, Offset: nextOffset, Successes: successes,
-			Fingerprint: readRequestFingerprint(request, ReadGet),
-		})
-		if err != nil {
-			return GetResult{}, err
-		}
-	} else {
-		result.NextCursor = ""
-		if len(result.MissingIDs) > 0 || len(result.Failures) > 0 {
-			result.Status = "partial"
-		}
+	page.Truncated = cur.O+count < total
+	page.Status, page.NextCursor = "success", ""
+	if page.Truncated {
+		page.Status, page.NextCursor = "partial", encCur(cur.O+count, successes)
+	} else if !isList && (len(page.MissingIDs) > 0 || len(page.Failures) > 0) {
+		page.Status = "partial"
 	}
-	if !result.Truncated && successes == 0 {
-		return GetResult{}, fmt.Errorf("config_read found none of the %d requested %s ids", len(request.IDs), request.Resource)
+	if !isList && !page.Truncated && successes == 0 {
+		return readPage{}, fmt.Errorf("config_read found none of the %d requested %s ids", total, req.Resource)
 	}
-	return result, nil
-}
-
-func isMissing(err error) bool {
-	var marked missingResourceError
-	return errors.As(err, &marked) || errors.Is(err, fs.ErrNotExist)
+	return page, nil
 }
 
 func boundedError(err error) string {
-	const maxBytes = 4096
-	message := strings.TrimSpace(err.Error())
-	if len(message) <= maxBytes {
-		return message
+	msg := strings.TrimSpace(err.Error())
+	if len(msg) <= 4096 {
+		return msg
 	}
-	message = message[:maxBytes]
-	for len(message) > 0 && !utf8.ValidString(message) {
-		message = message[:len(message)-1]
+	msg = msg[:4096]
+	for len(msg) > 0 && !utf8.ValidString(msg) {
+		msg = msg[:len(msg)-1]
 	}
-	return message + "…"
+	return msg + "…"
 }
 
-func exceedsReadBudget(value any, maxBytes int) bool {
-	if maxBytes <= 0 {
-		return false
-	}
-	encoded, err := json.Marshal(value)
-	return err != nil || len(encoded) > maxBytes
-}
-
-func hashCatalog(catalog Catalog) (string, error) {
-	encoded, err := json.Marshal(catalog)
+func shortHash(v any) (string, error) {
+	b, err := json.Marshal(v)
 	if err != nil {
 		return "", err
 	}
-	digest := sha256.Sum256(encoded)
-	return hex.EncodeToString(digest[:16]), nil
-}
-
-func encodeReadCursor(cursor readCursor) (string, error) {
-	encoded, err := json.Marshal(cursor)
-	if err != nil {
-		return "", err
-	}
-	return base64.RawURLEncoding.EncodeToString(encoded), nil
-}
-
-func decodeReadCursor(value string, request ReadRequest, operation string) (readCursor, error) {
-	if strings.TrimSpace(value) == "" {
-		return readCursor{Version: 1, Operation: operation, Fingerprint: readRequestFingerprint(request, operation)}, nil
-	}
-	decoded, err := base64.RawURLEncoding.DecodeString(value)
-	if err != nil {
-		return readCursor{}, errors.New("config_read cursor is invalid")
-	}
-	var cursor readCursor
-	if err := json.Unmarshal(decoded, &cursor); err != nil || cursor.Version != 1 || cursor.Operation != operation || cursor.Offset < 0 || cursor.Successes < 0 {
-		return readCursor{}, errors.New("config_read cursor is invalid")
-	}
-	if cursor.Fingerprint != readRequestFingerprint(request, operation) {
-		return readCursor{}, errors.New("config_read cursor does not belong to this request")
-	}
-	return cursor, nil
-}
-
-func readRequestFingerprint(request ReadRequest, operation string) string {
-	payload := struct {
-		Operation string   `json:"operation"`
-		Resource  string   `json:"resource"`
-		IDs       []string `json:"ids,omitempty"`
-		Scope     string   `json:"scope,omitempty"`
-		Query     string   `json:"query,omitempty"`
-	}{operation, request.Resource, request.IDs, request.Scope, request.Query}
-	encoded, _ := json.Marshal(payload)
-	digest := sha256.Sum256(encoded)
-	return hex.EncodeToString(digest[:16])
-}
-
-func (r *Registry) Apply(ctx context.Context, mutation Mutation) (any, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	mutation.Operation = strings.TrimSpace(mutation.Operation)
-	mutation.Resource = strings.TrimSpace(mutation.Resource)
-	mutation.ID = strings.TrimSpace(mutation.ID)
-	mutation.Scope = strings.TrimSpace(mutation.Scope)
-	mutation.Revision = strings.TrimSpace(mutation.Revision)
-	switch mutation.Operation {
-	case ApplyCreate:
-		if len(mutation.Value) == 0 {
-			return nil, errors.New("config_apply create requires value")
-		}
-	case ApplyUpdate:
-		if mutation.ID == "" {
-			return nil, errors.New("config_apply update requires id")
-		}
-		if mutation.Revision == "" {
-			return nil, errors.New("config_apply update requires revision from config_read")
-		}
-		if len(mutation.Value) == 0 {
-			return nil, errors.New("config_apply update requires value")
-		}
-	case ApplyDelete:
-		if mutation.ID == "" {
-			return nil, errors.New("config_apply delete requires id")
-		}
-		if mutation.Revision == "" {
-			return nil, errors.New("config_apply delete requires revision from config_read")
-		}
-	default:
-		return nil, fmt.Errorf("unsupported config mutation operation %q", mutation.Operation)
-	}
-	adapter, err := r.adapter(mutation.Resource)
-	if err != nil {
-		return nil, err
-	}
-	if err := r.validateRequest(mutation.Resource, mutation.Operation, mutation.Scope); err != nil {
-		return nil, err
-	}
-	return adapter.Apply(ctx, mutation)
-}
-
-func (r *Registry) validateRequest(resource, operation, scope string) error {
-	descriptor, ok := r.descriptors[resource]
-	if !ok {
-		return fmt.Errorf("unknown config resource %q", resource)
-	}
-	if !containsString(descriptor.Operations, operation) {
-		return fmt.Errorf("config resource %q does not support operation %q", resource, operation)
-	}
-	if scope != "" && len(descriptor.Scopes) != 0 && !containsString(descriptor.Scopes, scope) {
-		return fmt.Errorf("config resource %q does not support scope %q; available: %s", resource, scope, strings.Join(descriptor.Scopes, ", "))
-	}
-	return nil
-}
-
-func (r *Registry) adapter(resource string) (Adapter, error) {
-	if r == nil {
-		return nil, errors.New("config resource registry is nil")
-	}
-	resource = strings.TrimSpace(resource)
-	if resource == "" {
-		return nil, errors.New("config resource is required")
-	}
-	adapter, ok := r.adapters[resource]
-	if !ok {
-		return nil, fmt.Errorf("unknown config resource %q; available: %s", resource, strings.Join(r.names, ", "))
-	}
-	return adapter, nil
-}
-
-func normalizeDescriptor(descriptor Descriptor) Descriptor {
-	descriptor.Name = strings.TrimSpace(descriptor.Name)
-	descriptor.Description = strings.TrimSpace(descriptor.Description)
-	descriptor.RevisionField = strings.TrimSpace(descriptor.RevisionField)
-	descriptor.Reference = strings.TrimSpace(descriptor.Reference)
-	descriptor.Scopes = compactStrings(descriptor.Scopes)
-	descriptor.Operations = compactStrings(descriptor.Operations)
-	return descriptor
-}
-
-func validateDescriptor(descriptor Descriptor) error {
-	if descriptor.Name == "" {
-		return errors.New("config resource adapter name is empty")
-	}
-	if len(descriptor.Operations) == 0 {
-		return fmt.Errorf("config resource adapter %q declares no operations", descriptor.Name)
-	}
-	for _, operation := range descriptor.Operations {
-		switch operation {
-		case ReadList, ReadGet, ApplyCreate, ApplyUpdate, ApplyDelete:
-		default:
-			return fmt.Errorf("config resource adapter %q declares unknown operation %q", descriptor.Name, operation)
-		}
-	}
-	if (containsString(descriptor.Operations, ApplyUpdate) || containsString(descriptor.Operations, ApplyDelete)) && descriptor.RevisionField == "" {
-		return fmt.Errorf("config resource adapter %q must declare revision_field for update or delete", descriptor.Name)
-	}
-	return nil
-}
-
-func containsString(values []string, target string) bool {
-	for _, value := range values {
-		if value == target {
-			return true
-		}
-	}
-	return false
-}
-
-func compactStrings(values []string) []string {
-	seen := make(map[string]bool, len(values))
-	result := make([]string, 0, len(values))
-	for _, value := range values {
-		value = strings.TrimSpace(value)
-		if value == "" || seen[value] {
-			continue
-		}
-		seen[value] = true
-		result = append(result, value)
-	}
-	return result
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:16]), nil
 }

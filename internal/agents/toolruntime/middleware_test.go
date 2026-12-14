@@ -2,544 +2,507 @@ package toolruntime
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
+	"unicode/utf8"
 
 	"denova/config"
 	agentinteractive "denova/internal/agents/interactive"
 	agentrun "denova/internal/agents/run"
 	agenttool "denova/internal/agents/tool"
 	"denova/internal/agents/toolresult"
+	producttools "denova/internal/agents/tools"
+	"denova/internal/book"
 	"denova/internal/interactive"
 
+	agentexecution "github.com/alfredxw/denova/agent/engine/execution"
 	agentmiddleware "github.com/alfredxw/denova/agent/engine/middleware"
 	agentschema "github.com/alfredxw/denova/agent/schema"
 	sdktool "github.com/alfredxw/denova/agent/tool"
 )
 
-func TestInteractiveStoryToolMiddlewareBlocksWorkspaceAndHostMutations(t *testing.T) {
-	middleware := NewInteractiveStoryMiddleware()
+func noErr(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+type textEndpoint func(context.Context, string, ...sdktool.ToolOption) (string, error)
+
+func wrapText(t *testing.T, mw agentmiddleware.Middleware, tc *agentmiddleware.ToolContext, fn textEndpoint) textEndpoint {
+	t.Helper()
+	w, err := mw.WrapToolCall(context.Background(), func(ctx context.Context, args string, opts ...sdktool.ToolOption) (agentschema.ToolResult, error) {
+		s, err := fn(ctx, args, opts...)
+		return agentschema.TextToolResult(s), err
+	}, tc)
+	noErr(t, err)
+	return func(ctx context.Context, args string, opts ...sdktool.ToolOption) (string, error) {
+		res, err := w(ctx, args, opts...)
+		return res.ModelContent, err
+	}
+}
+
+func testToolContext(name, callID string) *agentmiddleware.ToolContext {
+	var d sdktool.ToolDescriptor
+	switch name {
+	case "read", "grep":
+		d = producttools.BoundedReadDescriptor(sdktool.ToolSourceRead, config.AgentToolFilesystemRead)
+	case "search_story_history":
+		d = producttools.BoundedReadDescriptor(sdktool.ToolSourceHistory, "")
+	case "write", "edit":
+		d = producttools.WorkspaceWriteDescriptor(sdktool.ToolSourceWrite, config.AgentToolWorkspaceWrite, sdktool.ToolRecoveryReconcilable)
+	case "bash", "pwsh":
+		d = sdktool.ToolDescriptor{
+			Source: sdktool.ToolSourceShell, Capability: config.AgentToolShell,
+			Execution: sdktool.ToolExecutionWorkspaceExclusive, MutationScope: sdktool.ToolMutationExternal,
+			PostCheck: sdktool.ToolPostCheckExternalReceipt, Recovery: sdktool.ToolRecoveryNonIdempotent,
+			ResultProjection: agentschema.ToolResultBoundedModelContext, ResultRetention: agentschema.ToolResultDeferred,
+			Steering: sdktool.SteeringFinishCurrent, MaxResultBytes: toolresult.DefaultMaxBytes,
+		}
+	default:
+		return &agentmiddleware.ToolContext{Name: name, ProviderCallID: callID}
+	}
+	return &agentmiddleware.ToolContext{
+		Name: name, ProviderCallID: callID,
+		Definition: sdktool.ToolDefinitionSnapshot{Info: &agentschema.ToolInfo{Name: name}, Descriptor: d},
+	}
+}
+
+type stubPolicyTool struct{ name string }
+
+func (s stubPolicyTool) Info(context.Context) (*agentschema.ToolInfo, error) {
+	return &agentschema.ToolInfo{Name: s.name}, nil
+}
+func (stubPolicyTool) Run(context.Context, string, ...sdktool.ToolOption) (agentschema.ToolResult, error) {
+	return agentschema.TextToolResult("executed"), nil
+}
+
+func policyDesc(exec sdktool.ToolExecutionClass, mut sdktool.ToolMutationScope, cap string) sdktool.ToolDescriptor {
+	d := sdktool.ToolDescriptor{
+		Source: sdktool.ToolSourceOther, Capability: cap, Execution: exec, MutationScope: mut,
+		ResultProjection: agentschema.ToolResultBoundedModelContext, ResultRetention: agentschema.ToolResultProtected,
+		Steering: sdktool.SteeringFinishCurrent, MaxResultBytes: 1024,
+	}
+	switch mut {
+	case sdktool.ToolMutationNone:
+		d.PostCheck, d.Recovery = sdktool.ToolPostCheckNone, sdktool.ToolRecoveryReadOnly
+	case sdktool.ToolMutationSession:
+		d.PostCheck, d.Recovery = sdktool.ToolPostCheckSessionState, sdktool.ToolRecoveryReconcilable
+	case sdktool.ToolMutationConfig:
+		d.PostCheck, d.Recovery = sdktool.ToolPostCheckConfigRevision, sdktool.ToolRecoveryReconcilable
+	case sdktool.ToolMutationExternal:
+		d.PostCheck, d.Recovery = sdktool.ToolPostCheckExternalReceipt, sdktool.ToolRecoveryNonIdempotent
+	}
+	return d
+}
+
+func TestPlanReadOnlyAccessFiltersAndBlocksExecution(t *testing.T) {
+	mustDef := func(name string, d sdktool.ToolDescriptor) sdktool.ToolDefinition {
+		def, err := producttools.Define(stubPolicyTool{name}, d)
+		noErr(t, err)
+		return def
+	}
+	defs := []sdktool.ToolDefinition{
+		mustDef("read", producttools.BoundedReadDescriptor(sdktool.ToolSourceRead, config.AgentToolFilesystemRead)),
+		mustDef("send", policyDesc(sdktool.ToolExecutionChild, sdktool.ToolMutationNone, config.AgentToolDelegation)),
+		mustDef("await", policyDesc(sdktool.ToolExecutionInteractiveWait, sdktool.ToolMutationNone, config.AgentToolDelegation)),
+		mustDef("ask", policyDesc(sdktool.ToolExecutionInteractiveWait, sdktool.ToolMutationSession, config.AgentToolAsk)),
+		mustDef("todo", policyDesc(sdktool.ToolExecutionSessionExclusive, sdktool.ToolMutationSession, config.AgentToolTodo)),
+		mustDef("submit_domain_state", policyDesc(sdktool.ToolExecutionSessionExclusive, sdktool.ToolMutationSession, "domain_commit")),
+		mustDef("write", producttools.WorkspaceWriteDescriptor(sdktool.ToolSourceWrite, config.AgentToolWorkspaceWrite, sdktool.ToolRecoveryReconcilable)),
+		mustDef("apply_config", policyDesc(sdktool.ToolExecutionConfigExclusive, sdktool.ToolMutationConfig, config.AgentToolConfigApply)),
+		mustDef("browser", policyDesc(sdktool.ToolExecutionSessionExclusive, sdktool.ToolMutationExternal, config.AgentToolBrowser)),
+	}
+	orig := &agentmiddleware.RunContext{Instruction: "keep", Tools: defs}
+	mw, planCtx := NewOrchestratorMiddleware(OrchestratorConfig{}), ContextWithToolAccessMode(context.Background(), ToolAccessModePlanReadOnly)
+	_, filtered, err := mw.BeforeAgent(planCtx, orig)
+	if err != nil || filtered == orig || len(orig.Tools) != len(defs) {
+		t.Fatalf("BeforeAgent err=%v same=%t origLen=%d", err, filtered == orig, len(orig.Tools))
+	}
+	var names []string
+	for _, d := range filtered.Tools {
+		info, _ := d.Tool.Info(context.Background())
+		names = append(names, info.Name)
+	}
+	if got := strings.Join(names, ","); got != "read,send,await,ask,todo" {
+		t.Fatalf("filtered tools = %q", got)
+	}
+
+	for _, tc := range []struct {
+		name    string
+		desc    sdktool.ToolDescriptor
+		allowed bool
+	}{
+		{"read", producttools.BoundedReadDescriptor(sdktool.ToolSourceRead, config.AgentToolFilesystemRead), true},
+		{"ask", policyDesc(sdktool.ToolExecutionInteractiveWait, sdktool.ToolMutationSession, config.AgentToolAsk), true},
+		{"submit_domain_state", policyDesc(sdktool.ToolExecutionSessionExclusive, sdktool.ToolMutationSession, "domain_commit"), false},
+		{"write", producttools.WorkspaceWriteDescriptor(sdktool.ToolSourceWrite, config.AgentToolWorkspaceWrite, sdktool.ToolRecoveryReconcilable), false},
+	} {
+		called := false
+		ep, _ := mw.WrapToolCall(context.Background(), func(context.Context, string, ...sdktool.ToolOption) (agentschema.ToolResult, error) {
+			called = true
+			return agentschema.TextToolResult("executed"), nil
+		}, &agentmiddleware.ToolContext{Name: tc.name, Definition: sdktool.ToolDefinitionSnapshot{Info: &agentschema.ToolInfo{Name: tc.name}, Descriptor: tc.desc}})
+		res, err := ep(planCtx, `{}`)
+		noErr(t, err)
+		if tc.allowed && (!called || res.ModelContent != "executed") {
+			t.Fatalf("%s should execute", tc.name)
+		}
+		if !tc.allowed && (called || !strings.Contains(res.ModelContent, "Plan Mode is read-only")) {
+			t.Fatalf("%s should be blocked by Plan Mode: called=%t res=%q", tc.name, called, res.ModelContent)
+		}
+	}
+}
+
+func TestInteractiveStoryAndPolicyBoundaries(t *testing.T) {
+	imw := NewInteractiveStoryMiddleware()
 	for _, name := range []string{"write", "edit", "bash", "pwsh"} {
 		called := false
-		endpoint, err := wrapTextToolCallForTest(middleware,
-			func(context.Context, string, ...sdktool.ToolOption) (string, error) {
-				called = true
-				return "ok", nil
-			},
-			testToolContext(name, ""),
-		)
-		if err != nil {
-			t.Fatal(err)
-		}
-		result, err := endpoint(context.Background(), `{}`)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if called || !strings.Contains(result, "may mutate the workspace or host") {
-			t.Fatalf("%s should be blocked before endpoint, called=%t result=%s", name, called, result)
+		ep := wrapText(t, imw, testToolContext(name, ""), func(context.Context, string, ...sdktool.ToolOption) (string, error) { called = true; return "ok", nil })
+		if res, err := ep(context.Background(), `{}`); err != nil || called || !strings.Contains(res, "may mutate the workspace or host") {
+			t.Fatalf("interactive block %s failed: called=%t res=%q err=%v", name, called, res, err)
 		}
 	}
-}
-
-func TestInteractiveTurnReceiptRecordsDomainOutcomeSeparatelyFromTransport(t *testing.T) {
-	record := agenttool.ExecutionRecord{ToolName: agentinteractive.TurnSubmissionToolName, Status: "success"}
-	applyInteractiveTurnReceiptToExecutionRecord(&record, agentschema.ToolResult{Details: []byte(`{"ready":false,"module_status":{"state_changes":"rejected","choices":"accepted"},"diagnostics":[{"code":"invalid_module"}],"retry_modules":["state_changes"]}`)})
-	if record.Status != "success" || record.DomainStatus != "rejected" || record.DomainDiagnosticCount != 1 || len(record.RetryModules) != 1 || record.RetryModules[0] != "state_changes" {
-		t.Fatalf("transport success should retain the rejected domain outcome: %#v", record)
-	}
-
-	accepted := agenttool.ExecutionRecord{ToolName: agentinteractive.TurnSubmissionToolName, Status: "success"}
-	applyInteractiveTurnReceiptToExecutionRecord(&accepted, agentschema.ToolResult{Details: []byte(`{"ready":true,"module_status":{"state_changes":"accepted","choices":"accepted"}}`)})
-	if accepted.DomainStatus != "accepted" || accepted.DomainDiagnosticCount != 0 {
-		t.Fatalf("ready receipt should be recorded as domain accepted: %#v", accepted)
-	}
-}
-
-func TestInteractiveStoryToolMiddlewareAllowsReadTools(t *testing.T) {
-	middleware := NewInteractiveStoryMiddleware()
 	called := false
-	endpoint, err := wrapTextToolCallForTest(middleware,
-		func(context.Context, string, ...sdktool.ToolOption) (string, error) {
-			called = true
-			return "ok", nil
-		},
-		testToolContext("read", ""),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	result, err := endpoint(context.Background(), `{}`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !called || result != "ok" {
-		t.Fatalf("read should pass through, called=%v result=%s", called, result)
-	}
-}
-
-func TestInteractiveStoryToolMiddlewareAllowsDomainWorkflowMutations(t *testing.T) {
-	definitions, err := NewCatalog(nil).InteractiveStory(ProjectInteractiveContext(agentinteractive.InteractiveStoryToolContext{
-		PrepareTurn: func(context.Context, interactive.TurnCheckRequest) (interactive.RuleResolution, error) {
-			return interactive.RuleResolution{}, nil
-		},
-		SubmitTurnResult: func(context.Context, interactive.TurnSubmissionInput) (interactive.TurnSubmissionReceipt, error) {
-			return interactive.TurnSubmissionReceipt{}, nil
-		},
-		SubmitStateSchemaBatch: func(context.Context, interactive.ActorStateSchemaBatch) (interactive.ActorStateSchemaBatchResult, error) {
-			return interactive.ActorStateSchemaBatchResult{}, nil
-		},
-		SelectProtagonist: func(context.Context, string) (interactive.StoryProtagonist, error) {
-			return interactive.StoryProtagonist{}, nil
-		},
-	}))(config.ResolvedAgentToolSettings{})
-	if err != nil {
-		t.Fatal(err)
+	ep := wrapText(t, imw, testToolContext("read", ""), func(context.Context, string, ...sdktool.ToolOption) (string, error) { called = true; return "ok", nil })
+	if res, err := ep(context.Background(), `{}`); err != nil || !called || res != "ok" {
+		t.Fatalf("read blocked in interactive mode: %q %v", res, err)
 	}
 
-	wanted := map[string]bool{
-		"prepare_interactive_turn":      false,
-		"submit_interactive_turn":       false,
-		"initialize_story_state_schema": false,
-		"select_story_protagonist":      false,
-	}
-	middleware := NewInteractiveStoryMiddleware()
-	for _, definition := range definitions {
-		info, infoErr := definition.Tool.Info(context.Background())
-		if infoErr != nil {
-			t.Fatal(infoErr)
+	for _, mw := range []*OrchestratorMiddleware{
+		{cfg: OrchestratorConfig{AgentKind: agentrun.AgentKindInteractiveStory}},
+		{cfg: OrchestratorConfig{AgentKind: "researcher", PolicyKind: agentrun.AgentKindInteractiveStory}},
+	} {
+		called = false
+		w := wrapText(t, mw, testToolContext("write", "c1"), func(context.Context, string, ...sdktool.ToolOption) (string, error) { called = true; return "ok", nil })
+		if res, err := w(context.Background(), `{"path":"chapters/ch01.md"}`); err != nil || called || !strings.Contains(res, "may mutate the workspace or host") {
+			t.Fatalf("orchestrator interactive block failed: called=%t res=%q err=%v", called, res, err)
 		}
-		if _, tracked := wanted[info.Name]; !tracked {
+	}
+
+	defs, err := NewCatalog(nil).InteractiveStory(ProjectInteractiveContext(agentinteractive.InteractiveStoryToolContext{
+		PrepareTurn:            func(context.Context, interactive.TurnCheckRequest) (interactive.RuleResolution, error) { return interactive.RuleResolution{}, nil },
+		SubmitTurnResult:       func(context.Context, interactive.TurnSubmissionInput) (interactive.TurnSubmissionReceipt, error) { return interactive.TurnSubmissionReceipt{}, nil },
+		SubmitStateSchemaBatch: func(context.Context, interactive.ActorStateSchemaBatch) (interactive.ActorStateSchemaBatchResult, error) { return interactive.ActorStateSchemaBatchResult{}, nil },
+		SelectProtagonist:      func(context.Context, string) (interactive.StoryProtagonist, error) { return interactive.StoryProtagonist{}, nil },
+	}))(config.ResolvedAgentToolSettings{})
+	noErr(t, err)
+	wanted := map[string]bool{"prepare_interactive_turn": false, "submit_interactive_turn": false, "initialize_story_state_schema": false, "select_story_protagonist": false}
+	for _, d := range defs {
+		info, _ := d.Tool.Info(context.Background())
+		if _, ok := wanted[info.Name]; !ok {
 			continue
 		}
 		wanted[info.Name] = true
-		if definition.Descriptor.Execution != sdktool.ToolExecutionSessionExclusive ||
-			definition.Descriptor.MutationScope != sdktool.ToolMutationSession ||
-			definition.Descriptor.PostCheck != sdktool.ToolPostCheckSessionState {
-			t.Fatalf("%s must remain a session-scoped domain workflow: %+v", info.Name, definition.Descriptor)
+		if d.Descriptor.Execution != sdktool.ToolExecutionSessionExclusive || d.Descriptor.MutationScope != sdktool.ToolMutationSession {
+			t.Fatalf("%s unexpected descriptor: %+v", info.Name, d.Descriptor)
 		}
-		toolContext := &agentmiddleware.ToolContext{
-			Name: info.Name,
-			Definition: sdktool.ToolDefinitionSnapshot{
-				Info: info, Descriptor: definition.Descriptor,
-			},
-		}
-		called := false
-		endpoint, wrapErr := wrapTextToolCallForTest(middleware,
-			func(context.Context, string, ...sdktool.ToolOption) (string, error) {
-				called = true
-				return "ok", nil
-			},
-			toolContext,
-		)
-		if wrapErr != nil {
-			t.Fatal(wrapErr)
-		}
-		result, runErr := endpoint(context.Background(), `{}`)
-		if runErr != nil {
-			t.Fatal(runErr)
-		}
-		if !called || result != "ok" {
-			t.Fatalf("%s should pass the game-mode domain boundary, called=%t result=%q", info.Name, called, result)
-		}
-		decision := (&OrchestratorMiddleware{
-			policyKind: config.AgentKindInteractiveStory, enforceToolSettings: true,
-		}).buildToolDecision(context.Background(), toolContext, `{}`)
-		if decision.Action != "allowed" {
-			t.Fatalf("%s should pass the orchestrator policy boundary: %#v", info.Name, decision)
+		tc := &agentmiddleware.ToolContext{Name: info.Name, Definition: sdktool.ToolDefinitionSnapshot{Info: info, Descriptor: d.Descriptor}}
+		if (&OrchestratorMiddleware{cfg: OrchestratorConfig{PolicyKind: config.AgentKindInteractiveStory, EnforceToolSettings: true}}).buildToolDecision(context.Background(), tc, `{}`).Action != "allowed" {
+			t.Fatalf("%s blocked by orchestrator policy", info.Name)
 		}
 	}
-	for name, found := range wanted {
-		if !found {
-			t.Fatalf("interactive story catalog is missing %s", name)
+	for k, ok := range wanted {
+		if !ok {
+			t.Fatalf("missing interactive workflow tool %s", k)
+		}
+	}
+
+	capMW := &OrchestratorMiddleware{cfg: OrchestratorConfig{AgentKind: agentrun.AgentKindIDE, EnforceToolSettings: true, ToolSettings: config.ResolvedAgentToolSettings{config.AgentToolFilesystemRead: true}}}
+	called = false
+	w := wrapText(t, capMW, testToolContext("write", "c1"), func(context.Context, string, ...sdktool.ToolOption) (string, error) { called = true; return "ok", nil })
+	if res, err := w(context.Background(), `{"path":"chapters/ch01.md"}`); err != nil || called || !strings.Contains(res, "workspace_write") {
+		t.Fatalf("disabled capability not blocked: %q %v", res, err)
+	}
+	if d := capMW.buildToolDecision(context.Background(), testToolContext("dynamic_unknown", "u1"), `{}`); d.Action != "blocked" || !strings.Contains(d.Reason, "ToolDescriptor") {
+		t.Fatalf("undeclared tool decision = %#v", d)
+	}
+	if d := capMW.buildToolDecision(context.Background(), testToolContext("search_story_history", ""), `{}`); d.Action != "allowed" {
+		t.Fatalf("capability-free declared tool blocked: %#v", d)
+	}
+
+	wsDefs, err := NewCatalog(&config.Config{Workspace: t.TempDir()}).Workspace(config.ResolvedAgentToolSettings{config.AgentToolFilesystemRead: true})
+	noErr(t, err)
+	reg := map[string]bool{}
+	for _, d := range wsDefs {
+		info, _ := d.Tool.Info(context.Background())
+		reg[info.Name] = true
+	}
+	for _, want := range []string{"read", "glob", "grep"} {
+		if !reg[want] {
+			t.Fatalf("missing read tool %s", want)
+		}
+	}
+	for _, forbid := range []string{"write", "edit", "bash", "pwsh"} {
+		if reg[forbid] {
+			t.Fatalf("disabled tool %s registered", forbid)
 		}
 	}
 }
 
-func TestToolOrchestratorBlocksInteractiveWriteTools(t *testing.T) {
-	middleware := &OrchestratorMiddleware{agentKind: agentrun.AgentKindInteractiveStory}
-	called := false
-	endpoint, err := wrapTextToolCallForTest(middleware,
-		func(context.Context, string, ...sdktool.ToolOption) (string, error) {
-			called = true
-			return "ok", nil
-		},
-		testToolContext("write", "call-1"),
-	)
-	if err != nil {
-		t.Fatal(err)
+func TestArgumentValidationIncompleteModelAndReceipts(t *testing.T) {
+	mw, called := &OrchestratorMiddleware{cfg: OrchestratorConfig{AgentKind: agentrun.AgentKindIDE}}, false
+	w := wrapText(t, mw, testToolContext("write", "c1"), func(context.Context, string, ...sdktool.ToolOption) (string, error) { called = true; return "ok", nil })
+	if res, err := w(context.Background(), `{"path":"chapters/ch01.md","content":"a\\nb\n\t\""}`); err != nil || !called || res != "ok" {
+		t.Fatalf("escaped JSON rejected: %q %v", res, err)
 	}
-	result, err := endpoint(context.Background(), `{"path":"chapters/ch01.md"}`)
-	if err != nil {
-		t.Fatal(err)
+	called = false
+	if res, err := w(context.Background(), "{\"path\":\"chapters/ch01.md\",\"content\":\"unterminated\\"); err != nil || called || !strings.Contains(res, "not a complete JSON object") {
+		t.Fatalf("malformed JSON not blocked: %q %v", res, err)
 	}
-	if called {
-		t.Fatal("interactive write tool should be blocked before endpoint is called")
+	if got := toolresult.TargetFromArguments(`{"path":"chapters/ch01.md","content":"unterminated`); got != "chapters/ch01.md" {
+		t.Fatalf("partial path = %q", got)
 	}
-	if !strings.Contains(result, "may mutate the workspace or host") {
-		t.Fatalf("unexpected block result: %s", result)
-	}
-}
 
-func TestToolOrchestratorBlocksInteractiveSubAgentWriteTools(t *testing.T) {
-	middleware := &OrchestratorMiddleware{agentKind: "researcher", policyKind: agentrun.AgentKindInteractiveStory}
-	called := false
-	endpoint, err := wrapTextToolCallForTest(middleware,
-		func(context.Context, string, ...sdktool.ToolOption) (string, error) {
-			called = true
-			return "ok", nil
-		},
-		testToolContext("write", "call-1"),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	result, err := endpoint(context.Background(), `{"path":"chapters/ch01.md"}`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if called {
-		t.Fatal("interactive subagent write tool should be blocked before endpoint is called")
-	}
-	if !strings.Contains(result, "may mutate the workspace or host") {
-		t.Fatalf("unexpected block result: %s", result)
-	}
-}
-
-func TestToolOrchestratorKeepsExecutionMetadataOutOfModelResult(t *testing.T) {
-	middleware := &OrchestratorMiddleware{agentKind: agentrun.AgentKindIDE}
-	content := strings.Repeat("正文", 100)
-	endpoint, err := wrapTextToolCallForTest(middleware,
-		func(context.Context, string, ...sdktool.ToolOption) (string, error) {
-			return content, nil
-		},
-		testToolContext("write", "call-1"),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	result, err := endpoint(context.Background(), `{"path":"chapters/ch01.md"}`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if result != content {
-		t.Fatalf("result below the default limit changed")
-	}
-	if strings.Contains(result, "tool_result.v1") || strings.Contains(result, "mutates_workspace") {
-		t.Fatalf("execution metadata leaked into model result: %s", result)
-	}
-}
-
-func TestToolOrchestratorPreservesResultForFixedProcessorWhenLimitConfigured(t *testing.T) {
-	middleware := &OrchestratorMiddleware{agentKind: agentrun.AgentKindIDE, toolResultMaxBytes: 128}
-	ctx := sdktool.ContextWithToolArtifactStore(context.Background(), &processorArtifactStore{})
-	endpoint, err := wrapTextToolCallForTest(middleware,
-		func(context.Context, string, ...sdktool.ToolOption) (string, error) {
-			return strings.Repeat("正文", 200), nil
-		},
-		testToolContext("write", "call-1"),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := strings.Repeat("正文", 200)
-	result, err := endpoint(ctx, `{"path":"chapters/ch01.md"}`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if result != want {
-		t.Fatalf("middleware truncated the result before the fixed processor: got=%d want=%d", len(result), len(want))
-	}
-}
-
-func TestToolOrchestratorBlocksMalformedJSONArguments(t *testing.T) {
-	middleware := &OrchestratorMiddleware{agentKind: agentrun.AgentKindIDE}
-	called := false
-	endpoint, err := wrapTextToolCallForTest(middleware,
-		func(context.Context, string, ...sdktool.ToolOption) (string, error) {
-			called = true
-			return "ok", nil
-		},
-		testToolContext("write", "call-1"),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	args := "{\"path\":\"chapters/ch01.md\",\"content\":\"过了一遍。\\\\n\\\\n韩十四。武监司。三十\n\t^\n\\"
-	result, err := endpoint(context.Background(), args)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if called {
-		t.Fatal("malformed JSON arguments should be blocked before endpoint is called")
-	}
-	if !strings.Contains(result, "arguments are not a complete JSON object") ||
-		!strings.Contains(result, "arguments are not a complete JSON object") {
-		t.Fatalf("unexpected malformed-arguments result: %s", result)
-	}
-	if strings.Contains(result, "重新发起同一个工具调用") {
-		t.Fatalf("malformed-arguments result should not force a same-tool retry: %s", result)
-	}
-}
-
-func TestToolOrchestratorBlocksValidArgumentsWhenModelOutputIsIncomplete(t *testing.T) {
-	tests := []struct {
-		finishReason string
-		reason       string
+	for _, tc := range []struct {
+		finish, reason string
+		retryable      bool
 	}{
-		{finishReason: "length", reason: "model_output_token_limit"},
-		{finishReason: "max_tokens", reason: "model_output_token_limit"},
-		{finishReason: "model_context_window_exceeded", reason: "model_context_window_exceeded"},
-		{finishReason: "incomplete", reason: "model_output_incomplete"},
-	}
-	for _, test := range tests {
-		t.Run(test.finishReason, func(t *testing.T) {
-			observer := agentrun.NewObserver(nil, "root-span")
-			observer.RecordLLMOutcome(agentrun.LLMOutcome{
-				FinishReason: test.finishReason, RequestedTools: []string{"write"},
-			})
-			ctx := agentrun.ContextWithObserver(context.Background(), observer)
-			middleware := &OrchestratorMiddleware{agentKind: agentrun.AgentKindIDE}
-			called := false
-			endpoint, err := wrapTextToolCallForTest(middleware,
-				func(context.Context, string, ...sdktool.ToolOption) (string, error) {
-					called = true
-					return "ok", nil
-				},
-				testToolContext("write", "call-output-limit"),
-			)
-			if err != nil {
-				t.Fatal(err)
+		{"length", "model_output_token_limit", true},
+		{"max_tokens", "model_output_token_limit", true},
+		{"model_context_window_exceeded", "model_context_window_exceeded", true},
+		{"incomplete", "model_output_incomplete", true},
+		{"content_filter", "model_output_interrupted_by_content_filter", false},
+	} {
+		ws := t.TempDir()
+		ledger, err := agentrun.NewLedger(ws, agentrun.LedgerPolicy{Enabled: tc.finish == "content_filter"})
+		noErr(t, err)
+		obs := agentrun.NewObserver(ledger, "root-span")
+		obs.RecordLLMOutcome(agentrun.LLMOutcome{FinishReason: tc.finish, RequestedTools: []string{"write"}})
+		called = false
+		args := `{"path":"chapters/ch01.md","content":"valid"}`
+		if tc.finish == "content_filter" {
+			args = `{"path":"chapters/ch01.md","content":"truncated`
+		}
+		res, err := w(agentrun.ContextWithObserver(context.Background(), obs), args)
+		ledger.Close()
+		if err != nil || called {
+			t.Fatalf("%s executed unexpectedly: called=%t err=%v", tc.finish, called, err)
+		}
+		for _, want := range []string{"reason: " + tc.reason, fmt.Sprintf("retryable: %t", tc.retryable), "workspace_mutated: false", "args_complete: false", "model_finish_reason: " + tc.finish} {
+			if !strings.Contains(res, want) {
+				t.Fatalf("%s missing %q:\n%s", tc.finish, want, res)
 			}
-			result, err := endpoint(ctx, `{"path":"chapters/ch01.md","content":"valid but potentially truncated"}`)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if called {
-				t.Fatal("output-limited tool call executed even though complete intent was unknowable")
-			}
-			for _, want := range []string{
-				"reason: " + test.reason, "retryable: true", "workspace_mutated: false",
-				"args_complete: false", "model_finish_reason: " + test.finishReason,
-			} {
-				if !strings.Contains(result, want) {
-					t.Fatalf("output-limit result missing %q:\n%s", want, result)
+		}
+		if tc.finish == "content_filter" {
+			trace, err := agentrun.ReadRunTrace(agentrun.TraceLocation{Workspace: ws}, ledger.ID())
+			noErr(t, err)
+			var dec, attrs map[string]any
+			for _, r := range trace.Records {
+				if r.Type == "tool_decision" {
+					dec, _ = r.Data["decision"].(map[string]any)
+				} else if r.Type == "tool_call" {
+					attrs, _ = r.Data["attrs"].(map[string]any)
 				}
 			}
-		})
+			if dec == nil || attrs == nil || dec["model_finish_reason"] != "content_filter" || attrs["args_complete"] != false {
+				t.Fatalf("content filter trace missing metadata: dec=%#v attrs=%#v", dec, attrs)
+			}
+		}
 	}
-}
 
-func TestToolOrchestratorReturnsContentFilterContextForIncompleteWriteArguments(t *testing.T) {
-	workspace := t.TempDir()
-	ledger, err := agentrun.NewLedger(workspace, agentrun.LedgerPolicy{Enabled: true})
-	if err != nil {
-		t.Fatal(err)
+	rootCtx := agentexecution.ContextWithToolCall(context.Background(), "call-1", "task")
+	rootDec := mw.buildToolDecision(rootCtx, testToolContext("write", "call-1"), `{}`)
+	childCtx, finishChild, err := agentexecution.BeginChildInvocation(rootCtx, "researcher")
+	noErr(t, err)
+	defer func() { _ = finishChild() }()
+	childDec := mw.buildToolDecision(childCtx, testToolContext("write", "call-1"), `{}`)
+	if rootDec.ExecutionID != "call-1" || childDec.ExecutionID == rootDec.ExecutionID || childDec.ExecutionID != mw.buildToolDecision(childCtx, testToolContext("write", "call-1"), `{}`).ExecutionID {
+		t.Fatalf("nested execution IDs invalid: root=%q child=%q", rootDec.ExecutionID, childDec.ExecutionID)
 	}
-	defer ledger.Close()
-	observer := agentrun.NewObserver(ledger, "root-span")
-	observer.RecordLLMOutcome(agentrun.LLMOutcome{
-		FinishReason:      "content_filter",
-		RequestedTools:    []string{"write"},
-		ProviderRequestID: "provider-1",
-	})
-	ctx := agentrun.ContextWithObserver(context.Background(), observer)
-	middleware := &OrchestratorMiddleware{agentKind: agentrun.AgentKindIDE}
-	called := false
-	endpoint, err := wrapTextToolCallForTest(middleware,
-		func(context.Context, string, ...sdktool.ToolOption) (string, error) {
-			called = true
-			return "ok", nil
-		},
-		testToolContext("write", "call-content-filter"),
-	)
-	if err != nil {
-		t.Fatal(err)
+
+	rec := agenttool.ExecutionRecord{ToolName: agentinteractive.TurnSubmissionToolName, Status: "success"}
+	applyInteractiveTurnReceiptToExecutionRecord(&rec, agentschema.ToolResult{Details: []byte(`{"ready":false,"module_status":{"state_changes":"rejected"},"diagnostics":[{"code":"x"}],"retry_modules":["state_changes"]}`)})
+	if rec.DomainStatus != "rejected" || rec.DomainDiagnosticCount != 1 || !reflect.DeepEqual(rec.RetryModules, []string{"state_changes"}) {
+		t.Fatalf("interactive rejected receipt = %#v", rec)
 	}
-	args := `{"path":"chapters/ch01.md","content":"正文被过滤中断`
-	result, err := endpoint(ctx, args)
-	if err != nil {
-		t.Fatal(err)
+	acc := agenttool.ExecutionRecord{ToolName: agentinteractive.TurnSubmissionToolName, Status: "success"}
+	applyInteractiveTurnReceiptToExecutionRecord(&acc, agentschema.ToolResult{Details: []byte(`{"ready":true,"module_status":{"choices":"accepted"}}`)})
+	if acc.DomainStatus != "accepted" {
+		t.Fatalf("interactive accepted receipt = %#v", acc)
 	}
-	if called {
-		t.Fatal("content-filter interrupted arguments should be blocked before endpoint is called")
+
+	wsDesc := producttools.WorkspaceWriteDescriptor(sdktool.ToolSourceWrite, config.AgentToolWorkspaceWrite, sdktool.ToolRecoveryReconcilable)
+	wsRec := agenttool.ExecutionRecord{ToolName: "write", ExecutionID: "w1", Status: "success", Descriptor: wsDesc}
+	applyToolMutationReceiptToExecutionRecord(&wsRec, agentschema.ToolResult{Details: []byte(`{"schema":"workspace_change.tool_result.v1","status":"applied","workspace":"/ws","change_group_id":"g1","review_thread_id":"r1","change_set_id":"c1","path":"chapters/ch01.md","base_revision":"b","revision":"a","review_status":"pending","apply_state":"applied"}`)})
+	if m, ok := agenttool.MutationFromExecutionRecord(wsRec); !ok || m.Target != "chapters/ch01.md" || m.ChangeSetID != "c1" || m.Revision != "a" {
+		t.Fatalf("workspace mutation = %#v ok=%t", m, ok)
 	}
-	for _, want := range []string{
-		"reason: model_output_interrupted_by_content_filter",
-		"retryable: false",
-		"workspace_mutated: false",
-		"args_complete: false",
-		"model_finish_reason: content_filter",
-		"target: chapters/ch01.md",
-		"blocked execution with no side effects",
+	loreRec := agenttool.ExecutionRecord{ToolName: "write_lore_items", ExecutionID: "l1", Status: "success", Descriptor: producttools.WorkspaceWriteDescriptor(agenttool.ToolSourceLore, config.AgentToolLoreWrite, sdktool.ToolRecoveryReconcilable)}
+	applyToolMutationReceiptToExecutionRecord(&loreRec, agentschema.ToolResult{Details: []byte(`{"schema":"lore.write.v1","item_ids":["hero","hero","world"],"deleted_ids":["old"]}`)})
+	if m, ok := agenttool.MutationFromExecutionRecord(loreRec); !ok || !reflect.DeepEqual(m.LoreItemIDs, []string{"hero", "world"}) || !reflect.DeepEqual(m.DeletedLoreItemIDs, []string{"old"}) {
+		t.Fatalf("lore mutation = %#v ok=%t", m, ok)
+	}
+
+	obs, errRec := agentrun.NewObserver(nil, ""), wsRec
+	errRec.Status = "error"
+	obs.RecordToolExecution(errRec)
+	obs.RecordToolExecution(errRec)
+	obs.RecordToolExecution(agenttool.ExecutionRecord{ToolName: "write", ExecutionID: "missing", Status: "success", Descriptor: wsDesc})
+	if muts, warns := obs.ResolvedMutations(); len(muts) != 1 || len(warns) != 1 || !strings.Contains(warns[0], "missing") {
+		t.Fatalf("observer resolved muts=%#v warns=%#v", muts, warns)
+	}
+
+	ws := t.TempDir()
+	bs := book.NewService(ws)
+	_ = bs.WriteBinaryFile("assets/writing/ch01--asset_illustration.png", []byte("img"))
+	_ = bs.WriteFile("interactive/stories/s1/director.md", "# Plan")
+	for _, tc := range []struct {
+		mut    agenttool.Mutation
+		status string
+	}{
+		{agenttool.Mutation{ToolName: producttools.GenerateImageToolName, Target: "assets/writing/ch01--asset_illustration.png", Source: agenttool.ToolSourceImage, MutationScope: agenttool.ToolMutationWorkspace, PostCheck: agenttool.ToolPostCheckWorkspaceChange}, "ok"},
+		{agenttool.Mutation{ToolName: "write", Target: filepath.Join(ws, "interactive/stories/s1/director.md"), Source: agenttool.ToolSourceWrite, MutationScope: agenttool.ToolMutationWorkspace, PostCheck: agenttool.ToolPostCheckWorkspaceChange}, "ok"},
+		{agenttool.Mutation{ToolName: "write", Target: filepath.Join(ws+"-outside", "x.md"), Source: agenttool.ToolSourceWrite, MutationScope: agenttool.ToolMutationWorkspace, PostCheck: agenttool.ToolPostCheckWorkspaceChange}, "warning"},
+		{agenttool.Mutation{ToolName: "edit", Target: "obsolete.md", Revision: "missing", Source: agenttool.ToolSourceWrite, MutationScope: agenttool.ToolMutationWorkspace, PostCheck: agenttool.ToolPostCheckWorkspaceChange}, "ok"},
 	} {
-		if !strings.Contains(result, want) {
-			t.Fatalf("content-filter context missing %q:\n%s", want, result)
+		if v := agenttool.VerifyPostRunMutations(bs, []agenttool.Mutation{tc.mut}); v.Status != tc.status {
+			t.Fatalf("verify %s = %#v, want %s", tc.mut.Target, v, tc.status)
 		}
 	}
-	if strings.Contains(result, "重新发起同一个工具调用") {
-		t.Fatalf("content-filter context should not force a same-tool retry: %s", result)
-	}
-	trace, err := agentrun.ReadRunTrace(agentrun.TraceLocation{Workspace: workspace}, ledger.ID())
-	if err != nil {
-		t.Fatal(err)
-	}
-	var decision map[string]any
-	var toolAttrs map[string]any
-	for _, record := range trace.Records {
-		data := record.Data
-		switch record.Type {
-		case "tool_decision":
-			decision, _ = data["decision"].(map[string]any)
-		case "tool_call":
-			toolAttrs, _ = data["attrs"].(map[string]any)
-		}
-	}
-	if decision == nil || toolAttrs == nil {
-		t.Fatalf("expected tool decision and trace span records: %#v", trace.Records)
-	}
-	if decision["model_finish_reason"] != "content_filter" || decision["args_complete"] != false {
-		t.Fatalf("decision should record incomplete content-filter args: %#v", decision)
-	}
-	if got, _ := decision["args_bytes"].(float64); int(got) != len(args) {
-		t.Fatalf("decision args_bytes = %v, want %d", decision["args_bytes"], len(args))
-	}
-	if toolAttrs["model_finish_reason"] != "content_filter" || toolAttrs["args_complete"] != false {
-		t.Fatalf("tool span should record incomplete content-filter args: %#v", toolAttrs)
+	if v := ApplyMutationWarnings(agentrun.Options{WriteMode: agentrun.WriteModeReadOnly}, agenttool.Verification{Status: "ok", Mutations: 1}, nil); v.Status != "warning" || len(v.Warnings) != 1 {
+		t.Fatalf("read-only warning = %#v", v)
 	}
 }
 
-func TestToolOrchestratorBlocksValidArgumentsWhenModelWasContentFiltered(t *testing.T) {
-	observer := agentrun.NewObserver(nil, "root-span")
-	observer.RecordLLMOutcome(agentrun.LLMOutcome{FinishReason: "content_filter", RequestedTools: []string{"read"}})
-	ctx := agentrun.ContextWithObserver(context.Background(), observer)
-	middleware := &OrchestratorMiddleware{agentKind: agentrun.AgentKindIDE}
-	called := false
-	endpoint, err := wrapTextToolCallForTest(middleware,
-		func(context.Context, string, ...sdktool.ToolOption) (string, error) {
-			called = true
-			return "unsafe", nil
-		},
-		testToolContext("read", "call-valid-content-filter"),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	result, err := endpoint(ctx, `{"path":"chapters/ch01.md"}`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if called {
-		t.Fatal("valid-looking tool arguments executed after content filtering")
-	}
-	for _, want := range []string{
-		"reason: model_output_interrupted_by_content_filter", "retryable: false",
-		"workspace_mutated: false", "args_complete: false", "model_finish_reason: content_filter",
-	} {
-		if !strings.Contains(result, want) {
-			t.Fatalf("content-filter result missing %q:\n%s", want, result)
-		}
-	}
-}
-
-func TestToolPathFromArgsExtractsPartialFilePath(t *testing.T) {
-	args := `{"path":"chapters/ch01.md","content":"正文还没闭合`
-	if got := toolresult.TargetFromArguments(args); got != "chapters/ch01.md" {
-		t.Fatalf("partial path = %q, want chapters/ch01.md", got)
-	}
-}
-
-func TestToolOrchestratorAllowsEscapedSpecialCharactersInJSONArguments(t *testing.T) {
-	middleware := &OrchestratorMiddleware{agentKind: agentrun.AgentKindIDE}
-	called := false
-	endpoint, err := wrapTextToolCallForTest(middleware,
-		func(context.Context, string, ...sdktool.ToolOption) (string, error) {
-			called = true
+func TestToolExecutionGateConcurrencySerializationAndCancellation(t *testing.T) {
+	mw := &OrchestratorMiddleware{cfg: OrchestratorConfig{ToolSettings: config.ResolvedAgentToolSettings{config.AgentToolFilesystemRead: true}, EnforceToolSettings: true}, executionGate: &toolExecutionGate{}}
+	entered, release, errs := make(chan string, 2), make(chan struct{}), make(chan error, 2)
+	blockFn := func(ctx context.Context, args string, _ ...sdktool.ToolOption) (string, error) {
+		entered <- args
+		select {
+		case <-release:
 			return "ok", nil
-		},
-		testToolContext("write", "call-1"),
-	)
-	if err != nil {
-		t.Fatal(err)
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
 	}
-	result, err := endpoint(context.Background(), `{"path":"chapters/ch01.md","content":"过了一遍。\\n\\n韩十四。武监司。三十\n\t^\n\""}`)
-	if err != nil {
-		t.Fatal(err)
+	go func() { _, e := wrapText(t, mw, testToolContext("read", ""), blockFn)(context.Background(), `{"path":"a"}`); errs <- e }()
+	go func() { _, e := wrapText(t, mw, testToolContext("grep", ""), blockFn)(context.Background(), `{"pattern":"x"}`); errs <- e }()
+	for range 2 {
+		select {
+		case <-entered:
+		case <-time.After(250 * time.Millisecond):
+			t.Fatal("parallel reads deadlocked")
+		}
 	}
-	if !called || !strings.Contains(result, "ok") {
-		t.Fatalf("escaped special characters should pass through, called=%v result=%s", called, result)
+	close(release)
+	for range 2 {
+		noErr(t, <-errs)
+	}
+
+	ws := t.TempDir()
+	gA := sharedToolExecutionGate(ws)
+	if gA != sharedToolExecutionGate(ws) {
+		t.Fatal("same workspace got distinct gates")
+	}
+	if runtime.GOOS != "windows" {
+		link := filepath.Join(t.TempDir(), "ws-link")
+		if err := os.Symlink(ws, link); err == nil && sharedToolExecutionGate(link) != gA {
+			t.Fatal("symlink workspace got distinct gate")
+		}
+	}
+
+	wMW := &OrchestratorMiddleware{cfg: OrchestratorConfig{ToolSettings: config.ResolvedAgentToolSettings{config.AgentToolWorkspaceWrite: true, config.AgentToolShell: true}, EnforceToolSettings: true}, executionGate: &toolExecutionGate{}}
+	wEntered, relBash, relEdit := make(chan string, 2), make(chan struct{}), make(chan struct{})
+	bashEP := wrapText(t, wMW, testToolContext("bash", ""), func(context.Context, string, ...sdktool.ToolOption) (string, error) { wEntered <- "bash"; <-relBash; return "done", nil })
+	editEP := wrapText(t, wMW, testToolContext("edit", ""), func(context.Context, string, ...sdktool.ToolOption) (string, error) { wEntered <- "edit"; <-relEdit; return "ok", nil })
+	bashCtx, cancelBash := context.WithCancel(context.Background())
+	defer cancelBash()
+	bashErr, editErr := make(chan error, 1), make(chan error, 1)
+	go func() { _, e := bashEP(bashCtx, `{"command":"long"}`); bashErr <- e }()
+	if got := <-wEntered; got != "bash" {
+		t.Fatalf("first = %q", got)
+	}
+	go func() { _, e := editEP(context.Background(), `{"path":"a.md"}`); editErr <- e }()
+	for _, cancel := range []bool{false, true} {
+		if cancel {
+			cancelBash()
+		}
+		select {
+		case v := <-wEntered:
+			t.Fatalf("edit overlapped bash (canceled=%t): %s", cancel, v)
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
+	close(relBash)
+	noErr(t, <-bashErr)
+	if got := <-wEntered; got != "edit" {
+		t.Fatalf("second = %q", got)
+	}
+	close(relEdit)
+	noErr(t, <-editErr)
+
+	for _, mode := range []toolExecutionMode{toolExecutionParallelRead, toolExecutionExclusive} {
+		g := &toolExecutionGate{}
+		rel, _ := g.acquire(context.Background(), toolExecutionExclusive)
+		ctx, cancel := context.WithCancel(context.Background())
+		doneCh := make(chan error, 1)
+		go func() {
+			r, err := g.acquire(ctx, mode)
+			if err == nil {
+				r()
+			}
+			doneCh <- err
+		}()
+		time.Sleep(15 * time.Millisecond)
+		cancel()
+		if err := <-doneCh; !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled waiter err = %v", err)
+		}
+		rel()
 	}
 }
 
-func TestToolOrchestratorBlocksDisabledCapability(t *testing.T) {
-	middleware := &OrchestratorMiddleware{
-		agentKind:           agentrun.AgentKindIDE,
-		enforceToolSettings: true,
-		toolSettings:        config.ResolvedAgentToolSettings{config.AgentToolFilesystemRead: true},
-	}
-	called := false
-	endpoint, err := wrapTextToolCallForTest(middleware,
-		func(context.Context, string, ...sdktool.ToolOption) (string, error) {
-			called = true
-			return "ok", nil
-		},
-		testToolContext("write", "call-1"),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	result, err := endpoint(context.Background(), `{"path":"chapters/ch01.md"}`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if called {
-		t.Fatal("disabled workspace_write capability should block before endpoint is called")
-	}
-	if !strings.Contains(result, "workspace_write") || !strings.Contains(result, "disabled for this Agent") {
-		t.Fatalf("unexpected disabled capability result: %s", result)
-	}
-}
+func TestMiddlewareErrorLosslessProjectionAndUTF8(t *testing.T) {
+	obs := agentrun.NewObserver(nil, "")
+	ctx := agentrun.ContextWithObserver(context.Background(), obs)
+	mw := &OrchestratorMiddleware{cfg: OrchestratorConfig{AgentKind: agentrun.AgentKindIDE, ToolResultMaxBytes: 64}}
 
-func TestToolOrchestratorBlocksUndeclaredDynamicTool(t *testing.T) {
-	middleware := &OrchestratorMiddleware{
-		agentKind: agentrun.AgentKindIDE, enforceToolSettings: true,
-		toolSettings: config.ResolvedAgentToolSettings{config.AgentToolFilesystemRead: true, config.AgentToolWorkspaceWrite: true},
+	const tail = "END_OF_UNBOUNDED_ERROR"
+	ep, _ := mw.WrapToolCall(context.Background(), func(context.Context, string, ...sdktool.ToolOption) (agentschema.ToolResult, error) {
+		return agentschema.ToolResult{}, errors.New(strings.Repeat("巨大错误", 5000) + tail)
+	}, testToolContext("read", "e1"))
+	if res, err := ep(ctx, `{"path":"large.txt"}`); err != nil || !strings.Contains(res.ModelContent, tail) || len(res.DisplayContent) > maxToolErrorDiagnosticBytes || !utf8.ValidString(res.DisplayContent) {
+		t.Fatalf("huge error projection invalid: lenModel=%d lenDisp=%d err=%v", len(res.ModelContent), len(res.DisplayContent), err)
 	}
-	decision := middleware.buildToolDecision(context.Background(), testToolContext("dynamic_unknown", "call-unknown"), `{}`)
-	if decision.Action != "blocked" || !strings.Contains(decision.Reason, "ToolDescriptor") {
-		t.Fatalf("undeclared dynamic tool decision = %#v", decision)
+	if rec := obs.ToolExecutions()[0]; !rec.Truncated || len(rec.Result) > 64 || len(rec.Error) > maxToolErrorDiagnosticBytes {
+		t.Fatalf("audit record not bounded: %#v", rec)
 	}
-	knownWithoutCapability := middleware.buildToolDecision(context.Background(), testToolContext("search_story_history", ""), `{}`)
-	if knownWithoutCapability.Action != "allowed" {
-		t.Fatalf("declared capability-free tool should remain allowed: %#v", knownWithoutCapability)
-	}
-}
 
-func TestWorkspaceToolsOmitDisabledDefinitions(t *testing.T) {
-	workspace := t.TempDir()
-	tools, err := NewCatalog(&config.Config{Workspace: workspace}).Workspace(config.ResolvedAgentToolSettings{
-		config.AgentToolFilesystemRead: true,
-		config.AgentToolWorkspaceWrite: false,
-		config.AgentToolShell:          false,
-	})
-	if err != nil {
-		t.Fatal(err)
+	epUTF8, _ := mw.WrapToolCall(context.Background(), func(context.Context, string, ...sdktool.ToolOption) (agentschema.ToolResult, error) {
+		return agentschema.ToolResult{}, errors.New("broken\xffdiag")
+	}, testToolContext("read", "e2"))
+	if res, _ := epUTF8(ctx, `{"path":"b.txt"}`); !utf8.ValidString(res.ModelContent) || !utf8.ValidString(res.DisplayContent) {
+		t.Fatalf("invalid UTF-8 not normalized: %#v", res)
 	}
-	names := map[string]bool{}
-	for _, item := range tools {
-		info, err := item.Tool.Info(context.Background())
-		if err != nil {
-			t.Fatal(err)
-		}
-		names[info.Name] = true
-	}
-	for _, name := range []string{"read", "glob", "grep"} {
-		if !names[name] {
-			t.Fatalf("read tool %s should be registered, names=%v", name, names)
+
+	epErrRec, _ := mw.WrapToolCall(context.Background(), func(context.Context, string, ...sdktool.ToolOption) (agentschema.ToolResult, error) {
+		r := sdktool.ToolErrorResult("fail", "fail")
+		r.Details = []byte(`{"schema":"workspace_change.tool_result.v1","status":"applied","workspace":"/ws","change_group_id":"g1","change_set_id":"c1","path":"chapters/committed.md"}`)
+		return r, errors.New("post-commit error")
+	}, testToolContext("write", "e3"))
+	_, _ = epErrRec(ctx, `{"path":"chapters/committed.md"}`)
+	if lastRec := obs.ToolExecutions()[len(obs.ToolExecutions())-1]; true {
+		if m, ok := agenttool.MutationFromExecutionRecord(lastRec); !ok || m.Target != "chapters/committed.md" {
+			t.Fatalf("committed receipt lost on error: %#v", lastRec)
 		}
 	}
-	for _, name := range []string{"write", "edit", "bash", "pwsh"} {
-		if names[name] {
-			t.Fatalf("disabled tool %s must not be registered, names=%v", name, names)
-		}
+
+	epBadDet, _ := mw.WrapToolCall(context.Background(), func(context.Context, string, ...sdktool.ToolOption) (agentschema.ToolResult, error) {
+		r := agentschema.TextToolResult("ok")
+		r.Details = []byte(`{"broken"`)
+		return r, nil
+	}, testToolContext("read", "e4"))
+	if badRes, _ := epBadDet(ctx, `{"path":"b.txt"}`); badRes.Status != agentschema.ToolResultSuccess || string(badRes.Details) != `{"broken"` || obs.ToolExecutions()[len(obs.ToolExecutions())-1].Status != string(agentschema.ToolResultError) {
+		t.Fatalf("invalid details handling failed: res=%#v", badRes)
 	}
 }

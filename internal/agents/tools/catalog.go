@@ -2,6 +2,7 @@ package tools
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"runtime"
 	"strings"
@@ -9,42 +10,69 @@ import (
 	"denova/config"
 	"denova/internal/agents/configresource"
 	novaskills "denova/internal/agents/skills"
+	"denova/internal/interactive"
 	"denova/internal/webaccess"
 	workspacefs "denova/internal/workspace/fs"
 
+	agentschema "github.com/alfredxw/denova/agent/schema"
 	agenttool "github.com/alfredxw/denova/agent/tool"
 	agenttools "github.com/alfredxw/denova/agent/tool/builtin"
 )
 
-// Catalog is the only construction boundary for Denova's concrete tools. It
-// selects executable definitions from resolved capabilities; implementations
-// remain in their cohesive modules and host differences remain in Adapters.
+const GeneralSubAgentName = agenttools.DefaultTaskAgentName
+
+// InteractiveContext is the concrete tools' story-scoped dependency set.
+type InteractiveContext struct {
+	PresentationSelectedByHost bool
+	Store                      *interactive.Store
+	StoryID, BranchID          string
+	MaxResultBytes             int
+	SubmitStateSchemaBatch     func(context.Context, interactive.ActorStateSchemaBatch) (interactive.ActorStateSchemaBatchResult, error)
+	RequestTurnCompletion      func(context.Context) bool
+	PrepareTurn                func(context.Context, interactive.TurnCheckRequest) (interactive.RuleResolution, error)
+	SelectStoryProtagonist     func(context.Context, string) (interactive.StoryProtagonist, error)
+	SubmitTurnResult           func(context.Context, interactive.TurnSubmissionInput) (interactive.TurnSubmissionReceipt, error)
+}
+
+// ReadAdapterBinding pairs a URI read adapter with its authorizing capability.
+type ReadAdapterBinding struct {
+	capability string
+	adapter    agenttools.ReadAdapter
+}
+
+type ReadAdapterFactory func(config.ResolvedAgentToolSettings) ([]ReadAdapterBinding, error)
+
+func NewReadAdapterBinding(capability string, adapter agenttools.ReadAdapter) (ReadAdapterBinding, error) {
+	if capability = strings.TrimSpace(capability); capability == "" {
+		return ReadAdapterBinding{}, errors.New("read adapter capability is required")
+	}
+	if adapter == nil {
+		return ReadAdapterBinding{}, fmt.Errorf("read adapter for capability %q is nil", capability)
+	}
+	return ReadAdapterBinding{capability, adapter}, nil
+}
+
+// RuntimeExecutables are host-owned dependencies discovered by the application.
+type RuntimeExecutables struct {
+	Ripgrep, Bash, Pwsh string
+	ShellRuntime        func() (ShellRuntime, error)
+}
+
+// ShellRuntime is resolved lazily behind the shell capability boundary.
+type ShellRuntime struct {
+	Bash, Pwsh  string
+	Environment []string
+}
+
+// Catalog is the single construction boundary for Denova's concrete tools.
 type Catalog struct {
 	cfg                *config.Config
 	workspaceMetadata  WorkspaceMetadataProvider
 	runtimeExecutables RuntimeExecutables
 }
 
-// RuntimeExecutables are host-owned dependencies discovered by the
-// application rather than guessed by reusable Agent modules.
-type RuntimeExecutables struct {
-	Ripgrep      string
-	Bash         string
-	Pwsh         string
-	ShellRuntime func() (ShellRuntime, error)
-}
-
-// ShellRuntime is resolved lazily because most Agent configurations do not
-// enable an arbitrary shell. Environment capture may execute a user's login
-// shell, so it must remain behind the exact capability boundary.
-type ShellRuntime struct {
-	Bash        string
-	Pwsh        string
-	Environment []string
-}
-
 func NewCatalog(cfg *config.Config, workspaceMetadata WorkspaceMetadataProvider, runtimeExecutables RuntimeExecutables) *Catalog {
-	return &Catalog{cfg: cfg, workspaceMetadata: workspaceMetadata, runtimeExecutables: runtimeExecutables}
+	return &Catalog{cfg, workspaceMetadata, runtimeExecutables}
 }
 
 type Factory func(config.ResolvedAgentToolSettings) ([]agenttool.ToolDefinition, error)
@@ -56,384 +84,326 @@ func catalogToolResultMaxBytes(cfg *config.Config) int {
 	return cfg.AgentToolResultLimitKB * 1024
 }
 
-func (catalog *Catalog) Lore(forceReadOnly bool) Factory {
-	return loreToolsFactory(catalog.cfg, forceReadOnly)
+func (c *Catalog) Lore(forceReadOnly bool) Factory {
+	return func(s config.ResolvedAgentToolSettings) ([]agenttool.ToolDefinition, error) {
+		if c.cfg == nil || (!s.Allows(config.AgentToolLoreRead) && !s.Allows(config.AgentToolLoreWrite)) {
+			return nil, nil
+		}
+		defs, err := newLoreTools(c.cfg.Workspace, !forceReadOnly && s.Allows(config.AgentToolLoreWrite))
+		return enabledDefinitions(s, defs), err
+	}
 }
 
-func (catalog *Catalog) IDE() Factory { return ideToolsFactory(catalog.cfg) }
-
-func (catalog *Catalog) Image() Factory { return imageToolsFactory(catalog.cfg) }
-
-func (catalog *Catalog) InteractiveStory(toolContext InteractiveContext) Factory {
-	return interactiveStoryToolsFactory(catalog.cfg, toolContext)
+func (c *Catalog) Image() Factory {
+	return func(s config.ResolvedAgentToolSettings) ([]agenttool.ToolDefinition, error) {
+		if c.cfg == nil || !s.Allows(config.AgentToolImageGeneration) {
+			return nil, nil
+		}
+		defs, err := newIllustrationTools(c.cfg)
+		return enabledDefinitions(s, defs), err
+	}
 }
 
-func (catalog *Catalog) Configuration() Factory { return configurationToolsFactory(catalog.cfg) }
+func (c *Catalog) Configuration() Factory {
+	return func(s config.ResolvedAgentToolSettings) ([]agenttool.ToolDefinition, error) {
+		if c.cfg == nil || (!s.Allows(config.AgentToolConfigRead) && !s.Allows(config.AgentToolConfigApply)) {
+			return nil, nil
+		}
+		defs, err := configresource.NewTools(c.cfg, catalogToolResultMaxBytes(c.cfg))
+		return enabledDefinitions(s, defs), err
+	}
+}
 
-func (catalog *Catalog) Workspace(settings config.ResolvedAgentToolSettings, readAdapters ...ReadAdapterBinding) ([]agenttool.ToolDefinition, error) {
-	workspace := ""
+func (c *Catalog) IDE() Factory {
+	return func(s config.ResolvedAgentToolSettings) ([]agenttool.ToolDefinition, error) {
+		if c.cfg == nil {
+			return nil, nil
+		}
+		var defs []agenttool.ToolDefinition
+		for _, build := range []Factory{c.Lore(false), c.Image(), c.Configuration()} {
+			part, err := build(s)
+			if err != nil {
+				return nil, err
+			}
+			defs = append(defs, part...)
+		}
+		return defs, nil
+	}
+}
+
+func (c *Catalog) InteractiveStory(tc InteractiveContext) Factory {
+	return func(s config.ResolvedAgentToolSettings) ([]agenttool.ToolDefinition, error) {
+		var defs []agenttool.ToolDefinition
+		if c.cfg != nil && s.Allows(config.AgentToolLoreRead) {
+			loreDefs, err := newLoreTools(c.cfg.Workspace, false)
+			if err != nil {
+				return nil, err
+			}
+			defs = append(defs, enabledDefinitions(s, loreDefs)...)
+		}
+		if tc.MaxResultBytes <= 0 {
+			tc.MaxResultBytes = catalogToolResultMaxBytes(c.cfg)
+		}
+		for _, fn := range []func(InteractiveContext) ([]agenttool.ToolDefinition, error){
+			newInteractiveHistoryTools, newInteractiveOpeningStateSchemaTools,
+			newInteractiveProtagonistTools, newInteractiveTurnTools,
+		} {
+			part, err := fn(tc)
+			if err != nil {
+				return nil, err
+			}
+			defs = append(defs, part...)
+		}
+		return defs, nil
+	}
+}
+
+func (c *Catalog) Workspace(settings config.ResolvedAgentToolSettings, extraReadAdapters ...ReadAdapterBinding) ([]agenttool.ToolDefinition, error) {
 	var cfg *config.Config
 	var metadata WorkspaceMetadataProvider
 	var executables RuntimeExecutables
-	if catalog != nil {
-		cfg = catalog.cfg
-		metadata = catalog.workspaceMetadata
-		executables = catalog.runtimeExecutables
+	if c != nil {
+		cfg, metadata, executables = c.cfg, c.workspaceMetadata, c.runtimeExecutables
 	}
+	var workspace, projectStoreRoot string
 	if cfg != nil {
-		workspace = cfg.Workspace
+		workspace, projectStoreRoot = cfg.Workspace, cfg.ProjectStoreDir
 	}
-	return workspaceToolsFactory(
-		workspace,
-		func() string {
-			if cfg == nil {
-				return ""
-			}
-			return cfg.ProjectStoreDir
-		}(),
-		metadata,
-		executables,
-		catalogToolResultMaxBytes(cfg),
-		readAdapters...,
-	)(settings)
-}
-
-func (catalog *Catalog) WebAccess(settings config.ResolvedAgentToolSettings) ([]agenttool.ToolDefinition, error) {
-	searchEnabled := settings.Allows(config.AgentToolWebSearch)
-	fetchEnabled := settings.Allows(config.AgentToolWebFetch)
-	if !searchEnabled && !fetchEnabled {
+	maxBytes := catalogToolResultMaxBytes(cfg)
+	readOn, writeOn, shellOn := settings.Allows(config.AgentToolFilesystemRead), settings.Allows(config.AgentToolWorkspaceWrite), settings.Allows(config.AgentToolShell)
+	enabledAdapters := make([]ReadAdapterBinding, 0, len(extraReadAdapters))
+	for i, b := range extraReadAdapters {
+		if strings.TrimSpace(b.capability) == "" || b.adapter == nil {
+			return nil, fmt.Errorf("read adapter binding at index %d is incomplete", i)
+		}
+		if settings.Allows(b.capability) {
+			enabledAdapters = append(enabledAdapters, b)
+		}
+	}
+	if !readOn && !writeOn && !shellOn && len(enabledAdapters) == 0 {
 		return nil, nil
 	}
-	clientConfig := resolveWebAccessClientConfig(catalog.cfg)
-	probe, err := webaccess.New(clientConfig)
+	var backend *agenttools.LocalWorkspace
+	var err error
+	if readOn || writeOn || shellOn {
+		if backend, err = agenttools.OpenWorkspaceWithOptions(agenttools.WorkspaceOptions{
+			Root: workspace, RipgrepExecutable: executables.Ripgrep, Limits: agenttools.WorkspaceLimits{MaxResultBytes: maxBytes},
+		}); err != nil {
+			return nil, fmt.Errorf("create workspace backend: %w", err)
+		}
+	}
+	defs, readAdapters, readCap := make([]agenttool.ToolDefinition, 0, 7), make([]agenttools.ReadAdapter, 0, len(enabledAdapters)+2), ""
+	if readOn {
+		textA, err := agenttools.LocalFileAdapter(backend)
+		if err != nil {
+			return nil, fmt.Errorf("create local text read adapter: %w", err)
+		}
+		dirA, err := agenttools.DirectoryAdapter(backend)
+		if err != nil {
+			return nil, fmt.Errorf("create directory read adapter: %w", err)
+		}
+		readAdapters, readCap = append(readAdapters, textA, dirA), config.AgentToolFilesystemRead
+		opts := []agenttools.DefinitionOption{agenttools.WithCapability(config.AgentToolFilesystemRead), agenttools.WithMaxResultBytes(maxBytes)}
+		globDef, err := agenttools.Glob(backend, opts...)
+		if err != nil {
+			return nil, fmt.Errorf("create glob tool: %w", err)
+		}
+		grepDef, err := agenttools.Grep(backend, opts...)
+		if err != nil {
+			return nil, fmt.Errorf("create grep tool: %w", err)
+		}
+		defs = append(defs, globDef, grepDef)
+	}
+	for _, b := range enabledAdapters {
+		readAdapters = append(readAdapters, b.adapter)
+		if readCap == "" {
+			readCap = b.capability
+		}
+	}
+	if len(readAdapters) > 0 {
+		opts := []agenttools.DefinitionOption{agenttools.WithCapability(readCap), agenttools.WithMaxResultBytes(maxBytes)}
+		if readCap == config.AgentToolTrajectory {
+			opts = append(opts, agenttools.WithPresentation(agenttool.ToolPresentationFile))
+		}
+		readDef, err := agenttools.Read(readAdapters, opts...)
+		if err != nil {
+			return nil, fmt.Errorf("create read tool: %w", err)
+		}
+		defs = append([]agenttool.ToolDefinition{readDef}, defs...)
+	}
+	if writeOn {
+		var fsSvc *workspacefs.Service
+		if strings.TrimSpace(projectStoreRoot) != "" {
+			fsSvc, err = workspacefs.ForWorkspaceAt(backend.Root(), projectStoreRoot)
+		} else {
+			fsSvc, err = workspacefs.ForWorkspace(backend.Root())
+		}
+		if err != nil {
+			return nil, fmt.Errorf("create workspace fs service: %w", err)
+		}
+		adapter, err := newWorkspaceMutationAdapter(fsSvc, metadata)
+		if err != nil {
+			return nil, fmt.Errorf("create workspace mutation adapter: %w", err)
+		}
+		opts := []agenttools.DefinitionOption{agenttools.WithCapability(config.AgentToolWorkspaceWrite), agenttools.WithMaxResultBytes(maxBytes)}
+		writeDef, err := agenttools.Write(adapter, opts...)
+		if err != nil {
+			return nil, fmt.Errorf("create write tool: %w", err)
+		}
+		editDef, err := agenttools.Edit(adapter, opts...)
+		if err != nil {
+			return nil, fmt.Errorf("create edit tool: %w", err)
+		}
+		defs = append(defs, writeDef, editDef)
+	}
+	if shellOn {
+		sh := ShellRuntime{Bash: executables.Bash, Pwsh: executables.Pwsh}
+		if executables.ShellRuntime != nil {
+			if sh, err = executables.ShellRuntime(); err != nil {
+				return nil, fmt.Errorf("prepare agent shell environment: %w", err)
+			}
+		}
+		kind, exe, ctor := agenttools.ShellBash, sh.Bash, agenttools.Bash
+		if runtime.GOOS == "windows" {
+			kind, exe, ctor = agenttools.ShellPwsh, sh.Pwsh, agenttools.Pwsh
+		}
+		if backend == nil || backend.Root() == "" {
+			return nil, errors.New("shell workspace is required")
+		}
+		runner, err := agenttools.NewLocalCommandRunner(agenttools.CommandRunnerOptions{Workspace: backend, Shell: kind, Executable: exe, BaseEnvironment: append([]string(nil), sh.Environment...)})
+		if err != nil {
+			return nil, fmt.Errorf("create %s runner: %w", kind, err)
+		}
+		d, err := ctor(runner, agenttools.WithCapability(config.AgentToolShell), agenttools.WithMaxResultBytes(maxBytes))
+		if err != nil {
+			return nil, fmt.Errorf("create %s tool: %w", kind, err)
+		}
+		defs = append(defs, d)
+	}
+	return defs, nil
+}
+
+func (c *Catalog) WebAccess(settings config.ResolvedAgentToolSettings) ([]agenttool.ToolDefinition, error) {
+	searchOn, fetchOn := settings.Allows(config.AgentToolWebSearch), settings.Allows(config.AgentToolWebFetch)
+	if !searchOn && !fetchOn {
+		return nil, nil
+	}
+	clientCfg := resolveWebAccessClientConfig(c.cfg)
+	probe, err := webaccess.New(clientCfg)
 	if err != nil {
 		return nil, err
 	}
 	if err := probe.Close(context.Background()); err != nil {
 		return nil, fmt.Errorf("close web access validation client: %w", err)
 	}
-	client, err := newInvocationWebAccessClient(func() (managedWebAccessClient, error) {
-		return webaccess.New(clientConfig)
-	})
-	if err != nil {
-		return nil, err
-	}
-	definitions := make([]agenttool.ToolDefinition, 0, 2)
-	if searchEnabled {
-		definition, err := newWebSearchTool(client, config.AgentToolWebSearch)
+	client := &invocationWebAccessClient{factory: func() (managedWebAccessClient, error) { return webaccess.New(clientCfg) }}
+	var defs []agenttool.ToolDefinition
+	if searchOn {
+		d, err := newWebSearchTool(client, config.AgentToolWebSearch)
 		if err != nil {
 			return nil, err
 		}
-		definitions = append(definitions, definition)
+		defs = append(defs, d)
 	}
-	if fetchEnabled {
-		definition, err := newWebFetchTool(client, config.AgentToolWebFetch)
+	if fetchOn {
+		d, err := newWebFetchTool(client, config.AgentToolWebFetch)
 		if err != nil {
 			return nil, err
 		}
-		definitions = append(definitions, definition)
+		defs = append(defs, d)
 	}
-	return definitions, nil
+	return defs, nil
 }
 
-// Browser registers the isolated named-tab tool only when both policy and an
-// installed local browser runtime are available. Unavailable hosts expose no
-// dead model endpoint.
-func (catalog *Catalog) Browser(ctx context.Context, settings config.ResolvedAgentToolSettings) ([]agenttool.ToolDefinition, error) {
+func (c *Catalog) Browser(ctx context.Context, settings config.ResolvedAgentToolSettings) ([]agenttool.ToolDefinition, error) {
 	if !settings.Allows(config.AgentToolBrowser) {
 		return nil, nil
 	}
-	definition, available, err := newRuntimeBrowserTool(ctx)
-	if err != nil {
+	def, available, err := newRuntimeBrowserTool(ctx)
+	if err != nil || !available {
 		return nil, err
 	}
-	if !available {
-		return nil, nil
+	if c != nil {
+		def.Descriptor.MaxResultBytes = catalogToolResultMaxBytes(c.cfg)
 	}
-	var cfg *config.Config
-	if catalog != nil {
-		cfg = catalog.cfg
-	}
-	definition.Descriptor.MaxResultBytes = catalogToolResultMaxBytes(cfg)
-	if err := definition.Validate(ctx); err != nil {
+	if err := def.Validate(ctx); err != nil {
 		return nil, fmt.Errorf("validate browser definition: %w", err)
 	}
-	return []agenttool.ToolDefinition{definition}, nil
+	return []agenttool.ToolDefinition{def}, nil
 }
 
-func (catalog *Catalog) Skill(ctx context.Context, backend *novaskills.Backend, maxBytes int) (agenttool.ToolDefinition, error) {
-	return newSkillTool(ctx, backend, maxBytes)
+func (c *Catalog) Skill(ctx context.Context, backend *novaskills.Backend, maxBytes int) (agenttool.ToolDefinition, error) {
+	return NewSkill(ctx, backend, maxBytes)
 }
 
-func (catalog *Catalog) SkillReference(backend *novaskills.Backend) (ReadAdapterBinding, error) {
-	adapter, err := newSkillReferenceReadAdapter(backend)
+func (c *Catalog) SkillReference(backend *novaskills.Backend) (ReadAdapterBinding, error) {
+	if backend == nil {
+		return ReadAdapterBinding{}, errors.New("skill reference backend is nil")
+	}
+	type refInput struct {
+		Path   string `json:"path" jsonschema_description:"Canonical skill://<name>/references/<file> URI advertised by a loaded Skill."`
+		Offset int    `json:"offset,omitempty" jsonschema:"minimum=1" jsonschema_description:"One-based first line; defaults to 1."`
+		Limit  int    `json:"limit,omitempty" jsonschema:"minimum=1" jsonschema_description:"Maximum selected lines; defaults to the configured bounded reference window."`
+	}
+	adapter, err := agenttools.NewReadAdapter(
+		agentschema.CapabilityIdentity{Kind: "denova.read.skill_reference", Version: 1}, "skill_reference",
+		func(_ context.Context, p string) (bool, error) {
+			return strings.HasPrefix(strings.ToLower(strings.TrimSpace(p)), "skill://"), nil
+		},
+		func(ctx context.Context, in refInput) (agenttools.ReadResult, error) {
+			res, err := backend.ReadReference(ctx, in.Path, in.Offset, in.Limit)
+			if err != nil {
+				return agenttools.ReadResult{}, err
+			}
+			lines := 0
+			if res.Content != "" {
+				lines = strings.Count(res.Content, "\n")
+				if !strings.HasSuffix(res.Content, "\n") {
+					lines++
+				}
+			}
+			return agenttools.ReadResult{
+				Path: res.URI, Kind: "skill_reference", Content: res.Content,
+				Offset: res.Offset, Limit: lines, Total: res.Total, Truncated: res.Offset-1+lines < res.Total,
+			}, nil
+		},
+	)
 	if err != nil {
 		return ReadAdapterBinding{}, err
 	}
-	return newReadAdapterBinding(config.AgentToolSkills, adapter)
+	return NewReadAdapterBinding(config.AgentToolSkills, adapter)
 }
 
-func loreToolsFactory(cfg *config.Config, forceReadOnly bool) Factory {
-	return func(settings config.ResolvedAgentToolSettings) ([]agenttool.ToolDefinition, error) {
-		readEnabled := settings.Allows(config.AgentToolLoreRead)
-		writeEnabled := settings.Allows(config.AgentToolLoreWrite)
-		if cfg == nil || (!readEnabled && !writeEnabled) {
-			return nil, nil
-		}
-		definitions, err := newLoreTools(cfg.Workspace, !forceReadOnly && writeEnabled)
-		if err != nil {
-			return nil, err
-		}
-		return enabledDefinitions(settings, definitions), nil
+// NewSkill builds the progressive-disclosure Skill tool.
+func NewSkill(_ context.Context, backend *novaskills.Backend, maxBytes int) (agenttool.ToolDefinition, error) {
+	if backend == nil {
+		return agenttool.ToolDefinition{}, nil
 	}
+	type skillInput struct {
+		Name string `json:"name" jsonschema:"description=Exact name of the Skill to load from the available Skills catalog"`
+	}
+	const desc = "Load the complete instructions for one Skill from the available Skills catalog. Call this tool with the exact Skill name after the user names a Skill or the current task clearly matches its catalog description. Do not call it for a Skill whose full instructions are already loaded in context."
+	t, err := agenttool.InferTool("skill", desc, func(ctx context.Context, in skillInput) (string, error) {
+		if name := strings.TrimSpace(in.Name); name == "" {
+			return "", errors.New("skill name is required")
+		} else if sk, err := backend.Get(ctx, name); err != nil {
+			return "", err
+		} else {
+			return novaskills.FormatForModel(sk, maxBytes), nil
+		}
+	})
+	if err != nil {
+		return agenttool.ToolDefinition{}, err
+	}
+	return Define(t, BoundedRecoverableReadDescriptor(agenttool.ToolSourceOther, config.AgentToolSkills, agentschema.ToolResultRecoveryRerun))
 }
 
-func ideToolsFactory(cfg *config.Config) Factory {
-	return func(settings config.ResolvedAgentToolSettings) ([]agenttool.ToolDefinition, error) {
-		if cfg == nil {
-			return nil, nil
-		}
-		var definitions []agenttool.ToolDefinition
-		if settings.Allows(config.AgentToolLoreRead) || settings.Allows(config.AgentToolLoreWrite) {
-			lore, err := newLoreTools(cfg.Workspace, settings.Allows(config.AgentToolLoreWrite))
-			if err != nil {
-				return nil, err
-			}
-			definitions = append(definitions, enabledDefinitions(settings, lore)...)
-		}
-		if settings.Allows(config.AgentToolImageGeneration) {
-			images, err := newIllustrationTools(cfg)
-			if err != nil {
-				return nil, err
-			}
-			definitions = append(definitions, enabledDefinitions(settings, images)...)
-		}
-		configured, err := configurationToolsFactory(cfg)(settings)
-		if err != nil {
-			return nil, err
-		}
-		definitions = append(definitions, configured...)
-		return definitions, nil
-	}
-}
-
-func imageToolsFactory(cfg *config.Config) Factory {
-	return func(settings config.ResolvedAgentToolSettings) ([]agenttool.ToolDefinition, error) {
-		if cfg == nil || !settings.Allows(config.AgentToolImageGeneration) {
-			return nil, nil
-		}
-		definitions, err := newIllustrationTools(cfg)
-		if err != nil {
-			return nil, err
-		}
-		return enabledDefinitions(settings, definitions), nil
-	}
-}
-
-func interactiveStoryToolsFactory(cfg *config.Config, toolContexts ...InteractiveContext) Factory {
-	return func(settings config.ResolvedAgentToolSettings) ([]agenttool.ToolDefinition, error) {
-		var definitions []agenttool.ToolDefinition
-		if cfg != nil && settings.Allows(config.AgentToolLoreRead) {
-			lore, err := newLoreTools(cfg.Workspace, false)
-			if err != nil {
-				return nil, err
-			}
-			definitions = append(definitions, enabledDefinitions(settings, lore)...)
-		}
-		if len(toolContexts) == 0 {
-			return definitions, nil
-		}
-		toolContext := toolContexts[0]
-		if toolContext.MaxResultBytes <= 0 {
-			toolContext.MaxResultBytes = catalogToolResultMaxBytes(cfg)
-		}
-		history, err := newInteractiveHistoryTools(toolContext)
-		if err != nil {
-			return nil, err
-		}
-		stateSchema, err := newInteractiveOpeningStateSchemaTools(toolContext)
-		if err != nil {
-			return nil, err
-		}
-		protagonist, err := newInteractiveProtagonistTools(toolContext)
-		if err != nil {
-			return nil, err
-		}
-		turn, err := newInteractiveTurnTools(toolContext)
-		if err != nil {
-			return nil, err
-		}
-		definitions = append(definitions, history...)
-		definitions = append(definitions, stateSchema...)
-		definitions = append(definitions, protagonist...)
-		definitions = append(definitions, turn...)
-		return definitions, nil
-	}
-}
-
-func configurationToolsFactory(cfg *config.Config) Factory {
-	return func(settings config.ResolvedAgentToolSettings) ([]agenttool.ToolDefinition, error) {
-		if cfg == nil || (!settings.Allows(config.AgentToolConfigRead) && !settings.Allows(config.AgentToolConfigApply)) {
-			return nil, nil
-		}
-		definitions, err := configresource.NewTools(cfg, catalogToolResultMaxBytes(cfg))
-		if err != nil {
-			return nil, err
-		}
-		return enabledDefinitions(settings, definitions), nil
-	}
-}
-
-// workspaceToolsFactory registers only executable tools. Disabled definitions
-// are never built, so a missing shell or mutation dependency cannot leak a
-// nil endpoint into the model-visible registry.
-func workspaceToolsFactory(workspace, projectStoreRoot string, metadata WorkspaceMetadataProvider, executables RuntimeExecutables, maxResultBytes int, extraReadAdapters ...ReadAdapterBinding) Factory {
-	if maxResultBytes <= 0 {
-		maxResultBytes = defaultToolResultMaxBytes
-	}
-	return func(settings config.ResolvedAgentToolSettings) ([]agenttool.ToolDefinition, error) {
-		readEnabled := settings.Allows(config.AgentToolFilesystemRead)
-		writeEnabled := settings.Allows(config.AgentToolWorkspaceWrite)
-		shellEnabled := settings.Allows(config.AgentToolShell)
-		enabledReadAdapters, err := enabledReadAdapterBindings(settings, extraReadAdapters)
-		if err != nil {
-			return nil, err
-		}
-		if !readEnabled && !writeEnabled && !shellEnabled && len(enabledReadAdapters) == 0 {
-			return nil, nil
-		}
-		var backend *agenttools.LocalWorkspace
-		if readEnabled || writeEnabled || shellEnabled {
-			backend, err = agenttools.OpenWorkspaceWithOptions(agenttools.WorkspaceOptions{
-				Root: workspace, RipgrepExecutable: executables.Ripgrep,
-				Limits: agenttools.WorkspaceLimits{MaxResultBytes: maxResultBytes},
-			})
-			if err != nil {
-				return nil, fmt.Errorf("create workspace backend: %w", err)
-			}
-		}
-		definitions := make([]agenttool.ToolDefinition, 0, 7)
-		readAdapters := make([]agenttools.ReadAdapter, 0, len(enabledReadAdapters)+2)
-		// ToolDescriptor has one capability field. Bindings have already removed
-		// unauthorized adapters, so keep filesystem_read as the combined endpoint's
-		// primary receipt and otherwise use the first enabled URI capability.
-		readCapability := ""
-		if readEnabled {
-			textAdapter, err := agenttools.LocalFileAdapter(backend)
-			if err != nil {
-				return nil, fmt.Errorf("create local text read adapter: %w", err)
-			}
-			directoryAdapter, err := agenttools.DirectoryAdapter(backend)
-			if err != nil {
-				return nil, fmt.Errorf("create directory read adapter: %w", err)
-			}
-			readAdapters = append(readAdapters, textAdapter, directoryAdapter)
-			readCapability = config.AgentToolFilesystemRead
-			options := []agenttools.DefinitionOption{
-				agenttools.WithCapability(config.AgentToolFilesystemRead),
-				agenttools.WithMaxResultBytes(maxResultBytes),
-			}
-			globDefinition, err := agenttools.Glob(backend, options...)
-			if err != nil {
-				return nil, fmt.Errorf("create glob tool: %w", err)
-			}
-			grepDefinition, err := agenttools.Grep(backend, options...)
-			if err != nil {
-				return nil, fmt.Errorf("create grep tool: %w", err)
-			}
-			definitions = append(definitions, globDefinition, grepDefinition)
-		}
-		for _, binding := range enabledReadAdapters {
-			readAdapters = append(readAdapters, binding.adapter)
-			if readCapability == "" {
-				readCapability = binding.capability
-			}
-		}
-		if len(readAdapters) > 0 {
-			options := []agenttools.DefinitionOption{
-				agenttools.WithCapability(readCapability),
-				agenttools.WithMaxResultBytes(maxResultBytes),
-			}
-			if readCapability == config.AgentToolTrajectory {
-				options = append(options, agenttools.WithPresentation(agenttool.ToolPresentationFile))
-			}
-			readDefinition, err := agenttools.Read(readAdapters, options...)
-			if err != nil {
-				return nil, fmt.Errorf("create read tool: %w", err)
-			}
-			definitions = append([]agenttool.ToolDefinition{readDefinition}, definitions...)
-		}
-		if writeEnabled {
-			var fsService *workspacefs.Service
-			if strings.TrimSpace(projectStoreRoot) != "" {
-				fsService, err = workspacefs.ForWorkspaceAt(backend.Root(), projectStoreRoot)
-			} else {
-				fsService, err = workspacefs.ForWorkspace(backend.Root())
-			}
-			if err != nil {
-				return nil, fmt.Errorf("create workspace fs service: %w", err)
-			}
-			adapter, err := newWorkspaceMutationAdapter(fsService, metadata)
-			if err != nil {
-				return nil, fmt.Errorf("create workspace mutation adapter: %w", err)
-			}
-			options := []agenttools.DefinitionOption{
-				agenttools.WithCapability(config.AgentToolWorkspaceWrite),
-				agenttools.WithMaxResultBytes(maxResultBytes),
-			}
-			writeDefinition, err := agenttools.Write(adapter, options...)
-			if err != nil {
-				return nil, fmt.Errorf("create write tool: %w", err)
-			}
-			editDefinition, err := agenttools.Edit(adapter, options...)
-			if err != nil {
-				return nil, fmt.Errorf("create edit tool: %w", err)
-			}
-			definitions = append(definitions, writeDefinition, editDefinition)
-		}
-		if shellEnabled {
-			shellRuntime := ShellRuntime{
-				Bash: executables.Bash, Pwsh: executables.Pwsh,
-			}
-			if executables.ShellRuntime != nil {
-				shellRuntime, err = executables.ShellRuntime()
-				if err != nil {
-					return nil, fmt.Errorf("prepare agent shell environment: %w", err)
-				}
-			}
-			shellKind := agenttools.ShellBash
-			executable := shellRuntime.Bash
-			constructor := agenttools.Bash
-			if runtime.GOOS == "windows" {
-				shellKind = agenttools.ShellPwsh
-				executable = shellRuntime.Pwsh
-				constructor = agenttools.Pwsh
-			}
-			runner, err := newAgentCommandRunner(backend, shellKind, executable, shellRuntime.Environment, projectStoreRoot)
-			if err != nil {
-				return nil, fmt.Errorf("create %s runner: %w", shellKind, err)
-			}
-			definition, err := constructor(
-				runner,
-				agenttools.WithCapability(config.AgentToolShell),
-				agenttools.WithMaxResultBytes(maxResultBytes),
-			)
-			if err != nil {
-				return nil, fmt.Errorf("create %s tool: %w", shellKind, err)
-			}
-			definitions = append(definitions, definition)
-		}
-		return definitions, nil
-	}
-}
-
-func enabledDefinitions(settings config.ResolvedAgentToolSettings, definitions []agenttool.ToolDefinition) []agenttool.ToolDefinition {
-	result := make([]agenttool.ToolDefinition, 0, len(definitions))
-	for _, definition := range definitions {
-		capability := strings.TrimSpace(definition.Descriptor.Capability)
-		if capability == "" || settings.Allows(capability) {
-			result = append(result, definition)
+func enabledDefinitions(settings config.ResolvedAgentToolSettings, defs []agenttool.ToolDefinition) []agenttool.ToolDefinition {
+	out := make([]agenttool.ToolDefinition, 0, len(defs))
+	for _, d := range defs {
+		if cap := strings.TrimSpace(d.Descriptor.Capability); cap == "" || settings.Allows(cap) {
+			out = append(out, d)
 		}
 	}
-	return result
+	return out
 }

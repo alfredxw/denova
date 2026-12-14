@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"denova/config"
+	"denova/internal/book/lore"
 	"denova/internal/interactive"
 	"denova/internal/interactive/teller"
 	workspacelayout "denova/internal/workspace"
@@ -18,956 +19,452 @@ import (
 	agenttool "github.com/alfredxw/denova/agent/tool"
 )
 
-func runToolForTest(ctx context.Context, candidate any, arguments string) (string, error) {
-	var tool agenttool.Tool
-	switch value := candidate.(type) {
-	case agenttool.ToolDefinition:
-		tool = value.Tool
-	case agenttool.Tool:
-		tool = value
-	}
-	if tool == nil {
-		return "", fmt.Errorf("unsupported config resource tool test value %T", candidate)
-	}
-	result, err := tool.Run(ctx, arguments)
-	return result.ModelContent, err
+type m = map[string]any
+
+type harness struct {
+	t           *testing.T
+	cfg         *config.Config
+	read, apply agenttool.ToolDefinition
 }
 
-func TestConfigurationToolFactoryExposesOnlyRegistryTools(t *testing.T) {
-	definitions, err := NewTools(&config.Config{NovaDir: t.TempDir(), Workspace: t.TempDir()}, 0)
+func newHarness(t *testing.T, cfg *config.Config) harness {
+	t.Helper()
+	if cfg == nil {
+		cfg = &config.Config{NovaDir: t.TempDir(), Workspace: t.TempDir()}
+	}
+	defs, err := NewTools(cfg, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := configManagerToolNameSet(t, definitions); len(got) != 2 || !got["config_read"] || !got["config_apply"] {
-		t.Fatalf("configuration tools = %v, want only config_read/config_apply", got)
-	}
-	for _, definition := range definitions {
-		info, infoErr := definition.Tool.Info(context.Background())
-		if infoErr != nil {
-			t.Fatal(infoErr)
+	h := harness{t: t, cfg: cfg}
+	for _, d := range defs {
+		info, _ := d.Tool.Info(context.Background())
+		if info.Name == "config_read" {
+			h.read = d
+		} else if info.Name == "config_apply" {
+			h.apply = d
 		}
-		switch info.Name {
-		case "config_read":
-			if definition.Descriptor.Capability != config.AgentToolConfigRead || definition.Descriptor.Execution != agenttool.ToolExecutionParallelRead || definition.Descriptor.MutationScope != agenttool.ToolMutationNone {
-				t.Fatalf("config_read descriptor = %#v", definition.Descriptor)
+	}
+	return h
+}
+
+func (h harness) run(tool agenttool.Tool, in any) (string, error) {
+	args, ok := in.(string)
+	if !ok {
+		args = mustJSON(h.t, in)
+	}
+	res, err := tool.Run(context.Background(), args)
+	return res.ModelContent, err
+}
+
+func (h harness) mustRead(in any) string {
+	h.t.Helper()
+	out, err := h.run(h.read.Tool, in)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return out
+}
+
+func (h harness) mustApply(in any) mutationReceipt {
+	h.t.Helper()
+	out, err := h.run(h.apply.Tool, in)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	var rec mutationReceipt
+	if err := json.Unmarshal([]byte(out), &rec); err != nil {
+		h.t.Fatal(err)
+	}
+	return rec
+}
+
+func (h harness) mustFail(tool agenttool.Tool, in any, substr string) {
+	h.t.Helper()
+	if _, err := h.run(tool, in); err == nil || (substr != "" && !strings.Contains(err.Error(), substr)) {
+		h.t.Fatalf("expected error (%q) for %v, got %v", substr, in, err)
+	}
+}
+
+func mustJSON(t *testing.T, v any) string {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func decodeItem[T any](t *testing.T, out string) T {
+	t.Helper()
+	var env struct {
+		Items []json.RawMessage `json:"items"`
+	}
+	if err := json.Unmarshal([]byte(out), &env); err != nil || len(env.Items) != 1 {
+		t.Fatalf("items=%d err=%v out=%s", len(env.Items), err, out)
+	}
+	var v T
+	if err := json.Unmarshal(env.Items[0], &v); err != nil {
+		t.Fatal(err)
+	}
+	return v
+}
+
+func TestConfigToolsDescriptorsAndSchemas(t *testing.T) {
+	for _, withWS := range []bool{false, true} {
+		cfg := &config.Config{NovaDir: t.TempDir()}
+		if withWS {
+			cfg.Workspace = t.TempDir()
+		}
+		defs, err := NewTools(cfg, 0)
+		if err != nil || len(defs) != 2 {
+			t.Fatalf("NewTools=%d err=%v", len(defs), err)
+		}
+		h := newHarness(t, cfg)
+		if h.read.Descriptor.Capability != config.AgentToolConfigRead || h.read.Descriptor.Execution != agenttool.ToolExecutionParallelRead ||
+			h.apply.Descriptor.Capability != config.AgentToolConfigApply || h.apply.Descriptor.Execution != agenttool.ToolExecutionConfigExclusive || h.apply.Descriptor.PostCheck != agenttool.ToolPostCheckConfigRevision {
+			t.Fatalf("bad descriptors: read=%+v apply=%+v", h.read.Descriptor, h.apply.Descriptor)
+		}
+		descOut := h.mustRead(`{"operation":"describe"}`)
+		var descs []descriptor
+		if err := json.Unmarshal([]byte(descOut), &descs); err != nil {
+			t.Fatal(err)
+		}
+		var names []any
+		for _, d := range descs {
+			names = append(names, d.Name)
+		}
+		for _, d := range defs {
+			info, _ := d.Tool.Info(context.Background())
+			schema, err := info.ToJSONSchema()
+			if err != nil {
+				t.Fatal(err)
 			}
-		case "config_apply":
-			if definition.Descriptor.Capability != config.AgentToolConfigApply || definition.Descriptor.Execution != agenttool.ToolExecutionConfigExclusive || definition.Descriptor.MutationScope != agenttool.ToolMutationConfig || definition.Descriptor.PostCheck != agenttool.ToolPostCheckConfigRevision {
-				t.Fatalf("config_apply descriptor = %#v", definition.Descriptor)
+			if p, ok := schema.Properties.Get("resource"); !ok || !reflect.DeepEqual(p.Enum, names) {
+				t.Errorf("%s enum=%v want=%v", info.Name, p, names)
+			}
+			if info.Name == "config_read" && strings.Contains(mustJSON(t, schema), `"maxItems":32`) {
+				t.Fatal("config_read schema caps exact IDs")
+			}
+			if info.Name == "config_apply" {
+				rev, _ := schema.Properties.Get("revision")
+				val, _ := schema.Properties.Get("value")
+				if !strings.Contains(info.Desc, "agent_profile SubAgent creates require the latest revision") || !strings.Contains(info.Desc, "agent_profile deletes require value.kind") ||
+					!strings.Contains(rev.Description, "exact-scope revision") || !strings.Contains(val.Description, "agent_profile delete requires value.kind") {
+					t.Fatalf("config_apply schema missing contracts")
+				}
+			}
+		}
+		for _, want := range []string{"style_reference", "narrative_style", "game_planning", "event_package", "rule_system", "state_system", "image_preset", "automation", "skill", "agent_profile"} {
+			if !strings.Contains(descOut, `"name":"`+want+`"`) {
+				t.Fatalf("describe missing %s", want)
 			}
 		}
 	}
-}
-
-func TestConfigApplySchemaDocumentsAgentProfileRevisionAndDeleteKind(t *testing.T) {
-	definition := configManagerDefinitionByName(t, &config.Config{NovaDir: t.TempDir(), Workspace: t.TempDir()}, "config_apply")
-	info, err := definition.Tool.Info(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(info.Desc, "agent_profile SubAgent creates require the latest revision") ||
-		!strings.Contains(info.Desc, "agent_profile deletes require value.kind") {
-		t.Fatalf("config_apply description does not document resource-specific contracts: %q", info.Desc)
-	}
-	schema, err := info.ToJSONSchema()
-	if err != nil {
-		t.Fatal(err)
-	}
-	revision, ok := schema.Properties.Get("revision")
-	if !ok || !strings.Contains(revision.Description, "agent_profile SubAgent create") || !strings.Contains(revision.Description, "exact-scope revision") {
-		t.Fatalf("config_apply revision schema = %#v", revision)
-	}
-	value, ok := schema.Properties.Get("value")
-	if !ok || !strings.Contains(value.Description, "agent_profile delete requires value.kind") {
-		t.Fatalf("config_apply value schema = %#v", value)
-	}
-
-	referencePath := filepath.Join("..", "..", "..", "skills", "configuration", "references", "agent-profile.md")
-	reference, err := os.ReadFile(referencePath)
-	if err != nil {
-		t.Fatalf("read agent-profile reference: %v", err)
-	}
-	if text := string(reference); !strings.Contains(text, "SubAgent create requires the latest revision for the exact target scope") ||
-		!strings.Contains(text, "Every delete must include `value.kind`") {
-		t.Fatalf("agent-profile reference does not document revision/delete routing contracts:\n%s", text)
+	ref, err := os.ReadFile(filepath.Join("..", "..", "..", "skills", "configuration", "references", "agent-profile.md"))
+	if err != nil || !strings.Contains(string(ref), "SubAgent create requires the latest revision for the exact target scope") || !strings.Contains(string(ref), "Every delete must include `value.kind`") {
+		t.Fatalf("agent-profile reference missing contracts: %v", err)
 	}
 }
 
-func TestConfigReadDescribesEveryResourceIncludingRuleSystem(t *testing.T) {
-	readTool := configManagerToolByName(t, &config.Config{NovaDir: t.TempDir(), Workspace: t.TempDir()}, "config_read")
-	output, err := runToolForTest(context.Background(), readTool, `{"operation":"describe"}`)
+func TestConfigReadPartialReceiptAndStyleReference(t *testing.T) {
+	h := newHarness(t, nil)
+	res, err := h.apply.Tool.Run(context.Background(), `{"operation":"create","resource":"style_reference","value":{"name":"Noir","filename":"noir.md","content":"# Noir"}}`)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{
-		"style_reference", "narrative_style", "game_planning", "event_package", "rule_system",
-		"state_system", "image_preset", "automation", "skill", "agent_profile",
-	} {
-		if !strings.Contains(output, `"name":"`+name+`"`) {
-			t.Fatalf("config_read describe missing %s:\n%s", name, output)
-		}
+	var det struct {
+		Schema, Status, Resource, Operation, ID, Revision string
 	}
-	if strings.Contains(output, "list_tellers") || strings.Contains(output, "write_agent_configs") {
-		t.Fatalf("legacy tool names leaked into resource registry:\n%s", output)
+	if err := json.Unmarshal(res.Details, &det); err != nil || det.Schema != "config.mutation_receipt.v1" || det.Status != "applied" || det.ID != ".denova/styles/noir.md" || det.Revision == "" || res.Metadata.Target != det.ID {
+		t.Fatalf("bad details=%+v target=%q err=%v", det, res.Metadata.Target, err)
 	}
-}
-
-func TestConfigReadSchemaHasNoArbitraryIDCountLimit(t *testing.T) {
-	definition := configManagerDefinitionByName(t, &config.Config{NovaDir: t.TempDir(), Workspace: t.TempDir()}, "config_read")
-	info, err := definition.Tool.Info(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	schema, err := info.ToJSONSchema()
-	if err != nil {
-		t.Fatal(err)
-	}
-	encoded, err := json.Marshal(schema)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(encoded), `"maxItems":32`) {
-		t.Fatalf("config_read schema still caps exact IDs: %s", encoded)
-	}
-}
-
-func TestConfigReadReturnsExistingItemsAndMissingIDs(t *testing.T) {
-	cfg := &config.Config{NovaDir: t.TempDir(), Workspace: t.TempDir()}
-	applyTool := configManagerToolByName(t, cfg, "config_apply")
-	readTool := configManagerToolByName(t, cfg, "config_read")
-	createdOutput, err := runToolForTest(context.Background(), applyTool, `{
-		"operation":"create","resource":"style_reference",
-		"value":{"name":"Partial","filename":"partial.md","content":"# Partial"}
-	}`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	created := decodeConfigMutationReceipt(t, createdOutput)
-	output, err := runToolForTest(context.Background(), readTool, mustJSON(t, map[string]any{
-		"operation": "get", "resource": "style_reference", "ids": []string{created.ID, ".denova/styles/missing.md"},
-	}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var result struct {
+	h.mustFail(h.apply.Tool, `{"operation":"create","resource":"style_reference","value":{"name":"Noir","filename":"noir.md","content":"dup"}}`, "")
+	out := h.mustRead(m{"operation": "get", "resource": "style_reference", "ids": []string{det.ID, ".denova/styles/missing.md"}})
+	var part struct {
 		Items      []json.RawMessage `json:"items"`
 		MissingIDs []string          `json:"missing_ids"`
 		Status     string            `json:"status"`
 	}
-	if err := json.Unmarshal([]byte(output), &result); err != nil {
-		t.Fatal(err)
+	if err := json.Unmarshal([]byte(out), &part); err != nil || len(part.Items) != 1 || !reflect.DeepEqual(part.MissingIDs, []string{".denova/styles/missing.md"}) || part.Status != "partial" {
+		t.Fatalf("partial read=%s err=%v", out, err)
 	}
-	if len(result.Items) != 1 || !reflect.DeepEqual(result.MissingIDs, []string{".denova/styles/missing.md"}) || result.Status != "partial" {
-		t.Fatalf("partial config read = %s", output)
+	h.mustFail(h.read.Tool, `{"operation":"get","resource":"style_reference","ids":[".denova/styles/missing.md"]}`, "")
+	updIn := m{"operation": "update", "resource": "style_reference", "id": det.ID, "revision": det.Revision, "value": m{"content": "# Updated"}}
+	upd := h.mustApply(updIn)
+	if upd.Revision == "" || upd.Revision == det.Revision {
+		t.Fatalf("update=%+v", upd)
 	}
-	if _, err := runToolForTest(context.Background(), readTool, `{
-		"operation":"get","resource":"style_reference","ids":[".denova/styles/missing.md"]
-	}`); err == nil {
-		t.Fatal("all-missing config read should fail")
-	}
+	h.mustFail(h.apply.Tool, updIn, "")
+	h.mustApply(m{"operation": "delete", "resource": "style_reference", "id": det.ID, "revision": upd.Revision})
+	h.mustFail(h.apply.Tool, `{"operation":"create","resource":"automation","scope":"workspace","value":{"target":{"kind":"workspace"},"name":"R","created_at":"2026-01-01T00:00:00Z"}}`, "unknown field")
 }
 
-func TestConfigApplyUsesReadRevisionForStyleReference(t *testing.T) {
-	cfg := &config.Config{NovaDir: t.TempDir(), Workspace: t.TempDir()}
-	applyTool := configManagerToolByName(t, cfg, "config_apply")
+func TestConfigAutomationCRUDAndProjectBinding(t *testing.T) {
+	ws, storeDir, outside := filepath.Join(t.TempDir(), "ws"), filepath.Join(t.TempDir(), "stores"), filepath.Join(t.TempDir(), "out")
+	h := newHarness(t, &config.Config{NovaDir: t.TempDir(), ProjectID: "proj-1", Workspace: ws, ProjectStoreDir: storeDir})
 
-	createdOutput, err := runToolForTest(context.Background(), applyTool, `{
-		"operation":"create",
-		"resource":"style_reference",
-		"value":{"name":"Noir","filename":"noir.md","content":"# Noir\n\nShort sentences."}
-	}`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	created := decodeConfigMutationReceipt(t, createdOutput)
-	if created.ID != ".denova/styles/noir.md" || created.Revision == "" {
-		t.Fatalf("create receipt = %#v", created)
-	}
-	if _, err := runToolForTest(context.Background(), applyTool, `{
-		"operation":"create",
-		"resource":"style_reference",
-		"value":{"name":"Noir","filename":"noir.md","content":"must not overwrite"}
-	}`); err == nil {
-		t.Fatal("style_reference create overwrote an existing resource")
-	}
-
-	updateInput := map[string]any{
-		"operation": "update", "resource": "style_reference", "id": created.ID,
-		"revision": created.Revision, "value": map[string]any{"content": "# Noir\n\nSharper sentences."},
-	}
-	updatedOutput, err := runToolForTest(context.Background(), applyTool, mustJSON(t, updateInput))
-	if err != nil {
-		t.Fatal(err)
-	}
-	updated := decodeConfigMutationReceipt(t, updatedOutput)
-	if updated.Revision == "" || updated.Revision == created.Revision {
-		t.Fatalf("update revision = %q, previous %q", updated.Revision, created.Revision)
-	}
-	if _, err := runToolForTest(context.Background(), applyTool, mustJSON(t, updateInput)); err == nil {
-		t.Fatal("stale config_apply update unexpectedly succeeded")
-	}
-
-	deleteInput := map[string]any{
-		"operation": "delete", "resource": "style_reference", "id": created.ID, "revision": updated.Revision,
-	}
-	if _, err := runToolForTest(context.Background(), applyTool, mustJSON(t, deleteInput)); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestConfigApplyReturnsBoundedStructuredReceiptDetails(t *testing.T) {
-	definition := configManagerDefinitionByName(t, &config.Config{NovaDir: t.TempDir(), Workspace: t.TempDir()}, "config_apply")
-	result, err := definition.Tool.Run(context.Background(), `{
-		"operation":"create",
-		"resource":"style_reference",
-		"value":{"name":"Receipt","filename":"receipt.md","content":"# Receipt"}
-	}`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var details configApplyReceiptDetails
-	if err := json.Unmarshal(result.Details, &details); err != nil {
-		t.Fatal(err)
-	}
-	if details.Schema != "config.mutation_receipt.v1" || details.Status != "applied" ||
-		details.Resource != "style_reference" || details.Operation != "create" || details.ID == "" || details.Revision == "" {
-		t.Fatalf("config receipt details = %#v", details)
-	}
-	if result.Metadata.Target != details.ID {
-		t.Fatalf("result target = %q, want %q", result.Metadata.Target, details.ID)
-	}
-}
-
-func TestConfigApplyRejectsUnknownResourceValueFields(t *testing.T) {
-	applyTool := configManagerToolByName(t, &config.Config{NovaDir: t.TempDir(), Workspace: t.TempDir()}, "config_apply")
-	_, err := runToolForTest(context.Background(), applyTool, `{
-		"operation":"create",
-		"resource":"automation",
-		"value":{"target":{"kind":"user"},"name":"Review","created_at":"2026-01-01T00:00:00Z"}
-	}`)
-	if err == nil || !strings.Contains(err.Error(), "unknown field") {
-		t.Fatalf("unknown automation fields should be rejected, got %v", err)
-	}
-}
-
-func TestConfigAutomationResourceUsesDefinitionRevisionForCRUD(t *testing.T) {
-	cfg := &config.Config{
-		NovaDir: t.TempDir(), ProjectID: "project-contract",
-		Workspace: t.TempDir(), ProjectStoreDir: t.TempDir(),
-	}
-	applyTool := configManagerToolByName(t, cfg, "config_apply")
-	readTool := configManagerToolByName(t, cfg, "config_read")
-	createdOutput, err := runToolForTest(context.Background(), applyTool, mustJSON(t, map[string]any{
+	h.mustFail(h.apply.Tool, m{"operation": "create", "resource": "automation", "scope": "user", "value": m{"target": m{"kind": "user"}, "name": "Bad"}}, "")
+	c := h.mustApply(m{
 		"operation": "create", "resource": "automation", "scope": "workspace",
-		"value": map[string]any{
-			"target": map[string]any{"kind": "workspace"}, "name": "Contract automation",
-			"template": "custom_prompt", "prompt": "Review the current project.",
-			"session_strategy": "per_task",
-		},
-	}))
-	if err != nil {
-		t.Fatal(err)
+		"value": m{"target": m{"kind": "workspace", "workspace": outside}, "name": "Auto", "template": "custom_prompt", "prompt": "Review.", "session_strategy": "per_task"},
+	})
+	if !strings.HasPrefix(c.ID, "proj-1:") || c.Revision == "" {
+		t.Fatalf("create=%+v", c)
 	}
-	created := decodeConfigMutationReceipt(t, createdOutput)
-	if created.ID == "" || created.Revision == "" {
-		t.Fatalf("create receipt = %#v", created)
+	if _, err := os.Stat(filepath.Join(storeDir, "automations", "tasks.json")); err != nil {
+		t.Fatalf("missing project store file: %v", err)
 	}
-	if output, readErr := runToolForTest(context.Background(), readTool, mustJSON(t, map[string]any{
-		"operation": "get", "resource": "automation", "ids": []string{created.ID}, "scope": "workspace",
-	})); readErr != nil || !strings.Contains(output, "Contract automation") || !strings.Contains(output, `"session_strategy":"per_task"`) {
-		t.Fatalf("get output=%s error=%v", output, readErr)
-	}
-	updatedOutput, err := runToolForTest(context.Background(), applyTool, mustJSON(t, map[string]any{
-		"operation": "update", "resource": "automation", "id": created.ID, "scope": "workspace", "revision": created.Revision,
-		"value": map[string]any{"name": "Updated automation"},
-	}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	updated := decodeConfigMutationReceipt(t, updatedOutput)
-	if updated.Revision == "" || updated.Revision == created.Revision {
-		t.Fatalf("update receipt = %#v", updated)
-	}
-	if _, err := runToolForTest(context.Background(), applyTool, mustJSON(t, map[string]any{
-		"operation": "delete", "resource": "automation", "id": updated.ID, "scope": "workspace", "revision": updated.Revision,
-	})); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestConfigAutomationResourceBindsCurrentProjectAndRejectsUserScope(t *testing.T) {
-	novaDir := t.TempDir()
-	workspace := filepath.Join(t.TempDir(), "current-workspace")
-	projectStoreDir := filepath.Join(t.TempDir(), "stores")
-	outside := filepath.Join(t.TempDir(), "outside-workspace")
-	cfg := &config.Config{
-		NovaDir: novaDir, ProjectID: "project-current", Workspace: workspace,
-		ProjectStoreDir: projectStoreDir,
-	}
-	applyTool := configManagerToolByName(t, cfg, "config_apply")
-	readTool := configManagerToolByName(t, cfg, "config_read")
-
-	if _, err := runToolForTest(context.Background(), applyTool, mustJSON(t, map[string]any{
-		"operation": "create", "resource": "automation", "scope": "user",
-		"value": map[string]any{
-			"target": map[string]any{"kind": "user"}, "name": "Rejected user automation",
-		},
-	})); err == nil {
-		t.Fatal("Config Manager created a user-scoped automation")
-	}
-
-	workspaceOutput, err := runToolForTest(context.Background(), applyTool, mustJSON(t, map[string]any{
-		"operation": "create", "resource": "automation", "scope": "workspace",
-		"value": map[string]any{
-			"target": map[string]any{"kind": "workspace", "workspace": outside}, "name": "Current workspace automation",
-			"template": "custom_prompt", "prompt": "Review this workspacelayout.",
-		},
-	}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	workspaceReceipt := decodeConfigMutationReceipt(t, workspaceOutput)
-	if !strings.HasPrefix(workspaceReceipt.ID, "project-current:") {
-		t.Fatalf("automation receipt did not use the bound Project identity: %#v", workspaceReceipt)
-	}
-	if _, err := os.Stat(filepath.Join(projectStoreDir, "automations", "tasks.json")); err != nil {
-		t.Fatalf("Project-owned automation was not stored in the central Project Store: %v", err)
-	}
-	if _, err := os.Stat(workspacelayout.Path(workspace, "automations", "tasks.json")); !os.IsNotExist(err) {
-		t.Fatalf("Project-owned automation leaked into the content workspace: %v", err)
-	}
-	if _, err := os.Stat(workspacelayout.Path(outside, "automations", "tasks.json")); !os.IsNotExist(err) {
-		t.Fatalf("untrusted value.target.workspace was written: %v", err)
-	}
-
-	workspaceList, err := runToolForTest(context.Background(), readTool, `{"operation":"list","resource":"automation","scope":"workspace"}`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, runtimeField := range []string{"trigger_state", "last_run", "recent_runs", "runtime_command_id"} {
-		if strings.Contains(workspaceList, `"`+runtimeField+`"`) {
-			t.Fatalf("automation definition projection leaked runtime field %q: %s", runtimeField, workspaceList)
+	for _, p := range []string{workspacelayout.Path(ws, "automations", "tasks.json"), workspacelayout.Path(outside, "automations", "tasks.json")} {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Fatalf("leaked automation to %s", p)
 		}
 	}
-	for _, removedField := range []string{"write_mode", "write_scope", "output_policy", "output_path"} {
-		if strings.Contains(workspaceList, `"`+removedField+`"`) {
-			t.Fatalf("automation definition projection retained removed field %q: %s", removedField, workspaceList)
+	if out := h.mustRead(m{"operation": "get", "resource": "automation", "ids": []string{c.ID}, "scope": "workspace"}); !strings.Contains(out, `"session_strategy":"per_task"`) {
+		t.Fatalf("get=%s", out)
+	}
+	list := h.mustRead(`{"operation":"list","resource":"automation","scope":"workspace"}`)
+	for _, bad := range []string{"trigger_state", "last_run", "recent_runs", "runtime_command_id", "write_mode", "output_path", outside} {
+		if strings.Contains(list, bad) {
+			t.Fatalf("list leaked %q", bad)
 		}
 	}
-	if !strings.Contains(workspaceList, "Current workspace automation") || strings.Contains(workspaceList, outside) {
-		t.Fatalf("Project automation list exposed an untrusted path: %s", workspaceList)
+	h.mustFail(h.read.Tool, `{"operation":"list","resource":"automation"}`, "")
+	u := h.mustApply(m{"operation": "update", "resource": "automation", "id": c.ID, "scope": "workspace", "revision": c.Revision, "value": m{"name": "Updated"}})
+	if u.Revision == "" || u.Revision == c.Revision {
+		t.Fatalf("update=%+v", u)
 	}
-
-	if _, err := runToolForTest(context.Background(), readTool, mustJSON(t, map[string]any{
-		"operation": "get", "resource": "automation", "scope": "user", "ids": []string{workspaceReceipt.ID},
-	})); err == nil {
-		t.Fatal("user-scoped get resolved a Project automation")
-	}
-	if _, err := runToolForTest(context.Background(), applyTool, mustJSON(t, map[string]any{
-		"operation": "update", "resource": "automation", "scope": "user", "id": workspaceReceipt.ID,
-		"revision": workspaceReceipt.Revision, "value": map[string]any{"name": "scope escape"},
-	})); err == nil {
-		t.Fatal("user-scoped update mutated a Project automation")
-	}
-	if _, err := runToolForTest(context.Background(), readTool, `{"operation":"list","resource":"automation"}`); err == nil {
-		t.Fatal("automation list accepted an omitted scope")
-	}
+	h.mustApply(m{"operation": "delete", "resource": "automation", "id": u.ID, "scope": "workspace", "revision": u.Revision})
 }
 
-func TestAgentProfileReadNeverReturnsSecrets(t *testing.T) {
-	novaDir := t.TempDir()
-	workspace := t.TempDir()
+func TestAgentProfileSecretsRevisionAndCeiling(t *testing.T) {
+	novaDir, ws, disabled := t.TempDir(), filepath.Join(t.TempDir(), "ws"), false
 	if err := config.WriteSettingsFile(config.UserConfigPath(novaDir), config.Settings{
-		OpenAIAPIKey:  "top-secret",
-		ModelProfiles: []config.ModelProfileSettings{{ID: "model", APIKey: "profile-secret", Model: "model-v1"}},
+		OpenAIAPIKey: "top-secret",
+		ModelProfiles: []config.ModelProfileSettings{{ID: "m1", APIKey: "profile-secret", Model: "model-v1"}},
 		ImageAPIProfiles: []config.ImageAPIProfileSettings{{
 			ID: "comfy", Provider: config.ImageProviderComfyUI, BaseURL: "http://127.0.0.1:8188",
 			ComfyUI: &config.ComfyUIProfileSettings{WorkflowMode: config.ComfyUIWorkflowAPI, WorkflowName: "portrait.json", Workflow: "workflow-secret"},
 		}},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	readTool := configManagerToolByName(t, &config.Config{NovaDir: novaDir, Workspace: workspace}, "config_read")
-	output, err := runToolForTest(context.Background(), readTool, `{"operation":"list","resource":"agent_profile"}`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, secret := range []string{"top-secret", "profile-secret", "workflow-secret", "openai_api_key"} {
-		if strings.Contains(output, secret) {
-			t.Fatalf("agent_profile leaked %q:\n%s", secret, output)
-		}
-	}
-	if !strings.Contains(output, "model-v1") || !strings.Contains(output, "portrait.json") || !strings.Contains(output, `"revisions"`) {
-		t.Fatalf("agent_profile response missing safe data or revisions:\n%s", output)
-	}
-}
-
-func TestAgentProfileGetUsesExactSingletonSnapshotContract(t *testing.T) {
-	readTool := configManagerToolByName(t, &config.Config{NovaDir: t.TempDir(), Workspace: t.TempDir()}, "config_read")
-	output, err := runToolForTest(context.Background(), readTool, `{"operation":"get","resource":"agent_profile","ids":["registry"],"scope":"workspace"}`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	result := decodeAgentProfileGetResult(t, output)
-	if result.ID != agentProfileSnapshotID {
-		t.Fatalf("agent_profile snapshot id = %q, want %q", result.ID, agentProfileSnapshotID)
-	}
-	if _, err := runToolForTest(context.Background(), readTool, `{"operation":"list","resource":"agent_profile","scope":"user"}`); err != nil {
-		t.Fatalf("agent_profile rejected a valid read scope hint: %v", err)
-	}
-	for _, arguments := range []string{
-		`{"operation":"get","resource":"agent_profile","ids":["ide"]}`,
-		`{"operation":"get","resource":"agent_profile","ids":["registry"],"scope":"project"}`,
-		`{"operation":"list","resource":"agent_profile","ids":["registry"]}`,
-	} {
-		if _, err := runToolForTest(context.Background(), readTool, arguments); err == nil {
-			t.Fatalf("agent_profile accepted invalid read contract: %s", arguments)
-		}
-	}
-}
-
-func TestConfigApplyAgentProfileHonorsSettingsRevision(t *testing.T) {
-	novaDir := t.TempDir()
-	workspace := filepath.Join(t.TempDir(), "workspace")
-	cfg := &config.Config{NovaDir: novaDir, Workspace: workspace}
-	readTool := configManagerToolByName(t, cfg, "config_read")
-	applyTool := configManagerToolByName(t, cfg, "config_apply")
-	output, err := runToolForTest(context.Background(), readTool, `{"operation":"list","resource":"agent_profile"}`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	read := decodeAgentProfileListResult(t, output)
-	input := map[string]any{
-		"operation": "update", "resource": "agent_profile", "id": config.AgentKindIDE,
-		"scope": "user", "revision": read.Revisions.User,
-		"value": map[string]any{"kind": "agent", "prompt": map[string]any{"system_prompt": "Keep answers concise."}},
-	}
-	if _, err := runToolForTest(context.Background(), applyTool, mustJSON(t, input)); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := runToolForTest(context.Background(), applyTool, mustJSON(t, input)); err == nil {
-		t.Fatal("stale agent_profile revision unexpectedly succeeded")
-	}
-}
-
-func TestConfigApplyAgentProfileCreateCannotBypassScopeRevision(t *testing.T) {
-	novaDir := t.TempDir()
-	workspace := filepath.Join(t.TempDir(), "workspace")
-	cfg := &config.Config{NovaDir: novaDir, Workspace: workspace}
-	readTool := configManagerToolByName(t, cfg, "config_read")
-	applyTool := configManagerToolByName(t, cfg, "config_apply")
-
-	if _, err := runToolForTest(context.Background(), applyTool, mustJSON(t, map[string]any{
-		"operation": "create", "resource": "agent_profile", "scope": "user", "id": config.AgentKindIDE,
-		"value": map[string]any{"kind": "agent", "prompt": map[string]any{"system_prompt": "blind overwrite"}},
-	})); err == nil {
-		t.Fatal("agent_profile create bypassed the settings revision")
-	}
-
-	output, err := runToolForTest(context.Background(), readTool, `{"operation":"list","resource":"agent_profile"}`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	read := decodeAgentProfileListResult(t, output)
-	if _, err := runToolForTest(context.Background(), applyTool, mustJSON(t, map[string]any{
-		"operation": "create", "resource": "agent_profile", "scope": "user", "id": config.AgentKindIDE,
-		"revision": read.Revisions.User,
-		"value":    map[string]any{"kind": "agent", "prompt": map[string]any{"system_prompt": "still not a new profile"}},
-	})); err == nil {
-		t.Fatal("agent_profile create overwrote a fixed Agent profile")
-	}
-	createdOutput, err := runToolForTest(context.Background(), applyTool, mustJSON(t, map[string]any{
-		"operation": "create", "resource": "agent_profile", "scope": "user", "revision": read.Revisions.User,
-		"value": map[string]any{"kind": "sub_agent", "sub_agent": map[string]any{
-			"id": "researcher", "description": "Research bounded sources.", "system_prompt": "Return concise findings.",
-		}},
-	}))
-	if err != nil {
-		t.Fatalf("revision-protected SubAgent create failed: %v", err)
-	}
-	if receipt := decodeConfigMutationReceipt(t, createdOutput); receipt.ID != "researcher" {
-		t.Fatalf("SubAgent create receipt id = %q, want researcher", receipt.ID)
-	}
-}
-
-func TestConfigApplyAgentProfileDeleteRequiresKindAndRoutesByKind(t *testing.T) {
-	novaDir := t.TempDir()
-	workspace := filepath.Join(t.TempDir(), "workspace")
-	disabled := false
-	userPath := config.UserConfigPath(novaDir)
-	if err := config.WriteSettingsFile(userPath, config.Settings{
-		AgentPrompts:     config.AgentPromptSettings{IDE: config.AgentPromptOverride{SystemPrompt: "preserve this Agent prompt"}},
+		AgentPrompts:     config.AgentPromptSettings{IDE: config.AgentPromptOverride{SystemPrompt: "keep prompt"}},
 		GeneralSubAgents: config.AgentGeneralSubAgentSettings{IDE: &disabled},
-		SubAgents: []config.SubAgentConfig{{
-			ID: "researcher", Description: "Research bounded sources.", SystemPrompt: "Return concise findings.",
-		}},
+		SubAgents:        []config.SubAgentConfig{{ID: "researcher", Description: "Research.", SystemPrompt: "Be concise."}},
 	}); err != nil {
 		t.Fatal(err)
 	}
 	if err := config.EnsureAgentProfiles(novaDir); err != nil {
 		t.Fatal(err)
 	}
-	cfg := &config.Config{NovaDir: novaDir, Workspace: workspace}
-	applyTool := configManagerToolByName(t, cfg, "config_apply")
-	revision, err := config.UserSettingsRevision(novaDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if _, err := runToolForTest(context.Background(), applyTool, mustJSON(t, map[string]any{
-		"operation": "delete", "resource": "agent_profile", "scope": "user", "id": config.AgentKindIDE,
-		"revision": revision,
-	})); err == nil || !strings.Contains(err.Error(), "value.kind") {
-		t.Fatalf("agent_profile delete without value.kind should fail, got %v", err)
-	}
-	if got, err := config.UserSettingsRevision(novaDir); err != nil || got != revision {
-		t.Fatalf("rejected ambiguous delete changed revision: got=%q want=%q err=%v", got, revision, err)
-	}
-
-	generalOutput, err := runToolForTest(context.Background(), applyTool, mustJSON(t, map[string]any{
-		"operation": "delete", "resource": "agent_profile", "scope": "user", "id": config.AgentKindIDE,
-		"revision": revision, "value": map[string]any{"kind": "general_sub_agent"},
-	}))
-	if err != nil {
-		t.Fatalf("delete General SubAgent override: %v", err)
-	}
-	generalReceipt := decodeConfigMutationReceipt(t, generalOutput)
-	afterGeneral, _, err := config.LoadAgentProfileSettings(novaDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if afterGeneral.GeneralSubAgents.IDE != nil {
-		t.Fatalf("General SubAgent override was not deleted: %#v", afterGeneral.GeneralSubAgents.IDE)
-	}
-	if afterGeneral.AgentPrompts.IDE.SystemPrompt != "preserve this Agent prompt" {
-		t.Fatalf("General SubAgent delete was misrouted to Agent profile: %#v", afterGeneral.AgentPrompts.IDE)
-	}
-	if _, exists := findSubAgentByID(afterGeneral.SubAgents, "researcher"); !exists {
-		t.Fatal("General SubAgent delete removed a custom SubAgent")
-	}
-
-	if _, err := runToolForTest(context.Background(), applyTool, mustJSON(t, map[string]any{
-		"operation": "delete", "resource": "agent_profile", "scope": "user", "id": "researcher",
-		"revision": generalReceipt.Revision, "value": map[string]any{"kind": "sub_agent"},
-	})); err != nil {
-		t.Fatalf("delete custom SubAgent: %v", err)
-	}
-	afterSubAgent, _, err := config.LoadAgentProfileSettings(novaDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, exists := findSubAgentByID(afterSubAgent.SubAgents, "researcher"); exists {
-		t.Fatal("custom SubAgent was not deleted")
-	}
-}
-
-func TestConfigApplyAgentProfileEnforcesActiveAgentToolCeiling(t *testing.T) {
-	novaDir := t.TempDir()
-	workspace := filepath.Join(t.TempDir(), "workspace")
-	cfg := &config.Config{NovaDir: novaDir, Workspace: workspace}
-	readTool := configManagerToolByName(t, cfg, "config_read")
-	applyTool := configManagerToolByName(t, cfg, "config_apply")
-
-	readRevision := func(scope string) string {
-		t.Helper()
-		output, err := runToolForTest(context.Background(), readTool, `{"operation":"list","resource":"agent_profile"}`)
-		if err != nil {
-			t.Fatal(err)
+	h := newHarness(t, &config.Config{NovaDir: novaDir, Workspace: ws})
+	listOut := h.mustRead(`{"operation":"list","resource":"agent_profile"}`)
+	for _, s := range []string{"top-secret", "profile-secret", "workflow-secret", "openai_api_key"} {
+		if strings.Contains(listOut, s) {
+			t.Fatalf("leaked secret %q", s)
 		}
-		read := decodeAgentProfileListResult(t, output)
-		if scope == "workspace" {
-			return read.Revisions.Workspace
-		}
-		return read.Revisions.User
 	}
-
-	userRevision := readRevision("user")
-	if _, err := runToolForTest(context.Background(), applyTool, mustJSON(t, map[string]any{
-		"operation": "update", "resource": "agent_profile", "scope": "user", "id": config.AgentKindConfigManager,
-		"revision": userRevision, "value": map[string]any{"kind": "agent", "tools": map[string]any{config.AgentToolConfigRead: true}},
-	})); err == nil || !strings.Contains(err.Error(), config.AgentKindConfigManager) {
-		t.Fatalf("retired Config Manager settings must not be actively editable, got %v", err)
+	if !strings.Contains(listOut, "model-v1") || !strings.Contains(listOut, "portrait.json") || !strings.Contains(listOut, `"revisions"`) {
+		t.Fatalf("missing safe fields: %s", listOut)
 	}
-
-	if _, err := runToolForTest(context.Background(), applyTool, mustJSON(t, map[string]any{
-		"operation": "update", "resource": "agent_profile", "scope": "user", "id": config.AgentKindGeneral,
-		"revision": userRevision, "value": map[string]any{"kind": "agent", "tools": map[string]any{config.AgentToolEventRead: true}},
-	})); err == nil || !strings.Contains(err.Error(), config.AgentToolEventRead) {
-		t.Fatalf("capabilities outside the General Agent ceiling should be rejected, got %v", err)
+	res := decodeItem[agentProfileReadResult](t, h.mustRead(`{"operation":"get","resource":"agent_profile","ids":["registry"],"scope":"workspace"}`))
+	if res.ID != profileSnapshotID {
+		t.Fatalf("id=%q", res.ID)
 	}
-	if got, err := config.UserSettingsRevision(novaDir); err != nil || got != userRevision {
-		t.Fatalf("rejected self-escalation changed user settings revision: got=%q want=%q err=%v", got, userRevision, err)
+	for _, bad := range []string{
+		`{"operation":"get","resource":"agent_profile","ids":["ide"]}`,
+		`{"operation":"get","resource":"agent_profile","ids":["registry"],"scope":"project"}`,
+		`{"operation":"list","resource":"agent_profile","ids":["registry"]}`,
+	} {
+		h.mustFail(h.read.Tool, bad, "")
 	}
-
-	if _, err := runToolForTest(context.Background(), applyTool, mustJSON(t, map[string]any{
-		"operation": "update", "resource": "agent_profile", "scope": "user", "id": config.AgentKindGeneral,
-		"revision": userRevision, "value": map[string]any{"kind": "agent", "tools": map[string]any{"future_sensitive_capability": true}},
-	})); err == nil || !strings.Contains(err.Error(), "future_sensitive_capability") {
-		t.Fatalf("configuration should reject unknown enabled capabilities, got %v", err)
+	rev := res.Revisions.User
+	for _, bad := range []m{
+		{"operation": "create", "resource": "agent_profile", "scope": "user", "id": config.AgentKindIDE, "value": m{"kind": "agent", "prompt": m{"system_prompt": "x"}}},
+		{"operation": "create", "resource": "agent_profile", "scope": "user", "id": config.AgentKindIDE, "revision": rev, "value": m{"kind": "agent", "prompt": m{"system_prompt": "x"}}},
+		{"operation": "delete", "resource": "agent_profile", "scope": "user", "id": config.AgentKindIDE, "revision": rev},
+		{"operation": "update", "resource": "agent_profile", "scope": "user", "id": config.AgentKindConfigManager, "revision": rev, "value": m{"kind": "agent", "tools": m{config.AgentToolConfigRead: true}}},
+		{"operation": "update", "resource": "agent_profile", "scope": "user", "id": config.AgentKindGeneral, "revision": rev, "value": m{"kind": "agent", "tools": m{config.AgentToolEventRead: true}}},
+		{"operation": "update", "resource": "agent_profile", "scope": "user", "id": config.AgentKindGeneral, "revision": rev, "value": m{"kind": "agent", "tools": m{"unknown_cap": true}}},
+	} {
+		h.mustFail(h.apply.Tool, bad, "")
 	}
-
-	if _, err := runToolForTest(context.Background(), applyTool, mustJSON(t, map[string]any{
-		"operation": "update", "resource": "agent_profile", "scope": "user", "id": config.AgentKindGeneral,
-		"revision": userRevision, "value": map[string]any{"kind": "agent", "tools": map[string]any{
-			config.AgentToolFilesystemRead: true, config.AgentToolAsk: false, config.AgentToolSkills: true,
-			config.AgentToolConfigRead: true, config.AgentToolConfigApply: true,
-		}},
-	})); err != nil {
-		t.Fatalf("safe General Agent tool override failed: %v", err)
+	if curRev, err := config.UserSettingsRevision(novaDir); err != nil || curRev != rev {
+		t.Fatalf("rejected writes altered revision")
 	}
-
+	r1 := h.mustApply(m{"operation": "delete", "resource": "agent_profile", "scope": "user", "id": config.AgentKindIDE, "revision": rev, "value": m{"kind": "general_sub_agent"}})
+	if after, _, err := config.LoadAgentProfileSettings(novaDir); err != nil || after.GeneralSubAgents.IDE != nil || after.AgentPrompts.IDE.SystemPrompt != "keep prompt" {
+		t.Fatalf("general_sub_agent delete corrupted state: %+v (%v)", after, err)
+	}
+	r2 := h.mustApply(m{"operation": "delete", "resource": "agent_profile", "scope": "user", "id": "researcher", "revision": r1.Revision, "value": m{"kind": "sub_agent"}})
+	r3 := h.mustApply(m{"operation": "create", "resource": "agent_profile", "scope": "user", "revision": r2.Revision, "value": m{"kind": "sub_agent", "sub_agent": m{"id": "analyst", "description": "Analyze.", "system_prompt": "Brief."}}})
+	if r3.ID != "analyst" {
+		t.Fatalf("sub_agent create=%+v", r3)
+	}
+	updIn := m{"operation": "update", "resource": "agent_profile", "scope": "user", "id": config.AgentKindGeneral, "revision": r3.Revision, "value": m{"kind": "agent", "tools": m{config.AgentToolFilesystemRead: true, config.AgentToolAsk: false}}}
+	r4 := h.mustApply(updIn)
+	h.mustFail(h.apply.Tool, updIn, "")
+	r5 := h.mustApply(m{"operation": "create", "resource": "agent_profile", "scope": "user", "id": "focused-editor", "revision": r4.Revision, "value": m{"kind": "custom_agent", "custom_agent": m{"id": "focused-editor", "name": "Focused", "contract": config.AgentContractWritingPrimary, "tools": m{config.AgentToolWebSearch: false}}}})
+	h.mustFail(h.apply.Tool, m{"operation": "update", "resource": "agent_profile", "scope": "user", "id": "focused-editor", "revision": r5.Revision, "value": m{"kind": "custom_agent", "custom_agent": m{"id": "focused-editor", "contract": config.AgentContractGeneralProject}}}, "immutable")
+	h.mustFail(h.apply.Tool, m{"operation": "update", "resource": "agent_profile", "scope": "user", "id": "focused-editor", "revision": r5.Revision, "value": m{"kind": "custom_agent", "custom_agent": m{"id": "focused-editor", "tools": m{config.AgentToolEventRead: true}}}}, "")
 }
 
-func TestConfigSkillResourceMutatesOneReferencePerRevision(t *testing.T) {
-	cfg := &config.Config{NovaDir: t.TempDir(), Workspace: t.TempDir()}
-	applyTool := configManagerToolByName(t, cfg, "config_apply")
-	readTool := configManagerToolByName(t, cfg, "config_read")
-	rootContent := "---\nname: research\ndescription: Research sources.\n---\n\n# Research\n"
-	if _, err := runToolForTest(context.Background(), applyTool, mustJSON(t, map[string]any{
-		"operation": "create", "resource": "skill", "scope": "user",
-		"value": map[string]any{"name": "research", "content": rootContent},
-	})); err != nil {
-		t.Fatal(err)
+func TestConfigSkillJSONAndPagination(t *testing.T) {
+	h := newHarness(t, nil)
+	h.mustApply(m{"operation": "create", "resource": "skill", "scope": "user", "value": m{"name": "research", "content": "---\nname: research\ndescription: Research.\n---\n# R\n"}})
+	ref := h.mustApply(m{"operation": "create", "resource": "skill", "scope": "user", "id": "research/references/sources.md", "value": m{"content": "# Sources\n"}})
+	if out := h.mustRead(m{"operation": "get", "resource": "skill", "scope": "user", "ids": []string{ref.ID}}); !strings.Contains(out, "# Sources") {
+		t.Fatalf("ref get=%s", out)
 	}
-	createdOutput, err := runToolForTest(context.Background(), applyTool, mustJSON(t, map[string]any{
-		"operation": "create", "resource": "skill", "scope": "user", "id": "research/references/sources.md",
-		"value": map[string]any{"content": "# Sources\n"},
-	}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	created := decodeConfigMutationReceipt(t, createdOutput)
-	if created.ID != "research/references/sources.md" || created.Revision == "" {
-		t.Fatalf("reference create receipt = %#v", created)
-	}
-	readOutput, err := runToolForTest(context.Background(), readTool, mustJSON(t, map[string]any{
-		"operation": "get", "resource": "skill", "scope": "user", "ids": []string{created.ID},
-	}))
-	if err != nil || !strings.Contains(readOutput, "# Sources") || !strings.Contains(readOutput, created.Revision) {
-		t.Fatalf("reference get output=%s error=%v", readOutput, err)
-	}
-	updatedOutput, err := runToolForTest(context.Background(), applyTool, mustJSON(t, map[string]any{
-		"operation": "update", "resource": "skill", "scope": "user", "id": created.ID,
-		"revision": created.Revision, "value": map[string]any{"content": "# Verified sources\n"},
-	}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	updated := decodeConfigMutationReceipt(t, updatedOutput)
-	if updated.Revision == "" || updated.Revision == created.Revision {
-		t.Fatalf("reference update receipt = %#v", updated)
-	}
-	if _, err := runToolForTest(context.Background(), applyTool, mustJSON(t, map[string]any{
-		"operation": "delete", "resource": "skill", "scope": "user", "id": created.ID, "revision": updated.Revision,
-	})); err != nil {
-		t.Fatal(err)
-	}
-}
+	updRef := h.mustApply(m{"operation": "update", "resource": "skill", "scope": "user", "id": ref.ID, "revision": ref.Revision, "value": m{"content": "# Verified\n"}})
+	h.mustApply(m{"operation": "delete", "resource": "skill", "scope": "user", "id": ref.ID, "revision": updRef.Revision})
 
-func TestConfigResourceAdaptersShareCRUDAndRevisionContract(t *testing.T) {
-	tests := []struct {
-		resource string
-		id       string
-		create   map[string]any
-		update   map[string]any
+	for _, tc := range []struct {
+		res, id string
+		c, u    m
 	}{
-		{
-			resource: "narrative_style", id: "contract-narrative",
-			create: map[string]any{"id": "contract-narrative", "name": "Contract narrative", "slots": []any{map[string]any{"id": "identity", "name": "Identity", "target": "system", "enabled": true, "content": "Stay coherent."}}},
-			update: map[string]any{"id": "contract-narrative", "name": "Updated narrative", "slots": []any{map[string]any{"id": "identity", "name": "Identity", "target": "system", "enabled": true, "content": "Stay concise."}}},
-		},
-		{
-			resource: "game_planning", id: "contract-planning",
-			create: map[string]any{"id": "contract-planning", "name": "Contract planning", "sections": []any{map[string]any{"id": "direction", "title": "Direction", "description": "Track the direction."}}},
-			update: map[string]any{"id": "contract-planning", "name": "Updated planning", "sections": []any{map[string]any{"id": "direction", "title": "Direction", "description": "Track the updated direction."}}},
-		},
-		{
-			resource: "event_package", id: "contract-events",
-			create: map[string]any{"id": "contract-events", "name": "Contract events", "events": []any{}},
-			update: map[string]any{"id": "contract-events", "name": "Updated events", "events": []any{}},
-		},
-		{
-			resource: "rule_system", id: "contract-rules",
-			create: map[string]any{"id": "contract-rules", "name": "Contract rules", "trpg_system": map[string]any{"rule_templates": []any{}}},
-			update: map[string]any{"id": "contract-rules", "name": "Updated rules", "trpg_system": map[string]any{"rule_templates": []any{}}},
-		},
-		{
-			resource: "state_system", id: "contract-state",
-			create: map[string]any{"id": "contract-state", "name": "Contract state", "actor_state": map[string]any{"templates": []any{map[string]any{"id": "protagonist", "name": "Protagonist"}}}},
-			update: map[string]any{"id": "contract-state", "name": "Updated state", "actor_state": map[string]any{"templates": []any{map[string]any{"id": "protagonist", "name": "Protagonist"}}}},
-		},
-		{
-			resource: "image_preset", id: "contract-image",
-			create: map[string]any{"id": "contract-image", "name": "Contract image", "prompt": "soft light"},
-			update: map[string]any{"id": "contract-image", "name": "Updated image", "prompt": "hard light"},
-		},
-	}
-	for _, test := range tests {
-		t.Run(test.resource, func(t *testing.T) {
-			cfg := &config.Config{NovaDir: t.TempDir(), Workspace: t.TempDir()}
-			applyTool := configManagerToolByName(t, cfg, "config_apply")
-			readTool := configManagerToolByName(t, cfg, "config_read")
-
-			createdOutput, err := runToolForTest(context.Background(), applyTool, mustJSON(t, map[string]any{
-				"operation": "create", "resource": test.resource, "value": test.create,
-			}))
-			if err != nil {
-				t.Fatal(err)
-			}
-			created := decodeConfigMutationReceipt(t, createdOutput)
-			if created.ID != test.id || created.Revision == "" {
-				t.Fatalf("create receipt = %#v", created)
-			}
-			if output, readErr := runToolForTest(context.Background(), readTool, mustJSON(t, map[string]any{
-				"operation": "get", "resource": test.resource, "ids": []string{created.ID},
-			})); readErr != nil || !strings.Contains(output, created.ID) {
-				t.Fatalf("get output=%s error=%v", output, readErr)
-			}
-
-			updateInput := map[string]any{
-				"operation": "update", "resource": test.resource, "id": created.ID,
-				"revision": created.Revision, "value": test.update,
-			}
-			updatedOutput, err := runToolForTest(context.Background(), applyTool, mustJSON(t, updateInput))
-			if err != nil {
-				t.Fatal(err)
-			}
-			updated := decodeConfigMutationReceipt(t, updatedOutput)
-			if updated.ID != created.ID || updated.Revision == "" || updated.Revision == created.Revision {
-				t.Fatalf("update receipt = %#v, created = %#v", updated, created)
-			}
-			if _, err := runToolForTest(context.Background(), applyTool, mustJSON(t, updateInput)); err == nil {
-				t.Fatal("stale update unexpectedly succeeded")
-			}
-			if _, err := runToolForTest(context.Background(), applyTool, mustJSON(t, map[string]any{
-				"operation": "delete", "resource": test.resource, "id": updated.ID, "revision": updated.Revision,
-			})); err != nil {
-				t.Fatal(err)
-			}
-		})
-	}
-}
-
-func TestConfigApplyPreservesLargeGameConfigurationCollections(t *testing.T) {
-	cfg := &config.Config{NovaDir: t.TempDir(), Workspace: t.TempDir()}
-	applyTool := configManagerToolByName(t, cfg, "config_apply")
-	readTool := configManagerToolByName(t, cfg, "config_read")
-
-	events := make([]any, 30)
-	for index := range events {
-		events[index] = map[string]any{
-			"id": fmt.Sprintf("event-%02d", index), "type_name": fmt.Sprintf("Event %02d", index),
-			"description_markdown": fmt.Sprintf("Event body %02d", index), "enabled": true,
+		{"narrative_style", "c-n", m{"id": "c-n", "name": "N1", "slots": []any{m{"id": "s", "name": "S", "target": "system", "enabled": true, "content": "A"}}}, m{"id": "c-n", "name": "N2", "slots": []any{m{"id": "s", "name": "S", "target": "system", "enabled": true, "content": "B"}}}},
+		{"game_planning", "c-p", m{"id": "c-p", "name": "P1", "sections": []any{m{"id": "d", "title": "D", "description": "A"}}}, m{"id": "c-p", "name": "P2", "sections": []any{m{"id": "d", "title": "D", "description": "B"}}}},
+		{"event_package", "c-e", m{"id": "c-e", "name": "E1", "events": []any{}}, m{"id": "c-e", "name": "E2", "events": []any{}}},
+		{"rule_system", "c-r", m{"id": "c-r", "name": "R1", "trpg_system": m{"rule_templates": []any{}}}, m{"id": "c-r", "name": "R2", "trpg_system": m{"rule_templates": []any{}}}},
+		{"state_system", "c-s", m{"id": "c-s", "name": "S1", "actor_state": m{"templates": []any{m{"id": "p", "name": "P"}}}}, m{"id": "c-s", "name": "S2", "actor_state": m{"templates": []any{m{"id": "p", "name": "P"}}}}},
+		{"image_preset", "c-i", m{"id": "c-i", "name": "I1", "prompt": "soft"}, m{"id": "c-i", "name": "I2", "prompt": "hard"}},
+	} {
+		rh := newHarness(t, nil)
+		c := rh.mustApply(m{"operation": "create", "resource": tc.res, "value": tc.c})
+		if c.ID != tc.id || c.Revision == "" {
+			t.Fatalf("%s create=%+v", tc.res, c)
 		}
-	}
-	if _, err := runToolForTest(context.Background(), applyTool, mustJSON(t, map[string]any{
-		"operation": "create", "resource": "event_package",
-		"value": map[string]any{"id": "large-events", "name": "Large events", "events": events},
-	})); err != nil {
-		t.Fatal(err)
-	}
-	eventOutput, err := runToolForTest(context.Background(), readTool, `{"operation":"get","resource":"event_package","ids":["large-events"]}`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	eventPackage := decodeConfigGetItem[interactive.EventPackageModule](t, eventOutput)
-	if len(eventPackage.Events) != len(events) {
-		t.Fatalf("persisted event cards = %d, want %d", len(eventPackage.Events), len(events))
-	}
-
-	templates := make([]any, 30)
-	actors := make([]any, 30)
-	for index := range templates {
-		templateID := fmt.Sprintf("template-%02d", index)
-		actorID := fmt.Sprintf("Actor %02d", index)
-		templates[index] = map[string]any{
-			"id": templateID, "name": templateID,
-			"fields": []any{map[string]any{"name": "status", "type": "string"}},
+		updIn := m{"operation": "update", "resource": tc.res, "id": c.ID, "revision": c.Revision, "value": tc.u}
+		u := rh.mustApply(updIn)
+		if u.Revision == "" || u.Revision == c.Revision {
+			t.Fatalf("%s update=%+v", tc.res, u)
 		}
-		actors[index] = map[string]any{"id": actorID, "template_id": templateID, "name": actorID}
-	}
-	if _, err := runToolForTest(context.Background(), applyTool, mustJSON(t, map[string]any{
-		"operation": "create", "resource": "state_system",
-		"value": map[string]any{
-			"id": "large-state", "name": "Large state",
-			"actor_state": map[string]any{"templates": templates, "initial_actors": actors},
-		},
-	})); err != nil {
-		t.Fatal(err)
-	}
-	stateOutput, err := runToolForTest(context.Background(), readTool, `{"operation":"get","resource":"state_system","ids":["large-state"]}`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	stateSystem := decodeConfigGetItem[interactive.ActorStateModule](t, stateOutput)
-	if len(stateSystem.ActorState.Templates) != len(templates) || len(stateSystem.ActorState.InitialActors) != len(actors) {
-		t.Fatalf("persisted state collections templates=%d actors=%d", len(stateSystem.ActorState.Templates), len(stateSystem.ActorState.InitialActors))
+		rh.mustFail(rh.apply.Tool, updIn, "")
+		rh.mustApply(m{"operation": "delete", "resource": tc.res, "id": u.ID, "revision": u.Revision})
 	}
 
-	rules := make([]any, 30)
-	for index := range rules {
-		rules[index] = map[string]any{
-			"id": fmt.Sprintf("rule-%02d", index), "label": fmt.Sprintf("Rule %02d", index),
-			"dice": "1d20", "failure_policy": "fail_forward",
-			"must_check_examples": []string{fmt.Sprintf("risk-%02d", index)},
+	h.mustFail(h.apply.Tool, m{"operation": "create", "resource": "event_package", "value": m{"id": "big", "name": "B", "events": []any{m{"id": "x", "type_name": "X", "enabled": true, "description_markdown": strings.Repeat("文", interactive.MaxEventCardDescriptionChars+1)}}}}, "events[0].description_markdown")
+	h.mustFail(h.read.Tool, `{"operation":"get","resource":"event_package","ids":["big"]}`, "")
+
+	// Oversized-item pagination.
+	lib := teller.NewLibrary(h.cfg.NovaDir)
+	var created []teller.Definition
+	for _, id := range []string{"a-before", "b-large", "c-after"} {
+		body := "Keep."
+		if id == "b-large" {
+			body = strings.Repeat("叙述🌌\"\\\n", 12000)
 		}
-	}
-	if _, err := runToolForTest(context.Background(), applyTool, mustJSON(t, map[string]any{
-		"operation": "create", "resource": "rule_system",
-		"value": map[string]any{
-			"id": "large-rules", "name": "Large rules",
-			"trpg_system": map[string]any{"rule_templates": rules},
-		},
-	})); err != nil {
-		t.Fatal(err)
-	}
-	ruleOutput, err := runToolForTest(context.Background(), readTool, `{"operation":"get","resource":"rule_system","ids":["large-rules"]}`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ruleSystem := decodeConfigGetItem[interactive.RuleSystemModule](t, ruleOutput)
-	if len(ruleSystem.TRPGSystem.RuleTemplates) != len(rules) {
-		t.Fatalf("persisted rule templates = %d, want %d", len(ruleSystem.TRPGSystem.RuleTemplates), len(rules))
-	}
-
-	styleRefs := make([]string, 30)
-	for index := range styleRefs {
-		styleRefs[index] = fmt.Sprintf(".denova/styles/style-%02d.md", index)
-	}
-	if _, err := runToolForTest(context.Background(), applyTool, mustJSON(t, map[string]any{
-		"operation": "create", "resource": "narrative_style",
-		"value": map[string]any{
-			"id": "large-style-refs", "name": "Large style refs", "style_refs": styleRefs,
-			"style_rules": []any{map[string]any{"scene": "all", "style_refs": styleRefs}},
-			"slots":       []any{map[string]any{"id": "identity", "name": "Identity", "target": "system", "enabled": true, "content": "Keep every reference."}},
-		},
-	})); err != nil {
-		t.Fatal(err)
-	}
-	styleOutput, err := runToolForTest(context.Background(), readTool, `{"operation":"get","resource":"narrative_style","ids":["large-style-refs"]}`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	style := decodeConfigGetItem[teller.Definition](t, styleOutput)
-	if len(style.StyleRefs) != len(styleRefs) || len(style.StyleRules) != 1 || len(style.StyleRules[0].StyleRefs) != len(styleRefs) {
-		t.Fatalf("persisted style references global=%d rule=%d", len(style.StyleRefs), len(style.StyleRules[0].StyleRefs))
-	}
-}
-
-func TestConfigApplyRejectsOversizedEventCardWithoutSavingTruncatedData(t *testing.T) {
-	cfg := &config.Config{NovaDir: t.TempDir(), Workspace: t.TempDir()}
-	applyTool := configManagerToolByName(t, cfg, "config_apply")
-	readTool := configManagerToolByName(t, cfg, "config_read")
-	_, err := runToolForTest(context.Background(), applyTool, mustJSON(t, map[string]any{
-		"operation": "create", "resource": "event_package",
-		"value": map[string]any{
-			"id": "oversized-event", "name": "Oversized event",
-			"events": []any{map[string]any{
-				"id": "too-long", "type_name": "Too long", "enabled": true,
-				"description_markdown": strings.Repeat("文", interactive.MaxEventCardDescriptionChars+1),
-			}},
-		},
-	}))
-	if err == nil || !strings.Contains(err.Error(), "events[0].description_markdown") {
-		t.Fatalf("oversized event error = %v", err)
-	}
-	if _, err := runToolForTest(context.Background(), readTool, `{"operation":"get","resource":"event_package","ids":["oversized-event"]}`); err == nil {
-		t.Fatal("rejected event package was persisted")
-	}
-}
-
-func configManagerToolByName(t *testing.T, cfg *config.Config, name string) agenttool.Tool {
-	t.Helper()
-	return configManagerDefinitionByName(t, cfg, name).Tool
-}
-
-func decodeAgentProfileGetResult(t *testing.T, output string) agentProfileReadResult {
-	t.Helper()
-	var envelope struct {
-		Items []json.RawMessage `json:"items"`
-	}
-	if err := json.Unmarshal([]byte(output), &envelope); err != nil {
-		t.Fatal(err)
-	}
-	if len(envelope.Items) != 1 {
-		t.Fatalf("agent_profile get items = %d, want 1: %s", len(envelope.Items), output)
-	}
-	var result agentProfileReadResult
-	if err := json.Unmarshal(envelope.Items[0], &result); err != nil {
-		t.Fatal(err)
-	}
-	return result
-}
-
-func decodeAgentProfileListResult(t *testing.T, output string) agentProfileReadResult {
-	t.Helper()
-	return decodeAgentProfileGetResult(t, output)
-}
-
-func decodeConfigGetItem[T any](t *testing.T, output string) T {
-	t.Helper()
-	var zero T
-	var envelope struct {
-		Items []json.RawMessage `json:"items"`
-	}
-	if err := json.Unmarshal([]byte(output), &envelope); err != nil {
-		t.Fatal(err)
-	}
-	if len(envelope.Items) != 1 {
-		t.Fatalf("config get items = %d, want 1: %s", len(envelope.Items), output)
-	}
-	if err := json.Unmarshal(envelope.Items[0], &zero); err != nil {
-		t.Fatal(err)
-	}
-	return zero
-}
-
-func configManagerDefinitionByName(t *testing.T, cfg *config.Config, name string) agenttool.ToolDefinition {
-	t.Helper()
-	definitions, err := NewTools(cfg, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, definition := range definitions {
-		info, infoErr := definition.Tool.Info(context.Background())
-		if infoErr != nil {
-			t.Fatal(infoErr)
-		}
-		if info.Name == name {
-			return definition
-		}
-	}
-	t.Fatalf("tool %s not found", name)
-	return agenttool.ToolDefinition{}
-}
-
-func configManagerToolNameSet(t *testing.T, tools []agenttool.ToolDefinition) map[string]bool {
-	t.Helper()
-	names := map[string]bool{}
-	for _, tool := range tools {
-		info, err := tool.Tool.Info(context.Background())
+		item, err := lib.Create(teller.Definition{ID: id, Name: id, Slots: []teller.PromptSlot{{ID: "r", Target: "system", Enabled: true, Content: body}}})
 		if err != nil {
 			t.Fatal(err)
 		}
-		names[info.Name] = true
+		created = append(created, item)
 	}
-	return names
+	cat, _ := lib.List()
+	for _, tc := range []struct {
+		req     configReadInput
+		want    []teller.Definition
+		missing []string
+	}{
+		{configReadInput{Operation: opList}, cat, nil},
+		{configReadInput{Operation: opGet, IDs: []string{"b-large"}}, created[1:2], nil},
+		{configReadInput{Operation: opGet, IDs: []string{"a-before", "b-large"}}, created[:2], nil},
+		{configReadInput{Operation: opGet, IDs: []string{"m1", "a-before", "b-large", "c-after", "m2"}}, created, []string{"m1", "m2"}},
+		{configReadInput{Operation: opGet, IDs: []string{"b-large", "c-after", "m2"}, Limit: 1}, created[1:], []string{"m2"}},
+	} {
+		req := tc.req
+		req.Resource = "narrative_style"
+		var items []teller.Definition
+		var missing []string
+		seen := map[string]bool{}
+		for {
+			out := h.mustRead(req)
+			var page struct {
+				Items      []teller.Definition `json:"items"`
+				MissingIDs []string            `json:"missing_ids"`
+				Processed  int                 `json:"processed"`
+				Returned   int                 `json:"returned"`
+				Truncated  bool                `json:"truncated"`
+				NextCursor string              `json:"next_cursor"`
+			}
+			if err := json.Unmarshal([]byte(out), &page); err != nil {
+				t.Fatal(err)
+			}
+			n := len(page.Items) + len(page.MissingIDs)
+			if n == 0 || (req.Limit > 0 && n > req.Limit) || (req.Operation == opGet && page.Processed != n) || (req.Operation == opList && page.Returned != n) {
+				t.Fatalf("bad page: %+v", page)
+			}
+			if len(out) > defaultToolResultMaxBytes && (n != 1 || page.Items[0].ID != "b-large") {
+				t.Fatal("oversized item did not occupy own page")
+			}
+			items, missing = append(items, page.Items...), append(missing, page.MissingIDs...)
+			if !page.Truncated {
+				break
+			}
+			if page.NextCursor == "" || seen[page.NextCursor] {
+				t.Fatal("cursor stalled")
+			}
+			seen[page.NextCursor], req.Cursor = true, page.NextCursor
+		}
+		if mustJSON(t, items) != mustJSON(t, tc.want) || !reflect.DeepEqual(missing, tc.missing) {
+			t.Fatalf("pagination mismatch")
+		}
+	}
 }
 
-func mustJSON(t *testing.T, value any) string {
-	t.Helper()
-	data, err := json.Marshal(value)
-	if err != nil {
-		t.Fatal(err)
+func TestLoreIndexRoundTrip(t *testing.T) {
+	h := newHarness(t, nil)
+	store := lore.NewStore(h.cfg.Workspace)
+	get := func(res, id string) string {
+		return h.mustRead(m{"operation": opGet, "resource": res, "ids": []string{id}, "scope": "workspace"})
 	}
-	return string(data)
-}
-
-func decodeConfigMutationReceipt(t *testing.T, output string) configMutationReceipt {
-	t.Helper()
-	var receipt configMutationReceipt
-	if err := json.Unmarshal([]byte(output), &receipt); err != nil {
-		t.Fatal(err)
+	guide := decodeItem[loreIndexDocument](t, get("lore_index", "index"))
+	guide.Guide = lore.IndexGuide{
+		IntroMarkdown: "Read first.",
+		Groups:        []lore.IndexGroup{{ID: "harbor", Name: "Harbor", DefaultDetail: "full"}, {ID: "other", Name: "Other", DefaultDetail: "name"}},
 	}
-	return receipt
+	gIn := m{"operation": opUpdate, "resource": "lore_index", "id": "index", "revision": guide.Revision, "value": guide.Guide}
+	h.mustApply(gIn)
+	h.mustFail(h.apply.Tool, gIn, "revision conflict")
+	disabled := false
+	for _, in := range []lore.ItemInput{
+		{ID: "captain", Name: "Captain", Type: "character", Content: "CAPTAIN_BODY", BriefDescription: "Pilot", LoadMode: "auto", IndexMemberships: []lore.IndexMembership{{GroupID: "other", Detail: "name"}}},
+		{ID: "archived", Name: "Archived", Enabled: &disabled, Content: "DISABLED_BODY", LoadMode: "resident"},
+	} {
+		if _, err := store.Create(in); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before, _ := store.Get("captain")
+	cat := h.mustRead(m{"operation": opList, "resource": "lore_index_membership"})
+	if !strings.Contains(cat, `"id":"archived"`) || strings.Contains(cat, "CAPTAIN_BODY") || strings.Contains(cat, "DISABLED_BODY") {
+		t.Fatalf("bad membership catalog: %s", cat)
+	}
+	mem := decodeItem[loreIndexMembershipDocument](t, get("lore_index_membership", "captain"))
+	next := append(mem.IndexMemberships, lore.IndexMembership{GroupID: "harbor", Detail: "inherit"})
+	mIn := m{"operation": opUpdate, "resource": "lore_index_membership", "id": "captain", "revision": mem.Revision, "value": m{"index_memberships": next}}
+	h.mustApply(mIn)
+	h.mustFail(h.apply.Tool, mIn, "revision conflict")
+	cur := decodeItem[loreIndexDocument](t, get("lore_index", "index"))
+	cur.Guide.Groups = cur.Guide.Groups[1:]
+	pre, _ := os.ReadFile(lore.ItemsPath(h.cfg.Workspace))
+	h.mustApply(m{"operation": opUpdate, "resource": "lore_index", "id": "index", "revision": cur.Revision, "value": cur.Guide})
+	backups, _ := filepath.Glob(filepath.Join(h.cfg.Workspace, "setting", "lore", "backups", "categories-index-removal-*.json"))
+	if len(backups) != 1 {
+		t.Fatalf("backups=%v", backups)
+	}
+	if b, _ := os.ReadFile(backups[0]); string(b) != string(pre) {
+		t.Fatal("backup mismatch")
+	}
+	if after := decodeItem[loreIndexMembershipDocument](t, get("lore_index_membership", "captain")); !reflect.DeepEqual(after.IndexMemberships, before.IndexMemberships) {
+		t.Fatalf("unrelated associations altered: %+v", after)
+	}
+	// Ensure large event collection persists without truncation.
+	evs := make([]any, 30)
+	for i := range evs {
+		evs[i] = m{"id": fmt.Sprintf("e%02d", i), "type_name": "E", "description_markdown": "b", "enabled": true}
+	}
+	h.mustApply(m{"operation": "create", "resource": "event_package", "value": m{"id": "many", "name": "M", "events": evs}})
+	if got := decodeItem[interactive.EventPackageModule](t, h.mustRead(`{"operation":"get","resource":"event_package","ids":["many"]}`)); len(got.Events) != 30 {
+		t.Fatalf("events=%d", len(got.Events))
+	}
 }

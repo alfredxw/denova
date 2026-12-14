@@ -15,9 +15,7 @@ import (
 	agentexecution "github.com/alfredxw/denova/agent/engine/execution"
 )
 
-// NewCatalog is the only bridge from Agent orchestration into concrete
-// tool construction. Runtime metadata is projected into a narrow callback so
-// the tools package never imports the agents package.
+// NewCatalog bridges Agent orchestration into concrete tool construction.
 func NewCatalog(cfg *config.Config) *producttools.Catalog {
 	return NewCatalogWithContext(context.Background(), cfg)
 }
@@ -26,37 +24,24 @@ func NewCatalogWithContext(ctx context.Context, cfg *config.Config) *producttool
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	executablePath, _ := os.Executable()
-	discovered := hostruntime.DiscoverForExecutable(executablePath)
+	exe, _ := os.Executable()
+	discovered := hostruntime.DiscoverForExecutable(exe)
 	return producttools.NewCatalog(cfg, agentWorkspaceChangeMetadata, producttools.RuntimeExecutables{
-		Ripgrep: discovered.Ripgrep,
-		Bash:    discovered.Bash,
-		Pwsh:    discovered.Pwsh,
+		Ripgrep: discovered.Ripgrep, Bash: discovered.Bash, Pwsh: discovered.Pwsh,
 		ShellRuntime: func() (producttools.ShellRuntime, error) {
-			environment := os.Environ()
-			bashOverride := ""
-			mode := config.ShellEnvironmentProcess
-			shell := ""
+			mode, shell, bashOverride := config.ShellEnvironmentProcess, "", ""
 			if cfg != nil {
-				mode = cfg.ShellEnvironmentMode
-				if mode == "" {
-					// Hand-built Config values in focused tests predate this
-					// setting. Loaded application configs always carry Auto.
-					mode = config.ShellEnvironmentProcess
+				if cfg.ShellEnvironmentMode != "" {
+					mode = cfg.ShellEnvironmentMode
 				}
-				shell = cfg.ShellEnvironmentShell
-				bashOverride = cfg.AgentBashPath
+				shell, bashOverride = cfg.ShellEnvironmentShell, cfg.AgentBashPath
 			}
-			snapshot, err := hostruntime.ResolveEnvironment(ctx, hostruntime.EnvironmentOptions{Mode: mode, Shell: shell})
+			snap, err := hostruntime.ResolveEnvironment(ctx, hostruntime.EnvironmentOptions{Mode: mode, Shell: shell})
 			if err != nil {
 				return producttools.ShellRuntime{}, err
 			}
-			environment = snapshot.Environment
-			resolved := hostruntime.DiscoverForExecutableWithEnvironment(executablePath, environment, bashOverride)
-			return producttools.ShellRuntime{
-				Bash: resolved.Bash, Pwsh: resolved.Pwsh,
-				Environment: append([]string(nil), environment...),
-			}, nil
+			resolved := hostruntime.DiscoverForExecutableWithEnvironment(exe, snap.Environment, bashOverride)
+			return producttools.ShellRuntime{Bash: resolved.Bash, Pwsh: resolved.Pwsh, Environment: append([]string(nil), snap.Environment...)}, nil
 		},
 	})
 }
@@ -65,36 +50,24 @@ func ProjectInteractiveContext(contexts ...agentinteractive.InteractiveStoryTool
 	if len(contexts) == 0 {
 		return producttools.InteractiveContext{}
 	}
-	source := contexts[0]
+	s := contexts[0]
 	return producttools.InteractiveContext{
-		Store:                      source.Store,
-		PresentationSelectedByHost: source.PresentationSelectedByHost,
-		StoryID:                    source.StoryID,
-		BranchID:                   source.BranchID,
-		SubmitStateSchemaBatch:     source.SubmitStateSchemaBatch,
-		RequestTurnCompletion:      agentinteractive.RequestTurnCompletion,
-		PrepareTurn:                source.PrepareTurn,
-		SelectStoryProtagonist:     source.SelectProtagonist,
-		SubmitTurnResult:           source.SubmitTurnResult,
+		Store: s.Store, PresentationSelectedByHost: s.PresentationSelectedByHost,
+		StoryID: s.StoryID, BranchID: s.BranchID,
+		SubmitStateSchemaBatch: s.SubmitStateSchemaBatch, RequestTurnCompletion: agentinteractive.RequestTurnCompletion,
+		PrepareTurn: s.PrepareTurn, SelectStoryProtagonist: s.SelectProtagonist, SubmitTurnResult: s.SubmitTurnResult,
 	}
 }
 
 func agentWorkspaceChangeMetadata(ctx context.Context) workspacefs.Metadata {
-	providerCallID := strings.TrimSpace(agentexecution.ToolCallID(ctx))
-	executionID := agentexecution.ToolExecutionID(ctx, providerCallID)
-	if identity, ok := ctx.Value(hostToolIdentityKey{}).(HostToolIdentity); ok {
-		executionID = identity.ExecutionID
+	executionID := agentexecution.ToolExecutionID(ctx, strings.TrimSpace(agentexecution.ToolCallID(ctx)))
+	if id, ok := ctx.Value(hostToolIdentityKey{}).(HostToolIdentity); ok {
+		executionID = id.ExecutionID
 	}
 	scope := producttools.WorkspaceChangeScopeFromContext(ctx)
-	runID := scope.RunID
-	sessionID := scope.SessionID
-	if observer := agentrun.ObserverFromContext(ctx); observer != nil && runID == "" {
-		runID = strings.TrimSpace(observer.RunID())
-		sessionID = strings.TrimSpace(observer.SessionID())
+	runID, sessionID := scope.RunID, scope.SessionID
+	if obs := agentrun.ObserverFromContext(ctx); obs != nil && runID == "" {
+		runID, sessionID = strings.TrimSpace(obs.RunID()), strings.TrimSpace(obs.SessionID())
 	}
-	return workspacefs.Metadata{
-		RunID:      runID,
-		SessionID:  sessionID,
-		ToolCallID: executionID,
-	}
+	return workspacefs.Metadata{RunID: runID, SessionID: sessionID, ToolCallID: executionID}
 }

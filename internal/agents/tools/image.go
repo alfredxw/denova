@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	generateImageToolName                   = "generate_image"
+	GenerateImageToolName                   = "generate_image"
 	generateChapterIllustrationToolName     = "generate_chapter_illustration"
 	generatedImageResultSchema              = "generated_image.v1"
 	generatedImageReceiptSchema             = "generated_image.receipt.v1"
@@ -32,8 +32,6 @@ const (
 	generateImagePurposeLoreItem            = "lore_item"
 	generateImageDefaultAltText             = "Generated image"
 )
-
-const GenerateImageToolName = generateImageToolName
 
 type generateImageInput struct {
 	Purpose      string               `json:"purpose,omitempty" jsonschema:"description=Image purpose. Leave empty or use general for ordinary images; use chapter_illustration for chapter art; use interactive_image for interactive art; use book_cover for the canonical book cover; use lore_item for one lore item."`
@@ -53,20 +51,14 @@ type generateImageInput struct {
 	OutputFormat string               `json:"output_format,omitempty" jsonschema:"description=Optional output format: png, jpeg, or webp."`
 }
 
-type generatedImageToolResult struct {
-	Schema       string                      `json:"schema"`
-	Status       string                      `json:"status"`
-	Purpose      string                      `json:"purpose,omitempty"`
-	TargetPath   string                      `json:"target_path,omitempty"`
-	ProfileID    string                      `json:"profile_id"`
-	Provider     string                      `json:"provider"`
-	Model        string                      `json:"model"`
-	Size         string                      `json:"size,omitempty"`
-	Quality      string                      `json:"quality,omitempty"`
-	OutputFormat string                      `json:"output_format,omitempty"`
-	CreatedAt    string                      `json:"created_at,omitempty"`
-	Images       []generatedImageToolImage   `json:"images"`
-	Failures     []generatedImageToolFailure `json:"failures,omitempty"`
+type generatedImageMeta struct {
+	ProfileID    string `json:"profile_id,omitempty"`
+	Provider     string `json:"provider,omitempty"`
+	Model        string `json:"model,omitempty"`
+	Size         string `json:"size,omitempty"`
+	Quality      string `json:"quality,omitempty"`
+	OutputFormat string `json:"output_format,omitempty"`
+	CreatedAt    string `json:"created_at,omitempty"`
 }
 
 type generatedImageToolFailure struct {
@@ -74,44 +66,6 @@ type generatedImageToolFailure struct {
 	Path    string `json:"path,omitempty"`
 	Code    string `json:"code"`
 	Message string `json:"message"`
-}
-
-type generatedImageToolImage struct {
-	Path          string `json:"path"`
-	MetaPath      string `json:"meta_path,omitempty"`
-	Markdown      string `json:"markdown,omitempty"`
-	AltText       string `json:"alt_text,omitempty"`
-	MIMEType      string `json:"mime_type,omitempty"`
-	SizeBytes     int    `json:"size_bytes,omitempty"`
-	RevisedPrompt string `json:"revised_prompt,omitempty"`
-}
-
-// generatedImageReceiptDetails is the stable cross-turn projection of a
-// non-idempotent image generation result. Binary data already lives in the
-// workspace, so the receipt retains every canonical path without duplicating
-// prompts or provider output in future model context.
-type generatedImageReceiptDetails struct {
-	Schema         string                      `json:"schema"`
-	ResultSchema   string                      `json:"result_schema"`
-	Status         string                      `json:"status"`
-	Purpose        string                      `json:"purpose,omitempty"`
-	TargetPath     string                      `json:"target_path,omitempty"`
-	ChapterPath    string                      `json:"chapter_path,omitempty"`
-	StoryID        string                      `json:"story_id,omitempty"`
-	BranchID       string                      `json:"branch_id,omitempty"`
-	TurnID         string                      `json:"turn_id,omitempty"`
-	SourcePath     string                      `json:"source_path,omitempty"`
-	BackupPath     string                      `json:"backup_path,omitempty"`
-	CoverUpdatedAt string                      `json:"cover_updated_at,omitempty"`
-	ProfileID      string                      `json:"profile_id,omitempty"`
-	Provider       string                      `json:"provider,omitempty"`
-	Model          string                      `json:"model,omitempty"`
-	Size           string                      `json:"size,omitempty"`
-	Quality        string                      `json:"quality,omitempty"`
-	OutputFormat   string                      `json:"output_format,omitempty"`
-	CreatedAt      string                      `json:"created_at,omitempty"`
-	Images         []generatedImageReceiptFile `json:"images"`
-	Failures       []generatedImageToolFailure `json:"failures,omitempty"`
 }
 
 type generatedImageReceiptFile struct {
@@ -123,35 +77,63 @@ type generatedImageReceiptFile struct {
 	SizeBytes int    `json:"size_bytes,omitempty"`
 }
 
+type generatedImageToolImage struct {
+	generatedImageReceiptFile
+	RevisedPrompt string `json:"revised_prompt,omitempty"`
+}
+
+type generatedImageToolResult struct {
+	Schema     string `json:"schema"`
+	Status     string `json:"status"`
+	Purpose    string `json:"purpose,omitempty"`
+	TargetPath string `json:"target_path,omitempty"`
+	generatedImageMeta
+	Images   []generatedImageToolImage   `json:"images"`
+	Failures []generatedImageToolFailure `json:"failures,omitempty"`
+}
+
+type generatedImageReceiptDetails struct {
+	Schema         string `json:"schema"`
+	ResultSchema   string `json:"result_schema"`
+	Status         string `json:"status"`
+	Purpose        string `json:"purpose,omitempty"`
+	TargetPath     string `json:"target_path,omitempty"`
+	ChapterPath    string `json:"chapter_path,omitempty"`
+	StoryID        string `json:"story_id,omitempty"`
+	BranchID       string `json:"branch_id,omitempty"`
+	TurnID         string `json:"turn_id,omitempty"`
+	SourcePath     string `json:"source_path,omitempty"`
+	BackupPath     string `json:"backup_path,omitempty"`
+	CoverUpdatedAt string `json:"cover_updated_at,omitempty"`
+	generatedImageMeta
+	Images   []generatedImageReceiptFile `json:"images"`
+	Failures []generatedImageToolFailure `json:"failures,omitempty"`
+}
+
 func newIllustrationTools(cfg *config.Config) ([]agenttool.ToolDefinition, error) {
 	if cfg == nil {
 		return nil, nil
 	}
-	workspace := strings.TrimSpace(cfg.Workspace)
-	description := imageprompting.Append(
+	ws := strings.TrimSpace(cfg.Workspace)
+	desc := imageprompting.Append(
 		"Generate images with the selected image-provider profile and save them to the workspace. Ordinary images go to assets/writing/. With purpose=chapter_illustration, generate one spoiler-free illustration from the chapter at target_path and save it under assets/writing/. With purpose=interactive_image, story_id, branch_id, and turn_id are required. With purpose=book_cover, replace the canonical book cover. With purpose=lore_item, lore_item_id is required and the generated asset is attached to that exact item. Provider-specific options are validated by the configured adapter. The `prompt` argument must be the complete final prompt for the image model. Denova forwards it unchanged and does not add a negative prompt. Generate each requested lore item with a separate tool call so failures remain independent.",
-		imageprompting.ToolPromptContext(cfg),
-		imageprompting.SelectedGuide(cfg),
+		imageprompting.ToolPromptContext(cfg), imageprompting.SelectedGuide(cfg),
 	)
-	generateTool, err := agenttool.InferTool(generateImageToolName, description, func(ctx context.Context, input generateImageInput) (agentschema.ToolResult, error) {
-		if workspace == "" {
+	t, err := agenttool.InferTool(GenerateImageToolName, desc, func(ctx context.Context, in generateImageInput) (agentschema.ToolResult, error) {
+		if ws == "" {
 			return agentschema.ToolResult{}, fmt.Errorf("cannot generate an image because the current workspace is unavailable")
 		}
-		bookService := book.NewService(workspace)
-		result, err := generateImageForTool(ctx, cfg, bookService, input)
+		val, err := generateImageForTool(ctx, cfg, book.NewService(ws), in)
 		if err != nil {
 			return agentschema.ToolResult{}, err
 		}
-		return newGeneratedImageToolResult(result)
+		return newGeneratedImageToolResult(val)
 	})
 	if err != nil {
 		return nil, err
 	}
-	definedGenerateTool, err := defineTool(generateTool, workspaceWriteDescriptor(ToolSourceImage, config.AgentToolImageGeneration, agenttool.ToolRecoveryNonIdempotent))
-	if err != nil {
-		return nil, err
-	}
-	return []agenttool.ToolDefinition{definedGenerateTool}, nil
+	def, err := Define(t, WorkspaceWriteDescriptor(ToolSourceImage, config.AgentToolImageGeneration, agenttool.ToolRecoveryNonIdempotent))
+	return []agenttool.ToolDefinition{def}, err
 }
 
 func newGeneratedImageToolResult(value any) (agentschema.ToolResult, error) {
@@ -167,491 +149,276 @@ func newGeneratedImageToolResult(value any) (agentschema.ToolResult, error) {
 	if err != nil {
 		return agentschema.ToolResult{}, fmt.Errorf("encode generated image receipt: %w", err)
 	}
-	result := agentschema.TextToolResult(string(content))
-	result.Details = details
-	result.Metadata.Target = target
-	return result, nil
+	out := agentschema.TextToolResult(string(content))
+	out.Details, out.Metadata.Target = details, target
+	return out, nil
 }
 
 func generatedImageReceipt(value any) (generatedImageReceiptDetails, string, error) {
-	receipt := generatedImageReceiptDetails{Schema: generatedImageReceiptSchema, Status: "success"}
-	switch result := value.(type) {
+	r := generatedImageReceiptDetails{Schema: generatedImageReceiptSchema, Status: "success"}
+	switch v := value.(type) {
 	case generatedImageToolResult:
-		receipt.ResultSchema = result.Schema
-		receipt.Status = result.Status
-		receipt.Purpose = result.Purpose
-		receipt.TargetPath = result.TargetPath
-		receipt.ProfileID = result.ProfileID
-		receipt.Provider = result.Provider
-		receipt.Model = result.Model
-		receipt.Size = result.Size
-		receipt.Quality = result.Quality
-		receipt.OutputFormat = result.OutputFormat
-		receipt.CreatedAt = result.CreatedAt
-		receipt.Failures = append([]generatedImageToolFailure(nil), result.Failures...)
-		for _, image := range result.Images {
-			receipt.Images = append(receipt.Images, generatedImageReceiptFile{
-				Path: image.Path, MetaPath: image.MetaPath, Markdown: image.Markdown, AltText: image.AltText,
-				MIMEType: image.MIMEType, SizeBytes: image.SizeBytes,
-			})
+		r.ResultSchema, r.Status, r.Purpose, r.TargetPath, r.generatedImageMeta = v.Schema, v.Status, v.Purpose, v.TargetPath, v.generatedImageMeta
+		r.Failures = append([]generatedImageToolFailure(nil), v.Failures...)
+		for _, img := range v.Images {
+			r.Images = append(r.Images, img.generatedImageReceiptFile)
 		}
-		if len(receipt.Images) > 0 {
-			return receipt, receipt.Images[0].Path, nil
+		if len(r.Images) > 0 {
+			return r, r.Images[0].Path, nil
 		}
+		return r, "", nil
 	case imageasset.IllustrationResult:
-		receipt.ResultSchema = result.Schema
-		receipt.Purpose = generateImagePurposeChapterIllustration
-		receipt.ChapterPath = result.ChapterPath
-		receipt.ProfileID = result.ProfileID
-		receipt.Provider = result.Provider
-		receipt.Model = result.Model
-		receipt.Size = result.Size
-		receipt.Quality = result.Quality
-		receipt.OutputFormat = result.OutputFormat
-		receipt.CreatedAt = result.CreatedAt
-		receipt.Images = []generatedImageReceiptFile{{
-			Path: result.ImagePath, MetaPath: result.MetaPath, Markdown: result.Markdown,
-			AltText: result.AltText, MIMEType: result.MIMEType, SizeBytes: result.SizeBytes,
-		}}
-		return receipt, result.ImagePath, nil
+		r.ResultSchema, r.Purpose, r.ChapterPath = v.Schema, generateImagePurposeChapterIllustration, v.ChapterPath
+		r.generatedImageMeta = generatedImageMeta{v.ProfileID, v.Provider, v.Model, v.Size, v.Quality, v.OutputFormat, v.CreatedAt}
+		r.Images = []generatedImageReceiptFile{{v.ImagePath, v.MetaPath, v.Markdown, v.AltText, v.MIMEType, v.SizeBytes}}
+		return r, v.ImagePath, nil
 	case imageasset.InteractiveResult:
-		receipt.ResultSchema = result.Schema
-		receipt.Purpose = generateImagePurposeInteractiveImage
-		receipt.StoryID = result.StoryID
-		receipt.BranchID = result.BranchID
-		receipt.TurnID = result.TurnID
-		receipt.ProfileID = result.ProfileID
-		receipt.Provider = result.Provider
-		receipt.Model = result.Model
-		receipt.Size = result.Size
-		receipt.Quality = result.Quality
-		receipt.OutputFormat = result.OutputFormat
-		receipt.CreatedAt = result.CreatedAt
-		receipt.Images = []generatedImageReceiptFile{{
-			Path: result.ImagePath, MetaPath: result.MetaPath, AltText: result.AltText,
-			MIMEType: result.MIMEType, SizeBytes: result.SizeBytes,
-		}}
-		return receipt, result.ImagePath, nil
+		r.ResultSchema, r.Purpose, r.StoryID, r.BranchID, r.TurnID = v.Schema, generateImagePurposeInteractiveImage, v.StoryID, v.BranchID, v.TurnID
+		r.generatedImageMeta = generatedImageMeta{v.ProfileID, v.Provider, v.Model, v.Size, v.Quality, v.OutputFormat, v.CreatedAt}
+		r.Images = []generatedImageReceiptFile{{Path: v.ImagePath, MetaPath: v.MetaPath, AltText: v.AltText, MIMEType: v.MIMEType, SizeBytes: v.SizeBytes}}
+		return r, v.ImagePath, nil
 	case imageasset.CoverResult:
-		receipt.ResultSchema = result.Schema
-		receipt.Purpose = generateImagePurposeBookCover
-		receipt.ProfileID = result.ProfileID
-		receipt.Provider = result.Provider
-		receipt.Model = result.Model
-		receipt.Size = result.Size
-		receipt.Quality = result.Quality
-		receipt.OutputFormat = result.OutputFormat
-		receipt.CreatedAt = result.CreatedAt
-		receipt.SourcePath = result.SourcePath
-		receipt.BackupPath = result.BackupPath
-		receipt.CoverUpdatedAt = result.CoverUpdatedAt
-		receipt.Images = []generatedImageReceiptFile{{
-			Path: result.CoverPath, MetaPath: result.MetaPath, MIMEType: result.MIMEType, SizeBytes: result.SizeBytes,
-		}}
-		return receipt, result.SourcePath, nil
+		r.ResultSchema, r.Purpose, r.SourcePath, r.BackupPath, r.CoverUpdatedAt = v.Schema, generateImagePurposeBookCover, v.SourcePath, v.BackupPath, v.CoverUpdatedAt
+		r.generatedImageMeta = generatedImageMeta{v.ProfileID, v.Provider, v.Model, v.Size, v.Quality, v.OutputFormat, v.CreatedAt}
+		r.Images = []generatedImageReceiptFile{{Path: v.CoverPath, MetaPath: v.MetaPath, MIMEType: v.MIMEType, SizeBytes: v.SizeBytes}}
+		return r, v.SourcePath, nil
 	default:
 		return generatedImageReceiptDetails{}, "", fmt.Errorf("unsupported generated image result %T", value)
 	}
-	return receipt, "", nil
 }
 
-func generateImageForTool(ctx context.Context, cfg *config.Config, bookService *book.Service, input generateImageInput) (any, error) {
-	purpose := normalizeGenerateImagePurpose(input.Purpose)
-	if purpose == generateImagePurposeChapterIllustration {
-		return imageasset.NewService().GenerateIllustration(ctx, cfg, bookService, imageasset.IllustrationGenerateRequest{
-			ChapterPath:  input.TargetPath,
-			Prompt:       input.Prompt,
-			AltText:      input.AltText,
-			ProfileID:    "",
-			Size:         input.Size,
-			AspectRatio:  input.AspectRatio,
-			Resolution:   input.Resolution,
-			Quality:      input.Quality,
-			OutputFormat: input.OutputFormat,
+func generateImageForTool(ctx context.Context, cfg *config.Config, bs *book.Service, in generateImageInput) (any, error) {
+	switch normalizeGenerateImagePurpose(in.Purpose) {
+	case generateImagePurposeChapterIllustration:
+		return imageasset.NewService().GenerateIllustration(ctx, cfg, bs, imageasset.IllustrationGenerateRequest{
+			ChapterPath: in.TargetPath, Prompt: in.Prompt, AltText: in.AltText,
+			Size: in.Size, AspectRatio: in.AspectRatio, Resolution: in.Resolution, Quality: in.Quality, OutputFormat: in.OutputFormat,
 		})
-	}
-	if purpose == generateImagePurposeInteractiveImage {
-		return imageasset.NewService().GenerateInteractive(ctx, cfg, bookService, imageasset.InteractiveGenerateRequest{
-			StoryID:      input.StoryID,
-			BranchID:     input.BranchID,
-			TurnID:       input.TurnID,
-			Prompt:       input.Prompt,
-			AltText:      input.AltText,
-			ProfileID:    "",
-			Size:         input.Size,
-			AspectRatio:  input.AspectRatio,
-			Resolution:   input.Resolution,
-			Quality:      input.Quality,
-			OutputFormat: input.OutputFormat,
+	case generateImagePurposeInteractiveImage:
+		return imageasset.NewService().GenerateInteractive(ctx, cfg, bs, imageasset.InteractiveGenerateRequest{
+			StoryID: in.StoryID, BranchID: in.BranchID, TurnID: in.TurnID, Prompt: in.Prompt, AltText: in.AltText,
+			Size: in.Size, AspectRatio: in.AspectRatio, Resolution: in.Resolution, Quality: in.Quality, OutputFormat: in.OutputFormat,
 		})
+	case generateImagePurposeBookCover:
+		return imageasset.NewService().GenerateCover(ctx, cfg, bs, imageasset.CoverGenerateRequest{Prompt: in.Prompt})
+	case generateImagePurposeLoreItem:
+		return generateLoreImageForTool(ctx, cfg, bs, in)
+	default:
+		return generateGeneralImageForTool(ctx, cfg, bs, in)
 	}
-	if purpose == generateImagePurposeBookCover {
-		return imageasset.NewService().GenerateCover(ctx, cfg, bookService, imageasset.CoverGenerateRequest{
-			Prompt: input.Prompt,
-		})
-	}
-	if purpose == generateImagePurposeLoreItem {
-		return generateLoreImageForTool(ctx, cfg, bookService, input)
-	}
-	return generateGeneralImageForTool(ctx, cfg, bookService, input)
 }
 
-func generateLoreImageForTool(ctx context.Context, cfg *config.Config, bookService *book.Service, input generateImageInput) (generatedImageToolResult, error) {
-	if input.LoreCover != booklore.CoverPreserve && input.LoreCover != booklore.CoverIfMissing {
-		return generatedImageToolResult{}, fmt.Errorf("unsupported lore_cover: %s", input.LoreCover)
+func generateLoreImageForTool(ctx context.Context, cfg *config.Config, bs *book.Service, in generateImageInput) (generatedImageToolResult, error) {
+	if in.LoreCover != booklore.CoverPreserve && in.LoreCover != booklore.CoverIfMissing {
+		return generatedImageToolResult{}, fmt.Errorf("unsupported lore_cover: %s", in.LoreCover)
 	}
-	itemID := strings.TrimSpace(input.LoreItemID)
-	if itemID == "" {
+	id := strings.TrimSpace(in.LoreItemID)
+	if id == "" {
 		return generatedImageToolResult{}, fmt.Errorf("lore_item_id is required when purpose=lore_item")
 	}
-	store := booklore.NewStore(bookService.Workspace())
-	item, err := store.ReadAny(itemID)
+	store := booklore.NewStore(bs.Workspace())
+	item, err := store.ReadAny(id)
 	if err != nil {
 		return generatedImageToolResult{}, err
 	}
-	generated, err := imageasset.NewService().GenerateLore(ctx, cfg, bookService, imageasset.LoreGenerateRequest{
-		Item: item, Prompt: input.Prompt,
-		Size: input.Size, Quality: input.Quality, OutputFormat: input.OutputFormat,
+	gen, err := imageasset.NewService().GenerateLore(ctx, cfg, bs, imageasset.LoreGenerateRequest{
+		Item: item, Prompt: in.Prompt, Size: in.Size, Quality: in.Quality, OutputFormat: in.OutputFormat,
 	})
 	if err != nil {
 		return generatedImageToolResult{}, err
 	}
-	if _, err := store.AppendImageWithCover(item.ID, &generated, input.LoreCover); err != nil {
-		imageasset.DiscardUnlinkedLore(ctx, store, generated)
+	if _, err := store.AppendImageWithCover(item.ID, &gen, in.LoreCover); err != nil {
+		imageasset.DiscardUnlinkedLore(ctx, store, gen)
 		return generatedImageToolResult{}, err
 	}
 	return generatedImageToolResult{
-		Schema: generatedImageResultSchema, Status: "success", Purpose: generateImagePurposeLoreItem,
-		TargetPath: "lore/" + item.ID, ProfileID: generated.ProfileID, Provider: generated.Provider,
-		Model: generated.Model, Size: generated.Size, Quality: generated.Quality,
-		OutputFormat: generated.OutputFormat, CreatedAt: generated.CreatedAt,
+		Schema: generatedImageResultSchema, Status: "success", Purpose: generateImagePurposeLoreItem, TargetPath: "lore/" + item.ID,
+		generatedImageMeta: generatedImageMeta{gen.ProfileID, gen.Provider, gen.Model, gen.Size, gen.Quality, gen.OutputFormat, gen.CreatedAt},
 		Images: []generatedImageToolImage{{
-			Path: generated.ImagePath, MetaPath: generated.MetaPath, AltText: generated.AltText,
-			MIMEType: generated.MIMEType, SizeBytes: generated.SizeBytes, RevisedPrompt: generated.RevisedPrompt,
+			generatedImageReceiptFile: generatedImageReceiptFile{Path: gen.ImagePath, MetaPath: gen.MetaPath, AltText: gen.AltText, MIMEType: gen.MIMEType, SizeBytes: gen.SizeBytes},
+			RevisedPrompt:             gen.RevisedPrompt,
 		}},
 	}, nil
 }
 
-func generateGeneralImageForTool(ctx context.Context, cfg *config.Config, bookService *book.Service, input generateImageInput) (generatedImageToolResult, error) {
-	if bookService == nil || strings.TrimSpace(bookService.Workspace()) == "" {
+func generateGeneralImageForTool(ctx context.Context, cfg *config.Config, bs *book.Service, in generateImageInput) (generatedImageToolResult, error) {
+	if bs == nil || strings.TrimSpace(bs.Workspace()) == "" {
 		return generatedImageToolResult{}, fmt.Errorf("workspace is unavailable")
 	}
-	prompt := strings.TrimSpace(input.Prompt)
+	prompt := strings.TrimSpace(in.Prompt)
 	if prompt == "" {
 		return generatedImageToolResult{}, imagegen.ErrPromptRequired
 	}
-	n := input.N
+	n := in.N
 	if n == 0 {
 		n = 1
 	}
-	generated, err := imagegen.NewService().Generate(ctx, cfg, imagegen.GenerateRequest{
-		ProfileID:    "",
-		Prompt:       prompt,
-		N:            n,
-		Size:         strings.TrimSpace(input.Size),
-		AspectRatio:  strings.TrimSpace(input.AspectRatio),
-		Resolution:   strings.TrimSpace(input.Resolution),
-		Quality:      strings.TrimSpace(input.Quality),
-		OutputFormat: strings.TrimSpace(input.OutputFormat),
+	gen, err := imagegen.NewService().Generate(ctx, cfg, imagegen.GenerateRequest{
+		Prompt: prompt, N: n, Size: strings.TrimSpace(in.Size), AspectRatio: strings.TrimSpace(in.AspectRatio),
+		Resolution: strings.TrimSpace(in.Resolution), Quality: strings.TrimSpace(in.Quality), OutputFormat: strings.TrimSpace(in.OutputFormat),
 	})
 	if err != nil {
 		return generatedImageToolResult{}, err
 	}
-	createdAt := time.Now().UTC()
-	return persistGeneratedImages(bookService, input, generated, createdAt)
-}
-
-func persistGeneratedImages(bookService *book.Service, input generateImageInput, generated imagegen.Result, createdAt time.Time) (generatedImageToolResult, error) {
-	result := generatedImageToolResult{
-		Schema:       generatedImageResultSchema,
-		Status:       "success",
-		Purpose:      normalizeGenerateImagePurpose(input.Purpose),
-		TargetPath:   filepath.ToSlash(strings.TrimSpace(input.TargetPath)),
-		ProfileID:    generated.ProfileID,
-		Provider:     generated.Provider,
-		Model:        generated.Model,
-		Size:         generated.Size,
-		Quality:      generated.Quality,
-		OutputFormat: generated.OutputFormat,
-		CreatedAt:    createdAt.Format(time.RFC3339),
-		Images:       make([]generatedImageToolImage, 0, len(generated.Images)),
+	res := generatedImageToolResult{
+		Schema: generatedImageResultSchema, Status: "success", Purpose: normalizeGenerateImagePurpose(in.Purpose),
+		TargetPath:         filepath.ToSlash(strings.TrimSpace(in.TargetPath)),
+		generatedImageMeta: generatedImageMeta{gen.ProfileID, gen.Provider, gen.Model, gen.Size, gen.Quality, gen.OutputFormat, time.Now().UTC().Format(time.RFC3339)},
+		Images:             make([]generatedImageToolImage, 0, len(gen.Images)),
 	}
-	for _, failure := range generated.Failures {
-		result.Failures = append(result.Failures, generatedImageToolFailure{
-			Index: failure.Index, Code: failure.Code, Message: failure.Message,
-		})
+	for _, f := range gen.Failures {
+		res.Failures = append(res.Failures, generatedImageToolFailure{Index: f.Index, Code: f.Code, Message: f.Message})
 	}
-	for index, image := range generated.Images {
-		if len(image.Data) == 0 {
-			result.Failures = append(result.Failures, generatedImageToolFailure{
-				Index: index, Code: "empty_image", Message: "The image provider returned an empty image.",
-			})
+	for i, img := range gen.Images {
+		if len(img.Data) == 0 {
+			res.Failures = append(res.Failures, generatedImageToolFailure{Index: i, Code: "empty_image", Message: "The image provider returned an empty image."})
 			continue
 		}
-		ext := normalizeGeneratedImageExtension(image.Extension, generated.OutputFormat, input.OutputFormat)
+		ext := normalizeGeneratedImageExtension(img.Extension, gen.OutputFormat, in.OutputFormat)
 		if ext == "" {
-			result.Failures = append(result.Failures, generatedImageToolFailure{
-				Index: index, Code: "unknown_format", Message: "The generated image format is unknown.",
-			})
+			res.Failures = append(res.Failures, generatedImageToolFailure{Index: i, Code: "unknown_format", Message: "The generated image format is unknown."})
 			continue
 		}
-		if result.OutputFormat == "" {
-			result.OutputFormat = ext
+		if res.OutputFormat == "" {
+			res.OutputFormat = ext
 		}
-		imagePath := assetstore.NewPath(assetstore.Writing, ext)
-		if err := assetstore.Save(context.Background(), bookService.Workspace(), assetstore.File{Path: imagePath, Data: image.Data}); err != nil {
-			message := fmt.Sprintf("Failed to save generated image: %v", err)
-			result.Failures = append(result.Failures, generatedImageToolFailure{
-				Index: index, Path: imagePath, Code: "save_failed", Message: message,
-			})
-			slog.ErrorContext(context.Background(), fmt.Sprintf("[image-tool] generated image save failed index=%d path=%s err=%v", index, imagePath, err))
+		p := assetstore.NewPath(assetstore.Writing, ext)
+		if err := assetstore.Save(context.Background(), bs.Workspace(), assetstore.File{Path: p, Data: img.Data}); err != nil {
+			res.Failures = append(res.Failures, generatedImageToolFailure{Index: i, Path: p, Code: "save_failed", Message: fmt.Sprintf("Failed to save generated image: %v", err)})
+			slog.ErrorContext(context.Background(), fmt.Sprintf("[image-tool] generated image save failed index=%d path=%s err=%v", i, p, err))
 			continue
 		}
-		altText := strings.TrimSpace(input.AltText)
-		if altText == "" {
-			altText = generateImageDefaultAltText
+		alt := strings.TrimSpace(in.AltText)
+		if alt == "" {
+			alt = generateImageDefaultAltText
 		}
-		markdown := fmt.Sprintf("![%s](%s)", escapeGeneratedImageAlt(altText), imagePath)
-		result.Images = append(result.Images, generatedImageToolImage{
-			Path:          imagePath,
-			Markdown:      markdown,
-			AltText:       altText,
-			MIMEType:      image.MIMEType,
-			SizeBytes:     len(image.Data),
-			RevisedPrompt: image.RevisedPrompt,
+		escapedAlt := strings.ReplaceAll(strings.ReplaceAll(alt, "\\", "\\\\"), "]", "\\]")
+		res.Images = append(res.Images, generatedImageToolImage{
+			generatedImageReceiptFile: generatedImageReceiptFile{Path: p, Markdown: fmt.Sprintf("![%s](%s)", escapedAlt, p), AltText: alt, MIMEType: img.MIMEType, SizeBytes: len(img.Data)},
+			RevisedPrompt:             img.RevisedPrompt,
 		})
-		slog.InfoContext(context.Background(), fmt.Sprintf("[image-tool] generated image saved index=%d path=%s bytes=%d", index, imagePath, len(image.Data)))
+		slog.InfoContext(context.Background(), fmt.Sprintf("[image-tool] generated image saved index=%d path=%s bytes=%d", i, p, len(img.Data)))
 	}
-	if len(result.Images) == 0 {
-		if len(result.Failures) == 0 {
+	if len(res.Images) == 0 {
+		if len(res.Failures) == 0 {
 			return generatedImageToolResult{}, fmt.Errorf("the image provider returned no images")
 		}
-		return generatedImageToolResult{}, fmt.Errorf("all generated images failed: %s", result.Failures[0].Message)
+		return generatedImageToolResult{}, fmt.Errorf("all generated images failed: %s", res.Failures[0].Message)
 	}
-	if len(result.Failures) > 0 {
-		result.Status = "partial"
+	if len(res.Failures) > 0 {
+		res.Status = "partial"
 	}
-	return result, nil
+	return res, nil
 }
 
-func parseChapterIllustrationToolResult(toolName, content string) (*imageasset.IllustrationResult, error) {
-	if !isImageGenerationToolName(toolName) {
-		return nil, nil
+func extractImageToolBody(toolName, content string) (string, bool) {
+	if n := normalizeToolName(toolName); n != GenerateImageToolName && n != generateChapterIllustrationToolName {
+		return "", false
 	}
 	body := strings.TrimSpace(content)
 	if before, _, ok := strings.Cut(body, "\n\n[Denova tool result metadata]"); ok {
 		body = strings.TrimSpace(before)
 	}
-	if body == "" {
-		return nil, nil
-	}
-	var envelope struct {
-		Schema       string `json:"schema"`
-		ResultSchema string `json:"result_schema"`
-	}
-	if err := json.Unmarshal([]byte(body), &envelope); err != nil {
-		return nil, err
-	}
-	if envelope.Schema == generatedImageReceiptSchema && envelope.ResultSchema == imageasset.IllustrationResultSchema {
-		var receipt generatedImageReceiptDetails
-		if err := json.Unmarshal([]byte(body), &receipt); err != nil {
-			return nil, err
-		}
-		if len(receipt.Images) == 0 || strings.TrimSpace(receipt.Images[0].Path) == "" {
-			return nil, nil
-		}
-		image := receipt.Images[0]
-		return &imageasset.IllustrationResult{
-			Schema: receipt.ResultSchema, ChapterPath: receipt.ChapterPath,
-			ImagePath: image.Path, MetaPath: image.MetaPath, Markdown: image.Markdown, AltText: image.AltText,
-			ProfileID: receipt.ProfileID, Provider: receipt.Provider, Model: receipt.Model,
-			Size: receipt.Size, Quality: receipt.Quality, OutputFormat: receipt.OutputFormat, CreatedAt: receipt.CreatedAt,
-			MIMEType: image.MIMEType, SizeBytes: image.SizeBytes,
-		}, nil
-	}
-	var result imageasset.IllustrationResult
-	if err := json.Unmarshal([]byte(body), &result); err != nil {
-		return nil, err
-	}
-	if result.Schema != imageasset.IllustrationResultSchema {
-		return nil, nil
-	}
-	return &result, nil
+	return body, body != ""
 }
 
-// ParseChapterIllustrationResult decodes a chapter illustration emitted by
-// the image tool, ignoring unrelated tool results.
+func decodeImageResult[T any](toolName, content, targetSchema string, fromReceipt func(generatedImageReceiptDetails, generatedImageReceiptFile) *T, schemaOf func(T) string) (*T, error) {
+	body, ok := extractImageToolBody(toolName, content)
+	if !ok {
+		return nil, nil
+	}
+	var rec generatedImageReceiptDetails
+	if err := json.Unmarshal([]byte(body), &rec); err != nil {
+		return nil, err
+	}
+	if rec.Schema == generatedImageReceiptSchema {
+		if rec.ResultSchema != targetSchema || len(rec.Images) == 0 {
+			return nil, nil
+		}
+		return fromReceipt(rec, rec.Images[0]), nil
+	}
+	var direct T
+	if err := json.Unmarshal([]byte(body), &direct); err != nil {
+		return nil, err
+	}
+	if schemaOf(direct) != targetSchema {
+		return nil, nil
+	}
+	return &direct, nil
+}
+
 func ParseChapterIllustrationResult(toolName, content string) (*imageasset.IllustrationResult, error) {
-	return parseChapterIllustrationToolResult(toolName, content)
+	return decodeImageResult(toolName, content, imageasset.IllustrationResultSchema,
+		func(r generatedImageReceiptDetails, img generatedImageReceiptFile) *imageasset.IllustrationResult {
+			if strings.TrimSpace(img.Path) == "" {
+				return nil
+			}
+			return &imageasset.IllustrationResult{
+				Schema: r.ResultSchema, ChapterPath: r.ChapterPath, ImagePath: img.Path, MetaPath: img.MetaPath,
+				Markdown: img.Markdown, AltText: img.AltText, ProfileID: r.ProfileID, Provider: r.Provider, Model: r.Model,
+				Size: r.Size, Quality: r.Quality, OutputFormat: r.OutputFormat, CreatedAt: r.CreatedAt, MIMEType: img.MIMEType, SizeBytes: img.SizeBytes,
+			}
+		}, func(v imageasset.IllustrationResult) string { return v.Schema })
 }
 
-func parseGeneratedImageToolTarget(toolName, content string) string {
-	if !isImageGenerationToolName(toolName) {
-		return ""
-	}
-	body := strings.TrimSpace(content)
-	if before, _, ok := strings.Cut(body, "\n\n[Denova tool result metadata]"); ok {
-		body = strings.TrimSpace(before)
-	}
-	if body == "" {
-		return ""
-	}
-	var receipt generatedImageReceiptDetails
-	if err := json.Unmarshal([]byte(body), &receipt); err == nil && receipt.Schema == generatedImageReceiptSchema {
-		if receipt.ResultSchema == imageasset.CoverResultSchema {
-			return strings.TrimSpace(receipt.SourcePath)
-		}
-		if len(receipt.Images) == 0 {
-			return ""
-		}
-		return strings.TrimSpace(receipt.Images[0].Path)
-	}
-	var result generatedImageToolResult
-	if err := json.Unmarshal([]byte(body), &result); err != nil || result.Schema != generatedImageResultSchema {
-		return ""
-	}
-	if len(result.Images) == 0 {
-		return ""
-	}
-	return strings.TrimSpace(result.Images[0].Path)
-}
-
-// ParseGeneratedImageTarget returns the first generated workspace path.
-func ParseGeneratedImageTarget(toolName, content string) string {
-	return parseGeneratedImageToolTarget(toolName, content)
-}
-
-func parseInteractiveImageToolResult(toolName, content string) (*imageasset.InteractiveResult, error) {
-	if !isImageGenerationToolName(toolName) {
-		return nil, nil
-	}
-	body := strings.TrimSpace(content)
-	if before, _, ok := strings.Cut(body, "\n\n[Denova tool result metadata]"); ok {
-		body = strings.TrimSpace(before)
-	}
-	if body == "" {
-		return nil, nil
-	}
-	var envelope struct {
-		Schema       string `json:"schema"`
-		ResultSchema string `json:"result_schema"`
-	}
-	if err := json.Unmarshal([]byte(body), &envelope); err != nil {
-		return nil, err
-	}
-	if envelope.Schema == generatedImageReceiptSchema && envelope.ResultSchema == imageasset.InteractiveResultSchema {
-		var receipt generatedImageReceiptDetails
-		if err := json.Unmarshal([]byte(body), &receipt); err != nil {
-			return nil, err
-		}
-		if len(receipt.Images) == 0 || strings.TrimSpace(receipt.Images[0].Path) == "" {
-			return nil, nil
-		}
-		image := receipt.Images[0]
-		return &imageasset.InteractiveResult{
-			Schema: receipt.ResultSchema, StoryID: receipt.StoryID, BranchID: receipt.BranchID, TurnID: receipt.TurnID,
-			ImagePath: image.Path, MetaPath: image.MetaPath, AltText: image.AltText,
-			ProfileID: receipt.ProfileID, Provider: receipt.Provider, Model: receipt.Model,
-			Size: receipt.Size, Quality: receipt.Quality, OutputFormat: receipt.OutputFormat, CreatedAt: receipt.CreatedAt,
-			MIMEType: image.MIMEType, SizeBytes: image.SizeBytes,
-		}, nil
-	}
-	var result imageasset.InteractiveResult
-	if err := json.Unmarshal([]byte(body), &result); err != nil {
-		return nil, err
-	}
-	if result.Schema != imageasset.InteractiveResultSchema {
-		return nil, nil
-	}
-	return &result, nil
-}
-
-// ParseInteractiveImageResult decodes an interactive image tool result.
 func ParseInteractiveImageResult(toolName, content string) (*imageasset.InteractiveResult, error) {
-	return parseInteractiveImageToolResult(toolName, content)
+	return decodeImageResult(toolName, content, imageasset.InteractiveResultSchema,
+		func(r generatedImageReceiptDetails, img generatedImageReceiptFile) *imageasset.InteractiveResult {
+			if strings.TrimSpace(img.Path) == "" {
+				return nil
+			}
+			return &imageasset.InteractiveResult{
+				Schema: r.ResultSchema, StoryID: r.StoryID, BranchID: r.BranchID, TurnID: r.TurnID, ImagePath: img.Path,
+				MetaPath: img.MetaPath, AltText: img.AltText, ProfileID: r.ProfileID, Provider: r.Provider, Model: r.Model,
+				Size: r.Size, Quality: r.Quality, OutputFormat: r.OutputFormat, CreatedAt: r.CreatedAt, MIMEType: img.MIMEType, SizeBytes: img.SizeBytes,
+			}
+		}, func(v imageasset.InteractiveResult) string { return v.Schema })
 }
 
-// ParseBookCoverResult decodes a canonical cover emitted by the image tool.
 func ParseBookCoverResult(toolName, content string) (*imageasset.CoverResult, error) {
-	if !isImageGenerationToolName(toolName) {
-		return nil, nil
-	}
-	body := strings.TrimSpace(content)
-	if before, _, ok := strings.Cut(body, "\n\n[Denova tool result metadata]"); ok {
-		body = strings.TrimSpace(before)
-	}
-	if body == "" {
-		return nil, nil
-	}
-	var envelope struct {
-		Schema       string `json:"schema"`
-		ResultSchema string `json:"result_schema"`
-	}
-	if err := json.Unmarshal([]byte(body), &envelope); err != nil {
-		return nil, err
-	}
-	if envelope.Schema == generatedImageReceiptSchema && envelope.ResultSchema == imageasset.CoverResultSchema {
-		var receipt generatedImageReceiptDetails
-		if err := json.Unmarshal([]byte(body), &receipt); err != nil {
-			return nil, err
-		}
-		if len(receipt.Images) == 0 {
-			return nil, nil
-		}
-		image := receipt.Images[0]
-		return &imageasset.CoverResult{
-			Schema: receipt.ResultSchema, CoverPath: image.Path, MetaPath: image.MetaPath,
-			SourcePath: receipt.SourcePath, BackupPath: receipt.BackupPath, CoverUpdatedAt: receipt.CoverUpdatedAt,
-			ProfileID: receipt.ProfileID, Provider: receipt.Provider, Model: receipt.Model,
-			Size: receipt.Size, Quality: receipt.Quality, OutputFormat: receipt.OutputFormat,
-			CreatedAt: receipt.CreatedAt, MIMEType: image.MIMEType, SizeBytes: image.SizeBytes,
-		}, nil
-	}
-	var result imageasset.CoverResult
-	if err := json.Unmarshal([]byte(body), &result); err != nil {
-		return nil, err
-	}
-	if result.Schema != imageasset.CoverResultSchema {
-		return nil, nil
-	}
-	return &result, nil
+	return decodeImageResult(toolName, content, imageasset.CoverResultSchema,
+		func(r generatedImageReceiptDetails, img generatedImageReceiptFile) *imageasset.CoverResult {
+			return &imageasset.CoverResult{
+				Schema: r.ResultSchema, CoverPath: img.Path, MetaPath: img.MetaPath, SourcePath: r.SourcePath,
+				BackupPath: r.BackupPath, CoverUpdatedAt: r.CoverUpdatedAt, ProfileID: r.ProfileID, Provider: r.Provider,
+				Model: r.Model, Size: r.Size, Quality: r.Quality, OutputFormat: r.OutputFormat, CreatedAt: r.CreatedAt,
+				MIMEType: img.MIMEType, SizeBytes: img.SizeBytes,
+			}
+		}, func(v imageasset.CoverResult) string { return v.Schema })
 }
 
-func isImageGenerationToolName(toolName string) bool {
-	normalized := normalizeToolName(toolName)
-	return normalized == generateImageToolName || normalized == generateChapterIllustrationToolName
-}
-
-func normalizeGenerateImagePurpose(purpose string) string {
-	switch strings.ToLower(strings.TrimSpace(purpose)) {
-	case "", "general":
+func ParseGeneratedImageTarget(toolName, content string) string {
+	body, ok := extractImageToolBody(toolName, content)
+	if !ok {
 		return ""
-	case generateImagePurposeChapterIllustration:
-		return generateImagePurposeChapterIllustration
-	case generateImagePurposeInteractiveImage:
-		return generateImagePurposeInteractiveImage
-	case generateImagePurposeBookCover:
-		return generateImagePurposeBookCover
-	case generateImagePurposeLoreItem:
-		return generateImagePurposeLoreItem
-	default:
-		return strings.ToLower(strings.TrimSpace(purpose))
 	}
-}
-
-func normalizeGeneratedImageExtension(values ...string) string {
-	for _, value := range values {
-		value = strings.ToLower(strings.Trim(strings.TrimSpace(value), "."))
-		switch value {
-		case "jpg":
-			return "jpeg"
-		case "jpeg", "png", "webp":
-			return value
+	var rec generatedImageReceiptDetails
+	if err := json.Unmarshal([]byte(body), &rec); err == nil && (rec.Schema == generatedImageReceiptSchema || rec.Schema == generatedImageResultSchema) {
+		if rec.ResultSchema == imageasset.CoverResultSchema {
+			return strings.TrimSpace(rec.SourcePath)
+		}
+		if len(rec.Images) > 0 {
+			return strings.TrimSpace(rec.Images[0].Path)
 		}
 	}
 	return ""
 }
 
-func escapeGeneratedImageAlt(text string) string {
-	return strings.ReplaceAll(strings.ReplaceAll(text, "\\", "\\\\"), "]", "\\]")
+func normalizeGenerateImagePurpose(p string) string {
+	if p = strings.ToLower(strings.TrimSpace(p)); p == "general" {
+		return ""
+	}
+	return p
+}
+
+func normalizeGeneratedImageExtension(values ...string) string {
+	for _, v := range values {
+		switch v = strings.ToLower(strings.Trim(strings.TrimSpace(v), ".")); v {
+		case "jpg":
+			return "jpeg"
+		case "jpeg", "png", "webp":
+			return v
+		}
+	}
+	return ""
 }
