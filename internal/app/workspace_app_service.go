@@ -18,43 +18,19 @@ import (
 	"denova/internal/workspace/filewatch"
 )
 
-// workspaceService coordinates the active workspace, Book catalog, versions,
-// and settings while App remains the API-facing facade.
-type workspaceService struct {
-	app *App
-}
-
-// HasWorkspace 返回是否已绑定 workspace。
 func (a *App) HasWorkspace() bool {
-	return a.workspaceService().HasWorkspace()
-}
-
-func (s *workspaceService) HasWorkspace() bool {
-	a := s.app
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	return a.workspace != ""
 }
 
-// Workspace 返回当前 workspace。
 func (a *App) Workspace() string {
-	return a.workspaceService().Workspace()
-}
-
-func (s *workspaceService) Workspace() string {
-	a := s.app
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	return a.workspace
 }
 
-// ProjectID returns the stable Project identity bound to the active workspace.
 func (a *App) ProjectID() string {
-	return a.workspaceService().ProjectID()
-}
-
-func (s *workspaceService) ProjectID() string {
-	a := s.app
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	if a.cfg == nil {
@@ -63,51 +39,28 @@ func (s *workspaceService) ProjectID() string {
 	return a.cfg.ProjectID
 }
 
-// BookService 返回当前作品文件服务。
 func (a *App) BookService() *book.Service {
-	return a.workspaceService().BookService()
-}
-
-func (s *workspaceService) BookService() *book.Service {
-	a := s.app
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	return a.bookService
 }
 
-// Session 返回当前会话。
 func (a *App) Session() *session.Session {
-	return a.workspaceService().Session()
-}
-
-func (s *workspaceService) Session() *session.Session {
-	a := s.app
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	return a.session
 }
 
-// ExecutionRuntime 返回聊天服务。
 func (a *App) ExecutionRuntime() *agentexecution.Runtime {
-	return a.workspaceService().ExecutionRuntime()
-}
-
-func (s *workspaceService) ExecutionRuntime() *agentexecution.Runtime {
-	return s.app.executionRuntime
+	return a.executionRuntime
 }
 
 // SwitchWorkspace switches the workspace and rebuilds state, sessions, and the Agent runtime.
 func (a *App) SwitchWorkspace(ctx context.Context, path string) (string, error) {
-	return a.workspaceService().SwitchWorkspace(ctx, path)
-}
-
-func (s *workspaceService) SwitchWorkspace(ctx context.Context, path string) (string, error) {
-	a := s.app
 	absPath, err := filepath.Abs(path)
 	if err != nil {
 		return "", fmt.Errorf("路径无效: %w", err)
 	}
-
 	info, err := os.Stat(absPath)
 	if err != nil || !info.IsDir() {
 		return "", fmt.Errorf("目录不存在: %s", absPath)
@@ -118,9 +71,6 @@ func (s *workspaceService) SwitchWorkspace(ctx context.Context, path string) (st
 	}
 	defer a.endWorkspaceTransition()
 	if err := abortAndWaitTasks(ctx, tasks, currentWorkspace); err != nil {
-		// Cancellation stops this caller's wait, not the transition owner. Keep
-		// the generations fenced until every previously admitted lease drains,
-		// then reinstall a usable generation for the still-current runtime.
 		drainErr := waitLifecycleScopes(context.Background(), scopes)
 		a.restoreWorkspaceGenerationAfterFailedTransition(currentWorkspace, absPath)
 		if drainErr != nil {
@@ -161,12 +111,11 @@ func (s *workspaceService) SwitchWorkspace(ctx context.Context, path string) (st
 	if oldKey := lifecycleWorkspaceKey(currentWorkspace); oldKey != "" && oldKey != lifecycleWorkspaceKey(runtime.workspace) {
 		delete(a.workspaceScopes, oldKey)
 	}
-	previousVersionService := a.versionService
-	previousInteractiveStore := a.interactive
-	previousSessionStore := a.sessionStore
+	previousVersionService, previousInteractiveStore, previousSessionStore := a.versionService, a.interactive, a.sessionStore
 	a.applyRuntime(runtime)
 	a.cfg.Workspace = runtime.workspace
 	a.mu.Unlock()
+
 	if previousInteractiveStore != nil && previousInteractiveStore != runtime.interactive {
 		if closeErr := previousInteractiveStore.Close(); closeErr != nil {
 			slog.ErrorContext(ctx, fmt.Sprintf("[app] flush previous interactive journals failed workspace=%s err=%v", currentWorkspace, closeErr))
@@ -185,13 +134,8 @@ func (s *workspaceService) SwitchWorkspace(ctx context.Context, path string) (st
 	return runtime.workspace, nil
 }
 
-// RemoveBook 移除书籍记录，不删除磁盘目录。
+// RemoveBook removes a book record without deleting its directory on disk.
 func (a *App) RemoveBook(path string) (string, error) {
-	return a.workspaceService().RemoveBook(path)
-}
-
-func (s *workspaceService) RemoveBook(path string) (string, error) {
-	a := s.app
 	absPath, err := filepath.Abs(path)
 	if err != nil {
 		return "", fmt.Errorf("路径无效: %w", err)
@@ -203,7 +147,7 @@ func (s *workspaceService) RemoveBook(path string) (string, error) {
 	}
 	resultWorkspace := a.Workspace()
 	if wasCurrent && found && record.Type == projectdomain.TypeBook {
-		resultWorkspace, err = s.activateFallbackWorkspaceExcluding(context.Background(), record.ID)
+		resultWorkspace, err = a.activateFallbackWorkspaceExcluding(context.Background(), record.ID)
 		if err != nil {
 			return "", err
 		}
@@ -216,12 +160,7 @@ func (s *workspaceService) RemoveBook(path string) (string, error) {
 	return resultWorkspace, nil
 }
 
-func (s *workspaceService) activateFallbackWorkspace(ctx context.Context) (string, error) {
-	return s.activateFallbackWorkspaceExcluding(ctx, "")
-}
-
-func (s *workspaceService) activateFallbackWorkspaceExcluding(ctx context.Context, excludedProjectID string) (string, error) {
-	a := s.app
+func (a *App) activateFallbackWorkspaceExcluding(ctx context.Context, excludedProjectID string) (string, error) {
 	records, err := a.projectRegistry.Books()
 	if err != nil {
 		return "", err
@@ -230,7 +169,7 @@ func (s *workspaceService) activateFallbackWorkspaceExcluding(ctx context.Contex
 		if record.WorkspacePath == "" || record.ID == excludedProjectID {
 			continue
 		}
-		workspace, err := s.SwitchWorkspace(ctx, record.WorkspacePath)
+		workspace, err := a.SwitchWorkspace(ctx, record.WorkspacePath)
 		if err == nil {
 			return workspace, nil
 		}
@@ -258,9 +197,7 @@ func (s *workspaceService) activateFallbackWorkspaceExcluding(ctx context.Contex
 		return "", err
 	}
 	a.mu.Lock()
-	previousVersionService := a.versionService
-	previousInteractiveStore := a.interactive
-	previousSessionStore := a.sessionStore
+	previousVersionService, previousInteractiveStore, previousSessionStore := a.versionService, a.interactive, a.sessionStore
 	delete(a.workspaceScopes, lifecycleWorkspaceKey(currentWorkspace))
 	a.clearRuntime()
 	a.mu.Unlock()
@@ -280,9 +217,7 @@ func (s *workspaceService) activateFallbackWorkspaceExcluding(ctx context.Contex
 	return "", nil
 }
 
-// BookCreationResult returns the stable identity together with the new content
-// directory. Callers never need to rediscover the created Project through the
-// mutable foreground Book.
+// BookCreationResult returns the stable identity together with the new content directory.
 type BookCreationResult struct {
 	ProjectID string
 	Workspace string
@@ -291,11 +226,6 @@ type BookCreationResult struct {
 
 // CreateBook creates and selects a new Book Project below parentDir.
 func (a *App) CreateBook(ctx context.Context, parentDir, title, author, description string, structure book.ChapterStructure) (BookCreationResult, error) {
-	return a.workspaceService().CreateBook(ctx, parentDir, title, author, description, structure)
-}
-
-func (s *workspaceService) CreateBook(ctx context.Context, parentDir, title, author, description string, structure book.ChapterStructure) (BookCreationResult, error) {
-	a := s.app
 	if structure == "" {
 		structure = book.StructureChapters
 	}
@@ -310,7 +240,6 @@ func (s *workspaceService) CreateBook(ctx context.Context, parentDir, title, aut
 	if err != nil {
 		return BookCreationResult{}, fmt.Errorf("路径无效: %w", err)
 	}
-
 	directoryName, err := portablepath.NormalizeComponent(title)
 	if err != nil {
 		return BookCreationResult{}, fmt.Errorf("书名不能作为跨平台目录名: %w", err)
@@ -332,16 +261,12 @@ func (s *workspaceService) CreateBook(ctx context.Context, parentDir, title, aut
 			}
 		}
 	}
-
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return BookCreationResult{}, fmt.Errorf("创建目录失败: %w", err)
 	}
-
-	state := book.NewState(dir)
-	if err := state.InitWorkspace(); err != nil {
+	if err := book.NewState(dir).InitWorkspace(); err != nil {
 		return BookCreationResult{}, fmt.Errorf("初始化工作目录失败: %w", err)
 	}
-
 	if err := book.InitializeChapterStructure(dir, structure); err != nil {
 		return BookCreationResult{}, err
 	}
@@ -354,16 +279,13 @@ func (s *workspaceService) CreateBook(ctx context.Context, parentDir, title, aut
 	if err != nil {
 		return BookCreationResult{}, fmt.Errorf("初始化书籍状态失败: %w", err)
 	}
-	meta, err = a.bookMetaStore.Write(layout.ContentRoot, layout.StoreRoot, meta)
-	if err != nil {
+	if meta, err = a.bookMetaStore.Write(layout.ContentRoot, layout.StoreRoot, meta); err != nil {
 		return BookCreationResult{}, fmt.Errorf("写入书籍元信息失败: %w", err)
 	}
-
 	if _, err := interactive.NewStore(dir).CreateStory(interactive.CreateStoryRequest{}); err != nil {
 		return BookCreationResult{}, fmt.Errorf("初始化默认故事线失败: %w", err)
 	}
-
-	workspace, switchErr := s.SwitchWorkspace(ctx, dir)
+	workspace, switchErr := a.SwitchWorkspace(ctx, dir)
 	if switchErr != nil {
 		return BookCreationResult{}, fmt.Errorf("切换工作区失败: %w", switchErr)
 	}
@@ -374,13 +296,7 @@ func (s *workspaceService) CreateBook(ctx context.Context, parentDir, title, aut
 	return BookCreationResult{ProjectID: project.ID, Workspace: workspace, Meta: meta}, nil
 }
 
-// Status 返回当前作品状态摘要。
 func (a *App) Status() (bool, string) {
-	return a.workspaceService().Status()
-}
-
-func (s *workspaceService) Status() (bool, string) {
-	a := s.app
 	a.mu.RLock()
 	state := a.bookState
 	a.mu.RUnlock()
@@ -390,8 +306,7 @@ func (s *workspaceService) Status() (bool, string) {
 	return state.HasState(), state.WorkspaceContext().Markdown()
 }
 
-// SubscribeProjectFileChanges returns ephemeral invalidations for one stable
-// Project identity. Every subscription begins with resync.
+// SubscribeProjectFileChanges returns ephemeral invalidations for one stable Project identity.
 func (a *App) SubscribeProjectFileChanges(projectID string) (<-chan filewatch.Event, func(), error) {
 	if a == nil || a.workspaceFiles == nil {
 		closed := make(chan filewatch.Event)
@@ -412,11 +327,8 @@ func (a *App) observeProjectFileChange(event filewatch.Event) {
 		return
 	}
 	a.mu.RLock()
-	activeFiles := a.bookService
-	activeState := a.bookState
-	activeWorkspace := a.workspace
-	projectBook := a.projectBook
-	agentChat := a.agentChatApp
+	activeFiles, activeState, activeWorkspace := a.bookService, a.bookState, a.workspace
+	projectBook, agentChat := a.projectBook, a.agentChatApp
 	a.mu.RUnlock()
 
 	if filepath.Clean(activeWorkspace) == filepath.Clean(event.Workspace) {

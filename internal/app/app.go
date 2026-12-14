@@ -93,7 +93,6 @@ type App struct {
 	// the workspace: each session keeps its own cwd, so switching books never kills a running command.
 	terminals *terminal.Manager
 
-	workspaceApp       *workspaceService
 	agentChatApp       *agentchatapp.Service
 	interactiveApp     *InteractiveAppService
 	loreApp            *loreapp.Service
@@ -325,7 +324,6 @@ func (a *App) ensureServices() {
 	a.servicesOnce.Do(func() {
 		a.updates = update.NewService()
 		a.agentEngines = agentruntime.NewEngines()
-		a.workspaceApp = &workspaceService{app: a}
 		a.agentChatApp = agentchatapp.NewService(agentChatHost{app: a}, a.projectRegistry)
 		if a.automationApp != nil {
 			a.agentChatApp.SetOnRunSettled(a.automationApp.NotifyWorkspaceIdle)
@@ -361,11 +359,6 @@ func (a *App) ensureServices() {
 		}
 		a.projectFiles = projectfilesapp.NewServiceWithVersioning(a.projectRegistry, a, projectFileOptions...)
 	})
-}
-
-func (a *App) workspaceService() *workspaceService {
-	a.ensureServices()
-	return a.workspaceApp
 }
 
 // AgentChat exposes the cohesive project-scoped conversation service.
