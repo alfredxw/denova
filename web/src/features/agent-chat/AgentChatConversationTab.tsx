@@ -53,11 +53,16 @@ export interface AgentChatConversationTabProps {
   host?: AgentChatConversationHost
 }
 
+const EMPTY_LABELS: Record<string, string> = {}
+const EMPTY_SUGGESTIONS: AgentPanelProps['loreSuggestions'] = []
+const EMPTY_FILES: string[] = []
+
 /** One independently running AgentChat conversation bound to an immutable project/session pair. */
 function AgentChatConversationTabComponent(props: AgentChatConversationTabProps) {
   const { projectId, projectType, workspace, sessionId, syncRevision = '', draft = false, active, onWorkspaceChanged, onRunningChange, onBranchSession, onDraftCommitted, pendingAction, onPendingActionConsumed, messageTransform, onConversationStateChange, host } = props
   const { t } = useTranslation()
   const client = useMemo(() => createProjectAgentChatClient(projectId, sessionId), [projectId, sessionId])
+  const conversationBinding = useMemo(() => ({ mode: 'agent_chat' as const, project_id: projectId, session_id: sessionId }), [projectId, sessionId])
   const chat = useAgentChat({
     projectId, client,
     onAgentFileChange: () => onWorkspaceChanged?.(workspace, [], { impact: 'structure', origin: 'external' }),
@@ -152,12 +157,12 @@ function AgentChatConversationTabComponent(props: AgentChatConversationTabProps)
       onReviewFeedbackRemove={props.onReviewFeedbackRemove} onReviewFeedbackSubmitted={props.onReviewFeedbackSubmitted}
       onReviewFeedbackSubmissionFailed={props.onReviewFeedbackSubmissionFailed} messages={chat.messages} sessions={host?.sessions ?? chat.sessions}
       activeSessionId={chat.activeSessionId || sessionId} sessionDraft={draft} sessionTransitionPending={host?.sessionTransitionPending}
-      conversationBinding={{ mode: 'agent_chat', project_id: projectId, session_id: sessionId }} isStreaming={chat.isStreaming}
+      conversationBinding={conversationBinding} isStreaming={chat.isStreaming}
       isExecutionActive={chat.isExecutionActive} runtimeProjection={chat.runtimeProjection} abortPending={chat.abortPending}
       commandSubmitting={chat.commandSubmitting} queueActionPendingCommandID={chat.queueActionPendingCommandID} activityContent={chat.activityContent}
-      references={chat.references} loreReferences={chat.loreReferences} loreReferenceLabels={host?.loreReferenceLabels ?? {}}
-      loreSuggestions={host?.loreSuggestions ?? []} styleScenes={chat.styleScenes} textSelections={chat.textSelections} planMode={chat.planMode}
-      hasEarlierMessages={chat.hasEarlierMessages} isLoadingEarlierHistory={chat.isLoadingEarlierHistory} fileSuggestions={host?.fileSuggestions ?? []}
+      references={chat.references} loreReferences={chat.loreReferences} loreReferenceLabels={host?.loreReferenceLabels ?? EMPTY_LABELS}
+      loreSuggestions={host?.loreSuggestions ?? EMPTY_SUGGESTIONS} styleScenes={chat.styleScenes} textSelections={chat.textSelections} planMode={chat.planMode}
+      hasEarlierMessages={chat.hasEarlierMessages} isLoadingEarlierHistory={chat.isLoadingEarlierHistory} fileSuggestions={host?.fileSuggestions ?? EMPTY_FILES}
       onCreateSession={props.onCreateSession} onCreateBranch={onBranchSession && !draft ? (v) => { void branch(v) } : undefined}
       onSwitchSession={host?.onSwitchSession ?? chat.switchChatSession} onRenameSession={host?.onRenameSession ?? chat.renameChatSession}
       onDeleteSession={host?.onDeleteSession ?? chat.deleteChatSession} onLoadEarlierHistory={chat.loadEarlierHistory} onRefreshHistory={chat.loadHistory}

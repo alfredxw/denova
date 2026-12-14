@@ -31,6 +31,7 @@ export function useVirtuosoBottomLock({
   const scrollerElRef = useRef<HTMLElement | null>(null)
   const lockedRef = useRef(resetPosition === 'end')
   const followIdleBottomRef = useRef(!autoFollowEnabled && resetPosition === 'end')
+  const pausedForAfterContentRef = useRef(false)
   const afterContentAnchorRef = useRef<{ kind: 'bottom' } | { kind: 'position'; scrollTop: number } | null>(null)
   const pointerYRef = useRef<number | null>(null)
   const autoFollowRef = useRef(autoFollowEnabled)
@@ -59,6 +60,7 @@ export function useVirtuosoBottomLock({
   const unlockByUser = useCallback(() => {
     lockedRef.current = false
     followIdleBottomRef.current = false
+    pausedForAfterContentRef.current = false
     afterContentAnchorRef.current = null
     updateAway()
   }, [updateAway])
@@ -88,7 +90,10 @@ export function useVirtuosoBottomLock({
     if (!visibleRef.current || afterContentAnchorRef.current) return
     if (followIdleBottomRef.current && lockedRef.current) {
       const el = getScroller()
-      if (el) el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight)
+      if (el) {
+        el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight)
+        if (!el.querySelector('[data-nova-chat-tail-row]')) virtuosoRef.current?.scrollToIndex({ index: 'LAST', align: 'end', behavior: 'auto' })
+      }
     }
     updateAway()
   }, [getScroller, updateAway])
@@ -125,7 +130,7 @@ export function useVirtuosoBottomLock({
     if (el) afterContentAnchorRef.current = isElementNearBottom(el, VIRTUOSO_BOTTOM_THRESHOLD) ? { kind: 'bottom' } : { kind: 'position', scrollTop: el.scrollTop }
   }, [getScroller])
 
-  const releaseBottomLock = useCallback(() => { lockedRef.current = false; followIdleBottomRef.current = false }, [])
+  const releaseBottomLock = useCallback(() => { lockedRef.current = false; followIdleBottomRef.current = false; pausedForAfterContentRef.current = false }, [])
   const resetAfterContentInteraction = useCallback(() => { afterContentAnchorRef.current = null }, [])
 
   const restoreAfterContentScrollPosition = useCallback(() => {
@@ -154,22 +159,32 @@ export function useVirtuosoBottomLock({
   useLayoutEffect(() => {
     const wasAutoFollow = prevAutoFollowRef.current
     prevAutoFollowRef.current = autoFollowEnabled
-    if (wasAutoFollow && !autoFollowEnabled && revealAfterContent) { followIdleBottomRef.current = false; lockedRef.current = false }
-    else if (!wasAutoFollow && autoFollowEnabled && !lockedRef.current) {
+    if (wasAutoFollow && !autoFollowEnabled && revealAfterContent) {
+      followIdleBottomRef.current = false
+      lockedRef.current = false
+      pausedForAfterContentRef.current = true
+    } else if (!wasAutoFollow && autoFollowEnabled && !lockedRef.current) {
       const el = getScroller()
-      lockedRef.current = !el || isElementNearBottom(el, VIRTUOSO_BOTTOM_THRESHOLD)
+      if (pausedForAfterContentRef.current) {
+        pausedForAfterContentRef.current = false
+        lockedRef.current = true
+        scrollToEndNow()
+      } else {
+        lockedRef.current = !el || isElementNearBottom(el, VIRTUOSO_BOTTOM_THRESHOLD)
+      }
     }
-  }, [autoFollowEnabled, getScroller, revealAfterContent])
+  }, [autoFollowEnabled, getScroller, revealAfterContent, scrollToEndNow])
 
   useLayoutEffect(() => {
     afterContentAnchorRef.current = null
+    pausedForAfterContentRef.current = false
     lockedRef.current = resetPosition === 'end'
     followIdleBottomRef.current = !autoFollowRef.current && resetPosition === 'end'
   }, [resetKey, resetPosition])
 
   useEffect(() => {
     const el = getScroller()
-    if (autoFollowRef.current && visibleRef.current && lockedRef.current && el && !el.querySelector('[data-nova-chat-tail-row]')) scrollToEndNow()
+    if ((autoFollowRef.current || followIdleBottomRef.current) && visibleRef.current && lockedRef.current && el && !el.querySelector('[data-nova-chat-tail-row]')) scrollToEndNow()
     updateAway()
   }, [getScroller, itemCount, scrollToEndNow, updateAway])
 

@@ -354,13 +354,15 @@ export function InstalledExtensionSettings({ item, release, active, onDirtyChang
   )
 }
 
+const EMPTY_GRANTS: string[] = []
+
 function InstalledPermissions({ item, release, onDirtyChange, onSaved }: { item: CatalogEntry; release: Release; onDirtyChange: (dirty: boolean) => void; onSaved: () => void }) {
   const { t } = useTranslation()
   const id = useId()
-  const initialGrants = release.grants ?? item.grants
+  const initialGrants = release.grants ?? item.grants ?? EMPTY_GRANTS
   const [grants, setGrants] = useState(initialGrants), [baseline, setBaseline] = useState(initialGrants), observed = useRef(initialGrants)
   const [busy, setBusy] = useState(false), [error, setError] = useState('')
-  const { required = [], optional = [] } = release.manifest.permissions
+  const { required = [], optional = [] } = release.manifest.permissions ?? {}
   const dirty = JSON.stringify([...grants].sort()) !== JSON.stringify([...baseline].sort())
   useEffect(() => onDirtyChange(dirty || busy), [busy, dirty, onDirtyChange])
   useEffect(() => {

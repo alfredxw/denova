@@ -94,6 +94,7 @@ const INITIAL_END_INDEX = { index: 'LAST' as const, align: 'end' as const }
 const OVERSCAN = { main: 520, reverse: 260 }
 const INCREASE_VIEWPORT_BY = { top: 420, bottom: 900 }
 const FIRST_ITEM_INDEX = 1_000_000
+const EMPTY_TIMELINE_ATTACHMENTS: AgentTimelineAttachment[] = []
 const LIST_COMPONENTS: Components<AgentChatListItem, MessageListVirtuosoContext> = { Header: MessageListHeader, Footer: MessageListFooter }
 
 export function MessageList(props: MessageListProps) {
@@ -107,7 +108,7 @@ function MessageListContent(props: MessageListProps) {
     bottomPaddingClassName = '', bottomPaddingPx, contentClassName, onScrollerChange,
     beforeContent, afterContent, afterContentScroll = 'follow', afterContentKey,
     hasEarlierMessages = false, isLoadingEarlierMessages = false, onLoadEarlierMessages,
-    autoLoadEarlierMessages = false, onLoadExecutionDetails, timelineAttachments = [],
+    autoLoadEarlierMessages = false, onLoadExecutionDetails, timelineAttachments = EMPTY_TIMELINE_ATTACHMENTS,
     messageStyle, collapseTraceGroups = false, activeTraceDisplay = 'expanded',
     onOpenSubAgentSession, turnScrollRequest, onVisibleTurnAnchorChange,
   } = props
@@ -145,13 +146,13 @@ function MessageListContent(props: MessageListProps) {
   useLayoutEffect(() => {
     if ((isStreaming || isExecutionActive) && activeRunId) liveRunIDs.current.add(activeRunId)
     setDisclosures((current) => {
-      const missing = listItems.filter((item) => item.kind === 'process' && item.running && !(item.key in current))
+      const missing = listItems.filter((item) => item.kind === 'process' && !(item.key in current) && (item.running || (activeTraceDisplay === 'expanded' && liveRunIDs.current.has(item.runId))))
       if (!missing.length) return current
       const next = { ...current }
-      for (const item of missing) if (item.kind === 'process') next[item.key] = item.expanded
+      for (const item of missing) if (item.kind === 'process') next[item.key] = item.running ? item.expanded : true
       return next
     })
-  }, [activeRunId, isExecutionActive, isStreaming, listItems])
+  }, [activeRunId, activeTraceDisplay, isExecutionActive, isStreaming, listItems])
 
   const revealAfterContent = Boolean(afterContent) && afterContentScroll === 'reveal-heading'
   const tailFollowActive = (isStreaming || isExecutionActive) && !revealAfterContent
@@ -290,7 +291,11 @@ function MessageListContent(props: MessageListProps) {
     const scroller = resolveMessageScroller()
     if (!scroller || scroller.clientHeight <= 0) { setPositionedKey(initialPositionKey); return }
     let secondFrame = 0
-    const placeAtBottom = () => scrollLock.virtuosoRef.current?.scrollToIndex({ index: 'LAST', align: 'end', behavior: 'auto' })
+    const placeAtBottom = () => {
+      scrollLock.virtuosoRef.current?.scrollToIndex({ index: 'LAST', align: 'end', behavior: 'auto' })
+      const el = resolveMessageScroller()
+      if (el) el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight)
+    }
     placeAtBottom()
     const firstFrame = window.requestAnimationFrame(() => {
       placeAtBottom()
