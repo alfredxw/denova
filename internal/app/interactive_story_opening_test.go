@@ -24,7 +24,7 @@ func TestInteractiveStoryOpeningCatalogKeepsAllCharactersEligible(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	service := &InteractiveAppService{app: &App{workspace: workspace, interactive: store}}
+	service := &App{workspace: workspace, interactive: store}
 	instruction, err := service.InteractiveStoryOpeningInstruction(story.ID, "main")
 	if err != nil {
 		t.Fatal(err)
@@ -48,7 +48,7 @@ func TestInteractiveStoryOpeningResolvesTaggedDefaultBeforeAgentRun(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	service := &InteractiveAppService{app: &App{workspace: workspace, interactive: store}}
+	service := &App{workspace: workspace, interactive: store}
 	instruction, err := service.InteractiveStoryOpeningInstruction(story.ID, "main")
 	if err != nil {
 		t.Fatal(err)

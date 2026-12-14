@@ -71,10 +71,9 @@ func (h platformHost) SuspendStory(ctx context.Context, request platformapp.Susp
 // WithStoryOpening shares native admission with Story starts. The callback may
 // prepare a portable opening but only Commit may mutate the canonical journal.
 func (h platformHost) WithStoryOpening(ctx context.Context, storyID string, action func(platformapp.Opening) error) error {
-	service := h.interactiveService()
-	service.admission.Lock()
-	defer service.admission.Unlock()
-	store := service.store()
+	h.interactiveAdmission.Lock()
+	defer h.interactiveAdmission.Unlock()
+	store := h.interactiveStore()
 	if store == nil {
 		return ErrNoWorkspace
 	}
@@ -84,30 +83,29 @@ func (h platformHost) WithStoryOpening(ctx context.Context, storyID string, acti
 	if active != nil {
 		return platformHostError("DOCUMENT_CONFLICT", "Stop the active Story operation before configuring its opening")
 	}
-	return action(platformOpening{service: service, store: store})
+	return action(platformOpening{app: h.App, store: store})
 }
 
 type platformOpening struct {
-	service *InteractiveAppService
-	store   *interactive.Store
+	app   *App
+	store *interactive.Store
 }
 
 func (o platformOpening) Store() *interactive.Store { return o.store }
 func (o platformOpening) ResolveProtagonist(ctx context.Context, input interactive.StoryProtagonist) (interactive.StoryProtagonist, error) {
-	return o.service.resolveStoryProtagonist(ctx, input)
+	return o.app.resolveStoryProtagonist(ctx, input)
 }
 func (o platformOpening) PrepareUpdate(input interactive.UpdateStoryRequest) (interactive.UpdateStoryRequest, error) {
-	return o.service.withStoryStateSchemaUpdateDefaults(input)
+	return o.app.withStoryStateSchemaUpdateDefaults(input)
 }
 func (o platformOpening) Commit(ctx context.Context, storyID string, request interactive.UpdateStoryRequest) error {
-	fence, err := o.service.drainInteractiveBinding(ctx, storyID, "")
+	fence, err := o.app.drainInteractiveBinding(ctx, storyID, "")
 	if err != nil {
 		return err
 	}
-	a := o.service.app
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if err := fence.validateLocked(a); err != nil {
+	o.app.mu.Lock()
+	defer o.app.mu.Unlock()
+	if err := fence.validateLocked(o.app); err != nil {
 		return err
 	}
 	_, err = o.store.UpdateStory(storyID, request)

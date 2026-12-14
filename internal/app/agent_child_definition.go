@@ -48,7 +48,7 @@ func (a *App) prepareChildDefinition(
 	case agentrun.AgentKindGeneral, agentrun.AgentKindIDE:
 		return finalize(a.AgentChat().PrepareChildDefinition(ctx, binding, request.Child, parentRequest))
 	case agentrun.AgentKindInteractiveStory:
-		cycle, err := a.interactiveService().prepareInteractiveAgentCycle(ctx, interactiveAgentCycleRequest{
+		cycle, err := a.prepareInteractiveAgentCycle(ctx, interactiveAgentCycleRequest{
 			CommandID: parentRequest.CommandID, StoryID: binding.StoryID, BranchID: binding.BranchID,
 			Message: parentRequest.Message, StyleScenes: parentRequest.StyleScenes, Locale: parentRequest.Locale,
 			InputVisibility: parentRequest.InputVisibility,

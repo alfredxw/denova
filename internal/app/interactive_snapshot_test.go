@@ -28,9 +28,9 @@ func TestInteractiveSnapshotKeepsCanonicalStoryWhenAgentProjectionFails(t *testi
 	if err := runtime.Close(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	service := &InteractiveAppService{app: &App{
+	service := &App{
 		workspace: workspace, interactive: store, executionRuntime: runtime,
-	}}
+	}
 
 	snapshot, err := service.InteractiveSnapshot(story.ID, "main")
 	if err != nil {
@@ -45,7 +45,7 @@ func TestInteractiveSnapshotKeepsCanonicalStoryWhenAgentProjectionFails(t *testi
 }
 
 func TestInteractiveProductDefaultsEnableGameAgentPlanning(t *testing.T) {
-	service := &InteractiveAppService{app: &App{}}
+	service := &App{}
 	req, err := service.withStoryCreationDefaults(interactive.CreateStoryRequest{Title: "planning default"})
 	if err != nil {
 		t.Fatal(err)

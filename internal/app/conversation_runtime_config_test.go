@@ -120,10 +120,10 @@ func TestGameRuntimeSwitchAdmissionAndCrashProjection(t *testing.T) {
 	if !view.RuntimeProjectionOK || view.PendingInterruptionID == "" {
 		t.Fatalf("crash is not recoverable: %+v", view)
 	}
-	if _, err := application.interactiveService().resolveInteractiveStart(InteractiveAgentStartRequest{CommandID: "resume", Message: "Continue", StoryID: story.ID, BranchID: "main", ResumeInterruptionID: view.PendingInterruptionID}); err != nil {
+	if _, err := application.resolveInteractiveStart(InteractiveAgentStartRequest{CommandID: "resume", Message: "Continue", StoryID: story.ID, BranchID: "main", ResumeInterruptionID: view.PendingInterruptionID}); err != nil {
 		t.Fatalf("resume admission: %v", err)
 	}
-	cycle, err := application.interactiveService().prepareInteractiveAgentCycle(t.Context(), interactiveAgentCycleRequest{CommandID: "resume", Message: "Continue", StoryID: story.ID, BranchID: "main", ResumeInterruptionID: view.PendingInterruptionID})
+	cycle, err := application.prepareInteractiveAgentCycle(t.Context(), interactiveAgentCycleRequest{CommandID: "resume", Message: "Continue", StoryID: story.ID, BranchID: "main", ResumeInterruptionID: view.PendingInterruptionID})
 	if err != nil {
 		t.Fatal(err)
 	}

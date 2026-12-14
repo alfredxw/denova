@@ -263,9 +263,8 @@ func (a *App) requireForegroundConversationProject(projectID string) error {
 }
 
 func (a *App) interactiveConversationConfig(binding ConversationConfigBinding) (conversationconfig.Snapshot, error) {
-	service := a.interactiveService()
-	service.admission.Lock()
-	defer service.admission.Unlock()
+	a.interactiveAdmission.Lock()
+	defer a.interactiveAdmission.Unlock()
 	if strings.TrimSpace(binding.StoryID) == "" {
 		store, runtimeCfg, err := a.interactiveStoreRuntime()
 		if err != nil {
@@ -285,9 +284,8 @@ func (a *App) interactiveConversationConfig(binding ConversationConfigBinding) (
 }
 
 func (a *App) patchInteractiveConversationConfig(ctx context.Context, binding ConversationConfigBinding, patch conversationconfig.Patch, baseRevision uint64) (conversationconfig.Snapshot, error) {
-	service := a.interactiveService()
-	service.admission.Lock()
-	defer service.admission.Unlock()
+	a.interactiveAdmission.Lock()
+	defer a.interactiveAdmission.Unlock()
 	if strings.TrimSpace(binding.StoryID) == "" {
 		if baseRevision != 0 || patch.CustomAgentID != nil || patch.ApprovalMode != nil {
 			return conversationconfig.Snapshot{}, errors.New("a Game draft only accepts model preferences")

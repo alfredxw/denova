@@ -93,9 +93,10 @@ type App struct {
 	// the workspace: each session keeps its own cwd, so switching books never kills a running command.
 	terminals *terminal.Manager
 
-	agentChatApp       *agentchatapp.Service
-	interactiveApp     *InteractiveAppService
-	loreApp            *loreapp.Service
+	agentChatApp         *agentchatapp.Service
+	interactiveAdmission sync.RWMutex
+	interactiveStarts    apptask.StartRegistry
+	loreApp              *loreapp.Service
 	trajectoryOutcomes *trajectory.OutcomeStore
 	automationApp      *automationapp.Service
 	activityApp        *activityapp.Service
@@ -328,7 +329,7 @@ func (a *App) ensureServices() {
 		if a.automationApp != nil {
 			a.agentChatApp.SetOnRunSettled(a.automationApp.NotifyWorkspaceIdle)
 		}
-		a.interactiveApp = &InteractiveAppService{app: a}
+		a.interactiveStarts = apptask.NewStartRegistry(apptask.StartRegistryOptions{Label: "Game", MaxRecords: maxRememberedInteractiveStarts})
 		if a.automationApp == nil {
 			a.automationApp = automationapp.NewService(automationHost{app: a})
 		}
@@ -403,11 +404,6 @@ func (a *App) ProjectBook() *projectbookapp.Service {
 func (a *App) ProjectFiles() *projectfilesapp.Service {
 	a.ensureServices()
 	return a.projectFiles
-}
-
-func (a *App) interactiveService() *InteractiveAppService {
-	a.ensureServices()
-	return a.interactiveApp
 }
 
 // Lore exposes the cohesive lore application service.

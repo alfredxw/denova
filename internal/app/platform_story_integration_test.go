@@ -151,9 +151,8 @@ func TestPlatformStoryCommandsReplayResumeAndRegenerateWithoutRepeatingInput(t *
 	app := &App{projectRegistry: registry, workspace: workspace, cfg: &config.Config{ProjectID: projectRecord.ID, NovaDir: root}, interactive: store}
 	host := newPlatformTestStoryHost(app)
 	scope := platform.Scope{ProjectID: projectRecord.ID, StoryID: story.ID, InstanceID: "instance-test"}
-	service := app.interactiveService()
 	regenerate := InteractiveAgentStartRequest{CommandID: "platform-instance-test-regenerate", StoryID: story.ID, BranchID: "main", Message: "Open the door", RegenerateFromTurnID: turn.ID}
-	identity, err := service.resolveInteractiveStart(regenerate)
+	identity, err := app.resolveInteractiveStart(regenerate)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -162,7 +161,7 @@ func TestPlatformStoryCommandsReplayResumeAndRegenerateWithoutRepeatingInput(t *
 		t.Fatal(err)
 	}
 	task.RejectStart(context.Canceled)
-	if err := service.starts.remember(identity, task); err != nil {
+	if err := app.interactiveStarts.Remember(apptask.StartRecord{Identity: identity.startIdentity(), Task: task}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := host.Command(ctx, scope, platform.StoryCommand{Kind: platform.StoryRegenerate, CommandID: "regenerate", TurnID: turn.ID}); err != nil {
@@ -181,11 +180,11 @@ func TestPlatformStoryCommandsReplayResumeAndRegenerateWithoutRepeatingInput(t *
 		t.Fatal(err)
 	}
 	resume := InteractiveAgentStartRequest{CommandID: "platform-instance-test-resume", StoryID: story.ID, BranchID: "main", Message: "Continue.", ResumeInterruptionID: interruption.ID}
-	identity, err = service.resolveInteractiveStart(resume)
+	identity, err = app.resolveInteractiveStart(resume)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := service.starts.remember(identity, task); err != nil {
+	if err := app.interactiveStarts.Remember(apptask.StartRecord{Identity: identity.startIdentity(), Task: task}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := host.Command(ctx, scope, platform.StoryCommand{Kind: platform.StoryResume, CommandID: "resume", InterruptionID: interruption.ID}); err != nil {

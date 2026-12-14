@@ -19,7 +19,7 @@ func (a *App) prepareInteractiveProfileCycle(
 	var target interactiveAgentCommandTarget
 	if strings.TrimSpace(request.Options.TaskID) != "" {
 		var err error
-		target, err = a.interactiveService().activeAgentCommandTarget(binding.StoryID, binding.BranchID)
+		target, err = a.activeAgentCommandTarget(binding.StoryID, binding.BranchID)
 		if err != nil {
 			return agentexecution.Cycle{}, err
 		}
@@ -27,7 +27,7 @@ func (a *App) prepareInteractiveProfileCycle(
 			return agentexecution.Cycle{}, ErrAgentContextChanged
 		}
 	}
-	cycle, err := a.interactiveService().prepareInteractiveAgentCycle(ctx, interactiveAgentCycleRequest{
+	cycle, err := a.prepareInteractiveAgentCycle(ctx, interactiveAgentCycleRequest{
 		CommandID: string(request.CommandID),
 		StoryID:   binding.StoryID, BranchID: binding.BranchID,
 		Message: request.Request.Message, StyleScenes: request.Request.StyleScenes,
@@ -46,7 +46,7 @@ func (a *App) prepareInteractiveProfileCycle(
 		if cycle.executionRuntime != target.executionRuntime {
 			return agentexecution.Cycle{}, ErrAgentContextChanged
 		}
-		if err := a.interactiveService().confirmActiveAgentCommandTarget(target); err != nil {
+		if err := a.confirmActiveAgentCommandTarget(target); err != nil {
 			return agentexecution.Cycle{}, err
 		}
 	}
