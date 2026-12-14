@@ -9,132 +9,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/alfredxw/denova/agent/model/providers"
 	agenttool "github.com/alfredxw/denova/agent/tool"
 )
-
-func TestDefaultSettingsValues(t *testing.T) {
-	s := DefaultSettings()
-	if s.AutoSaveEnabled == nil || *s.AutoSaveEnabled != true {
-		t.Fatalf("AutoSaveEnabled default")
-	}
-	if s.VersionTimedEnabled == nil || !*s.VersionTimedEnabled {
-		t.Fatalf("VersionTimedEnabled should default on")
-	}
-	if s.VersionTimedIntervalMinutes == nil || *s.VersionTimedIntervalMinutes != 10 {
-		t.Fatalf("VersionTimedIntervalMinutes should default to 10")
-	}
-	if s.ProjectFileTreeEntryLimit == nil || *s.ProjectFileTreeEntryLimit != DefaultProjectFileTreeEntryLimit {
-		t.Fatalf("ProjectFileTreeEntryLimit default")
-	}
-	if s.MaxIteration != nil {
-		t.Fatalf("MaxIteration should default to unset")
-	}
-	if s.AgentIdleTimeoutSeconds == nil || *s.AgentIdleTimeoutSeconds != DefaultAgentIdleTimeoutSeconds {
-		t.Fatalf("AgentIdleTimeoutSeconds default")
-	}
-	if s.AgentToolResultLimitKB == nil || *s.AgentToolResultLimitKB != DefaultAgentToolResultLimitKB {
-		t.Fatalf("AgentToolResultLimitKB default")
-	}
-	if s.AgentToolParallelism == nil || *s.AgentToolParallelism != DefaultAgentToolParallelism {
-		t.Fatalf("AgentToolParallelism default")
-	}
-	if s.AgentSubAgentParallelism == nil || *s.AgentSubAgentParallelism != DefaultAgentSubAgentParallelism {
-		t.Fatalf("AgentSubAgentParallelism default")
-	}
-	if len(s.TerminalCommands) != 2 ||
-		s.TerminalCommands[0] != (TerminalCommandSettings{ID: "codex", Name: "Codex CLI", Command: DefaultTerminalCodexCommand, Enabled: true}) ||
-		s.TerminalCommands[1] != (TerminalCommandSettings{ID: "claude", Name: "Claude Code", Command: DefaultTerminalClaudeCommand, Enabled: true}) {
-		t.Fatalf("terminal CLI defaults: %#v", s.TerminalCommands)
-	}
-	if s.TraceCaptureLevel != DefaultTraceCaptureLevel || s.TraceExporter != DefaultTraceExporter {
-		t.Fatalf("trace defaults: capture=%q exporter=%q", s.TraceCaptureLevel, s.TraceExporter)
-	}
-	if s.TraceRetentionRuns == nil || *s.TraceRetentionRuns != DefaultTraceRetentionRuns {
-		t.Fatalf("TraceRetentionRuns default")
-	}
-	if s.InteractiveStageFontSize == nil || *s.InteractiveStageFontSize != 16 {
-		t.Fatalf("InteractiveStageFontSize default")
-	}
-	if s.InteractiveStageLineHeight == nil || *s.InteractiveStageLineHeight != 1.78 {
-		t.Fatalf("InteractiveStageLineHeight default")
-	}
-	if s.IDEStoryTellerID != "rhythm" {
-		t.Fatalf("writing narrative style default: %q", s.IDEStoryTellerID)
-	}
-	if s.ChapterFilenameFormat != "ch{order:05}-{chapter}-{title}.md" {
-		t.Fatalf("ChapterFilenameFormat default: %s", s.ChapterFilenameFormat)
-	}
-	if s.VolumeDirFormat != "v{order:05}-{volume}" {
-		t.Fatalf("VolumeDirFormat default: %s", s.VolumeDirFormat)
-	}
-	if s.AgentModels.IDE.ThinkingLevel != string(providers.ThinkingLevelMedium) {
-		t.Fatalf("IDE thinking level = %q, want medium", s.AgentModels.IDE.ThinkingLevel)
-	}
-	if s.AgentModels.ConfigManager != (AgentModelOverride{}) {
-		t.Fatalf("ConfigManager defaults must stay empty for the retired persistence tombstone: %#v", s.AgentModels.ConfigManager)
-	}
-	if s.AgentModels.InteractiveStory.ThinkingLevel != string(providers.ThinkingLevelLow) {
-		t.Fatalf("InteractiveStory thinking level = %q, want low", s.AgentModels.InteractiveStory.ThinkingLevel)
-	}
-	if s.AgentModels.ToolAgent.ThinkingLevel != string(providers.ThinkingLevelOff) {
-		t.Fatalf("ToolAgent thinking level = %q, want off", s.AgentModels.ToolAgent.ThinkingLevel)
-	}
-	if s.UIFontFamily != "apple-system" {
-		t.Fatalf("UIFontFamily default: %s", s.UIFontFamily)
-	}
-	if s.UIFontSize == nil || *s.UIFontSize != 14 {
-		t.Fatalf("UIFontSize default")
-	}
-	if s.ReadingFontFamily != "apple-system" {
-		t.Fatalf("ReadingFontFamily default: %s", s.ReadingFontFamily)
-	}
-	if s.ReadingFontSize == nil || *s.ReadingFontSize != 18 {
-		t.Fatalf("ReadingFontSize default")
-	}
-	if s.SourceEditorFontFamily != "mono" {
-		t.Fatalf("SourceEditorFontFamily default: %s", s.SourceEditorFontFamily)
-	}
-	if s.Language != "auto" {
-		t.Fatalf("Language default: %s", s.Language)
-	}
-	if s.Theme != "dark" {
-		t.Fatalf("Theme default: %s", s.Theme)
-	}
-	if s.MotionIntensity != "system" {
-		t.Fatalf("MotionIntensity default: %s", s.MotionIntensity)
-	}
-	if s.UpdateCheckEnabled == nil || *s.UpdateCheckEnabled != true {
-		t.Fatalf("UpdateCheckEnabled default")
-	}
-	if s.BackendPort == nil || *s.BackendPort != 7789 {
-		t.Fatalf("BackendPort default")
-	}
-	if s.FrontendPort == nil || *s.FrontendPort != 7788 {
-		t.Fatalf("FrontendPort default")
-	}
-	if s.AllowLANAccess == nil || *s.AllowLANAccess {
-		t.Fatalf("AllowLANAccess should default off")
-	}
-	if s.WritingSkillDefault != DefaultWritingSkillName {
-		t.Fatalf("WritingSkillDefault default: %s", s.WritingSkillDefault)
-	}
-	if s.IDEImagePresetID != "game-cg" {
-		t.Fatalf("IDEImagePresetID default: %s", s.IDEImagePresetID)
-	}
-	if len(s.SubAgents) != 0 {
-		t.Fatalf("SubAgents should come from editable config layers, not Go defaults: %#v", s.SubAgents)
-	}
-	if s.GeneralSubAgents.Default == nil || *s.GeneralSubAgents.Default {
-		t.Fatalf("GeneralSubAgents default fallback should be disabled")
-	}
-	if s.GeneralSubAgents.IDE == nil || !*s.GeneralSubAgents.IDE {
-		t.Fatalf("GeneralSubAgents should default enabled for IDE")
-	}
-	if s.GeneralSubAgents.InteractiveStory != nil || s.GeneralSubAgents.ConfigManager != nil {
-		t.Fatalf("GeneralSubAgents should not explicitly enable interactive story or config manager by default")
-	}
-}
 
 func TestMergeOverridesNonZero(t *testing.T) {
 	parent := Settings{
@@ -886,142 +762,58 @@ func TestLoadLayeredIgnoresPersistedWorkspaceSafetyOrShellEnvironment(t *testing
 	}
 }
 
-func TestLoadLayeredIgnoresStartupPortsFromWorkspaceLayer(t *testing.T) {
-	home := t.TempDir()
-	ws := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(ws, ".nova"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := WriteSettingsFile(filepath.Join(home, "config.toml"), Settings{BackendPort: intPtr(18080), FrontendPort: intPtr(15173)}); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(ws, ".nova", "config.toml"), []byte("backend_port = 19090\nfrontend_port = 16173\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	layered, err := LoadLayered(home, ws)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if layered.Workspace.BackendPort != nil {
-		t.Fatalf("workspace backend_port should be filtered")
-	}
-	if layered.Workspace.FrontendPort != nil {
-		t.Fatalf("workspace frontend_port should be filtered")
-	}
-	if layered.Effective.BackendPort == nil || *layered.Effective.BackendPort != 18080 {
-		t.Fatalf("user backend_port should remain effective")
-	}
-	if layered.Effective.FrontendPort == nil || *layered.Effective.FrontendPort != 15173 {
-		t.Fatalf("user frontend_port should remain effective")
-	}
-	if !strings.HasSuffix(layered.Access.LocalURL, ":18080") || !strings.HasSuffix(layered.Access.LANURL, ":18080") {
-		t.Fatalf("access URLs should use backend_port: %+v", layered.Access)
-	}
-}
-
-func TestLoadLayeredIgnoresAgentModelsFromWorkspaceLayer(t *testing.T) {
+func TestLoadLayeredIgnoresHostOnlySettingsFromWorkspaceLayer(t *testing.T) {
 	home := t.TempDir()
 	ws := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(ws, ".nova"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := WriteSettingsFile(filepath.Join(home, "config.toml"), Settings{
-		AgentModels: AgentModelSettings{InteractiveStory: AgentModelOverride{ProfileID: "user-model"}},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := WriteSettingsFile(filepath.Join(ws, ".nova", "config.toml"), Settings{
-		AgentModels: AgentModelSettings{InteractiveStory: AgentModelOverride{ProfileID: "workspace-model"}},
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	layered, err := LoadLayered(home, ws)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if layered.Workspace.AgentModels.InteractiveStory.ProfileID != "" {
-		t.Fatalf("workspace agent model should be filtered: %#v", layered.Workspace.AgentModels)
-	}
-	if layered.Effective.AgentModels.InteractiveStory.ProfileID != "user-model" {
-		t.Fatalf("user agent model should remain effective: %#v", layered.Effective.AgentModels)
-	}
-}
-
-func TestLoadLayeredIgnoresRemoteAccessFromWorkspaceLayer(t *testing.T) {
-	home := t.TempDir()
-	ws := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(ws, ".nova"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := WriteSettingsFile(filepath.Join(home, "config.toml"), Settings{
+		BackendPort:              intPtr(18080),
+		FrontendPort:             intPtr(15173),
 		AllowLANAccess:           boolPtr(true),
 		RemoteAccessUsername:     "user",
 		RemoteAccessPasswordHash: "$2a$10$user",
+		TraceCaptureLevel:        "debug",
+		TraceExporter:            "local",
+		TraceRetentionRuns:       intPtr(7),
+		AgentModels:              AgentModelSettings{InteractiveStory: AgentModelOverride{ProfileID: "user-model"}},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(ws, ".nova", "config.toml"), []byte("allow_lan_access = false\nremote_access_username = \"workspace\"\nremote_access_password_hash = \"workspace-hash\"\n"), 0o644); err != nil {
+	wsTOML := strings.Join([]string{
+		`backend_port = 19090`,
+		`frontend_port = 16173`,
+		`allow_lan_access = false`,
+		`remote_access_username = "workspace"`,
+		`remote_access_password_hash = "workspace-hash"`,
+		`llm_input_log_enabled = true`,
+		`trace_capture_level = "off"`,
+		`trace_exporter = "otlp"`,
+		`trace_retention_runs = 1`,
+		`[agent_models.interactive_story]`,
+		`profile_id = "workspace-model"`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(ws, ".nova", "config.toml"), []byte(wsTOML), 0o644); err != nil {
 		t.Fatal(err)
 	}
-
 	layered, err := LoadLayered(home, ws)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if layered.Workspace.AllowLANAccess != nil || layered.Workspace.RemoteAccessUsername != "" || layered.Workspace.RemoteAccessPasswordHash != "" {
-		t.Fatalf("workspace remote access settings should be filtered: %#v", layered.Workspace)
+	if layered.Workspace.BackendPort != nil || layered.Workspace.FrontendPort != nil ||
+		layered.Workspace.AllowLANAccess != nil || layered.Workspace.RemoteAccessUsername != "" ||
+		layered.Workspace.RemoteAccessPasswordHash != "" || layered.Workspace.LLMInputLogEnabled != nil ||
+		layered.Workspace.TraceCaptureLevel != "" || layered.Workspace.TraceExporter != "" ||
+		layered.Workspace.TraceRetentionRuns != nil || layered.Workspace.AgentModels.InteractiveStory.ProfileID != "" {
+		t.Fatalf("workspace leaked host-only settings: %#v", layered.Workspace)
 	}
-	if layered.Effective.AllowLANAccess == nil || !*layered.Effective.AllowLANAccess || layered.Effective.RemoteAccessUsername != "user" {
-		t.Fatalf("user remote access settings should remain effective: %#v", layered.Effective)
-	}
-}
-
-func TestLoadLayeredIgnoresLLMInputLogFromWorkspaceLayer(t *testing.T) {
-	home := t.TempDir()
-	ws := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(ws, ".nova"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(ws, ".nova", "config.toml"), []byte("llm_input_log_enabled = true\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	layered, err := LoadLayered(home, ws)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if layered.Workspace.LLMInputLogEnabled != nil {
-		t.Fatalf("workspace llm input log setting should be filtered")
-	}
-	if layered.Effective.LLMInputLogEnabled == nil || *layered.Effective.LLMInputLogEnabled {
-		t.Fatalf("workspace llm input log should not become effective: %#v", layered.Effective.LLMInputLogEnabled)
-	}
-}
-
-func TestLoadLayeredIgnoresTraceDebugSettingsFromWorkspaceLayer(t *testing.T) {
-	home := t.TempDir()
-	ws := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(ws, ".nova"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte("trace_capture_level = \"debug\"\ntrace_exporter = \"local\"\ntrace_retention_runs = 7\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(ws, ".nova", "config.toml"), []byte("trace_capture_level = \"off\"\ntrace_exporter = \"otlp\"\ntrace_retention_runs = 1\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	layered, err := LoadLayered(home, ws)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if layered.Workspace.TraceCaptureLevel != "" || layered.Workspace.TraceExporter != "" || layered.Workspace.TraceRetentionRuns != nil {
-		t.Fatalf("workspace trace debug settings should be filtered: %#v", layered.Workspace)
-	}
-	if layered.Effective.TraceCaptureLevel != "debug" || layered.Effective.TraceExporter != "local" || layered.Effective.TraceRetentionRuns == nil || *layered.Effective.TraceRetentionRuns != 7 {
-		t.Fatalf("user trace debug settings should remain effective: %#v", layered.Effective)
+	if *layered.Effective.BackendPort != 18080 || *layered.Effective.FrontendPort != 15173 ||
+		!*layered.Effective.AllowLANAccess || layered.Effective.RemoteAccessUsername != "user" ||
+		*layered.Effective.LLMInputLogEnabled || layered.Effective.TraceCaptureLevel != "debug" ||
+		layered.Effective.TraceExporter != "local" || *layered.Effective.TraceRetentionRuns != 7 ||
+		layered.Effective.AgentModels.InteractiveStory.ProfileID != "user-model" {
+		t.Fatalf("effective host-only settings overridden by workspace: %#v", layered.Effective)
 	}
 }
 

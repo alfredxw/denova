@@ -1,8 +1,9 @@
 package agentrun
 
 import (
-	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -29,28 +30,26 @@ var (
 	modelInputLogSeq     atomic.Uint64
 	modelInputLogMu      sync.Mutex
 	modelInputLogPath    = filepath.Join("log", "llm-inputs.jsonl")
-	modelInputLogJobs    chan modelInputLogJob
-	modelInputLogOnce    sync.Once
-	modelInputLogWG      sync.WaitGroup
 )
 
-const (
-	modelInputLogMaxLines  = 10
-	modelInputLogQueueSize = 32
-)
+const modelInputLogMaxLines = 10
 
 type modelInputLogOptions struct {
-	CallID         string
-	RunID          string
-	SpanID         string
-	CacheScope     string
-	SystemSections []modelInputLogSystemSectionFingerprint
-	AgentKind      string
-	Source         string
-	Mode           string
-	Config         providers.ModelConfig
-	Messages       []*agentschema.Message
-	Tools          []*agentschema.ToolInfo
+	CallID    string
+	RunID     string
+	SpanID    string
+	AgentKind string
+	Source    string
+	Mode      string
+	Config    providers.ModelConfig
+	Messages  []*agentschema.Message
+	Tools     []*agentschema.ToolInfo
+}
+
+type modelInputLogCache struct {
+	MessageFingerprint      string `json:"message_fingerprint,omitempty"`
+	SystemPromptFingerprint string `json:"system_prompt_fingerprint,omitempty"`
+	ToolSchemaFingerprint   string `json:"tool_schema_fingerprint,omitempty"`
 }
 
 type modelInputLogRecord struct {
@@ -62,62 +61,12 @@ type modelInputLogRecord struct {
 	AgentKind    string                   `json:"agent_kind,omitempty"`
 	Source       string                   `json:"source,omitempty"`
 	Mode         string                   `json:"mode,omitempty"`
-	ProviderID   string                   `json:"provider_request_id,omitempty"`
 	ModelConfig  modelInputLogModelConfig `json:"model_config"`
 	MessageCount int                      `json:"message_count"`
 	ToolCount    int                      `json:"tool_count"`
 	Cache        modelInputLogCache       `json:"cache_attribution"`
 	Messages     []*agentschema.Message   `json:"messages"`
 	Tools        []modelInputLogTool      `json:"tools,omitempty"`
-}
-
-type modelInputLogInputJob struct {
-	Timestamp      string
-	CallID         string
-	RunID          string
-	SpanID         string
-	CacheScope     string
-	SystemSections []modelInputLogSystemSectionFingerprint
-	AgentKind      string
-	Source         string
-	Mode           string
-	Config         providers.ModelConfig
-	MessageCount   int
-	ToolCount      int
-	Messages       []*agentschema.Message
-	Tools          []*agentschema.ToolInfo
-}
-
-type modelInputLogProviderRequestIDRecord struct {
-	Type       string `json:"type"`
-	Timestamp  string `json:"timestamp"`
-	CallID     string `json:"call_id"`
-	AgentKind  string `json:"agent_kind,omitempty"`
-	Source     string `json:"source,omitempty"`
-	Mode       string `json:"mode,omitempty"`
-	RunID      string `json:"run_id,omitempty"`
-	CallIndex  int    `json:"call_index,omitempty"`
-	Model      string `json:"model,omitempty"`
-	ProviderID string `json:"provider_request_id"`
-}
-
-type modelInputLogCacheResultRecord struct {
-	Type                  string  `json:"type"`
-	Timestamp             string  `json:"timestamp"`
-	CallID                string  `json:"call_id"`
-	RunID                 string  `json:"run_id,omitempty"`
-	PromptTokens          int     `json:"prompt_tokens"`
-	CacheReadTokens       int     `json:"cache_read_tokens"`
-	CacheWriteTokens      int     `json:"cache_write_tokens,omitempty"`
-	UncachedPromptTokens  int     `json:"uncached_prompt_tokens"`
-	CacheReadRatio        float64 `json:"cache_read_ratio"`
-	CacheWriteTokensKnown bool    `json:"cache_write_tokens_known"`
-}
-
-type modelInputLogJob struct {
-	input             *modelInputLogInputJob
-	providerRequestID *modelInputLogProviderRequestIDRecord
-	cacheResult       *modelInputLogCacheResultRecord
 }
 
 type modelInputLogModelConfig struct {
@@ -139,15 +88,36 @@ type modelInputLogTool struct {
 	ParametersError string         `json:"parameters_error,omitempty"`
 }
 
-// SetModelInputLoggingEnabled controls full model input logging.
-// Enable it only for developer starts because records include complete model-visible content.
+// SetModelInputLoggingEnabled controls full dev-mode model input logging.
 func SetModelInputLoggingEnabled(enabled bool) {
 	modelInputLogEnabled.Store(enabled)
 }
 
 func newModelInputCallID() string {
-	callSeq := modelInputLogSeq.Add(1)
-	return fmt.Sprintf("llm-%d", callSeq)
+	return fmt.Sprintf("llm-%d", modelInputLogSeq.Add(1))
+}
+
+func modelInputLogFingerprint(value any) string {
+	data, err := json.Marshal(value)
+	if err != nil || len(data) == 0 {
+		return ""
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:8])
+}
+
+func modelInputLogCacheAttribution(messages []*agentschema.Message, tools []modelInputLogTool) modelInputLogCache {
+	var system []*agentschema.Message
+	for _, msg := range messages {
+		if msg != nil && msg.Role == agentschema.System {
+			system = append(system, msg)
+		}
+	}
+	return modelInputLogCache{
+		MessageFingerprint:      modelInputLogFingerprint(messages),
+		SystemPromptFingerprint: modelInputLogFingerprint(system),
+		ToolSchemaFingerprint:   modelInputLogFingerprint(tools),
+	}
 }
 
 func logFullModelInput(opts modelInputLogOptions) string {
@@ -158,34 +128,33 @@ func logFullModelInput(opts modelInputLogOptions) string {
 	if callID == "" {
 		callID = newModelInputCallID()
 	}
-
-	input := modelInputLogInputJob{
-		Timestamp:      time.Now().UTC().Format(time.RFC3339Nano),
-		CallID:         callID,
-		RunID:          strings.TrimSpace(opts.RunID),
-		SpanID:         strings.TrimSpace(opts.SpanID),
-		CacheScope:     strings.TrimSpace(opts.CacheScope),
-		AgentKind:      opts.AgentKind,
-		Source:         opts.Source,
-		Mode:           opts.Mode,
-		Config:         opts.Config,
-		MessageCount:   len(opts.Messages),
-		ToolCount:      len(opts.Tools),
-		Messages:       append([]*agentschema.Message(nil), opts.Messages...),
-		Tools:          cloneToolInfos(opts.Tools),
-		SystemSections: append([]modelInputLogSystemSectionFingerprint(nil), opts.SystemSections...),
+	tools := modelInputLogTools(opts.Tools)
+	record := modelInputLogRecord{
+		Type:         "model_input",
+		Timestamp:    time.Now().UTC().Format(time.RFC3339Nano),
+		CallID:       callID,
+		RunID:        strings.TrimSpace(opts.RunID),
+		SpanID:       strings.TrimSpace(opts.SpanID),
+		AgentKind:    strings.TrimSpace(opts.AgentKind),
+		Source:       strings.TrimSpace(opts.Source),
+		Mode:         strings.TrimSpace(opts.Mode),
+		ModelConfig:  modelInputLogConfig(opts.Config),
+		MessageCount: len(opts.Messages),
+		ToolCount:    len(opts.Tools),
+		Cache:        modelInputLogCacheAttribution(opts.Messages, tools),
+		Messages:     opts.Messages,
+		Tools:        tools,
 	}
-
-	if !enqueueModelInputLogJob(modelInputLogJob{input: &input}) {
-		slog.InfoContext(context.Background(), fmt.Sprintf("[llm-input-log] dropped agent=%s source=%s mode=%s call_id=%s reason=queue_full", opts.AgentKind, opts.Source, opts.Mode, callID))
+	payload, err := json.Marshal(record)
+	if err != nil {
+		slog.Warn("[llm-input-log] marshal failed", "call_id", callID, "error", err)
 		return ""
 	}
-	slog.InfoContext(context.Background(), fmt.Sprintf("[llm-input-log] queued agent=%s source=%s mode=%s call_id=%s path=%s messages=%d tools=%d", opts.AgentKind, opts.Source, opts.Mode, callID, modelInputLogPath, input.MessageCount, input.ToolCount))
+	if err := appendModelInputLog(append(payload, '\n')); err != nil {
+		slog.Warn("[llm-input-log] write failed", "call_id", callID, "error", err)
+		return ""
+	}
 	return callID
-}
-
-func logModelProviderRequestID(agentKind, source, mode, modelName, runID string, callIndex int, msg *agentschema.Message) string {
-	return logModelProviderRequestIDForCall("", agentKind, source, mode, modelName, runID, callIndex, msg)
 }
 
 func logModelProviderRequestIDForCall(callID, agentKind, source, mode, modelName, runID string, callIndex int, msg *agentschema.Message) string {
@@ -195,23 +164,14 @@ func logModelProviderRequestIDForCall(callID, agentKind, source, mode, modelName
 	}
 	slog.InfoContext(context.Background(), fmt.Sprintf(
 		"[model-response] provider_request_id=%s agent=%s source=%s mode=%s model=%q run_id=%s call_index=%d",
-		requestID,
-		strings.TrimSpace(agentKind),
-		strings.TrimSpace(source),
-		strings.TrimSpace(mode),
-		strings.TrimSpace(modelName),
-		strings.TrimSpace(runID),
-		callIndex,
+		requestID, strings.TrimSpace(agentKind), strings.TrimSpace(source), strings.TrimSpace(mode),
+		strings.TrimSpace(modelName), strings.TrimSpace(runID), callIndex,
 	))
-	attachProviderRequestIDToModelInputLog(callID, agentKind, source, mode, modelName, runID, callIndex, requestID)
 	return requestID
 }
 
 func providerRequestIDFromMessage(msg *agentschema.Message) string {
-	if msg == nil {
-		return ""
-	}
-	if msg.Extra == nil {
+	if msg == nil || msg.Extra == nil {
 		return ""
 	}
 	if requestID, ok := msg.Extra["openai-request-id"].(string); ok {
@@ -223,247 +183,26 @@ func providerRequestIDFromMessage(msg *agentschema.Message) string {
 func appendModelInputLog(payload []byte) error {
 	modelInputLogMu.Lock()
 	defer modelInputLogMu.Unlock()
-
-	dir := filepath.Dir(modelInputLogPath)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(modelInputLogPath), 0o755); err != nil {
 		return err
 	}
-	if err := os.Chmod(dir, 0o700); err != nil {
-		return err
-	}
-	if len(payload) == 0 || payload[len(payload)-1] != '\n' {
-		payload = append(append([]byte(nil), payload...), '\n')
-	}
-	previous, err := readLastModelInputLogLines(modelInputLogPath, modelInputLogMaxLines-1)
-	if err != nil {
-		return err
-	}
-	tmpPath := modelInputLogPath + ".tmp"
-	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-	if err != nil {
-		return err
-	}
-	if err := f.Chmod(0o600); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if len(previous) > 0 {
-		if _, err := f.Write(previous); err != nil {
-			_ = f.Close()
-			_ = os.Remove(tmpPath)
-			return err
-		}
-	}
-	if _, err := f.Write(payload); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := os.Rename(tmpPath, modelInputLogPath); err != nil {
-		return err
-	}
-	return os.Chmod(modelInputLogPath, 0o600)
-}
-
-func enqueueModelInputLogJob(job modelInputLogJob) bool {
-	modelInputLogOnce.Do(func() {
-		modelInputLogJobs = make(chan modelInputLogJob, modelInputLogQueueSize)
-		go runModelInputLogWorker(modelInputLogJobs)
-	})
-	modelInputLogWG.Add(1)
-	select {
-	case modelInputLogJobs <- job:
-		return true
-	default:
-		modelInputLogWG.Done()
-		return false
-	}
-}
-
-func runModelInputLogWorker(jobs <-chan modelInputLogJob) {
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			slog.ErrorContext(context.Background(), "[llm-input-log] worker panic recovered error_class=panic")
-		}
-	}()
-	for job := range jobs {
-		func() {
-			defer modelInputLogWG.Done()
-			defer func() {
-				if recovered := recover(); recovered != nil {
-					slog.ErrorContext(context.Background(), "[llm-input-log] job panic recovered error_class=panic")
-				}
-			}()
-			if err := writeModelInputLogJob(job); err != nil {
-				slog.ErrorContext(context.Background(), fmt.Sprintf("[llm-input-log] write failed path=%s error_class=%s", modelInputLogPath, ErrorClass(err.Error())))
+	var lines [][]byte
+	if existing, err := os.ReadFile(modelInputLogPath); err == nil {
+		for _, line := range strings.Split(strings.TrimRight(string(existing), "\n"), "\n") {
+			if line != "" {
+				lines = append(lines, []byte(line+"\n"))
 			}
-		}()
-	}
-}
-
-func writeModelInputLogJob(job modelInputLogJob) error {
-	switch {
-	case job.input != nil:
-		input := job.input
-		tools := modelInputLogTools(input.Tools)
-		record := modelInputLogRecord{
-			Type:         "llm_input",
-			Timestamp:    input.Timestamp,
-			CallID:       input.CallID,
-			RunID:        input.RunID,
-			SpanID:       input.SpanID,
-			AgentKind:    input.AgentKind,
-			Source:       input.Source,
-			Mode:         input.Mode,
-			ModelConfig:  modelInputLogConfig(input.Config),
-			MessageCount: input.MessageCount,
-			ToolCount:    input.ToolCount,
-			Cache:        modelInputLogCacheObservation(input.CallID, input.CacheScope, input.Config, input.Messages, tools, input.SystemSections),
-			Messages:     input.Messages,
-			Tools:        tools,
-		}
-		payload, err := marshalModelInputLogRecord(record)
-		if err != nil {
-			return err
-		}
-		return appendModelInputLog(payload)
-	case job.providerRequestID != nil:
-		payload, err := marshalModelInputLogProviderRequestIDRecord(*job.providerRequestID)
-		if err != nil {
-			return err
-		}
-		return appendModelInputLog(payload)
-	case job.cacheResult != nil:
-		payload, err := marshalModelInputLogCacheResultRecord(*job.cacheResult)
-		if err != nil {
-			return err
-		}
-		return appendModelInputLog(payload)
-	default:
-		return nil
-	}
-}
-
-func attachProviderRequestIDToModelInputLog(callID, agentKind, source, mode, modelName, runID string, callIndex int, requestID string) {
-	requestID = strings.TrimSpace(requestID)
-	if requestID == "" || !modelInputLogEnabled.Load() {
-		return
-	}
-	callID = strings.TrimSpace(callID)
-	if callID == "" {
-		return
-	}
-	record := &modelInputLogProviderRequestIDRecord{
-		Type:       "llm_provider_request_id",
-		Timestamp:  time.Now().UTC().Format(time.RFC3339Nano),
-		CallID:     callID,
-		AgentKind:  strings.TrimSpace(agentKind),
-		Source:     strings.TrimSpace(source),
-		Mode:       strings.TrimSpace(mode),
-		RunID:      strings.TrimSpace(runID),
-		CallIndex:  callIndex,
-		Model:      strings.TrimSpace(modelName),
-		ProviderID: requestID,
-	}
-	if !enqueueModelInputLogJob(modelInputLogJob{providerRequestID: record}) {
-		slog.InfoContext(context.Background(), fmt.Sprintf("[llm-input-log] provider_request_id dropped call_id=%s reason=queue_full", callID))
-	}
-}
-
-func marshalModelInputLogRecord(record modelInputLogRecord) ([]byte, error) {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(record); err != nil {
-		return nil, err
-	}
-	return bytes.TrimRight(buf.Bytes(), "\n"), nil
-}
-
-func marshalModelInputLogProviderRequestIDRecord(record modelInputLogProviderRequestIDRecord) ([]byte, error) {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(record); err != nil {
-		return nil, err
-	}
-	return bytes.TrimRight(buf.Bytes(), "\n"), nil
-}
-
-func marshalModelInputLogCacheResultRecord(record modelInputLogCacheResultRecord) ([]byte, error) {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(record); err != nil {
-		return nil, err
-	}
-	return bytes.TrimRight(buf.Bytes(), "\n"), nil
-}
-
-func readLastModelInputLogLines(path string, maxLines int) ([]byte, error) {
-	if maxLines <= 0 {
-		return nil, nil
-	}
-	f, err := os.Open(path)
-	if os.IsNotExist(err) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-
-	info, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	size := info.Size()
-	if size <= 0 {
-		return nil, nil
-	}
-
-	const chunkSize int64 = 64 * 1024
-	offset := size
-	var data []byte
-	for offset > 0 && bytes.Count(data, []byte{'\n'}) <= maxLines {
-		readSize := chunkSize
-		if offset < readSize {
-			readSize = offset
-		}
-		offset -= readSize
-		chunk := make([]byte, readSize)
-		if _, err := f.ReadAt(chunk, offset); err != nil {
-			return nil, err
-		}
-		data = append(chunk, data...)
-	}
-	return lastModelInputLogLines(data, maxLines), nil
-}
-
-func lastModelInputLogLines(data []byte, maxLines int) []byte {
-	if maxLines <= 0 || len(data) == 0 {
-		return nil
-	}
-	searchEnd := len(data)
-	if data[searchEnd-1] == '\n' {
-		searchEnd--
-	}
-	seen := 0
-	for i := searchEnd - 1; i >= 0; i-- {
-		if data[i] != '\n' {
-			continue
-		}
-		seen++
-		if seen == maxLines {
-			return data[i+1:]
 		}
 	}
-	return data
+	lines = append(lines, payload)
+	if len(lines) > modelInputLogMaxLines {
+		lines = lines[len(lines)-modelInputLogMaxLines:]
+	}
+	var out strings.Builder
+	for _, line := range lines {
+		out.Write(line)
+	}
+	return os.WriteFile(modelInputLogPath, []byte(out.String()), 0o600)
 }
 
 func modelInputLogConfig(cfg providers.ModelConfig) modelInputLogModelConfig {
@@ -488,14 +227,9 @@ func modelInputLogTools(tools []*agentschema.ToolInfo) []modelInputLogTool {
 		if tool == nil {
 			continue
 		}
-		item := modelInputLogTool{
-			Name:        tool.Name,
-			Description: tool.Desc,
-			Extra:       tool.Extra,
-		}
+		item := modelInputLogTool{Name: tool.Name, Description: tool.Desc, Extra: tool.Extra}
 		if tool.ParamsOneOf != nil {
-			parameters, err := tool.ParamsOneOf.ToJSONSchema()
-			if err != nil {
+			if parameters, err := tool.ParamsOneOf.ToJSONSchema(); err != nil {
 				item.ParametersError = err.Error()
 			} else {
 				item.Parameters = parameters
@@ -512,28 +246,29 @@ type modelInputLoggingMiddleware struct {
 	config                providers.ModelConfig
 	contextWindowTokens   int
 	providerInputMaxBytes int
-	systemSections        []modelInputLogSystemSectionFingerprint
 }
 
-// NewModelInputLoggingMiddleware creates the single provider boundary that
-// validates, traces, and optionally logs the exact model request.
-func NewModelInputLoggingMiddleware(agentKind string, cfg providers.ModelConfig, contextWindowTokens, providerInputMaxBytes int, composition prompts.SystemPromptComposition) agentmiddleware.Middleware {
+// NewModelInputLoggingMiddleware creates the provider boundary that validates,
+// traces, and optionally logs the model request.
+func NewModelInputLoggingMiddleware(agentKind string, cfg providers.ModelConfig, contextWindowTokens, providerInputMaxBytes int, _ prompts.SystemPromptComposition) agentmiddleware.Middleware {
 	return &modelInputLoggingMiddleware{
 		BaseMiddleware: &agentmiddleware.BaseMiddleware{}, agentKind: agentKind, config: cfg,
 		contextWindowTokens: contextWindowTokens, providerInputMaxBytes: providerInputMaxBytes,
-		systemSections: modelInputLogSystemSections(composition),
 	}
 }
 
-func (m *modelInputLoggingMiddleware) WrapModel(ctx context.Context, wrapped agentmodel.BaseChatModel, mc *agentmiddleware.ModelContext) (agentmodel.BaseChatModel, error) {
+func (m *modelInputLoggingMiddleware) WrapModel(_ context.Context, wrapped agentmodel.BaseChatModel, mc *agentmiddleware.ModelContext) (agentmodel.BaseChatModel, error) {
+	var tools []*agentschema.ToolInfo
+	if mc != nil && len(mc.Tools) > 0 {
+		tools = cloneToolInfos(mc.Tools)
+	}
 	return &modelInputLoggingChatModel{
 		inner:                 wrapped,
 		agentKind:             m.agentKind,
 		config:                m.config,
-		tools:                 modelInputToolsFromContext(mc),
+		tools:                 tools,
 		contextWindowTokens:   m.contextWindowTokens,
 		providerInputMaxBytes: m.providerInputMaxBytes,
-		systemSections:        append([]modelInputLogSystemSectionFingerprint(nil), m.systemSections...),
 	}, nil
 }
 
@@ -544,7 +279,6 @@ type modelInputLoggingChatModel struct {
 	tools                 []*agentschema.ToolInfo
 	contextWindowTokens   int
 	providerInputMaxBytes int
-	systemSections        []modelInputLogSystemSectionFingerprint
 }
 
 func (m *modelInputLoggingChatModel) InputEstimator() agentmodel.InputEstimator {
@@ -555,7 +289,6 @@ func (m *modelInputLoggingChatModel) Generate(ctx context.Context, input []*agen
 	if err := modelio.ValidateInput(m.agentKind, m.config, input, m.tools, m.providerInputMaxBytes, m.contextWindowTokens); err != nil {
 		return nil, err
 	}
-	ctx = contextWithModelInputSystemSections(ctx, m.systemSections)
 	source := modelio.TraceSource(ctx)
 	span, callID, spanCtx := BeginLLMCallTrace(ctx, m.agentKind, source, "generate", m.config, input, m.tools, false)
 	msg, err := m.inner.Generate(spanCtx, input, stableToolModelOptions(opts, m.tools)...)
@@ -567,7 +300,6 @@ func (m *modelInputLoggingChatModel) Stream(ctx context.Context, input []*agents
 	if err := modelio.ValidateInput(m.agentKind, m.config, input, m.tools, m.providerInputMaxBytes, m.contextWindowTokens); err != nil {
 		return nil, err
 	}
-	ctx = contextWithModelInputSystemSections(ctx, m.systemSections)
 	source := modelio.TraceSource(ctx)
 	span, callID, spanCtx := BeginLLMCallTrace(ctx, m.agentKind, source, "stream", m.config, input, m.tools, true)
 	started := time.Now()
@@ -600,13 +332,6 @@ func (m *modelInputLoggingChatModel) Stream(ctx context.Context, input []*agents
 	})), nil
 }
 
-func modelInputToolsFromContext(mc *agentmiddleware.ModelContext) []*agentschema.ToolInfo {
-	if mc == nil || len(mc.Tools) == 0 {
-		return nil
-	}
-	return cloneToolInfos(mc.Tools)
-}
-
 func stableToolModelOptions(opts []agentmodel.ModelOption, tools []*agentschema.ToolInfo) []agentmodel.ModelOption {
 	if len(tools) == 0 {
 		return opts
@@ -626,53 +351,14 @@ func cloneToolInfos(tools []*agentschema.ToolInfo) []*agentschema.ToolInfo {
 		if item == nil {
 			continue
 		}
-		result = append(result, cloneToolInfo(item))
+		if data, err := json.Marshal(item); err == nil {
+			var cloned agentschema.ToolInfo
+			if json.Unmarshal(data, &cloned) == nil {
+				result = append(result, &cloned)
+				continue
+			}
+		}
+		result = append(result, &agentschema.ToolInfo{Name: item.Name, Desc: item.Desc, ParamsOneOf: item.ParamsOneOf})
 	}
 	return result
-}
-
-func cloneToolInfo(item *agentschema.ToolInfo) *agentschema.ToolInfo {
-	if item == nil {
-		return nil
-	}
-	data, err := json.Marshal(item)
-	if err == nil {
-		var cloned agentschema.ToolInfo
-		if unmarshalErr := json.Unmarshal(data, &cloned); unmarshalErr == nil {
-			return &cloned
-		}
-	}
-	cloned := &agentschema.ToolInfo{
-		Name:        item.Name,
-		Desc:        item.Desc,
-		Extra:       cloneStringAnyMap(item.Extra),
-		ParamsOneOf: cloneParamsOneOf(item.ParamsOneOf),
-	}
-	return cloned
-}
-
-func cloneParamsOneOf(params *agentschema.ParamsOneOf) *agentschema.ParamsOneOf {
-	if params == nil {
-		return nil
-	}
-	data, err := json.Marshal(&agentschema.ToolInfo{ParamsOneOf: params})
-	if err != nil {
-		return params
-	}
-	var cloned agentschema.ToolInfo
-	if err := json.Unmarshal(data, &cloned); err != nil {
-		return params
-	}
-	return cloned.ParamsOneOf
-}
-
-func cloneStringAnyMap(input map[string]any) map[string]any {
-	if len(input) == 0 {
-		return nil
-	}
-	output := make(map[string]any, len(input))
-	for key, value := range input {
-		output[key] = value
-	}
-	return output
 }

@@ -880,3 +880,17 @@ func containsInteractiveToolResult(snapshot interactive.Snapshot, value string) 
 	}
 	return false
 }
+
+func publicGameMaintenanceCycle(store *interactive.Store, workspace, storyID string, cfg *config.Config) agentexecution.Cycle {
+	options := publicGameOptions(workspace, storyID, "main")
+	options.TaskID = ""
+	return agentexecution.Cycle{
+		Definition: agent.Definition{
+			Key: "denova.test.public-game-history", Name: "game", Model: &publicGameHistoryModel{narrative: "Unexpected model call."},
+			ModelIdentity: agentschema.CapabilityIdentity{Kind: "model.test.public-game-history", Version: 1},
+			Compaction:    publicGameCompactionManager{},
+		},
+		Conversation: NewConversation(store, "", workspace, storyID, "main", "", 800, cfg),
+		Options:      options,
+	}
+}
