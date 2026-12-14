@@ -13,14 +13,12 @@ import { useMultiFileDiffNavigation } from '@/features/diff/use-multi-file-diff-
 import { versionQueryKeys } from '@/lib/api-client/versions'
 import { lineDiffStats } from '../diff-stats'
 import {
-  createProjectChangeComment, deleteProjectChangeComment, dismissProjectChangeGroup,
-  logWorkspaceChangeError, undoProjectChangeGroup, updateProjectChangeComment, workspaceChangeErrorMessage,
-} from '../api'
+  createProjectChangeComment, deleteProjectChangeComment, dismissProjectChangeGroup, invalidateProjectChangeQueries,
+  logWorkspaceChangeError, undoProjectChangeGroup, updateProjectChangeComment, useProjectChangeReviewThread,
+  workspaceChangeErrorMessage, type ChangeReviewScopeRequest,
+} from '../use-change-review'
 import type { CreateWorkspaceChangeCommentRequest, ReviewThread, WorkspaceChangeComment } from '../types'
-import { invalidateProjectChangeQueries, useProjectChangeReviewThread } from '../use-change-review'
-import type { ChangeReviewScopeRequest } from '../use-writing-change-review'
-import { Utf8OffsetIndex } from './utf8-offset-index'
-import { resolveCommentAnchor, useReviewDiffAnnotations } from './use-review-diff-annotations'
+import { resolveCommentAnchor, useReviewDiffAnnotations, Utf8OffsetIndex } from './use-review-diff-annotations'
 
 const REVIEW_LAYOUT_STORAGE_KEY = 'nova:change-review-layout'
 

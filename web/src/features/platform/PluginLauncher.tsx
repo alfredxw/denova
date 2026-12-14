@@ -12,9 +12,8 @@ import { getAgentChatProjects } from '@/features/agent-chat/api'
 import { fetchAPI, requestJSON } from '@/lib/api-client/client'
 import { randomUUID } from '@/lib/uuid'
 import { consumer, localized, management, platformError, platformLocale, releasePluginConsumer, type ContributionContext, type ProjectExtensionConfiguration, type ProjectPlugin, type RuntimeSnapshot } from './api'
-import { ConfigurationForm, configurationValidator } from './ConfigurationForm'
+import { ConfigurationForm, configurationValidator, RuntimeSetup, type Setup } from './ConfigurationForm'
 import type { PluginActionSelection, PluginLauncherTarget } from './PluginWorkspace'
-import { RuntimeSetup, type Setup } from './RuntimeSetup'
 
 export function PluginLauncher({ target, onClose, onSelect }: { target: PluginLauncherTarget; onClose: () => void; onSelect: (selection: PluginActionSelection) => Promise<void> }) {
   const { t, i18n } = useTranslation()

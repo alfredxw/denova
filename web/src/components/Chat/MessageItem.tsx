@@ -1,29 +1,15 @@
+import { memo, type CSSProperties } from 'react'
 import { InlineErrorNotice } from '@/components/common/inline-error-notice'
-import { memo } from 'react'
-import type { CSSProperties } from 'react'
 import type { ChapterIllustration, ChatMessage } from '@/lib/api'
-import { subAgentSessionKey } from './subagent-session'
-import { AskInteractionCard, type AskInteractionResolver } from './AskInteractionCard'
-import { ToolApprovalCard } from './ToolApprovalCard'
-import {
-  MarkdownContent,
-  StreamingPlaceholder,
-  ThinkingBlock,
-  sanitizeThinkTags,
-} from './message-content'
-import { ContextCompactionBlock, ProposedPlanBlock } from './message-plan'
-import { ChapterIllustrationBlock, InteractiveImageBlock, InteractiveImageStrip } from './message-media'
-import {
-  MessageInlineMeta,
-  RuleRollBlock,
-  SentMessageReferences,
-  SubAgentSessionCard,
-} from './message-metadata'
-import { ToolExecutionBlock, ToolResultBlock } from './message-tool'
-import { TodoListBlock } from './message-todo'
 import { toolCallRenderer, toolResultRenderer } from '@/lib/tool-presentation'
+import { AskInteractionCard, ToolApprovalCard, type AskInteractionResolver } from './AskInteractionCard'
 import { SentMessageAttachments } from './ComposerAttachments'
 import { ToolInspector } from './ToolInspector'
+import { MarkdownContent, StreamingPlaceholder, ThinkingBlock, sanitizeThinkTags } from './message-content'
+import { ChapterIllustrationBlock, InteractiveImageBlock, InteractiveImageStrip } from './message-media'
+import { MessageInlineMeta, RuleRollBlock, SentMessageReferences, SubAgentSessionCard, subAgentSessionKey } from './message-metadata'
+import { ContextCompactionBlock, ProposedPlanBlock, TodoListBlock } from './message-plan'
+import { ToolExecutionBlock, ToolResultBlock } from './message-tool'
 
 /** Progress prose omits conversation-level metadata such as time and actions. */
 export type AssistantMessagePresentation = 'message' | 'progress'
@@ -62,7 +48,13 @@ export const MessageItem = memo(function MessageItem(props: MessageItemProps) {
     : content
 })
 
-function MessageItemContent({ projectId = '', message, assistantPresentation = 'message', highlightDialogue = false, messageStyle, onEdit, onEditAssistantReply, onCreateBranch, onRegenerate, onSwitchVersion, onOpenSubAgentSession, onInsertIllustration, onReadAloud, onGenerateInteractiveImage, generatingInteractiveImageTurnId, activeSubAgentSessionKey, subAgentPresentation = 'card', onApprovePlan, onContinuePlan, onExitPlanMode, onInteractiveCardLayoutChange, onResolveAsk }: MessageItemProps) {
+function MessageItemContent({
+  projectId = '', message, assistantPresentation = 'message', highlightDialogue = false, messageStyle,
+  onEdit, onEditAssistantReply, onCreateBranch, onRegenerate, onSwitchVersion, onOpenSubAgentSession,
+  onInsertIllustration, onReadAloud, onGenerateInteractiveImage, generatingInteractiveImageTurnId,
+  activeSubAgentSessionKey, subAgentPresentation = 'card', onApprovePlan, onContinuePlan, onExitPlanMode,
+  onInteractiveCardLayoutChange, onResolveAsk,
+}: MessageItemProps) {
   const { role, content = '' } = message
   const canEdit = role === 'user' && Boolean(message.turn_id) && Boolean(onEdit)
   const canEditAssistantReply = role === 'assistant' && !message.subagent && Boolean(message.turn_id) && Boolean(onEditAssistantReply) && !message.streaming
@@ -70,13 +62,10 @@ function MessageItemContent({ projectId = '', message, assistantPresentation = '
   const canRegenerate = (role === 'assistant' || role === 'error') && Boolean(onRegenerate) && !message.streaming
   const canGenerateInteractiveImage = role === 'assistant' && Boolean(message.turn_id) && Boolean(onGenerateInteractiveImage) && !message.streaming
   const versionCount = message.turn_versions?.length || 0
-  const markedVersionIndex = message.turn_versions?.findIndex((version) => version.current) ?? -1
-  const versionIndex = message.turn_version_index ?? markedVersionIndex
+  const versionIndex = message.turn_version_index ?? (message.turn_versions?.findIndex((v) => v.current) ?? -1)
   const canSwitchVersion = role === 'assistant' && versionCount > 1 && versionIndex >= 0 && Boolean(onSwitchVersion) && !message.streaming
   const showAgentSource = subAgentPresentation !== 'content'
-  const openTaskSubAgentSession = onOpenSubAgentSession
-    ? (sessionKey: string) => onOpenSubAgentSession({ ...message, subagent: true, subagent_session_id: sessionKey })
-    : undefined
+  const openTaskSubAgentSession = onOpenSubAgentSession ? (sessionKey: string) => onOpenSubAgentSession({ ...message, subagent: true, subagent_session_id: sessionKey }) : undefined
 
   switch (role) {
     case 'user':
@@ -95,60 +84,34 @@ function MessageItemContent({ projectId = '', message, assistantPresentation = '
 
     case 'assistant': {
       if (message.subagent && subAgentPresentation === 'card') {
-        return (
-          <SubAgentSessionCard
-            message={message}
-            onOpen={onOpenSubAgentSession}
-            active={Boolean(activeSubAgentSessionKey && activeSubAgentSessionKey === subAgentSessionKey(message))}
-          />
-        )
+        return <SubAgentSessionCard message={message} onOpen={onOpenSubAgentSession} active={Boolean(activeSubAgentSessionKey && activeSubAgentSessionKey === subAgentSessionKey(message))} />
       }
-      // Streaming content may not have arrived yet, or may contain only hidden
-      // reasoning. Show activity instead of an empty bubble in either case.
-      const streamingTargetContent = message.streaming === true && message.streaming_target_content && message.streaming_target_content !== content
-        ? message.streaming_target_content
-        : undefined
-      const visibleContent = sanitizeThinkTags(streamingTargetContent || content).trim()
+      const streamingTarget = message.streaming === true && message.streaming_target_content && message.streaming_target_content !== content ? message.streaming_target_content : undefined
+      const displayContent = sanitizeThinkTags(streamingTarget ?? content)
       const reserveMetaSpace = message.streaming === true || Boolean(onReadAloud || canEditAssistantReply || canCreateBranch || onGenerateInteractiveImage || onRegenerate || onSwitchVersion)
       return (
         <div className="group is-assistant flex w-full max-w-none flex-col gap-2">
           <div className="w-full">
             <div className="nova-message-body-with-meta nova-message-body-with-meta-assistant">
               <div className="is-user:dark chat-agent-message block w-full min-w-0 max-w-full flex-col gap-0 overflow-hidden px-1 text-sm text-[var(--nova-text)]" style={messageStyle}>
-                {/* Live and settled replies share one streaming-aware Markdown tree. */}
-                {message.streaming && !visibleContent ? (
-                  <StreamingPlaceholder />
-                ) : (
-                  <MarkdownContent
-                    content={sanitizeThinkTags(message.streaming === true && streamingTargetContent !== undefined ? streamingTargetContent : content)}
-                    highlightDialogue={highlightDialogue}
-                    projectId={projectId}
-                    streaming={message.streaming === true}
-                  />
-                )}
+                {message.streaming && !displayContent.trim()
+                  ? <StreamingPlaceholder />
+                  : <MarkdownContent content={displayContent} highlightDialogue={highlightDialogue} projectId={projectId} streaming={message.streaming === true} />}
               </div>
               <InteractiveImageStrip message={message} projectId={projectId} />
-              {assistantPresentation === 'message' ? (
+              {assistantPresentation === 'message' && (
                 <MessageInlineMeta
-                  projectId={projectId}
-                  message={message}
-                  content={content}
-                  align="left"
-                  reserveSpace={reserveMetaSpace}
-                  hideActions={message.streaming === true}
-                  onEdit={canEditAssistantReply ? onEditAssistantReply : undefined}
-                  editLabelKey="chat.action.editAssistantReply"
-                  onCreateBranch={canCreateBranch ? onCreateBranch : undefined}
+                  projectId={projectId} message={message} content={content} align="left" reserveSpace={reserveMetaSpace}
+                  hideActions={message.streaming === true} onEdit={canEditAssistantReply ? onEditAssistantReply : undefined}
+                  editLabelKey="chat.action.editAssistantReply" onCreateBranch={canCreateBranch ? onCreateBranch : undefined}
                   onReadAloud={!message.streaming && !message.subagent && message.turn_id ? onReadAloud : undefined}
                   onGenerateInteractiveImage={canGenerateInteractiveImage ? onGenerateInteractiveImage : undefined}
                   generatingInteractiveImage={Boolean(message.turn_id && generatingInteractiveImageTurnId === message.turn_id)}
                   interactiveImageGenerationDisabled={Boolean(generatingInteractiveImageTurnId)}
-                  onRegenerate={canRegenerate ? onRegenerate : undefined}
-                  onSwitchVersion={canSwitchVersion ? onSwitchVersion : undefined}
-                  versionIndex={versionIndex}
-                  versionCount={versionCount}
+                  onRegenerate={canRegenerate ? onRegenerate : undefined} onSwitchVersion={canSwitchVersion ? onSwitchVersion : undefined}
+                  versionIndex={versionIndex} versionCount={versionCount}
                 />
-              ) : null}
+              )}
             </div>
           </div>
         </div>
@@ -159,41 +122,26 @@ function MessageItemContent({ projectId = '', message, assistantPresentation = '
       return <ThinkingBlock projectId={projectId} message={message} content={content} streaming={message.streaming === true} showAgentSource={showAgentSource} />
 
     case 'tool_call': {
-      // Live input is an opaque protocol text stream. Specialized renderers may
-      // interpret arguments only after the input stream has completed.
-      if (message.streaming === true) {
-        return <ToolExecutionBlock message={message} showAgentSource={showAgentSource} onResolve={onResolveAsk} onLayoutChange={onInteractiveCardLayoutChange} onOpenSubAgentSession={openTaskSubAgentSession} />
-      }
-      // A completed tool timeline item contains both call and result phases.
-      // Result refinement must win for interactive media when no richer
-      // interactive_image item is available (for example after reopening Writing history).
+      const renderGenericTool = () => (
+        <ToolExecutionBlock message={message} showAgentSource={showAgentSource} onResolve={onResolveAsk} onLayoutChange={onInteractiveCardLayoutChange} onOpenSubAgentSession={openTaskSubAgentSession} />
+      )
+      if (message.streaming === true) return renderGenericTool()
       if (message.status !== 'running' && message.status !== 'cancelled' && toolResultRenderer(message) === 'interactive_media') {
         return <InteractiveImageBlock message={message} projectId={projectId} />
       }
       const renderer = toolCallRenderer(message)
       switch (renderer) {
         case 'interactive_media':
-          return message.status === 'cancelled'
-            ? <ToolExecutionBlock message={message} showAgentSource={showAgentSource} onResolve={onResolveAsk} onLayoutChange={onInteractiveCardLayoutChange} onOpenSubAgentSession={openTaskSubAgentSession} />
-            : <InteractiveImageBlock message={message} projectId={projectId} />
+          return message.status === 'cancelled' ? renderGenericTool() : <InteractiveImageBlock message={message} projectId={projectId} />
         case 'image':
-          return message.illustration
-            ? <ChapterIllustrationBlock message={message} projectId={projectId} onInsert={onInsertIllustration} />
-            : <ToolExecutionBlock message={message} showAgentSource={showAgentSource} onResolve={onResolveAsk} onLayoutChange={onInteractiveCardLayoutChange} onOpenSubAgentSession={openTaskSubAgentSession} />
+          return message.illustration ? <ChapterIllustrationBlock message={message} projectId={projectId} onInsert={onInsertIllustration} /> : renderGenericTool()
         case 'todo':
-          return message.status === 'cancelled'
-            ? <ToolExecutionBlock message={message} showAgentSource={showAgentSource} onResolve={onResolveAsk} onLayoutChange={onInteractiveCardLayoutChange} onOpenSubAgentSession={openTaskSubAgentSession} />
-            : <TodoListBlock message={message} />
+          return message.status === 'cancelled' ? renderGenericTool() : <TodoListBlock message={message} />
         case 'interaction':
-          // A failed interaction never produced durable Ask state. Keep it as a
-          // diagnostic tool card instead of parsing its rejected input as pending.
-          if (message.status === 'error' || message.status === 'cancelled') {
-            return <ToolExecutionBlock message={message} showAgentSource={showAgentSource} onResolve={onResolveAsk} onLayoutChange={onInteractiveCardLayoutChange} onOpenSubAgentSession={openTaskSubAgentSession} />
-          }
-          if (message.ask?.kind === 'tool_approval') return <ToolApprovalCard message={message} onResolve={onResolveAsk} />
-          return <AskInteractionCard message={message} onResolve={onResolveAsk} />
+          if (message.status === 'error' || message.status === 'cancelled') return renderGenericTool()
+          return message.ask?.kind === 'tool_approval' ? <ToolApprovalCard message={message} onResolve={onResolveAsk} /> : <AskInteractionCard message={message} onResolve={onResolveAsk} />
         case 'generic':
-          return <ToolExecutionBlock message={message} showAgentSource={showAgentSource} onResolve={onResolveAsk} onLayoutChange={onInteractiveCardLayoutChange} onOpenSubAgentSession={openTaskSubAgentSession} />
+          return renderGenericTool()
         default: {
           const exhaustive: never = renderer
           return exhaustive
@@ -202,8 +150,7 @@ function MessageItemContent({ projectId = '', message, assistantPresentation = '
     }
 
     case 'ask':
-      if (message.ask?.kind === 'tool_approval') return <ToolApprovalCard message={message} onResolve={onResolveAsk} />
-      return <AskInteractionCard message={message} onResolve={onResolveAsk} />
+      return message.ask?.kind === 'tool_approval' ? <ToolApprovalCard message={message} onResolve={onResolveAsk} /> : <AskInteractionCard message={message} onResolve={onResolveAsk} />
 
     case 'rule_roll':
       return <RuleRollBlock message={message} />
@@ -214,9 +161,7 @@ function MessageItemContent({ projectId = '', message, assistantPresentation = '
         case 'interactive_media':
           return <InteractiveImageBlock message={message} projectId={projectId} />
         case 'image':
-          return message.illustration
-            ? <ChapterIllustrationBlock message={message} projectId={projectId} onInsert={onInsertIllustration} />
-            : <ToolResultBlock content={content} />
+          return message.illustration ? <ChapterIllustrationBlock message={message} projectId={projectId} onInsert={onInsertIllustration} /> : <ToolResultBlock content={content} />
         case 'generic':
           return <ToolResultBlock content={content} />
         default: {
@@ -232,7 +177,6 @@ function MessageItemContent({ projectId = '', message, assistantPresentation = '
     case 'todo_updated':
       return <TodoListBlock message={message} />
 
-    // Usage records are summarized in TokenUsagePanel rather than the timeline.
     case 'token_usage':
       return null
 
@@ -240,14 +184,11 @@ function MessageItemContent({ projectId = '', message, assistantPresentation = '
       return <ProposedPlanBlock projectId={projectId} message={message} highlightDialogue={highlightDialogue} onApprove={onApprovePlan} onContinue={onContinuePlan} onExit={onExitPlanMode} onLayoutChange={onInteractiveCardLayoutChange} />
 
     case 'system':
-      if (!content.trim()) return null
-      return (
+      return content.trim() ? (
         <div className="flex justify-center">
-          <span className="rounded-full border border-[var(--nova-border)] bg-[var(--nova-surface-2)] px-3 py-1 text-xs text-[var(--nova-text-muted)]">
-            {content}
-          </span>
+          <span className="rounded-full border border-[var(--nova-border)] bg-[var(--nova-surface-2)] px-3 py-1 text-xs text-[var(--nova-text-muted)]">{content}</span>
         </div>
-      )
+      ) : null
 
     case 'error':
       return (

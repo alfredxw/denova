@@ -1,7 +1,7 @@
 import { createContext, useContext } from 'react'
 import type { StoryPickerProps } from '@/features/interactive/components/StoryPicker'
 import type { Manifest } from './api'
-import type { Setup } from './RuntimeSetup'
+import type { Setup } from './ConfigurationForm'
 
 export interface GameChoice { id: string; name: string; manifest?: Manifest; releaseId?: string }
 

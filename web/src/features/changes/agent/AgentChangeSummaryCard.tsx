@@ -6,9 +6,8 @@ import { toast } from '@/lib/toast'
 import { Button } from '@/components/ui/button'
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible'
 import { versionQueryKeys } from '@/lib/api-client/versions'
-import { logWorkspaceChangeError, undoProjectChangeGroup, workspaceChangeErrorMessage } from '../api'
+import { invalidateProjectChangeQueries, logWorkspaceChangeError, prefetchProjectChangeReviewThread, undoProjectChangeGroup, workspaceChangeErrorMessage } from '../use-change-review'
 import type { WorkspaceChangeGroupSummary } from '../types'
-import { invalidateProjectChangeQueries, prefetchProjectChangeReviewThread } from '../use-change-review'
 
 interface AgentChangeSummaryCardProps {
   projectId: string

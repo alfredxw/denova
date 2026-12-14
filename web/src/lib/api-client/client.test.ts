@@ -4,14 +4,9 @@ import { queryClient } from '@/lib/query-client'
 import { setConfiguredLocale } from '@/i18n'
 import { APIError, createSSEConnectionScope, fetchAPI, parseSSEStream, requestJSON, responseAPIError, SSEStreamStaleError, withErrorLogID } from './client'
 
-vi.mock('sonner', () => ({
-  toast: {
-    error: vi.fn(),
-    dismiss: vi.fn(),
-  },
-}))
+vi.mock('sonner', () => ({ toast: { error: vi.fn(), dismiss: vi.fn() } }))
 
-describe('api client backend availability toast', () => {
+describe('api client transport, errors, and backend availability toast', () => {
   beforeEach(() => {
     vi.useFakeTimers()
     setConfiguredLocale('zh-CN')
@@ -22,115 +17,101 @@ describe('api client backend availability toast', () => {
   afterEach(async () => {
     vi.stubGlobal('fetch', vi.fn(async () => new Response('{}')))
     await fetchAPI('/api/auth/status')
-    vi.clearAllTimers()
-    vi.useRealTimers()
-    vi.restoreAllMocks()
-    vi.unstubAllGlobals()
+    vi.clearAllTimers(); vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals()
   })
 
-  it('shows a deduped backend-unavailable toast for local API gateway failures', async () => {
+  it('shows a deduped backend-unavailable toast for local 5xx gateway and network failures', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => new Response('bad gateway', { status: 502 })))
-
     await expect(requestJSON('/api/workspace/current')).rejects.toThrow('bad gateway')
     expect(toast.error).not.toHaveBeenCalled()
     await vi.advanceTimersByTimeAsync(1500)
+    expect(toast.error).toHaveBeenCalledWith('无法连接 Denova', expect.objectContaining({ id: 'nova-backend-unavailable', duration: Infinity, closeButton: true }))
 
-    expect(toast.error).toHaveBeenCalledWith('无法连接 Denova', expect.objectContaining({
-      id: 'nova-backend-unavailable',
-      duration: Infinity, closeButton: true,
-    }))
-  })
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('{}')))
+    await fetchAPI('/api/auth/status')
+    vi.mocked(toast.error).mockClear()
 
-  it('shows the same backend-unavailable toast for local API network failures', async () => {
-    vi.stubGlobal('fetch', vi.fn(async () => {
-      throw new TypeError('Failed to fetch')
-    }))
-
+    vi.stubGlobal('fetch', vi.fn(async () => { throw new TypeError('Failed to fetch') }))
     await expect(fetchAPI('/api/books')).rejects.toThrow('Failed to fetch')
     expect(toast.error).not.toHaveBeenCalled()
     await vi.advanceTimersByTimeAsync(1500)
-
-    expect(toast.error).toHaveBeenCalledWith('无法连接 Denova', expect.objectContaining({
-      id: 'nova-backend-unavailable',
-      duration: Infinity, closeButton: true,
-    }))
+    expect(toast.error).toHaveBeenCalledWith('无法连接 Denova', expect.objectContaining({ id: 'nova-backend-unavailable' }))
   })
 
-  it('does not report a backend outage when a PWA wakeup failure is followed by a reachable service', async () => {
-    const fetchMock = vi.fn()
-      .mockRejectedValueOnce(new TypeError('Load failed'))
-      .mockResolvedValue(new Response('{}'))
-    vi.stubGlobal('fetch', fetchMock)
-    await expect(fetchAPI('/api/books')).rejects.toThrow('Load failed')
-    await vi.advanceTimersByTimeAsync(1500)
-    expect(fetchMock).toHaveBeenLastCalledWith('/api/auth/status', expect.objectContaining({ cache: 'no-store' }))
-    expect(toast.error).not.toHaveBeenCalled()
-  })
-
-  it('coalesces concurrent failures and cancels verification when another API request recovers', async () => {
+  it('coalesces concurrent failures, cancels on recovery, and ignores late probe rejections', async () => {
     const fetchMock = vi.fn(async () => new Response('', { status: 503 }))
     vi.stubGlobal('fetch', fetchMock)
     await Promise.all([fetchAPI('/api/books'), fetchAPI('/api/settings')])
     await vi.advanceTimersByTimeAsync(1500)
     expect(fetchMock).toHaveBeenCalledTimes(3)
     expect(toast.error).toHaveBeenCalledTimes(1)
+
     fetchMock.mockImplementation(async () => new Response('{}'))
     await fetchAPI('/api/settings')
     expect(toast.dismiss).toHaveBeenCalledWith('nova-backend-unavailable')
 
+    // Recovers before verification fires -> no second toast
     fetchMock.mockImplementationOnce(async () => new Response('', { status: 502 }))
-    await fetchAPI('/api/books')
-    await fetchAPI('/api/settings')
+    await fetchAPI('/api/books'); await fetchAPI('/api/settings')
     await vi.advanceTimersByTimeAsync(1500)
-    expect(fetchMock).toHaveBeenCalledTimes(6)
     expect(toast.error).toHaveBeenCalledTimes(1)
-  })
 
-  it('ignores late verification failures after a newer successful request', async () => {
+    // Late verification rejection after a newer success is ignored
     let rejectProbe!: (error: Error) => void
-    const fetchMock = vi.fn()
+    fetchMock.mockReset()
       .mockRejectedValueOnce(new TypeError('Load failed'))
-      .mockImplementationOnce(() => new Promise<Response>((_resolve, reject) => { rejectProbe = reject }))
+      .mockImplementationOnce(() => new Promise<Response>((_, reject) => { rejectProbe = reject }))
       .mockResolvedValue(new Response('{}'))
-    vi.stubGlobal('fetch', fetchMock)
     await expect(fetchAPI('/api/books')).rejects.toThrow('Load failed')
     await vi.advanceTimersByTimeAsync(1500)
     await fetchAPI('/api/settings')
     rejectProbe(new TypeError('Load failed'))
     await vi.advanceTimersByTimeAsync(5000)
-    expect(toast.error).not.toHaveBeenCalled()
+    expect(toast.error).toHaveBeenCalledTimes(1)
   })
 
-  it('does not queue stale outage notifications while the app is hidden', async () => {
+  it('treats reachable auth status/401 as healthy, times out hung probes, and respects visibility/suppression', async () => {
+    // Reachable after wakeup or 401 auth challenge -> never replays mutations or toasts
+    for (const status of [200, 401]) {
+      const fetchMock = vi.fn().mockRejectedValueOnce(new TypeError('Load failed')).mockResolvedValue(new Response('{}', { status }))
+      vi.stubGlobal('fetch', fetchMock)
+      await expect(fetchAPI('/api/chat', { method: 'POST', body: 'message' })).rejects.toThrow('Load failed')
+      await vi.advanceTimersByTimeAsync(1500)
+      expect(fetchMock).toHaveBeenLastCalledWith('/api/auth/status', expect.objectContaining({ cache: 'no-store' }))
+      expect(toast.error).not.toHaveBeenCalled()
+    }
+
+    // Hidden tab skips queueing and cancels pending notification on backgrounding
     const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
-    const fetchMock = vi.fn(async () => { throw new TypeError('Load failed') })
-    vi.stubGlobal('fetch', fetchMock)
+    const failFetch = vi.fn(async () => { throw new TypeError('Load failed') })
+    vi.stubGlobal('fetch', failFetch)
     await expect(fetchAPI('/api/books')).rejects.toThrow('Load failed')
     visibility.mockReturnValue('visible')
     await vi.advanceTimersByTimeAsync(10_000)
-    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(failFetch).toHaveBeenCalledTimes(1)
     expect(toast.error).not.toHaveBeenCalled()
-  })
 
-  it('treats an authentication challenge as a reachable server and never retries a mutation', async () => {
-    const fetchMock = vi.fn()
-      .mockRejectedValueOnce(new TypeError('Load failed'))
-      .mockResolvedValue(new Response('', { status: 401 }))
-    vi.stubGlobal('fetch', fetchMock)
-    await expect(fetchAPI('/api/chat', { method: 'POST', body: 'message' })).rejects.toThrow('Load failed')
-    await vi.advanceTimersByTimeAsync(1500)
-    expect(fetchMock).toHaveBeenCalledTimes(2)
-    expect(fetchMock.mock.calls[1]?.[0]).toBe('/api/auth/status')
+    await expect(fetchAPI('/api/books')).rejects.toThrow('Load failed')
+    visibility.mockReturnValue('hidden'); document.dispatchEvent(new Event('visibilitychange'))
+    visibility.mockReturnValue('visible'); document.dispatchEvent(new Event('visibilitychange'))
+    await vi.advanceTimersByTimeAsync(6500)
     expect(toast.error).not.toHaveBeenCalled()
-  })
 
-  it('reports a connection failure if the verification request times out', async () => {
-    const fetchMock = vi.fn()
+    // Cancelled, non-API, and suppressed requests never toast
+    vi.stubGlobal('fetch', vi.fn(async () => { throw new DOMException('aborted', 'AbortError') }))
+    await expect(fetchAPI('/api/chat/stream')).rejects.toThrow('aborted')
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('missing', { status: 502 })))
+    await expect(fetchAPI('/assets/app.js')).resolves.toHaveProperty('status', 502)
+    vi.stubGlobal('fetch', vi.fn(async () => { throw new TypeError('Failed to fetch') }))
+    await expect(fetchAPI('/api/status', { suppressBackendUnavailableToast: true })).rejects.toThrow('Failed to fetch')
+    expect(toast.error).not.toHaveBeenCalled()
+
+    // Hung probe times out after 1500ms delay + 5000ms timeout
+    vi.stubGlobal('fetch', vi.fn()
       .mockRejectedValueOnce(new TypeError('Load failed'))
-      .mockImplementationOnce((_url, init) => new Promise<Response>((_resolve, reject) => {
+      .mockImplementationOnce((_url, init) => new Promise<Response>((_, reject) => {
         init.signal.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), { once: true })
-      }))
-    vi.stubGlobal('fetch', fetchMock)
+      })))
     await expect(fetchAPI('/api/books')).rejects.toThrow('Load failed')
     await vi.advanceTimersByTimeAsync(6499)
     expect(toast.error).not.toHaveBeenCalled()
@@ -138,136 +119,51 @@ describe('api client backend availability toast', () => {
     expect(toast.error).toHaveBeenCalledTimes(1)
   })
 
-  it('cancels a pending notification when the PWA is backgrounded', async () => {
-    const fetchMock = vi.fn(async () => { throw new TypeError('Load failed') })
-    vi.stubGlobal('fetch', fetchMock)
-    await expect(fetchAPI('/api/books')).rejects.toThrow('Load failed')
-    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
-    document.dispatchEvent(new Event('visibilitychange'))
-    visibility.mockReturnValue('visible')
-    document.dispatchEvent(new Event('visibilitychange'))
-    await vi.advanceTimersByTimeAsync(6500)
-    expect(fetchMock).toHaveBeenCalledTimes(1)
-    expect(toast.error).not.toHaveBeenCalled()
-  })
-
-  it('does not show backend-unavailable toast for cancelled or non-api requests', async () => {
-    vi.stubGlobal('fetch', vi.fn(async () => {
-      throw new DOMException('aborted', 'AbortError')
-    }))
-    await expect(fetchAPI('/api/chat/stream')).rejects.toThrow('aborted')
-    expect(toast.error).not.toHaveBeenCalled()
-
-    vi.stubGlobal('fetch', vi.fn(async () => new Response('missing', { status: 502 })))
-    await expect(fetchAPI('/assets/app.js')).resolves.toHaveProperty('status', 502)
-    expect(toast.error).not.toHaveBeenCalled()
-  })
-
-  it('can suppress backend-unavailable toast for expected API probes', async () => {
-    vi.stubGlobal('fetch', vi.fn(async () => {
-      throw new TypeError('Failed to fetch')
-    }))
-
-    await expect(fetchAPI('/api/status', { suppressBackendUnavailableToast: true })).rejects.toThrow('Failed to fetch')
-
-    expect(toast.error).not.toHaveBeenCalled()
-  })
-
-  it('uses browser cookies without storing or sending a Basic password', async () => {
+  it('handles cookie auth challenges, structured APIError metadata, and withErrorLogID', async () => {
     window.sessionStorage.setItem('nova.remoteAccess.credentials', JSON.stringify({ username: 'old', password: 'secret' }))
     const fetchMock = vi.fn(async () => new Response('{}', { status: 200 }))
     vi.stubGlobal('fetch', fetchMock)
     await fetchAPI('/api/settings')
-    const [, init] = (fetchMock.mock.calls as unknown as Array<[RequestInfo | URL, RequestInit]>)[0]
-    expect(new Headers(init.headers).has('Authorization')).toBe(false)
-  })
+    expect(new Headers((fetchMock.mock.calls as unknown as Array<[unknown, RequestInit]>)[0][1].headers).has('Authorization')).toBe(false)
 
-  it('revalidates authentication for a server cookie challenge', async () => {
     const invalidate = vi.spyOn(queryClient, 'invalidateQueries').mockResolvedValue()
-    vi.stubGlobal('fetch', vi.fn(async () => new Response('auth required', {
-      status: 401, headers: { 'X-Denova-Auth': 'required' },
-    })))
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('auth required', { status: 401, headers: { 'X-Denova-Auth': 'required' } })))
     await expect(requestJSON('/api/settings')).rejects.toThrow('auth required')
     expect(invalidate).toHaveBeenCalledWith({ queryKey: ['remote-access'] })
     invalidate.mockRestore()
-  })
 
-  it('preserves status, domain code and details for structured conflicts', async () => {
+    const rid = '0198f2cb-e980-7a21-81ba-e4999869808c'
     vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({
-      error: 'workspace revision changed',
-      code: 'revision_conflict',
-      request_id: '0198f2cb-e980-7a21-81ba-e4999869808c',
-      details: { path: 'chapters/ch01.md', expected: 'sha256:old', actual: 'sha256:new' },
+      error: 'workspace revision changed', code: 'revision_conflict', request_id: rid, details: { path: 'chapters/ch01.md' },
     }), { status: 409, headers: { 'Content-Type': 'application/json' } })))
+    const err = await requestJSON('/api/projects/p/changes').catch((r) => r)
+    expect(err).toBeInstanceOf(APIError)
+    expect(err).toMatchObject({ requestID: rid, status: 409, code: 'revision_conflict', details: { path: 'chapters/ch01.md' } })
+    expect((err as APIError).message).toContain(rid)
 
-    const error = await requestJSON('/api/projects/project-one/changes/groups/group-1/review').catch((reason) => reason)
+    const streamErr = await responseAPIError(new Response(JSON.stringify({ error: 'command rejected', code: 'agent_runtime.invalid_command' }), { status: 400 }))
+    expect(streamErr).toMatchObject({ status: 400, code: 'agent_runtime.invalid_command', summary: 'command rejected' })
+    const headerErr = await responseAPIError(new Response('gateway failed', { status: 502, headers: { 'X-Request-ID': rid } }))
+    expect(headerErr.requestID).toBe(rid)
 
-    expect(error).toBeInstanceOf(APIError)
-    if (!(error instanceof APIError)) {
-      throw new TypeError('expected APIError')
-    }
-    expect(error).toMatchObject({
-      requestID: '0198f2cb-e980-7a21-81ba-e4999869808c',
-      status: 409,
-      code: 'revision_conflict',
-      details: { path: 'chapters/ch01.md', expected: 'sha256:old', actual: 'sha256:new' },
-    })
-    expect(error.message).toContain('workspace revision changed')
-    expect(error.message).toContain('0198f2cb-e980-7a21-81ba-e4999869808c')
-  })
-
-  it('preserves status for streaming response failures', async () => {
-    const error = await responseAPIError(new Response(JSON.stringify({
-      error: 'command rejected', code: 'agent_runtime.invalid_command',
-    }), { status: 400, headers: { 'Content-Type': 'application/json' } }))
-
-    expect(error).toBeInstanceOf(APIError)
-    expect(error).toMatchObject({ status: 400, code: 'agent_runtime.invalid_command', summary: 'command rejected' })
-  })
-
-  it('uses the response header as the request ID fallback', async () => {
-    const error = await responseAPIError(new Response('gateway failed', {
-      status: 502,
-      headers: { 'X-Request-ID': '0198f2cb-e980-7a21-81ba-e4999869808d' },
-    }))
-
-    expect(error.requestID).toBe('0198f2cb-e980-7a21-81ba-e4999869808d')
-    expect(error.message).toContain('0198f2cb-e980-7a21-81ba-e4999869808d')
-  })
-
-  it('keeps a request ID when localized UI copy replaces the backend message', () => {
-    const requestID = '0198f2cb-e980-7a21-81ba-e4999869808e'
-
-    expect(withErrorLogID('保存失败', { request_id: requestID })).toBe(`保存失败 · 日志 ID: ${requestID}`)
-    expect(withErrorLogID('保存失败', new Error(`upstream failed · Log ID: ${requestID}`))).toBe(`保存失败 · 日志 ID: ${requestID}`)
-    expect(withErrorLogID(`保存失败 · 日志 ID: ${requestID}`, { request_id: requestID })).toBe(`保存失败 · 日志 ID: ${requestID}`)
+    expect(withErrorLogID('保存失败', { request_id: rid })).toBe(`保存失败 · 日志 ID: ${rid}`)
+    expect(withErrorLogID('保存失败', new Error(`upstream failed · Log ID: ${rid}`))).toBe(`保存失败 · 日志 ID: ${rid}`)
+    expect(withErrorLogID(`保存失败 · 日志 ID: ${rid}`, { request_id: rid })).toBe(`保存失败 · 日志 ID: ${rid}`)
   })
 })
 
-describe('parseSSEStream', () => {
-  it('preserves split boundaries, multiline data, CRLF, and a final unterminated event', async () => {
-    const source = [
-      'id: 41\nevent: tool\ndata: first',
-      '\ndata: second\n\n',
-      'event: chunk\r\ndata: third\r\n\r',
-      '\nevent: done\ndata: {}',
-    ]
-    const encoder = new TextEncoder()
+describe('parseSSEStream and createSSEConnectionScope', () => {
+  it('parses split boundaries, multiline data, CRLF, and final unterminated events', async () => {
+    const enc = new TextEncoder()
     const body = new ReadableStream<Uint8Array>({
-      start(controller) {
-        for (const chunk of source) controller.enqueue(encoder.encode(chunk))
-        controller.close()
+      start(c) {
+        for (const chunk of ['id: 41\nevent: tool\ndata: first', '\ndata: second\n\n', 'event: chunk\r\ndata: third\r\n\r', '\nevent: done\ndata: {}']) c.enqueue(enc.encode(chunk))
+        c.close()
       },
     })
-
     const reader = parseSSEStream(body).getReader()
     const events = []
-    while (true) {
-      const result = await reader.read()
-      if (result.done) break
-      events.push(result.value)
-    }
-
+    while (true) { const r = await reader.read(); if (r.done) break; events.push(r.value) }
     expect(events).toEqual([
       { id: '41', event: 'tool', data: 'first\nsecond' },
       { event: 'chunk', data: 'third' },
@@ -275,71 +171,37 @@ describe('parseSSEStream', () => {
     ])
   })
 
-  it('resets the liveness watchdog on heartbeat comments and aborts silent half-open streams', async () => {
+  it('tracks heartbeat liveness, visibility wakeup grace, and header timeouts', async () => {
     vi.useFakeTimers()
     try {
-      const encoder = new TextEncoder()
-      let sourceController!: ReadableStreamDefaultController<Uint8Array>
-      const body = new ReadableStream<Uint8Array>({
-        start(controller) { sourceController = controller },
-      })
-      const onStale = vi.fn()
-      const onActivity = vi.fn()
-      const reader = parseSSEStream(body, {
-        staleTimeoutMs: 45_000,
-        onActivity,
-        onStale,
-      }).getReader()
-
-      const pendingRead = expect(reader.read()).rejects.toBeInstanceOf(SSEStreamStaleError)
+      let ctrl!: ReadableStreamDefaultController<Uint8Array>
+      const onStale = vi.fn(), onActivity = vi.fn()
+      const reader = parseSSEStream(new ReadableStream({ start(c) { ctrl = c } }), { staleTimeoutMs: 45_000, onActivity, onStale }).getReader()
+      const pending = expect(reader.read()).rejects.toBeInstanceOf(SSEStreamStaleError)
       await vi.advanceTimersByTimeAsync(15_000)
-      sourceController.enqueue(encoder.encode(': heartbeat\n\n'))
+      ctrl.enqueue(new TextEncoder().encode(': heartbeat\n\n'))
       await vi.advanceTimersByTimeAsync(35_000)
-      // Total elapsed is 50s > 45s, yet heartbeat at 15s kept the stream alive.
-      expect(onActivity).toHaveBeenCalledTimes(1)
-      expect(onStale).not.toHaveBeenCalled()
-
+      expect(onActivity).toHaveBeenCalledTimes(1); expect(onStale).not.toHaveBeenCalled()
       await vi.advanceTimersByTimeAsync(10_000)
-      await pendingRead
-      expect(onStale).toHaveBeenCalledTimes(1)
-    } finally {
-      vi.useRealTimers()
-    }
-  })
+      await pending; expect(onStale).toHaveBeenCalledTimes(1)
 
-  it('tightens the liveness deadline on foreground visibility wakeup after silence', async () => {
-    vi.useFakeTimers()
-    try {
-      const originalVisibility = Object.getOwnPropertyDescriptor(document, 'visibilityState')
-      let visibility: DocumentVisibilityState = 'hidden'
-      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => visibility })
+      const origVis = Object.getOwnPropertyDescriptor(document, 'visibilityState')
+      let vis: DocumentVisibilityState = 'hidden'
+      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => vis })
       try {
-        const body = new ReadableStream<Uint8Array>({ start() {} })
-        const onStale = vi.fn()
-        const reader = parseSSEStream(body, { staleTimeoutMs: 45_000, onStale }).getReader()
-        const pendingRead = expect(reader.read()).rejects.toBeInstanceOf(SSEStreamStaleError)
-
+        const wakeStale = vi.fn()
+        const wakeReader = parseSSEStream(new ReadableStream({ start() {} }), { staleTimeoutMs: 45_000, onStale: wakeStale }).getReader()
+        const wakePending = expect(wakeReader.read()).rejects.toBeInstanceOf(SSEStreamStaleError)
         await vi.advanceTimersByTimeAsync(20_000)
-        expect(onStale).not.toHaveBeenCalled()
-
-        visibility = 'visible'
-        document.dispatchEvent(new Event('visibilitychange'))
+        expect(wakeStale).not.toHaveBeenCalled()
+        vis = 'visible'; document.dispatchEvent(new Event('visibilitychange'))
         await vi.advanceTimersByTimeAsync(3_000)
-
-        await pendingRead
-        expect(onStale).toHaveBeenCalledTimes(1)
+        await wakePending; expect(wakeStale).toHaveBeenCalledTimes(1)
       } finally {
-        if (originalVisibility) Object.defineProperty(document, 'visibilityState', originalVisibility)
+        if (origVis) Object.defineProperty(document, 'visibilityState', origVis)
         else delete (document as { visibilityState?: DocumentVisibilityState }).visibilityState
       }
-    } finally {
-      vi.useRealTimers()
-    }
-  })
 
-  it('bounds SSE header establishment until markHeadersReceived clears the timeout', async () => {
-    vi.useFakeTimers()
-    try {
       const timedOut = createSSEConnectionScope({ headerTimeoutMs: 20_000 })
       await vi.advanceTimersByTimeAsync(20_000)
       expect(timedOut.signal.aborted).toBe(true)

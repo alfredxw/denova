@@ -1,26 +1,7 @@
-import {
-  discardAgentPreviews,
-  mergeAgentMessageMetadata,
-  mergeTimelineItem,
-  type AgentMessageMetadata,
-  type AgentTimelineItem,
-  type AgentTimelineItemStatus,
-  type TimelineRetryInfo,
-  type TimelineStreamEvent,
-} from './agent-ui'
+import { discardAgentPreviews, mergeAgentMessageMetadata, mergeTimelineItem, type AgentMessageMetadata, type AgentTimelineItem, type AgentTimelineItemStatus, type TimelineRetryInfo, type TimelineStreamEvent } from './agent-ui'
 
-export interface TimelinePatch {
-  status?: AgentTimelineItemStatus
-  streaming?: boolean
-  metadata?: AgentMessageMetadata
-}
-
-export interface TimelineBatch {
-  retractIDs: string[]
-  updates: Map<string, AgentTimelineItem>
-  patches: Map<string, TimelinePatch>
-  checkpointCommit: boolean
-}
+export interface TimelinePatch { status?: AgentTimelineItemStatus; streaming?: boolean; metadata?: AgentMessageMetadata }
+export interface TimelineBatch { retractIDs: string[]; updates: Map<string, AgentTimelineItem>; patches: Map<string, TimelinePatch>; checkpointCommit: boolean }
 
 /** Projects typed Timeline SSE frames into incremental display batches. */
 export class TimelineStreamProjection {
@@ -40,32 +21,22 @@ export class TimelineStreamProjection {
   consume(frame: TimelineStreamEvent): { terminal: boolean; turnEvent?: Extract<TimelineStreamEvent, { event: 'turn.event' }>['data'] } {
     if (frame.seq && frame.seq > this.latestSeq) this.latestSeq = frame.seq
     switch (frame.event) {
-      case 'checkpoint.start':
-        this.inCheckpoint = true; this.checkpointBuffer.clear()
-        return { terminal: false }
+      case 'checkpoint.start': this.inCheckpoint = true; this.checkpointBuffer.clear(); return { terminal: false }
       case 'checkpoint.commit':
         this.inCheckpoint = false
         for (const [id, item] of this.checkpointBuffer) this.updates.set(id, item)
-        this.checkpointBuffer.clear(); this.checkpointCommit = true
-        return { terminal: false }
-      case 'item.upsert': {
+        this.checkpointBuffer.clear(); this.checkpointCommit = true; return { terminal: false }
+      case 'item.upsert':
         this.currentRetry = null
-        const item: AgentTimelineItem = { ...frame.data, streaming: frame.data.streaming === true }
-        this.publishItem(item, item.streaming === true)
+        this.publishItem({ ...frame.data, streaming: frame.data.streaming === true }, frame.data.streaming === true)
         return { terminal: false }
-      }
       case 'item.delta': {
         this.currentRetry = null
-        const d = frame.data
-        const cur = this.active.get(d.id)
-        const next: AgentTimelineItem = d.kind === 'tool' ? (() => {
-          const inputText = `${cur?.input_text || ''}${d.input_delta || ''}`
-          return { ...(cur || { id: d.id, kind: 'tool' }), id: d.id, kind: 'tool', status: cur?.status || 'running', streaming: true, tool_call_id: d.tool_call_id || cur?.tool_call_id || d.id, tool_name: d.tool_name || cur?.tool_name || 'unknown_tool', input_text: inputText, input: inputText, metadata: mergeAgentMessageMetadata(cur?.metadata, d.metadata) }
-        })() : {
-          ...(cur || { id: d.id, kind: d.kind }), id: d.id, kind: d.kind, text: `${cur?.text || ''}${d.text_delta || ''}`, streaming: true, metadata: mergeAgentMessageMetadata(cur?.metadata, d.metadata),
-        }
-        this.publishItem(next, true)
-        return { terminal: false }
+        const d = frame.data, cur = this.active.get(d.id), metadata = mergeAgentMessageMetadata(cur?.metadata, d.metadata)
+        const next: AgentTimelineItem = d.kind === 'tool'
+          ? { ...(cur || { id: d.id, kind: 'tool' }), id: d.id, kind: 'tool', status: cur?.status || 'running', streaming: true, tool_call_id: d.tool_call_id || cur?.tool_call_id || d.id, tool_name: d.tool_name || cur?.tool_name || 'unknown_tool', input_text: `${cur?.input_text || ''}${d.input_delta || ''}`, input: `${cur?.input_text || ''}${d.input_delta || ''}`, metadata }
+          : { ...(cur || { id: d.id, kind: d.kind }), id: d.id, kind: d.kind, text: `${cur?.text || ''}${d.text_delta || ''}`, streaming: true, metadata }
+        this.publishItem(next, true); return { terminal: false }
       }
       case 'item.complete': {
         const cur = this.active.get(frame.data.id)
@@ -74,8 +45,7 @@ export class TimelineStreamProjection {
         return { terminal: false }
       }
       case 'item.patch': {
-        const { id, status, metadata } = frame.data
-        const cur = this.active.get(id) || this.updates.get(id)
+        const { id, status, metadata } = frame.data, cur = this.active.get(id) || this.updates.get(id)
         if (cur) this.publishItem({ ...cur, ...(status ? { status } : {}), metadata: mergeAgentMessageMetadata(cur.metadata, metadata) }, this.active.has(id))
         else this.mergePatch(id, { status, metadata })
         return { terminal: false }
@@ -84,25 +54,17 @@ export class TimelineStreamProjection {
         const ids = frame.data.ids || []
         if (ids.length) {
           const idSet = new Set(ids)
-          for (const store of [this.active, this.updates]) {
-            for (const [key, item] of store) {
-              if (idSet.has(key) || idSet.has(item.tool_call_id || '') || idSet.has(item.metadata?.display_segment_id || '')) store.delete(key)
-            }
+          for (const store of [this.active, this.updates]) for (const [k, item] of store) {
+            if (idSet.has(k) || idSet.has(item.tool_call_id || '') || idSet.has(item.metadata?.display_segment_id || '')) store.delete(k)
           }
           this.retractIDs.push(...ids)
         }
         if (frame.data.retry) this.currentRetry = frame.data.retry
         return { terminal: false }
       }
-      case 'turn.event':
-        return { terminal: false, turnEvent: frame.data }
-      case 'turn.done':
-        this.currentRetry = null; this.finish()
-        return { terminal: true }
-      default: {
-        const unhandled: never = frame
-        throw new Error(`Unknown timeline stream event: ${String(unhandled)}`)
-      }
+      case 'turn.event': return { terminal: false, turnEvent: frame.data }
+      case 'turn.done': this.currentRetry = null; this.finish(); return { terminal: true }
+      default: { const unhandled: never = frame; throw new Error(`Unknown timeline stream event: ${String(unhandled)}`) }
     }
   }
 
@@ -117,23 +79,17 @@ export class TimelineStreamProjection {
 
   takeBatch(): TimelineBatch {
     const batch: TimelineBatch = { retractIDs: this.retractIDs, updates: this.updates, patches: this.patches, checkpointCommit: this.checkpointCommit }
-    this.retractIDs = []; this.updates = new Map(); this.patches = new Map(); this.checkpointCommit = false
-    return batch
+    this.retractIDs = []; this.updates = new Map(); this.patches = new Map(); this.checkpointCommit = false; return batch
   }
 
   private publishItem(item: AgentTimelineItem, keepActive: boolean) {
-    if (keepActive) this.active.set(item.id, item)
-    else this.active.delete(item.id)
+    if (keepActive) this.active.set(item.id, item); else this.active.delete(item.id)
     ;(this.inCheckpoint ? this.checkpointBuffer : this.updates).set(item.id, item)
   }
 
   private mergePatch(id: string, patch: TimelinePatch) {
     const cur = this.patches.get(id)
-    this.patches.set(id, {
-      status: patch.status || cur?.status,
-      streaming: patch.streaming !== undefined ? patch.streaming : cur?.streaming,
-      metadata: mergeAgentMessageMetadata(cur?.metadata, patch.metadata),
-    })
+    this.patches.set(id, { status: patch.status || cur?.status, streaming: patch.streaming !== undefined ? patch.streaming : cur?.streaming, metadata: mergeAgentMessageMetadata(cur?.metadata, patch.metadata) })
   }
 }
 
@@ -142,12 +98,7 @@ export function applyTimelineBatch(items: AgentTimelineItem[], batch: TimelineBa
   let next = batch.retractIDs.length ? discardAgentPreviews(items, batch.retractIDs) : items
   if (batch.updates.size) {
     const remaining = new Map(batch.updates)
-    next = next.map((item) => {
-      const update = remaining.get(item.id)
-      if (!update) return item
-      remaining.delete(item.id)
-      return mergeTimelineItem(item, update)
-    })
+    next = next.map((item) => { const u = remaining.get(item.id); if (!u) return item; remaining.delete(item.id); return mergeTimelineItem(item, u) })
     if (remaining.size) next = [...next, ...remaining.values()]
   }
   if (batch.patches.size) {
@@ -155,8 +106,7 @@ export function applyTimelineBatch(items: AgentTimelineItem[], batch: TimelineBa
       const p = batch.patches.get(item.id)
       if (!p) return item
       return {
-        ...item,
-        ...(p.status ? { status: p.status } : {}),
+        ...item, ...(p.status ? { status: p.status } : {}),
         ...(p.streaming !== undefined ? { streaming: p.streaming } : item.streaming && p.metadata?.display_phase === 'final' ? { streaming: false } : {}),
         metadata: mergeAgentMessageMetadata(item.metadata, p.metadata),
       }

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type RefObject } from 'react'
 import { ArrowDownToLine, Check, CornerDownLeft, MessageSquareShare, RefreshCw, Settings, Sparkles, Square, X } from 'lucide-react'
+import { diffChars, diffWords } from 'diff'
 import { useTranslation } from 'react-i18next'
 import { Button } from '@/components/ui/button'
 import { requestSettingsSection } from '@/features/onboarding/events'
@@ -8,15 +9,44 @@ import { APIError } from '@/lib/api-client/client'
 import { streamInlineEdit, type InlineEditMeta, type InlineEditMode } from '@/lib/api-client/inline-edit'
 import { cn } from '@/lib/utils'
 import type { InlineEditApplyAction } from './applyInlineEditToEditor'
-import { computeInlineEditDiff } from './inlineEditDiff'
 import { inlineEditPresetsFor } from './inlineEditPresets'
 
 export interface InlineEditAnchor { top: number; bottom: number; left: number }
+export interface InlineEditDiffPart { value: string; kind: 'equal' | 'added' | 'removed' }
 export interface InlineEditPopoverProps {
   projectId: string; mode: InlineEditMode; selection: string; before: string; after: string
   matchedLoreIds: readonly string[]; storyId?: string; layout?: 'floating' | 'embedded'
   anchor?: InlineEditAnchor | null; containerRef?: RefObject<HTMLElement | null>
   onApply: (text: string, action: InlineEditApplyAction) => void; onClose: () => void; onHandOffToChat?: (instruction: string) => void
+}
+
+const segmenterCache = new Map<string, Intl.Segmenter>()
+
+/** Computes word-level prose diff with CJK-aware Intl.Segmenter tokenization. */
+export function computeInlineEditDiff(original: string, proposed: string, locale = 'zh', segmenterOverride?: Intl.Segmenter | null): InlineEditDiffPart[] {
+  if (original === proposed) return original ? [{ value: original, kind: 'equal' }] : []
+  if (!original) return [{ value: proposed, kind: 'added' }]
+  if (!proposed) return [{ value: original, kind: 'removed' }]
+  let segmenter = segmenterOverride
+  if (segmenter === undefined) {
+    segmenter = null
+    if (typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function') {
+      const key = locale.trim() || 'zh'
+      segmenter = segmenterCache.get(key) ?? null
+      if (!segmenter) {
+        try { segmenter = new Intl.Segmenter(key, { granularity: 'word' }); segmenterCache.set(key, segmenter) } catch { segmenter = null }
+      }
+    }
+  }
+  const result: InlineEditDiffPart[] = []
+  for (const c of segmenter ? diffWords(original, proposed, { intlSegmenter: segmenter }) : diffChars(original, proposed)) {
+    if (!c.value) continue
+    const kind: InlineEditDiffPart['kind'] = c.added ? 'added' : c.removed ? 'removed' : 'equal'
+    const prev = result.at(-1)
+    if (prev?.kind === kind) prev.value += c.value
+    else result.push({ value: c.value, kind })
+  }
+  return result
 }
 
 const pillCls = (active: boolean) => cn(
@@ -52,15 +82,15 @@ export function InlineEditPopover({
   const refineInputRef = useRef<HTMLInputElement>(null)
   const previewScrollRef = useRef<HTMLDivElement>(null)
 
-  const abortActiveStream = useCallback(() => { abortRef.current?.abort(); abortRef.current = null }, [])
-  useEffect(() => abortActiveStream, [abortActiveStream])
+  const abortStream = useCallback(() => { abortRef.current?.abort(); abortRef.current = null }, [])
+  useEffect(() => abortStream, [abortStream])
   useEffect(() => { if (phase === 'idle') inputRef.current?.focus({ preventScroll: true }) }, [phase])
   useEffect(() => { if (phase === 'streaming' && previewScrollRef.current) previewScrollRef.current.scrollTop = previewScrollRef.current.scrollHeight }, [output, phase])
 
   const runEdit = useCallback(async (promptText: string, previousResult = '') => {
     const trimmed = promptText.trim()
     if (!trimmed) return
-    abortActiveStream()
+    abortStream()
     const controller = new AbortController()
     abortRef.current = controller
     setLastInstruction(trimmed); setError(null); setOutput(''); setPhase('streaming'); setPreviewMode(hasSelection ? 'diff' : 'result')
@@ -82,11 +112,11 @@ export function InlineEditPopover({
       setError({ message: err instanceof APIError ? (err.summary || err.message) : err instanceof Error ? err.message : t('editor.inlineEdit.failed'), code: err instanceof APIError ? err.code : undefined })
       setPhase('error')
     } finally { if (abortRef.current === controller) abortRef.current = null }
-  }, [abortActiveStream, after, before, hasSelection, includeLore, includeStyle, matchedLoreIds, mode, projectId, selection, storyId, supportsStyle, t])
+  }, [abortStream, after, before, hasSelection, includeLore, includeStyle, matchedLoreIds, mode, projectId, selection, storyId, supportsStyle, t])
 
-  const handleClose = useCallback(() => { abortActiveStream(); onClose() }, [abortActiveStream, onClose])
-  const handleStop = useCallback(() => { abortActiveStream(); setPhase(output.trim() ? 'preview' : 'idle') }, [abortActiveStream, output])
-  const handleAccept = useCallback((action: InlineEditApplyAction) => { if (output.trim()) { abortActiveStream(); onApply(output, action) } }, [abortActiveStream, onApply, output])
+  const handleClose = useCallback(() => { abortStream(); onClose() }, [abortStream, onClose])
+  const handleStop = useCallback(() => { abortStream(); setPhase(output.trim() ? 'preview' : 'idle') }, [abortStream, output])
+  const handleAccept = useCallback((action: InlineEditApplyAction) => { if (output.trim()) { abortStream(); onApply(output, action) } }, [abortStream, onApply, output])
 
   const handleKeyDown = useCallback((e: KeyboardEvent<HTMLDivElement>) => {
     if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); if (phase === 'streaming') handleStop(); else handleClose(); return }
@@ -103,8 +133,8 @@ export function InlineEditPopover({
     const el = containerRef?.current, cw = el?.clientWidth ?? 680, ch = el?.clientHeight ?? 520, st = el?.scrollTop ?? 0
     const width = Math.min(480, Math.max(280, cw - 24)), left = Math.max(12, Math.min(anchor.left, cw - width - 12))
     const estH = phase === 'idle' ? 148 : 300
-    const placeAbove = anchor.bottom + 8 + estH > st + ch && anchor.top - 8 - estH >= st
-    return { position: 'absolute', top: placeAbove ? Math.max(st + 8, anchor.top - estH - 8) : anchor.bottom + 8, left, width }
+    const above = anchor.bottom + 8 + estH > st + ch && anchor.top - 8 - estH >= st
+    return { position: 'absolute', top: above ? Math.max(st + 8, anchor.top - estH - 8) : anchor.bottom + 8, left, width }
   }, [anchor, containerRef, isMobile, layout, phase])
 
   const isModelRequired = error?.code === 'api.inlineEdit.modelRequired'

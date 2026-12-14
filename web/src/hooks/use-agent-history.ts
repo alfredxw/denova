@@ -1,48 +1,29 @@
 import { useCallback, useRef, useState } from 'react'
-import type { SessionSummary } from '@/lib/api'
 import { reconcileTimelineItems, type AgentUIMessage } from '@/lib/agent-ui'
-import { filterInternalPlanUIMessages } from './agent-chat-state'
+import type { SessionSummary } from '@/lib/api'
 import type { AgentChatClient } from './agent-chat-client'
+import { filterInternalPlanUIMessages } from './agent-chat-state'
 
-interface WritingAgentHistoryOptions {
+/** Owns session history loading, request ordering guarantees, and earlier-page pagination. */
+export function useWritingAgentHistory({ setMessages, client, transportStreaming = false }: {
   setMessages: (messages: AgentUIMessage[] | ((messages: AgentUIMessage[]) => AgentUIMessage[])) => void
   client: AgentChatClient
   transportStreaming?: boolean
-}
-
-/**
- * Owns writing-session history loading and its request ordering guarantees.
- * Background refreshes cannot replace an active stream's newer approval events.
- * Authoritative reloads replace provisional stream state; pagination only
- * prepends a page when no newer authoritative reload has superseded it.
- */
-export function useWritingAgentHistory({ setMessages, client, transportStreaming = false }: WritingAgentHistoryOptions) {
-  const transportStreamingRef = useRef(transportStreaming)
-  transportStreamingRef.current = transportStreaming
+}) {
+  const transportStreamingRef = useRef(transportStreaming); transportStreamingRef.current = transportStreaming
   const fixedSessionId = client.fixedSessionId || ''
   const [sessions, setSessions] = useState<SessionSummary[]>([])
   const [activeSessionId, setActiveSessionId] = useState(fixedSessionId)
   const [hasEarlierMessages, setHasEarlierMessages] = useState(false)
   const [isLoadingEarlierHistory, setIsLoadingEarlierHistory] = useState(false)
-  const historyRequestGenerationRef = useRef(0)
-  const sessionsRequestGenerationRef = useRef(0)
-  const earlierHistoryRequestRef = useRef(0)
-  const earlierHistoryLoadingRef = useRef(false)
-  const historyPageRef = useRef<{
-    sessionId?: string
-    nextBefore: string
-    hasMore: boolean
-  }>({
-    nextBefore: '0',
-    hasMore: false,
-  })
+  const gens = useRef({ history: 0, sessions: 0, earlier: 0, earlierLoading: false })
+  const pageRef = useRef<{ sessionId?: string; nextBefore: string; hasMore: boolean }>({ nextBefore: '0', hasMore: false })
 
   const loadSessions = useCallback(async () => {
-    const generation = sessionsRequestGenerationRef.current + 1
-    sessionsRequestGenerationRef.current = generation
+    const gen = ++gens.current.sessions
     try {
       const list = await client.getSessions()
-      if (generation !== sessionsRequestGenerationRef.current) return list
+      if (gen !== gens.current.sessions) return list
       setSessions(list)
       setActiveSessionId(fixedSessionId || list.find((item) => item.active)?.id || list[0]?.id || '')
       return list
@@ -52,97 +33,49 @@ export function useWritingAgentHistory({ setMessages, client, transportStreaming
     }
   }, [client, fixedSessionId])
 
-  const loadHistoryPage = useCallback(
-    async (sessionId: string | undefined, mode: 'when-idle' | 'authoritative') => {
-      if (mode === 'when-idle' && transportStreamingRef.current) return
-      const generation = historyRequestGenerationRef.current + 1
-      historyRequestGenerationRef.current = generation
-      earlierHistoryRequestRef.current += 1
-      earlierHistoryLoadingRef.current = false
-      setIsLoadingEarlierHistory(false)
+  const loadHistoryPage = useCallback(async (sessionId: string | undefined, mode: 'when-idle' | 'authoritative') => {
+    if (mode === 'when-idle' && transportStreamingRef.current) return
+    const gen = ++gens.current.history
+    gens.current.earlier += 1
+    gens.current.earlierLoading = false
+    setIsLoadingEarlierHistory(false)
+    const targetSessionId = fixedSessionId || sessionId
+    const page = await client.getMessagesPage(targetSessionId || undefined)
+    if (mode === 'when-idle' && transportStreamingRef.current) return
+    if (gen !== gens.current.history) {
+      if (mode === 'when-idle') return
+      throw new Error('Writing history reload was superseded before it could become authoritative')
+    }
+    pageRef.current = { sessionId: targetSessionId || undefined, nextBefore: page.nextBefore, hasMore: page.hasMore }
+    setHasEarlierMessages(page.hasMore)
+    setMessages(filterInternalPlanUIMessages(page.messages))
+  }, [client, fixedSessionId, setMessages])
 
-      const targetSessionId = fixedSessionId || sessionId
-      const page = await client.getMessagesPage(targetSessionId || undefined)
-      if (mode === 'when-idle' && transportStreamingRef.current) return
-      if (generation !== historyRequestGenerationRef.current) {
-        // Background refreshes may overlap a tool completion or a resume.
-        // Only an authoritative caller requires proof that its read won.
-        if (mode === 'when-idle') return
-        throw new Error('Writing history reload was superseded before it could become authoritative')
-      }
-
-      historyPageRef.current = {
-        sessionId: targetSessionId || undefined,
-        nextBefore: page.nextBefore,
-        hasMore: page.hasMore,
-      }
-      setHasEarlierMessages(page.hasMore)
-      setMessages(filterInternalPlanUIMessages(page.messages))
-    },
-    [client, fixedSessionId, setMessages],
-  )
-
-  const loadHistoryAuthoritative = useCallback(
-    (sessionId?: string) => loadHistoryPage(sessionId, 'authoritative'),
-    [loadHistoryPage],
-  )
-
-  const loadHistory = useCallback(
-    async (sessionId?: string) => {
-      try {
-        await loadHistoryPage(sessionId, 'when-idle')
-      } catch (error) {
-        console.error('Failed to load conversation history', error)
-      }
-    },
-    [loadHistoryPage],
-  )
+  const loadHistoryAuthoritative = useCallback((sessionId?: string) => loadHistoryPage(sessionId, 'authoritative'), [loadHistoryPage])
+  const loadHistory = useCallback(async (sessionId?: string) => {
+    try { await loadHistoryPage(sessionId, 'when-idle') } catch (error) { console.error('Failed to load conversation history', error) }
+  }, [loadHistoryPage])
 
   const loadEarlierHistory = useCallback(async () => {
-    const currentPage = historyPageRef.current
-    if (!currentPage.hasMore || earlierHistoryLoadingRef.current) return
-
-    const historyGeneration = historyRequestGenerationRef.current
-    const requestID = earlierHistoryRequestRef.current + 1
-    earlierHistoryRequestRef.current = requestID
-    earlierHistoryLoadingRef.current = true
+    const cur = pageRef.current
+    if (!cur.hasMore || gens.current.earlierLoading) return
+    const historyGen = gens.current.history
+    const reqID = ++gens.current.earlier
+    gens.current.earlierLoading = true
     setIsLoadingEarlierHistory(true)
-
     try {
-      const page = await client.getMessagesPage(currentPage.sessionId, {
-        before: currentPage.nextBefore,
-      })
-      if (historyGeneration !== historyRequestGenerationRef.current || requestID !== earlierHistoryRequestRef.current) return
-
-      const earlierMessages = filterInternalPlanUIMessages(page.messages)
-      historyPageRef.current = {
-        ...currentPage,
-        nextBefore: page.nextBefore,
-        hasMore: page.hasMore,
-      }
+      const page = await client.getMessagesPage(cur.sessionId, { before: cur.nextBefore })
+      if (historyGen !== gens.current.history || reqID !== gens.current.earlier) return
+      pageRef.current = { ...cur, nextBefore: page.nextBefore, hasMore: page.hasMore }
       setHasEarlierMessages(page.hasMore)
-      setMessages((messages) => reconcileTimelineItems([...earlierMessages, ...messages]))
+      const earlier = filterInternalPlanUIMessages(page.messages)
+      setMessages((messages) => reconcileTimelineItems([...earlier, ...messages]))
     } catch (error) {
-      if (historyGeneration === historyRequestGenerationRef.current && requestID === earlierHistoryRequestRef.current) {
-        console.error('Failed to load earlier conversation history', error)
-      }
+      if (historyGen === gens.current.history && reqID === gens.current.earlier) console.error('Failed to load earlier conversation history', error)
     } finally {
-      if (requestID === earlierHistoryRequestRef.current) {
-        earlierHistoryLoadingRef.current = false
-        setIsLoadingEarlierHistory(false)
-      }
+      if (reqID === gens.current.earlier) { gens.current.earlierLoading = false; setIsLoadingEarlierHistory(false) }
     }
   }, [client, setMessages])
 
-  return {
-    activeSessionId,
-    hasEarlierMessages,
-    isLoadingEarlierHistory,
-    loadEarlierHistory,
-    loadHistory,
-    loadHistoryAuthoritative,
-    loadSessions,
-    sessions,
-    setActiveSessionId,
-  }
+  return { activeSessionId, hasEarlierMessages, isLoadingEarlierHistory, loadEarlierHistory, loadHistory, loadHistoryAuthoritative, loadSessions, sessions, setActiveSessionId }
 }

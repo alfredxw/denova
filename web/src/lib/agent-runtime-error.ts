@@ -7,9 +7,7 @@ export const MODEL_CONTEXT_WINDOW_EXCEEDED_CODE = 'agent_runtime.model_context_w
 export const MODEL_OUTPUT_FILTERED_CODE = 'agent_runtime.model_output_filtered'
 export const MODEL_OUTPUT_INCOMPLETE_CODE = 'agent_runtime.model_output_incomplete'
 
-type Translate = (key: string) => string
-
-const modelErrorTranslationKeys: Record<string, string> = {
+const MODEL_ERROR_KEYS: Record<string, string> = {
   [MODEL_IMAGE_INPUT_REJECTED_CODE]: 'common.modelImageInputRejected',
   [MODEL_REQUEST_TOO_LARGE_CODE]: 'common.modelRequestTooLarge',
   [MODEL_OUTPUT_TRUNCATED_CODE]: 'common.modelOutputTruncated',
@@ -18,22 +16,14 @@ const modelErrorTranslationKeys: Record<string, string> = {
   [MODEL_OUTPUT_INCOMPLETE_CODE]: 'common.modelOutputIncomplete',
 }
 
-export function localizeAgentRuntimeReason(reason: unknown, fallback: string, t: Translate) {
+export function localizeAgentRuntimeReason(reason: unknown, fallback: string, t: (key: string) => string) {
   const value = typeof reason === 'string' ? reason.trim() : ''
-  // The Agent's persisted terminal reason includes the concrete mismatch after
-  // this stable diagnostic. Keep that detail in logs rather than user copy.
-  if (value.startsWith('agent Definition does not match the active transcript')) {
-    return t('chat.runtime.configurationChanged')
-  }
-  const translationKey = modelErrorTranslationKeys[value]
-  if (translationKey) return t(translationKey)
-  return value || fallback
+  if (value.startsWith('agent Definition does not match the active transcript')) return t('chat.runtime.configurationChanged')
+  return MODEL_ERROR_KEYS[value] ? t(MODEL_ERROR_KEYS[value]) : value || fallback
 }
 
-export function localizeAgentRuntimeError(data: Record<string, unknown>, fallback: string, t: Translate) {
-  const translationKey = typeof data.error_key === 'string' ? data.error_key : typeof data.code === 'string' ? modelErrorTranslationKeys[data.code] : undefined
-  const reason = [data.content, data.message, data.error]
-    .find((value): value is string => typeof value === 'string' && Boolean(value.trim()))
-  const summary = translationKey ? t(translationKey) : localizeAgentRuntimeReason(reason, fallback, t)
-  return errorMessage({ ...data, summary })
+export function localizeAgentRuntimeError(data: Record<string, unknown>, fallback: string, t: (key: string) => string) {
+  const key = typeof data.error_key === 'string' ? data.error_key : typeof data.code === 'string' ? MODEL_ERROR_KEYS[data.code] : undefined
+  const reason = [data.content, data.message, data.error].find((v): v is string => typeof v === 'string' && Boolean(v.trim()))
+  return errorMessage({ ...data, summary: key ? t(key) : localizeAgentRuntimeReason(reason, fallback, t) })
 }

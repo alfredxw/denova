@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { BarChart3, ChevronDown, ChevronUp, ClipboardList, List, Loader2, Paperclip, Pause, PenLine, ScrollText, Target, Trash2, X, type LucideIcon } from 'lucide-react'
+import { BarChart3, ChevronDown, ChevronUp, ClipboardList, ImageIcon, List, Loader2, Paperclip, Pause, PenLine, ScrollText, Target, Trash2, X, type LucideIcon } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
+import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuSeparator, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import { AgentApprovalModeMenu } from '@/features/agent-approval/AgentApprovalModeMenu'
 import { useAgentApprovalMode } from '@/features/agent-approval/AgentApprovalProvider'
-import type { ConversationGoal } from '@/features/agent-goal/types'
+import type { ConversationGoal } from '@/features/agent-goal/use-conversation-goal'
 import type { VisibleAgentKey } from '@/features/agents/agent-registry'
 import { ReviewFeedbackTray, reviewFeedbackCommentCount, type ReviewFeedbackBatch, type ReviewFeedbackComment, type ReviewFeedbackSelection } from '@/features/changes/agent/ReviewFeedbackTray'
 import { ConversationConfigError } from '@/features/conversation-config/ConversationConfigError'
@@ -14,117 +15,68 @@ import { useConversationConfig } from '@/features/conversation-config/use-conver
 import type { AgentQuickPromptSettings } from '@/features/settings/types'
 import { useIsMobile } from '@/hooks/useIsMobile'
 import type { AgentRuntimeQueuedCommand, TextSelection } from '@/lib/api'
+import type { AgentPageContext } from '@/lib/api-client/types'
 import { cn } from '@/lib/utils'
 import { workspaceFileName } from '@/lib/workspace-path'
 import { AgentComposerControls } from './AgentComposerControls'
 import { AgentComposerShell } from './AgentComposerShell'
-import { AgentPageAccessories, type AgentPage } from './AgentPageContext'
 import { AgentQueuedCommandList } from './AgentQueuedCommandList'
 import { ComposerAttachmentTray, useComposerAttachments } from './ComposerAttachments'
 import { ComposerMenuCheckboxItem, ComposerMenuItem, ComposerMenuShortcut } from './ComposerMenuRow'
 import { FileReferencePicker, type FileReferencePickerHandle, type ReferencePickerItem } from './FileReferencePicker'
-import { InputCommandMenu, type InputCommandOption } from './InputCommandMenu'
+import { InputCommandMenu, useInputCommands, type BuiltinCommand, type CommandScope, type InputCommandOption, type SkillCommand } from './InputCommandMenu'
 import { ModelProfileSwitcher } from './ModelProfileSwitcher'
 import { TokenUsageDialog, type TokenUsageRecord } from './TokenUsagePanel'
 import { ComposerTokenInput, type ComposerTokenInputHandle, type ComposerTokenSpec, type ComposerTrigger } from './composer-token-input'
 import { useComposerDraft } from './use-composer-draft'
-import { useInputCommands, type BuiltinCommand, type CommandScope, type SkillCommand } from './use-input-commands'
 
 const MAX_TOKEN_USAGE_MENU_COUNT = 10
 
-export interface InputAreaSendOptions {
-  attachments?: File[]
-  onSubmissionAccepted?: () => void
+/** Host-owned page accessories for the shared composer; suggestions fill without submitting. */
+export interface AgentPage {
+  context: AgentPageContext
+  label?: string
+  icon?: LucideIcon
+  referenceCount?: number
+  suggestions?: { label: string; prompt: string }[]
+  actions?: { id: string; label: string }[]
+  onAction: (id: string) => void
 }
 
-export interface InputAreaPrefill {
-  prompt: string
-  nonce: number
-  mode?: 'replace' | 'append'
-}
+export interface InputAreaSendOptions { attachments?: File[]; onSubmissionAccepted?: () => void }
+export interface InputAreaPrefill { prompt: string; nonce: number; mode?: 'replace' | 'append' }
 
 export function applyInputPrefill(current: string, prefill: InputAreaPrefill): string {
-  if (prefill.mode !== 'append' || !current.trim()) return prefill.prompt
-  return `${current.trimEnd()}\n\n${prefill.prompt}`
+  return prefill.mode !== 'append' || !current.trim() ? prefill.prompt : `${current.trimEnd()}\n\n${prefill.prompt}`
 }
 
 interface InputAreaProps {
-  page?: AgentPage
-  autoFocus?: boolean
-  onSend: (message: string, options?: InputAreaSendOptions) => boolean | void | Promise<boolean | void>
-  onStop?: () => void
-  disabled: boolean
-  generationActive: boolean
-  resumeAvailable?: boolean
-  queuedCommands?: AgentRuntimeQueuedCommand[]
-  activeOperationID?: string
-  queueActionPendingCommandID?: string
+  page?: AgentPage; autoFocus?: boolean; onSend: (message: string, options?: InputAreaSendOptions) => boolean | void | Promise<boolean | void>
+  onStop?: () => void; disabled: boolean; generationActive: boolean; resumeAvailable?: boolean
+  queuedCommands?: AgentRuntimeQueuedCommand[]; activeOperationID?: string; queueActionPendingCommandID?: string
   onQueuedCommandSteer?: (item: AgentRuntimeQueuedCommand) => boolean | void | Promise<boolean | void>
   onQueuedCommandDelete?: (item: AgentRuntimeQueuedCommand) => boolean | void | Promise<boolean | void>
   onQueuedCommandEdit?: (item: AgentRuntimeQueuedCommand) => boolean | void | Promise<boolean | void>
-  abortPending?: boolean
-  commandSubmitting?: boolean
-  activeControlsDisabled?: boolean
-  activeStopDisabled?: boolean
-  sendBlocked?: boolean
-  planMode?: boolean
-  onTogglePlanMode?: () => void
-  goal?: ConversationGoal | null
-  goalPending?: boolean
+  abortPending?: boolean; commandSubmitting?: boolean; activeControlsDisabled?: boolean; activeStopDisabled?: boolean
+  sendBlocked?: boolean; planMode?: boolean; onTogglePlanMode?: () => void
+  goal?: ConversationGoal | null; goalPending?: boolean
   onGoalSubmit?: (objective: string, options?: InputAreaSendOptions) => boolean | void | Promise<boolean | void>
-  onGoalPause?: () => void | Promise<void>
-  onGoalClear?: () => void | Promise<void>
-  draftKey?: string
-  persistDraft?: boolean
-  inputPrefill?: InputAreaPrefill | null
-  onInputPrefillConsumed?: () => void
-  referencedFiles?: string[]
-  onReferenceRemove?: (path: string) => void
-  fileSuggestions?: string[]
-  loreReferences?: string[]
-  loreReferenceLabels?: Record<string, string>
-  onLoreReferenceAdd?: (id: string) => void
-  onLoreReferenceRemove?: (id: string) => void
-  loreSuggestions?: ReferencePickerItem[]
-  styleScenes?: string[]
-  onStyleSceneAdd?: (scene: string) => void
-  onStyleSceneRemove?: (scene: string) => void
-  styleSceneSuggestions?: string[]
-  textSelections?: TextSelection[]
-  onTextSelectionRemove?: (index: number) => void
-  reviewFeedback?: ReviewFeedbackBatch | null
-  onReviewFeedbackOpen?: (selection: ReviewFeedbackSelection, comment: ReviewFeedbackComment) => void
-  onReviewFeedbackRemove?: (selection: ReviewFeedbackSelection, commentID: string) => void
-  skills?: SkillCommand[]
-  quickPrompts?: AgentQuickPromptSettings[]
-  commandsEnabled?: boolean
-  commandScope?: CommandScope
-  builtinCommands?: BuiltinCommand[]
-  placeholder?: string
-  disabledPlaceholder?: string
-  onContextAnalyze?: (message: string) => void | Promise<void>
-  tokenUsageMessages?: TokenUsageRecord[]
-  agentKey?: VisibleAgentKey
-  workspace?: string
-  conversationBinding?: ConversationConfigBinding
-  composerSettingsControl?: ReactNode
-  attachmentsEnabled?: boolean
-  onboardingAnchor?: string
-  floating?: boolean
-  onHeightChange?: (height: number) => void
-  contentClassName?: string
+  onGoalPause?: () => void | Promise<void>; onGoalClear?: () => void | Promise<void>
+  draftKey?: string; persistDraft?: boolean; inputPrefill?: InputAreaPrefill | null; onInputPrefillConsumed?: () => void
+  referencedFiles?: string[]; onReferenceRemove?: (path: string) => void; fileSuggestions?: string[]
+  loreReferences?: string[]; loreReferenceLabels?: Record<string, string>; onLoreReferenceAdd?: (id: string) => void; onLoreReferenceRemove?: (id: string) => void; loreSuggestions?: ReferencePickerItem[]
+  styleScenes?: string[]; onStyleSceneAdd?: (scene: string) => void; onStyleSceneRemove?: (scene: string) => void; styleSceneSuggestions?: string[]
+  textSelections?: TextSelection[]; onTextSelectionRemove?: (index: number) => void
+  reviewFeedback?: ReviewFeedbackBatch | null; onReviewFeedbackOpen?: (selection: ReviewFeedbackSelection, comment: ReviewFeedbackComment) => void; onReviewFeedbackRemove?: (selection: ReviewFeedbackSelection, commentID: string) => void
+  skills?: SkillCommand[]; quickPrompts?: AgentQuickPromptSettings[]; commandsEnabled?: boolean; commandScope?: CommandScope; builtinCommands?: BuiltinCommand[]
+  placeholder?: string; disabledPlaceholder?: string; onContextAnalyze?: (message: string) => void | Promise<void>; tokenUsageMessages?: TokenUsageRecord[]
+  agentKey?: VisibleAgentKey; workspace?: string; conversationBinding?: ConversationConfigBinding; composerSettingsControl?: ReactNode
+  attachmentsEnabled?: boolean; onboardingAnchor?: string; floating?: boolean; onHeightChange?: (height: number) => void; contentClassName?: string
 }
 
 function ComposerModeChip({ icon: Icon, label, ariaLabel, disabled, onClose }: { icon: LucideIcon; label: string; ariaLabel: string; disabled: boolean; onClose: () => void }) {
   return (
-    <button
-      type="button"
-      disabled={disabled}
-      onClick={onClose}
-      className="group inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full bg-transparent px-2 text-sm text-[var(--nova-text-faint)] transition-colors hover:bg-[var(--nova-active)] hover:text-[var(--nova-text)] focus-visible:bg-[var(--nova-active)] focus-visible:text-[var(--nova-text)] active:bg-[var(--nova-active)] active:text-[var(--nova-text)] disabled:pointer-events-none disabled:opacity-45"
-      aria-pressed
-      aria-label={ariaLabel}
-    >
+    <button type="button" disabled={disabled} onClick={onClose} aria-pressed aria-label={ariaLabel} className="group inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full bg-transparent px-2 text-sm text-[var(--nova-text-faint)] transition-colors hover:bg-[var(--nova-active)] hover:text-[var(--nova-text)] focus-visible:bg-[var(--nova-active)] focus-visible:text-[var(--nova-text)] active:bg-[var(--nova-active)] active:text-[var(--nova-text)] disabled:pointer-events-none disabled:opacity-45">
       <span className="relative size-3.5 shrink-0" aria-hidden="true">
         <Icon data-slot="composer-mode-icon" className="absolute inset-0 size-3.5 opacity-100 transition-opacity group-hover:opacity-0 group-focus-visible:opacity-0 group-active:opacity-0" />
         <X data-slot="composer-mode-close" className="absolute inset-0 size-3.5 opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100 group-active:opacity-100" />
@@ -135,12 +87,7 @@ function ComposerModeChip({ icon: Icon, label, ariaLabel, disabled, onClose }: {
 }
 
 function AgentGoalCard({ goal, disabled = false, pending = false, onEdit, onPause, onClear }: {
-  goal: ConversationGoal
-  disabled?: boolean
-  pending?: boolean
-  onEdit: () => void
-  onPause: () => void | Promise<void>
-  onClear: () => void | Promise<void>
+  goal: ConversationGoal; disabled?: boolean; pending?: boolean; onEdit: () => void; onPause: () => void | Promise<void>; onClear: () => void | Promise<void>
 }) {
   const { t } = useTranslation()
   const [collapsed, setCollapsed] = useState(false)
@@ -151,8 +98,7 @@ function AgentGoalCard({ goal, disabled = false, pending = false, onEdit, onPaus
     return () => window.clearInterval(timer)
   }, [goal.status])
   const ms = (goal.active_duration_millis || 0) + (goal.status === 'active' && goal.active_since ? Math.max(0, Date.now() - new Date(goal.active_since).getTime()) : 0)
-  const secs = Math.floor(ms / 1000)
-  const mins = Math.floor(secs / 60)
+  const secs = Math.floor(ms / 1000), mins = Math.floor(secs / 60)
   const elapsed = secs < 60 ? `${secs}s` : mins < 60 ? `${mins}m` : `${Math.floor(mins / 60)}h ${mins % 60}m`
   const controlsDisabled = disabled || pending
   const iconBtn = 'h-8 w-8 rounded-[9px] text-[var(--nova-text-faint)] hover:bg-[var(--nova-hover)] hover:text-[var(--nova-text)]'
@@ -164,41 +110,39 @@ function AgentGoalCard({ goal, disabled = false, pending = false, onEdit, onPaus
         <span className="shrink-0 text-sm text-[var(--nova-text-faint)]">{elapsed}</span>
         <div className="ml-auto flex shrink-0 items-center gap-0.5">
           <Button type="button" variant="ghost" size="icon-sm" disabled={controlsDisabled} onClick={onEdit} className={iconBtn} aria-label={t('chat.goal.edit')}><PenLine /></Button>
-          {goal.status === 'active' ? <Button type="button" variant="ghost" size="icon-sm" disabled={controlsDisabled} onClick={() => void onPause()} className={iconBtn} aria-label={t('chat.goal.pause')}>{pending ? <Loader2 className="animate-spin" /> : <Pause />}</Button> : null}
+          {goal.status === 'active' && <Button type="button" variant="ghost" size="icon-sm" disabled={controlsDisabled} onClick={() => void onPause()} className={iconBtn} aria-label={t('chat.goal.pause')}>{pending ? <Loader2 className="animate-spin" /> : <Pause />}</Button>}
           <Button type="button" variant="ghost" size="icon-sm" disabled={controlsDisabled} onClick={() => void onClear()} className="h-8 w-8 rounded-[9px] text-[var(--nova-text-faint)] hover:bg-[var(--nova-danger-bg)] hover:text-[var(--nova-danger)]" aria-label={t('chat.goal.clear')}><Trash2 /></Button>
           <Button type="button" variant="ghost" size="icon-sm" onClick={() => setCollapsed((v) => !v)} className={iconBtn} aria-label={t(collapsed ? 'chat.goal.expand' : 'chat.goal.collapse')}>{collapsed ? <ChevronDown /> : <ChevronUp />}</Button>
         </div>
       </div>
-      {!collapsed ? (
+      {!collapsed && (
         <div className="mt-1 text-sm leading-5 text-[var(--nova-text-muted)]">
           <div className="line-clamp-3 whitespace-pre-wrap">{goal.objective}</div>
-          {goal.report ? <div className="mt-1 line-clamp-2 text-xs text-[var(--nova-text-faint)]">{goal.report}</div> : null}
+          {goal.report && <div className="mt-1 line-clamp-2 text-xs text-[var(--nova-text-faint)]">{goal.report}</div>}
         </div>
-      ) : null}
+      )}
     </section>
   )
 }
 
-export function InputArea(props: InputAreaProps) {
-  const {
-    page, autoFocus = false, onSend, onStop, disabled, generationActive, resumeAvailable = false,
-    queuedCommands = [], activeOperationID = '', queueActionPendingCommandID = '',
-    onQueuedCommandSteer, onQueuedCommandDelete, onQueuedCommandEdit, abortPending = false,
-    commandSubmitting = false, activeControlsDisabled = false, activeStopDisabled,
-    sendBlocked: configuredSendBlocked = false, planMode: configuredPlanMode = false,
-    onTogglePlanMode: configuredOnTogglePlanMode, goal: configuredGoal, goalPending = false,
-    onGoalSubmit: configuredOnGoalSubmit, onGoalPause, onGoalClear, draftKey, persistDraft = false,
-    inputPrefill, onInputPrefillConsumed, referencedFiles = [], onReferenceRemove,
-    fileSuggestions = [], loreReferences = [], loreReferenceLabels = {}, onLoreReferenceAdd,
-    onLoreReferenceRemove, loreSuggestions = [], styleScenes = [], onStyleSceneAdd,
-    onStyleSceneRemove, styleSceneSuggestions = [], textSelections = [], onTextSelectionRemove,
-    reviewFeedback, onReviewFeedbackOpen, onReviewFeedbackRemove, skills = [], quickPrompts = [],
-    commandsEnabled = true, commandScope = 'all', builtinCommands, placeholder, disabledPlaceholder,
-    onContextAnalyze: configuredOnContextAnalyze, tokenUsageMessages = [], agentKey, workspace,
-    conversationBinding, composerSettingsControl, attachmentsEnabled = false, onboardingAnchor,
-    floating = false, onHeightChange, contentClassName,
-  } = props
-
+export function InputArea({
+  page, autoFocus = false, onSend, onStop, disabled, generationActive, resumeAvailable = false,
+  queuedCommands = [], activeOperationID = '', queueActionPendingCommandID = '',
+  onQueuedCommandSteer, onQueuedCommandDelete, onQueuedCommandEdit, abortPending = false,
+  commandSubmitting = false, activeControlsDisabled = false, activeStopDisabled,
+  sendBlocked: configuredSendBlocked = false, planMode: configuredPlanMode = false,
+  onTogglePlanMode: configuredOnTogglePlanMode, goal: configuredGoal, goalPending = false,
+  onGoalSubmit: configuredOnGoalSubmit, onGoalPause, onGoalClear, draftKey, persistDraft = false,
+  inputPrefill, onInputPrefillConsumed, referencedFiles = [], onReferenceRemove,
+  fileSuggestions = [], loreReferences = [], loreReferenceLabels = {}, onLoreReferenceAdd,
+  onLoreReferenceRemove, loreSuggestions = [], styleScenes = [], onStyleSceneAdd,
+  onStyleSceneRemove, styleSceneSuggestions = [], textSelections = [], onTextSelectionRemove,
+  reviewFeedback, onReviewFeedbackOpen, onReviewFeedbackRemove, skills = [], quickPrompts = [],
+  commandsEnabled = true, commandScope = 'all', builtinCommands, placeholder, disabledPlaceholder,
+  onContextAnalyze: configuredOnContextAnalyze, tokenUsageMessages = [], agentKey, workspace,
+  conversationBinding, composerSettingsControl, attachmentsEnabled = false, onboardingAnchor,
+  floating = false, onHeightChange, contentClassName,
+}: InputAreaProps) {
   const { t } = useTranslation()
   const defaultApproval = useAgentApprovalMode()
   const conversationConfig = useConversationConfig(conversationBinding)
@@ -229,9 +173,7 @@ export function InputArea(props: InputAreaProps) {
   const submittingRef = useRef<symbol | null>(null)
   const attachments = useComposerAttachments(attachmentsEnabled && !disabled, draftKey ? `chat:${draftKey}` : undefined)
   const effectiveCommandScope: CommandScope = commandsEnabled ? commandScope : 'none'
-  const defaultPlaceholder = (skills.length > 0 || quickPrompts.some((p) => p.enabled)) && effectiveCommandScope !== 'none'
-    ? t('chat.input.placeholderWithSkills')
-    : t('chat.input.placeholder')
+  const defaultPlaceholder = (skills.length > 0 || quickPrompts.some((p) => p.enabled)) && effectiveCommandScope !== 'none' ? t('chat.input.placeholderWithSkills') : t('chat.input.placeholder')
   const {
     filteredCommands, filteredBuiltinCommands, filteredQuickPromptCommands, filteredSkillCommands,
     showCommands, setShowCommands, setCommandQuery, activeCommandIndex, setActiveCommandIndex,
@@ -246,8 +188,7 @@ export function InputArea(props: InputAreaProps) {
   const hasReferences = textSelections.length > 0 || hasReviewFeedback || attachments.items.length > 0
   const knownFileTokens = useMemo(() => Array.from(new Set([...fileSuggestions, ...referencedFiles])), [fileSuggestions, referencedFiles])
   const knownLoreTokens = useMemo(() => {
-    const byID = new Map<string, string>()
-    for (const item of loreSuggestions) byID.set(item.value, item.label)
+    const byID = new Map(loreSuggestions.map((i) => [i.value, i.label]))
     for (const id of loreReferences) byID.set(id, loreReferenceLabels[id] || byID.get(id) || id)
     return Array.from(byID.entries()).map(([id, label]) => ({ id, label }))
   }, [loreReferenceLabels, loreReferences, loreSuggestions])
@@ -257,7 +198,7 @@ export function InputArea(props: InputAreaProps) {
   ], [fileSuggestions, loreSuggestions])
   const externalTokens = useMemo<ComposerTokenSpec[]>(() => [
     ...referencedFiles.map((path) => ({ kind: 'file' as const, value: path, label: workspaceFileName(path) })),
-    ...loreReferences.map((id) => ({ kind: 'lore' as const, value: id, label: loreReferenceLabels[id] || knownLoreTokens.find((item) => item.id === id)?.label || id })),
+    ...loreReferences.map((id) => ({ kind: 'lore' as const, value: id, label: loreReferenceLabels[id] || knownLoreTokens.find((i) => i.id === id)?.label || id })),
     ...styleScenes.map((scene) => ({ kind: 'style' as const, value: scene, label: scene })),
   ], [knownLoreTokens, loreReferenceLabels, loreReferences, referencedFiles, styleScenes])
   const tokenUsageCount = useMemo(
@@ -280,9 +221,7 @@ export function InputArea(props: InputAreaProps) {
     onInputPrefillConsumed?.()
   }, [clearPopups, inputPrefill, onInputPrefillConsumed, setValue])
 
-  const syncHeight = useCallback(() => {
-    if (rootRef.current) onHeightChange?.(Math.ceil(rootRef.current.getBoundingClientRect().height))
-  }, [onHeightChange])
+  const syncHeight = useCallback(() => { if (rootRef.current) onHeightChange?.(Math.ceil(rootRef.current.getBoundingClientRect().height)) }, [onHeightChange])
   useLayoutEffect(syncHeight, [value, hasReferences, showCommands, referenceQuery, styleSceneQuery, externalTokens, attachments.items.length, syncHeight])
   useEffect(() => {
     if (!onHeightChange) return
@@ -295,9 +234,7 @@ export function InputArea(props: InputAreaProps) {
 
   const handleTriggerChange = (trigger: ComposerTrigger | null) => {
     const slash = effectiveCommandScope !== 'none' && trigger?.kind === 'slash'
-    setCommandQuery(slash ? trigger.query : null)
-    setShowCommands(slash)
-    setActiveCommandIndex(0)
+    setCommandQuery(slash ? trigger.query : null); setShowCommands(slash); setActiveCommandIndex(0)
     setReferenceQuery(trigger?.kind === 'reference' ? trigger.query : null)
     setStyleSceneQuery(trigger?.kind === 'style' ? trigger.query : null)
   }
@@ -306,13 +243,11 @@ export function InputArea(props: InputAreaProps) {
   const togglePlanModeExclusive = () => { if (!planMode) setGoalMode(false); onTogglePlanMode?.() }
 
   const selectCommand = (command: InputCommandOption) => {
-    const { cmd } = command
     if (command.source === 'quick-prompt') inputRef.current?.replaceActiveTriggerText(command.prompt)
-    else if (cmd === '/goal' && onGoalSubmit) { inputRef.current?.replaceActiveTriggerText(''); setGoalModeExclusive(true) }
-    else if (command.source === 'skill') { const name = cmd.replace(/^\//, ''); inputRef.current?.replaceActiveTriggerWithToken({ kind: 'skill', value: name, label: name }) }
-    else inputRef.current?.replaceActiveTriggerText(`${cmd} `)
-    setShowCommands(false); setCommandQuery(null); setActiveCommandIndex(0)
-    inputRef.current?.focus()
+    else if (command.cmd === '/goal' && onGoalSubmit) { inputRef.current?.replaceActiveTriggerText(''); setGoalModeExclusive(true) }
+    else if (command.source === 'skill') { const name = command.cmd.replace(/^\//, ''); inputRef.current?.replaceActiveTriggerWithToken({ kind: 'skill', value: name, label: name }) }
+    else inputRef.current?.replaceActiveTriggerText(`${command.cmd} `)
+    setShowCommands(false); setCommandQuery(null); setActiveCommandIndex(0); inputRef.current?.focus()
   }
 
   const handleSend = async () => {
@@ -320,21 +255,18 @@ export function InputArea(props: InputAreaProps) {
     if ((!trimmed && !hasReviewFeedback && !attachments.files.length && !canResume) || disabled || sendBlocked || !approvalReady || submittingRef.current) return
     const submittedAttachments = attachments.files
     const submission = Symbol()
-    submittingRef.current = submission
-    setSubmitting(true)
+    submittingRef.current = submission; setSubmitting(true)
     let accepted = false
     const unlock = () => { if (submittingRef.current === submission) { submittingRef.current = null; setSubmitting(false) } }
     const onSubmissionAccepted = () => {
       if (accepted) return
-      accepted = true
-      draft.accept()
+      accepted = true; draft.accept()
       if (submittingRef.current === submission) { if (goalMode) setGoalMode(false); clearPopups() }
       unlock()
     }
     attachments.clear()
     try {
-      const send = goalMode && onGoalSubmit ? onGoalSubmit : onSend
-      const result = await send(trimmed, { attachments: submittedAttachments.length ? submittedAttachments : undefined, onSubmissionAccepted })
+      const result = await (goalMode && onGoalSubmit ? onGoalSubmit : onSend)(trimmed, { attachments: submittedAttachments.length ? submittedAttachments : undefined, onSubmissionAccepted })
       if (result !== false) onSubmissionAccepted()
     } catch { /* displayed by owning conversation */ } finally {
       if (!accepted && submittingRef.current === submission) attachments.addFiles(submittedAttachments)
@@ -346,7 +278,6 @@ export function InputArea(props: InputAreaProps) {
     const isMod = e.metaKey || e.ctrlKey
     const canPickCommand = effectiveCommandScope !== 'none' && showCommands && filteredCommands.length > 0
     const activePicker = referenceQuery !== null ? referencePickerRef.current : styleSceneQuery !== null ? stylePickerRef.current : null
-
     if (e.key === 'Tab' && e.shiftKey && onTogglePlanMode && !disabled) { e.preventDefault(); togglePlanModeExclusive(); return true }
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       const dir = e.key === 'ArrowDown' ? 1 : -1
@@ -358,12 +289,11 @@ export function InputArea(props: InputAreaProps) {
       e.preventDefault()
       if (canPickCommand) { selectCommand(filteredCommands[activeCommandIndex] ?? filteredCommands[0]); return true }
       if (activePicker?.selectActive()) return true
-      void handleSend()
-      return true
+      void handleSend(); return true
     }
     if (e.key === 'Tab' && !e.shiftKey) {
       if (canPickCommand) { e.preventDefault(); selectCommand(filteredCommands[activeCommandIndex] ?? filteredCommands[0]); return true }
-      if (activePicker?.selectActive()) { e.preventDefault(); return true }
+      if (activePicker?.selectActive()) return true
     }
     if (e.key === 'Escape') { clearPopups(); return true }
     if (isMod && e.key === 'a') { e.stopPropagation(); inputRef.current?.select(); return true }
@@ -373,36 +303,34 @@ export function InputArea(props: InputAreaProps) {
     return false
   }
 
+  const PageIcon = page?.icon ?? ImageIcon
+  const hasSendableContent = Boolean(value.trim() || hasReviewFeedback || attachments.files.length)
+
   return (
-    <div
-      ref={rootRef}
-      {...attachments.dropProps}
-      data-onboarding-anchor={onboardingAnchor}
-      className={cn(
-        floating ? 'nova-chat-input-area nova-chat-input-area-floating' : 'nova-chat-input-area relative border-t border-[var(--nova-border)] p-3',
-        floating && contentClassName && 'nova-chat-input-area-content-aligned',
-      )}
-    >
+    <div ref={rootRef} {...attachments.dropProps} data-onboarding-anchor={onboardingAnchor} className={cn(floating ? 'nova-chat-input-area nova-chat-input-area-floating' : 'nova-chat-input-area relative border-t border-[var(--nova-border)] p-3', floating && contentClassName && 'nova-chat-input-area-content-aligned')}>
       <div className={cn('relative', contentClassName, contentClassName && 'px-6')}>
         <InputCommandMenu open={showCommands && filteredCommands.length > 0} skillsOnly={effectiveCommandScope === 'skills'} builtinCommands={filteredBuiltinCommands} skillCommands={filteredSkillCommands} quickPromptCommands={filteredQuickPromptCommands} activeIndex={activeCommandIndex} onActiveIndexChange={setActiveCommandIndex} onSelect={selectCommand} />
         <FileReferencePicker ref={referencePickerRef} open={referenceQuery !== null && referencePickerItems.length > 0} query={referenceQuery || ''} items={referencePickerItems} onSelect={(item) => {
           inputRef.current?.replaceActiveTriggerWithToken({ kind: item.kind === 'lore' ? 'lore' : 'file', value: item.value, label: item.label })
           if (item.kind === 'lore') onLoreReferenceAdd?.(item.value)
-          setReferenceQuery(null)
-          inputRef.current?.focus()
+          setReferenceQuery(null); inputRef.current?.focus()
         }} />
         <FileReferencePicker ref={stylePickerRef} open={styleSceneQuery !== null && styleSceneSuggestions.length > 0} query={styleSceneQuery || ''} items={styleSceneSuggestions} onSelect={({ value: scene }) => {
           inputRef.current?.replaceActiveTriggerWithToken({ kind: 'style', value: scene, label: scene })
-          onStyleSceneAdd?.(scene)
-          setStyleSceneQuery(null)
-          inputRef.current?.focus()
+          onStyleSceneAdd?.(scene); setStyleSceneQuery(null); inputRef.current?.focus()
         }} trigger="#" placeholder={t('chat.styleReference.placeholder')} emptyText={t('chat.styleReference.empty')} heading={t('chat.styleReference.heading')} />
 
-        {page && <AgentPageAccessories page={page} onPrefill={(prompt) => { setValue(prompt); inputRef.current?.focus() }} />}
+        {page && (
+          <div className="pointer-events-auto mb-2 flex min-w-0 flex-col gap-2" data-agent-page={page.context.page_id}>
+            {page.label && <Badge variant="secondary" className="max-w-full self-start"><PageIcon /><span className="truncate">{page.label}</span></Badge>}
+            <div className="flex flex-wrap gap-1">
+              {page.actions?.map((a) => <Button key={a.id} type="button" size="xs" variant="outline" onClick={() => page.onAction(a.id)}><Paperclip />{a.label}{page.referenceCount ? ` ${page.referenceCount}` : ''}</Button>)}
+              {page.suggestions?.map((s) => <Button key={s.label} type="button" size="xs" variant="ghost" onClick={() => { setValue(s.prompt); inputRef.current?.focus() }}>{s.label}</Button>)}
+            </div>
+          </div>
+        )}
         <AgentQueuedCommandList items={queuedCommands} pendingCommandID={queueActionPendingCommandID} disabled={disabled || abortPending || commandSubmitting} activeOperationID={activeOperationID} steerDisabled={activeControlsDisabled} onSteer={onQueuedCommandSteer} onDelete={onQueuedCommandDelete} onEdit={onQueuedCommandEdit} />
-        {goal && onGoalPause && onGoalClear ? (
-          <AgentGoalCard goal={goal} pending={goalPending} disabled={disabled || activeControlsDisabled} onEdit={() => { setValue(goal.objective); setGoalModeExclusive(true); window.requestAnimationFrame(() => inputRef.current?.focus()) }} onPause={onGoalPause} onClear={onGoalClear} />
-        ) : null}
+        {goal && onGoalPause && onGoalClear && <AgentGoalCard goal={goal} pending={goalPending} disabled={disabled || activeControlsDisabled} onEdit={() => { setValue(goal.objective); setGoalModeExclusive(true); window.requestAnimationFrame(() => inputRef.current?.focus()) }} onPause={onGoalPause} onClear={onGoalClear} />}
 
         <ConversationConfigError controller={conversationConfig} agentKey={agentKey} />
         <AgentComposerShell
@@ -410,15 +338,12 @@ export function InputArea(props: InputAreaProps) {
           references={hasReferences ? (
             <>
               <ComposerAttachmentTray items={attachments.items} onRemove={attachments.remove} />
-              {reviewFeedback && onReviewFeedbackRemove ? <ReviewFeedbackTray feedback={reviewFeedback} onOpen={onReviewFeedbackOpen} onRemove={onReviewFeedbackRemove} /> : null}
+              {reviewFeedback && onReviewFeedbackRemove && <ReviewFeedbackTray feedback={reviewFeedback} onOpen={onReviewFeedbackOpen} onRemove={onReviewFeedbackRemove} />}
               {textSelections.length > 0 && (
                 <div className="mb-2 flex flex-wrap gap-1.5">
                   {textSelections.map((sel, idx) => (
                     <span key={idx} className="inline-flex max-w-full items-center gap-1 rounded-md bg-[var(--nova-success-bg)] px-2 py-0.5 text-xs text-[var(--nova-success)]">
-                      <span className="truncate">
-                        {sel.fileName}:L{sel.startLine}{sel.endLine !== sel.startLine && `-L${sel.endLine}`}{' '}
-                        <span className="text-[var(--nova-success-muted)]">{sel.content.length > 30 ? `${sel.content.slice(0, 30)}…` : sel.content}</span>
-                      </span>
+                      <span className="truncate">{sel.fileName}:L{sel.startLine}{sel.endLine !== sel.startLine && `-L${sel.endLine}`} <span className="text-[var(--nova-success-muted)]">{sel.content.length > 30 ? `${sel.content.slice(0, 30)}…` : sel.content}</span></span>
                       {onTextSelectionRemove && <button type="button" className="rounded text-[var(--nova-success-muted)] hover:text-[var(--nova-text)]" onClick={() => onTextSelectionRemove(idx)}>×</button>}
                     </span>
                   ))}
@@ -428,28 +353,16 @@ export function InputArea(props: InputAreaProps) {
           ) : undefined}
           input={(
             <ComposerTokenInput
-              ref={inputRef}
-              value={value}
-              onChange={setValue}
-              onTriggerChange={handleTriggerChange}
+              ref={inputRef} value={value} onChange={setValue} onTriggerChange={handleTriggerChange}
               onTokenRemove={(token) => {
                 if (token.kind === 'file' && referencedFiles.includes(token.value)) onReferenceRemove?.(token.value)
                 if (token.kind === 'lore' && loreReferences.includes(token.value)) onLoreReferenceRemove?.(token.value)
                 if (token.kind === 'style' && styleScenes.includes(token.value)) onStyleSceneRemove?.(token.value)
               }}
-              onEditorKeyDown={handleKeyDown}
-              knownSkills={skills.map((s) => s.name)}
-              knownFiles={knownFileTokens}
-              knownLore={knownLoreTokens}
-              knownStyleScenes={styleSceneSuggestions}
-              externalTokens={externalTokens}
+              onEditorKeyDown={handleKeyDown} knownSkills={skills.map((s) => s.name)} knownFiles={knownFileTokens} knownLore={knownLoreTokens}
+              knownStyleScenes={styleSceneSuggestions} externalTokens={externalTokens}
               placeholder={disabled ? (disabledPlaceholder ?? t('chat.input.disabledPlaceholder')) : goalMode ? t('chat.goal.placeholder') : (placeholder ?? defaultPlaceholder)}
-              disabled={disabled}
-              rows={1}
-              minRows={1}
-              maxRows={isMobile ? 5 : 10}
-              multilineMode="always"
-              enterKeyHint={isMobile ? 'enter' : 'send'}
+              disabled={disabled} rows={1} minRows={1} maxRows={isMobile ? 5 : 10} multilineMode="always" enterKeyHint={isMobile ? 'enter' : 'send'}
               className="nova-agent-composer-textarea nova-agent-token-input min-h-[42px] resize-none border-0 bg-transparent px-1 py-[9px] text-sm leading-6 text-[var(--nova-text)] shadow-none placeholder:text-[var(--nova-text-faint)] focus-visible:border-transparent focus-visible:ring-0 disabled:opacity-50"
             />
           )}
@@ -462,19 +375,14 @@ export function InputArea(props: InputAreaProps) {
                   </Button>
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="start" side="top" className="w-80 max-w-[calc(100vw-1rem)] border-[var(--nova-border)] bg-[var(--nova-surface-2)] p-2 text-[var(--nova-text)]">
-                  {generationActive ? (
-                    <>
-                      <div role="note" className="px-2 py-1.5 text-[11px] leading-4 text-[var(--nova-text-faint)]">{t('chat.input.changesApplyNextTurn')}</div>
-                      <DropdownMenuSeparator className="bg-[var(--nova-border-soft)]" />
-                    </>
-                  ) : null}
-                  {attachmentsEnabled || onGoalSubmit || onTogglePlanMode ? (
+                  {generationActive && (<><div role="note" className="px-2 py-1.5 text-[11px] leading-4 text-[var(--nova-text-faint)]">{t('chat.input.changesApplyNextTurn')}</div><DropdownMenuSeparator className="bg-[var(--nova-border-soft)]" /></>)}
+                  {(attachmentsEnabled || onGoalSubmit || onTogglePlanMode) && (
                     <DropdownMenuGroup>
-                      {attachmentsEnabled ? <ComposerMenuItem icon={Paperclip} label={t('chat.attachment.add')} disabled={disabled} onSelect={attachments.openPicker} /> : null}
-                      {onGoalSubmit ? <ComposerMenuCheckboxItem icon={Target} label={t('chat.goal.short')} checked={goalMode} disabled={disabled} onCheckedChange={(c) => setGoalModeExclusive(c === true)} /> : null}
-                      {onTogglePlanMode ? <ComposerMenuCheckboxItem icon={ClipboardList} label={t('chat.plan.short')} detail={<ComposerMenuShortcut>Shift+Tab</ComposerMenuShortcut>} checked={planMode} disabled={disabled} onCheckedChange={togglePlanModeExclusive} /> : null}
+                      {attachmentsEnabled && <ComposerMenuItem icon={Paperclip} label={t('chat.attachment.add')} disabled={disabled} onSelect={attachments.openPicker} />}
+                      {onGoalSubmit && <ComposerMenuCheckboxItem icon={Target} label={t('chat.goal.short')} checked={goalMode} disabled={disabled} onCheckedChange={(c) => setGoalModeExclusive(c === true)} />}
+                      {onTogglePlanMode && <ComposerMenuCheckboxItem icon={ClipboardList} label={t('chat.plan.short')} detail={<ComposerMenuShortcut>Shift+Tab</ComposerMenuShortcut>} checked={planMode} disabled={disabled} onCheckedChange={togglePlanModeExclusive} />}
                     </DropdownMenuGroup>
-                  ) : null}
+                  )}
                   {composerSettingsControl}
                   <DropdownMenuGroup>
                     <ComposerMenuItem icon={BarChart3} label={t('chat.tokenUsage.action')} detail={t('chat.tokenUsage.subtitle', { count: tokenUsageCount })} detailTone="faint" onSelect={() => setTokenUsageOpen(true)} />
@@ -483,11 +391,11 @@ export function InputArea(props: InputAreaProps) {
                 </DropdownMenuContent>
               </DropdownMenu>
               <AgentApprovalModeMenu runActive={generationActive} conversationConfig={conversationBinding ? conversationConfig : undefined} />
-              {planMode && onTogglePlanMode ? (
-                <ComposerModeChip icon={ClipboardList} label={t('chat.plan.short')} ariaLabel={t('chat.plan.exit')} disabled={disabled} onClose={() => { togglePlanModeExclusive(); window.requestAnimationFrame(() => inputRef.current?.focus()) }} />
-              ) : goalMode && onGoalSubmit ? (
-                <ComposerModeChip icon={Target} label={t('chat.goal.short')} ariaLabel={t('chat.goal.exitMode')} disabled={disabled} onClose={() => { setGoalMode(false); window.requestAnimationFrame(() => inputRef.current?.focus()) }} />
-              ) : null}
+              {planMode && onTogglePlanMode
+                ? <ComposerModeChip icon={ClipboardList} label={t('chat.plan.short')} ariaLabel={t('chat.plan.exit')} disabled={disabled} onClose={() => { togglePlanModeExclusive(); window.requestAnimationFrame(() => inputRef.current?.focus()) }} />
+                : goalMode && onGoalSubmit
+                  ? <ComposerModeChip icon={Target} label={t('chat.goal.short')} ariaLabel={t('chat.goal.exitMode')} disabled={disabled} onClose={() => { setGoalMode(false); window.requestAnimationFrame(() => inputRef.current?.focus()) }} />
+                  : null}
               <TokenUsageDialog projectId={conversationBinding?.project_id} open={tokenUsageOpen} messages={tokenUsageMessages} onOpenChange={setTokenUsageOpen} />
               {attachments.input}
             </>
@@ -495,17 +403,9 @@ export function InputArea(props: InputAreaProps) {
           toolbarEnd={<ModelProfileSwitcher agentKey={agentKey} workspace={workspace} conversationConfig={conversationBinding ? conversationConfig : undefined} disabled={disabled} runActive={generationActive} />}
           submitControl={(
             <AgentComposerControls
-              generationActive={generationActive}
-              hasSendableContent={Boolean(value.trim() || hasReviewFeedback || attachments.files.length)}
-              resumeAvailable={canResume}
-              onStop={onStop}
-              onSend={handleSend}
-              sendDisabled={sendBlocked || !approvalReady || submitting || (!value.trim() && !hasReviewFeedback && !attachments.files.length && !canResume)}
-              disabled={disabled}
-              abortPending={abortPending}
-              actionPending={commandSubmitting}
-              activeControlsDisabled={activeControlsDisabled}
-              stopDisabled={activeStopDisabled}
+              generationActive={generationActive} hasSendableContent={hasSendableContent} resumeAvailable={canResume} onStop={onStop} onSend={handleSend}
+              sendDisabled={sendBlocked || !approvalReady || submitting || (!hasSendableContent && !canResume)}
+              disabled={disabled} abortPending={abortPending} actionPending={commandSubmitting} activeControlsDisabled={activeControlsDisabled} stopDisabled={activeStopDisabled}
             />
           )}
         />

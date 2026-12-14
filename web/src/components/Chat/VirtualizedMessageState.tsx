@@ -20,16 +20,15 @@ export function useVirtualizedMessageState<T>(slot: string, initial: T | (() => 
   const row = useContext(RowContext)
   const [fallback] = useState(createMessageState)
   const store = shared && row ? shared : fallback
-  const initialRef = useRef<{ slot: string; value: T } | null>(null)
-  if (!initialRef.current || initialRef.current.slot !== slot) initialRef.current = { slot, value: typeof initial === 'function' ? (initial as () => T)() : initial }
-  const initialValue = initialRef.current.value
-  const value = useStore(store, state => (state[row]?.[slot] as T | undefined) ?? initialValue)
+  const initRef = useRef<{ slot: string; value: T } | null>(null)
+  if (!initRef.current || initRef.current.slot !== slot) initRef.current = { slot, value: typeof initial === 'function' ? (initial as () => T)() : initial }
+  const initialValue = initRef.current.value
+  const value = useStore(store, (s) => (s[row]?.[slot] as T | undefined) ?? initialValue)
   const setValue = useCallback((update: SetStateAction<T>) => {
-    store.setState(state => {
-      const previous = (state[row]?.[slot] as T | undefined) ?? initialValue
-      const next = typeof update === 'function' ? (update as (value: T) => T)(previous) : update
-      if (Object.is(previous, next)) return state
-      return { ...state, [row]: { ...state[row], [slot]: next } }
+    store.setState((s) => {
+      const prev = (s[row]?.[slot] as T | undefined) ?? initialValue
+      const next = typeof update === 'function' ? (update as (v: T) => T)(prev) : update
+      return Object.is(prev, next) ? s : { ...s, [row]: { ...s[row], [slot]: next } }
     }, true)
   }, [initialValue, row, slot, store])
   return [value, setValue]

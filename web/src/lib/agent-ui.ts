@@ -1,12 +1,4 @@
-import {
-  createSSEConnectionScope,
-  fetchAPI,
-  parseTimelineEventStream,
-  responseAPIError,
-  SSE_HEADER_TIMEOUT_MS,
-  SSE_RECONNECT_HEADER_TIMEOUT_MS,
-  SSE_STALE_TIMEOUT_MS,
-} from './api-client/client'
+import { createSSEConnectionScope, fetchAPI, parseTimelineEventStream, responseAPIError, SSE_HEADER_TIMEOUT_MS, SSE_RECONNECT_HEADER_TIMEOUT_MS, SSE_STALE_TIMEOUT_MS } from './api-client/client'
 import type { AgentPageContext, ToolPresentation, UserMessageReference } from './api-client/types'
 import type { ChatAttachmentDescriptor, ChatAttachmentUpload } from './chat-attachments'
 
@@ -16,61 +8,23 @@ export type AgentTimelineItemStatus = 'running' | 'success' | 'error' | 'cancell
 export type InitialSubmissionOutcome = 'accepted' | 'rejected' | 'uncertain'
 
 export interface AgentMessageMetadata {
-  created_at?: string
-  display_role?: AgentDisplayRole
-  display_phase?: 'candidate' | 'progress' | 'final' | 'partial'
-  history_type?: string
-  run_id?: string
-  agent_cycle?: number
-  display_segment_id?: string
-  canonical_message_id?: string
-  agent_kind?: string
-  agent_name?: string
-  root_agent_name?: string
-  run_path?: string[]
-  subagent?: boolean
-  subagent_session_id?: string
-  subagent_type?: string
-  provider_call_id?: string
-  parent_call_id?: string
-  display_hidden?: boolean
-  streaming_target_content?: string
-  turn_id?: string
-  navigation_turn_id?: string
-  execution_details_deferred?: boolean
-  turn_versions?: { turn_id: string; ts: string; current?: boolean }[]
-  turn_version_index?: number
-  user_references?: UserMessageReference[]
-  tool_presentation?: ToolPresentation
-  attachments?: ChatAttachmentDescriptor[]
+  created_at?: string; display_role?: AgentDisplayRole; display_phase?: 'candidate' | 'progress' | 'final' | 'partial'; history_type?: string
+  run_id?: string; agent_cycle?: number; display_segment_id?: string; canonical_message_id?: string
+  agent_kind?: string; agent_name?: string; root_agent_name?: string; run_path?: string[]
+  subagent?: boolean; subagent_session_id?: string; subagent_type?: string; provider_call_id?: string; parent_call_id?: string
+  display_hidden?: boolean; streaming_target_content?: string; turn_id?: string; navigation_turn_id?: string
+  execution_details_deferred?: boolean; turn_versions?: { turn_id: string; ts: string; current?: boolean }[]; turn_version_index?: number
+  user_references?: UserMessageReference[]; tool_presentation?: ToolPresentation; attachments?: ChatAttachmentDescriptor[]
 }
 
 export interface AgentTimelineItem {
-  id: string
-  kind: AgentTimelineItemKind
-  status?: AgentTimelineItemStatus
-  streaming?: boolean
-  text?: string
-  tool_call_id?: string
-  tool_name?: string
-  input_text?: string
-  input?: unknown
-  output?: unknown
-  error_text?: string
-  display_truncated?: boolean
-  illustration?: unknown
-  data?: Record<string, unknown>
-  metadata?: AgentMessageMetadata
+  id: string; kind: AgentTimelineItemKind; status?: AgentTimelineItemStatus; streaming?: boolean; text?: string
+  tool_call_id?: string; tool_name?: string; input_text?: string; input?: unknown; output?: unknown
+  error_text?: string; display_truncated?: boolean; illustration?: unknown; data?: Record<string, unknown>; metadata?: AgentMessageMetadata
 }
 
 export type AgentUIMessage = AgentTimelineItem
-
-export interface TimelineRetryInfo {
-  attempt?: number
-  max_attempts?: number
-  delay_ms?: number
-  output_state?: string
-}
+export interface TimelineRetryInfo { attempt?: number; max_attempts?: number; delay_ms?: number; output_state?: string }
 
 export type TimelineStreamEvent =
   | { event: 'item.upsert'; seq?: number; data: AgentTimelineItem }
@@ -83,27 +37,10 @@ export type TimelineStreamEvent =
   | { event: 'checkpoint.commit'; seq?: number; data: { version?: number; cursor?: number } }
   | { event: 'turn.done'; seq?: number; data: { reason: string } }
 
-export interface AgentChatTransportOptions {
-  api?: string
-  streamApi?: string
-  scope?: Record<string, string>
-}
-
-export interface AgentChatRequestMetadata {
-  onSubmissionAccepted?: () => void
-}
-
-export interface AgentSendOptions {
-  body?: Record<string, unknown>
-  headers?: HeadersInit
-  metadata?: AgentChatRequestMetadata
-  abortSignal?: AbortSignal
-  messages?: AgentTimelineItem[]
-}
-
-export interface AgentReconnectOptions {
-  headers?: HeadersInit
-}
+export interface AgentChatTransportOptions { api?: string; streamApi?: string; scope?: Record<string, string> }
+export interface AgentChatRequestMetadata { onSubmissionAccepted?: () => void }
+export interface AgentSendOptions { body?: Record<string, unknown>; headers?: HeadersInit; metadata?: AgentChatRequestMetadata; abortSignal?: AbortSignal; messages?: AgentTimelineItem[] }
+export interface AgentReconnectOptions { headers?: HeadersInit }
 
 export interface AgentTimelineTransport {
   sendMessages(options: AgentSendOptions): Promise<ReadableStream<TimelineStreamEvent>>
@@ -114,20 +51,11 @@ export interface AgentTimelineTransport {
 }
 
 interface AgentChatRequestBody {
-  page_context?: AgentPageContext
-  command_id?: string
-  resume_interruption_id?: string
-  references?: string[]
-  lore_references?: string[]
-  style_scenes?: string[]
+  page_context?: AgentPageContext; command_id?: string; resume_interruption_id?: string
+  references?: string[]; lore_references?: string[]; style_scenes?: string[]
   selections?: Array<{ file_name: string; start_line: number; end_line: number; content: string }>
-  ide_context?: { current_file?: string; open_files?: string[] }
-  plan_mode?: boolean
-  writing_skill?: string
-  image_preset_id?: string
-  teller_id?: string
-  comment_ids?: string[]
-  attachments?: ChatAttachmentUpload[]
+  ide_context?: { current_file?: string; open_files?: string[] }; plan_mode?: boolean
+  writing_skill?: string; image_preset_id?: string; teller_id?: string; comment_ids?: string[]; attachments?: ChatAttachmentUpload[]
 }
 
 export class AgentChatTransport implements AgentTimelineTransport {
@@ -140,77 +68,59 @@ export class AgentChatTransport implements AgentTimelineTransport {
   private readonly scope: Record<string, string>
 
   constructor(options: AgentChatTransportOptions = {}) {
-    this.api = options.api || ''
-    this.streamApi = options.streamApi || ''
-    this.scope = { ...(options.scope || {}) }
+    this.api = options.api || ''; this.streamApi = options.streamApi || ''; this.scope = { ...(options.scope || {}) }
+  }
+
+  private async openStream(url: string, init: RequestInit, headerTimeoutMs: number, signal?: AbortSignal, onResponse?: (res: Response) => boolean | void): Promise<ReadableStream<TimelineStreamEvent> | null> {
+    const connection = createSSEConnectionScope({ headerTimeoutMs, signal })
+    try {
+      const response = await fetchAPI(url, { ...init, signal: connection.signal })
+      connection.markHeadersReceived()
+      if (onResponse?.(response) === false) { connection.cleanup(); return null }
+      if (!response.ok) throw await responseAPIError(response)
+      if (!response.body) throw new Error('Agent display stream response has no body')
+      return parseTimelineEventStream(response.body, { staleTimeoutMs: SSE_STALE_TIMEOUT_MS, onStale: connection.abortStale, onClose: connection.cleanup })
+    } catch (error) { connection.cleanup(); throw error }
   }
 
   async sendMessages(options: AgentSendOptions): Promise<ReadableStream<TimelineStreamEvent>> {
     this.clearActiveStreamTarget()
     if (!this.api) throw new Error('Agent chat endpoint is not configured')
     const latestUser = [...(options.messages || [])].reverse().find((m) => m.kind === 'user' && (m.text || '').trim())?.text?.trim() || ''
-    const payload: Record<string, unknown> = {
-      ...(options.body || {}),
-      message: (typeof options.body?.message === 'string' && options.body.message) || latestUser,
-      ...this.scope,
-    }
+    const payload: Record<string, unknown> = { ...(options.body || {}), message: (typeof options.body?.message === 'string' && options.body.message) || latestUser, ...this.scope }
     const commandID = typeof payload.command_id === 'string' ? payload.command_id.trim() : ''
-    const connection = createSSEConnectionScope({ headerTimeoutMs: SSE_HEADER_TIMEOUT_MS, signal: options.abortSignal })
     try {
-      const response = await fetchAPI(this.api, {
+      const stream = await this.openStream(this.api, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...(options.headers ? Object.fromEntries(new Headers(options.headers).entries()) : {}) },
         body: JSON.stringify(payload),
-        signal: connection.signal,
+      }, SSE_HEADER_TIMEOUT_MS, options.abortSignal, (res) => {
+        if (commandID) this.initialSubmissionOutcomes.set(commandID, initialSubmissionOutcomeForStatus(res.status))
+        if (res.ok && res.body) options.metadata?.onSubmissionAccepted?.()
       })
-      connection.markHeadersReceived()
-      if (commandID) this.initialSubmissionOutcomes.set(commandID, initialSubmissionOutcomeForStatus(response.status))
-      if (!response.ok) throw await responseAPIError(response)
-      if (!response.body) throw new Error('Agent display stream response has no body')
-      options.metadata?.onSubmissionAccepted?.()
-      return parseTimelineEventStream(response.body, { staleTimeoutMs: SSE_STALE_TIMEOUT_MS, onStale: connection.abortStale, onClose: connection.cleanup })
+      return stream!
     } catch (error) {
-      connection.cleanup()
       if (commandID && !this.initialSubmissionOutcomes.has(commandID)) this.initialSubmissionOutcomes.set(commandID, 'uncertain')
       throw error
     }
   }
 
   async reconnectToStream(options: AgentReconnectOptions = {}, signal?: AbortSignal): Promise<ReadableStream<TimelineStreamEvent> | null> {
-    const connection = createSSEConnectionScope({ headerTimeoutMs: SSE_RECONNECT_HEADER_TIMEOUT_MS, signal })
-    try {
-      const response = await fetchAPI(this.activeStreamURL(), { method: 'GET', headers: options.headers, signal: connection.signal })
-      connection.markHeadersReceived()
-      if (response.status === 204) { connection.cleanup(); return null }
-      if (!response.ok) throw await responseAPIError(response)
-      if (!response.body) throw new Error('Agent display stream response has no body')
-      return parseTimelineEventStream(response.body, { staleTimeoutMs: SSE_STALE_TIMEOUT_MS, onStale: connection.abortStale, onClose: connection.cleanup })
-    } catch (error) {
-      connection.cleanup()
-      throw error
-    }
+    return this.openStream(this.activeStreamURL(), { method: 'GET', headers: options.headers }, SSE_RECONNECT_HEADER_TIMEOUT_MS, signal, (res) => (res.status === 204 ? false : undefined))
   }
 
   setActiveStreamTarget(taskID: string, after = 0, scope: Record<string, string> = {}) {
     const nextTaskID = taskID.trim()
     if (!nextTaskID) throw new Error('Cannot select an empty Agent stream task')
     if (!Number.isSafeInteger(after) || after < 0) throw new Error('Cannot select an invalid Agent stream cursor')
-    this.activeStreamTaskID = nextTaskID
-    this.activeStreamAfter = after
-    this.activeStreamScope = { ...scope }
+    this.activeStreamTaskID = nextTaskID; this.activeStreamAfter = after; this.activeStreamScope = { ...scope }
   }
 
-  clearActiveStreamTarget() {
-    this.activeStreamTaskID = ''
-    this.activeStreamAfter = 0
-    this.activeStreamScope = {}
-  }
+  clearActiveStreamTarget() { this.activeStreamTaskID = ''; this.activeStreamAfter = 0; this.activeStreamScope = {} }
 
   takeInitialSubmissionOutcome(commandID: string, missingOutcome: InitialSubmissionOutcome = 'uncertain'): InitialSubmissionOutcome {
-    const key = commandID.trim()
-    const outcome = this.initialSubmissionOutcomes.get(key) || missingOutcome
-    this.initialSubmissionOutcomes.delete(key)
-    return outcome
+    const key = commandID.trim(), outcome = this.initialSubmissionOutcomes.get(key) || missingOutcome
+    this.initialSubmissionOutcomes.delete(key); return outcome
   }
 
   private activeStreamURL() {
@@ -228,24 +138,15 @@ export function buildAgentChatRequestBody(body: AgentChatRequestBody): AgentChat
   return {
     ...(body.command_id?.trim() ? { command_id: body.command_id.trim() } : {}),
     ...(body.resume_interruption_id?.trim() ? { resume_interruption_id: body.resume_interruption_id.trim() } : {}),
-    references: body.references || [],
-    lore_references: body.lore_references || [],
-    style_scenes: body.style_scenes || [],
-    selections: body.selections || [],
-    ide_context: body.ide_context,
-    page_context: body.page_context,
-    plan_mode: body.plan_mode || false,
-    writing_skill: body.writing_skill || undefined,
-    image_preset_id: body.image_preset_id || undefined,
-    teller_id: body.teller_id || undefined,
-    comment_ids: commentIDs.length ? commentIDs : undefined,
-    attachments: body.attachments?.length ? body.attachments : undefined,
+    references: body.references || [], lore_references: body.lore_references || [], style_scenes: body.style_scenes || [], selections: body.selections || [],
+    ide_context: body.ide_context, page_context: body.page_context, plan_mode: body.plan_mode || false,
+    writing_skill: body.writing_skill || undefined, image_preset_id: body.image_preset_id || undefined, teller_id: body.teller_id || undefined,
+    comment_ids: commentIDs.length ? commentIDs : undefined, attachments: body.attachments?.length ? body.attachments : undefined,
   }
 }
 
-export function initialSubmissionOutcomeForStatus(status: number): InitialSubmissionOutcome {
-  return status >= 200 && status < 300 ? 'accepted' : status >= 400 && status < 500 ? 'rejected' : 'uncertain'
-}
+export const initialSubmissionOutcomeForStatus = (status: number): InitialSubmissionOutcome =>
+  (status >= 200 && status < 300 ? 'accepted' : status >= 400 && status < 500 ? 'rejected' : 'uncertain')
 
 export function discardAgentPreviews(items: AgentTimelineItem[], ids: string[]): AgentTimelineItem[] {
   if (!ids.length) return items
@@ -254,8 +155,7 @@ export function discardAgentPreviews(items: AgentTimelineItem[], ids: string[]):
 }
 
 export function reconcileTimelineItems(items: AgentTimelineItem[]): AgentTimelineItem[] {
-  const indexByID = new Map<string, number>()
-  const result: AgentTimelineItem[] = []
+  const indexByID = new Map<string, number>(), result: AgentTimelineItem[] = []
   for (const item of items) {
     if (!item.id) { result.push(item); continue }
     const idx = indexByID.get(item.id)
@@ -269,8 +169,7 @@ export function mergeTimelineItem(existing: AgentTimelineItem, incoming: AgentTi
   if (existing === incoming) return existing
   const metadata = mergeAgentMessageMetadata(existing.metadata, incoming.metadata)
   if (existing.kind === 'assistant' || existing.kind === 'reasoning') {
-    const prev = existing.text || ''
-    const next = incoming.text || ''
+    const prev = existing.text || '', next = incoming.text || ''
     return { ...existing, ...incoming, streaming: incoming.streaming === true, text: prev.length > next.length && prev.startsWith(next) ? prev : next, metadata }
   }
   if (existing.kind === 'tool' || existing.kind === 'ask' || existing.kind === 'context_compaction') {
@@ -283,12 +182,9 @@ export function mergeTimelineItem(existing: AgentTimelineItem, incoming: AgentTi
     } : {}
     return { ...sec, ...base, ...toolFields, streaming: base.streaming === true, data: sec.data || base.data ? { ...(sec.data || {}), ...(base.data || {}) } : undefined, metadata }
   }
-  if (existing.kind === 'execution_summary') {
-    return { ...existing, ...incoming, streaming: false, data: { ...(existing.data || {}), ...(incoming.data || {}) }, metadata }
-  }
+  if (existing.kind === 'execution_summary') return { ...existing, ...incoming, streaming: false, data: { ...(existing.data || {}), ...(incoming.data || {}) }, metadata }
   return { ...existing, ...incoming, streaming: incoming.streaming === true, ...(existing.data || incoming.data ? { data: { ...(existing.data || {}), ...(incoming.data || {}) } } : {}), metadata }
 }
 
-export function mergeAgentMessageMetadata(left?: AgentMessageMetadata, right?: AgentMessageMetadata): AgentMessageMetadata | undefined {
-  return !left ? right : !right ? left : { ...left, ...right }
-}
+export const mergeAgentMessageMetadata = (left?: AgentMessageMetadata, right?: AgentMessageMetadata): AgentMessageMetadata | undefined =>
+  (!left ? right : !right ? left : { ...left, ...right })

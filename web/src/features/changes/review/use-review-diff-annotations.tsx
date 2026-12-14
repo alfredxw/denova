@@ -5,10 +5,10 @@ import { useTranslation } from 'react-i18next'
 import { InlineCommentThread } from '@/components/review/InlineCommentThread'
 import type { CodeDiffSurfaceFile } from '@/features/diff/CodeDiffSurface'
 import type { DiffFileDocument } from '@/features/diff/types'
-import { logWorkspaceChangeError } from '../api'
+import { logWorkspaceChangeError } from '../use-change-review'
 import type { CreateWorkspaceChangeCommentRequest, ReviewThreadFile, WorkspaceChangeComment, WorkspaceChangeCommentAnchor } from '../types'
-import { Utf8OffsetIndex } from './utf8-offset-index'
 
+interface IndexedLine { u0: number; u1: number; uAfter: number; b0: number; b1: number; bAfter: number }
 interface ResolvedCommentThread { key: string; side: 'before' | 'after'; start: number; end: number; comments: WorkspaceChangeComment[] }
 interface CommentDraft { key: string; path: string; side: 'before' | 'after'; lineNumber: number; anchor: WorkspaceChangeCommentAnchor }
 export type ReviewDiffAnnotation =
@@ -16,6 +16,71 @@ export type ReviewDiffAnnotation =
   | { kind: 'outdated'; key: string; comments: WorkspaceChangeComment[] }
   | { kind: 'draft'; key: string }
   | { kind: 'conflict'; key: string }
+
+const utf8Width = (cp: number) => (cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4)
+const clampInt = (v: number, min: number, max: number) => (Number.isFinite(v) ? Math.min(max, Math.max(min, Math.trunc(v))) : min)
+
+function findLine(lines: IndexedLine[], offset: number, key: 'b0' | 'u0'): number {
+  let lo = 0, hi = lines.length - 1
+  while (lo < hi) { const mid = Math.ceil((lo + hi) / 2); if (lines[mid][key] <= offset) lo = mid; else hi = mid - 1 }
+  return lo
+}
+
+function scanLine(text: string, start: number, end: number, limit: number, byBytes: boolean): number {
+  let pos = start, bytes = 0
+  while (pos < end) {
+    const cp = text.codePointAt(pos) ?? text.charCodeAt(pos), w = utf8Width(cp), u = cp > 0xffff ? 2 : 1
+    if (byBytes ? bytes + w > limit : pos - start + u > limit) break
+    bytes += w; pos += u
+  }
+  return byBytes ? pos - start : bytes
+}
+
+/** Maps UTF-8 byte offsets persisted by the change ledger to UTF-16 line/column coordinates. */
+export class Utf8OffsetIndex {
+  readonly text: string
+  readonly byteLength: number
+  readonly lineCount: number
+  private readonly lines: IndexedLine[]
+
+  constructor(text: string) {
+    this.text = text
+    const lines: IndexedLine[] = []
+    let u0 = 0, b0 = 0, u = 0, b = 0
+    while (u < text.length) {
+      const code = text.charCodeAt(u)
+      if (code === 10 || code === 13) {
+        const u1 = u, b1 = b, step = code === 13 && text.charCodeAt(u + 1) === 10 ? 2 : 1
+        u += step; b += step; lines.push({ u0, u1, uAfter: u, b0, b1, bAfter: b }); u0 = u; b0 = b; continue
+      }
+      const cp = text.codePointAt(u) ?? code
+      u += cp > 0xffff ? 2 : 1; b += utf8Width(cp)
+    }
+    lines.push({ u0, u1: text.length, uAfter: text.length, b0, b1: b, bAfter: b })
+    this.lines = lines; this.byteLength = lines[lines.length - 1].bAfter; this.lineCount = lines.length
+  }
+
+  positionAtByteOffset(offset: number) {
+    const target = clampInt(offset, 0, this.byteLength), idx = findLine(this.lines, target, 'b0'), l = this.lines[idx]
+    return { lineNumber: idx + 1, column: scanLine(this.text, l.u0, l.u1, Math.min(target, l.b1) - l.b0, true) + 1 }
+  }
+  byteOffsetAtPosition({ lineNumber, column }: { lineNumber: number; column: number }) {
+    const l = this.lines[clampInt(lineNumber, 1, this.lines.length) - 1]
+    return l.b0 + scanLine(this.text, l.u0, l.u1, clampInt(column, 1, l.u1 - l.u0 + 1) - 1, false)
+  }
+  byteOffsetAtUtf16Offset(offset: number) {
+    const target = clampInt(offset, 0, this.text.length), l = this.lines[findLine(this.lines, target, 'u0')]
+    return target > l.u1 ? l.b1 + Math.min(target - l.u1, l.bAfter - l.b1) : l.b0 + scanLine(this.text, l.u0, l.u1, target - l.u0, false)
+  }
+  utf16OffsetAtByteOffset(offset: number) {
+    const target = clampInt(offset, 0, this.byteLength), l = this.lines[findLine(this.lines, target, 'b0')]
+    return target > l.b1 ? l.u1 + Math.min(target - l.b1, l.uAfter - l.u1) : l.u0 + scanLine(this.text, l.u0, l.u1, target - l.b0, true)
+  }
+  sliceBytes(start: number, end: number) {
+    const s = clampInt(start, 0, this.byteLength), e = clampInt(end, s, this.byteLength)
+    return this.text.slice(this.utf16OffsetAtByteOffset(s), this.utf16OffsetAtByteOffset(e))
+  }
+}
 
 const toggleSet = (cur: ReadonlySet<string>, key: string, include: boolean): ReadonlySet<string> => {
   if (include === cur.has(key)) return cur
@@ -68,11 +133,9 @@ export function useReviewDiffAnnotations({ identity, files, comments, busy, onCr
   const annotationRevisionByPath = useMemo(() => new Map([...annotationsByPath].map(([path, list]) => [
     path,
     list.map((a) => {
-      const m = a.metadata
-      const sig = (cs: WorkspaceChangeComment[]) => cs.map((c) => `${c.id}:${c.updated_at ?? c.body}`).join(',')
+      const m = a.metadata, sig = (cs: WorkspaceChangeComment[]) => cs.map((c) => `${c.id}:${c.updated_at ?? c.body}`).join(',')
       return m.kind === 'thread' ? `${a.side}:${a.lineNumber}:${m.thread.key}:${sig(m.thread.comments)}`
-        : m.kind === 'outdated' ? `${m.key}:${sig(m.comments)}`
-          : `${m.kind}:${m.key}:${a.side}:${a.lineNumber}`
+        : m.kind === 'outdated' ? `${m.key}:${sig(m.comments)}` : `${m.kind}:${m.key}:${a.side}:${a.lineNumber}`
     }).join('|'),
   ])), [annotationsByPath])
 
@@ -144,9 +207,8 @@ export function reviewAnchorFromLineSelection(file: DiffFileDocument, range: Sel
   const endLine = Math.max(startLine, cross ? startLine : Math.max(range.start, range.end))
   const idx = new Utf8OffsetIndex(side === 'before' ? file.before_content : file.after_content)
   const start = idx.byteOffsetAtPosition({ lineNumber: startLine, column: 1 })
-  const rawEnd = idx.byteOffsetAtPosition({ lineNumber: endLine, column: Number.MAX_SAFE_INTEGER })
   const snap = (b: number) => idx.byteOffsetAtUtf16Offset(idx.utf16OffsetAtByteOffset(b))
-  const end = snap(Math.min(Math.max(start, rawEnd), start + 16 * 1024))
+  const end = snap(Math.min(Math.max(start, idx.byteOffsetAtPosition({ lineNumber: endLine, column: Number.MAX_SAFE_INTEGER })), start + 16 * 1024))
   return {
     side, lineNumber: endLine,
     anchor: {
@@ -162,14 +224,11 @@ export function resolveCommentAnchor(file: DiffFileDocument, anchor: WorkspaceCh
   const text = side === 'before' ? file.before_content : file.after_content, rev = side === 'before' ? file.base_revision : file.revision
   const index = getIndex ? getIndex(side, text) : new Utf8OffsetIndex(text)
   const start = Math.max(0, Math.min(index.byteLength, anchor.start ?? 0)), end = Math.max(start, Math.min(index.byteLength, anchor.end ?? start))
-  if ((allowMissingRevision ? (!anchor.revision || anchor.revision === rev) : anchor.revision === rev) && (!anchor.quote || index.sliceBytes(start, end) === anchor.quote)) {
-    return { side, start, end, index }
-  }
+  if ((allowMissingRevision ? (!anchor.revision || anchor.revision === rev) : anchor.revision === rev) && (!anchor.quote || index.sliceBytes(start, end) === anchor.quote)) return { side, start, end, index }
   if (!anchor.quote) return null
   const first = text.indexOf(anchor.quote)
   return first >= 0 && text.lastIndexOf(anchor.quote) === first
-    ? { side, start: index.byteOffsetAtUtf16Offset(first), end: index.byteOffsetAtUtf16Offset(first + anchor.quote.length), index }
-    : null
+    ? { side, start: index.byteOffsetAtUtf16Offset(first), end: index.byteOffsetAtUtf16Offset(first + anchor.quote.length), index } : null
 }
 
 export function resolveCommentThreads(file: DiffFileDocument, comments: readonly WorkspaceChangeComment[]): { threads: ResolvedCommentThread[]; outdated: WorkspaceChangeComment[] } {

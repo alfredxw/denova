@@ -7,7 +7,7 @@ import { Input } from '@/components/ui/input'
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { platformError } from './api'
 import { useGameStories, type GameChoice } from './game-story-context'
-import { emptySetup, RuntimeSetup, type Setup } from './RuntimeSetup'
+import { emptySetup, RuntimeSetup, type Setup } from './ConfigurationForm'
 
 export function InstalledGameSetup({ game, projectId, onCreate }: { game: GameChoice; projectId: string; onCreate: (title: string, setup: Setup, storyId?: string) => Promise<void> }) {
   const { t } = useTranslation()

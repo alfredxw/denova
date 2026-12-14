@@ -22,7 +22,7 @@ import { createSearchHighlightExtension, findSearchMatches, searchPluginKey, sel
 import { createIndentedHardBreakExtension, createWorkspaceImageExtension, insertPastedWorkspaceMarkdownImage, normalizeEditorText, placeEditorCaretAtClick, replaceEditorDocument, resetEditorStateHistory } from './editorDocument'
 import { SelectionToolbar } from './EditorSurface'
 import { InlineEditPopover } from './inline-edit/InlineEditPopover'
-import { createInlineEditDecorationExtension, useTipTapInlineEdit } from './inline-edit/useTipTapInlineEdit'
+import { createInlineEditDecorationExtension, useTipTapInlineEdit } from './inline-edit/applyInlineEditToEditor'
 import { createMarkdownParser } from './markdownParser'
 import { createMarkdownSourceDocument, RawMarkdown, readMarkdownSourceDocument } from './markdownSourceDocument'
 

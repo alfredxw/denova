@@ -31,11 +31,10 @@ import {
   insertPastedWorkspaceMarkdownImage, isMarkdownFile, isTxtFile, ParsedMarkdownDocumentCache, placeEditorCaretAtClick,
   readEditorText, replaceEditorDocument, replaceEditorDocumentWithFreshState, resetEditorStateHistory, updateCharacterStats,
 } from './editorDocument'
-import { loadEditorSettings, THEME_STYLES, type EditorSettings, type ReadingTypographySettings } from './EditorSettingsPanel'
+import { EditorPersistenceNotices, EditorToolbar, loadEditorSettings, THEME_STYLES, type EditorSettings, type ReadingTypographySettings, type WritingEditorMode } from './EditorSettingsPanel'
 import { EditorSurface } from './EditorSurface'
-import { EditorPersistenceNotices, EditorToolbar, type WritingEditorMode } from './EditorToolbar'
 import { InlineEditPopover } from './inline-edit/InlineEditPopover'
-import { createInlineEditDecorationExtension, useTipTapInlineEdit } from './inline-edit/useTipTapInlineEdit'
+import { createInlineEditDecorationExtension, useTipTapInlineEdit } from './inline-edit/applyInlineEditToEditor'
 import { useEditorDraftPersistence, type EditorDraftAdapter, type EditorFlushHandler } from './useEditorDraftPersistence'
 
 export type { EditorFlushHandler } from './useEditorDraftPersistence'

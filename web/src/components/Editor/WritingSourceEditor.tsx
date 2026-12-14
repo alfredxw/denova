@@ -8,7 +8,7 @@ import { persistProjectFileEditorPreferences, readProjectFileEditorPreferences }
 import type { ProjectFileExplorerNode } from '@/features/project-explorer/model'
 import type { TextSelection } from '@/lib/api'
 import type { ProjectFileDocument } from '@/lib/api-client/project-files'
-import { EditorPersistenceNotices, EditorSaveStatus } from './EditorToolbar'
+import { EditorPersistenceNotices, EditorSaveStatus } from './EditorSettingsPanel'
 import { useEditorDraftPersistence, type EditorDraftAdapter, type EditorFlushHandler } from './useEditorDraftPersistence'
 
 interface WritingSourceEditorProps {

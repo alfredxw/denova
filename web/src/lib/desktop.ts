@@ -1,14 +1,12 @@
+import { fetch as nativeFetch } from '@mygo-plugins/fetch'
 import type { UpdateStatus } from '@/features/settings/types'
 
-/** Optional shell capabilities. Business data and Agent operations always use
- * the same HTTP API in both distributions. No Node or raw IPC crosses here. */
+/** Optional shell capabilities. Business data and Agent operations always use HTTP API. */
 export interface DesktopBridge {
   readonly platform: string
   readonly backendOrigin: string
-  /** Opens an existing native menu at page coordinates; shell owns actions. */
   openMenu(id: 'application' | 'edit' | 'view', position: { x: number; y: number }): Promise<void>
   chooseDirectory(initialPath?: string): Promise<{ path: string; canceled: boolean }>
-  /** Owns native selection, activity checks, backend shutdown, and relaunch. */
   changeDataDirectory(): Promise<void>
   setAppearance(appearance: { locale: 'en-US' | 'zh-CN'; theme: 'dark' | 'light' | 'system' }): Promise<void>
   updates: {
@@ -21,6 +19,16 @@ export interface DesktopBridge {
 
 declare global { interface Window { denovaDesktop?: DesktopBridge } }
 
-export function desktopBridge(): DesktopBridge | undefined {
-  return window.denovaDesktop
+export const desktopBridge = (): DesktopBridge | undefined => window.denovaDesktop
+
+/** Routes WKWebView `/api/` requests through native fetch so POST bodies and streaming are preserved. */
+export function installDesktopFetch() {
+  if (!desktopBridge()) return
+  const webviewFetch = window.fetch.bind(window)
+  window.fetch = (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : String(input), location.href)
+    if (url.origin !== location.origin || !url.pathname.startsWith('/api/')) return webviewFetch(input, init)
+    const target = `http://mygo.localhost${url.pathname}${url.search}`
+    return nativeFetch(input instanceof Request ? new Request(target, input) : target, init)
+  }
 }
