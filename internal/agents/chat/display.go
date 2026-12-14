@@ -11,7 +11,6 @@ import (
 	agentplan "denova/internal/agents/plan"
 	agentrun "denova/internal/agents/run"
 	"denova/internal/agents/session"
-	agenttoolruntime "denova/internal/agents/toolruntime"
 
 	agentschema "github.com/alfredxw/denova/agent/schema"
 	agenttool "github.com/alfredxw/denova/agent/tool"
@@ -214,26 +213,11 @@ func (r *displayEventRecorder) Record(ev agentrun.Event) {
 		if strings.TrimSpace(name) == "" {
 			name = "unknown_tool"
 		}
-		if err := r.appender.AppendDisplayEvent(session.DisplayEvent{
-			ID:                id,
-			Role:              "tool_call",
-			Content:           name,
-			Name:              name,
-			Args:              args,
-			Status:            status,
-			Result:            result,
-			ToolPresentation:  presentation,
-			Illustration:      eventDataChapterIllustration(ev.Data, "illustration"),
-			RunID:             meta.RunID,
-			AgentCycle:        meta.AgentCycle,
-			AgentKind:         meta.AgentKind,
-			AgentName:         meta.AgentName,
-			RootAgentName:     meta.RootAgentName,
-			RunPath:           append([]string(nil), meta.RunPath...),
-			SubAgent:          meta.SubAgent,
-			SubAgentSessionID: meta.SubAgentSessionID,
-			SubAgentType:      meta.SubAgentType,
-		}); err != nil {
+		evOut := baseDisplayEvent(meta, id, "tool_call")
+		evOut.Content, evOut.Name, evOut.Args, evOut.Status, evOut.Result = name, name, args, status, result
+		evOut.ToolPresentation = presentation
+		evOut.Illustration = eventDataChapterIllustration(ev.Data, "illustration")
+		if err := r.appender.AppendDisplayEvent(evOut); err != nil {
 			slog.ErrorContext(context.Background(), fmt.Sprintf("[agent-run] persist display tool_result failed name=%s id=%s err=%v", name, id, err))
 		}
 	case "ask_pending", "ask_resolved":
@@ -254,22 +238,9 @@ func (r *displayEventRecorder) Record(ev agentrun.Event) {
 		if !ok {
 			return
 		}
-		if err := recorder.RecordDisplayAsk(session.DisplayEvent{
-			ID:                ask.ID,
-			Role:              "ask",
-			Status:            ask.Status,
-			Ask:               ask,
-			CreatedAt:         ask.CreatedAt,
-			RunID:             meta.RunID,
-			AgentCycle:        meta.AgentCycle,
-			AgentKind:         meta.AgentKind,
-			AgentName:         meta.AgentName,
-			RootAgentName:     meta.RootAgentName,
-			RunPath:           append([]string(nil), meta.RunPath...),
-			SubAgent:          meta.SubAgent,
-			SubAgentSessionID: meta.SubAgentSessionID,
-			SubAgentType:      meta.SubAgentType,
-		}); err != nil {
+		evOut := baseDisplayEvent(meta, ask.ID, "ask")
+		evOut.Status, evOut.Ask, evOut.CreatedAt = ask.Status, ask, ask.CreatedAt
+		if err := recorder.RecordDisplayAsk(evOut); err != nil {
 			slog.ErrorContext(context.Background(), fmt.Sprintf("[agent-run] persist display Ask failed id=%s status=%s err=%v", ask.ID, ask.Status, err))
 		}
 	case "subagent_settled":
@@ -358,7 +329,7 @@ func (r *displayEventRecorder) Record(ev agentrun.Event) {
 			TotalTokens:            stats.TotalTokens,
 			ModelCalls:             stats.ModelCalls,
 			GeneratedBytes:         stats.GeneratedBytes,
-			UsageCalls:             usageCallsForSession(stats.Calls),
+			UsageCalls:             append([]session.TokenUsageCall(nil), stats.Calls...),
 		}); err != nil {
 			slog.ErrorContext(context.Background(), fmt.Sprintf("[agent-run] persist token_usage failed run_id=%s err=%v", stats.RunID, err))
 		}
@@ -387,21 +358,9 @@ func (r *displayEventRecorder) Record(ev agentrun.Event) {
 		if strings.TrimSpace(content) == "" {
 			return
 		}
-		if err := r.appender.AppendDisplayEvent(session.DisplayEvent{
-			ID:                eventDataString(ev.Data, "id"),
-			Role:              ev.Type,
-			Content:           content,
-			Status:            eventDataString(ev.Data, "status"),
-			RunID:             meta.RunID,
-			AgentCycle:        meta.AgentCycle,
-			AgentKind:         meta.AgentKind,
-			AgentName:         meta.AgentName,
-			RootAgentName:     meta.RootAgentName,
-			RunPath:           append([]string(nil), meta.RunPath...),
-			SubAgent:          meta.SubAgent,
-			SubAgentSessionID: meta.SubAgentSessionID,
-			SubAgentType:      meta.SubAgentType,
-		}); err != nil {
+		evOut := baseDisplayEvent(meta, eventDataString(ev.Data, "id"), ev.Type)
+		evOut.Content, evOut.Status = content, eventDataString(ev.Data, "status")
+		if err := r.appender.AppendDisplayEvent(evOut); err != nil {
 			slog.ErrorContext(context.Background(), fmt.Sprintf("[agent-run] persist display plan event failed role=%s bytes=%d err=%v", ev.Type, len(content), err))
 		}
 	case "error", "aborted", "suspended":
@@ -693,24 +652,10 @@ func (r *displayEventRecorder) flushPendingTools(status string) {
 			continue
 		}
 		delete(r.pendingTools, id)
-		if err := r.appender.AppendDisplayEvent(session.DisplayEvent{
-			ID:                pending.id,
-			Role:              "tool_call",
-			Content:           pending.name,
-			Name:              pending.name,
-			Args:              pending.args.String(),
-			Status:            status,
-			ToolPresentation:  pending.presentation,
-			RunID:             pending.meta.RunID,
-			AgentCycle:        pending.meta.AgentCycle,
-			AgentKind:         pending.meta.AgentKind,
-			AgentName:         pending.meta.AgentName,
-			RootAgentName:     pending.meta.RootAgentName,
-			RunPath:           append([]string(nil), pending.meta.RunPath...),
-			SubAgent:          pending.meta.SubAgent,
-			SubAgentSessionID: pending.meta.SubAgentSessionID,
-			SubAgentType:      pending.meta.SubAgentType,
-		}); err != nil {
+		evOut := baseDisplayEvent(pending.meta, pending.id, "tool_call")
+		evOut.Content, evOut.Name, evOut.Args, evOut.Status = pending.name, pending.name, pending.args.String(), status
+		evOut.ToolPresentation = pending.presentation
+		if err := r.appender.AppendDisplayEvent(evOut); err != nil {
 			slog.ErrorContext(context.Background(), fmt.Sprintf("[agent-run] persist display tool terminal status failed name=%s id=%s status=%s err=%v", pending.name, pending.id, status, err))
 		}
 	}
@@ -735,20 +680,9 @@ func (r *displayEventRecorder) persistThinkingSegment(segment displayTextSegment
 	if strings.TrimSpace(content) == "" {
 		return
 	}
-	if err := r.appender.AppendDisplayEvent(session.DisplayEvent{
-		ID:                segment.id,
-		Role:              "thinking",
-		Content:           content,
-		RunID:             segment.meta.RunID,
-		AgentCycle:        segment.meta.AgentCycle,
-		AgentKind:         segment.meta.AgentKind,
-		AgentName:         segment.meta.AgentName,
-		RootAgentName:     segment.meta.RootAgentName,
-		RunPath:           append([]string(nil), segment.meta.RunPath...),
-		SubAgent:          segment.meta.SubAgent,
-		SubAgentSessionID: segment.meta.SubAgentSessionID,
-		SubAgentType:      segment.meta.SubAgentType,
-	}); err != nil {
+	evOut := baseDisplayEvent(segment.meta, segment.id, "thinking")
+	evOut.Content = content
+	if err := r.appender.AppendDisplayEvent(evOut); err != nil {
 		slog.ErrorContext(context.Background(), fmt.Sprintf("[agent-run] persist display thinking failed bytes=%d err=%v", len(content), err))
 	}
 }
@@ -777,22 +711,26 @@ func (r *displayEventRecorder) persistAssistantSegment(segment displayTextSegmen
 	if !segment.meta.SubAgent {
 		displayPhase = phase
 	}
-	if err := r.appender.AppendDisplayEvent(session.DisplayEvent{
-		ID:                segment.id,
-		Role:              "assistant",
-		DisplayPhase:      displayPhase,
-		Content:           content,
-		RunID:             segment.meta.RunID,
-		AgentCycle:        segment.meta.AgentCycle,
-		AgentKind:         segment.meta.AgentKind,
-		AgentName:         segment.meta.AgentName,
-		RootAgentName:     segment.meta.RootAgentName,
-		RunPath:           append([]string(nil), segment.meta.RunPath...),
-		SubAgent:          segment.meta.SubAgent,
-		SubAgentSessionID: segment.meta.SubAgentSessionID,
-		SubAgentType:      segment.meta.SubAgentType,
-	}); err != nil {
+	evOut := baseDisplayEvent(segment.meta, segment.id, "assistant")
+	evOut.DisplayPhase, evOut.Content = displayPhase, content
+	if err := r.appender.AppendDisplayEvent(evOut); err != nil {
 		slog.ErrorContext(context.Background(), fmt.Sprintf("[agent-run] persist display assistant segment failed bytes=%d err=%v", len(content), err))
+	}
+}
+
+func baseDisplayEvent(meta agentEventMetadata, id, role string) session.DisplayEvent {
+	return session.DisplayEvent{
+		ID:                id,
+		Role:              role,
+		RunID:             meta.RunID,
+		AgentCycle:        meta.AgentCycle,
+		AgentKind:         meta.AgentKind,
+		AgentName:         meta.AgentName,
+		RootAgentName:     meta.RootAgentName,
+		RunPath:           append([]string(nil), meta.RunPath...),
+		SubAgent:          meta.SubAgent,
+		SubAgentSessionID: meta.SubAgentSessionID,
+		SubAgentType:      meta.SubAgentType,
 	}
 }
 
@@ -844,69 +782,35 @@ func eventDataTime(data interface{}, key string) time.Time {
 	return parsed.UTC()
 }
 
-func eventDataInt(data interface{}, key string) int {
-	switch typed := data.(type) {
-	case map[string]int:
-		return typed[key]
-	case map[string]interface{}:
-		if value, ok := typed[key]; ok {
-			switch v := value.(type) {
-			case int:
-				return v
-			case int64:
-				return int(v)
-			case float64:
-				return int(v)
-			case float32:
-				return int(v)
-			}
-		}
-	}
-	return 0
-}
-
-func eventDataInt64(data interface{}, key string) int64 {
-	switch typed := data.(type) {
-	case map[string]int64:
-		return typed[key]
-	case map[string]int:
-		return int64(typed[key])
-	case map[string]interface{}:
-		if value, ok := typed[key]; ok {
-			switch v := value.(type) {
-			case int:
-				return int64(v)
-			case int64:
-				return v
-			case float64:
-				return int64(v)
-			case float32:
-				return int64(v)
-			}
-		}
-	}
-	return 0
-}
+func eventDataInt(data interface{}, key string) int       { return int(eventDataFloat(data, key)) }
+func eventDataInt64(data interface{}, key string) int64   { return int64(eventDataFloat(data, key)) }
 
 func eventDataFloat(data interface{}, key string) float64 {
+	var raw any
 	switch typed := data.(type) {
 	case map[string]float64:
 		return typed[key]
-	case map[string]interface{}:
-		if value, ok := typed[key]; ok {
-			switch v := value.(type) {
-			case float64:
-				return v
-			case float32:
-				return float64(v)
-			case int:
-				return float64(v)
-			case int64:
-				return float64(v)
-			}
-		}
+	case map[string]int:
+		return float64(typed[key])
+	case map[string]int64:
+		return float64(typed[key])
+	case map[string]any:
+		raw = typed[key]
+	default:
+		return 0
 	}
-	return 0
+	switch v := raw.(type) {
+	case float64:
+		return v
+	case float32:
+		return float64(v)
+	case int:
+		return float64(v)
+	case int64:
+		return float64(v)
+	default:
+		return 0
+	}
 }
 
 func eventDataBool(data interface{}, key string) bool {
@@ -915,90 +819,56 @@ func eventDataBool(data interface{}, key string) bool {
 		return typed[key]
 	case map[string]string:
 		return strings.EqualFold(typed[key], "true")
-	case map[string]interface{}:
-		if value, ok := typed[key]; ok {
-			switch v := value.(type) {
-			case bool:
-				return v
-			case string:
-				return strings.EqualFold(v, "true")
-			}
+	case map[string]any:
+		switch v := typed[key].(type) {
+		case bool:
+			return v
+		case string:
+			return strings.EqualFold(v, "true")
 		}
 	}
 	return false
 }
 
+func decodeEventJSON[T any](value any) (T, bool) {
+	var out T
+	if value == nil {
+		return out, false
+	}
+	if direct, ok := value.(T); ok {
+		return direct, true
+	}
+	raw, err := json.Marshal(value)
+	if err != nil || json.Unmarshal(raw, &out) != nil {
+		return out, false
+	}
+	return out, true
+}
+
+func eventDataField(data any, key string) any {
+	m, ok := data.(map[string]any)
+	if !ok {
+		return nil
+	}
+	return m[key]
+}
+
 func eventDataUsageCalls(data interface{}, key string) []runTokenUsageCall {
-	typed, ok := data.(map[string]interface{})
-	if !ok {
-		return nil
-	}
-	value, ok := typed[key]
-	if !ok {
-		return nil
-	}
-	switch calls := value.(type) {
-	case []runTokenUsageCall:
-		return append([]runTokenUsageCall(nil), calls...)
-	case []interface{}:
-		result := make([]runTokenUsageCall, 0, len(calls))
-		for _, item := range calls {
-			callMap, ok := item.(map[string]interface{})
-			if !ok {
-				continue
-			}
-			result = append(result, runTokenUsageCall{
-				Index:                eventDataInt(callMap, "index"),
-				CreatedAt:            eventDataString(callMap, "created_at"),
-				FinishReason:         eventDataString(callMap, "finish_reason"),
-				RequestedTools:       agenttoolruntime.EventDataStringSlice(callMap, "requested_tools"),
-				AfterTools:           agenttoolruntime.EventDataStringSlice(callMap, "after_tools"),
-				PromptTokens:           eventDataInt(callMap, "prompt_tokens"),
-				CachedPromptTokens:     eventDataInt(callMap, "cached_prompt_tokens"),
-				CacheWritePromptTokens: eventDataInt(callMap, "cache_write_prompt_tokens"),
-				UncachedPromptTokens:   eventDataInt(callMap, "uncached_prompt_tokens"),
-				CacheHitRate:         eventDataFloat(callMap, "cache_hit_rate"),
-				CompletionTokens:     eventDataInt(callMap, "completion_tokens"),
-				ReasoningTokens:      eventDataInt(callMap, "reasoning_tokens"),
-				TotalTokens:          eventDataInt(callMap, "total_tokens"),
-			})
-		}
-		return result
-	default:
-		return nil
-	}
+	calls, _ := decodeEventJSON[[]runTokenUsageCall](eventDataField(data, key))
+	return calls
 }
 
 func eventDataChapterIllustration(data interface{}, key string) *session.ChapterIllustration {
-	typed, ok := data.(map[string]interface{})
-	if !ok {
-		return nil
-	}
-	value, ok := typed[key]
-	if !ok || value == nil {
-		return nil
-	}
-	raw, err := json.Marshal(value)
-	if err != nil {
-		return nil
-	}
-	var result session.ChapterIllustration
-	if err := json.Unmarshal(raw, &result); err != nil {
-		return nil
-	}
-	if strings.TrimSpace(result.Schema) == "" || strings.TrimSpace(result.ImagePath) == "" {
+	result, ok := decodeEventJSON[session.ChapterIllustration](eventDataField(data, key))
+	if !ok || strings.TrimSpace(result.Schema) == "" || strings.TrimSpace(result.ImagePath) == "" {
 		return nil
 	}
 	return &result
 }
 
 func eventDataAskInteraction(data interface{}) *session.AskInteraction {
-	raw, err := json.Marshal(data)
-	if err != nil {
-		return nil
-	}
-	var interaction session.AskInteraction
-	if err := json.Unmarshal(raw, &interaction); err != nil {
+	interaction, ok := decodeEventJSON[session.AskInteraction](data)
+	if !ok {
 		return nil
 	}
 	interaction.ID = strings.TrimSpace(interaction.ID)
@@ -1015,20 +885,8 @@ func eventDataAskInteraction(data interface{}) *session.AskInteraction {
 }
 
 func eventDataToolPresentation(data interface{}) *agenttool.ToolPresentation {
-	typed, ok := data.(map[string]interface{})
+	presentation, ok := decodeEventJSON[agenttool.ToolPresentation](eventDataField(data, "tool_presentation"))
 	if !ok {
-		return nil
-	}
-	value, ok := typed["tool_presentation"]
-	if !ok || value == nil {
-		return nil
-	}
-	raw, err := json.Marshal(value)
-	if err != nil {
-		return nil
-	}
-	var presentation agenttool.ToolPresentation
-	if err := json.Unmarshal(raw, &presentation); err != nil {
 		return nil
 	}
 	normalized, err := presentation.Normalize()
@@ -1036,31 +894,6 @@ func eventDataToolPresentation(data interface{}) *agenttool.ToolPresentation {
 		return nil
 	}
 	return &normalized
-}
-
-func usageCallsForSession(calls []runTokenUsageCall) []session.TokenUsageCall {
-	if len(calls) == 0 {
-		return nil
-	}
-	result := make([]session.TokenUsageCall, 0, len(calls))
-	for _, call := range calls {
-		result = append(result, session.TokenUsageCall{
-			Index:                call.Index,
-			CreatedAt:            call.CreatedAt,
-			FinishReason:         call.FinishReason,
-			RequestedTools:       append([]string(nil), call.RequestedTools...),
-			AfterTools:           append([]string(nil), call.AfterTools...),
-			PromptTokens:           call.PromptTokens,
-			CachedPromptTokens:     call.CachedPromptTokens,
-			CacheWritePromptTokens: call.CacheWritePromptTokens,
-			UncachedPromptTokens:   call.UncachedPromptTokens,
-			CacheHitRate:         call.CacheHitRate,
-			CompletionTokens:     call.CompletionTokens,
-			ReasoningTokens:      call.ReasoningTokens,
-			TotalTokens:          call.TotalTokens,
-		})
-	}
-	return result
 }
 
 func parseWriteLoreItemsToolResult(toolName, content string) ([]string, []string) {

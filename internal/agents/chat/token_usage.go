@@ -7,6 +7,7 @@ import (
 	"time"
 
 	agentrun "denova/internal/agents/run"
+	"denova/internal/agents/session"
 
 	agentschema "github.com/alfredxw/denova/agent/schema"
 )
@@ -27,21 +28,7 @@ type runTokenUsage struct {
 	Calls                  []runTokenUsageCall `json:"usage_calls,omitempty"`
 }
 
-type runTokenUsageCall struct {
-	Index                  int      `json:"index,omitempty"`
-	CreatedAt              string   `json:"created_at,omitempty"`
-	FinishReason           string   `json:"finish_reason,omitempty"`
-	RequestedTools         []string `json:"requested_tools,omitempty"`
-	AfterTools             []string `json:"after_tools,omitempty"`
-	PromptTokens           int      `json:"prompt_tokens,omitempty"`
-	CachedPromptTokens     int      `json:"cached_prompt_tokens,omitempty"`
-	CacheWritePromptTokens int      `json:"cache_write_prompt_tokens,omitempty"`
-	UncachedPromptTokens   int      `json:"uncached_prompt_tokens,omitempty"`
-	CacheHitRate           float64  `json:"cache_hit_rate,omitempty"`
-	CompletionTokens       int      `json:"completion_tokens,omitempty"`
-	ReasoningTokens        int      `json:"reasoning_tokens,omitempty"`
-	TotalTokens            int      `json:"total_tokens,omitempty"`
-}
+type runTokenUsageCall = session.TokenUsageCall
 
 type runTokenUsageCollector struct {
 	runID      string

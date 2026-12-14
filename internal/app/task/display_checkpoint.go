@@ -3,8 +3,8 @@ package task
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"sort"
-	"strconv"
 	"strings"
 
 	"denova/internal/agents/run"
@@ -27,10 +27,7 @@ type checkpointEntry struct {
 func (e *checkpointEntry) materialize() agentrun.Event {
 	ev := e.event
 	if e.data != nil {
-		cloned := make(map[string]any, len(e.data))
-		for key, value := range e.data {
-			cloned[key] = value
-		}
+		cloned := maps.Clone(e.data)
 		if e.textBuf != nil && e.textField != "" {
 			cloned[e.textField] = e.textBuf.String()
 		}
@@ -58,9 +55,6 @@ func (t *Task) displayCheckpointLocked() DisplayCheckpoint {
 	}
 }
 
-// DisplayReplayBytes returns the memory charged to reconnectable display
-// history. Registries use this value to retain command identity without
-// retaining an unbounded number of settled Task buffers.
 func (t *Task) DisplayReplayBytes() int {
 	if t == nil {
 		return 0
@@ -70,10 +64,6 @@ func (t *Task) DisplayReplayBytes() int {
 	return t.retainedBytes + t.checkpointSize
 }
 
-// DisplayReplayCharge reserves the maximum raw-suffix plus checkpoint
-// capacity while a Task is active. Without this reservation, a small new Task
-// could coexist with a full settled cache and exceed the registry budget as it
-// streams, before another registry access gets a chance to prune.
 func (t *Task) DisplayReplayCharge() int {
 	if t == nil {
 		return 0
@@ -90,10 +80,6 @@ func (t *Task) DisplayReplayCharge() int {
 	return 2 * byteLimit
 }
 
-// ReleaseDisplayReplay drops only settled, display-only history. Durable
-// receipts, canonical Writing/Game history, and Task settlement remain intact.
-// A stale holder can still inspect status, but reconnect now receives an
-// explicit incomplete checkpoint and must rehydrate canonically.
 func (t *Task) ReleaseDisplayReplay() int {
 	if t == nil {
 		return 0
@@ -104,15 +90,10 @@ func (t *Task) ReleaseDisplayReplay() int {
 		return 0
 	}
 	released := t.retainedBytes + t.checkpointSize
-	t.events = nil
-	t.eventBytes = nil
-	t.retainedBytes = 0
+	t.events, t.eventBytes, t.retainedBytes = nil, nil, 0
 	t.eventBaseCursor = t.nextCursor
-	t.checkpointEntries = nil
-	t.checkpointToolIndex = nil
-	t.checkpointSize = 0
-	t.checkpointCursor = t.nextCursor
-	t.checkpointComplete = false
+	t.checkpointEntries, t.checkpointToolIndex, t.checkpointSize = nil, nil, 0
+	t.checkpointCursor, t.checkpointComplete = t.nextCursor, false
 	return released
 }
 
@@ -121,22 +102,14 @@ func (t *Task) projectDisplayCheckpointLocked(item Event) {
 	switch ev.Type {
 	case "agent_cycle_started":
 		t.gameTurnPersistenceRequired = true
+		t.checkpointEntries, t.checkpointToolIndex, t.checkpointSize, t.checkpointComplete = nil, nil, 0, true
 	case "interactive_turn_persisted":
 		t.gameTurnPersistenceRequired = false
+	case "model_retry":
+		t.retractDisplayCheckpointRetryLocked(ev.Data)
 	}
 	if t.checkpointCursor == 0 {
 		t.checkpointComplete = true
-	}
-	if ev.Type == "agent_cycle_started" {
-		// Earlier cycles already belong to canonical Writing/Game history. The
-		// display checkpoint owns only the currently live cycle.
-		t.checkpointEntries = nil
-		t.checkpointToolIndex = nil
-		t.checkpointSize = 0
-		t.checkpointComplete = true
-	}
-	if ev.Type == "model_retry" {
-		t.retractDisplayCheckpointRetryLocked(ev.Data)
 	}
 	if !t.mergeDisplayCheckpointEventLocked(ev) {
 		entry := buildCheckpointEntry(ev)
@@ -162,8 +135,8 @@ func (t *Task) retractDisplayCheckpointRetryLocked(raw any) {
 	if len(discard) == 0 || len(t.checkpointEntries) == 0 {
 		return
 	}
-	removed := false
 	kept := t.checkpointEntries[:0]
+	removed := false
 	for _, entry := range t.checkpointEntries {
 		if entry.segmentID != "" && discard[entry.segmentID] {
 			t.checkpointSize -= entry.size
@@ -175,9 +148,7 @@ func (t *Task) retractDisplayCheckpointRetryLocked(raw any) {
 	if !removed {
 		return
 	}
-	for i := len(kept); i < len(t.checkpointEntries); i++ {
-		t.checkpointEntries[i] = checkpointEntry{}
-	}
+	clear(t.checkpointEntries[len(kept):])
 	t.checkpointEntries = kept
 	t.rebuildCheckpointToolIndexLocked()
 }
@@ -187,30 +158,25 @@ func (t *Task) mergeDisplayCheckpointEventLocked(ev agentrun.Event) bool {
 	case "chunk", "thinking":
 		return t.mergeDisplayCheckpointTextLocked(ev, "content")
 	case "tool_args_delta":
-		if t.mergeDisplayCheckpointToolArgsLocked(ev) {
-			return true
-		}
-		return t.mergeDisplayCheckpointTextLocked(ev, "delta")
+		return t.mergeDisplayCheckpointToolArgsLocked(ev) || t.mergeDisplayCheckpointTextLocked(ev, "delta")
 	case "tool_call", "tool_result", "done", "error", "aborted", "suspended", "agent_cycle_started":
 		return false
 	}
-
 	data, ok := readTaskDisplayDataMap(ev.Data)
 	if !ok {
 		return false
 	}
-	key := taskDisplayReplacementKeyFromMap(ev.Type, data)
+	key := taskDisplayReplacementKey(ev.Type, data)
 	if key == "" {
 		return false
 	}
-	for index := len(t.checkpointEntries) - 1; index >= 0; index-- {
-		if t.checkpointEntries[index].replaceKey != key {
+	for i := len(t.checkpointEntries) - 1; i >= 0; i-- {
+		if t.checkpointEntries[i].replaceKey != key {
 			continue
 		}
 		replacement := buildCheckpointEntry(ev)
-		oldSize := t.checkpointEntries[index].size
-		t.checkpointEntries[index] = replacement
-		t.checkpointSize += replacement.size - oldSize
+		t.checkpointSize += replacement.size - t.checkpointEntries[i].size
+		t.checkpointEntries[i] = replacement
 		return true
 	}
 	return false
@@ -229,10 +195,7 @@ func (t *Task) mergeDisplayCheckpointTextLocked(ev agentrun.Event, field string)
 		return false
 	}
 	delta, ok := next[field].(string)
-	if !ok {
-		return false
-	}
-	if taskDisplayMergeKey(next, field) != last.mergeKey {
+	if !ok || taskDisplayMergeKey(next, field) != last.mergeKey {
 		return false
 	}
 	last.textBuf.WriteString(delta)
@@ -245,23 +208,19 @@ func (t *Task) mergeDisplayCheckpointToolArgsLocked(ev agentrun.Event) bool {
 	if len(t.checkpointToolIndex) == 0 {
 		return false
 	}
-	deltaData, ok := readTaskDisplayDataMap(ev.Data)
+	data, ok := readTaskDisplayDataMap(ev.Data)
 	if !ok {
 		return false
 	}
-	delta, ok := deltaData["delta"].(string)
+	delta, ok := data["delta"].(string)
 	if !ok || delta == "" {
 		return false
 	}
-	key := taskDisplayToolKey(deltaData)
-	if key == "" {
+	idx, exists := t.checkpointToolIndex[taskDisplayToolKey(data)]
+	if !exists || idx < 0 || idx >= len(t.checkpointEntries) {
 		return false
 	}
-	index, exists := t.checkpointToolIndex[key]
-	if !exists || index < 0 || index >= len(t.checkpointEntries) {
-		return false
-	}
-	entry := &t.checkpointEntries[index]
+	entry := &t.checkpointEntries[idx]
 	if entry.event.Type != "tool_call" || entry.textBuf == nil {
 		return false
 	}
@@ -272,67 +231,54 @@ func (t *Task) mergeDisplayCheckpointToolArgsLocked(ev agentrun.Event) bool {
 }
 
 func buildCheckpointEntry(ev agentrun.Event) checkpointEntry {
-	entry := checkpointEntry{
-		event: ev,
-		size:  taskEventSize(Event{Event: ev}),
-	}
+	entry := checkpointEntry{event: ev, size: taskEventSize(Event{Event: ev})}
 	data, ok := taskDisplayDataMap(ev.Data)
 	if !ok {
 		return entry
 	}
-	entry.data = data
-	entry.event.Data = data
-
+	entry.data, entry.event.Data = data, data
 	switch ev.Type {
 	case "chunk", "thinking":
 		entry.segmentID, _ = data["display_segment_id"].(string)
 		if content, ok := data["content"].(string); ok {
-			var buf strings.Builder
-			buf.WriteString(content)
-			entry.textField = "content"
-			entry.textBuf = &buf
+			entry.textField, entry.textBuf = "content", newStringBuilder(content)
 			entry.mergeKey = taskDisplayMergeKey(data, "content")
 			delete(data, "content")
 		}
 	case "tool_args_delta":
 		if delta, ok := data["delta"].(string); ok {
-			var buf strings.Builder
-			buf.WriteString(delta)
-			entry.textField = "delta"
-			entry.textBuf = &buf
+			entry.textField, entry.textBuf = "delta", newStringBuilder(delta)
 			entry.mergeKey = taskDisplayMergeKey(data, "delta")
 			delete(data, "delta")
 		}
 	case "tool_call":
 		entry.segmentID, _ = data["id"].(string)
 		entry.toolKey = taskDisplayToolKey(data)
-		var buf strings.Builder
-		if args, ok := data["args"].(string); ok {
-			buf.WriteString(args)
-		}
-		entry.textField = "args"
-		entry.textBuf = &buf
+		args, _ := data["args"].(string)
+		entry.textField, entry.textBuf = "args", newStringBuilder(args)
 		delete(data, "args")
 	default:
-		entry.replaceKey = taskDisplayReplacementKeyFromMap(ev.Type, data)
+		entry.replaceKey = taskDisplayReplacementKey(ev.Type, data)
 	}
 	return entry
 }
 
+func newStringBuilder(initial string) *strings.Builder {
+	var b strings.Builder
+	b.WriteString(initial)
+	return &b
+}
+
 func (t *Task) boundDisplayCheckpointLocked() {
-	eventLimit := t.retainedEventLimit
+	eventLimit, byteLimit := t.retainedEventLimit, t.retainedByteLimit
 	if eventLimit <= 0 {
 		eventLimit = DefaultRetainedEventLimit
 	}
-	byteLimit := t.retainedByteLimit
 	if byteLimit <= 0 {
 		byteLimit = DefaultRetainedByteLimit
 	}
 	evicted := false
 	for len(t.checkpointEntries) > 0 && (len(t.checkpointEntries) > eventLimit || t.checkpointSize > byteLimit) {
-		// Keep the current cycle anchor when possible. If the projection itself
-		// exceeds its hard budget, omit whole semantic events and make recovery
-		// explicitly incomplete. Thinking/tool text is never sliced mid-event.
 		drop := 0
 		if t.checkpointEntries[0].event.Type == "agent_cycle_started" && len(t.checkpointEntries) > 1 {
 			drop = 1
@@ -354,23 +300,17 @@ func (t *Task) rebuildCheckpointToolIndexLocked() {
 		t.checkpointToolIndex = nil
 		return
 	}
-	if t.checkpointToolIndex != nil {
-		clear(t.checkpointToolIndex)
-	}
-	for index := range t.checkpointEntries {
-		key := t.checkpointEntries[index].toolKey
-		if key == "" {
-			continue
+	clear(t.checkpointToolIndex)
+	for i := range t.checkpointEntries {
+		if key := t.checkpointEntries[i].toolKey; key != "" {
+			if t.checkpointToolIndex == nil {
+				t.checkpointToolIndex = make(map[string]int)
+			}
+			t.checkpointToolIndex[key] = i
 		}
-		if t.checkpointToolIndex == nil {
-			t.checkpointToolIndex = make(map[string]int)
-		}
-		t.checkpointToolIndex[key] = index
 	}
 }
 
-// readTaskDisplayDataMap returns a read-only view of event data without cloning
-// maps on the hot streaming path.
 func readTaskDisplayDataMap(value any) (map[string]any, bool) {
 	if value == nil {
 		return nil, false
@@ -382,20 +322,15 @@ func readTaskDisplayDataMap(value any) (map[string]any, bool) {
 }
 
 func taskDisplayDataMap(value any) (map[string]any, bool) {
-	if value == nil {
+	switch data := value.(type) {
+	case nil:
 		return map[string]any{}, true
-	}
-	if data, ok := value.(map[string]any); ok {
+	case map[string]any:
+		return maps.Clone(data), true
+	case map[string]string:
 		clone := make(map[string]any, len(data))
-		for key, item := range data {
-			clone[key] = item
-		}
-		return clone, true
-	}
-	if data, ok := value.(map[string]string); ok {
-		clone := make(map[string]any, len(data))
-		for key, item := range data {
-			clone[key] = item
+		for k, v := range data {
+			clone[k] = v
 		}
 		return clone, true
 	}
@@ -403,11 +338,8 @@ func taskDisplayDataMap(value any) (map[string]any, bool) {
 	if err != nil {
 		return nil, false
 	}
-	var data map[string]any
-	if err := json.Unmarshal(raw, &data); err != nil {
-		return nil, false
-	}
-	return data, true
+	var out map[string]any
+	return out, json.Unmarshal(raw, &out) == nil
 }
 
 func taskDisplayMergeKey(data map[string]any, skipField string) string {
@@ -415,142 +347,72 @@ func taskDisplayMergeKey(data map[string]any, skipField string) string {
 		return ""
 	}
 	keys := make([]string, 0, len(data))
-	for key := range data {
-		if key != skipField {
-			keys = append(keys, key)
+	for k := range data {
+		if k != skipField {
+			keys = append(keys, k)
 		}
 	}
 	sort.Strings(keys)
 	var b strings.Builder
-	for _, key := range keys {
-		b.WriteString(key)
-		b.WriteByte('=')
-		writeCheckpointValue(&b, data[key])
-		b.WriteByte('\x1f')
+	for _, k := range keys {
+		fmt.Fprintf(&b, "%s=%v\x1f", k, data[k])
 	}
 	return b.String()
 }
 
 func taskDisplayToolKey(data map[string]any) string {
-	var b strings.Builder
-	writeCheckpointScope(&b, data)
-	// Providers do not always repeat name/index on argument deltas. Prefer the
-	// strongest available identity so otherwise matching call and delta frames
-	// still fold into one reconstructable tool invocation.
+	scope := checkpointScope(data)
 	for _, key := range []string{"id", "index", "name"} {
-		if value, ok := data[key]; ok {
-			b.WriteString(key)
-			b.WriteByte('=')
-			writeCheckpointValue(&b, value)
-			return b.String()
+		if v, ok := data[key]; ok {
+			return fmt.Sprintf("%s%s=%v", scope, key, v)
 		}
 	}
 	return ""
 }
 
-func taskDisplayReplacementKeyFromMap(eventType string, data map[string]any) string {
+func taskDisplayReplacementKey(eventType string, data map[string]any) string {
 	var b strings.Builder
 	b.WriteString(eventType)
 	b.WriteByte(':')
 	found := false
 	for _, key := range []string{"id", "operation_id", "command_id", "change_set_id", "resolution_id", "compaction_id"} {
-		if value, exists := data[key]; exists {
+		if v, ok := data[key]; ok {
 			found = true
-			b.WriteString(key)
-			b.WriteByte('=')
-			writeCheckpointValue(&b, value)
-			b.WriteByte('\x1f')
+			fmt.Fprintf(&b, "%s=%v\x1f", key, v)
 		}
 	}
 	if !found {
 		return ""
 	}
-	writeCheckpointScope(&b, data)
+	b.WriteString(checkpointScope(data))
 	return b.String()
 }
 
-func writeCheckpointScope(b *strings.Builder, data map[string]any) {
+func checkpointScope(data map[string]any) string {
+	var b strings.Builder
 	for _, key := range []string{"run_id", "agent_name", "subagent_session_id", "run_path"} {
-		if value, exists := data[key]; exists {
-			b.WriteString(key)
-			b.WriteByte('=')
-			writeCheckpointValue(b, value)
-			b.WriteByte('\x1f')
+		if v, ok := data[key]; ok {
+			fmt.Fprintf(&b, "%s=%v\x1f", key, v)
 		}
 	}
-}
-
-func writeCheckpointValue(b *strings.Builder, value any) {
-	switch typed := value.(type) {
-	case nil:
-		b.WriteString("null")
-	case string:
-		b.WriteByte('s')
-		b.WriteString(strconv.Itoa(len(typed)))
-		b.WriteByte(':')
-		b.WriteString(typed)
-	case bool:
-		if typed {
-			b.WriteString("b:1")
-		} else {
-			b.WriteString("b:0")
-		}
-	case int:
-		b.WriteString("i:")
-		b.WriteString(strconv.Itoa(typed))
-	case int64:
-		b.WriteString("i:")
-		b.WriteString(strconv.FormatInt(typed, 10))
-	case float64:
-		b.WriteString("f:")
-		b.WriteString(strconv.FormatFloat(typed, 'g', -1, 64))
-	case []string:
-		b.WriteString("ss[")
-		for i, item := range typed {
-			if i > 0 {
-				b.WriteByte(',')
-			}
-			b.WriteString(strconv.Itoa(len(item)))
-			b.WriteByte(':')
-			b.WriteString(item)
-		}
-		b.WriteByte(']')
-	default:
-		if raw, err := json.Marshal(typed); err == nil {
-			b.WriteString("j:")
-			b.Write(raw)
-		} else {
-			b.WriteString("v:")
-			b.WriteString(fmt.Sprint(typed))
-		}
-	}
+	return b.String()
 }
 
 func readStringSet(raw any) map[string]bool {
+	out := map[string]bool{}
 	switch typed := raw.(type) {
 	case []string:
-		if len(typed) == 0 {
-			return nil
-		}
-		out := make(map[string]bool, len(typed))
-		for _, item := range typed {
-			if item != "" {
-				out[item] = true
+		for _, s := range typed {
+			if s != "" {
+				out[s] = true
 			}
 		}
-		return out
 	case []any:
-		if len(typed) == 0 {
-			return nil
-		}
-		out := make(map[string]bool, len(typed))
 		for _, item := range typed {
 			if s, ok := item.(string); ok && s != "" {
 				out[s] = true
 			}
 		}
-		return out
-	default:
-		return nil
 	}
+	return out
 }

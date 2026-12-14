@@ -1,16 +1,14 @@
 package sse
 
 import (
-	"reflect"
+	"maps"
 	"time"
 
 	novaApp "denova/internal/app"
 	apptask "denova/internal/app/task"
 )
 
-// This is a transport flush window, not an Agent timeout. It bounds display
-// latency while collapsing provider character deltas before repeated SSE
-// metadata reaches the browser.
+// Transport flush window bounding display latency while coalescing provider token deltas.
 const taskEventCoalesceWindow = 8 * time.Millisecond
 
 func coalesceTaskEvents(events []apptask.Event) []apptask.Event {
@@ -19,10 +17,9 @@ func coalesceTaskEvents(events []apptask.Event) []apptask.Event {
 	}
 	coalesced := make([]apptask.Event, 0, len(events))
 	for _, item := range events {
-		last := len(coalesced) - 1
-		if last >= 0 {
-			if merged, ok := mergeTaskEvents(coalesced[last], item); ok {
-				coalesced[last] = merged
+		if n := len(coalesced); n > 0 {
+			if merged, ok := mergeTaskEvents(coalesced[n-1], item); ok {
+				coalesced[n-1] = merged
 				continue
 			}
 		}
@@ -31,30 +28,67 @@ func coalesceTaskEvents(events []apptask.Event) []apptask.Event {
 	return coalesced
 }
 
+var coalescedCompareKeys = [...]string{
+	"run_id", "display_segment_id", "display_phase", "agent_cycle",
+	"agent_kind", "agent_name", "root_agent_name", "subagent",
+	"subagent_session_id", "subagent_type", "parent_call_id", "id", "index", "name",
+}
+
 func mergeTaskEvents(left, right apptask.Event) (apptask.Event, bool) {
 	field := coalescedTaskEventField(left.Event.Type)
 	if field == "" || left.Event.Type != right.Event.Type || right.Cursor < left.Cursor {
 		return apptask.Event{}, false
 	}
-	leftData, leftOK := taskEventDataMap(left.Event.Data)
-	rightData, rightOK := taskEventDataMap(right.Event.Data)
-	if !leftOK || !rightOK {
+	lm, lok := left.Event.Data.(map[string]any)
+	rm, rok := right.Event.Data.(map[string]any)
+	if !lok || !rok || len(lm) != len(rm) {
 		return apptask.Event{}, false
 	}
-	leftText, leftOK := leftData[field].(string)
-	rightText, rightOK := rightData[field].(string)
-	if !leftOK || !rightOK {
+	lt, lok := lm[field].(string)
+	rt, rok := rm[field].(string)
+	if !lok || !rok {
 		return apptask.Event{}, false
 	}
-	delete(leftData, field)
-	delete(rightData, field)
-	if !reflect.DeepEqual(leftData, rightData) {
-		return apptask.Event{}, false
+	for _, key := range coalescedCompareKeys {
+		lv, lexists := lm[key]
+		rv, rexists := rm[key]
+		if lexists != rexists || lv != rv {
+			return apptask.Event{}, false
+		}
 	}
-	leftData[field] = leftText + rightText
+	// If any extra keys exist beyond the known metadata keys, require exact match.
+	for key, lv := range lm {
+		if key == field {
+			continue
+		}
+		rv, exists := rm[key]
+		if !exists {
+			return apptask.Event{}, false
+		}
+		switch l := lv.(type) {
+		case string, bool, int, int64, float64:
+			if rv != lv {
+				return apptask.Event{}, false
+			}
+		case []string:
+			r, ok := rv.([]string)
+			if !ok || len(l) != len(r) {
+				return apptask.Event{}, false
+			}
+			for i := range l {
+				if l[i] != r[i] {
+					return apptask.Event{}, false
+				}
+			}
+		default:
+			return apptask.Event{}, false
+		}
+	}
+	merged := maps.Clone(lm)
+	merged[field] = lt + rt
 	return apptask.Event{
 		Cursor: right.Cursor,
-		Event:  novaApp.AgentEvent{Type: left.Event.Type, Data: leftData},
+		Event:  novaApp.AgentEvent{Type: left.Event.Type, Data: merged},
 	}, true
 }
 
@@ -69,29 +103,8 @@ func coalescedTaskEventField(eventType string) string {
 	}
 }
 
-func taskEventDataMap(value any) (map[string]any, bool) {
-	switch data := value.(type) {
-	case map[string]any:
-		cloned := make(map[string]any, len(data))
-		for key, item := range data {
-			cloned[key] = item
-		}
-		return cloned, true
-	case map[string]string:
-		cloned := make(map[string]any, len(data))
-		for key, item := range data {
-			cloned[key] = item
-		}
-		return cloned, true
-	default:
-		return nil, false
-	}
-}
-
-// writeCoalescedTaskEventStream preserves event order and exact delta text.
-// Only adjacent deltas from the same display source share one final cursor;
-// all semantic boundaries flush immediately. When heartbeatInterval > 0, an
-// SSE comment keepalive is emitted after each silent interval.
+// writeCoalescedTaskEventStream preserves event order and exact delta text while
+// flushing immediately at semantic boundaries and emitting keepalive heartbeats.
 func writeCoalescedTaskEventStream(
 	events <-chan apptask.Event,
 	write func(apptask.Event) error,
@@ -112,6 +125,13 @@ func writeCoalescedTaskEventStream(
 			ticker.Reset(heartbeatInterval)
 		}
 	}
+	emitImmediate := func(item apptask.Event) error {
+		if err := write(item); err != nil {
+			return err
+		}
+		resetHeartbeat()
+		return nil
+	}
 	for {
 		if pending == nil {
 			select {
@@ -120,10 +140,9 @@ func writeCoalescedTaskEventStream(
 					return apptask.Event{}, nil
 				}
 				if coalescedTaskEventField(item.Event.Type) == "" {
-					if err := write(item); err != nil {
+					if err := emitImmediate(item); err != nil {
 						return item, err
 					}
-					resetHeartbeat()
 					continue
 				}
 				pending = &item
@@ -148,28 +167,23 @@ func writeCoalescedTaskEventStream(
 				pending = &merged
 				continue
 			}
-			if err := write(*pending); err != nil {
+			if err := emitImmediate(*pending); err != nil {
 				return *pending, err
 			}
-			resetHeartbeat()
-			pending = nil
-			flush = nil
+			pending, flush = nil, nil
 			if coalescedTaskEventField(item.Event.Type) == "" {
-				if err := write(item); err != nil {
+				if err := emitImmediate(item); err != nil {
 					return item, err
 				}
-				resetHeartbeat()
 				continue
 			}
 			pending = &item
 			flush = time.After(taskEventCoalesceWindow)
 		case <-flush:
-			if err := write(*pending); err != nil {
+			if err := emitImmediate(*pending); err != nil {
 				return *pending, err
 			}
-			resetHeartbeat()
-			pending = nil
-			flush = nil
+			pending, flush = nil, nil
 		}
 	}
 }

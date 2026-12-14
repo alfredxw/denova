@@ -1007,61 +1007,44 @@ func mergeItemMetadata(base, next *ItemMetadata) *ItemMetadata {
 	return merged
 }
 
+func decodeAs[T any](value any) (T, bool) {
+	var out T
+	if value == nil {
+		return out, false
+	}
+	if direct, ok := value.(T); ok {
+		return direct, true
+	}
+	raw, err := json.Marshal(value)
+	if err != nil || json.Unmarshal(raw, &out) != nil {
+		return out, false
+	}
+	return out, true
+}
+
 func decodeToolPresentation(value any) *agenttool.ToolPresentation {
-	switch v := value.(type) {
-	case agenttool.ToolPresentation:
-		if norm, err := v.Normalize(); err == nil {
+	if ptr, ok := value.(*agenttool.ToolPresentation); ok && ptr != nil {
+		if norm, err := ptr.Normalize(); err == nil {
 			return &norm
 		}
-	case *agenttool.ToolPresentation:
-		if v != nil {
-			if norm, err := v.Normalize(); err == nil {
-				return &norm
-			}
-		}
-	default:
-		raw, err := json.Marshal(value)
-		if err != nil {
-			return nil
-		}
-		var tp agenttool.ToolPresentation
-		if err := json.Unmarshal(raw, &tp); err == nil {
-			if norm, err := tp.Normalize(); err == nil {
-				return &norm
-			}
+		return nil
+	}
+	if tp, ok := decodeAs[agenttool.ToolPresentation](value); ok {
+		if norm, err := tp.Normalize(); err == nil {
+			return &norm
 		}
 	}
 	return nil
 }
 
 func decodeUserReferences(value any) []appsvc.AgentSessionUserMessageReference {
-	if refs, ok := value.([]appsvc.AgentSessionUserMessageReference); ok {
-		return append([]appsvc.AgentSessionUserMessageReference(nil), refs...)
-	}
-	raw, err := json.Marshal(value)
-	if err != nil {
-		return nil
-	}
-	var refs []appsvc.AgentSessionUserMessageReference
-	if err := json.Unmarshal(raw, &refs); err != nil {
-		return nil
-	}
-	return refs
+	refs, _ := decodeAs[[]appsvc.AgentSessionUserMessageReference](value)
+	return append([]appsvc.AgentSessionUserMessageReference(nil), refs...)
 }
 
 func decodeAttachmentDescriptors(value any) []agentattachment.Descriptor {
-	if descs, ok := value.([]agentattachment.Descriptor); ok {
-		return append([]agentattachment.Descriptor(nil), descs...)
-	}
-	raw, err := json.Marshal(value)
-	if err != nil {
-		return nil
-	}
-	var descs []agentattachment.Descriptor
-	if err := json.Unmarshal(raw, &descs); err != nil {
-		return nil
-	}
-	return descs
+	descs, _ := decodeAs[[]agentattachment.Descriptor](value)
+	return append([]agentattachment.Descriptor(nil), descs...)
 }
 
 func eventDataMap(data any) map[string]any {
