@@ -3,30 +3,28 @@ import { useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Textarea } from '@/components/ui/textarea'
-import type { BookOpeningPreset } from '../../opening'
-import { truncateStoryOpeningText } from '../../opening'
-import type { StoryOpeningConfig } from '../../types'
 import { cn } from '@/lib/utils'
+import { truncateStoryOpeningText, type BookOpeningPreset } from '../../opening'
+import type { StoryOpeningConfig } from '../../types'
 
-interface StoryOpeningSelectorProps {
+export function StoryOpeningSelector({ value, presets, onChange }: {
   value: StoryOpeningConfig
   presets: BookOpeningPreset[]
   onChange: (value: StoryOpeningConfig) => void
-}
-
-export function StoryOpeningSelector({ value, presets, onChange }: StoryOpeningSelectorProps) {
+}) {
   const { t } = useTranslation()
   const customTextRef = useRef(value.mode === 'custom' ? value.custom_text || '' : '')
   const presetDraftRef = useRef<StoryOpeningConfig | null>(value.mode === 'preset' ? value : null)
   if (value.mode === 'custom') customTextRef.current = value.custom_text || ''
   if (value.mode === 'preset') presetDraftRef.current = value
-  const availablePresets = presets.filter((preset) => preset.content.trim())
+
+  const availablePresets = presets.filter((p) => p.content.trim())
   const savedPreset = value.mode === 'preset' ? value : presetDraftRef.current
-  if (savedPreset?.mode === 'preset' && savedPreset.preset_text?.trim() && !availablePresets.some((preset) => preset.id === savedPreset.preset_id)) {
+  if (savedPreset?.mode === 'preset' && savedPreset.preset_text?.trim() && !availablePresets.some((p) => p.id === savedPreset.preset_id)) {
     availablePresets.unshift({ id: savedPreset.preset_id || 'story-snapshot', title: t('storyPicker.setup.opening.savedPreset'), content: savedPreset.preset_text })
   }
   const selectedPresetID = value.mode === 'preset' ? value.preset_id : presetDraftRef.current?.preset_id
-  const selectedPreset = availablePresets.find((preset) => preset.id === selectedPresetID) || availablePresets[0]
+  const selectedPreset = availablePresets.find((p) => p.id === selectedPresetID) || availablePresets[0]
 
   const selectMode = (mode: string) => {
     if (mode === 'preset') {
@@ -37,11 +35,7 @@ export function StoryOpeningSelector({ value, presets, onChange }: StoryOpeningS
       }
       return
     }
-    if (mode === 'custom') {
-      onChange({ mode, custom_text: customTextRef.current })
-      return
-    }
-    onChange({ mode: 'ai' })
+    onChange(mode === 'custom' ? { mode, custom_text: customTextRef.current } : { mode: 'ai' })
   }
 
   return (
@@ -54,9 +48,15 @@ export function StoryOpeningSelector({ value, presets, onChange }: StoryOpeningS
       </div>
       <Tabs value={value.mode} onValueChange={selectMode} className="gap-0 border-t border-border">
         <TabsList className="grid h-10 w-full grid-cols-3 rounded-none border-b border-border bg-muted/40 p-0 group-data-horizontal/tabs:h-10">
-          <OpeningTab value="ai" icon={<Sparkles />} label={t('storyPicker.setup.opening.ai')} />
-          <OpeningTab value="preset" icon={<BookOpen />} label={t('storyPicker.setup.opening.preset')} disabled={availablePresets.length === 0} />
-          <OpeningTab value="custom" icon={<Pencil />} label={t('storyPicker.setup.opening.custom')} />
+          {([
+            ['ai', <Sparkles key="ai" />, false],
+            ['preset', <BookOpen key="preset" />, availablePresets.length === 0],
+            ['custom', <Pencil key="custom" />, false],
+          ] as const).map(([mode, icon, disabled]) => (
+            <TabsTrigger key={mode} value={mode} disabled={disabled} className="h-10 min-w-0 rounded-none border-0 border-b-2 border-transparent px-2 text-xs shadow-none after:hidden data-[state=active]:border-primary data-[state=active]:bg-background data-[state=active]:shadow-none">
+              <span className="flex min-w-0 items-center gap-1.5 [&_svg]:size-3.5">{icon}<span className="truncate">{t(`storyPicker.setup.opening.${mode}`)}</span></span>
+            </TabsTrigger>
+          ))}
         </TabsList>
 
         <TabsContent value="ai" className="m-0 min-h-48 p-4 sm:p-5">
@@ -82,18 +82,10 @@ export function StoryOpeningSelector({ value, presets, onChange }: StoryOpeningS
         </TabsContent>
 
         <TabsContent value="custom" className="m-0 min-h-48 p-4 sm:p-5">
-          <Textarea autoResize value={value.mode === 'custom' ? value.custom_text || '' : ''} maxLength={4000} className="min-h-40 resize-y bg-background text-sm leading-6" placeholder={t('storyPicker.setup.opening.customPlaceholder')} onChange={(event) => { customTextRef.current = event.target.value; onChange({ mode: 'custom', custom_text: event.target.value }) }} />
+          <Textarea autoResize value={value.mode === 'custom' ? value.custom_text || '' : ''} maxLength={4000} className="min-h-40 resize-y bg-background text-sm leading-6" placeholder={t('storyPicker.setup.opening.customPlaceholder')} onChange={(e) => { customTextRef.current = e.target.value; onChange({ mode: 'custom', custom_text: e.target.value }) }} />
           <div className="mt-1.5 text-right font-mono text-[10px] tabular-nums text-muted-foreground">{t('storyPicker.setup.opening.characterCount', { count: value.mode === 'custom' ? value.custom_text?.length || 0 : 0 })}</div>
         </TabsContent>
       </Tabs>
     </section>
-  )
-}
-
-function OpeningTab({ value, icon, label, disabled }: { value: string; icon: React.ReactNode; label: string; disabled?: boolean }) {
-  return (
-    <TabsTrigger value={value} disabled={disabled} className="h-10 min-w-0 rounded-none border-0 border-b-2 border-transparent px-2 text-xs shadow-none after:hidden data-[state=active]:border-primary data-[state=active]:bg-background data-[state=active]:shadow-none">
-      <span className="flex min-w-0 items-center gap-1.5 [&_svg]:size-3.5">{icon}<span className="truncate">{label}</span></span>
-    </TabsTrigger>
   )
 }

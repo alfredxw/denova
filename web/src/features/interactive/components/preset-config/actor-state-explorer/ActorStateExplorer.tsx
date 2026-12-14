@@ -1,44 +1,59 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { cn } from '@/lib/utils'
-import type { ActorStateField, ActorStateInitialActor, ActorStateTemplate, ActorTraitDefinition, ActorTraitPool } from '../../../types'
-import type { ExplorerProps, TreeNode } from './types'
-import { useExplorerSelection } from './use-explorer-selection'
-import { getExpandedAncestors } from './build-tree'
-import { StateTreeNavigator } from './tree/StateTreeNavigator'
-import { StateDetailArea } from './detail/StateDetailArea'
-import { isActorStateExplorerValueValid } from './validation'
+import type { ActorStateInitialActor, ActorStateTemplate, ActorTraitPool } from '../../../types'
 import { cloneWithNewId, nextPresetId } from '../utils'
+import { buildStateTree, findFirstSelectable, findNode, getDefaultExpanded, getExpandedAncestors, isActorStateExplorerValueValid } from './build-tree'
+import { StateDetailArea } from './detail/StateDetailArea'
+import { StateTreeNavigator } from './tree/StateTreeNavigator'
+import type { ExplorerProps, TreeNode } from './types'
 
 export function ActorStateExplorer({ value, onChange, onValidityChange, layout = 'card' }: ExplorerProps & { layout?: 'card' | 'attached' }) {
   const { t } = useTranslation()
   const [navigatorOpen, setNavigatorOpen] = useState(false)
-  const {
-    tree,
-    selectedId,
-    selectedNode,
-    expandedIds,
-    toggleExpanded,
-    expandAncestors,
-    selectNode,
-    remapNodeId,
-  } = useExplorerSelection(value)
+  const tree = useMemo(() => buildStateTree(value, t), [t, value])
+  const [selectedId, setSelectedId] = useState('')
+  const [expandedIds, setExpandedIds] = useState<Set<string>>(() => getDefaultExpanded(tree))
+
+  useEffect(() => {
+    if (!selectedId || !findNode(tree, selectedId)) setSelectedId(findFirstSelectable(tree)?.id || '')
+  }, [tree, selectedId])
+
+  const selectedNode = useMemo(() => (selectedId ? findNode(tree, selectedId) : null), [tree, selectedId])
+
+  const toggleExpanded = useCallback((id: string) => {
+    setExpandedIds((prev) => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }, [])
+
+  const remapNodeId = useCallback((previousId: string, nextId: string) => {
+    if (previousId === nextId) return
+    setSelectedId((cur) => (cur === previousId ? nextId : cur))
+    setExpandedIds((cur) => {
+      if (!cur.has(previousId)) return cur
+      const next = new Set(cur)
+      next.delete(previousId)
+      next.add(nextId)
+      return next
+    })
+  }, [])
 
   const selectAndReveal = useCallback((id: string) => {
-    selectNode(id)
+    setSelectedId(id)
     const ancestors = getExpandedAncestors(tree, id)
-    const ancestorIds = Array.from(ancestors)
-    if (ancestorIds.length > 0) {
-      expandAncestors(ancestorIds)
-    }
-  }, [tree, selectNode, expandAncestors])
+    if (ancestors.size > 0) setExpandedIds((prev) => new Set([...prev, ...ancestors]))
+  }, [tree])
 
   const handleSelect = useCallback((id: string) => {
     selectAndReveal(id)
     setNavigatorOpen(false)
   }, [selectAndReveal])
 
-  // ── Add handlers ─────────────────────────────────────────────────
+  const selectLater = useCallback((id: string) => setTimeout(() => handleSelect(id), 0), [handleSelect])
 
   const handleAddTemplate = useCallback(() => {
     const newTemplate: ActorStateTemplate = {
@@ -48,35 +63,24 @@ export function ActorStateExplorer({ value, onChange, onValidityChange, layout =
       fields: [],
       trait_rules: [],
     }
-    onChange({
-      ...value,
-      templates: [...(value.templates || []), newTemplate],
-    })
-    // Select the new template
-    setTimeout(() => handleSelect(`template:${newTemplate.id}`), 0)
-  }, [handleSelect, onChange, t, value])
+    onChange({ ...value, templates: [...(value.templates || []), newTemplate] })
+    selectLater(`template:${newTemplate.id}`)
+  }, [onChange, selectLater, t, value])
 
   const handleAddField = useCallback((templateId: string) => {
     const templates = [...(value.templates || [])]
-    const tIndex = templates.findIndex((t) => t.id === templateId)
+    const tIndex = templates.findIndex((item) => item.id === templateId)
     if (tIndex < 0) return
-    const tpl = { ...templates[tIndex] }
-    const fields = [...(tpl.fields || [])]
-    const newField: ActorStateField = {
-      name: t('settingPanel.actorState.explorer.newField', { count: fields.length + 1 }),
-      type: 'string',
-    }
-    fields.push(newField)
-    tpl.fields = fields
-    templates[tIndex] = tpl
+    const fields = [...(templates[tIndex].fields || []), { name: t('settingPanel.actorState.explorer.newField', { count: (templates[tIndex].fields?.length || 0) + 1 }), type: 'string' }]
+    templates[tIndex] = { ...templates[tIndex], fields }
     onChange({ ...value, templates })
-    setTimeout(() => handleSelect(`field:${templateId}:${fields.length - 1}`), 0)
-  }, [handleSelect, onChange, t, value])
+    selectLater(`field:${templateId}:${fields.length - 1}`)
+  }, [onChange, selectLater, t, value])
 
   const handleAddActor = useCallback((templateId: string) => {
-    const actors = [...(value.initial_actors || [])]
     const effectiveTemplateId = templateId || value.templates?.[0]?.id || ''
     if (!effectiveTemplateId) return
+    const actors = [...(value.initial_actors || [])]
     const newActor: ActorStateInitialActor = {
       id: nextPresetId('actor'),
       name: t('settingPanel.actorState.explorer.newActor', { count: actors.length + 1 }),
@@ -86,8 +90,8 @@ export function ActorStateExplorer({ value, onChange, onValidityChange, layout =
     }
     actors.push(newActor)
     onChange({ ...value, initial_actors: actors })
-    setTimeout(() => handleSelect(`actor:${newActor.id}-${actors.length - 1}`), 0)
-  }, [handleSelect, onChange, t, value])
+    selectLater(`actor:${newActor.id}-${actors.length - 1}`)
+  }, [onChange, selectLater, t, value])
 
   const handleAddPool = useCallback(() => {
     const pools = [...(value.trait_pools || [])]
@@ -99,168 +103,97 @@ export function ActorStateExplorer({ value, onChange, onValidityChange, layout =
     }
     pools.push(newPool)
     onChange({ ...value, trait_pools: pools })
-    setTimeout(() => handleSelect(`pool:${newPool.id}`), 0)
-  }, [handleSelect, onChange, t, value])
+    selectLater(`pool:${newPool.id}`)
+  }, [onChange, selectLater, t, value])
 
   const handleAddTrait = useCallback((poolId: string) => {
     const pools = [...(value.trait_pools || [])]
     const pIndex = pools.findIndex((p) => p.id === poolId)
     if (pIndex < 0) return
-    const pool = { ...pools[pIndex] }
-    const traits = [...(pool.traits || [])]
-    const newTrait: ActorTraitDefinition = {
-      id: nextPresetId('trait'),
-      name: t('settingPanel.actorState.explorer.newTrait', { count: traits.length + 1 }),
-      weight: 1,
-    }
-    traits.push(newTrait)
-    pool.traits = traits
-    pools[pIndex] = pool
+    const newTrait = { id: nextPresetId('trait'), name: t('settingPanel.actorState.explorer.newTrait', { count: (pools[pIndex].traits?.length || 0) + 1 }), weight: 1 }
+    pools[pIndex] = { ...pools[pIndex], traits: [...(pools[pIndex].traits || []), newTrait] }
     onChange({ ...value, trait_pools: pools })
-    setTimeout(() => handleSelect(`trait:${poolId}:${newTrait.id || ''}`), 0)
-  }, [handleSelect, onChange, t, value])
-
-  // ── Duplicate handler ────────────────────────────────────────────
+    selectLater(`trait:${poolId}:${newTrait.id}`)
+  }, [onChange, selectLater, t, value])
 
   const handleDuplicateNode = useCallback((node: TreeNode) => {
     const data = node.data
     if (!data) return
-
-    switch (data.kind) {
-      case 'template': {
-        const cloned = cloneWithNewId(data.template, 'tpl')
-				cloned.fields = (data.template.fields || []).map((field) => {
-					const next = { ...field }
-					delete next.id
-					delete next.path
-					return next
-				})
-        const templates = [...(value.templates || [])]
-        templates.splice(data.index + 1, 0, cloned)
-        onChange({ ...value, templates })
-        setTimeout(() => handleSelect(`template:${cloned.id}`), 0)
-        break
-      }
-      case 'actor': {
-        const cloned = cloneWithNewId(data.actor, 'actor')
-        cloned.state = { ...(data.actor.state || {}) }
-        const actors = [...(value.initial_actors || [])]
-        actors.splice(data.actorIndex + 1, 0, cloned)
-        onChange({ ...value, initial_actors: actors })
-        setTimeout(() => handleSelect(`actor:${cloned.id}-${data.actorIndex + 1}`), 0)
-        break
-      }
-      case 'pool': {
-        const cloned: ActorTraitPool = {
-          ...cloneWithNewId(data.pool, 'pool'),
-          traits: (data.pool.traits || []).map((t) => ({
-            ...t,
-            id: nextPresetId('trait'),
-          })),
-        }
-        const pools = [...(value.trait_pools || [])]
-        pools.splice(data.poolIndex + 1, 0, cloned)
-        onChange({ ...value, trait_pools: pools })
-        setTimeout(() => handleSelect(`pool:${cloned.id}`), 0)
-        break
-      }
+    if (data.kind === 'template') {
+      const cloned = cloneWithNewId(data.template, 'tpl')
+      cloned.fields = (data.template.fields || []).map(({ id: _i, path: _p, ...rest }) => rest)
+      const templates = [...(value.templates || [])]
+      templates.splice(data.index + 1, 0, cloned)
+      onChange({ ...value, templates })
+      selectLater(`template:${cloned.id}`)
+    } else if (data.kind === 'actor') {
+      const cloned = { ...cloneWithNewId(data.actor, 'actor'), state: { ...(data.actor.state || {}) } }
+      const actors = [...(value.initial_actors || [])]
+      actors.splice(data.actorIndex + 1, 0, cloned)
+      onChange({ ...value, initial_actors: actors })
+      selectLater(`actor:${cloned.id}-${data.actorIndex + 1}`)
+    } else if (data.kind === 'pool') {
+      const cloned: ActorTraitPool = { ...cloneWithNewId(data.pool, 'pool'), traits: (data.pool.traits || []).map((tr) => ({ ...tr, id: nextPresetId('trait') })) }
+      const pools = [...(value.trait_pools || [])]
+      pools.splice(data.poolIndex + 1, 0, cloned)
+      onChange({ ...value, trait_pools: pools })
+      selectLater(`pool:${cloned.id}`)
     }
-  }, [value, onChange, handleSelect])
-
-  // ── Delete handler ───────────────────────────────────────────────
+  }, [onChange, selectLater, value])
 
   const handleDeleteNode = useCallback((node: TreeNode) => {
     const data = node.data
     if (!data) return
-
     switch (data.kind) {
-      case 'template': {
-        const templates = (value.templates || []).filter((_, i) => i !== data.index)
-        const initialActors = (value.initial_actors || []).filter((actor) => actor.template_id !== data.template.id)
-        onChange({ ...value, templates, initial_actors: initialActors })
+      case 'template':
+        onChange({ ...value, templates: (value.templates || []).filter((_, i) => i !== data.index), initial_actors: (value.initial_actors || []).filter((a) => a.template_id !== data.template.id) })
         break
-      }
       case 'field': {
         const templates = [...(value.templates || [])]
-        const tpl = { ...templates[data.templateIndex] }
-        tpl.fields = (tpl.fields || []).filter((_, i) => i !== data.fieldIndex).map((field) => (
-          field.max_field === data.field.name ? { ...field, max_field: undefined } : field
-        ))
-        templates[data.templateIndex] = tpl
+        const tpl = templates[data.templateIndex]
+        templates[data.templateIndex] = {
+          ...tpl,
+          fields: (tpl.fields || []).filter((_, i) => i !== data.fieldIndex).map((f) => (f.max_field === data.field.name ? { ...f, max_field: undefined } : f)),
+        }
         onChange({ ...value, templates })
         break
       }
-      case 'actor': {
-        const actors = (value.initial_actors || []).filter((_, i) => i !== data.actorIndex)
-        onChange({ ...value, initial_actors: actors })
+      case 'actor':
+        onChange({ ...value, initial_actors: (value.initial_actors || []).filter((_, i) => i !== data.actorIndex) })
         break
-      }
-      case 'pool': {
-        const pools = (value.trait_pools || []).filter((_, i) => i !== data.poolIndex)
-        const templates = (value.templates || []).map((template) => ({
-          ...template,
-          trait_rules: (template.trait_rules || []).filter((rule) => rule.pool_id !== data.pool.id),
-        }))
-        onChange({ ...value, templates, trait_pools: pools })
+      case 'pool':
+        onChange({
+          ...value,
+          trait_pools: (value.trait_pools || []).filter((_, i) => i !== data.poolIndex),
+          templates: (value.templates || []).map((tpl) => ({ ...tpl, trait_rules: (tpl.trait_rules || []).filter((r) => r.pool_id !== data.pool.id) })),
+        })
         break
-      }
       case 'trait': {
         const pools = [...(value.trait_pools || [])]
-        const pool = { ...pools[data.poolIndex] }
-        pool.traits = (pool.traits || []).filter((_, i) => i !== data.traitIndex)
+        const pool = { ...pools[data.poolIndex], traits: (pools[data.poolIndex].traits || []).filter((_, i) => i !== data.traitIndex) }
         pools[data.poolIndex] = pool
         const remaining = pool.traits.length
-        const templates = (value.templates || []).map((template) => ({
-          ...template,
-          trait_rules: (template.trait_rules || []).flatMap((rule) => {
-            if (rule.pool_id !== pool.id) return [rule]
-            return remaining > 0 ? [{ ...rule, draw_count: Math.min(rule.draw_count, remaining) }] : []
-          }),
-        }))
-        onChange({ ...value, templates, trait_pools: pools })
+        onChange({
+          ...value,
+          trait_pools: pools,
+          templates: (value.templates || []).map((tpl) => ({
+            ...tpl,
+            trait_rules: (tpl.trait_rules || []).flatMap((r) => (r.pool_id !== pool.id ? [r] : remaining > 0 ? [{ ...r, draw_count: Math.min(r.draw_count, remaining) }] : [])),
+          })),
+        })
         break
       }
     }
-  }, [value, onChange])
+  }, [onChange, value])
 
-  // ── Validity ─────────────────────────────────────────────────────
-
-  const checkValidity = useCallback(() => {
-    return isActorStateExplorerValueValid(value)
-  }, [value])
-
-  // Report validity changes
-  useEffect(() => {
-    if (onValidityChange) {
-      onValidityChange(checkValidity())
-    }
-  }, [onValidityChange, checkValidity])
+  useEffect(() => { onValidityChange?.(isActorStateExplorerValueValid(value)) }, [onValidityChange, value])
 
   const attached = layout === 'attached'
 
   return (
-    <div className={cn(
-      'actor-state-explorer isolate overflow-hidden',
-      attached
-        ? 'h-full min-h-0'
-        : 'min-h-[320px]',
-    )}>
-      <div className={cn(
-        'grid min-h-0',
-        attached
-          ? 'actor-state-explorer-layout h-full grid-rows-[minmax(0,1fr)] overflow-hidden'
-          : 'min-h-[320px] gap-3 lg:grid-cols-[280px_minmax(0,1fr)]',
-      )}>
-        {attached ? (
-          <button
-            type="button"
-            className="actor-state-navigation-backdrop"
-            data-open={navigatorOpen}
-            onClick={() => setNavigatorOpen(false)}
-            aria-hidden="true"
-            tabIndex={-1}
-          />
-        ) : null}
+    <div className={cn('actor-state-explorer isolate overflow-hidden', attached ? 'h-full min-h-0' : 'min-h-[320px]')}>
+      <div className={cn('grid min-h-0', attached ? 'actor-state-explorer-layout h-full grid-rows-[minmax(0,1fr)] overflow-hidden' : 'min-h-[320px] gap-3 lg:grid-cols-[280px_minmax(0,1fr)]')}>
+        {attached && <button type="button" className="actor-state-navigation-backdrop" data-open={navigatorOpen} onClick={() => setNavigatorOpen(false)} aria-hidden="true" tabIndex={-1} />}
         <div className={cn(attached && 'actor-state-navigation h-full min-h-0 overflow-hidden')} data-open={navigatorOpen}>
           <StateTreeNavigator
             attached={attached}

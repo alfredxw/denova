@@ -1,20 +1,18 @@
 import { useEffect, useRef } from 'react'
 import { isKnownAgentCommandOutcome } from '@/lib/agent-command'
 import { getActiveInteractiveChat, type ActiveInteractiveChat } from './api'
-import { storyReconnectDelayMs } from './components/story-stage/story-stage-recovery-transport'
-
-type ResumeActiveStoryRun = (
-  active: ActiveInteractiveChat,
-  controller: AbortController,
-  isDisposed: () => boolean,
-) => Promise<void>
+import {
+  isStoryStageProjectionRefreshError,
+  storyStageProjectionFingerprint,
+  waitForStoryStageReconnect,
+} from './components/story-stage/story-stage-recovery-transport'
 
 interface ActiveStoryRunRecoveryOptions {
   stageKey: string
   storyId: string
   branchId: string
   isStreaming: () => boolean
-  onResume: ResumeActiveStoryRun
+  onResume: (active: ActiveInteractiveChat, controller: AbortController, isDisposed: () => boolean) => Promise<void>
   onProject: (active: ActiveInteractiveChat) => void
   onDetach: () => void
 }
@@ -23,60 +21,52 @@ const stageAbortControllers = new Map<string, AbortController>()
 const stageResumeClaims = new Map<string, symbol>()
 const STORY_RECOVERY_READY_EVENT = 'nova:interactive-agent-recovery-ready'
 
-// useActiveStoryRunRecovery owns only the view subscription. The backend task
-// remains alive when this component unmounts, so a later mount can reconnect
-// to the same buffered event stream without resubmitting the player's action.
+/** Owns only the view subscription; the backend task stays alive across unmounts. */
 export function useActiveStoryRunRecovery({ stageKey, storyId, branchId, isStreaming, onResume, onProject, onDetach }: ActiveStoryRunRecoveryOptions) {
-  const isStreamingRef = useRef(isStreaming)
-  const onResumeRef = useRef(onResume)
-  const onProjectRef = useRef(onProject)
-  const onDetachRef = useRef(onDetach)
-  isStreamingRef.current = isStreaming
-  onResumeRef.current = onResume
-  onProjectRef.current = onProject
-  onDetachRef.current = onDetach
+  const callbacksRef = useRef({ isStreaming, onResume, onProject, onDetach })
+  callbacksRef.current = { isStreaming, onResume, onProject, onDetach }
 
   useEffect(() => {
-    const checkStreaming = isStreamingRef.current
-    if (!storyId || checkStreaming() || stageResumeClaims.has(stageKey)) return
+    if (!storyId || callbacksRef.current.isStreaming() || stageResumeClaims.has(stageKey)) return
     const claim = Symbol(stageKey)
     stageResumeClaims.set(stageKey, claim)
-    const resume = onResumeRef.current
-    const detach = onDetachRef.current
     let disposed = false
     const abortController = new AbortController()
     let observationRegistered = false
     let lastImmediateRetry = ''
     let retryAttempt = 0
+    const wakeup = {
+      name: STORY_RECOVERY_READY_EVENT,
+      match: (event: Event) => (event as CustomEvent<{ stageKey?: string }>).detail?.stageKey === stageKey,
+    }
 
-    // Deferring one microtask lets React Strict Mode finish its setup/cleanup
-    // probe before this effect claims a real SSE subscription.
+    // Defer one microtask so React Strict Mode's probe settles before claiming an SSE stream.
     void Promise.resolve().then(async () => {
-      if (disposed || checkStreaming()) return
+      if (disposed || callbacksRef.current.isStreaming()) return
       while (!disposed && !abortController.signal.aborted) {
         let projectionFingerprint = ''
         try {
           const active = await getActiveInteractiveChat(storyId, branchId)
-          projectionFingerprint = interactiveRecoveryProjectionFingerprint(active)
+          projectionFingerprint = storyStageProjectionFingerprint(active)
           if (disposed) return
           retryAttempt = 0
-          onProjectRef.current(active)
+          callbacksRef.current.onProject(active)
           if (!isObservableInteractiveRuntime(active)) return
           if (!observationRegistered) {
             observationRegistered = true
             registerStoryRunAbortController(stageKey, abortController)
           }
-          await resume(active, abortController, () => disposed)
+          await callbacksRef.current.onResume(active, abortController, () => disposed)
           return
         } catch (error) {
           if (disposed || abortController.signal.aborted) return
           console.error('[use-active-story-run.ts] failed to recover game Agent observation', error)
-          if (isRecoveryProjectionRefreshError(error) && projectionFingerprint && projectionFingerprint !== lastImmediateRetry) {
+          if (isStoryStageProjectionRefreshError(error) && projectionFingerprint && projectionFingerprint !== lastImmediateRetry) {
             lastImmediateRetry = projectionFingerprint
             continue
           }
           if (isKnownAgentCommandOutcome(error)) return
-          await waitForStoryRecoveryOpportunity(stageKey, abortController.signal, retryAttempt)
+          await waitForStoryStageReconnect(abortController.signal, () => disposed, retryAttempt, wakeup)
           retryAttempt += 1
         }
       }
@@ -89,9 +79,7 @@ export function useActiveStoryRunRecovery({ stageKey, storyId, branchId, isStrea
     return () => {
       disposed = true
       abortController.abort()
-      if (observationRegistered && clearStoryRunAbortController(stageKey, abortController)) {
-        detach()
-      }
+      if (observationRegistered && clearStoryRunAbortController(stageKey, abortController)) callbacksRef.current.onDetach()
       if (stageResumeClaims.get(stageKey) === claim) stageResumeClaims.delete(stageKey)
     }
   }, [branchId, stageKey, storyId])
@@ -100,63 +88,8 @@ export function useActiveStoryRunRecovery({ stageKey, storyId, branchId, isStrea
 function isObservableInteractiveRuntime(active: ActiveInteractiveChat) {
   if (active.phase === 'suspended') return false
   if (active.active && active.task_id?.trim()) return true
-  // The active endpoint retains the last settled display Task for replay. Once
-  // its canonical turn is persisted, that Task is observable only when the
-  // durable runtime still exposes an explicit recovery boundary.
   if (active.stream_attached && active.runtime_recoverable && active.task_id?.trim()) return true
   return Boolean(active.runtime_recoverable && active.recovery_actions?.length)
-}
-
-function interactiveRecoveryProjectionFingerprint(active: ActiveInteractiveChat) {
-  return JSON.stringify([
-    active.task_id || '',
-    active.active_operation_id || '',
-    active.recovery_paused === true,
-    active.pending_interruption_id || '',
-    active.recovery_actions || [],
-  ])
-}
-
-function isRecoveryProjectionRefreshError(error: unknown) {
-  if (!error || typeof error !== 'object') return false
-  const code = (error as { code?: unknown }).code
-  return code === 'agent_runtime.rehydrate_required' ||
-    code === 'agent_runtime.recovery_changed' ||
-    code === 'agent_runtime.stream_attached'
-}
-
-function waitForStoryRecoveryOpportunity(stageKey: string, signal: AbortSignal, attempt = 0) {
-  if (signal.aborted) return Promise.reject(signal.reason || new DOMException('Aborted', 'AbortError'))
-  return new Promise<void>((resolve, reject) => {
-    const cleanup = () => {
-      clearTimeout(timer)
-      window.removeEventListener('online', resume)
-      window.removeEventListener('focus', resume)
-      document.removeEventListener('visibilitychange', resumeWhenVisible)
-      window.removeEventListener(STORY_RECOVERY_READY_EVENT, resumeWhenRuntimeReady)
-      signal.removeEventListener('abort', abort)
-    }
-    const resume = () => {
-      cleanup()
-      resolve()
-    }
-    const resumeWhenVisible = () => {
-      if (document.visibilityState === 'visible') resume()
-    }
-    const resumeWhenRuntimeReady = (event: Event) => {
-      if ((event as CustomEvent<{ stageKey?: string }>).detail?.stageKey === stageKey) resume()
-    }
-    const abort = () => {
-      cleanup()
-      reject(signal.reason || new DOMException('Aborted', 'AbortError'))
-    }
-    const timer = setTimeout(resume, storyReconnectDelayMs(attempt))
-    window.addEventListener('online', resume, { once: true })
-    window.addEventListener('focus', resume, { once: true })
-    document.addEventListener('visibilitychange', resumeWhenVisible)
-    window.addEventListener(STORY_RECOVERY_READY_EVENT, resumeWhenRuntimeReady)
-    signal.addEventListener('abort', abort, { once: true })
-  })
 }
 
 /** Wake the current projection loop after an explicit recovery action creates a task. */

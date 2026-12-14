@@ -8,7 +8,7 @@ import { ChangesSummary } from '../story-state/ChangesSummary'
 import { buildStoryStateModel, type ActorStateEntry } from '../story-state/model'
 import { BranchPlanSummary } from './BranchPlanView'
 import { StateDetailsDialog } from '../story-state/StateDetailsDialog'
-import { ActorReferenceProvider } from '../story-state/actor-reference'
+import { ActorReferenceProvider } from '../story-state/ledger-fields'
 
 interface OverviewViewProps {
   projectId?: string

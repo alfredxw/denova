@@ -11,47 +11,34 @@ import { loreImageURL, type LoreItem } from '@/lib/api'
 import { cn } from '@/lib/utils'
 import type { StoryProtagonist } from '../../types'
 
-interface StoryProtagonistSelectorProps {
+type ProtagonistChoice = 'lore' | 'custom'
+const MODES: Array<{ mode: ProtagonistChoice; icon: typeof BookUser }> = [
+  { mode: 'lore', icon: Library },
+  { mode: 'custom', icon: BookUser },
+]
+
+export function StoryProtagonistSelector({ projectId, value, loreItems, onChange, onRequestLoreInit }: {
   projectId: string
   value: StoryProtagonist
   loreItems: LoreItem[]
   onChange: (value: StoryProtagonist) => void
   onRequestLoreInit?: () => void
-}
-
-type ProtagonistChoice = 'lore' | 'custom'
-
-const modes: Array<{ mode: ProtagonistChoice; icon: typeof BookUser }> = [
-  { mode: 'lore', icon: Library },
-  { mode: 'custom', icon: BookUser },
-]
-
-export function StoryProtagonistSelector({ projectId, value, loreItems, onChange, onRequestLoreInit }: StoryProtagonistSelectorProps) {
+}) {
   const { t } = useTranslation()
   const [pickerOpen, setPickerOpen] = useState(false)
   const customDraftRef = useRef<StoryProtagonist>(value.mode === 'custom' ? value : { mode: 'custom', name: '', profile: '' })
   const loreDraftRef = useRef<StoryProtagonist>(value.mode !== 'custom' ? value : { mode: 'default' })
   if (value.mode === 'custom') customDraftRef.current = value
-  if (value.mode !== 'custom') loreDraftRef.current = value
-  const characters = useMemo(() => loreItems.filter((item) => item.enabled && item.type === 'character'), [loreItems])
-  const selected = characters.find((item) => item.id === value.source_lore_item_id)
+  else loreDraftRef.current = value
+
+  const characters = useMemo(() => loreItems.filter((i) => i.enabled && i.type === 'character'), [loreItems])
+  const selected = characters.find((i) => i.id === value.source_lore_item_id)
   const selectedName = selected?.name || value.name || ''
   const selectedDescription = selected?.brief_description || value.profile || ''
-
   const selectedChoice: ProtagonistChoice = value.mode === 'custom' ? 'custom' : 'lore'
-  const selectMode = (mode: ProtagonistChoice) => {
-    if (mode === selectedChoice) return
-    onChange(mode === 'custom' ? customDraftRef.current : loreDraftRef.current)
-  }
 
   const selectLoreCharacter = (item: LoreItem) => {
-    const next: StoryProtagonist = {
-      mode: 'lore',
-      name: item.name,
-      profile: item.content || item.brief_description,
-      source_lore_item_id: item.id,
-      source_lore_updated_at: item.updated_at,
-    }
+    const next: StoryProtagonist = { mode: 'lore', name: item.name, profile: item.content || item.brief_description, source_lore_item_id: item.id, source_lore_updated_at: item.updated_at }
     loreDraftRef.current = next
     onChange(next)
     setPickerOpen(false)
@@ -64,35 +51,30 @@ export function StoryProtagonistSelector({ projectId, value, loreItems, onChange
         <p className="text-xs text-muted-foreground">{t('storyPicker.setup.protagonist.description')}</p>
       </div>
 
-      <RadioGroup value={selectedChoice} onValueChange={(mode) => selectMode(mode as ProtagonistChoice)} className="mt-3 grid gap-2 sm:grid-cols-2" aria-label={t('storyPicker.setup.protagonist.title')}>
-        {modes.map(({ mode, icon: Icon }) => {
-          const active = selectedChoice === mode
-          return (
-            <label key={mode} htmlFor={`protagonist-${mode}`} className={cn('flex cursor-pointer items-start gap-2.5 rounded-lg border p-3 transition-colors', active ? 'border-primary/55 bg-primary/5' : 'border-border bg-background hover:bg-muted/50')}>
-              <RadioGroupItem id={`protagonist-${mode}`} value={mode} aria-label={t(`storyPicker.setup.protagonist.${mode}.title`)} className="mt-0.5" />
-              <span className="min-w-0">
-                <span className="flex items-center gap-1.5 text-xs font-medium text-foreground"><Icon className="size-3.5 text-muted-foreground" />{t(`storyPicker.setup.protagonist.${mode}.title`)}</span>
-                <span className="mt-1 block text-[11px] leading-4 text-muted-foreground">{t(`storyPicker.setup.protagonist.${mode}.description`)}</span>
-              </span>
-            </label>
-          )
-        })}
+      <RadioGroup value={selectedChoice} onValueChange={(m) => { if (m !== selectedChoice) onChange(m === 'custom' ? customDraftRef.current : loreDraftRef.current) }} className="mt-3 grid gap-2 sm:grid-cols-2" aria-label={t('storyPicker.setup.protagonist.title')}>
+        {MODES.map(({ mode, icon: Icon }) => (
+          <label key={mode} htmlFor={`protagonist-${mode}`} className={cn('flex cursor-pointer items-start gap-2.5 rounded-lg border p-3 transition-colors', selectedChoice === mode ? 'border-primary/55 bg-primary/5' : 'border-border bg-background hover:bg-muted/50')}>
+            <RadioGroupItem id={`protagonist-${mode}`} value={mode} aria-label={t(`storyPicker.setup.protagonist.${mode}.title`)} className="mt-0.5" />
+            <span className="min-w-0">
+              <span className="flex items-center gap-1.5 text-xs font-medium text-foreground"><Icon className="size-3.5 text-muted-foreground" />{t(`storyPicker.setup.protagonist.${mode}.title`)}</span>
+              <span className="mt-1 block text-[11px] leading-4 text-muted-foreground">{t(`storyPicker.setup.protagonist.${mode}.description`)}</span>
+            </span>
+          </label>
+        ))}
       </RadioGroup>
 
       {value.mode === 'custom' ? (
         <div className="mt-3 grid gap-3 border-t border-border pt-3">
           <label className="text-xs font-medium text-foreground">
             {t('storyPicker.setup.protagonist.custom.name')}
-            <Input value={value.name || ''} maxLength={120} className="mt-1 bg-background" placeholder={t('storyPicker.setup.protagonist.custom.namePlaceholder')} onChange={(event) => { const next = { ...value, name: event.target.value }; customDraftRef.current = next; onChange(next) }} />
+            <Input value={value.name || ''} maxLength={120} className="mt-1 bg-background" placeholder={t('storyPicker.setup.protagonist.custom.namePlaceholder')} onChange={(e) => { const next = { ...value, name: e.target.value }; customDraftRef.current = next; onChange(next) }} />
           </label>
           <label className="text-xs font-medium text-foreground">
             {t('storyPicker.setup.protagonist.custom.profile')}
-            <Textarea autoResize value={value.profile || ''} maxLength={32000} className="mt-1 min-h-24 resize-y bg-background" placeholder={t('storyPicker.setup.protagonist.custom.profilePlaceholder')} onChange={(event) => { const next = { ...value, profile: event.target.value }; customDraftRef.current = next; onChange(next) }} />
+            <Textarea autoResize value={value.profile || ''} maxLength={32000} className="mt-1 min-h-24 resize-y bg-background" placeholder={t('storyPicker.setup.protagonist.custom.profilePlaceholder')} onChange={(e) => { const next = { ...value, profile: e.target.value }; customDraftRef.current = next; onChange(next) }} />
           </label>
         </div>
-      ) : null}
-
-      {value.mode !== 'custom' ? (
+      ) : (
         <div className="mt-3 border-t border-border pt-3">
           {selectedName ? (
             <div className="flex min-w-0 items-center gap-3 rounded-lg border border-border bg-background p-3">
@@ -114,7 +96,7 @@ export function StoryProtagonistSelector({ projectId, value, loreItems, onChange
             </div>
           )}
         </div>
-      ) : null}
+      )}
 
       <Dialog open={pickerOpen} onOpenChange={setPickerOpen}>
         <DialogContent className="gap-0 overflow-hidden p-0 sm:max-w-xl">

@@ -1,5 +1,5 @@
-import type { InitialActorTraitRoll, StoryPresentationSettings, StoryCheckSettings, StoryDirectorModuleRefs, StoryImageSettings, StoryOpeningConfig, StoryPlanningMode, StoryProtagonist, StoryStateSchemaPolicy } from './types'
 import type { ThinkingLevel } from '@/features/settings/thinking-levels'
+import type { InitialActorTraitRoll, StoryCheckSettings, StoryDirectorModuleRefs, StoryImageSettings, StoryOpeningConfig, StoryPlanningMode, StoryPresentationSettings, StoryProtagonist, StoryStateSchemaPolicy } from './types'
 
 export interface StoryCreateInput {
   title: string
@@ -22,7 +22,6 @@ export interface StoryCreateInput {
   state_schema_policy?: StoryStateSchemaPolicy
 }
 
-const STORY_OPENING_TEXT_LIMIT = 4000
 export const DEFAULT_INTERACTIVE_REPLY_TARGET_CHARS = 2000
 export const DEFAULT_INTERACTIVE_CHOICE_COUNT = 5
 export const MIN_INTERACTIVE_CHOICE_COUNT = 2
@@ -38,66 +37,43 @@ export interface BookOpeningPreset {
   content: string
 }
 
-interface BookOpeningPresetFile {
-  version: number
-  presets: BookOpeningPreset[]
-}
-
 export function parseBookOpeningPresets(content: string): BookOpeningPreset[] {
   const trimmed = content.trim()
   if (!trimmed) return []
   try {
-    const parsed = JSON.parse(trimmed) as Partial<BookOpeningPresetFile> | BookOpeningPreset[]
-    const sourcePresets = Array.isArray(parsed) ? parsed : parsed.presets
-    if (Array.isArray(sourcePresets)) return normalizeBookOpeningPresets(sourcePresets)
+    const parsed = JSON.parse(trimmed) as { presets?: BookOpeningPreset[] } | BookOpeningPreset[]
+    const list = Array.isArray(parsed) ? parsed : parsed.presets
+    return Array.isArray(list) ? normalizeBookOpeningPresets(list) : []
   } catch {
     return normalizeBookOpeningPresets([{ id: 'legacy', title: '默认开场白', content: trimmed }])
   }
-  return []
 }
 
-export function serializeBookOpeningPresets(presets: BookOpeningPreset[]) {
-  return `${JSON.stringify({ version: 1, presets: normalizeBookOpeningPresets(presets) }, null, 2)}\n`
-}
+export const serializeBookOpeningPresets = (presets: BookOpeningPreset[]) =>
+  `${JSON.stringify({ version: 1, presets: normalizeBookOpeningPresets(presets) }, null, 2)}\n`
 
 function normalizeBookOpeningPresets(presets: Array<Partial<BookOpeningPreset>>): BookOpeningPreset[] {
   const seen = new Set<string>()
   return presets
     .map((preset, index) => {
-      const fallbackId = `opening-${index + 1}`
-      let id = (preset.id || fallbackId).trim() || fallbackId
+      let id = (preset.id || '').trim() || `opening-${index + 1}`
       while (seen.has(id)) id = `${id}-${index + 1}`
       seen.add(id)
       return {
         id,
-        title: truncateStoryOpeningTitle(preset.title || `开场白 ${index + 1}`),
+        title: (preset.title || `开场白 ${index + 1}`).trim().slice(0, 80),
         content: truncateStoryOpeningText(preset.content || ''),
       }
     })
     .filter((preset) => preset.title || preset.content)
 }
 
-export function newBookOpeningPreset(title = '新开场白'): BookOpeningPreset {
-  return {
-    id: createOpeningPresetId(),
-    title,
-    content: '',
-  }
-}
+export const newBookOpeningPreset = (title = '新开场白'): BookOpeningPreset => ({
+  id: typeof crypto !== 'undefined' && 'randomUUID' in crypto
+    ? crypto.randomUUID()
+    : `opening-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+  title,
+  content: '',
+})
 
-export function truncateStoryOpeningText(text: string) {
-  const trimmed = text.trim()
-  if (trimmed.length <= STORY_OPENING_TEXT_LIMIT) return trimmed
-  return trimmed.slice(0, STORY_OPENING_TEXT_LIMIT)
-}
-
-function truncateStoryOpeningTitle(text: string) {
-  const trimmed = text.trim()
-  if (trimmed.length <= 80) return trimmed
-  return trimmed.slice(0, 80)
-}
-
-function createOpeningPresetId() {
-  if (typeof crypto !== 'undefined' && 'randomUUID' in crypto) return crypto.randomUUID()
-  return `opening-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
-}
+export const truncateStoryOpeningText = (text: string) => text.trim().slice(0, 4000)

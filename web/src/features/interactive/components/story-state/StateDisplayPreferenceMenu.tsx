@@ -7,17 +7,14 @@ import type { StoryStateDisplayPreference } from './display-preference'
 
 const DISPLAY_OPTIONS: StoryStateDisplayPreference[] = ['preview', 'expanded', 'collapsed', 'director-only']
 
-export function StateDisplayPreferenceMenu({ value, onChange, onCustomizeLayout, compact = false }: { value: StoryStateDisplayPreference; onChange: (value: StoryStateDisplayPreference) => void; onCustomizeLayout?: () => void; compact?: boolean }) {
+export function StateDisplayPreferenceMenu({ value, onChange, onCustomizeLayout, compact = false }: {
+  value: StoryStateDisplayPreference; onChange: (value: StoryStateDisplayPreference) => void; onCustomizeLayout?: () => void; compact?: boolean
+}) {
   const { t } = useTranslation()
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
-        <Button
-          type="button"
-          variant="ghost"
-          size={compact ? 'icon-sm' : 'sm'}
-          aria-label={t('storyStage.state.displayPreference')}
-        >
+        <Button type="button" variant="ghost" size={compact ? 'icon-sm' : 'sm'} aria-label={t('storyStage.state.displayPreference')}>
           <SlidersHorizontal data-icon="inline-start" />
           {compact ? null : <span>{t(`storyStage.state.display.${value}`)}</span>}
         </Button>
@@ -25,11 +22,7 @@ export function StateDisplayPreferenceMenu({ value, onChange, onCustomizeLayout,
       <DropdownMenuContent align="end" className="w-60">
         <DropdownMenuGroup>
           {DISPLAY_OPTIONS.map((option) => (
-            <DropdownMenuItem
-              key={option}
-              onSelect={() => onChange(option)}
-              className="grid cursor-pointer grid-cols-[16px_minmax(0,1fr)] items-start gap-2 px-2 py-2"
-            >
+            <DropdownMenuItem key={option} onSelect={() => onChange(option)} className="grid cursor-pointer grid-cols-[16px_minmax(0,1fr)] items-start gap-2 px-2 py-2">
               <Check className={cn('mt-0.5 text-muted-foreground', option !== value && 'opacity-0')} />
               <span className="min-w-0">
                 <span className="block text-xs font-medium">{t(`storyStage.state.display.${option}`)}</span>

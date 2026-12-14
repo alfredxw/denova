@@ -1,37 +1,21 @@
-/** 方案预设目录的数据组装：6 类资源 → ResourceDirectorySection[]，含目录条目复合 id（`kind:itemId`）编解码。 */
-import { Compass, Database, Dice5, ScrollText, SlidersHorizontal, Sparkles } from 'lucide-react'
-import type { LucideIcon } from 'lucide-react'
 import type { TFunction } from 'i18next'
 import type { ResourceDirectoryItem, ResourceDirectorySection } from '@/components/resource-directory/types'
 import type { PresetResourceKind } from '../../preset-ownership'
 import type { ActorStateModule, EventPackageModule, GamePlanningTemplate, ImagePreset, RuleSystemModule, Teller } from '../../types'
 import { narrativeStyleDescription, narrativeStyleName } from '../../narrative-style'
 import { gamePlanningTemplateDescription, gamePlanningTemplateName } from '../../game-planning'
-import { presetStatusLabel } from '../preset-config/preset-status'
+import { presetStatusLabel } from '../preset-config/PresetEditorChrome'
 import { enabledImagePresetSlotCount, normalizedImagePresetSlots } from './ImagePresetEditor'
-import { eventPackageSummaryCount, presetKindCreateLabel, presetKindDirectoryLabel, storyDirectorSummaryCount } from './editor-shared'
+import { PRESET_META } from './presetResources'
 
 // Keep ownership groups stable: shared, writing-only, then game-only.
 const PRESET_DIRECTORY_ORDER: PresetResourceKind[] = ['teller', 'image', 'director', 'actor-state', 'rule', 'event']
 
-const PRESET_DIRECTORY_ICONS: Record<PresetResourceKind, LucideIcon> = {
-  director: Compass,
-  teller: SlidersHorizontal,
-  image: Sparkles,
-  event: ScrollText,
-  rule: Dice5,
-  'actor-state': Database,
-}
-
-/** 目录条目 id 采用 `kind:itemId` 复合形式，避免跨资源 id 冲突。 */
-export function presetDirectoryEntryId(kind: PresetResourceKind, itemId: string) {
-  return `${kind}:${itemId}`
-}
+export const presetDirectoryEntryId = (kind: PresetResourceKind, itemId: string) => `${kind}:${itemId}`
 
 export function parsePresetDirectoryEntryId(entryId: string): { kind: PresetResourceKind; itemId: string } | null {
-  const separatorIndex = entryId.indexOf(':')
-  if (separatorIndex <= 0) return null
-  return { kind: entryId.slice(0, separatorIndex) as PresetResourceKind, itemId: entryId.slice(separatorIndex + 1) }
+  const sep = entryId.indexOf(':')
+  return sep > 0 ? { kind: entryId.slice(0, sep) as PresetResourceKind, itemId: entryId.slice(sep + 1) } : null
 }
 
 interface PresetDirectoryLists {
@@ -43,7 +27,6 @@ interface PresetDirectoryLists {
   actorStates: ActorStateModule[]
 }
 
-/** 组装完整预设目录；适用范围由资源类型固定决定，而不是由单条预设配置。 */
 export function buildPresetDirectorySections({
   lists,
   onCreateKind,
@@ -53,71 +36,67 @@ export function buildPresetDirectorySections({
   onCreateKind: (kind: PresetResourceKind) => void
   t: TFunction
 }): ResourceDirectorySection[] {
-  return PRESET_DIRECTORY_ORDER
-    .map((kind) => ({
-      id: kind,
-      label: presetKindDirectoryLabel(kind, t),
-      icon: PRESET_DIRECTORY_ICONS[kind],
-      items: presetDirectoryItemsForKind(kind, lists, t),
-      onCreate: () => onCreateKind(kind),
-      createLabel: presetKindCreateLabel(kind, t),
-      defaultCollapsed: true,
-      reorderable: true,
-    }))
+  return PRESET_DIRECTORY_ORDER.map((kind) => ({
+    id: kind,
+    label: t(PRESET_META[kind].directoryLabelKey),
+    icon: PRESET_META[kind].icon,
+    items: itemsForKind(kind, lists, t),
+    onCreate: () => onCreateKind(kind),
+    createLabel: t(PRESET_META[kind].createLabelKey),
+    defaultCollapsed: true,
+    reorderable: true,
+  }))
 }
 
-function presetDirectoryItemsForKind(kind: PresetResourceKind, lists: PresetDirectoryLists, t: TFunction): ResourceDirectoryItem[] {
-  const { tellers, storyDirectors, imagePresets, eventPackages, ruleSystems, actorStates } = lists
-  if (kind === 'director') {
-    return storyDirectors.map((director) => ({
-      id: presetDirectoryEntryId('director', director.id),
-      title: gamePlanningTemplateName(director, t),
-      summary: `${presetStatusLabel(director, t)} · ${t('settingPanel.gamePlanning.summaryCount', { count: storyDirectorSummaryCount(director) })}`,
-      searchText: gamePlanningTemplateDescription(director, t),
-    }))
+function itemsForKind(kind: PresetResourceKind, lists: PresetDirectoryLists, t: TFunction): ResourceDirectoryItem[] {
+  switch (kind) {
+    case 'director':
+      return lists.storyDirectors.map((d) => ({
+        id: presetDirectoryEntryId('director', d.id),
+        title: gamePlanningTemplateName(d, t),
+        summary: `${presetStatusLabel(d, t)} · ${t('settingPanel.gamePlanning.summaryCount', { count: d.sections?.length || 0 })}`,
+        searchText: gamePlanningTemplateDescription(d, t),
+      }))
+    case 'teller':
+      return lists.tellers.map((item) => ({
+        id: presetDirectoryEntryId('teller', item.id),
+        title: narrativeStyleName(item, t),
+        summary: `${presetStatusLabel(item, t)} · ${t('settingPanel.enabledRules', { count: (item.slots || []).filter((s) => s.enabled).length })}`,
+        searchText: narrativeStyleDescription(item, t),
+      }))
+    case 'image':
+      return lists.imagePresets.map((p) => ({
+        id: presetDirectoryEntryId('image', p.id),
+        title: p.name,
+        summary: `${presetStatusLabel(p, t)} · ${t('settingPanel.imagePreset.ruleCount', { count: enabledImagePresetSlotCount(p), total: normalizedImagePresetSlots(p).length })}`,
+        searchText: p.description || '',
+      }))
+    case 'event':
+      return lists.eventPackages.map((item) => ({
+        id: presetDirectoryEntryId('event', item.id),
+        title: item.name,
+        summary: `${presetStatusLabel(item, t)} · ${t('settingPanel.eventPackage.summaryCount', { count: item.events?.length || 0 })}`,
+        searchText: item.description || '',
+      }))
+    case 'rule':
+      return lists.ruleSystems.map((item) => ({
+        id: presetDirectoryEntryId('rule', item.id),
+        title: item.name,
+        summary: t('settingPanel.trpgRule.directorySummary', {
+          policy: t(`settingPanel.trpgRule.failurePolicy.${item.trpg_system?.rule_templates?.[0]?.failure_policy || 'fail_forward'}`),
+          state: lists.actorStates.find((s) => s.id === item.actor_state_id)?.name || t('settingPanel.trpgRule.noActorStateBinding'),
+        }),
+        searchText: item.description || '',
+      }))
+    case 'actor-state':
+      return lists.actorStates.map((item) => ({
+        id: presetDirectoryEntryId('actor-state', item.id),
+        title: item.name,
+        summary: t('settingPanel.actorState.directorySummary', {
+          templates: item.actor_state?.templates?.length || 0,
+          checks: lists.ruleSystems.filter((r) => r.actor_state_id === item.id).length,
+        }),
+        searchText: item.description || '',
+      }))
   }
-  if (kind === 'teller') {
-    return tellers.map((teller) => ({
-      id: presetDirectoryEntryId('teller', teller.id),
-      title: narrativeStyleName(teller, t),
-      summary: `${presetStatusLabel(teller, t)} · ${t('settingPanel.enabledRules', { count: (teller.slots || []).filter((slot) => slot.enabled).length })}`,
-      searchText: narrativeStyleDescription(teller, t),
-    }))
-  }
-  if (kind === 'image') {
-    return imagePresets.map((preset) => ({
-      id: presetDirectoryEntryId('image', preset.id),
-      title: preset.name,
-      summary: `${presetStatusLabel(preset, t)} · ${t('settingPanel.imagePreset.ruleCount', { count: enabledImagePresetSlotCount(preset), total: normalizedImagePresetSlots(preset).length })}`,
-      searchText: preset.description || '',
-    }))
-  }
-  if (kind === 'event') {
-    return eventPackages.map((item) => ({
-      id: presetDirectoryEntryId('event', item.id),
-      title: item.name,
-      summary: `${presetStatusLabel(item, t)} · ${t('settingPanel.eventPackage.summaryCount', { count: eventPackageSummaryCount(item) })}`,
-      searchText: item.description || '',
-    }))
-  }
-  if (kind === 'rule') {
-    return ruleSystems.map((item) => ({
-      id: presetDirectoryEntryId('rule', item.id),
-      title: item.name,
-      summary: t('settingPanel.trpgRule.directorySummary', {
-        policy: t(`settingPanel.trpgRule.failurePolicy.${item.trpg_system?.rule_templates?.[0]?.failure_policy || 'fail_forward'}`),
-        state: actorStates.find((state) => state.id === item.actor_state_id)?.name || t('settingPanel.trpgRule.noActorStateBinding'),
-      }),
-      searchText: item.description || '',
-    }))
-  }
-  return actorStates.map((item) => ({
-    id: presetDirectoryEntryId('actor-state', item.id),
-    title: item.name,
-    summary: t('settingPanel.actorState.directorySummary', {
-      templates: item.actor_state?.templates?.length || 0,
-      checks: ruleSystems.filter((rule) => rule.actor_state_id === item.id).length,
-    }),
-    searchText: item.description || '',
-  }))
 }

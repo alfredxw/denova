@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from 'react'
+import { useEffect, useId, useState, type ReactNode } from 'react'
 import { Copy, Database, Dice5, ExternalLink, Plus, Scale, Trash2 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { Button } from '@/components/ui/button'
@@ -6,40 +6,29 @@ import { Input } from '@/components/ui/input'
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Textarea } from '@/components/ui/textarea'
-import type {
-  ActorStateModule,
-  ActorStateTemplate,
-  RuleCheck,
-  RuleStateBinding,
-  StoryDirectorActorStateSystem,
-  StoryDirectorTRPGSystem,
-} from '../../types'
-import { presetActionButtonClassName as actionButtonClassName, presetDetailScrollPaneClassName as detailScrollPaneClassName, presetFieldGridClassName as fieldGridClassName, presetIconActionClassName as iconActionClassName, presetInputClassName as inputClassName, presetNestedEditorShellClassName as nestedEditorShellClassName, presetSelectClassName as selectClassName } from './editor-styles'
-import { JsonFragmentEditor } from './JsonFragmentEditor'
-import { PresetField as Field } from './PresetField'
+import type { ActorStateModule, ActorStateTemplate, RuleCheck, RuleStateBinding, StoryDirectorActorStateSystem, StoryDirectorTRPGSystem } from '../../types'
 import {
-  defaultRuleTemplates,
-  normalizeRuleTemplate,
-  normalizeTRPGSystem,
-  RULE_FAILURE_POLICY_OPTIONS,
-} from './ruleTemplates'
+  presetActionButtonClassName as actionButtonClassName,
+  presetDetailScrollPaneClassName as detailScrollPaneClassName,
+  PresetField as Field,
+  presetFieldGridClassName as fieldGridClassName,
+  presetIconActionClassName as iconActionClassName,
+  presetInputClassName as inputClassName,
+  presetNestedEditorShellClassName as nestedEditorShellClassName,
+  presetSelectClassName as selectClassName,
+} from './PresetEditorChrome'
+import { defaultRuleTemplates, normalizeRuleTemplate, normalizeTRPGSystem, RULE_FAILURE_POLICY_OPTIONS } from './ruleTemplates'
 import { PresetTabsList } from './PresetTabsList'
-import {
-  cloneWithNewId,
-  itemKey,
-  nextPresetId,
-  parseNumberInput,
-} from './utils'
+import { cloneWithNewId, formatPresetJSON, itemKey, nextPresetId, parseNumberInput } from './utils'
+
+const updateAt = <T,>(list: T[] | undefined, index: number, map: (item: T) => T) =>
+  list?.map((item, i) => (i === index ? map(item) : item))
+
+const TEXTAREA_CLS = 'nova-field resize-y text-xs leading-5 shadow-none focus-visible:ring-0'
 
 /** Edits one d20 adjudication style through its operational decision flow. */
 export function TRPGSystemVisualEditor({
-  value,
-  actorStateId,
-  actorStates = [],
-  onChange,
-  onActorStateChange,
-  onOpenActorState,
-  onValidityChange,
+  value, actorStateId, actorStates = [], onChange, onActorStateChange, onOpenActorState, onValidityChange,
 }: {
   value: StoryDirectorTRPGSystem
   actorStateId?: string
@@ -57,84 +46,92 @@ export function TRPGSystemVisualEditor({
 
   const active = normalizeTRPGSystem(value).rule_templates?.[0] || defaultRuleTemplates()[0]
   const selectedActorState = actorStates.find((item) => item.id === actorStateId)
-  const patchActive = (patch: Partial<RuleCheck>) => {
+  const patchActive = (patch: Partial<RuleCheck>) =>
     onChange({ ...value, rule_templates: [normalizeRuleTemplate({ ...active, ...patch }, 0)] })
-  }
+
+  const splitExamples = (raw: string) => Array.from(new Set(raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean))).slice(0, 8)
+  const workflowTabs = [
+    { value: 'when', icon: Dice5, label: t('settingPanel.trpgRule.flow.when'), description: t('settingPanel.trpgRule.flow.whenDesc') },
+    { value: 'outcome', icon: Scale, label: t('settingPanel.trpgRule.flow.outcome'), description: t('settingPanel.trpgRule.flow.outcomeDesc') },
+    { value: 'state', icon: Database, label: t('settingPanel.trpgRule.flow.state'), description: t('settingPanel.trpgRule.flow.stateDesc') },
+  ]
 
   return (
     <Tabs value={activeSection} onValueChange={setActiveSection} className="trpg-system-workspace min-h-0 gap-2.5">
       <div className="flex shrink-0 flex-col gap-2 px-1 pt-0.5">
-        <p className="max-w-[76ch] text-[11px] leading-4 text-[var(--nova-text-faint)]">
-          {t('settingPanel.trpgRule.singleConfigDesc')}
-        </p>
+        <p className="max-w-[76ch] text-[11px] leading-4 text-[var(--nova-text-faint)]">{t('settingPanel.trpgRule.singleConfigDesc')}</p>
         <TabsList variant="line" className="trpg-workflow-tabs grid !h-auto w-full grid-cols-[repeat(auto-fit,minmax(min(100%,10rem),1fr))] items-stretch gap-1 overflow-x-clip rounded-none border-b border-[var(--nova-border)] bg-transparent p-0">
-          <WorkflowTab value="when" icon={Dice5} label={t('settingPanel.trpgRule.flow.when')} description={t('settingPanel.trpgRule.flow.whenDesc')} />
-          <WorkflowTab value="outcome" icon={Scale} label={t('settingPanel.trpgRule.flow.outcome')} description={t('settingPanel.trpgRule.flow.outcomeDesc')} />
-          <WorkflowTab value="state" icon={Database} label={t('settingPanel.trpgRule.flow.state')} description={t('settingPanel.trpgRule.flow.stateDesc')} />
+          {workflowTabs.map(({ value: tabVal, icon: Icon, label, description }) => (
+            <TabsTrigger key={tabVal} value={tabVal} className="h-auto min-w-0 w-full justify-start gap-2 rounded-[8px_8px_0_0] px-2.5 py-2 text-left after:bottom-0">
+              <Icon data-icon="inline-start" />
+              <span className="flex min-w-0 flex-col items-start">
+                <span className="text-xs font-semibold">{label}</span>
+                <span className="trpg-workflow-tab-description line-clamp-2 text-[10px] font-normal leading-4 text-[var(--nova-text-faint)]">{description}</span>
+              </span>
+            </TabsTrigger>
+          ))}
         </TabsList>
       </div>
 
       <TabsContent value="when" className="mt-0">
-        <DetailPanel>
-          <Field label={t('settingPanel.orchestration.ruleLabel')}><Input className={inputClassName} value={active.label || ''} onChange={(event) => patchActive({ label: event.target.value })} /></Field>
-          <Field label={t('settingPanel.trpgRule.trigger')}><Textarea autoResize={false} className="nova-field min-h-24 resize-y text-xs leading-5 shadow-none focus-visible:ring-0" value={active.trigger || ''} onChange={(event) => patchActive({ trigger: event.target.value })} /></Field>
+        <section className="grid min-w-0 gap-3 rounded-[14px] bg-[var(--nova-surface-2)] p-3">
+          <Field label={t('settingPanel.orchestration.ruleLabel')}><Input className={inputClassName} value={active.label || ''} onChange={(e) => patchActive({ label: e.target.value })} /></Field>
+          <Field label={t('settingPanel.trpgRule.trigger')}><Textarea autoResize={false} className={`${TEXTAREA_CLS} min-h-24`} value={active.trigger || ''} onChange={(e) => patchActive({ trigger: e.target.value })} /></Field>
           <div className={fieldGridClassName}>
-            <Field label={t('settingPanel.trpgRule.mustCheckExamples')}><Textarea autoResize={false} className="nova-field min-h-32 resize-y text-xs leading-5 shadow-none focus-visible:ring-0" value={joinExampleLines(active.must_check_examples)} onChange={(event) => patchActive({ must_check_examples: splitExampleLines(event.target.value) })} placeholder={t('settingPanel.trpgRule.examplesPlaceholder')} /></Field>
-            <Field label={t('settingPanel.trpgRule.skipCheckExamples')}><Textarea autoResize={false} className="nova-field min-h-32 resize-y text-xs leading-5 shadow-none focus-visible:ring-0" value={joinExampleLines(active.skip_check_examples)} onChange={(event) => patchActive({ skip_check_examples: splitExampleLines(event.target.value) })} placeholder={t('settingPanel.trpgRule.examplesPlaceholder')} /></Field>
+            <Field label={t('settingPanel.trpgRule.mustCheckExamples')}><Textarea autoResize={false} className={`${TEXTAREA_CLS} min-h-32`} value={(active.must_check_examples || []).join('\n')} onChange={(e) => patchActive({ must_check_examples: splitExamples(e.target.value) })} placeholder={t('settingPanel.trpgRule.examplesPlaceholder')} /></Field>
+            <Field label={t('settingPanel.trpgRule.skipCheckExamples')}><Textarea autoResize={false} className={`${TEXTAREA_CLS} min-h-32`} value={(active.skip_check_examples || []).join('\n')} onChange={(e) => patchActive({ skip_check_examples: splitExamples(e.target.value) })} placeholder={t('settingPanel.trpgRule.examplesPlaceholder')} /></Field>
           </div>
-        </DetailPanel>
+        </section>
       </TabsContent>
 
       <TabsContent value="outcome" className="mt-0">
-        <DetailPanel>
+        <section className="grid min-w-0 gap-3 rounded-[14px] bg-[var(--nova-surface-2)] p-3">
           <div className={fieldGridClassName}>
             <Field label={t('settingPanel.trpgRule.dice')}><Input className={inputClassName} value={t('settingPanel.trpgRule.fixedD20')} disabled /></Field>
-            <Field label={t('settingPanel.trpgRule.modifier')}><Input className={inputClassName} inputMode="decimal" value={String(active.modifier ?? 0)} onChange={(event) => patchActive({ modifier: parseNumberInput(event.target.value) })} /></Field>
-            <RuleSelectField label={t('settingPanel.trpgRule.failurePolicy')} value={active.failure_policy || 'fail_forward'} options={RULE_FAILURE_POLICY_OPTIONS} labelFor={(next) => ruleFailurePolicyLabel(next, t)} onChange={(failure_policy) => patchActive({ failure_policy })} />
+            <Field label={t('settingPanel.trpgRule.modifier')}><Input className={inputClassName} inputMode="decimal" value={String(active.modifier ?? 0)} onChange={(e) => patchActive({ modifier: parseNumberInput(e.target.value) })} /></Field>
+            <OptionSelect
+              label={t('settingPanel.trpgRule.failurePolicy')}
+              value={active.failure_policy || 'fail_forward'}
+              options={RULE_FAILURE_POLICY_OPTIONS.map((v) => ({ value: v, label: t(`settingPanel.trpgRule.failurePolicy.${v}`) }))}
+              onChange={(failure_policy) => patchActive({ failure_policy })}
+            />
           </div>
           <div className={fieldGridClassName}>
-            <Field label={t('settingPanel.trpgRule.difficultyGuidance')}><Textarea autoResize={false} className="nova-field min-h-28 resize-y text-xs leading-5 shadow-none focus-visible:ring-0" value={active.difficulty_guidance || ''} onChange={(event) => patchActive({ difficulty_guidance: event.target.value })} /></Field>
-            <Field label={t('settingPanel.trpgRule.stateEffectGuidance')}><Textarea autoResize={false} className="nova-field min-h-28 resize-y text-xs leading-5 shadow-none focus-visible:ring-0" value={active.state_effect_guidance || ''} onChange={(event) => patchActive({ state_effect_guidance: event.target.value })} /></Field>
+            <Field label={t('settingPanel.trpgRule.difficultyGuidance')}><Textarea autoResize={false} className={`${TEXTAREA_CLS} min-h-28`} value={active.difficulty_guidance || ''} onChange={(e) => patchActive({ difficulty_guidance: e.target.value })} /></Field>
+            <Field label={t('settingPanel.trpgRule.stateEffectGuidance')}><Textarea autoResize={false} className={`${TEXTAREA_CLS} min-h-28`} value={active.state_effect_guidance || ''} onChange={(e) => patchActive({ state_effect_guidance: e.target.value })} /></Field>
           </div>
           <div className={fieldGridClassName}>
-            <Field label={t('settingPanel.trpgRule.successHint')}><Textarea autoResize={false} className="nova-field min-h-24 resize-y text-xs leading-5 shadow-none focus-visible:ring-0" value={active.success_hint || ''} onChange={(event) => patchActive({ success_hint: event.target.value })} /></Field>
-            <Field label={t('settingPanel.trpgRule.failureHint')}><Textarea autoResize={false} className="nova-field min-h-24 resize-y text-xs leading-5 shadow-none focus-visible:ring-0" value={active.failure_hint || ''} onChange={(event) => patchActive({ failure_hint: event.target.value })} /></Field>
+            <Field label={t('settingPanel.trpgRule.successHint')}><Textarea autoResize={false} className={`${TEXTAREA_CLS} min-h-24`} value={active.success_hint || ''} onChange={(e) => patchActive({ success_hint: e.target.value })} /></Field>
+            <Field label={t('settingPanel.trpgRule.failureHint')}><Textarea autoResize={false} className={`${TEXTAREA_CLS} min-h-24`} value={active.failure_hint || ''} onChange={(e) => patchActive({ failure_hint: e.target.value })} /></Field>
           </div>
-        </DetailPanel>
+        </section>
       </TabsContent>
 
       <TabsContent value="state" forceMount hidden={activeSection !== 'state'} className="mt-0">
-        <DetailPanel>
+        <section className="grid min-w-0 gap-3 rounded-[14px] bg-[var(--nova-surface-2)] p-3">
           <div className={`${fieldGridClassName} items-end`}>
-            <Field label={t('settingPanel.trpgRule.actorStateBinding')}>
-              <Select value={actorStateId || '__none__'} onValueChange={(next) => onActorStateChange?.(next === '__none__' ? '' : next)}>
-                <SelectTrigger className={selectClassName}><SelectValue /></SelectTrigger>
-                <SelectContent className="nova-panel border text-[var(--nova-text)]">
-                  <SelectGroup>
-                    <SelectItem value="__none__">{t('settingPanel.trpgRule.noActorStateBinding')}</SelectItem>
-                    {actorStates.map((item) => <SelectItem key={item.id} value={item.id}>{item.name || item.id}</SelectItem>)}
-                  </SelectGroup>
-                </SelectContent>
-              </Select>
-            </Field>
-            {selectedActorState && onOpenActorState ? (
+            <OptionSelect
+              label={t('settingPanel.trpgRule.actorStateBinding')}
+              value={actorStateId || '__none__'}
+              options={[
+                { value: '__none__', label: t('settingPanel.trpgRule.noActorStateBinding') },
+                ...actorStates.map((item) => ({ value: item.id, label: item.name || item.id })),
+              ]}
+              onChange={(next) => onActorStateChange?.(next === '__none__' ? '' : next)}
+            />
+            {selectedActorState && onOpenActorState && (
               <Button type="button" variant="outline" size="sm" className={actionButtonClassName} onClick={() => onOpenActorState(selectedActorState.id)}>
                 <ExternalLink data-icon="inline-start" />
                 {t('settingPanel.trpgRule.flow.openState')}
               </Button>
-            ) : null}
+            )}
           </div>
           <p className="text-[11px] leading-5 text-[var(--nova-text-faint)]">
             {selectedActorState ? t('settingPanel.trpgRule.flow.stateDesc') : t('settingPanel.trpgRule.flow.chooseStateFirst')}
           </p>
-        </DetailPanel>
+        </section>
         {selectedActorState ? (
-          <StateBindingEditor
-            value={active.state_bindings || []}
-            actorState={selectedActorState.actor_state}
-            onChange={(state_bindings) => patchActive({ state_bindings })}
-            onValidChange={setBindingsValid}
-          />
+          <StateBindingEditor value={active.state_bindings || []} actorState={selectedActorState.actor_state} onChange={(state_bindings) => patchActive({ state_bindings })} onValidChange={setBindingsValid} />
         ) : (
           <div className="flex min-h-48 flex-col items-center justify-center gap-2 rounded-[14px] border border-dashed border-[var(--nova-border)] bg-[var(--nova-surface)] px-6 py-8 text-center">
             <Database className="size-5 text-[var(--nova-text-faint)]" />
@@ -147,24 +144,7 @@ export function TRPGSystemVisualEditor({
   )
 }
 
-function WorkflowTab({ value, icon: Icon, label, description }: { value: string; icon: typeof Dice5; label: string; description: string }) {
-  return (
-    <TabsTrigger value={value} className="h-auto min-w-0 w-full justify-start gap-2 rounded-[8px_8px_0_0] px-2.5 py-2 text-left after:bottom-0">
-      <Icon data-icon="inline-start" />
-      <span className="flex min-w-0 flex-col items-start">
-        <span className="text-xs font-semibold">{label}</span>
-        <span className="trpg-workflow-tab-description line-clamp-2 text-[10px] font-normal leading-4 text-[var(--nova-text-faint)]">{description}</span>
-      </span>
-    </TabsTrigger>
-  )
-}
-
-function StateBindingEditor({
-  value,
-  actorState,
-  onChange,
-  onValidChange,
-}: {
+function StateBindingEditor({ value, actorState, onChange, onValidChange }: {
   value: RuleStateBinding[]
   actorState?: StoryDirectorActorStateSystem
   onChange: (value: RuleStateBinding[]) => void
@@ -172,55 +152,51 @@ function StateBindingEditor({
 }) {
   const { t } = useTranslation()
   const [activeId, setActiveId] = useState('')
-  const [modifiersValid, setModifiersValid] = useState(true)
-  const [refsValid, setRefsValid] = useState(true)
-  const [changesValid, setChangesValid] = useState(true)
+  const [validity, setValidity] = useState({ mod: true, ref: true, chg: true })
   const templates = actorState?.templates || []
 
-  useEffect(() => onValidChange(modifiersValid && refsValid && changesValid), [changesValid, modifiersValid, onValidChange, refsValid])
+  useEffect(() => onValidChange(validity.mod && validity.ref && validity.chg), [onValidChange, validity])
   useEffect(() => {
-    if (!value.some((item, index) => itemKey(item, index, 'binding') === activeId)) {
+    if (!value.some((item, i) => itemKey(item, i, 'binding') === activeId)) {
       setActiveId(value[0] ? itemKey(value[0], 0, 'binding') : '')
     }
   }, [activeId, value])
 
-  const activeIndex = value.findIndex((item, index) => itemKey(item, index, 'binding') === activeId)
+  const activeIndex = value.findIndex((item, i) => itemKey(item, i, 'binding') === activeId)
   const active = activeIndex >= 0 ? value[activeIndex] : null
   const setItems = (items: RuleStateBinding[]) => onChange(items.slice(0, 12))
   const patchActive = (patch: Partial<RuleStateBinding>) => {
     if (!active) return
-    const nextBinding = { ...active, ...patch }
-    if (patch.id !== undefined) setActiveId(itemKey(nextBinding, activeIndex, 'binding'))
-    setItems(value.map((item, index) => (index === activeIndex ? nextBinding : item)))
+    const next = { ...active, ...patch }
+    if (patch.id !== undefined) setActiveId(itemKey(next, activeIndex, 'binding'))
+    setItems(value.map((item, i) => (i === activeIndex ? next : item)))
   }
-  const addBinding = () => {
-    const item: RuleStateBinding = {
-      id: nextPresetId('binding'),
-      label: '',
-      trigger: '',
-      actor_template_id: templates[0]?.id || '',
-      modifiers: [],
-      narrative_state_refs: [],
-      outcome_state_changes: [],
-    }
-    setItems([...value, item])
-    setActiveId(item.id || '')
-  }
-  const copyBinding = () => {
-    if (!active) return
-    const item = cloneWithNewId(active, 'binding')
-    setItems([...value, item])
-    setActiveId(item.id || '')
-  }
+  const appendItem = (item: RuleStateBinding) => { setItems([...value, item]); setActiveId(item.id || '') }
+  const addBinding = () => appendItem({ id: nextPresetId('binding'), label: '', trigger: '', actor_template_id: templates[0]?.id || '', modifiers: [], narrative_state_refs: [], outcome_state_changes: [] })
   const deleteBinding = () => {
     if (!active) return
-    const next = value.filter((_, index) => index !== activeIndex)
+    const next = value.filter((_, i) => i !== activeIndex)
     setItems(next)
     setActiveId(next[0] ? itemKey(next[0], 0, 'binding') : '')
   }
 
+  const templateField = (label: string, val: string, allowEmpty: boolean, onChangeVal: (v: string) => void) =>
+    templates.length ? (
+      <OptionSelect
+        label={label}
+        value={val || (allowEmpty ? '__none__' : templates[0]?.id || '__none__')}
+        options={[
+          ...(allowEmpty ? [{ value: '__none__', label: t('settingPanel.trpgRule.noTargetTemplate') }] : []),
+          ...templates.filter((tpl) => tpl.id).map((tpl) => ({ value: tpl.id, label: tpl.name || tpl.id })),
+        ]}
+        onChange={(next) => onChangeVal(next === '__none__' ? '' : next)}
+      />
+    ) : (
+      <Field label={label}><Input className={inputClassName} value={val} onChange={(e) => onChangeVal(e.target.value)} /></Field>
+    )
+
   return (
-    <DetailPanel>
+    <section className="grid min-w-0 gap-3 rounded-[14px] bg-[var(--nova-surface-2)] p-3">
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="min-w-0">
           <div className="text-xs font-medium text-[var(--nova-text)]">{t('settingPanel.trpgRule.stateBindings')}</div>
@@ -235,8 +211,8 @@ function StateBindingEditor({
         <PresetTabsList
           items={value}
           activeId={activeId}
-          getId={(item, index) => itemKey(item, index, 'binding')}
-          getTitle={(item, index) => item.label || item.id || `${t('settingPanel.trpgRule.binding')} ${index + 1}`}
+          getId={(item, i) => itemKey(item, i, 'binding')}
+          getTitle={(item, i) => item.label || item.id || `${t('settingPanel.trpgRule.binding')} ${i + 1}`}
           getSubtitle={(item) => `${item.actor_template_id || '-'}${item.target_template_id ? ` -> ${item.target_template_id}` : ''}`}
           addLabel={t('settingPanel.trpgRule.addBinding')}
           emptyLabel={t('settingPanel.trpgRule.emptyBindings')}
@@ -250,91 +226,73 @@ function StateBindingEditor({
           {active ? (
             <div className="grid gap-3">
               <div className="flex justify-end gap-2">
-                <Button type="button" className={iconActionClassName} variant="outline" size="icon" onClick={copyBinding} aria-label={t('settingPanel.presetConfig.copy')}><Copy data-icon="inline-start" /></Button>
+                <Button type="button" className={iconActionClassName} variant="outline" size="icon" onClick={() => appendItem(cloneWithNewId(active, 'binding'))} aria-label={t('settingPanel.presetConfig.copy')}><Copy data-icon="inline-start" /></Button>
                 <Button type="button" className={iconActionClassName} variant="outline" size="icon" onClick={deleteBinding} aria-label={t('common.delete')}><Trash2 data-icon="inline-start" /></Button>
               </div>
               <div className={fieldGridClassName}>
-                <Field label={t('settingPanel.presetConfig.id')}><Input className={inputClassName} value={active.id || ''} onChange={(event) => patchActive({ id: event.target.value })} /></Field>
-                <Field label={t('settingPanel.field.name')}><Input className={inputClassName} value={active.label || ''} onChange={(event) => patchActive({ label: event.target.value })} /></Field>
-                <TemplateSelectField label={t('settingPanel.trpgRule.actorTemplate')} value={active.actor_template_id || ''} templates={templates} onChange={(actor_template_id) => patchActive({ actor_template_id })} />
-                <TemplateSelectField label={t('settingPanel.trpgRule.targetTemplate')} value={active.target_template_id || ''} templates={templates} allowEmpty onChange={(target_template_id) => patchActive({ target_template_id })} />
+                <Field label={t('settingPanel.presetConfig.id')}><Input className={inputClassName} value={active.id || ''} onChange={(e) => patchActive({ id: e.target.value })} /></Field>
+                <Field label={t('settingPanel.field.name')}><Input className={inputClassName} value={active.label || ''} onChange={(e) => patchActive({ label: e.target.value })} /></Field>
+                {templateField(t('settingPanel.trpgRule.actorTemplate'), active.actor_template_id || '', false, (actor_template_id) => patchActive({ actor_template_id }))}
+                {templateField(t('settingPanel.trpgRule.targetTemplate'), active.target_template_id || '', true, (target_template_id) => patchActive({ target_template_id }))}
               </div>
-              <Field label={t('settingPanel.trpgRule.trigger')}><Textarea autoResize={false} className="nova-field min-h-16 resize-y text-xs leading-5 shadow-none focus-visible:ring-0" value={active.trigger || ''} onChange={(event) => patchActive({ trigger: event.target.value })} /></Field>
+              <Field label={t('settingPanel.trpgRule.trigger')}><Textarea autoResize={false} className={`${TEXTAREA_CLS} min-h-16`} value={active.trigger || ''} onChange={(e) => patchActive({ trigger: e.target.value })} /></Field>
               <StateFieldReferenceEditor binding={active} templates={templates} onChange={patchActive} />
-              <JsonFragmentEditor label={t('settingPanel.trpgRule.modifiers')} value={active.modifiers || []} onChange={(modifiers) => patchActive({ modifiers: modifiers as RuleStateBinding['modifiers'] })} onValidChange={setModifiersValid} />
-              <JsonFragmentEditor label={t('settingPanel.trpgRule.narrativeStateRefs')} value={active.narrative_state_refs || []} onChange={(narrative_state_refs) => patchActive({ narrative_state_refs: narrative_state_refs as RuleStateBinding['narrative_state_refs'] })} onValidChange={setRefsValid} />
-              <JsonFragmentEditor label={t('settingPanel.trpgRule.outcomeStateChanges')} value={active.outcome_state_changes || []} onChange={(outcome_state_changes) => patchActive({ outcome_state_changes: outcome_state_changes as RuleStateBinding['outcome_state_changes'] })} onValidChange={setChangesValid} />
+              <JsonArrayEditor label={t('settingPanel.trpgRule.modifiers')} value={active.modifiers || []} onChange={(modifiers) => patchActive({ modifiers: modifiers as RuleStateBinding['modifiers'] })} onValidChange={(mod) => setValidity((v) => ({ ...v, mod }))} />
+              <JsonArrayEditor label={t('settingPanel.trpgRule.narrativeStateRefs')} value={active.narrative_state_refs || []} onChange={(narrative_state_refs) => patchActive({ narrative_state_refs: narrative_state_refs as RuleStateBinding['narrative_state_refs'] })} onValidChange={(ref) => setValidity((v) => ({ ...v, ref }))} />
+              <JsonArrayEditor label={t('settingPanel.trpgRule.outcomeStateChanges')} value={active.outcome_state_changes || []} onChange={(outcome_state_changes) => patchActive({ outcome_state_changes: outcome_state_changes as RuleStateBinding['outcome_state_changes'] })} onValidChange={(chg) => setValidity((v) => ({ ...v, chg }))} />
             </div>
-          ) : <EmptyDetail>{t('settingPanel.trpgRule.emptyBindings')}</EmptyDetail>}
+          ) : (
+            <div className="flex min-h-48 items-center justify-center rounded-[12px] border border-dashed border-[var(--nova-border)] bg-[var(--nova-surface-2)] px-3 py-8 text-center text-xs text-[var(--nova-text-faint)]">
+              {t('settingPanel.trpgRule.emptyBindings')}
+            </div>
+          )}
         </div>
       </div>
-    </DetailPanel>
+    </section>
   )
 }
 
-function StateFieldReferenceEditor({
-  binding,
-  templates,
-  onChange,
-}: {
+function StateFieldReferenceEditor({ binding, templates, onChange }: {
   binding: RuleStateBinding
   templates: ActorStateTemplate[]
   onChange: (patch: Partial<RuleStateBinding>) => void
 }) {
   const { t } = useTranslation()
   const rows: ReactNode[] = []
-  const selector = (key: string, label: string, source: string | undefined, fieldId: string | undefined, update: (fieldId: string) => void) => (
-    <StateFieldSelect
-      key={key}
-      label={label}
-      source={source}
-      fieldId={fieldId}
-      actorTemplateId={binding.actor_template_id}
-      targetTemplateId={binding.target_template_id}
-      templates={templates}
-      onChange={update}
-    />
-  )
+  const pushSelect = (key: string, label: string, source: string | undefined, fieldId: string | undefined, onPick: (field_id: string) => void) => {
+    const tplId = source === 'target' ? binding.target_template_id : binding.actor_template_id
+    const current = String(fieldId || '').normalize('NFKC').trim()
+    const options = (templates.find((tpl) => tpl.id === tplId)?.fields || [])
+      .map((f) => String(f.name || '').normalize('NFKC').trim()).filter(Boolean)
+    if (current && !options.includes(current)) options.push(current)
+    rows.push(<OptionSelect key={key} label={label} ariaLabel={label} value={current} disabled={!options.length} options={options.map((o) => ({ value: o, label: o }))} onChange={onPick} />)
+  }
 
-  binding.modifiers?.forEach((item, index) => {
-    rows.push(selector(`modifier-${index}`, t('settingPanel.trpgRule.fieldReference.modifier', { index: index + 1 }), item.source, item.field_id, (field_id) => {
-      onChange({ modifiers: binding.modifiers?.map((candidate, candidateIndex) => candidateIndex === index ? { ...candidate, field_id } : candidate) })
-    }))
+  binding.modifiers?.forEach((item, i) =>
+    pushSelect(`mod-${i}`, t('settingPanel.trpgRule.fieldReference.modifier', { index: i + 1 }), item.source, item.field_id, (field_id) =>
+      onChange({ modifiers: updateAt(binding.modifiers, i, (c) => ({ ...c, field_id })) })))
+  binding.narrative_state_refs?.forEach((item, i) => {
+    if (item.source !== 'scene') {
+      pushSelect(`nar-${i}`, t('settingPanel.trpgRule.fieldReference.narrative', { index: i + 1 }), item.source, item.field_id, (field_id) =>
+        onChange({ narrative_state_refs: updateAt(binding.narrative_state_refs, i, (c) => ({ ...c, field_id })) }))
+    }
   })
-  binding.narrative_state_refs?.forEach((item, index) => {
-    if (item.source === 'scene') return
-    rows.push(selector(`narrative-${index}`, t('settingPanel.trpgRule.fieldReference.narrative', { index: index + 1 }), item.source, item.field_id, (field_id) => {
-      onChange({ narrative_state_refs: binding.narrative_state_refs?.map((candidate, candidateIndex) => candidateIndex === index ? { ...candidate, field_id } : candidate) })
-    }))
-  })
-  binding.outcome_state_changes?.forEach((outcome, outcomeIndex) => {
-    outcome.state_changes?.forEach((item, changeIndex) => {
-      rows.push(selector(`outcome-${outcomeIndex}-${changeIndex}`, t('settingPanel.trpgRule.fieldReference.outcome', { outcome: outcome.outcome || '-', index: changeIndex + 1 }), item.source, item.field_id, (field_id) => {
-        onChange({
-          outcome_state_changes: binding.outcome_state_changes?.map((candidate, candidateOutcomeIndex) => candidateOutcomeIndex !== outcomeIndex ? candidate : {
-            ...candidate,
-            state_changes: candidate.state_changes?.map((change, candidateChangeIndex) => candidateChangeIndex === changeIndex ? { ...change, field_id } : change),
-          }),
-        })
-      }))
-      item.change_formula?.terms?.forEach((term, termIndex) => {
-        rows.push(selector(`formula-${outcomeIndex}-${changeIndex}-${termIndex}`, t('settingPanel.trpgRule.fieldReference.formula', { index: termIndex + 1 }), term.source, term.field_id, (field_id) => {
+  binding.outcome_state_changes?.forEach((outcome, oi) =>
+    outcome.state_changes?.forEach((item, ci) => {
+      pushSelect(`out-${oi}-${ci}`, t('settingPanel.trpgRule.fieldReference.outcome', { outcome: outcome.outcome || '-', index: ci + 1 }), item.source, item.field_id, (field_id) =>
+        onChange({ outcome_state_changes: updateAt(binding.outcome_state_changes, oi, (o) => ({ ...o, state_changes: updateAt(o.state_changes, ci, (c) => ({ ...c, field_id })) })) }))
+      item.change_formula?.terms?.forEach((term, ti) =>
+        pushSelect(`frm-${oi}-${ci}-${ti}`, t('settingPanel.trpgRule.fieldReference.formula', { index: ti + 1 }), term.source, term.field_id, (field_id) =>
           onChange({
-            outcome_state_changes: binding.outcome_state_changes?.map((candidate, candidateOutcomeIndex) => candidateOutcomeIndex !== outcomeIndex ? candidate : {
-              ...candidate,
-              state_changes: candidate.state_changes?.map((change, candidateChangeIndex) => candidateChangeIndex !== changeIndex ? change : {
-                ...change,
-                change_formula: {
-                  ...change.change_formula,
-                  terms: change.change_formula?.terms?.map((candidateTerm, candidateTermIndex) => candidateTermIndex === termIndex ? { ...candidateTerm, field_id } : candidateTerm),
-                },
-              }),
-            }),
-          })
-        }))
-      })
-    })
-  })
+            outcome_state_changes: updateAt(binding.outcome_state_changes, oi, (o) => ({
+              ...o,
+              state_changes: updateAt(o.state_changes, ci, (c) => ({
+                ...c,
+                change_formula: { ...c.change_formula, terms: updateAt(c.change_formula?.terms, ti, (tm) => ({ ...tm, field_id })) },
+              })),
+            })),
+          })))
+    }))
 
   return (
     <div role="group" aria-label={t('settingPanel.trpgRule.fieldReferences')} className="grid gap-2 rounded-[12px] border border-[var(--nova-border)] bg-[var(--nova-surface-2)] p-2.5">
@@ -347,68 +305,21 @@ function StateFieldReferenceEditor({
   )
 }
 
-function StateFieldSelect({
-  label,
-  source,
-  fieldId,
-  actorTemplateId,
-  targetTemplateId,
-  templates,
-  onChange,
-}: {
+function OptionSelect({ label, ariaLabel, value, options, disabled, onChange }: {
   label: string
-  source?: string
-  fieldId?: string
-  actorTemplateId?: string
-  targetTemplateId?: string
-  templates: ActorStateTemplate[]
-  onChange: (fieldId: string) => void
-}) {
-  const templateId = source === 'target' ? targetTemplateId : actorTemplateId
-  const fields = templates.find((template) => template.id === templateId)?.fields || []
-  const current = String(fieldId || '').normalize('NFKC').trim()
-  const options = fields.map((field) => String(field.name || '').normalize('NFKC').trim()).filter(Boolean)
-  if (current && !options.includes(current)) options.push(current)
-  return (
-    <Field label={label}>
-      <Select value={current} onValueChange={onChange} disabled={!options.length}>
-        <SelectTrigger aria-label={label} className={selectClassName}><SelectValue /></SelectTrigger>
-        <SelectContent className="nova-panel border text-[var(--nova-text)]">
-          <SelectGroup>
-            {options.map((option) => <SelectItem key={option} value={option}>{option}</SelectItem>)}
-          </SelectGroup>
-        </SelectContent>
-      </Select>
-    </Field>
-  )
-}
-
-function TemplateSelectField({
-  label,
-  value,
-  templates,
-  allowEmpty = false,
-  onChange,
-}: {
-  label: string
+  ariaLabel?: string
   value: string
-  templates: ActorStateTemplate[]
-  allowEmpty?: boolean
+  options: Array<{ value: string; label: string }>
+  disabled?: boolean
   onChange: (value: string) => void
 }) {
-  const { t } = useTranslation()
-  if (!templates.length) {
-    return <Field label={label}><Input className={inputClassName} value={value} onChange={(event) => onChange(event.target.value)} /></Field>
-  }
-  const selectValue = value || (allowEmpty ? '__none__' : templates[0]?.id || '__none__')
   return (
     <Field label={label}>
-      <Select value={selectValue} onValueChange={(next) => onChange(next === '__none__' ? '' : next)}>
-        <SelectTrigger className={selectClassName}><SelectValue /></SelectTrigger>
+      <Select value={value} onValueChange={onChange} disabled={disabled}>
+        <SelectTrigger aria-label={ariaLabel} className={selectClassName}><SelectValue /></SelectTrigger>
         <SelectContent className="nova-panel border text-[var(--nova-text)]">
           <SelectGroup>
-            {allowEmpty ? <SelectItem value="__none__">{t('settingPanel.trpgRule.noTargetTemplate')}</SelectItem> : null}
-            {templates.filter((template) => template.id).map((template) => <SelectItem key={template.id} value={template.id}>{template.name || template.id}</SelectItem>)}
+            {options.map((o) => <SelectItem key={o.value} value={o.value}>{o.label}</SelectItem>)}
           </SelectGroup>
         </SelectContent>
       </Select>
@@ -416,43 +327,44 @@ function TemplateSelectField({
   )
 }
 
-function RuleSelectField<T extends readonly string[]>({ label, value, options, labelFor, onChange }: {
+function JsonArrayEditor({ label, value, onChange, onValidChange }: {
   label: string
-  value: string
-  options: T
-  labelFor: (value: T[number]) => string
-  onChange: (value: T[number]) => void
+  value: unknown
+  onChange: (value: unknown) => void
+  onValidChange: (valid: boolean) => void
 }) {
+  const { t } = useTranslation()
+  const inputId = useId()
+  const errorId = useId()
+  const formatted = formatPresetJSON(value ?? [])
+  const [text, setText] = useState(formatted)
+  const [error, setError] = useState('')
+
+  useEffect(() => { setText(formatted); setError(''); onValidChange(true) }, [formatted, onValidChange])
+
+  const update = (next: string) => {
+    setText(next)
+    try {
+      const parsed = JSON.parse(next)
+      if (!Array.isArray(parsed)) throw new Error(t('settingPanel.presetConfig.jsonArrayRequired'))
+      setError(''); onValidChange(true); onChange(parsed)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : t('settingPanel.storyDirector.invalidJSON'))
+      onValidChange(false)
+    }
+  }
+
   return (
-    <Field label={label}>
-      <Select value={value} onValueChange={(next) => onChange(next as T[number])}>
-        <SelectTrigger className={selectClassName}><SelectValue /></SelectTrigger>
-        <SelectContent className="nova-panel border text-[var(--nova-text)]">
-          <SelectGroup>
-            {options.map((option) => <SelectItem key={option} value={option}>{labelFor(option)}</SelectItem>)}
-          </SelectGroup>
-        </SelectContent>
-      </Select>
+    <Field label={label} htmlFor={inputId} error={error || undefined} errorId={error ? errorId : undefined}>
+      <Textarea
+        id={inputId}
+        autoResize={false}
+        className="nova-field min-h-28 resize-y font-mono text-xs leading-5 shadow-none focus-visible:ring-0"
+        value={text}
+        aria-invalid={Boolean(error)}
+        aria-describedby={error ? errorId : undefined}
+        onChange={(e) => update(e.target.value)}
+      />
     </Field>
   )
-}
-
-function DetailPanel({ children }: { children: ReactNode }) {
-  return <section className="grid min-w-0 gap-3 rounded-[14px] bg-[var(--nova-surface-2)] p-3">{children}</section>
-}
-
-function EmptyDetail({ children }: { children: ReactNode }) {
-  return <div className="flex min-h-48 items-center justify-center rounded-[12px] border border-dashed border-[var(--nova-border)] bg-[var(--nova-surface-2)] px-3 py-8 text-center text-xs text-[var(--nova-text-faint)]">{children}</div>
-}
-
-function ruleFailurePolicyLabel(value: string | undefined, t: ReturnType<typeof useTranslation>['t']) {
-  return t(`settingPanel.trpgRule.failurePolicy.${value || 'fail_forward'}`)
-}
-
-function joinExampleLines(values: string[] | undefined) {
-  return (values || []).join('\n')
-}
-
-function splitExampleLines(value: string) {
-  return Array.from(new Set(value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean))).slice(0, 8)
 }

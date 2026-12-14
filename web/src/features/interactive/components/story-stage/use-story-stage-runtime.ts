@@ -5,38 +5,27 @@ import { localizeAgentRuntimeReason } from '@/lib/agent-runtime-error'
 import type { AgentUIMessage, TimelineStreamEvent } from '@/lib/agent-ui'
 import { createAgentDataMessage } from '@/lib/agent-ui-message'
 import { agentCommandErrorCode, agentCommandRetryKey, isKnownAgentCommandOutcome, rememberAgentCommandID } from '@/lib/agent-command'
+import { attachmentDescriptors, attachmentUploadsRetryIdentity, filesToAttachmentUploads, type ChatAttachmentDescriptor, type ChatAttachmentUpload } from '@/lib/chat-attachments'
 import {
-  compactInteractiveContext,
-  abandonInteractivePendingTurn,
-  getActiveInteractiveChat,
-  sendInteractiveMessage,
-  streamActiveInteractiveChat,
-  submitInteractiveAgentCommand,
-  type ActiveInteractiveChat,
+  abandonInteractivePendingTurn, compactInteractiveContext, getActiveInteractiveChat,
+  sendInteractiveMessage, streamActiveInteractiveChat, submitInteractiveAgentCommand, type ActiveInteractiveChat,
 } from '../../api'
 import type { InteractiveTurnPersistedEvent, Snapshot } from '../../types'
-import type { StoryStageRunState } from '../../stores/interactive-store'
-import { useInteractiveStore } from '../../stores/interactive-store'
-import type { StoryStageRuntimeUpdater } from '../../use-interactive-agent-commands'
-import {
-  abortStoryRunStream,
-  clearStoryRunAbortController,
-  registerStoryRunAbortController,
-  useActiveStoryRunRecovery,
-} from '../../use-active-story-run'
-import type { useInteractiveAgentCommands } from '../../use-interactive-agent-commands'
-import { isAbortError, parseInlineStyleScenes } from './utils'
-import type { StoryImagesController } from './use-story-images'
-import { attachmentDescriptors, attachmentUploadsRetryIdentity, filesToAttachmentUploads, type ChatAttachmentDescriptor, type ChatAttachmentUpload } from '@/lib/chat-attachments'
+import { useInteractiveStore, type StoryStageRunState } from '../../stores/interactive-store'
+import type { StoryStageRuntimeUpdater, useInteractiveAgentCommands } from '../../use-interactive-agent-commands'
+import { abortStoryRunStream, clearStoryRunAbortController, registerStoryRunAbortController, useActiveStoryRunRecovery } from '../../use-active-story-run'
+import { isRetryableStoryStageObservationError, isStoryStageProjectionRefreshError, storyStageProjectionFingerprint, waitForStoryStageReconnect } from './story-stage-recovery-transport'
 import { createStoryStageStreamConsumer, type LiveTurnIdentity, type StoryStageStreamOutcome } from './story-stage-timeline-consumer'
-import {
-  isRetryableStoryStageObservationError,
-  isStoryStageProjectionRefreshError,
-  storyStageProjectionFingerprint,
-  waitForStoryStageReconnect,
-} from './story-stage-recovery-transport'
+import type { StoryImagesController } from './use-story-images'
+import { isAbortError, parseInlineStyleScenes } from './utils'
 
-type InteractiveAgentCommands = ReturnType<typeof useInteractiveAgentCommands>
+const IDLE_RUNTIME_FIELDS = {
+  phase: 'idle', recoveryPaused: false, recoveryAbortAvailable: false,
+  operationId: '', cycle: 0, activeOutput: undefined, openTools: [],
+}
+
+const dataMessage = (type: 'agent-system' | 'agent-error', role: 'system' | 'error', content: string) =>
+  createAgentDataMessage({ type, data: { role, content } })
 
 interface UseStoryStageRuntimeOptions {
   storyId: string
@@ -51,91 +40,62 @@ interface UseStoryStageRuntimeOptions {
   stageRun: StoryStageRunState
   liveTurnNavigationAnchorId: string
   t: TFunction
-  interactiveAgentCommands: InteractiveAgentCommands
+  interactiveAgentCommands: ReturnType<typeof useInteractiveAgentCommands>
   liveTurn: LiveTurnIdentity
   storyImages: StoryImagesController
   readStageRuntime: () => StoryStageRunState['runtime']
   setStageRuntime: (runtime: StoryStageRuntimeUpdater) => void
   updateStageRun: (updater: Partial<StoryStageRunState> | ((current: StoryStageRunState) => StoryStageRunState)) => void
-  setStreaming: (value: boolean) => void
-  setActivity: (content: string) => void
   setMessages: (updater: AgentUIMessage[] | ((current: AgentUIMessage[]) => AgentUIMessage[])) => void
   onSubmissionAccepted: () => void
   onTurnPersisted: (event: InteractiveTurnPersistedEvent, options?: { replayed: boolean }) => Snapshot | void
   onDone: (options?: { silent?: boolean }) => void | Promise<Snapshot | void>
 }
 
-// Coordinates one durable agent operation with its resumable SSE display stream.
-// Root game turns are admitted while idle; active-run input becomes a durable
-// Follow Up that can be steered from the projected queue. This hook also owns
-// transport recovery, abort, event projection and terminal settlement.
+/** Coordinates one durable agent operation with its resumable SSE display stream. */
 export function useStoryStageRuntime({
-  storyId,
-  branchId,
-  stageKey,
-  input,
-  editingTurnId,
-  styleScenes,
-  streaming,
-  branchTerminal,
-  blocked,
-  stageRun,
-  liveTurnNavigationAnchorId,
-  t,
-  interactiveAgentCommands,
-  liveTurn,
-  storyImages,
-  readStageRuntime,
-  setStageRuntime,
-  updateStageRun,
-  setStreaming,
-  setActivity,
-  setMessages,
-  onSubmissionAccepted,
-  onTurnPersisted,
-  onDone,
+  storyId, branchId, stageKey, input, editingTurnId, styleScenes, streaming, branchTerminal, blocked,
+  stageRun, liveTurnNavigationAnchorId, t, interactiveAgentCommands, liveTurn, storyImages,
+  readStageRuntime, setStageRuntime, updateStageRun, setMessages, onSubmissionAccepted, onTurnPersisted, onDone,
 }: UseStoryStageRuntimeOptions) {
   const [commandSubmitting, setCommandSubmitting] = useState(false)
   const [queueActionPendingCommandID, setQueueActionPendingCommandID] = useState('')
   const commandSubmittingRef = useRef(false)
   const initialStartCommandIDsRef = useRef(new Map<string, string>())
   const commandIDsRef = useRef(new Map<string, string>())
+
+  const setActivity = (activityContent: string) => updateStageRun({ activityContent })
+  const appendError = (error: unknown) => setMessages((cur) => [...cur, dataMessage('agent-error', 'error', error instanceof Error ? error.message : t('storyStage.activity.runFailed'))])
+  const setDisconnectedStreaming = () => updateStageRun((cur) => ({ ...cur, streaming: true, runtime: { ...cur.runtime, connection: 'disconnected' } }))
+
+  const setCommandBusy = (busy: boolean) => {
+    commandSubmittingRef.current = busy
+    setCommandSubmitting(busy)
+  }
+
+  async function withCommandLock<T>(fallback: T, guard: boolean, fn: () => Promise<T>): Promise<T> {
+    if (commandSubmittingRef.current || !guard) return fallback
+    setCommandBusy(true)
+    try { return await fn() } finally { setCommandBusy(false) }
+  }
+
   const streamConsumer = createStoryStageStreamConsumer({
-    liveTurn,
-    liveTurnNavigationAnchorId,
-    onRuntimeRecoveryRequired: recoverAttachedRuntime,
-    onTurnPersisted,
-    setActivity,
-    setMessages,
-    setStageRuntime,
-    t,
-    updateStageRun,
+    liveTurn, liveTurnNavigationAnchorId, onRuntimeRecoveryRequired: recoverAttachedRuntime,
+    onTurnPersisted, setActivity, setMessages, setStageRuntime, t, updateStageRun,
   })
 
   useActiveStoryRunRecovery({
-    stageKey,
-    storyId,
-    branchId,
+    stageKey, storyId, branchId,
     isStreaming: () => Boolean(useInteractiveStore.getState().storyStageRuns[stageKey]?.streaming),
     onResume: resumeActiveStoryRun,
     onProject: (active) => {
       interactiveAgentCommands.project(active, 'disconnected')
       const last = active.last_operation
       if (!active.active && !active.runtime_recoverable && last?.status === 'failed') {
-        // A settled failure lives in the journal even when there is no SSE
-        // replay to attach. Restore it only into an empty cold display.
-        setMessages(current => current.length ? current : [
-          errorMessage(localizeAgentRuntimeReason(last.reason, t('storyStage.activity.runFailed'), t)),
-        ])
+        setMessages((cur) => (cur.length ? cur : [dataMessage('agent-error', 'error', localizeAgentRuntimeReason(last.reason, t('storyStage.activity.runFailed'), t))]))
       }
     },
-    onDetach: () =>
-      updateStageRun((current) => ({
-        ...current,
-        streaming: false,
-        activityContent: '',
-        runtime: { ...current.runtime, connection: 'disconnected' },
-      })),
+    onDetach: () => updateStageRun((cur) => ({ ...cur, streaming: false, activityContent: '', runtime: { ...cur.runtime, connection: 'disconnected' } })),
   })
 
   async function send(override?: {
@@ -152,82 +112,74 @@ export function useStoryStageRuntime({
     const files = override?.attachments || []
     const rewindTurnId = override?.rewindTurnId ?? editingTurnId
     const resumeInterruptionID = !startOpening && (!streaming || resumeAfterSwitch) && !rewindTurnId ? readStageRuntime().pendingInterruptionId.trim() : ''
-    const resumeFromEmptyComposer = Boolean(!startOpening && resumeInterruptionID && !requestedMessage && files.length === 0)
-    const message = resumeFromEmptyComposer ? 'Continue.' : requestedMessage
-    const displayMessage = startOpening ? '' : resumeFromEmptyComposer ? t('chat.input.resume') : requestedMessage
+    const resumeEmpty = Boolean(!startOpening && resumeInterruptionID && !requestedMessage && files.length === 0)
+    const message = resumeEmpty ? 'Continue.' : requestedMessage
+    const displayMessage = startOpening ? '' : resumeEmpty ? t('chat.input.resume') : requestedMessage
     if ((!message && files.length === 0 && !startOpening) || !storyId || branchTerminal || (blocked && !resumeAfterSwitch) || commandSubmittingRef.current) return false
-    const accept = () => {
-      onSubmissionAccepted()
-      override?.onSubmissionAccepted?.()
-    }
+
+    const accept = () => { onSubmissionAccepted(); override?.onSubmissionAccepted?.() }
     let attachmentUploads: ChatAttachmentUpload[] = []
     if (files.length) {
-      try {
-        attachmentUploads = await filesToAttachmentUploads(files)
-      } catch (error) {
-        appendError(error)
-        return false
-      }
+      try { attachmentUploads = await filesToAttachmentUploads(files) }
+      catch (error) { appendError(error); return false }
     }
+
     if (!resumeAfterSwitch && (streaming || readStageRuntime().phase === 'suspended')) {
       const runtime = readStageRuntime()
       if (runtime.abortPending || !runtime.operationId || (runtime.phase !== 'suspended' && runtime.connection !== 'connected')) return false
-      return submitFollowUp(message, attachmentUploads, accept)
+      return withCommandLock(false, true, async () => {
+        try {
+          await interactiveAgentCommands.followUp({
+            message,
+            styleScenes: Array.from(new Set([...styleScenes, ...parseInlineStyleScenes(message)])),
+            attachments: attachmentUploads,
+          })
+          accept()
+          if (readStageRuntime().phase === 'suspended') interactiveAgentCommands.project(await getActiveInteractiveChat(storyId, branchId), 'disconnected')
+          return true
+        } catch (error) {
+          await reconcileStaleCommandConflict(error)
+          appendError(error)
+          return false
+        }
+      })
     }
+
     if (message === '/compact' && attachmentUploads.length === 0) {
       const accepted = await compactCurrentContext()
       if (accepted) accept()
       return accepted
     }
-    const inlineStyleScenes = startOpening ? [] : parseInlineStyleScenes(message)
-    const mergedStyleScenes = Array.from(new Set([...styleScenes, ...inlineStyleScenes]))
-    commandSubmittingRef.current = true
-    setCommandSubmitting(true)
+
+    const mergedStyleScenes = startOpening ? [] : Array.from(new Set([...styleScenes, ...parseInlineStyleScenes(message)]))
+    setCommandBusy(true)
     prepareLiveRun(displayMessage, rewindTurnId, attachmentDescriptors(files), startOpening)
     const abortController = new AbortController()
     registerStoryRunAbortController(stageKey, abortController)
     const request = {
-      mode: 'story' as const,
-      story_id: storyId,
-      branch: branchId,
+      mode: 'story' as const, story_id: storyId, branch: branchId,
       ...(startOpening ? { start_opening: true } : { message }),
       resume_interruption_id: resumeInterruptionID || undefined,
       attachments: attachmentUploads,
       style_scenes: mergedStyleScenes,
       regenerate_from_turn_id: rewindTurnId || undefined,
     }
-    const retryKey = agentCommandRetryKey('', 'start_turn', {
-      ...request,
-      attachments: attachmentUploadsRetryIdentity(attachmentUploads),
-    })
+    const retryKey = agentCommandRetryKey('', 'start_turn', { ...request, attachments: attachmentUploadsRetryIdentity(attachmentUploads) })
     const commandID = rememberAgentCommandID(initialStartCommandIDsRef.current, retryKey, createAgentCommandID)
     try {
-      const stream = await sendInteractiveMessage({
-        ...request,
-        command_id: commandID,
-        signal: abortController.signal,
-      })
+      const stream = await sendInteractiveMessage({ ...request, command_id: commandID, signal: abortController.signal })
       initialStartCommandIDsRef.current.delete(retryKey)
       accept()
-      commandSubmittingRef.current = false
-      setCommandSubmitting(false)
+      setCommandBusy(false)
       const outcome = await observeStream(stream, abortController)
-      if (outcome.terminalEventReceived) {
-        await completeStream(outcome)
-        finishRun(abortController)
-      }
+      if (outcome.terminalEventReceived) { await completeStream(outcome); finishRun(abortController) }
       return true
     } catch (error) {
       if (isKnownAgentCommandOutcome(error)) initialStartCommandIDsRef.current.delete(retryKey)
       handleStreamError(error)
       if (agentCommandErrorCode(error) === 'agent_runtime.operation_paused') {
-        // The rejected input belongs to a suspended turn: project that pause so
-        // the composer offers its recovery actions instead of another send.
-        try {
-          interactiveAgentCommands.project(await getActiveInteractiveChat(storyId, branchId), 'disconnected')
-        } catch (refreshError) {
-          console.warn('[interactive-stage] Failed to project the paused game turn', refreshError)
-        }
+        try { interactiveAgentCommands.project(await getActiveInteractiveChat(storyId, branchId), 'disconnected') }
+        catch (e) { console.warn('[interactive-stage] Failed to project the paused game turn', e) }
       }
       finishRun(abortController)
       return false
@@ -242,23 +194,7 @@ export function useStoryStageRuntime({
       interactiveAgentCommands.project(projected, projected.active ? 'connected' : 'disconnected')
       if (!projected.active && !projected.runtime_recoverable) {
         abortStoryRunStream(stageKey)
-        updateStageRun((current) => ({
-          ...current,
-          streaming: false,
-          runtime: {
-            ...current.runtime,
-            phase: 'idle',
-            recoveryPaused: false,
-            recoveryAbortAvailable: false,
-            operationId: '',
-            cycle: 0,
-            activeOutput: undefined,
-            openTools: [],
-            connection: 'disconnected',
-            streamEventCursor: '',
-            abortPending: false,
-          },
-        }))
+        updateStageRun((cur) => ({ ...cur, streaming: false, runtime: { ...cur.runtime, ...IDLE_RUNTIME_FIELDS, connection: 'disconnected', streamEventCursor: '', abortPending: false } }))
         liveTurn.endRun()
         setActivity('')
         await onDone({ silent: true })
@@ -270,30 +206,7 @@ export function useStoryStageRuntime({
     return false
   }
 
-  async function submitFollowUp(message: string, attachments: ChatAttachmentUpload[], accept: () => void) {
-    const inlineStyleScenes = parseInlineStyleScenes(message)
-    const mergedStyleScenes = Array.from(new Set([...styleScenes, ...inlineStyleScenes]))
-    commandSubmittingRef.current = true
-    setCommandSubmitting(true)
-    try {
-      await interactiveAgentCommands.followUp({ message, styleScenes: mergedStyleScenes, attachments })
-      accept()
-      if (readStageRuntime().phase === 'suspended') interactiveAgentCommands.project(await getActiveInteractiveChat(storyId, branchId), 'disconnected')
-      return true
-    } catch (error) {
-      await reconcileStaleCommandConflict(error)
-      appendError(error)
-      return false
-    } finally {
-      commandSubmittingRef.current = false
-      setCommandSubmitting(false)
-    }
-  }
-
-  async function stop() {
-    if (commandSubmittingRef.current || stageRun.runtime.abortPending) return
-    commandSubmittingRef.current = true
-    setCommandSubmitting(true)
+  const stop = () => withCommandLock(undefined, !stageRun.runtime.abortPending, async () => {
     setActivity(t('storyStage.activity.aborting'))
     try {
       const outcome = await interactiveAgentCommands.abort()
@@ -306,107 +219,65 @@ export function useStoryStageRuntime({
       }
     } catch (error) {
       setActivity('')
-      if (!(await reconcileStaleCommandConflict(error))) {
+      if (!(await reconcileStaleCommandConflict(error))) appendError(error)
+    }
+  })
+
+  const submitQueuedControl = (item: AgentRuntimeQueuedCommand, action: 'steer' | 'cancel') =>
+    withCommandLock(false, !stageRun.runtime.abortPending, async () => {
+      setQueueActionPendingCommandID(item.command_id)
+      try {
+        if (action === 'steer') await interactiveAgentCommands.steerQueued(item)
+        else await interactiveAgentCommands.cancelQueued(item)
+        if (readStageRuntime().phase === 'suspended') interactiveAgentCommands.project(await getActiveInteractiveChat(storyId, branchId), 'disconnected')
+        return true
+      } catch (error) {
         appendError(error)
+        return false
+      } finally {
+        setQueueActionPendingCommandID('')
       }
-    } finally {
-      commandSubmittingRef.current = false
-      setCommandSubmitting(false)
-    }
-  }
-
-  async function steerQueuedCommand(item: AgentRuntimeQueuedCommand) {
-    return submitQueuedControl(item, 'steer')
-  }
-
-  async function deleteQueuedCommand(item: AgentRuntimeQueuedCommand) {
-    return submitQueuedControl(item, 'cancel')
-  }
-
-  async function submitQueuedControl(item: AgentRuntimeQueuedCommand, action: 'steer' | 'cancel') {
-    if (commandSubmittingRef.current || stageRun.runtime.abortPending) return false
-    commandSubmittingRef.current = true
-    setCommandSubmitting(true)
-    setQueueActionPendingCommandID(item.command_id)
-    try {
-      if (action === 'steer') await interactiveAgentCommands.steerQueued(item)
-      else await interactiveAgentCommands.cancelQueued(item)
-      if (readStageRuntime().phase === 'suspended') interactiveAgentCommands.project(await getActiveInteractiveChat(storyId, branchId), 'disconnected')
-      return true
-    } catch (error) {
-      appendError(error)
-      return false
-    } finally {
-      commandSubmittingRef.current = false
-      setCommandSubmitting(false)
-      setQueueActionPendingCommandID('')
-    }
-  }
+    })
 
   async function compactCurrentContext() {
     if (!storyId || streaming) return false
-    setStreaming(true)
-    setActivity(t('chat.contextCompaction.status.running'))
+    updateStageRun({ streaming: true, activityContent: t('chat.contextCompaction.status.running') })
     setMessages([])
     try {
       await compactInteractiveContext(storyId, branchId)
       await onDone()
-      // Completed maintenance is projected from the canonical Story journal.
       setMessages([])
       return true
     } catch (error) {
-      setMessages([
-        errorMessage(error instanceof Error ? error.message : t('storyStage.contextCompaction.failed')),
-      ])
+      setMessages([dataMessage('agent-error', 'error', error instanceof Error ? error.message : t('storyStage.contextCompaction.failed'))])
       return false
     } finally {
-      setStreaming(false)
-      setActivity('')
+      updateStageRun({ streaming: false, activityContent: '' })
     }
   }
 
   async function resumeActiveStoryRun(active: ActiveInteractiveChat, abortController: AbortController, isDisposed: () => boolean) {
-    const message = active.message?.trim() || ''
     const previousRuntime = readStageRuntime()
-    prepareLiveRun(message, active.regenerate_from_turn_id, active.attachments)
+    prepareLiveRun(active.message?.trim() || '', active.regenerate_from_turn_id, active.attachments)
     try {
       if (active.runtime_recoverable) setActivity(t('storyStage.activity.recovering'))
       const recovered = await interactiveAgentCommands.recover(active)
       if (isDisposed()) return
       const taskId = recovered.task_id?.trim()
       if (!taskId) throw new Error(t('chat.runtime.operationUnavailable'))
-      const sameOperation = Boolean(recovered.active_operation_id && recovered.active_operation_id === previousRuntime.operationId)
+      const sameOp = Boolean(recovered.active_operation_id && recovered.active_operation_id === previousRuntime.operationId)
       interactiveAgentCommands.project(recovered, 'connecting')
-      if (sameOperation) {
-        setStageRuntime((current) => ({
-          ...current,
-          streamEventCursor: previousRuntime.streamEventCursor,
-          abortPending: previousRuntime.abortPending,
-        }))
-      }
-      const stream = await streamActiveInteractiveChat({
-        storyId,
-        branchId,
-        taskId,
-        after: sameOperation ? previousRuntime.streamEventCursor || undefined : undefined,
-        signal: abortController.signal,
-      })
+      if (sameOp) setStageRuntime((cur) => ({ ...cur, streamEventCursor: previousRuntime.streamEventCursor, abortPending: previousRuntime.abortPending }))
+      const stream = await streamActiveInteractiveChat({ storyId, branchId, taskId, after: sameOp ? previousRuntime.streamEventCursor || undefined : undefined, signal: abortController.signal })
       if (isDisposed()) return
       interactiveAgentCommands.project(recovered, 'connected')
       setActivity(t('storyStage.activity.thinking'))
       const outcome = await observeStream(stream, abortController, isDisposed)
-      if (outcome.terminalEventReceived) {
-        await completeStream(outcome)
-        finishRun(abortController)
-      }
+      if (outcome.terminalEventReceived) { await completeStream(outcome); finishRun(abortController) }
     } catch (error) {
       if (!isDisposed() && !isAbortError(error)) {
         if (isRetryableStoryStageObservationError(error)) {
-          updateStageRun((current) => ({
-            ...current,
-            streaming: true,
-            runtime: { ...current.runtime, connection: 'disconnected' },
-          }))
+          setDisconnectedStreaming()
           setActivity(t('storyStage.activity.recovering'))
           throw error
         }
@@ -420,16 +291,8 @@ export function useStoryStageRuntime({
     let failedProjection = ''
     while (true) {
       const projected = await getActiveInteractiveChat(storyId, branchId)
-      const projectionFingerprint = storyStageProjectionFingerprint(projected)
-      if (!projected.runtime_recoverable || !projected.recovery_paused) {
-        interactiveAgentCommands.project(projected, 'connected')
-        return
-      }
-      // A concurrent tab can advance the same Task between GET and POST. Retry
-      // immediately only when the authoritative projection changed; observing
-      // the same failed identity twice means this reader should keep waiting
-      // for a later control event instead of spinning or terminating the run.
-      if (projectionFingerprint === failedProjection) {
+      const fingerprint = storyStageProjectionFingerprint(projected)
+      if (!projected.runtime_recoverable || !projected.recovery_paused || fingerprint === failedProjection) {
         interactiveAgentCommands.project(projected, 'connected')
         return
       }
@@ -437,13 +300,7 @@ export function useStoryStageRuntime({
       try {
         const recovered = await interactiveAgentCommands.recover(projected)
         const recoveredTaskId = recovered.task_id?.trim() || ''
-        // `stream_attached` can describe a retained, already-finished display
-        // Task. Only an actually active Task owns the live recovery observer
-        // strongly enough to require a stable identity across this POST.
-        const attachedTaskMustRemainStable = Boolean(taskId && projected.active)
-        if (attachedTaskMustRemainStable && recoveredTaskId && taskId !== recoveredTaskId) {
-          throw new Error(t('chat.runtime.operationChanged'))
-        }
+        if (taskId && projected.active && recoveredTaskId && taskId !== recoveredTaskId) throw new Error(t('chat.runtime.operationChanged'))
         if (recoveredTaskId && recoveredTaskId !== taskId) {
           interactiveAgentCommands.project(recovered, 'connecting')
           return { handoffTaskId: recoveredTaskId }
@@ -452,9 +309,31 @@ export function useStoryStageRuntime({
         return
       } catch (error) {
         if (!isStoryStageProjectionRefreshError(error)) throw error
-        failedProjection = projectionFingerprint
+        failedProjection = fingerprint
       }
     }
+  }
+
+  async function retryWithReconnect<T>(
+    abortController: AbortController,
+    isDisposed: () => boolean,
+    warnMsg: string,
+    step: () => Promise<{ done: true; value: T } | { done: false }>,
+    onRetryError?: (error: unknown) => boolean | void,
+  ): Promise<T | undefined> {
+    let attempt = 0
+    while (!abortController.signal.aborted && !isDisposed()) {
+      try {
+        const res = await step()
+        if (res.done) return res.value
+      } catch (error) {
+        if (isAbortError(error) || abortController.signal.aborted || isDisposed()) throw error
+        if (onRetryError?.(error) === true) continue
+        console.warn(warnMsg, error)
+        await waitForStoryStageReconnect(abortController.signal, isDisposed, attempt++)
+      }
+    }
+    return undefined
   }
 
   async function observeStream(
@@ -464,138 +343,81 @@ export function useStoryStageRuntime({
   ): Promise<StoryStageStreamOutcome> {
     let stream = initialStream
     let progress = streamConsumer.initialOutcome(readStageRuntime().streamEventCursor)
-    let lastImmediateReconnectRetry = ''
+    let lastImmediateRetry = ''
+
     while (!abortController.signal.aborted && !isDisposed()) {
       progress = await streamConsumer.consume(stream, progress)
       if (progress.terminalEventReceived) return progress
+
       if (progress.displayRehydrate) {
         const rehydrate = progress.displayRehydrate
         setActivity(t('storyStage.activity.recovering'))
-        let historyRetryAttempt = 0
-        while (!abortController.signal.aborted && !isDisposed()) {
-          try {
-            await onDone({ silent: true })
-            break
-          } catch (error) {
-            if (isAbortError(error) || abortController.signal.aborted || isDisposed()) throw error
-            console.warn('[interactive-stage] Failed to restore canonical story history; preserving runtime state for retry', error)
-            updateStageRun((current) => ({
-              ...current,
-              streaming: true,
-              runtime: { ...current.runtime, connection: 'disconnected' },
-            }))
-            await waitForStoryStageReconnect(abortController.signal, isDisposed, historyRetryAttempt)
-            historyRetryAttempt += 1
-          }
-        }
+        await retryWithReconnect(
+          abortController, isDisposed,
+          '[interactive-stage] Failed to restore canonical story history; preserving runtime state for retry',
+          async () => { await onDone({ silent: true }); return { done: true, value: undefined } },
+          () => { setDisconnectedStreaming() },
+        )
         if (abortController.signal.aborted || isDisposed()) return progress
-        setMessages((current) => [
-          ...current,
-          systemMessage(t('storyStage.activity.rehydrateRequired')),
-        ])
-        progress = {
-          ...progress,
-          displayRehydrate: undefined,
-          streamEventCursor: String(rehydrate.cursor),
-        }
-        setStageRuntime((current) => ({
-          ...current,
-          connection: rehydrate.settled ? 'disconnected' : 'connecting',
-          streamEventCursor: String(rehydrate.cursor),
-        }))
-        if (rehydrate.settled) {
-          return streamConsumer.settleInactiveProjection(progress)
-        }
-        let suffixRetryAttempt = 0
-        while (!abortController.signal.aborted && !isDisposed()) {
-          try {
-            stream = await streamActiveInteractiveChat({
-              storyId,
-              branchId,
-              taskId: rehydrate.taskId,
-              after: String(rehydrate.cursor),
-              signal: abortController.signal,
-            })
-            setStageRuntime((current) => ({
-              ...current,
-              connection: 'connected',
-            }))
+        setMessages((cur) => [...cur, dataMessage('agent-system', 'system', t('storyStage.activity.rehydrateRequired'))])
+        progress = { ...progress, displayRehydrate: undefined, streamEventCursor: String(rehydrate.cursor) }
+        setStageRuntime((cur) => ({ ...cur, connection: rehydrate.settled ? 'disconnected' : 'connecting', streamEventCursor: String(rehydrate.cursor) }))
+        if (rehydrate.settled) return streamConsumer.settleInactiveProjection(progress)
+
+        const nextStream = await retryWithReconnect(
+          abortController, isDisposed,
+          '[interactive-stage] Failed to restore the display suffix for the same task; preserving runtime state for retry',
+          async () => {
+            const s = await streamActiveInteractiveChat({ storyId, branchId, taskId: rehydrate.taskId, after: String(rehydrate.cursor), signal: abortController.signal })
+            setStageRuntime((cur) => ({ ...cur, connection: 'connected' }))
             setActivity(t('storyStage.activity.thinking'))
-            break
-          } catch (error) {
-            if (isAbortError(error) || abortController.signal.aborted || isDisposed()) throw error
-            console.warn('[interactive-stage] Failed to restore the display suffix for the same task; preserving runtime state for retry', error)
-            setStageRuntime((current) => ({
-              ...current,
-              connection: 'disconnected',
-            }))
-            await waitForStoryStageReconnect(abortController.signal, isDisposed, suffixRetryAttempt)
-            suffixRetryAttempt += 1
-          }
-        }
+            return { done: true, value: s }
+          },
+          () => { setStageRuntime((cur) => ({ ...cur, connection: 'disconnected' })) },
+        )
+        if (nextStream) stream = nextStream
         continue
       }
+
       if (progress.streamHandoffTaskId) {
         const taskId = progress.streamHandoffTaskId
-        progress = {
-          ...progress,
-          streamEventCursor: '',
-          streamHandoffTaskId: undefined,
-        }
-        setStageRuntime((current) => ({
-          ...current,
-          connection: 'connecting',
-          streamEventCursor: '',
-        }))
-        stream = await streamActiveInteractiveChat({
-          storyId,
-          branchId,
-          taskId,
-          signal: abortController.signal,
-        })
-        setStageRuntime((current) => ({ ...current, connection: 'connected' }))
+        progress = { ...progress, streamEventCursor: '', streamHandoffTaskId: undefined }
+        setStageRuntime((cur) => ({ ...cur, connection: 'connecting', streamEventCursor: '' }))
+        stream = await streamActiveInteractiveChat({ storyId, branchId, taskId, signal: abortController.signal })
+        setStageRuntime((cur) => ({ ...cur, connection: 'connected' }))
         setActivity(t('storyStage.activity.thinking'))
         continue
       }
-      updateStageRun((current) => ({
-        ...current,
-        streaming: true,
-        runtime: { ...current.runtime, connection: 'disconnected' },
-      }))
+
+      setDisconnectedStreaming()
       setActivity(t('storyStage.activity.reconnecting'))
-      let reconnectAttempt = 0
-      while (!abortController.signal.aborted && !isDisposed()) {
-        let projectionFingerprint = ''
-        try {
+      let currentFingerprint = ''
+      const reconnected = await retryWithReconnect<{ settled: true } | { settled: false; stream: ReadableStream<TimelineStreamEvent> }>(
+        abortController, isDisposed,
+        '[interactive-stage] Interactive stream reconnection failed; preserving runtime state until the next attempt',
+        async () => {
           const projected = await getActiveInteractiveChat(storyId, branchId)
-          projectionFingerprint = storyStageProjectionFingerprint(projected)
+          currentFingerprint = storyStageProjectionFingerprint(projected)
           if (projected.runtime_recoverable) setActivity(t('storyStage.activity.recovering'))
           const active = await interactiveAgentCommands.recover(projected)
-          if (!active.active || !active.task_id?.trim()) {
-            return streamConsumer.settleInactiveProjection(progress)
-          }
+          if (!active.active || !active.task_id?.trim()) return { done: true, value: { settled: true as const } }
           interactiveAgentCommands.project(active, 'connecting')
-          stream = await streamActiveInteractiveChat({
-            storyId,
-            branchId,
-            taskId: active.task_id,
-            after: progress.streamEventCursor || undefined,
-            signal: abortController.signal,
-          })
+          const nextStream = await streamActiveInteractiveChat({ storyId, branchId, taskId: active.task_id, after: progress.streamEventCursor || undefined, signal: abortController.signal })
           interactiveAgentCommands.project(active, 'connected')
           setActivity(t('storyStage.activity.thinking'))
-          break
-        } catch (error) {
-          if (isAbortError(error) || abortController.signal.aborted || isDisposed()) throw error
-          if (isStoryStageProjectionRefreshError(error) && projectionFingerprint && projectionFingerprint !== lastImmediateReconnectRetry) {
-            lastImmediateReconnectRetry = projectionFingerprint
-            continue
+          return { done: true, value: { settled: false as const, stream: nextStream } }
+        },
+        (error) => {
+          if (isStoryStageProjectionRefreshError(error) && currentFingerprint && currentFingerprint !== lastImmediateRetry) {
+            lastImmediateRetry = currentFingerprint
+            return true
           }
-          console.warn('[interactive-stage] Interactive stream reconnection failed; preserving runtime state until the next attempt', error)
-          await waitForStoryStageReconnect(abortController.signal, isDisposed, reconnectAttempt)
-          reconnectAttempt += 1
-        }
-      }
+          return false
+        },
+      )
+      if (!reconnected) break
+      if (reconnected.settled) return streamConsumer.settleInactiveProjection(progress)
+      stream = reconnected.stream
     }
     return progress
   }
@@ -604,31 +426,15 @@ export function useStoryStageRuntime({
     setActivity(message || modelOnly ? t('storyStage.activity.thinking') : t('storyStage.activity.recovering'))
     if (message || attachments.length > 0) {
       liveTurn.prepareTurn(message, liveTurnNavigationAnchorId, 'replace', attachments)
-      updateStageRun({
-        rewindTurnId: rewindTurnId || undefined,
-        retryMessage: message,
-      })
+      updateStageRun({ rewindTurnId: rewindTurnId || undefined, retryMessage: message })
     } else if (modelOnly) {
-      // An opening has no user message to display, but a retried opening must
-      // still replace the abandoned attempt instead of appending to it.
       liveTurn.resetTurn()
     }
     liveTurn.beginStage(stageKey)
-    updateStageRun((current) => ({
-      ...current,
+    updateStageRun((cur) => ({
+      ...cur,
       streaming: true,
-      runtime: {
-        ...current.runtime,
-        streamEventCursor: '',
-        phase: 'running',
-        recoveryPaused: false,
-        recoveryAbortAvailable: false,
-        operationId: '',
-        cycle: 0,
-        openTools: [],
-        connection: 'connected',
-        abortPending: false,
-      },
+      runtime: { ...cur.runtime, ...IDLE_RUNTIME_FIELDS, streamEventCursor: '', phase: 'running', connection: 'connected', abortPending: false },
     }))
   }
 
@@ -636,25 +442,18 @@ export function useStoryStageRuntime({
     let nextSnapshot: Snapshot | void = persistedSnapshot
     try {
       if (persistedSnapshot) {
-        void Promise.resolve(onDone({ silent: true })).catch((error) => console.warn('[interactive-stage] Silent interactive snapshot refresh failed', error))
+        void Promise.resolve(onDone({ silent: true })).catch((e) => console.warn('[interactive-stage] Silent interactive snapshot refresh failed', e))
       } else {
         nextSnapshot = await onDone(receivedPersistedTurn ? { silent: true } : undefined)
       }
     } finally {
-      try {
-        const projected = await getActiveInteractiveChat(storyId, branchId)
-        interactiveAgentCommands.project(projected, 'disconnected')
-      } catch (error) {
-        console.warn('[interactive-stage] Failed to refresh the settled game Agent projection', error)
-      }
+      try { interactiveAgentCommands.project(await getActiveInteractiveChat(storyId, branchId), 'disconnected') }
+      catch (e) { console.warn('[interactive-stage] Failed to refresh the settled game Agent projection', e) }
     }
     if (finishedNormally) await storyImages.maybeGenerateAutomatically(nextSnapshot)
   }
 
-  async function suspend() {
-    if (commandSubmittingRef.current || !stageRun.runtime.operationId) return
-    commandSubmittingRef.current = true
-    setCommandSubmitting(true)
+  const suspend = () => withCommandLock(undefined, Boolean(stageRun.runtime.operationId), async () => {
     const key = agentCommandRetryKey(stageRun.runtime.operationId, 'suspend', {})
     try {
       const commandId = rememberAgentCommandID(commandIDsRef.current, key, createAgentCommandID)
@@ -663,119 +462,81 @@ export function useStoryStageRuntime({
       interactiveAgentCommands.project(await getActiveInteractiveChat(storyId, branchId))
     } catch (error) {
       if (isKnownAgentCommandOutcome(error)) commandIDsRef.current.delete(key)
-      if (!(await reconcileStaleCommandConflict(error))) {
-        appendError(error)
-      }
-    } finally {
-      commandSubmittingRef.current = false
-      setCommandSubmitting(false)
+      if (!(await reconcileStaleCommandConflict(error))) appendError(error)
     }
-  }
+  })
 
-  async function resumeTask() {
+  const resumeTask = async () => {
     if (commandSubmittingRef.current) return
-    commandSubmittingRef.current = true
-    setCommandSubmitting(true)
+    setCommandBusy(true)
     try {
       const active = await getActiveInteractiveChat(storyId, branchId)
       if (!active.runtime_recoverable && !active.active && active.pending_interruption_id) {
-        // The old suspended CLI was detached by model selection. Resume the
-        // same canonical input through a fresh operation on the new engine.
         interactiveAgentCommands.project(active, 'disconnected')
-        commandSubmittingRef.current = false
-        setCommandSubmitting(false)
+        setCommandBusy(false)
         await send({ message: '', resumeAfterSwitch: true })
         return
       }
       const recovered = await interactiveAgentCommands.recover(active, true)
-      setStageRuntime(current => ({ ...current, streamEventCursor: '' }))
+      setStageRuntime((cur) => ({ ...cur, streamEventCursor: '' }))
       const controller = new AbortController()
       registerStoryRunAbortController(stageKey, controller)
       void resumeActiveStoryRun(recovered, controller, () => controller.signal.aborted).catch(appendError)
     } catch (error) {
       appendError(error)
     } finally {
-      commandSubmittingRef.current = false
-      setCommandSubmitting(false)
+      setCommandBusy(false)
     }
   }
 
-  async function abandonPendingTurn() {
-    if (!storyId || commandSubmittingRef.current) return
-    commandSubmittingRef.current = true
-    setCommandSubmitting(true)
+  const abandonPendingTurn = () => withCommandLock(undefined, Boolean(storyId), async () => {
     try {
       const current = await getActiveInteractiveChat(storyId, branchId)
       const interruptionID = current.pending_interruption_id?.trim()
-      if (!interruptionID || current.active || current.phase !== 'idle') {
-        throw new Error(t('chat.runtime.operationChanged'))
-      }
+      if (!interruptionID || current.active || current.phase !== 'idle') throw new Error(t('chat.runtime.operationChanged'))
       await abandonInteractivePendingTurn(storyId, branchId, interruptionID)
       interactiveAgentCommands.project(await getActiveInteractiveChat(storyId, branchId), 'disconnected')
       await onDone({ silent: true })
     } catch (error) {
       appendError(error)
-    } finally {
-      commandSubmittingRef.current = false
-      setCommandSubmitting(false)
     }
-  }
+  })
 
   function handleStreamError(error: unknown) {
-    setMessages((current) => current.map((item) => {
-      if (item.streaming) {
-        return {
-          ...item,
-          streaming: false,
-          ...(item.kind === 'tool' && item.status === 'running' ? { status: isAbortError(error) ? 'cancelled' : 'success' } : {}),
-        }
-      }
-      return item
-    }))
+    setMessages((cur) => cur.map((item) => (
+      item.streaming
+        ? { ...item, streaming: false, ...(item.kind === 'tool' && item.status === 'running' ? { status: isAbortError(error) ? 'cancelled' : 'success' } : {}) }
+        : item
+    )))
     setActivity('')
-    if (isAbortError(error)) return
-    setMessages((current) => [
-      ...current,
-      errorMessage(error instanceof Error ? error.message : t('storyStage.activity.runFailed')),
-    ])
+    if (!isAbortError(error)) appendError(error)
   }
 
   function finishRun(abortController: AbortController) {
     if (!clearStoryRunAbortController(stageKey, abortController)) return
-    updateStageRun((current) => ({
-      ...current,
+    updateStageRun((cur) => ({
+      ...cur,
       streaming: false,
       runtime: {
-        ...current.runtime,
-        ...(current.runtime.phase === 'suspended' ? {} : {
-          phase: 'idle', recoveryPaused: false, recoveryAbortAvailable: false,
-          operationId: '', cycle: 0, activeOutput: undefined, openTools: [],
-        }),
-        connection: 'disconnected',
-        streamEventCursor: '',
-        abortPending: false,
+        ...cur.runtime,
+        ...(cur.runtime.phase === 'suspended' ? {} : IDLE_RUNTIME_FIELDS),
+        connection: 'disconnected', streamEventCursor: '', abortPending: false,
       },
     }))
-    commandSubmittingRef.current = false
-    setCommandSubmitting(false)
+    setCommandBusy(false)
     liveTurn.endRun()
     setActivity('')
   }
 
-  function appendError(error: unknown) {
-    setMessages((current) => [
-      ...current,
-      errorMessage(error instanceof Error ? error.message : t('storyStage.activity.runFailed')),
-    ])
+  return {
+    commandSubmitting,
+    queueActionPendingCommandID,
+    abandonPendingTurn,
+    send,
+    steerQueuedCommand: (item: AgentRuntimeQueuedCommand) => submitQueuedControl(item, 'steer'),
+    deleteQueuedCommand: (item: AgentRuntimeQueuedCommand) => submitQueuedControl(item, 'cancel'),
+    stop,
+    suspend,
+    resumeTask,
   }
-
-  return { commandSubmitting, deleteQueuedCommand, queueActionPendingCommandID, compactCurrentContext, abandonPendingTurn, send, steerQueuedCommand, stop, suspend, resumeTask }
-}
-
-function systemMessage(content: string) {
-  return createAgentDataMessage({ type: 'agent-system', data: { role: 'system', content } })
-}
-
-function errorMessage(content: string) {
-  return createAgentDataMessage({ type: 'agent-error', data: { role: 'error', content } })
 }

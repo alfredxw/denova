@@ -36,12 +36,7 @@ export function useLiveTurnIdentity(setMessages: LiveMessageUpdater) {
   const currentKeysRef = useRef<LiveTurnRenderKeys | null>(null)
   const turnKeysRef = useRef<Record<string, LiveTurnRenderKeys>>({})
 
-  const prepareTurn = useCallback((
-    message: string,
-    navigationAnchorId: string,
-    mode: 'replace' | 'append',
-    attachments: ChatAttachmentDescriptor[] = [],
-  ) => {
+  const prepareTurn = useCallback((message: string, navigationAnchorId: string, mode: 'replace' | 'append', attachments: ChatAttachmentDescriptor[] = []) => {
     const keys = createLiveTurnRenderKeys()
     currentKeysRef.current = keys
     const userItem: AgentTimelineItem = {
@@ -55,39 +50,20 @@ export function useLiveTurnIdentity(setMessages: LiveMessageUpdater) {
         ...(attachments.length ? { attachments } : {}),
       },
     }
-    setMessages((current) => mode === 'replace' ? [userItem] : [...current, userItem])
+    setMessages((cur) => (mode === 'replace' ? [userItem] : [...cur, userItem]))
   }, [setMessages])
 
-  const ensureAssistantRenderKey = useCallback(() => {
-    currentKeysRef.current ??= createLiveTurnRenderKeys()
-    return currentKeysRef.current.assistant
-  }, [])
-
+  const ensureAssistantRenderKey = useCallback(() => (currentKeysRef.current ??= createLiveTurnRenderKeys()).assistant, [])
   const currentAssistantRenderKey = useCallback(() => currentKeysRef.current?.assistant || '', [])
-  const bindPersistedTurn = useCallback((turnId: string) => {
-    if (turnId && currentKeysRef.current) turnKeysRef.current[turnId] = currentKeysRef.current
-  }, [])
+  const bindPersistedTurn = useCallback((turnId: string) => { if (turnId && currentKeysRef.current) turnKeysRef.current[turnId] = currentKeysRef.current }, [])
   const renderKeyFor = useCallback((turnId: string, role: 'user' | 'assistant'): string | undefined => turnKeysRef.current[turnId]?.[role], [])
-  const isCurrentTurnPersisted = useCallback((turnId: string) => (
-    Boolean(currentKeysRef.current && turnKeysRef.current[turnId] === currentKeysRef.current)
-  ), [])
+  const isCurrentTurnPersisted = useCallback((turnId: string) => Boolean(currentKeysRef.current && turnKeysRef.current[turnId] === currentKeysRef.current), [])
   const beginStage = useCallback((stageKey: string) => { stageKeyRef.current = stageKey }, [])
   const belongsToStage = useCallback((stageKey: string) => stageKeyRef.current === stageKey, [])
   const resetTurn = useCallback(() => { currentKeysRef.current = null; setMessages([]) }, [setMessages])
   const endRun = useCallback(() => { currentKeysRef.current = null }, [])
 
-  return {
-    beginStage,
-    belongsToStage,
-    bindPersistedTurn,
-    currentAssistantRenderKey,
-    endRun,
-    ensureAssistantRenderKey,
-    isCurrentTurnPersisted,
-    prepareTurn,
-    renderKeyFor,
-    resetTurn,
-  }
+  return { beginStage, belongsToStage, bindPersistedTurn, currentAssistantRenderKey, endRun, ensureAssistantRenderKey, isCurrentTurnPersisted, prepareTurn, renderKeyFor, resetTurn }
 }
 
 export type LiveTurnIdentity = ReturnType<typeof useLiveTurnIdentity>
@@ -104,79 +80,53 @@ interface StoryStageStreamConsumerOptions {
   updateStageRun: (updater: Partial<StoryStageRunState> | ((current: StoryStageRunState) => StoryStageRunState)) => void
 }
 
+const readString = (value: unknown) => (typeof value === 'string' ? value.trim() : '')
+const isUserRequestedAbort = (reason?: string) => reason?.trim() === 'user_requested'
+const readCheckpointStatus = (value: unknown): TaskCheckpointStatus | undefined =>
+  value === 'running' || value === 'done' || value === 'aborted' || value === 'error' || value === 'suspended' ? value : undefined
+
+const errorItem = (content: string): AgentTimelineItem => ({
+  id: `error-${Date.now()}-${Math.random().toString(16).slice(2)}`,
+  kind: 'error',
+  text: content,
+  data: { role: 'error', content },
+})
+
 /** Projects the unified Timeline SSE stream into Game StoryStage display state. */
 export function createStoryStageStreamConsumer({
-  liveTurn,
-  liveTurnNavigationAnchorId,
-  onRuntimeRecoveryRequired,
-  onTurnPersisted,
-  setActivity,
-  setMessages,
-  setStageRuntime,
-  t,
-  updateStageRun,
+  liveTurn, liveTurnNavigationAnchorId, onRuntimeRecoveryRequired, onTurnPersisted, setActivity, setMessages, setStageRuntime, t, updateStageRun,
 }: StoryStageStreamConsumerOptions) {
-  function initialOutcome(streamEventCursor = ''): StoryStageStreamOutcome {
-    return {
-      finishedNormally: false,
-      receivedPersistedTurn: false,
-      persistenceRequired: false,
-      terminalEventReceived: false,
-      streamFailed: false,
-      streamEventCursor,
-    }
-  }
+  const initialOutcome = (streamEventCursor = ''): StoryStageStreamOutcome => ({
+    finishedNormally: false, receivedPersistedTurn: false, persistenceRequired: false,
+    terminalEventReceived: false, streamFailed: false, streamEventCursor,
+  })
 
   function settleInactiveProjection(previous: StoryStageStreamOutcome): StoryStageStreamOutcome {
     const next = { ...previous, terminalEventReceived: true }
     if (next.terminalStatus === 'suspended') return next
     if (next.persistenceRequired) {
       setMessages([errorItem(t('storyStage.activity.persistenceMissing'))])
-      next.finishedNormally = false
-      next.streamFailed = true
-      return next
+      return { ...next, finishedNormally: false, streamFailed: true }
     }
     if (next.streamFailed) return next
-    switch (next.terminalStatus) {
-      case 'error':
-        setMessages([errorItem(localizeAgentRuntimeReason(next.terminalReason, t('storyStage.activity.unknownError'), t))])
-        next.streamFailed = true
-        return next
-      case 'aborted':
-        if (!isUserRequestedAbort(next.terminalReason)) {
-          setMessages((current) => [...current, errorItem(next.terminalReason || t('storyStage.activity.aborted'))])
-        }
-        next.finishedNormally = false
-        return next
-      case 'running':
-      case 'done':
-      case undefined:
-        next.finishedNormally = true
-        return next
+    if (next.terminalStatus === 'error') {
+      setMessages([errorItem(localizeAgentRuntimeReason(next.terminalReason, t('storyStage.activity.unknownError'), t))])
+      return { ...next, streamFailed: true }
     }
+    if (next.terminalStatus === 'aborted') {
+      if (!isUserRequestedAbort(next.terminalReason)) setMessages((cur) => [...cur, errorItem(next.terminalReason || t('storyStage.activity.aborted'))])
+      return { ...next, finishedNormally: false }
+    }
+    return { ...next, finishedNormally: true }
   }
 
-  async function consume(
-    stream: ReadableStream<TimelineStreamEvent>,
-    previous: StoryStageStreamOutcome,
-  ): Promise<StoryStageStreamOutcome> {
+  async function consume(stream: ReadableStream<TimelineStreamEvent>, previous: StoryStageStreamOutcome): Promise<StoryStageStreamOutcome> {
     const projection = new TimelineStreamProjection()
-    const batcher = createRafUpdateBatcher<AgentTimelineItem[]>(setMessages, {
-      minIntervalMs: STREAMING_RENDER_INTERVAL_MS,
-    })
+    const batcher = createRafUpdateBatcher<AgentTimelineItem[]>(setMessages, { minIntervalMs: STREAMING_RENDER_INTERVAL_MS })
     let narrativeFilter = createInteractiveNarrativeFilter()
     let rootAssistantRawID = ''
     let rootAssistantCreatedAt = ''
-    let {
-      finishedNormally,
-      persistenceRequired,
-      persistedSnapshot,
-      receivedPersistedTurn,
-      streamEventCursor,
-      streamFailed,
-      terminalReason,
-      terminalStatus,
-    } = previous
+    let { finishedNormally, persistenceRequired, persistedSnapshot, receivedPersistedTurn, streamEventCursor, streamFailed, terminalReason, terminalStatus } = previous
     let terminalEventReceived = false
     let streamHandoffTaskId: string | undefined
     let displayRehydrate: StoryStageStreamOutcome['displayRehydrate']
@@ -187,12 +137,8 @@ export function createStoryStageStreamConsumer({
     const enqueueProjectionBatch = (immediate = false) => {
       const batch = projection.takeBatch()
       if (!batch.retractIDs.length && !batch.updates.size && !batch.patches.size) return
-      if (immediate) {
-        batcher.flush()
-        setMessages((current) => applyTimelineBatch(current, batch))
-      } else {
-        batcher.enqueue((current) => applyTimelineBatch(current, batch))
-      }
+      if (immediate) { batcher.flush(); setMessages((cur) => applyTimelineBatch(cur, batch)) }
+      else batcher.enqueue((cur) => applyTimelineBatch(cur, batch))
     }
 
     const flushRootNarrative = (closeItem: boolean) => {
@@ -204,30 +150,47 @@ export function createStoryStageStreamConsumer({
         if (text) {
           projection.consume({
             event: 'item.delta',
-            data: {
-              id: renderKey,
-              kind: 'assistant',
-              text_delta: text,
-              metadata: {
-                created_at: rootAssistantCreatedAt || new Date().toISOString(),
-                navigation_turn_id: liveTurnNavigationAnchorId,
-                display_phase: 'final',
-              },
-            },
+            data: { id: renderKey, kind: 'assistant', text_delta: text, metadata: { created_at: rootAssistantCreatedAt || new Date().toISOString(), navigation_turn_id: liveTurnNavigationAnchorId, display_phase: 'final' } },
           })
         }
-        if (closeItem) {
-          projection.consume({ event: 'item.complete', data: { id: renderKey, kind: 'assistant' } })
-        }
+        if (closeItem) projection.consume({ event: 'item.complete', data: { id: renderKey, kind: 'assistant' } })
       }
-      if (closeItem) {
-        rootAssistantRawID = ''
-        rootAssistantCreatedAt = ''
-        narrativeFilter = createInteractiveNarrativeFilter()
-      }
+      if (closeItem) { rootAssistantRawID = ''; rootAssistantCreatedAt = ''; narrativeFilter = createInteractiveNarrativeFilter() }
+    }
+
+    const flushAndFinish = () => { flushRootNarrative(true); projection.finish(); enqueueProjectionBatch(true) }
+
+    const resetLiveState = (data: Record<string, unknown>, resetPersistence: boolean) => {
+      batcher.discard()
+      liveTurn.resetTurn()
+      narrativeFilter = createInteractiveNarrativeFilter()
+      rootAssistantRawID = ''
+      rootAssistantCreatedAt = ''
+      finishedNormally = false
+      if (resetPersistence) persistenceRequired = false
+      else if (typeof data.persistence_required === 'boolean') persistenceRequired = data.persistence_required
+      persistedSnapshot = undefined
+      receivedPersistedTurn = false
+      streamFailed = false
+      terminalStatus = readCheckpointStatus(data.status)
+      terminalReason = readString(data.terminal_reason) || undefined
+      terminalEventReceived = false
+      setActivity(t('storyStage.activity.recovering'))
     }
 
     const reader = stream.getReader()
+    const handleRecoveryRequired = async () => {
+      setActivity(t('storyStage.activity.recovering'))
+      const recovery = await onRuntimeRecoveryRequired()
+      if (recovery?.handoffTaskId) {
+        streamHandoffTaskId = recovery.handoffTaskId
+        await reader.cancel()
+        return true
+      }
+      setActivity(t('storyStage.activity.thinking'))
+      return false
+    }
+
     try {
       streamEvents: while (true) {
         let chunk: ReadableStreamReadResult<TimelineStreamEvent>
@@ -245,55 +208,34 @@ export function createStoryStageStreamConsumer({
         const frame = chunk.value
         if (!connectionEstablished) {
           connectionEstablished = true
-          setStageRuntime((current) => ({ ...current, connection: 'connected' }))
+          setStageRuntime((cur) => ({ ...cur, connection: 'connected' }))
         }
         if (frame.seq && frame.seq > 0) {
           streamEventCursor = String(frame.seq)
-          updateStageRun((current) => ({
-            ...current,
-            runtime: { ...current.runtime, streamEventCursor },
-          }))
+          updateStageRun((cur) => ({ ...cur, runtime: { ...cur.runtime, streamEventCursor } }))
         }
 
         switch (frame.event) {
-          case 'checkpoint.start': {
-            const data = frame.data || {}
-            batcher.discard()
-            liveTurn.resetTurn()
-            narrativeFilter = createInteractiveNarrativeFilter()
-            rootAssistantRawID = ''
-            rootAssistantCreatedAt = ''
-            finishedNormally = false
-            persistenceRequired = false
-            persistedSnapshot = undefined
-            receivedPersistedTurn = false
-            streamFailed = false
-            terminalStatus = readCheckpointStatus(data.status)
-            terminalReason = readString(data.terminal_reason) || undefined
-            terminalEventReceived = false
+          case 'checkpoint.start':
+            resetLiveState(frame.data || {}, true)
             streamHandoffTaskId = undefined
             abortedReason = undefined
             checkpointReplay = true
             projection.consume(frame)
-            setActivity(t('storyStage.activity.recovering'))
             break
-          }
 
-          case 'checkpoint.commit': {
+          case 'checkpoint.commit':
             checkpointReplay = false
             projection.consume(frame)
             enqueueProjectionBatch(true)
             break
-          }
 
           case 'item.delta': {
             const delta = frame.data
             if (delta.kind === 'assistant' && !delta.metadata?.subagent) {
               const renderKey = liveTurn.ensureAssistantRenderKey()
               rootAssistantRawID = delta.id
-              if (!rootAssistantCreatedAt) {
-                rootAssistantCreatedAt = delta.metadata?.created_at || new Date().toISOString()
-              }
+              rootAssistantCreatedAt ||= delta.metadata?.created_at || new Date().toISOString()
               const { text, reset } = narrativeFilter.push(delta.text_delta || '')
               if (reset) projection.consume({ event: 'item.retract', data: { ids: [renderKey] } })
               if (text) {
@@ -303,13 +245,7 @@ export function createStoryStageStreamConsumer({
                     ...delta,
                     id: renderKey,
                     text_delta: text,
-                    metadata: {
-                      ...delta.metadata,
-                      created_at: rootAssistantCreatedAt,
-                      display_segment_id: undefined,
-                      navigation_turn_id: liveTurnNavigationAnchorId,
-                      display_phase: 'final',
-                    },
+                    metadata: { ...delta.metadata, created_at: rootAssistantCreatedAt, display_segment_id: undefined, navigation_turn_id: liveTurnNavigationAnchorId, display_phase: 'final' },
                   },
                 })
                 enqueueProjectionBatch()
@@ -324,7 +260,7 @@ export function createStoryStageStreamConsumer({
             break
           }
 
-          case 'item.complete': {
+          case 'item.complete':
             if (frame.data.kind === 'assistant' && rootAssistantRawID && frame.data.id === rootAssistantRawID) {
               flushRootNarrative(true)
               enqueueProjectionBatch(true)
@@ -333,7 +269,6 @@ export function createStoryStageStreamConsumer({
             projection.consume(frame)
             enqueueProjectionBatch()
             break
-          }
 
           case 'item.upsert': {
             const item = frame.data
@@ -341,20 +276,14 @@ export function createStoryStageStreamConsumer({
               const askData = (item.data || {}) as Record<string, unknown>
               const askID = readString(askData.id)
               if (item.streaming === true || askData.status === 'pending') {
-                setStageRuntime((current) => ({ ...current, pendingAsk: askData as unknown as AgentAskInteraction }))
+                setStageRuntime((cur) => ({ ...cur, pendingAsk: askData as unknown as AgentAskInteraction }))
                 break
               }
-              if (askID) {
-                setStageRuntime((current) => current.pendingAsk?.id === askID ? { ...current, pendingAsk: undefined } : current)
-              }
+              if (askID) setStageRuntime((cur) => (cur.pendingAsk?.id === askID ? { ...cur, pendingAsk: undefined } : cur))
             } else if (item.kind === 'tool') {
-              if (item.streaming || item.status === 'running') {
-                setActivity(t('storyStage.activity.processingTool', {
-                  name: item.tool_name || t('storyStage.activity.toolCall'),
-                }))
-              } else {
-                setActivity('')
-              }
+              setActivity(item.streaming || item.status === 'running'
+                ? t('storyStage.activity.processingTool', { name: item.tool_name || t('storyStage.activity.toolCall') })
+                : '')
             }
             projection.consume(frame)
             enqueueProjectionBatch()
@@ -363,10 +292,7 @@ export function createStoryStageStreamConsumer({
 
           case 'item.patch': {
             const renderKey = liveTurn.currentAssistantRenderKey()
-            const rewritten = rootAssistantRawID && frame.data.id === rootAssistantRawID && renderKey
-              ? { ...frame, data: { ...frame.data, id: renderKey } }
-              : frame
-            projection.consume(rewritten)
+            projection.consume(rootAssistantRawID && frame.data.id === rootAssistantRawID && renderKey ? { ...frame, data: { ...frame.data, id: renderKey } } : frame)
             enqueueProjectionBatch()
             break
           }
@@ -375,25 +301,19 @@ export function createStoryStageStreamConsumer({
             const renderKey = liveTurn.currentAssistantRenderKey()
             const rawIDs = frame.data.ids || []
             const retractedRoot = Boolean(rootAssistantRawID && rawIDs.includes(rootAssistantRawID))
-            const mappedIDs = rawIDs.flatMap((id) => (
-              rootAssistantRawID && id === rootAssistantRawID && renderKey ? [id, renderKey] : [id]
-            ))
+            const mappedIDs = rawIDs.flatMap((id) => (rootAssistantRawID && id === rootAssistantRawID && renderKey ? [id, renderKey] : [id]))
             if (retractedRoot || (frame.data.retry && frame.data.retry.output_state !== 'complete')) {
               narrativeFilter = createInteractiveNarrativeFilter()
               rootAssistantRawID = ''
               rootAssistantCreatedAt = ''
-              if (renderKey && !mappedIDs.includes(renderKey) && frame.data.retry?.output_state !== 'complete') {
-                mappedIDs.push(renderKey)
-              }
+              if (renderKey && !mappedIDs.includes(renderKey) && frame.data.retry?.output_state !== 'complete') mappedIDs.push(renderKey)
             }
             projection.consume({ ...frame, data: { ...frame.data, ids: mappedIDs } })
             enqueueProjectionBatch(true)
             if (frame.data.retry) {
-              const retry = frame.data.retry
-              setActivity(t(retry.output_state === 'complete' ? 'chat.activity.modelRepair' : 'chat.activity.modelRetry', {
-                attempt: (retry.attempt ?? 0) + 1,
-                total: retry.max_attempts ?? 0,
-                seconds: Math.ceil((retry.delay_ms ?? 0) / 1000),
+              const r = frame.data.retry
+              setActivity(t(r.output_state === 'complete' ? 'chat.activity.modelRepair' : 'chat.activity.modelRetry', {
+                attempt: (r.attempt ?? 0) + 1, total: r.max_attempts ?? 0, seconds: Math.ceil((r.delay_ms ?? 0) / 1000),
               }))
             }
             break
@@ -403,9 +323,7 @@ export function createStoryStageStreamConsumer({
             const { event: turnEvent, data = {} } = frame.data
             switch (turnEvent) {
               case 'cycle_started': {
-                flushRootNarrative(true)
-                projection.finish()
-                enqueueProjectionBatch(true)
+                flushAndFinish()
                 receivedPersistedTurn = false
                 persistenceRequired = true
                 const commandID = readString(data.command_id)
@@ -413,27 +331,19 @@ export function createStoryStageStreamConsumer({
                 const cycle = typeof data.cycle === 'number' ? data.cycle : 0
                 const delivery = readString(data.delivery)
                 const message = readString(data.message)
-                updateStageRun((current) => ({
-                  ...current,
+                updateStageRun((cur) => ({
+                  ...cur,
                   runtime: {
-                    ...current.runtime,
-                    phase: 'running',
-                    recoveryPaused: false,
-                    recoveryAbortAvailable: false,
-                    operationId: operationID || current.runtime.operationId,
-                    cycle: cycle || current.runtime.cycle,
-                    queue: current.runtime.queue.filter((item) => item.command_id !== commandID),
+                    ...cur.runtime,
+                    phase: 'running', recoveryPaused: false, recoveryAbortAvailable: false,
+                    operationId: operationID || cur.runtime.operationId,
+                    cycle: cycle || cur.runtime.cycle,
+                    queue: cur.runtime.queue.filter((item) => item.command_id !== commandID),
                     connection: 'connected',
                   },
                 }))
-                if (delivery === 'start_turn') {
-                  if (checkpointReplay && message) {
-                    liveTurn.prepareTurn(message, liveTurnNavigationAnchorId, 'replace')
-                    updateStageRun({ retryMessage: message, rewindTurnId: undefined })
-                    setActivity(t('storyStage.activity.thinking'))
-                  }
-                } else if (message) {
-                  liveTurn.prepareTurn(message, liveTurnNavigationAnchorId, 'append')
+                if (message && (delivery !== 'start_turn' || checkpointReplay)) {
+                  liveTurn.prepareTurn(message, liveTurnNavigationAnchorId, delivery === 'start_turn' ? 'replace' : 'append')
                   updateStageRun({ retryMessage: message, rewindTurnId: undefined })
                   setActivity(t('storyStage.activity.thinking'))
                 }
@@ -447,94 +357,53 @@ export function createStoryStageStreamConsumer({
                 receivedPersistedTurn = true
                 persistenceRequired = false
                 if (persisted.turn?.id) liveTurn.bindPersistedTurn(persisted.turn.id)
-                const appliedSnapshot = onTurnPersisted(persisted, { replayed: checkpointReplay || persisted.replayed === true })
-                persistedSnapshot = appliedSnapshot || persistedSnapshot
-                if (appliedSnapshot) {
+                const applied = onTurnPersisted(persisted, { replayed: checkpointReplay || persisted.replayed === true })
+                persistedSnapshot = applied || persistedSnapshot
+                if (applied) {
                   projection.finish()
                   enqueueProjectionBatch(true)
-                  setMessages((current) => current.filter((item) => item.kind === 'token_usage'))
+                  setMessages((cur) => cur.filter((item) => item.kind === 'token_usage'))
                 }
                 setActivity('')
                 break
               }
 
-              case 'rehydrate_required': {
-                batcher.discard()
-                liveTurn.resetTurn()
-                narrativeFilter = createInteractiveNarrativeFilter()
-                rootAssistantRawID = ''
-                rootAssistantCreatedAt = ''
-                if (typeof data.persistence_required === 'boolean') persistenceRequired = data.persistence_required
-                persistedSnapshot = undefined
-                receivedPersistedTurn = false
-                finishedNormally = false
-                streamFailed = false
-                terminalStatus = readCheckpointStatus(data.status)
-                terminalReason = readString(data.terminal_reason) || undefined
-                terminalEventReceived = false
-                setActivity(t('storyStage.activity.recovering'))
-                displayRehydrate = {
-                  taskId: readString(data.task_id),
-                  cursor: typeof data.cursor === 'number' ? data.cursor : 0,
-                  settled: data.settled === true,
-                }
+              case 'rehydrate_required':
+                resetLiveState(data, false)
+                displayRehydrate = { taskId: readString(data.task_id), cursor: typeof data.cursor === 'number' ? data.cursor : 0, settled: data.settled === true }
                 await reader.cancel()
                 break streamEvents
-              }
 
-              case 'recovery_required': {
-                setActivity(t('storyStage.activity.recovering'))
-                const recovery = await onRuntimeRecoveryRequired()
-                if (recovery?.handoffTaskId) {
-                  streamHandoffTaskId = recovery.handoffTaskId
-                  await reader.cancel()
-                  break streamEvents
-                }
-                setActivity(t('storyStage.activity.thinking'))
+              case 'recovery_required':
+                if (await handleRecoveryRequired()) break streamEvents
                 break
-              }
 
-              case 'suspended': {
-                flushRootNarrative(true)
-                projection.finish()
-                enqueueProjectionBatch(true)
+              case 'suspended':
+                flushAndFinish()
                 terminalStatus = 'suspended'
                 terminalEventReceived = true
-                setStageRuntime((current) => ({ ...current, phase: 'suspended', recoveryPaused: true }))
+                setStageRuntime((cur) => ({ ...cur, phase: 'suspended', recoveryPaused: true }))
                 setActivity(t('chat.runtime.suspended'))
                 break
-              }
 
-              case 'aborted': {
+              case 'aborted':
                 abortedReason = readString(data.reason) || readString(data.message) || 'user_requested'
-                if (!isUserRequestedAbort(abortedReason)) {
-                  setMessages((current) => [...current, errorItem(abortedReason || t('storyStage.activity.aborted'))])
-                }
+                if (!isUserRequestedAbort(abortedReason)) setMessages((cur) => [...cur, errorItem(abortedReason || t('storyStage.activity.aborted'))])
                 break
-              }
 
               case 'error': {
                 if (data.code === 'agent_runtime.recovery_required') {
-                  setActivity(t('storyStage.activity.recovering'))
-                  const recovery = await onRuntimeRecoveryRequired()
-                  if (recovery?.handoffTaskId) {
-                    streamHandoffTaskId = recovery.handoffTaskId
-                    await reader.cancel()
-                    break streamEvents
-                  }
-                  setActivity(t('storyStage.activity.thinking'))
+                  if (await handleRecoveryRequired()) break streamEvents
                   break
                 }
-                flushRootNarrative(true)
-                projection.finish()
-                enqueueProjectionBatch(true)
+                flushAndFinish()
                 setActivity('')
                 streamFailed = true
                 terminalStatus = 'error'
-                const message = withErrorLogID(localizeAgentRuntimeError(data, t('storyStage.activity.unknownError'), t), data)
-                terminalReason = message
+                const msg = withErrorLogID(localizeAgentRuntimeError(data, t('storyStage.activity.unknownError'), t), data)
+                terminalReason = msg
                 terminalEventReceived = true
-                setMessages((current) => [...current, errorItem(message)])
+                setMessages((cur) => [...cur, errorItem(msg)])
                 break
               }
             }
@@ -547,25 +416,17 @@ export function createStoryStageStreamConsumer({
             enqueueProjectionBatch(true)
             const reason = frame.data?.reason || 'stop'
             if (abortedReason !== undefined) {
-              terminalStatus = 'aborted'
-              terminalReason = abortedReason
-              finishedNormally = false
+              terminalStatus = 'aborted'; terminalReason = abortedReason; finishedNormally = false
             } else if (reason === 'suspended' || terminalStatus === 'suspended') {
               terminalStatus = 'suspended'
             } else if (reason !== 'stop') {
-              terminalStatus = 'aborted'
-              terminalReason = reason
-              finishedNormally = false
-              if (!isUserRequestedAbort(reason)) {
-                setMessages((current) => [...current, errorItem(reason)])
-              }
+              terminalStatus = 'aborted'; terminalReason = reason; finishedNormally = false
+              if (!isUserRequestedAbort(reason)) setMessages((cur) => [...cur, errorItem(reason)])
             } else if (persistenceRequired && !streamFailed) {
-              terminalStatus = 'done'
-              streamFailed = true
+              terminalStatus = 'done'; streamFailed = true
               setMessages([errorItem(t('storyStage.activity.persistenceMissing'))])
             } else if (!streamFailed) {
-              terminalStatus = 'done'
-              finishedNormally = true
+              terminalStatus = 'done'; finishedNormally = true
             }
             setActivity('')
             terminalEventReceived = true
@@ -575,50 +436,14 @@ export function createStoryStageStreamConsumer({
       }
     } finally {
       batcher.flush()
-      try {
-        reader.releaseLock()
-      } catch {
-        // Reader lock may already be released on error or teardown.
-      }
+      try { reader.releaseLock() } catch { /* lock may already be released */ }
     }
 
     return {
-      finishedNormally,
-      persistenceRequired,
-      persistedSnapshot,
-      receivedPersistedTurn,
-      streamEventCursor,
-      streamFailed,
-      terminalReason,
-      terminalStatus,
-      terminalEventReceived,
-      streamHandoffTaskId,
-      displayRehydrate,
+      finishedNormally, persistenceRequired, persistedSnapshot, receivedPersistedTurn,
+      streamEventCursor, streamFailed, terminalReason, terminalStatus, terminalEventReceived, streamHandoffTaskId, displayRehydrate,
     }
   }
 
   return { consume, initialOutcome, settleInactiveProjection }
-}
-
-function readString(value: unknown): string {
-  return typeof value === 'string' ? value.trim() : ''
-}
-
-function readCheckpointStatus(value: unknown): TaskCheckpointStatus | undefined {
-  return value === 'running' || value === 'done' || value === 'aborted' || value === 'error' || value === 'suspended'
-    ? value
-    : undefined
-}
-
-function isUserRequestedAbort(reason?: string) {
-  return reason?.trim() === 'user_requested'
-}
-
-function errorItem(content: string): AgentTimelineItem {
-  return {
-    id: `error-${Date.now()}-${Math.random().toString(16).slice(2)}`,
-    kind: 'error',
-    text: content,
-    data: { role: 'error', content },
-  }
 }

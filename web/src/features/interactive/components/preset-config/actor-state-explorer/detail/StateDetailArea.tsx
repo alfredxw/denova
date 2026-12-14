@@ -1,19 +1,19 @@
-import { Copy, PanelLeft, Trash2 } from 'lucide-react'
-import { Button } from '@/components/ui/button'
+import { ChevronRight, Copy, PanelLeft, Trash2 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
+import { Button } from '@/components/ui/button'
 import { cn } from '@/lib/utils'
-import type { TreeNode } from '../types'
-import { Breadcrumb } from '../shared/Breadcrumb'
 import { getBreadcrumb } from '../build-tree'
-import type { ExplorerProps } from '../types'
-import { TemplateDetailEditor } from './TemplateDetailEditor'
-import { FieldDetailEditor } from './FieldDetailEditor'
+import type { ExplorerProps, TreeNode } from '../types'
 import { ActorDetailEditor } from './ActorDetailEditor'
-import { PoolDetailEditor } from './PoolDetailEditor'
-import { TraitDetailEditor } from './TraitDetailEditor'
 import { DetailContentFrame } from './DetailLayout'
+import { FieldDetailEditor } from './FieldDetailEditor'
+import { PoolDetailEditor } from './PoolDetailEditor'
+import { TemplateDetailEditor } from './TemplateDetailEditor'
+import { TraitDetailEditor } from './TraitDetailEditor'
 
-interface StateDetailAreaProps {
+export function StateDetailArea({
+  attached = false, tree, selectedNode, selectedId, value, onChange, onNodeIdChange, onOpenNavigation, onSelect, onDuplicateNode, onDeleteNode,
+}: {
   attached?: boolean
   tree: TreeNode[]
   selectedNode: TreeNode | null
@@ -25,225 +25,90 @@ interface StateDetailAreaProps {
   onSelect: (id: string) => void
   onDuplicateNode?: (node: TreeNode) => void
   onDeleteNode?: (node: TreeNode) => void
-}
-
-export function StateDetailArea({
-  attached = false,
-  tree,
-  selectedNode,
-  selectedId,
-  value,
-  onChange,
-  onNodeIdChange,
-  onOpenNavigation,
-  onSelect,
-  onDuplicateNode,
-  onDeleteNode,
-}: StateDetailAreaProps) {
+}) {
   const { t } = useTranslation()
-  const breadcrumbPath = selectedNode
-    ? getBreadcrumb(tree, selectedNode.id)
-    : []
+  const breadcrumb = selectedNode ? getBreadcrumb(tree, selectedNode.id) : []
+  const data = selectedNode?.data
 
-  const breadcrumbItems = breadcrumbPath.map((n) => ({
-    id: n.id,
-    label: n.label,
-    selectable: n.selectable,
-  }))
+  const detailKey = !data ? 'empty'
+    : data.kind === 'template' ? `template:${data.index}`
+    : data.kind === 'field' ? `field:${data.templateIndex}:${data.fieldIndex}`
+    : data.kind === 'actor' ? `actor:${data.actorIndex}`
+    : data.kind === 'pool' ? `pool:${data.poolIndex}`
+    : `trait:${data.poolIndex}:${data.traitIndex}`
+
+  const renderDetail = () => {
+    if (!selectedNode || !data) {
+      return (
+        <div className="flex h-64 items-center justify-center text-center">
+          <div>
+            <div className="text-sm text-[var(--nova-text-muted)]">{t('settingPanel.actorState.explorer.selectTitle')}</div>
+            <div className="mt-1 text-xs text-[var(--nova-text-faint)]">{t('settingPanel.actorState.explorer.selectDesc')}</div>
+          </div>
+        </div>
+      )
+    }
+    const onIdChange = (nextId: string) => onNodeIdChange(selectedNode.id, nextId)
+    switch (data.kind) {
+      case 'template':
+        return <TemplateDetailEditor template={data.template} templateIndex={data.index} selectedId={selectedId} tree={tree} value={value} onChange={onChange} onIdChange={onIdChange} onSelect={onSelect} />
+      case 'field':
+        return <FieldDetailEditor field={data.field} fieldIndex={data.fieldIndex} template={data.template} templateIndex={data.templateIndex} value={value} onChange={onChange} onIdChange={onIdChange} />
+      case 'actor':
+        return <ActorDetailEditor actor={data.actor} actorIndex={data.actorIndex} template={data.template} value={value} onChange={onChange} onIdChange={onIdChange} />
+      case 'pool':
+        return <PoolDetailEditor pool={data.pool} poolIndex={data.poolIndex} selectedId={selectedId} value={value} onChange={onChange} onIdChange={onIdChange} onSelect={onSelect} />
+      case 'trait':
+        return <TraitDetailEditor trait={data.trait} traitIndex={data.traitIndex} pool={data.pool} poolIndex={data.poolIndex} value={value} onChange={onChange} onIdChange={onIdChange} />
+    }
+  }
 
   return (
-    <div className={cn(
-      'flex h-full min-h-0 flex-col overflow-hidden',
-      attached
-        ? 'rounded-none bg-[var(--nova-bg)]'
-        : 'rounded-[20px] border border-[var(--nova-border)] bg-[var(--nova-surface-2)]',
-    )}>
-      {/* Breadcrumb header */}
+    <div className={cn('flex h-full min-h-0 flex-col overflow-hidden', attached ? 'rounded-none bg-[var(--nova-bg)]' : 'rounded-[20px] border border-[var(--nova-border)] bg-[var(--nova-surface-2)]')}>
       <div className="flex min-h-10 items-center border-b border-[var(--nova-border)] px-4 py-2">
-        {onOpenNavigation ? (
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon-sm"
-            className="actor-state-navigation-trigger mr-2 rounded-full text-[var(--nova-text-faint)] hover:text-[var(--nova-text)]"
-            onClick={onOpenNavigation}
-            aria-label={t('settingPanel.actorState.explorer.openStructure')}
-          >
+        {onOpenNavigation && (
+          <Button type="button" variant="ghost" size="icon-sm" className="actor-state-navigation-trigger mr-2 rounded-full text-[var(--nova-text-faint)] hover:text-[var(--nova-text)]" onClick={onOpenNavigation} aria-label={t('settingPanel.actorState.explorer.openStructure')}>
             <PanelLeft />
           </Button>
-        ) : null}
-        <Breadcrumb
-          items={breadcrumbItems}
-          onSelect={onSelect}
-          className="flex-1"
-        />
-        {selectedNode?.selectable && selectedNode.data ? (
+        )}
+        {breadcrumb.length > 0 && (
+          <nav className="flex flex-1 items-center gap-0.5 text-xs" aria-label={t('settingPanel.actorState.explorer.breadcrumb')}>
+            {breadcrumb.map((item, i) => {
+              const isLast = i === breadcrumb.length - 1
+              return (
+                <span key={`${item.id}-${i}`} className="flex items-center gap-0.5">
+                  {i > 0 && <ChevronRight className="h-3 w-3 shrink-0 text-[var(--nova-text-faint)]" />}
+                  {item.selectable && !isLast ? (
+                    <button type="button" className="truncate text-[var(--nova-text-muted)] transition-colors hover:text-[var(--nova-text)]" onClick={() => onSelect(item.id)}>{item.label}</button>
+                  ) : (
+                    <span className={cn('truncate', isLast ? 'font-medium text-[var(--nova-text)]' : 'text-[var(--nova-text-faint)]')}>{item.label}</span>
+                  )}
+                </span>
+              )
+            })}
+          </nav>
+        )}
+        {selectedNode?.selectable && data && (
           <div className="flex items-center gap-1">
-            {onDuplicateNode ? (
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon-sm"
-                className="h-7 w-7 rounded-full text-[var(--nova-text-faint)] hover:text-[var(--nova-text)]"
-                onClick={() => onDuplicateNode(selectedNode)}
-                aria-label={t('settingPanel.presetConfig.copy')}
-              >
+            {onDuplicateNode && (
+              <Button type="button" variant="ghost" size="icon-sm" className="h-7 w-7 rounded-full text-[var(--nova-text-faint)] hover:text-[var(--nova-text)]" onClick={() => onDuplicateNode(selectedNode)} aria-label={t('settingPanel.presetConfig.copy')}>
                 <Copy className="h-3.5 w-3.5" />
               </Button>
-            ) : null}
-            {onDeleteNode ? (
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon-sm"
-                className="h-7 w-7 rounded-full text-[var(--nova-text-faint)] hover:bg-[var(--nova-danger-bg)] hover:text-[var(--nova-danger)]"
-                onClick={() => onDeleteNode(selectedNode)}
-                aria-label={t('common.delete')}
-              >
+            )}
+            {onDeleteNode && (
+              <Button type="button" variant="ghost" size="icon-sm" className="h-7 w-7 rounded-full text-[var(--nova-text-faint)] hover:bg-[var(--nova-danger-bg)] hover:text-[var(--nova-danger)]" onClick={() => onDeleteNode(selectedNode)} aria-label={t('common.delete')}>
                 <Trash2 className="h-3.5 w-3.5" />
               </Button>
-            ) : null}
+            )}
           </div>
-        ) : null}
+        )}
       </div>
 
-      {/* Detail content */}
       <div className="min-h-0 flex-1 overflow-y-auto" data-testid="actor-state-detail-scroll">
-        <div key={detailNodeKey(selectedNode)} className="p-4 2xl:p-5">
-          <DetailContentFrame>
-            <DetailContent
-              node={selectedNode}
-              selectedId={selectedId}
-              tree={tree}
-              value={value}
-              onChange={onChange}
-              onNodeIdChange={onNodeIdChange}
-              onSelect={onSelect}
-            />
-          </DetailContentFrame>
+        <div key={detailKey} className="p-4 2xl:p-5">
+          <DetailContentFrame>{renderDetail()}</DetailContentFrame>
         </div>
       </div>
     </div>
   )
-}
-
-function DetailContent({
-  node,
-  selectedId,
-  tree,
-  value,
-  onChange,
-  onNodeIdChange,
-  onSelect,
-}: {
-  node: TreeNode | null
-  selectedId: string
-  tree: TreeNode[]
-  value: ExplorerProps['value']
-  onChange: (value: ExplorerProps['value']) => void
-  onNodeIdChange: (previousId: string, nextId: string) => void
-  onSelect: (id: string) => void
-}) {
-  const { t } = useTranslation()
-  if (!node || !node.data) {
-    return (
-      <div className="flex h-64 items-center justify-center">
-        <div className="text-center">
-          <div className="text-sm text-[var(--nova-text-muted)]">
-            {t('settingPanel.actorState.explorer.selectTitle')}
-          </div>
-          <div className="mt-1 text-xs text-[var(--nova-text-faint)]">
-            {t('settingPanel.actorState.explorer.selectDesc')}
-          </div>
-        </div>
-      </div>
-    )
-  }
-
-  switch (node.data.kind) {
-    case 'template':
-      return (
-        <TemplateDetailEditor
-          template={node.data.template}
-          templateIndex={node.data.index}
-          selectedId={selectedId}
-          tree={tree}
-          value={value}
-          onChange={onChange}
-          onIdChange={(nextId) => onNodeIdChange(node.id, nextId)}
-          onSelect={onSelect}
-        />
-      )
-
-    case 'field':
-      return (
-        <FieldDetailEditor
-          field={node.data.field}
-          fieldIndex={node.data.fieldIndex}
-          template={node.data.template}
-          templateIndex={node.data.templateIndex}
-          value={value}
-          onChange={onChange}
-          onIdChange={(nextId) => onNodeIdChange(node.id, nextId)}
-        />
-      )
-
-    case 'actor':
-      return (
-        <ActorDetailEditor
-          actor={node.data.actor}
-          actorIndex={node.data.actorIndex}
-          template={node.data.template}
-          value={value}
-          onChange={onChange}
-          onIdChange={(nextId) => onNodeIdChange(node.id, nextId)}
-        />
-      )
-
-    case 'pool':
-      return (
-        <PoolDetailEditor
-          pool={node.data.pool}
-          poolIndex={node.data.poolIndex}
-          selectedId={selectedId}
-          tree={tree}
-          value={value}
-          onChange={onChange}
-          onIdChange={(nextId) => onNodeIdChange(node.id, nextId)}
-          onSelect={onSelect}
-        />
-      )
-
-    case 'trait':
-      return (
-        <TraitDetailEditor
-          trait={node.data.trait}
-          traitIndex={node.data.traitIndex}
-          pool={node.data.pool}
-          poolIndex={node.data.poolIndex}
-          value={value}
-          onChange={onChange}
-          onIdChange={(nextId) => onNodeIdChange(node.id, nextId)}
-        />
-      )
-
-    default:
-      return (
-        <div className="flex h-32 items-center justify-center text-xs text-[var(--nova-text-faint)]">
-          {t('settingPanel.actorState.explorer.unavailable')}
-        </div>
-      )
-  }
-}
-
-function detailNodeKey(node: TreeNode | null): string {
-  const data = node?.data
-  if (!data) return 'empty'
-  switch (data.kind) {
-    case 'template': return `template:${data.index}`
-    case 'field': return `field:${data.templateIndex}:${data.fieldIndex}`
-    case 'actor': return `actor:${data.actorIndex}`
-    case 'pool': return `pool:${data.poolIndex}`
-    case 'trait': return `trait:${data.poolIndex}:${data.traitIndex}`
-  }
 }

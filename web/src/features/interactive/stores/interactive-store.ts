@@ -3,9 +3,9 @@ import type { AgentAskInteraction, AgentRuntimeActiveOutput, AgentRuntimeOpenToo
 import type { AgentUIMessage } from '@/lib/agent-ui'
 import type { BranchSummary, GamePlanningTemplate, InteractiveSubmode, InteractiveTurnPersistedEvent, Snapshot, StorySummary, Teller, TurnEvent } from '../types'
 
-const CURRENT_STORY_STORAGE_KEY = 'nova.interactive.current_story.v1'
-const CURRENT_BRANCH_STORAGE_KEY = 'nova.interactive.current_branch.v1'
-const SUBMODE_STORAGE_KEY = 'nova.interactive.submode.v1'
+const STORY_KEY = 'nova.interactive.current_story.v1'
+const BRANCH_KEY = 'nova.interactive.current_branch.v1'
+const SUBMODE_KEY = 'nova.interactive.submode.v1'
 
 export interface StoryStageRunState {
   streaming: boolean
@@ -81,65 +81,37 @@ export function emptyStoryStageRun(): StoryStageRunState {
   }
 }
 
+const getStorage = (key: string) => (typeof window === 'undefined' ? null : window.localStorage.getItem(key))
+const setStorage = (key: string, value: string) => {
+  if (typeof window !== 'undefined' && value) window.localStorage.setItem(key, value)
+}
+
 function readRememberedBranches(): Record<string, string> {
-  if (typeof window === 'undefined') return {}
-  const raw = window.localStorage.getItem(CURRENT_BRANCH_STORAGE_KEY)
-  if (!raw) return {}
   try {
-    const parsed = JSON.parse(raw)
+    const parsed = JSON.parse(getStorage(BRANCH_KEY) || '')
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
-    const result: Record<string, string> = {}
-    for (const [storyId, branchId] of Object.entries(parsed)) {
-      if (typeof storyId === 'string' && typeof branchId === 'string' && storyId && branchId) {
-        result[storyId] = branchId
-      }
-    }
-    return result
+    return Object.fromEntries(
+      Object.entries(parsed).filter(([k, v]) => typeof k === 'string' && typeof v === 'string' && k && v),
+    ) as Record<string, string>
   } catch {
     return {}
   }
 }
 
-function rememberCurrentBranch(storyId: string, branchId: string) {
-  if (typeof window === 'undefined' || !storyId || !branchId) return
-  const remembered = readRememberedBranches()
-  remembered[storyId] = branchId
-  window.localStorage.setItem(CURRENT_BRANCH_STORAGE_KEY, JSON.stringify(remembered))
-}
-
-function rememberedStoryId(stories: StorySummary[]) {
-  if (typeof window === 'undefined') return ''
-  const storyId = window.localStorage.getItem(CURRENT_STORY_STORAGE_KEY) || ''
-  if (!storyId) return ''
-  return stories.some((story) => story.id === storyId) ? storyId : ''
-}
-
-function rememberCurrentStory(storyId: string) {
-  if (typeof window === 'undefined' || !storyId) return
-  window.localStorage.setItem(CURRENT_STORY_STORAGE_KEY, storyId)
+function rememberBranch(storyId: string, branchId: string) {
+  if (!storyId || !branchId) return
+  setStorage(BRANCH_KEY, JSON.stringify({ ...readRememberedBranches(), [storyId]: branchId }))
 }
 
 function rememberedBranchFor(storyId: string, branches?: BranchSummary[]) {
-  if (!storyId) return ''
-  const branchId = readRememberedBranches()[storyId] || ''
+  const branchId = storyId ? readRememberedBranches()[storyId] || '' : ''
   if (!branchId) return ''
-  if (branches && branches.length > 0 && !branches.some((branch) => branch.id === branchId)) return ''
-  return branchId
+  return branches?.length && !branches.some((branch) => branch.id === branchId) ? '' : branchId
 }
 
 function readRememberedSubmode(): InteractiveSubmode {
-  if (typeof window === 'undefined') return 'story'
-  const value = window.localStorage.getItem(SUBMODE_STORAGE_KEY)
-  return isInteractiveSubmode(value) ? value : 'story'
-}
-
-function rememberSubmode(submode: InteractiveSubmode) {
-  if (typeof window === 'undefined') return
-  window.localStorage.setItem(SUBMODE_STORAGE_KEY, submode)
-}
-
-function isInteractiveSubmode(value: unknown): value is InteractiveSubmode {
-  return value === 'story' || value === 'timeline'
+  const value = getStorage(SUBMODE_KEY)
+  return value === 'story' || value === 'timeline' ? value : 'story'
 }
 
 export const useInteractiveStore = create<InteractiveStore>((set) => ({
@@ -153,28 +125,25 @@ export const useInteractiveStore = create<InteractiveStore>((set) => ({
   currentBranchId: 'main',
   submode: readRememberedSubmode(),
   setStories: (stories, currentStoryId) => set((state) => {
-    const indexedStoryId = currentStoryId && stories.some((story) => story.id === currentStoryId) ? currentStoryId : ''
-    const storyId = indexedStoryId || rememberedStoryId(stories) || state.currentStoryId || stories[0]?.id || ''
+    const indexed = currentStoryId && stories.some((s) => s.id === currentStoryId) ? currentStoryId : ''
+    const stored = getStorage(STORY_KEY) || ''
+    const remembered = stored && stories.some((s) => s.id === stored) ? stored : ''
+    const storyId = indexed || remembered || state.currentStoryId || stories[0]?.id || ''
     const branchId = storyId ? rememberedBranchFor(storyId) || (storyId === state.currentStoryId ? state.currentBranchId : 'main') : 'main'
-    rememberCurrentStory(storyId)
-    return {
-      stories,
-      currentStoryId: storyId,
-      currentBranchId: branchId || 'main',
-    }
+    setStorage(STORY_KEY, storyId)
+    return { stories, currentStoryId: storyId, currentBranchId: branchId || 'main' }
   }),
   setTellers: (tellers) => set({ tellers }),
   setPlanningTemplates: (planningTemplates) => set({ planningTemplates }),
   setBranches: (branches) => set((state) => {
-    const branchId = rememberedBranchFor(state.currentStoryId, branches) || branches.find(branch => branch.current)?.id || (branches.some(branch => branch.id === state.currentBranchId) ? state.currentBranchId : 'main')
-    rememberCurrentBranch(state.currentStoryId, branchId)
-    return {
-      branches,
-      currentBranchId: branchId,
-    }
+    const branchId = rememberedBranchFor(state.currentStoryId, branches)
+      || branches.find((b) => b.current)?.id
+      || (branches.some((b) => b.id === state.currentBranchId) ? state.currentBranchId : 'main')
+    rememberBranch(state.currentStoryId, branchId)
+    return { branches, currentBranchId: branchId }
   }),
   setSnapshot: (snapshot) => set((state) => {
-    if (snapshot) rememberCurrentBranch(snapshot.story_id, snapshot.branch_id)
+    if (snapshot) rememberBranch(snapshot.story_id, snapshot.branch_id)
     return {
       snapshot,
       stories: snapshot ? storiesWithTurnCount(state.stories, snapshot.story_id, snapshot.turn_count) : state.stories,
@@ -185,14 +154,13 @@ export const useInteractiveStore = create<InteractiveStore>((set) => ({
     let appliedSnapshot: Snapshot | null = null
     set((state) => {
       if (!event?.story_id || !event.branch_id || !event.turn) return state
-      if (state.currentStoryId && state.currentStoryId !== event.story_id) return state
-      if (state.currentBranchId && state.currentBranchId !== event.branch_id) return state
-      const snapshot = mergeInteractiveTurnPersistedSnapshot(state.snapshot, event)
-      appliedSnapshot = snapshot
-      rememberCurrentStory(event.story_id)
-      rememberCurrentBranch(event.story_id, event.branch_id)
+      if ((state.currentStoryId && state.currentStoryId !== event.story_id) ||
+        (state.currentBranchId && state.currentBranchId !== event.branch_id)) return state
+      appliedSnapshot = mergeInteractiveTurnPersistedSnapshot(state.snapshot, event)
+      setStorage(STORY_KEY, event.story_id)
+      rememberBranch(event.story_id, event.branch_id)
       return {
-        snapshot,
+        snapshot: appliedSnapshot,
         stories: storiesWithTurnCount(state.stories, event.story_id, event.turn_count),
         branches: event.branches?.length ? event.branches : state.branches,
         currentStoryId: event.story_id,
@@ -208,31 +176,24 @@ export const useInteractiveStore = create<InteractiveStore>((set) => ({
   }),
   clearStoryStageRun: (stageKey) => set((state) => {
     if (!state.storyStageRuns[stageKey]) return state
-    const nextRuns = { ...state.storyStageRuns }
-    delete nextRuns[stageKey]
-    return { storyStageRuns: nextRuns }
+    const { [stageKey]: _, ...storyStageRuns } = state.storyStageRuns
+    return { storyStageRuns }
   }),
   setCurrentStoryId: (storyId) => set(() => {
-    rememberCurrentStory(storyId)
+    setStorage(STORY_KEY, storyId)
     return { currentStoryId: storyId, currentBranchId: rememberedBranchFor(storyId) || 'main', snapshot: null, branches: [] }
   }),
   setCurrentBranchId: (branchId) => set((state) => {
-    rememberCurrentBranch(state.currentStoryId, branchId)
+    rememberBranch(state.currentStoryId, branchId)
     return { currentBranchId: branchId }
   }),
   setSubmode: (submode) => {
-    rememberSubmode(submode)
+    setStorage(SUBMODE_KEY, submode)
     set({ submode })
   },
   resetWorkspaceState: () => set({
-    stories: [],
-    tellers: [],
-    planningTemplates: [],
-    branches: [],
-    snapshot: null,
-    storyStageRuns: {},
-    currentStoryId: '',
-    currentBranchId: 'main',
+    stories: [], tellers: [], planningTemplates: [], branches: [],
+    snapshot: null, storyStageRuns: {}, currentStoryId: '', currentBranchId: 'main',
   }),
 }))
 
@@ -240,15 +201,13 @@ export function mergeInteractiveTurnPersistedSnapshot(current: Snapshot | null, 
   const base: Snapshot = current && current.story_id === event.story_id && current.branch_id === event.branch_id
     ? current
     : { story_id: event.story_id, branch_id: event.branch_id, turns: [], state: {} }
-  const turn = event.turn
-  const turns = mergePersistedTurn(base.turns || [], turn)
   return {
     ...base,
     story_id: event.story_id,
     branch_id: event.branch_id,
     turn_count: event.turn_count,
-    turns,
-    current_turn: turn,
+    turns: mergePersistedTurn(base.turns || [], event.turn),
+    current_turn: event.turn,
     branch_plan: event.branch_plan || base.branch_plan,
     state: event.state || base.state || {},
     graph: event.graph || base.graph,
@@ -258,29 +217,14 @@ export function mergeInteractiveTurnPersistedSnapshot(current: Snapshot | null, 
 
 function storiesWithTurnCount(stories: StorySummary[], storyId: string, turnCount?: number): StorySummary[] {
   if (typeof turnCount !== 'number' || !Number.isInteger(turnCount) || turnCount < 0) return stories
-  return stories.map(story => story.id === storyId && story.turn_count !== turnCount
-    ? { ...story, turn_count: turnCount }
-    : story)
+  return stories.map((story) => (story.id === storyId && story.turn_count !== turnCount ? { ...story, turn_count: turnCount } : story))
 }
 
 function mergePersistedTurn(currentTurns: TurnEvent[], turn: TurnEvent): TurnEvent[] {
   const existingIndex = currentTurns.findIndex((item) => item.id === turn.id)
-  if (existingIndex >= 0) {
-    return currentTurns.map((item, index) => (index === existingIndex ? turn : item))
-  }
-  const parentID = normalizeParentID(turn.parent_id)
-  if (parentID) {
-    const parentIndex = currentTurns.findIndex((item) => item.id === parentID)
-    if (parentIndex >= 0) {
-      return [...currentTurns.slice(0, parentIndex + 1), turn]
-    }
-  } else {
-    return [turn]
-  }
-  return [...currentTurns, turn]
-}
-
-function normalizeParentID(parentID: TurnEvent['parent_id']) {
-  if (typeof parentID !== 'string') return ''
-  return parentID.trim()
+  if (existingIndex >= 0) return currentTurns.map((item, i) => (i === existingIndex ? turn : item))
+  const parentID = typeof turn.parent_id === 'string' ? turn.parent_id.trim() : ''
+  if (!parentID) return [turn]
+  const parentIndex = currentTurns.findIndex((item) => item.id === parentID)
+  return parentIndex >= 0 ? [...currentTurns.slice(0, parentIndex + 1), turn] : [...currentTurns, turn]
 }
