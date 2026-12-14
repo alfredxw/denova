@@ -11,18 +11,9 @@ import (
 
 	"github.com/alfredxw/denova/agent/model/providers"
 	"github.com/alfredxw/denova/agent/model/providers/protocols/internal/llmhttp"
-	agentschema "github.com/alfredxw/denova/agent/schema"
 	sdk "github.com/openai/openai-go/v3"
 	"github.com/openai/openai-go/v3/option"
 	"github.com/openai/openai-go/v3/packages/ssestream"
-)
-
-var jsonPathKeyEscaper = strings.NewReplacer(
-	`\`, `\\`,
-	`.`, `\.`,
-	`:`, `\:`,
-	`#`, `\#`,
-	`@`, `\@`,
 )
 
 // Options returns deterministic client options. Explicit headers are applied
@@ -53,32 +44,14 @@ func AppendExtraBodyOptions(result []option.RequestOption, extraFields map[strin
 	}
 	sort.Strings(keys)
 	for _, key := range keys {
-		result = append(result, option.WithJSONSet(jsonPathKeyEscaper.Replace(key), extraFields[key]))
+		result = append(result, option.WithJSONSet(providers.EscapeJSONPathKey(key), extraFields[key]))
 	}
 	if mapping != nil && sessionKey != "" {
 		switch mapping.Location {
 		case providers.SessionKeyLocationHeader:
 			result = append(result, option.WithHeader(mapping.Name, sessionKey))
 		case providers.SessionKeyLocationBody:
-			result = append(result, option.WithJSONSet(jsonPathKeyEscaper.Replace(mapping.Name), sessionKey))
-		}
-	}
-	return result
-}
-
-// FilterTools preserves the subset of non-nil tools whose names appear in names.
-func FilterTools(tools []*agentschema.ToolInfo, names []string) []*agentschema.ToolInfo {
-	allowed := make(map[string]struct{}, len(names))
-	for _, name := range names {
-		allowed[name] = struct{}{}
-	}
-	result := make([]*agentschema.ToolInfo, 0, len(tools))
-	for _, tool := range tools {
-		if tool == nil {
-			continue
-		}
-		if _, ok := allowed[tool.Name]; ok {
-			result = append(result, tool)
+			result = append(result, option.WithJSONSet(providers.EscapeJSONPathKey(mapping.Name), sessionKey))
 		}
 	}
 	return result

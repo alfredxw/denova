@@ -23,11 +23,7 @@ func (model *ChatModel) request(input []*agentschema.Message, opts ...agentmodel
 		return responses.ResponseNewParams{}, nil, err
 	}
 	common := agentmodel.GetCommonOptions(model.options, opts...)
-	tools := common.Tools
-	if common.ToolChoice != nil && len(common.AllowedToolNames) != 0 {
-		tools = openaiclient.FilterTools(tools, common.AllowedToolNames)
-	}
-	requestTools, err := requestTools(tools)
+	requestTools, err := requestTools(providers.SelectTools(common))
 	if err != nil {
 		return responses.ResponseNewParams{}, nil, err
 	}
@@ -54,11 +50,7 @@ func (model *ChatModel) request(input []*agentschema.Message, opts ...agentmodel
 	if model.config.Temperature != nil {
 		params.Temperature = sdk.Float(float64(*model.config.Temperature))
 	}
-	maxTokens := model.config.MaxOutputTokens
-	if common.MaxTokens != nil {
-		maxTokens = common.MaxTokens
-	}
-	if maxTokens != nil {
+	if maxTokens := providers.EffectiveMaxOutputTokens(model.config.MaxOutputTokens, common.MaxTokens); maxTokens != nil {
 		params.MaxOutputTokens = sdk.Int(int64(*maxTokens))
 	}
 	applyThinkingLevel(&params, model.compatibility, model.config.ThinkingLevel)

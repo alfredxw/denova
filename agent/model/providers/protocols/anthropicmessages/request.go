@@ -19,11 +19,7 @@ func (model *ChatModel) request(input []*agentschema.Message, opts ...agentmodel
 	if err != nil {
 		return anthropic.MessageNewParams{}, nil, err
 	}
-	tools := common.Tools
-	if common.ToolChoice != nil && len(common.AllowedToolNames) != 0 {
-		tools = filterTools(tools, common.AllowedToolNames)
-	}
-	requestTools, err := requestTools(tools)
+	requestTools, err := requestTools(providers.SelectTools(common))
 	if err != nil {
 		return anthropic.MessageNewParams{}, nil, err
 	}
@@ -32,11 +28,8 @@ func (model *ChatModel) request(input []*agentschema.Message, opts ...agentmodel
 		return anthropic.MessageNewParams{}, nil, err
 	}
 	maxTokens := int(model.compatibility.DefaultMaxOutputTokens)
-	if model.config.MaxOutputTokens != nil {
-		maxTokens = *model.config.MaxOutputTokens
-	}
-	if common.MaxTokens != nil {
-		maxTokens = *common.MaxTokens
+	if resolved := providers.EffectiveMaxOutputTokens(model.config.MaxOutputTokens, common.MaxTokens); resolved != nil {
+		maxTokens = *resolved
 	}
 	params := anthropic.MessageNewParams{
 		MaxTokens:  int64(maxTokens),
@@ -423,36 +416,15 @@ func requestOptions(extraBody map[string]any, mapping *providers.SessionKeyMappi
 	sort.Strings(keys)
 	result := make([]option.RequestOption, 0, len(keys))
 	for _, key := range keys {
-		result = append(result, option.WithJSONSet(escapeJSONPathKey(key), extraBody[key]))
+		result = append(result, option.WithJSONSet(providers.EscapeJSONPathKey(key), extraBody[key]))
 	}
 	if mapping != nil && sessionKey != "" {
 		switch mapping.Location {
 		case providers.SessionKeyLocationHeader:
 			result = append(result, option.WithHeader(mapping.Name, sessionKey))
 		case providers.SessionKeyLocationBody:
-			result = append(result, option.WithJSONSet(escapeJSONPathKey(mapping.Name), sessionKey))
+			result = append(result, option.WithJSONSet(providers.EscapeJSONPathKey(mapping.Name), sessionKey))
 		}
 	}
 	return result
-}
-
-func filterTools(tools []*agentschema.ToolInfo, names []string) []*agentschema.ToolInfo {
-	allowed := make(map[string]struct{}, len(names))
-	for _, name := range names {
-		allowed[name] = struct{}{}
-	}
-	result := make([]*agentschema.ToolInfo, 0, len(tools))
-	for _, tool := range tools {
-		if tool != nil {
-			if _, ok := allowed[tool.Name]; ok {
-				result = append(result, tool)
-			}
-		}
-	}
-	return result
-}
-
-func escapeJSONPathKey(key string) string {
-	replacer := strings.NewReplacer(`\`, `\\`, `.`, `\.`, `:`, `\:`, `#`, `\#`, `@`, `\@`)
-	return replacer.Replace(key)
 }

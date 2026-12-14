@@ -22,8 +22,6 @@ type memoryStore struct {
 	entries map[string]*memoryEntry
 }
 
-func (*memoryStore) Volatile() bool { return true }
-
 type memoryData struct {
 	mu      sync.Mutex
 	records []Record

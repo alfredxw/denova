@@ -10,7 +10,6 @@ import (
 	"strings"
 )
 
-// RoleType is the stable wire role of a Message.
 type RoleType string
 
 const (
@@ -20,13 +19,11 @@ const (
 	ToolRole  RoleType = "tool"
 )
 
-// FunctionCall describes a function-style tool invocation.
 type FunctionCall struct {
 	Name      string `json:"name,omitempty"`
 	Arguments string `json:"arguments,omitempty"`
 }
 
-// ToolCall uses the stable tool_calls wire shape persisted by Agent sessions.
 type ToolCall struct {
 	Index    *int           `json:"index,omitempty"`
 	ID       string         `json:"id"`
@@ -35,14 +32,12 @@ type ToolCall struct {
 	Extra    map[string]any `json:"extra,omitempty"`
 }
 
-// TopLogProb describes an alternative token and its log probability.
 type TopLogProb struct {
 	Token   string  `json:"token"`
 	LogProb float64 `json:"logprob"`
 	Bytes   []int64 `json:"bytes,omitempty"`
 }
 
-// LogProb describes the probability metadata for a generated token.
 type LogProb struct {
 	Token       string       `json:"token"`
 	LogProb     float64      `json:"logprob"`
@@ -50,23 +45,19 @@ type LogProb struct {
 	TopLogProbs []TopLogProb `json:"top_logprobs"`
 }
 
-// LogProbs contains token-level model response metadata.
 type LogProbs struct {
 	Content []LogProb `json:"content"`
 }
 
-// PromptTokenDetails contains the provider's prompt-token breakdown.
 type PromptTokenDetails struct {
 	CachedTokens     int `json:"cached_tokens"`
 	CacheWriteTokens int `json:"cache_write_tokens,omitempty"`
 }
 
-// CompletionTokensDetails contains the provider's completion-token breakdown.
 type CompletionTokensDetails struct {
 	ReasoningTokens int `json:"reasoning_tokens,omitempty"`
 }
 
-// TokenUsage is the provider-neutral usage object persisted by Agent sessions.
 type TokenUsage struct {
 	PromptTokens            int                     `json:"prompt_tokens"`
 	PromptTokenDetails      PromptTokenDetails      `json:"prompt_token_details"`
@@ -75,52 +66,81 @@ type TokenUsage struct {
 	CompletionTokensDetails CompletionTokensDetails `json:"completion_token_details"`
 }
 
-// ResponseMeta carries provider-neutral response metadata.
 type ResponseMeta struct {
-	FinishReason string      `json:"finish_reason,omitempty"`
-	Usage        *TokenUsage `json:"usage,omitempty"`
-	LogProbs     *LogProbs   `json:"logprobs,omitempty"`
-	// InputEstimate is recorded by Agent from this response's final request,
-	// including tool schemas. Providers do not send it back as model input.
+	FinishReason  string              `json:"finish_reason,omitempty"`
+	Usage         *TokenUsage         `json:"usage,omitempty"`
+	LogProbs      *LogProbs           `json:"logprobs,omitempty"`
 	InputEstimate *ModelInputEstimate `json:"input_estimate,omitempty"`
 }
 
-// ModelInputEstimate pairs provider usage with its original local estimate.
-// Model is the existing credential-free Definition model identity; an absent
-// estimate or different model cannot calibrate a later request. It survives
-// history projection and restart in the same canonical response record.
 type ModelInputEstimate struct {
 	Version uint16             `json:"version,omitempty"`
 	Tokens  int                `json:"tokens"`
 	Model   CapabilityIdentity `json:"model"`
 }
 
-// AgentMessageMeta contains provider-independent execution identity needed to
-// resume an assistant tool-call boundary without invoking the model again.
-// Provider adapters do not serialize it onto provider request wire formats.
 type AgentMessageMeta struct {
 	ModelResponseOrdinal int `json:"model_response_ordinal,omitempty"`
 }
 
-// TaskCompletionMessageMeta identifies one model-visible completion delivered
-// from a child task. Provider adapters intentionally ignore this metadata; the
-// Session uses it to keep completion messages distinct from user steering.
 type TaskCompletionMessageMeta struct {
 	CompletionID string `json:"completion_id"`
 	Author       string `json:"author"`
 	Recipient    string `json:"recipient"`
 }
 
-// ExtraKeyAgentContinuation marks backend feedback that continues an accepted
-// response. It remains ordinary user history, distinct from human input.
-const ExtraKeyAgentContinuation = "agent_continuation"
+const (
+	ExtraKeyAgentContinuation    = "agent_continuation"
+	ExtraKeyProviderContinuation = "provider-continuation"
+)
 
-func IsAgentContinuationMessage(message *Message) bool {
-	return message != nil && message.Role == User && message.Extra[ExtraKeyAgentContinuation] == true
+func IsAgentContinuationMessage(m *Message) bool {
+	return m != nil && m.Role == User && m.Extra[ExtraKeyAgentContinuation] == true
 }
 
-// ToolResultSummary preserves transcript pairing and bounded context policy
-// metadata without persisting display content or the full durability payload.
+func ClearProviderContinuation(extra map[string]any) map[string]any {
+	if len(extra) == 0 {
+		return nil
+	}
+	delete(extra, ExtraKeyProviderContinuation)
+	if len(extra) == 0 {
+		return nil
+	}
+	return extra
+}
+
+var providerTelemetryExtraKeys = map[string]struct{}{
+	"provider": {}, "protocol": {}, "response_id": {}, "model": {}, "created": {},
+	"response_status": {}, "anthropic-request-id": {}, "openai-request-id": {},
+	"google-request-id": {}, "service_tier": {}, "system_fingerprint": {},
+}
+
+func CanonicalMessage(m *Message) *Message {
+	if m == nil {
+		return nil
+	}
+	cp := m.Clone()
+	if len(cp.Extra) == 0 {
+		return cp
+	}
+	stripped := make(map[string]any, len(cp.Extra))
+	for k, v := range cp.Extra {
+		if _, telemetry := providerTelemetryExtraKeys[k]; !telemetry {
+			stripped[k] = v
+		}
+	}
+	cp.Extra = stripped
+	return cp
+}
+
+func HashCanonicalMessages(messages []*Message) (string, error) {
+	norm := make([]*Message, len(messages))
+	for i, m := range messages {
+		norm[i] = CanonicalMessage(m)
+	}
+	return HashCanonical(norm)
+}
+
 type ToolResultSummary struct {
 	Status              ToolResultStatus            `json:"status"`
 	SyntheticReason     ToolSyntheticReason         `json:"synthetic_reason,omitempty"`
@@ -133,242 +153,190 @@ type ToolResultSummary struct {
 	Artifacts           []ToolArtifactRef           `json:"artifacts,omitempty"`
 }
 
-// Message is the stable session and model wire type.
-//
-// Multimodal values stay as individual raw JSON array elements. This preserves
-// fields unknown to the core while still allowing stream chunks to be appended.
 type Message struct {
-	Role    RoleType `json:"role"`
-	Content string   `json:"content"`
-	// Attachments reference application-owned copies and remain provider-neutral.
-	Attachments []Attachment `json:"attachments,omitempty"`
-
-	MultiContent             []json.RawMessage `json:"multi_content,omitempty"`
-	UserInputMultiContent    []json.RawMessage `json:"user_input_multi_content,omitempty"`
-	AssistantGenMultiContent []json.RawMessage `json:"assistant_output_multi_content,omitempty"`
-
-	Name string `json:"name,omitempty"`
-
-	ToolCalls  []ToolCall         `json:"tool_calls,omitempty"`
-	ToolCallID string             `json:"tool_call_id,omitempty"`
-	ToolName   string             `json:"tool_name,omitempty"`
-	ToolResult *ToolResultSummary `json:"tool_result,omitempty"`
-
-	ResponseMeta     *ResponseMeta              `json:"response_meta,omitempty"`
-	AgentMeta        *AgentMessageMeta          `json:"agent_meta,omitempty"`
-	TaskCompletion   *TaskCompletionMessageMeta `json:"task_completion,omitempty"`
-	ReasoningContent string                     `json:"reasoning_content,omitempty"`
-	Extra            map[string]any             `json:"extra,omitempty"`
+	Role                     RoleType                   `json:"role"`
+	Content                  string                     `json:"content"`
+	Attachments              []Attachment               `json:"attachments,omitempty"`
+	MultiContent             []json.RawMessage          `json:"multi_content,omitempty"`
+	UserInputMultiContent    []json.RawMessage          `json:"user_input_multi_content,omitempty"`
+	AssistantGenMultiContent []json.RawMessage          `json:"assistant_output_multi_content,omitempty"`
+	Name                     string                     `json:"name,omitempty"`
+	ToolCalls                []ToolCall                 `json:"tool_calls,omitempty"`
+	ToolCallID               string                     `json:"tool_call_id,omitempty"`
+	ToolName                 string                     `json:"tool_name,omitempty"`
+	ToolResult               *ToolResultSummary         `json:"tool_result,omitempty"`
+	ResponseMeta             *ResponseMeta              `json:"response_meta,omitempty"`
+	AgentMeta                *AgentMessageMeta          `json:"agent_meta,omitempty"`
+	TaskCompletion           *TaskCompletionMessageMeta `json:"task_completion,omitempty"`
+	ReasoningContent         string                     `json:"reasoning_content,omitempty"`
+	Extra                    map[string]any             `json:"extra,omitempty"`
 }
 
-// SystemMessage constructs a system message.
-func SystemMessage(content string) *Message {
-	return &Message{Role: System, Content: content}
-}
-
-// UserMessage constructs a user message.
-func UserMessage(content string) *Message {
-	return &Message{Role: User, Content: content}
-}
-
-// AssistantMessage constructs an assistant message.
+func SystemMessage(content string) *Message { return &Message{Role: System, Content: content} }
+func UserMessage(content string) *Message   { return &Message{Role: User, Content: content} }
 func AssistantMessage(content string, toolCalls []ToolCall) *Message {
 	return &Message{Role: Assistant, Content: content, ToolCalls: toolCalls}
 }
 
-type toolMessageOptions struct {
-	toolName string
-}
-
-// ToolMessageOption configures a ToolMessage constructor.
+type toolMessageOptions struct{ toolName string }
 type ToolMessageOption func(*toolMessageOptions)
 
-// WithToolName records the called tool's stable name on a tool result message.
 func WithToolName(name string) ToolMessageOption {
-	return func(options *toolMessageOptions) {
-		options.toolName = name
-	}
+	return func(o *toolMessageOptions) { o.toolName = name }
 }
 
-// ToolMessage constructs the model-context projection of a structured result.
 func ToolMessage(result ToolResult, toolCallID string, opts ...ToolMessageOption) *Message {
-	options := &toolMessageOptions{}
+	o := &toolMessageOptions{}
 	for _, opt := range opts {
 		if opt != nil {
-			opt(options)
+			opt(o)
 		}
 	}
 	return &Message{
-		Role:        ToolRole,
-		Content:     result.ModelContent,
-		Attachments: CloneAttachments(result.Attachments),
-		ToolCallID:  toolCallID,
-		ToolName:    options.toolName,
+		Role: ToolRole, Content: result.ModelContent, Attachments: CloneAttachments(result.Attachments),
+		ToolCallID: toolCallID, ToolName: o.toolName,
 		ToolResult: &ToolResultSummary{
 			Status: result.Status, SyntheticReason: result.SyntheticReason,
-			ModelTruncated:      result.Metadata.ModelTruncated,
-			DisplayTruncated:    result.Metadata.DisplayTruncated,
+			ModelTruncated: result.Metadata.ModelTruncated, DisplayTruncated: result.Metadata.DisplayTruncated,
 			ResultRetention:     result.ResultRetention,
 			ContextHints:        cloneToolResultContextHints(result.ContextHints),
-			ArtifactPersistence: cloneToolArtifactPersistence(result.Metadata.ArtifactPersistence),
-			ProtectedReceipt:    cloneToolResultProtectedReceipt(result.ProtectedReceipt),
+			ArtifactPersistence: clonePtr(result.Metadata.ArtifactPersistence),
+			ProtectedReceipt:    clonePtr(result.ProtectedReceipt),
 			Artifacts:           append([]ToolArtifactRef(nil), result.Artifacts...),
 		},
 	}
 }
 
-// EffectiveToolResult reconstructs a structured result from a transcript. Old
-// histories without a summary remain readable as successful text results.
 func (m *Message) EffectiveToolResult() ToolResult {
 	if m == nil || m.Role != ToolRole {
 		return ToolResult{}
 	}
-	result := TextToolResult(m.Content)
-	result.Attachments = CloneAttachments(m.Attachments)
-	if m.ToolResult != nil {
-		if m.ToolResult.Status != "" {
-			result.Status = m.ToolResult.Status
+	r := TextToolResult(m.Content)
+	r.Attachments = CloneAttachments(m.Attachments)
+	if tr := m.ToolResult; tr != nil {
+		if tr.Status != "" {
+			r.Status = tr.Status
 		}
-		result.SyntheticReason = m.ToolResult.SyntheticReason
-		result.Metadata.ModelTruncated = m.ToolResult.ModelTruncated
-		result.Metadata.DisplayTruncated = m.ToolResult.DisplayTruncated
-		result.ResultRetention = m.ToolResult.ResultRetention
-		result.ContextHints = cloneToolResultContextHints(m.ToolResult.ContextHints)
-		result.Metadata.ArtifactPersistence = cloneToolArtifactPersistence(m.ToolResult.ArtifactPersistence)
-		result.ProtectedReceipt = cloneToolResultProtectedReceipt(m.ToolResult.ProtectedReceipt)
-		result.Artifacts = append([]ToolArtifactRef(nil), m.ToolResult.Artifacts...)
+		r.SyntheticReason = tr.SyntheticReason
+		r.Metadata.ModelTruncated, r.Metadata.DisplayTruncated = tr.ModelTruncated, tr.DisplayTruncated
+		r.ResultRetention = tr.ResultRetention
+		r.ContextHints = cloneToolResultContextHints(tr.ContextHints)
+		r.Metadata.ArtifactPersistence = clonePtr(tr.ArtifactPersistence)
+		r.ProtectedReceipt = clonePtr(tr.ProtectedReceipt)
+		r.Artifacts = append([]ToolArtifactRef(nil), tr.Artifacts...)
 	}
-	return result
+	return r
 }
 
-// Clone returns a deep, independently mutable copy of m.
+func clonePtr[T any](v *T) *T {
+	if v == nil {
+		return nil
+	}
+	cp := *v
+	return &cp
+}
+
 func (m *Message) Clone() *Message {
 	if m == nil {
 		return nil
 	}
-	clone := *m
-	clone.Attachments = CloneAttachments(m.Attachments)
-	clone.MultiContent = cloneRawMessages(m.MultiContent)
-	clone.UserInputMultiContent = cloneRawMessages(m.UserInputMultiContent)
-	clone.AssistantGenMultiContent = cloneRawMessages(m.AssistantGenMultiContent)
-	clone.ToolCalls = CloneToolCalls(m.ToolCalls)
+	cp := *m
+	cp.Attachments = CloneAttachments(m.Attachments)
+	cp.MultiContent = cloneRawMessages(m.MultiContent)
+	cp.UserInputMultiContent = cloneRawMessages(m.UserInputMultiContent)
+	cp.AssistantGenMultiContent = cloneRawMessages(m.AssistantGenMultiContent)
+	cp.ToolCalls = CloneToolCalls(m.ToolCalls)
 	if m.ToolResult != nil {
-		result := *m.ToolResult
-		result.Artifacts = append([]ToolArtifactRef(nil), m.ToolResult.Artifacts...)
-		result.ContextHints = cloneToolResultContextHints(m.ToolResult.ContextHints)
-		result.ArtifactPersistence = cloneToolArtifactPersistence(m.ToolResult.ArtifactPersistence)
-		result.ProtectedReceipt = cloneToolResultProtectedReceipt(m.ToolResult.ProtectedReceipt)
-		clone.ToolResult = &result
+		tr := *m.ToolResult
+		tr.Artifacts = append([]ToolArtifactRef(nil), m.ToolResult.Artifacts...)
+		tr.ContextHints = cloneToolResultContextHints(m.ToolResult.ContextHints)
+		tr.ArtifactPersistence = clonePtr(m.ToolResult.ArtifactPersistence)
+		tr.ProtectedReceipt = clonePtr(m.ToolResult.ProtectedReceipt)
+		cp.ToolResult = &tr
 	}
-	clone.Extra = CloneStringAnyMap(m.Extra)
-	clone.ResponseMeta = cloneResponseMeta(m.ResponseMeta)
-	if m.AgentMeta != nil {
-		meta := *m.AgentMeta
-		clone.AgentMeta = &meta
-	}
-	if m.TaskCompletion != nil {
-		meta := *m.TaskCompletion
-		clone.TaskCompletion = &meta
-	}
-	return &clone
+	cp.Extra = CloneStringAnyMap(m.Extra)
+	cp.ResponseMeta = cloneResponseMeta(m.ResponseMeta)
+	cp.AgentMeta = clonePtr(m.AgentMeta)
+	cp.TaskCompletion = clonePtr(m.TaskCompletion)
+	return &cp
 }
 
-func cloneToolResultContextHints(hints *ToolResultContextHints) *ToolResultContextHints {
-	if hints == nil {
+func CloneMessage(m *Message) *Message { return m.Clone() }
+
+func CloneMessages(messages []*Message) []*Message {
+	if messages == nil {
 		return nil
 	}
-	clone := *hints
-	clone.Recovery.Reference = CloneStringAnyMap(hints.Recovery.Reference)
-	return &clone
+	out := make([]*Message, len(messages))
+	for i, m := range messages {
+		out[i] = m.Clone()
+	}
+	return out
 }
 
-func cloneToolArtifactPersistence(persistence *ToolArtifactPersistence) *ToolArtifactPersistence {
-	if persistence == nil {
+func cloneToolResultContextHints(h *ToolResultContextHints) *ToolResultContextHints {
+	if h == nil {
 		return nil
 	}
-	clone := *persistence
-	return &clone
-}
-
-func cloneToolResultProtectedReceipt(receipt *ToolResultProtectedReceipt) *ToolResultProtectedReceipt {
-	if receipt == nil {
-		return nil
-	}
-	clone := *receipt
-	return &clone
-}
-
-// CloneMessage is the function form of Message.Clone.
-func CloneMessage(message *Message) *Message {
-	return message.Clone()
+	cp := *h
+	cp.Recovery.Reference = CloneStringAnyMap(h.Recovery.Reference)
+	return &cp
 }
 
 func cloneRawMessages(values []json.RawMessage) []json.RawMessage {
 	if values == nil {
 		return nil
 	}
-	result := make([]json.RawMessage, len(values))
-	for index, value := range values {
-		result[index] = append(json.RawMessage(nil), value...)
+	out := make([]json.RawMessage, len(values))
+	for i, v := range values {
+		out[i] = append(json.RawMessage(nil), v...)
 	}
-	return result
+	return out
 }
 
 func CloneToolCalls(values []ToolCall) []ToolCall {
 	if values == nil {
 		return nil
 	}
-	result := make([]ToolCall, len(values))
-	for index, value := range values {
-		result[index] = value
-		if value.Index != nil {
-			callIndex := *value.Index
-			result[index].Index = &callIndex
-		}
-		result[index].Extra = CloneStringAnyMap(value.Extra)
+	out := make([]ToolCall, len(values))
+	for i, v := range values {
+		out[i] = v
+		out[i].Index = clonePtr(v.Index)
+		out[i].Extra = CloneStringAnyMap(v.Extra)
 	}
-	return result
+	return out
 }
 
 func cloneResponseMeta(meta *ResponseMeta) *ResponseMeta {
 	if meta == nil {
 		return nil
 	}
-	clone := *meta
-	if meta.Usage != nil {
-		usage := *meta.Usage
-		clone.Usage = &usage
-	}
-	if meta.InputEstimate != nil {
-		estimate := *meta.InputEstimate
-		clone.InputEstimate = &estimate
-	}
+	cp := *meta
+	cp.Usage = clonePtr(meta.Usage)
+	cp.InputEstimate = clonePtr(meta.InputEstimate)
 	if meta.LogProbs != nil {
-		logProbs := &LogProbs{Content: append([]LogProb(nil), meta.LogProbs.Content...)}
-		for index := range logProbs.Content {
-			logProbs.Content[index].Bytes = append([]int64(nil), meta.LogProbs.Content[index].Bytes...)
-			logProbs.Content[index].TopLogProbs = append([]TopLogProb(nil), meta.LogProbs.Content[index].TopLogProbs...)
-			for alternativeIndex := range logProbs.Content[index].TopLogProbs {
-				logProbs.Content[index].TopLogProbs[alternativeIndex].Bytes = append(
-					[]int64(nil),
-					meta.LogProbs.Content[index].TopLogProbs[alternativeIndex].Bytes...,
-				)
+		lp := &LogProbs{Content: append([]LogProb(nil), meta.LogProbs.Content...)}
+		for i := range lp.Content {
+			lp.Content[i].Bytes = append([]int64(nil), meta.LogProbs.Content[i].Bytes...)
+			lp.Content[i].TopLogProbs = append([]TopLogProb(nil), meta.LogProbs.Content[i].TopLogProbs...)
+			for j := range lp.Content[i].TopLogProbs {
+				lp.Content[i].TopLogProbs[j].Bytes = append([]int64(nil), meta.LogProbs.Content[i].TopLogProbs[j].Bytes...)
 			}
 		}
-		clone.LogProbs = logProbs
+		cp.LogProbs = lp
 	}
-	return &clone
+	return &cp
 }
 
 func CloneStringAnyMap(source map[string]any) map[string]any {
 	if source == nil {
 		return nil
 	}
-	result := make(map[string]any, len(source))
-	for key, value := range source {
-		result[key] = CloneAny(value)
+	out := make(map[string]any, len(source))
+	for k, v := range source {
+		out[k] = CloneAny(v)
 	}
-	return result
+	return out
 }
 
 func CloneAny(value any) any {
@@ -378,133 +346,107 @@ func CloneAny(value any) any {
 	return cloneReflectValue(reflect.ValueOf(value)).Interface()
 }
 
-func cloneReflectValue(value reflect.Value) reflect.Value {
-	if !value.IsValid() {
-		return value
+func cloneReflectValue(v reflect.Value) reflect.Value {
+	if !v.IsValid() {
+		return v
 	}
-	switch value.Kind() {
+	switch v.Kind() {
 	case reflect.Interface:
-		if value.IsNil() {
-			return reflect.Zero(value.Type())
+		if v.IsNil() {
+			return reflect.Zero(v.Type())
 		}
-		clone := cloneReflectValue(value.Elem())
-		result := reflect.New(value.Type()).Elem()
-		result.Set(clone)
-		return result
+		out := reflect.New(v.Type()).Elem()
+		out.Set(cloneReflectValue(v.Elem()))
+		return out
 	case reflect.Pointer:
-		if value.IsNil() {
-			return reflect.Zero(value.Type())
+		if v.IsNil() {
+			return reflect.Zero(v.Type())
 		}
-		result := reflect.New(value.Type().Elem())
-		result.Elem().Set(cloneReflectValue(value.Elem()))
-		return result
+		out := reflect.New(v.Type().Elem())
+		out.Elem().Set(cloneReflectValue(v.Elem()))
+		return out
 	case reflect.Map:
-		if value.IsNil() {
-			return reflect.Zero(value.Type())
+		if v.IsNil() {
+			return reflect.Zero(v.Type())
 		}
-		result := reflect.MakeMapWithSize(value.Type(), value.Len())
-		iterator := value.MapRange()
-		for iterator.Next() {
-			result.SetMapIndex(iterator.Key(), cloneReflectValue(iterator.Value()))
+		out := reflect.MakeMapWithSize(v.Type(), v.Len())
+		for it := v.MapRange(); it.Next(); {
+			out.SetMapIndex(it.Key(), cloneReflectValue(it.Value()))
 		}
-		return result
+		return out
 	case reflect.Slice:
-		if value.IsNil() {
-			return reflect.Zero(value.Type())
+		if v.IsNil() {
+			return reflect.Zero(v.Type())
 		}
-		result := reflect.MakeSlice(value.Type(), value.Len(), value.Len())
-		for index := 0; index < value.Len(); index++ {
-			result.Index(index).Set(cloneReflectValue(value.Index(index)))
+		out := reflect.MakeSlice(v.Type(), v.Len(), v.Len())
+		for i := range v.Len() {
+			out.Index(i).Set(cloneReflectValue(v.Index(i)))
 		}
-		return result
+		return out
 	case reflect.Array:
-		result := reflect.New(value.Type()).Elem()
-		for index := 0; index < value.Len(); index++ {
-			result.Index(index).Set(cloneReflectValue(value.Index(index)))
+		out := reflect.New(v.Type()).Elem()
+		for i := range v.Len() {
+			out.Index(i).Set(cloneReflectValue(v.Index(i)))
 		}
-		return result
+		return out
 	default:
-		return value
+		return v
 	}
 }
 
-// MessageAssembler incrementally applies the same strict rules as
-// ConcatMessages. A failed append does not mutate the accepted prefix.
-type MessageAssembler struct {
-	chunks []*Message
-}
+type MessageAssembler struct{ chunks []*Message }
 
-// NewMessageAssembler returns an empty message assembler.
-func NewMessageAssembler() *MessageAssembler {
-	return &MessageAssembler{}
-}
+func NewMessageAssembler() *MessageAssembler { return &MessageAssembler{} }
 
-// Append validates and appends one message chunk.
-func (assembler *MessageAssembler) Append(chunk *Message) error {
+func (a *MessageAssembler) Append(chunk *Message) error {
 	if chunk == nil {
 		return fmt.Errorf("append message chunk: nil chunk")
 	}
-	candidate := append(append([]*Message(nil), assembler.chunks...), chunk)
-	if _, err := ConcatMessages(candidate); err != nil {
+	cand := append(append([]*Message(nil), a.chunks...), chunk)
+	if _, err := ConcatMessages(cand); err != nil {
 		return err
 	}
-	assembler.chunks = candidate
+	a.chunks = cand
 	return nil
 }
 
-// Message returns the merged accepted chunks.
-func (assembler *MessageAssembler) Message() (*Message, error) {
-	return ConcatMessages(assembler.chunks)
-}
+func (a *MessageAssembler) Message() (*Message, error) { return ConcatMessages(a.chunks) }
+func (a *MessageAssembler) Reset()                     { a.chunks = nil }
 
-// Reset discards all accepted chunks.
-func (assembler *MessageAssembler) Reset() {
-	assembler.chunks = nil
-}
-
-// ConcatMessages merges streaming message chunks without silently resolving
-// identity conflicts.
 func ConcatMessages(messages []*Message) (*Message, error) {
 	result := &Message{}
-	var content strings.Builder
-	var reasoning strings.Builder
+	var content, reasoning strings.Builder
 	var calls []ToolCall
-
-	for index, message := range messages {
-		if message == nil {
-			return nil, fmt.Errorf("concat messages: nil chunk at index %d", index)
+	for i, m := range messages {
+		if m == nil {
+			return nil, fmt.Errorf("concat messages: nil chunk at index %d", i)
 		}
-		if err := mergeIdentity("role", string(message.Role), (*stringRole)(&result.Role)); err != nil {
+		if err := mergeStringField("role", string(m.Role), (*string)(&result.Role)); err != nil {
 			return nil, err
 		}
-		if err := mergeStringIdentity("name", message.Name, &result.Name); err != nil {
+		if err := mergeStringField("name", m.Name, &result.Name); err != nil {
 			return nil, err
 		}
-		if err := mergeStringIdentity("tool call ID", message.ToolCallID, &result.ToolCallID); err != nil {
+		if err := mergeStringField("tool call ID", m.ToolCallID, &result.ToolCallID); err != nil {
 			return nil, err
 		}
-		if err := mergeStringIdentity("tool name", message.ToolName, &result.ToolName); err != nil {
+		if err := mergeStringField("tool name", m.ToolName, &result.ToolName); err != nil {
 			return nil, err
 		}
-
-		content.WriteString(message.Content)
-		reasoning.WriteString(message.ReasoningContent)
-		calls = append(calls, message.ToolCalls...)
-		result.MultiContent = append(result.MultiContent, cloneRawMessages(message.MultiContent)...)
-		result.UserInputMultiContent = append(result.UserInputMultiContent, cloneRawMessages(message.UserInputMultiContent)...)
-		result.AssistantGenMultiContent = append(result.AssistantGenMultiContent, cloneRawMessages(message.AssistantGenMultiContent)...)
-
+		content.WriteString(m.Content)
+		reasoning.WriteString(m.ReasoningContent)
+		calls = append(calls, m.ToolCalls...)
+		result.MultiContent = append(result.MultiContent, cloneRawMessages(m.MultiContent)...)
+		result.UserInputMultiContent = append(result.UserInputMultiContent, cloneRawMessages(m.UserInputMultiContent)...)
+		result.AssistantGenMultiContent = append(result.AssistantGenMultiContent, cloneRawMessages(m.AssistantGenMultiContent)...)
 		var err error
-		result.Extra, err = mergeExtraMaps(result.Extra, message.Extra)
-		if err != nil {
+		if result.Extra, err = mergeExtraMaps(result.Extra, m.Extra); err != nil {
 			return nil, fmt.Errorf("concat message extra: %w", err)
 		}
-		mergeResponseMeta(&result.ResponseMeta, message.ResponseMeta)
+		mergeResponseMeta(&result.ResponseMeta, m.ResponseMeta)
 	}
-
-	result.Content = content.String()
-	result.ReasoningContent = reasoning.String()
-	if len(calls) != 0 {
+	result.Content, result.ReasoningContent = content.String(), reasoning.String()
+	if len(calls) > 0 {
 		merged, err := concatToolCalls(calls)
 		if err != nil {
 			return nil, err
@@ -514,21 +456,7 @@ func ConcatMessages(messages []*Message) (*Message, error) {
 	return result, nil
 }
 
-type stringRole RoleType
-
-func mergeIdentity(label, incoming string, target *stringRole) error {
-	current := string(*target)
-	if incoming == "" {
-		return nil
-	}
-	if current != "" && current != incoming {
-		return fmt.Errorf("concat messages: conflicting %s %q and %q", label, current, incoming)
-	}
-	*target = stringRole(incoming)
-	return nil
-}
-
-func mergeStringIdentity(label, incoming string, target *string) error {
+func mergeStringField(label, incoming string, target *string) error {
 	if incoming == "" {
 		return nil
 	}
@@ -540,56 +468,45 @@ func mergeStringIdentity(label, incoming string, target *string) error {
 }
 
 func concatToolCalls(chunks []ToolCall) ([]ToolCall, error) {
-	withoutIndex := make([]ToolCall, 0)
+	var unindexed []ToolCall
 	byIndex := make(map[int][]ToolCall)
-	indices := make([]int, 0)
-	seen := make(map[int]struct{})
-	for _, chunk := range chunks {
-		if chunk.Index == nil {
-			withoutIndex = append(withoutIndex, CloneToolCalls([]ToolCall{chunk})[0])
+	var indices []int
+	for _, c := range chunks {
+		if c.Index == nil {
+			unindexed = append(unindexed, CloneToolCalls([]ToolCall{c})[0])
 			continue
 		}
-		index := *chunk.Index
-		if _, exists := seen[index]; !exists {
-			seen[index] = struct{}{}
-			indices = append(indices, index)
+		idx := *c.Index
+		if _, ok := byIndex[idx]; !ok {
+			indices = append(indices, idx)
 		}
-		byIndex[index] = append(byIndex[index], chunk)
+		byIndex[idx] = append(byIndex[idx], c)
 	}
 	sort.Ints(indices)
-	result := withoutIndex
-	for _, index := range indices {
-		merged, err := mergeIndexedToolCall(index, byIndex[index])
-		if err != nil {
-			return nil, err
+	out := unindexed
+	for _, idx := range indices {
+		merged := ToolCall{Index: &idx}
+		var args strings.Builder
+		for _, c := range byIndex[idx] {
+			if err := mergeStringField(fmt.Sprintf("tool call[%d] ID", idx), c.ID, &merged.ID); err != nil {
+				return nil, err
+			}
+			if err := mergeStringField(fmt.Sprintf("tool call[%d] type", idx), c.Type, &merged.Type); err != nil {
+				return nil, err
+			}
+			if err := mergeStringField(fmt.Sprintf("tool call[%d] name", idx), c.Function.Name, &merged.Function.Name); err != nil {
+				return nil, err
+			}
+			args.WriteString(c.Function.Arguments)
+			var err error
+			if merged.Extra, err = mergeExtraMaps(merged.Extra, c.Extra); err != nil {
+				return nil, fmt.Errorf("concat tool call[%d] extra: %w", idx, err)
+			}
 		}
-		result = append(result, merged)
+		merged.Function.Arguments = args.String()
+		out = append(out, merged)
 	}
-	return result, nil
-}
-
-func mergeIndexedToolCall(index int, chunks []ToolCall) (ToolCall, error) {
-	merged := ToolCall{Index: &index}
-	var arguments strings.Builder
-	for _, chunk := range chunks {
-		if err := mergeStringIdentity(fmt.Sprintf("tool call[%d] ID", index), chunk.ID, &merged.ID); err != nil {
-			return ToolCall{}, err
-		}
-		if err := mergeStringIdentity(fmt.Sprintf("tool call[%d] type", index), chunk.Type, &merged.Type); err != nil {
-			return ToolCall{}, err
-		}
-		if err := mergeStringIdentity(fmt.Sprintf("tool call[%d] name", index), chunk.Function.Name, &merged.Function.Name); err != nil {
-			return ToolCall{}, err
-		}
-		arguments.WriteString(chunk.Function.Arguments)
-		var err error
-		merged.Extra, err = mergeExtraMaps(merged.Extra, chunk.Extra)
-		if err != nil {
-			return ToolCall{}, fmt.Errorf("concat tool call[%d] extra: %w", index, err)
-		}
-	}
-	merged.Function.Arguments = arguments.String()
-	return merged, nil
+	return out, nil
 }
 
 func mergeResponseMeta(target **ResponseMeta, incoming *ResponseMeta) {
@@ -606,37 +523,24 @@ func mergeResponseMeta(target **ResponseMeta, incoming *ResponseMeta) {
 		if (*target).Usage == nil {
 			(*target).Usage = &TokenUsage{}
 		}
-		mergeUsage((*target).Usage, incoming.Usage)
+		u, in := (*target).Usage, incoming.Usage
+		u.PromptTokens = max(u.PromptTokens, in.PromptTokens)
+		u.CompletionTokens = max(u.CompletionTokens, in.CompletionTokens)
+		u.TotalTokens = max(u.TotalTokens, in.TotalTokens)
+		u.PromptTokenDetails.CachedTokens = max(u.PromptTokenDetails.CachedTokens, in.PromptTokenDetails.CachedTokens)
+		u.PromptTokenDetails.CacheWriteTokens = max(u.PromptTokenDetails.CacheWriteTokens, in.PromptTokenDetails.CacheWriteTokens)
+		u.CompletionTokensDetails.ReasoningTokens = max(u.CompletionTokensDetails.ReasoningTokens, in.CompletionTokensDetails.ReasoningTokens)
 	}
 	if incoming.InputEstimate != nil {
-		estimate := *incoming.InputEstimate
-		(*target).InputEstimate = &estimate
+		(*target).InputEstimate = clonePtr(incoming.InputEstimate)
 	}
 	if incoming.LogProbs != nil {
 		if (*target).LogProbs == nil {
 			(*target).LogProbs = &LogProbs{}
 		}
-		copy := cloneResponseMeta(&ResponseMeta{LogProbs: incoming.LogProbs}).LogProbs
-		(*target).LogProbs.Content = append((*target).LogProbs.Content, copy.Content...)
+		cp := cloneResponseMeta(&ResponseMeta{LogProbs: incoming.LogProbs}).LogProbs
+		(*target).LogProbs.Content = append((*target).LogProbs.Content, cp.Content...)
 	}
-}
-
-func mergeUsage(target, incoming *TokenUsage) {
-	target.PromptTokens = max(target.PromptTokens, incoming.PromptTokens)
-	target.CompletionTokens = max(target.CompletionTokens, incoming.CompletionTokens)
-	target.TotalTokens = max(target.TotalTokens, incoming.TotalTokens)
-	target.PromptTokenDetails.CachedTokens = max(
-		target.PromptTokenDetails.CachedTokens,
-		incoming.PromptTokenDetails.CachedTokens,
-	)
-	target.PromptTokenDetails.CacheWriteTokens = max(
-		target.PromptTokenDetails.CacheWriteTokens,
-		incoming.PromptTokenDetails.CacheWriteTokens,
-	)
-	target.CompletionTokensDetails.ReasoningTokens = max(
-		target.CompletionTokensDetails.ReasoningTokens,
-		incoming.CompletionTokensDetails.ReasoningTokens,
-	)
 }
 
 func mergeExtraMaps(current, incoming map[string]any) (map[string]any, error) {
@@ -646,36 +550,36 @@ func mergeExtraMaps(current, incoming map[string]any) (map[string]any, error) {
 	if current == nil {
 		return CloneStringAnyMap(incoming), nil
 	}
-	result := CloneStringAnyMap(current)
-	for key, incomingValue := range incoming {
-		currentValue, exists := result[key]
-		if !exists {
-			result[key] = CloneAny(incomingValue)
+	out := CloneStringAnyMap(current)
+	for k, v := range incoming {
+		cur, ok := out[k]
+		if !ok {
+			out[k] = CloneAny(v)
 			continue
 		}
-		merged, err := mergeExtraValue(currentValue, incomingValue)
+		merged, err := mergeExtraValue(cur, v)
 		if err != nil {
-			return nil, fmt.Errorf("key %q: %w", key, err)
+			return nil, fmt.Errorf("key %q: %w", k, err)
 		}
-		result[key] = merged
+		out[k] = merged
 	}
-	return result, nil
+	return out, nil
 }
 
 func mergeExtraValue(current, incoming any) (any, error) {
-	if currentMap, ok := current.(map[string]any); ok {
-		incomingMap, compatible := incoming.(map[string]any)
-		if !compatible {
+	if cm, ok := current.(map[string]any); ok {
+		im, ok := incoming.(map[string]any)
+		if !ok {
 			return nil, fmt.Errorf("conflicting extra types %T and %T", current, incoming)
 		}
-		return mergeExtraMaps(currentMap, incomingMap)
+		return mergeExtraMaps(cm, im)
 	}
-	if currentString, ok := current.(string); ok {
-		incomingString, compatible := incoming.(string)
-		if !compatible {
+	if cs, ok := current.(string); ok {
+		is, ok := incoming.(string)
+		if !ok {
 			return nil, fmt.Errorf("conflicting extra types %T and %T", current, incoming)
 		}
-		return currentString + incomingString, nil
+		return cs + is, nil
 	}
 	if reflect.TypeOf(current) != reflect.TypeOf(incoming) {
 		return nil, fmt.Errorf("conflicting extra types %T and %T", current, incoming)
@@ -683,13 +587,10 @@ func mergeExtraValue(current, incoming any) (any, error) {
 	if reflect.DeepEqual(current, incoming) {
 		return CloneAny(incoming), nil
 	}
-	value := reflect.ValueOf(incoming)
-	if value.IsValid() {
-		switch value.Kind() {
-		case reflect.Bool,
-			reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
-			reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64,
-			reflect.Float32, reflect.Float64:
+	if v := reflect.ValueOf(incoming); v.IsValid() {
+		switch v.Kind() {
+		case reflect.Bool, reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+			reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Float32, reflect.Float64:
 			return CloneAny(incoming), nil
 		}
 	}

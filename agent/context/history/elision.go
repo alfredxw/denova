@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	agentschema "github.com/alfredxw/denova/agent/schema"
 )
@@ -13,18 +14,10 @@ const (
 	MaxElisionReplacements = 4096
 )
 
-// ElisionPolicy enables deterministic removal of stale, recoverable tool bodies
-// before semantic Compaction. Nil disables new elisions; committed projections
-// remain in force until Clear or canonical history replacement. Agent owns the
-// policy's journal, recovery and exact provider-request validation.
-// The newest two complete steps and a 30% context-window tail stay verbatim.
 type ElisionPolicy struct {
-	ContextWindowTokens int
-	ReservedTokens      int
-	// TriggerRatio defaults to .60. Hosts should keep it below their summary threshold.
-	TriggerRatio float64
-	// MinimumSavingsTokens defaults to max(256, 1% of the window), batching
-	// changes instead of invalidating the prompt cache for small savings.
+	ContextWindowTokens  int
+	ReservedTokens       int
+	TriggerRatio         float64
 	MinimumSavingsTokens int
 }
 
@@ -32,21 +25,20 @@ func NormalizeElisionPolicy(policy *ElisionPolicy) (*ElisionPolicy, error) {
 	if policy == nil {
 		return nil, nil
 	}
-	copy := *policy
-	if copy.TriggerRatio == 0 {
-		copy.TriggerRatio = .60
+	cp := *policy
+	if cp.TriggerRatio == 0 {
+		cp.TriggerRatio = .60
 	}
-	if copy.ContextWindowTokens <= 0 || copy.ReservedTokens < 0 || copy.MinimumSavingsTokens < 0 ||
-		!(copy.TriggerRatio > 0 && copy.TriggerRatio < 1) {
+	if cp.ContextWindowTokens <= 0 || cp.ReservedTokens < 0 || cp.MinimumSavingsTokens < 0 ||
+		!(cp.TriggerRatio > 0 && cp.TriggerRatio < 1) {
 		return nil, errors.New("Elision requires a positive context window, nonnegative reserves and savings, and a trigger ratio between zero and one")
 	}
-	if copy.MinimumSavingsTokens == 0 {
-		copy.MinimumSavingsTokens = max(256, copy.ContextWindowTokens/100)
+	if cp.MinimumSavingsTokens == 0 {
+		cp.MinimumSavingsTokens = max(256, cp.ContextWindowTokens/100)
 	}
-	return &copy, nil
+	return &cp, nil
 }
 
-// ElisionMetrics reports the last committed projection without exposing bodies.
 type ElisionMetrics struct {
 	TokensBefore              int `json:"tokens_before"`
 	TokensAfter               int `json:"tokens_after"`
@@ -54,10 +46,6 @@ type ElisionMetrics struct {
 	CacheExpectedPrefixTokens int `json:"cache_expected_prefix_tokens"`
 }
 
-// Only canonical coordinates are durable. Placeholders are rendered from the
-// original portable result using the record's schema version; host absolute
-// paths, source hashes, and copied result bodies never enter this recovery
-// record so artifact path rewrites on branch never invalidate elision.
 type ElisionReplacement struct {
 	MessageIndex int `json:"message_index"`
 }
@@ -79,22 +67,22 @@ func ElisionStateFrom(states map[string]json.RawMessage) (ElisionRecord, error) 
 	if err := json.Unmarshal(raw, &state); err != nil {
 		return state, fmt.Errorf("decode Elision state: %w", err)
 	}
-	clear, present, err := ClearStateFrom(states)
+	clearState, present, err := ClearStateFrom(states)
 	if err != nil {
 		return ElisionRecord{}, err
 	}
-	if present && state.ClearRevision < clear.Revision {
+	if present && state.ClearRevision < clearState.Revision {
 		return ElisionRecord{}, nil
 	}
 	if state.Version != 1 || state.Revision == 0 || len(state.Replacements) == 0 || len(state.Replacements) > MaxElisionReplacements {
 		return state, errors.New("durable Elision state is invalid")
 	}
-	previous := -1
-	for _, replacement := range state.Replacements {
-		if replacement.MessageIndex <= previous {
+	prev := -1
+	for _, rep := range state.Replacements {
+		if rep.MessageIndex <= prev {
 			return state, errors.New("durable Elision source coordinates are invalid")
 		}
-		previous = replacement.MessageIndex
+		prev = rep.MessageIndex
 	}
 	return state, nil
 }
@@ -105,37 +93,33 @@ func (state ElisionRecord) Project(messages []*agentschema.Message) ([]*agentsch
 
 func (state ElisionRecord) ProjectArchive(messages []*agentschema.Message, archive *HistoryArchive) ([]*agentschema.Message, error) {
 	projected := agentschema.CloneMessages(messages)
-	for _, replacement := range state.Replacements {
-		index := archive.Local(replacement.MessageIndex)
-		if index < 0 || index >= len(messages) || !archive.Contains(replacement.MessageIndex) {
+	for _, rep := range state.Replacements {
+		idx := archive.Local(rep.MessageIndex)
+		if idx < 0 || idx >= len(messages) || !archive.Contains(rep.MessageIndex) {
 			return nil, errors.New("Elision source is outside canonical history")
 		}
-		message := messages[index]
-		if message == nil || message.Role != agentschema.ToolRole {
-			return nil, fmt.Errorf("Elision target at message %d is not a tool result", index)
+		m := messages[idx]
+		if m == nil || m.Role != agentschema.ToolRole {
+			return nil, fmt.Errorf("Elision target at message %d is not a tool result", idx)
 		}
-		stub := ElisionPlaceholder(message)
+		stub := ElisionPlaceholder(m)
 		if stub == "" {
-			return nil, fmt.Errorf("Elision source is no longer recoverable at message %d", index)
+			return nil, fmt.Errorf("Elision source is no longer recoverable at message %d", idx)
 		}
-		projected[index].Content = stub
+		projected[idx].Content = stub
 	}
 	return projected, nil
 }
 
-// elisionForHistory drops projections whose raw coordinates are already inside
-// a Compaction replacement. The raw journal remains authoritative, so keeping
-// those coordinates in the diagnostic record is safe; filtering them here also
-// prevents an explicit Compaction removal from resurrecting an older placeholder.
 func ElisionForHistory(state ElisionRecord, compaction CompactionRecord, present bool) ElisionRecord {
 	if !present || compaction.ReplacementTo <= 0 || len(state.Replacements) == 0 {
 		return state
 	}
 	filtered := state
 	filtered.Replacements = make([]ElisionReplacement, 0, len(state.Replacements))
-	for _, replacement := range state.Replacements {
-		if replacement.MessageIndex >= compaction.ReplacementTo {
-			filtered.Replacements = append(filtered.Replacements, replacement)
+	for _, rep := range state.Replacements {
+		if rep.MessageIndex >= compaction.ReplacementTo {
+			filtered.Replacements = append(filtered.Replacements, rep)
 		}
 	}
 	if len(filtered.Replacements) == 0 {
@@ -154,4 +138,85 @@ func (archive *HistoryArchive) EffectiveHistoryMessages(messages []*agentschema.
 		return nil, err
 	}
 	return archive.EffectiveCompactionMessages(projected, compaction, present, summaryLimit)
+}
+
+func ElisionPlaceholder(m *agentschema.Message) string {
+	if m == nil || m.Role != agentschema.ToolRole || m.ToolResult == nil ||
+		len(m.Attachments) != 0 || len(m.MultiContent) != 0 || len(m.AssistantGenMultiContent) != 0 {
+		return ""
+	}
+	r := m.ToolResult
+	if r.Status != agentschema.ToolResultSuccess || r.SyntheticReason != "" ||
+		r.ResultRetention == agentschema.ToolResultProtected || r.ContextHints == nil ||
+		(r.ArtifactPersistence != nil && r.ArtifactPersistence.Attempted && !r.ArtifactPersistence.Complete) {
+		return ""
+	}
+	rec := r.ContextHints.Recovery
+	var instruction string
+	switch rec.Kind {
+	case agentschema.ToolResultRecoveryRead, agentschema.ToolResultRecoveryRefetch, agentschema.ToolResultRecoveryRerun:
+		if len(rec.Reference) == 0 || !completeElisionReference(rec.Reference) {
+			return ""
+		}
+		enc, err := json.Marshal(rec.Reference)
+		if err != nil {
+			return ""
+		}
+		action := "Read current content again with the original tool"
+		if rec.Kind == agentschema.ToolResultRecoveryRefetch {
+			action = "Fetch the source again with the original tool"
+		} else if rec.Kind == agentschema.ToolResultRecoveryRerun {
+			action = "Rerun the retained read-only tool invocation"
+		}
+		instruction = action + " and these arguments: " + string(enc) + ". The source may have changed since this observation."
+	case agentschema.ToolResultRecoveryArtifact:
+		for _, a := range r.Artifacts {
+			if a.ReadablePath != "" && a.ReadablePath == rec.ArtifactPath && a.Complete && a.ContentType != "" &&
+				(a.Purpose == agentschema.ToolArtifactPurposeCompleteModelOutput || a.Purpose == agentschema.ToolArtifactPurposeCompleteToolOutput) {
+				instruction = "Read the complete saved output at " + a.ReadablePath + ". Do not repeat the original operation to recover its output."
+				break
+			}
+		}
+		if instruction == "" {
+			return ""
+		}
+	default:
+		return ""
+	}
+	stub := "[Earlier tool output elided; status=success.] " + instruction
+	if r.ProtectedReceipt != nil {
+		enc, err := json.Marshal(r.ProtectedReceipt)
+		if err != nil {
+			return ""
+		}
+		stub += "\nOperation receipt: " + string(enc)
+	}
+	if len(stub) > 12*1024 {
+		return ""
+	}
+	return stub
+}
+
+func completeElisionReference(value any) bool {
+	switch v := value.(type) {
+	case string:
+		return !strings.Contains(v, agentschema.ToolResultHintRedactedValue) && !strings.Contains(v, agentschema.ToolResultHintTruncatedValue) &&
+			!strings.HasSuffix(strings.ToLower(strings.TrimSpace(v)), "...[truncated]")
+	case map[string]any:
+		for k, child := range v {
+			if !completeElisionReference(k) || !completeElisionReference(child) {
+				return false
+			}
+		}
+	case []any:
+		for _, child := range v {
+			if !completeElisionReference(child) {
+				return false
+			}
+		}
+	case nil, bool, json.Number, float64, int:
+	default:
+		return false
+	}
+	return true
 }

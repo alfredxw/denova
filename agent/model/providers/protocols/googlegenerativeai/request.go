@@ -20,11 +20,7 @@ func (model *ChatModel) request(input []*agentschema.Message, opts ...agentmodel
 		return nil, nil, err
 	}
 	common := agentmodel.GetCommonOptions(model.options, opts...)
-	tools := common.Tools
-	if common.ToolChoice != nil && len(common.AllowedToolNames) != 0 {
-		tools = filterTools(tools, common.AllowedToolNames)
-	}
-	requestTools, err := requestTools(tools)
+	requestTools, err := requestTools(providers.SelectTools(common))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -41,11 +37,7 @@ func (model *ChatModel) request(input []*agentschema.Message, opts ...agentmodel
 		value := *model.config.Temperature
 		config.Temperature = &value
 	}
-	maxTokens := model.config.MaxOutputTokens
-	if common.MaxTokens != nil {
-		maxTokens = common.MaxTokens
-	}
-	if maxTokens != nil {
+	if maxTokens := providers.EffectiveMaxOutputTokens(model.config.MaxOutputTokens, common.MaxTokens); maxTokens != nil {
 		config.MaxOutputTokens = int32(*maxTokens)
 	}
 	applyThinking(config, model.compatibility, model.config.ThinkingLevel)
@@ -342,20 +334,4 @@ func applyOutputFormat(config *genai.GenerateContentConfig, format *providers.Ou
 		config.ResponseJsonSchema = schema
 	}
 	return nil
-}
-
-func filterTools(tools []*agentschema.ToolInfo, names []string) []*agentschema.ToolInfo {
-	allowed := make(map[string]struct{}, len(names))
-	for _, name := range names {
-		allowed[name] = struct{}{}
-	}
-	result := make([]*agentschema.ToolInfo, 0, len(tools))
-	for _, tool := range tools {
-		if tool != nil {
-			if _, ok := allowed[tool.Name]; ok {
-				result = append(result, tool)
-			}
-		}
-	}
-	return result
 }

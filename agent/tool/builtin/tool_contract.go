@@ -1,14 +1,23 @@
+// Package builtin provides reusable built-in tools for Native Agent
+// Definitions: read, glob, grep, write, edit, bash/pwsh, script, todo, ask, and
+// task delegation.
 package builtin
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
+	"github.com/alfredxw/denova/agent"
 	agentschema "github.com/alfredxw/denova/agent/schema"
 	agenttool "github.com/alfredxw/denova/agent/tool"
+	"github.com/invopop/jsonschema"
 )
 
 const (
@@ -21,96 +30,60 @@ const (
 	maxConfiguredResultBytes = 64 * 1024 * 1024
 	maxConfiguredEntries     = 100_000
 	maxFilesystemScanEntries = 100_000
-	maxFilesystemIgnoreBytes = 1024 * 1024
-	maxFilesystemIgnoreRules = 10_000
 	maxMutationFileBytes     = 16 * 1024 * 1024
 	maxMutationEdits         = 256
 	resultTruncatedMarker    = "[filesystem result truncated at the configured safety limit; use pagination or narrow the path or pattern]"
 	processTruncatedMarker   = "[process output truncated; inspect a narrower command]"
 )
 
-// DefinitionOption customizes a general tool's runtime contract without
-// changing its model-visible Interface.
 type DefinitionOption func(*agenttool.ToolDescriptor)
 
-// WithCapability associates a product-defined authorization capability.
 func WithCapability(capability string) DefinitionOption {
-	return func(descriptor *agenttool.ToolDescriptor) { descriptor.Capability = capability }
+	return func(d *agenttool.ToolDescriptor) { d.Capability = capability }
 }
-
-// WithMaxResultBytes overrides the model-context result ceiling.
 func WithMaxResultBytes(limit int) DefinitionOption {
-	return func(descriptor *agenttool.ToolDescriptor) { descriptor.MaxResultBytes = limit }
+	return func(d *agenttool.ToolDescriptor) { d.MaxResultBytes = limit }
 }
-
-// WithPresentation selects the existing UI renderer for a composed tool.
 func WithPresentation(presentation agenttool.ToolPresentationKind) DefinitionOption {
-	return func(descriptor *agenttool.ToolDescriptor) {
-		descriptor.Presentation = agenttool.UniformToolPresentation(presentation)
-	}
+	return func(d *agenttool.ToolDescriptor) { d.Presentation = agenttool.UniformToolPresentation(presentation) }
 }
 
-// WithResultRecoveryKind declares the exact ordinary capability used to
-// reconstruct a successful result after context-pressure cleanup.
-func WithResultRecoveryKind(kind agentschema.ToolResultRecoveryKind) DefinitionOption {
-	return func(descriptor *agenttool.ToolDescriptor) { descriptor.ResultRecoveryKind = kind }
-}
-
-func applyDefinitionOptions(descriptor agenttool.ToolDescriptor, options []DefinitionOption) agenttool.ToolDescriptor {
-	for _, option := range options {
-		if option != nil {
-			option(&descriptor)
+func applyDefinitionOptions(d agenttool.ToolDescriptor, opts []DefinitionOption) agenttool.ToolDescriptor {
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&d)
 		}
 	}
-	return descriptor
+	return d
 }
 
 func readDescriptor(options ...DefinitionOption) agenttool.ToolDescriptor {
 	return applyDefinitionOptions(agenttool.ToolDescriptor{
-		Source:             agenttool.ToolSourceRead,
-		Execution:          agenttool.ToolExecutionParallelRead,
-		MutationScope:      agenttool.ToolMutationNone,
-		PostCheck:          agenttool.ToolPostCheckNone,
-		Recovery:           agenttool.ToolRecoveryReadOnly,
-		ResultRecoveryKind: agentschema.ToolResultRecoveryRead,
-		ResultProjection:   agentschema.ToolResultBoundedModelContext,
-		ResultRetention:    agentschema.ToolResultDeferred,
-		Steering:           agenttool.SteeringFinishCurrent,
-		MaxResultBytes:     defaultResultBytes,
+		Source: agenttool.ToolSourceRead, Execution: agenttool.ToolExecutionParallelRead,
+		MutationScope: agenttool.ToolMutationNone, PostCheck: agenttool.ToolPostCheckNone,
+		Recovery: agenttool.ToolRecoveryReadOnly, ResultRecoveryKind: agentschema.ToolResultRecoveryRead,
+		ResultProjection: agentschema.ToolResultBoundedModelContext, ResultRetention: agentschema.ToolResultDeferred,
+		Steering: agenttool.SteeringFinishCurrent, MaxResultBytes: defaultResultBytes,
 	}, options)
 }
 
 func writeDescriptor(options ...DefinitionOption) agenttool.ToolDescriptor {
 	return applyDefinitionOptions(agenttool.ToolDescriptor{
-		Source:           agenttool.ToolSourceWrite,
-		Execution:        agenttool.ToolExecutionWorkspaceExclusive,
-		MutationScope:    agenttool.ToolMutationWorkspace,
-		PostCheck:        agenttool.ToolPostCheckWorkspaceChange,
-		Recovery:         agenttool.ToolRecoveryReconcilable,
-		ResultProjection: agentschema.ToolResultBoundedModelContext,
-		ResultRetention:  agentschema.ToolResultProtected,
-		Steering:         agenttool.SteeringFinishCurrent,
-		MaxResultBytes:   defaultResultBytes,
-		Presentation:     agenttool.UniformToolPresentation(agenttool.ToolPresentationFile),
+		Source: agenttool.ToolSourceWrite, Execution: agenttool.ToolExecutionWorkspaceExclusive,
+		MutationScope: agenttool.ToolMutationWorkspace, PostCheck: agenttool.ToolPostCheckWorkspaceChange,
+		Recovery: agenttool.ToolRecoveryReconcilable, ResultProjection: agentschema.ToolResultBoundedModelContext,
+		ResultRetention: agentschema.ToolResultProtected, Steering: agenttool.SteeringFinishCurrent,
+		MaxResultBytes: defaultResultBytes, Presentation: agenttool.UniformToolPresentation(agenttool.ToolPresentationFile),
 	}, options)
 }
 
 func shellDescriptor(options ...DefinitionOption) agenttool.ToolDescriptor {
 	return applyDefinitionOptions(agenttool.ToolDescriptor{
-		Source:    agenttool.ToolSourceShell,
-		Execution: agenttool.ToolExecutionWorkspaceExclusive,
-		// A workspace cwd is not an OS sandbox: a command can change host state,
-		// access the network, and spawn descendants outside the workspace. Keep
-		// the workspace-exclusive execution lane for editor coordination, but do
-		// not misrepresent the command's mutation boundary or recovery receipt.
-		MutationScope:    agenttool.ToolMutationExternal,
-		PostCheck:        agenttool.ToolPostCheckExternalReceipt,
-		Recovery:         agenttool.ToolRecoveryNonIdempotent,
-		ResultProjection: agentschema.ToolResultBoundedModelContext,
-		ResultRetention:  agentschema.ToolResultProtected,
-		Steering:         agenttool.SteeringFinishCurrent,
-		MaxResultBytes:   defaultResultBytes,
-		Presentation:     agenttool.UniformToolPresentation(agenttool.ToolPresentationTerminal),
+		Source: agenttool.ToolSourceShell, Execution: agenttool.ToolExecutionWorkspaceExclusive,
+		MutationScope: agenttool.ToolMutationExternal, PostCheck: agenttool.ToolPostCheckExternalReceipt,
+		Recovery: agenttool.ToolRecoveryNonIdempotent, ResultProjection: agentschema.ToolResultBoundedModelContext,
+		ResultRetention: agentschema.ToolResultProtected, Steering: agenttool.SteeringFinishCurrent,
+		MaxResultBytes: defaultResultBytes, Presentation: agenttool.UniformToolPresentation(agenttool.ToolPresentationTerminal),
 	}, options)
 }
 
@@ -124,19 +97,39 @@ func normalizeAndDecode[T any](arguments string) (T, error) {
 	if err != nil {
 		return input, err
 	}
-	if err := json.Unmarshal([]byte(normalized), &input); err != nil {
-		return input, err
-	}
-	return input, nil
+	return input, json.Unmarshal([]byte(normalized), &input)
 }
 
-// JSONResult constructs a successful bounded structured Tool result.
 func JSONResult(value any) (agentschema.ToolResult, error) {
 	encoded, err := json.Marshal(value)
 	if err != nil {
 		return agentschema.ToolResult{}, fmt.Errorf("encode tool result: %w", err)
 	}
 	return agentschema.TextToolResult(string(encoded)), nil
+}
+
+// fitToolResultBudget finds the largest count in [0, total] whose built ToolResult
+// fits both ModelContent and Details within maxResultBytes.
+func fitToolResultBudget(total, maxResultBytes int, build func(int) (agentschema.ToolResult, error)) (agentschema.ToolResult, int, error) {
+	full, err := build(total)
+	if err != nil || (len(full.ModelContent) <= maxResultBytes && len(full.Details) <= maxResultBytes) {
+		return full, total, err
+	}
+	low, high, bestCount := 0, total-1, -1
+	var best agentschema.ToolResult
+	for low <= high {
+		mid := low + (high-low)/2
+		cand, err := build(mid)
+		if err != nil {
+			return agentschema.ToolResult{}, -1, err
+		}
+		if len(cand.ModelContent) <= maxResultBytes && len(cand.Details) <= maxResultBytes {
+			best, bestCount, low = cand, mid, mid+1
+		} else {
+			high = mid - 1
+		}
+	}
+	return best, bestCount, nil
 }
 
 func lineNumbers(content string, start int) string {
@@ -147,22 +140,22 @@ func lineNumbers(content string, start int) string {
 	if lines[len(lines)-1] == "" {
 		lines = lines[:len(lines)-1]
 	}
-	var result strings.Builder
-	for index, line := range lines {
-		fmt.Fprintf(&result, "%d\t%s", start+index, line)
-		if index < len(lines)-1 || strings.HasSuffix(content, "\n") {
-			result.WriteByte('\n')
+	var b strings.Builder
+	for i, line := range lines {
+		fmt.Fprintf(&b, "%d\t%s", start+i, line)
+		if i < len(lines)-1 || strings.HasSuffix(content, "\n") {
+			b.WriteByte('\n')
 		}
 	}
-	return result.String()
+	return b.String()
 }
 
 func boundedString(content string, limit int) string {
 	if len(content) <= limit {
 		return content
 	}
-	truncated, _ := truncateUTF8WithMarker(content, "\n"+resultTruncatedMarker, limit)
-	return truncated
+	out, _ := truncateUTF8WithMarker(content, "\n"+resultTruncatedMarker, limit)
+	return out
 }
 
 func truncateUTF8(content string, limit int) string {
@@ -189,9 +182,7 @@ func truncateUTF8WithMarker(content, marker string, limit int) (string, bool) {
 	if len(marker) >= limit {
 		return truncateUTF8(marker, limit), true
 	}
-	prefixLimit := limit - len(marker)
-	prefix := truncateUTF8(content, prefixLimit)
-	return prefix + marker, true
+	return truncateUTF8(content, limit-len(marker)) + marker, true
 }
 
 func contextError(ctx context.Context) error {
@@ -199,4 +190,108 @@ func contextError(ctx context.Context) error {
 		return nil
 	}
 	return ctx.Err()
+}
+
+// --- Lazy toolset definition & schema helpers ---
+
+type definitionToolset struct {
+	build   func(context.Context) (agenttool.Toolset, error)
+	once    sync.Once
+	toolset agenttool.Toolset
+	err     error
+}
+
+func defineToolset(build func(context.Context) (agenttool.Toolset, error)) agenttool.Toolset {
+	return &definitionToolset{build: build}
+}
+
+func (d *definitionToolset) InitializeDefinition(ctx context.Context) error {
+	if d == nil {
+		return errors.New("toolset Definition is nil")
+	}
+	d.once.Do(func() {
+		if d.build == nil {
+			d.err = errors.New("toolset Definition builder is nil")
+			return
+		}
+		if d.toolset, d.err = d.build(ctx); d.err == nil && d.toolset == nil {
+			d.err = errors.New("toolset Definition returned nil")
+		}
+	})
+	return d.err
+}
+
+func (d *definitionToolset) Identity() agentschema.CapabilityIdentity {
+	if err := d.InitializeDefinition(context.Background()); err != nil {
+		return agentschema.CapabilityIdentity{}
+	}
+	return d.toolset.Identity()
+}
+
+func (d *definitionToolset) PrepareTools(ctx context.Context, req agenttool.ToolRequest) ([]agenttool.ToolDefinition, error) {
+	if err := d.InitializeDefinition(ctx); err != nil {
+		return nil, err
+	}
+	return d.toolset.PrepareTools(ctx, req)
+}
+
+var (
+	_ agent.DefinitionInitializer = (*definitionToolset)(nil)
+	_ agenttool.Toolset           = (*definitionToolset)(nil)
+)
+
+func validateAdapterIdentity(name string, id agentschema.CapabilityIdentity) error {
+	if strings.TrimSpace(id.Kind) == "" || id.Version == 0 {
+		return fmt.Errorf("%s requires a stable Identity", name)
+	}
+	return nil
+}
+
+func toolsetIdentity(kind string, cfg any) agentschema.CapabilityIdentity {
+	enc, err := json.Marshal(cfg)
+	if err != nil {
+		return agentschema.CapabilityIdentity{}
+	}
+	h := sha256.Sum256(enc)
+	return agentschema.CapabilityIdentity{Kind: kind, Version: 1, ConfigHash: hex.EncodeToString(h[:])}
+}
+
+func (ws *LocalWorkspace) Identity() agentschema.CapabilityIdentity {
+	if ws == nil {
+		return agentschema.CapabilityIdentity{}
+	}
+	return toolsetIdentity("tools.workspace.local", struct {
+		Contract          int
+		Root              string
+		RipgrepExecutable string
+		Limits            WorkspaceLimits
+	}{2, ws.Root(), ws.ripgrepExecutable, ws.Limits()})
+}
+
+func reflectedToolSchema[T any]() (*jsonschema.Schema, error) {
+	p, err := agenttool.GoStruct2ParamsOneOf[T]()
+	if err != nil {
+		return nil, err
+	}
+	return p.ToJSONSchema()
+}
+
+func newSchemaTool[T, D any](name, desc string, schema *jsonschema.Schema, invoke agenttool.InvokeFunc[T, D]) (agenttool.Tool, error) {
+	if schema == nil {
+		return nil, fmt.Errorf("build %s tool: schema is nil", name)
+	}
+	return agenttool.NewTool(&agentschema.ToolInfo{Name: name, Desc: desc, ParamsOneOf: agentschema.NewParamsOneOfByJSONSchema(schema)}, invoke), nil
+}
+
+func batchToolSchema[T any](field string) (*jsonschema.Schema, error) {
+	s, err := reflectedToolSchema[T]()
+	if err != nil {
+		return nil, err
+	}
+	arr, ok := s.Properties.Get(field)
+	if !ok || arr.Items == nil {
+		return nil, fmt.Errorf("batch field %q has no item schema", field)
+	}
+	arr.Items.Comments = "agent:independent-batch-item"
+	return s, nil
 }

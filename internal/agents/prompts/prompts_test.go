@@ -218,7 +218,7 @@ func TestModelFacingSourceRejectsBilingualSplitLiterals(t *testing.T) {
 	}
 	repoRoot := filepath.Clean(filepath.Join(filepath.Dir(currentFile), "..", "..", ".."))
 	paths := []string{
-		"agent/tool/permission", "agent/engine/permission.go", "internal/agents/prompts",
+		"agent/tool/permission", "agent/engine", "internal/agents/prompts",
 		"internal/agents/chat/request.go",
 		"internal/agents/agentprofile", "internal/agents/conversation", "internal/agents/context",
 		"internal/agents/toolruntime", "internal/agents/tools", "internal/agents/configresource",

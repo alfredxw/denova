@@ -20,18 +20,17 @@ const (
 	PermissionAllow PermissionDecisionKind = "allow"
 	PermissionAsk   PermissionDecisionKind = "ask"
 	PermissionBlock PermissionDecisionKind = "deny"
+
+	permissionDetailsMaxBytes = 16 << 10
 )
 
 type PermissionRequest struct {
-	Session    agentschema.SessionView
-	Run        agentschema.RunView
-	CallID     string
-	Tool       string
-	Arguments  json.RawMessage
-	Descriptor agenttool.ToolDescriptor
-	// Attachments are the application-owned file copies visible in the active
-	// model transcript. Hosts may treat their exact paths as user-authorized
-	// input without granting access to the surrounding user-data directory.
+	Session     agentschema.SessionView
+	Run         agentschema.RunView
+	CallID      string
+	Tool        string
+	Arguments   json.RawMessage
+	Descriptor  agenttool.ToolDescriptor
 	Attachments []agentschema.Attachment
 }
 
@@ -41,9 +40,6 @@ type PermissionDecision struct {
 	Details PermissionDetails
 }
 
-// PermissionDetails is policy-owned audit and presentation metadata. Agent
-// supplies the exact tool, call, canonical arguments, and argument hash so a
-// host never needs to reconstruct authorization evidence from product state.
 type PermissionDetails struct {
 	Mode               string `json:"mode,omitempty"`
 	Command            string `json:"command,omitempty"`
@@ -70,8 +66,6 @@ type PermissionResolvedDecision struct {
 type PermissionPolicy interface {
 	Identity() agentschema.CapabilityIdentity
 	Evaluate(context.Context, PermissionRequest) (PermissionDecision, error)
-	// Resolve must persist a remembered rule before returning success. Agent
-	// commits InteractionResolved only after this method completes.
 	Resolve(context.Context, PermissionResolveRequest) (PermissionResolvedDecision, error)
 }
 
@@ -81,22 +75,22 @@ func (SafeDefaultPermissionPolicy) Identity() agentschema.CapabilityIdentity {
 	return agentschema.CapabilityIdentity{Kind: "permission.safe_default", Version: 1}
 }
 
-func (SafeDefaultPermissionPolicy) Evaluate(_ context.Context, request PermissionRequest) (PermissionDecision, error) {
-	if request.Descriptor.MutationScope == agenttool.ToolMutationNone && request.Descriptor.Source != agenttool.ToolSourceShell ||
-		request.Descriptor.MutationScope == agenttool.ToolMutationSession && request.Descriptor.Recovery == agenttool.ToolRecoveryIdempotent {
+func (SafeDefaultPermissionPolicy) Evaluate(_ context.Context, req PermissionRequest) (PermissionDecision, error) {
+	if req.Descriptor.MutationScope == agenttool.ToolMutationNone && req.Descriptor.Source != agenttool.ToolSourceShell ||
+		req.Descriptor.MutationScope == agenttool.ToolMutationSession && req.Descriptor.Recovery == agenttool.ToolRecoveryIdempotent {
 		return PermissionDecision{Kind: PermissionAllow}, nil
 	}
 	return PermissionDecision{
 		Kind: PermissionAsk,
 		Reason: agentinteraction.LocalizedText{
-			Chinese: fmt.Sprintf("工具 %s 将访问或修改受保护资源。", request.Tool),
-			English: fmt.Sprintf("Tool %s will access or modify protected resources.", request.Tool),
+			Chinese: fmt.Sprintf("工具 %s 将访问或修改受保护资源。", req.Tool),
+			English: fmt.Sprintf("Tool %s will access or modify protected resources.", req.Tool),
 		},
 	}, nil
 }
 
-func (SafeDefaultPermissionPolicy) Resolve(_ context.Context, request PermissionResolveRequest) (PermissionResolvedDecision, error) {
-	switch request.Resolution.Permission {
+func (SafeDefaultPermissionPolicy) Resolve(_ context.Context, req PermissionResolveRequest) (PermissionResolvedDecision, error) {
+	switch req.Resolution.Permission {
 	case agentinteraction.PermissionAllowOnce:
 		return PermissionResolvedDecision{Allowed: true}, nil
 	case agentinteraction.PermissionDeny:
@@ -108,6 +102,19 @@ func (SafeDefaultPermissionPolicy) Resolve(_ context.Context, request Permission
 	}
 }
 
+type fullAccessPolicy struct{}
+
+func FullAccess() PermissionPolicy { return fullAccessPolicy{} }
+func (fullAccessPolicy) Identity() agentschema.CapabilityIdentity {
+	return agentschema.CapabilityIdentity{Kind: "permission.full_access", Version: 1}
+}
+func (fullAccessPolicy) Evaluate(context.Context, PermissionRequest) (PermissionDecision, error) {
+	return PermissionDecision{Kind: PermissionAllow}, nil
+}
+func (fullAccessPolicy) Resolve(context.Context, PermissionResolveRequest) (PermissionResolvedDecision, error) {
+	return PermissionResolvedDecision{Allowed: true}, nil
+}
+
 func EffectivePermissionPolicy(policy PermissionPolicy) PermissionPolicy {
 	if policy == nil {
 		return SafeDefaultPermissionPolicy{}
@@ -115,72 +122,55 @@ func EffectivePermissionPolicy(policy PermissionPolicy) PermissionPolicy {
 	return policy
 }
 
-const permissionDetailsMaxBytes = 16 << 10
-
-func PermissionPresentation(request PermissionRequest, decision PermissionDecision) agentinteraction.PermissionPresentation {
-	details := decision.Details
-	if strings.TrimSpace(details.Mode) == "" {
-		details.Mode = "custom"
+func PermissionPresentation(req PermissionRequest, dec PermissionDecision) agentinteraction.PermissionPresentation {
+	d := dec.Details
+	if strings.TrimSpace(d.Mode) == "" {
+		d.Mode = "custom"
 	}
-	if strings.TrimSpace(details.Risk) == "" {
-		details.Risk = "high"
+	if strings.TrimSpace(d.Risk) == "" {
+		d.Risk = "high"
 	}
-	if strings.TrimSpace(details.RuleID) == "" {
-		details.RuleID = "permission_required"
+	if strings.TrimSpace(d.RuleID) == "" {
+		d.RuleID = "permission_required"
 	}
-	if strings.TrimSpace(details.Command) == "" && strings.TrimSpace(details.Details) == "" {
-		details.Details = truncatePermissionDetails(string(request.Arguments))
+	if strings.TrimSpace(d.Command) == "" && strings.TrimSpace(d.Details) == "" {
+		d.Details = truncatePermissionDetails(string(req.Arguments))
 	}
-	digest := sha256.Sum256(request.Arguments)
-	return agentinteraction.PermissionPresentation{
-		Tool: request.Tool, CallID: request.CallID,
-		Arguments: append(json.RawMessage(nil), request.Arguments...), Reason: decision.Reason,
-		Mode: details.Mode, Command: details.Command, Details: details.Details, Cwd: details.Cwd,
-		Risk: details.Risk, RuleID: details.RuleID, ArgsHash: fmt.Sprintf("%x", digest[:]),
-		CanRemember: details.CanRemember, RuleMatcherVersion: details.RuleMatcherVersion,
-		RuleMatchKey: details.RuleMatchKey, RuleDisplayPattern: details.RuleDisplayPattern,
-		Options: permissionOptions(details.CanRemember),
-	}
-}
-
-func truncatePermissionDetails(value string) string {
-	value = strings.TrimSpace(strings.ToValidUTF8(value, "\uFFFD"))
-	if len(value) <= permissionDetailsMaxBytes {
-		return value
-	}
-	const marker = "\n… [details truncated]"
-	value = value[:permissionDetailsMaxBytes-len(marker)]
-	for len(value) > 0 && !utf8.ValidString(value) {
-		value = value[:len(value)-1]
-	}
-	return value + marker
-}
-
-func permissionOptions(canRemember bool) []agentinteraction.PermissionOption {
-	options := []agentinteraction.PermissionOption{{
-		Value: string(agentinteraction.PermissionAllowOnce),
-		Label: agentinteraction.LocalizedText{Chinese: "仅允许这一次", English: "Allow once"},
-		Description: agentinteraction.LocalizedText{
-			Chinese: "仅执行当前调用，不保存权限规则。",
-			English: "Execute only this call without saving a permission rule.",
-		},
+	digest := sha256.Sum256(req.Arguments)
+	opts := []agentinteraction.PermissionOption{{
+		Value:       string(agentinteraction.PermissionAllowOnce),
+		Label:       agentinteraction.LocalizedText{Chinese: "仅允许这一次", English: "Allow once"},
+		Description: agentinteraction.LocalizedText{Chinese: "仅执行当前调用，不保存权限规则。", English: "Execute only this call without saving a permission rule."},
 	}}
-	if canRemember {
-		options = append(options, agentinteraction.PermissionOption{
-			Value: string(agentinteraction.PermissionRemember),
-			Label: agentinteraction.LocalizedText{Chinese: "在当前工作区始终允许", English: "Always allow here"},
-			Description: agentinteraction.LocalizedText{
-				Chinese: "保存当前展示的命令匹配规则。",
-				English: "Save the displayed command matching rule for this workspace.",
-			},
+	if d.CanRemember {
+		opts = append(opts, agentinteraction.PermissionOption{
+			Value:       string(agentinteraction.PermissionRemember),
+			Label:       agentinteraction.LocalizedText{Chinese: "在当前工作区始终允许", English: "Always allow here"},
+			Description: agentinteraction.LocalizedText{Chinese: "保存当前展示的命令匹配规则。", English: "Save the displayed command matching rule for this workspace."},
 		})
 	}
-	return append(options, agentinteraction.PermissionOption{
-		Value: string(agentinteraction.PermissionDeny),
-		Label: agentinteraction.LocalizedText{Chinese: "拒绝", English: "Deny"},
-		Description: agentinteraction.LocalizedText{
-			Chinese: "阻止这次调用，让 Agent 选择其他方案。",
-			English: "Block this call and let the Agent choose another approach.",
-		},
+	opts = append(opts, agentinteraction.PermissionOption{
+		Value:       string(agentinteraction.PermissionDeny),
+		Label:       agentinteraction.LocalizedText{Chinese: "拒绝", English: "Deny"},
+		Description: agentinteraction.LocalizedText{Chinese: "阻止这次调用，让 Agent 选择其他方案。", English: "Block this call and let the Agent choose another approach."},
 	})
+	return agentinteraction.PermissionPresentation{
+		Tool: req.Tool, CallID: req.CallID, Arguments: append(json.RawMessage(nil), req.Arguments...), Reason: dec.Reason,
+		Mode: d.Mode, Command: d.Command, Details: d.Details, Cwd: d.Cwd, Risk: d.Risk, RuleID: d.RuleID,
+		ArgsHash: fmt.Sprintf("%x", digest[:]), CanRemember: d.CanRemember,
+		RuleMatcherVersion: d.RuleMatcherVersion, RuleMatchKey: d.RuleMatchKey, RuleDisplayPattern: d.RuleDisplayPattern, Options: opts,
+	}
+}
+
+func truncatePermissionDetails(v string) string {
+	v = strings.TrimSpace(strings.ToValidUTF8(v, "\uFFFD"))
+	if len(v) <= permissionDetailsMaxBytes {
+		return v
+	}
+	const marker = "\n… [details truncated]"
+	v = v[:permissionDetailsMaxBytes-len(marker)]
+	for len(v) > 0 && !utf8.ValidString(v) {
+		v = v[:len(v)-1]
+	}
+	return v + marker
 }

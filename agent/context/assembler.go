@@ -12,21 +12,12 @@ import (
 )
 
 const (
-	// Content-byte defaults are intentionally above 128 KiB. Applications may
-	// lower or raise them, but an unset budget must not silently squeeze ordinary
-	// context into a small implicit limit.
 	DefaultMaxFragmentBytes      = 256 * 1024
 	DefaultMaxTotalBytes         = 4 * 1024 * 1024
 	DefaultMaxFragments          = 256
 	DefaultMaxMetadataFieldBytes = 4 * 1024
 )
 
-// Budget is the hard context boundary enforced by Assembler. MaxFragmentBytes
-// limits each content body, while MaxTotalBytes rejects a set of fragments whose
-// complete rendered form is too large; it never chooses fragments to truncate by
-// arrival order. The existing transcript is not charged to this injection safety
-// ceiling. MaxMetadataFieldBytes is applied independently to every
-// caller-controlled metadata string.
 type Budget struct {
 	MaxFragmentBytes      int `json:"max_fragment_bytes"`
 	MaxTotalBytes         int `json:"max_total_bytes"`
@@ -36,35 +27,28 @@ type Budget struct {
 
 func DefaultBudget() Budget {
 	return Budget{
-		MaxFragmentBytes:      DefaultMaxFragmentBytes,
-		MaxTotalBytes:         DefaultMaxTotalBytes,
-		MaxFragments:          DefaultMaxFragments,
-		MaxMetadataFieldBytes: DefaultMaxMetadataFieldBytes,
+		MaxFragmentBytes: DefaultMaxFragmentBytes, MaxTotalBytes: DefaultMaxTotalBytes,
+		MaxFragments: DefaultMaxFragments, MaxMetadataFieldBytes: DefaultMaxMetadataFieldBytes,
 	}
 }
 
 func (b Budget) normalized() Budget {
-	defaults := DefaultBudget()
+	d := DefaultBudget()
 	if b.MaxFragmentBytes <= 0 {
-		b.MaxFragmentBytes = defaults.MaxFragmentBytes
+		b.MaxFragmentBytes = d.MaxFragmentBytes
 	}
 	if b.MaxTotalBytes <= 0 {
-		b.MaxTotalBytes = defaults.MaxTotalBytes
+		b.MaxTotalBytes = d.MaxTotalBytes
 	}
 	if b.MaxFragments <= 0 {
-		b.MaxFragments = defaults.MaxFragments
+		b.MaxFragments = d.MaxFragments
 	}
 	if b.MaxMetadataFieldBytes <= 0 {
-		b.MaxMetadataFieldBytes = defaults.MaxMetadataFieldBytes
+		b.MaxMetadataFieldBytes = d.MaxMetadataFieldBytes
 	}
 	return b
 }
 
-// Fragment is one independently auditable context injection. Model-visible
-// fragments must carry Source, Purpose, Placement, Limit, and Hash after
-// assembly. Raw transcript, thinking, display events, and raw tool output are
-// deliberately not represented by this type unless a caller explicitly
-// projects them into a bounded fragment.
 type Fragment struct {
 	ID        string                       `json:"id,omitempty"`
 	StateID   string                       `json:"state_id,omitempty"`
@@ -82,49 +66,41 @@ type Fragment struct {
 }
 
 type AssembleRequest struct {
-	// Final-user fragments target the latest user request, preserving any
-	// following tool exchange, context-state update, or task completion.
 	Messages     []*agentschema.Message
 	Fragments    []Fragment
 	PreviewChars int
 }
 
-// Assembler is the single model-context placement and budget Module.
 type Assembler struct {
 	budget   Budget
 	renderer Renderer
 }
 
-// Option configures context presentation without weakening the assembler's
-// provenance and hard-budget guarantees.
 type Option func(*Assembler)
 
-// WithRenderer replaces the neutral prompt renderer. A nil renderer is
-// ignored and the provider-neutral DefaultRenderer remains active.
 func WithRenderer(renderer Renderer) Option {
-	return func(assembler *Assembler) {
+	return func(a *Assembler) {
 		if renderer != nil {
-			assembler.renderer = renderer
+			a.renderer = renderer
 		}
 	}
 }
 
 func NewAssembler(budget Budget, options ...Option) *Assembler {
-	assembler := &Assembler{budget: budget.normalized(), renderer: DefaultRenderer{}}
-	for _, option := range options {
-		if option != nil {
-			option(assembler)
+	a := &Assembler{budget: budget.normalized(), renderer: DefaultRenderer{}}
+	for _, opt := range options {
+		if opt != nil {
+			opt(a)
 		}
 	}
-	return assembler
+	return a
 }
 
 func (a *Assembler) Assemble(ctx stdcontext.Context, req AssembleRequest) (Result, error) {
 	if err := ctx.Err(); err != nil {
 		return Result{}, err
 	}
-	budget := DefaultBudget()
-	renderer := Renderer(DefaultRenderer{})
+	budget, renderer := DefaultBudget(), Renderer(DefaultRenderer{})
 	if a != nil {
 		budget = a.budget.normalized()
 		if a.renderer != nil {
@@ -138,25 +114,24 @@ func (a *Assembler) Assemble(ctx stdcontext.Context, req AssembleRequest) (Resul
 	if len(req.Fragments) > budget.MaxFragments {
 		return Result{}, fmt.Errorf("context fragment count %d exceeds limit %d", len(req.Fragments), budget.MaxFragments)
 	}
-	requestedFragments := append([]Fragment(nil), req.Fragments...)
-	messages := cloneMessages(req.Messages)
-	fragments := make([]Fragment, 0, len(requestedFragments))
-	leading := make([]Fragment, 0, len(requestedFragments))
-	finalUser := make([]Fragment, 0, len(requestedFragments))
-	ledger := make([]LedgerPart, 0, len(requestedFragments))
-	analysis := make([]AnalysisPart, 0, len(requestedFragments))
-	injectedBytes := 0
-	finalUserIndex := -1
-	for index := len(messages) - 1; index >= 0; index-- {
-		message := messages[index]
-		if message != nil && message.Role == agentschema.User && !IsContextStateMessage(message) && message.TaskCompletion == nil && !agentschema.IsAgentContinuationMessage(message) {
-			finalUserIndex = index
+	messages := agentschema.CloneMessages(req.Messages)
+	finalUserIdx := -1
+	for i := len(messages) - 1; i >= 0; i-- {
+		if m := messages[i]; m != nil && m.Role == agentschema.User && !IsContextStateMessage(m) && m.TaskCompletion == nil && !agentschema.IsAgentContinuationMessage(m) {
+			finalUserIdx = i
 			break
 		}
 	}
-
-	for _, fragment := range requestedFragments {
-		resolved, err := resolveFragment(fragment, budget, finalUserIndex >= 0)
+	var (
+		fragments     = make([]Fragment, 0, len(req.Fragments))
+		leading       = make([]Fragment, 0, len(req.Fragments))
+		finalUser     = make([]Fragment, 0, len(req.Fragments))
+		ledger        = make([]LedgerPart, 0, len(req.Fragments))
+		analysis      = make([]AnalysisPart, 0, len(req.Fragments))
+		injectedBytes int
+	)
+	for _, f := range req.Fragments {
+		resolved, err := resolveFragment(f, budget, finalUserIdx >= 0)
 		if err != nil {
 			return Result{}, err
 		}
@@ -164,10 +139,8 @@ func (a *Assembler) Assemble(ctx stdcontext.Context, req AssembleRequest) (Resul
 		if resolved.Included && resolved.Placement != PlacementAuditOnly && resolved.Content != "" {
 			renderedBytes = renderedFragmentBytes(renderer, resolved, finalUser)
 			if renderedBytes > budget.MaxTotalBytes-injectedBytes {
-				return Result{}, fmt.Errorf(
-					"context injected bytes exceed limit: source=%s required=%d remaining=%d limit=%d",
-					resolved.Source, renderedBytes, max(0, budget.MaxTotalBytes-injectedBytes), budget.MaxTotalBytes,
-				)
+				return Result{}, fmt.Errorf("context injected bytes exceed limit: source=%s required=%d remaining=%d limit=%d",
+					resolved.Source, renderedBytes, max(0, budget.MaxTotalBytes-injectedBytes), budget.MaxTotalBytes)
 			}
 		}
 		resolved = boundFragmentMetadata(resolved, budget.MaxMetadataFieldBytes)
@@ -175,125 +148,100 @@ func (a *Assembler) Assemble(ctx stdcontext.Context, req AssembleRequest) (Resul
 		fragments = append(fragments, resolved)
 		ledger = append(ledger, ledgerPartForFragment(resolved, previewChars, budget.MaxMetadataFieldBytes))
 		if resolved.Included {
-			analysis = append(analysis, analysisPartForFragment(len(analysis)+1, resolved))
+			analysis = append(analysis, AnalysisPart{
+				ID: fmt.Sprintf("source_%d", len(analysis)+1), Source: resolved.Source, Title: resolved.Title,
+				Role: string(agentschema.User), Content: resolved.Content, Note: resolved.Note,
+				Bytes: len(resolved.Content), Chars: utf8.RuneCountInString(resolved.Content),
+			})
 		}
 		if !resolved.Included || resolved.Placement == PlacementAuditOnly || resolved.Content == "" {
 			continue
 		}
 		injectedBytes += renderedBytes
-		switch resolved.Placement {
-		case PlacementLeadingMessage:
+		if resolved.Placement == PlacementLeadingMessage {
 			leading = append(leading, resolved)
-		case PlacementFinalUserPrefix:
+		} else if resolved.Placement == PlacementFinalUserPrefix {
 			finalUser = append(finalUser, resolved)
 		}
 	}
-
 	if len(leading) > 0 {
-		leadingMessages := make([]*agentschema.Message, 0, len(leading))
-		for _, fragment := range leading {
-			message := agentschema.UserMessage(renderer.RenderLeading(fragment))
-			message.Extra = map[string]any{MessageExtraPlacement: string(PlacementLeadingMessage)}
-			leadingMessages = append(leadingMessages, message)
+		prefix := make([]*agentschema.Message, len(leading))
+		for i, f := range leading {
+			m := agentschema.UserMessage(renderer.RenderLeading(f))
+			m.Extra = map[string]any{MessageExtraPlacement: string(PlacementLeadingMessage)}
+			prefix[i] = m
 		}
-		messages = append(leadingMessages, messages...)
-		if finalUserIndex >= 0 {
-			finalUserIndex += len(leadingMessages)
+		messages = append(prefix, messages...)
+		if finalUserIdx >= 0 {
+			finalUserIdx += len(prefix)
 		}
 	}
-	if len(finalUser) > 0 && finalUserIndex >= 0 {
-		user := *messages[finalUserIndex]
+	if len(finalUser) > 0 && finalUserIdx >= 0 {
+		user := *messages[finalUserIdx]
 		user.Content = renderer.RenderFinalUser(user.Content, finalUser)
-		messages[finalUserIndex] = &user
+		messages[finalUserIdx] = &user
 	}
-
-	return Result{
-		Messages:      messages,
-		Ledger:        ledger,
-		AnalysisParts: analysis,
-		Fragments:     fragments,
-		InjectedBytes: injectedBytes,
-	}, nil
+	return Result{Messages: messages, Ledger: ledger, AnalysisParts: analysis, Fragments: fragments, InjectedBytes: injectedBytes}, nil
 }
 
-func renderedFragmentBytes(renderer Renderer, fragment Fragment, priorFinalUser []Fragment) int {
-	switch fragment.Placement {
+func renderedFragmentBytes(r Renderer, f Fragment, prior []Fragment) int {
+	if f.Placement == PlacementLeadingMessage {
+		return len(r.RenderLeading(f))
+	}
+	if f.Placement == PlacementFinalUserPrefix {
+		before := len(r.RenderFinalUser("", prior))
+		after := len(r.RenderFinalUser("", append(append([]Fragment(nil), prior...), f)))
+		return max(0, after-before)
+	}
+	return 0
+}
+
+func resolveFragment(f Fragment, budget Budget, hasFinal bool) (Fragment, error) {
+	f = boundFragmentMetadata(f, budget.MaxMetadataFieldBytes)
+	f.Content = strings.TrimSpace(strings.ToValidUTF8(f.Content, "\uFFFD"))
+	if f.Placement == "" {
+		f.Placement = PlacementAuditOnly
+	}
+	switch f.Placement {
 	case PlacementLeadingMessage:
-		return len(renderer.RenderLeading(fragment))
+		if f.Stability == "" {
+			f.Stability = agentschema.ContextStablePrefix
+		}
 	case PlacementFinalUserPrefix:
-		before := len(renderer.RenderFinalUser("", priorFinalUser))
-		afterFragments := make([]Fragment, 0, len(priorFinalUser)+1)
-		afterFragments = append(afterFragments, priorFinalUser...)
-		afterFragments = append(afterFragments, fragment)
-		after := len(renderer.RenderFinalUser("", afterFragments))
-		if after <= before {
-			return 0
+		if f.Stability == "" {
+			f.Stability = agentschema.ContextTurn
 		}
-		return after - before
+	case PlacementAuditOnly:
+		if f.Stability == "" {
+			f.Stability = agentschema.ContextAudit
+		}
 	default:
-		return 0
+		p, _ := truncateUTF8Bytes(strings.TrimSpace(string(f.Placement)), budget.MaxMetadataFieldBytes)
+		return Fragment{}, fmt.Errorf("invalid context fragment placement %q", p)
 	}
-}
-
-func resolveFragment(fragment Fragment, budget Budget, hasFinalMessage bool) (Fragment, error) {
-	fragment = boundFragmentMetadata(fragment, budget.MaxMetadataFieldBytes)
-	fragment.Content = strings.TrimSpace(strings.ToValidUTF8(fragment.Content, "\uFFFD"))
-	if fragment.Placement == "" {
-		fragment.Placement = PlacementAuditOnly
+	if f.Stability == agentschema.ContextSessionState && strings.TrimSpace(f.StateID) == "" {
+		return Fragment{}, fmt.Errorf("session-state context fragment requires StateID: source=%s", f.Source)
 	}
-	if !validPlacement(fragment.Placement) {
-		placement, _ := truncateMetadataField(string(fragment.Placement), budget.MaxMetadataFieldBytes)
-		return Fragment{}, fmt.Errorf("invalid context fragment placement %q", placement)
-	}
-	if fragment.Stability == "" {
-		switch fragment.Placement {
-		case PlacementLeadingMessage:
-			fragment.Stability = agentschema.ContextStablePrefix
-		case PlacementFinalUserPrefix:
-			fragment.Stability = agentschema.ContextTurn
-		case PlacementAuditOnly:
-			fragment.Stability = agentschema.ContextAudit
-		}
-	}
-	if fragment.Stability == agentschema.ContextSessionState && strings.TrimSpace(fragment.StateID) == "" {
-		return Fragment{}, fmt.Errorf("session-state context fragment requires StateID: source=%s", fragment.Source)
-	}
-	if fragment.Included && fragment.Placement != PlacementAuditOnly {
-		if fragment.Source == "" {
+	if f.Included && f.Placement != PlacementAuditOnly {
+		if f.Source == "" {
 			return Fragment{}, fmt.Errorf("context fragment source is required")
 		}
-		if fragment.Purpose == "" {
-			return Fragment{}, fmt.Errorf("context fragment purpose is required: source=%s", fragment.Source)
+		if f.Purpose == "" {
+			return Fragment{}, fmt.Errorf("context fragment purpose is required: source=%s", f.Source)
 		}
 	}
-	fragment.Limit = effectiveFragmentLimit(fragment.Limit, budget.MaxFragmentBytes)
-	if content, truncated := truncateUTF8Bytes(fragment.Content, fragment.Limit); truncated {
-		fragment.Content = content
-		fragment.Truncated = true
-		fragment.Note = appendFragmentNote(fragment.Note, "fragment_limit_applied")
+	if f.Limit <= 0 || f.Limit > budget.MaxFragmentBytes {
+		f.Limit = budget.MaxFragmentBytes
 	}
-	if fragment.Included && fragment.Placement == PlacementFinalUserPrefix && !hasFinalMessage {
-		fragment.Included = false
-		fragment.Note = appendFragmentNote(fragment.Note, "no_final_user_message")
+	if content, truncated := truncateUTF8Bytes(f.Content, f.Limit); truncated {
+		f.Content, f.Truncated, f.Note = content, true, appendFragmentNote(f.Note, "fragment_limit_applied")
 	}
-	fragment = boundFragmentMetadata(fragment, budget.MaxMetadataFieldBytes)
-	fragment.Hash = fragmentContentHash(fragment.Content)
-	return fragment, nil
-}
-
-func validPlacement(placement Placement) bool {
-	switch placement {
-	case PlacementLeadingMessage, PlacementFinalUserPrefix, PlacementAuditOnly:
-		return true
+	if f.Included && f.Placement == PlacementFinalUserPrefix && !hasFinal {
+		f.Included, f.Note = false, appendFragmentNote(f.Note, "no_final_user_message")
 	}
-	return false
-}
-
-func effectiveFragmentLimit(declared, hardMax int) int {
-	if declared <= 0 || declared > hardMax {
-		return hardMax
-	}
-	return declared
+	f = boundFragmentMetadata(f, budget.MaxMetadataFieldBytes)
+	f.Hash = fragmentContentHash(f.Content)
+	return f, nil
 }
 
 func truncateUTF8Bytes(value string, maxBytes int) (string, bool) {
@@ -308,23 +256,18 @@ func truncateUTF8Bytes(value string, maxBytes int) (string, bool) {
 	return strings.TrimSpace(value[:end]), true
 }
 
-func truncateMetadataField(value string, maxBytes int) (string, bool) {
-	return truncateUTF8Bytes(strings.TrimSpace(value), maxBytes)
-}
-
-func boundFragmentMetadata(fragment Fragment, maxBytes int) Fragment {
-	var truncated bool
-	fragment.ID, truncated = truncateMetadataField(fragment.ID, maxBytes)
-	metadataTruncated := truncated
-	fragment.Source, truncated = truncateMetadataField(fragment.Source, maxBytes)
-	metadataTruncated = metadataTruncated || truncated
-	fragment.Title, truncated = truncateMetadataField(fragment.Title, maxBytes)
-	metadataTruncated = metadataTruncated || truncated
-	fragment.Purpose, truncated = truncateMetadataField(fragment.Purpose, maxBytes)
-	metadataTruncated = metadataTruncated || truncated
-	fragment.Note, truncated = truncateMetadataField(fragment.Note, maxBytes)
-	fragment.Truncated = fragment.Truncated || metadataTruncated || truncated
-	return fragment
+func boundFragmentMetadata(f Fragment, maxBytes int) Fragment {
+	trim := func(s *string) {
+		var t bool
+		*s, t = truncateUTF8Bytes(strings.TrimSpace(*s), maxBytes)
+		f.Truncated = f.Truncated || t
+	}
+	trim(&f.ID)
+	trim(&f.Source)
+	trim(&f.Title)
+	trim(&f.Purpose)
+	trim(&f.Note)
+	return f
 }
 
 func fragmentContentHash(content string) string {
@@ -339,33 +282,11 @@ func appendFragmentNote(note, value string) string {
 	return note + "; " + value
 }
 
-func ledgerPartForFragment(fragment Fragment, previewChars, maxMetadataFieldBytes int) LedgerPart {
-	preview, _ := truncateMetadataField(Preview(fragment.Content, previewChars), maxMetadataFieldBytes)
+func ledgerPartForFragment(f Fragment, previewChars, maxMeta int) LedgerPart {
+	preview, _ := truncateUTF8Bytes(strings.TrimSpace(Preview(f.Content, previewChars)), maxMeta)
 	return LedgerPart{
-		Source:    fragment.Source,
-		Title:     fragment.Title,
-		Purpose:   fragment.Purpose,
-		Placement: fragment.Placement,
-		Bytes:     len(fragment.Content),
-		Chars:     utf8.RuneCountInString(fragment.Content),
-		Preview:   preview,
-		Hash:      fragment.Hash,
-		Note:      fragment.Note,
-		Included:  fragment.Included,
-		Truncated: fragment.Truncated,
-		Limit:     fragment.Limit,
-	}
-}
-
-func analysisPartForFragment(index int, fragment Fragment) AnalysisPart {
-	return AnalysisPart{
-		ID:      fmt.Sprintf("source_%d", index),
-		Source:  fragment.Source,
-		Title:   fragment.Title,
-		Role:    string(agentschema.User),
-		Content: fragment.Content,
-		Note:    fragment.Note,
-		Bytes:   len(fragment.Content),
-		Chars:   utf8.RuneCountInString(fragment.Content),
+		Source: f.Source, Title: f.Title, Purpose: f.Purpose, Placement: f.Placement,
+		Bytes: len(f.Content), Chars: utf8.RuneCountInString(f.Content),
+		Preview: preview, Hash: f.Hash, Note: f.Note, Included: f.Included, Truncated: f.Truncated, Limit: f.Limit,
 	}
 }
