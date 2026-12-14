@@ -22,7 +22,6 @@ import (
 
 	"github.com/alfredxw/denova/agent"
 	agentsession "github.com/alfredxw/denova/agent/session"
-	sessionfile "github.com/alfredxw/denova/agent/session/file"
 )
 
 type Store struct {
@@ -86,15 +85,7 @@ func (store *Store) OpenReader(ctx context.Context, key agentsession.Key) (agent
 		}
 		return productsession.OpenStoreAgentReader(ctx, layout.SessionsDir(), binding.SessionID, key)
 	}
-	path := filepath.Join(layout.SessionsDir(), "children")
-	if _, err := os.Stat(path); err != nil {
-		return nil, err
-	}
-	childStore, err := sessionfile.New(path)
-	if err != nil {
-		return nil, err
-	}
-	return childStore.OpenReader(ctx, key)
+	return productsession.OpenStoreChildAgentReader(ctx, layout.SessionsDir(), key)
 }
 
 func (store *Store) openResolved(
@@ -109,11 +100,7 @@ func (store *Store) openResolved(
 		err error
 	)
 	if child {
-		childStore, storeErr := sessionfile.New(filepath.Join(layout.SessionsDir(), "children"))
-		if storeErr != nil {
-			return nil, storeErr
-		}
-		log, err = childStore.Open(ctx, key)
+		log, err = productsession.OpenStoreChildAgentLog(ctx, layout.SessionsDir(), key)
 	} else if binding.AgentKind == agentrun.AgentKindInteractiveStory {
 		log, err = interactive.OpenAgentLog(ctx, layout.ContentRoot, store.dataDir, binding.StoryID, key)
 	} else {
@@ -174,15 +161,7 @@ func (store *Store) Delete(ctx context.Context, key agentsession.Key) error {
 		return err
 	}
 	if child {
-		childrenDir := filepath.Join(layout.SessionsDir(), "children")
-		if _, statErr := os.Stat(childrenDir); errors.Is(statErr, os.ErrNotExist) {
-			return nil
-		}
-		childStore, storeErr := sessionfile.New(childrenDir)
-		if storeErr != nil {
-			return storeErr
-		}
-		err = childStore.Delete(ctx, key)
+		err = productsession.DeleteStoreAgentKey(ctx, layout.SessionsDir(), key)
 	} else {
 		log, openErr := store.openResolved(ctx, key, binding, layout, false)
 		if errors.Is(openErr, os.ErrNotExist) {
@@ -348,17 +327,7 @@ func (store *Store) discoverLayout(
 }
 
 func discoverChildKeys(ctx context.Context, sessionsDir string, selector agentsession.Selector, result map[string]agentsession.Key) error {
-	childrenDir := filepath.Join(sessionsDir, "children")
-	if _, err := os.Stat(childrenDir); errors.Is(err, os.ErrNotExist) {
-		return nil
-	} else if err != nil {
-		return err
-	}
-	store, err := sessionfile.New(childrenDir)
-	if err != nil {
-		return err
-	}
-	keys, err := store.List(ctx, selector)
+	keys, err := productsession.ListStoreAgentKeys(ctx, sessionsDir, "", true)
 	if err != nil {
 		return err
 	}
@@ -372,20 +341,11 @@ func discoverProductKeys(
 	selector agentsession.Selector,
 	result map[string]agentsession.Key,
 ) error {
-	paths, err := filepath.Glob(filepath.Join(sessionsDir, "*.jsonl"))
+	keys, err := productsession.ListStoreAgentKeys(context.Background(), sessionsDir, sessionID, false)
 	if err != nil {
 		return err
 	}
-	for _, path := range paths {
-		if sessionID != "" && strings.TrimSuffix(filepath.Base(path), ".jsonl") != sessionID {
-			continue
-		}
-		keys, readErr := productsession.AgentSessionKeys(path)
-		if readErr != nil {
-			return readErr
-		}
-		rememberKeys(keys, selector, result)
-	}
+	rememberKeys(keys, selector, result)
 	return nil
 }
 

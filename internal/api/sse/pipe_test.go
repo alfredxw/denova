@@ -70,6 +70,9 @@ func TestSubscriptionStreamTransportCloseReleasesSubscription(t *testing.T) {
 	var released atomic.Int32
 	c := app.NewContext(0)
 	writer := NewSubscriptionStream(ctx, c, func() { released.Add(1) })
+	if got := string(c.Response.Header.Peek("X-Accel-Buffering")); got != "no" {
+		t.Fatalf("X-Accel-Buffering = %q, want %q", got, "no")
+	}
 	if err := c.Response.CloseBodyStream(); err != nil {
 		t.Fatal(err)
 	}

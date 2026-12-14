@@ -16,7 +16,7 @@ export function MobileEditorToolbar(props: EditorToolbarProps) {
     <div className="nova-mobile-editor-toolbar flex h-11 shrink-0 items-center justify-between gap-2 border-b px-3">
       <div className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
         {chapterWords !== undefined && <span className="truncate">{t('common.words', { count: formatLocaleNumber(chapterWords) })}{editorMode === 'source' && props.currentLine !== undefined && ` · ${t('editor.currentLine', { line: formatLocaleNumber(props.currentLine) })}`}</span>}
-        <EditorSaveStatus status={saveStatus} />
+        <EditorSaveStatus status={saveStatus} onRetry={() => void props.onSave()} />
       </div>
       <div className="flex shrink-0 items-center">
         {editorMode === 'document' && <Sheet open={props.settingsOpen} onOpenChange={props.onSettingsOpenChange}>

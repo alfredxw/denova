@@ -106,11 +106,7 @@ func prepareElision(
 			if gain < 256 {
 				continue
 			}
-			fingerprint, err := agentschema.HashCanonical(message)
-			if err != nil {
-				return agenthistory.ElisionRecord{}, nil, err
-			}
-			next.Replacements = append(next.Replacements, agenthistory.ElisionReplacement{MessageIndex: prepared.archive.Raw(index), SourceHash: fingerprint})
+			next.Replacements = append(next.Replacements, agenthistory.ElisionReplacement{MessageIndex: prepared.archive.Raw(index)})
 			selected[index] = true
 			saved += gain
 		}

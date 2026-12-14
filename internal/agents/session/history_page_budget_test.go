@@ -25,9 +25,11 @@ func TestHistoryPageBoundsOversizedToolLoopWithoutLosingResults(t *testing.T) {
 			}
 			body := strings.Repeat("x", fixture.bytes)
 			for i := 0; i < fixture.count; i++ {
-				err := encoder.Encode(displayRecord{Type: historyTypeDisplay, RecordID: fmt.Sprint(i), DisplayEvent: DisplayEvent{
-					ID: fmt.Sprint(i), Role: "tool_call", Name: "read", Args: `{}`, Result: body, Status: "success", RunID: "one-run",
-				}})
+				err := encoder.Encode(map[string]any{
+					"type": historyTypeDisplay, "record_id": fmt.Sprint(i),
+					"id": fmt.Sprint(i), "role": "tool_call", "name": "read",
+					"args": `{}`, "result": body, "status": "success", "run_id": "one-run",
+				})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -66,7 +68,7 @@ func TestHistoryPageBoundsOversizedToolLoopWithoutLosingResults(t *testing.T) {
 					seen[entry.ID] = true
 					bytes += len(entry.Result) + len(entry.Args)
 				}
-				if bytes > historyPageMaxBytes || len(page.Entries) > 2*sessionHistoryAnchorEvery {
+				if bytes > historyPageMaxBytes || len(page.Entries) > historyPageMaxRows {
 					t.Fatalf("unbounded page: bytes=%d rows=%d", bytes, len(page.Entries))
 				}
 				if !page.HasMore {

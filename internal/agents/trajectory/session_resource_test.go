@@ -100,30 +100,47 @@ func TestSessionResourceReadsBeyondResidentHistory(t *testing.T) {
 }
 
 func TestSessionResourceContinuesLargeUTF8RowsAndExcludesReasoning(t *testing.T) {
-	catalog, source, target, resource := newSessionResourceFixture(t)
-	if err := target.Append(agentschema.UserMessage("initial requirement")); err != nil {
-		t.Fatal(err)
-	}
-	if err := target.AppendDisplayEvent(session.DisplayEvent{Role: "thinking", Content: "private-reasoning-marker"}); err != nil {
+	source := Source{ProjectID: "project-1", Name: "Test Project", StateRoot: t.TempDir(), Workspace: t.TempDir()}
+	dir := sessionDir(source.StateRoot)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	longText := strings.Repeat("长文本界", 1500) + filepath.Join(source.Workspace, "chapter.md")
-	if err := target.AppendDisplayEvent(session.DisplayEvent{Role: "assistant", Content: longText}); err != nil {
+	// Seed a v0.9.0 JSONL containing a historical clear marker before opening the SQLite store.
+	var fixture strings.Builder
+	enc := json.NewEncoder(&fixture)
+	for _, rec := range []any{
+		map[string]any{"type": "message", "message": map[string]any{"role": "user", "content": "initial requirement"}, "created_at": "2026-01-02T03:04:01Z"},
+		map[string]any{"type": "display", "record_id": "d-1", "id": "d-1", "role": "thinking", "content": "private-reasoning-marker", "created_at": "2026-01-02T03:04:02Z"},
+		map[string]any{"type": "display", "record_id": "d-2", "id": "d-2", "role": "assistant", "content": longText, "created_at": "2026-01-02T03:04:03Z"},
+		map[string]any{"type": "clear", "created_at": "2026-01-02T03:04:05Z"},
+		map[string]any{"type": "message", "message": map[string]any{"role": "user", "content": "after-clear"}, "created_at": "2026-01-02T03:04:06Z"},
+	} {
+		if err := enc.Encode(rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "session-history.jsonl"), []byte(fixture.String()), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	journalPath := filepath.Join(sessionDir(source.StateRoot), target.ID+".jsonl")
-	released, err := os.ReadFile(journalPath)
+	store, err := session.NewStore(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(journalPath, append(released, []byte("{\"type\":\"clear\",\"created_at\":\"2026-01-02T03:04:05Z\"}\n")...), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := target.Append(agentschema.UserMessage("after-clear")); err != nil {
-		t.Fatal(err)
-	}
-	before, err := os.ReadFile(journalPath)
+	t.Cleanup(func() {
+		if err := store.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	target, err := store.Get("session-history")
 	if err != nil {
+		t.Fatal(err)
+	}
+	catalog := Catalog{Sources: func(context.Context) ([]Source, error) { return []Source{source}, nil }}
+	resource := Scheme + "projects/" + source.ProjectID + "/sessions/" + target.ID
+
+	var before bytes.Buffer
+	if err := target.ExportHistoryJSONL(context.Background(), &before); err != nil {
 		t.Fatal(err)
 	}
 	full, err := catalog.read(context.Background(), readInput{Path: resource, Limit: 100})
@@ -164,9 +181,9 @@ func TestSessionResourceContinuesLargeUTF8RowsAndExcludesReasoning(t *testing.T)
 	if byteContinuations == 0 || reconstructed.String() != full.Content {
 		t.Fatalf("bounded windows failed to reconstruct exact history: byte continuations=%d", byteContinuations)
 	}
-	after, err := os.ReadFile(journalPath)
-	if err != nil || !bytes.Equal(before, after) {
-		t.Fatalf("trajectory reads changed the canonical journal: %v", err)
+	var after bytes.Buffer
+	if err := target.ExportHistoryJSONL(context.Background(), &after); err != nil || !bytes.Equal(before.Bytes(), after.Bytes()) {
+		t.Fatalf("trajectory reads changed the canonical session: %v", err)
 	}
 }
 
@@ -274,7 +291,24 @@ func TestSessionResourceEmptyAndContinuationBoundaries(t *testing.T) {
 func newSessionResourceFixture(t *testing.T, initial ...*agentschema.Message) (Catalog, Source, *session.Session, string) {
 	t.Helper()
 	source := Source{ProjectID: "project-1", Name: "Test Project", StateRoot: t.TempDir(), Workspace: t.TempDir()}
-	store, err := session.NewStore(sessionDir(source.StateRoot))
+	dir := sessionDir(source.StateRoot)
+	if len(initial) > 0 {
+		// Seed a v0.9.0 JSONL fixture before NewStore so it migrates in one transaction.
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		var content strings.Builder
+		encoder := json.NewEncoder(&content)
+		for _, message := range initial {
+			if err := encoder.Encode(message); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(dir, "session-history.jsonl"), []byte(content.String()), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store, err := session.NewStore(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -283,20 +317,6 @@ func newSessionResourceFixture(t *testing.T, initial ...*agentschema.Message) (C
 			t.Error(err)
 		}
 	})
-	if len(initial) > 0 {
-		// Import an ordinary message JSONL fixture in one write instead of
-		// syncing hundreds of independent user turns just to seed this test.
-		var content strings.Builder
-		encoder := json.NewEncoder(&content)
-		for _, message := range initial {
-			if err := encoder.Encode(message); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if err := os.WriteFile(filepath.Join(sessionDir(source.StateRoot), "session-history.jsonl"), []byte(content.String()), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
 	target, err := store.GetOrCreate("session-history")
 	if err != nil {
 		t.Fatal(err)

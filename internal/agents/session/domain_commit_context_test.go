@@ -2,12 +2,8 @@ package session
 
 import (
 	"fmt"
-	"os"
-	"path/filepath"
 	"reflect"
 	"testing"
-
-	"denova/internal/agents/conversationjournal"
 
 	agentschema "github.com/alfredxw/denova/agent/schema"
 )
@@ -15,17 +11,25 @@ import (
 func TestDomainCommitContextSurvivesMessageWindowTrimming(t *testing.T) {
 	for _, batches := range []int{99, 100, 199} {
 		t.Run(fmt.Sprintf("batches_%d", batches), func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "domain-context.jsonl")
-			sess, err := createSession("domain-context", path, "")
+			dir := t.TempDir()
+			store, err := NewStore(dir)
 			if err != nil {
 				t.Fatal(err)
 			}
-			t.Cleanup(func() { _ = sess.Close() })
-			observer, err := loadSession(path)
+			t.Cleanup(func() { _ = store.Close() })
+			sess, err := store.GetOrCreate("domain-context")
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer observer.Close()
+			observerStore, err := NewStore(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer observerStore.Close()
+			observer, err := observerStore.Get("domain-context")
+			if err != nil {
+				t.Fatal(err)
+			}
 			identity := DomainCommitIdentity{CommandID: "history", OperationID: "history-run", Cycle: 1}
 			for sequence := 0; sequence < batches; sequence++ {
 				messages := domainContextToolMessages(sequence, 1)
@@ -49,21 +53,18 @@ func TestDomainCommitContextSurvivesMessageWindowTrimming(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Run("tail_refresh", func(t *testing.T) { assertLatestDomainCommitContext(t, observer, intent) })
-			for _, phase := range []string{"indexed_reload", "rebuilt_index"} {
-				if err := sess.Close(); err != nil {
-					t.Fatal(err)
-				}
-				if phase == "rebuilt_index" {
-					if err := os.Remove(conversationjournal.SidecarPath(path)); err != nil {
-						t.Fatal(err)
-					}
-				}
-				sess, err = loadSession(path)
-				if err != nil {
-					t.Fatal(err)
-				}
-				t.Run(phase, func(t *testing.T) { assertLatestDomainCommitContext(t, sess, intent) })
+			if err := store.Close(); err != nil {
+				t.Fatal(err)
 			}
+			store, err = NewStore(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sess, err = store.Get("domain-context")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Run("reloaded", func(t *testing.T) { assertLatestDomainCommitContext(t, sess, intent) })
 			if retry, err := sess.CommitDomainMessage(intent); err != nil || retry != receipt || sess.MessageCountTotal() != batches*2+1 {
 				t.Fatalf("recovered retry=%#v count=%d err=%v", retry, sess.MessageCountTotal(), err)
 			}
@@ -83,12 +84,15 @@ func TestDomainCommitContextSurvivesMessageWindowTrimming(t *testing.T) {
 }
 
 func TestDomainCommitContextIgnoresDisplayWindowOffset(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "display-context.jsonl")
-	sess, err := createSession("display-context", path, "")
+	store, err := NewStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer sess.Close()
+	defer store.Close()
+	sess, err := store.GetOrCreate("display-context")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := sess.AppendContextMessages(domainContextToolMessages(0, 100)...); err != nil {
 		t.Fatal(err)
 	}
@@ -113,12 +117,16 @@ func TestDomainCommitContextIgnoresDisplayWindowOffset(t *testing.T) {
 func TestDomainCommitOutsideEffectiveWindowRemainsIdempotent(t *testing.T) {
 	for _, pairs := range []int{100, 201} {
 		t.Run(fmt.Sprintf("tool_pairs_%d", pairs), func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "evicted-context.jsonl")
-			sess, err := createSession("evicted-context", path, "")
+			dir := t.TempDir()
+			store, err := NewStore(dir)
 			if err != nil {
 				t.Fatal(err)
 			}
-			t.Cleanup(func() { _ = sess.Close() })
+			t.Cleanup(func() { _ = store.Close() })
+			sess, err := store.GetOrCreate("evicted-context")
+			if err != nil {
+				t.Fatal(err)
+			}
 			intent, err := NewDomainCommitIntent(
 				DomainCommitIdentity{CommandID: "old-input", OperationID: "old-run", Cycle: 1},
 				agentschema.UserMessage("start writing"), MessageMetadata{},
@@ -140,17 +148,24 @@ func TestDomainCommitOutsideEffectiveWindowRemainsIdempotent(t *testing.T) {
 					}
 				}
 				if phase == "reopened" {
-					if err := sess.Close(); err != nil {
+					if err := store.Close(); err != nil {
 						t.Fatal(err)
 					}
-					sess, err = loadSession(path)
+					store, err = NewStore(dir)
+					if err != nil {
+						t.Fatal(err)
+					}
+					sess, err = store.Get("evicted-context")
 					if err != nil {
 						t.Fatal(err)
 					}
 				}
 				t.Run(phase, func(t *testing.T) {
-					if _, _, found, err := sess.SnapshotContextForDomainCommit(intent.Identity, agentschema.User, intent.Hash); err != nil || found {
-						t.Errorf("evicted input: found=%t err=%v", found, err)
+					// In SQLite full effective history is retained until a clear marker.
+					if phase != "trimmed" {
+						if _, _, found, err := sess.SnapshotContextForDomainCommit(intent.Identity, agentschema.User, intent.Hash); err != nil || found {
+							t.Errorf("cleared input: found=%t err=%v", found, err)
+						}
 					}
 					if retry, err := sess.CommitDomainMessage(intent); err != nil || retry != receipt || sess.MessageCountTotal() != pairs*2+1 {
 						t.Errorf("evicted input retry=%#v count=%d err=%v", retry, sess.MessageCountTotal(), err)

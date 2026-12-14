@@ -1,6 +1,7 @@
 package agentchat
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"log/slog"
@@ -75,4 +76,33 @@ func (service *Service) ExportMarkdown(ctx context.Context, binding Binding, loc
 	slog.InfoContext(ctx, "Exported conversation Markdown", "project_id", binding.ProjectID,
 		"session_id", binding.SessionID, "bytes", output.Len(), "duration", time.Since(startedAt))
 	return []byte(output.String()), nil
+}
+
+// ExportJSONL exports the full durable session timeline as newline-delimited
+// JSON for debugging, archiving, or external inspection.
+func (service *Service) ExportJSONL(ctx context.Context, binding Binding) ([]byte, error) {
+	binding, err := service.ResolveBinding(binding)
+	if err != nil {
+		return nil, err
+	}
+	_, layout, err := service.registry.Resolve(binding.ProjectID, true)
+	if err != nil {
+		return nil, err
+	}
+	store, err := service.projectSessionStore(binding.ProjectID, layout.SessionsDir(), false)
+	if err != nil {
+		return nil, err
+	}
+	sess, err := store.Get(binding.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	startedAt := time.Now()
+	var output bytes.Buffer
+	if err := sess.ExportHistoryJSONL(ctx, &output); err != nil {
+		return nil, err
+	}
+	slog.InfoContext(ctx, "Exported conversation JSONL", "project_id", binding.ProjectID,
+		"session_id", binding.SessionID, "bytes", output.Len(), "duration", time.Since(startedAt))
+	return output.Bytes(), nil
 }

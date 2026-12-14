@@ -5,9 +5,20 @@ import (
 	"io"
 	"log/slog"
 	"sync"
+	"time"
 
 	"github.com/cloudwego/hertz/pkg/app"
 )
+
+// HeartbeatInterval keeps idle SSE connections alive across proxies, NATs, and
+// mobile/laptop sleep boundaries without advancing any application cursor.
+const HeartbeatInterval = 15 * time.Second
+
+// WriteHeartbeat writes a standard RFC 8895 SSE comment frame.
+func WriteHeartbeat(w io.Writer) error {
+	_, err := io.WriteString(w, ": heartbeat\n\n")
+	return err
+}
 
 type shutdownContextKey struct{}
 
@@ -40,6 +51,7 @@ func NewSubscriptionStream(ctx context.Context, c *app.RequestContext, unsubscri
 	})
 	c.Response.Header.Set("Content-Type", "text/event-stream")
 	c.Response.Header.Set("Cache-Control", "no-cache")
+	c.Response.Header.Set("X-Accel-Buffering", "no")
 	// Hertz decides keep-alive before reading a streaming response. Closing the
 	// connection after EOF avoids entering another keep-alive read during shutdown.
 	c.Response.Header.Set("Connection", "close")

@@ -132,6 +132,26 @@ describe('SharedProjectEventHub', () => {
 
     port.receive({ type: 'unsubscribe' })
   })
+
+  it('forwards wake signals to tighten the active stream watchdog', async () => {
+    const events = controlledStream<SSEEvent>()
+    const triggerWake = vi.fn()
+    const openStream = vi.fn<ProjectEventStreamFactory>(async ({ onWakeReady }) => {
+      onWakeReady?.(triggerWake)
+      return events.stream
+    })
+    const hub = new SharedProjectEventHub({ openStream })
+    const port = new FakePort()
+
+    hub.connect(port)
+    port.receive({ type: 'subscribe', projectId: 'project-demo' })
+    await eventually(() => expect(openStream).toHaveBeenCalledTimes(1))
+
+    port.receive({ type: 'wake' })
+    expect(triggerWake).toHaveBeenCalledTimes(1)
+
+    port.receive({ type: 'unsubscribe' })
+  })
 })
 
 class FakePort implements WorkspaceEventPort {

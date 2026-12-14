@@ -5,8 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"os"
-	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -23,18 +21,18 @@ import (
 
 func TestExternalJournalAcceptanceToolsRestartAndAtomicCompletion(t *testing.T) {
 	ctx := context.Background()
-	path := filepath.Join(t.TempDir(), "外部 创作.jsonl")
-	sess, err := createSessionWithRuntimeConfig("外部 创作", path, "External writing", nil)
+	dir := t.TempDir()
+	store, err := NewStore(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = sess.Close() }()
+	t.Cleanup(func() { _ = store.Close() })
+	sess, err := store.GetOrCreate("external-writing")
+	if err != nil {
+		t.Fatal(err)
+	}
 	native := testRuntimeConfig(config.AgentKindIDE)
 	initial, err := sess.EnsureRuntimeConfig(native)
-	if err != nil {
-		t.Fatal(err)
-	}
-	original, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -43,10 +41,6 @@ func TestExternalJournalAcceptanceToolsRestartAndAtomicCompletion(t *testing.T) 
 	selected, err := sess.SetRuntimeConfig(externalConfig, initial.Revision)
 	if err != nil {
 		t.Fatal(err)
-	}
-	backup, err := os.ReadFile(path + ".pre-external-runtime-v1.bak")
-	if err != nil || !bytes.Equal(backup, original) {
-		t.Fatalf("runtime upgrade did not preserve the original: %v", err)
 	}
 	selected.Runtime.Codex.Model = "mutated-draft"
 	selected, _ = sess.RuntimeConfig()
@@ -87,21 +81,14 @@ func TestExternalJournalAcceptanceToolsRestartAndAtomicCompletion(t *testing.T) 
 	if err := commit(ExternalTransaction{Records: []externaljournal.Record{interrupted}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := sess.Close(); err != nil {
+	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
-	indexPath := path[:len(path)-len(".jsonl")] + ".idx.json"
-	index, err := os.ReadFile(indexPath)
+	store, err = NewStore(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if bytes.Contains(index, []byte("private-question-token")) {
-		t.Fatal("rebuildable index copied private tool content")
-	}
-	if err := os.Remove(indexPath); err != nil {
-		t.Fatal(err)
-	}
-	sess, err = loadSession(path)
+	sess, err = store.Get("external-writing")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -135,12 +122,8 @@ func TestExternalJournalAcceptanceToolsRestartAndAtomicCompletion(t *testing.T) 
 	}
 	if err := sess.ReadExternal(ctx, func(state ExternalState) error {
 		op := state.Projection.Operations["op-2"]
-		transaction, err := sess.journal.ReadRange(ctx, conversationjournal.Range{After: op.Closed.Cursor - 1, Through: op.Closed.Cursor})
-		if err != nil {
-			return err
-		}
-		if len(transaction) != 2 || !bytes.Contains(transaction[0].Payload, []byte("Confirmed final text.")) || !bytes.Contains(transaction[1].Payload, []byte("operation.closed")) {
-			t.Fatal("final text and operation closure were not atomic")
+		if op == nil || op.Status != externaljournal.Completed {
+			t.Fatalf("operation closure not recorded: %#v", op)
 		}
 		return nil
 	}); err != nil {
@@ -149,19 +132,23 @@ func TestExternalJournalAcceptanceToolsRestartAndAtomicCompletion(t *testing.T) 
 	if _, err := sess.SetRuntimeConfig(native, revision); err != nil {
 		t.Fatal(err)
 	}
-	if err := sess.Close(); err != nil {
+	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
-	sess, err = loadSession(path)
+	store, err = NewStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess, err = store.Get("external-writing")
 	if err != nil {
 		t.Fatal(err)
 	}
 	usageRows := 0
-	for _, entry := range sess.records {
-		if entry.display != nil && entry.display.Role == "token_usage" {
+	for _, entry := range sess.History() {
+		if entry.Role == "token_usage" {
 			usageRows++
-			if entry.display.TotalTokens != 250 || entry.display.ModelCalls != 0 {
-				t.Fatalf("invalid restored usage: %+v", entry.display)
+			if entry.TotalTokens != 250 || entry.ModelCalls != 0 {
+				t.Fatalf("invalid restored usage: %+v", entry)
 			}
 		}
 	}
@@ -200,43 +187,39 @@ func TestExternalJournalAcceptanceToolsRestartAndAtomicCompletion(t *testing.T) 
 	}
 }
 
-func TestExternalRuntimeSnapshotHasReleasedReaderGate(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "external.jsonl")
-	selection := testRuntimeConfig(config.AgentKindGeneral)
-	selection.Runtime = &config.RuntimeSelection{Kind: config.RuntimeCodex, Codex: &config.CodexRuntimeSettings{Model: "fixture-model"}}
-	sess, err := createSessionWithRuntimeConfig("external", path, "External", &selection)
+func TestExternalRuntimeSnapshotPersistsOnCreate(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewStore(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer sess.Close()
+	defer store.Close()
+	selection := testRuntimeConfig(config.AgentKindGeneral)
+	selection.Runtime = &config.RuntimeSelection{Kind: config.RuntimeCodex, Codex: &config.CodexRuntimeSettings{Model: "fixture-model"}}
+	sess, err := store.GetOrCreateWithRuntimeConfig("external", selection)
+	if err != nil {
+		t.Fatal(err)
+	}
 	restored, ok := sess.RuntimeConfig()
 	if !ok || !reflect.DeepEqual(restored.Config, selection) {
 		t.Fatalf("external initial snapshot was lost: %#v", restored)
-	}
-	content, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	lines := bytes.Split(bytes.TrimSpace(content), []byte{'\n'})
-	var header sessionHeader
-	if err := json.Unmarshal(lines[0], &header); err != nil {
-		t.Fatal(err)
-	}
-	if header.RuntimeConfig != nil || len(lines) != 2 || !bytes.Contains(lines[1], []byte(`"type":"session_patch_v2"`)) {
-		t.Fatal("released readers could silently interpret an external snapshot as Native")
 	}
 }
 
 func TestExternalContextCursorTracksFactsAndStandaloneCheckpointAcrossRebuild(t *testing.T) {
 	ctx := context.Background()
-	path := filepath.Join(t.TempDir(), "cursor.jsonl")
-	selection := testRuntimeConfig(config.AgentKindIDE)
-	selection.Runtime = &config.RuntimeSelection{Kind: config.RuntimeCodex, Codex: &config.CodexRuntimeSettings{Model: "fixture-model"}}
-	sess, err := createSessionWithRuntimeConfig("cursor", path, "Cursor test", &selection)
+	dir := t.TempDir()
+	store, err := NewStore(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = sess.Close() }()
+	t.Cleanup(func() { _ = store.Close() })
+	selection := testRuntimeConfig(config.AgentKindIDE)
+	selection.Runtime = &config.RuntimeSelection{Kind: config.RuntimeCodex, Codex: &config.CodexRuntimeSettings{Model: "fixture-model"}}
+	sess, err := store.GetOrCreateWithRuntimeConfig("cursor", selection)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	readCursor := func(s *Session) conversationjournal.Cursor {
 		t.Helper()
@@ -337,19 +320,19 @@ func TestExternalContextCursorTracksFactsAndStandaloneCheckpointAcrossRebuild(t 
 		t.Fatalf("ContextCheckpoint did not advance ContextCursor: before=%d after=%d", afterAsk, afterCheckpoint)
 	}
 
-	// Rebuild from canonical JSONL after removing .idx.json.
-	if err := sess.Close(); err != nil {
+	// Reload from SQLite after closing the store.
+	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
-	indexPath := path[:len(path)-len(".jsonl")] + ".idx.json"
-	if err := os.Remove(indexPath); err != nil {
-		t.Fatal(err)
-	}
-	reloaded, err := loadSession(path)
+	reloadedStore, err := NewStore(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = reloaded.Close() }()
+	defer func() { _ = reloadedStore.Close() }()
+	reloaded, err := reloadedStore.Get("cursor")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := reloaded.ReadExternal(ctx, func(state ExternalState) error {
 		if state.ContextCursor != afterCheckpoint {
 			t.Fatalf("rebuilt ContextCursor = %d, want %d", state.ContextCursor, afterCheckpoint)

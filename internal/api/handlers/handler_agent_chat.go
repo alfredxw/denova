@@ -205,22 +205,40 @@ func (h *Handlers) HandleAgentChatHistory(ctx context.Context, c *app.RequestCon
 	writeJSON(c, consts.StatusOK, page)
 }
 
-// HandleAgentChatExport downloads the saved visible transcript as Markdown.
+// HandleAgentChatExport downloads the saved session transcript as Markdown
+// (default) or full durable JSONL when format=jsonl.
 func (h *Handlers) HandleAgentChatExport(ctx context.Context, c *app.RequestContext) {
 	binding, ok := requireAgentChatBindingFromQuery(c)
 	if !ok {
 		return
 	}
-	data, err := h.app.AgentChat().ExportMarkdown(ctx, binding, requestLocale(c))
-	if err != nil {
-		slog.ErrorContext(ctx, "Export conversation Markdown failed", "project_id", binding.ProjectID,
-			"session_id", binding.SessionID, "error", err)
-		writeErrorKey(c, consts.StatusInternalServerError, "api.agentChat.exportFailed")
-		return
+	format := strings.ToLower(strings.TrimSpace(c.Query("format")))
+	switch format {
+	case "", "markdown":
+		data, err := h.app.AgentChat().ExportMarkdown(ctx, binding, requestLocale(c))
+		if err != nil {
+			slog.ErrorContext(ctx, "Export conversation Markdown failed", "project_id", binding.ProjectID,
+				"session_id", binding.SessionID, "error", err)
+			writeErrorKey(c, consts.StatusInternalServerError, "api.agentChat.exportFailed")
+			return
+		}
+		c.Response.Header.Set("Content-Disposition", attachmentContentDisposition(binding.SessionID+".md"))
+		c.Response.Header.Set("Cache-Control", "no-store")
+		c.Data(consts.StatusOK, "text/markdown; charset=utf-8", data)
+	case "jsonl":
+		data, err := h.app.AgentChat().ExportJSONL(ctx, binding)
+		if err != nil {
+			slog.ErrorContext(ctx, "Export conversation JSONL failed", "project_id", binding.ProjectID,
+				"session_id", binding.SessionID, "error", err)
+			writeErrorKey(c, consts.StatusInternalServerError, "api.agentChat.exportFailed")
+			return
+		}
+		c.Response.Header.Set("Content-Disposition", attachmentContentDisposition(binding.SessionID+".jsonl"))
+		c.Response.Header.Set("Cache-Control", "no-store")
+		c.Data(consts.StatusOK, "application/x-ndjson; charset=utf-8", data)
+	default:
+		writeErrorKey(c, consts.StatusBadRequest, "api.common.invalidQuery")
 	}
-	c.Response.Header.Set("Content-Disposition", attachmentContentDisposition(binding.SessionID+".md"))
-	c.Response.Header.Set("Cache-Control", "no-store")
-	c.Data(consts.StatusOK, "text/markdown; charset=utf-8", data)
 }
 
 func (h *Handlers) HandleAgentChatSessionCreate(ctx context.Context, c *app.RequestContext) {

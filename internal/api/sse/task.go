@@ -74,8 +74,14 @@ func StreamTask(ctx context.Context, c *app.RequestContext, task *apptask.Task) 
 			}
 		}
 
-		if item, err := writeCoalescedTaskEventStream(subscription.Events(), writeSSE); err != nil {
-			slog.InfoContext(ctx, fmt.Sprintf("[agent-sse] stream interrupted task_id=%s phase=live cursor=%d event=%s err=%v", task.ID(), item.Cursor, item.Event.Type, err))
+		if item, err := writeCoalescedTaskEventStream(subscription.Events(), writeSSE, HeartbeatInterval, func() error {
+			return WriteHeartbeat(pw)
+		}); err != nil {
+			phase := "live"
+			if item.Event.Type == "" {
+				phase = "heartbeat"
+			}
+			slog.InfoContext(ctx, fmt.Sprintf("[agent-sse] stream interrupted task_id=%s phase=%s cursor=%d event=%s err=%v", task.ID(), phase, item.Cursor, item.Event.Type, err))
 			return
 		}
 		slog.InfoContext(ctx, fmt.Sprintf("[agent-sse] stream end task_id=%s status=%s reason=%s", task.ID(), task.Status(), subscription.EndReason()))
@@ -128,8 +134,14 @@ func StreamTaskTimeline(ctx context.Context, c *app.RequestContext, task *apptas
 			}
 		}
 
-		if item, err := writeCoalescedTaskEventStream(subscription.Events(), writeTimeline.Handle); err != nil {
-			slog.InfoContext(ctx, fmt.Sprintf("[agent-timeline-sse] stream interrupted task_id=%s phase=live cursor=%d event=%s err=%v", task.ID(), item.Cursor, item.Event.Type, err))
+		if item, err := writeCoalescedTaskEventStream(subscription.Events(), writeTimeline.Handle, HeartbeatInterval, func() error {
+			return WriteHeartbeat(pw)
+		}); err != nil {
+			phase := "live"
+			if item.Event.Type == "" {
+				phase = "heartbeat"
+			}
+			slog.InfoContext(ctx, fmt.Sprintf("[agent-timeline-sse] stream interrupted task_id=%s phase=%s cursor=%d event=%s err=%v", task.ID(), phase, item.Cursor, item.Event.Type, err))
 			return
 		}
 		if subscription.EndReason() == apptask.SubscriptionTaskFinished {

@@ -507,29 +507,24 @@ func TestShallowAssetsMigrationPreservesAttributesJournalsAndVersionRestore(t *t
 	if err != nil {
 		t.Fatal(err)
 	}
-	sessions, err := productsession.NewStore(layout.SessionsDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	session, err := sessions.GetOrCreate("asset-migration")
-	if err != nil {
+	if err := os.MkdirAll(layout.SessionsDir(), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	remote := "https://example.com/" + oldImage
 	toolOutput := `{"image_path":"` + oldImage + `","remote_url":"` + remote + `"}`
+	// Seed a v0.9.0 JSONL session file simulating a pre-asset-migration workspace.
+	var legacyJSONL bytes.Buffer
+	enc := json.NewEncoder(&legacyJSONL)
 	for _, msg := range []*agentschema.Message{agentschema.UserMessage("![Hero](" + oldImage + ")"), {Role: agentschema.ToolRole, Content: toolOutput, ToolCallID: "call", ToolName: "generate_image"}, agentschema.AssistantMessage("Done", nil)} {
-		if err := session.Append(msg); err != nil {
+		if err := enc.Encode(map[string]any{"type": "message", "message": msg}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := sessions.Close(); err != nil {
-		t.Fatal(err)
-	}
 	journalPath := filepath.Join(layout.SessionsDir(), "asset-migration.jsonl")
-	beforeJournal, err := os.ReadFile(journalPath)
-	if err != nil {
+	if err := os.WriteFile(journalPath, legacyJSONL.Bytes(), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	beforeJournal := legacyJSONL.Bytes()
 	if _, err := registry.EnsureStore(record); err != nil {
 		t.Fatal(err)
 	}
@@ -597,18 +592,18 @@ func TestShallowAssetsMigrationPreservesAttributesJournalsAndVersionRestore(t *t
 	if _, err := os.Stat(conversationjournal.SidecarPath(journalPath)); !os.IsNotExist(err) {
 		t.Fatal("stale journal index kept", err)
 	}
-	afterJournal, err := os.ReadFile(journalPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sessions, err = productsession.NewStore(layout.SessionsDir())
+	sessions, err := productsession.NewStore(layout.SessionsDir())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer sessions.Close()
-	session, err = sessions.Get("asset-migration")
+	session, err := sessions.Get("asset-migration")
 	if err != nil {
-		t.Fatalf("canonical checksum chain broke: %v", err)
+		t.Fatalf("migrated session load failed: %v", err)
+	}
+	var afterExport bytes.Buffer
+	if err := session.ExportHistoryJSONL(context.Background(), &afterExport); err != nil {
+		t.Fatal(err)
 	}
 	messages := session.GetMessages()
 	if len(messages) != 3 || messages[0].Content != "![Hero]("+actual.Path+")" || !strings.Contains(messages[1].Content, actual.Path) || !strings.Contains(messages[1].Content, remote) || messages[2].Content != "Done" {
@@ -624,9 +619,9 @@ func TestShallowAssetsMigrationPreservesAttributesJournalsAndVersionRestore(t *t
 	if _, err := registry.EnsureStore(record); err != nil {
 		t.Fatal(err)
 	}
-	retriedJournal, err := os.ReadFile(journalPath)
-	if err != nil || !bytes.Equal(retriedJournal, afterJournal) {
-		t.Fatal("retry rewrote canonical journal", err)
+	var retriedExport bytes.Buffer
+	if err := session.ExportHistoryJSONL(context.Background(), &retriedExport); err != nil || !bytes.Equal(retriedExport.Bytes(), afterExport.Bytes()) {
+		t.Fatal("retry rewrote canonical session")
 	}
 	gameDirectory, err := assetstore.GameDirectory("new-story")
 	if err != nil {
@@ -646,9 +641,9 @@ func TestShallowAssetsMigrationPreservesAttributesJournalsAndVersionRestore(t *t
 	if data, err := os.ReadFile(filepath.Join(workspace, newer)); err != nil || string(data) != "new scene" {
 		t.Fatal("restore lost newer game image", err)
 	}
-	restoredJournal, err := os.ReadFile(journalPath)
-	if err != nil || !bytes.Equal(restoredJournal, afterJournal) {
-		t.Fatal("restore rewrote an active journal", err)
+	var restoredExport bytes.Buffer
+	if err := session.ExportHistoryJSONL(context.Background(), &restoredExport); err != nil || !bytes.Equal(restoredExport.Bytes(), afterExport.Bytes()) {
+		t.Fatal("restore rewrote an active session")
 	}
 	if err := session.Append(agentschema.UserMessage("After restore")); err != nil {
 		t.Fatalf("journal cannot append after migration and restore: %v", err)

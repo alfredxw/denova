@@ -21,7 +21,7 @@ const workspaceTriggerTypes: AutomationTriggerType[] = ['schedule', 'chapter_bat
 export function TriggerEditor({ task, onChange }: { task: AutomationTask; onChange: (triggers: AutomationTriggerDefinition[]) => void }) {
   const { t } = useTranslation()
   const triggers = task.triggers?.length ? task.triggers : [defaultScheduleTrigger(task.schedule)]
-  const triggerTypes = task.target?.kind === 'user' ? ['schedule'] as AutomationTriggerType[] : workspaceTriggerTypes
+  const triggerTypes = workspaceTriggerTypes
   const [newType, setNewType] = useState<AutomationTriggerType>('schedule')
   const selectedNewType = triggerTypes.includes(newType) ? newType : triggerTypes[0]
   const updateTrigger = (id: string, patch: Partial<AutomationTriggerDefinition>) => {
@@ -212,7 +212,6 @@ function normalizeDraftTrigger(trigger: AutomationTriggerDefinition, fallbackSch
       next.chapter_batch_size = undefined
     }
   }
-  next.action_policy = undefined
   if (next.notify_policy !== 'silent' && next.notify_policy !== 'inbox') {
     next.notify_policy = 'inbox'
   }

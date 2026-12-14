@@ -1,4 +1,15 @@
-import { createAgentCommandID, fetchAPI, jsonHeaders, parseSSEStream, requestJSON, responseAPIError } from '@/lib/api-client'
+import {
+  createAgentCommandID,
+  createSSEConnectionScope,
+  fetchAPI,
+  jsonHeaders,
+  parseSSEStream,
+  requestJSON,
+  responseAPIError,
+  SSE_HEADER_TIMEOUT_MS,
+  SSE_RECONNECT_HEADER_TIMEOUT_MS,
+  SSE_STALE_TIMEOUT_MS,
+} from '@/lib/api-client'
 import type { AgentCommandReceipt, AgentRuntimeActiveOutput, AgentRuntimeOpenTool, AgentRuntimeOperation, AgentRuntimeQueuedCommand, AgentRuntimeRecoveryAction, AgentRuntimeRecoveryReceipt, ContextAnalysis, InteractiveImage } from '@/lib/api-client'
 import { isKnownAgentCommandOutcome } from '@/lib/agent-command'
 import type { ChatAttachmentDescriptor, ChatAttachmentUpload } from '@/lib/chat-attachments'
@@ -328,15 +339,35 @@ export interface InteractiveStartInput {
 
 export async function sendInteractiveMessage(input: InteractiveStartInput): Promise<ReadableStream<InteractiveSSEEvent>> {
   const { signal, ...body } = input
-  const res = await fetchAPI('/api/interactive/chat', {
-    method: 'POST',
-    headers: jsonHeaders,
-    body: JSON.stringify(body),
+  const connection = createSSEConnectionScope({
+    headerTimeoutMs: SSE_HEADER_TIMEOUT_MS,
     signal,
   })
-  if (!res.ok) throw await responseAPIError(res)
-  if (!res.body) throw new Error('No response body')
-  return parseSSEStream(res.body)
+  try {
+    const res = await fetchAPI('/api/interactive/chat', {
+      method: 'POST',
+      headers: jsonHeaders,
+      body: JSON.stringify(body),
+      signal: connection.signal,
+    })
+    connection.markHeadersReceived()
+    if (!res.ok) {
+      connection.cleanup()
+      throw await responseAPIError(res)
+    }
+    if (!res.body) {
+      connection.cleanup()
+      throw new Error('No response body')
+    }
+    return parseSSEStream(res.body, {
+      staleTimeoutMs: SSE_STALE_TIMEOUT_MS,
+      onStale: connection.abortStale,
+      onClose: connection.cleanup,
+    })
+  } catch (error) {
+    connection.cleanup()
+    throw error
+  }
 }
 
 export interface ActiveInteractiveChat {
@@ -467,10 +498,32 @@ export function recoverInteractiveAgentRuntime(input: {
 export async function streamActiveInteractiveChat(input: { storyId: string; branchId?: string; taskId?: string; after?: string; signal?: AbortSignal }): Promise<ReadableStream<InteractiveSSEEvent>> {
   const taskId = input.taskId?.trim()
   if (!taskId) throw new Error('Cannot reconnect without an exact Agent stream task')
-  const res = await fetchAPI(`/api/interactive/chat/stream?${interactiveChatQuery(input.storyId, input.branchId, taskId, input.after)}`, { signal: input.signal })
-  if (!res.ok) throw await responseAPIError(res)
-  if (!res.body) throw new Error('No response body')
-  return parseSSEStream(res.body)
+  const connection = createSSEConnectionScope({
+    headerTimeoutMs: SSE_RECONNECT_HEADER_TIMEOUT_MS,
+    signal: input.signal,
+  })
+  try {
+    const res = await fetchAPI(`/api/interactive/chat/stream?${interactiveChatQuery(input.storyId, input.branchId, taskId, input.after)}`, {
+      signal: connection.signal,
+    })
+    connection.markHeadersReceived()
+    if (!res.ok) {
+      connection.cleanup()
+      throw await responseAPIError(res)
+    }
+    if (!res.body) {
+      connection.cleanup()
+      throw new Error('No response body')
+    }
+    return parseSSEStream(res.body, {
+      staleTimeoutMs: SSE_STALE_TIMEOUT_MS,
+      onStale: connection.abortStale,
+      onClose: connection.cleanup,
+    })
+  } catch (error) {
+    connection.cleanup()
+    throw error
+  }
 }
 
 function interactiveChatQuery(storyId: string, branchId?: string, taskId?: string, after?: string) {

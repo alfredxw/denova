@@ -1,9 +1,7 @@
 package session
 
 import (
-	"bytes"
 	"errors"
-	"os"
 	"testing"
 
 	agentcontext "denova/internal/agents/context"
@@ -12,10 +10,12 @@ import (
 )
 
 func TestCommitDomainMessageIsIdempotentAndPersistsCoordinatorIdentity(t *testing.T) {
-	store, err := NewStore(t.TempDir())
+	dir := t.TempDir()
+	store, err := NewStore(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer store.Close()
 	sess, err := store.GetOrCreate("domain-commit")
 	if err != nil {
 		t.Fatal(err)
@@ -44,7 +44,12 @@ func TestCommitDomainMessageIsIdempotentAndPersistsCoordinatorIdentity(t *testin
 		t.Fatalf("message count = %d, want one canonical message", got)
 	}
 
-	reloaded, err := loadSession(sess.filePath)
+	reloadedStore, err := NewStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reloadedStore.Close()
+	reloaded, err := reloadedStore.Get("domain-commit")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -58,13 +63,6 @@ func TestCommitDomainMessageIsIdempotentAndPersistsCoordinatorIdentity(t *testin
 	history := reloaded.History()
 	if len(history) != 1 || history[0].ID != first.MessageID || history[0].AgentCommandID != "command-1" || history[0].AgentOperationID != "operation-1" || history[0].AgentCycle != 1 {
 		t.Fatalf("history identity was not restored: %+v", history)
-	}
-	journal, err := os.ReadFile(sess.filePath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if bytes.Contains(journal, []byte("domain_commit_hash")) {
-		t.Fatalf("canonical journal retained the removed cross-store hash:\n%s", journal)
 	}
 }
 
@@ -118,10 +116,12 @@ func TestCommitDomainMessageRejectsSameContentWithDifferentSemanticMetadata(t *t
 }
 
 func TestCanonicalOutputAtomicallyResolvesInterruption(t *testing.T) {
-	store, err := NewStore(t.TempDir())
+	dir := t.TempDir()
+	store, err := NewStore(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer store.Close()
 	sess, err := store.GetOrCreate("atomic-interruption-output")
 	if err != nil {
 		t.Fatal(err)
@@ -146,7 +146,12 @@ func TestCanonicalOutputAtomicallyResolvesInterruption(t *testing.T) {
 	if got := sess.PendingInterruption(); got != nil {
 		t.Fatalf("interruption remained pending after atomic output: %#v", got)
 	}
-	reopened, err := loadSession(sess.filePath)
+	reopenedStore, err := NewStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopenedStore.Close()
+	reopened, err := reopenedStore.Get("atomic-interruption-output")
 	if err != nil {
 		t.Fatal(err)
 	}

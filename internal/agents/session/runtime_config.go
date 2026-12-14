@@ -2,10 +2,11 @@ package session
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
 	"fmt"
 	"time"
 
-	"denova/config"
 	"denova/internal/agents/conversationconfig"
 )
 
@@ -14,119 +15,148 @@ func (s *Session) RuntimeConfig() (conversationconfig.Snapshot, bool) {
 	if s == nil {
 		return conversationconfig.Snapshot{}, false
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.runtimeConfigLocked()
+	db, err := s.getDB()
+	if err != nil {
+		return conversationconfig.Snapshot{}, false
+	}
+	header, found, err := loadSessionHeader(context.Background(), db.reader, s.ID)
+	if err != nil || !found || header.RuntimeConfig == nil || header.RuntimeConfigRevision == 0 {
+		return conversationconfig.Snapshot{}, false
+	}
+	return conversationconfig.Snapshot{
+		Config:   header.RuntimeConfig.Clone(),
+		Revision: header.RuntimeConfigRevision,
+	}, true
 }
 
-// EnsureRuntimeConfig initializes a legacy session exactly once. Concurrent
-// initializers converge through the canonical journal lease and return the
-// winning durable snapshot.
+// EnsureRuntimeConfig initializes a session's runtime config exactly once.
 func (s *Session) EnsureRuntimeConfig(seed conversationconfig.Config) (conversationconfig.Snapshot, error) {
 	if err := conversationconfig.ValidateShape(seed, seed.AgentKind); err != nil {
 		return conversationconfig.Snapshot{}, err
 	}
-	var snapshot conversationconfig.Snapshot
-	err := s.withCanonicalMutation(context.Background(), "initialize runtime config", func() error {
-		if existing, ok := s.runtimeConfigLocked(); ok {
-			if existing.AgentKind != seed.AgentKind {
-				return fmt.Errorf("conversation Agent kind is immutable: have=%q want=%q", existing.AgentKind, seed.AgentKind)
-			}
-			snapshot = existing
-			return nil
-		}
-		seed = seed.Clone()
-		now := time.Now().UTC()
-		revision := uint64(1)
-		kind, upgrade := runtimeConfigStorage(seed)
-		if _, err := s.appendJournalRecordsWithUpgradeLocked(upgrade, sessionPatchRecord{
-			Type: kind, RuntimeConfig: &seed,
-			RuntimeConfigRevision: revision, UpdatedAt: now,
-		}); err != nil {
+	db, err := s.getDB()
+	if err != nil {
+		return conversationconfig.Snapshot{}, err
+	}
+	ctx := context.Background()
+	var (
+		snapshot  conversationconfig.Snapshot
+		updatedAt time.Time
+	)
+	err = db.withWriteTx(ctx, func(conn *sql.Conn) error {
+		header, found, err := loadSessionHeader(ctx, conn, s.ID)
+		if err != nil {
 			return err
 		}
-		value := seed
-		s.runtimeConfig = &value
-		s.runtimeConfigRevision = revision
-		advanceUpdatedAt(s, now)
-		snapshot = conversationconfig.Snapshot{Config: value.Clone(), Revision: revision}
+		if !found {
+			return fmt.Errorf("%w: %s", ErrStoredSessionNotFound, s.ID)
+		}
+		if header.RuntimeConfig != nil && header.RuntimeConfigRevision > 0 {
+			if header.RuntimeConfig.AgentKind != seed.AgentKind {
+				return fmt.Errorf("conversation Agent kind is immutable: have=%q want=%q", header.RuntimeConfig.AgentKind, seed.AgentKind)
+			}
+			snapshot = conversationconfig.Snapshot{
+				Config:   header.RuntimeConfig.Clone(),
+				Revision: header.RuntimeConfigRevision,
+			}
+			return nil
+		}
+		cloned := seed.Clone()
+		raw, err := json.Marshal(cloned)
+		if err != nil {
+			return err
+		}
+		now := time.Now().UTC()
+		if now.Before(header.UpdatedAt) {
+			now = header.UpdatedAt
+		}
+		if _, err := conn.ExecContext(ctx, `
+			UPDATE sessions
+			SET runtime_config_json = ?, runtime_config_revision = 1, updated_at = ?
+			WHERE id = ?
+		`, string(raw), now.UnixNano(), s.ID); err != nil {
+			return err
+		}
+		updatedAt = now
+		snapshot = conversationconfig.Snapshot{Config: cloned, Revision: 1}
 		return nil
 	})
-	return snapshot, err
+	if err != nil {
+		return conversationconfig.Snapshot{}, err
+	}
+	if !updatedAt.IsZero() {
+		s.syncTimestamps(time.Time{}, updatedAt)
+	}
+	return snapshot, nil
 }
 
-// SetRuntimeConfig replaces one complete snapshot with compare-and-swap
-// protection so two open views cannot silently overwrite one another.
+// SetRuntimeConfig replaces the conversation runtime config using optimistic CAS.
 func (s *Session) SetRuntimeConfig(next conversationconfig.Config, expectedRevision uint64) (conversationconfig.Snapshot, error) {
 	if err := conversationconfig.ValidateShape(next, next.AgentKind); err != nil {
 		return conversationconfig.Snapshot{}, err
 	}
-	var snapshot conversationconfig.Snapshot
-	err := s.withCanonicalMutation(context.Background(), "update runtime config", func() error {
-		if s.runtimeConfig == nil {
+	db, err := s.getDB()
+	if err != nil {
+		return conversationconfig.Snapshot{}, err
+	}
+	ctx := context.Background()
+	var (
+		snapshot  conversationconfig.Snapshot
+		updatedAt time.Time
+	)
+	err = db.withWriteTx(ctx, func(conn *sql.Conn) error {
+		header, found, err := loadSessionHeader(ctx, conn, s.ID)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return fmt.Errorf("%w: %s", ErrStoredSessionNotFound, s.ID)
+		}
+		if header.RuntimeConfig == nil {
 			return conversationconfig.ErrNotInitialized
 		}
-		if next.AgentKind != s.runtimeConfig.AgentKind {
-			return fmt.Errorf("conversation Agent kind is immutable: have=%q want=%q", s.runtimeConfig.AgentKind, next.AgentKind)
+		if next.AgentKind != header.RuntimeConfig.AgentKind {
+			return fmt.Errorf("conversation Agent kind is immutable: have=%q want=%q", header.RuntimeConfig.AgentKind, next.AgentKind)
 		}
-		if next.CustomAgentID != s.runtimeConfig.CustomAgentID {
+		if next.CustomAgentID != header.RuntimeConfig.CustomAgentID {
 			return fmt.Errorf("conversation custom Agent is immutable; create a new conversation to switch Agents")
 		}
-		if expectedRevision == 0 || s.runtimeConfigRevision != expectedRevision {
-			return fmt.Errorf("%w: have=%d want=%d", conversationconfig.ErrRevisionConflict, s.runtimeConfigRevision, expectedRevision)
+		if expectedRevision == 0 || header.RuntimeConfigRevision != expectedRevision {
+			return fmt.Errorf("%w: have=%d want=%d", conversationconfig.ErrRevisionConflict, header.RuntimeConfigRevision, expectedRevision)
 		}
-		if err := s.projection.External.RequireIdle(); err != nil {
+		extProj, err := loadExternalProjection(ctx, conn, s.ID, header.ClearAfterSeq)
+		if err != nil {
 			return err
 		}
-		next = next.Clone()
-		revision := s.runtimeConfigRevision + 1
+		if err := extProj.RequireIdle(); err != nil {
+			return err
+		}
+		cloned := next.Clone()
+		raw, err := json.Marshal(cloned)
+		if err != nil {
+			return err
+		}
+		revision := header.RuntimeConfigRevision + 1
 		now := time.Now().UTC()
-		kind, upgrade := runtimeConfigStorage(next)
-		if _, err := s.appendJournalRecordsWithUpgradeLocked(upgrade, sessionPatchRecord{
-			Type: kind, RuntimeConfig: &next,
-			RuntimeConfigRevision: revision, UpdatedAt: now,
-		}); err != nil {
+		if now.Before(header.UpdatedAt) {
+			now = header.UpdatedAt
+		}
+		if _, err := conn.ExecContext(ctx, `
+			UPDATE sessions
+			SET runtime_config_json = ?, runtime_config_revision = ?, updated_at = ?
+			WHERE id = ?
+		`, string(raw), int64(revision), now.UnixNano(), s.ID); err != nil {
 			return err
 		}
-		value := next
-		s.runtimeConfig = &value
-		s.runtimeConfigRevision = revision
-		advanceUpdatedAt(s, now)
-		snapshot = conversationconfig.Snapshot{Config: value.Clone(), Revision: revision}
+		updatedAt = now
+		snapshot = conversationconfig.Snapshot{Config: cloned, Revision: revision}
 		return nil
 	})
-	return snapshot, err
-}
-
-func validateRuntimeConfigState(value *conversationconfig.Config, revision uint64, expectedAgentKind string) error {
-	if value == nil {
-		if revision != 0 {
-			return fmt.Errorf("runtime config revision exists without a config")
-		}
-		return nil
+	if err != nil {
+		return conversationconfig.Snapshot{}, err
 	}
-	if revision == 0 {
-		return fmt.Errorf("runtime config revision is missing")
+	if !updatedAt.IsZero() {
+		s.syncTimestamps(time.Time{}, updatedAt)
 	}
-	if err := conversationconfig.ValidateShape(*value, value.AgentKind); err != nil {
-		return err
-	}
-	if expectedAgentKind != "" && value.AgentKind != expectedAgentKind {
-		return fmt.Errorf("conversation Agent kind is immutable: have=%q want=%q", expectedAgentKind, value.AgentKind)
-	}
-	return nil
-}
-
-func (s *Session) runtimeConfigLocked() (conversationconfig.Snapshot, bool) {
-	if s.runtimeConfig == nil || s.runtimeConfigRevision == 0 {
-		return conversationconfig.Snapshot{}, false
-	}
-	return conversationconfig.Snapshot{Config: s.runtimeConfig.Clone(), Revision: s.runtimeConfigRevision}, true
-}
-
-func runtimeConfigStorage(selection conversationconfig.Config) (string, string) {
-	if selection.Engine().Kind != config.RuntimeNative {
-		return historyTypeRuntimePatch, "external-runtime-v1"
-	}
-	return historyTypeSessionPatch, ""
+	return snapshot, nil
 }

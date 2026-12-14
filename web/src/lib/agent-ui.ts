@@ -1,4 +1,12 @@
-import { fetchAPI, parseTimelineEventStream, responseAPIError } from './api-client/client'
+import {
+  createSSEConnectionScope,
+  fetchAPI,
+  parseTimelineEventStream,
+  responseAPIError,
+  SSE_HEADER_TIMEOUT_MS,
+  SSE_RECONNECT_HEADER_TIMEOUT_MS,
+  SSE_STALE_TIMEOUT_MS,
+} from './api-client/client'
 import type { AgentPageContext, ToolPresentation, UserMessageReference } from './api-client/types'
 import type { ChatAttachmentDescriptor, ChatAttachmentUpload } from './chat-attachments'
 
@@ -237,6 +245,10 @@ export class AgentChatTransport implements AgentTimelineTransport {
       ...this.scope,
     }
     const commandID = typeof payload.command_id === 'string' ? payload.command_id.trim() : ''
+    const connection = createSSEConnectionScope({
+      headerTimeoutMs: SSE_HEADER_TIMEOUT_MS,
+      signal: options.abortSignal,
+    })
     let response: Response
     try {
       response = await fetchAPI(this.api, {
@@ -246,39 +258,68 @@ export class AgentChatTransport implements AgentTimelineTransport {
           ...(options.headers ? Object.fromEntries(new Headers(options.headers).entries()) : {}),
         },
         body: JSON.stringify(payload),
-        signal: options.abortSignal,
+        signal: connection.signal,
       })
+      connection.markHeadersReceived()
       if (commandID) this.initialSubmissionOutcomes.set(commandID, initialSubmissionOutcomeForStatus(response.status))
-      if (!response.ok) throw await responseAPIError(response)
+      if (!response.ok) {
+        connection.cleanup()
+        throw await responseAPIError(response)
+      }
     } catch (error) {
+      connection.cleanup()
       if (commandID && !this.initialSubmissionOutcomes.has(commandID)) {
         this.initialSubmissionOutcomes.set(commandID, 'uncertain')
       }
       throw error
     }
-    if (!response.body) throw new Error('Agent display stream response has no body')
+    if (!response.body) {
+      connection.cleanup()
+      throw new Error('Agent display stream response has no body')
+    }
     // A successful HTTP response proves durable acceptance before the model finishes its turn.
     options.metadata?.onSubmissionAccepted?.()
-    return parseTimelineEventStream(response.body)
+    return parseTimelineEventStream(response.body, {
+      staleTimeoutMs: SSE_STALE_TIMEOUT_MS,
+      onStale: connection.abortStale,
+      onClose: connection.cleanup,
+    })
   }
 
   async reconnectToStream(options: AgentReconnectOptions = {}, signal?: AbortSignal): Promise<ReadableStream<TimelineStreamEvent> | null> {
-    const controller = new AbortController()
-    // Bound only the HTTP attachment. A model may keep the stream open for
-    // any duration; stopping/switching the conversation still aborts its reader.
-    const timer = setTimeout(() => controller.abort(new DOMException('Stream attachment timed out', 'TimeoutError')), 15_000)
+    // Bound only HTTP attachment and wire silence between server heartbeats.
+    // A model may keep the stream open indefinitely as long as heartbeats flow.
+    const connection = createSSEConnectionScope({
+      headerTimeoutMs: SSE_RECONNECT_HEADER_TIMEOUT_MS,
+      signal,
+    })
     try {
       const response = await fetchAPI(this.activeStreamURL(), {
         method: 'GET',
         headers: options.headers,
-        signal: AbortSignal.any([controller.signal, ...(signal ? [signal] : [])]),
+        signal: connection.signal,
       })
-      if (response.status === 204) return null
-      if (!response.ok) throw await responseAPIError(response)
-      if (!response.body) throw new Error('Agent display stream response has no body')
-      return parseTimelineEventStream(response.body)
-    } finally {
-      clearTimeout(timer)
+      connection.markHeadersReceived()
+      if (response.status === 204) {
+        connection.cleanup()
+        return null
+      }
+      if (!response.ok) {
+        connection.cleanup()
+        throw await responseAPIError(response)
+      }
+      if (!response.body) {
+        connection.cleanup()
+        throw new Error('Agent display stream response has no body')
+      }
+      return parseTimelineEventStream(response.body, {
+        staleTimeoutMs: SSE_STALE_TIMEOUT_MS,
+        onStale: connection.abortStale,
+        onClose: connection.cleanup,
+      })
+    } catch (error) {
+      connection.cleanup()
+      throw error
     }
   }
 

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { toast } from 'sonner'
 import { queryClient } from '@/lib/query-client'
 import { setConfiguredLocale } from '@/i18n'
-import { APIError, fetchAPI, parseSSEStream, requestJSON, responseAPIError, withErrorLogID } from './client'
+import { APIError, createSSEConnectionScope, fetchAPI, parseSSEStream, requestJSON, responseAPIError, SSEStreamStaleError, withErrorLogID } from './client'
 
 vi.mock('sonner', () => ({
   toast: {
@@ -273,5 +273,86 @@ describe('parseSSEStream', () => {
       { event: 'chunk', data: 'third' },
       { event: 'done', data: '{}' },
     ])
+  })
+
+  it('resets the liveness watchdog on heartbeat comments and aborts silent half-open streams', async () => {
+    vi.useFakeTimers()
+    try {
+      const encoder = new TextEncoder()
+      let sourceController!: ReadableStreamDefaultController<Uint8Array>
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) { sourceController = controller },
+      })
+      const onStale = vi.fn()
+      const onActivity = vi.fn()
+      const reader = parseSSEStream(body, {
+        staleTimeoutMs: 45_000,
+        onActivity,
+        onStale,
+      }).getReader()
+
+      const pendingRead = expect(reader.read()).rejects.toBeInstanceOf(SSEStreamStaleError)
+      await vi.advanceTimersByTimeAsync(15_000)
+      sourceController.enqueue(encoder.encode(': heartbeat\n\n'))
+      await vi.advanceTimersByTimeAsync(35_000)
+      // Total elapsed is 50s > 45s, yet heartbeat at 15s kept the stream alive.
+      expect(onActivity).toHaveBeenCalledTimes(1)
+      expect(onStale).not.toHaveBeenCalled()
+
+      await vi.advanceTimersByTimeAsync(10_000)
+      await pendingRead
+      expect(onStale).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('tightens the liveness deadline on foreground visibility wakeup after silence', async () => {
+    vi.useFakeTimers()
+    try {
+      const originalVisibility = Object.getOwnPropertyDescriptor(document, 'visibilityState')
+      let visibility: DocumentVisibilityState = 'hidden'
+      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => visibility })
+      try {
+        const body = new ReadableStream<Uint8Array>({ start() {} })
+        const onStale = vi.fn()
+        const reader = parseSSEStream(body, { staleTimeoutMs: 45_000, onStale }).getReader()
+        const pendingRead = expect(reader.read()).rejects.toBeInstanceOf(SSEStreamStaleError)
+
+        await vi.advanceTimersByTimeAsync(20_000)
+        expect(onStale).not.toHaveBeenCalled()
+
+        visibility = 'visible'
+        document.dispatchEvent(new Event('visibilitychange'))
+        await vi.advanceTimersByTimeAsync(3_000)
+
+        await pendingRead
+        expect(onStale).toHaveBeenCalledTimes(1)
+      } finally {
+        if (originalVisibility) Object.defineProperty(document, 'visibilityState', originalVisibility)
+        else delete (document as { visibilityState?: DocumentVisibilityState }).visibilityState
+      }
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('bounds SSE header establishment until markHeadersReceived clears the timeout', async () => {
+    vi.useFakeTimers()
+    try {
+      const timedOut = createSSEConnectionScope({ headerTimeoutMs: 20_000 })
+      await vi.advanceTimersByTimeAsync(20_000)
+      expect(timedOut.signal.aborted).toBe(true)
+      expect((timedOut.signal.reason as DOMException)?.name).toBe('TimeoutError')
+      timedOut.cleanup()
+
+      const established = createSSEConnectionScope({ headerTimeoutMs: 20_000 })
+      established.markHeadersReceived()
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(established.signal.aborted).toBe(false)
+      established.cleanup()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

@@ -290,17 +290,6 @@ func rewriteBranchAssets(items []branchItem, copier *branchAssetCopier) error {
 			}
 			item.display.Content = replacePathMap(item.display.Content, copier.copiedArtifacts)
 			item.display.Result = replacePathMap(item.display.Result, copier.copiedArtifacts)
-		case branchRecordDisplayPatch:
-			if item.displayPatch == nil {
-				continue
-			}
-			if item.displayPatch.Result != nil {
-				updated := replacePathMap(*item.displayPatch.Result, copier.copiedArtifacts)
-				item.displayPatch.Result = &updated
-			}
-			if item.displayPatch.ContentAppend != "" {
-				item.displayPatch.ContentAppend = replacePathMap(item.displayPatch.ContentAppend, copier.copiedArtifacts)
-			}
 		}
 	}
 	return nil

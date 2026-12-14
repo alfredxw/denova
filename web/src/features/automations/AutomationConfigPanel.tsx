@@ -206,7 +206,6 @@ function AutomationRunList({ task, activeRunId, onOpenRun }: { task: AutomationT
           <div className="flex items-center gap-2">
             <span className="font-medium">{t(`automations.runs.status.${run.status}`)}</span>
             <span className="text-[11px] text-[var(--nova-text-faint)]">{new Date(run.started_at).toLocaleString()}</span>
-            {run.output_path && <span className="ml-auto truncate text-[11px] text-[var(--nova-text-faint)]">{run.output_path}</span>}
             {run.session_id && (
               <button
                 type="button"

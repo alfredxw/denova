@@ -86,14 +86,13 @@ func newAutomationResource(novaDir, projectID, workspace, projectStoreDir string
 					return nil, err
 				}
 				value.applyDefinition(&current)
-				task, err := store.UpdateInScopeIfRevision(scope, mutation.ID, current, mutation.Revision)
+				task, err := store.UpdateIfDefinitionRevision(mutation.ID, current, mutation.Revision)
 				return automationMutationReceipt(mutation, task, err)
 			case ApplyDelete:
-				scope, _, err := automationConfigTarget(mutation.Scope, workspace)
-				if err != nil {
+				if _, _, err := automationConfigTarget(mutation.Scope, workspace); err != nil {
 					return nil, err
 				}
-				if err := store.DeleteInScopeIfRevision(scope, mutation.ID, mutation.Revision); err != nil {
+				if err := store.DeleteIfDefinitionRevision(mutation.ID, mutation.Revision); err != nil {
 					return nil, err
 				}
 				return configMutationReceipt{Resource: mutation.Resource, Operation: mutation.Operation, ID: mutation.ID, Revision: mutation.Revision}, nil
@@ -110,7 +109,7 @@ func automationMutationReceipt(mutation Mutation, task automation.Task, err erro
 	}
 	return configMutationReceipt{
 		Resource: mutation.Resource, Operation: mutation.Operation, ID: task.CatalogID,
-		Revision: task.Revision, Value: automationDefinitionFromTask(task),
+		Revision: automation.TaskDefinitionRevision(task), Value: automationDefinitionFromTask(task),
 	}, nil
 }
 
@@ -122,20 +121,19 @@ type automationDefinitionTarget struct {
 // Scheduler state, run history, durable command identities, and host effects
 // never enter model context through config_read or mutation receipts.
 type automationDefinition struct {
-	ID                  string                         `json:"id"`
-	CatalogID           string                         `json:"catalog_id,omitempty"`
-	Revision            string                         `json:"revision"`
-	Scope               string                         `json:"scope"`
-	Target              automationDefinitionTarget     `json:"target"`
-	Enabled             bool                           `json:"enabled"`
-	Name                string                         `json:"name"`
-	Template            string                         `json:"template"`
-	Prompt              string                         `json:"prompt"`
-	ModelProfileID      string                         `json:"model_profile_id,omitempty"`
-	SessionStrategy     string                         `json:"session_strategy"`
-	Schedule            automation.Schedule            `json:"schedule"`
-	Triggers            []automation.TriggerDefinition `json:"triggers"`
-	DefaultActionPolicy string                         `json:"default_action_policy"`
+	ID              string                         `json:"id"`
+	CatalogID       string                         `json:"catalog_id,omitempty"`
+	Revision        string                         `json:"revision"`
+	Scope           string                         `json:"scope"`
+	Target          automationDefinitionTarget     `json:"target"`
+	Enabled         bool                           `json:"enabled"`
+	Name            string                         `json:"name"`
+	Template        string                         `json:"template"`
+	Prompt          string                         `json:"prompt"`
+	ModelProfileID  string                         `json:"model_profile_id,omitempty"`
+	SessionStrategy string                         `json:"session_strategy"`
+	Schedule        automation.Schedule            `json:"schedule"`
+	Triggers        []automation.TriggerDefinition `json:"triggers"`
 }
 
 func automationDefinitions(tasks []automation.Task) []automationDefinition {
@@ -148,12 +146,11 @@ func automationDefinitions(tasks []automation.Task) []automationDefinition {
 
 func automationDefinitionFromTask(task automation.Task) automationDefinition {
 	return automationDefinition{
-		ID: task.ID, CatalogID: task.CatalogID, Revision: task.Revision, Scope: task.Scope,
+		ID: task.ID, CatalogID: task.CatalogID, Revision: automation.TaskDefinitionRevision(task), Scope: task.Scope,
 		Target: automationDefinitionTarget{Kind: task.Target.Kind}, Enabled: task.Enabled,
 		Name: task.Name, Template: task.Template, Prompt: task.Prompt, ModelProfileID: task.ModelProfileID,
 		SessionStrategy: task.SessionStrategy,
 		Schedule:        task.Schedule, Triggers: append([]automation.TriggerDefinition(nil), task.Triggers...),
-		DefaultActionPolicy: task.DefaultActionPolicy,
 	}
 }
 

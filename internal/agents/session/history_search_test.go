@@ -51,13 +51,13 @@ func TestHistorySearchCacheTracksExternalMutationsWithoutOpeningSessions(t *test
 		t.Fatal(err)
 	}
 	search("progress preview", true)
+	if err := writer.DeleteByPrefix("search"); err != nil {
+		t.Fatal(err)
+	}
 	if err := writer.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Remove(sess.filePath); err != nil {
-		t.Fatal(err)
-	}
 	if _, err := reader.SearchHistoryContent(context.Background(), "search", "new beacon"); !os.IsNotExist(err) {
-		t.Fatalf("deleted journal returned cached content: %v", err)
+		t.Fatalf("deleted session returned cached content: %v", err)
 	}
 }

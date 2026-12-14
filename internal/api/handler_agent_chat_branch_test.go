@@ -144,3 +144,74 @@ func TestAgentChatSessionBranchHTTPFlow(t *testing.T) {
 		t.Fatalf("missing session status = %d, want 404", missingSessResp.Code)
 	}
 }
+
+func TestAgentChatSessionExportMarkdownAndJSONL(t *testing.T) {
+	ctx := context.Background()
+	application := newTestApplication(t)
+	server := NewServer(application, ":0")
+
+	projectDir := filepath.Join(t.TempDir(), "export-project")
+	if err := os.MkdirAll(projectDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	project, err := application.AgentChat().AddProject(projectDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	created, err := application.AgentChat().CreateSession(project.ID, "Export Test", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime, err := application.AgentChat().ProjectRuntime(ctx, project.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess, err := runtime.SessionStore.Get(created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sess.AppendWithMetadata(agentschema.UserMessage("Hello world"), session.MessageMetadata{MessageID: "u-1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := sess.AppendWithMetadata(agentschema.AssistantMessage("Hi there!", nil), session.MessageMetadata{MessageID: "a-1", DisplayPhase: session.DisplayPhaseFinal}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Default format is Markdown.
+	mdResp := ut.PerformRequest(server.engine.Engine, consts.MethodGet,
+		fmt.Sprintf("/api/projects/%s/agent-chat/session/export?session_id=%s", project.ID, created.ID), nil)
+	if mdResp.Code != consts.StatusOK {
+		t.Fatalf("markdown export status = %d body=%s", mdResp.Code, mdResp.Body.String())
+	}
+	if ct := string(mdResp.Header().ContentType()); ct != "text/markdown; charset=utf-8" {
+		t.Fatalf("markdown content-type = %q", ct)
+	}
+	if !bytes.Contains(mdResp.Body.Bytes(), []byte("Hello world")) || !bytes.Contains(mdResp.Body.Bytes(), []byte("Hi there!")) {
+		t.Fatalf("markdown export missing messages: %s", mdResp.Body.String())
+	}
+
+	// format=jsonl returns NDJSON starting with session header and all entries.
+	jsonlResp := ut.PerformRequest(server.engine.Engine, consts.MethodGet,
+		fmt.Sprintf("/api/projects/%s/agent-chat/session/export?session_id=%s&format=jsonl", project.ID, created.ID), nil)
+	if jsonlResp.Code != consts.StatusOK {
+		t.Fatalf("jsonl export status = %d body=%s", jsonlResp.Code, jsonlResp.Body.String())
+	}
+	if ct := string(jsonlResp.Header().ContentType()); ct != "application/x-ndjson; charset=utf-8" {
+		t.Fatalf("jsonl content-type = %q", ct)
+	}
+	rawLines := bytes.Split(bytes.TrimSpace(jsonlResp.Body.Bytes()), []byte("\n"))
+	if len(rawLines) != 3 {
+		t.Fatalf("jsonl export lines = %d, want 3:\n%s", len(rawLines), jsonlResp.Body.String())
+	}
+	var hdr map[string]any
+	if err := json.Unmarshal(rawLines[0], &hdr); err != nil || hdr["type"] != "session" || hdr["id"] != created.ID {
+		t.Fatalf("jsonl export header = %s err=%v", rawLines[0], err)
+	}
+
+	// Invalid format returns 400.
+	badResp := ut.PerformRequest(server.engine.Engine, consts.MethodGet,
+		fmt.Sprintf("/api/projects/%s/agent-chat/session/export?session_id=%s&format=xml", project.ID, created.ID), nil)
+	if badResp.Code != consts.StatusBadRequest {
+		t.Fatalf("invalid format status = %d, want 400", badResp.Code)
+	}
+}

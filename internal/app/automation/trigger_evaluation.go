@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"time"
 
@@ -11,57 +12,137 @@ import (
 	"denova/internal/book"
 )
 
-type chapterBatchTriggerScope struct {
-	Number            int
-	End               int
-	Fingerprint       string
-	LegacyFingerprint string
-	Evidence          []automation.TriggerEvidence
+type chapterBatchScope struct {
+	Number   int
+	End      int
+	Paths    []string
+	Evidence []automation.TriggerEvidence
 }
 
-func (s *Service) evaluateTrigger(_ context.Context, snap *automationWorkspaceSnapshot, now time.Time, _ string, task automation.Task, trigger automation.TriggerDefinition) (automation.TriggerMatch, automation.TriggerState, bool, error) {
-	state := task.TriggerState[s.triggerStateKey(snap, task, trigger)]
-	state.LastCheckedAt = now
-	switch trigger.Type {
-	case automation.TriggerTypeSchedule:
-		return s.evaluateScheduleTrigger(snap, now, task, trigger, state)
-	case automation.TriggerTypeChapterBatch:
-		return s.evaluateChapterBatchTrigger(snap, now, task, trigger, state)
-	case automation.TriggerTypeSemantic:
-		return automation.TriggerMatch{}, state, false, fmt.Errorf("semantic trigger evaluation requires the durable coordinator")
-	case automation.TriggerTypeManual:
-		return automation.TriggerMatch{}, state, false, nil
-	default:
-		return automation.TriggerMatch{}, state, false, fmt.Errorf("unsupported automation trigger type %q", trigger.Type)
+func (s *Service) runScheduleTrigger(
+	ctx context.Context,
+	snap *automationWorkspaceSnapshot,
+	store *automation.Store,
+	now time.Time,
+	task automation.Task,
+	trigger automation.TriggerDefinition,
+) (automation.TriggerInboxItem, automation.RunResult, error) {
+	wm := task.TriggerWatermarks[trigger.ID]
+	last := wm.LastFiredAt
+	if last.IsZero() && task.LastRun != nil {
+		last = task.LastRun.StartedAt
 	}
-}
-
-func (s *Service) triggerStateKey(snap *automationWorkspaceSnapshot, task automation.Task, trigger automation.TriggerDefinition) string {
-	if task.Scope != automation.ScopeUser {
-		return trigger.ID
+	slot := automation.ScheduleSlot(now, trigger.Schedule)
+	if slot == wm.LastScheduleSlot || !automation.ScheduleDue(now, last, trigger.Schedule) {
+		return automation.TriggerInboxItem{}, automation.RunResult{}, nil
 	}
-	return trigger.ID + "@workspace:" + automation.EvidenceFingerprint(canonicalAutomationWorkspace(snap.workspace))
-}
 
-func (s *Service) triggerFingerprintParts(snap *automationWorkspaceSnapshot, task automation.Task) []string {
-	if task.Scope != automation.ScopeUser {
-		return nil
+	evidence := []automation.TriggerEvidence{{
+		Source:  automation.TriggerSchedule,
+		Title:   trigger.Schedule.Kind,
+		Snippet: trigger.Schedule.Cron,
+	}}
+	title := fmt.Sprintf("%s scheduled trigger", task.Name)
+	summary := fmt.Sprintf("Schedule %s is due at %s.", trigger.Schedule.Kind, now.Local().Format(book.DisplayTimeFormat))
+
+	wm.LastCheckedAt = now
+	wm.LastFiredAt = now
+	wm.LastScheduleSlot = slot
+	wm.LastError = ""
+	if err := store.UpdateWatermark(automationTaskStoreID(task), trigger.ID, wm); err != nil {
+		return automation.TriggerInboxItem{}, automation.RunResult{}, err
 	}
-	return []string{"workspace=" + canonicalAutomationWorkspace(snap.workspace)}
+
+	return s.fireMatchedTrigger(ctx, snap, store, task, trigger, automation.TriggerSchedule, title, summary, evidence)
 }
 
-func (s *Service) nextChapterBatchTriggerScope(snap *automationWorkspaceSnapshot, task automation.Task, trigger automation.TriggerDefinition, state automation.TriggerState, includeContent bool, dedupeBatchState bool) (chapterBatchTriggerScope, automation.TriggerState, bool, error) {
+func (s *Service) runChapterBatchTrigger(
+	ctx context.Context,
+	snap *automationWorkspaceSnapshot,
+	store *automation.Store,
+	now time.Time,
+	task automation.Task,
+	trigger automation.TriggerDefinition,
+) (automation.TriggerInboxItem, automation.RunResult, error) {
+	wm := task.TriggerWatermarks[trigger.ID]
+	batch, ready, err := s.currentChapterBatch(snap, trigger, false)
+	if err != nil || !ready {
+		return automation.TriggerInboxItem{}, automation.RunResult{}, err
+	}
+	if batch.Number < wm.LastChapterBatch {
+		return automation.TriggerInboxItem{}, automation.RunResult{}, nil
+	}
+	if batch.Number == wm.LastChapterBatch && slices.Equal(batch.Paths, wm.LastBatchPaths) {
+		return automation.TriggerInboxItem{}, automation.RunResult{}, nil
+	}
+
+	title := fmt.Sprintf("%s reached chapter batch %d", task.Name, batch.Number)
+	summary := fmt.Sprintf("Chapter batch %d is ready: %d non-empty chapters reached at %s.", batch.Number, batch.End, now.Local().Format(book.DisplayTimeFormat))
+
+	wm.LastCheckedAt = now
+	wm.LastFiredAt = now
+	wm.LastChapterBatch = batch.Number
+	wm.LastBatchPaths = batch.Paths
+	wm.LastError = ""
+	if err := store.UpdateWatermark(automationTaskStoreID(task), trigger.ID, wm); err != nil {
+		return automation.TriggerInboxItem{}, automation.RunResult{}, err
+	}
+
+	return s.fireMatchedTrigger(ctx, snap, store, task, trigger, automation.TriggerChapterBatch, title, summary, batch.Evidence)
+}
+
+func (s *Service) fireMatchedTrigger(
+	ctx context.Context,
+	snap *automationWorkspaceSnapshot,
+	store *automation.Store,
+	task automation.Task,
+	trigger automation.TriggerDefinition,
+	triggerSource string,
+	title string,
+	summary string,
+	evidence []automation.TriggerEvidence,
+) (automation.TriggerInboxItem, automation.RunResult, error) {
+	run := s.newRunRecord(snap, task, trigger.ID, triggerSource, evidence)
+	delivered, deliverErr := s.deliverRun(ctx, snap, task, run, true)
+
+	var item automation.TriggerInboxItem
+	if automation.EffectiveNotifyPolicy(trigger) == automation.NotifyPolicyInbox {
+		notifySummary := summary
+		if deliverErr != nil {
+			notifySummary = fmt.Sprintf("%s\nError: %v", summary, deliverErr)
+		}
+		created, inboxErr := store.CreateInboxItem(automation.TriggerInboxItem{
+			TaskID:       task.ID,
+			TriggerID:    trigger.ID,
+			ProjectID:    snap.projectID,
+			Workspace:    snap.workspace,
+			Status:       automation.InboxStatusAutoRun,
+			NotifyPolicy: automation.NotifyPolicyInbox,
+			Title:        title,
+			Summary:      notifySummary,
+			Evidence:     evidence,
+			RunID:        delivered.ID,
+		})
+		if inboxErr != nil {
+			slog.WarnContext(ctx, "[automation-trigger] create inbox notice failed", "task_id", task.ID, "err", inboxErr)
+		} else {
+			item = created
+		}
+	}
+	return item, automation.RunResult{Task: task, Run: delivered}, deliverErr
+}
+
+func (s *Service) currentChapterBatch(snap *automationWorkspaceSnapshot, trigger automation.TriggerDefinition, includeContent bool) (chapterBatchScope, bool, error) {
 	batchSize := trigger.ChapterBatchSize
 	if batchSize < 1 {
 		batchSize = 5
 	}
-	bookService := snap.bookService
-	if bookService == nil {
-		return chapterBatchTriggerScope{}, state, false, nil
+	if snap == nil || snap.bookService == nil {
+		return chapterBatchScope{}, false, nil
 	}
-	summary, err := bookService.Summary()
+	summary, err := snap.bookService.Summary()
 	if err != nil {
-		return chapterBatchTriggerScope{}, state, false, err
+		return chapterBatchScope{}, false, err
 	}
 	chapters := make([]book.ChapterSummary, 0, len(summary.Chapters))
 	for _, chapter := range summary.Chapters {
@@ -70,89 +151,42 @@ func (s *Service) nextChapterBatchTriggerScope(snap *automationWorkspaceSnapshot
 		}
 	}
 	if len(chapters) < batchSize {
-		return chapterBatchTriggerScope{}, state, false, nil
+		return chapterBatchScope{}, false, nil
 	}
 	batchNumber := len(chapters) / batchSize
 	batchEnd := batchNumber * batchSize
 	batchStart := batchEnd - batchSize
 	batch := chapters[batchStart:batchEnd]
-	fingerprintParts := append(s.triggerFingerprintParts(snap, task), task.ID, trigger.ID, fmt.Sprintf("batch_size=%d", batchSize), fmt.Sprintf("batch=%d", batchNumber))
-	legacyFingerprintParts := append([]string(nil), fingerprintParts...)
-	evidence := make([]automation.TriggerEvidence, 0, len(batch))
-	source := "chapter_batch"
+
+	source := automation.TriggerChapterBatch
 	if trigger.Type == automation.TriggerTypeSemantic {
 		source = "semantic_chapter_batch"
 	}
+	paths := make([]string, 0, len(batch))
+	evidence := make([]automation.TriggerEvidence, 0, len(batch))
 	for _, chapter := range batch {
-		fingerprintParts = append(fingerprintParts, chapter.Path)
-		legacyFingerprintParts = append(legacyFingerprintParts, chapter.Path, fmt.Sprintf("words=%d", chapter.Words), chapter.UpdatedAt)
+		paths = append(paths, chapter.Path)
 		snippet := fmt.Sprintf("batch=%d words=%d status=%s updated=%s", batchNumber, chapter.Words, chapter.Status, chapter.UpdatedAt)
 		if includeContent {
-			if content, err := bookService.ReadFile(chapter.Path); err == nil {
+			if content, readErr := snap.bookService.ReadFile(chapter.Path); readErr == nil {
 				snippet = fmt.Sprintf("%s\ncontent_excerpt=%s", snippet, trimForTriggerSnippet(content, 1400))
 			} else {
-				slog.ErrorContext(context.Background(), fmt.Sprintf("[automation-trigger] read chapter batch evidence failed path=%s err=%v", chapter.Path, err))
+				slog.WarnContext(context.Background(), "[automation-trigger] read chapter batch excerpt failed", "path", chapter.Path, "err", readErr)
 			}
 		}
-		evidence = append(evidence, automation.TriggerEvidence{Source: source, Title: chapter.DisplayTitle, Ref: chapter.Path, Snippet: snippet})
+		evidence = append(evidence, automation.TriggerEvidence{
+			Source:  source,
+			Title:   chapter.DisplayTitle,
+			Ref:     chapter.Path,
+			Snippet: snippet,
+		})
 	}
-	scope := chapterBatchTriggerScope{
-		Number:            batchNumber,
-		End:               batchEnd,
-		Fingerprint:       automation.EvidenceFingerprint(fingerprintParts...),
-		LegacyFingerprint: automation.EvidenceFingerprint(legacyFingerprintParts...),
-		Evidence:          evidence,
-	}
-	if dedupeBatchState {
-		if scope.Fingerprint == state.LastEvidenceFingerprint || scope.Fingerprint == state.LastObservationFingerprint || scope.LegacyFingerprint == state.LastEvidenceFingerprint || scope.LegacyFingerprint == state.LastObservationFingerprint {
-			state.LastEvidenceFingerprint = scope.Fingerprint
-			state.LastObservationFingerprint = scope.Fingerprint
-			return chapterBatchTriggerScope{}, state, false, nil
-		}
-		state.LastObservationFingerprint = scope.Fingerprint
-	}
-	return scope, state, true, nil
-}
-
-func (s *Service) evaluateChapterBatchTrigger(snap *automationWorkspaceSnapshot, now time.Time, task automation.Task, trigger automation.TriggerDefinition, state automation.TriggerState) (automation.TriggerMatch, automation.TriggerState, bool, error) {
-	batch, nextState, matched, err := s.nextChapterBatchTriggerScope(snap, task, trigger, state, false, true)
-	if err != nil {
-		return automation.TriggerMatch{}, nextState, false, err
-	}
-	if !matched {
-		return automation.TriggerMatch{}, nextState, false, nil
-	}
-	return automation.TriggerMatch{
-		TaskID:      task.ID,
-		TriggerID:   trigger.ID,
-		Title:       fmt.Sprintf("%s reached chapter batch %d", task.Name, batch.Number),
-		Summary:     fmt.Sprintf("Chapter batch %d is ready: %d non-empty chapters reached at %s.", batch.Number, batch.End, now.Local().Format(book.DisplayTimeFormat)),
-		Evidence:    batch.Evidence,
-		Fingerprint: batch.Fingerprint,
-	}, nextState, true, nil
-}
-
-func (s *Service) evaluateScheduleTrigger(snap *automationWorkspaceSnapshot, now time.Time, task automation.Task, trigger automation.TriggerDefinition, state automation.TriggerState) (automation.TriggerMatch, automation.TriggerState, bool, error) {
-	last := state.LastMatchedAt
-	if last.IsZero() && task.LastRun != nil && (task.Scope != automation.ScopeUser || canonicalAutomationWorkspace(task.LastRun.Workspace) == canonicalAutomationWorkspace(snap.workspace)) {
-		last = task.LastRun.StartedAt
-	}
-	if !scheduleDueForTrigger(now, last, trigger.Schedule) {
-		return automation.TriggerMatch{}, state, false, nil
-	}
-	minute := now.Truncate(time.Minute).Format(time.RFC3339)
-	fingerprintParts := append(s.triggerFingerprintParts(snap, task), task.ID, trigger.ID, trigger.Schedule.Cron, minute)
-	return automation.TriggerMatch{
-		TaskID: task.ID, TriggerID: trigger.ID,
-		Title:       fmt.Sprintf("%s scheduled trigger", task.Name),
-		Summary:     fmt.Sprintf("Schedule %s is due at %s.", trigger.Schedule.Kind, now.Local().Format(book.DisplayTimeFormat)),
-		Fingerprint: automation.EvidenceFingerprint(fingerprintParts...),
-		Evidence:    []automation.TriggerEvidence{{Source: "schedule", Title: trigger.Schedule.Kind, Snippet: trigger.Schedule.Cron}},
-	}, state, true, nil
-}
-
-func scheduleDueForTrigger(now, last time.Time, schedule automation.Schedule) bool {
-	return automation.ScheduleDue(now, last, schedule)
+	return chapterBatchScope{
+		Number:   batchNumber,
+		End:      batchEnd,
+		Paths:    paths,
+		Evidence: evidence,
+	}, true, nil
 }
 
 func trimForTriggerSnippet(value string, limit int) string {

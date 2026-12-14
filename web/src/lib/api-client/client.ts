@@ -2,10 +2,28 @@ import i18next from '@/i18n'
 import { toast } from '@/lib/toast'
 import { queryClient } from '@/lib/query-client'
 import { errorMessage } from '@/lib/error-diagnostics'
-import { parseSSEStream } from './sse'
+import {
+  createSSEConnectionScope,
+  isSSEStreamStaleError,
+  parseSSEStream,
+  SSE_HEADER_TIMEOUT_MS,
+  SSE_RECONNECT_HEADER_TIMEOUT_MS,
+  SSE_STALE_TIMEOUT_MS,
+  SSEStreamStaleError,
+  type SSEStreamParseOptions,
+} from './sse'
 import type { TimelineStreamEvent } from '@/lib/agent-ui'
 
-export { parseSSEStream }
+export {
+  createSSEConnectionScope,
+  isSSEStreamStaleError,
+  parseSSEStream,
+  SSE_HEADER_TIMEOUT_MS,
+  SSE_RECONNECT_HEADER_TIMEOUT_MS,
+  SSE_STALE_TIMEOUT_MS,
+  SSEStreamStaleError,
+}
+export type { SSEStreamParseOptions }
 
 export const jsonHeaders = { 'Content-Type': 'application/json' }
 const REQUEST_ID_HEADER = 'X-Request-ID'
@@ -179,8 +197,11 @@ const TIMELINE_EVENT_TYPES = new Set<TimelineStreamEvent['event']>([
 ])
 
 /** Parses the typed Timeline SSE wire protocol with monotonic `id:` sequence numbers. */
-export function parseTimelineEventStream(body: ReadableStream<Uint8Array>): ReadableStream<TimelineStreamEvent> {
-  return parseSSEStream(body).pipeThrough(new TransformStream({
+export function parseTimelineEventStream(
+  body: ReadableStream<Uint8Array>,
+  options: SSEStreamParseOptions = {},
+): ReadableStream<TimelineStreamEvent> {
+  return parseSSEStream(body, options).pipeThrough(new TransformStream({
     transform(frame, controller) {
       if (!TIMELINE_EVENT_TYPES.has(frame.event as TimelineStreamEvent['event'])) {
         throw new Error(`Unknown timeline stream event: ${frame.event}`)

@@ -105,9 +105,13 @@ func TestReleasedLifecycleReadOnlyOpenAndBackedUpUpgrade(t *testing.T) {
 			if err := log.Close(); err != nil {
 				t.Fatal(err)
 			}
-			original, err := os.ReadFile(journalPath)
-			if err != nil {
-				t.Fatal(err)
+			isJSONL := kind == agentrun.AgentKindInteractiveStory
+			var original []byte
+			if isJSONL {
+				original, err = os.ReadFile(journalPath)
+				if err != nil {
+					t.Fatal(err)
+				}
 			}
 			source := agent.SourceFunc(func(context.Context, agent.PrepareRequest) (agent.Definition, error) {
 				t.Error("opening or queueing a released Session prepared execution")
@@ -136,8 +140,10 @@ func TestReleasedLifecycleReadOnlyOpenAndBackedUpUpgrade(t *testing.T) {
 			if snapshot.ActiveRunID != "" || statuses["released-completed"] != agentschema.ResultCompleted || statuses["released-incomplete"] != agentschema.ResultIncomplete {
 				t.Fatalf("released state=%+v", snapshot)
 			}
-			if current, err := os.ReadFile(journalPath); err != nil || !bytes.Equal(current, original) {
-				t.Fatalf("read-only open changed released journal: %v", err)
+			if isJSONL {
+				if current, err := os.ReadFile(journalPath); err != nil || !bytes.Equal(current, original) {
+					t.Fatalf("read-only open changed released journal: %v", err)
+				}
 			}
 			queued, err := sess.Queue(ctx, agent.Input{Text: "New durable input", IdempotencyKey: "upgrade-once"})
 			if err != nil {
@@ -146,9 +152,11 @@ func TestReleasedLifecycleReadOnlyOpenAndBackedUpUpgrade(t *testing.T) {
 			if _, err := sess.Queue(ctx, agent.Input{Text: "New durable input", IdempotencyKey: "upgrade-once"}); err != nil {
 				t.Fatal(err)
 			}
-			backup, err := os.ReadFile(journalPath + ".pre-resilience-v1.bak")
-			if err != nil || !bytes.Equal(backup, original) {
-				t.Fatalf("upgrade did not preserve released bytes: %v", err)
+			if isJSONL {
+				backup, err := os.ReadFile(journalPath + ".pre-resilience-v1.bak")
+				if err != nil || !bytes.Equal(backup, original) {
+					t.Fatalf("upgrade did not preserve released bytes: %v", err)
+				}
 			}
 			if err := owner.Close(ctx); err != nil {
 				t.Fatal(err)
@@ -161,9 +169,12 @@ func TestReleasedLifecycleReadOnlyOpenAndBackedUpUpgrade(t *testing.T) {
 			if _, err := upgradedLog.Replay(ctx, func(record agentsession.Record) error { revision = record.Revision; return nil }); err != nil {
 				t.Fatal(err)
 			}
-			beforeCheckpoint, err := os.ReadFile(journalPath)
-			if err != nil {
-				t.Fatal(err)
+			var beforeCheckpoint []byte
+			if isJSONL {
+				beforeCheckpoint, err = os.ReadFile(journalPath)
+				if err != nil {
+					t.Fatal(err)
+				}
 			}
 			state.Version = 2
 			state.ContextData = nil
@@ -179,13 +190,15 @@ func TestReleasedLifecycleReadOnlyOpenAndBackedUpUpgrade(t *testing.T) {
 			if err := upgradedLog.Close(); err != nil {
 				t.Fatal(err)
 			}
-			backup, err = os.ReadFile(journalPath + ".pre-incremental-compaction-v2.bak")
-			if err != nil || !bytes.Equal(backup, beforeCheckpoint) {
-				t.Fatalf("incremental checkpoint backup changed: %v", err)
-			}
-			indexPath := journalPath[:len(journalPath)-len(".jsonl")] + ".idx.json"
-			if err := os.Remove(indexPath); err != nil && !os.IsNotExist(err) {
-				t.Fatal(err)
+			if isJSONL {
+				backup, err := os.ReadFile(journalPath + ".pre-incremental-compaction-v2.bak")
+				if err != nil || !bytes.Equal(backup, beforeCheckpoint) {
+					t.Fatalf("incremental checkpoint backup changed: %v", err)
+				}
+				indexPath := journalPath[:len(journalPath)-len(".jsonl")] + ".idx.json"
+				if err := os.Remove(indexPath); err != nil && !os.IsNotExist(err) {
+					t.Fatal(err)
+				}
 			}
 			reopened, err := agent.New(ctx, source, agent.WithSessionStore(store))
 			if err != nil {

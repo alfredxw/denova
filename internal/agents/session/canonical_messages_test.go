@@ -3,7 +3,6 @@ package session
 import (
 	"context"
 	"fmt"
-	"os"
 	"reflect"
 	"testing"
 
@@ -95,7 +94,6 @@ func TestColdCanonicalWindowPreservesSemanticCoordinates(t *testing.T) {
 		t.Fatal(err)
 	}
 	ordered = append(ordered, feedback, restoredState)
-	path := sess.filePath
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -122,13 +120,6 @@ func TestColdCanonicalWindowPreservesSemanticCoordinates(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Fatal("retained window changed context-state order or archive coordinates")
 	}
-	info, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if bytes := sess.journal.ReplayStats().LastRangeBytesRead; bytes >= info.Size()/4 {
-		t.Fatalf("tail window read=%d journal=%d", bytes, info.Size())
-	}
 	if _, err := sess.ReadCanonicalWindow(t.Context(), len(ordered)+1, archive); err == nil {
 		t.Fatal("accepted a changed canonical count")
 	}
@@ -148,7 +139,7 @@ func TestReadCanonicalMessagesRebuildsBeyondResidentWindow(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	total := sessionRecentTransactionLimit + 25
+	const total = 225
 	batch := make([]*agentschema.Message, total)
 	for index := 0; index < total; index++ {
 		batch[index] = agentschema.UserMessage(fmt.Sprintf("message-%03d", index))
@@ -156,20 +147,21 @@ func TestReadCanonicalMessagesRebuildsBeyondResidentWindow(t *testing.T) {
 	if err := sess.AppendContextMessages(batch...); err != nil {
 		t.Fatal(err)
 	}
-	if err := sess.Close(); err != nil {
+	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
 	store, err = NewStore(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer store.Close()
 	sess, err = store.Get("canonical-window")
 	if err != nil {
 		t.Fatal(err)
 	}
 	resident, base, durable := sess.MessageWindow()
-	if len(resident) != sessionRecentTransactionLimit || base != total-sessionRecentTransactionLimit || durable != total {
-		t.Fatalf("resident window len=%d base=%d durable=%d", len(resident), base, durable)
+	if len(resident) != total || base != 0 || durable != total {
+		t.Fatalf("message window len=%d base=%d durable=%d", len(resident), base, durable)
 	}
 
 	messages, err := sess.ReadCanonicalMessages(context.Background())

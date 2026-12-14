@@ -218,7 +218,7 @@ func New(ctx context.Context, cfg *config.Config) (_ *App, err error) {
 		agentexecution.WithProfiles(app.executionProfiles()...),
 		agentexecution.WithSessionStore(canonicalSessions),
 		agentexecution.WithChildDefinitionResolver(agentexecution.ChildDefinitionResolverFunc(app.prepareChildDefinition)),
-		agentexecution.WithToolMutationApplier(app.automationApp.ApplyToolMutation),
+		agentexecution.WithToolMutationApplier(app.automationApp.NotifyToolMutation),
 		agentexecution.WithPermissionRuleStore(agentexecution.PermissionRuleStore{
 			Load: func(context.Context) ([]config.AgentApprovalRule, error) {
 				layered, err := app.SettingsService().Snapshot(settingsapp.Global())
@@ -330,6 +330,9 @@ func (a *App) ensureServices() {
 		a.agentEngines = agentruntime.NewEngines()
 		a.workspaceApp = &workspaceService{app: a}
 		a.agentChatApp = agentchatapp.NewService(agentChatHost{app: a}, a.projectRegistry)
+		if a.automationApp != nil {
+			a.agentChatApp.SetOnRunSettled(a.automationApp.NotifyWorkspaceIdle)
+		}
 		a.interactiveApp = &InteractiveAppService{app: a}
 		if a.automationApp == nil {
 			a.automationApp = automationapp.NewService(automationHost{app: a})

@@ -57,6 +57,13 @@ func (journal *Journal) append(ctx context.Context, guard Guard, upgrade string,
 	if err := journal.refreshLocked(ctx, true); err != nil {
 		return Commit{}, err
 	}
+	// A newly observed malformed EOF is discovered on the first scan; run the
+	// second pass to preserve and truncate it before O_APPEND writes a new line.
+	if len(journal.tornTail) > 0 {
+		if err := journal.refreshLocked(ctx, true); err != nil {
+			return Commit{}, err
+		}
+	}
 	if guard.Cursor != journal.head.Cursor || (guard.RecordSHA256 != "" && guard.RecordSHA256 != journal.head.RecordSHA256) {
 		return Commit{}, &ConflictError{Expected: guard, Actual: journal.head}
 	}

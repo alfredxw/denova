@@ -163,12 +163,12 @@ func TestExternalControlsPauseQueueReopenAndResume(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Copy only canonical data to another directory, without derived indexes.
-	data, err := os.ReadFile(filepath.Join(dir, "control.jsonl"))
+	data, err := os.ReadFile(filepath.Join(dir, "sessions.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	moved := t.TempDir()
-	if err := os.WriteFile(filepath.Join(moved, "control.jsonl"), data, 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(moved, "sessions.db"), data, 0600); err != nil {
 		t.Fatal(err)
 	}
 	reopened, err := session.NewStore(moved)

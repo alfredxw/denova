@@ -70,15 +70,37 @@ func TestElisionProtectsRecentContextAndPersistsOnlyCoordinates(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(replayed, projected) {
 		t.Fatalf("cold Elision projection differs: %v", err)
 	}
-	changed := agentschema.CloneMessages(raw)
-	changed[state.Replacements[0].MessageIndex].Content = "replaced by branch history"
-	if _, err := restored.Project(changed); err == nil {
-		t.Fatal("stale Elision coordinates rewrote changed canonical history")
+	// Rewriting recovery metadata (e.g. branched artifact paths) must keep
+	// elision valid without brittle full-message hash mismatches, while a
+	// non-tool or unrecoverable target still fails cleanly.
+	rewritten := agentschema.CloneMessages(raw)
+	targetIdx := state.Replacements[0].MessageIndex
+	rewritten[targetIdx].ToolResult.ContextHints.Recovery = agentschema.ToolResultRecoveryHint{
+		Kind:         agentschema.ToolResultRecoveryArtifact,
+		ArtifactPath: "branched.jsonl.artifacts/out.log",
+	}
+	rewritten[targetIdx].ToolResult.Artifacts = []agentschema.ToolArtifactRef{{
+		ReadablePath: "branched.jsonl.artifacts/out.log",
+		Complete:     true,
+		ContentType:  "text/plain",
+		Purpose:      agentschema.ToolArtifactPurposeCompleteToolOutput,
+	}}
+	branchedProjected, err := restored.Project(rewritten)
+	if err != nil {
+		t.Fatalf("rewritten artifact path broke elision projection: %v", err)
+	}
+	if !strings.Contains(branchedProjected[targetIdx].Content, "branched.jsonl.artifacts/out.log") {
+		t.Fatalf("rewritten artifact path missing from placeholder: %q", branchedProjected[targetIdx].Content)
+	}
+	unrecoverable := agentschema.CloneMessages(raw)
+	unrecoverable[targetIdx].ToolResult.ContextHints = nil
+	if _, err := restored.Project(unrecoverable); err == nil {
+		t.Fatal("stale Elision coordinates accepted an unrecoverable message")
 	}
 	prepared.elision = restored
 	_, second, err := prepareFixtureElision(t, prepared, projected)
 	if err == nil && second != nil {
-		t.Fatal("already elided source was accepted as canonical history")
+		t.Fatal("already elided source was re-elided")
 	}
 }
 

@@ -1,7 +1,6 @@
-import { parseSSEStream } from '@/lib/api-client/sse'
-
 import type { WorkspaceEventPort } from './protocol'
-import { ProjectEventStreamHTTPError, SharedProjectEventHub } from './shared-worker-hub'
+import { SharedProjectEventHub } from './shared-worker-hub'
+import { openProjectEventStream } from './stream'
 
 interface SharedWorkerRuntimeScope {
   onconnect: ((event: MessageEvent) => void) | null
@@ -17,18 +16,4 @@ scope.onconnect = event => {
     return
   }
   hub.connect(port as unknown as WorkspaceEventPort)
-}
-
-async function openProjectEventStream(options: { projectId: string; signal: AbortSignal }) {
-  const headers = new Headers({ Accept: 'text/event-stream' })
-  const response = await fetch(`/api/projects/${encodeURIComponent(options.projectId)}/events`, {
-    headers,
-    credentials: 'same-origin',
-    signal: options.signal,
-  })
-  if (!response.ok) {
-    throw new ProjectEventStreamHTTPError(response.status, response.headers.get('X-Denova-Auth') === 'required')
-  }
-  if (!response.body) throw new Error('Project event stream has no response body')
-  return parseSSEStream(response.body)
 }

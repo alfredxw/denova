@@ -2,8 +2,12 @@ package session
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -13,65 +17,443 @@ import (
 	agenttool "github.com/alfredxw/denova/agent/tool"
 )
 
-// Append 追加消息并持久化到磁盘。
+func (s *Session) getDB() (*sessionDB, error) {
+	if s == nil {
+		return nil, errors.New("session is nil")
+	}
+	s.mu.Lock()
+	closed := s.closed
+	owned := s.ownedDB
+	store := s.store
+	s.mu.Unlock()
+	if closed {
+		return nil, ErrSessionClosed
+	}
+	if owned != nil {
+		return owned, nil
+	}
+	if store != nil {
+		return store.ensureDB()
+	}
+	return nil, ErrSessionClosed
+}
+
+// Close marks this Session handle unavailable for further mutations and releases
+// any standalone DB reference it owns.
+func (s *Session) Close() error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil
+	}
+	s.closed = true
+	owned := s.ownedDB
+	s.ownedDB = nil
+	s.mu.Unlock()
+	if owned != nil {
+		return owned.release()
+	}
+	return nil
+}
+
+// RefreshCanonical refreshes cached session timestamps from SQLite.
+func (s *Session) RefreshCanonical(ctx context.Context) error {
+	if s == nil {
+		return errors.New("session is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	db, err := s.getDB()
+	if err != nil {
+		return err
+	}
+	row, found, err := loadSessionHeader(ctx, db.reader, s.ID)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return fmt.Errorf("%w: %s", ErrStoredSessionNotFound, s.ID)
+	}
+	s.syncTimestamps(row.CreatedAt, row.UpdatedAt)
+	return nil
+}
+
+func (s *Session) syncTimestamps(createdAt, updatedAt time.Time) {
+	s.mu.Lock()
+	if !createdAt.IsZero() && s.CreatedAt.IsZero() {
+		s.CreatedAt = createdAt
+	}
+	if updatedAt.After(s.UpdatedAt) {
+		s.UpdatedAt = updatedAt
+	}
+	s.mu.Unlock()
+}
+
+func (s *Session) artifactBasePath() string {
+	if s == nil || strings.TrimSpace(s.dir) == "" || strings.TrimSpace(s.ID) == "" {
+		return ""
+	}
+	return filepath.Join(s.dir, s.ID+".jsonl")
+}
+
+// Append persists one visible canonical message.
 func (s *Session) Append(msg *agentschema.Message) error {
 	return s.AppendWithMetadata(msg, MessageMetadata{})
 }
 
+// AppendWithMetadata persists one visible canonical message with metadata.
 func (s *Session) AppendWithMetadata(msg *agentschema.Message, metadata MessageMetadata) error {
-	return s.withCanonicalMutation(context.Background(), "append message", func() error {
-		return s.appendMessageLocked(msg, metadata, historyTypeMessage)
-	})
+	return s.appendMessages(context.Background(), []*agentschema.Message{msg}, []MessageMetadata{metadata}, entryKindMessage)
 }
 
-func (s *Session) appendMessageLocked(msg *agentschema.Message, metadata MessageMetadata, kind string) error {
-	return s.appendMessagesLocked([]*agentschema.Message{msg}, []MessageMetadata{metadata}, kind)
+// AppendContextMessage persists a model-visible message hidden from UI history.
+func (s *Session) AppendContextMessage(msg *agentschema.Message) error {
+	if msg == nil || (msg.Role == "" && strings.TrimSpace(msg.Content) == "" && len(msg.ToolCalls) == 0) {
+		return nil
+	}
+	return s.appendMessages(context.Background(), []*agentschema.Message{msg}, []MessageMetadata{{}}, entryKindContextMessage)
 }
 
-// appendMessagesLocked publishes one or more logical messages as one physical
-// journal transaction. The batch is the atomicity seam used by paired tool
-// call/result receipts; ordinary single-message appends share the same path.
-func (s *Session) appendMessagesLocked(messages []*agentschema.Message, metadata []MessageMetadata, kind string) error {
+// AppendContextMessages atomically persists a batch of model-visible, UI-hidden messages.
+func (s *Session) AppendContextMessages(messages ...*agentschema.Message) error {
+	if len(messages) == 0 {
+		return nil
+	}
+	metadata := make([]MessageMetadata, len(messages))
+	return s.appendMessages(context.Background(), messages, metadata, entryKindContextMessage)
+}
+
+func (s *Session) appendMessages(ctx context.Context, messages []*agentschema.Message, metadata []MessageMetadata, kind string) error {
 	if len(messages) == 0 || len(messages) != len(metadata) {
 		return fmt.Errorf("会话消息批次无效")
 	}
-	now := time.Now().UTC()
-	records := make([]any, len(messages))
-	normalizedMetadata := make([]MessageMetadata, len(messages))
-	for index, msg := range messages {
-		if msg == nil {
-			return fmt.Errorf("会话消息 %d 为空", index)
-		}
-		if msg.Role == "" && strings.TrimSpace(msg.Content) == "" && len(msg.ToolCalls) == 0 {
-			return fmt.Errorf("会话消息 %d 缺少 role、content 和 tool_calls", index)
-		}
-		entryMetadata := sanitizeMessageMetadata(metadata[index])
-		entryMetadata.ContextRevision = s.contextRevision + uint64(index) + 1
-		normalizedMetadata[index] = entryMetadata
-		records[index] = messageRecord{
-			Type: kind, CreatedAt: now, Message: *msg, MessageMetadata: entryMetadata,
-		}
-	}
-	if _, err := s.appendJournalRecordsLocked(records...); err != nil {
+	db, err := s.getDB()
+	if err != nil {
 		return err
 	}
-	for index, msg := range messages {
-		s.messages = append(s.messages, msg)
-		s.messageCount++
-		s.records = append(s.records, historyRecord{
-			kind: kind, message: msg, messageMetadata: normalizedMetadata[index], createdAt: now,
-		})
-		if s.title == defaultSessionTitle && msg.Role == agentschema.User && strings.TrimSpace(msg.Content) != "" {
-			titleContent := normalizedMetadata[index].DisplayContent
-			if titleContent == "" {
-				titleContent = msg.Content
+	var updatedAt time.Time
+	err = db.withWriteTx(ctx, func(conn *sql.Conn) error {
+		header, found, err := loadSessionHeader(ctx, conn, s.ID)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return fmt.Errorf("%w: %s", ErrStoredSessionNotFound, s.ID)
+		}
+		now := time.Now().UTC()
+		nextTitle := header.Title
+		ctxRev := header.ContextRevision
+		for index, msg := range messages {
+			if msg == nil {
+				return fmt.Errorf("会话消息 %d 为空", index)
 			}
-			s.title = deriveTitle(titleContent)
+			if msg.Role == "" && strings.TrimSpace(msg.Content) == "" && len(msg.ToolCalls) == 0 {
+				return fmt.Errorf("会话消息 %d 缺少 role、content 和 tool_calls", index)
+			}
+			ctxRev++
+			meta := sanitizeMessageMetadata(metadata[index])
+			meta.ContextRevision = ctxRev
+			if err := insertMessageEntry(ctx, conn, s.ID, kind, msg, meta, "", now); err != nil {
+				return err
+			}
+			if (nextTitle == "" || nextTitle == defaultSessionTitle) && msg.Role == agentschema.User && strings.TrimSpace(msg.Content) != "" {
+				titleContent := meta.DisplayContent
+				if titleContent == "" {
+					titleContent = msg.Content
+				}
+				nextTitle = deriveTitle(titleContent)
+			}
+		}
+		if now.Before(header.UpdatedAt) {
+			now = header.UpdatedAt
+		}
+		if _, err := conn.ExecContext(ctx,
+			`UPDATE sessions SET title = ?, context_revision = ?, updated_at = ? WHERE id = ?`,
+			nextTitle, int64(ctxRev), now.UnixNano(), s.ID,
+		); err != nil {
+			return err
+		}
+		updatedAt = now
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	s.syncTimestamps(time.Time{}, updatedAt)
+	return nil
+}
+
+func insertMessageEntry(
+	ctx context.Context,
+	exec sqlExecer,
+	sessionID, kind string,
+	msg *agentschema.Message,
+	meta MessageMetadata,
+	commitHash string,
+	createdAt time.Time,
+) error {
+	payload := messageEntryPayload{
+		Type:            kind,
+		CreatedAt:       createdAt,
+		Message:         *msg,
+		MessageMetadata: meta,
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	isVisible := 0
+	if kind == entryKindMessage {
+		isVisible = 1
+	}
+	searchText := ""
+	if isVisible == 1 && !meta.SubAgent && (msg.Role == agentschema.User || msg.Role == agentschema.Assistant) {
+		content := msg.Content
+		if meta.DisplayContent != "" {
+			content = meta.DisplayContent
+		}
+		searchText = strings.Join(strings.Fields(content), " ")
+	}
+	_, err = exec.ExecContext(ctx, `
+		INSERT INTO session_entries (
+			session_id, entry_id, kind, role, run_id, command_id, operation_id, cycle,
+			commit_hash, batch_seq, context_revision, is_visible, is_canonical,
+			search_text, payload_json, overlay_json, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, -1, ?, ?, 1, ?, ?, '', ?)
+	`,
+		sessionID, meta.MessageID, kind, string(msg.Role), meta.RunID,
+		meta.AgentCommandID, meta.AgentOperationID, meta.AgentCycle,
+		commitHash, int64(meta.ContextRevision), isVisible,
+		searchText, string(raw), createdAt.UnixNano(),
+	)
+	return err
+}
+
+// GetMessages returns all persisted raw messages for this session.
+func (s *Session) GetMessages() []*agentschema.Message {
+	db, err := s.getDB()
+	if err != nil {
+		return nil
+	}
+	msgs, err := readRawMessages(context.Background(), db.reader, s.ID, 0)
+	if err != nil {
+		slog.Error("[agents/session] read raw messages failed", "session_id", s.ID, "error", err)
+		return nil
+	}
+	return msgs
+}
+
+// MessageWindow returns raw messages together with their starting index and total count.
+func (s *Session) MessageWindow() ([]*agentschema.Message, int, int) {
+	if s == nil {
+		return nil, 0, 0
+	}
+	msgs := s.GetMessages()
+	return msgs, 0, len(msgs)
+}
+
+// GetEffectiveMessages returns raw messages after any historical clear boundary.
+func (s *Session) GetEffectiveMessages() []*agentschema.Message {
+	db, err := s.getDB()
+	if err != nil {
+		return nil
+	}
+	header, found, err := loadSessionHeader(context.Background(), db.reader, s.ID)
+	if err != nil || !found {
+		return nil
+	}
+	msgs, err := readRawMessages(context.Background(), db.reader, s.ID, header.ClearAfterSeq)
+	if err != nil {
+		slog.Error("[agents/session] read effective messages failed", "session_id", s.ID, "error", err)
+		return nil
+	}
+	return msgs
+}
+
+func readRawMessages(ctx context.Context, q sqlQuerier, sessionID string, afterSeq int64) ([]*agentschema.Message, error) {
+	rows, err := q.QueryContext(ctx, `
+		SELECT kind, payload_json
+		FROM session_entries
+		WHERE session_id = ? AND seq > ? AND kind IN ('message', 'context_message', 'context_batch')
+		ORDER BY seq ASC
+	`, sessionID, afterSeq)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	result := make([]*agentschema.Message, 0)
+	for rows.Next() {
+		var kind, payloadJSON string
+		if err := rows.Scan(&kind, &payloadJSON); err != nil {
+			return nil, err
+		}
+		switch kind {
+		case entryKindMessage, entryKindContextMessage:
+			var rec messageEntryPayload
+			if err := json.Unmarshal([]byte(payloadJSON), &rec); err != nil {
+				return nil, err
+			}
+			msg := rec.Message
+			result = append(result, msg.Clone())
+		case entryKindContextBatch:
+			var batch contextBatchPayload
+			if err := json.Unmarshal([]byte(payloadJSON), &batch); err != nil {
+				return nil, err
+			}
+			for i := range batch.Messages {
+				result = append(result, batch.Messages[i].Clone())
+			}
 		}
 	}
-	s.contextRevision = normalizedMetadata[len(normalizedMetadata)-1].ContextRevision
-	advanceUpdatedAt(s, now)
+	return result, rows.Err()
+}
+
+func countRawMessages(ctx context.Context, q sqlQuerier, sessionID string, afterSeq int64) (int, error) {
+	rows, err := q.QueryContext(ctx, `
+		SELECT kind, payload_json
+		FROM session_entries
+		WHERE session_id = ? AND seq > ? AND kind IN ('message', 'context_message', 'context_batch')
+		ORDER BY seq ASC
+	`, sessionID, afterSeq)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	total := 0
+	for rows.Next() {
+		var kind, payloadJSON string
+		if err := rows.Scan(&kind, &payloadJSON); err != nil {
+			return 0, err
+		}
+		if kind == entryKindContextBatch {
+			var batch contextBatchPayload
+			if err := json.Unmarshal([]byte(payloadJSON), &batch); err != nil {
+				return 0, err
+			}
+			total += len(batch.Messages)
+		} else {
+			total++
+		}
+	}
+	return total, rows.Err()
+}
+
+// MessageCountSinceClear returns the raw message count after any clear boundary.
+func (s *Session) MessageCountSinceClear() int {
+	db, err := s.getDB()
+	if err != nil {
+		return 0
+	}
+	header, found, err := loadSessionHeader(context.Background(), db.reader, s.ID)
+	if err != nil || !found {
+		return 0
+	}
+	count, err := countRawMessages(context.Background(), db.reader, s.ID, header.ClearAfterSeq)
+	if err != nil {
+		return 0
+	}
+	return count
+}
+
+// MessageCountTotal returns the total raw message count.
+func (s *Session) MessageCountTotal() int {
+	db, err := s.getDB()
+	if err != nil {
+		return 0
+	}
+	count, err := countRawMessages(context.Background(), db.reader, s.ID, 0)
+	if err != nil {
+		return 0
+	}
+	return count
+}
+
+// MessageCount returns the count of visible user/assistant message entries.
+func (s *Session) MessageCount() int {
+	db, err := s.getDB()
+	if err != nil {
+		return 0
+	}
+	var count int
+	if err := db.reader.QueryRowContext(context.Background(),
+		`SELECT COUNT(*) FROM session_entries WHERE session_id = ? AND kind = 'message'`, s.ID,
+	).Scan(&count); err != nil {
+		return 0
+	}
+	return count
+}
+
+// History returns the recent visible UI history window.
+func (s *Session) History() []HistoryEntry {
+	page, err := s.ReadHistoryPage(context.Background(), -1, 500)
+	if err != nil {
+		slog.Error("[agents/session] read session history failed", "session_id", s.ID, "error", err)
+		return nil
+	}
+	return page.Entries
+}
+
+// Rename updates the session title durably.
+func (s *Session) Rename(title string) error {
+	title = strings.TrimSpace(title)
+	if title == "" {
+		return fmt.Errorf("会话标题不能为空")
+	}
+	db, err := s.getDB()
+	if err != nil {
+		return err
+	}
+	var updatedAt time.Time
+	err = db.withWriteTx(context.Background(), func(conn *sql.Conn) error {
+		header, found, err := loadSessionHeader(context.Background(), conn, s.ID)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return fmt.Errorf("%w: %s", ErrStoredSessionNotFound, s.ID)
+		}
+		now := time.Now().UTC()
+		if now.Before(header.UpdatedAt) {
+			now = header.UpdatedAt
+		}
+		if _, err := conn.ExecContext(context.Background(),
+			`UPDATE sessions SET title = ?, updated_at = ? WHERE id = ?`,
+			title, now.UnixNano(), s.ID,
+		); err != nil {
+			return err
+		}
+		updatedAt = now
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	s.syncTimestamps(time.Time{}, updatedAt)
 	return nil
+}
+
+// Title returns the persisted session title.
+func (s *Session) Title() string {
+	db, err := s.getDB()
+	if err != nil {
+		return defaultSessionTitle
+	}
+	var title string
+	if err := db.reader.QueryRowContext(context.Background(), `SELECT title FROM sessions WHERE id = ?`, s.ID).Scan(&title); err != nil {
+		return defaultSessionTitle
+	}
+	if strings.TrimSpace(title) == "" {
+		return defaultSessionTitle
+	}
+	return title
 }
 
 func sanitizeMessageMetadata(metadata MessageMetadata) MessageMetadata {
@@ -159,195 +541,6 @@ func sanitizeUserMessageReferences(values []agentcontext.UserReference) []agentc
 	return result
 }
 
-// AppendContextMessage appends a model-visible message that is hidden from UI history.
-func (s *Session) AppendContextMessage(msg *agentschema.Message) error {
-	if msg == nil || (msg.Role == "" && strings.TrimSpace(msg.Content) == "" && len(msg.ToolCalls) == 0) {
-		return nil
-	}
-	return s.withCanonicalMutation(context.Background(), "append context message", func() error {
-		return s.appendMessageLocked(msg, MessageMetadata{}, historyTypeContextMessage)
-	})
-}
-
-// AppendContextMessages atomically appends a model-visible, UI-hidden message
-// batch. It is primarily used for protocol pairs that must never be durable in
-// a half-written state.
-func (s *Session) AppendContextMessages(messages ...*agentschema.Message) error {
-	if len(messages) == 0 {
-		return nil
-	}
-	metadata := make([]MessageMetadata, len(messages))
-	return s.withCanonicalMutation(context.Background(), "append context message batch", func() error {
-		return s.appendMessagesLocked(messages, metadata, historyTypeContextMessage)
-	})
-}
-
-// GetMessages 返回所有消息的快照。
-func (s *Session) GetMessages() []*agentschema.Message {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	result := make([]*agentschema.Message, len(s.messages))
-	copy(result, s.messages)
-	return result
-}
-
-// MessageWindow returns the bounded resident raw transcript together with its
-// absolute starting index and total durable message count.
-func (s *Session) MessageWindow() ([]*agentschema.Message, int, int) {
-	if s == nil {
-		return nil, 0, 0
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	result := make([]*agentschema.Message, len(s.messages))
-	copy(result, s.messages)
-	return result, s.messageBaseIndex, s.messageCount
-}
-
-// GetEffectiveMessages 返回最后一个清理标记之后的 Agent 有效上下文。
-func (s *Session) GetEffectiveMessages() []*agentschema.Message {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.effectiveTranscriptMessagesLocked()
-}
-
-// MessageCountSinceClear returns the number of effective raw transcript
-// messages after the latest clear marker.
-func (s *Session) MessageCountSinceClear() int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.messageCount - s.clearAfterIndex
-}
-
-// MessageCountTotal returns the raw persisted message count.
-func (s *Session) MessageCountTotal() int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.messageCount
-}
-
-// History returns the bounded resident UI window, including clear markers.
-// Use ReadHistoryPage for UI pagination or ExportHistoryJSONL for a full scan.
-func (s *Session) History() []HistoryEntry {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	result := make([]HistoryEntry, 0, len(s.records))
-	for _, record := range s.records {
-		switch record.kind {
-		case historyTypeClear:
-			result = append(result, HistoryEntry{Type: historyTypeClear, CreatedAt: record.createdAt})
-		case historyTypeMessage:
-			if record.message == nil {
-				continue
-			}
-			content := record.message.Content
-			if record.messageMetadata.DisplayContent != "" {
-				content = record.messageMetadata.DisplayContent
-			}
-			canonical := isBranchableCanonicalAssistant(*record.message, record.messageMetadata)
-			if canonical && s.projection != nil && isIncompleteExternalOutput(&s.projection.External, record.messageMetadata.RunID, record.messageMetadata.MessageID) {
-				canonical = false
-			}
-			result = append(result, HistoryEntry{
-				Type:              historyTypeMessage,
-				ID:                record.messageMetadata.MessageID,
-				Canonical:         canonical,
-				DisplayPhase:      record.messageMetadata.DisplayPhase,
-				Role:              string(record.message.Role),
-				Content:           content,
-				ReasoningContent:  record.message.ReasoningContent,
-				Attachments:       append([]agentschema.Attachment(nil), record.message.Attachments...),
-				Message:           record.message,
-				CreatedAt:         record.createdAt,
-				RunID:             record.messageMetadata.RunID,
-				AgentKind:         record.messageMetadata.AgentKind,
-				AgentName:         record.messageMetadata.AgentName,
-				RootAgentName:     record.messageMetadata.RootAgentName,
-				RunPath:           append([]string(nil), record.messageMetadata.RunPath...),
-				SubAgent:          record.messageMetadata.SubAgent,
-				SubAgentSessionID: record.messageMetadata.SubAgentSessionID,
-				SubAgentType:      record.messageMetadata.SubAgentType,
-				UserReferences:    append([]agentcontext.UserReference(nil), record.messageMetadata.UserReferences...),
-				AgentCommandID:    record.messageMetadata.AgentCommandID,
-				AgentOperationID:  record.messageMetadata.AgentOperationID,
-				AgentCycle:        record.messageMetadata.AgentCycle,
-				ContextRevision:   record.messageMetadata.ContextRevision,
-			})
-		case historyTypeDisplay:
-			if record.display == nil {
-				continue
-			}
-			result = append(result, HistoryEntry{
-				Type:                       historyTypeMessage,
-				ID:                         record.display.ID,
-				DisplaySegmentID:           record.display.ID,
-				DisplayPhase:               record.display.DisplayPhase,
-				Phase:                      record.display.Phase,
-				RuntimeManaged:             record.display.RuntimeManaged,
-				AgentCycle:                 record.display.AgentCycle,
-				Role:                       record.display.Role,
-				Content:                    record.display.Content,
-				Name:                       record.display.Name,
-				Args:                       record.display.Args,
-				Status:                     record.display.Status,
-				Result:                     record.display.Result,
-				ToolPresentation:           cloneSessionToolPresentation(record.display.ToolPresentation),
-				Illustration:               cloneChapterIllustration(record.display.Illustration),
-				Ask:                        cloneAskInteraction(record.display.Ask),
-				CreatedAt:                  record.display.CreatedAt,
-				RunID:                      record.display.RunID,
-				AgentKind:                  record.display.AgentKind,
-				AgentName:                  record.display.AgentName,
-				RootAgentName:              record.display.RootAgentName,
-				RunPath:                    append([]string(nil), record.display.RunPath...),
-				SubAgent:                   record.display.SubAgent,
-				SubAgentSessionID:          record.display.SubAgentSessionID,
-				SubAgentType:               record.display.SubAgentType,
-				PromptTokens:               record.display.PromptTokens,
-				CachedPromptTokens:         record.display.CachedPromptTokens,
-				CacheWritePromptTokens:     record.display.CacheWritePromptTokens,
-				UncachedPromptTokens:       record.display.UncachedPromptTokens,
-				CacheHitRate:               record.display.CacheHitRate,
-				CompletionTokens:           record.display.CompletionTokens,
-				ReasoningTokens:            record.display.ReasoningTokens,
-				TotalTokens:                record.display.TotalTokens,
-				ModelCalls:                 record.display.ModelCalls,
-				GeneratedBytes:             record.display.GeneratedBytes,
-				UsageCalls:                 cloneTokenUsageCalls(record.display.UsageCalls),
-				RunStartedAt:               record.display.RunStartedAt,
-				RunFinishedAt:              record.display.RunFinishedAt,
-				DurationMS:                 record.display.DurationMS,
-				RunStatus:                  record.display.RunStatus,
-				TokensBefore:               record.display.TokensBefore,
-				TokensAfter:                record.display.TokensAfter,
-				ProjectedTokensBefore:      record.display.ProjectedTokensBefore,
-				ProjectedTokensAfter:       record.display.ProjectedTokensAfter,
-				ReservedCompletionTokens:   record.display.ReservedCompletionTokens,
-				ReservedToolResultTokens:   record.display.ReservedToolResultTokens,
-				ContextWindowTokens:        record.display.ContextWindowTokens,
-				Threshold:                  record.display.Threshold,
-				TargetRatio:                record.display.TargetRatio,
-				CompactionRevision:         record.display.CompactionRevision,
-				SourceMessageCount:         record.display.SourceMessageCount,
-				MessageCountBefore:         record.display.MessageCountBefore,
-				MessageCountAfter:          record.display.MessageCountAfter,
-				CompactionReason:           record.display.CompactionReason,
-			})
-		}
-	}
-	if s.projection != nil {
-		if err := applyJournalAskAnswers(result, &s.projection.AgentSessions, s.journal); err != nil {
-			slog.Error("Project Agent interaction answers failed", "session_id", s.ID, "error", err)
-		}
-		if err := s.applyExternalHistoryOutcomesLocked(context.Background(), result); err != nil {
-			slog.Error("Project external interaction answers failed", "session_id", s.ID, "error", err)
-		}
-	}
-	return normalizeCompletedToolDisplayEntries(result)
-}
-
 func cloneSessionToolPresentation(presentation *agenttool.ToolPresentation) *agenttool.ToolPresentation {
 	if presentation == nil {
 		return nil
@@ -380,27 +573,6 @@ func cloneAskInteraction(interaction *AskInteraction) *AskInteraction {
 	return &cloned
 }
 
-func normalizeCompletedToolDisplayEntries(entries []HistoryEntry) []HistoryEntry {
-	pendingByRun := make(map[string][]int)
-	for index := range entries {
-		entry := entries[index]
-		if entry.Role == "tool_call" && entry.Status == "running" && strings.TrimSpace(entry.RunID) != "" {
-			pendingByRun[entry.RunID] = append(pendingByRun[entry.RunID], index)
-			continue
-		}
-		if entry.Role != "token_usage" || strings.TrimSpace(entry.RunID) == "" {
-			continue
-		}
-		for _, pendingIndex := range pendingByRun[entry.RunID] {
-			if entries[pendingIndex].Status == "running" {
-				entries[pendingIndex].Status = "success"
-			}
-		}
-		delete(pendingByRun, entry.RunID)
-	}
-	return entries
-}
-
 func cloneTokenUsageCalls(calls []TokenUsageCall) []TokenUsageCall {
 	if len(calls) == 0 {
 		return nil
@@ -422,59 +594,25 @@ func cloneChapterIllustration(value *ChapterIllustration) *ChapterIllustration {
 	return &clone
 }
 
-// Rename 更新会话标题并持久化。
-func (s *Session) Rename(title string) error {
-	title = strings.TrimSpace(title)
-	if title == "" {
-		return fmt.Errorf("会话标题不能为空")
-	}
-	return s.withCanonicalMutation(context.Background(), "rename session", func() error {
-		now := time.Now().UTC()
-		if err := s.appendJournalRecordLocked(sessionPatchRecord{
-			Type:      historyTypeSessionPatch,
-			Title:     &title,
-			UpdatedAt: now,
-		}); err != nil {
-			return err
+func normalizeCompletedToolDisplayEntries(entries []HistoryEntry) []HistoryEntry {
+	pendingByRun := make(map[string][]int)
+	for index := range entries {
+		entry := entries[index]
+		if entry.Role == "tool_call" && entry.Status == "running" && strings.TrimSpace(entry.RunID) != "" {
+			pendingByRun[entry.RunID] = append(pendingByRun[entry.RunID], index)
+			continue
 		}
-		s.title = title
-		advanceUpdatedAt(s, now)
-		return nil
-	})
-}
-
-// Title 返回持久化会话标题。
-func (s *Session) Title() string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.titleLocked()
-}
-
-// MessageCount 返回消息数量。
-func (s *Session) MessageCount() int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.visibleMessageCountLocked()
-}
-
-func (s *Session) visibleMessageCountLocked() int {
-	if s.projection != nil {
-		return s.projection.VisibleMessageCount
-	}
-	count := 0
-	for _, record := range s.records {
-		if record.kind == historyTypeMessage {
-			count++
+		if entry.Role != "token_usage" || strings.TrimSpace(entry.RunID) == "" {
+			continue
 		}
+		for _, pendingIndex := range pendingByRun[entry.RunID] {
+			if entries[pendingIndex].Status == "running" {
+				entries[pendingIndex].Status = "success"
+			}
+		}
+		delete(pendingByRun, entry.RunID)
 	}
-	return count
-}
-
-func (s *Session) titleLocked() string {
-	if strings.TrimSpace(s.title) != "" {
-		return s.title
-	}
-	return defaultSessionTitle
+	return entries
 }
 
 func deriveTitle(content string) string {
@@ -486,13 +624,4 @@ func deriveTitle(content string) string {
 		return defaultSessionTitle
 	}
 	return title
-}
-
-func firstNonEmpty(values ...string) string {
-	for _, value := range values {
-		if strings.TrimSpace(value) != "" {
-			return value
-		}
-	}
-	return ""
 }

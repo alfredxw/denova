@@ -5,10 +5,10 @@ import { useTranslation } from 'react-i18next'
 import { toast } from '@/lib/toast'
 import { createAgentCommandID } from '@/lib/api'
 import type { AgentQueuedCommandAction, AgentRuntimeQueuedCommand, ContextAnalysis, IDEContext, SessionSummary, TextSelection } from '@/lib/api'
-import { APIError, withErrorLogID } from '@/lib/api-client'
+import { APIError, isSSEStreamStaleError, withErrorLogID } from '@/lib/api-client'
 import { fetchProjectSettings, fetchSettings } from '@/features/settings/api'
 import { formatApprovedPlanExecutionMessage } from '@/lib/plan-mode'
-import { agentCommandErrorMessage, agentCommandRetryKey, isKnownAgentCommandOutcome, mergeProjectedAgentQueue, rememberAgentCommandID } from '@/lib/agent-command'
+import { agentCommandErrorCode, agentCommandErrorMessage, agentCommandRetryKey, isKnownAgentCommandOutcome, mergeProjectedAgentQueue, rememberAgentCommandID } from '@/lib/agent-command'
 import { localizeAgentRuntimeError, localizeAgentRuntimeReason } from '@/lib/agent-runtime-error'
 import { AgentChatTransport, buildAgentChatRequestBody, type AgentChatRequestMetadata } from '@/lib/agent-ui'
 import { agentViewContent, type AgentPartRef } from '@/lib/agent-message-view'
@@ -163,9 +163,10 @@ export function useAgentChat(options: ChatOptions) {
       }
     },
     onError: (error) => {
-      // The task may settle before attachment; runtime recovery reloads the
-      // authoritative projection and history for this expected typed conflict.
+      // The task may settle before attachment or stall across sleep/network switches;
+      // runtime recovery reloads the authoritative projection and history silently.
       if (error instanceof APIError && error.code === 'agent_runtime.rehydrate_required') return
+      if (isSSEStreamStaleError(error)) return
       if (terminalDiagnosticReceived.current) { terminalDiagnosticReceived.current = false; return }
       toast.error(withErrorLogID(error.message || t('chat.activity.unknownError'), error))
     },
@@ -269,7 +270,7 @@ export function useAgentChat(options: ChatOptions) {
     [t],
   )
 
-  const { abortRecovery, resumeTask: continueTask, projectStreamCycle, recoveryPending, recoveryFailed, resumeActiveChat, synchronizeActiveChat, runtimeProjection, setRuntimeProjection } = useWritingAgentRuntimeRecovery({
+  const { abortRecovery, markSubmissionAccepted, resumeTask: continueTask, projectStreamCycle, recoveryPending, recoveryFailed, resumeActiveChat, synchronizeActiveChat, runtimeProjection, setRuntimeProjection } = useWritingAgentRuntimeRecovery({
     activeSessionId,
     displayRehydrateRequest,
     loadHistoryAuthoritative,
@@ -377,6 +378,31 @@ export function useAgentChat(options: ChatOptions) {
     },
     [activePlanMode, loreReferences, references, styleScenes, t, textSelections],
   )
+
+  const reconcileStaleCommandConflict = useCallback(async (error: unknown, targetSessionID: string) => {
+    const code = agentCommandErrorCode(error)
+    if (code !== 'agent_runtime.invalid_phase' && code !== 'agent_runtime.target_operation_mismatch') return false
+    try {
+      const projection = await client.getActiveChatTask(targetSessionID)
+      setRuntimeProjection(projection)
+      if (!projection.active && !projection.runtime_recoverable) {
+        if (transportStreaming) stopAIStream()
+        setAbortPending(false)
+        await loadHistoryAuthoritative(targetSessionID)
+        return true
+      }
+      const nextOperationID = projection.active_operation_id?.trim() || ''
+      const currentOperationID = runtimeProjection?.active_operation_id?.trim() || ''
+      if (transportStreaming && projection.active && nextOperationID && nextOperationID !== currentOperationID) {
+        stopAIStream()
+        await resumeActiveChat(targetSessionID)
+        return true
+      }
+    } catch (refreshError) {
+      console.warn('[useAgentChat] Failed to reconcile stale runtime command conflict', { targetSessionID, refreshError })
+    }
+    return false
+  }, [client, loadHistoryAuthoritative, resumeActiveChat, runtimeProjection?.active_operation_id, setRuntimeProjection, stopAIStream, transportStreaming])
 
   const send = useCallback(
     async (input: string, sendOptions: ChatSendOptions = {}) => {
@@ -511,6 +537,7 @@ export function useAgentChat(options: ChatOptions) {
         } catch (error) {
           if (isKnownAgentCommandOutcome(error)) retryCommandIDsRef.current.delete(retryKey)
           sendOptions.onSubmissionError?.()
+          await reconcileStaleCommandConflict(error, targetSessionID)
           toast.error(agentCommandErrorMessage(error, t))
           return false
         } finally {
@@ -534,7 +561,15 @@ export function useAgentChat(options: ChatOptions) {
               ...(sendOptions.attachments?.length ? { attachments: attachmentDescriptors(sendOptions.attachments) } : {}),
             },
           },
-          { body, metadata: { onSubmissionAccepted: sendOptions.onSubmissionAccepted } satisfies AgentChatRequestMetadata },
+          {
+            body,
+            metadata: {
+              onSubmissionAccepted: () => {
+                markSubmissionAccepted()
+                sendOptions.onSubmissionAccepted?.()
+              },
+            } satisfies AgentChatRequestMetadata,
+          },
         )
         setReferences((current) => current.filter((item) => !prepared.composerReferences.includes(item)))
         setLoreReferences((current) => current.filter((item) => !prepared.composerLoreReferences.includes(item)))
@@ -548,7 +583,10 @@ export function useAgentChat(options: ChatOptions) {
           initialStartCommandIDsRef.current.delete(initialRetryKey)
           return true
         }
-        if (acceptance === 'rejected') initialStartCommandIDsRef.current.delete(initialRetryKey)
+        if (acceptance === 'rejected') {
+          initialStartCommandIDsRef.current.delete(initialRetryKey)
+          setUIMessages((current) => current.filter((item) => item.id !== initialCommandID))
+        }
         setReferences((current) => Array.from(new Set([...prepared.composerReferences, ...current])))
         setLoreReferences((current) => Array.from(new Set([...prepared.composerLoreReferences, ...current])))
         setStyleScenes((current) => Array.from(new Set([...prepared.composerStyleScenes, ...current])))
@@ -558,7 +596,10 @@ export function useAgentChat(options: ChatOptions) {
         return false
       } catch (e) {
         const acceptance = transport.takeInitialSubmissionOutcome(initialCommandID)
-        if (acceptance !== 'uncertain') initialStartCommandIDsRef.current.delete(initialRetryKey)
+        if (acceptance !== 'uncertain') {
+          initialStartCommandIDsRef.current.delete(initialRetryKey)
+          setUIMessages((current) => current.filter((item) => item.id !== initialCommandID))
+        }
         if (submissionStarted) {
           setReferences((current) => Array.from(new Set([...prepared.composerReferences, ...current])))
           setLoreReferences((current) => Array.from(new Set([...prepared.composerLoreReferences, ...current])))
@@ -579,10 +620,13 @@ export function useAgentChat(options: ChatOptions) {
       isStreaming,
       loadHistory,
       loadSessions,
+      markSubmissionAccepted,
       prepareAgentRequest,
+      reconcileStaleCommandConflict,
       resumeActiveChat,
       runtimeProjection,
       sendMessage,
+      setUIMessages,
       setActivePlanMode,
       setUIMessages,
       t,
@@ -729,20 +773,22 @@ export function useAgentChat(options: ChatOptions) {
     commandSubmittingRef.current = true
     setCommandSubmitting(true)
     const key = agentCommandRetryKey(operationID, 'suspend', {})
+    const sessionID = (client.fixedSessionId || activeSessionId).trim()
     try {
       const commandID = rememberAgentCommandID(retryCommandIDsRef.current, key, createAgentCommandID)
-      const sessionID = (client.fixedSessionId || activeSessionId).trim()
       await client.submitChatCommand('suspend', commandID, operationID, sessionID)
       retryCommandIDsRef.current.delete(key)
       setRuntimeProjection(await client.getActiveChatTask(sessionID))
     } catch (error) {
       if (isKnownAgentCommandOutcome(error)) retryCommandIDsRef.current.delete(key)
-      toast.error(agentCommandErrorMessage(error, t))
+      if (!(await reconcileStaleCommandConflict(error, sessionID))) {
+        toast.error(agentCommandErrorMessage(error, t))
+      }
     } finally {
       commandSubmittingRef.current = false
       setCommandSubmitting(false)
     }
-  }, [activeSessionId, client, runtimeProjection, setRuntimeProjection, t])
+  }, [activeSessionId, client, reconcileStaleCommandConflict, runtimeProjection, setRuntimeProjection, t])
 
   const resumeTask = useCallback(async () => {
     try { await continueTask() } catch (error) { toast.error(agentCommandErrorMessage(error, t)) }
@@ -768,18 +814,25 @@ export function useAgentChat(options: ChatOptions) {
       })
       const commandID = rememberAgentCommandID(retryCommandIDsRef.current, retryKey, createAgentCommandID)
       const targetSessionID = (client.fixedSessionId || activeSessionId).trim()
-      const receipt = await client.submitChatCommand('abort', commandID, operationID, targetSessionID, undefined, 'user_requested')
-      retryCommandIDsRef.current.delete(retryKey)
-      setAbortPending(true)
-      setRuntimeProjection((current) =>
-        current && current.active_operation_id === operationID
-          ? {
-              ...current,
-              cursor: receipt.cursor,
-              active_operation_id: receipt.operation_id,
-            }
-          : current,
-      )
+      try {
+        const receipt = await client.submitChatCommand('abort', commandID, operationID, targetSessionID, undefined, 'user_requested')
+        retryCommandIDsRef.current.delete(retryKey)
+        setAbortPending(true)
+        setRuntimeProjection((current) =>
+          current && current.active_operation_id === operationID
+            ? {
+                ...current,
+                cursor: receipt.cursor,
+                active_operation_id: receipt.operation_id,
+              }
+            : current,
+        )
+      } catch (error) {
+        if (retryKey && isKnownAgentCommandOutcome(error)) retryCommandIDsRef.current.delete(retryKey)
+        if (!(await reconcileStaleCommandConflict(error, targetSessionID))) {
+          toast.error(agentCommandErrorMessage(error, t))
+        }
+      }
     } catch (error) {
       if (retryKey && isKnownAgentCommandOutcome(error)) retryCommandIDsRef.current.delete(retryKey)
       toast.error(agentCommandErrorMessage(error, t))
@@ -787,7 +840,7 @@ export function useAgentChat(options: ChatOptions) {
       commandSubmittingRef.current = false
       setCommandSubmitting(false)
     }
-  }, [abortPending, abortRecovery, activeSessionId, client, runtimeProjection, t])
+  }, [abortPending, abortRecovery, activeSessionId, client, reconcileStaleCommandConflict, runtimeProjection, t])
 
   const runSessionTransition = useCallback(async (mutation: () => Promise<SessionSummary>) => {
     if (sessionTransitionPendingRef.current) return

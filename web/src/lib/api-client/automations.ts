@@ -1,5 +1,14 @@
 import { jsonHeaders, requestJSON } from './client'
-import type { AutomationExecutionTarget, AutomationInboxActionResult, AutomationInboxItem, AutomationRunRecord, AutomationTask, AutomationTaskDefinition, AutomationTaskTemplate, AutomationTaskUpdate, AutomationTriggerEvidence } from './types'
+import type {
+  AutomationExecutionTarget,
+  AutomationInboxItem,
+  AutomationRunRecord,
+  AutomationTask,
+  AutomationTaskDefinition,
+  AutomationTaskTemplate,
+  AutomationTaskUpdate,
+  AutomationTriggerEvidence,
+} from './types'
 
 export async function getAutomations(target: AutomationExecutionTarget): Promise<AutomationTask[]> {
   const data = await requestJSON<{ tasks: AutomationTask[] }>(`/api/automations?${automationProjectQuery(target)}`)
@@ -38,7 +47,6 @@ export async function createAutomation(definition: AutomationTaskDefinition): Pr
       model_profile_id: definition.model_profile_id,
       schedule: definition.schedule,
       triggers: definition.triggers,
-      default_action_policy: definition.default_action_policy,
       session_strategy: definition.session_strategy,
     } satisfies AutomationTaskDefinition),
   })
@@ -54,10 +62,6 @@ export async function checkAutomation(id: string): Promise<AutomationInboxItem[]
   return data.items || []
 }
 
-export async function confirmAutomationInboxItem(id: string): Promise<AutomationInboxActionResult> {
-  return requestJSON(`/api/automations/inbox/${encodeURIComponent(id)}/confirm`, { method: 'POST' })
-}
-
 export async function dismissAutomationInboxItem(id: string): Promise<AutomationInboxItem> {
   return requestJSON(`/api/automations/inbox/${encodeURIComponent(id)}/dismiss`, { method: 'POST' })
 }
@@ -66,11 +70,11 @@ export async function markAutomationInboxItemRead(id: string): Promise<Automatio
   return requestJSON(`/api/automations/inbox/${encodeURIComponent(id)}/read`, { method: 'POST' })
 }
 
-export async function updateAutomation(id: string, task: AutomationTaskUpdate, baseRevision?: string): Promise<AutomationTask> {
+export async function updateAutomation(id: string, task: AutomationTaskUpdate): Promise<AutomationTask> {
   return requestJSON(`/api/automations/${encodeURIComponent(id)}`, {
     method: 'PATCH',
     headers: jsonHeaders,
-    body: JSON.stringify({ ...task, base_revision: baseRevision }),
+    body: JSON.stringify(task),
   })
 }
 
@@ -80,20 +84,20 @@ export async function deleteAutomation(id: string): Promise<void> {
 
 export async function startAutomationRun(
   id: string,
-  commandId: string,
+  commandId?: string,
   triggerEvidence: AutomationTriggerEvidence[] = [],
 ): Promise<AutomationRunRecord> {
   const data = await requestJSON<{ run: AutomationRunRecord }>(`/api/automations/${encodeURIComponent(id)}/run`, {
     method: 'POST',
     headers: jsonHeaders,
-    body: JSON.stringify({ command_id: commandId, trigger_evidence: triggerEvidence }),
+    body: JSON.stringify({ command_id: commandId || '', trigger_evidence: triggerEvidence }),
   })
   return data.run
 }
 
 function automationProjectQuery(target: AutomationExecutionTarget): string {
   if (target.kind !== 'workspace' || (!target.project_id?.trim() && !target.workspace?.trim())) {
-    throw new Error('自动化需要当前项目 / Automation requires a current Project')
+    throw new Error('Automation requires a current Project')
   }
   const params = new URLSearchParams()
   if (target.project_id) params.set('project_id', target.project_id)

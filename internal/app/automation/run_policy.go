@@ -1,9 +1,6 @@
 package automationapp
 
 import (
-	"context"
-	"fmt"
-	"log/slog"
 	"strings"
 
 	"denova/config"
@@ -12,8 +9,6 @@ import (
 	projectdomain "denova/internal/project"
 )
 
-// runtimeConfigForTask applies the optional model override for semantic
-// trigger evaluation. AgentChat applies the same override for actual runs.
 func runtimeConfigForTask(snap *automationWorkspaceSnapshot, task automation.Task) config.Config {
 	runtimeCfg := snap.cfg
 	if profileID := strings.TrimSpace(task.ModelProfileID); profileID != "" {
@@ -42,26 +37,12 @@ func projectAgentKind(snap *automationWorkspaceSnapshot) string {
 }
 
 func normalizeAutomationTrigger(trigger string) string {
-	switch trigger {
-	case automation.TriggerSchedule, automation.TriggerCondition, automation.TriggerInboxConfirmation, automation.TriggerWriteConfirmation:
-		return trigger
+	switch strings.TrimSpace(trigger) {
+	case automation.TriggerSchedule, automation.TriggerChapterBatch, automation.TriggerSemantic:
+		return strings.TrimSpace(trigger)
 	default:
 		return automation.TriggerManual
 	}
-}
-
-func (s *Service) buildAutomationUserMessage(task automation.Task, run automation.RunRecord) string {
-	var confirmedSummary string
-	if run.Trigger == automation.TriggerWriteConfirmation {
-		if sourceRunID := strings.TrimSpace(run.SourceRunID); sourceRunID != "" {
-			if sourceRun, err := s.automationRunByID(nil, sourceRunID); err == nil {
-				confirmedSummary = trimForTriggerSnippet(sourceRun.Summary, 2500)
-			} else if err != nil {
-				slog.ErrorContext(context.Background(), fmt.Sprintf("[automation] load source run summary failed source_run_id=%s err=%v", sourceRunID, err))
-			}
-		}
-	}
-	return automation.BuildRunUserMessage(task, run, confirmedSummary)
 }
 
 func boundedRunTriggerEvidence(evidence []automation.TriggerEvidence) []automation.TriggerEvidence {
@@ -69,10 +50,7 @@ func boundedRunTriggerEvidence(evidence []automation.TriggerEvidence) []automati
 	if len(evidence) == 0 {
 		return nil
 	}
-	limit := len(evidence)
-	if limit > maxItems {
-		limit = maxItems
-	}
+	limit := min(len(evidence), maxItems)
 	out := make([]automation.TriggerEvidence, 0, limit)
 	for i := 0; i < limit; i++ {
 		item := evidence[i]

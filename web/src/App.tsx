@@ -60,6 +60,7 @@ import {
   AUTOSAVE_CONFLICT_PRESERVED_EVENT,
   type AutosaveConflictPreservedDetail,
 } from '@/lib/autosave/rebase-with-recovery'
+import { flushRegisteredDirtyDrafts } from '@/lib/autosave/dirty-draft-guard'
 import { useWorkbenchNotice } from '@/features/notices/use-workbench-notice'
 import { LORE_UPDATED_EVENT, notifyLoreUpdated, type LoreUpdatedDetail } from '@/features/lore/events'
 import type { AgentChatConversationState } from '@/features/agent-chat/AgentChatConversationTab'
@@ -184,15 +185,15 @@ function App() {
 
   const flushEditorDraft = useCallback(async () => {
     const handler = editorFlushHandlerRef.current
-    if (!handler) return true
     try {
-      return await handler()
+      if (handler && !(await handler())) return false
+      return await flushRegisteredDirtyDrafts(guard => !projectId || guard.workspace === projectId)
     } catch (error) {
       console.error('[App.tsx] failed to flush the editor draft before navigation', error)
       toast.error(withErrorLogID(t('editor.saveFailed'), error))
       return false
     }
-  }, [t])
+  }, [projectId, t])
 
   const handleAgentFileChange = useCallback(async (
     path?: string,
@@ -804,6 +805,7 @@ function App() {
   const handleActivateTab = useCallback(async (tab: Tab) => {
     const key = tabKey(tab)
     if (tab.kind === 'subagent') {
+      if (activeTabKey !== key && !(await flushEditorDraft())) return
       setActiveTabKey(key)
       return
     }
@@ -812,17 +814,29 @@ function App() {
       return
     }
     if (selectedFile === tab.path) {
+      if (activeTabKey !== key && !(await flushEditorDraft())) return
       setActiveTabKey(key)
       return
     }
     await handleSelectFile(tab.path)
-  }, [handleOpenLoreTab, handleSelectFile, selectedFile])
+  }, [activeTabKey, flushEditorDraft, handleOpenLoreTab, handleSelectFile, selectedFile])
 
   const handleCloseTab = useCallback(async (tab: Tab) => {
     const key = tabKey(tab)
     const idx = openTabs.findIndex((item) => tabKey(item) === key)
     if (idx === -1) return
-    if (activeTabKey === key && tab.kind !== 'subagent' && !(await flushEditorDraft())) return
+    if (tab.kind === 'file') {
+      if (activeTabKey === key) {
+        if (!(await flushEditorDraft())) return
+      } else {
+        const flushed = await flushRegisteredDirtyDrafts(guard => (
+          guard.fileName === tab.path && (!projectId || guard.workspace === projectId)
+        ))
+        if (!flushed) return
+      }
+    } else if (activeTabKey === key && tab.kind !== 'subagent' && !(await flushEditorDraft())) {
+      return
+    }
     const next = openTabs.filter((item) => tabKey(item) !== key)
     setOpenTabs(next)
     if (activeTabKey !== key) return
@@ -837,7 +851,7 @@ function App() {
       ?? next[idx - 1]
       ?? next[0]
     await handleActivateTab(fallback)
-  }, [activeTabKey, clearSelectedFile, flushEditorDraft, handleActivateTab, openTabs])
+  }, [activeTabKey, clearSelectedFile, flushEditorDraft, handleActivateTab, openTabs, projectId])
 
   const handleOpenWritingSubAgentSession = useCallback(async (target: AgentSubAgentSessionTarget) => {
     if (target.parentSessionId !== writingAgentConversation.sessionId) return

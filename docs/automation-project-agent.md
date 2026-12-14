@@ -1,67 +1,28 @@
 # Automation and Project Agent ownership
 
-Automation is a trigger and delivery service. Every accepted trigger runs in the
-target Project's workbench conversation through `agentchat.Service.AcceptTurn`
-and the same `AcceptedTurn.Start` used for interactive requests.
+Automation is a single-process, level-triggered scheduling and delivery service. Every matched trigger hands off a prompt to the target Project's workbench conversation through `agentchat.Service.AcceptTurn` and `AcceptedTurn.Start`.
 
 ## Ownership
 
 | Responsibility | Owner |
 | --- | --- |
-| Trigger definitions, schedules, evidence, inbox confirmation | Automation |
-| Frozen delivery input and immutable acceptance receipt | Automation |
+| Task definitions, schedule/chapter/semantic watermarks, inbox notices | Automation (`<store>/automations/tasks.json`, `inbox.json`) |
+| Bounded run navigation index (`runs.jsonl`) | Automation |
 | Conversation, execution, tools, pause, continuation, abort, recovery | Project Agent |
-| Execution result and output | Canonical Agent Session journal |
-| Committed tool mutations and downstream trigger delivery | Common Agent host-effect outbox and trigger coordinator |
+| Execution status and output | Canonical Agent Session journal |
 
-Automation has no execution worker, active-run registry, terminal-state writer,
-or Agent recovery loop. Closing Automation or deleting an accepted trigger does
-not cancel Project Agent work. A pending delivery must settle before its trigger
-can be deleted.
+Automation has no execution worker, cross-process file lock leases, global tool-mutation disk outbox, or Agent recovery loop. Closing Automation or deleting a task never cancels Project Agent work, and task deletion is never blocked by pending or failed deliveries.
 
-## Delivery and recovery
+## Scheduling, content triggers, and delivery
 
-1. Resolve the target by stable ProjectID and persist the trigger's input.
-2. Accept it through the common Project Agent service with a deterministic
-   command ID. Persist the returned command, operation, and cursor receipt.
-3. Start the common worker. A receipt-write failure still transfers the accepted
-   worker to AgentChat; reconciliation reads its exact canonical command receipt.
-4. Retry pending deliveries with their original input. Replaying an accepted
-   trigger returns the original receipt and does not resume or restart its Run.
+1. **Level-triggered evaluation**: Schedule triggers compare wall-clock due times and minute slots; `chapter_batch` and `semantic` triggers compare current non-empty chapter counts and batch paths against per-trigger `trigger_watermarks`.
+2. **Zero-I/O tool observation**: Agent tool mutations only record dirty Project IDs in memory when a chapter path is modified, and evaluate after the workspace turn settles. Projects without enabled content triggers skip evaluation without opening Project runtimes.
+3. **Isolated trigger errors**: If a single trigger fails evaluation (for example, malformed semantic model output), the error is recorded in that trigger's `last_error` watermark and sibling tasks in the same Project continue normally.
+4. **Delivery semantics**:
+   - Busy conversation (`ErrOperationActive` / `ErrOperationPaused`): deferred in process memory (`status: "queued"`) and retried when the conversation settles, with a 30-minute timeout. Deleting the task discards the in-memory deferred entry immediately.
+   - Any other error: recorded immediately as a terminal `failed` run in `runs.jsonl` with the error detail, without infinite retries.
+   - Accepted run: appended to `runs.jsonl` as `accepted`; read APIs project live status (`running`, `queued`, `suspended`, `success`, `failed`, `aborted`) and summary directly from the Project Agent session.
 
-A busy conversation leaves the trigger pending for a later delivery attempt;
-it never holds the common AgentChat admission lock while waiting for a Run.
+## v0.9.0 data migration
 
-The Automation API derives execution status and output from the canonical Run.
-Exact command lookup includes runs outside the bounded recent-history display.
-A suspended Run remains suspended across reloads and resumes through the normal
-Project Agent controls. Missing or unreadable canonical state does not prove
-completion or authorize a replacement execution.
-
-## Released data and effects
-
-Released legacy records remain readable. Before adopting an old durable Run,
-the store writes its original file to a `.v1.bak` sibling. Adoption removes
-Automation's execution ownership while retaining pending effect paths and IDs.
-Old grouped effects drain under their original idempotency keys. A global effect
-already transferred into an old Run outbox is only acknowledged globally.
-
-New tool mutations use the common outbox regardless of trigger origin. They wait
-for their exact Agent operation to settle, including operations in delegated
-child journals. Unknown, queued, running, and suspended operations retain the
-obligation. Trigger evaluation supplies durable deduplication after handoff.
-
-## Regression coverage
-
-- Agent tests cover exact lookup after 40 runs, cold reopen, and repeated pause
-  and continuation; execution tests cover delegated mutation settlement.
-- Automation tests cover frozen-input retries, accepted worker ownership,
-  immutable receipts, stale pending copies, backup, and old effect ownership.
-- `web/tests/e2e/automation-agent.spec.ts` exercises Book and General Projects:
-  Project routing, pause, reload, duplicate trigger, repeated continuation,
-  terminal replay, pending delivery while busy, and deleting a trigger during
-  execution.
-- `web/tests/e2e/task-pause.spec.ts` covers Writing and Game continuation.
-
-Browser tests use an isolated backend and a deterministic model. They verify
-application behavior, not live-provider quality or native Windows behavior.
+When loading a v0.9.0 Project Store (`tasks.json` without `version >= 2`), Denova creates a backup at `<store>/automations.v0.9.0.bak/`, drops archived tombstones and stuck trigger evaluation records, merges `runs/*.json`, `run-obligations/*.json`, and inline `recent_runs` into `runs.jsonl` (converging obsolete `delivery_status: "pending"` records to `failed`), rewrites `tasks.json` (`version: 2`) and `inbox.json`, and removes the obsolete `runs/`, `run-obligations/`, `.run-leases/`, `.trigger-leases/`, and global `<dataDir>/automations/host-effects/` directories.

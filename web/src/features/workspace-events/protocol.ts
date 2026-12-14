@@ -6,6 +6,7 @@ const WORKSPACE_CHANGE_TYPES = new Set<WorkspaceFileChangeType>(['added', 'updat
 export type WorkspaceEventClientMessage =
   | { type: 'subscribe'; projectId: string }
   | { type: 'unsubscribe' }
+  | { type: 'wake' }
 
 export type WorkspaceEventWorkerMessage =
   | { type: 'workspace-change'; event: WorkspaceChangeEvent }
@@ -23,7 +24,7 @@ export interface WorkspaceEventPort {
 export function isWorkspaceEventClientMessage(value: unknown): value is WorkspaceEventClientMessage {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false
   const message = value as Record<string, unknown>
-  if (message.type === 'unsubscribe') return true
+  if (message.type === 'unsubscribe' || message.type === 'wake') return true
   return message.type === 'subscribe' &&
     typeof message.projectId === 'string' &&
     message.projectId.length > 0

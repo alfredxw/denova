@@ -19,17 +19,16 @@ func TestExternalContextReadsFullCanonicalHistoryAndExcludesPrivateState(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
-	total := sessionRecentTransactionLimit + 25
-	batch := make([]*agentschema.Message, total)
-	for index := range batch {
-		batch[index] = agentschema.UserMessage(fmt.Sprintf("canonical-%03d", index))
-	}
-	batch[0].ReasoningContent = "private reasoning must not migrate"
-	batch[0].ToolCallID = "private-call-id"
-	if err := sess.withCanonicalMutation(context.Background(), "publish history fixture", func() error {
-		return sess.appendMessagesLocked(batch, make([]MessageMetadata, len(batch)), historyTypeMessage)
-	}); err != nil {
-		t.Fatal(err)
+	const total = 225
+	for index := range total {
+		msg := agentschema.UserMessage(fmt.Sprintf("canonical-%03d", index))
+		if index == 0 {
+			msg.ReasoningContent = "private reasoning must not migrate"
+			msg.ToolCallID = "private-call-id"
+		}
+		if err := sess.Append(msg); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
@@ -41,9 +40,6 @@ func TestExternalContextReadsFullCanonicalHistoryAndExcludesPrivateState(t *test
 	sess, err = store.Get("external-history")
 	if err != nil {
 		t.Fatal(err)
-	}
-	if len(sess.GetMessages()) >= total {
-		t.Fatal("fixture did not exceed the resident history window")
 	}
 	var content []*agentschema.Message
 	err = sess.ReadExternal(context.Background(), func(state ExternalState) error {

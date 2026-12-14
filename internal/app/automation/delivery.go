@@ -3,175 +3,140 @@ package automationapp
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
-	"strings"
+	"time"
 
-	agentexecution "denova/internal/agents/execution"
-	agentrun "denova/internal/agents/run"
-	apptask "denova/internal/app/task"
 	"denova/internal/automation"
 )
 
-func automationRuntimeOptions(snap *automationWorkspaceSnapshot, task automation.Task, run automation.RunRecord) agentrun.Options {
-	return agentrun.Options{AgentKind: projectAgentKind(snap), ProjectID: snap.projectID, StateRoot: snap.stateRoot,
-		TaskID: run.ID, AutomationTaskID: task.ID, SessionID: run.SessionID, Workspace: snap.workspace, Mode: agentrun.ModeAgentChat}
+// deliverRun hands an automation prompt off to Project Agent.
+//   - If the target conversation is busy and deferIfBusy is true, the delivery
+//     is kept in process memory (never blocking task deletion) and retried when
+//     the conversation becomes idle.
+//   - Any non-busy error immediately records a terminal failed run in runs.jsonl.
+//   - On acceptance, the run index is persisted and AgentChat owns execution.
+func (s *Service) deliverRun(
+	ctx context.Context,
+	snap *automationWorkspaceSnapshot,
+	task automation.Task,
+	run automation.RunRecord,
+	deferIfBusy bool,
+) (automation.RunRecord, error) {
+	delivered, _, err := s.deliverRunWithDisposition(ctx, snap, task, run, deferIfBusy)
+	return delivered, err
 }
 
-func commandProjection(ctx context.Context, snap *automationWorkspaceSnapshot, task automation.Task, run automation.RunRecord) (agentexecution.OperationProjection, bool, error) {
-	// A new trigger has no transcript yet. Do not open a recovery Session before
-	// the common conversation admission path has created that transcript.
-	if snap.sessionStore != nil && !snap.sessionStore.Exists(run.SessionID) {
-		return agentexecution.OperationProjection{}, false, nil
-	}
-	return snap.executionRuntime.CommandProjection(ctx, automationRuntimeOptions(snap, task, run), run.TurnID)
-}
+func (s *Service) deliverRunWithDisposition(
+	ctx context.Context,
+	snap *automationWorkspaceSnapshot,
+	task automation.Task,
+	run automation.RunRecord,
+	deferIfBusy bool,
+) (automation.RunRecord, bool, error) {
+	store := storeForSnapshot(snap)
+	taskKey := automationTaskStoreID(task)
+	message := automation.BuildRunUserMessage(task, run)
 
-// deliverRun owns only the handoff. Once accepted, retries return the original
-// receipt and never start, resume, cancel, or wait for Agent execution.
-func (s *Service) deliverRun(ctx context.Context, snap *automationWorkspaceSnapshot, task automation.Task, run automation.RunRecord) (*apptask.Task, automation.RunRecord, error) {
-	if validateAutomationRunRootReceipt(run) == nil {
-		return nil, s.projectRun(ctx, snap, task, run), nil
-	}
-	view, found, err := commandProjection(ctx, snap, task, run)
-	if err != nil {
-		return nil, run, err
-	}
-	if found {
-		if err := applyAutomationRootReceipt(&run, view.Receipt); err != nil {
-			return nil, run, err
-		}
-		run.DeliveryStatus = automation.DeliveryAccepted
-		_, err = storeForSnapshot(snap).AppendRun(automationTaskStoreID(task), run)
-		return nil, projectRunView(run, view), err
-	}
-	if run.Input == nil {
-		run.Input = &automation.RunInput{Message: s.buildAutomationUserMessage(task, run), ModelProfileID: task.ModelProfileID, SessionTitle: task.Name}
-	}
-	run.DeliveryStatus = automation.DeliveryPending
-	if _, err := storeForSnapshot(snap).AppendRun(automationTaskStoreID(task), run); err != nil {
-		return nil, run, err
-	}
 	accepted, err := s.host.AcceptProjectConversationTurn(ctx, ProjectConversationTurn{
-		ProjectID: snap.projectID, SessionID: run.SessionID, CommandID: run.TurnID,
-		Message: run.Input.Message, ModelProfileID: run.Input.ModelProfileID, SessionTitle: run.Input.SessionTitle,
-		AutomationTaskID: task.ID, RunID: run.ID,
+		ProjectID:        snap.projectID,
+		SessionID:        run.SessionID,
+		CommandID:        run.TurnID,
+		Message:          message,
+		ModelProfileID:   task.ModelProfileID,
+		SessionTitle:     task.Name,
+		AutomationTaskID: task.ID,
+		RunID:            run.ID,
 	})
 	if err != nil {
-		if errors.Is(err, ErrOperationActive) || errors.Is(err, ErrOperationPaused) {
-			slog.InfoContext(ctx, "[automation] trigger waits for Project Agent availability", "task_id", task.ID, "run_id", run.ID)
-			return nil, s.projectRun(ctx, snap, task, run), nil
+		if deferIfBusy && (errors.Is(err, ErrOperationActive) || errors.Is(err, ErrOperationPaused)) {
+			run.Status = automation.RunStatusQueued
+			s.deferredMu.Lock()
+			queuedAt := time.Now().UTC()
+			if existing, ok := s.deferred[taskKey]; ok && existing.run.ID == run.ID {
+				queuedAt = existing.queuedAt
+			}
+			s.deferred[taskKey] = deferredDelivery{
+				taskID:    taskKey,
+				projectID: snap.projectID,
+				run:       run,
+				queuedAt:  queuedAt,
+			}
+			s.deferredMu.Unlock()
+			slog.InfoContext(ctx, "[automation] conversation busy; deferred run in memory", "task_id", task.ID, "run_id", run.ID)
+			return run, true, nil
 		}
-		slog.WarnContext(ctx, "[automation] trigger delivery remains pending", "task_id", task.ID, "run_id", run.ID, "err", err)
-		return nil, run, err
+		run.Status = automation.RunStatusFailed
+		run.Error = err.Error()
+		run.FinishedAt = time.Now().UTC()
+		if appendErr := store.AppendRun(taskKey, run); appendErr != nil {
+			slog.WarnContext(ctx, "[automation] record failed run error", "task_id", task.ID, "run_id", run.ID, "err", appendErr)
+		}
+		slog.WarnContext(ctx, "[automation] delivery failed; marked terminal failed", "task_id", task.ID, "run_id", run.ID, "err", err)
+		return run, false, err
 	}
-	// Even when writing the delivery receipt fails, AgentChat must own its
-	// accepted worker. Reconciliation later recovers this exact canonical receipt.
-	receiptErr := applyAutomationRootReceipt(&run, accepted.Receipt())
-	if receiptErr == nil {
-		run.DeliveryStatus = automation.DeliveryAccepted
-		_, receiptErr = storeForSnapshot(snap).AppendRun(automationTaskStoreID(task), run)
+
+	run.Status = automation.RunStatusAccepted
+	run.Error = ""
+	if appendErr := store.AppendRun(taskKey, run); appendErr != nil {
+		slog.WarnContext(ctx, "[automation] persist accepted run index failed", "task_id", task.ID, "run_id", run.ID, "err", appendErr)
 	}
-	startErr := accepted.Start()
-	if err := errors.Join(receiptErr, startErr); err != nil {
-		s.SignalReconciliation()
-		return accepted.Task(), run, err
+	if startErr := accepted.Start(); startErr != nil {
+		slog.WarnContext(ctx, "[automation] start accepted worker failed", "task_id", task.ID, "run_id", run.ID, "err", startErr)
+		return run, false, startErr
 	}
-	slog.InfoContext(ctx, "[automation] trigger delivered to Project Agent", "task_id", task.ID, "run_id", run.ID, "operation_id", run.RootRuntimeOperationID)
-	return accepted.Task(), s.projectRun(ctx, snap, task, run), nil
+	slog.InfoContext(ctx, "[automation] delivered run to Project Agent", "task_id", task.ID, "run_id", run.ID, "session_id", run.SessionID)
+	return s.projectRun(ctx, snap, task, run), false, nil
 }
 
-func (s *Service) automationRunByID(snap *automationWorkspaceSnapshot, runID string) (automation.RunRecord, error) {
-	store := storeForSnapshot(snap)
-	if snap == nil {
-		store = s.storeAllWorkspaces()
-	}
-	task, run, err := store.GetRunByID(strings.TrimSpace(runID))
-	if err != nil {
-		return run, err
-	}
-	if snap == nil {
-		runtime, err := s.host.RuntimeForTarget(context.Background(), automationTargetForRun(task, run))
-		if err != nil {
-			return run, err
-		}
-		snap = snapshotFromRuntime(runtime)
-	}
-	run = s.projectRun(context.Background(), snap, task, run)
-	return run, nil
-}
-
-// Reconciliation retries delivery and released legacy effect outboxes only.
-// Accepted Project Agent work is recovered by the common AgentChat lifecycle.
-func (s *Service) reconcilePersistedAutomationRuns(ctx context.Context) {
-	obligations, err := s.storeAllWorkspaces().ListDurableObligations()
-	if err != nil {
-		slog.ErrorContext(ctx, "[automation] list delivery obligations failed", "err", err)
+func (s *Service) flushDeferredDeliveries(ctx context.Context) {
+	s.deferredMu.Lock()
+	if len(s.deferred) == 0 {
+		s.deferredMu.Unlock()
 		return
 	}
-	for _, item := range obligations {
-		err := func() (err error) {
-			snap, operation, err := s.acquireTargetRuntime(ctx, automationTargetForRun(item.Task, item.Run))
-			if err != nil {
-				return err
-			}
-			defer operation.Release()
-			store := storeForSnapshot(snap)
-			release, err := store.AcquireRunLease(ctx, automationTaskStoreID(item.Task), item.Run.ID)
-			if err != nil {
-				return err
-			}
-			defer func() { err = errors.Join(err, release()) }()
-			task, run, err := store.GetRunByID(item.Run.ID)
-			if err != nil {
-				return err
-			}
-			if run.DeliveryStatus == automation.DeliveryPending {
-				_, _, err = s.deliverRun(operation.Context(), snap, task, run)
-				return err
-			}
-			// Released records may still carry an old execution mirror. A canonical
-			// acceptance ends Automation ownership regardless of its current phase.
-			if run.DeliveryStatus == "" && automation.RunHasRuntimeObligation(run) {
-				if run.TurnID == "" {
-					run.TurnID = automationRunAgentCommandID(run.ID)
-				}
-				view, found, err := commandProjection(ctx, snap, task, run)
-				if err != nil {
-					return err
-				}
-				if !found {
-					return fmt.Errorf("legacy delivery %s has no canonical acceptance", run.ID)
-				}
-				if err := applyAutomationRootReceipt(&run, view.Receipt); err != nil {
-					return err
-				}
-				run.DeliveryStatus = automation.DeliveryAccepted
-				if !run.CompletionEffectsCompleted && len(run.CompletionMutationPaths) > 0 {
-					run.CompletionEffectsPending = true
-					if run.CompletionEffectsOperationID == "" {
-						run.CompletionEffectsOperationID = run.RuntimeOperationID
-					}
-				}
-				if _, err := store.AppendRun(automationTaskStoreID(task), run); err != nil {
-					return err
-				}
-			}
-			if run.CompletionEffectsPending || (run.Status == automation.RunStatusSuccess && !run.CompletionEffectsCompleted) {
-				view, found, err := snap.executionRuntime.OperationProjection(ctx, automationRuntimeOptions(snap, task, run), run.CompletionEffectsOperationID)
-				if err != nil {
-					return err
-				}
-				if !found || view.Outcome == nil {
-					return nil
-				}
-				_, err = s.completeAutomationRunEffects(ctx, snap, task, run)
-				return err
-			}
-			return nil
-		}()
+	pending := make([]deferredDelivery, 0, len(s.deferred))
+	for _, entry := range s.deferred {
+		pending = append(pending, entry)
+	}
+	s.deferredMu.Unlock()
+
+	now := time.Now().UTC()
+	for _, entry := range pending {
+		if ctx.Err() != nil {
+			return
+		}
+		task, err := s.catalogStore().Get(entry.taskID)
 		if err != nil {
-			slog.WarnContext(ctx, "[automation] delivery obligation remains pending", "run_id", item.Run.ID, "err", err)
+			s.clearDeferred(entry.taskID, entry.run.ID)
+			continue
+		}
+		snap, operation, err := s.acquireTargetRuntime(ctx, task.Target)
+		if err != nil {
+			s.clearDeferred(entry.taskID, entry.run.ID)
+			continue
+		}
+		if now.Sub(entry.queuedAt) > deferredDeliveryTTL {
+			expired := entry.run
+			expired.Status = automation.RunStatusFailed
+			expired.Error = "Timed out waiting for busy conversation"
+			expired.FinishedAt = now
+			_ = storeForSnapshot(snap).AppendRun(entry.taskID, expired)
+			s.clearDeferred(entry.taskID, entry.run.ID)
+			operation.Release()
+			continue
+		}
+		_, stillDeferred, _ := s.deliverRunWithDisposition(operation.Context(), snap, task, entry.run, true)
+		operation.Release()
+		if !stillDeferred {
+			s.clearDeferred(entry.taskID, entry.run.ID)
 		}
 	}
+}
+
+func (s *Service) clearDeferred(taskKey, runID string) {
+	s.deferredMu.Lock()
+	if cur, ok := s.deferred[taskKey]; ok && cur.run.ID == runID {
+		delete(s.deferred, taskKey)
+	}
+	s.deferredMu.Unlock()
 }

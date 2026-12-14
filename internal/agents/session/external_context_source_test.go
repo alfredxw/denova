@@ -4,29 +4,29 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"testing"
 
 	agentschema "github.com/alfredxw/denova/agent/schema"
 )
 
 func TestExternalContextSourceSurvivesAppendAndReopenButNotClear(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "history.jsonl")
-	sess, err := createSessionWithRuntimeConfig("history", path, "", nil)
+	dir := t.TempDir()
+	store, err := NewStore(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = sess.Close() })
-	// Exceed the resident window, so a loader cannot silently use UI history.
-	messages := make([]*agentschema.Message, sessionRecentTransactionLimit+25)
+	t.Cleanup(func() { _ = store.Close() })
+	sess, err := store.GetOrCreate("history")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const count = 225
+	messages := make([]*agentschema.Message, count)
 	for index := range messages {
 		messages[index] = agentschema.UserMessage(fmt.Sprintf("original-%d", index))
-	}
-	if err := sess.withCanonicalMutation(t.Context(), "publish source fixture", func() error {
-		return sess.appendMessagesLocked(messages, make([]MessageMetadata, len(messages)), historyTypeMessage)
-	}); err != nil {
-		t.Fatal(err)
+		if err := sess.Append(messages[index]); err != nil {
+			t.Fatal(err)
+		}
 	}
 	var source ExternalContextSource
 	if err := sess.ReadExternal(t.Context(), func(state ExternalState) error { source = state.ContextSource; return nil }); err != nil {
@@ -35,13 +35,14 @@ func TestExternalContextSourceSurvivesAppendAndReopenButNotClear(t *testing.T) {
 	if err := sess.Append(agentschema.UserMessage("New input must not enter the captured history.")); err != nil {
 		t.Fatal(err)
 	}
-	if err := sess.Close(); err != nil {
+	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Remove(filepath.Join(filepath.Dir(path), "history.idx.json")); err != nil {
+	store, err = NewStore(dir)
+	if err != nil {
 		t.Fatal(err)
 	}
-	sess, err = loadSession(path)
+	sess, err = store.Get("history")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,22 +88,30 @@ func TestExternalContextSourceSurvivesAppendAndReopenButNotClear(t *testing.T) {
 func TestExternalContextSourceRejectsClearDuringPagedRead(t *testing.T) {
 	for _, clearAt := range []int{1, 70} {
 		t.Run(fmt.Sprint(clearAt), func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "history.jsonl")
-			sess, err := createSessionWithRuntimeConfig("history", path, "", nil)
+			dir := t.TempDir()
+			store, err := NewStore(dir)
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer sess.Close()
+			defer store.Close()
+			sess, err := store.GetOrCreate("history")
+			if err != nil {
+				t.Fatal(err)
+			}
 			for index := range 70 {
 				if err := sess.Append(agentschema.UserMessage(fmt.Sprintf("original-%d", index))); err != nil {
 					t.Fatal(err)
 				}
 			}
-			other, err := loadSession(path)
+			otherStore, err := NewStore(dir)
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer other.Close()
+			defer otherStore.Close()
+			other, err := otherStore.Get("history")
+			if err != nil {
+				t.Fatal(err)
+			}
 			visited := 0
 			err = sess.ReadExternal(t.Context(), func(state ExternalState) error {
 				return state.ScanContext(state.ContextSource, func(record ExternalContextRecord) error {

@@ -90,24 +90,49 @@ func taskEventDataMap(value any) (map[string]any, bool) {
 
 // writeCoalescedTaskEventStream preserves event order and exact delta text.
 // Only adjacent deltas from the same display source share one final cursor;
-// all semantic boundaries flush immediately.
-func writeCoalescedTaskEventStream(events <-chan apptask.Event, write func(apptask.Event) error) (apptask.Event, error) {
+// all semantic boundaries flush immediately. When heartbeatInterval > 0, an
+// SSE comment keepalive is emitted after each silent interval.
+func writeCoalescedTaskEventStream(
+	events <-chan apptask.Event,
+	write func(apptask.Event) error,
+	heartbeatInterval time.Duration,
+	heartbeat func() error,
+) (apptask.Event, error) {
 	var pending *apptask.Event
 	var flush <-chan time.Time
+	var ticker *time.Ticker
+	var heartbeatC <-chan time.Time
+	if heartbeatInterval > 0 && heartbeat != nil {
+		ticker = time.NewTicker(heartbeatInterval)
+		defer ticker.Stop()
+		heartbeatC = ticker.C
+	}
+	resetHeartbeat := func() {
+		if ticker != nil {
+			ticker.Reset(heartbeatInterval)
+		}
+	}
 	for {
 		if pending == nil {
-			item, ok := <-events
-			if !ok {
-				return apptask.Event{}, nil
-			}
-			if coalescedTaskEventField(item.Event.Type) == "" {
-				if err := write(item); err != nil {
-					return item, err
+			select {
+			case item, ok := <-events:
+				if !ok {
+					return apptask.Event{}, nil
 				}
-				continue
+				if coalescedTaskEventField(item.Event.Type) == "" {
+					if err := write(item); err != nil {
+						return item, err
+					}
+					resetHeartbeat()
+					continue
+				}
+				pending = &item
+				flush = time.After(taskEventCoalesceWindow)
+			case <-heartbeatC:
+				if err := heartbeat(); err != nil {
+					return apptask.Event{}, err
+				}
 			}
-			pending = &item
-			flush = time.After(taskEventCoalesceWindow)
 			continue
 		}
 
@@ -126,12 +151,14 @@ func writeCoalescedTaskEventStream(events <-chan apptask.Event, write func(appta
 			if err := write(*pending); err != nil {
 				return *pending, err
 			}
+			resetHeartbeat()
 			pending = nil
 			flush = nil
 			if coalescedTaskEventField(item.Event.Type) == "" {
 				if err := write(item); err != nil {
 					return item, err
 				}
+				resetHeartbeat()
 				continue
 			}
 			pending = &item
@@ -140,6 +167,7 @@ func writeCoalescedTaskEventStream(events <-chan apptask.Event, write func(appta
 			if err := write(*pending); err != nil {
 				return *pending, err
 			}
+			resetHeartbeat()
 			pending = nil
 			flush = nil
 		}

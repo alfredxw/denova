@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"testing"
 
 	"denova/config"
@@ -35,6 +34,11 @@ func TestAgentChatConcurrentDeletesPreserveTheRemainingConversation(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
+	store, err := session.NewStore(layout.SessionsDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
 	before := make(map[string][]byte)
 	for _, title := range []string{"First", "Second"} {
 		conversation, err := service.CreateSession(project.ID, title, nil)
@@ -46,10 +50,15 @@ func TestAgentChatConcurrentDeletesPreserveTheRemainingConversation(t *testing.T
 		}, "set", "Preserve "+title, 0); err != nil {
 			t.Fatal(err)
 		}
-		before[conversation.ID], err = os.ReadFile(filepath.Join(layout.SessionsDir(), conversation.ID+".jsonl"))
+		sess, err := store.Get(conversation.ID)
 		if err != nil {
 			t.Fatal(err)
 		}
+		var buf bytes.Buffer
+		if err := sess.ExportHistoryJSONL(context.Background(), &buf); err != nil {
+			t.Fatal(err)
+		}
+		before[conversation.ID] = buf.Bytes()
 	}
 	type deletion struct {
 		id  string
@@ -81,8 +90,12 @@ func TestAgentChatConcurrentDeletesPreserveTheRemainingConversation(t *testing.T
 		if !errors.Is(result.err, session.ErrOnlySession) {
 			t.Fatal(result.err)
 		}
-		after, err := os.ReadFile(filepath.Join(layout.SessionsDir(), result.id+".jsonl"))
-		if err != nil || !bytes.Equal(before[result.id], after) {
+		sess, err := store.Get(result.id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var after bytes.Buffer
+		if err := sess.ExportHistoryJSONL(context.Background(), &after); err != nil || !bytes.Equal(before[result.id], after.Bytes()) {
 			t.Fatalf("concurrent deletion changed the remaining conversation: %v", err)
 		}
 	}
@@ -93,22 +106,16 @@ func TestAgentChatConcurrentDeletesPreserveTheRemainingConversation(t *testing.T
 
 func TestAgentChatDeleteSessionPreservesRejectedJournalAndCleansAcceptedTree(t *testing.T) {
 	for _, test := range []struct {
-		name        string
-		warm        bool
-		accept      bool
-		denyJournal bool
+		name   string
+		warm   bool
+		accept bool
 	}{
 		{name: "reject cold"},
 		{name: "reject warm", warm: true},
 		{name: "delete cold", accept: true},
 		{name: "delete warm", warm: true, accept: true},
-		{name: "reject journal removal cold", denyJournal: true},
-		{name: "reject journal removal warm", warm: true, denyJournal: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			if test.denyJournal && runtime.GOOS == "windows" {
-				t.Skip("directory permissions do not prevent deletion on Windows")
-			}
 			ctx := context.Background()
 			application := newExecutionProfileTestApp(t)
 			service := application.AgentChat()
@@ -160,6 +167,7 @@ func TestAgentChatDeleteSessionPreservesRejectedJournalAndCleansAcceptedTree(t *
 				t.Fatal(err)
 			}
 			parent := key
+			var childKeys []agentsession.Key
 			for _, id := range []string{"child", "grandchild"} {
 				attributes, err := agent.ChildSessionAttributes(parent)
 				if err != nil {
@@ -180,6 +188,7 @@ func TestAgentChatDeleteSessionPreservesRejectedJournalAndCleansAcceptedTree(t *
 				if err := log.Close(); err != nil {
 					t.Fatal(err)
 				}
+				childKeys = append(childKeys, child)
 				parent = child
 			}
 			copies, err := agentattachment.Materialize(filepath.Dir(layout.SessionsDir()), agentattachment.SessionScope(target.ID), "attachment-command", []agentattachment.Upload{
@@ -188,48 +197,41 @@ func TestAgentChatDeleteSessionPreservesRejectedJournalAndCleansAcceptedTree(t *
 			if err != nil {
 				t.Fatal(err)
 			}
-			journalPath := filepath.Join(layout.SessionsDir(), target.ID+".jsonl")
-			artifactPath := journalPath + ".artifacts"
+			artifactPath := filepath.Join(layout.SessionsDir(), target.ID+".jsonl.artifacts")
 			if err := os.MkdirAll(artifactPath, 0o700); err != nil {
 				t.Fatal(err)
 			}
 			if err := os.WriteFile(filepath.Join(artifactPath, "tool-output.txt"), []byte("tool output"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			before, err := os.ReadFile(journalPath)
-			if err != nil {
+			var beforeBuf bytes.Buffer
+			if err := conversation.ExportHistoryJSONL(ctx, &beforeBuf); err != nil {
 				t.Fatal(err)
 			}
-			childPaths, err := filepath.Glob(filepath.Join(layout.SessionsDir(), "children", "*.jsonl"))
-			if err != nil || len(childPaths) != 2 {
-				t.Fatalf("child journals = %v, err=%v", childPaths, err)
-			}
-			childBytes := make(map[string][]byte)
-			for _, path := range childPaths {
-				childBytes[path], err = os.ReadFile(path)
-				if err != nil {
-					t.Fatal(err)
-				}
+			childList, err := session.ListStoreAgentKeys(ctx, layout.SessionsDir(), "", true)
+			if err != nil || len(childList) != 2 {
+				t.Fatalf("child agent keys = %v, err=%v", childList, err)
 			}
 			var keep agentchatapp.Session
-			if test.accept || test.denyJournal {
+			if test.accept {
 				keep, err = service.CreateSession(project.ID, "Keep", nil)
 				if err != nil {
 					t.Fatal(err)
 				}
-			}
-			if test.denyJournal {
-				if err := os.Chmod(layout.SessionsDir(), 0o500); err != nil {
-					t.Fatal(err)
-				}
-				t.Cleanup(func() { _ = os.Chmod(layout.SessionsDir(), 0o755) })
 			}
 			err = service.DeleteSession(project.ID, target.ID)
 			if test.accept {
 				if err != nil {
 					t.Fatal(err)
 				}
-				for _, path := range append(childPaths, journalPath, artifactPath, copies[0].RuntimePath, filepath.Join(layout.SessionsDir(), target.ID+".idx.json")) {
+				if store.Exists(target.ID) {
+					t.Fatal("deleted conversation still exists in store")
+				}
+				remainingChildren, err := session.ListStoreAgentKeys(ctx, layout.SessionsDir(), "", true)
+				if err != nil || len(remainingChildren) != 0 {
+					t.Fatalf("deleted conversation left child streams: %v err=%v", remainingChildren, err)
+				}
+				for _, path := range []string{artifactPath, copies[0].RuntimePath} {
 					if _, err := os.Stat(path); !os.IsNotExist(err) {
 						t.Fatalf("deleted conversation left %s: %v", path, err)
 					}
@@ -239,34 +241,26 @@ func TestAgentChatDeleteSessionPreservesRejectedJournalAndCleansAcceptedTree(t *
 				}
 				return
 			}
-			if err == nil {
-				t.Fatal("conversation deletion was not refused")
+			if !errors.Is(err, session.ErrOnlySession) {
+				t.Fatalf("deletion rejection = %v, want ErrOnlySession", err)
 			}
-			if errors.Is(err, session.ErrOnlySession) == test.denyJournal {
-				t.Fatalf("deletion rejection = %v, deny journal removal = %v", err, test.denyJournal)
+			var afterBuf bytes.Buffer
+			if err := conversation.ExportHistoryJSONL(ctx, &afterBuf); err != nil || !bytes.Equal(beforeBuf.Bytes(), afterBuf.Bytes()) {
+				t.Fatalf("rejected deletion changed the canonical session: err=%v", err)
 			}
-			if test.denyJournal {
-				if err := os.Chmod(layout.SessionsDir(), 0o755); err != nil {
-					t.Fatal(err)
-				}
-			}
-			after, err := os.ReadFile(journalPath)
-			if err != nil || !bytes.Equal(before, after) {
-				t.Fatalf("rejected deletion changed the canonical journal: err=%v", err)
-			}
-			for path, before := range childBytes {
-				after, err := os.ReadFile(path)
-				if err != nil || !bytes.Equal(before, after) {
-					t.Fatalf("rejected deletion changed child journal %s: %v", path, err)
-				}
+			afterChildren, err := session.ListStoreAgentKeys(ctx, layout.SessionsDir(), "", true)
+			if err != nil || len(afterChildren) != len(childKeys) {
+				t.Fatalf("rejected deletion changed child streams: %v err=%v", afterChildren, err)
 			}
 			if err := store.Close(); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.Remove(filepath.Join(layout.SessionsDir(), target.ID+".idx.json")); err != nil {
+			reopenedStore, err := session.NewStore(layout.SessionsDir())
+			if err != nil {
 				t.Fatal(err)
 			}
-			reopened, err := store.Get(target.ID)
+			defer reopenedStore.Close()
+			reopened, err := reopenedStore.Get(target.ID)
 			if err != nil {
 				t.Fatal(err)
 			}

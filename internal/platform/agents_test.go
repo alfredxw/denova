@@ -82,14 +82,11 @@ func TestAgentCommandsSurviveRestartAndIndexRebuild(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	indexes, err := filepath.Glob(filepath.Join(layout.SessionsDir(), "*.idx.json"))
-	if err != nil || len(indexes) == 0 {
-		t.Fatalf("expected rebuildable session indexes: %v %v", indexes, err)
+	if _, err := os.Stat(filepath.Join(layout.SessionsDir(), "sessions.db")); err != nil {
+		t.Fatalf("expected canonical sessions.db: %v", err)
 	}
-	for _, index := range indexes {
-		if err := os.Remove(index); err != nil {
-			t.Fatal(err)
-		}
+	if indexes, err := filepath.Glob(filepath.Join(layout.SessionsDir(), "*.idx.json")); err != nil || len(indexes) != 0 {
+		t.Fatalf("unexpected legacy session sidecar indexes: %v %v", indexes, err)
 	}
 	store, err = canonicalstore.New(m.root, m.registry)
 	if err != nil {

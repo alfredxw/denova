@@ -97,7 +97,7 @@ export function EditorToolbar(props: EditorToolbarProps) {
       </div>
       <TooltipProvider>
         <div className="flex shrink-0 items-center gap-1">
-          <EditorSaveStatus status={saveStatus} />
+          <EditorSaveStatus status={saveStatus} onRetry={() => void onSave()} />
           <TooltipIconButton
             label={t(editorMode === 'source' ? 'editor.mode.showDocument' : 'editor.mode.showSource')}
             aria-label={t('editor.mode.source')}

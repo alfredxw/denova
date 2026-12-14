@@ -9,7 +9,7 @@ export function normalizeAutomationTask(
     : fallbackTarget
   return {
     ...task,
-    scope: target.kind === 'user' ? 'user' : 'workspace',
+    scope: 'workspace',
     target,
   }
 }

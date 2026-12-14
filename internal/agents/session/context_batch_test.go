@@ -3,17 +3,15 @@ package session
 import (
 	"context"
 	"errors"
-	"os"
-	"path/filepath"
 	"reflect"
-	"strings"
 	"testing"
 
 	agentschema "github.com/alfredxw/denova/agent/schema"
 )
 
 func TestContextBatchIsAtomicIdempotentAndRebuildsFromJournal(t *testing.T) {
-	store, err := NewStore(t.TempDir())
+	dir := t.TempDir()
+	store, err := NewStore(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -69,28 +67,18 @@ func TestContextBatchIsAtomicIdempotentAndRebuildsFromJournal(t *testing.T) {
 		t.Fatalf("external append was not detected by the next batch: %v", err)
 	}
 
-	journal, err := os.ReadFile(sess.filePath)
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopenedStore, err := NewStore(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Count(string(journal), `"type":"context_batch"`) != 1 || strings.Contains(string(journal), `"type":"context_message"`) {
-		t.Fatalf("context batch was not one atomic journal record:\n%s", journal)
-	}
-	if strings.Contains(string(journal), `"kind"`) || strings.Contains(string(journal), `"batch_hash"`) || strings.Contains(string(journal), `"hash"`) {
-		t.Fatalf("context batch persisted a redundant kind/hash field:\n%s", journal)
-	}
-	if err := sess.Close(); err != nil {
-		t.Fatal(err)
-	}
-	indexPath := strings.TrimSuffix(sess.filePath, filepath.Ext(sess.filePath)) + ".idx.json"
-	if err := os.Remove(indexPath); err != nil && !os.IsNotExist(err) {
-		t.Fatal(err)
-	}
-	reopened, err := loadSession(sess.filePath)
+	defer reopenedStore.Close()
+	reopened, err := reopenedStore.Get("context-batch")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer reopened.Close()
 	got := reopened.GetEffectiveMessages()
 	want := append(append([]*agentschema.Message(nil), messages...), agentschema.UserMessage("external append"))
 	if !reflect.DeepEqual(got, want) {

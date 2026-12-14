@@ -131,8 +131,9 @@ const (
 // Service owns project runtime caching, scoped admission, reconnectable tasks,
 // and durable Agent commands for every AgentChat conversation.
 type Service struct {
-	host     Host
-	registry *projectdomain.Registry
+	host         Host
+	registry     *projectdomain.Registry
+	onRunSettled func()
 
 	admission     sync.Mutex
 	projectBuild  sync.Mutex
@@ -439,6 +440,17 @@ func (service *Service) installActiveRun(active *run) error {
 	return nil
 }
 
+// SetOnRunSettled installs an optional lightweight callback invoked after a
+// conversation run settles and releases its active occupancy.
+func (service *Service) SetOnRunSettled(fn func()) {
+	if service == nil {
+		return
+	}
+	service.mu.Lock()
+	service.onRunSettled = fn
+	service.mu.Unlock()
+}
+
 func (service *Service) releaseActiveRun(active *run) {
 	if service == nil || active == nil {
 		return
@@ -449,9 +461,13 @@ func (service *Service) releaseActiveRun(active *run) {
 		delete(service.active, key)
 	}
 	evictedID, evicted := service.evictProjectRuntimeLocked("")
+	onSettled := service.onRunSettled
 	service.mu.Unlock()
 	if evicted != nil {
 		service.evictProjectSessionStore(evictedID, evicted.store)
+	}
+	if onSettled != nil {
+		onSettled()
 	}
 }
 

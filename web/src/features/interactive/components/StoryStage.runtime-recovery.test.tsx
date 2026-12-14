@@ -811,4 +811,77 @@ describe('StoryStage runtime recovery', () => {
     }
   })
 
+  it('automatically retries failed game recovery on backoff timer without waiting for focus or online', async () => {
+    vi.useFakeTimers()
+    const stream = controllableInteractiveStream()
+    getActiveInteractiveChatMock
+      .mockRejectedValueOnce(new TypeError('connection reset'))
+      .mockResolvedValue({ active: true, status: 'running', task_id: 'task-timer-1', message: '继续探索' })
+    streamActiveInteractiveChatMock.mockResolvedValue(stream.readable)
+    const { unmount } = render(<StoryStageHarness />)
+
+    try {
+      await act(async () => { await Promise.resolve(); await Promise.resolve() })
+      expect(getActiveInteractiveChatMock).toHaveBeenCalledTimes(1)
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(2_000) })
+      expect(getActiveInteractiveChatMock).toHaveBeenCalledTimes(2)
+      expect(streamActiveInteractiveChatMock).toHaveBeenCalledWith({
+        storyId: 'story-1',
+        branchId: 'main',
+        taskId: 'task-timer-1',
+        signal: expect.any(AbortSignal),
+      })
+    } finally {
+      stream.close()
+      unmount()
+      vi.useRealTimers()
+    }
+  })
+
+  it('reconciles a stuck game stage to idle when stop hits 409 invalid_phase', async () => {
+    const user = userEvent.setup()
+    const stream = controllableInteractiveStream()
+    const handleDone = vi.fn().mockResolvedValue(undefined)
+    sendInteractiveMessageMock.mockResolvedValue(stream.readable)
+    submitInteractiveAgentCommandMock.mockRejectedValueOnce(
+      Object.assign(new Error('No agent operation is running'), { status: 409, code: 'agent_runtime.invalid_phase' }),
+    )
+    getActiveInteractiveChatMock
+      .mockResolvedValueOnce({ active: false, phase: 'idle' })
+      .mockResolvedValueOnce({ active: false, phase: 'idle' })
+
+    const { unmount } = render(<StoryStageHarness onDone={handleDone} />)
+    try {
+      await user.type(getStageInput(), '推开石门')
+      await user.click(screen.getByRole('button', { name: '发送' }))
+      await waitFor(() => expect(sendInteractiveMessageMock).toHaveBeenCalledTimes(1))
+
+      act(() => {
+        stream.enqueue({
+          event: 'agent_cycle_started',
+          data: JSON.stringify({
+            command_id: 'cmd-1',
+            delivery: 'start_turn',
+            message: '推开石门',
+            operation_id: 'op-stale',
+            cycle: 1,
+          }),
+        })
+      })
+      const stopButton = await screen.findByRole('button', { name: '中断 AI 执行' })
+      await waitFor(() => expect(stopButton).toBeEnabled())
+
+      await user.click(stopButton)
+
+      await waitFor(() => expect(handleDone).toHaveBeenCalledWith({ silent: true }))
+      await waitFor(() =>
+        expect(useInteractiveStore.getState().storyStageRuns['/tmp/book:story-1:main']?.streaming).toBe(false),
+      )
+    } finally {
+      stream.close()
+      unmount()
+    }
+  })
+
 })

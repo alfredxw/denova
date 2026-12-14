@@ -2,23 +2,13 @@ package session
 
 import (
 	"context"
-	"fmt"
-	"log/slog"
+	"database/sql"
+	"errors"
+	"os"
 	"strings"
+	"unicode"
 	"unicode/utf8"
-
-	"denova/internal/agents/conversationjournal"
 )
-
-const searchCacheBytes = 16 << 20
-const searchDocumentBytes = 2 << 20
-
-type searchDocument struct {
-	stamp sessionFileStamp
-	texts []string // Newest first, only creator-visible user/assistant content.
-	bytes int
-	used  uint64
-}
 
 // IsTranscriptMessage identifies creator-visible messages consistently for
 // full-text search and export, excluding tool traffic and discarded outcomes.
@@ -28,119 +18,89 @@ func IsTranscriptMessage(entry HistoryEntry) bool {
 		(entry.Role == "user" || entry.Role == "assistant")
 }
 
-// SearchHistoryContent searches all durable display pages, not the resident
-// execution window. The bounded, memory-only cache is validated against the
-// canonical file on every lookup, including writes from another Store/process.
-// Oversized conversations are streamed in full instead of truncated or cached.
+// SearchHistoryContent searches all durable visible user/assistant messages in
+// one conversation from newest to oldest, preserving arbitrary 1-2 character
+// CJK and Unicode case-insensitive substring matching.
 func (s *Store) SearchHistoryContent(ctx context.Context, id, query string) (string, error) {
 	if err := validateSessionID(id); err != nil {
 		return "", err
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	path := s.sessionPath(id)
-	if err := ensureSessionJournalV3(path); err != nil {
-		return "", fmt.Errorf("migrate searchable history: %w", err)
+	query = strings.ToLower(query)
+	if query == "" {
+		return "", nil
 	}
-	stamp, err := currentSessionFileStamp(path)
+	db, err := s.ensureDB()
 	if err != nil {
 		return "", err
 	}
-	s.searchMu.Lock()
-	s.searchClock++
-	if cached, ok := s.searchCache[id]; ok {
-		if cached.stamp == stamp {
-			cached.used = s.searchClock
-			s.searchCache[id] = cached
-			s.searchMu.Unlock()
-			for _, text := range cached.texts {
-				if excerpt := transcriptExcerpt(text, query); excerpt != "" {
-					return excerpt, nil
-				}
+	var exists int
+	if err := db.reader.QueryRowContext(ctx, `SELECT 1 FROM sessions WHERE id = ?`, id).Scan(&exists); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", os.ErrNotExist
+		}
+		return "", err
+	}
+
+	// Fast SQL path for ASCII and CJK (where SQLite lower() matches Go strings.ToLower).
+	// Fall back to streaming search_text in Go only when query contains non-ASCII cased letters
+	// (e.g. accented Latin / Cyrillic / Greek) so Unicode case folding stays 100% exact.
+	if !hasNonASCIICasedRune(query) {
+		var matched string
+		err := db.reader.QueryRowContext(ctx, `
+			SELECT search_text
+			FROM session_entries
+			WHERE session_id = ? AND is_visible = 1 AND search_text != '' AND instr(lower(search_text), ?) > 0
+			ORDER BY seq DESC
+			LIMIT 1
+		`, id, query).Scan(&matched)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return "", nil
 			}
-			return "", nil
+			return "", err
 		}
-		s.searchBytes -= cached.bytes
-		delete(s.searchCache, id)
+		return transcriptExcerpt(matched, query), nil
 	}
-	s.searchMu.Unlock()
-	generation, err := readSessionJournalIncarnation(path)
+
+	rows, err := db.reader.QueryContext(ctx, `
+		SELECT search_text
+		FROM session_entries
+		WHERE session_id = ? AND is_visible = 1 AND search_text != ''
+		ORDER BY seq DESC
+	`, id)
 	if err != nil {
 		return "", err
 	}
-	projection := newSessionJournalProjection(id, generation)
-	journal, err := conversationjournal.Open(ctx, path, conversationjournal.Identity{ID: id, Generation: generation}, projection, conversationjournal.Options{})
-	if err != nil {
-		return "", err
-	}
-	defer func() {
-		if err := journal.Close(); err != nil {
-			slog.WarnContext(ctx, "Failed to checkpoint history search projection", "session_id", id, "err", err)
-		}
-	}()
-	snapshot := &Session{ID: id, journal: journal, projection: projection, journalIncarnation: generation}
-	document := searchDocument{stamp: stamp}
-	excerpt := ""
-	for before := -1; ; {
+	defer rows.Close()
+
+	for rows.Next() {
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
-		page, err := snapshot.readHistoryPageLocked(ctx, before, 100)
-		if err != nil {
-			return "", fmt.Errorf("read searchable history: %w", err)
+		var text string
+		if err := rows.Scan(&text); err != nil {
+			return "", err
 		}
-		for index := len(page.Entries) - 1; index >= 0; index-- {
-			entry := page.Entries[index]
-			if !IsTranscriptMessage(entry) {
-				continue
-			}
-			text := strings.Join(strings.Fields(entry.Content), " ")
-			if excerpt == "" {
-				excerpt = transcriptExcerpt(text, query)
-			}
-			document.bytes += len(text) + 32
-			if document.bytes <= searchDocumentBytes {
-				document.texts = append(document.texts, text)
-			} else {
-				document.texts = nil
-				if excerpt != "" {
-					return excerpt, nil
-				}
-			}
+		if excerpt := transcriptExcerpt(text, query); excerpt != "" {
+			return excerpt, nil
 		}
-		if !page.HasMore {
-			break
-		}
-		before = page.NextBefore
 	}
-	// Never label a pre-append snapshot with a later writer's file stamp.
-	if after, err := currentSessionFileStamp(path); err == nil && after == stamp && document.bytes <= searchDocumentBytes {
-		s.searchMu.Lock()
-		defer s.searchMu.Unlock()
-		s.searchClock++
-		document.used = s.searchClock
-		if old, ok := s.searchCache[id]; ok {
-			s.searchBytes -= old.bytes
-			delete(s.searchCache, id)
+	return "", rows.Err()
+}
+
+func hasNonASCIICasedRune(s string) bool {
+	for _, r := range s {
+		if r > unicode.MaxASCII && (unicode.IsLower(r) || unicode.IsUpper(r) || unicode.IsTitle(r)) {
+			return true
 		}
-		if s.searchCache == nil {
-			s.searchCache = make(map[string]searchDocument)
-		}
-		for len(s.searchCache) >= 1024 || s.searchBytes+document.bytes > searchCacheBytes {
-			oldestID, oldest := "", s.searchClock
-			for key, cached := range s.searchCache {
-				if cached.used <= oldest {
-					oldestID, oldest = key, cached.used
-				}
-			}
-			s.searchBytes -= s.searchCache[oldestID].bytes
-			delete(s.searchCache, oldestID)
-		}
-		s.searchCache[id] = document
-		s.searchBytes += document.bytes
 	}
-	return excerpt, nil
+	return false
 }
 
 func transcriptExcerpt(text, query string) string {

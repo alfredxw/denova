@@ -13,6 +13,7 @@ const MAX_RECONNECT_DELAY_MS = 5_000
 export interface ProjectEventStreamOptions {
   projectId: string
   signal: AbortSignal
+  onWakeReady?: (triggerWake: (graceMs?: number) => void) => void
 }
 
 export type ProjectEventStreamFactory = (
@@ -39,6 +40,7 @@ interface ProjectStreamState {
   task: Promise<void> | null
   abortController: AbortController | null
   activeReader: ReadableStreamDefaultReader<SSEEvent> | null
+  triggerWake: (() => void) | null
 }
 
 /** Owns one shared SSE connection per subscribed Project across every
@@ -65,6 +67,9 @@ export class SharedProjectEventHub {
           return
         case 'unsubscribe':
           this.unsubscribe(port)
+          return
+        case 'wake':
+          this.wake(port)
           return
       }
     }
@@ -108,6 +113,14 @@ export class SharedProjectEventHub {
     if (projectId) this.stopIfUnused(projectId)
   }
 
+  private wake(port: WorkspaceEventPort) {
+    const projectId = this.subscribers.get(port)
+    if (!projectId) return
+    const state = this.streams.get(projectId)
+    if (!state) return
+    state.triggerWake?.()
+  }
+
   private projectState(projectId: string): ProjectStreamState {
     const existing = this.streams.get(projectId)
     if (existing) return existing
@@ -117,6 +130,7 @@ export class SharedProjectEventHub {
       task: null,
       abortController: null,
       activeReader: null,
+      triggerWake: null,
     }
     this.streams.set(projectId, state)
     return state
@@ -154,6 +168,7 @@ export class SharedProjectEventHub {
     state.abortController = null
     const reader = state.activeReader
     state.activeReader = null
+    state.triggerWake = null
     if (reader) void reader.cancel().catch(() => {})
     state.task = null
   }
@@ -164,11 +179,20 @@ export class SharedProjectEventHub {
       let reader: ReadableStreamDefaultReader<SSEEvent> | null = null
       try {
         state.phase = 'connecting'
-        const stream = await this.openStream({ projectId, signal })
+        let streamWake: (() => void) | null = null
+        const stream = await this.openStream({
+          projectId,
+          signal,
+          onWakeReady: trigger => {
+            streamWake = () => trigger()
+            if (this.isActive(projectId, state, generation, signal)) state.triggerWake = streamWake
+          },
+        })
         if (!this.isActive(projectId, state, generation, signal)) {
           await stream.cancel()
           return
         }
+        if (streamWake) state.triggerWake = streamWake
         reconnectDelay = INITIAL_RECONNECT_DELAY_MS
         state.phase = 'open'
         reader = stream.getReader()
@@ -196,6 +220,7 @@ export class SharedProjectEventHub {
           error,
         })
       } finally {
+        state.triggerWake = null
         if (reader) {
           if (state.activeReader === reader) state.activeReader = null
           try {

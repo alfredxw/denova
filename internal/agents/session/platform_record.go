@@ -2,94 +2,89 @@ package session
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"denova/internal/agents/conversationjournal"
 )
 
-const platformRecordType = "platform_session"
-
-// platformRecord stores the platform's frozen configuration or command receipt
-// in the Product Session that also owns the Agent transcript. The platform owns
-// payload interpretation; the journal owns versioning and compare-and-swap.
-type platformRecord struct {
-	Type    string          `json:"type"`
-	Version int             `json:"version"`
-	Key     string          `json:"key"`
-	Value   json.RawMessage `json:"value"`
+func validatePlatformKeyValue(key string, value json.RawMessage) error {
+	if (key != "configuration" && !strings.HasPrefix(key, "request/")) || len(key) > 256 || len(value) > 1<<20 || !json.Valid(value) {
+		return fmt.Errorf("invalid platform Session record")
+	}
+	return nil
 }
 
-func decodePlatformRecord(raw []byte) (platformRecord, error) {
-	var record platformRecord
-	if err := json.Unmarshal(raw, &record); err != nil {
-		return record, err
-	}
-	if record.Type != platformRecordType || record.Version != 1 || (record.Key != "configuration" && !strings.HasPrefix(record.Key, "request/")) || len(record.Key) > 256 || len(record.Value) > 1<<20 || !json.Valid(record.Value) {
-		return record, fmt.Errorf("invalid platform Session record")
-	}
-	return record, nil
-}
-
-// PlatformRecord reads an indexed record from its canonical journal location.
-// A missing index is reconstructed by the ordinary Product Session replay.
+// PlatformRecord reads a plugin-owned KV record and its CAS revision.
 func (s *Session) PlatformRecord(ctx context.Context, key string) (json.RawMessage, uint64, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.refreshCanonicalTailLocked(); err != nil {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	db, err := s.getDB()
+	if err != nil {
 		return nil, 0, err
 	}
-	return s.platformRecordLocked(ctx, key)
-}
-
-func (s *Session) platformRecordLocked(ctx context.Context, key string) (json.RawMessage, uint64, error) {
-	cursor := s.projection.PlatformRecords[key]
-	if cursor == 0 {
+	var (
+		rev int64
+		val string
+	)
+	err = db.reader.QueryRowContext(ctx,
+		`SELECT revision, value_json FROM session_kv_records WHERE session_id = ? AND key = ?`,
+		s.ID, key,
+	).Scan(&rev, &val)
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil, 0, nil
 	}
-	records, err := s.journal.ReadRange(ctx, conversationjournal.Range{After: cursor - 1, Through: cursor})
 	if err != nil {
 		return nil, 0, err
 	}
-	for _, item := range records {
-		var discriminator struct {
-			Type string `json:"type"`
-			Key  string `json:"key"`
-		}
-		if err := json.Unmarshal(item.Payload, &discriminator); err != nil {
-			return nil, 0, err
-		}
-		if discriminator.Type == platformRecordType && discriminator.Key == key {
-			record, err := decodePlatformRecord(item.Payload)
-			return record.Value, uint64(cursor), err
-		}
-	}
-	return nil, 0, fmt.Errorf("platform Session record locator is invalid")
+	return json.RawMessage(val), uint64(rev), nil
 }
 
-// SetPlatformRecord durably admits a request before model or tool execution.
-// expected=0 creates only; later replacements require the returned revision.
+// SetPlatformRecord durably writes one plugin KV record with CAS revision protection.
+// expected=0 creates only; subsequent replacements require the exact prior revision.
 func (s *Session) SetPlatformRecord(ctx context.Context, key string, expected uint64, value json.RawMessage) (uint64, error) {
-	record := platformRecord{Type: platformRecordType, Version: 1, Key: key, Value: value}
-	raw, err := json.Marshal(record)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := validatePlatformKeyValue(key, value); err != nil {
+		return 0, err
+	}
+	db, err := s.getDB()
 	if err != nil {
 		return 0, err
 	}
-	if _, err := decodePlatformRecord(raw); err != nil {
-		return 0, err
-	}
-	var revision uint64
-	err = s.withCanonicalMutation(ctx, "commit platform Session record", func() error {
-		if uint64(s.projection.PlatformRecords[key]) != expected {
-			return fmt.Errorf("%w: platform Session record changed", conversationjournal.ErrConflict)
+	var nextRev uint64
+	err = db.withWriteTx(ctx, func(conn *sql.Conn) error {
+		if _, found, err := loadSessionHeader(ctx, conn, s.ID); err != nil {
+			return err
+		} else if !found {
+			return fmt.Errorf("%w: %s", ErrStoredSessionNotFound, s.ID)
 		}
-		commit, err := s.appendJournalRecordsLocked(record)
-		if err != nil {
+		var currentRev int64
+		err := conn.QueryRowContext(ctx,
+			`SELECT revision FROM session_kv_records WHERE session_id = ? AND key = ?`,
+			s.ID, key,
+		).Scan(&currentRev)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		revision = uint64(commit.Head.Cursor)
-		return nil
+		if uint64(currentRev) != expected {
+			return fmt.Errorf("%w: platform Session record changed", conversationjournal.ErrConflict)
+		}
+		nextRev = uint64(currentRev) + 1
+		now := time.Now().UTC().UnixNano()
+		_, err = conn.ExecContext(ctx, `
+			INSERT INTO session_kv_records (session_id, key, revision, value_json, updated_at)
+			VALUES (?, ?, ?, ?, ?)
+			ON CONFLICT(session_id, key) DO UPDATE
+			SET revision = excluded.revision, value_json = excluded.value_json, updated_at = excluded.updated_at
+		`, s.ID, key, int64(nextRev), string(value), now)
+		return err
 	})
-	return revision, err
+	return nextRev, err
 }

@@ -185,7 +185,7 @@ func (w *workspaceWatcher) normalizeEvent(event fsnotify.Event, resync func(erro
 		return nil
 	}
 
-	if event.Op&(fsnotify.Remove|fsnotify.Rename) != 0 {
+	if event.Op&(fsnotify.Remove|fsnotify.Rename) != 0 && event.Op&(fsnotify.Create|fsnotify.Write) == 0 {
 		w.removeDirectoryWatches(rel)
 		w.removeKnown(rel)
 		return []Change{{Path: rel, Type: ChangeDeleted}}

@@ -16,7 +16,6 @@ import {
   createAutomation,
   deleteAutomation,
   checkAutomation,
-  confirmAutomationInboxItem,
   dismissAutomationInboxItem,
   getAutomationInbox,
   getAutomationTemplates,
@@ -33,8 +32,6 @@ import {
 import { fetchProjectSettings } from '@/features/settings/api'
 import { getAgentChatProjects, type AgentChatProjectType } from '@/features/agent-chat/api'
 import { requestAgentChatSessionNavigation } from '@/features/agent-chat/session-navigation'
-import { rebaseJSONWithRecovery } from '@/lib/autosave/rebase-with-recovery'
-import { rebaseJSONValue } from '@/lib/three-way-rebase'
 import type { Settings } from '@/features/settings/types'
 import {
   isProjectChangeForProject,
@@ -51,7 +48,6 @@ import {
   type AutomationNavigationTarget,
 } from './automation-navigation'
 import {
-  automationTaskDraftSignature,
   cloneAutomationTask,
   defaultAutomationTarget,
   newAutomationTask,
@@ -107,7 +103,6 @@ export function AutomationsView({
   const loadSequenceRef = useRef(0)
   const draftDirtyRef = useRef(false)
   const draftRef = useRef(draft)
-  const taskBaselineRef = useRef<AutomationTask | null>(null)
   const creatingRef = useRef(creating)
   draftRef.current = draft
   creatingRef.current = creating
@@ -149,35 +144,12 @@ export function AutomationsView({
         ? t('automations.project.loadPartial', { count: failedProjects.length })
         : null)
       const selected = normalized.find((task) => automationTaskKey(task) === activeIdRef.current) ?? normalized[0]
-      if (preserveDraft && selected && automationTaskKey(selected) === activeIdRef.current) {
-        const previousBaseline = taskBaselineRef.current
-        const draftAtReloadStart = draftRef.current
-        const nextDraft = previousBaseline && automationTaskKey(previousBaseline) === activeIdRef.current
-          ? await rebaseJSONWithRecovery({
-              resource: 'automation',
-              scope: projectId,
-              id: activeIdRef.current,
-              baseline: { revision: previousBaseline.revision, value: previousBaseline },
-              local: { revision: draftAtReloadStart.revision, value: draftAtReloadStart },
-              external: { revision: selected.revision, value: selected },
-            })
-          : draftRef.current
-        if (!mountedRef.current || sequence !== loadSequenceRef.current) return
-        taskBaselineRef.current = cloneAutomationTask(selected, unassignedProjectTarget)
-        const latestDraft = draftRef.current
-        const draftWithNewerEdits = latestDraft === draftAtReloadStart
-          ? nextDraft
-          : rebaseJSONValue(draftAtReloadStart, latestDraft, nextDraft)
-        const clonedDraft = cloneAutomationTask(draftWithNewerEdits, unassignedProjectTarget)
-        draftRef.current = clonedDraft
-        setDraft(clonedDraft)
-      } else if (!preserveDraft) {
+      if (!preserveDraft) {
         draftDirtyRef.current = false
         if (selected) {
           const key = automationTaskKey(selected)
           activeIdRef.current = key
           setActiveId(key)
-          taskBaselineRef.current = cloneAutomationTask(selected, unassignedProjectTarget)
           const clonedDraft = cloneAutomationTask(selected, unassignedProjectTarget)
           draftRef.current = clonedDraft
           setDraft(clonedDraft)
@@ -185,7 +157,6 @@ export function AutomationsView({
         } else {
           activeIdRef.current = ''
           setActiveId('')
-          taskBaselineRef.current = null
           const emptyDraft = newAutomationTask(unassignedProjectTarget, t('automations.defaultName'))
           draftRef.current = emptyDraft
           setDraft(emptyDraft)
@@ -260,7 +231,7 @@ export function AutomationsView({
     return () => window.removeEventListener('nova:workspace-change', reloadChangedAutomation)
   }, [load, projects])
 
-  const unreadInboxCount = useMemo(() => inboxItems.filter((item) => !item.read_at && item.status === 'pending').length, [inboxItems])
+  const unreadInboxCount = useMemo(() => inboxItems.filter((item) => !item.read_at && item.status !== 'dismissed').length, [inboxItems])
   const modelProfileOptions = useMemo(() => buildAutomationModelProfileOptions(effectiveSettings, draft.model_profile_id, t), [draft.model_profile_id, effectiveSettings, t])
   const inheritedAutomationProfile = useMemo(
     () => inheritedAutomationModelProfileLabel(effectiveSettings, draftProject?.type || projectType, t),
@@ -275,7 +246,6 @@ export function AutomationsView({
     fallbackTarget: draft.target?.kind ? draft.target : unassignedProjectTarget,
     onSaved: (saved, _submitted, submittedIsCurrent) => {
       setTasks((current) => upsertAutomationTask(current, saved))
-      taskBaselineRef.current = cloneAutomationTask(saved, unassignedProjectTarget)
       if (submittedIsCurrent) {
         const nextDraft = cloneAutomationTask(saved, unassignedProjectTarget)
         draftRef.current = nextDraft
@@ -299,7 +269,6 @@ export function AutomationsView({
     activeIdRef.current = key
     setActiveId(key)
     const nextDraft = cloneAutomationTask(task, unassignedProjectTarget)
-    taskBaselineRef.current = nextDraft
     draftRef.current = nextDraft
     setDraft(nextDraft)
     draftDirtyRef.current = false
@@ -314,7 +283,6 @@ export function AutomationsView({
     const target = project ? automationProjectTarget(project) : unassignedProjectTarget
     activeIdRef.current = ''
     setActiveId('')
-    taskBaselineRef.current = null
     const nextDraft = newAutomationTask(target, t('automations.defaultName'))
     draftRef.current = nextDraft
     setDraft(nextDraft)
@@ -353,14 +321,9 @@ export function AutomationsView({
       activeIdRef.current = key
       setActiveId(key)
       const canonical = cloneAutomationTask(normalized, unassignedProjectTarget)
-      taskBaselineRef.current = canonical
-      const latestDraft = draftRef.current
-      const nextDraft = latestDraft === submitted
-        ? canonical
-        : cloneAutomationTask(rebaseJSONValue(submitted, latestDraft, canonical), unassignedProjectTarget)
-      draftRef.current = nextDraft
-      setDraft(nextDraft)
-      draftDirtyRef.current = automationTaskDraftSignature(nextDraft) !== automationTaskDraftSignature(canonical)
+      draftRef.current = canonical
+      setDraft(canonical)
+      draftDirtyRef.current = false
       setTasks((current) => upsertAutomationTask(current, normalized))
       setCreating(false)
     } catch (e) {
@@ -389,7 +352,6 @@ export function AutomationsView({
       activeIdRef.current = fallbackID
       setActiveId(fallbackID)
       const nextDraft = fallback ? cloneAutomationTask(fallback, unassignedProjectTarget) : newAutomationTask(unassignedProjectTarget, t('automations.defaultName'))
-      taskBaselineRef.current = fallback ? nextDraft : null
       draftRef.current = nextDraft
       setDraft(nextDraft)
       draftDirtyRef.current = false
@@ -467,7 +429,6 @@ export function AutomationsView({
       activeIdRef.current = key
       setActiveId(key)
       const nextDraft = cloneAutomationTask(task, unassignedProjectTarget)
-      taskBaselineRef.current = nextDraft
       draftRef.current = nextDraft
       setDraft(nextDraft)
       draftDirtyRef.current = false
@@ -485,20 +446,6 @@ export function AutomationsView({
     })()
     return () => { cancelled = true }
   }, [flushAutomationAutosave, navigationTarget, openRun, tasks, unassignedProjectTarget])
-
-  const confirmInboxItem = async (item: AutomationInboxItem) => {
-    setError(null)
-    try {
-      const result = await confirmAutomationInboxItem(item.id)
-      setInboxItems((current) => current.map((candidate) => candidate.id === result.item.id ? result.item : candidate))
-      if (result.run) {
-        openRun(result.run)
-        void load()
-      }
-    } catch (e) {
-      setError((e as Error).message)
-    }
-  }
 
   const dismissInboxItem = async (item: AutomationInboxItem) => {
     setError(null)
@@ -563,7 +510,6 @@ export function AutomationsView({
         items={inboxItems}
         tasks={tasks}
         onRead={readInboxItem}
-        onConfirm={confirmInboxItem}
         onDismiss={dismissInboxItem}
         onOpenRun={(runId) => {
           const run = tasks.flatMap((task) => task.recent_runs || []).find((candidate) => candidate.id === runId)

@@ -359,3 +359,44 @@ func TestJournalRejectsOldHandleAfterFileRecreation(t *testing.T) {
 		t.Fatalf("old handle recreation error=%v", err)
 	}
 }
+
+func TestJournalAppendRepairsNewlyObservedTornTail(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session.jsonl")
+	writeLegacyJournal(t, path, 1)
+	identity := Identity{ID: "session-test", Generation: "generation-1"}
+	journal, err := Open(context.Background(), path, identity, &countingProjection{}, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer journal.Close()
+
+	// Simulate another handle/process crashing mid-write without a trailing newline.
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.WriteString(`{"type":"value","n":99`); err != nil {
+		file.Close()
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := journal.Append(context.Background(), Guard{Cursor: journal.Head().Cursor}, rawValue(t, 2)); err != nil {
+		t.Fatalf("append after external torn tail failed: %v", err)
+	}
+	if err := journal.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopenedProjection := &countingProjection{}
+	reopened, err := Open(context.Background(), path, identity, reopenedProjection, Options{})
+	if err != nil {
+		t.Fatalf("reopen after torn-tail append failed: %v", err)
+	}
+	defer reopened.Close()
+	if reopenedProjection.Count != 2 || reopenedProjection.Sum != 3 {
+		t.Fatalf("reopened projection=%+v want={Count:2 Sum:3}", *reopenedProjection)
+	}
+}

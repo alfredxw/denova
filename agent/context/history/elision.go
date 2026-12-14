@@ -54,12 +54,12 @@ type ElisionMetrics struct {
 	CacheExpectedPrefixTokens int `json:"cache_expected_prefix_tokens"`
 }
 
-// Only coordinates and source fingerprints are durable. Placeholders are
-// rendered from the original portable result using the record's schema version;
-// host absolute paths and copied result bodies never enter this recovery record.
+// Only canonical coordinates are durable. Placeholders are rendered from the
+// original portable result using the record's schema version; host absolute
+// paths, source hashes, and copied result bodies never enter this recovery
+// record so artifact path rewrites on branch never invalidate elision.
 type ElisionReplacement struct {
-	MessageIndex int    `json:"message_index"`
-	SourceHash   string `json:"source_hash"`
+	MessageIndex int `json:"message_index"`
 }
 
 type ElisionRecord struct {
@@ -91,7 +91,7 @@ func ElisionStateFrom(states map[string]json.RawMessage) (ElisionRecord, error) 
 	}
 	previous := -1
 	for _, replacement := range state.Replacements {
-		if replacement.MessageIndex <= previous || len(replacement.SourceHash) != 64 {
+		if replacement.MessageIndex <= previous {
 			return state, errors.New("durable Elision source coordinates are invalid")
 		}
 		previous = replacement.MessageIndex
@@ -111,9 +111,8 @@ func (state ElisionRecord) ProjectArchive(messages []*agentschema.Message, archi
 			return nil, errors.New("Elision source is outside canonical history")
 		}
 		message := messages[index]
-		fingerprint, err := agentschema.HashCanonical(message)
-		if err != nil || fingerprint != replacement.SourceHash {
-			return nil, fmt.Errorf("Elision source changed at message %d", index)
+		if message == nil || message.Role != agentschema.ToolRole {
+			return nil, fmt.Errorf("Elision target at message %d is not a tool result", index)
 		}
 		stub := ElisionPlaceholder(message)
 		if stub == "" {

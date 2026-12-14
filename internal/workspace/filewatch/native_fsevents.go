@@ -133,7 +133,13 @@ func fsnotifyOperation(event fsevents.Event) fsnotify.Op {
 		operation |= fsnotify.Write
 	}
 	if event.Flags&fsevents.ItemRemoved != 0 {
-		operation |= fsnotify.Remove
+		// FSEvents coalesces unlink+recreate/atomic-replace flags onto one path.
+		// Verify disk presence before emitting Remove so live files are not marked deleted.
+		if _, err := os.Lstat(event.Path); err == nil {
+			operation |= fsnotify.Create
+		} else {
+			operation |= fsnotify.Remove
+		}
 	}
 	if event.Flags&fsevents.ItemRenamed != 0 {
 		if _, err := os.Lstat(event.Path); err == nil {

@@ -1,687 +1,412 @@
 package automation
 
 import (
-	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"time"
-
-	workspacelayout "denova/internal/workspace"
 )
 
+type taskStoreFile struct {
+	Version int    `json:"version"`
+	Tasks   []Task `json:"tasks"`
+}
+
+// Store manages Project-owned automation definitions, run indexes, and inbox
+// notifications under <projectStore>/automations/. All state is portable:
+// host workspace paths are projected at runtime and never persisted.
 type Store struct {
-	userDir            string
-	projectID          string
-	workspace          string
-	workspaceStateRoot string
-	knownWorkspaces    []string
-	projectLocations   map[string]ProjectLocation
+	locations []ProjectLocation
 }
 
-// ProjectLocation separates an automation's execution target from its
-// user-owned persistence root. Workspace files remain the target of work;
-// definitions, inbox items, and run obligations live under Denova's data dir.
-type ProjectLocation struct {
-	ProjectID string
-	Workspace string
-	StateRoot string
-}
-
-// ErrRevisionConflict identifies a stale automation definition update.
-var ErrRevisionConflict = errors.New("automation revision conflict")
-
-// RevisionConflictError describes the task definition observed by a rejected
-// compare-and-swap update without exposing persistence implementation details.
-type RevisionConflictError struct {
-	TaskID   string
-	Expected string
-	Actual   string
-}
-
-func (e *RevisionConflictError) Error() string {
-	if e == nil {
-		return ErrRevisionConflict.Error()
+// NewProjectStore binds one Project to its central Project Store.
+func NewProjectStore(_, projectID, workspace, stateRoot string) *Store {
+	return &Store{
+		locations: []ProjectLocation{{
+			ProjectID: strings.TrimSpace(projectID),
+			Workspace: canonicalStoreRoot(strings.TrimSpace(workspace)),
+			StateRoot: strings.TrimSpace(stateRoot),
+		}},
 	}
-	return fmt.Sprintf("%s: task_id=%s expected=%s actual=%s", ErrRevisionConflict, e.TaskID, e.Expected, e.Actual)
 }
 
-func (e *RevisionConflictError) Unwrap() error {
-	return ErrRevisionConflict
-}
-
-// WithProjects configures every registered Project visible to a user-level
-// catalog. A stable Project ID keeps automation identity intact after relink.
-func (s *Store) WithProjects(projects ...ProjectLocation) *Store {
-	if s == nil {
-		return s
-	}
-	s.knownWorkspaces = s.knownWorkspaces[:0]
-	s.projectLocations = make(map[string]ProjectLocation, len(projects))
-	for _, project := range projects {
-		workspace := canonicalStoreRoot(project.Workspace)
-		if workspace == "" {
+// NewCatalogStore builds a read/write catalog spanning registered Projects.
+func NewCatalogStore(projects ...ProjectLocation) *Store {
+	seen := make(map[string]bool, len(projects))
+	out := make([]ProjectLocation, 0, len(projects))
+	for _, p := range projects {
+		p.ProjectID = strings.TrimSpace(p.ProjectID)
+		p.Workspace = canonicalStoreRoot(strings.TrimSpace(p.Workspace))
+		p.StateRoot = strings.TrimSpace(p.StateRoot)
+		if p.StateRoot == "" {
 			continue
 		}
-		project.Workspace = workspace
-		project.ProjectID = strings.TrimSpace(project.ProjectID)
-		project.StateRoot = strings.TrimSpace(project.StateRoot)
-		if _, exists := s.projectLocations[workspace]; !exists {
-			s.knownWorkspaces = append(s.knownWorkspaces, workspace)
+		key := p.ProjectID
+		if key == "" {
+			key = p.StateRoot
 		}
-		s.projectLocations[workspace] = project
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, p)
 	}
-	return s
+	return &Store{locations: out}
 }
 
-type storeFile struct {
-	SeedVersion int    `json:"seed_version,omitempty"`
-	Tasks       []Task `json:"tasks"`
+func (loc ProjectLocation) automationDir() string {
+	return filepath.Join(loc.StateRoot, "automations")
 }
 
-func NewStore(userNovaDir, workspace string) *Store {
-	return &Store{
-		userDir:   strings.TrimSpace(userNovaDir),
-		workspace: strings.TrimSpace(workspace),
+func (s *Store) locationForTarget(target ExecutionTarget) (ProjectLocation, error) {
+	pid := strings.TrimSpace(target.ProjectID)
+	ws := canonicalStoreRoot(strings.TrimSpace(target.Workspace))
+	for _, loc := range s.locations {
+		if pid != "" && loc.ProjectID == pid {
+			return loc, nil
+		}
 	}
-}
-
-// NewProjectStore binds one content directory to its central Project Store.
-// NewStore remains the legacy path-based constructor for imports and callers
-// that do not yet have a registered Project identity.
-func NewProjectStore(userNovaDir, projectID, workspace, stateRoot string) *Store {
-	return &Store{
-		userDir:            strings.TrimSpace(userNovaDir),
-		projectID:          strings.TrimSpace(projectID),
-		workspace:          canonicalStoreRoot(workspace),
-		workspaceStateRoot: strings.TrimSpace(stateRoot),
+	if ws != "" {
+		for _, loc := range s.locations {
+			if loc.Workspace == ws {
+				return loc, nil
+			}
+		}
 	}
-}
-
-func (s *Store) storeForWorkspace(workspace string) *Store {
-	if workspace == s.workspace && s.workspaceStateRoot != "" && len(s.projectLocations) == 0 {
-		return s
+	if len(s.locations) == 1 && pid == "" && ws == "" {
+		return s.locations[0], nil
 	}
-	canonical := canonicalStoreRoot(workspace)
-	if location, ok := s.projectLocations[canonical]; ok {
-		return NewProjectStore(s.userDir, location.ProjectID, location.Workspace, location.StateRoot)
-	}
-	if canonical == canonicalStoreRoot(s.workspace) && strings.TrimSpace(s.workspaceStateRoot) != "" {
-		return NewProjectStore(s.userDir, s.projectID, s.workspace, s.workspaceStateRoot)
-	}
-	return NewStore(s.userDir, canonical)
+	return ProjectLocation{}, fmt.Errorf("automation project store not found (project_id=%q)", pid)
 }
 
 func (s *Store) List() ([]Task, error) {
-	userTasks, err := s.readScopeLocked(ScopeUser)
-	if err != nil {
-		return nil, err
-	}
-	workspaceTasks := []Task{}
-	workspaces := s.knownWorkspaces
-	if len(workspaces) == 0 && strings.TrimSpace(s.workspace) != "" {
-		workspaces = []string{s.workspace}
-	}
-	for _, workspace := range workspaces {
-		tasks, readErr := s.storeForWorkspace(workspace).readScopeLocked(ScopeWorkspace)
-		if readErr != nil {
-			return nil, readErr
+	all := []Task{}
+	for _, loc := range s.locations {
+		tasks, err := s.listInLocation(loc)
+		if err != nil {
+			return nil, err
 		}
-		workspaceTasks = append(workspaceTasks, tasks...)
+		all = append(all, tasks...)
 	}
-	tasks := append(userTasks, workspaceTasks...)
-	visible := tasks[:0]
-	for _, task := range tasks {
-		if task.ArchivedAt == nil {
-			visible = append(visible, task)
-		}
-	}
-	tasks = visible
-	sort.SliceStable(tasks, func(i, j int) bool {
-		if tasks[i].Scope != tasks[j].Scope {
-			return tasks[i].Scope < tasks[j].Scope
-		}
-		return tasks[i].UpdatedAt.After(tasks[j].UpdatedAt)
+	sort.SliceStable(all, func(i, j int) bool {
+		return all[i].UpdatedAt.After(all[j].UpdatedAt)
 	})
-	return tasks, nil
+	return all, nil
 }
 
-// ListForTarget returns the tasks that execute in one explicit context. It
-// never falls back to the currently open workspace.
-//
-// ListForTarget keeps each execution target's list exclusive: a workspace
-// target returns only workspace-scoped tasks for that workspace, and the user
-// target returns only user-scoped tasks. Callers that need per-workspace trigger
-// evaluation (where user-scoped content triggers also fire against a specific
-// workspace) should use ListForTriggerEvaluation.
 func (s *Store) ListForTarget(target ExecutionTarget) ([]Task, error) {
-	tasks, err := s.List()
+	loc, err := s.locationForTarget(target)
 	if err != nil {
 		return nil, err
 	}
-	kind := strings.TrimSpace(target.Kind)
-	if kind == "" {
-		kind = TargetKindUser
+	return s.listInLocation(loc)
+}
+
+func (s *Store) ListInScope(scope string) ([]Task, error) {
+	if strings.TrimSpace(scope) != ScopeWorkspace {
+		return nil, fmt.Errorf("unsupported automation scope %q", scope)
 	}
-	projectID := strings.TrimSpace(target.ProjectID)
-	workspace := ""
-	if projectID == "" {
-		workspace = canonicalStoreRoot(target.Workspace)
+	if len(s.locations) != 1 {
+		return nil, fmt.Errorf("scoped automation read requires a single Project store")
 	}
-	filtered := make([]Task, 0, len(tasks))
+	return s.listInLocation(s.locations[0])
+}
+
+func (s *Store) GetInScope(scope, id string) (Task, error) {
+	if strings.TrimSpace(scope) != ScopeWorkspace {
+		return Task{}, fmt.Errorf("unsupported automation scope %q", scope)
+	}
+	if len(s.locations) != 1 {
+		return Task{}, fmt.Errorf("scoped automation read requires a single Project store")
+	}
+	tasks, err := s.listInLocation(s.locations[0])
+	if err != nil {
+		return Task{}, err
+	}
 	for _, task := range tasks {
-		if task.Target.Kind != kind {
-			continue
-		}
-		if kind == TargetKindWorkspace {
-			taskProjectID := strings.TrimSpace(task.Target.ProjectID)
-			if projectID != "" && taskProjectID != "" {
-				if taskProjectID != projectID {
-					continue
-				}
-			} else {
-				if workspace == "" {
-					workspace = canonicalStoreRoot(target.Workspace)
-				}
-				if task.Target.Workspace != workspace {
-					continue
-				}
-			}
-		}
-		filtered = append(filtered, task)
-	}
-	return filtered, nil
-}
-
-// ListForTriggerEvaluation returns the tasks that should be evaluated for one
-// execution target. Unlike ListForTarget it also includes user-scoped tasks
-func (s *Store) Create(definition TaskDefinition) (Task, error) {
-	now := time.Now().UTC()
-	task := Task{
-		ID: newID("auto"), Scope: definition.Scope, Target: definition.Target,
-		Enabled: definition.Enabled, Name: definition.Name, Template: definition.Template,
-		Prompt: definition.Prompt, ModelProfileID: definition.ModelProfileID,
-		Schedule: definition.Schedule, Triggers: append([]TriggerDefinition(nil), definition.Triggers...),
-		DefaultActionPolicy: definition.DefaultActionPolicy, SessionStrategy: definition.SessionStrategy,
-		TriggerState: map[string]TriggerState{}, RecentRuns: []RunRecord{},
-		CreatedAt: now, UpdatedAt: now,
-	}
-	normalized, err := s.normalizeTaskTarget(task)
-	if err != nil {
-		return Task{}, err
-	}
-	destination := s
-	if normalized.Target.Kind == TargetKindWorkspace {
-		destination = s.storeForWorkspace(normalized.Target.Workspace)
-	}
-	// The catalog store resolves the target first; the destination owns the
-	// stable Project identity used by every durable task locator.
-	normalized, err = destination.normalizeTaskTarget(normalized)
-	if err != nil {
-		return Task{}, err
-	}
-	path, err := destination.pathForScope(normalized.Scope)
-	if err != nil {
-		return Task{}, err
-	}
-	return withTaskStoreWriteLease(context.Background(), path, func() (Task, error) {
-		tasks, readErr := destination.readScope(normalized.Scope)
-		if readErr != nil {
-			return Task{}, readErr
-		}
-		tasks = append(tasks, normalized)
-		if writeErr := destination.writeScope(normalized.Scope, tasks); writeErr != nil {
-			return Task{}, writeErr
-		}
-		return normalized, nil
-	})
-}
-
-func (s *Store) Update(id string, patch Task) (Task, error) {
-	return s.update(id, patch, "")
-}
-
-// UpdateIfRevision applies a task-definition patch only when the caller still
-// owns the current definition revision. Trusted runtime callers that do not
-// mutate definitions may continue to use Update or the runtime-specific APIs.
-func (s *Store) UpdateIfRevision(id string, patch Task, expectedRevision string) (Task, error) {
-	return s.update(id, definitionOnlyPatch(patch), strings.TrimSpace(expectedRevision))
-}
-
-// definitionOnlyPatch prevents user/API or Agent definition updates from
-// replaying stale scheduler-owned dedupe state and run history.
-func definitionOnlyPatch(patch Task) Task {
-	patch.TriggerState = nil
-	patch.LastRun = nil
-	patch.RecentRuns = nil
-	return patch
-}
-
-func (s *Store) update(id string, patch Task, expectedRevision string) (Task, error) {
-	if strings.TrimSpace(id) == "" {
-		return Task{}, fmt.Errorf("task id is required")
-	}
-	for _, location := range s.taskLocations() {
-		path, err := location.store.pathForScope(location.scope)
-		if err != nil {
-			return Task{}, err
-		}
-		updated, err := withTaskStoreWriteLease(context.Background(), path, func() (Task, error) {
-			tasks, readErr := location.store.readScope(location.scope)
-			if readErr != nil {
-				return Task{}, readErr
-			}
-			for i := range tasks {
-				if !taskMatchesID(tasks[i], id) {
-					continue
-				}
-				if tasks[i].ArchivedAt != nil {
-					return Task{}, fmt.Errorf("%w: task_id=%s", ErrTaskArchived, id)
-				}
-				if expectedRevision != "" && tasks[i].Revision != expectedRevision {
-					return Task{}, &RevisionConflictError{TaskID: id, Expected: expectedRevision, Actual: tasks[i].Revision}
-				}
-				next := mergeTaskPatch(tasks[i], patch)
-				next.Scope = tasks[i].Scope
-				next.Target = tasks[i].Target
-				next.UpdatedAt = time.Now().UTC()
-				normalized, normalizeErr := location.store.normalizeTaskTarget(next)
-				if normalizeErr != nil {
-					return Task{}, normalizeErr
-				}
-				tasks[i] = normalized
-				if writeErr := location.store.writeScope(location.scope, tasks); writeErr != nil {
-					return Task{}, writeErr
-				}
-				return normalized, nil
-			}
-			return Task{}, nil
-		})
-		if err != nil {
-			return Task{}, err
-		}
-		if updated.ID != "" {
-			return updated, nil
+		if TaskMatchesID(task, id) {
+			return task, nil
 		}
 	}
-	return Task{}, fmt.Errorf("automation task %s not found", id)
-}
-
-func (s *Store) Delete(id string) error {
-	if strings.TrimSpace(id) == "" {
-		return fmt.Errorf("task id is required")
-	}
-	for _, location := range s.taskLocations() {
-		path, err := location.store.pathForScope(location.scope)
-		if err != nil {
-			return err
-		}
-		found, err := withTaskStoreWriteLease(context.Background(), path, func() (bool, error) {
-			tasks, readErr := location.store.readScope(location.scope)
-			if readErr != nil {
-				return false, readErr
-			}
-			for index := range tasks {
-				if !taskMatchesID(tasks[index], id) {
-					continue
-				}
-				if tasks[index].ArchivedAt != nil {
-					return true, nil
-				}
-				entries, listErr := location.store.readDurableRunObligations(location.scope)
-				if listErr != nil {
-					return false, listErr
-				}
-
-				// Resolve write-ahead and history revisions before fencing
-				// deletion; a stale hot copy must not resurrect a delivery.
-				candidates := make(map[string]durableRunFile, len(entries))
-				for _, entry := range entries {
-					if durableRunMatchesTask(entry, tasks[index]) {
-						candidates[entry.Run.ID] = entry
-					}
-				}
-				for _, run := range tasks[index].RecentRuns {
-					if _, found := candidates[run.ID]; !found {
-						candidates[run.ID] = durableRunFile{Run: run}
-					}
-				}
-				for runID, candidate := range candidates {
-					history, found, err := location.store.readDurableRun(location.scope, runID)
-					if err != nil {
-						return false, err
-					}
-					current, _ := authoritativeDurableRun(candidate, true, history, found)
-					if RunHasRuntimeObligation(current.Run) {
-						return false, fmt.Errorf("%w: task_id=%s run_id=%s", ErrTaskHasActiveRun, tasks[index].CatalogID, runID)
-					}
-				}
-				now := time.Now().UTC()
-				tasks[index].Enabled = false
-				tasks[index].ArchivedAt = &now
-				tasks[index].UpdatedAt = now
-				normalized, normalizeErr := location.store.normalizeTaskTarget(tasks[index])
-				if normalizeErr != nil {
-					return false, normalizeErr
-				}
-				tasks[index] = normalized
-				return true, location.store.writeScope(location.scope, tasks)
-			}
-			return false, nil
-		})
-		if err != nil {
-			return err
-		}
-		if found {
-			return nil
-		}
-	}
-	return fmt.Errorf("automation task %s not found", id)
+	return Task{}, fmt.Errorf("%w: %s", ErrTaskNotFound, strings.TrimSpace(id))
 }
 
 func (s *Store) Get(id string) (Task, error) {
-	for _, location := range s.taskLocations() {
-		path, err := location.store.pathForScope(location.scope)
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return Task{}, fmt.Errorf("task id is required")
+	}
+	for _, loc := range s.locations {
+		tasks, err := s.listInLocation(loc)
 		if err != nil {
-			return Task{}, err
-		}
-		unlock := storePathLocks.Lock(path)
-		tasks, err := location.store.readScope(location.scope)
-		if err != nil {
-			unlock()
 			return Task{}, err
 		}
 		for _, task := range tasks {
-			if taskMatchesID(task, id) {
-				unlock()
+			if TaskMatchesID(task, id) {
 				return task, nil
 			}
 		}
-		unlock()
 	}
-	return Task{}, fmt.Errorf("automation task %s not found", id)
+	return Task{}, fmt.Errorf("%w: %s", ErrTaskNotFound, id)
 }
 
-type taskStoreLocation struct {
-	store *Store
-	scope string
-}
-
-func (s *Store) taskLocations() []taskStoreLocation {
-	locations := []taskStoreLocation{{store: NewStore(s.userDir, ""), scope: ScopeUser}}
-	seen := map[string]bool{}
-	appendWorkspace := func(workspace string) {
-		canonical := canonicalStoreRoot(workspace)
-		if canonical == "" || seen[canonical] {
-			return
-		}
-		seen[canonical] = true
-		locations = append(locations, taskStoreLocation{store: s.storeForWorkspace(canonical), scope: ScopeWorkspace})
-	}
-	appendWorkspace(s.workspace)
-	for _, workspace := range s.knownWorkspaces {
-		appendWorkspace(workspace)
-	}
-	return locations
-}
-
-func taskMatchesID(task Task, id string) bool {
-	return TaskMatchesID(task, id)
-}
-
-// TaskMatchesID reports whether id identifies task. It matches against both the
-// stable per-workspace task ID and the cross-workspace catalog ID so callers can
-// resolve a task regardless of which form they hold.
-func TaskMatchesID(task Task, id string) bool {
-	id = strings.TrimSpace(id)
-	if id == "" {
-		return false
-	}
-	if task.ID == id || task.CatalogID == id {
-		return true
-	}
-	// Project migration replaces the workspace-hash catalog prefix with a
-	// stable Project ID. Keep the old public locator as a read alias so retries
-	// cannot allocate duplicate tasks or runs after the one-way migration.
-	return task.Scope == ScopeWorkspace && CatalogTaskID(task.Scope, task.Target.Workspace, task.ID) == id
-}
-
-// CatalogTaskID returns the unambiguous persistence locator for a local task
-// identity in its durable scope. API records intentionally keep the compact
-// local ID; callers crossing back into Store must reconstruct this locator so
-// equal imported IDs in user/workspace catalogs cannot alias.
-func CatalogTaskID(scope, workspace, taskID string) string {
-	taskID = strings.TrimSpace(taskID)
-	if taskID == "" || strings.TrimSpace(scope) != ScopeWorkspace {
-		return taskID
-	}
-	return catalogTaskID(Task{
-		ID: taskID,
-		Target: ExecutionTarget{
-			Kind: TargetKindWorkspace, Workspace: canonicalStoreRoot(workspace),
-		},
-	})
-}
-
-func (s *Store) readScopeLocked(scope string) ([]Task, error) {
-	path, err := s.pathForScope(scope)
+func (s *Store) Create(definition TaskDefinition) (Task, error) {
+	loc, err := s.locationForTarget(definition.Target)
 	if err != nil {
-		return nil, err
+		return Task{}, err
 	}
-	unlock := storePathLocks.Lock(path)
-	defer unlock()
-	return s.readScope(scope)
-}
-
-func (s *Store) readScope(scope string) ([]Task, error) {
-	path, err := s.pathForScope(scope)
-	if err != nil {
-		return nil, err
+	now := time.Now().UTC()
+	task := Task{
+		ID:              newID("auto"),
+		Scope:           ScopeWorkspace,
+		Target:          ExecutionTarget{Kind: TargetKindWorkspace, ProjectID: loc.ProjectID},
+		Enabled:         definition.Enabled,
+		Name:            definition.Name,
+		Template:        definition.Template,
+		Prompt:          definition.Prompt,
+		ModelProfileID:  definition.ModelProfileID,
+		Schedule:        definition.Schedule,
+		Triggers:        definition.Triggers,
+		SessionStrategy: definition.SessionStrategy,
+		CreatedAt:       now,
+		UpdatedAt:       now,
 	}
-	data, err := os.ReadFile(path)
-	if os.IsNotExist(err) {
-		return s.normalizeTaskList(path, scope, []Task{})
-	}
-	if err != nil {
-		return nil, err
-	}
-	var file storeFile
-	if err := json.Unmarshal(data, &file); err != nil {
-		return nil, fmt.Errorf("read automations %s failed: %w", path, err)
-	}
-	if scope == ScopeWorkspace && file.SeedVersion > 0 {
-		migrated, _ := removePristineLegacyWorkspaceSeeds(file.Tasks)
-		file.Tasks = migrated
-		// Reads remain side-effect free. The next task-file mutation runs under
-		// the shared cross-process lease and persists this one-way migration
-		// together with that mutation, avoiding an unlocked read/modify/write.
-	}
-	return s.normalizeTaskList(path, scope, file.Tasks)
-}
-
-func (s *Store) normalizeTaskList(path, scope string, tasks []Task) ([]Task, error) {
-	out := make([]Task, 0, len(tasks))
-	for _, task := range tasks {
-		if task.Scope == "" {
-			task.Scope = scope
-		}
-		normalized, err := s.normalizeTaskTarget(task)
-		if err != nil {
-			return nil, fmt.Errorf("invalid automation task %s: %w", task.ID, err)
-		}
-		out = append(out, s.bindProjectTaskRuntime(normalized))
-	}
-	return out, nil
-}
-
-func (s *Store) normalizeTaskTarget(task Task) (Task, error) {
 	normalized, err := NormalizeTask(task)
 	if err != nil {
 		return Task{}, err
 	}
-	if normalized.Target.Kind == TargetKindWorkspace {
-		if strings.TrimSpace(s.workspaceStateRoot) != "" {
-			// The Project Store owns exactly one registered Project. Its current path
-			// is authoritative even when a persisted task predates a relink.
-			normalized.Target.Workspace = s.workspace
-		} else {
-			if strings.TrimSpace(normalized.Target.Workspace) == "" {
-				normalized.Target.Workspace = s.workspace
-			}
-			normalized.Target.Workspace = canonicalStoreRoot(normalized.Target.Workspace)
-		}
-		if normalized.Target.Workspace == "" {
-			return Task{}, fmt.Errorf("workspace target is required")
-		}
-		if strings.TrimSpace(s.projectID) != "" {
-			normalized.Target.ProjectID = s.projectID
-		} else {
-			normalized.Target.ProjectID = workspaceTargetID(normalized.Target.Workspace)
-		}
-		normalized.Scope = ScopeWorkspace
-	} else {
-		normalized.Target = ExecutionTarget{Kind: TargetKindUser}
-		normalized.Scope = ScopeUser
+
+	dir := loc.automationDir()
+	unlock := storePathLocks.Lock(dir)
+	defer unlock()
+	if err := migrateDirV090Locked(dir, loc.ProjectID); err != nil {
+		return Task{}, err
 	}
-	normalized.CatalogID = catalogTaskID(normalized)
-	revision, err := taskDefinitionRevision(normalized)
+	tasks, err := readTasksFile(filepath.Join(dir, "tasks.json"))
 	if err != nil {
 		return Task{}, err
 	}
-	normalized.Revision = revision
-	return normalized, nil
+	tasks = append(tasks, normalized)
+	if err := writeTasksFile(filepath.Join(dir, "tasks.json"), tasks); err != nil {
+		return Task{}, err
+	}
+	return projectTask(normalized, loc, nil), nil
 }
 
-func taskDefinitionRevision(task Task) (string, error) {
-	definition := struct {
-		Enabled             bool                `json:"enabled"`
-		Name                string              `json:"name"`
-		Template            string              `json:"template"`
-		Prompt              string              `json:"prompt"`
-		ModelProfileID      string              `json:"model_profile_id,omitempty"`
-		Schedule            Schedule            `json:"schedule"`
-		Triggers            []TriggerDefinition `json:"triggers"`
-		DefaultActionPolicy string              `json:"default_action_policy"`
-		SessionStrategy     string              `json:"session_strategy"`
-	}{
-		Enabled:             task.Enabled,
-		Name:                task.Name,
-		Template:            task.Template,
-		Prompt:              task.Prompt,
-		ModelProfileID:      task.ModelProfileID,
-		Schedule:            task.Schedule,
-		Triggers:            task.Triggers,
-		DefaultActionPolicy: task.DefaultActionPolicy,
-		SessionStrategy:     task.SessionStrategy,
+// Update updates user-editable fields of a task while preserving scheduler watermarks.
+func (s *Store) Update(id string, patch Task) (Task, error) {
+	return s.updateTask(id, patch, "")
+}
+
+// UpdateIfDefinitionRevision verifies the derived definition revision before
+// applying an update. Used by config_apply to keep optimistic concurrency
+// without persisting revision fields in tasks.json.
+func (s *Store) UpdateIfDefinitionRevision(id string, patch Task, expectedRevision string) (Task, error) {
+	expectedRevision = strings.TrimSpace(expectedRevision)
+	if expectedRevision == "" {
+		return Task{}, fmt.Errorf("expected automation revision is required")
 	}
-	data, err := json.Marshal(definition)
+	return s.updateTask(id, patch, expectedRevision)
+}
+
+func (s *Store) updateTask(id string, patch Task, expectedRevision string) (Task, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return Task{}, fmt.Errorf("task id is required")
+	}
+	for _, loc := range s.locations {
+		dir := loc.automationDir()
+		unlock := storePathLocks.Lock(dir)
+		if err := migrateDirV090Locked(dir, loc.ProjectID); err != nil {
+			unlock()
+			return Task{}, err
+		}
+		tasksPath := filepath.Join(dir, "tasks.json")
+		tasks, err := readTasksFile(tasksPath)
+		if err != nil {
+			unlock()
+			return Task{}, err
+		}
+		for i := range tasks {
+			projected := projectTask(tasks[i], loc, nil)
+			if !TaskMatchesID(projected, id) {
+				continue
+			}
+			if expectedRevision != "" {
+				actual := TaskDefinitionRevision(projected)
+				if actual != expectedRevision {
+					unlock()
+					return Task{}, fmt.Errorf("%w: task_id=%s expected=%s actual=%s", ErrRevisionConflict, id, expectedRevision, actual)
+				}
+			}
+			next := mergeEditableFields(tasks[i], patch)
+			next.Scope = ScopeWorkspace
+			next.Target = ExecutionTarget{Kind: TargetKindWorkspace, ProjectID: loc.ProjectID}
+			next.UpdatedAt = time.Now().UTC()
+			normalized, normErr := NormalizeTask(next)
+			if normErr != nil {
+				unlock()
+				return Task{}, normErr
+			}
+			tasks[i] = normalized
+			if writeErr := writeTasksFile(tasksPath, tasks); writeErr != nil {
+				unlock()
+				return Task{}, writeErr
+			}
+			runs, _ := readRunsJSONL(filepath.Join(dir, "runs.jsonl"))
+			unlock()
+			return projectTask(normalized, loc, runsByTaskID(runs)[normalized.ID]), nil
+		}
+		unlock()
+	}
+	return Task{}, fmt.Errorf("%w: %s", ErrTaskNotFound, id)
+}
+
+// Delete removes the task definition immediately. Active runs already accepted
+// by Project Agent keep running independently.
+func (s *Store) Delete(id string) error {
+	return s.deleteTask(id, "")
+}
+
+// DeleteIfDefinitionRevision verifies the derived definition revision before
+// deleting a task for config_apply.
+func (s *Store) DeleteIfDefinitionRevision(id, expectedRevision string) error {
+	expectedRevision = strings.TrimSpace(expectedRevision)
+	if expectedRevision == "" {
+		return fmt.Errorf("expected automation revision is required")
+	}
+	return s.deleteTask(id, expectedRevision)
+}
+
+func (s *Store) deleteTask(id, expectedRevision string) error {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return fmt.Errorf("task id is required")
+	}
+	for _, loc := range s.locations {
+		dir := loc.automationDir()
+		unlock := storePathLocks.Lock(dir)
+		if err := migrateDirV090Locked(dir, loc.ProjectID); err != nil {
+			unlock()
+			return err
+		}
+		tasksPath := filepath.Join(dir, "tasks.json")
+		tasks, err := readTasksFile(tasksPath)
+		if err != nil {
+			unlock()
+			return err
+		}
+		for i := range tasks {
+			projected := projectTask(tasks[i], loc, nil)
+			if !TaskMatchesID(projected, id) {
+				continue
+			}
+			if expectedRevision != "" {
+				actual := TaskDefinitionRevision(projected)
+				if actual != expectedRevision {
+					unlock()
+					return fmt.Errorf("%w: task_id=%s expected=%s actual=%s", ErrRevisionConflict, id, expectedRevision, actual)
+				}
+			}
+			tasks = append(tasks[:i], tasks[i+1:]...)
+			writeErr := writeTasksFile(tasksPath, tasks)
+			unlock()
+			return writeErr
+		}
+		unlock()
+	}
+	return fmt.Errorf("%w: %s", ErrTaskNotFound, id)
+}
+
+// UpdateWatermark updates scheduler dedupe state for a single trigger without
+// touching user-editable task fields.
+func (s *Store) UpdateWatermark(id, triggerID string, watermark TriggerWatermark) error {
+	id = strings.TrimSpace(id)
+	triggerID = strings.TrimSpace(triggerID)
+	if id == "" || triggerID == "" {
+		return fmt.Errorf("task id and trigger id are required")
+	}
+	for _, loc := range s.locations {
+		dir := loc.automationDir()
+		unlock := storePathLocks.Lock(dir)
+		if err := migrateDirV090Locked(dir, loc.ProjectID); err != nil {
+			unlock()
+			return err
+		}
+		tasksPath := filepath.Join(dir, "tasks.json")
+		tasks, err := readTasksFile(tasksPath)
+		if err != nil {
+			unlock()
+			return err
+		}
+		for i := range tasks {
+			if !TaskMatchesID(projectTask(tasks[i], loc, nil), id) {
+				continue
+			}
+			if tasks[i].TriggerWatermarks == nil {
+				tasks[i].TriggerWatermarks = map[string]TriggerWatermark{}
+			}
+			tasks[i].TriggerWatermarks[triggerID] = watermark
+			writeErr := writeTasksFile(tasksPath, tasks)
+			unlock()
+			return writeErr
+		}
+		unlock()
+	}
+	return fmt.Errorf("%w: %s", ErrTaskNotFound, id)
+}
+
+func (s *Store) listInLocation(loc ProjectLocation) ([]Task, error) {
+	dir := loc.automationDir()
+	unlock := storePathLocks.Lock(dir)
+	defer unlock()
+	if err := migrateDirV090Locked(dir, loc.ProjectID); err != nil {
+		return nil, err
+	}
+	tasks, err := readTasksFile(filepath.Join(dir, "tasks.json"))
 	if err != nil {
-		return "", fmt.Errorf("marshal normalized automation definition: %w", err)
+		return nil, err
+	}
+	runs, err := readRunsJSONL(filepath.Join(dir, "runs.jsonl"))
+	if err != nil {
+		return nil, err
+	}
+	byTask := runsByTaskID(runs)
+	out := make([]Task, 0, len(tasks))
+	for _, task := range tasks {
+		out = append(out, projectTask(task, loc, byTask[task.ID]))
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		return out[i].UpdatedAt.After(out[j].UpdatedAt)
+	})
+	return out, nil
+}
+
+// TaskDefinitionRevision derives a lightweight revision token from editable
+// definition fields on demand. It is never persisted to tasks.json and is only
+// used to satisfy the config_apply optimistic concurrency contract.
+func TaskDefinitionRevision(task Task) string {
+	def := task.Definition()
+	def.Target.Workspace = ""
+	data, err := json.Marshal(def)
+	if err != nil {
+		return task.UpdatedAt.UTC().Format(time.RFC3339Nano)
 	}
 	sum := sha256.Sum256(data)
-	return "sha256:" + hex.EncodeToString(sum[:]), nil
-}
-
-func catalogTaskID(task Task) string {
-	if task.Target.Kind == TargetKindWorkspace {
-		projectID := strings.TrimSpace(task.Target.ProjectID)
-		if projectID == "" {
-			projectID = workspaceTargetID(task.Target.Workspace)
-		}
-		if projectID != "" {
-			return projectID + ":" + strings.TrimSpace(task.ID)
-		}
-	}
-	return strings.TrimSpace(task.ID)
-}
-
-func workspaceTargetID(workspace string) string {
-	canonical := canonicalStoreRoot(workspace)
-	if canonical == "" {
-		return ""
-	}
-	sum := sha256.Sum256([]byte(canonical))
-	return "workspace-" + hex.EncodeToString(sum[:8])
-}
-
-func (s *Store) writeScope(scope string, tasks []Task) error {
-	file := storeFile{Tasks: tasks}
-	return s.writeScopeFile(scope, file)
-}
-
-func (s *Store) writeScopeFile(scope string, file storeFile) error {
-	path, err := s.pathForScope(scope)
-	if err != nil {
-		return err
-	}
-	persisted := storeFile{SeedVersion: file.SeedVersion, Tasks: make([]Task, len(file.Tasks))}
-	copy(persisted.Tasks, file.Tasks)
-	for i := range persisted.Tasks {
-		persisted.Tasks[i] = portableTask(persisted.Tasks[i])
-		persisted.Tasks[i].Revision = ""
-	}
-	data, err := json.MarshalIndent(persisted, "", "  ")
-	if err != nil {
-		return err
-	}
-	return durableWriteJSON(path, append(data, '\n'), 0o644)
-}
-
-func (s *Store) pathForScope(scope string) (string, error) {
-	switch scope {
-	case ScopeUser:
-		if strings.TrimSpace(s.userDir) == "" {
-			return "", fmt.Errorf("user nova dir is required")
-		}
-		return filepath.Join(s.userDir, "automations", "tasks.json"), nil
-	case ScopeWorkspace:
-		if strings.TrimSpace(s.workspace) == "" {
-			return "", fmt.Errorf("workspace is required")
-		}
-		if strings.TrimSpace(s.workspaceStateRoot) != "" {
-			return filepath.Join(s.workspaceStateRoot, "automations", "tasks.json"), nil
-		}
-		return workspacelayout.Path(s.workspace, "automations", "tasks.json"), nil
-	default:
-		return "", fmt.Errorf("unknown automation scope %q", scope)
-	}
+	return "sha256:" + hex.EncodeToString(sum[:16])
 }
 
 func NormalizeTask(task Task) (Task, error) {
-	task.Scope = strings.TrimSpace(task.Scope)
-	if task.Scope == "" {
-		task.Scope = ScopeWorkspace
-	}
-	if task.Scope != ScopeUser && task.Scope != ScopeWorkspace {
-		return Task{}, fmt.Errorf("invalid scope %q", task.Scope)
-	}
-	task.Target.Kind = strings.TrimSpace(task.Target.Kind)
-	if task.Target.Kind == "" {
-		if task.Scope == ScopeUser {
-			task.Target.Kind = TargetKindUser
-		} else {
-			task.Target.Kind = TargetKindWorkspace
-		}
-	}
-	if task.Target.Kind != TargetKindUser && task.Target.Kind != TargetKindWorkspace {
-		return Task{}, fmt.Errorf("invalid target kind %q", task.Target.Kind)
-	}
-	if task.Target.Kind == TargetKindUser {
-		task.Scope = ScopeUser
-		task.Target.Workspace = ""
-		task.Target.ProjectID = ""
-	} else {
-		task.Scope = ScopeWorkspace
-		task.Target.Workspace = strings.TrimSpace(task.Target.Workspace)
-		task.Target.ProjectID = strings.TrimSpace(task.Target.ProjectID)
-	}
+	task.Scope = ScopeWorkspace
+	task.Target.Kind = TargetKindWorkspace
+	task.Target.ProjectID = strings.TrimSpace(task.Target.ProjectID)
+	task.Target.Workspace = strings.TrimSpace(task.Target.Workspace)
 	task.Name = strings.TrimSpace(task.Name)
 	if task.Name == "" {
 		task.Name = "Automation"
@@ -702,15 +427,14 @@ func NormalizeTask(task Task) (Task, error) {
 	task.Schedule = schedule
 	task.Triggers = normalizeTriggers(task.Triggers, task.Schedule)
 	if len(task.Triggers) == 0 {
-		task.Triggers = []TriggerDefinition{legacyScheduleTrigger(task.Schedule)}
+		task.Triggers = []TriggerDefinition{defaultScheduleTrigger(task.Schedule)}
 	}
 	if firstSchedule, ok := firstScheduleTrigger(task.Triggers); ok {
 		task.Schedule = firstSchedule.Schedule
 	}
-	if task.TriggerState == nil {
-		task.TriggerState = map[string]TriggerState{}
+	if task.TriggerWatermarks == nil {
+		task.TriggerWatermarks = map[string]TriggerWatermark{}
 	}
-	task.DefaultActionPolicy = ActionPolicyAutoRun
 	task.Prompt = strings.TrimSpace(task.Prompt)
 	if task.CreatedAt.IsZero() {
 		task.CreatedAt = time.Now().UTC()
@@ -724,28 +448,13 @@ func NormalizeTask(task Task) (Task, error) {
 	return task, nil
 }
 
-func normalizeSessionStrategy(strategy string) string {
-	switch strings.TrimSpace(strategy) {
-	case SessionStrategyPerTask:
-		return SessionStrategyPerTask
-	default:
-		return SessionStrategyPerRun
-	}
-}
-
-func mergeTaskPatch(current, patch Task) Task {
+func mergeEditableFields(current, patch Task) Task {
 	next := current
-	if patch.Scope != "" {
-		next.Scope = patch.Scope
-	}
-	if patch.Target.Kind != "" {
-		next.Target = patch.Target
-	}
 	next.Enabled = patch.Enabled
-	if patch.Name != "" {
+	if strings.TrimSpace(patch.Name) != "" {
 		next.Name = patch.Name
 	}
-	if patch.Template != "" {
+	if strings.TrimSpace(patch.Template) != "" {
 		next.Template = patch.Template
 	}
 	next.Prompt = patch.Prompt
@@ -756,22 +465,84 @@ func mergeTaskPatch(current, patch Task) Task {
 	if patch.Triggers != nil {
 		next.Triggers = patch.Triggers
 	}
-	if patch.DefaultActionPolicy != "" {
-		next.DefaultActionPolicy = patch.DefaultActionPolicy
-	}
-	if patch.TriggerState != nil {
-		next.TriggerState = patch.TriggerState
-	}
 	if patch.SessionStrategy != "" {
 		next.SessionStrategy = patch.SessionStrategy
 	}
-	if patch.LastRun != nil {
-		next.LastRun = patch.LastRun
-	}
-	if patch.RecentRuns != nil {
-		next.RecentRuns = patch.RecentRuns
-	}
 	return next
+}
+
+func projectTask(task Task, loc ProjectLocation, runs []RunRecord) Task {
+	task.Scope = ScopeWorkspace
+	task.Target = ExecutionTarget{
+		Kind:      TargetKindWorkspace,
+		ProjectID: loc.ProjectID,
+		Workspace: loc.Workspace,
+	}
+	task.CatalogID = CatalogTaskID(loc.ProjectID, task.ID)
+	if task.TriggerWatermarks == nil {
+		task.TriggerWatermarks = map[string]TriggerWatermark{}
+	}
+	recent := make([]RunRecord, 0, len(runs))
+	for _, run := range runs {
+		recent = append(recent, projectRun(run, loc))
+	}
+	task.RecentRuns = recent
+	if len(recent) > 0 {
+		latest := recent[0]
+		task.LastRun = &latest
+	} else {
+		task.LastRun = nil
+	}
+	return task
+}
+
+func projectRun(run RunRecord, loc ProjectLocation) RunRecord {
+	run.ProjectID = loc.ProjectID
+	run.Workspace = loc.Workspace
+	return run
+}
+
+func readTasksFile(path string) ([]Task, error) {
+	raw, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return []Task{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var file taskStoreFile
+	if err := json.Unmarshal(raw, &file); err != nil {
+		return nil, fmt.Errorf("decode automation tasks: %w", err)
+	}
+	if file.Tasks == nil {
+		return []Task{}, nil
+	}
+	return file.Tasks, nil
+}
+
+func writeTasksFile(path string, tasks []Task) error {
+	persisted := make([]Task, len(tasks))
+	for i, task := range tasks {
+		task.Scope = ScopeWorkspace
+		task.Target.Kind = TargetKindWorkspace
+		task.Target.Workspace = ""
+		task.CatalogID = ""
+		task.LastRun = nil
+		task.RecentRuns = nil
+		persisted[i] = task
+	}
+	data, err := json.MarshalIndent(taskStoreFile{Version: StoreFormatVersion, Tasks: persisted}, "", "  ")
+	if err != nil {
+		return err
+	}
+	return atomicWriteFile(path, append(data, '\n'), 0o644)
+}
+
+func normalizeSessionStrategy(strategy string) string {
+	if strings.TrimSpace(strategy) == SessionStrategyPerTask {
+		return SessionStrategyPerTask
+	}
+	return SessionStrategyPerRun
 }
 
 func validTemplate(template string) bool {

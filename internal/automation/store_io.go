@@ -1,22 +1,16 @@
 package automation
 
 import (
-	"fmt"
 	"os"
 	"path/filepath"
 
 	"denova/internal/concurrency"
-	"denova/internal/localfs"
 )
 
-// storePathLocks coordinates all Store instances in this process. Stores are
-// deliberately short-lived in the app layer, so a mutex on Store itself would
-// not protect shared user-scope files from concurrent read-modify-write cycles.
+// storePathLocks serializes read-modify-write cycles on the same automation
+// directory across short-lived Store instances in this process.
 var storePathLocks = concurrency.NewKeyedLock(canonicalStorePath)
 
-// canonicalStorePath resolves the longest existing prefix. This makes a real
-// workspace path and a symlink alias share one lock even before the JSON file
-// itself has been created.
 func canonicalStorePath(path string) string {
 	abs, err := filepath.Abs(path)
 	if err != nil {
@@ -24,7 +18,7 @@ func canonicalStorePath(path string) string {
 	}
 	abs = filepath.Clean(abs)
 	prefix := abs
-	suffix := []string{}
+	var suffix []string
 	for {
 		if _, statErr := os.Lstat(prefix); statErr == nil {
 			if resolved, resolveErr := filepath.EvalSymlinks(prefix); resolveErr == nil {
@@ -52,7 +46,7 @@ func canonicalStoreRoot(path string) string {
 	return canonicalStorePath(path)
 }
 
-func durableWriteJSON(path string, data []byte, perm os.FileMode) (err error) {
+func atomicWriteFile(path string, data []byte, perm os.FileMode) (err error) {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
@@ -72,17 +66,8 @@ func durableWriteJSON(path string, data []byte, perm os.FileMode) (err error) {
 	if _, err = tmp.Write(data); err != nil {
 		return err
 	}
-	if err = tmp.Sync(); err != nil {
-		return err
-	}
 	if err = tmp.Close(); err != nil {
 		return err
 	}
-	if err = os.Rename(tmpPath, path); err != nil {
-		return err
-	}
-	if err := localfs.SyncDirectory(dir); err != nil {
-		return fmt.Errorf("sync automation store directory: %w", err)
-	}
-	return nil
+	return os.Rename(tmpPath, path)
 }

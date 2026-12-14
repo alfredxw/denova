@@ -132,7 +132,7 @@ func TestSemanticDecisionRequiresEvidenceAndUsesOwningModelFallback(t *testing.T
 			cfg := decisionTestConfig(server.URL)
 			cfg.Workspace = t.TempDir()
 			cfg.Decision.Enabled = mode != "disabled"
-			record := automation.TriggerEvaluationRecord{Condition: "The gate opened", Instruction: "Evaluate the gate.",
+			record := automation.SemanticTriggerRequest{Condition: "The gate opened", Instruction: "Evaluate the gate.",
 				Context: automation.TriggerContext{Evidence: []automation.TriggerEvidence{{Ref: "turn-1", Title: "The gate", Snippet: "The gate opened."}}}}
 			if mode == "supported" {
 				// Conditions may be longer than the durable evaluation's reason.

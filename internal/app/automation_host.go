@@ -2,11 +2,14 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
 
 	"denova/config"
+	agentrun "denova/internal/agents/run"
+	agentruntime "denova/internal/agents/runtime"
 	agenttool "denova/internal/agents/tool"
 	agentchatapp "denova/internal/app/agentchat"
 	automationapp "denova/internal/app/automation"
@@ -15,8 +18,8 @@ import (
 	projectdomain "denova/internal/project"
 )
 
-// automationHost is composition glue: it exposes only immutable runtime
-// snapshots and lifecycle admission to the automation module.
+// automationHost is composition glue: it exposes immutable runtime snapshots,
+// lifecycle admission, and canonical run projection to the automation module.
 type automationHost struct {
 	app *App
 }
@@ -45,16 +48,14 @@ func (host automationHost) CurrentRuntime() (automationapp.Runtime, error) {
 	}
 	cfg := *host.app.cfg
 	runtime := automationapp.Runtime{
-		ProjectID:        cfg.ProjectID,
-		ProjectType:      projectdomain.TypeBook,
-		StateRoot:        cfg.ProjectStoreDir,
-		Workspace:        host.app.workspace,
-		DataDir:          cfg.DataDir(),
-		Config:           cfg,
-		BookState:        host.app.bookState,
-		BookService:      host.app.bookService,
-		SessionStore:     host.app.sessionStore,
-		ExecutionRuntime: host.app.executionRuntime,
+		ProjectID:   cfg.ProjectID,
+		ProjectType: projectdomain.TypeBook,
+		StateRoot:   cfg.ProjectStoreDir,
+		Workspace:   host.app.workspace,
+		DataDir:     cfg.DataDir(),
+		Config:      cfg,
+		BookState:   host.app.bookState,
+		BookService: host.app.bookService,
 	}
 	host.app.mu.RUnlock()
 	fresh, err := refreshConversationRuntimeConfig(runtime.Config, runtime.Workspace, runtime.StateRoot)
@@ -76,16 +77,12 @@ func (host automationHost) BaseRuntime() automationapp.Runtime {
 		cfg = *host.app.cfg
 	}
 	return automationapp.Runtime{
-		DataDir:          cfg.DataDir(),
-		Config:           cfg,
-		ExecutionRuntime: host.app.executionRuntime,
+		DataDir: cfg.DataDir(),
+		Config:  cfg,
 	}
 }
 
 func (host automationHost) ResolveTarget(target automation.ExecutionTarget) (automation.ExecutionTarget, error) {
-	if target.Kind == automation.TargetKindUser {
-		return automation.ExecutionTarget{Kind: automation.TargetKindUser}, nil
-	}
 	if host.app == nil {
 		return automation.ExecutionTarget{}, fmt.Errorf("project registry is unavailable")
 	}
@@ -94,13 +91,10 @@ func (host automationHost) ResolveTarget(target automation.ExecutionTarget) (aut
 		if err == nil {
 			return automation.ExecutionTarget{Kind: automation.TargetKindWorkspace, ProjectID: record.ID, Workspace: record.WorkspacePath}, nil
 		}
-		// Only released directory-derived locators may resolve by their path.
-		// A missing stable Project must never silently select another Project.
 		if !strings.HasPrefix(projectID, "workspace-") || strings.TrimSpace(target.Workspace) == "" {
 			return automation.ExecutionTarget{}, err
 		}
 	}
-
 	record, _, err := host.app.resolveProjectByWorkspace(target.Workspace)
 	if err != nil {
 		return automation.ExecutionTarget{}, err
@@ -128,17 +122,70 @@ func (host automationHost) RuntimeForTarget(ctx context.Context, target automati
 	}
 	runtime := project.Conversation
 	return automationapp.Runtime{
-		ProjectID:        runtime.ProjectID,
-		ProjectType:      runtime.ProjectType,
-		StateRoot:        runtime.ProjectStore,
-		Workspace:        runtime.Workspace,
-		DataDir:          runtime.Config.DataDir(),
-		Config:           runtime.Config,
-		BookState:        runtime.State,
-		BookService:      runtime.BookService,
-		SessionStore:     project.SessionStore,
-		ExecutionRuntime: runtime.ExecutionRuntime,
+		ProjectID:   runtime.ProjectID,
+		ProjectType: runtime.ProjectType,
+		StateRoot:   runtime.ProjectStore,
+		Workspace:   runtime.Workspace,
+		DataDir:     runtime.Config.DataDir(),
+		Config:      runtime.Config,
+		BookState:   runtime.State,
+		BookService: runtime.BookService,
 	}, nil
+}
+
+func (host automationHost) ProjectConversationRun(
+	ctx context.Context,
+	runtime automationapp.Runtime,
+	task automation.Task,
+	run automation.RunRecord,
+) (automationapp.ConversationRunProjection, bool, error) {
+	if host.app == nil || host.app.executionRuntime == nil {
+		return automationapp.ConversationRunProjection{}, false, nil
+	}
+	agentKind := agentrun.AgentKindGeneral
+	if runtime.ProjectType == projectdomain.TypeBook {
+		agentKind = agentrun.AgentKindIDE
+	}
+	if project, err := host.app.AgentChat().ProjectRuntime(ctx, runtime.ProjectID); err == nil && project.SessionStore != nil {
+		if !project.SessionStore.Exists(run.SessionID) {
+			return automationapp.ConversationRunProjection{}, false, nil
+		}
+	}
+	view, found, err := host.app.executionRuntime.CommandProjection(ctx, agentrun.Options{
+		AgentKind:        agentKind,
+		ProjectID:        runtime.ProjectID,
+		StateRoot:        runtime.StateRoot,
+		TaskID:           run.ID,
+		AutomationTaskID: task.ID,
+		SessionID:        run.SessionID,
+		Workspace:        runtime.Workspace,
+		Mode:             agentrun.ModeAgentChat,
+	}, run.TurnID)
+	if err != nil || !found {
+		return automationapp.ConversationRunProjection{}, found, err
+	}
+	projected := automationapp.ConversationRunProjection{
+		Status:     string(view.Phase),
+		Summary:    view.Content,
+		FinishedAt: view.FinishedAt,
+	}
+	if view.Queued {
+		projected.Status = automation.RunStatusQueued
+	}
+	if view.Outcome != nil {
+		switch view.Outcome.Status {
+		case agentrun.OutcomeCompleted:
+			projected.Status = automation.RunStatusSuccess
+		case agentrun.OutcomeAborted, agentrun.OutcomePreempted:
+			projected.Status = automation.RunStatusAborted
+		case agentrun.OutcomeFailed:
+			projected.Status = automation.RunStatusFailed
+			projected.Error = view.Outcome.Reason
+		case agentrun.OutcomeSuspended:
+			projected.Status = automation.RunStatusSuspended
+		}
+	}
+	return projected, true, nil
 }
 
 func (host automationHost) Catalog() (automationapp.Catalog, error) {
@@ -155,7 +202,7 @@ func (host automationHost) Catalog() (automationapp.Catalog, error) {
 	for _, record := range records {
 		layout, layoutErr := host.app.projectRegistry.Layout(record)
 		if layoutErr != nil {
-			slog.WarnContext(context.Background(), fmt.Sprintf("[automation] skip Project with unavailable state project_id=%s err=%v", record.ID, layoutErr))
+			slog.WarnContext(context.Background(), "[automation] skip Project with unavailable state", "project_id", record.ID, "err", layoutErr)
 			continue
 		}
 		catalog.Projects = append(catalog.Projects, automation.ProjectLocation{
@@ -190,7 +237,7 @@ func (host automationHost) AcceptProjectConversationTurn(
 	if projectID == "" {
 		return nil, fmt.Errorf("automation execution requires a target Project")
 	}
-	return host.app.AgentChat().AcceptTurn(ctx, agentchatapp.TurnRequest{
+	accepted, err := host.app.AgentChat().AcceptTurn(ctx, agentchatapp.TurnRequest{
 		Binding: agentchatapp.Binding{ProjectID: projectID, SessionID: turn.SessionID},
 		ChatRequest: agentchatapp.ChatRequest{
 			CommandID: turn.CommandID,
@@ -204,16 +251,25 @@ func (host automationHost) AcceptProjectConversationTurn(
 			ModelProfileID: turn.ModelProfileID,
 		},
 	})
+	if err != nil {
+		switch {
+		case errors.Is(err, agentruntime.ErrOperationActive):
+			return nil, fmt.Errorf("%w: %w", automationapp.ErrOperationActive, err)
+		case errors.Is(err, agentruntime.ErrOperationPaused):
+			return nil, fmt.Errorf("%w: %w", automationapp.ErrOperationPaused, err)
+		default:
+			return nil, err
+		}
+	}
+	return accepted, nil
 }
 
 func (a *App) automationMutationCallback(_ string) func(context.Context, []agenttool.Mutation, agenttool.Verification) {
 	return func(context.Context, []agenttool.Mutation, agenttool.Verification) {
-		a.Automation().SignalReconciliation()
+		a.Automation().NotifyWorkspaceIdle()
 	}
 }
 
-// verifiedWorkspaceMutationCallback schedules versioning only after the same
-// verified mutation event has signaled Automation reconciliation.
 func (a *App) verifiedWorkspaceMutationCallback(
 	source string,
 	versionService *book.VersionService,

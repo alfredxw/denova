@@ -8,48 +8,30 @@ import (
 	"denova/internal/automation"
 )
 
-// acquireTargetRuntime admits the target lifecycle before constructing any
-// workspace adapters. The returned operation must remain owned until the
-// synchronous call finishes or a background Task has atomically acquired its
-// own lease.
 func (s *Service) acquireTargetRuntime(ctx context.Context, target automation.ExecutionTarget) (*automationWorkspaceSnapshot, Operation, error) {
 	if s == nil || s.host == nil {
 		return nil, nil, fmt.Errorf("automation app is unavailable")
 	}
-	if target.Kind == automation.TargetKindUser {
-		return nil, nil, fmt.Errorf("自动化任务必须绑定项目 / Automation tasks must target a Project")
-	}
-	var (
-		operation Operation
-		err       error
-	)
-	resolved, resolveErr := s.resolveAutomationProjectTarget(target)
-	if resolveErr != nil {
-		return nil, nil, resolveErr
-	}
-	target = resolved
-	if projectID := strings.TrimSpace(resolved.ProjectID); projectID != "" {
-		operation, err = s.host.AcquireProjectOperation(ctx, projectID)
-	} else {
-		// Released automation definitions may still carry only a directory.
-		// ResolveTarget normally upgrades them to Project ID; this fallback
-		// preserves data until the durable definition is rewritten.
-		workspace := canonicalAutomationWorkspace(resolved.Workspace)
-		operation, err = s.host.AcquireWorkspaceOperation(ctx, workspace)
-	}
+	resolved, err := s.resolveAutomationProjectTarget(target)
 	if err != nil {
 		return nil, nil, err
 	}
-	snapshot, err := s.automationSnapshotForTarget(operation.Context(), target)
+	projectID := strings.TrimSpace(resolved.ProjectID)
+	if projectID == "" {
+		return nil, nil, fmt.Errorf("automation tasks must target a registered Project")
+	}
+	operation, err := s.host.AcquireProjectOperation(ctx, projectID)
+	if err != nil {
+		return nil, nil, err
+	}
+	runtime, err := s.host.RuntimeForTarget(operation.Context(), resolved)
 	if err != nil {
 		operation.Release()
 		return nil, nil, err
 	}
-	return snapshot, operation, nil
+	return snapshotFromRuntime(runtime), operation, nil
 }
 
-// resolveAutomationProjectTarget follows the stable Project ID first and uses
-// the stored path only for legacy definitions written before Project existed.
 func (s *Service) resolveAutomationProjectTarget(target automation.ExecutionTarget) (automation.ExecutionTarget, error) {
 	if s == nil || s.host == nil {
 		return automation.ExecutionTarget{}, fmt.Errorf("automation app is unavailable")
@@ -59,19 +41,4 @@ func (s *Service) resolveAutomationProjectTarget(target automation.ExecutionTarg
 		return automation.ExecutionTarget{}, fmt.Errorf("resolve automation project: %w", err)
 	}
 	return resolved, nil
-}
-
-// automationSnapshotForTarget resolves an execution context without changing the
-// workspace selected in the UI. Inactive books are loaded lazily only when a
-// task needs to run or its trigger needs evaluation. Returns a snapshot that
-// the caller passes to the automation methods.
-func (s *Service) automationSnapshotForTarget(ctx context.Context, target automation.ExecutionTarget) (*automationWorkspaceSnapshot, error) {
-	if s == nil || s.host == nil {
-		return nil, fmt.Errorf("automation app is unavailable")
-	}
-	runtime, err := s.host.RuntimeForTarget(ctx, target)
-	if err != nil {
-		return nil, err
-	}
-	return snapshotFromRuntime(runtime), nil
 }

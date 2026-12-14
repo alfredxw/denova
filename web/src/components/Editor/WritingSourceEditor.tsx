@@ -134,7 +134,7 @@ export function WritingSourceEditor({
           onSelectFile={onSelectFile}
         />
         <div className="flex shrink-0 items-center gap-1">
-          <EditorSaveStatus status={saveStatus} />
+          <EditorSaveStatus status={saveStatus} onRetry={() => void handleSave()} />
           <TooltipIconButton
             label={t(wordWrap ? 'files.editor.disableWordWrap' : 'files.editor.enableWordWrap')}
             size="icon-xs"

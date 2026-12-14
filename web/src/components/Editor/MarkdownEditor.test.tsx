@@ -29,7 +29,7 @@ const tiptapMock = vi.hoisted(() => {
   const chainApi = {
     focus: vi.fn(() => chainApi),
     setMeta: vi.fn(() => chainApi),
-    setContent: vi.fn(() => chainApi),
+    setContent: vi.fn((..._args: unknown[]) => chainApi),
     insertContentAt: vi.fn(() => chainApi),
     run: vi.fn(() => true),
   }
@@ -752,188 +752,221 @@ describe('MarkdownEditor', () => {
     expect(saveProgress).toHaveBeenCalledWith('setting/progress.md', '进度修改后\n', '')
   })
 
-  it('保存进行中连续切换多个文件时不会让后一个草稿覆盖中间文件', async () => {
+  it('活跃文档命中非重叠 CAS 冲突时会先回写编辑器，后续编辑与切页不再覆盖外部修改', async () => {
     vi.useFakeTimers()
-    const firstSave = deferred<boolean>()
-    const onSave = vi.fn((path: string) => (
-      path === 'setting/a.md' ? firstSave.promise : Promise.resolve(true)
-    ))
-    const { rerender } = render(
-      <MarkdownEditor
-        fileName="setting/a.md"
-        content="A 初始"
-        onSave={onSave}
-        autoSaveDelayMs={100}
-      />,
-    )
-
-    act(() => {
-      tiptapMock.markdown = 'A 修改后'
-      tiptapMock.emit('update')
-      vi.advanceTimersByTime(100)
+    let flush: (() => Promise<boolean>) | null = null
+    const onSave = vi.fn((_path: string, _content: string, baseRevision: string) => {
+      if (baseRevision === 'r1') {
+        return Promise.reject(new WorkspaceFileRevisionConflictError(
+          new Error('revision conflict'),
+          {
+            workspace: '/books/demo',
+            content: '第一行\n不变中间行\n外部第三行\n',
+            revision: 'r2',
+          },
+        ))
+      }
+      if (baseRevision === 'r2') return Promise.resolve({ revision: 'r3' })
+      return Promise.resolve({ revision: 'r4' })
     })
-    expect(onSave).toHaveBeenCalledWith('setting/a.md', 'A 修改后\n', '')
-
-    rerender(
-      <MarkdownEditor fileName="setting/b.md" content="B 初始" onSave={onSave} autoSaveDelayMs={100} />,
-    )
-    act(() => {
-      tiptapMock.markdown = 'B 修改后'
-      tiptapMock.emit('update')
+    const defaultSetContent = tiptapMock.chainApi.setContent.getMockImplementation()
+    tiptapMock.chainApi.setContent.mockImplementation((nextContent: unknown) => {
+      if (typeof nextContent === 'string') tiptapMock.markdown = nextContent
+      return tiptapMock.chainApi
     })
-    rerender(
-      <MarkdownEditor fileName="setting/c.md" content="C 初始" onSave={onSave} autoSaveDelayMs={100} />,
-    )
-    act(() => {
-      tiptapMock.markdown = 'C 修改后'
-      tiptapMock.emit('update')
-    })
+    try {
+      const { rerender } = render(
+        <MarkdownEditor
+          workspace="/books/demo"
+          fileName="chapters/ch01.md"
+          content={'第一行\n不变中间行\n第三行\n'}
+          revision="r1"
+          onSave={onSave}
+          autoSaveDelayMs={100}
+          onFlushHandlerChange={(handler) => { flush = handler }}
+        />,
+      )
 
-    await act(async () => {
-      firstSave.resolve(true)
-      await firstSave.promise
-      await Promise.resolve()
-    })
+      act(() => {
+        tiptapMock.markdown = '本地第一行\n不变中间行\n第三行'
+        tiptapMock.emit('update')
+      })
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(100)
+        await Promise.resolve()
+        await Promise.resolve()
+      })
 
-    expect(onSave).toHaveBeenCalledTimes(3)
-    expect(onSave).toHaveBeenCalledWith('setting/b.md', 'B 修改后\n', '')
-    expect(onSave).toHaveBeenCalledWith('setting/c.md', 'C 修改后\n', '')
+      // Live editor must receive and hold the merged external change before r3 settles.
+      expect(tiptapMock.chainApi.setContent).toHaveBeenLastCalledWith(
+        '本地第一行\n不变中间行\n外部第三行\n',
+        { emitUpdate: false, contentType: 'markdown' },
+      )
+      expect(tiptapMock.markdown).toBe('本地第一行\n不变中间行\n外部第三行\n')
+      expect(onSave).toHaveBeenNthCalledWith(2, 'chapters/ch01.md', '本地第一行\n不变中间行\n外部第三行\n', 'r2')
+      expect(conflictArchiveMock.preserve).not.toHaveBeenCalled()
+
+      // Parent propagates the saved r3 snapshot; immediate tab flush or follow-up edit preserves 外部第三行.
+      rerender(
+        <MarkdownEditor
+          workspace="/books/demo"
+          fileName="chapters/ch01.md"
+          content={'本地第一行\n不变中间行\n外部第三行\n'}
+          revision="r3"
+          onSave={onSave}
+          autoSaveDelayMs={100}
+          onFlushHandlerChange={(handler) => { flush = handler }}
+        />,
+      )
+
+      let cleanFlush = false
+      await act(async () => {
+        cleanFlush = await flush!()
+      })
+      expect(cleanFlush).toBe(true)
+      expect(onSave).toHaveBeenCalledTimes(2)
+
+      act(() => {
+        tiptapMock.markdown = tiptapMock.markdown.replace('本地第一行', '本地第一行补充')
+        tiptapMock.emit('update')
+      })
+      let flushed = false
+      await act(async () => {
+        flushed = await flush!()
+      })
+      expect(flushed).toBe(true)
+      expect(onSave).toHaveBeenLastCalledWith('chapters/ch01.md', '本地第一行补充\n不变中间行\n外部第三行\n', 'r3')
+    } finally {
+      if (defaultSetContent) tiptapMock.chainApi.setContent.mockImplementation(defaultSetContent)
+      else tiptapMock.chainApi.setContent.mockReset()
+    }
   })
 
-  it('跨文档批次中一个后台草稿失败时仍保存后续文档并保留失败项重试', async () => {
-    vi.useFakeTimers()
-    const firstSave = deferred<boolean>()
-    let bAttempts = 0
+  it('手动保存或切页 flush 命中重叠 CAS 冲突时不写入冲突标记，并阻止直接离开', async () => {
     let flush: (() => Promise<boolean>) | null = null
-    const onSave = vi.fn((path: string) => {
-      if (path === 'setting/a.md') return firstSave.promise
-      if (path === 'setting/b.md' && ++bAttempts === 1) return Promise.reject(new Error('B save failed'))
-      return Promise.resolve(true)
+    const onSave = vi.fn((_path: string, _content: string, baseRevision: string) => {
+      if (baseRevision === 'r1') {
+        return Promise.reject(new WorkspaceFileRevisionConflictError(
+          new Error('revision conflict'),
+          {
+            workspace: '/books/demo',
+            content: 'Agent 重写正文',
+            revision: 'r2',
+          },
+        ))
+      }
+      return Promise.resolve({ revision: 'r3' })
     })
-    const { rerender } = render(
+    render(
       <MarkdownEditor
-        fileName="setting/a.md"
-        content="A 初始"
+        workspace="/books/demo"
+        fileName="chapters/ch01.md"
+        content="初始正文"
+        revision="r1"
         onSave={onSave}
-        autoSaveDelayMs={100}
+        autoSaveEnabled={false}
         onFlushHandlerChange={(handler) => { flush = handler }}
       />,
     )
 
     act(() => {
-      tiptapMock.markdown = 'A 修改后'
-      tiptapMock.emit('update')
-      vi.advanceTimersByTime(100)
-    })
-    rerender(
-      <MarkdownEditor fileName="setting/b.md" content="B 初始" onSave={onSave} autoSaveDelayMs={100} onFlushHandlerChange={(handler) => { flush = handler }} />,
-    )
-    act(() => {
-      tiptapMock.markdown = 'B 修改后'
+      tiptapMock.markdown = '本地重写正文'
       tiptapMock.emit('update')
     })
-    rerender(
-      <MarkdownEditor fileName="setting/c.md" content="C 初始" onSave={onSave} autoSaveDelayMs={100} onFlushHandlerChange={(handler) => { flush = handler }} />,
-    )
-    act(() => {
-      tiptapMock.markdown = 'C 修改后'
-      tiptapMock.emit('update')
-    })
-
+    let flushed = true
     await act(async () => {
-      firstSave.resolve(true)
-      await firstSave.promise
-      await Promise.resolve()
-      await Promise.resolve()
+      flushed = await flush!()
     })
 
-    expect(onSave).toHaveBeenCalledWith('setting/c.md', 'C 修改后\n', '')
-    expect(toastMock.error).toHaveBeenCalled()
-
-    let retried = false
-    await act(async () => {
-      retried = await flush!()
-    })
-    expect(retried).toBe(true)
-    expect(bAttempts).toBe(2)
+    expect(flushed).toBe(false)
+    expect(onSave).toHaveBeenCalledTimes(1)
+    expect(conflictArchiveMock.preserve).toHaveBeenCalledOnce()
+    expect(screen.getByRole('alert')).toHaveTextContent('自动保存已暂停')
   })
 
-  it('后台文档 revision 冲突时自行合并外部修改并继续保存后续文档', async () => {
+  it('自动保存失败后持久保留失败态并支持自动退避、online 恢复与点击重试', async () => {
     vi.useFakeTimers()
-    const firstSave = deferred<{ revision: string }>()
-    const onSave = vi.fn((path: string, _content: string, baseRevision: string) => {
-      if (path === 'setting/a.md') return firstSave.promise
-      if (path === 'setting/b.md' && baseRevision === 'b1') {
-        return Promise.reject(new WorkspaceFileRevisionConflictError(
-          new Error('revision conflict'),
-          {
-            workspace: '/books/demo',
-            content: 'B 基线第一行\nB 不变中间行\nB 外部第三行\n',
-            revision: 'b2',
-          },
-        ))
-      }
-      return Promise.resolve({ revision: `${baseRevision}-saved` })
+    const errorLog = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    let attempts = 0
+    const onSave = vi.fn(() => {
+      attempts += 1
+      if (attempts === 1) return Promise.reject(new Error('network offline'))
+      return Promise.resolve({ revision: 'r2' })
     })
-    const { rerender } = render(
+    render(
       <MarkdownEditor
         workspace="/books/demo"
-        fileName="setting/a.md"
-        content="A 初始"
-        revision="a1"
+        fileName="chapters/ch01.md"
+        content="初始"
+        revision="r1"
         onSave={onSave}
         autoSaveDelayMs={100}
       />,
     )
 
     act(() => {
-      tiptapMock.markdown = 'A 修改后'
-      tiptapMock.emit('update')
-      vi.advanceTimersByTime(100)
-    })
-    rerender(
-      <MarkdownEditor
-        workspace="/books/demo"
-        fileName="setting/b.md"
-        content={'B 基线第一行\nB 不变中间行\nB 基线第三行\n'}
-        revision="b1"
-        onSave={onSave}
-        autoSaveDelayMs={100}
-      />,
-    )
-    act(() => {
-      tiptapMock.markdown = 'B 本地第一行\nB 不变中间行\nB 基线第三行'
+      tiptapMock.markdown = '离线修改'
       tiptapMock.emit('update')
     })
-    rerender(
-      <MarkdownEditor
-        workspace="/books/demo"
-        fileName="setting/c.md"
-        content="C 初始"
-        revision="c1"
-        onSave={onSave}
-        autoSaveDelayMs={100}
-      />,
-    )
-    act(() => {
-      tiptapMock.markdown = 'C 修改后'
-      tiptapMock.emit('update')
-    })
-
     await act(async () => {
-      firstSave.resolve({ revision: 'a2' })
-      await firstSave.promise
-      await Promise.resolve()
+      await vi.advanceTimersByTimeAsync(100)
       await Promise.resolve()
     })
 
-    expect(onSave).toHaveBeenCalledWith(
-      'setting/b.md',
-      'B 本地第一行\nB 不变中间行\nB 外部第三行\n',
-      'b2',
+    // Failure indicator stays visible past the old 1.4s auto-clear window.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1500)
+    })
+    expect(screen.getByRole('button', { name: '保存失败' })).toBeInTheDocument()
+
+    // Coming back online triggers immediate retry and clears the error indicator.
+    await act(async () => {
+      window.dispatchEvent(new Event('online'))
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(onSave).toHaveBeenCalledTimes(2)
+    expect(screen.queryByRole('button', { name: '保存失败' })).not.toBeInTheDocument()
+    errorLog.mockRestore()
+  })
+
+  it('未保存草稿会拦截 beforeunload，并在切后台 hidden 时立即触发自动保存', async () => {
+    vi.useFakeTimers()
+    const onSave = vi.fn().mockResolvedValue({ revision: 'r2' })
+    render(
+      <MarkdownEditor
+        workspace="/books/demo"
+        fileName="chapters/ch01.md"
+        content="初始"
+        revision="r1"
+        onSave={onSave}
+        autoSaveDelayMs={5000}
+      />,
     )
-    expect(onSave).toHaveBeenCalledWith('setting/c.md', 'C 修改后\n', 'c1')
-    expect(conflictArchiveMock.preserve).not.toHaveBeenCalled()
+
+    act(() => {
+      tiptapMock.markdown = '切后台前草稿'
+      tiptapMock.emit('update')
+    })
+
+    const unloadEvent = new Event('beforeunload', { cancelable: true })
+    window.dispatchEvent(unloadEvent)
+    expect(unloadEvent.defaultPrevented).toBe(true)
+
+    const visibilityDescriptor = Object.getOwnPropertyDescriptor(document, 'visibilityState')
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' })
+    try {
+      await act(async () => {
+        document.dispatchEvent(new Event('visibilitychange'))
+        await Promise.resolve()
+      })
+    } finally {
+      if (visibilityDescriptor) Object.defineProperty(document, 'visibilityState', visibilityDescriptor)
+      else delete (document as unknown as Record<string, unknown>).visibilityState
+    }
+
+    expect(onSave).toHaveBeenCalledTimes(1)
+    expect(onSave).toHaveBeenCalledWith('chapters/ch01.md', '切后台前草稿\n', 'r1')
   })
 
   it('关闭当前文档自动保存不会取消其他文档已排队的兜底保存', async () => {

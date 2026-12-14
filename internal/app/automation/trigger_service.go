@@ -2,23 +2,25 @@ package automationapp
 
 import (
 	"context"
-	apptask "denova/internal/app/task"
-	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
 	"time"
 
 	"denova/internal/automation"
+	"denova/internal/concurrency"
 )
 
+var triggerExecutionLocks = concurrency.NewKeyedLock(func(key string) string {
+	return strings.TrimSpace(key)
+})
+
 func (s *Service) Inbox() ([]automation.TriggerInboxItem, error) {
-	return s.storeAllWorkspaces().ListInbox()
+	return s.catalogStore().ListInbox()
 }
 
-// InboxForProject returns trigger decisions owned by one Project Agent.
 func (s *Service) InboxForProject(projectID, workspace string) ([]automation.TriggerInboxItem, error) {
-	items, err := s.storeAllWorkspaces().ListInbox()
+	items, err := s.catalogStore().ListInbox()
 	if err != nil {
 		return nil, err
 	}
@@ -26,9 +28,8 @@ func (s *Service) InboxForProject(projectID, workspace string) ([]automation.Tri
 	workspace = canonicalAutomationWorkspace(workspace)
 	filtered := make([]automation.TriggerInboxItem, 0, len(items))
 	for _, item := range items {
-		itemProjectID := strings.TrimSpace(item.ProjectID)
-		if projectID != "" && itemProjectID != "" {
-			if itemProjectID != projectID {
+		if projectID != "" {
+			if strings.TrimSpace(item.ProjectID) != projectID {
 				continue
 			}
 		} else if canonicalAutomationWorkspace(item.Workspace) != workspace {
@@ -39,138 +40,141 @@ func (s *Service) InboxForProject(projectID, workspace string) ([]automation.Tri
 	return filtered, nil
 }
 
-func (s *Service) CheckTriggers(ctx context.Context, id string) ([]automation.TriggerInboxItem, error) {
-	task, getErr := s.storeAllWorkspaces().Get(id)
-	if getErr != nil {
-		return nil, getErr
-	}
-	if task.ArchivedAt != nil {
-		return nil, fmt.Errorf("%w: task_id=%s", automation.ErrTaskArchived, automationTaskStoreID(task))
-	}
-	snap, operation, targetErr := s.acquireTargetRuntime(ctx, task.Target)
-	if targetErr != nil {
-		return nil, targetErr
-	}
-	defer operation.Release()
-	items, _, err := s.processTriggers(operation.Context(), snap, strings.TrimSpace(id), time.Now().UTC(), "manual_check")
-	return items, err
+func (s *Service) DismissInboxItem(id string) (automation.TriggerInboxItem, error) {
+	return s.catalogStore().DismissInboxItem(id)
 }
 
-// CheckTriggersAfterProjectMutation evaluates content triggers for one stable
-// Project without consulting the foreground Book.
+func (s *Service) MarkInboxItemRead(id string) (automation.TriggerInboxItem, error) {
+	return s.catalogStore().MarkInboxItemRead(id)
+}
+
+func (s *Service) CheckTriggers(ctx context.Context, id string) ([]automation.TriggerInboxItem, error) {
+	task, err := s.catalogStore().Get(id)
+	if err != nil {
+		return nil, err
+	}
+	snap, operation, err := s.acquireTargetRuntime(ctx, task.Target)
+	if err != nil {
+		return nil, err
+	}
+	defer operation.Release()
+	items, _ := s.processTriggers(operation.Context(), snap, strings.TrimSpace(id), time.Now().UTC(), "manual_check")
+	return items, nil
+}
+
+// CheckTriggersAfterProjectMutation evaluates content triggers when editor or
+// version operations modify chapter files. Projects without enabled content
+// triggers return immediately without initializing project runtimes.
 func (s *Service) CheckTriggersAfterProjectMutation(ctx context.Context, projectID, source string, paths []string) {
-	_ = ctx // Request cancellation must not own process background trigger work.
+	_ = ctx
 	projectID = strings.TrimSpace(projectID)
 	if projectID == "" {
 		return
 	}
-	target := automation.ExecutionTarget{Kind: automation.TargetKindWorkspace, ProjectID: projectID}
-	snap, operation, err := s.acquireTargetRuntime(context.Background(), target)
+	hasChapterPath := false
+	for _, p := range paths {
+		if isChapterContentMutationPath(p) {
+			hasChapterPath = true
+			break
+		}
+	}
+	if !hasChapterPath && len(paths) > 0 {
+		// Still handle absolute paths once we know the project has content triggers.
+		if !s.projectHasEnabledContentTriggers(projectID) {
+			return
+		}
+	} else if !s.projectHasEnabledContentTriggers(projectID) {
+		return
+	}
+
+	snap, operation, err := s.acquireTargetRuntime(context.Background(), automation.ExecutionTarget{
+		Kind:      automation.TargetKindWorkspace,
+		ProjectID: projectID,
+	})
 	if err != nil {
-		slog.ErrorContext(ctx, fmt.Sprintf("[automation-trigger] Project mutation check admission failed source=%s project_id=%q err=%v", source, projectID, err))
+		slog.WarnContext(context.Background(), "[automation-trigger] Project mutation check skipped", "source", source, "project_id", projectID, "err", err)
 		return
 	}
 	defer operation.Release()
-	s.checkTriggersAfterWorkspaceMutation(ctx, snap, source, paths)
-}
-
-// checkTriggersAfterWorkspaceMutation evaluates content triggers for an
-// explicit workspace/editor mutation bound to the given snapshot. Agent tool
-// mutations reach trigger evaluation only through the durable HostEffect
-// outbox, so a mutation cannot authorize automation before output commit.
-func (s *Service) checkTriggersAfterWorkspaceMutation(ctx context.Context, snap *automationWorkspaceSnapshot, source string, paths []string) {
 	targets := s.chapterContentMutationPaths(snap, paths)
 	if len(targets) == 0 {
 		return
 	}
 	if s.triggers == nil || !s.triggers.Enqueue(s, snap, source, targets) {
-		slog.WarnContext(ctx, fmt.Sprintf("[automation-trigger] mutation check skipped because app lifecycle is closed source=%s workspace=%q targets=%q", source, snap.workspace, targets))
+		slog.WarnContext(context.Background(), "[automation-trigger] mutation check skipped because lifecycle is closed", "source", source, "project_id", projectID)
 	}
 }
 
-func (s *Service) ConfirmInboxItem(ctx context.Context, id string) (automation.InboxActionResult, error) {
-	store := s.storeAllWorkspaces()
-	item, err := store.GetInboxItem(id)
-	if err != nil {
-		return automation.InboxActionResult{}, err
-	}
-	target := automation.ExecutionTarget{Kind: automation.TargetKindUser}
-	if strings.TrimSpace(item.ProjectID) != "" || strings.TrimSpace(item.Workspace) != "" {
-		target = automation.ExecutionTarget{
-			Kind:      automation.TargetKindWorkspace,
-			ProjectID: item.ProjectID,
-			Workspace: item.Workspace,
-		}
-	}
-	snap, operation, err := s.acquireTargetRuntime(ctx, target)
-	if err != nil {
-		return automation.InboxActionResult{}, err
-	}
-	defer operation.Release()
-	return s.confirmInboxItemWithStarter(operation.Context(), store, snap, item.ID, func(ctx context.Context, taskID, trigger, sourceRunID, runID string, evidence []automation.TriggerEvidence) (*apptask.Task, automation.RunRecord, error) {
-		return s.startTaskWithSourceRunID(ctx, snap, taskID, trigger, sourceRunID, runID, evidence)
-	})
-}
-
-func (s *Service) DismissInboxItem(id string) (automation.TriggerInboxItem, error) {
-	return s.storeAllWorkspaces().DismissInboxItem(id)
-}
-
-func (s *Service) MarkInboxItemRead(id string) (automation.TriggerInboxItem, error) {
-	return s.storeAllWorkspaces().MarkInboxItemRead(id)
-}
-
-func (s *Service) processTriggers(ctx context.Context, snap *automationWorkspaceSnapshot, onlyTaskID string, now time.Time, source string) ([]automation.TriggerInboxItem, []automation.RunResult, error) {
+func (s *Service) processTriggers(ctx context.Context, snap *automationWorkspaceSnapshot, onlyTaskID string, now time.Time, source string) ([]automation.TriggerInboxItem, []automation.RunResult) {
 	return s.processTriggersMatching(ctx, snap, onlyTaskID, now, source, nil)
 }
 
-func (s *Service) processContentTriggers(ctx context.Context, snap *automationWorkspaceSnapshot, now time.Time, source string) ([]automation.TriggerInboxItem, []automation.RunResult, error) {
+func (s *Service) processContentTriggers(ctx context.Context, snap *automationWorkspaceSnapshot, now time.Time, source string) ([]automation.TriggerInboxItem, []automation.RunResult) {
 	return s.processTriggersMatching(ctx, snap, "", now, source, func(trigger automation.TriggerDefinition) bool {
 		return trigger.Type == automation.TriggerTypeChapterBatch || trigger.Type == automation.TriggerTypeSemantic
 	})
 }
 
-func (s *Service) processTriggersMatching(ctx context.Context, snap *automationWorkspaceSnapshot, onlyTaskID string, now time.Time, source string, includeTrigger func(automation.TriggerDefinition) bool) ([]automation.TriggerInboxItem, []automation.RunResult, error) {
-	unlock := triggerExecutionLocks.Lock(snap.workspace)
+// processTriggersMatching evaluates every matching enabled trigger in a Project.
+// Errors are isolated to the failing trigger (recorded in its watermark and
+// logged) so one broken trigger never starves sibling tasks in the same Project.
+func (s *Service) processTriggersMatching(
+	ctx context.Context,
+	snap *automationWorkspaceSnapshot,
+	onlyTaskID string,
+	now time.Time,
+	source string,
+	includeTrigger func(automation.TriggerDefinition) bool,
+) ([]automation.TriggerInboxItem, []automation.RunResult) {
+	lockKey := strings.TrimSpace(snap.projectID)
+	if lockKey == "" {
+		lockKey = canonicalAutomationWorkspace(snap.workspace)
+	}
+	unlock := triggerExecutionLocks.Lock(lockKey)
 	defer unlock()
-	target := automation.ExecutionTarget{Kind: automation.TargetKindUser}
-	if workspace := strings.TrimSpace(snap.workspace); workspace != "" {
-		target = automation.ExecutionTarget{Kind: automation.TargetKindWorkspace, ProjectID: snap.projectID, Workspace: workspace}
-	}
+
 	store := storeForSnapshot(snap)
-	tasks, err := store.ListForTarget(target)
+	tasks, err := store.ListForTarget(automation.ExecutionTarget{
+		Kind:      automation.TargetKindWorkspace,
+		ProjectID: snap.projectID,
+		Workspace: snap.workspace,
+	})
 	if err != nil {
-		return nil, nil, err
+		slog.ErrorContext(ctx, "[automation-trigger] list project tasks failed", "project_id", snap.projectID, "err", err)
+		return nil, nil
 	}
+
 	items := []automation.TriggerInboxItem{}
 	runs := []automation.RunResult{}
 	for _, task := range tasks {
+		if ctx.Err() != nil {
+			break
+		}
 		if onlyTaskID != "" && !automation.TaskMatchesID(task, onlyTaskID) {
 			continue
 		}
-		if !task.Enabled || task.Target.Kind == automation.TargetKindUser || task.Scope == automation.ScopeUser {
+		if !task.Enabled {
 			continue
 		}
 		for _, trigger := range task.Triggers {
-			if !trigger.Enabled {
+			if ctx.Err() != nil {
+				break
+			}
+			if !trigger.Enabled || trigger.Type == automation.TriggerTypeManual {
 				continue
 			}
 			if includeTrigger != nil && !includeTrigger(trigger) {
 				continue
 			}
-			stateKey := s.triggerStateKey(snap, task, trigger)
-			var item automation.TriggerInboxItem
-			var run automation.RunResult
-			var processed bool
-			switch trigger.Type {
-			case automation.TriggerTypeSemantic:
-				item, run, processed, err = s.processDurableSemanticTrigger(ctx, snap, store, now, task, trigger, stateKey)
-			case automation.TriggerTypeSchedule, automation.TriggerTypeChapterBatch:
-				item, run, processed, err = s.processDurableBuiltInTrigger(ctx, snap, store, now, task, trigger, stateKey)
-			case automation.TriggerTypeManual:
+			item, run, triggerErr := s.evaluateAndFireTrigger(ctx, snap, store, now, task, trigger)
+			if triggerErr != nil {
+				slog.WarnContext(ctx, "[automation-trigger] trigger evaluation failed; continuing sibling triggers",
+					"source", source, "project_id", snap.projectID, "task_id", task.ID, "trigger_id", trigger.ID, "type", trigger.Type, "err", triggerErr)
+				wm := task.TriggerWatermarks[trigger.ID]
+				wm.LastCheckedAt = now
+				wm.LastError = trimForTriggerSnippet(triggerErr.Error(), 500)
+				_ = store.UpdateWatermark(automationTaskStoreID(task), trigger.ID, wm)
 				continue
-			default:
-				err = fmt.Errorf("unsupported automation trigger type %q", trigger.Type)
 			}
 			if item.ID != "" {
 				items = append(items, item)
@@ -178,14 +182,27 @@ func (s *Service) processTriggersMatching(ctx context.Context, snap *automationW
 			if run.Run.ID != "" {
 				runs = append(runs, run)
 			}
-			if err != nil {
-				slog.ErrorContext(ctx, fmt.Sprintf("[automation-trigger] durable processing failed source=%s task_id=%s trigger_id=%s type=%s processed=%t err=%v", source, task.ID, trigger.ID, trigger.Type, processed, err))
-				if errors.Is(err, errDurableTriggerActionRetry) {
-					continue
-				}
-				return items, runs, err
-			}
 		}
 	}
-	return items, runs, nil
+	return items, runs
+}
+
+func (s *Service) evaluateAndFireTrigger(
+	ctx context.Context,
+	snap *automationWorkspaceSnapshot,
+	store *automation.Store,
+	now time.Time,
+	task automation.Task,
+	trigger automation.TriggerDefinition,
+) (automation.TriggerInboxItem, automation.RunResult, error) {
+	switch trigger.Type {
+	case automation.TriggerTypeSchedule:
+		return s.runScheduleTrigger(ctx, snap, store, now, task, trigger)
+	case automation.TriggerTypeChapterBatch:
+		return s.runChapterBatchTrigger(ctx, snap, store, now, task, trigger)
+	case automation.TriggerTypeSemantic:
+		return s.runSemanticTrigger(ctx, snap, store, now, task, trigger)
+	default:
+		return automation.TriggerInboxItem{}, automation.RunResult{}, fmt.Errorf("unsupported automation trigger type %q", trigger.Type)
+	}
 }

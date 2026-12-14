@@ -3,14 +3,11 @@ package session
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"strconv"
 	"time"
-
-	"denova/internal/agents/conversationjournal"
-	"denova/internal/agents/sessionjournal"
 
 	agentschema "github.com/alfredxw/denova/agent/schema"
 	agentcanonical "github.com/alfredxw/denova/agent/session/canonical"
@@ -31,8 +28,10 @@ func (s *Session) CommitContextBatch(
 	sequence int,
 	messages []*agentschema.Message,
 	checkpoint agentcanonical.CanonicalCheckpoint,
-) (_ ContextBatchReceipt, resultErr error) {
-	var receipt ContextBatchReceipt
+) (ContextBatchReceipt, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	identity = normalizeDomainCommitIdentity(identity)
 	values := make([]agentschema.Message, len(messages))
 	for index, message := range messages {
@@ -41,125 +40,200 @@ func (s *Session) CommitContextBatch(
 		}
 		values[index] = *message.Clone()
 	}
-	candidate := contextBatchRecord{
-		Type: historyTypeContextBatch, Identity: identity, Sequence: sequence, Messages: values,
+	candidate := contextBatchPayload{
+		Type:     entryKindContextBatch,
+		Identity: identity,
+		Sequence: sequence,
+		Messages: values,
 	}
-	if err := validateContextBatchRecord(candidate); err != nil {
+	if err := validateContextBatchPayload(candidate); err != nil {
 		return ContextBatchReceipt{}, err
 	}
-	resultErr = s.withCanonicalMutation(ctx, "commit Agent context batch", func() error {
-		if existing, found, err := s.findContextBatchLocked(ctx, identity, sequence, values); err != nil || found {
-			receipt = existing
-			return err
-		}
-		if next := s.nextContextBatchSequenceLocked(identity); sequence != next {
-			return fmt.Errorf(
-				"%w: context batch sequence %d is not the next sequence %d",
-				ErrDomainCommitIdentityConflict, sequence, next,
-			)
-		}
-		if current := s.contextCursorLocked(); current.Revision != expected.Revision {
-			return fmt.Errorf("%w: expected=%d current=%d", ErrContextRevisionConflict, expected.Revision, current.Revision)
-		}
-		now := time.Now().UTC()
-		candidate.CreatedAt = now
-		candidate.ContextRevision = s.contextRevision + uint64(len(values))
-		agentRecords, err := sessionjournal.CheckpointRecords(&s.projection.AgentSessions, checkpoint, strconv.FormatUint(candidate.ContextRevision, 10))
+	db, err := s.getDB()
+	if err != nil {
+		return ContextBatchReceipt{}, err
+	}
+
+	var (
+		receipt   ContextBatchReceipt
+		updatedAt time.Time
+	)
+	err = db.withWriteTx(ctx, func(conn *sql.Conn) error {
+		header, found, err := loadSessionHeader(ctx, conn, s.ID)
 		if err != nil {
 			return err
 		}
-		records := append([]any{candidate}, agentRecords...)
-		if _, err := s.appendJournalRecordsLocked(records...); err != nil {
-			if errors.Is(err, conversationjournal.ErrCommitUnknown) {
-				return err
-			}
-			if recoveryErr := s.refreshCanonicalTailLocked(); recoveryErr == nil {
-				reconciled, found, reconcileErr := s.findContextBatchLocked(ctx, identity, sequence, values)
-				if reconcileErr != nil {
-					return errors.Join(err, reconcileErr)
-				}
-				if found {
-					receipt = reconciled
-					return nil
-				}
-			} else {
-				return errors.Join(err, recoveryErr)
-			}
+		if !found {
+			return fmt.Errorf("%w: %s", ErrStoredSessionNotFound, s.ID)
+		}
+		existing, hit, err := findContextBatchTx(ctx, conn, s.ID, identity, sequence, values)
+		if err != nil || hit {
+			receipt = existing
 			return err
 		}
-		for index := range values {
-			message := values[index].Clone()
-			s.messages = append(s.messages, message)
-			s.messageCount++
-			s.records = append(s.records, historyRecord{
-				kind: historyTypeContextMessage, message: message, createdAt: now,
-			})
+		nextSeq, err := nextContextBatchSequenceTx(ctx, conn, s.ID, identity)
+		if err != nil {
+			return err
 		}
-		s.contextRevision = candidate.ContextRevision
-		advanceUpdatedAt(s, now)
-		receipt = ContextBatchReceipt{
-			ContextRevision: candidate.ContextRevision, Cursor: s.contextCursorLocked(),
+		if sequence != nextSeq {
+			return fmt.Errorf("%w: context batch sequence %d is not the next sequence %d",
+				ErrDomainCommitIdentityConflict, sequence, nextSeq)
 		}
+		if header.ContextRevision != expected.Revision {
+			return fmt.Errorf("%w: expected=%d current=%d", ErrContextRevisionConflict, expected.Revision, header.ContextRevision)
+		}
+		now := time.Now().UTC()
+		nextRev := header.ContextRevision + uint64(len(values))
+		candidate.CreatedAt = now
+		candidate.ContextRevision = nextRev
+		raw, err := json.Marshal(candidate)
+		if err != nil {
+			return err
+		}
+		if _, err := conn.ExecContext(ctx, `
+			INSERT INTO session_entries (
+				session_id, entry_id, kind, role, run_id, command_id, operation_id, cycle,
+				commit_hash, batch_seq, context_revision, is_visible, is_canonical,
+				search_text, payload_json, overlay_json, created_at
+			) VALUES (?, '', ?, '', '', ?, ?, ?, '', ?, ?, 0, 1, '', ?, '', ?)
+		`,
+			s.ID, entryKindContextBatch, identity.CommandID, identity.OperationID, identity.Cycle,
+			sequence, int64(nextRev), string(raw), now.UnixNano(),
+		); err != nil {
+			return err
+		}
+		if err := applyCanonicalCheckpointTx(ctx, conn, s.ID, checkpoint, strconv.FormatUint(nextRev, 10)); err != nil {
+			return err
+		}
+		if now.Before(header.UpdatedAt) {
+			now = header.UpdatedAt
+		}
+		if _, err := conn.ExecContext(ctx,
+			`UPDATE sessions SET context_revision = ?, updated_at = ? WHERE id = ?`,
+			int64(nextRev), now.UnixNano(), s.ID,
+		); err != nil {
+			return err
+		}
+		cursor, err := readContextCursor(ctx, conn, s.ID)
+		if err != nil {
+			return err
+		}
+		updatedAt = now
+		receipt = ContextBatchReceipt{ContextRevision: nextRev, Cursor: cursor}
 		return nil
 	})
-	return receipt, resultErr
+	if err != nil {
+		return ContextBatchReceipt{}, err
+	}
+	if !updatedAt.IsZero() {
+		s.syncTimestamps(time.Time{}, updatedAt)
+	}
+	return receipt, nil
 }
 
-func (s *Session) nextContextBatchSequenceLocked(identity DomainCommitIdentity) int {
-	next := 0
-	if s.projection == nil {
-		return next
+func nextContextBatchSequenceTx(ctx context.Context, q sqlQuerier, sessionID string, identity DomainCommitIdentity) (int, error) {
+	var maxSeq sql.NullInt64
+	err := q.QueryRowContext(ctx, `
+		SELECT MAX(batch_seq)
+		FROM session_entries
+		WHERE session_id = ? AND kind = 'context_batch'
+		  AND command_id = ? AND operation_id = ? AND cycle = ?
+	`, sessionID, identity.CommandID, identity.OperationID, identity.Cycle).Scan(&maxSeq)
+	if err != nil {
+		return 0, err
 	}
-	for _, item := range s.projection.RecentContextBatches {
-		if item.Identity == identity && item.Sequence >= next {
-			next = item.Sequence + 1
-		}
+	if !maxSeq.Valid {
+		return 0, nil
 	}
-	return next
+	return int(maxSeq.Int64) + 1, nil
 }
 
-func (s *Session) findContextBatchLocked(
+func findContextBatchTx(
 	ctx context.Context,
+	q sqlQuerier,
+	sessionID string,
 	identity DomainCommitIdentity,
 	sequence int,
 	messages []agentschema.Message,
 ) (ContextBatchReceipt, bool, error) {
-	if s.projection == nil {
+	var (
+		seq         int64
+		ctxRev      int64
+		payloadJSON string
+	)
+	err := q.QueryRowContext(ctx, `
+		SELECT seq, context_revision, payload_json
+		FROM session_entries
+		WHERE session_id = ? AND kind = 'context_batch'
+		  AND command_id = ? AND operation_id = ? AND cycle = ? AND batch_seq = ?
+		ORDER BY seq DESC LIMIT 1
+	`, sessionID, identity.CommandID, identity.OperationID, identity.Cycle, sequence).Scan(&seq, &ctxRev, &payloadJSON)
+	if err == sql.ErrNoRows {
 		return ContextBatchReceipt{}, false, nil
 	}
-	for index := len(s.projection.RecentContextBatches) - 1; index >= 0; index-- {
-		item := s.projection.RecentContextBatches[index]
-		if item.Identity != identity || item.Sequence != sequence {
-			continue
-		}
-		records, err := s.journal.ReadRange(ctx, conversationjournal.Range{
-			After: item.Cursor - 1, Through: item.Cursor,
-		})
-		if err != nil {
-			return ContextBatchReceipt{}, false, fmt.Errorf("read context batch sequence %d: %w", sequence, err)
-		}
-		if len(records) != 1 || records[0].Location.Cursor != item.Cursor {
-			return ContextBatchReceipt{}, false, fmt.Errorf("context batch sequence %d is missing from its journal cursor", sequence)
-		}
-		var stored contextBatchRecord
-		if err := json.Unmarshal(records[0].Payload, &stored); err != nil {
-			return ContextBatchReceipt{}, false, fmt.Errorf("decode context batch sequence %d: %w", sequence, err)
-		}
-		equal, err := contextBatchMessagesEqual(stored.Messages, messages)
-		if err != nil {
+	if err != nil {
+		return ContextBatchReceipt{}, false, err
+	}
+	var stored contextBatchPayload
+	if err := json.Unmarshal([]byte(payloadJSON), &stored); err != nil {
+		return ContextBatchReceipt{}, false, fmt.Errorf("decode context batch sequence %d: %w", sequence, err)
+	}
+	equal, err := contextBatchMessagesEqual(stored.Messages, messages)
+	if err != nil {
+		return ContextBatchReceipt{}, false, err
+	}
+	if !equal {
+		return ContextBatchReceipt{}, false, fmt.Errorf("%w: context batch identity was reused with different content", ErrDomainCommitIdentityConflict)
+	}
+	header, _, err := loadSessionHeader(ctx, q, sessionID)
+	if err != nil {
+		return ContextBatchReceipt{}, false, err
+	}
+	// Recompute result cursor at the time of that batch (entries <= seq).
+	rows, err := q.QueryContext(ctx, `
+		SELECT seq, kind, payload_json
+		FROM session_entries
+		WHERE session_id = ? AND seq <= ? AND kind IN ('message', 'context_message', 'context_batch')
+		ORDER BY seq ASC
+	`, sessionID, seq)
+	if err != nil {
+		return ContextBatchReceipt{}, false, err
+	}
+	defer rows.Close()
+	total, clearAfter := 0, 0
+	for rows.Next() {
+		var rSeq int64
+		var kind, raw string
+		if err := rows.Scan(&rSeq, &kind, &raw); err != nil {
 			return ContextBatchReceipt{}, false, err
 		}
-		if !equal {
-			return ContextBatchReceipt{}, false, fmt.Errorf("%w: context batch identity was reused with different content", ErrDomainCommitIdentityConflict)
+		n := 1
+		if kind == entryKindContextBatch {
+			var b contextBatchPayload
+			if err := json.Unmarshal([]byte(raw), &b); err != nil {
+				return ContextBatchReceipt{}, false, err
+			}
+			n = len(b.Messages)
 		}
-		return ContextBatchReceipt{
-			ContextRevision: item.ContextRevision, Cursor: item.ResultCursor,
-		}, true, nil
+		total += n
+		if header.ClearAfterSeq > 0 && rSeq <= header.ClearAfterSeq {
+			clearAfter += n
+		}
 	}
-	return ContextBatchReceipt{}, false, nil
+	if err := rows.Err(); err != nil {
+		return ContextBatchReceipt{}, false, err
+	}
+	return ContextBatchReceipt{
+		ContextRevision: uint64(ctxRev),
+		Cursor: ContextCursor{
+			Revision:        uint64(ctxRev),
+			MessageCount:    total,
+			ClearAfterIndex: clearAfter,
+		},
+	}, true, nil
 }
 
-func validateContextBatchRecord(batch contextBatchRecord) error {
+func validateContextBatchPayload(batch contextBatchPayload) error {
 	if err := validateDomainCommitIdentity(normalizeDomainCommitIdentity(batch.Identity)); err != nil {
 		return err
 	}
@@ -190,27 +264,4 @@ func contextBatchMessagesEqual(left, right []agentschema.Message) (bool, error) 
 		return false, fmt.Errorf("encode candidate context batch messages: %w", err)
 	}
 	return bytes.Equal(leftJSON, rightJSON), nil
-}
-
-func appendContextBatchRecordLine(sess *Session, line []byte) error {
-	var batch contextBatchRecord
-	if err := json.Unmarshal(line, &batch); err != nil {
-		return err
-	}
-	if err := validateContextBatchRecord(batch); err != nil {
-		return err
-	}
-	for index := range batch.Messages {
-		message := batch.Messages[index].Clone()
-		sess.messages = append(sess.messages, message)
-		sess.messageCount++
-		sess.records = append(sess.records, historyRecord{
-			kind: historyTypeContextMessage, message: message, createdAt: batch.CreatedAt,
-		})
-	}
-	if batch.ContextRevision > sess.contextRevision {
-		sess.contextRevision = batch.ContextRevision
-	}
-	advanceUpdatedAt(sess, batch.CreatedAt)
-	return nil
 }

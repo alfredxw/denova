@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { AutosaveStatus } from '@/components/forms/autosave-status'
 import { useResourceAutosave } from '@/hooks/use-resource-autosave'
+import { registerDirtyDraftGuard } from '@/lib/autosave/dirty-draft-guard'
 import { rebaseTextWithRecovery } from '@/lib/autosave/rebase-with-recovery'
 import { isRevisionConflict } from '@/lib/revision-conflict'
 import { rebaseText } from '@/lib/three-way-rebase'
@@ -194,8 +195,10 @@ export function useProjectFileEditor({
 
   const dirtyRef = useRef(dirty)
   const autosaveStatusRef = useRef(autosave.status)
+  const autoSaveEnabledRef = useRef(autoSaveEnabled)
   dirtyRef.current = dirty
   autosaveStatusRef.current = autosave.status
+  autoSaveEnabledRef.current = autoSaveEnabled
   const flush = useCallback(async (force = false) => {
     if (!documentRef.current || documentRef.current.kind !== 'text' || !documentRef.current.editable) return true
     try {
@@ -214,6 +217,21 @@ export function useProjectFileEditor({
       return false
     }
   }, [autosave.cancelPending, autosave.flushPending, autosave.saveNow])
+
+  useEffect(() => {
+    if (!projectId || !selectedPath) return
+    return registerDirtyDraftGuard({
+      workspace: projectId,
+      fileName: selectedPath,
+      hasUnsavedChanges: () => Boolean(
+        documentRef.current?.kind === 'text'
+        && documentRef.current.editable
+        && (dirtyRef.current || autosaveStatusRef.current === 'saving' || autosaveStatusRef.current === 'error'),
+      ),
+      flush: () => flush(false),
+      flushOnHide: () => (autoSaveEnabledRef.current ? flush(false) : Promise.resolve(true)),
+    })
+  }, [flush, projectId, selectedPath])
 
   const status: AutosaveStatus = dirty && autosave.status === 'saved' ? 'pending' : autosave.status
   return {

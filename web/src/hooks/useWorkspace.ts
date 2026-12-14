@@ -315,37 +315,6 @@ export function useWorkspace(options: UseWorkspaceOptions = {}) {
     void fetchBookSnapshot()
   }, [fetchBookSnapshot, projectId, resetWorkspaceState, workspace, workspaceLoaded])
 
-  // 窗口重新激活时刷新派生状态；Agent 的文件事件另有即时刷新，避免固定周期扫描整本作品。
-  useEffect(() => {
-    if (!autoRefreshEnabled || !workspaceLoaded || !workspace || loading) return
-    let cancelled = false
-    let inFlight: Promise<void> | null = null
-    const backgroundOptions = { showLoading: false, clearOnError: false }
-    const refreshIfVisible = () => {
-      if (cancelled || document.visibilityState !== 'visible') return Promise.resolve()
-      if (inFlight) return inFlight
-      inFlight = fetchBookSnapshot(backgroundOptions).finally(() => {
-        inFlight = null
-      })
-      return inFlight
-    }
-    const refreshOnWakeup = () => {
-      void refreshIfVisible()
-    }
-    const handleVisibilityChange = () => {
-      if (document.visibilityState === 'visible') refreshOnWakeup()
-    }
-
-    window.addEventListener('focus', refreshOnWakeup)
-    document.addEventListener('visibilitychange', handleVisibilityChange)
-
-    return () => {
-      cancelled = true
-      window.removeEventListener('focus', refreshOnWakeup)
-      document.removeEventListener('visibilitychange', handleVisibilityChange)
-    }
-  }, [autoRefreshEnabled, fetchBookSnapshot, loading, projectId, workspace, workspaceLoaded])
-
   /** 清空当前选中文件，用于关闭最后一个 tab 等场景 */
   const clearSelectedFile = useCallback(() => {
     selectFileRequestRef.current += 1
@@ -428,6 +397,44 @@ export function useWorkspace(options: UseWorkspaceOptions = {}) {
       })
     }
   }, [beginFileRead, cacheFileDocument, isLatestFileRead, recordFileVersion, setFileDocument])
+
+  // 窗口重新激活时刷新派生状态并校验已打开文件的磁盘版本，避免无推送或休眠期间漏事件。
+  useEffect(() => {
+    if (!autoRefreshEnabled || !workspaceLoaded || !workspace || loading) return
+    let cancelled = false
+    let inFlight: Promise<void> | null = null
+    const backgroundOptions = { showLoading: false, clearOnError: false }
+    const refreshIfVisible = () => {
+      if (cancelled || document.visibilityState !== 'visible') return Promise.resolve()
+      if (inFlight) return inFlight
+      const targetProjectId = projectIdRef.current
+      const openFiles = targetProjectId
+        ? [...fileDocumentsRef.current.keys()].map(currentFile => refreshSelectedFile(targetProjectId, currentFile))
+        : []
+      inFlight = Promise.all([
+        fetchBookSnapshot(backgroundOptions),
+        ...openFiles,
+      ]).then(() => undefined).finally(() => {
+        inFlight = null
+      })
+      return inFlight
+    }
+    const refreshOnWakeup = () => {
+      void refreshIfVisible()
+    }
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') refreshOnWakeup()
+    }
+
+    window.addEventListener('focus', refreshOnWakeup)
+    document.addEventListener('visibilitychange', handleVisibilityChange)
+
+    return () => {
+      cancelled = true
+      window.removeEventListener('focus', refreshOnWakeup)
+      document.removeEventListener('visibilitychange', handleVisibilityChange)
+    }
+  }, [autoRefreshEnabled, fetchBookSnapshot, loading, projectId, refreshSelectedFile, workspace, workspaceLoaded])
 
   /** Load one file into the shared cache without altering the primary editor selection. */
   const ensureFileDocument = useCallback(async (path: string): Promise<'loaded' | 'missing' | 'unavailable'> => {

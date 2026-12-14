@@ -18,6 +18,7 @@ import (
 	"denova/internal/agents/conversationconfig"
 	agentexecution "denova/internal/agents/execution"
 	agentruntime "denova/internal/agents/runtime"
+	"denova/internal/agents/session"
 	agentchatapp "denova/internal/app/agentchat"
 	appagentruntime "denova/internal/app/agentruntime"
 	projectdomain "denova/internal/project"
@@ -95,7 +96,8 @@ func testAgentChatCompactionAdmission(t *testing.T, projectType projectdomain.Ty
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := application.projectRegistry.EnsureStore(project); err != nil {
+	layout, err := application.projectRegistry.EnsureStore(project)
+	if err != nil {
 		t.Fatal(err)
 	}
 	first, err := service.CreateSession(project.ID, "Compacting", nil)
@@ -254,12 +256,25 @@ func testAgentChatCompactionAdmission(t *testing.T, projectType projectdomain.Ty
 	if service.SessionBusy(a) {
 		t.Fatal("completed compaction retained maintenance occupancy")
 	}
+	if exit == "shutdown" {
+		reopenedStore, err := session.NewStore(layout.SessionsDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reopenedStore.Close()
+		reopened, err := reopenedStore.Get(first.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if count := reopened.MessageCountTotal(); count != 24 {
+			t.Fatalf("compaction changed the original transcript: %d messages", count)
+		}
+		return
+	}
 	if count := conversation.MessageCountTotal(); count != 24 {
 		t.Fatalf("compaction changed the original transcript: %d messages", count)
 	}
-	if exit != "shutdown" {
-		if _, err := service.MessagesPage(t.Context(), a, -1, 100); err != nil {
-			t.Fatal(err)
-		}
+	if _, err := service.MessagesPage(t.Context(), a, -1, 100); err != nil {
+		t.Fatal(err)
 	}
 }

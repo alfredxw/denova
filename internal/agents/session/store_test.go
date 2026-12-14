@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -64,27 +65,56 @@ func TestAgentMessageWireRoundTripsAllStableFields(t *testing.T) {
 	}
 }
 
-// Released journals may contain clear records even though new conversations no longer write them.
+// Released sessions migrated from v0.9.0 may contain clear records even though
+// new conversations no longer write them.
 func appendReleasedClearMarker(sess *Session) error {
-	legacy, err := loadSession(sess.filePath)
+	db, err := sess.getDB()
 	if err != nil {
 		return err
 	}
-	defer legacy.Close()
-	if err := legacy.withCanonicalMutation(context.Background(), "append released clear fixture", func() error {
-		return legacy.appendJournalRecordLocked(clearRecord{
-			Type: historyTypeClear, CreatedAt: time.Now().UTC(), ContextRevision: legacy.contextRevision + 1,
+	ctx := context.Background()
+	return db.withWriteTx(ctx, func(conn *sql.Conn) error {
+		header, found, err := loadSessionHeader(ctx, conn, sess.ID)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return fmt.Errorf("%w: %s", ErrStoredSessionNotFound, sess.ID)
+		}
+		now := time.Now().UTC()
+		nextRev := header.ContextRevision + 1
+		payload, err := json.Marshal(clearEntryPayload{
+			Type:            historyTypeClear,
+			CreatedAt:       now,
+			ContextRevision: nextRev,
 		})
-	}); err != nil {
+		if err != nil {
+			return err
+		}
+		res, err := conn.ExecContext(ctx, `
+			INSERT INTO session_entries (
+				session_id, entry_id, kind, role, run_id, command_id, operation_id, cycle,
+				commit_hash, batch_seq, context_revision, is_visible, is_canonical,
+				search_text, payload_json, overlay_json, created_at
+			) VALUES (?, '', 'clear', '', '', '', '', 0, '', -1, ?, 1, 0, '', ?, '', ?)
+		`, sess.ID, int64(nextRev), string(payload), now.UnixNano())
+		if err != nil {
+			return err
+		}
+		clearSeq, err := res.LastInsertId()
+		if err != nil {
+			return err
+		}
+		_, err = conn.ExecContext(ctx, `
+			UPDATE sessions SET context_revision = ?, clear_after_seq = ?, updated_at = ? WHERE id = ?
+		`, int64(nextRev), clearSeq, now.UnixNano(), sess.ID)
 		return err
-	}
-	sess.mu.Lock()
-	defer sess.mu.Unlock()
-	return sess.refreshCanonicalTailLocked()
+	})
 }
 
 func TestReleasedClearMarkerKeepsHistoryAndLimitsEffectiveContext(t *testing.T) {
-	store, err := NewStore(t.TempDir())
+	dir := t.TempDir()
+	store, err := NewStore(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,17 +134,18 @@ func TestReleasedClearMarkerKeepsHistoryAndLimitsEffectiveContext(t *testing.T) 
 	if err := sess.Append(agentschema.UserMessage("清理后用户")); err != nil {
 		t.Fatal(err)
 	}
-	if err := sess.Close(); err != nil {
+	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Remove(sess.filePath[:len(sess.filePath)-len(".jsonl")] + ".idx.json"); err != nil {
-		t.Fatal(err)
-	}
-	sess, err = loadSession(sess.filePath)
+	reloadedStore, err := NewStore(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer sess.Close()
+	defer reloadedStore.Close()
+	sess, err = reloadedStore.Get("default")
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	all := sess.GetMessages()
 	if len(all) != 3 {

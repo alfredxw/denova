@@ -1,18 +1,14 @@
-import { useCallback, useEffect, useMemo, useRef } from 'react'
-import { useResourceAutosave } from '@/hooks/use-resource-autosave'
-import { getAutomations, updateAutomation } from '@/lib/api'
-import type { AutomationTask, AutomationTaskUpdate } from '@/lib/api'
-import { rebaseJSONWithRecovery } from '@/lib/autosave/rebase-with-recovery'
-import { isRevisionConflict } from '@/lib/revision-conflict'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import type { AutosaveStatus } from '@/components/forms/autosave-status'
+import { updateAutomation, type AutomationTask } from '@/lib/api'
 import { automationTaskKey } from './automation-catalog'
 import {
   automationTaskDraftSignature,
   automationTaskUpdate,
-  cloneAutomationTask,
   normalizeAutomationTaskShape,
 } from './automation-task-draft'
 
-type AutomationAutosaveDraft = AutomationTask & { id: string }
+const AUTOSAVE_DELAY_MS = 600
 
 interface AutomationAutosaveOptions {
   activeId: string
@@ -24,7 +20,7 @@ interface AutomationAutosaveOptions {
   onError: (error: unknown) => void
 }
 
-/** Owns the serialized autosave lane for an existing automation task. */
+/** Debounced last-write-wins autosave for an existing automation task definition. */
 export function useAutomationAutosave({
   activeId,
   creating,
@@ -34,95 +30,115 @@ export function useAutomationAutosave({
   onSaved,
   onError,
 }: AutomationAutosaveOptions) {
+  const [status, setStatus] = useState<AutosaveStatus>('saved')
+  const [error, setError] = useState<string | null>(null)
+
+  const activeIdRef = useRef(activeId)
+  const creatingRef = useRef(creating)
   const draftRef = useRef(draft)
+  const fallbackTargetRef = useRef(fallbackTarget)
   const onSavedRef = useRef(onSaved)
   const onErrorRef = useRef(onError)
+  const savedSignatureRef = useRef('')
+  const timerRef = useRef<number | null>(null)
+  const inFlightRef = useRef<Promise<boolean> | null>(null)
+
+  activeIdRef.current = activeId
+  creatingRef.current = creating
   draftRef.current = draft
+  fallbackTargetRef.current = fallbackTarget
   onSavedRef.current = onSaved
   onErrorRef.current = onError
 
-  const autosaveDraft = useMemo<AutomationAutosaveDraft | null>(() => {
-    if (!activeId || creating) return null
-    return { ...draft, id: activeId }
-  }, [activeId, creating, draft])
-  const taskScopeKey = useMemo(() => {
-    if (!activeId) return 'automation:inactive'
-    const target = draft.target
-    return [
-      'automation',
-      activeId,
-      target?.kind || draft.scope || 'unknown',
-      target?.project_id || target?.workspace || '',
-    ].join('\u0000')
-  }, [activeId, draft.scope, draft.target])
+  const clearTimer = useCallback(() => {
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current)
+      timerRef.current = null
+    }
+  }, [])
 
-  const autosave = useResourceAutosave<AutomationAutosaveDraft, AutomationTaskUpdate, AutomationTask>({
-    draft: autosaveDraft,
-    active: Boolean(activeId) && !creating,
-    // The task owns its lane. Switching Projects must not reset its pending
-    // definition save.
-    scopeKey: taskScopeKey,
-    makePayload: automationTaskUpdate,
-    baselineFromSaved: (saved, submitted) => ({ ...submitted, ...saved, id: automationTaskKey(saved) || submitted.id }),
-    signature: automationTaskDraftSignature,
-    getRevision: (value) => value.revision,
-    save: updateAutomation,
-    resolveConflict: async ({ error, baseline, draft: submitted }) => {
-      if (!isRevisionConflict(error) || !baseline) return null
-      const taskTarget = submitted.target?.kind ? submitted.target : fallbackTarget
-      const latestTask = (await getAutomations(taskTarget))
-        .find((task) => automationTaskKey(task) === submitted.id)
-      if (!latestTask) return null
-      const latest = { ...cloneAutomationTask(latestTask, taskTarget), id: submitted.id }
-      const rebased = await rebaseJSONWithRecovery({
-        resource: 'automation',
-        scope: latest.target?.kind === 'workspace'
-          ? latest.target.project_id || latest.target.workspace || 'unknown-project'
-          : 'user',
-        id: submitted.id,
-        baseline: { revision: baseline.revision, value: baseline },
-        local: { revision: submitted.revision, value: submitted },
-        external: { revision: latest.revision, value: latest },
-      })
-      return {
-        payload: automationTaskUpdate(rebased),
-        baseRevision: latest.revision,
-      }
-    },
-    onSaved: (saved, _mode, submitted) => {
-      const normalized = normalizeAutomationTaskShape(saved, submitted.target?.kind ? submitted.target : fallbackTarget)
-      const submittedIsCurrent = automationTaskDraftSignature(draftRef.current) === automationTaskDraftSignature(submitted)
-      onSavedRef.current(normalized, submitted, submittedIsCurrent)
-    },
-    onAutoSaveError: (cause) => onErrorRef.current(cause),
-  })
-
+  // Reset the baseline signature whenever the selected task changes.
   useEffect(() => {
+    clearTimer()
+    setError(null)
     if (!activeId || creating) {
-      autosave.resetBaseline(null)
+      savedSignatureRef.current = ''
+      setStatus('saved')
       return
     }
     const baseline = tasks.find((task) => automationTaskKey(task) === activeId)
-    if (baseline) autosave.resetBaseline({
-      ...cloneAutomationTask(baseline, baseline.target?.kind ? baseline.target : fallbackTarget),
-      id: activeId,
-    })
-  }, [activeId, autosave.resetBaseline, creating, fallbackTarget, tasks])
+    savedSignatureRef.current = baseline ? automationTaskDraftSignature(baseline) : automationTaskDraftSignature(draftRef.current)
+    setStatus('saved')
+  }, [activeId, clearTimer, creating])
 
-  const flush = useCallback(async () => {
-    try {
-      await (autosave.flushPending() ?? autosave.saveNow('auto'))
+  const persistCurrent = useCallback(async (): Promise<boolean> => {
+    clearTimer()
+    const id = activeIdRef.current
+    if (!id || creatingRef.current) return true
+    const submitted = draftRef.current
+    const signature = automationTaskDraftSignature(submitted)
+    if (signature === savedSignatureRef.current) {
+      setStatus('saved')
       return true
-    } catch (cause) {
-      onErrorRef.current(cause)
-      return false
     }
-  }, [autosave.flushPending, autosave.saveNow])
+
+    setStatus('saving')
+    setError(null)
+    const run = (async () => {
+      try {
+        const saved = await updateAutomation(id, automationTaskUpdate(submitted))
+        const target = submitted.target?.kind ? submitted.target : fallbackTargetRef.current
+        const normalized = normalizeAutomationTaskShape(saved, target)
+        savedSignatureRef.current = signature
+        const currentSig = automationTaskDraftSignature(draftRef.current)
+        const submittedIsCurrent = currentSig === signature
+        setStatus(submittedIsCurrent ? 'saved' : 'pending')
+        onSavedRef.current(normalized, submitted, submittedIsCurrent)
+        return true
+      } catch (cause) {
+        const message = cause instanceof Error ? cause.message : String(cause)
+        setError(message)
+        setStatus('error')
+        onErrorRef.current(cause)
+        return false
+      } finally {
+        inFlightRef.current = null
+      }
+    })()
+
+    inFlightRef.current = run
+    return run
+  }, [clearTimer])
+
+  const draftSignature = activeId && !creating ? automationTaskDraftSignature(draft) : ''
+
+  useEffect(() => {
+    if (!activeId || creating) return
+    if (draftSignature === savedSignatureRef.current) {
+      clearTimer()
+      if (!inFlightRef.current) setStatus('saved')
+      return
+    }
+    setStatus('pending')
+    clearTimer()
+    timerRef.current = window.setTimeout(() => {
+      timerRef.current = null
+      void persistCurrent()
+    }, AUTOSAVE_DELAY_MS)
+    return clearTimer
+  }, [activeId, clearTimer, creating, draftSignature, persistCurrent])
+
+  const flush = useCallback(async (): Promise<boolean> => {
+    if (inFlightRef.current) {
+      const ok = await inFlightRef.current
+      if (!ok) return false
+    }
+    return persistCurrent()
+  }, [persistCurrent])
 
   return {
-    status: autosave.status,
-    error: autosave.error,
-    retry: autosave.retry,
+    status,
+    error,
     flush,
   }
 }

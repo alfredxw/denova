@@ -1120,18 +1120,16 @@ export interface SkillInstallResult {
 
 export type LoreItemInput = Omit<LoreItem, 'created_at' | 'updated_at' | 'provenance' | 'materials' | 'resolved_materials'>
 
-type AutomationScope = 'user' | 'workspace'
+type AutomationScope = 'workspace'
 type AutomationTemplate = 'memory_consolidation' | 'review' | 'continue_writing' | 'custom_prompt'
 export type AutomationSessionStrategy = 'per_run' | 'per_task'
 type AutomationScheduleKind = 'manual' | 'daily' | 'weekly' | 'monthly' | 'every_hours'
 export type AutomationTriggerType = 'manual' | 'schedule' | 'semantic' | 'chapter_batch'
-type AutomationActionPolicy = 'confirm' | 'auto_run' | 'notify_only'
 export type AutomationNotifyPolicy = 'inbox' | 'silent'
-type AutomationInboxStatus = 'pending' | 'dismissed' | 'confirmed' | 'auto_run'
-type AutomationInboxPurpose = 'trigger' | 'write_confirmation'
+type AutomationInboxStatus = 'pending' | 'dismissed' | 'auto_run'
 
 export interface AutomationExecutionTarget {
-  kind: 'user' | 'workspace'
+  kind: 'workspace'
   project_id?: string
   workspace?: string
 }
@@ -1151,50 +1149,43 @@ export interface AutomationTriggerDefinition {
   type: AutomationTriggerType
   enabled: boolean
   name?: string
-  action_policy?: AutomationActionPolicy
   notify_policy?: AutomationNotifyPolicy
   schedule?: AutomationSchedule
   semantic_condition?: string
   chapter_batch_size?: number
 }
 
-interface AutomationTriggerState {
+export interface AutomationTriggerWatermark {
   last_checked_at?: string
-  last_matched_at?: string
-  last_evidence_fingerprint?: string
-  last_observation_fingerprint?: string
+  last_fired_at?: string
+  last_schedule_slot?: string
+  last_chapter_batch?: number
+  last_batch_paths?: string[]
+  last_condition?: string
+  last_error?: string
 }
 
 export interface AutomationRunRecord {
   id: string
   task_id: string
-  task_revision?: string
+  trigger_id?: string
   session_id?: string
   session_strategy?: AutomationSessionStrategy
   turn_id?: string
   project_id?: string
-  scope: AutomationScope
   workspace?: string
-  trigger: 'manual' | 'schedule' | 'condition' | 'inbox_confirmation' | 'write_confirmation'
-  source_run_id?: string
+  trigger: 'manual' | 'schedule' | 'chapter_batch' | 'semantic'
   trigger_evidence?: AutomationTriggerEvidence[]
-  runtime_command_id?: string
-  runtime_operation_id?: string
-  runtime_receipt_cursor?: number
-  delivery_status?: 'pending' | 'accepted'
-  status: 'pending' | 'accepted' | 'queued' | 'running' | 'suspended' | 'success' | 'failed' | 'aborted'
+  status: 'accepted' | 'queued' | 'running' | 'suspended' | 'success' | 'failed' | 'aborted'
   started_at: string
   finished_at?: string
   summary?: string
   error?: string
-  output_path?: string
-  tool_manifest?: Array<{ source: string; allowed: boolean }>
 }
 
 export interface AutomationTask {
   id?: string
   catalog_id?: string
-  revision?: string
   scope: AutomationScope
   target?: AutomationExecutionTarget
   enabled: boolean
@@ -1204,8 +1195,7 @@ export interface AutomationTask {
   model_profile_id?: string
   schedule: AutomationSchedule
   triggers: AutomationTriggerDefinition[]
-  default_action_policy: AutomationActionPolicy
-  trigger_state?: Record<string, AutomationTriggerState>
+  trigger_watermarks?: Record<string, AutomationTriggerWatermark>
   session_strategy: AutomationSessionStrategy
   last_run?: AutomationRunRecord
   recent_runs: AutomationRunRecord[]
@@ -1213,7 +1203,7 @@ export interface AutomationTask {
   updated_at?: string
 }
 
-/** User-editable task definition. Runtime trigger/run state is intentionally excluded. */
+/** User-editable task definition. Scheduler watermarks and run history are excluded. */
 export type AutomationTaskUpdate = Pick<AutomationTask,
   | 'enabled'
   | 'name'
@@ -1222,11 +1212,10 @@ export type AutomationTaskUpdate = Pick<AutomationTask,
   | 'model_profile_id'
   | 'schedule'
   | 'triggers'
-  | 'default_action_policy'
   | 'session_strategy'
 >
 
-/** Complete caller-owned creation input; scheduler/runtime fields cannot cross this seam. */
+/** Complete caller-owned creation input. */
 export type AutomationTaskDefinition = AutomationTaskUpdate & Pick<AutomationTask, 'scope' | 'target'>
 
 export type AutomationTaskTemplateDefaults = Pick<AutomationTask,
@@ -1237,7 +1226,6 @@ export type AutomationTaskTemplateDefaults = Pick<AutomationTask,
   | 'model_profile_id'
   | 'schedule'
   | 'triggers'
-  | 'default_action_policy'
   | 'session_strategy'
 >
 
@@ -1265,29 +1253,17 @@ export interface AutomationInboxItem {
   id: string
   task_id: string
   trigger_id: string
-  purpose?: AutomationInboxPurpose
-  scope: AutomationScope
   project_id?: string
   workspace?: string
   status: AutomationInboxStatus
-  action_policy: AutomationActionPolicy
   notify_policy: AutomationNotifyPolicy
   title: string
   summary: string
-  action_error?: string
   evidence: AutomationTriggerEvidence[]
-  fingerprint: string
   run_id?: string
-  source_run_id?: string
   created_at: string
   updated_at: string
   read_at?: string
-  handled_at?: string
-}
-
-export interface AutomationInboxActionResult {
-  item: AutomationInboxItem
-  run?: AutomationRunRecord
 }
 
 export interface TextSelection {

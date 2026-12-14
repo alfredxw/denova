@@ -11,8 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"denova/internal/agents/conversationjournal"
-
 	agentschema "github.com/alfredxw/denova/agent/schema"
 )
 
@@ -45,12 +43,8 @@ func TestHistoryPageReadsIndexedRangesWithoutOmissions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sess, err := store.Get("long-session")
-	if err != nil {
+	if _, err := store.Get("long-session"); err != nil {
 		t.Fatal(err)
-	}
-	if len(sess.messages) > sessionRecentTransactionLimit {
-		t.Fatalf("resident messages=%d want<=%d", len(sess.messages), sessionRecentTransactionLimit)
 	}
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
@@ -63,17 +57,6 @@ func TestHistoryPageReadsIndexedRangesWithoutOmissions(t *testing.T) {
 	reopened, err := reopenedStore.Get("long-session")
 	if err != nil {
 		t.Fatal(err)
-	}
-	stats := reopened.JournalReplayStats()
-	if !stats.IndexLoaded || stats.IndexRebuilt || stats.BytesRead != 0 {
-		t.Fatalf("indexed reopen stats=%#v", stats)
-	}
-	info, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if stats.LastRangeBytesRead >= info.Size()/2 {
-		t.Fatalf("recent materialization read=%d journal=%d", stats.LastRangeBytesRead, info.Size())
 	}
 
 	before := -1
@@ -99,30 +82,11 @@ func TestHistoryPageReadsIndexedRangesWithoutOmissions(t *testing.T) {
 		t.Fatalf("paged entries=%d want=1000", len(seen))
 	}
 
-	prefix, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	readsBeforeAppend := reopened.JournalReplayStats().BytesRead
 	if err := reopened.Append(agentschema.UserMessage("message-1000")); err != nil {
 		t.Fatal(err)
 	}
-	if reopened.JournalReplayStats().BytesRead != readsBeforeAppend {
-		t.Fatal("hot append read the canonical history prefix")
-	}
-	after, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.HasPrefix(string(after), string(prefix)) {
-		t.Fatal("append changed the canonical JSONL prefix")
-	}
-	index, err := os.ReadFile(conversationjournal.SidecarPath(path))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(index), "message-0999") || int64(len(index))*100 >= info.Size() {
-		t.Fatalf("index leaked content or exceeded one percent: index=%d journal=%d", len(index), info.Size())
+	if reopened.MessageCount() != 1_001 {
+		t.Fatalf("message count after append = %d, want 1001", reopened.MessageCount())
 	}
 	if err := reopenedStore.Close(); err != nil {
 		t.Fatal(err)
@@ -232,24 +196,17 @@ func TestHistoryPageKeepsSegmentedRunsWholeAcrossSparseAnchors(t *testing.T) {
 	}
 }
 
-// appendSegmentedHistoryRun keeps each logical run in one physical journal
-// transaction. Under v3 single-write semantics, intermediate thinking and
-// progress assistant segments are persisted as immutable displays and the final
-// reply is persisted once as the canonical assistant message.
 func appendSegmentedHistoryRun(t *testing.T, sess *Session, runID string, displaysPerRun int, contextRevision *uint64) {
 	t.Helper()
 	now := time.Now().UTC()
 	*contextRevision++
-	user := agentschema.UserMessage("user-" + runID)
+	if err := sess.AppendWithMetadata(agentschema.UserMessage("user-"+runID), MessageMetadata{RunID: runID}); err != nil {
+		t.Fatal(err)
+	}
 	intermediateCount := displaysPerRun - 1
 	if intermediateCount < 0 {
 		intermediateCount = 0
 	}
-	records := make([]any, 0, intermediateCount+2)
-	records = append(records, messageRecord{
-		Type: historyTypeMessage, CreatedAt: now, Message: *user,
-		MessageMetadata: MessageMetadata{RunID: runID, ContextRevision: *contextRevision},
-	})
 	for displayIndex := 0; displayIndex < intermediateCount; displayIndex++ {
 		role := "thinking"
 		content := fmt.Sprintf("think-%02d-%s", displayIndex, runID)
@@ -259,25 +216,21 @@ func appendSegmentedHistoryRun(t *testing.T, sess *Session, runID string, displa
 			content = fmt.Sprintf("answer-%02d-%s", displayIndex, runID)
 			phase = DisplayPhaseProgress
 		}
-		records = append(records, displayRecord{
-			Type: historyTypeDisplay, RecordID: newDisplayRecordID(),
-			DisplayEvent: DisplayEvent{
-				ID: fmt.Sprintf("%s-display-%02d", runID, displayIndex), Role: role,
-				DisplayPhase: phase, Content: content, RunID: runID, CreatedAt: now,
-			},
-		})
+		if err := sess.AppendDisplayEvent(DisplayEvent{
+			ID:           fmt.Sprintf("%s-display-%02d", runID, displayIndex),
+			Role:         role,
+			DisplayPhase: phase,
+			Content:      content,
+			RunID:        runID,
+			CreatedAt:    now,
+		}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	*contextRevision++
 	assistant := agentschema.AssistantMessage(fmt.Sprintf("final-answer-%s", runID), nil)
 	assistant.ReasoningContent = fmt.Sprintf("final-think-%s", runID)
-	records = append(records, messageRecord{
-		Type: historyTypeMessage, CreatedAt: now, Message: *assistant,
-		MessageMetadata: MessageMetadata{RunID: runID, DisplayPhase: DisplayPhaseFinal, ContextRevision: *contextRevision},
-	})
-	if err := sess.withCanonicalMutation(context.Background(), "append segmented history fixture", func() error {
-		_, err := sess.appendJournalRecordsLocked(records...)
-		return err
-	}); err != nil {
+	if err := sess.AppendWithMetadata(assistant, MessageMetadata{RunID: runID, DisplayPhase: DisplayPhaseFinal}); err != nil {
 		t.Fatal(err)
 	}
 }

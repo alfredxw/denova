@@ -965,6 +965,28 @@ describe('useWorkspace', () => {
       errorSpy.mockRestore()
     }
   })
+
+  it('revalidates open files when the window regains focus', async () => {
+    apiMock.readFile
+      .mockResolvedValueOnce({ project_id: 'project-demo', workspace: '/books/demo', path: 'chapters/ch01.md', content: '旧正文', revision: 'rev-1' })
+      .mockResolvedValueOnce({ project_id: 'project-demo', workspace: '/books/demo', path: 'chapters/ch01.md', content: '后台外部更新', revision: 'rev-2' })
+
+    let workspace: ReturnType<typeof useWorkspace> | null = null
+    render(<WorkspaceHarness onChange={(value) => { workspace = value }} />)
+    await waitFor(() => expect(screen.getByTestId('workspace-meta')).toHaveTextContent('/books/demo'))
+    await act(async () => {
+      await workspace?.selectFile('chapters/ch01.md')
+    })
+    expect(screen.getByTestId('workspace-state')).toHaveTextContent('chapters/ch01.md|旧正文|rev-1')
+
+    act(() => {
+      fireEvent.focus(window)
+    })
+
+    await waitFor(() => {
+      expect(screen.getByTestId('workspace-state')).toHaveTextContent('chapters/ch01.md|后台外部更新|rev-2')
+    })
+  })
 })
 
 function WorkspaceHarness({

@@ -1,8 +1,6 @@
 package automation
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -11,12 +9,7 @@ import (
 )
 
 const (
-	// MaxTriggerContextChars bounds the complete model-facing observation. It
-	// is intentionally above 128 KiB so normal chapter batches retain useful
-	// evidence while still preventing unbounded workspace injection.
-	MaxTriggerContextChars = 256 * 1024
-	// The following limits name each source field independently. They keep
-	// metadata compact and reserve the context budget for evidence snippets.
+	MaxTriggerContextChars         = 256 * 1024
 	MaxTriggerContextSourceChars   = 120
 	MaxTriggerContextSummaryChars  = 1000
 	MaxTriggerEvidenceItems        = 128
@@ -25,8 +18,6 @@ const (
 	MaxTriggerEvidenceRefChars     = 240
 	MaxTriggerEvidenceSnippetChars = 1200
 
-	// Model output is never fed back unchecked. These bounds reject malformed
-	// or noisy decisions rather than silently truncating their semantics.
 	MaxSemanticEvaluationResponseChars = 64 * 1024
 	MaxSemanticEvaluationReasonChars   = 8 * 1024
 	MaxSemanticEvaluationTitleChars    = 512
@@ -35,12 +26,8 @@ const (
 )
 
 type TriggerContext struct {
-	// Source identifies the producer of this bounded observation, not an
-	// arbitrary log stream.
-	Source string `json:"source"`
-	// Summary states why this observation is being evaluated this turn.
-	Summary string `json:"summary"`
-	// Evidence contains only model-relevant, bounded excerpts and references.
+	Source   string            `json:"source"`
+	Summary  string            `json:"summary"`
 	Evidence []TriggerEvidence `json:"evidence"`
 }
 
@@ -56,10 +43,7 @@ func BoundedTriggerContext(ctx TriggerContext) TriggerContext {
 	ctx.Source = trimRunes(strings.TrimSpace(ctx.Source), MaxTriggerContextSourceChars)
 	ctx.Summary = trimRunes(strings.TrimSpace(ctx.Summary), MaxTriggerContextSummaryChars)
 	total := len([]rune(ctx.Source)) + len([]rune(ctx.Summary))
-	evidenceCapacity := len(ctx.Evidence)
-	if evidenceCapacity > MaxTriggerEvidenceItems {
-		evidenceCapacity = MaxTriggerEvidenceItems
-	}
+	evidenceCapacity := min(len(ctx.Evidence), MaxTriggerEvidenceItems)
 	evidence := make([]TriggerEvidence, 0, evidenceCapacity)
 	for _, item := range ctx.Evidence {
 		if len(evidence) >= MaxTriggerEvidenceItems {
@@ -97,8 +81,6 @@ func ParseSemanticEvaluation(raw string) (SemanticEvaluation, error) {
 	return ValidateSemanticEvaluation(eval)
 }
 
-// ValidateSemanticEvaluation canonicalizes and bounds every model-controlled
-// decision field before the decision may enter durable trigger state.
 func ValidateSemanticEvaluation(eval SemanticEvaluation) (SemanticEvaluation, error) {
 	eval.Reason = strings.TrimSpace(eval.Reason)
 	eval.Title = strings.TrimSpace(eval.Title)
@@ -131,9 +113,6 @@ func ValidateSemanticEvaluation(eval SemanticEvaluation) (SemanticEvaluation, er
 	return eval, nil
 }
 
-// ValidateSemanticEvaluationEvidence ensures model-selected references came
-// from the exact bounded context used for this decision. It returns a canonical
-// de-duplicated evaluation suitable for durable persistence.
 func ValidateSemanticEvaluationEvidence(eval SemanticEvaluation, ctx TriggerContext) (SemanticEvaluation, error) {
 	var err error
 	eval, err = ValidateSemanticEvaluation(eval)
@@ -155,15 +134,6 @@ func ValidateSemanticEvaluationEvidence(eval SemanticEvaluation, ctx TriggerCont
 		}
 	}
 	return eval, nil
-}
-
-func EvidenceFingerprint(parts ...string) string {
-	h := sha256.New()
-	for _, part := range parts {
-		_, _ = h.Write([]byte(strings.TrimSpace(part)))
-		_, _ = h.Write([]byte{0})
-	}
-	return hex.EncodeToString(h.Sum(nil))[:16]
 }
 
 func trimRunes(value string, limit int) string {

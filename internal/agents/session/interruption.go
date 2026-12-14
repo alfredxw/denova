@@ -2,16 +2,31 @@ package session
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
 )
 
-// MarkInterrupted 记录一次异常中断，供用户后续明确要求继续时恢复。
+// MarkInterrupted persists a pending abnormal interruption for explicit user recovery.
 func (s *Session) MarkInterrupted(userMessage, assistantContent, reason string) error {
-	return s.withCanonicalMutation(context.Background(), "mark interruption", func() error {
+	db, err := s.getDB()
+	if err != nil {
+		return err
+	}
+	ctx := context.Background()
+	var updatedAt time.Time
+	err = db.withWriteTx(ctx, func(conn *sql.Conn) error {
+		header, found, err := loadSessionHeader(ctx, conn, s.ID)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return fmt.Errorf("%w: %s", ErrStoredSessionNotFound, s.ID)
+		}
 		now := time.Now().UTC()
-		record := &Interruption{
+		record := Interruption{
 			ID:               newInterruptionID(),
 			Status:           InterruptionPending,
 			UserMessage:      strings.TrimSpace(userMessage),
@@ -19,77 +34,81 @@ func (s *Session) MarkInterrupted(userMessage, assistantContent, reason string) 
 			Reason:           strings.TrimSpace(reason),
 			CreatedAt:        now,
 		}
-		if err := s.appendJournalRecordLocked(interruptionRecord{
-			Type:         historyTypeInterrupt,
-			Interruption: *record,
-		}); err != nil {
+		raw, err := json.Marshal(record)
+		if err != nil {
 			return err
 		}
-		s.records = append(s.records, historyRecord{kind: historyTypeInterrupt, interruption: record, createdAt: now})
-		advanceUpdatedAt(s, now)
+		if now.Before(header.UpdatedAt) {
+			now = header.UpdatedAt
+		}
+		if _, err := conn.ExecContext(ctx,
+			`UPDATE sessions SET pending_interrupt_json = ?, updated_at = ? WHERE id = ?`,
+			string(raw), now.UnixNano(), s.ID,
+		); err != nil {
+			return err
+		}
+		updatedAt = now
 		return nil
 	})
-}
-
-// PendingInterruption 返回最近一条待恢复的异常中断记录。
-func (s *Session) PendingInterruption() *Interruption {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.projection != nil {
-		if s.projection.PendingInterrupt == nil {
-			return nil
-		}
-		copied := *s.projection.PendingInterrupt
-		return &copied
+	if err != nil {
+		return err
 	}
-
-	for i := len(s.records) - 1; i >= 0; i-- {
-		record := s.records[i]
-		if record.kind != historyTypeInterrupt || record.interruption == nil {
-			continue
-		}
-		if record.interruption.Status == InterruptionPending {
-			copied := *record.interruption
-			return &copied
-		}
-	}
+	s.syncTimestamps(time.Time{}, updatedAt)
 	return nil
 }
 
-// ResolveInterruption 标记异常中断已被恢复处理。
+// PendingInterruption returns the current pending interruption, if any.
+func (s *Session) PendingInterruption() *Interruption {
+	if s == nil {
+		return nil
+	}
+	db, err := s.getDB()
+	if err != nil {
+		return nil
+	}
+	header, found, err := loadSessionHeader(context.Background(), db.reader, s.ID)
+	if err != nil || !found || header.PendingInterrupt == nil || header.PendingInterrupt.Status != InterruptionPending {
+		return nil
+	}
+	copied := *header.PendingInterrupt
+	return &copied
+}
+
+// ResolveInterruption marks the pending interruption as resolved.
 func (s *Session) ResolveInterruption(id string) error {
-	return s.withCanonicalMutation(context.Background(), "resolve interruption", func() error {
+	db, err := s.getDB()
+	if err != nil {
+		return err
+	}
+	ctx := context.Background()
+	var updatedAt time.Time
+	err = db.withWriteTx(ctx, func(conn *sql.Conn) error {
+		header, found, err := loadSessionHeader(ctx, conn, s.ID)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return fmt.Errorf("%w: %s", ErrStoredSessionNotFound, s.ID)
+		}
+		if header.PendingInterrupt == nil || header.PendingInterrupt.ID != id {
+			return fmt.Errorf("异常中断记录不存在: %s", id)
+		}
 		now := time.Now().UTC()
-		for _, record := range s.records {
-			if record.kind != historyTypeInterrupt || record.interruption == nil {
-				continue
-			}
-			if record.interruption.ID == id {
-				if err := s.appendJournalRecordLocked(interruptionPatchRecord{
-					Type:       historyTypeInterruptionPatch,
-					TargetID:   id,
-					Status:     InterruptionResolved,
-					ResolvedAt: &now,
-					UpdatedAt:  now,
-				}); err != nil {
-					return err
-				}
-				record.interruption.Status = InterruptionResolved
-				record.interruption.ResolvedAt = &now
-				advanceUpdatedAt(s, now)
-				return nil
-			}
+		if now.Before(header.UpdatedAt) {
+			now = header.UpdatedAt
 		}
-		if s.projection != nil && s.projection.PendingInterrupt != nil && s.projection.PendingInterrupt.ID == id {
-			if err := s.appendJournalRecordLocked(interruptionPatchRecord{
-				Type: historyTypeInterruptionPatch, TargetID: id, Status: InterruptionResolved,
-				ResolvedAt: &now, UpdatedAt: now,
-			}); err != nil {
-				return err
-			}
-			advanceUpdatedAt(s, now)
-			return nil
+		if _, err := conn.ExecContext(ctx,
+			`UPDATE sessions SET pending_interrupt_json = '', updated_at = ? WHERE id = ?`,
+			now.UnixNano(), s.ID,
+		); err != nil {
+			return err
 		}
-		return fmt.Errorf("异常中断记录不存在: %s", id)
+		updatedAt = now
+		return nil
 	})
+	if err != nil {
+		return err
+	}
+	s.syncTimestamps(time.Time{}, updatedAt)
+	return nil
 }

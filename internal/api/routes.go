@@ -246,7 +246,6 @@ func (s *Server) registerRoutes(h *hertzserver.Hertz) {
 		api.GET("/automations/catalog", apiHandlers.HandleAutomationCatalog)
 		api.POST("/automations", apiHandlers.HandleAutomationCreate)
 		api.GET("/automations/inbox", apiHandlers.HandleAutomationInbox)
-		api.POST("/automations/inbox/:item_id/confirm", apiHandlers.HandleAutomationInboxConfirm)
 		api.POST("/automations/inbox/:item_id/dismiss", apiHandlers.HandleAutomationInboxDismiss)
 		api.POST("/automations/inbox/:item_id/read", apiHandlers.HandleAutomationInboxRead)
 		api.PATCH("/automations/:id", apiHandlers.HandleAutomationUpdate)

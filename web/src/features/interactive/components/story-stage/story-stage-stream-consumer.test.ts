@@ -1,5 +1,6 @@
 import type { TFunction } from 'i18next'
 import { describe, expect, it, vi } from 'vitest'
+import { SSEStreamStaleError } from '@/lib/api-client'
 import { buildAgentMessageViews } from '@/lib/agent-message-view'
 import type { AgentUIMessage } from '@/lib/agent-ui'
 import { createAgentReasoningMessage } from '@/lib/agent-ui-message'
@@ -413,5 +414,27 @@ describe('story stage display checkpoint recovery', () => {
       streamEventCursor: '6',
     })
     expect(buildAgentMessageViews(fixture.messages()).some((view) => view.kind === 'error')).toBe(false)
+  })
+
+  it('treats a mid-stream SSEStreamStaleError as a resumable disconnect with cursor preserved', async () => {
+    const fixture = consumerFixture()
+    let delivered = false
+    const stalledStream = new ReadableStream({
+      pull(controller) {
+        if (!delivered) {
+          delivered = true
+          controller.enqueue({ id: '9', event: 'chunk', data: JSON.stringify({ content: '部分叙述' }) })
+          return
+        }
+        controller.error(new SSEStreamStaleError())
+      },
+    })
+
+    const outcome = await fixture.consumer.consume(stalledStream, fixture.consumer.initialOutcome(''))
+    expect(outcome).toMatchObject({
+      terminalEventReceived: false,
+      streamFailed: false,
+      streamEventCursor: '9',
+    })
   })
 })

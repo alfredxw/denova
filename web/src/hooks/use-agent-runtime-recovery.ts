@@ -61,6 +61,7 @@ export function useWritingAgentRuntimeRecovery({
   const [recoveryFailed, setRecoveryFailed] = useState(false)
   const failuresRef = useRef(0)
   const recoveryFailedRef = useRef(false)
+  const lastFocusRetryAtRef = useRef(0)
   const generationRef = useRef(0)
   const requestsRef = useRef(new Set<AbortController>())
   const runtimeProjectionRef = useRef<ActiveChatTask | null>(null)
@@ -94,6 +95,11 @@ export function useWritingAgentRuntimeRecovery({
   if (displayRehydrateRequest && displayRehydrateRequest.signal > displayRehydrateCompletedSignalRef.current) {
     displayRehydrateRef.current = displayRehydrateRequest
   }
+
+  const markSubmissionAccepted = useCallback(() => {
+    if (!activeSessionIdRef.current.trim()) return
+    wasStreamingRef.current = true
+  }, [])
 
   const projectStreamCycle = useCallback((operationID: string, cycle?: number) => {
     const normalizedOperationID = operationID.trim()
@@ -282,6 +288,7 @@ export function useWritingAgentRuntimeRecovery({
             displayOmissionActiveRef.current = false
           }
           failuresRef.current = 0
+          lastFocusRetryAtRef.current = 0
           setRecoveryPending(false)
         } catch (error) {
           if (!current()) return
@@ -389,6 +396,7 @@ export function useWritingAgentRuntimeRecovery({
     }
     displayRehydrateInFlightRef.current = false
     failuresRef.current = 0
+    lastFocusRetryAtRef.current = 0
     recoveryFailedRef.current = false
     setRecoveryFailed(false)
     retryNeededRef.current = false
@@ -450,6 +458,7 @@ export function useWritingAgentRuntimeRecovery({
     }
     if (transportResponseStreaming) {
       failuresRef.current = 0
+      lastFocusRetryAtRef.current = 0
       recoveryFailedRef.current = false
       setRecoveryFailed(false)
       immediateRetryProjectionRef.current = ''
@@ -514,18 +523,26 @@ export function useWritingAgentRuntimeRecovery({
       if (!retryNeededRef.current) return
       setRecoveryAttempt((current) => current + 1)
     }
+    const retryFromWakeup = () => {
+      // Allow the first focus/visibility wakeup immediately while preventing a
+      // rapid window-switching burst from burning through the failure budget.
+      const now = Date.now()
+      if (now - lastFocusRetryAtRef.current < 2_000) return
+      lastFocusRetryAtRef.current = now
+      retry()
+    }
     const retryWhenVisible = () => {
-      if (document.visibilityState === 'visible') retry()
+      if (document.visibilityState === 'visible') retryFromWakeup()
     }
     const delay = Math.min(10_000, 1000 * 2 ** Math.max(0, failuresRef.current - 1) * (0.75 + Math.random() * 0.5))
     const timer = setTimeout(retry, delay)
     window.addEventListener('online', retry)
-    window.addEventListener('focus', retry)
+    window.addEventListener('focus', retryFromWakeup)
     document.addEventListener('visibilitychange', retryWhenVisible)
     return () => {
       clearTimeout(timer)
       window.removeEventListener('online', retry)
-      window.removeEventListener('focus', retry)
+      window.removeEventListener('focus', retryFromWakeup)
       document.removeEventListener('visibilitychange', retryWhenVisible)
     }
   }, [inspectAndAttach, recoveryPending, recoveryFailed, retryVersion, recoveryAttempt, transportStreaming])
@@ -533,6 +550,7 @@ export function useWritingAgentRuntimeRecovery({
   const resumeActiveChat = useCallback(async (sessionID = activeSessionIdRef.current) => {
     if (transportStreaming && !recoveryFailedRef.current) return
     failuresRef.current = 0
+    lastFocusRetryAtRef.current = 0
     recoveryFailedRef.current = false
     setRecoveryFailed(false)
     const targetSessionID = sessionID.trim()
@@ -555,6 +573,22 @@ export function useWritingAgentRuntimeRecovery({
     }
     await inspectAndAttach('probe', !transportStreaming, targetSessionID)
   }, [inspectAndAttach, transport, transportStreaming])
+
+  useEffect(() => {
+    if (!recoveryFailed) return
+    const recover = () => {
+      void resumeActiveChat()
+    }
+    const recoverWhenVisible = () => {
+      if (document.visibilityState === 'visible') recover()
+    }
+    window.addEventListener('online', recover)
+    document.addEventListener('visibilitychange', recoverWhenVisible)
+    return () => {
+      window.removeEventListener('online', recover)
+      document.removeEventListener('visibilitychange', recoverWhenVisible)
+    }
+  }, [recoveryFailed, resumeActiveChat])
 
   /** Reconciles external metadata updates without replaying an observed turn. */
   const synchronizeActiveChat = useCallback(async () => {
@@ -614,6 +648,7 @@ export function useWritingAgentRuntimeRecovery({
 
   return {
     abortRecovery: useCallback(() => executeRecoveryAction('abort'), [executeRecoveryAction]),
+    markSubmissionAccepted,
     resumeTask: useCallback(() => executeRecoveryAction('resume'), [executeRecoveryAction]),
     projectStreamCycle,
     recoveryPending,

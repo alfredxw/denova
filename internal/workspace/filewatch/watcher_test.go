@@ -113,3 +113,33 @@ func TestWorkspaceWatcherSkipsGeneratedDirectories(t *testing.T) {
 		}
 	}
 }
+
+func TestWorkspaceWatcherCoalescedRemoveAndCreateRemainsUpdate(t *testing.T) {
+	root := t.TempDir()
+	chapter := filepath.Join(root, "chapters", "ch01.md")
+	if err := os.MkdirAll(filepath.Dir(chapter), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(chapter, []byte("updated"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	nativeWatcher, err := fsnotify.NewWatcher()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = nativeWatcher.Close() })
+	watcher := &workspaceWatcher{root: root, native: &testNativeWatcher{Watcher: nativeWatcher}, known: make(map[string]bool)}
+	if _, err := watcher.watchDirectoryTree(root, false); err != nil {
+		t.Fatal(err)
+	}
+
+	changes := watcher.normalizeEvent(fsnotify.Event{
+		Name: chapter,
+		Op:   fsnotify.Create | fsnotify.Remove,
+	}, func(err error) {
+		t.Fatalf("coalesced replace requested resync: %v", err)
+	})
+	if len(changes) != 1 || changes[0] != (Change{Path: "chapters/ch01.md", Type: ChangeUpdated}) {
+		t.Fatalf("coalesced replace changes = %#v, want updated", changes)
+	}
+}

@@ -126,10 +126,10 @@ for (const projectType of ['book', 'general'] as const) {
       const waitingCommand = { command_id: 'automation-next-delivery' }
       const busyDelivery = await request.post(startURL, { data: waitingCommand, timeout: 2_000 })
       expect(busyDelivery.ok(), await busyDelivery.text()).toBe(true)
-      expect((await busyDelivery.json()).run.delivery_status).toBe('pending')
+      expect((await busyDelivery.json()).run.status).toBe('queued')
       const pendingCatalog = await (await request.get(`/api/automations?project_id=${projectId}`)).json()
       const waitingRun = pendingCatalog.tasks.find((task: { id: string }) => task.id === definition.id).recent_runs.find((item: { id: string }) => item.id !== run.id)
-      expect(waitingRun.delivery_status).toBe('pending')
+      expect(waitingRun.status).toBe('queued')
       expect((await readActive()).active_operation_id).toBe(running.active_operation_id)
       await releaseDelayedRequest(request, marker)
       expect(await (await staleStream).json()).toMatchObject({ code: 'agent_runtime.rehydrate_required' })
@@ -137,19 +137,20 @@ for (const projectType of ['book', 'general'] as const) {
       await expect.poll(async () => (await readRecord()).status).toBe('success')
       const settledReplay = await request.post(startURL, { data: command })
       expect(settledReplay.ok(), await settledReplay.text()).toBe(true)
-      expect((await settledReplay.json()).run.runtime_operation_id).toBe(running.active_operation_id)
+      expect((await settledReplay.json()).run.id).toBe(run.id)
       const next = await request.post(startURL, { data: waitingCommand })
       expect(next.ok(), await next.text()).toBe(true)
       const nextRun = (await next.json()).run
-      expect(nextRun.id).toBe(waitingRun.id)
       expect(nextRun.session_id).toBe(run.session_id)
-      expect(nextRun.runtime_operation_id).not.toBe(running.active_operation_id)
       await expect.poll(async () => (await getModelStatus(request)).delayed_waiting_by_marker[marker] ?? 0).toBe(1)
+      const nextActive = await readActive()
+      expect(nextActive.active_operation_id).toBeTruthy()
+      expect(nextActive.active_operation_id).not.toBe(running.active_operation_id)
       const removed = await request.delete(`/api/automations/${encodeURIComponent(definition.catalog_id || definition.id)}`)
       expect(removed.ok(), await removed.text()).toBe(true)
-      expect((await readActive()).active_operation_id).toBe(nextRun.runtime_operation_id)
+      expect((await readActive()).active_operation_id).toBe(nextActive.active_operation_id)
       const aborted = await request.post(`/api/projects/${projectId}/agent-chat/chat/commands`, { data: {
-        session_id: run.session_id, type: 'abort', command_id: 'abort-from-project-agent', target_operation_id: nextRun.runtime_operation_id,
+        session_id: run.session_id, type: 'abort', command_id: 'abort-from-project-agent', target_operation_id: nextActive.active_operation_id,
       } })
       expect(aborted.ok(), await aborted.text()).toBe(true)
       await expect.poll(async () => (await readActive()).phase).toBe('idle')

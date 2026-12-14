@@ -117,12 +117,10 @@ func (a *App) unregisterWorkspaceTask(task *apptask.Task) {
 	}
 	lease.Release()
 	replay.Release()
-	// Runtime admits a durable HostEffect immediately after the exact output
-	// receipt, while the owning display Task may still be registered as active.
-	// Wake reconciliation again at the common settlement boundary so Writing,
-	// Game, Config, Lore, and Automation effects never depend on the periodic
-	// scheduler after an earlier active-operation check deferred delivery.
-	a.Automation().SignalReconciliation()
+	// Notify Automation at the common settlement boundary so chapter-mutating
+	// turns trigger content checks and deferred deliveries proceed without
+	// waiting for the next one-minute scheduler tick.
+	a.Automation().NotifyWorkspaceIdle()
 }
 
 // beginWorkspaceTransition fences new current-workspace tasks and snapshots

@@ -232,12 +232,12 @@ func TestAbortBindingSurvivesRestart(t *testing.T) {
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
-	data, err := os.ReadFile(filepath.Join(dir, "control.jsonl"))
+	data, err := os.ReadFile(filepath.Join(dir, "sessions.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	moved := t.TempDir()
-	if err := os.WriteFile(filepath.Join(moved, "control.jsonl"), data, 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(moved, "sessions.db"), data, 0600); err != nil {
 		t.Fatal(err)
 	}
 	reopened, err := session.NewStore(moved)
@@ -309,12 +309,12 @@ func TestAbortBindingSurvivesRestartAfterEngineSwitchResume(t *testing.T) {
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
-	data, err := os.ReadFile(filepath.Join(dir, "control.jsonl"))
+	data, err := os.ReadFile(filepath.Join(dir, "sessions.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	moved := t.TempDir()
-	if err := os.WriteFile(filepath.Join(moved, "control.jsonl"), data, 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(moved, "sessions.db"), data, 0600); err != nil {
 		t.Fatal(err)
 	}
 	reopened, err := session.NewStore(moved)

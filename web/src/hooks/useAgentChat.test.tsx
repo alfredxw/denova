@@ -2180,6 +2180,67 @@ describe('useAgentChat', () => {
     ])
     expect(result.current.hasEarlierMessages).toBe(false)
   })
+
+  it('closes a stale local stream and reloads history when stop hits 409 invalid_phase', async () => {
+    chatMock.status = 'streaming'
+    vi.mocked(getActiveChatTask)
+      .mockResolvedValueOnce({ active: true, active_operation_id: 'operation-stale' })
+      .mockResolvedValueOnce({ active: false, phase: 'idle' })
+    vi.mocked(submitChatCommand).mockRejectedValueOnce(
+      new APIError('No agent operation is running', { status: 409, code: 'agent_runtime.invalid_phase' }),
+    )
+    vi.mocked(getMessagesPage).mockResolvedValue({
+      messages: [{ id: 'settled-1', kind: 'assistant', text: '后台已完成输出' }],
+      nextBefore: '0',
+      hasMore: false,
+      total: 1,
+    })
+
+    const { result } = renderHook(() => useAgentChat())
+    await waitFor(() => expect(result.current.runtimeProjection?.active_operation_id).toBe('operation-stale'))
+
+    await act(async () => result.current.stop())
+
+    expect(chatMock.stop).toHaveBeenCalledTimes(1)
+    expect(getMessagesPage).toHaveBeenCalledWith('session-test')
+    expect(result.current.runtimeProjection).toMatchObject({ active: false, phase: 'idle' })
+    expect(toastMock.error).not.toHaveBeenCalled()
+  })
+
+  it('auto-recovers on online after reaching recoveryFailed and throttles focus bursts', async () => {
+    vi.useFakeTimers()
+    vi.mocked(getActiveChatTask).mockRejectedValue(new TypeError('connection reset'))
+    const { result, unmount } = renderHook(() => useAgentChat())
+    try {
+      await act(async () => result.current.resumeActiveChat())
+      expect(getActiveChatTask).toHaveBeenCalledTimes(1)
+
+      // Rapid focus bursts within 2s must not burn through the failure budget.
+      await act(async () => {
+        window.dispatchEvent(new Event('focus'))
+        window.dispatchEvent(new Event('focus'))
+        window.dispatchEvent(new Event('focus'))
+        await Promise.resolve()
+      })
+      expect(getActiveChatTask).toHaveBeenCalledTimes(2)
+      expect(result.current.recoveryFailed).toBe(false)
+
+      for (let attempt = 0; attempt < 3; attempt++) await act(async () => vi.advanceTimersByTimeAsync(12000))
+      expect(getActiveChatTask).toHaveBeenCalledTimes(5)
+      expect(result.current.recoveryFailed).toBe(true)
+
+      vi.mocked(getActiveChatTask).mockResolvedValue({ active: false, phase: 'idle' })
+      await act(async () => {
+        window.dispatchEvent(new Event('online'))
+        await Promise.resolve()
+      })
+      expect(getActiveChatTask).toHaveBeenCalledTimes(6)
+      expect(result.current.recoveryFailed).toBe(false)
+    } finally {
+      unmount()
+      vi.useRealTimers()
+    }
+  })
 })
 
 function deferred<T>() {

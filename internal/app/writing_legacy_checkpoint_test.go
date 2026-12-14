@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -270,17 +269,32 @@ func TestWritingLegacyCheckpointPreservesCompactionSummaryOnContinuation(t *test
 		t.Fatal(err)
 	}
 
-	journalPath := filepath.Join(layout.SessionsDir(), sessionID+".jsonl")
-	_ = os.Remove(filepath.Join(layout.SessionsDir(), sessionID+".idx.json"))
-
 	// Reopen with the current version, verify read-only inspection keeps the
-	// released journal untouched and retains the summary, then continue writing.
+	// persisted agent stream untouched and retains the summary, then continue writing.
 	secondApp := newApp()
-	journalBeforeInspect, err := os.ReadFile(journalPath)
-	if err != nil {
-		secondApp.Close()
-		t.Fatal(err)
+	readRevision := func() agentsession.Revision {
+		inspectStore, err := canonicalstore.New(dataDir, secondApp.projectRegistry)
+		if err != nil {
+			secondApp.Close()
+			t.Fatal(err)
+		}
+		reader, err := inspectStore.OpenReader(ctx, agentKey)
+		if err != nil {
+			secondApp.Close()
+			t.Fatal(err)
+		}
+		defer reader.Close()
+		var rev agentsession.Revision
+		if _, err := reader.Replay(ctx, func(rec agentsession.Record) error {
+			rev = rec.Revision
+			return nil
+		}); err != nil {
+			secondApp.Close()
+			t.Fatal(err)
+		}
+		return rev
 	}
+	revBeforeInspect := readRevision()
 	analysis, err := secondApp.AgentChat().AnalyzeContext(ctx, binding, agentchat.ChatRequest{Message: "Inspect context."})
 	if err != nil {
 		secondApp.Close()
@@ -290,14 +304,9 @@ func TestWritingLegacyCheckpointPreservesCompactionSummaryOnContinuation(t *test
 		secondApp.Close()
 		t.Fatalf("read-only inspection lost legacy compaction summary: %+v", analysis.Compaction)
 	}
-	journalAfterInspect, err := os.ReadFile(journalPath)
-	if err != nil {
+	if revAfterInspect := readRevision(); revAfterInspect != revBeforeInspect {
 		secondApp.Close()
-		t.Fatal(err)
-	}
-	if !bytes.Equal(journalBeforeInspect, journalAfterInspect) {
-		secondApp.Close()
-		t.Fatal("read-only inspection mutated the released writing journal")
+		t.Fatalf("read-only inspection mutated the persisted writing stream: %d -> %d", revBeforeInspect, revAfterInspect)
 	}
 
 	runWritingTurn(secondApp, "continue-after-upgrade", "Continue writing chapter 2.")

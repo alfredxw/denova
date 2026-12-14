@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
-	"strings"
 
 	"denova/internal/agents/toolartifact"
 
@@ -19,12 +18,13 @@ const sessionToolArtifactDirectorySuffix = ".artifacts"
 // store implementation applies the same boundary and publication rules used
 // by writing and game conversations.
 func (s *Session) ToolArtifactStore() agenttool.ToolArtifactBackend {
-	if s == nil || strings.TrimSpace(s.filePath) == "" {
+	basePath := s.artifactBasePath()
+	if basePath == "" {
 		return nil
 	}
 	store, err := toolartifact.NewBoundedStore(
-		filepath.Dir(s.filePath),
-		sessionToolArtifactDirectory(s.filePath),
+		filepath.Dir(basePath),
+		sessionToolArtifactDirectory(basePath),
 	)
 	if err != nil {
 		return failedToolArtifactStore{err: err}

@@ -41,10 +41,24 @@ const SAVE_STATUS_META: Record<SaveStatus, { labelKey: string; ariaLabelKey: str
   },
 }
 
-export function EditorSaveStatus({ status }: { status: SaveStatus | null }) {
+export function EditorSaveStatus({ status, onRetry }: { status: SaveStatus | null; onRetry?: () => void }) {
   const { t } = useTranslation()
   if (!status) return null
   const meta = SAVE_STATUS_META[status]
+
+  if (status === 'error' && onRetry) {
+    return (
+      <button
+        type="button"
+        onClick={onRetry}
+        className={`inline-flex h-5 min-w-5 cursor-pointer items-center justify-end gap-1 text-[11px] transition-colors hover:underline ${meta.className}`}
+        aria-live="polite"
+        aria-label={t(meta.ariaLabelKey)}
+      >
+        <span>{t(meta.labelKey)}</span>
+      </button>
+    )
+  }
 
   return (
     <span

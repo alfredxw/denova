@@ -1,10 +1,20 @@
 import type { ActiveInteractiveChat } from '../../api'
 
-/** Waits for a user/network signal after a reconnect projection stops changing. */
-export function waitForStoryStageReconnect(signal: AbortSignal, isDisposed: () => boolean) {
+const INITIAL_RECONNECT_DELAY_MS = 1_000
+const MAX_RECONNECT_DELAY_MS = 15_000
+
+/** Capped jittered exponential backoff shared by game stream reconnect loops. */
+export function storyReconnectDelayMs(attempt: number) {
+  const step = Math.max(0, Math.min(4, attempt))
+  return Math.min(MAX_RECONNECT_DELAY_MS, Math.round(INITIAL_RECONNECT_DELAY_MS * 2 ** step * (0.75 + Math.random() * 0.5)))
+}
+
+/** Waits for a capped backoff timer or an earlier user/network wakeup signal. */
+export function waitForStoryStageReconnect(signal: AbortSignal, isDisposed: () => boolean, attempt = 0) {
   if (signal.aborted || isDisposed()) return Promise.reject(signal.reason || new DOMException('Aborted', 'AbortError'))
   return new Promise<void>((resolve, reject) => {
     const cleanup = () => {
+      clearTimeout(timer)
       window.removeEventListener('online', resume)
       window.removeEventListener('focus', resume)
       document.removeEventListener('visibilitychange', resumeWhenVisible)
@@ -22,6 +32,7 @@ export function waitForStoryStageReconnect(signal: AbortSignal, isDisposed: () =
       cleanup()
       reject(signal.reason || new DOMException('Aborted', 'AbortError'))
     }
+    const timer = setTimeout(resume, storyReconnectDelayMs(attempt))
     window.addEventListener('online', resume, { once: true })
     window.addEventListener('focus', resume, { once: true })
     document.addEventListener('visibilitychange', resumeWhenVisible)

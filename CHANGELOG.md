@@ -17,10 +17,12 @@ Denova records major user-visible features, important compatibility or data chan
 #### 中文
 
 - 新增聊天会话分支功能：支持在通用聊天与写作 Agent 中从任意已完成的回复一键创建独立新会话分支，继承截至该回复的对话历史、模型上下文与关联附件/工具产物，并与原会话完全隔离。
+- 简化自动化引擎与存储架构：移除全局工具变更文件锁与收件箱人工确认门槛，修复投递失败导致任务永久卡死无法删除、单个语义触发器失败阻塞同项目其余自动化的问题；升级打开 `v0.9.0` 数据时自动备份并迁移自动化任务、运行记录与收件箱格式。
 
 #### English
 
 - Adds conversation branching in AgentChat and Writing Agent: create an independent branched conversation from any completed assistant reply, inheriting history, model context, and referenced attachments/tool artifacts up to that reply while keeping both threads isolated.
+- Simplifies the Automation engine and storage: removes the global tool-mutation file-lock outbox and inbox confirmation gate, fixing permanently stuck/undeletable failed runs and sibling trigger starvation on semantic-evaluation errors; automatically backs up and migrates `v0.9.0` automation tasks, run records, and inbox data on open.
 
 ## [v0.9.0] - 2026-12-07
 

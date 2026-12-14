@@ -155,7 +155,7 @@ func TestRuntimeConfigRefreshesAcrossOpenSessionHandles(t *testing.T) {
 		t.Fatalf("refreshed runtime config = %#v", refreshed)
 	}
 	firstSnapshot, ok := first.RuntimeConfig()
-	if !ok || firstSnapshot != saved {
-		t.Fatalf("first handle should remain an isolated snapshot until refresh: %#v, present=%v", firstSnapshot, ok)
+	if !ok || firstSnapshot != refreshed {
+		t.Fatalf("first handle should read latest persisted runtime config: %#v, present=%v", firstSnapshot, ok)
 	}
 }

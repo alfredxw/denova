@@ -118,22 +118,30 @@ func TestProductRecoveryDoesNotRetainSettledExecutionBodies(t *testing.T) {
 			if err := log.Close(); err != nil {
 				t.Fatal(err)
 			}
-			original, err := os.ReadFile(path)
-			if err != nil {
-				t.Fatal(err)
+			isJSONL := kind == agentrun.AgentKindInteractiveStory
+			var original []byte
+			if isJSONL {
+				original, err = os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
 			}
 			source := agent.SourceFunc(func(context.Context, agent.PrepareRequest) (agent.Definition, error) {
 				t.Error("history lookup started execution")
 				return agent.Definition{}, fmt.Errorf("unexpected execution")
 			})
+			caches := []string{"valid"}
+			if isJSONL {
+				caches = []string{"valid", "missing", "corrupt"}
+			}
 			currentPath := conversationjournal.SidecarPath(path) + ".current"
-			for _, cache := range []string{"valid", "missing", "corrupt"} {
-				if cache == "missing" {
+			for _, cache := range caches {
+				if isJSONL && cache == "missing" {
 					if err := os.Remove(currentPath); err != nil {
 						t.Fatal(err)
 					}
 				}
-				if cache == "corrupt" {
+				if isJSONL && cache == "corrupt" {
 					if err := os.WriteFile(currentPath, []byte(`{"invalid":true}`), 0o600); err != nil {
 						t.Fatal(err)
 					}
@@ -155,16 +163,22 @@ func TestProductRecoveryDoesNotRetainSettledExecutionBodies(t *testing.T) {
 				if err := reader.Close(); err != nil {
 					t.Fatal(err)
 				}
-				current, err := os.ReadFile(currentPath)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if len(current) > 100_000 || bytes.Contains(current, []byte(body)) {
-					t.Fatalf("current checkpoint retained historical bodies: bytes=%d", len(current))
+				if isJSONL {
+					current, err := os.ReadFile(currentPath)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if len(current) > 100_000 || bytes.Contains(current, []byte(body)) {
+						t.Fatalf("current checkpoint retained historical bodies: bytes=%d", len(current))
+					}
 				}
 			}
-			for _, rebuild := range []bool{false, true} {
-				if rebuild {
+			rebuilds := []bool{false}
+			if isJSONL {
+				rebuilds = []bool{false, true}
+			}
+			for _, rebuild := range rebuilds {
+				if isJSONL && rebuild {
 					if err := os.Remove(conversationjournal.SidecarPath(path)); err != nil {
 						t.Fatal(err)
 					}
@@ -193,20 +207,22 @@ func TestProductRecoveryDoesNotRetainSettledExecutionBodies(t *testing.T) {
 				if err := owner.Close(ctx); err != nil {
 					t.Fatal(err)
 				}
-				index, err := os.ReadFile(conversationjournal.SidecarPath(path))
-				if err != nil {
-					t.Fatal(err)
+				if isJSONL {
+					index, err := os.ReadFile(conversationjournal.SidecarPath(path))
+					if err != nil {
+						t.Fatal(err)
+					}
+					if bytes.Contains(index, []byte(body)) {
+						t.Fatal("index retained historical execution body")
+					}
+					if len(index) > len(original)/10 {
+						t.Fatalf("index=%d journal=%d", len(index), len(original))
+					}
+					if current, err := os.ReadFile(path); err != nil || !bytes.Equal(current, original) {
+						t.Fatalf("historical lookup changed canonical journal: %v", err)
+					}
+					t.Logf("rebuild=%t index=%d journal=%d", rebuild, len(index), len(original))
 				}
-				if bytes.Contains(index, []byte(body)) {
-					t.Fatal("index retained historical execution body")
-				}
-				if len(index) > len(original)/10 {
-					t.Fatalf("index=%d journal=%d", len(index), len(original))
-				}
-				if current, err := os.ReadFile(path); err != nil || !bytes.Equal(current, original) {
-					t.Fatalf("historical lookup changed canonical journal: %v", err)
-				}
-				t.Logf("rebuild=%t index=%d journal=%d", rebuild, len(index), len(original))
 			}
 		})
 	}

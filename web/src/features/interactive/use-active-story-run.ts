@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react'
 import { isKnownAgentCommandOutcome } from '@/lib/agent-command'
 import { getActiveInteractiveChat, type ActiveInteractiveChat } from './api'
+import { storyReconnectDelayMs } from './components/story-stage/story-stage-recovery-transport'
 
 type ResumeActiveStoryRun = (
   active: ActiveInteractiveChat,
@@ -46,6 +47,7 @@ export function useActiveStoryRunRecovery({ stageKey, storyId, branchId, isStrea
     const abortController = new AbortController()
     let observationRegistered = false
     let lastImmediateRetry = ''
+    let retryAttempt = 0
 
     // Deferring one microtask lets React Strict Mode finish its setup/cleanup
     // probe before this effect claims a real SSE subscription.
@@ -57,6 +59,7 @@ export function useActiveStoryRunRecovery({ stageKey, storyId, branchId, isStrea
           const active = await getActiveInteractiveChat(storyId, branchId)
           projectionFingerprint = interactiveRecoveryProjectionFingerprint(active)
           if (disposed) return
+          retryAttempt = 0
           onProjectRef.current(active)
           if (!isObservableInteractiveRuntime(active)) return
           if (!observationRegistered) {
@@ -73,7 +76,8 @@ export function useActiveStoryRunRecovery({ stageKey, storyId, branchId, isStrea
             continue
           }
           if (isKnownAgentCommandOutcome(error)) return
-          await waitForStoryRecoveryOpportunity(stageKey, abortController.signal)
+          await waitForStoryRecoveryOpportunity(stageKey, abortController.signal, retryAttempt)
+          retryAttempt += 1
         }
       }
     }).catch((error) => {
@@ -121,10 +125,11 @@ function isRecoveryProjectionRefreshError(error: unknown) {
     code === 'agent_runtime.stream_attached'
 }
 
-function waitForStoryRecoveryOpportunity(stageKey: string, signal: AbortSignal) {
+function waitForStoryRecoveryOpportunity(stageKey: string, signal: AbortSignal, attempt = 0) {
   if (signal.aborted) return Promise.reject(signal.reason || new DOMException('Aborted', 'AbortError'))
   return new Promise<void>((resolve, reject) => {
     const cleanup = () => {
+      clearTimeout(timer)
       window.removeEventListener('online', resume)
       window.removeEventListener('focus', resume)
       document.removeEventListener('visibilitychange', resumeWhenVisible)
@@ -145,6 +150,7 @@ function waitForStoryRecoveryOpportunity(stageKey: string, signal: AbortSignal) 
       cleanup()
       reject(signal.reason || new DOMException('Aborted', 'AbortError'))
     }
+    const timer = setTimeout(resume, storyReconnectDelayMs(attempt))
     window.addEventListener('online', resume, { once: true })
     window.addEventListener('focus', resume, { once: true })
     document.addEventListener('visibilitychange', resumeWhenVisible)

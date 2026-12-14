@@ -14,8 +14,6 @@ import (
 	"denova/internal/workspace/filewatch"
 )
 
-const workspaceEventHeartbeatInterval = 15 * time.Second
-
 // HandleProjectFileEvents streams ephemeral filesystem invalidations. The
 // first event is always resync; reconnecting clients never depend on replay.
 func (h *Handlers) HandleProjectFileEvents(ctx context.Context, c *app.RequestContext) {
@@ -30,10 +28,9 @@ func (h *Handlers) HandleProjectFileEvents(ctx context.Context, c *app.RequestCo
 	}
 	projectID := scope.ProjectID
 	workspace := scope.ContentRoot
-	c.Response.Header.Set("X-Accel-Buffering", "no")
 	writer := sse.NewSubscriptionStream(ctx, c, unsubscribe)
 	go func() {
-		heartbeat := time.NewTicker(workspaceEventHeartbeatInterval)
+		heartbeat := time.NewTicker(sse.HeartbeatInterval)
 		defer func() {
 			heartbeat.Stop()
 			if recovered := recover(); recovered != nil {
@@ -53,7 +50,7 @@ func (h *Handlers) HandleProjectFileEvents(ctx context.Context, c *app.RequestCo
 					return
 				}
 			case <-heartbeat.C:
-				if _, err := io.WriteString(writer, ": heartbeat\n\n"); err != nil {
+				if err := sse.WriteHeartbeat(writer); err != nil {
 					slog.InfoContext(ctx, fmt.Sprintf("[filewatch-sse] stream disconnected workspace=%q phase=heartbeat err=%v", workspace, err))
 					return
 				}

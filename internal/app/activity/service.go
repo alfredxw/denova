@@ -47,6 +47,7 @@ type ActivitySummary struct {
 type messageSourceSnapshot struct {
 	changelog       []messages.Message
 	dynamic         []messages.Message
+	automationTasks []automation.Task
 	automationInbox []automation.TriggerInboxItem
 }
 
@@ -79,12 +80,20 @@ func (service *Service) ActivitySummary(locale string) (ActivitySummary, error) 
 	if err != nil {
 		return ActivitySummary{}, err
 	}
+	runningCount := 0
+	for _, task := range sources.automationTasks {
+		for _, run := range task.RecentRuns {
+			if run.Status == automation.RunStatusRunning {
+				runningCount++
+			}
+		}
+	}
 	summary := ActivitySummary{
 		MessageUnreadCount:     applyMessageReadState(merged, state),
-		AutomationRunningCount: len(service.automation.ActiveAutomationRuns()),
+		AutomationRunningCount: runningCount,
 	}
 	for _, item := range sources.automationInbox {
-		if item.Status == automation.InboxStatusPending && item.ReadAt == nil {
+		if item.Status != automation.InboxStatusDismissed && item.ReadAt == nil {
 			summary.AutomationInboxUnreadCount++
 		}
 	}
@@ -181,6 +190,7 @@ func (service *Service) loadMessageSources(locale string) (messageSourceSnapshot
 	return messageSourceSnapshot{
 		changelog:       changelog,
 		dynamic:         automationMessagesForLocale(tasks, inbox, locale),
+		automationTasks: tasks,
 		automationInbox: inbox,
 	}, nil
 }
@@ -244,7 +254,7 @@ func automationMessagesForLocale(tasks []automation.Task, inbox []automation.Tri
 		}
 	}
 	for _, item := range inbox {
-		if item.Status != automation.InboxStatusPending || strings.TrimSpace(item.ID) == "" {
+		if item.Status == automation.InboxStatusDismissed || strings.TrimSpace(item.ID) == "" {
 			continue
 		}
 		task := automationTaskForInbox(tasks, item)
@@ -293,9 +303,9 @@ func automationInboxMessage(task automation.Task, item automation.TriggerInboxIt
 	title := strings.TrimSpace(item.Title)
 	if title == "" {
 		if isChineseLocale(locale) {
-			title = "自动化任务需要确认"
+			title = "自动化触发通知"
 		} else {
-			title = "Automation needs confirmation"
+			title = "Automation triggered"
 		}
 	}
 	taskName := strings.TrimSpace(task.Name)
@@ -303,27 +313,26 @@ func automationInboxMessage(task automation.Task, item automation.TriggerInboxIt
 		taskName = strings.TrimSpace(item.TaskID)
 	}
 	detail := boundedAutomationMessageText(item.Summary, 4000)
-	body := "任务：" + taskName + "\n\n需要你的确认后才能继续。"
+	body := "任务：" + taskName
 	if !isChineseLocale(locale) {
-		body = "Task: " + taskName + "\n\nYour confirmation is required before it can continue."
+		body = "Task: " + taskName
 	}
 	if detail != "" {
 		body += "\n\n" + detail
 	}
 	return messages.Message{
-		ID:             "automation-inbox:" + item.ID,
-		Type:           messages.MessageTypeAutomationAction,
-		Title:          title,
-		Summary:        firstNonEmpty(boundedAutomationMessageText(item.Summary, 240), automationActionLabel(locale)),
-		Body:           body,
-		PublishedAt:    formatAutomationMessageTime(item.CreatedAt),
-		TaskID:         automationCatalogID(task),
-		RunID:          item.RunID,
-		InboxID:        item.ID,
-		ProjectID:      firstNonEmpty(item.ProjectID, task.Target.ProjectID),
-		Workspace:      firstNonEmpty(item.Workspace, task.Target.Workspace),
-		Status:         item.Status,
-		ActionRequired: true,
+		ID:          "automation-inbox:" + item.ID,
+		Type:        messages.MessageTypeAutomation,
+		Title:       title,
+		Summary:     firstNonEmpty(boundedAutomationMessageText(item.Summary, 240), title),
+		Body:        body,
+		PublishedAt: formatAutomationMessageTime(item.CreatedAt),
+		TaskID:      automationCatalogID(task),
+		RunID:       item.RunID,
+		InboxID:     item.ID,
+		ProjectID:   firstNonEmpty(item.ProjectID, task.Target.ProjectID),
+		Workspace:   firstNonEmpty(item.Workspace, task.Target.Workspace),
+		Status:      item.Status,
 	}
 }
 
@@ -378,13 +387,6 @@ func automationRunStatusLabel(status, locale string) string {
 		}
 		return "Automation status updated"
 	}
-}
-
-func automationActionLabel(locale string) string {
-	if isChineseLocale(locale) {
-		return "需要你的确认"
-	}
-	return "Your confirmation is required"
 }
 
 func automationRunMessageBody(taskName, status, detail, locale string) string {

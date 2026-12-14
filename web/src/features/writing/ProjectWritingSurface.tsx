@@ -253,6 +253,7 @@ export function ProjectWritingSurface({
       if (cause instanceof APIError && cause.code === 'revision_conflict') {
         const latest = await readProjectFile(projectId, path)
         if (latest.project_id !== projectId) throw cause
+        if (selectedPathRef.current === path) setDocument(latest)
         throw new WorkspaceFileRevisionConflictError(cause, {
           workspace: projectId,
           content: latest.content || '',

@@ -19,6 +19,7 @@ import type { StoryStageRunState } from '../../stores/interactive-store'
 import { useInteractiveStore } from '../../stores/interactive-store'
 import type { StoryStageRuntimeUpdater } from '../../use-interactive-agent-commands'
 import {
+  abortStoryRunStream,
   clearStoryRunAbortController,
   registerStoryRunAbortController,
   useActiveStoryRunRecovery,
@@ -234,6 +235,42 @@ export function useStoryStageRuntime({
     }
   }
 
+  async function reconcileStaleCommandConflict(error: unknown) {
+    const code = agentCommandErrorCode(error)
+    if (code !== 'agent_runtime.invalid_phase' && code !== 'agent_runtime.target_operation_mismatch') return false
+    try {
+      const projected = await getActiveInteractiveChat(storyId, branchId)
+      interactiveAgentCommands.project(projected, projected.active ? 'connected' : 'disconnected')
+      if (!projected.active && !projected.runtime_recoverable) {
+        abortStoryRunStream(stageKey)
+        updateStageRun((current) => ({
+          ...current,
+          streaming: false,
+          runtime: {
+            ...current.runtime,
+            phase: 'idle',
+            recoveryPaused: false,
+            recoveryAbortAvailable: false,
+            operationId: '',
+            cycle: 0,
+            activeOutput: undefined,
+            openTools: [],
+            connection: 'disconnected',
+            streamEventCursor: '',
+            abortPending: false,
+          },
+        }))
+        liveAccumulator.endRun()
+        setActivity('')
+        await onDone({ silent: true })
+        return true
+      }
+    } catch (refreshError) {
+      console.warn('[interactive-stage] Failed to reconcile stale command conflict', refreshError)
+    }
+    return false
+  }
+
   async function submitFollowUp(message: string, attachments: ChatAttachmentUpload[], accept: () => void) {
     const inlineStyleScenes = parseInlineStyleScenes(message)
     const mergedStyleScenes = Array.from(new Set([...styleScenes, ...inlineStyleScenes]))
@@ -245,6 +282,7 @@ export function useStoryStageRuntime({
       if (readStageRuntime().phase === 'suspended') interactiveAgentCommands.project(await getActiveInteractiveChat(storyId, branchId), 'disconnected')
       return true
     } catch (error) {
+      await reconcileStaleCommandConflict(error)
       appendError(error)
       return false
     } finally {
@@ -269,7 +307,9 @@ export function useStoryStageRuntime({
       }
     } catch (error) {
       setActivity('')
-      appendError(error)
+      if (!(await reconcileStaleCommandConflict(error))) {
+        appendError(error)
+      }
     } finally {
       commandSubmittingRef.current = false
       setCommandSubmitting(false)
@@ -434,6 +474,7 @@ export function useStoryStageRuntime({
       if (progress.displayRehydrate) {
         const rehydrate = progress.displayRehydrate
         setActivity(t('storyStage.activity.recovering'))
+        let historyRetryAttempt = 0
         while (!abortController.signal.aborted && !isDisposed()) {
           try {
             await onDone({ silent: true })
@@ -446,7 +487,8 @@ export function useStoryStageRuntime({
               streaming: true,
               runtime: { ...current.runtime, connection: 'disconnected' },
             }))
-            await waitForStoryStageReconnect(abortController.signal, isDisposed)
+            await waitForStoryStageReconnect(abortController.signal, isDisposed, historyRetryAttempt)
+            historyRetryAttempt += 1
           }
         }
         if (abortController.signal.aborted || isDisposed()) return progress
@@ -467,6 +509,7 @@ export function useStoryStageRuntime({
         if (rehydrate.settled) {
           return streamConsumer.settleInactiveProjection(progress)
         }
+        let suffixRetryAttempt = 0
         while (!abortController.signal.aborted && !isDisposed()) {
           try {
             stream = await streamActiveInteractiveChat({
@@ -489,7 +532,8 @@ export function useStoryStageRuntime({
               ...current,
               connection: 'disconnected',
             }))
-            await waitForStoryStageReconnect(abortController.signal, isDisposed)
+            await waitForStoryStageReconnect(abortController.signal, isDisposed, suffixRetryAttempt)
+            suffixRetryAttempt += 1
           }
         }
         continue
@@ -522,6 +566,7 @@ export function useStoryStageRuntime({
         runtime: { ...current.runtime, connection: 'disconnected' },
       }))
       setActivity(t('storyStage.activity.reconnecting'))
+      let reconnectAttempt = 0
       while (!abortController.signal.aborted && !isDisposed()) {
         let projectionFingerprint = ''
         try {
@@ -550,7 +595,8 @@ export function useStoryStageRuntime({
             continue
           }
           console.warn('[interactive-stage] Interactive stream reconnection failed; preserving runtime state until the next attempt', error)
-          await waitForStoryStageReconnect(abortController.signal, isDisposed)
+          await waitForStoryStageReconnect(abortController.signal, isDisposed, reconnectAttempt)
+          reconnectAttempt += 1
         }
       }
     }
@@ -620,7 +666,9 @@ export function useStoryStageRuntime({
       interactiveAgentCommands.project(await getActiveInteractiveChat(storyId, branchId))
     } catch (error) {
       if (isKnownAgentCommandOutcome(error)) commandIDsRef.current.delete(key)
-      appendError(error)
+      if (!(await reconcileStaleCommandConflict(error))) {
+        appendError(error)
+      }
     } finally {
       commandSubmittingRef.current = false
       setCommandSubmitting(false)

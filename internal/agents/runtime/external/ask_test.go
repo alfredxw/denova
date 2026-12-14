@@ -1,12 +1,11 @@
 package external
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"reflect"
 	"testing"
 	"time"
@@ -78,17 +77,16 @@ func TestExternalAskUsesCanonicalAnswersAcrossWaitersAndRestart(t *testing.T) {
 							waiters <- outcome{result, err}
 						}()
 					}
-					path := filepath.Join(directory, sess.ID+".jsonl")
-					before, err := os.ReadFile(path)
-					if err != nil {
+					var before bytes.Buffer
+					if err := sess.ExportHistoryJSONL(ctx, &before); err != nil {
 						t.Fatal(err)
 					}
 					if _, err := interactions.Resolve(ctx, "project-1", sess, "ask-execution-1", []conversation.HostAskAnswer{{QuestionID: "unknown", CustomInput: "Invalid"}}, nil); err == nil {
 						t.Fatal("invalid answer was accepted")
 					}
-					after, err := os.ReadFile(path)
-					if err != nil || string(before) != string(after) {
-						t.Fatal("invalid answer modified the journal")
+					var after bytes.Buffer
+					if err := sess.ExportHistoryJSONL(ctx, &after); err != nil || before.String() != after.String() {
+						t.Fatal("invalid answer modified the session")
 					}
 					saved, err := interactions.Resolve(ctx, "project-1", sess, "ask-execution-1", test.answers, nil)
 					if err != nil {

@@ -52,7 +52,7 @@ func newReceiptJournal(t *testing.T, product string) receiptJournal {
 			t.Fatal(err)
 		}
 		closeStore = store.Close
-		relative = "control.jsonl"
+		relative = "sessions.db"
 		openStore = func(root string) ProductState {
 			store, err := session.NewStore(root)
 			if err != nil {
@@ -215,24 +215,27 @@ func TestExternalControlReleasedReceiptsMigrateAndResume(t *testing.T) {
 			if err := fixture.state.Update(t.Context(), externalControlCapability, func(json.RawMessage, bool) (json.RawMessage, error) { return json.Marshal(released) }); err != nil {
 				t.Fatal(err)
 			}
-			before, err := os.ReadFile(fixture.path)
-			if err != nil {
-				t.Fatal(err)
-			}
 			control := &ExternalController{store: fixture.state, binding: agentrun.RuntimeBinding{AgentKind: fixture.options.AgentKind}}
+			var before []byte
 			backupPath := fixture.path + ".pre-" + controlReceiptUpgrade + ".bak"
-			if err := os.Mkdir(backupPath, 0700); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := control.Status(t.Context()); err == nil {
-				t.Fatal("converted released state without required backup")
-			}
-			failed, err := os.ReadFile(fixture.path)
-			if err != nil || !bytes.Equal(before, failed) {
-				t.Fatalf("failed migration changed journal: %v", err)
-			}
-			if err := os.Remove(backupPath); err != nil {
-				t.Fatal(err)
+			if product == "game" {
+				before, err = os.ReadFile(fixture.path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Mkdir(backupPath, 0700); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := control.Status(t.Context()); err == nil {
+					t.Fatal("converted released state without required backup")
+				}
+				failed, err := os.ReadFile(fixture.path)
+				if err != nil || !bytes.Equal(before, failed) {
+					t.Fatalf("failed migration changed journal: %v", err)
+				}
+				if err := os.Remove(backupPath); err != nil {
+					t.Fatal(err)
+				}
 			}
 			status, err := control.Status(t.Context())
 			if err != nil {
@@ -241,23 +244,27 @@ func TestExternalControlReleasedReceiptsMigrateAndResume(t *testing.T) {
 			if status.Cursor != 41 || status.Phase != agentrun.RunPhaseSuspended || len(status.Queue) != 1 {
 				t.Fatalf("migration changed task: %+v", status)
 			}
-			backup, err := os.ReadFile(backupPath)
-			if err != nil || !bytes.Equal(backup, before) {
-				t.Fatalf("original journal backup: %v", err)
-			}
-			after, err := os.ReadFile(fixture.path)
-			if err != nil || !bytes.HasPrefix(after, before) {
-				t.Fatalf("migration rewrote history: %v", err)
-			}
-			if bytes.Count(after[len(before):], []byte("\n")) != 1 {
-				t.Fatal("migration did not commit as one transaction")
-			}
-			if _, err := control.Status(t.Context()); err != nil {
+			if product == "game" {
+				backup, err := os.ReadFile(backupPath)
+				if err != nil || !bytes.Equal(backup, before) {
+					t.Fatalf("original journal backup: %v", err)
+				}
+				after, err := os.ReadFile(fixture.path)
+				if err != nil || !bytes.HasPrefix(after, before) {
+					t.Fatalf("migration rewrote history: %v", err)
+				}
+				if bytes.Count(after[len(before):], []byte("\n")) != 1 {
+					t.Fatal("migration did not commit as one transaction")
+				}
+				if _, err := control.Status(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				unchanged, _ := os.ReadFile(fixture.path)
+				if !bytes.Equal(after, unchanged) {
+					t.Fatal("migration repeated on read")
+				}
+			} else if _, err := control.Status(t.Context()); err != nil {
 				t.Fatal(err)
-			}
-			unchanged, _ := os.ReadFile(fixture.path)
-			if !bytes.Equal(after, unchanged) {
-				t.Fatal("migration repeated on read")
 			}
 			control = &ExternalController{store: fixture.reopen(), binding: control.binding}
 			if got, err := control.Submit(t.Context(), follow); err != nil || got != followReceipt {
@@ -303,7 +310,8 @@ func TestExternalControlReleasedReceiptsMigrateAndResume(t *testing.T) {
 }
 
 func TestExternalControlFailedBackupDoesNotAcceptCommand(t *testing.T) {
-	for _, product := range []string{"writing", "game"} {
+	// Per-file JSONL backup gate applies to Story JSONL; SQLite commits atomically.
+	for _, product := range []string{"game"} {
 		t.Run(product, func(t *testing.T) {
 			fixture := newReceiptJournal(t, product)
 			backup := fixture.path + ".pre-" + controlReceiptUpgrade + ".bak"

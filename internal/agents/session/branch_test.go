@@ -18,7 +18,6 @@ import (
 	"denova/internal/agents/conversationconfig"
 	"denova/internal/agents/conversationjournal"
 	externaljournal "denova/internal/agents/runtime/external/journal"
-	"denova/internal/agents/sessionjournal"
 
 	agentinteraction "github.com/alfredxw/denova/agent/lifecycle/interaction"
 	agentschema "github.com/alfredxw/denova/agent/schema"
@@ -391,17 +390,18 @@ func TestStoreBranchBakesNativeAskAnswersAndCancelsAbandonedPending(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	source.mu.Lock()
-	_, err = source.appendJournalRecordsLocked(sessionjournal.Envelope{
-		Type:     sessionjournal.RecordType,
-		Key:      agentKey,
-		Revision: 1,
-		Kind:     "turn.interaction_response",
-		Version:  1,
-		Data:     answerPayload,
-	})
-	source.mu.Unlock()
+	srcLog, err := OpenStoreAgentLog(ctx, store.dir, "", source.ID, "", agentKey)
 	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srcLog.Append(ctx, 0, agentsession.Record{
+		Kind:    "turn.interaction_response",
+		Version: 1,
+		Data:    answerPayload,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := srcLog.Close(); err != nil {
 		t.Fatal(err)
 	}
 
@@ -421,8 +421,9 @@ func TestStoreBranchBakesNativeAskAnswersAndCancelsAbandonedPending(t *testing.T
 	if err != nil {
 		t.Fatalf("Branch failed: %v", err)
 	}
-	if len(branched.projection.AgentSessions.Streams) != 0 {
-		t.Fatalf("branched session should not copy agent_session streams: %+v", branched.projection.AgentSessions.Streams)
+	branchedKeys, err := ListStoreAgentKeys(ctx, store.dir, branched.ID, false)
+	if err != nil || len(branchedKeys) != 0 {
+		t.Fatalf("branched session should not copy agent_session streams: keys=%+v err=%v", branchedKeys, err)
 	}
 
 	page, err := branched.ReadHistoryPage(ctx, -1, 50)
@@ -593,8 +594,13 @@ func TestStoreBranchExternalNormalSteeredPriorOutputAndIncompleteRejection(t *te
 	if !ok || b1Cfg.Engine().Kind != config.RuntimeCodex {
 		t.Fatalf("branch1 did not preserve Codex runtime config: %+v", b1Cfg)
 	}
-	if branch1.projection.External.Checkpoint != nil {
-		t.Fatal("branch1 should not retain source ContextCheckpoint")
+	if err := branch1.ReadExternal(ctx, func(state ExternalState) error {
+		if state.Projection.Checkpoint != nil {
+			t.Fatal("branch1 should not retain source ContextCheckpoint")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 	b1Msgs, err := branch1.ReadCanonicalMessages(ctx)
 	if err != nil {
@@ -617,7 +623,9 @@ func TestStoreBranchExternalNormalSteeredPriorOutputAndIncompleteRejection(t *te
 	if err != nil {
 		t.Fatalf("branch from steered PriorOutput failed: %v", err)
 	}
-	if err := branch2.projection.External.RequireIdle(); err != nil {
+	if err := branch2.ReadExternal(ctx, func(state ExternalState) error {
+		return state.Projection.RequireIdle()
+	}); err != nil {
 		t.Fatalf("branch2 external projection is not idle: %v", err)
 	}
 	b2Msgs, err := branch2.ReadCanonicalMessages(ctx)
@@ -677,18 +685,7 @@ func TestStoreBranchBeyondResidentWindowAndAfterClear(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	source.mu.Lock()
-	_, clearErr := source.appendJournalRecordsLocked(clearRecord{
-		Type:            historyTypeClear,
-		CreatedAt:       time.Now().UTC(),
-		ContextRevision: source.contextRevision + 1,
-	})
-	if clearErr == nil {
-		source.contextRevision++
-		source.clearAfterIndex = source.messageCount
-	}
-	source.mu.Unlock()
-	if clearErr != nil {
+	if clearErr := appendReleasedClearMarker(source); clearErr != nil {
 		t.Fatal(clearErr)
 	}
 	if err := source.AppendWithMetadata(agentschema.UserMessage("Post-clear prompt"), MessageMetadata{MessageID: "u-post"}); err != nil {
@@ -897,31 +894,40 @@ func TestBranchPreservesNativeCapabilitiesAndSupportsBareLegacyMessages(t *testi
 		ID:         "proj-1:" + branched.ID,
 		Attributes: map[string]string{"project": "proj-1", "session": branched.ID, "agent_kind": "ide"},
 	}
-	gotCompaction, ok, err := branched.projection.AgentSessions.Capability(remappedKey, "agent.compaction")
+	gotCompaction, ok, err := branched.LoadCapability(ctx, remappedKey, "agent.compaction")
 	if err != nil || !ok || !bytes.Equal(gotCompaction, compactionJSON) {
 		t.Fatalf("branched compaction = %s ok=%t err=%v, want %s", gotCompaction, ok, err, compactionJSON)
 	}
-	gotGoal, ok, err := branched.projection.AgentSessions.Capability(remappedKey, "agent.goal")
+	gotGoal, ok, err := branched.LoadCapability(ctx, remappedKey, "agent.goal")
 	if err != nil || !ok || !bytes.Equal(gotGoal, goalV1JSON) {
 		t.Fatalf("branched goal = %s ok=%t err=%v, want %s", gotGoal, ok, err, goalV1JSON)
 	}
-	gotTodo, ok, err := branched.projection.AgentSessions.Capability(remappedKey, "agent.todo")
+	gotTodo, ok, err := branched.LoadCapability(ctx, remappedKey, "agent.todo")
 	if err != nil || !ok || !bytes.Equal(gotTodo, todoJSON) {
 		t.Fatalf("branched todo = %s ok=%t err=%v, want %s", gotTodo, ok, err, todoJSON)
 	}
 
-	// 2. Bare legacy messages (type == "") inside a v3 header file must branch using
-	// the timestamped ID emitted by ReadHistoryPage.
+	// 2. Bare legacy messages (type == "") migrated from v0.9.0 JSONL must branch
+	// using the timestamped ID emitted by ReadHistoryPage.
+	bareDir := filepath.Join(t.TempDir(), "bare-sessions")
+	if err := os.MkdirAll(bareDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	bareID := "bare-legacy"
-	barePath := filepath.Join(sessionsDir, bareID+".jsonl")
+	barePath := filepath.Join(bareDir, bareID+".jsonl")
 	now := time.Date(2026, 5, 3, 10, 0, 0, 0, time.UTC)
-	hdr, _ := json.Marshal(sessionHeader{Type: "session", Version: journalFormatVersion, ID: bareID, IncarnationID: "inc-bare", CreatedAt: now, UpdatedAt: now})
+	hdr, _ := json.Marshal(map[string]any{"type": "session", "version": 3, "id": bareID, "incarnation_id": "inc-bare", "created_at": now, "updated_at": now})
 	bareUser, _ := json.Marshal(agentschema.UserMessage("Bare question"))
 	bareAsst, _ := json.Marshal(agentschema.AssistantMessage("Bare answer", nil))
 	if err := os.WriteFile(barePath, append(append(append(hdr, '\n'), append(bareUser, '\n')...), append(bareAsst, '\n')...), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	bareSess, err := store.Get(bareID)
+	bareStore, err := NewStore(bareDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bareStore.Close()
+	bareSess, err := bareStore.Get(bareID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -930,7 +936,7 @@ func TestBranchPreservesNativeCapabilitiesAndSupportsBareLegacyMessages(t *testi
 		t.Fatalf("barePage = %+v err=%v", barePage, err)
 	}
 	targetID := historyRowID(barePage.Entries[1].ID, barePage.Entries[1].CreatedAt, 1)
-	bareBranch, err := store.Branch(ctx, BranchRequest{
+	bareBranch, err := bareStore.Branch(ctx, BranchRequest{
 		SourceSessionID: bareID,
 		TargetMessageID: targetID,
 		Title:           "Bare legacy branch",

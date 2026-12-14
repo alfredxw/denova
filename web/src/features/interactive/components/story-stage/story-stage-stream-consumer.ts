@@ -1,7 +1,8 @@
 import type { TFunction } from 'i18next'
 import type { AgentMessageMetadata, AgentUIMessage } from '@/lib/agent-ui'
 import { discardAgentPreviews } from '@/lib/agent-ui'
-import { withErrorLogID } from '@/lib/api-client'
+import { isSSEStreamStaleError, withErrorLogID } from '@/lib/api-client'
+import { isAbortError } from './utils'
 import { localizeAgentRuntimeError, localizeAgentRuntimeReason } from '@/lib/agent-runtime-error'
 import { agentMessageHasDataPart, createAgentDataMessage } from '@/lib/agent-ui-message'
 import { createInteractiveNarrativeFilter } from '../../stream-parser'
@@ -128,8 +129,22 @@ export function createStoryStageStreamConsumer({
     let connectionEstablished = false
     let checkpointReplay = false
     const reader = stream.getReader()
-    streamEvents: while (true) {
-      const { done, value } = await reader.read()
+    try {
+      streamEvents: while (true) {
+      let chunk: ReadableStreamReadResult<InteractiveSSEEvent>
+      try {
+        chunk = await reader.read()
+      } catch (error) {
+        if (isAbortError(error)) throw error
+        // Treat mid-stream transport drops and heartbeat stalls as non-terminal
+        // disconnects so observeStream can reconcile via /active and resume.
+        if (isSSEStreamStaleError(error) || error instanceof TypeError) {
+          console.warn('[interactive-stage] Interactive display stream interrupted; reconnecting', error)
+          break
+        }
+        throw error
+      }
+      const { done, value } = chunk
       if (done) break
       if (!connectionEstablished) {
         connectionEstablished = true
@@ -455,6 +470,13 @@ export function createStoryStageStreamConsumer({
         }
         default:
           assertNever(event)
+      }
+      }
+    } finally {
+      try {
+        reader.releaseLock()
+      } catch {
+        // Reader lock may already be released on error or teardown.
       }
     }
     return {

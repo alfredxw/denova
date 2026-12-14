@@ -3,53 +3,28 @@ package automationapp
 import (
 	"context"
 	"log/slog"
+	"strings"
 
-	agentexecution "denova/internal/agents/execution"
-	agentrun "denova/internal/agents/run"
 	"denova/internal/automation"
 )
 
-// These fields are API projections only. The trigger store strips them from
-// new delivery records, so Agent execution has exactly one source of truth.
-func projectRunView(run automation.RunRecord, view agentexecution.OperationProjection) automation.RunRecord {
-	run.RuntimeCommandID = string(view.Receipt.CommandID)
-	run.RuntimeOperationID = string(view.Receipt.OperationID)
-	run.RuntimeReceiptCursor = uint64(view.Receipt.Cursor)
-	run.RuntimeRecoveryRequired = false
-	run.Error = ""
-	run.Summary = trimForTriggerSnippet(view.Content, 8*1024)
-	run.FinishedAt = view.FinishedAt
-	run.Status = string(view.Phase)
-	if view.Queued {
-		run.Status = "queued"
-	}
-	if view.Outcome != nil {
-		switch view.Outcome.Status {
-		case agentrun.OutcomeCompleted:
-			run.Status = automation.RunStatusSuccess
-		case agentrun.OutcomeAborted, agentrun.OutcomePreempted:
-			run.Status = automation.RunStatusAborted
-		case agentrun.OutcomeFailed:
-			run.Status = automation.RunStatusFailed
-			run.Error = view.Outcome.Reason
-		case agentrun.OutcomeSuspended:
-			run.Status = string(agentrun.RunPhaseSuspended)
-		}
-	}
-	return run
-}
-
 func (s *Service) projectRun(ctx context.Context, snap *automationWorkspaceSnapshot, task automation.Task, run automation.RunRecord) automation.RunRecord {
-	view, found, err := commandProjection(ctx, snap, task, run)
+	if run.Status == automation.RunStatusFailed && run.Error != "" && !run.FinishedAt.IsZero() {
+		return run
+	}
+	if s.host == nil || snap == nil || strings.TrimSpace(run.TurnID) == "" {
+		return run
+	}
+	view, found, err := s.host.ProjectConversationRun(ctx, snap.runtime, task, run)
 	if err == nil && found {
-		return projectRunView(run, view)
+		run.Status = view.Status
+		run.Summary = trimForTriggerSnippet(view.Summary, 8*1024)
+		run.Error = view.Error
+		run.FinishedAt = view.FinishedAt
+		return run
 	}
 	if err != nil {
 		slog.WarnContext(ctx, "[automation] Project Agent result unavailable", "run_id", run.ID, "err", err)
-	}
-	if run.DeliveryStatus != "" {
-		run.Status = run.DeliveryStatus
-		run.Error = ""
 	}
 	return run
 }
@@ -58,51 +33,71 @@ func (s *Service) projectTasks(tasks []automation.Task, err error) ([]automation
 	if err != nil {
 		return nil, err
 	}
-	// Catalog reads do not initialize an Agent until there is a run to project.
-	// Reuse both successful and failed lookups within this read only; a later
-	// refresh must observe a recovered runtime and newly committed outcomes.
 	type runtimeResult struct {
 		snapshot *automationWorkspaceSnapshot
 		err      error
 	}
-	runtimes := make(map[automation.ExecutionTarget]runtimeResult)
+	runtimes := make(map[string]runtimeResult)
 	for i := range tasks {
 		task := &tasks[i]
+		taskKey := automationTaskStoreID(*task)
+
+		s.deferredMu.Lock()
+		deferred, hasDeferred := s.deferred[taskKey]
+		s.deferredMu.Unlock()
+		if hasDeferred {
+			queued := deferred.run
+			queued.Status = automation.RunStatusQueued
+			queued.Workspace = task.Target.Workspace
+			task.RecentRuns = prependUniqueRun(task.RecentRuns, queued)
+			latest := queued
+			task.LastRun = &latest
+		}
+
 		if len(task.RecentRuns) == 0 && task.LastRun == nil {
 			continue
 		}
-		result, found := runtimes[task.Target]
+		pid := task.Target.ProjectID
+		result, found := runtimes[pid]
 		if !found {
-			runtime, err := s.host.RuntimeForTarget(context.Background(), task.Target)
-			result = runtimeResult{snapshot: snapshotFromRuntime(runtime), err: err}
-			runtimes[task.Target] = result
-			if err != nil {
-				slog.Warn("[automation] Project Agent runtime unavailable", "project_id", task.Target.ProjectID, "err", err)
+			runtime, runtimeErr := s.host.RuntimeForTarget(context.Background(), task.Target)
+			result = runtimeResult{snapshot: snapshotFromRuntime(runtime), err: runtimeErr}
+			runtimes[pid] = result
+			if runtimeErr != nil {
+				slog.Warn("[automation] Project Agent runtime unavailable", "project_id", pid, "err", runtimeErr)
 			}
 		}
 		if result.err != nil {
-			for j := range task.RecentRuns {
-				if task.RecentRuns[j].DeliveryStatus != "" {
-					task.RecentRuns[j].Status = task.RecentRuns[j].DeliveryStatus
-				}
-			}
-			if task.LastRun != nil && task.LastRun.DeliveryStatus != "" {
-				run := *task.LastRun
-				run.Status = run.DeliveryStatus
-				task.LastRun = &run
-			}
 			continue
 		}
 		snap := result.snapshot
 		for j := range task.RecentRuns {
+			if task.RecentRuns[j].Status == automation.RunStatusQueued && hasDeferred && task.RecentRuns[j].ID == deferred.run.ID {
+				continue
+			}
 			task.RecentRuns[j] = s.projectRun(context.Background(), snap, *task, task.RecentRuns[j])
 		}
-		if task.LastRun != nil {
-			run := s.projectRun(context.Background(), snap, *task, *task.LastRun)
-			task.LastRun = &run
+		if len(task.RecentRuns) > 0 {
+			latest := task.RecentRuns[0]
+			task.LastRun = &latest
 		}
 	}
 	return tasks, nil
+}
+
+func prependUniqueRun(runs []automation.RunRecord, head automation.RunRecord) []automation.RunRecord {
+	out := make([]automation.RunRecord, 0, len(runs)+1)
+	out = append(out, head)
+	for _, item := range runs {
+		if item.ID == head.ID {
+			continue
+		}
+		out = append(out, item)
+	}
+	if len(out) > automation.MaxRecentRuns {
+		out = out[:automation.MaxRecentRuns]
+	}
+	return out
 }
 
 func (s *Service) ActiveAutomationRuns() []automation.ActiveRun {

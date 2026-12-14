@@ -1,7 +1,11 @@
 package sse
 
 import (
+	"errors"
+	"io"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	novaApp "denova/internal/app"
 	apptask "denova/internal/app/task"
@@ -49,7 +53,7 @@ func TestWriteCoalescedTaskEventStreamFlushesBeforeSemanticBoundary(t *testing.T
 	last, err := writeCoalescedTaskEventStream(events, func(event apptask.Event) error {
 		written = append(written, event)
 		return nil
-	})
+	}, 0, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -58,5 +62,34 @@ func TestWriteCoalescedTaskEventStreamFlushesBeforeSemanticBoundary(t *testing.T
 	}
 	if len(written) != 2 || written[0].Cursor != 2 || written[0].Event.DataString("content") != "保留" || written[1].Event.Type != "done" {
 		t.Fatalf("written stream = %#v, want exact delta before done", written)
+	}
+}
+
+func TestWriteCoalescedTaskEventStreamEmitsHeartbeatAndExitsOnWriteFailure(t *testing.T) {
+	events := make(chan apptask.Event)
+	var beats atomic.Int32
+	done := make(chan error, 1)
+	go func() {
+		_, err := writeCoalescedTaskEventStream(events, func(apptask.Event) error {
+			return nil
+		}, 10*time.Millisecond, func() error {
+			if beats.Add(1) >= 2 {
+				return io.ErrClosedPipe
+			}
+			return nil
+		})
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, io.ErrClosedPipe) {
+			t.Fatalf("heartbeat failure err = %v, want %v", err, io.ErrClosedPipe)
+		}
+		if got := beats.Load(); got != 2 {
+			t.Fatalf("heartbeat count = %d, want 2", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("idle stream did not emit heartbeats or exit on write failure")
 	}
 }
