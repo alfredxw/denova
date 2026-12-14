@@ -7,61 +7,30 @@ import { Button } from '@/components/ui/button'
 import { closeMobilePanes } from '@/components/layout/mobile-pane-events'
 import { AgentChatActivitySidebar, type AgentChatActivitySidebarProps } from './AgentChatActivitySidebar'
 
-/** Grace period before a peek closes, so crossing the button's edge diagonally does not dismiss it. */
 const PEEK_CLOSE_DELAY_MS = 160
-/** Avoid mounting the full project tree when the pointer is only crossing the tab strip. */
 const PEEK_OPEN_DELAY_MS = 120
 
-interface AgentChatSidebarToggleProps {
-  visible: boolean
-  onToggle: () => void
-  tree: AgentChatActivitySidebarProps
-}
-
 /** A fixed desktop toggle with a transient overlay; only pinning changes persisted layout. */
-export function AgentChatSidebarToggle({ visible, onToggle, tree }: AgentChatSidebarToggleProps) {
+export function AgentChatSidebarToggle({ visible, onToggle, tree }: { visible: boolean; onToggle: () => void; tree: AgentChatActivitySidebarProps }) {
   const { t } = useTranslation()
   const [peeking, setPeeking] = useState(false)
   const openTimerRef = useRef<number | null>(null)
   const closeTimerRef = useRef<number | null>(null)
 
-  const cancelOpen = () => {
-    if (openTimerRef.current === null) return
-    window.clearTimeout(openTimerRef.current)
-    openTimerRef.current = null
-  }
-  const cancelClose = () => {
-    if (closeTimerRef.current === null) return
-    window.clearTimeout(closeTimerRef.current)
-    closeTimerRef.current = null
-  }
+  const clearTimer = (ref: { current: number | null }) => { if (ref.current !== null) { window.clearTimeout(ref.current); ref.current = null } }
+  const clearAll = () => { clearTimer(openTimerRef); clearTimer(closeTimerRef) }
   const schedulePeek = () => {
-    cancelClose()
-    if (visible || peeking || openTimerRef.current !== null) return
-    openTimerRef.current = window.setTimeout(() => {
-      openTimerRef.current = null
-      setPeeking(true)
-    }, PEEK_OPEN_DELAY_MS)
+    clearTimer(closeTimerRef)
+    if (!visible && !peeking && openTimerRef.current === null) {
+      openTimerRef.current = window.setTimeout(() => { openTimerRef.current = null; setPeeking(true) }, PEEK_OPEN_DELAY_MS)
+    }
   }
   const closePeek = () => {
-    cancelOpen()
-    cancelClose()
-    closeTimerRef.current = window.setTimeout(() => {
-      closeTimerRef.current = null
-      setPeeking(false)
-    }, PEEK_CLOSE_DELAY_MS)
-  }
-  const toggleSidebar = () => {
-    cancelOpen()
-    cancelClose()
-    setPeeking(false)
-    onToggle()
+    clearAll()
+    closeTimerRef.current = window.setTimeout(() => { closeTimerRef.current = null; setPeeking(false) }, PEEK_CLOSE_DELAY_MS)
   }
 
-  useEffect(() => () => {
-    cancelOpen()
-    cancelClose()
-  }, [])
+  useEffect(() => clearAll, [])
 
   return (
     <div
@@ -71,49 +40,21 @@ export function AgentChatSidebarToggle({ visible, onToggle, tree }: AgentChatSid
       onMouseLeave={closePeek}
       onFocusCapture={schedulePeek}
       onBlurCapture={closePeek}
-      onKeyDown={(event) => {
-        if (event.key === 'Escape') {
-          cancelOpen()
-          cancelClose()
-          setPeeking(false)
-        }
-      }}
+      onKeyDown={(e) => { if (e.key === 'Escape') { clearAll(); setPeeking(false) } }}
     >
-      <Button className="pointer-events-auto absolute left-2 top-1.5" type="button" variant="ghost" size="icon-xs" onClick={toggleSidebar}
-        aria-label={t(visible ? 'agentChat.sidebar.hide' : 'agentChat.sidebar.show')}
-        aria-pressed={visible}
-      >
+      <Button className="pointer-events-auto absolute left-2 top-1.5" type="button" variant="ghost" size="icon-xs" onClick={() => { clearAll(); setPeeking(false); onToggle() }} aria-label={t(visible ? 'agentChat.sidebar.hide' : 'agentChat.sidebar.show')} aria-pressed={visible}>
         <PanelLeft />
       </Button>
-
       <AnimatePresence>
         {peeking && !visible ? (
           <SidebarPeek>
             <AgentChatActivitySidebar
               {...tree}
-              onSelectProject={(project) => {
-                setPeeking(false)
-                tree.onSelectProject(project)
-              }}
-              onOpenActivity={(project, activity) => {
-                setPeeking(false)
-                tree.onOpenActivity(project, activity)
-                closeMobilePanes()
-              }}
-              onOpenSession={(project, session) => {
-                setPeeking(false)
-                tree.onOpenSession(project, session)
-                closeMobilePanes()
-              }}
-              onCreateSession={(project, customAgentId) => {
-                setPeeking(false)
-                tree.onCreateSession(project, customAgentId)
-                closeMobilePanes()
-              }}
-              onOpenHistory={(project) => {
-                setPeeking(false)
-                tree.onOpenHistory(project)
-              }}
+              onSelectProject={(project) => { setPeeking(false); tree.onSelectProject(project) }}
+              onOpenActivity={(project, activity) => { setPeeking(false); tree.onOpenActivity(project, activity); closeMobilePanes() }}
+              onOpenSession={(project, session) => { setPeeking(false); tree.onOpenSession(project, session); closeMobilePanes() }}
+              onCreateSession={(project, customAgentId) => { setPeeking(false); tree.onCreateSession(project, customAgentId); closeMobilePanes() }}
+              onOpenHistory={(project) => { setPeeking(false); tree.onOpenHistory(project) }}
             />
           </SidebarPeek>
         ) : null}
@@ -122,7 +63,6 @@ export function AgentChatSidebarToggle({ visible, onToggle, tree }: AgentChatSid
   )
 }
 
-/** Keep exiting previews inert while their visual exit finishes. */
 function SidebarPeek({ children }: { children: ReactNode }) {
   const present = useIsPresent()
   const reducedMotion = useReducedMotionConfig()

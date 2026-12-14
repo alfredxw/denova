@@ -2,10 +2,8 @@ import { jsonHeaders, requestJSON } from '@/lib/api-client/client'
 import { projectAPIPath } from '@/lib/api-client/project-scope'
 import type { TerminalCommandProfile } from '../types'
 
-/** Backend snapshot of one live terminal session. */
 export interface TerminalSessionInfo {
   id: string
-  /** Stable workbench tab that owns this process. */
   owner_tab_id: string
   profile_id: string
   title: string
@@ -21,7 +19,6 @@ export interface TerminalSessionInfo {
   exited: boolean
   exit_code: number
   exit_error?: string
-  /** Attach token for the WebSocket handshake; only handed out over authenticated endpoints. */
   token: string
 }
 
@@ -36,7 +33,6 @@ export interface TerminalRuntimeStatus {
 }
 
 export interface CreateTerminalSessionRequest {
-  /** Stable tab identity used by the backend to make creation idempotent. */
   owner_tab_id: string
   profile_id: string
   title?: string
@@ -44,25 +40,14 @@ export interface CreateTerminalSessionRequest {
   rows: number
 }
 
-export async function getTerminalRuntimeStatus(): Promise<TerminalRuntimeStatus> {
-  return requestJSON<TerminalRuntimeStatus>('/api/terminal/sessions')
-}
+export const getTerminalRuntimeStatus = () => requestJSON<TerminalRuntimeStatus>('/api/terminal/sessions')
 
-export async function createTerminalSession(projectId: string, request: CreateTerminalSessionRequest): Promise<TerminalSessionInfo> {
-  return requestJSON<TerminalSessionInfo>(projectAPIPath(projectId, 'terminal/sessions'), {
-    method: 'POST',
-    headers: jsonHeaders,
-    body: JSON.stringify(request),
-  })
-}
+export const createTerminalSession = (projectId: string, request: CreateTerminalSessionRequest) =>
+  requestJSON<TerminalSessionInfo>(projectAPIPath(projectId, 'terminal/sessions'), { method: 'POST', headers: jsonHeaders, body: JSON.stringify(request) })
 
-export async function closeTerminalSession(id: string): Promise<void> {
-  await requestJSON(`/api/terminal/sessions/${encodeURIComponent(id)}`, {
-    method: 'DELETE',
-  })
-}
+export const closeTerminalSession = (id: string): Promise<void> =>
+  requestJSON(`/api/terminal/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' }).then(() => undefined)
 
-/** Build the attach WebSocket URL, following the page protocol so HTTPS deployments use wss. */
 export function terminalAttachURL(id: string, token: string): string {
   const origin = window.denovaDesktop?.backendOrigin || window.location.origin
   return `${origin.replace(/^http/, 'ws')}/api/terminal/sessions/${encodeURIComponent(id)}/attach?token=${encodeURIComponent(token)}`

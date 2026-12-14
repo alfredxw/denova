@@ -11,7 +11,7 @@ import { InlineErrorNotice } from '@/components/common/inline-error-notice'
 import type { AgentChatProject, AgentChatSession } from './api'
 import { AgentChatSidebarProject, projectSortableID, type AgentChatSidebarProjectDragData } from './AgentChatSidebarProject'
 import type { AgentChatSidebarActivity } from './sidebar-activity'
-import { AGENT_CHAT_SIDEBAR_SORT_MODES, useAgentChatSidebarPreferences, type AgentChatSidebarSortMode } from './sidebar-preferences'
+import { AGENT_CHAT_SIDEBAR_SORT_MODES, useAgentChatSidebarPreferences } from './sidebar-preferences'
 
 export interface AgentChatActivitySidebarProps {
   projects: AgentChatProject[]
@@ -34,43 +34,19 @@ export interface AgentChatActivitySidebarProps {
 }
 
 /** Project navigation with live work, bounded recent conversations, and durable history access. */
-export function AgentChatActivitySidebar({
-  projects,
-  activitiesByProject,
-  loading,
-  error,
-  activeProjectId,
-  onSelectProject,
-  onOpenActivity,
-  onOpenSession,
-  onRenameSession,
-  onDeleteSession,
-  onCreateSession,
-  onOpenHistory,
-  onAddProject,
-  projectDirectoryBusy,
-  onRenameProject,
-  onRelinkProject,
-  onArchiveProject,
-}: AgentChatActivitySidebarProps) {
+export function AgentChatActivitySidebar(props: AgentChatActivitySidebarProps) {
+  const { projects, activitiesByProject, loading, error, activeProjectId, onSelectProject, onOpenActivity, onOpenSession, onRenameSession, onDeleteSession, onCreateSession, onOpenHistory, onAddProject, projectDirectoryBusy, onRenameProject, onRelinkProject, onArchiveProject } = props
   const { t } = useTranslation()
   const preferences = useAgentChatSidebarPreferences(projects)
   const sensors = useSensors(
-    useSensor(MouseSensor, {
-      activationConstraint: { delay: 180, tolerance: 5 },
-    }),
-    useSensor(TouchSensor, {
-      activationConstraint: { delay: 250, tolerance: 8 },
-    }),
-    useSensor(KeyboardSensor, {
-      coordinateGetter: sortableKeyboardCoordinates,
-    }),
+    useSensor(MouseSensor, { activationConstraint: { delay: 180, tolerance: 5 } }),
+    useSensor(TouchSensor, { activationConstraint: { delay: 250, tolerance: 8 } }),
+    useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
   )
   const handleDragEnd = (event: DragEndEvent) => {
     const active = event.active.data.current as AgentChatSidebarProjectDragData | undefined
     const over = event.over?.data.current as AgentChatSidebarProjectDragData | undefined
-    if (!active || !over || active.kind !== 'project' || over.kind !== 'project') return
-    preferences.moveProject(active.projectID, over.projectID)
+    if (active?.kind === 'project' && over?.kind === 'project') preferences.moveProject(active.projectID, over.projectID)
   }
 
   return (
@@ -79,29 +55,27 @@ export function AgentChatActivitySidebar({
         <span className="min-w-0 flex-1 truncate text-[10px] font-medium uppercase tracking-wide text-[var(--nova-text-faint)]">
           {t('agentChat.sidebar.projects')}
         </span>
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon-xs"
-          className="shrink-0"
-          disabled={projectDirectoryBusy}
-          onClick={onAddProject}
-          aria-label={t('agentChat.project.add')}
-        >
+        <Button type="button" variant="ghost" size="icon-xs" className="shrink-0" disabled={projectDirectoryBusy} onClick={onAddProject} aria-label={t('agentChat.project.add')}>
           {projectDirectoryBusy ? <Loader2 className="animate-spin" /> : <Plus />}
         </Button>
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon-xs"
-          className="shrink-0"
-          onClick={() => onOpenHistory()}
-          aria-label={t('agentChat.history.open')}
-        >
+        <Button type="button" variant="ghost" size="icon-xs" className="shrink-0" onClick={() => onOpenHistory()} aria-label={t('agentChat.history.open')}>
           <Clock3 />
         </Button>
-        <SidebarSortMenu sortMode={preferences.sortMode} onSortModeChange={preferences.setSortMode} />
-
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <Button type="button" variant="ghost" size="icon-xs" className="shrink-0" aria-label={t('agentChat.sidebar.sort.label', { mode: t(`agentChat.sidebar.sort.${preferences.sortMode}`) })}>
+              <ArrowDownUp />
+            </Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end" className="min-w-40">
+            {AGENT_CHAT_SIDEBAR_SORT_MODES.map((mode) => (
+              <DropdownMenuItem key={mode} onSelect={() => preferences.setSortMode(mode)} aria-current={mode === preferences.sortMode ? 'true' : undefined}>
+                <Check className={mode === preferences.sortMode ? '' : 'opacity-0'} />
+                {t(`agentChat.sidebar.sort.${mode}`)}
+              </DropdownMenuItem>
+            ))}
+          </DropdownMenuContent>
+        </DropdownMenu>
       </div>
 
       <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={handleDragEnd}>
@@ -112,51 +86,33 @@ export function AgentChatActivitySidebar({
           ) : projects.length === 0 ? (
             <p className="px-2 py-3 text-[11px] leading-5 text-[var(--nova-text-faint)]">{t('agentChat.sidebar.noProjects')}</p>
           ) : (
-            <>
-              <SortableContext items={preferences.orderedProjects.map((project) => projectSortableID(project.id))} strategy={verticalListSortingStrategy}>
-                {preferences.orderedProjects.map((project) => (
-                  <ExpandableProject
-                    deferContent={projects.length > 30}
-                    key={project.id}
-                    project={project}
-                    activeProjectId={activeProjectId}
-                    manualSorting={preferences.sortMode === 'manual'}
-                    pinned={preferences.isProjectPinned(project.id)}
-                    activities={activitiesByProject.get(project.id) ?? []}
-                    onToggle={() => {
-                      if (project.id === activeProjectId) { onSelectProject(project); return }
-                      // Paint the row expansion before mounting the destination workspace.
-                      startTransition(() => {
-                        preferences.recordProjectOpened(project.id)
-                        onSelectProject(project)
-                      })
-                    }}
-                    onCreateSession={(customAgentId) => {
-                      preferences.recordProjectOpened(project.id)
-                      onCreateSession(project, customAgentId)
-                      closeMobilePanes()
-                    }}
-                    onTogglePinned={() => preferences.toggleProjectPinned(project.id)}
-                    onRename={() => onRenameProject(project)}
-                    onRelink={() => onRelinkProject(project)}
-                    onArchive={() => onArchiveProject(project)}
-                    onOpenHistory={() => onOpenHistory(project)}
-                    onOpenSession={(session) => {
-                      preferences.recordProjectOpened(project.id)
-                      onOpenSession(project, session)
-                      closeMobilePanes()
-                    }}
-                    onRenameSession={(session) => onRenameSession(project, session)}
-                    onDeleteSession={(session) => onDeleteSession(project, session)}
-                    onOpenActivity={(activity) => {
-                      preferences.recordProjectOpened(project.id)
-                      onOpenActivity(project, activity)
-                      closeMobilePanes()
-                    }}
-                  />
-                ))}
-              </SortableContext>
-            </>
+            <SortableContext items={preferences.orderedProjects.map((p) => projectSortableID(p.id))} strategy={verticalListSortingStrategy}>
+              {preferences.orderedProjects.map((project) => (
+                <ExpandableProject
+                  key={project.id}
+                  deferContent={projects.length > 30}
+                  project={project}
+                  activeProjectId={activeProjectId}
+                  manualSorting={preferences.sortMode === 'manual'}
+                  pinned={preferences.isProjectPinned(project.id)}
+                  activities={activitiesByProject.get(project.id) ?? []}
+                  onToggle={() => {
+                    if (project.id === activeProjectId) { onSelectProject(project); return }
+                    startTransition(() => { preferences.recordProjectOpened(project.id); onSelectProject(project) })
+                  }}
+                  onCreateSession={(customAgentId) => { preferences.recordProjectOpened(project.id); onCreateSession(project, customAgentId); closeMobilePanes() }}
+                  onTogglePinned={() => preferences.toggleProjectPinned(project.id)}
+                  onRename={() => onRenameProject(project)}
+                  onRelink={() => onRelinkProject(project)}
+                  onArchive={() => onArchiveProject(project)}
+                  onOpenHistory={() => onOpenHistory(project)}
+                  onOpenSession={(session) => { preferences.recordProjectOpened(project.id); onOpenSession(project, session); closeMobilePanes() }}
+                  onRenameSession={(session) => onRenameSession(project, session)}
+                  onDeleteSession={(session) => onDeleteSession(project, session)}
+                  onOpenActivity={(activity) => { preferences.recordProjectOpened(project.id); onOpenActivity(project, activity); closeMobilePanes() }}
+                />
+              ))}
+            </SortableContext>
           )}
         </div>
       </DndContext>
@@ -165,48 +121,13 @@ export function AgentChatActivitySidebar({
 }
 
 /** Keep expansion local so toggling one row does not render the entire Project tree. */
-function ExpandableProject({ activeProjectId, onToggle, ...props }: Omit<ComponentProps<typeof AgentChatSidebarProject>, 'active' | 'expanded'> & {
-  activeProjectId: string
-}) {
+function ExpandableProject({ activeProjectId, onToggle, ...props }: Omit<ComponentProps<typeof AgentChatSidebarProject>, 'active' | 'expanded'> & { activeProjectId: string }) {
   const active = props.project.id === activeProjectId
   const [expanded, setExpanded] = useState(active)
   const rowTogglePending = useRef(false)
   useLayoutEffect(() => {
-    // External navigation reveals its destination; a row click keeps its explicit toggle.
     if (active && !rowTogglePending.current) setExpanded(true)
     rowTogglePending.current = false
   }, [active, activeProjectId])
-  return <AgentChatSidebarProject {...props} active={active} expanded={expanded} onToggle={() => {
-    rowTogglePending.current = !active
-    setExpanded(current => !current)
-    onToggle()
-  }} />
-}
-
-function SidebarSortMenu({ sortMode, onSortModeChange }: { sortMode: AgentChatSidebarSortMode; onSortModeChange: (mode: AgentChatSidebarSortMode) => void }) {
-  const { t } = useTranslation()
-  const label = t(`agentChat.sidebar.sort.${sortMode}`)
-  return (
-    <DropdownMenu>
-      <DropdownMenuTrigger asChild>
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon-xs"
-          className="shrink-0"
-          aria-label={t('agentChat.sidebar.sort.label', { mode: label })}
-        >
-          <ArrowDownUp />
-        </Button>
-      </DropdownMenuTrigger>
-      <DropdownMenuContent align="end" className="min-w-40">
-        {AGENT_CHAT_SIDEBAR_SORT_MODES.map((mode) => (
-          <DropdownMenuItem key={mode} onSelect={() => onSortModeChange(mode)} aria-current={mode === sortMode ? 'true' : undefined}>
-            <Check className={mode === sortMode ? '' : 'opacity-0'} />
-            {t(`agentChat.sidebar.sort.${mode}`)}
-          </DropdownMenuItem>
-        ))}
-      </DropdownMenuContent>
-    </DropdownMenu>
-  )
+  return <AgentChatSidebarProject {...props} active={active} expanded={expanded} onToggle={() => { rowTogglePending.current = !active; setExpanded((c) => !c); onToggle() }} />
 }

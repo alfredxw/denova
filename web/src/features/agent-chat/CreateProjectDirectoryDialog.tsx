@@ -19,11 +19,7 @@ import { writeAgentChatActiveSession } from './session-preferences'
 
 /** Extension creation adds a neutral scaffold to an ordinary Project. */
 export function CreateProjectDirectoryDialog({ open, onOpenChange, extension = false, initialKind = 'plugin' }: {
-  open: boolean
-  onOpenChange: (open: boolean) => void
-  extension?: boolean
-  /** Seeds a new extension form; category entry points mount a fresh dialog. */
-  initialKind?: PackageKind
+  open: boolean; onOpenChange: (open: boolean) => void; extension?: boolean; initialKind?: PackageKind
 }) {
   const { t } = useTranslation()
   const queryClient = useQueryClient()
@@ -34,28 +30,28 @@ export function CreateProjectDirectoryDialog({ open, onOpenChange, extension = f
   const [instruction, setInstruction] = useState('')
   const [busy, setBusy] = useState(false)
   const created = useRef<{ id: string; hasGuide: boolean; sessionId?: string } | null>(null)
+  const locked = busy || Boolean(created.current)
+
   useEffect(() => {
     if (open) return
     created.current = null
-    setName(''); setParent(''); setPackageId(''); setInstruction('')
-    setKind(initialKind)
+    setName(''); setParent(''); setPackageId(''); setInstruction(''); setKind(initialKind)
   }, [open, initialKind])
+
   const create = async () => {
     setBusy(true)
     try {
       let project = created.current
       if (!project) {
         const record = await requestJSON<{ id: string }>('/api/agent-chat/projects/directory', {
-          method: 'POST', headers: jsonHeaders,
-          body: JSON.stringify({ name: name.trim(), parent_directory: parent.trim() }),
+          method: 'POST', headers: jsonHeaders, body: JSON.stringify({ name: name.trim(), parent_directory: parent.trim() }),
         })
         project = { id: record.id, hasGuide: false }
         created.current = project
         if (extension) {
           try {
             await management('/development', 'POST', {
-              kind, projectId: project.id,
-              relativePath: '.', id: packageId.trim() || `extension.${randomUUID()}`,
+              kind, projectId: project.id, relativePath: '.', id: packageId.trim() || `extension.${randomUUID()}`,
               name: { 'zh-CN': name.trim(), 'en-US': name.trim() },
             })
             project.hasGuide = true
@@ -66,8 +62,7 @@ export function CreateProjectDirectoryDialog({ open, onOpenChange, extension = f
         }
       }
       if (!project.sessionId) {
-        const session = await createAgentChatSession(project.id, extension ? t('platform.developConversation', { name: name.trim() }) : '')
-        project.sessionId = session.id
+        project.sessionId = (await createAgentChatSession(project.id, extension ? t('platform.developConversation', { name: name.trim() }) : '')).id
       }
       await queryClient.invalidateQueries({ queryKey: ['platform'] })
       notifyAgentChatProjectUpdated(project.id)
@@ -81,8 +76,9 @@ export function CreateProjectDirectoryDialog({ open, onOpenChange, extension = f
     } catch (error) { toast.error(platformError(error)) }
     finally { setBusy(false) }
   }
+
   return (
-    <Dialog open={open} onOpenChange={next => { if (!busy) onOpenChange(next) }}>
+    <Dialog open={open} onOpenChange={(next) => { if (!busy) onOpenChange(next) }}>
       <DialogContent className="max-h-[85dvh] overflow-y-auto sm:max-w-lg">
         <DialogHeader>
           <DialogTitle>{t(extension ? 'platform.createExtension' : 'platform.createDirectory')}</DialogTitle>
@@ -91,42 +87,45 @@ export function CreateProjectDirectoryDialog({ open, onOpenChange, extension = f
         <FieldGroup>
           <Field>
             <FieldLabel htmlFor="new-project-name">{t(extension ? 'platform.extensionName' : 'platform.projectName')}</FieldLabel>
-            <Input id="new-project-name" autoFocus value={name} disabled={busy || !!created.current} onChange={event => setName(event.target.value)} />
+            <Input id="new-project-name" autoFocus value={name} disabled={locked} onChange={(e) => setName(e.target.value)} />
           </Field>
-          {extension && <>
-            <Field data-disabled={busy || !!created.current}>
-              <FieldTitle id="new-extension-kind-label">{t('platform.extensionType')}</FieldTitle>
-              <ToggleGroup type="single" variant="outline" size="lg" className="w-full" aria-labelledby="new-extension-kind-label"
-                value={kind} onValueChange={value => { if (value === 'plugin' || value === 'game') setKind(value) }} disabled={busy || !!created.current}>
-                <ToggleGroupItem value="plugin" className="min-w-0 flex-1" title={t('platform.developPlugin')}><Puzzle data-icon="inline-start" />{t('platform.type.plugin')}</ToggleGroupItem>
-                <ToggleGroupItem value="game" className="min-w-0 flex-1" title={t('platform.developGame')}><Gamepad2 data-icon="inline-start" />{t('platform.type.game')}</ToggleGroupItem>
-              </ToggleGroup>
-            </Field>
-            <Field>
-              <FieldLabel htmlFor="new-extension-instruction">{t('platform.idea')}</FieldLabel>
-              <Textarea id="new-extension-instruction" value={instruction} maxLength={16000} disabled={busy} placeholder={t('platform.ideaPlaceholder')} onChange={event => setInstruction(event.target.value)} />
-            </Field>
-          </>}
+          {extension ? (
+            <>
+              <Field data-disabled={locked}>
+                <FieldTitle id="new-extension-kind-label">{t('platform.extensionType')}</FieldTitle>
+                <ToggleGroup type="single" variant="outline" size="lg" className="w-full" aria-labelledby="new-extension-kind-label" value={kind} onValueChange={(v) => { if (v === 'plugin' || v === 'game') setKind(v) }} disabled={locked}>
+                  <ToggleGroupItem value="plugin" className="min-w-0 flex-1" title={t('platform.developPlugin')}><Puzzle data-icon="inline-start" />{t('platform.type.plugin')}</ToggleGroupItem>
+                  <ToggleGroupItem value="game" className="min-w-0 flex-1" title={t('platform.developGame')}><Gamepad2 data-icon="inline-start" />{t('platform.type.game')}</ToggleGroupItem>
+                </ToggleGroup>
+              </Field>
+              <Field>
+                <FieldLabel htmlFor="new-extension-instruction">{t('platform.idea')}</FieldLabel>
+                <Textarea id="new-extension-instruction" value={instruction} maxLength={16000} disabled={busy} placeholder={t('platform.ideaPlaceholder')} onChange={(e) => setInstruction(e.target.value)} />
+              </Field>
+            </>
+          ) : null}
           <details open={!extension}>
             <summary className="cursor-pointer text-sm text-muted-foreground">{t('platform.advancedDevelopment')}</summary>
-          <FieldGroup className="mt-3">
-          {extension && <Field>
-            <FieldLabel htmlFor="new-project-package">{t('platform.packageId')}</FieldLabel>
-            <Input id="new-project-package" value={packageId} placeholder={t('platform.automaticId')} disabled={busy || !!created.current} onChange={event => setPackageId(event.target.value)} />
-          </Field>}
-          <details>
-            <summary className="cursor-pointer text-sm text-muted-foreground">{t('platform.directoryLocation')}</summary>
-            <Field className="mt-3">
-              <FieldLabel htmlFor="new-project-parent">{t('platform.parentDirectory')}</FieldLabel>
-              <Input id="new-project-parent" value={parent} placeholder={t('platform.managedDirectory')} disabled={busy || !!created.current} onChange={event => setParent(event.target.value)} />
-            </Field>
-          </details>
-          </FieldGroup>
+            <FieldGroup className="mt-3">
+              {extension ? (
+                <Field>
+                  <FieldLabel htmlFor="new-project-package">{t('platform.packageId')}</FieldLabel>
+                  <Input id="new-project-package" value={packageId} placeholder={t('platform.automaticId')} disabled={locked} onChange={(e) => setPackageId(e.target.value)} />
+                </Field>
+              ) : null}
+              <details>
+                <summary className="cursor-pointer text-sm text-muted-foreground">{t('platform.directoryLocation')}</summary>
+                <Field className="mt-3">
+                  <FieldLabel htmlFor="new-project-parent">{t('platform.parentDirectory')}</FieldLabel>
+                  <Input id="new-project-parent" value={parent} placeholder={t('platform.managedDirectory')} disabled={locked} onChange={(e) => setParent(e.target.value)} />
+                </Field>
+              </details>
+            </FieldGroup>
           </details>
         </FieldGroup>
         <DialogFooter>
           <Button variant="outline" disabled={busy} onClick={() => onOpenChange(false)}>{t('common.cancel')}</Button>
-          <Button disabled={busy || !name.trim()} onClick={() => void create()}>{t('platform.createAndDevelop')}</Button>
+          <Button disabled={busy || !name.trim()} onClick={() => { void create() }}>{t('platform.createAndDevelop')}</Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>

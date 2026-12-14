@@ -12,7 +12,7 @@ const StableSearchPanel = memo(SearchPanel)
 const StableChapterOutline = memo(ChapterOutline)
 const StableWritingProjectExplorer = memo(WritingProjectExplorer)
 
-interface WritingSidebarProps {
+export interface WritingSidebarProps {
   sidebarView: 'outline' | 'files' | 'search'
   loading: boolean
   projectId: string
@@ -56,54 +56,11 @@ interface WritingSidebarProps {
   onRefreshWorkspace: () => void | Promise<void>
 }
 
-export const WritingSidebar = memo(function WritingSidebar({
-  sidebarView,
-  loading,
-  projectId,
-  workspace,
-  tree,
-  chapters,
-  structure,
-  manuscript,
-  summaryAvailable,
-  ideas,
-  outline,
-  chapterPlans,
-  selectedFile,
-  loreTabActive,
-  revealRequest,
-  searchQueryIntent,
-  projectExplorerRefreshSignal,
-  onSetSidebarView,
-  onSelectOutlineFile,
-  onOpenLoreTab,
-  onOpenInReference,
-  onReferenceFile,
-  onRevealFile,
-  onRenameItem,
-  onDeleteItem,
-  onInsertManuscriptItem,
-  onDeleteManuscriptItem,
-  onRenumberChapters,
-  onExportTxt,
-  manuscriptRenames,
-  onRequestBookSettingCreate,
-  onSetChapterConfirmed,
-  onSelectSearchResult,
-  onBeforeReplace,
-  onChangeStructure,
-  onExternalContentChange,
-  onSelectFile,
-  onCreateItem,
-  onCopyItem,
-  onMoveItem,
-  onRefreshWorkspace,
-}: WritingSidebarProps) {
+export const WritingSidebar = memo(function WritingSidebar(props: WritingSidebarProps) {
+  const { sidebarView, loading, projectId, workspace, tree, summaryAvailable, selectedFile, onSetSidebarView } = props
   const { t } = useTranslation()
   const showLoading = Boolean(workspace) && (
-    sidebarView === 'files'
-      ? !projectId
-      : sidebarView === 'outline' && loading && tree.length === 0 && !summaryAvailable
+    sidebarView === 'files' ? !projectId : sidebarView === 'outline' && loading && tree.length === 0 && !summaryAvailable
   )
 
   return (
@@ -111,12 +68,7 @@ export const WritingSidebar = memo(function WritingSidebar({
       <div data-slot="writing-sidebar-view-switcher" className="px-3 pt-2">
         <div className="grid grid-cols-3 gap-1">
           {(['outline', 'files', 'search'] as const).map((view) => (
-            <button
-              key={view}
-              type="button"
-              onClick={() => onSetSidebarView(view)}
-              className={`nova-nav-item h-7 min-w-0 truncate whitespace-nowrap px-1 text-[11px] ${sidebarView === view ? 'is-active' : 'bg-[var(--nova-surface-2)]'}`}
-            >
+            <button key={view} type="button" onClick={() => onSetSidebarView(view)} className={`nova-nav-item h-7 min-w-0 truncate whitespace-nowrap px-1 text-[11px] ${sidebarView === view ? 'is-active' : 'bg-[var(--nova-surface-2)]'}`}>
               {t(`router.${view}`)}
             </button>
           ))}
@@ -127,68 +79,38 @@ export const WritingSidebar = memo(function WritingSidebar({
           <LoadingState label={t('router.loading')} variant="panel" className="h-full min-h-0" />
         ) : sidebarView === 'outline' ? (
           <StableChapterOutline
-            projectId={projectId}
-            workspace={workspace}
-            tree={tree}
-            chapters={chapters}
-            structure={structure}
-            manuscript={manuscript}
-            ideas={ideas}
-            outline={outline}
-            chapterPlans={chapterPlans}
-            selectedFile={selectedFile}
-            loreTabActive={loreTabActive}
-            revealRequest={revealRequest}
-            onSelectFile={async (path) => { const accepted = await onSelectOutlineFile(path); if (accepted !== false) { showMobileWritingView('editor'); closeMobilePanes() } }}
-            onOpenLoreTab={async () => { const accepted = await onOpenLoreTab(); if (accepted) { showMobileWritingView('editor'); closeMobilePanes() } return accepted }}
-            onOpenInReference={onOpenInReference ? (path) => { onOpenInReference(path); closeMobilePanes() } : undefined}
-            onReferenceFile={onReferenceFile}
-            onRevealFile={onRevealFile}
-            onRenameItem={onRenameItem}
-            onDeleteItem={onDeleteItem}
-            onDeleteManuscriptItem={onDeleteManuscriptItem}
-            onCopyItem={onCopyItem}
-            onCreateItem={onCreateItem}
-            onInsertManuscriptItem={onInsertManuscriptItem}
-            onRenumberChapters={onRenumberChapters}
-            onExportTxt={onExportTxt}
-            manuscriptRenames={manuscriptRenames}
-            onChangeStructure={onChangeStructure}
-            onRequestBookSettingCreate={onRequestBookSettingCreate}
-            onSetChapterConfirmed={onSetChapterConfirmed}
+            projectId={projectId} workspace={workspace} tree={tree} chapters={props.chapters} structure={props.structure}
+            manuscript={props.manuscript} ideas={props.ideas} outline={props.outline} chapterPlans={props.chapterPlans}
+            selectedFile={selectedFile} loreTabActive={props.loreTabActive} revealRequest={props.revealRequest}
+            onSelectFile={async (path) => { if ((await props.onSelectOutlineFile(path)) !== false) { showMobileWritingView('editor'); closeMobilePanes() } }}
+            onOpenLoreTab={async () => { const ok = await props.onOpenLoreTab(); if (ok) { showMobileWritingView('editor'); closeMobilePanes() } return ok }}
+            onOpenInReference={props.onOpenInReference ? (path) => { props.onOpenInReference!(path); closeMobilePanes() } : undefined}
+            onReferenceFile={props.onReferenceFile} onRevealFile={props.onRevealFile} onRenameItem={props.onRenameItem}
+            onDeleteItem={props.onDeleteItem} onDeleteManuscriptItem={props.onDeleteManuscriptItem} onCopyItem={props.onCopyItem}
+            onCreateItem={props.onCreateItem} onInsertManuscriptItem={props.onInsertManuscriptItem}
+            onRenumberChapters={props.onRenumberChapters} onExportTxt={props.onExportTxt} manuscriptRenames={props.manuscriptRenames}
+            onChangeStructure={props.onChangeStructure} onRequestBookSettingCreate={props.onRequestBookSettingCreate}
+            onSetChapterConfirmed={props.onSetChapterConfirmed}
           />
-        ) : (
-          <div className="h-full min-h-0">
-            {sidebarView === 'search' ? (
-              <div className="h-full overflow-y-auto p-2">
-                <StableSearchPanel
-                  projectId={projectId}
-                  initialQueryIntent={searchQueryIntent}
-                  onSelectResult={(result, query) => { onSelectSearchResult(result, query); showMobileWritingView('editor'); closeMobilePanes() }}
-                  onBeforeReplace={onBeforeReplace}
-                  onWorkspaceChanged={onExternalContentChange}
-                />
-              </div>
-            ) : !projectId ? (
-              <LoadingState label={t('router.loading')} variant="panel" className="h-full min-h-0" />
-            ) : (
-              <StableWritingProjectExplorer
-                key={projectId}
-                projectId={projectId}
-                workspace={workspace}
-                selectedPath={selectedFile}
-                structureRefreshSignal={projectExplorerRefreshSignal}
-                onSelectFile={async (path) => { const accepted = await onSelectFile(path); if (accepted !== false) { showMobileWritingView('editor'); closeMobilePanes() } return accepted }}
-                onReferenceFile={onReferenceFile}
-                onCreateItem={onCreateItem}
-                onDeleteItem={onDeleteItem}
-                onRenameItem={onRenameItem}
-                onCopyItem={onCopyItem}
-                onMoveItem={onMoveItem}
-                onRefreshWorkspace={onRefreshWorkspace}
-              />
-            )}
+        ) : sidebarView === 'search' ? (
+          <div className="h-full overflow-y-auto p-2">
+            <StableSearchPanel
+              projectId={projectId} initialQueryIntent={props.searchQueryIntent}
+              onSelectResult={(result, query) => { props.onSelectSearchResult(result, query); showMobileWritingView('editor'); closeMobilePanes() }}
+              onBeforeReplace={props.onBeforeReplace} onWorkspaceChanged={props.onExternalContentChange}
+            />
           </div>
+        ) : !projectId ? (
+          <LoadingState label={t('router.loading')} variant="panel" className="h-full min-h-0" />
+        ) : (
+          <StableWritingProjectExplorer
+            key={projectId} projectId={projectId} workspace={workspace} selectedPath={selectedFile}
+            structureRefreshSignal={props.projectExplorerRefreshSignal}
+            onSelectFile={async (path) => { const ok = await props.onSelectFile(path); if (ok !== false) { showMobileWritingView('editor'); closeMobilePanes() } return ok }}
+            onReferenceFile={props.onReferenceFile} onCreateItem={props.onCreateItem} onDeleteItem={props.onDeleteItem}
+            onRenameItem={props.onRenameItem} onCopyItem={props.onCopyItem} onMoveItem={props.onMoveItem}
+            onRefreshWorkspace={props.onRefreshWorkspace}
+          />
         )}
       </div>
     </section>

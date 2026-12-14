@@ -2,7 +2,6 @@ import { isPluginPageRoute, type PluginPageRoute } from '@/stores/workspace-stor
 import type { ReactNode } from 'react'
 
 export type ActivityItemID = PluginPageRoute | 'writing' | 'story' | 'market' | 'lore' | 'teller' | 'versions' | 'books' | 'agentchat' | 'skills' | 'agents' | 'automations' | 'trajectory' | 'statistics'
-export type ActivityOrderScope = 'workspace'
 
 export interface ActivityItem {
   id: ActivityItemID
@@ -12,105 +11,72 @@ export interface ActivityItem {
   icon: ReactNode
 }
 
-const ACTIVITY_ORDER_STORAGE_KEY = 'nova.activity.order.workspace.v1'
-const ACTIVITY_HIDDEN_STORAGE_KEY = 'nova.activity.hidden.workspace.v1'
-const DEFAULT_ACTIVITY_ORDER: ActivityItemID[] = ['writing', 'story', 'agentchat', 'trajectory', 'lore', 'teller', 'versions', 'books', 'skills', 'agents', 'automations', 'statistics', 'market']
+const ORDER_KEY = 'nova.activity.order.workspace.v1'
+const HIDDEN_KEY = 'nova.activity.hidden.workspace.v1'
+export const DEFAULT_ACTIVITY_ORDER: ActivityItemID[] = [
+  'writing', 'story', 'agentchat', 'trajectory', 'lore', 'teller', 'versions', 'books', 'skills', 'agents', 'automations', 'statistics', 'market',
+]
 
-export function sortActivityItems(items: ActivityItem[], order: ActivityItemID[], defaultOrder: ActivityItemID[]) {
-  // New creation pages sit beside writing and games. Once reordered by the
-  // user, their saved position takes precedence just like built-in items.
-  const pageIDs = items.map(item => item.id).filter(isPluginPageRoute)
-  const defaults = [...defaultOrder]
-  defaults.splice(defaults.indexOf('story') + 1, 0, ...pageIDs)
-  const effectiveOrder = insertMissingActivityItems(order, defaults)
-  const orderIndex = new Map<ActivityItemID, number>()
-  effectiveOrder.forEach((id, index) => orderIndex.set(id, index))
-  const defaultIndex = new Map<ActivityItemID, number>()
-  defaultOrder.forEach((id, index) => defaultIndex.set(id, index))
-  return [...items].sort((a, b) => {
-    const aIndex = orderIndex.get(a.id) ?? defaultOrder.length + (defaultIndex.get(a.id) ?? 0)
-    const bIndex = orderIndex.get(b.id) ?? defaultOrder.length + (defaultIndex.get(b.id) ?? 0)
-    return aIndex - bIndex
-  })
+export const isActivityItemID = (value: string): value is ActivityItemID =>
+  isPluginPageRoute(value) || DEFAULT_ACTIVITY_ORDER.includes(value as ActivityItemID)
+
+export function sortActivityItems(items: ActivityItem[], order: ActivityItemID[]) {
+  const defaults = [...DEFAULT_ACTIVITY_ORDER]
+  defaults.splice(defaults.indexOf('story') + 1, 0, ...items.map((item) => item.id).filter(isPluginPageRoute))
+  const effective = insertMissing(order, defaults)
+  const rank = new Map(effective.map((id, i) => [id, i]))
+  const fallback = new Map(DEFAULT_ACTIVITY_ORDER.map((id, i) => [id, i]))
+  return [...items].sort((a, b) => (rank.get(a.id) ?? DEFAULT_ACTIVITY_ORDER.length + (fallback.get(a.id) ?? 0)) - (rank.get(b.id) ?? DEFAULT_ACTIVITY_ORDER.length + (fallback.get(b.id) ?? 0)))
 }
 
-export function mergeVisibleActivityOrder(visibleIDs: ActivityItemID[], currentOrder: ActivityItemID[], defaultOrder: ActivityItemID[]) {
-  const visibleSet = new Set(visibleIDs)
-  const hiddenIDs = currentOrder.filter((id) => !visibleSet.has(id))
-  const knownIDs = new Set([...visibleIDs, ...hiddenIDs])
-  const missingIDs = defaultOrder.filter((id) => !knownIDs.has(id))
-  return [...visibleIDs, ...hiddenIDs, ...missingIDs]
+export function mergeVisibleActivityOrder(visibleIDs: ActivityItemID[], currentOrder: ActivityItemID[]) {
+  const visible = new Set(visibleIDs)
+  const hidden = currentOrder.filter((id) => !visible.has(id))
+  const known = new Set([...visibleIDs, ...hidden])
+  return [...visibleIDs, ...hidden, ...DEFAULT_ACTIVITY_ORDER.filter((id) => !known.has(id))]
 }
 
-export function defaultActivityOrderForScope(_scope: ActivityOrderScope) {
-  return DEFAULT_ACTIVITY_ORDER
-}
-
-export function readStoredActivityOrders(): Record<ActivityOrderScope, ActivityItemID[]> {
-  return {
-    workspace: readStoredActivityOrder(),
+export function readStoredActivityOrder(): ActivityItemID[] {
+  if (typeof window === 'undefined') return DEFAULT_ACTIVITY_ORDER
+  try {
+    const parsed = JSON.parse(window.localStorage.getItem(ORDER_KEY) || 'null')
+    return Array.isArray(parsed)
+      ? insertMissing(parsed.filter((id): id is ActivityItemID => typeof id === 'string' && isActivityItemID(id)), DEFAULT_ACTIVITY_ORDER)
+      : DEFAULT_ACTIVITY_ORDER
+  } catch {
+    return DEFAULT_ACTIVITY_ORDER
   }
 }
 
-export function storeActivityOrder(_scope: ActivityOrderScope, order: ActivityItemID[]) {
-  if (typeof window === 'undefined') return
-  window.localStorage.setItem(ACTIVITY_ORDER_STORAGE_KEY, JSON.stringify(order))
+export function storeActivityOrder(order: ActivityItemID[]) {
+  if (typeof window !== 'undefined') window.localStorage.setItem(ORDER_KEY, JSON.stringify(order))
 }
 
 export function readStoredHiddenActivityIDs(): ActivityItemID[] {
   if (typeof window === 'undefined') return []
   try {
-    const raw = window.localStorage.getItem(ACTIVITY_HIDDEN_STORAGE_KEY)
-    if (!raw) return []
-    const parsed = JSON.parse(raw)
+    const parsed = JSON.parse(window.localStorage.getItem(HIDDEN_KEY) || 'null')
     if (!Array.isArray(parsed)) return []
-    const hiddenIDs = [...new Set(parsed.filter((id): id is ActivityItemID => typeof id === 'string' && isActivityItemID(id)))]
-    // Corrupt or manually edited storage must not remove every primary destination.
-    return hiddenIDs.length === DEFAULT_ACTIVITY_ORDER.length
-      ? hiddenIDs.filter((id) => id !== DEFAULT_ACTIVITY_ORDER[0])
-      : hiddenIDs
+    const hidden = [...new Set(parsed.filter((id): id is ActivityItemID => typeof id === 'string' && isActivityItemID(id)))]
+    return hidden.length === DEFAULT_ACTIVITY_ORDER.length ? hidden.filter((id) => id !== DEFAULT_ACTIVITY_ORDER[0]) : hidden
   } catch {
     return []
   }
 }
 
 export function storeHiddenActivityIDs(ids: ActivityItemID[]) {
-  if (typeof window === 'undefined') return
-  window.localStorage.setItem(ACTIVITY_HIDDEN_STORAGE_KEY, JSON.stringify(ids))
+  if (typeof window !== 'undefined') window.localStorage.setItem(HIDDEN_KEY, JSON.stringify(ids))
 }
 
-export function isActivityItemID(value: string): value is ActivityItemID {
-  return isPluginPageRoute(value) || DEFAULT_ACTIVITY_ORDER.includes(value as ActivityItemID)
-}
-
-function readStoredActivityOrder(): ActivityItemID[] {
-  const defaultOrder = DEFAULT_ACTIVITY_ORDER
-  if (typeof window === 'undefined') return defaultOrder
-  try {
-    const raw = window.localStorage.getItem(ACTIVITY_ORDER_STORAGE_KEY)
-    if (!raw) return defaultOrder
-    const parsed = JSON.parse(raw)
-    if (!Array.isArray(parsed)) return defaultOrder
-    const storedIDs = parsed.filter((id): id is ActivityItemID => typeof id === 'string' && isActivityItemID(id))
-    return insertMissingActivityItems(storedIDs, defaultOrder)
-  } catch {
-    return defaultOrder
-  }
-}
-
-/** Preserve the user's relative order while placing newly introduced items by their defaults. */
-function insertMissingActivityItems(stored: ActivityItemID[], defaultOrder: ActivityItemID[]) {
+function insertMissing(stored: ActivityItemID[], defaultOrder: ActivityItemID[]) {
   const result = [...stored]
   for (const id of defaultOrder) {
     if (result.includes(id)) continue
-    const defaultIndex = defaultOrder.indexOf(id)
-    const precedingID = defaultOrder.slice(0, defaultIndex).reverse().find((candidate) => result.includes(candidate))
-    if (precedingID) {
-      result.splice(result.indexOf(precedingID) + 1, 0, id)
-      continue
-    }
-    const followingID = defaultOrder.slice(defaultIndex + 1).find((candidate) => result.includes(candidate))
-    if (followingID) result.splice(result.indexOf(followingID), 0, id)
+    const idx = defaultOrder.indexOf(id)
+    const prev = defaultOrder.slice(0, idx).reverse().find((c) => result.includes(c))
+    if (prev) { result.splice(result.indexOf(prev) + 1, 0, id); continue }
+    const next = defaultOrder.slice(idx + 1).find((c) => result.includes(c))
+    if (next) result.splice(result.indexOf(next), 0, id)
     else result.push(id)
   }
   return result

@@ -9,6 +9,7 @@ import {
   setTabTitle,
   tabGroup,
   tabsInGroup,
+  type AgentChatProjectTabState,
   type AgentChatWorkbenchState,
 } from './tab-state'
 import { AGENT_CHAT_GROUP_IDS, type AgentChatGroupId, type AgentChatTab } from './types'
@@ -22,53 +23,46 @@ interface AgentChatTabWorkbenchOptions {
   markTerminalTabsClosing: (tabs: AgentChatTab[]) => void
 }
 
-export function mountedAgentChatTabKey(projectID: string, tabID: string) {
-  return `${projectID}\u0000${tabID}`
-}
+export const mountedAgentChatTabKey = (projectID: string, tabID: string) => `${projectID}\u0000${tabID}`
 
 /** Owns generic tab mutations independently from the project/content rendered inside a tab. */
 export function useAgentChatTabWorkbench({
-  workbenchRef,
-  setWorkbench,
-  setMountedTabKeys,
-  flushTabDrafts,
-  tabFlushHandlersRef,
-  markTerminalTabsClosing,
+  workbenchRef, setWorkbench, setMountedTabKeys, flushTabDrafts, tabFlushHandlersRef, markTerminalTabsClosing,
 }: AgentChatTabWorkbenchOptions) {
-  const openTab = useCallback((tab: AgentChatTab) => {
-    const state = workbenchRef.current.projects[tab.projectId] ?? emptyProjectTabState()
-    const mountedID = appendTab(state.tabs, tab).activeId
+  const updateProject = useCallback((
+    projectID: string,
+    updater: (state: AgentChatProjectTabState) => AgentChatProjectTabState | null,
+    options?: { activate?: boolean; create?: boolean },
+  ) => {
     setWorkbench((current) => {
-      const currentState = current.projects[tab.projectId] ?? emptyProjectTabState()
-      const appended = appendTab(currentState.tabs, tab)
-      const opened = appended.tabs.find((item) => item.id === appended.activeId)
-      const group = opened ? tabGroup(opened) : tabGroup(tab)
-      const previous = currentState.tabs.find((item) => item.id === appended.activeId)
-      const previousGroup = previous ? tabGroup(previous) : group
-      const activeTabIds = { ...currentState.activeTabIds, [group]: appended.activeId }
-      if (previousGroup !== group && activeTabIds[previousGroup] === appended.activeId) {
-        activeTabIds[previousGroup] = nextActiveTabId(
-          tabsInGroup(currentState.tabs, previousGroup),
-          appended.activeId,
-          appended.activeId,
-        )
-      }
+      const existing = current.projects[projectID]
+      if (!existing && !options?.create) return current
+      const state = existing ?? emptyProjectTabState()
+      const next = updater(state)
+      if (!next || (next === state && (!options?.activate || current.activeProjectId === projectID))) return current
       return {
-        activeProjectId: tab.projectId,
-        projects: {
-          ...current.projects,
-          [tab.projectId]: {
-            ...currentState,
-            tabs: appended.tabs,
-            activeTabIds,
-            focusedGroup: group,
-            secondaryVisible: group === 'secondary' || currentState.secondaryVisible,
-          },
-        },
+        activeProjectId: options?.activate ? projectID : current.activeProjectId,
+        projects: { ...current.projects, [projectID]: next },
       }
     })
+  }, [setWorkbench])
+
+  const openTab = useCallback((tab: AgentChatTab) => {
+    const mountedID = appendTab((workbenchRef.current.projects[tab.projectId] ?? emptyProjectTabState()).tabs, tab).activeId
+    updateProject(tab.projectId, (state) => {
+      const appended = appendTab(state.tabs, tab)
+      const opened = appended.tabs.find((item) => item.id === appended.activeId)
+      const group = opened ? tabGroup(opened) : tabGroup(tab)
+      const previous = state.tabs.find((item) => item.id === appended.activeId)
+      const prevGroup = previous ? tabGroup(previous) : group
+      const activeTabIds = { ...state.activeTabIds, [group]: appended.activeId }
+      if (prevGroup !== group && activeTabIds[prevGroup] === appended.activeId) {
+        activeTabIds[prevGroup] = nextActiveTabId(tabsInGroup(state.tabs, prevGroup), appended.activeId, appended.activeId)
+      }
+      return { ...state, tabs: appended.tabs, activeTabIds, focusedGroup: group, secondaryVisible: group === 'secondary' || state.secondaryVisible }
+    }, { activate: true, create: true })
     setMountedTabKeys((current) => new Set(current).add(mountedAgentChatTabKey(tab.projectId, mountedID)))
-  }, [setMountedTabKeys, setWorkbench, workbenchRef])
+  }, [setMountedTabKeys, updateProject, workbenchRef])
 
   const closeTabs = useCallback(async (projectID: string, tabIDs: string[]): Promise<boolean> => {
     if (tabIDs.length === 0) return true
@@ -82,150 +76,71 @@ export function useAgentChatTabWorkbench({
     if (doomed.length === 0) return true
     markTerminalTabsClosing(doomed)
 
-    setWorkbench((current) => {
-      const currentState = current.projects[projectID]
-      if (!currentState) return current
-      const activeTabIds = { ...currentState.activeTabIds }
+    updateProject(projectID, (state) => {
+      const activeTabIds = { ...state.activeTabIds }
       for (const group of AGENT_CHAT_GROUP_IDS) {
         const activeID = activeTabIds[group]
         if (!activeID || !closing.has(activeID)) continue
-        const candidates = tabsInGroup(currentState.tabs, group).filter((tab) => tab.id === activeID || !closing.has(tab.id))
-        activeTabIds[group] = nextActiveTabId(candidates, activeID, activeID)
+        activeTabIds[group] = nextActiveTabId(tabsInGroup(state.tabs, group).filter((tab) => tab.id === activeID || !closing.has(tab.id)), activeID, activeID)
       }
-      const tabs = currentState.tabs.filter((tab) => !closing.has(tab.id))
-      const secondaryVisible = currentState.secondaryVisible && tabsInGroup(tabs, 'secondary').length > 0
-      return {
-        ...current,
-        projects: {
-          ...current.projects,
-          [projectID]: {
-            ...currentState,
-            tabs,
-            activeTabIds,
-            // Closing the last secondary tab must not leave focus in a hidden pane.
-            focusedGroup: secondaryVisible ? currentState.focusedGroup : 'primary',
-            secondaryVisible,
-          },
-        },
-      }
+      const tabs = state.tabs.filter((tab) => !closing.has(tab.id))
+      const secondaryVisible = state.secondaryVisible && tabsInGroup(tabs, 'secondary').length > 0
+      return { ...state, tabs, activeTabIds, focusedGroup: secondaryVisible ? state.focusedGroup : 'primary', secondaryVisible }
     })
     closingKeys.forEach((key) => tabFlushHandlersRef.current.delete(key))
     setMountedTabKeys((current) => new Set([...current].filter((key) => !closingKeys.has(key))))
     return true
-  }, [flushTabDrafts, markTerminalTabsClosing, setMountedTabKeys, setWorkbench, tabFlushHandlersRef, workbenchRef])
+  }, [flushTabDrafts, markTerminalTabsClosing, setMountedTabKeys, tabFlushHandlersRef, updateProject, workbenchRef])
 
   const activateTab = useCallback((projectID: string, group: AgentChatGroupId, tabID: string) => {
-    setWorkbench((current) => {
-      const state = current.projects[projectID] ?? emptyProjectTabState()
-      return {
-        activeProjectId: projectID,
-        projects: {
-          ...current.projects,
-          [projectID]: {
-            ...state,
-            activeTabIds: { ...state.activeTabIds, [group]: tabID },
-            focusedGroup: group,
-            secondaryVisible: group === 'secondary' || state.secondaryVisible,
-          },
-        },
-      }
-    })
+    updateProject(projectID, (state) => ({
+      ...state,
+      activeTabIds: { ...state.activeTabIds, [group]: tabID },
+      focusedGroup: group,
+      secondaryVisible: group === 'secondary' || state.secondaryVisible,
+    }), { activate: true, create: true })
     setMountedTabKeys((current) => new Set(current).add(mountedAgentChatTabKey(projectID, tabID)))
-  }, [setMountedTabKeys, setWorkbench])
+  }, [setMountedTabKeys, updateProject])
 
   const focusGroup = useCallback((projectID: string, group: AgentChatGroupId) => {
-    setWorkbench((current) => {
-      const state = current.projects[projectID] ?? emptyProjectTabState()
-      if (current.activeProjectId === projectID && state.focusedGroup === group) return current
-      return {
-        activeProjectId: projectID,
-        projects: { ...current.projects, [projectID]: { ...state, focusedGroup: group } },
-      }
-    })
-  }, [setWorkbench])
+    updateProject(projectID, (state) => (state.focusedGroup === group ? state : { ...state, focusedGroup: group }), { activate: true, create: true })
+  }, [updateProject])
 
   const showSecondaryPane = useCallback((projectID: string) => {
-    setWorkbench((current) => {
-      const state = current.projects[projectID]
-      if (!state || state.secondaryVisible || tabsInGroup(state.tabs, 'secondary').length === 0) return current
-      return { ...current, projects: { ...current.projects, [projectID]: { ...state, secondaryVisible: true } } }
-    })
-  }, [setWorkbench])
+    updateProject(projectID, (state) => (state.secondaryVisible || tabsInGroup(state.tabs, 'secondary').length === 0 ? null : { ...state, secondaryVisible: true }))
+  }, [updateProject])
 
   const hideSecondaryPane = useCallback((projectID: string) => {
-    setWorkbench((current) => {
-      const state = current.projects[projectID]
-      if (!state || !state.secondaryVisible) return current
-      return {
-        ...current,
-        projects: { ...current.projects, [projectID]: { ...state, secondaryVisible: false, focusedGroup: 'primary' } },
-      }
-    })
-  }, [setWorkbench])
+    updateProject(projectID, (state) => (!state.secondaryVisible ? null : { ...state, secondaryVisible: false, focusedGroup: 'primary' }))
+  }, [updateProject])
 
   const renameTab = useCallback((projectID: string, tabID: string, title: string) => {
-    setWorkbench((current) => {
-      const state = current.projects[projectID]
-      if (!state) return current
-      return {
-        ...current,
-        projects: { ...current.projects, [projectID]: { ...state, tabs: setTabTitle(state.tabs, tabID, title) } },
-      }
-    })
-  }, [setWorkbench])
+    updateProject(projectID, (state) => ({ ...state, tabs: setTabTitle(state.tabs, tabID, title) }))
+  }, [updateProject])
 
   const togglePinTab = useCallback((projectID: string, tabID: string) => {
-    setWorkbench((current) => {
-      const state = current.projects[projectID]
-      if (!state) return current
-      const pinned = !state.tabs.find((tab) => tab.id === tabID)?.pinned
-      return {
-        ...current,
-        projects: { ...current.projects, [projectID]: { ...state, tabs: setTabPinned(state.tabs, tabID, pinned) } },
-      }
-    })
-  }, [setWorkbench])
+    updateProject(projectID, (state) => ({ ...state, tabs: setTabPinned(state.tabs, tabID, !state.tabs.find((tab) => tab.id === tabID)?.pinned) }))
+  }, [updateProject])
 
   const relocateTab = useCallback((projectID: string, sourceID: string, group: AgentChatGroupId, beforeID: string | null) => {
-    setWorkbench((current) => {
-      const state = current.projects[projectID]
-      const source = state?.tabs.find((tab) => tab.id === sourceID)
-      if (!state || !source) return current
+    updateProject(projectID, (state) => {
+      const source = state.tabs.find((tab) => tab.id === sourceID)
+      if (!source) return null
       const from = tabGroup(source)
       const tabs = moveTab(state.tabs, sourceID, group, beforeID)
       return {
-        ...current,
-        projects: {
-          ...current.projects,
-          [projectID]: {
-            ...state,
-            tabs,
-            focusedGroup: group,
-            secondaryVisible: group === 'secondary' || (state.secondaryVisible && tabsInGroup(tabs, 'secondary').length > 0),
-            activeTabIds: from === group
-              ? state.activeTabIds
-              : {
-                  ...state.activeTabIds,
-                  [from]: state.activeTabIds[from] === sourceID
-                    ? nextActiveTabId(tabsInGroup(state.tabs, from), sourceID, sourceID)
-                    : state.activeTabIds[from],
-                  [group]: sourceID,
-                },
-          },
+        ...state,
+        tabs,
+        focusedGroup: group,
+        secondaryVisible: group === 'secondary' || (state.secondaryVisible && tabsInGroup(tabs, 'secondary').length > 0),
+        activeTabIds: from === group ? state.activeTabIds : {
+          ...state.activeTabIds,
+          [from]: state.activeTabIds[from] === sourceID ? nextActiveTabId(tabsInGroup(state.tabs, from), sourceID, sourceID) : state.activeTabIds[from],
+          [group]: sourceID,
         },
       }
     })
-  }, [setWorkbench])
+  }, [updateProject])
 
-  return {
-    activateTab,
-    closeTabs,
-    focusGroup,
-    hideSecondaryPane,
-    openTab,
-    relocateTab,
-    renameTab,
-    showSecondaryPane,
-    togglePinTab,
-  }
+  return { activateTab, closeTabs, focusGroup, hideSecondaryPane, openTab, relocateTab, renameTab, showSecondaryPane, togglePinTab }
 }
