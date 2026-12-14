@@ -47,38 +47,21 @@ type GamePlanningTemplate struct {
 
 type GamePlanningTemplateLibrary struct {
 	*modulelib.Library[GamePlanningTemplate]
-	novaDir string
 }
 
 func NewGamePlanningTemplateLibrary(novaDir string) *GamePlanningTemplateLibrary {
-	novaDir = strings.TrimSpace(novaDir)
 	return &GamePlanningTemplateLibrary{
-		novaDir: novaDir,
 		Library: modulelib.New(modulelib.Spec[GamePlanningTemplate]{
-			Dir:                   presetlayout.GamePlanning(novaDir),
-			DefaultID:             DefaultGamePlanningTemplateID,
-			TypeLabel:             "planning template",
-			RevisionConflictErr:   ErrGamePlanningTemplateRevisionConflict,
-			DisallowBuiltinCreate: true,
-			Builtins:              builtinGamePlanningTemplates,
-			GetMeta: func(t GamePlanningTemplate) modulelib.Meta {
-				return modulelib.Meta{
-					ID: t.ID, Path: t.Path, Custom: t.Custom, BuiltinOverridden: t.BuiltinOverridden,
-					Invalid: t.Invalid, Error: t.Error, CreatedAt: t.CreatedAt, UpdatedAt: t.UpdatedAt, Revision: t.Revision,
-				}
-			},
-			SetMeta: func(t *GamePlanningTemplate, m modulelib.Meta) {
-				t.ID, t.Path, t.Custom, t.BuiltinOverridden = m.ID, m.Path, m.Custom, m.BuiltinOverridden
-				t.Invalid, t.Error, t.CreatedAt, t.UpdatedAt, t.Revision = m.Invalid, m.Error, m.CreatedAt, m.UpdatedAt, m.Revision
-			},
+			Dir: presetlayout.GamePlanning(strings.TrimSpace(novaDir)), DefaultID: DefaultGamePlanningTemplateID,
+			TypeLabel: "planning template", RevisionConflictErr: ErrGamePlanningTemplateRevisionConflict,
+			DisallowBuiltinCreate: true, Builtins: builtinGamePlanningTemplates,
 			NormalizeID:   NormalizeGamePlanningTemplateID,
-			ValidateID:    validateGamePlanningTemplateID,
+			ValidateID:    func(id string) error { return validateDirectorModuleID(id, "planning template") },
 			NewID:         func(t GamePlanningTemplate) string { return newGamePlanningTemplateID(t.Name) },
 			ValidateWrite: validateGamePlanningTemplateWriteBounds,
-			Normalize:     normalizeGamePlanningTemplate,
-			Validate:      validateGamePlanningTemplate,
-			KeepBuiltin: func(current, builtin GamePlanningTemplate, _ int, _ func() bool) bool {
-				return current.BuiltinOverridden || current.Version == builtin.Version
+			Normalize:     normalizeGamePlanningTemplate, Validate: validateGamePlanningTemplate,
+			KeepBuiltin: func(cur, b GamePlanningTemplate, _ int, _ func() bool) bool {
+				return cur.BuiltinOverridden || cur.Version == b.Version
 			},
 		}),
 	}
@@ -91,33 +74,13 @@ func IsBuiltinGamePlanningTemplateID(id string) bool {
 	return ok
 }
 
-func validateGamePlanningTemplateID(id string) error {
-	if strings.TrimSpace(id) == "" {
-		return errors.New("planning template ID is required")
-	}
-	if id != NormalizeGamePlanningTemplateID(id) {
-		return fmt.Errorf("planning template ID may contain only lowercase letters, digits, and hyphens: %s", id)
-	}
-	return nil
-}
-
 func normalizeGamePlanningTemplate(item GamePlanningTemplate) GamePlanningTemplate {
-	item.Version = gamePlanningTemplateVersion
-	item.ID = NormalizeGamePlanningTemplateID(item.ID)
-	item.Name = strings.TrimSpace(item.Name)
-	item.Description = strings.TrimSpace(item.Description)
-	sections := make([]GamePlanningSection, 0, len(item.Sections))
-	usedIDs := map[string]bool{}
+	item.Version, item.ID = gamePlanningTemplateVersion, NormalizeGamePlanningTemplateID(item.ID)
+	item.Name, item.Description = strings.TrimSpace(item.Name), strings.TrimSpace(item.Description)
+	sections, usedIDs := make([]GamePlanningSection, 0, len(item.Sections)), map[string]bool{}
 	for index, section := range item.Sections {
-		section.Title = strings.Join(strings.Fields(section.Title), " ")
-		section.Description = strings.TrimSpace(section.Description)
-		baseID := NormalizeGamePlanningTemplateID(section.ID)
-		if baseID == "" {
-			baseID = NormalizeGamePlanningTemplateID(section.Title)
-		}
-		if baseID == "" {
-			baseID = fmt.Sprintf("section-%d", index+1)
-		}
+		section.Title, section.Description = strings.Join(strings.Fields(section.Title), " "), strings.TrimSpace(section.Description)
+		baseID := firstNonEmptyString(NormalizeGamePlanningTemplateID(section.ID), NormalizeGamePlanningTemplateID(section.Title), fmt.Sprintf("section-%d", index+1))
 		section.ID = baseID
 		for suffix := 2; usedIDs[section.ID]; suffix++ {
 			section.ID = fmt.Sprintf("%s-%d", baseID, suffix)
@@ -151,7 +114,7 @@ func validateGamePlanningTemplateWriteBounds(item GamePlanningTemplate) error {
 }
 
 func validateGamePlanningTemplate(item GamePlanningTemplate) error {
-	if err := validateGamePlanningTemplateID(item.ID); err != nil {
+	if err := validateDirectorModuleID(item.ID, "planning template"); err != nil {
 		return err
 	}
 	if err := validateGamePlanningTemplateWriteBounds(item); err != nil {
@@ -165,14 +128,15 @@ func validateGamePlanningTemplate(item GamePlanningTemplate) error {
 	}
 	seenTitles := map[string]bool{}
 	for _, section := range item.Sections {
-		if strings.TrimSpace(section.Title) == "" {
+		title := strings.TrimSpace(section.Title)
+		if title == "" {
 			return errors.New("planning section title is required")
 		}
-		key := strings.ToLower(strings.TrimSpace(section.Title))
-		if seenTitles[key] {
+		if key := strings.ToLower(title); seenTitles[key] {
 			return fmt.Errorf("planning section titles must be unique: %s", section.Title)
+		} else {
+			seenTitles[key] = true
 		}
-		seenTitles[key] = true
 	}
 	if len([]byte(RenderGamePlanningTemplateMarkdown(item))) > StoryContextMaxBytes {
 		return fmt.Errorf("rendered planning template exceeds %d bytes", StoryContextMaxBytes)
@@ -221,10 +185,9 @@ func GamePlanningGuideMarkdown(item GamePlanningTemplate, eventPackages []EventP
 			continue
 		}
 		for _, card := range pkg.Events {
-			if !card.Enabled || strings.TrimSpace(card.DescriptionMarkdown) == "" {
-				continue
+			if card.Enabled && strings.TrimSpace(card.DescriptionMarkdown) != "" {
+				fmt.Fprintf(&sb, "\n\n### Optional event material: %s / %s\n\n%s", strings.TrimSpace(pkg.Name), strings.TrimSpace(card.TypeName), strings.TrimSpace(card.DescriptionMarkdown))
 			}
-			fmt.Fprintf(&sb, "\n\n### Optional event material: %s / %s\n\n%s", strings.TrimSpace(pkg.Name), strings.TrimSpace(card.TypeName), strings.TrimSpace(card.DescriptionMarkdown))
 		}
 	}
 	return trimBytes(strings.TrimSpace(sb.String()), limitBytes)
@@ -233,4 +196,73 @@ func GamePlanningGuideMarkdown(item GamePlanningTemplate, eventPackages []EventP
 func DefaultGamePlanningTemplate() GamePlanningTemplate {
 	item, _ := builtinGamePlanningTemplateByID(DefaultGamePlanningTemplateID)
 	return item
+}
+
+func builtinGamePlanningTemplateByID(id string) (GamePlanningTemplate, bool) {
+	for _, item := range builtinGamePlanningTemplates() {
+		if item.ID == id {
+			return item, true
+		}
+	}
+	return GamePlanningTemplate{}, false
+}
+
+func builtinGamePlanningTemplates() []GamePlanningTemplate {
+	pt := func(id, name, desc string, secs [][3]string) GamePlanningTemplate {
+		sections := make([]GamePlanningSection, 0, len(secs))
+		for _, s := range secs {
+			sections = append(sections, GamePlanningSection{ID: s[0], Title: s[1], Description: s[2]})
+		}
+		return normalizeGamePlanningTemplate(GamePlanningTemplate{Version: gamePlanningTemplateVersion, ID: id, Name: name, Description: desc, Sections: sections})
+	}
+	return []GamePlanningTemplate{
+		pt("default", "Classic adventure", "A broadly applicable plan with a clear long line, flexible arcs, prepared near-term beats, and room for player-led change.", [][3]string{
+			{"long-term-direction", "Long-term direction", "Define likely end states, irreversible transformations, the central dramatic question, and what must remain open to player choice. Plan possibilities rather than a fixed script."},
+			{"mid-term-arcs", "Mid-term arcs", "Design the next major arcs, their prerequisites, escalation, turning points, and possible exits."},
+			{"near-term-beats", "Near-term beats", "Plan the next few meaningful beats with purpose, pressure, information, consequences, and a return point for player agency."},
+			{"character-deployment", "Character deployment", "Plan each important character's next useful entrance, exit, intervention, relationship movement, and independent action."},
+			{"threads-and-payoffs", "Threads and payoffs", "Schedule open promises, clues, mysteries, threats, debts, setups, and their plausible payoff windows."},
+			{"branch-possibilities", "Branch possibilities", "Preserve distinct responses to plausible player directions. State what can change, what remains invariant, and how preparation can be recycled without forcing a route."},
+			{"continuity-and-replanning", "Continuity and replanning", "Use committed history, Actor State, Lore, and user intent only as constraints. Define triggers for local adjustment or full replanning, and remove material that is completed or no longer viable."},
+		}),
+		pt("directed-longform", "Directed long-form", "A detailed, stable-mainline plan for progression stories, epic plots, and other narratives that need deliberate long-range structure.", [][3]string{
+			{"story-promise-and-endgame", "Story promise and endgame", "Define the experience this story should ultimately deliver, the central dramatic question, likely end states, and transformations that require long preparation."},
+			{"major-phase-map", "Major phase map", "Lay out the major phases or volumes in order, with the purpose, prerequisite, escalation, turning point, and exit condition of each. Keep distant phases concise until they approach."},
+			{"current-arc-blueprint", "Current arc blueprint", "Detail the active arc's objective, opposition, discoveries, reversals, midpoint, climax, aftermath, and the bridges into later arcs."},
+			{"near-term-scene-plan", "Near-term scene plan", "Prepare the next two to four candidate scenes with their dramatic job, location, active cast, pressure, information change, and handoff back to player agency."},
+			{"character-entrances-and-exits", "Character entrances and exits", "Schedule important introductions, returns, spotlight turns, temporary absences, betrayals, deaths, and departures only when their setup and story function are ready."},
+			{"setup-and-payoff-chain", "Setup and payoff chain", "Connect promises, abilities, rivals, mysteries, objects, costs, and foreshadowing to suitable reinforcement and payoff windows across phases."},
+			{"deviation-and-recovery", "Deviation and recovery", "Preserve player agency by defining which milestones are movable, which functions can transfer to another scene or character, and what signals require restructuring the main line."},
+		}),
+		pt("character-relationships", "Character and relationships", "A character-led outline for motives, relationships, emotional turns, and ensemble pacing.", [][3]string{
+			{"emotional-premise", "Emotional premise", "Define the central emotional question, the relationship experiences the story promises, and the boundaries that must remain responsive to player choice."},
+			{"character-trajectories", "Character trajectories", "Plan each central character's desire, fear, contradiction, independent agenda, pressure points, and several plausible transformations."},
+			{"relationship-trajectories", "Relationship trajectories", "Design the next meaningful movement in each important bond or rivalry, including setup, pressure, choice, reaction, and consequences rather than a predetermined outcome."},
+			{"current-emotional-arc", "Current emotional arc", "Detail the active emotional arc's immediate tension, unspoken need, scene opportunities, turning point, and a satisfying temporary landing point."},
+			{"emotional-beats", "Emotional beats", "Plan earned emotional turns with setup, pressure, choice, reaction, and space for the player to respond."},
+			{"ensemble-deployment", "Ensemble deployment", "Schedule entrances, exits, reunions, absences, and spotlight rotation so relationships can breathe and the same cast does not crowd every scene."},
+			{"secrets-and-boundaries", "Secrets and boundaries", "Plan when knowledge, concealment, mistaken assumptions, refusals, and personal boundaries may change, including the preparation each revelation requires."},
+			{"relationship-branches", "Relationship branches", "Preserve distinct relationship outcomes driven by player choices without precommitting affection, conflict, or reconciliation."},
+		}),
+		pt("mystery-dread", "Mystery and dread", "A fair-clue, pressure-aware plan for mysteries, investigations, horror, and concealed-rule stories.", [][3]string{
+			{"hidden-truth-and-logic", "Hidden truth and logic", "Define the concealed truth, cause, timeline, responsible forces, stakes, and any supernatural or procedural rules. Keep this as future reveal structure, not a recap of discovered facts."},
+			{"revelation-ladder", "Revelation ladder", "Order the realizations needed to move from surface questions to the core truth, with prerequisites, reversals, and the decision each revelation enables."},
+			{"clue-network", "Clue network", "Prepare multiple perceptible clues for every decisive inference, alternative access routes, clue combinations, and ways to relocate essential information without making one route mandatory."},
+			{"pressure-and-dread", "Pressure and dread", "Plan how danger, uncertainty, isolation, time pressure, cost, and moments of relief escalate without relying on arbitrary punishment or withholding all actionable information."},
+			{"suspects-and-threats", "Suspects and threats", "Give suspects, witnesses, factions, and hostile forces motives, vulnerabilities, countermoves, breaking points, and independent next actions."},
+			{"current-investigation-window", "Current investigation window", "Prepare the next few viable locations, conversations, tests, discoveries, and complications, including what each can reveal or put at risk."},
+			{"failure-forward", "Failure-forward routes", "Design costs, partial discoveries, escalating danger, and recovery routes so failed approaches change the situation without ending the investigation in a dead end."},
+			{"confrontations-and-aftermath", "Confrontations and aftermath", "Prepare several plausible confrontation, escape, exposure, containment, or survival outcomes and the evidence and choices required to earn them."},
+		}),
+		pt("episodic-emergent", "Episodic and emergent", "A light, adaptive plan for episodic adventures, infinite-flow structures, slice-of-life stories, and player-led open play.", [][3]string{
+			{"enduring-premise", "Enduring premise", "Define the repeatable story engine, emotional or thematic center, persistent questions, and continuity promises that make varied episodes feel like one story."},
+			{"season-momentum", "Season momentum", "Keep one or two loose medium-term movements that can accumulate across episodes without forcing every episode to serve a single main quest."},
+			{"active-opportunities", "Active opportunities", "Prepare a small, varied pool of optional goals, invitations, destinations, problems, and relationship moments with clear stakes and expiry or transformation conditions."},
+			{"next-episode-candidates", "Next episode candidates", "Detail only the next few likely episodes or scenarios enough to improvise: premise, active cast, opening pressure, possible turn, and reusable exit."},
+			{"cast-rotation", "Cast rotation", "Plan recurring-character returns, guest entrances, temporary exits, pairings, and spotlight rotation so the world feels inhabited without overcrowding every episode."},
+			{"world-clocks", "World clocks", "Advance a few background forces, recurring rivals, routines, or location changes independently, and choose signals that let the player notice their momentum."},
+			{"continuity-seeds", "Continuity seeds", "Plant lightweight callbacks, promises, relationship changes, mysteries, and objects that may grow into later episodes without turning every seed into an obligation."},
+			{"regrouping-rules", "Regrouping and replanning", "Define when to retire stale opportunities, promote an emergent thread into a main arc, return to the baseline rhythm, or rebuild the plan after a major player-led change."},
+		}),
+	}
 }

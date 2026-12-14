@@ -46,23 +46,8 @@ func (p *interactiveTurnProtocol) update(sub *interactive.PreparedTurnSubmission
 	return true
 }
 
-func (p *interactiveTurnProtocol) draft() *interactive.PreparedTurnSubmission {
-	if p == nil || p.phase != interactiveTurnCollecting {
-		return nil
-	}
-	return p.submission
-}
-
 func (p *interactiveTurnProtocol) narrativeReady() bool {
-	return p != nil && p.submission != nil && (p.phase == interactiveTurnSubmitted || p.phase == interactiveTurnCommitted)
-}
-
-func (p *interactiveTurnProtocol) turnResult() *interactive.TurnResult {
-	if !p.narrativeReady() {
-		return nil
-	}
-	r := p.submission.TurnResult()
-	return &r
+	return p != nil && p.submission != nil && p.phase != interactiveTurnCollecting
 }
 
 func (p *interactiveTurnProtocol) markCommitted() {
@@ -107,12 +92,9 @@ func (c *Conversation) loadTurnDraft() error {
 	}
 	id, branchID := c.turnDraftIdentity(), c.branchID
 	c.mu.Unlock()
-	if branchID == "" {
-		sc, err := c.store.StoryContext(c.storyID, "")
-		if err != nil {
-			return err
-		}
-		branchID = sc.Snapshot.BranchID
+	branchID, err := c.resolveBranchID(branchID)
+	if err != nil {
+		return err
 	}
 	draft, found, err := c.store.LoadTurnDraft(c.storyID, branchID, id)
 	if err != nil {
@@ -135,7 +117,7 @@ func (c *Conversation) loadTurnDraft() error {
 	return nil
 }
 
-func (c *Conversation) persistDraftDisplay(ev interactive.DisplayEvent) error {
+func (c *Conversation) mutateTurnDraft(ctx context.Context, res *agentschema.ToolResult, fn func(*interactive.TurnDraft) bool) error {
 	c.turnCheckMu.Lock()
 	defer c.turnCheckMu.Unlock()
 	if err := c.loadTurnDraft(); err != nil {
@@ -144,14 +126,21 @@ func (c *Conversation) persistDraftDisplay(ev interactive.DisplayEvent) error {
 	c.mu.Lock()
 	draft := c.turnDraft
 	c.mu.Unlock()
-	draft.DisplayEvents = appendOrReplaceDisplayEvent(draft.DisplayEvents, ev)
-	if err := c.commitTurnDraft(context.Background(), draft, nil); err != nil {
+	if !fn(&draft) {
+		return nil
+	}
+	if err := c.commitTurnDraft(ctx, draft, res); err != nil {
 		return err
 	}
-	c.mu.Lock()
-	c.turnDraft = draft
-	c.mu.Unlock()
+	c.withLock(func() { c.turnDraft = draft })
 	return nil
+}
+
+func (c *Conversation) persistDraftDisplay(ev interactive.DisplayEvent) error {
+	return c.mutateTurnDraft(context.Background(), nil, func(d *interactive.TurnDraft) bool {
+		d.DisplayEvents = appendOrReplaceDisplayEvent(d.DisplayEvents, ev)
+		return true
+	})
 }
 
 func (c *Conversation) LoadNarrativeCandidate(ctx context.Context) (string, error) {
@@ -174,25 +163,13 @@ func (c *Conversation) AcceptNarrativeCandidate(ctx context.Context, narrative s
 	if strings.TrimSpace(narrative) == "" {
 		return nil
 	}
-	c.turnCheckMu.Lock()
-	defer c.turnCheckMu.Unlock()
-	if err := c.loadTurnDraft(); err != nil {
-		return err
-	}
-	c.mu.Lock()
-	draft := c.turnDraft
-	c.mu.Unlock()
-	if draft.Narrative != "" {
-		return nil
-	}
-	draft.Narrative, draft.NarrativeSource = narrative, "complete_model_response"
-	if err := c.commitTurnDraft(ctx, draft, nil); err != nil {
-		return err
-	}
-	c.mu.Lock()
-	c.turnDraft = draft
-	c.mu.Unlock()
-	return nil
+	return c.mutateTurnDraft(ctx, nil, func(d *interactive.TurnDraft) bool {
+		if d.Narrative != "" {
+			return false
+		}
+		d.Narrative, d.NarrativeSource = narrative, "complete_model_response"
+		return true
+	})
 }
 
 func (c *Conversation) PendingOutput(ctx context.Context, identity agentcanonical.CommitIdentity) (*agentschema.Message, error) {
@@ -239,6 +216,7 @@ func (c *Conversation) PrepareInteractiveTurn(ctx context.Context, request inter
 		slog.WarnContext(ctx, fmt.Sprintf("[interactive-agent] reused locked turn check story_id=%s branch_id=%s rule_resolution_id=%s", c.storyID, c.branchID, res.ID))
 		return res, nil
 	}
+	draft := c.turnDraft
 	c.mu.Unlock()
 	storyCtx, err := c.storyContextForCycle()
 	if err != nil {
@@ -265,16 +243,11 @@ func (c *Conversation) PrepareInteractiveTurn(ctx context.Context, request inter
 	if err != nil {
 		return interactive.RuleResolution{}, err
 	}
-	c.mu.Lock()
-	draft := c.turnDraft
-	c.mu.Unlock()
 	draft.RuleResolution = &res
 	if err := c.commitTurnDraft(ctx, draft, &agentschema.ToolResult{ModelContent: string(modelJSON), DisplayContent: string(displayJSON), Details: displayJSON, Status: agentschema.ToolResultSuccess}); err != nil {
 		return interactive.RuleResolution{}, err
 	}
-	c.mu.Lock()
-	c.ruleResolution, c.turnDraft = &res, draft
-	c.mu.Unlock()
+	c.withLock(func() { c.ruleResolution, c.turnDraft = &res, draft })
 	return res, nil
 }
 
@@ -299,7 +272,10 @@ func (c *Conversation) SubmitTurnResult(ctx context.Context, input interactive.T
 		return interactive.TurnSubmissionReceipt{}, err
 	}
 	c.mu.Lock()
-	reqProtag, current := c.requireProtagonistSelection, c.turnProtocol.draft()
+	reqProtag, current := c.requireProtagonistSelection, (*interactive.PreparedTurnSubmission)(nil)
+	if c.turnProtocol.phase == interactiveTurnCollecting {
+		current = c.turnProtocol.submission
+	}
 	c.mu.Unlock()
 	if reqProtag && storyCtx.Meta.Protagonist.Mode == interactive.StoryProtagonistModeDefault {
 		return interactive.TurnSubmissionReceipt{}, fmt.Errorf("select_story_protagonist must succeed before submitting the opening turn")
@@ -325,7 +301,7 @@ func (c *Conversation) SubmitTurnResult(ctx context.Context, input interactive.T
 		Presentation: pres, PresentationReceipt: presReceipt, ActorState: actorState, CurrentState: curState,
 		ChoiceCount: storyCtx.Meta.ChoiceCount, RuleResolution: c.ruleResolution, RuleStateConsumptionMode: director.Strategy.RuleStateConsumptionMode,
 		RequireCompleteInitialState: c.openingStateSchemaDraft != nil && SnapshotTurnCount(storyCtx.Snapshot) == 0,
-		PlanningMode: storyCtx.Meta.PlanningMode, CurrentPlan: storyCtx.Snapshot.BranchPlan,
+		PlanningMode:                storyCtx.Meta.PlanningMode, CurrentPlan: storyCtx.Snapshot.BranchPlan,
 	}, current, input)
 	draft := c.turnDraft
 	c.mu.Unlock()
@@ -354,10 +330,8 @@ func (c *Conversation) SubmitTurnResult(ctx context.Context, input interactive.T
 	if err := c.commitTurnDraft(ctx, draft, &tr); err != nil {
 		return interactive.TurnSubmissionReceipt{}, err
 	}
-	c.mu.Lock()
-	staged := c.turnProtocol.update(prepared)
-	c.turnDraft = draft
-	c.mu.Unlock()
+	var staged bool
+	c.withLock(func() { staged = c.turnProtocol.update(prepared); c.turnDraft = draft })
 	if !staged {
 		slog.WarnContext(ctx, fmt.Sprintf("[interactive-agent] ignored turn result update after protocol lock story_id=%s branch_id=%s", c.storyID, c.branchID))
 		return interactiveTurnResultAlreadyAcceptedReceipt(), nil
@@ -390,27 +364,26 @@ func interactiveContextMessageFromSchema(msg *agents.Message) (interactive.Model
 	}
 	switch cloned.Role {
 	case agents.RoleAssistant:
-		return interactive.ModelContextMessageFromAgent(cloned, cont), true
 	case agents.RoleTool:
 		if strings.TrimSpace(cloned.ToolCallID) == "" && strings.TrimSpace(cloned.ToolName) == "" {
 			return interactive.ModelContextMessage{}, false
 		}
-		return interactive.ModelContextMessageFromAgent(cloned, cont), true
 	case agents.RoleUser:
 		if cloned.TaskCompletion == nil && !agentcontext.IsContextStateMessage(cloned) && !agentschema.IsAgentContinuationMessage(cloned) {
 			return interactive.ModelContextMessage{}, false
 		}
-		return interactive.ModelContextMessageFromAgent(cloned, cont), true
+	default:
+		return interactive.ModelContextMessage{}, false
 	}
-	return interactive.ModelContextMessage{}, false
+	return interactive.ModelContextMessageFromAgent(cloned, cont), true
 }
 
-func schemaMessagesFromInteractiveContext(messages []interactive.ModelContextMessage) []*agents.Message {
-	return interactive.AgentMessagesFromModelContext(messages)
+func (c *Conversation) AppendAssistant(content string) error {
+	return c.AppendAssistantWithThinking(content, "")
 }
-
-func (c *Conversation) AppendAssistant(content string) error        { return c.AppendAssistantWithThinking(content, "") }
-func (c *Conversation) AppendContextMessage(msg *agents.Message) error { return c.AppendContextMessages(msg) }
+func (c *Conversation) AppendContextMessage(msg *agents.Message) error {
+	return c.AppendContextMessages(msg)
+}
 func (c *Conversation) AppendAssistantWithThinking(content, thinking string) error {
 	return c.AppendAssistantWithMetadata(content, thinking, session.MessageMetadata{})
 }
@@ -442,17 +415,14 @@ func (c *Conversation) AppendContextMessages(messages ...*agents.Message) error 
 		return fmt.Errorf("model context batch requires a complete durable cycle identity")
 	}
 	if !hasID || store == nil {
-		c.mu.Lock()
-		c.modelContextMessages = append(c.modelContextMessages, interactive.CloneModelContextMessages(converted)...)
-		c.mu.Unlock()
+		c.withLock(func() {
+			c.modelContextMessages = append(c.modelContextMessages, interactive.CloneModelContextMessages(converted)...)
+		})
 		return nil
 	}
-	if strings.TrimSpace(branchID) == "" {
-		sc, err := store.StoryContext(storyID, "")
-		if err != nil {
-			return err
-		}
-		branchID = sc.Snapshot.BranchID
+	branchID, err := c.resolveBranchID(branchID)
+	if err != nil {
+		return err
 	}
 	intents, err := interactive.NewModelContextBatchIntents(interactive.DomainCommitIdentity{CommandID: cmdID, OperationID: opID, Cycle: id.Cycle}, branchID, seq, converted)
 	if err != nil {
@@ -463,9 +433,7 @@ func (c *Conversation) AppendContextMessages(messages ...*agents.Message) error 
 		if err != nil {
 			return err
 		}
-		c.mu.Lock()
-		c.modelContextBatchSequence = receipt.Event.Sequence + 1
-		c.mu.Unlock()
+		c.withLock(func() { c.modelContextBatchSequence = receipt.Event.Sequence + 1 })
 	}
 	return nil
 }
@@ -495,12 +463,9 @@ func (c *Conversation) CommitAgentCanonicalContext(ctx context.Context, req agen
 	if req.Identity.CommandID != string(id.CommandID) || req.Identity.RunID != string(id.OperationID) || req.Identity.Cycle != id.Cycle {
 		return "", fmt.Errorf("Agent context batch does not match the active Game cycle")
 	}
-	if strings.TrimSpace(branchID) == "" {
-		sc, err := c.store.StoryContext(c.storyID, "")
-		if err != nil {
-			return "", err
-		}
-		branchID = sc.Snapshot.BranchID
+	branchID, err := c.resolveBranchID(branchID)
+	if err != nil {
+		return "", err
 	}
 	intent, err := interactive.NewAgentContextBatchIntent(interactive.DomainCommitIdentity{CommandID: req.Identity.CommandID, OperationID: req.Identity.RunID, Cycle: req.Identity.Cycle}, branchID, req.Sequence, converted)
 	if err != nil {
@@ -515,14 +480,14 @@ func (c *Conversation) CommitAgentCanonicalContext(ctx context.Context, req agen
 	if err != nil {
 		return "", err
 	}
-	c.mu.Lock()
-	if intent.Draft != nil {
-		c.turnDraft = draft
-	}
-	if req.Sequence >= curSeq {
-		c.modelContextBatchSequence = req.Sequence + 1
-	}
-	c.mu.Unlock()
+	c.withLock(func() {
+		if intent.Draft != nil {
+			c.turnDraft = draft
+		}
+		if req.Sequence >= curSeq {
+			c.modelContextBatchSequence = req.Sequence + 1
+		}
+	})
 	return receipt.Revision, nil
 }
 
@@ -550,9 +515,7 @@ func (c *Conversation) stageAssistantOutput(content, thinking string, metadata s
 		content = retained
 	}
 	if strings.TrimSpace(metadata.RunID) != "" || len(metadata.ProviderContinuation) != 0 {
-		c.mu.Lock()
-		c.assistantMetadata = metadata
-		c.mu.Unlock()
+		c.withLock(func() { c.assistantMetadata = metadata })
 	}
 	slog.InfoContext(context.Background(), fmt.Sprintf("[interactive-agent] parse assistant output content story_id=%s branch_id=%s content=%q", c.storyID, c.branchID, content))
 	narrative, err := ParseAssistantOutput(content)
@@ -564,7 +527,12 @@ func (c *Conversation) stageAssistantOutput(content, thinking string, metadata s
 	c.mu.Lock()
 	am := c.assistantMetadata
 	am.RunPath = append([]string(nil), am.RunPath...)
-	id, tr, replaceID := c.agentCycleIdentity, c.turnProtocol.turnResult(), c.replaceTurnID
+	id, replaceID := c.agentCycleIdentity, c.replaceTurnID
+	var tr *interactive.TurnResult
+	if c.turnProtocol.narrativeReady() {
+		r := c.turnProtocol.submission.TurnResult()
+		tr = &r
+	}
 	var baseParent *string
 	if c.baseParentID != nil {
 		v := *c.baseParentID
@@ -587,8 +555,7 @@ func (c *Conversation) stageAssistantOutput(content, thinking string, metadata s
 	if p, ok := c.openingStateSchemaDraft.FinalProposal(); ok {
 		proposal = &p
 	}
-	disp := make([]interactive.DisplayEvent, len(c.displayEvents))
-	copy(disp, c.displayEvents)
+	disp := append([]interactive.DisplayEvent(nil), c.displayEvents...)
 	c.mu.Unlock()
 	if tr == nil {
 		return fmt.Errorf("interactive turn state_changes or choices not completely submitted")
@@ -634,19 +601,18 @@ func (c *Conversation) commitAgentCanonicalOutput(ctx context.Context, message *
 	if message == nil || message.Role != agentschema.Assistant || len(message.ToolCalls) != 0 {
 		return interactive.DomainCommitReceipt{}, fmt.Errorf("canonical game output requires a final assistant message")
 	}
+	metadata.ProviderContinuation = nil
 	if settlement == outputSettledAssistant {
 		metadata.ProviderContinuation = providers.ContinuationExtra(message.Extra)
-	} else {
-		metadata.ProviderContinuation = nil
 	}
 	if err := c.stageAssistantOutput(message.Content, message.ReasoningContent, metadata, settlement, includePlainFinal); err != nil {
 		return interactive.DomainCommitReceipt{}, err
 	}
-	c.mu.Lock()
-	if c.pendingDomainCommit != nil {
-		c.pendingDomainCommit.Request.Checkpoint = checkpoint
-	}
-	c.mu.Unlock()
+	c.withLock(func() {
+		if c.pendingDomainCommit != nil {
+			c.pendingDomainCommit.Request.Checkpoint = checkpoint
+		}
+	})
 	if err := c.CommitAgentCycleStage(ctx, agentrun.DomainCommitOutput, agentrun.Outcome{Status: agentrun.OutcomeCompleted}); err != nil {
 		return interactive.DomainCommitReceipt{}, err
 	}

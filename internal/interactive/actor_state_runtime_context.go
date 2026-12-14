@@ -49,22 +49,20 @@ func ActorStateRuntimeContext(system StoryDirectorActorStateSystem, state map[st
 		blocks = append(blocks, "## Archived Actors (Read-only Index)",
 			"> This section includes only identity and archive provenance needed to decide whether to restore an Actor. Full archived state is excluded from the next-turn context.")
 		for _, a := range archives {
-			var sb strings.Builder
-			fmt.Fprintf(&sb, "### %s\n\n- Actor ID: %s\n", strings.TrimSpace(firstNonEmptyString(a.Name, a.ActorID)), actorStateRuntimeCode(a.ActorID))
+			lines := []string{fmt.Sprintf("### %s\n", firstNonEmptyString(a.Name, a.ActorID)), "- Actor ID: " + actorStateRuntimeCode(a.ActorID)}
 			if a.TemplateID != "" {
-				fmt.Fprintf(&sb, "- Template ID: %s\n", actorStateRuntimeCode(a.TemplateID))
+				lines = append(lines, "- Template ID: "+actorStateRuntimeCode(a.TemplateID))
 			}
 			if a.Reason != "" {
-				fmt.Fprintf(&sb, "- Archive reason: %s\n", strings.TrimSpace(a.Reason))
+				lines = append(lines, "- Archive reason: "+strings.TrimSpace(a.Reason))
 			}
 			if a.SourceTurnID != "" {
-				fmt.Fprintf(&sb, "- Source turn: %s\n", actorStateRuntimeCode(a.SourceTurnID))
+				lines = append(lines, "- Source turn: "+actorStateRuntimeCode(a.SourceTurnID))
 			}
-			blocks = append(blocks, strings.TrimSpace(sb.String()))
+			blocks = append(blocks, strings.Join(lines, "\n"))
 		}
 	}
-	blocks = append(blocks, actorStateRuntimeSubmissionTemplate(system, rawActors, actorIDs, choiceCount))
-	return strings.Join(blocks, "\n\n")
+	return strings.Join(append(blocks, actorStateRuntimeSubmissionTemplate(system, rawActors, actorIDs, choiceCount)), "\n\n")
 }
 
 func actorStateRuntimeActorMarkdown(system StoryDirectorActorStateSystem, state, rawActors map[string]any, actorID string) string {
@@ -72,20 +70,21 @@ func actorStateRuntimeActorMarkdown(system StoryDirectorActorStateSystem, state,
 	if rec == nil {
 		return ""
 	}
-	tid := normalizeActorStateID(fmt.Sprint(rec["template_id"]))
+	tid := rawActorTemplateID(rec)
 	tmpl := actorStateTemplateByID(system, tid)
 	if tmpl.ID == "" {
 		return ""
 	}
 	name, _ := rec["name"].(string)
 	role, _ := rec["role"].(string)
+	desc, _ := rec["description"].(string)
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "### %s\n\n- Actor ID: %s\n- Template ID: %s\n", strings.TrimSpace(firstNonEmptyString(name, actorID)), actorStateRuntimeCode(actorID), actorStateRuntimeCode(tid))
+	fmt.Fprintf(&sb, "### %s\n\n- Actor ID: %s\n- Template ID: %s\n", firstNonEmptyString(name, actorID), actorStateRuntimeCode(actorID), actorStateRuntimeCode(tid))
 	if strings.TrimSpace(role) != "" {
 		fmt.Fprintf(&sb, "- Role: %s\n", strings.TrimSpace(role))
 	}
-	if desc := strings.TrimSpace(fmt.Sprint(rec["description"])); desc != "" && desc != "<nil>" {
-		fmt.Fprintf(&sb, "- Actor description: %s\n", desc)
+	if strings.TrimSpace(desc) != "" {
+		fmt.Fprintf(&sb, "- Actor description: %s\n", strings.TrimSpace(desc))
 	}
 	rawState, _ := rec["state"].(map[string]any)
 	for _, f := range tmpl.Fields {
@@ -167,12 +166,11 @@ func actorStateRuntimeFieldMarkdown(f ActorStateField) string {
 	if len(f.Options) > 0 {
 		parts = append(parts, "allowed values "+actorStateRuntimeValue(f.Options))
 	}
-	constraints := ""
-	if len(parts) > 0 {
-		constraints = " (" + strings.Join(parts, "; ") + ")"
-	}
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "- %s: %s%s", actorStateRuntimeCode(actorStateFieldID(f)), f.Type, constraints)
+	fmt.Fprintf(&sb, "- %s: %s", actorStateRuntimeCode(actorStateFieldID(f)), f.Type)
+	if len(parts) > 0 {
+		fmt.Fprintf(&sb, " (%s)", strings.Join(parts, "; "))
+	}
 	if f.Default != nil {
 		fmt.Fprintf(&sb, "; default=%s", actorStateRuntimeValue(f.Default))
 	}
@@ -192,7 +190,7 @@ func actorStateRuntimeSubmissionTemplate(system StoryDirectorActorStateSystem, r
 	aid, fid, exVal := "{{actor_id}}", "{{field_id}}", any("{{new_value_matching_field_type}}")
 	for _, id := range actorIDs {
 		rec, _ := rawActors[id].(map[string]any)
-		if tmpl := actorStateTemplateByID(system, normalizeActorStateID(fmt.Sprint(rec["template_id"]))); len(tmpl.Fields) > 0 {
+		if tmpl := actorStateTemplateByID(system, rawActorTemplateID(rec)); len(tmpl.Fields) > 0 {
 			aid, fid, exVal = id, actorStateFieldID(tmpl.Fields[0]), actorStateRuntimeExampleValue(tmpl.Fields[0])
 			break
 		}
@@ -219,7 +217,7 @@ func actorStateRuntimeExampleValue(f ActorStateField) any {
 	}
 	switch f.Type {
 	case "number":
-		v := float64(1)
+		v := 1.0
 		if f.Min != nil {
 			v = *f.Min
 		}
@@ -252,7 +250,7 @@ func actorStateRuntimeCode(v string) string {
 		fence += "`"
 	}
 	if len(fence) > 1 {
-		v = " " + v + " "
+		return fence + " " + v + " " + fence
 	}
 	return fence + v + fence
 }

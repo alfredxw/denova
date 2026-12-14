@@ -1,16 +1,23 @@
 package interactive
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
+	"math"
+	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"denova/internal/book"
+	"denova/internal/book/lore"
 	imagepreset "denova/internal/image/preset"
 
 	agentexecution "github.com/alfredxw/denova/agent/engine/execution"
@@ -18,9 +25,9 @@ import (
 )
 
 const (
-	StoryTitleSourcePending   = "pending"
-	StoryTitleSourceGenerated = "generated"
-	StoryTitleSourceUser      = "user"
+	StoryTitleSourcePending     = "pending"
+	StoryTitleSourceGenerated   = "generated"
+	StoryTitleSourceUser        = "user"
 	maxGeneratedStoryTitleRunes = 32
 
 	MinStoryCheckDifficultyShift = -2
@@ -39,6 +46,8 @@ const (
 var (
 	ErrSpeechContentMode       = errors.New("invalid speech content mode")
 	ErrNarrativeStyleOverrides = errors.New("invalid story narrative style overrides")
+	ErrDefaultBackground       = errors.New("default background must be an enabled associated local image")
+	ErrDefaultAmbient          = errors.New("default ambient must be an enabled associated local audio file")
 )
 
 type StorySpeechSettings struct {
@@ -64,14 +73,57 @@ type NarrativeSlotOverride struct {
 	Content *string `json:"content,omitempty"`
 }
 
+type StoryPresentationSettings struct {
+	Background        bool                  `json:"background"`
+	DefaultBackground *PresentationMaterial `json:"default_background,omitempty"`
+	Characters        bool                  `json:"characters"`
+	Ambient           bool                  `json:"ambient"`
+	DefaultAmbient    *PresentationMaterial `json:"default_ambient,omitempty"`
+}
+
+type PresentationMaterial struct {
+	ItemID  string      `json:"item_id"`
+	AssetID string      `json:"asset_id"`
+	Path    string      `json:"path"`
+	Name    string      `json:"name"`
+	Focus   *ImageFocus `json:"focus,omitempty"`
+}
+
+type ImageFocus struct {
+	X float64 `json:"x"`
+	Y float64 `json:"y"`
+}
+
+type TurnPresentation struct {
+	Background *PresentationMaterial  `json:"background,omitempty"`
+	Characters []PresentationMaterial `json:"characters,omitempty"`
+	Ambient    *PresentationMaterial  `json:"ambient,omitempty"`
+}
+
+type PresentationPatchSchema struct {
+	Background *PresentationReferenceSchema  `json:"background,omitempty" jsonschema_description:"Replace the background with an enabled Lore image reference. null clears it; omission preserves it."`
+	Characters []PresentationReferenceSchema `json:"characters,omitempty" jsonschema_description:"Patch characters by Lore item_id. Omitted characters and an empty array preserve the cast. Existing characters keep their position; new ones append. At most 16 characters can be on stage."`
+	Ambient    *PresentationReferenceSchema  `json:"ambient,omitempty" jsonschema_description:"Replace the single looping ambience with an enabled local Lore audio reference. null clears it; omission preserves it. Select for the final scene, not mentions or memories."`
+}
+
+type PresentationReferenceSchema struct {
+	ItemID  string  `json:"item_id" jsonschema_description:"Exact enabled Lore item ID, not an Actor ID."`
+	AssetID *string `json:"asset_id" jsonschema_description:"Exact associated asset ID: an image for background/characters or audio for ambient. For a character only, explicit null removes that character. Missing or invalid IDs preserve the previous slot."`
+}
+
+type PresentationReceipt struct {
+	Applied int      `json:"applied"`
+	Ignored int      `json:"ignored"`
+	Reasons []string `json:"reasons,omitempty"`
+}
+
 func jsonClone[T any](v T) (T, error) {
 	var out T
 	data, err := json.Marshal(v)
 	if err != nil {
 		return out, err
 	}
-	err = json.Unmarshal(data, &out)
-	return out, err
+	return out, json.Unmarshal(data, &out)
 }
 
 func normalizeStoryTitleSource(source string) string {
@@ -99,12 +151,11 @@ func generatePendingStoryTitle(meta *StoryMeta, narrative string) bool {
 	if meta == nil || normalizeStoryTitleSource(meta.TitleSource) != StoryTitleSourcePending {
 		return false
 	}
-	title := generatedStoryTitle(narrative)
-	if title == "" {
-		return false
+	if title := generatedStoryTitle(narrative); title != "" {
+		meta.Title, meta.TitleSource = title, StoryTitleSourceGenerated
+		return true
 	}
-	meta.Title, meta.TitleSource = title, StoryTitleSourceGenerated
-	return true
+	return false
 }
 
 func defaultStoryTitle(stories []StorySummary) string {
@@ -139,8 +190,7 @@ func validateStorySpeechSettings(s StorySpeechSettings) error {
 func normalizeStoryCheckSettings(s StoryCheckSettings) StoryCheckSettings {
 	s.DifficultyShift = max(MinStoryCheckDifficultyShift, min(MaxStoryCheckDifficultyShift, s.DifficultyShift))
 	s.RollModifier = max(MinStoryCheckRollModifier, min(MaxStoryCheckRollModifier, s.RollModifier))
-	s.RuleStateConsumptionMode = normalizeRuleStateConsumptionMode(s.RuleStateConsumptionMode)
-	s.RuleVisibilityMode = normalizeRuleVisibilityMode(s.RuleVisibilityMode)
+	s.RuleStateConsumptionMode, s.RuleVisibilityMode = normalizeRuleStateConsumptionMode(s.RuleStateConsumptionMode), normalizeRuleVisibilityMode(s.RuleVisibilityMode)
 	return s
 }
 
@@ -192,17 +242,11 @@ func validateNarrativeStyleOverrides(v *StoryNarrativeStyleOverrides, styleID st
 }
 
 func normalizeStoryProtagonist(p StoryProtagonist) StoryProtagonist {
-	mode := strings.ToLower(strings.TrimSpace(p.Mode))
-	if mode == "" {
-		mode = StoryProtagonistModeDefault
-	}
+	mode := firstNonEmptyString(strings.ToLower(strings.TrimSpace(p.Mode)), StoryProtagonistModeDefault)
 	if mode == StoryProtagonistModeDefault {
 		return StoryProtagonist{Mode: StoryProtagonistModeDefault}
 	}
-	res := StoryProtagonist{
-		Mode: mode, Name: strings.TrimSpace(p.Name), Profile: strings.TrimSpace(p.Profile),
-		SourceLoreItemID: strings.TrimSpace(p.SourceLoreItemID), SourceLoreUpdatedAt: strings.TrimSpace(p.SourceLoreUpdatedAt),
-	}
+	res := StoryProtagonist{Mode: mode, Name: strings.TrimSpace(p.Name), Profile: strings.TrimSpace(p.Profile), SourceLoreItemID: strings.TrimSpace(p.SourceLoreItemID), SourceLoreUpdatedAt: strings.TrimSpace(p.SourceLoreUpdatedAt)}
 	if mode == StoryProtagonistModeCustom {
 		res.SourceLoreItemID, res.SourceLoreUpdatedAt = "", ""
 	}
@@ -238,8 +282,7 @@ func applyStoryProtagonistToActorState(system StoryDirectorActorStateSystem, p S
 }
 
 func StoryProtagonistContext(p StoryProtagonist) string {
-	p = normalizeStoryProtagonist(p)
-	if p.Mode == StoryProtagonistModeDefault {
+	if p = normalizeStoryProtagonist(p); p.Mode == StoryProtagonistModeDefault {
 		return ""
 	}
 	out := "The player controls this story-owned protagonist. Treat this snapshot as canonical for identity and backstory.\n" +
@@ -269,12 +312,11 @@ func StoryOpeningInstruction(meta StoryMeta) (string, error) {
 	default:
 		return "", fmt.Errorf("unsupported story opening mode: %q", meta.Opening.Mode)
 	}
-	premise := firstNonEmptyString(meta.Origin, "No additional premise was provided.")
 	parts := []string{"[Source: story opening configuration; purpose: generate the first playable turn]"}
 	if meta.TitleSource != StoryTitleSourcePending {
 		parts = append(parts, "Story title: "+strings.TrimSpace(meta.Title))
 	}
-	parts = append(parts, "Story premise: "+premise, source)
+	parts = append(parts, "Story premise: "+firstNonEmptyString(meta.Origin, "No additional premise was provided."), source)
 	if meta.Protagonist.Mode == StoryProtagonistModeDefault {
 		parts = append(parts, "No protagonist tag matched. Before writing prose, choose the best player-controlled protagonist from the provided enabled Lore character catalog and call select_story_protagonist with that character's exact Lore item ID. Every enabled Lore character is eligible; tags are recommendations, never restrictions.")
 	}
@@ -304,58 +346,47 @@ func normalizeStoryReplyTargetChars(v int) int {
 	}
 	return v
 }
-
 func normalizeStoryChoiceCount(v int) int {
 	if v == 0 {
 		return DefaultStoryChoiceCount
 	}
 	return v
 }
-
 func validateStoryChoiceCount(v int) error {
 	if v < MinStoryChoiceCount || v > MaxStoryChoiceCount {
 		return fmt.Errorf("story choice count must be between %d and %d", MinStoryChoiceCount, MaxStoryChoiceCount)
 	}
 	return nil
 }
-
 func normalizedGamePlanningTemplateID(id string) string {
 	return firstNonEmptyString(NormalizeGamePlanningTemplateID(id), DefaultGamePlanningTemplateID)
 }
 
+func normalizeStoryPolicyPtr(p *StoryStateSchemaPolicy) *StoryStateSchemaPolicy {
+	if p == nil {
+		return fixedStoryStateSchemaPolicy()
+	}
+	return cloneStoryStateSchemaPolicy(p)
+}
+
 func normalizeStorySummary(s StorySummary) StorySummary {
-	s.TitleSource = normalizeStoryTitleSource(s.TitleSource)
-	s.PlanningTemplateID = firstNonEmptyString(NormalizeGamePlanningTemplateID(s.PlanningTemplateID), DefaultGamePlanningTemplateID)
-	s.LegacyStoryDirectorID = ""
-	s.PlanningMode = normalizeStoryPlanningMode(s.PlanningMode)
-	s.ReplyTargetChars, s.ChoiceCount = normalizeStoryReplyTargetChars(s.ReplyTargetChars), normalizeStoryChoiceCount(s.ChoiceCount)
+	s.TitleSource, s.PlanningTemplateID, s.LegacyStoryDirectorID = normalizeStoryTitleSource(s.TitleSource), normalizedGamePlanningTemplateID(s.PlanningTemplateID), ""
+	s.PlanningMode, s.ReplyTargetChars, s.ChoiceCount = normalizeStoryPlanningMode(s.PlanningMode), normalizeStoryReplyTargetChars(s.ReplyTargetChars), normalizeStoryChoiceCount(s.ChoiceCount)
 	s.Protagonist, s.Opening = normalizeStoryProtagonist(s.Protagonist), normalizeStoryOpeningConfig(s.Opening)
 	s.ImageSettings, s.PresentationSettings = normalizeStoryImageSettings(s.ImageSettings), NormalizeStoryPresentationSettings(s.PresentationSettings)
 	s.SpeechSettings, s.CheckSettings = normalizeStorySpeechSettings(s.SpeechSettings), normalizeStoryCheckSettings(s.CheckSettings)
-	s.ModuleRefs = cloneStoryDirectorModuleRefs(s.ModuleRefs)
-	if s.StateSchemaPolicy == nil {
-		s.StateSchemaPolicy = fixedStoryStateSchemaPolicy()
-	} else {
-		s.StateSchemaPolicy = cloneStoryStateSchemaPolicy(s.StateSchemaPolicy)
-	}
+	s.ModuleRefs, s.StateSchemaPolicy = cloneStoryDirectorModuleRefs(s.ModuleRefs), normalizeStoryPolicyPtr(s.StateSchemaPolicy)
 	return s
 }
 
 func normalizeStoryMeta(m StoryMeta) StoryMeta {
-	legacyFixed := m.StateSchemaPolicy == nil
 	m.TitleSource = normalizeStoryTitleSource(m.TitleSource)
-	m.PlanningTemplateID = firstNonEmptyString(NormalizeGamePlanningTemplateID(firstNonEmptyString(m.PlanningTemplateID, m.StoryDirectorID)), DefaultGamePlanningTemplateID)
-	m.PlanningMode = normalizeStoryPlanningMode(m.PlanningMode)
-	m.ReplyTargetChars, m.ChoiceCount = normalizeStoryReplyTargetChars(m.ReplyTargetChars), normalizeStoryChoiceCount(m.ChoiceCount)
+	m.PlanningTemplateID = normalizedGamePlanningTemplateID(firstNonEmptyString(m.PlanningTemplateID, m.StoryDirectorID))
+	m.PlanningMode, m.ReplyTargetChars, m.ChoiceCount = normalizeStoryPlanningMode(m.PlanningMode), normalizeStoryReplyTargetChars(m.ReplyTargetChars), normalizeStoryChoiceCount(m.ChoiceCount)
 	m.Protagonist, m.Opening = normalizeStoryProtagonist(m.Protagonist), normalizeStoryOpeningConfig(m.Opening)
 	m.ImageSettings, m.PresentationSettings = normalizeStoryImageSettings(m.ImageSettings), NormalizeStoryPresentationSettings(m.PresentationSettings)
 	m.SpeechSettings, m.CheckSettings = normalizeStorySpeechSettings(m.SpeechSettings), normalizeStoryCheckSettings(m.CheckSettings)
-	m.ActorStateSchema, m.ModuleRefs = normalizeActorStateSchemaSnapshot(m.ActorStateSchema), cloneStoryDirectorModuleRefs(m.ModuleRefs)
-	if legacyFixed {
-		m.StateSchemaPolicy = fixedStoryStateSchemaPolicy()
-	} else {
-		m.StateSchemaPolicy = cloneStoryStateSchemaPolicy(m.StateSchemaPolicy)
-	}
+	m.ActorStateSchema, m.ModuleRefs, m.StateSchemaPolicy = normalizeActorStateSchemaSnapshot(m.ActorStateSchema), cloneStoryDirectorModuleRefs(m.ModuleRefs), normalizeStoryPolicyPtr(m.StateSchemaPolicy)
 	normalizeFixedStoryStateSchemaInitialization(&m)
 	return m
 }
@@ -405,14 +436,239 @@ func normalizeStoryImageSettings(s StoryImageSettings) StoryImageSettings {
 	if interval <= 0 {
 		interval = 3
 	}
-	return StoryImageSettings{
-		Mode: mode, IntervalTurns: min(50, interval),
-		PresetID: firstNonEmptyString(imagepreset.NormalizeID(s.PresetID), imagepreset.DefaultID),
-	}
+	return StoryImageSettings{Mode: mode, IntervalTurns: min(50, interval), PresetID: firstNonEmptyString(imagepreset.NormalizeID(s.PresetID), imagepreset.DefaultID)}
 }
 
 func newID(prefix string) string {
 	var b [4]byte
 	_, _ = rand.Read(b[:])
 	return prefix + "_" + strconv.FormatInt(time.Now().UnixNano(), 36) + hex.EncodeToString(b[:])
+}
+
+func (m PresentationMaterial) clone() PresentationMaterial {
+	if m.Focus != nil {
+		f := *m.Focus
+		m.Focus = &f
+	}
+	return m
+}
+func cloneMaterialPtr(m *PresentationMaterial) *PresentationMaterial {
+	if m == nil {
+		return nil
+	}
+	cp := m.clone()
+	return &cp
+}
+func (f *ImageFocus) valid() bool {
+	return f == nil || (!math.IsNaN(f.X) && !math.IsNaN(f.Y) && f.X >= 0 && f.X <= 1 && f.Y >= 0 && f.Y <= 1)
+}
+
+func NormalizeStoryPresentationSettings(settings *StoryPresentationSettings) *StoryPresentationSettings {
+	if settings == nil {
+		return &StoryPresentationSettings{Background: true, Characters: true}
+	}
+	cp := *settings
+	cp.DefaultBackground, cp.DefaultAmbient = cloneMaterialPtr(settings.DefaultBackground), cloneMaterialPtr(settings.DefaultAmbient)
+	return &cp
+}
+
+func (p *TurnPresentation) Clone() *TurnPresentation {
+	if p == nil {
+		return nil
+	}
+	cp := *p
+	cp.Background, cp.Ambient, cp.Characters = cloneMaterialPtr(p.Background), cloneMaterialPtr(p.Ambient), append([]PresentationMaterial(nil), p.Characters...)
+	for i := range cp.Characters {
+		cp.Characters[i] = cp.Characters[i].clone()
+	}
+	return &cp
+}
+
+func ApplyPresentationPatch(base *TurnPresentation, raw json.RawMessage, settings *StoryPresentationSettings, resolve func(itemID, assetID, mimePrefix string) (PresentationMaterial, error)) (*TurnPresentation, *PresentationReceipt) {
+	result := base.Clone()
+	if result == nil {
+		result = &TurnPresentation{}
+	}
+	if len(raw) == 0 {
+		return result, nil
+	}
+	receipt := &PresentationReceipt{}
+	ignore := func(reason string) {
+		receipt.Ignored++
+		if len(receipt.Reasons) < 8 {
+			receipt.Reasons = append(receipt.Reasons, reason)
+		}
+	}
+	var patch map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &patch); err != nil || patch == nil {
+		ignore("presentation must be an object; previous stage retained")
+		return result, receipt
+	}
+	settings = NormalizeStoryPresentationSettings(settings)
+	enabled := map[string]bool{"background": settings.Background, "characters": settings.Characters, "ambient": settings.Ambient}
+	apply := func(raw json.RawMessage, layer string, index int) {
+		label := layer
+		if layer == "characters" {
+			label = fmt.Sprintf("characters[%d]", index)
+		}
+		if !enabled[layer] {
+			ignore(label + ": layer disabled")
+			return
+		}
+		if layer != "characters" && bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+			if layer == "background" {
+				result.Background = nil
+			} else {
+				result.Ambient = nil
+			}
+			receipt.Applied++
+			return
+		}
+		var ref struct {
+			ItemID  string          `json:"item_id"`
+			AssetID json.RawMessage `json:"asset_id"`
+		}
+		if err := json.Unmarshal(raw, &ref); err != nil || ref.ItemID == "" || len(ref.AssetID) == 0 {
+			ignore(label + ": item_id and asset_id are required")
+			return
+		}
+		pos := slices.IndexFunc(result.Characters, func(c PresentationMaterial) bool { return c.ItemID == ref.ItemID })
+		if layer == "characters" && bytes.Equal(bytes.TrimSpace(ref.AssetID), []byte("null")) {
+			if pos >= 0 {
+				result.Characters = slices.Delete(result.Characters, pos, pos+1)
+			}
+			receipt.Applied++
+			return
+		}
+		var assetID string
+		if err := json.Unmarshal(ref.AssetID, &assetID); err != nil || assetID == "" {
+			ignore(label + ": invalid asset_id")
+			return
+		}
+		mime := "image/"
+		if layer == "ambient" {
+			mime = "audio/"
+		}
+		mat, err := resolve(ref.ItemID, assetID, mime)
+		if err != nil {
+			ignore(label + ": " + err.Error())
+			return
+		}
+		switch {
+		case layer == "background":
+			if prev := result.Background; prev != nil && prev.ItemID == mat.ItemID && prev.AssetID == mat.AssetID && prev.Path == mat.Path {
+				mat.Focus = prev.Focus
+			}
+			result.Background = &mat
+		case layer == "ambient":
+			result.Ambient = &mat
+		case pos >= 0:
+			result.Characters[pos] = mat
+		case len(result.Characters) < 16:
+			result.Characters = append(result.Characters, mat)
+		default:
+			ignore(label + ": stage supports at most 16 characters")
+			return
+		}
+		receipt.Applied++
+	}
+	if bg, ok := patch["background"]; ok {
+		apply(bg, "background", 0)
+	}
+	if amb, ok := patch["ambient"]; ok {
+		apply(amb, "ambient", 0)
+	}
+	if rawChars, ok := patch["characters"]; ok {
+		var chars []json.RawMessage
+		if err := json.Unmarshal(rawChars, &chars); err != nil || bytes.Equal(bytes.TrimSpace(rawChars), []byte("null")) {
+			ignore("characters must be an array; previous cast retained")
+		} else {
+			for i, c := range chars {
+				apply(c, "characters", i)
+			}
+		}
+	}
+	return result, receipt
+}
+
+func (s *Store) resolveStoryPresentationSettings(input, current *StoryPresentationSettings) (*StoryPresentationSettings, error) {
+	settings, cur := NormalizeStoryPresentationSettings(input), NormalizeStoryPresentationSettings(current)
+	resolveDefault := func(layer string, sel, prev *PresentationMaterial, allow *StoryPresentationSettings, keepFocus bool, sentinel error) (*PresentationMaterial, error) {
+		if sel == nil {
+			return nil, nil
+		}
+		if keepFocus && !sel.Focus.valid() {
+			return nil, sentinel
+		}
+		if current != nil && prev != nil && sel.ItemID == prev.ItemID && sel.AssetID == prev.AssetID {
+			out := prev.clone()
+			if keepFocus {
+				out.Focus = sel.Focus
+			}
+			return &out, nil
+		}
+		raw, _ := json.Marshal(map[string]any{layer: sel})
+		stage, receipt := ResolvePresentationPatch(s.root, nil, raw, allow)
+		if receipt.Ignored > 0 {
+			slog.Warn("[interactive-presentation] default "+layer+" rejected", "item_id", sel.ItemID, "asset_id", sel.AssetID, "reasons", receipt.Reasons)
+			return nil, sentinel
+		}
+		out := stage.Ambient
+		if layer == "background" {
+			out = stage.Background
+			if out != nil && keepFocus {
+				out.Focus = sel.Focus
+			}
+		}
+		return out, nil
+	}
+	var err error
+	if settings.DefaultAmbient, err = resolveDefault("ambient", settings.DefaultAmbient, cur.DefaultAmbient, &StoryPresentationSettings{Ambient: true}, false, ErrDefaultAmbient); err != nil {
+		return nil, err
+	}
+	settings.DefaultBackground, err = resolveDefault("background", settings.DefaultBackground, cur.DefaultBackground, nil, true, ErrDefaultBackground)
+	return settings, err
+}
+
+func ResolvePresentationPatch(workspace string, base *TurnPresentation, raw json.RawMessage, settings *StoryPresentationSettings) (*TurnPresentation, *PresentationReceipt) {
+	var items []lore.Item
+	var loadErr error
+	loaded := false
+	return ApplyPresentationPatch(base, raw, settings, func(itemID, assetID, mimePrefix string) (PresentationMaterial, error) {
+		if !loaded {
+			items, loadErr = lore.NewStore(workspace).List()
+			loaded = true
+		}
+		if loadErr != nil {
+			slog.Warn("[interactive-presentation] failed to read Lore materials", "error", loadErr)
+			return PresentationMaterial{}, fmt.Errorf("material catalog unavailable")
+		}
+		for _, item := range items {
+			if item.ID != itemID {
+				continue
+			}
+			for _, m := range item.ResolvedMaterials {
+				if m.ID != assetID || !strings.HasPrefix(m.MIMEType, mimePrefix) {
+					continue
+				}
+				full, err := book.SafePath(workspace, m.Path)
+				if err != nil {
+					break
+				}
+				root, rErr := filepath.EvalSymlinks(workspace)
+				res, pErr := filepath.EvalSymlinks(full)
+				info, sErr := os.Stat(full)
+				if rErr != nil || pErr != nil || sErr != nil || !info.Mode().IsRegular() || res != filepath.Join(root, filepath.FromSlash(m.Path)) {
+					break
+				}
+				sel := PresentationMaterial{ItemID: item.ID, AssetID: m.ID, Path: m.Path, Name: m.Name}
+				if enc, _ := json.Marshal(sel); len(enc) > 2048 {
+					return PresentationMaterial{}, fmt.Errorf("material identity exceeds 2048 bytes")
+				}
+				return sel, nil
+			}
+			break
+		}
+		return PresentationMaterial{}, fmt.Errorf("enabled associated %s material or local file unavailable", mimePrefix)
+	})
 }

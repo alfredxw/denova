@@ -12,6 +12,9 @@ import (
 	"slices"
 	"sort"
 	"strings"
+
+	"golang.org/x/text/cases"
+	"golang.org/x/text/unicode/norm"
 )
 
 const (
@@ -44,6 +47,75 @@ const (
 	storyContextCurrentEventField    = "当前事件"
 )
 
+// TurnResult is the complete hidden result produced by the Game Agent.
+type TurnResult struct {
+	Presentation *TurnPresentation         `json:"presentation,omitempty"`
+	StateUpdates []interactivestate.Update `json:"state_updates"`
+	Choices      []string                  `json:"choices"`
+	PlanUpdate   *string                   `json:"-"`
+}
+
+func NormalizeTurnResult(result TurnResult) TurnResult {
+	result.Presentation = result.Presentation.Clone()
+	result.StateUpdates = interactivestate.NormalizeUpdates(result.StateUpdates)
+	result.Choices = normalizeChoiceListLimit(result.Choices, MaxStoryChoiceCount+1)
+	if result.PlanUpdate != nil {
+		v := normalizeBranchPlanMarkdown(*result.PlanUpdate)
+		result.PlanUpdate = &v
+	}
+	return result
+}
+
+func ValidateTurnResult(result TurnResult, configuredChoiceCount ...int) error {
+	count := DefaultStoryChoiceCount
+	if len(configuredChoiceCount) > 0 {
+		count = normalizeStoryChoiceCount(configuredChoiceCount[0])
+	}
+	return validateTurnResult(result, count, false)
+}
+
+func validateTurnResult(result TurnResult, configuredChoiceCount int, terminal bool) error {
+	count := normalizeStoryChoiceCount(configuredChoiceCount)
+	if err := validateStoryChoiceCount(count); err != nil {
+		return err
+	}
+	for i, u := range result.StateUpdates {
+		if err := interactivestate.ValidateUpdate(u); err != nil {
+			return fmt.Errorf("TurnResult state_updates[%d] is invalid: %w", i, err)
+		}
+	}
+	if result.PlanUpdate != nil {
+		if err := validateBranchPlanMarkdown(*result.PlanUpdate); err != nil {
+			return fmt.Errorf("TurnResult plan_update is invalid: %w", err)
+		}
+	}
+	if terminal {
+		if len(result.Choices) != 0 {
+			return fmt.Errorf("TurnResult choices must be empty for an explicitly terminal turn")
+		}
+		return nil
+	}
+	if len(result.Choices) != count {
+		return fmt.Errorf("TurnResult choices must contain exactly %d distinct action suggestions", count)
+	}
+	return nil
+}
+
+func normalizeTurnResultPointer(result *TurnResult, configuredChoiceCount int, terminal bool) *TurnResult {
+	if result == nil {
+		return nil
+	}
+	norm := NormalizeTurnResult(*result)
+	if err := validateTurnResult(norm, configuredChoiceCount, terminal); err != nil {
+		return nil
+	}
+	return &norm
+}
+
+func normalizedChoiceKey(value string) string {
+	return cases.Fold().String(norm.NFKC.String(strings.TrimSpace(value)))
+}
+
 // TurnStateChangeInput is the model-facing state mutation shape compiled
 // directly into ActorStateOp/Op in a single pass.
 type TurnStateChangeInput struct {
@@ -60,8 +132,6 @@ type TurnStateChangeInput struct {
 	Reason       string         `json:"reason,omitempty" jsonschema_description:"Non-empty reason required only for archive/restore. For archive, cite facts established by prose that confirm death or permanent departure. For restore, cite facts established by prose that confirm the archived Actor's return."`
 }
 
-// TurnSubmissionDiagnostic is bounded, English-only, and points to the exact
-// independently retryable module and operation.
 type TurnSubmissionDiagnostic struct {
 	Module    string `json:"module"`
 	Index     *int   `json:"index,omitempty"`
@@ -99,9 +169,6 @@ type TurnPlanUpdateReceipt struct {
 	RetainedDraft    bool     `json:"retained_draft,omitempty"`
 }
 
-// TurnSubmissionInput holds independently retryable modules decoded from one
-// submit_interactive_turn call. Model calls populate StateChanges directly;
-// StateUpdates remains supported for legacy programmatic/test callers.
 type TurnSubmissionInput struct {
 	Presentation json.RawMessage
 	StateChanges *[]TurnStateChangeInput
@@ -149,10 +216,10 @@ func (s *PreparedTurnSubmission) Ready() bool {
 }
 
 // DecodeInteractiveTurnSubmissionInput independently decodes state_changes,
-// choices, and plan_update directly into structured fields without JSON Pointer roundtrips.
+// choices, and plan_update directly into structured fields.
 func DecodeInteractiveTurnSubmissionInput(arguments string) TurnSubmissionInput {
-	if len([]byte(arguments)) > maxTurnSubmissionArgumentsBytes {
-		return invalidTopLevelSubmission("submission_too_large", fmt.Sprintf("%d bytes", len([]byte(arguments))), fmt.Sprintf("Tool arguments exceed %d bytes.", maxTurnSubmissionArgumentsBytes))
+	if len(arguments) > maxTurnSubmissionArgumentsBytes {
+		return invalidTopLevelSubmission("submission_too_large", fmt.Sprintf("%d bytes", len(arguments)), fmt.Sprintf("Tool arguments exceed %d bytes.", maxTurnSubmissionArgumentsBytes))
 	}
 	var root map[string]json.RawMessage
 	if err := decodeStrictJSON([]byte(arguments), &root, false); err != nil {
@@ -161,31 +228,23 @@ func DecodeInteractiveTurnSubmissionInput(arguments string) TurnSubmissionInput 
 	if root == nil {
 		return invalidTopLevelSubmission(TurnSubmissionDiagnosticInvalidTopLevel, "null", "Turn submission arguments must be an object.")
 	}
-	var unknown []string
-	for key := range root {
-		if key != TurnSubmissionModuleStateChanges && key != TurnSubmissionModuleChoices && key != TurnSubmissionModulePlanUpdate && key != "presentation" {
-			unknown = append(unknown, key)
-		}
-	}
-	if len(unknown) > 0 {
-		sort.Strings(unknown)
+	if unknown := unknownKeys(root, TurnSubmissionModuleStateChanges, TurnSubmissionModuleChoices, TurnSubmissionModulePlanUpdate, "presentation"); len(unknown) > 0 {
 		return invalidTopLevelSubmission(TurnSubmissionDiagnosticInvalidTopLevel, strings.Join(unknown, ","), "Turn submission arguments may only contain state_changes, choices, and optional plan_update and presentation.")
 	}
-
 	input := TurnSubmissionInput{Presentation: root["presentation"]}
 	if raw, ok := root[TurnSubmissionModuleStateChanges]; ok {
-		changes, diags := decodeStateChangesModule(raw)
-		input.Diagnostics = append(input.Diagnostics, diags...)
-		if len(diags) == 0 {
+		if changes, diags := decodeStateChangesModule(raw); len(diags) > 0 {
+			input.Diagnostics = append(input.Diagnostics, diags...)
+		} else {
 			input.StateChanges = &changes
 			updates := legacyUpdatesFromStateChanges(changes)
 			input.StateUpdates = &updates
 		}
 	}
 	if raw, ok := root[TurnSubmissionModuleChoices]; ok {
-		choices, diags := decodeChoicesModule(raw)
-		input.Diagnostics = append(input.Diagnostics, diags...)
-		if len(diags) == 0 {
+		if choices, diags := decodeChoicesModule(raw); len(diags) > 0 {
+			input.Diagnostics = append(input.Diagnostics, diags...)
+		} else {
 			input.Choices = &choices
 		}
 	}
@@ -205,22 +264,18 @@ func PrepareTurnSubmission(validation TurnSubmissionContext, current *PreparedTu
 		prepared.result.Presentation = validation.Presentation.Clone()
 	}
 	planningEnabled := normalizeStoryPlanningMode(validation.PlanningMode) == StoryPlanningModeEnabled
-	diagnostics := make([]TurnSubmissionDiagnostic, 0, len(input.Diagnostics))
-	rejected := map[string]bool{}
+	diagnostics, rejected := make([]TurnSubmissionDiagnostic, 0, len(input.Diagnostics)), map[string]bool{}
 	planDiagnostics, planFatal := false, false
 	for _, d := range input.Diagnostics {
-		if (d.Module == TurnSubmissionModulePlanUpdate && !planningEnabled) ||
+		if (d.Module == TurnSubmissionModulePlanUpdate && (!planningEnabled || prepared.planUpdateAccepted)) ||
 			(d.Module == TurnSubmissionModuleStateChanges && prepared.stateUpdatesAccepted) ||
-			(d.Module == TurnSubmissionModuleChoices && prepared.choicesAccepted) ||
-			(d.Module == TurnSubmissionModulePlanUpdate && prepared.planUpdateAccepted) {
+			(d.Module == TurnSubmissionModuleChoices && prepared.choicesAccepted) {
 			continue
 		}
 		diagnostics = append(diagnostics, d)
 		if d.Module == TurnSubmissionModulePlanUpdate {
 			planDiagnostics, prepared.planUpdateStarted = true, true
-			if d.Index == nil {
-				planFatal = true
-			}
+			planFatal = planFatal || d.Index == nil
 		} else if d.Module == TurnSubmissionModuleStateChanges || d.Module == TurnSubmissionModuleChoices {
 			rejected[d.Module] = true
 		}
@@ -228,59 +283,51 @@ func PrepareTurnSubmission(validation TurnSubmissionContext, current *PreparedTu
 
 	if (input.StateChanges != nil || input.StateUpdates != nil) && !prepared.stateUpdatesAccepted && !rejected[TurnSubmissionModuleStateChanges] {
 		var changes []TurnStateChangeInput
-		var convErrs []*StateUpdateValidationError
+		var valErrs []*StateUpdateValidationError
 		if input.StateChanges != nil {
 			changes = append([]TurnStateChangeInput(nil), (*input.StateChanges)...)
 		} else {
-			changes, convErrs = stateChangesFromLegacyUpdates(*input.StateUpdates)
+			changes, valErrs = stateChangesFromLegacyUpdates(*input.StateUpdates)
 		}
-		if len(convErrs) > 0 {
-			diagnostics = append(diagnostics, diagnosticsFromValidationErrors(convErrs)...)
+		var compiled CompiledTurnStateUpdates
+		if len(valErrs) == 0 {
+			changes = repairFoundationalActorTargets(validation.ActorState, validation.CurrentState, changes)
+			compiled, valErrs = compileTurnStateChanges(validation.ActorState, validation.CurrentState, changes, TurnStateUpdateCompileOptions{
+				RuleResolution: validation.RuleResolution, RuleStateConsumptionMode: validation.RuleStateConsumptionMode,
+			})
+		}
+		if len(valErrs) > 0 {
+			diagnostics = append(diagnostics, diagnosticsFromValidationErrors(valErrs)...)
 			rejected[TurnSubmissionModuleStateChanges] = true
 		} else {
-			changes = repairFoundationalActorTargets(validation.ActorState, validation.CurrentState, changes)
-			compiled, valErrs := compileTurnStateChanges(validation.ActorState, validation.CurrentState, changes, TurnStateUpdateCompileOptions{
-				RuleResolution:           validation.RuleResolution,
-				RuleStateConsumptionMode: validation.RuleStateConsumptionMode,
-			})
-			if len(valErrs) > 0 {
-				diagnostics = append(diagnostics, diagnosticsFromValidationErrors(valErrs)...)
+			before := len(diagnostics)
+			if d := storyContextSubmissionDiagnostic(validation.ActorState, validation.CurrentState, changes); d != nil {
+				diagnostics = append(diagnostics, *d)
+			}
+			if validation.RequireCompleteInitialState {
+				if d := openingInitialStateSubmissionDiagnostic(validation.ActorState, validation.CurrentState, compiled); d != nil {
+					diagnostics = append(diagnostics, *d)
+				}
+			}
+			if len(diagnostics) > before {
 				rejected[TurnSubmissionModuleStateChanges] = true
 			} else {
-				var modDiags []TurnSubmissionDiagnostic
-				if d := storyContextSubmissionDiagnostic(validation.ActorState, validation.CurrentState, changes); d != nil {
-					modDiags = append(modDiags, *d)
-				}
-				if validation.RequireCompleteInitialState {
-					if d := openingInitialStateSubmissionDiagnostic(validation.ActorState, validation.CurrentState, compiled); d != nil {
-						modDiags = append(modDiags, *d)
-					}
-				}
-				if len(modDiags) > 0 {
-					diagnostics = append(diagnostics, modDiags...)
-					rejected[TurnSubmissionModuleStateChanges] = true
-				} else {
-					prepared.result.StateUpdates = compiled.Updates
-					prepared.stateUpdatesAccepted = true
-				}
+				prepared.result.StateUpdates, prepared.stateUpdatesAccepted = compiled.Updates, true
 			}
 		}
 	}
 
 	if input.Choices != nil && !prepared.choicesAccepted && !rejected[TurnSubmissionModuleChoices] {
-		choices, diag := validateSubmittedChoices(*input.Choices, validation.ChoiceCount, validation.RuleResolution != nil && validation.RuleResolution.TerminalCandidate != nil)
-		if diag != nil {
+		if choices, diag := validateSubmittedChoices(*input.Choices, validation.ChoiceCount, validation.RuleResolution != nil && validation.RuleResolution.TerminalCandidate != nil); diag != nil {
 			diagnostics = append(diagnostics, *diag)
 			rejected[TurnSubmissionModuleChoices] = true
 		} else {
-			prepared.result.Choices = choices
-			prepared.choicesAccepted = true
+			prepared.result.Choices, prepared.choicesAccepted = choices, true
 		}
 	}
 
 	if !planningEnabled {
-		prepared.result.PlanUpdate = nil
-		prepared.planUpdateAccepted, prepared.planUpdateStarted = true, false
+		prepared.result.PlanUpdate, prepared.planUpdateAccepted, prepared.planUpdateStarted = nil, true, false
 	} else if input.PlanUpdate != nil && !prepared.planUpdateAccepted {
 		prepared.planUpdateStarted = true
 	}
@@ -301,11 +348,8 @@ func PrepareTurnSubmission(validation TurnSubmissionContext, current *PreparedTu
 				}
 			}
 		}
-		if planDetail != nil && len(planDetail.AcceptedSections) > 0 && len(planDetail.RejectedSections) > 0 {
-			planDetail.RetainedDraft = true
-		}
 	}
-	if planDetail != nil && len(planDetail.RejectedSections) > 0 && prepared.result.PlanUpdate != nil {
+	if planDetail != nil && len(planDetail.RejectedSections) > 0 && (len(planDetail.AcceptedSections) > 0 || prepared.result.PlanUpdate != nil) {
 		planDetail.RetainedDraft = true
 	}
 	if planDiagnostics || len(diagnostics) > beforePlan || (planDetail != nil && len(planDetail.RejectedSections) > 0) {
@@ -316,8 +360,7 @@ func PrepareTurnSubmission(validation TurnSubmissionContext, current *PreparedTu
 	}
 
 	receipt := buildTurnSubmissionReceipt(prepared, rejected, diagnostics)
-	receipt.Presentation = validation.PresentationReceipt
-	receipt.PlanUpdateDetail = planDetail
+	receipt.Presentation, receipt.PlanUpdateDetail = validation.PresentationReceipt, planDetail
 	return prepared, receipt
 }
 
@@ -332,13 +375,11 @@ func decodeStateChangesModule(raw json.RawMessage) ([]TurnStateChangeInput, []Tu
 		var ch TurnStateChangeInput
 		if err := decodeStrictJSON(item, &ch, true); err != nil {
 			diags = append(diags, *newTurnSubmissionDiagnostic(TurnSubmissionModuleStateChanges, intPointer(i), TurnSubmissionDiagnosticInvalidModule, fmt.Sprintf("/state_changes/%d", i), "structured state change", jsonValueKind(item), fmt.Sprintf("The state change shape is invalid: %v", err)))
-			continue
-		}
-		if ch, err = normalizeAndCheckStructuredInput(ch); err != nil {
+		} else if ch, err = normalizeAndCheckStructuredInput(ch); err != nil {
 			diags = append(diags, *newTurnSubmissionDiagnostic(TurnSubmissionModuleStateChanges, intPointer(i), TurnSubmissionDiagnosticInvalidModule, fmt.Sprintf("/state_changes/%d", i), "valid replace, delta, create, archive, or restore fields", "invalid state change", err.Error()))
-			continue
+		} else {
+			changes = append(changes, ch)
 		}
-		changes = append(changes, ch)
 	}
 	if len(diags) > 0 {
 		return nil, diags
@@ -380,8 +421,7 @@ func decodeStateChangeRawArray(raw json.RawMessage) ([]json.RawMessage, error) {
 	if err := decodeStrictJSON(raw, &encoded, false); err != nil {
 		return nil, err
 	}
-	encoded = strings.TrimSpace(encoded)
-	if encoded == "" {
+	if encoded = strings.TrimSpace(encoded); encoded == "" {
 		return nil, errors.New("state_changes string cannot be empty")
 	}
 	items = nil
@@ -401,32 +441,33 @@ func normalizeAndCheckStructuredInput(ch TurnStateChangeInput) (TurnStateChangeI
 	if ch.ActorID == "" {
 		return ch, errors.New("state_changes requires actor_id")
 	}
+	hasCreateFields := ch.TemplateID != "" || ch.Name != "" || ch.Role != "" || ch.Description != "" || ch.InitialState != nil
+	hasValueFields := ch.FieldID != "" || len(ch.Subpath) > 0 || ch.Value != nil
 	switch ch.Op {
 	case interactivestate.Replace, interactivestate.Delta:
 		if ch.FieldID == "" || ch.Value == nil {
 			return ch, fmt.Errorf("%s requires field_id and a non-null value", ch.Op)
 		}
-		if ch.TemplateID != "" || ch.Name != "" || ch.Role != "" || ch.Description != "" || ch.InitialState != nil || ch.Reason != "" {
+		if hasCreateFields || ch.Reason != "" {
 			return ch, fmt.Errorf("%s does not accept template_id, name, role, description, initial_state, or reason", ch.Op)
 		}
 		for i, seg := range ch.Subpath {
-			if seg = strings.TrimSpace(seg); seg == "" {
+			if ch.Subpath[i] = strings.TrimSpace(seg); ch.Subpath[i] == "" {
 				return ch, errors.New("subpath must not contain empty segments")
 			}
-			ch.Subpath[i] = seg
 		}
 	case interactivestate.Create:
 		if ch.TemplateID == "" || ch.Name == "" {
 			return ch, errors.New("create requires template_id and name matching actor_id")
 		}
-		if ch.FieldID != "" || len(ch.Subpath) > 0 || ch.Value != nil || ch.Reason != "" {
+		if hasValueFields || ch.Reason != "" {
 			return ch, errors.New("create does not accept field_id, subpath, value, or reason")
 		}
 	case interactivestate.Archive, interactivestate.Restore:
-		if ch.Reason == "" || len([]byte(ch.Reason)) > maxActorArchiveReasonBytes {
+		if ch.Reason == "" || len(ch.Reason) > maxActorArchiveReasonBytes {
 			return ch, fmt.Errorf("%s requires a non-empty reason up to %d bytes", ch.Op, maxActorArchiveReasonBytes)
 		}
-		if ch.FieldID != "" || len(ch.Subpath) > 0 || ch.Value != nil || ch.TemplateID != "" || ch.Name != "" || ch.Role != "" || ch.Description != "" || ch.InitialState != nil {
+		if hasValueFields || hasCreateFields {
 			return ch, fmt.Errorf("%s accepts only op, actor_id, and reason", ch.Op)
 		}
 	default:
@@ -436,45 +477,37 @@ func normalizeAndCheckStructuredInput(ch TurnStateChangeInput) (TurnStateChangeI
 }
 
 func decodeTurnPlanUpdate(raw json.RawMessage) (*TurnPlanUpdateInput, []TurnSubmissionDiagnostic) {
-	planDiag := func(idx *int, code, path, expected, actual, msg string) []TurnSubmissionDiagnostic {
+	diag := func(idx *int, code, path, expected, actual, msg string) []TurnSubmissionDiagnostic {
 		return []TurnSubmissionDiagnostic{*newTurnSubmissionDiagnostic(TurnSubmissionModulePlanUpdate, idx, code, path, expected, actual, msg)}
 	}
 	var root map[string]json.RawMessage
 	if err := decodeStrictJSON(raw, &root, false); err != nil || root == nil {
-		return nil, planDiag(nil, TurnSubmissionDiagnosticInvalidModule, "/plan_update", "plan update object", jsonValueKind(raw), "plan_update must be an object with mode and matching content.")
+		return nil, diag(nil, TurnSubmissionDiagnosticInvalidModule, "/plan_update", "plan update object", jsonValueKind(raw), "plan_update must be an object with mode and matching content.")
 	}
-	var unknown []string
-	for key := range root {
-		if key != "mode" && key != "markdown" && key != "sections" {
-			unknown = append(unknown, key)
-		}
-	}
-	if len(unknown) > 0 {
-		sort.Strings(unknown)
-		return nil, planDiag(nil, TurnSubmissionDiagnosticInvalidModule, "/plan_update", "only mode, markdown, and sections", strings.Join(unknown, ","), "plan_update contains unsupported fields.")
+	if unknown := unknownKeys(root, "mode", "markdown", "sections"); len(unknown) > 0 {
+		return nil, diag(nil, TurnSubmissionDiagnosticInvalidModule, "/plan_update", "only mode, markdown, and sections", strings.Join(unknown, ","), "plan_update contains unsupported fields.")
 	}
 	var mode string
 	if modeRaw, ok := root["mode"]; !ok || decodeStrictJSON(modeRaw, &mode, false) != nil {
-		return nil, planDiag(nil, TurnSubmissionDiagnosticInvalidPlanMode, "/plan_update/mode", "replace_document or replace_sections", jsonValueKind(modeRaw), "plan_update.mode is required and must be a string.")
+		return nil, diag(nil, TurnSubmissionDiagnosticInvalidPlanMode, "/plan_update/mode", "replace_document or replace_sections", jsonValueKind(modeRaw), "plan_update.mode is required and must be a string.")
 	}
-	mode = strings.ToLower(strings.TrimSpace(mode))
-	update := &TurnPlanUpdateInput{Mode: mode}
-	switch mode {
+	update := &TurnPlanUpdateInput{Mode: strings.ToLower(strings.TrimSpace(mode))}
+	switch update.Mode {
 	case TurnPlanUpdateModeReplaceDocument:
 		if _, ok := root["sections"]; ok {
-			return nil, planDiag(nil, TurnSubmissionDiagnosticInvalidModule, "/plan_update/sections", "omitted for replace_document", "present", "replace_document accepts markdown only.")
+			return nil, diag(nil, TurnSubmissionDiagnosticInvalidModule, "/plan_update/sections", "omitted for replace_document", "present", "replace_document accepts markdown only.")
 		}
 		if mdRaw, ok := root["markdown"]; !ok || decodeStrictJSON(mdRaw, &update.Markdown, false) != nil {
-			return nil, planDiag(nil, TurnSubmissionDiagnosticInvalidModule, "/plan_update/markdown", "complete Markdown string", jsonValueKind(mdRaw), "replace_document requires a Markdown string.")
+			return nil, diag(nil, TurnSubmissionDiagnosticInvalidModule, "/plan_update/markdown", "complete Markdown string", jsonValueKind(mdRaw), "replace_document requires a Markdown string.")
 		}
 		return update, nil
 	case TurnPlanUpdateModeReplaceSections:
 		if _, ok := root["markdown"]; ok {
-			return nil, planDiag(nil, TurnSubmissionDiagnosticInvalidModule, "/plan_update/markdown", "omitted for replace_sections", "present", "replace_sections accepts sections only.")
+			return nil, diag(nil, TurnSubmissionDiagnosticInvalidModule, "/plan_update/markdown", "omitted for replace_sections", "present", "replace_sections accepts sections only.")
 		}
 		secRaw, ok := root["sections"]
 		if !ok {
-			return update, planDiag(nil, TurnSubmissionDiagnosticInvalidModule, "/plan_update/sections", "non-empty array", "missing", "replace_sections requires at least one section update.")
+			return update, diag(nil, TurnSubmissionDiagnosticInvalidModule, "/plan_update/sections", "non-empty array", "missing", "replace_sections requires at least one section update.")
 		}
 		var items []json.RawMessage
 		if err := decodeStrictJSON(secRaw, &items, false); err != nil || len(items) == 0 {
@@ -482,40 +515,30 @@ func decodeTurnPlanUpdate(raw json.RawMessage) (*TurnPlanUpdateInput, []TurnSubm
 			if err == nil && items != nil {
 				actual = "empty array"
 			}
-			return update, planDiag(nil, TurnSubmissionDiagnosticInvalidModule, "/plan_update/sections", "non-empty array", actual, "replace_sections.sections must be a non-empty array.")
+			return update, diag(nil, TurnSubmissionDiagnosticInvalidModule, "/plan_update/sections", "non-empty array", actual, "replace_sections.sections must be a non-empty array.")
 		}
 		var diags []TurnSubmissionDiagnostic
 		for i, item := range items {
-			if sec, d := decodeTurnPlanSectionUpdate(item, i); d != nil {
-				diags = append(diags, *d)
+			path := fmt.Sprintf("/plan_update/sections/%d", i)
+			var secRoot map[string]json.RawMessage
+			var sec TurnPlanSectionUpdate
+			if err := decodeStrictJSON(item, &secRoot, false); err != nil || secRoot == nil {
+				diags = append(diags, *newTurnSubmissionDiagnostic(TurnSubmissionModulePlanUpdate, intPointer(i), TurnSubmissionDiagnosticInvalidModule, path, "object with heading and markdown", jsonValueKind(item), "Each plan section update must be an object."))
+			} else if len(secRoot) != 2 || secRoot["heading"] == nil || secRoot["markdown"] == nil {
+				diags = append(diags, *newTurnSubmissionDiagnostic(TurnSubmissionModulePlanUpdate, intPointer(i), TurnSubmissionDiagnosticInvalidModule, path, "exactly heading and markdown", "missing or unsupported fields", "Each plan section update accepts exactly heading and markdown."))
+			} else if err := decodeStrictJSON(secRoot["heading"], &sec.Heading, false); err != nil {
+				diags = append(diags, *newTurnSubmissionDiagnostic(TurnSubmissionModulePlanUpdate, intPointer(i), TurnSubmissionDiagnosticInvalidModule, path+"/heading", "string", jsonValueKind(secRoot["heading"]), "Plan section heading must be a string."))
+			} else if err := decodeStrictJSON(secRoot["markdown"], &sec.Markdown, false); err != nil {
+				diags = append(diags, *newTurnSubmissionDiagnostic(TurnSubmissionModulePlanUpdate, intPointer(i), TurnSubmissionDiagnosticInvalidModule, path+"/markdown", "string", jsonValueKind(secRoot["markdown"]), "Plan section markdown must be a string."))
 			} else {
+				sec.sourceIndex = intPointer(i)
 				update.Sections = append(update.Sections, sec)
 			}
 		}
 		return update, diags
 	default:
-		return update, planDiag(nil, TurnSubmissionDiagnosticInvalidPlanMode, "/plan_update/mode", "replace_document or replace_sections", mode, "plan_update.mode is not supported.")
+		return update, diag(nil, TurnSubmissionDiagnosticInvalidPlanMode, "/plan_update/mode", "replace_document or replace_sections", update.Mode, "plan_update.mode is not supported.")
 	}
-}
-
-func decodeTurnPlanSectionUpdate(raw json.RawMessage, index int) (TurnPlanSectionUpdate, *TurnSubmissionDiagnostic) {
-	var root map[string]json.RawMessage
-	path := fmt.Sprintf("/plan_update/sections/%d", index)
-	if err := decodeStrictJSON(raw, &root, false); err != nil || root == nil {
-		return TurnPlanSectionUpdate{}, newTurnSubmissionDiagnostic(TurnSubmissionModulePlanUpdate, intPointer(index), TurnSubmissionDiagnosticInvalidModule, path, "object with heading and markdown", jsonValueKind(raw), "Each plan section update must be an object.")
-	}
-	if len(root) != 2 || root["heading"] == nil || root["markdown"] == nil {
-		return TurnPlanSectionUpdate{}, newTurnSubmissionDiagnostic(TurnSubmissionModulePlanUpdate, intPointer(index), TurnSubmissionDiagnosticInvalidModule, path, "exactly heading and markdown", "missing or unsupported fields", "Each plan section update accepts exactly heading and markdown.")
-	}
-	var sec TurnPlanSectionUpdate
-	if err := decodeStrictJSON(root["heading"], &sec.Heading, false); err != nil {
-		return TurnPlanSectionUpdate{}, newTurnSubmissionDiagnostic(TurnSubmissionModulePlanUpdate, intPointer(index), TurnSubmissionDiagnosticInvalidModule, path+"/heading", "string", jsonValueKind(root["heading"]), "Plan section heading must be a string.")
-	}
-	if err := decodeStrictJSON(root["markdown"], &sec.Markdown, false); err != nil {
-		return TurnPlanSectionUpdate{}, newTurnSubmissionDiagnostic(TurnSubmissionModulePlanUpdate, intPointer(index), TurnSubmissionDiagnosticInvalidModule, path+"/markdown", "string", jsonValueKind(root["markdown"]), "Plan section markdown must be a string.")
-	}
-	sec.sourceIndex = intPointer(index)
-	return sec, nil
 }
 
 func applyTurnSubmissionPlanUpdate(validation TurnSubmissionContext, prepared *PreparedTurnSubmission, update *TurnPlanUpdateInput, blocked bool, diagnostics *[]TurnSubmissionDiagnostic) *TurnPlanUpdateReceipt {
@@ -530,11 +553,10 @@ func applyTurnSubmissionPlanUpdate(validation TurnSubmissionContext, prepared *P
 	case TurnPlanUpdateModeReplaceDocument:
 		value := normalizeBranchPlanMarkdown(update.Markdown)
 		if err := validateBranchPlanMarkdown(value); err != nil {
-			*diagnostics = append(*diagnostics, *newTurnSubmissionDiagnostic(TurnSubmissionModulePlanUpdate, nil, TurnSubmissionDiagnosticInvalidModule, "/plan_update/markdown", fmt.Sprintf("non-empty Markdown up to %d bytes", maxBranchPlanBytes), fmt.Sprintf("%d bytes", len([]byte(value))), err.Error()))
+			*diagnostics = append(*diagnostics, *newTurnSubmissionDiagnostic(TurnSubmissionModulePlanUpdate, nil, TurnSubmissionDiagnosticInvalidModule, "/plan_update/markdown", fmt.Sprintf("non-empty Markdown up to %d bytes", maxBranchPlanBytes), fmt.Sprintf("%d bytes", len(value)), err.Error()))
 			return detail
 		}
-		prepared.result.PlanUpdate = &value
-		prepared.planUpdateAccepted = true
+		prepared.result.PlanUpdate, prepared.planUpdateAccepted = &value, true
 	case TurnPlanUpdateModeReplaceSections:
 		baseline := ""
 		if prepared.result.PlanUpdate != nil {
@@ -554,8 +576,7 @@ func applyTurnSubmissionPlanUpdate(validation TurnSubmissionContext, prepared *P
 		for _, se := range sectionErrors {
 			idx := se.Index
 			*diagnostics = append(*diagnostics, *newTurnSubmissionDiagnostic(TurnSubmissionModulePlanUpdate, &idx, se.Code, fmt.Sprintf("/plan_update/sections/%d", idx), se.Expected, se.Actual, se.Message))
-			label := firstNonEmptyString(se.Heading, fmt.Sprintf("sections[%d]", idx))
-			if !slices.Contains(detail.RejectedSections, label) {
+			if label := firstNonEmptyString(se.Heading, fmt.Sprintf("sections[%d]", idx)); !slices.Contains(detail.RejectedSections, label) {
 				detail.RejectedSections = append(detail.RejectedSections, label)
 			}
 		}
@@ -581,21 +602,21 @@ func validateSubmittedChoices(values []string, configured int, terminal bool) ([
 		}
 		return nil, newTurnSubmissionDiagnostic(TurnSubmissionModuleChoices, nil, TurnSubmissionDiagnosticChoiceCountMismatch, "/choices", fmt.Sprintf("exactly %d choices", configured), "0 choices", fmt.Sprintf("Non-terminal turns must submit exactly %d distinct choices.", configured))
 	}
-	seen := map[string]bool{}
-	out := make([]string, 0, len(values))
+	seen, out := map[string]bool{}, make([]string, 0, len(values))
 	for i, v := range values {
 		c := strings.TrimSpace(v)
+		path := fmt.Sprintf("/choices/%d", i)
 		if c == "" {
-			return nil, newTurnSubmissionDiagnostic(TurnSubmissionModuleChoices, intPointer(i), TurnSubmissionDiagnosticEmptyChoice, fmt.Sprintf("/choices/%d", i), "non-empty string", "empty string", "Choices must not be empty.")
+			return nil, newTurnSubmissionDiagnostic(TurnSubmissionModuleChoices, intPointer(i), TurnSubmissionDiagnosticEmptyChoice, path, "non-empty string", "empty string", "Choices must not be empty.")
 		}
-		if len([]byte(c)) > maxTurnSubmissionChoiceBytes {
-			return nil, newTurnSubmissionDiagnostic(TurnSubmissionModuleChoices, intPointer(i), "choice_too_large", fmt.Sprintf("/choices/%d", i), fmt.Sprintf("at most %d bytes", maxTurnSubmissionChoiceBytes), fmt.Sprintf("%d bytes", len([]byte(c))), "The choice text is too long.")
+		if len(c) > maxTurnSubmissionChoiceBytes {
+			return nil, newTurnSubmissionDiagnostic(TurnSubmissionModuleChoices, intPointer(i), "choice_too_large", path, fmt.Sprintf("at most %d bytes", maxTurnSubmissionChoiceBytes), fmt.Sprintf("%d bytes", len(c)), "The choice text is too long.")
 		}
-		key := normalizedChoiceKey(c)
-		if seen[key] {
-			return nil, newTurnSubmissionDiagnostic(TurnSubmissionModuleChoices, intPointer(i), TurnSubmissionDiagnosticDuplicateChoice, fmt.Sprintf("/choices/%d", i), "distinct normalized choice", c, "Choices must remain distinct after text normalization.")
+		if key := normalizedChoiceKey(c); seen[key] {
+			return nil, newTurnSubmissionDiagnostic(TurnSubmissionModuleChoices, intPointer(i), TurnSubmissionDiagnosticDuplicateChoice, path, "distinct normalized choice", c, "Choices must remain distinct after text normalization.")
+		} else {
+			seen[key] = true
 		}
-		seen[key] = true
 		out = append(out, c)
 	}
 	if terminal {
@@ -624,9 +645,9 @@ func decodeChoicesModule(raw json.RawMessage) ([]string, []TurnSubmissionDiagnos
 		var c string
 		if err := decodeStrictJSON(item, &c, false); err != nil {
 			diags = append(diags, *newTurnSubmissionDiagnostic(TurnSubmissionModuleChoices, intPointer(i), TurnSubmissionDiagnosticInvalidModule, fmt.Sprintf("/choices/%d", i), "string", jsonValueKind(item), "Each choice must be a string."))
-			continue
+		} else {
+			choices = append(choices, c)
 		}
-		choices = append(choices, c)
 	}
 	if len(diags) > 0 {
 		return nil, diags
@@ -652,21 +673,20 @@ func buildTurnSubmissionReceipt(prepared *PreparedTurnSubmission, rejected map[s
 			PlanUpdate:   statusOf(prepared.planUpdateAccepted, rejected[TurnSubmissionModulePlanUpdate]),
 		},
 	}
-	for _, m := range []struct{ name, status string }{
+	for _, m := range [][2]string{
 		{TurnSubmissionModuleStateChanges, receipt.ModuleStatus.StateChanges},
 		{TurnSubmissionModuleChoices, receipt.ModuleStatus.Choices},
 		{TurnSubmissionModulePlanUpdate, receipt.ModuleStatus.PlanUpdate},
 	} {
-		if m.status != TurnSubmissionModuleAccepted {
-			receipt.RetryModules = append(receipt.RetryModules, m.name)
+		if m[1] != TurnSubmissionModuleAccepted {
+			receipt.RetryModules = append(receipt.RetryModules, m[0])
 		}
-		if m.status == TurnSubmissionModuleMissing {
-			receipt.MissingModules = append(receipt.MissingModules, m.name)
+		if m[1] == TurnSubmissionModuleMissing {
+			receipt.MissingModules = append(receipt.MissingModules, m[0])
 		}
 	}
 	if len(diagnostics) > maxTurnSubmissionDiagnostics {
-		receipt.DiagnosticsTruncated = true
-		diagnostics = diagnostics[:maxTurnSubmissionDiagnostics]
+		receipt.DiagnosticsTruncated, diagnostics = true, diagnostics[:maxTurnSubmissionDiagnostics]
 	}
 	receipt.Diagnostics = diagnostics
 	return receipt
@@ -685,11 +705,8 @@ func clonePreparedTurnSubmission(current *PreparedTurnSubmission) *PreparedTurnS
 		return &PreparedTurnSubmission{result: TurnResult{StateUpdates: []interactivestate.Update{}, Choices: []string{}}}
 	}
 	return &PreparedTurnSubmission{
-		result:               current.TurnResult(),
-		stateUpdatesAccepted: current.stateUpdatesAccepted,
-		choicesAccepted:      current.choicesAccepted,
-		planUpdateAccepted:   current.planUpdateAccepted,
-		planUpdateStarted:    current.planUpdateStarted,
+		result: current.TurnResult(), stateUpdatesAccepted: current.stateUpdatesAccepted,
+		choicesAccepted: current.choicesAccepted, planUpdateAccepted: current.planUpdateAccepted, planUpdateStarted: current.planUpdateStarted,
 	}
 }
 
@@ -717,6 +734,16 @@ func decodeStrictJSON(data []byte, target any, useNumber bool) error {
 		return err
 	}
 	return nil
+}
+
+func unknownKeys(m map[string]json.RawMessage, allowed ...string) (unknown []string) {
+	for k := range m {
+		if !slices.Contains(allowed, k) {
+			unknown = append(unknown, k)
+		}
+	}
+	sort.Strings(unknown)
+	return unknown
 }
 
 func newTurnSubmissionDiagnostic(module string, index *int, code, path, expected, actual, message string) *TurnSubmissionDiagnostic {
@@ -752,12 +779,10 @@ func jsonValueKind(raw []byte) string {
 }
 
 func turnSubmissionAllowedFields(template ActorStateTemplate) []string {
-	fields := make([]string, 0, min(len(template.Fields), maxTurnSubmissionAllowedFields))
-	for _, f := range template.Fields {
-		fields = append(fields, actorStateFieldID(f))
-		if len(fields) >= maxTurnSubmissionAllowedFields {
-			break
-		}
+	limit := min(len(template.Fields), maxTurnSubmissionAllowedFields)
+	fields := make([]string, limit)
+	for i := 0; i < limit; i++ {
+		fields[i] = actorStateFieldID(template.Fields[i])
 	}
 	return fields
 }

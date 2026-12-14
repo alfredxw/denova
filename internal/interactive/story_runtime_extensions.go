@@ -10,7 +10,6 @@ import (
 	"os"
 	"sort"
 	"strings"
-	"time"
 
 	"denova/config"
 	"denova/internal/agents/conversationconfig"
@@ -34,12 +33,7 @@ type ExtensionRecord struct {
 }
 
 type extensionRecordEvent struct {
-	V        int    `json:"v"`
-	Type     string `json:"type"`
-	ID       string `json:"id"`
-	ParentID string `json:"parent_id"`
-	BranchID string `json:"branch_id"`
-	Ts       string `json:"ts"`
+	storyEventHeader
 	ExtensionRecord
 }
 
@@ -75,10 +69,9 @@ func (s *Store) ExtensionRecord(ctx context.Context, storyID, branchID string, a
 	if err != nil {
 		return ExtensionRecord{}, 0, err
 	}
-	if branchID == "" {
-		branchID = "main"
-	}
-	cursor := handle.projection.ExtensionRecords[extensionRecordKey(branchID, addr)]
+	branchID = firstNonEmptyString(branchID, "main")
+	wantKey := extensionRecordKey(branchID, addr)
+	cursor := handle.projection.ExtensionRecords[wantKey]
 	if cursor == 0 {
 		return ExtensionRecord{}, 0, nil
 	}
@@ -86,7 +79,6 @@ func (s *Store) ExtensionRecord(ctx context.Context, storyID, branchID string, a
 	if err != nil {
 		return ExtensionRecord{}, 0, err
 	}
-	wantKey := extensionRecordKey(branchID, addr)
 	for _, r := range recs {
 		var ev extensionRecordEvent
 		if err := json.Unmarshal(r.Payload, &ev); err != nil {
@@ -109,9 +101,7 @@ func (s *Store) SetExtensionRecord(ctx context.Context, storyID, branchID string
 		if err != nil {
 			return err
 		}
-		if branchID == "" {
-			branchID = "main"
-		}
+		branchID = firstNonEmptyString(branchID, "main")
 		branch, ok := handle.projection.Meta.Branches[branchID]
 		if !ok {
 			return fmt.Errorf("extension record branch is unavailable")
@@ -122,31 +112,26 @@ func (s *Store) SetExtensionRecord(ctx context.Context, storyID, branchID string
 		}
 		if rec.TurnID != "" {
 			found := false
-			for cursor := ""; !found; {
-				page, err := s.readStoryHistoryPageLocked(storyID, branchID, cursor, maxStoryHistoryPageTurns, true)
-				if err != nil {
-					return err
-				}
+			if err := s.walkBranchPagesLocked(storyID, branchID, func(page loadedStoryHistoryPage) (bool, error) {
 				for _, t := range page.page.Turns {
 					if t.ID != rec.TurnID {
 						continue
 					}
 					if TurnNarrativeRevision(t) != rec.SourceRevision {
-						return fmt.Errorf("%w: source turn revision changed", conversationjournal.ErrConflict)
+						return true, fmt.Errorf("%w: source turn revision changed", conversationjournal.ErrConflict)
 					}
 					found = true
-					break
+					return true, nil
 				}
-				if found || !page.page.HasMore {
-					break
-				}
-				cursor = page.page.BeforeCursor
+				return false, nil
+			}); err != nil {
+				return err
 			}
 			if !found {
 				return fmt.Errorf("%w: source turn is no longer on this branch", conversationjournal.ErrConflict)
 			}
 		}
-		ev := extensionRecordEvent{V: schemaVersion, Type: StoryEventTypeExtensionRecord, ID: newID("ext"), ParentID: branch.Head, BranchID: branchID, Ts: time.Now().UTC().Format(time.RFC3339Nano), ExtensionRecord: rec}
+		ev := extensionRecordEvent{storyEventHeader: newEventHeader(StoryEventTypeExtensionRecord, newID("ext"), branch.Head, branchID, nowUTC()), ExtensionRecord: rec}
 		if err := s.appendStoryTransactionLocked(storyID, handle.projection.Meta, ev); err != nil {
 			return err
 		}
@@ -194,41 +179,19 @@ func (s *Store) ExportJournal(ctx context.Context, storyID string, w io.Writer) 
 func (s *Store) BranchRuntimeConfig(storyID, branchID string) (conversationconfig.Snapshot, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	meta, snap, err := s.boundedStorySnapshotWithLimitLocked(storyID, branchID, 1)
+	meta, err := s.loadStoryMetaLocked(storyID)
 	if err != nil {
 		return conversationconfig.Snapshot{}, false, err
 	}
-	return branchRuntimeConfigSnapshot(meta.Branches[snap.BranchID])
+	_, b, err := resolveBranch(meta, branchID)
+	if err != nil {
+		return conversationconfig.Snapshot{}, false, err
+	}
+	return branchRuntimeConfigSnapshot(b)
 }
 
 func (s *Store) EnsureBranchRuntimeConfig(storyID, branchID string, seed conversationconfig.Config) (conversationconfig.Snapshot, error) {
-	if err := conversationconfig.ValidateShape(seed, config.AgentKindInteractiveStory); err != nil {
-		return conversationconfig.Snapshot{}, err
-	}
-	var out conversationconfig.Snapshot
-	err := s.withStoryMutation(storyID, func() error {
-		meta, snap, err := s.boundedStorySnapshotWithLimitLocked(storyID, branchID, 1)
-		if err != nil {
-			return err
-		}
-		bid := snap.BranchID
-		b := meta.Branches[bid]
-		if existing, ok, err := branchRuntimeConfigSnapshot(b); err != nil || ok {
-			out = existing
-			return err
-		}
-		now, val := time.Now().UTC().Format(time.RFC3339Nano), seed
-		b.RuntimeConfig, b.RuntimeConfigRevision = &val, 1
-		meta.Branches[bid], meta.UpdatedAt = b, now
-		ev := StoryConfigUpdatedEvent{V: schemaVersion, Type: StoryEventTypeStoryConfigUpdated, ID: newID("scu"), ParentID: b.Head, BranchID: bid, Ts: now, Fields: []string{"runtime_config"}}
-		if err := s.appendStoryTransactionLocked(storyID, meta, ev); err != nil {
-			return err
-		}
-		s.syncStoryIndexProjectionLocked(storyID)
-		out = conversationconfig.Snapshot{Config: val, Revision: 1}
-		return nil
-	})
-	return out, err
+	return s.updateBranchRuntimeConfig(storyID, branchID, seed, 0, true, agentsession.Key{}, nil)
 }
 
 func (s *Store) SetBranchRuntimeConfig(storyID, branchID string, next conversationconfig.Config, expectedRevision uint64) (conversationconfig.Snapshot, error) {
@@ -236,40 +199,45 @@ func (s *Store) SetBranchRuntimeConfig(storyID, branchID string, next conversati
 }
 
 func (s *Store) SetBranchRuntimeConfigWithCapabilities(storyID, branchID string, next conversationconfig.Config, expectedRevision uint64, key agentsession.Key, update func(sessionjournal.CapabilityReader) (map[string]json.RawMessage, error)) (conversationconfig.Snapshot, error) {
+	return s.updateBranchRuntimeConfig(storyID, branchID, next, expectedRevision, false, key, update)
+}
+
+func (s *Store) updateBranchRuntimeConfig(storyID, branchID string, next conversationconfig.Config, expectedRevision uint64, initOnly bool, key agentsession.Key, update func(sessionjournal.CapabilityReader) (map[string]json.RawMessage, error)) (conversationconfig.Snapshot, error) {
 	if err := conversationconfig.ValidateShape(next, config.AgentKindInteractiveStory); err != nil {
 		return conversationconfig.Snapshot{}, err
 	}
 	var out conversationconfig.Snapshot
 	err := s.withStoryMutation(storyID, func() error {
-		if update != nil {
-			if _, err := s.refreshStoryJournalLocked(storyID, true); err != nil {
-				return err
-			}
-		}
-		meta, snap, err := s.boundedStorySnapshotWithLimitLocked(storyID, branchID, 1)
+		meta, snap, err := s.storySnapshotForViewLocked(storyID, branchID, 1, storyHistoryModel)
 		if err != nil {
 			return err
 		}
 		bid := snap.BranchID
 		b := meta.Branches[bid]
-		if b.RuntimeConfig == nil || b.RuntimeConfigRevision == 0 {
-			return conversationconfig.ErrNotInitialized
-		}
-		if next.CustomAgentID != b.RuntimeConfig.CustomAgentID {
-			return fmt.Errorf("conversation custom Agent is immutable; create a new branch to switch Agents")
-		}
-		if expectedRevision == 0 || b.RuntimeConfigRevision != expectedRevision {
-			return fmt.Errorf("%w: have=%d want=%d", conversationconfig.ErrRevisionConflict, b.RuntimeConfigRevision, expectedRevision)
-		}
-		rev, now, val := b.RuntimeConfigRevision+1, time.Now().UTC().Format(time.RFC3339Nano), next
-		b.RuntimeConfig, b.RuntimeConfigRevision = &val, rev
-		meta.Branches[bid], meta.UpdatedAt = b, now
-		newEvents := []any{StoryConfigUpdatedEvent{V: schemaVersion, Type: StoryEventTypeStoryConfigUpdated, ID: newID("scu"), ParentID: b.Head, BranchID: bid, Ts: now, Fields: []string{"runtime_config"}}}
-		if update != nil {
-			h, err := s.refreshStoryJournalLocked(storyID, true)
-			if err != nil {
+		var rev uint64 = 1
+		if initOnly {
+			if existing, ok, err := branchRuntimeConfigSnapshot(b); err != nil || ok {
+				out = existing
 				return err
 			}
+		} else {
+			if b.RuntimeConfig == nil || b.RuntimeConfigRevision == 0 {
+				return conversationconfig.ErrNotInitialized
+			}
+			if next.CustomAgentID != b.RuntimeConfig.CustomAgentID {
+				return fmt.Errorf("conversation custom Agent is immutable; create a new branch to switch Agents")
+			}
+			if expectedRevision == 0 || b.RuntimeConfigRevision != expectedRevision {
+				return fmt.Errorf("%w: have=%d want=%d", conversationconfig.ErrRevisionConflict, b.RuntimeConfigRevision, expectedRevision)
+			}
+			rev = b.RuntimeConfigRevision + 1
+		}
+		now, val := nowUTC(), next
+		b.RuntimeConfig, b.RuntimeConfigRevision = &val, rev
+		meta.Branches[bid], meta.UpdatedAt = b, now
+		newEvents := []any{StoryConfigUpdatedEvent{storyEventHeaderOptParent: newOptParentHeader(StoryEventTypeStoryConfigUpdated, newID("scu"), b.Head, bid, now), Fields: []string{"runtime_config"}}}
+		if update != nil {
+			h := s.storyJournals[strings.TrimSpace(storyID)]
 			recs, err := h.projection.AgentSessions.CapabilityChanges(key, update)
 			if err != nil {
 				return err
@@ -301,11 +269,11 @@ func (s *Store) RecentRuntimeConfig(excludeStoryID string) (conversationconfig.C
 		if st.Preview || strings.TrimSpace(st.ID) == strings.TrimSpace(excludeStoryID) {
 			continue
 		}
-		meta, snap, err := s.boundedStorySnapshotWithLimitLocked(st.ID, "", 1)
+		meta, err := s.loadStoryMetaLocked(st.ID)
 		if err != nil {
 			return conversationconfig.Config{}, false, err
 		}
-		if b := meta.Branches[snap.BranchID]; b.RuntimeConfig != nil && b.RuntimeConfigRevision > 0 {
+		if b := meta.Branches[meta.CurrentBranch]; b.RuntimeConfig != nil && b.RuntimeConfigRevision > 0 {
 			return *b.RuntimeConfig, true, nil
 		}
 	}
@@ -375,17 +343,14 @@ func (s *Store) CanonicalHistoryHead(ctx context.Context, storyID, branchID stri
 	if err != nil {
 		return agentcanonical.CanonicalHistoryHead{}, err
 	}
-	if branchID == "" {
-		branchID = h.projection.Meta.CurrentBranch
-	}
+	branchID = firstNonEmptyString(branchID, h.projection.Meta.CurrentBranch)
 	b, ok := h.projection.Branches[branchID]
 	if !ok {
 		return agentcanonical.CanonicalHistoryHead{}, fmt.Errorf("story branch %q is unavailable", branchID)
 	}
-	rev := firstNonEmptyString(b.HistoryRevision, "empty")
 	return agentcanonical.CanonicalHistoryHead{
 		Identity: fmt.Sprintf("%s/%s/%s/%s", h.projection.StoryID, h.projection.Generation, branchID, b.HistoryEpoch),
-		Revision: rev,
+		Revision: firstNonEmptyString(b.HistoryRevision, "empty"),
 	}, nil
 }
 

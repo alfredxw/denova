@@ -167,6 +167,19 @@ type ActorStateSchemaBatchResult struct {
 	InitializationGuide *OpeningStateInitializationGuide `json:"initialization_guide,omitempty"`
 }
 
+type OpeningStateInitializationField struct {
+	ActorID    string `json:"actor_id"`
+	TemplateID string `json:"template_id"`
+	FieldID    string `json:"field_id"`
+	Type       string `json:"type"`
+}
+
+type OpeningStateInitializationGuide struct {
+	TotalWritableFields   int                               `json:"total_writable_fields"`
+	AutoInitializedFields int                               `json:"auto_initialized_fields"`
+	RequiredStateChanges  []OpeningStateInitializationField `json:"required_state_changes"`
+}
+
 type ActorStateSchemaBatchDraft = OpeningSchemaPatch
 
 type openingSchemaPatchItem struct {
@@ -204,10 +217,10 @@ func (p *OpeningSchemaPatch) SubmitStructureOnly(batch ActorStateSchemaBatch, au
 		return res
 	}
 	if p.finalized != nil {
-		for i, item := range batch.Items {
-			res.Rejected = append(res.Rejected, schemaBatchIssue(strings.TrimSpace(item.ItemID), "draft_finalized", fmt.Sprintf("items[%d]", i), "Opening schema patch is already finalized."))
+		for i, it := range batch.Items {
+			res.Rejected = append(res.Rejected, schemaBatchIssue(strings.TrimSpace(it.ItemID), "draft_finalized", fmt.Sprintf("items[%d]", i), "Opening schema patch is already finalized."))
 		}
-		preview := previewSchemaProposal(*p.finalized)
+		preview := previewTemplateOps(firstNonEmptyString(p.finalized.Summary, p.finalized.Adaptation.Summary), p.finalized.Adaptation.TemplateOps)
 		res.DraftAcceptedItems, res.Finalized, res.Preview = len(p.order), true, &preview
 		return res
 	}
@@ -226,38 +239,41 @@ func (p *OpeningSchemaPatch) SubmitStructureOnly(batch ActorStateSchemaBatch, au
 		item, path := normalizeOpeningItem(p.base, raw), fmt.Sprintf("items[%d]", i)
 		if err := validateSchemaItemID(item.ItemID); err != nil {
 			res.Rejected = append(res.Rejected, schemaBatchIssue(item.ItemID, "invalid_item_id", path+".item_id", err.Error()))
-			continue
-		}
-		if idCounts[item.ItemID] > 1 {
+		} else if idCounts[item.ItemID] > 1 {
 			res.Rejected = append(res.Rejected, schemaBatchIssue(item.ItemID, "duplicate_item_id", path+".item_id", "item_id is duplicated within this batch."))
-			continue
-		}
-		if len(item.DependsOn) > maxActorStateSchemaBatchDependencies {
+		} else if len(item.DependsOn) > maxActorStateSchemaBatchDependencies {
 			res.Rejected = append(res.Rejected, schemaBatchIssue(item.ItemID, "too_many_dependencies", path+".depends_on", fmt.Sprintf("too many depends_on values: %d > %d", len(item.DependsOn), maxActorStateSchemaBatchDependencies)))
-			continue
-		}
-		if badIdx := slices.IndexFunc(item.DependsOn, func(d string) bool { return validateSchemaItemID(d) != nil || d == item.ItemID }); badIdx >= 0 {
+		} else if badIdx := slices.IndexFunc(item.DependsOn, func(d string) bool { return validateSchemaItemID(d) != nil || d == item.ItemID }); badIdx >= 0 {
 			res.Rejected = append(res.Rejected, schemaBatchIssue(item.ItemID, "invalid_dependency", fmt.Sprintf("%s.depends_on[%d]", path, badIdx), "depends_on must reference another valid item_id."))
-			continue
-		}
-		fpData, _ := json.Marshal(item)
-		fp := string(fpData)
-		if existing, ok := p.items[item.ItemID]; ok {
-			if existing.fingerprint != fp {
-				res.Rejected = append(res.Rejected, schemaBatchIssue(item.ItemID, "item_id_conflict", path, "An accepted item_id cannot be reused for different content."))
+		} else {
+			fpData, _ := json.Marshal(item)
+			fp := string(fpData)
+			if existing, ok := p.items[item.ItemID]; ok {
+				if existing.fingerprint != fp {
+					res.Rejected = append(res.Rejected, schemaBatchIssue(item.ItemID, "item_id_conflict", path, "An accepted item_id cannot be reused for different content."))
+				} else {
+					res.Accepted = append(res.Accepted, ActorStateSchemaBatchAccepted{ItemID: item.ItemID, AlreadyAccepted: true, Preview: previewTemplateOps(existing.summary, existing.templateOps)})
+				}
 			} else {
-				res.Accepted = append(res.Accepted, ActorStateSchemaBatchAccepted{ItemID: item.ItemID, AlreadyAccepted: true, Preview: previewTemplateOps(existing.summary, existing.templateOps)})
+				pending = append(pending, pendingEntry{index: i, item: item, fingerprint: fp})
 			}
-			continue
 		}
-		pending = append(pending, pendingEntry{index: i, item: item, fingerprint: fp})
 	}
 
 	reviewedLore := toStringSet(audit.ReviewedLoreIDs)
-	for len(pending) > 0 {
-		progressed, rem := false, pending[:0]
+	missingDeps := func(deps []string) (m []string) {
+		for _, d := range deps {
+			if _, ok := p.items[d]; !ok {
+				m = append(m, d)
+			}
+		}
+		return m
+	}
+	for progressed := true; len(pending) > 0 && progressed; {
+		progressed = false
+		rem := pending[:0]
 		for _, e := range pending {
-			if len(p.missingDeps(e.item.DependsOn)) > 0 {
+			if len(missingDeps(e.item.DependsOn)) > 0 {
 				rem = append(rem, e)
 				continue
 			}
@@ -279,21 +295,18 @@ func (p *OpeningSchemaPatch) SubmitStructureOnly(batch ActorStateSchemaBatch, au
 				}
 			}
 			stored := openingSchemaPatchItem{
-				summary: trimBytes(firstNonEmptyString(e.item.Summary, e.item.Adaptation.Summary), maxInteractiveTextBytes),
+				summary:      trimBytes(firstNonEmptyString(e.item.Summary, e.item.Adaptation.Summary), maxInteractiveTextBytes),
 				requirements: e.item.Requirements, templateOps: e.item.Adaptation.TemplateOps, fingerprint: e.fingerprint,
 			}
 			p.items[e.item.ItemID], p.order = stored, append(p.order, e.item.ItemID)
 			res.Accepted = append(res.Accepted, ActorStateSchemaBatchAccepted{ItemID: e.item.ItemID, Preview: previewTemplateOps(stored.summary, stored.templateOps)})
 		}
 		pending = rem
-		if !progressed {
-			break
-		}
 	}
 	for _, e := range pending {
 		res.Blocked = append(res.Blocked, ActorStateSchemaBatchIssue{
 			ItemID: e.item.ItemID, Code: "dependency_not_accepted", Path: fmt.Sprintf("items[%d].depends_on", e.index),
-			Message: "Dependencies have not been accepted yet.", Retryable: true, DependsOn: p.missingDeps(e.item.DependsOn),
+			Message: "Dependencies have not been accepted yet.", Retryable: true, DependsOn: missingDeps(e.item.DependsOn),
 		})
 	}
 	if s := trimBytes(batch.Summary, maxInteractiveTextBytes); s != "" && (len(res.Accepted) > 0 || len(batch.Items) == 0) {
@@ -340,15 +353,6 @@ func (p *OpeningSchemaPatch) FinalProposal() (ActorStateSchemaProposal, bool) {
 	return cloned, true
 }
 
-func (p *OpeningSchemaPatch) missingDeps(deps []string) (missing []string) {
-	for _, d := range deps {
-		if _, ok := p.items[d]; !ok {
-			missing = append(missing, d)
-		}
-	}
-	return missing
-}
-
 func (p *OpeningSchemaPatch) validateAndApplyItem(item ActorStateSchemaBatchItem, path string, audit ActorStateSchemaBatchAudit, reviewedLore map[string]bool) (StoryDirectorActorStateSystem, map[string]string, *ActorStateSchemaBatchIssue, bool) {
 	fail := func(code, subPath, msg string, blocked bool) (StoryDirectorActorStateSystem, map[string]string, *ActorStateSchemaBatchIssue, bool) {
 		issue := schemaBatchIssue(item.ItemID, code, subPath, msg)
@@ -366,13 +370,12 @@ func (p *OpeningSchemaPatch) validateAndApplyItem(item ActorStateSchemaBatchItem
 		return fail("too_many_operations", path, fmt.Sprintf("Opening schema patch exceeds max limit of %d operations or requirements.", maxActorStateSchemaAdaptationOps), false)
 	}
 	sourceSets := map[string]struct {
-		code string
-		ids  []string
-		msg  string
+		code, msg string
+		ids       []string
 	}{
-		"opening":     {"opening_source_not_available", audit.OpeningSourceIDs, "Opening source ID is not available in the current backend context."},
-		"turn_result": {"turn_result_source_not_available", audit.TurnResultSourceIDs, "Turn result source ID is not available in the current backend context."},
-		"trpg":        {"trpg_source_not_available", audit.TRPGSourceIDs, "TRPG source ID is not present in active rule bindings."},
+		"opening":     {"opening_source_not_available", "Opening source ID is not available in the current backend context.", audit.OpeningSourceIDs},
+		"turn_result": {"turn_result_source_not_available", "Turn result source ID is not available in the current backend context.", audit.TurnResultSourceIDs},
+		"trpg":        {"trpg_source_not_available", "TRPG source ID is not present in active rule bindings.", audit.TRPGSourceIDs},
 	}
 	for i, r := range item.Requirements {
 		rp := fmt.Sprintf("%s.requirements[%d]", path, i)
@@ -401,10 +404,10 @@ func (p *OpeningSchemaPatch) validateAndApplyItem(item ActorStateSchemaBatchItem
 		return StoryDirectorActorStateSystem{}, nil, issue, false
 	}
 	nextSys, err := applyTemplateOps(normalizeActorStateSystem(p.current), item.Adaptation.TemplateOps)
-	if err != nil {
-		return fail("validation_failed", path+".adaptation", err.Error(), false)
+	if err == nil {
+		err = validateAdaptedActorStateSystem(nextSys)
 	}
-	if err := validateAdaptedActorStateSystem(nextSys); err != nil {
+	if err != nil {
 		return fail("validation_failed", path+".adaptation", err.Error(), false)
 	}
 	if err := validateSchemaRequirementReviews(item.Requirements, p.current, nextSys, item.Adaptation, reviewedLore); err != nil {
@@ -455,6 +458,13 @@ func (p *OpeningSchemaPatch) checkTargetConflicts(item ActorStateSchemaBatchItem
 	return local, nil
 }
 
+func schemaFieldOpTarget(fOp ActorStateFieldSchemaOp) string {
+	if fOp.Op == "remove" {
+		return fOp.FieldID
+	}
+	return actorStateFieldID(fOp.Field)
+}
+
 func validateTemplateOpsSourced(item ActorStateSchemaBatchItem, basePath string) *ActorStateSchemaBatchIssue {
 	unsourced := func(path, msg string) *ActorStateSchemaBatchIssue {
 		i := schemaBatchIssue(item.ItemID, "unsourced_adaptation_op", path, msg)
@@ -486,11 +496,7 @@ func validateTemplateOpsSourced(item ActorStateSchemaBatchItem, basePath string)
 				return unsourced(tp+".field_ops", "fields operation requires at least one sourced field operation.")
 			}
 			for fi, fOp := range tOp.FieldOps {
-				fid := actorStateFieldID(fOp.Field)
-				if fOp.Op == "remove" {
-					fid = fOp.FieldID
-				}
-				if slices.Contains([]string{"add", "replace", "remove"}, fOp.Op) && !hasReview(fOp.Op, tid, fid) {
+				if fid := schemaFieldOpTarget(fOp); slices.Contains([]string{"add", "replace", "remove"}, fOp.Op) && !hasReview(fOp.Op, tid, fid) {
 					return unsourced(fmt.Sprintf("%s.field_ops[%d]", tp, fi), fmt.Sprintf("Field %s lacks matching requirement for template=%s field=%s.", fOp.Op, tid, fid))
 				}
 			}
@@ -521,23 +527,31 @@ func ApplyActorStateSchemaAdaptation(base StoryDirectorActorStateSystem, trpg St
 }
 
 func ValidateOpeningGameStateSchemaProposal(base StoryDirectorActorStateSystem, trpg StoryDirectorTRPGSystem, proposal ActorStateSchemaProposal) (ActorStateSchemaProposal, ActorStateSchemaProposalPreview, error) {
+	normalized, _, _, err := validateOpeningProposal(base, trpg, proposal)
+	if err != nil {
+		return ActorStateSchemaProposal{}, ActorStateSchemaProposalPreview{}, err
+	}
+	return normalized, previewTemplateOps(firstNonEmptyString(normalized.Summary, normalized.Adaptation.Summary), normalized.Adaptation.TemplateOps), nil
+}
+
+func validateOpeningProposal(base StoryDirectorActorStateSystem, trpg StoryDirectorTRPGSystem, proposal ActorStateSchemaProposal) (ActorStateSchemaProposal, StoryDirectorActorStateSystem, ActorStateSchemaAdaptationRecord, error) {
 	proposal.Summary = trimBytes(proposal.Summary, maxInteractiveTextBytes)
 	if len(proposal.Requirements) == 0 || len(proposal.Requirements) > maxActorStateSchemaAdaptationOps {
-		return ActorStateSchemaProposal{}, ActorStateSchemaProposalPreview{}, fmt.Errorf("state schema proposal requires 1..%d requirement reviews", maxActorStateSchemaAdaptationOps)
+		return ActorStateSchemaProposal{}, StoryDirectorActorStateSystem{}, ActorStateSchemaAdaptationRecord{}, fmt.Errorf("state schema proposal requires 1..%d requirement reviews", maxActorStateSchemaAdaptationOps)
 	}
 	proposal.Adaptation = normalizeAdaptation(proposal.Adaptation)
 	proposal.Adaptation.Summary = firstNonEmptyString(proposal.Adaptation.Summary, proposal.Summary)
 	proposal.Requirements = normalizeRequirements(proposal.Requirements, "")
 	reviewedLore := toStringSet(proposal.ReviewedLoreIDs)
-	target, _, err := ApplyActorStateSchemaAdaptation(base, trpg, proposal.Adaptation)
+	target, record, err := ApplyActorStateSchemaAdaptation(base, trpg, proposal.Adaptation)
 	if err != nil {
-		return ActorStateSchemaProposal{}, ActorStateSchemaProposalPreview{}, err
+		return ActorStateSchemaProposal{}, StoryDirectorActorStateSystem{}, ActorStateSchemaAdaptationRecord{}, err
 	}
 	if err := validateSchemaRequirementReviews(proposal.Requirements, normalizeActorStateSystem(base), target, proposal.Adaptation, reviewedLore); err != nil {
-		return ActorStateSchemaProposal{}, ActorStateSchemaProposalPreview{}, err
+		return ActorStateSchemaProposal{}, StoryDirectorActorStateSystem{}, ActorStateSchemaAdaptationRecord{}, err
 	}
 	proposal.ReviewedLoreIDs = sortedSetKeys(reviewedLore)
-	return proposal, previewSchemaProposal(proposal), nil
+	return proposal, target, record, nil
 }
 
 func prepareOpeningGameStateSchemaCommit(meta *StoryMeta, events []StoryEventRecord, state map[string]any, actorState StoryDirectorActorStateSystem, branchID, sourceTurnID, now string, proposal *ActorStateSchemaProposal) (StoryDirectorActorStateSystem, []interactivestate.Op, []ActorStateOp, error) {
@@ -569,11 +583,7 @@ func prepareOpeningGameStateSchemaCommit(meta *StoryMeta, events []StoryEventRec
 	if status.Status != StateSchemaInitializationWaitingOpening || proposal == nil || hasActors || len(meta.Branches) != 1 || branchID != meta.CurrentBranch || storyContainsTurn(events) {
 		return StoryDirectorActorStateSystem{}, nil, nil, fmt.Errorf("opening state schema must be finalized and committed atomically with Turn 1 on the initial branch")
 	}
-	normalized, _, err := ValidateOpeningGameStateSchemaProposal(actorState, meta.ActorStateSchema.TRPGSystem, *proposal)
-	if err != nil {
-		return StoryDirectorActorStateSystem{}, nil, nil, err
-	}
-	targetSystem, record, err := ApplyActorStateSchemaAdaptation(actorState, meta.ActorStateSchema.TRPGSystem, normalized.Adaptation)
+	normalized, targetSystem, record, err := validateOpeningProposal(actorState, meta.ActorStateSchema.TRPGSystem, *proposal)
 	if err != nil {
 		return StoryDirectorActorStateSystem{}, nil, nil, err
 	}
@@ -585,8 +595,7 @@ func prepareOpeningGameStateSchemaCommit(meta *StoryMeta, events []StoryEventRec
 	record.Changes = stateSchemaAdaptationChanges(normalized.Adaptation)
 
 	target := FreezeActorStateSchemaWithRules(targetSystem, meta.ActorStateSchema.TRPGSystem, false)
-	target.Revision = status.BaseRevision
-	if target.Revision <= 0 {
+	if target.Revision = status.BaseRevision; target.Revision <= 0 {
 		target.Revision = actorStateSchemaRevision(meta.ActorStateSchema)
 	}
 	if changed {
@@ -618,12 +627,11 @@ func bootstrapOpeningActors(system StoryDirectorActorStateSystem, rolls []Initia
 	}
 	for i := range ops {
 		ops[i].SourceKind, ops[i].SourceID, ops[i].SourceTurnID = stateSchemaMigrationSourceKind, "opening_state_schema", sourceTurnID
-		applyStateOp(state, ops[i])
 	}
 	for i := range actorOps {
 		actorOps[i].SourceKind, actorOps[i].SourceID, actorOps[i].SourceTurnID = stateSchemaMigrationSourceKind, "opening_state_schema", sourceTurnID
-		applyActorStateOp(state, actorOps[i])
 	}
+	applyOpsToState(state, ops, actorOps)
 	return normalizeStateOps(ops), normalizeActorStateOps(actorOps), nil
 }
 
@@ -653,7 +661,7 @@ func applyTemplateOps(system StoryDirectorActorStateSystem, ops []ActorStateTemp
 			if idx < 0 {
 				return system, fmt.Errorf("state template to remove does not exist: %s", tid)
 			}
-			system.Templates = append(system.Templates[:idx], system.Templates[idx+1:]...)
+			system.Templates = slices.Delete(system.Templates, idx, idx+1)
 		case "fields":
 			tid := normalizeActorStateID(op.TemplateID)
 			idx := actorStateTemplateIndex(system.Templates, tid)
@@ -710,7 +718,7 @@ func applyFieldOp(tmpl ActorStateTemplate, op ActorStateFieldSchemaOp) (ActorSta
 		if idx < 0 {
 			return tmpl, fmt.Errorf("state field to remove does not exist: %s", op.FieldID)
 		}
-		tmpl.Fields = append(tmpl.Fields[:idx], tmpl.Fields[idx+1:]...)
+		tmpl.Fields = slices.Delete(tmpl.Fields, idx, idx+1)
 		return tmpl, nil
 	default:
 		return tmpl, fmt.Errorf("invalid state field operation: %s", op.Op)
@@ -773,50 +781,25 @@ func validateAdaptedActorStateSystem(system StoryDirectorActorStateSystem) error
 
 func validateActorStateTRPGReferences(system StoryDirectorActorStateSystem, trpg StoryDirectorTRPGSystem) error {
 	trpg = normalizeFrozenTRPGSystem(trpg)
-	checkField := func(b RuleStateBinding, src, fid string, vp []string, numReq bool) error {
-		tid := bindingSourceTemplateID(b, src)
-		field, ok := actorStateFieldByID(actorStateTemplateByID(system, tid), fid)
-		if !ok {
-			return fmt.Errorf("TRPG binding %s missing field: template=%s field=%s", b.ID, tid, fid)
-		}
-		vp = normalizeRuleStateValuePath(vp)
-		if numReq && ((len(vp) == 0 && field.Type != "number") || (len(vp) > 0 && field.Type != "object")) {
-			return fmt.Errorf("TRPG binding %s incompatible field type: template=%s field=%s type=%s", b.ID, tid, fid, field.Type)
-		}
-		return nil
-	}
 	for _, rule := range trpg.RuleTemplates {
 		for _, b := range rule.StateBindings {
 			if actorStateTemplateByID(system, b.ActorTemplateID).ID == "" || (b.TargetTemplateID != "" && actorStateTemplateByID(system, b.TargetTemplateID).ID == "") {
 				return fmt.Errorf("TRPG binding %s references missing template", b.ID)
 			}
-			for _, m := range b.Modifiers {
-				if err := checkField(b, m.Source, m.FieldID, m.ValuePath, true); err != nil {
-					return err
-				}
-			}
-			for _, ref := range b.NarrativeStateRefs {
-				if ref.Source != "scene" {
-					if err := checkField(b, ref.Source, ref.FieldID, nil, false); err != nil {
-						return err
-					}
-				}
-			}
-			for _, g := range b.OutcomeStateChanges {
-				for _, ch := range g.StateChanges {
-					if err := checkField(b, ch.Source, ch.FieldID, nil, true); err != nil {
-						return err
-					}
-					for _, t := range ch.ChangeFormula.Terms {
-						if err := checkField(b, t.Source, t.FieldID, t.ValuePath, true); err != nil {
-							return err
-						}
-					}
-				}
-			}
 		}
 	}
-	return nil
+	return forEachTRPGFieldRef(&trpg, func(b *RuleStateBinding, src string, fid *string, vp []string, numReq bool) error {
+		tid := bindingSourceTemplateID(*b, src)
+		field, ok := actorStateFieldByID(actorStateTemplateByID(system, tid), *fid)
+		if !ok {
+			return fmt.Errorf("TRPG binding %s missing field: template=%s field=%s", b.ID, tid, *fid)
+		}
+		vp = normalizeRuleStateValuePath(vp)
+		if numReq && ((len(vp) == 0 && field.Type != "number") || (len(vp) > 0 && field.Type != "object")) {
+			return fmt.Errorf("TRPG binding %s incompatible field type: template=%s field=%s type=%s", b.ID, tid, *fid, field.Type)
+		}
+		return nil
+	})
 }
 
 func validateSchemaRequirementReviews(reviews []ActorStateSchemaRequirementReview, base, target StoryDirectorActorStateSystem, adaptation ActorStateSchemaAdaptation, reviewedLore map[string]bool) error {
@@ -866,22 +849,15 @@ func validateSchemaRequirementReviews(reviews []ActorStateSchemaRequirementRevie
 
 func adaptationHasFieldDecision(adaptation ActorStateSchemaAdaptation, decision, tid, fid string) bool {
 	for _, tOp := range adaptation.TemplateOps {
-		if decision == "add" && tOp.Op == "add" && normalizeActorStateID(tOp.Template.ID) == tid {
-			if slices.ContainsFunc(tOp.Template.Fields, func(f ActorStateField) bool { return normalizeActorStateFieldName(f.Name) == fid }) {
-				return true
-			}
+		if decision == "add" && tOp.Op == "add" && normalizeActorStateID(tOp.Template.ID) == tid &&
+			slices.ContainsFunc(tOp.Template.Fields, func(f ActorStateField) bool { return normalizeActorStateFieldName(f.Name) == fid }) {
+			return true
 		}
-		if tOp.Op != "fields" || normalizeActorStateID(tOp.TemplateID) != tid {
-			continue
-		}
-		for _, fOp := range tOp.FieldOps {
-			target := actorStateFieldID(fOp.Field)
-			if fOp.Op == "remove" {
-				target = fOp.FieldID
-			}
-			if fOp.Op == decision && normalizeActorStateFieldName(target) == fid {
-				return true
-			}
+		if tOp.Op == "fields" && normalizeActorStateID(tOp.TemplateID) == tid &&
+			slices.ContainsFunc(tOp.FieldOps, func(fOp ActorStateFieldSchemaOp) bool {
+				return fOp.Op == decision && normalizeActorStateFieldName(schemaFieldOpTarget(fOp)) == fid
+			}) {
+			return true
 		}
 	}
 	return false
@@ -959,49 +935,98 @@ func stateSchemaAdaptationChanges(a ActorStateSchemaAdaptation) (changes []Actor
 	return changes
 }
 
+func buildOpeningStateInitializationGuide(system StoryDirectorActorStateSystem) (OpeningStateInitializationGuide, error) {
+	system = normalizeActorStateSystem(system)
+	state := initialStoryState()
+	rawActors := state[actorStateRoot].(map[string]any)
+	for _, actor := range system.InitialActors {
+		tmpl := actorStateTemplateByID(system, actor.TemplateID)
+		if tmpl.ID == "" {
+			continue
+		}
+		_, normalizedState, err := buildActorStateValueOps(tmpl, actor.ID, actor.State, "", "")
+		if err != nil {
+			return OpeningStateInitializationGuide{}, err
+		}
+		rawActors[actor.ID] = map[string]any{"id": actor.ID, "template_id": tmpl.ID, "state": normalizedState}
+	}
+	total, missing := openingInitialStateCoverage(system, state)
+	return OpeningStateInitializationGuide{TotalWritableFields: total, AutoInitializedFields: total - len(missing), RequiredStateChanges: missing}, nil
+}
+
+func openingInitialStateCoverage(system StoryDirectorActorStateSystem, state map[string]any) (int, []OpeningStateInitializationField) {
+	system = normalizeActorStateSystem(system)
+	total, missing := 0, []OpeningStateInitializationField{}
+	for _, actorID := range turnSubmissionExistingActorIDs(system, state) {
+		tid, _ := actorTemplateIDFromStateOrSystem(state, system, actorID)
+		tmpl := actorStateTemplateByID(system, tid)
+		if tmpl.ID == "" {
+			continue
+		}
+		for _, field := range tmpl.Fields {
+			total++
+			if fid := actorStateFieldID(field); !hasConcreteActorStateValue(actorStateFieldValue(state, actorID, fid)) {
+				missing = append(missing, OpeningStateInitializationField{ActorID: actorID, TemplateID: tmpl.ID, FieldID: fid, Type: field.Type})
+			}
+		}
+	}
+	return total, missing
+}
+
+func hasConcreteActorStateValue(value any) bool {
+	if value == nil {
+		return false
+	}
+	text, ok := value.(string)
+	return !ok || strings.TrimSpace(text) != ""
+}
+
+func openingInitialStateSubmissionDiagnostic(system StoryDirectorActorStateSystem, currentState map[string]any, compiled CompiledTurnStateUpdates) *TurnSubmissionDiagnostic {
+	state := cloneActorStateRoot(currentState)
+	applyStateDeltaToProjection(state, StateDelta{Ops: compiled.Ops, ActorOps: compiled.ActorOps})
+	_, missing := openingInitialStateCoverage(system, state)
+	if len(missing) == 0 {
+		return nil
+	}
+	labels := make([]string, 0, min(len(missing), 8))
+	for i := 0; i < len(missing) && i < 8; i++ {
+		labels = append(labels, missing[i].ActorID+"/"+missing[i].FieldID+" ("+missing[i].Type+")")
+	}
+	actual := strings.Join(labels, ", ")
+	if len(missing) > len(labels) {
+		actual += fmt.Sprintf(", plus %d more", len(missing)-len(labels))
+	}
+	return newTurnSubmissionDiagnostic(TurnSubmissionModuleStateChanges, nil, TurnSubmissionDiagnosticInitialStateIncomplete, "/state_changes", "every writable field of each opening Actor has a concrete value", actual,
+		"The opening state is incomplete: "+actual+". Fill initialization_guide.required_state_changes and every field without a default on Actors created in this submission. Put new Actor values in create.initial_state; do not use empty, unset, unknown, or pending placeholders.")
+}
+
 // coerceActorStateFieldValue converts legacy persisted field values on read when applying v0.9.0 FieldMigrations.
 func coerceActorStateFieldValue(value any, field ActorStateField) (any, bool) {
 	if value == nil {
 		return nil, field.Default == nil
 	}
 	switch field.Type {
-	case "number":
-		if n, ok := actorStateNumber(value); ok {
-			return clampActorStateNumber(n, field), true
-		}
-		if s, ok := value.(string); ok {
-			if n, err := strconv.ParseFloat(strings.TrimSpace(s), 64); err == nil {
-				return clampActorStateNumber(n, field), true
-			}
-		}
-	case "bool":
-		if b, ok := value.(bool); ok {
-			return b, true
-		}
-		if s, ok := value.(string); ok {
-			if b, err := strconv.ParseBool(strings.TrimSpace(s)); err == nil {
-				return b, true
-			}
-		}
-	case "enum":
-		if s, ok := value.(string); ok && slices.Contains(field.Options, s) {
-			return s, true
-		}
-	case "object":
-		if obj, ok := value.(map[string]any); ok {
-			return obj, true
-		}
-	case "list":
-		if list, ok := value.([]any); ok {
-			return list, true
-		}
-	default:
+	case "string":
 		switch value.(type) {
 		case string, float64, float32, int, int64, int32, bool, json.Number:
 			return fmt.Sprint(value), true
 		}
+		return nil, false
+	case "enum":
+		s, ok := value.(string)
+		return s, ok && slices.Contains(field.Options, s)
+	case "bool":
+		if s, ok := value.(string); ok {
+			b, err := strconv.ParseBool(strings.TrimSpace(s))
+			return b, err == nil
+		}
+	case "number":
+		if conv, ok := normalizeLosslessFieldValue(field, value); ok {
+			value = conv
+		}
 	}
-	return nil, false
+	v, err := normalizeActorStateValue(field, value)
+	return v, err == nil
 }
 
 func clampActorStateNumber(v float64, f ActorStateField) float64 {
@@ -1023,9 +1048,6 @@ func countFieldOps(ops []ActorStateTemplateSchemaOp) (n int) {
 	}
 	return n
 }
-func previewSchemaProposal(p ActorStateSchemaProposal) ActorStateSchemaProposalPreview {
-	return previewTemplateOps(firstNonEmptyString(p.Summary, p.Adaptation.Summary), p.Adaptation.TemplateOps)
-}
 func previewTemplateOps(summary string, ops []ActorStateTemplateSchemaOp) ActorStateSchemaProposalPreview {
 	return ActorStateSchemaProposalPreview{Summary: summary, TemplateOps: len(ops), FieldOps: countFieldOps(ops)}
 }
@@ -1045,18 +1067,15 @@ func validateSchemaItemID(id string) error {
 }
 func schemaValidationCode(err error) string {
 	msg := err.Error()
-	switch {
-	case strings.Contains(msg, "expected_type"):
-		return "invalid_expected_type"
-	case strings.Contains(msg, "source"):
-		return "invalid_source"
-	case strings.Contains(msg, "coverage field does not exist"):
-		return "target_field_not_found"
-	case strings.Contains(msg, "schema operation"):
-		return "missing_schema_operation"
-	default:
-		return "validation_failed"
+	for _, m := range [][2]string{
+		{"expected_type", "invalid_expected_type"}, {"source", "invalid_source"},
+		{"coverage field does not exist", "target_field_not_found"}, {"schema operation", "missing_schema_operation"},
+	} {
+		if strings.Contains(msg, m[0]) {
+			return m[1]
+		}
 	}
+	return "validation_failed"
 }
 func toStringSet(items []string) map[string]bool {
 	set := make(map[string]bool, len(items))

@@ -3,6 +3,8 @@ package interactive
 import (
 	"crypto/rand"
 	"encoding/binary"
+	"encoding/json"
+	"errors"
 	"fmt"
 	mathrand "math/rand"
 	"slices"
@@ -12,6 +14,13 @@ import (
 )
 
 const (
+	storyDirectorVersion                = 6
+	DefaultStoryDirectorID              = "default"
+	MaxStoryDirectorStrategyPromptBytes = StoryContextMaxBytes
+	DefaultRuleVisibilityMode           = RuleVisibilityModeAuditOnly
+	RuleVisibilityModeAuditOnly         = "audit_only"
+	RuleVisibilityModePublicRoll        = "public_roll"
+
 	maxInteractiveTextBytes      = 4000
 	maxInteractiveListItems      = 24
 	turnCheckAllowedDifficulties = "very_easy/easy/normal/hard/very_hard"
@@ -20,8 +29,40 @@ const (
 	turnCheckAllowedRollModes    = "normal/advantage/disadvantage"
 )
 
-var turnCheckD20DifficultyTargets = map[string]float64{
-	"very_easy": 2, "easy": 5, "normal": 10, "hard": 15, "very_hard": 20,
+var (
+	ErrStoryDirectorRevisionConflict = errors.New("game preset changed elsewhere; reload before saving")
+	turnCheckD20DifficultyTargets    = map[string]float64{"very_easy": 2, "easy": 5, "normal": 10, "hard": 15, "very_hard": 20}
+)
+
+type StoryDirector struct {
+	Version           int                           `json:"version"`
+	ID                string                        `json:"id"`
+	Name              string                        `json:"name"`
+	Description       string                        `json:"description"`
+	ModuleRefs        StoryDirectorModuleRefs       `json:"module_refs,omitempty"`
+	Strategy          StoryDirectorStrategy         `json:"strategy"`
+	EventPackages     []EventPackage                `json:"event_packages,omitempty"`
+	TRPGSystem        StoryDirectorTRPGSystem       `json:"trpg_system"`
+	ActorState        StoryDirectorActorStateSystem `json:"actor_state,omitempty"`
+	ResolvedSnapshot  StoryDirectorResolvedSnapshot `json:"resolved_snapshot,omitempty"`
+	Path              string                        `json:"path,omitempty"`
+	Custom            bool                          `json:"custom"`
+	BuiltinOverridden bool                          `json:"builtin_overridden,omitempty"`
+	Invalid           bool                          `json:"invalid,omitempty"`
+	Error             string                        `json:"error,omitempty"`
+	CreatedAt         string                        `json:"created_at,omitempty"`
+	UpdatedAt         string                        `json:"updated_at,omitempty"`
+	Revision          string                        `json:"revision,omitempty"`
+}
+
+type StoryDirectorStrategy struct {
+	RuleStateConsumptionMode string `json:"rule_state_consumption_mode,omitempty"`
+	RuleVisibilityMode       string `json:"rule_visibility_mode,omitempty"`
+	PromptMarkdown           string `json:"prompt_markdown,omitempty"`
+}
+
+type StoryDirectorTRPGSystem struct {
+	RuleTemplates []RuleCheck `json:"rule_templates,omitempty"`
 }
 
 type DirectorEvent struct {
@@ -214,16 +255,144 @@ type TerminalOutcome struct {
 	RestartSuggestions    []string `json:"restart_suggestions,omitempty"`
 }
 
+func DefaultStoryDirector() StoryDirector {
+	return normalizeStoryDirector(StoryDirector{
+		Version: storyDirectorVersion, ID: DefaultStoryDirectorID, Name: "默认游戏预设",
+		Description: "组合叙事、事件、规则、状态、图像与可自定义的 Game Agent 长短期规划模板。",
+		ModuleRefs:  DefaultStoryDirectorModuleRefs(),
+		Strategy: StoryDirectorStrategy{
+			RuleStateConsumptionMode: DefaultRuleStateConsumptionMode,
+			RuleVisibilityMode:       DefaultRuleVisibilityMode,
+			PromptMarkdown:           DefaultStoryPlanningTemplateMarkdown(),
+		},
+		EventPackages: []EventPackage{tellerEventPackageFromModule(DefaultEventPackageModule())},
+		TRPGSystem:    DefaultRuleSystemModule().TRPGSystem,
+		ActorState:    DefaultActorStateModule().ActorState,
+	})
+}
+
+func DefaultStoryPlanningTemplateMarkdown() string {
+	return strings.TrimSpace(`## Long-term direction
+
+Define the likely end states, irreversible transformations, central dramatic question, and what must remain open to player choice. Plan possibilities rather than a fixed script.
+
+## Mid-term arcs
+
+Track the next major arcs, their prerequisites, escalation, turning points, and possible exits. Explain how each arc advances or complicates the long-term direction.
+
+## Near-term beats
+
+Plan the next few meaningful beats with purpose, pressure, information, consequences, and a return point for player agency. Vary intensity and leave room for detours.
+
+## Character deployment
+
+Assign active, resting, entering, and exiting characters. Track each important character's current motive, agency, relationship movement, and next useful collision. Avoid crowding every beat with the same cast.
+
+## Threads and payoffs
+
+Track open promises, clues, mysteries, threats, debts, setups, and expected payoff windows. Give important payoffs perceptible preparation and retire threads that no longer serve the story.
+
+## Branch possibilities
+
+Preserve distinct responses to the player's plausible directions. State what can change, what remains invariant, and how abandoned preparation can be recycled without forcing the player back onto a route.
+
+## Continuity and replanning
+
+Record constraints from committed history, Actor State, Lore, and user intent. State the triggers that require a local adjustment or a full replan. Wrap an exact Lore name in double brackets only when that character is likely to need full context in the next few turns; use plain text for distant cast.`)
+}
+
+func normalizeStoryDirector(d StoryDirector) StoryDirector {
+	d.Version, d.ID = storyDirectorVersion, NormalizeStoryDirectorID(d.ID)
+	d.Name, d.Description = trimBytes(firstNonEmptyString(d.Name, d.ID, "游戏预设"), 256), trimBytes(d.Description, 1024)
+	d.ModuleRefs = NormalizeStoryDirectorModuleRefs(d.ModuleRefs)
+	if StoryDirectorModuleRefsEmpty(d.ModuleRefs) {
+		d.ModuleRefs = DefaultStoryDirectorModuleRefs()
+	}
+	d.Strategy = StoryDirectorStrategy{
+		RuleStateConsumptionMode: normalizeRuleStateConsumptionMode(d.Strategy.RuleStateConsumptionMode),
+		RuleVisibilityMode:       normalizeRuleVisibilityMode(d.Strategy.RuleVisibilityMode),
+		PromptMarkdown:           trimBytes(d.Strategy.PromptMarkdown, MaxStoryDirectorStrategyPromptBytes),
+	}
+	d.EventPackages, d.TRPGSystem.RuleTemplates = normalizeEventPackagesNoDefault(d.EventPackages), normalizeRuleChecks(d.TRPGSystem.RuleTemplates)
+	if d.ModuleRefs.ActorStateDisabled {
+		d.ActorState = normalizeActorStateSystem(StoryDirectorActorStateSystem{})
+	} else {
+		d.ActorState = normalizeActorStateSystem(d.ActorState)
+	}
+	d.TRPGSystem, d.ResolvedSnapshot = resolveRuleStateFieldIDs(d.ActorState, d.TRPGSystem), normalizeStoryDirectorResolvedSnapshot(d.ResolvedSnapshot)
+	return d
+}
+
+func normalizeRuleVisibilityMode(mode string) string {
+	if strings.TrimSpace(mode) == RuleVisibilityModePublicRoll {
+		return RuleVisibilityModePublicRoll
+	}
+	return RuleVisibilityModeAuditOnly
+}
+
+func StoryDirectorRuleSummary(director StoryDirector, limitBytes int) string {
+	director = normalizeStoryDirector(director)
+	data, err := json.MarshalIndent(map[string]any{
+		"source":         map[string]string{"kind": "story_rule_summary"},
+		"limits":         map[string]int{"max_bytes": limitBytes},
+		"rule_policy":    map[string]string{"state_consumption_mode": director.Strategy.RuleStateConsumptionMode, "visibility_mode": director.Strategy.RuleVisibilityMode},
+		"rule_system_id": director.ModuleRefs.RuleSystemID,
+		"trpg_system":    director.TRPGSystem,
+	}, "", "  ")
+	if err != nil {
+		return ""
+	}
+	return trimBytes(string(data), limitBytes)
+}
+
+func StoryRuleSummary(runtime StoryDirector, limitBytes int) string {
+	return StoryDirectorRuleSummary(runtime, limitBytes)
+}
+
+func NormalizeStoryDirectorID(id string) string {
+	id = strings.ReplaceAll(strings.ReplaceAll(strings.TrimSpace(strings.ToLower(id)), "_", "-"), " ", "-")
+	var sb strings.Builder
+	lastDash := false
+	for _, r := range id {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			sb.WriteRune(r)
+			lastDash = false
+		} else if r == '-' && !lastDash {
+			sb.WriteRune('-')
+			lastDash = true
+		}
+	}
+	return strings.Trim(sb.String(), "-")
+}
+
+// ParseLoreReferences extracts unique [[name]] references from free-form model-visible content.
+func ParseLoreReferences(content string) []string {
+	result, seen := []string{}, map[string]bool{}
+	for {
+		_, after, ok := strings.Cut(content, "[[")
+		if !ok {
+			return result
+		}
+		raw, rest, ok := strings.Cut(after, "]]")
+		if !ok {
+			return result
+		}
+		if name, key := strings.TrimSpace(raw), strings.ToLower(strings.TrimSpace(raw)); name != "" && !seen[key] {
+			seen[key] = true
+			result = append(result, name)
+		}
+		content = rest
+	}
+}
+
 func normalizeRuleResolutionPointer(r *RuleResolution) *RuleResolution {
 	if r == nil {
 		return nil
 	}
 	n := *r
 	n.Request = NormalizeTurnCheckRequest(n.Request)
-	n.Result.BonusDetails = normalizeTurnCheckBonuses(n.Result.BonusDetails)
-	n.Result.StateChanges = normalizeTurnStateChanges(n.Result.StateChanges)
-	n.StateConsumption = normalizeRuleStateConsumptionPointer(n.StateConsumption)
-	n.StateBinding = normalizeRuleStateBindingAuditPointer(n.StateBinding)
+	n.Result.BonusDetails, n.Result.StateChanges = normalizeTurnCheckBonuses(n.Result.BonusDetails), normalizeTurnStateChanges(n.Result.StateChanges)
+	n.StateConsumption, n.StateBinding = normalizeRuleStateConsumptionPointer(n.StateConsumption), normalizeRuleStateBindingAuditPointer(n.StateBinding)
 	n.RuleConstraints = normalizeStringListLimit(n.RuleConstraints, maxInteractiveListItems)
 	return &n
 }
@@ -235,8 +404,7 @@ func normalizeTerminalOutcomePointer(o *TerminalOutcome) *TerminalOutcome {
 	n := *o
 	n.Type, n.Reason, n.FinalNarrativeSummary = trimBytes(n.Type, 128), trimBytes(n.Reason, maxInteractiveTextBytes), trimBytes(n.FinalNarrativeSummary, maxInteractiveTextBytes)
 	n.CausedByTurnID, n.RuleResolutionID = trimBytes(n.CausedByTurnID, 128), trimBytes(n.RuleResolutionID, 128)
-	n.RestartSuggestions = normalizeStringListLimit(n.RestartSuggestions, 5)
-	if len(n.RestartSuggestions) == 0 {
+	if n.RestartSuggestions = normalizeStringListLimit(n.RestartSuggestions, 5); len(n.RestartSuggestions) == 0 {
 		n.RestartSuggestions = DefaultTerminalRestartSuggestions()
 	}
 	return &n
@@ -260,9 +428,8 @@ func NormalizeTurnCheckRequest(req TurnCheckRequest) TurnCheckRequest {
 		req.Rule.FailurePolicy = normalizeTurnCheckEnumToken(req.Rule.FailurePolicy)
 	}
 	req.Rule.RollMode = firstNonEmptyString(normalizeTurnCheckEnumToken(req.Rule.RollMode), "normal")
-	req.Rule.BindingID, req.Rule.ActorID, req.Rule.TargetActorID = normalizeInteractiveID(req.Rule.BindingID), normalizeStatePanelActorID(req.Rule.ActorID), normalizeStatePanelActorID(req.Rule.TargetActorID)
-	req.Difficulty = firstNonEmptyString(normalizeTurnCheckEnumToken(req.Difficulty), "normal")
-	req.Bonuses = normalizeTurnCheckBonuses(req.Bonuses)
+	req.Rule.BindingID, req.Rule.ActorID, req.Rule.TargetActorID = normalizeActorStateID(req.Rule.BindingID), normalizeStatePanelActorID(req.Rule.ActorID), normalizeStatePanelActorID(req.Rule.TargetActorID)
+	req.Difficulty, req.Bonuses = normalizeTurnCheckDifficulty(req.Difficulty), normalizeTurnCheckBonuses(req.Bonuses)
 	normOut := func(o TurnCheckOutcome) TurnCheckOutcome {
 		return TurnCheckOutcome{Result: trimBytes(o.Result, maxInteractiveTextBytes), StateChanges: normalizeTurnStateChanges(o.StateChanges)}
 	}
@@ -274,9 +441,9 @@ func NormalizeTurnCheckRequest(req TurnCheckRequest) TurnCheckRequest {
 }
 
 func ValidateTurnCheckRequest(req TurnCheckRequest) error {
-	for _, f := range []struct{ name, val string }{{"action", req.Action}, {"intent", req.Intent}, {"challenge", req.Challenge}, {"cost", req.Cost}, {"state", req.State}} {
-		if strings.TrimSpace(f.val) == "" {
-			return fmt.Errorf("prepare_interactive_turn is missing %s", f.name)
+	for _, f := range [][2]string{{"action", req.Action}, {"intent", req.Intent}, {"challenge", req.Challenge}, {"cost", req.Cost}, {"state", req.State}} {
+		if strings.TrimSpace(f[1]) == "" {
+			return fmt.Errorf("prepare_interactive_turn is missing %s", f[0])
 		}
 	}
 	if req.Rule.Template != "" && normalizeTurnCheckEnumToken(req.Rule.Template) != "dice_check" {
@@ -285,7 +452,7 @@ func ValidateTurnCheckRequest(req TurnCheckRequest) error {
 	if req.Rule.FailurePolicy != "" && !validRuleCheckFailurePolicy(req.Rule.FailurePolicy) {
 		return fmt.Errorf("prepare_interactive_turn invalid rule.failure_policy: %s", req.Rule.FailurePolicy)
 	}
-	if _, ok := turnCheckD20DifficultyTargets[firstNonEmptyString(normalizeTurnCheckEnumToken(req.Difficulty), "normal")]; !ok {
+	if _, ok := turnCheckDifficultyTarget(req.Difficulty); !ok {
 		return fmt.Errorf("prepare_interactive_turn invalid difficulty: %s (allowed: %s)", req.Difficulty, turnCheckAllowedDifficulties)
 	}
 	for name, o := range map[string]TurnCheckOutcome{
@@ -339,8 +506,7 @@ func resolveTurnRulesWithSeedAndDirectorAndSettings(storyID, branchID string, st
 	}
 	bonusDetails := append([]TurnCheckBonus(nil), req.Bonuses...)
 	if bindingAudit != nil {
-		advTotal, resTotal = bindingAudit.BindingBonusTotal, bindingAudit.BindingResistanceTotal
-		bindingAudit.ManualBonusTotal = manualBonus
+		advTotal, resTotal, bindingAudit.ManualBonusTotal = bindingAudit.BindingBonusTotal, bindingAudit.BindingResistanceTotal, manualBonus
 		bonusDetails = append(bonusDetails, bindingAudit.BonusDetails...)
 	}
 	bonusTotal := manualBonus + advTotal
@@ -359,8 +525,7 @@ func resolveTurnRulesWithSeedAndDirectorAndSettings(storyID, branchID string, st
 		if err != nil {
 			return RuleResolution{}, err
 		}
-		bindingAudit.ComputedStateChanges = configured
-		bindingAudit.ManualStateChanges = append([]TurnStateChange(nil), stateChanges...)
+		bindingAudit.ComputedStateChanges, bindingAudit.ManualStateChanges = configured, append([]TurnStateChange(nil), stateChanges...)
 		bindingAudit.Warnings = append(append(bindingAudit.Warnings, warnings...), duplicateStateChangeWarnings(configured, outcome.StateChanges)...)
 		stateChanges = mergeBindingStateChanges(configured, stateChanges)
 	}
@@ -472,11 +637,9 @@ func turnCheckDifficultyTarget(difficulty string) (float64, bool) {
 	t, ok := turnCheckD20DifficultyTargets[normalizeTurnCheckDifficulty(difficulty)]
 	return t, ok
 }
-
 func normalizeTurnCheckDifficulty(value string) string {
 	return firstNonEmptyString(normalizeTurnCheckEnumToken(value), "normal")
 }
-
 func normalizeTurnCheckEnumToken(value string) string {
 	return strings.Join(strings.Fields(strings.ReplaceAll(strings.ToLower(strings.TrimSpace(value)), "-", " ")), "_")
 }
@@ -490,16 +653,15 @@ func rollTurnCheck(seed int64, rollMode string) ([]int, int, error) {
 	default:
 		return nil, 0, fmt.Errorf("prepare_interactive_turn invalid rule.roll_mode: %s (allowed: %s)", rollMode, turnCheckAllowedRollModes)
 	}
-	rng := mathrand.New(mathrand.NewSource(seed))
-	rolls := make([]int, count)
+	rng, rolls := mathrand.New(mathrand.NewSource(seed)), make([]int, count)
 	for i := range rolls {
 		rolls[i] = rng.Intn(20) + 1
 	}
 	kept := rolls[0]
-	if mode == "advantage" && len(rolls) > 1 && rolls[1] > kept {
-		kept = rolls[1]
-	} else if mode == "disadvantage" && len(rolls) > 1 && rolls[1] < kept {
-		kept = rolls[1]
+	if mode == "advantage" && len(rolls) > 1 {
+		kept = max(kept, rolls[1])
+	} else if mode == "disadvantage" && len(rolls) > 1 {
+		kept = min(kept, rolls[1])
 	}
 	return rolls, kept, nil
 }
@@ -518,16 +680,10 @@ func resolveTurnCheckOutcome(keptRoll int, total, target float64) string {
 }
 
 func turnCheckOutcomeText(outcome string) string {
-	switch outcome {
-	case "critical_success":
-		return "大成功"
-	case "success":
-		return "成功"
-	case "critical_failure":
-		return "大失败"
-	default:
-		return "失败"
+	if s, ok := map[string]string{"critical_success": "大成功", "success": "成功", "critical_failure": "大失败"}[outcome]; ok {
+		return s
 	}
+	return "失败"
 }
 
 func normalizeRuleCheck(check RuleCheck, index int) RuleCheck {
@@ -581,27 +737,20 @@ func normalizeStringListLimit(values []string, limit int) []string {
 	if limit <= 0 {
 		limit = maxInteractiveListItems
 	}
+	return normalizeStrings(values, limit, 512)
+}
+func normalizeStringList(values []string) []string { return normalizeStrings(values, 0, 0) }
+
+func normalizeStrings(values []string, limit, maxBytes int) []string {
 	out, seen := make([]string, 0, len(values)), map[string]bool{}
 	for _, v := range values {
-		v = trimBytes(v, 512)
+		v = trimBytes(v, maxBytes)
 		if key := strings.ToLower(v); v != "" && !seen[key] {
 			seen[key] = true
 			out = append(out, v)
-			if len(out) >= limit {
+			if limit > 0 && len(out) >= limit {
 				break
 			}
-		}
-	}
-	return out
-}
-
-func normalizeStringList(values []string) []string {
-	out, seen := make([]string, 0, len(values)), map[string]bool{}
-	for _, v := range values {
-		v = strings.TrimSpace(v)
-		if key := strings.ToLower(v); v != "" && !seen[key] {
-			seen[key] = true
-			out = append(out, v)
 		}
 	}
 	return out

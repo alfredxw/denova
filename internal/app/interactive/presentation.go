@@ -78,8 +78,7 @@ func buildPresentationContext(workspace string, settings *interactive.StoryPrese
 	for _, entry := range items {
 		encoded, _ := json.Marshal(entry)
 		if content.Len()+len(encoded)+512 > presentationContextMaxBytes {
-			omitted++
-			omittedMaterials += len(entry.Materials)
+			omitted, omittedMaterials = omitted+1, omittedMaterials+len(entry.Materials)
 			continue
 		}
 		included++
@@ -97,20 +96,18 @@ func loadPresentationCatalog(workspace string, settings *interactive.StoryPresen
 	if err != nil {
 		return nil, err
 	}
-	if stage == nil {
-		stage = &interactive.TurnPresentation{}
+	stageIDs, priority := map[string]bool{}, map[string]bool{}
+	if stage != nil {
+		if stage.Background != nil {
+			stageIDs[stage.Background.ItemID] = true
+		}
+		if stage.Ambient != nil {
+			stageIDs[stage.Ambient.ItemID] = true
+		}
+		for _, ch := range stage.Characters {
+			stageIDs[ch.ItemID] = true
+		}
 	}
-	stageIDs := map[string]bool{}
-	if stage.Background != nil {
-		stageIDs[stage.Background.ItemID] = true
-	}
-	if stage.Ambient != nil {
-		stageIDs[stage.Ambient.ItemID] = true
-	}
-	for _, ch := range stage.Characters {
-		stageIDs[ch.ItemID] = true
-	}
-	priority := map[string]bool{}
 	if plan != nil {
 		for _, name := range interactive.ParseLoreReferences(plan.Markdown) {
 			priority[strings.ToLower(name)] = true
@@ -121,8 +118,7 @@ func loadPresentationCatalog(workspace string, settings *interactive.StoryPresen
 		if stageIDs[item.ID] {
 			return 0
 		}
-		name := strings.ToLower(strings.TrimSpace(item.Name))
-		if priority[name] || item.LoadMode == lore.LoadModeResident || (name != "" && strings.Contains(userLower, name)) {
+		if name := strings.ToLower(strings.TrimSpace(item.Name)); priority[name] || item.LoadMode == lore.LoadModeResident || (name != "" && strings.Contains(userLower, name)) {
 			return 1
 		}
 		return 2
@@ -213,7 +209,7 @@ func (c *Conversation) selectTurnPresentation(ctx context.Context, narrative str
 	}
 	patch := map[string]any{}
 	var characters []interactive.PresentationReferenceSchema
-	for i := 0; i < len(charIDs); i++ {
+	for i := range len(charIDs) {
 		key := fmt.Sprintf("character_%d", i)
 		switch choice := selected[key]; choice {
 		case "", "keep":

@@ -9,12 +9,17 @@ import (
 	"log/slog"
 	"math"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 )
 
-const maxTurnStateUpdateValueBytes = maxInteractiveTextBytes
+const (
+	maxTurnStateUpdateValueBytes = maxInteractiveTextBytes
+	actorArchiveRoot             = "actor_archives"
+	maxActorArchiveReasonBytes   = 1024
+)
 
 // TurnStateUpdateCompileOptions carries story-scoped validation context.
 type TurnStateUpdateCompileOptions struct {
@@ -23,8 +28,7 @@ type TurnStateUpdateCompileOptions struct {
 	RuleStateConsumptionMode string
 }
 
-// CompiledTurnStateUpdates contains canonical audit updates and deterministic
-// reducer operations. Reducer operations remain the replay source of truth.
+// CompiledTurnStateUpdates contains canonical audit updates and deterministic reducer operations.
 type CompiledTurnStateUpdates struct {
 	Updates  []interactivestate.Update
 	Ops      []interactivestate.Op
@@ -33,13 +37,9 @@ type CompiledTurnStateUpdates struct {
 
 // StateUpdateValidationError identifies one invalid state change directly in English.
 type StateUpdateValidationError struct {
-	Index          int
-	Code           string
-	Path           string
-	DiagnosticPath string
-	Expected       string
-	Actual         string
-	Cause          error
+	Index                                        int
+	Code, Path, DiagnosticPath, Expected, Actual string
+	Cause                                        error
 }
 
 func (e *StateUpdateValidationError) Error() string {
@@ -75,37 +75,53 @@ func (e *StateUpdateValidationErrors) Unwrap() []error {
 	return out
 }
 
+// ActorArchiveRecord is the replayed participation overlay for an Actor.
+type ActorArchiveRecord struct {
+	Reason       string `json:"reason"`
+	SourceTurnID string `json:"source_turn_id,omitempty"`
+}
+
+// ActorArchiveSummary is the compact read-only archive entry exposed to model contexts.
+type ActorArchiveSummary struct {
+	ActorID      string `json:"actor_id"`
+	Name         string `json:"name,omitempty"`
+	TemplateID   string `json:"template_id,omitempty"`
+	Reason       string `json:"reason,omitempty"`
+	SourceTurnID string `json:"source_turn_id,omitempty"`
+}
+
+type actorLifecycleIntent struct {
+	Index               int
+	ActorID, Op, Reason string
+}
+
 // CompileTurnStateUpdates compiles persisted or legacy interactivestate.Update
 // inputs by translating them into TurnStateChangeInput and running the single-pass compiler.
 func CompileTurnStateUpdates(system StoryDirectorActorStateSystem, currentState map[string]any, updates []interactivestate.Update, options TurnStateUpdateCompileOptions) (CompiledTurnStateUpdates, error) {
-	changes, convErrs := stateChangesFromLegacyUpdates(updates)
-	if len(convErrs) > 0 {
-		return CompiledTurnStateUpdates{}, &StateUpdateValidationErrors{Items: convErrs}
+	changes, errs := stateChangesFromLegacyUpdates(updates)
+	if len(errs) == 0 {
+		var compiled CompiledTurnStateUpdates
+		if compiled, errs = compileTurnStateChanges(system, currentState, changes, options); len(errs) == 0 {
+			return compiled, nil
+		}
 	}
-	compiled, errs := compileTurnStateChanges(system, currentState, changes, options)
-	if len(errs) > 0 {
-		return CompiledTurnStateUpdates{}, &StateUpdateValidationErrors{Items: errs}
-	}
-	return compiled, nil
+	return CompiledTurnStateUpdates{}, &StateUpdateValidationErrors{Items: errs}
 }
 
 // compileTurnStateChanges compiles []TurnStateChangeInput directly into
-// ActorStateOp/Op in a single pass, collecting all independent English validation
-// errors without re-running compilation or roundtripping through JSON Pointers.
+// ActorStateOp/Op in a single pass, collecting all independent English validation errors.
 func compileTurnStateChanges(system StoryDirectorActorStateSystem, currentState map[string]any, changes []TurnStateChangeInput, options TurnStateUpdateCompileOptions) (CompiledTurnStateUpdates, []*StateUpdateValidationError) {
 	system = normalizeActorStateSystem(system)
 	workingState := cloneActorStateRoot(currentState)
 	compiled := CompiledTurnStateUpdates{Updates: []interactivestate.Update{}, Ops: []interactivestate.Op{}, ActorOps: []ActorStateOp{}}
 
 	intents, lifecycleErrs := planActorLifecycleChanges(system, currentState, changes)
-	errs := make([]*StateUpdateValidationError, 0, len(lifecycleErrs))
-	failedIndex := map[int]bool{}
-	var failedPaths [][]string
-	addErr := func(e *StateUpdateValidationError, pathSegs []string) {
-		errs = append(errs, e)
-		failedIndex[e.Index] = true
-		if len(pathSegs) > 0 {
-			failedPaths = append(failedPaths, pathSegs)
+	errs, failedIndex := make([]*StateUpdateValidationError, 0, len(lifecycleErrs)), map[int]bool{}
+	var failedPaths, canonicalPaths [][]string
+	addErr := func(e *StateUpdateValidationError, segs []string) {
+		errs, failedIndex[e.Index] = append(errs, e), true
+		if len(segs) > 0 {
+			failedPaths = append(failedPaths, segs)
 		}
 	}
 	for _, le := range lifecycleErrs {
@@ -116,22 +132,20 @@ func compileTurnStateChanges(system StoryDirectorActorStateSystem, currentState 
 		addErr(le, segs)
 	}
 
-	var canonicalPaths [][]string
 	for idx, ch := range changes {
 		if len(errs) > maxTurnSubmissionDiagnostics {
 			break
 		}
-		if failedIndex[idx] {
-			continue
-		}
 		segs := changePathSegments(ch)
-		if len(segs) > 0 && interactivestate.OverlappingPath(failedPaths, segs) != "" {
+		if failedIndex[idx] || (len(segs) > 0 && interactivestate.OverlappingPath(failedPaths, segs) != "") {
 			continue
 		}
-		ch.Op = strings.ToLower(strings.TrimSpace(ch.Op))
-		ch.ActorID = strings.TrimSpace(ch.ActorID)
+		fail := func(code, expected, actual, msg string, pathSegs []string) {
+			addErr(stateUpdateErr(idx, code, "", expected, actual, msg), pathSegs)
+		}
+		ch.Op, ch.ActorID = strings.ToLower(strings.TrimSpace(ch.Op)), strings.TrimSpace(ch.ActorID)
 		if ch.ActorID == "" || normalizeStatePanelActorID(ch.ActorID) != ch.ActorID {
-			addErr(stateUpdateErr(idx, "invalid_actor_id", "", "normalized actor_id", ch.ActorID, "actor_id must be a normalized state-panel Actor ID."), segs)
+			fail("invalid_actor_id", "normalized actor_id", ch.ActorID, "actor_id must be a normalized state-panel Actor ID.", segs)
 			continue
 		}
 
@@ -143,16 +157,12 @@ func compileTurnStateChanges(system StoryDirectorActorStateSystem, currentState 
 			}
 			canonical := []string{actorArchiveRoot, ch.ActorID}
 			if conflict := interactivestate.OverlappingPath(canonicalPaths, canonical); conflict != "" {
-				addErr(stateUpdateErr(idx, "overlapping_state_path", "", "one lifecycle operation per Actor", conflict, "State changes in one atomic module must not duplicate or overlap."), canonical)
+				fail("overlapping_state_path", "one lifecycle operation per Actor", conflict, "State changes in one atomic module must not duplicate or overlap.", canonical)
 				continue
 			}
-			op := interactivestate.Op{
-				Op: "unset", Path: actorArchiveStatePath(ch.ActorID), Reason: intent.Reason,
-				SourceTurnID: options.SourceTurnID, SourceKind: interactivestate.SourceTurnResult,
-			}
+			op := interactivestate.Op{Op: "unset", Path: actorArchiveStatePath(ch.ActorID), Reason: intent.Reason, SourceTurnID: options.SourceTurnID, SourceKind: interactivestate.SourceTurnResult}
 			if ch.Op == interactivestate.Archive {
-				op.Op = "set"
-				op.Value = map[string]any{"reason": intent.Reason, "source_turn_id": options.SourceTurnID}
+				op.Op, op.Value = "set", map[string]any{"reason": intent.Reason, "source_turn_id": options.SourceTurnID}
 			}
 			applyStateOp(workingState, op)
 			canonicalPaths = append(canonicalPaths, canonical)
@@ -162,26 +172,25 @@ func compileTurnStateChanges(system StoryDirectorActorStateSystem, currentState 
 		case interactivestate.Create:
 			canonical := []string{ch.ActorID}
 			if conflict := interactivestate.OverlappingPath(canonicalPaths, canonical); conflict != "" {
-				addErr(stateUpdateErr(idx, "overlapping_state_path", "", "non-overlapping paths", conflict, "State changes in one atomic module must not duplicate or overlap."), canonical)
+				fail("overlapping_state_path", "non-overlapping paths", conflict, "State changes in one atomic module must not duplicate or overlap.", canonical)
 				continue
 			}
-			if err := validateStateUpdateValueSize(ch.InitialState); err != nil {
-				addErr(stateUpdateErr(idx, "state_value_too_large", "", fmt.Sprintf("at most %d JSON bytes", maxTurnStateUpdateValueBytes), "object", "The state change value exceeds the bounded payload limit."), canonical)
+			if validateStateUpdateValueSize(ch.InitialState) != nil {
+				fail("state_value_too_large", fmt.Sprintf("at most %d JSON bytes", maxTurnStateUpdateValueBytes), "object", "The state change value exceeds the bounded payload limit.", canonical)
 				continue
 			}
-			stableActorID := ch.ActorID == DefaultStoryContextActorID || ch.ActorID == DefaultWorldEntitiesActorID || actorStateInitialActorIndex(system.InitialActors, ch.ActorID) >= 0
+			stable := ch.ActorID == DefaultStoryContextActorID || ch.ActorID == DefaultWorldEntitiesActorID || actorStateInitialActorIndex(system.InitialActors, ch.ActorID) >= 0
 			actorName := strings.TrimSpace(ch.Name)
-			if !stableActorID && (actorName == "" || normalizeStatePanelActorID(actorName) != ch.ActorID) {
-				addErr(stateUpdateErr(idx, "actor_name_id_mismatch", "", "actor_id identical to name", actorName, "A new Actor without a reserved or configured ID must use its story-language name as both actor_id and name."), canonical)
+			if !stable && (actorName == "" || normalizeStatePanelActorID(actorName) != ch.ActorID) {
+				fail("actor_name_id_mismatch", "actor_id identical to name", actorName, "A new Actor without a reserved or configured ID must use its story-language name as both actor_id and name.", canonical)
 				continue
 			}
-			if !stableActorID {
+			if !stable {
 				actorName = ch.ActorID
 			}
-			templateID := normalizeActorStateID(ch.TemplateID)
-			tmpl := actorStateTemplateByID(system, templateID)
+			tmpl := actorStateTemplateByID(system, normalizeActorStateID(ch.TemplateID))
 			if tmpl.ID == "" {
-				addErr(stateUpdateErr(idx, "actor_create_invalid", "", "valid template_id from handbook", ch.TemplateID, fmt.Sprintf("State template does not exist: %s", ch.TemplateID)), canonical)
+				fail("actor_create_invalid", "valid template_id from handbook", ch.TemplateID, fmt.Sprintf("State template does not exist: %s", ch.TemplateID), canonical)
 				continue
 			}
 			initState := normalizeActorStateValuesLossless(ch.ActorID, tmpl, ch.InitialState)
@@ -191,39 +200,32 @@ func compileTurnStateChanges(system StoryDirectorActorStateSystem, currentState 
 				}
 				continue
 			}
-			ops, actorOps, normalizedState, err := buildNewActorStateOps(tmpl, ch.ActorID, actorName, strings.TrimSpace(ch.Role), strings.TrimSpace(ch.Description), initState, "", options.SourceTurnID)
+			ops, actorOps, normalizedState, _, err := buildNewActorWithTraitsOps(system, tmpl, ch.ActorID, actorName, strings.TrimSpace(ch.Role), strings.TrimSpace(ch.Description), initState, "", options.SourceTurnID, "")
 			if err != nil {
-				addErr(stateUpdateErr(idx, "actor_create_invalid", "", "valid template and state", "object", err.Error()), canonical)
+				fail("actor_create_invalid", "valid template, state, and traits", "object", err.Error(), canonical)
 				continue
-			}
-			if traitRes, err := rollActorTraits(system, ActorTraitRollRequest{ActorID: ch.ActorID, TemplateID: tmpl.ID}, "actor_create", options.SourceTurnID); err != nil {
-				addErr(stateUpdateErr(idx, "actor_create_invalid", "", "valid traits", "object", err.Error()), canonical)
-				continue
-			} else if len(traitRes.Traits) > 0 {
-				ops = append(ops, interactivestate.Op{Op: "set", Path: actorStateActorPath(ch.ActorID, "traits"), Value: traitRes.Traits, SourceTurnID: options.SourceTurnID})
 			}
 			applyOpsToState(workingState, ops, actorOps)
 			canonicalPaths = append(canonicalPaths, canonical)
 			auditVal := map[string]any{"template_id": tmpl.ID}
-			for k, v := range map[string]string{"name": actorName, "role": strings.TrimSpace(ch.Role), "description": strings.TrimSpace(ch.Description)} {
-				if v != "" {
-					auditVal[k] = v
+			for _, kv := range [][2]string{{"name", actorName}, {"role", strings.TrimSpace(ch.Role)}, {"description", strings.TrimSpace(ch.Description)}} {
+				if kv[1] != "" {
+					auditVal[kv[0]] = kv[1]
 				}
 			}
 			if len(normalizedState) > 0 {
 				auditVal["state"] = normalizedState
 			}
 			compiled.Updates = append(compiled.Updates, interactivestate.Update{Op: interactivestate.Create, Path: interactivestate.FormatPath(canonical), Value: auditVal})
-			compiled.Ops = append(compiled.Ops, ops...)
-			compiled.ActorOps = append(compiled.ActorOps, actorOps...)
+			compiled.Ops, compiled.ActorOps = append(compiled.Ops, ops...), append(compiled.ActorOps, actorOps...)
 
 		case interactivestate.Replace, interactivestate.Delta:
 			if ch.FieldID == "" {
-				addErr(stateUpdateErr(idx, "missing_state_field", "", "field_id", "", "replace and delta require field_id."), segs)
+				fail("missing_state_field", "field_id", "", "replace and delta require field_id.", segs)
 				continue
 			}
 			if ch.Value == nil {
-				addErr(stateUpdateErr(idx, "invalid_state_update", "", "non-null value", "null", "replace and delta require a non-null value."), segs)
+				fail("invalid_state_update", "non-null value", "null", "replace and delta require a non-null value.", segs)
 				continue
 			}
 			if ch.Op == interactivestate.Delta {
@@ -232,33 +234,33 @@ func compileTurnStateChanges(system StoryDirectorActorStateSystem, currentState 
 					slog.InfoContext(context.Background(), fmt.Sprintf("[interactive-turn-submission] normalized lossless delta actor_id=%q field_id=%q from=string to=number", ch.ActorID, ch.FieldID))
 				}
 				if _, ok := actorStateNumber(ch.Value); !ok {
-					addErr(stateUpdateErr(idx, "invalid_state_update", "", "finite number", stateUpdateActual(ch.Value), "delta value must be a finite number."), segs)
+					fail("invalid_state_update", "finite number", stateUpdateActual(ch.Value), "delta value must be a finite number.", segs)
 					continue
 				}
 			}
-			if err := validateStateUpdateValueSize(ch.Value); err != nil {
-				addErr(stateUpdateErr(idx, "state_value_too_large", "", fmt.Sprintf("at most %d JSON bytes", maxTurnStateUpdateValueBytes), stateUpdateActual(ch.Value), "The state change value exceeds the bounded payload limit."), segs)
+			if validateStateUpdateValueSize(ch.Value) != nil {
+				fail("state_value_too_large", fmt.Sprintf("at most %d JSON bytes", maxTurnStateUpdateValueBytes), stateUpdateActual(ch.Value), "The state change value exceeds the bounded payload limit.", segs)
 				continue
 			}
-			templateID, found := actorTemplateIDFromStateOrSystem(workingState, system, ch.ActorID)
+			tid, found := actorTemplateIDFromStateOrSystem(workingState, system, ch.ActorID)
 			if !found {
-				addErr(stateUpdateErr(idx, "actor_not_found", "", "existing actor_id", ch.ActorID, "The referenced Actor ID does not exist in the current state."), segs)
+				fail("actor_not_found", "existing actor_id", ch.ActorID, "The referenced Actor ID does not exist in the current state.", segs)
 				continue
 			}
-			tmpl := actorStateTemplateByID(system, templateID)
+			tmpl := actorStateTemplateByID(system, tid)
 			field, found := actorStateFieldByID(tmpl, ch.FieldID)
 			if !found {
-				addErr(stateUpdateErr(idx, "state_field_not_found", "", strings.Join(turnSubmissionAllowedFields(tmpl), ", "), ch.FieldID, "The state field does not exist in the Actor's frozen schema."), segs)
+				fail("state_field_not_found", strings.Join(turnSubmissionAllowedFields(tmpl), ", "), ch.FieldID, "The state field does not exist in the Actor's frozen schema.", segs)
 				continue
 			}
 			fieldID := actorStateFieldID(field)
 			canonical := append([]string{ch.ActorID, fieldID}, ch.Subpath...)
 			if conflict := interactivestate.OverlappingPath(canonicalPaths, canonical); conflict != "" {
-				addErr(stateUpdateErr(idx, "overlapping_state_path", "", "non-overlapping paths", conflict, "State changes in one atomic module must not duplicate or overlap."), canonical)
+				fail("overlapping_state_path", "non-overlapping paths", conflict, "State changes in one atomic module must not duplicate or overlap.", canonical)
 				continue
 			}
 			if stateUpdateConflictsWithRuleResolution(options, ch.ActorID, fieldID) {
-				addErr(stateUpdateErr(idx, "duplicate_rule_state_update", "", "a field not consumed by RuleResolution", fieldID, "RuleResolution already consumes this field in the current turn."), canonical)
+				fail("duplicate_rule_state_update", "a field not consumed by RuleResolution", fieldID, "RuleResolution already consumes this field in the current turn.", canonical)
 				continue
 			}
 			if len(ch.Subpath) == 0 && ch.Op == interactivestate.Replace {
@@ -270,24 +272,20 @@ func compileTurnStateChanges(system StoryDirectorActorStateSystem, currentState 
 			currentVal := actorStateFieldValue(workingState, ch.ActorID, fieldID)
 			nextVal, auditVal, err := applyFieldChange(field, currentVal, ch.Subpath, ch.Op, ch.Value)
 			if err != nil {
-				code, expected, actual := "state_value_invalid", field.Type, stateUpdateActual(ch.Value)
-				msg := err.Error()
+				code, expected, actual, msg := "state_value_invalid", field.Type, stateUpdateActual(ch.Value), err.Error()
 				if ch.Op == interactivestate.Delta {
-					code, expected = "delta_target_not_number", "existing number"
+					code, expected, msg = "delta_target_not_number", "existing number", "delta requires an existing numeric target and never treats a missing value as zero."
 					leafVal := currentVal
-					if len(ch.Subpath) > 0 {
-						if obj, ok := currentVal.(map[string]any); ok {
-							leafVal, _ = interactivestate.NestedValue(obj, ch.Subpath)
-						}
+					if obj, ok := currentVal.(map[string]any); ok && len(ch.Subpath) > 0 {
+						leafVal, _ = interactivestate.NestedValue(obj, ch.Subpath)
 					}
 					actual = stateUpdateActual(leafVal)
-					msg = "delta requires an existing numeric target and never treats a missing value as zero."
 				} else if len(ch.Subpath) > 0 {
 					expected, actual = "value inside object field", stateUpdateActual(currentVal)
 				} else if isNativeJSONFieldType(field.Type) {
 					msg = fmt.Sprintf("Expected JSON %s but received %s. Use native JSON values such as 0, false, {}, or [] instead of quoted encodings.", field.Type, actual)
 				}
-				addErr(stateUpdateErr(idx, code, "", expected, actual, msg), canonical)
+				fail(code, expected, actual, msg, canonical)
 				continue
 			}
 			if reflect.DeepEqual(currentVal, nextVal) {
@@ -296,22 +294,14 @@ func compileTurnStateChanges(system StoryDirectorActorStateSystem, currentState 
 			var ops []interactivestate.Op
 			var actorOps []ActorStateOp
 			if getPath(workingState, actorStateRoot+"."+ch.ActorID) == nil {
-				// Materialize configured InitialActor lazily on first write.
-				var name, role, desc string
-				for _, ia := range system.InitialActors {
-					if ia.ID == ch.ActorID {
-						name, role, desc = ia.Name, ia.Role, ia.Description
-						break
-					}
+				var ia ActorStateInitialActor
+				if i := actorStateInitialActorIndex(system.InitialActors, ch.ActorID); i >= 0 {
+					ia = system.InitialActors[i]
 				}
 				var buildErr error
-				ops, actorOps, _, buildErr = buildNewActorStateOps(tmpl, ch.ActorID, name, role, desc, map[string]any{fieldID: nextVal}, "", options.SourceTurnID)
-				if buildErr != nil {
-					addErr(stateUpdateErr(idx, "actor_state_invalid", "", field.Type, stateUpdateActual(nextVal), buildErr.Error()), canonical)
+				if ops, actorOps, _, _, buildErr = buildNewActorWithTraitsOps(system, tmpl, ch.ActorID, ia.Name, ia.Role, ia.Description, map[string]any{fieldID: nextVal}, "", options.SourceTurnID, ""); buildErr != nil {
+					fail("actor_state_invalid", field.Type, stateUpdateActual(nextVal), buildErr.Error(), canonical)
 					continue
-				}
-				if traitRes, err := rollActorTraits(system, ActorTraitRollRequest{ActorID: ch.ActorID, TemplateID: tmpl.ID}, "actor_create", options.SourceTurnID); err == nil && len(traitRes.Traits) > 0 {
-					ops = append(ops, interactivestate.Op{Op: "set", Path: actorStateActorPath(ch.ActorID, "traits"), Value: traitRes.Traits, SourceTurnID: options.SourceTurnID})
 				}
 			} else {
 				actorOps = []ActorStateOp{{Op: "set", ActorID: ch.ActorID, FieldID: fieldID, Value: nextVal, SourceTurnID: options.SourceTurnID}}
@@ -319,21 +309,26 @@ func compileTurnStateChanges(system StoryDirectorActorStateSystem, currentState 
 			applyOpsToState(workingState, ops, actorOps)
 			canonicalPaths = append(canonicalPaths, canonical)
 			compiled.Updates = append(compiled.Updates, interactivestate.Update{Op: ch.Op, Path: interactivestate.FormatPath(canonical), Value: auditVal})
-			compiled.Ops = append(compiled.Ops, ops...)
-			compiled.ActorOps = append(compiled.ActorOps, actorOps...)
+			compiled.Ops, compiled.ActorOps = append(compiled.Ops, ops...), append(compiled.ActorOps, actorOps...)
 
 		default:
-			addErr(stateUpdateErr(idx, "invalid_state_update", "", "replace, delta, create, archive, or restore", ch.Op, "op must be replace, delta, create, archive, or restore."), segs)
+			fail("invalid_state_update", "replace, delta, create, archive, or restore", ch.Op, "op must be replace, delta, create, archive, or restore.", segs)
 		}
 	}
 
 	if len(errs) > 0 {
 		return CompiledTurnStateUpdates{}, errs
 	}
-	for _, intent := range sortedActorLifecycleIntents(intents, interactivestate.Archive) {
+	var archiveIntents []actorLifecycleIntent
+	for _, intent := range intents {
+		if intent.Op == interactivestate.Archive {
+			archiveIntents = append(archiveIntents, intent)
+		}
+	}
+	sort.Slice(archiveIntents, func(i, j int) bool { return archiveIntents[i].Index < archiveIntents[j].Index })
+	for _, intent := range archiveIntents {
 		ops, actorOps := compileActorArchivePresenceCleanup(system, workingState, intent, options.SourceTurnID)
-		compiled.Ops = append(compiled.Ops, ops...)
-		compiled.ActorOps = append(compiled.ActorOps, actorOps...)
+		compiled.Ops, compiled.ActorOps = append(compiled.Ops, ops...), append(compiled.ActorOps, actorOps...)
 	}
 	if options.RuleResolution != nil && actorStateHasResources(system) {
 		res := *options.RuleResolution
@@ -344,104 +339,82 @@ func compileTurnStateChanges(system StoryDirectorActorStateSystem, currentState 
 			stateUpdateErr(max(0, len(changes)-1), "resource_bounds_invalid", "", "initialized numeric resource values within their final capacity", err.Error(), err.Error()),
 		}
 	}
-	compiled.Ops = normalizeStateOpsUnbounded(compiled.Ops)
-	compiled.ActorOps = normalizeActorStateOps(compiled.ActorOps)
+	compiled.Ops, compiled.ActorOps = normalizeStateOps(compiled.Ops), normalizeActorStateOps(compiled.ActorOps)
 	return compiled, nil
 }
 
 func planActorLifecycleChanges(system StoryDirectorActorStateSystem, currentState map[string]any, changes []TurnStateChangeInput) (map[string]actorLifecycleIntent, []*StateUpdateValidationError) {
-	intents := map[string]actorLifecycleIntent{}
-	createdInBatch := map[string]bool{}
+	intents, createdInBatch := map[string]actorLifecycleIntent{}, map[string]bool{}
 	var errs []*StateUpdateValidationError
 	for idx, ch := range changes {
-		op := strings.ToLower(strings.TrimSpace(ch.Op))
-		actorID := strings.TrimSpace(ch.ActorID)
-		if actorID == "" {
+		op, aid := strings.ToLower(strings.TrimSpace(ch.Op)), strings.TrimSpace(ch.ActorID)
+		if aid == "" {
 			continue
 		}
-		if op == interactivestate.Create {
-			if actorRecordExists(currentState, actorID) {
-				msg := "The Actor already exists. Restore an archived Actor instead of creating it again."
-				errs = append(errs, stateUpdateErr(idx, "actor_already_exists", "", "new actor_id", actorID, msg))
-				continue
+		switch op {
+		case interactivestate.Create:
+			if actorRecordExists(currentState, aid) {
+				errs = append(errs, stateUpdateErr(idx, "actor_already_exists", "", "new actor_id", aid, "The Actor already exists. Restore an archived Actor instead of creating it again."))
+			} else {
+				createdInBatch[aid] = true
 			}
-			createdInBatch[actorID] = true
-			continue
+		case interactivestate.Archive, interactivestate.Restore:
+			if normalizeStatePanelActorID(aid) != aid {
+				errs = append(errs, stateUpdateErr(idx, "invalid_actor_id", "", "normalized actor_id", aid, "actor_id must be a normalized state-panel Actor ID."))
+			} else if actorArchiveProtected(aid) {
+				errs = append(errs, stateUpdateErr(idx, "protected_actor_archive", "", "non-system actor_id", aid, "System Actors story, protagonist, and world cannot be archived or restored."))
+			} else if prev, dup := intents[aid]; dup {
+				errs = append(errs, stateUpdateErr(idx, "duplicate_actor_lifecycle", "", "one lifecycle operation per Actor", prev.Op, "Each Actor may have only one compatible archive or restore operation in an atomic state_changes module."))
+			} else if reason := strings.TrimSpace(ch.Reason); reason == "" || len(reason) > maxActorArchiveReasonBytes {
+				errs = append(errs, stateUpdateErr(idx, "invalid_actor_lifecycle_reason", "", "non-empty reason", stateUpdateActual(reason), "archive and restore require only an existing actor_id and a non-empty reason."))
+			} else {
+				intents[aid] = actorLifecycleIntent{Index: idx, ActorID: aid, Op: op, Reason: reason}
+			}
 		}
-		if op != interactivestate.Archive && op != interactivestate.Restore {
-			continue
-		}
-		if normalizeStatePanelActorID(actorID) != actorID {
-			errs = append(errs, stateUpdateErr(idx, "invalid_actor_id", "", "normalized actor_id", actorID, "actor_id must be a normalized state-panel Actor ID."))
-			continue
-		}
-		if actorArchiveProtected(actorID) {
-			errs = append(errs, stateUpdateErr(idx, "protected_actor_archive", "", "non-system actor_id", actorID, "System Actors story, protagonist, and world cannot be archived or restored."))
-			continue
-		}
-		if prev, dup := intents[actorID]; dup {
-			errs = append(errs, stateUpdateErr(idx, "duplicate_actor_lifecycle", "", "one lifecycle operation per Actor", prev.Op, "Each Actor may have only one compatible archive or restore operation in an atomic state_changes module."))
-			continue
-		}
-		reason := strings.TrimSpace(ch.Reason)
-		if reason == "" || len([]byte(reason)) > maxActorArchiveReasonBytes {
-			errs = append(errs, stateUpdateErr(idx, "invalid_actor_lifecycle_reason", "", "non-empty reason", stateUpdateActual(reason), "archive and restore require only an existing actor_id and a non-empty reason."))
-			continue
-		}
-		intents[actorID] = actorLifecycleIntent{Index: idx, ActorID: actorID, Op: op, Reason: reason}
 	}
-	for actorID, intent := range intents {
-		exists := actorRecordExists(currentState, actorID)
+	for aid, intent := range intents {
+		exists := actorRecordExists(currentState, aid)
 		if !exists {
-			_, exists = actorTemplateIDFromStateOrSystem(currentState, system, actorID)
+			_, exists = actorTemplateIDFromStateOrSystem(currentState, system, aid)
 		}
-		archived := actorIsArchived(currentState, actorID)
-		switch intent.Op {
-		case interactivestate.Archive:
+		archived := actorIsArchived(currentState, aid)
+		if intent.Op == interactivestate.Archive {
 			if archived {
-				errs = append(errs, stateUpdateErr(intent.Index, "actor_already_archived", "", "active actor_id", actorID, "The Actor is already archived."))
-			} else if !exists && !createdInBatch[actorID] {
-				errs = append(errs, stateUpdateErr(intent.Index, "actor_not_found", "", "existing actor_id", actorID, "The referenced Actor ID does not exist in the current state."))
+				errs = append(errs, stateUpdateErr(intent.Index, "actor_already_archived", "", "active actor_id", aid, "The Actor is already archived."))
+			} else if !exists && !createdInBatch[aid] {
+				errs = append(errs, stateUpdateErr(intent.Index, "actor_not_found", "", "existing actor_id", aid, "The referenced Actor ID does not exist in the current state."))
 			}
-		case interactivestate.Restore:
-			if createdInBatch[actorID] && !exists {
-				errs = append(errs, stateUpdateErr(intent.Index, "actor_lifecycle_conflict", "", "create or restore, not both", actorID, "Each Actor may have only one compatible archive or restore operation in an atomic state_changes module."))
+		} else {
+			if createdInBatch[aid] && !exists {
+				errs = append(errs, stateUpdateErr(intent.Index, "actor_lifecycle_conflict", "", "create or restore, not both", aid, "Each Actor may have only one compatible archive or restore operation in an atomic state_changes module."))
 			} else if !exists {
-				errs = append(errs, stateUpdateErr(intent.Index, "actor_not_found", "", "existing actor_id", actorID, "The referenced Actor ID does not exist in the current state."))
+				errs = append(errs, stateUpdateErr(intent.Index, "actor_not_found", "", "existing actor_id", aid, "The referenced Actor ID does not exist in the current state."))
 			} else if !archived {
-				errs = append(errs, stateUpdateErr(intent.Index, "actor_not_archived", "", "archived actor_id", actorID, "The Actor is active and does not need to be restored."))
+				errs = append(errs, stateUpdateErr(intent.Index, "actor_not_archived", "", "archived actor_id", aid, "The Actor is active and does not need to be restored."))
 			}
 		}
 	}
 	for idx, ch := range changes {
-		op := strings.ToLower(strings.TrimSpace(ch.Op))
-		if op == interactivestate.Archive || op == interactivestate.Restore || op == interactivestate.Create {
-			continue
-		}
-		actorID := strings.TrimSpace(ch.ActorID)
-		if actorID != "" && actorIsArchived(currentState, actorID) && intents[actorID].Op != interactivestate.Restore {
-			errs = append(errs, stateUpdateErr(idx, "actor_archived", "", "active actor_id or restore in the same module", actorID, "The referenced Actor is archived and read-only until the same atomic state_changes module explicitly restores it."))
+		op, aid := strings.ToLower(strings.TrimSpace(ch.Op)), strings.TrimSpace(ch.ActorID)
+		if op != interactivestate.Archive && op != interactivestate.Restore && op != interactivestate.Create &&
+			aid != "" && actorIsArchived(currentState, aid) && intents[aid].Op != interactivestate.Restore {
+			errs = append(errs, stateUpdateErr(idx, "actor_archived", "", "active actor_id or restore in the same module", aid, "The referenced Actor is archived and read-only until the same atomic state_changes module explicitly restores it."))
 		}
 	}
 	return intents, errs
 }
 
-// repairFoundationalActorTargets repairs one unambiguous error directly on
-// TurnStateChangeInput: a field owned exclusively by protagonist/story/world
-// was attached to another existing Actor.
 func repairFoundationalActorTargets(system StoryDirectorActorStateSystem, currentState map[string]any, changes []TurnStateChangeInput) []TurnStateChangeInput {
 	if len(changes) == 0 {
 		return changes
 	}
-	system = normalizeActorStateSystem(system)
-	created := map[string]bool{}
+	system, created := normalizeActorStateSystem(system), map[string]bool{}
 	for _, ch := range changes {
 		if strings.ToLower(strings.TrimSpace(ch.Op)) == interactivestate.Create && strings.TrimSpace(ch.ActorID) != "" {
 			created[strings.TrimSpace(ch.ActorID)] = true
 		}
 	}
-	actorIDs := turnSubmissionExistingActorIDs(system, currentState)
-	out := append([]TurnStateChangeInput(nil), changes...)
+	actorIDs, out := turnSubmissionExistingActorIDs(system, currentState), append([]TurnStateChangeInput(nil), changes...)
 	for i, ch := range out {
 		op := strings.ToLower(strings.TrimSpace(ch.Op))
 		if (op != interactivestate.Replace && op != interactivestate.Delta) || ch.ActorID == "" || ch.FieldID == "" || created[ch.ActorID] {
@@ -478,8 +451,7 @@ func storyContextSubmissionDiagnostic(system StoryDirectorActorStateSystem, curr
 	if len(tmpl.Fields) == 0 {
 		return nil
 	}
-	values := map[string]any{}
-	created := false
+	values, created := map[string]any{}, false
 	for _, ch := range changes {
 		if ch.ActorID != DefaultStoryContextActorID {
 			continue
@@ -503,22 +475,18 @@ func storyContextSubmissionDiagnostic(system StoryDirectorActorStateSystem, curr
 		return nil
 	}
 	missingDiag := func(field, reason string) *TurnSubmissionDiagnostic {
-		return newTurnSubmissionDiagnostic(
-			TurnSubmissionModuleStateChanges, nil, TurnSubmissionDiagnosticStoryContextRequired,
-			interactivestate.FormatPath([]string{DefaultStoryContextActorID, field}),
-			fmt.Sprintf("a non-empty %s value on the story Actor", field), "missing",
-			reason+" Use create.initial_state when creating story, or replace the field on an existing story Actor. Do not clear unchanged fields.",
-		)
+		return newTurnSubmissionDiagnostic(TurnSubmissionModuleStateChanges, nil, TurnSubmissionDiagnosticStoryContextRequired,
+			interactivestate.FormatPath([]string{DefaultStoryContextActorID, field}), fmt.Sprintf("a non-empty %s value on the story Actor", field), "missing",
+			reason+" Use create.initial_state when creating story, or replace the field on an existing story Actor. Do not clear unchanged fields.")
 	}
 	if _, ok := actorStateFieldByID(tmpl, storyContextCurrentEventField); ok && !hasConcreteActorStateValue(values[actorStateFieldNameKey(storyContextCurrentEventField)]) {
 		return missingDiag(storyContextCurrentEventField, "This turn's state_changes is missing a non-empty story/当前事件 value.")
 	}
-	if _, ok := actorStateFieldByID(tmpl, storyContextCurrentLocationField); !ok {
-		return nil
-	}
-	loc, _ := actorStateFieldValue(currentState, DefaultStoryContextActorID, storyContextCurrentLocationField).(string)
-	if strings.TrimSpace(loc) == "" && !hasConcreteActorStateValue(values[actorStateFieldNameKey(storyContextCurrentLocationField)]) {
-		return missingDiag(storyContextCurrentLocationField, "Story state has not been initialized, so state_changes must provide a non-empty story/当前详细地点 value.")
+	if _, ok := actorStateFieldByID(tmpl, storyContextCurrentLocationField); ok {
+		loc, _ := actorStateFieldValue(currentState, DefaultStoryContextActorID, storyContextCurrentLocationField).(string)
+		if strings.TrimSpace(loc) == "" && !hasConcreteActorStateValue(values[actorStateFieldNameKey(storyContextCurrentLocationField)]) {
+			return missingDiag(storyContextCurrentLocationField, "Story state has not been initialized, so state_changes must provide a non-empty story/当前详细地点 value.")
+		}
 	}
 	return nil
 }
@@ -551,17 +519,39 @@ func stateChangesFromLegacyUpdates(updates []interactivestate.Update) ([]TurnSta
 			}
 			ch.FieldID, ch.Subpath, ch.Value = segs[1], segs[2:], u.Value
 		case interactivestate.Create:
+			obj, ok := u.Value.(map[string]any)
 			if len(segs) != 1 {
 				errs = append(errs, stateUpdateErr(i, "invalid_create_path", "", "/<actor_id>", u.Path, "create targets an Actor root path only."))
 				continue
 			}
-			obj, ok := u.Value.(map[string]any)
 			if !ok {
 				errs = append(errs, stateUpdateErr(i, "invalid_actor_create", "", "actor create object", stateUpdateActual(u.Value), "create value must be an object."))
 				continue
 			}
-			if err := populateCreateFromMap(&ch, obj); err != nil {
-				errs = append(errs, stateUpdateErr(i, "invalid_actor_create", "", "actor create object", stateUpdateActual(u.Value), err.Error()))
+			dsts := map[string]*string{"template_id": &ch.TemplateID, "name": &ch.Name, "role": &ch.Role, "description": &ch.Description}
+			var createErr error
+			for k, v := range obj {
+				if dst, ok := dsts[k]; ok {
+					if s, ok := v.(string); ok {
+						*dst = strings.TrimSpace(s)
+					} else {
+						createErr = fmt.Errorf("create.%s must be a string", k)
+					}
+				} else if k == "state" {
+					if m, ok := v.(map[string]any); ok {
+						ch.InitialState = m
+					} else {
+						createErr = errors.New("create.state must be an object")
+					}
+				} else {
+					createErr = fmt.Errorf("create contains unknown field: %s", k)
+				}
+				if createErr != nil {
+					break
+				}
+			}
+			if createErr != nil {
+				errs = append(errs, stateUpdateErr(i, "invalid_actor_create", "", "actor create object", stateUpdateActual(u.Value), createErr.Error()))
 				continue
 			}
 		case interactivestate.Archive, interactivestate.Restore:
@@ -570,19 +560,11 @@ func stateChangesFromLegacyUpdates(updates []interactivestate.Update) ([]TurnSta
 				continue
 			}
 			obj, ok := u.Value.(map[string]any)
-			if !ok {
-				errs = append(errs, stateUpdateErr(i, "invalid_actor_lifecycle_reason", "", "non-empty reason", stateUpdateActual(u.Value), "archive/restore value must be an object with reason."))
-				continue
+			reason, rOK := "", false
+			if ok {
+				reason, rOK = obj["reason"].(string)
 			}
-			badKey := ""
-			for k := range obj {
-				if k != "reason" {
-					badKey = k
-					break
-				}
-			}
-			reason, rOK := obj["reason"].(string)
-			if badKey != "" || !rOK || strings.TrimSpace(reason) == "" || len([]byte(strings.TrimSpace(reason))) > maxActorArchiveReasonBytes {
+			if !ok || len(obj) != 1 || !rOK || strings.TrimSpace(reason) == "" || len(strings.TrimSpace(reason)) > maxActorArchiveReasonBytes {
 				errs = append(errs, stateUpdateErr(i, "invalid_actor_lifecycle_reason", "", "non-empty reason", stateUpdateActual(u.Value), "archive and restore require only an existing actor_id and a non-empty reason."))
 				continue
 			}
@@ -593,34 +575,11 @@ func stateChangesFromLegacyUpdates(updates []interactivestate.Update) ([]TurnSta
 	return out, errs
 }
 
-func populateCreateFromMap(ch *TurnStateChangeInput, obj map[string]any) error {
-	dsts := map[string]*string{"template_id": &ch.TemplateID, "name": &ch.Name, "role": &ch.Role, "description": &ch.Description}
-	for k, v := range obj {
-		if dst, ok := dsts[k]; ok {
-			s, ok := v.(string)
-			if !ok {
-				return fmt.Errorf("create.%s must be a string", k)
-			}
-			*dst = strings.TrimSpace(s)
-		} else if k == "state" {
-			m, ok := v.(map[string]any)
-			if !ok {
-				return errors.New("create.state must be an object")
-			}
-			ch.InitialState = m
-		} else {
-			return fmt.Errorf("create contains unknown field: %s", k)
-		}
-	}
-	return nil
-}
-
 func validateNewActorInitialState(index int, tmpl ActorStateTemplate, state map[string]any) []*StateUpdateValidationError {
 	if len(state) == 0 || tmpl.ID == "" {
 		return nil
 	}
-	fields := actorStateFieldsByReference(tmpl)
-	keys := make([]string, 0, len(state))
+	fields, keys := actorStateFieldsByReference(tmpl), make([]string, 0, len(state))
 	for k := range state {
 		keys = append(keys, k)
 	}
@@ -641,8 +600,7 @@ func validateNewActorInitialState(index int, tmpl ActorStateTemplate, state map[
 			continue
 		}
 		if _, err := normalizeActorStateValue(field, v); err != nil {
-			actual := stateUpdateActual(v)
-			msg := err.Error()
+			actual, msg := stateUpdateActual(v), err.Error()
 			if isNativeJSONFieldType(field.Type) {
 				msg = fmt.Sprintf("Expected JSON %s but received %s. Use native JSON values such as 0, false, {}, or [] instead of quoted encodings.", field.Type, actual)
 			}
@@ -680,10 +638,7 @@ func applyFieldChange(field ActorStateField, current any, subpath []string, op s
 		root = map[string]any{}
 	}
 	if op == interactivestate.Replace {
-		if err := interactivestate.SetNestedValue(root, subpath, val, false); err != nil {
-			return nil, nil, err
-		}
-		return root, val, nil
+		return root, val, interactivestate.SetNestedValue(root, subpath, val, false)
 	}
 	leaf, found := interactivestate.NestedValue(root, subpath)
 	if !found {
@@ -694,18 +649,14 @@ func applyFieldChange(field ActorStateField, current any, subpath []string, op s
 		return nil, nil, errors.New("delta target leaf must be an existing number")
 	}
 	delta, _ := actorStateNumber(val)
-	if err := interactivestate.SetNestedValue(root, subpath, cur+delta, true); err != nil {
-		return nil, nil, err
-	}
-	return root, delta, nil
+	return root, delta, interactivestate.SetNestedValue(root, subpath, cur+delta, true)
 }
 
 func normalizeActorStateValuesLossless(actorID string, tmpl ActorStateTemplate, values map[string]any) map[string]any {
 	if len(values) == 0 || tmpl.ID == "" {
 		return values
 	}
-	fields := actorStateFieldsByReference(tmpl)
-	out := make(map[string]any, len(values))
+	fields, out := actorStateFieldsByReference(tmpl), make(map[string]any, len(values))
 	for k, v := range values {
 		if field, ok := fields[actorStateFieldNameKey(k)]; ok {
 			if conv, changed := normalizeLosslessFieldValue(field, v); changed {
@@ -730,20 +681,20 @@ func normalizeLosslessFieldValue(field ActorStateField, value any) (any, bool) {
 			return n, true
 		}
 	case "bool":
-		switch strings.ToLower(text) {
-		case "true":
+		if strings.EqualFold(text, "true") {
 			return true, true
-		case "false":
+		}
+		if strings.EqualFold(text, "false") {
 			return false, true
 		}
 	case "object":
 		var obj map[string]any
-		if err := decodeStrictJSON([]byte(text), &obj, true); err == nil && obj != nil {
+		if decodeStrictJSON([]byte(text), &obj, true) == nil && obj != nil {
 			return obj, true
 		}
 	case "list":
 		var list []any
-		if err := decodeStrictJSON([]byte(text), &list, true); err == nil && list != nil {
+		if decodeStrictJSON([]byte(text), &list, true) == nil && list != nil {
 			return list, true
 		}
 	}
@@ -800,12 +751,7 @@ func changePathSegments(ch TurnStateChangeInput) []string {
 }
 
 func applyOpsToState(state map[string]any, ops []interactivestate.Op, actorOps []ActorStateOp) {
-	for _, op := range ops {
-		applyStateOp(state, op)
-	}
-	for _, op := range actorOps {
-		applyActorStateOp(state, op)
-	}
+	applyStateDeltaToProjection(state, StateDelta{Ops: ops, ActorOps: actorOps})
 }
 
 func stateUpdateConflictsWithRuleResolution(options TurnStateUpdateCompileOptions, actorID, fieldID string) bool {
@@ -835,10 +781,7 @@ func validateStateUpdateValueSize(value any) error {
 }
 
 func stateUpdateErr(index int, code, diagPath, expected, actual, message string) *StateUpdateValidationError {
-	return &StateUpdateValidationError{
-		Index: index, Code: code, DiagnosticPath: diagPath,
-		Expected: expected, Actual: actual, Cause: errors.New(message),
-	}
+	return &StateUpdateValidationError{Index: index, Code: code, DiagnosticPath: diagPath, Expected: expected, Actual: actual, Cause: errors.New(message)}
 }
 
 func isNativeJSONFieldType(t string) bool {
@@ -862,4 +805,178 @@ func stateUpdateActual(value any) string {
 		return "number"
 	}
 	return fmt.Sprintf("%T", value)
+}
+
+func actorArchiveRecordFromState(state map[string]any, actorID string) (ActorArchiveRecord, bool) {
+	archives, _ := state[actorArchiveRoot].(map[string]any)
+	raw, exists := archives[normalizeStatePanelActorID(actorID)]
+	if !exists {
+		return ActorArchiveRecord{}, false
+	}
+	switch typed := raw.(type) {
+	case ActorArchiveRecord:
+		typed.Reason, typed.SourceTurnID = strings.TrimSpace(typed.Reason), strings.TrimSpace(typed.SourceTurnID)
+		return typed, true
+	case map[string]any:
+		r, _ := typed["reason"].(string)
+		s, _ := typed["source_turn_id"].(string)
+		return ActorArchiveRecord{Reason: strings.TrimSpace(r), SourceTurnID: strings.TrimSpace(s)}, true
+	default:
+		return ActorArchiveRecord{}, true
+	}
+}
+
+func actorIsArchived(state map[string]any, actorID string) bool {
+	_, archived := actorArchiveRecordFromState(state, actorID)
+	return archived
+}
+
+func actorArchiveStatePath(actorID string) string {
+	return actorArchiveRoot + "." + normalizeStatePanelActorID(actorID)
+}
+
+func actorRecordExists(state map[string]any, actorID string) bool {
+	actors, _ := state[actorStateRoot].(map[string]any)
+	_, exists := actors[normalizeStatePanelActorID(actorID)]
+	return exists
+}
+
+func actorArchiveProtected(actorID string) bool {
+	id := normalizeStatePanelActorID(actorID)
+	return id == "story" || id == "protagonist" || id == "world"
+}
+
+func compileActorArchivePresenceCleanup(system StoryDirectorActorStateSystem, state map[string]any, intent actorLifecycleIntent, sourceTurnID string) ([]interactivestate.Op, []ActorStateOp) {
+	filter := func(value any) ([]any, bool) {
+		items, ok := value.([]any)
+		if !ok {
+			return nil, false
+		}
+		next, changed := make([]any, 0, len(items)), false
+		for _, item := range items {
+			if text, ok := item.(string); ok && normalizeStatePanelActorID(text) == intent.ActorID {
+				changed = true
+				continue
+			}
+			next = append(next, item)
+		}
+		return next, changed
+	}
+	var ops []interactivestate.Op
+	var actorOps []ActorStateOp
+	if next, changed := filter(getPathExact(state, "scene.present_actors")); changed {
+		ops = append(ops, interactivestate.Op{Op: "set", Path: "scene.present_actors", Value: next, Reason: intent.Reason, SourceTurnID: sourceTurnID, SourceKind: interactivestate.SourceTurnResult})
+	}
+	if tid, found := actorTemplateIDFromStateOrSystem(state, system, "story"); found {
+		for _, field := range actorStateTemplateByID(system, tid).Fields {
+			if strings.TrimSpace(field.LegacyPath) == "scene.present_actors" || strings.TrimSpace(field.Path) == "scene.present_actors" {
+				fid := actorStateFieldID(field)
+				if next, changed := filter(actorStateFieldValue(state, "story", fid)); changed {
+					actorOps = append(actorOps, ActorStateOp{Op: "set", ActorID: "story", FieldID: fid, Value: next, Reason: intent.Reason, SourceTurnID: sourceTurnID, SourceKind: interactivestate.SourceTurnResult})
+				}
+				break
+			}
+		}
+	}
+	return ops, actorOps
+}
+
+// ActorStateRuntimeProjection returns active Actors in full and archived Actors in a compact read-only index.
+func ActorStateRuntimeProjection(system StoryDirectorActorStateSystem, state map[string]any) map[string]any {
+	system, projected := normalizeActorStateSystem(system), cloneActorStateRoot(state)
+	if err := applyMissingInitialActors(projected, system, "runtime Actor projection"); err != nil {
+		slog.ErrorContext(context.Background(), fmt.Sprintf("[interactive-state] project initial Actors into runtime projection failed err=%v", err))
+	}
+	rawActors, _ := projected[actorStateRoot].(map[string]any)
+	activeActors := map[string]any{}
+	for actorID, record := range rawActors {
+		if !actorIsArchived(projected, actorID) {
+			activeActors[actorID] = record
+		}
+	}
+	rawArchives, _ := projected[actorArchiveRoot].(map[string]any)
+	archiveIDs := make([]string, 0, len(rawArchives))
+	for actorID := range rawArchives {
+		archiveIDs = append(archiveIDs, actorID)
+	}
+	sort.Strings(archiveIDs)
+	archived := make([]ActorArchiveSummary, 0, len(archiveIDs))
+	for _, actorID := range archiveIDs {
+		record, _ := rawActors[actorID].(map[string]any)
+		archive, _ := actorArchiveRecordFromState(projected, actorID)
+		name, _ := record["name"].(string)
+		tid, _ := record["template_id"].(string)
+		archived = append(archived, ActorArchiveSummary{ActorID: actorID, Name: strings.TrimSpace(name), TemplateID: normalizeActorStateID(tid), Reason: archive.Reason, SourceTurnID: archive.SourceTurnID})
+	}
+	return map[string]any{actorStateRoot: activeActors, actorArchiveRoot: archived}
+}
+
+func validateActorResourceFields(template ActorStateTemplate) error {
+	for _, f := range template.Fields {
+		if f.MaxField == "" {
+			continue
+		}
+		capField, ok := actorStateFieldByID(template, f.MaxField)
+		if f.Type != "number" || f.Max != nil || !ok || actorStateFieldID(capField) != f.MaxField || capField.Type != "number" || capField.MaxField != "" || actorStateFieldID(capField) == actorStateFieldID(f) {
+			return fmt.Errorf("invalid resource capacity reference: template=%s field=%s max_field=%s; use a separate numeric field and omit max", template.ID, actorStateFieldID(f), f.MaxField)
+		}
+	}
+	return nil
+}
+
+func validateActorResourceValues(template ActorStateTemplate, actorID string, values map[string]any) error {
+	for _, f := range template.Fields {
+		if f.MaxField == "" {
+			continue
+		}
+		val, capVal := values[actorStateFieldID(f)], values[f.MaxField]
+		if val == nil && capVal == nil {
+			continue
+		}
+		cur, curOK := actorStateNumber(val)
+		maxV, maxOK := actorStateNumber(capVal)
+		minV := float64(0)
+		if f.Min != nil {
+			minV = *f.Min
+		}
+		if !curOK || !maxOK || maxV < 0 || cur > maxV || cur < minV {
+			return fmt.Errorf("invalid resource values: actor=%s field=%s value=%v max_field=%s capacity=%v; initialize both numeric values and keep current within its bounds", actorID, actorStateFieldID(f), val, f.MaxField, capVal)
+		}
+	}
+	return nil
+}
+
+func validateActorResources(system StoryDirectorActorStateSystem, state map[string]any) error {
+	if !actorStateHasResources(system) {
+		return nil
+	}
+	templates := make(map[string]ActorStateTemplate, len(system.Templates))
+	for _, t := range system.Templates {
+		templates[t.ID] = t
+	}
+	actors, _ := state[actorStateRoot].(map[string]any)
+	for aid, raw := range actors {
+		actor, _ := raw.(map[string]any)
+		tid, _ := actor["template_id"].(string)
+		values, _ := actor["state"].(map[string]any)
+		if err := validateActorResourceValues(templates[tid], aid, values); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateActorResourcesAfterOps(system StoryDirectorActorStateSystem, state map[string]any, ops []interactivestate.Op, actorOps []ActorStateOp) error {
+	if !actorStateHasResources(system) {
+		return nil
+	}
+	finalState := cloneActorStateRoot(state)
+	applyStateDeltaToProjection(finalState, StateDelta{Ops: ops, ActorOps: actorOps})
+	return validateActorResources(system, finalState)
+}
+
+func actorStateHasResources(system StoryDirectorActorStateSystem) bool {
+	return slices.ContainsFunc(system.Templates, func(t ActorStateTemplate) bool {
+		return slices.ContainsFunc(t.Fields, func(f ActorStateField) bool { return f.MaxField != "" })
+	})
 }

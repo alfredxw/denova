@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -133,8 +132,7 @@ func (s *Store) ReadActivity(ctx context.Context, storyID string, from, until ti
 		if err != nil {
 			return err
 		}
-		res.Story = storySummaryFromProjection(h.projection)
-		if res.Story.Preview {
+		if res.Story = storySummaryFromProjection(h.projection); res.Story.Preview {
 			return nil
 		}
 		for _, b := range h.projection.Meta.Branches {
@@ -256,12 +254,10 @@ func narrativeMentionExcerpt(text string, start, end int) string {
 func (s *Store) SearchStoryHistory(storyID, branchID string, req StoryHistorySearchRequest) (StoryHistorySearchResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	keywords := normalizeStoryHistoryKeywords(req.Keywords)
-	match := "any"
+	keywords, match, limit := normalizeStoryHistoryKeywords(req.Keywords), "any", req.Limit
 	if strings.EqualFold(strings.TrimSpace(req.Match), "all") {
 		match = "all"
 	}
-	limit := req.Limit
 	if limit <= 0 {
 		limit = DefaultStoryHistorySearchLimit
 	}
@@ -276,20 +272,16 @@ func (s *Store) SearchStoryHistory(storyID, branchID string, req StoryHistorySea
 	}
 	retainLimit := min(limit, req.MaxBytes/64+1) + 1
 	var (
-		cursor, resolvedBranch                      string
-		allTop, beforeTop                           = make([]scoredStoryHistoryHit, 0, retainLimit), make([]scoredStoryHistoryHit, 0, retainLimit)
-		allScanned, beforeScanned, allMat, befMat   int
-		newestIndex                                 int
-		foundBefore                                 = beforeTurnID == ""
-		withinSnap                                  = pageCursor.HeadTurnID == ""
-		foundHead                                   = withinSnap
-		headTurnID                                  = pageCursor.HeadTurnID
+		resolvedBranch                            string
+		allTop, beforeTop                         = make([]scoredStoryHistoryHit, 0, retainLimit), make([]scoredStoryHistoryHit, 0, retainLimit)
+		allScanned, beforeScanned, allMat, befMat int
+		newestIndex                               int
+		foundBefore                               = beforeTurnID == ""
+		withinSnap                                = pageCursor.HeadTurnID == ""
+		foundHead                                 = withinSnap
+		headTurnID                                = pageCursor.HeadTurnID
 	)
-	for {
-		loaded, err := s.readStoryHistoryPageLocked(storyID, branchID, cursor, maxStoryHistoryPageTurns, true)
-		if err != nil {
-			return StoryHistorySearchResult{}, err
-		}
+	if err := s.walkBranchPagesLocked(storyID, branchID, func(loaded loadedStoryHistoryPage) (bool, error) {
 		if resolvedBranch == "" {
 			resolvedBranch = loaded.page.BranchID
 		}
@@ -312,16 +304,14 @@ func (s *Store) SearchStoryHistory(storyID, branchID string, req StoryHistorySea
 				foundBefore = true
 				continue
 			}
-			if !foundBefore {
-				continue
+			if foundBefore {
+				beforeScanned++
+				beforeTop, befMat = retainStoryHistorySearchHit(beforeTop, befMat, turn, keywords, match, pos, retainLimit, pageCursor)
 			}
-			beforeScanned++
-			beforeTop, befMat = retainStoryHistorySearchHit(beforeTop, befMat, turn, keywords, match, pos, retainLimit, pageCursor)
 		}
-		if !loaded.page.HasMore || strings.TrimSpace(loaded.page.BeforeCursor) == "" {
-			break
-		}
-		cursor = loaded.page.BeforeCursor
+		return false, nil
+	}); err != nil {
+		return StoryHistorySearchResult{}, err
 	}
 	if !foundHead {
 		return StoryHistorySearchResult{}, errors.New("search_story_history cursor is stale because its history head no longer exists; search again")
@@ -332,12 +322,15 @@ func (s *Store) SearchStoryHistory(storyID, branchID string, req StoryHistorySea
 	}
 	sortStoryHistoryHits(scored)
 	res := StoryHistorySearchResult{StoryID: storyID, BranchID: resolvedBranch, Keywords: keywords, Match: match, Limit: limit, ScannedTurns: scanned, Hits: []StoryHistoryHit{}}
+	encodeNext := func(h scoredStoryHistoryHit) (string, error) {
+		return encodeCursorJSON(storyHistorySearchCursor{Version: 1, Fingerprint: fp, HeadTurnID: headTurnID, AfterTurnID: h.hit.TurnID, AfterScore: h.hit.Score, AfterIndex: h.index})
+	}
 	for i := 0; i < min(limit, len(scored)); i++ {
 		cand := res
 		cand.Hits = append(append([]StoryHistoryHit(nil), res.Hits...), scored[i].hit)
 		cand.Truncated = matched > len(cand.Hits)
 		if cand.Truncated {
-			if cand.NextCursor, err = encodeStoryHistorySearchCursor(storyHistorySearchCursor{Version: 1, Fingerprint: fp, HeadTurnID: headTurnID, AfterTurnID: scored[i].hit.TurnID, AfterScore: scored[i].hit.Score, AfterIndex: scored[i].index}); err != nil {
+			if cand.NextCursor, err = encodeNext(scored[i]); err != nil {
 				return StoryHistorySearchResult{}, fmt.Errorf("encode story history cursor: %w", err)
 			}
 		}
@@ -352,13 +345,6 @@ func (s *Store) SearchStoryHistory(storyID, branchID string, req StoryHistorySea
 			break
 		}
 		res = cand
-	}
-	res.Truncated = matched > len(res.Hits)
-	if res.Truncated && len(res.Hits) > 0 {
-		last := scored[len(res.Hits)-1]
-		if res.NextCursor, err = encodeStoryHistorySearchCursor(storyHistorySearchCursor{Version: 1, Fingerprint: fp, HeadTurnID: headTurnID, AfterTurnID: last.hit.TurnID, AfterScore: last.hit.Score, AfterIndex: last.index}); err != nil {
-			return StoryHistorySearchResult{}, fmt.Errorf("encode story history cursor: %w", err)
-		}
 	}
 	return res, nil
 }
@@ -415,24 +401,12 @@ func storyHistoryRequestFingerprint(storyID, branchID string, keywords []string,
 	return hex.EncodeToString(sum[:16])
 }
 
-func encodeStoryHistorySearchCursor(c storyHistorySearchCursor) (string, error) {
-	enc, err := json.Marshal(c)
-	if err != nil {
-		return "", err
-	}
-	return base64.RawURLEncoding.EncodeToString(enc), nil
-}
-
 func decodeStoryHistorySearchCursor(val, fp string) (storyHistorySearchCursor, error) {
 	if val = strings.TrimSpace(val); val == "" {
 		return storyHistorySearchCursor{Version: 1, Fingerprint: fp}, nil
 	}
-	dec, err := base64.RawURLEncoding.DecodeString(val)
-	if err != nil {
-		return storyHistorySearchCursor{}, errors.New("search_story_history cursor is invalid")
-	}
-	var c storyHistorySearchCursor
-	if err := json.Unmarshal(dec, &c); err != nil || c.Version != 1 || c.HeadTurnID == "" || c.AfterTurnID == "" {
+	c, err := decodeCursorJSON[storyHistorySearchCursor](val)
+	if err != nil || c.Version != 1 || c.HeadTurnID == "" || c.AfterTurnID == "" {
 		return storyHistorySearchCursor{}, errors.New("search_story_history cursor is invalid")
 	}
 	if c.Fingerprint != fp {
@@ -492,9 +466,9 @@ func storyHistoryStateChanges(delta *StateDelta) []string {
 	for _, op := range delta.Ops {
 		if lc, ok := storyHistoryActorLifecycleChange(op); ok {
 			out = append(out, boundedStoryHistoryText(lc, storyHistoryStateSummaryRunes))
-			continue
+		} else {
+			out = append(out, boundedStoryHistoryText(op.Op+" "+op.Path+" "+formatVal(op.Value)+" "+op.Reason, storyHistoryStateSummaryRunes))
 		}
-		out = append(out, boundedStoryHistoryText(op.Op+" "+op.Path+" "+formatVal(op.Value)+" "+op.Reason, storyHistoryStateSummaryRunes))
 	}
 	for _, op := range delta.ActorOps {
 		out = append(out, boundedStoryHistoryText(op.Op+" /"+op.ActorID+"/"+op.FieldID+" "+formatVal(op.Value)+" "+op.Reason, storyHistoryStateSummaryRunes))
@@ -503,11 +477,8 @@ func storyHistoryStateChanges(delta *StateDelta) []string {
 }
 
 func storyHistoryActorLifecycleChange(op interactivestate.Op) (string, bool) {
-	if !strings.HasPrefix(op.Path, actorArchiveRoot+".") {
-		return "", false
-	}
-	aid := strings.TrimPrefix(op.Path, actorArchiveRoot+".")
-	if normalizeStatePanelActorID(aid) == "" {
+	aid, ok := strings.CutPrefix(op.Path, actorArchiveRoot+".")
+	if !ok || normalizeStatePanelActorID(aid) == "" {
 		return "", false
 	}
 	switch strings.TrimSpace(op.Op) {
@@ -530,22 +501,15 @@ func boundedStoryHistoryText(v string, maxRunes int) string {
 func (s *Store) AppendTokenUsageEvent(storyID string, ev TokenUsageEvent) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	meta, _, err := s.readStoryRecentLocked(storyID, ev.BranchID)
+	meta, err := s.loadStoryMetaLocked(storyID)
 	if err != nil {
 		return err
 	}
-	if ev.BranchID == "" {
-		ev.BranchID = meta.CurrentBranch
+	if ev.BranchID, _, err = resolveBranch(meta, ev.BranchID); err != nil {
+		return err
 	}
-	if _, ok := meta.Branches[ev.BranchID]; !ok {
-		return fmt.Errorf("branch does not exist: %s", ev.BranchID)
-	}
-	ev.StoryID = storyID
-	if ev.CreatedAt == "" {
-		ev.CreatedAt = time.Now().UTC().Format(time.RFC3339Nano)
-	}
-	ev = sanitizeTokenUsageEvent(ev)
-	if ev.TotalTokens == 0 && ev.PromptTokens == 0 && ev.CompletionTokens == 0 && len(ev.UsageCalls) == 0 {
+	ev.StoryID, ev.CreatedAt = storyID, firstNonEmptyString(ev.CreatedAt, nowUTC())
+	if ev = sanitizeTokenUsageEvent(ev); ev.TotalTokens == 0 && ev.PromptTokens == 0 && ev.CompletionTokens == 0 && len(ev.UsageCalls) == 0 {
 		return nil
 	}
 	events, err := s.readAllTokenUsageEventsLocked(storyID)
@@ -595,9 +559,7 @@ func (s *Store) readAllTokenUsageEventsLocked(storyID string) ([]TokenUsageEvent
 			continue
 		}
 		ev = sanitizeTokenUsageEvent(ev)
-		if ev.StoryID == "" {
-			ev.StoryID = storyID
-		}
+		ev.StoryID = firstNonEmptyString(ev.StoryID, storyID)
 		events = append(events, ev)
 	}
 	if err := sc.Err(); err != nil {
@@ -614,7 +576,7 @@ func trimTokenUsageEvents(events []TokenUsageEvent) []TokenUsageEvent {
 		k := firstNonEmptyString(events[i].BranchID, "__unknown_branch__") + "\x00" + firstNonEmptyString(events[i].AgentKind, "__unknown_agent__")
 		counts[k]++
 		if counts[k] > maxTokenUsageEventsPerAgent {
-			events = append(events[:i], events[i+1:]...)
+			events = slices.Delete(events, i, i+1)
 		}
 	}
 	return events

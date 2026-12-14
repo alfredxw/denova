@@ -3,6 +3,7 @@ package interactive
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -48,12 +49,7 @@ type TurnPlanSectionUpdate struct {
 }
 
 type BranchPlanUpdatedEvent struct {
-	V        int    `json:"v"`
-	Type     string `json:"type"`
-	ID       string `json:"id"`
-	ParentID string `json:"parent_id"`
-	BranchID string `json:"branch_id"`
-	Ts       string `json:"ts"`
+	storyEventHeader
 	TurnID   string `json:"turn_id"`
 	Markdown string `json:"markdown"`
 }
@@ -73,7 +69,7 @@ func validateStoryPlanningMode(mode string) error {
 }
 
 func normalizeBranchPlanMarkdown(md string) string {
-	return strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(md, "\r\n", "\n"), "\r", "\n"))
+	return strings.TrimSpace(strings.NewReplacer("\r\n", "\n", "\r", "\n").Replace(md))
 }
 
 func validateBranchPlanMarkdown(md string) error {
@@ -106,18 +102,13 @@ func cloneBranchPlan(plan *BranchPlan) *BranchPlan {
 }
 
 type branchPlanSection struct {
-	heading   string
-	bodyStart int
-	bodyEnd   int
+	heading            string
+	bodyStart, bodyEnd int
 }
 
 type branchPlanSectionUpdateError struct {
-	Index    int
-	Heading  string
-	Code     string
-	Expected string
-	Actual   string
-	Message  string
+	Index                                    int
+	Heading, Code, Expected, Actual, Message string
 }
 
 func applyBranchPlanSectionUpdates(current string, updates []TurnPlanSectionUpdate) (string, []string, []branchPlanSectionUpdateError, error) {
@@ -143,8 +134,8 @@ func applyBranchPlanSectionUpdates(current string, updates []TurnPlanSectionUpda
 		if u.sourceIndex != nil {
 			idx = *u.sourceIndex
 		}
-		h := normalizePlanSectionHeading(u.Heading)
-		k, body := normalizePlanSectionHeadingKey(h), strings.TrimSpace(u.Markdown)
+		h, body := normalizePlanSectionHeading(u.Heading), strings.TrimSpace(u.Markdown)
+		k := normalizePlanSectionHeadingKey(h)
 		switch {
 		case h == "":
 			addErr(idx, h, "empty_plan_section_heading", "non-empty existing H2 heading", "empty heading", "A plan section update must name an existing H2 heading.")
@@ -155,7 +146,7 @@ func applyBranchPlanSectionUpdates(current string, updates []TurnPlanSectionUpda
 		case body == "":
 			addErr(idx, h, "empty_plan_section_body", "non-empty Markdown section body", "empty body", "A replacement section body must be non-empty.")
 			continue
-		case branchPlanBodyChangesStructure(body):
+		case slices.ContainsFunc(scanBranchPlanATXHeadings(body), func(hd branchPlanATXHeading) bool { return hd.level <= 2 }):
 			addErr(idx, h, "plan_section_structure_change", "section body without H1 or H2 headings", "structural heading", "replace_sections cannot add, rename, remove, or reorder H2 modules. Use replace_document for structural changes.")
 			continue
 		}
@@ -205,15 +196,6 @@ func parseBranchPlanSections(md string) (map[string]branchPlanSection, error) {
 		return nil, fmt.Errorf("current branch plan has no ATX H2 sections; use replace_document to create a modular plan")
 	}
 	return sections, nil
-}
-
-func branchPlanBodyChangesStructure(md string) bool {
-	for _, h := range scanBranchPlanATXHeadings(md) {
-		if h.level <= 2 {
-			return true
-		}
-	}
-	return false
 }
 
 type branchPlanATXHeading struct {
@@ -289,5 +271,9 @@ func parseBranchPlanATXHeading(line string) (int, string, bool) {
 	return lvl, txt, true
 }
 
-func normalizePlanSectionHeading(v string) string    { return strings.Join(strings.Fields(strings.TrimSpace(v)), " ") }
-func normalizePlanSectionHeadingKey(v string) string { return strings.ToLower(normalizePlanSectionHeading(v)) }
+func normalizePlanSectionHeading(v string) string {
+	return strings.Join(strings.Fields(strings.TrimSpace(v)), " ")
+}
+func normalizePlanSectionHeadingKey(v string) string {
+	return strings.ToLower(normalizePlanSectionHeading(v))
+}

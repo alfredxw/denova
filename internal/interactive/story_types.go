@@ -18,6 +18,32 @@ const (
 	DisplayEventRoleNarrative = "narrative"
 )
 
+type storyEventHeader struct {
+	V        int    `json:"v"`
+	Type     string `json:"type"`
+	ID       string `json:"id"`
+	ParentID string `json:"parent_id"`
+	BranchID string `json:"branch_id"`
+	Ts       string `json:"ts"`
+}
+
+type storyEventHeaderOptParent struct {
+	V        int    `json:"v"`
+	Type     string `json:"type"`
+	ID       string `json:"id"`
+	ParentID string `json:"parent_id,omitempty"`
+	BranchID string `json:"branch_id"`
+	Ts       string `json:"ts"`
+}
+
+func newEventHeader(evType, id, parentID, branchID, ts string) storyEventHeader {
+	return storyEventHeader{V: schemaVersion, Type: evType, ID: id, ParentID: parentID, BranchID: branchID, Ts: ts}
+}
+
+func newOptParentHeader(evType, id, parentID, branchID, ts string) storyEventHeaderOptParent {
+	return storyEventHeaderOptParent{V: schemaVersion, Type: evType, ID: id, ParentID: parentID, BranchID: branchID, Ts: ts}
+}
+
 type CreateStoryRequest struct {
 	Preview                   bool                              `json:"-"`
 	Title                     string                            `json:"title"`
@@ -393,22 +419,12 @@ type HotState struct {
 }
 
 type HotChoicesEvent struct {
-	V        int      `json:"v"`
-	Type     string   `json:"type"`
-	ID       string   `json:"id"`
-	ParentID string   `json:"parent_id"`
-	BranchID string   `json:"branch_id"`
-	Ts       string   `json:"ts"`
-	Choices  []string `json:"choices"`
+	storyEventHeader
+	Choices []string `json:"choices"`
 }
 
 type StateDeltaEvent struct {
-	V             int                   `json:"v"`
-	Type          string                `json:"type"`
-	ID            string                `json:"id"`
-	ParentID      string                `json:"parent_id"`
-	BranchID      string                `json:"branch_id"`
-	Ts            string                `json:"ts"`
+	storyEventHeader
 	SchemaVersion int                   `json:"schema_version,omitempty"`
 	Ops           []interactivestate.Op `json:"ops"`
 	ActorOps      []ActorStateOp        `json:"actor_ops,omitempty"`
@@ -427,12 +443,7 @@ type TurnVersionProjection struct {
 }
 
 type TurnVersionSelectionEvent struct {
-	V               int                     `json:"v"`
-	Type            string                  `json:"type"`
-	ID              string                  `json:"id"`
-	ParentID        string                  `json:"parent_id,omitempty"`
-	BranchID        string                  `json:"branch_id"`
-	Ts              string                  `json:"ts"`
+	storyEventHeaderOptParent
 	ReplacedTurnID  string                  `json:"replaced_turn_id"`
 	SelectedTurnID  string                  `json:"selected_turn_id"`
 	PreviousHeadID  string                  `json:"previous_head_id,omitempty"`
@@ -447,13 +458,8 @@ type TurnVersionSelectionEvent struct {
 }
 
 type BranchEvent struct {
-	V               int            `json:"v"`
-	Type            string         `json:"type"`
-	ID              string         `json:"id"`
-	ParentID        string         `json:"parent_id"`
-	BranchID        string         `json:"branch_id"`
+	storyEventHeader
 	From            string         `json:"from"`
-	Ts              string         `json:"ts"`
 	Title           string         `json:"title"`
 	StateCheckpoint map[string]any `json:"state_checkpoint,omitempty"`
 	LatestTurnID    string         `json:"latest_turn_id,omitempty"`
@@ -462,34 +468,19 @@ type BranchEvent struct {
 }
 
 type TurnNarrativeRevisedEvent struct {
-	V         int    `json:"v"`
-	Type      string `json:"type"`
-	ID        string `json:"id"`
-	ParentID  string `json:"parent_id"`
-	BranchID  string `json:"branch_id"`
-	Ts        string `json:"ts"`
+	storyEventHeader
 	TurnID    string `json:"turn_id"`
 	Narrative string `json:"narrative"`
 }
 
 type TurnDisplayAppendedEvent struct {
-	V        int          `json:"v"`
-	Type     string       `json:"type"`
-	ID       string       `json:"id"`
-	ParentID string       `json:"parent_id"`
-	BranchID string       `json:"branch_id"`
-	Ts       string       `json:"ts"`
-	TurnID   string       `json:"turn_id"`
-	Display  DisplayEvent `json:"display"`
+	storyEventHeader
+	TurnID  string       `json:"turn_id"`
+	Display DisplayEvent `json:"display"`
 }
 
 type TurnStateRevisedEvent struct {
-	V                    int              `json:"v"`
-	Type                 string           `json:"type"`
-	ID                   string           `json:"id"`
-	ParentID             string           `json:"parent_id"`
-	BranchID             string           `json:"branch_id"`
-	Ts                   string           `json:"ts"`
+	storyEventHeader
 	TurnID               string           `json:"turn_id"`
 	StateDelta           *StateDelta      `json:"state_delta,omitempty"`
 	ClearStateDelta      bool             `json:"clear_state_delta,omitempty"`
@@ -503,44 +494,24 @@ type TurnStateRevisedEvent struct {
 }
 
 type StoryConfigUpdatedEvent struct {
-	V        int      `json:"v"`
-	Type     string   `json:"type"`
-	ID       string   `json:"id"`
-	ParentID string   `json:"parent_id,omitempty"`
-	BranchID string   `json:"branch_id"`
-	Ts       string   `json:"ts"`
-	Fields   []string `json:"fields,omitempty"`
+	storyEventHeaderOptParent
+	Fields []string `json:"fields,omitempty"`
 }
 
 type BranchSwitchedEvent struct {
-	V          int    `json:"v"`
-	Type       string `json:"type"`
-	ID         string `json:"id"`
-	ParentID   string `json:"parent_id,omitempty"`
-	BranchID   string `json:"branch_id"`
-	Ts         string `json:"ts"`
+	storyEventHeaderOptParent
 	FromBranch string `json:"from_branch,omitempty"`
 	ToBranch   string `json:"to_branch"`
 }
 
 type BranchArchivedEvent struct {
-	V                     int    `json:"v"`
-	Type                  string `json:"type"`
-	ID                    string `json:"id"`
-	ParentID              string `json:"parent_id,omitempty"`
-	BranchID              string `json:"branch_id"`
-	Ts                    string `json:"ts"`
+	storyEventHeaderOptParent
 	PreviousCurrentBranch string `json:"previous_current_branch,omitempty"`
 	NextCurrentBranch     string `json:"next_current_branch,omitempty"`
 }
 
 type BranchHeadMovedEvent struct {
-	V                int            `json:"v"`
-	Type             string         `json:"type"`
-	ID               string         `json:"id"`
-	ParentID         string         `json:"parent_id,omitempty"`
-	BranchID         string         `json:"branch_id"`
-	Ts               string         `json:"ts"`
+	storyEventHeaderOptParent
 	PreviousHead     string         `json:"previous_head"`
 	NextHead         string         `json:"next_head,omitempty"`
 	NextLatestTurnID string         `json:"next_latest_turn_id,omitempty"`

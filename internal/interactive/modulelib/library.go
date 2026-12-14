@@ -26,8 +26,6 @@ type Spec[T any] struct {
 	RevisionConflictErr       error
 	DisallowBuiltinCreate     bool
 	Builtins                  func() []T
-	GetMeta                   func(T) Meta
-	SetMeta                   func(*T, Meta)
 	NormalizeID               func(string) string
 	ValidateID                func(string) error
 	NewID                     func(T) string
@@ -43,7 +41,34 @@ type Spec[T any] struct {
 // projection, and built-in seeding/restoration for preset libraries.
 type Library[T any] struct{ spec Spec[T] }
 
-func New[T any](spec Spec[T]) *Library[T] { return &Library[T]{spec: spec} }
+func New[T any](spec Spec[T]) *Library[T] {
+	t := reflect.TypeFor[T]()
+	for _, name := range []string{"ID", "Path", "Error", "CreatedAt", "UpdatedAt", "Revision", "Custom", "BuiltinOverridden", "Invalid"} {
+		if _, ok := t.FieldByName(name); !ok {
+			panic("modulelib: missing field " + name + " on " + t.String())
+		}
+	}
+	return &Library[T]{spec: spec}
+}
+
+func getMeta[T any](item T) Meta {
+	v := reflect.ValueOf(item)
+	return Meta{
+		ID: v.FieldByName("ID").String(), Path: v.FieldByName("Path").String(), Error: v.FieldByName("Error").String(),
+		CreatedAt: v.FieldByName("CreatedAt").String(), UpdatedAt: v.FieldByName("UpdatedAt").String(), Revision: v.FieldByName("Revision").String(),
+		Custom: v.FieldByName("Custom").Bool(), BuiltinOverridden: v.FieldByName("BuiltinOverridden").Bool(), Invalid: v.FieldByName("Invalid").Bool(),
+	}
+}
+
+func setMeta[T any](item *T, m Meta) {
+	v := reflect.ValueOf(item).Elem()
+	for _, kv := range [][2]string{{"ID", m.ID}, {"Path", m.Path}, {"Error", m.Error}, {"CreatedAt", m.CreatedAt}, {"UpdatedAt", m.UpdatedAt}, {"Revision", m.Revision}} {
+		v.FieldByName(kv[0]).SetString(kv[1])
+	}
+	v.FieldByName("Custom").SetBool(m.Custom)
+	v.FieldByName("BuiltinOverridden").SetBool(m.BuiltinOverridden)
+	v.FieldByName("Invalid").SetBool(m.Invalid)
+}
 
 func (l *Library[T]) List() ([]T, error) {
 	if err := l.ensureBuiltins(); err != nil {
@@ -56,29 +81,26 @@ func (l *Library[T]) List() ([]T, error) {
 	builtins, order := l.builtinIndex()
 	items := make([]T, 0, len(files))
 	for _, file := range files {
-		item, readErr := l.readFile(file)
-		if readErr != nil {
+		if item, readErr := l.readFile(file); readErr != nil {
 			id := strings.TrimSuffix(filepath.Base(file), ".json")
 			_, isBuiltin := builtins[id]
 			var invalid T
-			l.spec.SetMeta(&invalid, Meta{ID: id, Path: file, Invalid: true, Error: readErr.Error(), Custom: !isBuiltin})
+			setMeta(&invalid, Meta{ID: id, Path: file, Invalid: true, Error: readErr.Error(), Custom: !isBuiltin})
 			items = append(items, invalid)
-			continue
+		} else {
+			items = append(items, l.applyOwnership(item, builtins))
 		}
-		items = append(items, l.applyOwnership(item, builtins))
 	}
 	sort.Slice(items, func(i, j int) bool {
 		if l.spec.Less != nil {
 			return l.spec.Less(items[i], items[j], order)
 		}
-		mi, mj := l.spec.GetMeta(items[i]), l.spec.GetMeta(items[j])
+		mi, mj := getMeta(items[i]), getMeta(items[j])
 		if mi.Custom != mj.Custom {
 			return !mi.Custom
 		}
-		if !mi.Custom {
-			if oi, oj := order[mi.ID], order[mj.ID]; oi != oj {
-				return oi < oj
-			}
+		if !mi.Custom && order[mi.ID] != order[mj.ID] {
+			return order[mi.ID] < order[mj.ID]
 		}
 		return mi.ID < mj.ID
 	})
@@ -122,7 +144,7 @@ func (l *Library[T]) Create(item T) (T, error) {
 		}
 	}
 	item = l.spec.Normalize(item)
-	m := l.spec.GetMeta(item)
+	m := getMeta(item)
 	if m.ID == "" {
 		m.ID = l.spec.NewID(item)
 	}
@@ -140,7 +162,7 @@ func (l *Library[T]) Create(item T) (T, error) {
 	if m.CreatedAt == "" {
 		m.CreatedAt = now
 	}
-	l.spec.SetMeta(&item, m)
+	setMeta(&item, m)
 	if err := l.spec.Validate(item); err != nil {
 		return zero, err
 	}
@@ -152,7 +174,7 @@ func (l *Library[T]) Create(item T) (T, error) {
 	if err != nil {
 		return zero, err
 	}
-	return l.applyOwnership(l.withPathRev(doc.Value, path, doc.Revision), builtins), nil
+	return l.applyOwnership(withPathRev(doc.Value, path, doc.Revision), builtins), nil
 }
 
 func (l *Library[T]) Update(id string, item T, baseRevision string) (T, error) {
@@ -160,22 +182,18 @@ func (l *Library[T]) Update(id string, item T, baseRevision string) (T, error) {
 	if err := l.ensureBuiltins(); err != nil {
 		return zero, err
 	}
-	id = l.normalizeID(id)
-	if err := l.spec.ValidateID(id); err != nil {
-		return zero, err
+	if id = l.normalizeID(id); l.spec.ValidateID(id) != nil {
+		return zero, l.spec.ValidateID(id)
 	}
 	if l.spec.ValidateWrite != nil {
 		if err := l.spec.ValidateWrite(item); err != nil {
 			return zero, err
 		}
 	}
-	m := l.spec.GetMeta(item)
-	m.ID = id
-	l.spec.SetMeta(&item, m)
+	setID := func(v *T) { m := getMeta(*v); m.ID = id; setMeta(v, m) }
+	setID(&item)
 	item = l.spec.Normalize(item)
-	m = l.spec.GetMeta(item)
-	m.ID = id
-	l.spec.SetMeta(&item, m)
+	setID(&item)
 	if err := l.spec.Validate(item); err != nil {
 		return zero, err
 	}
@@ -183,14 +201,14 @@ func (l *Library[T]) Update(id string, item T, baseRevision string) (T, error) {
 	_, isBuiltin := builtins[id]
 	path := l.pathFor(id)
 	doc, err := l.fileStore(path).Update(context.Background(), baseRevision, func(current T) (T, error) {
-		now, cm, nm := time.Now().UTC().Format(time.RFC3339Nano), l.spec.GetMeta(current), l.spec.GetMeta(item)
+		now, cm, nm := time.Now().UTC().Format(time.RFC3339Nano), getMeta(current), getMeta(item)
 		if cm.CreatedAt != "" {
 			nm.CreatedAt = cm.CreatedAt
 		} else if nm.CreatedAt == "" {
 			nm.CreatedAt = now
 		}
 		nm.UpdatedAt, nm.BuiltinOverridden = now, isBuiltin
-		l.spec.SetMeta(&item, nm)
+		setMeta(&item, nm)
 		return item, l.spec.Validate(item)
 	})
 	if err != nil {
@@ -199,15 +217,15 @@ func (l *Library[T]) Update(id string, item T, baseRevision string) (T, error) {
 		}
 		return zero, err
 	}
-	return l.applyOwnership(l.withPathRev(doc.Value, path, doc.Revision), builtins), nil
+	return l.applyOwnership(withPathRev(doc.Value, path, doc.Revision), builtins), nil
 }
 
 func (l *Library[T]) Delete(id string) error {
-	id = l.normalizeID(id)
-	if err := l.spec.ValidateID(id); err != nil {
-		return err
+	if id = l.normalizeID(id); l.spec.ValidateID(id) != nil {
+		return l.spec.ValidateID(id)
 	}
-	if builtin, ok := l.builtinIndexMap()[id]; ok {
+	builtins, _ := l.builtinIndex()
+	if builtin, ok := builtins[id]; ok {
 		if err := os.MkdirAll(l.spec.Dir, 0o755); err != nil {
 			return err
 		}
@@ -220,7 +238,7 @@ func (l *Library[T]) Delete(id string) error {
 func (l *Library[T]) DiffersFromBuiltin(item, builtin T) bool {
 	comparable := func(v T) T {
 		v = l.spec.Normalize(v)
-		l.spec.SetMeta(&v, Meta{ID: l.spec.GetMeta(v).ID})
+		setMeta(&v, Meta{ID: getMeta(v).ID})
 		return v
 	}
 	return !reflect.DeepEqual(comparable(item), comparable(builtin))
@@ -231,7 +249,7 @@ func (l *Library[T]) ensureBuiltins() error {
 		return err
 	}
 	for _, b := range l.spec.Builtins() {
-		if _, err := l.ensureOneBuiltin(l.spec.GetMeta(b).ID, b); err != nil {
+		if _, err := l.ensureOneBuiltin(getMeta(b).ID, b); err != nil {
 			return err
 		}
 	}
@@ -241,10 +259,12 @@ func (l *Library[T]) ensureBuiltins() error {
 func (l *Library[T]) ensureOneBuiltin(id string, builtin T) (T, error) {
 	path := l.pathFor(id)
 	if snap, err := revisionfile.Read(context.Background(), path); err == nil && snap.Exists {
-		var hdr struct{ Version int `json:"version"` }
+		var hdr struct {
+			Version int `json:"version"`
+		}
 		_ = json.Unmarshal(snap.Content, &hdr)
 		if cur, err := l.decode(snap.Content); err == nil {
-			cur = l.withPathRev(cur, path, snap.Revision)
+			cur = withPathRev(cur, path, snap.Revision)
 			if l.spec.KeepBuiltin(cur, builtin, hdr.Version, func() bool { return l.DiffersFromBuiltin(cur, builtin) }) {
 				return cur, nil
 			}
@@ -255,16 +275,16 @@ func (l *Library[T]) ensureOneBuiltin(id string, builtin T) (T, error) {
 		var zero T
 		return zero, err
 	}
-	return l.withPathRev(doc.Value, path, doc.Revision), nil
+	return withPathRev(doc.Value, path, doc.Revision), nil
 }
 
 func (l *Library[T]) readFile(path string) (T, error) {
-	var zero T
 	doc, err := l.fileStore(path).Read(context.Background())
 	if err != nil {
+		var zero T
 		return zero, err
 	}
-	return l.withPathRev(doc.Value, path, doc.Revision), nil
+	return withPathRev(doc.Value, path, doc.Revision), nil
 }
 
 func (l *Library[T]) decode(data []byte) (T, error) {
@@ -287,30 +307,30 @@ func (l *Library[T]) fileStore(path string) revisionjson.Store[T] {
 			if err := l.spec.Validate(item); err != nil {
 				return nil, err
 			}
-			m := l.spec.GetMeta(item)
+			m := getMeta(item)
 			m.Path, m.Revision, m.Error, m.Invalid, m.Custom = "", "", "", false, false
-			l.spec.SetMeta(&item, m)
+			setMeta(&item, m)
 			data, err := json.MarshalIndent(item, "", "  ")
 			return append(data, '\n'), err
 		},
 	})
 }
 
-func (l *Library[T]) withPathRev(item T, path, rev string) T {
-	m := l.spec.GetMeta(item)
+func withPathRev[T any](item T, path, rev string) T {
+	m := getMeta(item)
 	m.Path, m.Revision = path, rev
-	l.spec.SetMeta(&item, m)
+	setMeta(&item, m)
 	return item
 }
 
 func (l *Library[T]) applyOwnership(item T, builtins map[string]T) T {
-	m := l.spec.GetMeta(item)
+	m := getMeta(item)
 	if b, ok := builtins[m.ID]; !ok {
 		m.Custom, m.BuiltinOverridden = true, false
 	} else {
 		m.Custom, m.BuiltinOverridden = false, m.BuiltinOverridden || l.DiffersFromBuiltin(item, b)
 	}
-	l.spec.SetMeta(&item, m)
+	setMeta(&item, m)
 	return item
 }
 
@@ -318,14 +338,13 @@ func (l *Library[T]) builtinIndex() (map[string]T, map[string]int) {
 	list := l.spec.Builtins()
 	byID, order := make(map[string]T, len(list)), make(map[string]int, len(list))
 	for i, b := range list {
-		id := l.spec.GetMeta(b).ID
+		id := getMeta(b).ID
 		byID[id], order[id] = b, i
 	}
 	return byID, order
 }
 
-func (l *Library[T]) builtinIndexMap() map[string]T { m, _ := l.builtinIndex(); return m }
-func (l *Library[T]) pathFor(id string) string      { return filepath.Join(l.spec.Dir, id+".json") }
+func (l *Library[T]) pathFor(id string) string { return filepath.Join(l.spec.Dir, id+".json") }
 func (l *Library[T]) normalizeID(id string) string {
 	if l.spec.NormalizeID != nil {
 		return l.spec.NormalizeID(id)

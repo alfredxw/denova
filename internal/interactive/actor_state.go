@@ -4,8 +4,11 @@ import (
 	interactivestate "denova/internal/interactive/state"
 	"encoding/json"
 	"fmt"
+	mathrand "math/rand"
 	"slices"
+	"sort"
 	"strings"
+	"time"
 	"unicode"
 
 	"golang.org/x/text/cases"
@@ -16,7 +19,9 @@ const (
 	DefaultActorStateModuleID = "default"
 	DefaultActorID            = "protagonist"
 	ActorStateSchemaVersion   = 3
+	StateOpSourceActorTrait   = "actor_trait"
 	actorStateRoot            = "actors"
+	maxActorTraitsPerActor    = maxInteractiveListItems
 )
 
 type StoryDirectorActorStateSystem struct {
@@ -62,6 +67,33 @@ type ActorTraitInstance struct {
 	SourceKind   string `json:"source_kind,omitempty"`
 	SourceID     string `json:"source_id,omitempty"`
 	SourceTurnID string `json:"source_turn_id,omitempty"`
+}
+
+type ActorTraitSelection struct {
+	PoolID   string   `json:"pool_id"`
+	TraitIDs []string `json:"trait_ids,omitempty"`
+}
+
+type ActorTraitRollRequest struct {
+	ActorStateID string                `json:"actor_state_id,omitempty"`
+	ActorID      string                `json:"actor_id"`
+	TemplateID   string                `json:"template_id"`
+	Selections   []ActorTraitSelection `json:"selections,omitempty"`
+	Seed         int64                 `json:"seed,omitempty"`
+}
+
+type ActorTraitRollResult struct {
+	ActorStateID string               `json:"actor_state_id,omitempty"`
+	ActorID      string               `json:"actor_id"`
+	TemplateID   string               `json:"template_id"`
+	Seed         int64                `json:"seed"`
+	Traits       []ActorTraitInstance `json:"traits"`
+}
+
+type InitialActorTraitRoll struct {
+	ActorID    string                `json:"actor_id"`
+	Selections []ActorTraitSelection `json:"selections,omitempty"`
+	Seed       int64                 `json:"seed,omitempty"`
 }
 
 type ActorStateField struct {
@@ -142,15 +174,14 @@ func normalizeActorStateFieldName(v string) string { return strings.TrimSpace(no
 func actorStateFieldID(f ActorStateField) string {
 	return normalizeActorStateFieldName(firstNonEmptyString(f.Name, f.ID, f.Path))
 }
-func actorStateFieldNameKey(v string) string { return cases.Fold().String(normalizeActorStateFieldName(v)) }
+func actorStateFieldNameKey(v string) string {
+	return cases.Fold().String(normalizeActorStateFieldName(v))
+}
 
 func validateActorStateFieldName(v string) error {
 	id := normalizeActorStateFieldName(v)
-	if id == "" {
-		return fmt.Errorf("state field name cannot be empty")
-	}
-	if strings.Contains(id, "/") {
-		return fmt.Errorf("state field name cannot contain '/': %s", id)
+	if id == "" || strings.Contains(id, "/") {
+		return fmt.Errorf("state field name cannot be empty or contain '/': %s", id)
 	}
 	return nil
 }
@@ -173,27 +204,22 @@ func ValidateActorStatePatches(system StoryDirectorActorStateSystem, patches []A
 			return ActorStatePatchResult{}, fmt.Errorf("actor template does not exist: %s", tid)
 		}
 		turnID := trimBytes(firstNonEmptyString(p.SourceTurnID, sourceTurnID), 128)
-		ops, actorOps, _, err := buildNewActorStateOps(tmpl, aid, p.ActorName, p.Role, p.Description, p.State, trimBytes(p.Reason, maxInteractiveTextBytes), turnID)
+		ops, actorOps, _, traits, err := buildNewActorWithTraitsOps(system, tmpl, aid, p.ActorName, p.Role, p.Description, p.State, trimBytes(p.Reason, maxInteractiveTextBytes), turnID, StateOpSourceActorTrait)
 		if err != nil {
 			return ActorStatePatchResult{}, err
 		}
-		if rolled, err := rollActorTraits(system, ActorTraitRollRequest{ActorID: aid, TemplateID: tid}, "actor_create", turnID); err != nil {
-			return ActorStatePatchResult{}, err
-		} else if len(rolled.Traits) > 0 {
-			ops = append(ops, interactivestate.Op{Op: "set", Path: actorStateActorPath(aid, "traits"), Value: rolled.Traits, SourceTurnID: turnID, SourceKind: StateOpSourceActorTrait})
+		if len(traits) > 0 {
 			if res.AssignedTraits == nil {
 				res.AssignedTraits = map[string][]ActorTraitInstance{}
 			}
-			res.AssignedTraits[aid] = rolled.Traits
+			res.AssignedTraits[aid] = traits
 		}
 		if !seen[aid] {
 			seen[aid] = true
-			res.AppliedActors = append(res.AppliedActors, aid)
-			res.CreatedActors = append(res.CreatedActors, aid)
+			res.AppliedActors, res.CreatedActors = append(res.AppliedActors, aid), append(res.CreatedActors, aid)
 		}
 		applyOpsToState(state, ops, actorOps)
-		res.Ops = append(res.Ops, ops...)
-		res.ActorOps = append(res.ActorOps, actorOps...)
+		res.Ops, res.ActorOps = append(res.Ops, ops...), append(res.ActorOps, actorOps...)
 	}
 	if err := validateActorResources(system, state); err != nil {
 		return ActorStatePatchResult{}, err
@@ -231,18 +257,14 @@ func normalizeActorStateFields(fields []ActorStateField) []ActorStateField {
 		if f.Name = normalizeActorStateFieldName(firstNonEmptyString(f.Name, f.ID, f.LegacyPath)); f.Name == "" {
 			continue
 		}
-		f.ID = f.Name
-		if !isValidSchemaFieldType(strings.TrimSpace(f.Type)) {
+		f.ID, f.Type = f.Name, strings.TrimSpace(f.Type)
+		if !isValidSchemaFieldType(f.Type) {
 			f.Type = "string"
-		} else {
-			f.Type = strings.TrimSpace(f.Type)
 		}
 		f.MaxField, f.Description, f.UpdateInstruction = normalizeActorStateFieldName(f.MaxField), strings.TrimSpace(f.Description), strings.TrimSpace(f.UpdateInstruction)
-		f.Options, f.Group, f.Order = normalizeStringList(f.Options), strings.TrimSpace(f.Group), 0
-		if !slices.Contains([]string{"stat", "inline", "block", "list"}, strings.TrimSpace(f.Display)) {
+		f.Options, f.Group, f.Order, f.Display = normalizeStringList(f.Options), strings.TrimSpace(f.Group), 0, strings.TrimSpace(f.Display)
+		if !slices.Contains([]string{"stat", "inline", "block", "list"}, f.Display) {
 			f.Display = ""
-		} else {
-			f.Display = strings.TrimSpace(f.Display)
 		}
 		out = append(out, f)
 	}
@@ -273,8 +295,7 @@ func normalizeActorStateMapForTemplate(values map[string]any, tmpl ActorStateTem
 	if len(values) == 0 {
 		return nil
 	}
-	byRef := actorStateFieldsByReference(tmpl)
-	out := make(map[string]any, len(values))
+	byRef, out := actorStateFieldsByReference(tmpl), make(map[string]any, len(values))
 	for ref, v := range values {
 		if f, ok := byRef[actorStateFieldNameKey(ref)]; ok {
 			out[actorStateFieldID(f)] = v
@@ -305,11 +326,15 @@ func actorStateFieldByID(tmpl ActorStateTemplate, fid string) (ActorStateField, 
 
 func actorStateFieldValue(state map[string]any, actorID, fieldID string) any {
 	actor, _ := getPath(state, actorStateRoot+"."+normalizeStatePanelActorID(actorID)).(map[string]any)
-	if actor == nil {
-		return nil
-	}
 	vals, _ := actor["state"].(map[string]any)
 	return vals[normalizeActorStateFieldName(fieldID)]
+}
+
+func rawActorTemplateID(actor map[string]any) string {
+	if r := actor["template_id"]; r != nil {
+		return normalizeActorStateID(fmt.Sprint(r))
+	}
+	return ""
 }
 
 func applyLegacyActorStateAliases(state map[string]any, snapshot *ActorStateSchemaSnapshot) {
@@ -322,10 +347,7 @@ func applyLegacyActorStateAliases(state map[string]any, snapshot *ActorStateSche
 		if actor == nil {
 			continue
 		}
-		tid := ""
-		if r := actor["template_id"]; r != nil {
-			tid = normalizeActorStateID(fmt.Sprint(r))
-		}
+		tid := rawActorTemplateID(actor)
 		if tid == "" {
 			if tid = normalizeActorStateID(snapshot.LegacyActorTemplates[aid]); tid != "" {
 				actor["template_id"] = tid
@@ -340,14 +362,14 @@ func applyLegacyActorStateAliases(state map[string]any, snapshot *ActorStateSche
 			fields = map[string]any{}
 			actor["state"] = fields
 		}
-		for legacyPath, fid := range aliases {
+		for lp, fid := range aliases {
 			fid = normalizeActorStateFieldName(fid)
 			if _, exists := fields[fid]; exists {
 				continue
 			}
-			if val := getPathExact(fields, legacyPath); val != nil {
+			if val := getPathExact(fields, lp); val != nil {
 				for _, m := range snapshot.FieldMigrations[tid] {
-					if normalizeActorStateFieldName(m.From) == normalizeActorStateFieldName(legacyPath) && normalizeActorStateFieldName(m.To) == fid {
+					if normalizeActorStateFieldName(m.From) == normalizeActorStateFieldName(lp) && normalizeActorStateFieldName(m.To) == fid {
 						if conv, ok := coerceActorStateFieldValue(val, m.Field); ok {
 							val = conv
 						} else {
@@ -380,24 +402,19 @@ func enrichLegacyActorStateSchema(snapshot *ActorStateSchemaSnapshot, state map[
 		if actor == nil || len(fields) == 0 {
 			continue
 		}
-		tid := ""
-		if r := actor["template_id"]; r != nil {
-			tid = normalizeActorStateID(fmt.Sprint(r))
-		}
+		tid := rawActorTemplateID(actor)
 		if tid == "" {
-			tid = firstNonEmptyString("legacy_"+normalizeActorStateID(aid), "legacy_actor")
-			if tid == "legacy_" {
+			if normAID := normalizeActorStateID(aid); normAID != "" {
+				tid = "legacy_" + normAID
+			} else {
 				tid = "legacy_actor"
 			}
 			snapshot.LegacyActorTemplates[aid] = tid
 		}
 		idx := actorStateTemplateIndex(snapshot.System.Templates, tid)
 		if idx < 0 {
-			name := strings.TrimSpace(fmt.Sprint(actor["name"]))
-			if name == "" || name == "<nil>" {
-				name = aid
-			}
-			snapshot.System.Templates = append(snapshot.System.Templates, ActorStateTemplate{ID: tid, Name: name, Description: "Legacy story-only state fields"})
+			name, _ := actor["name"].(string)
+			snapshot.System.Templates = append(snapshot.System.Templates, ActorStateTemplate{ID: tid, Name: firstNonEmptyString(name, aid), Description: "Legacy story-only state fields"})
 			idx = len(snapshot.System.Templates) - 1
 		}
 		tmpl := &snapshot.System.Templates[idx]
@@ -414,10 +431,10 @@ func enrichLegacyActorStateSchema(snapshot *ActorStateSchemaSnapshot, state map[
 			}
 			if f, ok := actorStateFieldByID(*tmpl, lp); ok {
 				aliases[lp] = actorStateFieldID(f)
-				continue
+			} else {
+				tmpl.Fields = append(tmpl.Fields, ActorStateField{Name: lp, Type: legacyActorStateFieldType(v), Order: (len(tmpl.Fields) + 1) * 10})
+				aliases[lp] = lp
 			}
-			tmpl.Fields = append(tmpl.Fields, ActorStateField{Name: lp, Type: legacyActorStateFieldType(v), Order: (len(tmpl.Fields) + 1) * 10})
-			aliases[lp] = lp
 		}
 	}
 	if len(snapshot.LegacyFieldPaths) == 0 {
@@ -508,8 +525,8 @@ func normalizeActorStateSchemaSnapshot(s *ActorStateSchemaSnapshot) *ActorStateS
 	for tid, migs := range n.FieldMigrations {
 		for i := range migs {
 			migs[i].From, migs[i].To = normalizeActorStateFieldName(migs[i].From), normalizeActorStateFieldName(migs[i].To)
-			if normFields := normalizeActorStateFields([]ActorStateField{migs[i].Field}); len(normFields) == 1 {
-				migs[i].Field = normFields[0]
+			if nf := normalizeActorStateFields([]ActorStateField{migs[i].Field}); len(nf) == 1 {
+				migs[i].Field = nf[0]
 			}
 		}
 		n.FieldMigrations[tid] = migs
@@ -574,11 +591,10 @@ func normalizeStatePanelActorID(id string) string {
 }
 
 func canonicalStatePath(path string) string {
-	path = strings.TrimSpace(path)
 	if next, ok := legacyActorStatePath(path); ok {
 		return next
 	}
-	return path
+	return strings.TrimSpace(path)
 }
 
 func legacyActorStatePath(path string) (string, bool) {
@@ -586,8 +602,7 @@ func legacyActorStatePath(path string) (string, bool) {
 	if path == "" || strings.HasPrefix(path, actorStateRoot+".") {
 		return "", false
 	}
-	root, _, _ := strings.Cut(path, ".")
-	if slices.Contains([]string{"resources", "relations", "attributes", "conditions"}, root) {
+	if root, _, _ := strings.Cut(path, "."); slices.Contains([]string{"resources", "relations", "attributes", "conditions"}, root) {
 		return actorStateFieldPath(DefaultActorID, path), true
 	}
 	return "", false
@@ -607,35 +622,30 @@ func normalizeActorStateValue(field ActorStateField, value any) (any, error) {
 	fid := actorStateFieldID(field)
 	switch field.Type {
 	case "number":
-		n, ok := actorStateNumber(value)
-		if !ok {
-			return nil, fmt.Errorf("actor state field %s must be a number", fid)
+		if n, ok := actorStateNumber(value); ok {
+			return clampActorStateNumber(n, field), nil
 		}
-		return clampActorStateNumber(n, field), nil
 	case "bool":
 		if b, ok := value.(bool); ok {
 			return b, nil
 		}
-		return nil, fmt.Errorf("actor state field %s must be a bool", fid)
 	case "enum":
-		s := strings.TrimSpace(fmt.Sprint(value))
-		if slices.Contains(field.Options, s) {
+		if s := strings.TrimSpace(fmt.Sprint(value)); slices.Contains(field.Options, s) {
 			return s, nil
 		}
-		return nil, fmt.Errorf("actor state field %s is not in enum options: %s", fid, s)
+		return nil, fmt.Errorf("actor state field %s is not in enum options: %v", fid, value)
 	case "object":
 		if m, ok := value.(map[string]any); ok {
 			return m, nil
 		}
-		return nil, fmt.Errorf("actor state field %s must be an object", fid)
 	case "list":
 		if l, ok := value.([]any); ok {
 			return l, nil
 		}
-		return nil, fmt.Errorf("actor state field %s must be a list", fid)
 	default:
 		return strings.TrimSpace(fmt.Sprint(value)), nil
 	}
+	return nil, fmt.Errorf("actor state field %s must be a %s", fid, field.Type)
 }
 
 func actorStateNumber(value any) (float64, bool) {
@@ -654,4 +664,314 @@ func actorStateNumber(value any) (float64, bool) {
 	default:
 		return 0, false
 	}
+}
+
+func traitPoolIndex(pools []ActorTraitPool) map[string]ActorTraitPool {
+	out := make(map[string]ActorTraitPool, len(pools))
+	for _, p := range pools {
+		out[p.ID] = p
+	}
+	return out
+}
+
+func normalizeActorTraitPools(pools []ActorTraitPool) []ActorTraitPool {
+	out, seen := make([]ActorTraitPool, 0, len(pools)), map[string]bool{}
+	for _, p := range pools {
+		if p.ID = normalizeActorStateID(p.ID); p.ID == "" || seen[p.ID] {
+			continue
+		}
+		seen[p.ID] = true
+		p.Name, p.Description = strings.TrimSpace(firstNonEmptyString(p.Name, p.ID)), strings.TrimSpace(p.Description)
+		defs, seenDef := make([]ActorTraitDefinition, 0, len(p.Traits)), map[string]bool{}
+		for _, t := range p.Traits {
+			if t.ID = normalizeActorStateID(t.ID); t.ID == "" || seenDef[t.ID] {
+				continue
+			}
+			seenDef[t.ID] = true
+			t.Name, t.Summary = strings.TrimSpace(firstNonEmptyString(t.Name, t.ID)), strings.TrimSpace(t.Summary)
+			if t.Weight <= 0 {
+				t.Weight = 1
+			}
+			defs = append(defs, t)
+		}
+		p.Traits = defs
+		out = append(out, p)
+	}
+	return out
+}
+
+func normalizeActorTraitRules(rules []ActorTraitRule) []ActorTraitRule {
+	out, seen := make([]ActorTraitRule, 0, len(rules)), map[string]bool{}
+	for _, r := range rules {
+		if r.PoolID = normalizeActorStateID(r.PoolID); r.PoolID == "" || seen[r.PoolID] {
+			continue
+		}
+		seen[r.PoolID] = true
+		if r.DrawCount <= 0 {
+			r.DrawCount = 1
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+func validateActorTraitSystem(system StoryDirectorActorStateSystem) error {
+	system = normalizeActorStateSystem(system)
+	pools := traitPoolIndex(system.TraitPools)
+	for _, tmpl := range system.Templates {
+		total := 0
+		for _, r := range tmpl.TraitRules {
+			if p, ok := pools[r.PoolID]; !ok || len(p.Traits) == 0 || r.DrawCount > len(p.Traits) {
+				return fmt.Errorf("actor template %s invalid trait rule for pool %s", tmpl.ID, r.PoolID)
+			}
+			total += r.DrawCount
+		}
+		if total > maxActorTraitsPerActor {
+			return fmt.Errorf("actor template %s exceeds max traits %d", tmpl.ID, maxActorTraitsPerActor)
+		}
+	}
+	return nil
+}
+
+func RollActorTraits(system StoryDirectorActorStateSystem, req ActorTraitRollRequest) (ActorTraitRollResult, error) {
+	return rollActorTraits(system, req, "trait_roll", "")
+}
+
+func rollActorTraits(system StoryDirectorActorStateSystem, req ActorTraitRollRequest, sourceKind, sourceTurnID string) (ActorTraitRollResult, error) {
+	system = normalizeActorStateSystem(system)
+	if err := validateActorTraitSystem(system); err != nil {
+		return ActorTraitRollResult{}, err
+	}
+	req.ActorID, req.TemplateID = normalizeStatePanelActorID(req.ActorID), normalizeActorStateID(req.TemplateID)
+	if req.ActorID == "" {
+		return ActorTraitRollResult{}, fmt.Errorf("trait roll requires actor_id")
+	}
+	tmpl := actorStateTemplateByID(system, req.TemplateID)
+	if tmpl.ID == "" {
+		return ActorTraitRollResult{}, fmt.Errorf("actor template does not exist: %s", req.TemplateID)
+	}
+	seed := req.Seed
+	if seed == 0 {
+		seed = time.Now().UnixNano()
+	}
+	selByPool := map[string][]string{}
+	for _, s := range req.Selections {
+		pid := normalizeActorStateID(s.PoolID)
+		if pid == "" || selByPool[pid] != nil {
+			return ActorTraitRollResult{}, fmt.Errorf("invalid or duplicate trait pool selection: %s", s.PoolID)
+		}
+		ids, seen := make([]string, 0, len(s.TraitIDs)), map[string]bool{}
+		for _, id := range s.TraitIDs {
+			if id = normalizeActorStateID(id); id != "" && !seen[id] {
+				seen[id] = true
+				ids = append(ids, id)
+			}
+		}
+		selByPool[pid] = ids
+	}
+	for pid := range selByPool {
+		if !slices.ContainsFunc(tmpl.TraitRules, func(r ActorTraitRule) bool { return r.PoolID == pid }) {
+			return ActorTraitRollResult{}, fmt.Errorf("actor template %s cannot use trait pool: %s", tmpl.ID, pid)
+		}
+	}
+	pools, rng, traits := traitPoolIndex(system.TraitPools), mathrand.New(mathrand.NewSource(seed)), []ActorTraitInstance{}
+	for _, r := range tmpl.TraitRules {
+		pool, selected := pools[r.PoolID], selByPool[r.PoolID]
+		if len(selected) > r.DrawCount {
+			return ActorTraitRollResult{}, fmt.Errorf("trait pool %s allows at most %d selections", r.PoolID, r.DrawCount)
+		}
+		picked, err := pickActorTraits(pool, r.DrawCount, selected, rng)
+		if err != nil {
+			return ActorTraitRollResult{}, err
+		}
+		sourceID := fmt.Sprintf("trait-roll:%s:%s:%d", req.ActorID, pool.ID, seed)
+		for _, t := range picked {
+			traits = append(traits, ActorTraitInstance{PoolID: pool.ID, PoolName: pool.Name, TraitID: t.ID, Name: t.Name, Summary: t.Summary, SourceKind: sourceKind, SourceID: sourceID, SourceTurnID: sourceTurnID})
+		}
+	}
+	return ActorTraitRollResult{ActorStateID: NormalizeStoryDirectorID(req.ActorStateID), ActorID: req.ActorID, TemplateID: tmpl.ID, Seed: seed, Traits: traits}, nil
+}
+
+func pickActorTraits(pool ActorTraitPool, count int, selected []string, rng *mathrand.Rand) ([]ActorTraitDefinition, error) {
+	byID := make(map[string]ActorTraitDefinition, len(pool.Traits))
+	for _, t := range pool.Traits {
+		byID[t.ID] = t
+	}
+	picked, used := make([]ActorTraitDefinition, 0, count), map[string]bool{}
+	for _, id := range selected {
+		t, ok := byID[id]
+		if !ok {
+			return nil, fmt.Errorf("trait %s not found in pool %s", id, pool.ID)
+		}
+		if !used[id] {
+			used[id] = true
+			picked = append(picked, t)
+		}
+	}
+	cands := make([]ActorTraitDefinition, 0, len(pool.Traits))
+	for _, t := range pool.Traits {
+		if !used[t.ID] {
+			cands = append(cands, t)
+		}
+	}
+	for len(picked) < count && len(cands) > 0 {
+		idx := weightedActorTraitIndex(cands, rng)
+		picked = append(picked, cands[idx])
+		cands = slices.Delete(cands, idx, idx+1)
+	}
+	if len(picked) != count {
+		return nil, fmt.Errorf("trait pool %s cannot draw %d distinct traits", pool.ID, count)
+	}
+	return picked, nil
+}
+
+func weightedActorTraitIndex(traits []ActorTraitDefinition, rng *mathrand.Rand) int {
+	total := 0.0
+	for _, t := range traits {
+		total += t.Weight
+	}
+	if total <= 0 {
+		return rng.Intn(len(traits))
+	}
+	target := rng.Float64() * total
+	for i, t := range traits {
+		if target -= t.Weight; target <= 0 {
+			return i
+		}
+	}
+	return len(traits) - 1
+}
+
+func BuildActorStateInitialChanges(system StoryDirectorActorStateSystem, rolls []InitialActorTraitRoll) ([]interactivestate.Op, []ActorStateOp, error) {
+	system = normalizeActorStateSystem(system)
+	if actorStateEmpty(system) {
+		return nil, nil, nil
+	}
+	if err := validateActorTraitSystem(system); err != nil {
+		return nil, nil, err
+	}
+	rollByActor := map[string]InitialActorTraitRoll{}
+	for _, r := range rolls {
+		r.ActorID = normalizeStatePanelActorID(r.ActorID)
+		if r.ActorID == "" || rollByActor[r.ActorID].ActorID != "" {
+			return nil, nil, fmt.Errorf("invalid or duplicate initial trait roll for actor %q", r.ActorID)
+		}
+		rollByActor[r.ActorID] = r
+	}
+	known, ops, actorOps := map[string]bool{}, []interactivestate.Op{}, []ActorStateOp{}
+	for _, a := range system.InitialActors {
+		known[a.ID] = true
+		tmpl := actorStateTemplateByID(system, a.TemplateID)
+		if tmpl.ID == "" {
+			continue
+		}
+		baseOps, baseActorOps, _, err := buildNewActorStateOps(tmpl, a.ID, a.Name, a.Role, a.Description, a.State, "", "")
+		if err != nil {
+			return nil, nil, err
+		}
+		ops, actorOps = append(ops, baseOps...), append(actorOps, baseActorOps...)
+		r := rollByActor[a.ID]
+		res, err := rollActorTraits(system, ActorTraitRollRequest{ActorID: a.ID, TemplateID: a.TemplateID, Selections: r.Selections, Seed: r.Seed}, "initial_trait_roll", "story_create")
+		if err != nil {
+			return nil, nil, err
+		}
+		if len(res.Traits) > 0 {
+			ops = append(ops, interactivestate.Op{Op: "set", Path: actorStateActorPath(a.ID, "traits"), Value: res.Traits, SourceKind: StateOpSourceActorTrait, SourceID: fmt.Sprintf("initial-traits:%s:%d", a.ID, res.Seed)})
+		}
+	}
+	for aid := range rollByActor {
+		if !known[aid] {
+			return nil, nil, fmt.Errorf("initial trait roll target is not an initial actor: %s", aid)
+		}
+	}
+	return normalizeStateOps(ops), normalizeActorStateOps(actorOps), nil
+}
+
+func buildNewActorWithTraitsOps(system StoryDirectorActorStateSystem, tmpl ActorStateTemplate, actorID, name, role, desc string, state map[string]any, reason, sourceTurnID, traitSourceKind string) ([]interactivestate.Op, []ActorStateOp, map[string]any, []ActorTraitInstance, error) {
+	ops, actorOps, normState, err := buildNewActorStateOps(tmpl, actorID, name, role, desc, state, reason, sourceTurnID)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	rolled, err := rollActorTraits(system, ActorTraitRollRequest{ActorID: actorID, TemplateID: tmpl.ID}, "actor_create", sourceTurnID)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	if len(rolled.Traits) > 0 {
+		ops = append(ops, interactivestate.Op{Op: "set", Path: actorStateActorPath(actorID, "traits"), Value: rolled.Traits, SourceTurnID: sourceTurnID, SourceKind: traitSourceKind})
+	}
+	return ops, actorOps, normState, rolled.Traits, nil
+}
+
+func buildNewActorStateOps(tmpl ActorStateTemplate, actorID, name, role, desc string, state map[string]any, reason, sourceTurnID string) ([]interactivestate.Op, []ActorStateOp, map[string]any, error) {
+	ops := []interactivestate.Op{
+		{Op: "set", Path: actorStateActorPath(actorID, "id"), Value: actorID, Reason: reason, SourceTurnID: sourceTurnID},
+		{Op: "set", Path: actorStateActorPath(actorID, "name"), Value: trimBytes(firstNonEmptyString(name, actorID), 128), Reason: reason, SourceTurnID: sourceTurnID},
+		{Op: "set", Path: actorStateActorPath(actorID, "template_id"), Value: tmpl.ID, Reason: reason, SourceTurnID: sourceTurnID},
+		{Op: "set", Path: actorStateActorPath(actorID, "role"), Value: trimBytes(firstNonEmptyString(role, tmpl.ID), 128), Reason: reason, SourceTurnID: sourceTurnID},
+	}
+	if strings.TrimSpace(desc) != "" {
+		ops = append(ops, interactivestate.Op{Op: "set", Path: actorStateActorPath(actorID, "description"), Value: trimBytes(desc, maxInteractiveTextBytes), Reason: reason, SourceTurnID: sourceTurnID})
+	}
+	actorOps, normState, err := buildActorStateValueOps(tmpl, actorID, state, reason, sourceTurnID)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return normalizeStateOps(ops), actorOps, normState, nil
+}
+
+func buildActorStateValueOps(tmpl ActorStateTemplate, actorID string, state map[string]any, reason, sourceTurnID string) ([]ActorStateOp, map[string]any, error) {
+	byRef, normState := actorStateFieldsByReference(tmpl), map[string]any{}
+	for _, f := range tmpl.Fields {
+		if f.Default != nil {
+			normState[actorStateFieldID(f)] = f.Default
+		}
+	}
+	keys := make([]string, 0, len(state))
+	for k := range state {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, rk := range keys {
+		if state[rk] == nil {
+			continue
+		}
+		f, ok := byRef[actorStateFieldNameKey(strings.TrimSpace(rk))]
+		if !ok {
+			return nil, nil, fmt.Errorf("actor state field not in template: actor=%s template=%s field=%s", actorID, tmpl.ID, rk)
+		}
+		v, err := normalizeActorStateValue(f, state[rk])
+		if err != nil {
+			return nil, nil, err
+		}
+		normState[actorStateFieldID(f)] = v
+	}
+	actorOps := make([]ActorStateOp, 0, len(normState))
+	for _, f := range tmpl.Fields {
+		if fid := actorStateFieldID(f); normState[fid] != nil {
+			actorOps = append(actorOps, ActorStateOp{Op: "set", ActorID: actorID, FieldID: fid, Value: normState[fid], Reason: reason, SourceTurnID: sourceTurnID})
+		}
+	}
+	return normalizeActorStateOps(actorOps), normState, nil
+}
+
+func actorTraitInstancesFromState(state map[string]any, actorID string) []ActorTraitInstance {
+	v := getPath(state, actorStateActorPath(actorID, "traits"))
+	if v == nil {
+		return []ActorTraitInstance{}
+	}
+	var traits []ActorTraitInstance
+	if data, err := json.Marshal(v); err != nil || json.Unmarshal(data, &traits) != nil {
+		return []ActorTraitInstance{}
+	}
+	return traits[:min(len(traits), maxActorTraitsPerActor)]
+}
+
+func cloneActorStateRoot(state map[string]any) map[string]any {
+	if len(state) == 0 {
+		return map[string]any{}
+	}
+	if out, err := jsonClone(state); err == nil && out != nil {
+		return out
+	}
+	return map[string]any{}
 }

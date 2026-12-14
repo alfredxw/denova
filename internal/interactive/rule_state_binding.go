@@ -144,13 +144,48 @@ func bindingSourceActorID(actorID, targetActorID, source string) string {
 	return actorID
 }
 
+func forEachTRPGFieldRef(trpg *StoryDirectorTRPGSystem, fn func(b *RuleStateBinding, src string, fieldID *string, vp []string, numReq bool) error) error {
+	for ci := range trpg.RuleTemplates {
+		for bi := range trpg.RuleTemplates[ci].StateBindings {
+			b := &trpg.RuleTemplates[ci].StateBindings[bi]
+			for i := range b.Modifiers {
+				if err := fn(b, b.Modifiers[i].Source, &b.Modifiers[i].FieldID, b.Modifiers[i].ValuePath, true); err != nil {
+					return err
+				}
+			}
+			for i := range b.NarrativeStateRefs {
+				if b.NarrativeStateRefs[i].Source != "scene" {
+					if err := fn(b, b.NarrativeStateRefs[i].Source, &b.NarrativeStateRefs[i].FieldID, nil, false); err != nil {
+						return err
+					}
+				}
+			}
+			for gi := range b.OutcomeStateChanges {
+				for chi := range b.OutcomeStateChanges[gi].StateChanges {
+					ch := &b.OutcomeStateChanges[gi].StateChanges[chi]
+					if err := fn(b, ch.Source, &ch.FieldID, nil, true); err != nil {
+						return err
+					}
+					for ti := range ch.ChangeFormula.Terms {
+						t := &ch.ChangeFormula.Terms[ti]
+						if err := fn(b, t.Source, &t.FieldID, t.ValuePath, true); err != nil {
+							return err
+						}
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
 func normalizeRuleStateBindings(values []RuleStateBinding) []RuleStateBinding {
 	if len(values) == 0 {
 		return nil
 	}
 	out := make([]RuleStateBinding, 0, len(values))
 	for i, b := range values {
-		if b.ID = normalizeInteractiveID(b.ID); b.ID == "" {
+		if b.ID = normalizeActorStateID(b.ID); b.ID == "" {
 			b.ID = fmt.Sprintf("binding-%d", i+1)
 		}
 		b.Label, b.Trigger = strings.TrimSpace(firstNonEmptyString(b.Label, b.ID)), strings.TrimSpace(b.Trigger)
@@ -172,8 +207,7 @@ func normalizeRuleStateBindings(values []RuleStateBinding) []RuleStateBinding {
 		b.Modifiers, b.NarrativeStateRefs = mods, normalizeRuleNarrativeStateRefs(b.NarrativeStateRefs)
 		var outcomes []RuleOutcomeStateChangeBinding
 		for _, g := range b.OutcomeStateChanges {
-			g.Outcome = ruleEnumToken(g.Outcome, "", "critical_success", "success", "failure", "critical_failure")
-			g.StateChanges = normalizeRuleComputedStateChanges(g.StateChanges)
+			g.Outcome, g.StateChanges = ruleEnumToken(g.Outcome, "", "critical_success", "success", "failure", "critical_failure"), normalizeRuleComputedStateChanges(g.StateChanges)
 			if g.Outcome != "" && len(g.StateChanges) > 0 {
 				outcomes = append(outcomes, g)
 			}
@@ -221,35 +255,15 @@ func normalizeRuleComputedStateChanges(values []RuleComputedStateChange) (out []
 
 func resolveRuleStateFieldIDs(system StoryDirectorActorStateSystem, trpg StoryDirectorTRPGSystem) StoryDirectorTRPGSystem {
 	system, trpg.RuleTemplates = normalizeActorStateSystem(system), normalizeRuleChecks(trpg.RuleTemplates)
-	resolve := func(b RuleStateBinding, src, ref string) string {
-		ref = normalizeActorStateFieldName(ref)
-		if field, ok := actorStateFieldByID(actorStateTemplateByID(system, bindingSourceTemplateID(b, src)), ref); ok {
-			return actorStateFieldID(field)
+	_ = forEachTRPGFieldRef(&trpg, func(b *RuleStateBinding, src string, fieldID *string, _ []string, _ bool) error {
+		ref := normalizeActorStateFieldName(*fieldID)
+		if field, ok := actorStateFieldByID(actorStateTemplateByID(system, bindingSourceTemplateID(*b, src)), ref); ok {
+			*fieldID = actorStateFieldID(field)
+		} else {
+			*fieldID = ref
 		}
-		return ref
-	}
-	for ci := range trpg.RuleTemplates {
-		for bi := range trpg.RuleTemplates[ci].StateBindings {
-			b := &trpg.RuleTemplates[ci].StateBindings[bi]
-			for i := range b.Modifiers {
-				b.Modifiers[i].FieldID = resolve(*b, b.Modifiers[i].Source, b.Modifiers[i].FieldID)
-			}
-			for i := range b.NarrativeStateRefs {
-				if b.NarrativeStateRefs[i].Source != "scene" {
-					b.NarrativeStateRefs[i].FieldID = resolve(*b, b.NarrativeStateRefs[i].Source, b.NarrativeStateRefs[i].FieldID)
-				}
-			}
-			for gi := range b.OutcomeStateChanges {
-				for chi := range b.OutcomeStateChanges[gi].StateChanges {
-					ch := &b.OutcomeStateChanges[gi].StateChanges[chi]
-					ch.FieldID = resolve(*b, ch.Source, ch.FieldID)
-					for ti := range ch.ChangeFormula.Terms {
-						ch.ChangeFormula.Terms[ti].FieldID = resolve(*b, ch.ChangeFormula.Terms[ti].Source, ch.ChangeFormula.Terms[ti].FieldID)
-					}
-				}
-			}
-		}
-	}
+		return nil
+	})
 	return trpg
 }
 
@@ -279,7 +293,7 @@ func normalizeRuleStateBindingAuditPointer(value *RuleStateBindingAudit) *RuleSt
 		return nil
 	}
 	next := *value
-	next.BindingID, next.ActorID, next.TargetActorID = normalizeInteractiveID(next.BindingID), normalizeStatePanelActorID(next.ActorID), normalizeStatePanelActorID(next.TargetActorID)
+	next.BindingID, next.ActorID, next.TargetActorID = normalizeActorStateID(next.BindingID), normalizeStatePanelActorID(next.ActorID), normalizeStatePanelActorID(next.TargetActorID)
 	next.NarrativeStateRefs = normalizeRuleNarrativeStateRefs(next.NarrativeStateRefs)
 	next.ComputedStateChanges, next.ManualStateChanges = normalizeTurnStateChanges(next.ComputedStateChanges), normalizeTurnStateChanges(next.ManualStateChanges)
 	next.ConfiguredStateChangeInputs, next.BonusDetails = normalizeRuleComputedStateChanges(next.ConfiguredStateChangeInputs), normalizeTurnCheckBonuses(next.BonusDetails)
@@ -291,7 +305,6 @@ func normalizeRuleStateBindingAuditPointer(value *RuleStateBindingAudit) *RuleSt
 			inputs = append(inputs, in)
 		}
 	}
-	next.StateInputs = inputs
 	var warnings []RuleStateBindingWarning
 	for _, w := range next.Warnings[:min(len(next.Warnings), maxInteractiveListItems)] {
 		w.ActorID, w.FieldID, w.Reason = normalizeStatePanelActorID(w.ActorID), normalizeActorStateFieldName(w.FieldID), trimBytes(w.Reason, 512)
@@ -299,7 +312,7 @@ func normalizeRuleStateBindingAuditPointer(value *RuleStateBindingAudit) *RuleSt
 			warnings = append(warnings, w)
 		}
 	}
-	next.Warnings = warnings
+	next.StateInputs, next.Warnings = inputs, warnings
 	return &next
 }
 
@@ -308,7 +321,7 @@ func ruleChecksHaveStateBindings(checks []RuleCheck) bool {
 }
 
 func resolveRuleStateBinding(state map[string]any, director StoryDirector, req TurnCheckRequest) (*RuleStateBindingAudit, error) {
-	bindingID := normalizeInteractiveID(req.Rule.BindingID)
+	bindingID := normalizeActorStateID(req.Rule.BindingID)
 	if bindingID == "" {
 		return nil, nil
 	}
@@ -360,10 +373,7 @@ func resolveRuleStateBinding(state map[string]any, director StoryDirector, req T
 		})
 		if m.Effect == "advantage" {
 			audit.BindingBonusTotal += computed
-			audit.BonusDetails = append(audit.BonusDetails, TurnCheckBonus{
-				Kind: "state_binding", ActorID: inActor, FieldID: m.FieldID,
-				Reason: fmt.Sprintf("%s: %s", firstNonEmptyString(binding.Label, binding.ID), m.FieldID), Value: computed,
-			})
+			audit.BonusDetails = append(audit.BonusDetails, TurnCheckBonus{Kind: "state_binding", ActorID: inActor, FieldID: m.FieldID, Reason: fmt.Sprintf("%s: %s", firstNonEmptyString(binding.Label, binding.ID), m.FieldID), Value: computed})
 		} else {
 			audit.BindingResistanceTotal += computed
 		}
@@ -372,15 +382,13 @@ func resolveRuleStateBinding(state map[string]any, director StoryDirector, req T
 }
 
 func findRuleStateBinding(checks []RuleCheck, templateID, bindingID string) (RuleStateBinding, bool) {
-	templateID, bindingID = strings.TrimSpace(templateID), normalizeInteractiveID(bindingID)
+	templateID, bindingID = strings.TrimSpace(templateID), normalizeActorStateID(bindingID)
 	for _, check := range normalizeRuleChecks(checks) {
 		if templateID != "" && check.ID != templateID {
 			continue
 		}
-		for _, b := range check.StateBindings {
-			if b.ID == bindingID {
-				return b, true
-			}
+		if idx := slices.IndexFunc(check.StateBindings, func(b RuleStateBinding) bool { return b.ID == bindingID }); idx >= 0 {
+			return check.StateBindings[idx], true
 		}
 	}
 	return RuleStateBinding{}, false
@@ -451,27 +459,26 @@ func readBindingNumber(state map[string]any, system StoryDirectorActorStateSyste
 	if (len(vp) == 0 && field.Type != "number") || (len(vp) > 0 && field.Type != "object") {
 		return 0, tid, false, fmt.Errorf("field type mismatch for %s", fieldPath)
 	}
-	extract := func(raw any) (float64, bool) {
-		for _, seg := range vp {
-			rec, ok := raw.(map[string]any)
-			if !ok {
-				return 0, false
-			}
-			raw, ok = rec[seg]
-			if !ok {
-				return 0, false
-			}
-		}
-		return actorStateNumber(raw)
+	var legacyVal any
+	if strings.TrimSpace(field.LegacyPath) != "" {
+		legacyVal = getPath(state, actorStateFieldPath(actorID, field.LegacyPath))
 	}
-	for _, cand := range []any{actorStateFieldValue(state, actorID, actorStateFieldID(field)), func() any {
-		if strings.TrimSpace(field.LegacyPath) != "" {
-			return getPath(state, actorStateFieldPath(actorID, field.LegacyPath))
+	for _, cand := range []any{actorStateFieldValue(state, actorID, actorStateFieldID(field)), legacyVal, field.Default} {
+		raw, ok := cand, true
+		for _, seg := range vp {
+			rec, isMap := raw.(map[string]any)
+			if !isMap {
+				ok = false
+				break
+			}
+			if raw, ok = rec[seg]; !ok {
+				break
+			}
 		}
-		return nil
-	}(), field.Default} {
-		if v, ok := extract(cand); ok {
-			return v, tid, true, nil
+		if ok {
+			if v, isNum := actorStateNumber(raw); isNum {
+				return v, tid, true, nil
+			}
 		}
 	}
 	return 0, tid, false, nil
@@ -568,7 +575,7 @@ func applyRuleStateConsumptionV2(state map[string]any, system StoryDirectorActor
 		}
 		op := ActorStateOp{
 			Op: "set", ActorID: ch.ActorID, FieldID: actorStateFieldID(field), Value: clampActorStateNumber(cur+ch.Change, field),
-			Reason: firstNonEmptyString(ch.Reason, resolution.Result.Result, resolution.Request.Cost, resolution.Request.Challenge),
+			Reason:       firstNonEmptyString(ch.Reason, resolution.Result.Result, resolution.Request.Cost, resolution.Request.Challenge),
 			SourceTurnID: turnID, SourceKind: StateOpSourceRuleResolution, SourceID: resolution.ID,
 		}
 		actorOps = append(actorOps, op)
@@ -581,7 +588,7 @@ func applyRuleStateConsumptionV2(state map[string]any, system StoryDirectorActor
 			continue
 		}
 		v, _ := actorStateNumber(op.Value)
-		minB := float64(0)
+		minB := 0.0
 		if field.Min != nil {
 			minB = *field.Min
 		}
@@ -608,31 +615,23 @@ func actorTemplateIDFromStateOrSystem(state map[string]any, system StoryDirector
 			return v, true
 		}
 	}
-	for _, a := range normalizeActorStateSystem(system).InitialActors {
-		if a.ID == actorID && strings.TrimSpace(a.TemplateID) != "" {
-			return normalizeActorStateID(a.TemplateID), true
-		}
+	norm := normalizeActorStateSystem(system)
+	if i := actorStateInitialActorIndex(norm.InitialActors, actorID); i >= 0 && strings.TrimSpace(norm.InitialActors[i].TemplateID) != "" {
+		return normalizeActorStateID(norm.InitialActors[i].TemplateID), true
 	}
 	return "", false
 }
 
-func removeRuleResolutionStateOps(ops []interactivestate.Op, id string) (out []interactivestate.Op) {
-	for _, op := range ops {
-		if op.SourceKind != StateOpSourceRuleResolution || (id != "" && op.SourceID != id) {
-			out = append(out, op)
-		}
-	}
-	return out
+func removeRuleResolutionStateOps(ops []interactivestate.Op, id string) []interactivestate.Op {
+	return slices.DeleteFunc(slices.Clone(ops), func(op interactivestate.Op) bool {
+		return op.SourceKind == StateOpSourceRuleResolution && (id == "" || op.SourceID == id)
+	})
 }
 
 func removeRuleResolutionActorOps(ops []ActorStateOp, id string) []ActorStateOp {
-	var out []ActorStateOp
-	for _, op := range ops {
-		if op.SourceKind != StateOpSourceRuleResolution || (id != "" && op.SourceID != id) {
-			out = append(out, op)
-		}
-	}
-	return normalizeActorStateOps(out)
+	return normalizeActorStateOps(slices.DeleteFunc(slices.Clone(ops), func(op ActorStateOp) bool {
+		return op.SourceKind == StateOpSourceRuleResolution && (id == "" || op.SourceID == id)
+	}))
 }
 
 func normalizeRuleStateConsumptionMode(mode string) string {

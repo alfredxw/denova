@@ -2,37 +2,20 @@ package interactive
 
 import (
 	"context"
-	interactivestate "denova/internal/interactive/state"
 	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
-	"time"
 
 	"denova/config"
 	"denova/internal/agents/conversationconfig"
 	"denova/internal/agents/conversationjournal"
+	"denova/internal/agents/toolartifact"
+	interactivestate "denova/internal/interactive/state"
 	"denova/internal/style"
 )
-
-func (s *Store) withStoryMutation(storyID string, fn func() error) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	release, err := s.acquireStoryMutationLeaseLocked(storyID)
-	if err != nil {
-		return err
-	}
-	defer release()
-	return fn()
-}
-
-func (s *Store) appendAndSyncLocked(storyID string, meta StoryMeta, events ...any) error {
-	if err := s.appendStoryTransactionLocked(storyID, meta, events...); err != nil {
-		return err
-	}
-	return s.syncStorySummaryLocked(storyID)
-}
 
 func initSchemaStatusForPolicy(reqInit *StateSchemaInitializationStatus, policy *StoryStateSchemaPolicy, now string) *StateSchemaInitializationStatus {
 	if reqInit != nil {
@@ -63,25 +46,21 @@ func (s *Store) SelectStory(storyID string) error {
 	if err != nil {
 		return err
 	}
-	for _, st := range index.Stories {
-		if st.ID != storyID {
-			continue
-		}
-		if st.Preview {
-			return fmt.Errorf("preview Stories are available only through their extension test journey")
-		}
-		if index.CurrentStoryID == storyID {
-			return nil
-		}
-		if prev := strings.TrimSpace(index.CurrentStoryID); prev != "" {
-			if err := s.evictStoryJournalLocked(prev); err != nil {
-				slog.ErrorContext(context.Background(), fmt.Sprintf("[interactive-story] flush index on story switch failed story_id=%s error=%v", prev, err))
-			}
-		}
-		index.CurrentStoryID = storyID
-		return s.writeIndexLocked(index)
+	idx := slices.IndexFunc(index.Stories, func(st StorySummary) bool { return st.ID == storyID })
+	if idx < 0 {
+		return fmt.Errorf("story not found: %s", storyID)
 	}
-	return fmt.Errorf("story not found: %s", storyID)
+	if index.Stories[idx].Preview {
+		return fmt.Errorf("preview Stories are available only through their extension test journey")
+	}
+	if index.CurrentStoryID == storyID {
+		return nil
+	}
+	if prev := strings.TrimSpace(index.CurrentStoryID); prev != "" {
+		s.evictStoryJournalBestEffortLocked(prev, "story switch")
+	}
+	index.CurrentStoryID = storyID
+	return s.writeIndexLocked(index)
 }
 
 func (s *Store) CreateStory(req CreateStoryRequest) (StorySummary, error) {
@@ -99,26 +78,22 @@ func (s *Store) CreateStory(req CreateStoryRequest) (StorySummary, error) {
 		title, titleSource = defaultStoryTitle(index.Stories), StoryTitleSourcePending
 	}
 	planningMode := strings.ToLower(strings.TrimSpace(req.PlanningMode))
+	protagonist := normalizeStoryProtagonist(req.Protagonist)
 	if planningMode != "" {
 		if err := validateStoryPlanningMode(planningMode); err != nil {
 			return StorySummary{}, err
 		}
 	}
-	if err := validateStorySpeechSettings(req.SpeechSettings); err != nil {
-		return StorySummary{}, err
-	}
-	if err := validateStoryCheckSettings(req.CheckSettings); err != nil {
-		return StorySummary{}, err
+	for _, err := range []error{validateStorySpeechSettings(req.SpeechSettings), validateStoryCheckSettings(req.CheckSettings), validateStoryProtagonist(protagonist)} {
+		if err != nil {
+			return StorySummary{}, err
+		}
 	}
 	presSettings, err := s.resolveStoryPresentationSettings(req.PresentationSettings, nil)
 	if err != nil {
 		return StorySummary{}, err
 	}
-	protagonist := normalizeStoryProtagonist(req.Protagonist)
-	if err := validateStoryProtagonist(protagonist); err != nil {
-		return StorySummary{}, err
-	}
-	now, policy := time.Now().UTC().Format(time.RFC3339Nano), cloneStoryStateSchemaPolicy(req.StateSchemaPolicy)
+	now, policy := nowUTC(), cloneStoryStateSchemaPolicy(req.StateSchemaPolicy)
 	refs := cloneStoryDirectorModuleRefs(req.ModuleRefs)
 	if refs == nil {
 		d := DefaultStoryDirectorModuleRefs()
@@ -189,15 +164,12 @@ func (s *Store) CreateStory(req CreateStoryRequest) (StorySummary, error) {
 	}
 	initOps, initActorOps = normalizeStateOps(append(initOps, genOps...)), normalizeActorStateOps(initActorOps)
 	if len(initOps) > 0 || len(initActorOps) > 0 {
-		for _, op := range initOps {
-			if err := validateStateOp(op); err != nil {
-				return StorySummary{}, err
-			}
+		if err := validateStateDelta(StateDelta{Ops: initOps, ActorOps: initActorOps}, false); err != nil {
+			return StorySummary{}, err
 		}
 		b := meta.Branches["main"]
 		b.Head = newID("sd")
-		meta.Branches["main"] = b
-		story.Events = 1
+		meta.Branches["main"], story.Events = b, 1
 	}
 	if policy == nil {
 		story.StateSchemaPolicy, meta.StateSchemaPolicy = fixedStoryStateSchemaPolicy(), fixedStoryStateSchemaPolicy()
@@ -223,11 +195,11 @@ func (s *Store) CreateStory(req CreateStoryRequest) (StorySummary, error) {
 func (s *Store) UpdateStory(storyID string, req UpdateStoryRequest) (StorySummary, error) {
 	var summary StorySummary
 	err := s.withStoryMutation(storyID, func() error {
-		meta, snapshot, err := s.boundedStorySnapshotWithLimitLocked(storyID, "", 1)
+		meta, snapshot, err := s.storySnapshotForViewLocked(storyID, "", 1, storyHistoryModel)
 		if err != nil {
 			return err
 		}
-		now := time.Now().UTC().Format(time.RFC3339Nano)
+		now := nowUTC()
 		var fields []string
 		var appended []any
 		if title := strings.TrimSpace(req.Title); title != "" {
@@ -257,7 +229,7 @@ func (s *Store) UpdateStory(storyID string, req UpdateStoryRequest) (StorySummar
 				prev, did := b.Head, newID("sd")
 				b.Head = did
 				meta.Branches[meta.CurrentBranch] = b
-				appended = append(appended, newStateDeltaEvent(did, prev, meta.CurrentBranch, now, []interactivestate.Op{{Op: "set", Path: actorStateActorPath(DefaultActorID, "name"), Value: trimBytes(p.Name, 128), Reason: "story protagonist selected"}}))
+				appended = append(appended, newStateDeltaEventWithActorOps(did, prev, meta.CurrentBranch, now, []interactivestate.Op{{Op: "set", Path: actorStateActorPath(DefaultActorID, "name"), Value: trimBytes(p.Name, 128), Reason: "story protagonist selected"}}, nil))
 			}
 		}
 		if tid := strings.TrimSpace(req.StoryTellerID); tid != "" {
@@ -271,8 +243,7 @@ func (s *Store) UpdateStory(storyID string, req UpdateStoryRequest) (StorySummar
 			if err := validateNarrativeStyleOverrides(req.NarrativeStyleOverrides, meta.StoryTellerID); err != nil {
 				return err
 			}
-			meta.NarrativeStyleOverrides = cloneNarrativeStyleOverrides(req.NarrativeStyleOverrides)
-			if len(meta.NarrativeStyleOverrides.Slots) == 0 {
+			if meta.NarrativeStyleOverrides = cloneNarrativeStyleOverrides(req.NarrativeStyleOverrides); len(meta.NarrativeStyleOverrides.Slots) == 0 {
 				meta.NarrativeStyleOverrides = nil
 			}
 			if strings.TrimSpace(req.StoryTellerID) == "" {
@@ -280,42 +251,35 @@ func (s *Store) UpdateStory(storyID string, req UpdateStoryRequest) (StorySummar
 			}
 		}
 		if ptid := NormalizeGamePlanningTemplateID(req.PlanningTemplateID); ptid != "" {
-			meta.PlanningTemplateID = ptid
-			fields = append(fields, "planning_template_id")
+			meta.PlanningTemplateID, fields = ptid, append(fields, "planning_template_id")
 		}
 		if req.ModuleRefs != nil {
-			meta.ModuleRefs = cloneStoryDirectorModuleRefs(req.ModuleRefs)
-			fields = append(fields, "module_refs")
+			meta.ModuleRefs, fields = cloneStoryDirectorModuleRefs(req.ModuleRefs), append(fields, "module_refs")
 		}
 		if req.PlanningMode != nil {
 			mode := strings.ToLower(strings.TrimSpace(*req.PlanningMode))
 			if err := validateStoryPlanningMode(mode); err != nil {
 				return err
 			}
-			meta.PlanningMode = mode
-			fields = append(fields, "planning_mode")
+			meta.PlanningMode, fields = mode, append(fields, "planning_mode")
 		}
 		if req.ReplyTargetChars != nil {
 			if *req.ReplyTargetChars <= 0 {
 				return fmt.Errorf("reply target chars must be positive")
 			}
-			meta.ReplyTargetChars = *req.ReplyTargetChars
-			fields = append(fields, "reply_target_chars")
+			meta.ReplyTargetChars, fields = *req.ReplyTargetChars, append(fields, "reply_target_chars")
 		}
 		if req.ChoiceCount != nil {
 			if err := validateStoryChoiceCount(*req.ChoiceCount); err != nil {
 				return err
 			}
-			meta.ChoiceCount = *req.ChoiceCount
-			fields = append(fields, "choice_count")
+			meta.ChoiceCount, fields = *req.ChoiceCount, append(fields, "choice_count")
 		}
 		if req.Opening != nil {
-			meta.Opening = normalizeStoryOpeningConfig(*req.Opening)
-			fields = append(fields, "opening")
+			meta.Opening, fields = normalizeStoryOpeningConfig(*req.Opening), append(fields, "opening")
 		}
 		if req.ImageSettings != nil {
-			meta.ImageSettings = normalizeStoryImageSettings(*req.ImageSettings)
-			fields = append(fields, "image_settings")
+			meta.ImageSettings, fields = normalizeStoryImageSettings(*req.ImageSettings), append(fields, "image_settings")
 		}
 		if req.PresentationSettings != nil {
 			if meta.PresentationSettings, err = s.resolveStoryPresentationSettings(req.PresentationSettings, meta.PresentationSettings); err != nil {
@@ -327,15 +291,13 @@ func (s *Store) UpdateStory(storyID string, req UpdateStoryRequest) (StorySummar
 			if err := validateStorySpeechSettings(*req.SpeechSettings); err != nil {
 				return err
 			}
-			meta.SpeechSettings = normalizeStorySpeechSettings(*req.SpeechSettings)
-			fields = append(fields, "speech_settings")
+			meta.SpeechSettings, fields = normalizeStorySpeechSettings(*req.SpeechSettings), append(fields, "speech_settings")
 		}
 		if req.CheckSettings != nil {
 			if err := validateStoryCheckSettings(*req.CheckSettings); err != nil {
 				return err
 			}
-			meta.CheckSettings = normalizeStoryCheckSettings(*req.CheckSettings)
-			fields = append(fields, "check_settings")
+			meta.CheckSettings, fields = normalizeStoryCheckSettings(*req.CheckSettings), append(fields, "check_settings")
 		}
 		if req.StateSchemaPolicy != nil {
 			if snapshot.TurnCount > 0 || len(meta.Branches) != 1 {
@@ -363,7 +325,7 @@ func (s *Store) UpdateStory(storyID string, req UpdateStoryRequest) (StorySummar
 			prevHead := b.Head
 			b.Head = ""
 			meta.Branches[meta.CurrentBranch] = b
-			appended = append(appended, BranchHeadMovedEvent{V: schemaVersion, Type: StoryEventTypeBranchHeadMoved, ID: newID("bhm"), BranchID: meta.CurrentBranch, Ts: now, PreviousHead: prevHead, StateCheckpoint: initialStoryState(), Reason: "state_schema_reinitialized"})
+			appended = append(appended, BranchHeadMovedEvent{storyEventHeaderOptParent: newOptParentHeader(StoryEventTypeBranchHeadMoved, newID("bhm"), "", meta.CurrentBranch, now), PreviousHead: prevHead, StateCheckpoint: initialStoryState(), Reason: "state_schema_reinitialized"})
 			if meta.ActorStateSchema != nil && !storyStateSchemaPolicyRequiresOpeningDraft(&policy) {
 				ops, aOps, err := BuildActorStateInitialChanges(meta.ActorStateSchema.System, meta.InitialTraitRolls)
 				if err != nil {
@@ -378,7 +340,7 @@ func (s *Store) UpdateStory(storyID string, req UpdateStoryRequest) (StorySummar
 			fields = append(fields, "state_schema_policy", "actor_state_schema", "state_schema_initialization")
 		}
 		meta.UpdatedAt = now
-		cfgEv := StoryConfigUpdatedEvent{V: schemaVersion, Type: StoryEventTypeStoryConfigUpdated, ID: newID("scu"), ParentID: meta.Branches[meta.CurrentBranch].Head, BranchID: meta.CurrentBranch, Ts: now, Fields: fields}
+		cfgEv := StoryConfigUpdatedEvent{storyEventHeaderOptParent: newOptParentHeader(StoryEventTypeStoryConfigUpdated, newID("scu"), meta.Branches[meta.CurrentBranch].Head, meta.CurrentBranch, now), Fields: fields}
 		if err := s.appendStoryTransactionLocked(storyID, meta, append([]any{cfgEv}, appended...)...); err != nil {
 			return err
 		}
@@ -397,30 +359,18 @@ func (s *Store) DeleteStory(storyID string) error {
 		if err != nil {
 			return err
 		}
-		next, removed := index.Stories[:0], false
-		for _, st := range index.Stories {
-			if st.ID == storyID {
-				removed = true
-			} else {
-				next = append(next, st)
-			}
-		}
-		if !removed {
+		before := len(index.Stories)
+		index.Stories = slices.DeleteFunc(index.Stories, func(st StorySummary) bool { return st.ID == storyID })
+		if len(index.Stories) == before {
 			return fmt.Errorf("story not found: %s", storyID)
 		}
-		index.Stories = next
 		if index.CurrentStoryID == storyID {
 			index.CurrentStoryID = ""
-			for _, cand := range index.Stories {
-				if !cand.Preview {
-					index.CurrentStoryID = cand.ID
-					break
-				}
+			if idx := slices.IndexFunc(index.Stories, func(st StorySummary) bool { return !st.Preview }); idx >= 0 {
+				index.CurrentStoryID = index.Stories[idx].ID
 			}
 		}
-		if err := s.evictStoryJournalLocked(storyID); err != nil {
-			slog.ErrorContext(context.Background(), fmt.Sprintf("[interactive-story] flush index before story delete failed story_id=%s error=%v", storyID, err))
-		}
+		s.evictStoryJournalBestEffortLocked(storyID, "story delete")
 		for _, p := range []string{s.storyPath(storyID), conversationjournal.SidecarPath(s.storyPath(storyID)), s.actorStateSchemaPath(storyID), s.usagePath(storyID)} {
 			if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
 				return err
@@ -432,7 +382,7 @@ func (s *Store) DeleteStory(storyID string) error {
 		if err := s.writeIndexLocked(index); err != nil {
 			return err
 		}
-		if err := s.removeStoryToolArtifacts(storyID); err != nil {
+		if err := s.removeToolArtifacts(toolartifact.WorkspaceScopeOwner{Kind: "story", ID: storyID}); err != nil {
 			slog.ErrorContext(context.Background(), fmt.Sprintf("[interactive-story] remove deleted story tool artifacts failed story_id=%s error=%v", storyID, err))
 		}
 		return nil

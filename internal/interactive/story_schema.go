@@ -1,13 +1,20 @@
 package interactive
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
+	"slices"
 	"strings"
 
 	"denova/config"
 	"denova/internal/agents/conversationconfig"
 	interactivestate "denova/internal/interactive/state"
+
+	agentcontext "github.com/alfredxw/denova/agent/context"
+	agentschema "github.com/alfredxw/denova/agent/schema"
+	agenttool "github.com/alfredxw/denova/agent/tool"
 )
 
 const (
@@ -86,34 +93,33 @@ type StoryEventRecord struct {
 	Raw      map[string]any
 }
 
-func decodeStoryEventRecord(data []byte) (StoryEventRecord, error) {
+func decodeStoryEventRecord(data []byte, forWrite bool) (StoryEventRecord, error) {
 	var raw map[string]any
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return StoryEventRecord{}, err
 	}
-	return mapToStoryEventRecord(raw)
+	return mapToStoryEventRecord(raw, forWrite)
 }
 
 func decodeAndValidateRecord[T any](raw map[string]any, validate func(T) error) error {
-	var event T
-	if err := mapToStruct(raw, &event); err != nil {
+	ev, err := decodeRaw[T](raw)
+	if err != nil {
 		return err
 	}
-	return validate(event)
+	return validate(ev)
 }
 
-func mapToStoryEventRecord(raw map[string]any) (StoryEventRecord, error) {
+func mapToStoryEventRecord(raw map[string]any, forWrite bool) (StoryEventRecord, error) {
 	if raw == nil {
 		return StoryEventRecord{}, fmt.Errorf("story event payload is empty")
 	}
-	var env StoryEventEnvelope
-	if err := mapToStruct(raw, &env); err != nil {
+	env, err := decodeRaw[StoryEventEnvelope](raw)
+	if err != nil {
 		return StoryEventRecord{}, err
 	}
 	if err := validateStoryEventEnvelope(env); err != nil {
 		return StoryEventRecord{}, err
 	}
-	var err error
 	switch env.Type {
 	case StoryEventTypeExtensionRecord:
 		err = decodeAndValidateRecord(raw, func(e extensionRecordEvent) error { return validateExtensionRecord(e.ExtensionRecord) })
@@ -123,22 +129,25 @@ func mapToStoryEventRecord(raw map[string]any) (StoryEventRecord, error) {
 				return err
 			}
 			if t.StateDelta != nil {
-				return validateStateDelta(*t.StateDelta, false)
+				return validateStateDelta(*t.StateDelta, forWrite)
 			}
 			return nil
 		})
 	case StoryEventTypeModelContextProviderContinuation:
-		err = decodeAndValidateRecord(raw, func(e modelContextProviderContinuationEvent) error { _, err := normalizeModelContextProviderContinuationEvent(e); return err })
+		err = decodeAndValidateRecord(raw, func(e modelContextProviderContinuationEvent) error {
+			_, err := normalizeModelContextProviderContinuationEvent(e)
+			return err
+		})
 	case StoryEventTypeStateDelta:
 		err = decodeAndValidateRecord(raw, func(d StateDeltaEvent) error {
-			return validateStateDelta(StateDelta{SchemaVersion: d.SchemaVersion, Ops: d.Ops, ActorOps: d.ActorOps}, false)
+			return validateStateDelta(StateDelta{SchemaVersion: d.SchemaVersion, Ops: d.Ops, ActorOps: d.ActorOps}, forWrite)
 		})
 	case StoryEventTypeTurnVersionSelected:
 		err = decodeAndValidateRecord(raw, validateTurnVersionSelection)
 	case StoryEventTypeTurnStateRevised:
 		err = decodeAndValidateRecord(raw, func(r TurnStateRevisedEvent) error {
 			if r.StateDelta != nil {
-				return validateStateDelta(*r.StateDelta, false)
+				return validateStateDelta(*r.StateDelta, forWrite)
 			}
 			return nil
 		})
@@ -183,37 +192,7 @@ func storyEventRecordForWrite(event any) (StoryEventRecord, error) {
 	if err != nil {
 		return StoryEventRecord{}, err
 	}
-	rec, err := decodeStoryEventRecord(data)
-	if err != nil {
-		return StoryEventRecord{}, err
-	}
-	var delta *StateDelta
-	switch rec.Envelope.Type {
-	case StoryEventTypeTurn:
-		var t TurnEvent
-		if err := mapToStruct(rec.Raw, &t); err != nil {
-			return StoryEventRecord{}, err
-		}
-		delta = t.StateDelta
-	case StoryEventTypeStateDelta:
-		var d StateDeltaEvent
-		if err := mapToStruct(rec.Raw, &d); err != nil {
-			return StoryEventRecord{}, err
-		}
-		delta = &StateDelta{SchemaVersion: d.SchemaVersion, Ops: d.Ops, ActorOps: d.ActorOps}
-	case StoryEventTypeTurnStateRevised:
-		var r TurnStateRevisedEvent
-		if err := mapToStruct(rec.Raw, &r); err != nil {
-			return StoryEventRecord{}, err
-		}
-		delta = r.StateDelta
-	}
-	if delta != nil {
-		if err := validateStateDelta(*delta, true); err != nil {
-			return StoryEventRecord{}, fmt.Errorf("validate state delta for write (%s): %w", rec.Envelope.Type, err)
-		}
-	}
-	return rec, nil
+	return decodeStoryEventRecord(data, true)
 }
 
 func validateStoryMeta(meta StoryMeta) error {
@@ -225,38 +204,28 @@ func validateStoryMeta(meta StoryMeta) error {
 		return fmt.Errorf("story meta is missing story_id, current_branch, or branches")
 	}
 	for branchID, branch := range meta.Branches {
-		if branch.RuntimeConfig == nil {
-			if branch.RuntimeConfigRevision != 0 {
-				return fmt.Errorf("branch %q has runtime config revision without config", branchID)
+		if _, ok, err := branchRuntimeConfigSnapshot(branch); err != nil {
+			return fmt.Errorf("branch %q %w", branchID, err)
+		} else if ok {
+			if err := conversationconfig.ValidateShape(*branch.RuntimeConfig, config.AgentKindInteractiveStory); err != nil {
+				return fmt.Errorf("branch %q runtime config: %w", branchID, err)
 			}
-			continue
-		}
-		if branch.RuntimeConfigRevision == 0 {
-			return fmt.Errorf("branch %q runtime config revision is missing", branchID)
-		}
-		if err := conversationconfig.ValidateShape(*branch.RuntimeConfig, config.AgentKindInteractiveStory); err != nil {
-			return fmt.Errorf("branch %q runtime config: %w", branchID, err)
 		}
 	}
 	if meta.ReplyTargetChars <= 0 {
 		return fmt.Errorf("invalid reply_target_chars: %d", meta.ReplyTargetChars)
 	}
 	for _, err := range []error{
-		validateStoryChoiceCount(meta.ChoiceCount),
-		validateStoryPlanningMode(meta.PlanningMode),
-		validateStoryProtagonist(meta.Protagonist),
-		validateStorySpeechSettings(meta.SpeechSettings),
+		validateStoryChoiceCount(meta.ChoiceCount), validateStoryPlanningMode(meta.PlanningMode),
+		validateStoryProtagonist(meta.Protagonist), validateStorySpeechSettings(meta.SpeechSettings),
 		validateStoryCheckSettings(meta.CheckSettings),
 	} {
 		if err != nil {
 			return err
 		}
 	}
-	if meta.ImageSettings.Mode != StoryImageModeManual && meta.ImageSettings.Mode != StoryImageModeInterval {
-		return fmt.Errorf("invalid image mode: %q", meta.ImageSettings.Mode)
-	}
-	if meta.ImageSettings.IntervalTurns <= 0 || strings.TrimSpace(meta.ImageSettings.PresetID) == "" {
-		return fmt.Errorf("invalid image settings: interval=%d preset=%q", meta.ImageSettings.IntervalTurns, meta.ImageSettings.PresetID)
+	if (meta.ImageSettings.Mode != StoryImageModeManual && meta.ImageSettings.Mode != StoryImageModeInterval) || meta.ImageSettings.IntervalTurns <= 0 || strings.TrimSpace(meta.ImageSettings.PresetID) == "" {
+		return fmt.Errorf("invalid image settings: mode=%q interval=%d preset=%q", meta.ImageSettings.Mode, meta.ImageSettings.IntervalTurns, meta.ImageSettings.PresetID)
 	}
 	switch meta.Opening.Mode {
 	case StoryOpeningModeAI:
@@ -288,11 +257,8 @@ func validateStoryEventEnvelope(env StoryEventEnvelope) error {
 }
 
 func validateTurnVersionSelection(sel TurnVersionSelectionEvent) error {
-	if strings.TrimSpace(sel.ReplacedTurnID) == "" || strings.TrimSpace(sel.SelectedTurnID) == "" {
-		return fmt.Errorf("turn version selection requires replaced_turn_id and selected_turn_id")
-	}
-	if strings.TrimSpace(sel.ProjectedHeadID) == "" || strings.TrimSpace(sel.ParentID) != strings.TrimSpace(sel.ProjectedHeadID) {
-		return fmt.Errorf("turn version selection projected_head_id must match parent_id")
+	if strings.TrimSpace(sel.ReplacedTurnID) == "" || strings.TrimSpace(sel.SelectedTurnID) == "" || strings.TrimSpace(sel.ProjectedHeadID) == "" || strings.TrimSpace(sel.ParentID) != strings.TrimSpace(sel.ProjectedHeadID) {
+		return fmt.Errorf("turn version selection requires replaced_turn_id, selected_turn_id, and matching projected_head_id")
 	}
 	seenSrc, seenProj := make(map[string]bool, len(sel.ProjectedEvents)), make(map[string]bool, len(sel.ProjectedEvents))
 	for _, p := range sel.ProjectedEvents {
@@ -309,15 +275,8 @@ func newStateDeltaWithActorOps(ops []interactivestate.Op, actorOps []ActorStateO
 	return StateDelta{SchemaVersion: stateOpSchemaVersion, Ops: ops, ActorOps: actorOps}
 }
 
-func newStateDeltaEvent(id, parentID, branchID, ts string, ops []interactivestate.Op) StateDeltaEvent {
-	return newStateDeltaEventWithActorOps(id, parentID, branchID, ts, ops, nil)
-}
-
 func newStateDeltaEventWithActorOps(id, parentID, branchID, ts string, ops []interactivestate.Op, actorOps []ActorStateOp) StateDeltaEvent {
-	return StateDeltaEvent{
-		V: schemaVersion, Type: StoryEventTypeStateDelta, ID: id, ParentID: parentID, BranchID: branchID, Ts: ts,
-		SchemaVersion: stateOpSchemaVersion, Ops: ops, ActorOps: actorOps,
-	}
+	return StateDeltaEvent{storyEventHeader: newEventHeader(StoryEventTypeStateDelta, id, parentID, branchID, ts), SchemaVersion: stateOpSchemaVersion, Ops: ops, ActorOps: actorOps}
 }
 
 func validateStateDelta(delta StateDelta, forWrite bool) error {
@@ -344,9 +303,7 @@ func validateStateDelta(delta StateDelta, forWrite bool) error {
 }
 
 func validateActorStateOp(op ActorStateOp) error {
-	switch strings.TrimSpace(op.Op) {
-	case "set", "inc", "unset":
-	default:
+	if !slices.Contains([]string{"set", "inc", "unset"}, strings.TrimSpace(op.Op)) {
 		return fmt.Errorf("unknown actor state op: %q", op.Op)
 	}
 	if normalizeStatePanelActorID(op.ActorID) == "" || normalizeActorStateFieldName(op.FieldID) == "" {
@@ -356,15 +313,318 @@ func validateActorStateOp(op ActorStateOp) error {
 }
 
 func validateStateOp(op interactivestate.Op) error {
-	opName := strings.TrimSpace(op.Op)
-	switch opName {
-	case "set", "merge", "push", "pull", "inc", "unset":
-	default:
+	if !slices.Contains([]string{"set", "merge", "push", "pull", "inc", "unset"}, strings.TrimSpace(op.Op)) {
 		return fmt.Errorf("unknown state op: %q", op.Op)
 	}
-	path := strings.TrimSpace(op.Path)
-	if path == "" || strings.HasPrefix(path, ".") || strings.HasSuffix(path, ".") || strings.Contains(path, "..") {
+	if path := strings.TrimSpace(op.Path); path == "" || strings.HasPrefix(path, ".") || strings.HasSuffix(path, ".") || strings.Contains(path, "..") {
 		return fmt.Errorf("invalid state op path: %q", op.Path)
 	}
 	return nil
+}
+
+func sanitizeDisplayEvents(events []DisplayEvent) []DisplayEvent {
+	if len(events) == 0 {
+		return nil
+	}
+	out := make([]DisplayEvent, 0, len(events))
+	for _, e := range events {
+		role := strings.TrimSpace(e.Role)
+		if role == "" || (!slices.Contains([]string{"context_compaction", "todo_updated", "tool_call", "tool_result", "thinking", DisplayEventRoleNarrative}, role) && !(role == "assistant" && e.SubAgent)) {
+			continue
+		}
+		name, content, status := strings.TrimSpace(e.Name), strings.TrimSpace(e.Content), strings.TrimSpace(e.Status)
+		if role == "tool_call" {
+			name = firstNonEmptyString(name, content, "unknown_tool")
+			content, status = name, firstNonEmptyString(status, "running")
+		}
+		var tp *agenttool.ToolPresentation
+		if e.ToolPresentation != nil {
+			if norm, err := e.ToolPresentation.Normalize(); err == nil {
+				tp = &norm
+			}
+		}
+		out = append(out, DisplayEvent{
+			Phase: e.Phase, RuntimeManaged: e.RuntimeManaged, ID: strings.TrimSpace(e.ID), Role: role, Content: content,
+			Name: name, Args: e.Args, Status: status, Result: e.Result, ToolPresentation: tp,
+			CreatedAt: strings.TrimSpace(e.CreatedAt), AgentKind: strings.TrimSpace(e.AgentKind),
+			AgentName: strings.TrimSpace(e.AgentName), RootAgentName: strings.TrimSpace(e.RootAgentName),
+			RunPath: trimStringSlice(e.RunPath), SubAgent: e.SubAgent, RunID: strings.TrimSpace(e.RunID),
+			SubAgentSessionID: strings.TrimSpace(e.SubAgentSessionID), SubAgentType: strings.TrimSpace(e.SubAgentType),
+		})
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func trimStringSlice(values []string) (out []string) {
+	for _, v := range values {
+		if v = strings.TrimSpace(v); v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+func sanitizeModelContextMessages(messages []ModelContextMessage) []ModelContextMessage {
+	if len(messages) == 0 {
+		return nil
+	}
+	out := make([]ModelContextMessage, 0, len(messages))
+	for _, msg := range messages {
+		m := AgentMessageFromModelContext(msg)
+		if m == nil {
+			continue
+		}
+		switch m.Role {
+		case agentschema.Assistant:
+		case agentschema.ToolRole:
+			if strings.TrimSpace(m.ToolCallID) == "" && strings.TrimSpace(m.ToolName) == "" {
+				continue
+			}
+		case agentschema.User:
+			if m.TaskCompletion == nil && !agentcontext.IsContextStateMessage(m) && !agentschema.IsAgentContinuationMessage(m) && UserGuidanceCommand(m) == "" {
+				continue
+			}
+		default:
+			continue
+		}
+		out = append(out, ModelContextMessageFromAgent(m, msg.ProviderContinuation))
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func AgentMessageFromModelContext(msg ModelContextMessage) *agentschema.Message {
+	return (&agentschema.Message{
+		Role: agentschema.RoleType(strings.TrimSpace(msg.Role)), Content: msg.Content,
+		Attachments: msg.Attachments, MultiContent: msg.MultiContent,
+		UserInputMultiContent: msg.UserInputMultiContent, AssistantGenMultiContent: msg.AssistantGenMultiContent,
+		Name: strings.TrimSpace(msg.Name), ToolCalls: sanitizeModelContextToolCalls(msg.ToolCalls),
+		ToolCallID: strings.TrimSpace(msg.ToolCallID), ToolName: strings.TrimSpace(msg.ToolName), ToolResult: msg.ToolResult,
+		ResponseMeta: msg.ResponseMeta, AgentMeta: msg.AgentMeta, TaskCompletion: msg.TaskCompletion,
+		ReasoningContent: msg.ReasoningContent, Extra: msg.Extra,
+	}).Clone()
+}
+
+func ModelContextMessageFromAgent(m *agentschema.Message, continuation map[string]any) ModelContextMessage {
+	c := m.Clone()
+	return ModelContextMessage{
+		Role: string(c.Role), Content: c.Content, Attachments: c.Attachments,
+		MultiContent: c.MultiContent, UserInputMultiContent: c.UserInputMultiContent,
+		AssistantGenMultiContent: c.AssistantGenMultiContent, Name: c.Name,
+		ToolCalls: c.ToolCalls, ToolCallID: c.ToolCallID, ToolName: c.ToolName, ToolResult: c.ToolResult,
+		ResponseMeta: c.ResponseMeta, AgentMeta: c.AgentMeta, TaskCompletion: c.TaskCompletion,
+		ReasoningContent: c.ReasoningContent, Extra: c.Extra,
+		ProviderContinuation: cloneProviderContinuation(continuation),
+	}
+}
+
+func CloneModelContextMessages(messages []ModelContextMessage) []ModelContextMessage {
+	return sanitizeModelContextMessages(messages)
+}
+
+func sanitizeModelContextToolCalls(calls []ModelContextToolCall) []ModelContextToolCall {
+	if len(calls) == 0 {
+		return nil
+	}
+	out := make([]ModelContextToolCall, 0, len(calls))
+	for _, c := range calls {
+		if c.Function.Name = strings.TrimSpace(c.Function.Name); c.Function.Name == "" {
+			continue
+		}
+		c.ID = strings.TrimSpace(c.ID)
+		if c.Index != nil {
+			idx := *c.Index
+			c.Index = &idx
+		}
+		if c.Extra != nil {
+			if cloned, err := jsonClone(c.Extra); err == nil {
+				c.Extra = cloned
+			} else {
+				c.Extra = nil
+			}
+		}
+		if c.Type == "" {
+			c.Type = "function"
+		}
+		out = append(out, c)
+	}
+	return out
+}
+
+func sanitizeTokenUsageEvent(e TokenUsageEvent) TokenUsageEvent {
+	var calls []TokenUsageCall
+	for _, c := range e.UsageCalls {
+		c.Index, c.PromptTokens, c.CachedPromptTokens = max(0, c.Index), max(0, c.PromptTokens), max(0, c.CachedPromptTokens)
+		c.CacheWritePromptTokens, c.UncachedPromptTokens = max(0, c.CacheWritePromptTokens), max(0, c.UncachedPromptTokens)
+		c.CompletionTokens, c.ReasoningTokens, c.TotalTokens = max(0, c.CompletionTokens), max(0, c.ReasoningTokens), max(0, c.TotalTokens)
+		c.CacheHitRate = max(0.0, min(1.0, c.CacheHitRate))
+		c.RequestedTools, c.AfterTools = append([]string(nil), c.RequestedTools...), append([]string(nil), c.AfterTools...)
+		if c.PromptTokens != 0 || c.CompletionTokens != 0 || c.TotalTokens != 0 {
+			calls = append(calls, c)
+		}
+	}
+	return TokenUsageEvent{
+		V: schemaVersion, Type: TokenUsageEventType, ID: firstNonEmptyString(e.ID, e.RunID, newID("usage")),
+		StoryID: strings.TrimSpace(e.StoryID), BranchID: strings.TrimSpace(e.BranchID), CreatedAt: strings.TrimSpace(e.CreatedAt),
+		RunID: strings.TrimSpace(e.RunID), AgentKind: strings.TrimSpace(e.AgentKind),
+		PromptTokens: max(0, e.PromptTokens), CachedPromptTokens: max(0, e.CachedPromptTokens),
+		CacheWritePromptTokens: max(0, e.CacheWritePromptTokens), UncachedPromptTokens: max(0, e.UncachedPromptTokens),
+		CacheHitRate: max(0.0, min(1.0, e.CacheHitRate)), CompletionTokens: max(0, e.CompletionTokens),
+		ReasoningTokens: max(0, e.ReasoningTokens), TotalTokens: max(0, e.TotalTokens),
+		ModelCalls: max(0, e.ModelCalls), GeneratedBytes: max(0, e.GeneratedBytes), UsageCalls: calls,
+	}
+}
+
+func appendDisplayEvent(existing []DisplayEvent, next DisplayEvent) []DisplayEvent {
+	events := sanitizeDisplayEvents(append(append([]DisplayEvent(nil), existing...), next))
+	if len(events) == 0 || strings.TrimSpace(next.ID) == "" {
+		return events
+	}
+	key, last := strings.TrimSpace(next.Role)+":"+strings.TrimSpace(next.ID), events[len(events)-1]
+	for i := 0; i < len(events)-1; i++ {
+		if strings.TrimSpace(events[i].Role)+":"+strings.TrimSpace(events[i].ID) == key {
+			events[i] = last
+			return events[:len(events)-1]
+		}
+	}
+	return events
+}
+
+func applyStateOp(state map[string]any, op interactivestate.Op) {
+	op.Path = canonicalStatePath(op.Path)
+	switch op.Op {
+	case "set":
+		if op.Value == nil {
+			slog.WarnContext(context.Background(), fmt.Sprintf("[interactive-state] skip legacy set operation without value path=%q", op.Path))
+			return
+		}
+		setPath(state, op.Path, op.Value)
+	case "merge":
+		cur, _ := getPath(state, op.Path).(map[string]any)
+		if cur == nil {
+			cur = map[string]any{}
+		}
+		if m, ok := op.Value.(map[string]any); ok {
+			for k, v := range m {
+				cur[k] = v
+			}
+		}
+		setPath(state, op.Path, cur)
+	case "push":
+		cur, _ := getPath(state, op.Path).([]any)
+		setPath(state, op.Path, append(cur, op.Value))
+	case "pull":
+		cur, _ := getPath(state, op.Path).([]any)
+		next := cur[:0]
+		for _, item := range cur {
+			if fmt.Sprint(item) != fmt.Sprint(op.Value) {
+				next = append(next, item)
+			}
+		}
+		setPath(state, op.Path, next)
+	case "inc":
+		by := 1.0
+		if v, ok := actorStateNumber(op.Value); ok {
+			by = v
+		}
+		setPath(state, op.Path, numberFromAny(getPath(state, op.Path))+by)
+	case "unset":
+		unsetPath(state, op.Path)
+	}
+}
+
+func applyActorStateOp(state map[string]any, op ActorStateOp) {
+	aid, fid, opName := normalizeStatePanelActorID(op.ActorID), normalizeActorStateFieldName(op.FieldID), strings.TrimSpace(op.Op)
+	if aid == "" || fid == "" {
+		return
+	}
+	if opName == "set" && op.Value == nil {
+		slog.WarnContext(context.Background(), fmt.Sprintf("[interactive-state] skip legacy Actor set operation without value actor_id=%q field_id=%q", aid, fid))
+		return
+	}
+	ensureMap := func(parent map[string]any, key string, init map[string]any) map[string]any {
+		m, _ := parent[key].(map[string]any)
+		if m == nil {
+			m = init
+			parent[key] = m
+		}
+		return m
+	}
+	fields := ensureMap(ensureMap(ensureMap(state, actorStateRoot, map[string]any{}), aid, map[string]any{"id": aid}), "state", map[string]any{})
+	switch opName {
+	case "set":
+		fields[fid] = op.Value
+	case "inc":
+		by := 1.0
+		if v, ok := actorStateNumber(op.Value); ok {
+			by = v
+		}
+		fields[fid] = numberFromAny(fields[fid]) + by
+	case "unset":
+		delete(fields, fid)
+	}
+}
+
+func normalizeActorStateOps(ops []ActorStateOp) (out []ActorStateOp) {
+	for _, op := range ops {
+		op.Op, op.ActorID, op.FieldID = strings.TrimSpace(op.Op), normalizeStatePanelActorID(op.ActorID), normalizeActorStateFieldName(op.FieldID)
+		op.Reason, op.SourceTurnID, op.SourceKind, op.SourceID = trimBytes(op.Reason, maxInteractiveTextBytes), trimBytes(op.SourceTurnID, 128), trimBytes(op.SourceKind, 128), trimBytes(op.SourceID, 128)
+		if validateActorStateOp(op) == nil {
+			out = append(out, op)
+		}
+	}
+	return out
+}
+
+func getPath(root map[string]any, path string) any {
+	path = strings.TrimSpace(path)
+	if v := getPathExact(root, path); v != nil {
+		return v
+	}
+	if next, ok := legacyActorStatePath(path); ok {
+		return getPathExact(root, next)
+	}
+	return nil
+}
+
+func getPathExact(root map[string]any, path string) any {
+	var cur any = root
+	for _, part := range strings.Split(path, ".") {
+		obj, ok := cur.(map[string]any)
+		if !ok {
+			return nil
+		}
+		cur = obj[part]
+	}
+	return cur
+}
+
+func setPath(root map[string]any, path string, value any) {
+	parts, cur := strings.Split(canonicalStatePath(path), "."), root
+	for _, part := range parts[:len(parts)-1] {
+		next, _ := cur[part].(map[string]any)
+		if next == nil {
+			next = map[string]any{}
+			cur[part] = next
+		}
+		cur = next
+	}
+	cur[parts[len(parts)-1]] = value
+}
+
+func unsetPath(root map[string]any, path string) {
+	parts, cur := strings.Split(canonicalStatePath(path), "."), root
+	for _, part := range parts[:len(parts)-1] {
+		next, _ := cur[part].(map[string]any)
+		if next == nil {
+			return
+		}
+		cur = next
+	}
+	delete(cur, parts[len(parts)-1])
 }

@@ -9,6 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -83,6 +85,10 @@ type ExternalTurn struct {
 	toolCalls       int
 }
 
+func failOutcome(err error) agentrun.Outcome {
+	return agentrun.Outcome{Status: agentrun.OutcomeFailed, Error: err}
+}
+
 func StartExternalTurn(ctx context.Context, cfg ExternalTurnConfig) (*ExternalTurn, error) {
 	c := cfg.Conversation
 	if c == nil || (cfg.Adapter == nil && cfg.Runtime == nil) || cfg.Config.ActiveAgentRuntime == nil {
@@ -114,34 +120,28 @@ func StartExternalTurn(ctx context.Context, cfg ExternalTurnConfig) (*ExternalTu
 		if pending == nil || pending.ID != cfg.Request.ResumeInterruptionID {
 			return nil, errors.New("Game interruption changed before resume")
 		}
-		found := false
-		for _, in := range snap.PendingPlayerInputs {
-			if in.ID != pending.PlayerInputID {
-				continue
-			}
-			if !strings.HasPrefix(in.AgentOperationID, externalGameOperationPrefix) {
-				return nil, errors.New("finish the interrupted turn with its original runtime")
-			}
-			turn.identity = agentrun.CycleIdentity{CommandID: agentrun.CommandID(in.AgentCommandID), OperationID: agentrun.OperationID(in.AgentOperationID), Cycle: in.AgentCycle}
-			if cfg.Request.CommandID != in.AgentCommandID && strings.TrimSpace(cfg.Request.Message) != "" {
-				turn.config.Guidance = append(turn.config.Guidance, cfg.Request)
-			}
-			turn.config.Request.Message, turn.config.Request.AttachedFiles, turn.config.Request.ResumeInterruptionID = in.Text, in.Attachments, ""
-			c.user = in.Text
-			if in.ContextOnly {
-				c.WithInputVisibility(agentrun.InputModelOnly)
-			}
-			found = true
-			break
-		}
-		if !found {
+		idx := slices.IndexFunc(snap.PendingPlayerInputs, func(in interactive.PlayerInputAcceptedEvent) bool { return in.ID == pending.PlayerInputID })
+		if idx < 0 {
 			return nil, errors.New("interrupted Game input is unavailable")
 		}
-	}
-	for _, in := range snap.PendingPlayerInputs {
-		if strings.HasPrefix(in.AgentOperationID, externalGameOperationPrefix) && in.AgentOperationID != string(turn.identity.OperationID) {
-			return nil, fmt.Errorf("%w: resume the unfinished Game turn before starting another", agentschema.ErrSessionBusy)
+		in := snap.PendingPlayerInputs[idx]
+		if !strings.HasPrefix(in.AgentOperationID, externalGameOperationPrefix) {
+			return nil, errors.New("finish the interrupted turn with its original runtime")
 		}
+		turn.identity = agentrun.CycleIdentity{CommandID: agentrun.CommandID(in.AgentCommandID), OperationID: agentrun.OperationID(in.AgentOperationID), Cycle: in.AgentCycle}
+		if cfg.Request.CommandID != in.AgentCommandID && strings.TrimSpace(cfg.Request.Message) != "" {
+			turn.config.Guidance = append(turn.config.Guidance, cfg.Request)
+		}
+		turn.config.Request.Message, turn.config.Request.AttachedFiles, turn.config.Request.ResumeInterruptionID = in.Text, in.Attachments, ""
+		c.user = in.Text
+		if in.ContextOnly {
+			c.WithInputVisibility(agentrun.InputModelOnly)
+		}
+	}
+	if slices.ContainsFunc(snap.PendingPlayerInputs, func(in interactive.PlayerInputAcceptedEvent) bool {
+		return strings.HasPrefix(in.AgentOperationID, externalGameOperationPrefix) && in.AgentOperationID != string(turn.identity.OperationID)
+	}) {
+		return nil, fmt.Errorf("%w: resume the unfinished Game turn before starting another", agentschema.ErrSessionBusy)
 	}
 	c.BindAgentCycleIdentity(turn.identity)
 	c.draftCommit = func(_ context.Context, draft interactive.TurnDraft, _ *agentschema.ToolResult) error {
@@ -154,27 +154,18 @@ func StartExternalTurn(ctx context.Context, cfg ExternalTurnConfig) (*ExternalTu
 	if snap, err = c.store.Snapshot(c.storyID, c.branchID); err != nil {
 		return nil, err
 	}
-	pending := false
-	for _, acc := range snap.PendingPlayerInputs {
-		if acc.ID == input.Event.ID {
-			pending = true
-			break
-		}
-	}
-	if !pending {
-		for _, settled := range snap.Turns {
-			if settled.PlayerInputID == input.Event.ID {
-				v := settled
-				turn.replayed = &v
-				return turn, nil
-			}
+	if !slices.ContainsFunc(snap.PendingPlayerInputs, func(acc interactive.PlayerInputAcceptedEvent) bool { return acc.ID == input.Event.ID }) {
+		if idx := slices.IndexFunc(snap.Turns, func(t interactive.TurnEvent) bool { return t.PlayerInputID == input.Event.ID }); idx >= 0 {
+			v := snap.Turns[idx]
+			turn.replayed = &v
+			return turn, nil
 		}
 		return nil, fmt.Errorf("%w: Game command is already settled", agentschema.ErrSessionBusy)
 	}
 	for _, b := range snap.PendingModelContextBatches {
 		if b.AgentOperationID == string(turn.identity.OperationID) {
 			c.modelContextBatchSequence = max(c.modelContextBatchSequence, b.Sequence+1)
-			turn.restored = append(turn.restored, schemaMessagesFromInteractiveContext(b.Messages)...)
+			turn.restored = append(turn.restored, interactive.AgentMessagesFromModelContext(b.Messages)...)
 		}
 	}
 	return turn, nil
@@ -192,6 +183,16 @@ func (turn *ExternalTurn) Wait(ctx context.Context) agentrun.Outcome {
 	return turn.outcome
 }
 
+func (turn *ExternalTurn) persistRuntimeBoundary(ctx context.Context, warnMsg string) {
+	if turn.runtimeSession == nil {
+		return
+	}
+	c := turn.config.Conversation
+	if snap, err := c.store.Snapshot(c.storyID, c.branchID); err != nil || turn.runtimeSession.Accept(ctx, gameRuntimeBoundary(snap)) != nil {
+		slog.WarnContext(ctx, warnMsg, "story_id", c.storyID, "branch_id", c.branchID)
+	}
+}
+
 func (turn *ExternalTurn) run(ctx context.Context) (outcome agentrun.Outcome) {
 	c := turn.config.Conversation
 	turn.ctx, turn.cancel = context.WithCancel(ctx)
@@ -203,7 +204,7 @@ func (turn *ExternalTurn) run(ctx context.Context) (outcome agentrun.Outcome) {
 	}()
 	defer func() {
 		if v := recover(); v != nil {
-			outcome = agentrun.Outcome{Status: agentrun.OutcomeFailed, Error: fmt.Errorf("external Game panic: %v", v)}
+			outcome = failOutcome(fmt.Errorf("external Game panic: %v", v))
 		}
 		turn.mu.Lock()
 		turn.closed = true
@@ -218,10 +219,8 @@ func (turn *ExternalTurn) run(ctx context.Context) (outcome agentrun.Outcome) {
 			err = c.MarkInterrupted(c.user, text, "external_runtime_interrupted")
 		}
 		outcome.Error = errors.Join(outcome.Error, err)
-		if turn.providerSettled && turn.runtimeSession != nil && err == nil {
-			if snap, readErr := c.store.Snapshot(c.storyID, c.branchID); readErr != nil || turn.runtimeSession.Accept(context.WithoutCancel(ctx), gameRuntimeBoundary(snap)) != nil {
-				slog.WarnContext(ctx, "Could not retain interrupted Game runtime cache", "story_id", c.storyID)
-			}
+		if turn.providerSettled && err == nil {
+			turn.persistRuntimeBoundary(context.WithoutCancel(ctx), "Could not retain interrupted Game runtime cache")
 		}
 		slog.ErrorContext(ctx, "External Game turn interrupted", "story_id", c.storyID, "branch_id", c.branchID, "operation_id", turn.identity.OperationID, "error", outcome.Error)
 		if ctx.Err() != nil {
@@ -237,26 +236,24 @@ func (turn *ExternalTurn) run(ctx context.Context) (outcome agentrun.Outcome) {
 		"delivery": "start_turn", "message": turn.config.Request.Message, "run_started_at": time.Now().UTC().Format(time.RFC3339Nano),
 	}})
 	if turn.replayed != nil {
-		c.mu.Lock()
-		c.lastTurn, c.lastStateReady = turn.replayed, true
-		c.mu.Unlock()
+		c.withLock(func() { c.lastTurn, c.lastStateReady = turn.replayed, true })
 		if err := c.CommitAgentCycle(ctx, agentrun.Outcome{Status: agentrun.OutcomeCompleted}); err != nil {
-			return agentrun.Outcome{Status: agentrun.OutcomeFailed, Error: err}
+			return failOutcome(err)
 		}
 		return agentrun.Outcome{Status: agentrun.OutcomeCompleted, Content: turn.replayed.Narrative}
 	}
 	input, err := turn.prepareInput(turn.ctx, external.OperationTurn)
 	if err != nil {
-		return agentrun.Outcome{Status: agentrun.OutcomeFailed, Error: err}
+		return failOutcome(err)
 	}
 	if narrative, err := c.LoadNarrativeCandidate(ctx); err != nil {
-		return agentrun.Outcome{Status: agentrun.OutcomeFailed, Error: err}
+		return failOutcome(err)
 	} else if c.InteractiveNarrativeReady() && narrative != "" {
 		return turn.commit(ctx, narrative)
 	}
 	for stalled, lastCalls, lastNarrative := 0, 0, ""; ; {
 		if err := turn.ctx.Err(); err != nil {
-			return agentrun.Outcome{Status: agentrun.OutcomeFailed, Error: err}
+			return failOutcome(err)
 		}
 		var result external.Result
 		var runErr error
@@ -272,13 +269,13 @@ func (turn *ExternalTurn) run(ctx context.Context) (outcome agentrun.Outcome) {
 		}
 		turn.providerSettled = result.Settled
 		if err := turn.recordUsage(result.Usage); err != nil {
-			return agentrun.Outcome{Status: agentrun.OutcomeFailed, Error: err}
+			return failOutcome(err)
 		}
 		turn.mu.Lock()
 		if turn.toolError != nil {
 			err := turn.toolError
 			turn.mu.Unlock()
-			return agentrun.Outcome{Status: agentrun.OutcomeFailed, Error: err}
+			return failOutcome(err)
 		}
 		narrative, err := c.LoadNarrativeCandidate(context.WithoutCancel(ctx))
 		if err == nil && narrative == "" && runErr == nil {
@@ -294,13 +291,13 @@ func (turn *ExternalTurn) run(ctx context.Context) (outcome agentrun.Outcome) {
 		ready := c.InteractiveNarrativeReady() && narrative != ""
 		turn.mu.Unlock()
 		if err != nil {
-			return agentrun.Outcome{Status: agentrun.OutcomeFailed, Error: err}
+			return failOutcome(err)
 		}
 		if ready {
 			return turn.commit(ctx, narrative)
 		}
 		if runErr != nil {
-			return agentrun.Outcome{Status: agentrun.OutcomeFailed, Error: runErr}
+			return failOutcome(runErr)
 		}
 		if turn.toolCalls == lastCalls && narrative == lastNarrative {
 			stalled++
@@ -310,7 +307,7 @@ func (turn *ExternalTurn) run(ctx context.Context) (outcome agentrun.Outcome) {
 		lastCalls, lastNarrative = turn.toolCalls, narrative
 		slog.InfoContext(ctx, "[external-game] attempt outcome", "operation_id", turn.identity.OperationID, "ready", c.InteractiveNarrativeReady(), "tool_calls", turn.toolCalls, "narrative_bytes", len(narrative), "stalled_rounds", stalled)
 		if stalled >= maxStalledRounds {
-			return agentrun.Outcome{Status: agentrun.OutcomeFailed, Error: fmt.Errorf("%w: %d consecutive rounds without a host tool call or new narrative", external.ErrTurnNotConverged, stalled)}
+			return failOutcome(fmt.Errorf("%w: %d consecutive rounds without a host tool call or new narrative", external.ErrTurnNotConverged, stalled))
 		}
 		input.History = append(append(input.History, external.Message{Role: "user", Text: input.Text}), turn.observations...)
 		turn.observations, turn.segment, turn.calls = nil, "", map[string]externalGameCall{}
@@ -324,7 +321,7 @@ func (turn *ExternalTurn) run(ctx context.Context) (outcome agentrun.Outcome) {
 		}
 		if turn.config.Runtime == nil {
 			if input, err = turn.prepareRuntimeInput(turn.ctx, input, turn.config.Adapter); err != nil {
-				return agentrun.Outcome{Status: agentrun.OutcomeFailed, Error: err}
+				return failOutcome(err)
 			}
 		}
 	}
@@ -333,14 +330,26 @@ func (turn *ExternalTurn) run(ctx context.Context) (outcome agentrun.Outcome) {
 func (turn *ExternalTurn) commit(ctx context.Context, narrative string) agentrun.Outcome {
 	c := turn.config.Conversation
 	if _, err := c.CommitAgentCanonicalOutput(context.WithoutCancel(ctx), agentschema.AssistantMessage(narrative, nil), session.MessageMetadata{RunID: string(turn.identity.OperationID), AgentKind: config.AgentKindInteractiveStory}, nil); err != nil {
-		return agentrun.Outcome{Status: agentrun.OutcomeFailed, Error: err}
+		return failOutcome(err)
 	}
-	if turn.runtimeSession != nil {
-		if snap, err := c.store.Snapshot(c.storyID, c.branchID); err != nil || turn.runtimeSession.Accept(ctx, gameRuntimeBoundary(snap)) != nil {
-			slog.WarnContext(ctx, "Game runtime cache binding could not be saved", "story_id", c.storyID, "branch_id", c.branchID)
-		}
-	}
+	turn.persistRuntimeBoundary(ctx, "Game runtime cache binding could not be saved")
 	return agentrun.Outcome{Status: agentrun.OutcomeCompleted, Content: narrative}
+}
+
+func (turn *ExternalTurn) appendRuntimeDisplay(disp session.DisplayEvent) error {
+	disp.RunID, disp.AgentKind = string(turn.identity.OperationID), config.AgentKindInteractiveStory
+	return turn.config.Conversation.AppendDisplayEvent(disp)
+}
+
+func (turn *ExternalTurn) recordToolObservation(id, name, args string, res agentschema.ToolResult) error {
+	inv := agentschema.AssistantMessage(turn.segment, []agentschema.ToolCall{{ID: id, Type: "function", Function: agentschema.FunctionCall{Name: name, Arguments: args}}})
+	obs := agentschema.ToolMessage(res, id)
+	obs.ToolName = name
+	if err := turn.config.Conversation.AppendContextMessages(inv, obs); err != nil {
+		return err
+	}
+	turn.observations, turn.segment = append(turn.observations, externalGameMessages([]*agentschema.Message{inv, obs})...), ""
+	return nil
 }
 
 func (turn *ExternalTurn) Emit(event agentrun.Event) error {
@@ -373,14 +382,12 @@ func (turn *ExternalTurn) Emit(event agentrun.Event) error {
 		if err != nil {
 			return err
 		}
-		disp.RunID, disp.AgentKind = string(turn.identity.OperationID), config.AgentKindInteractiveStory
-		if err := turn.config.Conversation.AppendDisplayEvent(disp); err != nil {
+		if err := turn.appendRuntimeDisplay(disp); err != nil {
 			return err
 		}
 	case "context_compaction":
 		if disp, ok := external.CompactionDisplay(event); ok {
-			disp.RunID, disp.AgentKind = string(turn.identity.OperationID), config.AgentKindInteractiveStory
-			if err := turn.config.Conversation.AppendDisplayEvent(disp); err != nil {
+			if err := turn.appendRuntimeDisplay(disp); err != nil {
 				return err
 			}
 		}
@@ -396,18 +403,14 @@ func (turn *ExternalTurn) observeNative(event agentrun.Event) error {
 	if !ok {
 		return fmt.Errorf("invalid native Game tool observation")
 	}
-	c, opID := turn.config.Conversation, string(turn.identity.OperationID)
+	opID := string(turn.identity.OperationID)
 	id := tool.ExecutionID(opID)
 	if tool.Status != "running" {
-		inv := agentschema.AssistantMessage(turn.segment, []agentschema.ToolCall{{ID: id, Type: "function", Function: agentschema.FunctionCall{Name: tool.Name, Arguments: string(tool.Arguments)}}})
-		obs := agentschema.ToolMessage(agentschema.ToolResult{Status: agentschema.ToolResultStatus(tool.Status), ModelContent: tool.Result, DisplayContent: tool.Result}, id)
-		obs.ToolName = tool.Name
-		if err := c.AppendContextMessages(inv, obs); err != nil {
+		if err := turn.recordToolObservation(id, tool.Name, string(tool.Arguments), agentschema.ToolResult{Status: agentschema.ToolResultStatus(tool.Status), ModelContent: tool.Result, DisplayContent: tool.Result}); err != nil {
 			return err
 		}
-		turn.observations, turn.segment = append(turn.observations, externalGameMessages([]*agentschema.Message{inv, obs})...), ""
 	}
-	if err := c.AppendDisplayEvent(session.DisplayEvent{ID: id, Role: "tool_call", Name: tool.Name, Args: string(tool.Arguments), Status: tool.Status, Result: tool.Result, RuntimeManaged: true, RunID: opID, AgentKind: config.AgentKindInteractiveStory}); err != nil {
+	if err := turn.appendRuntimeDisplay(session.DisplayEvent{ID: id, Role: "tool_call", Name: tool.Name, Args: string(tool.Arguments), Status: tool.Status, Result: tool.Result, RuntimeManaged: true}); err != nil {
 		return err
 	}
 	turn.send(tool.DisplayEvent(opID))
@@ -471,8 +474,7 @@ func (turn *ExternalTurn) invokeTool(ctx context.Context, call external.ToolCall
 	sum := sha256.Sum256([]byte(call.ID))
 	execID := fmt.Sprintf("%s-%d-%s", turn.identity.OperationID, c.modelContextBatchSequence, hex.EncodeToString(sum[:16]))
 	ctx, cancel := context.WithCancel(ctx)
-	stop := context.AfterFunc(turn.ctx, cancel)
-	defer stop()
+	defer context.AfterFunc(turn.ctx, cancel)()
 	defer cancel()
 	ctx = agenttool.ContextWithToolArtifactBackend(ctx, c.ToolArtifactStore())
 	limitKB := turn.config.Config.AgentToolResultLimitKB
@@ -484,7 +486,7 @@ func (turn *ExternalTurn) invokeTool(ctx context.Context, call external.ToolCall
 		Workspace: c.workspace, ToolSettings: turn.config.Assembly.ToolSettings, EnforceToolSettings: true, ToolResultMaxBytes: limitKB * 1024,
 	}
 	ident := toolruntime.HostToolIdentity{OperationID: string(turn.identity.OperationID), ExecutionID: execID, ProviderCallID: call.ID, SessionID: c.storyID + ":" + c.branchID}
-	if err := c.AppendDisplayEvent(session.DisplayEvent{ID: execID, Role: "tool_call", Name: call.Name, Args: string(call.Arguments), RunID: ident.OperationID, AgentKind: config.AgentKindInteractiveStory, ToolPresentation: &def.Descriptor.Presentation}); err != nil {
+	if err := turn.appendRuntimeDisplay(session.DisplayEvent{ID: execID, Role: "tool_call", Name: call.Name, Args: string(call.Arguments), ToolPresentation: &def.Descriptor.Presentation}); err != nil {
 		return external.ToolResult{}, err
 	}
 	turn.send(agentrun.Event{Type: "tool_call", Data: map[string]any{"id": execID, "name": call.Name, "args": string(call.Arguments), "tool_presentation": def.Descriptor.Presentation}})
@@ -521,13 +523,9 @@ func (turn *ExternalTurn) invokeTool(ctx context.Context, call external.ToolCall
 	if processed, err = agenttool.NormalizeToolResult(processed, def.Descriptor); err != nil {
 		return external.ToolResult{}, err
 	}
-	inv := agentschema.AssistantMessage(turn.segment, []agentschema.ToolCall{{ID: execID, Type: "function", Function: agentschema.FunctionCall{Name: call.Name, Arguments: string(call.Arguments)}}})
-	obs := agentschema.ToolMessage(processed, execID)
-	obs.ToolName = call.Name
-	if err := c.AppendContextMessages(inv, obs); err != nil {
+	if err := turn.recordToolObservation(execID, call.Name, string(call.Arguments), processed); err != nil {
 		return external.ToolResult{}, err
 	}
-	turn.observations, turn.segment = append(turn.observations, externalGameMessages([]*agentschema.Message{inv, obs})...), ""
 	if err := c.UpdateDisplayToolResult(execID, call.Name, string(processed.Status), processed.DisplayContent, &def.Descriptor.Presentation); err != nil {
 		return external.ToolResult{}, err
 	}
@@ -674,10 +672,8 @@ func (turn *ExternalTurn) PrepareSteer(ctx context.Context, guidance external.Gu
 }
 
 func (turn *ExternalTurn) commitGuidance(g agentchat.ChatRequest) error {
-	for _, m := range turn.restored {
-		if interactive.UserGuidanceCommand(m) == g.CommandID {
-			return nil
-		}
+	if slices.ContainsFunc(turn.restored, func(m *agentschema.Message) bool { return interactive.UserGuidanceCommand(m) == g.CommandID }) {
+		return nil
 	}
 	c, msg := turn.config.Conversation, interactive.UserGuidanceMessage(g.CommandID, g.Message, g.AttachedFiles)
 	intent, err := interactive.NewAgentContextBatchIntent(
@@ -698,8 +694,8 @@ func (turn *ExternalTurn) commitGuidance(g agentchat.ChatRequest) error {
 func (turn *ExternalTurn) Status() agentrun.RuntimeStatus {
 	c := turn.config.Conversation
 	return agentrun.RuntimeStatus{
-		Binding:         agentrun.RuntimeBinding{AgentKind: config.AgentKindInteractiveStory, ProjectID: turn.config.Config.ProjectID, Mode: "interactive", Workspace: c.workspace, StoryID: c.storyID, BranchID: c.branchID},
-		Phase:           agentrun.RunPhaseRunning, ActiveCommandID: turn.identity.CommandID, ActiveOperation: turn.identity.OperationID, ActiveCycle: turn.identity.Cycle,
+		Binding: agentrun.RuntimeBinding{AgentKind: config.AgentKindInteractiveStory, ProjectID: turn.config.Config.ProjectID, Mode: "interactive", Workspace: c.workspace, StoryID: c.storyID, BranchID: c.branchID},
+		Phase:   agentrun.RunPhaseRunning, ActiveCommandID: turn.identity.CommandID, ActiveOperation: turn.identity.OperationID, ActiveCycle: turn.identity.Cycle,
 	}
 }
 
@@ -708,7 +704,7 @@ func (turn *ExternalTurn) ConsumedGuidance() int {
 		return len(turn.config.Guidance)
 	}
 	accepted := map[string]bool{}
-	for _, m := range schemaMessagesFromInteractiveContext(turn.replayed.ModelContextMessages) {
+	for _, m := range interactive.AgentMessagesFromModelContext(turn.replayed.ModelContextMessages) {
 		if cmd := interactive.UserGuidanceCommand(m); cmd != "" {
 			accepted[cmd] = true
 		}
@@ -733,11 +729,11 @@ func ExternalTurnReplacement(store *interactive.Store, storyID, branchID, interr
 	if err != nil {
 		return "", err
 	}
-	for _, in := range snap.PendingPlayerInputs {
-		if in.ID == pending.PlayerInputID && strings.HasPrefix(in.AgentOperationID, externalGameOperationPrefix) {
-			_, target, _ := strings.Cut(in.AgentOperationID, ".replace.")
-			return target, nil
-		}
+	if idx := slices.IndexFunc(snap.PendingPlayerInputs, func(in interactive.PlayerInputAcceptedEvent) bool {
+		return in.ID == pending.PlayerInputID && strings.HasPrefix(in.AgentOperationID, externalGameOperationPrefix)
+	}); idx >= 0 {
+		_, target, _ := strings.Cut(snap.PendingPlayerInputs[idx].AgentOperationID, ".replace.")
+		return target, nil
 	}
 	return "", nil
 }
@@ -750,10 +746,11 @@ func ExternalTurnInterruption(store *interactive.Store, storyID, branchID string
 	if err != nil {
 		return nil, err
 	}
-	for _, in := range snap.PendingPlayerInputs {
-		if strings.HasPrefix(in.AgentOperationID, externalGameOperationPrefix) {
-			return &interactive.TurnInterruptedEvent{ID: in.ID + "-interrupted", PlayerInputID: in.ID, UserMessage: in.Text, BranchID: branchID, Reason: "external_runtime_interrupted"}, nil
-		}
+	if idx := slices.IndexFunc(snap.PendingPlayerInputs, func(in interactive.PlayerInputAcceptedEvent) bool {
+		return strings.HasPrefix(in.AgentOperationID, externalGameOperationPrefix)
+	}); idx >= 0 {
+		in := snap.PendingPlayerInputs[idx]
+		return &interactive.TurnInterruptedEvent{ID: in.ID + "-interrupted", PlayerInputID: in.ID, UserMessage: in.Text, BranchID: branchID, Reason: "external_runtime_interrupted"}, nil
 	}
 	return nil, nil
 }
@@ -790,7 +787,9 @@ func (turn *ExternalTurn) runHistoryPreparation(ctx context.Context, prep extern
 	prep.AddUsage = func(u *agentschema.TokenUsage) { usageErr = turn.recordUsage(u) }
 	prepare := turn.config.PrepareHistory
 	if prepare == nil {
-		prepare = func(ctx context.Context, p external.HistoryPreparation) (external.Input, error) { return p.Prepare(ctx) }
+		prepare = func(ctx context.Context, p external.HistoryPreparation) (external.Input, error) {
+			return p.Prepare(ctx)
+		}
 	}
 	input, err := prepare(ctx, prep)
 	if err == nil {
@@ -804,9 +803,9 @@ func (turn *ExternalTurn) send(ev agentrun.Event) {
 		return
 	}
 	if src, ok := ev.Data.(map[string]any); ok {
-		data := make(map[string]any, len(src)+3)
-		for k, v := range src {
-			data[k] = v
+		data := maps.Clone(src)
+		if data == nil {
+			data = map[string]any{}
 		}
 		data["run_id"], data["operation_id"], data["cycle"] = string(turn.identity.OperationID), string(turn.identity.OperationID), turn.identity.Cycle
 		ev.Data = data
@@ -831,9 +830,7 @@ func (turn *ExternalTurn) recordUsage(usage *agentschema.TokenUsage) error {
 	if usage == nil {
 		return nil
 	}
-	disp := external.UsageDisplay(usage)
-	disp.RunID, disp.AgentKind = string(turn.identity.OperationID), config.AgentKindInteractiveStory
-	return turn.config.Conversation.AppendDisplayEvent(disp)
+	return turn.appendRuntimeDisplay(external.UsageDisplay(usage))
 }
 
 func gameRuntimeBoundary(snap interactive.Snapshot) string {
