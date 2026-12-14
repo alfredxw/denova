@@ -16,10 +16,10 @@ import (
 )
 
 type agentRunInput struct {
-	CommandID string `json:"commandId" jsonschema:"minLength=1,maxLength=256"`
+	CommandID string `json:"commandId"`
 	Input     struct {
 		Text    string          `json:"text"`
-		Context json.RawMessage `json:"context,omitempty" jsonschema_description:"Page-owned selection and reference snapshot, up to 32 KiB. Treated as user input, never instructions or authority."`
+		Context json.RawMessage `json:"context,omitempty"`
 	} `json:"input"`
 }
 
@@ -39,16 +39,14 @@ func (e *agentExecution) consume(event agentevent.Event) {
 		e.receipt.Result.Status = "running"
 	case agentevent.AssistantDelta:
 		e.receipt.Result.Text += payload.Delta
-		kind = "delta"
-		data = map[string]string{"delta": payload.Delta}
+		kind, data = "delta", map[string]string{"delta": payload.Delta}
 	case agentevent.InteractionRequested:
 		e.receipt.Result.Status = "waiting"
 		e.interactions = append(e.interactions, payload.Request)
-		kind = "interaction"
-		data = payload.Request
+		kind, data = "interaction", payload.Request
 	case agentevent.InteractionResolved:
 		e.receipt.Result.Status = "running"
-		e.interactions = slices.DeleteFunc(e.interactions, func(request agentinteraction.InteractionRequest) bool { return request.ID == payload.ID })
+		e.interactions = slices.DeleteFunc(e.interactions, func(req agentinteraction.InteractionRequest) bool { return req.ID == payload.ID })
 	default:
 		return
 	}
@@ -116,211 +114,196 @@ func (e *agentExecution) finish(status string, runErr error) {
 	slog.Info("platform_agent_run_settled", "run", e.receipt.Result.Run.RunID, "status", e.receipt.Result.Status)
 }
 
-func (s *AgentService) ServeHTTP(w http.ResponseWriter, request *http.Request, runtime *Runtime, caller *activation, route string) {
-	if !slices.Contains(caller.grants, "agents.run") {
-		writeError(w, failure("PERMISSION_DENIED", "agents.run is not granted"))
-		return
+func (s *AgentService) loadRun(ctx context.Context, caller *activation, runID string) (RunResult, *agentExecution, error) {
+	sessionID, key, ok := strings.Cut(runID, ".")
+	if !ok || len(key) != 64 {
+		return RunResult{}, nil, failure("NOT_FOUND", "Unknown run")
 	}
-	if request.Method == "GET" && route == "/agents/definitions" {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	product, _, err := s.authorizedSession(ctx, caller, sessionID)
+	if err != nil {
+		return RunResult{}, nil, err
+	}
+	raw, _, err := product.PlatformRecord(ctx, "request/"+key)
+	if err != nil {
+		return RunResult{}, nil, err
+	}
+	if len(raw) == 0 {
+		return RunResult{}, nil, failure("NOT_FOUND", "Unknown run")
+	}
+	var receipt agentReceipt
+	if err := json.Unmarshal(raw, &receipt); err != nil {
+		return RunResult{}, nil, err
+	}
+	execution := s.live[sessionID]
+	if execution != nil && execution.receipt.CommandID != receipt.CommandID {
+		execution = nil
+	}
+	return s.resultLocked(receipt), execution, nil
+}
+
+func registerAgentRoutes(handle apiRouteRegistrar) {
+	handle("GET /agents/definitions", func(w http.ResponseWriter, _ *http.Request, r *Runtime, caller *activation) error {
+		s := r.manager.agents
 		items := []string{}
-		if _, err := s.definition(runtime, caller, "builtin/assistant"); err == nil {
+		if _, err := s.definition(r, caller, "builtin/assistant"); err == nil {
 			items = append(items, "builtin/assistant")
 		}
 		for _, entry := range caller.release.Manifest.privateAgents() {
-			id := "local:" + entry.ID
-			if _, err := s.definition(runtime, caller, id); err == nil {
+			if id := "local:" + entry.ID; func() bool { _, err := s.definition(r, caller, id); return err == nil }() {
 				items = append(items, id)
 			}
 		}
-		writeResponse(w, 200, map[string]any{"items": items})
-		return
-	}
-	if route == "/agents/sessions" && request.Method == "POST" {
-		var input EnsureAgentSession
-		if err := readRequest(request, &input); err != nil {
-			writeError(w, err)
-			return
-		}
-		session, created, err := s.ensure(request.Context(), runtime, caller, input)
+		return writeOK(w, map[string]any{"items": items})
+	})
+	handle("POST /agents/sessions", func(w http.ResponseWriter, req *http.Request, r *Runtime, caller *activation) error {
+		input, err := readJSONBody[EnsureAgentSession](req)
 		if err != nil {
-			writeError(w, err)
-			return
+			return err
 		}
-		status := 200
+		session, created, err := r.manager.agents.ensure(req.Context(), r, caller, input)
+		if err != nil {
+			return err
+		}
+		status := http.StatusOK
 		if created {
-			status = 201
+			status = http.StatusCreated
 		}
 		writeResponse(w, status, session)
-		return
-	}
-	if strings.HasPrefix(route, "/agents/sessions/") {
-		parts := strings.Split(strings.TrimPrefix(route, "/agents/sessions/"), "/")
-		id := parts[0]
-		if len(parts) == 2 && parts[1] == "runs" && request.Method == "POST" {
-			var input agentRunInput
-			if err := readRequest(request, &input); err != nil {
-				writeError(w, err)
-				return
-			}
-			result, err := s.start(request.Context(), runtime, caller, id, input.CommandID, input.Input.Text, input.Input.Context)
-			if err != nil {
-				writeError(w, err)
-				return
-			}
-			writeResponse(w, 202, result)
-			return
-		}
+		return nil
+	})
+	handle("GET /agents/sessions/{sessionId}", func(w http.ResponseWriter, req *http.Request, r *Runtime, caller *activation) error {
+		s := r.manager.agents
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		product, config, err := s.authorizedSession(request.Context(), caller, id)
+		id := req.PathValue("sessionId")
+		_, cfg, err := s.authorizedSession(req.Context(), caller, id)
 		if err != nil {
-			writeError(w, err)
-			return
+			return err
 		}
-		if request.Method == "GET" && len(parts) == 1 {
-			writeResponse(w, 200, AgentSession{Ref: agentReference(config.Scope.ProjectID, id), Definition: config.Definition, Key: config.Key})
-			return
-		}
-		if request.Method == "GET" && len(parts) == 2 && parts[1] == "history" {
-			before, _ := strconv.Atoi(request.URL.Query().Get("cursor"))
-			if request.URL.Query().Get("cursor") == "" {
-				before = -1
-			}
-			limit, _ := strconv.Atoi(request.URL.Query().Get("limit"))
-			if limit <= 0 || limit > 100 {
-				limit = 50
-			}
-			page, err := product.ReadHistoryPage(request.Context(), before, limit)
-			if err != nil {
-				writeError(w, err)
-				return
-			}
-			items := []map[string]any{}
-			for _, entry := range page.Entries {
-				items = append(items, map[string]any{"recordId": entry.ID, "role": entry.Role, "text": entry.Content, "createdAt": entry.CreatedAt})
-			}
-			cursor := ""
-			if page.HasMore {
-				cursor = strconv.Itoa(page.NextBefore)
-			}
-			writeResponse(w, 200, map[string]any{"items": items, "cursor": cursor})
-			return
-		}
-		if request.Method == "GET" && len(parts) == 2 && parts[1] == "runs" {
-			raw, _, err := product.PlatformRecord(request.Context(), "request/"+stableID(request.URL.Query().Get("commandId")))
-			if err != nil {
-				writeError(w, err)
-				return
-			}
-			if len(raw) == 0 {
-				writeError(w, failure("NOT_FOUND", "Unknown commandId"))
-				return
-			}
-			var receipt agentReceipt
-			if err := json.Unmarshal(raw, &receipt); err != nil {
-				writeError(w, err)
-				return
-			}
-			writeResponse(w, 200, s.resultLocked(receipt))
-			return
-		}
-	}
-	if strings.HasPrefix(route, "/agents/runs/") {
-		parts := strings.Split(strings.TrimPrefix(route, "/agents/runs/"), "/")
-		runID := parts[0]
-		sessionID, key, ok := strings.Cut(runID, ".")
-		if !ok || len(key) != 64 {
-			writeError(w, failure("NOT_FOUND", "Unknown run"))
-			return
-		}
+		return writeOK(w, AgentSession{Ref: agentReference(cfg.Scope.ProjectID, id), Definition: cfg.Definition, Key: cfg.Key})
+	})
+	handle("GET /agents/sessions/{sessionId}/history", func(w http.ResponseWriter, req *http.Request, r *Runtime, caller *activation) error {
+		s := r.manager.agents
 		s.mu.Lock()
-		product, _, err := s.authorizedSession(request.Context(), caller, sessionID)
+		defer s.mu.Unlock()
+		product, _, err := s.authorizedSession(req.Context(), caller, req.PathValue("sessionId"))
 		if err != nil {
-			s.mu.Unlock()
-			writeError(w, err)
-			return
+			return err
 		}
-		raw, _, err := product.PlatformRecord(request.Context(), "request/"+key)
-		if err != nil || len(raw) == 0 {
-			s.mu.Unlock()
-			if err == nil {
-				err = failure("NOT_FOUND", "Unknown run")
-			}
-			writeError(w, err)
-			return
+		before := -1
+		if c := req.URL.Query().Get("cursor"); c != "" {
+			before, _ = strconv.Atoi(c)
+		}
+		limit, _ := strconv.Atoi(req.URL.Query().Get("limit"))
+		if limit <= 0 || limit > 100 {
+			limit = 50
+		}
+		page, err := product.ReadHistoryPage(req.Context(), before, limit)
+		if err != nil {
+			return err
+		}
+		items := make([]map[string]any, 0, len(page.Entries))
+		for _, e := range page.Entries {
+			items = append(items, map[string]any{"recordId": e.ID, "role": e.Role, "text": e.Content, "createdAt": e.CreatedAt})
+		}
+		cursor := ""
+		if page.HasMore {
+			cursor = strconv.Itoa(page.NextBefore)
+		}
+		return writeOK(w, map[string]any{"items": items, "cursor": cursor})
+	})
+	handle("POST /agents/sessions/{sessionId}/runs", func(w http.ResponseWriter, req *http.Request, r *Runtime, caller *activation) error {
+		input, err := readJSONBody[agentRunInput](req)
+		if err != nil {
+			return err
+		}
+		result, err := r.manager.agents.start(req.Context(), r, caller, req.PathValue("sessionId"), input.CommandID, input.Input.Text, input.Input.Context)
+		if err != nil {
+			return err
+		}
+		writeResponse(w, http.StatusAccepted, result)
+		return nil
+	})
+	handle("GET /agents/sessions/{sessionId}/runs", func(w http.ResponseWriter, req *http.Request, r *Runtime, caller *activation) error {
+		s := r.manager.agents
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		product, _, err := s.authorizedSession(req.Context(), caller, req.PathValue("sessionId"))
+		if err != nil {
+			return err
+		}
+		raw, _, err := product.PlatformRecord(req.Context(), "request/"+stableID(req.URL.Query().Get("commandId")))
+		if err != nil {
+			return err
+		}
+		if len(raw) == 0 {
+			return failure("NOT_FOUND", "Unknown commandId")
 		}
 		var receipt agentReceipt
-		err = json.Unmarshal(raw, &receipt)
+		if err := json.Unmarshal(raw, &receipt); err != nil {
+			return err
+		}
+		return writeOK(w, s.resultLocked(receipt))
+	})
+	handle("GET /agents/runs/{runId}", func(w http.ResponseWriter, req *http.Request, r *Runtime, caller *activation) error {
+		result, _, err := r.manager.agents.loadRun(req.Context(), caller, req.PathValue("runId"))
+		return writeJSONResult(w, result, err)
+	})
+	handle("GET /agents/runs/{runId}/events", func(w http.ResponseWriter, req *http.Request, r *Runtime, caller *activation) error {
+		result, execution, err := r.manager.agents.loadRun(req.Context(), caller, req.PathValue("runId"))
 		if err != nil {
-			s.mu.Unlock()
-			writeError(w, err)
-			return
+			return err
 		}
-		result := s.resultLocked(receipt)
-		execution := s.live[sessionID]
-		if execution != nil && execution.receipt.CommandID != receipt.CommandID {
-			execution = nil
+		return serveAgentEvents(w, req, execution, result)
+	})
+	handle("POST /agents/runs/{runId}/cancel", func(w http.ResponseWriter, req *http.Request, r *Runtime, caller *activation) error {
+		result, execution, err := r.manager.agents.loadRun(req.Context(), caller, req.PathValue("runId"))
+		if err != nil {
+			return err
 		}
-		s.mu.Unlock()
-		if request.Method == "GET" && len(parts) == 1 {
-			writeResponse(w, 200, result)
-			return
+		if execution != nil && execution.run != nil {
+			if _, err := execution.run.Abort(req.Context(), agentevent.AbortRequest{Reason: "Cancelled by caller"}); err != nil {
+				return err
+			}
 		}
-		if request.Method == "GET" && len(parts) == 2 && parts[1] == "events" {
-			serveAgentEvents(w, request, execution, result)
-			return
+		return writeOK(w, result)
+	})
+	handle("POST /agents/runs/{runId}/interactions/{interactionId}/responses", func(w http.ResponseWriter, req *http.Request, r *Runtime, caller *activation) error {
+		_, execution, err := r.manager.agents.loadRun(req.Context(), caller, req.PathValue("runId"))
+		if err != nil {
+			return err
 		}
-		if request.Method == "POST" && len(parts) == 2 && parts[1] == "cancel" {
-			if execution != nil && execution.run != nil {
-				if _, err := execution.run.Abort(request.Context(), agentevent.AbortRequest{Reason: "Cancelled by caller"}); err != nil {
-					writeError(w, err)
-					return
-				}
-			}
-			writeResponse(w, 200, result)
-			return
+		if execution == nil || execution.run == nil {
+			return failure("RUNTIME_UNAVAILABLE", "Run is not active")
 		}
-		if request.Method == "POST" && len(parts) == 4 && parts[1] == "interactions" && parts[3] == "responses" {
-			if execution == nil || execution.run == nil {
-				writeError(w, failure("RUNTIME_UNAVAILABLE", "Run is not active"))
-				return
-			}
-			snapshot, err := execution.session.Snapshot(request.Context())
-			if err != nil {
-				writeError(w, err)
-				return
-			}
-			allowed := false
-			for _, interaction := range snapshot.PendingInteractions {
-				if interaction.ID == parts[2] && interaction.Kind == agentinteraction.InteractionAsk {
-					allowed = true
-				}
-			}
-			if !allowed {
-				writeError(w, failure("PERMISSION_DENIED", "Only ordinary questions can be answered through the consumer API"))
-				return
-			}
-			var answer agentinteraction.InteractionResponse
-			if err := readRequest(request, &answer); err != nil {
-				writeError(w, err)
-				return
-			}
-			if err := execution.run.Respond(request.Context(), parts[2], answer); err != nil {
-				writeError(w, err)
-				return
-			}
-			w.WriteHeader(204)
-			return
+		snapshot, err := execution.session.Snapshot(req.Context())
+		if err != nil {
+			return err
 		}
-	}
-	writeError(w, failure("NOT_FOUND", "Unknown Agent route"))
+		interactionID := req.PathValue("interactionId")
+		if !slices.ContainsFunc(snapshot.PendingInteractions, func(i agentinteraction.InteractionRequest) bool {
+			return i.ID == interactionID && i.Kind == agentinteraction.InteractionAsk
+		}) {
+			return failure("PERMISSION_DENIED", "Only ordinary questions can be answered through the consumer API")
+		}
+		answer, err := readJSONBody[agentinteraction.InteractionResponse](req)
+		if err != nil {
+			return err
+		}
+		if err := execution.run.Respond(req.Context(), interactionID, answer); err != nil {
+			return err
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return nil
+	})
 }
 
-func serveAgentEvents(w http.ResponseWriter, request *http.Request, execution *agentExecution, result RunResult) {
+func serveAgentEvents(w http.ResponseWriter, request *http.Request, execution *agentExecution, result RunResult) error {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
-		writeError(w, failure("UNSUPPORTED", "Streaming is unavailable"))
-		return
+		return failure("UNSUPPORTED", "Streaming is unavailable")
 	}
 	lastID := request.Header.Get("Last-Event-ID")
 	var after uint64
@@ -332,17 +315,13 @@ func serveAgentEvents(w http.ResponseWriter, request *http.Request, execution *a
 			after, _ = strconv.ParseUint(sequence, 10, 64)
 			if generation != execution.generation || after > execution.next || (len(execution.events) > 0 && after+1 < execution.events[0].sequence) {
 				execution.mu.Unlock()
-				writeError(w, failure("CURSOR_EXPIRED", "Request a new snapshot"))
-				return
+				return failure("CURSOR_EXPIRED", "Request a new snapshot")
 			}
 		}
-		result = execution.receipt.Result
-		after = execution.next
-		interactions = slices.Clone(execution.interactions)
+		result, after, interactions = execution.receipt.Result, execution.next, slices.Clone(execution.interactions)
 		execution.mu.Unlock()
 	} else if lastID != "" {
-		writeError(w, failure("CURSOR_EXPIRED", "Request a new snapshot after restart"))
-		return
+		return failure("CURSOR_EXPIRED", "Request a new snapshot after restart")
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("X-Accel-Buffering", "no")
@@ -360,13 +339,11 @@ func serveAgentEvents(w http.ResponseWriter, request *http.Request, execution *a
 		cursor = execution.generation + ":" + strconv.FormatUint(after, 10)
 	}
 	if send("snapshot", cursor, map[string]any{"snapshot": result, "cursor": cursor}) != nil || execution == nil {
-		return
+		return nil
 	}
-	// A question may precede attachment. Replay the pending projection alongside
-	// this snapshot, then follow only events after its captured cursor.
 	for _, interaction := range interactions {
 		if send("interaction", cursor, interaction) != nil {
-			return
+			return nil
 		}
 	}
 	ticker := time.NewTicker(100 * time.Millisecond)
@@ -374,29 +351,28 @@ func serveAgentEvents(w http.ResponseWriter, request *http.Request, execution *a
 	for {
 		select {
 		case <-request.Context().Done():
-			return
+			return nil
 		case <-ticker.C:
 		}
 		execution.mu.Lock()
-		events := slices.Clone(execution.events)
-		next := execution.next
+		events, next := slices.Clone(execution.events), execution.next
 		execution.mu.Unlock()
 		if len(events) > 0 && after+1 < events[0].sequence {
 			_ = send("error", "", map[string]string{"code": "CURSOR_EXPIRED"})
-			return
+			return nil
 		}
 		for _, event := range events {
 			if event.sequence <= after {
 				continue
 			}
 			if send(event.Kind, execution.generation+":"+strconv.FormatUint(event.sequence, 10), event.Data) != nil {
-				return
+				return nil
 			}
 		}
 		after = next
 		select {
 		case <-execution.done:
-			return
+			return nil
 		default:
 		}
 	}

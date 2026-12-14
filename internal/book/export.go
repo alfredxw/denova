@@ -8,51 +8,37 @@ import (
 	"unicode"
 )
 
-// ErrNoExportableChapters indicates that a book or selected export scope has no non-empty chapters to export.
-var ErrNoExportableChapters = errors.New("no non-empty chapters to export")
+var (
+	ErrNoExportableChapters = errors.New("no non-empty chapters to export")
+	ErrInvalidExportScope   = errors.New("invalid export scope")
+	ErrExportScopeNotFound  = errors.New("export scope target not found")
+)
 
-// ErrInvalidExportScope indicates that export scope parameters are malformed, conflicting, out of bounds, or out of order.
-var ErrInvalidExportScope = errors.New("invalid export scope")
-
-// ErrExportScopeNotFound indicates that the requested manuscript node does not exist in the book outline.
-var ErrExportScopeNotFound = errors.New("export scope target not found")
-
-// TextExportScope restricts a plain-text export to either the whole book (zero value),
-// a single manuscript node (Target), or an inclusive reading-order range between two
-// manuscript nodes (From and To). Paths are canonical forward-slash relative paths under chapters/.
 type TextExportScope struct {
 	Target string
 	From   string
 	To     string
 }
 
-// IsScoped reports whether the scope narrows the export below the full manuscript.
 func (scope TextExportScope) IsScoped() bool {
-	target := strings.TrimSpace(scope.Target)
-	if target != "" {
-		cleaned := filepath.ToSlash(filepath.Clean(filepath.FromSlash(target)))
-		if cleaned != "chapters" {
+	if target := strings.TrimSpace(scope.Target); target != "" {
+		if filepath.ToSlash(filepath.Clean(filepath.FromSlash(target))) != "chapters" {
 			return true
 		}
 	}
 	return strings.TrimSpace(scope.From) != "" || strings.TrimSpace(scope.To) != ""
 }
 
-// TextExport is the assembled plain-text reading export for a book workspace.
 type TextExport struct {
 	Content      string
 	ChapterCount int
-	// ScopeTitles holds resolved display titles for the selected export scope:
-	// empty for a full book, [node] for a single node, or [from, to] for a multi-node range.
-	ScopeTitles []string
+	ScopeTitles  []string
 }
 
-// ExportText assembles all non-empty chapters into a single plain-text manuscript.
 func (s *Service) ExportText(meta BookMeta) (TextExport, error) {
 	return s.ExportTextWithScope(meta, TextExportScope{})
 }
 
-// ExportTextWithScope assembles non-empty chapters matching scope in manuscript directory order.
 func (s *Service) ExportTextWithScope(meta BookMeta, scope TextExportScope) (TextExport, error) {
 	summary, err := s.Summary()
 	if err != nil {
@@ -62,42 +48,41 @@ func (s *Service) ExportTextWithScope(meta BookMeta, scope TextExportScope) (Tex
 	if err != nil {
 		return TextExport{}, err
 	}
-
 	title := firstNonEmptyText(meta.Title, summary.Title, filepath.Base(s.workspace))
 	author := firstNonEmptyText(meta.Author, summary.Author)
 	blocks := make([]string, 0, len(chapters)*2+1)
-	headerLines := []string{}
+	var header []string
 	if title != "" {
-		headerLines = append(headerLines, title)
+		header = append(header, title)
 	}
 	if author != "" {
-		headerLines = append(headerLines, "作者: "+author)
+		header = append(header, "作者: "+author)
 	}
-	if len(headerLines) > 0 {
-		blocks = append(blocks, strings.Join(headerLines, "\n"))
+	if len(header) > 0 {
+		blocks = append(blocks, strings.Join(header, "\n"))
 	}
 
-	lastAncestors := []ManuscriptNode{}
+	var lastAncestors []ManuscriptNode
 	chapterCount := 0
-	for _, chapter := range chapters {
-		if chapter.Words == 0 {
+	for _, ch := range chapters {
+		if ch.Words == 0 {
 			continue
 		}
-		content, err := s.ReadFile(chapter.Path)
+		content, err := s.ReadFile(ch.Path)
 		if err != nil {
 			return TextExport{}, err
 		}
-		body := exportChapterBody(content, chapter.DisplayTitle)
+		body := exportChapterBody(content, ch.DisplayTitle)
 		if strings.TrimSpace(body) == "" {
 			continue
 		}
-		for i, ancestor := range chapter.Ancestors {
-			if i >= len(lastAncestors) || lastAncestors[i].Path != ancestor.Path {
-				blocks = append(blocks, ancestor.Title)
+		for i, anc := range ch.Ancestors {
+			if i >= len(lastAncestors) || lastAncestors[i].Path != anc.Path {
+				blocks = append(blocks, anc.Title)
 			}
 		}
-		lastAncestors = chapter.Ancestors
-		blocks = append(blocks, chapter.DisplayTitle, body)
+		lastAncestors = ch.Ancestors
+		blocks = append(blocks, ch.DisplayTitle, body)
 		chapterCount++
 	}
 	if chapterCount == 0 {
@@ -111,21 +96,12 @@ func (s *Service) ExportTextWithScope(meta BookMeta, scope TextExportScope) (Tex
 }
 
 type manuscriptNodeSpan struct {
-	node  ManuscriptNode
-	entry int
-	exit  int
+	node        ManuscriptNode
+	entry, exit int
 }
 
-func filterChaptersForExportScope(
-	workspace string,
-	manuscript []ManuscriptNode,
-	chapters []ChapterSummary,
-	scope TextExportScope,
-) ([]ChapterSummary, []string, error) {
-	target := strings.TrimSpace(scope.Target)
-	from := strings.TrimSpace(scope.From)
-	to := strings.TrimSpace(scope.To)
-
+func filterChaptersForExportScope(workspace string, manuscript []ManuscriptNode, chapters []ChapterSummary, scope TextExportScope) ([]ChapterSummary, []string, error) {
+	target, from, to := strings.TrimSpace(scope.Target), strings.TrimSpace(scope.From), strings.TrimSpace(scope.To)
 	if target != "" && (from != "" || to != "") {
 		return nil, nil, fmt.Errorf("%w: target cannot be combined with from/to", ErrInvalidExportScope)
 	}
@@ -136,24 +112,36 @@ func filterChaptersForExportScope(
 		return chapters, nil, nil
 	}
 
-	spans := indexManuscriptSpans(manuscript)
+	spans := map[string]manuscriptNodeSpan{}
+	seq := 0
+	var visit func([]ManuscriptNode)
+	visit = func(items []ManuscriptNode) {
+		for _, item := range items {
+			seq++
+			entry := seq
+			if len(item.Children) > 0 {
+				visit(item.Children)
+			}
+			spans[item.Path] = manuscriptNodeSpan{node: item, entry: entry, exit: seq}
+		}
+	}
+	visit(manuscript)
+
 	var minEntry, maxExit int
 	var scopeTitles []string
-
 	if target != "" {
-		cleanTarget, err := validateExportScopePath(workspace, target, true)
+		clean, err := validateExportScopePath(workspace, target, true)
 		if err != nil {
 			return nil, nil, err
 		}
-		if cleanTarget == "chapters" {
+		if clean == "chapters" {
 			return chapters, nil, nil
 		}
-		span, ok := spans[cleanTarget]
+		span, ok := spans[clean]
 		if !ok {
-			return nil, nil, fmt.Errorf("%w: %s", ErrExportScopeNotFound, cleanTarget)
+			return nil, nil, fmt.Errorf("%w: %s", ErrExportScopeNotFound, clean)
 		}
-		minEntry, maxExit = span.entry, span.exit
-		scopeTitles = []string{span.node.Title}
+		minEntry, maxExit, scopeTitles = span.entry, span.exit, []string{span.node.Title}
 	} else {
 		cleanFrom, err := validateExportScopePath(workspace, from, false)
 		if err != nil {
@@ -172,7 +160,7 @@ func filterChaptersForExportScope(
 			return nil, nil, fmt.Errorf("%w: %s", ErrExportScopeNotFound, cleanTo)
 		}
 		if cleanFrom != cleanTo {
-			if spanContains(fromSpan, toSpan) || spanContains(toSpan, fromSpan) {
+			if (fromSpan.entry <= toSpan.entry && toSpan.exit <= fromSpan.exit) || (toSpan.entry <= fromSpan.entry && fromSpan.exit <= toSpan.exit) {
 				return nil, nil, fmt.Errorf("%w: range endpoints cannot overlap hierarchically", ErrInvalidExportScope)
 			}
 			if fromSpan.entry > toSpan.entry {
@@ -186,13 +174,9 @@ func filterChaptersForExportScope(
 	}
 
 	selected := make([]ChapterSummary, 0, len(chapters))
-	for _, chapter := range chapters {
-		span, ok := spans[chapter.Path]
-		if !ok {
-			continue
-		}
-		if span.entry >= minEntry && span.entry <= maxExit {
-			selected = append(selected, chapter)
+	for _, ch := range chapters {
+		if span, ok := spans[ch.Path]; ok && span.entry >= minEntry && span.entry <= maxExit {
+			selected = append(selected, ch)
 		}
 	}
 	return selected, scopeTitles, nil
@@ -215,36 +199,8 @@ func validateExportScopePath(workspace, raw string, allowRoot bool) (string, err
 	return clean, nil
 }
 
-func indexManuscriptSpans(nodes []ManuscriptNode) map[string]manuscriptNodeSpan {
-	spans := make(map[string]manuscriptNodeSpan)
-	seq := 0
-	var visit func(items []ManuscriptNode)
-	visit = func(items []ManuscriptNode) {
-		for _, item := range items {
-			seq++
-			entry := seq
-			if len(item.Children) > 0 {
-				visit(item.Children)
-			}
-			spans[item.Path] = manuscriptNodeSpan{
-				node:  item,
-				entry: entry,
-				exit:  seq,
-			}
-		}
-	}
-	visit(nodes)
-	return spans
-}
-
-func spanContains(outer, inner manuscriptNodeSpan) bool {
-	return outer.entry <= inner.entry && inner.exit <= outer.exit
-}
-
 func exportChapterBody(content, displayTitle string) string {
-	content = strings.ReplaceAll(content, "\r\n", "\n")
-	content = strings.ReplaceAll(content, "\r", "\n")
-	content = strings.TrimPrefix(content, "\ufeff")
+	content = strings.TrimPrefix(strings.ReplaceAll(strings.ReplaceAll(content, "\r\n", "\n"), "\r", "\n"), "\ufeff")
 	lines := strings.Split(content, "\n")
 	for i, line := range lines {
 		if strings.TrimSpace(line) == "" {
@@ -259,32 +215,24 @@ func exportChapterBody(content, displayTitle string) string {
 }
 
 func sameExportTitle(line, title string) bool {
-	left := normalizeExportTitle(line)
-	right := normalizeExportTitle(title)
-	return left != "" && left == right
+	l, r := normalizeExportTitle(line), normalizeExportTitle(title)
+	return l != "" && l == r
 }
 
 func normalizeExportTitle(value string) string {
-	value = strings.TrimSpace(value)
-	value = strings.Trim(value, "# \t")
-	value = strings.TrimSpace(value)
+	value = strings.TrimSpace(strings.Trim(strings.TrimSpace(value), "# \t"))
 	var b strings.Builder
 	for _, r := range value {
-		if unicode.IsSpace(r) || isExportTitlePunctuation(r) {
-			continue
+		if !unicode.IsSpace(r) && !strings.ContainsRune("#*_`~[]()（）【】《》<>:：-—_、，,.．。", r) {
+			b.WriteRune(unicode.ToLower(r))
 		}
-		b.WriteRune(unicode.ToLower(r))
 	}
 	return b.String()
 }
 
-func isExportTitlePunctuation(r rune) bool {
-	return strings.ContainsRune("#*_`~[]()（）【】《》<>:：-—_、，,.．。", r)
-}
-
 func firstNonEmptyText(values ...string) string {
-	for _, value := range values {
-		if trimmed := strings.TrimSpace(value); trimmed != "" {
+	for _, v := range values {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
 			return trimmed
 		}
 	}

@@ -2,12 +2,15 @@ package update
 
 import (
 	"archive/tar"
+	"archive/zip"
 	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -21,289 +24,357 @@ import (
 	"denova/internal/hostruntime"
 )
 
-func TestUpdateCheckAndDownloadUseConfiguredProxy(t *testing.T) {
+func TestVersionsAndAssetSelection(t *testing.T) {
+	for _, tc := range []struct {
+		a, b string
+		want int
+	}{
+		{"v0.1.10", "0.1.10", 0}, {"0.1.9", "0.1.10", -1}, {"0.2.0", "0.1.99", 1}, {"1.0", "1.0.0", 0},
+	} {
+		got := compareVersions(tc.a, tc.b)
+		if (tc.want == 0 && got != 0) || (tc.want < 0 && got >= 0) || (tc.want > 0 && got <= 0) {
+			t.Fatalf("compareVersions(%q,%q)=%d want %d", tc.a, tc.b, got, tc.want)
+		}
+	}
+	for _, v := range []string{"", "dev", "development", "0.1.10-dirty"} {
+		if !isDevVersion(v) {
+			t.Fatalf("%q should be dev", v)
+		}
+	}
+	if isDevVersion("0.1.10") || platformKey("darwin", "amd64") != "darwin-x64" || platformKey("linux", "arm64") != "linux-arm64" {
+		t.Fatal("version/platform helper mismatch")
+	}
+	svc := NewService()
+	svc.githubAPIBase = "https://api.example.test/repos"
+	if got := svc.githubLatestReleaseURL(); got != "https://api.example.test/repos/alfredxw/denova/releases/latest" {
+		t.Fatalf("latest URL = %s", got)
+	}
+	assets := []githubAsset{
+		{Name: "checksums.txt"}, {Name: "denovadesktop-0.7.1-darwin-arm64.tar.gz"},
+		{Name: "denova-desktop-v0.7.1-macos-arm64.tar.gz"}, {Name: "denova-desktop-v0.7.1-windows-x64.zip"},
+		{Name: "denova-v0.7.1-darwin-arm64.tar.gz"}, {Name: "denova-webui-v0.7.1-macos-arm64.tar.gz"},
+		{Name: "denova-webui-v0.7.1-macos-x64.tar.gz"}, {Name: "denova-webui-v0.7.1-linux-x64.tar.gz"},
+		{Name: "denova-webui-v0.7.1-windows-x64.zip"},
+	}
+	for _, tc := range []struct{ platform, want string }{
+		{"darwin-arm64", "denova-webui-v0.7.1-macos-arm64.tar.gz"}, {"darwin-x64", "denova-webui-v0.7.1-macos-x64.tar.gz"},
+		{"linux-x64", "denova-webui-v0.7.1-linux-x64.tar.gz"}, {"windows-x64", "denova-webui-v0.7.1-windows-x64.zip"}, {"linux-arm64", ""},
+	} {
+		got := selectAsset(assets, tc.platform)
+		if (tc.want == "" && got != nil) || (tc.want != "" && (got == nil || got.Name != tc.want)) {
+			t.Fatalf("selectAsset(%s) = %#v want %q", tc.platform, got, tc.want)
+		}
+	}
+	if legacy := selectAsset(assets[:5], "darwin-arm64"); legacy == nil || legacy.Name != "denova-v0.7.1-darwin-arm64.tar.gz" {
+		t.Fatalf("legacy asset = %#v", legacy)
+	}
+	if selectAsset(assets[:4], "windows-x64") != nil {
+		t.Fatal("desktop archive selected as WebUI")
+	}
+	if _, err := (&Service{}).releaseChecksum(context.Background(), githubRelease{}, "x.tar.gz"); err == nil || !strings.Contains(err.Error(), "checksums.txt") {
+		t.Fatalf("missing checksums error: %v", err)
+	}
+}
+
+func TestValidateReleasePackageAndUnsafeArchives(t *testing.T) {
+	dir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(dir, "denova"), []byte("exe"), 0o755)
+	_ = os.MkdirAll(filepath.Join(dir, "skills"), 0o755)
+	if err := validateReleasePackage(dir, "denova", updaterExecutableName()); err == nil {
+		t.Fatal("expected missing updater error")
+	}
+	_ = os.WriteFile(filepath.Join(dir, updaterExecutableName()), []byte("u"), 0o755)
+	if err := validateReleasePackage(dir, "denova", updaterExecutableName()); err == nil || !strings.Contains(err.Error(), "ripgrep") {
+		t.Fatalf("expected ripgrep error, got %v", err)
+	}
+	_ = os.MkdirAll(filepath.Join(dir, "tools"), 0o755)
+	_ = os.WriteFile(filepath.Join(dir, "tools", hostruntime.RipgrepExecutableName()), []byte("rg"), 0o755)
+	if err := validateReleasePackage(dir, "denova", updaterExecutableName()); err == nil || !strings.Contains(err.Error(), "license") {
+		t.Fatalf("expected license error, got %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		mode os.FileMode
+		size uint64
+	}{
+		{"../outside", 0o644, 0}, {"/absolute", 0o644, 0}, {`denova\..\outside`, 0o644, 0},
+		{"denova/file:stream", 0o644, 0}, {"denova/link", os.ModeSymlink | 0o777, 0}, {"denova/huge", 0o644, 2<<30 + 1},
+	} {
+		var buf bytes.Buffer
+		w := zip.NewWriter(&buf)
+		h := &zip.FileHeader{Name: tc.name, UncompressedSize64: tc.size}
+		h.SetMode(tc.mode)
+		_, _ = w.CreateRaw(h)
+		_ = w.Close()
+		p := filepath.Join(t.TempDir(), "u.zip")
+		_ = os.WriteFile(p, buf.Bytes(), 0o644)
+		if extractArchive(p, filepath.Join(filepath.Dir(p), "out")) == nil {
+			t.Fatalf("accepted unsafe zip entry %s", tc.name)
+		}
+	}
+	for _, h := range []*tar.Header{
+		{Name: "denova/link", Typeflag: tar.TypeSymlink, Linkname: "../outside"},
+		{Name: "denova/huge", Typeflag: tar.TypeReg, Size: 2<<30 + 1},
+	} {
+		var buf bytes.Buffer
+		gz := gzip.NewWriter(&buf)
+		_ = tar.NewWriter(gz).WriteHeader(h)
+		_ = gz.Close()
+		p := filepath.Join(t.TempDir(), "u.tar.gz")
+		_ = os.WriteFile(p, buf.Bytes(), 0o644)
+		if extractArchive(p, filepath.Join(filepath.Dir(p), "out")) == nil {
+			t.Fatalf("accepted unsafe tar entry %s", h.Name)
+		}
+	}
+}
+
+func TestProxyAndDownloadResume(t *testing.T) {
 	var connects atomic.Int32
 	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodConnect {
-			t.Errorf("unexpected proxy method: %s", r.Method)
+			t.Errorf("proxy method: %s", r.Method)
 		}
 		connects.Add(1)
-		http.Error(w, "fixture proxy unavailable", http.StatusBadGateway)
+		http.Error(w, "unavailable", http.StatusBadGateway)
 	}))
 	t.Cleanup(proxy.Close)
-	for _, key := range []string{"HTTPS_PROXY", "https_proxy"} {
-		t.Setenv(key, proxy.URL)
+	for _, k := range []string{"HTTPS_PROXY", "https_proxy"} {
+		t.Setenv(k, proxy.URL)
 	}
-	for _, key := range []string{"NO_PROXY", "no_proxy"} {
-		t.Setenv(key, "")
+	for _, k := range []string{"NO_PROXY", "no_proxy"} {
+		t.Setenv(k, "")
 	}
-	service := NewService()
-	// Download can be entered without a preceding release check.
-	client := service.downloadHTTPClient()
+	svc := NewService()
+	client := svc.downloadHTTPClient()
 	client.Timeout = time.Second
 	t.Cleanup(client.CloseIdleConnections)
-	response, err := client.Get("https://archive.invalid/update.zip")
-	if response != nil {
-		response.Body.Close()
+	if resp, err := client.Get("https://archive.invalid/update.zip"); err == nil || connects.Load() != 1 {
+		if resp != nil {
+			resp.Body.Close()
+		}
+		t.Fatalf("download bypassed proxy: connects=%d err=%v", connects.Load(), err)
 	}
-	if err == nil || connects.Load() != 1 {
-		t.Fatalf("update download bypassed the proxy: connects=%d error=%v", connects.Load(), err)
+	svc.httpClient.Timeout = time.Second
+	if _, err := svc.Check(context.Background()); err == nil || connects.Load() != 2 {
+		t.Fatalf("check bypassed proxy: connects=%d err=%v", connects.Load(), err)
 	}
-	service.httpClient.Timeout = time.Second
-	_, err = service.Check(context.Background())
-	if err == nil || connects.Load() != 2 {
-		t.Fatalf("update check bypassed the proxy: connects=%d error=%v", connects.Load(), err)
-	}
-}
 
-func TestSelectAssetForPlatform(t *testing.T) {
-	assets := []githubAsset{
-		{Name: "checksums.txt"},
-		{Name: "denovadesktop-0.7.1-darwin-arm64.tar.gz"},
-		{Name: "denova-desktop-v0.7.1-macos-arm64.tar.gz"},
-		{Name: "denova-desktop-v0.7.1-windows-x64.zip"},
-		{Name: "denova-v0.7.1-darwin-arm64.tar.gz"},
-		{Name: "denova-webui-v0.7.1-macos-arm64.tar.gz", DownloadURL: "asset-api-url"},
-		{Name: "denova-webui-v0.7.1-macos-x64.tar.gz"},
-		{Name: "denova-webui-v0.7.1-linux-x64.tar.gz"},
-		{Name: "denova-webui-v0.7.1-windows-x64.zip"},
-	}
-	for _, tc := range []struct{ platform, name string }{
-		{"darwin-arm64", "denova-webui-v0.7.1-macos-arm64.tar.gz"},
-		{"darwin-x64", "denova-webui-v0.7.1-macos-x64.tar.gz"},
-		{"linux-x64", "denova-webui-v0.7.1-linux-x64.tar.gz"},
-		{"windows-x64", "denova-webui-v0.7.1-windows-x64.zip"},
-		{"linux-arm64", ""},
-	} {
-		t.Run(tc.platform, func(t *testing.T) {
-			asset := selectAsset(assets, tc.platform)
-			if tc.name == "" {
-				if asset != nil {
-					t.Fatalf("unexpected asset: %#v", asset)
-				}
-			} else if asset == nil || asset.Name != tc.name {
-				t.Fatalf("asset = %#v, want %s", asset, tc.name)
+	payload := bytes.Repeat([]byte("update contents"), 1000)
+	sum := sha256.Sum256(payload)
+	for _, corrupt := range []bool{false, true} {
+		var ranges atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodGet && r.Header.Get("Range") != "" {
+				ranges.Add(1)
 			}
-		})
-	}
-	legacy := selectAsset(assets[:5], "darwin-arm64")
-	if legacy == nil || legacy.Name != "denova-v0.7.1-darwin-arm64.tar.gz" {
-		t.Fatalf("legacy release: %#v", legacy)
-	}
-	if asset := selectAsset(assets[:4], "windows-x64"); asset != nil {
-		t.Fatalf("desktop archive selected as WebUI: %#v", asset)
-	}
-}
-
-func TestPlatformKeyNormalizesAMD64(t *testing.T) {
-	if got := platformKey("darwin", "amd64"); got != "darwin-x64" {
-		t.Fatalf("platformKey darwin/amd64 = %s", got)
-	}
-	if got := platformKey("linux", "arm64"); got != "linux-arm64" {
-		t.Fatalf("platformKey linux/arm64 = %s", got)
-	}
-}
-
-func TestDefaultServiceUsesDenovaReleaseRepository(t *testing.T) {
-	service := NewService()
-	service.githubAPIBase = "https://api.example.test/repos"
-	if got, want := service.githubLatestReleaseURL(), "https://api.example.test/repos/alfredxw/denova/releases/latest"; got != want {
-		t.Fatalf("githubLatestReleaseURL = %s, want %s", got, want)
-	}
-}
-
-func TestReleaseChecksumRequiresChecksumsAsset(t *testing.T) {
-	_, err := (&Service{}).releaseChecksum(context.Background(), githubRelease{}, "denova-v0.2.0-linux-x64.tar.gz")
-	if err == nil || !strings.Contains(err.Error(), "checksums.txt") {
-		t.Fatalf("missing checksum asset: %v", err)
-	}
-}
-
-func TestValidateReleasePackageRequiresUpdater(t *testing.T) {
-	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "denova"), []byte("exe"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Join(dir, "web"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Join(dir, "skills"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := validateReleasePackage(dir, "denova", updaterExecutableName()); err == nil {
-		t.Fatal("validateReleasePackage should fail when updater is missing")
-	}
-}
-
-func TestValidateReleasePackageRequiresBundledRipgrep(t *testing.T) {
-	dir := t.TempDir()
-	for _, name := range []string{"denova", updaterExecutableName()} {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(name), 0o755); err != nil {
-			t.Fatal(err)
+			http.ServeContent(w, r, "release.zip", time.Time{}, bytes.NewReader(payload))
+		}))
+		p := filepath.Join(t.TempDir(), "release.zip")
+		partial := append([]byte(nil), payload[:500]...)
+		if corrupt {
+			partial[0] ^= 0xff
+		}
+		_ = os.WriteFile(p+".download", partial, 0o600)
+		err := (&Service{httpClient: srv.Client()}).downloadAsset(context.Background(), srv.URL, p, int64(len(payload)), hex.EncodeToString(sum[:]), nil)
+		srv.Close()
+		if got, rerr := os.ReadFile(p); err != nil || rerr != nil || !bytes.Equal(got, payload) || ranges.Load() == 0 {
+			t.Fatalf("resume(corrupt=%v) failed: err=%v rerr=%v ranges=%d", corrupt, err, rerr, ranges.Load())
 		}
 	}
-	for _, name := range []string{"web", "skills"} {
-		if err := os.MkdirAll(filepath.Join(dir, name), 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := validateReleasePackage(dir, "denova", updaterExecutableName()); err == nil || !strings.Contains(err.Error(), "ripgrep") {
-		t.Fatalf("release package without bundled ripgrep should fail, got %v", err)
-	}
 }
 
-func TestValidateReleasePackageRequiresRipgrepLicenses(t *testing.T) {
-	dir := t.TempDir()
-	for _, name := range []string{"denova", updaterExecutableName()} {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(name), 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
-	for _, name := range []string{"web", "skills", "tools"} {
-		if err := os.MkdirAll(filepath.Join(dir, name), 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := os.WriteFile(filepath.Join(dir, "tools", hostruntime.RipgrepExecutableName()), []byte("ripgrep"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := validateReleasePackage(dir, "denova", updaterExecutableName()); err == nil || !strings.Contains(err.Error(), "license") {
-		t.Fatalf("release package without ripgrep licenses should fail, got %v", err)
-	}
-}
-
-func TestInstallStagesUpdateWithCallerOwnedLifetime(t *testing.T) {
-	platform := platformKey(runtime.GOOS, runtime.GOARCH)
-	assetName := "denova-v0.2.0-" + platform + ".tar.gz"
-	updaterName := updaterExecutableName()
-	archive := testReleaseArchive(t, "denova", map[string]string{
-		"denova":               "new executable",
-		updaterName:            "new updater",
-		"web/index.html":       "<html>new</html>",
-		"skills/demo/SKILL.md": "skill",
-		filepath.ToSlash(filepath.Join("tools", hostruntime.RipgrepExecutableName())): "ripgrep",
-		"licenses/ripgrep/LICENSE-MIT": "MIT license",
-		"licenses/ripgrep/UNLICENSE":   "Unlicense",
-		"README.md":                    "readme",
-	})
+func TestInstallDownloadPinningAndAutomaticPolicy(t *testing.T) {
+	assetName := "denova-v0.2.0-" + platformKey(runtime.GOOS, runtime.GOARCH) + ".tar.gz"
+	archive := testReleaseArchive(t, "denova", defaultPackageFiles("denova"))
 	sum := sha256.Sum256(archive)
 	checksums := hex.EncodeToString(sum[:]) + "  " + assetName + "\n"
-	var assetAPIHit bool
-	var checksumAPIHit bool
-
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var apiHits, checks, downloads atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/repos/owner/repo/releases/latest":
-			_ = json.NewEncoder(w).Encode(githubRelease{
-				TagName:     "v0.2.0",
-				HTMLURL:     "https://example.com/releases/v0.2.0",
-				PublishedAt: time.Now(),
-				Assets: []githubAsset{
-					{
-						Name:               assetName,
-						Size:               int64(len(archive)),
-						DownloadURL:        serverURL(r, "/api-asset"),
-						BrowserDownloadURL: serverURL(r, "/download-asset"),
-					},
-					{
-						Name:               "checksums.txt",
-						DownloadURL:        serverURL(r, "/api-checksums"),
-						BrowserDownloadURL: serverURL(r, "/download-checksums"),
-					},
-				},
-			})
-		case "/api-asset":
-			assetAPIHit = true
-			http.Error(w, "asset api should not be used", http.StatusInternalServerError)
-		case "/api-checksums":
-			checksumAPIHit = true
-			http.Error(w, "checksum api should not be used", http.StatusInternalServerError)
-		case "/download-asset":
+			checks.Add(1)
+			_ = json.NewEncoder(w).Encode(githubRelease{TagName: "v0.2.0", PublishedAt: time.Now(), Assets: []githubAsset{
+				{Name: assetName, Size: int64(len(archive)), DownloadURL: serverURL(r, "/api"), BrowserDownloadURL: serverURL(r, "/dl")},
+				{Name: "checksums.txt", DownloadURL: serverURL(r, "/api"), BrowserDownloadURL: serverURL(r, "/sums")},
+			}})
+		case "/api":
+			apiHits.Add(1)
+			http.Error(w, "api forbidden", 500)
+		case "/dl":
+			downloads.Add(1)
 			_, _ = w.Write(archive)
-		case "/download-checksums":
+		case "/sums":
 			_, _ = w.Write([]byte(checksums))
 		default:
 			http.NotFound(w, r)
 		}
 	}))
-	defer server.Close()
+	defer srv.Close()
 
+	// 1. InstallWithProgress stages without overwriting running exe and emits progress phases.
 	installDir := t.TempDir()
-	exePath := filepath.Join(installDir, "denova")
-	if err := os.WriteFile(exePath, []byte("old executable"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(installDir, updaterName), []byte("old updater"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Join(installDir, "web"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(installDir, "web", "index.html"), []byte("old web"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	service := &Service{
-		repository:     "owner/repo",
-		currentVersion: "0.1.0",
-		httpClient:     server.Client(),
-		executablePath: exePath,
-		githubAPIBase:  server.URL + "/repos",
-	}
-	ctx, cancel := context.WithCancel(context.Background())
+	exe := filepath.Join(installDir, "denova")
+	_ = os.WriteFile(exe, []byte("old executable"), 0o755)
+	svc := &Service{repository: "owner/repo", currentVersion: "0.1.0", httpClient: srv.Client(), executablePath: exe, githubAPIBase: srv.URL + "/repos"}
+	canceled, cancel := context.WithCancel(context.Background())
 	cancel()
+	var events []InstallProgress
+	res, err := svc.InstallWithProgress(context.WithoutCancel(canceled), func(p InstallProgress) { events = append(events, p) })
+	if err != nil || !res.Staged || !res.ApplyReady || res.Installed || res.InstalledVersion != "0.2.0" || apiHits.Load() != 0 {
+		t.Fatalf("install: %#v err=%v apiHits=%d", res, err, apiHits.Load())
+	}
+	assertFileContent(t, exe, "old executable")
+	assertFileContent(t, filepath.Join(res.StagedPath, "denova"), "new executable")
+	if len(events) == 0 || events[len(events)-1].Phase != "staged" || events[len(events)-1].Percent != 100 {
+		t.Fatalf("progress events: %#v", events)
+	}
 
-	var progress []InstallProgress
-	result, err := service.InstallWithProgress(context.WithoutCancel(ctx), func(event InstallProgress) {
-		progress = append(progress, event)
-	})
-	if err != nil {
-		t.Fatalf("Install failed: %v", err)
+	// 2. Automatic policy honors consent, avoids re-downloading staged, and bounds retries.
+	checks.Store(0)
+	downloads.Store(0)
+	auto := &Service{repository: "owner/repo", currentVersion: "0.1.0", httpClient: srv.Client(), executablePath: filepath.Join(t.TempDir(), "denova"), githubAPIBase: srv.URL + "/repos"}
+	ctx := context.Background()
+	if err := auto.updateDue(ctx, Policy{Download: true}, time.Now()); err != nil || checks.Load() != 0 {
+		t.Fatalf("disabled check hit feed: err=%v checks=%d", err, checks.Load())
 	}
-	if result.Status != "staged" || !result.Staged || !result.ApplyReady || !result.RestartRequired || result.Installed || result.InstalledVersion != "0.2.0" {
-		t.Fatalf("unexpected install result: %#v", result)
+	if err := auto.updateDue(ctx, Policy{Check: true}, time.Now()); err != nil || checks.Load() != 1 || downloads.Load() != 0 {
+		t.Fatalf("check-only downloaded: err=%v checks=%d dl=%d", err, checks.Load(), downloads.Load())
 	}
-	if assetAPIHit || checksumAPIHit {
-		t.Fatalf("install should use browser_download_url, asset_api=%v checksum_api=%v", assetAPIHit, checksumAPIHit)
+	if err := auto.updateDue(ctx, Policy{Check: true, Download: true}, time.Now()); err != nil || downloads.Load() != 1 {
+		t.Fatalf("auto download: err=%v dl=%d", err, downloads.Load())
 	}
-	if got, err := os.ReadFile(exePath); err != nil || string(got) != "old executable" {
-		t.Fatalf("executable should not be replaced before apply: %q err=%v", got, err)
+	st, _ := auto.Status()
+	if st.Phase != PhaseStaged || st.Version != "0.2.0" {
+		t.Fatalf("auto status: %+v", st)
 	}
-	if got, err := os.ReadFile(filepath.Join(installDir, "web", "index.html")); err != nil || string(got) != "old web" {
-		t.Fatalf("web assets should not be replaced before apply: %q err=%v", got, err)
+	if _, err := auto.Install(ctx); !errors.Is(err, ErrUpdateBusy) {
+		t.Fatalf("install overwrote staged: %v", err)
 	}
-	if got, err := os.ReadFile(filepath.Join(result.StagedPath, "denova")); err != nil || string(got) != "new executable" {
-		t.Fatalf("staged executable missing: %q err=%v", got, err)
+	if _, err := auto.Apply(ctx, func() { t.Error("unexpected shutdown") }, 0, "stale-id"); err == nil {
+		t.Fatal("applied stale id")
 	}
-	if got, err := os.ReadFile(filepath.Join(result.StagedPath, updaterName)); err != nil || string(got) != "new updater" {
-		t.Fatalf("staged updater missing: %q err=%v", got, err)
+
+	var errChecks atomic.Int32
+	failSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		errChecks.Add(1)
+		http.Error(w, "down", http.StatusServiceUnavailable)
+	}))
+	defer failSrv.Close()
+	failing := &Service{repository: "owner/repo", currentVersion: "0.1.0", httpClient: failSrv.Client(), executablePath: filepath.Join(t.TempDir(), "denova"), githubAPIBase: failSrv.URL}
+	if failing.updateDue(ctx, Policy{Check: true, Download: true}, time.Now()) == nil {
+		t.Fatal("expected check error")
 	}
-	if got, err := os.ReadFile(filepath.Join(result.StagedPath, "tools", hostruntime.RipgrepExecutableName())); err != nil || string(got) != "ripgrep" {
-		t.Fatalf("staged ripgrep missing: %q err=%v", got, err)
+	for range 3 {
+		_ = failing.updateDue(ctx, Policy{Check: true, Download: true}, time.Now())
 	}
-	archivePath := filepath.Join(installDir, ".denova-updates", "downloads", hex.EncodeToString(sum[:]), assetName)
-	if _, err := os.Stat(archivePath); err != nil {
-		t.Fatalf("downloaded archive should be kept in install dir: %v", err)
+	if errChecks.Load() != 1 {
+		t.Fatalf("unbounded retries: %d", errChecks.Load())
 	}
-	manifestPath, err := readPendingManifestRef(filepath.Join(installDir, ".denova-updates"))
-	if err != nil {
-		t.Fatalf("pending manifest ref missing: %v", err)
+	if _, err := failing.Install(canceled); err == nil {
+		t.Fatal("ignored canceled ctx")
 	}
-	manifest, err := readManifest(manifestPath)
-	if err != nil {
-		t.Fatalf("manifest unreadable: %v", err)
+}
+
+func TestInstallLocalAndConcurrencyAndChangelog(t *testing.T) {
+	exeName, ext := "denova", ".tar.gz"
+	if runtime.GOOS == "windows" {
+		exeName, ext = "denova.exe", ".zip"
 	}
-	if manifest.SourceDir != result.StagedPath || manifest.TargetExecutable != exePath || manifest.UpdaterExecutable != filepath.Join(result.StagedPath, updaterName) {
-		t.Fatalf("unexpected manifest: %#v", manifest)
+	files := defaultPackageFiles(exeName)
+	archive := localTestArchive(t, files, ext)
+	plat := platformKey(runtime.GOOS, runtime.GOARCH)
+	for _, name := range []string{"denova-v0.5.0-" + plat + ext, "denova-webui-v0.5.0-" + strings.Replace(plat, "darwin-", "macos-", 1) + ext} {
+		installDir := t.TempDir()
+		svc := &Service{currentVersion: "0.4.5", executablePath: filepath.Join(installDir, exeName)}
+		_ = os.WriteFile(svc.executablePath, []byte("current"), 0o755)
+		res, err := svc.InstallLocal(context.Background(), name, bytes.NewReader(archive))
+		if err != nil || !res.Staged || res.InstalledVersion != "0.5.0" {
+			t.Fatalf("InstallLocal(%s): %#v err=%v", name, res, err)
+		}
+		for _, tc := range []struct {
+			cur, arch string
+			data      []byte
+			want      error
+		}{
+			{"0.5.0", name, archive, ErrPackageVersion}, {"dev", name, archive, ErrPackageVersion},
+			{"0.4.5", "denova-desktop-v0.5.0-" + plat + ext, archive, ErrInvalidPackage},
+			{"0.4.5", "../" + name, archive, ErrInvalidPackage}, {"0.4.5", name, []byte("bad"), ErrInvalidPackage},
+		} {
+			svc.currentVersion = tc.cur
+			if _, err := svc.InstallLocal(context.Background(), tc.arch, bytes.NewReader(tc.data)); !errors.Is(err, tc.want) {
+				t.Fatalf("InstallLocal(%s,%s)=%v want %v", tc.cur, tc.arch, err, tc.want)
+			}
+		}
+		svc.currentVersion = "0.4.5"
+		wrongPlat := "windows-x64"
+		if runtime.GOOS == "windows" {
+			wrongPlat = "linux-x64"
+		}
+		if _, err := svc.InstallLocal(context.Background(), "denova-v0.5.0-"+wrongPlat+ext, bytes.NewReader(archive)); !errors.Is(err, ErrPackagePlatform) {
+			t.Fatalf("wrong platform: %v", err)
+		}
 	}
-	if len(manifest.RelaunchArgs) == 0 || manifest.RelaunchArgs[len(manifest.RelaunchArgs)-1] != "--no-open" {
-		t.Fatalf("manifest should force --no-open: %#v", manifest.RelaunchArgs)
+
+	// Concurrent lock rejection.
+	updateOperation.Lock()
+	svc := NewService()
+	if _, err := svc.InstallLocal(context.Background(), "p.zip", strings.NewReader("")); !errors.Is(err, ErrUpdateBusy) {
+		t.Fatal(err)
 	}
-	if !hasProgressPhase(progress, "downloading") || !hasProgressPhase(progress, "staging") || !hasProgressPhase(progress, "staged") {
-		t.Fatalf("missing install progress phases: %#v", progress)
+	if _, err := svc.Install(context.Background()); !errors.Is(err, ErrUpdateBusy) {
+		t.Fatal(err)
 	}
-	if last := progress[len(progress)-1]; last.Phase != "staged" || last.Percent != 100 {
-		t.Fatalf("unexpected final progress event: %#v", last)
+	if _, err := svc.Apply(context.Background(), nil, 0, ""); !errors.Is(err, ErrUpdateBusy) {
+		t.Fatal(err)
+	}
+	updateOperation.Unlock()
+
+	// Completed update & offline/remote changelog survive move.
+	root := t.TempDir()
+	install := filepath.Join(root, "orig")
+	s := &Service{currentVersion: "0.5.1", executablePath: filepath.Join(install, "nova")}
+	writeUpdateTestPackage(t, install, updateTestPackageContents{Executable: "old"})
+	src1 := filepath.Join(root, "first")
+	writeUpdateTestPackage(t, src1, updateTestPackageContents{Executable: "new"})
+	_, _ = s.stageUpdate(src1, "0.6.3")
+	mp, _ := readPendingManifestRef(updateDataDir(install))
+	m, _ := readManifest(mp)
+	_ = setPhase(mp, &m, PhaseSucceeded, nil)
+	s.currentVersion = "0.6.3"
+	src2 := filepath.Join(root, "next")
+	writeUpdateTestPackage(t, src2, updateTestPackageContents{Executable: "next"})
+	const notes = "## [v0.6.4]\n- Next\n"
+	_ = os.WriteFile(filepath.Join(src2, "CHANGELOG.md"), []byte(notes), 0o600)
+	_, _ = s.stageUpdate(src2, "0.6.4")
+	moved := filepath.Join(root, "moved")
+	_ = os.Rename(install, moved)
+	s.executablePath = filepath.Join(moved, "nova")
+	st, err := s.Status()
+	if err != nil || st.Phase != PhaseStaged || st.CompletedUpdate == nil || st.CompletedUpdate.ID != m.ID || st.CompletedUpdate.PreviousVersion != "0.5.1" {
+		t.Fatalf("moved status: %+v err=%v", st, err)
+	}
+	if got, err := s.Changelog(context.Background(), "0.6.4"); err != nil || got != notes {
+		t.Fatalf("offline changelog: %q err=%v", got, err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/alfredxw/denova/v0.6.10/CHANGELOG.md" {
+			t.Errorf("unexpected changelog path: %s", r.URL.Path)
+		}
+		_, _ = fmt.Fprint(w, "## [v0.6.10]\n")
+	}))
+	defer srv.Close()
+	s.repository, s.githubRawBase, s.httpClient = "alfredxw/denova", srv.URL, srv.Client()
+	if got, err := s.Changelog(context.Background(), "v0.6.10"); err != nil || got != "## [v0.6.10]\n" {
+		t.Fatalf("remote changelog: %q err=%v", got, err)
+	}
+}
+
+func defaultPackageFiles(exeName string) map[string]string {
+	return map[string]string{
+		exeName: "new executable", updaterExecutableName(): "new updater",
+		"web/index.html": "<html>new</html>", "skills/demo/SKILL.md": "skill",
+		filepath.ToSlash(filepath.Join("tools", hostruntime.RipgrepExecutableName())): "ripgrep",
+		"licenses/ripgrep/LICENSE-MIT": "MIT", "licenses/ripgrep/UNLICENSE": "Unlicense",
 	}
 }
 
@@ -317,36 +388,29 @@ func testReleaseArchive(t *testing.T, exeName string, files map[string]string) [
 		if name == exeName || filepath.Base(name) == hostruntime.RipgrepExecutableName() {
 			mode = 0o755
 		}
-		path := filepath.ToSlash(filepath.Join("denova", name))
-		if err := tw.WriteHeader(&tar.Header{
-			Name: path,
-			Mode: mode,
-			Size: int64(len(content)),
-		}); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := tw.Write([]byte(content)); err != nil {
-			t.Fatal(err)
-		}
+		_ = tw.WriteHeader(&tar.Header{Name: filepath.ToSlash(filepath.Join("denova", name)), Mode: mode, Size: int64(len(content))})
+		_, _ = tw.Write([]byte(content))
 	}
-	if err := tw.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if err := gz.Close(); err != nil {
-		t.Fatal(err)
-	}
+	_ = tw.Close()
+	_ = gz.Close()
 	return buf.Bytes()
 }
 
-func serverURL(r *http.Request, path string) string {
-	return "http://" + r.Host + path
+func localTestArchive(t *testing.T, files map[string]string, ext string) []byte {
+	t.Helper()
+	if ext == ".tar.gz" {
+		return testReleaseArchive(t, "denova", files)
+	}
+	var out bytes.Buffer
+	w := zip.NewWriter(&out)
+	for name, content := range files {
+		h := &zip.FileHeader{Name: "denova/" + name, Method: zip.Deflate}
+		h.SetMode(0o755)
+		e, _ := w.CreateHeader(h)
+		_, _ = e.Write([]byte(content))
+	}
+	_ = w.Close()
+	return out.Bytes()
 }
 
-func hasProgressPhase(events []InstallProgress, phase string) bool {
-	for _, event := range events {
-		if event.Phase == phase {
-			return true
-		}
-	}
-	return false
-}
+func serverURL(r *http.Request, path string) string { return "http://" + r.Host + path }

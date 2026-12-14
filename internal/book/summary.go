@@ -1,24 +1,25 @@
 package book
 
 import (
+	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
-	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 	"unicode"
+
+	workspacelayout "denova/internal/workspace"
 )
 
-// DisplayTimeFormat is the canonical user-facing timestamp layout shared across
-// the project. Persisting or surfacing times through a single layout keeps
-// displays consistent and avoids the same magic string being re-decided in
-// every package.
-const DisplayTimeFormat = "2006-01-02 15:04"
+const (
+	DisplayTimeFormat     = "2006-01-02 15:04"
+	chapterStatusFileName = "chapter_statuses.json"
+)
 
-// WorkspaceSummary 汇总当前作品的写作进度。
 type WorkspaceSummary struct {
-	// Incomplete prevents partial filesystem scans from becoming statistical deletions.
 	Structure    ChapterStructure  `json:"structure"`
 	Manuscript   []ManuscriptNode  `json:"manuscript"`
 	Incomplete   bool              `json:"incomplete,omitempty"`
@@ -32,7 +33,6 @@ type WorkspaceSummary struct {
 	ChapterPlans []DocumentPreview `json:"chapter_plans"`
 }
 
-// ChapterSummary 描述单个章节文件的轻量统计信息。
 type ChapterSummary struct {
 	Ancestors    []ManuscriptNode `json:"ancestors,omitempty"`
 	Path         string           `json:"path"`
@@ -47,7 +47,6 @@ type ChapterSummary struct {
 	VolumePath   string           `json:"volume_path"`
 }
 
-// DocumentPreview 描述大纲、细纲等规划文档的轻量预览。
 type DocumentPreview struct {
 	Path      string `json:"path"`
 	Title     string `json:"title"`
@@ -56,46 +55,32 @@ type DocumentPreview struct {
 	UpdatedAt string `json:"updated_at"`
 }
 
-var chapterNamePattern = regexp.MustCompile(`(?i)^ch(\d+)[-_ ]*(.*)$`)
-var numericChapterNamePattern = regexp.MustCompile(`^(\d{1,6})[-_ 、.．]+(.*)$`)
-var chineseChapterNamePattern = regexp.MustCompile(`^第([0-9零〇一二三四五六七八九十百千万两]+)([章节回集])[-_ 、.．]*(.*)$`)
-var chineseOrderedNamePattern = regexp.MustCompile(`^第([0-9零〇一二三四五六七八九十百千万两]+)[章节回集卷部][-_ 、.．]*(.*)$`)
-var englishChapterNamePattern = regexp.MustCompile(`(?i)^(?:chapter|ch|section)[-_ ]*([0-9ivxlcdm]+)[-_ .:：]*(.*)$`)
-var prefaceChapterNamePattern = regexp.MustCompile(`^(序章|序幕|楔子|引子|前言|正文)[-_ 、.．]*(.*)$`)
-var hiddenChapterPrefixPattern = regexp.MustCompile(`(?i)^ch(\d{5})[-_ ]+(.*)$`)
-var hiddenSectionPrefixPattern = regexp.MustCompile(`(?i)^s(\d{5})[-_ ]+(.*)$`)
-var hiddenVolumePrefixPattern = regexp.MustCompile(`(?i)^v(\d{5})[-_ ]+(.*)$`)
-var groupNamePattern = regexp.MustCompile(`(?i)^group(\d+)[-_ ]*(.*)$`)
-
-type chapterNameMeta struct {
-	index   int
-	display string
+type chapterFileStamp struct{ Size, ModifiedNS int64 }
+type cachedChapterSummary struct {
+	Stamp   chapterFileStamp
+	Summary ChapterSummary
+}
+type chapterStatusStore struct {
+	Version  int             `json:"version"`
+	Chapters map[string]bool `json:"chapters"`
+}
+type chapterPathEntry struct{ Path string }
+type chapterDirectoryEntry struct {
+	Name      string
+	Directory bool
 }
 
-type chapterSortKey struct {
-	ok    bool
-	order int
-}
-
-// Summary 统计 workspace 的章节进度和书籍元信息。
 func (s *Service) Summary() (WorkspaceSummary, error) {
 	s.summaryMu.Lock()
 	defer s.summaryMu.Unlock()
 
 	meta := ReadBookMetaFromDir(s.workspace)
-	summary := WorkspaceSummary{
-		Title:        meta.Title,
-		Author:       meta.Author,
-		ChapterPlans: []DocumentPreview{},
-	}
-
+	summary := WorkspaceSummary{Title: meta.Title, Author: meta.Author, ChapterPlans: []DocumentPreview{}}
 	var err error
-	summary.Structure, err = ReadChapterStructure(s.workspace)
-	if err != nil {
+	if summary.Structure, err = ReadChapterStructure(s.workspace); err != nil {
 		return summary, err
 	}
-	summary.Manuscript, err = s.ManuscriptTree()
-	if err != nil {
+	if summary.Manuscript, err = s.ManuscriptTree(); err != nil {
 		return summary, err
 	}
 	summary.Ideas = s.documentPreview(IdeasFileName, "灵感")
@@ -104,8 +89,7 @@ func (s *Service) Summary() (WorkspaceSummary, error) {
 
 	chapterRoot := filepath.Join(s.workspace, "chapters")
 	if _, err := os.Stat(chapterRoot); os.IsNotExist(err) {
-		s.chapters = make(map[string]cachedChapterSummary)
-		s.invalidatedChapters = make(map[string]struct{})
+		s.chapters, s.invalidatedChapters = make(map[string]cachedChapterSummary), make(map[string]struct{})
 		return summary, nil
 	} else if err != nil {
 		return summary, err
@@ -128,19 +112,14 @@ func (s *Service) Summary() (WorkspaceSummary, error) {
 		if entry.IsDir() || !isChapterTextFile(name) {
 			return nil
 		}
-
 		info, statErr := entry.Info()
-		if statErr != nil {
-			summary.Incomplete = true
-			return nil
-		}
 		rel, relErr := filepath.Rel(s.workspace, path)
-		if relErr != nil {
+		if statErr != nil || relErr != nil {
 			summary.Incomplete = true
 			return nil
 		}
 		relPath := filepath.ToSlash(rel)
-		stamp := chapterFileStamp{Size: info.Size(), ModifiedNS: info.ModTime().UnixNano()}
+		stamp := chapterFileStamp{info.Size(), info.ModTime().UnixNano()}
 		cached, reusable := s.chapters[relPath]
 		chapter := cached.Summary
 		if !reusable || cached.Stamp != stamp || s.chapterSummaryInvalidated(relPath) {
@@ -161,9 +140,7 @@ func (s *Service) Summary() (WorkspaceSummary, error) {
 	if err != nil {
 		return summary, err
 	}
-	s.chapters = nextCache
-	s.invalidatedChapters = make(map[string]struct{})
-
+	s.chapters, s.invalidatedChapters = nextCache, make(map[string]struct{})
 	sort.Slice(summary.Chapters, func(i, j int) bool {
 		return CompareManuscriptPaths(summary.Chapters[i].Path, summary.Chapters[j].Path) < 0
 	})
@@ -173,42 +150,30 @@ func (s *Service) Summary() (WorkspaceSummary, error) {
 
 func (s *Service) chapterSummaryInvalidated(path string) bool {
 	for {
-		if _, invalidated := s.invalidatedChapters[path]; invalidated {
+		if _, ok := s.invalidatedChapters[path]; ok {
 			return true
 		}
-		separator := strings.LastIndexByte(path, '/')
-		if separator < 0 {
+		sep := strings.LastIndexByte(path, '/')
+		if sep < 0 {
 			return false
 		}
-		path = path[:separator]
+		path = path[:sep]
 	}
-}
-
-type chapterFileStamp struct {
-	Size       int64
-	ModifiedNS int64
-}
-
-type cachedChapterSummary struct {
-	Stamp   chapterFileStamp
-	Summary ChapterSummary
 }
 
 func newChapterSummary(relPath, name string, info os.FileInfo, words int) ChapterSummary {
-	chapter := ChapterSummary{
-		Path:         relPath,
-		FileName:     name,
-		DisplayTitle: chapterDisplayTitle(name),
-		Index:        chapterIndex(name),
-		Words:        words,
-		UpdatedAt:    info.ModTime().UTC().Format(time.RFC3339),
+	ch := ChapterSummary{
+		Path: relPath, FileName: name, DisplayTitle: chapterDisplayTitle(name),
+		Index: chapterIndex(name), Words: words, UpdatedAt: info.ModTime().UTC().Format(time.RFC3339),
 	}
-	chapter.Volume, chapter.VolumePath = chapterVolume(chapter.Path)
+	ch.Volume, ch.VolumePath = chapterVolume(relPath)
 	parts := strings.Split(relPath, "/")
 	for i := 1; i < len(parts)-1; i++ {
-		chapter.Ancestors = append(chapter.Ancestors, ManuscriptNode{Path: strings.Join(parts[:i+1], "/"), Title: manuscriptDisplayTitle(parts[i]), Directory: true})
+		ch.Ancestors = append(ch.Ancestors, ManuscriptNode{
+			Path: strings.Join(parts[:i+1], "/"), Title: manuscriptDisplayTitle(parts[i]), Directory: true,
+		})
 	}
-	return chapter
+	return ch
 }
 
 func (s *Service) documentPreview(relPath, fallbackTitle string) *DocumentPreview {
@@ -223,10 +188,8 @@ func (s *Service) documentPreview(relPath, fallbackTitle string) *DocumentPrevie
 	}
 	content := string(data)
 	return &DocumentPreview{
-		Path:      relPath,
-		Title:     documentTitle(content, fallbackTitle, relPath),
-		Excerpt:   documentExcerpt(content),
-		Words:     countWritingWords(content),
+		Path: relPath, Title: documentTitle(content, fallbackTitle, relPath),
+		Excerpt: documentExcerpt(content), Words: countWritingWords(content),
 		UpdatedAt: info.ModTime().UTC().Format(time.RFC3339),
 	}
 }
@@ -236,7 +199,6 @@ func (s *Service) chapterPlanPreviews() []DocumentPreview {
 	if _, err := os.Stat(root); err != nil {
 		return []DocumentPreview{}
 	}
-
 	previews := []DocumentPreview{}
 	_ = filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
 		if err != nil {
@@ -252,21 +214,17 @@ func (s *Service) chapterPlanPreviews() []DocumentPreview {
 		if entry.IsDir() || !isChapterTextFile(name) {
 			return nil
 		}
-		rel, relErr := filepath.Rel(s.workspace, path)
-		if relErr != nil {
-			return nil
-		}
-		relPath := filepath.ToSlash(rel)
-		if preview := s.documentPreview(relPath, groupDisplayTitle(name)); preview != nil {
-			previews = append(previews, *preview)
+		if rel, relErr := filepath.Rel(s.workspace, path); relErr == nil {
+			if p := s.documentPreview(filepath.ToSlash(rel), groupDisplayTitle(name)); p != nil {
+				previews = append(previews, *p)
+			}
 		}
 		return nil
 	})
-
 	sort.Slice(previews, func(i, j int) bool {
-		left, right := chapterPlanIndex(previews[i].Path), chapterPlanIndex(previews[j].Path)
-		if left > 0 && right > 0 && left != right {
-			return left < right
+		l, r := chapterPlanIndex(previews[i].Path), chapterPlanIndex(previews[j].Path)
+		if l > 0 && r > 0 && l != r {
+			return l < r
 		}
 		return previews[i].Path < previews[j].Path
 	})
@@ -278,334 +236,234 @@ func isChapterTextFile(name string) bool {
 	return ext == ".md" || ext == ".txt"
 }
 
-func chapterDisplayTitle(name string) string {
-	return manuscriptDisplayTitle(strings.TrimSuffix(name, filepath.Ext(name)))
-}
-
-func manuscriptDisplayTitle(name string) string {
-	base := visibleNameBase(name)
-	if meta, ok := parseChapterNameMeta(base); ok {
-		return meta.display
-	}
-	return displayNameFromFilenameBase(base)
-}
-
-func visibleNameBase(base string) string {
-	if matches := hiddenSectionPrefixPattern.FindStringSubmatch(base); len(matches) > 0 {
-		return matches[2]
-	}
-	if matches := hiddenChapterPrefixPattern.FindStringSubmatch(base); len(matches) > 0 {
-		return matches[2]
-	}
-	if matches := hiddenVolumePrefixPattern.FindStringSubmatch(base); len(matches) > 0 {
-		return matches[2]
-	}
-	return base
-}
-
-func parseChapterNameMeta(base string) (chapterNameMeta, bool) {
-	if matches := prefaceChapterNamePattern.FindStringSubmatch(base); len(matches) > 0 {
-		title := strings.Trim(matches[2], "-_ 、.． ")
-		if title == "" {
-			return chapterNameMeta{index: 0, display: matches[1]}, true
-		}
-		return chapterNameMeta{index: 0, display: matches[1] + " " + displayNameFromFilenameBase(title)}, true
-	}
-	if matches := chapterNamePattern.FindStringSubmatch(base); len(matches) > 0 {
-		title := strings.Trim(matches[2], "-_ ")
-		if title == "" {
-			return chapterNameMeta{index: parsePositiveInt(matches[1]), display: "第" + matches[1] + "章"}, true
-		}
-		return chapterNameMeta{index: parsePositiveInt(matches[1]), display: matches[1] + " " + displayNameFromFilenameBase(title)}, true
-	}
-	if matches := chineseChapterNamePattern.FindStringSubmatch(base); len(matches) > 0 {
-		index := parseChapterOrdinal(matches[1])
-		title := strings.Trim(matches[3], "-_ 、.． ")
-		prefix := "第" + matches[1] + matches[2]
-		if title == "" {
-			return chapterNameMeta{index: index, display: prefix}, true
-		}
-		return chapterNameMeta{index: index, display: prefix + " " + displayNameFromFilenameBase(title)}, true
-	}
-	if matches := englishChapterNamePattern.FindStringSubmatch(base); len(matches) > 0 {
-		index := parseChapterOrdinal(matches[1])
-		title := strings.Trim(matches[2], "-_ .:： ")
-		prefix := "Chapter " + matches[1]
-		if strings.HasPrefix(strings.ToLower(base), "section") {
-			prefix = "Section " + matches[1]
-		}
-		if title == "" {
-			return chapterNameMeta{index: index, display: prefix}, true
-		}
-		return chapterNameMeta{index: index, display: prefix + " " + displayNameFromFilenameBase(title)}, true
-	}
-	if matches := numericChapterNamePattern.FindStringSubmatch(base); len(matches) > 0 {
-		title := strings.Trim(matches[2], "-_ 、.． ")
-		if title == "" {
-			return chapterNameMeta{index: parsePositiveInt(matches[1]), display: matches[1]}, true
-		}
-		return chapterNameMeta{index: parsePositiveInt(matches[1]), display: matches[1] + " " + displayNameFromFilenameBase(title)}, true
-	}
-	return chapterNameMeta{}, false
-}
-
-func displayNameFromFilenameBase(base string) string {
-	return strings.TrimSpace(strings.NewReplacer("-", " ", "_", " ").Replace(base))
-}
-
-func parsePositiveInt(value string) int {
-	n := 0
-	for _, ch := range value {
-		if ch < '0' || ch > '9' {
-			return 0
-		}
-		n = n*10 + int(ch-'0')
-	}
-	return n
-}
-
-func parseChapterOrdinal(value string) int {
-	value = strings.TrimSpace(value)
-	if value == "" {
-		return 0
-	}
-	if allASCIIDigits(value) {
-		return parsePositiveInt(value)
-	}
-	if n := parseRomanNumeral(value); n > 0 {
-		return n
-	}
-	return parseChineseNumber(value)
-}
-
-func allASCIIDigits(value string) bool {
-	for _, ch := range value {
-		if ch < '0' || ch > '9' {
-			return false
-		}
-	}
-	return value != ""
-}
-
-func parseRomanNumeral(value string) int {
-	values := map[rune]int{'I': 1, 'V': 5, 'X': 10, 'L': 50, 'C': 100, 'D': 500, 'M': 1000}
-	value = strings.ToUpper(value)
-	total := 0
-	prev := 0
-	for i := len(value) - 1; i >= 0; i-- {
-		current := values[rune(value[i])]
-		if current == 0 {
-			return 0
-		}
-		if current < prev {
-			total -= current
-		} else {
-			total += current
-			prev = current
-		}
-	}
-	return total
-}
-
-func parseChineseNumber(value string) int {
-	digits := map[rune]int{'零': 0, '〇': 0, '一': 1, '二': 2, '两': 2, '三': 3, '四': 4, '五': 5, '六': 6, '七': 7, '八': 8, '九': 9}
-	units := map[rune]int{'十': 10, '百': 100, '千': 1000, '万': 10000}
-	total := 0
-	section := 0
-	number := 0
-	seen := false
-	for _, ch := range value {
-		if digit, ok := digits[ch]; ok {
-			number = digit
-			seen = true
-			continue
-		}
-		unit, ok := units[ch]
-		if !ok {
-			return 0
-		}
-		seen = true
-		if unit == 10000 {
-			if number != 0 {
-				section += number
-			}
-			if section == 0 {
-				section = 1
-			}
-			total += section * unit
-			section = 0
-			number = 0
-			continue
-		}
-		if number == 0 {
-			number = 1
-		}
-		section += number * unit
-		number = 0
-	}
-	if !seen {
-		return 0
-	}
-	return total + section + number
-}
-
 func groupDisplayTitle(name string) string {
 	base := visibleNameBase(strings.TrimSuffix(name, filepath.Ext(name)))
-	matches := groupNamePattern.FindStringSubmatch(base)
-	if len(matches) == 0 {
+	m := groupNamePattern.FindStringSubmatch(base)
+	if len(m) == 0 {
 		return displayNameFromFilenameBase(base)
 	}
-	title := strings.Trim(matches[2], "-_ ")
-	if title == "" {
-		return "第" + matches[1] + "组细纲"
+	if title := strings.Trim(m[2], "-_ "); title != "" {
+		return m[1] + " " + title
 	}
-	return matches[1] + " " + title
-}
-
-func chapterIndex(name string) int {
-	base := strings.TrimSuffix(name, filepath.Ext(name))
-	if order := hiddenSortOrder(base); order > 0 {
-		return order
-	}
-	meta, _ := parseChapterNameMeta(visibleNameBase(base))
-	return meta.index
-}
-
-func compareChapterLikeNames(left, right string) int {
-	leftKey, rightKey := chapterSortKeyForName(left), chapterSortKeyForName(right)
-	if leftKey.ok && rightKey.ok {
-		if leftKey.order < rightKey.order {
-			return -1
-		}
-		if leftKey.order > rightKey.order {
-			return 1
-		}
-		return 0
-	}
-	if leftKey.ok {
-		return -1
-	}
-	if rightKey.ok {
-		return 1
-	}
-	return 0
-}
-
-func chapterSortKeyForName(name string) chapterSortKey {
-	base := strings.TrimSuffix(name, filepath.Ext(name))
-	if order := hiddenSortOrder(base); order > 0 {
-		return chapterSortKey{ok: true, order: order}
-	}
-	base = visibleNameBase(base)
-	if prefaceChapterNamePattern.MatchString(base) {
-		return chapterSortKey{ok: true, order: 0}
-	}
-	if meta, ok := parseChapterNameMeta(base); ok && meta.index > 0 {
-		return chapterSortKey{ok: true, order: meta.index}
-	}
-	if matches := chineseOrderedNamePattern.FindStringSubmatch(base); len(matches) > 0 {
-		if index := parseChapterOrdinal(matches[1]); index > 0 {
-			return chapterSortKey{ok: true, order: index}
-		}
-	}
-	return chapterSortKey{}
-}
-
-func hiddenSortOrder(base string) int {
-	if matches := hiddenSectionPrefixPattern.FindStringSubmatch(base); len(matches) > 0 {
-		return parsePositiveInt(matches[1])
-	}
-	if matches := hiddenChapterPrefixPattern.FindStringSubmatch(base); len(matches) > 0 {
-		return parsePositiveInt(matches[1])
-	}
-	if matches := hiddenVolumePrefixPattern.FindStringSubmatch(base); len(matches) > 0 {
-		return parsePositiveInt(matches[1])
-	}
-	return 0
+	return "第" + m[1] + "组细纲"
 }
 
 func chapterPlanIndex(path string) int {
 	name := filepath.Base(path)
-	matches := groupNamePattern.FindStringSubmatch(strings.TrimSuffix(name, filepath.Ext(name)))
-	if len(matches) == 0 {
-		return 0
+	if m := groupNamePattern.FindStringSubmatch(strings.TrimSuffix(name, filepath.Ext(name))); len(m) > 0 {
+		return parsePositiveInt(m[1])
 	}
-	n := 0
-	for _, ch := range matches[1] {
-		n = n*10 + int(ch-'0')
-	}
-	return n
+	return 0
 }
 
 func chapterVolume(relPath string) (string, string) {
-	insideChapters := strings.TrimPrefix(relPath, "chapters/")
-	parts := strings.Split(insideChapters, "/")
-	if len(parts) <= 1 {
+	parts := strings.Split(strings.TrimPrefix(relPath, "chapters/"), "/")
+	if len(parts) <= 1 || strings.TrimSpace(parts[0]) == "" {
 		return "未分卷", "chapters"
 	}
-	volume := strings.TrimSpace(parts[0])
-	if volume == "" {
-		return "未分卷", "chapters"
-	}
-	return displayNameFromFilenameBase(visibleNameBase(volume)), filepath.ToSlash(filepath.Join("chapters", filepath.FromSlash(volume)))
+	vol := strings.TrimSpace(parts[0])
+	return displayNameFromFilenameBase(visibleNameBase(vol)), filepath.ToSlash(filepath.Join("chapters", filepath.FromSlash(vol)))
 }
 
 func documentTitle(content, fallbackTitle, relPath string) string {
 	for _, line := range strings.Split(content, "\n") {
-		text := strings.TrimSpace(line)
-		if text == "" || !strings.HasPrefix(text, "#") {
-			continue
-		}
-		title := strings.TrimSpace(strings.TrimLeft(text, "#"))
-		if title != "" {
-			return title
+		if text := strings.TrimSpace(line); strings.HasPrefix(text, "#") {
+			if title := strings.TrimSpace(strings.TrimLeft(text, "#")); title != "" {
+				return title
+			}
 		}
 	}
-	if fallbackTitle != "" {
-		return fallbackTitle
-	}
-	return strings.TrimSuffix(filepath.Base(relPath), filepath.Ext(relPath))
+	return firstNonEmptyText(fallbackTitle, strings.TrimSuffix(filepath.Base(relPath), filepath.Ext(relPath)))
 }
 
 func documentExcerpt(content string) string {
-	lines := []string{}
+	var lines []string
 	for _, line := range strings.Split(content, "\n") {
-		text := normalizePreviewLine(line)
-		if text == "" {
+		text := strings.TrimSpace(line)
+		if text == "" || strings.HasPrefix(text, "#") {
 			continue
 		}
-		lines = append(lines, text)
-		if len(lines) >= 2 {
-			break
+		if text = strings.TrimSpace(strings.TrimLeft(text, "-*+> \t")); text != "" {
+			lines = append(lines, text)
+			if len(lines) >= 2 {
+				break
+			}
 		}
 	}
-	return truncateRunes(strings.Join(lines, " / "), 120)
-}
-
-func normalizePreviewLine(line string) string {
-	text := strings.TrimSpace(line)
-	if strings.HasPrefix(text, "#") {
-		return ""
+	text := strings.Join(lines, " / ")
+	if runes := []rune(text); len(runes) > 120 {
+		return string(runes[:120]) + "…"
 	}
-	text = strings.TrimLeft(text, "-*+> 	")
-	return strings.TrimSpace(text)
-}
-
-func truncateRunes(text string, limit int) string {
-	runes := []rune(text)
-	if len(runes) <= limit {
-		return text
-	}
-	return string(runes[:limit]) + "…"
+	return text
 }
 
 func countWritingWords(content string) int {
 	count := 0
 	for _, ch := range content {
-		if unicode.IsSpace(ch) {
-			continue
+		if !unicode.IsSpace(ch) {
+			count++
 		}
-		count++
 	}
 	return count
+}
+
+func (s *Service) SetChapterConfirmed(relPath string, confirmed bool) error {
+	if strings.TrimSpace(relPath) == "" {
+		return errors.New("章节路径不能为空")
+	}
+	absPath, err := SafePath(s.workspace, relPath)
+	if err != nil {
+		return err
+	}
+	info, err := os.Stat(absPath)
+	if err != nil {
+		return err
+	}
+	if info.IsDir() {
+		return errors.New("章节路径不能是目录")
+	}
+	if !isChapterTextFile(info.Name()) {
+		return errors.New("仅支持 md/txt 章节文件")
+	}
+	rel, err := filepath.Rel(s.workspace, absPath)
+	if err != nil {
+		return err
+	}
+	normalized := filepath.ToSlash(rel)
+	if normalized == "chapters" || !strings.HasPrefix(normalized, "chapters/") {
+		return errors.New("只能确认 chapters/ 下的章节")
+	}
+	store, err := s.readChapterStatusStore()
+	if err != nil {
+		return err
+	}
+	if confirmed {
+		store.Chapters[normalized] = true
+	} else {
+		delete(store.Chapters, normalized)
+	}
+	if err := s.writeChapterStatusStore(store); err != nil {
+		return err
+	}
+	s.InvalidateSummary([]string{normalized}, false)
+	return nil
+}
+
+func (s *Service) chapterConfirmedMap() map[string]bool {
+	if store, err := s.readChapterStatusStore(); err == nil && store.Chapters != nil {
+		return store.Chapters
+	}
+	return map[string]bool{}
+}
+
+func (s *Service) readChapterStatusStore() (chapterStatusStore, error) {
+	data, err := os.ReadFile(workspacelayout.Path(s.workspace, chapterStatusFileName))
+	if errors.Is(err, os.ErrNotExist) {
+		return chapterStatusStore{Version: 1, Chapters: map[string]bool{}}, nil
+	}
+	if err != nil {
+		return chapterStatusStore{}, err
+	}
+	var store chapterStatusStore
+	if err := json.Unmarshal(data, &store); err != nil {
+		return chapterStatusStore{}, err
+	}
+	if store.Version == 0 {
+		store.Version = 1
+	}
+	if store.Chapters == nil {
+		store.Chapters = map[string]bool{}
+	}
+	return store, nil
+}
+
+func (s *Service) writeChapterStatusStore(store chapterStatusStore) error {
+	store.Version = 1
+	if store.Chapters == nil {
+		store.Chapters = map[string]bool{}
+	}
+	path := workspacelayout.Path(s.workspace, chapterStatusFileName)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(store, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, data, 0o644)
+}
+
+func chapterStatus(words int, confirmed bool) string {
+	if words == 0 {
+		return "空章"
+	}
+	if confirmed {
+		return "成章"
+	}
+	return "初稿"
+}
+
+func (s *State) InvalidateChapterPaths(_ []string, resync bool) {
+	if s == nil || !resync {
+		return
+	}
+	s.chapterPathMu.Lock()
+	s.chapterPathDirty = true
+	s.chapterPathMu.Unlock()
+}
+
+func (s *State) chapterPaths() []chapterPathEntry {
+	if s == nil {
+		return nil
+	}
+	s.chapterPathMu.Lock()
+	defer s.chapterPathMu.Unlock()
+	unchanged := !s.chapterPathDirty && len(s.chapterPathDirectories) > 0
+	if unchanged {
+		for path, expected := range s.chapterPathDirectories {
+			if cur, err := readChapterDirectory(path); err != nil || !slices.Equal(cur, expected) {
+				unchanged = false
+				break
+			}
+		}
+	}
+	if unchanged {
+		return append([]chapterPathEntry(nil), s.chapterPathEntries...)
+	}
+	var entries []chapterPathEntry
+	dirs := map[string][]chapterDirectoryEntry{}
+	var scan func(dir string)
+	scan = func(dir string) {
+		list, err := readChapterDirectory(dir)
+		if err != nil {
+			return
+		}
+		dirs[dir] = list
+		for _, e := range list {
+			child := filepath.Join(dir, e.Name)
+			if e.Directory {
+				scan(child)
+			} else if rel, err := filepath.Rel(s.workspace, child); err == nil {
+				entries = append(entries, chapterPathEntry{Path: filepath.ToSlash(rel)})
+			}
+		}
+	}
+	scan(filepath.Join(s.workspace, "chapters"))
+	sort.Slice(entries, func(i, j int) bool { return CompareManuscriptPaths(entries[i].Path, entries[j].Path) < 0 })
+	s.chapterPathEntries, s.chapterPathDirectories, s.chapterPathDirty = entries, dirs, false
+	return append([]chapterPathEntry(nil), entries...)
+}
+
+func readChapterDirectory(path string) ([]chapterDirectoryEntry, error) {
+	entries, err := os.ReadDir(path)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]chapterDirectoryEntry, 0, len(entries))
+	for _, e := range entries {
+		if name := e.Name(); !strings.HasPrefix(name, ".") && (e.IsDir() || isChapterTextFile(name)) {
+			out = append(out, chapterDirectoryEntry{Name: name, Directory: e.IsDir()})
+		}
+	}
+	return out, nil
 }

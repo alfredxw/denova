@@ -1,6 +1,8 @@
 package platform
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -9,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -16,11 +19,10 @@ import (
 	"unicode"
 
 	"denova/internal/hostruntime"
+	"denova/internal/project"
+	"github.com/google/uuid"
 )
 
-// GitHubSource describes a public source checkout. Ref tracks upstream; Commit
-// fixes the downloaded input, while the package digest identifies built bytes.
-// Path is relative to the repository root, never a host filesystem location.
 type GitHubSource struct {
 	URL    string `json:"url"`
 	Ref    string `json:"ref"`
@@ -33,19 +35,17 @@ type GitHubUpdate struct {
 	Source GitHubSource `json:"source"`
 }
 
-var githubName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
-var githubCommit = regexp.MustCompile(`^[a-fA-F0-9]{40}$`)
+var (
+	githubName   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+	githubCommit = regexp.MustCompile(`^[a-fA-F0-9]{40}$`)
+)
 
 type githubCachedResponse struct {
 	etag string
 	data []byte
 }
 
-// ConfigureGitHubToken binds the current user setting before requests begin.
-// Credentials are read per API request so changing settings needs no restart.
-func (m *Manager) ConfigureGitHubToken(resolve func() string) {
-	m.githubToken = resolve
-}
+func (m *Manager) ConfigureGitHubToken(resolve func() string) { m.githubToken = resolve }
 
 func (m *Manager) githubAPIToken() string {
 	if m.githubToken != nil {
@@ -62,8 +62,6 @@ func (m *Manager) githubAPIToken() string {
 }
 
 func newGitHubClient() *http.Client {
-	// Fixed HTTPS origins let source downloads use the host's proxy settings
-	// without exposing a general-purpose URL fetcher through management APIs.
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = hostruntime.NewHTTPProxy()
 	return &http.Client{Transport: transport, Timeout: 3 * time.Minute, CheckRedirect: func(request *http.Request, via []*http.Request) error {
@@ -135,8 +133,6 @@ func (m *Manager) githubGet(ctx context.Context, address, mediaType string, limi
 	var cached githubCachedResponse
 	cacheKey := address + "\n" + mediaType
 	if request.URL.Hostname() == "api.github.com" {
-		// Serialize metadata requests so overlapping previews revalidate one
-		// bounded cache. Archives remain independent and are never cached here.
 		m.githubMu.Lock()
 		defer m.githubMu.Unlock()
 		token := m.githubAPIToken()
@@ -151,8 +147,7 @@ func (m *Manager) githubGet(ctx context.Context, address, mediaType string, limi
 		if token != "" {
 			request.Header.Set("Authorization", "Bearer "+token)
 		}
-		cached = m.githubCache[cacheKey]
-		if cached.etag != "" {
+		if cached = m.githubCache[cacheKey]; cached.etag != "" {
 			request.Header.Set("If-None-Match", cached.etag)
 		}
 	}
@@ -185,7 +180,6 @@ func (m *Manager) githubGet(ctx context.Context, address, mediaType string, limi
 	}
 	if request.URL.Hostname() == "api.github.com" {
 		delete(m.githubCache, cacheKey)
-		// At most 32 metadata responses, each bounded by MaxDefinitionBytes.
 		if len(m.githubCache) >= 32 {
 			clear(m.githubCache)
 		}
@@ -202,16 +196,13 @@ func githubResponseError(response *http.Response) error {
 		Message string `json:"message"`
 	}
 	_ = json.Unmarshal(data, &body)
-	remaining := response.Header.Get("X-RateLimit-Remaining")
-	reset := response.Header.Get("X-RateLimit-Reset")
-	retryAfter := response.Header.Get("Retry-After")
+	remaining, reset, retryAfter := response.Header.Get("X-RateLimit-Remaining"), response.Header.Get("X-RateLimit-Reset"), response.Header.Get("Retry-After")
 	slog.WarnContext(response.Request.Context(), "platform_github_request_rejected", "host", response.Request.URL.Hostname(), "path", response.Request.URL.Path,
 		"status", response.StatusCode, "remaining", remaining, "reset", reset, "retry_after", retryAfter)
 	limited := response.StatusCode == http.StatusTooManyRequests || response.StatusCode == http.StatusForbidden &&
 		(remaining == "0" || retryAfter != "" || strings.Contains(strings.ToLower(body.Message), "rate limit"))
 	if limited {
-		problem := &Error{Code: "GITHUB_RATE_LIMIT", MessageKey: "platform.errors.GITHUB_RATE_LIMIT",
-			Diagnostic: "GitHub request limit was reached; retry after the limit resets"}
+		problem := &Error{Code: "GITHUB_RATE_LIMIT", MessageKey: "platform.errors.GITHUB_RATE_LIMIT", Diagnostic: "GitHub request limit was reached; retry after the limit resets"}
 		var until time.Time
 		if seconds, err := strconv.ParseInt(retryAfter, 10, 64); err == nil && seconds > 0 {
 			until = time.Now().Add(time.Duration(seconds) * time.Second)
@@ -246,13 +237,13 @@ func (m *Manager) resolveGitHubSource(ctx context.Context, source GitHubSource) 
 		if err != nil {
 			return source, err
 		}
-		var repository struct {
+		var repo struct {
 			DefaultBranch string `json:"default_branch"`
 		}
-		if err := json.Unmarshal(data, &repository); err != nil || repository.DefaultBranch == "" {
+		if err := json.Unmarshal(data, &repo); err != nil || repo.DefaultBranch == "" {
 			return source, failure("GITHUB_UNAVAILABLE", "GitHub did not return a default branch")
 		}
-		source.Ref = repository.DefaultBranch
+		source.Ref = repo.DefaultBranch
 	}
 	if source.Commit != "" {
 		return source, nil
@@ -261,7 +252,6 @@ func (m *Manager) resolveGitHubSource(ctx context.Context, source GitHubSource) 
 		source.Commit = strings.ToLower(source.Ref)
 		return source, nil
 	}
-	// Request only the SHA, avoiding potentially large commit diffs.
 	data, err := m.githubGet(ctx, endpoint+"/commits/"+url.PathEscape(source.Ref), "application/vnd.github.sha", 1024)
 	if err != nil {
 		return source, err
@@ -272,15 +262,6 @@ func (m *Manager) resolveGitHubSource(ctx context.Context, source GitHubSource) 
 	}
 	source.Commit = strings.ToLower(commit)
 	return source, nil
-}
-
-func (m *Manager) downloadGitHubSource(ctx context.Context, source GitHubSource) (GitHubSource, map[string][]byte, error) {
-	source, data, err := m.downloadGitHubArchive(ctx, source)
-	if err != nil {
-		return source, nil, err
-	}
-	files, err := readGitHubArchive(data)
-	return source, files, err
 }
 
 func (m *Manager) downloadGitHubArchive(ctx context.Context, source GitHubSource) (GitHubSource, []byte, error) {
@@ -297,8 +278,77 @@ func (m *Manager) downloadGitHubArchive(ctx context.Context, source GitHubSource
 	return source, data, nil
 }
 
-// PreviewGitHub only downloads and validates files. Build commands run solely
-// through the existing visible workbench terminal after an explicit import.
+func (m *Manager) downloadGitHubSource(ctx context.Context, source GitHubSource) (GitHubSource, map[string][]byte, error) {
+	source, data, err := m.downloadGitHubArchive(ctx, source)
+	if err != nil {
+		return source, nil, err
+	}
+	files, err := readGitHubSubtree(data, ".")
+	return source, files, err
+}
+
+func readGitHubArchive(raw []byte) (map[string][]byte, error) {
+	return readGitHubSubtree(raw, ".")
+}
+
+func readGitHubSubtree(raw []byte, relative string) (map[string][]byte, error) {
+	if len(raw) > MaxPackageBytes {
+		return nil, failure("LIMIT_EXCEEDED", "Archive is too large")
+	}
+	reader, err := zip.NewReader(bytes.NewReader(raw), int64(len(raw)))
+	if err != nil {
+		return nil, failure("INVALID_ARGUMENT", "Invalid GitHub archive: %v", err)
+	}
+	if len(reader.File) > MaxPackageFiles {
+		return nil, failure("LIMIT_EXCEEDED", "Archive exceeds entry limits")
+	}
+	entries := []*zip.File{}
+	root := ""
+	for _, entry := range reader.File {
+		parent, name, found := strings.Cut(entry.Name, "/")
+		if !found || parent == "" || (root != "" && parent != root) {
+			return nil, failure("INVALID_ARGUMENT", "GitHub archive must contain exactly one enclosing directory")
+		}
+		root = parent
+		if name == "" || (relative != "." && name != relative && !strings.HasPrefix(name, relative+"/")) {
+			continue
+		}
+		selected := *entry
+		selected.Name = name
+		entries = append(entries, &selected)
+	}
+	return readPackageEntries(entries, MaxFileBytes)
+}
+
+func githubPackageRoot(relative string, repository map[string][]byte) (Kind, Manifest, map[string][]byte, error) {
+	files := repository
+	if relative != "." {
+		files = map[string][]byte{}
+		for name, data := range repository {
+			if strings.HasPrefix(name, relative+"/") {
+				files[strings.TrimPrefix(name, relative+"/")] = data
+			}
+		}
+	}
+	names := make([]string, 0, len(files))
+	for name := range files {
+		names = append(names, name)
+	}
+	kind, err := detectManifestKind(names)
+	if err != nil {
+		return "", Manifest{}, nil, failure("GITHUB_MANIFEST_MISSING", "Select a directory with exactly one Denova manifest: %s", relative)
+	}
+	raw := files[kind.manifestFile()]
+	if len(raw) > MaxDefinitionBytes {
+		return "", Manifest{}, nil, failure("LIMIT_EXCEEDED", "Source manifest is too large")
+	}
+	var manifest Manifest
+	if err := decodeJSON(raw, &manifest); err != nil {
+		return "", Manifest{}, nil, err
+	}
+	return kind, manifest, files, nil
+}
+
 func (m *Manager) PreviewGitHub(ctx context.Context, source GitHubSource) (Candidate, error) {
 	source, files, err := m.downloadGitHubSource(ctx, source)
 	if err != nil {
@@ -308,7 +358,7 @@ func (m *Manager) PreviewGitHub(ctx context.Context, source GitHubSource) (Candi
 	if err != nil {
 		return Candidate{}, err
 	}
-	files, err = githubDistribution(kind, manifest, files)
+	files, err = filterDistributionFiles(kind, manifest, files, "GITHUB_BUILD_REQUIRED", "Distributed path %s is absent; build the source in Workbench")
 	if err != nil {
 		return Candidate{}, err
 	}
@@ -333,8 +383,7 @@ func (m *Manager) CheckGitHubUpdate(ctx context.Context, ref PackageRef) (GitHub
 	}
 	source := *item.Source
 	source.Commit = ""
-	source, err = m.resolveGitHubSource(ctx, source)
-	if err != nil {
+	if source, err = m.resolveGitHubSource(ctx, source); err != nil {
 		return GitHubUpdate{}, err
 	}
 	status := "current"
@@ -345,8 +394,6 @@ func (m *Manager) CheckGitHubUpdate(ctx context.Context, ref PackageRef) (GitHub
 	return GitHubUpdate{Status: status, Source: source}, nil
 }
 
-// PreviewGitHubUpdate fixes the reviewed commit and binds installation to the
-// current package. A remote rename or an intervening install cannot replace it.
 func (m *Manager) PreviewGitHubUpdate(ctx context.Context, ref PackageRef, commit string) (Candidate, error) {
 	current, item, err := m.currentPackage(ref.Kind, ref.ID)
 	if err != nil {
@@ -369,4 +416,55 @@ func (m *Manager) PreviewGitHubUpdate(ctx context.Context, ref PackageRef, commi
 	m.candidates[candidate.ID].replaces = &current.Ref
 	m.mu.Unlock()
 	return candidate, nil
+}
+
+func (m *Manager) ImportGitHub(ctx context.Context, source GitHubSource) (DevelopmentSource, error) {
+	source, files, err := m.downloadGitHubSource(ctx, source)
+	if err != nil {
+		return DevelopmentSource{}, err
+	}
+	kind, manifest, _, err := githubPackageRoot(source.Path, files)
+	if err != nil {
+		return DevelopmentSource{}, err
+	}
+	_, repoName, _ := strings.Cut(strings.TrimPrefix(source.URL, "https://github.com/"), "/")
+	record, err := m.registry.CreateDirectory(project.CreateDirectoryRequest{Name: repoName + "-" + uuid.NewString()[:8]})
+	if err != nil {
+		return DevelopmentSource{}, err
+	}
+	layout, err := m.registry.Layout(record)
+	if err != nil {
+		return DevelopmentSource{}, err
+	}
+	root, err := os.OpenRoot(layout.ContentRoot)
+	if err != nil {
+		return DevelopmentSource{}, err
+	}
+	defer root.Close()
+	for name, data := range files {
+		if err := ctx.Err(); err != nil {
+			return DevelopmentSource{}, err
+		}
+		if err := root.MkdirAll(filepath.ToSlash(filepath.Dir(name)), 0o700); err != nil {
+			return DevelopmentSource{}, err
+		}
+		file, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err != nil {
+			return DevelopmentSource{}, err
+		}
+		_, writeErr := file.Write(data)
+		closeErr := file.Close()
+		if writeErr != nil {
+			return DevelopmentSource{}, writeErr
+		}
+		if closeErr != nil {
+			return DevelopmentSource{}, closeErr
+		}
+	}
+	dev := Development{ID: uuid.NewString(), Kind: kind, ProjectID: record.ID, RelativePath: source.Path, Source: &source}
+	if err := writeJSON(filepath.Join(layout.StoreRoot, "development.json"), []Development{dev}); err != nil {
+		return DevelopmentSource{}, err
+	}
+	slog.Info("platform_github_source_imported", "project", record.ID, "repository", source.URL, "commit", source.Commit)
+	return DevelopmentSource{Development: dev, ProjectName: record.Name, Manifest: &manifest}, nil
 }

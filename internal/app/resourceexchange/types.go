@@ -1,6 +1,10 @@
+// Package resourceexchange coordinates portable resource delivery. Domain
+// libraries and the extension platform remain the owners of installed content.
 package resourceexchange
 
 import (
+	"errors"
+	"net/http"
 	"sync"
 	"time"
 
@@ -9,6 +13,24 @@ import (
 	"denova/internal/book/character"
 	"denova/internal/platform"
 	"denova/internal/project"
+)
+
+// Sentinel errors identify decisions the user can resolve without exposing host paths.
+var (
+	ErrCreatorInvalid       = errors.New("creator instructions must be valid non-empty UTF-8 text within the Project context limit")
+	ErrLocalModified        = errors.New("local resource changed; explicit replacement required")
+	ErrResourceOwned        = errors.New("resource belongs to another tracked installation")
+	ErrSkillExists          = errors.New("Skill already exists; choose another name")
+	ErrSourceChanged        = errors.New("source identity changed; stop tracking before adopting another source")
+	ErrBundleOwned          = errors.New("extension belongs to a resource bundle; update that installation")
+	ErrResourcesBusy        = errors.New("resources are in use by a running task")
+	ErrReferenceChanged     = errors.New("referenced extension changed or is unavailable")
+	ErrImportReviewRequired = errors.New("character card import requires duplicate review")
+)
+
+const (
+	CatalogURL      = config.DefaultMarketRegistryURL
+	maxCatalogBytes = 4 << 20
 )
 
 type Service struct {
@@ -23,9 +45,15 @@ func New(root string, registry *project.Registry, catalog *resourcecatalog.Servi
 	return &Service{root: root, registry: registry, catalog: catalog, platform: extensions}
 }
 
-// PackageInfo is the single author-maintained identity and presentation record.
-// Text fields use Locale; Translations contains other languages only. Market
-// discovery derives resource kinds and source dates instead of duplicating them.
+type Source struct {
+	Kind     string `json:"kind"`
+	URL      string `json:"url,omitempty"`
+	Ref      string `json:"ref,omitempty"`
+	Path     string `json:"path,omitempty"`
+	Commit   string `json:"commit,omitempty"`
+	Filename string `json:"filename,omitempty"`
+}
+
 type PackageInfo struct {
 	ID            string                        `json:"id"`
 	Name          string                        `json:"name"`
@@ -65,6 +93,22 @@ type Manifest struct {
 	GameDefaults  *PackageGameDefaults `json:"game_defaults,omitempty"`
 }
 
+type PackageGameDefaults struct {
+	NarrativeStyleID   string                    `json:"narrative_style_id,omitempty"`
+	ImagePresetID      string                    `json:"image_preset_id,omitempty"`
+	PlanningTemplateID string                    `json:"planning_template_id,omitempty"`
+	ActorStateID       string                    `json:"actor_state_id,omitempty"`
+	RuleSystemID       string                    `json:"rule_system_id,omitempty"`
+	EventPackageIDs    []string                  `json:"event_package_ids,omitempty"`
+	DefaultBackground  *PackageDefaultBackground `json:"default_background,omitempty"`
+}
+
+type PackageDefaultBackground struct {
+	ResourceID string `json:"resource_id"`
+	ItemID     string `json:"item_id"`
+	AssetPath  string `json:"asset_path"`
+}
+
 type PreviewResource struct {
 	ItemCount int `json:"item_count,omitempty"`
 	Resource
@@ -98,9 +142,6 @@ type LocalRef struct {
 	ID        string `json:"id"`
 }
 
-// CollectionMember tracks a source item inside a collection without adding a second library.
-// Digest is the last applied local content; SourceDigest is the last reviewed
-// upstream content. Keeping a local edit advances only SourceDigest.
 type CollectionMember struct {
 	ID              string `json:"id"`
 	Digest          string `json:"digest"`
@@ -109,8 +150,6 @@ type CollectionMember struct {
 }
 
 type Binding struct {
-	// AppliedRelease retains the extension baseline when a newer source is
-	// acknowledged without replacing the user's current release.
 	AppliedRelease  string                      `json:"applied_release,omitempty"`
 	Requires        []string                    `json:"requires,omitempty"`
 	Members         map[string]CollectionMember `json:"members,omitempty"`
@@ -123,8 +162,6 @@ type Binding struct {
 }
 
 type Installation struct {
-	// ReviewedSource describes the last reviewed package, including unselected
-	// resources. It prevents repeated notices for deliberately omitted additions.
 	ReviewedSource   string                       `json:"reviewed_source,omitempty"`
 	GameDefaults     *config.GameCreationDefaults `json:"game_defaults,omitempty"`
 	PendingPreviewID string                       `json:"pending_preview_id,omitempty"`
@@ -143,11 +180,7 @@ type Installation struct {
 }
 
 type PlanRequest struct {
-	// SharedResources selects reuse (default) or independent copies on new imports.
-	// Extensions retain their fixed identity and cannot be copied.
-	SharedResources string `json:"shared_resources,omitempty"`
-	// Resolutions are explicit conflict choices, keyed by resource and member ID.
-	// The empty member ID addresses an indivisible resource (e.g. a Skill).
+	SharedResources    string                       `json:"shared_resources,omitempty"`
 	Resolutions        map[string]map[string]string `json:"resolutions,omitempty"`
 	GameDefaultsFields []string                     `json:"game_defaults_fields,omitempty"`
 	automatic          bool
@@ -161,17 +194,10 @@ type PlanRequest struct {
 	Grants             map[string][]string `json:"grants,omitempty"`
 	Names              map[string]string   `json:"names,omitempty"`
 	ReplaceModified    bool                `json:"replace_modified,omitempty"`
-	// OverrideByDetail enables character card duplicate review with suggestions
-	// based on detail. Only the character card handler sets it.
-	OverrideByDetail bool `json:"-"`
-	// ConfirmReview is assembled by the character card handler from the held
-	// server plan and the user's choices.
-	ConfirmReview *ConfirmReview `json:"-"`
+	OverrideByDetail   bool                `json:"-"`
+	ConfirmReview      *ConfirmReview      `json:"-"`
 }
 
-// ConfirmReview is the confirmation payload of a character card import: the
-// reviewed duplicates (with preview-time local ID and version) and the
-// per-name decisions the user made about them.
 type ConfirmReview struct {
 	Duplicates []ImportDuplicate `json:"duplicates"`
 	Choices    map[string]string `json:"choices"`
@@ -186,45 +212,16 @@ type PlanItem struct {
 	Grants     []string            `json:"grants,omitempty"`
 }
 
-type Plan struct {
-	Updates             []UpdateItem                 `json:"updates,omitempty"`
-	SkillGuards         []Binding                    `json:"skill_guards,omitempty"`
-	GameDefaultsBefore  *config.GameCreationDefaults `json:"game_defaults_before,omitempty"`
-	GameDefaultsApplied *config.GameCreationDefaults `json:"game_defaults_applied,omitempty"`
-	BackupID            string                       `json:"backup_id,omitempty"`
-	ID                  string                       `json:"plan_id"`
-	PreviewID           string                       `json:"preview_id"`
-	CandidateID         string                       `json:"candidate_id"`
-	ExpiresAt           time.Time                    `json:"expires_at"`
-	Installation        Installation                 `json:"installation"`
-	Items               []PlanItem                   `json:"items"`
-	PlatformState       string                       `json:"platform_state,omitempty"`
-	Changes             []fileChange                 `json:"changes,omitempty"`
-
-	// ImportOverrides and ImportSkipped report the decisions made for character
-	// card duplicates.
-	ImportOverrides []string `json:"import_overrides,omitempty"`
-	ImportSkipped   []string `json:"import_skipped,omitempty"`
-
-	// ImportDuplicates lists same-name lore entries on a plan awaiting review,
-	// with suggested resolutions and the local identities and versions.
-	ImportDuplicates []ImportDuplicate `json:"import_duplicates,omitempty"`
-
-	// ImportChanged reports edits or removals since review. ImportUnreviewed
-	// reports new collisions and duplicates without a decision.
-	ImportChanged    []string `json:"import_changed,omitempty"`
-	ImportUnreviewed []string `json:"import_unreviewed,omitempty"`
-
-	// Unavailable selections keep the review visible but prevent application
-	// until resources are resolved or the user deselects those defaults.
-	GameDefaultsUnavailable []string `json:"game_defaults_unavailable,omitempty"`
+type UpdateItem struct {
+	ResourceID string `json:"resource_id"`
+	MemberID   string `json:"member_id,omitempty"`
+	Name       string `json:"name"`
+	State      string `json:"state"`
+	Conflict   bool   `json:"conflict,omitempty"`
+	Resolution string `json:"resolution,omitempty"`
+	Missing    bool   `json:"missing,omitempty"`
 }
 
-// ImportDuplicate reports a same-name lore entry detected during a character
-// card import: the existing local entry against the incoming entry, with the
-// backend's automatic resolution suggestion ("override" or "keep"). ExistingID
-// and ExistingVersion bind the review to the exact local entry the user saw:
-// confirmation only replaces an entry whose identity and digest still match.
 type ImportDuplicate struct {
 	Name            string `json:"name"`
 	ExistingPreview string `json:"existing_preview"`
@@ -234,10 +231,123 @@ type ImportDuplicate struct {
 	ExistingVersion string `json:"existing_version"`
 }
 
+type Plan struct {
+	Updates                 []UpdateItem                 `json:"updates,omitempty"`
+	SkillGuards             []Binding                    `json:"skill_guards,omitempty"`
+	GameDefaultsBefore      *config.GameCreationDefaults `json:"game_defaults_before,omitempty"`
+	GameDefaultsApplied     *config.GameCreationDefaults `json:"game_defaults_applied,omitempty"`
+	BackupID                string                       `json:"backup_id,omitempty"`
+	ID                      string                       `json:"plan_id"`
+	PreviewID               string                       `json:"preview_id"`
+	CandidateID             string                       `json:"candidate_id"`
+	ExpiresAt               time.Time                    `json:"expires_at"`
+	Installation            Installation                 `json:"installation"`
+	Items                   []PlanItem                   `json:"items"`
+	PlatformState           string                       `json:"platform_state,omitempty"`
+	Changes                 []fileChange                 `json:"changes,omitempty"`
+	ImportOverrides         []string                     `json:"import_overrides,omitempty"`
+	ImportSkipped           []string                     `json:"import_skipped,omitempty"`
+	ImportDuplicates        []ImportDuplicate            `json:"import_duplicates,omitempty"`
+	ImportChanged           []string                     `json:"import_changed,omitempty"`
+	ImportUnreviewed        []string                     `json:"import_unreviewed,omitempty"`
+	GameDefaultsUnavailable []string                     `json:"game_defaults_unavailable,omitempty"`
+}
+
 // PublicPlan excludes staged bytes and filesystem locations from API responses.
 func (p Plan) PublicPlan() Plan { p.Changes = nil; p.SkillGuards = nil; return p }
 
 // NeedsImportReview reports whether a character card plan is awaiting review.
 func (p Plan) NeedsImportReview() bool {
 	return len(p.ImportDuplicates) > 0 || len(p.ImportChanged) > 0 || len(p.ImportUnreviewed) > 0
+}
+
+type ExportResource struct {
+	ItemCount   int      `json:"item_count,omitempty"`
+	Local       LocalRef `json:"local"`
+	Name        string   `json:"name"`
+	Description string   `json:"description,omitempty"`
+}
+
+type ExportRequest struct {
+	InstallationID string      `json:"installation_id,omitempty"`
+	Package        PackageInfo `json:"package"`
+	Resources      []LocalRef  `json:"resources"`
+	Native         bool        `json:"native,omitempty"`
+}
+
+type ExportDefinition struct {
+	ExportRequest
+	Revision string `json:"revision,omitempty"`
+}
+
+type ExportPlan struct {
+	ID        string      `json:"export_id"`
+	Package   PackageInfo `json:"package"`
+	Resources []Resource  `json:"resources"`
+	Files     int         `json:"files"`
+	Bytes     int         `json:"bytes"`
+	ExpiresAt time.Time   `json:"expires_at"`
+}
+
+type Backup struct {
+	ID        string    `json:"backup_id"`
+	State     string    `json:"state"`
+	CreatedAt time.Time `json:"created_at"`
+	Files     int       `json:"files"`
+}
+
+type PreviewFile struct {
+	Path  string `json:"path"`
+	Bytes int    `json:"bytes"`
+}
+
+type CollectionPreviewItem struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Description string `json:"brief_description,omitempty"`
+}
+
+type ResourceFiles struct {
+	Items     []CollectionPreviewItem `json:"items,omitempty"`
+	Files     []PreviewFile           `json:"files"`
+	Path      string                  `json:"path,omitempty"`
+	Content   string                  `json:"content,omitempty"`
+	Truncated bool                    `json:"truncated"`
+	Binary    bool                    `json:"binary"`
+}
+
+type MarketEntry struct {
+	ID            string            `json:"id"`
+	Name          map[string]string `json:"name"`
+	Description   map[string]string `json:"description"`
+	Author        string            `json:"author"`
+	Format        string            `json:"format"`
+	Kinds         []string          `json:"kinds"`
+	Tags          []string          `json:"tags"`
+	Source        Source            `json:"source"`
+	UpdatedAt     string            `json:"updated_at"`
+	Featured      bool              `json:"featured,omitempty"`
+	Discovery     string            `json:"discovery,omitempty"`
+	Cover         string            `json:"cover,omitempty"`
+	Compatibility map[string]string `json:"compatibility,omitempty"`
+	Usage         map[string]string `json:"usage,omitempty"`
+}
+
+type Catalog struct {
+	SchemaVersion int           `json:"schema_version"`
+	Entries       []MarketEntry `json:"entries"`
+}
+
+type MarketSnapshot struct {
+	Catalog
+	RegistryURL string    `json:"registry_url"`
+	FetchedAt   time.Time `json:"fetched_at"`
+	Stale       bool      `json:"stale"`
+	ErrorKey    string    `json:"error_key,omitempty"`
+}
+
+type Market struct {
+	path   string
+	mu     sync.Mutex
+	client *http.Client
 }

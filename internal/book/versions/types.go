@@ -1,7 +1,9 @@
 package versions
 
 import (
+	"context"
 	"errors"
+	"sync"
 	"time"
 
 	"github.com/go-git/go-git/v5/plumbing/filemode"
@@ -13,17 +15,14 @@ const (
 	DefaultTurnSnapshotRetention       = 50
 	MaxVersionFileBytes                = 16 * 1024 * 1024
 	defaultDiffMaxTotalBytes           = 16 * 1024 * 1024
-)
+	defaultAutoVersionIdleDelay        = 30 * time.Second
 
-const (
 	VersionSourceManual         = "manual"
 	VersionSourceTimer          = "timer"
 	VersionSourceAgent          = "agent"
 	VersionSourceRollbackBackup = "rollback_backup"
 	VersionSourceTurn           = "turn"
-)
 
-const (
 	VersionRestoreScopeWorkspace = "workspace"
 	VersionRestoreScopePaths     = "paths"
 )
@@ -41,8 +40,53 @@ var (
 	ErrVersionClean    = errors.New("workspace has no changes to save")
 )
 
-// SnapshotFileStat holds precomputed per-file line diff stats so summary cards
-// render without hydrating full file contents.
+type SnapshotGuard func(ctx context.Context, action func() error) error
+
+type Service struct {
+	workspace, repository string
+	snapshotGuard         SnapshotGuard
+	mu                    sync.Mutex
+
+	autoMu               sync.Mutex
+	autoTimer            *time.Timer
+	autoGeneration       uint64
+	autoRunning          bool
+	autoClosed           bool
+	autoSettings         VersionAutoSettings
+	autoVersionIdleDelay time.Duration
+}
+
+func NewService(workspace, repository string) *Service {
+	return &Service{workspace: workspace, repository: repository, autoVersionIdleDelay: defaultAutoVersionIdleDelay}
+}
+
+func (s *Service) SetSnapshotGuard(guard SnapshotGuard) {
+	if s == nil {
+		return
+	}
+	s.autoMu.Lock()
+	s.snapshotGuard = guard
+	s.autoMu.Unlock()
+}
+
+func (s *Service) runWithSnapshotGuard(ctx context.Context, action func() error) error {
+	s.autoMu.Lock()
+	guard := s.snapshotGuard
+	s.autoMu.Unlock()
+	if guard == nil {
+		return action()
+	}
+	return guard(ctx, action)
+}
+
+func DefaultAutoSettings() VersionAutoSettings {
+	return VersionAutoSettings{
+		TimedEnabled:         true,
+		TimedIntervalMinutes: DefaultTimedVersionIntervalMinutes,
+		Retention:            DefaultAutoVersionRetention,
+	}
+}
+
 type SnapshotFileStat struct {
 	Path      string `json:"path"`
 	Status    string `json:"status"`
@@ -50,8 +94,6 @@ type SnapshotFileStat struct {
 	Deletions int    `json:"deletions"`
 }
 
-// VersionEntry describes one snapshot commit in the Project's local repository
-// (either a history version or a per-turn Agent checkpoint).
 type VersionEntry struct {
 	ID                string             `json:"id"`
 	Message           string             `json:"message"`
@@ -68,14 +110,12 @@ type VersionEntry struct {
 	Files             []SnapshotFileStat `json:"files,omitempty"`
 }
 
-// SnapshotFilter filters ListSnapshots results.
 type SnapshotFilter struct {
 	Source    string
 	SessionID string
 	Limit     int
 }
 
-// TurnCheckpointHandle connects BeginTurnCheckpoint with FinishTurnCheckpoint.
 type TurnCheckpointHandle struct {
 	RunID      string
 	SessionID  string
@@ -157,7 +197,6 @@ type VersionDiff struct {
 	MissingInModified bool                  `json:"missing_in_modified,omitempty"`
 }
 
-// VersionDiffOptions controls snapshot diff comparison scope and payload bounds.
 type VersionDiffOptions struct {
 	Path          string
 	Paths         []string
@@ -167,7 +206,6 @@ type VersionDiffOptions struct {
 	MaxTotalBytes int
 }
 
-// VersionFileDiff is the content projection for one changed file.
 type VersionFileDiff struct {
 	Path              string `json:"path"`
 	Status            string `json:"status"`
@@ -197,14 +235,12 @@ type VersionAutoResult struct {
 }
 
 type versionFileData struct {
-	Path       string
-	Abs        string
-	Hash       string
-	Size       int64
-	Chars      int
-	Text       bool
-	Mode       filemode.FileMode
-	ModifiedAt time.Time
+	Path, Abs, Hash string
+	Size            int64
+	Chars           int
+	Text            bool
+	Mode            filemode.FileMode
+	ModifiedAt      time.Time
 }
 
 type workspaceSnapshot struct {

@@ -17,16 +17,17 @@ import (
 	agentlifecycle "denova/internal/agents/lifecycle"
 	agentrun "denova/internal/agents/run"
 	productsession "denova/internal/agents/session"
-
 	"github.com/alfredxw/denova/agent"
 	agentevent "github.com/alfredxw/denova/agent/lifecycle/event"
 	agentinteraction "github.com/alfredxw/denova/agent/lifecycle/interaction"
 	agentmodel "github.com/alfredxw/denova/agent/model"
 	agentschema "github.com/alfredxw/denova/agent/schema"
+	agentcanonical "github.com/alfredxw/denova/agent/session/canonical"
+	agenttool "github.com/alfredxw/denova/agent/tool"
+	publictools "github.com/alfredxw/denova/agent/tool/builtin"
+	"github.com/invopop/jsonschema"
 )
 
-// ModelResolver resolves an explicitly selected profile without exposing keys.
-// Its stable identity excludes credentials and must change with model behavior.
 type ModelResolver func(context.Context, string) (agentmodel.BaseChatModel, agentschema.CapabilityIdentity, error)
 
 type AgentService struct {
@@ -68,16 +69,23 @@ type RunRef struct {
 	Agent AgentRef `json:"agent"`
 	RunID string   `json:"runId"`
 }
+
 type RunResult struct {
 	Interactions []agentinteraction.InteractionRequest `json:"interactions,omitempty"`
 	Run          RunRef                                `json:"run"`
-	Status       string                                `json:"status" jsonschema:"enum=accepted,enum=running,enum=waiting,enum=completed,enum=failed,enum=aborted,enum=incomplete"`
+	Status       string                                `json:"status"`
 	Text         string                                `json:"text"`
 	Error        *Error                                `json:"error,omitempty"`
 	Completion   *struct {
 		Agent    AgentRef `json:"agent"`
 		RecordID string   `json:"recordId"`
 	} `json:"completion,omitempty"`
+}
+
+type EnsureAgentSession struct {
+	ProjectID  string `json:"projectId"`
+	Definition string `json:"definition"`
+	Key        string `json:"key"`
 }
 
 type agentReceipt struct {
@@ -87,19 +95,16 @@ type agentReceipt struct {
 }
 
 type agentExecution struct {
-	runtime  *Runtime
-	owner    *agent.Agent
-	session  *agent.Session
-	product  *productsession.Session
-	run      *agent.Run
-	receipt  agentReceipt
-	revision uint64
-	done     chan struct{}
-	// Event cursors are process-local. The sequence includes the random process
-	// generation so a cursor from before a restart cannot look current.
-	generation string
-	events     []streamEvent
-	// Pending questions are an event projection; the Agent journal owns answers.
+	runtime      *Runtime
+	owner        *agent.Agent
+	session      *agent.Session
+	product      *productsession.Session
+	run          *agent.Run
+	receipt      agentReceipt
+	revision     uint64
+	done         chan struct{}
+	generation   string
+	events       []streamEvent
 	interactions []agentinteraction.InteractionRequest
 	next         uint64
 	mu           sync.Mutex
@@ -117,9 +122,7 @@ func stableID(parts ...string) string {
 
 func agentReference(projectID, sessionID string) AgentRef {
 	ref := AgentRef{SessionID: sessionID}
-	ref.Owner.Kind = "session"
-	ref.Owner.ProjectID = projectID
-	ref.Owner.SessionID = sessionID
+	ref.Owner.Kind, ref.Owner.ProjectID, ref.Owner.SessionID = "session", projectID, sessionID
 	return ref
 }
 
@@ -130,8 +133,7 @@ func (s *AgentService) product(projectID, sessionID string, create bool) (*produ
 	}
 	store := s.projects[projectID]
 	if store == nil {
-		store, err = productsession.NewStore(layout.SessionsDir())
-		if err != nil {
+		if store, err = productsession.NewStore(layout.SessionsDir()); err != nil {
 			return nil, err
 		}
 		s.projects[projectID] = store
@@ -143,39 +145,32 @@ func (s *AgentService) product(projectID, sessionID string, create bool) (*produ
 }
 
 func (s *AgentService) definition(runtime *Runtime, caller *activation, id string) (agentConfig, error) {
-	config := agentConfig{Caller: caller.release.Ref.Package, Scope: caller.context.Scope, Definition: id}
+	cfg := agentConfig{Caller: caller.release.Ref.Package, Scope: caller.context.Scope, Definition: id}
 	if id == "builtin/assistant" {
 		if caller.release.Manifest.Game != nil && !slices.Contains(caller.release.Manifest.Game.Uses.Agents, id) {
-			return config, failure("PERMISSION_DENIED", "Built-in assistant is not selected by this game")
+			return cfg, failure("PERMISSION_DENIED", "Built-in assistant is not selected by this game")
 		}
-		config.Content = AgentDefinition{Instructions: "Help the user with their requested creative task.", ModelSlot: "assistant"}
-		config.Provider = ReleaseRef{Package: PackageRef{Kind: Plugin, ID: "builtin"}, ReleaseID: "v1"}
-		config.ModelProfile = runtime.models["builtin/assistant"]
-		return config, nil
+		cfg.Content = AgentDefinition{Instructions: "Help the user with their requested creative task.", ModelSlot: "assistant"}
+		cfg.Provider = ReleaseRef{Package: PackageRef{Kind: Plugin, ID: "builtin"}, ReleaseID: "v1"}
+		cfg.ModelProfile = runtime.models["builtin/assistant"]
+		return cfg, nil
 	}
-
 	if caller.release.Ref.Package.Kind != Game || !strings.HasPrefix(id, "local:") {
-		return config, failure("PERMISSION_DENIED", "Only the calling game's private Agent definitions are available")
+		return cfg, failure("PERMISSION_DENIED", "Only the calling game's private Agent definitions are available")
 	}
 	localID := strings.TrimPrefix(id, "local:")
 	for _, item := range caller.release.Manifest.privateAgents() {
 		if item.ID != localID {
 			continue
 		}
-		if err := readJSON(filepath.Join(s.manager.releasePath(caller.release.Ref), filepath.FromSlash(item.Definition)), &config.Content); err != nil {
-			return config, err
+		if err := readJSON(filepath.Join(s.manager.releasePath(caller.release.Ref), filepath.FromSlash(item.Definition)), &cfg.Content); err != nil {
+			return cfg, err
 		}
-		config.Provider = caller.release.Ref
-		config.ModelProfile = runtime.models["local:"+config.Content.ModelSlot]
-		return config, nil
+		cfg.Provider = caller.release.Ref
+		cfg.ModelProfile = runtime.models["local:"+cfg.Content.ModelSlot]
+		return cfg, nil
 	}
-	return config, failure("NOT_FOUND", "Agent definition %s is unavailable", id)
-}
-
-type EnsureAgentSession struct {
-	ProjectID  string `json:"projectId"`
-	Definition string `json:"definition"`
-	Key        string `json:"key" jsonschema:"minLength=1,maxLength=256"`
+	return cfg, failure("NOT_FOUND", "Agent definition %s is unavailable", id)
 }
 
 func (s *AgentService) ensure(ctx context.Context, runtime *Runtime, caller *activation, request EnsureAgentSession) (AgentSession, bool, error) {
@@ -187,20 +182,18 @@ func (s *AgentService) ensure(ctx context.Context, runtime *Runtime, caller *act
 	if strings.TrimSpace(request.Key) == "" || len(request.Key) > 256 {
 		return AgentSession{}, false, failure("INVALID_ARGUMENT", "Session key must contain 1..256 bytes")
 	}
-	config, err := s.definition(runtime, caller, request.Definition)
+	cfg, err := s.definition(runtime, caller, request.Definition)
 	if err != nil {
 		return AgentSession{}, false, err
 	}
-	config.Key = request.Key
-	if config.ModelProfile == "" {
+	cfg.Key = request.Key
+	if cfg.ModelProfile == "" {
 		return AgentSession{}, false, failure("NOT_CONFIGURED", "Select a model for %s", request.Definition)
 	}
-	_, config.ModelIdentity, err = s.model(ctx, config.ModelProfile)
-	if err != nil {
-		return AgentSession{}, false, failure("NOT_CONFIGURED", "Resolve model profile %s: %v", config.ModelProfile, err)
+	if _, cfg.ModelIdentity, err = s.model(ctx, cfg.ModelProfile); err != nil {
+		return AgentSession{}, false, failure("NOT_CONFIGURED", "Resolve model profile %s: %v", cfg.ModelProfile, err)
 	}
-
-	id := "platform-" + stableID(string(caller.release.Ref.Package.Kind), caller.release.Manifest.ID, config.Scope.Kind, config.Scope.InstanceID, config.Scope.ProjectID, config.Scope.SessionID, config.Key)
+	id := "platform-" + stableID(string(caller.release.Ref.Package.Kind), caller.release.Manifest.ID, cfg.Scope.Kind, cfg.Scope.InstanceID, cfg.Scope.ProjectID, cfg.Scope.SessionID, cfg.Key)
 	product, err := s.product(request.ProjectID, id, true)
 	if err != nil {
 		return AgentSession{}, false, err
@@ -209,7 +202,7 @@ func (s *AgentService) ensure(ctx context.Context, runtime *Runtime, caller *act
 	if err != nil {
 		return AgentSession{}, false, err
 	}
-	raw, _ := json.Marshal(config)
+	raw, _ := json.Marshal(cfg)
 	if revision == 0 {
 		if _, err := product.SetPlatformRecord(ctx, "configuration", 0, raw); err != nil {
 			return AgentSession{}, false, err
@@ -219,12 +212,11 @@ func (s *AgentService) ensure(ctx context.Context, runtime *Runtime, caller *act
 		if err := json.Unmarshal(existing, &frozen); err != nil {
 			return AgentSession{}, false, err
 		}
-		canonical, _ := json.Marshal(frozen)
-		if string(canonical) != string(raw) {
+		if canonical, _ := json.Marshal(frozen); string(canonical) != string(raw) {
 			return AgentSession{}, false, failure("IDEMPOTENCY_CONFLICT", "Session key %s already has another frozen definition or model selection", request.Key)
 		}
 	}
-	return AgentSession{Ref: agentReference(request.ProjectID, id), Definition: config.Definition, Key: config.Key}, revision == 0, nil
+	return AgentSession{Ref: agentReference(request.ProjectID, id), Definition: cfg.Definition, Key: cfg.Key}, revision == 0, nil
 }
 
 func (s *AgentService) authorizedSession(ctx context.Context, caller *activation, id string) (*productsession.Session, agentConfig, error) {
@@ -239,25 +231,23 @@ func (s *AgentService) authorizedSession(ctx context.Context, caller *activation
 	if err != nil {
 		return nil, agentConfig{}, err
 	}
-	var config agentConfig
-	if err := json.Unmarshal(raw, &config); err != nil {
-		return nil, config, err
+	var cfg agentConfig
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return nil, cfg, err
 	}
-	if config.Caller != caller.release.Ref.Package || config.Scope != caller.context.Scope {
-		return nil, config, failure("PERMISSION_DENIED", "Session belongs to another product or scope")
+	if cfg.Caller != caller.release.Ref.Package || cfg.Scope != caller.context.Scope {
+		return nil, cfg, failure("PERMISSION_DENIED", "Session belongs to another product or scope")
 	}
-	return product, config, nil
+	return product, cfg, nil
 }
 
 func (s *AgentService) start(ctx context.Context, runtime *Runtime, caller *activation, id, commandID, text string, pageContext ...json.RawMessage) (RunResult, error) {
 	if commandID == "" || len(commandID) > 256 || strings.TrimSpace(text) == "" || len(text) > 256<<10 {
 		return RunResult{}, failure("INVALID_ARGUMENT", "commandId and bounded input text are required")
 	}
-	if len(pageContext) > 0 && len(pageContext[0]) > 0 && string(pageContext[0]) != "null" {
-		if len(pageContext[0]) > 32<<10 || !json.Valid(pageContext[0]) {
-			return RunResult{}, failure("LIMIT_EXCEEDED", "Page context must be valid JSON up to 32 KiB")
-		}
-
+	hasPageCtx := len(pageContext) > 0 && len(pageContext[0]) > 0 && string(pageContext[0]) != "null"
+	if hasPageCtx && (len(pageContext[0]) > 32<<10 || !json.Valid(pageContext[0])) {
+		return RunResult{}, failure("LIMIT_EXCEEDED", "Page context must be valid JSON up to 32 KiB")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -265,10 +255,9 @@ func (s *AgentService) start(ctx context.Context, runtime *Runtime, caller *acti
 	if err != nil {
 		return RunResult{}, err
 	}
-	requestKey := stableID(commandID)
-	inputHash := stableID(text)
+	requestKey, inputHash := stableID(commandID), stableID(text)
 	var fragments []agentschema.ContextFragment
-	if len(pageContext) > 0 && len(pageContext[0]) > 0 && string(pageContext[0]) != "null" {
+	if hasPageCtx {
 		inputHash = stableID(text, string(pageContext[0]))
 		fragments = []agentschema.ContextFragment{{Source: "platform_page", Purpose: "User-provided current page, selected region and references", Resource: frozen.Definition, Stability: agentschema.ContextTurn, Placement: agentschema.ContextFinalUserPrefix, Rendering: agentschema.ContextRenderAttributed, Content: string(pageContext[0]), HardLimit: 32 << 10}}
 	}
@@ -286,20 +275,20 @@ func (s *AgentService) start(ctx context.Context, runtime *Runtime, caller *acti
 		}
 		return s.resultLocked(receipt), nil
 	}
-	if current := s.live[id]; current != nil {
+	if cur := s.live[id]; cur != nil {
 		select {
-		case <-current.done:
-			_ = current.owner.Close(context.Background())
+		case <-cur.done:
+			_ = cur.owner.Close(context.Background())
 			delete(s.live, id)
 		default:
 			return RunResult{}, failure("SESSION_BUSY", "Session %s already has an active run", id)
 		}
 	}
-	current, err := s.definition(runtime, caller, frozen.Definition)
+	curDef, err := s.definition(runtime, caller, frozen.Definition)
 	if err != nil {
 		return RunResult{}, err
 	}
-	if current.Provider != frozen.Provider {
+	if curDef.Provider != frozen.Provider {
 		return RunResult{}, failure("API_INCOMPATIBLE", "Session requires its frozen definition release")
 	}
 	ownerContext := runtime.executionContext(ctx)
@@ -326,9 +315,8 @@ func (s *AgentService) start(ctx context.Context, runtime *Runtime, caller *acti
 	if err != nil {
 		return RunResult{}, err
 	}
-	definition := agent.Definition{Key: "platform/" + frozen.Definition, Name: frozen.Definition, Model: model, ModelIdentity: modelIdentity, Instructions: frozen.Content.Instructions, Tools: tools, Canonical: productCanonical{product: product}, Permission: permission}
-
-	owner, err := agent.New(ownerContext, definition, agent.WithSessionStore(s.store))
+	def := agent.Definition{Key: "platform/" + frozen.Definition, Name: frozen.Definition, Model: model, ModelIdentity: modelIdentity, Instructions: frozen.Content.Instructions, Tools: tools, Canonical: productCanonical{product: product}, Permission: permission}
+	owner, err := agent.New(ownerContext, def, agent.WithSessionStore(s.store))
 	if err != nil {
 		return RunResult{}, err
 	}
@@ -377,13 +365,13 @@ func (s *AgentService) start(ctx context.Context, runtime *Runtime, caller *acti
 }
 
 func (s *AgentService) resultLocked(receipt agentReceipt) RunResult {
-	if current := s.live[receipt.Result.Run.Agent.SessionID]; current != nil {
-		current.mu.Lock()
-		defer current.mu.Unlock()
-		if current.receipt.CommandID == receipt.CommandID {
-			result := current.receipt.Result
-			result.Interactions = slices.Clone(current.interactions)
-			return result
+	if cur := s.live[receipt.Result.Run.Agent.SessionID]; cur != nil {
+		cur.mu.Lock()
+		defer cur.mu.Unlock()
+		if cur.receipt.CommandID == receipt.CommandID {
+			res := cur.receipt.Result
+			res.Interactions = slices.Clone(cur.interactions)
+			return res
 		}
 	}
 	if receipt.Result.Status == "accepted" || receipt.Result.Status == "running" || receipt.Result.Status == "waiting" {
@@ -429,4 +417,194 @@ func (s *AgentService) Close(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// --- Canonical journal adapter & Agent tools ---
+
+type productCanonical struct{ product *productsession.Session }
+
+func (productCanonical) Identity() agentschema.CapabilityIdentity {
+	return agentschema.CapabilityIdentity{Kind: "denova.platform.canonical", Version: 1}
+}
+
+func commitIdentity(id agentcanonical.CommitIdentity) productsession.DomainCommitIdentity {
+	return productsession.DomainCommitIdentity{CommandID: id.CommandID, OperationID: id.RunID, Cycle: id.Cycle}
+}
+
+func (c productCanonical) MaterializeInput(ctx context.Context, req agentcanonical.InputCommitRequest) (agentcanonical.CommitReceipt, error) {
+	intent, err := productsession.NewDomainCommitIntent(commitIdentity(req.Identity), &agentschema.Message{Role: agentschema.User, Content: req.Input.Text}, productsession.MessageMetadata{RunID: req.Identity.RunID})
+	if err != nil {
+		return agentcanonical.CommitReceipt{}, err
+	}
+	intent.Checkpoint = req.Checkpoint
+	receipt, err := c.product.CommitDomainMessageContext(ctx, intent)
+	return agentcanonical.CommitReceipt{Revision: fmt.Sprint(receipt.ContextRevision)}, err
+}
+
+func (c productCanonical) CommitOutput(ctx context.Context, req agentcanonical.OutputCommitRequest) (agentcanonical.OutputCommitReceipt, error) {
+	intent, err := productsession.NewDomainCommitIntent(commitIdentity(req.Identity), &req.Message, productsession.MessageMetadata{RunID: req.Identity.RunID})
+	if err != nil {
+		return agentcanonical.OutputCommitReceipt{}, err
+	}
+	intent.Checkpoint = req.Checkpoint
+	receipt, err := c.product.CommitDomainMessageContext(ctx, intent)
+	return agentcanonical.OutputCommitReceipt{Revision: fmt.Sprint(receipt.ContextRevision)}, err
+}
+
+func (c productCanonical) CommitContext(ctx context.Context, req agentcanonical.ContextCommitRequest) (agentcanonical.CommitReceipt, error) {
+	snapshot, err := c.product.SnapshotContext()
+	if err != nil {
+		return agentcanonical.CommitReceipt{}, err
+	}
+	messages := make([]*agentschema.Message, len(req.Messages))
+	for i := range req.Messages {
+		messages[i] = &req.Messages[i]
+	}
+	receipt, err := c.product.CommitContextBatch(ctx, snapshot.Cursor, commitIdentity(req.Identity), req.Sequence, messages, req.Checkpoint)
+	return agentcanonical.CommitReceipt{Revision: fmt.Sprint(receipt.ContextRevision)}, err
+}
+
+type httpAgentTool struct {
+	invoke func(context.Context, json.RawMessage) (ToolResult, error)
+	info   *agentschema.ToolInfo
+}
+
+func (t *httpAgentTool) Info(context.Context) (*agentschema.ToolInfo, error) { return t.info, nil }
+func (t *httpAgentTool) Run(ctx context.Context, arguments string, _ ...agenttool.ToolOption) (agentschema.ToolResult, error) {
+	input, err := agenttool.NormalizeToolArguments(t.info, arguments)
+	if err != nil {
+		return agentschema.ToolResult{}, err
+	}
+	result, err := t.invoke(ctx, json.RawMessage(input))
+	if err != nil {
+		return agentschema.ToolResult{}, err
+	}
+	content := result.Content
+	if len(result.Data) > 0 {
+		content += "\n\nStructured result:\n" + string(result.Data)
+	}
+	return agentschema.TextToolResult(content), nil
+}
+
+func (m *Manager) agentTool(release Release, tool Tool, settings map[string]any, invoke func(context.Context, json.RawMessage) (ToolResult, error)) (agenttool.ToolDefinition, error) {
+	var def ToolDefinition
+	if err := readJSON(filepath.Join(m.releasePath(release.Ref), filepath.FromSlash(tool.Definition)), &def); err != nil {
+		return agenttool.ToolDefinition{}, err
+	}
+	var schema jsonschema.Schema
+	if err := json.Unmarshal(def.InputSchema, &schema); err != nil {
+		return agenttool.ToolDefinition{}, err
+	}
+	info := &agentschema.ToolInfo{Name: agentToolName(release.Ref.Package.Kind, tool.ID), Desc: def.Description, ParamsOneOf: agentschema.NewParamsOneOfByJSONSchema(&schema)}
+	descriptor := agenttool.ToolDescriptor{
+		Source: agenttool.ToolSourceOther, Execution: agenttool.ToolExecutionParallelRead, MutationScope: agenttool.ToolMutationNone,
+		PostCheck: agenttool.ToolPostCheckNone, Recovery: agenttool.ToolRecoveryReadOnly, ResultProjection: agentschema.ToolResultBoundedModelContext,
+		ResultRetention: agentschema.ToolResultDeferred, Steering: agenttool.SteeringFinishCurrent, MaxResultBytes: MaxDefinitionBytes,
+	}
+	switch def.Effect {
+	case "pure", "read":
+	case "propose", "write":
+		descriptor.Execution, descriptor.MutationScope, descriptor.Recovery = agenttool.ToolExecutionSessionExclusive, agenttool.ToolMutationExternal, agenttool.ToolRecoveryNonIdempotent
+	default:
+		return agenttool.ToolDefinition{}, failure("INVALID_ARGUMENT", "Unsupported tool effect %s", def.Effect)
+	}
+	raw, err := json.Marshal(settings)
+	if err != nil {
+		return agenttool.ToolDefinition{}, err
+	}
+	return agenttool.ToolDefinition{
+		Tool: &httpAgentTool{info: info, invoke: invoke}, Descriptor: descriptor,
+		ImplementationIdentity: agentschema.CapabilityIdentity{Kind: "denova.platform.http_tool", Version: 1, ConfigHash: stableID(release.Digest, string(raw))},
+	}, nil
+}
+
+func (s *AgentService) agentTools(runtime *Runtime, caller *activation, def AgentDefinition) (agenttool.Toolset, error) {
+	resolve := func(ref string) (*activation, string, error) {
+		if strings.HasPrefix(ref, "local:") {
+			if caller.release.Ref.Package.Kind != Game {
+				return nil, "", failure("PERMISSION_DENIED", "Private reference outside a game")
+			}
+			return caller, strings.TrimPrefix(ref, "local:"), nil
+		}
+		providerID, id, external := strings.Cut(ref, "/")
+		if !external {
+			return caller, ref, nil
+		}
+		provider := runtime.providers[providerID]
+		if provider == nil || !runtime.visible(caller, provider, id) {
+			return nil, "", failure("PERMISSION_DENIED", "Capability %s is not selected", ref)
+		}
+		return provider, id, nil
+	}
+	refs := append([]string{}, def.Tools...)
+	for _, ref := range def.Toolsets {
+		provider, id, err := resolve(ref)
+		if err != nil {
+			return nil, err
+		}
+		found := false
+		for _, set := range provider.release.Manifest.contributions().Toolsets {
+			if set.ID != id {
+				continue
+			}
+			found = true
+			for _, tool := range set.Tools {
+				if provider.release.Ref.Package.Kind == Game {
+					refs = append(refs, "local:"+tool)
+				} else {
+					refs = append(refs, provider.release.Manifest.ID+"/"+tool)
+				}
+			}
+		}
+		if !found {
+			return nil, failure("DEPENDENCY_UNAVAILABLE", "Selected capability %s is not a toolset", ref)
+		}
+	}
+	definitions := []agenttool.ToolDefinition{}
+	seen := map[string]bool{}
+	for _, ref := range refs {
+		providerID, id, external := strings.Cut(ref, "/")
+		provider := caller
+		if strings.HasPrefix(ref, "local:") {
+			id = strings.TrimPrefix(ref, "local:")
+		} else if external {
+			provider = runtime.providers[providerID]
+		} else {
+			id = ref
+		}
+		if provider == nil {
+			return nil, failure("DEPENDENCY_UNAVAILABLE", "Tool provider is unavailable")
+		}
+		key := string(provider.release.Ref.Package.Kind) + "/" + provider.release.Manifest.ID + "/" + id
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		found := false
+		for _, tool := range provider.release.Manifest.contributions().Tools {
+			if tool.ID != id {
+				continue
+			}
+			found = true
+			pid := provider.release.Manifest.ID
+			if provider.release.Ref.Package.Kind == Game {
+				pid = "local"
+			}
+			toolDef, err := s.manager.agentTool(provider.release, tool, provider.context.Settings, func(ctx context.Context, input json.RawMessage) (ToolResult, error) {
+				return runtime.invoke(ctx, caller, pid, tool.ID, input)
+			})
+			if err != nil {
+				return nil, err
+			}
+			definitions = append(definitions, toolDef)
+		}
+		if !found {
+			return nil, failure("DEPENDENCY_UNAVAILABLE", "Selected capability %s is not a tool", ref)
+		}
+	}
+	selected, err := agenttool.StaticTools(definitions...)
+	if err != nil {
+		return nil, err
+	}
+	return agenttool.CombineToolsets(publictools.Ask(), selected)
 }

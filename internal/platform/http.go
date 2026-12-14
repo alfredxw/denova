@@ -77,6 +77,212 @@ func readRequest(r *http.Request, out any) error {
 	return decodeJSON(data, out)
 }
 
+type apiCallKey struct{}
+
+type apiCall struct {
+	runtime *Runtime
+	caller  *activation
+	handled bool
+}
+
+type apiResponseWriter struct {
+	http.ResponseWriter
+	call *apiCall
+}
+
+func (w *apiResponseWriter) WriteHeader(code int) {
+	if !w.call.handled {
+		return
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *apiResponseWriter) Write(p []byte) (int, error) {
+	if !w.call.handled {
+		return len(p), nil
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *apiResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+func (w *apiResponseWriter) Flush() {
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+type apiHandler func(http.ResponseWriter, *http.Request, *Runtime, *activation) error
+type apiRouteRegistrar func(string, apiHandler)
+
+func writeOK(w http.ResponseWriter, body any) error {
+	writeResponse(w, http.StatusOK, body)
+	return nil
+}
+
+func writeJSONResult(w http.ResponseWriter, body any, err error) error {
+	if err != nil {
+		return err
+	}
+	return writeOK(w, body)
+}
+
+func readJSONBody[T any](r *http.Request) (T, error) {
+	var out T
+	err := readRequest(r, &out)
+	return out, err
+}
+
+var runtimeAPIMux = newRuntimeAPIMux()
+
+func newRuntimeAPIMux() *http.ServeMux {
+	mux := http.NewServeMux()
+	handle := func(pattern string, fn apiHandler) {
+		mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodHead {
+				return
+			}
+			call := r.Context().Value(apiCallKey{}).(*apiCall)
+			call.handled = true
+			if err := fn(w, r, call.runtime, call.caller); err != nil {
+				writeError(w, err)
+			}
+		})
+	}
+
+	// Core discovery, settings, tools, and scoped data
+	handle("GET /context", func(w http.ResponseWriter, _ *http.Request, _ *Runtime, caller *activation) error {
+		return writeOK(w, caller.context)
+	})
+	handle("GET /settings", func(w http.ResponseWriter, req *http.Request, r *Runtime, caller *activation) error {
+		return r.serveSettings(w, req, caller)
+	})
+	handle("PUT /settings", func(w http.ResponseWriter, req *http.Request, r *Runtime, caller *activation) error {
+		return r.serveSettings(w, req, caller)
+	})
+	handle("GET /capabilities", func(w http.ResponseWriter, _ *http.Request, r *Runtime, caller *activation) error {
+		return writeOK(w, r.capabilities(caller))
+	})
+	handle("GET /openapi.json", func(w http.ResponseWriter, _ *http.Request, _ *Runtime, _ *activation) error {
+		return writeOK(w, OpenAPI())
+	})
+	handle("GET /contributions", func(w http.ResponseWriter, _ *http.Request, r *Runtime, caller *activation) error {
+		return writeOK(w, r.contributionCatalog(caller))
+	})
+	handle("POST /tools/{providerId}/{toolId}/invoke", func(w http.ResponseWriter, req *http.Request, r *Runtime, caller *activation) error {
+		if !slices.Contains(caller.grants, "tools.invoke") {
+			return failure("PERMISSION_DENIED", "tools.invoke is not granted")
+		}
+		input, err := readJSONBody[struct {
+			Input json.RawMessage `json:"input"`
+		}](req)
+		if err != nil {
+			return err
+		}
+		result, err := r.invoke(req.Context(), caller, req.PathValue("providerId"), req.PathValue("toolId"), input.Input)
+		return writeJSONResult(w, result, err)
+	})
+	for _, prefix := range []string{"/game-data", "/plugin-data"} {
+		handle("GET "+prefix+"/files", func(w http.ResponseWriter, req *http.Request, r *Runtime, caller *activation) error {
+			return r.serveDataFiles(w, req, caller)
+		})
+		for _, method := range []string{"GET", "PUT", "DELETE"} {
+			handle(method+" "+prefix+"/file", func(w http.ResponseWriter, req *http.Request, r *Runtime, caller *activation) error {
+				return r.serveDataFile(w, req, caller)
+			})
+		}
+	}
+
+	registerAgentRoutes(handle)
+	registerResourceRoutes(handle)
+	registerImageRoutes(handle)
+	registerStoryRoutes(handle)
+	return mux
+}
+
+func preflightAPI(r *Runtime, caller *activation, method, route string) error {
+	switch {
+	case route == "/story/instances" && method == http.MethodPost:
+		return nil
+	case route == "/story" || strings.HasPrefix(route, "/story/"):
+		perm := "stories.read"
+		if method != http.MethodGet {
+			perm = "stories.write"
+		}
+		if !slices.Contains(caller.grants, perm) || caller.context.Scope.StoryID == "" || caller.context.Scope.Kind != "game-instance" || caller.context.Scope.InstanceID == "" {
+			return failure("PERMISSION_DENIED", "A bound Story and %s permission are required", perm)
+		}
+		if r.manager.stories == nil {
+			return failure("UNSUPPORTED", "Story host is unavailable")
+		}
+	case strings.HasPrefix(route, "/project-content/"), strings.HasPrefix(route, "/library/"), strings.HasPrefix(route, "/assets/"), strings.HasPrefix(route, "/images/"):
+		if r.manager.resources == nil {
+			return failure("NOT_CONFIGURED", "Resource service is unavailable")
+		}
+		var perm string
+		switch {
+		case strings.HasPrefix(route, "/project-content/"):
+			perm = "project.content.read"
+			if method != http.MethodGet {
+				perm = "project.content.write"
+			}
+		case strings.HasPrefix(route, "/library/"):
+			perm = "library.read"
+			if method != http.MethodGet {
+				perm = "library.write"
+			}
+		case strings.HasPrefix(route, "/assets/"):
+			perm = "assets.read"
+			if method != http.MethodGet {
+				perm = "assets.write"
+			}
+		case strings.HasPrefix(route, "/images/"):
+			perm = "images.generate"
+		}
+		if !slices.Contains(caller.grants, perm) {
+			return failure("PERMISSION_DENIED", "%s is not granted", perm)
+		}
+		if caller.context.Scope.ProjectID == "" {
+			return failure("NOT_CONFIGURED", "Select a Project for resource capabilities")
+		}
+		if r.manager.resources.host == nil {
+			return failure("NOT_CONFIGURED", "Resource service is unavailable")
+		}
+	case strings.HasPrefix(route, "/game-data/"), strings.HasPrefix(route, "/plugin-data/"):
+		perm, kind := "gameData", Game
+		if strings.HasPrefix(route, "/plugin-data/") {
+			perm, kind = "pluginData", Plugin
+		}
+		if !slices.Contains(caller.grants, perm) || caller.release.Ref.Package.Kind != kind {
+			return failure("PERMISSION_DENIED", "Own %s permission is required", perm)
+		}
+		if caller.process != nil {
+			return failure("UNSUPPORTED", "This backend owns dataDir directly")
+		}
+	case strings.HasPrefix(route, "/agents/"):
+		if r.manager.agents == nil {
+			return failure("NOT_CONFIGURED", "Agent service is unavailable")
+		}
+		if !slices.Contains(caller.grants, "agents.run") {
+			return failure("PERMISSION_DENIED", "agents.run is not granted")
+		}
+	}
+	return nil
+}
+
+func (r *Runtime) serveAPI(w http.ResponseWriter, request *http.Request, caller *activation, route string) {
+	if err := preflightAPI(r, caller, request.Method, route); err != nil {
+		writeError(w, err)
+		return
+	}
+	call := &apiCall{runtime: r, caller: caller}
+	cloned := request.Clone(context.WithValue(request.Context(), apiCallKey{}, call))
+	cloned.URL.Path = route
+	runtimeAPIMux.ServeHTTP(&apiResponseWriter{ResponseWriter: w, call: call}, cloned)
+	if !call.handled {
+		writeError(w, failure("NOT_FOUND", "Unknown platform route %s %s", request.Method, route))
+	}
+}
+
 func (r *Runtime) ServeHTTP(w http.ResponseWriter, request *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -103,7 +309,9 @@ func (r *Runtime) ServeHTTP(w http.ResponseWriter, request *http.Request) {
 			return
 		}
 		w.Header().Set("Content-Security-Policy", "frame-ancestors "+r.parentOrigin+"; object-src 'none'; base-uri 'self'")
-		r.serveView(w, request)
+		if err := r.serveView(w, request); err != nil {
+			writeError(w, err)
+		}
 		return
 	}
 	origin := request.Header.Get("Origin")
@@ -115,10 +323,10 @@ func (r *Runtime) ServeHTTP(w http.ResponseWriter, request *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", origin)
 		w.Header().Set("Vary", "Origin")
 	}
-	if request.Method == "OPTIONS" {
+	if request.Method == http.MethodOptions {
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE")
 		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Last-Event-ID, X-Denova-Consumer")
-		w.WriteHeader(204)
+		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 	var caller *activation
@@ -148,9 +356,9 @@ func (r *Runtime) ServeHTTP(w http.ResponseWriter, request *http.Request) {
 	defer cancel()
 	stop := context.AfterFunc(r.ctx, cancel)
 	defer stop()
-	if id := consumerID; id != "" {
+	if consumerID != "" {
 		r.mu.RLock()
-		consumer, exists := r.consumers[id]
+		consumer, exists := r.consumers[consumerID]
 		r.mu.RUnlock()
 		if !exists || consumer.ctx.Err() != nil {
 			writeError(w, failure("RUNTIME_UNAVAILABLE", "Plugin consumer has closed"))
@@ -158,76 +366,19 @@ func (r *Runtime) ServeHTTP(w http.ResponseWriter, request *http.Request) {
 		}
 		stopConsumer := context.AfterFunc(consumer.ctx, cancel)
 		defer stopConsumer()
-		ctx = context.WithValue(ctx, consumerContextKey{}, consumerRequest{id: id, ctx: consumer.ctx})
+		ctx = context.WithValue(ctx, consumerContextKey{}, consumerRequest{id: consumerID, ctx: consumer.ctx})
 	}
 	request = request.WithContext(ctx)
-	route := strings.TrimPrefix(request.URL.Path, "/api/platform/v1")
-	switch {
-	case request.Method == "GET" && route == "/context":
-		writeResponse(w, 200, caller.context)
-	case route == "/settings":
-		r.serveSettings(w, request, caller)
-	case request.Method == "GET" && route == "/capabilities":
-		writeResponse(w, 200, r.capabilities(caller))
-	case request.Method == "GET" && route == "/openapi.json":
-		writeResponse(w, 200, OpenAPI())
-	case request.Method == "GET" && route == "/contributions":
-		writeResponse(w, 200, r.contributionCatalog(caller))
-	case route == "/story/instances" && request.Method == http.MethodPost:
-		r.serveCreateStory(w, request, caller)
-	case route == "/story" || strings.HasPrefix(route, "/story/"):
-		r.serveStory(w, request, caller, route)
-	case strings.HasPrefix(route, "/project-content/") || strings.HasPrefix(route, "/library/") || strings.HasPrefix(route, "/assets/") || strings.HasPrefix(route, "/images/"):
-		if r.manager.resources == nil {
-			writeError(w, failure("NOT_CONFIGURED", "Resource service is unavailable"))
-			return
-		}
-		r.manager.resources.ServeHTTP(w, request, r, caller, route)
-	case strings.HasPrefix(route, "/game-data/") || strings.HasPrefix(route, "/plugin-data/"):
-		r.serveData(w, request, caller, route)
-	case strings.HasPrefix(route, "/tools/") && strings.HasSuffix(route, "/invoke") && request.Method == "POST":
-		parts := strings.Split(strings.TrimPrefix(route, "/tools/"), "/")
-		if len(parts) != 3 {
-			writeError(w, failure("INVALID_ARGUMENT", "Invalid tool route"))
-			return
-		}
-		if !slices.Contains(caller.grants, "tools.invoke") {
-			writeError(w, failure("PERMISSION_DENIED", "tools.invoke is not granted"))
-			return
-		}
-		var input struct {
-			Input json.RawMessage `json:"input"`
-		}
-		if err := readRequest(request, &input); err != nil {
-			writeError(w, err)
-			return
-		}
-		result, err := r.invoke(request.Context(), caller, parts[0], parts[1], input.Input)
-		if err != nil {
-			writeError(w, err)
-			return
-		}
-		writeResponse(w, 200, result)
-	case strings.HasPrefix(route, "/agents/"):
-		if r.manager.agents == nil {
-			writeError(w, failure("NOT_CONFIGURED", "Agent service is unavailable"))
-			return
-		}
-		r.manager.agents.ServeHTTP(w, request, r, caller, route)
-	default:
-		writeError(w, failure("NOT_FOUND", "Unknown platform route %s %s", request.Method, route))
-	}
+	r.serveAPI(w, request, caller, strings.TrimPrefix(request.URL.Path, "/api/platform/v1"))
 }
 
-func (r *Runtime) serveView(w http.ResponseWriter, request *http.Request) {
+func (r *Runtime) serveView(w http.ResponseWriter, request *http.Request) error {
 	if origin := request.Header.Get("Origin"); (origin != "" && origin != r.baseURL && origin != r.parentOrigin) || request.Header.Get("Sec-Fetch-Site") == "cross-site" && request.Method != "GET" && request.Method != "HEAD" {
-		writeError(w, failure("PERMISSION_DENIED", "View origin mismatch"))
-		return
+		return failure("PERMISSION_DENIED", "View origin mismatch")
 	}
 	parts := strings.SplitN(strings.TrimPrefix(request.URL.Path, "/views/"), "/", 2)
 	if !strings.HasPrefix(request.URL.Path, "/views/") || len(parts) != 2 {
-		writeError(w, failure("NOT_FOUND", "Unknown view"))
-		return
+		return failure("NOT_FOUND", "Unknown view")
 	}
 	for _, view := range r.owner.release.Manifest.Views {
 		if view.ID != parts[0] {
@@ -235,8 +386,7 @@ func (r *Runtime) serveView(w http.ResponseWriter, request *http.Request) {
 		}
 		if view.Source.Kind == "backend" {
 			if r.owner.process == nil {
-				writeError(w, failure("RUNTIME_UNAVAILABLE", "Backend is not ready"))
-				return
+				return failure("RUNTIME_UNAVAILABLE", "Backend is not ready")
 			}
 			target, _ := url.Parse(r.owner.process.baseURL)
 			proxy := httputil.NewSingleHostReverseProxy(target)
@@ -255,42 +405,37 @@ func (r *Runtime) serveView(w http.ResponseWriter, request *http.Request) {
 				return nil
 			}
 			proxy.ServeHTTP(w, request)
-			return
+			return nil
 		}
 		if request.Method != "GET" && request.Method != "HEAD" {
-			writeError(w, failure("PERMISSION_DENIED", "Static views are read-only"))
-			return
+			return failure("PERMISSION_DENIED", "Static views are read-only")
 		}
 		name := parts[1]
 		if name == "" {
 			name = path.Base(view.Source.Path)
 		}
 		if err := portablepath.Validate(name); err != nil {
-			writeError(w, failure("INVALID_ARGUMENT", "%v", err))
-			return
+			return failure("INVALID_ARGUMENT", "%v", err)
 		}
 		root, err := os.OpenRoot(filepath.Join(r.manager.releasePath(r.owner.release.Ref), filepath.FromSlash(path.Dir(view.Source.Path))))
 		if err != nil {
-			writeError(w, err)
-			return
+			return err
 		}
 		defer root.Close()
 		file, err := root.Open(name)
 		if err != nil {
-			writeError(w, err)
-			return
+			return err
 		}
 		defer file.Close()
 		info, err := file.Stat()
 		if err != nil || !info.Mode().IsRegular() {
-			writeError(w, failure("NOT_FOUND", "View asset is unavailable"))
-			return
+			return failure("NOT_FOUND", "View asset is unavailable")
 		}
 		w.Header().Set("Content-Type", mime.TypeByExtension(path.Ext(name)))
 		http.ServeContent(w, request, name, info.ModTime(), file)
-		return
+		return nil
 	}
-	writeError(w, failure("NOT_FOUND", "Undeclared view"))
+	return failure("NOT_FOUND", "Undeclared view")
 }
 
 type FileSnapshot struct {
@@ -298,129 +443,91 @@ type FileSnapshot struct {
 	Revision string `json:"revision"`
 }
 
-func (r *Runtime) serveData(w http.ResponseWriter, request *http.Request, caller *activation, route string) {
-	permission := "gameData"
-	prefix := "/game-data"
-	kind := Game
-	if strings.HasPrefix(route, "/plugin-data/") {
-		permission = "pluginData"
-		prefix = "/plugin-data"
-		kind = Plugin
-	}
-	if !slices.Contains(caller.grants, permission) || caller.release.Ref.Package.Kind != kind {
-		writeError(w, failure("PERMISSION_DENIED", "Own %s permission is required", permission))
-		return
-	}
-	// Backends own their dataDir directly; the facade must never overwrite an
-	// open SQLite/database file behind the author's transaction boundary.
-	if caller.process != nil {
-		writeError(w, failure("UNSUPPORTED", "This backend owns dataDir directly"))
-		return
-	}
+func (r *Runtime) serveDataFiles(w http.ResponseWriter, request *http.Request, caller *activation) error {
 	r.dataMu.Lock()
 	defer r.dataMu.Unlock()
 	if err := portablepath.PreflightTree(caller.dataDir); err != nil {
-		writeError(w, err)
-		return
+		return err
 	}
-	if request.Method == "GET" && route == prefix+"/files" {
-		directory := request.URL.Query().Get("directory")
-		if directory == "" {
-			directory = "."
-		}
-		if directory != "." {
-			if err := portablepath.Validate(directory); err != nil {
-				writeError(w, err)
-				return
-			}
-		}
-		entries, err := os.ReadDir(filepath.Join(caller.dataDir, filepath.FromSlash(directory)))
+	directory := request.URL.Query().Get("directory")
+	if directory == "" {
+		directory = "."
+	} else if err := portablepath.Validate(directory); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(filepath.Join(caller.dataDir, filepath.FromSlash(directory)))
+	if err != nil {
+		return err
+	}
+	items := make([]map[string]any, 0, len(entries))
+	for _, entry := range entries {
+		info, err := entry.Info()
 		if err != nil {
-			writeError(w, err)
-			return
+			return err
 		}
-		items := []map[string]any{}
-		for _, entry := range entries {
-			info, err := entry.Info()
-			if err != nil {
-				writeError(w, err)
-				return
-			}
-			items = append(items, map[string]any{"path": path.Join(directory, entry.Name()), "directory": entry.IsDir(), "bytes": info.Size()})
-		}
-		writeResponse(w, 200, map[string]any{"items": items})
-		return
+		items = append(items, map[string]any{"path": path.Join(directory, entry.Name()), "directory": entry.IsDir(), "bytes": info.Size()})
 	}
-	if route != prefix+"/file" {
-		writeError(w, failure("NOT_FOUND", "Unknown data route"))
-		return
+	return writeOK(w, map[string]any{"items": items})
+}
+
+func (r *Runtime) serveDataFile(w http.ResponseWriter, request *http.Request, caller *activation) error {
+	r.dataMu.Lock()
+	defer r.dataMu.Unlock()
+	if err := portablepath.PreflightTree(caller.dataDir); err != nil {
+		return err
 	}
 	name := request.URL.Query().Get("path")
 	var mutation ContentDocument
-	if request.Method == "PUT" || request.Method == "DELETE" {
+	if request.Method == http.MethodPut || request.Method == http.MethodDelete {
 		if err := readRequest(request, &mutation); err != nil {
-			writeError(w, err)
-			return
+			return err
 		}
 		name = mutation.Path
 	}
 	if err := portablepath.CheckNoCollision(caller.dataDir, name); err != nil {
-		writeError(w, failure("INVALID_ARGUMENT", "%v", err))
-		return
+		return failure("INVALID_ARGUMENT", "%v", err)
 	}
 	filePath := filepath.Join(caller.dataDir, filepath.FromSlash(name))
 	snapshot, err := revisionfile.Read(request.Context(), filePath)
 	if err != nil {
-		writeError(w, err)
-		return
+		return err
 	}
-	switch request.Method {
-	case "GET":
+	if request.Method == http.MethodGet {
 		if !snapshot.Exists {
-			writeError(w, failure("NOT_FOUND", "File %s does not exist", name))
-			return
+			return failure("NOT_FOUND", "File %s does not exist", name)
 		}
 		if len(snapshot.Content) > MaxFileBytes {
-			writeError(w, failure("LIMIT_EXCEEDED", "File exceeds text API limit"))
-			return
+			return failure("LIMIT_EXCEEDED", "File exceeds text API limit")
 		}
 		if !utf8.Valid(snapshot.Content) {
-			writeError(w, failure("UNSUPPORTED", "The text file API requires UTF-8 content"))
-			return
+			return failure("UNSUPPORTED", "The text file API requires UTF-8 content")
 		}
-		writeResponse(w, 200, FileSnapshot{string(snapshot.Content), snapshot.Revision})
-	case "PUT", "DELETE":
-		expected := revisionfile.MissingRevision
-		if mutation.ExpectedRevision != nil {
-			expected = *mutation.ExpectedRevision
-			if expected == "" {
-				writeError(w, failure("INVALID_ARGUMENT", "expectedRevision must be null or a revision"))
-				return
-			}
-		}
-		if expected != snapshot.Revision {
-			writeError(w, failure("DOCUMENT_CONFLICT", "File %s changed since it was read", name))
-			return
-		}
-		if request.Method == "PUT" {
-			result, err := revisionfile.ReplaceIfRevision(request.Context(), filePath, expected, []byte(mutation.Content), revisionfile.Options{FileMode: 0o600, DirectoryMode: 0o700})
-			if err != nil {
-				writeError(w, err)
-				return
-			}
-			writeResponse(w, 200, map[string]string{"revision": result.Revision})
-		} else {
-			if snapshot.Exists {
-				if err := os.Remove(filePath); err != nil {
-					writeError(w, err)
-					return
-				}
-			}
-			w.WriteHeader(204)
-		}
-	default:
-		writeError(w, failure("NOT_FOUND", "Unknown data method"))
+		return writeOK(w, FileSnapshot{string(snapshot.Content), snapshot.Revision})
 	}
+	expected := revisionfile.MissingRevision
+	if mutation.ExpectedRevision != nil {
+		expected = *mutation.ExpectedRevision
+		if expected == "" {
+			return failure("INVALID_ARGUMENT", "expectedRevision must be null or a revision")
+		}
+	}
+	if expected != snapshot.Revision {
+		return failure("DOCUMENT_CONFLICT", "File %s changed since it was read", name)
+	}
+	if request.Method == http.MethodPut {
+		result, err := revisionfile.ReplaceIfRevision(request.Context(), filePath, expected, []byte(mutation.Content), revisionfile.Options{FileMode: 0o600, DirectoryMode: 0o700})
+		if err != nil {
+			return err
+		}
+		return writeOK(w, map[string]string{"revision": result.Revision})
+	}
+	if snapshot.Exists {
+		if err := os.Remove(filePath); err != nil {
+			return err
+		}
+	}
+	w.WriteHeader(http.StatusNoContent)
+	return nil
 }
 
 func (r *Runtime) contributionCatalog(caller *activation) []map[string]any {
@@ -442,8 +549,8 @@ func (r *Runtime) visible(caller, provider *activation, id string) bool {
 	if provider.release.Ref.Package.Kind == Game {
 		return false
 	}
-	for _, dependency := range caller.release.Manifest.Requires {
-		if dependency.PluginID == provider.release.Manifest.ID && slices.Contains(dependency.Contributions, id) {
+	for _, dep := range caller.release.Manifest.Requires {
+		if dep.PluginID == provider.release.Manifest.ID && slices.Contains(dep.Contributions, id) {
 			return true
 		}
 	}
@@ -466,8 +573,6 @@ const (
 	authorizedAgentToolInvocation
 )
 
-// Only the host's Agent Tool adapter may use authorizedAgentToolInvocation;
-// backend requests always retain the consumer capability checks.
 func (r *Runtime) invokeTool(ctx context.Context, caller *activation, providerID, toolID string, input json.RawMessage, authority toolInvocationAuthority) (ToolResult, error) {
 	provider := r.providers[providerID]
 	if providerID == "local" {
@@ -517,7 +622,7 @@ func (r *Runtime) invokeTool(ctx context.Context, caller *activation, providerID
 		if err := validateValue(schema, input); err != nil {
 			return ToolResult{}, err
 		}
-		request, err := http.NewRequestWithContext(ctx, "POST", provider.process.baseURL+tool.Endpoint.Path, strings.NewReader(string(input)))
+		request, err := http.NewRequestWithContext(ctx, http.MethodPost, provider.process.baseURL+tool.Endpoint.Path, strings.NewReader(string(input)))
 		if err != nil {
 			return ToolResult{}, err
 		}
@@ -538,7 +643,7 @@ func (r *Runtime) invokeTool(ctx context.Context, caller *activation, providerID
 		if len(data) > MaxDefinitionBytes {
 			return ToolResult{}, failure("LIMIT_EXCEEDED", "Tool result exceeds limit")
 		}
-		if response.StatusCode != 200 {
+		if response.StatusCode != http.StatusOK {
 			return ToolResult{}, failure("RUNTIME_FAILED", "Tool %s/%s returned HTTP %d", providerID, toolID, response.StatusCode)
 		}
 		var result ToolResult

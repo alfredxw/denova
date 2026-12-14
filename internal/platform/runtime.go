@@ -17,14 +17,14 @@ import (
 	"time"
 
 	"denova/internal/portablepath"
+	"github.com/google/uuid"
 )
 
-// RuntimeConfiguration keeps mutable extension preferences separate from frozen
-// game setup. Each activation gets a snapshot; saved preferences apply next start.
+var supportedPermissions = []string{"agents.run", "tools.invoke", "tools.write", "gameData", "pluginData", "library.read", "library.write", "assets.read", "assets.write", "images.generate", "stories.read", "stories.write", "settings.write", "project.content.read", "project.content.write"}
+
 type RuntimeConfiguration struct {
-	Settings map[string]any `json:"settings"`
-	Setup    map[string]any `json:"setup,omitempty"`
-	// Frozen host-Agent settings bypass later mutable extension preferences.
+	Settings       map[string]any `json:"settings"`
+	Setup          map[string]any `json:"setup,omitempty"`
 	frozenSettings map[string]map[string]any
 }
 
@@ -37,8 +37,6 @@ type RuntimeContext struct {
 	RuntimeConfiguration
 }
 
-// Connection is an ephemeral bearer connection delivered only to the trusted
-// manager, a validated view handshake, or the owning backend's stdin pipe.
 type Connection struct {
 	BaseURL    string `json:"baseUrl"`
 	Token      string `json:"token"`
@@ -54,11 +52,51 @@ type RuntimeSnapshot struct {
 }
 
 type OpenOptions struct {
-	// hostOnly runtimes have no browser consumer or view handshake.
 	hostOnly     bool
 	ParentOrigin string `json:"-"`
 	Locale       string `json:"locale"`
 	Theme        string `json:"theme"`
+}
+
+type ActivatePlugin struct {
+	ConsumerID string            `json:"consumerId,omitempty"`
+	ViewID     string            `json:"viewId,omitempty"`
+	PluginID   string            `json:"pluginId"`
+	ReleaseID  string            `json:"releaseId"`
+	Scope      Scope             `json:"scope"`
+	Settings   map[string]any    `json:"settings"`
+	Models     map[string]string `json:"models"`
+	OpenOptions
+}
+
+type CapabilityState struct {
+	Implemented bool `json:"implemented"`
+	Granted     bool `json:"granted"`
+	Applicable  bool `json:"applicable"`
+	Configured  bool `json:"configured"`
+}
+
+type Capabilities struct {
+	APIMajor      int                        `json:"apiMajor"`
+	HostVersion   string                     `json:"hostVersion"`
+	Permissions   []string                   `json:"permissions"`
+	Capabilities  map[string]CapabilityState `json:"capabilities"`
+	Models        map[string]bool            `json:"models"`
+	Limits        map[string]int             `json:"limits"`
+	SchemaDialect string                     `json:"schemaDialect"`
+}
+
+type runtimeConsumer struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	token  string
+}
+
+type consumerContextKey struct{}
+
+type consumerRequest struct {
+	id  string
+	ctx context.Context
 }
 
 type activation struct {
@@ -70,8 +108,6 @@ type activation struct {
 	dataDir    string
 }
 
-// Runtime is one game instance or explicitly selected plugin target. Multiple
-// views share this runtime; dependency processes never cross instance scopes.
 type Runtime struct {
 	hostOnly     bool
 	manager      *Manager
@@ -94,47 +130,33 @@ type Runtime struct {
 func (m *Manager) OpenInstance(ctx context.Context, id string, options OpenOptions) (RuntimeSnapshot, error) {
 	m.runtimeMu.Lock()
 	defer m.runtimeMu.Unlock()
-	if current := m.runtimes[id]; current != nil && current.ctx.Err() == nil {
-		return current.snapshot(), nil
+	if cur := m.runtimes[id]; cur != nil && cur.ctx.Err() == nil {
+		return cur.snapshot(), nil
 	}
 	if err := m.stopLocked(ctx, id); err != nil {
 		return RuntimeSnapshot{}, err
 	}
-	instance, err := m.Instance(id)
+	inst, err := m.Instance(id)
 	if err != nil {
 		return RuntimeSnapshot{}, err
 	}
-	release, _, err := m.release(ReleaseRef{Package: PackageRef{Kind: Game, ID: instance.GameID}, ReleaseID: instance.ReleaseID})
+	rel, _, err := m.release(ReleaseRef{Package: PackageRef{Kind: Game, ID: inst.GameID}, ReleaseID: inst.ReleaseID})
 	if err != nil {
 		return RuntimeSnapshot{}, err
 	}
-	// Re-resolve against the exact stored pins; never select an updated plugin
-	// when opening an existing save, even if a newer compatible version exists.
-	pins, err := m.resolveDependencies(release.Manifest, instance.Dependencies)
+	pins, err := m.resolveDependencies(rel.Manifest, inst.Dependencies)
 	if err != nil {
 		return RuntimeSnapshot{}, err
 	}
-	if !slices.Equal(pins, instance.Dependencies) {
+	if !slices.Equal(pins, inst.Dependencies) {
 		return RuntimeSnapshot{}, failure("DEPENDENCY_UNAVAILABLE", "Saved dependency binding is incomplete")
 	}
-	runtime, err := m.startRuntime(id, release, Scope{Kind: "game-instance", InstanceID: id, ProjectID: instance.ProjectID, StoryID: instance.StoryID}, pins, RuntimeConfiguration{Setup: instance.Setup}, instance.Models, options)
+	rt, err := m.startRuntime(id, rel, Scope{Kind: "game-instance", InstanceID: id, ProjectID: inst.ProjectID, StoryID: inst.StoryID}, pins, RuntimeConfiguration{Setup: inst.Setup}, inst.Models, options)
 	if err != nil {
 		return RuntimeSnapshot{}, err
 	}
-	m.runtimes[id] = runtime
-	return runtime.snapshot(), nil
-}
-
-type ActivatePlugin struct {
-	// ConsumerID is an ephemeral host-owned page or command reference.
-	ConsumerID string            `json:"consumerId,omitempty"`
-	ViewID     string            `json:"viewId,omitempty"`
-	PluginID   string            `json:"pluginId"`
-	ReleaseID  string            `json:"releaseId"`
-	Scope      Scope             `json:"scope"`
-	Settings   map[string]any    `json:"settings"`
-	Models     map[string]string `json:"models"`
-	OpenOptions
+	m.runtimes[id] = rt
+	return rt.snapshot(), nil
 }
 
 func (m *Manager) ActivatePlugin(ctx context.Context, request ActivatePlugin) (RuntimeSnapshot, error) {
@@ -167,8 +189,6 @@ func (m *Manager) ActivatePlugin(ctx context.Context, request ActivatePlugin) (R
 	if err != nil {
 		return RuntimeSnapshot{}, err
 	}
-	// Project preferences contain bindings for other plugins. Only this graph's
-	// declared bindings participate in activation and its frozen configuration.
 	models := map[string]string{}
 	for _, slot := range slots {
 		if value := request.Models[slot.Key]; value != "" {
@@ -176,18 +196,18 @@ func (m *Manager) ActivatePlugin(ctx context.Context, request ActivatePlugin) (R
 		}
 	}
 	request.Models = models
-	if current := m.runtimes[id]; current != nil && current.ctx.Err() == nil {
-		configuration, err := m.settingsValues(current.owner.release, environment, request.Settings)
+	if cur := m.runtimes[id]; cur != nil && cur.ctx.Err() == nil {
+		cfg, err := m.settingsValues(cur.owner.release, environment, request.Settings)
 		if err != nil {
 			return RuntimeSnapshot{}, err
 		}
-		requested, _ := json.Marshal([]any{request.ReleaseID, configuration, request.Models})
-		existing, _ := json.Marshal([]any{current.owner.release.Ref.ReleaseID, current.owner.context.Settings, current.models})
+		requested, _ := json.Marshal([]any{request.ReleaseID, cfg, request.Models})
+		existing, _ := json.Marshal([]any{cur.owner.release.Ref.ReleaseID, cur.owner.context.Settings, cur.models})
 		if string(requested) != string(existing) {
 			return RuntimeSnapshot{}, failure("RUNTIME_RESTART_REQUIRED", "Stop the active runtime before changing its release, models or configuration")
 		}
 		for _, pin := range pins {
-			provider := current.providers[pin.PluginID]
+			provider := cur.providers[pin.PluginID]
 			if provider == nil || provider.release.Ref.ReleaseID != pin.ReleaseID {
 				return RuntimeSnapshot{}, failure("RUNTIME_RESTART_REQUIRED", "Plugin dependency changed")
 			}
@@ -195,18 +215,18 @@ func (m *Manager) ActivatePlugin(ctx context.Context, request ActivatePlugin) (R
 			if err != nil {
 				return RuntimeSnapshot{}, err
 			}
-			requested, _ := json.Marshal(settings)
-			frozen, _ := json.Marshal(provider.context.Settings)
-			if string(requested) != string(frozen) {
+			reqJSON, _ := json.Marshal(settings)
+			frozenJSON, _ := json.Marshal(provider.context.Settings)
+			if string(reqJSON) != string(frozenJSON) {
 				return RuntimeSnapshot{}, failure("RUNTIME_RESTART_REQUIRED", "Plugin dependency settings changed")
 			}
 		}
-		return current.retainConsumer(request.ConsumerID, request.ViewID)
+		return cur.retainConsumer(request.ConsumerID, request.ViewID)
 	}
 	if err := m.stopLocked(ctx, id); err != nil {
 		return RuntimeSnapshot{}, err
 	}
-	configuration, err := m.settingsValues(release, environment, request.Settings)
+	cfg, err := m.settingsValues(release, environment, request.Settings)
 	if err != nil {
 		return RuntimeSnapshot{}, err
 	}
@@ -216,12 +236,12 @@ func (m *Manager) ActivatePlugin(ctx context.Context, request ActivatePlugin) (R
 	if err := validateConsumer(release.Manifest, request.ConsumerID, request.ViewID); err != nil {
 		return RuntimeSnapshot{}, err
 	}
-	runtime, err := m.startRuntime(id, release, request.Scope, pins, RuntimeConfiguration{Settings: configuration}, request.Models, request.OpenOptions)
+	rt, err := m.startRuntime(id, release, request.Scope, pins, RuntimeConfiguration{Settings: cfg}, request.Models, request.OpenOptions)
 	if err != nil {
 		return RuntimeSnapshot{}, err
 	}
-	m.runtimes[id] = runtime
-	return runtime.retainConsumer(request.ConsumerID, request.ViewID)
+	m.runtimes[id] = rt
+	return rt.retainConsumer(request.ConsumerID, request.ViewID)
 }
 
 func (m *Manager) startRuntime(id string, owner Release, scope Scope, pins []DependencyPin, configuration RuntimeConfiguration, models map[string]string, options OpenOptions) (*Runtime, error) {
@@ -234,21 +254,21 @@ func (m *Manager) startRuntime(id string, owner Release, scope Scope, pins []Dep
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	runtime := &Runtime{manager: m, id: id, ctx: ctx, cancel: cancel, baseURL: "http://" + listener.Addr().String(), parentOrigin: options.ParentOrigin, providers: map[string]*activation{}, models: models, status: "starting", hostOnly: options.hostOnly}
+	rt := &Runtime{manager: m, id: id, ctx: ctx, cancel: cancel, baseURL: "http://" + listener.Addr().String(), parentOrigin: options.ParentOrigin, providers: map[string]*activation{}, models: models, status: "starting", hostOnly: options.hostOnly}
 	succeeded := false
 	defer func() {
 		if !succeeded {
 			_ = listener.Close()
-			_ = runtime.close(context.Background())
+			_ = rt.close(context.Background())
 		}
 	}()
 	releases := []Release{owner}
 	for _, pin := range pins {
-		release, _, err := m.release(ReleaseRef{Package: PackageRef{Kind: Plugin, ID: pin.PluginID}, ReleaseID: pin.ReleaseID})
+		rel, _, err := m.release(ReleaseRef{Package: PackageRef{Kind: Plugin, ID: pin.PluginID}, ReleaseID: pin.ReleaseID})
 		if err != nil {
 			return nil, err
 		}
-		releases = append(releases, release)
+		releases = append(releases, rel)
 	}
 	if err := m.checkProjectPlugins(scope.ProjectID, releases); err != nil {
 		return nil, err
@@ -267,92 +287,93 @@ func (m *Manager) startRuntime(id string, owner Release, scope Scope, pins []Dep
 		if err := portablepath.PreflightTree(m.releasePath(release.Ref)); err != nil {
 			return nil, err
 		}
-		environment := owner.Ref.Environment()
+		env := owner.Ref.Environment()
 		if scope.Kind == "upgrade" {
-			environment = "preview"
-		}
-		supplied := map[string]any{}
-		if index == 0 {
-			supplied = configuration.Settings
+			env = "preview"
 		}
 		var settings map[string]any
 		if configuration.frozenSettings != nil {
 			var ok bool
-			settings, ok = configuration.frozenSettings[release.Manifest.ID]
-			if !ok {
+			if settings, ok = configuration.frozenSettings[release.Manifest.ID]; !ok {
 				return nil, failure("INVALID_CONFIGURATION", "Missing frozen plugin settings")
 			}
 		} else {
-			settings, err = m.settingsValues(release, environment, supplied)
-		}
-		if err != nil {
-			return nil, err
-		}
-		locale := options.Locale
-		if locale != "zh-CN" {
-			locale = "en-US"
-		}
-		theme := options.Theme
-		if theme != "light" {
-			theme = "dark"
-		}
-		activation := &activation{release: release, context: RuntimeContext{Source: release.Ref, Scope: scope, Locale: locale, Theme: theme, Environment: environment, RuntimeConfiguration: RuntimeConfiguration{Settings: settings}}, grants: slices.Clone(release.Grants), connection: Connection{BaseURL: runtime.baseURL + "/api/platform/v1", Token: randomToken()}}
-		if release.Ref.Package.Kind == Game {
-			activation.context.Setup, err = m.gameSetup(release, configuration.Setup)
-			if err != nil {
+			supplied := map[string]any{}
+			if index == 0 {
+				supplied = configuration.Settings
+			}
+			if settings, err = m.settingsValues(release, env, supplied); err != nil {
 				return nil, err
 			}
-			activation.dataDir = filepath.Join(m.instancePath(release.Manifest.ID, scope.InstanceID), "data")
+		}
+		locale, theme := "en-US", "dark"
+		if options.Locale == "zh-CN" {
+			locale = "zh-CN"
+		}
+		if options.Theme == "light" {
+			theme = "light"
+		}
+		act := &activation{
+			release:    release,
+			context:    RuntimeContext{Source: release.Ref, Scope: scope, Locale: locale, Theme: theme, Environment: env, RuntimeConfiguration: RuntimeConfiguration{Settings: settings}},
+			grants:     slices.Clone(release.Grants),
+			connection: Connection{BaseURL: rt.baseURL + "/api/platform/v1", Token: randomToken()},
+		}
+		if release.Ref.Package.Kind == Game {
+			if act.context.Setup, err = m.gameSetup(release, configuration.Setup); err != nil {
+				return nil, err
+			}
+			act.dataDir = filepath.Join(m.instancePath(release.Manifest.ID, scope.InstanceID), "data")
 			if scope.StoryID != "" {
 				_, layout, err := m.registry.Resolve(scope.ProjectID, true)
 				if err != nil {
 					return nil, err
 				}
-				activation.dataDir = filepath.Join(layout.StoreRoot, "extensions", release.Manifest.ID, scope.StoryID, "data")
+				act.dataDir = filepath.Join(layout.StoreRoot, "extensions", release.Manifest.ID, scope.StoryID, "data")
 			}
 		} else {
-			activation.dataDir = filepath.Join(m.packagePath(release.Ref.Package), "data", stableID(scope.Kind, scope.ProjectID, scope.InstanceID, scope.SessionID, scope.StoryID, scope.BranchID))
+			act.dataDir = filepath.Join(m.packagePath(release.Ref.Package), "data", stableID(scope.Kind, scope.ProjectID, scope.InstanceID, scope.SessionID, scope.StoryID, scope.BranchID))
 		}
-		if err := os.MkdirAll(activation.dataDir, 0o700); err != nil {
+		if err := os.MkdirAll(act.dataDir, 0o700); err != nil {
 			return nil, err
 		}
 		key := release.Manifest.ID
 		if release.Ref.Package.Kind == Game {
 			key = "local:"
 		}
-		runtime.providers[key] = activation
+		rt.providers[key] = act
 		if index == 0 {
-			runtime.owner = activation
+			rt.owner = act
 		}
 	}
-	runtime.server = &http.Server{Handler: runtime, ReadHeaderTimeout: 10 * time.Second, MaxHeaderBytes: 32 << 10}
+	rt.server = &http.Server{Handler: rt, ReadHeaderTimeout: 10 * time.Second, MaxHeaderBytes: 32 << 10}
 	launch("platform_http_runtime", cancel, func() {
-		if err := runtime.server.Serve(listener); err != nil && err != http.ErrServerClosed {
+		if err := rt.server.Serve(listener); err != nil && err != http.ErrServerClosed {
 			slog.Error("platform_http_runtime_failed", "runtime", id, "error", err)
 			cancel()
 		}
 	})
-	for _, provider := range runtime.providers {
+	for _, provider := range rt.providers {
 		if provider.release.Manifest.backend() != nil {
-			process, err := startBackend(runtime, provider)
+			proc, err := startBackend(rt, provider)
 			if err != nil {
 				return nil, err
 			}
-			provider.process = process
+			provider.process = proc
 		}
 	}
-	runtime.mu.Lock()
-	runtime.status = "running"
-	runtime.mu.Unlock()
+	rt.mu.Lock()
+	rt.status = "running"
+	rt.mu.Unlock()
 	succeeded = true
 	launch("platform_runtime_cleanup", cancel, func() {
 		<-ctx.Done()
-		if err := runtime.close(context.Background()); err != nil {
+		if err := rt.close(context.Background()); err != nil {
 			slog.Error("platform_runtime_cleanup_failed", "runtime", id, "error", err)
 		}
 	})
 	slog.Info("platform_runtime_started", "runtime", id, "package", owner.Manifest.ID, "scope", scope.Kind)
-	return runtime, nil
+	return rt, nil
 }
 
 func (r *Runtime) snapshot() RuntimeSnapshot {
@@ -370,8 +391,8 @@ func (r *Runtime) snapshot() RuntimeSnapshot {
 }
 
 func (r *Runtime) uses(kind Kind, id string) bool {
-	for _, provider := range r.providers {
-		if provider.release.Ref.Package == (PackageRef{Kind: kind, ID: id}) {
+	for _, p := range r.providers {
+		if p.release.Ref.Package == (PackageRef{Kind: kind, ID: id}) {
 			return true
 		}
 	}
@@ -381,9 +402,9 @@ func (r *Runtime) uses(kind Kind, id string) bool {
 func (m *Manager) RuntimeSnapshots() []RuntimeSnapshot {
 	m.runtimeMu.Lock()
 	defer m.runtimeMu.Unlock()
-	items := []RuntimeSnapshot{}
-	for _, runtime := range m.runtimes {
-		item := runtime.snapshot()
+	items := make([]RuntimeSnapshot, 0, len(m.runtimes))
+	for _, rt := range m.runtimes {
+		item := rt.snapshot()
 		item.Connection = Connection{}
 		items = append(items, item)
 	}
@@ -395,17 +416,19 @@ func (m *Manager) Stop(ctx context.Context, id string) error {
 	defer m.runtimeMu.Unlock()
 	return m.stopLocked(ctx, id)
 }
+
 func (m *Manager) stopLocked(ctx context.Context, id string) error {
-	runtime := m.runtimes[id]
-	if runtime == nil {
+	rt := m.runtimes[id]
+	if rt == nil {
 		return nil
 	}
-	if err := runtime.close(ctx); err != nil {
+	if err := rt.close(ctx); err != nil {
 		return err
 	}
 	delete(m.runtimes, id)
 	return nil
 }
+
 func (m *Manager) Close(ctx context.Context) error {
 	m.runtimeMu.Lock()
 	defer m.runtimeMu.Unlock()
@@ -446,9 +469,9 @@ func (r *Runtime) close(ctx context.Context) error {
 			return err
 		}
 	}
-	for _, provider := range r.providers {
-		if provider.process != nil {
-			provider.process.close()
+	for _, p := range r.providers {
+		if p.process != nil {
+			p.process.close()
 		}
 	}
 	if r.server != nil {
@@ -464,6 +487,167 @@ func (r *Runtime) close(ctx context.Context) error {
 	return nil
 }
 
+// --- Consumers, runtime settings & capabilities ---
+
+func (r *Runtime) retainConsumer(id, viewID string) (RuntimeSnapshot, error) {
+	if err := validateConsumer(r.owner.release.Manifest, id, viewID); err != nil {
+		return RuntimeSnapshot{}, err
+	}
+	r.mu.Lock()
+	if id != "" {
+		if r.consumers == nil {
+			r.consumers = map[string]runtimeConsumer{}
+		}
+		if _, exists := r.consumers[id]; !exists {
+			ctx, cancel := context.WithCancel(r.ctx)
+			r.consumers[id] = runtimeConsumer{ctx: ctx, cancel: cancel, token: randomToken()}
+		}
+	}
+	consumer := r.consumers[id]
+	r.mu.Unlock()
+	res := r.snapshot()
+	res.Connection.ConsumerID = id
+	if id != "" {
+		res.Connection.Token = consumer.token
+	}
+	if viewID != "" {
+		res.ViewURL = r.baseURL + "/views/" + viewID + "/"
+	}
+	return res, nil
+}
+
+func validateConsumer(manifest Manifest, id, viewID string) error {
+	if id != "" {
+		if _, err := uuid.Parse(id); err != nil {
+			return failure("INVALID_ARGUMENT", "Consumer ID must be a UUID")
+		}
+	}
+	if viewID != "" && !slices.ContainsFunc(manifest.Views, func(v View) bool { return v.ID == viewID }) {
+		return failure("NOT_FOUND", "View %s is not declared", viewID)
+	}
+	return nil
+}
+
+func (m *Manager) ReleaseConsumer(ctx context.Context, runtimeID, consumerID string) error {
+	m.runtimeMu.Lock()
+	defer m.runtimeMu.Unlock()
+	rt := m.runtimes[runtimeID]
+	if rt == nil {
+		return nil
+	}
+	rt.mu.Lock()
+	consumer, exists := rt.consumers[consumerID]
+	if exists {
+		delete(rt.consumers, consumerID)
+		consumer.cancel()
+	}
+	empty := len(rt.consumers) == 0
+	rt.mu.Unlock()
+	if exists && empty {
+		return m.stopLocked(ctx, runtimeID)
+	}
+	return nil
+}
+
+func (r *Runtime) executionContext(request context.Context) context.Context {
+	if owner, ok := request.Value(consumerContextKey{}).(consumerRequest); ok {
+		return owner.ctx
+	}
+	return r.ctx
+}
+
+func (r *Runtime) serveSettings(w http.ResponseWriter, request *http.Request, caller *activation) error {
+	if caller != r.owner || r.hostOnly {
+		return failure("PERMISSION_DENIED", "Settings belong to the owning extension view")
+	}
+	if caller.context.Environment != "installed" {
+		return failure("UNSUPPORTED", "Preview settings are local to the preview")
+	}
+	ref := caller.release.Ref.Package
+	switch request.Method {
+	case http.MethodGet:
+		doc, err := r.manager.PackageConfiguration(caller.release.Ref, caller.context.Locale)
+		return writeJSONResult(w, doc, err)
+	case http.MethodPut:
+		if !slices.Contains(caller.grants, "settings.write") {
+			return failure("PERMISSION_DENIED", "settings.write is not granted")
+		}
+		input, err := readJSONBody[ConfigurationInput](request)
+		if err != nil {
+			return err
+		}
+		if input.ReleaseID != caller.release.Ref.ReleaseID {
+			return failure("PERMISSION_DENIED", "Settings belong to the bound release")
+		}
+		doc, err := r.manager.SavePackageConfiguration(ref.Kind, ref.ID, caller.context.Locale, input)
+		return writeJSONResult(w, doc, err)
+	default:
+		return failure("NOT_FOUND", "Settings route is unavailable")
+	}
+}
+
+func (r *Runtime) capabilities(caller *activation) Capabilities {
+	result := Capabilities{
+		APIMajor: APIMajor, HostVersion: hostVersion(), Permissions: slices.Clone(caller.grants),
+		Capabilities: map[string]CapabilityState{}, Models: map[string]bool{},
+		SchemaDialect: "https://json-schema.org/draft/2020-12/schema",
+		Limits:        map[string]int{"requestBytes": MaxDefinitionBytes, "fileBytes": MaxFileBytes, "instructionsBytes": 256 << 10, "assetBytes": MaxAssetBytes, "libraryItemBytes": MaxLibraryItemBytes, "libraryPageItems": 100, "imagePromptBytes": 64 << 10},
+	}
+	hasProject := caller.context.Scope.ProjectID != ""
+	result.Models["builtin/assistant"] = r.models["builtin/assistant"] != ""
+	for _, slot := range caller.release.Manifest.ModelSlots {
+		key := caller.release.Manifest.ID + "/" + slot.ID
+		if caller.release.Ref.Package.Kind == Game {
+			key = "local:" + slot.ID
+		}
+		result.Models[key] = r.models[key] != ""
+	}
+	for _, perm := range supportedPermissions {
+		state := CapabilityState{Implemented: true, Granted: slices.Contains(caller.grants, perm), Applicable: true, Configured: true}
+		switch perm {
+		case "agents.run":
+			state.Implemented, state.Applicable, state.Configured = r.manager.agents != nil, hasProject, result.Models["builtin/assistant"]
+			for _, def := range caller.release.Manifest.privateAgents() {
+				if r.manager.agents == nil {
+					break
+				}
+				cfg, err := r.manager.agents.definition(r, caller, "local:"+def.ID)
+				state.Configured = state.Configured || err == nil && cfg.ModelProfile != ""
+			}
+		case "library.read", "library.write", "assets.read", "assets.write", "images.generate":
+			state.Implemented = r.manager.resources != nil && r.manager.resources.host != nil
+			state.Applicable = hasProject
+			if perm == "library.write" && state.Implemented {
+				_, state.Implemented = r.manager.resources.host.(LibraryWriter)
+			}
+			if perm == "images.generate" {
+				state.Configured = false
+				if state.Implemented && hasProject {
+					models, err := r.manager.resources.host.ImageModels(r.ctx, caller.context.Scope.ProjectID)
+					state.Configured = err == nil && len(models) > 0
+				}
+			}
+		case "project.content.read", "project.content.write":
+			state.Applicable = hasProject && len(caller.release.Manifest.ProjectContent) > 0
+			state.Implemented = false
+			if r.manager.resources != nil {
+				_, state.Implemented = r.manager.resources.host.(ProjectContentHost)
+			}
+		case "stories.read", "stories.write":
+			state.Implemented = r.manager.stories != nil
+			state.Applicable = caller.context.Scope.Kind == "game-instance" && caller.context.Scope.StoryID != "" && caller.context.Scope.InstanceID != ""
+		case "gameData":
+			state.Applicable = caller.release.Ref.Package.Kind == Game && caller.process == nil
+		case "pluginData":
+			state.Applicable = caller.release.Ref.Package.Kind == Plugin && caller.process == nil
+		case "settings.write":
+			state.Applicable = caller == r.owner && !r.hostOnly && caller.context.Environment == "installed"
+		}
+		result.Capabilities[perm] = state
+	}
+	return result
+}
+
 func randomToken() string {
 	var raw [32]byte
 	if _, err := rand.Read(raw[:]); err != nil {
@@ -472,8 +656,6 @@ func randomToken() string {
 	return hex.EncodeToString(raw[:])
 }
 
-// launch gives every platform-owned goroutine a panic boundary and explicit
-// failure cleanup. LLM tasks use the same boundary without a time limit.
 func launch(operation string, failed func(), work func()) {
 	go func() {
 		defer func() {

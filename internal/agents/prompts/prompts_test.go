@@ -229,10 +229,10 @@ func TestModelFacingSourceRejectsBilingualSplitLiterals(t *testing.T) {
 		"internal/interactive/branch_plan.go", "internal/interactive/story_queries.go",
 		"internal/interactive/state_schema_patch.go", "internal/interactive/state_schema_policy.go",
 		"internal/interactive/teller/builtins.go",
-		"internal/automation/run_user_message.go", "internal/book/novel_import.go",
-		"internal/book/lore/index.go", "internal/book/lore/lore_catalog.go",
-		"internal/book/lore/markdown.go", "internal/book/lore/store_read.go",
-		"internal/image/asset/lore.go", "internal/app/image/agent.go", "internal/app/image/interactive.go",
+		"internal/automation", "internal/book/novel_import.go",
+		"internal/book/lore/index.go", "internal/book/lore/index_guide.go",
+		"internal/book/lore/query.go",
+		"internal/image/asset", "internal/app/image/agent.go", "internal/app/image/interactive.go",
 	}
 	for _, rel := range paths {
 		abs := filepath.Join(repoRoot, rel)

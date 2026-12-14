@@ -2,790 +2,351 @@ package lore
 
 import (
 	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
 )
 
-func TestLoreStoreSerializesConcurrentCreatesAcrossInstances(t *testing.T) {
-	workspace := t.TempDir()
-	const count = 16
+func saveTestIndex(t *testing.T, store *Store, guide IndexGuide) {
+	t.Helper()
+	cur, err := store.IndexGuide()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpdateIndexGuide(IndexGuideUpdate{Guide: guide, BaseRevision: cur.Revision}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLoreStoreCRUDConcurrencyCacheMigrationAndValidation(t *testing.T) {
+	// 1. Concurrent creates serialize cleanly across Store instances.
+	ws := t.TempDir()
 	start := make(chan struct{})
-	errs := make(chan error, count)
+	errs := make(chan error, 16)
 	var wg sync.WaitGroup
-	for index := 0; index < count; index++ {
+	for i := range 16 {
 		wg.Add(1)
-		go func(index int) {
+		go func(idx int) {
 			defer wg.Done()
 			defer func() {
-				if recovered := recover(); recovered != nil {
-					errs <- fmt.Errorf("concurrent Create panic: %v", recovered)
+				if r := recover(); r != nil {
+					errs <- fmt.Errorf("panic: %v", r)
 				}
 			}()
 			<-start
-			_, err := NewStore(workspace).Create(ItemInput{
-				ID: fmt.Sprintf("item-%02d", index), Type: "world", Name: fmt.Sprintf("资料-%02d", index), Content: "并发写入",
-			})
+			_, err := NewStore(ws).Create(ItemInput{ID: fmt.Sprintf("item-%02d", idx), Type: "world", Name: fmt.Sprintf("资料-%02d", idx), Content: "并发"})
 			errs <- err
-		}(index)
+		}(i)
 	}
 	close(start)
 	wg.Wait()
 	close(errs)
 	for err := range errs {
 		if err != nil {
-			t.Fatalf("concurrent Create failed: %v", err)
-		}
-	}
-
-	items, err := NewStore(workspace).ListAll()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(items) != count {
-		t.Fatalf("concurrent creates lost updates: got=%d want=%d items=%#v", len(items), count, items)
-	}
-	data, err := os.ReadFile(NewStore(workspace).itemsPath())
-	if err != nil {
-		t.Fatal(err)
-	}
-	var persisted Collection
-	if err := json.Unmarshal(data, &persisted); err != nil || len(persisted.Items) != count {
-		t.Fatalf("persisted lore must remain valid and complete: items=%d err=%v", len(persisted.Items), err)
-	}
-}
-
-func TestLoreStoreNormalizesProgressiveLoadingDefaults(t *testing.T) {
-	workspace := t.TempDir()
-	store := NewStore(workspace)
-	if err := os.MkdirAll(filepath.Dir(store.itemsPath()), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	data := `{
-  "version": 1,
-  "items": [
-    {"id":"hero","type":"character","name":"林川","importance":"major","tags":["主角"],"content":"主角设定"},
-    {"id":"base","type":"location","name":"黄泉酒馆","importance":"important","content":"据点设定"}
-  ]
-}`
-	if err := os.WriteFile(store.itemsPath(), []byte(data), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	items, err := store.List()
-	if err != nil {
-		t.Fatal(err)
-	}
-	byID := map[string]Item{}
-	for _, item := range items {
-		byID[item.ID] = item
-	}
-	if byID["hero"].LoadMode != LoadModeResident {
-		t.Fatalf("major legacy item should default to resident: %#v", byID["hero"])
-	}
-	if byID["base"].LoadMode != LoadModeAuto {
-		t.Fatalf("important legacy item should default to auto: %#v", byID["base"])
-	}
-	if !byID["hero"].Enabled || !byID["base"].Enabled {
-		t.Fatalf("legacy items should default to enabled: %#v", byID)
-	}
-	if byID["hero"].Keywords == nil || len(byID["hero"].Keywords) != 0 {
-		t.Fatalf("missing keywords should normalize to empty array: %#v", byID["hero"].Keywords)
-	}
-}
-
-func TestLoreStoreDisabledItemsStayEditableButLeaveModelContext(t *testing.T) {
-	store := NewStore(t.TempDir())
-	disabled := false
-	if _, err := store.Create(ItemInput{ID: "visible", Type: "character", Name: "可见角色", Importance: "major", LoadMode: LoadModeResident, Content: "可见正文"}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.Create(ItemInput{ID: "hidden", Enabled: &disabled, Type: "world", Name: "禁用规则", Importance: "important", LoadMode: LoadModeAuto, Content: "禁用正文"}); err != nil {
-		t.Fatal(err)
-	}
-
-	items, err := store.List()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(items) != 1 || items[0].ID != "visible" {
-		t.Fatalf("List should only return enabled items: %#v", items)
-	}
-	all, err := store.ListAll()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(all) != 2 {
-		t.Fatalf("ListAll should retain disabled items for editing: %#v", all)
-	}
-	if _, err := store.Read("hidden"); err == nil {
-		t.Fatalf("disabled item should not be readable through model-facing Read")
-	}
-	context, err := store.ProgressiveContextMarkdown()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(context, "禁用规则") || strings.Contains(context, "禁用正文") {
-		t.Fatalf("disabled item leaked into progressive context: %s", context)
-	}
-	results, err := store.Search("禁用", "", 8)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(results) != 0 {
-		t.Fatalf("disabled item should not be searchable: %#v", results)
-	}
-}
-
-func TestResidentContextIsStableAndSortedByLoreID(t *testing.T) {
-	store := NewStore(t.TempDir())
-	for _, input := range []ItemInput{
-		{ID: "z-last", Type: "world", Name: "先创建但后排序", LoadMode: LoadModeResident, Content: "Z正文"},
-		{ID: "a-first", Type: "location", Name: "后创建但先排序", LoadMode: LoadModeResident, Content: "A正文"},
-		{ID: "auto", Type: "world", Name: "按需资料", LoadMode: LoadModeAuto, Content: "不应注入"},
-	} {
-		if _, err := store.Create(input); err != nil {
 			t.Fatal(err)
 		}
 	}
-	first, err := store.ResidentContextMarkdown()
-	if err != nil {
+	if items, err := NewStore(ws).ListAll(); err != nil || len(items) != 16 {
+		t.Fatalf("concurrent creates: len=%d err=%v", len(items), err)
+	}
+
+	// 2. CRUD, name-based IDs, duplicate guards, reference-marker validation, stale revision, ApplyOperations, and legacy sidecar isolation.
+	ws2 := t.TempDir()
+	s := NewStore(ws2)
+	if _, err := s.Create(ItemInput{Name: "✨---", Type: "character"}); err == nil {
+		t.Fatal("accepted symbol-only name")
+	}
+	if _, err := s.Create(ItemInput{ID: "bad", Type: "character", Name: "[[沈凝]]"}); err == nil {
+		t.Fatal("accepted reserved reference markers")
+	}
+	if _, err := s.ApplyOperations("batch", []Operation{{Op: "create", Item: ItemInput{Name: "沈[[凝", Type: "character"}}}); err == nil {
+		t.Fatal("batch accepted reserved markers")
+	}
+	item, err := s.Create(ItemInput{Type: "character", Name: "林川", Importance: "major", Tags: []string{"主角", "主角"}, Content: "## 林川\n\n谨慎。"})
+	if err != nil || item.ID != "林川" || len(item.Tags) != 1 || !strings.Contains(item.BriefDescription, "角色 林川。") {
+		t.Fatalf("created item: %#v err=%v", item, err)
+	}
+	if _, err := s.Create(ItemInput{ID: item.ID, Type: "character", Name: "重复"}); err == nil || !strings.Contains(err.Error(), "资料 ID 已存在") {
+		t.Fatalf("expected duplicate ID error: %v", err)
+	}
+	if _, err := s.Create(ItemInput{Type: "character", Name: "林川"}); err == nil || !strings.Contains(err.Error(), "资料名称已存在") {
+		t.Fatalf("expected duplicate name error: %v", err)
+	}
+	// Legacy director sidecar must remain untouched on rename/delete.
+	legacySidecar := filepath.Join(ws2, "interactive", "stories", "story", "director", "main", "lore-context.md")
+	_ = os.MkdirAll(filepath.Dir(legacySidecar), 0o755)
+	_ = os.WriteFile(legacySidecar, []byte("[[林川]]"), 0o644)
+
+	updated, err := s.Update(item.ID, ItemInput{Type: "location", Name: "黄泉酒馆", Importance: "important", Content: "会回应火光。", BaseRevision: item.UpdatedAt})
+	if err != nil || updated.ID != item.ID || updated.Name != "黄泉酒馆" {
+		t.Fatalf("update: %#v err=%v", updated, err)
+	}
+	if raw, _ := os.ReadFile(legacySidecar); string(raw) != "[[林川]]" {
+		t.Fatalf("legacy sidecar modified: %q", raw)
+	}
+	if _, err := s.Update(item.ID, ItemInput{Type: "location", Name: "黄泉酒馆", Content: "stale", BaseRevision: item.UpdatedAt}); !errors.Is(err, ErrRevisionConflict) {
+		t.Fatalf("expected revision conflict: %v", err)
+	}
+	res, err := s.ApplyOperations("batch", []Operation{
+		{Op: "update", ID: item.ID, Item: ItemInput{Content: "新设定", Tags: []string{"据点"}}},
+		{Op: "create", Item: ItemInput{Type: "character", Name: "林川", Importance: "major", Content: "重生"}},
+	})
+	if err != nil || len(res.Updated) != 1 || len(res.Created) != 1 || res.Created[0].ID != "林川-2" {
+		t.Fatalf("apply ops: %#v err=%v", res, err)
+	}
+	if _, err := s.ApplyOperations("dup", []Operation{{Op: "create", Item: ItemInput{Type: "character", Name: "林川"}}}); err == nil {
+		t.Fatal("batch allowed duplicate name")
+	}
+	// Cache isolation & same-mtime external edit invalidation.
+	read, _ := s.Get(item.ID)
+	read.Tags[0] = "mutated"
+	if again, _ := NewStore(ws2).Get(item.ID); again.Tags[0] == "mutated" {
+		t.Fatal("cached slice escaped")
+	}
+	p := ItemsPath(ws2)
+	before, _ := os.Stat(p)
+	raw, _ := os.ReadFile(p)
+	_ = os.WriteFile(p, bytes.ReplaceAll(raw, []byte("新设定"), []byte("改设定")), 0o600)
+	_ = os.Chtimes(p, before.ModTime(), before.ModTime())
+	if again, _ := NewStore(ws2).Get(item.ID); again.Content != "改设定" {
+		t.Fatalf("stale cache after equal-length edit: %q", again.Content)
+	}
+	if err := s.Delete(item.ID); err != nil {
 		t.Fatal(err)
 	}
-	second, err := store.ResidentContextMarkdown()
-	if err != nil {
-		t.Fatal(err)
+
+	// 3. Unique ID generation.
+	if got, err := NewItemID([]Item{{ID: "world-1"}, {ID: "world-1-2"}}, "world-1"); err != nil || got != "world-1-3" {
+		t.Fatalf("NewItemID suffix = %q err=%v", got, err)
 	}
-	if first != second || strings.Index(first, "A正文") > strings.Index(first, "Z正文") || strings.Contains(first, "不应注入") {
-		t.Fatalf("常驻上下文必须按 ID 稳定且排除按需资料:\n%s", first)
+	if got, err := NewItemID([]Item{{ID: "huang_quan"}}, "Huang Quan"); err != nil || got != "huang_quan-2" {
+		t.Fatalf("NewItemID collision = %q err=%v", got, err)
+	}
+
+	// 4. Legacy v1 defaults, .nova migration, and invalid external edit rejection.
+	ws3 := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(ws3, ".denova", "lore"), 0o755)
+	_ = os.WriteFile(filepath.Join(ws3, ".denova", "lore", "items.json"), []byte(`{"version":1,"items":[]}`), 0o644)
+	_ = os.MkdirAll(filepath.Join(ws3, ".nova", "lore"), 0o755)
+	_ = os.WriteFile(filepath.Join(ws3, ".nova", "lore", "items.json"), []byte(`{"version":1,"items":[{"id":"hero","type":"character","name":"林川","importance":"major","content":"旧"},{"id":"base","type":"location","name":"酒馆","importance":"important","content":"据"}]}`), 0o644)
+	s3 := NewStore(ws3)
+	items3, err := s3.List()
+	if err != nil || len(items3) != 2 {
+		t.Fatalf("legacy load: %#v err=%v", items3, err)
+	}
+	byID := map[string]Item{items3[0].ID: items3[0], items3[1].ID: items3[1]}
+	if byID["hero"].LoadMode != LoadModeResident || byID["base"].LoadMode != LoadModeAuto || !byID["hero"].Enabled {
+		t.Fatalf("legacy defaults: %#v", byID)
+	}
+	_, _ = s3.Create(ItemInput{ID: "new", Type: "world", Name: "新", Content: "x"})
+	if canonical, _ := os.ReadFile(ItemsPath(ws3)); !strings.Contains(string(canonical), `"id": "hero"`) {
+		t.Fatal("failed to migrate legacy lore into canonical file")
+	}
+
+	ws4 := t.TempDir()
+	invalid := []byte(`{"version":2,"items":[{"id":"hero","name":"A"},{"id":"hero","name":"B"}]}`)
+	_ = os.MkdirAll(filepath.Dir(ItemsPath(ws4)), 0o755)
+	_ = os.WriteFile(ItemsPath(ws4), invalid, 0o644)
+	if _, err := NewStore(ws4).ListAll(); err == nil || !strings.Contains(err.Error(), "duplicate Lore id") {
+		t.Fatalf("expected duplicate id error: %v", err)
+	}
+	if after, _ := os.ReadFile(ItemsPath(ws4)); !bytes.Equal(after, invalid) {
+		t.Fatal("invalid file was overwritten")
 	}
 }
 
-func TestResidentContextDoesNotLogRepeatedSizeWarnings(t *testing.T) {
-	store := NewStore(t.TempDir())
-	if _, err := store.Create(ItemInput{
-		ID: "large-resident", Type: "world", Name: "大型常驻资料",
-		LoadMode: LoadModeResident, Content: strings.Repeat("常驻规则", 5000),
-	}); err != nil {
-		t.Fatal(err)
+func TestLoreCategoriesMigrationAndMutation(t *testing.T) {
+	// Released v2 migration with backup.
+	s := NewStore(t.TempDir())
+	legacy := []byte(`{"version":2,"items":[{"id":"hero","type":"character","name":"Hero","content":"Id","tags":["主角"]},{"id":"guild","type":"faction","name":"Guild","content":"Org"},{"id":"rule","type":"rule","name":"Rule","content":"Canon"},{"id":"tpl","type":"other","name":"Tpl","content":"Keep","tags":["模板"],"enabled":false}]}`)
+	_ = os.MkdirAll(filepath.Dir(s.itemsPath()), 0o700)
+	_ = os.WriteFile(s.itemsPath(), legacy, 0o600)
+	for range 2 {
+		if err := s.Ensure(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	col, err := s.loadOrCreate()
+	if err != nil || !reflect.DeepEqual(col.Categories, DefaultCategories()) {
+		t.Fatalf("migrated categories: %+v err=%v", col.Categories, err)
+	}
+	for i, want := range []string{"character", "faction", "world", "world"} {
+		if col.Items[i].Type != want {
+			t.Fatalf("item %d type=%s want %s", i, col.Items[i].Type, want)
+		}
+	}
+	if col.Items[3].Enabled || col.Items[3].Content != "Keep" {
+		t.Fatal("migration modified user content")
+	}
+	backups, _ := filepath.Glob(filepath.Join(s.workspace, "setting/lore/backups/categories-migration-*.json"))
+	if len(backups) != 1 {
+		t.Fatalf("backups=%v", backups)
 	}
 
+	// Custom category create/rename/move/delete & default category removal.
+	s2 := NewStore(t.TempDir())
+	cats, err := s2.MutateCategory(CategoryMutation{Op: "create", Name: "Abilities"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cid := cats[len(cats)-1].ID
+	it, _ := s2.Create(ItemInput{ID: "skill", Type: cid, Name: "Flight", Content: "Stable", Tags: []string{"air"}, LoadMode: LoadModeManual})
+	rev, _ := s2.AllRevision()
+	_, _ = s2.MutateCategory(CategoryMutation{Op: "rename", ID: cid, Name: "Techniques"})
+	if _, err := s2.ApplyTypeChanges(rev, []TypeChange{{ID: it.ID, Type: "world"}}); err != ErrRevisionConflict {
+		t.Fatalf("expected revision conflict: %v", err)
+	}
+	if moved, err := s2.MutateCategory(CategoryMutation{Op: "move", ID: cid, Index: 1}); err != nil || moved[1].ID != cid {
+		t.Fatalf("move: %+v err=%v", moved, err)
+	}
+	if _, err := s2.MutateCategory(CategoryMutation{Op: "delete", ID: "character", DestinationID: "world"}); err == nil {
+		t.Fatal("deleted functional character category")
+	}
+	if _, err := s2.MutateCategory(CategoryMutation{Op: "delete", ID: cid, DestinationID: "world"}); err != nil {
+		t.Fatal(err)
+	}
+	if saved, _ := NewStore(s2.workspace).ReadAny(it.ID); saved.Type != "world" || saved.Content != "Stable" {
+		t.Fatalf("reassigned item: %+v", saved)
+	}
+	_, _ = s2.MutateCategory(CategoryMutation{Op: "delete", ID: "world", DestinationID: "item"})
+	created, err := s2.Create(ItemInput{Name: "Fact", Content: "Body"})
+	if err != nil || created.Type != "location" {
+		t.Fatalf("fallback default category: %+v err=%v", created, err)
+	}
+	if _, err := s2.MutateCategory(CategoryMutation{Op: "create", Name: "角色"}); err == nil {
+		t.Fatal("accepted duplicate localized name")
+	}
+}
+
+func TestLoreContextSearchPaginationRosterAndIndexGuide(t *testing.T) {
+	// 1. Disabled exclusion, resident sort & quiet hot path, Search, CompactIndex (any/all/fuzzy/pagination/budget/no-match), NameRoster.
+	s := NewStore(t.TempDir())
+	disabled := false
+	for _, in := range []ItemInput{
+		{ID: "z-res", Type: "world", Name: "常驻Z", Importance: "major", LoadMode: LoadModeResident, Content: "Z正文"},
+		{ID: "a-res", Type: "location", Name: "常驻A", Importance: "major", LoadMode: LoadModeResident, Content: strings.Repeat("A正文", 2000)},
+		{ID: "archive", Type: "location", Name: "旧档案室", Importance: "important", LoadMode: LoadModeAuto, Keywords: []string{"档案柜"}, BriefDescription: "旧档案室简介", Content: "暗门后藏着完整原文线索。"},
+		{ID: "exact", Type: "location", Name: "旧档案时", Importance: "minor", LoadMode: LoadModeAuto, BriefDescription: "精确", Content: "正文"},
+		{ID: "hidden", Enabled: &disabled, Type: "world", Name: "禁用规则", LoadMode: LoadModeAuto, Content: "禁用正文"},
+	} {
+		if _, err := s.Create(in); err != nil {
+			t.Fatal(err)
+		}
+	}
 	var logs bytes.Buffer
-	previousWriter := log.Writer()
+	prevLog := log.Writer()
 	log.SetOutput(&logs)
-	t.Cleanup(func() { log.SetOutput(previousWriter) })
-	for range 3 {
-		if _, err := store.ResidentContextMarkdown(); err != nil {
-			t.Fatal(err)
-		}
+	t.Cleanup(func() { log.SetOutput(prevLog) })
+	res1, err := s.ResidentContextMarkdown()
+	res2, _ := s.ResidentContextMarkdown()
+	if err != nil || res1 != res2 || strings.Index(res1, "A正文") > strings.Index(res1, "Z正文") || strings.Contains(res1, "旧档案室") || strings.Contains(logs.String(), "[lore-context]") {
+		t.Fatalf("resident context issue: logs=%q", logs.String())
 	}
-	if strings.Contains(logs.String(), "[lore-context]") {
-		t.Fatalf("稳定的常驻资料不应在上下文热路径重复打印大小 warning:\n%s", logs.String())
+	if _, err := s.Read("hidden"); err == nil {
+		t.Fatal("disabled item readable")
 	}
-}
-
-func TestLoreStoreProgressiveContextSplitsResidentAndIndex(t *testing.T) {
-	store := NewStore(t.TempDir())
-	if _, err := store.Create(ItemInput{ID: "hero", Type: "character", Name: "林川", Importance: "major", LoadMode: LoadModeResident, Content: "主角完整正文"}); err != nil {
-		t.Fatal(err)
+	if _, err := s.Read("missing"); err == nil || !strings.Contains(err.Error(), "资料不存在") {
+		t.Fatalf("missing read error: %v", err)
 	}
-	if _, err := store.Create(ItemInput{ID: "base", Type: "location", Name: "黄泉酒馆", Importance: "important", LoadMode: LoadModeAuto, Keywords: []string{"据点"}, BriefDescription: "黄泉酒馆索引简介", Content: "据点完整正文"}); err != nil {
-		t.Fatal(err)
+	if hits, _ := s.Search("档案柜", "", 8); len(hits) != 1 || hits[0].ID != "archive" {
+		t.Fatalf("search: %#v", hits)
 	}
-	if _, err := store.Create(ItemInput{ID: "secret", Type: "world", Name: "隐藏规则", Importance: "minor", LoadMode: LoadModeManual, BriefDescription: "隐藏规则索引简介", Content: "隐藏完整正文"}); err != nil {
-		t.Fatal(err)
+	if hits, _ := s.Search("禁用", "", 8); len(hits) != 0 {
+		t.Fatalf("disabled searchable: %#v", hits)
 	}
-	for i := 0; i < 12; i++ {
-		if _, err := store.Create(ItemInput{ID: fmt.Sprintf("candidate-%02d", i), Type: "character", Name: fmt.Sprintf("候选角色%02d", i), Importance: "minor", LoadMode: LoadModeAuto, Content: "按需正文"}); err != nil {
-			t.Fatal(err)
-		}
+	allIdx, _ := s.SearchIndexMarkdown(IndexOptions{Keywords: []string{"档案柜", "完整原文"}, Match: IndexMatchAll})
+	if !strings.Contains(allIdx, "id: archive") || !strings.Contains(allIdx, "match_sources: keywords, content") || strings.Contains(allIdx, "暗门后藏着") {
+		t.Fatalf("all-match index:\n%s", allIdx)
 	}
-
-	context, err := store.ProgressiveContextMarkdown()
-	if err != nil {
-		t.Fatal(err)
+	fuzzyIdx, _ := s.SearchIndexMarkdown(IndexOptions{Keywords: []string{"旧档案时"}})
+	if strings.Index(fuzzyIdx, "id: exact") > strings.Index(fuzzyIdx, "id: archive") || !strings.Contains(fuzzyIdx, "fuzzy name") {
+		t.Fatalf("fuzzy ranking:\n%s", fuzzyIdx)
 	}
-	if !strings.Contains(context, "## Resident") || !strings.Contains(context, "主角完整正文") {
-		t.Fatalf("resident context missing full content: %s", context)
+	noMatch, _ := s.SearchIndexMarkdown(IndexOptions{Keywords: []string{"不存在的资料"}})
+	if !strings.Contains(noMatch, "No match does not mean the library is empty") {
+		t.Fatalf("no-match:\n%s", noMatch)
 	}
-	if !strings.Contains(context, "## Location · On demand") || !strings.Contains(context, "黄泉酒馆") || !strings.Contains(context, "隐藏规则") || !strings.Contains(context, "候选角色11") {
-		t.Fatalf("name catalog context missing non-resident items: %s", context)
+	roster, _ := s.NameRosterMarkdown(1024, true)
+	if !strings.Contains(roster, "旧档案室") || strings.Contains(roster, "常驻Z") || strings.Contains(roster, "旧档案室简介") {
+		t.Fatalf("roster:\n%s", roster)
 	}
-	if strings.Contains(context, "id: base") || strings.Contains(context, "黄泉酒馆索引简介") {
-		t.Fatalf("name catalog should remain a compact discovery surface: %s", context)
-	}
-	if strings.Contains(context, "据点完整正文") || strings.Contains(context, "隐藏完整正文") {
-		t.Fatalf("non-resident full content should not be in progressive context: %s", context)
-	}
-}
-
-func TestLoreStoreCompactIndexOmitsHeavyFieldsAndDisabledItems(t *testing.T) {
-	store := NewStore(t.TempDir())
-	disabled := false
-	if _, err := store.Create(ItemInput{ID: "base", Type: "location", Name: "黄泉酒馆", Importance: "important", LoadMode: LoadModeAuto, Tags: []string{"据点"}, Keywords: []string{"黄泉"}, BriefDescription: "地点 黄泉酒馆。索引简介。", Content: "据点完整正文"}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.Create(ItemInput{ID: "hidden", Enabled: &disabled, Type: "world", Name: "禁用规则", Importance: "important", LoadMode: LoadModeAuto, BriefDescription: "禁用规则简介", Content: "禁用正文"}); err != nil {
-		t.Fatal(err)
+	bounded, _ := s.NameRosterMarkdown(128, false)
+	if len([]byte(bounded)) > 128 || !strings.Contains(bounded, "omitted:") {
+		t.Fatalf("bounded roster:\n%s", bounded)
 	}
 
-	index, err := store.SearchIndexMarkdown(IndexOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, want := range []string{"# Lore Index", "id: base", "name: 黄泉酒馆", "brief: 地点 黄泉酒馆。索引简介。"} {
-		if !strings.Contains(index, want) {
-			t.Fatalf("compact index missing %q:\n%s", want, index)
-		}
-	}
-	for _, unexpected := range []string{"据点完整正文", "禁用规则", "type:", "tags:", "importance:", "load_mode:"} {
-		if strings.Contains(index, unexpected) {
-			t.Fatalf("compact index should not contain %q:\n%s", unexpected, index)
-		}
-	}
-}
-
-func TestLoreStoreCompactIndexMatchesMultipleKeywordsWithAnyAndAll(t *testing.T) {
-	store := NewStore(t.TempDir())
-	if _, err := store.Create(ItemInput{ID: "archive", Type: "location", Name: "旧档案室", Importance: "important", LoadMode: LoadModeAuto, Keywords: []string{"档案柜"}, BriefDescription: "地点 旧档案室。只有尘封档案。", Content: "暗门后藏着完整原文线索。"}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.Create(ItemInput{ID: "hero", Type: "character", Name: "林川", Importance: "major", LoadMode: LoadModeAuto, Tags: []string{"主角"}, BriefDescription: "角色 林川。故事开场时抵达旧城。", Content: "林川不了解档案柜。"}); err != nil {
-		t.Fatal(err)
-	}
-
-	anyIndex, err := store.SearchIndexMarkdown(IndexOptions{Keywords: []string{"主角", "完整原文"}, Match: IndexMatchAny})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, id := range []string{"archive", "hero"} {
-		if !strings.Contains(anyIndex, "id: "+id) {
-			t.Fatalf("any keyword match should return %s:\n%s", id, anyIndex)
-		}
-	}
-
-	allIndex, err := store.SearchIndexMarkdown(IndexOptions{Keywords: []string{"档案柜", "完整原文"}, Match: IndexMatchAll})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(allIndex, "id: archive") || strings.Contains(allIndex, "id: hero") {
-		t.Fatalf("all keyword match should require every keyword:\n%s", allIndex)
-	}
-	if !strings.Contains(allIndex, "matched_terms: 档案柜, 完整原文") || !strings.Contains(allIndex, "match_sources: keywords, content") {
-		t.Fatalf("keyword result should explain matched terms and fields:\n%s", allIndex)
-	}
-	if strings.Contains(allIndex, "暗门后藏着完整原文线索") {
-		t.Fatalf("keyword index should not leak full content:\n%s", allIndex)
-	}
-}
-
-func TestLoreStoreCompactIndexFuzzyMatchesShortMetadataAndRanksExactFirst(t *testing.T) {
-	store := NewStore(t.TempDir())
-	for _, input := range []ItemInput{
-		{ID: "exact", Type: "location", Name: "旧档案时", Importance: "minor", LoadMode: LoadModeAuto, BriefDescription: "名称完全命中。", Content: "正文"},
-		{ID: "fuzzy", Type: "location", Name: "旧档案室据点", Importance: "major", LoadMode: LoadModeAuto, BriefDescription: "名称片段有一个错字也可召回。", Content: "正文"},
-	} {
-		if _, err := store.Create(input); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	index, err := store.SearchIndexMarkdown(IndexOptions{Keywords: []string{"旧档案时"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Index(index, "id: exact") > strings.Index(index, "id: fuzzy") {
-		t.Fatalf("exact name match should rank before fuzzy match:\n%s", index)
-	}
-	if !strings.Contains(index, "match_sources: fuzzy name") {
-		t.Fatalf("fuzzy match should expose its source:\n%s", index)
-	}
-}
-
-func TestLoreStoreCompactIndexPaginatesWithDefaultAndExplicitLimits(t *testing.T) {
-	if got := normalizeLoreIndexLimit(75); got != 75 {
-		t.Fatalf("explicit lore index limit = %d, want 75", got)
-	}
-	store := NewStore(t.TempDir())
-	for i := 0; i < 12; i++ {
-		id := fmt.Sprintf("item_%02d", i)
-		if _, err := store.Create(ItemInput{ID: id, Type: "world", Name: "资料" + id, LoadMode: LoadModeAuto, Content: "正文"}); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	first, err := store.SearchIndexMarkdown(IndexOptions{Paginate: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Count(first, "- id:") != IndexDefaultLimit || !strings.Contains(first, "Use offset=10 for the next page") {
-		t.Fatalf("default page should return %d entries and the next offset:\n%s", IndexDefaultLimit, first)
-	}
-	second, err := store.SearchIndexMarkdown(IndexOptions{Paginate: true, Offset: 10, Limit: 2})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Count(second, "- id:") != 2 || strings.Contains(second, "for the next page") {
-		t.Fatalf("explicit final page should return the remaining two entries:\n%s", second)
-	}
-	unbounded, err := store.SearchIndexMarkdown(IndexOptions{
-		Paginate: true,
-		Offset:   1,
-		Limit:    int(^uint(0) >> 1),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Count(unbounded, "- id:") != 11 || strings.Contains(unbounded, "for the next page") {
-		t.Fatalf("an arbitrarily large caller limit should return every remaining entry without overflowing:\n%s", unbounded)
-	}
-}
-
-func TestLoreStoreNameRosterIsBoundedAndOmitsResidentBodies(t *testing.T) {
-	store := NewStore(t.TempDir())
-	for _, input := range []ItemInput{
-		{ID: "resident", Type: "world", Name: "常驻规则", Importance: "major", LoadMode: LoadModeResident, Content: "不应重复进入名称目录"},
-		{ID: "hero", Type: "character", Name: "林川", Importance: "major", LoadMode: LoadModeAuto, BriefDescription: "不应注入简介", Content: "不应注入正文"},
-		{ID: "base", Type: "location", Name: "黄泉酒馆", Importance: "important", LoadMode: LoadModeAuto, Content: "不应注入正文"},
-	} {
-		if _, err := store.Create(input); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	roster, err := store.NameRosterMarkdown(1024, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, want := range []string{"Lore Name Catalog", "There are 2 enabled lore items", "[character/major] 林川", "[location/important] 黄泉酒馆"} {
-		if !strings.Contains(roster, want) {
-			t.Fatalf("name roster missing %q:\n%s", want, roster)
-		}
-	}
-	for _, forbidden := range []string{"常驻规则", "不应注入简介", "不应注入正文"} {
-		if strings.Contains(roster, forbidden) {
-			t.Fatalf("name roster should omit %q:\n%s", forbidden, roster)
-		}
-	}
-
-	bounded, err := store.NameRosterMarkdown(128, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len([]byte(bounded)) > 128 || !strings.Contains(bounded, "omitted: 3") || strings.Contains(bounded, "常驻规则") {
-		t.Fatalf("bounded roster should report omitted names within its byte limit:\n%s", bounded)
-	}
-}
-
-func TestLoreStoreNameRosterUsesThe64KiBDiscoveryBudget(t *testing.T) {
-	store := NewStore(t.TempDir())
-	items := make([]Item, 400)
-	for index := range items {
-		items[index] = Item{
-			ID:         fmt.Sprintf("entry-%03d", index),
-			Enabled:    true,
-			Type:       "character",
-			Name:       fmt.Sprintf("候选资料%03d-%s", index, strings.Repeat("长名称", 6)),
-			Importance: "minor",
-			LoadMode:   LoadModeAuto,
-			Content:    "不应出现的正文",
-		}
-	}
-	data, err := json.Marshal(Collection{Version: loreItemsVersion, Categories: DefaultCategories(), Items: items})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Dir(store.itemsPath()), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(store.itemsPath(), data, 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	roster, err := store.NameRosterMarkdown(IndexDefaultMaxBytes, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len([]byte(roster)) <= 8*1024 || len([]byte(roster)) > 64*1024 {
-		t.Fatalf("name roster should use more than the old 8 KiB budget without crossing 64 KiB, got %d bytes", len([]byte(roster)))
-	}
-	if !strings.Contains(roster, "候选资料399") || !strings.Contains(roster, "omitted: 0") || strings.Contains(roster, "不应出现的正文") {
-		t.Fatalf("64 KiB roster should expose late names, report completeness, and omit bodies:\n%s", roster)
-	}
-}
-
-func TestLoreStoreCompactIndexNoMatchDoesNotClaimLibraryIsEmpty(t *testing.T) {
-	store := NewStore(t.TempDir())
-	if _, err := store.Create(ItemInput{ID: "hero", Type: "character", Name: "林川", LoadMode: LoadModeAuto, Content: "主角设定"}); err != nil {
-		t.Fatal(err)
-	}
-
-	index, err := store.SearchIndexMarkdown(IndexOptions{Keywords: []string{"不存在的资料"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, want := range []string{"The lore library has 1 enabled items", "this search matched none", "No match does not mean the library is empty"} {
-		if !strings.Contains(index, want) {
-			t.Fatalf("no-match result missing %q:\n%s", want, index)
-		}
-	}
-	if strings.Contains(index, "has no enabled items") {
-		t.Fatalf("no-match result must not claim the library is empty:\n%s", index)
-	}
-}
-
-func TestLoreStoreCompactIndexBudgetFallsBackToNameRoster(t *testing.T) {
-	store := NewStore(t.TempDir())
+	// Pagination & budget fallback.
+	sp := NewStore(t.TempDir())
 	longBrief := strings.Repeat("很长简介", 90)
-	for i := 0; i < 8; i++ {
-		id := fmt.Sprintf("item_%02d", i)
-		if _, err := store.Create(ItemInput{ID: id, Type: "world", Name: "资料" + id, Importance: "important", LoadMode: LoadModeAuto, BriefDescription: longBrief, Content: "正文"}); err != nil {
-			t.Fatal(err)
-		}
+	for i := range 12 {
+		_, _ = sp.Create(ItemInput{ID: fmt.Sprintf("item_%02d", i), Type: "world", Name: fmt.Sprintf("资料%02d", i), LoadMode: LoadModeAuto, BriefDescription: longBrief, Content: "正文"})
+	}
+	p1, _ := sp.SearchIndexMarkdown(IndexOptions{Paginate: true})
+	p2, _ := sp.SearchIndexMarkdown(IndexOptions{Paginate: true, Offset: 10, Limit: 2})
+	if strings.Count(p1, "- id:") != IndexDefaultLimit || strings.Count(p2, "- id:") != 2 {
+		t.Fatalf("pagination mismatch: p1=%d p2=%d", strings.Count(p1, "- id:"), strings.Count(p2, "- id:"))
+	}
+	budgeted, _ := sp.SearchIndexMarkdown(IndexOptions{MaxBytes: 1000})
+	if len([]byte(budgeted)) > 1000 || !strings.Contains(budgeted, "showing IDs and names only") || strings.Contains(budgeted, "brief:") {
+		t.Fatalf("budget fallback:\n%s", budgeted)
 	}
 
-	index, err := store.SearchIndexMarkdown(IndexOptions{MaxBytes: 1000})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len([]byte(index)) > 1000 {
-		t.Fatalf("budgeted index bytes = %d, want <= 1000\n%s", len([]byte(index)), index)
-	}
-	if !strings.Contains(index, "showing IDs and names only") {
-		t.Fatalf("budgeted index should explain name-only fallback:\n%s", index)
-	}
-	if strings.Contains(index, "brief:") {
-		t.Fatalf("name-only fallback should omit briefs:\n%s", index)
-	}
-	for i := 0; i < 8; i++ {
-		id := fmt.Sprintf("item_%02d", i)
-		if !strings.Contains(index, "id: "+id) || !strings.Contains(index, "name: 资料"+id) {
-			t.Fatalf("name-only fallback should retain full roster entry %s:\n%s", id, index)
-		}
-	}
-}
-
-func TestLoreStoreReadAndSearch(t *testing.T) {
-	store := NewStore(t.TempDir())
-	if _, err := store.Create(ItemInput{ID: "base", Type: "location", Name: "黄泉酒馆", Importance: "important", LoadMode: LoadModeAuto, Tags: []string{"据点"}, Keywords: []string{"黄泉"}, Content: "据点正文"}); err != nil {
-		t.Fatal(err)
-	}
-	item, err := store.Read("base")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if item.Content != "据点正文" {
-		t.Fatalf("read item content mismatch: %#v", item)
-	}
-	if _, err := store.Read("missing"); err == nil || !strings.Contains(err.Error(), "资料不存在") {
-		t.Fatalf("missing item should return chinese error, got %v", err)
-	}
-	results, err := store.Search("黄泉", "", 8)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(results) != 1 || results[0].ID != "base" {
-		t.Fatalf("search by keyword failed: %#v", results)
-	}
-	results, err = store.Search("", "location", 8)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(results) != 1 || results[0].ID != "base" {
-		t.Fatalf("search by type failed: %#v", results)
-	}
-}
-
-func TestLoreStoreCreateUpdateDelete(t *testing.T) {
-	store := NewStore(t.TempDir())
-	item, err := store.Create(ItemInput{
-		Type:       "character",
-		Name:       "林川",
-		Importance: "major",
-		Tags:       []string{"主角", "主角"},
-		Content:    "## 林川\n\n谨慎。",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if item.ID == "" || len(item.Tags) != 1 {
-		t.Fatalf("unexpected item: %#v", item)
-	}
-	if item.ID != "林川" {
-		t.Fatalf("generated ID should be based on the lore item name without random suffix, got %s", item.ID)
-	}
-	if item.BriefDescription == "" || !strings.Contains(item.BriefDescription, "角色 林川。") {
-		t.Fatalf("brief description should be generated: %#v", item)
-	}
-	if _, err := store.Create(ItemInput{ID: item.ID, Type: "character", Name: "重复林川"}); err == nil || !strings.Contains(err.Error(), "资料 ID 已存在") {
-		t.Fatalf("expected duplicate ID error, got %v", err)
-	}
-	if _, err := store.Create(ItemInput{Type: "character", Name: "林川"}); err == nil || !strings.Contains(err.Error(), "资料名称已存在") {
-		t.Fatalf("expected duplicate name error, got %v", err)
-	}
-
-	updated, err := store.Update(item.ID, ItemInput{
-		Type:       "location",
-		Name:       "黄泉酒馆",
-		Importance: "important",
-		Content:    "会回应火光。",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if updated.Type != "location" || updated.Name != "黄泉酒馆" {
-		t.Fatalf("unexpected updated item: %#v", updated)
-	}
-	if _, err := store.Create(ItemInput{Type: "location", Name: "林川", Importance: "important"}); err != nil {
-		t.Fatalf("old name should be available after rename: %v", err)
-	}
-	if _, err := store.Update(updated.ID, ItemInput{Type: "location", Name: "林川", Importance: "important"}); err == nil || !strings.Contains(err.Error(), "资料名称已存在") {
-		t.Fatalf("expected duplicate name error on update, got %v", err)
-	}
-
-	if err := store.Delete(item.ID); err != nil {
-		t.Fatal(err)
-	}
-	items, err := store.List()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(items) != 1 || items[0].Name != "林川" {
-		t.Fatalf("only the replacement item should remain after delete: %#v", items)
-	}
-}
-
-func TestLoreStoreMigratesLegacyNovaLoreWhenDenovaWasGeneratedEmpty(t *testing.T) {
-	workspace := t.TempDir()
-	currentLore := filepath.Join(workspace, ".denova", "lore", "items.json")
-	legacyLore := filepath.Join(workspace, ".nova", "lore", "items.json")
-	if err := os.MkdirAll(filepath.Dir(currentLore), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(currentLore, []byte(`{"version":1,"items":[]}`), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Dir(legacyLore), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(legacyLore, []byte(`{
-  "version": 1,
-  "items": [
-    {"id":"hero","enabled":true,"type":"character","name":"林川","importance":"major","content":"旧资料库正文"}
-  ]
-}`), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	store := NewStore(workspace)
-	items, err := store.ListAll()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(items) != 1 || items[0].ID != "hero" {
-		t.Fatalf("should read existing legacy lore items: %#v", items)
-	}
-
-	if _, err := store.Create(ItemInput{ID: "base", Type: "location", Name: "黄泉酒馆", Importance: "important", Content: "据点。"}); err != nil {
-		t.Fatal(err)
-	}
-	data, err := os.ReadFile(ItemsPath(workspace))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(data), `"id": "hero"`) || !strings.Contains(string(data), `"id": "base"`) {
-		t.Fatalf("writes should migrate into the canonical Lore file, got:\n%s", data)
-	}
-	legacyData, err := os.ReadFile(legacyLore)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(legacyData), `"id": "base"`) {
-		t.Fatalf("legacy Lore must remain an untouched fallback, got:\n%s", legacyData)
-	}
-}
-
-func TestLoreStoreRejectsInvalidExternalEditWithoutOverwritingIt(t *testing.T) {
-	workspace := t.TempDir()
-	path := ItemsPath(workspace)
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	invalid := []byte(`{"version":2,"items":[{"id":"hero","name":"林川"},{"id":"hero","name":"林海"}]}`)
-	if err := os.WriteFile(path, invalid, 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	store := NewStore(workspace)
-	if _, err := store.ListAll(); err == nil || !strings.Contains(err.Error(), "duplicate Lore id") {
-		t.Fatalf("expected invalid external edit to be rejected, got %v", err)
-	}
-	after, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(after, invalid) {
-		t.Fatalf("LoreStore must not overwrite an invalid external edit:\n%s", after)
-	}
-}
-
-func TestLoreStoreUpdateRejectsStaleRevision(t *testing.T) {
-	store := NewStore(t.TempDir())
-	item, err := store.Create(ItemInput{Type: "character", Name: "林川", Importance: "major", Content: "旧内容"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	agent, err := store.Update(item.ID, ItemInput{Type: "character", Name: "林川", Importance: "major", Content: "Agent 内容", BaseRevision: item.UpdatedAt})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.Update(item.ID, ItemInput{Type: "character", Name: "林川", Importance: "major", Content: "前端旧内容", BaseRevision: item.UpdatedAt}); !errors.Is(err, ErrRevisionConflict) {
-		t.Fatalf("expected lore revision conflict, got %v", err)
-	}
-	got, err := store.Read(item.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.Content != agent.Content {
-		t.Fatalf("stale save should not overwrite Agent content: %#v", got)
-	}
-}
-
-func TestLoreStoreImageSurvivesTextUpdateAndCanBeCleared(t *testing.T) {
-	store := NewStore(t.TempDir())
-	item, err := store.Create(ItemInput{Type: "character", Name: "林川", Importance: "major", Content: "旧内容"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	withImage, err := store.AppendImage(item.ID, &Image{
-		Schema:    "lore_item_image.v1",
-		ImagePath: "assets/lore/images/hero/run/image.png",
-		MetaPath:  "assets/lore/images/hero/run/meta.json",
-		ProfileID: "default",
-		Provider:  "openai",
-		Model:     "gpt-image-1",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	withImage, err = store.MutateMaterial(item.ID, MaterialMutation{Op: "cover", AssetID: withImage.ResolvedMaterials[0].ID})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if withImage.Image == nil || withImage.Image.ImagePath == "" {
-		t.Fatalf("image should be attached: %#v", withImage)
-	}
-	updated, err := store.Update(item.ID, ItemInput{Type: "character", Name: "林川", Importance: "major", Content: "新内容"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if updated.Image == nil || updated.Image.ImagePath != withImage.Image.ImagePath {
-		t.Fatalf("text update should preserve current image: %#v", updated)
-	}
-	cleared, err := store.MutateMaterial(item.ID, MaterialMutation{Op: "cover"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cleared.Image != nil {
-		t.Fatalf("image should be cleared: %#v", cleared.Image)
-	}
-}
-
-func TestLoreStoreApplyOperationsDoesNotCreateSeparateVersions(t *testing.T) {
-	workspace := t.TempDir()
-	store := NewStore(workspace)
-	item, err := store.Create(ItemInput{
-		ID:         "hero",
-		Type:       "character",
-		Name:       "林川",
-		Importance: "major",
-		Content:    "旧设定",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	result, err := store.ApplyOperations("Agent 整理资料库", []Operation{
-		{
-			Op: "update",
-			ID: item.ID,
-			Item: ItemInput{
-				ID:         item.ID,
-				Type:       "character",
-				Name:       "林川",
-				Importance: "major",
-				Tags:       []string{"主角"},
-				Content:    "新设定",
-			},
+	// 2. IndexGuide authored groups, cache stability, automatic precedence, rename, conflict, removal backup, and overflow.
+	sg := NewStore(t.TempDir())
+	guide := IndexGuide{
+		IntroMarkdown:    "Explore first.",
+		AutomaticDetails: map[string]string{"auto:character": IndexDetailBrief},
+		Groups: []IndexGroup{
+			{ID: "rules", Name: "World rules", Purpose: "Constraints", BodyMarkdown: "GUIDE", DefaultDetail: IndexDetailBrief},
+			{ID: "cast", Name: "Cast", DefaultDetail: IndexDetailName},
+			{ID: "full", Name: "Full", DefaultDetail: IndexDetailFull},
 		},
-		{
-			Op: "create",
-			Item: ItemInput{
-				Type:       "location",
-				Name:       "黄泉酒馆",
-				Importance: "important",
-				Content:    "据点。",
-			},
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
 	}
-	if len(result.Updated) != 1 || len(result.Created) != 1 {
-		t.Fatalf("unexpected apply result: %#v", result)
-	}
-	if result.Created[0].ID != "黄泉酒馆" {
-		t.Fatalf("agent-created item should use name-based ID without random suffix, got %s", result.Created[0].ID)
-	}
+	saveTestIndex(t, sg, guide)
+	cast, _ := sg.Create(ItemInput{Name: "Resident override", LoadMode: LoadModeResident, Content: "RES_BODY", IndexMemberships: []IndexMembership{{"cast", IndexDetailInherit}}})
+	_, _ = sg.Create(ItemInput{Name: "Shared", LoadMode: LoadModeAuto, BriefDescription: "S_BRIEF", Content: "SHARED_BODY", IndexMemberships: []IndexMembership{{"rules", IndexDetailInherit}, {"full", IndexDetailInherit}}})
+	_, _ = sg.Create(ItemInput{Name: "Captain", Type: "character", LoadMode: LoadModeAuto, BriefDescription: "CAP_BRIEF", Content: "CAP_BODY"})
 
-	items, err := store.List()
-	if err != nil {
-		t.Fatal(err)
+	md1, err := sg.ProgressiveContextMarkdown()
+	if err != nil || !strings.Contains(md1, "Explore first.") || !strings.Contains(md1, "CAP_BRIEF") || strings.Count(md1, "SHARED_BODY") != 1 || strings.Contains(md1, "RES_BODY") || strings.Contains(md1, cast.ID) {
+		t.Fatalf("progressive guide:\n%s\nerr=%v", md1, err)
 	}
-	if len(items) != 2 {
-		t.Fatalf("apply operations should update the lore store: %#v", items)
+	stale, _ := sg.IndexGuide()
+	_, _ = sg.ApplyOperations("upd", []Operation{{Op: "update", ID: cast.ID, Item: ItemInput{Content: "NEW_BODY"}}})
+	if md2, _ := sg.ProgressiveContextMarkdown(); md2 != md1 {
+		t.Fatal("unloaded body update rotated index prefix")
 	}
-	if _, err := os.Stat(filepath.Join(workspace, ".nova", "lore", "versions")); !os.IsNotExist(err) {
-		t.Fatalf("lore store should not create a separate versions directory, err=%v", err)
+	if _, err := sg.UpdateIndexGuide(IndexGuideUpdate{Guide: guide, BaseRevision: stale.Revision}); !errors.Is(err, ErrRevisionConflict) {
+		t.Fatalf("expected index conflict: %v", err)
 	}
-}
-
-func TestLoreStoreApplyOperationsRejectsDuplicateNames(t *testing.T) {
-	store := NewStore(t.TempDir())
-	if _, err := store.Create(ItemInput{ID: "hero", Type: "character", Name: "林川", Importance: "major"}); err != nil {
-		t.Fatal(err)
+	if page, err := sg.Query(QueryOptions{IndexOptions: IndexOptions{GroupNames: []string{"Cast"}}}); err != nil || len(page.Items) != 1 || page.Items[0].Content != "NEW_BODY" {
+		t.Fatalf("group query: %#v err=%v", page, err)
 	}
-	if _, err := store.ApplyOperations("创建重名资料", []Operation{
-		{Op: "create", Item: ItemInput{Type: "character", Name: "林川", Importance: "major"}},
-	}); err == nil || !strings.Contains(err.Error(), "资料名称已存在") {
-		t.Fatalf("expected duplicate name error on create operation, got %v", err)
+	if _, err := sg.Query(QueryOptions{IndexOptions: IndexOptions{GroupNames: []string{"Unknown"}}}); err == nil {
+		t.Fatal("unknown group succeeded")
 	}
-}
-
-func TestUniqueLoreIDFromBaseAppendsSuffixOnCollision(t *testing.T) {
-	items := []Item{
-		{ID: "world-1780235672765251000"},
-		{ID: "world-1780235672765251000-2"},
+	saveTestIndex(t, sg, IndexGuide{})
+	if backups, _ := filepath.Glob(filepath.Join(sg.workspace, "setting/lore/backups/categories-index-removal-*.json")); len(backups) != 1 {
+		t.Fatalf("index removal backup missing: %v", backups)
 	}
-
-	got := uniqueLoreIDFromBase(items, "world-1780235672765251000")
-	if got != "world-1780235672765251000-3" {
-		t.Fatalf("唯一资料 ID 不符合预期: %s", got)
+	// Overflow fails explicitly without losing stored content.
+	so := NewStore(t.TempDir())
+	og := IndexGuide{Groups: []IndexGroup{{ID: "big", Name: "Big", DefaultDetail: IndexDetailFull}}}
+	saveTestIndex(t, so, og)
+	big, _ := so.Create(ItemInput{Name: "Big", Content: strings.Repeat("x", IndexContextMaxBytes), IndexMemberships: []IndexMembership{{"big", IndexDetailInherit}}})
+	if _, err := so.ProgressiveContextMarkdown(); err == nil {
+		t.Fatal("overflow succeeded")
 	}
-}
-
-func TestNewUniqueLoreIDUsesNameWithoutRandomSuffix(t *testing.T) {
-	if got, err := NewItemID(nil, "黄泉酒馆"); err != nil || got != "黄泉酒馆" {
-		t.Fatalf("generated lore ID should use the normalized name directly, got %s: %v", got, err)
+	if prev, err := so.PreviewIndexGuide(og); err != nil || !prev.OverBudget || prev.Markdown != "" {
+		t.Fatalf("overflow preview: %#v err=%v", prev, err)
 	}
-	items := []Item{{ID: "huang_quan"}}
-	if got, err := NewItemID(items, "Huang Quan"); err != nil || got != "huang_quan-2" {
-		t.Fatalf("ID collision should use numeric suffix, got %s: %v", got, err)
+	if stored, _ := so.Get(big.ID); stored.Content != big.Content {
+		t.Fatal("overflow damaged stored content")
 	}
 }

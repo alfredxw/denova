@@ -14,17 +14,11 @@ import (
 	"denova/internal/portablepath"
 )
 
-// StoredMeta is the v0.3.3 Book metadata representation. New metadata is a
-// plain BookMeta at <Project StoreRoot>/meta.json; this type exists only for
-// the explicit release migration.
 type StoredMeta struct {
 	Path string `json:"path"`
 	BookMeta
 }
 
-// MetaStore owns Project-state Book metadata and the bounded v0.3.3 migration
-// source below book_meta. Final reads and writes never derive identity from a
-// content path.
 type MetaStore struct {
 	dataRoot  string
 	legacyDir string
@@ -34,11 +28,11 @@ func NewMetaStore(denovaDir string) *MetaStore {
 	return &MetaStore{dataRoot: denovaDir, legacyDir: filepath.Join(denovaDir, "book_meta")}
 }
 
-func (store *MetaStore) Read(contentRoot, stateRoot string) (BookMeta, error) {
-	if err := store.MigrateLegacy(contentRoot, stateRoot); err != nil {
+func (s *MetaStore) Read(contentRoot, stateRoot string) (BookMeta, error) {
+	if err := s.MigrateLegacy(contentRoot, stateRoot); err != nil {
 		return BookMeta{}, err
 	}
-	data, err := os.ReadFile(store.metaPath(stateRoot))
+	data, err := os.ReadFile(filepath.Join(stateRoot, "meta.json"))
 	if err == nil {
 		var meta BookMeta
 		if err := json.Unmarshal(data, &meta); err != nil {
@@ -52,10 +46,10 @@ func (store *MetaStore) Read(contentRoot, stateRoot string) (BookMeta, error) {
 	return ReadBookMetaFromDir(contentRoot), nil
 }
 
-func (store *MetaStore) Write(contentRoot, stateRoot string, meta BookMeta) (BookMeta, error) {
+func (s *MetaStore) Write(contentRoot, stateRoot string, meta BookMeta) (BookMeta, error) {
 	now := time.Now().Format(time.RFC3339)
 	if meta.CreatedAt == "" {
-		if existing, readErr := store.Read(contentRoot, stateRoot); readErr == nil && existing.CreatedAt != "" {
+		if existing, err := s.Read(contentRoot, stateRoot); err == nil && existing.CreatedAt != "" {
 			meta.CreatedAt = existing.CreatedAt
 		} else {
 			meta.CreatedAt = now
@@ -65,25 +59,22 @@ func (store *MetaStore) Write(contentRoot, stateRoot string, meta BookMeta) (Boo
 	if meta.Title == "" {
 		meta.Title = filepath.Base(contentRoot)
 	}
-	if err := store.write(stateRoot, meta); err != nil {
+	if err := s.write(stateRoot, meta); err != nil {
 		return BookMeta{}, err
 	}
 	return meta, nil
 }
 
-// MigrateLegacy copies the one matching v0.3.3 metadata record into final
-// Project Store. It never deletes or rewrites the release source and refuses
-// ambiguous matches.
-func (store *MetaStore) MigrateLegacy(contentRoot, stateRoot string) error {
+func (s *MetaStore) MigrateLegacy(contentRoot, stateRoot string) error {
 	if err := portablepath.CheckPath(stateRoot, "meta.json"); err != nil {
 		return err
 	}
-	if _, err := os.Stat(store.metaPath(stateRoot)); err == nil {
+	if _, err := os.Stat(filepath.Join(stateRoot, "meta.json")); err == nil {
 		return nil
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	meta, found, err := store.findLegacy(contentRoot)
+	meta, found, err := s.findLegacy(contentRoot)
 	if err != nil {
 		return err
 	}
@@ -91,41 +82,43 @@ func (store *MetaStore) MigrateLegacy(contentRoot, stateRoot string) error {
 		if err := portablepath.CheckPath(contentRoot, "book.json"); err != nil {
 			return err
 		}
-		if _, statErr := os.Stat(filepath.Join(contentRoot, "book.json")); statErr == nil {
+		if _, err := os.Stat(filepath.Join(contentRoot, "book.json")); err == nil {
 			meta, found = ReadBookMetaFromDir(contentRoot), true
-		} else if !errors.Is(statErr, os.ErrNotExist) {
-			return statErr
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
 		}
 	}
 	if !found {
 		return nil
 	}
-	return store.write(stateRoot, meta)
+	return s.write(stateRoot, meta)
 }
 
-func (store *MetaStore) findLegacy(contentRoot string) (BookMeta, bool, error) {
-	absolute, err := filepath.Abs(contentRoot)
+func (s *MetaStore) findLegacy(contentRoot string) (BookMeta, bool, error) {
+	abs, err := filepath.Abs(contentRoot)
 	if err != nil {
 		return BookMeta{}, false, err
 	}
-	legacyRelative, err := filepath.Rel(store.dataRoot, store.legacyMetaPath(absolute))
+	digest := sha256.Sum256([]byte(abs))
+	legacyPath := filepath.Join(s.legacyDir, hex.EncodeToString(digest[:])+".json")
+	rel, err := filepath.Rel(s.dataRoot, legacyPath)
 	if err != nil {
 		return BookMeta{}, false, err
 	}
-	if err := portablepath.CheckPath(store.dataRoot, filepath.ToSlash(legacyRelative)); err != nil {
+	if err := portablepath.CheckPath(s.dataRoot, filepath.ToSlash(rel)); err != nil {
 		return BookMeta{}, false, err
 	}
-	if data, readErr := os.ReadFile(store.legacyMetaPath(absolute)); readErr == nil {
+	if data, err := os.ReadFile(legacyPath); err == nil {
 		var stored StoredMeta
 		if err := json.Unmarshal(data, &stored); err != nil {
 			return BookMeta{}, false, fmt.Errorf("decode v0.3.3 Book metadata: %w", err)
 		}
 		return stored.BookMeta, true, nil
-	} else if !errors.Is(readErr, os.ErrNotExist) {
-		return BookMeta{}, false, readErr
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return BookMeta{}, false, err
 	}
 
-	entries, err := os.ReadDir(store.legacyDir)
+	entries, err := os.ReadDir(s.legacyDir)
 	if errors.Is(err, os.ErrNotExist) {
 		return BookMeta{}, false, nil
 	}
@@ -133,26 +126,26 @@ func (store *MetaStore) findLegacy(contentRoot string) (BookMeta, bool, error) {
 		return BookMeta{}, false, err
 	}
 	var matched *BookMeta
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(strings.ToLower(entry.Name()), ".json") {
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".json") {
 			continue
 		}
-		if err := portablepath.CheckPath(store.legacyDir, entry.Name()); err != nil {
+		if err := portablepath.CheckPath(s.legacyDir, e.Name()); err != nil {
 			return BookMeta{}, false, err
 		}
-		data, readErr := os.ReadFile(filepath.Join(store.legacyDir, entry.Name()))
-		if readErr != nil {
-			return BookMeta{}, false, readErr
+		data, err := os.ReadFile(filepath.Join(s.legacyDir, e.Name()))
+		if err != nil {
+			return BookMeta{}, false, err
 		}
 		var stored StoredMeta
-		if json.Unmarshal(data, &stored) != nil || !store.legacyOwnerMatches(stored.Path, absolute) {
+		if json.Unmarshal(data, &stored) != nil || !s.legacyOwnerMatches(stored.Path, abs) {
 			continue
 		}
 		if matched != nil {
 			return BookMeta{}, false, fmt.Errorf("multiple v0.3.3 metadata records match Book %s", contentRoot)
 		}
-		value := stored.BookMeta
-		matched = &value
+		v := stored.BookMeta
+		matched = &v
 	}
 	if matched == nil {
 		return BookMeta{}, false, nil
@@ -160,28 +153,25 @@ func (store *MetaStore) findLegacy(contentRoot string) (BookMeta, bool, error) {
 	return *matched, true, nil
 }
 
-func (store *MetaStore) legacyOwnerMatches(legacyPath, contentRoot string) bool {
-	legacyPath = strings.TrimSpace(legacyPath)
-	if legacyPath == "" {
+func (s *MetaStore) legacyOwnerMatches(legacyPath, contentRoot string) bool {
+	if legacyPath = strings.TrimSpace(legacyPath); legacyPath == "" {
 		return false
 	}
 	if filepath.IsAbs(legacyPath) && strings.EqualFold(filepath.Clean(legacyPath), filepath.Clean(contentRoot)) {
 		return true
 	}
-	relative, err := filepath.Rel(store.dataRoot, contentRoot)
-	if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+	rel, err := filepath.Rel(s.dataRoot, contentRoot)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return false
 	}
-	suffix := "/" + filepath.ToSlash(relative)
-	portableLegacy := strings.ReplaceAll(legacyPath, `\`, "/")
-	return strings.HasSuffix(strings.ToLower(portableLegacy), strings.ToLower(suffix))
+	return strings.HasSuffix(strings.ToLower(strings.ReplaceAll(legacyPath, `\`, "/")), strings.ToLower("/"+filepath.ToSlash(rel)))
 }
 
-func (store *MetaStore) write(stateRoot string, meta BookMeta) error {
+func (s *MetaStore) write(stateRoot string, meta BookMeta) error {
 	if err := portablepath.CheckPath(stateRoot, "meta.json"); err != nil {
 		return err
 	}
-	metaPath := store.metaPath(stateRoot)
+	metaPath := filepath.Join(stateRoot, "meta.json")
 	if err := os.MkdirAll(filepath.Dir(metaPath), 0o700); err != nil {
 		return fmt.Errorf("create Book metadata directory: %w", err)
 	}
@@ -189,42 +179,32 @@ func (store *MetaStore) write(stateRoot string, meta BookMeta) error {
 	if err != nil {
 		return fmt.Errorf("encode Book metadata: %w", err)
 	}
-	temporary, err := os.CreateTemp(filepath.Dir(metaPath), ".meta-*.tmp")
+	tmp, err := os.CreateTemp(filepath.Dir(metaPath), ".meta-*.tmp")
 	if err != nil {
 		return err
 	}
-	temporaryPath := temporary.Name()
-	committed := false
+	tmpPath, committed := tmp.Name(), false
 	defer func() {
-		_ = temporary.Close()
+		_ = tmp.Close()
 		if !committed {
-			_ = os.Remove(temporaryPath)
+			_ = os.Remove(tmpPath)
 		}
 	}()
-	if err := temporary.Chmod(0o600); err != nil {
+	if err := tmp.Chmod(0o600); err != nil {
 		return err
 	}
-	if _, err := temporary.Write(append(data, '\n')); err != nil {
+	if _, err := tmp.Write(append(data, '\n')); err != nil {
 		return err
 	}
-	if err := temporary.Sync(); err != nil {
+	if err := tmp.Sync(); err != nil {
 		return err
 	}
-	if err := temporary.Close(); err != nil {
+	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(temporaryPath, metaPath); err != nil {
+	if err := os.Rename(tmpPath, metaPath); err != nil {
 		return err
 	}
 	committed = true
 	return nil
-}
-
-func (store *MetaStore) metaPath(stateRoot string) string {
-	return filepath.Join(stateRoot, "meta.json")
-}
-
-func (store *MetaStore) legacyMetaPath(absolutePath string) string {
-	digest := sha256.Sum256([]byte(absolutePath))
-	return filepath.Join(store.legacyDir, hex.EncodeToString(digest[:])+".json")
 }

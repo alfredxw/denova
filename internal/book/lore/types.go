@@ -3,6 +3,8 @@ package lore
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"strings"
 	"sync"
 )
 
@@ -31,7 +33,8 @@ const (
 	TypeSourceLegacy    = "legacy"
 )
 
-// Item 是用户可编辑的作品资料条目。固定字段只负责索引和展示，正文继续使用 Markdown。
+// Item is a user-editable lore record. Fixed fields drive indexing and display;
+// Content remains freeform Markdown.
 type Item struct {
 	ID               string            `json:"id"`
 	Enabled          bool              `json:"enabled"`
@@ -45,9 +48,8 @@ type Item struct {
 	LoadMode         string            `json:"load_mode"`
 	IndexMemberships []IndexMembership `json:"index_memberships,omitempty"`
 	Content          string            `json:"content"`
-	// DetailFields records the number of non-empty detail fields carried by the
-	// importing source (e.g. a tavern character card). It is optional and only
-	// used by detail-aware duplicate resolution; zero means unknown.
+	// DetailFields records non-empty detail fields from the importing source
+	// for detail-aware duplicate resolution; zero means unknown.
 	DetailFields int        `json:"detail_fields,omitempty"`
 	CreatedAt    string     `json:"created_at"`
 	UpdatedAt    string     `json:"updated_at"`
@@ -78,17 +80,14 @@ type ItemInput struct {
 	BaseRevision     string            `json:"base_revision,omitempty"`
 }
 
-// ReadResult preserves the caller's lookup order while reporting entries
-// that no longer exist. Batch reads are intentionally tolerant so one stale
-// catalog name cannot discard every valid item in the same tool call.
+// ReadResult preserves caller lookup order while reporting missing entries.
 type ReadResult struct {
 	Items   []Item
 	Missing []string
 }
 
 // Provenance records an item's external origin without exposing it in
-// model-visible lore markdown. It is intentionally generic so future importers
-// can use the same storage boundary.
+// model-visible lore markdown.
 type Provenance struct {
 	Kind           string `json:"kind"`
 	SourceName     string `json:"source_name"`
@@ -111,7 +110,6 @@ type Image struct {
 	Quality       string `json:"quality,omitempty"`
 	OutputFormat  string `json:"output_format,omitempty"`
 	CreatedAt     string `json:"created_at,omitempty"`
-
 	RevisedPrompt string `json:"revised_prompt,omitempty"`
 	MIMEType      string `json:"mime_type,omitempty"`
 	SizeBytes     int    `json:"size_bytes,omitempty"`
@@ -149,8 +147,7 @@ type NameAllocator struct {
 	used map[string]bool
 }
 
-// IndexOptions controls model-visible lore index rendering. Keywords are
-// matched independently; Match selects OR (any) or AND (all) semantics.
+// IndexOptions controls model-visible lore index rendering.
 type IndexOptions struct {
 	GroupNames      []string
 	Keywords        []string
@@ -165,20 +162,18 @@ type IndexOptions struct {
 	OmitTitle       bool
 }
 
-var ErrRevisionConflict = errors.New("资料已被其他操作更新，请重新加载后再保存")
-
-var ErrNameRequiredForID = errors.New("lore name must contain a letter or digit to generate an ID")
-
-var loreMutationLocks sync.Map
+var (
+	ErrRevisionConflict  = errors.New("资料已被其他操作更新，请重新加载后再保存")
+	ErrNameRequiredForID = errors.New("lore name must contain a letter or digit to generate an ID")
+	loreMutationLocks    sync.Map
+)
 
 func (item *Item) UnmarshalJSON(data []byte) error {
 	type loreItemAlias Item
 	raw := struct {
 		Enabled *bool `json:"enabled"`
 		*loreItemAlias
-	}{
-		loreItemAlias: (*loreItemAlias)(item),
-	}
+	}{loreItemAlias: (*loreItemAlias)(item)}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
@@ -186,12 +181,68 @@ func (item *Item) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &fields); err != nil {
 		return err
 	}
-	if raw, ok := fields["materials"]; ok && string(raw) == "null" {
+	if matRaw, ok := fields["materials"]; ok && string(matRaw) == "null" {
 		return errors.New("materials must be an object, not null")
 	}
-	item.Enabled = true
-	if raw.Enabled != nil {
-		item.Enabled = *raw.Enabled
+	item.Enabled = raw.Enabled == nil || *raw.Enabled
+	return nil
+}
+
+// Lore names reserve double brackets because Game Agent plans use [[name]]
+// as an explicit, human-readable reference to a Lore item.
+func validateLoreReferenceName(name string) error {
+	if strings.Contains(name, "[[") || strings.Contains(name, "]]") {
+		return fmt.Errorf("资料名称不能包含引用保留符号 [[ 或 ]] / Lore names cannot contain reserved reference markers [[ or ]]")
 	}
 	return nil
+}
+
+func truncateRunes(text string, limit int) string {
+	runes := []rune(text)
+	if len(runes) <= limit {
+		return text
+	}
+	return string(runes[:limit]) + "…"
+}
+
+func prefixRunes(text string, limit int) string {
+	runes := []rune(text)
+	if len(runes) > limit {
+		runes = runes[:limit]
+	}
+	return string(runes)
+}
+
+func formatLoreItemMarkdown(item Item, includeContent, fenceContent bool) string {
+	var sb strings.Builder
+	if fenceContent {
+		fmt.Fprintf(&sb, "## %s (%s / %s / %s)\nID: %s\n", item.Name, item.Type, item.Importance, item.LoadMode, item.ID)
+	} else {
+		fmt.Fprintf(&sb, "## %s (%s / %s / %s)\n\n", item.Name, item.Type, item.Importance, item.LoadMode)
+		if item.ID != "" {
+			fmt.Fprintf(&sb, "ID: %s\n", item.ID)
+		}
+	}
+	if len(item.Tags) > 0 {
+		fmt.Fprintf(&sb, "Tags: %s\n", strings.Join(item.Tags, ", "))
+	}
+	if item.BriefDescription != "" {
+		fmt.Fprintf(&sb, "Brief: %s\n", item.BriefDescription)
+	}
+	if includeContent {
+		if content := strings.TrimSpace(item.Content); content != "" {
+			if fenceContent {
+				fmt.Fprintf(&sb, "\n```markdown\n%s\n```\n", content)
+			} else {
+				sb.WriteString("\n")
+				sb.WriteString(content)
+			}
+		}
+	}
+	return strings.TrimSpace(sb.String())
+}
+
+// ReferenceMarkdown renders one complete lore item for Agent context and tool results.
+func ReferenceMarkdown(item Item) string {
+	return formatLoreItemMarkdown(item, true, true)
 }

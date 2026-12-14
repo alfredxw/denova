@@ -10,7 +10,7 @@ import (
 
 func normalizeLoreItems(items []Item) []Item {
 	normalized := make([]Item, 0, len(items))
-	seen := map[string]bool{}
+	seen := make(map[string]bool, len(items))
 	for _, item := range items {
 		item = normalizeLoreItem(item)
 		if item.ID == "" || seen[item.ID] {
@@ -30,8 +30,8 @@ func normalizeLoreItem(item Item) Item {
 	item.Importance = normalizeLoreImportance(item.Importance)
 	item.LoadMode = normalizeLoreLoadMode(item.LoadMode, item.Importance)
 	item.Content = strings.TrimSpace(item.Content)
-	item.Tags = normalizeLoreTags(item.Tags)
-	item.Keywords = normalizeLoreKeywords(item.Keywords)
+	item.Tags = normalizeLoreStringList(item.Tags)
+	item.Keywords = normalizeLoreStringList(item.Keywords)
 	item.BriefDescription = strings.TrimSpace(item.BriefDescription)
 	if item.BriefDescription == "" {
 		item.BriefDescription = defaultLoreBriefDescription(item)
@@ -42,9 +42,9 @@ func normalizeLoreItem(item Item) Item {
 }
 
 func normalizeLoreTypeSource(value string) string {
-	switch strings.TrimSpace(value) {
+	switch v := strings.TrimSpace(value); v {
 	case TypeSourceHeuristic, TypeSourceSemantic, TypeSourceManual, TypeSourceLegacy:
-		return strings.TrimSpace(value)
+		return v
 	default:
 		return TypeSourceLegacy
 	}
@@ -54,43 +54,37 @@ func normalizeLoreProvenance(value *Provenance) *Provenance {
 	if value == nil {
 		return nil
 	}
-	normalized := &Provenance{
+	n := &Provenance{
 		Kind:           strings.TrimSpace(value.Kind),
 		SourceName:     strings.TrimSpace(value.SourceName),
 		SourceRecordID: strings.TrimSpace(value.SourceRecordID),
 		SourceHash:     strings.TrimSpace(value.SourceHash),
 	}
-	if normalized.Kind == "" && normalized.SourceName == "" && normalized.SourceRecordID == "" && normalized.SourceHash == "" {
+	if n.Kind == "" && n.SourceName == "" && n.SourceRecordID == "" && n.SourceHash == "" {
 		return nil
 	}
-	return normalized
+	return n
 }
 
 func normalizeLoreItemImage(image *Image) *Image {
 	if image == nil {
 		return nil
 	}
-	normalized := *image
+	n := *image
 	// Remote covers are resolved from Materials; legacy images only persist files.
-	normalized.ImageURL = ""
-	normalized.Schema = strings.TrimSpace(normalized.Schema)
-	normalized.ImagePath = filepath.ToSlash(strings.TrimSpace(normalized.ImagePath))
-	normalized.MetaPath = filepath.ToSlash(strings.TrimSpace(normalized.MetaPath))
-	normalized.AltText = strings.TrimSpace(normalized.AltText)
-	normalized.ImagePresetID = strings.TrimSpace(normalized.ImagePresetID)
-	normalized.ProfileID = strings.TrimSpace(normalized.ProfileID)
-	normalized.Provider = strings.TrimSpace(normalized.Provider)
-	normalized.Model = strings.TrimSpace(normalized.Model)
-	normalized.Size = strings.TrimSpace(normalized.Size)
-	normalized.Quality = strings.TrimSpace(normalized.Quality)
-	normalized.OutputFormat = strings.TrimSpace(normalized.OutputFormat)
-	normalized.CreatedAt = strings.TrimSpace(normalized.CreatedAt)
-	normalized.RevisedPrompt = strings.TrimSpace(normalized.RevisedPrompt)
-	normalized.MIMEType = strings.TrimSpace(normalized.MIMEType)
-	if normalized.ImagePath == "" {
+	n.ImageURL = ""
+	n.ImagePath = filepath.ToSlash(strings.TrimSpace(n.ImagePath))
+	if n.ImagePath == "" {
 		return nil
 	}
-	return &normalized
+	n.MetaPath = filepath.ToSlash(strings.TrimSpace(n.MetaPath))
+	for _, field := range []*string{
+		&n.Schema, &n.AltText, &n.ImagePresetID, &n.ProfileID, &n.Provider,
+		&n.Model, &n.Size, &n.Quality, &n.OutputFormat, &n.CreatedAt, &n.RevisedPrompt, &n.MIMEType,
+	} {
+		*field = strings.TrimSpace(*field)
+	}
+	return &n
 }
 
 func loreInputEnabled(enabled *bool, fallback bool) bool {
@@ -103,16 +97,13 @@ func loreInputEnabled(enabled *bool, fallback bool) bool {
 func defaultLoreBriefDescription(item Item) string {
 	item.Type = NormalizeType(item.Type)
 	name := strings.TrimSpace(item.Name)
-	typeLabel := TypeLabel(item.Type)
-	subject := typeLabel
+	subject := TypeLabel(item.Type)
 	if name != "" {
-		subject = fmt.Sprintf("%s %s", typeLabel, name)
+		subject += " " + name
 	}
-
 	if summary := lorePlainTextSummary(item.Content, 72); summary != "" {
 		return truncateRunes(subject+"。"+summary, 240)
 	}
-
 	signals := normalizeLoreStringList(append(append([]string{}, item.Tags...), item.Keywords...))
 	if len(signals) > 0 {
 		return truncateRunes(subject+"。触发词："+strings.Join(signals, "、"), 240)
@@ -131,32 +122,22 @@ func lorePlainTextSummary(content string, limit int) string {
 	if limit <= 0 {
 		limit = 72
 	}
-
-	lines := []string{}
+	var lines []string
 	for _, line := range strings.Split(content, "\n") {
-		line = normalizeLoreSummaryLine(line)
-		if line == "" {
+		line = strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(line), "#>*-+ \t"))
+		if line == "" || strings.Trim(line, "-|: ") == "" {
 			continue
 		}
+		for _, marker := range []string{"**", "__", "`"} {
+			line = strings.ReplaceAll(line, marker, "")
+		}
+		line = strings.Join(strings.Fields(line), " ")
 		lines = append(lines, line)
 		if utf8.RuneCountInString(strings.Join(lines, " / ")) >= limit {
 			break
 		}
 	}
 	return truncateRunes(strings.Join(lines, " / "), limit)
-}
-
-func normalizeLoreSummaryLine(line string) string {
-	line = strings.TrimSpace(line)
-	line = strings.TrimLeft(line, "#>*-+ 	")
-	line = strings.TrimSpace(line)
-	if line == "" || strings.Trim(line, "-|: ") == "" {
-		return ""
-	}
-	for _, marker := range []string{"**", "__", "`"} {
-		line = strings.ReplaceAll(line, marker, "")
-	}
-	return strings.Join(strings.Fields(line), " ")
 }
 
 func normalizeLoreID(id string) string {
@@ -174,11 +155,10 @@ func normalizeLoreID(id string) string {
 }
 
 func (item Item) EffectiveKeywords() []string {
-	return normalizeLoreKeywords(append(append([]string{item.Name}, item.Tags...), item.Keywords...))
+	return normalizeLoreStringList(append(append([]string{item.Name}, item.Tags...), item.Keywords...))
 }
 
-// NormalizeType normalizes a category reference. Membership belongs to the
-// collection, not a global enum, so custom IDs survive all read projections.
+// NormalizeType normalizes a category reference while preserving custom IDs.
 func NormalizeType(t string) string {
 	if t = strings.TrimSpace(t); t == "" {
 		return "world"
@@ -186,40 +166,24 @@ func NormalizeType(t string) string {
 	return t
 }
 
-func normalizeOptionalLoreType(t string) string {
-	t = strings.TrimSpace(t)
-	if t == "" {
-		return ""
-	}
-	return NormalizeType(t)
-}
-
 func normalizeLoreImportance(v string) string {
-	switch strings.TrimSpace(v) {
+	switch v = strings.TrimSpace(v); v {
 	case "major", "important", "minor":
-		return strings.TrimSpace(v)
+		return v
 	default:
 		return "important"
 	}
 }
 
 func normalizeLoreLoadMode(v, importance string) string {
-	switch strings.TrimSpace(v) {
+	switch v = strings.TrimSpace(v); v {
 	case LoadModeResident, LoadModeAuto, LoadModeManual:
-		return strings.TrimSpace(v)
+		return v
 	}
 	if normalizeLoreImportance(importance) == "major" {
 		return LoadModeResident
 	}
 	return LoadModeAuto
-}
-
-func normalizeLoreTags(tags []string) []string {
-	return normalizeLoreStringList(tags)
-}
-
-func normalizeLoreKeywords(keywords []string) []string {
-	return normalizeLoreStringList(keywords)
 }
 
 func normalizeLoreStringList(values []string) []string {
@@ -237,25 +201,18 @@ func normalizeLoreStringList(values []string) []string {
 }
 
 // NewItemID derives a permanent, readable identity from the initial name.
-// Callers must include existing and reserved IDs and serialize allocation with
-// persistence. Renaming an existing item must never call this function.
 func NewItemID(items []Item, name string) (string, error) {
 	base := loreIDBaseFromName(name)
 	if base == "" {
 		return "", ErrNameRequiredForID
 	}
-	return uniqueLoreIDFromBase(items, base), nil
-}
-
-func uniqueLoreIDFromBase(items []Item, base string) string {
 	base = normalizeLoreID(base)
 	if loreItemIndex(items, base) < 0 {
-		return base
+		return base, nil
 	}
 	for suffix := 2; ; suffix++ {
-		candidate := fmt.Sprintf("%s-%d", base, suffix)
-		if loreItemIndex(items, candidate) < 0 {
-			return candidate
+		if candidate := fmt.Sprintf("%s-%d", base, suffix); loreItemIndex(items, candidate) < 0 {
+			return candidate, nil
 		}
 	}
 }
@@ -266,26 +223,21 @@ func loreIDBaseFromName(name string) string {
 		return ""
 	}
 	var sb strings.Builder
-	lastUnderscore := false
+	lastSep := false
 	for _, r := range name {
 		switch {
 		case unicode.IsLetter(r) || unicode.IsDigit(r):
 			sb.WriteRune(unicode.ToLower(r))
-			lastUnderscore = false
+			lastSep = false
 		case r == '-' || r == '_':
-			if sb.Len() > 0 && !lastUnderscore {
+			if sb.Len() > 0 && !lastSep {
 				sb.WriteRune(r)
-				lastUnderscore = true
-			}
-		case unicode.IsSpace(r):
-			if sb.Len() > 0 && !lastUnderscore {
-				sb.WriteRune('_')
-				lastUnderscore = true
+				lastSep = true
 			}
 		default:
-			if sb.Len() > 0 && !lastUnderscore {
+			if sb.Len() > 0 && !lastSep {
 				sb.WriteRune('_')
-				lastUnderscore = true
+				lastSep = true
 			}
 		}
 	}
@@ -303,7 +255,7 @@ func loreItemIndex(items []Item, id string) int {
 }
 
 func loreItemNameIndex(items []Item, name, exceptID string) int {
-	key := loreNameKey(name)
+	key := NameKey(name)
 	if key == "" {
 		return -1
 	}
@@ -312,55 +264,44 @@ func loreItemNameIndex(items []Item, name, exceptID string) int {
 		if exceptID != "" && item.ID == exceptID {
 			continue
 		}
-		if loreNameKey(item.Name) == key {
+		if NameKey(item.Name) == key {
 			return i
 		}
 	}
 	return -1
 }
 
-func loreNameKey(name string) string {
-	return strings.ToLower(strings.TrimSpace(name))
-}
-
-// NameKey normalizes a lore name for case-insensitive identity comparison. It
-// exposes the same normalization used by collection validation so importers
-// resolve duplicate names with identical semantics.
+// NameKey normalizes a lore name for case-insensitive identity comparison.
 func NameKey(name string) string {
-	return loreNameKey(name)
+	return strings.ToLower(strings.TrimSpace(name))
 }
 
 // NewNameAllocator seeds a name allocator from existing items.
 func NewNameAllocator(items []Item) *NameAllocator {
-	allocator := &NameAllocator{used: make(map[string]bool, len(items))}
+	a := &NameAllocator{used: make(map[string]bool, len(items))}
 	for _, item := range items {
-		if key := loreNameKey(item.Name); key != "" {
-			allocator.used[key] = true
+		if key := NameKey(item.Name); key != "" {
+			a.used[key] = true
 		}
 	}
-	return allocator
+	return a
 }
 
 func (a *NameAllocator) Claim(name string) string {
 	name = strings.TrimSpace(name)
-	if name == "" {
-		return ""
-	}
-	if a == nil {
+	if name == "" || a == nil {
 		return name
 	}
-	if key := loreNameKey(name); key != "" && !a.used[key] {
+	if key := NameKey(name); key != "" && !a.used[key] {
 		a.used[key] = true
 		return name
 	}
 	for suffix := 2; ; suffix++ {
 		candidate := fmt.Sprintf("%s-%d", name, suffix)
-		key := loreNameKey(candidate)
-		if key == "" || a.used[key] {
-			continue
+		if key := NameKey(candidate); key != "" && !a.used[key] {
+			a.used[key] = true
+			return candidate
 		}
-		a.used[key] = true
-		return candidate
 	}
 }
 
@@ -386,20 +327,12 @@ func loreImportanceRank(v string) int {
 
 // TypeLabel returns the Chinese display label for a canonical lore type.
 func TypeLabel(t string) string {
-	switch NormalizeType(t) {
-	case "character":
-		return "角色"
-	case "world":
-		return "世界设定"
-	case "location":
-		return "地点"
-	case "faction":
-		return "组织"
-	case "rule":
-		return "规则"
-	case "item":
-		return "物品"
-	default:
-		return "其他"
+	labels := map[string]string{
+		"character": "角色", "world": "世界设定", "location": "地点",
+		"faction": "组织", "rule": "规则", "item": "物品",
 	}
+	if label, ok := labels[NormalizeType(t)]; ok {
+		return label
+	}
+	return "其他"
 }

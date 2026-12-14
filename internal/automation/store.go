@@ -1,6 +1,7 @@
 package automation
 
 import (
+	"bufio"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -8,65 +9,70 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
+
+	"denova/internal/concurrency"
 )
+
+// storePathLocks serializes read-modify-write cycles on the same automation
+// directory across short-lived Store instances in this process.
+var storePathLocks = concurrency.NewKeyedLock(canonicalStorePath)
 
 type taskStoreFile struct {
 	Version int    `json:"version"`
 	Tasks   []Task `json:"tasks"`
 }
 
+type inboxFile struct {
+	Items []TriggerInboxItem `json:"items"`
+}
+
 // Store manages Project-owned automation definitions, run indexes, and inbox
-// notifications under <projectStore>/automations/. All state is portable:
-// host workspace paths are projected at runtime and never persisted.
-type Store struct {
-	locations []ProjectLocation
-}
+// notifications under <projectStore>/automations/. Host workspace paths are
+// projected at runtime and never persisted.
+type Store struct{ locations []ProjectLocation }
 
-// NewProjectStore binds one Project to its central Project Store.
 func NewProjectStore(_, projectID, workspace, stateRoot string) *Store {
-	return &Store{
-		locations: []ProjectLocation{{
-			ProjectID: strings.TrimSpace(projectID),
-			Workspace: canonicalStoreRoot(strings.TrimSpace(workspace)),
-			StateRoot: strings.TrimSpace(stateRoot),
-		}},
-	}
+	return &Store{locations: []ProjectLocation{{
+		ProjectID: strings.TrimSpace(projectID),
+		Workspace: canonicalStoreRoot(strings.TrimSpace(workspace)),
+		StateRoot: strings.TrimSpace(stateRoot),
+	}}}
 }
 
-// NewCatalogStore builds a read/write catalog spanning registered Projects.
 func NewCatalogStore(projects ...ProjectLocation) *Store {
-	seen := make(map[string]bool, len(projects))
-	out := make([]ProjectLocation, 0, len(projects))
+	seen, out := make(map[string]bool, len(projects)), make([]ProjectLocation, 0, len(projects))
 	for _, p := range projects {
-		p.ProjectID = strings.TrimSpace(p.ProjectID)
-		p.Workspace = canonicalStoreRoot(strings.TrimSpace(p.Workspace))
-		p.StateRoot = strings.TrimSpace(p.StateRoot)
+		p.ProjectID, p.Workspace, p.StateRoot = strings.TrimSpace(p.ProjectID), canonicalStoreRoot(strings.TrimSpace(p.Workspace)), strings.TrimSpace(p.StateRoot)
 		if p.StateRoot == "" {
 			continue
 		}
-		key := p.ProjectID
-		if key == "" {
-			key = p.StateRoot
+		key := firstNonEmpty(p.ProjectID, p.StateRoot)
+		if !seen[key] {
+			seen[key] = true
+			out = append(out, p)
 		}
-		if seen[key] {
-			continue
-		}
-		seen[key] = true
-		out = append(out, p)
 	}
 	return &Store{locations: out}
 }
 
-func (loc ProjectLocation) automationDir() string {
-	return filepath.Join(loc.StateRoot, "automations")
+func (loc ProjectLocation) automationDir() string { return filepath.Join(loc.StateRoot, "automations") }
+
+func (s *Store) withLockedLocation(loc ProjectLocation, fn func(dir string) error) error {
+	dir := loc.automationDir()
+	unlock := storePathLocks.Lock(dir)
+	defer unlock()
+	if err := migrateDirV090Locked(dir, loc.ProjectID); err != nil {
+		return err
+	}
+	return fn(dir)
 }
 
 func (s *Store) locationForTarget(target ExecutionTarget) (ProjectLocation, error) {
-	pid := strings.TrimSpace(target.ProjectID)
-	ws := canonicalStoreRoot(strings.TrimSpace(target.Workspace))
+	pid, ws := strings.TrimSpace(target.ProjectID), canonicalStoreRoot(strings.TrimSpace(target.Workspace))
 	for _, loc := range s.locations {
 		if pid != "" && loc.ProjectID == pid {
 			return loc, nil
@@ -94,9 +100,7 @@ func (s *Store) List() ([]Task, error) {
 		}
 		all = append(all, tasks...)
 	}
-	sort.SliceStable(all, func(i, j int) bool {
-		return all[i].UpdatedAt.After(all[j].UpdatedAt)
-	})
+	sort.SliceStable(all, func(i, j int) bool { return all[i].UpdatedAt.After(all[j].UpdatedAt) })
 	return all, nil
 }
 
@@ -119,27 +123,15 @@ func (s *Store) ListInScope(scope string) ([]Task, error) {
 }
 
 func (s *Store) GetInScope(scope, id string) (Task, error) {
-	if strings.TrimSpace(scope) != ScopeWorkspace {
-		return Task{}, fmt.Errorf("unsupported automation scope %q", scope)
-	}
-	if len(s.locations) != 1 {
-		return Task{}, fmt.Errorf("scoped automation read requires a single Project store")
-	}
-	tasks, err := s.listInLocation(s.locations[0])
+	tasks, err := s.ListInScope(scope)
 	if err != nil {
 		return Task{}, err
 	}
-	for _, task := range tasks {
-		if TaskMatchesID(task, id) {
-			return task, nil
-		}
-	}
-	return Task{}, fmt.Errorf("%w: %s", ErrTaskNotFound, strings.TrimSpace(id))
+	return findTaskByID(tasks, id)
 }
 
 func (s *Store) Get(id string) (Task, error) {
-	id = strings.TrimSpace(id)
-	if id == "" {
+	if id = strings.TrimSpace(id); id == "" {
 		return Task{}, fmt.Errorf("task id is required")
 	}
 	for _, loc := range s.locations {
@@ -147,250 +139,319 @@ func (s *Store) Get(id string) (Task, error) {
 		if err != nil {
 			return Task{}, err
 		}
-		for _, task := range tasks {
-			if TaskMatchesID(task, id) {
-				return task, nil
-			}
+		if task, err := findTaskByID(tasks, id); err == nil {
+			return task, nil
 		}
 	}
 	return Task{}, fmt.Errorf("%w: %s", ErrTaskNotFound, id)
 }
 
-func (s *Store) Create(definition TaskDefinition) (Task, error) {
-	loc, err := s.locationForTarget(definition.Target)
+func findTaskByID(tasks []Task, id string) (Task, error) {
+	for _, t := range tasks {
+		if TaskMatchesID(t, id) {
+			return t, nil
+		}
+	}
+	return Task{}, fmt.Errorf("%w: %s", ErrTaskNotFound, strings.TrimSpace(id))
+}
+
+func (s *Store) Create(def TaskDefinition) (Task, error) {
+	loc, err := s.locationForTarget(def.Target)
 	if err != nil {
 		return Task{}, err
 	}
 	now := time.Now().UTC()
-	task := Task{
-		ID:              newID("auto"),
-		Scope:           ScopeWorkspace,
-		Target:          ExecutionTarget{Kind: TargetKindWorkspace, ProjectID: loc.ProjectID},
-		Enabled:         definition.Enabled,
-		Name:            definition.Name,
-		Template:        definition.Template,
-		Prompt:          definition.Prompt,
-		ModelProfileID:  definition.ModelProfileID,
-		Schedule:        definition.Schedule,
-		Triggers:        definition.Triggers,
-		SessionStrategy: definition.SessionStrategy,
-		CreatedAt:       now,
-		UpdatedAt:       now,
-	}
-	normalized, err := NormalizeTask(task)
+	normalized, err := NormalizeTask(Task{
+		ID: newID("auto"), Scope: ScopeWorkspace,
+		Target: ExecutionTarget{Kind: TargetKindWorkspace, ProjectID: loc.ProjectID},
+		Enabled: def.Enabled, Name: def.Name, Template: def.Template, Prompt: def.Prompt,
+		ModelProfileID: def.ModelProfileID, Schedule: def.Schedule, Triggers: def.Triggers,
+		SessionStrategy: def.SessionStrategy, CreatedAt: now, UpdatedAt: now,
+	})
 	if err != nil {
 		return Task{}, err
 	}
-
-	dir := loc.automationDir()
-	unlock := storePathLocks.Lock(dir)
-	defer unlock()
-	if err := migrateDirV090Locked(dir, loc.ProjectID); err != nil {
-		return Task{}, err
-	}
-	tasks, err := readTasksFile(filepath.Join(dir, "tasks.json"))
-	if err != nil {
-		return Task{}, err
-	}
-	tasks = append(tasks, normalized)
-	if err := writeTasksFile(filepath.Join(dir, "tasks.json"), tasks); err != nil {
+	if err := s.withLockedLocation(loc, func(dir string) error {
+		path := filepath.Join(dir, "tasks.json")
+		tasks, err := readTasksFile(path)
+		if err != nil {
+			return err
+		}
+		return writeTasksFile(path, append(tasks, normalized))
+	}); err != nil {
 		return Task{}, err
 	}
 	return projectTask(normalized, loc, nil), nil
 }
 
-// Update updates user-editable fields of a task while preserving scheduler watermarks.
-func (s *Store) Update(id string, patch Task) (Task, error) {
-	return s.updateTask(id, patch, "")
-}
+func (s *Store) Update(id string, patch Task) (Task, error) { return s.updateTask(id, patch, "") }
 
-// UpdateIfDefinitionRevision verifies the derived definition revision before
-// applying an update. Used by config_apply to keep optimistic concurrency
-// without persisting revision fields in tasks.json.
-func (s *Store) UpdateIfDefinitionRevision(id string, patch Task, expectedRevision string) (Task, error) {
-	expectedRevision = strings.TrimSpace(expectedRevision)
-	if expectedRevision == "" {
+func (s *Store) UpdateIfDefinitionRevision(id string, patch Task, expectedRev string) (Task, error) {
+	if expectedRev = strings.TrimSpace(expectedRev); expectedRev == "" {
 		return Task{}, fmt.Errorf("expected automation revision is required")
 	}
-	return s.updateTask(id, patch, expectedRevision)
+	return s.updateTask(id, patch, expectedRev)
 }
 
-func (s *Store) updateTask(id string, patch Task, expectedRevision string) (Task, error) {
-	id = strings.TrimSpace(id)
-	if id == "" {
-		return Task{}, fmt.Errorf("task id is required")
-	}
-	for _, loc := range s.locations {
-		dir := loc.automationDir()
-		unlock := storePathLocks.Lock(dir)
-		if err := migrateDirV090Locked(dir, loc.ProjectID); err != nil {
-			unlock()
-			return Task{}, err
-		}
-		tasksPath := filepath.Join(dir, "tasks.json")
-		tasks, err := readTasksFile(tasksPath)
-		if err != nil {
-			unlock()
-			return Task{}, err
-		}
-		for i := range tasks {
-			projected := projectTask(tasks[i], loc, nil)
-			if !TaskMatchesID(projected, id) {
-				continue
-			}
-			if expectedRevision != "" {
-				actual := TaskDefinitionRevision(projected)
-				if actual != expectedRevision {
-					unlock()
-					return Task{}, fmt.Errorf("%w: task_id=%s expected=%s actual=%s", ErrRevisionConflict, id, expectedRevision, actual)
-				}
-			}
-			next := mergeEditableFields(tasks[i], patch)
-			next.Scope = ScopeWorkspace
-			next.Target = ExecutionTarget{Kind: TargetKindWorkspace, ProjectID: loc.ProjectID}
-			next.UpdatedAt = time.Now().UTC()
-			normalized, normErr := NormalizeTask(next)
-			if normErr != nil {
-				unlock()
-				return Task{}, normErr
-			}
-			tasks[i] = normalized
-			if writeErr := writeTasksFile(tasksPath, tasks); writeErr != nil {
-				unlock()
-				return Task{}, writeErr
-			}
-			runs, _ := readRunsJSONL(filepath.Join(dir, "runs.jsonl"))
-			unlock()
-			return projectTask(normalized, loc, runsByTaskID(runs)[normalized.ID]), nil
-		}
-		unlock()
-	}
-	return Task{}, fmt.Errorf("%w: %s", ErrTaskNotFound, id)
-}
+func (s *Store) Delete(id string) error { return s.deleteTask(id, "") }
 
-// Delete removes the task definition immediately. Active runs already accepted
-// by Project Agent keep running independently.
-func (s *Store) Delete(id string) error {
-	return s.deleteTask(id, "")
-}
-
-// DeleteIfDefinitionRevision verifies the derived definition revision before
-// deleting a task for config_apply.
-func (s *Store) DeleteIfDefinitionRevision(id, expectedRevision string) error {
-	expectedRevision = strings.TrimSpace(expectedRevision)
-	if expectedRevision == "" {
+func (s *Store) DeleteIfDefinitionRevision(id, expectedRev string) error {
+	if expectedRev = strings.TrimSpace(expectedRev); expectedRev == "" {
 		return fmt.Errorf("expected automation revision is required")
 	}
-	return s.deleteTask(id, expectedRevision)
+	return s.deleteTask(id, expectedRev)
 }
 
-func (s *Store) deleteTask(id, expectedRevision string) error {
-	id = strings.TrimSpace(id)
-	if id == "" {
+func (s *Store) mutateTaskByID(id, expectedRev string, mutate func(loc ProjectLocation, dir string, tasks []Task, i int) ([]Task, error)) error {
+	if id = strings.TrimSpace(id); id == "" {
 		return fmt.Errorf("task id is required")
 	}
 	for _, loc := range s.locations {
-		dir := loc.automationDir()
-		unlock := storePathLocks.Lock(dir)
-		if err := migrateDirV090Locked(dir, loc.ProjectID); err != nil {
-			unlock()
-			return err
-		}
-		tasksPath := filepath.Join(dir, "tasks.json")
-		tasks, err := readTasksFile(tasksPath)
-		if err != nil {
-			unlock()
-			return err
-		}
-		for i := range tasks {
-			projected := projectTask(tasks[i], loc, nil)
-			if !TaskMatchesID(projected, id) {
-				continue
+		matched := false
+		if err := s.withLockedLocation(loc, func(dir string) error {
+			path := filepath.Join(dir, "tasks.json")
+			tasks, err := readTasksFile(path)
+			if err != nil {
+				return err
 			}
-			if expectedRevision != "" {
-				actual := TaskDefinitionRevision(projected)
-				if actual != expectedRevision {
-					unlock()
-					return fmt.Errorf("%w: task_id=%s expected=%s actual=%s", ErrRevisionConflict, id, expectedRevision, actual)
+			for i := range tasks {
+				projected := projectTask(tasks[i], loc, nil)
+				if !TaskMatchesID(projected, id) {
+					continue
 				}
+				matched = true
+				if expectedRev != "" {
+					if actual := TaskDefinitionRevision(projected); actual != expectedRev {
+						return fmt.Errorf("%w: task_id=%s expected=%s actual=%s", ErrRevisionConflict, id, expectedRev, actual)
+					}
+				}
+				updated, err := mutate(loc, dir, tasks, i)
+				if err != nil {
+					return err
+				}
+				if updated != nil {
+					return writeTasksFile(path, updated)
+				}
+				return nil
 			}
-			tasks = append(tasks[:i], tasks[i+1:]...)
-			writeErr := writeTasksFile(tasksPath, tasks)
-			unlock()
-			return writeErr
+			return nil
+		}); err != nil {
+			return err
 		}
-		unlock()
+		if matched {
+			return nil
+		}
 	}
 	return fmt.Errorf("%w: %s", ErrTaskNotFound, id)
 }
 
-// UpdateWatermark updates scheduler dedupe state for a single trigger without
-// touching user-editable task fields.
-func (s *Store) UpdateWatermark(id, triggerID string, watermark TriggerWatermark) error {
-	id = strings.TrimSpace(id)
-	triggerID = strings.TrimSpace(triggerID)
-	if id == "" || triggerID == "" {
+func (s *Store) updateTask(id string, patch Task, expectedRev string) (Task, error) {
+	var result Task
+	err := s.mutateTaskByID(id, expectedRev, func(loc ProjectLocation, dir string, tasks []Task, i int) ([]Task, error) {
+		next := mergeEditableFields(tasks[i], patch)
+		next.Scope, next.Target, next.UpdatedAt = ScopeWorkspace, ExecutionTarget{Kind: TargetKindWorkspace, ProjectID: loc.ProjectID}, time.Now().UTC()
+		normalized, err := NormalizeTask(next)
+		if err != nil {
+			return nil, err
+		}
+		tasks[i] = normalized
+		runs, _ := readRunsJSONL(filepath.Join(dir, "runs.jsonl"))
+		result = projectTask(normalized, loc, runsByTaskID(runs)[normalized.ID])
+		return tasks, nil
+	})
+	return result, err
+}
+
+func (s *Store) deleteTask(id, expectedRev string) error {
+	return s.mutateTaskByID(id, expectedRev, func(_ ProjectLocation, _ string, tasks []Task, i int) ([]Task, error) {
+		return append(tasks[:i], tasks[i+1:]...), nil
+	})
+}
+
+func (s *Store) UpdateWatermark(id, triggerID string, wm TriggerWatermark) error {
+	if strings.TrimSpace(id) == "" || strings.TrimSpace(triggerID) == "" {
 		return fmt.Errorf("task id and trigger id are required")
 	}
-	for _, loc := range s.locations {
-		dir := loc.automationDir()
-		unlock := storePathLocks.Lock(dir)
-		if err := migrateDirV090Locked(dir, loc.ProjectID); err != nil {
-			unlock()
-			return err
+	return s.mutateTaskByID(id, "", func(_ ProjectLocation, _ string, tasks []Task, i int) ([]Task, error) {
+		if tasks[i].TriggerWatermarks == nil {
+			tasks[i].TriggerWatermarks = map[string]TriggerWatermark{}
 		}
-		tasksPath := filepath.Join(dir, "tasks.json")
-		tasks, err := readTasksFile(tasksPath)
-		if err != nil {
-			unlock()
-			return err
-		}
-		for i := range tasks {
-			if !TaskMatchesID(projectTask(tasks[i], loc, nil), id) {
-				continue
-			}
-			if tasks[i].TriggerWatermarks == nil {
-				tasks[i].TriggerWatermarks = map[string]TriggerWatermark{}
-			}
-			tasks[i].TriggerWatermarks[triggerID] = watermark
-			writeErr := writeTasksFile(tasksPath, tasks)
-			unlock()
-			return writeErr
-		}
-		unlock()
+		tasks[i].TriggerWatermarks[strings.TrimSpace(triggerID)] = wm
+		return tasks, nil
+	})
+}
+
+// AppendRun appends a run record to runs.jsonl, compacting beyond MaxPersistedRuns.
+func (s *Store) AppendRun(taskID string, run RunRecord) error {
+	if strings.TrimSpace(taskID) == "" || strings.TrimSpace(run.ID) == "" {
+		return fmt.Errorf("task id and run id are required")
 	}
-	return fmt.Errorf("%w: %s", ErrTaskNotFound, id)
+	return s.mutateTaskByID(taskID, "", func(loc ProjectLocation, dir string, tasks []Task, i int) ([]Task, error) {
+		run.TaskID, run.ProjectID, run.Workspace = tasks[i].ID, loc.ProjectID, ""
+		runsPath := filepath.Join(dir, "runs.jsonl")
+		runs, err := readRunsJSONL(runsPath)
+		if err != nil {
+			return nil, err
+		}
+		idx := slices.IndexFunc(runs, func(r RunRecord) bool { return r.ID == run.ID })
+		if idx >= 0 {
+			runs[idx] = run
+		} else if len(runs)+1 <= MaxPersistedRuns {
+			return nil, appendRunLine(runsPath, run)
+		} else {
+			runs = append(runs, run)
+		}
+		return nil, writeRunsJSONL(runsPath, compactRuns(runs))
+	})
+}
+
+func (s *Store) FindRunByTurnID(taskID, turnID string) (RunRecord, bool, error) {
+	if turnID = strings.TrimSpace(turnID); turnID == "" {
+		return RunRecord{}, false, nil
+	}
+	for _, loc := range s.locations {
+		var runs []RunRecord
+		if err := s.withLockedLocation(loc, func(dir string) error {
+			var err error
+			runs, err = readRunsJSONL(filepath.Join(dir, "runs.jsonl"))
+			return err
+		}); err != nil {
+			return RunRecord{}, false, err
+		}
+		for i := len(runs) - 1; i >= 0; i-- {
+			if runs[i].TurnID == turnID && (taskID == "" || runs[i].TaskID == taskID || CatalogTaskID(loc.ProjectID, runs[i].TaskID) == taskID) {
+				return projectRun(runs[i], loc), true, nil
+			}
+		}
+	}
+	return RunRecord{}, false, nil
+}
+
+func (s *Store) ListInbox() ([]TriggerInboxItem, error) {
+	all := []TriggerInboxItem{}
+	for _, loc := range s.locations {
+		var items []TriggerInboxItem
+		if err := s.withLockedLocation(loc, func(dir string) error {
+			var err error
+			items, err = readInboxFile(filepath.Join(dir, "inbox.json"))
+			return err
+		}); err != nil {
+			return nil, err
+		}
+		for _, item := range items {
+			item.ProjectID, item.Workspace = loc.ProjectID, loc.Workspace
+			all = append(all, item)
+		}
+	}
+	sort.SliceStable(all, func(i, j int) bool { return all[i].CreatedAt.After(all[j].CreatedAt) })
+	return all, nil
+}
+
+func (s *Store) CreateInboxItem(item TriggerInboxItem) (TriggerInboxItem, error) {
+	loc, err := s.locationForTarget(ExecutionTarget{Kind: TargetKindWorkspace, ProjectID: item.ProjectID, Workspace: item.Workspace})
+	if err != nil {
+		return TriggerInboxItem{}, err
+	}
+	item.ProjectID, item.Workspace = loc.ProjectID, ""
+	normalized, err := NormalizeInboxItem(item)
+	if err != nil {
+		return TriggerInboxItem{}, err
+	}
+	if err := s.withLockedLocation(loc, func(dir string) error {
+		inboxPath := filepath.Join(dir, "inbox.json")
+		items, err := readInboxFile(inboxPath)
+		if err != nil {
+			return err
+		}
+		items = append([]TriggerInboxItem{normalized}, items...)
+		if len(items) > MaxInboxItems {
+			items = items[:MaxInboxItems]
+		}
+		return writeInboxFile(inboxPath, items)
+	}); err != nil {
+		return TriggerInboxItem{}, err
+	}
+	normalized.Workspace = loc.Workspace
+	return normalized, nil
+}
+
+func (s *Store) DismissInboxItem(id string) (TriggerInboxItem, error) {
+	return s.mutateInboxItem(id, func(item *TriggerInboxItem, now time.Time) {
+		item.Status, item.UpdatedAt = InboxStatusDismissed, now
+		if item.ReadAt == nil {
+			item.ReadAt = &now
+		}
+	})
+}
+
+func (s *Store) MarkInboxItemRead(id string) (TriggerInboxItem, error) {
+	return s.mutateInboxItem(id, func(item *TriggerInboxItem, now time.Time) {
+		item.UpdatedAt = now
+		if item.ReadAt == nil {
+			item.ReadAt = &now
+		}
+	})
+}
+
+func (s *Store) mutateInboxItem(id string, mutate func(*TriggerInboxItem, time.Time)) (TriggerInboxItem, error) {
+	if id = strings.TrimSpace(id); id == "" {
+		return TriggerInboxItem{}, fmt.Errorf("inbox item id is required")
+	}
+	for _, loc := range s.locations {
+		var result TriggerInboxItem
+		matched := false
+		if err := s.withLockedLocation(loc, func(dir string) error {
+			inboxPath := filepath.Join(dir, "inbox.json")
+			items, err := readInboxFile(inboxPath)
+			if err != nil {
+				return err
+			}
+			for i := range items {
+				if items[i].ID != id {
+					continue
+				}
+				matched = true
+				mutate(&items[i], time.Now().UTC())
+				if err := writeInboxFile(inboxPath, items); err != nil {
+					return err
+				}
+				result = items[i]
+				result.ProjectID, result.Workspace = loc.ProjectID, loc.Workspace
+				return nil
+			}
+			return nil
+		}); err != nil {
+			return TriggerInboxItem{}, err
+		}
+		if matched {
+			return result, nil
+		}
+	}
+	return TriggerInboxItem{}, fmt.Errorf("%w: %s", ErrInboxItemNotFound, id)
 }
 
 func (s *Store) listInLocation(loc ProjectLocation) ([]Task, error) {
-	dir := loc.automationDir()
-	unlock := storePathLocks.Lock(dir)
-	defer unlock()
-	if err := migrateDirV090Locked(dir, loc.ProjectID); err != nil {
-		return nil, err
-	}
-	tasks, err := readTasksFile(filepath.Join(dir, "tasks.json"))
-	if err != nil {
-		return nil, err
-	}
-	runs, err := readRunsJSONL(filepath.Join(dir, "runs.jsonl"))
-	if err != nil {
-		return nil, err
-	}
-	byTask := runsByTaskID(runs)
-	out := make([]Task, 0, len(tasks))
-	for _, task := range tasks {
-		out = append(out, projectTask(task, loc, byTask[task.ID]))
-	}
-	sort.SliceStable(out, func(i, j int) bool {
-		return out[i].UpdatedAt.After(out[j].UpdatedAt)
+	var out []Task
+	err := s.withLockedLocation(loc, func(dir string) error {
+		tasks, err := readTasksFile(filepath.Join(dir, "tasks.json"))
+		if err != nil {
+			return err
+		}
+		runs, err := readRunsJSONL(filepath.Join(dir, "runs.jsonl"))
+		if err != nil {
+			return err
+		}
+		byTask := runsByTaskID(runs)
+		out = make([]Task, 0, len(tasks))
+		for _, t := range tasks {
+			out = append(out, projectTask(t, loc, byTask[t.ID]))
+		}
+		sort.SliceStable(out, func(i, j int) bool { return out[i].UpdatedAt.After(out[j].UpdatedAt) })
+		return nil
 	})
-	return out, nil
+	return out, err
 }
 
-// TaskDefinitionRevision derives a lightweight revision token from editable
-// definition fields on demand. It is never persisted to tasks.json and is only
-// used to satisfy the config_apply optimistic concurrency contract.
 func TaskDefinitionRevision(task Task) string {
 	def := task.Definition()
 	def.Target.Workspace = ""
@@ -403,39 +464,34 @@ func TaskDefinitionRevision(task Task) string {
 }
 
 func NormalizeTask(task Task) (Task, error) {
-	task.Scope = ScopeWorkspace
-	task.Target.Kind = TargetKindWorkspace
-	task.Target.ProjectID = strings.TrimSpace(task.Target.ProjectID)
-	task.Target.Workspace = strings.TrimSpace(task.Target.Workspace)
-	task.Name = strings.TrimSpace(task.Name)
-	if task.Name == "" {
-		task.Name = "Automation"
-	}
-	task.Template = strings.TrimSpace(task.Template)
-	if task.Template == "" {
-		task.Template = TemplateCustomPrompt
-	}
-	if !validTemplate(task.Template) {
+	task.Scope, task.Target.Kind = ScopeWorkspace, TargetKindWorkspace
+	task.Target.ProjectID, task.Target.Workspace = strings.TrimSpace(task.Target.ProjectID), strings.TrimSpace(task.Target.Workspace)
+	task.Name = firstNonEmpty(task.Name, "Automation")
+	task.Template = firstNonEmpty(task.Template, TemplateCustomPrompt)
+	switch task.Template {
+	case TemplateMemoryConsolidation, TemplateReview, TemplateContinueWriting, TemplateCustomPrompt:
+	default:
 		return Task{}, fmt.Errorf("invalid template %q", task.Template)
 	}
-	task.ModelProfileID = strings.TrimSpace(task.ModelProfileID)
-	task.SessionStrategy = normalizeSessionStrategy(task.SessionStrategy)
-	schedule, err := NormalizeSchedule(task.Schedule)
+	task.ModelProfileID, task.SessionStrategy, task.Prompt = strings.TrimSpace(task.ModelProfileID), normalizeSessionStrategy(task.SessionStrategy), strings.TrimSpace(task.Prompt)
+	sched, err := NormalizeSchedule(task.Schedule)
 	if err != nil {
 		return Task{}, err
 	}
-	task.Schedule = schedule
-	task.Triggers = normalizeTriggers(task.Triggers, task.Schedule)
+	task.Schedule = sched
+	task.Triggers = normalizeTriggers(task.Triggers, sched)
 	if len(task.Triggers) == 0 {
-		task.Triggers = []TriggerDefinition{defaultScheduleTrigger(task.Schedule)}
+		task.Triggers = []TriggerDefinition{defaultScheduleTrigger(sched)}
 	}
-	if firstSchedule, ok := firstScheduleTrigger(task.Triggers); ok {
-		task.Schedule = firstSchedule.Schedule
+	for _, tr := range task.Triggers {
+		if tr.Type == TriggerTypeSchedule {
+			task.Schedule = tr.Schedule
+			break
+		}
 	}
 	if task.TriggerWatermarks == nil {
 		task.TriggerWatermarks = map[string]TriggerWatermark{}
 	}
-	task.Prompt = strings.TrimSpace(task.Prompt)
 	if task.CreatedAt.IsZero() {
 		task.CreatedAt = time.Now().UTC()
 	}
@@ -448,36 +504,29 @@ func NormalizeTask(task Task) (Task, error) {
 	return task, nil
 }
 
-func mergeEditableFields(current, patch Task) Task {
-	next := current
-	next.Enabled = patch.Enabled
+func mergeEditableFields(cur, patch Task) Task {
+	cur.Enabled, cur.Prompt, cur.ModelProfileID = patch.Enabled, patch.Prompt, patch.ModelProfileID
 	if strings.TrimSpace(patch.Name) != "" {
-		next.Name = patch.Name
+		cur.Name = patch.Name
 	}
 	if strings.TrimSpace(patch.Template) != "" {
-		next.Template = patch.Template
+		cur.Template = patch.Template
 	}
-	next.Prompt = patch.Prompt
-	next.ModelProfileID = patch.ModelProfileID
 	if patch.Schedule.Kind != "" {
-		next.Schedule = patch.Schedule
+		cur.Schedule = patch.Schedule
 	}
 	if patch.Triggers != nil {
-		next.Triggers = patch.Triggers
+		cur.Triggers = patch.Triggers
 	}
 	if patch.SessionStrategy != "" {
-		next.SessionStrategy = patch.SessionStrategy
+		cur.SessionStrategy = patch.SessionStrategy
 	}
-	return next
+	return cur
 }
 
 func projectTask(task Task, loc ProjectLocation, runs []RunRecord) Task {
 	task.Scope = ScopeWorkspace
-	task.Target = ExecutionTarget{
-		Kind:      TargetKindWorkspace,
-		ProjectID: loc.ProjectID,
-		Workspace: loc.Workspace,
-	}
+	task.Target = ExecutionTarget{Kind: TargetKindWorkspace, ProjectID: loc.ProjectID, Workspace: loc.Workspace}
 	task.CatalogID = CatalogTaskID(loc.ProjectID, task.ID)
 	if task.TriggerWatermarks == nil {
 		task.TriggerWatermarks = map[string]TriggerWatermark{}
@@ -486,72 +535,147 @@ func projectTask(task Task, loc ProjectLocation, runs []RunRecord) Task {
 	for _, run := range runs {
 		recent = append(recent, projectRun(run, loc))
 	}
-	task.RecentRuns = recent
+	task.RecentRuns, task.LastRun = recent, nil
 	if len(recent) > 0 {
 		latest := recent[0]
 		task.LastRun = &latest
-	} else {
-		task.LastRun = nil
 	}
 	return task
 }
 
 func projectRun(run RunRecord, loc ProjectLocation) RunRecord {
-	run.ProjectID = loc.ProjectID
-	run.Workspace = loc.Workspace
+	run.ProjectID, run.Workspace = loc.ProjectID, loc.Workspace
 	return run
 }
 
-func readTasksFile(path string) ([]Task, error) {
+func readJSONFile[T any](path, label string) (T, error) {
+	var zero T
 	raw, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
-		return []Task{}, nil
+		return zero, nil
 	}
 	if err != nil {
-		return nil, err
+		return zero, err
 	}
-	var file taskStoreFile
-	if err := json.Unmarshal(raw, &file); err != nil {
-		return nil, fmt.Errorf("decode automation tasks: %w", err)
+	var out T
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return zero, fmt.Errorf("decode %s: %w", label, err)
 	}
-	if file.Tasks == nil {
-		return []Task{}, nil
-	}
-	return file.Tasks, nil
+	return out, nil
 }
 
-func writeTasksFile(path string, tasks []Task) error {
-	persisted := make([]Task, len(tasks))
-	for i, task := range tasks {
-		task.Scope = ScopeWorkspace
-		task.Target.Kind = TargetKindWorkspace
-		task.Target.Workspace = ""
-		task.CatalogID = ""
-		task.LastRun = nil
-		task.RecentRuns = nil
-		persisted[i] = task
-	}
-	data, err := json.MarshalIndent(taskStoreFile{Version: StoreFormatVersion, Tasks: persisted}, "", "  ")
+func writeJSONFile(path string, v any) error {
+	data, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
 		return err
 	}
 	return atomicWriteFile(path, append(data, '\n'), 0o644)
 }
 
-func normalizeSessionStrategy(strategy string) string {
-	if strings.TrimSpace(strategy) == SessionStrategyPerTask {
+func readTasksFile(path string) ([]Task, error) {
+	file, err := readJSONFile[taskStoreFile](path, "automation tasks")
+	if err != nil || file.Tasks == nil {
+		return []Task{}, err
+	}
+	return file.Tasks, nil
+}
+
+func writeTasksFile(path string, tasks []Task) error {
+	persisted := make([]Task, len(tasks))
+	for i, t := range tasks {
+		t.Scope, t.Target.Kind, t.Target.Workspace, t.CatalogID, t.LastRun, t.RecentRuns = ScopeWorkspace, TargetKindWorkspace, "", "", nil, nil
+		persisted[i] = t
+	}
+	return writeJSONFile(path, taskStoreFile{Version: StoreFormatVersion, Tasks: persisted})
+}
+
+func readInboxFile(path string) ([]TriggerInboxItem, error) {
+	file, err := readJSONFile[inboxFile](path, "automation inbox")
+	if err != nil || file.Items == nil {
+		return []TriggerInboxItem{}, err
+	}
+	return file.Items, nil
+}
+
+func writeInboxFile(path string, items []TriggerInboxItem) error {
+	persisted := make([]TriggerInboxItem, len(items))
+	for i, item := range items {
+		item.Workspace = ""
+		persisted[i] = item
+	}
+	return writeJSONFile(path, inboxFile{Items: persisted})
+}
+
+func runsByTaskID(runs []RunRecord) map[string][]RunRecord {
+	grouped := make(map[string][]RunRecord)
+	for i := len(runs) - 1; i >= 0; i-- {
+		if r := runs[i]; len(grouped[r.TaskID]) < MaxRecentRuns {
+			grouped[r.TaskID] = append(grouped[r.TaskID], r)
+		}
+	}
+	return grouped
+}
+
+func compactRuns(runs []RunRecord) []RunRecord {
+	counts, kept := make(map[string]int), make([]RunRecord, 0, min(len(runs), MaxPersistedRuns))
+	for i := len(runs) - 1; i >= 0; i-- {
+		if r := runs[i]; counts[r.TaskID] < MaxRecentRuns {
+			counts[r.TaskID]++
+			kept = append(kept, r)
+		}
+	}
+	slices.Reverse(kept)
+	return kept
+}
+
+func readRunsJSONL(path string) ([]RunRecord, error) {
+	file, err := os.Open(path)
+	if os.IsNotExist(err) {
+		return []RunRecord{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	runs := []RunRecord{}
+	scanner := bufio.NewScanner(file)
+	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	for scanner.Scan() {
+		if line := strings.TrimSpace(scanner.Text()); line != "" {
+			var run RunRecord
+			if json.Unmarshal([]byte(line), &run) == nil {
+				runs = append(runs, run)
+			}
+		}
+	}
+	return runs, scanner.Err()
+}
+
+func appendRunLine(path string, run RunRecord) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	run.Workspace = ""
+	line, err := json.Marshal(run)
+	if err != nil {
+		return err
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(append(line, '\n')); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
+}
+
+func normalizeSessionStrategy(s string) string {
+	if strings.TrimSpace(s) == SessionStrategyPerTask {
 		return SessionStrategyPerTask
 	}
 	return SessionStrategyPerRun
-}
-
-func validTemplate(template string) bool {
-	switch template {
-	case TemplateMemoryConsolidation, TemplateReview, TemplateContinueWriting, TemplateCustomPrompt:
-		return true
-	default:
-		return false
-	}
 }
 
 func newID(prefix string) string {
@@ -562,6 +686,65 @@ func newID(prefix string) string {
 	return prefix + "-" + hex.EncodeToString(b[:])
 }
 
-func NewRunID() string {
-	return newID("run")
+func NewRunID() string { return newID("run") }
+
+func canonicalStorePath(path string) string {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return filepath.Clean(path)
+	}
+	abs = filepath.Clean(abs)
+	prefix := abs
+	var suffix []string
+	for {
+		if _, err := os.Lstat(prefix); err == nil {
+			if resolved, err := filepath.EvalSymlinks(prefix); err == nil {
+				for i := len(suffix) - 1; i >= 0; i-- {
+					resolved = filepath.Join(resolved, suffix[i])
+				}
+				return filepath.Clean(resolved)
+			}
+			break
+		}
+		parent := filepath.Dir(prefix)
+		if parent == prefix {
+			break
+		}
+		suffix = append(suffix, filepath.Base(prefix))
+		prefix = parent
+	}
+	return abs
+}
+
+func canonicalStoreRoot(path string) string {
+	if path == "" {
+		return ""
+	}
+	return canonicalStorePath(path)
+}
+
+func atomicWriteFile(path string, data []byte, perm os.FileMode) (err error) {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	defer func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+	}()
+	if err = tmp.Chmod(perm); err != nil {
+		return err
+	}
+	if _, err = tmp.Write(data); err != nil {
+		return err
+	}
+	if err = tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpPath, path)
 }

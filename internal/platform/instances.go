@@ -27,6 +27,11 @@ type CreateInstance struct {
 	Models      map[string]string `json:"models"`
 }
 
+type PackageAvailability struct {
+	Enabled bool `json:"enabled"`
+	Removed bool `json:"removed"`
+}
+
 func (m *Manager) CreateInstance(request CreateInstance) (Instance, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -60,7 +65,11 @@ func (m *Manager) CreateInstance(request CreateInstance) (Instance, error) {
 	if title == "" || len(title) > 512 {
 		return Instance{}, failure("INVALID_ARGUMENT", "Instance title must contain 1..512 bytes")
 	}
-	instance := Instance{ID: uuid.NewString(), GameID: request.GameID, ReleaseID: request.ReleaseID, Title: title, ProjectID: request.ProjectID, Dependencies: pins, Setup: configuration, Models: request.Models, Preview: release.Ref.Environment() == "preview", CreatedAt: time.Now().UTC()}
+	instance := Instance{
+		ID: uuid.NewString(), GameID: request.GameID, ReleaseID: request.ReleaseID,
+		Title: title, ProjectID: request.ProjectID, Dependencies: pins, Setup: configuration,
+		Models: request.Models, Preview: release.Ref.Environment() == "preview", CreatedAt: time.Now().UTC(),
+	}
 	if instance.Models == nil {
 		instance.Models = map[string]string{}
 	}
@@ -73,8 +82,7 @@ func (m *Manager) CreateInstance(request CreateInstance) (Instance, error) {
 		}
 		instance.StoryID = request.StoryID
 		options := StoryBindingOptions{Origin: request.StoryOrigin, ModelProfile: request.Models["local:"+release.Manifest.Game.Story.ModelSlot]}
-		instance, err = m.stories.Bind(context.Background(), instance, options)
-		if err != nil {
+		if instance, err = m.stories.Bind(context.Background(), instance, options); err != nil {
 			return Instance{}, err
 		}
 		slog.Info("platform_story_instance_created", "game", instance.GameID, "instance", instance.ID, "story", instance.StoryID)
@@ -93,7 +101,6 @@ func (m *Manager) CreateInstance(request CreateInstance) (Instance, error) {
 	return instance, nil
 }
 
-// RenameInstance changes display metadata only, preserving the save and release binding.
 func (m *Manager) RenameInstance(id, title string) (Instance, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -149,9 +156,6 @@ func (m *Manager) UpgradeInstance(ctx context.Context, id, releaseID string, pin
 	if next.Manifest.APIMajor != APIMajor {
 		return Instance{}, failure("API_INCOMPATIBLE", "Target game release requires API %d", next.Manifest.APIMajor)
 	}
-	// A game update must not implicitly replace a saved NPC's provider. New
-	// dependencies may be selected, but existing pins remain unless explicitly
-	// changed by the caller. Incompatible ranges fail before touching save data.
 	if pins == nil {
 		pins = instance.Dependencies
 	}
@@ -173,8 +177,7 @@ func (m *Manager) UpgradeInstance(ctx context.Context, id, releaseID string, pin
 	if err := m.checkUpgrade(ctx, instance, next, dependencies); err != nil {
 		return Instance{}, err
 	}
-	instance.ReleaseID = releaseID
-	instance.Dependencies = dependencies
+	instance.ReleaseID, instance.Dependencies = releaseID, dependencies
 	if instance.StoryID != "" {
 		if err := m.stories.SaveBinding(ctx, instance); err != nil {
 			return Instance{}, err
@@ -187,6 +190,46 @@ func (m *Manager) UpgradeInstance(ctx context.Context, id, releaseID string, pin
 	}
 	slog.Info("platform_game_instance_upgraded", "instance", id, "release", releaseID)
 	return instance, nil
+}
+
+func (m *Manager) checkUpgrade(ctx context.Context, instance Instance, release Release, pins []DependencyPin) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	id := ".upgrade-" + uuid.NewString()
+	directory := m.instancePath(instance.GameID, id)
+	defer os.RemoveAll(directory)
+	if instance.StoryID == "" {
+		source := filepath.Join(m.instancePath(instance.GameID, instance.ID), "data")
+		if err := portablepath.PreflightTree(source); err != nil {
+			return err
+		}
+		if err := filepath.WalkDir(source, func(p string, entry fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			rel, err := filepath.Rel(source, p)
+			if err != nil {
+				return err
+			}
+			target := filepath.Join(directory, "data", rel)
+			if entry.IsDir() {
+				return os.MkdirAll(target, 0o700)
+			}
+			data, err := os.ReadFile(p)
+			if err != nil {
+				return err
+			}
+			return writeBytes(target, data)
+		}); err != nil {
+			return err
+		}
+	}
+	rt, err := m.startRuntime(id, release, Scope{Kind: "upgrade", InstanceID: id, ProjectID: instance.ProjectID}, pins, RuntimeConfiguration{Setup: instance.Setup}, instance.Models, OpenOptions{ParentOrigin: "http://127.0.0.1"})
+	if err != nil {
+		return err
+	}
+	return rt.close(ctx)
 }
 
 func (m *Manager) ExportInstance(ctx context.Context, id string, writer io.Writer) error {
@@ -237,11 +280,11 @@ func (m *Manager) RemoveInstance(ctx context.Context, id string) (string, error)
 
 func (m *Manager) backupInstance(instance Instance) (string, error) {
 	relative := "games/" + instance.GameID + "/backups/" + instance.ID + "-" + uuid.NewString() + ".zip"
-	path := filepath.Join(m.root, filepath.FromSlash(relative))
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	p := filepath.Join(m.root, filepath.FromSlash(relative))
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
 		return "", err
 	}
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	file, err := os.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return "", err
 	}
@@ -253,12 +296,11 @@ func (m *Manager) backupInstance(instance Instance) (string, error) {
 	if err == nil {
 		err = file.Sync()
 	}
-	closeErr := file.Close()
-	if err == nil {
+	if closeErr := file.Close(); err == nil {
 		err = closeErr
 	}
 	if err != nil {
-		_ = os.Remove(path)
+		_ = os.Remove(p)
 		return "", err
 	}
 	return relative, nil
@@ -269,22 +311,19 @@ func zipDirectory(directory string, writer io.Writer) error {
 		return err
 	}
 	archive := zip.NewWriter(writer)
-	err := filepath.WalkDir(directory, func(path string, entry fs.DirEntry, err error) error {
+	err := filepath.WalkDir(directory, func(p string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			return err
+		}
+		rel, err := filepath.Rel(directory, p)
 		if err != nil {
 			return err
 		}
-		if entry.IsDir() {
-			return nil
-		}
-		relative, err := filepath.Rel(directory, path)
+		target, err := archive.Create(filepath.ToSlash(rel))
 		if err != nil {
 			return err
 		}
-		target, err := archive.Create(filepath.ToSlash(relative))
-		if err != nil {
-			return err
-		}
-		file, err := os.Open(path)
+		file, err := os.Open(p)
 		if err != nil {
 			return err
 		}
@@ -299,20 +338,12 @@ func zipDirectory(directory string, writer io.Writer) error {
 	return closeErr
 }
 
-// PackageAvailability controls catalog visibility and new activations. Removed
-// packages retain their releases and saves until explicitly reinstalled.
-type PackageAvailability struct {
-	Enabled bool `json:"enabled"`
-	Removed bool `json:"removed"`
-}
-
-// Disabling or removal revokes affected runtimes, retaining releases and saves.
 func (m *Manager) SetAvailability(ctx context.Context, kind Kind, id string, state PackageAvailability) error {
 	m.runtimeMu.Lock()
 	defer m.runtimeMu.Unlock()
 	if state.Removed || !state.Enabled {
-		for key, runtime := range m.runtimes {
-			if runtime.uses(kind, id) {
+		for key, rt := range m.runtimes {
+			if rt.uses(kind, id) {
 				if err := m.stopLocked(ctx, key); err != nil {
 					return err
 				}

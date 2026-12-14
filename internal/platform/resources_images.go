@@ -16,21 +16,12 @@ import (
 	"denova/internal/revisionfile"
 )
 
-// ImageModel is a credential-free projection of a configured image profile.
-// ImageInput describes host protocol support, not provider quality guarantees.
 type ImageModel struct {
 	ID         string `json:"id"`
 	Name       string `json:"name"`
 	ImageInput bool   `json:"imageInput"`
 }
 
-// ImageRequest requests one raster from an explicit catalog model or a bound
-// model slot. Exactly one selection is required; it is fixed for the command.
-// commandId is stable across transport retries; it must change for a deliberate
-// new generation, including retrying an interrupted or cancelled operation.
-// Installed plugin commands are unique within their Project, across Sessions.
-// Optional output controls pass unchanged to native generation; omitted or
-// empty values retain the selected profile's defaults and provider validation.
 type ImageRequest struct {
 	Source       *AssetRef             `json:"source,omitempty"`
 	References   []AssetRef            `json:"references,omitempty"`
@@ -41,12 +32,12 @@ type ImageRequest struct {
 	CommandID    string                `json:"commandId"`
 	ModelSlot    string                `json:"modelSlot,omitempty"`
 	ModelID      string                `json:"modelId,omitempty"`
-	Prompt       string                `json:"prompt" jsonschema_description:"English image prompt; 1..65536 UTF-8 bytes."`
+	Prompt       string                `json:"prompt"`
 	Size         string                `json:"size,omitempty"`
 	AspectRatio  string                `json:"aspectRatio,omitempty"`
-	Resolution   string                `json:"resolution,omitempty" jsonschema_description:"Native provider resolution. Omitted or empty uses the selected image profile default."`
+	Resolution   string                `json:"resolution,omitempty"`
 	Quality      string                `json:"quality,omitempty"`
-	OutputFormat string                `json:"outputFormat,omitempty" jsonschema_description:"Native output format: png, jpeg/jpg or webp. Omitted or empty uses the selected image profile default."`
+	OutputFormat string                `json:"outputFormat,omitempty"`
 }
 
 type ImageBytes struct {
@@ -64,14 +55,11 @@ type GeneratedImage struct {
 type ImageResult struct {
 	CommandID string           `json:"commandId"`
 	ModelID   string           `json:"modelId,omitempty"`
-	Status    string           `json:"status" jsonschema:"enum=running,enum=completed,enum=failed,enum=cancelled,enum=interrupted"`
+	Status    string           `json:"status"`
 	Images    []GeneratedImage `json:"images"`
 	Error     *Error           `json:"error,omitempty"`
 }
 
-// Direct provider requests have no Agent Session. This resource-owned record
-// fences replay before any paid request; an uncertain provider outcome is
-// reported as interrupted and never automatically submitted a second time.
 type imageReceipt struct {
 	Version   int         `json:"version"`
 	InputHash string      `json:"inputHash"`
@@ -86,15 +74,13 @@ type imageOperation struct {
 	done    chan struct{}
 }
 
-// StopRuntime waits for provider cancellation and durable settlement before
-// scope files may be upgraded, backed up or removed.
 func (s *ResourceService) StopRuntime(ctx context.Context, runtime *Runtime) error {
 	s.mu.Lock()
 	pending := []<-chan struct{}{}
-	for _, operation := range s.live {
-		if operation.runtime == runtime {
-			operation.cancel()
-			pending = append(pending, operation.done)
+	for _, op := range s.live {
+		if op.runtime == runtime {
+			op.cancel()
+			pending = append(pending, op.done)
 		}
 	}
 	s.mu.Unlock()
@@ -108,73 +94,60 @@ func (s *ResourceService) StopRuntime(ctx context.Context, runtime *Runtime) err
 	return nil
 }
 
-func (s *ResourceService) serveImages(w http.ResponseWriter, request *http.Request, runtime *Runtime, caller *activation, route string) {
-	if route == "/images/models" && request.Method == http.MethodGet {
-		models, err := s.host.ImageModels(request.Context(), caller.context.Scope.ProjectID)
+func registerImageRoutes(handle apiRouteRegistrar) {
+	handle("GET /images/models", func(w http.ResponseWriter, req *http.Request, r *Runtime, caller *activation) error {
+		models, err := r.manager.resources.host.ImageModels(req.Context(), caller.context.Scope.ProjectID)
+		return writeJSONResult(w, models, err)
+	})
+	handle("POST /images/generations", func(w http.ResponseWriter, req *http.Request, r *Runtime, caller *activation) error {
+		input, err := readJSONBody[ImageRequest](req)
 		if err != nil {
-			writeError(w, err)
-			return
+			return err
 		}
-		writeResponse(w, http.StatusOK, models)
-		return
-	}
-	if route == "/images/generations" && request.Method == http.MethodPost {
-		var input ImageRequest
-		if err := readRequest(request, &input); err != nil {
-			writeError(w, err)
-			return
-		}
-		result, err := s.startImage(request.Context(), runtime, caller, input)
+		result, err := r.manager.resources.startImage(req.Context(), r, caller, input)
 		if err != nil {
-			writeError(w, err)
-			return
+			return err
 		}
 		status := http.StatusOK
 		if result.Status == "running" {
 			status = http.StatusAccepted
 		}
 		writeResponse(w, status, result)
-		return
-	}
-	parts := strings.Split(strings.TrimPrefix(route, "/images/generations/"), "/")
-	if !strings.HasPrefix(route, "/images/generations/") || len(parts) < 1 || !validImageCommand(parts[0]) {
-		writeError(w, failure("NOT_FOUND", "Unknown image route"))
-		return
-	}
-	cancel := request.Method == http.MethodPost && len(parts) == 2 && parts[1] == "cancel"
-	if !cancel && (request.Method != http.MethodGet || len(parts) != 1) {
-		writeError(w, failure("NOT_FOUND", "Unknown image route"))
-		return
+		return nil
+	})
+	handle("GET /images/generations/{commandId}", func(w http.ResponseWriter, req *http.Request, r *Runtime, caller *activation) error {
+		return r.manager.resources.serveImageStatus(w, r, caller, req.PathValue("commandId"), false)
+	})
+	handle("POST /images/generations/{commandId}/cancel", func(w http.ResponseWriter, req *http.Request, r *Runtime, caller *activation) error {
+		return r.manager.resources.serveImageStatus(w, r, caller, req.PathValue("commandId"), true)
+	})
+}
+
+func (s *ResourceService) serveImageStatus(w http.ResponseWriter, runtime *Runtime, caller *activation, commandID string, cancel bool) error {
+	if !validImageCommand(commandID) {
+		return failure("NOT_FOUND", "Unknown image route")
 	}
 	directory, err := imageResourceDirectory(runtime, caller)
 	if err != nil {
-		writeError(w, err)
-		return
+		return err
 	}
-	key := imageReceiptPath(directory, parts[0])
+	key := imageReceiptPath(directory, commandID)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if cancel {
-		if operation := s.live[key]; operation != nil {
-			operation.cancel()
-			slog.Info("platform_image_cancel_requested", "package", caller.release.Manifest.ID, "command", parts[0])
+		if op := s.live[key]; op != nil {
+			op.cancel()
+			slog.Info("platform_image_cancel_requested", "package", caller.release.Manifest.ID, "command", commandID)
 		}
 	}
 	receipt, err := s.imageReceipt(key)
-	if err != nil {
-		writeError(w, err)
-		return
-	}
-	writeResponse(w, http.StatusOK, receipt.Result)
+	return writeJSONResult(w, receipt.Result, err)
 }
 
 func validImageCommand(command string) bool {
 	return len(command) > 0 && len(command) <= 128 && !strings.ContainsAny(command, "/\\") && strings.TrimSpace(command) == command
 }
 
-// Installed Project plugins share image commands and assets across pages and
-// conversations. Execution still belongs to the initiating runtime/consumer.
-// Games, Story tools and previews retain their isolated resource scopes.
 func imageResourceDirectory(runtime *Runtime, caller *activation) (string, error) {
 	scope := caller.context.Scope
 	if caller.release.Ref.Package.Kind != Plugin || caller.context.Environment != "installed" || (scope.Kind != "project" && scope.Kind != "session") {
@@ -195,8 +168,6 @@ func imageReceiptPath(directory, command string) string {
 	return filepath.Join(directory, "requests", stableID(command)+".json")
 }
 
-// imageReceipt is called with the service mutex held. A running record without
-// a live worker belongs to an interrupted process; reading it settles it once.
 func (s *ResourceService) imageReceipt(key string) (imageReceipt, error) {
 	if current := s.live[key]; current != nil {
 		return current.receipt, nil
@@ -321,9 +292,10 @@ func (s *ResourceService) startImage(requestContext context.Context, runtime *Ru
 		return ImageResult{}, err
 	}
 	ctx, cancel := context.WithCancel(runtime.executionContext(requestContext))
-	operation := &imageOperation{runtime: runtime, ctx: ctx, cancel: cancel, done: make(chan struct{}), receipt: imageReceipt{
-		Version: 1, InputHash: hash, Result: ImageResult{CommandID: input.CommandID, ModelID: profileID, Status: "running", Images: []GeneratedImage{}},
-	}}
+	operation := &imageOperation{
+		runtime: runtime, ctx: ctx, cancel: cancel, done: make(chan struct{}),
+		receipt: imageReceipt{Version: 1, InputHash: hash, Result: ImageResult{CommandID: input.CommandID, ModelID: profileID, Status: "running", Images: []GeneratedImage{}}},
+	}
 	if err := writeJSON(key, operation.receipt); err != nil {
 		cancel()
 		return ImageResult{}, err
@@ -354,7 +326,7 @@ func saveGeneratedImage(ctx context.Context, directory, command string, image Im
 	ext := map[string]string{"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif"}[mimeType]
 	name := stableID(command) + "." + ext
 	file := filepath.Join(directory, "assets", name)
-	if _, err := revisionfile.ReplaceIfRevision(ctx, file, revisionfile.MissingRevision, image.Data, revisionfile.Options{FileMode: 0600, DirectoryMode: 0700}); err != nil {
+	if _, err := revisionfile.ReplaceIfRevision(ctx, file, revisionfile.MissingRevision, image.Data, revisionfile.Options{FileMode: 0o600, DirectoryMode: 0o700}); err != nil {
 		return nil, err
 	}
 	return &GeneratedImage{Asset: AssetRef{Kind: "generated", Path: name}, MIMEType: mimeType, SizeBytes: len(image.Data), RevisedPrompt: image.RevisedPrompt}, nil
@@ -379,8 +351,6 @@ func (s *ResourceService) finishImage(key string, operation *imageOperation, ima
 		if errors.Is(runErr, context.Canceled) || errors.Is(operation.ctx.Err(), context.Canceled) {
 			result.Status = "cancelled"
 		}
-		// Provider diagnostics may contain endpoint details. Keep them in host
-		// logs and return only the public localizable failure envelope.
 		slog.Warn("platform_image_generation_failed", "command", result.CommandID, "error", runErr)
 		publicError := failure("RUNTIME_FAILED", "Image generation did not complete")
 		var known *Error

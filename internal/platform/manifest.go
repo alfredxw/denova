@@ -10,13 +10,12 @@ import (
 	"slices"
 	"strings"
 
+	"denova/internal/buildinfo"
 	"denova/internal/portablepath"
 	"github.com/Masterminds/semver/v3"
 	jsonschema "github.com/santhosh-tekuri/jsonschema/v6"
 )
 
-// Limits bound untrusted package metadata and individual capability inputs.
-// Files and packages are rejected in full when too large, never truncated.
 const (
 	MaxDefinitionBytes = 1 << 20
 	MaxFileBytes       = 16 << 20
@@ -24,7 +23,49 @@ const (
 	MaxPackageFiles    = 10000
 )
 
-var identifier = regexp.MustCompile(`^[a-z][a-z0-9]*(?:[.-][a-z0-9]+)*$`)
+var (
+	identifier     = regexp.MustCompile(`^[a-z][a-z0-9]*(?:[.-][a-z0-9]+)*$`)
+	toolIdentifier = regexp.MustCompile(`^[a-z][a-z0-9_-]*$`)
+)
+
+// ContributionContext selects a product destination, never an authorization scope.
+type ContributionContext string
+
+const (
+	ContextWriting ContributionContext = "writing"
+	ContextGame    ContributionContext = "game"
+	ContextGeneral ContributionContext = "general"
+)
+
+type CommandContribution struct {
+	ID       string                `json:"id"`
+	TitleKey string                `json:"titleKey"`
+	Contexts []ContributionContext `json:"contexts"`
+	Target   CommandTarget         `json:"target"`
+}
+
+type CommandTarget struct {
+	Kind string `json:"kind"`
+	ID   string `json:"id"`
+}
+
+type PanelContribution struct {
+	ID       string                `json:"id"`
+	TitleKey string                `json:"titleKey"`
+	Contexts []ContributionContext `json:"contexts"`
+	ViewID   string                `json:"viewId"`
+}
+
+type PageContribution struct {
+	ID       string     `json:"id"`
+	TitleKey string     `json:"titleKey"`
+	ViewID   string     `json:"viewId"`
+	Agent    *PageAgent `json:"agent,omitempty"`
+}
+
+type PageAgent struct {
+	Instructions string `json:"instructions"`
+}
 
 func validateID(id string) error {
 	if len(id) > 120 || !identifier.MatchString(id) || id == "builtin" || id == "local" {
@@ -33,13 +74,114 @@ func validateID(id string) error {
 	return portablepath.ValidateComponent(id)
 }
 
+func agentToolName(kind Kind, id string) string { return string(kind) + "_" + id }
+
+func validateToolID(kind Kind, id string) error {
+	if !toolIdentifier.MatchString(id) || len(agentToolName(kind, id)) > 64 {
+		return failure("INVALID_ARGUMENT", "Tool ID %q must match [a-z][a-z0-9_-]* and fit within 64 characters including the %s_ prefix", id, kind)
+	}
+	return nil
+}
+
+func validatePluginToolNames(plugins []Installed, additions ...Manifest) error {
+	owners := map[string]string{}
+	claim := func(manifest Manifest) error {
+		for _, tool := range manifest.contributions().Tools {
+			name := agentToolName(Plugin, tool.ID)
+			if owner, exists := owners[name]; exists && owner != manifest.ID {
+				return failure("TOOL_NAME_CONFLICT", "Tool %s is declared by both plugins %s and %s", name, owner, manifest.ID)
+			}
+			owners[name] = manifest.ID
+		}
+		return nil
+	}
+	for _, plugin := range plugins {
+		if plugin.Removed && !slices.ContainsFunc(additions, func(m Manifest) bool { return m.ID == plugin.ID }) {
+			continue
+		}
+		if plugin.Problem != nil {
+			return plugin.Problem
+		}
+		for _, rel := range plugin.Releases {
+			if err := claim(rel.Manifest); err != nil {
+				return err
+			}
+		}
+	}
+	for _, m := range additions {
+		if err := claim(m); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validContexts(values []ContributionContext, required bool) error {
+	if required && len(values) == 0 {
+		return failure("INVALID_ARGUMENT", "Contribution contexts must not be empty")
+	}
+	seen := map[ContributionContext]bool{}
+	for _, v := range values {
+		if seen[v] || !slices.Contains([]ContributionContext{ContextWriting, ContextGame, ContextGeneral}, v) {
+			return failure("INVALID_ARGUMENT", "Unknown or duplicate contribution context %q", v)
+		}
+		seen[v] = true
+	}
+	return nil
+}
+
+func hostVersion() string {
+	if buildinfo.Version == "dev" {
+		return buildinfo.DevelopmentVersion
+	}
+	return strings.TrimPrefix(buildinfo.Version, "v")
+}
+
+func compatibleManifest(manifest Manifest) error {
+	if manifest.APIMajor != APIMajor {
+		return failure("API_INCOMPATIBLE", "Package %s requires API %d; host provides %d", manifest.ID, manifest.APIMajor, APIMajor)
+	}
+	minimum, err := semver.StrictNewVersion(manifest.MinHostVersion)
+	if err != nil {
+		return failure("INVALID_ARGUMENT", "minHostVersion must be a semantic version: %v", err)
+	}
+	host, err := semver.StrictNewVersion(hostVersion())
+	if err != nil || host.LessThan(minimum) {
+		return failure("API_INCOMPATIBLE", "Package %s requires Denova %s; host provides %s", manifest.ID, minimum, hostVersion())
+	}
+	return nil
+}
+
+func readLocaleMaps(locales map[string]string, read func(string) ([]byte, error)) (map[string]map[string]json.RawMessage, error) {
+	result := map[string]map[string]json.RawMessage{}
+	for lang, p := range locales {
+		raw, err := read(p)
+		if err != nil {
+			return nil, err
+		}
+		var labels map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &labels); err != nil {
+			return nil, err
+		}
+		result[lang] = labels
+	}
+	return result, nil
+}
+
+func localizedTitle(labels map[string]map[string]json.RawMessage, key string) LocalizedText {
+	var title LocalizedText
+	_ = json.Unmarshal(labels["zh-CN"][key], &title.Chinese)
+	_ = json.Unmarshal(labels["en-US"][key], &title.English)
+	return title
+}
+
 func decodeJSON(data []byte, out any) error {
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(out); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(out); err != nil {
 		return failure("INVALID_ARGUMENT", "Invalid JSON: %v", err)
 	}
-	if decoder.Decode(new(any)) != io.EOF {
+	if dec.Decode(new(any)) != io.EOF {
 		return failure("INVALID_ARGUMENT", "Expected exactly one JSON value")
 	}
 	return nil
@@ -89,16 +231,16 @@ func validateManifest(kind Kind, files map[string][]byte) (Manifest, error) {
 		(kind == Game && (m.Game == nil || m.Contributes != nil)) {
 		return m, failure("INVALID_ARGUMENT", "Manifest fields do not match %s identity", kind)
 	}
-	read := func(path string) ([]byte, error) {
-		if err := portablepath.Validate(path); err != nil {
+	read := func(p string) ([]byte, error) {
+		if err := portablepath.Validate(p); err != nil {
 			return nil, failure("INVALID_ARGUMENT", "%v", err)
 		}
-		data, ok := files[path]
+		data, ok := files[p]
 		if !ok {
-			return nil, failure("INVALID_ARGUMENT", "Referenced file %s is not distributed", path)
+			return nil, failure("INVALID_ARGUMENT", "Referenced file %s is not distributed", p)
 		}
 		if len(data) > MaxDefinitionBytes {
-			return nil, failure("LIMIT_EXCEEDED", "Definition %s exceeds %d bytes", path, MaxDefinitionBytes)
+			return nil, failure("LIMIT_EXCEEDED", "Definition %s exceeds %d bytes", p, MaxDefinitionBytes)
 		}
 		return data, nil
 	}
@@ -153,36 +295,35 @@ func validateManifest(kind Kind, files map[string][]byte) (Manifest, error) {
 		}
 	}
 	localeKeys := map[string]map[string]json.RawMessage{}
-	for _, locale := range []string{"zh-CN", "en-US"} {
-		if len(m.Locales) == 0 {
-			break
+	if len(m.Locales) > 0 {
+		for _, locale := range []string{"zh-CN", "en-US"} {
+			data, err := read(m.Locales[locale])
+			if err != nil {
+				return m, err
+			}
+			keys := map[string]json.RawMessage{}
+			if err := json.Unmarshal(data, &keys); err != nil {
+				return m, err
+			}
+			localeKeys[locale] = keys
 		}
-		data, err := read(m.Locales[locale])
-		if err != nil {
-			return m, err
+		for key := range localeKeys["zh-CN"] {
+			if _, ok := localeKeys["en-US"][key]; !ok {
+				return m, failure("INVALID_ARGUMENT", "Missing English locale key %s", key)
+			}
 		}
-		keys := map[string]json.RawMessage{}
-		if err := json.Unmarshal(data, &keys); err != nil {
-			return m, err
-		}
-		localeKeys[locale] = keys
-	}
-	for key := range localeKeys["zh-CN"] {
-		if _, ok := localeKeys["en-US"][key]; !ok {
-			return m, failure("INVALID_ARGUMENT", "Missing English locale key %s", key)
-		}
-	}
-	for key := range localeKeys["en-US"] {
-		if _, ok := localeKeys["zh-CN"][key]; !ok {
-			return m, failure("INVALID_ARGUMENT", "Missing Chinese locale key %s", key)
+		for key := range localeKeys["en-US"] {
+			if _, ok := localeKeys["zh-CN"][key]; !ok {
+				return m, failure("INVALID_ARGUMENT", "Missing Chinese locale key %s", key)
+			}
 		}
 	}
 	declarations := []*ConfigurationDeclaration{m.Settings}
 	if m.Game != nil {
 		declarations = append(declarations, m.Game.Setup)
 	}
-	for _, declaration := range declarations {
-		form, err := readConfiguration(declaration, read)
+	for _, decl := range declarations {
+		form, err := readConfiguration(decl, read)
 		if err != nil {
 			return m, err
 		}
@@ -248,10 +389,7 @@ func validateManifest(kind Kind, files map[string][]byte) (Manifest, error) {
 		deps[dep.PluginID] = dep
 	}
 	c := m.contributions()
-	ids := map[string]bool{}
-	tools := map[string]bool{}
-	sets := map[string]bool{}
-	agents := map[string]bool{}
+	ids, tools, sets, agents := map[string]bool{}, map[string]bool{}, map[string]bool{}, map[string]bool{}
 	claimID := func(id string) error {
 		if ids[id] {
 			return failure("INVALID_ARGUMENT", "Duplicate contribution %s", id)
@@ -336,8 +474,7 @@ func validateManifest(kind Kind, files map[string][]byte) (Manifest, error) {
 		if provider == m.ID && kind == Plugin && local[id] {
 			return nil
 		}
-		dep, ok := deps[provider]
-		if !ok || !slices.Contains(dep.Contributions, id) {
+		if dep, ok := deps[provider]; !ok || !slices.Contains(dep.Contributions, id) {
 			return failure("INVALID_ARGUMENT", "Reference %s is not covered by requires", ref)
 		}
 		return nil
@@ -354,11 +491,11 @@ func validateManifest(kind Kind, files map[string][]byte) (Manifest, error) {
 			if tool.ID != id {
 				continue
 			}
-			var definition ToolDefinition
-			data, _ := read(tool.Definition) // Already decoded and validated above.
-			_ = json.Unmarshal(data, &definition)
+			var def ToolDefinition
+			data, _ := read(tool.Definition)
+			_ = json.Unmarshal(data, &def)
 			var schema map[string]any
-			_ = json.Unmarshal(definition.InputSchema, &schema)
+			_ = json.Unmarshal(def.InputSchema, &schema)
 			if err := localizeFormSchema(schema, localeKeys, "", toolInputFormSchema); err != nil {
 				return m, err
 			}
@@ -370,10 +507,7 @@ func validateManifest(kind Kind, files map[string][]byte) (Manifest, error) {
 		}
 	}
 	for _, page := range c.Pages {
-		if page.Agent == nil {
-			continue
-		}
-		if strings.TrimSpace(page.Agent.Instructions) == "" || len(page.Agent.Instructions) > 16<<10 {
+		if page.Agent != nil && (strings.TrimSpace(page.Agent.Instructions) == "" || len(page.Agent.Instructions) > 16<<10) {
 			return m, failure("INVALID_ARGUMENT", "Page %s requires instructions up to 16 KiB", page.ID)
 		}
 	}
@@ -389,9 +523,7 @@ func validateManifest(kind Kind, files map[string][]byte) (Manifest, error) {
 		if def.Instructions == "" || len(def.Instructions) > 256<<10 {
 			return m, failure("INVALID_ARGUMENT", "Agent %s instructions must contain 1..262144 bytes", entry.ID)
 		}
-		if !slices.ContainsFunc(m.ModelSlots, func(slot ModelSlot) bool {
-			return slot.ID == def.ModelSlot && slot.Kind == "text"
-		}) {
+		if !slices.ContainsFunc(m.ModelSlots, func(slot ModelSlot) bool { return slot.ID == def.ModelSlot && slot.Kind == "text" }) {
 			return m, failure("INVALID_ARGUMENT", "Agent %s references an undeclared text model slot", entry.ID)
 		}
 		for _, ref := range def.Tools {
@@ -404,7 +536,6 @@ func validateManifest(kind Kind, files map[string][]byte) (Manifest, error) {
 				return m, err
 			}
 		}
-
 	}
 	if m.Game != nil {
 		for _, ref := range m.Game.Uses.Agents {
@@ -421,9 +552,73 @@ func validateManifest(kind Kind, files map[string][]byte) (Manifest, error) {
 	return m, nil
 }
 
-func validEndpoint(path string) bool {
-	u, err := url.Parse(path)
-	return err == nil && strings.HasPrefix(path, "/") && !strings.HasPrefix(path, "//") && !strings.ContainsAny(path, "\\\r\n") && u.Host == "" && u.RawQuery == "" && u.Fragment == "" && !strings.Contains(u.Path, "..")
+func validateUIContributions(kind Kind, manifest Manifest, views map[string]bool, locales map[string]map[string]json.RawMessage, addID func(string) error, checkTool func(string) error) error {
+	c := manifest.contributions()
+	if kind == Game && (len(c.Panels) != 0 || len(c.Commands) != 0 || len(c.Pages) != 0) {
+		return failure("INVALID_ARGUMENT", "Game views belong to instances, not plugin contributions")
+	}
+	validate := func(id, title string, contexts []ContributionContext) error {
+		if err := addID(id); err != nil {
+			return err
+		}
+		for _, locale := range []string{"zh-CN", "en-US"} {
+			var text string
+			if json.Unmarshal(locales[locale][title], &text) != nil || strings.TrimSpace(text) == "" {
+				return failure("INVALID_ARGUMENT", "Contribution %s requires localized title %s", id, title)
+			}
+		}
+		return validContexts(contexts, true)
+	}
+	for _, page := range c.Pages {
+		if err := validate(page.ID, page.TitleKey, []ContributionContext{ContextGeneral}); err != nil {
+			return err
+		}
+		if !views[page.ViewID] {
+			return failure("INVALID_ARGUMENT", "Page %s references an unknown view", page.ID)
+		}
+	}
+	panels := map[string]PanelContribution{}
+	for _, panel := range c.Panels {
+		if err := validate(panel.ID, panel.TitleKey, panel.Contexts); err != nil {
+			return err
+		}
+		if !views[panel.ViewID] {
+			return failure("INVALID_ARGUMENT", "Panel %s references an unknown view", panel.ID)
+		}
+		panels[panel.ID] = panel
+	}
+	for _, command := range c.Commands {
+		if err := validate(command.ID, command.TitleKey, command.Contexts); err != nil {
+			return err
+		}
+		switch command.Target.Kind {
+		case "tool":
+			if command.Target.ID == "builtin/assistant" {
+				return failure("INVALID_ARGUMENT", "Commands must target a declared tool")
+			}
+			if err := checkTool(command.Target.ID); err != nil {
+				return err
+			}
+		case "panel":
+			panel, ok := panels[command.Target.ID]
+			if !ok {
+				return failure("INVALID_ARGUMENT", "Unknown command panel %s", command.Target.ID)
+			}
+			for _, scene := range command.Contexts {
+				if !slices.Contains(panel.Contexts, scene) {
+					return failure("INVALID_ARGUMENT", "Panel %s is unavailable in command context %s", panel.ID, scene)
+				}
+			}
+		default:
+			return failure("INVALID_ARGUMENT", "Unsupported command target %s", command.Target.Kind)
+		}
+	}
+	return nil
+}
+
+func validEndpoint(p string) bool {
+	u, err := url.Parse(p)
+	return err == nil && strings.HasPrefix(p, "/") && !strings.HasPrefix(p, "//") && !strings.ContainsAny(p, "\\\r\n") && u.Host == "" && u.RawQuery == "" && u.Fragment == "" && !strings.Contains(u.Path, "..")
 }
 
 type closedSchemaLoader struct{}

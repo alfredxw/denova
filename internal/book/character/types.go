@@ -1,60 +1,55 @@
+// Package character imports third-party character cards into Denova's native
+// lore and interactive-opening formats.
 package character
 
 import (
+	"fmt"
+	"strings"
+	"unicode/utf8"
+
 	"denova/internal/assetstore"
 	"denova/internal/book"
 	"denova/internal/book/lore"
 )
 
-const tavernCardCoverPath = assetstore.CoverPath
-const interactiveOpeningPresetPath = "setting/interactive-openings.json"
+const (
+	tavernCardCoverPath          = assetstore.CoverPath
+	interactiveOpeningPresetPath = "setting/interactive-openings.json"
+)
 
 var pngSignature = []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}
 
-// ImportResult 描述酒馆角色卡导入结果。
+type Service struct{ workspace string }
+
+func NewService(workspace string) *Service { return &Service{workspace: workspace} }
+
 type ImportResult struct {
-	ProjectID            string              `json:"project_id,omitempty"`
-	Name                 string              `json:"name"`
-	TargetPath           string              `json:"target_path"`
-	EntryCount           int                 `json:"entry_count"`
-	ItemCount            int                 `json:"item_count"`
-	ItemIDs              []string            `json:"item_ids"`
-	CoverPath            string              `json:"cover_path,omitempty"`
-	OpeningPresetPath    string              `json:"opening_preset_path,omitempty"`
-	OpeningPresetCount   int                 `json:"opening_preset_count"`
-	UserPlaceholderFound bool                `json:"user_placeholder_found"`
-	UserCharacterName    string              `json:"user_character_name,omitempty"`
-	Workspace            string              `json:"workspace,omitempty"`
-	BookMeta             *book.BookMeta      `json:"book_meta,omitempty"`
-	Compatibility        CompatibilityReport `json:"compatibility"`
-	Message              string              `json:"message"`
-	ResidentLoreBytes    int                 `json:"resident_lore_bytes"`
-	ClassificationMode   string              `json:"classification_mode"`
-	ClassificationCounts map[string]int      `json:"classification_counts"`
-	UncertainTypeCount   int                 `json:"uncertain_type_count"`
-	// Overridden and Skipped report detail-aware duplicate resolution: names of
-	// existing entries replaced by a more detailed import and names kept over a
-	// less detailed incoming duplicate.
-	Overridden []string `json:"overridden,omitempty"`
-	Skipped    []string `json:"skipped,omitempty"`
-	// PendingOverrides lists same-name lore entries that the import would
-	// replace; present only while user confirmation is still required. After
-	// confirmation the import returns Overridden/Skipped instead.
-	PendingOverrides []ImportDuplicatePreview `json:"pending_overrides,omitempty"`
-	// ReviewPlanID identifies the held plan backing PendingOverrides: the
-	// confirm request must reuse it so the frozen preview and reviewed
-	// duplicate versions stay the ones the user saw.
-	ReviewPlanID string `json:"review_plan_id,omitempty"`
-	// ReviewChanged indicates the confirmed preview no longer matches the
-	// target Book (entries edited, deleted or newly collided since review); the
-	// returned PendingOverrides must be shown again before any replacement.
-	ReviewChanged bool `json:"review_changed,omitempty"`
+	ProjectID            string                   `json:"project_id,omitempty"`
+	Name                 string                   `json:"name"`
+	TargetPath           string                   `json:"target_path"`
+	EntryCount           int                      `json:"entry_count"`
+	ItemCount            int                      `json:"item_count"`
+	ItemIDs              []string                 `json:"item_ids"`
+	CoverPath            string                   `json:"cover_path,omitempty"`
+	OpeningPresetPath    string                   `json:"opening_preset_path,omitempty"`
+	OpeningPresetCount   int                      `json:"opening_preset_count"`
+	UserPlaceholderFound bool                     `json:"user_placeholder_found"`
+	UserCharacterName    string                   `json:"user_character_name,omitempty"`
+	Workspace            string                   `json:"workspace,omitempty"`
+	BookMeta             *book.BookMeta           `json:"book_meta,omitempty"`
+	Compatibility        CompatibilityReport      `json:"compatibility"`
+	Message              string                   `json:"message"`
+	ResidentLoreBytes    int                      `json:"resident_lore_bytes"`
+	ClassificationMode   string                   `json:"classification_mode"`
+	ClassificationCounts map[string]int           `json:"classification_counts"`
+	UncertainTypeCount   int                      `json:"uncertain_type_count"`
+	Overridden           []string                 `json:"overridden,omitempty"`
+	Skipped              []string                 `json:"skipped,omitempty"`
+	PendingOverrides     []ImportDuplicatePreview `json:"pending_overrides,omitempty"`
+	ReviewPlanID         string                   `json:"review_plan_id,omitempty"`
+	ReviewChanged        bool                     `json:"review_changed,omitempty"`
 }
 
-// ImportDuplicatePreview is a same-name lore entry detected during import, with
-// the backend's automatic resolution suggestion, shown before any replacement.
-// ExistingID and ExistingVersion bind the review to the exact local entry the
-// user saw; a confirmed import validates them before replacing.
 type ImportDuplicatePreview struct {
 	Name            string `json:"name"`
 	ExistingPreview string `json:"existing_preview"`
@@ -64,7 +59,6 @@ type ImportDuplicatePreview struct {
 	ExistingVersion string `json:"existing_version"`
 }
 
-// Preview 描述酒馆角色卡预览信息，解析但不写入 workspace。
 type Preview struct {
 	Name                  string              `json:"name"`
 	EntryCount            int                 `json:"entry_count"`
@@ -89,8 +83,6 @@ type Preview struct {
 	UncertainTypeCount    int                 `json:"uncertain_type_count"`
 }
 
-// CompatibilityReport reports Denova capabilities rather than
-// exposing Tavern's runtime field vocabulary to users.
 type CompatibilityReport struct {
 	Capabilities        []string `json:"capabilities"`
 	SanitizedRuntime    []string `json:"sanitized_runtime"`
@@ -103,29 +95,6 @@ type ImportOptions struct {
 	UserCharacterName  string
 	ClassificationMode string
 	ClassifyLore       lore.SemanticClassifier
-}
-
-type tavernCard struct {
-	Spec                    string               `json:"spec"`
-	SpecVersion             string               `json:"spec_version"`
-	Name                    string               `json:"name"`
-	Description             string               `json:"description"`
-	Personality             string               `json:"personality"`
-	Scenario                string               `json:"scenario"`
-	FirstMes                string               `json:"first_mes"`
-	MesExample              string               `json:"mes_example"`
-	CreatorNotes            string               `json:"creator_notes"`
-	CreatorComment          string               `json:"creatorcomment"`
-	SystemPrompt            string               `json:"system_prompt"`
-	PostHistoryInstructions string               `json:"post_history_instructions"`
-	Avatar                  string               `json:"avatar"`
-	Talkativeness           any                  `json:"talkativeness"`
-	Fav                     any                  `json:"fav"`
-	CreateDate              any                  `json:"create_date"`
-	Tags                    []string             `json:"tags"`
-	AlternateGreetings      []string             `json:"alternate_greetings"`
-	CharacterBook           *tavernCharacterBook `json:"character_book"`
-	Data                    *tavernCardData      `json:"data"`
 }
 
 type tavernCardData struct {
@@ -144,6 +113,18 @@ type tavernCardData struct {
 	Tags                    []string             `json:"tags"`
 	AlternateGreetings      []string             `json:"alternate_greetings"`
 	CharacterBook           *tavernCharacterBook `json:"character_book"`
+}
+
+type tavernCard struct {
+	tavernCardData
+	Spec           string          `json:"spec"`
+	SpecVersion    string          `json:"spec_version"`
+	CreatorComment string          `json:"creatorcomment"`
+	Avatar         string          `json:"avatar"`
+	Talkativeness  any             `json:"talkativeness"`
+	Fav            any             `json:"fav"`
+	CreateDate     any             `json:"create_date"`
+	Data           *tavernCardData `json:"data"`
 }
 
 type tavernCharacterBook struct {
@@ -176,34 +157,67 @@ type tavernBookEntry struct {
 }
 
 type normalizedTavernCard struct {
-	Spec                    string
-	SpecVersion             string
-	Name                    string
-	Description             string
-	Personality             string
-	Scenario                string
-	FirstMes                string
-	MesExample              string
-	CreatorNotes            string
-	CreatorComment          string
-	SystemPrompt            string
-	PostHistoryInstructions string
-	Creator                 string
-	CharacterVersion        string
-	Avatar                  string
-	Talkativeness           any
-	Fav                     any
-	CreateDate              any
-	Extensions              map[string]any
-	Tags                    []string
-	AlternateGreetings      []string
-	CharacterBook           *tavernCharacterBook
-	IsPNG                   bool
-	HasUserPlaceholder      bool
-	Warnings                []string
+	tavernCardData
+	Spec, SpecVersion, CreatorComment, Avatar string
+	Talkativeness, Fav, CreateDate            any
+	Warnings                                  []string
+	IsPNG, HasUserPlaceholder                 bool
 }
 
-type pngTextChunk struct {
-	Keyword string
-	Text    string
+func tavernBookEntryTitle(entry tavernBookEntry, index int) string {
+	return firstNonEmpty(entry.Comment, strings.Join(entry.Keys, "、"), fmt.Sprintf("条目 %d", index+1))
+}
+
+func dedupeTrimmed(existing []string, values ...string) []string {
+	seen := make(map[string]bool, len(existing)+len(values))
+	out := make([]string, 0, len(existing)+len(values))
+	for _, v := range existing {
+		seen[v] = true
+		out = append(out, v)
+	}
+	for _, v := range values {
+		if v = strings.TrimSpace(v); v != "" && !seen[v] {
+			seen[v] = true
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+func normalizeCardText(text string) string {
+	return strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(text, "\r\n", "\n"), "\r", "\n"))
+}
+
+func characterBookEntryCount(book *tavernCharacterBook) int {
+	if book == nil {
+		return 0
+	}
+	return len(book.Entries)
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if v = strings.TrimSpace(v); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func truncateStringBytes(text string, maxBytes int) string {
+	if maxBytes <= 0 || len(text) <= maxBytes {
+		if maxBytes <= 0 {
+			return ""
+		}
+		return text
+	}
+	end := 0
+	for i, r := range text {
+		if next := i + utf8.RuneLen(r); next <= maxBytes {
+			end = next
+		} else {
+			break
+		}
+	}
+	return text[:end]
 }

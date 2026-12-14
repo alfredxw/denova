@@ -1,3 +1,6 @@
+// Package browser provides the isolated, stateful page-session boundary behind
+// Denova's model-visible browser tool. Session owns named tabs; Driver and Page
+// keep the browser engine replaceable for tests and future runtimes.
 package browser
 
 import (
@@ -8,6 +11,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -16,12 +21,28 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"denova/internal/publicnet"
 )
 
+var ErrUnavailable = errors.New("browser runtime is unavailable")
+
 const (
+	CommandObserve    = "observe"
+	CommandGoto       = "goto"
+	CommandWait       = "wait"
+	CommandClick      = "click"
+	CommandFill       = "fill"
+	CommandType       = "type"
+	CommandPress      = "press"
+	CommandSelect     = "select"
+	CommandEvaluate   = "evaluate"
+	CommandScreenshot = "screenshot"
+
 	defaultMaxTabs          = 8
 	absoluteMaxTabs         = 16
 	maxTabNameRunes         = 64
+	maxBrowserURLRunes      = 4096
 	maxSelectorRunes        = 2048
 	maxInputRunes           = 64 * 1024
 	maxWaitTextRunes        = 4096
@@ -33,14 +54,154 @@ const (
 	maxElementNameRunes     = 512
 )
 
+// Driver creates pages in one isolated browser context. Available must not
+// launch a browser or download a runtime.
+type Driver interface {
+	Available(context.Context) error
+	NewPage(context.Context) (Page, error)
+	Close(context.Context) error
+}
+
+// Page is the smallest engine seam needed by the browser contract.
+// Implementations must bind every operation to the supplied Context.
+type Page interface {
+	Navigate(context.Context, string) error
+	Observe(context.Context) (Observation, error)
+	Wait(context.Context, WaitCondition) error
+	Click(context.Context, string) error
+	Fill(context.Context, string, string) error
+	Type(context.Context, string, string) error
+	Press(context.Context, string, string) error
+	Select(context.Context, string, []string) error
+	Evaluate(context.Context, string) (json.RawMessage, error)
+	Screenshot(context.Context, bool) ([]byte, error)
+	Close(context.Context) error
+}
+
+// Controller is the application-facing browser session seam used by tools.
+type Controller interface {
+	Open(context.Context, OpenRequest) (Result, error)
+	Run(context.Context, RunRequest) (Result, error)
+	Close(context.Context, CloseRequest) (Result, error)
+}
+
+type OpenRequest struct {
+	Tab string
+	URL string
+}
+
+type RunRequest struct {
+	Tab            string
+	Command        string
+	URL            string
+	Selector       string
+	Text           string
+	Key            string
+	Values         []string
+	Expression     string
+	FullPage       bool
+	TimeoutSeconds int // Applies only to wait; zero preserves caller Context lifetime.
+}
+
+type WaitCondition struct {
+	Selector string
+	Text     string
+}
+
+type CloseRequest struct {
+	Tab string
+	All bool
+}
+
+type ElementSummary struct {
+	Ref      string `json:"ref"`
+	Role     string `json:"role"`
+	Name     string `json:"name,omitempty"`
+	Selector string `json:"selector"`
+}
+
+type Observation struct {
+	URL       string           `json:"url"`
+	Title     string           `json:"title,omitempty"`
+	Text      string           `json:"text,omitempty"`
+	Elements  []ElementSummary `json:"elements,omitempty"`
+	Truncated bool             `json:"truncated,omitempty"`
+}
+
+type ScreenshotArtifact struct {
+	Path     string `json:"path"`
+	MIMEType string `json:"mime_type"`
+	Bytes    int    `json:"bytes"`
+	SHA256   string `json:"sha256"`
+}
+
+type ExternalReceipt struct {
+	Schema    string `json:"schema"`
+	Boundary  string `json:"boundary"`
+	Operation string `json:"operation"`
+	Target    string `json:"target,omitempty"`
+	Status    string `json:"status"`
+}
+
+type Result struct {
+	Schema      string              `json:"schema"`
+	Status      string              `json:"status"`
+	Action      string              `json:"action"`
+	Tab         string              `json:"tab,omitempty"`
+	Command     string              `json:"command,omitempty"`
+	Tabs        []string            `json:"tabs,omitempty"`
+	Observation *Observation        `json:"observation,omitempty"`
+	Value       json.RawMessage     `json:"value,omitempty"`
+	Screenshot  *ScreenshotArtifact `json:"screenshot,omitempty"`
+	Receipt     ExternalReceipt     `json:"receipt"`
+}
+
+type Options struct {
+	MaxTabs      int
+	ArtifactRoot string
+	ValidateURL  func(context.Context, string) (string, error)
+}
+
+// ValidatePublicURL rejects credentials, non-HTTP schemes, and destinations
+// that currently resolve outside the public Internet. RodDriver repeats this
+// policy at dial time for every top-level and subresource request.
+func ValidatePublicURL(ctx context.Context, raw string) (string, error) {
+	ctx = nonNilContext(ctx)
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", errors.New("browser URL is required")
+	}
+	if utf8.RuneCountInString(raw) > maxBrowserURLRunes {
+		return "", fmt.Errorf("browser URL exceeds %d characters", maxBrowserURLRunes)
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return "", fmt.Errorf("parse browser URL: %w", err)
+	}
+	parsed.Scheme = strings.ToLower(parsed.Scheme)
+	if parsed.Scheme != "http" && parsed.Scheme != "https" {
+		return "", errors.New("browser URL must use http or https")
+	}
+	if parsed.Hostname() == "" {
+		return "", errors.New("browser URL must include a host")
+	}
+	if parsed.User != nil {
+		return "", errors.New("browser URL must not include user credentials")
+	}
+	if err := publicnet.ValidateHost(ctx, parsed.Hostname()); err != nil {
+		return "", fmt.Errorf("validate browser destination: %w", err)
+	}
+	return parsed.String(), nil
+}
+
+func newPublicHTTPClient() *http.Client { return publicnet.NewHTTPClient() }
+
 type tabState struct {
 	page      Page
 	artifacts []string
 }
 
-// Session serializes operations over named tabs. Tool descriptors also mark
-// browser calls session-exclusive, but this lock keeps direct callers and
-// future hosts safe without relying on one scheduler implementation.
+// Session serializes operations over named tabs.
 type Session struct {
 	mu            sync.Mutex
 	driver        Driver
@@ -53,17 +214,13 @@ type Session struct {
 	shutdownErr   error
 }
 
-// NewSession validates the driver with setupCtx but does not retain that
-// Context as a second cleanup owner. The creator must call Shutdown and handle
-// its result.
+// NewSession validates the driver with setupCtx without retaining it as a
+// cleanup owner; the caller must invoke Shutdown and observe its result.
 func NewSession(setupCtx context.Context, driver Driver, options Options) (*Session, error) {
 	if driver == nil {
 		return nil, errors.New("browser driver is required")
 	}
-	if setupCtx == nil {
-		setupCtx = context.Background()
-	}
-	if err := driver.Available(setupCtx); err != nil {
+	if err := driver.Available(nonNilContext(setupCtx)); err != nil {
 		return nil, err
 	}
 	maxTabs := options.MaxTabs
@@ -77,43 +234,41 @@ func NewSession(setupCtx context.Context, driver Driver, options Options) (*Sess
 	if validateURL == nil {
 		validateURL = ValidatePublicURL
 	}
-	session := &Session{
+	return &Session{
 		driver: driver, tabs: make(map[string]*tabState), maxTabs: maxTabs,
 		artifactRoot: strings.TrimSpace(options.ArtifactRoot), validateURL: validateURL,
-	}
-	return session, nil
+	}, nil
 }
 
-func (session *Session) Open(ctx context.Context, request OpenRequest) (Result, error) {
+func (s *Session) Open(ctx context.Context, req OpenRequest) (Result, error) {
 	if err := contextError(ctx); err != nil {
 		return Result{}, err
 	}
-	tab, err := normalizeTabName(request.Tab)
+	tab, err := normalizeTabName(req.Tab)
 	if err != nil {
 		return Result{}, err
 	}
-	urlValue := strings.TrimSpace(request.URL)
+	urlValue := strings.TrimSpace(req.URL)
 	if urlValue != "" {
-		urlValue, err = session.validateURL(ctx, urlValue)
-		if err != nil {
+		if urlValue, err = s.validateURL(ctx, urlValue); err != nil {
 			return Result{}, err
 		}
 	}
 
-	session.mu.Lock()
-	defer session.mu.Unlock()
-	if err := session.ensureOpen(); err != nil {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ensureOpen(); err != nil {
 		return Result{}, err
 	}
-	state := session.tabs[tab]
+	state := s.tabs[tab]
 	created := state == nil
 	if created {
-		if len(session.tabs) >= session.maxTabs {
-			return Result{}, fmt.Errorf("browser session may keep at most %d named tabs", session.maxTabs)
+		if len(s.tabs) >= s.maxTabs {
+			return Result{}, fmt.Errorf("browser session may keep at most %d named tabs", s.maxTabs)
 		}
-		page, pageErr := session.driver.NewPage(ctx)
-		if pageErr != nil {
-			return Result{}, fmt.Errorf("create browser tab %q: %w", tab, pageErr)
+		page, err := s.driver.NewPage(ctx)
+		if err != nil {
+			return Result{}, fmt.Errorf("create browser tab %q: %w", tab, err)
 		}
 		state = &tabState{page: page}
 	}
@@ -126,143 +281,138 @@ func (session *Session) Open(ctx context.Context, request OpenRequest) (Result, 
 		}
 	}
 	if created {
-		session.tabs[tab] = state
+		s.tabs[tab] = state
 	}
-	observation, err := session.observe(ctx, state)
+	obs, err := s.observe(ctx, state)
 	if err != nil {
-		observeErr := fmt.Errorf("observe browser tab %q: %w", tab, err)
+		obsErr := fmt.Errorf("observe browser tab %q: %w", tab, err)
 		if created {
-			delete(session.tabs, tab)
+			delete(s.tabs, tab)
 			if closeErr := state.page.Close(context.Background()); closeErr != nil {
-				observeErr = errors.Join(observeErr, fmt.Errorf("close failed browser tab %q: %w", tab, closeErr))
+				obsErr = errors.Join(obsErr, fmt.Errorf("close failed browser tab %q: %w", tab, closeErr))
 			}
 		}
-		return Result{}, observeErr
+		return Result{}, obsErr
 	}
-	return session.result("open", tab, "", &observation, nil, nil), nil
+	return s.result("open", tab, "", &obs, nil, nil), nil
 }
 
-func (session *Session) Run(ctx context.Context, request RunRequest) (Result, error) {
+func (s *Session) Run(ctx context.Context, req RunRequest) (Result, error) {
 	if err := contextError(ctx); err != nil {
 		return Result{}, err
 	}
-	tab, err := normalizeTabName(request.Tab)
+	tab, err := normalizeTabName(req.Tab)
 	if err != nil {
 		return Result{}, err
 	}
-	command := strings.ToLower(strings.TrimSpace(request.Command))
-	if request.TimeoutSeconds != 0 && command != CommandWait {
+	cmd := strings.ToLower(strings.TrimSpace(req.Command))
+	if req.TimeoutSeconds != 0 && cmd != CommandWait {
 		return Result{}, errors.New("browser timeout_seconds is supported only by wait")
 	}
 
-	session.mu.Lock()
-	defer session.mu.Unlock()
-	if err := session.ensureOpen(); err != nil {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ensureOpen(); err != nil {
 		return Result{}, err
 	}
-	state := session.tabs[tab]
+	state := s.tabs[tab]
 	if state == nil {
 		return Result{}, fmt.Errorf("browser tab %q is not open", tab)
 	}
 
 	var value json.RawMessage
 	var artifact *ScreenshotArtifact
-	switch command {
+	switch cmd {
 	case CommandObserve:
 	case CommandGoto:
-		target, validateErr := session.validateURL(ctx, request.URL)
-		if validateErr != nil {
-			return Result{}, validateErr
+		target, err := s.validateURL(ctx, req.URL)
+		if err != nil {
+			return Result{}, err
 		}
 		if err := state.page.Navigate(ctx, target); err != nil {
 			return Result{}, fmt.Errorf("navigate browser tab %q: %w", tab, err)
 		}
 	case CommandWait:
-		selector := strings.TrimSpace(request.Selector)
-		if utf8.RuneCountInString(selector) > maxSelectorRunes {
-			return Result{}, fmt.Errorf("browser selector exceeds %d characters", maxSelectorRunes)
+		sel, err := boundedOptional("selector", req.Selector, maxSelectorRunes)
+		if err != nil {
+			return Result{}, err
 		}
-		text := strings.TrimSpace(request.Text)
-		if utf8.RuneCountInString(text) > maxWaitTextRunes {
-			return Result{}, fmt.Errorf("browser wait text exceeds %d characters", maxWaitTextRunes)
+		text, err := boundedOptional("wait text", req.Text, maxWaitTextRunes)
+		if err != nil {
+			return Result{}, err
 		}
-		if selector == "" && text == "" {
+		if sel == "" && text == "" {
 			return Result{}, errors.New("browser wait requires selector or text")
 		}
-		if request.TimeoutSeconds < 0 {
+		if req.TimeoutSeconds < 0 {
 			return Result{}, errors.New("browser wait timeout_seconds cannot be negative")
 		}
-		if int64(request.TimeoutSeconds) > math.MaxInt64/int64(time.Second) {
+		if int64(req.TimeoutSeconds) > math.MaxInt64/int64(time.Second) {
 			return Result{}, errors.New("browser wait timeout_seconds is too large")
 		}
-		waitCtx := ctx
-		if waitCtx == nil {
-			waitCtx = context.Background()
+		waitCtx, cancel := nonNilContext(ctx), func() {}
+		if req.TimeoutSeconds > 0 {
+			waitCtx, cancel = context.WithTimeout(waitCtx, time.Duration(req.TimeoutSeconds)*time.Second)
 		}
-		cancel := func() {}
-		if request.TimeoutSeconds > 0 {
-			waitCtx, cancel = context.WithTimeout(waitCtx, time.Duration(request.TimeoutSeconds)*time.Second)
-		}
-		waitErr := state.page.Wait(waitCtx, WaitCondition{Selector: selector, Text: text})
+		waitErr := state.page.Wait(waitCtx, WaitCondition{Selector: sel, Text: text})
 		cancel()
 		if waitErr != nil {
 			return Result{}, fmt.Errorf("wait in browser tab %q: %w", tab, waitErr)
 		}
 	case CommandClick:
-		selector, validateErr := boundedRequired("selector", request.Selector, maxSelectorRunes)
-		if validateErr != nil {
-			return Result{}, validateErr
+		sel, err := boundedRequired("selector", req.Selector, maxSelectorRunes)
+		if err != nil {
+			return Result{}, err
 		}
-		if err := state.page.Click(ctx, selector); err != nil {
-			return Result{}, fmt.Errorf("click %q in browser tab %q: %w", selector, tab, err)
+		if err := state.page.Click(ctx, sel); err != nil {
+			return Result{}, fmt.Errorf("click %q in browser tab %q: %w", sel, tab, err)
 		}
 	case CommandFill, CommandType:
-		selector, validateErr := boundedRequired("selector", request.Selector, maxSelectorRunes)
-		if validateErr != nil {
-			return Result{}, validateErr
+		sel, err := boundedRequired("selector", req.Selector, maxSelectorRunes)
+		if err != nil {
+			return Result{}, err
 		}
-		if utf8.RuneCountInString(request.Text) > maxInputRunes {
+		if utf8.RuneCountInString(req.Text) > maxInputRunes {
 			return Result{}, fmt.Errorf("browser text exceeds %d characters", maxInputRunes)
 		}
-		if command == CommandFill {
-			err = state.page.Fill(ctx, selector, request.Text)
+		if cmd == CommandFill {
+			err = state.page.Fill(ctx, sel, req.Text)
 		} else {
-			err = state.page.Type(ctx, selector, request.Text)
+			err = state.page.Type(ctx, sel, req.Text)
 		}
 		if err != nil {
-			return Result{}, fmt.Errorf("%s %q in browser tab %q: %w", command, selector, tab, err)
+			return Result{}, fmt.Errorf("%s %q in browser tab %q: %w", cmd, sel, tab, err)
 		}
 	case CommandPress:
-		key, validateErr := boundedRequired("key", request.Key, 64)
-		if validateErr != nil {
-			return Result{}, validateErr
+		key, err := boundedRequired("key", req.Key, 64)
+		if err != nil {
+			return Result{}, err
 		}
-		selector := strings.TrimSpace(request.Selector)
-		if utf8.RuneCountInString(selector) > maxSelectorRunes {
-			return Result{}, fmt.Errorf("browser selector exceeds %d characters", maxSelectorRunes)
+		sel, err := boundedOptional("selector", req.Selector, maxSelectorRunes)
+		if err != nil {
+			return Result{}, err
 		}
-		if err := state.page.Press(ctx, selector, key); err != nil {
+		if err := state.page.Press(ctx, sel, key); err != nil {
 			return Result{}, fmt.Errorf("press %q in browser tab %q: %w", key, tab, err)
 		}
 	case CommandSelect:
-		selector, validateErr := boundedRequired("selector", request.Selector, maxSelectorRunes)
-		if validateErr != nil {
-			return Result{}, validateErr
+		sel, err := boundedRequired("selector", req.Selector, maxSelectorRunes)
+		if err != nil {
+			return Result{}, err
 		}
-		values, validateErr := normalizeSelectValues(request.Values)
-		if validateErr != nil {
-			return Result{}, validateErr
+		values, err := normalizeSelectValues(req.Values)
+		if err != nil {
+			return Result{}, err
 		}
-		if err := state.page.Select(ctx, selector, values); err != nil {
+		if err := state.page.Select(ctx, sel, values); err != nil {
 			return Result{}, fmt.Errorf("select values in browser tab %q: %w", tab, err)
 		}
 	case CommandEvaluate:
-		expression, validateErr := boundedRequired("expression", request.Expression, maxExpressionRunes)
-		if validateErr != nil {
-			return Result{}, validateErr
-		}
-		value, err = state.page.Evaluate(ctx, expression)
+		expr, err := boundedRequired("expression", req.Expression, maxExpressionRunes)
 		if err != nil {
+			return Result{}, err
+		}
+		if value, err = state.page.Evaluate(ctx, expr); err != nil {
 			return Result{}, fmt.Errorf("evaluate in browser tab %q: %w", tab, err)
 		}
 		if !json.Valid(value) {
@@ -272,214 +422,207 @@ func (session *Session) Run(ctx context.Context, request RunRequest) (Result, er
 			return Result{}, fmt.Errorf("browser evaluation result exceeds %d bytes", maxEvaluateResultBytes)
 		}
 	case CommandScreenshot:
-		image, screenshotErr := state.page.Screenshot(ctx, request.FullPage)
-		if screenshotErr != nil {
-			return Result{}, fmt.Errorf("screenshot browser tab %q: %w", tab, screenshotErr)
-		}
-		artifact, err = session.writeScreenshot(tab, image)
+		img, err := state.page.Screenshot(ctx, req.FullPage)
 		if err != nil {
+			return Result{}, fmt.Errorf("screenshot browser tab %q: %w", tab, err)
+		}
+		if artifact, err = s.writeScreenshot(tab, img); err != nil {
 			return Result{}, err
 		}
 		state.artifacts = append(state.artifacts, artifact.Path)
 	default:
-		return Result{}, fmt.Errorf("unsupported browser command %q", command)
+		return Result{}, fmt.Errorf("unsupported browser command %q", cmd)
 	}
 
-	observation, err := session.observe(ctx, state)
+	obs, err := s.observe(ctx, state)
 	if err != nil {
-		return Result{}, fmt.Errorf("observe browser tab %q after %s: %w", tab, command, err)
+		return Result{}, fmt.Errorf("observe browser tab %q after %s: %w", tab, cmd, err)
 	}
-	return session.result("run", tab, command, &observation, value, artifact), nil
+	return s.result("run", tab, cmd, &obs, value, artifact), nil
 }
 
-func (session *Session) Close(ctx context.Context, request CloseRequest) (Result, error) {
+func (s *Session) Close(ctx context.Context, req CloseRequest) (Result, error) {
 	if err := contextError(ctx); err != nil {
 		return Result{}, err
 	}
-	session.mu.Lock()
-	defer session.mu.Unlock()
-	if err := session.ensureOpen(); err != nil {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ensureOpen(); err != nil {
 		return Result{}, err
 	}
-	if request.All {
-		if strings.TrimSpace(request.Tab) != "" {
+	if req.All {
+		if strings.TrimSpace(req.Tab) != "" {
 			return Result{}, errors.New("browser close accepts tab or all=true, not both")
 		}
-		if err := session.closeTabs(ctx); err != nil {
+		if err := s.closeTabs(ctx); err != nil {
 			return Result{}, err
 		}
-		return session.result("close", "", "", nil, nil, nil), nil
+		return s.result("close", "", "", nil, nil, nil), nil
 	}
-	tab, err := normalizeTabName(request.Tab)
+	tab, err := normalizeTabName(req.Tab)
 	if err != nil {
 		return Result{}, errors.New("browser close requires tab or all=true")
 	}
-	state := session.tabs[tab]
+	state := s.tabs[tab]
 	if state == nil {
 		return Result{}, fmt.Errorf("browser tab %q is not open", tab)
 	}
-	if err := session.closeTab(ctx, tab, state); err != nil {
+	if err := s.closeTab(ctx, tab, state); err != nil {
 		return Result{}, err
 	}
-	return session.result("close", tab, "", nil, nil, nil), nil
+	return s.result("close", tab, "", nil, nil, nil), nil
 }
 
 // Shutdown closes every page, removes generated artifacts, and releases the
-// isolated browser process. It is idempotent, but ownership is explicit: the
-// caller that created the Session must invoke Shutdown and observe its error.
-// In the Agent host that owner is InvocationResource. Keeping cancellation and
-// cleanup separate prevents a cancellation watcher from winning the shutdown
-// race and hiding the real cleanup error from the invocation finisher.
-func (session *Session) Shutdown(ctx context.Context) error {
-	if session == nil {
+// isolated browser process. Idempotent; ownership belongs to the Session creator.
+func (s *Session) Shutdown(ctx context.Context) error {
+	if s == nil {
 		return nil
 	}
-	session.mu.Lock()
-	defer session.mu.Unlock()
-	if session.shutdown {
-		return session.shutdownErr
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.shutdown {
+		return s.shutdownErr
 	}
-	session.shutdown = true
-	closeErr := session.closeTabs(ctx)
-	driverErr := session.driver.Close(ctx)
+	s.shutdown = true
 	var artifactErr error
-	if session.artifactOwned && session.artifactRoot != "" {
-		artifactErr = os.RemoveAll(session.artifactRoot)
+	if s.artifactOwned && s.artifactRoot != "" {
+		artifactErr = os.RemoveAll(s.artifactRoot)
 	}
-	session.shutdownErr = errors.Join(closeErr, driverErr, artifactErr)
-	return session.shutdownErr
+	s.shutdownErr = errors.Join(s.closeTabs(ctx), s.driver.Close(ctx), artifactErr)
+	return s.shutdownErr
 }
 
-func (session *Session) ensureOpen() error {
-	if session == nil || session.driver == nil {
+func (s *Session) ensureOpen() error {
+	if s == nil || s.driver == nil {
 		return errors.New("browser session is not configured")
 	}
-	if session.shutdown {
+	if s.shutdown {
 		return errors.New("browser session is closed")
 	}
 	return nil
 }
 
-func (session *Session) observe(ctx context.Context, state *tabState) (Observation, error) {
+func (s *Session) observe(ctx context.Context, state *tabState) (Observation, error) {
 	if state == nil || state.page == nil {
 		return Observation{}, errors.New("browser page is not configured")
 	}
-	observation, err := state.page.Observe(ctx)
+	obs, err := state.page.Observe(ctx)
 	if err != nil {
 		return Observation{}, err
 	}
-	currentURL := strings.TrimSpace(observation.URL)
-	if currentURL != "" && currentURL != "about:blank" {
-		normalized, validateErr := session.validateURL(ctx, currentURL)
-		if validateErr != nil {
-			return Observation{}, fmt.Errorf("browser page left the admitted HTTP(S) boundary: %w", validateErr)
+	if current := strings.TrimSpace(obs.URL); current != "" && current != "about:blank" {
+		normalized, err := s.validateURL(ctx, current)
+		if err != nil {
+			return Observation{}, fmt.Errorf("browser page left the admitted HTTP(S) boundary: %w", err)
 		}
-		observation.URL = normalized
+		obs.URL = normalized
 	}
-	return boundedObservation(observation), nil
+	return boundedObservation(obs), nil
 }
 
-func (session *Session) result(action, tab, command string, observation *Observation, value json.RawMessage, artifact *ScreenshotArtifact) Result {
-	tabs := make([]string, 0, len(session.tabs))
-	for name := range session.tabs {
+func (s *Session) result(action, tab, command string, obs *Observation, value json.RawMessage, artifact *ScreenshotArtifact) Result {
+	tabs := make([]string, 0, len(s.tabs))
+	for name := range s.tabs {
 		tabs = append(tabs, name)
 	}
 	sort.Strings(tabs)
 	target := tab
 	if artifact != nil && strings.TrimSpace(artifact.Path) != "" {
 		target = artifact.Path
-	} else if observation != nil && strings.TrimSpace(observation.URL) != "" {
-		target = observation.URL
+	} else if obs != nil && strings.TrimSpace(obs.URL) != "" {
+		target = obs.URL
+	}
+	op := strings.TrimSpace(command)
+	if op == "" {
+		op = strings.TrimSpace(action)
 	}
 	return Result{
 		Schema: "browser.result.v1", Status: "completed", Action: action,
-		Tab: tab, Command: command, Tabs: tabs, Observation: observation,
-		Value: value, Screenshot: artifact,
+		Tab: tab, Command: command, Tabs: tabs, Observation: obs, Value: value, Screenshot: artifact,
 		Receipt: ExternalReceipt{
 			Schema: "external_effect.receipt.v1", Boundary: "browser",
-			Operation: firstNonEmpty(command, action), Target: target, Status: "completed",
+			Operation: op, Target: target, Status: "completed",
 		},
 	}
 }
 
-func (session *Session) closeTabs(ctx context.Context) error {
-	names := make([]string, 0, len(session.tabs))
-	for name := range session.tabs {
+func (s *Session) closeTabs(ctx context.Context) error {
+	names := make([]string, 0, len(s.tabs))
+	for name := range s.tabs {
 		names = append(names, name)
 	}
 	sort.Strings(names)
-	var closeErrors []error
+	var errs []error
 	for _, name := range names {
-		if err := session.closeTab(ctx, name, session.tabs[name]); err != nil {
-			closeErrors = append(closeErrors, err)
+		if err := s.closeTab(ctx, name, s.tabs[name]); err != nil {
+			errs = append(errs, err)
 		}
 	}
-	return errors.Join(closeErrors...)
+	return errors.Join(errs...)
 }
 
-func (session *Session) closeTab(ctx context.Context, name string, state *tabState) error {
-	delete(session.tabs, name)
-	var closeErrors []error
-	if state != nil && state.page != nil {
+func (s *Session) closeTab(ctx context.Context, name string, state *tabState) error {
+	delete(s.tabs, name)
+	if state == nil {
+		return nil
+	}
+	var errs []error
+	if state.page != nil {
 		if err := state.page.Close(ctx); err != nil {
-			closeErrors = append(closeErrors, fmt.Errorf("close browser tab %q: %w", name, err))
+			errs = append(errs, fmt.Errorf("close browser tab %q: %w", name, err))
 		}
 	}
-	if state != nil {
-		for _, artifact := range state.artifacts {
-			if err := os.Remove(artifact); err != nil && !errors.Is(err, os.ErrNotExist) {
-				closeErrors = append(closeErrors, fmt.Errorf("remove browser artifact: %w", err))
-			}
+	for _, artifact := range state.artifacts {
+		if err := os.Remove(artifact); err != nil && !errors.Is(err, os.ErrNotExist) {
+			errs = append(errs, fmt.Errorf("remove browser artifact: %w", err))
 		}
 	}
-	return errors.Join(closeErrors...)
+	return errors.Join(errs...)
 }
 
-func (session *Session) writeScreenshot(tab string, content []byte) (*ScreenshotArtifact, error) {
+func (s *Session) writeScreenshot(tab string, content []byte) (*ScreenshotArtifact, error) {
 	if len(content) == 0 {
 		return nil, errors.New("browser returned an empty screenshot")
 	}
 	if len(content) > maxScreenshotBytes {
 		return nil, fmt.Errorf("browser screenshot exceeds %d bytes", maxScreenshotBytes)
 	}
-	root := session.artifactRoot
-	if root == "" {
+	if s.artifactRoot == "" {
 		created, err := os.MkdirTemp("", "denova-browser-artifacts-")
 		if err != nil {
 			return nil, fmt.Errorf("create browser artifact directory: %w", err)
 		}
-		root = created
-		session.artifactRoot = root
-		session.artifactOwned = true
-	} else if err := os.MkdirAll(root, 0o700); err != nil {
+		s.artifactRoot, s.artifactOwned = created, true
+	} else if err := os.MkdirAll(s.artifactRoot, 0o700); err != nil {
 		return nil, fmt.Errorf("create browser artifact directory: %w", err)
 	}
-	file, err := os.CreateTemp(root, tab+"-*.png")
+	file, err := os.CreateTemp(s.artifactRoot, tab+"-*.png")
 	if err != nil {
 		return nil, fmt.Errorf("create browser screenshot: %w", err)
 	}
 	path := file.Name()
-	defer func() { _ = file.Close() }()
-	if err := file.Chmod(0o600); err != nil {
+	cleanup := func(msg string, err error) (*ScreenshotArtifact, error) {
+		_ = file.Close()
 		_ = os.Remove(path)
-		return nil, fmt.Errorf("protect browser screenshot: %w", err)
+		return nil, fmt.Errorf("%s: %w", msg, err)
+	}
+	if err := file.Chmod(0o600); err != nil {
+		return cleanup("protect browser screenshot", err)
 	}
 	if _, err := file.Write(content); err != nil {
-		_ = os.Remove(path)
-		return nil, fmt.Errorf("write browser screenshot: %w", err)
+		return cleanup("write browser screenshot", err)
 	}
 	if err := file.Close(); err != nil {
-		_ = os.Remove(path)
-		return nil, fmt.Errorf("close browser screenshot: %w", err)
+		return cleanup("close browser screenshot", err)
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return cleanup("resolve browser screenshot path", err)
 	}
 	digest := sha256.Sum256(content)
-	absolute, err := filepath.Abs(path)
-	if err != nil {
-		_ = os.Remove(path)
-		return nil, fmt.Errorf("resolve browser screenshot path: %w", err)
-	}
 	return &ScreenshotArtifact{
-		Path: absolute, MIMEType: "image/png", Bytes: len(content), SHA256: hex.EncodeToString(digest[:]),
+		Path: abs, MIMEType: "image/png", Bytes: len(content), SHA256: hex.EncodeToString(digest[:]),
 	}, nil
 }
 
@@ -491,21 +634,29 @@ func normalizeTabName(value string) (string, error) {
 	if utf8.RuneCountInString(value) > maxTabNameRunes {
 		return "", fmt.Errorf("browser tab name exceeds %d characters", maxTabNameRunes)
 	}
-	for _, character := range value {
-		if !unicode.IsLetter(character) && !unicode.IsDigit(character) && character != '-' && character != '_' && character != '.' {
+	for _, r := range value {
+		if !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '-' && r != '_' && r != '.' {
 			return "", errors.New("browser tab name may contain only letters, numbers, '-', '_', and '.'")
 		}
 	}
 	return value, nil
 }
 
-func boundedRequired(field, value string, maximum int) (string, error) {
+func boundedOptional(field, value string, maximum int) (string, error) {
 	value = strings.TrimSpace(value)
-	if value == "" {
-		return "", fmt.Errorf("browser %s is required", field)
-	}
 	if utf8.RuneCountInString(value) > maximum {
 		return "", fmt.Errorf("browser %s exceeds %d characters", field, maximum)
+	}
+	return value, nil
+}
+
+func boundedRequired(field, value string, maximum int) (string, error) {
+	value, err := boundedOptional(field, value, maximum)
+	if err != nil {
+		return "", err
+	}
+	if value == "" {
+		return "", fmt.Errorf("browser %s is required", field)
 	}
 	return value, nil
 }
@@ -514,41 +665,38 @@ func normalizeSelectValues(values []string) ([]string, error) {
 	if len(values) == 0 {
 		return nil, errors.New("browser select requires at least one value")
 	}
-	result := make([]string, 0, len(values))
-	seen := make(map[string]struct{}, len(values))
-	for _, value := range values {
-		value = strings.TrimSpace(value)
-		if value == "" {
+	out, seen := make([]string, 0, len(values)), make(map[string]struct{}, len(values))
+	for _, raw := range values {
+		v := strings.TrimSpace(raw)
+		if v == "" {
 			return nil, errors.New("browser select values must not be empty")
 		}
-		if utf8.RuneCountInString(value) > 4096 {
+		if utf8.RuneCountInString(v) > 4096 {
 			return nil, errors.New("browser select value exceeds 4096 characters")
 		}
-		if _, duplicate := seen[value]; duplicate {
-			continue
+		if _, dup := seen[v]; !dup {
+			seen[v] = struct{}{}
+			out = append(out, v)
 		}
-		seen[value] = struct{}{}
-		result = append(result, value)
 	}
-	return result, nil
+	return out, nil
 }
 
-func boundedObservation(observation Observation) Observation {
-	observation.URL, observation.Truncated = truncateRunes(observation.URL, 4096, observation.Truncated)
-	observation.Title, observation.Truncated = truncateRunes(observation.Title, 1000, observation.Truncated)
-	observation.Text, observation.Truncated = truncateRunes(observation.Text, maxObservationTextRunes, observation.Truncated)
-	if len(observation.Elements) > maxObservedElements {
-		observation.Elements = observation.Elements[:maxObservedElements]
-		observation.Truncated = true
+func boundedObservation(obs Observation) Observation {
+	obs.URL, obs.Truncated = truncateRunes(obs.URL, 4096, obs.Truncated)
+	obs.Title, obs.Truncated = truncateRunes(obs.Title, 1000, obs.Truncated)
+	obs.Text, obs.Truncated = truncateRunes(obs.Text, maxObservationTextRunes, obs.Truncated)
+	if len(obs.Elements) > maxObservedElements {
+		obs.Elements, obs.Truncated = obs.Elements[:maxObservedElements], true
 	}
-	for index := range observation.Elements {
-		element := &observation.Elements[index]
-		element.Ref, observation.Truncated = truncateRunes(element.Ref, 64, observation.Truncated)
-		element.Role, observation.Truncated = truncateRunes(element.Role, 128, observation.Truncated)
-		element.Name, observation.Truncated = truncateRunes(element.Name, maxElementNameRunes, observation.Truncated)
-		element.Selector, observation.Truncated = truncateRunes(element.Selector, maxSelectorRunes, observation.Truncated)
+	for i := range obs.Elements {
+		el := &obs.Elements[i]
+		el.Ref, obs.Truncated = truncateRunes(el.Ref, 64, obs.Truncated)
+		el.Role, obs.Truncated = truncateRunes(el.Role, 128, obs.Truncated)
+		el.Name, obs.Truncated = truncateRunes(el.Name, maxElementNameRunes, obs.Truncated)
+		el.Selector, obs.Truncated = truncateRunes(el.Selector, maxSelectorRunes, obs.Truncated)
 	}
-	return observation
+	return obs
 }
 
 func truncateRunes(value string, maximum int, already bool) (string, bool) {
@@ -564,13 +712,4 @@ func contextError(ctx context.Context) error {
 		return nil
 	}
 	return ctx.Err()
-}
-
-func firstNonEmpty(values ...string) string {
-	for _, value := range values {
-		if strings.TrimSpace(value) != "" {
-			return strings.TrimSpace(value)
-		}
-	}
-	return ""
 }

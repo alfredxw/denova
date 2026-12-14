@@ -5,13 +5,19 @@ package platform
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 
 	"denova/config"
+	"denova/internal/agents/modelio"
 	agentrun "denova/internal/agents/run"
 	apptask "denova/internal/app/task"
 	booklore "denova/internal/book/lore"
 	"denova/internal/interactive"
 	"denova/internal/project"
+	agentmodel "github.com/alfredxw/denova/agent/model"
+	agentschema "github.com/alfredxw/denova/agent/schema"
 )
 
 // Lease pins a foreground workspace until Release. ProjectLease additionally
@@ -20,6 +26,7 @@ type Lease interface {
 	Context() context.Context
 	Release()
 }
+
 type ProjectLease interface {
 	Lease
 	Layout() project.Layout
@@ -43,7 +50,6 @@ type StoryActivity struct {
 }
 
 // StartRequest contains only the native input required by extension commands.
-// The host retains native admission, command identity and runtime dispatch.
 type StartRequest struct {
 	CommandID, StoryID, BranchID, Message, ResumeInterruptionID, RegenerateFromTurnID, Locale string
 	InputVisibility                                                                           agentrun.InputVisibility
@@ -66,7 +72,6 @@ type Opening interface {
 
 // StoryHost is the native boundary. Mutations require an AcquireStory lease;
 // OpenStoryStore supports inactive Projects without changing foreground state.
-// WithStoryOpening must reject active tasks and serialize against native starts.
 type StoryHost interface {
 	AcquireStory(context.Context, string) (Lease, error)
 	OpenStoryStore(context.Context, string) (*StoryStore, error)
@@ -110,3 +115,36 @@ func NewStories(host StoryHost) *Stories { return &Stories{host: host} }
 type Resources struct{ host ResourceHost }
 
 func NewResources(host ResourceHost) *Resources { return &Resources{host: host} }
+
+// Models resolves extension model profiles using a detached native config snapshot.
+type Models struct {
+	host interface{ ModelConfigSnapshot() config.Config }
+}
+
+func NewModels(host interface{ ModelConfigSnapshot() config.Config }) *Models {
+	return &Models{host: host}
+}
+
+func (resolver Models) Resolve(ctx context.Context, profileID string) (agentmodel.BaseChatModel, agentschema.CapabilityIdentity, error) {
+	cfg := resolver.host.ModelConfigSnapshot()
+	if err := config.ApplyAgentModelSelection(&cfg, "general", profileID, ""); err != nil {
+		return nil, agentschema.CapabilityIdentity{}, err
+	}
+	resolved := config.ResolveAgentModel(&cfg, "general")
+	modelConfig, err := modelio.ConfigFromResolved(resolved)
+	if err != nil {
+		return nil, agentschema.CapabilityIdentity{}, err
+	}
+	model, err := modelio.NewChatModel(ctx, modelConfig)
+	if err != nil {
+		return nil, agentschema.CapabilityIdentity{}, err
+	}
+	// Credential rotation does not change Session behavior; model changes do.
+	resolved.APIKey, resolved.Headers = "", nil
+	encoded, err := json.Marshal(resolved)
+	if err != nil {
+		return nil, agentschema.CapabilityIdentity{}, err
+	}
+	digest := sha256.Sum256(encoded)
+	return model, agentschema.CapabilityIdentity{Kind: "denova.platform.model", Version: 1, ConfigHash: hex.EncodeToString(digest[:])}, nil
+}

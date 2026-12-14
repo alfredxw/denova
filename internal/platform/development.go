@@ -3,6 +3,7 @@ package platform
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"os"
@@ -15,11 +16,11 @@ import (
 	"github.com/google/uuid"
 )
 
-func validateDevelopmentPath(path string) error {
-	if path == "." {
+func validateDevelopmentPath(p string) error {
+	if p == "." {
 		return nil
 	}
-	return portablepath.Validate(path)
+	return portablepath.Validate(p)
 }
 
 func checkDevelopmentLocation(root, relative string) error {
@@ -30,18 +31,20 @@ func checkDevelopmentLocation(root, relative string) error {
 }
 
 type Development struct {
-	// Imported provenance records the base checkout; local edits and builds are
-	// identified by the resulting candidate digest, not by the upstream commit.
-	Source    *GitHubSource `json:"source,omitempty"`
-	ID        string        `json:"developmentId"`
-	Kind      Kind          `json:"kind"`
-	ProjectID string        `json:"projectId"`
-	// A dot denotes the Project root; other values are portable subdirectories.
-	RelativePath string `json:"relativePath"`
+	Source       *GitHubSource `json:"source,omitempty"`
+	ID           string        `json:"developmentId"`
+	Kind         Kind          `json:"kind"`
+	ProjectID    string        `json:"projectId"`
+	RelativePath string        `json:"relativePath"`
 }
 
-// CreateDevelopment initializes one neutral source scaffold per product kind.
-// Concrete example applications are reference source, never initialization modes.
+type DevelopmentSource struct {
+	Development
+	ProjectName string    `json:"projectName"`
+	Manifest    *Manifest `json:"manifest,omitempty"`
+	MessageKey  string    `json:"messageKey,omitempty"`
+}
+
 type CreateDevelopment struct {
 	Kind         Kind          `json:"kind"`
 	ProjectID    string        `json:"projectId"`
@@ -62,13 +65,10 @@ func (m *Manager) Developments() ([]Development, error) {
 			return nil, err
 		}
 		var linked []Development
-		err = readJSON(filepath.Join(layout.StoreRoot, "development.json"), &linked)
-		if err != nil && !os.IsNotExist(err) {
+		if err := readJSON(filepath.Join(layout.StoreRoot, "development.json"), &linked); err != nil && !os.IsNotExist(err) {
 			return nil, err
 		}
 		items = append(items, linked...)
-		// A Project-root manifest is its own development binding. No second
-		// project registry or explicit import step is needed for opened source.
 		if !slices.ContainsFunc(linked, func(item Development) bool { return item.RelativePath == "." }) {
 			if kind, err := DetectKind(layout.ContentRoot); err == nil {
 				items = append(items, Development{ID: record.ID, Kind: kind, ProjectID: record.ID, RelativePath: "."})
@@ -78,22 +78,73 @@ func (m *Manager) Developments() ([]Development, error) {
 	return items, nil
 }
 
+func (m *Manager) DevelopmentSources() ([]DevelopmentSource, error) {
+	items, err := m.Developments()
+	if err != nil {
+		return nil, err
+	}
+	result := make([]DevelopmentSource, 0, len(items))
+	for _, item := range items {
+		source := DevelopmentSource{Development: item}
+		record, layout, err := m.registry.Resolve(item.ProjectID, true)
+		if err == nil {
+			source.ProjectName = record.Name
+			err = validateDevelopmentPath(item.RelativePath)
+		}
+		if err == nil {
+			source.Manifest, err = readSourceManifest(filepath.Join(layout.ContentRoot, filepath.FromSlash(item.RelativePath)), item.Kind)
+		}
+		if err != nil {
+			source.MessageKey = "platform.sourceInvalid"
+			slog.Warn("platform_source_read_failed", "project", item.ProjectID, "source", item.RelativePath, "error", err)
+		}
+		result = append(result, source)
+	}
+	return result, nil
+}
+
+func readSourceManifest(directory string, kind Kind) (*Manifest, error) {
+	root, err := os.OpenRoot(directory)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	file, err := root.Open(kind.manifestFile())
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, MaxDefinitionBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > MaxDefinitionBytes {
+		return nil, failure("LIMIT_EXCEEDED", "Source manifest exceeds the definition size limit")
+	}
+	var manifest Manifest
+	if err := decodeJSON(data, &manifest); err != nil {
+		return nil, err
+	}
+	return &manifest, nil
+}
+
 func (m *Manager) Development(id string) (Development, string, error) {
 	items, err := m.Developments()
 	if err != nil {
 		return Development{}, "", err
 	}
 	for _, item := range items {
-		if item.ID == id {
-			_, layout, err := m.registry.Resolve(item.ProjectID, true)
-			if err != nil {
-				return Development{}, "", err
-			}
-			if err := validateDevelopmentPath(item.RelativePath); err != nil {
-				return Development{}, "", err
-			}
-			return item, filepath.Join(layout.ContentRoot, filepath.FromSlash(item.RelativePath)), nil
+		if item.ID != id {
+			continue
 		}
+		_, layout, err := m.registry.Resolve(item.ProjectID, true)
+		if err != nil {
+			return Development{}, "", err
+		}
+		if err := validateDevelopmentPath(item.RelativePath); err != nil {
+			return Development{}, "", err
+		}
+		return item, filepath.Join(layout.ContentRoot, filepath.FromSlash(item.RelativePath)), nil
 	}
 	return Development{}, "", failure("NOT_FOUND", "Development binding is unavailable")
 }
@@ -127,9 +178,9 @@ func (m *Manager) LinkDevelopment(kind Kind, projectID, relative string) (Develo
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	path := filepath.Join(layout.StoreRoot, "development.json")
+	p := filepath.Join(layout.StoreRoot, "development.json")
 	items := []Development{}
-	if err := readJSON(path, &items); err != nil && !os.IsNotExist(err) {
+	if err := readJSON(p, &items); err != nil && !os.IsNotExist(err) {
 		return Development{}, err
 	}
 	for _, item := range items {
@@ -142,7 +193,7 @@ func (m *Manager) LinkDevelopment(kind Kind, projectID, relative string) (Develo
 	}
 	item := Development{ID: uuid.NewString(), Kind: kind, ProjectID: projectID, RelativePath: relative}
 	items = append(items, item)
-	return item, writeJSON(path, items)
+	return item, writeJSON(p, items)
 }
 
 func (m *Manager) CreateDevelopment(request CreateDevelopment) (Development, error) {
@@ -185,36 +236,11 @@ func (m *Manager) CreateDevelopment(request CreateDevelopment) (Development, err
 	if len(entries) != 0 {
 		return Development{}, failure("DOCUMENT_CONFLICT", "Development directory must be empty")
 	}
-	starterRoot := "starters/" + string(request.Kind)
-	starterFiles := assets.Files()
-	err = fs.WalkDir(starterFiles, starterRoot, func(path string, entry fs.DirEntry, err error) error {
-		if err != nil {
+	writeNewFile := func(rel string, data []byte) error {
+		if err := directory.MkdirAll(filepath.ToSlash(filepath.Dir(rel)), 0o700); err != nil {
 			return err
 		}
-		if entry.IsDir() {
-			return nil
-		}
-		relative := strings.TrimPrefix(path, starterRoot+"/")
-		data, err := starterFiles.ReadFile(path)
-		if err != nil {
-			return err
-		}
-		if relative == request.Kind.manifestFile() {
-			var manifest Manifest
-			if err := decodeJSON(data, &manifest); err != nil {
-				return err
-			}
-			manifest.ID = request.ID
-			manifest.Name = request.Name
-			data, err = json.MarshalIndent(manifest, "", "  ")
-			if err != nil {
-				return err
-			}
-		}
-		if err := directory.MkdirAll(filepath.ToSlash(filepath.Dir(relative)), 0o700); err != nil {
-			return err
-		}
-		file, err := directory.OpenFile(relative, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		file, err := directory.OpenFile(rel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 		if err != nil {
 			return err
 		}
@@ -228,44 +254,53 @@ func (m *Manager) CreateDevelopment(request CreateDevelopment) (Development, err
 			return syncErr
 		}
 		return closeErr
+	}
+	starterRoot := "starters/" + string(request.Kind)
+	starterFiles := assets.Files()
+	err = fs.WalkDir(starterFiles, starterRoot, func(p string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			return err
+		}
+		rel := strings.TrimPrefix(p, starterRoot+"/")
+		data, err := starterFiles.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		if rel == request.Kind.manifestFile() {
+			var manifest Manifest
+			if err := decodeJSON(data, &manifest); err != nil {
+				return err
+			}
+			manifest.ID, manifest.Name = request.ID, request.Name
+			if data, err = json.MarshalIndent(manifest, "", "  "); err != nil {
+				return err
+			}
+		}
+		return writeNewFile(rel, data)
 	})
 	if err != nil {
 		return Development{}, err
 	}
-	sharedFiles := []string{"starters/DEVELOPMENT.md"}
-	switch request.Kind {
-	case Plugin:
-		sharedFiles = append(sharedFiles, "sdk/runtime.mjs", "sdk/client.mjs", "sdk/client.d.mts")
-	case Game:
-		sharedFiles = append(sharedFiles, "sdk/client.mjs", "sdk/client.d.mts")
+	shared := []string{"starters/DEVELOPMENT.md", "sdk/client.mjs", "sdk/client.d.mts"}
+	if request.Kind == Plugin {
+		shared = append(shared, "sdk/runtime.mjs")
 	}
-	for _, shared := range sharedFiles {
-		data, err := starterFiles.ReadFile(shared)
+	for _, s := range shared {
+		data, err := starterFiles.ReadFile(s)
 		if err != nil {
 			return Development{}, err
 		}
-		file, err := directory.OpenFile(filepath.Base(shared), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-		if err != nil {
+		if err := writeNewFile(filepath.Base(s), data); err != nil {
 			return Development{}, err
-		}
-		_, err = file.Write(data)
-		closeErr := file.Close()
-		if err != nil {
-			return Development{}, err
-		}
-		if closeErr != nil {
-			return Development{}, closeErr
 		}
 	}
-	development, err := m.LinkDevelopment(request.Kind, request.ProjectID, request.RelativePath)
+	dev, err := m.LinkDevelopment(request.Kind, request.ProjectID, request.RelativePath)
 	if err == nil {
 		slog.Info("platform_development_initialized", "kind", request.Kind, "project", request.ProjectID, "package", request.ID)
 	}
-	return development, err
+	return dev, err
 }
 
-// BuildRecipe is read-only. The UI displays and sends this recipe to the
-// existing visible Project terminal, whose cancellation and logs stay intact.
 func (m *Manager) BuildRecipe(id string) (*Command, string, error) {
 	item, directory, err := m.Development(id)
 	if err != nil {
@@ -290,13 +325,7 @@ func (m *Manager) CheckDevelopment(id string) (Candidate, error) {
 	if err != nil {
 		return Candidate{}, err
 	}
-	candidate, err := m.PreviewDirectory(item.Kind, directory)
-	if err != nil {
-		return Candidate{}, err
-	}
-	// Development provenance describes the imported checkout, not these locally
-	// edited bytes. Publishing must not establish an upstream update baseline.
-	return candidate, nil
+	return m.PreviewDirectory(item.Kind, directory)
 }
 
 func (m *Manager) Impact(kind Kind, id string) ([]string, error) {
@@ -305,14 +334,14 @@ func (m *Manager) Impact(kind Kind, id string) ([]string, error) {
 		return nil, err
 	}
 	affected := []string{}
-	for _, instance := range instances {
-		if kind == Game && instance.GameID == id || kind == Plugin && slices.ContainsFunc(instance.Dependencies, func(pin DependencyPin) bool { return pin.PluginID == id }) {
-			affected = append(affected, instance.Title)
+	for _, inst := range instances {
+		if kind == Game && inst.GameID == id || kind == Plugin && slices.ContainsFunc(inst.Dependencies, func(pin DependencyPin) bool { return pin.PluginID == id }) {
+			affected = append(affected, inst.Title)
 		}
 	}
-	for _, runtime := range m.RuntimeSnapshots() {
-		if runtime.Context.Source.Package == (PackageRef{Kind: kind, ID: id}) && runtime.Context.Scope.Kind != "game-instance" {
-			affected = append(affected, fmt.Sprintf("%s / %s", runtime.Context.Scope.ProjectID, runtime.Context.Scope.SessionID))
+	for _, rt := range m.RuntimeSnapshots() {
+		if rt.Context.Source.Package == (PackageRef{Kind: kind, ID: id}) && rt.Context.Scope.Kind != "game-instance" {
+			affected = append(affected, fmt.Sprintf("%s / %s", rt.Context.Scope.ProjectID, rt.Context.Scope.SessionID))
 		}
 	}
 	return affected, nil
