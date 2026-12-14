@@ -24,8 +24,6 @@ const (
 	ModelErrorInvalidRequest ModelErrorClass = "invalid_request"
 )
 
-// ModelErrorClassification is a transport-neutral provider failure contract.
-// Retry policy consumes this value instead of parsing human-readable errors.
 type ModelErrorClassification struct {
 	Class      ModelErrorClass `json:"class"`
 	StatusCode int             `json:"status_code,omitempty"`
@@ -42,12 +40,11 @@ func ClassifyModelError(err error) ModelErrorClassification {
 	if errors.Is(err, context.DeadlineExceeded) {
 		return ModelErrorClassification{Class: ModelErrorTimeout, Retryable: true}
 	}
-
 	var providerError *providers.APIError
 	if errors.As(err, &providerError) {
-		classification := classifyModelHTTPStatus(providerError.StatusCode)
-		classification.Retryable = providerError.Retryable()
-		return classification
+		c := classifyModelHTTPStatus(providerError.StatusCode)
+		c.Retryable = providerError.Retryable()
+		return c
 	}
 	var networkError net.Error
 	if errors.As(err, &networkError) {
@@ -58,49 +55,35 @@ func ClassifyModelError(err error) ModelErrorClassification {
 			return ModelErrorClassification{Class: ModelErrorUnavailable, Retryable: true}
 		}
 	}
-
-	// Some OpenAI-compatible providers still erase their structured error at an
-	// adapter boundary. Keep a deliberately narrow compatibility fallback; new
-	// providers should expose a typed status instead of adding broad substrings.
-	normalized := strings.ToLower(err.Error())
-	if strings.Contains(normalized, "qpm limit") || strings.Contains(normalized, "too many requests") {
+	if s := strings.ToLower(err.Error()); strings.Contains(s, "qpm limit") || strings.Contains(s, "too many requests") {
 		return ModelErrorClassification{Class: ModelErrorRateLimited, StatusCode: http.StatusTooManyRequests, Retryable: true}
 	}
 	return ModelErrorClassification{Class: ModelErrorUnknown}
 }
 
-// IsRetryable reports whether err is transient while the owning run remains
-// active. Cancellation always wins over provider retry policy.
 func IsRetryable(ctx context.Context, err error) bool {
-	if err == nil || (ctx != nil && ctx.Err() != nil) {
-		return false
-	}
-	return ClassifyModelError(err).Retryable
+	return err != nil && (ctx == nil || ctx.Err() == nil) && ClassifyModelError(err).Retryable
 }
 
 func classifyModelHTTPStatus(status int) ModelErrorClassification {
-	classification := ModelErrorClassification{StatusCode: status}
+	c := ModelErrorClassification{StatusCode: status}
 	switch {
 	case status == http.StatusRequestTimeout:
-		classification.Class = ModelErrorTimeout
-		classification.Retryable = true
+		c.Class, c.Retryable = ModelErrorTimeout, true
 	case status == http.StatusConflict:
-		classification.Class = ModelErrorConflict
-		classification.Retryable = true
+		c.Class, c.Retryable = ModelErrorConflict, true
 	case status == http.StatusTooManyRequests:
-		classification.Class = ModelErrorRateLimited
-		classification.Retryable = true
+		c.Class, c.Retryable = ModelErrorRateLimited, true
 	case status >= http.StatusInternalServerError:
-		classification.Class = ModelErrorUnavailable
-		classification.Retryable = true
+		c.Class, c.Retryable = ModelErrorUnavailable, true
 	case status == http.StatusUnauthorized || status == http.StatusForbidden:
-		classification.Class = ModelErrorAuthentication
+		c.Class = ModelErrorAuthentication
 	case status >= http.StatusBadRequest:
-		classification.Class = ModelErrorInvalidRequest
+		c.Class = ModelErrorInvalidRequest
 	default:
-		classification.Class = ModelErrorUnknown
+		c.Class = ModelErrorUnknown
 	}
-	return classification
+	return c
 }
 
 func (c ModelErrorClassification) String() string {

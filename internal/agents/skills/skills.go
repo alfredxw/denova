@@ -10,23 +10,262 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
+	"denova/config"
 	"denova/internal/localfs"
+	"denova/internal/portablepath"
 	"denova/internal/revisionfile"
+
 	"gopkg.in/yaml.v3"
 )
 
 const (
+	SkillFileName                   = "SKILL.md"
+	ScopeBuiltin              Scope = "builtin"
+	ScopeUser                 Scope = "user"
+	ScopeWorkspace            Scope = "workspace"
+	ScopeShared               Scope = "shared"
+	CategoryGeneral                 = "general"
+	CategoryWriting                 = "writing"
+	CategoryGame                    = "game"
+	CategoryImage                   = "image"
+	CategoryResearch                = "research"
+	CategoryConfiguration           = "configuration"
+	CapabilityWritingWorkflow       = "writing-workflow"
+
+	ContextModeFork            ContextMode = "fork"
+	ContextModeForkWithContext ContextMode = "fork_with_context"
+
 	librarySettingsFile        = ".denova-library.json"
 	defaultSkillReferenceLines = 2000
 )
 
+type Scope string
+type ContextMode string
+
+type FrontMatter struct {
+	Name         string      `yaml:"name"`
+	Description  string      `yaml:"description"`
+	Category     string      `yaml:"category"`
+	Capabilities []string    `yaml:"capabilities"`
+	Context      ContextMode `yaml:"context"`
+	Agent        string      `yaml:"agent"`
+	Model        string      `yaml:"model"`
+}
+
+func (f FrontMatter) HasCapability(capability string) bool {
+	capability = strings.TrimSpace(capability)
+	for _, c := range f.Capabilities {
+		if strings.TrimSpace(c) == capability {
+			return true
+		}
+	}
+	return false
+}
+
+type CreateMetadata struct {
+	Description, Category string
+	Agents, Capabilities  []string
+}
+
+type Skill struct {
+	FrontMatter
+	Content, BaseDirectory string
+}
+
+type ReferenceRead struct {
+	URI, Content         string
+	Offset, Limit, Total int
+}
+
+type Directory struct {
+	Scope          Scope  `json:"scope"`
+	Path           string `json:"path"`
+	Writable       bool   `json:"writable"`
+	settingsRoot   string
+	disabled       bool
+	disabledSkills map[string]bool
+}
+
+type ScopeInfo struct {
+	Scope    Scope  `json:"scope"`
+	Path     string `json:"path"`
+	Writable bool   `json:"writable"`
+}
+
+type SkillSummary struct {
+	Name         string   `json:"name"`
+	Description  string   `json:"description"`
+	Category     string   `json:"category"`
+	Capabilities []string `json:"capabilities,omitempty"`
+	Context      string   `json:"context,omitempty"`
+	Agent        string   `json:"agent,omitempty"`
+	Model        string   `json:"model,omitempty"`
+	Scope        Scope    `json:"scope"`
+	Path         string   `json:"path"`
+	Editable     bool     `json:"editable"`
+	Active       bool     `json:"active"`
+	Enabled      bool     `json:"enabled"`
+	UpdatedAt    string   `json:"updated_at,omitempty"`
+}
+
+type SkillFile struct {
+	Path      string `json:"path"`
+	Size      int64  `json:"size"`
+	Entry     bool   `json:"entry"`
+	Editable  bool   `json:"editable"`
+	UpdatedAt string `json:"updated_at,omitempty"`
+}
+
+type Snapshot struct {
+	Scopes        []ScopeInfo    `json:"scopes"`
+	Skills        []SkillSummary `json:"skills"`
+	SharedEnabled bool           `json:"shared_enabled"`
+}
+
+type Document struct {
+	SkillSummary
+	Content  string      `json:"content"`
+	Revision string      `json:"revision"`
+	Files    []SkillFile `json:"files,omitempty"`
+}
+
+type FileDocument struct {
+	Skill    SkillSummary `json:"skill"`
+	File     SkillFile    `json:"file"`
+	Content  string       `json:"content"`
+	Revision string       `json:"revision"`
+}
+
+type DeletedFile struct {
+	Skill    SkillSummary `json:"skill"`
+	Path     string       `json:"path"`
+	Revision string       `json:"revision"`
+}
+
 type LibrarySettings struct {
 	SharedEnabled bool            `json:"shared_enabled"`
 	Disabled      map[string]bool `json:"disabled,omitempty"`
+}
+
+type Invocation struct {
+	Name, Instructions, BaseDirectory string
+}
+
+type ExplicitResolver interface {
+	ResolveExplicitSkills(context.Context, string) ([]Invocation, error)
+}
+
+func (inv Invocation) ModelContent() string {
+	return runtimeNotice(strings.TrimSpace(inv.Name)) + "\n\n" + strings.TrimSpace(inv.Instructions)
+}
+
+func runtimeNotice(name string) string {
+	return "[Denova runtime] The user explicitly selected /" + name + ", so the runtime loaded this Skill before the first model request. Do not call the `skill` tool only to load the same Skill again; follow the instructions below and continue."
+}
+
+var skillNamePattern = regexp.MustCompile(`^[\p{L}\p{N}][\p{L}\p{N}\p{M}\x{200C}\x{200D}_-]{0,63}$`)
+
+func ValidateName(name string) error {
+	name = strings.TrimSpace(name)
+	if !skillNamePattern.MatchString(name) || len(name) > portablepath.MaxComponentBytes {
+		return fmt.Errorf("skill name must contain 1-64 Unicode letters, numbers, combining marks, joiners, underscores or hyphens, start with a letter or number, and fit within %d UTF-8 bytes", portablepath.MaxComponentBytes)
+	}
+	return nil
+}
+
+func ResolveWritingSkillName(cfg *config.Config, selected string) string {
+	if name := strings.TrimSpace(selected); name != "" {
+		return name
+	}
+	if cfg != nil && strings.TrimSpace(cfg.WritingSkillDefault) != "" {
+		return strings.TrimSpace(cfg.WritingSkillDefault)
+	}
+	return config.DefaultWritingSkillName
+}
+
+func DefaultContent(name, description string, agents ...string) string {
+	return DefaultContentWithMetadata(name, CreateMetadata{Description: description, Agents: agents})
+}
+
+func DefaultContentWithMetadata(name string, meta CreateMetadata) string {
+	desc := strings.TrimSpace(meta.Description)
+	if desc == "" {
+		desc = fmt.Sprintf("Use this skill when the user asks for %s-specific guidance.", name)
+	}
+	cat := strings.TrimSpace(meta.Category)
+	if cat == "" {
+		cat = CategoryGeneral
+	}
+	raw, _ := yaml.Marshal(struct {
+		Name         string   `yaml:"name"`
+		Description  string   `yaml:"description"`
+		Category     string   `yaml:"category,omitempty"`
+		Capabilities []string `yaml:"capabilities,omitempty"`
+		Agent        string   `yaml:"agent,omitempty"`
+	}{name, desc, cat, uniqueTrimmed(meta.Capabilities), strings.Join(uniqueTrimmed(meta.Agents), ",")})
+	return fmt.Sprintf("---\n%s---\n\n# %s\n\nDescribe when to use this skill, what context to gather, and the concrete workflow the agent should follow.\n", string(raw), name)
+}
+
+func RenameDocument(content, name string) (string, error) {
+	if err := ValidateName(name); err != nil {
+		return "", err
+	}
+	fm, body, err := parseFrontmatter(content)
+	if err != nil {
+		return "", err
+	}
+	var node yaml.Node
+	if err := yaml.Unmarshal([]byte(fm), &node); err != nil {
+		return "", err
+	}
+	if len(node.Content) != 1 || node.Content[0].Kind != yaml.MappingNode {
+		return "", errors.New("Skill frontmatter must be a mapping")
+	}
+	mapping, found := node.Content[0], false
+	for i := 0; i < len(mapping.Content); i += 2 {
+		if mapping.Content[i].Value == "name" {
+			mapping.Content[i+1] = &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: name}
+			found = true
+			break
+		}
+	}
+	if !found {
+		return "", errors.New("Skill frontmatter name is required")
+	}
+	raw, err := yaml.Marshal(&node)
+	if err != nil {
+		return "", err
+	}
+	return "---\n" + string(raw) + "---\n" + body, nil
+}
+
+func parseFrontmatter(data string) (string, string, error) {
+	data = strings.TrimSpace(data)
+	if !strings.HasPrefix(data, "---") {
+		return "", "", errors.New("file does not start with frontmatter delimiter")
+	}
+	end := strings.Index(data[3:], "\n---")
+	if end == -1 {
+		return "", "", errors.New("frontmatter closing delimiter not found")
+	}
+	return strings.TrimSpace(data[3 : 3+end]), strings.TrimPrefix(data[7+end:], "\n"), nil
+}
+
+func uniqueTrimmed(values []string) []string {
+	seen, out := make(map[string]bool, len(values)), make([]string, 0, len(values))
+	for _, v := range values {
+		if v = strings.TrimSpace(v); v != "" && !seen[v] {
+			seen[v], out = true, append(out, v)
+		}
+	}
+	return out
 }
 
 type Backend struct {
@@ -79,7 +318,6 @@ func (b *Backend) Get(ctx context.Context, name string) (Skill, error) {
 	return Skill{}, fmt.Errorf("skill not found: %s", name)
 }
 
-// ReadReference resolves skill://<name>/references/<path> against this Backend.
 func (b *Backend) ReadReference(ctx context.Context, rawURI string, offset, limit int) (ReferenceRead, error) {
 	if b == nil {
 		return ReferenceRead{}, errors.New("skill reference backend is nil")
@@ -105,9 +343,6 @@ func (b *Backend) ReadReference(ctx context.Context, rawURI string, offset, limi
 	rel, err := safeSkillFilePath(refPath)
 	if err != nil {
 		return ReferenceRead{}, err
-	}
-	if rel == "references" || !strings.HasPrefix(rel, "references/") {
-		return ReferenceRead{}, fmt.Errorf("skill reference must identify a file under references/: %s", rawURI)
 	}
 	root, err := openScopedSkillRoot(rec.directory, name)
 	if err != nil {
@@ -172,7 +407,6 @@ func selectReferenceLines(content string, offset, limit int) (string, int) {
 	return strings.Join(lines[start:end], ""), total
 }
 
-// NewDirectories returns the canonical skill search path for Denova.
 func NewDirectories(builtinDir, novaDir, workspace string) []Directory {
 	dirs, settingsRoot := make([]Directory, 0, 4), ""
 	if novaDir != "" {
@@ -206,6 +440,7 @@ func SnapshotFor(ctx context.Context, dirs []Directory) (Snapshot, error) {
 		r.summary.Active = active[recordKey(r)]
 		summaries[i] = r.summary
 	}
+	ranks := map[Scope]int{ScopeWorkspace: 3, ScopeUser: 2, ScopeBuiltin: 1}
 	sort.Slice(summaries, func(i, j int) bool {
 		if summaries[i].Active != summaries[j].Active {
 			return summaries[i].Active
@@ -213,7 +448,7 @@ func SnapshotFor(ctx context.Context, dirs []Directory) (Snapshot, error) {
 		if summaries[i].Name != summaries[j].Name {
 			return summaries[i].Name < summaries[j].Name
 		}
-		return scopeRank(summaries[i].Scope) > scopeRank(summaries[j].Scope)
+		return ranks[summaries[i].Scope] > ranks[summaries[j].Scope]
 	})
 	scopes, sharedEnabled := make([]ScopeInfo, len(dirs)), false
 	for i, d := range dirs {
@@ -226,20 +461,20 @@ func SnapshotFor(ctx context.Context, dirs []Directory) (Snapshot, error) {
 }
 
 func SetLibraryEnabled(ctx context.Context, dirs []Directory, scope Scope, name string, enabled bool) error {
-	if _, dir, err := skillDirectory(dirs, scope, name); err != nil {
+	_, dir, err := skillDirectory(dirs, scope, name)
+	if err != nil {
 		return err
-	} else {
-		return editLibrarySettings(ctx, dir.settingsRoot, func(s *LibrarySettings) {
-			if s.Disabled == nil {
-				s.Disabled = map[string]bool{}
-			}
-			if key := string(scope) + ":" + name; enabled {
-				delete(s.Disabled, key)
-			} else {
-				s.Disabled[key] = true
-			}
-		})
 	}
+	return editLibrarySettings(ctx, dir.settingsRoot, func(s *LibrarySettings) {
+		if s.Disabled == nil {
+			s.Disabled = map[string]bool{}
+		}
+		if key := string(scope) + ":" + name; enabled {
+			delete(s.Disabled, key)
+		} else {
+			s.Disabled[key] = true
+		}
+	})
 }
 
 func SetSharedEnabled(ctx context.Context, dirs []Directory, enabled bool) error {
@@ -396,8 +631,10 @@ func parseRecord(ctx context.Context, dir Directory, filePath, data string) (rec
 	if err := yaml.Unmarshal([]byte(fmRaw), &fm); err != nil {
 		return record{}, err
 	}
-	fm.Name, fm.Description = strings.TrimSpace(fm.Name), strings.TrimSpace(fm.Description)
-	fm.Category, fm.Capabilities = normalizeCategory(fm.Category), uniqueTrimmed(fm.Capabilities)
+	fm.Name, fm.Description, fm.Capabilities = strings.TrimSpace(fm.Name), strings.TrimSpace(fm.Description), uniqueTrimmed(fm.Capabilities)
+	if fm.Category = strings.TrimSpace(fm.Category); fm.Category == "" {
+		fm.Category = CategoryGeneral
+	}
 	if dir.Scope == ScopeShared {
 		fm.Agent = ""
 	}
@@ -412,12 +649,10 @@ func parseRecord(ctx context.Context, dir Directory, filePath, data string) (rec
 		updatedAt = info.ModTime().UTC().Format(time.RFC3339)
 	}
 	return record{
-		skill:     Skill{fm, strings.TrimSpace(body), filepath.Dir(filePath)},
-		directory: dir,
+		skill: Skill{fm, strings.TrimSpace(body), filepath.Dir(filePath)}, directory: dir,
 		summary: SkillSummary{
-			Name: fm.Name, Description: fm.Description, Category: fm.Category,
-			Capabilities: append([]string(nil), fm.Capabilities...), Context: string(fm.Context),
-			Agent: fm.Agent, Model: fm.Model, Scope: dir.Scope, Path: filePath, Editable: dir.Writable,
+			Name: fm.Name, Description: fm.Description, Category: fm.Category, Capabilities: append([]string(nil), fm.Capabilities...),
+			Context: string(fm.Context), Agent: fm.Agent, Model: fm.Model, Scope: dir.Scope, Path: filePath, Editable: dir.Writable,
 			Enabled: !dir.disabled && !dir.disabledSkills[string(dir.Scope)+":"+fm.Name], UpdatedAt: updatedAt,
 		},
 	}, nil
@@ -471,6 +706,91 @@ func normalizePath(p string) string {
 	return filepath.Clean(p)
 }
 
-func scopeRank(scope Scope) int {
-	return map[Scope]int{ScopeWorkspace: 3, ScopeUser: 2, ScopeBuiltin: 1}[scope]
+func ResolveConfiguredInvocations(ctx context.Context, cfg *config.Config, agentKind, message string) ([]Invocation, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if cfg == nil || !config.ResolveAgentTools(cfg, agentKind).Allows(config.AgentToolSkills) {
+		return nil, nil
+	}
+	mode, overrides, _ := config.ResolveActiveAgentSkillPolicy(cfg, agentKind)
+	backend := NewAgentBackendWithPolicy(NewDirectories(cfg.SkillsDir, cfg.DataDir(), cfg.Workspace), agentKind, overrides, mode == config.AgentSkillPolicyExplicit)
+	maxBytes := config.ResolveAgentContext(cfg, agentKind).MaxFragmentBytes
+	resolved := backend.ResolveExplicitInvocations(ctx, message)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	out := make([]Invocation, 0, len(resolved))
+	for _, skill := range resolved {
+		limit := maxBytes - len(runtimeNotice(skill.Name)) - 2
+		instr := FormatForModel(skill, limit)
+		if limit <= 0 || !strings.HasPrefix(instr, "# Skill: "+skill.Name) {
+			return nil, fmt.Errorf("explicit Skill %q cannot fit the configured context fragment limit", skill.Name)
+		}
+		out = append(out, Invocation{skill.Name, instr, skill.BaseDirectory})
+	}
+	return out, nil
+}
+
+func (b *Backend) ResolveExplicitInvocations(ctx context.Context, message string) []Skill {
+	if b == nil || strings.TrimSpace(message) == "" {
+		return nil
+	}
+	available := map[string]Skill{}
+	for _, r := range b.activeRecords(ctx) {
+		available[r.skill.Name] = r.skill
+	}
+	if len(available) == 0 {
+		return nil
+	}
+	isBoundary := func(c byte) bool {
+		return !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '/' || c == '\\')
+	}
+	seen := map[string]bool{}
+	var resolved []Skill
+	for i := 0; i < len(message); i++ {
+		if message[i] != '/' || (i > 0 && !isBoundary(message[i-1])) {
+			continue
+		}
+		start, end := i+1, i+1
+		for end < len(message) {
+			r, sz := utf8.DecodeRuneInString(message[end:])
+			if !unicode.IsLetter(r) && !unicode.IsNumber(r) && !unicode.IsMark(r) && r != '\u200c' && r != '\u200d' && r != '_' && r != '-' {
+				break
+			}
+			end += sz
+		}
+		if end == start || (end < len(message) && !isBoundary(message[end])) {
+			continue
+		}
+		if skill, ok := available[message[start:end]]; ok && !seen[skill.Name] {
+			seen[skill.Name], resolved = true, append(resolved, skill)
+		}
+		i = end - 1
+	}
+	return resolved
+}
+
+func FormatForModel(skill Skill, maxBytes int) string {
+	content := strings.TrimSpace(skill.Content)
+	prefix := fmt.Sprintf("# Skill: %s\n\nDescription: %s\nContext mode: %s\nReference root: skill://%s/references/\n\n", skill.Name, skill.Description, skill.Context, skill.Name)
+	full := prefix + content
+	if maxBytes <= 0 || len(full) <= maxBytes {
+		return full
+	}
+	const marker = "\n\n[Skill instructions truncated at configured context fragment limit]"
+	bodyLimit := maxBytes - len(prefix) - len(marker)
+	if bodyLimit <= 0 {
+		return truncateUTF8(full, maxBytes)
+	}
+	return prefix + strings.TrimSpace(truncateUTF8(content, bodyLimit)) + marker
+}
+
+func truncateUTF8(s string, limit int) string {
+	if limit <= 0 || len(s) <= limit {
+		return s
+	}
+	for s = s[:limit]; len(s) > 0 && !utf8.ValidString(s); s = s[:len(s)-1] {
+	}
+	return s
 }

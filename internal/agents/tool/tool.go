@@ -1,5 +1,4 @@
-// Package agenttool owns the stable product-level vocabulary for Agent tool
-// execution, mutation receipts, and post-run verification.
+// Package agenttool owns product-level tool execution, mutation receipts, and post-run verification types.
 package agenttool
 
 import (
@@ -66,10 +65,8 @@ const (
 	MutationReceiptGeneratedImage  = "generated_image.workspace.v1"
 )
 
-// NormalizeName returns the canonical lookup form of a tool name.
 func NormalizeName(name string) string { return strings.ToLower(strings.TrimSpace(name)) }
 
-// Mutation is the canonical projection of one committed workspace mutation.
 type Mutation struct {
 	ToolName           string              `json:"tool_name"`
 	ToolCallID         string              `json:"tool_call_id,omitempty"`
@@ -90,7 +87,6 @@ type Mutation struct {
 	ApplyState         string              `json:"apply_state,omitempty"`
 }
 
-// Decision is the bounded authorization and execution projection for one tool call.
 type Decision struct {
 	ToolName          string                   `json:"tool_name"`
 	ProviderCallID    string                   `json:"provider_call_id,omitempty"`
@@ -109,7 +105,6 @@ type Decision struct {
 	Descriptor        agenttool.ToolDescriptor `json:"descriptor"`
 }
 
-// ExecutionRecord is the bounded lifecycle projection stored by the durable runtime.
 type ExecutionRecord struct {
 	ToolName              string                   `json:"tool_name"`
 	ProviderCallID        string                   `json:"provider_call_id,omitempty"`
@@ -145,15 +140,12 @@ type ExecutionRecord struct {
 	Descriptor            agenttool.ToolDescriptor `json:"descriptor"`
 }
 
-// MutationResolution is the single conversion result consumed by durable host effects,
-// post-run verification, and product callbacks.
 type MutationResolution struct {
 	Mutation  Mutation
 	Committed bool
 	Warning   string
 }
 
-// ResolveMutation validates the canonical mutation receipt embedded in one terminal execution record.
 func ResolveMutation(record ExecutionRecord) MutationResolution {
 	manifest := toolresult.ManifestForDefinition(record.ToolName, record.Descriptor)
 	status := strings.ToLower(strings.TrimSpace(record.Status))
@@ -164,11 +156,10 @@ func ResolveMutation(record ExecutionRecord) MutationResolution {
 		ToolName: manifest.Name, ToolCallID: strings.TrimSpace(record.ExecutionID),
 		Workspace: strings.TrimSpace(record.Workspace), Target: filepath.ToSlash(strings.TrimSpace(record.Target)),
 		Source: manifest.Source, MutationScope: manifest.MutationScope, PostCheck: manifest.PostCheck,
-		IdempotencyKey: strings.TrimSpace(record.IdempotencyKey),
-		ChangeGroupID:  strings.TrimSpace(record.ChangeGroupID), ReviewThreadID: strings.TrimSpace(record.ReviewThreadID),
-		ChangeSetID: strings.TrimSpace(record.ChangeSetID), BaseRevision: strings.TrimSpace(record.BaseRevision),
-		Revision: strings.TrimSpace(record.Revision), ReviewStatus: strings.TrimSpace(record.ReviewStatus),
-		ApplyState:  strings.TrimSpace(record.ApplyState),
+		IdempotencyKey: strings.TrimSpace(record.IdempotencyKey), ChangeGroupID: strings.TrimSpace(record.ChangeGroupID),
+		ReviewThreadID: strings.TrimSpace(record.ReviewThreadID), ChangeSetID: strings.TrimSpace(record.ChangeSetID),
+		BaseRevision: strings.TrimSpace(record.BaseRevision), Revision: strings.TrimSpace(record.Revision),
+		ReviewStatus: strings.TrimSpace(record.ReviewStatus), ApplyState: strings.TrimSpace(record.ApplyState),
 		LoreItemIDs: NormalizeIDs(record.LoreItemIDs), DeletedLoreItemIDs: NormalizeIDs(record.DeletedLoreItemIDs),
 	}
 	var valid bool
@@ -183,30 +174,22 @@ func ResolveMutation(record ExecutionRecord) MutationResolution {
 	if valid {
 		return MutationResolution{Mutation: m, Committed: true}
 	}
-	return MutationResolution{Warning: fmt.Sprintf(
-		"workspace mutation tool %q completed with status %q without a valid mutation receipt (execution_id=%s)",
-		manifest.Name, status, strings.TrimSpace(record.ExecutionID),
-	)}
+	return MutationResolution{Warning: fmt.Sprintf("workspace mutation tool %q completed with status %q without a valid mutation receipt (execution_id=%s)", manifest.Name, status, strings.TrimSpace(record.ExecutionID))}
 }
 
-// MutationFromExecutionRecord returns a committed mutation when its receipt is valid.
 func MutationFromExecutionRecord(record ExecutionRecord) (Mutation, bool) {
 	res := ResolveMutation(record)
 	return res.Mutation, res.Committed
 }
 
-// NormalizeIDs trims, drops empty entries, and deduplicates preserving order.
 func NormalizeIDs(values []string) []string {
-	seen := make(map[string]struct{}, len(values))
-	out := make([]string, 0, len(values))
+	seen, out := make(map[string]struct{}, len(values)), make([]string, 0, len(values))
 	for _, v := range values {
-		v = strings.TrimSpace(v)
-		if v == "" {
-			continue
-		}
-		if _, dup := seen[v]; !dup {
-			seen[v] = struct{}{}
-			out = append(out, v)
+		if v = strings.TrimSpace(v); v != "" {
+			if _, dup := seen[v]; !dup {
+				seen[v] = struct{}{}
+				out = append(out, v)
+			}
 		}
 	}
 	return out
@@ -229,14 +212,11 @@ type VerificationCheck struct {
 func VerifyPostRunMutations(bookService *book.Service, mutations []Mutation) Verification {
 	result := Verification{Status: "skipped", Mutations: len(mutations)}
 	if len(mutations) == 0 {
-		result.Checks = append(result.Checks, VerificationCheck{Type: "mutation_scan", Status: "skipped", Message: "no workspace mutations observed"})
+		result.Checks = []VerificationCheck{{Type: "mutation_scan", Status: "skipped", Message: "no workspace mutations observed"}}
 		return result
 	}
 	if bookService == nil || strings.TrimSpace(bookService.Workspace()) == "" {
-		result.Status = "warning"
-		result.Warnings = []string{"workspace unavailable"}
-		result.Checks = []VerificationCheck{{Type: "workspace", Status: "warning", Message: "workspace unavailable"}}
-		return result
+		return Verification{Status: "warning", Mutations: len(mutations), Warnings: []string{"workspace unavailable"}, Checks: []VerificationCheck{{Type: "workspace", Status: "warning", Message: "workspace unavailable"}}}
 	}
 	for _, m := range mutations {
 		if m.PostCheck == ToolPostCheckWorkspaceChange {
@@ -289,8 +269,7 @@ func verifyMutation(workspace string, m Mutation) []VerificationCheck {
 		}
 		checks = append(checks, VerificationCheck{Type: "path_exists", Target: target, Status: "ok", Message: kind + " exists"})
 	}
-	ext := strings.ToLower(filepath.Ext(rel))
-	if strings.HasPrefix(rel, "chapters/") && ext != ".md" && ext != ".txt" {
+	if ext := strings.ToLower(filepath.Ext(rel)); strings.HasPrefix(rel, "chapters/") && ext != ".md" && ext != ".txt" {
 		checks = append(checks, VerificationCheck{Type: "chapter_path", Target: target, Status: "warning", Message: "chapter writes should use .md or .txt files under chapters/"})
 	}
 	if rel == "setting/character-states.md" || rel == "progress.md" {
@@ -314,10 +293,7 @@ func resolveVerifiedMutationTarget(workspace, target string) (string, string, er
 		return "", "", errors.New("path is outside workspace")
 	}
 	abs, err := book.SafePath(absWS, filepath.ToSlash(rel))
-	if err != nil {
-		return "", "", err
-	}
-	return abs, filepath.ToSlash(rel), nil
+	return abs, filepath.ToSlash(rel), err
 }
 
 func verifyLoreMutation(workspace string, m Mutation) []VerificationCheck {
@@ -342,11 +318,11 @@ func verifyLoreMutation(workspace string, m Mutation) []VerificationCheck {
 		}
 	}
 	for _, id := range m.DeletedLoreItemIDs {
+		status, msg := "ok", "deleted lore item is absent"
 		if _, ok := byID[id]; ok {
-			checks = append(checks, VerificationCheck{Type: "lore_delete", Target: id, Status: "warning", Message: "deleted lore item still exists"})
-		} else {
-			checks = append(checks, VerificationCheck{Type: "lore_delete", Target: id, Status: "ok", Message: "deleted lore item is absent"})
+			status, msg = "warning", "deleted lore item still exists"
 		}
+		checks = append(checks, VerificationCheck{Type: "lore_delete", Target: id, Status: status, Message: msg})
 	}
 	if len(checks) == 0 {
 		checks = append(checks, VerificationCheck{Type: "lore_write", Status: "ok", Message: "lore write completed"})

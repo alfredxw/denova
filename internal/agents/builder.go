@@ -1,3 +1,5 @@
+// Package agents wires Denova's Writing, General, Interactive Story, and Image
+// Agent definitions on top of the public Agent lifecycle runtime.
 package agents
 
 import (
@@ -6,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"denova/config"
@@ -18,6 +21,8 @@ import (
 	"denova/internal/agents/modelio"
 	"denova/internal/agents/prompts"
 	agentrun "denova/internal/agents/run"
+	"denova/internal/agents/scripttools"
+	"denova/internal/agents/skillassembly"
 	"denova/internal/agents/toolresult"
 	agenttoolruntime "denova/internal/agents/toolruntime"
 	producttools "denova/internal/agents/tools"
@@ -30,679 +35,444 @@ import (
 	agentmiddleware "github.com/alfredxw/denova/agent/engine/middleware"
 	agentmodel "github.com/alfredxw/denova/agent/model"
 	"github.com/alfredxw/denova/agent/model/providers"
+	agentstream "github.com/alfredxw/denova/agent/model/stream"
 	agentschema "github.com/alfredxw/denova/agent/schema"
 	agenttool "github.com/alfredxw/denova/agent/tool"
 	publictools "github.com/alfredxw/denova/agent/tool/builtin"
+	agentpermission "github.com/alfredxw/denova/agent/tool/permission"
 	agenttoolresult "github.com/alfredxw/denova/agent/tool/result"
 )
 
-// ToolDefinition keeps application packages on Denova's Agent boundary rather
-// than importing the provider runtime directly.
-type ToolDefinition = agenttool.ToolDefinition
-type Definition = agent.Definition
+type (
+	Definition          = agent.Definition
+	Message             = agentschema.Message
+	ToolArtifactBackend = agenttool.ToolArtifactBackend
+	StreamReader[T any] = agentstream.StreamReader[T]
+)
 
-// AgentHostCapabilities are runtime surfaces supplied by the caller. Tool
-// settings authorize a capability; they cannot manufacture an interactive UI.
+const (
+	RoleUser      = agentschema.User
+	RoleAssistant = agentschema.Assistant
+	RoleTool      = agentschema.ToolRole
+)
+
+var (
+	UserMessage      = agentschema.UserMessage
+	AssistantMessage = agentschema.AssistantMessage
+)
+
+func StreamReaderFromArray[T any](values []T) *StreamReader[T] {
+	return agentstream.StreamReaderFromArray(values)
+}
+
+// AgentHostCapabilities are runtime surfaces supplied by the caller.
 type AgentHostCapabilities struct {
-	Interactive bool
-	// PluginTools are already scope-bound by the host and shared with delegated
-	// children. Unlike RootTools they do not expose host session management.
-	PluginTools agenttool.Toolset
-	// RootTools are host-owned session tools. They are intentionally excluded
-	// from every sub-Agent assembly.
-	RootTools []agenttool.ToolDefinition
-	// ReadAdapters extend the single read tool with application-owned URI
-	// resources without exposing extra model-visible state-management tools.
+	Interactive  bool
+	PluginTools  agenttool.Toolset
+	RootTools    []agenttool.ToolDefinition
 	ReadAdapters []producttools.ReadAdapterBinding
 }
 
-// BuildDefinitionWithCompositionForHost returns the complete public Agent
-// composition for a Writing Agent Project Session.
 func BuildDefinitionWithCompositionForHost(ctx context.Context, cfg *config.Config, state *book.State, teller prompts.IDEStoryTeller, host AgentHostCapabilities) (agent.Definition, prompts.SystemPromptComposition, error) {
-	composition, err := prompts.ComposeInstruction(cfg, state, teller)
+	comp, err := prompts.ComposeInstruction(cfg, state, teller)
 	if err != nil {
 		return agent.Definition{}, prompts.SystemPromptComposition{}, err
 	}
-	assembly, err := buildAgentDefinitionWithComposition(ctx, cfg, agentBuildSpec{
-		Kind:              config.AgentKindIDE,
-		Name:              "DenovaAgent",
-		Description:       "AI novel-writing assistant",
-		Composition:       composition,
-		ProjectState:      state,
-		EnableSkills:      true,
-		InteractiveHost:   host.Interactive,
-		PluginTools:       host.PluginTools,
-		ExtraTools:        host.RootTools,
-		ExtraToolsFactory: agenttoolruntime.NewCatalog(cfg).IDE(),
-		ReadAdapters:      host.ReadAdapters,
-	})
-	return assembly.Definition, assembly.Composition, err
+	return buildRootAgent(ctx, cfg, state, host, config.AgentKindIDE, "DenovaAgent", "AI novel-writing assistant", comp, agenttoolruntime.NewCatalog(cfg).IDE(), nil, false)
 }
 
-// BuildGeneralDefinitionWithCompositionForHost returns the complete public
-// Agent composition for a general Project Session.
 func BuildGeneralDefinitionWithCompositionForHost(ctx context.Context, cfg *config.Config, state *book.State, host AgentHostCapabilities) (agent.Definition, prompts.SystemPromptComposition, error) {
-	composition, err := prompts.ComposeGeneralInstruction(cfg)
+	comp, err := prompts.ComposeGeneralInstruction(cfg)
 	if err != nil {
 		return agent.Definition{}, prompts.SystemPromptComposition{}, err
 	}
-	assembly, err := buildAgentDefinitionWithComposition(ctx, cfg, agentBuildSpec{
-		Kind:              config.AgentKindGeneral,
-		Name:              "DenovaGeneralAgent",
-		Description:       "General-purpose project Agent",
-		Composition:       composition,
-		ProjectState:      state,
-		EnableSkills:      true,
-		InteractiveHost:   host.Interactive,
-		PluginTools:       host.PluginTools,
-		ExtraTools:        host.RootTools,
-		ExtraToolsFactory: agenttoolruntime.NewCatalog(cfg).Configuration(),
-		ReadAdapters:      host.ReadAdapters,
-	})
-	return assembly.Definition, assembly.Composition, err
+	return buildRootAgent(ctx, cfg, state, host, config.AgentKindGeneral, "DenovaGeneralAgent", "General-purpose project Agent", comp, agenttoolruntime.NewCatalog(cfg).Configuration(), nil, false)
 }
 
-func BuildInteractiveStoryDefinitionWithCompositionForHost(
-	ctx context.Context,
-	cfg *config.Config,
-	state *book.State,
-	teller prompts.InteractiveStorySystemInstructionInput,
-	host AgentHostCapabilities,
-	toolContexts ...agentinteractive.InteractiveStoryToolContext,
-) (agent.Definition, prompts.SystemPromptComposition, error) {
+func BuildInteractiveStoryDefinitionWithCompositionForHost(ctx context.Context, cfg *config.Config, state *book.State, teller prompts.InteractiveStorySystemInstructionInput, host AgentHostCapabilities, toolContexts ...agentinteractive.InteractiveStoryToolContext) (agent.Definition, prompts.SystemPromptComposition, error) {
+	comp, err := prompts.ComposeInteractiveStoryInstruction(cfg, state, teller)
+	if err != nil {
+		return agent.Definition{}, prompts.SystemPromptComposition{}, err
+	}
 	handlers := []agentmiddleware.Middleware{agenttoolruntime.NewInteractiveStoryMiddleware()}
 	if len(toolContexts) > 0 && toolContexts[0].TurnResultReady != nil {
 		handlers = append(handlers, agentinteractive.NewTurnProtocolMiddleware(toolContexts[0]))
 	}
-	composition, err := prompts.ComposeInteractiveStoryInstruction(cfg, state, teller)
-	if err != nil {
-		return agent.Definition{}, prompts.SystemPromptComposition{}, err
-	}
-	assembly, err := buildAgentDefinitionWithComposition(ctx, cfg, agentBuildSpec{
-		Kind:              config.AgentKindInteractiveStory,
-		Name:              "DenovaInteractiveStoryAgent",
-		Description:       "AI interactive-story narrator",
-		Composition:       composition,
-		ProjectState:      state,
-		EnableSkills:      true,
-		InteractiveHost:   host.Interactive,
-		PluginTools:       host.PluginTools,
-		ExtraTools:        host.RootTools,
-		ReadAdapters:      host.ReadAdapters,
-		ExtraMiddlewares:  handlers,
-		ExtraToolsFactory: agenttoolruntime.NewCatalog(cfg).InteractiveStory(agenttoolruntime.ProjectInteractiveContext(toolContexts...)),
-	})
-	return assembly.Definition, assembly.Composition, err
+	return buildRootAgent(ctx, cfg, state, host, config.AgentKindInteractiveStory, "DenovaInteractiveStoryAgent", "AI interactive-story narrator", comp, agenttoolruntime.NewCatalog(cfg).InteractiveStory(agenttoolruntime.ProjectInteractiveContext(toolContexts...)), handlers, false)
 }
 
 func BuildImageDefinitionWithComposition(ctx context.Context, cfg *config.Config, state *book.State, systemPrompt string) (agent.Definition, prompts.SystemPromptComposition, error) {
-	composition, err := prompts.ComposeImageInstruction(cfg, state, systemPrompt)
+	comp, err := prompts.ComposeImageInstruction(cfg, state, systemPrompt)
 	if err != nil {
 		return agent.Definition{}, prompts.SystemPromptComposition{}, err
 	}
-	assembly, err := buildAgentDefinitionWithComposition(ctx, cfg, agentBuildSpec{
-		Kind:              config.AgentKindImage,
-		Name:              "DenovaImageAgent",
-		Description:       "AI image-generation assistant",
-		Composition:       composition,
-		ProjectState:      state,
-		EnableSkills:      true,
-		DisableWriteTodos: true,
-		ExtraToolsFactory: agenttoolruntime.NewCatalog(cfg).Image(),
-	})
-	return assembly.Definition, assembly.Composition, err
+	return buildRootAgent(ctx, cfg, state, AgentHostCapabilities{}, config.AgentKindImage, "DenovaImageAgent", "AI image-generation assistant", comp, agenttoolruntime.NewCatalog(cfg).Image(), nil, true)
 }
 
-type agentBuildSpec struct {
-	PluginTools         agenttool.Toolset
-	Kind                string
-	Name                string
-	Description         string
-	Composition         prompts.SystemPromptComposition
-	ProjectState        *book.State
-	EnableSkills        bool
-	InteractiveHost     bool
-	DisableWriteTodos   bool
-	ExtraMiddlewares    []agentmiddleware.Middleware
-	ExtraTools          []agenttool.ToolDefinition
-	ReadAdapters        []producttools.ReadAdapterBinding
-	ReadAdaptersFactory producttools.ReadAdapterFactory
-	ExtraToolsFactory   func(config.ResolvedAgentToolSettings) ([]agenttool.ToolDefinition, error)
-}
-
-type agentDefinitionAssembly struct {
-	Definition  agent.Definition
-	Composition prompts.SystemPromptComposition
-}
-
-func buildAgentDefinition(ctx context.Context, cfg *config.Config, spec agentBuildSpec) (agent.Definition, error) {
-	assembly, err := buildAgentDefinitionWithComposition(ctx, cfg, spec)
-	return assembly.Definition, err
-}
-
-// buildAgentDefinitionWithComposition is Denova's public Agent composition
-// root. Root and delegated children are Definitions; execution always enters
-// through a durable Agent Session/Run owned by the execution adapter. The
-// returned composition is the exact post-capability prompt consumed by the
-// model and shared with runtime inspection and logging.
-func buildAgentDefinitionWithComposition(ctx context.Context, cfg *config.Config, spec agentBuildSpec) (agentDefinitionAssembly, error) {
-	composition, err := resolveAgentSystemPrompt(cfg, spec)
-	if err != nil {
-		return agentDefinitionAssembly{}, err
+func buildRootAgent(
+	ctx context.Context, cfg *config.Config, state *book.State, host AgentHostCapabilities,
+	kind, name, desc string, comp prompts.SystemPromptComposition,
+	factory producttools.Factory, extraMW []agentmiddleware.Middleware, disableTodos bool,
+) (agent.Definition, prompts.SystemPromptComposition, error) {
+	if err := comp.ValidateForAgent(kind); err != nil {
+		return agent.Definition{}, prompts.SystemPromptComposition{}, err
 	}
-	projectContext, err := agentlifecycle.NewProjectInstructionsContextSource(cfg, spec.Kind, spec.ProjectState)
+	projectCtx, defCtx, err := buildProductContext(cfg, kind, state)
 	if err != nil {
-		return agentDefinitionAssembly{}, fmt.Errorf("create project instructions context for Agent %s: %w", spec.Kind, err)
+		return agent.Definition{}, prompts.SystemPromptComposition{}, err
 	}
-	definitionContext, err := agentcontext.CombineContextSources(
-		projectContext,
-		agentprofile.ContextSource(cfg, spec.Kind),
-	)
+	modelCfg, err := modelio.ConfigForAgent(cfg, kind)
 	if err != nil {
-		return agentDefinitionAssembly{}, fmt.Errorf("compose ContextSource for Agent %s: %w", spec.Kind, err)
+		return agent.Definition{}, prompts.SystemPromptComposition{}, fmt.Errorf("resolve model configuration: %w", err)
 	}
-	childSpec := spec
-	childSpec.Composition = composition
-	modelCfg, err := modelio.ConfigForAgent(cfg, spec.Kind)
-	if err != nil {
-		return agentDefinitionAssembly{}, fmt.Errorf("resolve model configuration: %w", err)
-	}
-	toolSettings := config.ResolveAgentTools(cfg, spec.Kind)
 	chatModel, err := modelio.NewChatModel(ctx, modelCfg)
 	if err != nil {
-		return agentDefinitionAssembly{}, fmt.Errorf("create model: %w", err)
+		return agent.Definition{}, prompts.SystemPromptComposition{}, fmt.Errorf("create model: %w", err)
 	}
-	modelIdentity, err := providers.ModelIdentity(modelCfg)
+	modelID, err := providers.ModelIdentity(modelCfg)
 	if err != nil {
-		return agentDefinitionAssembly{}, fmt.Errorf("resolve model capability identity: %w", err)
+		return agent.Definition{}, prompts.SystemPromptComposition{}, fmt.Errorf("resolve model capability identity: %w", err)
 	}
 
-	assembly, err := buildChatModelAgentAssembly(ctx, cfg, chatModelAgentAssemblySpec{
-		Kind:                spec.Kind,
-		SystemPrompt:        composition,
-		ModelCfg:            modelCfg,
-		ToolSettings:        toolSettings,
-		EnableSkills:        spec.EnableSkills,
-		ExtraMiddlewares:    spec.ExtraMiddlewares,
-		ExtraTools:          spec.ExtraTools,
-		ReadAdapters:        spec.ReadAdapters,
-		ReadAdaptersFactory: spec.ReadAdaptersFactory,
-		ExtraToolsFactory:   spec.ExtraToolsFactory,
-		// Agent.Definition.Compaction is the only root checkpoint authority.
-		// The older model middleware writes product-session checkpoints and must
-		// never be assembled into a public Agent Definition.
-		ContextWindowTokens:   config.ResolveAgentModel(cfg, spec.Kind).ContextWindowTokens,
-		ProviderInputMaxBytes: config.ResolveAgentContext(cfg, spec.Kind).MaxProviderInputBytes,
-	})
+	toolSettings := config.ResolveAgentTools(cfg, kind)
+	ctxWindow := config.ResolveAgentModel(cfg, kind).ContextWindowTokens
+	maxInputBytes := config.ResolveAgentContext(cfg, kind).MaxProviderInputBytes
+	prompt, tools, middlewares, err := buildChatAssembly(ctx, cfg, kind, kind, comp, modelCfg, toolSettings, true, extraMW, host.RootTools, host.ReadAdapters, factory, ctxWindow, maxInputBytes)
 	if err != nil {
-		return agentDefinitionAssembly{}, err
+		return agent.Definition{}, prompts.SystemPromptComposition{}, err
 	}
-	var subAgentConfigs []config.SubAgentConfig
-	if cfg != nil {
-		subAgentConfigs = cfg.SubAgents
-	}
+
 	var taskAgents []agentdelegation.Child
 	if toolSettings.Allows(config.AgentToolDelegation) {
-		configuredSubAgents, err := buildConfiguredSubAgents(
-			ctx, cfg, childSpec, toolSettings, projectContext,
-			agentprofile.FilterSubAgents(cfg, spec.Kind, subAgentConfigs),
-		)
-		if err != nil {
-			return agentDefinitionAssembly{}, err
+		var subConfigs []config.SubAgentConfig
+		if cfg != nil {
+			subConfigs = cfg.SubAgents
 		}
-		taskAgents = append(taskAgents, configuredSubAgents...)
-		if agentprofile.IncludeGeneralSubAgent(cfg, spec.Kind, config.GeneralSubAgentEnabled(cfg, spec.Kind)) {
-			generalAssembly, err := buildChatModelAgentAssembly(ctx, cfg, chatModelAgentAssemblySpec{
-				Kind:                  producttools.GeneralSubAgentName,
-				SystemPrompt:          composition,
-				ToolPolicyKind:        spec.Kind,
-				ModelCfg:              modelCfg,
-				ToolSettings:          toolSettings,
-				EnableSkills:          spec.EnableSkills,
-				ExtraToolsFactory:     spec.ExtraToolsFactory,
-				ContextWindowTokens:   config.ResolveAgentModel(cfg, spec.Kind).ContextWindowTokens,
-				ProviderInputMaxBytes: config.ResolveAgentContext(cfg, spec.Kind).MaxProviderInputBytes,
-			})
+		if taskAgents, err = buildConfiguredSubAgents(ctx, cfg, kind, comp, toolSettings, projectCtx, host.PluginTools, factory, agentprofile.FilterSubAgents(cfg, kind, subConfigs)); err != nil {
+			return agent.Definition{}, prompts.SystemPromptComposition{}, err
+		}
+		if agentprofile.IncludeGeneralSubAgent(cfg, kind, config.GeneralSubAgentEnabled(cfg, kind)) {
+			gp, gt, gmw, err := buildChatAssembly(ctx, cfg, producttools.GeneralSubAgentName, kind, comp, modelCfg, toolSettings, true, nil, nil, nil, factory, ctxWindow, maxInputBytes)
 			if err != nil {
-				return agentDefinitionAssembly{}, fmt.Errorf("assemble general-purpose child Agent tools: %w", err)
+				return agent.Definition{}, prompts.SystemPromptComposition{}, fmt.Errorf("assemble general-purpose child Agent tools: %w", err)
 			}
-			general, err := buildChildDefinition(cfg, childDefinitionSpec{
-				ParentKind:  spec.Kind,
-				Name:        producttools.GeneralSubAgentName,
-				Description: "Use for an independently scoped research, code-investigation, or multi-step execution task that returns findings to the parent Agent.",
-				Composition: generalAssembly.SystemPrompt,
-				Context:     projectContext,
-				Model:       chatModel, ModelIdentity: modelIdentity,
-				ModelContextWindow: config.ResolveAgentModel(cfg, spec.Kind).ContextWindowTokens,
-				PluginTools:        spec.PluginTools,
-				Tools:              generalAssembly.Tools, Middlewares: generalAssembly.Middlewares,
-			})
+			general, err := buildChildDefinition(cfg, kind, producttools.GeneralSubAgentName,
+				"Use for an independently scoped research, code-investigation, or multi-step execution task that returns findings to the parent Agent.",
+				gp, projectCtx, chatModel, modelID, ctxWindow, host.PluginTools, gt, gmw)
 			if err != nil {
-				return agentDefinitionAssembly{}, fmt.Errorf("create general-purpose child Agent: %w", err)
+				return agent.Definition{}, prompts.SystemPromptComposition{}, fmt.Errorf("create general-purpose child Agent: %w", err)
 			}
 			taskAgents = append([]agentdelegation.Child{general}, taskAgents...)
 		}
 	}
 
-	tools := append([]agenttool.ToolDefinition(nil), assembly.Tools...)
-	var builtinToolsets []agentschema.CapabilityIdentity
-	if !spec.DisableWriteTodos && toolSettings.Allows(config.AgentToolTodo) {
-		todoToolset := publictools.Todo()
-		prepared, err := todoToolset.PrepareTools(ctx, agenttool.ToolRequest{})
+	var builtins []agentschema.CapabilityIdentity
+	addBuiltin := func(bName string, ts agenttool.Toolset) error {
+		prepared, err := ts.PrepareTools(ctx, agenttool.ToolRequest{})
 		if err != nil {
-			return agentDefinitionAssembly{}, fmt.Errorf("prepare todo tool: %w", err)
+			return fmt.Errorf("prepare %s tool: %w", bName, err)
 		}
-		tools = append(tools, prepared...)
-		builtinToolsets = append(builtinToolsets, todoToolset.Identity())
+		tools, builtins = append(tools, prepared...), append(builtins, ts.Identity())
+		return nil
 	}
-	if spec.InteractiveHost && toolSettings.Allows(config.AgentToolAsk) && (spec.Kind == config.AgentKindGeneral || spec.Kind == config.AgentKindIDE) {
-		askToolset := publictools.Ask()
-		prepared, err := askToolset.PrepareTools(ctx, agenttool.ToolRequest{})
-		if err != nil {
-			return agentDefinitionAssembly{}, fmt.Errorf("prepare ask tool: %w", err)
+	if !disableTodos && toolSettings.Allows(config.AgentToolTodo) {
+		if err := addBuiltin("todo", publictools.Todo()); err != nil {
+			return agent.Definition{}, prompts.SystemPromptComposition{}, err
 		}
-		tools = append(tools, prepared...)
-		builtinToolsets = append(builtinToolsets, askToolset.Identity())
 	}
-	tools, err = agentprofile.ApplyToolGuidance(ctx, cfg, spec.Kind, tools)
-	if err != nil {
-		return agentDefinitionAssembly{}, err
+	if host.Interactive && toolSettings.Allows(config.AgentToolAsk) && (kind == config.AgentKindGeneral || kind == config.AgentKindIDE) {
+		if err := addBuiltin("ask", publictools.Ask()); err != nil {
+			return agent.Definition{}, prompts.SystemPromptComposition{}, err
+		}
 	}
-	manifest := config.ResolveAgentToolManifestForGOOS(toolSettings, spec.Kind, "", toolresult.LimitBytes(cfg))
+	if tools, err = agentprofile.ApplyToolGuidance(ctx, cfg, kind, tools); err != nil {
+		return agent.Definition{}, prompts.SystemPromptComposition{}, err
+	}
+	manifest := config.ResolveAgentToolManifestForGOOS(toolSettings, kind, "", toolresult.LimitBytes(cfg))
 	if err := producttools.ValidateAgainstManifest(ctx, tools, manifest); err != nil {
-		return agentDefinitionAssembly{}, err
+		return agent.Definition{}, prompts.SystemPromptComposition{}, err
 	}
-
-	middlewares := identifyDenovaMiddlewares(spec.Kind, cfg, assembly.Middlewares)
-	compaction, err := agentcompaction.NewAgentManager(cfg, spec.Kind)
+	compaction, err := agentcompaction.NewAgentManager(cfg, kind)
 	if err != nil {
-		return agentDefinitionAssembly{}, fmt.Errorf("create Agent Compaction manager kind=%s: %w", spec.Kind, err)
+		return agent.Definition{}, prompts.SystemPromptComposition{}, fmt.Errorf("create Agent Compaction manager kind=%s: %w", kind, err)
 	}
-	permissionMode := config.AgentApprovalAsk
-	var permissionRules []config.AgentApprovalRule
-	if cfg != nil {
-		permissionMode = config.NormalizeAgentApprovalMode(cfg.AgentApprovalMode)
-		permissionRules = config.NormalizeAgentApprovalRules(cfg.AgentApprovalRules)
-	}
-	permission, err := agentlifecycle.NewPermissionPolicy(agentlifecycle.PermissionConfig{
-		Mode: permissionMode, AgentKind: spec.Kind,
-		ProjectID: configProjectID(cfg), Workspace: configWorkspace(cfg),
-		Rules: permissionRules,
-	})
+	permission, err := newPermissionPolicy(cfg, kind, false)
 	if err != nil {
-		return agentDefinitionAssembly{}, fmt.Errorf("create Agent Permission policy kind=%s: %w", spec.Kind, err)
+		return agent.Definition{}, prompts.SystemPromptComposition{}, fmt.Errorf("create Agent Permission policy kind=%s: %w", kind, err)
 	}
+	// Game never exposes Goal authority.
 	var goalManager agentgoal.GoalManager
-	switch spec.Kind {
-	case config.AgentKindGeneral, config.AgentKindIDE:
+	if kind == config.AgentKindGeneral || kind == config.AgentKindIDE {
 		goalManager = agentlifecycle.NewGoalManager()
 	}
-	rootTools, err := agenttool.StaticToolsIdentified(denovaCapabilityIdentity("denova.tools", struct {
-		Kind      string
-		ProjectID string
-		Workspace string
-		Settings  config.ResolvedAgentToolSettings
-		Builtins  []agentschema.CapabilityIdentity
-	}{spec.Kind, configProjectID(cfg), configWorkspace(cfg), toolSettings, builtinToolsets}), tools...)
+	projID, ws := cfgProjectAndWorkspace(cfg)
+	defTools, err := buildCombinedToolset(denovaCapabilityIdentity("denova.tools", struct {
+		Kind, ProjectID, Workspace string
+		Settings                   config.ResolvedAgentToolSettings
+		Builtins                   []agentschema.CapabilityIdentity
+	}{kind, projID, ws, toolSettings, builtins}), tools, host.PluginTools)
 	if err != nil {
-		return agentDefinitionAssembly{}, fmt.Errorf("construct root Agent Toolset kind=%s: %w", spec.Kind, err)
-	}
-	var definitionTools agenttool.Toolset = rootTools
-	if spec.PluginTools != nil {
-		definitionTools, err = agenttool.CombineToolsets(rootTools, spec.PluginTools)
-		if err != nil {
-			return agentDefinitionAssembly{}, err
-		}
+		return agent.Definition{}, prompts.SystemPromptComposition{}, fmt.Errorf("construct root Agent Toolset kind=%s: %w", kind, err)
 	}
 	if len(taskAgents) > 0 {
-		validationIdentity, validateManifest, validationErr := producttools.ManifestValidator(manifest)
-		if validationErr != nil {
-			return agentDefinitionAssembly{}, fmt.Errorf("identify Agent tool manifest kind=%s: %w", spec.Kind, validationErr)
-		}
-		catalog, err := agentdelegation.NewCatalog(definitionTools, agentdelegation.Config{
-			Capability:         config.AgentToolDelegation,
-			MaxResultBytes:     toolresult.LimitBytes(cfg),
-			Parallelism:        configSubAgentParallelism(cfg),
-			ValidationIdentity: validationIdentity,
-			Validate:           validateManifest,
-		}, taskAgents...)
+		valID, validateManifest, err := producttools.ManifestValidator(manifest)
 		if err != nil {
-			return agentDefinitionAssembly{}, fmt.Errorf("create durable task Toolset: %w", err)
+			return agent.Definition{}, prompts.SystemPromptComposition{}, fmt.Errorf("identify Agent tool manifest kind=%s: %w", kind, err)
 		}
-		definitionTools = catalog
+		subPar := 0
+		if cfg != nil {
+			subPar = cfg.AgentSubAgentParallelism
+		}
+		if defTools, err = agentdelegation.NewCatalog(defTools, agentdelegation.Config{
+			Capability: config.AgentToolDelegation, MaxResultBytes: toolresult.LimitBytes(cfg),
+			Parallelism:        clampPositive(subPar, config.DefaultAgentSubAgentParallelism, config.MaxAgentSubAgentParallelism),
+			ValidationIdentity: valID, Validate: validateManifest,
+		}, taskAgents...); err != nil {
+			return agent.Definition{}, prompts.SystemPromptComposition{}, fmt.Errorf("create durable task Toolset: %w", err)
+		}
 	}
-	return agentDefinitionAssembly{Definition: agent.Definition{
-		Key:           "denova." + spec.Kind,
-		Name:          spec.Name,
-		Description:   spec.Description,
-		Model:         chatModel,
-		ModelIdentity: modelIdentity,
-		Instructions:  assembly.SystemPrompt.Instruction(),
-		Context:       definitionContext,
-		Tools:         definitionTools,
-		Middlewares:   middlewares,
-		ResultProcessor: agenttoolresult.Standard(agenttoolresult.Policy{
-			MaxBytes:            toolresult.LimitBytes(cfg),
-			ContextWindowTokens: config.ResolveAgentModel(cfg, spec.Kind).ContextWindowTokens,
+	return agent.Definition{
+		Key: "denova." + kind, Name: name, Description: desc,
+		Model: chatModel, ModelIdentity: modelID, Instructions: prompt.Instruction(),
+		Context: defCtx, Tools: defTools, Middlewares: identifyDenovaMiddlewares(kind, cfg, middlewares),
+		ResultProcessor: agenttoolresult.Standard(agenttoolresult.Policy{MaxBytes: toolresult.LimitBytes(cfg), ContextWindowTokens: ctxWindow}),
+		Compaction:      compaction, Elision: agentcompaction.NewElisionPolicyForModel(cfg, kind, ctxWindow),
+		Goal: goalManager, Permission: permission, Execution: agentExecutionPolicy(cfg),
+	}, prompt, nil
+}
+
+func buildProductContext(cfg *config.Config, kind string, state *book.State) (agentcontext.ContextSource, agentcontext.ContextSource, error) {
+	project, err := agentlifecycle.NewProjectInstructionsContextSource(cfg, kind, state)
+	if err != nil {
+		return nil, nil, fmt.Errorf("create project instructions context for Agent %s: %w", kind, err)
+	}
+	combined, err := agentcontext.CombineContextSources(project, agentprofile.ContextSource(cfg, kind))
+	if err != nil {
+		return nil, nil, fmt.Errorf("compose ContextSource for Agent %s: %w", kind, err)
+	}
+	return project, combined, nil
+}
+
+func newPermissionPolicy(cfg *config.Config, agentKind string, nonInteractive bool) (agentpermission.PermissionPolicy, error) {
+	mode := config.AgentApprovalAsk
+	var rules []config.AgentApprovalRule
+	if cfg != nil {
+		mode, rules = config.NormalizeAgentApprovalMode(cfg.AgentApprovalMode), config.NormalizeAgentApprovalRules(cfg.AgentApprovalRules)
+	}
+	projID, ws := cfgProjectAndWorkspace(cfg)
+	return agentlifecycle.NewPermissionPolicy(agentlifecycle.PermissionConfig{
+		Mode: mode, AgentKind: agentKind, ProjectID: projID, Workspace: ws, NonInteractive: nonInteractive, Rules: rules,
+	})
+}
+
+func buildCombinedToolset(id agentschema.CapabilityIdentity, tools []agenttool.ToolDefinition, pluginTools agenttool.Toolset) (agenttool.Toolset, error) {
+	ts, err := agenttool.StaticToolsIdentified(id, tools...)
+	if err != nil || pluginTools == nil {
+		return ts, err
+	}
+	return agenttool.CombineToolsets(ts, pluginTools)
+}
+
+func buildAgentTools(
+	ctx context.Context, cfg *config.Config, kind string, comp prompts.SystemPromptComposition,
+	settings config.ResolvedAgentToolSettings, enableSkills bool,
+	extraTools []agenttool.ToolDefinition, readAdapters []producttools.ReadAdapterBinding, factory producttools.Factory,
+) (prompts.SystemPromptComposition, []agenttool.ToolDefinition, error) {
+	catalog := agenttoolruntime.NewCatalogWithContext(ctx, cfg)
+	skills, err := skillassembly.Build(ctx, cfg, kind, enableSkills, settings, comp)
+	if err != nil {
+		return prompts.SystemPromptComposition{}, nil, err
+	}
+	tools := append([]agenttool.ToolDefinition(nil), extraTools...)
+	adapters := append(skills.ReadAdapters, readAdapters...)
+	for _, build := range []func() ([]agenttool.ToolDefinition, error){
+		func() ([]agenttool.ToolDefinition, error) { return catalog.Workspace(settings, adapters...) },
+		func() ([]agenttool.ToolDefinition, error) { return skills.Tools, nil },
+		func() ([]agenttool.ToolDefinition, error) {
+			if factory == nil {
+				return nil, nil
+			}
+			return factory(settings)
+		},
+		func() ([]agenttool.ToolDefinition, error) { return catalog.WebAccess(settings) },
+		func() ([]agenttool.ToolDefinition, error) { return catalog.Browser(ctx, settings) },
+		func() ([]agenttool.ToolDefinition, error) {
+			if !settings.Allows(config.AgentToolScript) {
+				return nil, nil
+			}
+			def, err := scripttools.Immediate(cfg)
+			return []agenttool.ToolDefinition{def}, err
+		},
+	} {
+		added, err := build()
+		if err != nil {
+			return prompts.SystemPromptComposition{}, nil, err
+		}
+		tools = append(tools, added...)
+	}
+	return skills.SystemPrompt, tools, producttools.Validate(ctx, tools)
+}
+
+func buildChatAssembly(
+	ctx context.Context, cfg *config.Config, kind, policyKind string, comp prompts.SystemPromptComposition,
+	modelCfg providers.ModelConfig, settings config.ResolvedAgentToolSettings, enableSkills bool,
+	extraMW []agentmiddleware.Middleware, extraTools []agenttool.ToolDefinition, readAdapters []producttools.ReadAdapterBinding,
+	factory producttools.Factory, ctxWindow, maxInputBytes int,
+) (prompts.SystemPromptComposition, []agenttool.ToolDefinition, []agentmiddleware.Middleware, error) {
+	_, ws := cfgProjectAndWorkspace(cfg)
+	prompt, tools, err := buildAgentTools(ctx, cfg, kind, comp, settings, enableSkills, extraTools, readAdapters, factory)
+	if err != nil {
+		return prompts.SystemPromptComposition{}, nil, nil, err
+	}
+	if strings.TrimSpace(policyKind) == "" {
+		policyKind = kind
+	}
+	mws := append([]agentmiddleware.Middleware(nil), extraMW...)
+	mws = append(mws,
+		agenttoolruntime.NewOrchestratorMiddleware(agenttoolruntime.OrchestratorConfig{
+			AgentKind: kind, PolicyKind: policyKind, ToolSettings: settings,
+			EnforceToolSettings: true, Workspace: ws, ToolResultMaxBytes: toolresult.LimitBytes(cfg),
 		}),
-		Compaction: compaction,
-		Elision:    agentcompaction.NewElisionPolicyForModel(cfg, spec.Kind, config.ResolveAgentModel(cfg, spec.Kind).ContextWindowTokens),
-		Goal:       goalManager,
-		Permission: permission,
-		Execution:  agentExecutionPolicy(cfg),
-	}, Composition: assembly.SystemPrompt}, nil
+		agentrun.NewModelInputLoggingMiddleware(kind, modelCfg, ctxWindow, maxInputBytes, prompt),
+	)
+	mws = append(mws, agentchat.NewModelContextMiddlewares(toolresult.ResolveContextPolicy(cfg, policyKind))...)
+	if maxTok := modelCfg.MaxOutputTokens; maxTok != nil && *maxTok > 0 {
+		mws = append(mws, agentchat.NewDefaultMaxTokensMiddleware(*maxTok))
+	}
+	return prompt, tools, mws, nil
+}
+
+func buildConfiguredSubAgents(
+	ctx context.Context, cfg *config.Config, parentKind string, parentComp prompts.SystemPromptComposition,
+	parentTools config.ResolvedAgentToolSettings, projectCtx agentcontext.ContextSource,
+	pluginTools agenttool.Toolset, factory producttools.Factory, subConfigs []config.SubAgentConfig,
+) ([]agentdelegation.Child, error) {
+	if cfg == nil || !config.IsSubAgentParentKind(parentKind) {
+		return nil, nil
+	}
+	subConfigs = config.SanitizeSubAgents(subConfigs)
+	out := make([]agentdelegation.Child, 0, len(subConfigs))
+	for _, sub := range subConfigs {
+		if !config.SubAgentAllowedForParent(sub, parentKind) {
+			continue
+		}
+		comp, err := prompts.ComposeSubAgentInstruction(cfg, parentComp, sub)
+		if err != nil {
+			return nil, fmt.Errorf("assemble sub Agent system prompt id=%s: %w", sub.ID, err)
+		}
+		resolvedModel := config.ResolveSubAgentModel(cfg, parentKind, sub)
+		modelCfg, err := modelio.ConfigFromResolved(resolvedModel)
+		if err != nil {
+			return nil, fmt.Errorf("resolve sub Agent model configuration id=%s: %w", sub.ID, err)
+		}
+		subModel, err := modelio.NewChatModel(ctx, modelCfg)
+		if err != nil {
+			return nil, fmt.Errorf("create sub Agent model id=%s: %w", sub.ID, err)
+		}
+		prompt, tools, mws, err := buildChatAssembly(ctx, cfg, sub.ID, parentKind, comp, modelCfg, config.ResolveSubAgentTools(parentTools, sub.Tools), true, nil, nil, nil, factory, resolvedModel.ContextWindowTokens, config.ResolveAgentContext(cfg, parentKind).MaxProviderInputBytes)
+		if err != nil {
+			return nil, err
+		}
+		modelID, err := providers.ModelIdentity(modelCfg)
+		if err != nil {
+			return nil, fmt.Errorf("resolve sub Agent model identity id=%s: %w", sub.ID, err)
+		}
+		child, err := buildChildDefinition(cfg, parentKind, sub.ID, sub.Description, prompt, projectCtx, subModel, modelID, resolvedModel.ContextWindowTokens, pluginTools, tools, mws)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, child)
+	}
+	return out, nil
+}
+
+func buildChildDefinition(
+	cfg *config.Config, parentKind, name, desc string, comp prompts.SystemPromptComposition,
+	projectCtx agentcontext.ContextSource, model agentmodel.BaseChatModel, modelID agentschema.CapabilityIdentity,
+	ctxWindow int, pluginTools agenttool.Toolset, tools []agenttool.ToolDefinition, mws []agentmiddleware.Middleware,
+) (agentdelegation.Child, error) {
+	compaction, err := agentcompaction.NewAgentManagerForModel(cfg, parentKind, ctxWindow)
+	if err != nil {
+		return agentdelegation.Child{}, err
+	}
+	permission, err := newPermissionPolicy(cfg, "", true)
+	if err != nil {
+		return agentdelegation.Child{}, err
+	}
+	toolset, err := buildCombinedToolset(denovaCapabilityIdentity("denova.child.tools", struct{ Parent, Name string }{parentKind, name}), tools, pluginTools)
+	if err != nil {
+		return agentdelegation.Child{}, fmt.Errorf("construct delegated Agent Toolset %q: %w", name, err)
+	}
+	def := agent.Definition{
+		Key: "denova." + parentKind + ".child." + name, Name: name, Description: desc,
+		Model: model, ModelIdentity: modelID, Instructions: comp.Instruction(),
+		Context: projectCtx, Tools: toolset, Middlewares: identifyDenovaMiddlewares(parentKind+".child."+name, cfg, mws),
+		ResultProcessor: agenttoolresult.Standard(agenttoolresult.Policy{MaxBytes: toolresult.LimitBytes(cfg), ContextWindowTokens: ctxWindow}),
+		Compaction:      compaction, Permission: permission,
+		Elision:   agentcompaction.NewElisionPolicyForModel(cfg, parentKind, ctxWindow),
+		Execution: agentExecutionPolicy(cfg),
+	}
+	behavior, err := agent.DefinitionBehaviorIdentity(def)
+	if err != nil {
+		return agentdelegation.Child{}, fmt.Errorf("fingerprint delegated Agent %q: %w", name, err)
+	}
+	return agentdelegation.Child{
+		Name: name, Description: desc, Definition: def,
+		Identity: agentschema.CapabilityIdentity{Kind: "denova.child", Version: 1, ConfigHash: behavior},
+	}, nil
 }
 
 func identifyDenovaMiddlewares(kind string, cfg *config.Config, middlewares []agentmiddleware.Middleware) []agentmiddleware.Middleware {
-	identified := make([]agentmiddleware.Middleware, len(middlewares))
-	for index, middleware := range middlewares {
-		if _, ok := middleware.(agentmiddleware.IdentifiedMiddleware); ok {
-			identified[index] = middleware
+	projID, _ := cfgProjectAndWorkspace(cfg)
+	out := make([]agentmiddleware.Middleware, len(middlewares))
+	for i, mw := range middlewares {
+		if _, ok := mw.(agentmiddleware.IdentifiedMiddleware); ok {
+			out[i] = mw
 			continue
 		}
-		identified[index] = agentmiddleware.IdentifyMiddleware(middleware, denovaCapabilityIdentity("denova.middleware", struct {
+		out[i] = agentmiddleware.IdentifyMiddleware(mw, denovaCapabilityIdentity("denova.middleware", struct {
 			Kind      string
 			Index     int
 			Type      string
 			ProjectID string
-		}{kind, index, fmt.Sprintf("%T", middleware), configProjectID(cfg)}))
+		}{kind, i, fmt.Sprintf("%T", mw), projID}))
 	}
-	return identified
+	return out
 }
 
-func denovaCapabilityIdentity(kind string, configuration any) agentschema.CapabilityIdentity {
-	encoded, _ := json.Marshal(configuration)
+func denovaCapabilityIdentity(kind string, cfg any) agentschema.CapabilityIdentity {
+	encoded, _ := json.Marshal(cfg)
 	digest := sha256.Sum256(encoded)
 	return agentschema.CapabilityIdentity{Kind: kind, Version: 1, ConfigHash: hex.EncodeToString(digest[:])}
 }
 
-func configProjectID(cfg *config.Config) string {
+func cfgProjectAndWorkspace(cfg *config.Config) (string, string) {
 	if cfg == nil {
-		return ""
+		return "", ""
 	}
-	return cfg.ProjectID
-}
-
-func configWorkspace(cfg *config.Config) string {
-	if cfg == nil {
-		return ""
-	}
-	return cfg.Workspace
-}
-
-func resolveAgentSystemPrompt(_ *config.Config, spec agentBuildSpec) (prompts.SystemPromptComposition, error) {
-	composition := spec.Composition
-	if err := composition.ValidateForAgent(spec.Kind); err != nil {
-		return prompts.SystemPromptComposition{}, err
-	}
-	return composition, nil
-}
-
-type chatModelAgentAssemblySpec struct {
-	Kind                  string
-	SystemPrompt          prompts.SystemPromptComposition
-	ToolPolicyKind        string
-	ModelCfg              providers.ModelConfig
-	ToolSettings          config.ResolvedAgentToolSettings
-	EnableSkills          bool
-	ExtraMiddlewares      []agentmiddleware.Middleware
-	ExtraTools            []agenttool.ToolDefinition
-	ReadAdapters          []producttools.ReadAdapterBinding
-	ReadAdaptersFactory   producttools.ReadAdapterFactory
-	ExtraToolsFactory     func(config.ResolvedAgentToolSettings) ([]agenttool.ToolDefinition, error)
-	ContextWindowTokens   int
-	ProviderInputMaxBytes int
-}
-
-type chatModelAgentAssembly struct {
-	SystemPrompt prompts.SystemPromptComposition
-	Tools        []agenttool.ToolDefinition
-	Middlewares  []agentmiddleware.Middleware
-}
-
-func buildChatModelAgentAssembly(ctx context.Context, cfg *config.Config, spec chatModelAgentAssemblySpec) (chatModelAgentAssembly, error) {
-	workspace := ""
-	if cfg != nil {
-		workspace = cfg.Workspace
-	}
-	assembly, err := buildAgentTools(ctx, cfg, agentToolsSpec{
-		Kind: spec.Kind, SystemPrompt: spec.SystemPrompt, Settings: spec.ToolSettings,
-		EnableSkills: spec.EnableSkills, ExtraTools: spec.ExtraTools,
-		ReadAdapters: spec.ReadAdapters, ReadAdaptersFactory: spec.ReadAdaptersFactory,
-		ExtraToolsFactory: spec.ExtraToolsFactory,
-	})
-	if err != nil {
-		return chatModelAgentAssembly{}, err
-	}
-	systemPrompt := assembly.SystemPrompt
-	middlewares := append([]agentmiddleware.Middleware(nil), spec.ExtraMiddlewares...)
-	middlewares = append(middlewares,
-		agenttoolruntime.NewOrchestratorMiddleware(agenttoolruntime.OrchestratorConfig{
-			AgentKind: spec.Kind, PolicyKind: firstNonEmpty(spec.ToolPolicyKind, spec.Kind),
-			ToolSettings: spec.ToolSettings, EnforceToolSettings: true,
-			Workspace: workspace, ToolResultMaxBytes: toolresult.LimitBytes(cfg),
-		}),
-		agentrun.NewModelInputLoggingMiddleware(
-			spec.Kind, spec.ModelCfg, spec.ContextWindowTokens, spec.ProviderInputMaxBytes, systemPrompt,
-		),
-	)
-	// Context maintenance must observe the final model call after every
-	// mode-specific option and tool decision has been applied.
-	middlewares = append(middlewares, agentchat.NewModelContextMiddlewares(
-		toolresult.ResolveContextPolicy(cfg, firstNonEmpty(spec.ToolPolicyKind, spec.Kind)),
-	)...)
-	// Keep profile defaults visible to lifecycle inspection, Cleanup, and
-	// Compaction while preserving explicit options on bounded side forks.
-	if maxOutputTokens := spec.ModelCfg.MaxOutputTokens; maxOutputTokens != nil && *maxOutputTokens > 0 {
-		middlewares = append(middlewares, agentchat.NewDefaultMaxTokensMiddleware(*maxOutputTokens))
-	}
-	return chatModelAgentAssembly{SystemPrompt: systemPrompt, Tools: assembly.Tools, Middlewares: middlewares}, nil
-}
-
-func buildConfiguredSubAgents(
-	ctx context.Context,
-	cfg *config.Config,
-	parent agentBuildSpec,
-	parentTools config.ResolvedAgentToolSettings,
-	projectContext agentcontext.ContextSource,
-	subConfigs []config.SubAgentConfig,
-) ([]agentdelegation.Child, error) {
-	if cfg == nil || !config.IsSubAgentParentKind(parent.Kind) {
-		return nil, nil
-	}
-	subConfigs = config.SanitizeSubAgents(subConfigs)
-	if len(subConfigs) == 0 {
-		return nil, nil
-	}
-	subAgents := make([]agentdelegation.Child, 0, len(subConfigs))
-	for _, sub := range subConfigs {
-		if !config.SubAgentAllowedForParent(sub, parent.Kind) {
-			continue
-		}
-		subAgent, err := buildConfiguredSubAgent(ctx, cfg, parent, parentTools, projectContext, sub)
-		if err != nil {
-			return nil, err
-		}
-		subAgents = append(subAgents, subAgent)
-	}
-	return subAgents, nil
-}
-
-func buildConfiguredSubAgent(
-	ctx context.Context,
-	cfg *config.Config,
-	parent agentBuildSpec,
-	parentTools config.ResolvedAgentToolSettings,
-	projectContext agentcontext.ContextSource,
-	sub config.SubAgentConfig,
-) (agentdelegation.Child, error) {
-	composition, err := composeSubAgentInstruction(cfg, parent, sub)
-	if err != nil {
-		return agentdelegation.Child{}, fmt.Errorf("assemble sub Agent system prompt id=%s: %w", sub.ID, err)
-	}
-	resolvedModel := config.ResolveSubAgentModel(cfg, parent.Kind, sub)
-	modelCfg, err := modelio.ConfigFromResolved(resolvedModel)
-	if err != nil {
-		return agentdelegation.Child{}, fmt.Errorf("resolve sub Agent model configuration id=%s: %w", sub.ID, err)
-	}
-	subChatModel, err := modelio.NewChatModel(ctx, modelCfg)
-	if err != nil {
-		return agentdelegation.Child{}, fmt.Errorf("创建子 Agent 模型失败 id=%s: %w", sub.ID, err)
-	}
-	toolSettings := config.ResolveSubAgentTools(parentTools, sub.Tools)
-	assembly, err := buildChatModelAgentAssembly(ctx, cfg, chatModelAgentAssemblySpec{
-		Kind:                  sub.ID,
-		SystemPrompt:          composition,
-		ToolPolicyKind:        parent.Kind,
-		ModelCfg:              modelCfg,
-		ToolSettings:          toolSettings,
-		EnableSkills:          parent.EnableSkills,
-		ExtraToolsFactory:     parent.ExtraToolsFactory,
-		ContextWindowTokens:   resolvedModel.ContextWindowTokens,
-		ProviderInputMaxBytes: config.ResolveAgentContext(cfg, parent.Kind).MaxProviderInputBytes,
-	})
-	if err != nil {
-		return agentdelegation.Child{}, err
-	}
-	modelIdentity, err := providers.ModelIdentity(modelCfg)
-	if err != nil {
-		return agentdelegation.Child{}, fmt.Errorf("resolve sub Agent model identity id=%s: %w", sub.ID, err)
-	}
-	return buildChildDefinition(cfg, childDefinitionSpec{
-		ParentKind: parent.Kind, Name: sub.ID, Description: sub.Description,
-		Composition: assembly.SystemPrompt, Model: subChatModel, ModelIdentity: modelIdentity,
-		Context:            projectContext,
-		ModelContextWindow: resolvedModel.ContextWindowTokens,
-		PluginTools:        parent.PluginTools,
-		Tools:              assembly.Tools, Middlewares: assembly.Middlewares,
-	})
-}
-
-type childDefinitionSpec struct {
-	PluginTools        agenttool.Toolset
-	ParentKind         string
-	Name               string
-	Description        string
-	Composition        prompts.SystemPromptComposition
-	Context            agentcontext.ContextSource
-	Model              agentmodel.BaseChatModel
-	ModelIdentity      agentschema.CapabilityIdentity
-	ModelContextWindow int
-	Tools              []agenttool.ToolDefinition
-	Middlewares        []agentmiddleware.Middleware
-}
-
-func buildChildDefinition(cfg *config.Config, spec childDefinitionSpec) (agentdelegation.Child, error) {
-	compaction, err := agentcompaction.NewAgentManagerForModel(cfg, spec.ParentKind, spec.ModelContextWindow)
-	if err != nil {
-		return agentdelegation.Child{}, err
-	}
-	permissionMode := config.AgentApprovalAsk
-	var permissionRules []config.AgentApprovalRule
-	if cfg != nil {
-		permissionMode = config.NormalizeAgentApprovalMode(cfg.AgentApprovalMode)
-		permissionRules = config.NormalizeAgentApprovalRules(cfg.AgentApprovalRules)
-	}
-	permission, err := agentlifecycle.NewPermissionPolicy(agentlifecycle.PermissionConfig{
-		Mode: permissionMode, ProjectID: configProjectID(cfg), Workspace: configWorkspace(cfg),
-		NonInteractive: true, Rules: permissionRules,
-	})
-	if err != nil {
-		return agentdelegation.Child{}, err
-	}
-	tools, err := agenttool.StaticToolsIdentified(denovaCapabilityIdentity("denova.child.tools", struct {
-		Parent string
-		Name   string
-	}{spec.ParentKind, spec.Name}), spec.Tools...)
-	if err != nil {
-		return agentdelegation.Child{}, fmt.Errorf("construct delegated Agent Toolset %q: %w", spec.Name, err)
-	}
-	if spec.PluginTools != nil {
-		tools, err = agenttool.CombineToolsets(tools, spec.PluginTools)
-		if err != nil {
-			return agentdelegation.Child{}, err
-		}
-	}
-	definition := agent.Definition{
-		Key:  "denova." + spec.ParentKind + ".child." + spec.Name,
-		Name: spec.Name, Description: spec.Description,
-		Model: spec.Model, ModelIdentity: spec.ModelIdentity,
-		Instructions: spec.Composition.Instruction(), Context: spec.Context, Tools: tools,
-		Middlewares: identifyDenovaMiddlewares(spec.ParentKind+".child."+spec.Name, cfg, spec.Middlewares),
-		ResultProcessor: agenttoolresult.Standard(agenttoolresult.Policy{
-			MaxBytes:            toolresult.LimitBytes(cfg),
-			ContextWindowTokens: spec.ModelContextWindow,
-		}),
-		// Goals are a root product workflow. Delegated Agents keep isolated
-		// task transcripts and must not create or continue a parent Goal.
-		Compaction: compaction, Permission: permission,
-		Elision:   agentcompaction.NewElisionPolicyForModel(cfg, spec.ParentKind, spec.ModelContextWindow),
-		Execution: agentExecutionPolicy(cfg),
-	}
-	behavior, err := agent.DefinitionBehaviorIdentity(definition)
-	if err != nil {
-		return agentdelegation.Child{}, fmt.Errorf("fingerprint delegated Agent %q: %w", spec.Name, err)
-	}
-	identity := agentschema.CapabilityIdentity{Kind: "denova.child", Version: 1, ConfigHash: behavior}
-	return agentdelegation.Child{
-		Name: spec.Name, Description: spec.Description, Definition: definition, Identity: identity,
-	}, nil
-}
-
-func buildSubAgentInstruction(parent agentBuildSpec, sub config.SubAgentConfig) string {
-	composition, err := composeSubAgentInstruction(&config.Config{}, parent, sub)
-	if err != nil {
-		return ""
-	}
-	return composition.Instruction()
-}
-
-func composeSubAgentInstruction(cfg *config.Config, parent agentBuildSpec, sub config.SubAgentConfig) (prompts.SystemPromptComposition, error) {
-	parentComposition, err := resolveAgentSystemPrompt(cfg, parent)
-	if err != nil {
-		return prompts.SystemPromptComposition{}, err
-	}
-	return prompts.ComposeSubAgentInstruction(cfg, parentComposition, sub)
-}
-
-func configMaxIteration(cfg *config.Config) int {
-	if cfg == nil || cfg.MaxIteration <= 0 {
-		return 0
-	}
-	return cfg.MaxIteration
-}
-
-func configIdleTimeout(cfg *config.Config) time.Duration {
-	if cfg == nil || cfg.AgentIdleTimeoutSeconds <= 0 {
-		return 0
-	}
-	return time.Duration(cfg.AgentIdleTimeoutSeconds) * time.Second
+	return cfg.ProjectID, cfg.Workspace
 }
 
 func agentExecutionPolicy(cfg *config.Config) agentexecution.ExecutionPolicy {
 	policy := modelio.ModelExecutionPolicy(cfg)
-	policy.MaxIterations = configMaxIteration(cfg)
-	policy.ToolParallelism = configToolParallelism(cfg)
-	policy.IdleTimeout = configIdleTimeout(cfg)
+	toolPar := 0
+	if cfg != nil {
+		if cfg.MaxIteration > 0 {
+			policy.MaxIterations = cfg.MaxIteration
+		}
+		if cfg.AgentIdleTimeoutSeconds > 0 {
+			policy.IdleTimeout = time.Duration(cfg.AgentIdleTimeoutSeconds) * time.Second
+		}
+		toolPar = cfg.AgentToolParallelism
+	}
+	policy.ToolParallelism = clampPositive(toolPar, config.DefaultAgentToolParallelism, config.MaxAgentToolParallelism)
 	policy.MaxAutomaticCompactionFailures = config.DefaultContextCompactionMaxConsecutiveFailures
 	return policy
 }
-func configToolParallelism(cfg *config.Config) int {
-	if cfg == nil || cfg.AgentToolParallelism <= 0 {
-		return config.DefaultAgentToolParallelism
-	}
-	if cfg.AgentToolParallelism > config.MaxAgentToolParallelism {
-		return config.MaxAgentToolParallelism
-	}
-	return cfg.AgentToolParallelism
-}
 
-func configSubAgentParallelism(cfg *config.Config) int {
-	if cfg == nil || cfg.AgentSubAgentParallelism <= 0 {
-		return config.DefaultAgentSubAgentParallelism
+func clampPositive(v, def, hi int) int {
+	if v <= 0 {
+		return def
 	}
-	if cfg.AgentSubAgentParallelism > config.MaxAgentSubAgentParallelism {
-		return config.MaxAgentSubAgentParallelism
-	}
-	return cfg.AgentSubAgentParallelism
+	return min(v, hi)
 }

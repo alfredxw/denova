@@ -33,7 +33,6 @@ const (
 	toolExecutionGateCapacity   int64 = 1<<63 - 1
 )
 
-// ToolAccessMode is a turn-scoped restriction layered over the Agent's capabilities.
 type ToolAccessMode string
 
 const (
@@ -43,7 +42,6 @@ const (
 
 type toolAccessModeContextKey struct{}
 
-// ContextWithToolAccessMode binds an access policy inherited by child invocations.
 func ContextWithToolAccessMode(ctx context.Context, mode ToolAccessMode) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
@@ -67,7 +65,6 @@ func toolAllowedByAccessMode(mode ToolAccessMode, d sdktool.ToolDescriptor) bool
 		(d.MutationScope == sdktool.ToolMutationSession && (d.Capability == config.AgentToolAsk || d.Capability == config.AgentToolTodo))))
 }
 
-// OrchestratorConfig declares the product policy applied around every tool call.
 type OrchestratorConfig struct {
 	AgentKind, PolicyKind string
 	ToolSettings          config.ResolvedAgentToolSettings
@@ -76,8 +73,6 @@ type OrchestratorConfig struct {
 	ToolResultMaxBytes    int
 }
 
-// OrchestratorMiddleware is Denova's product-level tool seam for tool settings,
-// workspace execution coordination, lifecycle receipts, and result projection.
 type OrchestratorMiddleware struct {
 	*agentmiddleware.BaseMiddleware
 	cfg           OrchestratorConfig
@@ -93,11 +88,10 @@ func (m *OrchestratorMiddleware) Configuration() OrchestratorConfig {
 		return OrchestratorConfig{}
 	}
 	out := m.cfg
-	out.PolicyKind, out.ToolResultMaxBytes = m.effectivePolicyKind(), m.toolResultLimitBytes()
+	out.PolicyKind, out.ToolResultMaxBytes = m.effectivePolicyKind(), toolresult.NormalizeLimitBytes(m.cfg.ToolResultMaxBytes)
 	return out
 }
 
-// BeforeAgent removes disallowed tool definitions before the provider sees schemas.
 func (m *OrchestratorMiddleware) BeforeAgent(ctx context.Context, run *agentmiddleware.RunContext) (context.Context, *agentmiddleware.RunContext, error) {
 	mode := toolAccessModeFromContext(ctx)
 	if run == nil || mode == ToolAccessModeDefault {
@@ -114,7 +108,9 @@ func (m *OrchestratorMiddleware) BeforeAgent(ctx context.Context, run *agentmidd
 	return ctx, &next, nil
 }
 
-type interactiveStoryToolMiddleware struct{ *agentmiddleware.BaseMiddleware }
+type interactiveStoryToolMiddleware struct {
+	*agentmiddleware.BaseMiddleware
+}
 
 func NewInteractiveStoryMiddleware() agentmiddleware.Middleware {
 	return &interactiveStoryToolMiddleware{&agentmiddleware.BaseMiddleware{}}
@@ -129,20 +125,24 @@ func (m *interactiveStoryToolMiddleware) WrapToolCall(_ context.Context, endpoin
 	}, nil
 }
 
-func toolName(toolCtx *agentmiddleware.ToolContext) string {
-	if toolCtx == nil {
+func toolName(tc *agentmiddleware.ToolContext) string {
+	if tc == nil {
 		return ""
 	}
-	return toolCtx.Name
+	return tc.Name
 }
 
-func isInteractiveStoryForbiddenMutation(toolCtx *agentmiddleware.ToolContext) bool {
-	if toolCtx != nil && (toolCtx.Definition.Descriptor.Capability == config.AgentToolShell || toolCtx.Definition.Descriptor.MutationScope == sdktool.ToolMutationWorkspace) {
+var interactiveForbiddenNames = map[string]bool{
+	"write": true, "edit": true, "bash": true, "pwsh": true, "delete_file": true,
+	"create_file": true, "move_file": true, "copy_file": true, "rename_file": true, "mkdir": true, "remove_file": true,
+}
+
+func isInteractiveStoryForbiddenMutation(tc *agentmiddleware.ToolContext) bool {
+	if tc != nil && (tc.Definition.Descriptor.Capability == config.AgentToolShell || tc.Definition.Descriptor.MutationScope == sdktool.ToolMutationWorkspace) {
 		return true
 	}
-	name := strings.ToLower(strings.TrimSpace(toolName(toolCtx)))
-	switch name {
-	case "write", "edit", "bash", "pwsh", "delete_file", "create_file", "move_file", "copy_file", "rename_file", "mkdir", "remove_file":
+	name := strings.ToLower(strings.TrimSpace(toolName(tc)))
+	if interactiveForbiddenNames[name] {
 		return true
 	}
 	for _, p := range []string{"write_", "edit_", "delete_", "create_", "move_", "copy_", "rename_"} {
@@ -235,12 +235,11 @@ func recordToolExecution(ctx context.Context, rec agenttool.ExecutionRecord) {
 }
 
 func appendAgentMutationEffect(res agentschema.ToolResult, rec agenttool.ExecutionRecord) (agentschema.ToolResult, error) {
-	if eff, ok, err := AgentToolMutationEffect(rec); err != nil || !ok {
-		return res, err
-	} else {
+	eff, ok, err := AgentToolMutationEffect(rec)
+	if err == nil && ok {
 		res.Effects = append(res.Effects, eff)
-		return res, nil
 	}
+	return res, err
 }
 
 func projectToolError(decision agenttool.Decision, args string, returned agentschema.ToolResult, err error, maxBytes int) (agentschema.ToolResult, agenttool.ExecutionRecord) {
@@ -252,9 +251,7 @@ func projectToolError(decision agenttool.Decision, args string, returned agentsc
 		msg = fmt.Sprintf("[tool error] %v", err)
 	}
 	errRes := sdktool.ToolErrorResult(strings.ToValidUTF8(msg, "\uFFFD"), display)
-	errRes.Details = append([]byte(nil), returned.Details...)
-	errRes.Artifacts = append([]agentschema.ToolArtifactRef(nil), returned.Artifacts...)
-	errRes.ContextHints = returned.ContextHints
+	errRes.Details, errRes.Artifacts, errRes.ContextHints = append([]byte(nil), returned.Details...), append([]agentschema.ToolArtifactRef(nil), returned.Artifacts...), returned.ContextHints
 	errRes.Metadata.OriginalModelBytes, errRes.Metadata.OriginalDisplayBytes = returned.Metadata.OriginalModelBytes, returned.Metadata.OriginalDisplayBytes
 	errRes.Metadata.ModelTruncated, errRes.Metadata.DisplayTruncated = returned.Metadata.ModelTruncated, returned.Metadata.DisplayTruncated
 	errRes.Metadata.ArtifactPersistence = returned.Metadata.ArtifactPersistence
@@ -301,7 +298,14 @@ func (m *OrchestratorMiddleware) acquireToolExecution(ctx context.Context, d age
 	if m == nil || m.executionGate == nil {
 		return func() {}, nil
 	}
-	return m.executionGate.acquire(ctx, executionModeForTool(toolresult.ManifestForDefinition(d.ToolName, d.Descriptor)))
+	mode := toolExecutionExclusive
+	switch d.Descriptor.Execution {
+	case agenttool.ToolExecutionChild, agenttool.ToolExecutionInteractiveWait:
+		mode = toolExecutionUncoordinated
+	case agenttool.ToolExecutionParallelRead:
+		mode = toolExecutionParallelRead
+	}
+	return m.executionGate.acquire(ctx, mode)
 }
 
 func (m *OrchestratorMiddleware) toolResultLimitBytes() int {
@@ -340,13 +344,13 @@ func (m *OrchestratorMiddleware) buildToolDecision(ctx context.Context, toolCtx 
 		MutationScope: manifest.MutationScope, PostCheck: manifest.PostCheck,
 		Target: toolresult.TargetFromArguments(args), ArgsBytes: len(args), Descriptor: manifest.ToolDescriptor,
 	}
+	mode := toolAccessModeFromContext(ctx)
 	switch {
 	case m != nil && m.effectivePolicyKind() == agentrun.AgentKindInteractiveStory && isInteractiveStoryForbiddenMutation(toolCtx):
 		d.Action, d.Reason = "blocked", interactiveStoryWriteToolBlockedMessage(name)
 	case m != nil && m.cfg.EnforceToolSettings && !declared:
 		d.Action, d.Reason = "blocked", fmt.Sprintf("[tool error] Tool %q has no explicit ToolDescriptor and was rejected before execution.", manifest.Name)
-	case !toolAllowedByAccessMode(toolAccessModeFromContext(ctx), manifest.ToolDescriptor):
-		mode := toolAccessModeFromContext(ctx)
+	case !toolAllowedByAccessMode(mode, manifest.ToolDescriptor):
 		d.Action = "blocked"
 		if mode == ToolAccessModePlanReadOnly {
 			d.Reason = fmt.Sprintf("[tool error] Plan Mode is read-only and blocked tool %q (capability %q, mutation scope %s). Approve the plan or switch to Chat Mode before using it.", manifest.Name, manifest.Capability, manifest.MutationScope)
@@ -359,27 +363,13 @@ func (m *OrchestratorMiddleware) buildToolDecision(ctx context.Context, toolCtx 
 	return d
 }
 
-// --- Model output & JSON argument safety ---
-
 var incompleteFinishDescriptions = map[agentmodel.ModelFinishReasonClass]struct {
 	reason, explanation string
 	retryable           bool
 }{
-	agentmodel.ModelFinishReasonOutputLimit: {
-		"model_output_token_limit",
-		"The model reached its output-token limit, so the tool arguments are incomplete. Denova blocked execution with no side effects; retry with shorter arguments or split the task.",
-		true,
-	},
-	agentmodel.ModelFinishReasonContextLimit: {
-		"model_context_window_exceeded",
-		"The model reached its context-window limit, so the tool arguments are incomplete. Denova blocked execution with no side effects; reduce the request or output limit before retrying.",
-		true,
-	},
-	agentmodel.ModelFinishReasonContentFilter: {
-		"model_output_interrupted_by_content_filter",
-		"Content filtering interrupted the model response, so the tool arguments are incomplete. Denova blocked execution with no side effects.",
-		false,
-	},
+	agentmodel.ModelFinishReasonOutputLimit:   {"model_output_token_limit", "The model reached its output-token limit, so the tool arguments are incomplete. Denova blocked execution with no side effects; retry with shorter arguments or split the task.", true},
+	agentmodel.ModelFinishReasonContextLimit:  {"model_context_window_exceeded", "The model reached its context-window limit, so the tool arguments are incomplete. Denova blocked execution with no side effects; reduce the request or output limit before retrying.", true},
+	agentmodel.ModelFinishReasonContentFilter: {"model_output_interrupted_by_content_filter", "Content filtering interrupted the model response, so the tool arguments are incomplete. Denova blocked execution with no side effects.", false},
 }
 
 func applyToolCallSafety(d agenttool.Decision, args string, outcome agentrun.LLMOutcome) agenttool.Decision {
@@ -394,8 +384,8 @@ func applyToolCallSafety(d agenttool.Decision, args string, outcome agentrun.LLM
 			}
 			info, ok := incompleteFinishDescriptions[class]
 			if !ok {
-				info.reason, info.retryable = "model_output_incomplete", true
-				info.explanation = "The provider returned an incomplete model response, so the tool arguments may be incomplete. Denova blocked execution with no side effects; retry the model step."
+				info.reason, info.retryable, info.explanation = "model_output_incomplete", true,
+					"The provider returned an incomplete model response, so the tool arguments may be incomplete. Denova blocked execution with no side effects; retry the model step."
 			}
 			d.Action = "blocked"
 			d.Reason = fmt.Sprintf("[tool error]\ntype: incomplete_tool_arguments\ntool: %s\nreason: %s\nretryable: %t\nworkspace_mutated: false\nargs_complete: false\nargs_bytes: %d\nmodel_finish_reason: %s\ntarget: %s\n\n%s",
@@ -418,14 +408,13 @@ func applyToolCallSafety(d agenttool.Decision, args string, outcome agentrun.LLM
 	return d
 }
 
-// --- Workspace execution gate ---
-
-type toolExecutionGate struct {
-	init      sync.Once
-	admission *semaphore.Weighted
-}
-
-type toolExecutionMode uint8
+type (
+	toolExecutionGate struct {
+		init      sync.Once
+		admission *semaphore.Weighted
+	}
+	toolExecutionMode uint8
+)
 
 const (
 	toolExecutionExclusive toolExecutionMode = iota
@@ -473,19 +462,6 @@ func (g *toolExecutionGate) acquire(ctx context.Context, mode toolExecutionMode)
 	return func() { once.Do(func() { g.admission.Release(weight) }) }, nil
 }
 
-func executionModeForTool(m toolresult.Manifest) toolExecutionMode {
-	switch m.Execution {
-	case agenttool.ToolExecutionChild, agenttool.ToolExecutionInteractiveWait:
-		return toolExecutionUncoordinated
-	case agenttool.ToolExecutionParallelRead:
-		return toolExecutionParallelRead
-	default:
-		return toolExecutionExclusive
-	}
-}
-
-// --- Receipt projection ---
-
 func toolResultDomainPayload(res agentschema.ToolResult) []byte {
 	if len(res.Details) != 0 && json.Valid(res.Details) {
 		return res.Details
@@ -503,7 +479,7 @@ func applyInteractiveTurnReceiptToExecutionRecord(rec *agenttool.ExecutionRecord
 		Diagnostics  []json.RawMessage `json:"diagnostics"`
 		RetryModules []string          `json:"retry_modules"`
 	}
-	if err := json.Unmarshal(toolResultDomainPayload(res), &receipt); err != nil || receipt.ModuleStatus == nil {
+	if json.Unmarshal(toolResultDomainPayload(res), &receipt) != nil || receipt.ModuleStatus == nil {
 		return
 	}
 	rec.DomainDiagnosticCount, rec.RetryModules = len(receipt.Diagnostics), append([]string(nil), receipt.RetryModules...)
@@ -547,7 +523,7 @@ func applyToolMutationReceiptToExecutionRecord(rec *agenttool.ExecutionRecord, r
 			return
 		}
 	}
-	imgTarget := ""
+	var imgTarget string
 	if ill, err := producttools.ParseChapterIllustrationResult(rec.ToolName, payload); err == nil && ill != nil {
 		imgTarget = strings.TrimSpace(ill.ImagePath)
 	} else if inter, err := producttools.ParseInteractiveImageResult(rec.ToolName, payload); err == nil && inter != nil {

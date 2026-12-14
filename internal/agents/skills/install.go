@@ -110,11 +110,10 @@ func discoverSkillDirs(root string) ([]string, error) {
 	seen, out := map[string]bool{}, []string{}
 	add := func(d string) {
 		if d = filepath.Clean(d); !seen[d] {
-			seen[d] = true
-			out = append(out, d)
+			seen[d], out = true, append(out, d)
 		}
 	}
-	var walk func(dir string, depth int) error
+	var walk func(string, int) error
 	walk = func(dir string, depth int) error {
 		entries, err := os.ReadDir(dir)
 		if err != nil {
@@ -171,7 +170,6 @@ func validateArchiveURL(u *urlpkg.URL) error {
 	return nil
 }
 
-// DownloadRemoteArchive downloads and validates an HTTPS Skill ZIP archive.
 func DownloadRemoteArchive(ctx context.Context, archiveURL string) ([]byte, error) {
 	u, err := urlpkg.Parse(strings.TrimSpace(archiveURL))
 	if err != nil || validateArchiveURL(u) != nil {
@@ -209,7 +207,6 @@ func DownloadRemoteArchive(ctx context.Context, archiveURL string) ([]byte, erro
 	return data, nil
 }
 
-// MigrateWorkspaceSkills copies legacy book-owned Skill bundles into <book>/skills.
 func MigrateWorkspaceSkills(workspace string) error {
 	if workspace = normalizePath(workspace); workspace == "" {
 		return nil
@@ -246,42 +243,17 @@ func MigrateWorkspaceSkills(workspace string) error {
 				errs = append(errs, err)
 				continue
 			}
-			if err := publishMigratedBundle(srcSkill, targetRoot, dstSkill, e.Name()); err != nil {
+			if err := stageAndPublishDir(srcSkill, targetRoot, dstSkill, e.Name(), ".migrate-*", nil, true); err != nil {
 				errs = append(errs, err)
 				continue
+			}
+			if err := localfs.SyncDirectory(targetRoot); err != nil {
+				slog.ErrorContext(context.Background(), fmt.Sprintf("[skills] migrated Skill directory durability failed path=%s err=%v", targetRoot, err))
 			}
 			slog.InfoContext(context.Background(), fmt.Sprintf("[skills] migrated legacy workspace Skill source=%s target=%s", srcSkill, dstSkill))
 		}
 	}
 	return errors.Join(errs...)
-}
-
-func publishMigratedBundle(srcSkill, targetRoot, dstSkill, name string) error {
-	if err := os.MkdirAll(targetRoot, 0o755); err != nil {
-		return err
-	}
-	stage, err := os.MkdirTemp(targetRoot, ".migrate-*")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(stage)
-	staged := filepath.Join(stage, name)
-	if err := copySkillDir(srcSkill, staged); err != nil {
-		return err
-	}
-	if _, err := os.Stat(dstSkill); err == nil {
-		return nil
-	}
-	if err := os.Rename(staged, dstSkill); err != nil {
-		if _, statErr := os.Stat(dstSkill); statErr == nil {
-			return nil
-		}
-		return err
-	}
-	if err := localfs.SyncDirectory(targetRoot); err != nil {
-		slog.ErrorContext(context.Background(), fmt.Sprintf("[skills] migrated Skill directory durability failed path=%s err=%v", targetRoot, err))
-	}
-	return nil
 }
 
 func copySkillDir(src, dst string) error {
@@ -295,8 +267,7 @@ func copySkillDir(src, dst string) error {
 		if err != nil {
 			return err
 		}
-		cleaned := path.Clean(strings.ReplaceAll(filepath.ToSlash(rel), "\\", "/"))
-		target := filepath.Clean(dst)
+		cleaned, target := path.Clean(strings.ReplaceAll(filepath.ToSlash(rel), "\\", "/")), filepath.Clean(dst)
 		if cleaned != "." {
 			if path.IsAbs(cleaned) || !filepath.IsLocal(filepath.FromSlash(cleaned)) {
 				return fmt.Errorf("Skill archive contains invalid path: %s", rel)
@@ -340,8 +311,7 @@ func copySkillDir(src, dst string) error {
 		if err := errors.Join(copyErr, out.Close()); err != nil {
 			return err
 		}
-		total += n
-		if n > rem || total > maxInstallExtractedBytes {
+		if total += n; n > rem || total > maxInstallExtractedBytes {
 			return errors.New("Skill content is too large")
 		}
 		return nil

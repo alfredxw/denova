@@ -1,5 +1,4 @@
-// Package toolartifact provides the workspace-bounded implementation behind
-// Agent's provider-neutral ToolArtifactStore contract.
+// Package toolartifact provides the workspace-bounded implementation behind ToolArtifactStore.
 package toolartifact
 
 import (
@@ -23,18 +22,13 @@ import (
 	agenttool "github.com/alfredxw/denova/agent/tool"
 )
 
-// WorkspaceScopeOwner identifies one level in an artifact ownership hierarchy.
-type WorkspaceScopeOwner struct {
-	Kind, ID string
-}
+type WorkspaceScopeOwner struct{ Kind, ID string }
 
-// WorkspaceScope is an immutable, validated ownership path beneath the workspace artifact directory.
 type WorkspaceScope struct {
 	namespace string
 	owners    []WorkspaceScopeOwner
 }
 
-// NewWorkspaceScope creates an owned artifact scope requiring at least one owner.
 func NewWorkspaceScope(namespace string, owners ...WorkspaceScopeOwner) (WorkspaceScope, error) {
 	if namespace = strings.TrimSpace(namespace); !validScopeLabel(namespace) {
 		return WorkspaceScope{}, fmt.Errorf("invalid artifact scope namespace %q", namespace)
@@ -56,7 +50,6 @@ func NewWorkspaceScope(namespace string, owners ...WorkspaceScopeOwner) (Workspa
 	return WorkspaceScope{namespace, validated}, nil
 }
 
-// NewWorkspaceScopeStore creates a lazy artifact store for one validated workspace-owned scope.
 func NewWorkspaceScopeStore(workspaceRoot string, scope WorkspaceScope) (*Store, error) {
 	boundary, artifactRoot, err := resolveWorkspaceScope(workspaceRoot, scope)
 	if err != nil {
@@ -65,13 +58,11 @@ func NewWorkspaceScopeStore(workspaceRoot string, scope WorkspaceScope) (*Store,
 	return NewBoundedStore(boundary, artifactRoot)
 }
 
-// WorkspaceScopeRoot resolves the absolute directory owned by scope without creating it.
 func WorkspaceScopeRoot(workspaceRoot string, scope WorkspaceScope) (string, error) {
 	_, artifactRoot, err := resolveWorkspaceScope(workspaceRoot, scope)
 	return artifactRoot, err
 }
 
-// RemoveWorkspaceScope removes exactly one validated owned directory subtree through os.Root.
 func RemoveWorkspaceScope(workspaceRoot string, scope WorkspaceScope) error {
 	boundary, artifactRoot, err := resolveWorkspaceScope(workspaceRoot, scope)
 	if err != nil {
@@ -121,12 +112,8 @@ func resolveWorkspaceScope(workspaceRoot string, scope WorkspaceScope) (string, 
 	return boundary, workspacelayout.Path(boundary, parts...), nil
 }
 
-// Store publishes immutable artifacts beneath one already-existing boundary using os.Root.
-type Store struct {
-	boundaryRoot, artifactRoot string
-}
+type Store struct{ boundaryRoot, artifactRoot string }
 
-// NewStateStore creates a lazy store beneath one Project Store root for an opaque Session scope.
 func NewStateStore(stateRoot, scopeID string) (*Store, error) {
 	if scopeID = strings.TrimSpace(scopeID); scopeID == "" {
 		return nil, errors.New("artifact scope ID is required")
@@ -138,7 +125,6 @@ func NewStateStore(stateRoot, scopeID string) (*Store, error) {
 	return NewBoundedStore(canonical, filepath.Join(canonical, "artifacts", "scope-"+digest16(scopeID)))
 }
 
-// NewBoundedStore creates a lazy store whose artifact directory is a strict descendant of boundaryRoot.
 func NewBoundedStore(boundaryRoot, artifactRoot string) (*Store, error) {
 	boundaryRoot, artifactRoot = strings.TrimSpace(boundaryRoot), strings.TrimSpace(artifactRoot)
 	if !filepath.IsAbs(boundaryRoot) || !filepath.IsAbs(artifactRoot) {
@@ -214,8 +200,6 @@ func (store *Store) BeginToolArtifact(ctx context.Context, req agenttool.ToolArt
 	}, nil
 }
 
-// VerifyToolArtifact proves that ref names a complete artifact published in this store
-// for the expected execution identity.
 func (store *Store) VerifyToolArtifact(ctx context.Context, ref agentschema.ToolArtifactRef, expected agenttool.ToolArtifactRequest) error {
 	if err := store.checkReady(ctx); err != nil {
 		return err
@@ -257,7 +241,6 @@ func (store *Store) VerifyToolArtifact(ctx context.Context, ref agentschema.Tool
 	return nil
 }
 
-// ResolveToolArtifactPath validates a durable relative reference and projects it beneath this store's boundary.
 func (store *Store) ResolveToolArtifactPath(ctx context.Context, readablePath string) (string, error) {
 	if err := store.checkReady(ctx); err != nil {
 		return "", err
@@ -350,9 +333,13 @@ func (w *writer) Commit() (agentschema.ToolArtifactRef, error) {
 		}
 	}
 	w.terminal = true
+	tokens := 0
+	if w.byteSize > 0 {
+		tokens = int(min((w.byteSize+3)/4, int64(^uint(0)>>1)))
+	}
 	ref := agentschema.ToolArtifactRef{
 		ID: w.id, Purpose: w.purpose, ReadablePath: w.finalName, ContentType: w.contentType,
-		EstimatedBytes: w.byteSize, EstimatedTokens: estimatedTokens(w.byteSize), Complete: true,
+		EstimatedBytes: w.byteSize, EstimatedTokens: tokens, Complete: true,
 		SHA256: hex.EncodeToString(w.digest.Sum(nil)),
 	}
 	_ = w.root.Close()
@@ -515,11 +502,4 @@ func syncArtifactDirectory(root *os.Root, dir string) error {
 	}
 	defer h.Close()
 	return h.Sync()
-}
-
-func estimatedTokens(n int64) int {
-	if n <= 0 {
-		return 0
-	}
-	return int(min((n+3)/4, int64(^uint(0)>>1)))
 }

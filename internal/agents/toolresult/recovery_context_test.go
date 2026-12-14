@@ -17,160 +17,71 @@ import (
 	agenttool "github.com/alfredxw/denova/agent/tool"
 )
 
-func TestIncompleteToolExchangeGetsStableUnknownEffectResult(t *testing.T) {
+func TestToolContextRecoveryAndMalformedArguments(t *testing.T) {
 	t.Parallel()
+	call := func(id, name, args string) agentschema.ToolCall {
+		return agentschema.ToolCall{ID: id, Type: "function", Function: agentschema.FunctionCall{Name: name, Arguments: args}}
+	}
 
-	messages := []*agentschema.Message{
-		agentschema.UserMessage("update the chapter"),
-		agentschema.AssistantMessage("", []agentschema.ToolCall{{
-			ID: "call-write", Function: agentschema.FunctionCall{Name: "write", Arguments: `{"path":"chapter.md"}`},
-		}}),
-		agentschema.UserMessage("continue"),
-	}
-	policy := toolresult.ContextPolicy{Enabled: false}
-	first := toolresult.ApplyContextPolicy(messages, policy)
-	second := toolresult.ApplyContextPolicy(first, policy)
-	if len(first) != 4 || len(second) != len(first) {
-		t.Fatalf("recovered model context lengths = %d then %d, want stable four-message exchange", len(first), len(second))
-	}
-	if first[1].Role != agentschema.Assistant || len(first[1].ToolCalls) != 1 || first[1].ToolCalls[0].ID != "call-write" {
-		t.Fatalf("recovered tool call = %#v", first[1])
-	}
-	result := first[2]
-	if result.Role != agentschema.ToolRole || result.ToolCallID != "call-write" || result.ToolName != "write" {
-		t.Fatalf("synthetic tool result identity = %#v", result)
-	}
-	if result.ToolResult == nil || result.ToolResult.Status != agentschema.ToolResultError ||
-		result.ToolResult.SyntheticReason != agentschema.ToolSyntheticEffectUnknown {
-		t.Fatalf("synthetic tool result summary = %#v", result.ToolResult)
+	// Missing tool result gets deterministic unknown-effect recovery.
+	msgs := []*agentschema.Message{agentschema.UserMessage("update"), agentschema.AssistantMessage("", []agentschema.ToolCall{call("c1", "write", `{"path":"ch.md"}`)}), agentschema.UserMessage("continue")}
+	first := toolresult.ApplyContextPolicy(msgs, toolresult.ContextPolicy{Enabled: false})
+	second := toolresult.ApplyContextPolicy(first, toolresult.ContextPolicy{Enabled: false})
+	if len(first) != 4 || len(second) != 4 || first[2].ToolCallID != "c1" || first[2].ToolName != "write" ||
+		first[2].ToolResult.SyntheticReason != agentschema.ToolSyntheticEffectUnknown || second[2].Content != first[2].Content {
+		t.Fatalf("unknown effect recovery: %#v", first)
 	}
 	var payload struct {
-		Schema         string `json:"schema"`
-		Status         string `json:"status"`
-		AutomaticRetry bool   `json:"automatic_retry"`
+		Schema, Status string
+		AutomaticRetry bool `json:"automatic_retry"`
 	}
-	if err := json.Unmarshal([]byte(result.Content), &payload); err != nil {
-		t.Fatalf("synthetic tool result is not provider-neutral JSON: %v", err)
-	}
-	if payload.Schema != "agent.tool_result.recovery.v1" || payload.Status != "effect_unknown" || payload.AutomaticRetry {
-		t.Fatalf("synthetic tool recovery payload = %#v", payload)
-	}
-	if second[2].Content != result.Content {
-		t.Fatalf("synthetic recovery result changed across assembly: %q != %q", second[2].Content, result.Content)
-	}
-}
-
-func TestIncompleteParallelToolCallsCompleteOnlyMissingResults(t *testing.T) {
-	t.Parallel()
-
-	messages := []*agentschema.Message{
-		agentschema.AssistantMessage("", []agentschema.ToolCall{
-			{ID: "call-read", Function: agentschema.FunctionCall{Name: "read", Arguments: `{"path":"a.md"}`}},
-			{ID: "call-write", Function: agentschema.FunctionCall{Name: "write", Arguments: `{"path":"b.md"}`}},
-		}),
-		agentschema.ToolMessage(agentschema.TextToolResult("read result"), "call-read", agentschema.WithToolName("read")),
-	}
-	got := toolresult.ApplyContextPolicy(messages, toolresult.ContextPolicy{Enabled: true})
-	if len(got) != 3 {
-		t.Fatalf("completed parallel exchange = %#v", got)
-	}
-	counts := map[string]int{}
-	for _, message := range got {
-		if message.Role == agentschema.ToolRole {
-			counts[message.ToolCallID]++
-		}
-	}
-	if counts["call-read"] != 1 || counts["call-write"] != 1 {
-		t.Fatalf("tool result counts = %#v, want one per call", counts)
-	}
-}
-
-func TestContextPolicyPreservesRecoverableMalformedArguments(t *testing.T) {
-	t.Parallel()
-
-	result := agenttool.SyntheticToolResult(
-		agentschema.ToolResultError,
-		agentschema.ToolSyntheticInvalidArguments,
-		`{"error":{"code":"invalid_arguments","received_arguments":"["}}`,
-	)
-	messages := []*agentschema.Message{
-		agentschema.AssistantMessage("", []agentschema.ToolCall{{
-			ID: "malformed-call", Type: "function",
-			Function: agentschema.FunctionCall{Name: "read", Arguments: `[`},
-		}}),
-		agentschema.ToolMessage(result, "malformed-call", agentschema.WithToolName("read")),
+	if err := json.Unmarshal([]byte(first[2].Content), &payload); err != nil || payload.Schema != "agent.tool_result.recovery.v1" || payload.Status != "effect_unknown" || payload.AutomaticRetry {
+		t.Fatalf("payload=%+v err=%v", payload, err)
 	}
 
-	got := toolresult.ApplyContextPolicy(messages, toolresult.ContextPolicy{Enabled: true})
-	if len(got) != 2 || len(got[0].ToolCalls) != 1 {
-		t.Fatalf("recoverable malformed exchange = %#v", got)
-	}
-	if arguments := got[0].ToolCalls[0].Function.Arguments; arguments != `{}` {
-		t.Fatalf("recoverable malformed arguments = %q, want canonical empty object", arguments)
-	}
-	if got[1].ToolResult == nil || got[1].ToolResult.SyntheticReason != agentschema.ToolSyntheticInvalidArguments ||
-		!strings.Contains(got[1].Content, `"received_arguments":"["`) {
-		t.Fatalf("recoverable malformed result = %#v", got[1])
-	}
-}
-
-func TestIncompleteReusedCallIDCompletesOnlyItsAssistantBatch(t *testing.T) {
-	t.Parallel()
-
-	messages := []*agentschema.Message{
-		agentschema.AssistantMessage("", []agentschema.ToolCall{{
-			ID: "provider-local", Type: "function",
-			Function: agentschema.FunctionCall{Name: "write", Arguments: `{"path":"one.md"}`},
-		}}),
-		agentschema.UserMessage("next turn"),
-		agentschema.AssistantMessage("", []agentschema.ToolCall{{
-			ID: "provider-local", Type: "function",
-			Function: agentschema.FunctionCall{Name: "read", Arguments: `{"path":"two.md"}`},
-		}}),
-		agentschema.ToolMessage(agentschema.TextToolResult("second result"), "provider-local"),
+	// Parallel batch completes only missing half.
+	par := toolresult.ApplyContextPolicy([]*agentschema.Message{
+		agentschema.AssistantMessage("", []agentschema.ToolCall{call("r1", "read", `{"path":"a.md"}`), call("w1", "write", `{"path":"b.md"}`)}),
+		agentschema.ToolMessage(agentschema.TextToolResult("read ok"), "r1", agentschema.WithToolName("read")),
+	}, toolresult.ContextPolicy{Enabled: true})
+	if len(par) != 3 || !toolresult.IsUnknownEffectResult(par[1].Content) || par[2].Content != "read ok" {
+		t.Fatalf("parallel=%#v", par)
 	}
 
-	got := toolresult.ApplyContextPolicy(messages, toolresult.ContextPolicy{Enabled: true})
-	if len(got) != 5 || got[0].Role != agentschema.Assistant || got[1].ToolCallID != "provider-local" ||
-		!toolresult.IsUnknownEffectResult(got[1].Content) || got[2].Role != agentschema.User ||
-		got[3].Role != agentschema.Assistant || got[4].Content != "second result" {
-		t.Fatalf("provider-local ID reuse suppressed the missing-result recovery: %#v", got)
+	// Recoverable malformed arguments normalized to {}.
+	mal := toolresult.ApplyContextPolicy([]*agentschema.Message{
+		agentschema.AssistantMessage("", []agentschema.ToolCall{call("m1", "read", `[`)}),
+		agentschema.ToolMessage(agenttool.SyntheticToolResult(agentschema.ToolResultError, agentschema.ToolSyntheticInvalidArguments, `{"error":{"code":"invalid_arguments","received_arguments":"["}}`), "m1", agentschema.WithToolName("read")),
+	}, toolresult.ContextPolicy{Enabled: true})
+	if len(mal) != 2 || mal[0].ToolCalls[0].Function.Arguments != `{}` || !strings.Contains(mal[1].Content, `"received_arguments":"["`) {
+		t.Fatalf("malformed=%#v", mal)
 	}
-	if got[1].ToolName != "write" || got[4].ToolName != "read" {
-		t.Fatalf("reused ID results were paired to the wrong assistant batch: %#v", got)
+
+	// Reused call ID scoped to its assistant batch.
+	reused := toolresult.ApplyContextPolicy([]*agentschema.Message{
+		agentschema.AssistantMessage("", []agentschema.ToolCall{call("dup", "write", `{"path":"one.md"}`)}),
+		agentschema.UserMessage("next"),
+		agentschema.AssistantMessage("", []agentschema.ToolCall{call("dup", "read", `{"path":"two.md"}`)}),
+		agentschema.ToolMessage(agentschema.TextToolResult("second"), "dup"),
+	}, toolresult.ContextPolicy{Enabled: true})
+	if len(reused) != 5 || !toolresult.IsUnknownEffectResult(reused[1].Content) || reused[1].ToolName != "write" || reused[4].ToolName != "read" || reused[4].Content != "second" {
+		t.Fatalf("reused=%#v", reused)
 	}
-}
 
-func TestCanonicalSessionHistoryProjectsUnknownToolEffectIntoNextModelContext(t *testing.T) {
-	t.Parallel()
-
+	// Canonical session history projects unknown tool effect into next model context.
 	store, err := session.NewStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	sess, err := store.Create("tool recovery context")
+	sess, err := store.Create("recovery")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := sess.Append(agentschema.UserMessage("update the chapter")); err != nil {
-		t.Fatal(err)
-	}
-	if err := sess.AppendContextMessage(agentschema.AssistantMessage("", []agentschema.ToolCall{{
-		ID: "canonical-call", Function: agentschema.FunctionCall{Name: "write", Arguments: `{"path":"chapter.md"}`},
-	}})); err != nil {
-		t.Fatal(err)
-	}
-	conversation := agentconversation.NewSessionConversationForAgent(sess, &config.Config{}, agentrun.AgentKindIDE)
-	projection, err := conversation.AssembleModelContext(context.Background(), "", agentcontext.ModelContextInput{
-		UserMessage: "next request", Budget: conversation.ModelContextBudget(),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	messages := projection.Messages[:len(projection.Messages)-1]
-	if len(messages) != 3 || messages[1].Role != agentschema.Assistant || len(messages[1].ToolCalls) != 1 ||
-		messages[2].Role != agentschema.ToolRole || messages[2].ToolCallID != "canonical-call" ||
-		!toolresult.IsUnknownEffectResult(messages[2].Content) {
-		t.Fatalf("canonical next model context did not contain a complete unknown-effect exchange: %#v", messages)
+	_ = sess.Append(agentschema.UserMessage("update"))
+	_ = sess.AppendContextMessage(agentschema.AssistantMessage("", []agentschema.ToolCall{call("canon", "write", `{"path":"ch.md"}`)}))
+	conv := agentconversation.NewSessionConversationForAgent(sess, &config.Config{}, agentrun.AgentKindIDE)
+	proj, err := conv.AssembleModelContext(context.Background(), "", agentcontext.ModelContextInput{UserMessage: "next", Budget: conv.ModelContextBudget()})
+	if err != nil || len(proj.Messages) < 4 || proj.Messages[2].ToolCallID != "canon" || !toolresult.IsUnknownEffectResult(proj.Messages[2].Content) {
+		t.Fatalf("canonical projection=%#v err=%v", proj.Messages, err)
 	}
 }

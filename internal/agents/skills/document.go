@@ -22,10 +22,8 @@ import (
 
 const maxSkillFileBytes int64 = 512 * 1024
 
-// ErrRevisionConflict prevents a mutation based on stale Skill state.
 var ErrRevisionConflict = errors.New("skill was updated by another operation")
 
-// MutationTarget identifies a writable Skill directory in a leased transaction.
 type MutationTarget struct {
 	Directory Directory
 	Name      string
@@ -91,19 +89,17 @@ func withSkillScope[T any](ctx context.Context, dirs []Directory, scope Scope, n
 func ReadDocument(ctx context.Context, dirs []Directory, scope Scope, name string) (Document, error) {
 	return withSkillScope(ctx, dirs, scope, name, false, func(dir Directory) (Document, error) { return readDocumentLocked(ctx, dirs, dir, name) })
 }
-
 func CreateDocumentWithMetadata(ctx context.Context, dirs []Directory, scope Scope, name string, m CreateMetadata) (Document, error) {
 	return CreateDocumentWithContent(ctx, dirs, scope, name, DefaultContentWithMetadata(name, m))
 }
-
 func CreateDocumentWithContent(ctx context.Context, dirs []Directory, scope Scope, name, content string) (Document, error) {
-	return withSkillScope(ctx, dirs, scope, name, true, func(dir Directory) (Document, error) { return writeDocumentLocked(ctx, dirs, dir, name, content, false) })
+	return withSkillScope(ctx, dirs, scope, name, true, func(dir Directory) (Document, error) {
+		return writeDocumentLocked(ctx, dirs, dir, name, content, false)
+	})
 }
-
 func SaveDocument(ctx context.Context, dirs []Directory, scope Scope, name, content string) (Document, error) {
 	return SaveDocumentIfRevision(ctx, dirs, scope, name, content, "")
 }
-
 func SaveDocumentIfRevision(ctx context.Context, dirs []Directory, scope Scope, name, content, baseRev string) (Document, error) {
 	return withSkillScope(ctx, dirs, scope, name, true, func(dir Directory) (Document, error) {
 		if err := checkDirectoryRevision(ctx, dir, name, baseRev); err != nil {
@@ -112,7 +108,6 @@ func SaveDocumentIfRevision(ctx context.Context, dirs []Directory, scope Scope, 
 		return writeDocumentLocked(ctx, dirs, dir, name, content, true)
 	})
 }
-
 func SaveDocumentAs(ctx context.Context, dirs []Directory, srcScope Scope, srcName string, dstScope Scope, dstName, content string) (Document, error) {
 	return SaveDocumentAsIfRevision(ctx, dirs, srcScope, srcName, dstScope, dstName, content, "")
 }
@@ -162,22 +157,9 @@ func SaveDocumentAsIfRevision(ctx context.Context, dirs []Directory, srcScope Sc
 		if err := validateDocumentContent(ctx, dstDir, dstName, content); err != nil {
 			return Document{}, err
 		}
-		if err := os.MkdirAll(dstDir.Path, 0o755); err != nil {
-			return Document{}, err
-		}
-		stageRoot, err := os.MkdirTemp(dstDir.Path, ".save-*")
-		if err != nil {
-			return Document{}, err
-		}
-		defer os.RemoveAll(stageRoot)
-		staged := filepath.Join(stageRoot, dstName)
-		if err := copySkillDir(srcSkillDir, staged); err != nil {
-			return Document{}, err
-		}
-		if err := os.WriteFile(filepath.Join(staged, SkillFileName), []byte(content), 0o644); err != nil {
-			return Document{}, err
-		}
-		if err := os.Rename(staged, dstSkillDir); err != nil {
+		if err := stageAndPublishDir(srcSkillDir, dstDir.Path, dstSkillDir, dstName, ".save-*", func(staged string) error {
+			return os.WriteFile(filepath.Join(staged, SkillFileName), []byte(content), 0o644)
+		}, false); err != nil {
 			return Document{}, err
 		}
 		if srcDir.Writable {
@@ -187,6 +169,40 @@ func SaveDocumentAsIfRevision(ctx context.Context, dirs []Directory, srcScope Sc
 		}
 		return readDocumentLocked(ctx, dirs, dstDir, dstName)
 	})
+}
+
+func stageAndPublishDir(srcSkillDir, dstParent, dstSkillDir, name, prefix string, afterCopy func(string) error, ignoreRaceExist bool) error {
+	if err := os.MkdirAll(dstParent, 0o755); err != nil {
+		return err
+	}
+	stageRoot, err := os.MkdirTemp(dstParent, prefix)
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(stageRoot)
+	staged := filepath.Join(stageRoot, name)
+	if err := copySkillDir(srcSkillDir, staged); err != nil {
+		return err
+	}
+	if afterCopy != nil {
+		if err := afterCopy(staged); err != nil {
+			return err
+		}
+	}
+	if ignoreRaceExist {
+		if _, err := os.Stat(dstSkillDir); err == nil {
+			return nil
+		}
+	}
+	if err := os.Rename(staged, dstSkillDir); err != nil {
+		if ignoreRaceExist {
+			if _, statErr := os.Stat(dstSkillDir); statErr == nil {
+				return nil
+			}
+		}
+		return err
+	}
+	return nil
 }
 
 func DeleteDocument(ctx context.Context, dirs []Directory, scope Scope, name string) error {
@@ -288,7 +304,7 @@ func checkFileRevision(root *os.Root, rel, expected string, required bool) (stri
 	if err != nil {
 		return "", err
 	}
-	rev, expected := skillContentRevision(data), strings.TrimSpace(expected)
+	rev, expected := fmt.Sprintf("%x", sha256.Sum256(data)), strings.TrimSpace(expected)
 	if (required && expected == "") || (expected != "" && rev != expected) {
 		return "", ErrRevisionConflict
 	}
@@ -382,7 +398,7 @@ func readSkillFileLocked(ctx context.Context, dirs []Directory, dir Directory, n
 		return FileDocument{}, err
 	}
 	doc, err := readDocumentLocked(ctx, dirs, dir, name)
-	return FileDocument{doc.SkillSummary, skillFileFromInfo(rel, info, dir.Writable), string(data), skillContentRevision(data)}, err
+	return FileDocument{doc.SkillSummary, skillFileFromInfo(rel, info, dir.Writable), string(data), fmt.Sprintf("%x", sha256.Sum256(data))}, err
 }
 
 func readUTF8SkillFile(root *os.Root, rel, display string) ([]byte, os.FileInfo, error) {
@@ -522,8 +538,6 @@ func checkDirectoryRevision(ctx context.Context, dir Directory, name, expected s
 	}
 	return nil
 }
-
-func skillContentRevision(data []byte) string { return fmt.Sprintf("%x", sha256.Sum256(data)) }
 
 func skillDirectoryRevision(ctx context.Context, root *os.Root) (string, error) {
 	h := sha256.New()

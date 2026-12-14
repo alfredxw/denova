@@ -218,11 +218,9 @@ func (r *registry) read(ctx context.Context, req readRequest) (any, error) {
 		req.Operation = opList
 	}
 	req.Resource, req.Scope, req.Query, req.Cursor = strings.TrimSpace(req.Resource), strings.TrimSpace(req.Scope), strings.TrimSpace(req.Query), strings.TrimSpace(req.Cursor)
-	seen := make(map[string]bool, len(req.IDs))
 	ids := make([]string, 0, len(req.IDs))
 	for _, v := range req.IDs {
-		if v = strings.TrimSpace(v); v != "" && !seen[v] {
-			seen[v] = true
+		if v = strings.TrimSpace(v); v != "" && !slices.Contains(ids, v) {
 			ids = append(ids, v)
 		}
 	}
@@ -260,20 +258,14 @@ func (r *registry) apply(ctx context.Context, m mutation) (mutationReceipt, erro
 	}
 	m.Operation, m.Resource = strings.TrimSpace(m.Operation), strings.TrimSpace(m.Resource)
 	m.ID, m.Scope, m.Revision = strings.TrimSpace(m.ID), strings.TrimSpace(m.Scope), strings.TrimSpace(m.Revision)
-	switch m.Operation {
-	case opCreate:
-		if len(m.Value) == 0 {
-			return mutationReceipt{}, errors.New("config_apply create requires value")
-		}
-	case opUpdate:
-		if m.ID == "" || m.Revision == "" || len(m.Value) == 0 {
-			return mutationReceipt{}, errors.New("config_apply update requires id, revision from config_read, and value")
-		}
-	case opDelete:
-		if m.ID == "" || m.Revision == "" {
-			return mutationReceipt{}, errors.New("config_apply delete requires id and revision from config_read")
-		}
-	default:
+	switch {
+	case m.Operation == opCreate && len(m.Value) == 0:
+		return mutationReceipt{}, errors.New("config_apply create requires value")
+	case m.Operation == opUpdate && (m.ID == "" || m.Revision == "" || len(m.Value) == 0):
+		return mutationReceipt{}, errors.New("config_apply update requires id, revision from config_read, and value")
+	case m.Operation == opDelete && (m.ID == "" || m.Revision == ""):
+		return mutationReceipt{}, errors.New("config_apply delete requires id and revision from config_read")
+	case m.Operation != opCreate && m.Operation != opUpdate && m.Operation != opDelete:
 		return mutationReceipt{}, fmt.Errorf("unsupported config mutation operation %q", m.Operation)
 	}
 	h, err := r.resolve(m.Resource, m.Operation, m.Scope)
@@ -327,78 +319,67 @@ func paginateRead(ctx context.Context, h resourceHandler, req readRequest) (read
 	cur := readCursor{V: 1, Op: req.Operation, F: fp}
 	if req.Cursor != "" {
 		raw, err := base64.RawURLEncoding.DecodeString(req.Cursor)
-		if err != nil || json.Unmarshal(raw, &cur) != nil || cur.V != 1 || cur.Op != req.Operation || cur.O < 0 || cur.S < 0 {
+		switch {
+		case err != nil || json.Unmarshal(raw, &cur) != nil || cur.V != 1 || cur.Op != req.Operation || cur.O < 0 || cur.S < 0:
 			return readPage{}, errors.New("config_read cursor is invalid")
-		}
-		if cur.F != fp {
+		case cur.F != fp:
 			return readPage{}, errors.New("config_read cursor does not belong to this request")
-		}
-		if isList && cur.H != "" && cur.H != catHash {
+		case isList && cur.H != "" && cur.H != catHash:
 			return readPage{}, errors.New("config_read cursor is stale because the catalog changed; restart list from the first page")
-		}
-		if cur.O > total {
+		case cur.O > total:
 			return readPage{}, errors.New("config_read cursor is outside the current result set")
-		}
-	}
-	encCur := func(off, ok int) string {
-		b, _ := json.Marshal(readCursor{1, req.Operation, off, ok, fp, catHash})
-		return base64.RawURLEncoding.EncodeToString(b)
-	}
-	setN := func(p *readPage, n int) {
-		v := n
-		if isList {
-			p.Returned = &v
-		} else {
-			p.Processed = &v
 		}
 	}
 	page := readPage{Schema: "config.read.v1", Status: "success", Resource: req.Resource, Scope: req.Scope, Items: []any{}, Total: total}
 	if isList {
 		page.Schema, page.Metadata = "config.catalog.v1", cat.Metadata
 	}
-	setN(&page, 0)
-
+	finalize := func(count, okCount int) {
+		if isList {
+			page.Returned = &count
+		} else {
+			page.Processed = &count
+		}
+		page.Truncated = cur.O+count < total
+		page.Status, page.NextCursor = "success", ""
+		if page.Truncated {
+			b, _ := json.Marshal(readCursor{1, req.Operation, cur.O + count, okCount, fp, catHash})
+			page.Status, page.NextCursor = "partial", base64.RawURLEncoding.EncodeToString(b)
+		} else if !isList && (len(page.MissingIDs) > 0 || len(page.Failures) > 0) {
+			page.Status = "partial"
+		}
+	}
+	finalize(0, cur.S)
 	count, successes := 0, cur.S
 	for i := cur.O; i < total && (req.Limit <= 0 || count < req.Limit); i++ {
-		cand := page
-		cand.Items, cand.MissingIDs, cand.Failures = append([]any(nil), page.Items...), append([]string(nil), page.MissingIDs...), append([]readFailure(nil), page.Failures...)
-		candOK := successes
+		nItems, nMiss, nFail, prevOK := len(page.Items), len(page.MissingIDs), len(page.Failures), successes
 		if isList {
-			cand.Items = append(cand.Items, cat.Items[i])
+			page.Items = append(page.Items, cat.Items[i])
 		} else {
 			id := req.IDs[i]
 			item, err := h.get(ctx, readRequest{Operation: req.Operation, Resource: req.Resource, IDs: []string{id}, Scope: req.Scope, Query: req.Query})
 			switch {
 			case err == nil:
-				cand.Items, candOK = append(cand.Items, item), candOK+1
+				page.Items, successes = append(page.Items, item), successes+1
 			case errors.Is(err, errMissing) || errors.Is(err, fs.ErrNotExist):
-				cand.MissingIDs = append(cand.MissingIDs, id)
+				page.MissingIDs = append(page.MissingIDs, id)
 			default:
-				cand.Failures = append(cand.Failures, readFailure{ID: id, Message: boundedError(err)})
+				page.Failures = append(page.Failures, readFailure{ID: id, Message: boundedError(err)})
 			}
 		}
-		setN(&cand, count+1)
-		cand.Truncated = i+1 < total
-		cand.Status, cand.NextCursor = "success", ""
-		if cand.Truncated {
-			cand.Status, cand.NextCursor = "partial", encCur(i+1, candOK)
-		}
+		finalize(count+1, successes)
 		if req.ResultMaxBytes > 0 {
-			if b, err := json.Marshal(cand); err != nil || len(b) > req.ResultMaxBytes {
+			if b, err := json.Marshal(page); err != nil || len(b) > req.ResultMaxBytes {
 				if count == 0 {
-					page, count, successes = cand, 1, candOK
+					count = 1
+				} else {
+					page.Items, page.MissingIDs, page.Failures, successes = page.Items[:nItems], page.MissingIDs[:nMiss], page.Failures[:nFail], prevOK
+					finalize(count, successes)
 				}
 				break
 			}
 		}
-		page, count, successes = cand, count+1, candOK
-	}
-	page.Truncated = cur.O+count < total
-	page.Status, page.NextCursor = "success", ""
-	if page.Truncated {
-		page.Status, page.NextCursor = "partial", encCur(cur.O+count, successes)
-	} else if !isList && (len(page.MissingIDs) > 0 || len(page.Failures) > 0) {
-		page.Status = "partial"
+		count++
 	}
 	if !isList && !page.Truncated && successes == 0 {
 		return readPage{}, fmt.Errorf("config_read found none of the %d requested %s ids", total, req.Resource)
@@ -411,9 +392,7 @@ func boundedError(err error) string {
 	if len(msg) <= 4096 {
 		return msg
 	}
-	msg = msg[:4096]
-	for len(msg) > 0 && !utf8.ValidString(msg) {
-		msg = msg[:len(msg)-1]
+	for msg = msg[:4096]; len(msg) > 0 && !utf8.ValidString(msg); msg = msg[:len(msg)-1] {
 	}
 	return msg + "…"
 }

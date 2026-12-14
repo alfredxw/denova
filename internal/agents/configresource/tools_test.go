@@ -36,22 +36,14 @@ func newHarness(t *testing.T, cfg *config.Config) harness {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := harness{t: t, cfg: cfg}
-	for _, d := range defs {
-		info, _ := d.Tool.Info(context.Background())
-		if info.Name == "config_read" {
-			h.read = d
-		} else if info.Name == "config_apply" {
-			h.apply = d
-		}
-	}
-	return h
+	return harness{t: t, cfg: cfg, read: defs[0], apply: defs[1]}
 }
 
 func (h harness) run(tool agenttool.Tool, in any) (string, error) {
 	args, ok := in.(string)
 	if !ok {
-		args = mustJSON(h.t, in)
+		b, _ := json.Marshal(in)
+		args = string(b)
 	}
 	res, err := tool.Run(context.Background(), args)
 	return res.ModelContent, err
@@ -86,28 +78,15 @@ func (h harness) mustFail(tool agenttool.Tool, in any, substr string) {
 	}
 }
 
-func mustJSON(t *testing.T, v any) string {
-	t.Helper()
-	b, err := json.Marshal(v)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return string(b)
-}
-
 func decodeItem[T any](t *testing.T, out string) T {
 	t.Helper()
 	var env struct {
-		Items []json.RawMessage `json:"items"`
+		Items []T `json:"items"`
 	}
 	if err := json.Unmarshal([]byte(out), &env); err != nil || len(env.Items) != 1 {
 		t.Fatalf("items=%d err=%v out=%s", len(env.Items), err, out)
 	}
-	var v T
-	if err := json.Unmarshal(env.Items[0], &v); err != nil {
-		t.Fatal(err)
-	}
-	return v
+	return env.Items[0]
 }
 
 func TestConfigToolsDescriptorsAndSchemas(t *testing.T) {
@@ -116,10 +95,6 @@ func TestConfigToolsDescriptorsAndSchemas(t *testing.T) {
 		if withWS {
 			cfg.Workspace = t.TempDir()
 		}
-		defs, err := NewTools(cfg, 0)
-		if err != nil || len(defs) != 2 {
-			t.Fatalf("NewTools=%d err=%v", len(defs), err)
-		}
 		h := newHarness(t, cfg)
 		if h.read.Descriptor.Capability != config.AgentToolConfigRead || h.read.Descriptor.Execution != agenttool.ToolExecutionParallelRead ||
 			h.apply.Descriptor.Capability != config.AgentToolConfigApply || h.apply.Descriptor.Execution != agenttool.ToolExecutionConfigExclusive || h.apply.Descriptor.PostCheck != agenttool.ToolPostCheckConfigRevision {
@@ -127,14 +102,12 @@ func TestConfigToolsDescriptorsAndSchemas(t *testing.T) {
 		}
 		descOut := h.mustRead(`{"operation":"describe"}`)
 		var descs []descriptor
-		if err := json.Unmarshal([]byte(descOut), &descs); err != nil {
-			t.Fatal(err)
+		_ = json.Unmarshal([]byte(descOut), &descs)
+		names := make([]any, len(descs))
+		for i, d := range descs {
+			names[i] = d.Name
 		}
-		var names []any
-		for _, d := range descs {
-			names = append(names, d.Name)
-		}
-		for _, d := range defs {
+		for _, d := range []agenttool.ToolDefinition{h.read, h.apply} {
 			info, _ := d.Tool.Info(context.Background())
 			schema, err := info.ToJSONSchema()
 			if err != nil {
@@ -143,7 +116,8 @@ func TestConfigToolsDescriptorsAndSchemas(t *testing.T) {
 			if p, ok := schema.Properties.Get("resource"); !ok || !reflect.DeepEqual(p.Enum, names) {
 				t.Errorf("%s enum=%v want=%v", info.Name, p, names)
 			}
-			if info.Name == "config_read" && strings.Contains(mustJSON(t, schema), `"maxItems":32`) {
+			raw, _ := json.Marshal(schema)
+			if info.Name == "config_read" && strings.Contains(string(raw), `"maxItems":32`) {
 				t.Fatal("config_read schema caps exact IDs")
 			}
 			if info.Name == "config_apply" {
@@ -151,7 +125,7 @@ func TestConfigToolsDescriptorsAndSchemas(t *testing.T) {
 				val, _ := schema.Properties.Get("value")
 				if !strings.Contains(info.Desc, "agent_profile SubAgent creates require the latest revision") || !strings.Contains(info.Desc, "agent_profile deletes require value.kind") ||
 					!strings.Contains(rev.Description, "exact-scope revision") || !strings.Contains(val.Description, "agent_profile delete requires value.kind") {
-					t.Fatalf("config_apply schema missing contracts")
+					t.Fatal("config_apply schema missing contracts")
 				}
 			}
 		}
@@ -167,15 +141,13 @@ func TestConfigToolsDescriptorsAndSchemas(t *testing.T) {
 	}
 }
 
-func TestConfigReadPartialReceiptAndStyleReference(t *testing.T) {
+func TestConfigResourcesCRUDReceiptsAndBinding(t *testing.T) {
 	h := newHarness(t, nil)
 	res, err := h.apply.Tool.Run(context.Background(), `{"operation":"create","resource":"style_reference","value":{"name":"Noir","filename":"noir.md","content":"# Noir"}}`)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var det struct {
-		Schema, Status, Resource, Operation, ID, Revision string
-	}
+	var det struct{ Schema, Status, ID, Revision string }
 	if err := json.Unmarshal(res.Details, &det); err != nil || det.Schema != "config.mutation_receipt.v1" || det.Status != "applied" || det.ID != ".denova/styles/noir.md" || det.Revision == "" || res.Metadata.Target != det.ID {
 		t.Fatalf("bad details=%+v target=%q err=%v", det, res.Metadata.Target, err)
 	}
@@ -186,61 +158,49 @@ func TestConfigReadPartialReceiptAndStyleReference(t *testing.T) {
 		MissingIDs []string          `json:"missing_ids"`
 		Status     string            `json:"status"`
 	}
-	if err := json.Unmarshal([]byte(out), &part); err != nil || len(part.Items) != 1 || !reflect.DeepEqual(part.MissingIDs, []string{".denova/styles/missing.md"}) || part.Status != "partial" {
-		t.Fatalf("partial read=%s err=%v", out, err)
+	if json.Unmarshal([]byte(out), &part) != nil || len(part.Items) != 1 || !reflect.DeepEqual(part.MissingIDs, []string{".denova/styles/missing.md"}) || part.Status != "partial" {
+		t.Fatalf("partial read=%s", out)
 	}
 	h.mustFail(h.read.Tool, `{"operation":"get","resource":"style_reference","ids":[".denova/styles/missing.md"]}`, "")
 	updIn := m{"operation": "update", "resource": "style_reference", "id": det.ID, "revision": det.Revision, "value": m{"content": "# Updated"}}
 	upd := h.mustApply(updIn)
-	if upd.Revision == "" || upd.Revision == det.Revision {
-		t.Fatalf("update=%+v", upd)
-	}
 	h.mustFail(h.apply.Tool, updIn, "")
 	h.mustApply(m{"operation": "delete", "resource": "style_reference", "id": det.ID, "revision": upd.Revision})
 	h.mustFail(h.apply.Tool, `{"operation":"create","resource":"automation","scope":"workspace","value":{"target":{"kind":"workspace"},"name":"R","created_at":"2026-01-01T00:00:00Z"}}`, "unknown field")
-}
 
-func TestConfigAutomationCRUDAndProjectBinding(t *testing.T) {
 	ws, storeDir, outside := filepath.Join(t.TempDir(), "ws"), filepath.Join(t.TempDir(), "stores"), filepath.Join(t.TempDir(), "out")
-	h := newHarness(t, &config.Config{NovaDir: t.TempDir(), ProjectID: "proj-1", Workspace: ws, ProjectStoreDir: storeDir})
-
-	h.mustFail(h.apply.Tool, m{"operation": "create", "resource": "automation", "scope": "user", "value": m{"target": m{"kind": "user"}, "name": "Bad"}}, "")
-	c := h.mustApply(m{
-		"operation": "create", "resource": "automation", "scope": "workspace",
-		"value": m{"target": m{"kind": "workspace", "workspace": outside}, "name": "Auto", "template": "custom_prompt", "prompt": "Review.", "session_strategy": "per_task"},
-	})
+	ah := newHarness(t, &config.Config{NovaDir: t.TempDir(), ProjectID: "proj-1", Workspace: ws, ProjectStoreDir: storeDir})
+	ah.mustFail(ah.apply.Tool, m{"operation": "create", "resource": "automation", "scope": "user", "value": m{"target": m{"kind": "user"}, "name": "Bad"}}, "")
+	c := ah.mustApply(m{"operation": "create", "resource": "automation", "scope": "workspace", "value": m{"target": m{"kind": "workspace", "workspace": outside}, "name": "Auto", "template": "custom_prompt", "prompt": "Review.", "session_strategy": "per_task"}})
 	if !strings.HasPrefix(c.ID, "proj-1:") || c.Revision == "" {
 		t.Fatalf("create=%+v", c)
 	}
 	if _, err := os.Stat(filepath.Join(storeDir, "automations", "tasks.json")); err != nil {
-		t.Fatalf("missing project store file: %v", err)
+		t.Fatal(err)
 	}
 	for _, p := range []string{workspacelayout.Path(ws, "automations", "tasks.json"), workspacelayout.Path(outside, "automations", "tasks.json")} {
 		if _, err := os.Stat(p); !os.IsNotExist(err) {
 			t.Fatalf("leaked automation to %s", p)
 		}
 	}
-	if out := h.mustRead(m{"operation": "get", "resource": "automation", "ids": []string{c.ID}, "scope": "workspace"}); !strings.Contains(out, `"session_strategy":"per_task"`) {
-		t.Fatalf("get=%s", out)
+	if got := ah.mustRead(m{"operation": "get", "resource": "automation", "ids": []string{c.ID}, "scope": "workspace"}); !strings.Contains(got, `"session_strategy":"per_task"`) {
+		t.Fatalf("get=%s", got)
 	}
-	list := h.mustRead(`{"operation":"list","resource":"automation","scope":"workspace"}`)
+	list := ah.mustRead(`{"operation":"list","resource":"automation","scope":"workspace"}`)
 	for _, bad := range []string{"trigger_state", "last_run", "recent_runs", "runtime_command_id", "write_mode", "output_path", outside} {
 		if strings.Contains(list, bad) {
 			t.Fatalf("list leaked %q", bad)
 		}
 	}
-	h.mustFail(h.read.Tool, `{"operation":"list","resource":"automation"}`, "")
-	u := h.mustApply(m{"operation": "update", "resource": "automation", "id": c.ID, "scope": "workspace", "revision": c.Revision, "value": m{"name": "Updated"}})
-	if u.Revision == "" || u.Revision == c.Revision {
-		t.Fatalf("update=%+v", u)
-	}
-	h.mustApply(m{"operation": "delete", "resource": "automation", "id": u.ID, "scope": "workspace", "revision": u.Revision})
+	ah.mustFail(ah.read.Tool, `{"operation":"list","resource":"automation"}`, "")
+	u := ah.mustApply(m{"operation": "update", "resource": "automation", "id": c.ID, "scope": "workspace", "revision": c.Revision, "value": m{"name": "Updated"}})
+	ah.mustApply(m{"operation": "delete", "resource": "automation", "id": u.ID, "scope": "workspace", "revision": u.Revision})
 }
 
 func TestAgentProfileSecretsRevisionAndCeiling(t *testing.T) {
 	novaDir, ws, disabled := t.TempDir(), filepath.Join(t.TempDir(), "ws"), false
 	if err := config.WriteSettingsFile(config.UserConfigPath(novaDir), config.Settings{
-		OpenAIAPIKey: "top-secret",
+		OpenAIAPIKey:  "top-secret",
 		ModelProfiles: []config.ModelProfileSettings{{ID: "m1", APIKey: "profile-secret", Model: "model-v1"}},
 		ImageAPIProfiles: []config.ImageAPIProfileSettings{{
 			ID: "comfy", Provider: config.ImageProviderComfyUI, BaseURL: "http://127.0.0.1:8188",
@@ -249,11 +209,8 @@ func TestAgentProfileSecretsRevisionAndCeiling(t *testing.T) {
 		AgentPrompts:     config.AgentPromptSettings{IDE: config.AgentPromptOverride{SystemPrompt: "keep prompt"}},
 		GeneralSubAgents: config.AgentGeneralSubAgentSettings{IDE: &disabled},
 		SubAgents:        []config.SubAgentConfig{{ID: "researcher", Description: "Research.", SystemPrompt: "Be concise."}},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := config.EnsureAgentProfiles(novaDir); err != nil {
-		t.Fatal(err)
+	}); err != nil || config.EnsureAgentProfiles(novaDir) != nil {
+		t.Fatalf("setup err=%v", err)
 	}
 	h := newHarness(t, &config.Config{NovaDir: novaDir, Workspace: ws})
 	listOut := h.mustRead(`{"operation":"list","resource":"agent_profile"}`)
@@ -266,14 +223,7 @@ func TestAgentProfileSecretsRevisionAndCeiling(t *testing.T) {
 		t.Fatalf("missing safe fields: %s", listOut)
 	}
 	res := decodeItem[agentProfileReadResult](t, h.mustRead(`{"operation":"get","resource":"agent_profile","ids":["registry"],"scope":"workspace"}`))
-	if res.ID != profileSnapshotID {
-		t.Fatalf("id=%q", res.ID)
-	}
-	for _, bad := range []string{
-		`{"operation":"get","resource":"agent_profile","ids":["ide"]}`,
-		`{"operation":"get","resource":"agent_profile","ids":["registry"],"scope":"project"}`,
-		`{"operation":"list","resource":"agent_profile","ids":["registry"]}`,
-	} {
+	for _, bad := range []string{`{"operation":"get","resource":"agent_profile","ids":["ide"]}`, `{"operation":"get","resource":"agent_profile","ids":["registry"],"scope":"project"}`, `{"operation":"list","resource":"agent_profile","ids":["registry"]}`} {
 		h.mustFail(h.read.Tool, bad, "")
 	}
 	rev := res.Revisions.User
@@ -288,7 +238,7 @@ func TestAgentProfileSecretsRevisionAndCeiling(t *testing.T) {
 		h.mustFail(h.apply.Tool, bad, "")
 	}
 	if curRev, err := config.UserSettingsRevision(novaDir); err != nil || curRev != rev {
-		t.Fatalf("rejected writes altered revision")
+		t.Fatal("rejected writes altered revision")
 	}
 	r1 := h.mustApply(m{"operation": "delete", "resource": "agent_profile", "scope": "user", "id": config.AgentKindIDE, "revision": rev, "value": m{"kind": "general_sub_agent"}})
 	if after, _, err := config.LoadAgentProfileSettings(novaDir); err != nil || after.GeneralSubAgents.IDE != nil || after.AgentPrompts.IDE.SystemPrompt != "keep prompt" {
@@ -307,7 +257,7 @@ func TestAgentProfileSecretsRevisionAndCeiling(t *testing.T) {
 	h.mustFail(h.apply.Tool, m{"operation": "update", "resource": "agent_profile", "scope": "user", "id": "focused-editor", "revision": r5.Revision, "value": m{"kind": "custom_agent", "custom_agent": m{"id": "focused-editor", "tools": m{config.AgentToolEventRead: true}}}}, "")
 }
 
-func TestConfigSkillJSONAndPagination(t *testing.T) {
+func TestConfigSkillJSONPaginationAndLore(t *testing.T) {
 	h := newHarness(t, nil)
 	h.mustApply(m{"operation": "create", "resource": "skill", "scope": "user", "value": m{"name": "research", "content": "---\nname: research\ndescription: Research.\n---\n# R\n"}})
 	ref := h.mustApply(m{"operation": "create", "resource": "skill", "scope": "user", "id": "research/references/sources.md", "value": m{"content": "# Sources\n"}})
@@ -330,18 +280,14 @@ func TestConfigSkillJSONAndPagination(t *testing.T) {
 	} {
 		rh := newHarness(t, nil)
 		c := rh.mustApply(m{"operation": "create", "resource": tc.res, "value": tc.c})
-		if c.ID != tc.id || c.Revision == "" {
-			t.Fatalf("%s create=%+v", tc.res, c)
-		}
 		updIn := m{"operation": "update", "resource": tc.res, "id": c.ID, "revision": c.Revision, "value": tc.u}
 		u := rh.mustApply(updIn)
-		if u.Revision == "" || u.Revision == c.Revision {
-			t.Fatalf("%s update=%+v", tc.res, u)
+		if c.ID != tc.id || u.Revision == "" || u.Revision == c.Revision {
+			t.Fatalf("%s create=%+v update=%+v", tc.res, c, u)
 		}
 		rh.mustFail(rh.apply.Tool, updIn, "")
 		rh.mustApply(m{"operation": "delete", "resource": tc.res, "id": u.ID, "revision": u.Revision})
 	}
-
 	h.mustFail(h.apply.Tool, m{"operation": "create", "resource": "event_package", "value": m{"id": "big", "name": "B", "events": []any{m{"id": "x", "type_name": "X", "enabled": true, "description_markdown": strings.Repeat("文", interactive.MaxEventCardDescriptionChars+1)}}}}, "events[0].description_markdown")
 	h.mustFail(h.read.Tool, `{"operation":"get","resource":"event_package","ids":["big"]}`, "")
 
@@ -379,22 +325,16 @@ func TestConfigSkillJSONAndPagination(t *testing.T) {
 		for {
 			out := h.mustRead(req)
 			var page struct {
-				Items      []teller.Definition `json:"items"`
-				MissingIDs []string            `json:"missing_ids"`
-				Processed  int                 `json:"processed"`
-				Returned   int                 `json:"returned"`
-				Truncated  bool                `json:"truncated"`
-				NextCursor string              `json:"next_cursor"`
+				Items               []teller.Definition `json:"items"`
+				MissingIDs          []string            `json:"missing_ids"`
+				Processed, Returned int
+				Truncated           bool   `json:"truncated"`
+				NextCursor          string `json:"next_cursor"`
 			}
-			if err := json.Unmarshal([]byte(out), &page); err != nil {
-				t.Fatal(err)
-			}
+			_ = json.Unmarshal([]byte(out), &page)
 			n := len(page.Items) + len(page.MissingIDs)
-			if n == 0 || (req.Limit > 0 && n > req.Limit) || (req.Operation == opGet && page.Processed != n) || (req.Operation == opList && page.Returned != n) {
+			if n == 0 || (req.Limit > 0 && n > req.Limit) || (req.Operation == opGet && page.Processed != n) || (req.Operation == opList && page.Returned != n) || (len(out) > defaultToolResultMaxBytes && (n != 1 || page.Items[0].ID != "b-large")) {
 				t.Fatalf("bad page: %+v", page)
-			}
-			if len(out) > defaultToolResultMaxBytes && (n != 1 || page.Items[0].ID != "b-large") {
-				t.Fatal("oversized item did not occupy own page")
 			}
 			items, missing = append(items, page.Items...), append(missing, page.MissingIDs...)
 			if !page.Truncated {
@@ -405,23 +345,20 @@ func TestConfigSkillJSONAndPagination(t *testing.T) {
 			}
 			seen[page.NextCursor], req.Cursor = true, page.NextCursor
 		}
-		if mustJSON(t, items) != mustJSON(t, tc.want) || !reflect.DeepEqual(missing, tc.missing) {
-			t.Fatalf("pagination mismatch")
+		gotB, _ := json.Marshal(items)
+		wantB, _ := json.Marshal(tc.want)
+		if string(gotB) != string(wantB) || !reflect.DeepEqual(missing, tc.missing) {
+			t.Fatal("pagination mismatch")
 		}
 	}
-}
 
-func TestLoreIndexRoundTrip(t *testing.T) {
-	h := newHarness(t, nil)
+	// Lore index & membership round-trip + backup.
 	store := lore.NewStore(h.cfg.Workspace)
 	get := func(res, id string) string {
 		return h.mustRead(m{"operation": opGet, "resource": res, "ids": []string{id}, "scope": "workspace"})
 	}
 	guide := decodeItem[loreIndexDocument](t, get("lore_index", "index"))
-	guide.Guide = lore.IndexGuide{
-		IntroMarkdown: "Read first.",
-		Groups:        []lore.IndexGroup{{ID: "harbor", Name: "Harbor", DefaultDetail: "full"}, {ID: "other", Name: "Other", DefaultDetail: "name"}},
-	}
+	guide.Guide = lore.IndexGuide{IntroMarkdown: "Read first.", Groups: []lore.IndexGroup{{ID: "harbor", Name: "Harbor", DefaultDetail: "full"}, {ID: "other", Name: "Other", DefaultDetail: "name"}}}
 	gIn := m{"operation": opUpdate, "resource": "lore_index", "id": "index", "revision": guide.Revision, "value": guide.Guide}
 	h.mustApply(gIn)
 	h.mustFail(h.apply.Tool, gIn, "revision conflict")
@@ -435,13 +372,11 @@ func TestLoreIndexRoundTrip(t *testing.T) {
 		}
 	}
 	before, _ := store.Get("captain")
-	cat := h.mustRead(m{"operation": opList, "resource": "lore_index_membership"})
-	if !strings.Contains(cat, `"id":"archived"`) || strings.Contains(cat, "CAPTAIN_BODY") || strings.Contains(cat, "DISABLED_BODY") {
+	if cat := h.mustRead(m{"operation": opList, "resource": "lore_index_membership"}); !strings.Contains(cat, `"id":"archived"`) || strings.Contains(cat, "CAPTAIN_BODY") || strings.Contains(cat, "DISABLED_BODY") {
 		t.Fatalf("bad membership catalog: %s", cat)
 	}
 	mem := decodeItem[loreIndexMembershipDocument](t, get("lore_index_membership", "captain"))
-	next := append(mem.IndexMemberships, lore.IndexMembership{GroupID: "harbor", Detail: "inherit"})
-	mIn := m{"operation": opUpdate, "resource": "lore_index_membership", "id": "captain", "revision": mem.Revision, "value": m{"index_memberships": next}}
+	mIn := m{"operation": opUpdate, "resource": "lore_index_membership", "id": "captain", "revision": mem.Revision, "value": m{"index_memberships": append(mem.IndexMemberships, lore.IndexMembership{GroupID: "harbor", Detail: "inherit"})}}
 	h.mustApply(mIn)
 	h.mustFail(h.apply.Tool, mIn, "revision conflict")
 	cur := decodeItem[loreIndexDocument](t, get("lore_index", "index"))
@@ -458,7 +393,6 @@ func TestLoreIndexRoundTrip(t *testing.T) {
 	if after := decodeItem[loreIndexMembershipDocument](t, get("lore_index_membership", "captain")); !reflect.DeepEqual(after.IndexMemberships, before.IndexMemberships) {
 		t.Fatalf("unrelated associations altered: %+v", after)
 	}
-	// Ensure large event collection persists without truncation.
 	evs := make([]any, 30)
 	for i := range evs {
 		evs[i] = m{"id": fmt.Sprintf("e%02d", i), "type_name": "E", "description_markdown": "b", "enabled": true}

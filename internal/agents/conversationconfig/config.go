@@ -1,5 +1,4 @@
-// Package conversationconfig owns the durable, per-conversation Agent runtime
-// selection shared by writing, AgentChat, configuration, and game adapters.
+// Package conversationconfig owns durable per-conversation Agent runtime selection.
 package conversationconfig
 
 import (
@@ -15,12 +14,11 @@ import (
 )
 
 var (
-	ErrRevisionConflict = errors.New("conversation configuration revision conflict")
-	ErrNotInitialized   = errors.New("conversation configuration is not initialized")
+	ErrRevisionConflict             = errors.New("conversation configuration revision conflict")
+	ErrNotInitialized               = errors.New("conversation configuration is not initialized")
+	ErrRuntimeCapabilityUnsupported = errors.New("runtime does not support the requested configuration")
 )
 
-// Config is a complete snapshot. A conversation never follows later Settings
-// changes implicitly after this value has been initialized.
 type Config struct {
 	AgentKind     string                    `json:"agent_kind"`
 	CustomAgentID string                    `json:"custom_agent_id,omitempty"`
@@ -31,31 +29,42 @@ type Config struct {
 	Runtime       *config.RuntimeSelection  `json:"runtime,omitempty"`
 }
 
-// Snapshot adds the compare-and-swap revision used by the UI mutation seam.
 type Snapshot struct {
 	Config
 	Revision uint64 `json:"revision"`
 }
 
-// Patch uses pointers so omitted fields stay unchanged. Null is intentionally
-// invalid here because every conversation snapshot is fully resolved.
 type Patch struct {
-	CustomAgentID *string                   `json:"custom_agent_id,omitempty"`
-	ProfileID     *string                   `json:"profile_id,omitempty"`
-	ThinkingLevel *string                   `json:"thinking_level,omitempty"`
-	ApprovalMode  *config.AgentApprovalMode `json:"approval_mode,omitempty"`
-	Runtime       *config.RuntimeSelection  `json:"runtime,omitempty"`
-	// Codex replaces the current Codex model/effort together without switching
-	// engines or Agent identity. It also applies to an uncommitted conversation.
-	Codex       *config.CodexRuntimeSettings       `json:"codex,omitempty"`
-	Claude      *config.ClaudeRuntimeSettings      `json:"claude,omitempty"`
-	Grok        *config.GrokRuntimeSettings        `json:"grok,omitempty"`
-	Antigravity *config.AntigravityRuntimeSettings `json:"antigravity,omitempty"`
+	CustomAgentID *string                            `json:"custom_agent_id,omitempty"`
+	ProfileID     *string                            `json:"profile_id,omitempty"`
+	ThinkingLevel *string                            `json:"thinking_level,omitempty"`
+	ApprovalMode  *config.AgentApprovalMode          `json:"approval_mode,omitempty"`
+	Runtime       *config.RuntimeSelection           `json:"runtime,omitempty"`
+	Codex         *config.CodexRuntimeSettings       `json:"codex,omitempty"`
+	Claude        *config.ClaudeRuntimeSettings      `json:"claude,omitempty"`
+	Grok          *config.GrokRuntimeSettings        `json:"grok,omitempty"`
+	Antigravity   *config.AntigravityRuntimeSettings `json:"antigravity,omitempty"`
 }
 
-// UnmarshalJSON preserves the semantic difference between omitted and null.
-// Conversation snapshots are fully resolved, so null is never a valid clear
-// operation and must not be silently treated as an omitted field.
+func decodeStrict[T any](raw json.RawMessage, label string) (*T, error) {
+	var v T
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&v); err != nil {
+		return nil, fmt.Errorf("invalid %s: %w", label, err)
+	}
+	return &v, nil
+}
+
+func decodeField[T any](raw json.RawMessage, field string) (*T, error) {
+	var v T
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return nil, fmt.Errorf("invalid conversation config field %q: %w", field, err)
+	}
+	return &v, nil
+}
+
+// UnmarshalJSON rejects null fields because conversation snapshots are always fully resolved.
 func (patch *Patch) UnmarshalJSON(data []byte) error {
 	if patch == nil {
 		return errors.New("conversation config patch is nil")
@@ -68,198 +77,174 @@ func (patch *Patch) UnmarshalJSON(data []byte) error {
 		return fmt.Errorf("invalid conversation config changes: %w", err)
 	}
 	var next Patch
+	var err error
 	for field, raw := range fields {
 		if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
 			return fmt.Errorf("conversation config field %q cannot be null", field)
 		}
 		switch field {
 		case "codex":
-			var value config.CodexRuntimeSettings
-			decoder := json.NewDecoder(bytes.NewReader(raw))
-			decoder.DisallowUnknownFields()
-			if err := decoder.Decode(&value); err != nil {
-				return fmt.Errorf("invalid conversation Codex model settings: %w", err)
-			}
-			next.Codex = &value
+			next.Codex, err = decodeStrict[config.CodexRuntimeSettings](raw, "conversation Codex model settings")
 		case "claude":
-			var value config.ClaudeRuntimeSettings
-			decoder := json.NewDecoder(bytes.NewReader(raw))
-			decoder.DisallowUnknownFields()
-			if err := decoder.Decode(&value); err != nil {
-				return fmt.Errorf("invalid conversation Claude model settings: %w", err)
-			}
-			next.Claude = &value
+			next.Claude, err = decodeStrict[config.ClaudeRuntimeSettings](raw, "conversation Claude model settings")
 		case "grok":
-			var value config.GrokRuntimeSettings
-			decoder := json.NewDecoder(bytes.NewReader(raw))
-			decoder.DisallowUnknownFields()
-			if err := decoder.Decode(&value); err != nil {
-				return fmt.Errorf("invalid conversation Grok model settings: %w", err)
-			}
-			next.Grok = &value
+			next.Grok, err = decodeStrict[config.GrokRuntimeSettings](raw, "conversation Grok model settings")
 		case "antigravity":
-			var value config.AntigravityRuntimeSettings
-			decoder := json.NewDecoder(bytes.NewReader(raw))
-			decoder.DisallowUnknownFields()
-			if err := decoder.Decode(&value); err != nil {
-				return fmt.Errorf("invalid conversation Antigravity model settings: %w", err)
-			}
-			next.Antigravity = &value
+			next.Antigravity, err = decodeStrict[config.AntigravityRuntimeSettings](raw, "conversation Antigravity model settings")
 		case "runtime":
-			var value config.RuntimeSelection
-			decoder := json.NewDecoder(bytes.NewReader(raw))
-			decoder.DisallowUnknownFields()
-			if err := decoder.Decode(&value); err != nil {
-				return fmt.Errorf("invalid conversation runtime: %w", err)
-			}
-			next.Runtime = &value
+			next.Runtime, err = decodeStrict[config.RuntimeSelection](raw, "conversation runtime")
 		case "custom_agent_id":
-			var value string
-			if err := json.Unmarshal(raw, &value); err != nil {
-				return fmt.Errorf("invalid conversation config field %q: %w", field, err)
-			}
-			next.CustomAgentID = &value
+			next.CustomAgentID, err = decodeField[string](raw, field)
 		case "profile_id":
-			var value string
-			if err := json.Unmarshal(raw, &value); err != nil {
-				return fmt.Errorf("invalid conversation config field %q: %w", field, err)
-			}
-			next.ProfileID = &value
+			next.ProfileID, err = decodeField[string](raw, field)
 		case "thinking_level":
-			var value string
-			if err := json.Unmarshal(raw, &value); err != nil {
-				return fmt.Errorf("invalid conversation config field %q: %w", field, err)
-			}
-			next.ThinkingLevel = &value
+			next.ThinkingLevel, err = decodeField[string](raw, field)
 		case "approval_mode":
-			var value config.AgentApprovalMode
-			if err := json.Unmarshal(raw, &value); err != nil {
-				return fmt.Errorf("invalid conversation config field %q: %w", field, err)
-			}
-			next.ApprovalMode = &value
+			next.ApprovalMode, err = decodeField[config.AgentApprovalMode](raw, field)
 		default:
 			return fmt.Errorf("unknown conversation config field %q", field)
+		}
+		if err != nil {
+			return err
 		}
 	}
 	*patch = next
 	return nil
 }
 
-// Default resolves the bootstrap snapshot from Settings for a specific Agent.
+func (selection Config) Engine() config.RuntimeSelection {
+	if selection.Runtime == nil {
+		return config.RuntimeSelection{Kind: config.RuntimeNative}
+	}
+	return cloneSelection(*selection.Runtime)
+}
+
+func (selection Config) Clone() Config {
+	if selection.Runtime != nil {
+		v := cloneSelection(*selection.Runtime)
+		selection.Runtime = &v
+	}
+	if selection.CustomAgent != nil {
+		selection.CustomAgent = cloneCustomAgent(*selection.CustomAgent)
+	}
+	return selection
+}
+
+func clonePtr[T any](p *T) *T {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func cloneSelection(s config.RuntimeSelection) config.RuntimeSelection {
+	s.Codex, s.Claude = clonePtr(s.Codex), clonePtr(s.Claude)
+	s.Grok, s.Antigravity = clonePtr(s.Grok), clonePtr(s.Antigravity)
+	return s
+}
+
 func Default(runtime *config.Config, agentKind string) Config {
 	resolved, _ := DefaultWithCustomAgent(runtime, agentKind, "")
 	return resolved
 }
 
-// DefaultWithCustomAgent resolves a new conversation snapshot from one
-// optional custom Agent instance. Existing conversations keep their persisted
-// snapshot and never follow later default-selection changes implicitly.
+// LegacyDefault ignores newly configured engine defaults for conversations predating selection snapshots.
+func LegacyDefault(runtime *config.Config, agentKind string) Config {
+	clone := cloneRuntimeConfig(runtime)
+	clone.AgentRuntimes = config.AgentRuntimeSettings{}
+	return Default(&clone, agentKind)
+}
+
 func DefaultWithCustomAgent(runtime *config.Config, agentKind, customAgentID string) (Config, error) {
 	clone := cloneRuntimeConfig(runtime)
+	normalizedID := config.NormalizeCustomAgentID(customAgentID)
 	var customAgent *config.CustomAgentConfig
-	if normalized := config.NormalizeCustomAgentID(customAgentID); normalized != "" {
-		definition, ok := config.FindCustomAgent(&clone, normalized)
+	if normalizedID != "" {
+		def, ok := config.FindCustomAgent(&clone, normalizedID)
 		if !ok {
-			return Config{}, fmt.Errorf("%w: %s", config.ErrCustomAgentNotFound, normalized)
+			return Config{}, fmt.Errorf("%w: %s", config.ErrCustomAgentNotFound, normalizedID)
 		}
-		customAgent = cloneCustomAgent(definition)
+		customAgent = cloneCustomAgent(def)
 	}
 	if err := config.ApplyCustomAgent(&clone, agentKind, customAgentID); err != nil {
 		return Config{}, err
 	}
-	preferences := clone.AgentRuntimes.ForAgent(agentKind)
+	prefs := clone.AgentRuntimes.ForAgent(agentKind)
 	if customAgent != nil {
-		preferences = config.RuntimePreferences{}
+		prefs = config.RuntimePreferences{}
 		if customAgent.Runtime != nil {
-			preferences = *customAgent.Runtime
+			prefs = *customAgent.Runtime
 		}
 	}
-	selection, err := preferences.Selection(agentKind)
+	sel, err := prefs.Selection(agentKind)
 	if err != nil {
 		return Config{}, err
 	}
 	var external *config.RuntimeSelection
-	if selection.Kind != config.RuntimeNative {
-		external = &selection
+	if sel.Kind != config.RuntimeNative {
+		external = &sel
 	}
 	resolved := config.ResolveAgentModel(&clone, agentKind)
 	profileID := strings.TrimSpace(resolved.ProfileID)
 	if profileID == "" {
 		profileID = "default"
 	}
+	approvalMode := config.AgentApprovalAsk
+	if runtime != nil {
+		approvalMode = runtime.AgentApprovalMode
+	}
 	return Config{
-		AgentKind:     strings.TrimSpace(agentKind),
-		CustomAgentID: config.NormalizeCustomAgentID(customAgentID),
-		CustomAgent:   customAgent,
-		ProfileID:     profileID,
-		ThinkingLevel: strings.TrimSpace(resolved.ThinkingLevel),
-		ApprovalMode:  config.NormalizeAgentApprovalMode(runtimeApprovalMode(runtime)),
-		Runtime:       external,
+		AgentKind: strings.TrimSpace(agentKind), CustomAgentID: normalizedID, CustomAgent: customAgent,
+		ProfileID: profileID, ThinkingLevel: strings.TrimSpace(resolved.ThinkingLevel),
+		ApprovalMode: config.NormalizeAgentApprovalMode(approvalMode), Runtime: external,
 	}, nil
 }
 
-// Merge returns a validated complete snapshot without mutating the base.
 func Merge(runtime *config.Config, base Config, patch Patch) (Config, error) {
 	next := base
-	modelPatches := 0
-	for _, present := range []bool{patch.Codex != nil, patch.Claude != nil, patch.Grok != nil, patch.Antigravity != nil} {
-		if present {
-			modelPatches++
+	var modelSel *config.RuntimeSelection
+	for _, candidate := range []struct {
+		present bool
+		sel     config.RuntimeSelection
+	}{
+		{patch.Codex != nil, config.RuntimeSelection{Kind: config.RuntimeCodex, Codex: clonePtr(patch.Codex)}},
+		{patch.Claude != nil, config.RuntimeSelection{Kind: config.RuntimeClaude, Claude: clonePtr(patch.Claude)}},
+		{patch.Grok != nil, config.RuntimeSelection{Kind: config.RuntimeGrok, Grok: clonePtr(patch.Grok)}},
+		{patch.Antigravity != nil, config.RuntimeSelection{Kind: config.RuntimeAntigravity, Antigravity: clonePtr(patch.Antigravity)}},
+	} {
+		if !candidate.present {
+			continue
 		}
-	}
-	if modelPatches > 1 || modelPatches != 0 && (patch.Runtime != nil || patch.CustomAgentID != nil) {
-		return Config{}, ErrRuntimeCapabilityUnsupported
-	}
-	if patch.Codex != nil {
-		if patch.Claude != nil || base.Engine().Kind != config.RuntimeCodex || patch.Runtime != nil || patch.CustomAgentID != nil {
+		if modelSel != nil || patch.Runtime != nil || patch.CustomAgentID != nil || base.Engine().Kind != candidate.sel.Kind {
 			return Config{}, ErrRuntimeCapabilityUnsupported
 		}
-		value := *patch.Codex
-		next.Runtime = &config.RuntimeSelection{Kind: config.RuntimeCodex, Codex: &value}
+		v := candidate.sel
+		modelSel = &v
 	}
-	if patch.Claude != nil {
-		if base.Engine().Kind != config.RuntimeClaude || patch.Runtime != nil || patch.CustomAgentID != nil {
-			return Config{}, ErrRuntimeCapabilityUnsupported
-		}
-		value := *patch.Claude
-		next.Runtime = &config.RuntimeSelection{Kind: config.RuntimeClaude, Claude: &value}
-	}
-	if patch.Runtime != nil {
-		value := cloneSelection(*patch.Runtime)
-		next.Runtime = &value
-	}
-	if patch.Grok != nil {
-		if base.Engine().Kind != config.RuntimeGrok {
-			return Config{}, ErrRuntimeCapabilityUnsupported
-		}
-		value := *patch.Grok
-		next.Runtime = &config.RuntimeSelection{Kind: config.RuntimeGrok, Grok: &value}
-	}
-	if patch.Antigravity != nil {
-		if base.Engine().Kind != config.RuntimeAntigravity {
-			return Config{}, ErrRuntimeCapabilityUnsupported
-		}
-		value := *patch.Antigravity
-		next.Runtime = &config.RuntimeSelection{Kind: config.RuntimeAntigravity, Antigravity: &value}
+	if modelSel != nil {
+		next.Runtime = modelSel
+	} else if patch.Runtime != nil {
+		v := cloneSelection(*patch.Runtime)
+		next.Runtime = &v
 	}
 	if next.Engine().Kind != config.RuntimeNative && (patch.ProfileID != nil || patch.ThinkingLevel != nil || patch.ApprovalMode != nil) {
 		return Config{}, ErrRuntimeCapabilityUnsupported
 	}
-	if patch.Runtime != nil && patch.CustomAgentID != nil && config.NormalizeCustomAgentID(*patch.CustomAgentID) != base.CustomAgentID {
+	customChanged := patch.CustomAgentID != nil && config.NormalizeCustomAgentID(*patch.CustomAgentID) != base.CustomAgentID
+	if patch.Runtime != nil && customChanged {
 		return Config{}, errors.New("conversation Agent identity cannot change with runtime selection")
 	}
 	if patch.CustomAgentID != nil {
-		customAgentID := config.NormalizeCustomAgentID(*patch.CustomAgentID)
-		if customAgentID != base.CustomAgentID {
-			defaults, err := DefaultWithCustomAgent(runtime, base.AgentKind, customAgentID)
+		id := config.NormalizeCustomAgentID(*patch.CustomAgentID)
+		if customChanged {
+			defaults, err := DefaultWithCustomAgent(runtime, base.AgentKind, id)
 			if err != nil {
 				return Config{}, err
 			}
-			next.ProfileID = defaults.ProfileID
-			next.ThinkingLevel = defaults.ThinkingLevel
-			next.CustomAgent = defaults.CustomAgent
+			next.ProfileID, next.ThinkingLevel, next.CustomAgent = defaults.ProfileID, defaults.ThinkingLevel, defaults.CustomAgent
 		}
-		next.CustomAgentID = customAgentID
+		next.CustomAgentID = id
 	}
 	if patch.ProfileID != nil {
 		next.ProfileID = strings.TrimSpace(*patch.ProfileID)
@@ -270,24 +255,16 @@ func Merge(runtime *config.Config, base Config, patch Patch) (Config, error) {
 	if patch.ApprovalMode != nil {
 		next.ApprovalMode = *patch.ApprovalMode
 	}
-	validate := ValidatePersisted
-	if patch.CustomAgentID != nil && config.NormalizeCustomAgentID(*patch.CustomAgentID) != base.CustomAgentID {
-		validate = Validate
-	}
-	if err := validate(runtime, next, base.AgentKind); err != nil {
+	if err := validate(runtime, next, base.AgentKind, !customChanged); err != nil {
 		return Config{}, err
 	}
 	return next, nil
 }
 
-// Validate enforces both the per-conversation vocabulary and the currently
-// available model-profile catalog.
 func Validate(runtime *config.Config, candidate Config, agentKind string) error {
 	return validate(runtime, candidate, agentKind, false)
 }
 
-// ValidatePersisted accepts an archived custom Agent only when its durable
-// identity is already present on a conversation or branch.
 func ValidatePersisted(runtime *config.Config, candidate Config, agentKind string) error {
 	return validate(runtime, candidate, agentKind, true)
 }
@@ -301,9 +278,9 @@ func validate(runtime *config.Config, candidate Config, agentKind string, persis
 	if err := applyConversationCustomAgent(&clone, agentKind, candidate, persisted); err != nil {
 		return err
 	}
-	if candidate.Engine().Kind != config.RuntimeNative {
-		if candidate.Engine().ModelProfileID() != "" {
-			_, err := config.ResolveRuntimeModel(&clone, candidate.Engine())
+	if engine := candidate.Engine(); engine.Kind != config.RuntimeNative {
+		if engine.ModelProfileID() != "" {
+			_, err := config.ResolveRuntimeModel(&clone, engine)
 			return err
 		}
 		return nil
@@ -311,20 +288,16 @@ func validate(runtime *config.Config, candidate Config, agentKind string, persis
 	if err := config.ApplyAgentModelSelection(&clone, agentKind, candidate.ProfileID, candidate.ThinkingLevel); err != nil {
 		return err
 	}
-	if _, err := config.ParseAgentApprovalMode(string(candidate.ApprovalMode)); err != nil {
-		return err
-	}
-	return nil
+	_, err := config.ParseAgentApprovalMode(string(candidate.ApprovalMode))
+	return err
 }
 
-// ValidateShape checks the provider-neutral persisted vocabulary without
-// requiring access to the current model-profile catalog.
 func ValidateShape(candidate Config, agentKind string) error {
 	agentKind = strings.TrimSpace(agentKind)
 	if agentKind == "" || strings.TrimSpace(candidate.AgentKind) != agentKind {
 		return fmt.Errorf("conversation Agent kind must be %q", agentKind)
 	}
-	if normalized := config.NormalizeCustomAgentID(candidate.CustomAgentID); normalized != strings.TrimSpace(candidate.CustomAgentID) {
+	if config.NormalizeCustomAgentID(candidate.CustomAgentID) != strings.TrimSpace(candidate.CustomAgentID) {
 		return fmt.Errorf("invalid custom Agent ID %q", candidate.CustomAgentID)
 	}
 	if candidate.CustomAgentID == "" && candidate.CustomAgent != nil {
@@ -338,28 +311,23 @@ func ValidateShape(candidate Config, agentKind string) error {
 			return fmt.Errorf("conversation custom Agent snapshot does not satisfy Agent kind %q", agentKind)
 		}
 	}
-	if strings.TrimSpace(candidate.ProfileID) == "" {
-		if candidate.Engine().Kind == config.RuntimeNative {
-			return errors.New("conversation model profile is required")
-		}
+	engine := candidate.Engine()
+	if strings.TrimSpace(candidate.ProfileID) == "" && engine.Kind == config.RuntimeNative {
+		return errors.New("conversation model profile is required")
 	}
-	if err := candidate.Engine().Validate(agentKind); err != nil {
+	if err := engine.Validate(agentKind); err != nil {
 		return err
 	}
-	if candidate.Engine().Kind != config.RuntimeNative {
+	if engine.Kind != config.RuntimeNative {
 		return nil
 	}
 	if _, err := providers.ParseThinkingLevel(candidate.ThinkingLevel); err != nil {
 		return err
 	}
-	if _, err := config.ParseAgentApprovalMode(string(candidate.ApprovalMode)); err != nil {
-		return err
-	}
-	return nil
+	_, err := config.ParseAgentApprovalMode(string(candidate.ApprovalMode))
+	return err
 }
 
-// Apply injects a validated snapshot into a request-local Config immediately
-// before the Agent builder reads model and tool-approval policy.
 func Apply(runtime *config.Config, selection Config) error {
 	if runtime == nil {
 		return errors.New("runtime config is nil")
@@ -393,23 +361,11 @@ func applyConversationCustomAgent(runtime *config.Config, agentKind string, sele
 }
 
 func cloneCustomAgent(value config.CustomAgentConfig) *config.CustomAgentConfig {
-	encoded, err := json.Marshal(value)
-	if err != nil {
-		clone := value
-		return &clone
-	}
 	var clone config.CustomAgentConfig
-	if err := json.Unmarshal(encoded, &clone); err != nil {
+	if encoded, err := json.Marshal(value); err != nil || json.Unmarshal(encoded, &clone) != nil {
 		clone = value
 	}
 	return &clone
-}
-
-func runtimeApprovalMode(runtime *config.Config) config.AgentApprovalMode {
-	if runtime == nil {
-		return config.AgentApprovalAsk
-	}
-	return runtime.AgentApprovalMode
 }
 
 func cloneRuntimeConfig(runtime *config.Config) config.Config {

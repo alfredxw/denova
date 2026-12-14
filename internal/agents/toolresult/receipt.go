@@ -62,7 +62,6 @@ type retainedTextProjection struct {
 	Omitted       bool   `json:"omitted"`
 }
 
-// ProjectReceipt attaches continuity evidence for protected, mutating, unresolved, or artifact-backed results.
 func ProjectReceipt(manifest Manifest, arguments string, result agentschema.ToolResult) agentschema.ToolResult {
 	protected := result.ResultRetention == agentschema.ToolResultProtected ||
 		result.Status != agentschema.ToolResultSuccess || result.SyntheticReason != "" ||
@@ -110,7 +109,7 @@ func projectProtectedOutcome(manifest Manifest, result agentschema.ToolResult, l
 		Artifacts: artifacts, Note: note,
 	}
 	if len(result.Details) > 0 {
-		rec.Details = compactRetainedJSON(json.RawMessage(workspacefs.ToolReceiptForModel(manifest.Name, string(result.Details))))
+		rec.Details = compactRetainedJSON(workspacefs.ToolReceiptForModel(manifest.Name, string(result.Details)))
 	}
 	if isLore && result.Status == agentschema.ToolResultSuccess {
 		rec.SourceIDs, rec.Names = retainedLoreEvidence(result.ModelContent)
@@ -130,13 +129,23 @@ func projectProtectedOutcome(manifest Manifest, result agentschema.ToolResult, l
 	if rec.Target != "" {
 		fallback["target"] = rec.Target
 	}
-	if b, _ := json.Marshal(fallback); len(b) <= limit {
-		return string(b)
-	}
-	if b, _ := json.Marshal(map[string]any{"schema": ReceiptSchema, "tool_name": manifest.Name, "status": result.Status}); len(b) <= limit {
-		return string(b)
+	for _, v := range []any{fallback, map[string]any{"schema": ReceiptSchema, "tool_name": manifest.Name, "status": result.Status}} {
+		if b, _ := json.Marshal(v); len(b) <= limit {
+			return string(b)
+		}
 	}
 	return ""
+}
+
+func decodeAndCompactJSON(raw string) ([]byte, bool) {
+	var val any
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.UseNumber()
+	if dec.Decode(&val) != nil {
+		return nil, false
+	}
+	b, err := json.Marshal(compactRetainedValue(val, 0))
+	return b, err == nil
 }
 
 func projectRetainedToolArguments(arguments string, limit int) string {
@@ -144,34 +153,28 @@ func projectRetainedToolArguments(arguments string, limit int) string {
 	if trimmed == "" {
 		return "{}"
 	}
-	var val any
-	dec := json.NewDecoder(strings.NewReader(trimmed))
-	dec.UseNumber()
-	if err := dec.Decode(&val); err != nil {
+	b, ok := decodeAndCompactJSON(trimmed)
+	if !ok {
 		return ""
 	}
-	if b, err := json.Marshal(compactRetainedValue(val, 0)); err == nil && len(b) <= limit {
-		return string(b)
-	}
-	b, _ := json.Marshal(map[string]any{
-		"schema": retainedToolArgumentsSchema, "original_bytes": len(trimmed),
-		"note": "Large arguments were omitted from cross-turn context. Repeat the call with fresh arguments if needed.",
-	})
 	if len(b) <= limit {
 		return string(b)
+	}
+	if fb, _ := json.Marshal(map[string]any{
+		"schema": retainedToolArgumentsSchema, "original_bytes": len(trimmed),
+		"note": "Large arguments were omitted from cross-turn context. Repeat the call with fresh arguments if needed.",
+	}); len(fb) <= limit {
+		return string(fb)
 	}
 	return ""
 }
 
-func compactRetainedJSON(raw json.RawMessage) json.RawMessage {
-	var val any
-	dec := json.NewDecoder(strings.NewReader(string(raw)))
-	dec.UseNumber()
-	if err := dec.Decode(&val); err != nil {
+func compactRetainedJSON(raw string) json.RawMessage {
+	b, ok := decodeAndCompactJSON(raw)
+	if !ok {
 		return nil
 	}
-	b, err := json.Marshal(compactRetainedValue(val, 0))
-	if err != nil || len(b) > retainedContextProjectionBytes {
+	if len(b) > retainedContextProjectionBytes {
 		fb, _ := json.Marshal(map[string]any{"schema": "tool_result.details_omitted.v1", "original_bytes": len(raw)})
 		return fb
 	}
@@ -247,8 +250,7 @@ func projectRetainedTarget(target string) string {
 func ArtifactReceipts(artifacts []agentschema.ToolArtifactRef) []ArtifactReceipt {
 	out := make([]ArtifactReceipt, 0, len(artifacts))
 	for _, a := range artifacts {
-		a = CanonicalArtifact(a)
-		if a.Complete && retainedArtifactPathAllowed(a.ReadablePath) {
+		if a = CanonicalArtifact(a); a.Complete && retainedArtifactPathAllowed(a.ReadablePath) {
 			out = append(out, ArtifactReceipt{
 				Purpose: a.Purpose, ReadablePath: a.ReadablePath, ContentType: a.ContentType,
 				EstimatedBytes: a.EstimatedBytes, EstimatedTokens: a.EstimatedTokens,
@@ -264,7 +266,7 @@ func retainedArtifactPathAllowed(p string) bool {
 }
 
 func retainedLoreEvidence(content string) (ids, names []string) {
-	addUnique := func(dst []string, v string) []string {
+	add := func(dst []string, v string) []string {
 		if v = strings.TrimSpace(v); v == "" || len(dst) >= retainedContextCollectionValues || slices.Contains(dst, v) {
 			return dst
 		}
@@ -275,11 +277,11 @@ func retainedLoreEvidence(content string) (ids, names []string) {
 		switch {
 		case strings.HasPrefix(line, "## "):
 			name, _, _ := strings.Cut(strings.TrimSpace(strings.TrimPrefix(line, "## ")), "（")
-			names = addUnique(names, name)
+			names = add(names, name)
 		case strings.HasPrefix(line, "ID："):
-			ids = addUnique(ids, strings.TrimPrefix(line, "ID："))
+			ids = add(ids, strings.TrimPrefix(line, "ID："))
 		case strings.HasPrefix(line, "ID:"):
-			ids = addUnique(ids, strings.TrimPrefix(line, "ID:"))
+			ids = add(ids, strings.TrimPrefix(line, "ID:"))
 		}
 	}
 	return ids, names

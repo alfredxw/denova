@@ -37,29 +37,13 @@ type agentProfileReadResult struct {
 }
 
 var (
-	allowModelEndpoint = allowKeys("id", "name", "enabled", "provider", "protocol", "base_url")
-	allowModelProfile  = allowKeys("id", "name", "enabled", "endpoint_id", "provider", "protocol", "base_url", "model", "temperature", "context_window_tokens", "max_tokens")
-	allowImageEndpoint = allowKeys("id", "name", "provider", "protocol", "base_url")
-	allowImageProfile  = allowKeysWith(
-		map[string]any{"comfyui": allowKeys("workflow_mode", "workflow_name")},
-		"id", "name", "endpoint_id", "provider", "protocol", "base_url", "model", "prompt_guide", "default_size", "default_aspect_ratio", "default_resolution", "default_quality", "default_output_format",
-	)
+	allowModelEndpoint = []string{"id", "name", "enabled", "provider", "protocol", "base_url"}
+	allowModelProfile  = []string{"id", "name", "enabled", "endpoint_id", "provider", "protocol", "base_url", "model", "temperature", "context_window_tokens", "max_tokens"}
+	allowImageEndpoint = []string{"id", "name", "provider", "protocol", "base_url"}
+	allowImageProfile  = []string{"id", "name", "endpoint_id", "provider", "protocol", "base_url", "model", "prompt_guide", "default_size", "default_aspect_ratio", "default_resolution", "default_quality", "default_output_format"}
 )
 
-func allowKeys(keys ...string) map[string]any { return allowKeysWith(nil, keys...) }
-
-func allowKeysWith(nested map[string]any, keys ...string) map[string]any {
-	m := make(map[string]any, len(keys)+len(nested))
-	for _, k := range keys {
-		m[k] = true
-	}
-	for k, v := range nested {
-		m[k] = v
-	}
-	return m
-}
-
-func redactSlice[T any](items []T, allow map[string]any) []map[string]any {
+func redactSlice[T any](items []T, keys []string, nested map[string][]string) []map[string]any {
 	if len(items) == 0 {
 		return nil
 	}
@@ -68,27 +52,24 @@ func redactSlice[T any](items []T, allow map[string]any) []map[string]any {
 	if err != nil || json.Unmarshal(raw, &decoded) != nil {
 		return nil
 	}
-	var pick func(src, rules map[string]any) map[string]any
-	pick = func(src, rules map[string]any) map[string]any {
-		dst := make(map[string]any, len(rules))
-		for k, rule := range rules {
-			val, ok := src[k]
-			if !ok {
-				continue
-			}
-			if sub, ok := rule.(map[string]any); ok {
-				if m, ok := val.(map[string]any); ok {
-					dst[k] = pick(m, sub)
-				}
-			} else {
-				dst[k] = val
+	pick := func(src map[string]any, ks []string) map[string]any {
+		dst := make(map[string]any, len(ks))
+		for _, k := range ks {
+			if v, ok := src[k]; ok {
+				dst[k] = v
 			}
 		}
 		return dst
 	}
 	out := make([]map[string]any, len(decoded))
 	for i, item := range decoded {
-		out[i] = pick(item, allow)
+		dst := pick(item, keys)
+		for k, sub := range nested {
+			if m, ok := item[k].(map[string]any); ok {
+				dst[k] = pick(m, sub)
+			}
+		}
+		out[i] = dst
 	}
 	return out
 }
@@ -111,8 +92,8 @@ func projectSettingsLayer(s config.Settings) map[string]any {
 		DefaultImageAgent *string                             `json:"default_image_agent_id,omitempty"`
 		SubAgents         []config.SubAgentConfig             `json:"sub_agents,omitempty"`
 	}{
-		s.OpenAIModel, redactSlice(s.ModelEndpoints, allowModelEndpoint), redactSlice(s.ModelProfiles, allowModelProfile),
-		s.DefaultImageAPIProfileID, redactSlice(s.ImageAPIEndpoints, allowImageEndpoint), redactSlice(s.ImageAPIProfiles, allowImageProfile),
+		s.OpenAIModel, redactSlice(s.ModelEndpoints, allowModelEndpoint, nil), redactSlice(s.ModelProfiles, allowModelProfile, nil),
+		s.DefaultImageAPIProfileID, redactSlice(s.ImageAPIEndpoints, allowImageEndpoint, nil), redactSlice(s.ImageAPIProfiles, allowImageProfile, map[string][]string{"comfyui": {"workflow_mode", "workflow_name"}}),
 		s.AgentModels, s.AgentTools, s.AgentPrompts, s.AgentSkills, s.AgentContexts,
 		s.GeneralSubAgents, s.CustomAgents, s.DefaultImageAgentID, s.SubAgents,
 	})
@@ -148,16 +129,14 @@ func newAgentProfileHandler(cfg *config.Config) resourceHandler {
 		if err != nil {
 			return agentProfileReadResult{}, err
 		}
-		defs := config.AgentKindDefinitions()
-		agents := make([]map[string]any, len(defs))
+		defs, rawCaps := config.AgentKindDefinitions(), config.AgentToolCapabilities()
+		agents, caps := make([]map[string]any, len(defs)), make([]map[string]string, len(rawCaps))
 		for i, d := range defs {
 			agents[i] = map[string]any{"kind": d.Kind, "subagent_parent": config.IsSubAgentParentKind(d.Kind)}
 			if d.SessionID != "" {
 				agents[i]["session_id"] = d.SessionID
 			}
 		}
-		rawCaps := config.AgentToolCapabilities()
-		caps := make([]map[string]string, len(rawCaps))
 		for i, c := range rawCaps {
 			caps[i] = map[string]string{"source": c.Source}
 		}
@@ -297,14 +276,11 @@ func mutateProfileSettings(s *config.Settings, layered config.LayeredSettings, s
 		if scope == "workspace" && val.Model != nil {
 			return errors.New("agent model selection is user-scoped")
 		}
-		bindings := []struct {
-			dst, ptr any
-		}{
+		applied := false
+		for _, b := range []struct{ dst, ptr any }{
 			{&s.AgentModels, val.Model}, {&s.AgentTools, val.Tools}, {&s.AgentPrompts, val.Prompt},
 			{&s.AgentSkills, val.Skills}, {&s.AgentContexts, val.Context},
-		}
-		applied := false
-		for _, b := range bindings {
+		} {
 			pv := reflect.ValueOf(b.ptr)
 			if op == opDelete {
 				setAgentField(b.dst, id, reflect.Zero(pv.Type().Elem()))
@@ -341,11 +317,7 @@ func mutateProfileSettings(s *config.Settings, layered config.LayeredSettings, s
 func mutateSubAgent(s *config.Settings, layered config.LayeredSettings, id, op string, val *config.SubAgentConfig) error {
 	key := func(x config.SubAgentConfig) string { return config.NormalizeSubAgentID(x.ID) }
 	if op == opDelete {
-		if id = config.NormalizeSubAgentID(id); id == "" {
-			return errors.New("sub_agent delete requires id")
-		}
-		s.SubAgents = slices.DeleteFunc(append([]config.SubAgentConfig(nil), s.SubAgents...), func(x config.SubAgentConfig) bool { return key(x) == id })
-		return nil
+		return deleteByKey(&s.SubAgents, config.NormalizeSubAgentID(id), "sub_agent", key)
 	}
 	if val == nil {
 		return errors.New("sub_agent create/update requires value.sub_agent")
@@ -364,14 +336,13 @@ func mutateSubAgent(s *config.Settings, layered config.LayeredSettings, id, op s
 	}
 	for _, list := range [][]config.SubAgentConfig{s.SubAgents, layered.Effective.SubAgents} {
 		if idx := slices.IndexFunc(list, func(x config.SubAgentConfig) bool { return key(x) == sub.ID }); idx >= 0 {
-			base := list[idx]
-			if strings.TrimSpace(sub.Name) == "" {
+			if base := list[idx]; strings.TrimSpace(sub.Name) == "" {
 				sub.Name = base.Name
 			}
-			if strings.TrimSpace(sub.Description) == "" {
+			if base := list[idx]; strings.TrimSpace(sub.Description) == "" {
 				sub.Description = base.Description
 			}
-			if strings.TrimSpace(sub.SystemPrompt) == "" {
+			if base := list[idx]; strings.TrimSpace(sub.SystemPrompt) == "" {
 				sub.SystemPrompt = base.SystemPrompt
 			}
 			break
@@ -389,11 +360,7 @@ func mutateCustomAgent(s *config.Settings, layered config.LayeredSettings, id, o
 	key := func(x config.CustomAgentConfig) string { return config.NormalizeCustomAgentID(x.ID) }
 	id = config.NormalizeCustomAgentID(id)
 	if op == opDelete {
-		if id == "" {
-			return errors.New("custom_agent delete requires id")
-		}
-		s.CustomAgents = slices.DeleteFunc(append([]config.CustomAgentConfig(nil), s.CustomAgents...), func(x config.CustomAgentConfig) bool { return key(x) == id })
-		return nil
+		return deleteByKey(&s.CustomAgents, id, "custom_agent", key)
 	}
 	if val == nil {
 		return errors.New("custom_agent create/update requires value.custom_agent")
@@ -409,25 +376,19 @@ func mutateCustomAgent(s *config.Settings, layered config.LayeredSettings, id, o
 	}
 	agent.ID = id
 	idx := slices.IndexFunc(layered.Effective.CustomAgents, func(x config.CustomAgentConfig) bool { return key(x) == id })
-	exists := idx >= 0
 	var existing config.CustomAgentConfig
-	if exists {
+	if idx >= 0 {
 		existing = layered.Effective.CustomAgents[idx]
 	}
-	if op == opCreate {
-		if exists {
-			return fmt.Errorf("custom_agent %q already exists; use update", id)
-		}
-		if strings.TrimSpace(agent.Name) == "" {
-			return errors.New("invalid custom Agent: name is required")
-		}
-	} else {
-		if !exists {
-			return fmt.Errorf("custom_agent %q does not exist; use create", id)
-		}
-		if c := strings.TrimSpace(agent.Contract); c != "" && c != existing.Contract {
-			return fmt.Errorf("custom Agent contract is immutable: %q uses %q", id, existing.Contract)
-		}
+	switch {
+	case op == opCreate && idx >= 0:
+		return fmt.Errorf("custom_agent %q already exists; use update", id)
+	case op == opCreate && strings.TrimSpace(agent.Name) == "":
+		return errors.New("invalid custom Agent: name is required")
+	case op != opCreate && idx < 0:
+		return fmt.Errorf("custom_agent %q does not exist; use create", id)
+	case op != opCreate && strings.TrimSpace(agent.Contract) != "" && strings.TrimSpace(agent.Contract) != existing.Contract:
+		return fmt.Errorf("custom Agent contract is immutable: %q uses %q", id, existing.Contract)
 	}
 	cid := strings.TrimSpace(agent.Contract)
 	if cid == "" {
@@ -449,10 +410,7 @@ func mutateCustomAgent(s *config.Settings, layered config.LayeredSettings, id, o
 }
 
 func validateToolOverride(agentKind string, override config.AgentToolOverride) error {
-	known := make(map[string]struct{}, len(config.AgentToolCapabilities()))
-	for _, c := range config.AgentToolCapabilities() {
-		known[c.Source] = struct{}{}
-	}
+	caps := config.AgentToolCapabilities()
 	var ceiling []string
 	if agentKind = strings.TrimSpace(agentKind); agentKind != "default" {
 		def, ok := config.LookupAgentKind(agentKind)
@@ -462,7 +420,7 @@ func validateToolOverride(agentKind string, override config.AgentToolOverride) e
 		ceiling = def.ToolCapabilities
 	}
 	for c := range override {
-		if _, ok := known[c]; !ok {
+		if !slices.ContainsFunc(caps, func(x config.AgentToolCapability) bool { return x.Source == c }) {
 			return fmt.Errorf("unknown Agent capability %q", c)
 		}
 		if ceiling != nil && !slices.Contains(ceiling, c) {
@@ -480,6 +438,14 @@ func setAgentField(container any, agent string, value reflect.Value) {
 			return
 		}
 	}
+}
+
+func deleteByKey[T any](items *[]T, id, label string, fn func(T) string) error {
+	if id == "" {
+		return fmt.Errorf("%s delete requires id", label)
+	}
+	*items = slices.DeleteFunc(append([]T(nil), *items...), func(x T) bool { return fn(x) == id })
+	return nil
 }
 
 func upsertByKey[T any](items []T, item T, fn func(T) string) []T {

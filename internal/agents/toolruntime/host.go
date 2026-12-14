@@ -6,12 +6,18 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"strings"
 
+	"denova/config"
+	agentinteractive "denova/internal/agents/interactive"
 	agentrun "denova/internal/agents/run"
 	agenttool "denova/internal/agents/tool"
 	producttools "denova/internal/agents/tools"
+	"denova/internal/hostruntime"
+	workspacefs "denova/internal/workspace/fs"
 
+	agentexecution "github.com/alfredxw/denova/agent/engine/execution"
 	agentmiddleware "github.com/alfredxw/denova/agent/engine/middleware"
 	agentschema "github.com/alfredxw/denova/agent/schema"
 	sdktool "github.com/alfredxw/denova/agent/tool"
@@ -21,13 +27,9 @@ const AgentToolMutationEffectKind = "denova.tool_mutation.v1"
 
 type hostToolIdentityKey struct{}
 
-// HostToolIdentity binds one non-Native tool execution to the product mutation services.
+// HostToolIdentity binds one non-Native tool execution to product mutation services.
 type HostToolIdentity struct {
-	OperationID    string
-	ExecutionID    string
-	ProviderCallID string
-	SessionID      string
-	ReviewThreadID string
+	OperationID, ExecutionID, ProviderCallID, SessionID, ReviewThreadID string
 }
 
 func ContextWithHostToolIdentity(ctx context.Context, id HostToolIdentity) (context.Context, error) {
@@ -40,7 +42,6 @@ func ContextWithHostToolIdentity(ctx context.Context, id HostToolIdentity) (cont
 	return context.WithValue(ctx, hostToolIdentityKey{}, id), nil
 }
 
-// HostToolInvocation records entry into Tool.Run, not whether its effects committed.
 type HostToolInvocation uint8
 
 const (
@@ -103,7 +104,6 @@ func InvokeHostTool(ctx context.Context, policy OrchestratorConfig, identity Hos
 	return outcome, err
 }
 
-// ToolMutationOrigin is the stable product identity attached to a canonical tool effect.
 type ToolMutationOrigin struct {
 	AgentKind        string `json:"agent_kind"`
 	ProjectID        string `json:"project_id,omitempty"`
@@ -119,7 +119,6 @@ type ToolMutationOrigin struct {
 	Mode             string `json:"mode,omitempty"`
 }
 
-// CommittedToolMutation is delivered through Agent's canonical effect boundary.
 type CommittedToolMutation struct {
 	EffectID         agentrun.HostEffectID
 	Binding          agentrun.RuntimeBinding
@@ -130,7 +129,6 @@ type CommittedToolMutation struct {
 	Mutation         agenttool.Mutation
 }
 
-// ToolMutationApplier commits one canonical Agent tool mutation idempotently by EffectID.
 type ToolMutationApplier func(context.Context, CommittedToolMutation) error
 
 type agentToolMutationEffect struct {
@@ -177,23 +175,57 @@ func ApplyMutationWarnings(options agentrun.Options, v agenttool.Verification, w
 	return v
 }
 
-func EventDataStringSlice(data any, key string) []string {
-	switch t := data.(type) {
-	case map[string]any:
-		switch v := t[key].(type) {
-		case []string:
-			return append([]string(nil), v...)
-		case []any:
-			out := make([]string, 0, len(v))
-			for _, item := range v {
-				if s := strings.TrimSpace(fmt.Sprint(item)); s != "" {
-					out = append(out, s)
-				}
-			}
-			return out
-		}
-	case map[string][]string:
-		return t[key]
+func NewCatalog(cfg *config.Config) *producttools.Catalog {
+	return NewCatalogWithContext(context.Background(), cfg)
+}
+
+func NewCatalogWithContext(ctx context.Context, cfg *config.Config) *producttools.Catalog {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	return nil
+	exe, _ := os.Executable()
+	discovered := hostruntime.DiscoverForExecutable(exe)
+	return producttools.NewCatalog(cfg, agentWorkspaceChangeMetadata, producttools.RuntimeExecutables{
+		Ripgrep: discovered.Ripgrep, Bash: discovered.Bash, Pwsh: discovered.Pwsh,
+		ShellRuntime: func() (producttools.ShellRuntime, error) {
+			mode, shell, bashOverride := config.ShellEnvironmentProcess, "", ""
+			if cfg != nil {
+				if cfg.ShellEnvironmentMode != "" {
+					mode = cfg.ShellEnvironmentMode
+				}
+				shell, bashOverride = cfg.ShellEnvironmentShell, cfg.AgentBashPath
+			}
+			snap, err := hostruntime.ResolveEnvironment(ctx, hostruntime.EnvironmentOptions{Mode: mode, Shell: shell})
+			if err != nil {
+				return producttools.ShellRuntime{}, err
+			}
+			resolved := hostruntime.DiscoverForExecutableWithEnvironment(exe, snap.Environment, bashOverride)
+			return producttools.ShellRuntime{Bash: resolved.Bash, Pwsh: resolved.Pwsh, Environment: append([]string(nil), snap.Environment...)}, nil
+		},
+	})
+}
+
+func ProjectInteractiveContext(contexts ...agentinteractive.InteractiveStoryToolContext) producttools.InteractiveContext {
+	if len(contexts) == 0 {
+		return producttools.InteractiveContext{}
+	}
+	s := contexts[0]
+	return producttools.InteractiveContext{
+		Store: s.Store, PresentationSelectedByHost: s.PresentationSelectedByHost, StoryID: s.StoryID, BranchID: s.BranchID,
+		SubmitStateSchemaBatch: s.SubmitStateSchemaBatch, RequestTurnCompletion: agentinteractive.RequestTurnCompletion,
+		PrepareTurn: s.PrepareTurn, SelectStoryProtagonist: s.SelectProtagonist, SubmitTurnResult: s.SubmitTurnResult,
+	}
+}
+
+func agentWorkspaceChangeMetadata(ctx context.Context) workspacefs.Metadata {
+	executionID := agentexecution.ToolExecutionID(ctx, strings.TrimSpace(agentexecution.ToolCallID(ctx)))
+	if id, ok := ctx.Value(hostToolIdentityKey{}).(HostToolIdentity); ok {
+		executionID = id.ExecutionID
+	}
+	scope := producttools.WorkspaceChangeScopeFromContext(ctx)
+	runID, sessionID := scope.RunID, scope.SessionID
+	if obs := agentrun.ObserverFromContext(ctx); obs != nil && runID == "" {
+		runID, sessionID = strings.TrimSpace(obs.RunID()), strings.TrimSpace(obs.SessionID())
+	}
+	return workspacefs.Metadata{RunID: runID, SessionID: sessionID, ToolCallID: executionID}
 }

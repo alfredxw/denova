@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"denova/config"
@@ -68,11 +69,9 @@ func decodeValue(value map[string]any, dst any) error {
 }
 
 func checkRevision(resource, id, expected, actual string) error {
-	expected, actual = strings.TrimSpace(expected), strings.TrimSpace(actual)
-	if expected == "" {
+	if expected, actual = strings.TrimSpace(expected), strings.TrimSpace(actual); expected == "" {
 		return fmt.Errorf("%s %q requires a revision from config_read", resource, id)
-	}
-	if expected != actual {
+	} else if expected != actual {
 		return fmt.Errorf("%s %q revision conflict: expected %s, current %s", resource, id, expected, actual)
 	}
 	return nil
@@ -124,9 +123,8 @@ func newJSONHandler[T any](
 					if item, err = getFn(m.ID); err != nil {
 						return mutationReceipt{}, err
 					}
-					_, rev := idRev(item)
-					if err = checkRevision(name, m.ID, m.Revision, rev); err != nil {
-						return mutationReceipt{}, err
+					if _, rev := idRev(item); checkRevision(name, m.ID, m.Revision, rev) != nil {
+						return mutationReceipt{}, checkRevision(name, m.ID, m.Revision, rev)
 					}
 					return mutationReceipt{Resource: name, Operation: m.Operation, ID: m.ID}, deleteFn(m.ID)
 				default:
@@ -187,14 +185,11 @@ func newStyleReferenceHandler(novaDir string) resourceHandler {
 	}
 }
 
-var autoAllowedFields = allowKeys("target", "enabled", "name", "template", "prompt", "model_profile_id", "session_strategy", "schedule", "triggers")
+var autoAllowedFields = []string{"target", "enabled", "name", "template", "prompt", "model_profile_id", "session_strategy", "schedule", "triggers"}
 
 func decodeAutoPatch(value map[string]any, dst *automation.Task) error {
-	if len(value) == 0 {
-		return errors.New("config resource value is required")
-	}
 	for k := range value {
-		if _, ok := autoAllowedFields[k]; !ok {
+		if !slices.Contains(autoAllowedFields, k) {
 			return fmt.Errorf("invalid config resource value: unknown field %q", k)
 		}
 	}
@@ -322,13 +317,7 @@ func newSkillHandler(cfg *config.Config) resourceHandler {
 				return catalog{}, err
 			}
 			if scope := novaskills.Scope(req.Scope); scope != "" {
-				kept := snap.Skills[:0]
-				for _, item := range snap.Skills {
-					if item.Scope == scope {
-						kept = append(kept, item)
-					}
-				}
-				snap.Skills = kept
+				snap.Skills = slices.DeleteFunc(snap.Skills, func(it novaskills.SkillSummary) bool { return it.Scope != scope })
 			}
 			cat := newCatalog(snap.Skills)
 			cat.Metadata = map[string]any{"scopes": snap.Scopes}
@@ -357,10 +346,8 @@ func newSkillHandler(cfg *config.Config) resourceHandler {
 				Name, Description, Category, Content string
 				Agents, Capabilities                 []string
 			}
-			if m.Operation == opCreate || m.Operation == opUpdate {
-				if err := decodeValue(m.Value, &val); err != nil {
-					return mutationReceipt{}, err
-				}
+			if (m.Operation == opCreate || m.Operation == opUpdate) && decodeValue(m.Value, &val) != nil {
+				return mutationReceipt{}, decodeValue(m.Value, &val)
 			}
 			rawID := m.ID
 			if m.Operation == opCreate && rawID == "" {
@@ -421,12 +408,12 @@ type loreIndexMembershipDocument struct {
 	Revision         string                 `json:"revision"`
 }
 
-func loreMembershipDoc(item lore.Item) loreIndexMembershipDocument {
-	ms := item.IndexMemberships
+func loreMembershipDoc(it lore.Item) loreIndexMembershipDocument {
+	ms := it.IndexMemberships
 	if ms == nil {
 		ms = []lore.IndexMembership{}
 	}
-	return loreIndexMembershipDocument{item.ID, item.Name, item.Enabled, item.Type, item.LoadMode, ms, item.UpdatedAt}
+	return loreIndexMembershipDocument{it.ID, it.Name, it.Enabled, it.Type, it.LoadMode, ms, it.UpdatedAt}
 }
 
 func newLoreIndexHandler(workspace string) resourceHandler {

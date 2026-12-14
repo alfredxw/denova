@@ -1,5 +1,4 @@
-// Package agentprofile projects one active user-owned Agent definition onto
-// runtime capabilities without teaching the core Agent engine product config.
+// Package agentprofile projects an active user-owned Agent definition onto runtime capabilities.
 package agentprofile
 
 import (
@@ -8,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 
 	"denova/config"
@@ -20,80 +20,68 @@ import (
 const generalPurposeAgentID = "general-purpose"
 
 func ContextSource(cfg *config.Config, runtimeKind string) agentcontext.ContextSource {
-	definition, ok := activeDefinition(cfg, runtimeKind)
-	if !ok || len(definition.ContextBindings) == 0 {
+	def, ok := activeDefinition(cfg, runtimeKind)
+	if !ok || len(def.ContextBindings) == 0 {
 		return nil
 	}
-	fragments := make([]agentschema.ContextFragment, 0, len(definition.ContextBindings))
-	sourceIdentity := identity("denova.custom_agent.context", struct {
-		ID       string
-		Bindings []config.AgentContextBinding
-	}{definition.ID, definition.ContextBindings})
-	for _, binding := range definition.ContextBindings {
-		if strings.TrimSpace(binding.Content) == "" {
+	fragments := make([]agentschema.ContextFragment, 0, len(def.ContextBindings))
+	for _, b := range def.ContextBindings {
+		if strings.TrimSpace(b.Content) == "" {
 			continue
 		}
-		fragment := agentschema.ContextFragment{
-			Source: "Custom Agent", Purpose: binding.Purpose,
-			Resource:  fmt.Sprintf("agent://%s/context/%s", definition.ID, binding.ID),
-			Revision:  identity("denova.custom_agent.context.fragment", binding).ConfigHash,
-			Rendering: agentschema.ContextRenderAttributed, Content: binding.Content, HardLimit: binding.HardLimitBytes,
+		f := agentschema.ContextFragment{
+			Source: "Custom Agent", Purpose: b.Purpose, Resource: fmt.Sprintf("agent://%s/context/%s", def.ID, b.ID),
+			Revision:  identity("denova.custom_agent.context.fragment", b).ConfigHash,
+			Rendering: agentschema.ContextRenderAttributed, Content: b.Content, HardLimit: b.HardLimitBytes,
 		}
-		switch binding.Slot {
+		switch b.Slot {
 		case config.AgentContextSlotSession:
-			fragment.Stability = agentschema.ContextSessionState
-			fragment.Placement = agentschema.ContextStateMessage
-			fragment.StateID = "custom-agent:" + definition.ID + ":" + binding.ID
+			f.Stability, f.Placement, f.StateID = agentschema.ContextSessionState, agentschema.ContextStateMessage, "custom-agent:"+def.ID+":"+b.ID
 		case config.AgentContextSlotTurn:
-			fragment.Stability = agentschema.ContextTurn
-			fragment.Placement = agentschema.ContextFinalUserPrefix
+			f.Stability, f.Placement = agentschema.ContextTurn, agentschema.ContextFinalUserPrefix
 		default:
-			fragment.Stability = agentschema.ContextStablePrefix
-			fragment.Placement = agentschema.ContextLeadingMessage
-			fragment.Role = agentschema.System
+			f.Stability, f.Placement, f.Role = agentschema.ContextStablePrefix, agentschema.ContextLeadingMessage, agentschema.System
 		}
-		fragments = append(fragments, fragment)
+		fragments = append(fragments, f)
 	}
 	if len(fragments) == 0 {
 		return nil
 	}
 	return staticContextSource{
-		identity:  sourceIdentity,
+		identity: identity("denova.custom_agent.context", struct {
+			ID       string
+			Bindings []config.AgentContextBinding
+		}{def.ID, def.ContextBindings}),
 		fragments: fragments,
 	}
 }
 
-// ApplyToolGuidance wraps only provider-visible descriptions. Implementations,
-// schemas, descriptors, permissions, and the enabled set stay unchanged.
-func ApplyToolGuidance(ctx context.Context, cfg *config.Config, runtimeKind string, definitions []agenttool.ToolDefinition) ([]agenttool.ToolDefinition, error) {
+func ApplyToolGuidance(ctx context.Context, cfg *config.Config, runtimeKind string, defs []agenttool.ToolDefinition) ([]agenttool.ToolDefinition, error) {
 	profile, ok := activeDefinition(cfg, runtimeKind)
 	if !ok || len(profile.ToolGuidance) == 0 {
-		return append([]agenttool.ToolDefinition(nil), definitions...), nil
+		return append([]agenttool.ToolDefinition(nil), defs...), nil
 	}
 	limit := config.ResolveAgentContext(cfg, runtimeKind).MaxFragmentBytes
-	result := make([]agenttool.ToolDefinition, len(definitions))
-	for index, definition := range definitions {
-		result[index] = definition
-		if definition.Tool == nil {
+	out := append([]agenttool.ToolDefinition(nil), defs...)
+	for i, d := range defs {
+		if d.Tool == nil {
 			continue
 		}
-		info, err := definition.Tool.Info(ctx)
+		info, err := d.Tool.Info(ctx)
 		if err != nil {
 			return nil, fmt.Errorf("read tool description for custom Agent %s: %w", profile.ID, err)
 		}
 		if info == nil {
 			continue
 		}
-		guidance := strings.TrimSpace(profile.ToolGuidance[info.Name])
-		if guidance == "" {
-			continue
+		if g := strings.TrimSpace(profile.ToolGuidance[info.Name]); g != "" {
+			if len(g) > limit {
+				return nil, fmt.Errorf("custom Agent %s tool guidance for %s exceeds %d-byte context limit", profile.ID, info.Name, limit)
+			}
+			out[i].Tool = describedTool{Tool: d.Tool, guidance: g}
 		}
-		if len(guidance) > limit {
-			return nil, fmt.Errorf("custom Agent %s tool guidance for %s exceeds %d-byte context limit", profile.ID, info.Name, limit)
-		}
-		result[index].Tool = describedTool{Tool: definition.Tool, guidance: guidance}
 	}
-	return result, nil
+	return out, nil
 }
 
 func FilterSubAgents(cfg *config.Config, runtimeKind string, values []config.SubAgentConfig) []config.SubAgentConfig {
@@ -104,41 +92,26 @@ func FilterSubAgents(cfg *config.Config, runtimeKind string, values []config.Sub
 	if profile.Delegation.Mode == config.AgentDelegationDisabled {
 		return nil
 	}
-	allowed := make(map[string]bool, len(profile.Delegation.AgentIDs))
-	for _, id := range profile.Delegation.AgentIDs {
-		allowed[id] = true
-	}
-	result := make([]config.SubAgentConfig, 0, len(values))
-	for _, value := range values {
-		if allowed[config.NormalizeSubAgentID(value.ID)] {
-			result = append(result, value)
+	out := make([]config.SubAgentConfig, 0, len(values))
+	for _, v := range values {
+		if slices.Contains(profile.Delegation.AgentIDs, config.NormalizeSubAgentID(v.ID)) {
+			out = append(out, v)
 		}
 	}
-	return result
+	return out
 }
 
-// IncludeGeneralSubAgent resolves the shared fixed-Agent switch through the
-// active custom Agent's delegation policy. Selected is exact and therefore
-// may opt into General even when the fixed Agent switch is off.
 func IncludeGeneralSubAgent(cfg *config.Config, runtimeKind string, configured bool) bool {
 	profile, ok := activeDefinition(cfg, runtimeKind)
 	if !ok || profile.Delegation.Mode == config.AgentDelegationCompatible {
 		return configured
 	}
-	if profile.Delegation.Mode == config.AgentDelegationDisabled {
-		return false
-	}
-	for _, id := range profile.Delegation.AgentIDs {
-		if id == generalPurposeAgentID {
-			return true
-		}
-	}
-	return false
+	return profile.Delegation.Mode != config.AgentDelegationDisabled && slices.Contains(profile.Delegation.AgentIDs, generalPurposeAgentID)
 }
 
 func activeDefinition(cfg *config.Config, runtimeKind string) (config.CustomAgentConfig, bool) {
-	definition, ok := config.FindActiveCustomAgent(cfg)
-	return definition, ok && config.CustomAgentRuntimeKind(definition) == strings.TrimSpace(runtimeKind)
+	def, ok := config.FindActiveCustomAgent(cfg)
+	return def, ok && config.CustomAgentRuntimeKind(def) == strings.TrimSpace(runtimeKind)
 }
 
 type describedTool struct {
@@ -146,17 +119,16 @@ type describedTool struct {
 	guidance string
 }
 
-func (tool describedTool) Info(ctx context.Context) (*agentschema.ToolInfo, error) {
-	info, err := tool.Tool.Info(ctx)
+func (t describedTool) Info(ctx context.Context) (*agentschema.ToolInfo, error) {
+	info, err := t.Tool.Info(ctx)
 	if err != nil || info == nil {
 		return info, err
 	}
 	cloned := *info
-	canonical := strings.TrimSpace(info.Desc)
-	if canonical == "" {
-		cloned.Desc = "Agent-specific guidance:\n" + tool.guidance
+	if canonical := strings.TrimSpace(info.Desc); canonical == "" {
+		cloned.Desc = "Agent-specific guidance:\n" + t.guidance
 	} else {
-		cloned.Desc = canonical + "\n\nAgent-specific guidance:\n" + tool.guidance
+		cloned.Desc = canonical + "\n\nAgent-specific guidance:\n" + t.guidance
 	}
 	return &cloned, nil
 }
@@ -166,14 +138,13 @@ type staticContextSource struct {
 	fragments []agentschema.ContextFragment
 }
 
-func (source staticContextSource) Identity() agentschema.CapabilityIdentity { return source.identity }
-
-func (source staticContextSource) Materialize(context.Context, agentcontext.ContextRequest) ([]agentschema.ContextFragment, error) {
-	return append([]agentschema.ContextFragment(nil), source.fragments...), nil
+func (s staticContextSource) Identity() agentschema.CapabilityIdentity { return s.identity }
+func (s staticContextSource) Materialize(context.Context, agentcontext.ContextRequest) ([]agentschema.ContextFragment, error) {
+	return append([]agentschema.ContextFragment(nil), s.fragments...), nil
 }
 
-func identity(kind string, configuration any) agentschema.CapabilityIdentity {
-	encoded, _ := json.Marshal(configuration)
+func identity(kind string, cfg any) agentschema.CapabilityIdentity {
+	encoded, _ := json.Marshal(cfg)
 	digest := sha256.Sum256(encoded)
 	return agentschema.CapabilityIdentity{Kind: kind, Version: 1, ConfigHash: hex.EncodeToString(digest[:])}
 }
