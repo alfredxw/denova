@@ -11,21 +11,17 @@ import { useTranslation } from 'react-i18next'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { cn } from '@/lib/utils'
-import { moveStoryStateLayoutField, moveStoryStateLayoutGroup, reconcileStoryStateLayout, type StoryStateTemplateLayout } from './layout-preference'
-import type { LedgerFieldGroup } from './model'
+import { moveStoryStateLayoutField, moveStoryStateLayoutGroup, reconcileStoryStateLayout, type LedgerFieldGroup, type StoryStateTemplateLayout } from './model'
 
 const groupDragId = (key: string) => `group:${key}`
 const groupDropId = (key: string) => `group-fields:${key}`
 const fieldDragId = (id: string) => `field:${id}`
+const builtinGroupLabel = (key: string, t: ReturnType<typeof useTranslation>['t']) =>
+  ['overview', 'holdings', 'details'].includes(key) ? t(`storyStage.state.group.${key}`) : key
 
 export function StateLayoutEditor({ open, title, groups, value, onOpenChange, onChange, onReset }: {
-  open: boolean
-  title: string
-  groups: LedgerFieldGroup[]
-  value?: StoryStateTemplateLayout
-  onOpenChange: (open: boolean) => void
-  onChange: (value: StoryStateTemplateLayout) => void
-  onReset: () => void
+  open: boolean; title: string; groups: LedgerFieldGroup[]; value?: StoryStateTemplateLayout
+  onOpenChange: (open: boolean) => void; onChange: (value: StoryStateTemplateLayout) => void; onReset: () => void
 }) {
   const { t } = useTranslation()
   const layout = useMemo(() => reconcileStoryStateLayout(groups, value), [groups, value])
@@ -51,18 +47,16 @@ export function StateLayoutEditor({ open, title, groups, value, onOpenChange, on
     onChange(moveStoryStateLayoutField(layout, activeData.fieldId, targetGroup.key, targetIndex))
   }
 
-  const moveGroup = (groupIndex: number, delta: number) => {
-    const target = layout.groups[groupIndex + delta]
-    if (target) onChange(moveStoryStateLayoutGroup(layout, layout.groups[groupIndex].key, target.key))
+  const moveGroup = (gi: number, delta: number) => {
+    const target = layout.groups[gi + delta]
+    if (target) onChange(moveStoryStateLayoutGroup(layout, layout.groups[gi].key, target.key))
   }
-
-  const moveField = (groupIndex: number, fieldIndex: number, delta: number) => {
-    const group = layout.groups[groupIndex], fieldId = group?.field_ids[fieldIndex], target = fieldIndex + delta
+  const moveField = (gi: number, fi: number, delta: number) => {
+    const group = layout.groups[gi], fieldId = group?.field_ids[fi], target = fi + delta
     if (group && fieldId && target >= 0 && target < group.field_ids.length) onChange(moveStoryStateLayoutField(layout, fieldId, group.key, target))
   }
-
-  const moveFieldAcrossGroup = (groupIndex: number, fieldIndex: number, delta: number) => {
-    const fieldId = layout.groups[groupIndex]?.field_ids[fieldIndex], target = layout.groups[groupIndex + delta]
+  const moveFieldAcrossGroup = (gi: number, fi: number, delta: number) => {
+    const fieldId = layout.groups[gi]?.field_ids[fi], target = layout.groups[gi + delta]
     if (fieldId && target) onChange(moveStoryStateLayoutField(layout, fieldId, target.key, target.field_ids.length))
   }
 
@@ -76,18 +70,11 @@ export function StateLayoutEditor({ open, title, groups, value, onOpenChange, on
           <DialogTitle>{t('storyStage.state.layout.title', { name: title })}</DialogTitle>
           <DialogDescription>{t('storyStage.state.layout.description')}</DialogDescription>
         </DialogHeader>
-        <DndContext
-          sensors={sensors} collisionDetection={closestCenter}
-          onDragStart={({ active }: DragStartEvent) => setActiveDragId(String(active.id))}
-          onDragCancel={() => setActiveDragId(null)} onDragEnd={handleDragEnd}
-        >
+        <DndContext sensors={sensors} collisionDetection={closestCenter} onDragStart={({ active }: DragStartEvent) => setActiveDragId(String(active.id))} onDragCancel={() => setActiveDragId(null)} onDragEnd={handleDragEnd}>
           <div className="min-h-0 space-y-2 overflow-y-auto px-4 pb-2">
             <SortableContext items={layout.groups.map((g) => groupDragId(g.key))} strategy={verticalListSortingStrategy}>
-              {layout.groups.map((group, groupIndex) => (
-                <SortableGroupSection
-                  key={group.key} group={group} groupIndex={groupIndex} groupCount={layout.groups.length}
-                  fieldLabels={fieldLabels} onMoveGroup={moveGroup} onMoveField={moveField} onMoveFieldAcrossGroup={moveFieldAcrossGroup}
-                />
+              {layout.groups.map((group, gi) => (
+                <SortableGroupSection key={group.key} group={group} groupIndex={gi} groupCount={layout.groups.length} fieldLabels={fieldLabels} onMoveGroup={moveGroup} onMoveField={moveField} onMoveFieldAcrossGroup={moveFieldAcrossGroup} />
               ))}
             </SortableContext>
           </div>
@@ -95,13 +82,9 @@ export function StateLayoutEditor({ open, title, groups, value, onOpenChange, on
             <DragOverlay>
               {activeGroup ? (
                 <GroupSectionView label={builtinGroupLabel(activeGroup.key, t)} fieldCount={activeGroup.field_ids.length} dragging>
-                  <div className="space-y-1">
-                    {activeGroup.field_ids.map((id) => <FieldRowView key={id} label={fieldLabels.get(id) || id} />)}
-                  </div>
+                  <div className="space-y-1">{activeGroup.field_ids.map((id) => <FieldRowView key={id} label={fieldLabels.get(id) || id} />)}</div>
                 </GroupSectionView>
-              ) : activeFieldId ? (
-                <FieldRowView label={fieldLabels.get(activeFieldId) || activeFieldId} dragging />
-              ) : null}
+              ) : activeFieldId ? <FieldRowView label={fieldLabels.get(activeFieldId) || activeFieldId} dragging /> : null}
             </DragOverlay>,
             document.body,
           )}
@@ -116,11 +99,8 @@ export function StateLayoutEditor({ open, title, groups, value, onOpenChange, on
 }
 
 function SortableGroupSection({ group, groupIndex, groupCount, fieldLabels, onMoveGroup, onMoveField, onMoveFieldAcrossGroup }: {
-  group: StoryStateTemplateLayout['groups'][number]
-  groupIndex: number; groupCount: number; fieldLabels: Map<string, string>
-  onMoveGroup: (groupIndex: number, delta: number) => void
-  onMoveField: (groupIndex: number, fieldIndex: number, delta: number) => void
-  onMoveFieldAcrossGroup: (groupIndex: number, fieldIndex: number, delta: number) => void
+  group: StoryStateTemplateLayout['groups'][number]; groupIndex: number; groupCount: number; fieldLabels: Map<string, string>
+  onMoveGroup: (gi: number, delta: number) => void; onMoveField: (gi: number, fi: number, delta: number) => void; onMoveFieldAcrossGroup: (gi: number, fi: number, delta: number) => void
 }) {
   const { t } = useTranslation()
   const label = builtinGroupLabel(group.key, t)
@@ -131,12 +111,12 @@ function SortableGroupSection({ group, groupIndex, groupCount, fieldLabels, onMo
       label={label} fieldCount={group.field_ids.length} gripLabel={t('storyStage.state.layout.dragGroup', { name: label })}
       innerRef={sortable.setNodeRef} style={{ transform: CSS.Transform.toString(sortable.transform), transition: sortable.transition }}
       dragAttributes={sortable.attributes} dragListeners={sortable.listeners} dimmed={sortable.isDragging}
-      actions={(
+      actions={
         <>
           <MoveButton icon={ArrowUp} label={t('storyStage.state.layout.moveGroupUp', { name: label })} disabled={groupIndex === 0} onClick={() => onMoveGroup(groupIndex, -1)} />
           <MoveButton icon={ArrowDown} label={t('storyStage.state.layout.moveGroupDown', { name: label })} disabled={groupIndex === groupCount - 1} onClick={() => onMoveGroup(groupIndex, 1)} />
         </>
-      )}
+      }
     >
       <SortableContext items={group.field_ids.map(fieldDragId)} strategy={verticalListSortingStrategy}>
         <div
@@ -148,12 +128,8 @@ function SortableGroupSection({ group, groupIndex, groupCount, fieldLabels, onMo
           )}
         >
           {group.field_ids.length === 0 && !droppable.isOver ? <span className="text-[10px] text-[var(--nova-text-faint)]">{t('storyStage.state.layout.emptyGroup')}</span> : null}
-          {group.field_ids.map((fieldId, fieldIndex) => (
-            <SortableFieldRow
-              key={fieldId} fieldId={fieldId} label={fieldLabels.get(fieldId) || fieldId} groupKey={group.key}
-              groupIndex={groupIndex} groupCount={groupCount} fieldIndex={fieldIndex} fieldCount={group.field_ids.length}
-              onMove={onMoveField} onMoveAcrossGroup={onMoveFieldAcrossGroup}
-            />
+          {group.field_ids.map((fieldId, fi) => (
+            <SortableFieldRow key={fieldId} fieldId={fieldId} label={fieldLabels.get(fieldId) || fieldId} groupKey={group.key} groupIndex={groupIndex} groupCount={groupCount} fieldIndex={fi} fieldCount={group.field_ids.length} onMove={onMoveField} onMoveAcrossGroup={onMoveFieldAcrossGroup} />
           ))}
         </div>
       </SortableContext>
@@ -163,8 +139,7 @@ function SortableGroupSection({ group, groupIndex, groupCount, fieldLabels, onMo
 
 function SortableFieldRow({ fieldId, label, groupKey, groupIndex, groupCount, fieldIndex, fieldCount, onMove, onMoveAcrossGroup }: {
   fieldId: string; label: string; groupKey: string; groupIndex: number; groupCount: number; fieldIndex: number; fieldCount: number
-  onMove: (groupIndex: number, fieldIndex: number, delta: number) => void
-  onMoveAcrossGroup: (groupIndex: number, fieldIndex: number, delta: number) => void
+  onMove: (gi: number, fi: number, delta: number) => void; onMoveAcrossGroup: (gi: number, fi: number, delta: number) => void
 }) {
   const { t } = useTranslation()
   const sortable = useSortable({ id: fieldDragId(fieldId), data: { type: 'field', fieldId, groupKey } })
@@ -173,14 +148,14 @@ function SortableFieldRow({ fieldId, label, groupKey, groupIndex, groupCount, fi
       label={label} gripLabel={t('storyStage.state.layout.dragField', { name: label })}
       innerRef={sortable.setNodeRef} style={{ transform: CSS.Transform.toString(sortable.transform), transition: sortable.transition }}
       dragAttributes={sortable.attributes} dragListeners={sortable.listeners} dimmed={sortable.isDragging}
-      actions={(
+      actions={
         <>
           <MoveButton icon={ArrowLeft} label={t('storyStage.state.layout.moveFieldPreviousGroup', { name: label })} disabled={groupIndex === 0} onClick={() => onMoveAcrossGroup(groupIndex, fieldIndex, -1)} />
           <MoveButton icon={ArrowRight} label={t('storyStage.state.layout.moveFieldNextGroup', { name: label })} disabled={groupIndex === groupCount - 1} onClick={() => onMoveAcrossGroup(groupIndex, fieldIndex, 1)} />
           <MoveButton icon={ArrowUp} label={t('storyStage.state.layout.moveFieldUp', { name: label })} disabled={fieldIndex === 0} onClick={() => onMove(groupIndex, fieldIndex, -1)} />
           <MoveButton icon={ArrowDown} label={t('storyStage.state.layout.moveFieldDown', { name: label })} disabled={fieldIndex === fieldCount - 1} onClick={() => onMove(groupIndex, fieldIndex, 1)} />
         </>
-      )}
+      }
     />
   )
 }
@@ -214,9 +189,7 @@ function GroupSectionView({ label, fieldCount, gripLabel, innerRef, style, dragA
   )
 }
 
-function FieldRowView({ label, gripLabel, innerRef, style, dragAttributes, dragListeners, dragging, dimmed, actions }: DraggableViewProps & {
-  innerRef?: (node: HTMLDivElement | null) => void
-}) {
+function FieldRowView({ label, gripLabel, innerRef, style, dragAttributes, dragListeners, dragging, dimmed, actions }: DraggableViewProps & { innerRef?: (node: HTMLDivElement | null) => void }) {
   return (
     <div ref={innerRef} style={style} className={cn('flex min-w-0 items-center gap-1 rounded-lg border border-[var(--nova-border-soft)] bg-[var(--nova-surface-2)] px-1.5 py-1 transition-[border-color,background-color,opacity,box-shadow]', dragging && 'border-[var(--nova-accent)] shadow-lg', dimmed && 'opacity-40')}>
       <GripHandle label={gripLabel} size="size-3.5" attributes={dragAttributes} listeners={dragListeners} />
@@ -229,6 +202,3 @@ function FieldRowView({ label, gripLabel, innerRef, style, dragAttributes, dragL
 function MoveButton({ icon: Icon, label, disabled, onClick }: { icon: typeof ArrowUp; label: string; disabled: boolean; onClick: () => void }) {
   return <Button type="button" variant="ghost" size="icon-sm" disabled={disabled} aria-label={label} onClick={onClick}><Icon className="size-3.5" /></Button>
 }
-
-const builtinGroupLabel = (key: string, t: ReturnType<typeof useTranslation>['t']) =>
-  ['overview', 'holdings', 'details'].includes(key) ? t(`storyStage.state.group.${key}`) : key

@@ -1,21 +1,10 @@
 import { beforeEach, describe, expect, it } from 'vitest'
-import { readStoredDirectorConsoleTab, readStoredDirectorRevealed, writeStoredDirectorConsoleTab, writeStoredDirectorRevealed } from './persistence'
+import { readStoredDirectorConsoleTab, writeStoredDirectorConsoleTab } from './DirectorConsole'
 
 describe('director-console persistence', () => {
-  beforeEach(() => {
-    window.localStorage.clear()
-  })
+  beforeEach(() => { window.localStorage.clear() })
 
-  it('round-trips the director reveal flag per story', () => {
-    expect(readStoredDirectorRevealed('story-a')).toBe(false)
-    writeStoredDirectorRevealed('story-a', true)
-    expect(readStoredDirectorRevealed('story-a')).toBe(true)
-    expect(readStoredDirectorRevealed('story-b')).toBe(false)
-    writeStoredDirectorRevealed('story-a', false)
-    expect(readStoredDirectorRevealed('story-a')).toBe(false)
-  })
-
-  it('round-trips every console tab per story and rejects unknown values', () => {
+  it('round-trips console tabs per story, rejects bogus values, and migrates legacy keys', () => {
     expect(readStoredDirectorConsoleTab('story-a')).toBeNull()
     writeStoredDirectorConsoleTab('story-a', 'controls')
     writeStoredDirectorConsoleTab('story-b', 'routes')
@@ -23,14 +12,12 @@ describe('director-console persistence', () => {
     expect(readStoredDirectorConsoleTab('story-b')).toBe('routes')
     window.localStorage.setItem('nova.directorConsole.tab.story-a', 'bogus')
     expect(readStoredDirectorConsoleTab('story-a')).toBeNull()
-  })
 
-  it('migrates former state and branch tab preferences', () => {
-    window.localStorage.setItem('nova.directorConsole.stateTab.story-a', 'world')
-    window.localStorage.setItem('nova.directorConsole.tab.story-b', 'branches')
-    window.localStorage.setItem('nova.directorConsole.tab.story-c', 'tuning')
-    expect(readStoredDirectorConsoleTab('story-a')).toBe('overview')
-    expect(readStoredDirectorConsoleTab('story-b')).toBe('routes')
-    expect(readStoredDirectorConsoleTab('story-c')).toBe('controls')
+    window.localStorage.setItem('nova.directorConsole.stateTab.story-x', 'world')
+    window.localStorage.setItem('nova.directorConsole.tab.story-y', 'branches')
+    window.localStorage.setItem('nova.directorConsole.tab.story-z', 'tuning')
+    expect(readStoredDirectorConsoleTab('story-x')).toBe('overview')
+    expect(readStoredDirectorConsoleTab('story-y')).toBe('routes')
+    expect(readStoredDirectorConsoleTab('story-z')).toBe('controls')
   })
 })
