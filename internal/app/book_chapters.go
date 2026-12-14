@@ -2,62 +2,82 @@ package app
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 
 	projectbookapp "denova/internal/app/projectbook"
+	projectfilesapp "denova/internal/app/projectfiles"
 	appsettings "denova/internal/app/settings"
 	"denova/internal/book"
 	projectdomain "denova/internal/project"
-	workspacefs "denova/internal/workspace/fs"
 	"denova/internal/workspace/filewatch"
+	workspacefs "denova/internal/workspace/fs"
 )
 
-// InsertBookChapter inserts a chapter or section at the requested position under
-// the project's exclusive workspace lease. When existing items are renumbered, a
-// rollback backup snapshot is created first.
-func (a *App) InsertBookChapter(ctx context.Context, projectID string, opts book.ManuscriptInsertOptions, backupMessage string) (book.ManuscriptMutationResult, error) {
+func (a *App) withBookManuscriptLock(
+	ctx context.Context,
+	projectID string,
+	write bool,
+	nonBookErr error,
+	action func(projectfilesapp.VersionResources) error,
+) (projectfilesapp.VersionResources, error) {
 	operation, err := a.AcquireProjectOperation(ctx, projectID)
 	if err != nil {
-		return book.ManuscriptMutationResult{}, err
+		return projectfilesapp.VersionResources{}, err
 	}
 	defer operation.Release()
 	if operation.Layout().Type != projectdomain.TypeBook {
-		return book.ManuscriptMutationResult{}, projectbookapp.ErrBookProjectRequired
+		return projectfilesapp.VersionResources{}, nonBookErr
 	}
 	resources, err := a.ProjectFiles().ProjectVersions(projectID)
 	if err != nil {
-		return book.ManuscriptMutationResult{}, err
+		return projectfilesapp.VersionResources{}, err
 	}
 	fsSvc, err := workspacefs.ForWorkspaceAt(resources.Workspace, resources.StateRoot)
 	if err != nil {
-		return book.ManuscriptMutationResult{}, err
+		return projectfilesapp.VersionResources{}, err
 	}
+	lockFn := fsSvc.WithReadLock
+	if write {
+		lockFn = fsSvc.WithWriteLock
+	}
+	return resources, lockFn(operation.Context(), func() error { return action(resources) })
+}
+
+func createManuscriptBackup(resources projectfilesapp.VersionResources, nodesBefore []book.ManuscriptNode, backupMessage string) (string, error) {
+	if err := resources.Files.PreserveEmptyManuscriptDirectories(nodesBefore); err != nil {
+		return "", err
+	}
+	version, err := resources.VersionService.Create(backupMessage, book.VersionSourceRollbackBackup, resources.Settings)
+	if err != nil {
+		return "", err
+	}
+	return version.Version.ID, nil
+}
+
+// InsertBookChapter inserts a chapter or section at the requested position under
+// the project's exclusive workspace lease.
+func (a *App) InsertBookChapter(ctx context.Context, projectID string, opts book.ManuscriptInsertOptions, backupMessage string) (book.ManuscriptMutationResult, error) {
 	if opts.ChapterFilenameFormat == "" {
-		if layered, settingsErr := a.SettingsService().Snapshot(appsettings.Project(projectID)); settingsErr == nil {
+		if layered, err := a.SettingsService().Snapshot(appsettings.Project(projectID)); err == nil {
 			opts.ChapterFilenameFormat = layered.Effective.ChapterFilenameFormat
 		}
 	}
-
 	var result book.ManuscriptMutationResult
-	err = fsSvc.WithWriteLock(operation.Context(), func() error {
-		plan, planErr := resources.Files.PlanInsertManuscriptItem(opts)
-		if planErr != nil {
-			return planErr
+	resources, err := a.withBookManuscriptLock(ctx, projectID, true, projectbookapp.ErrBookProjectRequired, func(resources projectfilesapp.VersionResources) error {
+		plan, err := resources.Files.PlanInsertManuscriptItem(opts)
+		if err != nil {
+			return err
 		}
 		var backupID string
 		if plan.NeedsBackup() {
-			if preserveErr := resources.Files.PreserveEmptyManuscriptDirectories(plan.NodesBefore()); preserveErr != nil {
-				return preserveErr
+			if backupID, err = createManuscriptBackup(resources, plan.NodesBefore(), backupMessage); err != nil {
+				return err
 			}
-			version, versionErr := resources.VersionService.Create(backupMessage, book.VersionSourceRollbackBackup, resources.Settings)
-			if versionErr != nil {
-				return versionErr
-			}
-			backupID = version.Version.ID
 		}
-		applied, applyErr := resources.Files.ApplyManuscriptPlan(plan)
-		if applyErr != nil {
-			return applyErr
+		applied, err := resources.Files.ApplyManuscriptPlan(plan)
+		if err != nil {
+			return err
 		}
 		applied.BackupID = backupID
 		result = applied
@@ -74,41 +94,21 @@ func (a *App) InsertBookChapter(ctx context.Context, projectID string, opts book
 // DeleteBookChapter deletes a chapter, section, or volume under chapters/ and
 // optionally renumbers remaining entries after creating a version backup.
 func (a *App) DeleteBookChapter(ctx context.Context, projectID, relPath string, renumber bool, backupMessage string) (book.ManuscriptMutationResult, error) {
-	operation, err := a.AcquireProjectOperation(ctx, projectID)
-	if err != nil {
-		return book.ManuscriptMutationResult{}, err
-	}
-	defer operation.Release()
-	if operation.Layout().Type != projectdomain.TypeBook {
-		return book.ManuscriptMutationResult{}, projectbookapp.ErrBookProjectRequired
-	}
-	resources, err := a.ProjectFiles().ProjectVersions(projectID)
-	if err != nil {
-		return book.ManuscriptMutationResult{}, err
-	}
-	fsSvc, err := workspacefs.ForWorkspaceAt(resources.Workspace, resources.StateRoot)
-	if err != nil {
-		return book.ManuscriptMutationResult{}, err
-	}
-
 	var result book.ManuscriptMutationResult
-	err = fsSvc.WithWriteLock(operation.Context(), func() error {
-		plan, planErr := resources.Files.PlanDeleteManuscriptItem(relPath, renumber)
-		if planErr != nil {
-			return planErr
+	resources, err := a.withBookManuscriptLock(ctx, projectID, true, projectbookapp.ErrBookProjectRequired, func(resources projectfilesapp.VersionResources) error {
+		plan, err := resources.Files.PlanDeleteManuscriptItem(relPath, renumber)
+		if err != nil {
+			return err
 		}
-		if preserveErr := resources.Files.PreserveEmptyManuscriptDirectories(plan.NodesBefore()); preserveErr != nil {
-			return preserveErr
+		backupID, err := createManuscriptBackup(resources, plan.NodesBefore(), backupMessage)
+		if err != nil {
+			return err
 		}
-		version, versionErr := resources.VersionService.Create(backupMessage, book.VersionSourceRollbackBackup, resources.Settings)
-		if versionErr != nil {
-			return versionErr
+		applied, err := resources.Files.ApplyManuscriptPlan(plan)
+		if err != nil {
+			return err
 		}
-		applied, applyErr := resources.Files.ApplyManuscriptPlan(plan)
-		if applyErr != nil {
-			return applyErr
-		}
-		applied.BackupID = version.Version.ID
+		applied.BackupID = backupID
 		result = applied
 		return nil
 	})
@@ -123,30 +123,14 @@ func (a *App) DeleteBookChapter(ctx context.Context, projectID, relPath string, 
 // BookChapterRenumber previews (revision == "") or applies (revision != "") a
 // sequential renumbering of the project's manuscript under the exclusive workspace lease.
 func (a *App) BookChapterRenumber(ctx context.Context, projectID string, mode book.ChapterNumberingMode, revision, backupMessage string) (book.ManuscriptRenumberPreview, string, error) {
-	operation, err := a.AcquireProjectOperation(ctx, projectID)
-	if err != nil {
-		return book.ManuscriptRenumberPreview{}, "", err
-	}
-	defer operation.Release()
-	if operation.Layout().Type != projectdomain.TypeBook {
-		return book.ManuscriptRenumberPreview{}, "", projectbookapp.ErrBookProjectRequired
-	}
-	resources, err := a.ProjectFiles().ProjectVersions(projectID)
-	if err != nil {
-		return book.ManuscriptRenumberPreview{}, "", err
-	}
-	fsSvc, err := workspacefs.ForWorkspaceAt(resources.Workspace, resources.StateRoot)
-	if err != nil {
-		return book.ManuscriptRenumberPreview{}, "", err
-	}
-
-	var preview book.ManuscriptRenumberPreview
-	var backupID string
-	action := func() error {
-		var previewErr error
-		preview, previewErr = resources.Files.PreviewRenumber(mode)
-		if previewErr != nil || revision == "" {
-			return previewErr
+	var (
+		preview  book.ManuscriptRenumberPreview
+		backupID string
+	)
+	resources, err := a.withBookManuscriptLock(ctx, projectID, revision != "", projectbookapp.ErrBookProjectRequired, func(resources projectfilesapp.VersionResources) error {
+		var err error
+		if preview, err = resources.Files.PreviewRenumber(mode); err != nil || revision == "" {
+			return err
 		}
 		if revision != preview.Revision {
 			return book.ErrRenumberConflict
@@ -154,28 +138,45 @@ func (a *App) BookChapterRenumber(ctx context.Context, projectID string, mode bo
 		if len(preview.Renames) == 0 {
 			return nil
 		}
-		if preserveErr := resources.Files.PreserveEmptyManuscriptDirectories(preview.NodesBefore()); preserveErr != nil {
-			return preserveErr
+		if backupID, err = createManuscriptBackup(resources, preview.NodesBefore(), backupMessage); err != nil {
+			return err
 		}
-		version, versionErr := resources.VersionService.Create(backupMessage, book.VersionSourceRollbackBackup, resources.Settings)
-		if versionErr != nil {
-			return versionErr
-		}
-		backupID = version.Version.ID
-		_, applyErr := resources.Files.ApplyRenumber(preview)
-		return applyErr
-	}
-	if revision == "" {
-		err = fsSvc.WithReadLock(operation.Context(), action)
-	} else {
-		err = fsSvc.WithWriteLock(operation.Context(), action)
-		if err == nil && len(preview.Renames) > 0 {
-			a.invalidateBookManuscript(projectID, resources.Workspace, true, "chapters")
-			resources.VersionService.ScheduleAutoVersion(resources.Settings)
-			slog.InfoContext(ctx, "Renumbered book manuscript", "project_id", projectID, "mode", preview.Mode, "renamed", len(preview.Renames))
-		}
+		_, err = resources.Files.ApplyRenumber(preview)
+		return err
+	})
+	if err == nil && revision != "" && len(preview.Renames) > 0 {
+		a.invalidateBookManuscript(projectID, resources.Workspace, true, "chapters")
+		resources.VersionService.ScheduleAutoVersion(resources.Settings)
+		slog.InfoContext(ctx, "Renumbered book manuscript", "project_id", projectID, "mode", preview.Mode, "renamed", len(preview.Renames))
 	}
 	return preview, backupID, err
+}
+
+// BookStructure resolves by stable Project ID, never by the foreground book.
+func (a *App) BookStructure(ctx context.Context, projectID string, target book.ChapterStructure, revision string, titles book.StructureTitles, backupMessage string) (book.StructurePreview, error) {
+	var preview book.StructurePreview
+	resources, err := a.withBookManuscriptLock(ctx, projectID, revision != "", errors.New("book project required"), func(resources projectfilesapp.VersionResources) error {
+		var err error
+		if preview, err = resources.Files.PreviewStructure(target, titles); err != nil || revision == "" {
+			return err
+		}
+		if revision != preview.Revision {
+			return book.ErrStructureConflict
+		}
+		if target == preview.From {
+			return nil
+		}
+		if _, err := createManuscriptBackup(resources, preview.Before, backupMessage); err != nil {
+			return err
+		}
+		return resources.Files.ApplyStructure(preview)
+	})
+	if err == nil && revision != "" {
+		a.ProjectBook().InvalidateSummary(projectID, nil, true)
+		resources.VersionService.ScheduleAutoVersion(resources.Settings)
+		slog.InfoContext(ctx, "Changed book chapter structure", "project_id", projectID, "from", preview.From, "to", target)
+	}
+	return preview, err
 }
 
 func (a *App) invalidateBookManuscript(projectID, workspace string, resync bool, path string) {
@@ -183,10 +184,5 @@ func (a *App) invalidateBookManuscript(projectID, workspace string, resync bool,
 	if path != "" {
 		paths = []string{path}
 	}
-	a.observeProjectFileChange(filewatch.Event{
-		ProjectID: projectID,
-		Workspace: workspace,
-		Paths:     paths,
-		Resync:    resync,
-	})
+	a.observeProjectFileChange(filewatch.Event{ProjectID: projectID, Workspace: workspace, Paths: paths, Resync: resync})
 }

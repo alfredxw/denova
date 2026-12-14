@@ -3,46 +3,113 @@ package app
 import (
 	"context"
 	"fmt"
+	"io"
 	"log/slog"
 	"time"
 
 	"denova/config"
+	agentrun "denova/internal/agents/run"
+	apptask "denova/internal/app/task"
 	"denova/internal/buildinfo"
+	"denova/internal/i18n"
+	"denova/internal/observability"
 	"denova/internal/update"
 )
 
-// Update scheduling belongs to the App, never to a browser or Agent runtime.
-// Both workers share root cancellation and are joined by App.Close.
+func (a *App) CheckUpdate(ctx context.Context) (update.CheckResult, error) {
+	return a.updateService().Check(ctx)
+}
+
+func (a *App) InstallUpdate(ctx context.Context) (update.InstallResult, error) {
+	return a.installUpdate(ctx, nil)
+}
+
+func (a *App) InstallLocalUpdate(ctx context.Context, name string, archive io.Reader) (update.InstallResult, error) {
+	return a.updateService().InstallLocal(ctx, name, archive)
+}
+
+func (a *App) updateService() *update.Service {
+	if a == nil {
+		return update.NewService()
+	}
+	a.ensureServices()
+	return a.updates
+}
+
+func (a *App) installUpdate(ctx context.Context, progress func(update.InstallProgress)) (update.InstallResult, error) {
+	if a == nil {
+		return a.updateService().InstallWithProgress(ctx, progress)
+	}
+	operation, err := a.acquireRootOperation(context.WithoutCancel(ctx))
+	if err != nil {
+		return update.InstallResult{}, err
+	}
+	defer operation.Release()
+	return a.updateService().InstallWithProgress(operation.Context(), progress)
+}
+
+func (a *App) StartInstallUpdateTask(locale string) *apptask.Task {
+	return apptask.New(func(ctx context.Context, _ *apptask.Task, emit func(agentrun.Event)) {
+		result, err := a.installUpdate(ctx, func(progress update.InstallProgress) {
+			emit(agentrun.Event{Type: "update_progress", Data: progress})
+		})
+		if err != nil {
+			slog.ErrorContext(ctx, "[app/updates.go] update installation failed", "error", err)
+			emit(agentrun.Event{Type: "error", Data: map[string]any{
+				"message": i18n.New(locale).T("api.update.installFailed"), "code": "api.update.installFailed",
+				"details": map[string]any{"operation": "update.install", "detail": observability.ErrorCause(err)},
+			}})
+			return
+		}
+		emit(agentrun.Event{Type: "update_result", Data: result})
+	})
+}
+
+func (a *App) startRootWorker(ctx context.Context, label string, work func(context.Context)) {
+	workerCtx, lease, err := a.rootScope.AcquireContext(ctx)
+	if err != nil {
+		slog.ErrorContext(ctx, label+"_start_failed", "error", err)
+		return
+	}
+	go func() {
+		defer lease.Release()
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				slog.ErrorContext(workerCtx, label+"_panic", "error", recovered)
+			}
+		}()
+		work(workerCtx)
+	}()
+}
+
 func (a *App) startSoftwareUpdates(ctx context.Context) {
 	if buildinfo.Distribution == "desktop" {
 		return
 	}
-	for _, work := range []func(context.Context){
-		func(ctx context.Context) { a.updates.RunAutomatic(ctx, a.updatePolicy) },
-		a.waitForUpdateRestart,
-	} {
-		ctx, lease, err := a.rootScope.AcquireContext(ctx)
-		if err != nil {
-			slog.Error("update_worker_start_failed", "error", err)
-			return
+	a.startRootWorker(ctx, "update_worker", func(ctx context.Context) { a.updates.RunAutomatic(ctx, a.updatePolicy) })
+	a.startRootWorker(ctx, "update_worker", a.waitForUpdateRestart)
+}
+
+func (a *App) startResourceUpdates(ctx context.Context) {
+	a.startRootWorker(ctx, "resource_update_worker", func(workerCtx context.Context) {
+		ticker := time.NewTicker(time.Minute)
+		defer ticker.Stop()
+		a.ResourceExchange().UpdateDue(workerCtx, time.Now().UTC(), a.ApplyResourcePlan)
+		for {
+			select {
+			case <-workerCtx.Done():
+				return
+			case now := <-ticker.C:
+				a.ResourceExchange().UpdateDue(workerCtx, now.UTC(), a.ApplyResourcePlan)
+			}
 		}
-		go func() {
-			defer lease.Release()
-			defer func() {
-				if v := recover(); v != nil {
-					slog.Error("update_worker_panic", "error", v)
-				}
-			}()
-			work(ctx)
-		}()
-	}
+	})
 }
 
 func (a *App) updatePolicy() (update.Policy, error) {
 	a.mu.RLock()
 	dataDir := a.cfg.DataDir()
 	a.mu.RUnlock()
-	// Installation policy does not change when the foreground Book changes.
 	layers, err := config.LoadLayeredWithStartupConfigAt(dataDir, "", "")
 	if err != nil {
 		return update.Policy{}, err
@@ -66,9 +133,35 @@ func (a *App) UpdateStatus() (update.Status, error) {
 	return status, err
 }
 
-// updateWorkActiveLocked observes admitted operations, including image jobs,
-// all product/runtime Tasks, and Native child runs that outlive their parent.
-// App.mu serializes operation and Task admission with the final restart fence.
+// DesktopActivity is a live projection for the owning desktop process.
+type DesktopActivity struct {
+	ActiveTasks    bool          `json:"active_tasks"`
+	ScheduledTasks bool          `json:"scheduled_tasks"`
+	Policy         update.Policy `json:"policy"`
+}
+
+func (a *App) DesktopActivity(ctx context.Context) (DesktopActivity, error) {
+	a.mu.Lock()
+	active, err := a.updateWorkActiveLocked(ctx)
+	a.mu.Unlock()
+	if err != nil {
+		return DesktopActivity{}, err
+	}
+	policy, err := a.updatePolicy()
+	if err != nil {
+		return DesktopActivity{}, err
+	}
+	tasks, err := a.Automation().List()
+	if err != nil {
+		return DesktopActivity{}, err
+	}
+	result := DesktopActivity{ActiveTasks: active, Policy: policy}
+	for _, task := range tasks {
+		result.ScheduledTasks = result.ScheduledTasks || task.Enabled
+	}
+	return result, nil
+}
+
 func (a *App) updateWorkActiveLocked(ctx context.Context) (bool, error) {
 	if a.workspaceTransition || len(a.projectTransitions) != 0 {
 		return true, nil
@@ -92,8 +185,6 @@ func (a *App) updateWorkActiveLocked(ctx context.Context) (bool, error) {
 	return active != 0, err
 }
 
-// ScheduleUpdateRestart pins a user's restart request to one staged transaction.
-// Waiting is process-local intent; restarting Denova normally cancels the wait.
 func (a *App) ScheduleUpdateRestart(ctx context.Context, when string) (update.ApplyResult, error) {
 	if a == nil {
 		return a.updateService().Apply(ctx, nil, 0, "")
@@ -139,8 +230,6 @@ func (a *App) ScheduleUpdateRestart(ctx context.Context, when string) (update.Ap
 	return a.applyUpdateNow(ctx, status.ID)
 }
 
-// Called with updateRestartMu held. The admission fence is reversible until
-// the updater has acknowledged the handoff; a failure leaves the app usable.
 func (a *App) applyUpdateNow(ctx context.Context, id string) (update.ApplyResult, error) {
 	a.mu.Lock()
 	if a.closed {
@@ -153,8 +242,7 @@ func (a *App) applyUpdateNow(ctx context.Context, id string) (update.ApplyResult
 	result, err := a.updateService().Apply(ctx, a.Close, port, id)
 	if err != nil {
 		a.mu.Lock()
-		a.updateRestarting, a.updateRestartError = false, err.Error()
-		a.updateRestartErrorID = id
+		a.updateRestarting, a.updateRestartError, a.updateRestartErrorID = false, err.Error(), id
 		a.mu.Unlock()
 		slog.ErrorContext(ctx, "update_restart_failed", "error", err)
 	}
@@ -187,8 +275,7 @@ func (a *App) tryUpdateRestart(ctx context.Context) {
 		err = fmt.Errorf("the staged update changed while waiting to restart")
 	}
 	if err != nil {
-		a.updateWaitID, a.updateRestartError = "", err.Error()
-		a.updateRestartErrorID = status.ID
+		a.updateWaitID, a.updateRestartError, a.updateRestartErrorID = "", err.Error(), status.ID
 		a.mu.Unlock()
 		slog.ErrorContext(ctx, "update_restart_wait_failed", "error", err)
 		return
@@ -209,8 +296,6 @@ func (a *App) tryUpdateRestart(ctx context.Context) {
 	_, _ = a.applyUpdateNow(ctx, status.ID)
 }
 
-// Fence under the same lock as the final activity observation. Existing
-// operations can finish; newly admitted work must wait for the new process.
 func (a *App) fenceIdleUpdateLocked(ctx context.Context) (bool, error) {
 	busy, err := a.updateWorkActiveLocked(ctx)
 	if err != nil || busy {
