@@ -94,6 +94,9 @@ func (provider *apiSearchProvider) Search(ctx context.Context, request providerS
 	req.Header.Set("Authorization", "Bearer "+provider.apiKey)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
+	if provider.name == ProviderPerplexity {
+		req.Header.Set("X-Pplx-Integration", "denova")
+	}
 	response, err := provider.client.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
