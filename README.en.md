@@ -81,6 +81,10 @@ Lore, Creative Setups, Skills, and version management are shared between the two
 
 ## Quick Start
 
+[![Try Denova Novel & Role-Playing Workbench on Socialistic](https://socialistic.ai/api/embed/denova-b35399?lang=en)](https://socialistic.ai/en/skill/denova-b35399?utm_source=github&utm_medium=readme&utm_campaign=20261213-chinese-novel-gen-skill-authors&utm_content=badge)
+
+To try the lore library and creative Agent workflow in your browser before installing the desktop build or configuring local models and CLI runtimes, [try the Denova writing workbench online](https://socialistic.ai/en/skill/denova-b35399?utm_source=github&utm_medium=readme&utm_campaign=20261213-chinese-novel-gen-skill-authors&utm_content=hyperlink) first, then install locally below.
+
 ### Install a Release
 
 **Denova Desktop (recommended)**: install it and open the app.
