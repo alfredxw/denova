@@ -70,6 +70,9 @@ function gallery(home) {
 
 export function homePage(locale, githubStars) {
   const { home, metadata } = messages[locale]
+  const tryOnline = locale === 'zh-CN'
+    ? 'https://socialistic.ai/zh/skill/denova-b35399?utm_source=github&utm_medium=host_page&utm_campaign=20261213-chinese-novel-gen-skill-authors&utm_content=hyperlink'
+    : 'https://socialistic.ai/en/skill/denova-b35399?utm_source=github&utm_medium=host_page&utm_campaign=20261213-chinese-novel-gen-skill-authors&utm_content=hyperlink'
   return layout({
     locale,
     title: metadata.siteName,
@@ -83,6 +86,7 @@ export function homePage(locale, githubStars) {
           <p>${home.body}</p>
           <div class="hero-actions">
             <a class="hero-primary" href="${releases}" target="_blank" rel="noreferrer"${analyticsAttrs('download_click', 'hero', locale)}>${icon('download')} ${home.download}</a>
+            <a class="hero-secondary" href="${tryOnline}" target="_blank" rel="noreferrer">${icon('external-link')} ${home.tryOnline}</a>
             <a class="hero-secondary" href="${github}" target="_blank" rel="noreferrer"${analyticsAttrs('github_click', 'hero', locale)}><img src="${asset('github.svg')}" width="17" height="17" alt="">GitHub</a>
           </div>
           <div class="hero-platforms">${home.platforms}</div>

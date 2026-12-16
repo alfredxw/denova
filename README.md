@@ -81,6 +81,10 @@ Denova 把小说写作、互动故事、结构化资料库、AI Agent、图像�
 
 ## 快速开始
 
+[![在线试用 Denova 小说与角色扮演创作工作台](https://socialistic.ai/api/embed/denova-b35399?lang=zh)](https://socialistic.ai/zh/skill/denova-b35399?utm_source=github&utm_medium=readme&utm_campaign=20261213-chinese-novel-gen-skill-authors&utm_content=badge)
+
+想先不安装客户端或配置本地模型与 CLI 运行时，直接体验「资料库 + 创作 Agent」写作流程，可以先[在线试用 Denova 小说与角色扮演创作工作台](https://socialistic.ai/zh/skill/denova-b35399?utm_source=github&utm_medium=readme&utm_campaign=20261213-chinese-novel-gen-skill-authors&utm_content=hyperlink)，确认顺手后再按下方步骤安装到本地。
+
 ### 安装发布版
 
 **Denova Desktop · 桌面版（推荐）**：安装后直接打开。
