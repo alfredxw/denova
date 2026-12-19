@@ -19,11 +19,19 @@ function longChapter(paragraphs: number) {
 }
 
 async function swipeUpAtChapterEnd(page: Page, distance = 80) {
-  await page.locator('[data-editor-scroll="true"]:visible').evaluate((element, swipeDistance) => {
+  await dispatchTouchSwipe(page, distance, 'up')
+}
+
+async function swipeDownAtChapterStart(page: Page, distance = 80) {
+  await dispatchTouchSwipe(page, distance, 'down')
+}
+
+async function dispatchTouchSwipe(page: Page, distance: number, direction: 'up' | 'down') {
+  await page.locator('[data-editor-scroll="true"]:visible').evaluate((element, payload) => {
     const rect = element.getBoundingClientRect()
     const x = rect.left + Math.min(rect.width / 2, 120)
-    const startY = rect.bottom - 60
-    const endY = startY - swipeDistance
+    const startY = payload.direction === 'up' ? rect.bottom - 60 : rect.top + 60
+    const endY = payload.direction === 'up' ? startY - payload.distance : startY + payload.distance
     const point = (y: number) => ({ identifier: 1, target: element, clientX: x, clientY: y, pageX: x, pageY: y })
     const list = (y: number) => {
       const points = [point(y)] as Array<ReturnType<typeof point>> & { item?: (index: number) => ReturnType<typeof point> }
@@ -36,7 +44,7 @@ async function swipeUpAtChapterEnd(page: Page, distance = 80) {
       Object.assign(event, { touches, targetTouches: touches, changedTouches: list(y) })
       element.dispatchEvent(event)
     }
-  }, distance)
+  }, { distance, direction })
 }
 
 async function scrollToEnd(page: Page) {
@@ -46,7 +54,7 @@ async function scrollToEnd(page: Page) {
   })
 }
 
-test('mobile reading opens the next chapter after swiping past the end and resets to its top', async ({ page, request }) => {
+test('mobile reading opens chapters in both directions past the boundaries', async ({ page, request }) => {
   test.setTimeout(90_000)
   const book = await createAndOpenBook(request, `Mobile Continuous Reading ${test.info().project.name}`)
   const first = `第一章开头标记\n\n${longChapter(45)}`
@@ -75,7 +83,7 @@ test('mobile reading opens the next chapter after swiping past the end and reset
   const firstParagraphTop = await page.locator('.tiptap:visible').evaluate((editor) => editor.getBoundingClientRect().top)
   const scrollTop = await page.locator('[data-editor-scroll="true"]:visible').evaluate((element) => element.getBoundingClientRect().top)
   expect(firstParagraphTop).toBeGreaterThanOrEqual(scrollTop - 1)
-  expect(firstParagraphTop - scrollTop).toBeLessThan(120)
+  expect(firstParagraphTop - scrollTop).toBeLessThan(320)
 
   // The new chapter advertises chapter 3, and the manual button remains a fallback.
   await scrollToEnd(page)
@@ -85,4 +93,31 @@ test('mobile reading opens the next chapter after swiping past the end and reset
   await expect(page.getByRole('tab', { name: /第三章/, exact: false })).toHaveAttribute('aria-selected', 'true')
   await expect(page.locator('.tiptap:visible')).toContainText('第三章开头标记')
   await expect(page.locator('[data-testid="next-chapter-hint"]:visible')).toHaveCount(0)
+
+  // At the top of chapter 3, the previous-chapter hint appears and pulling down opens chapter 2 at its bottom.
+  await page.locator('[data-editor-scroll="true"]:visible').evaluate((element) => {
+    element.scrollTop = 0
+    element.dispatchEvent(new Event('scroll', { bubbles: true }))
+  })
+  const previousHint = page.locator('[data-testid="previous-chapter-hint"]:visible')
+  await expect(previousHint).toBeVisible()
+  await expect(previousHint).toContainText('继续上滑打开上一章')
+  await expect(previousHint).toContainText('第二章')
+  await swipeDownAtChapterStart(page, 80)
+  await expect(page.getByRole('tab', { name: /第二章/, exact: false })).toHaveAttribute('aria-selected', 'true')
+  await expect(page.locator('.tiptap:visible')).toContainText('第二章开头标记')
+  await expect.poll(async () => page.locator('[data-editor-scroll="true"]:visible').evaluate((element) => (
+    element.scrollHeight > element.clientHeight
+    && element.scrollHeight - element.scrollTop - element.clientHeight <= 8
+  ))).toBe(true)
+  await page.locator('[data-editor-scroll="true"]:visible').evaluate((element) => {
+    element.scrollTop = 0
+    element.dispatchEvent(new Event('scroll', { bubbles: true }))
+  })
+  const firstChapterHint = page.locator('[data-testid="previous-chapter-hint"]:visible')
+  await expect(firstChapterHint).toContainText('第一章')
+  await firstChapterHint.getByRole('button', { name: '打开上一章', exact: true }).click()
+  await expect(page.getByRole('tab', { name: /第一章/, exact: false })).toHaveAttribute('aria-selected', 'true')
+  await expect(page.locator('.tiptap:visible')).toContainText('第一章开头标记')
+  await expect(page.locator('[data-testid="previous-chapter-hint"]:visible')).toHaveCount(0)
 })

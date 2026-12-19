@@ -18,7 +18,7 @@ import type { ProjectFileExplorerNode } from '@/features/project-explorer/model'
 import type { ChapterSummary, LoreItem, TextSelection, WorkspaceSummary } from '@/lib/api'
 import type { ProjectFileDocument } from '@/lib/api-client/project-files'
 import { workspaceFileKind } from '@/lib/workspace-file-kind'
-import { buildReadingOrder, nextReadingChapter } from '@/features/writing/chapter-reading-order'
+import { buildReadingOrder, nextReadingChapter, previousReadingChapter } from '@/features/writing/chapter-reading-order'
 import type { ReviewFeedbackNavigationTarget } from './use-review-feedback-navigation'
 import type { Tab } from './TabController'
 import { TabController } from './TabController'
@@ -180,19 +180,27 @@ export function WritingMainRoute({
 }: WritingMainRouteProps) {
   const isMobile = useIsMobile()
   const { t } = useTranslation()
-  const [chapterEntryRequest, setChapterEntryRequest] = useState<{ path: string; nonce: number } | null>(null)
+  const [chapterEntryRequest, setChapterEntryRequest] = useState<{ path: string; nonce: number; edge: 'top' | 'bottom' } | null>(null)
   const chapterEntryNonceRef = useRef(0)
   const readingOrder = useMemo(
     () => buildReadingOrder(summary?.chapters ?? EMPTY_CHAPTERS, summary?.manuscript),
     [summary?.chapters, summary?.manuscript],
   )
-  const openNextChapter = useCallback(async (path: string): Promise<boolean> => {
+  const openChapterAtEdge = useCallback(async (path: string, edge: 'top' | 'bottom'): Promise<boolean> => {
     const navigated = await Promise.resolve(onSelectFile(path))
     if (navigated === false) return false
     chapterEntryNonceRef.current += 1
-    setChapterEntryRequest({ path, nonce: chapterEntryNonceRef.current })
+    setChapterEntryRequest({ path, nonce: chapterEntryNonceRef.current, edge })
     return true
   }, [onSelectFile])
+  const openNextChapter = useCallback(
+    (path: string) => openChapterAtEdge(path, 'top'),
+    [openChapterAtEdge],
+  )
+  const openPreviousChapter = useCallback(
+    (path: string) => openChapterAtEdge(path, 'bottom'),
+    [openChapterAtEdge],
+  )
   const quoteInAgent = useCallback((selection: TextSelection) => {
     onQuoteSelection(selection)
     showMobileWritingView('agent')
@@ -260,6 +268,7 @@ export function WritingMainRoute({
         const active = activeTab?.kind === 'file' && activeTab.path === tab.path
         const chapter = summary?.chapters?.find(chapter => chapter.path === tab.path)
         const nextChapterSummary = nextReadingChapter(readingOrder, tab.path)
+        const previousChapterSummary = previousReadingChapter(readingOrder, tab.path)
         return <WorkbenchRouteLayer key={`${projectId}:${tab.path}`} visible={active} loadingLabel={loadingLabel}>
           {document.kind === 'image' ? (
             <StableImageFilePreview projectId={projectId} path={tab.path} revision={document.revision} />
@@ -309,7 +318,15 @@ export function WritingMainRoute({
                 title: nextChapterSummary.display_title || nextChapterSummary.file_name || nextChapterSummary.path,
               } : null}
               onOpenNextChapter={openNextChapter}
-              scrollToTopNonce={chapterEntryRequest?.path === tab.path ? chapterEntryRequest.nonce : undefined}
+              previousChapter={previousChapterSummary ? {
+                path: previousChapterSummary.path,
+                title: previousChapterSummary.display_title || previousChapterSummary.file_name || previousChapterSummary.path,
+              } : null}
+              onOpenPreviousChapter={openPreviousChapter}
+              scrollToEdgeRequest={chapterEntryRequest?.path === tab.path ? {
+                nonce: chapterEntryRequest.nonce,
+                edge: chapterEntryRequest.edge,
+              } : null}
             />
           )}
         </WorkbenchRouteLayer>

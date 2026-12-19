@@ -2,8 +2,10 @@ import { useCallback, useEffect, useRef, useState, type RefObject } from 'react'
 
 /** A chapter is considered ended within this scroll remaining distance. */
 export const CHAPTER_END_TOLERANCE_PX = 8
-/** Upward finger travel (or downward wheel travel) needed to open the next chapter. */
+/** Upward finger travel (or wheel travel) needed to cross a chapter boundary. */
 export const CHAPTER_SWIPE_THRESHOLD_PX = 56
+
+export type ChapterNavigationDirection = 'next' | 'previous'
 
 export interface ChapterScrollMetrics {
   scrollTop: number
@@ -16,11 +18,17 @@ export function isAtChapterEnd(metrics: ChapterScrollMetrics): boolean {
   return metrics.scrollHeight - metrics.scrollTop - metrics.clientHeight <= CHAPTER_END_TOLERANCE_PX
 }
 
+/** At the top of a chapter, continuing to scroll up opens the previous chapter. */
+export function isAtChapterStart(metrics: ChapterScrollMetrics): boolean {
+  return metrics.scrollTop <= CHAPTER_END_TOLERANCE_PX
+}
+
 export interface ContinuousChapterScrollGate {
   mobileShell: boolean
   active: boolean
   richTextMode: boolean
   hasNextChapter: boolean
+  hasPreviousChapter?: boolean
   containerVisible: boolean
   hasTextSelection: boolean
   hostileOverlayOpen: boolean
@@ -31,7 +39,7 @@ export function isContinuousChapterScrollEnabled(gate: ContinuousChapterScrollGa
   return gate.mobileShell
     && gate.active
     && gate.richTextMode
-    && gate.hasNextChapter
+    && (gate.hasNextChapter || Boolean(gate.hasPreviousChapter))
     && gate.containerVisible
     && !gate.hasTextSelection
     && !gate.hostileOverlayOpen
@@ -46,9 +54,11 @@ export interface ChapterScrollTouchPoint {
 export interface ContinuousChapterScrollControllerOptions {
   isEnabled: () => boolean
   isAtEnd: () => boolean
+  isAtStart?: () => boolean
   /** Selection, overlay, visibility, and IME blockers for gesture input. */
   isBlocked?: () => boolean
   onOpenNextChapter: () => Promise<boolean>
+  onOpenPreviousChapter?: () => Promise<boolean>
   onNavigatingChange?: (navigating: boolean) => void
 }
 
@@ -56,19 +66,23 @@ interface TouchGesture {
   startX: number
   startY: number
   lastY: number
-  upwardDistance: number
+  direction: ChapterNavigationDirection | null
+  distance: number
 }
 
 /**
  * Pure gesture state machine for continuous chapter reading. Touch and wheel
- * input only accumulate while the chapter is scrolled to its end; a successful
- * trigger keeps input locked until the hook resets on navigation/file change.
+ * input only accumulate while the chapter is scrolled to the matching boundary:
+ * at the end, continuing up opens the next chapter; at the start, continuing
+ * down opens the previous chapter. A successful trigger keeps input locked until
+ * the hook resets on navigation/file change.
  */
 export class ContinuousChapterScrollController {
   private readonly options: ContinuousChapterScrollControllerOptions
   private locked = false
   private touch: TouchGesture | null = null
   private ignoreGesture = false
+  private wheelDirection: ChapterNavigationDirection | null = null
   private wheelDistance = 0
   private epoch = 0
 
@@ -84,6 +98,7 @@ export class ContinuousChapterScrollController {
     this.epoch += 1
     this.touch = null
     this.ignoreGesture = false
+    this.wheelDirection = null
     this.wheelDistance = 0
     this.updateLocked(false)
   }
@@ -104,7 +119,8 @@ export class ContinuousChapterScrollController {
       startX: point.clientX,
       startY: point.clientY,
       lastY: point.clientY,
-      upwardDistance: 0,
+      direction: null,
+      distance: 0,
     }
   }
 
@@ -130,21 +146,28 @@ export class ContinuousChapterScrollController {
     gesture.lastY = point.clientY
 
     if (Math.abs(totalDx) > Math.abs(totalDy)) {
-      gesture.upwardDistance = 0
+      gesture.direction = null
+      gesture.distance = 0
       return false
     }
-    const upward = -stepDy
-    if (upward <= 0) {
-      if (upward < 0) gesture.upwardDistance = 0
+    if (stepDy === 0) return false
+    const direction: ChapterNavigationDirection = stepDy < 0 ? 'next' : 'previous'
+    if (gesture.direction !== direction) {
+      gesture.direction = direction
+      gesture.distance = 0
+    }
+    if (direction === 'next') {
+      if (!this.options.isAtEnd()) {
+        gesture.distance = 0
+        return false
+      }
+    } else if (!(this.options.isAtStart?.() ?? false)) {
+      gesture.distance = 0
       return false
     }
-    if (!this.options.isAtEnd()) {
-      gesture.upwardDistance = 0
-      return false
-    }
-    gesture.upwardDistance += upward
-    if (gesture.upwardDistance < CHAPTER_SWIPE_THRESHOLD_PX) return false
-    return this.startTrigger() !== null
+    gesture.distance += Math.abs(stepDy)
+    if (gesture.distance < CHAPTER_SWIPE_THRESHOLD_PX) return false
+    return this.startTrigger(direction) !== null
   }
 
   handleTouchEnd(): void {
@@ -160,26 +183,45 @@ export class ContinuousChapterScrollController {
   handleWheel(deltaX: number, deltaY: number): boolean {
     if (this.locked) return false
     if (!this.canInteract()) {
+      this.wheelDirection = null
       this.wheelDistance = 0
       return false
     }
-    if (deltaY <= 0 || Math.abs(deltaX) > Math.abs(deltaY)) {
+    if (deltaY === 0 || Math.abs(deltaX) > Math.abs(deltaY)) {
+      this.wheelDirection = null
       this.wheelDistance = 0
       return false
     }
-    if (!this.options.isAtEnd()) {
+    const direction: ChapterNavigationDirection = deltaY > 0 ? 'next' : 'previous'
+    if (direction === 'next') {
+      if (!this.options.isAtEnd()) {
+        this.wheelDirection = null
+        this.wheelDistance = 0
+        return false
+      }
+    } else if (!(this.options.isAtStart?.() ?? false)) {
+      this.wheelDirection = null
       this.wheelDistance = 0
       return false
     }
-    this.wheelDistance += deltaY
+    if (this.wheelDirection !== direction) {
+      this.wheelDirection = direction
+      this.wheelDistance = 0
+    }
+    this.wheelDistance += Math.abs(deltaY)
     if (this.wheelDistance < CHAPTER_SWIPE_THRESHOLD_PX) return false
     this.wheelDistance = 0
-    return this.startTrigger() !== null
+    return this.startTrigger(direction) !== null
   }
 
-  /** Manual entry point used by the in-flow button. */
+  /** Manual entry points used by the in-flow hints. */
   openNextChapter(): Promise<boolean> {
-    const pending = this.startTrigger()
+    const pending = this.startTrigger('next')
+    return pending ?? Promise.resolve(false)
+  }
+
+  openPreviousChapter(): Promise<boolean> {
+    const pending = this.startTrigger('previous')
     return pending ?? Promise.resolve(false)
   }
 
@@ -187,17 +229,20 @@ export class ContinuousChapterScrollController {
     return this.options.isEnabled() && !(this.options.isBlocked?.() ?? false)
   }
 
-  private startTrigger(): Promise<boolean> | null {
+  private startTrigger(direction: ChapterNavigationDirection): Promise<boolean> | null {
     if (this.locked || !this.options.isEnabled()) return null
+    const open = direction === 'next' ? this.options.onOpenNextChapter : this.options.onOpenPreviousChapter
+    if (!open) return null
     this.updateLocked(true)
     this.touch = null
     this.ignoreGesture = false
+    this.wheelDirection = null
     this.wheelDistance = 0
     const epoch = this.epoch
 
     let pending: Promise<boolean>
     try {
-      pending = Promise.resolve(this.options.onOpenNextChapter())
+      pending = Promise.resolve(open())
     } catch {
       pending = Promise.resolve(false)
     }
@@ -226,15 +271,18 @@ export interface UseContinuousChapterScrollOptions {
   active: boolean
   richTextMode: boolean
   hasNextChapter: boolean
+  hasPreviousChapter?: boolean
   hasTextSelection?: boolean
   hostileOverlayOpen?: boolean
   resetKey?: string | null
   onOpenNextChapter?: (() => Promise<boolean>) | null
+  onOpenPreviousChapter?: (() => Promise<boolean>) | null
 }
 
 export interface UseContinuousChapterScrollResult {
   navigating: boolean
   openNextChapter: () => Promise<boolean>
+  openPreviousChapter: () => Promise<boolean>
 }
 
 function readChapterScrollMetrics(element: HTMLElement): ChapterScrollMetrics {
@@ -282,6 +330,7 @@ function evaluateBlocked(options: UseContinuousChapterScrollOptions, composing: 
     active: options.active,
     richTextMode: options.richTextMode,
     hasNextChapter: options.hasNextChapter,
+    hasPreviousChapter: options.hasPreviousChapter,
     containerVisible,
     hasTextSelection: Boolean(options.hasTextSelection) || (container ? hasTextSelectionWithin(container) : false),
     hostileOverlayOpen: Boolean(options.hostileOverlayOpen) || hasModalOverlayOpen(),
@@ -311,16 +360,24 @@ export function useContinuousChapterScroll(
         return current.mobileShell
           && current.active
           && current.richTextMode
-          && current.hasNextChapter
-          && Boolean(current.onOpenNextChapter)
+          && ((current.hasNextChapter && Boolean(current.onOpenNextChapter))
+            || (Boolean(current.hasPreviousChapter) && Boolean(current.onOpenPreviousChapter)))
       },
       isAtEnd: () => {
         const container = optionsRef.current.containerRef.current
         return container ? isAtChapterEnd(readChapterScrollMetrics(container)) : false
       },
+      isAtStart: () => {
+        const container = optionsRef.current.containerRef.current
+        return container ? isAtChapterStart(readChapterScrollMetrics(container)) : false
+      },
       isBlocked: () => evaluateBlocked(optionsRef.current, composingRef.current),
       onOpenNextChapter: () => {
         const open = optionsRef.current.onOpenNextChapter
+        return open ? open() : Promise.resolve(false)
+      },
+      onOpenPreviousChapter: () => {
+        const open = optionsRef.current.onOpenPreviousChapter
         return open ? open() : Promise.resolve(false)
       },
       onNavigatingChange: (locked) => {
@@ -332,8 +389,8 @@ export function useContinuousChapterScroll(
   const canListen = options.mobileShell
     && options.active
     && options.richTextMode
-    && options.hasNextChapter
-    && Boolean(options.onOpenNextChapter)
+    && ((options.hasNextChapter && Boolean(options.onOpenNextChapter))
+      || (Boolean(options.hasPreviousChapter) && Boolean(options.onOpenPreviousChapter)))
   const resetKey = options.resetKey ?? ''
   const containerRef = options.containerRef
 
@@ -404,5 +461,10 @@ export function useContinuousChapterScroll(
     return pending ?? Promise.resolve(false)
   }, [])
 
-  return { navigating, openNextChapter }
+  const openPreviousChapter = useCallback((): Promise<boolean> => {
+    const pending = controllerRef.current?.openPreviousChapter()
+    return pending ?? Promise.resolve(false)
+  }, [])
+
+  return { navigating, openNextChapter, openPreviousChapter }
 }

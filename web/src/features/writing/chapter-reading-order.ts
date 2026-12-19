@@ -37,3 +37,14 @@ export function nextReadingChapter(
   if (index < 0 || index + 1 >= order.length) return null
   return order[index + 1] ?? null
 }
+
+/** Returns the chapter immediately before `currentPath`, or null at the start/unknown path. */
+export function previousReadingChapter(
+  order: readonly ChapterSummary[],
+  currentPath: string | null | undefined,
+): ChapterSummary | null {
+  if (!currentPath) return null
+  const index = order.findIndex((chapter) => chapter.path === currentPath)
+  if (index <= 0) return null
+  return order[index - 1] ?? null
+}

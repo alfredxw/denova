@@ -43,6 +43,8 @@ interface EditorSurfaceProps {
   reviewAnnotations?: ReactNode
   loreLensOverlay?: ReactNode
   inlineEditOverlay?: ReactNode
+  /** Mobile start-of-chapter prompt rendered before the editor content. */
+  startOfChapter?: ReactNode
   /** Mobile end-of-chapter prompt rendered in the document flow after the editor content. */
   endOfChapter?: ReactNode
 }
@@ -63,6 +65,7 @@ export function EditorSurface({
   reviewAnnotations,
   loreLensOverlay,
   inlineEditOverlay,
+  startOfChapter,
   endOfChapter,
 }: EditorSurfaceProps) {
   return (
@@ -99,6 +102,7 @@ export function EditorSurface({
           onReplaceAll={search.onReplaceAll}
         />
       )}
+      {startOfChapter}
       <EditorContent
         editor={editor}
         className={`editor-content editor-theme-${settings.theme}`}
