@@ -28,6 +28,7 @@ interface WritingSidebarProps {
   selectedFile: string | null
   loreTabActive: boolean
   revealRequest: OutlineRevealRequest | null
+  mobileOpenNonce?: number
   searchQueryIntent?: { query: string; nonce: number } | null
   projectExplorerRefreshSignal: number
   onSetSidebarView: (view: 'outline' | 'files' | 'search') => void
@@ -72,6 +73,7 @@ export const WritingSidebar = memo(function WritingSidebar({
   selectedFile,
   loreTabActive,
   revealRequest,
+  mobileOpenNonce,
   searchQueryIntent,
   projectExplorerRefreshSignal,
   onSetSidebarView,
@@ -139,6 +141,7 @@ export const WritingSidebar = memo(function WritingSidebar({
             selectedFile={selectedFile}
             loreTabActive={loreTabActive}
             revealRequest={revealRequest}
+            mobileOpenNonce={mobileOpenNonce}
             onSelectFile={async (path) => { const accepted = await onSelectOutlineFile(path); if (accepted !== false) { showMobileWritingView('editor'); closeMobilePanes() } }}
             onOpenLoreTab={async () => { const accepted = await onOpenLoreTab(); if (accepted) { showMobileWritingView('editor'); closeMobilePanes() } return accepted }}
             onOpenInReference={onOpenInReference ? (path) => { onOpenInReference(path); closeMobilePanes() } : undefined}

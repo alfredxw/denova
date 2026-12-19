@@ -6,6 +6,7 @@ import type { FileNode } from '@/hooks/useWorkspace'
 import type { ChapterStructure, ChapterSummary, DocumentPreview, ManuscriptInsertInput, ManuscriptMutationResult, ManuscriptNode, ManuscriptPathRename } from '@/lib/api'
 import { BookSettingsShortcuts } from '@/components/workbench/BookSettingsShortcuts'
 import { flattenFileTree } from '@/components/workbench/workbench-utils'
+import { useIsMobile } from '@/hooks/useIsMobile'
 import {
   ChapterOutlineList,
   type ChapterOutlineListHandle,
@@ -18,7 +19,7 @@ import {
 } from './ManuscriptCreateDialog'
 import { OutlineFileActions, type OutlineFileMenuOperations } from './OutlineFileActions'
 import { ManuscriptStructureMenu } from './ManuscriptStructureMenu'
-import { remapManuscriptPath } from './manuscript-paths'
+import { ancestorVolumeKeys, useOutlineDisclosure } from './outline-disclosure'
 
 export interface OutlineRevealRequest {
   path: string
@@ -38,6 +39,7 @@ interface ChapterOutlineProps {
   selectedFile: string | null
   loreTabActive?: boolean
   revealRequest?: OutlineRevealRequest | null
+  mobileOpenNonce?: number
   onSelectFile: (path: string) => void | Promise<void>
   onOpenLoreTab?: () => void | Promise<boolean | void>
   onOpenInReference?: (path: string) => void
@@ -61,6 +63,12 @@ const BOOK_SETTINGS_HEADER_PINNED_KEY = 'nova.outline.book-settings-header-pinne
 
 // A fixed threshold also works when content is less than two viewport heights tall.
 const BACK_TO_TOP_THRESHOLD_PX = 320
+// Auto-location waits for the virtualized list to measure a stable viewport height.
+const LOCATE_RETRY_WINDOW_MS = 500
+
+function currentTimeMs() {
+  return typeof performance !== 'undefined' ? performance.now() : Date.now()
+}
 
 /**
  * Writing outline with a pinnable book-settings frame and windowed chapter navigation.
@@ -79,6 +87,7 @@ export function ChapterOutline({
   selectedFile,
   loreTabActive,
   revealRequest,
+  mobileOpenNonce,
   onSelectFile,
   onOpenLoreTab,
   onOpenInReference,
@@ -97,20 +106,11 @@ export function ChapterOutline({
   onRequestBookSettingCreate,
   onSetChapterConfirmed,
 }: ChapterOutlineProps) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
+  const isMobile = useIsMobile()
   const [headerPinned, setHeaderPinned] = useState(readBookSettingsHeaderPinned)
-  const [collapsedVolumes, setCollapsedVolumes] = useState<Set<string>>(() => new Set())
   const [chapterPlanHistoryExpanded, setChapterPlanHistoryExpanded] = useState(false)
   const [createRequest, setCreateRequest] = useState<ManuscriptCreateRequest | null>(null)
-  useEffect(() => {
-    if (!manuscriptRenames?.renames.length) return
-    setCollapsedVolumes((previous) => {
-      if (previous.size === 0) return previous
-      const next = new Set<string>()
-      for (const key of previous) next.add(remapManuscriptPath(key, manuscriptRenames.renames))
-      return next
-    })
-  }, [manuscriptRenames])
   const volumes = useMemo(() => groupChaptersByVolume(chapters, t, manuscript, structure), [chapters, t, manuscript, structure])
   const containers = useMemo(() => {
     const all: ChapterOutlineVolume[] = []
@@ -118,6 +118,16 @@ export function ChapterOutline({
     visit(volumes)
     return all
   }, [volumes])
+  const containerKeys = useMemo(() => containers.map((container) => container.key), [containers])
+  const disclosure = useOutlineDisclosure({
+    projectId,
+    workspace,
+    mobile: isMobile,
+    containerKeys,
+    selectedFile,
+    manuscriptRenames,
+  })
+  const collapsedVolumes = disclosure.collapsedVolumes
   const latestChapterPlan = chapterPlans[chapterPlans.length - 1]
   const historicalChapterPlans = useMemo(() => chapterPlans.slice(0, -1), [chapterPlans])
   const latestChapter = chapters[chapters.length - 1]
@@ -136,21 +146,41 @@ export function ChapterOutline({
     }
   }, [historicalChapterPlans, selectedFile])
 
+  const listRef = useRef<ChapterOutlineListHandle>(null)
+  const panelSelectionRef = useRef(false)
+  const lastAutoLocatedRef = useRef<string | null>(null)
+  const activeLocateRef = useRef<{ signature: string; cancel: () => void } | null>(null)
+  const suppressScrollCancelRef = useRef(false)
+  const collapsedVolumesRef = useRef<ReadonlySet<string>>(collapsedVolumes)
+  collapsedVolumesRef.current = collapsedVolumes
+  const containerKeysRef = useRef(containerKeys)
+  containerKeysRef.current = containerKeys
+  const selectedFileRef = useRef(selectedFile)
+  selectedFileRef.current = selectedFile
+  const isMobileRef = useRef(isMobile)
+  isMobileRef.current = isMobile
+  const [listScrolled, setListScrolled] = useState(false)
+  const [backToTopVisible, setBackToTopVisible] = useState(false)
+
   const toggleVolume = useCallback((key: string) => {
-    setCollapsedVolumes(prev => {
-      const next = new Set(prev)
-      if (next.has(key)) next.delete(key)
-      else next.add(key)
-      return next
-    })
-  }, [])
+    const wasCollapsed = collapsedVolumesRef.current.has(key)
+    disclosure.toggleVolume(key)
+    const target = selectedFileRef.current
+    if (!wasCollapsed && target && (target === key || target.startsWith(`${key}/`))) {
+      lastAutoLocatedRef.current = null
+    }
+  }, [disclosure.toggleVolume])
   const allVolumesCollapsed = containers.length > 0 && containers.every((volume) => collapsedVolumes.has(volume.key))
   const toggleAllVolumes = useCallback(() => {
-    setCollapsedVolumes((previous) => {
-      const shouldExpand = containers.length > 0 && containers.every((volume) => previous.has(volume.key))
-      return shouldExpand ? new Set() : new Set(containers.map((volume) => volume.key))
-    })
-  }, [containers])
+    const shouldExpand = containers.length > 0 && containers.every((volume) => collapsedVolumesRef.current.has(volume.key))
+    if (!shouldExpand) {
+      const target = selectedFileRef.current
+      if (target && containers.some((volume) => target === volume.key || target.startsWith(`${volume.key}/`))) {
+        lastAutoLocatedRef.current = null
+      }
+    }
+    disclosure.setAllCollapsed(!shouldExpand, containerKeysRef.current)
+  }, [containers, disclosure.setAllCollapsed])
 
   // Keep row callbacks stable so selecting one chapter cannot invalidate every mounted row.
   const callbackRef = useRef({
@@ -186,13 +216,6 @@ export function ChapterOutline({
     onSetChapterConfirmed,
   }
 
-  const listRef = useRef<ChapterOutlineListHandle>(null)
-  const panelSelectionRef = useRef(false)
-  const lastAutoLocatedRef = useRef<string | null>(null)
-  const locateFrameRef = useRef<number | null>(null)
-  const [listScrolled, setListScrolled] = useState(false)
-  const [backToTopVisible, setBackToTopVisible] = useState(false)
-
   const handleSelectFileFromPanel = useCallback((path: string) => {
     panelSelectionRef.current = true
     void callbackRef.current.onSelectFile(path)
@@ -219,17 +242,10 @@ export function ChapterOutline({
   const handleDeleteManuscriptItem = useCallback(async (path: string, renumber: boolean) => {
     const result = await callbackRef.current.onDeleteManuscriptItem?.(path, renumber)
     if (result?.renames?.length) {
-      setCollapsedVolumes((previous) => {
-        if (previous.size === 0) return previous
-        const next = new Set<string>()
-        for (const key of previous) {
-          if (key === path || key.startsWith(`${path}/`)) continue
-          next.add(remapManuscriptPath(key, result.renames))
-        }
-        return next
-      })
+      disclosure.forgetSubtree(path)
+      disclosure.applyPathRenames(result.renames)
     }
-  }, [])
+  }, [disclosure.applyPathRenames, disclosure.forgetSubtree])
   const handleCopyItem = useCallback((from: string, to: string) => {
     return callbackRef.current.onCopyItem?.(from, to) ?? Promise.resolve()
   }, [])
@@ -261,20 +277,19 @@ export function ChapterOutline({
     || latestChapter?.volume_path
     || 'chapters'
 
+  const chapterVolumeByPathRef = useRef(chapterVolumeByPath)
+  chapterVolumeByPathRef.current = chapterVolumeByPath
+
   const handleCreatedChapter = useCallback((path: string, type: 'file' | 'dir', result?: ManuscriptMutationResult) => {
-    if (result?.renames?.length) {
-      setCollapsedVolumes((previous) => {
-        if (previous.size === 0) return previous
-        const next = new Set<string>()
-        for (const key of previous) next.add(remapManuscriptPath(key, result.renames))
-        return next
-      })
+    if (result?.renames?.length) disclosure.applyPathRenames(result.renames)
+    if (type === 'dir') {
+      disclosure.expandForReveal(ancestorVolumeKeys(containerKeysRef.current, path))
+      return
     }
-    if (type === 'dir') { setCollapsedVolumes((previous) => new Set([...previous].filter((parent) => !path.startsWith(parent)))); return }
     panelSelectionRef.current = false
     lastAutoLocatedRef.current = null
     return callbackRef.current.onSelectFile(path)
-  }, [])
+  }, [disclosure.applyPathRenames, disclosure.expandForReveal])
   const handleCreateChapterInVolume = useCallback((volumePath: string) => {
     setCreateRequest({ kind: structure === 'sections' && volumePath.split('/').length === 3 ? 'section' : 'chapter', parentPath: volumePath })
   }, [structure])
@@ -298,50 +313,119 @@ export function ChapterOutline({
   const handleInsertAfter = useCallback((anchorPath: string) => openInsertRequest(anchorPath, 'after'), [openInsertRequest])
 
   const cancelScheduledLocate = useCallback(() => {
-    if (locateFrameRef.current === null) return
-    cancelAnimationFrame(locateFrameRef.current)
-    locateFrameRef.current = null
+    const active = activeLocateRef.current
+    if (!active) return
+    activeLocateRef.current = null
+    active.cancel()
   }, [])
 
-  const locateChapter = useCallback((path: string) => {
-    const volumeKey = chapterVolumeByPath.get(path)
-    if (!volumeKey) return
-    setCollapsedVolumes((prev) => {
-      return new Set([...prev].filter((key) => key !== volumeKey && !volumeKey.startsWith(`${key}/`)))
-    })
-    // A collapsed volume needs one render before Virtuoso can resolve the row index.
+  const locateTarget = useCallback((target: { kind: 'chapter'; path: string } | { kind: 'volume'; key: string }) => {
+    const signature = target.kind === 'chapter' ? `chapter:${target.path}` : `volume:${target.key}`
+    if (activeLocateRef.current?.signature === signature) return
     cancelScheduledLocate()
-    locateFrameRef.current = requestAnimationFrame(() => {
-      locateFrameRef.current = requestAnimationFrame(() => {
-        locateFrameRef.current = null
-        listRef.current?.scrollToChapter(path)
-      })
-    })
-  }, [cancelScheduledLocate, chapterVolumeByPath])
+    const startedAt = currentTimeMs()
+    let frame: number | null = null
+    let finished = false
+    const cleanup = () => {
+      if (frame === null) return
+      cancelAnimationFrame(frame)
+      frame = null
+    }
+    const cancel = () => {
+      if (finished) return
+      finished = true
+      cleanup()
+    }
+    const finish = (located: boolean) => {
+      if (finished) return
+      finished = true
+      cleanup()
+      if (activeLocateRef.current?.cancel === cancel) activeLocateRef.current = null
+      if (!located) return
+      if (target.kind === 'chapter') lastAutoLocatedRef.current = target.path
+      else lastAutoLocatedRef.current = null
+    }
+    const attempt = () => {
+      if (finished) return
+      frame = null
+      const list = listRef.current
+      if (list?.isReady()) {
+        suppressScrollCancelRef.current = true
+        let located = false
+        try {
+          located = target.kind === 'chapter'
+            ? list.scrollToChapter(target.path)
+            : list.scrollToVolume(target.key)
+        } finally {
+          suppressScrollCancelRef.current = false
+        }
+        if (located) {
+          finish(true)
+          return
+        }
+      }
+      if (currentTimeMs() - startedAt >= LOCATE_RETRY_WINDOW_MS) {
+        finish(false)
+        return
+      }
+      frame = requestAnimationFrame(attempt)
+    }
+    activeLocateRef.current = { signature, cancel }
+    attempt()
+  }, [cancelScheduledLocate])
+
+  const locateChapter = useCallback((path: string) => {
+    if (!chapterVolumeByPathRef.current.has(path)) return
+    const ancestors = ancestorVolumeKeys(containerKeysRef.current, path)
+    const expandable: string[] = []
+    if (isMobileRef.current) {
+      // Respect an explicit user collapse: target the volume header instead of
+      // overriding it, and locate the chapter again after the user expands it.
+      for (const key of ancestors) {
+        if (!collapsedVolumesRef.current.has(key)) continue
+        if (disclosure.isExplicitlyCollapsed(key)) {
+          disclosure.expandForReveal(expandable)
+          locateTarget({ kind: 'volume', key })
+          return
+        }
+        expandable.push(key)
+      }
+      disclosure.expandForReveal(expandable)
+    } else {
+      disclosure.expandForReveal(ancestors, { includeExplicit: true })
+    }
+    locateTarget({ kind: 'chapter', path })
+  }, [disclosure.expandForReveal, disclosure.isExplicitlyCollapsed, locateTarget])
 
   useEffect(() => cancelScheduledLocate, [cancelScheduledLocate])
 
   const handleScrollTopChange = useCallback((scrollTop: number) => {
+    if (activeLocateRef.current && !suppressScrollCancelRef.current && scrollTop > 0) cancelScheduledLocate()
     setListScrolled(scrollTop > 0)
     setBackToTopVisible(scrollTop > BACK_TO_TOP_THRESHOLD_PX)
-  }, [])
+  }, [cancelScheduledLocate])
 
   const selectedIsChapter = selectedFile !== null && chapterVolumeByPath.has(selectedFile)
+
+  const lastMobileOpenNonceRef = useRef<number | null>(null)
 
   // 章节切换来自面板外部（编辑器 tab、搜索、切回大纲 tab 重挂载等）时，自动把当前章节滚到视野中央
   useEffect(() => {
     const fromPanel = panelSelectionRef.current
     panelSelectionRef.current = false
-    if (!selectedFile || chapters.length === 0 || !selectedIsChapter) return
+    if (!selectedFile || chapters.length === 0 || !selectedIsChapter) {
+      cancelScheduledLocate()
+      return
+    }
     if (revealRequest?.path === selectedFile) return
     if (fromPanel) {
+      cancelScheduledLocate()
       lastAutoLocatedRef.current = selectedFile
       return
     }
     if (lastAutoLocatedRef.current === selectedFile) return
-    lastAutoLocatedRef.current = selectedFile
     locateChapter(selectedFile)
-  }, [chapters.length, locateChapter, revealRequest?.path, selectedFile, selectedIsChapter])
+  }, [cancelScheduledLocate, chapters.length, locateChapter, revealRequest?.path, selectedFile, selectedIsChapter])
 
   const latestChapterPath = latestChapter?.path ?? null
 
@@ -349,6 +433,26 @@ export function ChapterOutline({
     if (!revealRequest?.path) return
     locateChapter(revealRequest.path)
   }, [locateChapter, revealRequest?.nonce, revealRequest?.path])
+
+  // Each mobile drawer open requests one fresh locate, even when the chapter was already located.
+  useEffect(() => {
+    if (!isMobile || mobileOpenNonce === undefined) return
+    if (lastMobileOpenNonceRef.current === mobileOpenNonce) return
+    lastMobileOpenNonceRef.current = mobileOpenNonce
+    if (!selectedFile || !selectedIsChapter) return
+    lastAutoLocatedRef.current = null
+    locateChapter(selectedFile)
+  }, [isMobile, locateChapter, mobileOpenNonce, selectedFile, selectedIsChapter])
+
+  // Once a user expands the previously collapsed current volume, bring the chapter back into view.
+  useEffect(() => {
+    if (!isMobile || !selectedFile || !selectedIsChapter) return
+    if (lastAutoLocatedRef.current === selectedFile) return
+    const ancestors = ancestorVolumeKeys(containerKeys, selectedFile)
+    const blocked = ancestors.some((key) => collapsedVolumes.has(key) && disclosure.isExplicitlyCollapsed(key))
+    if (blocked) return
+    locateChapter(selectedFile)
+  }, [collapsedVolumes, containerKeys, disclosure.isExplicitlyCollapsed, isMobile, locateChapter, selectedFile, selectedIsChapter])
 
   const scrollToTop = useCallback(() => listRef.current?.scrollToTop(), [])
   const locateLatestChapter = useCallback(() => {
@@ -379,6 +483,9 @@ export function ChapterOutline({
     onCopyItem: stableCopyItem,
   }), [getExistingPaths, projectId, stableCopyItem, workspace])
   const chapterCountLabel = useCallback((count: number) => t(structure === 'sections' ? 'bookStructure.sectionCount' : 'common.chapters', { count }), [structure, t])
+  const currentVolumeLabel = String(i18n.resolvedLanguage || i18n.language || '').toLowerCase().startsWith('zh')
+    ? '当前章节在此卷'
+    : 'Current chapter in this volume'
   const bookSettingsHeaderFrame = (
     <div
       data-testid="book-settings-header-frame"
@@ -512,7 +619,16 @@ export function ChapterOutline({
   )
 
   return (
-    <div className="flex h-full min-h-0 flex-col">
+    <div
+      className="flex h-full min-h-0 flex-col"
+      onWheel={cancelScheduledLocate}
+      onTouchMove={cancelScheduledLocate}
+      onKeyDown={(event) => {
+        if (event.key === 'ArrowUp' || event.key === 'ArrowDown' || event.key === 'PageUp' || event.key === 'PageDown' || event.key === 'Home' || event.key === 'End') {
+          cancelScheduledLocate()
+        }
+      }}
+    >
       {headerPinned ? bookSettingsHeaderFrame : null}
       <ChapterOutlineList
         ref={listRef}
@@ -522,6 +638,9 @@ export function ChapterOutline({
         collapsedVolumes={collapsedVolumes}
         selectedFile={selectedFile}
         chapterCountLabel={chapterCountLabel}
+        isMobile={isMobile}
+        currentVolumeLabel={currentVolumeLabel}
+        currentVolumeBadge={t('common.current')}
         onToggleVolume={toggleVolume}
         onScrollTopChange={handleScrollTopChange}
         onSelectFile={handleSelectFileFromPanel}

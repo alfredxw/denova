@@ -43,6 +43,8 @@ interface EditorSurfaceProps {
   reviewAnnotations?: ReactNode
   loreLensOverlay?: ReactNode
   inlineEditOverlay?: ReactNode
+  /** Mobile end-of-chapter prompt rendered in the document flow after the editor content. */
+  endOfChapter?: ReactNode
 }
 
 /** Pure presentation surface; WritingDocumentEditor owns synchronization and persistence. */
@@ -61,10 +63,12 @@ export function EditorSurface({
   reviewAnnotations,
   loreLensOverlay,
   inlineEditOverlay,
+  endOfChapter,
 }: EditorSurfaceProps) {
   return (
     <div
       ref={containerRef}
+      data-editor-scroll="true"
       className="relative flex-1 overflow-y-auto px-4 py-6 md:px-10 md:py-8"
       style={{
         background: themeStyle.background,
@@ -73,6 +77,7 @@ export function EditorSurface({
         ['--nova-editor-line-height' as string]: String(settings.lineHeight),
         ['--nova-editor-first-line-indent' as string]: settings.firstLineIndent && !nativeIndent ? '2em' : '0',
         ['--nova-editor-dialogue-highlight' as string]: settings.dialogueHighlightColor || themeStyle.dialogueHighlight,
+        overscrollBehaviorY: 'contain',
       }}
     >
       {search.open && (
@@ -98,6 +103,7 @@ export function EditorSurface({
         editor={editor}
         className={`editor-content editor-theme-${settings.theme}`}
       />
+      {endOfChapter}
       {reviewAnnotations}
       {loreLensOverlay}
       {inlineEditOverlay}

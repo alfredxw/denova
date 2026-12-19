@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { cloneElement, isValidElement, useEffect, useMemo, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { GLOBAL_SETTINGS_TARGET, settingsQueryOptions } from '@/features/settings/query'
 import type { CSSProperties, ReactNode } from 'react'
@@ -113,6 +113,7 @@ export function WorkbenchShell({
   const setCommandOpen = useWorkspaceStore((state) => state.setCommandOpen)
   const [activityOrders, setActivityOrders] = useState<Record<ActivityOrderScope, ActivityItemID[]>>(readStoredActivityOrders)
   const [hiddenActivityIDs, setHiddenActivityIDs] = useState<ActivityItemID[]>(readStoredHiddenActivityIDs)
+  const [mobileProjectOpenNonce, setMobileProjectOpenNonce] = useState(0)
   const activityBarSizing = useActivityBarWidth({ enabled: !isMobile, expanded: storedActivityBarExpanded, onToggle: onToggleActivityBarExpanded })
   const activityBarExpanded = activityBarSizing.expanded
   const compactDesktopNavigation = !activityBarExpanded && Boolean(desktopBridge())
@@ -490,12 +491,16 @@ export function WorkbenchShell({
         active: item.active,
         onClick: item.onClick,
       }))
+    const mobileProjectSidebar = sidebar && isValidElement<{ mobileOpenNonce?: number }>(sidebar)
+      ? cloneElement(sidebar, { mobileOpenNonce: mobileProjectOpenNonce })
+      : sidebar
     const mobileProjectDrawer = sidebar ? {
       id: 'project' as const,
       title: t('workbench.mobile.project'),
       icon: <PanelLeft className="h-4 w-4" />,
       side: 'right' as const,
-      content: sidebar,
+      content: mobileProjectSidebar,
+      onOpen: () => setMobileProjectOpenNonce((nonce) => nonce + 1),
     } : undefined
     const mobileMain = writingContentVisible ? (
       <MobileWritingWorkspace editor={mainContentSlot} agent={rightPanelContent} />

@@ -1,6 +1,6 @@
 import { MOBILE_PROJECT_OPEN_EVENT, showMobileWritingView } from '@/components/layout/mobile-pane-events'
 import { useIsMobile } from '@/hooks/useIsMobile'
-import { memo, useCallback, useEffect, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import loadable from '@loadable/component'
 import type { ComponentProps, ReactNode } from 'react'
@@ -15,9 +15,10 @@ import type { WritingDocumentEditor } from '@/components/Editor/WritingDocumentE
 import type { EditorFlushHandler } from '@/components/Editor/useEditorDraftPersistence'
 import type { ChangeReviewWorkspace } from '@/features/changes/review/ChangeReviewWorkspace'
 import type { ProjectFileExplorerNode } from '@/features/project-explorer/model'
-import type { LoreItem, TextSelection, WorkspaceSummary } from '@/lib/api'
+import type { ChapterSummary, LoreItem, TextSelection, WorkspaceSummary } from '@/lib/api'
 import type { ProjectFileDocument } from '@/lib/api-client/project-files'
 import { workspaceFileKind } from '@/lib/workspace-file-kind'
+import { buildReadingOrder, nextReadingChapter } from '@/features/writing/chapter-reading-order'
 import type { ReviewFeedbackNavigationTarget } from './use-review-feedback-navigation'
 import type { Tab } from './TabController'
 import { TabController } from './TabController'
@@ -48,6 +49,7 @@ const StableTabController = memo(TabController)
 type ChangeReviewProps = ComponentProps<typeof ChangeReviewWorkspace>
 type EditorProps = ComponentProps<typeof WritingDocumentEditor>
 type LoreWorkspaceProps = ComponentProps<typeof LoreWorkspaceTab>
+const EMPTY_CHAPTERS: ChapterSummary[] = []
 
 interface WritingMainRouteProps {
   visible: boolean
@@ -178,6 +180,19 @@ export function WritingMainRoute({
 }: WritingMainRouteProps) {
   const isMobile = useIsMobile()
   const { t } = useTranslation()
+  const [chapterEntryRequest, setChapterEntryRequest] = useState<{ path: string; nonce: number } | null>(null)
+  const chapterEntryNonceRef = useRef(0)
+  const readingOrder = useMemo(
+    () => buildReadingOrder(summary?.chapters ?? EMPTY_CHAPTERS, summary?.manuscript),
+    [summary?.chapters, summary?.manuscript],
+  )
+  const openNextChapter = useCallback(async (path: string): Promise<boolean> => {
+    const navigated = await Promise.resolve(onSelectFile(path))
+    if (navigated === false) return false
+    chapterEntryNonceRef.current += 1
+    setChapterEntryRequest({ path, nonce: chapterEntryNonceRef.current })
+    return true
+  }, [onSelectFile])
   const quoteInAgent = useCallback((selection: TextSelection) => {
     onQuoteSelection(selection)
     showMobileWritingView('agent')
@@ -244,6 +259,7 @@ export function WritingMainRoute({
         if (!document || document.project_id !== projectId) return []
         const active = activeTab?.kind === 'file' && activeTab.path === tab.path
         const chapter = summary?.chapters?.find(chapter => chapter.path === tab.path)
+        const nextChapterSummary = nextReadingChapter(readingOrder, tab.path)
         return <WorkbenchRouteLayer key={`${projectId}:${tab.path}`} visible={active} loadingLabel={loadingLabel}>
           {document.kind === 'image' ? (
             <StableImageFilePreview projectId={projectId} path={tab.path} revision={document.revision} />
@@ -288,6 +304,12 @@ export function WritingMainRoute({
               documentReviewNavigationIntent={active && documentReviewNavigationTarget?.target.kind === 'workspace_file' && documentReviewNavigationTarget.target.id === tab.path ? documentReviewNavigationTarget : null}
               readingTypography={readingTypography}
               onPinLoreToReference={onOpenReferenceTarget ? pinLoreToReference : undefined}
+              nextChapter={nextChapterSummary ? {
+                path: nextChapterSummary.path,
+                title: nextChapterSummary.display_title || nextChapterSummary.file_name || nextChapterSummary.path,
+              } : null}
+              onOpenNextChapter={openNextChapter}
+              scrollToTopNonce={chapterEntryRequest?.path === tab.path ? chapterEntryRequest.nonce : undefined}
             />
           )}
         </WorkbenchRouteLayer>
