@@ -1,0 +1,27 @@
+services:
+  denova:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: denova/denova:${IMAGE_TAG:-local}
+    container_name: denova
+    restart: unless-stopped
+    # Same-host reverse proxy (1Panel openresty) reaches Denova over loopback.
+    # Denova only trusts X-Forwarded-Proto/Host from local peers, and its
+    # same-origin check rejects browser writes when the proxy is seen as a
+    # remote bridge address. Host networking keeps the proxy peer on loopback;
+    # the host firewall controls external access to 7789.
+    network_mode: host
+    environment:
+      DENOVA_DIR: /data
+      DENOVA_WORKSPACE: /workspace
+      TZ: Asia/Shanghai
+    volumes:
+      - ./data:/data
+      - ./workspace:/workspace
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:7789/api/auth/status || exit 1"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 5
