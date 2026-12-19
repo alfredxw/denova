@@ -326,11 +326,10 @@ export const ChapterOutline = memo(function ChapterOutline(props: ChapterOutline
   const existingPathsRef = useRef(existingPaths); existingPathsRef.current = existingPaths
   const canCreateOrInsert = Boolean(props.onCreateItem || props.onInsertManuscriptItem)
 
-  const handleDeleteWithRenumber = useCallback(async (path: string, renumber: boolean) => {
+  const handleDeleteWithRenumber = useCallback(async (path: string, renumber: boolean): Promise<void> => {
     const result = await props.onDeleteManuscriptItem?.(path, renumber)
     disclosure.forgetSubtree(path)
     if (result?.renames?.length) disclosure.applyPathRenames(result.renames)
-    return result
   }, [disclosure.applyPathRenames, disclosure.forgetSubtree, props.onDeleteManuscriptItem])
   const baseHandlers = useMemo<OutlineFileActionHandlers>(() => ({
     onOpenInReference: props.onOpenInReference, onReferenceFile: props.onReferenceFile, onRevealFile: props.onRevealFile, onRenameItem: props.onRenameItem, onDeleteItem: props.onDeleteItem,

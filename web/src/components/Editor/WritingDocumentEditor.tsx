@@ -17,6 +17,7 @@ import { ProjectTextEditor, type ProjectTextEditorHandle } from '@/features/file
 import { persistProjectFileEditorPreferences, readProjectFileEditorPreferences } from '@/features/files/preferences'
 import { useIsMobile } from '@/hooks/useIsMobile'
 import { NextChapterHint } from '@/features/writing/NextChapterHint'
+import { PreviousChapterHint } from '@/features/writing/PreviousChapterHint'
 import { useContinuousChapterScroll } from '@/features/writing/use-continuous-chapter-scroll'
 import { canQuickCreateLoreName, createLoreEntityMatcher, type LoreEntityMatcher } from '@/features/lore/lore-entity-matcher'
 import { EDITOR_SETTINGS_STORAGE_KEY, EDITOR_SETTINGS_UPDATED_EVENT, notifyEditorSettingsUpdated, useProjectLoreItems } from '@/features/lore/lore-lens-preferences'
@@ -61,8 +62,12 @@ export interface WritingDocumentEditorProps {
   nextChapter?: { path: string; title: string } | null
   /** Opens the next chapter through workspace navigation; false leaves this editor in place. */
   onOpenNextChapter?: (path: string) => Promise<boolean>
-  /** One-shot request to reset this editor's scroll position after entering the chapter. */
-  scrollToTopNonce?: number | null
+  /** Previous chapter in manuscript reading order, when one exists. */
+  previousChapter?: { path: string; title: string } | null
+  /** Opens the previous chapter through workspace navigation; false leaves this editor in place. */
+  onOpenPreviousChapter?: (path: string) => Promise<boolean>
+  /** One-shot request to reset this editor to a chapter edge after entering a chapter. */
+  scrollToEdgeRequest?: { nonce: number; edge: 'top' | 'bottom' } | null
 }
 
 const EMPTY_REVIEW_COMMENTS: DocumentReviewComment[] = []
@@ -73,7 +78,7 @@ export function WritingDocumentEditor({
   autoSaveEnabled = true, autoSaveDelayMs, chapterSummary, searchIntent, onGenerateIllustration, onRevealChapter,
   generateIllustrationDisabled = false, illustrationInsertSignal, onExternalConflict, onFlushHandlerChange,
   documentReview, documentReviewNavigationIntent, readingTypography, onOpenOutline, loreItems: providedLoreItems, onPinLoreToReference,
-  nextChapter = null, onOpenNextChapter, scrollToTopNonce = null,
+  nextChapter = null, onOpenNextChapter, previousChapter = null, onOpenPreviousChapter, scrollToEdgeRequest = null,
 }: WritingDocumentEditorProps) {
   const { t } = useTranslation()
   const isMobile = useIsMobile()
@@ -213,19 +218,27 @@ export function WritingDocumentEditor({
     if (!nextChapterPath || !onOpenNextChapter) return false
     return onOpenNextChapter(nextChapterPath)
   }, [nextChapterPath, onOpenNextChapter])
+  const previousChapterPath = previousChapter?.path ?? null
+  const handleOpenPreviousChapter = useCallback(async (): Promise<boolean> => {
+    if (!previousChapterPath || !onOpenPreviousChapter) return false
+    return onOpenPreviousChapter(previousChapterPath)
+  }, [previousChapterPath, onOpenPreviousChapter])
   const {
     navigating: chapterNavigationPending,
     openNextChapter,
+    openPreviousChapter,
   } = useContinuousChapterScroll({
     containerRef: editorContainerRef,
     mobileShell: isMobile,
     active,
     richTextMode: editorMode === 'document',
     hasNextChapter: Boolean(nextChapter && onOpenNextChapter),
+    hasPreviousChapter: Boolean(previousChapter && onOpenPreviousChapter),
     hasTextSelection: hasSelection || selectedText.length > 0,
     hostileOverlayOpen: searchOpen || settingsOpen || inlineEdit.isOpen || quickCreateLoreName !== null,
     resetKey: `${projectId}:${fileName ?? ''}`,
     onOpenNextChapter: nextChapter && onOpenNextChapter ? handleOpenNextChapter : null,
+    onOpenPreviousChapter: previousChapter && onOpenPreviousChapter ? handleOpenPreviousChapter : null,
   })
 
   const applyExternalContent = useCallback((nextFile: string | null, nextContent: string, opts: { resetHistory: boolean; preserveSelection: boolean }) => {
@@ -326,22 +339,34 @@ export function WritingDocumentEditor({
     lastNoncesRef.current.sourceSearch = searchIntent.nonce
   }, [editorMode, fileName, searchIntent])
 
-  // Chapter entry resets only the requested editor; ordinary tab switches keep each tab's scroll.
+  // Chapter entry resets only the requested editor to the requested edge; ordinary tab switches keep each tab's scroll.
   useEffect(() => {
-    if (!active || scrollToTopNonce == null) return
-    if (lastScrollToTopNonceRef.current === scrollToTopNonce) return
+    if (!active || !scrollToEdgeRequest) return
+    if (lastScrollToTopNonceRef.current === scrollToEdgeRequest.nonce) return
     if (editorMode !== 'document' || !editor || editor.isDestroyed) return
     const container = editorContainerRef.current
     if (!container) return
-    lastScrollToTopNonceRef.current = scrollToTopNonce
-    container.scrollTop = 0
+    lastScrollToTopNonceRef.current = scrollToEdgeRequest.nonce
+    const edge = scrollToEdgeRequest.edge
+    const applyEdge = () => {
+      container.scrollTop = edge === 'top' ? 0 : container.scrollHeight
+    }
+    applyEdge()
+    let secondFrame: number | null = null
     const frame = requestAnimationFrame(() => {
       if (editor.isDestroyed) return
       if (editorContainerRef.current !== container) return
-      container.scrollTop = 0
+      applyEdge()
+      secondFrame = requestAnimationFrame(() => {
+        if (editor.isDestroyed) return
+        if (editorContainerRef.current === container) applyEdge()
+      })
     })
-    return () => cancelAnimationFrame(frame)
-  }, [active, editor, editorMode, fileName, scrollToTopNonce])
+    return () => {
+      cancelAnimationFrame(frame)
+      if (secondFrame !== null) cancelAnimationFrame(secondFrame)
+    }
+  }, [active, editor, editorMode, fileName, scrollToEdgeRequest])
 
   useEffect(() => {
     if (!editor || !illustrationInsertSignal || lastNoncesRef.current.illustration === illustrationInsertSignal.nonce) return
@@ -435,6 +460,13 @@ export function WritingDocumentEditor({
           selectionLeadingAction={selectionLeadingAction}
           onSelectionAction={documentCommentsAvailable ? commentCurrentSelection : (onQuoteSelection ? quoteCurrentSelection : undefined)}
           selectionSecondaryAction={selectionSecondaryAction}
+          startOfChapter={active && isMobile && editorMode === 'document' && previousChapter && onOpenPreviousChapter ? (
+            <PreviousChapterHint
+              previousChapterTitle={previousChapter.title}
+              onOpenPreviousChapter={() => { void openPreviousChapter() }}
+              navigating={chapterNavigationPending}
+            />
+          ) : null}
           endOfChapter={active && isMobile && editorMode === 'document' && nextChapter && onOpenNextChapter ? (
             <NextChapterHint
               nextChapterTitle={nextChapter.title}

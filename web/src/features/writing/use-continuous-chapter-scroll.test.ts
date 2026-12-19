@@ -4,6 +4,7 @@ import {
   CHAPTER_SWIPE_THRESHOLD_PX,
   ContinuousChapterScrollController,
   isAtChapterEnd,
+  isAtChapterStart,
   isContinuousChapterScrollEnabled,
   type ChapterScrollMetrics,
   type ContinuousChapterScrollControllerOptions,
@@ -22,23 +23,29 @@ function deferred<T>() {
 function createHarness(overrides: Partial<ContinuousChapterScrollControllerOptions> = {}) {
   let enabled = true
   let atEnd = true
+  let atStart = false
   let blocked = false
   const lockHistory: boolean[] = []
   const onOpenNextChapter = vi.fn(overrides.onOpenNextChapter ?? (async () => true))
+  const onOpenPreviousChapter = vi.fn(overrides.onOpenPreviousChapter ?? (async () => true))
   const controller = new ContinuousChapterScrollController({
     isEnabled: () => enabled,
     isAtEnd: () => atEnd,
+    isAtStart: () => atStart,
     isBlocked: () => blocked,
     ...overrides,
     onOpenNextChapter,
+    onOpenPreviousChapter,
     onNavigatingChange: (navigating) => lockHistory.push(navigating),
   })
   return {
     controller,
     onOpenNextChapter,
+    onOpenPreviousChapter,
     lockHistory,
     setEnabled: (value: boolean) => { enabled = value },
     setAtEnd: (value: boolean) => { atEnd = value },
+    setAtStart: (value: boolean) => { atStart = value },
     setBlocked: (value: boolean) => { blocked = value },
   }
 }
@@ -62,6 +69,14 @@ describe('isAtChapterEnd', () => {
     expect(isAtChapterEnd({ scrollTop: 0, clientHeight: 800, scrollHeight: 120 })).toBe(true)
     expect(isAtChapterEnd({ scrollTop: 0, clientHeight: 800, scrollHeight: 807 })).toBe(true)
     expect(isAtChapterEnd({ scrollTop: 0, clientHeight: 0, scrollHeight: 0 })).toBe(true)
+  })
+})
+
+describe('isAtChapterStart', () => {
+  it('detects the top within the 8px tolerance', () => {
+    expect(isAtChapterStart({ scrollTop: 0, clientHeight: 300, scrollHeight: 900 })).toBe(true)
+    expect(isAtChapterStart({ scrollTop: 8, clientHeight: 300, scrollHeight: 900 })).toBe(true)
+    expect(isAtChapterStart({ scrollTop: 9, clientHeight: 300, scrollHeight: 900 })).toBe(false)
   })
 })
 
@@ -90,6 +105,11 @@ describe('isContinuousChapterScrollEnabled', () => {
     expect(isContinuousChapterScrollEnabled({ ...allowed, hasTextSelection: true })).toBe(false)
     expect(isContinuousChapterScrollEnabled({ ...allowed, hostileOverlayOpen: true })).toBe(false)
     expect(isContinuousChapterScrollEnabled({ ...allowed, composing: true })).toBe(false)
+  })
+
+  it('allows previous-only chapters and rejects chapters with neither neighbour', () => {
+    expect(isContinuousChapterScrollEnabled({ ...allowed, hasNextChapter: false, hasPreviousChapter: true })).toBe(true)
+    expect(isContinuousChapterScrollEnabled({ ...allowed, hasNextChapter: false, hasPreviousChapter: false })).toBe(false)
   })
 })
 
@@ -231,6 +251,54 @@ describe('ContinuousChapterScrollController touch gestures', () => {
     harness.controller.handleTouchStart([point(100, 400)])
     expect(harness.controller.handleTouchMove([point(100, 344)])).toBe(true)
     expect(harness.onOpenNextChapter).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('ContinuousChapterScrollController previous-chapter gestures', () => {
+  it('opens the previous chapter when pulling down at the start, but not below the threshold', () => {
+    const harness = createHarness()
+    harness.setAtEnd(false)
+    harness.setAtStart(true)
+    harness.controller.handleTouchStart([point(100, 300)])
+    expect(harness.controller.handleTouchMove([point(100, 330)])).toBe(false)
+    expect(harness.onOpenPreviousChapter).not.toHaveBeenCalled()
+    expect(harness.controller.handleTouchMove([point(100, 356)])).toBe(true)
+    expect(harness.onOpenPreviousChapter).toHaveBeenCalledTimes(1)
+    expect(harness.onOpenNextChapter).not.toHaveBeenCalled()
+    expect(harness.controller.navigating).toBe(true)
+  })
+
+  it('does not accumulate a previous gesture when the chapter is not at the start', () => {
+    const harness = createHarness()
+    harness.setAtStart(false)
+    harness.controller.handleTouchStart([point(100, 300)])
+    expect(harness.controller.handleTouchMove([point(100, 400)])).toBe(false)
+    expect(harness.onOpenPreviousChapter).not.toHaveBeenCalled()
+  })
+
+  it('treats upward wheel deltas as a previous-chapter fallback only at the start', () => {
+    const harness = createHarness()
+    harness.setAtEnd(false)
+    expect(harness.controller.handleWheel(0, -100)).toBe(false)
+    harness.setAtStart(true)
+    expect(harness.controller.handleWheel(0, -30)).toBe(false)
+    expect(harness.controller.handleWheel(0, -26)).toBe(true)
+    expect(harness.onOpenPreviousChapter).toHaveBeenCalledTimes(1)
+    expect(harness.onOpenNextChapter).not.toHaveBeenCalled()
+  })
+
+  it('resets the previous-chapter lock after a failed attempt', async () => {
+    const onOpenPreviousChapter = vi.fn()
+      .mockResolvedValueOnce(false)
+      .mockResolvedValueOnce(true)
+    const harness = createHarness({ onOpenPreviousChapter })
+    harness.setAtEnd(false)
+    harness.setAtStart(true)
+    await expect(harness.controller.openPreviousChapter()).resolves.toBe(false)
+    expect(harness.controller.navigating).toBe(false)
+    await expect(harness.controller.openPreviousChapter()).resolves.toBe(true)
+    expect(harness.controller.navigating).toBe(true)
+    expect(onOpenPreviousChapter).toHaveBeenCalledTimes(2)
   })
 })
 

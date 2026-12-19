@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { ChapterSummary, ManuscriptNode } from '@/lib/api'
-import { buildReadingOrder, nextReadingChapter } from './chapter-reading-order'
+import { buildReadingOrder, nextReadingChapter, previousReadingChapter } from './chapter-reading-order'
 
 function chapter(path: string, displayTitle = path): ChapterSummary {
   return {
@@ -110,5 +110,21 @@ describe('nextReadingChapter', () => {
     expect(nextReadingChapter(order, 'missing.md')).toBeNull()
     expect(nextReadingChapter(order, null)).toBeNull()
     expect(nextReadingChapter([], 'a.md')).toBeNull()
+  })
+})
+
+describe('previousReadingChapter', () => {
+  const order = [chapter('a.md', 'A'), chapter('b.md', 'B'), chapter('c.md', 'C')]
+
+  it('returns the chapter immediately before the current one', () => {
+    expect(previousReadingChapter(order, 'b.md')?.path).toBe('a.md')
+    expect(previousReadingChapter(order, 'c.md')?.path).toBe('b.md')
+  })
+
+  it('returns null for the first chapter, missing chapters, and absent current paths', () => {
+    expect(previousReadingChapter(order, 'a.md')).toBeNull()
+    expect(previousReadingChapter(order, 'missing.md')).toBeNull()
+    expect(previousReadingChapter(order, null)).toBeNull()
+    expect(previousReadingChapter([], 'b.md')).toBeNull()
   })
 })
