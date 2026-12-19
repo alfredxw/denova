@@ -25,10 +25,11 @@ func decodeNovelTextBytes(data []byte) (string, error) {
 		}
 	}
 	if utf8.Valid(data) {
-		text := string(data)
-		if decodedTextPenalty(text) == 0 {
-			return text, nil
-		}
+		// Valid UTF-8 is self-identifying. Do not fall through to a lossy
+		// heuristic just because the text contains a literal U+FFFD or other
+		// uncommon-but-valid characters: decoding UTF-8 bytes as UTF-16 can
+		// produce fewer penalty points while destroying every line break.
+		return string(data), nil
 	}
 
 	candidates := []struct {
