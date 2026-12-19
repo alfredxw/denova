@@ -1,9 +1,11 @@
 import {
   forwardRef,
   useCallback,
+  useEffect,
   useImperativeHandle,
   useMemo,
   useRef,
+  useState,
   type ReactNode,
   type UIEvent,
 } from 'react'
@@ -27,7 +29,12 @@ export interface ChapterOutlineVolume {
 }
 
 export interface ChapterOutlineListHandle {
-  scrollToChapter: (path: string) => void
+  /** Scrolls to a mounted or indexed chapter row; returns false while not ready or not visible. */
+  scrollToChapter: (path: string) => boolean
+  /** Scrolls to a volume header row; returns false while not ready or not visible. */
+  scrollToVolume: (key: string) => boolean
+  /** Reports whether the scroll container has a stable non-zero viewport height. */
+  isReady: () => boolean
   scrollToTop: () => void
 }
 
@@ -38,6 +45,9 @@ interface ChapterOutlineListProps {
   collapsedVolumes: ReadonlySet<string>
   selectedFile: string | null
   chapterCountLabel: (count: number) => string
+  isMobile?: boolean
+  currentVolumeLabel?: string
+  currentVolumeBadge?: string
   onToggleVolume: (key: string) => void
   onScrollTopChange: (scrollTop: number) => void
   onSelectFile: (path: string) => void
@@ -76,6 +86,9 @@ interface ChapterOutlineListContext {
   header: ReactNode
   selectedFile: string | null
   chapterCountLabel: (count: number) => string
+  isMobile: boolean
+  currentVolumeLabel: string
+  currentVolumeBadge: string
   onToggleVolume: (key: string) => void
   onSelectFile: (path: string) => void
   onSetChapterConfirmed: (path: string, confirmed: boolean) => void | Promise<void>
@@ -115,6 +128,9 @@ export const ChapterOutlineList = forwardRef<ChapterOutlineListHandle, ChapterOu
   collapsedVolumes,
   selectedFile,
   chapterCountLabel,
+  isMobile = false,
+  currentVolumeLabel = '',
+  currentVolumeBadge = '',
   onToggleVolume,
   onScrollTopChange,
   onSelectFile,
@@ -134,6 +150,8 @@ export const ChapterOutlineList = forwardRef<ChapterOutlineListHandle, ChapterOu
 }, forwardedRef) {
   const virtuosoRef = useRef<VirtuosoHandle>(null)
   const scrollerRef = useRef<HTMLElement | null>(null)
+  const readyRef = useRef(false)
+  const [scrollerElement, setScrollerElement] = useState<HTMLElement | null>(null)
   const rows = useMemo(() => flattenVisibleRows(volumes, collapsedVolumes), [collapsedVolumes, volumes])
   const rowIndexByPath = useMemo(() => {
     const result = new Map<string, number>()
@@ -144,30 +162,131 @@ export const ChapterOutlineList = forwardRef<ChapterOutlineListHandle, ChapterOu
   }, [rows])
   const rowIndexByPathRef = useRef(rowIndexByPath)
   rowIndexByPathRef.current = rowIndexByPath
+  const rowIndexByVolume = useMemo(() => {
+    const result = new Map<string, number>()
+    rows.forEach((row, index) => {
+      if (row.kind === 'volume') result.set(row.volume.key, index)
+    })
+    return result
+  }, [rows])
+  const rowIndexByVolumeRef = useRef(rowIndexByVolume)
+  rowIndexByVolumeRef.current = rowIndexByVolume
+
+  // A drawer slide or layout pass can briefly leave the virtualized scroller at zero height.
+  // Observe real layout measurements and require two consecutive stable non-zero heights.
+  useEffect(() => {
+    readyRef.current = false
+    if (!scrollerElement) return
+    const scroller: HTMLElement = scrollerElement
+    let frame: number | null = null
+    let framesLeft = 90
+    let lastHeight = 0
+    let stableMeasurements = 0
+    function schedule() {
+      if (readyRef.current || frame !== null || framesLeft <= 0) return
+      frame = requestAnimationFrame(measure)
+    }
+    function measure() {
+      frame = null
+      if (!scroller.isConnected) return
+      const height = scroller.clientHeight
+      if (height > 0) {
+        if (height === lastHeight) stableMeasurements += 1
+        else {
+          lastHeight = height
+          stableMeasurements = 1
+        }
+        if (stableMeasurements >= 2) {
+          readyRef.current = true
+          return
+        }
+      } else {
+        lastHeight = 0
+        stableMeasurements = 0
+        readyRef.current = false
+      }
+      if (framesLeft > 0) {
+        framesLeft -= 1
+        schedule()
+      }
+    }
+    const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => {
+      const height = scroller.clientHeight
+      if (height <= 0) {
+        readyRef.current = false
+        lastHeight = 0
+        stableMeasurements = 0
+        framesLeft = 90
+      } else if (!readyRef.current) {
+        // A resize after the initial measurement loop still needs fresh stability checks.
+        framesLeft = Math.max(framesLeft, 2)
+      }
+      schedule()
+    }) : null
+    observer?.observe(scroller)
+    schedule()
+    return () => {
+      if (frame !== null) cancelAnimationFrame(frame)
+      observer?.disconnect()
+      readyRef.current = false
+    }
+  }, [scrollerElement])
+
+  const isReady = useCallback(() => {
+    const scroller = scrollerRef.current
+    return Boolean(readyRef.current && scroller && scroller.isConnected && scroller.clientHeight > 0)
+  }, [])
+
+  const scrollToIndexCentered = useCallback((index: number) => {
+    if (!isReady()) return false
+    const virtuoso = virtuosoRef.current
+    if (!virtuoso) return false
+    // Smooth traversal mounts and measures intermediate virtual rows, repeatedly
+    // correcting the target position. An index jump reaches the destination once.
+    virtuoso.scrollToIndex({ index, align: 'center', behavior: 'auto' })
+    return true
+  }, [isReady])
+
+  // Only used when a target row has no index, for example after layout races.
+  // Adjust the list's own scrollTop so a mobile drawer or sheet never scrolls.
+  const scrollToMountedElement = useCallback((selector: string, attribute: string, value: string) => {
+    if (!isReady()) return false
+    const scroller = scrollerRef.current
+    if (!scroller) return false
+    const element = Array.from(scroller.querySelectorAll<HTMLElement>(selector))
+      .find((candidate) => candidate.getAttribute(attribute) === value)
+    if (!element) return false
+    const scrollerRect = scroller.getBoundingClientRect()
+    const elementRect = element.getBoundingClientRect()
+    const centeredTop = elementRect.top - scrollerRect.top + scroller.scrollTop - (scroller.clientHeight - elementRect.height) / 2
+    scroller.scrollTo({ top: Math.max(0, centeredTop), behavior: 'auto' })
+    return true
+  }, [isReady])
 
   useImperativeHandle(forwardedRef, () => ({
     scrollToChapter: (path) => {
-      const visibleElement = Array.from(scrollerRef.current?.querySelectorAll<HTMLElement>('[data-chapter-path]') ?? [])
-        .find((element) => element.dataset.chapterPath === path)
-      if (visibleElement) {
-        visibleElement.scrollIntoView({ block: 'center', behavior: 'auto' })
-        return
-      }
       const index = rowIndexByPathRef.current.get(path)
-      if (index === undefined) return
-      // Smooth traversal mounts and measures intermediate virtual rows, repeatedly
-      // correcting the target position. An index jump reaches the destination once.
-      virtuosoRef.current?.scrollToIndex({ index, align: 'center', behavior: 'auto' })
+      if (index !== undefined) return scrollToIndexCentered(index)
+      return scrollToMountedElement('[data-chapter-path]', 'data-chapter-path', path)
     },
+    scrollToVolume: (key) => {
+      const index = rowIndexByVolumeRef.current.get(key)
+      if (index !== undefined) return scrollToIndexCentered(index)
+      return scrollToMountedElement('[data-outline-volume-key]', 'data-outline-volume-key', key)
+    },
+    isReady,
     scrollToTop: () => {
       scrollerRef.current?.scrollTo({ top: 0, behavior: 'auto' })
     },
-  }), [])
+  }), [isReady, scrollToIndexCentered, scrollToMountedElement])
 
   const context = useMemo<ChapterOutlineListContext>(() => ({
     header,
     selectedFile,
     chapterCountLabel,
+    isMobile,
+    currentVolumeLabel,
+    currentVolumeBadge,
     onToggleVolume,
     onSelectFile,
     onSetChapterConfirmed,
@@ -183,10 +302,12 @@ export const ChapterOutlineList = forwardRef<ChapterOutlineListHandle, ChapterOu
     onExportTxt,
     isSectionsStructure,
     fileOperations,
-  }), [chapterCountLabel, fileOperations, header, isSectionsStructure, onCreateChapterInVolume, onDeleteItem, onDeleteManuscriptItem, onExportTxt, onInsertAfter, onInsertBefore, onOpenInReference, onReferenceFile, onRenameItem, onRevealFile, onSelectFile, onSetChapterConfirmed, onToggleVolume, selectedFile])
+  }), [chapterCountLabel, currentVolumeBadge, currentVolumeLabel, fileOperations, header, isMobile, isSectionsStructure, onCreateChapterInVolume, onDeleteItem, onDeleteManuscriptItem, onExportTxt, onInsertAfter, onInsertBefore, onOpenInReference, onReferenceFile, onRenameItem, onRevealFile, onSelectFile, onSetChapterConfirmed, onToggleVolume, selectedFile])
 
   const handleScrollerRef = useCallback((element: HTMLElement | Window | null) => {
-    scrollerRef.current = element instanceof HTMLElement ? element : null
+    const next = element instanceof HTMLElement ? element : null
+    scrollerRef.current = next
+    setScrollerElement((current) => (current === next ? current : next))
   }, [])
   const handleScroll = useCallback((event: UIEvent<HTMLElement>) => {
     onScrollTopChange(event.currentTarget.scrollTop)
@@ -225,8 +346,14 @@ function renderChapterOutlineRow(_index: number, row: ChapterOutlineRow, context
     const { volume, expanded } = row
     const countLabel = context.chapterCountLabel(volume.chapters.length)
     const isChapterDir = Boolean(context.isSectionsStructure && volume.depth === 1)
+    const isCurrentVolume = Boolean(
+      context.isMobile
+      && context.selectedFile
+      && volume.chapters.some((chapter) => chapter.path === context.selectedFile),
+    )
+    const ariaLabel = `${volume.label} ${countLabel}${isCurrentVolume && context.currentVolumeLabel ? ` ${context.currentVolumeLabel}` : ''}`
     return (
-      <div className="pb-1 pr-2 pt-1.5" style={{ paddingLeft: 8 + (volume.depth || 0) * 16 }}>
+      <div className="pb-1 pr-2 pt-1.5" style={{ paddingLeft: 8 + (volume.depth || 0) * 16 }} data-outline-volume-key={volume.key}>
         <OutlineFileActions
           path={volume.key}
           onCreateChapter={context.onCreateChapterInVolume}
@@ -245,8 +372,9 @@ function renderChapterOutlineRow(_index: number, row: ChapterOutlineRow, context
           <button
             type="button"
             className="nova-nav-item flex w-full items-center gap-2 border border-transparent bg-[var(--nova-surface)] px-2 py-1.5 pr-8 text-left"
-            aria-label={`${volume.label} ${countLabel}`}
+            aria-label={ariaLabel}
             aria-expanded={expanded}
+            aria-current={isCurrentVolume ? 'true' : undefined}
             onClick={() => context.onToggleVolume(volume.key)}
           >
             {expanded ? (
@@ -256,6 +384,17 @@ function renderChapterOutlineRow(_index: number, row: ChapterOutlineRow, context
             )}
             <BookOpen className="h-3.5 w-3.5 shrink-0 text-[var(--nova-text-muted)]" />
             <span className="min-w-0 flex-1 truncate text-xs font-medium text-[var(--nova-text)]">{volume.label}</span>
+            {isCurrentVolume ? (
+              <span
+                className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[var(--nova-border)] bg-[var(--nova-surface-2)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--nova-text-muted)]"
+                data-outline-current-volume="true"
+                title={context.currentVolumeLabel}
+                aria-hidden="true"
+              >
+                <span className="size-1.5 rounded-full bg-[var(--nova-success)]" />
+                {context.currentVolumeBadge ? <span className="max-w-16 truncate">{context.currentVolumeBadge}</span> : null}
+              </span>
+            ) : null}
             <span className="shrink-0 text-[11px] text-[var(--nova-text-faint)]">{countLabel}</span>
           </button>
         </OutlineFileActions>

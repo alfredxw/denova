@@ -127,6 +127,12 @@ const editor = {
   'editor.preview.image': '图像',
   'editor.preview.imageTitle': '{{file}} 预览',
   'editor.preview.openImage': '放大查看图像',
+  'editor.nextChapter.swipeHint': '继续下滑打开下一章',
+  'editor.nextChapter.nextLabel': '下一章：{{title}}',
+  'editor.nextChapter.open': '打开下一章',
+  'editor.previousChapter.swipeHint': '继续上滑打开上一章',
+  'editor.previousChapter.nextLabel': '上一章：{{title}}',
+  'editor.previousChapter.open': '打开上一章',
 } as const
 
 export default editor

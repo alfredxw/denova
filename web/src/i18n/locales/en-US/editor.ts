@@ -127,6 +127,12 @@ const editor = {
   'editor.preview.image': 'Image',
   'editor.preview.imageTitle': '{{file}} preview',
   'editor.preview.openImage': 'Open large image preview',
+  'editor.nextChapter.swipeHint': 'Keep swiping up to open the next chapter',
+  'editor.nextChapter.nextLabel': 'Next chapter: {{title}}',
+  'editor.nextChapter.open': 'Open next chapter',
+  'editor.previousChapter.swipeHint': 'Keep swiping down to open the previous chapter',
+  'editor.previousChapter.nextLabel': 'Previous chapter: {{title}}',
+  'editor.previousChapter.open': 'Open previous chapter',
 } as const
 
 export default editor
