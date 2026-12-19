@@ -6,22 +6,38 @@ services:
     image: denova/denova:${IMAGE_TAG:-local}
     container_name: denova
     restart: unless-stopped
-    # Same-host reverse proxy (1Panel openresty) reaches Denova over loopback.
-    # Denova only trusts X-Forwarded-Proto/Host from local peers, and its
-    # same-origin check rejects browser writes when the proxy is seen as a
-    # remote bridge address. Host networking keeps the proxy peer on loopback;
-    # the host firewall controls external access to 7789.
-    network_mode: host
+    networks:
+      - denova
+    # Publish the gateway sidecar port on loopback only. The sidecar shares
+    # this container's network namespace and talks to Denova over 127.0.0.1,
+    # which keeps Denova's loopback-only proxy trust model intact without
+    # exposing the container IP directly.
+    ports:
+      - "127.0.0.1:${DENOVA_PORT:-7789}:7790"
     environment:
       DENOVA_DIR: /data
       DENOVA_WORKSPACE: /workspace
       TZ: Asia/Shanghai
     volumes:
-      - ./data:/data
-      - ./workspace:/workspace
+      - /data/denova/data:/data
+      - /data/denova/workspace:/workspace
     healthcheck:
       test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:7789/api/auth/status || exit 1"]
       interval: 30s
       timeout: 5s
       start_period: 30s
       retries: 5
+
+  gateway:
+    image: nginx:1.31.4-alpine
+    container_name: denova-gateway
+    restart: unless-stopped
+    network_mode: "service:denova"
+    depends_on:
+      denova:
+        condition: service_healthy
+    volumes:
+      - ./docker/gateway.conf:/etc/nginx/conf.d/default.conf:ro
+
+networks:
+  denova:
