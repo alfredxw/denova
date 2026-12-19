@@ -18,9 +18,10 @@ import { useConversationState } from '@/features/agent-chat/conversation-state-s
 import type { ChangeReviewWorkspace } from '@/features/changes/review/ChangeReviewWorkspace'
 import type { ProjectFileExplorerNode } from '@/features/project-explorer/model'
 import { useIsMobile } from '@/hooks/useIsMobile'
-import type { LoreItem, TextSelection, WorkspaceSummary } from '@/lib/api'
+import type { ChapterSummary, LoreItem, TextSelection, WorkspaceSummary } from '@/lib/api'
 import type { ProjectFileDocument } from '@/lib/api-client/project-files'
 import { workspaceFileKind } from '@/lib/workspace-file-kind'
+import { buildReadingOrder, nextReadingChapter } from '@/features/writing/chapter-reading-order'
 import { ImageFilePreview } from './ImageFilePreview'
 import { EMPTY_REFERENCE_PANE_STATE, currentReferenceTarget, type ReferenceFileLoadStatus, type WritingReferencePaneState, type WritingReferenceTarget } from './reference-pane-state'
 import { TabController, type Tab } from './TabController'
@@ -39,6 +40,7 @@ const ChangeReviewWorkspaceView = lazyWorkbenchView(() => import('@/features/cha
 type ChangeReviewProps = ComponentProps<typeof ChangeReviewWorkspace>
 type EditorProps = ComponentProps<typeof WritingDocumentEditor>
 type LoreWorkspaceProps = ComponentProps<typeof LoreWorkspaceTab>
+const EMPTY_CHAPTERS: ChapterSummary[] = []
 
 export interface WritingMainRouteProps {
   visible: boolean; loadingLabel: string; projectId: string; workspace: string
@@ -83,6 +85,19 @@ export const WritingMainRoute = memo(function WritingMainRoute(props: WritingMai
   useEffect(() => {
     if (visible) void loadWritingDocumentEditor()
   }, [visible])
+  const [chapterEntryRequest, setChapterEntryRequest] = useState<{ path: string; nonce: number } | null>(null)
+  const chapterEntryNonceRef = useRef(0)
+  const readingOrder = useMemo(
+    () => buildReadingOrder(summary?.chapters ?? EMPTY_CHAPTERS, summary?.manuscript),
+    [summary?.chapters, summary?.manuscript],
+  )
+  const openNextChapter = useCallback(async (path: string): Promise<boolean> => {
+    const navigated = await Promise.resolve(onSelectFile(path))
+    if (navigated === false) return false
+    chapterEntryNonceRef.current += 1
+    setChapterEntryRequest({ path, nonce: chapterEntryNonceRef.current })
+    return true
+  }, [onSelectFile])
   const splitContainerRef = useRef<HTMLDivElement | null>(null)
   useEffect(() => {
     if (!onRegisterCenterWidthGetter) return
@@ -116,6 +131,7 @@ export const WritingMainRoute = memo(function WritingMainRoute(props: WritingMai
         if (!doc || doc.project_id !== projectId) return []
         const active = activeTab?.kind === 'file' && activeTab.path === tab.path
         const chapter = chaptersByPath.get(tab.path)
+        const nextChapterSummary = nextReadingChapter(readingOrder, tab.path)
         const sharedEditor = { active, projectId, onSave: props.onSaveCurrentFile, onQuoteSelection: quoteInAgent, saveSignal: props.saveSignal, autoSaveEnabled: props.editorAutoSaveEnabled, autoSaveDelayMs: props.editorAutoSaveDelayMs, searchIntent: active ? props.editorSearchIntent : null, onFlushHandlerChange: props.onEditorFlushHandlerChange }
         return (
           <RetainedWorkbenchRouteLayer key={`${projectId}:${tab.path}`} visible={active} loadingLabel={loadingLabel} retentionKey={`${projectId}:${tab.path}:${doc.revision}`}>
@@ -123,10 +139,9 @@ export const WritingMainRoute = memo(function WritingMainRoute(props: WritingMai
               : doc.kind === 'binary' ? <ProjectBinaryPreview />
                 : workspaceFileKind(tab.path) !== 'markdown'
                   ? <WritingSourceEditorView {...sharedEditor} workspace={workspace} fileTree={fileTree} document={doc} onSelectFile={props.onSelectFile} />
-                  : <WritingDocumentEditorView {...sharedEditor} fileName={tab.path} content={doc.content ?? ''} revision={doc.revision} chapterSummary={chapter} loreItems={loreItems} onRevealChapter={props.onRevealChapter} onGenerateIllustration={props.onGenerateIllustration} generateIllustrationDisabled={props.isStreaming || !chapter} illustrationInsertSignal={active ? props.illustrationInsertSignal : null} documentReview={props.documentReview} readingTypography={props.readingTypography} documentReviewNavigationIntent={active && props.documentReviewNavigationTarget?.target.kind === 'workspace_file' && props.documentReviewNavigationTarget.target.id === tab.path ? props.documentReviewNavigationTarget : null} onPinLoreToReference={pinLoreToReference} />}
+                  : <WritingDocumentEditorView {...sharedEditor} fileName={tab.path} content={doc.content ?? ''} revision={doc.revision} chapterSummary={chapter} loreItems={loreItems} onRevealChapter={props.onRevealChapter} onGenerateIllustration={props.onGenerateIllustration} generateIllustrationDisabled={props.isStreaming || !chapter} illustrationInsertSignal={active ? props.illustrationInsertSignal : null} documentReview={props.documentReview} readingTypography={props.readingTypography} documentReviewNavigationIntent={active && props.documentReviewNavigationTarget?.target.kind === 'workspace_file' && props.documentReviewNavigationTarget.target.id === tab.path ? props.documentReviewNavigationTarget : null} onPinLoreToReference={pinLoreToReference} nextChapter={nextChapterSummary ? { path: nextChapterSummary.path, title: nextChapterSummary.display_title || nextChapterSummary.file_name || nextChapterSummary.path } : null} onOpenNextChapter={openNextChapter} scrollToTopNonce={chapterEntryRequest?.path === tab.path ? chapterEntryRequest.nonce : undefined} />}
           </RetainedWorkbenchRouteLayer>
         )
-      })}
       {activeTab ? (
         activeTab.kind === 'subagent' && <SubscribedWritingSubAgentPanel conversationKey={props.subAgentConversationKey} fallback={props.subAgentConversation} projectId={projectId} sessionKey={activeTab.sessionKey} />
       ) : isMobile ? (

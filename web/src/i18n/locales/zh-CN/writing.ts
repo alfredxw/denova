@@ -560,4 +560,8 @@ export default {
   'statistics.runtime.native': '原生',
   'statistics.runtime.codex': 'Codex',
   'statistics.runtime.claude': 'Claude',
+  'editor.nextChapter.swipeHint': '继续下滑打开下一章',
+  'editor.nextChapter.nextLabel': '下一章：{{title}}',
+  'editor.nextChapter.open': '打开下一章',
+  'outline.currentChapterVolume': '当前章节在此卷',
 } as const

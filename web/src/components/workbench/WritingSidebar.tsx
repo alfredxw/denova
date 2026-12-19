@@ -13,6 +13,7 @@ type RequiredOutlineKeys = 'workspace' | 'loreTabActive' | 'revealRequest' | 'on
 export interface WritingSidebarProps extends Omit<ChapterOutlineProps, RequiredOutlineKeys | 'onSelectFile' | 'onOpenLoreTab'>, Required<Pick<ChapterOutlineProps, RequiredOutlineKeys>> {
   sidebarView: 'outline' | 'files' | 'search'; loading: boolean; summaryAvailable: boolean
   searchQueryIntent?: { query: string; nonce: number } | null; projectExplorerRefreshSignal: number
+  mobileOpenNonce?: number
   onSetSidebarView: (view: 'outline' | 'files' | 'search') => void
   onSelectOutlineFile: (path: string) => boolean | void | Promise<boolean | void>
   onOpenLoreTab: () => Promise<boolean>

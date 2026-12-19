@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useState, type ComponentProps, type CSSProperties, type ReactNode } from 'react'
+import { cloneElement, isValidElement, useEffect, useId, useMemo, useState, type ComponentProps, type CSSProperties, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { useQuery } from '@tanstack/react-query'
 import { useTranslation } from 'react-i18next'
@@ -90,6 +90,7 @@ export function WorkbenchShell({
   const [hiddenActivityIDs, setHiddenActivityIDs] = useState<ActivityItemID[]>(readStoredHiddenActivityIDs)
   const [customizationOpen, setCustomizationOpen] = useState(false)
   const [contextActivityID, setContextActivityID] = useState<string | null>(null)
+  const [mobileProjectOpenNonce, setMobileProjectOpenNonce] = useState(0)
   const activityBarSizing = useActivityBarWidth({ enabled: !isMobile, expanded: storedExpanded, onToggle: onToggleActivityBarExpanded })
   const expanded = activityBarSizing.expanded
   const compactDesktopNav = !expanded && Boolean(desktopBridge())
@@ -140,6 +141,9 @@ export function WorkbenchShell({
   const bookSwitcherBase = { books, currentBookName, currentStructure: summary?.structure, currentChapterCount: summary?.chapter_count, currentWordCount: summary?.total_words, workspace }
 
   if (isMobile) {
+    const mobileProjectSidebar = sidebar && isValidElement<{ mobileOpenNonce?: number }>(sidebar)
+      ? cloneElement(sidebar, { mobileOpenNonce: mobileProjectOpenNonce })
+      : sidebar
     return (
       <MobileWorkspaceHeaderProvider route={presentedLayout}>
         <WorkspaceMobileLayout
@@ -159,7 +163,7 @@ export function WorkbenchShell({
           )}
           main={writingContentVisible ? <MobileWritingWorkspace editor={mainContentSlot} agent={rightPanelContent} /> : mainContentSlot}
           activityItems={allActivityItems}
-          projectDrawer={sidebar ? { id: 'project', title: t('workbench.mobile.project'), icon: <PanelLeft className="h-4 w-4" />, side: 'right', content: sidebar } : undefined}
+          projectDrawer={sidebar ? { id: 'project', title: t('workbench.mobile.project'), icon: <PanelLeft className="h-4 w-4" />, side: 'right', content: mobileProjectSidebar, onOpen: () => setMobileProjectOpenNonce((nonce) => nonce + 1) } : undefined}
           settingsItem={{ id: 'settings', label: t('workbench.activity.settings'), icon: <Settings className="h-4 w-4" />, active: settingsOpen, onClick: onToggleSettings }}
           closeLabel={t('common.close')} navigationLabel={t('workbench.mobile.navigation')}
         />
