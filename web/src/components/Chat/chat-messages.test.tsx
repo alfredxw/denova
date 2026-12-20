@@ -1,5 +1,5 @@
 import { act, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react'
-import type { PointerEvent, WheelEvent } from 'react'
+import type { PointerEvent, UIEvent, WheelEvent } from 'react'
 import type { VirtuosoHandle } from 'react-virtuoso'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import i18next, { setConfiguredLocale } from '@/i18n'
@@ -236,6 +236,21 @@ describe('useVirtuosoBottomLock, StableAfterContentBoundary & AskInteractionCard
     el.scrollTop = scrollTop
     return el
   }
+
+  it('restores a reader position moved by programmatic compensation during streaming', () => {
+    const scroller = makeScroller(1000, 500)
+    const { result } = renderHook(() => useVirtuosoBottomLock({ itemCount: 3, autoFollowEnabled: true, resolveScroller: () => scroller }))
+    act(() => result.current.onWheel({ deltaY: -100 } as WheelEvent<HTMLDivElement>))
+    scroller.scrollTop = 400
+    act(() => result.current.onScroll({ currentTarget: scroller } as unknown as UIEvent<HTMLDivElement>))
+    scroller.scrollTop = 460
+    act(() => result.current.onScroll({ currentTarget: scroller } as unknown as UIEvent<HTMLDivElement>))
+    expect(scroller.scrollTop).toBe(400)
+    act(() => result.current.onWheel({ deltaY: 100 } as WheelEvent<HTMLDivElement>))
+    scroller.scrollTop = 460
+    act(() => result.current.onScroll({ currentTarget: scroller } as unknown as UIEvent<HTMLDivElement>))
+    expect(scroller.scrollTop).toBe(460)
+  })
 
   it('tracks bottom lock, tail materialization, footer expansion, and user upward scroll release', () => {
     const scroller = makeScroller(1000, 500)

@@ -7,7 +7,6 @@ import { ImagePreviewDialog } from '@/components/common/ImagePreviewDialog'
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible'
 import { LORE_LENS_ATTR, LORE_LENS_CLASS, useLoreLensMatcher, type LoreEntityMatcher } from '@/features/lore/lore-entity-matcher'
 import { useMotionIntensity } from '@/features/motion/motion-preferences'
-import { useBottomScrollLock } from '@/hooks/useBottomScrollLock'
 import { projectFileAssetURL, type ChatMessage, type ThinkingChatMessage } from '@/lib/api'
 import { findDialogueHighlightRanges } from '@/lib/dialogue-highlight'
 import { isWorkspaceImagePath } from '@/lib/workspace-file-kind'
@@ -245,13 +244,10 @@ export function ThinkingBlock({ projectId, message, content, streaming, showAgen
   const traceDisplay = useAgentTraceDisplay()
   const preview = content.split(/\r?\n/).find((line) => line.trim())?.trim().replace(/\s+/g, ' ') || ''
   const [expansion, setExpanded] = useVirtualizedMessageState<'auto' | boolean>('thinking-expanded', 'auto')
+  const [contentExpanded, setContentExpanded] = useVirtualizedMessageState('thinking-content-expanded', false)
   const expanded = expansion === 'auto' ? traceDisplay === 'live' && streaming : expansion
   const displayContent = streaming && message.streaming_target_content !== undefined ? message.streaming_target_content : content
-  const scrollLock = useBottomScrollLock<HTMLDivElement>({
-    enabled: streaming && expanded,
-    resetKey: `${message.id || message.created_at || 'thinking'}:thinking-stream`,
-    contentKey: `${expanded ? 'expanded' : 'collapsed'}:${content.length}`,
-  })
+  const collapsible = content.length > 500 || content.split('\n').length > 8
 
   return (
     <div className="flex justify-start">
@@ -267,12 +263,24 @@ export function ThinkingBlock({ projectId, message, content, streaming, showAgen
             <div className="whitespace-pre-wrap">
               <div data-thinking-scroll-frame className="overflow-hidden rounded-md border border-border/60">
                 <div
-                  ref={scrollLock.ref} role="region" tabIndex={0} aria-label={t('chat.trace.thinkingContent')} data-nova-scroll-lock="thinking"
-                  onScroll={scrollLock.onScroll} onWheel={scrollLock.onWheel} onKeyDown={scrollLock.onKeyDown}
-                  className="scroll-fade-y scroll-fade-8 max-h-80 overflow-x-hidden overflow-y-auto overscroll-contain px-2.5 py-2 text-xs leading-4 text-[var(--nova-text-muted)] whitespace-normal break-words [overflow-anchor:none] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-[var(--nova-accent)]"
+                  data-thinking-content
+                  className={`min-w-0 px-2.5 py-2 text-xs leading-4 text-[var(--nova-text-muted)] whitespace-normal break-words ${collapsible && !contentExpanded ? 'scroll-fade-y scroll-fade-8 max-h-80 overflow-hidden' : ''}`}
                 >
                   <MarkdownContent content={displayContent} highlightDialogue={false} projectId={projectId} streaming={streaming} animateWords={motionIntensity === 'full'} />
                 </div>
+                {collapsible ? (
+                  <div className="flex justify-end border-t border-border/60 px-2 py-1">
+                    <button
+                      type="button"
+                      aria-expanded={contentExpanded}
+                      onClick={() => setContentExpanded(current => !current)}
+                      className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium text-[var(--nova-text-muted)] transition-colors hover:bg-[var(--nova-surface-2)] hover:text-[var(--nova-text)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--nova-ring)]"
+                    >
+                      <ChevronDown className={`h-3 w-3 transition-transform ${contentExpanded ? 'rotate-180' : ''}`} />
+                      {t(contentExpanded ? 'chat.trace.collapseThinkingContent' : 'chat.trace.expandThinkingContent')}
+                    </button>
+                  </div>
+                ) : null}
               </div>
             </div>
           </CollapsibleContent>
