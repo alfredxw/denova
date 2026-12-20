@@ -310,21 +310,36 @@ func New(ctx context.Context, cfg *config.Config) (_ *App, err error) {
 	finishStage = observability.StartStartupStage(ctx, "workspace_restore")
 	if ws != "" {
 		rt, err := app.buildBookRuntime(ctx, cfg, ws)
-		if err != nil {
+		if err != nil && errors.Is(err, projectdomain.ErrArchived) {
+			fallback := app.projectRegistry.CurrentBookPath()
+			if fallback != "" && fallback != ws {
+				slog.WarnContext(ctx, "[app] Configured workspace is archived; resuming current book", "workspace", ws, "fallback", fallback)
+				ws = fallback
+				cfg.Workspace = ws
+				rt, err = app.buildBookRuntime(ctx, cfg, ws)
+			}
+		}
+		if err != nil && errors.Is(err, projectdomain.ErrArchived) {
+			slog.WarnContext(ctx, "[app] Configured workspace is archived; starting without an open workspace", "workspace", ws)
+			ws = ""
+			cfg.Workspace = ""
+		} else if err != nil {
 			app.Close()
 			return nil, err
-		}
-		cfg.Workspace = rt.workspace
-		_, _ = registry.TouchBook(rt.workspace)
-		app.mu.Lock()
-		if err := app.replaceWorkspaceScopeLocked(rt.workspace); err != nil {
+		} else {
+			cfg.Workspace = rt.workspace
+			_, _ = registry.TouchBook(rt.workspace)
+			app.mu.Lock()
+			if err := app.replaceWorkspaceScopeLocked(rt.workspace); err != nil {
+				app.mu.Unlock()
+				app.Close()
+				return nil, err
+			}
+			app.applyRuntime(rt)
 			app.mu.Unlock()
-			app.Close()
-			return nil, err
 		}
-		app.applyRuntime(rt)
-		app.mu.Unlock()
-	} else {
+	}
+	if ws == "" {
 		slog.InfoContext(ctx, "[app] No workspace or previously opened book at startup; waiting for frontend selection")
 		cfg.Workspace = ""
 	}
