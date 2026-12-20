@@ -95,7 +95,7 @@ for (const [product, theme, language] of [['writing', 'dark', 'zh-CN'], ['game',
       await page.getByPlaceholder(/What do you do/).fill('Inspect the gate')
       await page.locator('[data-action="send"]').filter({ visible: true }).click()
     }
-    const thinking = page.locator('[data-nova-scroll-lock="thinking"]').filter({ visible: true })
+    const thinking = page.locator('[data-thinking-content]').filter({ visible: true })
     await expect(thinking).toContainText('Current thought.')
 
     const startTool = (name: string, id: string, input: Record<string, unknown>) => product === 'writing'

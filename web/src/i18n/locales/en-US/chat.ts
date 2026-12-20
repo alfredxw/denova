@@ -175,6 +175,8 @@ const chat = {
   'chat.imageAgentModels.imageEmpty': 'No image models available',
   'chat.imageAgentModels.saveFailed': 'Image generation model configuration failed: {{error}}',
   'chat.trace.thinking': 'Thinking',
+  'chat.trace.expandThinkingContent': 'Show full thinking',
+  'chat.trace.collapseThinkingContent': 'Collapse',
   'chat.trace.thinkingContent': 'Thinking content',
   'chat.trace.expandThinking': 'Expand thinking',
   'chat.trace.collapseThinking': 'Collapse thinking',

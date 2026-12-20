@@ -175,6 +175,8 @@ const chat = {
   'chat.imageAgentModels.imageEmpty': '暂无可用图像模型',
   'chat.imageAgentModels.saveFailed': '图像生成模型配置失败：{{error}}',
   'chat.trace.thinking': '思考',
+  'chat.trace.expandThinkingContent': '展开全文',
+  'chat.trace.collapseThinkingContent': '收起',
   'chat.trace.thinkingContent': '思考内容',
   'chat.trace.expandThinking': '展开思考',
   'chat.trace.collapseThinking': '收起思考',

@@ -1,5 +1,5 @@
 import { act, renderHook } from '@testing-library/react'
-import type { PointerEvent, WheelEvent } from 'react'
+import type { PointerEvent, UIEvent, WheelEvent } from 'react'
 import { expect, it, vi } from 'vitest'
 import type { VirtuosoHandle } from 'react-virtuoso'
 import { useVirtuosoBottomLock } from './useVirtuosoBottomLock'
@@ -16,6 +16,24 @@ it('keeps the streaming runway off while a compaction card is the live tail', ()
   expect(result.current.streamingSpacerPx).toBe(500)
   rerender({ reserve: false })
   expect(result.current.streamingSpacerPx).toBeUndefined()
+})
+
+it('restores a reader position moved by programmatic compensation during streaming', () => {
+  const scroller = document.createElement('div')
+  Object.defineProperty(scroller, 'clientHeight', { value: 500 })
+  Object.defineProperty(scroller, 'scrollHeight', { value: 1000, configurable: true })
+  scroller.scrollTop = 500
+  const { result } = renderHook(() => useVirtuosoBottomLock({ itemCount: 3, autoFollowEnabled: true, resolveScroller: () => scroller }))
+  act(() => result.current.onWheel({ deltaY: -100 } as WheelEvent<HTMLDivElement>))
+  scroller.scrollTop = 400
+  act(() => result.current.onScroll({ currentTarget: scroller } as unknown as UIEvent<HTMLDivElement>))
+  scroller.scrollTop = 460
+  act(() => result.current.onScroll({ currentTarget: scroller } as unknown as UIEvent<HTMLDivElement>))
+  expect(scroller.scrollTop).toBe(400)
+  act(() => result.current.onWheel({ deltaY: 100 } as WheelEvent<HTMLDivElement>))
+  scroller.scrollTop = 460
+  act(() => result.current.onScroll({ currentTarget: scroller } as unknown as UIEvent<HTMLDivElement>))
+  expect(scroller.scrollTop).toBe(460)
 })
 
 it('keeps restored history at the bottom while long rows are measured before a result footer', () => {

@@ -84,7 +84,7 @@ for (const theme of ['dark', 'light']) {
     } }))
     await page.goto('/')
     await openWritingAgent(page)
-    const thinking = page.locator('[data-nova-scroll-lock="thinking"]').filter({ visible: true })
+    const thinking = page.locator('[data-thinking-content]').filter({ visible: true })
     await expect(thinking).toHaveCount(0)
     await page.getByRole('button', { name: '展开思考', exact: true }).click()
     await expect(thinking.locator('[data-streamdown="strong"]')).toHaveText('Motion evidence.')
@@ -94,7 +94,6 @@ for (const theme of ['dark', 'light']) {
     await expect(tool).toHaveAttribute('aria-expanded', 'true')
     await tool.click()
     await expect(tool).toHaveAttribute('aria-expanded', 'false')
-    await thinking.press('PageUp')
 
     const sidebar = page.getByLabel('工作台侧边栏')
     for (const [option, value] of [['完整', 'full'], ['跟随系统', 'system']] as const) {
