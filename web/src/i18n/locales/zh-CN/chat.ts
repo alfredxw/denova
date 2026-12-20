@@ -472,6 +472,8 @@ const chat = {
   'chat.contextCompaction.runtimeFailed': '运行时未能完成上下文压缩。',
   'chat.contextCompaction.phase.agent': '手动压缩',
   'chat.contextCompaction.phase.model_step': '自动压缩',
+  'chat.contextCompaction.expand': '展开全文',
+  'chat.contextCompaction.collapse': '收起',
   'chat.contextCleared': '上下文已清理',
   'chat.contextClearedDetail': '上下文已清理，之前消息不再参与创作Agent上下文{{time}}',
   'chat.contextAnalysis.action': '上下文分析',

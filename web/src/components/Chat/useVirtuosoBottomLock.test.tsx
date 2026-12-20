@@ -4,6 +4,20 @@ import { expect, it, vi } from 'vitest'
 import type { VirtuosoHandle } from 'react-virtuoso'
 import { useVirtuosoBottomLock } from './useVirtuosoBottomLock'
 
+it('keeps the streaming runway off while a compaction card is the live tail', () => {
+  const scroller = document.createElement('div')
+  Object.defineProperty(scroller, 'clientHeight', { value: 846 })
+  Object.defineProperty(scroller, 'scrollHeight', { value: 2000, configurable: true })
+  const { result, rerender } = renderHook(({ reserve }) => useVirtuosoBottomLock({
+    itemCount: 4, autoFollowEnabled: true, reserveStreamingSpace: reserve, resolveScroller: () => scroller,
+  }), { initialProps: { reserve: false } })
+  expect(result.current.streamingSpacerPx).toBeUndefined()
+  rerender({ reserve: true })
+  expect(result.current.streamingSpacerPx).toBe(500)
+  rerender({ reserve: false })
+  expect(result.current.streamingSpacerPx).toBeUndefined()
+})
+
 it('keeps restored history at the bottom while long rows are measured before a result footer', () => {
   const scroller = document.createElement('div')
   Object.defineProperty(scroller, 'clientHeight', { value: 500 })

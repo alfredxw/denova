@@ -23,6 +23,8 @@ interface VirtuosoBottomLockOptions {
   autoFollowEnabled: boolean
   /** Preserve the reply; reveal only the footer's data-nova-chat-after-content-reveal anchor. */
   revealAfterContent?: boolean
+  /** Keep the large streaming runway only when the live tail can stream prose. */
+  reserveStreamingSpace?: boolean
   /** Persistent AgentChat tabs stay mounted under `display: none`; hidden geometry is not measurable. */
   visible?: boolean
   /** Height covered by the composer and its breathing room inside the message viewport. */
@@ -31,7 +33,7 @@ interface VirtuosoBottomLockOptions {
   resolveScroller?: () => HTMLElement | null
 }
 
-export function useVirtuosoBottomLock({ resetKey, resetPosition = 'end', itemCount, autoFollowEnabled, revealAfterContent = false, visible = true, bottomInsetPx, awayFromBottomThreshold = VIRTUOSO_AWAY_FROM_BOTTOM_THRESHOLD, resolveScroller }: VirtuosoBottomLockOptions) {
+export function useVirtuosoBottomLock({ resetKey, resetPosition = 'end', itemCount, autoFollowEnabled, revealAfterContent = false, reserveStreamingSpace = true, visible = true, bottomInsetPx, awayFromBottomThreshold = VIRTUOSO_AWAY_FROM_BOTTOM_THRESHOLD, resolveScroller }: VirtuosoBottomLockOptions) {
   const reducedMotion = useReducedMotionConfig()
   const virtuosoRef = useRef<VirtuosoHandle | null>(null)
   const scrollerElementRef = useRef<HTMLElement | null>(null)
@@ -97,6 +99,7 @@ export function useVirtuosoBottomLock({ resetKey, resetPosition = 'end', itemCou
     visible,
     resetKey,
     bottomInsetPx,
+    reserveSpace: reserveStreamingSpace,
     resolveScroller: currentScrollerElement,
     canAutoFollow: canAutoFollowStreamingTail,
     onScrollTopChange: recordScrollerPosition,

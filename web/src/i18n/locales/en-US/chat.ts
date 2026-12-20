@@ -472,6 +472,8 @@ const chat = {
   'chat.contextCompaction.runtimeFailed': 'The runtime could not complete context compaction.',
   'chat.contextCompaction.phase.agent': 'Manual compaction',
   'chat.contextCompaction.phase.model_step': 'Automatic compaction',
+  'chat.contextCompaction.expand': 'Show full summary',
+  'chat.contextCompaction.collapse': 'Collapse',
   'chat.contextCleared': 'Context cleared',
   'chat.contextClearedDetail': 'Context cleared. Previous messages are no longer included in the Writing Agent context{{time}}',
   'chat.contextAnalysis.action': 'Context Analysis',

@@ -5,6 +5,15 @@ import { buildToolCallTree, type AgentProcessNode } from './tool-call-tree'
 import { chatListItemRunID, type AgentChatListItem } from './AgentChatListRow'
 import type { AgentTimelineAttachment } from './AgentMessageList'
 
+/** Only a prose tail gets the large streaming runway; a history/compaction card does not. */
+export function tailItemReservesStreamingSpace(items: AgentChatListItem[]): boolean {
+  const last = [...items].reverse().find(item => item.kind !== 'activity' && item.kind !== 'typing')
+  if (!last) return true
+  if (last.kind === 'message') return last.view.kind !== 'context-compaction'
+  if (last.kind === 'legacy-message') return last.message.role !== 'context_compaction'
+  return true
+}
+
 export function buildAgentChatListItems({ views, isStreaming, activeRunId, isExecutionActive, visibleActivityContent, collapseTraceGroups, groupSubAgentTimeline, timelineAttachments, disclosures = {}, activeTraceDisplay = 'expanded' }: { views: AgentMessageView[]; isStreaming: boolean; activeRunId?: string; isExecutionActive: boolean; visibleActivityContent: string; collapseTraceGroups: boolean; groupSubAgentTimeline: boolean; timelineAttachments: AgentTimelineAttachment[]; disclosures?: Record<string, boolean>; activeTraceDisplay?: 'expanded' | 'collapsed' }): AgentChatListItem[] {
   const items: AgentChatListItem[] = []
   if (!isStreaming && views.every(isAgentRunMetadataView)) {
