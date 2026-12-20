@@ -165,6 +165,15 @@ function agentMessageItemKey(view: AgentMessageView, index: number) {
   return stableKey ? `${prefix}-${stableKey}` : view.metadata.created_at ? `${prefix}-${view.metadata.created_at}-${index}` : `${prefix}-${index}`
 }
 
+/** Only a prose tail gets the large streaming runway; a history/compaction card does not. */
+export function tailItemReservesStreamingSpace(items: AgentChatListItem[]): boolean {
+  const last = [...items].reverse().find(item => item.kind !== 'activity' && item.kind !== 'typing')
+  if (!last) return true
+  if (last.kind === 'message') return last.view.kind !== 'context-compaction'
+  if (last.kind === 'legacy-message') return last.message.role !== 'context_compaction'
+  return true
+}
+
 export function buildAgentChatListItems({ views, isStreaming, activeRunId, isExecutionActive, visibleActivityContent, collapseTraceGroups, groupSubAgentTimeline, timelineAttachments, disclosures = {}, activeTraceDisplay = 'expanded' }: {
   views: AgentMessageView[]
   isStreaming: boolean
