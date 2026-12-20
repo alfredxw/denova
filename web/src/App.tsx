@@ -64,7 +64,7 @@ import { useWritingComposerContext } from '@/hooks/useWritingComposerContext'
 import { setConfiguredLocale } from '@/i18n'
 import {
   deleteBookChapter, getProjectLoreItems, GLOBAL_RESOURCE_TARGET, insertBookChapter, projectResourceTarget,
-  setProjectChapterConfirmed, switchWorkspace,
+  setProjectChapterConfirmed, setProjectChaptersConfirmed, switchWorkspace,
   type BookRecord, type ChapterIllustration, type ChapterSummary, type CharacterCardImportResult, type DocumentPreview,
   type LoreItem, type ManuscriptInsertInput, type ManuscriptMutationResult, type ManuscriptPathRename,
   type ManuscriptRenumberPreview, type WorkspaceSearchResult,
@@ -536,6 +536,26 @@ function App() {
     await handleActivateTab((retKey ? next.find((i) => tabKey(i) === retKey) : null) ?? next[idx] ?? next[idx - 1] ?? next[0])
   }, [activeTabKey, clearSelectedFile, flushEditorDraft, handleActivateTab, openTabs, projectId])
 
+  const handleCloseTabs = useCallback(async (targets: Tab[]) => {
+    if (targets.length === 0) return
+    const targetKeys = new Set(targets.map(tabKey))
+    const activeTab = activeTabKey ? openTabs.find((tab) => tabKey(tab) === activeTabKey) : undefined
+    const closesActive = Boolean(activeTabKey && targetKeys.has(activeTabKey))
+    if (closesActive && activeTab && activeTab.kind !== 'subagent' && !(await flushEditorDraft())) return
+    const next = openTabs.filter((tab) => !targetKeys.has(tabKey(tab)))
+    if (next.length === openTabs.length) return
+    setOpenTabs(next)
+    if (!closesActive) return
+    if (next.length === 0) {
+      setActiveTabKey(null)
+      clearSelectedFile()
+      return
+    }
+    const activeIndex = openTabs.findIndex((tab) => tabKey(tab) === activeTabKey)
+    const fallback = next[Math.min(activeIndex, next.length - 1)] ?? next[0]
+    await handleActivateTab(fallback)
+  }, [activeTabKey, clearSelectedFile, flushEditorDraft, handleActivateTab, openTabs])
+
   const handleOpenWritingSubAgentSession = useCallback(async (target: AgentSubAgentSessionTarget) => {
     if (target.parentSessionId !== writingConversationMeta.sessionId) return
     if (activeTabKey !== WRITING_SUBAGENT_TAB_KEY && !(await flushEditorDraft())) return
@@ -563,6 +583,12 @@ function App() {
   const handleSetChapterConfirmed = useCallback(async (path: string, confirmed: boolean) => {
     if (!projectId) return
     await setProjectChapterConfirmed(projectId, path, confirmed)
+    await refreshSummary({ showLoading: false, clearOnError: false })
+  }, [projectId, refreshSummary])
+
+  const handleSetChaptersConfirmed = useCallback(async (paths: string[], confirmed: boolean) => {
+    if (!projectId || paths.length === 0) return
+    await setProjectChaptersConfirmed(projectId, paths, confirmed)
     await refreshSummary({ showLoading: false, clearOnError: false })
   }, [projectId, refreshSummary])
 
@@ -781,7 +807,7 @@ function App() {
       onDeleteManuscriptItem={handleDeleteManuscriptItem} onRenumberChapters={handleRenumberChapters}
       onExportTxt={handleExportTxt}
       manuscriptRenames={manuscriptRenames} onRequestBookSettingCreate={handleRequestBookSettingCreate}
-      onSetChapterConfirmed={handleSetChapterConfirmed} onSelectSearchResult={handleSelectSearchResult} onBeforeReplace={flushBeforeWorkspaceSwitch}
+      onSetChapterConfirmed={handleSetChapterConfirmed} onSetChaptersConfirmed={handleSetChaptersConfirmed} onSelectSearchResult={handleSelectSearchResult} onBeforeReplace={flushBeforeWorkspaceSwitch}
       onChangeStructure={handleChangeStructure}
       onExternalContentChange={notifyExternalContentChange} onSelectFile={selectWorkspacePath}
       onCreateItem={handleCreateItem} onCopyItem={handleCopyItem} onMoveItem={handleMoveItem} onRefreshWorkspace={refresh}
@@ -806,7 +832,7 @@ function App() {
         onToggleAgent={toggleAgent} onCloseReview={changeReview.closeChangeReview}
         onOpenReviewFile={handleOpenReviewFile}
         onWorkspaceChanged={notifyExternalStructureChange} onFeedbackCommentsChange={changeReview.selectReviewFeedback}
-        onActivateTab={handleActivateTab} onCloseTab={handleCloseTab} onToggleTabPin={handleToggleTabPin} onMoveTab={handleMoveTab}
+        onActivateTab={handleActivateTab} onCloseTab={handleCloseTab} onCloseTabs={handleCloseTabs} onToggleTabPin={handleToggleTabPin} onMoveTab={handleMoveTab}
         onEditorFlushHandlerChange={bindFlushSlot.editor}
         onOpenLoreLibrary={handleOpenLoreLibrary}
         onReferenceFile={composerContext.addReference} onReferenceLoreItem={handleReferenceLoreItem}

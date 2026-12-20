@@ -152,15 +152,30 @@ func (h *Handlers) registerBooksRoutes(api, projects *route.RouterGroup) {
 		}
 	}))
 	pb.PATCH("/chapter-status", scopedBind("detail:", func(ctx context.Context, c *app.RequestContext, s projectdomain.Layout, req struct {
-		Path      string `json:"path"`
-		Confirmed bool   `json:"confirmed"`
+		Path      string   `json:"path"`
+		Paths     []string `json:"paths"`
+		Confirmed bool     `json:"confirmed"`
 	}) {
-		if strings.TrimSpace(req.Path) == "" {
-			writeErrorKey(c, 400, "api.workspace.chapterStatusPathRequired")
-		} else {
-			err := pbSvc.SetChapterConfirmed(ctx, s.ProjectID, req.Path, req.Confirmed)
-			respondProjectBook(c, map[string]any{"project_id": s.ProjectID, "path": req.Path, "confirmed": req.Confirmed, "message": messageKey(c, "api.workspace.chapterStatusSaved")}, err, "api.workspace.chapterStatusFailed")
+		paths := req.Paths
+		single := len(paths) == 0
+		if single {
+			if strings.TrimSpace(req.Path) == "" {
+				writeErrorKey(c, 400, "api.workspace.chapterStatusPathRequired")
+				return
+			}
+			paths = []string{req.Path}
 		}
+		normalized, err := pbSvc.SetChaptersConfirmed(ctx, s.ProjectID, paths, req.Confirmed)
+		response := map[string]any{
+			"project_id": s.ProjectID,
+			"paths":      normalized,
+			"confirmed":  req.Confirmed,
+			"message":    messageKey(c, "api.workspace.chapterStatusSaved"),
+		}
+		if single {
+			response["path"] = req.Path
+		}
+		respondProjectBook(c, response, err, "api.workspace.chapterStatusFailed")
 	}))
 	pb.POST("/structure/preview", scoped(h.handleBookStructure))
 	pb.PUT("/structure", scoped(h.handleBookStructure))

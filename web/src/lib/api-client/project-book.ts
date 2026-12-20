@@ -114,6 +114,10 @@ export async function setProjectChapterConfirmed(projectId: string, path: string
   const res = await sendJSON<{ project_id: string; path: string; confirmed: boolean; message: string }>(`${projectBookURL(projectId)}/chapter-status`, 'PATCH', { path, confirmed })
   assertProjectScope(projectId, res.project_id); return res
 }
+export async function setProjectChaptersConfirmed(projectId: string, paths: string[], confirmed: boolean) {
+  const res = await sendJSON<{ project_id: string; paths: string[]; confirmed: boolean; message: string }>(`${projectBookURL(projectId)}/chapter-status`, 'PATCH', { paths, confirmed })
+  assertProjectScope(projectId, res.project_id); return res
+}
 export async function getProjectLoreItems(projectId: string): Promise<LoreItem[]> {
   const data = await requestJSON<{ project_id: string; items?: LoreItem[] }>(projectLoreURL(projectId))
   assertProjectScope(projectId, data.project_id); return data.items ?? []
