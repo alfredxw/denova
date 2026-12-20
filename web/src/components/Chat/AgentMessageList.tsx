@@ -474,6 +474,10 @@ function MessageListContent({ projectId, attachmentScope, messages, projection, 
         onPointerMove={scrollLock.onPointerMove}
         onPointerUp={scrollLock.onPointerUp}
         onPointerCancel={scrollLock.onPointerCancel}
+        onTouchStart={scrollLock.onTouchStart}
+        onTouchMove={scrollLock.onTouchMove}
+        onTouchEnd={scrollLock.onTouchEnd}
+        onTouchCancel={scrollLock.onTouchCancel}
         atBottomStateChange={scrollLock.onAtBottomStateChange}
         atBottomThreshold={VIRTUOSO_BOTTOM_THRESHOLD}
         totalListHeightChanged={tailFollowActive ? scrollLock.syncStreamingTailLayout : scrollLock.syncIdleBottomLayout}
