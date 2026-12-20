@@ -37,9 +37,9 @@ test('mobile outline aligns chapter actions and supports volume and book confirm
 
   const bookBulk = drawer.locator('[data-chapter-bulk-confirm="book"]')
   await expect(bookBulk).toBeVisible()
-  const firstVolumeRow = drawer.getByRole('button', { name: /第一卷/ }).locator('xpath=ancestor::*[@data-outline-volume-key][1]')
-  await expect(firstVolumeRow).toBeVisible()
-  const firstVolumeButton = firstVolumeRow.getByRole('button', { name: /第一卷/ })
+  const firstVolumeButton = drawer.getByRole('button', { name: /^第一卷/ })
+  const firstVolumeRow = firstVolumeButton.locator('xpath=..')
+  await expect(firstVolumeRow.locator('[data-chapter-bulk-confirm="volume"]')).toBeVisible()
   if ((await firstVolumeButton.getAttribute('aria-expanded')) === 'false') await firstVolumeButton.click()
   const chapterRow = drawer.locator(`[data-chapter-path="${volumeOne[0]}"]`)
   await expect(chapterRow).toBeVisible()
