@@ -1,6 +1,10 @@
 const bookStructure = {
   'bookStructure.statsSections': '{{chapters}} 节 · {{words}} 字',
   'bookStructure.confirmSection': '确认完成',
+  'bookStructure.confirmVolume': '确认本卷全部章节',
+  'bookStructure.markVolumeDraft': '本卷全部标回初稿',
+  'bookStructure.confirmBook': '确认全书章节',
+  'bookStructure.markBookDraft': '全书标回初稿',
   'bookStructure.status.empty': '空白',
   'bookStructure.status.confirmed': '已完成',
   'bookStructure.status.draft': '初稿',

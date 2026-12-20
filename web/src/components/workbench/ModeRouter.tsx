@@ -133,6 +133,7 @@ export function ModeRouter(props: ModeRouterProps) {
     onSelectSearchResult,
     onSelectFile,
     onSetChapterConfirmed,
+    onSetChaptersConfirmed,
     onReferenceFile,
     onCreateItem,
     onDeleteItem,
@@ -146,6 +147,7 @@ export function ModeRouter(props: ModeRouterProps) {
     onRefreshWorkspace,
     onActivateTab,
     onCloseTab,
+    onCloseTabs,
     onToggleTabPin,
     onMoveTab,
     onOpenLoreTab,
@@ -740,6 +742,7 @@ export function ModeRouter(props: ModeRouterProps) {
       manuscriptRenames={manuscriptRenames}
       onRequestBookSettingCreate={requestBookSettingCreate}
       onSetChapterConfirmed={onSetChapterConfirmed}
+      onSetChaptersConfirmed={onSetChaptersConfirmed}
       onSelectSearchResult={selectWorkspaceSearchResult}
       onBeforeReplace={flushBeforeWorkspaceSwitch}
       onChangeStructure={openBookStructure}
@@ -796,6 +799,7 @@ export function ModeRouter(props: ModeRouterProps) {
         onFeedbackCommentsChange={selectReviewFeedback}
         onActivateTab={onActivateTab}
         onCloseTab={onCloseTab}
+        onCloseTabs={onCloseTabs}
         onToggleTabPin={onToggleTabPin}
         onMoveTab={onMoveTab}
         onEditorFlushHandlerChange={onEditorFlushHandlerChange}

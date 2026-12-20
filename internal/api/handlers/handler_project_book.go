@@ -59,27 +59,38 @@ func (h *Handlers) HandleProjectBookChapterStatus(ctx context.Context, c *app.Re
 		return
 	}
 	var request struct {
-		Path      string `json:"path"`
-		Confirmed bool   `json:"confirmed"`
+		Path      string   `json:"path"`
+		Paths     []string `json:"paths"`
+		Confirmed bool     `json:"confirmed"`
 	}
 	if err := c.BindJSON(&request); err != nil {
 		writeErrorKey(c, consts.StatusBadRequest, "api.common.invalidRequestWithDetail", "detail", err.Error())
 		return
 	}
-	if strings.TrimSpace(request.Path) == "" {
-		writeErrorKey(c, consts.StatusBadRequest, "api.workspace.chapterStatusPathRequired")
-		return
+	paths := request.Paths
+	single := len(paths) == 0
+	if single {
+		if strings.TrimSpace(request.Path) == "" {
+			writeErrorKey(c, consts.StatusBadRequest, "api.workspace.chapterStatusPathRequired")
+			return
+		}
+		paths = []string{request.Path}
 	}
-	if err := h.app.ProjectBook().SetChapterConfirmed(ctx, scope.ProjectID, request.Path, request.Confirmed); err != nil {
+	normalized, err := h.app.ProjectBook().SetChaptersConfirmed(ctx, scope.ProjectID, paths, request.Confirmed)
+	if err != nil {
 		writeProjectBookError(c, err, "api.workspace.chapterStatusFailed")
 		return
 	}
-	writeJSON(c, consts.StatusOK, map[string]any{
+	response := map[string]any{
 		"project_id": scope.ProjectID,
-		"path":       request.Path,
+		"paths":      normalized,
 		"confirmed":  request.Confirmed,
 		"message":    messageKey(c, "api.workspace.chapterStatusSaved"),
-	})
+	}
+	if single {
+		response["path"] = request.Path
+	}
+	writeJSON(c, consts.StatusOK, response)
 }
 
 func (h *Handlers) HandleProjectLoreItems(ctx context.Context, c *app.RequestContext) {

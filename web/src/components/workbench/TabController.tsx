@@ -187,6 +187,7 @@ interface TabControllerProps {
   actions?: ReactNode
   onActivateTab: (tab: Tab) => void
   onCloseTab: (tab: Tab) => void
+  onCloseTabs?: (tabs: Tab[]) => void | Promise<void>
   onTogglePin: (tab: Tab) => void
   onMoveTab: (sourceKey: string, targetKey: string) => void
   onOpenInReference?: (tab: Tab) => void
@@ -199,6 +200,7 @@ export function TabController({
   actions,
   onActivateTab,
   onCloseTab,
+  onCloseTabs,
   onTogglePin,
   onMoveTab,
   onOpenInReference,
@@ -208,6 +210,16 @@ export function TabController({
   const activateTabKey = (key: string) => {
     const tab = tabs.find((candidate) => tabKey(candidate) === key)
     if (tab && key !== activeTabKey) onActivateTab(tab)
+  }
+  const closeTabs = (targets: Tab[]) => {
+    if (targets.length === 0) return
+    if (onCloseTabs) void onCloseTabs(targets)
+    else targets.forEach(onCloseTab)
+  }
+  const tabsOnSide = (anchor: Tab, side: 'left' | 'right') => {
+    const anchorIndex = tabs.findIndex((candidate) => tabKey(candidate) === tabKey(anchor))
+    if (anchorIndex < 0) return []
+    return side === 'left' ? tabs.slice(0, anchorIndex) : tabs.slice(anchorIndex + 1)
   }
 
   if (isMobile) {
@@ -229,6 +241,12 @@ export function TabController({
             </DropdownMenuGroup>
             <DropdownMenuSeparator />
             <DropdownMenuGroup><DropdownMenuItem onSelect={() => onCloseTab(activeTab)}><X />{t('tab.closeCurrent')}</DropdownMenuItem></DropdownMenuGroup>
+            <DropdownMenuSeparator />
+            <DropdownMenuGroup>
+              <DropdownMenuItem disabled={tabsOnSide(activeTab, 'left').length === 0} onSelect={() => closeTabs(tabsOnSide(activeTab, 'left'))}><ArrowLeft />{t('tab.closeLeft')}</DropdownMenuItem>
+              <DropdownMenuItem disabled={tabsOnSide(activeTab, 'right').length === 0} onSelect={() => closeTabs(tabsOnSide(activeTab, 'right'))}><ArrowRight />{t('tab.closeRight')}</DropdownMenuItem>
+              <DropdownMenuItem onSelect={() => closeTabs(tabs)}><X />{t('tab.closeAll')}</DropdownMenuItem>
+            </DropdownMenuGroup>
           </DropdownMenuContent>
         </DropdownMenu>
       )}>
@@ -320,6 +338,16 @@ export function TabController({
                       ) : null}
                       <ContextMenuItem onSelect={() => onCloseTab(tab)}>
                         {t('tab.closeCurrent')}
+                      </ContextMenuItem>
+                      <ContextMenuSeparator />
+                      <ContextMenuItem disabled={tabsOnSide(tab, 'left').length === 0} onSelect={() => closeTabs(tabsOnSide(tab, 'left'))}>
+                        {t('tab.closeLeft')}
+                      </ContextMenuItem>
+                      <ContextMenuItem disabled={tabsOnSide(tab, 'right').length === 0} onSelect={() => closeTabs(tabsOnSide(tab, 'right'))}>
+                        {t('tab.closeRight')}
+                      </ContextMenuItem>
+                      <ContextMenuItem onSelect={() => closeTabs(tabs)}>
+                        {t('tab.closeAll')}
                       </ContextMenuItem>
                     </ContextMenuContent>
                   </ContextMenu>

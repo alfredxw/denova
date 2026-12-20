@@ -1,6 +1,10 @@
 const bookStructure = {
   'bookStructure.statsSections': '{{chapters}} sections · {{words}} words',
   'bookStructure.confirmSection': 'Mark complete',
+  'bookStructure.confirmVolume': 'Mark all chapters in this volume complete',
+  'bookStructure.markVolumeDraft': 'Mark all chapters in this volume as drafts',
+  'bookStructure.confirmBook': 'Mark all chapters complete',
+  'bookStructure.markBookDraft': 'Mark all chapters as drafts',
   'bookStructure.status.empty': 'Empty',
   'bookStructure.status.confirmed': 'Complete',
   'bookStructure.status.draft': 'Draft',

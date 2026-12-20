@@ -19,28 +19,48 @@ type chapterStatusStore struct {
 
 // SetChapterConfirmed records whether a chapter has been manually confirmed as a finished chapter.
 func (s *Service) SetChapterConfirmed(relPath string, confirmed bool) error {
-	normalized, err := s.normalizeChapterPath(relPath)
-	if err != nil {
-		return err
+	_, err := s.SetChaptersConfirmed([]string{relPath}, confirmed)
+	return err
+}
+
+// SetChaptersConfirmed records confirmation for a batch of chapters with one store write.
+func (s *Service) SetChaptersConfirmed(relPaths []string, confirmed bool) ([]string, error) {
+	if len(relPaths) == 0 {
+		return nil, errors.New("章节路径不能为空")
+	}
+	normalized := make([]string, 0, len(relPaths))
+	seen := make(map[string]struct{}, len(relPaths))
+	for _, relPath := range relPaths {
+		path, err := s.normalizeChapterPath(relPath)
+		if err != nil {
+			return nil, err
+		}
+		if _, exists := seen[path]; exists {
+			continue
+		}
+		seen[path] = struct{}{}
+		normalized = append(normalized, path)
 	}
 
 	store, err := s.readChapterStatusStore()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if store.Chapters == nil {
 		store.Chapters = map[string]bool{}
 	}
-	if confirmed {
-		store.Chapters[normalized] = true
-	} else {
-		delete(store.Chapters, normalized)
+	for _, path := range normalized {
+		if confirmed {
+			store.Chapters[path] = true
+		} else {
+			delete(store.Chapters, path)
+		}
 	}
 	if err := s.writeChapterStatusStore(store); err != nil {
-		return err
+		return nil, err
 	}
-	s.InvalidateSummary([]string{normalized}, false)
-	return nil
+	s.InvalidateSummary(normalized, false)
+	return normalized, nil
 }
 
 func (s *Service) chapterConfirmedMap() map[string]bool {

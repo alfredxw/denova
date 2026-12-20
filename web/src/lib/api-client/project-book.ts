@@ -103,6 +103,19 @@ export async function setProjectChapterConfirmed(projectId: string, path: string
   return response
 }
 
+export async function setProjectChaptersConfirmed(projectId: string, paths: string[], confirmed: boolean) {
+  const response = await requestJSON<{ project_id: string; paths: string[]; confirmed: boolean; message: string }>(
+    `${projectBookURL(projectId)}/chapter-status`,
+    {
+      method: 'PATCH',
+      headers: jsonHeaders,
+      body: JSON.stringify({ paths, confirmed }),
+    },
+  )
+  assertProjectScope(projectId, response.project_id)
+  return response
+}
+
 function projectLoreURL(projectId: string) {
   return `${projectBookURL(projectId)}/lore/items`
 }
