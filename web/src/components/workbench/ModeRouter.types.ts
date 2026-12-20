@@ -82,6 +82,7 @@ export interface ModeRouterProps {
   onSelectSearchResult: (result: WorkspaceSearchResult, query: string) => void | Promise<void>
   onSelectFile: (path: string) => boolean | void | Promise<boolean | void>
   onSetChapterConfirmed: (path: string, confirmed: boolean) => void | Promise<void>
+  onSetChaptersConfirmed?: (paths: string[], confirmed: boolean) => void | Promise<void>
   onReferenceFile: (path: string) => void
   onCreateItem: (path: string, type: 'file' | 'dir') => Promise<void>
   onDeleteItem: (path: string) => Promise<void>
@@ -95,6 +96,7 @@ export interface ModeRouterProps {
   onRefreshWorkspace: () => void | Promise<void>
   onActivateTab: (tab: Tab) => void
   onCloseTab: (tab: Tab) => void
+  onCloseTabs?: (tabs: Tab[]) => void | Promise<void>
   onToggleTabPin: (tab: Tab) => void
   onMoveTab: (sourceKey: string, targetKey: string) => void
   onOpenLoreTab: () => Promise<boolean>

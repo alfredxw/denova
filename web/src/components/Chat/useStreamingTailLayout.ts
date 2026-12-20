@@ -12,6 +12,8 @@ interface StreamingTailLayoutOptions {
   visible: boolean
   resetKey?: string
   bottomInsetPx?: number
+  /** Reserve the large response runway only when the live tail can stream prose. */
+  reserveSpace?: boolean
   resolveScroller: () => HTMLElement | null
   canAutoFollow: () => boolean
   onScrollTopChange: (scroller: HTMLElement) => void
@@ -35,12 +37,14 @@ export function useStreamingTailLayout({
   visible,
   resetKey,
   bottomInsetPx,
+  reserveSpace = true,
   resolveScroller,
   canAutoFollow,
   onScrollTopChange,
 }: StreamingTailLayoutOptions): StreamingTailLayout {
   const enabledRef = useRef(enabled)
   const visibleRef = useRef(visible)
+  const reserveSpaceRef = useRef(reserveSpace)
   const bottomInsetRef = useRef<number | null>(normaliseInset(bottomInsetPx))
   const rowElementRef = useRef<HTMLElement | null>(null)
   const rowObserverRef = useRef<ResizeObserver | null>(null)
@@ -55,6 +59,7 @@ export function useStreamingTailLayout({
 
   enabledRef.current = enabled
   visibleRef.current = visible
+  reserveSpaceRef.current = reserveSpace
   const explicitInset = normaliseInset(bottomInsetPx)
   if (explicitInset !== null) bottomInsetRef.current = explicitInset
 
@@ -71,6 +76,11 @@ export function useStreamingTailLayout({
   }, [])
 
   const updateGrowingSpacer = useCallback((scroller: HTMLElement, inset: number) => {
+    if (!reserveSpaceRef.current) {
+      targetStartSpacerRef.current = null
+      setSpacer(undefined)
+      return
+    }
     const nextSpacer = calculateStreamingTailSpacer(scroller.clientHeight, inset)
     if (pendingStartAnchorRef.current) targetStartSpacerRef.current = nextSpacer
     setSpacer(nextSpacer)
@@ -187,6 +197,20 @@ export function useStreamingTailLayout({
       phaseRef.current = 'idle'
     }
   }, [enabled, explicitInset, resetKey, resolveBottomInset, resolveScroller, setSpacer, updateGrowingSpacer, visible])
+
+  useLayoutEffect(() => {
+    if (!enabled || !visible) return
+    const scroller = resolveScroller()
+    if (!scroller) return
+    if (!reserveSpace) {
+      targetStartSpacerRef.current = null
+      setSpacer(undefined)
+      return
+    }
+    if (phaseRef.current === 'growing') {
+      updateGrowingSpacer(scroller, resolveBottomInset(scroller))
+    }
+  }, [enabled, reserveSpace, resolveBottomInset, resolveScroller, setSpacer, updateGrowingSpacer, visible])
 
   useLayoutEffect(() => {
     if (!enabled || !visible || !pendingStartAnchorRef.current || !canAutoFollow()) return

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import type { KeyboardEvent, PointerEvent, UIEvent, WheelEvent } from 'react'
+import type { KeyboardEvent, PointerEvent, TouchEvent, UIEvent, WheelEvent } from 'react'
 import type { VirtuosoHandle } from 'react-virtuoso'
 import { useReducedMotionConfig } from 'motion/react'
 import { createDeferredBottomScrollScheduler, DEFAULT_BOTTOM_THRESHOLD, isElementNearBottom, UPWARD_SCROLL_KEYS } from '@/lib/bottom-scroll-controller'
@@ -23,6 +23,8 @@ interface VirtuosoBottomLockOptions {
   autoFollowEnabled: boolean
   /** Preserve the reply; reveal only the footer's data-nova-chat-after-content-reveal anchor. */
   revealAfterContent?: boolean
+  /** Keep the large streaming runway only when the live tail can stream prose. */
+  reserveStreamingSpace?: boolean
   /** Persistent AgentChat tabs stay mounted under `display: none`; hidden geometry is not measurable. */
   visible?: boolean
   /** Height covered by the composer and its breathing room inside the message viewport. */
@@ -31,7 +33,7 @@ interface VirtuosoBottomLockOptions {
   resolveScroller?: () => HTMLElement | null
 }
 
-export function useVirtuosoBottomLock({ resetKey, resetPosition = 'end', itemCount, autoFollowEnabled, revealAfterContent = false, visible = true, bottomInsetPx, awayFromBottomThreshold = VIRTUOSO_AWAY_FROM_BOTTOM_THRESHOLD, resolveScroller }: VirtuosoBottomLockOptions) {
+export function useVirtuosoBottomLock({ resetKey, resetPosition = 'end', itemCount, autoFollowEnabled, revealAfterContent = false, reserveStreamingSpace = true, visible = true, bottomInsetPx, awayFromBottomThreshold = VIRTUOSO_AWAY_FROM_BOTTOM_THRESHOLD, resolveScroller }: VirtuosoBottomLockOptions) {
   const reducedMotion = useReducedMotionConfig()
   const virtuosoRef = useRef<VirtuosoHandle | null>(null)
   const scrollerElementRef = useRef<HTMLElement | null>(null)
@@ -43,6 +45,16 @@ export function useVirtuosoBottomLock({ resetKey, resetPosition = 'end', itemCou
   const followIdleBottomRef = useRef(!autoFollowEnabled && resetPosition === 'end')
   const afterContentRevealPendingRef = useRef(false)
   const afterContentInteractionRef = useRef(false)
+  // When the reader scrolls away from the bottom during a live run, a growing
+  // tail row can make Virtuoso apply upward-scroll compensation that moves the
+  // viewport back down. Keep the reader's anchor and ignore that programmatic
+  // shift unless the user explicitly scrolls downward again.
+  const readingAnchorTopRef = useRef<number | null>(null)
+  const lastDownwardIntentAtRef = useRef(0)
+  const scrollbarDragRef = useRef(false)
+  const pointerDownwardRef = useRef(false)
+  const touchGestureYRef = useRef<number | null>(null)
+  const touchDownwardRef = useRef(false)
   // Footer interactions follow the bottom only when they start there; otherwise
   // preserve the reading position until an explicit scroll gesture takes over.
   const afterContentAnchorRef = useRef<{ kind: 'bottom' } | { kind: 'position'; scrollTop: number } | null>(null)
@@ -97,6 +109,7 @@ export function useVirtuosoBottomLock({ resetKey, resetPosition = 'end', itemCou
     visible,
     resetKey,
     bottomInsetPx,
+    reserveSpace: reserveStreamingSpace,
     resolveScroller: currentScrollerElement,
     canAutoFollow: canAutoFollowStreamingTail,
     onScrollTopChange: recordScrollerPosition,
@@ -195,6 +208,14 @@ export function useVirtuosoBottomLock({ resetKey, resetPosition = 'end', itemCou
     cancelScheduledScroll()
   }, [cancelScheduledScroll])
 
+  const markDownwardIntent = useCallback(() => {
+    lastDownwardIntentAtRef.current = Date.now()
+  }, [])
+
+  const hasRecentDownwardIntent = useCallback(() => (
+    scrollbarDragRef.current || Date.now() - lastDownwardIntentAtRef.current < 300
+  ), [])
+
   const resetAfterContentInteraction = useCallback(() => {
     afterContentInteractionRef.current = false
     afterContentAnchorRef.current = null
@@ -227,6 +248,7 @@ export function useVirtuosoBottomLock({ resetKey, resetPosition = 'end', itemCou
   const scrollToBottom = useCallback(() => {
     resetAfterContentInteraction()
     lockedRef.current = true
+    readingAnchorTopRef.current = null
     followIdleBottomRef.current = !autoFollowEnabledRef.current
     schedulerRef.current.schedule(scrollToBottomNow, () => lockedRef.current)
   }, [resetAfterContentInteraction, scrollToBottomNow])
@@ -299,11 +321,21 @@ export function useVirtuosoBottomLock({ resetKey, resetPosition = 'end', itemCou
       updateAwayFromBottom(element)
       return
     }
+    const anchor = readingAnchorTopRef.current
+    if (!lockedRef.current && anchor !== null && element.scrollTop > anchor + 1 && !hasRecentDownwardIntent()) {
+      element.scrollTop = anchor
+      viewportScrollTopRef.current = anchor
+      updateAwayFromBottom(element)
+      return
+    }
     if (isNearBottom(element)) {
       lockedRef.current = true
+      readingAnchorTopRef.current = null
+    } else if (!lockedRef.current) {
+      readingAnchorTopRef.current = element.scrollTop
     }
     updateAwayFromBottom(element)
-  }, [isLayoutMeasurable, isNearBottom, updateAwayFromBottom])
+  }, [hasRecentDownwardIntent, isLayoutMeasurable, isNearBottom, updateAwayFromBottom])
 
   const onScroll = useCallback((event: UIEvent<HTMLDivElement>) => {
     scrollerElementRef.current = event.currentTarget
@@ -313,28 +345,41 @@ export function useVirtuosoBottomLock({ resetKey, resetPosition = 'end', itemCou
 
   const onWheel = useCallback((event: WheelEvent<HTMLDivElement>) => {
     if (event.deltaY !== 0) resetAfterContentInteraction()
-    if (event.deltaY < 0) unlockFromBottom()
-  }, [resetAfterContentInteraction, unlockFromBottom])
+    if (event.deltaY > 0) markDownwardIntent()
+    if (event.deltaY < 0) {
+      readingAnchorTopRef.current = null
+      unlockFromBottom()
+    }
+  }, [markDownwardIntent, resetAfterContentInteraction, unlockFromBottom])
 
   const onKeyDown = useCallback((event: KeyboardEvent<HTMLDivElement>) => {
     if (isAfterContentEventTarget(event.target)) return
     if (UPWARD_SCROLL_KEYS.has(event.key) || DOWNWARD_SCROLL_KEYS.has(event.key)) {
       resetAfterContentInteraction()
     }
-    if (UPWARD_SCROLL_KEYS.has(event.key)) unlockFromBottom()
-  }, [resetAfterContentInteraction, unlockFromBottom])
+    if (DOWNWARD_SCROLL_KEYS.has(event.key)) markDownwardIntent()
+    if (UPWARD_SCROLL_KEYS.has(event.key)) {
+      readingAnchorTopRef.current = null
+      unlockFromBottom()
+    }
+  }, [markDownwardIntent, resetAfterContentInteraction, unlockFromBottom])
 
   const onPointerDown = useCallback((event: PointerEvent<HTMLDivElement>) => {
     pointerGestureYRef.current = event.pointerType === 'touch' || event.pointerType === 'pen'
       ? event.clientY
       : null
+    pointerDownwardRef.current = false
     if (isAfterContentEventTarget(event.target)) return
     resetAfterContentInteraction()
     // Wheel/keyboard handlers carry directional intent. A pointer event whose
     // target is the scroller itself covers scrollbar dragging without treating
     // layout-driven scroll events as user input.
-    if (event.target === event.currentTarget) unlockFromBottom()
-  }, [resetAfterContentInteraction, unlockFromBottom])
+    if (event.target === event.currentTarget) {
+      scrollbarDragRef.current = true
+      markDownwardIntent()
+      unlockFromBottom()
+    }
+  }, [markDownwardIntent, resetAfterContentInteraction, unlockFromBottom])
 
   const onPointerMove = useCallback((event: PointerEvent<HTMLDivElement>) => {
     const previousY = pointerGestureYRef.current
@@ -343,11 +388,66 @@ export function useVirtuosoBottomLock({ resetKey, resetPosition = 'end', itemCou
     // Moving a touch pointer down scrolls the content upward. Use the gesture
     // direction instead of scrollTop deltas, which also change during layout.
     if (Math.abs(event.clientY - previousY) > 1) resetAfterContentInteraction()
-    if (event.clientY > previousY + 1) unlockFromBottom()
-  }, [resetAfterContentInteraction, unlockFromBottom])
+    if (event.clientY > previousY + 1) {
+      pointerDownwardRef.current = false
+      readingAnchorTopRef.current = null
+      unlockFromBottom()
+    }
+    if (event.clientY < previousY - 1) {
+      pointerDownwardRef.current = true
+      markDownwardIntent()
+    }
+  }, [markDownwardIntent, resetAfterContentInteraction, unlockFromBottom])
+
+  const onTouchStart = useCallback((event: TouchEvent<HTMLDivElement>) => {
+    if (!isLayoutMeasurable()) return
+    const touch = event.touches[0]
+    if (!touch) return
+    touchGestureYRef.current = touch.clientY
+    touchDownwardRef.current = false
+    resetAfterContentInteraction()
+  }, [isLayoutMeasurable, resetAfterContentInteraction])
+
+  const onTouchMove = useCallback((event: TouchEvent<HTMLDivElement>) => {
+    const touch = event.touches[0]
+    const previousY = touchGestureYRef.current
+    if (!touch || previousY === null) return
+    touchGestureYRef.current = touch.clientY
+    const deltaY = touch.clientY - previousY
+    if (Math.abs(deltaY) <= 1) return
+    // Touch scrolling can suppress pointermove once the browser takes over the
+    // gesture. Track touch events directly so a downward finger drag (scrolling
+    // back through history) still releases bottom-follow before the next
+    // streaming update resets the viewport.
+    if (deltaY > 0) {
+      touchDownwardRef.current = false
+      readingAnchorTopRef.current = null
+      unlockFromBottom()
+    } else {
+      touchDownwardRef.current = true
+      markDownwardIntent()
+    }
+  }, [markDownwardIntent, unlockFromBottom])
+
+  const onTouchEnd = useCallback(() => {
+    touchGestureYRef.current = null
+    if (touchDownwardRef.current) {
+      // Momentum continues after the finger lifts; grant the same grace window
+      // as the pointer path so the reading anchor is not treated as a jump.
+      lastDownwardIntentAtRef.current = Date.now() + 500
+      touchDownwardRef.current = false
+    }
+  }, [])
 
   const onPointerEnd = useCallback(() => {
     pointerGestureYRef.current = null
+    scrollbarDragRef.current = false
+    if (pointerDownwardRef.current) {
+      // Touch momentum keeps scrolling after the finger leaves; give it a grace
+      // window so the reader-position guard does not mistake it for a layout jump.
+      lastDownwardIntentAtRef.current = Date.now() + 500
+      pointerDownwardRef.current = false
+    }
   }, [])
 
   const onAtBottomStateChange = useCallback((atBottom: boolean) => {
@@ -363,6 +463,7 @@ export function useVirtuosoBottomLock({ resetKey, resetPosition = 'end', itemCou
         return
       }
       lockedRef.current = true
+      readingAnchorTopRef.current = null
       setIsAwayFromBottom(false)
     } else {
       // A footer interaction can emit `false`, then another stale `true`, while
@@ -450,6 +551,7 @@ export function useVirtuosoBottomLock({ resetKey, resetPosition = 'end', itemCou
   useLayoutEffect(() => {
     resetAfterContentInteraction()
     afterContentRevealPendingRef.current = false
+    readingAnchorTopRef.current = null
     lockedRef.current = resetPositionRef.current === 'end'
     if (visibleRef.current) {
       visibilitySettlingRef.current = false
@@ -481,6 +583,10 @@ export function useVirtuosoBottomLock({ resetKey, resetPosition = 'end', itemCou
     onPointerMove,
     onPointerUp: onPointerEnd,
     onPointerCancel: onPointerEnd,
+    onTouchStart,
+    onTouchMove,
+    onTouchEnd,
+    onTouchCancel: onTouchEnd,
     onAtBottomStateChange,
     streamingRowRef,
     syncStreamingTailLayout,

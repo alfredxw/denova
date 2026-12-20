@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { AgentTimelineItem } from '@/lib/agent-ui'
-import { agentViewToRenderMessage, buildAgentMessageViews, shareAgentMessageViews } from './agent-message-view'
+import { agentViewStableKey, agentViewToRenderMessage, buildAgentMessageViews, shareAgentMessageViews } from './agent-message-view'
 
 describe('agentViewToRenderMessage', () => {
   it.each(['pending', 'answered', 'cancelled'])('restores %s tool approvals whose journal payload omits questions', (status) => {
@@ -49,6 +49,15 @@ describe('agentViewToRenderMessage', () => {
     output: JSON.stringify({ status: 'success', path: 'chapters/001.md' }),
     metadata: { run_id: 'run-a' },
   }]
+
+  it('keeps failed and succeeded compaction rows with the same record id distinct', () => {
+    const views = buildAgentMessageViews([
+      { id: 'compaction-1', kind: 'context_compaction', status: 'error', metadata: { created_at: '2026-12-20T09:52:40Z' }, data: { id: 'compaction-1', role: 'context_compaction', status: 'failed' } },
+      { id: 'compaction-1', kind: 'context_compaction', status: 'success', metadata: { created_at: '2026-12-20T09:53:39Z' }, data: { id: 'compaction-1', role: 'context_compaction', status: 'completed' } },
+    ])
+    expect(views).toHaveLength(2)
+    expect(agentViewStableKey(views[0])).not.toBe(agentViewStableKey(views[1]))
+  })
 
   it('reuses the converted message when a settled row remounts', () => {
     const [view] = buildAgentMessageViews(history)

@@ -180,8 +180,8 @@ function AgentChatConversationTabComponent({
 
   const synchronize = useCallback(async (onHistoryLoaded?: () => void) => {
     await Promise.all([chat.loadSessions(), chat.loadHistory(sessionId)])
-    onHistoryLoaded?.()
     await chat.resumeActiveChat(sessionId)
+    onHistoryLoaded?.()
   }, [chat.loadHistory, chat.loadSessions, chat.resumeActiveChat, sessionId])
 
   useEffect(() => {

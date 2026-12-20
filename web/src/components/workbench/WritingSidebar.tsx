@@ -45,6 +45,7 @@ interface WritingSidebarProps {
   manuscriptRenames?: { renames: readonly ManuscriptPathRename[]; nonce: number } | null
   onRequestBookSettingCreate: (item: { path: string; title: string }) => void
   onSetChapterConfirmed: (path: string, confirmed: boolean) => void | Promise<void>
+  onSetChaptersConfirmed?: (paths: string[], confirmed: boolean) => void | Promise<void>
   onSelectSearchResult: (result: WorkspaceSearchResult, query: string) => void
   onBeforeReplace: () => Promise<boolean>
   onChangeStructure: () => void
@@ -89,6 +90,7 @@ export const WritingSidebar = memo(function WritingSidebar({
   manuscriptRenames,
   onRequestBookSettingCreate,
   onSetChapterConfirmed,
+  onSetChaptersConfirmed,
   onSelectSearchResult,
   onBeforeReplace,
   onChangeStructure,
@@ -156,6 +158,7 @@ export const WritingSidebar = memo(function WritingSidebar({
             onChangeStructure={onChangeStructure}
             onRequestBookSettingCreate={onRequestBookSettingCreate}
             onSetChapterConfirmed={onSetChapterConfirmed}
+            onSetChaptersConfirmed={onSetChaptersConfirmed}
           />
         ) : (
           <div className="h-full min-h-0">

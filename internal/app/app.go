@@ -266,6 +266,23 @@ func New(ctx context.Context, cfg *config.Config) (_ *App, err error) {
 	}
 
 	projectRecord, err := app.projectRegistry.EnsureBook(workspace)
+	if err != nil && errors.Is(err, projectdomain.ErrArchived) {
+		fallback := app.projectRegistry.CurrentBookPath()
+		if fallback != "" && fallback != workspace {
+			slog.WarnContext(ctx, "[app] Configured workspace is archived; resuming current book", "workspace", workspace, "fallback", fallback)
+			workspace = fallback
+			cfg.Workspace = workspace
+			projectRecord, err = app.projectRegistry.EnsureBook(workspace)
+		}
+	}
+	if err != nil && errors.Is(err, projectdomain.ErrArchived) {
+		slog.WarnContext(ctx, "[app] Configured workspace is archived; starting without an open workspace", "workspace", workspace)
+		cfg.Workspace = ""
+		app.Automation().StartScheduler(ctx)
+		app.startResourceUpdates(ctx)
+		app.startSoftwareUpdates(ctx)
+		return app, nil
+	}
 	if err != nil {
 		app.Close()
 		return nil, err

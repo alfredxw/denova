@@ -10,6 +10,7 @@ import {
 import { BookOpen, ChevronDown, ChevronRight } from 'lucide-react'
 import { Virtuoso, type Components, type VirtuosoHandle } from 'react-virtuoso'
 import type { ChapterSummary } from '@/lib/api'
+import { ChapterBulkConfirmButton } from './ChapterBulkConfirmButton'
 import { ChapterOutlineItem } from './ChapterOutlineItem'
 import { OutlineFileActions, type OutlineFileMenuOperations } from './OutlineFileActions'
 
@@ -42,6 +43,7 @@ interface ChapterOutlineListProps {
   onScrollTopChange: (scrollTop: number) => void
   onSelectFile: (path: string) => void
   onSetChapterConfirmed: (path: string, confirmed: boolean) => void | Promise<void>
+  onSetChaptersConfirmed?: (paths: string[], confirmed: boolean) => void | Promise<void>
   onOpenInReference?: (path: string) => void
   onReferenceFile?: (path: string) => void
   onRevealFile?: (path: string) => void | Promise<void>
@@ -79,6 +81,7 @@ interface ChapterOutlineListContext {
   onToggleVolume: (key: string) => void
   onSelectFile: (path: string) => void
   onSetChapterConfirmed: (path: string, confirmed: boolean) => void | Promise<void>
+  onSetChaptersConfirmed?: (paths: string[], confirmed: boolean) => void | Promise<void>
   onOpenInReference?: (path: string) => void
   onReferenceFile?: (path: string) => void
   onRevealFile?: (path: string) => void | Promise<void>
@@ -119,6 +122,7 @@ export const ChapterOutlineList = forwardRef<ChapterOutlineListHandle, ChapterOu
   onScrollTopChange,
   onSelectFile,
   onSetChapterConfirmed,
+  onSetChaptersConfirmed,
   onOpenInReference,
   onReferenceFile,
   onRevealFile,
@@ -171,6 +175,7 @@ export const ChapterOutlineList = forwardRef<ChapterOutlineListHandle, ChapterOu
     onToggleVolume,
     onSelectFile,
     onSetChapterConfirmed,
+    onSetChaptersConfirmed,
     onOpenInReference,
     onReferenceFile,
     onRevealFile,
@@ -183,7 +188,7 @@ export const ChapterOutlineList = forwardRef<ChapterOutlineListHandle, ChapterOu
     onExportTxt,
     isSectionsStructure,
     fileOperations,
-  }), [chapterCountLabel, fileOperations, header, isSectionsStructure, onCreateChapterInVolume, onDeleteItem, onDeleteManuscriptItem, onExportTxt, onInsertAfter, onInsertBefore, onOpenInReference, onReferenceFile, onRenameItem, onRevealFile, onSelectFile, onSetChapterConfirmed, onToggleVolume, selectedFile])
+  }), [chapterCountLabel, fileOperations, header, isSectionsStructure, onCreateChapterInVolume, onDeleteItem, onDeleteManuscriptItem, onExportTxt, onInsertAfter, onInsertBefore, onOpenInReference, onReferenceFile, onRenameItem, onRevealFile, onSelectFile, onSetChapterConfirmed, onSetChaptersConfirmed, onToggleVolume, selectedFile])
 
   const handleScrollerRef = useCallback((element: HTMLElement | Window | null) => {
     scrollerRef.current = element instanceof HTMLElement ? element : null
@@ -244,7 +249,7 @@ function renderChapterOutlineRow(_index: number, row: ChapterOutlineRow, context
         >
           <button
             type="button"
-            className="nova-nav-item flex w-full items-center gap-2 border border-transparent bg-[var(--nova-surface)] px-2 py-1.5 pr-8 text-left"
+            className="nova-nav-item flex w-full items-center gap-2 border border-transparent bg-[var(--nova-surface)] px-2 py-1.5 pr-16 max-md:pr-24 text-left"
             aria-label={`${volume.label} ${countLabel}`}
             aria-expanded={expanded}
             onClick={() => context.onToggleVolume(volume.key)}
@@ -258,6 +263,14 @@ function renderChapterOutlineRow(_index: number, row: ChapterOutlineRow, context
             <span className="min-w-0 flex-1 truncate text-xs font-medium text-[var(--nova-text)]">{volume.label}</span>
             <span className="shrink-0 text-[11px] text-[var(--nova-text-faint)]">{countLabel}</span>
           </button>
+          {context.onSetChaptersConfirmed ? (
+            <ChapterBulkConfirmButton
+              chapters={volume.chapters}
+              scope="volume"
+              onSetChaptersConfirmed={context.onSetChaptersConfirmed}
+              className="absolute right-8 top-1/2 z-10 -translate-y-1/2 max-md:right-[52px]"
+            />
+          ) : null}
         </OutlineFileActions>
       </div>
     )

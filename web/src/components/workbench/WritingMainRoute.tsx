@@ -89,6 +89,7 @@ interface WritingMainRouteProps {
   onFeedbackCommentsChange: ChangeReviewProps['onFeedbackCommentsChange']
   onActivateTab: (tab: Tab) => void
   onCloseTab: (tab: Tab) => void
+  onCloseTabs?: (tabs: Tab[]) => void | Promise<void>
   onToggleTabPin: (tab: Tab) => void
   onMoveTab: (sourceKey: string, targetKey: string) => void
   onEditorFlushHandlerChange: (handler: EditorFlushHandler | null) => void
@@ -153,6 +154,7 @@ export function WritingMainRoute({
   onFeedbackCommentsChange,
   onActivateTab,
   onCloseTab,
+  onCloseTabs,
   onToggleTabPin,
   onMoveTab,
   onEditorFlushHandlerChange,
@@ -378,6 +380,7 @@ export function WritingMainRoute({
             actions={isMobile ? undefined : tabActions}
             onActivateTab={onActivateTab}
             onCloseTab={onCloseTab}
+            onCloseTabs={onCloseTabs}
             onTogglePin={onToggleTabPin}
             onMoveTab={onMoveTab}
             onOpenInReference={onOpenReferenceTarget ? openTabInReference : undefined}

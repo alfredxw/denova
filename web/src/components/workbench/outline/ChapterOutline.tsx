@@ -6,6 +6,7 @@ import type { FileNode } from '@/hooks/useWorkspace'
 import type { ChapterStructure, ChapterSummary, DocumentPreview, ManuscriptInsertInput, ManuscriptMutationResult, ManuscriptNode, ManuscriptPathRename } from '@/lib/api'
 import { BookSettingsShortcuts } from '@/components/workbench/BookSettingsShortcuts'
 import { flattenFileTree } from '@/components/workbench/workbench-utils'
+import { ChapterBulkConfirmButton } from './ChapterBulkConfirmButton'
 import {
   ChapterOutlineList,
   type ChapterOutlineListHandle,
@@ -55,6 +56,7 @@ interface ChapterOutlineProps {
   onChangeStructure?: () => void
   onRequestBookSettingCreate?: (item: { path: string; title: string }) => void
   onSetChapterConfirmed: (path: string, confirmed: boolean) => void | Promise<void>
+  onSetChaptersConfirmed?: (paths: string[], confirmed: boolean) => void | Promise<void>
 }
 
 const BOOK_SETTINGS_HEADER_PINNED_KEY = 'nova.outline.book-settings-header-pinned'
@@ -96,6 +98,7 @@ export function ChapterOutline({
   onChangeStructure,
   onRequestBookSettingCreate,
   onSetChapterConfirmed,
+  onSetChaptersConfirmed,
 }: ChapterOutlineProps) {
   const { t } = useTranslation()
   const [headerPinned, setHeaderPinned] = useState(readBookSettingsHeaderPinned)
@@ -168,6 +171,7 @@ export function ChapterOutline({
     onExportTxt,
     onRequestBookSettingCreate,
     onSetChapterConfirmed,
+    onSetChaptersConfirmed,
   })
   callbackRef.current = {
     onSelectFile,
@@ -184,6 +188,7 @@ export function ChapterOutline({
     onExportTxt,
     onRequestBookSettingCreate,
     onSetChapterConfirmed,
+    onSetChaptersConfirmed,
   }
 
   const listRef = useRef<ChapterOutlineListHandle>(null)
@@ -200,6 +205,9 @@ export function ChapterOutline({
 
   const handleSetChapterConfirmed = useCallback((path: string, confirmed: boolean) => {
     return callbackRef.current.onSetChapterConfirmed(path, confirmed)
+  }, [])
+  const handleSetChaptersConfirmed = useCallback((paths: string[], confirmed: boolean) => {
+    return callbackRef.current.onSetChaptersConfirmed?.(paths, confirmed) ?? Promise.resolve()
   }, [])
   const handleOpenInReference = useCallback((path: string) => {
     callbackRef.current.onOpenInReference?.(path)
@@ -484,6 +492,14 @@ export function ChapterOutline({
             <div className="flex items-center justify-between gap-2 px-1 text-[11px] font-medium text-[var(--nova-text-faint)]">
               <span className="shrink-0">{t('bookStructure.manuscript')}</span>
               <div className="flex items-center gap-1">
+                {onSetChaptersConfirmed ? (
+                  <ChapterBulkConfirmButton
+                    chapters={chapters}
+                    scope="book"
+                    onSetChaptersConfirmed={handleSetChaptersConfirmed}
+                    className="mr-0.5"
+                  />
+                ) : null}
                 {containers.length > 0 ? (
                   <TooltipIconButton
                     label={t(allVolumesCollapsed ? 'common.expandAll' : 'common.collapseAll')}
@@ -526,6 +542,7 @@ export function ChapterOutline({
         onScrollTopChange={handleScrollTopChange}
         onSelectFile={handleSelectFileFromPanel}
         onSetChapterConfirmed={handleSetChapterConfirmed}
+        onSetChaptersConfirmed={onSetChaptersConfirmed ? handleSetChaptersConfirmed : undefined}
         onOpenInReference={stableOpenInReference}
         onReferenceFile={stableReferenceFile}
         onRevealFile={stableRevealFile}

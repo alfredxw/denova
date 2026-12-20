@@ -91,18 +91,18 @@ export const ChapterOutlineItem = memo(function ChapterOutlineItem({
         data-chapter-path={chapter.path}
       >
         <button type="button" className="w-full px-3 py-2 text-left" onClick={handleSelect}>
-          <div className="flex w-full min-w-0 items-center gap-2 pr-6 text-left">
+          <div className="flex w-full min-w-0 items-center gap-2 pr-14 max-md:pr-24 text-left">
             <BookOpen className={`h-3.5 w-3.5 shrink-0 ${active ? 'text-[var(--nova-text)]' : 'text-[var(--nova-text-muted)]'}`} />
             <span className="min-w-0 flex-1 truncate text-xs font-medium">{chapter.display_title}</span>
           </div>
-          <div className="mt-1 flex items-center justify-between gap-2 overflow-hidden pr-6 text-[11px] text-[var(--nova-text-faint)]">
+          <div className="mt-1 flex min-w-0 items-center justify-between gap-2 max-md:pr-24 text-[11px] text-[var(--nova-text-faint)]">
             <span className="min-w-0 truncate">{t('common.words', { count: formatNumber(chapter.words) })}</span>
             <span className="shrink-0 whitespace-nowrap rounded border border-[var(--nova-border)] bg-[var(--nova-surface-2)] px-1.5 text-[var(--nova-text-muted)]">{t(chapter.words === 0 ? 'bookStructure.status.empty' : chapter.confirmed ? 'bookStructure.status.confirmed' : 'bookStructure.status.draft')}</span>
           </div>
         </button>
         <button
           type="button"
-          className={`absolute bottom-1.5 right-1.5 inline-flex h-5 w-5 items-center justify-center rounded-[var(--nova-radius)] text-[var(--nova-text-faint)] hover:bg-[var(--nova-surface-2)] hover:text-[var(--nova-text)] disabled:cursor-not-allowed disabled:opacity-40 ${saving ? 'opacity-70' : ''}`}
+          className={`absolute right-8 top-1 max-md:right-[52px] inline-flex h-6 w-6 items-center justify-center rounded-[var(--nova-radius)] text-[var(--nova-text-faint)] hover:bg-[var(--nova-surface-2)] hover:text-[var(--nova-text)] disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--nova-ring)] ${saving ? 'opacity-70' : ''}`}
           disabled={chapter.words === 0}
           aria-label={toggleTitle}
           aria-busy={saving}

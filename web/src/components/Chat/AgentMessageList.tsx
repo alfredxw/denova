@@ -21,7 +21,7 @@ import { VIRTUOSO_BOTTOM_THRESHOLD, useVirtuosoBottomLock } from './useVirtuosoB
 import { ScrollToBottomButton } from './ScrollToBottomButton'
 import { StableAfterContentBoundary } from './StableAfterContentBoundary'
 import { AgentChatListRow, chatListItemNavigationAnchor, type AgentChatListItem } from './AgentChatListRow'
-import { buildAgentChatListItems } from './agent-chat-list-items'
+import { buildAgentChatListItems, tailItemReservesStreamingSpace } from './agent-chat-list-items'
 import { scheduleChatRowBottomAnchor, scheduleResolvedChatRowBottomAnchor } from './chat-row-bottom-anchor'
 import { Button } from '@/components/ui/button'
 import { cn } from '@/lib/utils'
@@ -208,6 +208,10 @@ function MessageListContent({ projectId, attachmentScope, messages, projection, 
   // still open. Its reveal must not drag the reader to the bottom of the panel.
   const revealAfterContent = Boolean(afterContent) && afterContentScroll === 'reveal-heading'
   const tailFollowActive = (isStreaming || isExecutionActive) && !revealAfterContent
+  // A compaction card is a fixed-height summary row, not a prose response that
+  // needs a two-thirds viewport runway. Keeping the runway here makes the list
+  // end in a large blank area while the card is the only live tail.
+  const reserveStreamingSpace = tailItemReservesStreamingSpace(listItems)
   const firstItemIndex = usePrependStableFirstItemIndex(listItems, scrollResetKey)
   const initialPositionKey = scrollResetKey || 'default'
   const hasInitialContent = views.length > 0 || isStreaming || Boolean(activityContent)
@@ -222,6 +226,7 @@ function MessageListContent({ projectId, attachmentScope, messages, projection, 
     resetPosition: initialPosition,
     itemCount: listItems.length,
     autoFollowEnabled: tailFollowActive,
+    reserveStreamingSpace,
     revealAfterContent,
     visible,
     bottomInsetPx: bottomPaddingPx,
@@ -469,6 +474,10 @@ function MessageListContent({ projectId, attachmentScope, messages, projection, 
         onPointerMove={scrollLock.onPointerMove}
         onPointerUp={scrollLock.onPointerUp}
         onPointerCancel={scrollLock.onPointerCancel}
+        onTouchStart={scrollLock.onTouchStart}
+        onTouchMove={scrollLock.onTouchMove}
+        onTouchEnd={scrollLock.onTouchEnd}
+        onTouchCancel={scrollLock.onTouchCancel}
         atBottomStateChange={scrollLock.onAtBottomStateChange}
         atBottomThreshold={VIRTUOSO_BOTTOM_THRESHOLD}
         totalListHeightChanged={tailFollowActive ? scrollLock.syncStreamingTailLayout : scrollLock.syncIdleBottomLayout}

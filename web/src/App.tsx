@@ -8,7 +8,7 @@ import { applyFontSettings, fontSettingsFromEffective } from '@/features/setting
 import { SoftwareUpdateMonitor } from '@/features/updates/SoftwareUpdateMonitor'
 import { AnalyticsNotice } from '@/features/analytics/AnalyticsPreferences'
 import { useAnalyticsActivity } from '@/features/analytics/use-analytics-activity'
-import { deleteBookChapter, getProjectLoreItems, importCharacterCard, insertBookChapter, previewCharacterCard, setProjectChapterConfirmed, switchWorkspace, type CharacterCardImportResult, type CharacterCardPreview, type ImportDuplicatePreview, type ImportDuplicateReviewEntry, type LoreItem, type ManuscriptInsertInput, type ManuscriptMutationResult, type ManuscriptRenumberPreview, type WorkspaceSearchResult } from '@/lib/api'
+import { deleteBookChapter, getProjectLoreItems, importCharacterCard, insertBookChapter, previewCharacterCard, setProjectChapterConfirmed, setProjectChaptersConfirmed, switchWorkspace, type CharacterCardImportResult, type CharacterCardPreview, type ImportDuplicatePreview, type ImportDuplicateReviewEntry, type LoreItem, type ManuscriptInsertInput, type ManuscriptMutationResult, type ManuscriptRenumberPreview, type WorkspaceSearchResult } from '@/lib/api'
 import { APIError, withErrorLogID } from '@/lib/api-client'
 import { useWorkspace } from '@/hooks/useWorkspace'
 import { useWritingComposerContext } from '@/hooks/useWritingComposerContext'
@@ -839,6 +839,26 @@ function App() {
     await handleActivateTab(fallback)
   }, [activeTabKey, clearSelectedFile, flushEditorDraft, handleActivateTab, openTabs])
 
+  const handleCloseTabs = useCallback(async (targets: Tab[]) => {
+    if (targets.length === 0) return
+    const targetKeys = new Set(targets.map(tabKey))
+    const activeTab = activeTabKey ? openTabs.find((tab) => tabKey(tab) === activeTabKey) : undefined
+    const closesActive = Boolean(activeTabKey && targetKeys.has(activeTabKey))
+    if (closesActive && activeTab && activeTab.kind !== 'subagent' && !(await flushEditorDraft())) return
+    const next = openTabs.filter((tab) => !targetKeys.has(tabKey(tab)))
+    if (next.length === openTabs.length) return
+    setOpenTabs(next)
+    if (!closesActive) return
+    if (next.length === 0) {
+      setActiveTabKey(null)
+      clearSelectedFile()
+      return
+    }
+    const activeIndex = openTabs.findIndex((tab) => tabKey(tab) === activeTabKey)
+    const fallback = next[Math.min(activeIndex, next.length - 1)] ?? next[0]
+    await handleActivateTab(fallback)
+  }, [activeTabKey, clearSelectedFile, flushEditorDraft, handleActivateTab, openTabs])
+
   const handleOpenWritingSubAgentSession = useCallback(async (target: AgentSubAgentSessionTarget) => {
     if (target.parentSessionId !== writingAgentConversation.sessionId) return
     if (activeTabKey !== WRITING_SUBAGENT_TAB_KEY && !(await flushEditorDraft())) return
@@ -909,6 +929,12 @@ function App() {
   const handleSetChapterConfirmed = useCallback(async (path: string, confirmed: boolean) => {
     if (!projectId) return
     await setProjectChapterConfirmed(projectId, path, confirmed)
+    await refreshSummary({ showLoading: false, clearOnError: false })
+  }, [projectId, refreshSummary])
+
+  const handleSetChaptersConfirmed = useCallback(async (paths: string[], confirmed: boolean) => {
+    if (!projectId || paths.length === 0) return
+    await setProjectChaptersConfirmed(projectId, paths, confirmed)
     await refreshSummary({ showLoading: false, clearOnError: false })
   }, [projectId, refreshSummary])
 
@@ -1053,6 +1079,7 @@ function App() {
         onSelectSearchResult={handleSelectSearchResult}
         onSelectFile={handleSelectFile}
         onSetChapterConfirmed={handleSetChapterConfirmed}
+        onSetChaptersConfirmed={handleSetChaptersConfirmed}
         onReferenceFile={addReference}
         onCreateItem={handleCreateItem}
         onDeleteItem={handleDeleteItem}
@@ -1066,6 +1093,7 @@ function App() {
         onRefreshWorkspace={refresh}
         onActivateTab={handleActivateTab}
         onCloseTab={handleCloseTab}
+        onCloseTabs={handleCloseTabs}
         onToggleTabPin={handleToggleTabPin}
         onMoveTab={handleMoveTab}
         onOpenLoreTab={handleOpenLoreTab}
