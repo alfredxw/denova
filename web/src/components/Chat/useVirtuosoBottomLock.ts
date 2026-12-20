@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type PointerEvent, type UIEvent, type WheelEvent } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type PointerEvent, type TouchEvent, type UIEvent, type WheelEvent } from 'react'
 import { useReducedMotionConfig } from 'motion/react'
 import type { VirtuosoHandle } from 'react-virtuoso'
 import { DEFAULT_BOTTOM_THRESHOLD, isElementNearBottom, UPWARD_SCROLL_KEYS } from '@/lib/bottom-scroll-controller'
@@ -45,6 +45,8 @@ export function useVirtuosoBottomLock({
   const lastDownwardIntentAtRef = useRef(0)
   const scrollbarDragRef = useRef(false)
   const pointerDownwardRef = useRef(false)
+  const touchGestureYRef = useRef<number | null>(null)
+  const touchDownwardRef = useRef(false)
   const afterContentAnchorRef = useRef<{ kind: 'bottom' } | { kind: 'position'; scrollTop: number } | null>(null)
   const pointerYRef = useRef<number | null>(null)
   const autoFollowRef = useRef(autoFollowEnabled)
@@ -80,6 +82,8 @@ export function useVirtuosoBottomLock({
     readingAnchorTopRef.current = null
     updateAway()
   }, [updateAway])
+
+  const resetAfterContentInteraction = useCallback(() => { afterContentAnchorRef.current = null }, [])
 
   const markDownwardIntent = useCallback(() => {
     lastDownwardIntentAtRef.current = Date.now()
@@ -225,6 +229,47 @@ export function useVirtuosoBottomLock({
       markDownwardIntent()
     }
   }, [markDownwardIntent, unlockByUser])
+
+  const onTouchStart = useCallback((event: TouchEvent<HTMLDivElement>) => {
+    if (!visibleRef.current) return
+    const touch = event.touches[0]
+    if (!touch) return
+    touchGestureYRef.current = touch.clientY
+    touchDownwardRef.current = false
+    resetAfterContentInteraction()
+  }, [resetAfterContentInteraction])
+
+  const onTouchMove = useCallback((event: TouchEvent<HTMLDivElement>) => {
+    const touch = event.touches[0]
+    const previousY = touchGestureYRef.current
+    if (!touch || previousY === null) return
+    touchGestureYRef.current = touch.clientY
+    const deltaY = touch.clientY - previousY
+    if (Math.abs(deltaY) <= 1) return
+    // Touch scrolling can suppress pointermove once the browser takes over the
+    // gesture. Track touch events directly so a downward finger drag (scrolling
+    // back through history) still releases bottom-follow before the next
+    // streaming update resets the viewport.
+    if (deltaY > 0) {
+      touchDownwardRef.current = false
+      readingAnchorTopRef.current = null
+      unlockByUser()
+    } else {
+      touchDownwardRef.current = true
+      markDownwardIntent()
+    }
+  }, [markDownwardIntent, unlockByUser])
+
+  const onTouchEnd = useCallback(() => {
+    touchGestureYRef.current = null
+    if (touchDownwardRef.current) {
+      // Momentum continues after the finger lifts; grant the same grace window
+      // as the pointer path so the reading anchor is not treated as a jump.
+      lastDownwardIntentAtRef.current = Date.now() + 500
+      touchDownwardRef.current = false
+    }
+  }, [])
+
   const onPointerEnd = useCallback(() => {
     pointerYRef.current = null
     scrollbarDragRef.current = false
@@ -271,7 +316,6 @@ export function useVirtuosoBottomLock({
   }, [getScroller])
 
   const releaseBottomLock = useCallback(() => { lockedRef.current = false; followIdleBottomRef.current = false; pausedForAfterContentRef.current = false }, [])
-  const resetAfterContentInteraction = useCallback(() => { afterContentAnchorRef.current = null }, [])
 
   const restoreAfterContentScrollPosition = useCallback(() => {
     const el = getScroller()
@@ -353,7 +397,8 @@ export function useVirtuosoBottomLock({
 
   return {
     virtuosoRef, scrollerRef, onScroll, onWheel, onKeyDown, onPointerDown, onPointerMove,
-    onPointerUp: onPointerEnd, onPointerCancel: onPointerEnd, onAtBottomStateChange,
+    onPointerUp: onPointerEnd, onPointerCancel: onPointerEnd,
+    onTouchStart, onTouchMove, onTouchEnd, onTouchCancel: onTouchEnd, onAtBottomStateChange,
     syncStreamingTailLayout, syncIdleBottomLayout, isAwayFromBottom, scrollToBottom,
     beginAfterContentInteraction, releaseBottomLock, resetAfterContentInteraction,
     restoreAfterContentScrollPosition, scrollElementBottomIntoView, scrollToIndex,
