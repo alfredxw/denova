@@ -1,5 +1,5 @@
-import { type ReactNode, useEffect, useState } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { type ReactNode, useEffect, useRef, useState } from 'react'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { QRCodeSVG } from 'qrcode.react'
 import { useTranslation } from 'react-i18next'
 import { InlineErrorNotice } from '@/components/common/inline-error-notice'
@@ -9,19 +9,58 @@ import { Button } from '@/components/ui/button'
 import { Field, FieldDescription, FieldError, FieldGroup, FieldLabel } from '@/components/ui/field'
 import { Input } from '@/components/ui/input'
 import { APIError } from '@/lib/api-client/client'
-import { createConnectionLink, logoutRemoteAccess, remoteAccessQuery } from './api'
+import { abortRemoteAccessProbe, createConnectionLink, logoutRemoteAccess, remoteAccessQuery } from './api'
 
-const isUnauthorized = (e: unknown) => e instanceof APIError && e.status === 401
+const isUnauthorized = (e: unknown): e is APIError => e instanceof APIError && e.status === 401
 
 export function RemoteAccessGate({ children }: { children: ReactNode }) {
-  const { t } = useTranslation(), auth = useQuery(remoteAccessQuery), { refetch } = auth
+  const { t } = useTranslation()
+  const client = useQueryClient()
+  const auth = useQuery(remoteAccessQuery)
+  const { refetch } = auth
+  const [hasAuthenticated, setHasAuthenticated] = useState(false)
+  const fetchingRef = useRef(auth.isFetching)
+  fetchingRef.current = auth.isFetching
+
+  if (auth.data?.authenticated && !hasAuthenticated) setHasAuthenticated(true)
+
   useEffect(() => {
-    if (!auth.isError || isUnauthorized(auth.error)) return
-    const reconnect = () => { if (document.visibilityState === 'visible') void refetch() }
-    const targets: Array<[EventTarget, string]> = [[document, 'visibilitychange'], [window, 'pageshow'], [window, 'online']]
-    targets.forEach(([target, ev]) => target.addEventListener(ev, reconnect))
-    return () => targets.forEach(([target, ev]) => target.removeEventListener(ev, reconnect))
-  }, [auth.error, auth.isError, refetch])
+    if (hasAuthenticated) return
+    const shouldWatch = auth.isPending || (auth.isError && !isUnauthorized(auth.error))
+    if (!shouldWatch) return
+    let wasHidden = document.visibilityState === 'hidden'
+    const restartProbe = (abortInFlight: boolean) => {
+      if (document.visibilityState !== 'visible') return
+      if (abortInFlight && fetchingRef.current) {
+        abortRemoteAccessProbe()
+        void Promise.all([
+          client.cancelQueries({ queryKey: remoteAccessQuery.queryKey }),
+          client.cancelQueries({ queryKey: ['remote-access-status'] }),
+        ]).then(() => refetch())
+        return
+      }
+      void refetch()
+    }
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        wasHidden = true
+        return
+      }
+      const resumedFromBackground = wasHidden
+      wasHidden = false
+      restartProbe(resumedFromBackground)
+    }
+    const onOnline = () => restartProbe(true)
+    const onPageShow = () => restartProbe(true)
+    document.addEventListener('visibilitychange', onVisibility)
+    window.addEventListener('pageshow', onPageShow)
+    window.addEventListener('online', onOnline)
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility)
+      window.removeEventListener('pageshow', onPageShow)
+      window.removeEventListener('online', onOnline)
+    }
+  }, [auth.error, auth.isError, auth.isPending, client, hasAuthenticated, refetch])
   useEffect(() => {
     const connectFromLink = () => { if (new URLSearchParams(window.location.hash.slice(1)).has('pair')) void refetch() }
     window.addEventListener('hashchange', connectFromLink); connectFromLink()
@@ -29,6 +68,16 @@ export function RemoteAccessGate({ children }: { children: ReactNode }) {
   }, [refetch])
   useEffect(() => { try { window.sessionStorage.removeItem('nova.remoteAccess.credentials') } catch { /* Storage may be unavailable. */ } }, [])
 
+  // Keep the mounted workbench alive on mid-session 401s so unsaved editor/chat drafts survive re-authentication.
+  if (hasAuthenticated) {
+    const needsReauth = auth.data?.authenticated === false || isUnauthorized(auth.error)
+    return (
+      <>
+        {children}
+        {needsReauth && <RemoteAccessLogin key={auth.error?.message} mode="dialog" initialError={isUnauthorized(auth.error) ? auth.error.message : undefined} />}
+      </>
+    )
+  }
   if (auth.data?.authenticated) return children
   if (auth.isPending) return <LoadingState data-nova-app-shell="true" label={t('remoteAccess.connecting')} />
   if (auth.error && !isUnauthorized(auth.error)) {

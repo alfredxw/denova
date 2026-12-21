@@ -103,7 +103,7 @@ export const createAutomation = (d: AutomationTaskDefinition) => sendJSON<Automa
   model_profile_id: d.model_profile_id, schedule: d.schedule, triggers: d.triggers, session_strategy: d.session_strategy,
 } satisfies AutomationTaskDefinition)
 export const getAutomationInbox = async (target: AutomationExecutionTarget) => (await requestJSON<{ items: AutomationInboxItem[] }>(`/api/automations/inbox?${automationProjectQuery(target)}`)).items || []
-export const checkAutomation = async (id: string) => (await sendJSON<{ items: AutomationInboxItem[] }>(`/api/automations/${encodeURIComponent(id)}/check`, 'POST')).items || []
+export const checkAutomation = async (id: string) => (await sendJSON<{ items: AutomationInboxItem[] }>(`/api/automations/${encodeURIComponent(id)}/check`, 'POST', undefined, { timeoutMs: 0 })).items || []
 export const dismissAutomationInboxItem = (id: string) => sendJSON<AutomationInboxItem>(`/api/automations/inbox/${encodeURIComponent(id)}/dismiss`, 'POST')
 export const markAutomationInboxItemRead = (id: string) => sendJSON<AutomationInboxItem>(`/api/automations/inbox/${encodeURIComponent(id)}/read`, 'POST')
 export const updateAutomation = (id: string, task: AutomationTaskUpdate) => sendJSON<AutomationTask>(`/api/automations/${encodeURIComponent(id)}`, 'PATCH', task)

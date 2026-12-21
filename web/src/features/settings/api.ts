@@ -31,7 +31,8 @@ const settingsSaveFiles = (err: unknown): SettingsFileResult[] | null => {
   const files = err.details?.files
   return Array.isArray(files) && files.length && files.every(f => f && typeof f.path === 'string' && (f.status === 'saved' || f.status === 'failed') && (f.code === undefined || typeof f.code === 'string')) ? files : null
 }
-const postJSON = <T>(path: string, body: unknown, signal?: AbortSignal): Promise<T> => requestJSON(path, { method: 'POST', headers: jsonHeaders, body: JSON.stringify(body), signal })
+const postJSON = <T>(path: string, body: unknown, signal?: AbortSignal, timeoutMs?: number): Promise<T> =>
+  requestJSON(path, { method: 'POST', headers: jsonHeaders, body: JSON.stringify(body), signal, timeoutMs })
 
 export const fetchSettingsTarget = (target: SettingsTarget): Promise<LayeredSettings> => queryClient.fetchQuery(settingsQueryOptions(target))
 export const fetchSettings = () => fetchSettingsTarget(GLOBAL_SETTINGS_TARGET)
@@ -80,10 +81,10 @@ export async function revokeAgentApprovalRule(id: string): Promise<LayeredSettin
   primeSettingsQuery(settingsQueryKeys.global(), snapshot, true); return snapshot
 }
 
-export const testWebSearch = (settings: WebAccessSettings, query: string, signal: AbortSignal) => postJSON<WebSearchTestResult>('/api/settings/web-search/test', { settings, query }, signal)
-export const checkForUpdate = (): Promise<UpdateCheckResult> => requestJSON('/api/update/check')
+export const testWebSearch = (settings: WebAccessSettings, query: string, signal: AbortSignal) => postJSON<WebSearchTestResult>('/api/settings/web-search/test', { settings, query }, signal, 60_000)
+export const checkForUpdate = (): Promise<UpdateCheckResult> => requestJSON('/api/update/check', { timeoutMs: 60_000 })
 export const getUpdateNotes = (range: UpdateNotesRange, signal?: AbortSignal): Promise<UpdateNotesResult> =>
-  requestJSON(`/api/update/notes?${new URLSearchParams({ to: range.toVersion, ...(range.fromVersion ? { from: range.fromVersion } : {}) })}`, { signal })
+  requestJSON(`/api/update/notes?${new URLSearchParams({ to: range.toVersion, ...(range.fromVersion ? { from: range.fromVersion } : {}) })}`, { signal, timeoutMs: 60_000 })
 export async function installUpdateStream(signal?: AbortSignal): Promise<ReadableStream<SSEEvent>> {
   const res = await fetchAPI('/api/update/install/stream', { method: 'POST', signal })
   if (!res.ok) throw new Error(await readErrorMessage(res))
@@ -92,10 +93,10 @@ export async function installUpdateStream(signal?: AbortSignal): Promise<Readabl
 }
 export const applyUpdate = (when: 'now' | 'when_idle' | 'cancel' = 'now') => postJSON<UpdateApplyResult>('/api/update/apply', { when })
 export const fetchModelCatalog = (signal?: AbortSignal): Promise<ModelCatalog> => requestJSON('/api/models/catalog', { signal })
-export const discoverModels = (endpoint: ModelEndpointSettings, profile: ModelProfileSettings, signal?: AbortSignal) => postJSON<ModelDiscoveryResult>('/api/models/discover', { endpoint, profile }, signal)
-export const pingModelProfile = (endpoint: ModelEndpointSettings, profile: ModelProfileSettings, signal?: AbortSignal) => postJSON<ModelPingResult>('/api/models/ping', { endpoint, profile }, signal)
-export const pingImageProfile = (endpoint: ImageAPIEndpointSettings, profile: ImageAPIProfileSettings, signal?: AbortSignal) => postJSON<ImagePingResult>('/api/images/ping', { endpoint, profile }, signal)
-export const uploadUpdate = (file: File): Promise<UpdateInstallResult> => { const body = new FormData(); body.append('file', file); return requestJSON('/api/update/upload', { method: 'POST', body }) }
-export const discoverComfyUIWorkflows = (endpoint: ImageAPIEndpointSettings, profile: ImageAPIProfileSettings, signal?: AbortSignal) => postJSON<ComfyUIWorkflowCatalog>('/api/images/comfyui/workflows/discover', { endpoint, profile }, signal)
-export const loadComfyUIWorkflow = (endpoint: ImageAPIEndpointSettings, profile: ImageAPIProfileSettings, path: string, signal?: AbortSignal) => postJSON<ComfyUIWorkflowSnapshot>('/api/images/comfyui/workflows/load', { endpoint, profile, path }, signal)
+export const discoverModels = (endpoint: ModelEndpointSettings, profile: ModelProfileSettings, signal?: AbortSignal) => postJSON<ModelDiscoveryResult>('/api/models/discover', { endpoint, profile }, signal, 60_000)
+export const pingModelProfile = (endpoint: ModelEndpointSettings, profile: ModelProfileSettings, signal?: AbortSignal) => postJSON<ModelPingResult>('/api/models/ping', { endpoint, profile }, signal, 60_000)
+export const pingImageProfile = (endpoint: ImageAPIEndpointSettings, profile: ImageAPIProfileSettings, signal?: AbortSignal) => postJSON<ImagePingResult>('/api/images/ping', { endpoint, profile }, signal, 60_000)
+export const uploadUpdate = (file: File): Promise<UpdateInstallResult> => { const body = new FormData(); body.append('file', file); return requestJSON('/api/update/upload', { method: 'POST', body, timeoutMs: 0 }) }
+export const discoverComfyUIWorkflows = (endpoint: ImageAPIEndpointSettings, profile: ImageAPIProfileSettings, signal?: AbortSignal) => postJSON<ComfyUIWorkflowCatalog>('/api/images/comfyui/workflows/discover', { endpoint, profile }, signal, 60_000)
+export const loadComfyUIWorkflow = (endpoint: ImageAPIEndpointSettings, profile: ImageAPIProfileSettings, path: string, signal?: AbortSignal) => postJSON<ComfyUIWorkflowSnapshot>('/api/images/comfyui/workflows/load', { endpoint, profile, path }, signal, 60_000)
 export const getUpdateStatus = (signal?: AbortSignal): Promise<UpdateStatus> => desktopBridge() ? desktopBridge()!.updates.status() : requestJSON('/api/update/status', { signal, cache: 'no-store' })

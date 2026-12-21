@@ -117,7 +117,7 @@ function PluginContentTransfer({ projectId, pluginId }: { projectId: string; plu
         <Button variant="outline" size="sm" disabled={busy} onClick={() => input.current?.click()}>{t('platform.plugins.importContent')}</Button>
         <input ref={input} type="file" accept=".zip,application/zip" className="hidden" aria-label={t('platform.plugins.importContent')} onChange={(e) => {
           const file = e.target.files?.[0]; e.target.value = ''
-          if (file) void perform(async () => { await requestJSON(endpoint, { method: 'POST', headers: { 'Content-Type': 'application/zip' }, body: file }); setImported(true) })
+          if (file) void perform(async () => { await requestJSON(endpoint, { method: 'POST', headers: { 'Content-Type': 'application/zip' }, body: file, timeoutMs: 120_000 }); setImported(true) })
         }} />
       </div>
       {imported && <p role="status">{t('platform.plugins.contentImported')}</p>}

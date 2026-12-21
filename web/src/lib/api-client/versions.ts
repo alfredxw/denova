@@ -28,7 +28,7 @@ export async function getVersionStatus(projectId: string): Promise<VersionStatus
 
 export const getVersions = (projectId: string, limit = 30) => listSnapshots(projectId, { limit })
 export const createVersion = (projectId: string, message = '') =>
-  sendJSON<VersionCommandResult>(projectAPIPath(projectId, 'snapshots'), 'POST', { message })
+  sendJSON<VersionCommandResult>(projectAPIPath(projectId, 'snapshots'), 'POST', { message }, { timeoutMs: 60_000 })
 
 export function getVersionDiff(
   projectId: string, id: string, path?: string, comparison: VersionDiffComparison = 'workspace',
@@ -51,8 +51,8 @@ const restorePayload = (paths?: string[], mode?: 'snapshot' | 'undo_turn') => {
 export const getVersionRestorePlan = (projectId: string, id: string, paths?: string[]) =>
   sendJSON<VersionRestorePlan>(projectAPIPath(projectId, `snapshots/${encodeURIComponent(id)}/restore-plan`), 'POST', restorePayload(paths), { headers: jsonHeaders })
 export const restoreVersion = (projectId: string, id: string, paths?: string[]) =>
-  sendJSON<VersionRestoreResult>(projectAPIPath(projectId, `snapshots/${encodeURIComponent(id)}/restore`), 'POST', restorePayload(paths), { headers: jsonHeaders })
+  sendJSON<VersionRestoreResult>(projectAPIPath(projectId, `snapshots/${encodeURIComponent(id)}/restore`), 'POST', restorePayload(paths), { headers: jsonHeaders, timeoutMs: 60_000 })
 export const undoTurnSnapshot = (projectId: string, id: string, paths?: string[]) =>
-  sendJSON<VersionRestoreResult>(projectAPIPath(projectId, `snapshots/${encodeURIComponent(id)}/restore`), 'POST', restorePayload(paths, 'undo_turn'), { headers: jsonHeaders })
+  sendJSON<VersionRestoreResult>(projectAPIPath(projectId, `snapshots/${encodeURIComponent(id)}/restore`), 'POST', restorePayload(paths, 'undo_turn'), { headers: jsonHeaders, timeoutMs: 60_000 })
 export const dismissSnapshot = async (projectId: string, id: string): Promise<VersionEntry> =>
   (await requestJSON<{ snapshot: VersionEntry }>(projectAPIPath(projectId, `snapshots/${encodeURIComponent(id)}/dismiss`), { method: 'POST', headers: jsonHeaders })).snapshot

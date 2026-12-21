@@ -85,7 +85,7 @@ export const renameAgentChatSession = (projectId: string, sessionId: string, tit
 export const deleteAgentChatSession = (projectId: string, sessionId: string) =>
   jsonReq(projectAPIPath(projectId, 'agent-chat/sessions/delete'), 'POST', { session_id: sessionId })
 export const selectAgentChatProjectDirectory = (initialPath = ''): Promise<HostDirectorySelection> =>
-  window.denovaDesktop ? window.denovaDesktop.chooseDirectory(initialPath) : jsonReq<HostDirectorySelection>('/api/host/dialogs/directory', 'POST', { initial_path: initialPath })
+  window.denovaDesktop ? window.denovaDesktop.chooseDirectory(initialPath) : requestJSON<HostDirectorySelection>('/api/host/dialogs/directory', { method: 'POST', headers: jsonHeaders, body: JSON.stringify({ initial_path: initialPath }), timeoutMs: 0 })
 export const addAgentChatProject = (path: string) => jsonReq<AgentChatProject>('/api/agent-chat/projects', 'POST', { path })
 export const renameAgentChatProject = (projectId: string, name: string) => jsonReq<AgentChatProject>(`/api/agent-chat/projects/${encodeURIComponent(projectId)}`, 'PATCH', { name })
 export const relinkAgentChatProject = (projectId: string, path: string) => jsonReq<AgentChatProject>(`/api/agent-chat/projects/${encodeURIComponent(projectId)}`, 'PATCH', { path })

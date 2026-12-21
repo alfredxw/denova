@@ -24,13 +24,13 @@ export const getLoreCategories = (projectId: string) => requestJSON<LoreCategory
 export const mutateLoreCategory = (projectId: string, input: LoreCategoryMutation) =>
   sendJSON<LoreCategory[]>(lorePath(projectId, 'categories'), 'POST', input)
 export const previewLoreClassification = (projectId: string, input: LoreClassificationPreviewRequest = {}) =>
-  sendJSON<LoreClassificationPreview>(lorePath(projectId, 'classification/preview'), 'POST', input)
+  sendJSON<LoreClassificationPreview>(lorePath(projectId, 'classification/preview'), 'POST', input, { timeoutMs: 0 })
 export const applyLoreClassification = (projectId: string, input: LoreClassificationApplyRequest) =>
-  sendJSON<LoreTypeApplyResult>(lorePath(projectId, 'classification/apply'), 'POST', input)
+  sendJSON<LoreTypeApplyResult>(lorePath(projectId, 'classification/apply'), 'POST', input, { timeoutMs: 0 })
 export const generateLoreItemImage = (projectId: string, id: string, input: LoreItemImageGenerateRequest = {}) =>
-  sendJSON<LoreItem>(lorePath(projectId, `items/${encodeURIComponent(id)}/image/generate`), 'POST', input)
+  sendJSON<LoreItem>(lorePath(projectId, `items/${encodeURIComponent(id)}/image/generate`), 'POST', input, { timeoutMs: 0 })
 export const generateLoreItemSpeech = (projectId: string, id: string, input: LoreItemSpeechGenerateRequest) =>
-  sendJSON<LoreItem>(lorePath(projectId, `items/${encodeURIComponent(id)}/speech/generate`), 'POST', input)
+  sendJSON<LoreItem>(lorePath(projectId, `items/${encodeURIComponent(id)}/speech/generate`), 'POST', input, { timeoutMs: 0 })
 export const getLoreAssets = (projectId: string) => requestJSON<LoreAsset[]>(lorePath(projectId, 'assets'))
 export const mutateLoreMaterial = (projectId: string, id: string, mutation: LoreMaterialMutation) =>
   sendJSON<LoreItem>(lorePath(projectId, `items/${encodeURIComponent(id)}/materials`), 'POST', mutation)
@@ -38,7 +38,7 @@ export const mutateLoreMaterial = (projectId: string, id: string, mutation: Lore
 export function uploadLoreItemMaterial(projectId: string, id: string, file: File): Promise<LoreItem> {
   const form = new FormData()
   form.append('file', file, file.name)
-  return requestJSON(lorePath(projectId, `items/${encodeURIComponent(id)}/materials/upload`), { method: 'POST', body: form })
+  return requestJSON(lorePath(projectId, `items/${encodeURIComponent(id)}/materials/upload`), { method: 'POST', body: form, timeoutMs: 60_000 })
 }
 
 /** Remote media bypasses the project file endpoint; URLs never become file paths. */

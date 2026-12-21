@@ -9,6 +9,7 @@ export { createSSEConnectionScope, isSSEStreamStaleError, parseSSEStream, SSE_HE
 export type { SSEStreamParseOptions }
 
 export const jsonHeaders = { 'Content-Type': 'application/json' }
+export const DEFAULT_REQUEST_TIMEOUT_MS = 15_000
 const REQUEST_ID_HEADER = 'X-Request-ID'
 const BACKEND_UNAVAILABLE_TOAST_ID = 'nova-backend-unavailable'
 const BACKEND_UNAVAILABLE_STATUS = new Set([502, 503, 504])
@@ -16,11 +17,16 @@ const NETWORK_ERR_FRAGMENTS = ['failed to fetch', 'networkerror', 'load failed',
 const TIMELINE_EVENT_TYPES = new Set<TimelineStreamEvent['event']>(['item.upsert', 'item.delta', 'item.complete', 'item.patch', 'item.retract', 'turn.event', 'checkpoint.start', 'checkpoint.commit', 'turn.done'])
 
 let backendCheck: AbortController | undefined, backendCheckTimer: ReturnType<typeof setTimeout> | undefined, backendUnavailableShown = false
-if (typeof document !== 'undefined') document.addEventListener('visibilitychange', clearBackendUnavailable)
+if (typeof document !== 'undefined') document.addEventListener('visibilitychange', handleVisibilityChange)
+if (typeof window !== 'undefined') window.addEventListener('online', handleOnline)
 
 type APIRequestInit = RequestInit & { suppressBackendUnavailableToast?: boolean; timeoutMs?: number }
 const requestURL = (input: RequestInfo | URL) => (typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
 const isAbortError = (error: unknown) => error instanceof DOMException && error.name === 'AbortError'
+const isTimeoutError = (error: unknown) => error instanceof DOMException && error.name === 'TimeoutError'
+const requestOperation = (input: RequestInfo | URL, method?: string) => `${method || 'GET'} ${requestURL(input)?.split('?')[0] || ''}`
+const timeoutAPIError = (input: RequestInfo | URL, method?: string) =>
+  new APIError(i18next.t('inlineError.timeout'), { status: 408, code: 'client.timeout', details: { operation: requestOperation(input, method) } })
 
 /** HTTP/API domain failure with transport and machine-readable backend context intact. */
 export class APIError extends Error {
@@ -42,34 +48,64 @@ export async function fetchAPI(input: RequestInfo | URL, init?: APIRequestInit):
     if (res.status === 401 && local && res.headers.get('X-Denova-Auth') === 'required') handleRemoteAccessChallenge()
     return res
   } catch (error) {
+    if (isTimeoutError(error)) {
+      if (!suppressBackendUnavailableToast && isLocalAPIRequest(input)) notifyBackendUnavailable()
+      throw timeoutAPIError(input, requestInit.method)
+    }
     if (!suppressBackendUnavailableToast && isLocalAPIRequest(input) && !isAbortError(error) && (!(error instanceof Error) || NETWORK_ERR_FRAGMENTS.some((f) => error.message.toLowerCase().includes(f)))) notifyBackendUnavailable()
     if (isAbortError(error)) throw error
-    throw new APIError(i18next.t('inlineError.network'), { status: 0, code: 'client.network_error', details: { operation: `${requestInit.method || 'GET'} ${requestURL(input)?.split('?')[0] || ''}`, detail: error instanceof Error ? error.message : '' } })
+    throw new APIError(i18next.t('inlineError.network'), { status: 0, code: 'client.network_error', details: { operation: requestOperation(input, requestInit.method), detail: error instanceof Error ? error.message : '' } })
   }
 }
 
 export async function requestJSON<T>(url: string, init?: APIRequestInit): Promise<T> {
-  const { timeoutMs, ...requestInit } = init ?? {}
+  const { timeoutMs: explicitTimeout, ...requestInit } = init ?? {}
+  const timeoutMs = explicitTimeout === undefined ? DEFAULT_REQUEST_TIMEOUT_MS : explicitTimeout
   const controller = new AbortController()
-  const timer = timeoutMs ? setTimeout(() => controller.abort(new DOMException('Request timed out', 'TimeoutError')), timeoutMs) : undefined
-  const signal = timeoutMs ? AbortSignal.any([controller.signal, ...(requestInit.signal ? [requestInit.signal] : [])]) : requestInit.signal
+  let timedOut = false
+  const timer = timeoutMs > 0 ? setTimeout(() => { timedOut = true; controller.abort(new DOMException('Request timed out', 'TimeoutError')) }, timeoutMs) : undefined
+  const signal = timeoutMs > 0
+    ? (requestInit.signal ? AbortSignal.any([controller.signal, requestInit.signal]) : controller.signal)
+    : requestInit.signal
   try {
-    const res = await fetchAPI(url, { ...requestInit, signal }), data = await parseResponseBody(res)
+    const res = await fetchAPI(url, { ...requestInit, signal })
+    const data = await parseResponseBody(res, requestInit.method, url)
     if (!res.ok) throw apiErrorFromPayload(res.status, data, res.headers.get(REQUEST_ID_HEADER))
     return data as T
+  } catch (error) {
+    if (timedOut && !requestInit.signal?.aborted && !(error instanceof APIError && error.code === 'client.timeout')) {
+      if (!requestInit.suppressBackendUnavailableToast && isLocalAPIRequest(url)) notifyBackendUnavailable()
+      throw timeoutAPIError(url, requestInit.method)
+    }
+    throw error
   } finally { if (timer !== undefined) clearTimeout(timer) }
 }
 
 export const sendJSON = <T,>(url: string, method: 'POST' | 'PUT' | 'PATCH' | 'DELETE', body?: unknown, init?: APIRequestInit) =>
   requestJSON<T>(url, { ...init, method, headers: body !== undefined ? { ...jsonHeaders, ...init?.headers } : init?.headers, body: body !== undefined ? JSON.stringify(body) : undefined })
 
-async function parseResponseBody(res: Response): Promise<Record<string, unknown>> {
+async function parseErrorPayload(res: Response): Promise<Record<string, unknown>> {
   const text = await res.text()
   if (!text) return {}
   try { return JSON.parse(text) as Record<string, unknown> } catch { return { error: text } }
 }
 
-export const responseAPIError = async (res: Response) => apiErrorFromPayload(res.status, await parseResponseBody(res), res.headers.get(REQUEST_ID_HEADER))
+async function parseResponseBody(res: Response, method: string | undefined, url: string): Promise<Record<string, unknown>> {
+  const text = await res.text()
+  if (!text.trim()) return {}
+  try { return JSON.parse(text) as Record<string, unknown> } catch {
+    if (!res.ok) return { error: text }
+    const contentType = res.headers.get('Content-Type')?.trim()
+    throw new APIError(i18next.t('inlineError.invalidResponse'), {
+      status: res.status,
+      code: 'client.invalid_json_response',
+      requestID: res.headers.get(REQUEST_ID_HEADER)?.trim() || undefined,
+      details: { operation: requestOperation(url, method), ...(contentType ? { detail: contentType } : {}) },
+    })
+  }
+}
+
+export const responseAPIError = async (res: Response) => apiErrorFromPayload(res.status, await parseErrorPayload(res), res.headers.get(REQUEST_ID_HEADER))
 
 function apiErrorFromPayload(status: number, payload: Record<string, unknown>, responseRequestID?: string | null): APIError {
   return new APIError(typeof payload.error === 'string' && payload.error ? payload.error : `HTTP ${status}`, {
@@ -118,16 +154,32 @@ export function parseTimelineEventStream(body: ReadableStream<Uint8Array>, optio
 
 export const handleRemoteAccessChallenge = () => { void queryClient.invalidateQueries({ queryKey: ['remote-access'] }) }
 
-function notifyBackendUnavailable() {
+function notifyBackendUnavailable(delayMs = 1500) {
   if (backendCheck || document.visibilityState === 'hidden') return
   const controller = new AbortController()
   backendCheck = controller
-  backendCheckTimer = setTimeout(() => { void checkBackendAvailability(controller) }, 1500)
+  if (delayMs <= 0) {
+    void checkBackendAvailability(controller)
+    return
+  }
+  backendCheckTimer = setTimeout(() => { void checkBackendAvailability(controller) }, delayMs)
+}
+
+function handleVisibilityChange() {
+  if (document.visibilityState === 'hidden') {
+    cancelPendingBackendCheck()
+    return
+  }
+  if (backendUnavailableShown) notifyBackendUnavailable(0)
+}
+
+function handleOnline() {
+  if (backendUnavailableShown && document.visibilityState !== 'hidden') notifyBackendUnavailable(0)
 }
 
 async function checkBackendAvailability(controller: AbortController) {
   if (backendCheck !== controller) return
-  if (document.visibilityState === 'hidden') { clearBackendUnavailable(); return }
+  if (document.visibilityState === 'hidden') { cancelPendingBackendCheck(); return }
   const timeout = setTimeout(() => controller.abort(), 5000)
   let failure: unknown
   try {
@@ -144,9 +196,13 @@ async function checkBackendAvailability(controller: AbortController) {
   toast.error(i18next.t('common.backendUnavailable.title'), { id: BACKEND_UNAVAILABLE_TOAST_ID, description: i18next.t('common.backendUnavailable.description') })
 }
 
-function clearBackendUnavailable() {
+function cancelPendingBackendCheck() {
   clearTimeout(backendCheckTimer); backendCheckTimer = undefined
   backendCheck?.abort(); backendCheck = undefined
+}
+
+function clearBackendUnavailable() {
+  cancelPendingBackendCheck()
   if (backendUnavailableShown) { toast.dismiss(BACKEND_UNAVAILABLE_TOAST_ID); backendUnavailableShown = false }
 }
 

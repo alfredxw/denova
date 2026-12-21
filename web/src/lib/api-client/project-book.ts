@@ -37,11 +37,11 @@ export const generateBookCover = (input: { path: string; mode?: 'agent' | 'custo
   sendJSON<BookCoverResult>('/api/books/cover/generate', 'POST', {
     path: input.path, mode: input.mode || 'agent', command_id: input.commandId || '', prompt: input.prompt || '',
     image_preset_id: input.imagePresetId || '', instruction: input.instruction || '', profile_id: input.profileId || '',
-  })
+  }, { timeoutMs: 0 })
 
 export function uploadBookCover(path: string, file: File): Promise<BookCoverResult> {
   const form = new FormData(); form.append('path', path); form.append('file', file)
-  return requestJSON('/api/books/cover/upload', { method: 'POST', body: form })
+  return requestJSON('/api/books/cover/upload', { method: 'POST', body: form, timeoutMs: 60_000 })
 }
 
 type NovelImportOptions = { structure?: ChapterStructure; bookTitle?: string; author?: string; description?: string; sampleChars?: number; splitRegex?: string; splitStrategy?: string }
@@ -61,7 +61,7 @@ export async function previewNovelImportStream(file: File, options: Pick<NovelIm
   return parseSSEStream(res.body)
 }
 export const importNovel = (file: File, options: NovelImportOptions = {}) =>
-  requestJSON<NovelImportResult>('/api/books/import-novel', { method: 'POST', body: novelImportForm(file, options) })
+  requestJSON<NovelImportResult>('/api/books/import-novel', { method: 'POST', body: novelImportForm(file, options), timeoutMs: 0 })
 
 export function buildBookExportParams(input: { format: BookExportFormat } & BookExportScope): URLSearchParams {
   const params = new URLSearchParams({ format: input.format })

@@ -53,7 +53,7 @@ export function createProjectAgentChatClient(projectId: string, sessionId: strin
       post('/chat/commands', { type, command_id, target_operation_id, ...(input ? { input } : {}), ...(reason ? { reason } : {}) }),
     submitQueuedChatCommand: (type, command_id, target_operation_id, target_command_id, _id, reason) =>
       post('/chat/commands', { type, command_id, target_operation_id, target_command_id, ...(reason ? { reason } : {}) }),
-    executeCommand: async (command) => (await post<{ result?: string }>('/command', { command })).result || '',
+    executeCommand: async (command) => (await post<{ result?: string }>('/command', { command }, { timeoutMs: 0 })).result || '',
     analyzeChatContext: (message, references = [], lore_references = [], style_scenes = [], textSelections = [], planMode, writingSkill, ideContext, imagePresetId, tellerId, page_context) =>
       post('/chat/context-analysis', {
         message, references, lore_references, style_scenes,

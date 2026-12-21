@@ -74,12 +74,13 @@ export function management<T>(path: string, method = 'GET', body?: unknown): Pro
   if (!remoteAccessIsLocal() && hostOnlyManagement(path, method)) {
     return Promise.reject(new APIError(i18n.t('platform.errors.LOCAL_HOST_ONLY'), { status: 403, code: 'LOCAL_HOST_ONLY', payload: { code: 'LOCAL_HOST_ONLY', messageKey: 'platform.errors.LOCAL_HOST_ONLY' } }))
   }
-  return requestJSON<T>(managementBase + path, { method, ...(body === undefined ? {} : { headers: jsonHeaders, body: JSON.stringify(body) }) })
+  const slow = method !== 'GET' || /\/(?:update|build|check|export)(?:$|\?)/.test(path)
+  return requestJSON<T>(managementBase + path, { method, ...(slow ? { timeoutMs: 120_000 } : {}), ...(body === undefined ? {} : { headers: jsonHeaders, body: JSON.stringify(body) }) })
 }
 
 export function consumer<T>(runtime: RuntimeSnapshot, path: string, method = 'GET', body?: unknown, signal?: AbortSignal): Promise<T> {
   return requestJSON<T>(runtime.connection.baseUrl + path, {
-    method, signal,
+    method, signal, timeoutMs: 0,
     headers: { ...jsonHeaders, Authorization: `Bearer ${runtime.connection.token}`, ...(runtime.connection.consumerId ? { 'X-Denova-Consumer': runtime.connection.consumerId } : {}) },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   })

@@ -35,7 +35,7 @@ export interface ExportDefinition extends ExportRequest { revision: string }
 export interface ExportPlan { export_id: string; package: PackageInfo; files: number; bytes: number; expires_at: string; resources: { id: string; kind: ResourceKind; path: string; requires?: string[] }[] }
 
 export const exchange = <T>(path: string, body?: unknown, method = body === undefined ? 'GET' : 'POST') =>
-  requestJSON<T>(`/api/resource-exchange${path}`, { method, ...(body === undefined ? {} : { headers: jsonHeaders, body: JSON.stringify(body) }) })
+  requestJSON<T>(`/api/resource-exchange${path}`, { method, timeoutMs: method === 'GET' ? undefined : 120_000, ...(body === undefined ? {} : { headers: jsonHeaders, body: JSON.stringify(body) }) })
 
 // A selection always refers to one candidate in the same frozen preview.
 export const discardPreview = (preview: Preview) => {
@@ -43,12 +43,12 @@ export const discardPreview = (preview: Preview) => {
 }
 
 export async function previewSource(source: Source | File | { kind: 'directory'; directory: string }) {
-  if (source instanceof File) { const body = new FormData(); body.set('file', source); return requestJSON<Preview>('/api/resource-exchange/previews', { method: 'POST', body }) }
+  if (source instanceof File) { const body = new FormData(); body.set('file', source); return requestJSON<Preview>('/api/resource-exchange/previews', { method: 'POST', body, timeoutMs: 120_000 }) }
   return exchange<Preview>('/previews', source)
 }
 
 export const getCatalog = (refresh = false): Promise<Catalog> =>
-  requestJSON<Catalog>(`/api/resource-market/catalog${refresh ? '/refresh' : ''}`, { method: refresh ? 'POST' : 'GET', suppressBackendUnavailableToast: true })
+  requestJSON<Catalog>(`/api/resource-market/catalog${refresh ? '/refresh' : ''}`, { method: refresh ? 'POST' : 'GET', suppressBackendUnavailableToast: true, timeoutMs: refresh ? 120_000 : 30_000 })
 
 export async function downloadBlob(url: string, filename: string) {
   const objectURL = URL.createObjectURL(await (await fetchAPI(url)).blob())

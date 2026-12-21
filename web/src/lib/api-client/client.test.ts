@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { toast } from 'sonner'
 import { queryClient } from '@/lib/query-client'
 import { setConfiguredLocale } from '@/i18n'
-import { APIError, createSSEConnectionScope, fetchAPI, parseSSEStream, requestJSON, responseAPIError, SSEStreamStaleError, withErrorLogID } from './client'
+import { APIError, createSSEConnectionScope, DEFAULT_REQUEST_TIMEOUT_MS, fetchAPI, parseSSEStream, requestJSON, responseAPIError, SSEStreamStaleError, withErrorLogID } from './client'
 
 vi.mock('sonner', () => ({ toast: { error: vi.fn(), dismiss: vi.fn() } }))
 
@@ -149,6 +149,50 @@ describe('api client transport, errors, and backend availability toast', () => {
     expect(withErrorLogID('保存失败', { request_id: rid })).toBe(`保存失败 · 日志 ID: ${rid}`)
     expect(withErrorLogID('保存失败', new Error(`upstream failed · Log ID: ${rid}`))).toBe(`保存失败 · 日志 ID: ${rid}`)
     expect(withErrorLogID(`保存失败 · 日志 ID: ${rid}`, { request_id: rid })).toBe(`保存失败 · 日志 ID: ${rid}`)
+  })
+
+  it('enforces default requestJSON timeout, allows timeoutMs: 0 opt-out, rejects 200 HTML captive portals, and re-probes on online', async () => {
+    // Hung request aborts at DEFAULT_REQUEST_TIMEOUT_MS with structured 408 client.timeout
+    vi.stubGlobal('fetch', vi.fn((_url, init) => new Promise<Response>((_, reject) => {
+      init?.signal?.addEventListener('abort', () => reject(init.signal?.reason ?? new DOMException('aborted', 'AbortError')), { once: true })
+    })))
+    const timedOut = requestJSON('/api/books', { suppressBackendUnavailableToast: true }).catch((e) => e)
+    await vi.advanceTimersByTimeAsync(DEFAULT_REQUEST_TIMEOUT_MS)
+    const err = await timedOut
+    expect(err).toBeInstanceOf(APIError)
+    expect(err).toMatchObject({ status: 408, code: 'client.timeout' })
+
+    // Explicit timeoutMs: 0 opts out for long-running LLM / upload / dialog requests
+    let resolveSlow!: (res: Response) => void
+    vi.stubGlobal('fetch', vi.fn(() => new Promise<Response>((resolve) => { resolveSlow = resolve })))
+    const slowPromise = requestJSON<{ ok: boolean }>('/api/host/dialogs/directory', { method: 'POST', timeoutMs: 0 })
+    await vi.advanceTimersByTimeAsync(DEFAULT_REQUEST_TIMEOUT_MS * 3)
+    resolveSlow(new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+    await expect(slowPromise).resolves.toEqual({ ok: true })
+
+    // Captive portal 200 OK HTML must fail loudly instead of resolving { error: html }
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('<!doctype html><html><body>Wi-Fi Login</body></html>', {
+      status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' },
+    })))
+    const portalErr = await requestJSON('/api/auth/status').catch((e) => e)
+    expect(portalErr).toBeInstanceOf(APIError)
+    expect(portalErr).toMatchObject({ status: 200, code: 'client.invalid_json_response' })
+
+    // Empty 204 body still resolves cleanly
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(null, { status: 204 })))
+    await expect(requestJSON('/api/auth/logout', { method: 'POST' })).resolves.toEqual({})
+
+    // When backend-unavailable toast is visible, returning online re-probes and dismisses it automatically
+    vi.mocked(toast.error).mockClear()
+    vi.mocked(toast.dismiss).mockClear()
+    const fetchMock = vi.fn().mockRejectedValueOnce(new TypeError('Failed to fetch')).mockRejectedValueOnce(new TypeError('Failed to fetch')).mockResolvedValueOnce(new Response('{}', { status: 200 }))
+    vi.stubGlobal('fetch', fetchMock)
+    await expect(fetchAPI('/api/books')).rejects.toThrow()
+    await vi.advanceTimersByTimeAsync(1500)
+    expect(toast.error).toHaveBeenCalledTimes(1)
+    window.dispatchEvent(new Event('online'))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(toast.dismiss).toHaveBeenCalledWith('nova-backend-unavailable')
   })
 })
 

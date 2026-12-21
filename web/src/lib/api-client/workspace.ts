@@ -20,7 +20,7 @@ export async function searchWorkspace(projectId: string, query: string, limit = 
 export function previewCharacterCard(file: File): Promise<CharacterCardPreview> {
   const form = new FormData()
   form.append('file', file)
-  return requestJSON('/api/imports/character-card/preview', { method: 'POST', body: form })
+  return requestJSON('/api/imports/character-card/preview', { method: 'POST', body: form, timeoutMs: 60_000 })
 }
 
 export interface ImportDuplicateReviewEntry { name: string; existing_id?: string; existing_version?: string; choice: 'override' | 'keep' }
@@ -40,5 +40,5 @@ export function importCharacterCard(file: File, options: CharacterCardImportOpti
   if (options.reviewPlanId) form.append('review_plan_id', options.reviewPlanId)
   form.append('override_review', JSON.stringify(options.overrideReview ?? []))
   const path = options.targetMode === 'new_book' ? '/api/books/import-character-card' : projectAPIPath(options.projectId || '', 'book/import-character-card')
-  return requestJSON(path, { method: 'POST', body: form })
+  return requestJSON(path, { method: 'POST', body: form, timeoutMs: 0 })
 }
