@@ -325,8 +325,15 @@ export function LoreIndexDocument({ projectId, items, headerActionsTarget, onSel
       fileName: 'setting/lore/index.json',
       hasUnsavedChanges: () => autosave.hasUnsavedChanges(),
       flush,
+      discard: () => {
+        autosave.cancelPending()
+        const base = refs.current.baseline
+        if (!base) return
+        refs.current.draft = base
+        setDraft(base)
+      },
     })
-  }, [autosave.hasUnsavedChanges, flush, projectId])
+  }, [autosave.cancelPending, autosave.hasUnsavedChanges, flush, projectId])
 
   useEffect(() => {
     if (!guide) return

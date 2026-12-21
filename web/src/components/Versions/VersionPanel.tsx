@@ -19,9 +19,10 @@ import { lineDiffStats } from '@/features/changes/diff-stats'
 import { CodeDiffSurface, type CodeDiffSurfaceFile } from '@/features/diff/CodeDiffSurface'
 import type { DiffFileNavigationItem, DiffLayout } from '@/features/diff/types'
 import { useMultiFileDiffNavigation } from '@/features/diff/use-multi-file-diff-navigation'
-import { RollbackDialog } from '@/features/versions/components/rollback-dialog'
+import { prepareProjectDraftsForRestore, type DesktopQuitFlushResult } from '@/hooks/useAutoSave'
+import { RollbackDialog, type RestoreDraftStrategy } from '@/features/versions/components/rollback-dialog'
 
-interface RestoreDialogState { version: VersionEntry; paths?: string[]; plan: VersionRestorePlan | null; loading: boolean }
+interface RestoreDialogState { version: VersionEntry; paths?: string[]; plan: VersionRestorePlan | null; draftState: DesktopQuitFlushResult | null; loading: boolean }
 
 const CURRENT_KEY = '__workspace__'
 const INITIAL_LIMIT = 30
@@ -79,21 +80,44 @@ export function VersionPanel({ embedded = false, projectId, workspace, refreshSi
   const closeRestoreDialog = () => { restorePlanRequestRef.current += 1; setRestoreDialog(null) }
   const openRestoreDialog = async (version: VersionEntry, pathsToRestore?: string[]) => {
     const reqID = ++restorePlanRequestRef.current
-    setRestoreDialog({ version, paths: pathsToRestore, plan: null, loading: true })
+    setRestoreDialog({ version, paths: pathsToRestore, plan: null, draftState: null, loading: true })
     try {
+      // Flush pending auto-saved drafts before computing the restore plan so the
+      // plan and pre-restore backup reflect the user's latest edits.
+      const draftState = await prepareProjectDraftsForRestore(projectId, pathsToRestore, 'auto')
+      if (restorePlanRequestRef.current !== reqID) return
       const plan = await getVersionRestorePlan(projectId, version.id, pathsToRestore)
-      if (restorePlanRequestRef.current === reqID) { setRestoreDialog({ version, paths: pathsToRestore, plan, loading: false }); setError('') }
+      if (restorePlanRequestRef.current === reqID) { setRestoreDialog({ version, paths: pathsToRestore, plan, draftState, loading: false }); setError('') }
     } catch (cause) { if (restorePlanRequestRef.current === reqID) { closeRestoreDialog(); showError(cause, t('versions.restorePlanFailed')) } }
   }
 
   const createMutation = useMutation({
-    mutationFn: () => createVersion(projectId),
+    mutationFn: async () => {
+      const prep = await prepareProjectDraftsForRestore(projectId, undefined, 'auto')
+      if (prep.status === 'conflict' || prep.status === 'failed') {
+        throw new Error(t('versions.createDraftsBlocked', { files: prep.items.join(', ') }))
+      }
+      return createVersion(projectId)
+    },
     onSuccess: async (res) => { setError(''); setSelectionKey(''); toast.success(t('versions.saved', { message: res.version?.message || res.message })); await invalidate() },
     onError: (cause) => showError(cause, t('versions.createFailed')),
   })
   const restoreMutation = useMutation({
-    mutationFn: ({ id, paths: targetPaths }: { id: string; paths?: string[] }) => restoreVersion(projectId, id, targetPaths),
-    onSuccess: async (res) => { closeRestoreDialog(); setError(''); toast.success(t('versions.restoreSuccess')); if (res.restored_paths.length > 0) await onWorkspaceChanged?.(res.restored_paths); await invalidate() },
+    mutationFn: async ({ id, paths: targetPaths, strategy }: { id: string; paths?: string[]; strategy?: RestoreDraftStrategy }) => {
+      const mode = strategy === 'save' ? 'force' : strategy === 'discard' ? 'discard' : 'auto'
+      const draftState = await prepareProjectDraftsForRestore(projectId, targetPaths, mode)
+      if (draftState.dirtyCount > 0) {
+        setRestoreDialog((cur) => (cur ? { ...cur, draftState } : cur))
+        return null
+      }
+      return restoreVersion(projectId, id, targetPaths)
+    },
+    onSuccess: async (res) => {
+      if (!res) return
+      closeRestoreDialog(); setError(''); toast.success(t('versions.restoreSuccess'))
+      if (res.restored_paths.length > 0) await onWorkspaceChanged?.(res.restored_paths)
+      await invalidate()
+    },
     onError: (cause) => showError(cause, t('versions.restoreFailed')),
   })
 
@@ -249,7 +273,7 @@ export function VersionPanel({ embedded = false, projectId, workspace, refreshSi
           )
         }}
       </ResourceWorkspace>
-      <RollbackDialog open={Boolean(restoreDialog)} version={restoreDialog?.version ?? null} plan={restoreDialog?.plan ?? null} loading={restoreMutation.isPending} planLoading={Boolean(restoreDialog?.loading)} onOpenChange={(open) => { if (!open) closeRestoreDialog() }} onRollback={(v) => restoreMutation.mutate({ id: v.id, paths: restoreDialog?.paths })} />
+      <RollbackDialog open={Boolean(restoreDialog)} version={restoreDialog?.version ?? null} plan={restoreDialog?.plan ?? null} draftState={restoreDialog?.draftState ?? null} loading={restoreMutation.isPending} planLoading={Boolean(restoreDialog?.loading)} onOpenChange={(open) => { if (!open) closeRestoreDialog() }} onRollback={(v, strategy) => restoreMutation.mutate({ id: v.id, paths: restoreDialog?.paths, strategy })} />
     </div>
   )
 }

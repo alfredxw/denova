@@ -72,4 +72,47 @@ describe('RollbackDialog', () => {
     expect(screen.getByText('chapters/ch01.md')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: '恢复文件' })).toBeInTheDocument()
   })
+
+  it('offers save and discard strategies when manual unsaved drafts exist', async () => {
+    const user = userEvent.setup()
+    const handleRollback = vi.fn()
+
+    render(
+      <RollbackDialog
+        open
+        version={version}
+        plan={plan}
+        draftState={{ status: 'unsaved_manual', dirtyCount: 1, flushedCount: 0, items: ['chapters/ch01.md'] }}
+        onOpenChange={vi.fn()}
+        onRollback={handleRollback}
+      />,
+    )
+
+    expect(screen.getByRole('alert')).toHaveTextContent('chapters/ch01.md')
+    await user.click(screen.getByRole('button', { name: '保存草稿并恢复' }))
+    expect(handleRollback).toHaveBeenLastCalledWith(version, 'save')
+
+    await user.click(screen.getByRole('button', { name: '放弃草稿并恢复' }))
+    expect(handleRollback).toHaveBeenLastCalledWith(version, 'discard')
+  })
+
+  it('offers discard strategy when conflicted drafts block saving', async () => {
+    const user = userEvent.setup()
+    const handleRollback = vi.fn()
+
+    render(
+      <RollbackDialog
+        open
+        version={version}
+        plan={plan}
+        draftState={{ status: 'conflict', dirtyCount: 1, flushedCount: 0, items: ['chapters/ch01.md'] }}
+        onOpenChange={vi.fn()}
+        onRollback={handleRollback}
+      />,
+    )
+
+    expect(screen.getByRole('alert')).toHaveTextContent('chapters/ch01.md')
+    await user.click(screen.getByRole('button', { name: '放弃草稿并恢复' }))
+    expect(handleRollback).toHaveBeenCalledWith(version, 'discard')
+  })
 })

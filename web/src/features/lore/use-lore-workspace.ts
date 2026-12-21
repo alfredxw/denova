@@ -96,12 +96,21 @@ export function useLoreWorkspace({ active = true, projectId, refreshSignal = 0, 
       fileName: 'setting/lore/items.json',
       hasUnsavedChanges: () => autosave.hasUnsavedChanges(),
       flush,
+      discard: () => {
+        autosave.cancelPending()
+        const base = stateRef.current.baseline
+        if (!base) return
+        const { tag_draft: baseTags, ...baseItem } = base
+        stateRef.current.draft = baseItem
+        stateRef.current.tagDraft = baseTags
+        setDraft(baseItem); setTagDraft(baseTags)
+      },
     })
-  }, [autosave.hasUnsavedChanges, flush, projectId])
+  }, [autosave.cancelPending, autosave.hasUnsavedChanges, flush, projectId])
   useEffect(() => { seq.current.refresh = refreshSignal; setItems([]); setActiveId(''); setDraft(null); setTagDraft(''); setBaseline(null); setLoading(true); seq.current.rebase++; return () => { seq.current.request++; seq.current.rebase++ } }, [projectId])
   useEffect(() => { if (active) void reload() }, [active, reload])
   useEffect(() => { if (seq.current.refresh !== refreshSignal) { seq.current.refresh = refreshSignal; void reload(activeId) } }, [activeId, refreshSignal, reload])
-  useEffect(() => subscribeLoreInvalidation(projectId, () => { void reload(activeId) }, { ignoreSource: eventSource }), [activeId, eventSource, projectId, reload])
+  useEffect(() => subscribeLoreInvalidation(projectId, () => { void reload(activeId) }, { workspace: true, ignoreSource: eventSource }), [activeId, eventSource, projectId, reload])
 
   const selectItem = useCallback(async (id: string) => {
     if (id === activeId) return true

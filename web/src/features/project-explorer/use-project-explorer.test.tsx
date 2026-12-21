@@ -91,4 +91,24 @@ describe('project explorer operations and normalized cache', () => {
     await waitFor(() => expect(result.current.nodes.find((n) => n.path === 'nested')?.children?.[0]?.children?.[0]?.path).toBe('nested/deep/story.md'))
     expect(resolved.at(-1)).toEqual(['nested', 'nested/deep'])
   })
+
+  it('refreshes loaded directories when structural workspace change events arrive for the active project', async () => {
+    let restored = false
+    apiMock.use(
+      apiRoute.post('/api/projects/project-one/files/resolve', async ({ request }) => {
+        const body = await request.json() as { targets: Array<{ path: string }> }
+        const entries: EntrySpec[] = restored
+          ? [{ name: 'restored.md', path: 'restored.md', type: 'file' }]
+          : [{ name: 'stale.md', path: 'stale.md', type: 'file' }]
+        return jsonResponse({ project_id: 'project-one', results: body.targets.map((t) => ({ path: t.path, ok: true, directories: [dirPage(t.path, entries, restored ? 'r2' : 'r1')] })) })
+      }),
+    )
+    const { result } = renderHook(() => useProjectExplorer({ projectId: 'project-one', expandedPaths: [], selectedPath: null }), { wrapper: TestQueryClientProvider })
+    await waitFor(() => expect(result.current.nodes.map((n) => n.path)).toEqual(['stale.md']))
+    restored = true
+    act(() => { window.dispatchEvent(new CustomEvent('nova:workspace-change', { detail: { project_id: 'other-project', changes: [{ path: 'restored.md', type: 'added' }] } })) })
+    expect(result.current.nodes.map((n) => n.path)).toEqual(['stale.md'])
+    act(() => { window.dispatchEvent(new CustomEvent('nova:workspace-change', { detail: { project_id: 'project-one', changes: [{ path: 'restored.md', type: 'added' }] } })) })
+    await waitFor(() => expect(result.current.nodes.map((n) => n.path)).toEqual(['restored.md']))
+  })
 })

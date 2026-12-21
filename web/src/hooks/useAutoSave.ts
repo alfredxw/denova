@@ -44,6 +44,7 @@ export interface DirtyDraftGuard {
   workspace: string; fileName: string; hasUnsavedChanges: () => boolean
   quitState?: () => DirtyDraftQuitState
   flush: () => Promise<boolean>; flushOnHide?: () => Promise<boolean>
+  discard?: () => void
 }
 
 const dirtyGuards = new Set<DirtyDraftGuard>()
@@ -102,15 +103,13 @@ function classifyQuitGuard(guard: DirtyDraftGuard): DirtyDraftQuitState {
   return guard.hasUnsavedChanges() ? 'auto' : 'clean'
 }
 
-/**
- * Prepares mounted editors and settings queues for desktop application exit.
- * In 'auto' mode, auto-saved drafts flush silently while manual-save drafts and
- * unresolved conflicts are reported so the shell can prompt the user.
- * In 'force' mode (after user chooses "Save & Quit"), manual-save drafts flush too.
- */
-export async function prepareDesktopQuit(mode: 'auto' | 'force' = 'auto'): Promise<DesktopQuitFlushResult> {
-  const snapshot = [...dirtyGuards]
+async function prepareDirtyDrafts(
+  mode: 'auto' | 'force' | 'discard',
+  predicate?: (guard: DirtyDraftGuard) => boolean,
+): Promise<DesktopQuitFlushResult> {
+  const snapshot = [...dirtyGuards].filter((guard) => !predicate || predicate(guard))
   const toFlush: DirtyDraftGuard[] = []
+  const toDiscard: DirtyDraftGuard[] = []
   const manualItems: string[] = []
   const conflictItems: string[] = []
   const failedItems: string[] = []
@@ -118,6 +117,10 @@ export async function prepareDesktopQuit(mode: 'auto' | 'force' = 'auto'): Promi
   for (const guard of snapshot) {
     const state = classifyQuitGuard(guard)
     if (state === 'clean') continue
+    if (mode === 'discard') {
+      toDiscard.push(guard)
+      continue
+    }
     switch (state) {
       case 'conflict':
         conflictItems.push(guard.fileName)
@@ -133,6 +136,20 @@ export async function prepareDesktopQuit(mode: 'auto' | 'force' = 'auto'): Promi
   }
 
   let flushedCount = 0
+  for (const guard of toDiscard) {
+    if (!guard.discard) {
+      failedItems.push(guard.fileName)
+      continue
+    }
+    try {
+      guard.discard()
+      flushedCount += 1
+    } catch (error) {
+      console.error('[useAutoSave] dirty draft discard failed', { workspace: guard.workspace, fileName: guard.fileName, error })
+      failedItems.push(guard.fileName)
+    }
+  }
+
   await Promise.all(toFlush.map(async (guard) => {
     try {
       const ok = await guard.flush()
@@ -155,6 +172,36 @@ export async function prepareDesktopQuit(mode: 'auto' | 'force' = 'auto'): Promi
   if (manualItems.length > 0) return { status: 'unsaved_manual', dirtyCount, flushedCount, items: manualItems }
   if (flushedCount > 0) return { status: 'flushed', dirtyCount: 0, flushedCount, items: [] }
   return { status: 'clean', dirtyCount: 0, flushedCount: 0, items: [] }
+}
+
+/**
+ * Prepares mounted editors and settings queues for desktop application exit.
+ * In 'auto' mode, auto-saved drafts flush silently while manual-save drafts and
+ * unresolved conflicts are reported so the shell can prompt the user.
+ * In 'force' mode (after user chooses "Save & Quit"), manual-save drafts flush too.
+ */
+export function prepareDesktopQuit(mode: 'auto' | 'force' = 'auto'): Promise<DesktopQuitFlushResult> {
+  return prepareDirtyDrafts(mode)
+}
+
+/**
+ * Reconciles mounted workspace editors for one Project before version snapshot or restore.
+ * Flushes auto-saved drafts into disk (so pre-restore backups include them), reports manual
+ * or conflicted drafts for confirmation, or discards them so hidden editors cannot rebase
+ * stale text back over restored files.
+ */
+export function prepareProjectDraftsForRestore(
+  projectId: string,
+  paths?: readonly string[],
+  mode: 'auto' | 'force' | 'discard' = 'auto',
+): Promise<DesktopQuitFlushResult> {
+  if (!projectId) return Promise.resolve({ status: 'clean', dirtyCount: 0, flushedCount: 0, items: [] })
+  const scoped = paths && paths.length > 0 ? new Set(paths) : null
+  return prepareDirtyDrafts(mode, (guard) =>
+    guard.workspace === projectId
+    && !guard.fileName.startsWith('settings:')
+    && (!scoped || scoped.has(guard.fileName)),
+  )
 }
 
 export interface AutoSaveQueueRequest<T> { scopeKey: string; value: T }

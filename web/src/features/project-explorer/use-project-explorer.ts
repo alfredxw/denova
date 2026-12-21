@@ -1,6 +1,7 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import type { GitStatus, GitStatusEntry } from '@pierre/trees'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { isProjectChangeForProject, type WorkspaceChangeEvent } from '@/features/changes/types'
 import { getVersionStatus, versionQueryKeys } from '@/lib/api-client/versions'
 import { applyProjectFileOperations, resolveProjectFileTree, type ProjectFileEntryType, type ProjectFileOperation, type ProjectFileTreeResolveResult, type ProjectFileTreeResolveTarget } from '@/lib/api-client/project-files'
 import { buildProjectFileExplorerNodes, mergeProjectDirectories, type CachedProjectDirectory, type ProjectFileExplorerNode } from './model'
@@ -125,6 +126,23 @@ export function useProjectExplorer({ projectId, expandedPaths, selectedPath }: {
     throwIfFailed(results, '')
     await refreshGit()
   }, [refreshGit, resolveTargets, updateDirs])
+
+  useEffect(() => {
+    if (!projectId) return
+    const onWorkspaceChange = (e: Event) => {
+      const detail = (e as CustomEvent<WorkspaceChangeEvent>).detail
+      if (!isProjectChangeForProject(detail, projectId)) return
+      const changes = detail.changes ?? []
+      const structureChanged = Boolean(detail.resync) || changes.some((c) => c.type === 'added' || c.type === 'deleted')
+      if (structureChanged && directoriesRef.current.has('')) {
+        void refresh().catch((cause) => console.error('[use-project-explorer] synchronizing project tree after workspace change failed', { projectId, cause }))
+      } else if (changes.length > 0) {
+        void refreshGit()
+      }
+    }
+    window.addEventListener('nova:workspace-change', onWorkspaceChange)
+    return () => window.removeEventListener('nova:workspace-change', onWorkspaceChange)
+  }, [projectId, refresh, refreshGit])
 
   const applyOp = useCallback(async (op: ProjectFileOperation, parents: readonly string[], evicted: readonly string[] = []) => {
     const [res] = await applyProjectFileOperations(projectId, [op])

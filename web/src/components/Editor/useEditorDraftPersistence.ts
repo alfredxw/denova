@@ -349,8 +349,14 @@ export function useEditorDraftPersistence(options: UseEditorDraftPersistenceOpti
       },
       flush: async () => (!canFlush() ? false : hasPending() ? flushCurrentDraft() : true),
       flushOnHide: async () => (!optsRef.current.autoSaveEnabled ? true : !canFlush() ? false : hasPending() ? saveEditorContent('auto') : true),
+      discard: () => {
+        s.dirty = false; clearPending(); clearConflictState(true); setSaveStatus(null)
+        if (editor?.isAvailable() && s.fileName) {
+          optsRef.current.applyExternalContent(s.fileName, s.synced.content, { resetHistory: true, preserveSelection: true })
+        }
+      },
     })
-  }, [fileName, flushCurrentDraft, hasWork, saveEditorContent, workspace])
+  }, [clearConflictState, clearPending, editor, fileName, flushCurrentDraft, hasWork, saveEditorContent, workspace])
 
   useEffect(() => () => {
     const s = stateRef.current

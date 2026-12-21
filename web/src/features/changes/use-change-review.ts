@@ -3,6 +3,7 @@ import { useQuery, useQueryClient, type QueryClient } from '@tanstack/react-quer
 import type { TFunction } from 'i18next'
 import { APIError, withErrorLogID } from '@/lib/api-client/client'
 import { createProjectComment, deleteProjectComment, listProjectComments, updateProjectComment, type UnifiedComment } from '@/lib/api-client/comments'
+import { prepareProjectDraftsForRestore } from '@/hooks/useAutoSave'
 import { dismissSnapshot, getVersionDiff, listSnapshots, undoTurnSnapshot } from '@/lib/api-client/versions'
 import type { VersionEntry, VersionFileDiff } from '@/lib/api-client/types'
 import type { ReviewFeedbackSelection } from './agent/ReviewFeedbackTray'
@@ -76,6 +77,10 @@ export async function dismissProjectChangeGroup(projectId: string, id: string): 
   await dismissSnapshot(projectId, id); return { project_id: projectId, affected_paths: [] }
 }
 export async function undoProjectChangeGroup(projectId: string, id: string, paths?: string[]): Promise<WorkspaceChangeMutationResult> {
+  const prep = await prepareProjectDraftsForRestore(projectId, paths, 'auto')
+  if (prep.status === 'conflict' || prep.status === 'failed') {
+    throw new Error(`Unsaved editor conflict prevents undoing changes: ${prep.items.join(', ')}`)
+  }
   const result = await undoTurnSnapshot(projectId, id, paths)
   return { project_id: projectId, affected_paths: result.restored_paths ?? [], message: result.message }
 }

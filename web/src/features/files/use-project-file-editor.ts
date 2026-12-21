@@ -105,8 +105,16 @@ export function useProjectFileEditor({ projectId, selectedPath, autoSaveEnabled,
       },
       flush: () => flush(false),
       flushOnHide: () => (stateRef.current.autoSaveEnabled ? flush(false) : Promise.resolve(true)),
+      discard: () => {
+        autosave.cancelPending()
+        const cleanContent = stateRef.current.document?.content ?? ''
+        stateRef.current.draft = cleanContent
+        stateRef.current.dirty = false
+        setDraft(cleanContent)
+        setError(null)
+      },
     })
-  }, [flush, projectId, selectedPath])
+  }, [autosave.cancelPending, flush, projectId, selectedPath])
 
   const status: AutosaveStatus = dirty && autosave.status === 'saved' ? 'pending' : autosave.status
   return { document, draft, loading, error, dirty, status, autoSaveError: autosave.error, setDraft, flush, retry: autosave.retry, reload }

@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { APIError } from '@/lib/api-client'
 import * as conflictAPI from '@/lib/api-client/autosave-conflicts'
 import { AUTOSAVE_CONFLICT_PRESERVED_EVENT } from '@/lib/three-way-rebase'
-import { AutoSaveBlockedError, createAutoSaveQueue, flushRegisteredDirtyDrafts, prepareDesktopQuit, registerDirtyDraftGuard, useAutoSave } from './useAutoSave'
+import { AutoSaveBlockedError, createAutoSaveQueue, flushRegisteredDirtyDrafts, prepareDesktopQuit, prepareProjectDraftsForRestore, registerDirtyDraftGuard, useAutoSave } from './useAutoSave'
 import { installDesktopQuitHandshake, type DesktopBridge } from '@/lib/desktop'
 
 function deferred<T = void>() {
@@ -128,6 +128,56 @@ describe('createAutoSaveQueue & dirty draft guards', () => {
     } finally {
       delete window.__denovaPrepareQuit
       delete window.denovaDesktop
+    }
+  })
+
+  it('scopes, flushes, and discards project workspace drafts during prepareProjectDraftsForRestore', async () => {
+    let autoDirty = true, manualDirty = true, conflictDirty = true, otherDirty = true
+    const flushAuto = vi.fn(async () => { autoDirty = false; return true })
+    const flushManual = vi.fn(async () => { manualDirty = false; return true })
+    const flushOther = vi.fn(async () => { otherDirty = false; return true })
+    const flushSettings = vi.fn(async () => true)
+    const discardManual = vi.fn(() => { manualDirty = false })
+    const discardConflict = vi.fn(() => { conflictDirty = false })
+
+    const offs = [
+      registerDirtyDraftGuard({ workspace: 'proj-1', fileName: 'chapters/auto.md', hasUnsavedChanges: () => autoDirty, quitState: () => (autoDirty ? 'auto' : 'clean'), flush: flushAuto }),
+      registerDirtyDraftGuard({ workspace: 'proj-1', fileName: 'chapters/manual.md', hasUnsavedChanges: () => manualDirty, quitState: () => (manualDirty ? 'manual' : 'clean'), flush: flushManual, discard: discardManual }),
+      registerDirtyDraftGuard({ workspace: 'proj-1', fileName: 'chapters/conflict.md', hasUnsavedChanges: () => conflictDirty, quitState: () => (conflictDirty ? 'conflict' : 'clean'), flush: vi.fn().mockResolvedValue(false), discard: discardConflict }),
+      registerDirtyDraftGuard({ workspace: 'proj-1', fileName: 'settings:project', hasUnsavedChanges: () => true, quitState: () => 'auto', flush: flushSettings }),
+      registerDirtyDraftGuard({ workspace: 'proj-2', fileName: 'chapters/other.md', hasUnsavedChanges: () => otherDirty, quitState: () => (otherDirty ? 'auto' : 'clean'), flush: flushOther }),
+    ]
+    try {
+      // Selective path restore only inspects the requested path.
+      expect(await prepareProjectDraftsForRestore('proj-1', ['chapters/auto.md'], 'auto')).toEqual({
+        status: 'flushed', dirtyCount: 0, flushedCount: 1, items: [],
+      })
+      expect(flushAuto).toHaveBeenCalledTimes(1)
+      expect(flushManual).not.toHaveBeenCalled()
+      expect(flushOther).not.toHaveBeenCalled()
+      expect(flushSettings).not.toHaveBeenCalled()
+
+      // Full-project restore reports remaining conflict + manual guards without touching other projects or settings.
+      expect(await prepareProjectDraftsForRestore('proj-1', undefined, 'auto')).toEqual({
+        status: 'conflict', dirtyCount: 2, flushedCount: 0, items: ['chapters/conflict.md'],
+      })
+
+      // Discard clears dirty & conflict guards synchronously so hidden editors will not rebase over restored files.
+      expect(await prepareProjectDraftsForRestore('proj-1', undefined, 'discard')).toEqual({
+        status: 'flushed', dirtyCount: 0, flushedCount: 2, items: [],
+      })
+      expect(discardManual).toHaveBeenCalledTimes(1)
+      expect(discardConflict).toHaveBeenCalledTimes(1)
+      expect(otherDirty).toBe(true)
+
+      // Force flushes manual drafts when user chooses Save & Restore.
+      manualDirty = true
+      expect(await prepareProjectDraftsForRestore('proj-1', ['chapters/manual.md'], 'force')).toEqual({
+        status: 'flushed', dirtyCount: 0, flushedCount: 1, items: [],
+      })
+      expect(flushManual).toHaveBeenCalledTimes(1)
+    } finally {
+      for (const off of offs) off()
     }
   })
 })

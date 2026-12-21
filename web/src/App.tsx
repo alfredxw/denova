@@ -41,7 +41,7 @@ import { useDocumentReview } from '@/features/document-review/use-document-revie
 import { getImagePresets, getInteractiveTellers } from '@/features/interactive/api'
 import { useInteractiveStore } from '@/features/interactive/stores/interactive-store'
 import type { ImagePreset, Teller } from '@/features/interactive/types'
-import { LORE_UPDATED_EVENT, notifyLoreUpdated, type LoreUpdatedDetail } from '@/features/lore/events'
+import { notifyLoreUpdated, subscribeLoreInvalidation } from '@/features/lore/events'
 import { loreImportanceLabel, loreLoadModeLabel, loreTypeLabel } from '@/features/lore/options'
 import { useLoreCategories } from '@/features/lore/use-lore-categories'
 import { NovaMotionProvider, normalizeMotionIntensity } from '@/features/motion/motion-preferences'
@@ -234,24 +234,23 @@ function App() {
   }, [notifyStructureChange, notifyVersionChange, projectId, refreshAfterAgentFileChange])
 
   const handleReviewedWorkspaceChange = useCallback((paths: string[], meta: WorkspaceChangeMetadata) =>
-    handleAgentFileChange(selectedFile && paths.includes(selectedFile) ? selectedFile : undefined, meta.impact),
-  [handleAgentFileChange, selectedFile])
+    handleAgentFileChange(paths.length === 1 ? paths[0] : undefined, meta.impact),
+  [handleAgentFileChange])
   const notifyExternalContentChange = useCallback((paths: string[]) => handleReviewedWorkspaceChange(paths, EXTERNAL_CONTENT_CHANGE), [handleReviewedWorkspaceChange])
   const notifyExternalStructureChange = useCallback((paths: string[]) => handleReviewedWorkspaceChange(paths, EXTERNAL_STRUCTURE_CHANGE), [handleReviewedWorkspaceChange])
 
   useEffect(() => {
     const onSettings = () => setSettingsOpen(true)
-    const onLore = (e: Event) => { if ((e as CustomEvent<LoreUpdatedDetail>).detail?.projectId === projectId) void loreQuery.refetch() }
     const onConflict = (e: Event) => {
       const id = (e as CustomEvent<AutosaveConflictPreservedDetail>).detail?.id
       if (id) toast.warning(t('common.autosave.conflictPreserved'), { description: t('common.autosave.conflictPreservedDetail', { id }) })
     }
+    const unsubscribeLore = subscribeLoreInvalidation(projectId, () => { void loreQuery.refetch() }, { workspace: true })
     window.addEventListener(SETTINGS_SECTION_EVENT, onSettings)
-    window.addEventListener(LORE_UPDATED_EVENT, onLore)
     window.addEventListener(AUTOSAVE_CONFLICT_PRESERVED_EVENT, onConflict)
     return () => {
+      unsubscribeLore()
       window.removeEventListener(SETTINGS_SECTION_EVENT, onSettings)
-      window.removeEventListener(LORE_UPDATED_EVENT, onLore)
       window.removeEventListener(AUTOSAVE_CONFLICT_PRESERVED_EVENT, onConflict)
     }
   }, [loreQuery.refetch, projectId, setSettingsOpen, t])
@@ -758,7 +757,7 @@ function App() {
       <SharedWorkbenchRoutes
         route={presentedRoute} isMounted={routeHost.isMounted} loadingLabel={t('router.loading')} resourceTarget={resourceTarget} toolNavigationIntent={toolNavigationIntent}
         interactive={{ projectId, workspace, active: presentedRoute === 'interactive', imagePresets, loreEmpty, loreItems, navigationIntent: interactiveNavigationIntent, onRequestLoreInit: () => handleSetMode('lore'), onOpenPresets: () => handleSetMode('presets'), rightPanelVisible: interactiveRightVisible, onToggleRightPanel: toggleInteractiveRightPanel }}
-        versions={{ projectId, workspace, refreshSignal: versionRefreshSignal, visible: mode === 'versions' }}
+        versions={{ projectId, workspace, refreshSignal: versionRefreshSignal, visible: mode === 'versions', onWorkspaceChanged: notifyExternalStructureChange }}
         lore={{ mode: 'lore', projectId, documentReview: documentReviewController, documentReviewNavigationIntent: reviewFeedbackNav.target?.target.kind === 'lore_item' ? reviewFeedbackNav.target : null, onFlushHandlerChange: bindFlushSlot.lore, toolNavigationIntent }}
         presets={{ mode: 'teller', projectId, tellers, imagePresets, onTellersChange: setTellers, onImagePresetsChange: setImagePresets, toolNavigationIntent }}
         plugin={{ projectId, route: mode, visible: presentedRoute === 'plugin', loreReferenceLabels, loreSuggestions, onFlushHandlerChange: bindFlushSlot.plugin, onChooseProject: () => handleSetMode('books') }}

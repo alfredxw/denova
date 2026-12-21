@@ -18,11 +18,13 @@ Denova records major user-visible features, important compatibility or data chan
 
 - 新增聊天会话分支功能：支持在通用聊天与写作 Agent 中从任意已完成的回复一键创建独立新会话分支，继承截至该回复的对话历史、模型上下文与关联附件/工具产物，并与原会话完全隔离。
 - 简化自动化引擎与存储架构：移除全局工具变更文件锁与收件箱人工确认门槛，修复投递失败导致任务永久卡死无法删除、单个语义触发器失败阻塞同项目其余自动化的问题；升级打开 `v0.9.0` 数据时自动备份并迁移自动化任务、运行记录与收件箱格式。
+- 修复版本管理在达到 100 条自动版本上限后重写历史 Commit SHA-1 与零宽限期松散对象回收导致脏工作区恢复失败、误删最老恢复目标、历史审阅评论失效及并发删毁活跃 Agent 回合检查点的问题；并将全量版本恢复统一为受管集合原子事务恢复（彻底消除恢复时误删 16–64 MiB 资料库素材、>16 MiB 互动故事、`.gitignore` 忽略文件、`node_modules`/`.venv` 及符号链接的问题，补齐中途失败回滚、恢复前草稿冲刷/确认、活跃互动游戏回合并发保护与游戏内存句柄失效，以及主写作视图恢复后的资源管理器与资料库同步，原地兼容 `v0.9.0` 已有版本库，无需迁移）。
 
 #### English
 
 - Adds conversation branching in AgentChat and Writing Agent: create an independent branched conversation from any completed assistant reply, inheriting history, model context, and referenced attachments/tool artifacts up to that reply while keeping both threads isolated.
 - Simplifies the Automation engine and storage: removes the global tool-mutation file-lock outbox and inbox confirmation gate, fixing permanently stuck/undeletable failed runs and sibling trigger starvation on semantic-evaluation errors; automatically backs up and migrates `v0.9.0` automation tasks, run records, and inbox data on open.
+- Fixes version history retention rewriting commit SHA-1s and running zero-grace loose-object GC after 100 automatic snapshots—which caused dirty workspace restores to fail or delete the oldest target snapshot, broke stored diff-review references, and dropped in-flight Agent turn checkpoints—and unifies full-workspace and selective restores onto a scoped atomic transactional restore engine (preserving unmanaged >16 MiB lore media/stories, `.gitignore`d files, `node_modules`/`.venv`, and symlinks, adding partial-failure rollback, pre-restore editor draft flushing/confirmation, active interactive-turn conflict guards and store cache invalidation, and post-restore Project Explorer/Lore sync; fully compatible with existing `v0.9.0` repositories in place).
 
 ## [v0.9.0] - 2026-12-07
 
