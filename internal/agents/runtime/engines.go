@@ -396,6 +396,11 @@ func (entry *engineEntry) catalog(ctx context.Context, force bool) (external.Mod
 		}
 		conn = created
 		entry.mu.Lock()
+		if entry.closed {
+			entry.mu.Unlock()
+			_ = created.Close()
+			return external.Models{}, ErrEngineNotReady
+		}
 		entry.connection = created
 		entry.mu.Unlock()
 	}
@@ -557,31 +562,80 @@ func validateEngineModel(models external.Models, selection config.RuntimeSelecti
 }
 
 func (engines *Engines) Close() error {
-	var failures []error
+	return engines.CloseContext(context.Background())
+}
+
+// CloseContext marks every engine closed immediately without waiting on active
+// probes and closes established connections concurrently within ctx.
+func (engines *Engines) CloseContext(ctx context.Context) error {
+	if engines == nil {
+		return nil
+	}
+	ctx = cmp.Or(ctx, context.Background())
+	type closeTarget struct {
+		label string
+		conn  external.Connection
+	}
+	var targets []closeTarget
 	engines.apiMu.Lock()
 	engines.apiClosed = true
 	for conn := range engines.apiConnections {
-		failures = append(failures, conn.Close())
+		targets = append(targets, closeTarget{label: "api", conn: conn})
 		delete(engines.apiConnections, conn)
 	}
 	engines.apiMu.Unlock()
 	for _, entry := range engines.entries {
-		entry.probeMu.Lock()
 		entry.mu.Lock()
 		entry.closed, entry.models, entry.modelsExpiry = true, external.Models{}, time.Time{}
 		conn := entry.connection
+		entry.connection = nil
 		if conn != nil {
 			entry.state = external.ConnectionState{Status: "unavailable", ReasonKey: "agentRuntime.connectionLost"}
 		}
 		entry.mu.Unlock()
 		if conn != nil {
-			if err := conn.Close(); err != nil {
-				failures = append(failures, fmt.Errorf("close %s: %w", entry.id, err))
-			}
+			targets = append(targets, closeTarget{label: string(entry.id), conn: conn})
 		}
-		entry.probeMu.Unlock()
 	}
-	return errors.Join(failures...)
+	if len(targets) == 0 {
+		return nil
+	}
+	errCh := make(chan error, len(targets))
+	var wg sync.WaitGroup
+	for _, target := range targets {
+		wg.Add(1)
+		go func(t closeTarget) {
+			defer wg.Done()
+			defer func() {
+				if rec := recover(); rec != nil {
+					slog.ErrorContext(context.Background(), "[agent-runtime] panic closing external connection", "runtime", t.label, "panic", rec)
+					errCh <- fmt.Errorf("close %s panic: %v", t.label, rec)
+				}
+			}()
+			if err := t.conn.Close(); err != nil {
+				errCh <- fmt.Errorf("close %s: %w", t.label, err)
+			}
+		}(target)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		wg.Wait()
+	}()
+	var failures []error
+	select {
+	case <-done:
+	case <-ctx.Done():
+		failures = append(failures, fmt.Errorf("close external agent connections: %w", ctx.Err()))
+	}
+	for {
+		select {
+		case err := <-errCh:
+			failures = append(failures, err)
+		default:
+			return errors.Join(failures...)
+		}
+	}
 }
 
 // ExternalRuntime captures the selected application's engine connection.

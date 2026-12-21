@@ -231,7 +231,7 @@ func (s *Service) NotifyWorkspaceIdle() {
 	}
 }
 
-func (s *Service) Close(_ context.Context) error {
+func (s *Service) Close(ctx context.Context) error {
 	if s == nil {
 		return nil
 	}
@@ -249,9 +249,28 @@ func (s *Service) Close(_ context.Context) error {
 	if trigCancel != nil {
 		trigCancel()
 	}
-	s.triggerWG.Wait()
-	s.schedulerWG.Wait()
-	return nil
+	if ctx == nil {
+		s.triggerWG.Wait()
+		s.schedulerWG.Wait()
+		return nil
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer func() {
+			if rec := recover(); rec != nil {
+				slog.ErrorContext(context.Background(), "[automation] close wait panic recovered", "err", rec)
+			}
+		}()
+		s.triggerWG.Wait()
+		s.schedulerWG.Wait()
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("wait for automation workers: %w", ctx.Err())
+	}
 }
 
 func (s *Service) runSchedulerTick(ctx context.Context, now time.Time) {

@@ -1,4 +1,4 @@
-import { installDesktopFetch } from './lib/desktop'
+import { installDesktopFetch, installDesktopQuitHandshake } from './lib/desktop'
 import { StrictMode, Suspense, useEffect } from 'react'
 import loadable from '@loadable/component'
 import { createRoot } from 'react-dom/client'
@@ -25,6 +25,7 @@ const App = loadable(() => import('./App'), { fallback: <AppLoadingState /> })
 App.preload()
 installGlobalRuntimeLoggers()
 installDesktopFetch()
+installDesktopQuitHandshake()
 if (window.denovaDesktop) document.documentElement.dataset.desktopPlatform = window.denovaDesktop.platform
 
 const root = document.getElementById('root')

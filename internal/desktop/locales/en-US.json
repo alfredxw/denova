@@ -35,5 +35,18 @@
   "failure": "Denova could not start or stopped unexpectedly.",
   "failureDetail": "The data folder may be in use by another Denova process. Close that process, then retry. Open logs for details.",
   "retry": "Retry",
-  "operationFailed": "The operation failed. Open Denova logs for details."
+  "operationFailed": "The operation failed. Open Denova logs for details.",
+  "unsavedMessage": "Save changes before quitting?",
+  "unsavedRestartMessage": "Save changes before restarting?",
+  "unsavedDetail": "You have unsaved edits. Save them now or discard them to continue.",
+  "saveAndQuit": "Save and quit",
+  "saveAndRestart": "Save and restart",
+  "discardAndQuit": "Discard and quit",
+  "discardAndRestart": "Discard and restart",
+  "saveFailedMessage": "Some changes could not be saved.",
+  "saveFailedDetail": "Return to Denova to review or resolve conflicts, or discard unsaved edits to continue.",
+  "returnToApp": "Return to Denova",
+  "unresponsiveMessage": "Denova is not responding.",
+  "unresponsiveDetail": "Unable to verify saving or running tasks. Force quitting may discard unsaved changes.",
+  "forceQuit": "Force quit"
 }

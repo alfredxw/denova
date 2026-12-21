@@ -153,6 +153,8 @@ type App struct {
 	workspaceGeneration        uint64
 	closed                     bool
 	closeOnce                  sync.Once
+	rootCtx                    context.Context
+	rootCancel                 context.CancelFunc
 	updates                    *update.Service
 	updateRestartMu            sync.Mutex
 	updateWaitID               string
@@ -245,10 +247,16 @@ func New(ctx context.Context, cfg *config.Config) (_ *App, err error) {
 	if rules, changed := portableApprovalRules(registered, cfg.AgentApprovalRules); changed {
 		cfg.AgentApprovalRules = rules
 	}
+	parentCtx := ctx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	rootCtx, rootCancel := context.WithCancel(parentCtx)
 	app := &App{
 		cfg: cfg, projectRegistry: registry, bookMetaStore: book.NewMetaStore(dataDir),
 		trajectoryOutcomes: outcomes, workspaceFiles: filewatch.NewService(),
 		terminals: terminal.NewManager(terminalConfigFromAppConfig(cfg)),
+		rootCtx:   rootCtx, rootCancel: rootCancel,
 	}
 	app.automationApp = automationapp.NewService(automationHost{app})
 	canonicalSessions, err := canonicalstore.New(dataDir, registry)
@@ -264,7 +272,7 @@ func New(ctx context.Context, cfg *config.Config) (_ *App, err error) {
 	app.platform.ConfigureResources(platformapp.NewResources(host))
 	app.platform.ConfigureStories(platformapp.NewStories(host))
 	execRuntime, err := agentexecution.NewAgentRuntime(
-		ctx, dataDir,
+		app.rootCtx, dataDir,
 		agentexecution.WithProfiles(app.executionProfiles()...),
 		agentexecution.WithSessionStore(canonicalSessions),
 		agentexecution.WithChildDefinitionResolver(agentexecution.ChildDefinitionResolverFunc(app.prepareChildDefinition)),
@@ -321,9 +329,9 @@ func New(ctx context.Context, cfg *config.Config) (_ *App, err error) {
 		slog.InfoContext(ctx, "[app] No workspace or previously opened book at startup; waiting for frontend selection")
 		cfg.Workspace = ""
 	}
-	app.Automation().StartScheduler(ctx)
-	app.startResourceUpdates(ctx)
-	app.startSoftwareUpdates(ctx)
+	app.Automation().StartScheduler(app.rootCtx)
+	app.startResourceUpdates(app.rootCtx)
+	app.startSoftwareUpdates(app.rootCtx)
 	return app, nil
 }
 
@@ -484,22 +492,38 @@ func (a *App) clearRuntime() {
 	a.bookState, a.bookService, a.interactive, a.sessionStore, a.session, a.versionService, a.activeInteractiveRun = nil, nil, nil, nil, nil, nil, nil
 }
 
-// Close stops background work owned by the current workspace runtime.
+const appShutdownTimeout = 6 * time.Second
+
+// Close stops background work owned by the current workspace runtime within a bounded deadline.
 func (a *App) Close() {
+	a.closeWithTimeout(appShutdownTimeout)
+}
+
+func (a *App) closeWithTimeout(timeout time.Duration) {
 	if a == nil {
 		return
 	}
 	a.closeOnce.Do(func() {
 		started := time.Now()
-		slog.Info("app_shutdown_started")
+		slog.Info("app_shutdown_started", "timeout", timeout)
 		defer func() { slog.Info("app_shutdown_finished", "duration", time.Since(started)) }()
 		a.ensureServices()
 		a.mu.Lock()
 		a.closed = true
+		rootCancel := a.rootCancel
 		rootScope, verSvc, wsFiles, intStore, sessStore := a.rootScope, a.versionService, a.workspaceFiles, a.interactive, a.sessionStore
 		a.mu.Unlock()
 
-		ctx := context.Background()
+		// Cancel the root application context first so in-flight warmups,
+		// schedulers, and external runtime probes unblock before draining.
+		if rootCancel != nil {
+			rootCancel()
+		}
+		if timeout <= 0 {
+			timeout = appShutdownTimeout
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
 		logErr := func(msg string, err error) {
 			if err != nil {
 				slog.ErrorContext(ctx, msg, "error", err)
@@ -537,7 +561,7 @@ func (a *App) Close() {
 			logErr("[app] close durable agent runtime failed", a.executionRuntime.Close(ctx))
 		}
 		if a.agentEngines != nil {
-			logErr("Close external Agent connections failed", a.agentEngines.Close())
+			logErr("Close external Agent connections failed", a.agentEngines.CloseContext(ctx))
 		}
 	})
 }

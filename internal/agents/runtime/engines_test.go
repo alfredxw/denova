@@ -401,3 +401,63 @@ func TestExternalCoordinatorRetryGoalAndMaintain(t *testing.T) {
 		t.Fatalf("Maintain idempotency failed: runs=%d r1=%+v r2=%+v", runs, r1, r2)
 	}
 }
+
+type blockingCloseConn struct {
+	*fakeConn
+	closeBlock chan struct{}
+	closed     atomic.Int32
+}
+
+func (c *blockingCloseConn) Close() error {
+	c.closed.Add(1)
+	if c.closeBlock != nil {
+		<-c.closeBlock
+	}
+	return nil
+}
+
+func TestEnginesCloseContextDoesNotBlockOnActiveProbeAndRespectsDeadline(t *testing.T) {
+	probeEntered := make(chan struct{})
+	probeRelease := make(chan struct{})
+	lateConn := &blockingCloseConn{fakeConn: &fakeConn{state: external.ConnectionState{Status: "ready"}}}
+	stuckConn := &blockingCloseConn{
+		fakeConn:   &fakeConn{state: external.ConnectionState{Status: "ready"}},
+		closeBlock: make(chan struct{}),
+	}
+
+	engines := NewEngines()
+	engines.entries[config.RuntimeCodex].factory = func(context.Context) (external.Connection, error) {
+		close(probeEntered)
+		<-probeRelease
+		return lateConn, nil
+	}
+	// Pre-populate Claude with a connection whose Close blocks.
+	engines.entries[config.RuntimeClaude].connection = stuckConn
+
+	// Start a slow Codex probe that holds entry.probeMu.
+	probeDone := make(chan struct{})
+	go func() {
+		defer close(probeDone)
+		_, _ = engines.Check(context.Background(), config.RuntimeCodex)
+	}()
+	<-probeEntered
+
+	closeCtx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	err := engines.CloseContext(closeCtx)
+	if err == nil || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected deadline error from wedged connection close, got %v", err)
+	}
+	if time.Since(started) > time.Second {
+		t.Fatalf("CloseContext blocked past deadline: %v", time.Since(started))
+	}
+
+	// Releasing the late probe must close its freshly created connection instead of leaking it.
+	close(probeRelease)
+	<-probeDone
+	if lateConn.closed.Load() != 1 {
+		t.Fatalf("expected late probe connection to be closed immediately, closes=%d", lateConn.closed.Load())
+	}
+	close(stuckConn.closeBlock)
+}

@@ -1,5 +1,6 @@
 import { fetch as nativeFetch } from '@mygo-plugins/fetch'
 import type { UpdateStatus } from '@/features/settings/types'
+import { prepareDesktopQuit, type DesktopQuitFlushResult } from '@/hooks/useAutoSave'
 
 /** Optional shell capabilities. Business data and Agent operations always use HTTP API. */
 export interface DesktopBridge {
@@ -17,7 +18,12 @@ export interface DesktopBridge {
   }
 }
 
-declare global { interface Window { denovaDesktop?: DesktopBridge } }
+declare global {
+  interface Window {
+    denovaDesktop?: DesktopBridge
+    __denovaPrepareQuit?: (mode?: 'auto' | 'force') => Promise<DesktopQuitFlushResult>
+  }
+}
 
 export const desktopBridge = (): DesktopBridge | undefined => window.denovaDesktop
 
@@ -31,4 +37,10 @@ export function installDesktopFetch() {
     const target = `http://mygo.localhost${url.pathname}${url.search}`
     return nativeFetch(input instanceof Request ? new Request(target, input) : target, init)
   }
+}
+
+/** Exposes the unified draft-flush handshake invoked by the native desktop shell before shutdown. */
+export function installDesktopQuitHandshake() {
+  if (!desktopBridge()) return
+  window.__denovaPrepareQuit = (mode = 'auto') => prepareDesktopQuit(mode)
 }

@@ -29,9 +29,20 @@ export class WorkspaceFileRevisionConflictError extends Error {
   }
 }
 
-/** Coordinates browser lifecycle protection (beforeunload / visibilitychange / pagehide) across mounted editors. */
+/** Classifies a dirty draft during desktop quit: auto flushes silently, manual prompts, conflict requires user review. */
+export type DirtyDraftQuitState = 'clean' | 'auto' | 'manual' | 'conflict'
+
+export interface DesktopQuitFlushResult {
+  status: 'clean' | 'flushed' | 'unsaved_manual' | 'conflict' | 'failed'
+  dirtyCount: number
+  flushedCount: number
+  items: string[]
+}
+
+/** Coordinates browser lifecycle protection (beforeunload / visibilitychange / pagehide) and desktop quit flush across mounted editors. */
 export interface DirtyDraftGuard {
   workspace: string; fileName: string; hasUnsavedChanges: () => boolean
+  quitState?: () => DirtyDraftQuitState
   flush: () => Promise<boolean>; flushOnHide?: () => Promise<boolean>
 }
 
@@ -84,6 +95,66 @@ export async function flushRegisteredDirtyDrafts(predicate?: (guard: DirtyDraftG
     }
   }))
   return results.every(Boolean)
+}
+
+function classifyQuitGuard(guard: DirtyDraftGuard): DirtyDraftQuitState {
+  if (guard.quitState) return guard.quitState()
+  return guard.hasUnsavedChanges() ? 'auto' : 'clean'
+}
+
+/**
+ * Prepares mounted editors and settings queues for desktop application exit.
+ * In 'auto' mode, auto-saved drafts flush silently while manual-save drafts and
+ * unresolved conflicts are reported so the shell can prompt the user.
+ * In 'force' mode (after user chooses "Save & Quit"), manual-save drafts flush too.
+ */
+export async function prepareDesktopQuit(mode: 'auto' | 'force' = 'auto'): Promise<DesktopQuitFlushResult> {
+  const snapshot = [...dirtyGuards]
+  const toFlush: DirtyDraftGuard[] = []
+  const manualItems: string[] = []
+  const conflictItems: string[] = []
+  const failedItems: string[] = []
+
+  for (const guard of snapshot) {
+    const state = classifyQuitGuard(guard)
+    if (state === 'clean') continue
+    switch (state) {
+      case 'conflict':
+        conflictItems.push(guard.fileName)
+        break
+      case 'manual':
+        if (mode === 'force') toFlush.push(guard)
+        else manualItems.push(guard.fileName)
+        break
+      case 'auto':
+        toFlush.push(guard)
+        break
+    }
+  }
+
+  let flushedCount = 0
+  await Promise.all(toFlush.map(async (guard) => {
+    try {
+      const ok = await guard.flush()
+      if (ok) {
+        flushedCount += 1
+        return
+      }
+      if (classifyQuitGuard(guard) === 'conflict') conflictItems.push(guard.fileName)
+      else failedItems.push(guard.fileName)
+    } catch (error) {
+      console.error('[useAutoSave] desktop quit flush failed', { workspace: guard.workspace, fileName: guard.fileName, error })
+      if (classifyQuitGuard(guard) === 'conflict') conflictItems.push(guard.fileName)
+      else failedItems.push(guard.fileName)
+    }
+  }))
+
+  const dirtyCount = conflictItems.length + failedItems.length + manualItems.length
+  if (conflictItems.length > 0) return { status: 'conflict', dirtyCount, flushedCount, items: conflictItems }
+  if (failedItems.length > 0) return { status: 'failed', dirtyCount, flushedCount, items: failedItems }
+  if (manualItems.length > 0) return { status: 'unsaved_manual', dirtyCount, flushedCount, items: manualItems }
+  if (flushedCount > 0) return { status: 'flushed', dirtyCount: 0, flushedCount, items: [] }
+  return { status: 'clean', dirtyCount: 0, flushedCount: 0, items: [] }
 }
 
 export interface AutoSaveQueueRequest<T> { scopeKey: string; value: T }
@@ -470,6 +541,13 @@ export function useAutoSave<
     else edit(req)
   }, [active, block, cancel, draft, edit, hasWork, makeRequest, reload, scopeKey, unblock, valid])
 
+  const hasUnsavedChanges = useCallback(() => {
+    if (hasWork()) return true
+    const opts = optsRef.current, s = stateRef.current
+    if (!opts.active || !opts.draft) return false
+    return opts.draft.id === s.resourceId && opts.signature(buildPayload(opts.draft)) !== s.savedSignature
+  }, [hasWork])
+
   const error = queue.error instanceof Error ? queue.error.message : queue.error === null ? null : String(queue.error)
-  return { cancelPending: cancel, flushPending, isBaselineAcknowledged, resetBaseline, saveNow, status: queue.status, error, retry: () => saveNow('manual') }
+  return { cancelPending: cancel, flushPending, hasUnsavedChanges, isBaselineAcknowledged, resetBaseline, saveNow, status: queue.status, error, retry: () => saveNow('manual') }
 }

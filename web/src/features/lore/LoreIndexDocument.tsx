@@ -33,7 +33,7 @@ import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 import { novaEase } from '@/features/motion/motion-tokens'
-import { useAutoSave } from '@/hooks/useAutoSave'
+import { registerDirtyDraftGuard, useAutoSave } from '@/hooks/useAutoSave'
 import { loreImageURL, updateProjectLoreItem, type LoreItem } from '@/lib/api'
 import { getLoreIndex, previewLoreIndex, updateLoreIndex } from '@/lib/api-client/lore'
 import type { LoreIndexDetail, LoreIndexGroup, LoreIndexGuide, LoreIndexMembership, LoreIndexPreview as Preview, LoreIndexSnapshot } from '@/lib/api-client/types'
@@ -318,6 +318,15 @@ export function LoreIndexDocument({ projectId, items, headerActionsTarget, onSel
 
   const flush = useCallback(async () => { if (!refs.current.draft) return !query.isError; if (!valid) { toast.error(t('lore.index.invalid')); return false } try { await autosave.saveNow('manual'); return true } catch (error) { reportError(error); return false } }, [autosave.saveNow, query.isError, reportError, t, valid])
   useEffect(() => { onFlushHandlerChange(flush); return () => onFlushHandlerChange(null) }, [flush, onFlushHandlerChange])
+  useEffect(() => {
+    if (!projectId) return
+    return registerDirtyDraftGuard({
+      workspace: projectId,
+      fileName: 'setting/lore/index.json',
+      hasUnsavedChanges: () => autosave.hasUnsavedChanges(),
+      flush,
+    })
+  }, [autosave.hasUnsavedChanges, flush, projectId])
 
   useEffect(() => {
     if (!guide) return

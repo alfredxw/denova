@@ -341,6 +341,12 @@ export function useEditorDraftPersistence(options: UseEditorDraftPersistenceOpti
     return registerDirtyDraftGuard({
       workspace, fileName,
       hasUnsavedChanges: () => Boolean(s.fileName && (hasPending() || s.conflict)),
+      quitState: () => {
+        if (!s.fileName) return 'clean'
+        if (s.conflict) return 'conflict'
+        if (!hasPending()) return 'clean'
+        return optsRef.current.autoSaveEnabled ? 'auto' : 'manual'
+      },
       flush: async () => (!canFlush() ? false : hasPending() ? flushCurrentDraft() : true),
       flushOnHide: async () => (!optsRef.current.autoSaveEnabled ? true : !canFlush() ? false : hasPending() ? saveEditorContent('auto') : true),
     })

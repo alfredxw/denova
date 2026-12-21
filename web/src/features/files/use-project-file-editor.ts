@@ -98,6 +98,11 @@ export function useProjectFileEditor({ projectId, selectedPath, autoSaveEnabled,
         const { document: doc, dirty: isDirty, status: s } = stateRef.current
         return Boolean(doc?.kind === 'text' && doc.editable && (isDirty || s === 'saving' || s === 'error'))
       },
+      quitState: () => {
+        const { document: doc, dirty: isDirty, status: s, autoSaveEnabled } = stateRef.current
+        if (!doc || doc.kind !== 'text' || !doc.editable || (!isDirty && s !== 'saving' && s !== 'error')) return 'clean'
+        return autoSaveEnabled ? 'auto' : 'manual'
+      },
       flush: () => flush(false),
       flushOnHide: () => (stateRef.current.autoSaveEnabled ? flush(false) : Promise.resolve(true)),
     })

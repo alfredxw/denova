@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createSettingsMergePatch, fetchSettings, patchSettings, refreshSettings } from '@/features/settings/api'
 import { GLOBAL_SETTINGS_TARGET, subscribeSettingsTarget } from '@/features/settings/query'
 import type { LayeredSettings, Settings } from '@/features/settings/types'
-import { useAutoSaveQueue } from '@/hooks/useAutoSave'
+import { registerDirtyDraftGuard, useAutoSaveQueue } from '@/hooks/useAutoSave'
 import { saveWithRevisionRecovery } from '@/lib/revision-conflict'
 import { rebaseJSONWithRecovery } from '@/lib/three-way-rebase'
 
@@ -167,6 +167,12 @@ export function usePersistedUserSettings<TDefaults extends PersistedStringSettin
 
   const isSaving = useCallback((key: keyof TDefaults) => savingKeys.has(key as PersistedStringSettingKey), [savingKeys])
   const flushPending = useCallback(async () => { if (!lane.hasWork()) return true; await lane.flush(); return lane.getSnapshot().status !== 'error' }, [lane])
+  useEffect(() => registerDirtyDraftGuard({
+    workspace: 'global',
+    fileName: eventSource,
+    hasUnsavedChanges: () => lane.hasWork() || pendingRef.current.size > 0,
+    flush: flushPending,
+  }), [eventSource, flushPending, lane])
 
   return useMemo(() => ({ values, loading, isSaving, persist, reload: load, flushPending }), [flushPending, isSaving, load, loading, persist, values])
 }

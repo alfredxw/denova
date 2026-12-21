@@ -3,7 +3,7 @@ import { useTranslation } from 'react-i18next'
 import type { DocumentReviewSnapshot } from '@/components/Editor/documentReviewAnchors'
 import { normalizeEditorText } from '@/components/Editor/editorDocument'
 import type { EditorFlushHandler } from '@/components/Editor/useEditorDraftPersistence'
-import { useAutoSave } from '@/hooks/useAutoSave'
+import { registerDirtyDraftGuard, useAutoSave } from '@/hooks/useAutoSave'
 import { deleteProjectLoreItem, getProjectLoreItems, updateProjectLoreItem, type LoreItem, type LoreItemInput } from '@/lib/api'
 import { rebaseJSONValue, rebaseJSONWithRecovery } from '@/lib/three-way-rebase'
 import { toast } from '@/lib/toast'
@@ -89,6 +89,15 @@ export function useLoreWorkspace({ active = true, projectId, refreshSignal = 0, 
 
   const flush = useCallback(async () => { if (!stateRef.current.draft) return true; try { await autosave.saveNow('auto'); return true } catch (cause) { reportErr('failed to flush lore draft', cause); return false } }, [autosave.saveNow, reportErr])
   useEffect(() => { onFlushHandlerChange(flush); return () => onFlushHandlerChange(null) }, [flush, onFlushHandlerChange])
+  useEffect(() => {
+    if (!projectId) return
+    return registerDirtyDraftGuard({
+      workspace: projectId,
+      fileName: 'setting/lore/items.json',
+      hasUnsavedChanges: () => autosave.hasUnsavedChanges(),
+      flush,
+    })
+  }, [autosave.hasUnsavedChanges, flush, projectId])
   useEffect(() => { seq.current.refresh = refreshSignal; setItems([]); setActiveId(''); setDraft(null); setTagDraft(''); setBaseline(null); setLoading(true); seq.current.rebase++; return () => { seq.current.request++; seq.current.rebase++ } }, [projectId])
   useEffect(() => { if (active) void reload() }, [active, reload])
   useEffect(() => { if (seq.current.refresh !== refreshSignal) { seq.current.refresh = refreshSignal; void reload(activeId) } }, [activeId, refreshSignal, reload])

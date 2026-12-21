@@ -3,7 +3,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { APIError } from '@/lib/api-client'
 import * as conflictAPI from '@/lib/api-client/autosave-conflicts'
 import { AUTOSAVE_CONFLICT_PRESERVED_EVENT } from '@/lib/three-way-rebase'
-import { AutoSaveBlockedError, createAutoSaveQueue, flushRegisteredDirtyDrafts, registerDirtyDraftGuard, useAutoSave } from './useAutoSave'
+import { AutoSaveBlockedError, createAutoSaveQueue, flushRegisteredDirtyDrafts, prepareDesktopQuit, registerDirtyDraftGuard, useAutoSave } from './useAutoSave'
+import { installDesktopQuitHandshake, type DesktopBridge } from '@/lib/desktop'
 
 function deferred<T = void>() {
   let resolve!: (v: T) => void
@@ -56,6 +57,78 @@ describe('createAutoSaveQueue & dirty draft guards', () => {
     expect(flushA).toHaveBeenCalledTimes(1); expect(flushB).not.toHaveBeenCalled()
     offA(); offB()
     expect(await flushRegisteredDirtyDrafts()).toBe(true); expect(flushA).toHaveBeenCalledTimes(1)
+  })
+
+  it('classifies auto, manual, conflict, and failed drafts during prepareDesktopQuit and installs desktop handshake', async () => {
+    expect(await prepareDesktopQuit('auto')).toEqual({ status: 'clean', dirtyCount: 0, flushedCount: 0, items: [] })
+
+    let autoDirty = true
+    let manualDirty = true
+    const flushAuto = vi.fn(async () => { autoDirty = false; return true })
+    const flushManual = vi.fn(async () => { manualDirty = false; return true })
+    const offAuto = registerDirtyDraftGuard({
+      workspace: 'proj-1', fileName: 'chapters/auto.md',
+      hasUnsavedChanges: () => autoDirty,
+      quitState: () => (autoDirty ? 'auto' : 'clean'),
+      flush: flushAuto,
+    })
+    const offManual = registerDirtyDraftGuard({
+      workspace: 'proj-1', fileName: 'chapters/manual.md',
+      hasUnsavedChanges: () => manualDirty,
+      quitState: () => (manualDirty ? 'manual' : 'clean'),
+      flush: flushManual,
+    })
+
+    // Auto pass flushes auto-saved drafts while reporting remaining manual-save drafts.
+    expect(await prepareDesktopQuit('auto')).toEqual({
+      status: 'unsaved_manual', dirtyCount: 1, flushedCount: 1, items: ['chapters/manual.md'],
+    })
+    expect(flushAuto).toHaveBeenCalledTimes(1)
+    expect(flushManual).not.toHaveBeenCalled()
+
+    // Force pass (user chose "Save and quit") flushes manual-save drafts too.
+    expect(await prepareDesktopQuit('force')).toEqual({
+      status: 'flushed', dirtyCount: 0, flushedCount: 1, items: [],
+    })
+    expect(flushManual).toHaveBeenCalledTimes(1)
+    offAuto(); offManual()
+
+    // Conflict takes priority over failed and manual guards.
+    const offConflict = registerDirtyDraftGuard({
+      workspace: 'proj-1', fileName: 'chapters/conflict.md',
+      hasUnsavedChanges: () => true,
+      quitState: () => 'conflict',
+      flush: vi.fn().mockResolvedValue(false),
+    })
+    const offFailed = registerDirtyDraftGuard({
+      workspace: 'proj-1', fileName: 'setting/lore/items.json',
+      hasUnsavedChanges: () => true,
+      flush: vi.fn().mockResolvedValue(false),
+    })
+    expect(await prepareDesktopQuit('auto')).toEqual({
+      status: 'conflict', dirtyCount: 2, flushedCount: 0, items: ['chapters/conflict.md'],
+    })
+    offConflict()
+    expect(await prepareDesktopQuit('auto')).toEqual({
+      status: 'failed', dirtyCount: 1, flushedCount: 0, items: ['setting/lore/items.json'],
+    })
+    offFailed()
+
+    // Desktop handshake installs window.__denovaPrepareQuit only when denovaDesktop bridge exists.
+    delete window.__denovaPrepareQuit
+    delete window.denovaDesktop
+    installDesktopQuitHandshake()
+    expect(window.__denovaPrepareQuit).toBeUndefined()
+
+    window.denovaDesktop = { platform: 'darwin', backendOrigin: 'http://127.0.0.1:0' } as DesktopBridge
+    try {
+      installDesktopQuitHandshake()
+      expect(typeof window.__denovaPrepareQuit).toBe('function')
+      expect(await window.__denovaPrepareQuit!('auto')).toEqual({ status: 'clean', dirtyCount: 0, flushedCount: 0, items: [] })
+    } finally {
+      delete window.__denovaPrepareQuit
+      delete window.denovaDesktop
+    }
   })
 })
 

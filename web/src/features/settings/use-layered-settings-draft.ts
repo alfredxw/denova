@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react'
-import { useAutoSaveQueue } from '@/hooks/useAutoSave'
+import { registerDirtyDraftGuard, useAutoSaveQueue } from '@/hooks/useAutoSave'
 import { queryClient } from '@/lib/query-client'
 import { saveWithRevisionRecovery } from '@/lib/revision-conflict'
 import { rebaseJSONValue, rebaseJSONWithRecovery } from '@/lib/three-way-rebase'
@@ -88,7 +88,12 @@ function useSettingsLayerAutoSave(options: {
     if (snap.status === 'error') throw snap.error
     return result
   }, [cancel, edit, flushQueue, getSnapshot, hasWork])
-  return { flush, status: queue.status, error: queue.error === null ? null : errMsg(queue.error) }
+  const hasUnsavedChanges = useCallback(() => {
+    const s = sRef.current
+    if (!optsRef.current.ready || s.waitingSync) return false
+    return hasWork() || s.latestKey !== s.baseline
+  }, [hasWork])
+  return { flush, hasUnsavedChanges, status: queue.status, error: queue.error === null ? null : errMsg(queue.error) }
 }
 
 /** Owns independent user/workspace drafts, rebases external updates, and serializes saves per layer. */
@@ -179,6 +184,24 @@ export function useLayeredSettingsDraft({ target, layer, sourcePrefix, loadSetti
     try { return await (layer === 'user' ? userAuto.flush : wsAuto.flush)() }
     catch (cause) { if (refs.current.mounted) setError(errMsg(cause)); throw cause }
   }, [layer, userAuto.flush, wsAuto.flush])
+
+  useEffect(() => registerDirtyDraftGuard({
+    workspace: targetKind === 'project' ? projectId : 'global',
+    fileName: `settings:${sourcePrefix}`,
+    hasUnsavedChanges: () => userAuto.hasUnsavedChanges() || wsAuto.hasUnsavedChanges(),
+    flush: async () => {
+      try {
+        await Promise.all([
+          userAuto.hasUnsavedChanges() ? userAuto.flush() : Promise.resolve(null),
+          wsAuto.hasUnsavedChanges() ? wsAuto.flush() : Promise.resolve(null),
+        ])
+        return true
+      } catch (cause) {
+        if (refs.current.mounted) setError(errMsg(cause))
+        return false
+      }
+    },
+  }), [projectId, sourcePrefix, targetKind, userAuto.flush, userAuto.hasUnsavedChanges, wsAuto.flush, wsAuto.hasUnsavedChanges])
 
   return { layered, draft: drafts[layer], setDraft, saving: savingLayers.user || savingLayers.workspace, autosaveStatus: activeAuto.status, autosaveError: activeAuto.error, error, setError, reload, saveNow }
 }

@@ -61,7 +61,20 @@ type activity struct {
 	Policy    struct{ Check, Download bool } `json:"policy"`
 }
 
-func startBackend(resources, userData, dataDir, origin string, development bool) (*backend, error) {
+const (
+	defaultInspectTimeout   = 15 * time.Second
+	defaultStopGraceTimeout = 8 * time.Second
+	defaultStopTermTimeout  = 2 * time.Second
+	defaultStopKillTimeout  = 2 * time.Second
+)
+
+func startBackend(ctx context.Context, resources, userData, dataDir, origin string, development bool) (*backend, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	name := "denova"
 	if runtime.GOOS == "windows" {
 		name += ".exe"
@@ -74,9 +87,13 @@ func startBackend(resources, userData, dataDir, origin string, development bool)
 	if development {
 		args = []string{"--dev-mode"}
 	}
+	env := backendEnvironmentContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	b := &backend{token: hex.EncodeToString(token), replies: make(chan backendReply, 8), done: make(chan struct{})}
 	b.cmd = exec.Command(filepath.Join(resources, "backend", name), args...)
-	b.cmd.Dir, b.cmd.Env, b.cmd.Stderr = userData, append(backendEnvironment(), "DENOVA_DIR="+dataDir), backendLog{}
+	b.cmd.Dir, b.cmd.Env, b.cmd.Stderr = userData, append(env, "DENOVA_DIR="+dataDir), backendLog{}
 	hideChildWindow(b.cmd)
 	var err error
 	if b.in, err = b.cmd.StdinPipe(); err != nil {
@@ -111,28 +128,32 @@ func startBackend(resources, userData, dataDir, origin string, development bool)
 				slog.Error("Invalid desktop backend reply", "error", err)
 				continue
 			}
-			b.replies <- reply
+			select {
+			case b.replies <- reply:
+			default:
+				slog.Warn("Dropped unread desktop backend reply", "id", reply.ID, "type", reply.Type)
+			}
 		}
 		if err := scanner.Err(); err != nil {
 			b.err = err
 		}
 	}()
 	if err := json.NewEncoder(b.in).Encode(map[string]any{"type": "start", "token": b.token, "origin": origin}); err != nil {
-		b.stop()
+		b.stopWithTimeout(2*time.Second, time.Second, nil)
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	readyCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
 	defer cancel()
 	select {
 	case reply, ok := <-b.replies:
 		if !ok || reply.Type != "ready" {
-			b.stop()
+			b.stopWithTimeout(2*time.Second, time.Second, nil)
 			return nil, errors.New("backend exited before readiness")
 		}
 		b.url, b.locale = reply.URL, reply.Locale
-	case <-ctx.Done():
-		b.stop()
-		return nil, ctx.Err()
+	case <-readyCtx.Done():
+		b.stopWithTimeout(2*time.Second, time.Second, nil)
+		return nil, readyCtx.Err()
 	}
 	return b, nil
 }
@@ -143,12 +164,18 @@ func (b *backend) request(ctx context.Context, kind string, result any) error {
 	if b.stopping.Load() {
 		return errors.New("backend is stopping")
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	b.nextID++
 	if err := json.NewEncoder(b.in).Encode(map[string]any{"id": b.nextID, "type": kind}); err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, defaultInspectTimeout)
+		defer cancel()
+	}
 	for {
 		select {
 		case reply, ok := <-b.replies:
@@ -169,13 +196,73 @@ func (b *backend) request(ctx context.Context, kind string, result any) error {
 }
 
 func (b *backend) stop() {
+	b.stopWithTimeout(defaultStopGraceTimeout, defaultStopTermTimeout, nil)
+}
+
+func (b *backend) stopWithTimeout(grace, term time.Duration, force <-chan struct{}) {
 	if b == nil {
 		return
 	}
-	if !b.stopping.Swap(true) {
-		_ = b.in.Close()
+	if grace <= 0 {
+		grace = defaultStopGraceTimeout
 	}
-	<-b.done
+	if term <= 0 {
+		term = defaultStopTermTimeout
+	}
+	if !b.stopping.Swap(true) {
+		if b.in != nil {
+			_ = b.in.Close()
+		}
+	}
+	if waitDoneOr(b.done, grace, force) {
+		return
+	}
+	if b.cmd != nil && b.cmd.Process != nil {
+		slog.Warn("Desktop backend did not exit within grace period; sending termination signal", "pid", b.cmd.Process.Pid, "grace", grace)
+		if err := terminateBackendProcess(b.cmd.Process); err != nil {
+			slog.Warn("Desktop backend termination signal failed", "pid", b.cmd.Process.Pid, "error", err)
+		}
+	}
+	if waitDoneOr(b.done, term, force) {
+		return
+	}
+	if b.cmd != nil && b.cmd.Process != nil {
+		slog.Warn("Desktop backend did not exit after termination signal; killing process", "pid", b.cmd.Process.Pid)
+		if err := b.cmd.Process.Kill(); err != nil {
+			slog.Warn("Desktop backend kill failed", "pid", b.cmd.Process.Pid, "error", err)
+		}
+	}
+	if !waitDoneOr(b.done, defaultStopKillTimeout, nil) {
+		slog.Error("Desktop backend wait timed out after kill")
+	}
+}
+
+func waitDoneOr(done <-chan struct{}, timeout time.Duration, force <-chan struct{}) bool {
+	if done == nil {
+		return true
+	}
+	select {
+	case <-done:
+		return true
+	default:
+	}
+	if force != nil {
+		select {
+		case <-force:
+			return false
+		default:
+		}
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-force:
+		return false
+	case <-timer.C:
+		return false
+	}
 }
 
 type backendLog struct{}
@@ -187,13 +274,20 @@ func (backendLog) Write(data []byte) (int, error) {
 
 // backendEnvironment supplies the login PATH on macOS GUI launches while preserving explicit PATH overrides.
 func backendEnvironment() []string {
+	return backendEnvironmentContext(context.Background())
+}
+
+func backendEnvironmentContext(ctx context.Context) []string {
 	env := os.Environ()
 	if runtime.GOOS != "darwin" || os.Getenv("PATH") != "/usr/bin:/bin:/usr/sbin:/sbin" {
 		return env
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	envCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	snapshot, err := hostruntime.ResolveEnvironment(ctx, hostruntime.EnvironmentOptions{})
+	snapshot, err := hostruntime.ResolveEnvironment(envCtx, hostruntime.EnvironmentOptions{})
 	if err != nil {
 		slog.Warn("Login PATH unavailable; using inherited desktop PATH", "error", err)
 		return env

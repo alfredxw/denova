@@ -554,17 +554,17 @@ func (s *Service) Close(ctx context.Context) {
 	if s == nil {
 		return
 	}
-	s.admission.Lock()
+	ctx = cmp.Or(ctx, context.Background())
+	// Do not block shutdown indefinitely on s.admission if an external probe is still running.
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
-		s.admission.Unlock()
 		return
 	}
 	s.closed = true
 	runs, projects := slices.Collect(maps.Values(s.active)), slices.Collect(maps.Values(s.projects))
+	s.projects = map[string]*projectRuntime{}
 	s.mu.Unlock()
-	s.admission.Unlock()
 
 	s.storeMu.Lock()
 	cachedStores := slices.Collect(maps.Values(s.stores))
@@ -576,6 +576,7 @@ func (s *Service) Close(ctx context.Context) {
 			active.task.Abort()
 		}
 	}
+	timedOut := false
 	for _, active := range runs {
 		if active == nil || active.task == nil {
 			continue
@@ -583,7 +584,11 @@ func (s *Service) Close(ctx context.Context) {
 		select {
 		case <-active.task.Done():
 		case <-ctx.Done():
-			return
+			slog.WarnContext(ctx, "[app/agentchat] shutdown deadline reached while waiting for active runs", "error", ctx.Err())
+			timedOut = true
+		}
+		if timedOut {
+			break
 		}
 	}
 	for _, project := range projects {

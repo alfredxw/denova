@@ -45,8 +45,12 @@ type shell struct {
 	preferencesMu       sync.Mutex
 	preferences         preferences
 	operation           sync.Mutex
+	startupMu           sync.Mutex
+	startupCancel       context.CancelFunc
 	allowQuit           atomic.Bool
 	recovering          atomic.Bool
+	shutdown            shutdownCoordinator
+	hooks               shutdownHooks
 }
 
 func Run() error {
@@ -117,32 +121,20 @@ func Run() error {
 		return err
 	}
 	mygo.App.OnBeforeQuit(func(e *mygo.QuitEvent) {
-		slog.Info("Desktop quit requested", "allowed", s.allowQuit.Load())
+		slog.Info("Desktop quit requested", "allowed", s.allowQuit.Load(), "shutdown_phase", s.shutdown.currentPhase().String())
 		if s.allowQuit.Load() {
 			return
 		}
-		if !s.operation.TryLock() {
-			slog.Info("Desktop quit deferred", "reason", "another shell operation is running")
-			e.PreventDefault()
-			return
-		}
-		defer s.operation.Unlock()
-		ok, err := s.confirmStop(context.Background(), "quit")
-		if err != nil {
-			s.showError(err)
-		}
-		if err != nil || !ok {
-			e.PreventDefault()
-			return
-		}
-		s.allowQuit.Store(true)
-		if b := s.backend.Load(); b != nil {
-			b.stopping.Store(true)
-			_ = b.in.Close()
-		}
+		// Never block the OS main thread in OnBeforeQuit; delegate draft flush,
+		// backend inspection, and bounded teardown to the async coordinator.
+		e.PreventDefault()
+		s.requestShutdown(shutdownTriggerQuit)
 	})
 	mygo.App.OnQuit(func() {
-		s.backend.Load().stop()
+		// Safety net if OnQuit runs without passing through the coordinator.
+		if b := s.backend.Swap(nil); b != nil {
+			b.stopWithTimeout(2*time.Second, time.Second, nil)
+		}
 		slog.Info("Desktop shutdown completed")
 	})
 	mygo.App.OnWindowAllClosed(func() {})
@@ -152,7 +144,7 @@ func Run() error {
 			if strings.HasPrefix(arg, "--quit-pid=") {
 				if arg == fmt.Sprintf("--quit-pid=%d", os.Getpid()) {
 					slog.Info("Desktop restart quit requested")
-					s.async("restart quit", s.quit)
+					s.requestShutdown(shutdownTriggerRestartPID)
 				}
 				return
 			}
@@ -161,18 +153,20 @@ func Run() error {
 	})
 	mygo.App.WhenReady(func() { s.async("startup", s.startup) })
 
-	signals := make(chan os.Signal, 1)
+	signals := make(chan os.Signal, 2)
 	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(signals)
 	done := make(chan struct{})
 	defer close(done)
 	s.async("signals", func() error {
-		select {
-		case <-signals:
-			mygo.App.Quit()
-		case <-done:
+		for {
+			select {
+			case <-signals:
+				s.requestShutdown(shutdownTriggerSignal)
+			case <-done:
+				return nil
+			}
 		}
-		return nil
 	})
 	return mygo.App.Run()
 }
@@ -213,17 +207,45 @@ func (s *shell) startup() error {
 		}
 		s.tray.OnClick(s.focus)
 	}
+	ctx, finishStartup := s.beginStartup()
+	defer finishStartup()
 	s.operation.Lock()
-	if s.allowQuit.Load() {
+	if s.allowQuit.Load() || s.shutdown.isActive() {
 		s.operation.Unlock()
 		return nil
 	}
-	startErr := s.start()
+	startErr := s.start(ctx)
 	s.operation.Unlock()
-	if startErr != nil {
+	if startErr != nil && !s.allowQuit.Load() && !s.shutdown.isActive() {
 		s.recover(startErr)
 	}
 	return nil
+}
+
+func (s *shell) beginStartup() (context.Context, func()) {
+	ctx, cancel := context.WithCancel(context.Background())
+	s.startupMu.Lock()
+	if s.allowQuit.Load() || s.shutdown.isActive() {
+		cancel()
+	} else {
+		s.startupCancel = cancel
+	}
+	s.startupMu.Unlock()
+	return ctx, func() {
+		cancel()
+		s.startupMu.Lock()
+		s.startupCancel = nil
+		s.startupMu.Unlock()
+	}
+}
+
+func (s *shell) cancelStartup() {
+	s.startupMu.Lock()
+	cancel := s.startupCancel
+	s.startupMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 }
 
 func (s *shell) prefs() preferences {
@@ -254,8 +276,7 @@ func (s *shell) t(key string) string {
 }
 
 func (s *shell) quitNow() {
-	s.allowQuit.Store(true)
-	mygo.App.Quit()
+	s.requestShutdown(shutdownTriggerImmediate)
 }
 
 func (s *shell) async(name string, fn func() error) {
@@ -310,45 +331,19 @@ func (s *shell) chooseData() (bool, error) {
 	return err == nil, err
 }
 
-func (s *shell) confirmStop(ctx context.Context, reason string) (bool, error) {
-	b := s.backend.Load()
-	if b == nil || b.stopping.Load() {
-		return true, nil
-	}
-	var act activity
-	if err := b.request(ctx, "inspect", &act); err != nil {
-		return false, err
-	}
-	slog.Info("Desktop activity inspected", "reason", reason, "active", act.Active, "scheduled", act.Scheduled)
-	if !act.Active && !act.Scheduled {
-		return true, nil
-	}
-	message, action := "quitMessage", "quit"
-	if reason == "data" {
-		message, action = "changeDataMessage", "changeDataConfirm"
-	}
-	result, err := mygo.Dialog.Message(mygo.MessageOptions{Message: s.t(message), Detail: s.t("quitDetail"), Buttons: []string{s.t("cancel"), s.t(action)}, CancelButton: 0})
-	return result.Button == 1, err
+func (s *shell) quit() error {
+	s.requestShutdown(shutdownTriggerQuit)
+	return nil
 }
 
-func (s *shell) quit() error { mygo.App.Quit(); return nil }
-
 func (s *shell) changeData(ctx context.Context) error {
-	if !s.operation.TryLock() {
+	done := s.requestShutdown(shutdownTriggerChangeData)
+	select {
+	case <-done:
 		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
-	defer s.operation.Unlock()
-	if ok, err := s.confirmStop(ctx, "data"); err != nil || !ok {
-		return err
-	}
-	if ok, err := s.chooseData(); err != nil || !ok {
-		return err
-	}
-	s.backend.Load().stop()
-	_ = os.Unsetenv("DENOVA_DIR")
-	s.allowQuit.Store(true)
-	mygo.App.Relaunch()
-	return nil
 }
 
 func (s *shell) menus() {
@@ -399,12 +394,17 @@ func (s *shell) menus() {
 	}
 }
 
-func (s *shell) start() error {
-	b, err := startBackend(s.resources, s.userData, s.prefs().DataDir, desktopOrigin(), mygo.IsDev() || slices.Contains(os.Args[1:], "--dev-mode"))
+func (s *shell) start(ctx context.Context) error {
+	b, err := startBackend(ctx, s.resources, s.userData, s.prefs().DataDir, desktopOrigin(), mygo.IsDev() || slices.Contains(os.Args[1:], "--dev-mode"))
 	if err != nil {
 		return err
 	}
 	s.backend.Store(b)
+	cleanupBackend := func() {
+		if s.backend.CompareAndSwap(b, nil) {
+			b.stop()
+		}
+	}
 	var locale string
 	version := mygo.App.Version()
 	if err = s.updatePrefs(func(p *preferences) bool {
@@ -417,12 +417,13 @@ func (s *shell) start() error {
 		p.Version, locale = version, p.Locale
 		return true
 	}); err != nil {
-		b.stop()
+		cleanupBackend()
 		return err
 	}
 	if _, statErr := os.Stat(filepath.Join(s.userData, "updater.json")); errors.Is(statErr, os.ErrNotExist) {
 		var a activity
-		if err := b.request(context.Background(), "inspect", &a); err != nil {
+		if err := b.request(ctx, "inspect", &a); err != nil {
+			cleanupBackend()
 			return err
 		}
 		updater.SetAutomaticDownloads(a.Policy.Download)
@@ -484,12 +485,12 @@ func (s *shell) start() error {
 		s.menus()
 	})
 	if err = w.Page().LoadURL("mygo://localhost/"); err != nil {
-		b.stop()
+		cleanupBackend()
 		return err
 	}
 	s.async("backend monitor", func() error {
 		<-b.done
-		if !b.stopping.Load() && !s.allowQuit.Load() {
+		if !b.stopping.Load() && !s.allowQuit.Load() && !s.shutdown.isActive() {
 			s.recover(fmt.Errorf("backend exited: %v", b.err))
 		}
 		return nil
@@ -507,16 +508,21 @@ func openExternal(raw string) {
 }
 
 func (s *shell) recover(cause error) {
-	if s.allowQuit.Load() || !s.recovering.CompareAndSwap(false, true) {
+	if s.allowQuit.Load() || s.shutdown.isActive() || !s.recovering.CompareAndSwap(false, true) {
 		return
 	}
 	defer s.recovering.Store(false)
-	s.operation.Lock()
-	defer s.operation.Unlock()
 	slog.Error("Desktop backend unavailable", "error", cause)
-	s.backend.Load().stop()
-	for !s.allowQuit.Load() {
+	s.operation.Lock()
+	if b := s.backend.Swap(nil); b != nil {
+		b.stop()
+	}
+	s.operation.Unlock()
+	for !s.allowQuit.Load() && !s.shutdown.isActive() {
 		result, err := mygo.Dialog.Message(mygo.MessageOptions{Type: mygo.MessageError, Message: s.t("failure"), Detail: s.t("failureDetail"), Buttons: []string{s.t("retry"), s.t("logs"), s.t("choose"), s.t("quit")}, CancelButton: 3})
+		if s.allowQuit.Load() || s.shutdown.isActive() {
+			return
+		}
 		if err != nil || result.Button == 3 {
 			s.quitNow()
 			return
@@ -533,7 +539,17 @@ func (s *shell) recover(cause error) {
 				continue
 			}
 		}
-		if err = s.start(); err == nil {
+		ctx, finishStartup := s.beginStartup()
+		s.operation.Lock()
+		if s.allowQuit.Load() || s.shutdown.isActive() {
+			s.operation.Unlock()
+			finishStartup()
+			return
+		}
+		err = s.start(ctx)
+		s.operation.Unlock()
+		finishStartup()
+		if err == nil {
 			return
 		}
 		slog.Error("Desktop recovery failed", "error", err)

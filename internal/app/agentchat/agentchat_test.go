@@ -15,6 +15,7 @@ import (
 	agentcompaction "denova/internal/agents/context/compaction"
 	"denova/internal/agents/conversationconfig"
 	agentexecution "denova/internal/agents/execution"
+	agentrun "denova/internal/agents/run"
 	agentruntime "denova/internal/agents/runtime"
 	"denova/internal/agents/session"
 	agenttool "denova/internal/agents/tool"
@@ -371,5 +372,43 @@ func TestCompactionLifecycleReleasesConversation(t *testing.T) {
 				_ = must(svc.PatchConversationConfig(t.Context(), binding, conversationconfig.Patch{}, 1))(t)
 			}
 		})
+	}
+}
+
+func TestServiceCloseDoesNotBlockOnAdmissionAndClosesStoresAfterDeadline(t *testing.T) {
+	svc := NewService(nil, nil)
+	storeDir := t.TempDir()
+	store, err := session.NewStore(storeDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release := make(chan struct{})
+	defer close(release)
+	wedged := apptask.New(func(context.Context, *apptask.Task, func(agentrun.Event)) {
+		<-release
+	})
+	svc.mu.Lock()
+	svc.active["proj/sess"] = &run{task: wedged}
+	svc.mu.Unlock()
+	svc.storeMu.Lock()
+	svc.stores["proj"] = cachedProjectSessionStore{dir: storeDir, store: store}
+	svc.storeMu.Unlock()
+
+	// Hold s.admission to simulate a stalled external CLI probe during shutdown.
+	svc.admission.Lock()
+	defer svc.admission.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	svc.Close(ctx)
+	if time.Since(started) > time.Second {
+		t.Fatalf("Service.Close blocked past deadline: %v", time.Since(started))
+	}
+	svc.storeMu.Lock()
+	remaining := len(svc.stores)
+	svc.storeMu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("expected cached stores to be cleared on close, remaining=%d", remaining)
 	}
 }
