@@ -295,6 +295,11 @@ func (s *Service) AcceptTurn(ctx context.Context, input TurnRequest) (*AcceptedT
 	accepted, err := executor.Start(acceptCtx, request, conversation, options, streamEmit)
 	releaseAcceptance()
 	if err != nil {
+		if cpHandle != nil && runtime.VersionService != nil {
+			if cancelErr := runtime.VersionService.CancelTurnCheckpoint(*cpHandle); cancelErr != nil {
+				slog.WarnContext(ctx, "[app/agentchat] cancel turn checkpoint failed", "project_id", binding.ProjectID, "run_id", cpHandle.RunID, "error", cancelErr)
+			}
+		}
 		cleanup(reservation, true, err)
 		switch {
 		case errors.Is(err, agentrun.ErrInvalidCommand):

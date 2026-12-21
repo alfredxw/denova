@@ -16,6 +16,7 @@ import (
 
 	"denova/internal/analytics"
 	"denova/internal/api/sse"
+	novaApp "denova/internal/app"
 	projectfilesapp "denova/internal/app/projectfiles"
 	"denova/internal/book"
 	"denova/internal/hostdialog"
@@ -390,6 +391,8 @@ func respondSnapshot[T any](c *app.RequestContext, val T, err error) {
 		writeError(c, 404, err.Error())
 	case errors.Is(err, book.ErrVersionClean):
 		writeErrorKey(c, 400, "api.versions.noChanges")
+	case errors.Is(err, novaApp.ErrAgentOperationActive):
+		writeErrorKey(c, 409, "api.versions.interactiveRunActive")
 	default:
 		writeError(c, 400, err.Error())
 	}

@@ -271,6 +271,7 @@ var catalog = map[string][2]string{
 	"api.versions.invalidRestoreRequest":             {"版本恢复请求格式不正确", "Invalid version restore request."},
 	"api.versions.idRequired":                        {"请提供版本 ID", "Version ID is required."},
 	"api.versions.noChanges":                         {"当前工作区没有可保存的变更", "The workspace has no changes to save."},
+	"api.versions.interactiveRunActive":              {"当前有正在进行的互动游戏回合，请先停止后再恢复版本", "An interactive story turn is currently running. Stop it before restoring a version."},
 	"api.workspace.summaryFailed":                    {"统计作品进度失败: {{detail}}", "Failed to calculate writing progress: {{detail}}"},
 	"api.workspace.chapterStatusPathRequired":        {"请提供章节 path", "Provide a chapter path."},
 	"api.workspace.chapterStatusFailed":              {"更新章节状态失败: {{detail}}", "Failed to update chapter status: {{detail}}"},

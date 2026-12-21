@@ -112,18 +112,21 @@ func (s *Service) openRepo(create bool) (*git.Repository, error) {
 }
 
 func (s *Service) commitWorkspaceSnapshot(repo *git.Repository, snapshot workspaceSnapshot, message, source string, metadata versionCommitMetadata, now time.Time) (plumbing.Hash, error) {
-	var parents []plumbing.Hash
-	if parent, err := versionRefOrHead(repo, versionHistoryReference); err == nil {
-		parents = []plumbing.Hash{parent}
-	} else if !errors.Is(err, plumbing.ErrReferenceNotFound) {
+	if err := s.ensureLegacyHistoryPinnedLocked(repo); err != nil {
 		return plumbing.ZeroHash, err
 	}
 	msg, err := formatCommitMessage(message, source, metadata)
 	if err != nil {
 		return plumbing.ZeroHash, err
 	}
-	hash, err := writeSnapshotCommit(repo, snapshot, parents, msg, now)
+	// History snapshots are parentless immutable commits pinned by independent refs
+	// so retention can drop expired auto-saves without rewriting any commit SHA-1.
+	hash, err := writeSnapshotCommit(repo, snapshot, nil, msg, now)
 	if err != nil {
+		return plumbing.ZeroHash, err
+	}
+	orderKey := s.nextSnapshotOrderKeyLocked(repo, now)
+	if err := repo.Storer.SetReference(plumbing.NewHashReference(snapshotRefName(orderKey, hash), hash)); err != nil {
 		return plumbing.ZeroHash, err
 	}
 	for _, ref := range []plumbing.ReferenceName{versionHistoryReference, versionCurrentReference} {
@@ -188,25 +191,6 @@ func writeSnapshotTree(repo *git.Repository, files []versionFileData) (plumbing.
 		return encodeGitObject(repo, &object.Tree{Entries: entries})
 	}
 	return encode(root)
-}
-
-func removeVersionExcludedIndexEntries(repo *git.Repository) error {
-	idx, err := repo.Storer.Index()
-	if err != nil {
-		return err
-	}
-	origLen := len(idx.Entries)
-	kept := idx.Entries[:0]
-	for _, e := range idx.Entries {
-		if !isVersionExcludedRelPath(e.Name) {
-			kept = append(kept, e)
-		}
-	}
-	if len(kept) == origLen {
-		return nil
-	}
-	idx.Entries = kept
-	return repo.Storer.SetIndex(idx)
 }
 
 func commitFilesFromRepo(repo *git.Repository, id string) (map[string]versionFileData, error) {

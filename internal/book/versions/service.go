@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -43,7 +44,14 @@ const (
 	versionMetadataTrailer        = "Denova-Metadata:"
 	versionCommitMetadataSchema   = 1
 	versionCommitMetadataSchemaV2 = 2
+	snapshotRefPrefix             = "refs/denova/snapshots/"
 	turnRefPrefix                 = "refs/denova/turns/"
+	inFlightRefPrefix             = "refs/denova/in-flight/"
+
+	defaultLooseObjectGrace  = time.Hour
+	defaultGCBatchThreshold  = 10
+	defaultGCCooldown        = 10 * time.Minute
+	defaultInFlightRefMaxAge = 24 * time.Hour
 )
 
 type VersionDiffComparison string
@@ -55,10 +63,11 @@ const (
 )
 
 var (
-	ErrVersionNotFound      = errors.New("version not found")
-	ErrVersionClean         = errors.New("workspace has no changes to save")
-	versionHistoryReference = plumbing.ReferenceName("refs/denova/history")
-	versionCurrentReference = plumbing.ReferenceName("refs/denova/current")
+	ErrVersionNotFound            = errors.New("version not found")
+	ErrVersionClean               = errors.New("workspace has no changes to save")
+	versionHistoryReference       = plumbing.ReferenceName("refs/denova/history")
+	versionLegacyHistoryReference = plumbing.ReferenceName("refs/denova/legacy-history")
+	versionCurrentReference       = plumbing.ReferenceName("refs/denova/current")
 	defaultSourceMessages   = map[string]string{
 		VersionSourceTimer:          "Automatic version",
 		VersionSourceAgent:          "Agent auto-save",
@@ -74,6 +83,15 @@ type Service struct {
 	workspace, repository string
 	snapshotGuard         SnapshotGuard
 	mu                    sync.Mutex
+
+	looseObjectGrace  time.Duration
+	gcBatchThreshold  int
+	gcCooldown        time.Duration
+	inFlightRefMaxAge time.Duration
+	pendingPruned     int
+	lastGCAt          time.Time
+	lastSnapshotOrder int64
+	activePins        map[string]plumbing.Hash
 
 	autoMu               sync.Mutex
 	autoTimer            *time.Timer
@@ -117,6 +135,10 @@ type TurnCheckpointHandle struct {
 	RunID      string
 	SessionID  string
 	BaseCommit string
+	// PinID identifies the refs/denova/in-flight/<PinID> reference created by
+	// BeginTurnCheckpoint so Finish/Cancel can unpin it even if RunID is later
+	// reassigned to the runtime operation ID.
+	PinID string
 }
 
 type VersionStatus struct {
@@ -258,7 +280,15 @@ type versionCommitMetadata struct {
 }
 
 func NewService(workspace, repository string) *Service {
-	return &Service{workspace: workspace, repository: repository, autoVersionIdleDelay: defaultAutoVersionIdleDelay}
+	return &Service{
+		workspace:            workspace,
+		repository:           repository,
+		looseObjectGrace:     defaultLooseObjectGrace,
+		gcBatchThreshold:     defaultGCBatchThreshold,
+		gcCooldown:           defaultGCCooldown,
+		inFlightRefMaxAge:    defaultInFlightRefMaxAge,
+		autoVersionIdleDelay: defaultAutoVersionIdleDelay,
+	}
 }
 
 func DefaultAutoSettings() VersionAutoSettings {
@@ -301,7 +331,7 @@ func (s *Service) MaybeCreateTimed(settings VersionAutoSettings) (VersionAutoRes
 			return VersionAutoResult{Skipped: true, Reason: "minimum automatic version interval not elapsed", RetryAfter: retry}, nil
 		}
 	}
-	result, err := s.createLocked(fmt.Sprintf("Automatic version: %s", time.Now().Format("2006-01-02 15:04")), VersionSourceTimer, settings)
+	result, err := s.createLocked(fmt.Sprintf("Automatic version: %s", time.Now().Format("2006-01-02 15:04")), VersionSourceTimer, settings, false)
 	if errors.Is(err, ErrVersionClean) {
 		return VersionAutoResult{Skipped: true, Reason: "workspace has no changes"}, nil
 	}
@@ -342,10 +372,25 @@ func (s *Service) updateAutoSchedule(settings VersionAutoSettings, startIfIdle b
 
 func (s *Service) Close() {
 	s.autoMu.Lock()
-	defer s.autoMu.Unlock()
 	s.autoClosed = true
 	s.autoGeneration++
 	s.stopAutoTimerLocked()
+	s.autoMu.Unlock()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.activePins) == 0 {
+		return
+	}
+	repo, _ := s.openRepo(false)
+	for pinID := range s.activePins {
+		if repo != nil {
+			if pinRef, err := inFlightRefName(pinID); err == nil {
+				_ = repo.Storer.RemoveReference(pinRef)
+			}
+		}
+		delete(s.activePins, pinID)
+	}
 }
 
 func (s *Service) resetAutoTimerLocked(delay time.Duration, generation uint64) {
@@ -424,10 +469,10 @@ func (s *Service) finishScheduledAutoVersion(generation uint64, retryAfter time.
 func (s *Service) Create(message, source string, settings VersionAutoSettings) (VersionCommandResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.createLocked(message, source, settings)
+	return s.createLocked(message, source, settings, false)
 }
 
-func (s *Service) createLocked(message, source string, settings VersionAutoSettings) (VersionCommandResult, error) {
+func (s *Service) createLocked(message, source string, settings VersionAutoSettings, skipRetention bool) (VersionCommandResult, error) {
 	source, message = normalizeVersionSource(source), strings.TrimSpace(message)
 	if message == "" {
 		message = defaultSourceMessages[source]
@@ -483,8 +528,10 @@ func (s *Service) createLocked(message, source string, settings VersionAutoSetti
 		return VersionCommandResult{}, err
 	}
 	settings = normalizeVersionAutoSettings(settings)
-	if source != VersionSourceManual {
-		s.enforceHistoryRetentionLocked(repo, settings)
+	if !skipRetention && source != VersionSourceManual {
+		if pruned := s.pruneExpiredAutoSnapshotsLocked(repo, settings); pruned > 0 {
+			s.maybePruneLooseObjectsLocked(repo, pruned, nil)
+		}
 	}
 	version := VersionEntry{
 		ID: hash.String(), Message: message, CreatedAt: now.Format(time.RFC3339), Source: source,
@@ -598,16 +645,49 @@ func (s *Service) DismissSnapshot(id string) (VersionEntry, error) {
 	return entry, nil
 }
 
-func turnRefName(runID string) (plumbing.ReferenceName, error) {
-	clean := strings.TrimSpace(runID)
+func scopedRefName(prefix, id, label string) (plumbing.ReferenceName, error) {
+	clean := strings.TrimSpace(id)
 	if clean == "" || strings.ContainsAny(clean, "/\\ \t\r\n:") || strings.Contains(clean, "..") {
-		return "", fmt.Errorf("invalid turn checkpoint id %q", runID)
+		return "", fmt.Errorf("invalid %s %q", label, id)
 	}
-	return plumbing.ReferenceName(turnRefPrefix + clean), nil
+	return plumbing.ReferenceName(prefix + clean), nil
+}
+
+func turnRefName(runID string) (plumbing.ReferenceName, error) {
+	return scopedRefName(turnRefPrefix, runID, "turn checkpoint id")
+}
+
+func inFlightRefName(pinID string) (plumbing.ReferenceName, error) {
+	return scopedRefName(inFlightRefPrefix, pinID, "turn checkpoint pin id")
+}
+
+func snapshotRefName(orderKey int64, hash plumbing.Hash) plumbing.ReferenceName {
+	return plumbing.ReferenceName(fmt.Sprintf("%s%020d-%s", snapshotRefPrefix, max(orderKey, 0), hash.String()))
+}
+
+func parseSnapshotRefOrder(refName string) (int64, bool) {
+	suffix := strings.TrimPrefix(refName, snapshotRefPrefix)
+	if suffix == refName {
+		return 0, false
+	}
+	head, _, ok := strings.Cut(suffix, "-")
+	if !ok {
+		return 0, false
+	}
+	v, err := strconv.ParseInt(head, 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return v, true
 }
 
 func (s *Service) BeginTurnCheckpoint(ctx context.Context, runID, sessionID string) (TurnCheckpointHandle, error) {
 	if _, err := turnRefName(runID); err != nil {
+		return TurnCheckpointHandle{}, err
+	}
+	cleanRunID := strings.TrimSpace(runID)
+	pinRef, err := inFlightRefName(cleanRunID)
+	if err != nil {
 		return TurnCheckpointHandle{}, err
 	}
 	s.mu.Lock()
@@ -616,32 +696,72 @@ func (s *Service) BeginTurnCheckpoint(ctx context.Context, runID, sessionID stri
 	if err != nil {
 		return TurnCheckpointHandle{}, err
 	}
-	handle := TurnCheckpointHandle{RunID: strings.TrimSpace(runID), SessionID: strings.TrimSpace(sessionID)}
+	handle := TurnCheckpointHandle{RunID: cleanRunID, SessionID: strings.TrimSpace(sessionID), PinID: cleanRunID}
+	var baseHash plumbing.Hash
 	if currentHash, err := versionRefOrHead(repo, versionCurrentReference); err == nil {
 		if baseline, err := commitFilesFromRepo(repo, currentHash.String()); err == nil {
 			if changes, err := s.statusChanges(ctx, baseline); err == nil && len(changes) == 0 {
-				handle.BaseCommit = currentHash.String()
-				return handle, nil
+				baseHash = currentHash
 			}
 		}
 	}
-	snapshot, err := s.scanWorkspace(ctx, repo.Storer)
-	if err != nil {
+	if baseHash == plumbing.ZeroHash {
+		snapshot, err := s.scanWorkspace(ctx, repo.Storer)
+		if err != nil {
+			return TurnCheckpointHandle{}, err
+		}
+		msg, err := formatCommitMessage("Turn baseline", VersionSourceTurn, versionCommitMetadata{
+			Schema: versionCommitMetadataSchemaV2, FileCount: len(snapshot.files), TotalBytes: snapshot.totalBytes,
+			SessionID: handle.SessionID, RunID: handle.RunID,
+		})
+		if err != nil {
+			return TurnCheckpointHandle{}, err
+		}
+		baseHash, err = writeSnapshotCommit(repo, snapshot, nil, msg, time.Now().UTC())
+		if err != nil {
+			return TurnCheckpointHandle{}, err
+		}
+	}
+	if err := repo.Storer.SetReference(plumbing.NewHashReference(pinRef, baseHash)); err != nil {
 		return TurnCheckpointHandle{}, err
 	}
-	msg, err := formatCommitMessage("Turn baseline", VersionSourceTurn, versionCommitMetadata{
-		Schema: versionCommitMetadataSchemaV2, FileCount: len(snapshot.files), TotalBytes: snapshot.totalBytes,
-		SessionID: handle.SessionID, RunID: handle.RunID,
-	})
-	if err != nil {
-		return TurnCheckpointHandle{}, err
+	if s.activePins == nil {
+		s.activePins = map[string]plumbing.Hash{}
 	}
-	baseHash, err := writeSnapshotCommit(repo, snapshot, nil, msg, time.Now().UTC())
-	if err != nil {
-		return TurnCheckpointHandle{}, err
-	}
+	s.activePins[cleanRunID] = baseHash
 	handle.BaseCommit = baseHash.String()
 	return handle, nil
+}
+
+// CancelTurnCheckpoint releases the in-flight baseline pin for an aborted or
+// unstarted turn so its temporary baseline commit can eventually be collected.
+func (s *Service) CancelTurnCheckpoint(handle TurnCheckpointHandle) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	repo, err := s.openRepo(false)
+	if err != nil {
+		s.releaseTurnPinLocked(nil, handle)
+		return err
+	}
+	s.releaseTurnPinLocked(repo, handle)
+	return nil
+}
+
+func (s *Service) releaseTurnPinLocked(repo *git.Repository, handle TurnCheckpointHandle) {
+	pinID := strings.TrimSpace(handle.PinID)
+	if pinID == "" {
+		pinID = strings.TrimSpace(handle.RunID)
+	}
+	if pinID == "" {
+		return
+	}
+	delete(s.activePins, pinID)
+	if repo == nil {
+		return
+	}
+	if pinRef, err := inFlightRefName(pinID); err == nil {
+		_ = repo.Storer.RemoveReference(pinRef)
+	}
 }
 
 func (s *Service) FinishTurnCheckpoint(ctx context.Context, handle TurnCheckpointHandle, agentTouchedPaths []string) (*VersionEntry, error) {
@@ -658,6 +778,7 @@ func (s *Service) FinishTurnCheckpoint(ctx context.Context, handle TurnCheckpoin
 	if err != nil {
 		return nil, err
 	}
+	defer s.releaseTurnPinLocked(repo, handle)
 	snapshot, err := s.scanWorkspace(ctx, repo.Storer)
 	if err != nil {
 		return nil, err
@@ -688,8 +809,8 @@ func (s *Service) FinishTurnCheckpoint(ctx context.Context, handle TurnCheckpoin
 	if err := repo.Storer.SetReference(plumbing.NewHashReference(refName, headHash)); err != nil {
 		return nil, err
 	}
-	if s.pruneTurnRefsLocked(repo, DefaultTurnSnapshotRetention) > 0 {
-		_ = pruneUnreachableLooseObjects(repo, s.repository)
+	if pruned := s.pruneTurnRefsLocked(repo, DefaultTurnSnapshotRetention); pruned > 0 {
+		s.maybePruneLooseObjectsLocked(repo, pruned, nil)
 	}
 	return &VersionEntry{
 		ID: headHash.String(), Message: defaultSourceMessages[VersionSourceTurn], CreatedAt: now.Format(time.RFC3339),
@@ -811,17 +932,158 @@ func eachTurnRef(repo *git.Repository, fn func(plumbing.ReferenceName, string, *
 	})
 }
 
+type snapshotRef struct {
+	name     plumbing.ReferenceName
+	orderKey int64
+	hash     plumbing.Hash
+}
+
+func listSnapshotRefs(repo *git.Repository) ([]snapshotRef, error) {
+	refs, err := repo.References()
+	if err != nil {
+		return nil, err
+	}
+	defer refs.Close()
+	var out []snapshotRef
+	err = refs.ForEach(func(ref *plumbing.Reference) error {
+		if ref.Type() != plumbing.HashReference {
+			return nil
+		}
+		if orderKey, ok := parseSnapshotRefOrder(string(ref.Name())); ok {
+			out = append(out, snapshotRef{name: ref.Name(), orderKey: orderKey, hash: ref.Hash()})
+		}
+		return nil
+	})
+	return out, err
+}
+
+func sortSnapshotRefsDesc(snaps []snapshotRef) {
+	slices.SortFunc(snaps, func(a, b snapshotRef) int {
+		if a.orderKey != b.orderKey {
+			if a.orderKey > b.orderKey {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(b.hash.String(), a.hash.String())
+	})
+}
+
+// ensureLegacyHistoryPinnedLocked preserves pre-upgrade v0.9.0 linear history
+// chains under refs/denova/legacy-history before refs/denova/history moves to a
+// parentless snapshot commit, keeping existing commit SHA-1s intact and reachable.
+func (s *Service) ensureLegacyHistoryPinnedLocked(repo *git.Repository) error {
+	if _, err := repo.Reference(versionLegacyHistoryReference, true); err == nil {
+		return nil
+	} else if !errors.Is(err, plumbing.ErrReferenceNotFound) {
+		return err
+	}
+	headHash, err := versionRefOrHead(repo, versionHistoryReference)
+	if errors.Is(err, plumbing.ErrReferenceNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	snaps, err := listSnapshotRefs(repo)
+	if err != nil {
+		return err
+	}
+	for _, snap := range snaps {
+		if snap.hash == headHash {
+			return nil
+		}
+	}
+	return repo.Storer.SetReference(plumbing.NewHashReference(versionLegacyHistoryReference, headHash))
+}
+
+func (s *Service) nextSnapshotOrderKeyLocked(repo *git.Repository, now time.Time) int64 {
+	next := max(now.UTC().UnixNano(), s.lastSnapshotOrder+1)
+	if snaps, err := listSnapshotRefs(repo); err == nil {
+		for _, snap := range snaps {
+			if snap.orderKey >= next {
+				next = snap.orderKey + 1
+			}
+		}
+	}
+	s.lastSnapshotOrder = next
+	return next
+}
+
 func (s *Service) loadVersionHistory(limit int) ([]VersionEntry, error) {
-	repo, commit, err := s.headCommit(versionHistoryReference)
-	if err != nil || commit == nil {
+	repo, err := s.openRepo(false)
+	if err != nil || repo == nil {
 		return []VersionEntry{}, err
 	}
-	items := make([]VersionEntry, 0, limit)
-	err = walkFirstParents(repo, commit, func(c *object.Commit) (bool, error) {
+	return s.loadVersionHistoryLocked(repo, limit)
+}
+
+func (s *Service) loadVersionHistoryLocked(repo *git.Repository, limit int) ([]VersionEntry, error) {
+	if repo == nil {
+		return []VersionEntry{}, nil
+	}
+	snaps, err := listSnapshotRefs(repo)
+	if err != nil {
+		return nil, err
+	}
+	sortSnapshotRefsDesc(snaps)
+	capHint := len(snaps)
+	if limit > 0 && (capHint == 0 || limit < capHint) {
+		capHint = limit
+	}
+	items := make([]VersionEntry, 0, capHint)
+	seen := make(map[plumbing.Hash]bool, len(snaps))
+	for _, snap := range snaps {
+		if seen[snap.hash] {
+			continue
+		}
+		c, err := repo.CommitObject(snap.hash)
+		if err != nil {
+			if errors.Is(err, plumbing.ErrObjectNotFound) {
+				continue
+			}
+			return nil, err
+		}
+		entry, err := versionEntryFromCommit(c)
+		if err != nil {
+			return nil, err
+		}
+		seen[snap.hash] = true
+		items = append(items, entry)
+		if limit > 0 && len(items) >= limit {
+			return items, nil
+		}
+	}
+	var legacyHash plumbing.Hash
+	if len(snaps) == 0 {
+		legacyHash, err = versionRefOrHead(repo, versionHistoryReference)
+	} else if ref, refErr := repo.Reference(versionLegacyHistoryReference, true); refErr == nil {
+		legacyHash = ref.Hash()
+	} else {
+		err = refErr
+	}
+	if errors.Is(err, plumbing.ErrReferenceNotFound) {
+		return items, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	legacyHead, err := repo.CommitObject(legacyHash)
+	if err != nil {
+		if errors.Is(err, plumbing.ErrObjectNotFound) {
+			return items, nil
+		}
+		return nil, err
+	}
+	err = walkFirstParents(repo, legacyHead, func(c *object.Commit) (bool, error) {
+		if seen[c.Hash] {
+			return true, nil
+		}
 		entry, err := versionEntryFromCommit(c)
 		if err != nil {
 			return false, err
 		}
+		seen[c.Hash] = true
 		items = append(items, entry)
 		return limit <= 0 || len(items) < limit, nil
 	})
@@ -965,23 +1227,26 @@ func (s *Service) latestVersionTimes() (string, string, error) {
 	if err != nil || commit == nil {
 		return "", "", err
 	}
+	if _, _, meta, hasMeta := parseVersionCommitMessage(commit.Message); hasMeta {
+		return meta.LastAutoAt, meta.LastTimedAt, nil
+	}
+	history, err := s.loadVersionHistoryLocked(repo, 0)
+	if err != nil {
+		return "", "", err
+	}
 	var lastAutoAt, lastTimedAt string
-	err = walkFirstParents(repo, commit, func(c *object.Commit) (bool, error) {
-		_, source, meta, hasMeta := parseVersionCommitMessage(c.Message)
-		if hasMeta {
-			lastAutoAt, lastTimedAt = meta.LastAutoAt, meta.LastTimedAt
-			return false, nil
+	for _, entry := range history {
+		if entry.Source == VersionSourceTimer && lastTimedAt == "" {
+			lastTimedAt = entry.CreatedAt
 		}
-		createdAt := c.Author.When.Format(time.RFC3339)
-		if source == VersionSourceTimer && lastTimedAt == "" {
-			lastTimedAt = createdAt
+		if (entry.Source == VersionSourceTimer || entry.Source == VersionSourceAgent) && lastAutoAt == "" {
+			lastAutoAt = entry.CreatedAt
 		}
-		if (source == VersionSourceTimer || source == VersionSourceAgent) && lastAutoAt == "" {
-			lastAutoAt = createdAt
+		if lastAutoAt != "" && lastTimedAt != "" {
+			break
 		}
-		return lastAutoAt == "" || lastTimedAt == "", nil
-	})
-	return lastAutoAt, lastTimedAt, err
+	}
+	return lastAutoAt, lastTimedAt, nil
 }
 
 func (s *Service) loadTurnSnapshotsLocked(sessionID string, dismissed map[string]bool) ([]VersionEntry, error) {
@@ -1091,78 +1356,105 @@ func (s *Service) pruneTurnRefsLocked(repo *git.Repository, retention int) int {
 	return pruned
 }
 
-func (s *Service) enforceHistoryRetentionLocked(repo *git.Repository, settings VersionAutoSettings) {
+// pruneExpiredAutoSnapshotsLocked drops expired automatic snapshot references
+// beyond settings.Retention without rewriting any surviving commit SHA-1.
+func (s *Service) pruneExpiredAutoSnapshotsLocked(repo *git.Repository, settings VersionAutoSettings) int {
 	if settings.Retention <= 0 {
-		return
+		return 0
 	}
-	headHash, err := versionRefOrHead(repo, versionHistoryReference)
-	if err != nil {
-		return
+	snaps, err := listSnapshotRefs(repo)
+	if err != nil || len(snaps) <= settings.Retention {
+		return 0
 	}
-	headCommit, err := repo.CommitObject(headHash)
-	if err != nil {
-		return
-	}
+	sortSnapshotRefsDesc(snaps)
 	currentHash, _ := versionRefOrHead(repo, versionCurrentReference)
-	var chain []*object.Commit
-	autoCount := 0
-	if err := walkFirstParents(repo, headCommit, func(c *object.Commit) (bool, error) {
-		chain = append(chain, c)
-		if _, src, _, _ := parseVersionCommitMessage(c.Message); src != VersionSourceManual {
-			autoCount++
-		}
-		return true, nil
-	}); err != nil || autoCount <= settings.Retention {
-		return
-	}
-	keep, keptAuto := make([]bool, len(chain)), 0
-	for i, c := range chain {
-		if _, src, _, _ := parseVersionCommitMessage(c.Message); src == VersionSourceManual {
-			keep[i] = true
-		} else if c.Hash == currentHash || keptAuto < settings.Retention {
-			keep[i] = true
-			keptAuto++
-		}
-	}
-	var prevHash, newCurrent plumbing.Hash
-	hasPrev, rebuilt := false, false
-	for i := len(chain) - 1; i >= 0; i-- {
-		if !keep[i] {
-			rebuilt = true
+	keptAuto, pruned := 0, 0
+	dismissed, dirty := s.loadDismissedSet(), false
+	for _, snap := range snaps {
+		c, err := repo.CommitObject(snap.hash)
+		if err != nil {
 			continue
 		}
-		c, targetHash := chain[i], chain[i].Hash
-		if rebuilt {
-			var parents []plumbing.Hash
-			if hasPrev {
-				parents = []plumbing.Hash{prevHash}
-			}
-			h, err := encodeGitObject(repo, &object.Commit{Author: c.Author, Committer: c.Committer, Message: c.Message, TreeHash: c.TreeHash, ParentHashes: parents})
-			if err != nil {
-				return
-			}
-			targetHash = h
+		if _, src, _, _ := parseVersionCommitMessage(c.Message); src == VersionSourceManual {
+			continue
 		}
-		if c.Hash == currentHash {
-			newCurrent = targetHash
+		if snap.hash == currentHash || keptAuto < settings.Retention {
+			keptAuto++
+			continue
 		}
-		prevHash, hasPrev = targetHash, true
+		if repo.Storer.RemoveReference(snap.name) == nil {
+			pruned++
+			if dismissed[snap.hash.String()] {
+				delete(dismissed, snap.hash.String())
+				dirty = true
+			}
+		}
 	}
-	if !rebuilt || !hasPrev || repo.Storer.SetReference(plumbing.NewHashReference(versionHistoryReference, prevHash)) != nil {
+	if dirty {
+		_ = s.saveDismissedSet(dismissed)
+	}
+	return pruned
+}
+
+func (s *Service) maybePruneLooseObjectsLocked(repo *git.Repository, prunedRefs int, protected []plumbing.Hash) {
+	if prunedRefs <= 0 {
 		return
 	}
-	if newCurrent != plumbing.ZeroHash {
-		_ = repo.Storer.SetReference(plumbing.NewHashReference(versionCurrentReference, newCurrent))
+	s.pendingPruned += prunedRefs
+	threshold := s.gcBatchThreshold
+	if threshold <= 0 {
+		threshold = 1
 	}
-	if headRef, err := repo.Reference(plumbing.HEAD, false); err == nil && headRef.Type() == plumbing.SymbolicReference {
-		_ = repo.Storer.SetReference(plumbing.NewHashReference(headRef.Target(), prevHash))
+	if s.pendingPruned < threshold {
+		return
 	}
-	if removed := pruneUnreachableLooseObjects(repo, s.repository); removed > 0 {
+	if s.gcCooldown > 0 && !s.lastGCAt.IsZero() && time.Since(s.lastGCAt) < s.gcCooldown {
+		return
+	}
+	removed := s.pruneUnreachableLooseObjectsLocked(repo, protected)
+	s.lastGCAt = time.Now()
+	if removed > 0 {
+		s.pendingPruned = 0
 		slog.Info("[versions] pruned expired snapshot objects", "repository", s.repository, "removed_objects", removed)
+	} else if s.pendingPruned > threshold {
+		// Retain threshold eligibility so objects held by the grace window are
+		// swept once the cooldown elapses after they age out.
+		s.pendingPruned = threshold
 	}
 }
 
-func pruneUnreachableLooseObjects(repo *git.Repository, repositoryDir string) int {
+func (s *Service) sweepStaleInFlightRefsLocked(repo *git.Repository) {
+	if s.inFlightRefMaxAge <= 0 {
+		return
+	}
+	refs, err := repo.References()
+	if err != nil {
+		return
+	}
+	var stale []plumbing.ReferenceName
+	_ = refs.ForEach(func(ref *plumbing.Reference) error {
+		name := string(ref.Name())
+		if !strings.HasPrefix(name, inFlightRefPrefix) || ref.Type() != plumbing.HashReference {
+			return nil
+		}
+		pinID := strings.TrimPrefix(name, inFlightRefPrefix)
+		if _, active := s.activePins[pinID]; active {
+			return nil
+		}
+		refPath := filepath.Join(s.repository, filepath.FromSlash(name))
+		if info, err := os.Stat(refPath); err == nil && time.Since(info.ModTime()) >= s.inFlightRefMaxAge {
+			stale = append(stale, ref.Name())
+		}
+		return nil
+	})
+	refs.Close()
+	for _, refName := range stale {
+		_ = repo.Storer.RemoveReference(refName)
+	}
+}
+
+func (s *Service) pruneUnreachableLooseObjectsLocked(repo *git.Repository, protected []plumbing.Hash) int {
+	s.sweepStaleInFlightRefsLocked(repo)
 	reachable := map[plumbing.Hash]bool{}
 	var queue []plumbing.Hash
 	refs, err := repo.References()
@@ -1176,6 +1468,16 @@ func pruneUnreachableLooseObjects(repo *git.Repository, repositoryDir string) in
 		return nil
 	})
 	refs.Close()
+	for _, h := range s.activePins {
+		if h != plumbing.ZeroHash {
+			queue = append(queue, h)
+		}
+	}
+	for _, h := range protected {
+		if h != plumbing.ZeroHash {
+			queue = append(queue, h)
+		}
+	}
 	var markTree func(plumbing.Hash)
 	markTree = func(h plumbing.Hash) {
 		if reachable[h] {
@@ -1204,12 +1506,13 @@ func pruneUnreachableLooseObjects(repo *git.Repository, repositoryDir string) in
 			queue = append(queue, c.ParentHashes...)
 		}
 	}
-	objectsDir := filepath.Join(repositoryDir, "objects")
+	objectsDir := filepath.Join(s.repository, "objects")
 	fanouts, err := os.ReadDir(objectsDir)
 	if err != nil {
 		return 0
 	}
 	removed := 0
+	grace := s.looseObjectGrace
 	for _, f := range fanouts {
 		if !f.IsDir() || len(f.Name()) != 2 || f.Name() == "info" || f.Name() == "pack" {
 			continue
@@ -1218,7 +1521,16 @@ func pruneUnreachableLooseObjects(repo *git.Repository, repositoryDir string) in
 		entries, _ := os.ReadDir(sub)
 		for _, e := range entries {
 			hex := f.Name() + e.Name()
-			if !e.IsDir() && len(e.Name()) == 38 && plumbing.IsHash(hex) && !reachable[plumbing.NewHash(hex)] && os.Remove(filepath.Join(sub, e.Name())) == nil {
+			if e.IsDir() || len(e.Name()) != 38 || !plumbing.IsHash(hex) || reachable[plumbing.NewHash(hex)] {
+				continue
+			}
+			if grace > 0 {
+				info, err := e.Info()
+				if err != nil || time.Since(info.ModTime()) < grace {
+					continue
+				}
+			}
+			if os.Remove(filepath.Join(sub, e.Name())) == nil {
 				removed++
 			}
 		}

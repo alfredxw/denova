@@ -112,24 +112,65 @@ func (a *App) ProjectVersionRestorePlan(ctx context.Context, projectID, versionI
 	})
 }
 
-func (a *App) restoreProjectFiles(ctx context.Context, projectID, source string, fn func(context.Context, string) (book.VersionRestoreResult, error)) (book.VersionRestoreResult, error) {
+func restorePathsAffectInteractive(paths []string) bool {
+	if len(paths) == 0 {
+		return true
+	}
+	for _, p := range paths {
+		clean := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(strings.TrimSpace(p))), "./")
+		if clean == "interactive" || strings.HasPrefix(clean, "interactive/") {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *App) restoreProjectFiles(ctx context.Context, projectID, source string, paths []string, fn func(context.Context, string) (book.VersionRestoreResult, error)) (book.VersionRestoreResult, error) {
 	return withProjectOp(a, ctx, projectID, func(op *ProjectOperation) (book.VersionRestoreResult, error) {
-		result, err := fn(op.Context(), op.Layout().ProjectID)
+		pid := op.Layout().ProjectID
+		var interactiveStore interface{ Close() error }
+		if restorePathsAffectInteractive(paths) {
+			a.interactiveAdmission.Lock()
+			defer a.interactiveAdmission.Unlock()
+			a.mu.RLock()
+			isForeground := a.cfg != nil && a.cfg.ProjectID == pid
+			running := isForeground && a.interactiveRunActiveLocked()
+			if isForeground && a.interactive != nil {
+				interactiveStore = a.interactive
+			}
+			a.mu.RUnlock()
+			if running {
+				return book.VersionRestoreResult{}, fmt.Errorf("%w: cannot restore version while an interactive story turn is active", ErrAgentOperationActive)
+			}
+			if interactiveStore != nil {
+				// Release open story journal handles before mutating files on disk (critical on Windows)
+				// and evict cached projections again after restore so reads re-open from restored JSONL.
+				if err := interactiveStore.Close(); err != nil {
+					slog.WarnContext(op.Context(), "[versions] failed to close interactive store before restore", "project_id", pid, "error", err)
+				}
+				defer func() {
+					if err := interactiveStore.Close(); err != nil {
+						slog.WarnContext(op.Context(), "[versions] failed to invalidate interactive store after restore", "project_id", pid, "error", err)
+					}
+				}()
+			}
+		}
+		result, err := fn(op.Context(), pid)
 		if err == nil && len(result.RestoredPaths) > 0 {
-			a.Automation().CheckTriggersAfterProjectMutation(op.Context(), op.Layout().ProjectID, source, result.RestoredPaths)
+			a.Automation().CheckTriggersAfterProjectMutation(op.Context(), pid, source, result.RestoredPaths)
 		}
 		return result, err
 	})
 }
 
 func (a *App) UndoProjectTurn(ctx context.Context, projectID, snapshotID string, paths []string) (book.VersionRestoreResult, error) {
-	return a.restoreProjectFiles(ctx, projectID, "snapshot_undo", func(ctx context.Context, pid string) (book.VersionRestoreResult, error) {
+	return a.restoreProjectFiles(ctx, projectID, "snapshot_undo", paths, func(ctx context.Context, pid string) (book.VersionRestoreResult, error) {
 		return a.ProjectFiles().UndoTurn(ctx, pid, snapshotID, paths)
 	})
 }
 
 func (a *App) RestoreProjectVersion(ctx context.Context, projectID, versionID string, paths []string) (book.VersionRestoreResult, error) {
-	return a.restoreProjectFiles(ctx, projectID, "version_restore", func(ctx context.Context, pid string) (book.VersionRestoreResult, error) {
+	return a.restoreProjectFiles(ctx, projectID, "version_restore", paths, func(ctx context.Context, pid string) (book.VersionRestoreResult, error) {
 		return a.ProjectFiles().RestoreVersion(ctx, pid, versionID, paths)
 	})
 }

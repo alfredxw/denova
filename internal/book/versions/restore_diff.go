@@ -1,11 +1,13 @@
 package versions
 
 import (
+	"bytes"
 	"context"
 	cryptorand "crypto/rand"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"os"
 	"path"
@@ -17,11 +19,11 @@ import (
 	"denova/internal/assetstore"
 	"denova/internal/book/lore"
 	"denova/internal/localfs"
-	"denova/internal/revisionfile"
 	workspacefs "denova/internal/workspace/fs"
 
 	git "github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
+	"github.com/go-git/go-git/v5/plumbing/filemode"
 	"github.com/go-git/go-git/v5/plumbing/object"
 )
 
@@ -66,16 +68,9 @@ func (s *Service) restorePlanLocked(id string, paths []string, settings VersionA
 	if err != nil {
 		return VersionRestorePlan{}, err
 	}
-	changes, err := s.restoreChanges(repo, version.ID, scope, normalizedPaths)
+	changes, unmanagedOverwrites, err := s.restoreChanges(repo, version.ID, scope, normalizedPaths)
 	if err != nil {
 		return VersionRestorePlan{}, err
-	}
-	planPaths := normalizedPaths
-	if scope == VersionRestoreScopeWorkspace {
-		planPaths = make([]string, len(changes))
-		for i, ch := range changes {
-			planPaths[i] = ch.Path
-		}
 	}
 	retainedMedia, filtered := []string{}, changes[:0]
 	for _, ch := range changes {
@@ -86,12 +81,22 @@ func (s *Service) restorePlanLocked(id string, paths []string, settings VersionA
 		}
 	}
 	changes = filtered
+	planPaths := normalizedPaths
+	if scope == VersionRestoreScopeWorkspace {
+		planPaths = make([]string, len(changes))
+		for i, ch := range changes {
+			planPaths[i] = ch.Path
+		}
+	}
 	warnings := []string{}
 	if len(changes) == 0 && len(retainedMedia) == 0 {
 		warnings = append(warnings, "目标版本与当前工作区一致，无需恢复")
 	}
 	if scope == VersionRestoreScopePaths {
 		warnings = append(warnings, "文件恢复会作为未保存变更应用，不会移动当前版本")
+	}
+	if len(unmanagedOverwrites) > 0 {
+		warnings = append(warnings, fmt.Sprintf("目标版本将覆盖 %d 个当前未纳入版本管理的文件：%s", len(unmanagedOverwrites), strings.Join(unmanagedOverwrites, "、")))
 	}
 	willBackup, backupMsg := scope == VersionRestoreScopeWorkspace && !status.Clean, ""
 	if willBackup {
@@ -110,17 +115,13 @@ func (s *Service) applyRestoreLocked(id string, paths []string, settings Version
 	}
 	var backupVersion *VersionEntry
 	if (plan.Scope == VersionRestoreScopeWorkspace || forceBackup) && plan.CurrentDirty {
-		backup, err := s.createLocked(defaultSourceMessages[VersionSourceRollbackBackup], VersionSourceRollbackBackup, settings)
+		backup, err := s.createLocked(defaultSourceMessages[VersionSourceRollbackBackup], VersionSourceRollbackBackup, settings, true)
 		if err != nil && !errors.Is(err, ErrVersionClean) {
 			return VersionRestoreResult{}, fmt.Errorf("create pre-restore backup: %w", err)
 		}
 		backupVersion = backup.Version
 	}
-	if plan.Scope == VersionRestoreScopeWorkspace {
-		if err := s.restoreCommitToWorkspace(plan.Target.ID); err != nil {
-			return VersionRestoreResult{}, err
-		}
-	} else if err := s.restorePathsFromCommit(plan.Target.ID, plan.Paths); err != nil {
+	if err := s.applyManagedRestore(plan.Target.ID, plan.Paths, plan.Scope == VersionRestoreScopeWorkspace); err != nil {
 		return VersionRestoreResult{}, err
 	}
 	restoredPaths := make([]string, len(plan.Changes))
@@ -160,14 +161,14 @@ func normalizeRestorePaths(workspace string, paths []string) (string, []string, 
 	return VersionRestoreScopePaths, out, nil
 }
 
-func (s *Service) restoreChanges(repo *git.Repository, versionID, scope string, paths []string) ([]VersionRestoreChange, error) {
+func (s *Service) restoreChanges(repo *git.Repository, versionID, scope string, paths []string) ([]VersionRestoreChange, []string, error) {
 	snap, err := s.scanWorkspace(context.Background(), nil)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	target, err := commitFilesFromRepo(repo, versionID)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	candidates := map[string]bool{}
 	if scope == VersionRestoreScopePaths {
@@ -183,6 +184,7 @@ func (s *Service) restoreChanges(repo *git.Repository, versionID, scope string, 
 		}
 	}
 	changes := []VersionRestoreChange{}
+	var unmanagedOverwrites []string
 	for _, p := range slices.Sorted(maps.Keys(candidates)) {
 		cf, cok := snap.byPath[p]
 		tf, tok := target[p]
@@ -190,12 +192,26 @@ func (s *Service) restoreChanges(repo *git.Repository, versionID, scope string, 
 			continue
 		}
 		status := "modified"
+		missingInWorkspace := !cok
+		text := true
 		if !tok {
 			status = "deleted"
 		} else if !cok {
-			status = "added"
+			// Check whether an unmanaged/ignored/oversized file already exists on disk at the same path.
+			if info, statErr := os.Lstat(filepath.Join(s.workspace, filepath.FromSlash(p))); statErr == nil {
+				missingInWorkspace = false
+				unmanagedOverwrites = append(unmanagedOverwrites, p)
+				if info.Mode().IsRegular() && info.Size() <= MaxVersionFileBytes {
+					if data, readErr := os.ReadFile(filepath.Join(s.workspace, filepath.FromSlash(p))); readErr == nil {
+						text = isTextBytes(data)
+					}
+				} else {
+					text = false
+				}
+			} else {
+				status = "added"
+			}
 		}
-		text := true
 		if cok {
 			if data, err := os.ReadFile(cf.Abs); err == nil {
 				text = isTextBytes(data)
@@ -206,41 +222,26 @@ func (s *Service) restoreChanges(repo *git.Repository, versionID, scope string, 
 				text = isTextBytes(data)
 			}
 		}
-		changes = append(changes, VersionRestoreChange{Path: p, Status: status, Text: text, Binary: !text, MissingInVersion: !tok, MissingInWorkspace: !cok})
+		changes = append(changes, VersionRestoreChange{Path: p, Status: status, Text: text, Binary: !text, MissingInVersion: !tok, MissingInWorkspace: missingInWorkspace})
 	}
-	return changes, nil
+	return changes, unmanagedOverwrites, nil
 }
 
-func (s *Service) restoreCommitToWorkspace(id string) error {
-	repo, err := s.openRepo(true)
-	if err != nil {
-		return err
-	}
-	target, err := commitFilesFromRepo(repo, id)
-	if err != nil {
-		return err
-	}
-	if err := s.withProtectedExcludedWorkspaceDirs(func() error {
-		return s.preservingNewerLoreMedia(target, func() error {
-			wt, err := repo.Worktree()
-			if err != nil {
-				return err
-			}
-			return wt.Checkout(&git.CheckoutOptions{Hash: plumbing.NewHash(strings.TrimSpace(id)), Force: true})
-		})
-	}); err != nil {
-		return err
-	}
-	if err := removeVersionExcludedIndexEntries(repo); err != nil {
-		return err
-	}
-	if err := s.removeVisibleFilesAbsentFromCommit(target); err != nil {
-		return err
-	}
-	return repo.Storer.SetReference(plumbing.NewHashReference(versionCurrentReference, plumbing.NewHash(strings.TrimSpace(id))))
+type managedRestoreEntry struct {
+	rel          string
+	targetExists bool
+	targetHash   string
+	targetMode   os.FileMode
+	targetData   []byte // populated only when assetstore metadata must be merged
+	before       bool
+	beforeMode   os.FileMode
+	backupFile   string // disk-backed pre-restore copy inside transaction stagingDir
 }
 
-func (s *Service) restorePathsFromCommit(id string, paths []string) error {
+// applyManagedRestore atomically applies the exact managed change set for both
+// full-workspace and selective-path restores without touching untracked, ignored,
+// oversized, symlink, or excluded files outside the managed scope.
+func (s *Service) applyManagedRestore(id string, paths []string, updateCurrentRef bool) error {
 	repo, err := s.openRepo(true)
 	if err != nil {
 		return err
@@ -254,109 +255,265 @@ func (s *Service) restorePathsFromCommit(id string, paths []string) error {
 		return err
 	}
 	defer root.Close()
-	type entry struct {
-		rel                    string
-		targetData, beforeData []byte
-		beforeMode             os.FileMode
-		targetExists, before   bool
-	}
-	plan := make([]entry, 0, len(paths))
+
+	// Determine managed paths scheduled for removal so file<->directory replacements
+	// within the managed set validate and execute cleanly.
+	deleting := make(map[string]bool)
+	seen := make(map[string]bool, len(paths))
+	normalized := make([]string, 0, len(paths))
 	for _, p := range paths {
 		if _, err := safeVisiblePath(s.workspace, p); err != nil {
 			return err
 		}
 		rel := cleanSlashPath(p)
-		if err := validateSelectiveRestoreParent(root, rel); err != nil {
-			return fmt.Errorf("invalid restore parent %s: %w", rel, err)
+		if seen[rel] {
+			continue
 		}
-		e := entry{rel: rel}
-		tf, inTarget := target[rel]
+		seen[rel] = true
+		_, inTarget := target[rel]
 		if !inTarget && assetstore.IsRetained(rel) {
 			continue
 		}
+		normalized = append(normalized, rel)
+		if !inTarget {
+			deleting[rel] = true
+		}
+	}
+
+	var deletions, writes []managedRestoreEntry
+	for _, rel := range normalized {
+		parentReplacingFile, err := validateRestoreParent(root, rel, deleting)
+		if err != nil {
+			return fmt.Errorf("invalid restore parent %s: %w", rel, err)
+		}
+		tf, inTarget := target[rel]
+		e := managedRestoreEntry{rel: rel}
+		if !parentReplacingFile {
+			if info, statErr := root.Lstat(filepath.FromSlash(rel)); statErr == nil {
+				if info.Mode()&os.ModeSymlink != 0 {
+					return fmt.Errorf("restore target is not a regular file: %s", rel)
+				}
+				if info.IsDir() {
+					if !inTarget || !hasDeletingDescendant(rel, deleting) {
+						return fmt.Errorf("restore target is not a regular file: %s", rel)
+					}
+				} else if !info.Mode().IsRegular() {
+					return fmt.Errorf("restore target is not a regular file: %s", rel)
+				} else {
+					e.before, e.beforeMode = true, info.Mode().Perm()
+				}
+			} else if !errors.Is(statErr, os.ErrNotExist) {
+				return statErr
+			}
+		}
 		if inTarget {
+			if _, err := repo.BlobObject(plumbing.NewHash(tf.Hash)); err != nil {
+				return fmt.Errorf("read target blob %s: %w", rel, err)
+			}
 			e.targetExists = true
-			if e.targetData, err = readBlobBytes(repo, tf.Hash); err != nil {
-				return err
+			e.targetHash = tf.Hash
+			e.targetMode = restoreFileMode(tf.Mode)
+			if assetstore.IsMetadata(rel) && e.before {
+				targetBytes, err := readBlobBytes(repo, tf.Hash)
+				if err != nil {
+					return err
+				}
+				beforeBytes, err := root.ReadFile(filepath.FromSlash(rel))
+				if err != nil {
+					return fmt.Errorf("read pre-restore metadata %s: %w", rel, err)
+				}
+				if e.targetData, err = assetstore.MergeMetadata(targetBytes, beforeBytes); err != nil {
+					return err
+				}
 			}
+			writes = append(writes, e)
+		} else if e.before {
+			deletions = append(deletions, e)
 		}
-		if info, statErr := root.Lstat(filepath.FromSlash(rel)); statErr == nil {
-			if !info.Mode().IsRegular() {
-				return fmt.Errorf("restore target is not a regular file: %s", rel)
-			}
-			e.before, e.beforeMode = true, info.Mode().Perm()
-			if e.beforeData, err = root.ReadFile(filepath.FromSlash(rel)); err != nil {
-				return fmt.Errorf("read pre-restore file %s: %w", rel, err)
-			}
-		} else if !errors.Is(statErr, os.ErrNotExist) {
-			return statErr
-		}
-		if assetstore.IsMetadata(rel) && e.targetExists && e.before {
-			if e.targetData, err = assetstore.MergeMetadata(e.targetData, e.beforeData); err != nil {
-				return err
-			}
-		}
-		plan = append(plan, e)
 	}
-	applied := make([]entry, 0, len(plan))
-	rollback := func(cause error) error {
-		var rbErr error
-		for i := len(applied) - 1; i >= 0; i-- {
-			e := applied[i]
-			if e.before {
-				rbErr = errors.Join(rbErr, atomicWriteRestoreFile(root, e.rel, e.beforeData, e.beforeMode))
-			} else if err := root.Remove(filepath.FromSlash(e.rel)); err != nil && !errors.Is(err, os.ErrNotExist) {
-				rbErr = errors.Join(rbErr, err)
-			}
+
+	plan := make([]managedRestoreEntry, 0, len(deletions)+len(writes))
+	plan = append(plan, deletions...)
+	plan = append(plan, writes...)
+
+	if len(plan) > 0 {
+		stagingDir, err := createRestoreStagingDir(s.workspace, s.repository)
+		if err != nil {
+			return fmt.Errorf("create restore staging directory: %w", err)
 		}
-		return errors.Join(cause, rbErr)
-	}
-	for _, e := range plan {
-		applied = append(applied, e)
-		if !e.targetExists {
+		keepStaging := false
+		defer func() {
+			if !keepStaging {
+				_ = os.RemoveAll(stagingDir)
+			}
+		}()
+		for i := range plan {
+			if !plan[i].before {
+				continue
+			}
+			backupPath := filepath.Join(stagingDir, fmt.Sprintf("%06d", i))
+			if err := copyFromRootToFile(root, plan[i].rel, backupPath); err != nil {
+				return fmt.Errorf("stage pre-restore file %s: %w", plan[i].rel, err)
+			}
+			plan[i].backupFile = backupPath
+		}
+
+		applied := make([]managedRestoreEntry, 0, len(plan))
+		rollback := func(cause error) error {
+			var rbErr error
+			var removedPaths []string
+			for i := len(applied) - 1; i >= 0; i-- {
+				e := applied[i]
+				if e.before {
+					f, openErr := os.Open(e.backupFile)
+					if openErr != nil {
+						rbErr = errors.Join(rbErr, fmt.Errorf("open rollback backup %s: %w", e.rel, openErr))
+						continue
+					}
+					writeErr := atomicWriteRestoreReader(root, e.rel, f, e.beforeMode)
+					closeErr := f.Close()
+					rbErr = errors.Join(rbErr, writeErr, closeErr)
+				} else {
+					if err := root.Remove(filepath.FromSlash(e.rel)); err != nil && !errors.Is(err, os.ErrNotExist) {
+						rbErr = errors.Join(rbErr, err)
+					} else {
+						removedPaths = append(removedPaths, e.rel)
+					}
+				}
+			}
+			if rbErr != nil {
+				keepStaging = true
+				slog.ErrorContext(context.Background(), "[versions] restore rollback failed; pre-restore staging preserved",
+					"workspace", s.workspace, "staging_dir", stagingDir, "error", rbErr)
+				return errors.Join(cause, fmt.Errorf("rollback failed (pre-restore backup preserved at %s): %w", stagingDir, rbErr))
+			}
+			_ = removeEmptyParentDirs(root, removedPaths)
+			return cause
+		}
+
+		deletedPaths := make([]string, 0, len(deletions))
+		for _, e := range plan[:len(deletions)] {
 			if err := root.Remove(filepath.FromSlash(e.rel)); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return rollback(err)
 			}
-		} else if err := atomicWriteRestoreFile(root, e.rel, e.targetData, 0o644); err != nil {
+			applied = append(applied, e)
+			deletedPaths = append(deletedPaths, e.rel)
+		}
+		if err := removeEmptyParentDirs(root, deletedPaths); err != nil {
 			return rollback(err)
 		}
+		for _, e := range plan[len(deletions):] {
+			if err := atomicWriteRestoreEntry(root, repo, e); err != nil {
+				return rollback(err)
+			}
+			applied = append(applied, e)
+		}
 	}
-	if err := s.removeEmptyVisibleDirs(); err != nil {
-		return rollback(err)
+
+	if updateCurrentRef {
+		if err := repo.Storer.SetReference(plumbing.NewHashReference(versionCurrentReference, plumbing.NewHash(strings.TrimSpace(id)))); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
-func validateSelectiveRestoreParent(root *os.Root, rel string) error {
+func restoreFileMode(mode filemode.FileMode) os.FileMode {
+	if mode == filemode.Executable {
+		return 0o755
+	}
+	return 0o644
+}
+
+func hasDeletingDescendant(dir string, deleting map[string]bool) bool {
+	prefix := dir + "/"
+	for p := range deleting {
+		if strings.HasPrefix(p, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func createRestoreStagingDir(workspace, repository string) (string, error) {
+	if dir, err := os.MkdirTemp(filepath.Dir(workspace), ".denova-restore-staging-*"); err == nil {
+		return dir, nil
+	}
+	return os.MkdirTemp(filepath.Dir(repository), ".denova-restore-staging-*")
+}
+
+func copyFromRootToFile(root *os.Root, rel, dst string) error {
+	in, err := root.Open(filepath.FromSlash(rel))
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	_, copyErr := io.Copy(out, in)
+	syncErr := out.Sync()
+	closeErr := out.Close()
+	return errors.Join(copyErr, syncErr, closeErr)
+}
+
+func atomicWriteRestoreEntry(root *os.Root, repo *git.Repository, e managedRestoreEntry) error {
+	if e.targetData != nil {
+		return atomicWriteRestoreReader(root, e.rel, bytes.NewReader(e.targetData), e.targetMode)
+	}
+	blob, err := repo.BlobObject(plumbing.NewHash(e.targetHash))
+	if err != nil {
+		return err
+	}
+	rc, err := blob.Reader()
+	if err != nil {
+		return err
+	}
+	writeErr := atomicWriteRestoreReader(root, e.rel, rc, e.targetMode)
+	closeErr := rc.Close()
+	return errors.Join(writeErr, closeErr)
+}
+
+func validateRestoreParent(root *os.Root, rel string, deleting map[string]bool) (bool, error) {
 	parent := path.Dir(filepath.ToSlash(rel))
 	if parent == "." {
-		return nil
+		return false, nil
 	}
 	curr := ""
 	for _, part := range strings.Split(parent, "/") {
 		curr = path.Join(curr, part)
 		info, err := root.Lstat(filepath.FromSlash(curr))
 		if errors.Is(err, os.ErrNotExist) {
-			return nil
+			return false, nil
 		}
 		if err != nil {
-			return err
+			return false, err
 		}
-		if !info.IsDir() && info.Mode()&os.ModeSymlink == 0 {
-			return fmt.Errorf("%s is not a directory", curr)
+		if info.Mode()&os.ModeSymlink != 0 {
+			return false, fmt.Errorf("%s is a symlink", curr)
+		}
+		if !info.IsDir() {
+			if info.Mode().IsRegular() && deleting[curr] {
+				return true, nil
+			}
+			return false, fmt.Errorf("%s is not a directory", curr)
 		}
 		child, err := root.OpenRoot(filepath.FromSlash(curr))
 		if err != nil {
-			return err
+			return false, err
 		}
 		if err := child.Close(); err != nil {
-			return err
+			return false, err
 		}
 	}
-	return nil
+	return false, nil
 }
 
-func atomicWriteRestoreFile(root *os.Root, rel string, data []byte, mode os.FileMode) error {
+func atomicWriteRestoreReader(root *os.Root, rel string, src io.Reader, mode os.FileMode) error {
+	if mode.Perm() == 0 {
+		mode = 0o644
+	}
 	parent := path.Dir(filepath.ToSlash(rel))
 	if parent != "." {
 		if err := root.MkdirAll(filepath.FromSlash(parent), 0o755); err != nil {
@@ -379,7 +536,7 @@ func atomicWriteRestoreFile(root *os.Root, rel string, data []byte, mode os.File
 			_ = root.Remove(tmpPath)
 		}
 	}()
-	if _, err := f.Write(data); err != nil {
+	if _, err := io.Copy(f, src); err != nil {
 		return err
 	}
 	if err := f.Sync(); err != nil {
@@ -427,150 +584,49 @@ func loreRestorePaths(repo *git.Repository, id string, paths []string) ([]string
 	return out, nil
 }
 
-func (s *Service) preservingNewerLoreMedia(target map[string]versionFileData, restore func() error) (result error) {
-	snap, err := s.scanWorkspace(context.Background(), nil)
-	if err != nil {
-		return err
-	}
-	saved, err := os.MkdirTemp(filepath.Dir(s.workspace), ".denova-media-restore-")
-	if err != nil {
-		return err
-	}
-	var names []string
-	for _, f := range snap.files {
-		if !assetstore.IsRetained(f.Path) {
-			continue
-		}
-		if _, ok := target[f.Path]; ok && !assetstore.IsMetadata(f.Path) {
-			continue
-		}
-		if err := copyRestoreMedia(f.Abs, filepath.Join(saved, filepath.FromSlash(f.Path))); err != nil {
-			_ = os.RemoveAll(saved)
-			return err
-		}
-		names = append(names, f.Path)
-	}
-	defer func() {
-		var rErr error
-		for _, name := range names {
-			src, dst := filepath.Join(saved, filepath.FromSlash(name)), filepath.Join(s.workspace, filepath.FromSlash(name))
-			if assetstore.IsMetadata(name) {
-				if prev, err := os.ReadFile(src); err != nil {
-					rErr = errors.Join(rErr, err)
-				} else {
-					_, merr := revisionfile.Mutate(context.Background(), dst, revisionfile.Options{}, func(snap revisionfile.Snapshot) ([]byte, error) {
-						return assetstore.MergeMetadata(snap.Content, prev)
-					})
-					rErr = errors.Join(rErr, merr)
-				}
-			} else {
-				rErr = errors.Join(rErr, copyRestoreMedia(src, dst))
-			}
-		}
-		if rErr != nil {
-			result = errors.Join(result, fmt.Errorf("restore retained media from %s: %w", saved, rErr))
-			return
-		}
-		result = errors.Join(result, os.RemoveAll(saved))
-	}()
-	return restore()
-}
-
-func copyRestoreMedia(src, dst string) error {
-	in, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-		return err
-	}
-	out, err := os.Create(dst)
-	if err != nil {
-		return err
-	}
-	_, cerr := io.Copy(out, in)
-	return errors.Join(cerr, out.Close())
-}
-
-func (s *Service) removeVisibleFilesAbsentFromCommit(target map[string]versionFileData) error {
-	snap, err := s.scanWorkspace(context.Background(), nil)
-	if err != nil {
-		return err
-	}
-	for _, f := range snap.files {
-		if !assetstore.IsRetained(f.Path) {
-			if _, ok := target[f.Path]; !ok {
-				if err := os.Remove(f.Abs); err != nil && !errors.Is(err, os.ErrNotExist) {
-					return err
-				}
-			}
-		}
-	}
-	return s.removeEmptyVisibleDirs()
-}
-
-func (s *Service) withProtectedExcludedWorkspaceDirs(fn func() error) error {
-	temp, err := os.MkdirTemp(filepath.Dir(s.workspace), ".denova-version-restore-*")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(temp)
-	type dirMove struct{ src, dst string }
-	var moves []dirMove
-	restoreMoves := func() error {
-		for i := len(moves) - 1; i >= 0; i-- {
-			if err := os.MkdirAll(filepath.Dir(moves[i].src), 0o755); err != nil {
-				return err
-			}
-			if err := os.RemoveAll(moves[i].src); err != nil {
-				return err
-			}
-			if err := os.Rename(moves[i].dst, moves[i].src); err != nil {
-				return err
-			}
-		}
+// removeEmptyParentDirs prunes only empty ancestor directories of paths removed
+// during restore so unmanaged or ignored directories elsewhere are never touched.
+func removeEmptyParentDirs(root *os.Root, deletedPaths []string) error {
+	if len(deletedPaths) == 0 {
 		return nil
 	}
-	for i, rel := range versionProtectedExcludedDirs() {
-		src := filepath.Join(s.workspace, filepath.FromSlash(rel))
-		info, err := os.Stat(src)
-		if errors.Is(err, os.ErrNotExist) || (err == nil && !info.IsDir()) {
-			continue
-		}
-		if err != nil {
-			_ = restoreMoves()
-			return err
-		}
-		dst := filepath.Join(temp, fmt.Sprintf("%02d", i))
-		if err := os.Rename(src, dst); err != nil {
-			_ = restoreMoves()
-			return err
-		}
-		moves = append(moves, dirMove{src, dst})
-	}
-	return errors.Join(fn(), restoreMoves())
-}
-
-func (s *Service) removeEmptyVisibleDirs() error {
+	seen := make(map[string]struct{})
 	var dirs []string
-	err := filepath.WalkDir(s.workspace, func(p string, e os.DirEntry, walkErr error) error {
-		if walkErr != nil || p == s.workspace || !e.IsDir() {
-			return nil
+	for _, rel := range deletedPaths {
+		for dir := path.Dir(filepath.ToSlash(rel)); dir != "." && dir != "/" && dir != ""; dir = path.Dir(dir) {
+			if isVersionExcludedRelPath(dir) || defaultIgnoredDirs[path.Base(dir)] {
+				break
+			}
+			if _, ok := seen[dir]; ok {
+				continue
+			}
+			seen[dir] = struct{}{}
+			dirs = append(dirs, dir)
 		}
-		if rel, err := filepath.Rel(s.workspace, p); err == nil && isVersionExcludedRelPath(filepath.ToSlash(rel)) {
-			return filepath.SkipDir
-		}
-		dirs = append(dirs, p)
-		return nil
-	})
-	if err != nil {
-		return err
 	}
-	slices.SortStableFunc(dirs, func(a, b string) int { return len(b) - len(a) })
-	for _, d := range dirs {
-		if entries, err := os.ReadDir(d); err == nil && len(entries) == 0 {
-			if err := os.Remove(d); err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTEMPTY) && !errors.Is(err, syscall.EEXIST) {
+	slices.SortFunc(dirs, func(a, b string) int {
+		if len(a) != len(b) {
+			return len(b) - len(a)
+		}
+		return strings.Compare(b, a)
+	})
+	for _, dir := range dirs {
+		osDir := filepath.FromSlash(dir)
+		info, err := root.Lstat(osDir)
+		if errors.Is(err, os.ErrNotExist) || err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		f, err := root.Open(osDir)
+		if err != nil {
+			continue
+		}
+		entries, readErr := f.ReadDir(1)
+		_ = f.Close()
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			continue
+		}
+		if len(entries) == 0 {
+			if err := root.Remove(osDir); err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTEMPTY) && !errors.Is(err, syscall.EEXIST) {
 				return err
 			}
 		}
@@ -745,15 +801,29 @@ func (s *Service) parentVersion(id string) (string, *VersionEntry, error) {
 	if err != nil {
 		return "", nil, err
 	}
-	if len(commit.ParentHashes) == 0 {
-		return "", nil, nil
+	if len(commit.ParentHashes) > 0 {
+		if parent, err := repo.CommitObject(commit.ParentHashes[0]); err == nil {
+			entry, err := versionEntryFromCommit(parent)
+			return parent.Hash.String(), &entry, err
+		} else if !errors.Is(err, plumbing.ErrObjectNotFound) {
+			return "", nil, err
+		}
 	}
-	parent, err := repo.CommitObject(commit.ParentHashes[0])
+	history, err := s.loadVersionHistoryLocked(repo, 0)
 	if err != nil {
 		return "", nil, err
 	}
-	entry, err := versionEntryFromCommit(parent)
-	return parent.Hash.String(), &entry, err
+	targetID := commit.Hash.String()
+	for i := range history {
+		if history[i].ID == targetID {
+			if i+1 >= len(history) {
+				return "", nil, nil
+			}
+			prev := history[i+1]
+			return prev.ID, &prev, nil
+		}
+	}
+	return "", nil, nil
 }
 
 func (s *Service) ReadFileAtVersion(id, relPath string) ([]byte, error) {

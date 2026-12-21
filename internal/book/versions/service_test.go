@@ -401,34 +401,353 @@ func TestTurnCheckpointsAndHistoryRetention(t *testing.T) {
 		t.Fatalf("added file not removed: %v", err)
 	}
 
-	// History retention preserves manual snapshots and prunes unreachable loose objects.
+	// History retention preserves manual snapshot IDs without rewriting commits,
+	// protects recent objects inside the grace window, and prunes expired loose objects.
 	ws2, repoDir := t.TempDir(), filepath.Join(t.TempDir(), "repository")
 	svc2 := NewService(ws2, repoDir)
 	writeFile(t, ws2, "story.md", "manual-0\n")
-	must(svc2.Create("keep manual", VersionSourceManual, VersionAutoSettings{Retention: 2}))(t)
-	for i := 1; i <= 5; i++ {
+	manual := must(svc2.Create("keep manual", VersionSourceManual, VersionAutoSettings{Retention: 2}))(t)
+	writeFile(t, ws2, "story.md", "auto-1\n")
+	a1 := must(svc2.Create("auto-1", VersionSourceTimer, VersionAutoSettings{Retention: 2}))(t)
+	writeFile(t, ws2, "story.md", "auto-2\n")
+	must(svc2.Create("auto-2", VersionSourceTimer, VersionAutoSettings{Retention: 2}))(t)
+
+	// Dirty workspace restore of the oldest auto snapshot at the retention cap must succeed
+	// without deleting the restore target or returning a dead backup ID.
+	writeFile(t, ws2, "story.md", "dirty-before-restore\n")
+	restored := must(svc2.Restore(a1.Version.ID, VersionAutoSettings{Retention: 2}))(t)
+	if readFile(t, ws2, "story.md") != "auto-1\n" {
+		t.Fatalf("restore oldest auto failed: %q", readFile(t, ws2, "story.md"))
+	}
+	if restored.BackupVersion == nil || must(svc2.ReadFileAtVersion(restored.BackupVersion.ID, "story.md"))(t) == nil {
+		t.Fatalf("backup version missing or unreadable: %#v", restored.BackupVersion)
+	}
+
+	// Default grace window keeps freshly expired loose objects intact until aged out.
+	svc2.gcBatchThreshold, svc2.gcCooldown = 1, 0
+	for i := 3; i <= 6; i++ {
 		writeFile(t, ws2, "story.md", fmt.Sprintf("auto-content-unique-%d\n", i))
 		must(svc2.Create(fmt.Sprintf("auto-%d", i), VersionSourceTimer, VersionAutoSettings{Retention: 2}))(t)
 	}
+	hist2 := must(svc2.History(50))(t)
 	manualCount, autoCount := 0, 0
-	for _, e := range must(svc2.History(50))(t) {
+	foundManual := false
+	for _, e := range hist2 {
 		if e.Source == VersionSourceManual {
 			manualCount++
+			if e.ID == manual.Version.ID {
+				foundManual = true
+			}
 		} else {
 			autoCount++
 		}
 	}
-	if manualCount != 1 || autoCount != 2 {
-		t.Fatalf("manual=%d auto=%d", manualCount, autoCount)
+	if manualCount != 1 || !foundManual || autoCount != 2 {
+		t.Fatalf("manual=%d foundOriginalID=%v auto=%d hist=%#v", manualCount, foundManual, autoCount, hist2)
 	}
-	loose := 0
-	for _, d := range must(os.ReadDir(filepath.Join(repoDir, "objects")))(t) {
-		if d.IsDir() && len(d.Name()) == 2 {
-			loose += len(must(os.ReadDir(filepath.Join(repoDir, "objects", d.Name())))(t))
+	// Parent diff across pruned auto snapshots falls back cleanly to the nearest surviving snapshot.
+	if pDiff := must(svc2.Diff(hist2[1].ID, VersionDiffOptions{Comparison: VersionDiffComparisonParent}))(t); pDiff.BaseVersion == nil || pDiff.BaseVersion.ID != manual.Version.ID {
+		t.Fatalf("expected parent diff against surviving manual snapshot %s, got %#v", manual.Version.ID, pDiff.BaseVersion)
+	}
+	countLoose := func() int {
+		n := 0
+		for _, d := range must(os.ReadDir(filepath.Join(repoDir, "objects")))(t) {
+			if d.IsDir() && len(d.Name()) == 2 {
+				n += len(must(os.ReadDir(filepath.Join(repoDir, "objects", d.Name())))(t))
+			}
+		}
+		return n
+	}
+	if freshLoose := countLoose(); freshLoose <= 12 {
+		t.Fatalf("expected grace window to keep fresh unreachable loose objects, got %d", freshLoose)
+	}
+	// Once past grace window, unreachable loose objects are reclaimed.
+	svc2.looseObjectGrace = 0
+	writeFile(t, ws2, "story.md", "auto-content-unique-7\n")
+	must(svc2.Create("auto-7", VersionSourceTimer, VersionAutoSettings{Retention: 2}))(t)
+	if loose := countLoose(); loose > 12 {
+		t.Fatalf("loose objects not pruned after grace window: %d", loose)
+	}
+
+	// Active dirty turn checkpoint must survive aggressive concurrent retention GC
+	// even when RunID is reassigned before FinishTurnCheckpoint.
+	writeFile(t, ws2, "story.md", "dirty-turn-base\n")
+	inFlight := must(svc2.BeginTurnCheckpoint(ctx, "task-pin-1", "sess-1"))(t)
+	inFlight.RunID = "op-reassigned-1"
+	for i := 8; i <= 10; i++ {
+		writeFile(t, ws2, "story.md", fmt.Sprintf("concurrent-auto-%d\n", i))
+		must(svc2.Create(fmt.Sprintf("concurrent-%d", i), VersionSourceTimer, VersionAutoSettings{Retention: 2}))(t)
+	}
+	writeFile(t, ws2, "story.md", "after-turn-edit\n")
+	finished := must(svc2.FinishTurnCheckpoint(ctx, inFlight, []string{"story.md"}))(t)
+	if finished == nil || finished.RunID != "op-reassigned-1" || finished.BaseID != inFlight.BaseCommit {
+		t.Fatalf("in-flight checkpoint lost during concurrent GC: %#v", finished)
+	}
+	repo2 := must(svc2.openRepo(false))(t)
+	if _, err := repo2.Reference(plumbing.ReferenceName(inFlightRefPrefix+"task-pin-1"), true); !errors.Is(err, plumbing.ErrReferenceNotFound) {
+		t.Fatalf("in-flight pin ref not released after finish: %v", err)
+	}
+
+	// CancelTurnCheckpoint releases the in-flight pin immediately.
+	writeFile(t, ws2, "story.md", "dirty-cancel-base\n")
+	canceled := must(svc2.BeginTurnCheckpoint(ctx, "task-cancel-1", "sess-1"))(t)
+	if err := svc2.CancelTurnCheckpoint(canceled); err != nil {
+		t.Fatalf("cancel turn checkpoint: %v", err)
+	}
+	if _, err := repo2.Reference(plumbing.ReferenceName(inFlightRefPrefix+"task-cancel-1"), true); !errors.Is(err, plumbing.ErrReferenceNotFound) {
+		t.Fatalf("in-flight pin ref not released after cancel: %v", err)
+	}
+}
+
+func TestLegacyLinearHistoryUpgradePreservesCommitsAndIDs(t *testing.T) {
+	ws, repoDir := t.TempDir(), filepath.Join(t.TempDir(), "repository")
+	svc := NewService(ws, repoDir)
+	svc.looseObjectGrace, svc.gcBatchThreshold, svc.gcCooldown = 0, 1, 0
+
+	// Build a v0.9.0-style linear history chain with only refs/denova/history and refs/denova/current.
+	repo := must(svc.openRepo(true))(t)
+	writeLegacy := func(content, msg, source string, parent []plumbing.Hash, when time.Time) plumbing.Hash {
+		writeFile(t, ws, "chapter.md", content)
+		snap := must(svc.scanWorkspace(context.Background(), repo.Storer))(t)
+		formatted := must(formatCommitMessage(msg, source, versionCommitMetadata{
+			Schema: versionCommitMetadataSchema, FileCount: len(snap.files), TotalBytes: snap.totalBytes, ChangedPaths: []string{"chapter.md"},
+		}))(t)
+		return must(writeSnapshotCommit(repo, snap, parent, formatted, when))(t)
+	}
+	t0 := time.Now().Add(-3 * time.Hour).UTC()
+	l1 := writeLegacy("legacy-auto-1", "legacy auto", VersionSourceTimer, nil, t0)
+	l2 := writeLegacy("legacy-manual-2", "legacy manual", VersionSourceManual, []plumbing.Hash{l1}, t0.Add(time.Minute))
+	l3 := writeLegacy("legacy-auto-3", "legacy auto 3", VersionSourceTimer, []plumbing.Hash{l2}, t0.Add(2*time.Minute))
+	for _, ref := range []plumbing.ReferenceName{versionHistoryReference, versionCurrentReference} {
+		if err := repo.Storer.SetReference(plumbing.NewHashReference(ref, l3)); err != nil {
+			t.Fatal(err)
 		}
 	}
-	if loose > 12 {
-		t.Fatalf("loose objects not pruned: %d", loose)
+
+	// Create new snapshots exceeding retention; legacy chain and SHA-1s must remain intact.
+	for i := 1; i <= 4; i++ {
+		writeFile(t, ws, "chapter.md", fmt.Sprintf("new-auto-%d", i))
+		must(svc.Create(fmt.Sprintf("new-auto-%d", i), VersionSourceTimer, VersionAutoSettings{Retention: 2}))(t)
+	}
+	hist := must(svc.History(20))(t)
+	ids := make([]string, 0, len(hist))
+	for _, e := range hist {
+		ids = append(ids, e.ID)
+	}
+	for _, want := range []string{l3.String(), l2.String(), l1.String()} {
+		if !slices.Contains(ids, want) {
+			t.Fatalf("legacy commit %s vanished after upgrade: %v", want, ids)
+		}
+	}
+	if len(hist) != 5 { // 2 retained new auto + 3 preserved legacy commits
+		t.Fatalf("unexpected history length %d: %#v", len(hist), hist)
+	}
+	if diff := must(svc.Diff(l2.String(), VersionDiffOptions{Comparison: VersionDiffComparisonParent}))(t); diff.BaseVersion == nil || diff.BaseVersion.ID != l1.String() {
+		t.Fatalf("legacy parent diff broken: %#v", diff.BaseVersion)
+	}
+	must(svc.Restore(l2.String(), VersionAutoSettings{Retention: 2}))(t)
+	if readFile(t, ws, "chapter.md") != "legacy-manual-2" {
+		t.Fatalf("restore legacy manual commit failed: %q", readFile(t, ws, "chapter.md"))
+	}
+}
+
+func TestWorkspaceRestorePreservesUnmanagedOversizedIgnoredAndSymlinks(t *testing.T) {
+	ws := t.TempDir()
+	// Place the version repository nested inside the workspace to also verify nestedExcludedRel preservation.
+	nestedRepo := filepath.Join(ws, ".denova-store", "versions", "repository")
+	svc := NewService(ws, nestedRepo)
+	defer svc.Close()
+	settings := DefaultAutoSettings()
+
+	writeFile(t, ws, ".gitignore", ".env\nignored-dir/\n.vscode/\n")
+	writeFile(t, ws, "chapters/ch01.md", "v1-chapter")
+	writeFile(t, ws, "setting/progress.md", "v1-progress")
+	v1 := must(svc.Create("v1", VersionSourceManual, settings))(t)
+
+	// Add unmanaged files that are explicitly excluded from version snapshots and pre-restore backups:
+	// 1) valid 16-64 MiB lore media, 2) >16 MiB interactive story JSONL, 3) .gitignore files/dirs,
+	// 4) defaultIgnoredDirs, 5) protected excluded dirs, 6) symlinks, 7) nested version repository.
+	oversizedMedia := filepath.Join(ws, "assets/lore/ambient-20mb.wav")
+	if err := os.MkdirAll(filepath.Dir(oversizedMedia), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(oversizedMedia, bytes.Repeat([]byte("M"), MaxVersionFileBytes+1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	oversizedStory := filepath.Join(ws, "interactive/story/story-long.jsonl")
+	if err := os.MkdirAll(filepath.Dir(oversizedStory), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(oversizedStory, bytes.Repeat([]byte("S"), MaxVersionFileBytes+1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	unmanaged := map[string]string{
+		".env":                           "API_KEY=secret",
+		"ignored-dir/notes.txt":          "private-note",
+		".vscode/settings.json":          `{"editor.tabSize":2}`,
+		"node_modules/pkg/index.js":      "module.exports = 1",
+		".venv/bin/activate":             "# venv",
+		".denova/changes/ledger.jsonl":   `{"id":"c1"}`,
+		".denova/reviews/ledger.jsonl":   `{"id":"r1"}`,
+		".denova/interactive/state.json": `{"ok":true}`,
+		".denova/runs/run-1.jsonl":       `{"run":1}`,
+	}
+	for rel, content := range unmanaged {
+		writeFile(t, ws, rel, content)
+	}
+	var symlinkPath, symlinkTarget string
+	if runtime.GOOS != "windows" {
+		outside := t.TempDir()
+		symlinkTarget = filepath.Join(outside, "linked.txt")
+		if err := os.WriteFile(symlinkTarget, []byte("external-target"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		symlinkPath = filepath.Join(ws, "ref-link.txt")
+		if err := os.Symlink(symlinkTarget, symlinkPath); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Mutate managed files and create a new managed subdirectory to verify managed cleanup works too.
+	writeFile(t, ws, "chapters/ch01.md", "v2-chapter")
+	writeFile(t, ws, "drafts/temp/extra.md", "remove-me")
+	must(svc.Create("v2", VersionSourceManual, settings))(t)
+	writeFile(t, ws, "chapters/ch01.md", "dirty-before-restore")
+
+	plan := must(svc.RestorePlan(v1.Version.ID, nil, settings))(t)
+	for _, ch := range plan.Changes {
+		if ch.Path == ".env" || ch.Path == "assets/lore/ambient-20mb.wav" || ch.Path == "interactive/story/story-long.jsonl" || ch.Path == "node_modules/pkg/index.js" {
+			t.Fatalf("unmanaged file leaked into restore plan: %+v", ch)
+		}
+	}
+
+	res := must(svc.Restore(v1.Version.ID, settings))(t)
+	if res.BackupVersion == nil {
+		t.Fatal("expected pre-restore backup for dirty workspace")
+	}
+	if readFile(t, ws, "chapters/ch01.md") != "v1-chapter" || readFile(t, ws, "setting/progress.md") != "v1-progress" {
+		t.Fatal("managed files were not restored")
+	}
+	if _, err := os.Stat(filepath.Join(ws, "drafts/temp/extra.md")); !os.IsNotExist(err) {
+		t.Fatal("managed extra file was not removed")
+	}
+	if _, err := os.Stat(filepath.Join(ws, "drafts")); !os.IsNotExist(err) {
+		t.Fatal("empty managed parent directory should have been pruned")
+	}
+	if info, err := os.Stat(oversizedMedia); err != nil || info.Size() != MaxVersionFileBytes+1 {
+		t.Fatalf("oversized lore media lost or altered: info=%v err=%v", info, err)
+	}
+	if info, err := os.Stat(oversizedStory); err != nil || info.Size() != MaxVersionFileBytes+1 {
+		t.Fatalf("oversized interactive story lost or altered: info=%v err=%v", info, err)
+	}
+	for rel, want := range unmanaged {
+		if got := readFile(t, ws, rel); got != want {
+			t.Fatalf("unmanaged file %s lost or corrupted: got %q want %q", rel, got, want)
+		}
+	}
+	if symlinkPath != "" {
+		if info, err := os.Lstat(symlinkPath); err != nil || info.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("workspace symlink lost across restore: info=%v err=%v", info, err)
+		}
+		if data, err := os.ReadFile(symlinkTarget); err != nil || string(data) != "external-target" {
+			t.Fatalf("symlink target altered: %q err=%v", string(data), err)
+		}
+	}
+	if _, err := os.Stat(nestedRepo); err != nil {
+		t.Fatalf("nested version repository damaged: %v", err)
+	}
+	if st := must(svc.Status(context.Background(), settings))(t); !st.Clean || st.Latest == nil || st.Latest.ID != v1.Version.ID {
+		t.Fatalf("workspace should be clean at v1 after restore: %+v", st)
+	}
+}
+
+func TestWorkspaceRestoreAtomicRollbackAndFileDirReplacement(t *testing.T) {
+	settings := DefaultAutoSettings()
+
+	t.Run("managed file and directory type replacement succeeds both ways", func(t *testing.T) {
+		ws := t.TempDir()
+		svc := newVersionTestService(t, ws)
+		defer svc.Close()
+
+		writeFile(t, ws, "slot/item.md", "dir-v1")
+		writeFile(t, ws, "other.md", "other-v1")
+		vDir := must(svc.Create("v-dir", VersionSourceManual, settings))(t)
+
+		_ = os.RemoveAll(filepath.Join(ws, "slot"))
+		writeFile(t, ws, "slot", "file-v2")
+		writeFile(t, ws, "other.md", "other-v2")
+		vFile := must(svc.Create("v-file", VersionSourceManual, settings))(t)
+
+		must(svc.Restore(vDir.Version.ID, settings))(t)
+		if readFile(t, ws, "slot/item.md") != "dir-v1" || readFile(t, ws, "other.md") != "other-v1" {
+			t.Fatal("file -> dir restore failed")
+		}
+		must(svc.Restore(vFile.Version.ID, settings))(t)
+		if readFile(t, ws, "slot") != "file-v2" || readFile(t, ws, "other.md") != "other-v2" {
+			t.Fatal("dir -> file restore failed")
+		}
+	})
+
+	t.Run("mid-restore obstacle rolls back prior deletions and writes while preserving ignored files", func(t *testing.T) {
+		ws := t.TempDir()
+		svc := newVersionTestService(t, ws)
+		defer svc.Close()
+
+		writeFile(t, ws, ".gitignore", "*.secret\n")
+		writeFile(t, ws, "a.md", "a-v1")
+		writeFile(t, ws, "slot", "slot-file-v1")
+		v1 := must(svc.Create("v1", VersionSourceManual, settings))(t)
+
+		// Replace regular file `slot` with a directory holding both a managed file and an ignored file.
+		_ = os.Remove(filepath.Join(ws, "slot"))
+		writeFile(t, ws, "a.md", "a-v2")
+		writeFile(t, ws, "slot/managed.md", "managed-v2")
+		writeFile(t, ws, "slot/keep.secret", "do-not-delete")
+		v2 := must(svc.Create("v2", VersionSourceManual, settings))(t)
+
+		// Restoring v1 deletes slot/managed.md, leaves slot/ non-empty because of keep.secret,
+		// then fails replacing directory slot with regular file slot — rolling back both a.md and slot/managed.md.
+		if _, err := svc.Restore(v1.Version.ID, settings); err == nil {
+			t.Fatal("expected restore failure when unmanaged file occupies target directory")
+		}
+		if readFile(t, ws, "a.md") != "a-v2" {
+			t.Fatalf("a.md was not rolled back: %q", readFile(t, ws, "a.md"))
+		}
+		if readFile(t, ws, "slot/managed.md") != "managed-v2" {
+			t.Fatalf("slot/managed.md was not rolled back: %q", readFile(t, ws, "slot/managed.md"))
+		}
+		if readFile(t, ws, "slot/keep.secret") != "do-not-delete" {
+			t.Fatalf("ignored file inside obstacle dir lost: %q", readFile(t, ws, "slot/keep.secret"))
+		}
+		if st := must(svc.Status(context.Background(), settings))(t); st.Latest == nil || st.Latest.ID != v2.Version.ID {
+			t.Fatalf("current ref moved despite failed restore: %+v", st)
+		}
+	})
+}
+
+func TestWorkspaceRestoreOverwritesNowOversizedTrackedFileWithWarning(t *testing.T) {
+	ws := t.TempDir()
+	svc := newVersionTestService(t, ws)
+	defer svc.Close()
+	settings := DefaultAutoSettings()
+
+	writeFile(t, ws, "data.bin", "small-v1")
+	v1 := must(svc.Create("v1", VersionSourceManual, settings))(t)
+
+	// Grow the previously tracked path beyond MaxVersionFileBytes so scanWorkspace skips it.
+	if err := os.WriteFile(filepath.Join(ws, "data.bin"), bytes.Repeat([]byte("X"), MaxVersionFileBytes+1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	plan := must(svc.RestorePlan(v1.Version.ID, nil, settings))(t)
+	if len(plan.Changes) != 1 || plan.Changes[0].Path != "data.bin" || plan.Changes[0].Status != "modified" || plan.Changes[0].MissingInWorkspace {
+		t.Fatalf("unexpected restore plan for oversized tracked path: %+v", plan.Changes)
+	}
+	if len(plan.Warnings) == 0 {
+		t.Fatalf("expected overwrite warning for unmanaged/oversized path: %+v", plan)
+	}
+	must(svc.Restore(v1.Version.ID, settings))(t)
+	if readFile(t, ws, "data.bin") != "small-v1" {
+		t.Fatalf("expected data.bin restored to v1, got %d bytes", len(readFile(t, ws, "data.bin")))
 	}
 }
 

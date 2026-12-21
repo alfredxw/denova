@@ -109,6 +109,62 @@ func TestBookStructureRejectsStalePreviewAndRestoresWholeBook(t *testing.T) {
 	}
 }
 
+func TestRestoreProjectVersionInvalidatesInteractiveStoreAndBlocksActiveTurn(t *testing.T) {
+	ctx, root := t.Context(), t.TempDir()
+	application := must(New(ctx, &config.Config{OpenAIModel: "test-model", DenovaDir: root}))(t)
+	defer application.Close()
+
+	created := must(application.CreateBook(ctx, root, "Game Restore Book", "", "", book.StructureChapters))(t)
+	story := must(application.interactive.CreateStory(interactive.CreateStoryRequest{Title: "Main Story"}))(t)
+	must(application.interactive.AppendTurn(story.ID, interactive.AppendTurnRequest{BranchID: "main", User: "act-1", Narrative: "reply-1"}))(t)
+	v1 := must(application.ProjectFiles().CreateVersion(ctx, created.ProjectID, "after-turn-1", book.VersionSourceManual))(t)
+
+	must(application.interactive.AppendTurn(story.ID, interactive.AppendTurnRequest{BranchID: "main", User: "act-2", Narrative: "reply-2"}))(t)
+	if before := must(application.interactive.Snapshot(story.ID, "main"))(t); before.TurnCount != 2 {
+		t.Fatalf("expected 2 turns cached in memory before restore, got %d", before.TurnCount)
+	}
+
+	// Simulate an active interactive turn: full restore and interactive/ path restore must be blocked.
+	blockDone := make(chan struct{})
+	blockTask := apptask.New(func(taskCtx context.Context, _ *apptask.Task, _ func(AgentEvent)) {
+		select {
+		case <-taskCtx.Done():
+		case <-blockDone:
+		}
+	})
+	application.mu.Lock()
+	application.activeInteractiveRun = &interactiveTaskRun{
+		task: blockTask,
+		info: InteractiveTaskInfo{Workspace: created.Workspace, StoryID: story.ID, BranchID: "main"},
+	}
+	application.mu.Unlock()
+	t.Cleanup(func() {
+		close(blockDone)
+		blockTask.Abort()
+		<-blockTask.Done()
+	})
+
+	if _, err := application.RestoreProjectVersion(ctx, created.ProjectID, v1.Version.ID, nil); !errors.Is(err, ErrAgentOperationActive) {
+		t.Fatalf("expected ErrAgentOperationActive for full restore during active game turn, got %v", err)
+	}
+	if _, err := application.RestoreProjectVersion(ctx, created.ProjectID, v1.Version.ID, []string{"interactive/story/story-" + story.ID + ".jsonl"}); !errors.Is(err, ErrAgentOperationActive) {
+		t.Fatalf("expected ErrAgentOperationActive for interactive path restore during active game turn, got %v", err)
+	}
+
+	// Stop the active turn and run full restore: interactive.Store in-memory cache must immediately reflect v1.
+	blockTask.Abort()
+	<-blockTask.Done()
+	application.mu.Lock()
+	application.activeInteractiveRun = nil
+	application.mu.Unlock()
+
+	must(application.RestoreProjectVersion(ctx, created.ProjectID, v1.Version.ID, nil))(t)
+	after := must(application.interactive.Snapshot(story.ID, "main"))(t)
+	if after.TurnCount != 1 || len(after.Turns) != 1 || after.Turns[0].Narrative != "reply-1" {
+		t.Fatalf("interactive store returned stale pre-restore projection: turn_count=%d turns=%+v", after.TurnCount, after.Turns)
+	}
+}
+
 func TestPortableApprovalRulesUseProjectIDForManagedProjects(t *testing.T) {
 	t.Parallel()
 	dataRoot, externalRoot := t.TempDir(), t.TempDir()
