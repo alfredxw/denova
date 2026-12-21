@@ -161,6 +161,7 @@ var catalog = map[string][2]string{
 	"agentRuntime.toolPermissionDenied":              {"当前执行权限阻止了工具 {{tool}}。可在停止运行后通过会话权限菜单调整。", "Tool {{tool}} was blocked by the current execution permissions. Stop the run to adjust permissions in the conversation menu."},
 	"agentRuntime.interrupted":                       {"Agent 操作已中断，请处理待答问题或待核验结果后继续。", "The Agent operation was interrupted. Resolve pending questions or unverified results before continuing."},
 	"api.access.invalidCredentials":                  {"用户名或密码错误。", "Incorrect username or password."},
+	"api.access.tooManyAttempts":                     {"登录尝试过于频繁，请稍后再试。", "Too many sign-in attempts. Please wait a moment and try again."},
 	"api.access.originRejected":                      {"此请求的来源不受信任，请从 Denova 页面重试。", "This request origin is not allowed. Retry from the Denova page."},
 	"api.access.pairingInvalid":                      {"连接链接已失效或已使用，请生成新链接或使用账号密码登录。", "This connection link has expired or was already used. Generate another link or sign in with your password."},
 	"api.access.storeFailed":                         {"无法保存或读取登录状态，请检查数据目录权限及服务日志。", "Could not read or save the login session. Check data directory permissions and server logs."},

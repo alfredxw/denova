@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	hertzapp "github.com/cloudwego/hertz/pkg/app"
 	hertzserver "github.com/cloudwego/hertz/pkg/app/server"
@@ -59,6 +60,7 @@ func NewServerWithListener(application *app.App, port string, listener net.Liste
 	options := []hertzconfig.Option{
 		hertzserver.WithHostPorts(host + ":" + port),
 		hertzserver.WithMaxRequestBodySize(maxRequestBodyBytes),
+		hertzserver.WithExitWaitTime(3 * time.Second),
 	}
 	if listener != nil {
 		options = append(options, hertzserver.WithListener(listener))
@@ -212,7 +214,7 @@ func corsMiddleware(ctx context.Context, c *hertzapp.RequestContext) {
 }
 
 func localHostEffectMiddleware(ctx context.Context, c *hertzapp.RequestContext) {
-	if !isLocalClientIP(requestClientIP(c)) {
+	if !classifyClientAccess(c).isDirectLocal {
 		abortWithLocalizedError(c, consts.StatusForbidden, "api.access.localHostEffect")
 		return
 	}
@@ -222,7 +224,7 @@ func localHostEffectMiddleware(ctx context.Context, c *hertzapp.RequestContext) 
 // platformManagementLocalHostMiddleware keeps host-bound extension management
 // actions on loopback while allowing read-only and Project-scoped LAN requests.
 func platformManagementLocalHostMiddleware(ctx context.Context, c *hertzapp.RequestContext) {
-	if platformManagementHostOnly(string(c.Path()), string(c.Method())) && !isLocalClientIP(requestClientIP(c)) {
+	if platformManagementHostOnly(string(c.Path()), string(c.Method())) && !classifyClientAccess(c).isDirectLocal {
 		c.AbortWithStatusJSON(consts.StatusForbidden, map[string]string{
 			"error":      i18n.FromHeader(localeHeader(c)).T("api.access.localHostEffect"),
 			"code":       "LOCAL_HOST_ONLY",
@@ -276,14 +278,76 @@ func firstHeader(c *hertzapp.RequestContext, names ...string) string {
 	return ""
 }
 
-func requestClientIP(c *hertzapp.RequestContext) string {
-	remote := directClientIP(c)
-	if isLocalClientIP(remote) {
-		if forwarded := forwardedClientIP(string(c.Request.Header.Peek("X-Forwarded-For"))); forwarded != "" {
-			return forwarded
+type clientAccess struct {
+	clientIP      string
+	isDirectLocal bool
+	isProxied     bool
+}
+
+// classifyClientAccess resolves the effective client IP and whether the request
+// is a direct local-host call. Any non-loopback peer, remote forwarding hop,
+// non-local Host/X-Forwarded-Host, bare HTTPS reverse proxy, or malformed
+// forwarding header fails closed as non-local.
+func classifyClientAccess(c *hertzapp.RequestContext) clientAccess {
+	direct := directClientIP(c)
+	if !isLocalClientIP(direct) {
+		return clientAccess{clientIP: direct, isDirectLocal: false, isProxied: false}
+	}
+	xff := strings.TrimSpace(string(c.Request.Header.Peek("X-Forwarded-For")))
+	xRealIP := strings.TrimSpace(string(c.Request.Header.Peek("X-Real-IP")))
+	cfIP := strings.TrimSpace(string(c.Request.Header.Peek("CF-Connecting-IP")))
+	trueClientIP := strings.TrimSpace(string(c.Request.Header.Peek("True-Client-IP")))
+	forwarded := strings.TrimSpace(string(c.Request.Header.Peek("Forwarded")))
+	xfHost := strings.TrimSpace(string(c.Request.Header.Peek("X-Forwarded-Host")))
+	xfProto := strings.TrimSpace(string(c.Request.Header.Peek("X-Forwarded-Proto")))
+	proxied := xff != "" || xRealIP != "" || cfIP != "" || trueClientIP != "" || forwarded != "" || xfHost != "" || xfProto != ""
+
+	for _, hdr := range []string{cfIP, trueClientIP, xRealIP} {
+		if hdr == "" {
+			continue
+		}
+		ip, ok := parseHeaderIP(hdr)
+		if !ok {
+			return clientAccess{clientIP: "", isDirectLocal: false, isProxied: true}
+		}
+		if !isLocalClientIP(ip) {
+			return clientAccess{clientIP: ip, isDirectLocal: false, isProxied: true}
 		}
 	}
-	return remote
+	if forwarded != "" {
+		ip, ok := rfcForwardedClientIP(forwarded)
+		if !ok {
+			return clientAccess{clientIP: "", isDirectLocal: false, isProxied: true}
+		}
+		if !isLocalClientIP(ip) {
+			return clientAccess{clientIP: ip, isDirectLocal: false, isProxied: true}
+		}
+	}
+	clientIP := direct
+	if xff != "" {
+		ip, ok := forwardedClientIP(xff)
+		if !ok {
+			return clientAccess{clientIP: "", isDirectLocal: false, isProxied: true}
+		}
+		clientIP = ip
+		if !isLocalClientIP(ip) {
+			return clientAccess{clientIP: ip, isDirectLocal: false, isProxied: true}
+		}
+	}
+	if host := strings.TrimSpace(string(c.Host())); host != "" && !isLocalHostHeader(host) {
+		return clientAccess{clientIP: clientIP, isDirectLocal: false, isProxied: proxied}
+	}
+	if xfHost != "" && !isLocalHostHeader(xfHost) {
+		return clientAccess{clientIP: clientIP, isDirectLocal: false, isProxied: true}
+	}
+	if (strings.EqualFold(xfProto, "https") || strings.EqualFold(xfProto, "wss")) && xfHost == "" {
+		return clientAccess{clientIP: clientIP, isDirectLocal: false, isProxied: true}
+	}
+	return clientAccess{clientIP: clientIP, isDirectLocal: true, isProxied: proxied}
+}
+
+func requestClientIP(c *hertzapp.RequestContext) string {
+	return classifyClientAccess(c).clientIP
 }
 
 func directClientIP(c *hertzapp.RequestContext) string {
@@ -298,13 +362,113 @@ func directClientIP(c *hertzapp.RequestContext) string {
 	return c.ClientIP()
 }
 
-func forwardedClientIP(header string) string {
-	for _, part := range strings.Split(header, ",") {
-		if value := strings.TrimSpace(part); net.ParseIP(value) != nil {
-			return value
+func parseHeaderIP(raw string) (string, bool) {
+	v := strings.TrimSpace(strings.Trim(raw, `"`))
+	if v == "" {
+		return "", false
+	}
+	if strings.HasPrefix(v, "[") {
+		if host, _, err := net.SplitHostPort(v); err == nil {
+			v = host
+		} else if strings.HasSuffix(v, "]") {
+			v = v[1 : len(v)-1]
+		}
+	} else if strings.Count(v, ":") == 1 {
+		if host, _, err := net.SplitHostPort(v); err == nil {
+			v = host
 		}
 	}
-	return ""
+	ip := net.ParseIP(v)
+	if ip == nil {
+		return "", false
+	}
+	return ip.String(), true
+}
+
+// forwardedClientIP walks X-Forwarded-For right-to-left, skipping trusted local
+// loopback proxy hops, and returns the rightmost non-loopback IP. Any malformed
+// token fails closed (valid=false).
+func forwardedClientIP(header string) (string, bool) {
+	parts := strings.Split(header, ",")
+	lastLocal := ""
+	for i := len(parts) - 1; i >= 0; i-- {
+		raw := strings.TrimSpace(parts[i])
+		if raw == "" {
+			continue
+		}
+		ip, ok := parseHeaderIP(raw)
+		if !ok {
+			return "", false
+		}
+		if !isLocalClientIP(ip) {
+			return ip, true
+		}
+		if lastLocal == "" {
+			lastLocal = ip
+		}
+	}
+	return lastLocal, lastLocal != ""
+}
+
+func rfcForwardedClientIP(header string) (string, bool) {
+	entries := strings.Split(header, ",")
+	lastLocal := ""
+	seenFor := false
+	for i := len(entries) - 1; i >= 0; i-- {
+		entry := strings.TrimSpace(entries[i])
+		if entry == "" {
+			continue
+		}
+		for _, param := range strings.Split(entry, ";") {
+			k, v, ok := strings.Cut(strings.TrimSpace(param), "=")
+			if !ok || !strings.EqualFold(strings.TrimSpace(k), "for") {
+				continue
+			}
+			seenFor = true
+			ip, valid := parseHeaderIP(v)
+			if !valid {
+				return "", false
+			}
+			if !isLocalClientIP(ip) {
+				return ip, true
+			}
+			if lastLocal == "" {
+				lastLocal = ip
+			}
+		}
+	}
+	if !seenFor {
+		return "", false
+	}
+	return lastLocal, lastLocal != ""
+}
+
+func isLocalHostHeader(raw string) bool {
+	parts := strings.Split(raw, ",")
+	seen := false
+	for _, part := range parts {
+		h := strings.TrimSpace(part)
+		if h == "" {
+			continue
+		}
+		seen = true
+		host := h
+		if strings.HasPrefix(host, "[") {
+			if splitHost, _, err := net.SplitHostPort(host); err == nil {
+				host = splitHost
+			} else if strings.HasSuffix(host, "]") {
+				host = host[1 : len(host)-1]
+			}
+		} else if strings.Count(host, ":") == 1 {
+			if splitHost, _, err := net.SplitHostPort(host); err == nil {
+				host = splitHost
+			}
+		}
+		if !strings.EqualFold(host, "localhost") && !isLocalClientIP(host) {
+			return false
+		}
+	}
+	return seen
 }
 
 func isLocalClientIP(value string) bool {

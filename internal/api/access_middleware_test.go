@@ -29,11 +29,19 @@ func TestServerHostAndLocalIPHelpers(t *testing.T) {
 			t.Fatalf("isLocalClientIP(%q) = %v, want %v", ip, !want, want)
 		}
 	}
-	if got := forwardedClientIP(" 192.168.1.8, 127.0.0.1"); got != "192.168.1.8" {
-		t.Fatalf("forwardedClientIP = %q", got)
+	if got, ok := forwardedClientIP("127.0.0.1, 203.0.113.42"); !ok || got != "203.0.113.42" {
+		t.Fatalf("spoofed forwardedClientIP = %q, %v", got, ok)
 	}
-	if got := forwardedClientIP("unknown, "); got != "" {
-		t.Fatalf("invalid forwarded header = %q", got)
+	if got, ok := forwardedClientIP(" 192.168.1.8, 127.0.0.1"); !ok || got != "192.168.1.8" {
+		t.Fatalf("chained forwardedClientIP = %q, %v", got, ok)
+	}
+	if got, ok := forwardedClientIP("127.0.0.1, ::1"); !ok || got != "::1" {
+		t.Fatalf("local forwardedClientIP = %q, %v", got, ok)
+	}
+	for _, bad := range []string{"unknown, ", "127.0.0.1, unknown", ","} {
+		if got, ok := forwardedClientIP(bad); ok || got != "" {
+			t.Fatalf("invalid forwarded header %q = %q, %v", bad, got, ok)
+		}
 	}
 	called := false
 	h := hertzserver.Default()
@@ -272,6 +280,95 @@ func TestDesktopAndPlatformOriginIsolation(t *testing.T) {
 			ut.Header{Key: "Origin", Value: tc.origin}, ut.Header{Key: "Upgrade", Value: "websocket"},
 			ut.Header{Key: "X-Forwarded-Host", Value: "127.0.0.1:15173"}, ut.Header{Key: "X-Forwarded-Proto", Value: tc.proto}), tc.status)
 	}
+}
+
+func TestReverseProxySpoofingCannotBypassAuthOrLocalGates(t *testing.T) {
+	gate, h, access := testRemoteAccess(t)
+	gate.desktopToken, gate.desktopOrigin = "private-host-token", "mygo://localhost"
+	h.POST("/api/local-only", localHostEffectMiddleware, func(_ context.Context, c *app.RequestContext) { c.Status(204) })
+
+	for _, tc := range []struct {
+		name    string
+		url     string
+		headers []ut.Header
+	}{
+		{"spoofed leftmost loopback XFF", "http://localhost:7789/api/private", []ut.Header{{Key: "X-Forwarded-For", Value: "127.0.0.1, 203.0.113.42"}}},
+		{"malformed XFF fails closed", "http://localhost:7789/api/private", []ut.Header{{Key: "X-Forwarded-For", Value: "127.0.0.1, unknown"}}},
+		{"X-Real-IP remote", "http://localhost:7789/api/private", []ut.Header{{Key: "X-Real-IP", Value: "203.0.113.42"}}},
+		{"CF-Connecting-IP remote", "http://localhost:7789/api/private", []ut.Header{{Key: "CF-Connecting-IP", Value: "203.0.113.42"}}},
+		{"RFC Forwarded remote", "http://localhost:7789/api/private", []ut.Header{{Key: "Forwarded", Value: `for=127.0.0.1, for="203.0.113.42:54321";proto=https`}}},
+		{"RFC Forwarded obfuscated fails closed", "http://localhost:7789/api/private", []ut.Header{{Key: "Forwarded", Value: "for=_hidden;proto=https"}}},
+		{"non-local Host without XFF", "http://denova.example.com/api/private", nil},
+		{"non-local Host with spoofed local X-Forwarded-Host", "http://denova.example.com/api/private", []ut.Header{{Key: "X-Forwarded-Host", Value: "localhost"}}},
+		{"non-local X-Forwarded-Host", "http://127.0.0.1:7789/api/private", []ut.Header{{Key: "X-Forwarded-Host", Value: "denova.example.com"}}},
+		{"bare HTTPS proxy without X-Forwarded-Host", "http://127.0.0.1:7789/api/private", []ut.Header{{Key: "X-Forwarded-Proto", Value: "https"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			access.AllowLANAccess = true
+			mustStatus(t, ut.PerformRequest(h.Engine, "GET", tc.url, nil, tc.headers...), 401)
+
+			// Even with AllowLANAccess disabled, spoofed/proxied requests must never be treated as local.
+			access.AllowLANAccess = false
+			mustStatus(t, ut.PerformRequest(h.Engine, "GET", tc.url, nil, tc.headers...), 403)
+			access.AllowLANAccess = true
+
+			// Local-host side-effect routes must stay blocked even with a valid remote session cookie.
+			token := must(gate.sessions.issue(*access))(t)
+			localURL := strings.Replace(tc.url, "/api/private", "/api/local-only", 1)
+			localHeaders := append(append([]ut.Header(nil), tc.headers...), ut.Header{Key: "Cookie", Value: gate.cookieName + "=" + token})
+			mustStatus(t, ut.PerformRequest(h.Engine, "POST", localURL, nil, localHeaders...), 403)
+		})
+	}
+
+	// Proxied requests cannot abuse the Desktop WebView terminal WebSocket exemption.
+	mustStatus(t, ut.PerformRequest(h.Engine, "GET", "http://localhost:7789/api/terminal/sessions/one/attach", nil,
+		ut.Header{Key: "Origin", Value: "mygo://localhost"}, ut.Header{Key: "Upgrade", Value: "websocket"},
+		ut.Header{Key: "X-Forwarded-For", Value: "127.0.0.1, 203.0.113.42"}), 403)
+
+	// Local Vite dev proxy (loopback XFF + local Host + local X-Forwarded-Host + http) stays direct local.
+	mustStatus(t, ut.PerformRequest(h.Engine, "GET", "http://127.0.0.1:7789/api/private", nil,
+		ut.Header{Key: "X-Forwarded-For", Value: "127.0.0.1"},
+		ut.Header{Key: "X-Forwarded-Host", Value: "localhost:7788"},
+		ut.Header{Key: "X-Forwarded-Proto", Value: "http"}), 200)
+}
+
+func TestRemoteLoginRateLimitAndConcurrencyGuard(t *testing.T) {
+	gate, h, _ := testRemoteAccess(t)
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	gate.limiter.now = func() time.Time { return now }
+
+	badBody := `{"username":"reader","password":"wrong"}`
+	goodBody := `{"username":"reader","password":"secret"}`
+	for i := 0; i < loginRateLimitMaxFails; i++ {
+		mustStatus(t, remoteRequest(h, "POST", "/api/auth/login", badBody, ""), 401)
+	}
+	limited := mustStatus(t, remoteRequest(h, "POST", "/api/auth/login", goodBody, ""), 429)
+	if limited.Header().Get("Retry-After") == "" {
+		t.Fatalf("missing Retry-After header on 429: %v", limited.Header())
+	}
+	assertContains(t, limited.Body.String(), "api.access.tooManyAttempts")
+
+	// Independent client IP is unaffected by another client's rate limit.
+	otherIP := ut.PerformRequest(h.Engine, "POST", "/api/auth/login",
+		&ut.Body{Body: strings.NewReader(goodBody), Len: len(goodBody)},
+		ut.Header{Key: "X-Forwarded-For", Value: "192.168.1.99"},
+		ut.Header{Key: "Content-Type", Value: "application/json"})
+	mustStatus(t, otherIP, 200)
+
+	// Advancing past the rate-limit window restores login and clears history on success.
+	now = now.Add(loginRateLimitWindow + time.Second)
+	mustStatus(t, remoteRequest(h, "POST", "/api/auth/login", goodBody, ""), 200)
+
+	// Concurrency guard rejects bursts beyond loginMaxConcurrentAuth without blocking.
+	for i := 0; i < cap(gate.limiter.sem); i++ {
+		gate.limiter.sem <- struct{}{}
+	}
+	defer func() {
+		for len(gate.limiter.sem) > 0 {
+			<-gate.limiter.sem
+		}
+	}()
+	mustStatus(t, remoteRequest(h, "POST", "/api/auth/login", goodBody, ""), 429)
 }
 
 func TestResolveWebRoot(t *testing.T) {

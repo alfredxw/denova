@@ -346,3 +346,24 @@ func TestMergePatchAndDomainRoundTrips(t *testing.T) {
 		check(t, !d.Configured(), "unavailable decision config unexpectedly resolved")
 	}
 }
+
+func TestSelectLANAddressCandidatesPrefersRouteAndSkipsVirtualInterfaces(t *testing.T) {
+	candidates := []lanAddressCandidate{
+		{name: "docker0", ip: net.ParseIP("172.17.0.1")},
+		{name: "vEthernet (WSL)", ip: net.ParseIP("172.24.16.1")},
+		{name: "utun4", ip: net.ParseIP("10.8.0.2"), pointToPoint: true},
+		{name: "bridge100", ip: net.ParseIP("10.211.55.2")},
+		{name: "en0", ip: net.ParseIP("192.168.1.50")},
+		{name: "en1", ip: net.ParseIP("10.0.1.20")},
+	}
+	// Skips Docker/WSL/VPN/bridge virtual adapters and picks physical LAN.
+	check(t, selectLANAddressCandidates(nil, candidates) == "192.168.1.50", "got %s", selectLANAddressCandidates(nil, candidates))
+	// Respects default-route physical interface over subnet tie-break.
+	check(t, selectLANAddressCandidates(net.ParseIP("10.0.1.20"), candidates) == "10.0.1.20", "got %s", selectLANAddressCandidates(net.ParseIP("10.0.1.20"), candidates))
+	// Ignores Clash/Surge TUN fake-IP (198.18.x.x) or P2P VPN default routes in favor of physical LAN.
+	check(t, selectLANAddressCandidates(net.ParseIP("198.18.0.1"), candidates) == "192.168.1.50", "fake-ip override got %s", selectLANAddressCandidates(net.ParseIP("198.18.0.1"), candidates))
+	check(t, selectLANAddressCandidates(net.ParseIP("10.8.0.2"), candidates) == "192.168.1.50", "vpn override got %s", selectLANAddressCandidates(net.ParseIP("10.8.0.2"), candidates))
+	// Falls back cleanly when only virtual interfaces exist.
+	onlyVirtual := []lanAddressCandidate{{name: "tailscale0", ip: net.ParseIP("100.64.0.5"), pointToPoint: true}}
+	check(t, selectLANAddressCandidates(nil, onlyVirtual) == "100.64.0.5", "virtual fallback got %s", selectLANAddressCandidates(nil, onlyVirtual))
+}

@@ -30,7 +30,119 @@ import (
 const (
 	browserSessionLifetime = 30 * 24 * time.Hour
 	pairingLinkLifetime    = 5 * time.Minute
+	loginRateLimitWindow   = time.Minute
+	loginRateLimitMaxFails = 10
+	loginMaxConcurrentAuth = 4
+	loginRateLimitMaxKeys  = 1024
 )
+
+type loginLimiter struct {
+	mu       sync.Mutex
+	failures map[string][]time.Time
+	sem      chan struct{}
+	now      func() time.Time
+}
+
+func newLoginLimiter() *loginLimiter {
+	return &loginLimiter{
+		failures: map[string][]time.Time{},
+		sem:      make(chan struct{}, loginMaxConcurrentAuth),
+		now:      time.Now,
+	}
+}
+
+func (l *loginLimiter) keyFor(clientIP string) string {
+	if k := strings.TrimSpace(clientIP); k != "" {
+		return k
+	}
+	return "unknown"
+}
+
+func (l *loginLimiter) allow(clientIP string) (bool, time.Duration) {
+	now := l.now()
+	cutoff := now.Add(-loginRateLimitWindow)
+	key := l.keyFor(clientIP)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	kept := pruneTimestamps(l.failures[key], cutoff)
+	if len(kept) == 0 {
+		delete(l.failures, key)
+		return true, 0
+	}
+	l.failures[key] = kept
+	if len(kept) >= loginRateLimitMaxFails {
+		retryAfter := kept[0].Add(loginRateLimitWindow).Sub(now)
+		if retryAfter < time.Second {
+			retryAfter = time.Second
+		}
+		return false, retryAfter
+	}
+	return true, 0
+}
+
+func (l *loginLimiter) acquire() (func(), bool) {
+	select {
+	case l.sem <- struct{}{}:
+		return func() { <-l.sem }, true
+	default:
+		return nil, false
+	}
+}
+
+func (l *loginLimiter) recordFailure(clientIP string) {
+	now := l.now()
+	cutoff := now.Add(-loginRateLimitWindow)
+	key := l.keyFor(clientIP)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if _, exists := l.failures[key]; !exists && len(l.failures) >= loginRateLimitMaxKeys {
+		for k, times := range l.failures {
+			if pruned := pruneTimestamps(times, cutoff); len(pruned) == 0 {
+				delete(l.failures, k)
+			} else {
+				l.failures[k] = pruned
+			}
+		}
+		if len(l.failures) >= loginRateLimitMaxKeys {
+			var oldestKey string
+			var oldestTime time.Time
+			for k, times := range l.failures {
+				if len(times) == 0 {
+					delete(l.failures, k)
+					continue
+				}
+				last := times[len(times)-1]
+				if oldestKey == "" || last.Before(oldestTime) {
+					oldestKey, oldestTime = k, last
+				}
+			}
+			if oldestKey != "" {
+				delete(l.failures, oldestKey)
+			}
+		}
+	}
+	l.failures[key] = append(pruneTimestamps(l.failures[key], cutoff), now)
+}
+
+func (l *loginLimiter) clear(clientIP string) {
+	l.mu.Lock()
+	delete(l.failures, l.keyFor(clientIP))
+	l.mu.Unlock()
+}
+
+func pruneTimestamps(times []time.Time, cutoff time.Time) []time.Time {
+	idx := 0
+	for idx < len(times) && !times[idx].After(cutoff) {
+		idx++
+	}
+	if idx == 0 {
+		return times
+	}
+	if idx >= len(times) {
+		return nil
+	}
+	return append([]time.Time(nil), times[idx:]...)
+}
 
 var errPairingInvalid = errors.New("pairing link is invalid or expired")
 
@@ -182,6 +294,7 @@ type remoteAccessGate struct {
 	desktopToken, desktopOrigin, cookieName string
 	config                                  func() config.RemoteAccessConfig
 	sessions                                *browserSessions
+	limiter                                 *loginLimiter
 	port                                    int
 	listeningLAN                            bool
 }
@@ -190,7 +303,7 @@ func newRemoteAccessGate(readConfig func() config.RemoteAccessConfig, port strin
 	access := readConfig()
 	number, _ := strconv.Atoi(port)
 	return &remoteAccessGate{
-		config: readConfig, sessions: newBrowserSessions(access.DataDir),
+		config: readConfig, sessions: newBrowserSessions(access.DataDir), limiter: newLoginLimiter(),
 		cookieName: "denova_session_" + port, port: number, listeningLAN: access.AllowLANAccess,
 	}
 }
@@ -198,7 +311,8 @@ func newRemoteAccessGate(readConfig func() config.RemoteAccessConfig, port strin
 func (g *remoteAccessGate) middleware(ctx context.Context, c *app.RequestContext) {
 	c.Response.Header.Set("Cross-Origin-Resource-Policy", "same-origin")
 	ws := strings.EqualFold(string(c.GetHeader("Upgrade")), "websocket")
-	if g.desktopToken != "" && isLocalClientIP(directClientIP(c)) && string(c.GetHeader("Origin")) == g.desktopOrigin {
+	accessInfo := classifyClientAccess(c)
+	if g.desktopToken != "" && isLocalClientIP(directClientIP(c)) && !accessInfo.isProxied && string(c.GetHeader("Origin")) == g.desktopOrigin {
 		authed := subtle.ConstantTimeCompare(c.GetHeader("X-Denova-Desktop"), []byte(g.desktopToken)) == 1
 		parts := strings.Split(string(c.Path()), "/")
 		termWS := ws && string(c.Method()) == "GET" && len(parts) == 6 && parts[1] == "api" && parts[2] == "terminal" && parts[3] == "sessions" && parts[4] != "" && parts[5] == "attach"
@@ -216,7 +330,7 @@ func (g *remoteAccessGate) middleware(ctx context.Context, c *app.RequestContext
 		abortWithLocalizedError(c, 403, "api.access.originRejected")
 		return
 	}
-	if isLocalClientIP(requestClientIP(c)) {
+	if accessInfo.isDirectLocal {
 		c.Next(ctx)
 		return
 	}
@@ -291,7 +405,8 @@ func bindAuthJSON[T any](c *app.RequestContext) (T, bool) {
 }
 
 func (g *remoteAccessGate) status(_ context.Context, c *app.RequestContext) {
-	local, access := isLocalClientIP(requestClientIP(c)), g.config()
+	accessInfo, access := classifyClientAccess(c), g.config()
+	local := accessInfo.isDirectLocal
 	res := map[string]any{"local": local, "authenticated": local || g.sessions.authorized(string(c.Cookie(g.cookieName)), access)}
 	if local && access.AllowLANAccess && g.listeningLAN {
 		res["lan_url"] = g.lanHTTPURL(c) + "/"
@@ -304,14 +419,38 @@ func (g *remoteAccessGate) login(ctx context.Context, c *app.RequestContext) {
 	access := g.config()
 	if !access.AllowLANAccess {
 		abortWithLocalizedError(c, 403, "api.access.lanDisabled")
-	} else if in, ok := bindAuthJSON[struct{ Username, Password string }](c); ok {
-		if subtle.ConstantTimeCompare([]byte(strings.TrimSpace(in.Username)), []byte(access.Username)) != 1 || !config.CheckRemoteAccessPassword(access.PasswordHash, in.Password) {
-			slog.InfoContext(ctx, "remote_login_rejected", "client_ip", requestClientIP(c))
-			abortWithLocalizedError(c, 401, "api.access.invalidCredentials")
-		} else {
-			g.finishAuth(ctx, c, "remote_login_succeeded", func() (string, error) { return g.sessions.issue(access) })
-		}
+		return
 	}
+	accessInfo := classifyClientAccess(c)
+	if ok, retryAfter := g.limiter.allow(accessInfo.clientIP); !ok {
+		secs := max(1, int((retryAfter+time.Second-1)/time.Second))
+		c.Response.Header.Set("Retry-After", strconv.Itoa(secs))
+		slog.WarnContext(ctx, "remote_login_rate_limited", "client_ip", accessInfo.clientIP, "retry_after_seconds", secs)
+		abortWithLocalizedError(c, 429, "api.access.tooManyAttempts")
+		return
+	}
+	in, ok := bindAuthJSON[struct{ Username, Password string }](c)
+	if !ok {
+		return
+	}
+	release, acquired := g.limiter.acquire()
+	if !acquired {
+		c.Response.Header.Set("Retry-After", "1")
+		slog.WarnContext(ctx, "remote_login_concurrency_limited", "client_ip", accessInfo.clientIP)
+		abortWithLocalizedError(c, 429, "api.access.tooManyAttempts")
+		return
+	}
+	valid := subtle.ConstantTimeCompare([]byte(strings.TrimSpace(in.Username)), []byte(access.Username)) == 1 &&
+		config.CheckRemoteAccessPassword(access.PasswordHash, in.Password)
+	release()
+	if !valid {
+		g.limiter.recordFailure(accessInfo.clientIP)
+		slog.InfoContext(ctx, "remote_login_rejected", "client_ip", accessInfo.clientIP)
+		abortWithLocalizedError(c, 401, "api.access.invalidCredentials")
+		return
+	}
+	g.limiter.clear(accessInfo.clientIP)
+	g.finishAuth(ctx, c, "remote_login_succeeded", func() (string, error) { return g.sessions.issue(access) })
 }
 
 func (g *remoteAccessGate) logout(ctx context.Context, c *app.RequestContext) {
@@ -353,8 +492,9 @@ func (g *remoteAccessGate) finishAuth(ctx context.Context, c *app.RequestContext
 		g.storeFailure(ctx, c, err)
 	} else {
 		g.setCookie(c, token, int(browserSessionLifetime.Seconds()))
-		slog.InfoContext(ctx, event, "client_ip", requestClientIP(c))
-		c.JSON(200, map[string]any{"local": isLocalClientIP(requestClientIP(c)), "authenticated": true})
+		accessInfo := classifyClientAccess(c)
+		slog.InfoContext(ctx, event, "client_ip", accessInfo.clientIP)
+		c.JSON(200, map[string]any{"local": accessInfo.isDirectLocal, "authenticated": true})
 	}
 }
 

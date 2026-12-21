@@ -87,6 +87,12 @@ var lanAddressCache struct {
 	expiresAt time.Time
 }
 
+type lanAddressCandidate struct {
+	name         string
+	ip           net.IP
+	pointToPoint bool
+}
+
 func LANAddress() string {
 	now := time.Now()
 	lanAddressCache.mu.Lock()
@@ -95,27 +101,123 @@ func LANAddress() string {
 		return lanAddressCache.address
 	}
 	addr := LANHTTPHost
-	if addrs, err := lanInterfaceAddresses(); err == nil {
-		addr = selectLANAddress(addrs)
+	if candidates, err := lanInterfaceCandidates(); err == nil {
+		addr = selectLANAddressCandidates(defaultRouteIPv4(), candidates)
 	}
 	lanAddressCache.address, lanAddressCache.expiresAt = addr, now.Add(5*time.Second)
 	return addr
 }
 
-func selectLANAddress(addrs []net.Addr) string {
-	fallback := LANHTTPHost
-	for _, a := range addrs {
-		if ipNet, ok := a.(*net.IPNet); ok {
-			if ip := ipNet.IP.To4(); ip == nil || !ip.IsGlobalUnicast() || (ip[0] == 198 && (ip[1] == 18 || ip[1] == 19)) {
-				continue
-			} else if ip.IsPrivate() {
-				return ip.String()
-			} else if fallback == LANHTTPHost {
-				fallback = ip.String()
+func defaultRouteIPv4() net.IP {
+	for _, probe := range []string{"1.1.1.1:80", "8.8.8.8:80"} {
+		conn, err := net.Dial("udp4", probe)
+		if err != nil {
+			continue
+		}
+		local, _ := conn.LocalAddr().(*net.UDPAddr)
+		_ = conn.Close()
+		if local != nil {
+			if ip := local.IP.To4(); ip != nil {
+				return ip
 			}
 		}
 	}
-	return fallback
+	return nil
+}
+
+func selectLANAddress(addrs []net.Addr) string {
+	candidates := make([]lanAddressCandidate, 0, len(addrs))
+	for _, a := range addrs {
+		if ipNet, ok := a.(*net.IPNet); ok {
+			candidates = append(candidates, lanAddressCandidate{ip: ipNet.IP})
+		}
+	}
+	return selectLANAddressCandidates(nil, candidates)
+}
+
+func selectLANAddressCandidates(preferred net.IP, candidates []lanAddressCandidate) string {
+	pref4, prefUsable := usableLANIPv4(preferred)
+	bestRank := 999
+	bestIP := ""
+	for _, c := range candidates {
+		ip, ok := usableLANIPv4(c.ip)
+		if !ok {
+			continue
+		}
+		virtual := c.pointToPoint || isVirtualInterfaceName(c.name)
+		rank := lanCandidateRank(ip, virtual, prefUsable && ip.Equal(pref4))
+		if rank < bestRank {
+			bestRank, bestIP = rank, ip.String()
+		}
+	}
+	if bestIP != "" {
+		return bestIP
+	}
+	if prefUsable {
+		return pref4.String()
+	}
+	return LANHTTPHost
+}
+
+func usableLANIPv4(raw net.IP) (net.IP, bool) {
+	ip := raw.To4()
+	if ip == nil || !ip.IsGlobalUnicast() || (ip[0] == 198 && (ip[1] == 18 || ip[1] == 19)) {
+		return nil, false
+	}
+	return ip, true
+}
+
+func lanCandidateRank(ip net.IP, virtual, isPreferred bool) int {
+	if !virtual && ip.IsPrivate() {
+		if isPreferred {
+			return 0
+		}
+		switch {
+		case ip[0] == 192 && ip[1] == 168:
+			return 1
+		case ip[0] == 10:
+			return 2
+		default:
+			return 3
+		}
+	}
+	if !virtual {
+		if isPreferred {
+			return 4
+		}
+		return 5
+	}
+	if isPreferred && ip.IsPrivate() {
+		return 6
+	}
+	if ip.IsPrivate() {
+		return 7
+	}
+	return 8
+}
+
+func isVirtualInterfaceName(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "" {
+		return false
+	}
+	for _, prefix := range []string{
+		"docker", "br-", "veth", "virbr", "vmnet", "vboxnet", "utun", "tun", "tap",
+		"wg", "tailscale", "zt", "cni", "flannel", "calico", "podman", "bridge",
+		"awdl", "llw", "anpi", "vethernet",
+	} {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	for _, sub := range []string{
+		"wsl", "hyper-v", "virtualbox", "vmware", "parallels", "docker", "tailscale", "wireguard", "vpn", "loopback",
+	} {
+		if strings.Contains(lower, sub) {
+			return true
+		}
+	}
+	return false
 }
 
 func HashRemoteAccessPassword(password string) (string, error) {

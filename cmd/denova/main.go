@@ -233,6 +233,25 @@ func portOrDefault(port int, fallback string) string {
 	return fallback
 }
 
+// reserveDesktopBackendListener binds a stable port when LAN remote access is
+// enabled so mobile bookmarks and 30-day session cookies survive Desktop restarts,
+// while keeping an ephemeral loopback port for local-only Desktop sessions.
+func reserveDesktopBackendListener(cfg *config.Config) (net.Listener, string, error) {
+	if cfg == nil || !cfg.AllowLANAccess {
+		return reserveBackendListener(config.LocalHTTPHost, "0", false)
+	}
+	preferred := portOrDefault(cfg.BackendPort, "7789")
+	listener, port, err := reserveBackendListener(config.LANHTTPHost, preferred, true)
+	if err == nil {
+		if port != preferred {
+			slog.Warn("[startup] desktop LAN port unavailable; switched to fallback port", "preferred_port", preferred, "port", port)
+		}
+		return listener, port, nil
+	}
+	slog.Warn("[startup] desktop LAN port range exhausted; falling back to ephemeral port", "preferred_port", preferred, "error", err)
+	return reserveBackendListener(config.LANHTTPHost, "0", false)
+}
+
 // reserveBackendListener atomically claims the selected HTTP port so another
 // process cannot take it between availability detection and server startup.
 func reserveBackendListener(host, preferred string, autoPick bool) (net.Listener, string, error) {
@@ -507,7 +526,7 @@ func runDesktop() error {
 	defer release()
 	agentrun.SetTraceRuntimeConfig(cfg.TraceCaptureLevel, cfg.TraceExporter, cfg.TraceRetentionRuns)
 	agentrun.SetTraceContentCaptureEnabled(cfg.Labs.DeveloperMode)
-	listener, port, err := reserveBackendListener(config.HTTPListenHost(cfg.AllowLANAccess), "0", false)
+	listener, port, err := reserveDesktopBackendListener(cfg)
 	if err != nil {
 		return err
 	}
