@@ -6,10 +6,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"denova/config"
 	"denova/internal/agents/modelio"
 )
+
+// defaultModelDiscoveryTimeout bounds interactive model discovery and ping
+// probes inside the frontend's 60s request budget so stalled endpoints return
+// structured timeout errors rather than hanging backend goroutines.
+const defaultModelDiscoveryTimeout = 45 * time.Second
 
 // Host provides an immutable configuration snapshot for one validation call.
 type Host interface {
@@ -95,7 +101,9 @@ func (service *Service) List(ctx context.Context, endpoint config.ModelEndpointS
 	if err != nil {
 		return ListResult{}, fmt.Errorf("model list: %w", err)
 	}
-	discovered, err := service.runtime.ListModels(ctx, resolvedProfile)
+	probeCtx, cancel := context.WithTimeout(ctx, defaultModelDiscoveryTimeout)
+	defer cancel()
+	discovered, err := service.runtime.ListModels(probeCtx, resolvedProfile)
 	if err != nil {
 		if modelio.IsModelListRequestError(err) {
 			return ListResult{}, &ProviderRequestError{cause: fmt.Errorf("model list: %w", err)}
@@ -133,7 +141,9 @@ func (service *Service) Ping(ctx context.Context, endpoint config.ModelEndpointS
 	if err != nil {
 		return PingResult{}, fmt.Errorf("model ping: %w", err)
 	}
-	probe, err := service.runtime.Probe(ctx, resolvedProfile)
+	probeCtx, cancel := context.WithTimeout(ctx, defaultModelDiscoveryTimeout)
+	defer cancel()
+	probe, err := service.runtime.Probe(probeCtx, resolvedProfile)
 	if err != nil {
 		if modelio.IsProbeRequestError(err) {
 			return PingResult{}, &ProviderRequestError{cause: fmt.Errorf("model ping: %w", err)}
