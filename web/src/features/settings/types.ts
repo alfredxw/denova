@@ -2,7 +2,23 @@ import type { AgentApprovalMode } from '@/features/agent-approval/modes'
 import type { ToolPresentationKind } from '@/lib/api-client/types'
 export type { AgentApprovalMode } from '@/features/agent-approval/modes'
 
-export interface SpeechSettings { endpoint: string; api_key: string; model: string; voice: string }
+export type SpeechProvider = 'openai' | 'bailian'
+
+export interface SpeechSettings {
+  provider?: '' | SpeechProvider
+  endpoint?: string
+  base_url?: string
+  api_key?: string
+  model: string
+  voice: string
+  format?: string
+  sample_rate?: number
+  rate?: number
+  volume?: number
+  pitch?: number
+  instruction?: string
+}
+
 export interface DecisionEndpointSettings { id: string; name: string; enabled?: boolean; endpoint: string; api_key: string }
 export interface DecisionProfileSettings { id: string; name: string; enabled?: boolean; endpoint_id: string; model: string }
 export interface DecisionSettings {

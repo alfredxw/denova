@@ -605,7 +605,7 @@ func (h *Handlers) handleLoreItemSpeechGenerate(ctx context.Context, c *app.Requ
 	item, err := h.app.Lore().GenerateItemSpeech(ctx, scope.ProjectID, c.Param("id"), body, settings)
 	var speechErr speech.Error
 	if errors.As(err, &speechErr) {
-		writeSpeechError(c, choose(speechErr == speech.Unconfigured || speechErr == speech.InvalidInput || speechErr == speech.InvalidURL, 400, 502), err)
+		writeSpeechError(c, speechErrorStatus(err), err)
 		return
 	}
 	respondProjectBook(c, item, err, "api.projectBook.loreFailed")

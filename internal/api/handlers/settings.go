@@ -319,7 +319,16 @@ func (h *Handlers) handleSpeech(ctx context.Context, c *app.RequestContext) {
 		writeSpeechError(c, 400, speech.InvalidInput)
 		return
 	}
-	settings, ok := h.resolveSpeechSettings(c, body.Preview)
+	preview := body.Preview
+	if preview != nil {
+		if !config.ValidSpeechProvider(preview.Provider) {
+			writeSpeechError(c, 400, speech.Provider)
+			return
+		}
+		normalized := config.NormalizeSpeechSettings(*preview)
+		preview = &normalized
+	}
+	settings, ok := h.resolveSpeechSettings(c, preview)
 	if !ok {
 		return
 	}
@@ -327,11 +336,22 @@ func (h *Handlers) handleSpeech(ctx context.Context, c *app.RequestContext) {
 		c.Status(204)
 	} else if err != nil {
 		slog.Warn("Speech synthesis failed", "reason", speech.ErrorKey(err))
-		writeSpeechError(c, 502, err)
+		writeSpeechError(c, speechErrorStatus(err), err)
 	} else {
 		c.Header("Cache-Control", "no-store")
 		c.Data(200, "audio/mpeg", data)
 	}
+}
+
+// speechErrorStatus separates configuration/input failures from upstream
+// service failures without exposing upstream response details.
+func speechErrorStatus(err error) int {
+	for _, target := range []speech.Error{speech.Unconfigured, speech.InvalidURL, speech.InvalidInput, speech.Provider, speech.Format} {
+		if errors.Is(err, target) {
+			return 400
+		}
+	}
+	return 502
 }
 
 func writeSpeechError(c *app.RequestContext, status int, err error) {

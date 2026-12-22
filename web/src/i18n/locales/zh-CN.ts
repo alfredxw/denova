@@ -9,6 +9,7 @@ import settings from './zh-CN/settings'
 import settingPanel from './zh-CN/settingPanel'
 import interactive from './zh-CN/interactive'
 import market from './zh-CN/market'
+import bailian from './zh-CN/bailian'
 import platform from './zh-CN/platform'
 
 const zhCN = {
@@ -23,6 +24,7 @@ const zhCN = {
   ...settingPanel,
   ...interactive,
   ...market,
+  ...bailian,
   ...platform,
 } as const
 

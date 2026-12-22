@@ -9,9 +9,25 @@ export type SpeechStatus = 'idle' | 'loading' | 'playing' | 'paused' | 'stopped'
 export interface SpeechState { status: SpeechStatus; owner: string; turnId: string; segment: number; total: number; queued: number; error: string; rate: number; volume: number }
 interface SpeechTask { owner: string; turnId: string; text: string; preview?: SpeechSettings; chunks: string[]; urls: Map<number, string> }
 
+function validSpeechURL(raw: string): boolean {
+  try {
+    const url = new URL(raw)
+    return ['http:', 'https:'].includes(url.protocol) && Boolean(url.hostname) && !url.username && !url.password && !url.hash
+  } catch { return false }
+}
+
 export function speechConfigError(settings?: SpeechSettings): string {
-  if (!settings?.endpoint.trim() || !settings.model.trim() || !settings.voice.trim()) return 'speech.error.unconfigured'
-  try { const u = new URL(settings.endpoint.trim()); return ['http:', 'https:'].includes(u.protocol) && u.hostname && !u.username && !u.password && !u.hash ? '' : 'speech.error.url' } catch { return 'speech.error.url' }
+  if (!settings) return 'speech.error.unconfigured'
+  const provider = (settings.provider ?? '').trim().toLowerCase()
+  if (provider === 'bailian') {
+    const baseURL = settings.base_url?.trim() ?? ''
+    if (!baseURL || !settings.model.trim() || !settings.voice.trim()) return 'speech.error.unconfigured'
+    return validSpeechURL(baseURL) ? '' : 'speech.error.url'
+  }
+  if (provider !== '' && provider !== 'openai') return 'speech.error.provider'
+  const endpoint = settings.endpoint?.trim() ?? ''
+  if (!endpoint || !settings.model.trim() || !settings.voice.trim()) return 'speech.error.unconfigured'
+  return validSpeechURL(endpoint) ? '' : 'speech.error.url'
 }
 function readPref(key: string, fallback: number, min: number, max: number): number {
   try { const raw = localStorage.getItem(key), v = raw === null ? fallback : Number(raw); return Number.isFinite(v) ? Math.min(max, Math.max(min, v)) : fallback } catch { return fallback }

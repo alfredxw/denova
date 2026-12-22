@@ -1,6 +1,8 @@
 # 游戏语音朗读
 
-在全局设置的「语音朗读」中填写完整的 OpenAI 兼容 TTS 接口地址、模型 ID 和声线 ID。地址包含服务端实际路径，例如 `http://localhost:8000/v1/audio/speech`；Denova 不追加路径。API 密钥独立于语言模型，可留空。服务必须接受 `model`、`voice`、`input`、`response_format: "mp3"` 并返回 MP3 音频。试听使用表单当前值，保存本身不会生成语音。
+在全局设置的「语音朗读」中选择服务类型。默认的「OpenAI 兼容」需要填写完整的 TTS 接口地址、模型 ID 和声线 ID；地址包含服务端实际路径，例如 `http://localhost:8000/v1/audio/speech`，Denova 不追加路径，API 密钥可留空。服务必须接受 `model`、`voice`、`input`、`response_format: "mp3"` 并返回 MP3 音频。
+
+「阿里云百炼」使用 Token Plan 的 Base URL、API Key、模型和声线，还可以设置输出格式、采样率、语速、音量、音高和合成指令。示例模型 `qwen-audio-3.0-tts-plus`、声线 `longanhuan_v3.6`；首期只支持 MP3 输出，单段最多 4096 个字符。协议与错误码见 [阿里云百炼模型接入](bailian-models.md)。试听使用表单当前值，保存本身不会生成语音。
 
 游戏控制台的「控制」页中，语音卡片位于「互动图像」之后。每个故事分别保存自动朗读、朗读内容和星号过滤选项，默认关闭自动朗读、朗读完整正文、保留星号内容。接口、模型和单一声线为用户级配置；语速与音量保存在当前浏览器。
 

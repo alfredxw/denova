@@ -29,19 +29,35 @@ const (
 	ImageProviderVolcengine  = "volcengine"
 	ImageProviderGoogle      = "google"
 	ImageProviderCustom      = "custom"
+	ImageProviderBailian     = "bailian"
 	ImageProtocolOpenAI      = "openai-images"
 	ImageProtocolXAI         = "xai-images"
 	ImageProtocolComfyUI     = "comfyui-workflow"
 	ImageProtocolArk         = "ark-images"
 	ImageProtocolGemini      = "gemini-images"
-	ComfyUIWorkflowAPI       = "api"
-	ComfyUIWorkflowRemote    = "remote"
+
+	ImageProtocolBailianOpenAI     = "bailian-openai-images"
+	ImageProtocolBailianMultimodal = "bailian-multimodal-images"
+
+	DefaultImageAPIProvider = ImageProviderOpenAI
+	DefaultImageAPIProtocol = ImageProtocolOpenAI
+	DefaultImageAPIBaseURL  = "https://api.openai.com/v1"
+	DefaultImageAPIModel    = "gpt-image-2"
+	// MaxImagePromptGuideBytes bounds one model-authored context fragment while
+	// leaving enough room for detailed examples and model-specific syntax.
+	MaxImagePromptGuideBytes = 64 * 1024
+
+	ComfyUIWorkflowAPI    = "api"
+	ComfyUIWorkflowRemote = "remote"
 )
 
 var (
-	ErrRuntimeModelProfile    = errors.New("runtime API model profile is unavailable or incompatible")
-	errComfyUIWorkflowMissing = errors.New("ComfyUI API-format workflow is missing")
-	routeMetaFields           = map[string]bool{"ID": true, "Name": true, "Enabled": true}
+	ErrRuntimeModelProfile     = errors.New("runtime API model profile is unavailable or incompatible")
+	ErrImageAPIProfileNotFound = errors.New("image model profile not found")
+	ErrImageAPIKeyMissing      = errors.New("image model API key is missing")
+	ErrImageAPIModelMissing    = errors.New("image model is missing")
+	errComfyUIWorkflowMissing  = errors.New("ComfyUI API-format workflow is missing")
+	routeMetaFields            = map[string]bool{"ID": true, "Name": true, "Enabled": true}
 )
 
 type endpointProfileCatalog[E, P any] struct {
@@ -560,6 +576,10 @@ func inferModelProvider(baseURL string) string {
 	return string(providers.ProviderOpenAICompatible)
 }
 
+// DefaultDecisionModel is the model name used by the Bailian decision
+// connection template and newly created decision profiles.
+const DefaultDecisionModel = "decision-model"
+
 type DecisionSettings struct {
 	Enabled            bool                       `toml:"enabled" json:"enabled"`
 	Endpoints          []DecisionEndpointSettings `toml:"endpoints" json:"endpoints"`
@@ -623,22 +643,28 @@ type ComfyUIProfileSettings struct {
 	Bindings         *ComfyUIBindings `toml:"bindings,omitempty" json:"bindings,omitempty"`
 }
 type ImageAPIProfileSettings struct {
-	ID                  string                  `toml:"id,omitempty" json:"id,omitempty"`
-	Name                string                  `toml:"name,omitempty" json:"name,omitempty"`
-	EndpointID          string                  `toml:"endpoint_id,omitempty" json:"endpoint_id,omitempty"`
-	Model               string                  `toml:"model,omitempty" json:"model,omitempty"`
-	Provider            string                  `toml:"provider,omitempty" json:"provider,omitempty"`
-	Protocol            string                  `toml:"protocol,omitempty" json:"protocol,omitempty"`
-	APIKey              string                  `toml:"api_key,omitempty" json:"api_key,omitempty"`
-	BaseURL             string                  `toml:"base_url,omitempty" json:"base_url,omitempty"`
-	PromptGuide         string                  `toml:"prompt_guide,omitempty" json:"prompt_guide,omitempty"`
-	Headers             map[string]string       `toml:"headers,omitempty" json:"headers,omitempty"`
-	DefaultSize         string                  `toml:"default_size,omitempty" json:"default_size,omitempty"`
-	DefaultAspectRatio  string                  `toml:"default_aspect_ratio,omitempty" json:"default_aspect_ratio,omitempty"`
-	DefaultResolution   string                  `toml:"default_resolution,omitempty" json:"default_resolution,omitempty"`
-	DefaultQuality      string                  `toml:"default_quality,omitempty" json:"default_quality,omitempty"`
-	DefaultOutputFormat string                  `toml:"default_output_format,omitempty" json:"default_output_format,omitempty"`
-	ComfyUI             *ComfyUIProfileSettings `toml:"comfyui,omitempty" json:"comfyui,omitempty"`
+	ID                      string                  `toml:"id,omitempty" json:"id,omitempty"`
+	Name                    string                  `toml:"name,omitempty" json:"name,omitempty"`
+	EndpointID              string                  `toml:"endpoint_id,omitempty" json:"endpoint_id,omitempty"`
+	Model                   string                  `toml:"model,omitempty" json:"model,omitempty"`
+	Provider                string                  `toml:"provider,omitempty" json:"provider,omitempty"`
+	Protocol                string                  `toml:"protocol,omitempty" json:"protocol,omitempty"`
+	APIKey                  string                  `toml:"api_key,omitempty" json:"api_key,omitempty"`
+	BaseURL                 string                  `toml:"base_url,omitempty" json:"base_url,omitempty"`
+	PromptGuide             string                  `toml:"prompt_guide,omitempty" json:"prompt_guide,omitempty"`
+	Headers                 map[string]string       `toml:"headers,omitempty" json:"headers,omitempty"`
+	DefaultSize             string                  `toml:"default_size,omitempty" json:"default_size,omitempty"`
+	DefaultAspectRatio      string                  `toml:"default_aspect_ratio,omitempty" json:"default_aspect_ratio,omitempty"`
+	DefaultResolution       string                  `toml:"default_resolution,omitempty" json:"default_resolution,omitempty"`
+	DefaultQuality          string                  `toml:"default_quality,omitempty" json:"default_quality,omitempty"`
+	DefaultOutputFormat     string                  `toml:"default_output_format,omitempty" json:"default_output_format,omitempty"`
+	DefaultNegativePrompt   string                  `toml:"default_negative_prompt,omitempty" json:"default_negative_prompt,omitempty"`
+	DefaultSeed             *int64                  `toml:"default_seed,omitempty" json:"default_seed,omitempty"`
+	DefaultPromptExtend     *bool                   `toml:"default_prompt_extend,omitempty" json:"default_prompt_extend,omitempty"`
+	DefaultThinkingMode     *bool                   `toml:"default_thinking_mode,omitempty" json:"default_thinking_mode,omitempty"`
+	DefaultWatermark        *bool                   `toml:"default_watermark,omitempty" json:"default_watermark,omitempty"`
+	DefaultEnableSequential *bool                   `toml:"default_enable_sequential,omitempty" json:"default_enable_sequential,omitempty"`
+	ComfyUI                 *ComfyUIProfileSettings `toml:"comfyui,omitempty" json:"comfyui,omitempty"`
 }
 type ImageAPIEndpointSettings struct {
 	ID       string            `toml:"id,omitempty" json:"id,omitempty"`
@@ -650,10 +676,27 @@ type ImageAPIEndpointSettings struct {
 	Headers  map[string]string `toml:"headers,omitempty" json:"headers,omitempty"`
 }
 type ResolvedImageAPIProfile struct {
-	ProfileID, Name, Provider, Protocol, APIKey, BaseURL, Model, PromptGuide string
-	Headers                                                                  map[string]string
-	Size, AspectRatio, Resolution, Quality, OutputFormat                     string
-	ComfyUI                                                                  ComfyUIProfileSettings
+	ProfileID        string
+	Name             string
+	Provider         string
+	Protocol         string
+	APIKey           string
+	BaseURL          string
+	Model            string
+	PromptGuide      string
+	Headers          map[string]string
+	Size             string
+	AspectRatio      string
+	Resolution       string
+	Quality          string
+	OutputFormat     string
+	NegativePrompt   string
+	Seed             *int64
+	PromptExtend     *bool
+	ThinkingMode     *bool
+	Watermark        *bool
+	EnableSequential *bool
+	ComfyUI          ComfyUIProfileSettings
 }
 type imageProviderDefaults struct {
 	Protocol, BaseURL, Model, Size, Resolution, Quality, OutputFormat string
@@ -667,6 +710,7 @@ var (
 		ImageProviderComfyUI:    {Protocol: ImageProtocolComfyUI, BaseURL: "http://127.0.0.1:8188", Size: "1024x1024"},
 		ImageProviderVolcengine: {Protocol: ImageProtocolArk, BaseURL: "https://ark.cn-beijing.volces.com/api/v3", Model: "doubao-seedream-5-0-260128", Resolution: "2K", OutputFormat: "png", RequiresAPIKey: true},
 		ImageProviderGoogle:     {Protocol: ImageProtocolGemini, BaseURL: "https://generativelanguage.googleapis.com/v1", Model: "gemini-3.1-flash-image", Resolution: "1K", RequiresAPIKey: true},
+		ImageProviderBailian:    {Protocol: ImageProtocolBailianMultimodal, BaseURL: DefaultBailianBaseURL, Model: "qwen-image-3.0-pro", RequiresAPIKey: true},
 		ImageProviderCustom:     {Protocol: ImageProtocolOpenAI},
 	}
 	imageAPICatalog = endpointProfileCatalog[ImageAPIEndpointSettings, ImageAPIProfileSettings]{
@@ -679,6 +723,11 @@ var (
 		},
 	}
 )
+
+func imageDefaultsForProvider(provider string) (imageProviderDefaults, bool) {
+	defaults, ok := imageProviderDefaultTable[normalizeImageAPIProvider(provider)]
+	return defaults, ok
+}
 
 func defaultImageAPIEndpoint() ImageAPIEndpointSettings {
 	return ImageAPIEndpointSettings{DefaultImageAPIProfileID, "Default image endpoint", ImageProviderOpenAI, ImageProtocolOpenAI, "", "https://api.openai.com/v1", nil}
@@ -720,7 +769,7 @@ func ApplyImageAPIEnvironment(cfg *Config) {
 
 func ResolveImageAPIProfile(cfg *Config, requestedID string) (ResolvedImageAPIProfile, error) {
 	if cfg == nil {
-		return ResolvedImageAPIProfile{}, errors.New("image model profile not found")
+		return ResolvedImageAPIProfile{}, ErrImageAPIProfileNotFound
 	}
 	def := imageAPICatalog.withEndpoint(cfg.ImageAPIEndpoints, defaultImageAPIEndpoint, defaultImageAPIProfile())
 	profiles := imageAPICatalog.buildProfileMap(cfg.ImageAPIEndpoints, cfg.ImageAPIProfiles, defaultImageAPIEndpoint, def)
@@ -728,7 +777,7 @@ func ResolveImageAPIProfile(cfg *Config, requestedID string) (ResolvedImageAPIPr
 	if p, ok := profiles[id]; ok {
 		return resolveImageAPIProfileValue(id, p, true)
 	}
-	return ResolvedImageAPIProfile{}, fmt.Errorf("image model profile not found: %s", id)
+	return ResolvedImageAPIProfile{}, fmt.Errorf("%w: %s", ErrImageAPIProfileNotFound, id)
 }
 
 func ResolveImageAPIProfileEndpointDraft(cfg *Config, ep ImageAPIEndpointSettings, draft ImageAPIProfileSettings) (ResolvedImageAPIProfile, error) {
@@ -767,27 +816,54 @@ func resolveImageAPIProfileValue(profileID string, p ImageAPIProfileSettings, fo
 		return ResolvedImageAPIProfile{}, fmt.Errorf("image provider is invalid: %s", p.Provider)
 	}
 	protocol := firstNonEmpty(strings.ToLower(strings.TrimSpace(p.Protocol)), defaults.Protocol)
-	if !slices.Contains([]string{ImageProtocolOpenAI, ImageProtocolXAI, ImageProtocolComfyUI, ImageProtocolArk, ImageProtocolGemini}, protocol) {
+	if !isSupportedImageAPIProtocol(protocol) {
 		return ResolvedImageAPIProfile{}, fmt.Errorf("image protocol is invalid: %s", protocol)
 	}
-	baseURL, model, comfy, promptGuide := firstNonEmpty(p.BaseURL, defaults.BaseURL), firstNonEmpty(p.Model, defaults.Model), normalizeComfyUIProfile(p.ComfyUI), strings.TrimSpace(p.PromptGuide)
+	baseURL := firstNonEmpty(p.BaseURL, defaults.BaseURL)
+	model := firstNonEmpty(p.Model, imageDefaultModelForProtocol(provider, protocol, defaults.Model))
+	comfy, promptGuide := normalizeComfyUIProfile(p.ComfyUI), strings.TrimSpace(p.PromptGuide)
 	switch {
 	case forGeneration && protocol == ImageProtocolComfyUI && comfy.Workflow == "":
 		return ResolvedImageAPIProfile{}, errComfyUIWorkflowMissing
 	case forGeneration && protocol != ImageProtocolComfyUI && model == "":
-		return ResolvedImageAPIProfile{}, errors.New("image model is missing")
+		return ResolvedImageAPIProfile{}, ErrImageAPIModelMissing
 	case defaults.RequiresAPIKey && strings.TrimSpace(p.APIKey) == "":
-		return ResolvedImageAPIProfile{}, errors.New("image model API key is missing")
+		return ResolvedImageAPIProfile{}, ErrImageAPIKeyMissing
 	case baseURL == "":
 		return ResolvedImageAPIProfile{}, errors.New("image model base URL is missing")
-	case len(promptGuide) > 64<<10:
-		return ResolvedImageAPIProfile{}, errors.New("image model prompt guide exceeds 65536 bytes")
+	case len(promptGuide) > MaxImagePromptGuideBytes:
+		return ResolvedImageAPIProfile{}, fmt.Errorf("image model prompt guide exceeds %d bytes", MaxImagePromptGuideBytes)
+	}
+	if provider == ImageProviderBailian || isBailianImageProtocol(protocol) {
+		normalized, err := NormalizeHost(baseURL)
+		if err != nil {
+			return ResolvedImageAPIProfile{}, err
+		}
+		baseURL = normalized
 	}
 	normalizeImageOutputFields(&p)
 	return ResolvedImageAPIProfile{
-		profileID, strings.TrimSpace(p.Name), provider, protocol, strings.TrimSpace(p.APIKey), baseURL, model, promptGuide, maps.Clone(p.Headers),
-		firstNonEmpty(p.DefaultSize, defaults.Size), p.DefaultAspectRatio, firstNonEmpty(p.DefaultResolution, defaults.Resolution),
-		firstNonEmpty(p.DefaultQuality, defaults.Quality), firstNonEmpty(p.DefaultOutputFormat, defaults.OutputFormat), comfy,
+		ProfileID:        profileID,
+		Name:             strings.TrimSpace(p.Name),
+		Provider:         provider,
+		Protocol:         protocol,
+		APIKey:           strings.TrimSpace(p.APIKey),
+		BaseURL:          baseURL,
+		Model:            model,
+		PromptGuide:      promptGuide,
+		Headers:          maps.Clone(p.Headers),
+		Size:             firstNonEmpty(p.DefaultSize, defaults.Size),
+		AspectRatio:      p.DefaultAspectRatio,
+		Resolution:       firstNonEmpty(p.DefaultResolution, defaults.Resolution),
+		Quality:          firstNonEmpty(p.DefaultQuality, defaults.Quality),
+		OutputFormat:     firstNonEmpty(p.DefaultOutputFormat, defaults.OutputFormat),
+		NegativePrompt:   strings.TrimSpace(p.DefaultNegativePrompt),
+		Seed:             p.DefaultSeed,
+		PromptExtend:     p.DefaultPromptExtend,
+		ThinkingMode:     p.DefaultThinkingMode,
+		Watermark:        p.DefaultWatermark,
+		EnableSequential: p.DefaultEnableSequential,
+		ComfyUI:          comfy,
 	}, nil
 }
 
@@ -806,7 +882,7 @@ func normalizeImageOutputFields(p *ImageAPIProfileSettings) {
 
 func sanitizeImageAPIProfiles(profiles []ImageAPIProfileSettings) []ImageAPIProfileSettings {
 	return imageAPICatalog.sanitizeProfiles(profiles, func(p *ImageAPIProfileSettings) {
-		trimStrings(&p.Name, &p.EndpointID, &p.BaseURL, &p.Model, &p.PromptGuide)
+		trimStrings(&p.Name, &p.EndpointID, &p.BaseURL, &p.Model, &p.PromptGuide, &p.DefaultNegativePrompt)
 		if p.Provider != "" {
 			p.Provider = firstNonEmpty(normalizeImageAPIProvider(p.Provider), strings.ToLower(strings.TrimSpace(p.Provider)))
 		}
@@ -823,8 +899,9 @@ func migrateImageAPIEndpointSettings(s Settings) (Settings, bool) {
 	return s, migrated
 }
 func hasImageAPIProfileDraftFields(p ImageAPIProfileSettings) bool {
-	return scanRoute[ImageAPIEndpointSettings](&p, false) || p.ComfyUI != nil || firstNonEmpty(
-		p.Name, p.Model, p.PromptGuide, p.DefaultSize, p.DefaultAspectRatio, p.DefaultResolution, p.DefaultQuality, p.DefaultOutputFormat,
+	return scanRoute[ImageAPIEndpointSettings](&p, false) || p.ComfyUI != nil || p.DefaultSeed != nil || p.DefaultPromptExtend != nil ||
+		p.DefaultThinkingMode != nil || p.DefaultWatermark != nil || p.DefaultEnableSequential != nil || firstNonEmpty(
+		p.Name, p.Model, p.PromptGuide, p.DefaultSize, p.DefaultAspectRatio, p.DefaultResolution, p.DefaultQuality, p.DefaultOutputFormat, p.DefaultNegativePrompt,
 	) != ""
 }
 
@@ -835,6 +912,8 @@ func mergeImageAPIProfile(out, child ImageAPIProfileSettings) ImageAPIProfileSet
 	resetOutput := func() {
 		out.Model, out.PromptGuide, out.ComfyUI = "", "", nil
 		out.DefaultSize, out.DefaultAspectRatio, out.DefaultResolution, out.DefaultQuality, out.DefaultOutputFormat = "", "", "", "", ""
+		out.DefaultNegativePrompt = ""
+		out.DefaultSeed, out.DefaultPromptExtend, out.DefaultThinkingMode, out.DefaultWatermark, out.DefaultEnableSequential = nil, nil, nil, nil, nil
 	}
 	if child.Provider != "" {
 		provider := firstNonEmpty(normalizeImageAPIProvider(child.Provider), strings.ToLower(strings.TrimSpace(child.Provider)))
@@ -859,7 +938,12 @@ func mergeImageAPIProfile(out, child ImageAPIProfileSettings) ImageAPIProfileSet
 	if child.Headers != nil {
 		out.Headers = maps.Clone(child.Headers)
 	}
-	overrideTrimFields(&out, child, "Model", "PromptGuide", "DefaultSize", "DefaultAspectRatio", "DefaultResolution", "DefaultQuality", "DefaultOutputFormat")
+	overrideTrimFields(&out, child, "Model", "PromptGuide", "DefaultSize", "DefaultAspectRatio", "DefaultResolution", "DefaultQuality", "DefaultOutputFormat", "DefaultNegativePrompt")
+	out.DefaultSeed = cmp.Or(child.DefaultSeed, out.DefaultSeed)
+	out.DefaultPromptExtend = cmp.Or(child.DefaultPromptExtend, out.DefaultPromptExtend)
+	out.DefaultThinkingMode = cmp.Or(child.DefaultThinkingMode, out.DefaultThinkingMode)
+	out.DefaultWatermark = cmp.Or(child.DefaultWatermark, out.DefaultWatermark)
+	out.DefaultEnableSequential = cmp.Or(child.DefaultEnableSequential, out.DefaultEnableSequential)
 	out.ComfyUI = cmp.Or(child.ComfyUI, out.ComfyUI)
 	normalizeImageOutputFields(&out)
 	return out
@@ -870,7 +954,40 @@ func imageAPICredentialScope(p ImageAPIProfileSettings) string {
 }
 func normalizeImageAPIProvider(provider string) string {
 	return allowedString(cmp.Or(strings.ToLower(strings.TrimSpace(provider)), ImageProviderOpenAI),
-		ImageProviderOpenAI, ImageProviderXAI, ImageProviderComfyUI, ImageProviderVolcengine, ImageProviderGoogle, ImageProviderCustom)
+		ImageProviderOpenAI, ImageProviderXAI, ImageProviderComfyUI, ImageProviderVolcengine, ImageProviderGoogle, ImageProviderCustom, ImageProviderBailian)
+}
+
+func normalizeImageAPIProtocol(protocol string) string {
+	return strings.ToLower(strings.TrimSpace(protocol))
+}
+
+func isSupportedImageAPIProtocol(protocol string) bool {
+	switch normalizeImageAPIProtocol(protocol) {
+	case ImageProtocolOpenAI, ImageProtocolXAI, ImageProtocolComfyUI, ImageProtocolArk, ImageProtocolGemini,
+		ImageProtocolBailianOpenAI, ImageProtocolBailianMultimodal:
+		return true
+	default:
+		return false
+	}
+}
+
+func isBailianImageProtocol(protocol string) bool {
+	switch normalizeImageAPIProtocol(protocol) {
+	case ImageProtocolBailianOpenAI, ImageProtocolBailianMultimodal:
+		return true
+	default:
+		return false
+	}
+}
+
+// imageDefaultModelForProtocol selects protocol-specific default models that
+// differ from the provider's primary template.
+func imageDefaultModelForProtocol(provider, protocol, fallback string) string {
+	if normalizeImageAPIProvider(provider) == ImageProviderBailian &&
+		normalizeImageAPIProtocol(protocol) == ImageProtocolBailianMultimodal {
+		return "wan2.7-image-pro"
+	}
+	return fallback
 }
 func trimNonAuto(v string) string {
 	if v = strings.TrimSpace(v); strings.EqualFold(v, "auto") {
