@@ -34,11 +34,11 @@ func TestAgentManagerSummaryLimitUsesTightestTargetContextLimit(t *testing.T) {
 
 func TestAgentManagerForModelSeparatesPolicyKindFromConcreteModelWindow(t *testing.T) {
 	cfg := &config.Config{OpenAIContextWindowTokens: 100_000}
-	small, err := NewAgentManagerForModel(cfg, config.AgentKindIDE, 12_000)
+	small, err := NewAgentManagerForModel(cfg, config.AgentKindIDE, 12_000, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	large, err := NewAgentManagerForModel(cfg, config.AgentKindIDE, 24_000)
+	large, err := NewAgentManagerForModel(cfg, config.AgentKindIDE, 24_000, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -167,10 +167,37 @@ func TestAgentManagerCompactionForkPreservesFinalModelRequestIdentity(t *testing
 		t.Fatalf("compaction fork changed provider prefix: %#v", model.inputs[0])
 	}
 	resolved := model.options[0]
-	if len(resolved.Tools) != 1 || resolved.Tools[0].Name != "read" || resolved.MaxTokens == nil || *resolved.MaxTokens != 4000 ||
-		resolved.ToolChoice == nil || *resolved.ToolChoice != agentmodel.ToolChoiceAllowed ||
-		!reflect.DeepEqual(resolved.AllowedToolNames, []string{"read"}) {
-		t.Fatalf("compaction fork changed model options: %#v", resolved)
+	if len(resolved.Tools) != 0 || resolved.ToolChoice == nil || *resolved.ToolChoice != agentmodel.ToolChoiceForbidden || len(resolved.AllowedToolNames) != 0 {
+		t.Fatalf("compaction fork kept tools active: %#v", resolved)
+	}
+	if resolved.MaxTokens == nil || *resolved.MaxTokens != 4000 {
+		t.Fatalf("compaction fork max tokens = %#v, want 4000", resolved.MaxTokens)
+	}
+}
+
+func TestAgentManagerUsesResolvedProfileMaxOutputTokens(t *testing.T) {
+	limit := 3000
+	cfg := &config.Config{
+		OpenAIContextWindowTokens: 100_000,
+		ModelProfiles:             []config.ModelProfileSettings{{ID: "default", MaxTokens: &limit}},
+	}
+	manager, err := NewAgentManager(cfg, config.AgentKindIDE)
+	if err != nil {
+		t.Fatal(err)
+	}
+	explicit, err := NewAgentManagerForModel(cfg, config.AgentKindIDE, 100_000, limit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unbounded, err := NewAgentManagerForModel(cfg, config.AgentKindIDE, 100_000, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if manager.Identity() != explicit.Identity() {
+		t.Fatal("resolved profile max output tokens were not plumbed into the Agent Compaction manager")
+	}
+	if manager.Identity() == unbounded.Identity() {
+		t.Fatal("model max output tokens did not change the Compaction behavior identity")
 	}
 }
 

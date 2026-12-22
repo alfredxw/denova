@@ -61,7 +61,7 @@ func TestGameManualCompactionAfterInspectionAndRestart(t *testing.T) {
 			t.Cleanup(func() { _ = runtime.Close(ctx) })
 			cfg := &config.Config{Workspace: workspace, OpenAIContextWindowTokens: 128_000}
 			model := &publicGameHistoryModel{narrative: "Continue the story.", checkpoint: "public Game checkpoint"}
-			manager, err := agentcompaction.NewAgentManagerForModel(cfg, config.AgentKindInteractiveStory, 128_000)
+			manager, err := agentcompaction.NewAgentManagerForModel(cfg, config.AgentKindInteractiveStory, 128_000, 0)
 			if err != nil {
 				t.Fatal(err)
 			}

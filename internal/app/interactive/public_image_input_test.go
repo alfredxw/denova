@@ -156,7 +156,7 @@ func TestProductsAcceptNativeImageAfterColdReopen(t *testing.T) {
 							t.Fatal(err)
 						}
 						t.Cleanup(func() { _ = runtime.Close(context.Background()) })
-						manager, err := agentcompaction.NewAgentManagerForModel(cfg, kind, scenario.window)
+						manager, err := agentcompaction.NewAgentManagerForModel(cfg, kind, scenario.window, 0)
 						if err != nil {
 							t.Fatal(err)
 						}

@@ -470,9 +470,10 @@ func (engine *Engine) Run(
 			if healthErr != nil {
 				return nil, healthErr
 			}
+			operationID := string(request.Snapshot.OperationID)
 			failureLimit := normalizedAutomaticCompactionFailureLimit(prepared.definition.Execution)
 			checkpointID := fmt.Sprintf("compaction-%s-%d-%d", request.Snapshot.OperationID, request.Snapshot.Cycle, max(compaction.Revision, currentCompactionStorage.Revision)+1)
-			if healthPresent && health.Fingerprint == fingerprint && health.ConsecutiveFailures >= failureLimit {
+			if healthPresent && health.matchesAttempt(operationID, fingerprint) && health.ConsecutiveFailures >= failureLimit {
 				if err := emit(CompactionSkipped{
 					ID: checkpointID, Reason: "consecutive_failure_fuse", Automatic: true,
 					ConsecutiveFailures: health.ConsecutiveFailures, FailureFuseOpen: true,
@@ -523,7 +524,7 @@ func (engine *Engine) Run(
 				if gateCtx.Err() != nil {
 					return nil, gateCtx.Err()
 				}
-				nextHealth := nextCompactionHealth(health, healthPresent, fingerprint, compactErr)
+				nextHealth := nextCompactionHealth(health, healthPresent, operationID, fingerprint, compactErr)
 				if err := emitCompactionHealth(emit, nextHealth); err != nil {
 					return nil, err
 				}

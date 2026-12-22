@@ -273,9 +273,10 @@ func buildAgentDefinitionWithComposition(ctx context.Context, cfg *config.Config
 				Composition: generalAssembly.SystemPrompt,
 				Context:     projectContext,
 				Model:       chatModel, ModelIdentity: modelIdentity,
-				ModelContextWindow: config.ResolveAgentModel(cfg, spec.Kind).ContextWindowTokens,
-				PluginTools:        spec.PluginTools,
-				Tools:              generalAssembly.Tools, Middlewares: generalAssembly.Middlewares,
+				ModelContextWindow:   config.ResolveAgentModel(cfg, spec.Kind).ContextWindowTokens,
+				ModelMaxOutputTokens: modelMaxOutputTokens(config.ResolveAgentModel(cfg, spec.Kind).MaxTokens),
+				PluginTools:          spec.PluginTools,
+				Tools:                generalAssembly.Tools, Middlewares: generalAssembly.Middlewares,
 			})
 			if err != nil {
 				return agentDefinitionAssembly{}, fmt.Errorf("create general-purpose child Agent: %w", err)
@@ -571,29 +572,38 @@ func buildConfiguredSubAgent(
 	return buildChildDefinition(cfg, childDefinitionSpec{
 		ParentKind: parent.Kind, Name: sub.ID, Description: sub.Description,
 		Composition: assembly.SystemPrompt, Model: subChatModel, ModelIdentity: modelIdentity,
-		Context:            projectContext,
-		ModelContextWindow: resolvedModel.ContextWindowTokens,
-		PluginTools:        parent.PluginTools,
-		Tools:              assembly.Tools, Middlewares: assembly.Middlewares,
+		Context:              projectContext,
+		ModelContextWindow:   resolvedModel.ContextWindowTokens,
+		ModelMaxOutputTokens: modelMaxOutputTokens(resolvedModel.MaxTokens),
+		PluginTools:          parent.PluginTools,
+		Tools:                assembly.Tools, Middlewares: assembly.Middlewares,
 	})
 }
 
 type childDefinitionSpec struct {
-	PluginTools        agenttool.Toolset
-	ParentKind         string
-	Name               string
-	Description        string
-	Composition        prompts.SystemPromptComposition
-	Context            agentcontext.ContextSource
-	Model              agentmodel.BaseChatModel
-	ModelIdentity      agentschema.CapabilityIdentity
-	ModelContextWindow int
-	Tools              []agenttool.ToolDefinition
-	Middlewares        []agentmiddleware.Middleware
+	PluginTools          agenttool.Toolset
+	ParentKind           string
+	Name                 string
+	Description          string
+	Composition          prompts.SystemPromptComposition
+	Context              agentcontext.ContextSource
+	Model                agentmodel.BaseChatModel
+	ModelIdentity        agentschema.CapabilityIdentity
+	ModelContextWindow   int
+	ModelMaxOutputTokens int
+	Tools                []agenttool.ToolDefinition
+	Middlewares          []agentmiddleware.Middleware
+}
+
+func modelMaxOutputTokens(limit *int) int {
+	if limit == nil || *limit <= 0 {
+		return 0
+	}
+	return *limit
 }
 
 func buildChildDefinition(cfg *config.Config, spec childDefinitionSpec) (agentdelegation.Child, error) {
-	compaction, err := agentcompaction.NewAgentManagerForModel(cfg, spec.ParentKind, spec.ModelContextWindow)
+	compaction, err := agentcompaction.NewAgentManagerForModel(cfg, spec.ParentKind, spec.ModelContextWindow, spec.ModelMaxOutputTokens)
 	if err != nil {
 		return agentdelegation.Child{}, err
 	}

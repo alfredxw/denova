@@ -173,7 +173,7 @@ func TestProductsCompactRepeatedlyWithinOneRunAndColdReopen(t *testing.T) {
 				cfg := &config.Config{Workspace: workspace, OpenAIContextWindowTokens: 64_000}
 				model := &longProductModel{t: t}
 				identity := agentschema.CapabilityIdentity{Kind: "test.long-product", Version: 1}
-				manager, err := agentcompaction.NewAgentManagerForModel(cfg, kind, 64_000)
+				manager, err := agentcompaction.NewAgentManagerForModel(cfg, kind, 64_000, 0)
 				if err != nil {
 					t.Fatal(err)
 				}

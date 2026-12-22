@@ -116,7 +116,7 @@ func TestGameAutomaticCompactionSurvivesConsecutiveTurnsAndRestart(t *testing.T)
 	cfg := &config.Config{Workspace: workspace, OpenAIContextWindowTokens: 32_000}
 	model := &automaticGameCheckpointModel{history: publicGameHistoryModel{narrative: "The traveler reached the next bridge."}}
 	identity := agentschema.CapabilityIdentity{Kind: "test.automatic-game-checkpoint", Version: 1}
-	manager, err := agentcompaction.NewAgentManagerForModel(cfg, config.AgentKindInteractiveStory, 32_000)
+	manager, err := agentcompaction.NewAgentManagerForModel(cfg, config.AgentKindInteractiveStory, 32_000, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
