@@ -101,17 +101,26 @@ func NewAgentManager(
 	agentKind string,
 ) (publiccompaction.CompactionManager, error) {
 	modelSettings := config.ResolveAgentModel(cfg, agentKind)
-	return NewAgentManagerForModel(cfg, agentKind, modelSettings.ContextWindowTokens)
+	return NewAgentManagerForModel(cfg, agentKind, modelSettings.ContextWindowTokens, resolvedMaxOutputTokens(modelSettings.MaxTokens))
+}
+
+func resolvedMaxOutputTokens(limit *int) int {
+	if limit == nil || *limit <= 0 {
+		return 0
+	}
+	return *limit
 }
 
 // NewAgentManagerForModel applies policy from policyKind while sizing every
 // pressure, reserve, validation, and summarization decision for the concrete
 // model used by this Definition. It is the correct seam for child Agents that
-// inherit a product policy but override their model.
+// inherit a product policy but override their model. maxOutputTokens is the
+// concrete model's configured output limit, or 0 when it has none.
 func NewAgentManagerForModel(
 	cfg *config.Config,
 	policyKind string,
 	contextWindowTokens int,
+	maxOutputTokens int,
 ) (publiccompaction.CompactionManager, error) {
 	if contextWindowTokens <= 0 {
 		return nil, errors.New("Denova Compaction context window must be positive")
@@ -133,6 +142,7 @@ func NewAgentManagerForModel(
 		TriggerBytes: trigger, HardLimitBytes: hardLimit,
 		SummaryLimitBytes:   summaryLimit,
 		ContextWindowTokens: contextWindowTokens,
+		MaxOutputTokens:     maxOutputTokens,
 		ReservedTokens:      completionReserve + toolReserve,
 		TriggerRatio:        settings.CompactionThreshold,
 		RecoveryBand:        config.DefaultContextCompactionRecoveryBand,

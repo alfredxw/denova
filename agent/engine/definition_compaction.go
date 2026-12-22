@@ -611,9 +611,12 @@ func compactionHealthStateFrom(states map[string]json.RawMessage) (compactionHea
 	return health, true, nil
 }
 
-func nextCompactionHealth(previous compactionHealthState, present bool, fingerprint string, failure error) compactionHealthState {
+// nextCompactionHealth counts consecutive automatic failures per operation.
+// Candidate fingerprints change as each failed cycle leaves the transcript
+// unchanged but the run continues, so they cannot gate the failure fuse.
+func nextCompactionHealth(previous compactionHealthState, present bool, operationID, fingerprint string, failure error) compactionHealthState {
 	consecutive := 1
-	if present && previous.Fingerprint == fingerprint {
+	if present && previous.matchesAttempt(operationID, fingerprint) {
 		consecutive = previous.ConsecutiveFailures + 1
 	}
 	reason := strings.TrimSpace(failure.Error())
@@ -621,7 +624,7 @@ func nextCompactionHealth(previous compactionHealthState, present bool, fingerpr
 		reason = reason[:512]
 	}
 	return compactionHealthState{
-		Fingerprint: fingerprint, ConsecutiveFailures: consecutive, FailureCode: reason,
+		OperationID: operationID, Fingerprint: fingerprint, ConsecutiveFailures: consecutive, FailureCode: reason,
 	}
 }
 

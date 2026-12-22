@@ -68,7 +68,7 @@ func TestGameManualCompactionRecoversHistoryAboveProviderTokenLimit(t *testing.T
 	}
 	model := &guardedGameCheckpointModel{}
 	identity := agentschema.CapabilityIdentity{Kind: "test.guarded-game-checkpoint", Version: 1}
-	manager, err := agentcompaction.NewAgentManagerForModel(cfg, config.AgentKindInteractiveStory, 32_000)
+	manager, err := agentcompaction.NewAgentManagerForModel(cfg, config.AgentKindInteractiveStory, 32_000, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

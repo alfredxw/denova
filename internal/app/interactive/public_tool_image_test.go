@@ -140,7 +140,7 @@ func TestProductsRecoverToolImagesAfterSourceDeletionAndColdReopen(t *testing.T)
 					t.Fatal(err)
 				}
 				t.Cleanup(func() { _ = runtime.Close(context.Background()) })
-				manager, err := agentcompaction.NewAgentManagerForModel(cfg, kind, 400_000)
+				manager, err := agentcompaction.NewAgentManagerForModel(cfg, kind, 400_000, 0)
 				if err != nil {
 					t.Fatal(err)
 				}

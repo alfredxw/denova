@@ -27,6 +27,9 @@ type SummaryRequest struct {
 	SummaryLimitBytes   int
 	HardLimitBytes      int
 	ContextWindowTokens int
+	// MaxOutputTokens is the configured model output limit, or 0 when the
+	// provider/model default applies. It caps the summary allowance.
+	MaxOutputTokens int
 }
 
 type Summarizer interface {
@@ -65,6 +68,8 @@ type StandardConfig struct {
 	TriggerRatio        float64
 	RecoveryBand        float64
 	MinimumChangeTokens int
+	// MaxOutputTokens caps the summary allowance when the model declares one.
+	MaxOutputTokens int
 }
 
 type standardManager struct {
@@ -123,7 +128,7 @@ func newStandard(config StandardConfig) (*standardManager, error) {
 	if config.TriggerBytes >= config.HardLimitBytes || config.ContextWindowTokens == 0 && config.KeepRecentBytes >= config.TriggerBytes {
 		return nil, errors.New("Compaction requires TriggerBytes < HardLimitBytes and, for byte-only policies, KeepRecentBytes < TriggerBytes")
 	}
-	if config.ContextWindowTokens < 0 || config.ReservedTokens < 0 || config.MinimumChangeTokens < 0 {
+	if config.ContextWindowTokens < 0 || config.ReservedTokens < 0 || config.MinimumChangeTokens < 0 || config.MaxOutputTokens < 0 {
 		return nil, errors.New("Compaction token limits cannot be negative")
 	}
 	if config.ContextWindowTokens > 0 {
@@ -149,8 +154,9 @@ func newStandard(config StandardConfig) (*standardManager, error) {
 		TriggerRatio        float64
 		RecoveryBand        float64
 		MinimumChangeTokens int
+		MaxOutputTokens     int
 	}{config.Summarizer.Identity(), config.TriggerBytes, config.KeepRecentBytes, config.KeepRecentGroups, config.HardLimitBytes, config.SummaryLimitBytes,
-		config.ContextWindowTokens, config.ReservedTokens, config.TriggerRatio, config.RecoveryBand, config.MinimumChangeTokens})
+		config.ContextWindowTokens, config.ReservedTokens, config.TriggerRatio, config.RecoveryBand, config.MinimumChangeTokens, config.MaxOutputTokens})
 	digest := sha256.Sum256(encoded)
 	return &standardManager{config: config, identity: agentschema.CapabilityIdentity{
 		Kind: "compaction.standard", Version: 1, ConfigHash: hex.EncodeToString(digest[:]),
@@ -251,7 +257,7 @@ func (manager *standardManager) Plan(ctx context.Context, request CompactionPlan
 		trigger := int(float64(manager.config.ContextWindowTokens) * manager.config.TriggerRatio)
 		triggered = triggered || metrics.ProjectedTokensBefore >= trigger
 		if _, builtin := manager.config.Summarizer.(*modelSummarizer); builtin {
-			output, safety := summaryReserves(manager.config.ContextWindowTokens, manager.config.SummaryLimitBytes)
+			output, safety := summaryReserves(manager.config.ContextWindowTokens, manager.config.SummaryLimitBytes, manager.config.MaxOutputTokens)
 			triggered = triggered || metrics.ProjectedTokensBefore+2048+output+safety >= manager.config.ContextWindowTokens
 		}
 	}
@@ -299,7 +305,7 @@ func (manager *standardManager) tokenGroupCount(ctx context.Context, request Com
 	if request.EstimateAfter == nil {
 		return 0, errors.New("token-based Compaction requires a runtime request projection")
 	}
-	summaryTokens, _ := summaryReserves(policy.ContextWindowTokens, manager.config.SummaryLimitBytes)
+	summaryTokens, _ := summaryReserves(policy.ContextWindowTokens, manager.config.SummaryLimitBytes, manager.config.MaxOutputTokens)
 	summaryBytes := min(manager.config.SummaryLimitBytes, summaryTokens*4)
 	target := int(float64(int(float64(policy.ContextWindowTokens)*policy.Threshold)) * policy.RecoveryBand)
 	target = min(target, metrics.ProjectedTokensBefore-policy.MinimumChangeTokens)
@@ -392,7 +398,7 @@ func (manager *standardManager) Compact(ctx context.Context, request CompactionC
 		Session: request.Session, Run: request.Run, Messages: cloneMessages(request.Messages),
 		ModelSnapshot: request.ModelSnapshot, Current: request.Current,
 		SummaryLimitBytes: manager.config.SummaryLimitBytes, HardLimitBytes: manager.config.HardLimitBytes,
-		ContextWindowTokens: manager.config.ContextWindowTokens,
+		ContextWindowTokens: manager.config.ContextWindowTokens, MaxOutputTokens: manager.config.MaxOutputTokens,
 	})
 }
 
