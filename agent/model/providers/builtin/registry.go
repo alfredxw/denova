@@ -231,6 +231,7 @@ func providerPresets() ([]providers.ProviderPreset, error) {
 		{ID: "lm-studio", Name: "LM Studio", DefaultProtocol: providers.ProtocolOpenAIChatCompletions, Endpoints: chatEndpoint("http://127.0.0.1:1234/v1")},
 		{ID: "litellm", Name: "LiteLLM", DefaultProtocol: providers.ProtocolOpenAIChatCompletions, Endpoints: chatEndpoint("http://127.0.0.1:4000/v1")},
 		{ID: "vllm", Name: "vLLM", DefaultProtocol: providers.ProtocolOpenAIChatCompletions, Endpoints: chatEndpoint("http://127.0.0.1:8000/v1")},
+		{ID: "rapid-mlx", Name: "Rapid-MLX", DefaultProtocol: providers.ProtocolOpenAIChatCompletions, Endpoints: chatEndpoint("http://127.0.0.1:8000/v1")},
 		{
 			ID: "venice", Name: "Venice AI", DefaultProtocol: providers.ProtocolOpenAIChatCompletions,
 			Endpoints: map[providers.ProtocolID]providers.EndpointPreset{
