@@ -47,9 +47,15 @@ export interface ModelEndpointSettings {
 }
 export interface ModelEndpointPreset { base_url?: string }
 export interface ModelProviderPreset { id: string; name: string; default_protocol: string; endpoints: Record<string, ModelEndpointPreset> }
-export interface ModelCatalog { providers: ModelProviderPreset[]; protocols: string[] }
+export interface ModelCatalogModel {
+  id: string
+  display_name: string
+  context_window_tokens: number
+  max_output_tokens: number
+}
+export interface ModelCatalog { providers: ModelProviderPreset[]; protocols: string[]; models?: ModelCatalogModel[] }
 export interface ModelPingResult { ok: boolean; latency_ms: number; provider: string; protocol: string; base_url: string; model: string }
-export interface ModelInfo { id: string; display_name?: string; owned_by?: string }
+export interface ModelInfo { id: string; display_name?: string; owned_by?: string; context_window_tokens?: number; max_output_tokens?: number }
 export interface ModelDiscoveryResult { models: ModelInfo[]; provider: string; protocol: string; base_url: string }
 
 export interface ComfyUIInputBinding { node_id: string; input_name: string }
