@@ -32,6 +32,8 @@ const settings = {
   'settings.decision.enabled': 'Enable decision model',
   'settings.decision.endpoint': 'Request endpoint',
   'settings.decision.endpointHelp': 'Enter the complete System One request endpoint, including the path. Compatible services are supported.',
+  'settings.decision.serviceType': 'Service type',
+  'settings.decision.serviceCustom': 'Custom System One',
   'settings.decision.apiKey': 'API key',
   'settings.decision.model': 'Model name',
   'settings.decision.scenes': 'Enabled scenarios',

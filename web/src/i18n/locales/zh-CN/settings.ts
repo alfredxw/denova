@@ -32,6 +32,8 @@ const settings = {
   'settings.decision.enabled': '启用决策模型',
   'settings.decision.endpoint': '请求地址',
   'settings.decision.endpointHelp': '填写 System One 协议的完整请求地址，可使用兼容服务。',
+  'settings.decision.serviceType': '服务类型',
+  'settings.decision.serviceCustom': '自定义 System One',
   'settings.decision.apiKey': 'API 密钥',
   'settings.decision.model': '模型名称',
   'settings.decision.scenes': '适用场景',

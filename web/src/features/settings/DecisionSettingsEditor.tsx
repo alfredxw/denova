@@ -36,25 +36,31 @@ export function DecisionSettingsEditor({ value, onChange, fieldRequest }: {
   const change = <K extends keyof DecisionSettings>(key: K, next: DecisionSettings[K]) => onChange({ ...value, [key]: next })
   const updateEndpoint = (endpointID: string, patch: Partial<DecisionEndpointSettings>) => change('endpoints', endpoints.map(endpoint => endpoint.id === endpointID ? { ...endpoint, ...patch } : endpoint))
   const updateProfile = (profileID: string, patch: Partial<DecisionProfileSettings>) => change('profiles', profiles.map(profile => profile.id === profileID ? { ...profile, ...patch } : profile))
-  const addBailianTemplate = () => {
-    const endpoint: DecisionEndpointSettings = {
-      id: randomUUID(),
-      name: t('settings.decision.templateBailian'),
-      endpoint: bailianSystemOneURL(),
-      api_key: '',
+  const setEndpointService = (endpoint: DecisionEndpointSettings, service: string) => {
+    if (service === 'bailian') {
+      const endpointProfiles = profiles.filter(profile => profile.endpoint_id === endpoint.id)
+      let nextProfiles = profiles
+      let nextDefault = value.default_profile_id
+      if (endpointProfiles.length === 0) {
+        const profile: DecisionProfileSettings = { id: randomUUID(), name: '', endpoint_id: endpoint.id, model: DEFAULT_DECISION_MODEL }
+        nextProfiles = [...profiles, profile]
+        nextDefault = nextDefault || profile.id
+      }
+      onChange({
+        ...value,
+        endpoints: endpoints.map(candidate => candidate.id === endpoint.id ? {
+          ...candidate,
+          name: candidate.name.trim() || t('settings.decision.templateBailian'),
+          endpoint: bailianSystemOneURL(),
+        } : candidate),
+        profiles: nextProfiles,
+        default_profile_id: nextDefault,
+      })
+      return
     }
-    const profile: DecisionProfileSettings = {
-      id: randomUUID(),
-      name: '',
-      endpoint_id: endpoint.id,
-      model: DEFAULT_DECISION_MODEL,
+    if (isBailianTokenPlanURL(endpoint.endpoint)) {
+      change('endpoints', endpoints.map(candidate => candidate.id === endpoint.id ? { ...candidate, endpoint: '' } : candidate))
     }
-    onChange({
-      ...value,
-      endpoints: [...endpoints, endpoint],
-      profiles: [...profiles, profile],
-      default_profile_id: value.default_profile_id || profile.id,
-    })
   }
   const endpointLabel = (endpoint: DecisionEndpointSettings) => endpoint.name.trim() || t('settings.model.endpointUntitled')
   const profileLabel = (profile: DecisionProfileSettings) => profile.name.trim() || profile.model.trim() || t('settings.decision.profileUntitled')
@@ -110,6 +116,16 @@ export function DecisionSettingsEditor({ value, onChange, fieldRequest }: {
               )}
             >
               <div className="grid gap-3 p-3 md:grid-cols-2">
+                <Field className="md:col-span-2">
+                  <FieldLabel htmlFor={`${endpointID}-service`}>{t('settings.decision.serviceType')}</FieldLabel>
+                  <Select value={isBailianTokenPlanURL(endpoint.endpoint) ? 'bailian' : 'custom'} onValueChange={service => setEndpointService(endpoint, service)}>
+                    <SelectTrigger id={`${endpointID}-service`} className="w-full"><SelectValue /></SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="custom">{t('settings.decision.serviceCustom')}</SelectItem>
+                      <SelectItem value="bailian">{t('settings.decision.templateBailian')}</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </Field>
                 <Field>
                   <FieldLabel htmlFor={`${endpointID}-name`}>{t('settings.model.endpointAliasLabel')}</FieldLabel>
                   <Input id={`${endpointID}-name`} value={endpoint.name} placeholder={t('settings.model.endpointAliasPlaceholder')} onChange={event => updateEndpoint(endpoint.id, { name: event.target.value })} />
@@ -184,15 +200,9 @@ export function DecisionSettingsEditor({ value, onChange, fieldRequest }: {
             </SettingsDisclosureCard>
           )
         })}
-        <div className="flex flex-wrap items-center gap-2">
-          <Button type="button" variant="outline" size="sm" onClick={() => change('endpoints', [...endpoints, { id: randomUUID(), name: '', endpoint: '', api_key: '' }])}>
-            <Plus data-icon="inline-start" />{t('settings.model.addEndpoint')}
-          </Button>
-          <Button type="button" variant="outline" size="sm" onClick={addBailianTemplate}>
-            <Plus data-icon="inline-start" />{t('settings.decision.templateBailian')}
-          </Button>
-        </div>
-        <FieldDescription>{t('settings.decision.templateBailianHelp')}</FieldDescription>
+        <Button type="button" variant="outline" size="sm" onClick={() => change('endpoints', [...endpoints, { id: randomUUID(), name: '', endpoint: '', api_key: '' }])}>
+          <Plus data-icon="inline-start" />{t('settings.model.addEndpoint')}
+        </Button>
       </div>
       <FieldSet>
         <FieldLegend>{t('settings.decision.scenes')}</FieldLegend>

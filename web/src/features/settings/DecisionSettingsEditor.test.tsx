@@ -6,7 +6,7 @@ import { DecisionSettingsEditor, EMPTY_DECISION_SETTINGS } from './DecisionSetti
 import type { DecisionSettings } from './types'
 
 describe('DecisionSettingsEditor', () => {
-  it('adds a Bailian template connection with the default decision model', async () => {
+  it('adds a connection from the only connection button', async () => {
     const user = userEvent.setup()
     let current: DecisionSettings = { ...EMPTY_DECISION_SETTINGS }
     function Harness() {
@@ -14,7 +14,25 @@ describe('DecisionSettingsEditor', () => {
       return <DecisionSettingsEditor value={value} onChange={next => { current = next; setValue(next) }} />
     }
     render(<Harness />)
-    await user.click(screen.getByRole('button', { name: '阿里云百炼' }))
+    expect(screen.getAllByRole('button', { name: '添加连接' })).toHaveLength(1)
+    expect(screen.queryByRole('button', { name: '阿里云百炼' })).not.toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: '添加连接' }))
+    expect(current.endpoints).toHaveLength(1)
+    expect(current.endpoints?.[0]).toMatchObject({ name: '', endpoint: '' })
+    expect(current.profiles).toHaveLength(0)
+  })
+
+  it('fills the Bailian preset from the service selector', async () => {
+    const user = userEvent.setup()
+    let current: DecisionSettings = { ...EMPTY_DECISION_SETTINGS }
+    function Harness() {
+      const [value, setValue] = useState(current)
+      return <DecisionSettingsEditor value={value} onChange={next => { current = next; setValue(next) }} />
+    }
+    render(<Harness />)
+    await user.click(screen.getByRole('button', { name: '添加连接' }))
+    await user.click(screen.getByRole('combobox', { name: '服务类型' }))
+    await user.click(screen.getByRole('option', { name: '阿里云百炼' }))
     const endpoints = current.endpoints ?? []
     const profiles = current.profiles ?? []
     expect(endpoints).toHaveLength(1)
@@ -27,7 +45,7 @@ describe('DecisionSettingsEditor', () => {
     expect(current.default_profile_id).toBe(profiles[0].id)
   })
 
-  it('keeps an existing default profile and connection when adding the template', async () => {
+  it('keeps an existing default profile and connection when adding the preset', async () => {
     const user = userEvent.setup()
     let current: DecisionSettings = {
       ...EMPTY_DECISION_SETTINGS,
@@ -40,7 +58,10 @@ describe('DecisionSettingsEditor', () => {
       return <DecisionSettingsEditor value={value} onChange={next => { current = next; setValue(next) }} />
     }
     render(<Harness />)
-    await user.click(screen.getByRole('button', { name: '阿里云百炼' }))
+    await user.click(screen.getByRole('button', { name: '添加连接' }))
+    const serviceSelectors = screen.getAllByRole('combobox', { name: '服务类型' })
+    await user.click(serviceSelectors[serviceSelectors.length - 1])
+    await user.click(screen.getByRole('option', { name: '阿里云百炼' }))
     const endpoints = current.endpoints ?? []
     const profiles = current.profiles ?? []
     expect(endpoints.map(endpoint => endpoint.id)).toContain('existing')
