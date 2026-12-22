@@ -9,6 +9,8 @@ import (
 
 	"denova/config"
 	"denova/internal/agents/modelio"
+
+	"github.com/alfredxw/denova/agent/model/providers"
 )
 
 // Host provides an immutable configuration snapshot for one validation call.
@@ -35,9 +37,11 @@ type PingResult struct {
 }
 
 type ModelInfo struct {
-	ID          string `json:"id"`
-	DisplayName string `json:"display_name,omitempty"`
-	OwnedBy     string `json:"owned_by,omitempty"`
+	ID                  string `json:"id"`
+	DisplayName         string `json:"display_name,omitempty"`
+	OwnedBy             string `json:"owned_by,omitempty"`
+	ContextWindowTokens int    `json:"context_window_tokens,omitempty"`
+	MaxOutputTokens     int    `json:"max_output_tokens,omitempty"`
 }
 
 type ListResult struct {
@@ -104,11 +108,18 @@ func (service *Service) List(ctx context.Context, endpoint config.ModelEndpointS
 	}
 	models := make([]ModelInfo, 0, len(discovered.Models))
 	for _, model := range discovered.Models {
-		models = append(models, ModelInfo{
-			ID:          model.ID,
-			DisplayName: model.DisplayName,
-			OwnedBy:     model.OwnedBy,
-		})
+		info := ModelInfo{
+			ID:                  model.ID,
+			DisplayName:         model.DisplayName,
+			OwnedBy:             model.OwnedBy,
+			ContextWindowTokens: model.ContextWindowTokens,
+			MaxOutputTokens:     model.MaxOutputTokens,
+		}
+		if limits, ok := providers.LookupModelLimits(providers.ProviderID(resolvedProfile.Provider), model.ID); ok {
+			info.ContextWindowTokens = limits.ContextWindowTokens
+			info.MaxOutputTokens = limits.MaxOutputTokens
+		}
+		models = append(models, info)
 	}
 	return ListResult{
 		Models:   models,

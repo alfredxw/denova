@@ -22,7 +22,7 @@ export function ModelDiscoveryInput({ endpoint, profile, defaultProtocol, value,
   defaultProtocol?: string
   value: string
   placeholder: string
-  onChange: (model: string) => void
+  onChange: (model: string, modelInfo?: ModelInfo) => void
 }) {
   const { t } = useTranslation()
   const [open, setOpen] = useState(false)
@@ -152,7 +152,7 @@ export function ModelDiscoveryInput({ endpoint, profile, defaultProtocol, value,
                       : 'text-[var(--nova-text-muted)] hover:bg-[var(--nova-hover)] hover:text-[var(--nova-text)]',
                   )}
                   onClick={() => {
-                    onChange(model.id)
+                    onChange(model.id, model)
                     setOpen(false)
                   }}
                 >

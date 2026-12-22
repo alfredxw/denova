@@ -22,8 +22,18 @@ import (
 // adapters and the closed provider preset catalog. Custom routes use the
 // compatible provider preset with an explicit installed protocol.
 type Catalog struct {
-	Providers []ProviderPreset `json:"providers"`
-	Protocols []string         `json:"protocols"`
+	Providers []ProviderPreset   `json:"providers"`
+	Protocols []string           `json:"protocols"`
+	Models    []ModelLimitPreset `json:"models"`
+}
+
+// ModelLimitPreset is the settings-visible projection of one official model
+// limits catalog entry.
+type ModelLimitPreset struct {
+	ID                  string `json:"id"`
+	DisplayName         string `json:"display_name"`
+	ContextWindowTokens int    `json:"context_window_tokens"`
+	MaxOutputTokens     int    `json:"max_output_tokens"`
 }
 
 type ProviderPreset struct {
@@ -124,9 +134,18 @@ func (runtime *Runtime) Catalog() (Catalog, error) {
 	catalog := Catalog{
 		Providers: make([]ProviderPreset, 0, len(providerCatalog.Providers)),
 		Protocols: make([]string, 0, len(providerCatalog.Protocols)),
+		Models:    make([]ModelLimitPreset, 0, len(providerCatalog.Models)),
 	}
 	for _, protocol := range providerCatalog.Protocols {
 		catalog.Protocols = append(catalog.Protocols, string(protocol))
+	}
+	for _, model := range providerCatalog.Models {
+		catalog.Models = append(catalog.Models, ModelLimitPreset{
+			ID:                  model.ID,
+			DisplayName:         model.DisplayName,
+			ContextWindowTokens: model.ContextWindowTokens,
+			MaxOutputTokens:     model.MaxOutputTokens,
+		})
 	}
 	for _, preset := range providerCatalog.Providers {
 		projected := ProviderPreset{

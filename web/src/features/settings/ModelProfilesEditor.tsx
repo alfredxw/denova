@@ -21,8 +21,10 @@ import {
   MODEL_PROTOCOL_GOOGLE_GENERATIVE_AI,
   MODEL_PROTOCOL_RESPONSES,
   MODEL_PROVIDER_OPENAI_COMPATIBLE,
+  fillModelProfileLimitsFromCatalog,
   modelEndpointID,
   modelEndpointLabel,
+  modelLimitsForModel,
   modelProfileID,
   modelProfileLabel,
 } from './model-profiles'
@@ -37,7 +39,7 @@ const CONTEXT_WINDOW_PRESETS = [200000, DEFAULT_CONTEXT_WINDOW_TOKENS, 1000000]
 const INHERIT_VALUE = '__inherit__'
 const PROVIDER_DEFAULT_PROTOCOL = '__provider_default__'
 const PROVIDER_DEFAULT_SESSION_KEY_MAPPING = '__provider_default__'
-const EMPTY_MODEL_CATALOG: ModelCatalog = { providers: [], protocols: FALLBACK_MODEL_PROTOCOLS }
+const EMPTY_MODEL_CATALOG: ModelCatalog = { providers: [], protocols: FALLBACK_MODEL_PROTOCOLS, models: [] }
 
 interface ModelProfilesEditorProps {
   endpoints: ModelEndpointSettings[]
@@ -68,6 +70,7 @@ export function ModelProfilesEditor({
   const { t } = useTranslation()
   const [catalog, setCatalog] = useState<ModelCatalog>(EMPTY_MODEL_CATALOG)
   const profileKeysRef = useRef<string[]>([])
+  const processedLimitProfilesRef = useRef<Set<string>>(new Set())
   const profileKeys = useMemo(() => stableKeys(profileKeysRef, profiles.length, 'model-profile'), [profiles.length])
   const profileOptions = modelProfileOptions(profiles, effectiveProfiles, endpoints, effectiveEndpoints)
   const selectedDefaultProfileID = defaultProfileID || effectiveDefaultProfileID || DEFAULT_MODEL_PROFILE_ID
@@ -80,11 +83,17 @@ export function ModelProfilesEditor({
       (nextCatalog) => setCatalog({
         providers: nextCatalog.providers ?? [],
         protocols: nextCatalog.protocols?.length ? nextCatalog.protocols : FALLBACK_MODEL_PROTOCOLS,
+        models: nextCatalog.models ?? [],
       }),
       () => undefined,
     )
     return () => request.abort()
   }, [])
+
+  useEffect(() => {
+    const result = fillModelProfileLimitsFromCatalog(profiles, catalog.models, processedLimitProfilesRef.current)
+    if (result.changed) onProfilesChange(result.profiles)
+  }, [catalog.models, onProfilesChange, profiles])
 
   const fieldKey = fieldRequest?.fieldKey || ''
   const profileSearch = MODEL_PROFILE_FIELD_KEYS.includes(fieldKey)
@@ -121,13 +130,18 @@ export function ModelProfilesEditor({
   const updateProfile = (index: number, patch: Partial<ModelProfileSettings>) => {
     onProfilesChange(profiles.map((profile, current) => current === index ? { ...profile, ...patch } : profile))
   }
-  const updateProfileModel = (index: number, model: string) => {
+  const updateProfileModel = (index: number, model: string, discovered?: ModelInfo) => {
     const profile = profiles[index]
     const previousID = modelProfileID(profile)
     const previousModel = profile.model?.trim() ?? ''
     const shouldSyncID = !previousID || previousID === previousModel
     const nextID = shouldSyncID ? uniqueModelProfileID(model, profiles, index) : profile.id
-    updateProfile(index, { id: nextID, model })
+    const limits = modelLimitsForModel(model, discovered, catalog.models)
+    updateProfile(index, {
+      id: nextID,
+      model,
+      ...limits,
+    })
     if (nextID && profileOptions.length === 0) {
       onDefaultProfileChange(nextID)
     } else if (shouldSyncID && previousID && selectedDefaultProfileID === previousID && nextID !== previousID) {
@@ -150,7 +164,7 @@ export function ModelProfilesEditor({
         name: model.display_name && model.display_name !== model.id ? model.display_name : undefined,
         endpoint_id: modelEndpointID(endpoint),
         model: model.id,
-        context_window_tokens: DEFAULT_CONTEXT_WINDOW_TOKENS,
+        ...modelLimitsForModel(model.id, model, catalog.models),
       })
     }
     onProfilesChange(next)
@@ -298,7 +312,7 @@ export function ModelProfilesEditor({
                         </div>
                         <div className="grid gap-2 p-2.5 pt-2 md:grid-cols-12">
                           <ModelProfileField label={t('settings.model.profileModelLabel')} className="md:col-span-8">
-                            <ModelDiscoveryInput endpoint={endpoint} profile={profile} defaultProtocol={defaultProtocol} value={profile.model ?? ''} placeholder={t('settings.model.profileModelPlaceholder')} onChange={(model) => updateProfileModel(index, model)} />
+                            <ModelDiscoveryInput endpoint={endpoint} profile={profile} defaultProtocol={defaultProtocol} value={profile.model ?? ''} placeholder={t('settings.model.profileModelPlaceholder')} onChange={(model, modelInfo) => updateProfileModel(index, model, modelInfo)} />
                           </ModelProfileField>
                           <ModelProfileField label={t('settings.model.profileAliasLabel')} className="md:col-span-4">
                             <Input value={profile.name ?? ''} placeholder={t('settings.model.profileAliasPlaceholder')} onChange={(event) => updateProfile(index, { name: event.target.value })} />
