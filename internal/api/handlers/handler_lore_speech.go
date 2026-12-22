@@ -35,10 +35,7 @@ func (h *Handlers) HandleLoreItemSpeechGenerate(ctx context.Context, c *app.Requ
 	if err != nil {
 		var speechErr speech.Error
 		if errors.As(err, &speechErr) {
-			status := consts.StatusBadGateway
-			if speechErr == speech.Unconfigured || speechErr == speech.InvalidInput || speechErr == speech.InvalidURL {
-				status = consts.StatusBadRequest
-			}
+			status := speechErrorStatus(err)
 			writeSpeechError(c, status, err)
 		} else {
 			writeProjectBookError(c, err, "api.projectBook.loreFailed")

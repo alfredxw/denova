@@ -1,6 +1,7 @@
 import market from './zh-CN/market'
 import gameDefaults from './zh-CN/gameDefaults'
 import speech from './zh-CN/speech'
+import bailian from './zh-CN/bailian'
 import common from './zh-CN/common'
 import platform from './zh-CN/platform'
 import agentRuntime from './zh-CN/agentRuntime'
@@ -54,6 +55,7 @@ const zhCN = {
   ...gameDefaults,
   ...platform,
   ...speech,
+  ...bailian,
   ...agentRuntime,
   ...remoteAccess,
   ...chat,

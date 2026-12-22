@@ -64,6 +64,7 @@ func sanitizeImageAPIProfiles(profiles []ImageAPIProfileSettings) []ImageAPIProf
 		profile.DefaultResolution = normalizeImageAPIResolution(profile.DefaultResolution)
 		profile.DefaultQuality = normalizeImageAPIQuality(profile.DefaultQuality)
 		profile.DefaultOutputFormat = normalizeImageAPIOutputFormat(profile.DefaultOutputFormat)
+		profile.DefaultNegativePrompt = strings.TrimSpace(profile.DefaultNegativePrompt)
 		if profile.ComfyUI != nil {
 			normalized := normalizeComfyUIProfile(profile.ComfyUI)
 			profile.ComfyUI = &normalized
@@ -159,6 +160,24 @@ func mergeImageAPIProfile(parent, child ImageAPIProfileSettings) ImageAPIProfile
 	if child.DefaultOutputFormat != "" {
 		out.DefaultOutputFormat = normalizeImageAPIOutputFormat(child.DefaultOutputFormat)
 	}
+	if child.DefaultNegativePrompt != "" {
+		out.DefaultNegativePrompt = strings.TrimSpace(child.DefaultNegativePrompt)
+	}
+	if child.DefaultSeed != nil {
+		out.DefaultSeed = child.DefaultSeed
+	}
+	if child.DefaultPromptExtend != nil {
+		out.DefaultPromptExtend = child.DefaultPromptExtend
+	}
+	if child.DefaultThinkingMode != nil {
+		out.DefaultThinkingMode = child.DefaultThinkingMode
+	}
+	if child.DefaultWatermark != nil {
+		out.DefaultWatermark = child.DefaultWatermark
+	}
+	if child.DefaultEnableSequential != nil {
+		out.DefaultEnableSequential = child.DefaultEnableSequential
+	}
 	if child.ComfyUI != nil {
 		value := normalizeComfyUIProfile(child.ComfyUI)
 		out.ComfyUI = &value
@@ -172,6 +191,12 @@ func clearImageProtocolDefaults(profile *ImageAPIProfileSettings) {
 	profile.DefaultResolution = ""
 	profile.DefaultQuality = ""
 	profile.DefaultOutputFormat = ""
+	profile.DefaultNegativePrompt = ""
+	profile.DefaultSeed = nil
+	profile.DefaultPromptExtend = nil
+	profile.DefaultThinkingMode = nil
+	profile.DefaultWatermark = nil
+	profile.DefaultEnableSequential = nil
 }
 
 func imageAPICredentialScope(profile ImageAPIProfileSettings) string {

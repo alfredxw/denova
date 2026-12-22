@@ -17,10 +17,12 @@ Denova records major user-visible features, important compatibility or data chan
 #### 中文
 
 - 新增聊天会话分支功能：支持在通用聊天与写作 Agent 中从任意已完成的回复一键创建独立新会话分支，继承截至该回复的对话历史、模型上下文与关联附件/工具产物，并与原会话完全隔离。
+- 新增阿里云百炼 Token Plan 模型接入：图像生成支持 `qwen-image-3.0-pro` 与 `wan2.7-image-pro`，语音朗读支持 `qwen-audio-3.0-tts-plus`，决策模型支持 `decision-model`；设置页提供对应服务类型和模板。
 
 #### English
 
 - Adds conversation branching in AgentChat and Writing Agent: create an independent branched conversation from any completed assistant reply, inheriting history, model context, and referenced attachments/tool artifacts up to that reply while keeping both threads isolated.
+- Adds Aliyun Bailian Token Plan model support: image generation for `qwen-image-3.0-pro` and `wan2.7-image-pro`, speech synthesis for `qwen-audio-3.0-tts-plus`, and the `decision-model` for decision tasks, with matching provider options and templates in settings.
 
 ## [v0.9.0] - 2026-12-07
 

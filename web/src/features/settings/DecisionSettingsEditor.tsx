@@ -8,6 +8,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Switch } from '@/components/ui/switch'
 import { randomUUID } from '@/lib/uuid'
 import { ApiKeyInput } from './ApiKeyInput'
+import { bailianSystemOneURL, DEFAULT_DECISION_MODEL } from './decision-template'
 import { SettingsDisclosureCard } from './SettingsDisclosureCard'
 import { DECISION_ENDPOINT_FIELD_KEYS, DECISION_PROFILE_FIELD_KEYS, type SettingsFieldRequest } from './settings-sections'
 import type { DecisionEndpointSettings, DecisionProfileSettings, DecisionSettings } from './types'
@@ -32,6 +33,26 @@ export function DecisionSettingsEditor({ value, onChange, fieldRequest }: {
   const change = <K extends keyof DecisionSettings>(key: K, next: DecisionSettings[K]) => onChange({ ...value, [key]: next })
   const updateEndpoint = (endpointID: string, patch: Partial<DecisionEndpointSettings>) => change('endpoints', endpoints.map(endpoint => endpoint.id === endpointID ? { ...endpoint, ...patch } : endpoint))
   const updateProfile = (profileID: string, patch: Partial<DecisionProfileSettings>) => change('profiles', profiles.map(profile => profile.id === profileID ? { ...profile, ...patch } : profile))
+  const addBailianTemplate = () => {
+    const endpoint: DecisionEndpointSettings = {
+      id: randomUUID(),
+      name: t('settings.decision.templateBailian'),
+      endpoint: bailianSystemOneURL(),
+      api_key: '',
+    }
+    const profile: DecisionProfileSettings = {
+      id: randomUUID(),
+      name: '',
+      endpoint_id: endpoint.id,
+      model: DEFAULT_DECISION_MODEL,
+    }
+    onChange({
+      ...value,
+      endpoints: [...endpoints, endpoint],
+      profiles: [...profiles, profile],
+      default_profile_id: value.default_profile_id || profile.id,
+    })
+  }
   const endpointLabel = (endpoint: DecisionEndpointSettings) => endpoint.name.trim() || t('settings.model.endpointUntitled')
   const profileLabel = (profile: DecisionProfileSettings) => profile.name.trim() || profile.model.trim() || t('settings.decision.profileUntitled')
   const configured = selectedProfile?.enabled !== false && Boolean(selectedProfile?.model.trim()) && selectedEndpoint?.enabled !== false && validEndpoint(selectedEndpoint?.endpoint ?? '')
@@ -132,7 +153,7 @@ export function DecisionSettingsEditor({ value, onChange, fieldRequest }: {
                         <div className="grid gap-3 p-2.5 md:grid-cols-2">
                           <Field>
                             <FieldLabel htmlFor={`${profileID}-model`}>{t('settings.decision.model')}</FieldLabel>
-                            <Input id={`${profileID}-model`} value={profile.model} placeholder="jev-latest" onChange={event => updateProfile(profile.id, { model: event.target.value })} />
+                            <Input id={`${profileID}-model`} value={profile.model} placeholder={t('settings.decision.defaultModel')} onChange={event => updateProfile(profile.id, { model: event.target.value })} />
                           </Field>
                           <Field>
                             <FieldLabel htmlFor={`${profileID}-name`}>{t('settings.model.profileAliasLabel')}</FieldLabel>
@@ -147,9 +168,15 @@ export function DecisionSettingsEditor({ value, onChange, fieldRequest }: {
             </SettingsDisclosureCard>
           )
         })}
-        <Button type="button" variant="outline" size="sm" className="self-start" onClick={() => change('endpoints', [...endpoints, { id: randomUUID(), name: '', endpoint: '', api_key: '' }])}>
-          <Plus data-icon="inline-start" />{t('settings.model.addEndpoint')}
-        </Button>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button type="button" variant="outline" size="sm" onClick={() => change('endpoints', [...endpoints, { id: randomUUID(), name: '', endpoint: '', api_key: '' }])}>
+            <Plus data-icon="inline-start" />{t('settings.model.addEndpoint')}
+          </Button>
+          <Button type="button" variant="outline" size="sm" onClick={addBailianTemplate}>
+            <Plus data-icon="inline-start" />{t('settings.decision.templateBailian')}
+          </Button>
+        </div>
+        <FieldDescription>{t('settings.decision.templateBailianHelp')}</FieldDescription>
       </div>
       <FieldSet>
         <FieldLegend>{t('settings.decision.scenes')}</FieldLegend>

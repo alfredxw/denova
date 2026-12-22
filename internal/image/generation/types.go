@@ -7,17 +7,23 @@ import (
 )
 
 type GenerateRequest struct {
-	Images       []InputImage `json:"-"`
-	Mask         *InputImage  `json:"-"`
-	Selection    *ImageRegion `json:"-"`
-	ProfileID    string       `json:"profile_id,omitempty"`
-	Prompt       string       `json:"prompt"`
-	N            int          `json:"n,omitempty"`
-	Size         string       `json:"size,omitempty"`
-	AspectRatio  string       `json:"aspect_ratio,omitempty"`
-	Resolution   string       `json:"resolution,omitempty"`
-	Quality      string       `json:"quality,omitempty"`
-	OutputFormat string       `json:"output_format,omitempty"`
+	Images           []InputImage `json:"-"`
+	Mask             *InputImage  `json:"-"`
+	Selection        *ImageRegion `json:"-"`
+	ProfileID        string       `json:"profile_id,omitempty"`
+	Prompt           string       `json:"prompt"`
+	N                int          `json:"n,omitempty"`
+	Size             string       `json:"size,omitempty"`
+	AspectRatio      string       `json:"aspect_ratio,omitempty"`
+	Resolution       string       `json:"resolution,omitempty"`
+	Quality          string       `json:"quality,omitempty"`
+	OutputFormat     string       `json:"output_format,omitempty"`
+	NegativePrompt   string       `json:"negative_prompt,omitempty"`
+	Seed             *int64       `json:"seed,omitempty"`
+	PromptExtend     *bool        `json:"prompt_extend,omitempty"`
+	ThinkingMode     *bool        `json:"thinking_mode,omitempty"`
+	Watermark        *bool        `json:"watermark,omitempty"`
+	EnableSequential *bool        `json:"enable_sequential,omitempty"`
 }
 
 type Result struct {

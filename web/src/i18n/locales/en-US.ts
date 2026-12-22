@@ -1,6 +1,7 @@
 import market from './en-US/market'
 import gameDefaults from './en-US/gameDefaults'
 import speech from './en-US/speech'
+import bailian from './en-US/bailian'
 import common from './en-US/common'
 import platform from './en-US/platform'
 import agentRuntime from './en-US/agentRuntime'
@@ -54,6 +55,7 @@ const enUS = {
   ...gameDefaults,
   ...platform,
   ...speech,
+  ...bailian,
   ...agentRuntime,
   ...remoteAccess,
   ...chat,

@@ -5,6 +5,10 @@ import (
 	"strings"
 )
 
+// DefaultDecisionModel is the model name used by the Bailian decision
+// connection template and newly created decision profiles.
+const DefaultDecisionModel = "decision-model"
+
 // DecisionSettings owns user-scoped System One connections and model choices.
 // All opted-in scenes use the selected default; unavailable choices leave the
 // existing LLM flow active instead of silently switching to another connection.

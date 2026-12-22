@@ -40,7 +40,8 @@ const GEMINI_ASPECT_RATIO_OPTIONS = ['1:1', '1:4', '1:8', '2:3', '3:2', '3:4', '
 const XAI_RESOLUTION_OPTIONS = ['1k', '2k']
 const GEMINI_RESOLUTION_OPTIONS = ['512', '1K', '2K', '4K']
 const ARK_RESOLUTION_OPTIONS = ['1K', '2K', '4K']
-const IMAGE_PROVIDERS: ImageAPIProvider[] = ['openai', 'xai', 'comfyui', 'volcengine', 'google', 'custom']
+const IMAGE_PROVIDERS: ImageAPIProvider[] = ['openai', 'xai', 'comfyui', 'volcengine', 'google', 'bailian', 'custom']
+const BAILIAN_IMAGE_PROTOCOLS = ['bailian-openai-images', 'bailian-multimodal-images'] as const
 
 interface ImageAPIProfilesEditorProps {
   endpoints: ImageAPIEndpointSettings[]
@@ -82,7 +83,7 @@ export function ImageAPIProfilesEditor({
   const searchEndpointIndex = endpoints.findIndex((endpoint) => {
     const provider = imageAPIProvider(endpoint.provider)
     if (endpointSearch) {
-      if (fieldKey === 'settings.imageApi.protocol') return provider === 'custom'
+      if (fieldKey === 'settings.imageApi.protocol') return provider === 'custom' || provider === 'bailian'
       if (fieldKey === 'settings.imageApi.profileKeyLabel') return provider !== 'comfyui'
       return true
     }
@@ -181,17 +182,19 @@ export function ImageAPIProfilesEditor({
                     </SelectContent>
                   </Select>
                 </ProfileField>
-                {provider === 'custom' && (
+                {(provider === 'custom' || provider === 'bailian') && (
                   <ProfileField label={t('settings.imageApi.protocol')} className="md:col-span-3">
                     <Select value={protocol} onValueChange={(value) => updateEndpoint(endpointIndex, { protocol: value })}>
                       <SelectTrigger size="sm" className="w-full"><SelectValue /></SelectTrigger>
                       <SelectContent className="nova-panel border text-[var(--nova-text)]">
-                        <SelectGroup>{IMAGE_API_PROTOCOLS.map((value) => <SelectItem key={value} value={value}>{protocolLabel(value, t)}</SelectItem>)}</SelectGroup>
+                        <SelectGroup>
+                          {(provider === 'bailian' ? BAILIAN_IMAGE_PROTOCOLS : IMAGE_API_PROTOCOLS).map((value) => <SelectItem key={value} value={value}>{protocolLabel(value, t)}</SelectItem>)}
+                        </SelectGroup>
                       </SelectContent>
                     </Select>
                   </ProfileField>
                 )}
-                <ProfileField label={t('common.baseUrl')} className={provider === 'custom' ? 'md:col-span-3' : 'md:col-span-6'}>
+                <ProfileField label={t('common.baseUrl')} className={provider === 'custom' || provider === 'bailian' ? 'md:col-span-3' : 'md:col-span-6'}>
                   <Input value={endpoint.base_url ?? ''} placeholder={endpointDefaults.base_url || t('settings.imageApi.baseUrlPlaceholder')} onChange={(event) => updateEndpoint(endpointIndex, { base_url: event.target.value })} />
                 </ProfileField>
                 {provider !== 'comfyui' && (
@@ -205,7 +208,7 @@ export function ImageAPIProfilesEditor({
                 <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
                   <span className="text-[11px] font-medium text-[var(--nova-text-muted)]">{t('settings.imageApi.endpointModels', { count: endpointProfiles.length })}</span>
                   <Button type="button" variant="outline" size="sm" onClick={() => {
-                    const profile = newImageAPIProfile(provider, endpointID)
+                    const profile = newImageAPIProfile(provider, endpointID, protocol)
                     profile.id = uniqueImageProfileID(profile.model || `${provider}-image`, profiles, -1)
                     profile.model = ''
                     onProfilesChange([...profiles, profile])
@@ -219,7 +222,7 @@ export function ImageAPIProfilesEditor({
                 )}>
                   {endpointProfiles.length === 0 && <div className="rounded-md border border-dashed border-[var(--nova-border)] px-2.5 py-3 text-xs text-[var(--nova-text-faint)]">{t('settings.imageApi.endpointModelsEmpty')}</div>}
                   {endpointProfiles.map(({ profile, index }, childIndex) => {
-                    const defaults = imageAPIProfileDefaults(provider)
+                    const defaults = imageAPIProfileDefaults(provider, protocol)
                     const usesComfyUI = protocol === 'comfyui-workflow'
                     const profileKey = profileKeys[index]
                     const configured = usesComfyUI ? Boolean(profile.comfyui?.workflow) : Boolean(profile.model?.trim())
@@ -283,7 +286,7 @@ function imageProfileFieldKeys(protocol: string): string[] {
   return [
     'settings.imageApi.profileAliasLabel', 'settings.imageApi.promptGuide',
     ...(protocol !== 'comfyui-workflow' ? ['settings.imageApi.profileModelLabel'] : []),
-    ...(protocol === 'openai-images' || protocol === 'comfyui-workflow' ? ['settings.imageApi.defaultSize'] : []),
+    ...(protocol === 'openai-images' || protocol === 'comfyui-workflow' || protocol === 'bailian-openai-images' || protocol === 'bailian-multimodal-images' ? ['settings.imageApi.defaultSize'] : []),
     ...(aspectRatioOptions ? ['settings.imageApi.defaultAspectRatio'] : []),
     ...(resolutionOptions ? ['settings.imageApi.defaultResolution'] : []),
     ...(qualityOptions ? ['settings.imageApi.defaultQuality'] : []),
@@ -403,6 +406,7 @@ function providerLabel(provider: ImageAPIProvider, t: (key: string) => string): 
     case 'comfyui': return 'ComfyUI'
     case 'volcengine': return t('settings.imageApi.providerVolcengine')
     case 'google': return 'Google Gemini'
+    case 'bailian': return t('settings.imageApi.providerBailian')
     case 'custom': return t('settings.imageApi.providerCustom')
   }
 }
@@ -414,6 +418,8 @@ function protocolLabel(protocol: string, t: (key: string) => string): string {
     case 'ark-images': return t('settings.imageApi.protocolArk')
     case 'gemini-images': return 'Gemini generateContent'
     case 'comfyui-workflow': return 'ComfyUI Workflow API'
+    case 'bailian-openai-images': return t('settings.imageApi.protocolBailianOpenAI')
+    case 'bailian-multimodal-images': return t('settings.imageApi.protocolBailianMultimodal')
     default: return protocol
   }
 }

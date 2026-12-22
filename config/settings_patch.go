@@ -96,6 +96,9 @@ func ApplySettingsMergePatch(existing Settings, changes json.RawMessage) (Settin
 	if err := validateSettingsRuntimes(next); err != nil {
 		return Settings{}, fmt.Errorf("%w: %v", ErrInvalidSettingsPatch, err)
 	}
+	if patch.Speech != nil && !ValidSpeechProvider(patch.Speech.Provider) {
+		return Settings{}, fmt.Errorf("%w: invalid speech provider", ErrInvalidSettingsPatch)
+	}
 	if err := validateSettingsCheckpointGuidance(next); err != nil {
 		return Settings{}, fmt.Errorf("%w: %v", ErrInvalidSettingsPatch, err)
 	}

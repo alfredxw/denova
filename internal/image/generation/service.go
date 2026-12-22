@@ -25,11 +25,13 @@ type Service struct {
 
 func NewService() *Service {
 	return &Service{adapters: map[string]Adapter{
-		config.ImageProtocolOpenAI:  NewOpenAIAdapter(nil),
-		config.ImageProtocolXAI:     NewXAIAdapter(nil),
-		config.ImageProtocolArk:     NewArkAdapter(nil),
-		config.ImageProtocolGemini:  NewGeminiAdapter(nil),
-		config.ImageProtocolComfyUI: NewComfyUIAdapter(nil),
+		config.ImageProtocolOpenAI:            NewOpenAIAdapter(nil),
+		config.ImageProtocolXAI:               NewXAIAdapter(nil),
+		config.ImageProtocolArk:               NewArkAdapter(nil),
+		config.ImageProtocolGemini:            NewGeminiAdapter(nil),
+		config.ImageProtocolComfyUI:           NewComfyUIAdapter(nil),
+		config.ImageProtocolBailianOpenAI:     NewBailianOpenAIAdapter(nil),
+		config.ImageProtocolBailianMultimodal: NewBailianMultimodalAdapter(nil),
 	}}
 }
 
@@ -63,7 +65,26 @@ func (s *Service) Generate(ctx context.Context, cfg *config.Config, request Gene
 	if request.OutputFormat == "" {
 		request.OutputFormat = profile.OutputFormat
 	}
-	request, err = normalizeRequestOptions(request)
+	if request.NegativePrompt == "" {
+		request.NegativePrompt = profile.NegativePrompt
+	}
+	if request.Seed == nil {
+		request.Seed = profile.Seed
+	}
+	if request.PromptExtend == nil {
+		request.PromptExtend = profile.PromptExtend
+	}
+	if request.ThinkingMode == nil {
+		request.ThinkingMode = profile.ThinkingMode
+	}
+	if request.Watermark == nil {
+		request.Watermark = profile.Watermark
+	}
+	if request.EnableSequential == nil {
+		request.EnableSequential = profile.EnableSequential
+	}
+	preserveAutoSize := profile.Protocol == config.ImageProtocolBailianOpenAI || profile.Protocol == config.ImageProtocolBailianMultimodal
+	request, err = normalizeRequestOptions(request, preserveAutoSize)
 	if err != nil {
 		return Result{}, err
 	}
@@ -92,9 +113,10 @@ func (s *Service) Generate(ctx context.Context, cfg *config.Config, request Gene
 	return result, nil
 }
 
-func normalizeRequestOptions(request GenerateRequest) (GenerateRequest, error) {
+func normalizeRequestOptions(request GenerateRequest, preserveAutoSize ...bool) (GenerateRequest, error) {
 	request.Size = strings.TrimSpace(request.Size)
-	if strings.EqualFold(request.Size, "auto") {
+	keepAutoSize := len(preserveAutoSize) > 0 && preserveAutoSize[0]
+	if !keepAutoSize && strings.EqualFold(request.Size, "auto") {
 		request.Size = ""
 	}
 	request.AspectRatio = strings.ToLower(strings.TrimSpace(request.AspectRatio))

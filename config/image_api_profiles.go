@@ -16,12 +16,15 @@ const (
 	ImageProviderVolcengine = "volcengine"
 	ImageProviderGoogle     = "google"
 	ImageProviderCustom     = "custom"
+	ImageProviderBailian    = "bailian"
 
-	ImageProtocolOpenAI  = "openai-images"
-	ImageProtocolXAI     = "xai-images"
-	ImageProtocolComfyUI = "comfyui-workflow"
-	ImageProtocolArk     = "ark-images"
-	ImageProtocolGemini  = "gemini-images"
+	ImageProtocolOpenAI            = "openai-images"
+	ImageProtocolXAI               = "xai-images"
+	ImageProtocolComfyUI           = "comfyui-workflow"
+	ImageProtocolArk               = "ark-images"
+	ImageProtocolGemini            = "gemini-images"
+	ImageProtocolBailianOpenAI     = "bailian-openai-images"
+	ImageProtocolBailianMultimodal = "bailian-multimodal-images"
 
 	DefaultImageAPIProvider = ImageProviderOpenAI
 	DefaultImageAPIProtocol = ImageProtocolOpenAI
@@ -97,16 +100,22 @@ type ImageAPIProfileSettings struct {
 	PromptGuide string `toml:"prompt_guide,omitempty" json:"prompt_guide,omitempty"`
 	// LegacyOpenAI* are presence-aware decode aliases for image profiles saved
 	// before provider/protocol adapters. Migration clears them before writes.
-	LegacyOpenAIAPIKey  *string                 `toml:"openai_api_key,omitempty" json:"openai_api_key,omitempty"`
-	LegacyOpenAIBaseURL *string                 `toml:"openai_base_url,omitempty" json:"openai_base_url,omitempty"`
-	LegacyOpenAIModel   *string                 `toml:"openai_model,omitempty" json:"openai_model,omitempty"`
-	Headers             map[string]string       `toml:"headers,omitempty" json:"headers,omitempty"`
-	DefaultSize         string                  `toml:"default_size,omitempty" json:"default_size,omitempty"`
-	DefaultAspectRatio  string                  `toml:"default_aspect_ratio,omitempty" json:"default_aspect_ratio,omitempty"`
-	DefaultResolution   string                  `toml:"default_resolution,omitempty" json:"default_resolution,omitempty"`
-	DefaultQuality      string                  `toml:"default_quality,omitempty" json:"default_quality,omitempty"`
-	DefaultOutputFormat string                  `toml:"default_output_format,omitempty" json:"default_output_format,omitempty"`
-	ComfyUI             *ComfyUIProfileSettings `toml:"comfyui,omitempty" json:"comfyui,omitempty"`
+	LegacyOpenAIAPIKey      *string                 `toml:"openai_api_key,omitempty" json:"openai_api_key,omitempty"`
+	LegacyOpenAIBaseURL     *string                 `toml:"openai_base_url,omitempty" json:"openai_base_url,omitempty"`
+	LegacyOpenAIModel       *string                 `toml:"openai_model,omitempty" json:"openai_model,omitempty"`
+	Headers                 map[string]string       `toml:"headers,omitempty" json:"headers,omitempty"`
+	DefaultSize             string                  `toml:"default_size,omitempty" json:"default_size,omitempty"`
+	DefaultAspectRatio      string                  `toml:"default_aspect_ratio,omitempty" json:"default_aspect_ratio,omitempty"`
+	DefaultResolution       string                  `toml:"default_resolution,omitempty" json:"default_resolution,omitempty"`
+	DefaultQuality          string                  `toml:"default_quality,omitempty" json:"default_quality,omitempty"`
+	DefaultOutputFormat     string                  `toml:"default_output_format,omitempty" json:"default_output_format,omitempty"`
+	DefaultNegativePrompt   string                  `toml:"default_negative_prompt,omitempty" json:"default_negative_prompt,omitempty"`
+	DefaultSeed             *int64                  `toml:"default_seed,omitempty" json:"default_seed,omitempty"`
+	DefaultPromptExtend     *bool                   `toml:"default_prompt_extend,omitempty" json:"default_prompt_extend,omitempty"`
+	DefaultThinkingMode     *bool                   `toml:"default_thinking_mode,omitempty" json:"default_thinking_mode,omitempty"`
+	DefaultWatermark        *bool                   `toml:"default_watermark,omitempty" json:"default_watermark,omitempty"`
+	DefaultEnableSequential *bool                   `toml:"default_enable_sequential,omitempty" json:"default_enable_sequential,omitempty"`
+	ComfyUI                 *ComfyUIProfileSettings `toml:"comfyui,omitempty" json:"comfyui,omitempty"`
 }
 
 // ImageAPIEndpointSettings owns one image API route and its credentials. Image
@@ -122,21 +131,27 @@ type ImageAPIEndpointSettings struct {
 }
 
 type ResolvedImageAPIProfile struct {
-	ProfileID    string
-	Name         string
-	Provider     string
-	Protocol     string
-	APIKey       string
-	BaseURL      string
-	Model        string
-	PromptGuide  string
-	Headers      map[string]string
-	Size         string
-	AspectRatio  string
-	Resolution   string
-	Quality      string
-	OutputFormat string
-	ComfyUI      ComfyUIProfileSettings
+	ProfileID        string
+	Name             string
+	Provider         string
+	Protocol         string
+	APIKey           string
+	BaseURL          string
+	Model            string
+	PromptGuide      string
+	Headers          map[string]string
+	Size             string
+	AspectRatio      string
+	Resolution       string
+	Quality          string
+	OutputFormat     string
+	NegativePrompt   string
+	Seed             *int64
+	PromptExtend     *bool
+	ThinkingMode     *bool
+	Watermark        *bool
+	EnableSequential *bool
+	ComfyUI          ComfyUIProfileSettings
 }
 
 type imageProviderDefaults struct {
@@ -294,7 +309,7 @@ func resolveImageAPIProfileForPurpose(profileID string, profile ImageAPIProfileS
 	}
 
 	baseURL := firstNonEmpty(strings.TrimSpace(profile.BaseURL), defaults.BaseURL)
-	model := firstNonEmpty(strings.TrimSpace(profile.Model), defaults.Model)
+	model := firstNonEmpty(strings.TrimSpace(profile.Model), imageDefaultModelForProtocol(provider, protocol, defaults.Model))
 	comfy := normalizeComfyUIProfile(profile.ComfyUI)
 	if purpose == imageProfileForGeneration {
 		if protocol == ImageProtocolComfyUI && comfy.Workflow == "" {
@@ -310,27 +325,40 @@ func resolveImageAPIProfileForPurpose(profileID string, profile ImageAPIProfileS
 	if baseURL == "" {
 		return ResolvedImageAPIProfile{}, fmt.Errorf("image model base URL is missing")
 	}
+	if provider == ImageProviderBailian || isBailianImageProtocol(protocol) {
+		normalized, err := NormalizeHost(baseURL)
+		if err != nil {
+			return ResolvedImageAPIProfile{}, err
+		}
+		baseURL = normalized
+	}
 	promptGuide := strings.TrimSpace(profile.PromptGuide)
 	if len([]byte(promptGuide)) > MaxImagePromptGuideBytes {
 		return ResolvedImageAPIProfile{}, fmt.Errorf("image model prompt guide exceeds %d bytes", MaxImagePromptGuideBytes)
 	}
 
 	return ResolvedImageAPIProfile{
-		ProfileID:    profileID,
-		Name:         strings.TrimSpace(profile.Name),
-		Provider:     provider,
-		Protocol:     protocol,
-		APIKey:       strings.TrimSpace(profile.APIKey),
-		BaseURL:      baseURL,
-		Model:        model,
-		PromptGuide:  promptGuide,
-		Headers:      cloneImageHeaders(profile.Headers),
-		Size:         firstNonEmpty(normalizeImageAPISize(profile.DefaultSize), defaults.Size),
-		AspectRatio:  normalizeImageAPIAspectRatio(profile.DefaultAspectRatio),
-		Resolution:   firstNonEmpty(normalizeImageAPIResolution(profile.DefaultResolution), defaults.Resolution),
-		Quality:      firstNonEmpty(normalizeImageAPIQuality(profile.DefaultQuality), defaults.Quality),
-		OutputFormat: firstNonEmpty(normalizeImageAPIOutputFormat(profile.DefaultOutputFormat), defaults.OutputFormat),
-		ComfyUI:      comfy,
+		ProfileID:        profileID,
+		Name:             strings.TrimSpace(profile.Name),
+		Provider:         provider,
+		Protocol:         protocol,
+		APIKey:           strings.TrimSpace(profile.APIKey),
+		BaseURL:          baseURL,
+		Model:            model,
+		PromptGuide:      promptGuide,
+		Headers:          cloneImageHeaders(profile.Headers),
+		Size:             firstNonEmpty(normalizeImageAPISize(profile.DefaultSize), defaults.Size),
+		AspectRatio:      normalizeImageAPIAspectRatio(profile.DefaultAspectRatio),
+		Resolution:       firstNonEmpty(normalizeImageAPIResolution(profile.DefaultResolution), defaults.Resolution),
+		Quality:          firstNonEmpty(normalizeImageAPIQuality(profile.DefaultQuality), defaults.Quality),
+		OutputFormat:     firstNonEmpty(normalizeImageAPIOutputFormat(profile.DefaultOutputFormat), defaults.OutputFormat),
+		NegativePrompt:   strings.TrimSpace(profile.DefaultNegativePrompt),
+		Seed:             profile.DefaultSeed,
+		PromptExtend:     profile.DefaultPromptExtend,
+		ThinkingMode:     profile.DefaultThinkingMode,
+		Watermark:        profile.DefaultWatermark,
+		EnableSequential: profile.DefaultEnableSequential,
+		ComfyUI:          comfy,
 	}, nil
 }
 
