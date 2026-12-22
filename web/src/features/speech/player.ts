@@ -26,18 +26,31 @@ interface SpeechTask {
   urls: Map<number, string>
 }
 
-export function speechConfigError(settings?: SpeechSettings): string {
-  if (!settings?.endpoint.trim() || !settings.model.trim() || !settings.voice.trim()) return 'speech.error.unconfigured'
+function validSpeechURL(raw: string): boolean {
   try {
-    const url = new URL(settings.endpoint.trim())
-    if (!['http:', 'https:'].includes(url.protocol) || !url.hostname || url.username || url.password || url.hash) return 'speech.error.url'
-  } catch { return 'speech.error.url' }
-  return ''
+    const url = new URL(raw)
+    return ['http:', 'https:'].includes(url.protocol) && Boolean(url.hostname) && !url.username && !url.password && !url.hash
+  } catch { return false }
+}
+
+export function speechConfigError(settings?: SpeechSettings): string {
+  if (!settings) return 'speech.error.unconfigured'
+  const provider = (settings.provider ?? '').trim().toLowerCase()
+  if (provider === 'bailian') {
+    const baseURL = settings.base_url?.trim() ?? ''
+    if (!baseURL || !settings.model.trim() || !settings.voice.trim()) return 'speech.error.unconfigured'
+    return validSpeechURL(baseURL) ? '' : 'speech.error.url'
+  }
+  if (provider !== '' && provider !== 'openai') return 'speech.error.provider'
+  const endpoint = settings.endpoint?.trim() ?? ''
+  if (!endpoint || !settings.model.trim() || !settings.voice.trim()) return 'speech.error.unconfigured'
+  return validSpeechURL(endpoint) ? '' : 'speech.error.url'
 }
 
 function preference(key: string, fallback: number, min: number, max: number): number {
+  if (typeof window === 'undefined') return fallback
   try {
-    const raw = localStorage.getItem(key)
+    const raw = window.localStorage.getItem(key)
     const value = raw === null ? fallback : Number(raw)
     return Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : fallback
   } catch { return fallback }
@@ -214,7 +227,9 @@ export class SpeechPlayer {
   setVolume = (volume: number) => this.setPreference('volume', Math.min(1, Math.max(0, volume)))
   private setPreference(key: 'rate' | 'volume', value: number) {
     if (this.audio) { if (key === 'rate') this.audio.playbackRate = value; else this.audio.volume = value }
-    try { localStorage.setItem(`denova:speech-${key}`, String(value)) } catch { /* Playback works without browser storage. */ }
+    if (typeof window !== 'undefined') {
+      try { window.localStorage.setItem(`denova:speech-${key}`, String(value)) } catch { /* Playback works without browser storage. */ }
+    }
     this.publish({ [key]: value })
   }
 }

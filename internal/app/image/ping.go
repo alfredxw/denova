@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"denova/config"
@@ -70,15 +71,22 @@ func (service *Service) Ping(ctx context.Context, endpoint config.ImageAPIEndpoi
 			Model: resolved.Model, DefaultSize: resolved.Size,
 			DefaultAspectRatio: resolved.AspectRatio, DefaultResolution: resolved.Resolution,
 			DefaultQuality: resolved.Quality, DefaultOutputFormat: resolved.OutputFormat,
+			DefaultNegativePrompt: resolved.NegativePrompt, DefaultSeed: resolved.Seed,
+			DefaultPromptExtend: resolved.PromptExtend, DefaultThinkingMode: resolved.ThinkingMode,
+			DefaultWatermark: resolved.Watermark, DefaultEnableSequential: resolved.EnableSequential,
 			ComfyUI: &resolved.ComfyUI,
 		}},
 	}
-	started := time.Now()
-	_, err = imagegen.NewService().Generate(ctx, &validationConfig, imagegen.GenerateRequest{
+	generateRequest := imagegen.GenerateRequest{
 		ProfileID: validationProfileID,
 		Prompt:    "A plain white square on a plain white background.",
 		N:         1,
-	})
+	}
+	if isBailianImageProtocol(resolved.Protocol) && (resolved.Size == "" || strings.EqualFold(resolved.Size, "auto")) {
+		generateRequest.Size = "1024*1024"
+	}
+	started := time.Now()
+	_, err = imagegen.NewService().Generate(ctx, &validationConfig, generateRequest)
 	if err != nil {
 		return PingResult{}, &ProviderRequestError{cause: fmt.Errorf("image ping: %w", err)}
 	}
@@ -86,4 +94,8 @@ func (service *Service) Ping(ctx context.Context, endpoint config.ImageAPIEndpoi
 		OK: true, LatencyMS: time.Since(started).Milliseconds(), ProfileID: resolved.ProfileID,
 		Provider: resolved.Provider, BaseURL: resolved.BaseURL, Model: resolved.Model,
 	}, nil
+}
+
+func isBailianImageProtocol(protocol string) bool {
+	return protocol == config.ImageProtocolBailianOpenAI || protocol == config.ImageProtocolBailianMultimodal
 }

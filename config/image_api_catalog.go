@@ -6,7 +6,7 @@ func normalizeImageAPIProvider(provider string) string {
 	switch strings.ToLower(strings.TrimSpace(provider)) {
 	case "", ImageProviderOpenAI:
 		return ImageProviderOpenAI
-	case ImageProviderXAI, ImageProviderComfyUI, ImageProviderVolcengine, ImageProviderGoogle, ImageProviderCustom:
+	case ImageProviderXAI, ImageProviderComfyUI, ImageProviderVolcengine, ImageProviderGoogle, ImageProviderCustom, ImageProviderBailian:
 		return strings.ToLower(strings.TrimSpace(provider))
 	default:
 		return ""
@@ -19,7 +19,17 @@ func normalizeImageAPIProtocol(protocol string) string {
 
 func isSupportedImageAPIProtocol(protocol string) bool {
 	switch normalizeImageAPIProtocol(protocol) {
-	case ImageProtocolOpenAI, ImageProtocolXAI, ImageProtocolComfyUI, ImageProtocolArk, ImageProtocolGemini:
+	case ImageProtocolOpenAI, ImageProtocolXAI, ImageProtocolComfyUI, ImageProtocolArk, ImageProtocolGemini,
+		ImageProtocolBailianOpenAI, ImageProtocolBailianMultimodal:
+		return true
+	default:
+		return false
+	}
+}
+
+func isBailianImageProtocol(protocol string) bool {
+	switch normalizeImageAPIProtocol(protocol) {
+	case ImageProtocolBailianOpenAI, ImageProtocolBailianMultimodal:
 		return true
 	default:
 		return false
@@ -38,6 +48,8 @@ func imageDefaultsForProvider(provider string) (imageProviderDefaults, bool) {
 		return imageProviderDefaults{Protocol: ImageProtocolArk, BaseURL: "https://ark.cn-beijing.volces.com/api/v3", Model: "doubao-seedream-5-0-260128", Resolution: "2K", OutputFormat: "png"}, true
 	case ImageProviderGoogle:
 		return imageProviderDefaults{Protocol: ImageProtocolGemini, BaseURL: "https://generativelanguage.googleapis.com/v1", Model: "gemini-3.1-flash-image", Resolution: "1K"}, true
+	case ImageProviderBailian:
+		return imageProviderDefaults{Protocol: ImageProtocolBailianMultimodal, BaseURL: DefaultBailianBaseURL, Model: "qwen-image-3.0-pro"}, true
 	case ImageProviderCustom:
 		return imageProviderDefaults{Protocol: ImageProtocolOpenAI}, true
 	default:
@@ -47,7 +59,7 @@ func imageDefaultsForProvider(provider string) (imageProviderDefaults, bool) {
 
 func imageProviderRequiresAPIKey(provider string) bool {
 	switch normalizeImageAPIProvider(provider) {
-	case ImageProviderOpenAI, ImageProviderXAI, ImageProviderVolcengine, ImageProviderGoogle:
+	case ImageProviderOpenAI, ImageProviderXAI, ImageProviderVolcengine, ImageProviderGoogle, ImageProviderBailian:
 		return true
 	default:
 		return false
@@ -124,6 +136,16 @@ func normalizeImageAPISize(size string) string {
 	return size
 }
 
+// imageDefaultModelForProtocol selects protocol-specific default models that
+// differ from the provider's primary template.
+func imageDefaultModelForProtocol(provider, protocol, fallback string) string {
+	if normalizeImageAPIProvider(provider) == ImageProviderBailian &&
+		normalizeImageAPIProtocol(protocol) == ImageProtocolBailianMultimodal {
+		return "wan2.7-image-pro"
+	}
+	return fallback
+}
+
 func normalizeImageAPIAspectRatio(ratio string) string {
 	ratio = strings.ToLower(strings.TrimSpace(ratio))
 	if ratio == "auto" {
@@ -172,6 +194,12 @@ func hasImageAPIProfileDraftFields(profile ImageAPIProfileSettings) bool {
 		strings.TrimSpace(profile.DefaultResolution) != "" ||
 		strings.TrimSpace(profile.DefaultQuality) != "" ||
 		strings.TrimSpace(profile.DefaultOutputFormat) != "" ||
+		strings.TrimSpace(profile.DefaultNegativePrompt) != "" ||
+		profile.DefaultSeed != nil ||
+		profile.DefaultPromptExtend != nil ||
+		profile.DefaultThinkingMode != nil ||
+		profile.DefaultWatermark != nil ||
+		profile.DefaultEnableSequential != nil ||
 		profile.ComfyUI != nil
 }
 

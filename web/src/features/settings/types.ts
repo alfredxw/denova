@@ -3,11 +3,21 @@ import type { ToolPresentationKind } from '@/lib/api-client/types'
 
 export type { AgentApprovalMode } from '@/features/agent-approval/modes'
 
+export type SpeechProvider = 'openai' | 'bailian'
+
 export interface SpeechSettings {
-  endpoint: string
-  api_key: string
+  provider?: '' | SpeechProvider
+  endpoint?: string
+  base_url?: string
+  api_key?: string
   model: string
   voice: string
+  format?: string
+  sample_rate?: number
+  rate?: number
+  volume?: number
+  pitch?: number
+  instruction?: string
 }
 
 export interface DecisionSettings {
@@ -33,6 +43,12 @@ export interface DecisionProfileSettings {
   name: string
   enabled?: boolean
   endpoint_id: string
+  model: string
+}
+
+export interface DecisionPingResult {
+  ok: boolean
+  latency_ms: number
   model: string
 }
 

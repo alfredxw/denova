@@ -266,6 +266,7 @@ func (s *Server) registerRoutes(h *hertzserver.Hertz) {
 		api.POST("/models/discover", apiHandlers.HandleModelList)
 		api.POST("/models/ping", apiHandlers.HandleModelPing)
 		api.POST("/images/ping", apiHandlers.HandleImagePing)
+		api.POST("/decision/ping", apiHandlers.HandleDecisionPing)
 		api.POST("/speech", apiHandlers.HandleSpeech)
 		api.DELETE("/speech/:id", apiHandlers.HandleSpeechCancel)
 		api.POST("/images/comfyui/workflows/discover", apiHandlers.HandleComfyUIWorkflowDiscovery)

@@ -8,6 +8,10 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Switch } from '@/components/ui/switch'
 import { randomUUID } from '@/lib/uuid'
 import { ApiKeyInput } from './ApiKeyInput'
+import { decisionModelDiscoveryFilter, isBailianTokenPlanURL } from './bailian-model-discovery'
+import { bailianSystemOneURL, DEFAULT_DECISION_MODEL } from './decision-template'
+import { DecisionProfilePingButton } from './DecisionProfilePingButton'
+import { ProviderModelDiscoveryInput } from './ProviderModelDiscoveryInput'
 import { SettingsDisclosureCard } from './SettingsDisclosureCard'
 import { DECISION_ENDPOINT_FIELD_KEYS, DECISION_PROFILE_FIELD_KEYS, type SettingsFieldRequest } from './settings-sections'
 import type { DecisionEndpointSettings, DecisionProfileSettings, DecisionSettings } from './types'
@@ -32,6 +36,32 @@ export function DecisionSettingsEditor({ value, onChange, fieldRequest }: {
   const change = <K extends keyof DecisionSettings>(key: K, next: DecisionSettings[K]) => onChange({ ...value, [key]: next })
   const updateEndpoint = (endpointID: string, patch: Partial<DecisionEndpointSettings>) => change('endpoints', endpoints.map(endpoint => endpoint.id === endpointID ? { ...endpoint, ...patch } : endpoint))
   const updateProfile = (profileID: string, patch: Partial<DecisionProfileSettings>) => change('profiles', profiles.map(profile => profile.id === profileID ? { ...profile, ...patch } : profile))
+  const setEndpointService = (endpoint: DecisionEndpointSettings, service: string) => {
+    if (service === 'bailian') {
+      const endpointProfiles = profiles.filter(profile => profile.endpoint_id === endpoint.id)
+      let nextProfiles = profiles
+      let nextDefault = value.default_profile_id
+      if (endpointProfiles.length === 0) {
+        const profile: DecisionProfileSettings = { id: randomUUID(), name: '', endpoint_id: endpoint.id, model: DEFAULT_DECISION_MODEL }
+        nextProfiles = [...profiles, profile]
+        nextDefault = nextDefault || profile.id
+      }
+      onChange({
+        ...value,
+        endpoints: endpoints.map(candidate => candidate.id === endpoint.id ? {
+          ...candidate,
+          name: candidate.name.trim() || t('settings.decision.templateBailian'),
+          endpoint: bailianSystemOneURL(),
+        } : candidate),
+        profiles: nextProfiles,
+        default_profile_id: nextDefault,
+      })
+      return
+    }
+    if (isBailianTokenPlanURL(endpoint.endpoint)) {
+      change('endpoints', endpoints.map(candidate => candidate.id === endpoint.id ? { ...candidate, endpoint: '' } : candidate))
+    }
+  }
   const endpointLabel = (endpoint: DecisionEndpointSettings) => endpoint.name.trim() || t('settings.model.endpointUntitled')
   const profileLabel = (profile: DecisionProfileSettings) => profile.name.trim() || profile.model.trim() || t('settings.decision.profileUntitled')
   const configured = selectedProfile?.enabled !== false && Boolean(selectedProfile?.model.trim()) && selectedEndpoint?.enabled !== false && validEndpoint(selectedEndpoint?.endpoint ?? '')
@@ -86,6 +116,16 @@ export function DecisionSettingsEditor({ value, onChange, fieldRequest }: {
               )}
             >
               <div className="grid gap-3 p-3 md:grid-cols-2">
+                <Field className="md:col-span-2">
+                  <FieldLabel htmlFor={`${endpointID}-service`}>{t('settings.decision.serviceType')}</FieldLabel>
+                  <Select value={isBailianTokenPlanURL(endpoint.endpoint) ? 'bailian' : 'custom'} onValueChange={service => setEndpointService(endpoint, service)}>
+                    <SelectTrigger id={`${endpointID}-service`} className="w-full"><SelectValue /></SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="custom">{t('settings.decision.serviceCustom')}</SelectItem>
+                      <SelectItem value="bailian">{t('settings.decision.templateBailian')}</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </Field>
                 <Field>
                   <FieldLabel htmlFor={`${endpointID}-name`}>{t('settings.model.endpointAliasLabel')}</FieldLabel>
                   <Input id={`${endpointID}-name`} value={endpoint.name} placeholder={t('settings.model.endpointAliasPlaceholder')} onChange={event => updateEndpoint(endpoint.id, { name: event.target.value })} />
@@ -113,6 +153,7 @@ export function DecisionSettingsEditor({ value, onChange, fieldRequest }: {
                 <div className={endpointProfiles.length ? 'ml-1 flex flex-col gap-1.5 border-l border-[var(--nova-border)] pl-2.5' : undefined}>
                   {endpointProfiles.map((profile, profileIndex) => {
                     const profileID = `${id}-${profile.id}`
+                    const discoveryEnabled = isBailianTokenPlanURL(endpoint.endpoint)
                     return (
                       <SettingsDisclosureCard key={profile.id} level="model"
                         badge={profile.id === value.default_profile_id ? t('settings.model.defaultProfileName') : t('settings.decision.profileName', { index: profileIndex + 1 })}
@@ -132,12 +173,24 @@ export function DecisionSettingsEditor({ value, onChange, fieldRequest }: {
                         <div className="grid gap-3 p-2.5 md:grid-cols-2">
                           <Field>
                             <FieldLabel htmlFor={`${profileID}-model`}>{t('settings.decision.model')}</FieldLabel>
-                            <Input id={`${profileID}-model`} value={profile.model} placeholder="jev-latest" onChange={event => updateProfile(profile.id, { model: event.target.value })} />
+                            <ProviderModelDiscoveryInput
+                              id={`${profileID}-model`}
+                              value={profile.model}
+                              placeholder={t('settings.decision.defaultModel')}
+                              onChange={model => updateProfile(profile.id, { model })}
+                              enabled={discoveryEnabled}
+                              baseURL={endpoint.endpoint}
+                              apiKey={endpoint.api_key}
+                              filter={decisionModelDiscoveryFilter}
+                            />
                           </Field>
                           <Field>
                             <FieldLabel htmlFor={`${profileID}-name`}>{t('settings.model.profileAliasLabel')}</FieldLabel>
                             <Input id={`${profileID}-name`} value={profile.name} placeholder={t('settings.model.profileAliasPlaceholder')} onChange={event => updateProfile(profile.id, { name: event.target.value })} />
                           </Field>
+                        </div>
+                        <div className="border-t border-[var(--nova-border-soft)] px-2.5 py-2">
+                          <DecisionProfilePingButton endpoint={endpoint} profile={profile} />
                         </div>
                       </SettingsDisclosureCard>
                     )
@@ -147,7 +200,7 @@ export function DecisionSettingsEditor({ value, onChange, fieldRequest }: {
             </SettingsDisclosureCard>
           )
         })}
-        <Button type="button" variant="outline" size="sm" className="self-start" onClick={() => change('endpoints', [...endpoints, { id: randomUUID(), name: '', endpoint: '', api_key: '' }])}>
+        <Button type="button" variant="outline" size="sm" onClick={() => change('endpoints', [...endpoints, { id: randomUUID(), name: '', endpoint: '', api_key: '' }])}>
           <Plus data-icon="inline-start" />{t('settings.model.addEndpoint')}
         </Button>
       </div>

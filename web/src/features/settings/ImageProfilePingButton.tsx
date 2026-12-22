@@ -42,7 +42,9 @@ export function ImageProfilePingButton({ endpoint, profile }: { endpoint: ImageA
     } catch (error) {
       if (request.signal.aborted) return
       requestRef.current = null
-      setState({ status: 'error', message: error instanceof Error ? error.message : String(error) })
+      const message = error instanceof Error ? error.message : String(error)
+      const key = message.match(/bailian\.error\.[A-Za-z]+/)?.[0]
+      setState({ status: 'error', message: key ? t(key) : message })
     }
   }
 

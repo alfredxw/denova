@@ -30,7 +30,7 @@ export const SETTINGS_SECTIONS = [
   { id: 'decision', group: 'models', titleKey: 'settings.decision.title', icon: Bot,
     fieldKeys: ['settings.decision.enabled', 'settings.decision.defaultProfile', ...DECISION_ENDPOINT_FIELD_KEYS, ...DECISION_PROFILE_FIELD_KEYS, 'settings.decision.game_presentation', 'settings.decision.lore_classification', 'settings.decision.semantic_triggers'] },
   { id: 'speech', group: 'models', titleKey: 'speech.title', icon: Volume2,
-    fieldKeys: ['speech.endpoint', 'speech.apiKey', 'speech.model', 'speech.voice'] },
+    fieldKeys: ['speech.provider', 'speech.providerOpenAI', 'speech.providerBailian', 'speech.endpoint', 'speech.baseUrl', 'speech.apiKey', 'speech.model', 'speech.voice', 'speech.format', 'speech.sampleRate', 'speech.synthesisRate', 'speech.synthesisVolume', 'speech.pitch', 'speech.instruction'] },
   { id: 'approvals', group: 'tools', titleKey: 'settings.section.approvals', icon: ShieldCheck,
     fieldKeys: ['settings.agent.approvalMode', 'agentApproval.rules.title'] },
   { id: 'terminal', group: 'tools', titleKey: 'settings.section.terminal', icon: Terminal,

@@ -1,7 +1,8 @@
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest'
-import { SpeechPlayer } from './player'
+import { SpeechPlayer, speechConfigError } from './player'
 
 const settings = { endpoint: 'http://localhost/speech', api_key: '', model: 'custom', voice: 'voice' }
+const bailianSettings = { provider: 'bailian' as const, base_url: 'https://token-plan.cn-beijing.maas.aliyuncs.com', api_key: 'sk-test', model: 'qwen-audio-3.0-tts-plus', voice: 'longanhuan_v3.6' }
 class MockAudio {
   static current: MockAudio
   src = ''
@@ -25,7 +26,7 @@ let fetchMock: ReturnType<typeof vi.fn>
 const flush = async () => { await vi.waitFor(() => expect(player.getSnapshot().status).not.toBe('loading')) }
 
 beforeEach(() => {
-  localStorage.clear()
+  window.localStorage.clear()
   fetchMock = vi.fn().mockImplementation(async () => audioResponse())
   vi.stubGlobal('fetch', fetchMock)
   vi.stubGlobal('Audio', MockAudio)
@@ -101,6 +102,22 @@ describe('single speech playback queue', () => {
     read('text', { settings: undefined })
     expect(player.getSnapshot().error).toBe('speech.error.unconfigured')
     expect(fetchMock).not.toHaveBeenCalled()
+  })
+  it('validates OpenAI-compatible and Bailian settings per provider', () => {
+    expect(speechConfigError(settings)).toBe('')
+    expect(speechConfigError({ ...settings, endpoint: '' })).toBe('speech.error.unconfigured')
+    expect(speechConfigError({ ...settings, endpoint: 'file:///private' })).toBe('speech.error.url')
+    expect(speechConfigError({ ...settings, provider: 'openai' })).toBe('')
+    expect(speechConfigError(bailianSettings)).toBe('')
+    expect(speechConfigError({ ...bailianSettings, base_url: '' })).toBe('speech.error.unconfigured')
+    expect(speechConfigError({ ...bailianSettings, model: '' })).toBe('speech.error.unconfigured')
+    expect(speechConfigError({ ...bailianSettings, voice: '' })).toBe('speech.error.unconfigured')
+    expect(speechConfigError({ ...bailianSettings, base_url: 'https://user:pass@example.com' })).toBe('speech.error.url')
+  })
+  it('sends the current Bailian draft settings with preview requests', async () => {
+    player.read({ owner: 'preview', turnId: 'preview', text: '试听', settings: bailianSettings, preview: true })
+    await flush()
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body).preview).toEqual(bailianSettings)
   })
   it('resumes browser-blocked audio from its cached blob', async () => {
     read()

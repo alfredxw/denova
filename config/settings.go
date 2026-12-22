@@ -1007,6 +1007,10 @@ func sanitizeEditableSettings(s Settings) Settings {
 	s.WebAccess = sanitizeWebAccessSettings(s.WebAccess)
 	s.ModelEndpoints = sanitizeModelEndpoints(s.ModelEndpoints)
 	s.ModelProfiles = sanitizeModelProfiles(s.ModelProfiles)
+	if s.Speech != nil {
+		speech := NormalizeSpeechSettings(*s.Speech)
+		s.Speech = &speech
+	}
 	s.ImageAPIEndpoints = sanitizeImageAPIEndpoints(s.ImageAPIEndpoints)
 	s.ImageAPIProfiles = sanitizeImageAPIProfiles(s.ImageAPIProfiles)
 	s.AgentPrompts = sanitizeAgentPromptSettings(s.AgentPrompts)

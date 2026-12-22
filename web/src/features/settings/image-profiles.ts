@@ -14,7 +14,7 @@ export function hasConfiguredImageModel(settings?: Settings): boolean {
     const protocol = endpoint.protocol || defaults.protocol
     return protocol === 'comfyui-workflow'
       ? Boolean(profile.comfyui?.workflow?.trim())
-      : Boolean(profile.model?.trim() || imageAPIProfileDefaults(provider).model)
+      : Boolean(profile.model?.trim() || imageAPIProfileDefaults(provider, protocol).model)
   })
 }
 
@@ -31,9 +31,11 @@ export const IMAGE_API_PROTOCOLS = [
   'ark-images',
   'gemini-images',
   'comfyui-workflow',
+  'bailian-openai-images',
+  'bailian-multimodal-images',
 ] as const
 
-export type ImageAPIProvider = 'openai' | 'xai' | 'comfyui' | 'volcengine' | 'google' | 'custom'
+export type ImageAPIProvider = 'openai' | 'xai' | 'comfyui' | 'volcengine' | 'google' | 'custom' | 'bailian'
 
 const ENDPOINT_DEFAULTS: Record<ImageAPIProvider, ImageAPIEndpointSettings> = {
   openai: { provider: 'openai', protocol: 'openai-images', base_url: DEFAULT_IMAGE_API_BASE_URL },
@@ -42,6 +44,7 @@ const ENDPOINT_DEFAULTS: Record<ImageAPIProvider, ImageAPIEndpointSettings> = {
   volcengine: { provider: 'volcengine', protocol: 'ark-images', base_url: 'https://ark.cn-beijing.volces.com/api/v3' },
   google: { provider: 'google', protocol: 'gemini-images', base_url: 'https://generativelanguage.googleapis.com/v1' },
   custom: { provider: 'custom', protocol: 'openai-images' },
+  bailian: { provider: 'bailian', protocol: 'bailian-multimodal-images', base_url: 'https://token-plan.cn-beijing.maas.aliyuncs.com' },
 }
 
 const PROFILE_DEFAULTS: Record<ImageAPIProvider, ImageAPIProfileSettings> = {
@@ -51,10 +54,11 @@ const PROFILE_DEFAULTS: Record<ImageAPIProvider, ImageAPIProfileSettings> = {
   volcengine: { model: 'doubao-seedream-5-0-260128', default_resolution: '2K', default_output_format: 'png' },
   google: { model: 'gemini-3.1-flash-image', default_resolution: '1K' },
   custom: {},
+  bailian: { model: 'qwen-image-3.0-pro' },
 }
 
 export function imageAPIProvider(value?: string): ImageAPIProvider {
-  return value === 'xai' || value === 'comfyui' || value === 'volcengine' || value === 'google' || value === 'custom'
+  return value === 'xai' || value === 'comfyui' || value === 'volcengine' || value === 'google' || value === 'custom' || value === 'bailian'
     ? value
     : 'openai'
 }
@@ -75,8 +79,19 @@ export function imageAPIEndpointDefaults(provider?: string): ImageAPIEndpointSet
   return newImageAPIEndpoint(imageAPIProvider(provider))
 }
 
-export function newImageAPIProfile(provider: ImageAPIProvider = 'openai', endpointID = ''): ImageAPIProfileSettings {
-  const defaults = PROFILE_DEFAULTS[provider]
+export function imageAPIProtocolDefaults(protocol?: string): ImageAPIProfileSettings {
+  switch (protocol) {
+    case 'bailian-openai-images':
+      return { model: 'qwen-image-3.0-pro' }
+    case 'bailian-multimodal-images':
+      return { model: 'wan2.7-image-pro' }
+    default:
+      return {}
+  }
+}
+
+export function newImageAPIProfile(provider: ImageAPIProvider = 'openai', endpointID = '', protocol?: string): ImageAPIProfileSettings {
+  const defaults = { ...PROFILE_DEFAULTS[provider], ...imageAPIProtocolDefaults(protocol) }
   return {
     ...defaults,
     endpoint_id: endpointID,
@@ -84,8 +99,8 @@ export function newImageAPIProfile(provider: ImageAPIProvider = 'openai', endpoi
   }
 }
 
-export function imageAPIProfileDefaults(provider?: string): ImageAPIProfileSettings {
-  return newImageAPIProfile(imageAPIProvider(provider))
+export function imageAPIProfileDefaults(provider?: string, protocol?: string): ImageAPIProfileSettings {
+  return newImageAPIProfile(imageAPIProvider(provider), '', protocol)
 }
 
 export function imageAPIProfileID(profile?: ImageAPIProfileSettings): string {

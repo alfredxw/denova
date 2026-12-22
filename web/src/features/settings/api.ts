@@ -1,6 +1,6 @@
 import { APIError, fetchAPI, jsonHeaders, parseSSEStream, readErrorMessage, requestJSON } from '@/lib/api-client'
 import { desktopBridge } from '@/lib/desktop'
-import type { ComfyUIWorkflowCatalog, ComfyUIWorkflowSnapshot, ImageAPIEndpointSettings, ImageAPIProfileSettings, ImagePingResult, LayeredSettings, ModelCatalog, ModelDiscoveryResult, ModelEndpointSettings, ModelPingResult, ModelProfileSettings, SettingsLayer, UpdateStatus, UpdateApplyResult, UpdateCheckResult, UpdateInstallResult } from './types'
+import type { ComfyUIWorkflowCatalog, ComfyUIWorkflowSnapshot, DecisionEndpointSettings, DecisionPingResult, DecisionProfileSettings, ImageAPIEndpointSettings, ImageAPIProfileSettings, ImagePingResult, LayeredSettings, ModelCatalog, ModelDiscoveryResult, ModelEndpointSettings, ModelPingResult, ModelProfileSettings, SettingsLayer, UpdateStatus, UpdateApplyResult, UpdateCheckResult, UpdateInstallResult } from './types'
 import type { SSEEvent } from '@/lib/api-client'
 import { projectAPIPath } from '@/lib/api-client/project-scope'
 import { queryClient } from '@/lib/query-client'
@@ -176,6 +176,16 @@ export function pingModelProfile(endpoint: ModelEndpointSettings, profile: Model
 /** Validates an unsaved image profile through one minimal real Images API request. */
 export function pingImageProfile(endpoint: ImageAPIEndpointSettings, profile: ImageAPIProfileSettings, signal?: AbortSignal): Promise<ImagePingResult> {
   return requestJSON('/api/images/ping', {
+    method: 'POST',
+    headers: jsonHeaders,
+    body: JSON.stringify({ endpoint, profile }),
+    signal,
+  })
+}
+
+/** Validates an unsaved decision profile through one minimal System One choice question. */
+export function pingDecisionProfile(endpoint: DecisionEndpointSettings, profile: DecisionProfileSettings, signal?: AbortSignal): Promise<DecisionPingResult> {
+  return requestJSON('/api/decision/ping', {
     method: 'POST',
     headers: jsonHeaders,
     body: JSON.stringify({ endpoint, profile }),

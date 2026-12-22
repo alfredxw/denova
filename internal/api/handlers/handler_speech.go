@@ -26,7 +26,14 @@ func (h *Handlers) HandleSpeech(ctx context.Context, c *app.RequestContext) {
 		return
 	}
 	settings := body.Preview
-	if settings == nil {
+	if settings != nil {
+		if !config.ValidSpeechProvider(settings.Provider) {
+			writeSpeechError(c, consts.StatusBadRequest, speech.Provider)
+			return
+		}
+		normalized := config.NormalizeSpeechSettings(*settings)
+		settings = &normalized
+	} else {
 		layered, err := h.app.SettingsService().Snapshot(appsettings.Global())
 		if err != nil {
 			writeSpeechError(c, consts.StatusInternalServerError, speech.Service)
@@ -47,7 +54,7 @@ func (h *Handlers) HandleSpeech(ctx context.Context, c *app.RequestContext) {
 		}
 		key := speech.ErrorKey(err)
 		slog.Warn("Speech synthesis failed", "reason", key)
-		writeSpeechError(c, consts.StatusBadGateway, err)
+		writeSpeechError(c, speechErrorStatus(err), err)
 		return
 	}
 	c.Header("Cache-Control", "no-store")
@@ -58,6 +65,17 @@ func (h *Handlers) HandleSpeech(ctx context.Context, c *app.RequestContext) {
 func (h *Handlers) HandleSpeechCancel(_ context.Context, c *app.RequestContext) {
 	h.speechRequests.Cancel(c.Param("id"))
 	c.Status(consts.StatusNoContent)
+}
+
+// speechErrorStatus separates configuration/input failures from upstream
+// service failures without exposing upstream response details.
+func speechErrorStatus(err error) int {
+	for _, target := range []speech.Error{speech.Unconfigured, speech.InvalidURL, speech.InvalidInput, speech.Provider, speech.Format} {
+		if errors.Is(err, target) {
+			return consts.StatusBadRequest
+		}
+	}
+	return consts.StatusBadGateway
 }
 
 func writeSpeechError(c *app.RequestContext, status int, err error) {

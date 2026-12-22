@@ -117,6 +117,12 @@ func imageProfileWithEndpoint(cfg *Config, profile ImageAPIProfileSettings) Imag
 	connection.DefaultResolution = profile.DefaultResolution
 	connection.DefaultQuality = profile.DefaultQuality
 	connection.DefaultOutputFormat = profile.DefaultOutputFormat
+	connection.DefaultNegativePrompt = profile.DefaultNegativePrompt
+	connection.DefaultSeed = profile.DefaultSeed
+	connection.DefaultPromptExtend = profile.DefaultPromptExtend
+	connection.DefaultThinkingMode = profile.DefaultThinkingMode
+	connection.DefaultWatermark = profile.DefaultWatermark
+	connection.DefaultEnableSequential = profile.DefaultEnableSequential
 	connection.ComfyUI = profile.ComfyUI
 	return connection
 }
