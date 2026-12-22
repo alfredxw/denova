@@ -11,6 +11,9 @@ import { Textarea } from '@/components/ui/textarea'
 import { cn } from '@/lib/utils'
 import { randomUUID } from '@/lib/uuid'
 import { ComfyUIWorkflowBrowser } from './ComfyUIWorkflowBrowser'
+import { decisionModelDiscoveryFilter, imageModelDiscoveryFilter, isBailianTokenPlanURL } from './bailian-model-discovery'
+import { DecisionProfilePingButton } from './DecisionProfilePingButton'
+import { ProviderModelDiscoveryInput } from './ProviderModelDiscoveryInput'
 import { bailianSystemOneURL, DEFAULT_DECISION_MODEL } from './decision-template'
 import { discoverModels, fetchModelCatalog, pingImageProfile, pingModelProfile } from './api'
 import { DEFAULT_IMAGE_API_PROFILE_ID, IMAGE_API_PROTOCOLS, imageAPIEndpointDefaults, imageAPIEndpointID, imageAPIEndpointLabel, imageAPIEndpointsWithDefault, imageAPIProfileDefaults, imageAPIProfileID, imageAPIProfileLabel, imageAPIProfilesWithDefault, imageAPIProvider, newImageAPIEndpoint, newImageAPIProfile, type ImageAPIProvider } from './image-profiles'
@@ -449,7 +452,7 @@ export function ImageAPIProfilesEditor({ draft, effective, inherited, fieldReque
           onDelete: () => removeProfile(index), showSettingsHeading: true,
           fields: (
             <>
-              {!usesComfyUI && <ProfileInput label={t('settings.imageApi.profileModelLabel')} className="md:col-span-8" value={p.model} placeholder={defaults.model || t('settings.imageApi.profileModelPlaceholder')} onChange={m => syncProfileModel(index, m)} />}
+              {!usesComfyUI && <ProfileField label={t('settings.imageApi.profileModelLabel')} className="md:col-span-8"><ProviderModelDiscoveryInput value={p.model ?? ''} placeholder={defaults.model || t('settings.imageApi.profileModelPlaceholder')} onChange={m => syncProfileModel(index, m)} enabled={provider === 'bailian'} baseURL={ep.base_url?.trim() || ''} apiKey={ep.api_key} filter={imageModelDiscoveryFilter} /></ProfileField>}
               <ProfileInput label={t('settings.imageApi.profileAliasLabel')} className={usesComfyUI ? 'md:col-span-12' : 'md:col-span-4'} value={p.name} placeholder={t('settings.imageApi.profileAliasPlaceholder')} onChange={name => updateProfile(index, { name })} />
               {usesComfyUI && <ComfyUIWorkflowBrowser endpoint={ep} profile={p} onChange={comfyui => updateProfile(index, { comfyui })} />}
               {opts.size && <ProfileInput label={t('settings.imageApi.defaultSize')} className="md:col-span-3" value={p.default_size} placeholder={defaults.default_size || t('settings.imageApi.providerDefault')} onChange={default_size => updateProfile(index, { default_size })} />}
@@ -539,15 +542,33 @@ export function DecisionSettingsEditor({ value, onChange, fieldRequest }: { valu
               ),
             }
           }}
-          getProfileCard={(_, __, p, ___, idx) => {
-            const pid = `${id}-${p.id}`
+          getProfileCard={(dep, __, p, ___, idx) => {
+            const pid = `${id}-${p.id}`, discoveryEnabled = isBailianTokenPlanURL(dep.endpoint)
             return {
               isDefault: p.id === value.default_profile_id, badge: p.id === value.default_profile_id ? t('settings.model.defaultProfileName') : t('settings.decision.profileName', { index: idx + 1 }),
               title: profLabel(p), subtitle: p.model || t('settings.model.profileModelMissing'), defaultOpen: !p.model.trim(), reveal: revealProfile && p.id === searchProfile?.id ? fieldRequest : undefined,
               enabled: p.enabled, onToggle: enabled => updateProfile(p.id, { enabled }), deleteLabel: t('settings.decision.deleteProfile'),
               onDelete: () => onChange({ ...value, profiles: profiles.filter(c => c.id !== p.id), default_profile_id: value.default_profile_id === p.id ? '' : value.default_profile_id }),
               fieldsClassName: 'grid gap-3 p-2.5 md:grid-cols-2',
-              fields: <><LabeledInput id={`${pid}-model`} label={t('settings.decision.model')} value={p.model} placeholder={t('settings.decision.defaultModel')} onChange={model => updateProfile(p.id, { model })} /><LabeledInput id={`${pid}-name`} label={t('settings.model.profileAliasLabel')} value={p.name} placeholder={t('settings.model.profileAliasPlaceholder')} onChange={name => updateProfile(p.id, { name })} /></>,
+              fields: (
+                <>
+                  <Field>
+                    <FieldLabel htmlFor={`${pid}-model`}>{t('settings.decision.model')}</FieldLabel>
+                    <ProviderModelDiscoveryInput
+                      id={`${pid}-model`}
+                      value={p.model}
+                      placeholder={t('settings.decision.defaultModel')}
+                      onChange={model => updateProfile(p.id, { model })}
+                      enabled={discoveryEnabled}
+                      baseURL={dep.endpoint}
+                      apiKey={dep.api_key}
+                      filter={decisionModelDiscoveryFilter}
+                    />
+                  </Field>
+                  <LabeledInput id={`${pid}-name`} label={t('settings.model.profileAliasLabel')} value={p.name} placeholder={t('settings.model.profileAliasPlaceholder')} onChange={name => updateProfile(p.id, { name })} />
+                </>
+              ),
+              footer: <DecisionProfilePingButton endpoint={dep} profile={p} />,
             }
           }} />
         <Button type="button" variant="outline" size="sm" className="self-start" onClick={addBailianTemplate}>

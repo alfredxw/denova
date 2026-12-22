@@ -227,8 +227,8 @@ func (s *Service) Ping(ctx context.Context, endpoint config.ImageAPIEndpointSett
 		Prompt:    "A plain white square on a plain white background.",
 		N:         1,
 	}
-	if resolved.Protocol == config.ImageProtocolBailianMultimodal && (resolved.Size == "" || strings.EqualFold(resolved.Size, "auto")) {
-		generateRequest.Size = "1024x1024"
+	if isBailianImageProtocol(resolved.Protocol) && (resolved.Size == "" || strings.EqualFold(resolved.Size, "auto")) {
+		generateRequest.Size = "1024*1024"
 	}
 	pingCtx, cancel := withBoundTimeout(ctx, imagePingTimeout)
 	defer cancel()
@@ -267,4 +267,8 @@ func (s *Service) LoadComfyUIWorkflow(ctx context.Context, endpoint config.Image
 	}
 	slog.InfoContext(ctx, fmt.Sprintf("[image-comfyui] loaded workflow snapshot profile_id=%s workflow_id=%s prompt_candidates=%d", resolved.ProfileID, snapshot.WorkflowID, len(snapshot.Candidates.Prompt)))
 	return snapshot, nil
+}
+
+func isBailianImageProtocol(protocol string) bool {
+	return protocol == config.ImageProtocolBailianOpenAI || protocol == config.ImageProtocolBailianMultimodal
 }

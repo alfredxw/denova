@@ -16,7 +16,7 @@ const PROVIDER_DEFAULTS: Record<ImageAPIProvider, { endpoint: ImageAPIEndpointSe
   volcengine: { endpoint: { provider: 'volcengine', protocol: 'ark-images', base_url: 'https://ark.cn-beijing.volces.com/api/v3' }, profile: { model: 'doubao-seedream-5-0-260128', default_resolution: '2K', default_output_format: 'png' } },
   google: { endpoint: { provider: 'google', protocol: 'gemini-images', base_url: 'https://generativelanguage.googleapis.com/v1' }, profile: { model: 'gemini-3.1-flash-image', default_resolution: '1K' } },
   custom: { endpoint: { provider: 'custom', protocol: 'openai-images' }, profile: {} },
-  bailian: { endpoint: { provider: 'bailian', protocol: 'bailian-openai-images', base_url: 'https://token-plan.cn-beijing.maas.aliyuncs.com' }, profile: { model: 'qwen-image-3.0-pro' } },
+  bailian: { endpoint: { provider: 'bailian', protocol: 'bailian-multimodal-images', base_url: 'https://token-plan.cn-beijing.maas.aliyuncs.com' }, profile: { model: 'qwen-image-3.0-pro' } },
 }
 
 export const imageAPIProvider = (value?: string): ImageAPIProvider => value && value in PROVIDER_DEFAULTS ? value as ImageAPIProvider : 'openai'

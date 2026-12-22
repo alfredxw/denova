@@ -21,6 +21,12 @@ export interface SpeechSettings {
 
 export interface DecisionEndpointSettings { id: string; name: string; enabled?: boolean; endpoint: string; api_key: string }
 export interface DecisionProfileSettings { id: string; name: string; enabled?: boolean; endpoint_id: string; model: string }
+
+export interface DecisionPingResult {
+  ok: boolean
+  latency_ms: number
+  model: string
+}
 export interface DecisionSettings {
   enabled: boolean; endpoints: DecisionEndpointSettings[] | null; profiles: DecisionProfileSettings[] | null
   default_profile_id: string; game_presentation: boolean; lore_classification: boolean; semantic_triggers: boolean

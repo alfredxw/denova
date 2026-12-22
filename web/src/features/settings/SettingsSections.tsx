@@ -22,6 +22,8 @@ import { toast } from '@/lib/toast'
 import { cn } from '@/lib/utils'
 import { randomUUID } from '@/lib/uuid'
 import { FontPicker } from './FontPicker'
+import { speechModelDiscoveryFilter } from './bailian-model-discovery'
+import { ProviderModelDiscoveryInput } from './ProviderModelDiscoveryInput'
 import { DecisionSettingsEditor, EMPTY_DECISION_SETTINGS, ImageAPIProfilesEditor, ModelProfilesEditor } from './ProfileEditors'
 import { LANAccessSettings, WebAccessSettingsEditor } from './SettingsNetworkEditors'
 import { TextSizeControl } from './TextSizeControl'
@@ -261,7 +263,19 @@ function SpeechSettingsEditor({ value, onChange, visible }: { value: SpeechSetti
       )}
       <Field><FieldLabel>{t('speech.apiKey')}</FieldLabel><ApiKeyInput label={t('speech.apiKey')} value={value.api_key ?? ''} placeholder={t(provider === 'bailian' ? 'speech.keyRequired' : 'speech.keyOptional')} onChange={text => changeText('api_key', text)} /></Field>
       <div className="grid gap-4 sm:grid-cols-2">
-        <Field><FieldLabel htmlFor={`${id}-model`}>{t('speech.model')}</FieldLabel><Input id={`${id}-model`} value={value.model} placeholder={provider === 'bailian' ? 'qwen-audio-3.0-tts-plus' : 'tts-1'} onChange={e => changeText('model', e.target.value)} /></Field>
+        <Field>
+          <FieldLabel htmlFor={`${id}-model`}>{t('speech.model')}</FieldLabel>
+          <ProviderModelDiscoveryInput
+            id={`${id}-model`}
+            value={value.model}
+            placeholder={provider === 'bailian' ? 'qwen-audio-3.0-tts-plus' : 'tts-1'}
+            onChange={model => changeText('model', model)}
+            enabled={provider === 'bailian'}
+            baseURL={value.base_url?.trim() || ''}
+            apiKey={value.api_key}
+            filter={speechModelDiscoveryFilter}
+          />
+        </Field>
         <Field><FieldLabel htmlFor={`${id}-voice`}>{t('speech.voice')}</FieldLabel><Input id={`${id}-voice`} value={value.voice} placeholder={provider === 'bailian' ? 'longanhuan_v3.6' : 'alloy'} onChange={e => changeText('voice', e.target.value)} /></Field>
       </div>
       <FieldDescription>{t('speech.voiceHelp')}</FieldDescription>

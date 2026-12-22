@@ -280,7 +280,7 @@ func (s *Service) generateProtocol(ctx context.Context, profile config.ResolvedI
 	case config.ImageProtocolComfyUI:
 		return NewComfyUIAdapter(c).generate(ctx, profile, req)
 	case config.ImageProtocolBailianOpenAI:
-		return NewBailianOpenAIAdapter(c).Generate(ctx, profile, req)
+		return NewBailianMultimodalAdapter(c).Generate(ctx, profile, req)
 	case config.ImageProtocolBailianMultimodal:
 		return NewBailianMultimodalAdapter(c).Generate(ctx, profile, req)
 	default:

@@ -80,6 +80,8 @@ func (h *Handlers) registerSettingsRoutes(api, projects *route.RouterGroup) {
 		return h.app.Models().Ping(ctx, r.Endpoint, r.Profile)
 	}))
 
+	api.POST("/decision/ping", h.HandleDecisionPing)
+
 	api.POST("/images/generate", h.handleImageGenerate)
 	api.POST("/images/ping", probeHandler(imageapp.IsProviderRequestError, func(ctx context.Context, r imageEndpointProbeReq) (any, error) {
 		return h.app.Images().Ping(ctx, r.Endpoint, r.Profile)
