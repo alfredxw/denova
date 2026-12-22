@@ -21,6 +21,7 @@ import {
   MODEL_PROTOCOL_GOOGLE_GENERATIVE_AI,
   MODEL_PROTOCOL_RESPONSES,
   MODEL_PROVIDER_OPENAI_COMPATIBLE,
+  modelCatalogEntryForModel,
   modelEndpointID,
   modelEndpointLabel,
   modelProfileID,
@@ -37,7 +38,7 @@ const CONTEXT_WINDOW_PRESETS = [200000, DEFAULT_CONTEXT_WINDOW_TOKENS, 1000000]
 const INHERIT_VALUE = '__inherit__'
 const PROVIDER_DEFAULT_PROTOCOL = '__provider_default__'
 const PROVIDER_DEFAULT_SESSION_KEY_MAPPING = '__provider_default__'
-const EMPTY_MODEL_CATALOG: ModelCatalog = { providers: [], protocols: FALLBACK_MODEL_PROTOCOLS }
+const EMPTY_MODEL_CATALOG: ModelCatalog = { providers: [], protocols: FALLBACK_MODEL_PROTOCOLS, models: [] }
 
 interface ModelProfilesEditorProps {
   endpoints: ModelEndpointSettings[]
@@ -80,6 +81,7 @@ export function ModelProfilesEditor({
       (nextCatalog) => setCatalog({
         providers: nextCatalog.providers ?? [],
         protocols: nextCatalog.protocols?.length ? nextCatalog.protocols : FALLBACK_MODEL_PROTOCOLS,
+        models: nextCatalog.models ?? [],
       }),
       () => undefined,
     )
@@ -127,7 +129,15 @@ export function ModelProfilesEditor({
     const previousModel = profile.model?.trim() ?? ''
     const shouldSyncID = !previousID || previousID === previousModel
     const nextID = shouldSyncID ? uniqueModelProfileID(model, profiles, index) : profile.id
-    updateProfile(index, { id: nextID, model })
+    const catalogLimits = modelCatalogEntryForModel(model, catalog.models)
+    updateProfile(index, {
+      id: nextID,
+      model,
+      ...(catalogLimits ? {
+        context_window_tokens: catalogLimits.context_window_tokens,
+        max_tokens: catalogLimits.max_output_tokens,
+      } : {}),
+    })
     if (nextID && profileOptions.length === 0) {
       onDefaultProfileChange(nextID)
     } else if (shouldSyncID && previousID && selectedDefaultProfileID === previousID && nextID !== previousID) {
@@ -150,7 +160,8 @@ export function ModelProfilesEditor({
         name: model.display_name && model.display_name !== model.id ? model.display_name : undefined,
         endpoint_id: modelEndpointID(endpoint),
         model: model.id,
-        context_window_tokens: DEFAULT_CONTEXT_WINDOW_TOKENS,
+        context_window_tokens: model.context_window_tokens ?? DEFAULT_CONTEXT_WINDOW_TOKENS,
+        ...(model.max_output_tokens !== undefined ? { max_tokens: model.max_output_tokens } : {}),
       })
     }
     onProfilesChange(next)

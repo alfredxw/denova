@@ -1,4 +1,4 @@
-import type { ModelEndpointSettings, ModelProfileSettings, Settings } from './types'
+import type { ModelCatalogModel, ModelEndpointSettings, ModelProfileSettings, Settings } from './types'
 
 export const DEFAULT_MODEL_PROFILE_ID = 'default'
 export const DEFAULT_MODEL_ENDPOINT_ID = 'default'
@@ -25,6 +25,26 @@ export function modelEndpointID(endpoint?: ModelEndpointSettings): string {
 
 export function modelEndpointLabel(endpoint?: ModelEndpointSettings): string {
   return endpoint?.name?.trim() || endpoint?.provider?.trim() || modelEndpointID(endpoint)
+}
+
+/**
+ * Match a model ID against the backend's ordered limits catalog using the same
+ * case-insensitive exact/separator-boundary longest-prefix rule.
+ */
+export function modelCatalogEntryForModel(model: string | undefined, catalog: readonly ModelCatalogModel[] | undefined): ModelCatalogModel | undefined {
+  const normalized = model?.trim().toLowerCase() ?? ''
+  if (!normalized || !catalog?.length) return undefined
+  let matched: ModelCatalogModel | undefined
+  let matchedLength = 0
+  for (const entry of catalog) {
+    const id = entry.id.trim().toLowerCase()
+    if (!id || (normalized !== id && !normalized.startsWith(`${id}-`) && !normalized.startsWith(`${id}.`))) continue
+    if (id.length > matchedLength) {
+      matched = entry
+      matchedLength = id.length
+    }
+  }
+  return matched
 }
 
 export function modelProfileID(profile?: ModelProfileSettings): string {

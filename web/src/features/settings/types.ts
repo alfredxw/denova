@@ -238,9 +238,17 @@ export interface ModelProviderPreset {
   endpoints: Record<string, ModelEndpointPreset>
 }
 
+export interface ModelCatalogModel {
+  id: string
+  display_name: string
+  context_window_tokens: number
+  max_output_tokens: number
+}
+
 export interface ModelCatalog {
   providers: ModelProviderPreset[]
   protocols: string[]
+  models?: ModelCatalogModel[]
 }
 
 export interface ModelPingResult {
@@ -256,6 +264,8 @@ export interface ModelInfo {
   id: string
   display_name?: string
   owned_by?: string
+  context_window_tokens?: number
+  max_output_tokens?: number
 }
 
 export interface ModelDiscoveryResult {

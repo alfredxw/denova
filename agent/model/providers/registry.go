@@ -40,9 +40,11 @@ type ProtocolAdapter interface {
 // ModelInfo is one provider-advertised model that can be offered as a
 // suggestion. Callers must continue accepting model IDs not present here.
 type ModelInfo struct {
-	ID          string `json:"id"`
-	DisplayName string `json:"display_name,omitempty"`
-	OwnedBy     string `json:"owned_by,omitempty"`
+	ID                  string `json:"id"`
+	DisplayName         string `json:"display_name,omitempty"`
+	OwnedBy             string `json:"owned_by,omitempty"`
+	ContextWindowTokens int    `json:"context_window_tokens,omitempty"`
+	MaxOutputTokens     int    `json:"max_output_tokens,omitempty"`
 }
 
 // ModelListingAdapter is an optional protocol capability. An adapter should
@@ -58,8 +60,9 @@ var ErrModelListingUnsupported = errors.New("model listing is not supported by t
 // Catalog is the immutable user-facing provider/protocol inventory. Providers
 // are selectable identities and protocols are executable adapters.
 type Catalog struct {
-	Providers []ProviderPreset `json:"providers"`
-	Protocols []ProtocolID     `json:"protocols"`
+	Providers []ProviderPreset   `json:"providers"`
+	Protocols []ProtocolID       `json:"protocols"`
+	Models    []ModelLimitPreset `json:"models"`
 }
 
 // Registry owns the closed provider catalog and executable protocol adapters.
@@ -153,6 +156,7 @@ func (registry *Registry) Catalog() Catalog {
 	result := Catalog{
 		Providers: make([]ProviderPreset, 0, len(registry.presets)),
 		Protocols: make([]ProtocolID, 0, len(registry.protocols)),
+		Models:    KnownModelLimits(),
 	}
 	for _, preset := range registry.presets {
 		result.Providers = append(result.Providers, cloneProviderPreset(preset))
