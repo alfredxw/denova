@@ -1,4 +1,4 @@
-import type { ModelCatalogModel, ModelEndpointSettings, ModelProfileSettings, Settings } from './types'
+import type { ModelCatalogModel, ModelEndpointSettings, ModelInfo, ModelProfileSettings, Settings } from './types'
 
 export const DEFAULT_MODEL_PROFILE_ID = 'default'
 export const DEFAULT_MODEL_ENDPOINT_ID = 'default'
@@ -45,6 +45,62 @@ export function modelCatalogEntryForModel(model: string | undefined, catalog: re
     }
   }
   return matched
+}
+
+export interface ModelLimits {
+  context_window_tokens?: number
+  max_tokens?: number
+}
+
+/**
+ * Resolve limits for a selected model: discovery values win, catalog fills gaps.
+ * Unknown models return no limits rather than fabricated defaults.
+ */
+export function modelLimitsForModel(
+  model: string | undefined,
+  discovered?: Pick<ModelInfo, 'context_window_tokens' | 'max_output_tokens'> | null,
+  catalog?: readonly ModelCatalogModel[],
+): ModelLimits {
+  const entry = modelCatalogEntryForModel(model, catalog)
+  const contextWindow = positiveTokenLimit(discovered?.context_window_tokens) ?? positiveTokenLimit(entry?.context_window_tokens)
+  const maxTokens = positiveTokenLimit(discovered?.max_output_tokens) ?? positiveTokenLimit(entry?.max_output_tokens)
+  return {
+    ...(contextWindow !== undefined ? { context_window_tokens: contextWindow } : {}),
+    ...(maxTokens !== undefined ? { max_tokens: maxTokens } : {}),
+  }
+}
+
+/**
+ * Backfill missing limits on profiles once catalog limits are available.
+ * `processed` is keyed by profile id/model so explicit values and intentional
+ * user clears are not overwritten on later renders.
+ */
+export function fillModelProfileLimitsFromCatalog(
+  profiles: ModelProfileSettings[],
+  catalog: readonly ModelCatalogModel[] | undefined,
+  processed: Set<string>,
+): { profiles: ModelProfileSettings[]; changed: boolean } {
+  let changed = false
+  const next = profiles.map((profile) => {
+    const model = profile.model?.trim() ?? ''
+    if (!model) return profile
+    const key = `${modelProfileID(profile)}\u0000${model}`
+    if (processed.has(key)) return profile
+    const limits = modelLimitsForModel(model, undefined, catalog)
+    if (limits.context_window_tokens === undefined && limits.max_tokens === undefined) return profile
+    processed.add(key)
+    const patch: ModelLimits = {}
+    if (limits.max_tokens !== undefined && profile.max_tokens == null) patch.max_tokens = limits.max_tokens
+    if (limits.context_window_tokens !== undefined && profile.context_window_tokens == null) patch.context_window_tokens = limits.context_window_tokens
+    if (patch.context_window_tokens === undefined && patch.max_tokens === undefined) return profile
+    changed = true
+    return { ...profile, ...patch }
+  })
+  return { profiles: changed ? next : profiles, changed }
+}
+
+function positiveTokenLimit(value: number | undefined): number | undefined {
+  return value !== undefined && Number.isFinite(value) && value > 0 ? Math.trunc(value) : undefined
 }
 
 export function modelProfileID(profile?: ModelProfileSettings): string {
