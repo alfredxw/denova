@@ -8,6 +8,8 @@ import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectVa
 import { SpeechPlayback } from '@/features/speech/SpeechPlayback'
 import { speechConfigError, speechPlayer } from '@/features/speech/player'
 import { ApiKeyInput } from './ApiKeyInput'
+import { speechModelDiscoveryFilter } from './bailian-model-discovery'
+import { ProviderModelDiscoveryInput } from './ProviderModelDiscoveryInput'
 import type { SpeechProvider, SpeechSettings } from './types'
 
 export const EMPTY_SPEECH_SETTINGS: SpeechSettings = { provider: '', endpoint: '', api_key: '', model: '', voice: '' }
@@ -57,7 +59,19 @@ export function SpeechSettingsEditor({ value, onChange, visible }: { value: Spee
       )}
       <Field><FieldLabel>{t('speech.apiKey')}</FieldLabel><ApiKeyInput label={t('speech.apiKey')} value={value.api_key ?? ''} placeholder={t(provider === 'bailian' ? 'speech.keyRequired' : 'speech.keyOptional')} onChange={text => changeText('api_key', text)} /></Field>
       <div className="grid gap-4 sm:grid-cols-2">
-        <Field><FieldLabel htmlFor={`${id}-model`}>{t('speech.model')}</FieldLabel><Input id={`${id}-model`} value={value.model} placeholder={provider === 'bailian' ? 'qwen-audio-3.0-tts-plus' : 'tts-1'} onChange={event => changeText('model', event.target.value)} /></Field>
+        <Field>
+          <FieldLabel htmlFor={`${id}-model`}>{t('speech.model')}</FieldLabel>
+          <ProviderModelDiscoveryInput
+            id={`${id}-model`}
+            value={value.model}
+            placeholder={provider === 'bailian' ? 'qwen-audio-3.0-tts-plus' : 'tts-1'}
+            onChange={model => changeText('model', model)}
+            enabled={provider === 'bailian'}
+            baseURL={value.base_url?.trim() || ''}
+            apiKey={value.api_key}
+            filter={speechModelDiscoveryFilter}
+          />
+        </Field>
         <Field><FieldLabel htmlFor={`${id}-voice`}>{t('speech.voice')}</FieldLabel><Input id={`${id}-voice`} value={value.voice} placeholder={provider === 'bailian' ? 'longanhuan_v3.6' : 'alloy'} onChange={event => changeText('voice', event.target.value)} /></Field>
       </div>
       <FieldDescription>{t('speech.voiceHelp')}</FieldDescription>

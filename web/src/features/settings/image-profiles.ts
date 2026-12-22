@@ -44,7 +44,7 @@ const ENDPOINT_DEFAULTS: Record<ImageAPIProvider, ImageAPIEndpointSettings> = {
   volcengine: { provider: 'volcengine', protocol: 'ark-images', base_url: 'https://ark.cn-beijing.volces.com/api/v3' },
   google: { provider: 'google', protocol: 'gemini-images', base_url: 'https://generativelanguage.googleapis.com/v1' },
   custom: { provider: 'custom', protocol: 'openai-images' },
-  bailian: { provider: 'bailian', protocol: 'bailian-openai-images', base_url: 'https://token-plan.cn-beijing.maas.aliyuncs.com' },
+  bailian: { provider: 'bailian', protocol: 'bailian-multimodal-images', base_url: 'https://token-plan.cn-beijing.maas.aliyuncs.com' },
 }
 
 const PROFILE_DEFAULTS: Record<ImageAPIProvider, ImageAPIProfileSettings> = {

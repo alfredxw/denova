@@ -6,6 +6,10 @@ import (
 )
 
 func TestBailianImageProviderDefaultsAndBothProtocols(t *testing.T) {
+	defaults, ok := imageDefaultsForProvider(ImageProviderBailian)
+	if !ok || defaults.Protocol != ImageProtocolBailianMultimodal {
+		t.Fatalf("Bailian provider defaults = %#v, ok = %v", defaults, ok)
+	}
 	t.Run("qwen route accepts compatible suffix", func(t *testing.T) {
 		cfg := &Config{
 			ImageAPIEndpoints: []ImageAPIEndpointSettings{{
@@ -53,8 +57,8 @@ func TestBailianImageProviderUsesProviderDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if resolved.Protocol != ImageProtocolBailianOpenAI || resolved.BaseURL != DefaultBailianBaseURL ||
-		resolved.Model != "qwen-image-3.0-pro" {
+	if resolved.Protocol != ImageProtocolBailianMultimodal || resolved.BaseURL != DefaultBailianBaseURL ||
+		resolved.Model != "wan2.7-image-pro" {
 		t.Fatalf("resolved default profile = %#v", resolved)
 	}
 }

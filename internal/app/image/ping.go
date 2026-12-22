@@ -82,8 +82,8 @@ func (service *Service) Ping(ctx context.Context, endpoint config.ImageAPIEndpoi
 		Prompt:    "A plain white square on a plain white background.",
 		N:         1,
 	}
-	if resolved.Protocol == config.ImageProtocolBailianMultimodal && (resolved.Size == "" || strings.EqualFold(resolved.Size, "auto")) {
-		generateRequest.Size = "1024x1024"
+	if isBailianImageProtocol(resolved.Protocol) && (resolved.Size == "" || strings.EqualFold(resolved.Size, "auto")) {
+		generateRequest.Size = "1024*1024"
 	}
 	started := time.Now()
 	_, err = imagegen.NewService().Generate(ctx, &validationConfig, generateRequest)
@@ -94,4 +94,8 @@ func (service *Service) Ping(ctx context.Context, endpoint config.ImageAPIEndpoi
 		OK: true, LatencyMS: time.Since(started).Milliseconds(), ProfileID: resolved.ProfileID,
 		Provider: resolved.Provider, BaseURL: resolved.BaseURL, Model: resolved.Model,
 	}, nil
+}
+
+func isBailianImageProtocol(protocol string) bool {
+	return protocol == config.ImageProtocolBailianOpenAI || protocol == config.ImageProtocolBailianMultimodal
 }

@@ -8,6 +8,7 @@ import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectVa
 import { Textarea } from '@/components/ui/textarea'
 import { cn } from '@/lib/utils'
 import { ApiKeyInput } from './ApiKeyInput'
+import { imageModelDiscoveryFilter } from './bailian-model-discovery'
 import { ComfyUIWorkflowBrowser } from './ComfyUIWorkflowBrowser'
 import { ImageProfilePingButton } from './ImageProfilePingButton'
 import {
@@ -25,6 +26,7 @@ import {
   type ImageAPIProvider,
 } from './image-profiles'
 import { nextProfileIDAfterRemoval } from './profile-list'
+import { ProviderModelDiscoveryInput } from './ProviderModelDiscoveryInput'
 import { SettingsDisclosureCard } from './SettingsDisclosureCard'
 import { IMAGE_ENDPOINT_FIELD_KEYS, type SettingsFieldRequest } from './settings-sections'
 import type { ImageAPIEndpointSettings, ImageAPIProfileSettings } from './types'
@@ -245,7 +247,15 @@ export function ImageAPIProfilesEditor({
                         <div className="grid gap-2 p-2.5 pt-2 md:grid-cols-12">
                           {!usesComfyUI && (
                             <ProfileField label={t('settings.imageApi.profileModelLabel')} className="md:col-span-8">
-                              <Input value={profile.model ?? ''} placeholder={defaults.model || t('settings.imageApi.profileModelPlaceholder')} onChange={(event) => updateModel(index, event.target.value)} />
+                              <ProviderModelDiscoveryInput
+                                value={profile.model ?? ''}
+                                placeholder={defaults.model || t('settings.imageApi.profileModelPlaceholder')}
+                                onChange={(model) => updateModel(index, model)}
+                                enabled={provider === 'bailian'}
+                                baseURL={endpoint.base_url?.trim() || ''}
+                                apiKey={endpoint.api_key}
+                                filter={imageModelDiscoveryFilter}
+                              />
                             </ProfileField>
                           )}
                           <ProfileField label={t('settings.imageApi.profileAliasLabel')} className={usesComfyUI ? 'md:col-span-12' : 'md:col-span-4'}>

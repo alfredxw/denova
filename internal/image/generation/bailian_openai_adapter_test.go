@@ -3,7 +3,6 @@ package generation
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"image"
@@ -35,34 +34,38 @@ func bailianTestInput(t *testing.T) InputImage {
 	return InputImage{Data: bailianTestPNG(t), MIMEType: "image/png"}
 }
 
-func TestBailianOpenAIAdapterGeneratesAndKeepsReferenceImagesOnGenerations(t *testing.T) {
+func TestBailianOpenAIAdapterUsesNativeMultimodalEndpoint(t *testing.T) {
 	pngData := bailianTestPNG(t)
 	var mu sync.Mutex
 	var paths []string
 	var bodies []map[string]any
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/compatible-mode/v1/images/generations" {
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/services/aigc/multimodal-generation/generation":
+			if got := r.Header.Get("Authorization"); got != "Bearer sk-sp-test" {
+				t.Errorf("authorization = %q", got)
+			}
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("decode body: %v", err)
+			}
+			mu.Lock()
+			paths = append(paths, r.URL.Path)
+			bodies = append(bodies, body)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"output": map[string]any{"choices": []map[string]any{{
+					"message": map[string]any{"content": []map[string]any{{"image": server.URL + "/result.png"}}},
+				}}},
+			})
+		case "/result.png":
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(pngData)
+		default:
 			t.Errorf("unexpected path = %q", r.URL.Path)
 			http.NotFound(w, r)
-			return
 		}
-		if got := r.Header.Get("Authorization"); got != "Bearer sk-sp-test" {
-			t.Errorf("authorization = %q", got)
-		}
-		var body map[string]any
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			t.Errorf("decode body: %v", err)
-		}
-		mu.Lock()
-		paths = append(paths, r.URL.Path)
-		bodies = append(bodies, body)
-		mu.Unlock()
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"created": 123,
-			"model":   "qwen-image-3.0-pro",
-			"data":    []map[string]any{{"b64_json": base64.StdEncoding.EncodeToString(pngData)}},
-		})
 	}))
 	defer server.Close()
 
@@ -87,38 +90,46 @@ func TestBailianOpenAIAdapterGeneratesAndKeepsReferenceImagesOnGenerations(t *te
 		t.Fatalf("requests = %d", len(bodies))
 	}
 	body := bodies[0]
-	if body["model"] != "qwen-image-3.0-pro" || body["prompt"] != "a lighthouse" || body["size"] != "1280x720" ||
-		body["response_format"] != "b64_json" || body["negative_prompt"] != "blurry" || body["seed"] != float64(7) ||
-		body["prompt_extend"] != false || body["n"] != float64(2) {
+	if body["model"] != "qwen-image-3.0-pro" {
 		t.Fatalf("request body = %#v", body)
+	}
+	messages := body["input"].(map[string]any)["messages"].([]any)
+	content := messages[0].(map[string]any)["content"].([]any)
+	if len(content) != 1 || content[0].(map[string]any)["text"] != "a lighthouse" {
+		t.Fatalf("content = %#v", content)
+	}
+	parameters := body["parameters"].(map[string]any)
+	if parameters["size"] != "1280*720" || parameters["n"] != float64(2) ||
+		parameters["negative_prompt"] != "blurry" || parameters["seed"] != float64(7) || parameters["prompt_extend"] != false {
+		t.Fatalf("parameters = %#v", parameters)
 	}
 
 	one := bailianTestInput(t)
-	result, err = adapter.Generate(context.Background(), profile, GenerateRequest{Prompt: "edit", N: 1, Images: []InputImage{one}})
-	if err != nil {
+	if _, err := adapter.Generate(context.Background(), profile, GenerateRequest{Prompt: "edit", N: 1, Images: []InputImage{one}}); err != nil {
 		t.Fatal(err)
 	}
-	if len(result.Images) != 1 {
-		t.Fatalf("edit result = %#v", result)
+	oneContent := bodies[1]["input"].(map[string]any)["messages"].([]any)[0].(map[string]any)["content"].([]any)
+	if len(oneContent) != 2 {
+		t.Fatalf("single reference content = %#v", oneContent)
 	}
-	if _, ok := bodies[1]["image"].(string); !ok {
-		t.Fatalf("single image field = %#v", bodies[1]["image"])
+	if image, ok := oneContent[1].(map[string]any)["image"].(string); !ok || !strings.HasPrefix(image, "data:image/png;base64,") {
+		t.Fatalf("single reference image = %#v", oneContent[1])
 	}
 
 	two := bailianTestInput(t)
 	if _, err := adapter.Generate(context.Background(), profile, GenerateRequest{Prompt: "edit", N: 1, Images: []InputImage{one, two}}); err != nil {
 		t.Fatal(err)
 	}
-	images, ok := bodies[2]["image"].([]any)
-	if !ok || len(images) != 2 {
-		t.Fatalf("multiple image field = %#v", bodies[2]["image"])
+	twoContent := bodies[2]["input"].(map[string]any)["messages"].([]any)[0].(map[string]any)["content"].([]any)
+	if len(twoContent) != 3 {
+		t.Fatalf("multiple reference content = %#v", twoContent)
 	}
 	if len(paths) != 3 {
 		t.Fatalf("paths = %#v", paths)
 	}
 	for _, path := range paths {
-		if strings.Contains(path, "/images/edits") {
-			t.Fatalf("Bailian adapter used images/edits: %s", path)
+		if path != "/api/v1/services/aigc/multimodal-generation/generation" {
+			t.Fatalf("legacy Bailian protocol used unexpected path: %s", path)
 		}
 	}
 }
@@ -129,12 +140,14 @@ func TestBailianOpenAIAdapterAcceptsAutoSizeAndDownloadsURL(t *testing.T) {
 	var server *httptest.Server
 	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/compatible-mode/v1/images/generations":
+		case "/api/v1/services/aigc/multimodal-generation/generation":
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 				t.Errorf("decode body: %v", err)
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"data": []map[string]any{{"url": server.URL + "/result.png"}},
+				"output": map[string]any{"choices": []map[string]any{{
+					"message": map[string]any{"content": []map[string]any{{"image": server.URL + "/result.png"}}},
+				}}},
 			})
 		case "/result.png":
 			w.Header().Set("Content-Type", "image/png")
@@ -151,8 +164,8 @@ func TestBailianOpenAIAdapterAcceptsAutoSizeAndDownloadsURL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if body["size"] != "auto" {
-		t.Fatalf("size = %#v", body["size"])
+	if body["parameters"].(map[string]any)["size"] != "auto" {
+		t.Fatalf("size = %#v", body["parameters"])
 	}
 	if len(result.Images) != 1 || result.Images[0].Extension != "png" {
 		t.Fatalf("downloaded result = %#v", result)
@@ -162,21 +175,21 @@ func TestBailianOpenAIAdapterAcceptsAutoSizeAndDownloadsURL(t *testing.T) {
 func TestBailianOpenAIAdapterRejectsUnsupportedInputsAndMapsErrors(t *testing.T) {
 	adapter := NewBailianOpenAIAdapter(nil)
 	profile := config.ResolvedImageAPIProfile{Provider: config.ImageProviderBailian, BaseURL: "https://token-plan.cn-beijing.maas.aliyuncs.com", APIKey: "sk-sp-test", Model: "qwen-image-3.0-pro"}
-	context := context.Background()
-	if _, err := adapter.Generate(context, profile, GenerateRequest{Prompt: "x", N: 7}); !errors.Is(err, ErrImageCountOutOfRange) {
+	ctx := context.Background()
+	if _, err := adapter.Generate(ctx, profile, GenerateRequest{Prompt: "x", N: 7}); !errors.Is(err, ErrImageCountOutOfRange) {
 		t.Fatalf("n>6 error = %v", err)
 	}
 	tooMany := []InputImage{{Data: []byte("a")}, {Data: []byte("b")}, {Data: []byte("c")}, {Data: []byte("d")}}
-	if _, err := adapter.Generate(context, profile, GenerateRequest{Prompt: "x", N: 1, Images: tooMany}); !errors.Is(err, ErrUnsupportedImageInput) {
+	if _, err := adapter.Generate(ctx, profile, GenerateRequest{Prompt: "x", N: 1, Images: tooMany}); !errors.Is(err, ErrUnsupportedImageInput) {
 		t.Fatalf("4 images error = %v", err)
 	}
-	if _, err := adapter.Generate(context, profile, GenerateRequest{Prompt: "x", N: 1, Mask: &InputImage{Data: []byte("mask")}}); !errors.Is(err, ErrUnsupportedImageInput) {
+	if _, err := adapter.Generate(ctx, profile, GenerateRequest{Prompt: "x", N: 1, Mask: &InputImage{Data: []byte("mask")}}); !errors.Is(err, ErrUnsupportedImageInput) {
 		t.Fatalf("mask error = %v", err)
 	}
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/compatible-mode/v1/images/generations":
+		case "/api/v1/services/aigc/multimodal-generation/generation":
 			http.Error(w, `{"error":"bad key"}`, http.StatusUnauthorized)
 		default:
 			http.NotFound(w, r)
@@ -184,7 +197,7 @@ func TestBailianOpenAIAdapterRejectsUnsupportedInputsAndMapsErrors(t *testing.T)
 	}))
 	defer server.Close()
 	profile.BaseURL = server.URL
-	if _, err := adapter.Generate(context, profile, GenerateRequest{Prompt: "x", N: 1}); !errors.Is(err, bailian.ErrAuth) {
+	if _, err := adapter.Generate(ctx, profile, GenerateRequest{Prompt: "x", N: 1}); !errors.Is(err, bailian.ErrAuth) {
 		t.Fatalf("401 error = %v", err)
 	}
 }
@@ -194,13 +207,17 @@ func TestBailianOpenAIAdapterPreservesPerImageFailures(t *testing.T) {
 	var server *httptest.Server
 	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/compatible-mode/v1/images/generations":
+		case "/api/v1/services/aigc/multimodal-generation/generation":
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"data": []map[string]any{
-					{"url": server.URL + "/missing.png"},
-					{"b64_json": base64.StdEncoding.EncodeToString(pngData)},
-				},
+				"output": map[string]any{"choices": []map[string]any{{
+					"message": map[string]any{"content": []map[string]any{
+						{"image": server.URL + "/missing.png"},
+						{"image": server.URL + "/ok.png"},
+					}},
+				}}},
 			})
+		case "/ok.png":
+			_, _ = w.Write(pngData)
 		default:
 			http.NotFound(w, r)
 		}
@@ -218,21 +235,27 @@ func TestBailianOpenAIAdapterPreservesPerImageFailures(t *testing.T) {
 	}
 }
 
-func TestBailianServiceRoutesOpenAIProtocolPreservesAutoSizeAndRejectsMask(t *testing.T) {
+func TestBailianServiceRoutesLegacyProtocolToNativeAndRejectsMask(t *testing.T) {
 	pngData := bailianTestPNG(t)
 	var body map[string]any
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/compatible-mode/v1/images/generations" {
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/services/aigc/multimodal-generation/generation":
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("decode body: %v", err)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"output": map[string]any{"choices": []map[string]any{{
+					"message": map[string]any{"content": []map[string]any{{"image": server.URL + "/result.png"}}},
+				}}},
+			})
+		case "/result.png":
+			_, _ = w.Write(pngData)
+		default:
 			t.Errorf("unexpected path = %q", r.URL.Path)
 			http.NotFound(w, r)
-			return
 		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			t.Errorf("decode body: %v", err)
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"data": []map[string]any{{"b64_json": base64.StdEncoding.EncodeToString(pngData)}},
-		})
 	}))
 	defer server.Close()
 
@@ -251,7 +274,7 @@ func TestBailianServiceRoutesOpenAIProtocolPreservesAutoSizeAndRejectsMask(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
-	if body["size"] != "auto" || len(result.Images) != 1 {
+	if body["parameters"].(map[string]any)["size"] != "auto" || len(result.Images) != 1 {
 		t.Fatalf("service request body = %#v result = %#v", body, result)
 	}
 	if _, err := service.Generate(context.Background(), cfg, GenerateRequest{

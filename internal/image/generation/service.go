@@ -30,7 +30,7 @@ func NewService() *Service {
 		config.ImageProtocolArk:               NewArkAdapter(nil),
 		config.ImageProtocolGemini:            NewGeminiAdapter(nil),
 		config.ImageProtocolComfyUI:           NewComfyUIAdapter(nil),
-		config.ImageProtocolBailianOpenAI:     NewBailianOpenAIAdapter(nil),
+		config.ImageProtocolBailianOpenAI:     NewBailianMultimodalAdapter(nil),
 		config.ImageProtocolBailianMultimodal: NewBailianMultimodalAdapter(nil),
 	}}
 }

@@ -44,6 +44,8 @@ type bailianMultimodalContent struct {
 type bailianMultimodalParameters struct {
 	Size             string `json:"size,omitempty"`
 	N                int    `json:"n,omitempty"`
+	NegativePrompt   string `json:"negative_prompt,omitempty"`
+	PromptExtend     *bool  `json:"prompt_extend,omitempty"`
 	ThinkingMode     *bool  `json:"thinking_mode,omitempty"`
 	Watermark        *bool  `json:"watermark,omitempty"`
 	Seed             *int64 `json:"seed,omitempty"`
@@ -85,6 +87,7 @@ func (adapter *BailianMultimodalAdapter) Generate(ctx context.Context, profile c
 	if size == "" {
 		size = strings.TrimSpace(profile.Size)
 	}
+	size = normalizeBailianImageSize(size)
 	content := make([]bailianMultimodalContent, 0, len(request.Images)+1)
 	content = append(content, bailianMultimodalContent{Text: request.Prompt})
 	for _, input := range request.Images {
@@ -92,6 +95,14 @@ func (adapter *BailianMultimodalAdapter) Generate(ctx context.Context, profile c
 			continue
 		}
 		content = append(content, bailianMultimodalContent{Image: imageDataURL(input)})
+	}
+	negativePrompt := strings.TrimSpace(request.NegativePrompt)
+	if negativePrompt == "" {
+		negativePrompt = strings.TrimSpace(profile.NegativePrompt)
+	}
+	promptExtend := request.PromptExtend
+	if promptExtend == nil {
+		promptExtend = profile.PromptExtend
 	}
 	thinkingMode := request.ThinkingMode
 	if thinkingMode == nil {
@@ -118,6 +129,8 @@ func (adapter *BailianMultimodalAdapter) Generate(ctx context.Context, profile c
 		Parameters: bailianMultimodalParameters{
 			Size:             size,
 			N:                n,
+			NegativePrompt:   negativePrompt,
+			PromptExtend:     promptExtend,
 			ThinkingMode:     thinkingMode,
 			Watermark:        watermark,
 			Seed:             seed,
@@ -154,4 +167,35 @@ func (adapter *BailianMultimodalAdapter) Generate(ctx context.Context, profile c
 		outputFormat = images[0].Extension
 	}
 	return bailianResultFromImages(profile, profile.Model, time.Now().Unix(), size, outputFormat, images, failures)
+}
+
+// normalizeBailianImageSize converts the WxH spelling used by the settings UI
+// into the W*H form required by the native DashScope multimodal endpoint.
+func normalizeBailianImageSize(size string) string {
+	size = strings.TrimSpace(size)
+	if size == "" || strings.EqualFold(size, "auto") {
+		return size
+	}
+	parts := strings.FieldsFunc(size, func(r rune) bool { return r == 'x' || r == 'X' })
+	if len(parts) != 2 {
+		return size
+	}
+	width := strings.TrimSpace(parts[0])
+	height := strings.TrimSpace(parts[1])
+	if !isDecimalDigits(width) || !isDecimalDigits(height) {
+		return size
+	}
+	return width + "*" + height
+}
+
+func isDecimalDigits(value string) bool {
+	if value == "" {
+		return false
+	}
+	for _, r := range value {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
 }

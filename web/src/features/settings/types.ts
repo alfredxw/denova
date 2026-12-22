@@ -46,6 +46,12 @@ export interface DecisionProfileSettings {
   model: string
 }
 
+export interface DecisionPingResult {
+  ok: boolean
+  latency_ms: number
+  model: string
+}
+
 export interface Settings {
   decision?: DecisionSettings
   market?: { registry_url?: string; github_token?: string }

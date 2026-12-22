@@ -49,7 +49,7 @@ func imageDefaultsForProvider(provider string) (imageProviderDefaults, bool) {
 	case ImageProviderGoogle:
 		return imageProviderDefaults{Protocol: ImageProtocolGemini, BaseURL: "https://generativelanguage.googleapis.com/v1", Model: "gemini-3.1-flash-image", Resolution: "1K"}, true
 	case ImageProviderBailian:
-		return imageProviderDefaults{Protocol: ImageProtocolBailianOpenAI, BaseURL: DefaultBailianBaseURL, Model: "qwen-image-3.0-pro"}, true
+		return imageProviderDefaults{Protocol: ImageProtocolBailianMultimodal, BaseURL: DefaultBailianBaseURL, Model: "qwen-image-3.0-pro"}, true
 	case ImageProviderCustom:
 		return imageProviderDefaults{Protocol: ImageProtocolOpenAI}, true
 	default:

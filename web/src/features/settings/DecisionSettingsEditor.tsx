@@ -8,7 +8,10 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Switch } from '@/components/ui/switch'
 import { randomUUID } from '@/lib/uuid'
 import { ApiKeyInput } from './ApiKeyInput'
+import { decisionModelDiscoveryFilter, isBailianTokenPlanURL } from './bailian-model-discovery'
 import { bailianSystemOneURL, DEFAULT_DECISION_MODEL } from './decision-template'
+import { DecisionProfilePingButton } from './DecisionProfilePingButton'
+import { ProviderModelDiscoveryInput } from './ProviderModelDiscoveryInput'
 import { SettingsDisclosureCard } from './SettingsDisclosureCard'
 import { DECISION_ENDPOINT_FIELD_KEYS, DECISION_PROFILE_FIELD_KEYS, type SettingsFieldRequest } from './settings-sections'
 import type { DecisionEndpointSettings, DecisionProfileSettings, DecisionSettings } from './types'
@@ -134,6 +137,7 @@ export function DecisionSettingsEditor({ value, onChange, fieldRequest }: {
                 <div className={endpointProfiles.length ? 'ml-1 flex flex-col gap-1.5 border-l border-[var(--nova-border)] pl-2.5' : undefined}>
                   {endpointProfiles.map((profile, profileIndex) => {
                     const profileID = `${id}-${profile.id}`
+                    const discoveryEnabled = isBailianTokenPlanURL(endpoint.endpoint)
                     return (
                       <SettingsDisclosureCard key={profile.id} level="model"
                         badge={profile.id === value.default_profile_id ? t('settings.model.defaultProfileName') : t('settings.decision.profileName', { index: profileIndex + 1 })}
@@ -153,12 +157,24 @@ export function DecisionSettingsEditor({ value, onChange, fieldRequest }: {
                         <div className="grid gap-3 p-2.5 md:grid-cols-2">
                           <Field>
                             <FieldLabel htmlFor={`${profileID}-model`}>{t('settings.decision.model')}</FieldLabel>
-                            <Input id={`${profileID}-model`} value={profile.model} placeholder={t('settings.decision.defaultModel')} onChange={event => updateProfile(profile.id, { model: event.target.value })} />
+                            <ProviderModelDiscoveryInput
+                              id={`${profileID}-model`}
+                              value={profile.model}
+                              placeholder={t('settings.decision.defaultModel')}
+                              onChange={model => updateProfile(profile.id, { model })}
+                              enabled={discoveryEnabled}
+                              baseURL={endpoint.endpoint}
+                              apiKey={endpoint.api_key}
+                              filter={decisionModelDiscoveryFilter}
+                            />
                           </Field>
                           <Field>
                             <FieldLabel htmlFor={`${profileID}-name`}>{t('settings.model.profileAliasLabel')}</FieldLabel>
                             <Input id={`${profileID}-name`} value={profile.name} placeholder={t('settings.model.profileAliasPlaceholder')} onChange={event => updateProfile(profile.id, { name: event.target.value })} />
                           </Field>
+                        </div>
+                        <div className="border-t border-[var(--nova-border-soft)] px-2.5 py-2">
+                          <DecisionProfilePingButton endpoint={endpoint} profile={profile} />
                         </div>
                       </SettingsDisclosureCard>
                     )

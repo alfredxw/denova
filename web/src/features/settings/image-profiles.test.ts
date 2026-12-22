@@ -65,7 +65,7 @@ describe('Bailian image profiles', () => {
   it('defaults the endpoint to Token Plan and the Qwen image protocol', () => {
     expect(newImageAPIEndpoint('bailian')).toEqual({
       provider: 'bailian',
-      protocol: 'bailian-openai-images',
+      protocol: 'bailian-multimodal-images',
       base_url: 'https://token-plan.cn-beijing.maas.aliyuncs.com',
     })
     expect(imageAPIEndpointDefaults('bailian')).toEqual(newImageAPIEndpoint('bailian'))

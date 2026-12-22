@@ -52,14 +52,15 @@ func TestBailianMultimodalAdapterBuildsRequestAndDownloadsAllImages(t *testing.T
 	thinking := false
 	watermark := true
 	sequential := false
+	extend := false
 	adapter := NewBailianMultimodalAdapter(server.Client())
 	profile := config.ResolvedImageAPIProfile{
 		ProfileID: "wan", Provider: config.ImageProviderBailian,
 		Protocol: config.ImageProtocolBailianMultimodal, BaseURL: server.URL, APIKey: "sk-sp-test", Model: "wan2.7-image-pro",
 	}
 	result, err := adapter.Generate(context.Background(), profile, GenerateRequest{
-		Prompt: "a city", N: 2, Size: "1024x1024", Images: []InputImage{bailianTestInput(t)},
-		Seed: &seed, ThinkingMode: &thinking, Watermark: &watermark, EnableSequential: &sequential,
+		Prompt: "a city", N: 2, Size: "1024x1024", NegativePrompt: "blurry", Images: []InputImage{bailianTestInput(t)},
+		Seed: &seed, PromptExtend: &extend, ThinkingMode: &thinking, Watermark: &watermark, EnableSequential: &sequential,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -95,7 +96,8 @@ func TestBailianMultimodalAdapterBuildsRequestAndDownloadsAllImages(t *testing.T
 		t.Fatalf("image item included empty text: %#v", imageItem)
 	}
 	parameters := body["parameters"].(map[string]any)
-	if parameters["size"] != "1024x1024" || parameters["n"] != float64(2) || parameters["seed"] != float64(11) ||
+	if parameters["size"] != "1024*1024" || parameters["n"] != float64(2) || parameters["seed"] != float64(11) ||
+		parameters["negative_prompt"] != "blurry" || parameters["prompt_extend"] != false ||
 		parameters["thinking_mode"] != false || parameters["watermark"] != true || parameters["enable_sequential"] != false {
 		t.Fatalf("parameters = %#v", parameters)
 	}
@@ -124,8 +126,12 @@ func TestBailianMultimodalAdapterOmitsEmptyImageItemsAndUnsetParameters(t *testi
 	}))
 	defer server.Close()
 
+	extend := false
 	adapter := NewBailianMultimodalAdapter(server.Client())
-	profile := config.ResolvedImageAPIProfile{Provider: config.ImageProviderBailian, BaseURL: server.URL, APIKey: "sk-sp-test", Model: "wan2.7-image-pro"}
+	profile := config.ResolvedImageAPIProfile{
+		Provider: config.ImageProviderBailian, BaseURL: server.URL, APIKey: "sk-sp-test", Model: "wan2.7-image-pro",
+		NegativePrompt: "profile negative", PromptExtend: &extend,
+	}
 	if _, err := adapter.Generate(context.Background(), profile, GenerateRequest{
 		Prompt: "plain", N: 1, Images: []InputImage{{Data: nil, MIMEType: "image/png"}},
 	}); err != nil {
@@ -145,6 +151,9 @@ func TestBailianMultimodalAdapterOmitsEmptyImageItemsAndUnsetParameters(t *testi
 	}
 	if parameters["n"] != float64(1) {
 		t.Fatalf("n = %#v", parameters["n"])
+	}
+	if parameters["negative_prompt"] != "profile negative" || parameters["prompt_extend"] != false {
+		t.Fatalf("profile fallback parameters = %#v", parameters)
 	}
 }
 
