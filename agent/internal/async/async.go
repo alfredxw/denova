@@ -65,6 +65,11 @@ func WaitContext(ctx context.Context, duration time.Duration) error {
 
 type idleActivityContextKey struct{}
 
+type idleActivityState struct {
+	touch    func()
+	duration time.Duration
+}
+
 // StartIdleTimeout creates a resettable no-output deadline and joins its single
 // recovered watcher when stop is called.
 func StartIdleTimeout(parent context.Context, duration time.Duration) (context.Context, func(), func()) {
@@ -79,7 +84,7 @@ func StartIdleTimeout(parent context.Context, duration time.Duration) (context.C
 		default:
 		}
 	}
-	ctx = context.WithValue(ctx, idleActivityContextKey{}, touch)
+	ctx = context.WithValue(ctx, idleActivityContextKey{}, idleActivityState{touch: touch, duration: duration})
 	SafeGo(func() {
 		defer finish()
 		timer := time.NewTimer(duration)
@@ -118,8 +123,18 @@ func IdleActivityFromContext(ctx context.Context) func() {
 	if ctx == nil {
 		return nil
 	}
-	activity, _ := ctx.Value(idleActivityContextKey{}).(func())
-	return activity
+	state, _ := ctx.Value(idleActivityContextKey{}).(idleActivityState)
+	return state.touch
+}
+
+// IdleTimeoutFromContext returns the active Run-level idle timeout bound to ctx,
+// or zero when unlimited.
+func IdleTimeoutFromContext(ctx context.Context) time.Duration {
+	if ctx == nil {
+		return 0
+	}
+	state, _ := ctx.Value(idleActivityContextKey{}).(idleActivityState)
+	return state.duration
 }
 
 func TouchIdleActivity(ctx context.Context) {

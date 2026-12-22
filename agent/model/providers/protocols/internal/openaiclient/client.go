@@ -17,11 +17,17 @@ import (
 
 // Options returns deterministic client options with explicit headers applied last.
 func Options(config providers.ModelConfig) []option.RequestOption {
+	return OptionsWithHTTPClient(config, llmhttp.Client(config.HTTPClient))
+}
+
+// OptionsWithHTTPClient builds OpenAI SDK options using a pre-wrapped HTTP
+// client (for example, layering SSE heartbeat filtering above llmhttp).
+func OptionsWithHTTPClient(config providers.ModelConfig, client *http.Client) []option.RequestOption {
 	result := []option.RequestOption{option.WithAPIKey(config.APIKey), option.WithMaxRetries(0)}
 	if config.BaseURL != "" {
 		result = append(result, option.WithBaseURL(config.BaseURL))
 	}
-	result = append(result, option.WithHTTPClient(llmhttp.Client(config.HTTPClient)))
+	result = append(result, option.WithHTTPClient(client))
 	for _, name := range llmhttp.SortedKeys(config.Headers) {
 		result = append(result, option.WithHeader(name, config.Headers[name]))
 	}

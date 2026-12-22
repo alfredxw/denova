@@ -142,7 +142,6 @@ func (*Adapter) New(_ context.Context, config providers.ModelConfig) (agentmodel
 	if err != nil {
 		return nil, err
 	}
-	cloned.HTTPClient = wrapSSEHeartbeatClient(cloned.HTTPClient)
 	extraFields := maps.Clone(compat.ExtraBody)
 	if extraFields == nil {
 		extraFields = map[string]any{}
@@ -150,8 +149,11 @@ func (*Adapter) New(_ context.Context, config providers.ModelConfig) (agentmodel
 	if compat.RequestReasoningSplit {
 		extraFields["reasoning_split"] = true
 	}
+	// Layer SSE heartbeat filtering above llmhttp so raw provider heartbeats
+	// reset stream/run idle liveness before comments and ping frames are stripped.
+	httpClient := wrapSSEHeartbeatClient(llmhttp.Client(cloned.HTTPClient))
 	return &ChatModel{
-		client: sdk.NewClient(openaiclient.Options(cloned)...), config: cloned,
+		client: sdk.NewClient(openaiclient.OptionsWithHTTPClient(cloned, httpClient)...), config: cloned,
 		compatibility: compat, extraFields: extraFields, options: &agentmodel.Options{},
 	}, nil
 }

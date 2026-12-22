@@ -302,6 +302,7 @@ func (agent *modelToolLoop) callModelWithRetry(
 			return res, nil
 		},
 		func(attempt int, res agentretry.ModelAttemptResult, decision agentretry.RetryDecision) error {
+			observer.touch()
 			if !current.Streaming && !deferFinal && res.Message != nil {
 				if err := emitPreview(res.Message); err != nil {
 					return err

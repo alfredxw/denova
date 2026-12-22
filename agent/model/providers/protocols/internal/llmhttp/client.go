@@ -19,8 +19,10 @@ import (
 	agentschema "github.com/alfredxw/denova/agent/schema"
 )
 
-// Client preserves caller transport settings without mutating its client and
-// checks serialized bodies against known official endpoint byte limits.
+// Client preserves caller transport settings without mutating its client,
+// applies hardened transport liveness defaults when no custom Transport is
+// configured, enforces per-attempt header/stream-idle deadlines, and checks
+// serialized bodies against known official endpoint byte limits.
 func Client(configured *http.Client) *http.Client {
 	client := &http.Client{}
 	if configured != nil {
@@ -28,9 +30,11 @@ func Client(configured *http.Client) *http.Client {
 	}
 	transport := client.Transport
 	if transport == nil {
-		transport = http.DefaultTransport
+		transport = sharedDefaultTransport()
 	}
-	client.Transport = requestLimitTransport{next: transport}
+	client.Transport = requestLimitTransport{
+		next: newLivenessTransport(transport, DefaultResponseHeaderTimeout, DefaultStreamIdleTimeout),
+	}
 	return client
 }
 
