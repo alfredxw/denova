@@ -224,6 +224,7 @@ func providerPresets() ([]providers.ProviderPreset, error) {
 		{"lm-studio", "LM Studio", "http://127.0.0.1:1234/v1"},
 		{"litellm", "LiteLLM", "http://127.0.0.1:4000/v1"},
 		{"vllm", "vLLM", "http://127.0.0.1:8000/v1"},
+		{"rapid-mlx", "Rapid-MLX", "http://127.0.0.1:8000/v1"},
 	} {
 		presets = append(presets, providers.ProviderPreset{
 			ID: spec.id, Name: spec.name, DefaultProtocol: providers.ProtocolOpenAIChatCompletions,
