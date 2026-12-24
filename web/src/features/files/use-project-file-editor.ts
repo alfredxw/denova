@@ -1,121 +1,187 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useEditorDraftPersistence, type EditorDraftAdapter } from '@/components/Editor/useEditorDraftPersistence'
 import type { AutosaveStatus } from '@/components/forms/autosave-status'
-import { registerDirtyDraftGuard, useAutoSave } from '@/hooks/useAutoSave'
+import { WorkspaceFileRevisionConflictError } from '@/hooks/useAutoSave'
+import { APIError } from '@/lib/api-client'
 import { readProjectFile, saveProjectFile, type ProjectFileDocument } from '@/lib/api-client/project-files'
-import { rebaseText, rebaseTextWithRecovery } from '@/lib/three-way-rebase'
+import { MISSING_WORKSPACE_REVISION } from '@/lib/api-client/workspace'
 
-interface ProjectFileDraft { id: string; content: string; updated_at?: string }
-
-/** Serializes edits, CAS conflicts, and external rebases for one selected project file. */
+/** Serializes edits, CAS conflicts, and external rebases for one selected project file via the shared conflict state machine. */
 export function useProjectFileEditor({ projectId, selectedPath, autoSaveEnabled, autoSaveDelayMs, onSaved }: {
-  projectId: string; selectedPath: string | null; autoSaveEnabled: boolean; autoSaveDelayMs: number; onSaved?: (path: string) => void | Promise<void>
+  projectId: string
+  selectedPath: string | null
+  autoSaveEnabled: boolean
+  autoSaveDelayMs: number
+  onSaved?: (path: string) => void | Promise<void>
 }) {
   const [document, setDocument] = useState<ProjectFileDocument | null>(null)
-  const [draft, setDraft] = useState('')
+  const [draft, setDraftState] = useState('')
+  const [externalSyncVersion, setExternalSyncVersion] = useState(0)
   const [loading, setLoading] = useState(false)
-  const [error, setError] = useState<string | null>(null)
+  const [loadError, setLoadError] = useState<string | null>(null)
+
   const readVersionRef = useRef(0)
+  const draftRef = useRef('')
+  const listenersRef = useRef(new Set<() => void>())
+  const selectedPathRef = useRef(selectedPath)
+  selectedPathRef.current = selectedPath
+  const onSavedRef = useRef(onSaved)
+  onSavedRef.current = onSaved
 
-  const dirty = Boolean(document?.kind === 'text' && draft !== (document.content ?? ''))
   const editableText = document?.kind === 'text' && document.editable ? document : null
-  const autosaveDraft = useMemo<ProjectFileDraft | null>(() => (editableText ? { id: editableText.path, content: draft, updated_at: editableText.revision } : null), [editableText, draft])
-  const baselineDraft = useMemo<ProjectFileDraft | null>(() => (editableText ? { id: editableText.path, content: editableText.content ?? '', updated_at: editableText.revision } : null), [editableText])
+  const editableTextRef = useRef(editableText)
+  editableTextRef.current = editableText
 
-  const autosave = useAutoSave<ProjectFileDraft>({
-    draft: autosaveDraft, baseline: baselineDraft, active: Boolean(autoSaveEnabled && autosaveDraft && dirty && !loading),
-    scopeKey: `${projectId}\u0000${selectedPath || ''}`, delayMs: autoSaveDelayMs,
-    baselineFromSaved: (saved) => saved, signature: (v) => v.content ?? '',
-    save: async (path, payload, baseRev) => ({ ...payload, updated_at: (await saveProjectFile(projectId, path, payload.content, baseRev || '')).revision }),
-    rebase: {
-      kind: 'text', resource: 'project_file', scope: projectId,
-      loadLatest: async (submitted) => {
-        const latest = await readProjectFile(projectId, submitted.id)
-        return latest.kind === 'text' && latest.editable ? { value: { ...submitted, content: latest.content ?? '', updated_at: latest.revision }, revision: latest.revision } : null
-      },
-    },
-    onSaved: (saved, _mode, submitted) => {
-      setDocument((cur) => (cur?.path === saved.id ? { ...cur, content: saved.content, revision: saved.updated_at || cur.revision } : cur))
-      setDraft((cur) => (cur === submitted.content ? saved.content : rebaseText(submitted.content, cur, saved.content)))
-      setError(null)
-      void onSaved?.(saved.id)
-    },
-    onAutoSaveError: (cause) => console.error('[features/files/use-project-file-editor.ts] autosave failed', { projectId, path: selectedPath, cause }),
+  const draftAdapter = useMemo<EditorDraftAdapter>(() => ({
+    isAvailable: () => editableTextRef.current !== null,
+    readText: () => draftRef.current,
+    subscribe: (onUpdate) => { listenersRef.current.add(onUpdate); return () => listenersRef.current.delete(onUpdate) },
+  }), [])
+
+  const applyExternalContent = useCallback((_fileName: string | null, nextContent: string) => {
+    draftRef.current = nextContent
+    setDraftState(nextContent)
+    setExternalSyncVersion((v) => v + 1)
+  }, [])
+
+  const setDraft = useCallback((next: string) => {
+    if (next === draftRef.current) return
+    draftRef.current = next
+    setDraftState(next)
+    listenersRef.current.forEach((fn) => fn())
+  }, [])
+
+  const onSave = useCallback(async (path: string, content: string, baseRevision: string) => {
+    try {
+      const res = await saveProjectFile(projectId, path, content, baseRevision)
+      setDocument((cur) => (cur?.path === path && cur.kind === 'text' ? { ...cur, content, revision: res.revision || cur.revision } : cur))
+      void onSavedRef.current?.(path)
+      return res
+    } catch (cause) {
+      if (cause instanceof APIError && cause.code === 'revision_conflict') {
+        const latest = await readProjectFile(projectId, path)
+        if (latest.project_id !== projectId || latest.kind !== 'text') throw cause
+        if (selectedPathRef.current === path) setDocument(latest)
+        throw new WorkspaceFileRevisionConflictError(cause, {
+          workspace: projectId,
+          content: latest.content ?? '',
+          revision: latest.revision || '',
+        })
+      }
+      throw cause
+    }
+  }, [projectId])
+
+  const persistence = useEditorDraftPersistence({
+    workspace: projectId,
+    fileName: editableText?.path ?? null,
+    content: editableText?.content ?? '',
+    revision: editableText?.revision ?? '',
+    editor: draftAdapter,
+    onSave,
+    autoSaveEnabled: Boolean(autoSaveEnabled && editableText),
+    autoSaveDelayMs,
+    applyExternalContent,
   })
-
-  const stateRef = useRef({ document, draft, dirty, status: autosave.status, autoSaveEnabled })
-  stateRef.current = { document, draft, dirty, status: autosave.status, autoSaveEnabled }
-  const applyDocument = (next: ProjectFileDocument | null, nextDraft = next?.content ?? '') => { setDocument(next); setDraft(nextDraft); setError(null) }
 
   useEffect(() => {
     const version = ++readVersionRef.current
-    if (!selectedPath) { applyDocument(null, ''); setLoading(false); return }
-    setLoading(true); applyDocument(null, '')
+    if (!selectedPath) {
+      setDocument(null)
+      draftRef.current = ''
+      setDraftState('')
+      setLoadError(null)
+      setLoading(false)
+      return
+    }
+    setLoading(true)
+    setDocument(null)
+    draftRef.current = ''
+    setDraftState('')
+    setLoadError(null)
     void readProjectFile(projectId, selectedPath)
-      .then((next) => { if (readVersionRef.current === version) applyDocument(next) })
-      .catch((cause) => { if (readVersionRef.current === version) setError(cause instanceof Error ? cause.message : String(cause)) })
-      .finally(() => { if (readVersionRef.current === version) setLoading(false) })
+      .then((next) => {
+        if (readVersionRef.current !== version) return
+        const nextText = next.kind === 'text' ? (next.content ?? '') : ''
+        draftRef.current = nextText
+        setDraftState(nextText)
+        setExternalSyncVersion((v) => v + 1)
+        setDocument(next)
+        setLoadError(null)
+      })
+      .catch((cause) => {
+        if (readVersionRef.current === version) setLoadError(cause instanceof Error ? cause.message : String(cause))
+      })
+      .finally(() => {
+        if (readVersionRef.current === version) setLoading(false)
+      })
   }, [projectId, selectedPath])
 
   const reload = useCallback(async () => {
     if (!selectedPath) return
-    const current = stateRef.current.document, version = ++readVersionRef.current
+    const version = ++readVersionRef.current
     try {
       const latest = await readProjectFile(projectId, selectedPath)
       if (readVersionRef.current !== version) return
-      if (!current || current.path !== selectedPath || latest.kind !== 'text' || current.kind !== 'text') { applyDocument(latest); return }
-      if (latest.revision === current.revision) return
-      const merged = await rebaseTextWithRecovery({
-        resource: 'project_file', scope: projectId, id: selectedPath,
-        baseline: { revision: current.revision, value: current.content ?? '' },
-        local: { revision: current.revision, value: stateRef.current.draft },
-        external: { revision: latest.revision, value: latest.content ?? '' },
+      setLoadError(null)
+      if (latest.kind !== 'text' || !latest.editable) {
+        const nextText = latest.kind === 'text' ? (latest.content ?? '') : ''
+        draftRef.current = nextText
+        setDraftState(nextText)
+        setExternalSyncVersion((v) => v + 1)
+      }
+      setDocument((cur) => {
+        if (cur && cur.path === latest.path && cur.kind === latest.kind && cur.revision === latest.revision && cur.content === latest.content && cur.editable === latest.editable) {
+          return cur
+        }
+        return latest
       })
-      if (readVersionRef.current === version) applyDocument(latest, merged)
     } catch (cause) {
-      if (readVersionRef.current === version) setError(cause instanceof Error ? cause.message : String(cause))
+      if (readVersionRef.current !== version) return
+      if (cause instanceof APIError && cause.status === 404) {
+        setDocument((cur) => (cur && cur.path === selectedPath ? { ...cur, revision: MISSING_WORKSPACE_REVISION } : cur))
+        return
+      }
+      setLoadError(cause instanceof Error ? cause.message : String(cause))
       throw cause
     }
   }, [projectId, selectedPath])
 
   const flush = useCallback(async (force = false) => {
-    const { document: doc, dirty: isDirty, status: saveStatus } = stateRef.current
-    if (!doc || doc.kind !== 'text' || !doc.editable) return true
-    try {
-      if (!isDirty && saveStatus !== 'saving') { autosave.cancelPending(); setError(null); return true }
-      const pending = autosave.flushPending()
-      if (pending) await pending
-      else if (force || isDirty || saveStatus === 'error') await autosave.saveNow('manual')
-      setError(null)
-      return true
-    } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); return false }
-  }, [autosave.cancelPending, autosave.flushPending, autosave.saveNow])
+    if (!editableTextRef.current) return true
+    if (force) return persistence.saveManual()
+    return persistence.flushCurrentDraft()
+  }, [persistence.flushCurrentDraft, persistence.saveManual])
 
-  useEffect(() => {
-    if (!projectId || !selectedPath) return
-    return registerDirtyDraftGuard({
-      workspace: projectId, fileName: selectedPath,
-      hasUnsavedChanges: () => {
-        const { document: doc, dirty: isDirty, status: s } = stateRef.current
-        return Boolean(doc?.kind === 'text' && doc.editable && (isDirty || s === 'saving' || s === 'error'))
-      },
-      quitState: () => {
-        const { document: doc, dirty: isDirty, status: s, autoSaveEnabled } = stateRef.current
-        if (!doc || doc.kind !== 'text' || !doc.editable || (!isDirty && s !== 'saving' && s !== 'error')) return 'clean'
-        return autoSaveEnabled ? 'auto' : 'manual'
-      },
-      flush: () => flush(false),
-      flushOnHide: () => (stateRef.current.autoSaveEnabled ? flush(false) : Promise.resolve(true)),
-      discard: () => {
-        autosave.cancelPending()
-        const cleanContent = stateRef.current.document?.content ?? ''
-        stateRef.current.draft = cleanContent
-        stateRef.current.dirty = false
-        setDraft(cleanContent)
-        setError(null)
-      },
-    })
-  }, [autosave.cancelPending, flush, projectId, selectedPath])
+  const retry = useCallback(() => persistence.saveManual(), [persistence.saveManual])
 
-  const status: AutosaveStatus = dirty && autosave.status === 'saved' ? 'pending' : autosave.status
-  return { document, draft, loading, error, dirty, status, autoSaveError: autosave.error, setDraft, flush, retry: autosave.retry, reload }
+  const dirty = Boolean(editableText && (persistence.dirty || persistence.externalConflict || draft !== (editableText.content ?? '')))
+  const status: AutosaveStatus = persistence.externalConflict || document?.revision === MISSING_WORKSPACE_REVISION
+    ? 'blocked'
+    : persistence.saveStatus === 'auto-saving' || persistence.saveStatus === 'manual-saving'
+      ? 'saving'
+      : persistence.saveStatus === 'error'
+        ? 'error'
+        : dirty
+          ? 'pending'
+          : 'saved'
+
+  return {
+    document,
+    draft,
+    loading,
+    error: loadError,
+    dirty,
+    status,
+    autoSaveError: persistence.saveError,
+    externalConflict: persistence.externalConflict,
+    externalConflictSaving: persistence.externalConflictSaving,
+    externalSyncVersion,
+    setDraft,
+    flush,
+    retry,
+    reload,
+    keepLocalVersion: persistence.keepLocalVersion,
+    loadExternalVersion: persistence.loadExternalVersion,
+  }
 }

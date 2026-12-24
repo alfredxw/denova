@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next'
 import { EmptyState } from '@/components/common/EmptyState'
 import { LoadingState } from '@/components/common/LoadingState'
 import { MarkdownViewToggle } from '@/components/common/MarkdownEditPreview'
+import { EditorPersistenceNotices } from '@/components/Editor/EditorSettingsPanel'
 import type { EditorFlushHandler } from '@/components/Editor/useEditorDraftPersistence'
 import { AutosaveStatusIndicator } from '@/components/forms/autosave-status'
 import { AdaptiveSurface } from '@/components/layout/adaptive-surface'
@@ -120,7 +121,7 @@ export function FilesTab({ projectId, workspace, selectedPath, autoSaveEnabled, 
             {isEditableText ? (
               <>
                 <AutosaveStatusIndicator className="nova-files-autosave" status={editor.status} error={editor.autoSaveError} onRetry={editor.retry} showSavedLabel={false} />
-                <Button type="button" variant="ghost" size="icon-sm" disabled={!editor.dirty || editor.status === 'saving'} onClick={() => void editor.flush(true)} aria-label={t('files.editor.save')} className={GHOST_BTN}><Save /></Button>
+                <Button type="button" variant="ghost" size="icon-sm" disabled={!editor.dirty || editor.status === 'saving' || Boolean(editor.externalConflict)} onClick={() => void editor.flush(true)} aria-label={t('files.editor.save')} className={GHOST_BTN}><Save /></Button>
               </>
             ) : editor.document && (
               <span className="hidden shrink-0 rounded border border-[var(--nova-border)] bg-[var(--nova-surface-2)] px-1.5 py-0.5 text-[10px] text-[var(--nova-text-faint)] sm:inline">{t('files.editor.readOnly')}</span>
@@ -132,10 +133,21 @@ export function FilesTab({ projectId, workspace, selectedPath, autoSaveEnabled, 
             </Button>
           </div>
           <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+            {editor.document?.kind === 'text' && (
+              <EditorPersistenceNotices
+                workspace={projectId}
+                fileName={editor.document.path}
+                revision={editor.document.revision}
+                externalConflict={editor.externalConflict}
+                externalConflictSaving={editor.externalConflictSaving}
+                onKeepLocal={editor.keepLocalVersion}
+                onLoadExternal={editor.loadExternalVersion}
+              />
+            )}
             {editor.loading ? <LoadingState label={t('files.editor.loading')} className="h-full min-h-0" />
               : editor.error ? <EmptyState variant="page" icon={FileWarning} title={t('files.editor.loadFailed')} description={editor.error} action={{ label: t('common.retry'), onClick: () => void editor.reload() }} />
               : markdownDoc && markdownPreview ? <ProjectMarkdownPreview projectId={projectId} path={markdownDoc.path} content={editor.draft} onOpenFile={(p) => void selectFile(p)} />
-              : editor.document ? <ProjectSourceEditor key={`${projectId}:${editor.document.path}`} projectId={projectId} document={editor.document} value={editor.draft} wordWrap={editorPreferences.wordWrap} onWordWrapToggle={toggleWordWrap} onChange={editor.setDraft} onSave={() => void editor.flush(true)} />
+              : editor.document ? <ProjectSourceEditor key={`${projectId}:${editor.document.path}`} projectId={projectId} document={editor.document} value={editor.draft} wordWrap={editorPreferences.wordWrap} externalSyncVersion={editor.externalSyncVersion} onWordWrapToggle={toggleWordWrap} onChange={editor.setDraft} onSave={() => void editor.flush(true)} />
               : <EmptyState variant="page" icon={FileCode2} title={t('files.editor.noSelection')} description={t('files.editor.noSelectionDescription')} />}
           </div>
         </main>

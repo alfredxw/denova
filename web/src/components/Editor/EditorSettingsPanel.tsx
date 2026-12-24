@@ -90,7 +90,7 @@ export function EditorPersistenceNotices({ workspace, fileName, revision, extern
         </div>
       )}
       {conflict && (
-        <div role="alert" className={`${bannerCls} flex-wrap items-center`}>
+        <div role="alert" tabIndex={-1} data-editor-conflict-banner="true" className={`${bannerCls} flex-wrap items-center focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--nova-warning)]`}>
           <TriangleAlert className="h-4 w-4 shrink-0 text-[var(--nova-warning)]" />
           <div className="min-w-[180px] flex-1">
             <div className="font-medium text-[var(--nova-text)]">{t('editor.externalConflict.title')}</div>

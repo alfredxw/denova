@@ -10,7 +10,7 @@ import { projectFileAssetURL, type ProjectFileDocument } from '@/lib/api-client/
 import { projectFileLanguage } from './file-language'
 
 export interface ProjectSourceEditorProps {
-  projectId: string; document: ProjectFileDocument; value: string; wordWrap: boolean
+  projectId: string; document: ProjectFileDocument; value: string; wordWrap: boolean; externalSyncVersion?: number
   onWordWrapToggle: () => void; onChange: (value: string) => void; onSave: () => void
 }
 export interface ProjectTextEditorHandle { getValue: () => string; replaceValue: (value: string) => void; revealLine: (line: number) => void; focus: () => void }
@@ -26,7 +26,7 @@ export function ProjectSourceEditor(props: ProjectSourceEditorProps) {
 }
 
 export const ProjectTextEditor = forwardRef<ProjectTextEditorHandle, ProjectTextEditorProps>(function ProjectTextEditor({
-  projectId, document, value, wordWrap, onWordWrapToggle, onChange, onSave, syncExternalValue = true, onQuoteSelection,
+  projectId, document, value, wordWrap, externalSyncVersion, onWordWrapToggle, onChange, onSave, syncExternalValue = true, onQuoteSelection,
 }, forwardedRef) {
   const { t } = useTranslation()
   const editorRef = useRef<editor.IStandaloneCodeEditor | null>(null)
@@ -98,8 +98,17 @@ export const ProjectTextEditor = forwardRef<ProjectTextEditorHandle, ProjectText
     syncAndReveal()
   }, [revealLine, syncCurrentModel, t])
 
+  const lastExternalSyncRef = useRef(externalSyncVersion)
   useEffect(() => () => { disposablesRef.current.forEach((d) => d.dispose()); disposablesRef.current = []; editorRef.current = null }, [])
-  useEffect(() => { if (syncExternalValue) syncCurrentModel() }, [document.revision, syncCurrentModel, syncExternalValue])
+  useEffect(() => {
+    if (externalSyncVersion !== undefined) {
+      if (lastExternalSyncRef.current === externalSyncVersion) return
+      lastExternalSyncRef.current = externalSyncVersion
+      syncCurrentModel()
+      return
+    }
+    if (syncExternalValue) syncCurrentModel()
+  }, [document.revision, externalSyncVersion, syncCurrentModel, syncExternalValue])
 
   return (
     <div className="h-full min-h-0 min-w-0 overflow-hidden" style={{ contain: 'size style' }}>

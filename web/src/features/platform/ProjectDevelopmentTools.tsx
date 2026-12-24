@@ -6,6 +6,7 @@ import { MoreHorizontal } from 'lucide-react'
 import { toast } from 'sonner'
 import { z } from 'zod'
 import { InlineErrorNotice } from '@/components/common/inline-error-notice'
+import { EditorPersistenceNotices } from '@/components/Editor/EditorSettingsPanel'
 import type { EditorFlushHandler } from '@/components/Editor/useEditorDraftPersistence'
 import { AutosaveStatusIndicator } from '@/components/forms/autosave-status'
 import { Badge } from '@/components/ui/badge'
@@ -205,6 +206,17 @@ export function SourceManifestEditor({ source, refreshSignal, onSaved, onOpenFil
   return (
     <div className="flex min-w-0 flex-col gap-4">
       <div className="flex flex-wrap items-center justify-between gap-2"><AutosaveStatusIndicator status={editor.status} error={editor.autoSaveError ? t('platform.sourceSaveFailed') : null} onRetry={() => editor.retry()} /></div>
+      {editor.document && (
+        <EditorPersistenceNotices
+          workspace={source.projectId}
+          fileName={editor.document.path}
+          revision={editor.document.revision}
+          externalConflict={editor.externalConflict}
+          externalConflictSaving={editor.externalConflictSaving}
+          onKeepLocal={editor.keepLocalVersion}
+          onLoadExternal={editor.loadExternalVersion}
+        />
+      )}
       {editor.error && <InlineErrorNotice message={t('platform.sourceSaveFailed')} />}
       {!manifest ? <InlineErrorNotice message={t('platform.sourceInvalid')} /> : (
         <FieldGroup>
