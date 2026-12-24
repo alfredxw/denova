@@ -17,10 +17,18 @@ Denova records major user-visible features, important compatibility or data chan
 #### 中文
 
 - 新增聊天会话分支功能：支持在通用聊天与写作 Agent 中从任意已完成的回复一键创建独立新会话分支，继承截至该回复的对话历史、模型上下文与关联附件/工具产物，并与原会话完全隔离。
+- 简化自动化引擎与存储架构：移除全局工具变更文件锁与收件箱人工确认门槛，修复投递失败导致任务永久卡死无法删除、单个语义触发器失败阻塞同项目其余自动化的问题；升级打开 `v0.9.0` 数据时自动备份并迁移自动化任务、运行记录与收件箱格式。
+- 修复版本管理在达到 100 条自动版本上限后重写历史 Commit SHA-1 与零宽限期松散对象回收导致脏工作区恢复失败、误删最老恢复目标、历史审阅评论失效及并发删毁活跃 Agent 回合检查点的问题；并将全量版本恢复统一为受管集合原子事务恢复（彻底消除恢复时误删 16–64 MiB 资料库素材、>16 MiB 互动故事、`.gitignore` 忽略文件、`node_modules`/`.venv` 及符号链接的问题，补齐中途失败回滚、恢复前草稿冲刷/确认、活跃互动游戏回合并发保护与游戏内存句柄失效，以及主写作视图恢复后的资源管理器与资料库同步，原地兼容 `v0.9.0` 已有版本库，无需迁移）。
+- 加固远程访问与客户端建连链路：修复反向代理场景下伪造 `X-Forwarded-For` 或非本地 `Host` 绕过本地鉴权边界的安全隐患并新增登录频次与并发限流；桌面端开启局域网访问时改为绑定稳定端口并按路由优选真实局域网 IP；前端补充默认请求超时、6 秒首屏快速失败与切网中断重连、扫码令牌失败保留、Captive Portal 非 JSON 响应识别以及中途 `401` 原地重登遮罩（保留未保存草稿）。
+- 修复原生 LLM 流式传输缺少响应头超时、HTTP/2 探活与单次尝试字节空闲超时导致写作、互动游戏、通用对话、子 Agent 与自动化在代理/弱网/上游卡死时永久假活僵死且 5 次自动重试无法触发的问题；同步修正 OpenAI Chat Completions 心跳滤除与活性监测层级顺序，使供应商 SSE 保活帧能正确续期流与运行空闲计时器，并为模型探测与列表接口补充 45 秒后端超时边界。
 
 #### English
 
 - Adds conversation branching in AgentChat and Writing Agent: create an independent branched conversation from any completed assistant reply, inheriting history, model context, and referenced attachments/tool artifacts up to that reply while keeping both threads isolated.
+- Simplifies the Automation engine and storage: removes the global tool-mutation file-lock outbox and inbox confirmation gate, fixing permanently stuck/undeletable failed runs and sibling trigger starvation on semantic-evaluation errors; automatically backs up and migrates `v0.9.0` automation tasks, run records, and inbox data on open.
+- Fixes version history retention rewriting commit SHA-1s and running zero-grace loose-object GC after 100 automatic snapshots—which caused dirty workspace restores to fail or delete the oldest target snapshot, broke stored diff-review references, and dropped in-flight Agent turn checkpoints—and unifies full-workspace and selective restores onto a scoped atomic transactional restore engine (preserving unmanaged >16 MiB lore media/stories, `.gitignore`d files, `node_modules`/`.venv`, and symlinks, adding partial-failure rollback, pre-restore editor draft flushing/confirmation, active interactive-turn conflict guards and store cache invalidation, and post-restore Project Explorer/Lore sync; fully compatible with existing `v0.9.0` repositories in place).
+- Hardens remote access and client connectivity: fixes reverse-proxy local-host auth bypass via spoofed `X-Forwarded-For` or non-local `Host` headers and adds login rate/concurrency limits; binds a stable LAN port on Desktop restarts with route-aware LAN IP selection; adds default frontend request timeouts, 6s cold-start fail-fast with online/resume abort-and-retry, pairing token retention across transient failures, captive-portal non-JSON detection, and an in-place re-authentication dialog on mid-session `401` to preserve unsaved drafts.
+- Fixes Native LLM streaming hanging indefinitely and bypassing the 5-attempt retry policy on stalled headers, half-open TCP/HTTP/2 links, or silent L7 proxies across Writing, Interactive Game, AgentChat, subagents, and Automations: enables hardened TCP keepalive and HTTP/2 PING defaults, adds per-attempt response-header and raw-byte stream idle timeouts that trigger transient retries without canceling the parent run, layers OpenAI Chat Completions SSE heartbeat filtering above raw liveness tracking so provider keepalives refresh stream/run idle timers, and bounds model discovery/ping probes at 45s.
 
 ## [v0.9.0] - 2026-12-07
 

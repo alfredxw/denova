@@ -5,17 +5,24 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"denova/config"
+	agentattachment "denova/internal/agents/attachment"
 	"denova/internal/agents/canonicalstore"
+	agentchat "denova/internal/agents/chat"
+	agentcontext "denova/internal/agents/context"
 	agentexecution "denova/internal/agents/execution"
+	agentrun "denova/internal/agents/run"
 	agentruntime "denova/internal/agents/runtime"
 	"denova/internal/agents/session"
+	"denova/internal/agents/skills"
 	"denova/internal/agents/trajectory"
 	"denova/internal/analytics"
 	activityapp "denova/internal/app/activity"
@@ -45,78 +52,138 @@ import (
 	"denova/internal/terminal"
 	"denova/internal/update"
 	"denova/internal/workspace/filewatch"
+	workspacefs "denova/internal/workspace/fs"
 )
 
-// App 是 API 层使用的应用门面；具体业务由领域应用服务承接。
+// Shared transport contract aliases exposed to internal/api so HTTP packages
+// depend only on App rather than internal runtime engines or stores.
+type (
+	AgentEvent                       = agentrun.Event
+	AgentChatRequest                 = agentchat.ChatRequest
+	AgentAttachmentUpload            = agentattachment.Upload
+	CommandKind                      = agentexecution.CommandKind
+	AgentOperationID                 = agentrun.OperationID
+	AgentCommandID                   = agentrun.CommandID
+	AgentRuntimeStatus               = agentrun.RuntimeStatus
+	AgentRuntimeRecoveryActionKind   = agentexecution.RuntimeRecoveryActionKind
+	AgentRuntimeRecoveryAction       = agentexecution.RuntimeRecoveryAction
+	AgentSessionHistoryEntry         = session.HistoryEntry
+	AgentSessionUserMessageReference = agentcontext.UserReference
+	SkillScope                       = skills.Scope
+	SkillCreateMetadata              = skills.CreateMetadata
+	ProjectRecord                    = projectdomain.Record
+)
+
+const (
+	AgentKindIDE               = agentrun.AgentKindIDE
+	CommandSteer               = agentexecution.CommandSteer
+	CommandFollowUp            = agentexecution.CommandFollowUp
+	CommandNextTurn            = agentexecution.CommandNextTurn
+	CommandSteerQueued         = agentexecution.CommandSteerQueued
+	CommandCancelQueued        = agentexecution.CommandCancelQueued
+	CommandAbort               = agentexecution.CommandAbort
+	CommandSuspend             = agentexecution.CommandSuspend
+	AgentRuntimePhaseIdle      = agentrun.RunPhaseIdle
+	AgentRuntimeRecoveryAttach = agentexecution.RuntimeRecoveryAttach
+	AgentRuntimeRecoveryResume = agentexecution.RuntimeRecoveryResume
+	AgentRuntimeRecoveryAbort  = agentexecution.RuntimeRecoveryAbort
+)
+
+var (
+	ErrNoWorkspace                = appagentruntime.ErrNoWorkspace
+	ErrAgentDataDirRequired       = errors.New("agent runtime data directory is required")
+	ErrNoWorkspaceOpen            = settingsapp.ErrProjectRequired
+	ErrAgentOperationActive       = agentruntime.ErrOperationActive
+	ErrAgentOperationPaused       = agentruntime.ErrOperationPaused
+	ErrWorkspaceTransition        = appagentruntime.ErrWorkspaceTransition
+	ErrAgentContextChanged        = appagentruntime.ErrContextChanged
+	ErrAgentReplayCapacity        = apptask.ErrReplayCapacity
+	ErrAgentRecoveryActionChanged = agentexecution.ErrRecoveryActionChanged
+	ErrInvalidAgentCommand        = agentrun.ErrInvalidCommand
+	ErrInvalidAgentBinding        = agentrun.ErrInvalidBinding
+	ErrStaleAgentOperation        = agentrun.ErrStaleOperation
+	ErrAgentQueueConflict         = agentrun.ErrQueueConflict
+	ErrAgentBusy                  = agentrun.ErrBusy
+	ErrAgentDomainCommitRejected  = agentrun.ErrDomainCommitRejected
+	ErrSkillRevisionConflict      = skills.ErrRevisionConflict
+)
+
+func ValidateAgentCommandID(commandID string) error { return agentrun.ValidateCommandID(commandID) }
+func ValidateAgentRecoveryIdentity(commandID, operationID string) error {
+	return agentrun.ValidateRecoveryIdentity(commandID, strings.TrimSpace(operationID))
+}
+func AgentRuntimeRecoveryActions(status AgentRuntimeStatus) []AgentRuntimeRecoveryAction {
+	return agentexecution.RuntimeRecoveryActions(status)
+}
+
+type registeredWorkspaceTask struct {
+	workspace string
+	lease     *concurrency.Lease
+	stop      func() bool
+	replay    *apptask.ReplayReservation
+}
+
+// App is the application facade consumed by the API layer while domain services
+// own individual feature flows.
 type App struct {
-	cfg       *config.Config
-	analytics *analytics.Service
-
-	workspace                       string
-	bookState                       *book.State
-	bookService                     *book.Service
-	interactive                     *interactive.Store
-	sessionStore                    *session.Store
-	session                         *session.Session
-	executionRuntime                *agentexecution.Runtime
-	agentEngines                    *agentruntime.Engines
-	projectRegistry                 *projectdomain.Registry
-	bookMetaStore                   *book.MetaStore
-	versionService                  *book.VersionService
-	activeInteractiveRun            *interactiveTaskRun
-	workspaceTasks                  map[*apptask.Task]string
-	workspaceTaskLeases             map[*apptask.Task]*concurrency.Lease
-	workspaceTaskStops              map[*apptask.Task]func() bool
-	workspaceTaskReplayReservations map[*apptask.Task]*apptask.ReplayReservation
-	workspaceTransition             bool
-	workspaceTransitionTargets      map[string]struct{}
-	versionSummaryGenerator         versionSummaryGeneratorFunc
-	workspaceFiles                  *filewatch.Service
-	rootScope                       *concurrency.Scope
-	workspaceScopes                 map[string]*concurrency.Scope
-	workspaceScopeSequence          uint64
-	projectScopes                   map[string]*concurrency.Scope
-	projectScopeSequence            uint64
-	projectTransitions              map[string]struct{}
-	workspaceGeneration             uint64
-	closed                          bool
-	closeOnce                       sync.Once
-	updates                         *update.Service
-	updateRestartMu                 sync.Mutex
-	updateWaitID                    string
-	updateRestarting                bool
-	updateRestartError              string
-	updateRestartErrorID            string
-	activeTaskReplay                apptask.ReplayAdmission
-
-	// terminals owns the pty sessions behind the AgentChat terminal tabs. They are decoupled from
-	// the workspace: each session keeps its own cwd, so switching books never kills a running command.
-	terminals *terminal.Manager
-
-	workspaceApp       *workspaceService
-	agentChatApp       *agentchatapp.Service
-	interactiveApp     *InteractiveAppService
-	loreApp            *loreapp.Service
-	trajectoryOutcomes *trajectory.OutcomeStore
-	automationApp      *automationapp.Service
-	activityApp        *activityapp.Service
-	bookApp            *bookapp.Service
-	resourceCatalog    *resourcecatalogapp.Service
-	resourceMarket     *resourceexchange.Market
-	resourceExchange   *resourceexchange.Service
-	settingsApp        *settingsapp.Service
-	modelsApp          *modelsapp.Service
-	imageApp           *imageapp.Service
-	projectBook        *projectbookapp.Service
-	statisticsApp      *statisticsapp.Service
-	projectFiles       *projectfilesapp.Service
-	servicesOnce       sync.Once
-	platform           *platform.Manager
-
-	mu sync.RWMutex
-	// Keep concurrent manual selections ordered across their conversation and
-	// user-default writes, including selections made in different Projects.
-	conversationSelectionMu sync.Mutex
+	cfg                        *config.Config
+	analytics                  *analytics.Service
+	workspace                  string
+	bookState                  *book.State
+	bookService                *book.Service
+	interactive                *interactive.Store
+	sessionStore               *session.Store
+	session                    *session.Session
+	executionRuntime           *agentexecution.Runtime
+	agentEngines               *agentruntime.Engines
+	projectRegistry            *projectdomain.Registry
+	bookMetaStore              *book.MetaStore
+	versionService             *book.VersionService
+	activeInteractiveRun       *interactiveTaskRun
+	workspaceTasks             map[*apptask.Task]registeredWorkspaceTask
+	workspaceTransition        bool
+	workspaceTransitionTargets map[string]struct{}
+	workspaceFiles             *filewatch.Service
+	rootScope                  *concurrency.Scope
+	workspaceScopes            map[string]*concurrency.Scope
+	workspaceScopeSequence     uint64
+	projectScopes              map[string]*concurrency.Scope
+	projectScopeSequence       uint64
+	projectTransitions         map[string]struct{}
+	workspaceGeneration        uint64
+	closed                     bool
+	closeOnce                  sync.Once
+	rootCtx                    context.Context
+	rootCancel                 context.CancelFunc
+	updates                    *update.Service
+	updateRestartMu            sync.Mutex
+	updateWaitID               string
+	updateRestarting           bool
+	updateRestartError         string
+	updateRestartErrorID       string
+	activeTaskReplay           apptask.ReplayAdmission
+	terminals                  *terminal.Manager
+	agentChatApp               *agentchatapp.Service
+	interactiveAdmission       sync.RWMutex
+	interactiveStarts          apptask.StartRegistry
+	loreApp                    *loreapp.Service
+	trajectoryOutcomes         *trajectory.OutcomeStore
+	automationApp              *automationapp.Service
+	activityApp                *activityapp.Service
+	bookApp                    *bookapp.Service
+	resourceCatalog            *resourcecatalogapp.Service
+	resourceMarket             *resourceexchange.Market
+	resourceExchange           *resourceexchange.Service
+	settingsApp                *settingsapp.Service
+	modelsApp                  *modelsapp.Service
+	imageApp                   *imageapp.Service
+	projectBook                *projectbookapp.Service
+	statisticsApp              *statisticsapp.Service
+	projectFiles               *projectfilesapp.Service
+	servicesOnce               sync.Once
+	platform                   *platform.Manager
+	mu                         sync.RWMutex
+	conversationSelectionMu    sync.Mutex
 }
 
 // New creates the application runtime. When neither an explicit nor resumable
@@ -124,13 +191,10 @@ type App struct {
 func New(ctx context.Context, cfg *config.Config) (_ *App, err error) {
 	finishStage := observability.StartStartupStage(ctx, "data_directory_lock")
 	defer func() { finishStage(err) }()
-	dataDir := ""
-	if cfg != nil {
-		dataDir = strings.TrimSpace(cfg.DataDir())
-	}
-	if dataDir == "" {
+	if cfg == nil || strings.TrimSpace(cfg.DataDir()) == "" {
 		return nil, ErrAgentDataDirRequired
 	}
+	dataDir := strings.TrimSpace(cfg.DataDir())
 	if err := portablepath.CheckDirectory(dataDir); err != nil && !os.IsNotExist(err) {
 		return nil, fmt.Errorf("inspect Denova data directory: %w", err)
 	}
@@ -151,11 +215,10 @@ func New(ctx context.Context, cfg *config.Config) (_ *App, err error) {
 	}()
 	finishStage(nil)
 	finishStage = observability.StartStartupStage(ctx, "data_migration")
-	// Inspect only paths used by global initialization. Historical descendants
-	// and unused Project content are checked by their operation boundaries.
-	for _, relative := range []string{"config.toml", "projects.json", "books.json", "agents", "presets", "book_meta", "project-state"} {
-		if err := portablepath.CheckPath(dataDir, relative); err != nil {
-			return nil, fmt.Errorf("inspect startup data path %s: %w", relative, err)
+	// Inspect only paths used by global initialization; unused Project content is checked on demand.
+	for _, rel := range []string{"config.toml", "projects.json", "books.json", "agents", "presets", "book_meta", "project-state"} {
+		if err := portablepath.CheckPath(dataDir, rel); err != nil {
+			return nil, fmt.Errorf("inspect startup data path %s: %w", rel, err)
 		}
 	}
 	if err := config.EnsureAgentProfiles(dataDir); err != nil {
@@ -165,60 +228,55 @@ func New(ctx context.Context, cfg *config.Config) (_ *App, err error) {
 	if err := resourceexchange.Recover(dataDir, registry); err != nil {
 		return nil, fmt.Errorf("recover resource installation: %w", err)
 	}
-	agentsRecord, err := registry.EnsureAgents(config.AgentProfilesRoot(dataDir))
+	agentsRec, err := registry.EnsureAgents(config.AgentProfilesRoot(dataDir))
 	if err != nil {
 		return nil, fmt.Errorf("register Agents Project: %w", err)
 	}
-	agentsLayout, err := registry.EnsureStore(agentsRecord)
+	agentsLayout, err := registry.EnsureStore(agentsRec)
 	if err != nil {
 		return nil, fmt.Errorf("initialize Agents Project Store: %w", err)
 	}
-	trajectoryOutcomes, err := trajectory.NewOutcomeStore(agentsLayout.StoreRoot)
+	outcomes, err := trajectory.NewOutcomeStore(agentsLayout.StoreRoot)
 	if err != nil {
 		return nil, fmt.Errorf("initialize trajectory outcomes: %w", err)
 	}
-	bookMetaStore := book.NewMetaStore(dataDir)
-	registeredProjects, err := registry.List(true)
+	registered, err := registry.List(true)
 	if err != nil {
 		return nil, fmt.Errorf("load registered Projects for metadata migration: %w", err)
 	}
-	if err := migratePortableApprovalSettings(dataDir, registry); err != nil {
-		return nil, fmt.Errorf("migrate Agent approval rules: %w", err)
-	}
-	if rules, changed := portableApprovalRules(registeredProjects, cfg.AgentApprovalRules); changed {
+	if rules, changed := portableApprovalRules(registered, cfg.AgentApprovalRules); changed {
 		cfg.AgentApprovalRules = rules
 	}
-	app := &App{
-		cfg:                cfg,
-		projectRegistry:    registry,
-		bookMetaStore:      bookMetaStore,
-		trajectoryOutcomes: trajectoryOutcomes,
-		workspaceFiles:     filewatch.NewService(),
-		terminals:          terminal.NewManager(terminalConfigFromAppConfig(cfg)),
+	parentCtx := ctx
+	if parentCtx == nil {
+		parentCtx = context.Background()
 	}
-	app.automationApp = automationapp.NewService(automationHost{app: app})
+	rootCtx, rootCancel := context.WithCancel(parentCtx)
+	app := &App{
+		cfg: cfg, projectRegistry: registry, bookMetaStore: book.NewMetaStore(dataDir),
+		trajectoryOutcomes: outcomes, workspaceFiles: filewatch.NewService(),
+		terminals: terminal.NewManager(terminalConfigFromAppConfig(cfg)),
+		rootCtx:   rootCtx, rootCancel: rootCancel,
+	}
+	app.automationApp = automationapp.NewService(automationHost{app})
 	canonicalSessions, err := canonicalstore.New(dataDir, registry)
 	if err != nil {
 		return nil, fmt.Errorf("initialize canonical Agent Session Store: %w", err)
 	}
 	app.platform = platform.New(dataDir, registry)
-	app.platform.ConfigureGitHubToken(func() string {
-		app.mu.RLock()
-		defer app.mu.RUnlock()
-		return app.cfg.Market.GitHubToken
-	})
+	app.platform.ConfigureGitHubToken(func() string { c, _ := app.configCopy(); return c.Market.GitHubToken })
 	finishStage(nil)
 	finishStage = observability.StartStartupStage(ctx, "application_runtime")
-	app.platform.ConfigureAgents(canonicalSessions, platformapp.NewModels(platformHost{app}).Resolve)
-	app.platform.ConfigureResources(platformapp.NewResources(platformHost{app}))
-	app.platform.ConfigureStories(platformapp.NewStories(platformHost{app}))
-	executionRuntime, err := agentexecution.NewAgentRuntime(
-		ctx,
-		dataDir,
+	host := appHost{app}
+	app.platform.ConfigureAgents(canonicalSessions, platformapp.NewModels(host).Resolve)
+	app.platform.ConfigureResources(platformapp.NewResources(host))
+	app.platform.ConfigureStories(platformapp.NewStories(host))
+	execRuntime, err := agentexecution.NewAgentRuntime(
+		app.rootCtx, dataDir,
 		agentexecution.WithProfiles(app.executionProfiles()...),
 		agentexecution.WithSessionStore(canonicalSessions),
 		agentexecution.WithChildDefinitionResolver(agentexecution.ChildDefinitionResolverFunc(app.prepareChildDefinition)),
-		agentexecution.WithToolMutationApplier(app.automationApp.ApplyToolMutation),
+		agentexecution.WithToolMutationApplier(app.automationApp.NotifyToolMutation),
 		agentexecution.WithPermissionRuleStore(agentexecution.PermissionRuleStore{
 			Load: func(context.Context) ([]config.AgentApprovalRule, error) {
 				layered, err := app.SettingsService().Snapshot(settingsapp.Global())
@@ -227,9 +285,8 @@ func New(ctx context.Context, cfg *config.Config) (_ *App, err error) {
 				}
 				return config.NormalizeAgentApprovalRules(layered.Effective.AgentApprovalRules), nil
 			},
-			Persist: func(ctx context.Context, rule config.AgentApprovalRule) error {
-				rule = canonicalApprovalRuleForPersistence(app.projectRegistry, rule)
-				_, err := app.SettingsService().EnsureAgentApprovalRule(rule)
+			Persist: func(_ context.Context, rule config.AgentApprovalRule) error {
+				_, err := app.SettingsService().EnsureAgentApprovalRule(canonicalApprovalRuleForPersistence(app.projectRegistry, rule))
 				return err
 			},
 		}),
@@ -237,148 +294,160 @@ func New(ctx context.Context, cfg *config.Config) (_ *App, err error) {
 	if err != nil {
 		return nil, fmt.Errorf("initialize Agent runtime: %w", err)
 	}
-	app.executionRuntime = executionRuntime
-	workspace := cfg.Workspace
-	if workspace == "" && cfg.ResumeLastWorkspace {
-		if lastWorkspace := registry.CurrentBookPath(); lastWorkspace != "" {
-			workspace = lastWorkspace
-		}
+	app.executionRuntime = execRuntime
+	ws := cfg.Workspace
+	if ws == "" && cfg.ResumeLastWorkspace {
+		ws = registry.CurrentBookPath()
 	}
-
 	app.mu.Lock()
 	if err := app.initializeLifecycleLocked(); err != nil {
 		app.mu.Unlock()
-		_ = executionRuntime.Close(context.Background())
+		_ = execRuntime.Close(context.Background())
 		return nil, fmt.Errorf("initialize app lifecycle: %w", err)
 	}
 	app.mu.Unlock()
 	app.ensureServices()
 	finishStage(nil)
 	finishStage = observability.StartStartupStage(ctx, "workspace_restore")
-
-	if workspace == "" {
+	if ws != "" {
+		rt, err := app.buildBookRuntime(ctx, cfg, ws)
+		if err != nil {
+			app.Close()
+			return nil, err
+		}
+		cfg.Workspace = rt.workspace
+		_, _ = registry.TouchBook(rt.workspace)
+		app.mu.Lock()
+		if err := app.replaceWorkspaceScopeLocked(rt.workspace); err != nil {
+			app.mu.Unlock()
+			app.Close()
+			return nil, err
+		}
+		app.applyRuntime(rt)
+		app.mu.Unlock()
+	} else {
 		slog.InfoContext(ctx, "[app] No workspace or previously opened book at startup; waiting for frontend selection")
 		cfg.Workspace = ""
-		app.Automation().StartScheduler(ctx)
-		app.startResourceUpdates(ctx)
-		app.startSoftwareUpdates(ctx)
-		return app, nil
 	}
-
-	projectRecord, err := app.projectRegistry.EnsureBook(workspace)
-	if err != nil {
-		app.Close()
-		return nil, err
-	}
-	layout, err := app.projectRegistry.EnsureStore(projectRecord)
-	if err != nil {
-		app.Close()
-		return nil, err
-	}
-	runtime, err := buildRuntimeExclusively(ctx, cfg, layout)
-	if err != nil {
-		app.Close()
-		return nil, err
-	}
-	cfg.Workspace = runtime.workspace
-	_, _ = registry.TouchBook(runtime.workspace)
-
-	app.mu.Lock()
-	if err := app.replaceWorkspaceScopeLocked(runtime.workspace); err != nil {
-		app.mu.Unlock()
-		app.Close()
-		return nil, err
-	}
-	app.applyRuntime(runtime)
-	app.mu.Unlock()
-	app.Automation().StartScheduler(ctx)
-	app.startResourceUpdates(ctx)
-	app.startSoftwareUpdates(ctx)
+	app.Automation().StartScheduler(app.rootCtx)
+	app.startResourceUpdates(app.rootCtx)
+	app.startSoftwareUpdates(app.rootCtx)
 	return app, nil
 }
 
-// ErrNoWorkspace 表示当前 App 尚未绑定任何书籍 workspace。
-var ErrNoWorkspace = appagentruntime.ErrNoWorkspace
-
-// ErrAgentDataDirRequired prevents production App instances from silently
-// falling back to a process-local journal that cannot survive restart.
-var ErrAgentDataDirRequired = errors.New("agent runtime data directory is required")
-
-// ErrNoWorkspaceOpen means a request requires an open workspace.
-var ErrNoWorkspaceOpen = settingsapp.ErrProjectRequired
-
-// ErrAgentOperationActive rejects implicit replacement. Callers must target
-// the running operation with Follow Up, Steer, or Abort before starting a new
-// root operation.
-var ErrAgentOperationActive = agentruntime.ErrOperationActive
-
-// ErrAgentOperationPaused rejects a new root start while a suspended operation
-// still owns the conversation. Callers must resume or discard that operation.
-var ErrAgentOperationPaused = agentruntime.ErrOperationPaused
-
-// ErrWorkspaceTransition prevents a task from binding half to an old
-// workspace and half to a newly constructed runtime.
-var ErrWorkspaceTransition = appagentruntime.ErrWorkspaceTransition
-
-// ErrAgentContextChanged means preparation completed against a workspace,
-// session, story, or branch that is no longer current at atomic registration.
-var ErrAgentContextChanged = appagentruntime.ErrContextChanged
-
 func (a *App) ensureServices() {
 	a.servicesOnce.Do(func() {
+		host := appHost{a}
 		a.updates = update.NewService()
 		a.agentEngines = agentruntime.NewEngines()
-		a.workspaceApp = &workspaceService{app: a}
-		a.agentChatApp = agentchatapp.NewService(agentChatHost{app: a}, a.projectRegistry)
-		a.interactiveApp = &InteractiveAppService{app: a}
+		a.agentChatApp = agentchatapp.NewService(agentChatHost{a}, a.projectRegistry)
 		if a.automationApp == nil {
-			a.automationApp = automationapp.NewService(automationHost{app: a})
+			a.automationApp = automationapp.NewService(automationHost{a})
 		}
+		a.agentChatApp.SetOnRunSettled(a.automationApp.NotifyWorkspaceIdle)
+		a.interactiveStarts = apptask.NewStartRegistry(apptask.StartRegistryOptions{Label: "Game", MaxRecords: maxRememberedInteractiveStarts})
 		dataDir := ""
 		if a.cfg != nil {
 			dataDir = a.cfg.DataDir()
 		}
 		a.activityApp = activityapp.NewService(dataDir, a.automationApp, a.updates)
 		a.bookApp = bookapp.NewService(dataDir, a.projectRegistry, a.bookMetaStore)
-		a.resourceCatalog = resourcecatalogapp.NewService(dataDir, resourceCatalogHost{app: a})
+		a.resourceCatalog = resourcecatalogapp.NewService(dataDir, host)
 		a.resourceMarket = resourceexchange.NewMarket(dataDir)
 		a.resourceExchange = resourceexchange.New(dataDir, a.projectRegistry, a.resourceCatalog, a.platform)
-		a.settingsApp = settingsapp.NewService(settingsHost{app: a})
-		a.modelsApp = modelsapp.NewService(modelHost{app: a})
-		a.imageApp = imageapp.NewService(imageHost{app: a})
-		a.loreApp = loreapp.NewService(loreHost{app: a}, a.imageApp)
+		a.settingsApp = settingsapp.NewService(host)
+		a.modelsApp = modelsapp.NewService(host)
+		a.imageApp = imageapp.NewService(host)
+		a.loreApp = loreapp.NewService(host, a.imageApp)
 		a.projectBook = projectbookapp.NewService(a.projectRegistry)
 		a.statisticsApp = statisticsapp.New(a.projectRegistry, a.projectBook)
+		var fileOpts []projectfilesapp.ServiceOption
 		if a.cfg != nil {
 			a.statisticsApp.SetEnabled(a.cfg.StatisticsEnabled)
+			fileOpts = append(fileOpts, projectfilesapp.WithTreeEntryLimit(a.cfg.ProjectFileTreeEntryLimit))
 		}
 		if a.workspaceFiles != nil {
 			a.workspaceFiles.SetObserver(a.observeProjectFileChange)
 		}
-		projectFileOptions := []projectfilesapp.ServiceOption(nil)
-		if a.cfg != nil {
-			projectFileOptions = append(projectFileOptions, projectfilesapp.WithTreeEntryLimit(a.cfg.ProjectFileTreeEntryLimit))
-		}
-		a.projectFiles = projectfilesapp.NewServiceWithVersioning(a.projectRegistry, a, projectFileOptions...)
+		a.projectFiles = projectfilesapp.NewServiceWithVersioning(a.projectRegistry, a, fileOpts...)
 	})
 }
 
-func (a *App) workspaceService() *workspaceService {
+func (a *App) AgentChat() *agentchatapp.Service       { a.ensureServices(); return a.agentChatApp }
+func (a *App) AgentEngines() *agentruntime.Engines    { a.ensureServices(); return a.agentEngines }
+func (a *App) ProjectBook() *projectbookapp.Service   { a.ensureServices(); return a.projectBook }
+func (a *App) ProjectFiles() *projectfilesapp.Service { a.ensureServices(); return a.projectFiles }
+func (a *App) Lore() *loreapp.Service                 { a.ensureServices(); return a.loreApp }
+func (a *App) Images() *imageapp.Service              { a.ensureServices(); return a.imageApp }
+func (a *App) Automation() *automationapp.Service     { a.ensureServices(); return a.automationApp }
+func (a *App) Activity() *activityapp.Service         { a.ensureServices(); return a.activityApp }
+func (a *App) BookAssets() *bookapp.Service           { a.ensureServices(); return a.bookApp }
+func (a *App) ResourceCatalog() *resourcecatalogapp.Service {
 	a.ensureServices()
-	return a.workspaceApp
+	return a.resourceCatalog
+}
+func (a *App) ResourceExchange() *resourceexchange.Service {
+	a.ensureServices()
+	return a.resourceExchange
+}
+func (a *App) SettingsService() *settingsapp.Service        { a.ensureServices(); return a.settingsApp }
+func (a *App) Models() *modelsapp.Service                   { a.ensureServices(); return a.modelsApp }
+func (a *App) TrajectoryOutcomes() *trajectory.OutcomeStore { return a.trajectoryOutcomes }
+func (a *App) Platform() *platform.Manager                  { return a.platform }
+func (a *App) ExecutionRuntime() *agentexecution.Runtime    { return a.executionRuntime }
+func (a *App) HasWorkspace() bool                           { return a.Workspace() != "" }
+func (a *App) Workspace() string {
+	if a == nil {
+		return ""
+	}
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.workspace
+}
+func (a *App) BookService() *book.Service    { a.mu.RLock(); defer a.mu.RUnlock(); return a.bookService }
+func (a *App) Session() *session.Session     { a.mu.RLock(); defer a.mu.RUnlock(); return a.session }
+func (a *App) Analytics() *analytics.Service { a.mu.RLock(); defer a.mu.RUnlock(); return a.analytics }
+func (a *App) ProjectID() string {
+	cfg, _ := a.configCopy()
+	return strings.TrimSpace(cfg.ProjectID)
 }
 
-// AgentChat exposes the cohesive project-scoped conversation service.
-func (a *App) AgentChat() *agentchatapp.Service {
-	a.ensureServices()
-	return a.agentChatApp
+func (a *App) dataDir() string {
+	cfg, _ := a.configCopy()
+	return strings.TrimSpace(cfg.DataDir())
 }
 
-// AgentEngines exposes host-local optional runtimes. Access is lazy and does
-// not discover executables or start a connection until an explicit operation.
-func (a *App) AgentEngines() *agentruntime.Engines {
-	a.ensureServices()
-	return a.agentEngines
+func (a *App) configCopy() (config.Config, bool) {
+	if a == nil {
+		return config.Config{}, false
+	}
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if a.cfg == nil {
+		return config.Config{}, false
+	}
+	return *a.cfg, true
+}
+
+func (a *App) projectInteractiveStore(projectID string) *interactive.Store {
+	if a == nil {
+		return nil
+	}
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if a.cfg != nil && a.cfg.ProjectID == projectID {
+		return a.interactive
+	}
+	return nil
+}
+
+func (a *App) workspaceRuntimeSnapshot() (workspace, projectID string, store *interactive.Store, rt *agentexecution.Runtime) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if a.cfg != nil {
+		projectID = strings.TrimSpace(a.cfg.ProjectID)
+	}
+	return strings.TrimSpace(a.workspace), projectID, a.interactive, a.executionRuntime
 }
 
 // WarmUpAgentRuntimes populates the cached status and model catalog for each
@@ -389,143 +458,80 @@ func (a *App) WarmUpAgentRuntimes(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		descriptor, err := engines.Check(ctx, id)
-		if err != nil {
+		if desc, err := engines.Check(ctx, id); err != nil {
 			slog.InfoContext(ctx, "[agent-runtime] startup probe incomplete", "runtime", id, "error", err)
-		} else if descriptor.Status != "ready" {
-			slog.InfoContext(ctx, "[agent-runtime] startup probe incomplete", "runtime", id, "status", descriptor.Status, "reason", descriptor.ReasonKey)
+		} else if desc.Status != "ready" {
+			slog.InfoContext(ctx, "[agent-runtime] startup probe incomplete", "runtime", id, "status", desc.Status, "reason", desc.ReasonKey)
 		}
 	}
 }
 
-// ProjectBook exposes Book resources through stable Project identity without
-// changing the foreground Writing workspace.
-func (a *App) ProjectBook() *projectbookapp.Service {
-	a.ensureServices()
-	return a.projectBook
+func (a *App) buildBookRuntime(ctx context.Context, cfg *config.Config, ws string) (*runtimeState, error) {
+	rec, err := a.projectRegistry.EnsureBook(ws)
+	if err != nil {
+		return nil, err
+	}
+	layout, err := a.projectRegistry.EnsureStore(rec)
+	if err != nil {
+		return nil, err
+	}
+	return buildRuntimeExclusively(ctx, cfg, layout)
 }
 
-// ProjectFiles exposes Project-scoped file browsing and editing without
-// changing the foreground Writing workspace.
-func (a *App) ProjectFiles() *projectfilesapp.Service {
-	a.ensureServices()
-	return a.projectFiles
-}
-
-func (a *App) interactiveService() *InteractiveAppService {
-	a.ensureServices()
-	return a.interactiveApp
-}
-
-// Lore exposes the cohesive lore application service.
-func (a *App) Lore() *loreapp.Service {
-	a.ensureServices()
-	return a.loreApp
-}
-
-// Images exposes shared image generation for writing and game modes.
-func (a *App) Images() *imageapp.Service {
-	a.ensureServices()
-	return a.imageApp
-}
-
-// TrajectoryOutcomes returns the read-only evidence feedback store owned by
-// the Agents Project Store. Profile content and feedback never share a directory.
-func (a *App) TrajectoryOutcomes() *trajectory.OutcomeStore { return a.trajectoryOutcomes }
-
-// Automation exposes the automation domain service without duplicating its API
-// on the root composition type.
-func (a *App) Automation() *automationapp.Service {
-	a.ensureServices()
-	return a.automationApp
-}
-
-// Activity exposes the unified notification and badge projection.
-func (a *App) Activity() *activityapp.Service {
-	a.ensureServices()
-	return a.activityApp
-}
-
-// BookAssets exposes book cover and export operations.
-func (a *App) BookAssets() *bookapp.Service {
-	a.ensureServices()
-	return a.bookApp
-}
-
-// ResourceCatalog exposes reusable creator resources shared by writing and
-// game modes without duplicating their API on the root composition type.
-func (a *App) ResourceCatalog() *resourcecatalogapp.Service {
-	a.ensureServices()
-	return a.resourceCatalog
-}
-
-// SettingsService exposes layered settings persistence while App retains only
-// the process-local refresh effects.
-func (a *App) SettingsService() *settingsapp.Service {
-	a.ensureServices()
-	return a.settingsApp
-}
-
-// Models exposes provider discovery and connection validation shared by all
-// writing and game model configuration surfaces.
-func (a *App) Models() *modelsapp.Service {
-	a.ensureServices()
-	return a.modelsApp
-}
-
-func (a *App) applyRuntime(runtime *runtimeState) {
-	a.workspace = runtime.workspace
-	a.bookState = runtime.bookState
-	a.bookService = runtime.bookService
-	a.interactive = runtime.interactive
-	a.sessionStore = runtime.sessionStore
-	a.session = runtime.session
-	a.versionService = runtime.versionService
+func (a *App) applyRuntime(rt *runtimeState) {
+	a.workspace, a.bookState, a.bookService = rt.workspace, rt.bookState, rt.bookService
+	a.interactive, a.sessionStore, a.session, a.versionService = rt.interactive, rt.sessionStore, rt.session, rt.versionService
 	if a.cfg != nil {
-		a.cfg.ProjectID = runtime.projectID
-		a.cfg.ProjectStoreDir = runtime.projectStoreRoot
+		a.cfg.ProjectID, a.cfg.ProjectStoreDir = rt.projectID, rt.projectStoreRoot
 	}
 	a.activeInteractiveRun = nil
 }
 
 func (a *App) clearRuntime() {
-	a.workspace = ""
-	a.cfg.Workspace = ""
-	a.cfg.ProjectID = ""
-	a.cfg.ProjectStoreDir = ""
-	a.bookState = nil
-	a.bookService = nil
-	a.interactive = nil
-	a.sessionStore = nil
-	a.session = nil
-	a.versionService = nil
-	a.activeInteractiveRun = nil
+	a.workspace, a.cfg.Workspace, a.cfg.ProjectID, a.cfg.ProjectStoreDir = "", "", "", ""
+	a.bookState, a.bookService, a.interactive, a.sessionStore, a.session, a.versionService, a.activeInteractiveRun = nil, nil, nil, nil, nil, nil, nil
 }
 
-// Close stops background work owned by the current workspace runtime.
+const appShutdownTimeout = 6 * time.Second
+
+// Close stops background work owned by the current workspace runtime within a bounded deadline.
 func (a *App) Close() {
+	a.closeWithTimeout(appShutdownTimeout)
+}
+
+func (a *App) closeWithTimeout(timeout time.Duration) {
 	if a == nil {
 		return
 	}
 	a.closeOnce.Do(func() {
 		started := time.Now()
-		slog.Info("app_shutdown_started")
+		slog.Info("app_shutdown_started", "timeout", timeout)
 		defer func() { slog.Info("app_shutdown_finished", "duration", time.Since(started)) }()
 		a.ensureServices()
 		a.mu.Lock()
 		a.closed = true
-		rootScope := a.rootScope
-		versionService := a.versionService
-		workspaceFiles := a.workspaceFiles
-		interactiveStore := a.interactive
-		sessionStore := a.sessionStore
+		rootCancel := a.rootCancel
+		rootScope, verSvc, wsFiles, intStore, sessStore := a.rootScope, a.versionService, a.workspaceFiles, a.interactive, a.sessionStore
 		a.mu.Unlock()
 
-		if a.analytics != nil {
-			a.analytics.Close()
+		// Cancel the root application context first so in-flight warmups,
+		// schedulers, and external runtime probes unblock before draining.
+		if rootCancel != nil {
+			rootCancel()
 		}
-		if workspaceFiles != nil {
-			workspaceFiles.Close()
+		if timeout <= 0 {
+			timeout = appShutdownTimeout
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		logErr := func(msg string, err error) {
+			if err != nil {
+				slog.ErrorContext(ctx, msg, "error", err)
+			}
+		}
+		a.analytics.Close()
+		if wsFiles != nil {
+			wsFiles.Close()
 		}
 		if a.statisticsApp != nil {
 			a.statisticsApp.Close()
@@ -534,9 +540,7 @@ func (a *App) Close() {
 			a.terminals.CloseAll()
 		}
 		if a.platform != nil {
-			if err := a.platform.Close(context.Background()); err != nil {
-				slog.Error("platform_close_failed", "error", err)
-			}
+			logErr("platform_close_failed", a.platform.Close(ctx))
 		}
 		// Admission closes before cancellation so no task can slip between the
 		// final registry snapshot and the resource barrier.
@@ -544,44 +548,20 @@ func (a *App) Close() {
 			rootScope.BeginClose()
 		}
 		if a.automationApp != nil {
-			if err := a.automationApp.Close(context.Background()); err != nil {
-				slog.ErrorContext(context.Background(), fmt.Sprintf("[app] close automation service failed: %v", err))
-			}
+			logErr("[app] close automation service failed", a.automationApp.Close(ctx))
 		}
-		if a.agentChatApp != nil {
-			a.agentChatApp.Close(context.Background())
-		}
-		if a.projectFiles != nil {
-			a.projectFiles.Close()
-		}
-		a.abortOwnedAgentTasks(context.Background())
+		a.agentChatApp.Close(ctx)
+		a.projectFiles.Close()
+		a.abortOwnedAgentTasks(ctx)
 		if rootScope != nil {
-			if err := rootScope.Wait(context.Background()); err != nil {
-				slog.ErrorContext(context.Background(), fmt.Sprintf("[app] wait lifecycle scope failed: %v", err))
-			}
+			logErr("[app] wait lifecycle scope failed", rootScope.Wait(ctx))
 		}
-		if interactiveStore != nil {
-			if err := interactiveStore.Close(); err != nil {
-				slog.ErrorContext(context.Background(), fmt.Sprintf("[app] flush interactive conversation indexes failed: %v", err))
-			}
-		}
-		if sessionStore != nil {
-			if err := sessionStore.Close(); err != nil {
-				slog.ErrorContext(context.Background(), fmt.Sprintf("[app] flush Agent conversation indexes failed: %v", err))
-			}
-		}
-		if versionService != nil {
-			versionService.Close()
-		}
+		closeDetachedStores(ctx, "shutdown", a.workspace, intStore, sessStore, verSvc)
 		if a.executionRuntime != nil {
-			if err := a.executionRuntime.Close(context.Background()); err != nil {
-				slog.ErrorContext(context.Background(), fmt.Sprintf("[app] close durable agent runtime failed: %v", err))
-			}
+			logErr("[app] close durable agent runtime failed", a.executionRuntime.Close(ctx))
 		}
 		if a.agentEngines != nil {
-			if err := a.agentEngines.Close(); err != nil {
-				slog.Error("Close external Agent connections failed", "error", err)
-			}
+			logErr("Close external Agent connections failed", a.agentEngines.CloseContext(ctx))
 		}
 	})
 }
@@ -591,35 +571,153 @@ func (a *App) abortOwnedAgentTasks(ctx context.Context) {
 		return
 	}
 	a.mu.RLock()
-	unique := make(map[*apptask.Task]struct{}, 3+len(a.workspaceTasks))
-	add := func(task *apptask.Task) {
+	unique := make(map[*apptask.Task]struct{}, 1+len(a.workspaceTasks))
+	if a.activeInteractiveRun != nil && a.activeInteractiveRun.task != nil {
+		unique[a.activeInteractiveRun.task] = struct{}{}
+	}
+	for task := range a.workspaceTasks {
 		if task != nil {
 			unique[task] = struct{}{}
 		}
 	}
-	if a.activeInteractiveRun != nil && a.activeInteractiveRun.task != nil {
-		add(a.activeInteractiveRun.task)
-	}
-	for task := range a.workspaceTasks {
-		add(task)
-	}
 	a.mu.RUnlock()
-	tasks := make([]*apptask.Task, 0, len(unique))
-	for task := range unique {
-		tasks = append(tasks, task)
-	}
-	if err := abortAndWaitTasks(ctx, tasks, "app_close"); err != nil {
+	if err := abortAndWaitTasks(ctx, slices.Collect(maps.Keys(unique)), "app_close"); err != nil {
 		slog.ErrorContext(ctx, fmt.Sprintf("[app] wait for owned agent tasks failed: %v", err))
 	}
 }
 
-// RemoteAccessConfig returns the current process-level access policy used by
-// the HTTP gateway. Settings updates may change this before a full restart.
+// RemoteAccessConfig returns the current process-level access policy used by the HTTP gateway.
 func (a *App) RemoteAccessConfig() config.RemoteAccessConfig {
-	a.mu.RLock()
-	defer a.mu.RUnlock()
-	if a.cfg == nil {
+	cfg, ok := a.configCopy()
+	if !ok {
 		return config.RemoteAccessConfig{}
 	}
-	return a.cfg.RemoteAccessConfig()
+	return cfg.RemoteAccessConfig()
+}
+
+// ResourceMarketCatalog captures the current user-wide registry for one fetch.
+func (a *App) ResourceMarketCatalog(ctx context.Context, refresh bool) (resourceexchange.MarketSnapshot, error) {
+	a.ensureServices()
+	a.mu.RLock()
+	market, url := a.resourceMarket, a.cfg.Market.RegistryURL
+	a.mu.RUnlock()
+	return market.Catalog(ctx, url, refresh)
+}
+
+func (a *App) ApplyResourcePlan(ctx context.Context, id string) (resourceexchange.Installation, error) {
+	service := a.ResourceExchange()
+	plan, err := service.ReadPlan(ctx, id)
+	if err != nil {
+		return resourceexchange.Installation{}, err
+	}
+	if plan.Installation.ProjectID == "" {
+		return a.applyIdleResourcePlan(ctx, service, id)
+	}
+	var result resourceexchange.Installation
+	_, err = a.withProjectFSMutation(ctx, plan.Installation.ProjectID, func(fsSvc *workspacefs.Service) (workspaceMutationHooks, error) {
+		applyErr := fsSvc.WithWriteLock(ctx, func() error {
+			var err error
+			result, err = a.applyIdleResourcePlan(ctx, service, id)
+			return err
+		})
+		return workspaceMutationHooks{ScheduleAutoVersion: applyErr == nil}, applyErr
+	})
+	return result, err
+}
+
+// InstallExtensionCandidate preserves the extension confirmation UI while
+// routing commits through resource ownership and durable recovery.
+func (a *App) InstallExtensionCandidate(ctx context.Context, id string, grants []string) (platform.Release, error) {
+	plan, err := a.ResourceExchange().PlanExtension(ctx, id, grants)
+	if err != nil {
+		return platform.Release{}, err
+	}
+	if _, err := a.ApplyResourcePlan(ctx, plan.ID); err != nil {
+		return platform.Release{}, err
+	}
+	cand, err := a.platform.CandidateInfo(id)
+	if err != nil {
+		return platform.Release{}, err
+	}
+	items, err := a.platform.List(cand.Kind)
+	if err != nil {
+		return platform.Release{}, err
+	}
+	for _, item := range items {
+		if item.ID != cand.Manifest.ID {
+			continue
+		}
+		if i := slices.IndexFunc(item.Releases, func(r platform.Release) bool { return r.Digest == item.CurrentRelease }); i >= 0 {
+			return item.Releases[i], nil
+		}
+	}
+	return platform.Release{}, fmt.Errorf("installed extension release missing")
+}
+
+// Keep task registration fenced while a resource set changes.
+func (a *App) applyIdleResourcePlan(ctx context.Context, service *resourceexchange.Service, id string) (resourceexchange.Installation, error) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	for task := range a.workspaceTasks {
+		select {
+		case <-task.Done():
+		default:
+			return resourceexchange.Installation{}, resourceexchange.ErrResourcesBusy
+		}
+	}
+	return service.Apply(ctx, id)
+}
+
+func terminalConfigFromAppConfig(cfg *config.Config) terminal.Config {
+	resolved := terminal.DefaultConfig()
+	if cfg == nil {
+		return resolved
+	}
+	resolved.Enabled, resolved.Shell = cfg.TerminalEnabled, strings.TrimSpace(cfg.TerminalShell)
+	if cfg.TerminalCommands != nil {
+		resolved.Commands = make([]terminal.CommandProfile, len(cfg.TerminalCommands))
+		for i, c := range cfg.TerminalCommands {
+			resolved.Commands[i] = terminal.CommandProfile{ID: c.ID, Name: c.Name, Command: c.Command, Enabled: c.Enabled}
+		}
+	}
+	if cfg.TerminalMaxSessions > 0 {
+		resolved.MaxSessions = cfg.TerminalMaxSessions
+	}
+	if cfg.TerminalScrollbackKB > 0 {
+		resolved.ScrollbackBytes = cfg.TerminalScrollbackKB * 1024
+	}
+	return resolved
+}
+
+// Terminals syncs layered settings on each call so changes take effect without a restart.
+func (a *App) Terminals() *terminal.Manager {
+	if a == nil || a.terminals == nil {
+		return nil
+	}
+	a.mu.RLock()
+	cfg := a.cfg
+	a.mu.RUnlock()
+	a.terminals.SetConfig(terminalConfigFromAppConfig(cfg))
+	return a.terminals
+}
+
+// TerminalDefaultCwd prefers the current workspace, then home dir, then process cwd.
+func (a *App) TerminalDefaultCwd() string {
+	if a == nil {
+		return ""
+	}
+	home, _ := os.UserHomeDir()
+	for _, candidate := range []string{a.Workspace(), home} {
+		if dir := strings.TrimSpace(candidate); dir != "" {
+			if info, err := os.Stat(dir); err == nil && info.IsDir() {
+				return dir
+			}
+		}
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		slog.ErrorContext(context.Background(), fmt.Sprintf("[app] resolve process cwd failed: %v", err))
+		return ""
+	}
+	return cwd
 }

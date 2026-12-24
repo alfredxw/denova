@@ -6,20 +6,14 @@ describe('OutlineFileActions', () => {
     render(
       <OutlineFileActions
         path="chapters/ch00001-opening.md"
-        fileOperations={{
-          projectId: 'project-1',
-          workspace: '/workspace/book',
-          getExistingPaths: () => [],
-        }}
+        fileOperations={{ projectId: 'project-1', workspace: '/workspace/book', getExistingPaths: () => [] }}
         onDeleteItem={vi.fn(async () => {})}
       >
         <button type="button">Opening</button>
       </OutlineFileActions>,
     )
-
     const row = screen.getByRole('button', { name: 'Opening' })
     fireEvent.contextMenu(row, { clientX: 20, clientY: 20 })
-
     expect(screen.getByText('Ctrl+Alt+C')).toBeInTheDocument()
     expect(screen.getByText('Ctrl+Alt+Shift+C')).toBeInTheDocument()
     expect(screen.getByText('Delete')).toBeInTheDocument()
@@ -33,16 +27,10 @@ describe('OutlineFileActions', () => {
     const onInsertAfter = vi.fn()
     const onDeleteWithRenumber = vi.fn(async () => {})
     render(
-      <OutlineFileActions
-        path="chapters/ch00002-second.md"
-        onInsertBefore={onInsertBefore}
-        onInsertAfter={onInsertAfter}
-        onDeleteWithRenumber={onDeleteWithRenumber}
-      >
+      <OutlineFileActions path="chapters/ch00002-second.md" onInsertBefore={onInsertBefore} onInsertAfter={onInsertAfter} onDeleteWithRenumber={onDeleteWithRenumber}>
         <button type="button">Second</button>
       </OutlineFileActions>,
     )
-
     const row = screen.getByRole('button', { name: 'Second' })
     fireEvent.contextMenu(row, { clientX: 20, clientY: 20 })
     fireEvent.click(screen.getByRole('menuitem', { name: /在上方插入章节|Insert chapter before/i }))
@@ -58,8 +46,6 @@ describe('OutlineFileActions', () => {
     fireEvent.click(checkbox)
     expect(checkbox).not.toBeChecked()
     fireEvent.click(screen.getByRole('button', { name: /删除|Delete/i }))
-    await waitFor(() => {
-      expect(onDeleteWithRenumber).toHaveBeenCalledWith('chapters/ch00002-second.md', false)
-    })
+    await waitFor(() => expect(onDeleteWithRenumber).toHaveBeenCalledWith('chapters/ch00002-second.md', false))
   })
 })

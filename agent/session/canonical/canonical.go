@@ -12,6 +12,26 @@ import (
 	agenttool "github.com/alfredxw/denova/agent/tool"
 )
 
+var ErrInvalidCanonicalMessages = errors.New("agent canonical history is invalid")
+
+type CanonicalHistoryHead struct {
+	Identity string `json:"identity"`
+	Revision string `json:"revision"`
+}
+
+type CanonicalHistorySource interface {
+	CanonicalHistoryHead(context.Context) (CanonicalHistoryHead, error)
+	CanonicalMessages(context.Context) ([]*agentschema.Message, error)
+}
+
+type CanonicalHistoryVisitor interface {
+	VisitCanonicalMessages(context.Context, func(*agentschema.Message) error) error
+}
+
+type CanonicalHistoryWindow interface {
+	ReadCanonicalWindow(context.Context, int, *agenthistory.HistoryArchive) ([]*agentschema.Message, error)
+}
+
 type CommitStage string
 
 const (
@@ -20,8 +40,6 @@ const (
 	CommitOutput  CommitStage = "output"
 )
 
-// CommitIdentity is the exact idempotency boundary shared by Agent and a
-// product store. Adapters must never substitute a display or request ID.
 type CommitIdentity struct {
 	Session   agentsession.Key
 	CommandID string
@@ -38,30 +56,15 @@ type InputCommitRequest struct {
 }
 
 type OutputCommitRequest struct {
-	Identity CommitIdentity
-	Hash     string
-	// Message is the exact provider-neutral final output. When CompletedByTool
-	// is true, Message carries only the provider-neutral output summary (without
-	// opaque provider continuation) and is not appended to ContextMessages.
-	Message agentschema.Message
-	// CompletedByTool reports that a tool call finalized this turn at a closed
-	// tool-result boundary, so ContextMessages ends with that tool batch rather
-	// than a trailing synthetic assistant message.
+	Identity        CommitIdentity
+	Hash            string
+	Message         agentschema.Message
 	CompletedByTool bool
-	// ContextMessages is the active canonical window, including this output when
-	// CompletedByTool is false. Archived bodies are absent. A host projection
-	// must leave messages before this cycle unchanged.
 	ContextMessages []*agentschema.Message
-	// ActiveUserIndex is local to ContextMessages, not the archived journal.
-	// Output projection must leave messages before this cycle unchanged.
 	ActiveUserIndex int
 	Checkpoint      CanonicalCheckpoint
 }
 
-// ContextCommitRequest appends one model-visible, UI-hidden message batch to
-// the same canonical lane as accepted input and final output. Sequence makes
-// retries deterministic within one Agent cycle; the messages define the batch
-// shape so callers cannot label content inconsistently.
 type ContextCommitRequest struct {
 	Identity   CommitIdentity
 	Sequence   int
@@ -69,13 +72,6 @@ type ContextCommitRequest struct {
 	Checkpoint CanonicalCheckpoint
 }
 
-// CanonicalCheckpoint supplies Agent continuation records for the host's
-// exact product commit receipt. Embedded hosts must append these records in
-// the same journal transaction as the product change, after validating the
-// expected Agent revision. Preparation may be repeated after a confirmed
-// uncommitted transaction conflict; append only the final attempt. Never retry
-// after an ambiguous or successful commit, or call back into the same Session.
-// A nil callback means no embedded log.
 type CanonicalCheckpoint func(CommitReceipt) (JournalCheckpoint, error)
 
 type JournalCheckpoint struct {
@@ -86,17 +82,9 @@ type JournalCheckpoint struct {
 
 type CommitReceipt struct{ Revision string }
 
-// OutputProjection optionally replaces the provider output retained in the
-// Agent transcript. It supports host protocols such as structured plan cards:
-// the raw output remains the canonical commit identity, while only the
-// product-approved projection becomes future model context.
 type OutputProjection struct {
-	Content  string
-	Thinking string
-	// ContextMessages, when non-nil, replaces the supplied active window with
-	// its settled product projection, preserving its positions and count.
-	// Current-turn output and lifecycle still retain the provider's metadata.
-	// Hosts that persist complete Agent messages can leave this nil.
+	Content         string
+	Thinking        string
 	ContextMessages []*agentschema.Message
 }
 
@@ -105,9 +93,6 @@ type OutputCommitReceipt struct {
 	Transcript *OutputProjection
 }
 
-// CanonicalPreparedOutput is optional for hosts that durably accept a complete
-// product draft before final publication. PendingOutput only reads that exact
-// cycle's accepted output; Agent commits it through the ordinary output path.
 type CanonicalPreparedOutput interface {
 	PendingOutput(context.Context, CommitIdentity) (*agentschema.Message, error)
 }
@@ -126,50 +111,142 @@ type EffectResult struct {
 	Error    string
 }
 
-// CanonicalAdapter coordinates direct idempotent conversation commits to a
-// host's product journal. Tool effects use Definition.Effects independently.
 type CanonicalAdapter interface {
 	Identity() agentschema.CapabilityIdentity
 	MaterializeInput(context.Context, InputCommitRequest) (CommitReceipt, error)
 	CommitOutput(context.Context, OutputCommitRequest) (OutputCommitReceipt, error)
 }
 
-// CanonicalContextAdapter is the optional extension used by hosts that own
-// the conversation journal. Standalone Agents without a product journal keep
-// using Agent's built-in transcript store.
 type CanonicalContextAdapter interface {
 	CommitContext(context.Context, ContextCommitRequest) (CommitReceipt, error)
 }
 
-// CanonicalAdapterFuncs is the compact adapter form for hosts whose product
-// store already exposes idempotent commit functions.
 type CanonicalAdapterFuncs struct {
 	CapabilityIdentity agentschema.CapabilityIdentity
 	MaterializeInputFn func(context.Context, InputCommitRequest) (CommitReceipt, error)
 	CommitOutputFn     func(context.Context, OutputCommitRequest) (OutputCommitReceipt, error)
 }
 
-func (adapter CanonicalAdapterFuncs) Identity() agentschema.CapabilityIdentity {
-	return adapter.CapabilityIdentity
-}
-
-func (adapter CanonicalAdapterFuncs) MaterializeInput(ctx context.Context, request InputCommitRequest) (CommitReceipt, error) {
-	if adapter.MaterializeInputFn == nil {
+func (a CanonicalAdapterFuncs) Identity() agentschema.CapabilityIdentity { return a.CapabilityIdentity }
+func (a CanonicalAdapterFuncs) MaterializeInput(ctx context.Context, req InputCommitRequest) (CommitReceipt, error) {
+	if a.MaterializeInputFn == nil {
 		return CommitReceipt{}, agentschema.ErrCapabilityUnsupported
 	}
-	return adapter.MaterializeInputFn(ctx, request)
+	return a.MaterializeInputFn(ctx, req)
 }
-
-func (adapter CanonicalAdapterFuncs) CommitOutput(ctx context.Context, request OutputCommitRequest) (OutputCommitReceipt, error) {
-	if adapter.CommitOutputFn == nil {
+func (a CanonicalAdapterFuncs) CommitOutput(ctx context.Context, req OutputCommitRequest) (OutputCommitReceipt, error) {
+	if a.CommitOutputFn == nil {
 		return OutputCommitReceipt{}, agentschema.ErrCapabilityUnsupported
 	}
-	return adapter.CommitOutputFn(ctx, request)
+	return a.CommitOutputFn(ctx, req)
 }
 
-// ValidateContextCommitMessages derives and validates the one supported batch
-// shape from its messages. Context state, complete tool batches, accepted
-// response continuations, and delegated task completions remain distinct.
+type EffectApplier interface {
+	Identity() agentschema.CapabilityIdentity
+	ApplyEffects(context.Context, []EffectRequest) ([]EffectResult, error)
+}
+
+type EffectApplierFuncs struct {
+	CapabilityIdentity agentschema.CapabilityIdentity
+	ApplyEffectsFn     func(context.Context, []EffectRequest) ([]EffectResult, error)
+}
+
+func (a EffectApplierFuncs) Identity() agentschema.CapabilityIdentity { return a.CapabilityIdentity }
+func (a EffectApplierFuncs) ApplyEffects(ctx context.Context, reqs []EffectRequest) ([]EffectResult, error) {
+	if a.ApplyEffectsFn == nil {
+		return nil, agentschema.ErrCapabilityUnsupported
+	}
+	return a.ApplyEffectsFn(ctx, reqs)
+}
+
+type ProductAcceptor interface {
+	CommitProductAcceptance(context.Context, *agentschema.ToolResult, func(CanonicalCheckpoint) error) error
+}
+
+type productAcceptorContextKey struct{}
+
+func ContextWithProductAcceptor(ctx context.Context, accept ProductAcceptor) context.Context {
+	return context.WithValue(ctx, productAcceptorContextKey{}, accept)
+}
+
+func CommitProductAcceptance(ctx context.Context, result *agentschema.ToolResult, commit func(CanonicalCheckpoint) error) error {
+	host, _ := ctx.Value(productAcceptorContextKey{}).(ProductAcceptor)
+	if host == nil {
+		return commit(nil)
+	}
+	return host.CommitProductAcceptance(ctx, result, commit)
+}
+
+func CanonicalContextStateOrder(messages []*agentschema.Message) []*agentschema.Message {
+	in := agentschema.CloneMessages(messages)
+	out := make([]*agentschema.Message, 0, len(in))
+	for i := 0; i < len(in); {
+		m := in[i]
+		if m == nil || m.Role != agentschema.User || agenthistory.IsContextStateMessage(m) || agentschema.IsAgentContinuationMessage(m) {
+			out = append(out, m)
+			i++
+			continue
+		}
+		end := i + 1
+		for end < len(in) && agenthistory.IsContextStateMessage(in[end]) {
+			end++
+		}
+		out = append(out, in[i+1:end]...)
+		out = append(out, m)
+		i = end
+	}
+	return out
+}
+
+func ValidateImportedTranscript(messages []*agentschema.Message) error {
+	pending := make(map[string]struct{})
+	for i, m := range messages {
+		if m == nil {
+			return fmt.Errorf("Agent transcript message %d is nil", i)
+		}
+		if len(pending) > 0 && m.Role != agentschema.ToolRole {
+			return fmt.Errorf("Agent transcript message %d splits an incomplete tool-result batch", i)
+		}
+		switch m.Role {
+		case agentschema.User:
+			if len(m.ToolCalls) != 0 || strings.TrimSpace(m.ToolCallID) != "" {
+				return fmt.Errorf("Agent transcript user message %d contains tool protocol fields", i)
+			}
+		case agentschema.Assistant:
+			if strings.TrimSpace(m.ToolCallID) != "" {
+				return fmt.Errorf("Agent transcript assistant message %d contains a tool result ID", i)
+			}
+			for _, c := range m.ToolCalls {
+				id := strings.TrimSpace(c.ID)
+				if id == "" || strings.TrimSpace(c.Function.Name) == "" {
+					return fmt.Errorf("Agent transcript assistant message %d has an invalid tool call", i)
+				}
+				if _, dup := pending[id]; dup {
+					return fmt.Errorf("Agent transcript assistant message %d repeats tool call %q", i, id)
+				}
+				pending[id] = struct{}{}
+			}
+		case agentschema.ToolRole:
+			if len(m.ToolCalls) != 0 {
+				return fmt.Errorf("Agent transcript tool message %d contains nested tool calls", i)
+			}
+			id := strings.TrimSpace(m.ToolCallID)
+			if _, ok := pending[id]; !ok || id == "" {
+				return fmt.Errorf("Agent transcript tool message %d has no matching pending call", i)
+			}
+			delete(pending, id)
+		case agentschema.System:
+			return fmt.Errorf("Agent transcript message %d is system-owned and cannot be product-imported", i)
+		default:
+			return fmt.Errorf("Agent transcript message %d has unsupported role %q", i, m.Role)
+		}
+	}
+	if len(pending) > 0 {
+		return errors.New("Agent transcript ends with an incomplete tool-result batch")
+	}
+	return nil
+}
+
 func ValidateContextCommitMessages(messages []*agentschema.Message) error {
 	if len(messages) == 0 || messages[0] == nil {
 		return errors.New("canonical context commit requires messages")
@@ -177,22 +254,45 @@ func ValidateContextCommitMessages(messages []*agentschema.Message) error {
 	first := messages[0]
 	switch {
 	case first.Role == agentschema.Assistant && len(first.ToolCalls) > 0:
-		return validateCanonicalToolBatch(messages)
+		if len(messages) < 2 {
+			return errors.New("canonical tool batch requires one assistant call message and its results")
+		}
+		pending, err := ValidateCanonicalToolCallMessage(first)
+		if err != nil {
+			return err
+		}
+		if len(messages) != len(first.ToolCalls)+1 {
+			return errors.New("canonical tool batch must contain exactly one result per tool call")
+		}
+		for i, m := range messages[1:] {
+			if m == nil || m.Role != agentschema.ToolRole || len(m.ToolCalls) != 0 || m.TaskCompletion != nil {
+				return fmt.Errorf("canonical tool result %d is invalid", i)
+			}
+			id := strings.TrimSpace(m.ToolCallID)
+			if _, ok := pending[id]; !ok || id == "" {
+				return fmt.Errorf("canonical tool result %d has no matching call", i)
+			}
+			delete(pending, id)
+		}
+		if len(pending) != 0 {
+			return errors.New("canonical tool batch is missing tool results")
+		}
+		return nil
 	case first.Role == agentschema.Assistant:
 		if len(messages) < 2 || first.ToolCallID != "" || first.TaskCompletion != nil {
 			return errors.New("canonical continuation requires an assistant response and user feedback")
 		}
-		for index, message := range messages[1:] {
-			if !agentschema.IsAgentContinuationMessage(message) || len(message.ToolCalls) != 0 || message.ToolCallID != "" || message.TaskCompletion != nil || agenthistory.IsContextStateMessage(message) {
-				return fmt.Errorf("canonical continuation message %d is invalid", index)
+		for i, m := range messages[1:] {
+			if !agentschema.IsAgentContinuationMessage(m) || len(m.ToolCalls) != 0 || m.ToolCallID != "" || m.TaskCompletion != nil || agenthistory.IsContextStateMessage(m) {
+				return fmt.Errorf("canonical continuation message %d is invalid", i)
 			}
 		}
 		return nil
 	case first.Role == agentschema.User && agenthistory.IsContextStateMessage(first):
-		for index, message := range messages {
-			if message == nil || message.Role != agentschema.User || !agenthistory.IsContextStateMessage(message) || message.TaskCompletion != nil ||
-				len(message.ToolCalls) != 0 || strings.TrimSpace(message.ToolCallID) != "" {
-				return fmt.Errorf("canonical context state message %d is invalid", index)
+		for i, m := range messages {
+			if m == nil || m.Role != agentschema.User || !agenthistory.IsContextStateMessage(m) || m.TaskCompletion != nil ||
+				len(m.ToolCalls) != 0 || strings.TrimSpace(m.ToolCallID) != "" {
+				return fmt.Errorf("canonical context state message %d is invalid", i)
 			}
 		}
 		if _, err := agenthistory.RebuildContextStateSnapshot(messages); err != nil {
@@ -200,14 +300,12 @@ func ValidateContextCommitMessages(messages []*agentschema.Message) error {
 		}
 		return nil
 	case first.Role == agentschema.User && first.TaskCompletion != nil:
-		for index, message := range messages {
-			if message == nil || message.Role != agentschema.User || message.TaskCompletion == nil ||
-				strings.TrimSpace(message.TaskCompletion.CompletionID) == "" ||
-				strings.TrimSpace(message.TaskCompletion.Author) == "" ||
-				strings.TrimSpace(message.TaskCompletion.Recipient) == "" ||
-				len(message.ToolCalls) != 0 || strings.TrimSpace(message.ToolCallID) != "" ||
-				agenthistory.IsContextStateMessage(message) {
-				return fmt.Errorf("canonical task completion message %d is invalid", index)
+		for i, m := range messages {
+			if m == nil || m.Role != agentschema.User || m.TaskCompletion == nil ||
+				strings.TrimSpace(m.TaskCompletion.CompletionID) == "" || strings.TrimSpace(m.TaskCompletion.Author) == "" ||
+				strings.TrimSpace(m.TaskCompletion.Recipient) == "" || len(m.ToolCalls) != 0 ||
+				strings.TrimSpace(m.ToolCallID) != "" || agenthistory.IsContextStateMessage(m) {
+				return fmt.Errorf("canonical task completion message %d is invalid", i)
 			}
 		}
 		return nil
@@ -216,48 +314,21 @@ func ValidateContextCommitMessages(messages []*agentschema.Message) error {
 	}
 }
 
-func validateCanonicalToolBatch(messages []*agentschema.Message) error {
-	if len(messages) < 2 {
-		return errors.New("canonical tool batch requires one assistant call message and its results")
-	}
-	pending, err := ValidateCanonicalToolCallMessage(messages[0])
-	if err != nil {
-		return err
-	}
-	if len(messages) != len(messages[0].ToolCalls)+1 {
-		return errors.New("canonical tool batch must contain exactly one result per tool call")
-	}
-	for index, message := range messages[1:] {
-		if message == nil || message.Role != agentschema.ToolRole || len(message.ToolCalls) != 0 || message.TaskCompletion != nil {
-			return fmt.Errorf("canonical tool result %d is invalid", index)
-		}
-		id := strings.TrimSpace(message.ToolCallID)
-		if _, ok := pending[id]; !ok || id == "" {
-			return fmt.Errorf("canonical tool result %d has no matching call", index)
-		}
-		delete(pending, id)
-	}
-	if len(pending) != 0 {
-		return errors.New("canonical tool batch is missing tool results")
-	}
-	return nil
-}
-
-func ValidateCanonicalToolCallMessage(message *agentschema.Message) (map[string]struct{}, error) {
-	if message == nil || message.Role != agentschema.Assistant || len(message.ToolCalls) == 0 ||
-		strings.TrimSpace(message.ToolCallID) != "" || message.TaskCompletion != nil {
+func ValidateCanonicalToolCallMessage(m *agentschema.Message) (map[string]struct{}, error) {
+	if m == nil || m.Role != agentschema.Assistant || len(m.ToolCalls) == 0 ||
+		strings.TrimSpace(m.ToolCallID) != "" || m.TaskCompletion != nil {
 		return nil, errors.New("canonical tool batch requires an assistant tool-call message")
 	}
-	pending := make(map[string]struct{}, len(message.ToolCalls))
-	for _, call := range message.ToolCalls {
-		id := strings.TrimSpace(call.ID)
-		if id == "" || strings.TrimSpace(call.Function.Name) == "" {
+	pending := make(map[string]struct{}, len(m.ToolCalls))
+	for _, c := range m.ToolCalls {
+		id := strings.TrimSpace(c.ID)
+		if id == "" || strings.TrimSpace(c.Function.Name) == "" {
 			return nil, errors.New("canonical tool batch contains an invalid tool call")
 		}
-		if err := agenttool.ValidateToolArgumentsJSON(call.Function.Arguments); err != nil {
+		if err := agenttool.ValidateToolArgumentsJSON(c.Function.Arguments); err != nil {
 			return nil, fmt.Errorf("canonical tool call %q arguments: %w", id, err)
 		}
-		if _, duplicate := pending[id]; duplicate {
+		if _, dup := pending[id]; dup {
 			return nil, fmt.Errorf("canonical tool batch repeats tool call %q", id)
 		}
 		pending[id] = struct{}{}
@@ -265,18 +336,16 @@ func ValidateCanonicalToolCallMessage(message *agentschema.Message) (map[string]
 	return pending, nil
 }
 
-// ValidateContextCommit verifies an Agent-owned context sequence before a host
-// applies its own idempotent write.
-func ValidateContextCommit(request ContextCommitRequest) error {
-	if request.Identity.Stage != CommitContext {
+func ValidateContextCommit(req ContextCommitRequest) error {
+	if req.Identity.Stage != CommitContext {
 		return errors.New("canonical context commit has a non-context identity")
 	}
-	if request.Sequence < 0 {
+	if req.Sequence < 0 {
 		return errors.New("canonical context commit requires a non-negative sequence")
 	}
-	messages := make([]*agentschema.Message, len(request.Messages))
-	for index := range request.Messages {
-		messages[index] = request.Messages[index].Clone()
+	msgs := make([]*agentschema.Message, len(req.Messages))
+	for i := range req.Messages {
+		msgs[i] = req.Messages[i].Clone()
 	}
-	return ValidateContextCommitMessages(messages)
+	return ValidateContextCommitMessages(msgs)
 }

@@ -1,16 +1,33 @@
-import { useLayoutEffect, useState, type CSSProperties, type ReactNode, type RefCallback } from 'react'
+import { memo, useEffect, useLayoutEffect, useState, type CSSProperties, type ReactNode, type RefCallback } from 'react'
+import { ChevronRight, LoaderCircle } from 'lucide-react'
 import { motion, useReducedMotionConfig } from 'motion/react'
 import { useTranslation } from 'react-i18next'
-import type { AgentAskAnswer, AgentAskResolution, ChapterIllustration, ChatMessage } from '@/lib/api'
-import { agentViewNavigationAnchor, isAgentTraceView, type AgentExecutionTiming, type AgentMessageView, type AgentPartRef } from '@/lib/agent-message-view'
-import { listItem, novaEase } from '@/features/motion/motion-tokens'
+import { Collapsible, CollapsibleTrigger } from '@/components/ui/collapsible'
 import { useMotionIntensity } from '@/features/motion/motion-preferences'
+import { listItem, novaEase } from '@/features/motion/motion-tokens'
+import {
+  agentSubAgentSessionKey,
+  agentViewAskInteraction,
+  agentViewContent,
+  agentViewNavigationAnchor,
+  agentViewStableKey,
+  agentViewToRenderMessage,
+  buildAgentSubAgentTimelineGroups,
+  isAgentRunMetadataView,
+  isAgentSubAgentTimelineBridgeView,
+  isAgentSubAgentTimelineView,
+  isAgentTerminalExecutionSummaryView,
+  isAgentTraceView,
+  type AgentExecutionTiming,
+  type AgentMessageView,
+  type AgentPartRef,
+} from '@/lib/agent-message-view'
+import type { AgentAskAnswer, AgentAskResolution, ChapterIllustration, ChatMessage } from '@/lib/api'
 import { cn } from '@/lib/utils'
+import type { AgentTimelineAttachment } from './MessageList'
 import { AgentActivityShimmer, MessageItem, type AssistantMessagePresentation } from './MessageItem'
-import { AgentMessageItem } from './AgentMessageItem'
-import { AgentExecutionProcess } from './AgentExecutionProcess'
 import { VirtualizedMessageRow, useVirtualizedMessageState } from './VirtualizedMessageState'
-import { AgentRunActions } from './AgentRunActions'
+import { AgentRunActions, buildSubAgentSummaryMessage, subAgentSessionKey } from './message-metadata'
 
 export type AgentChatListItem =
   | { kind: 'empty'; key: string }
@@ -23,19 +40,7 @@ export type AgentChatListItem =
   | { kind: 'run-actions'; key: string; runId: string }
   | { kind: 'attachment'; key: string; runId: string; content: ReactNode }
 
-export function AgentChatListRow({ projectId, item, nextItem, animateAttachment = false, executionTimings, isStreaming, tailFollowActive, onProcessExpandedChange, subAgentPresentation, highlightDialogue, messageStyle, contentClassName, canMutateMessage, onEditMessage, onEditAssistantReply, onCreateBranch, onRegenerateMessage, onSwitchMessageVersion, onOpenSubAgentSession, onInsertIllustration, onReadAloud, onGenerateInteractiveImage, generatingInteractiveImageTurnId, activeSubAgentSessionKey, onApprovePlan, onContinuePlan, onExitPlanMode, onResolveAsk, onInteractiveCardLayoutChange, streamingRowRef, syncStreamingTailLayout }: {
-  projectId?: string
-  item: AgentChatListItem
-  executionTimings: ReadonlyMap<string, AgentExecutionTiming>
-  nextItem?: AgentChatListItem
-  animateAttachment?: boolean
-  isStreaming: boolean
-  tailFollowActive: boolean
-  onProcessExpandedChange?: (key: string, expanded: boolean, navigationAnchor: string) => void | Promise<void>
-  subAgentPresentation: 'card' | 'content'
-  highlightDialogue: boolean
-  messageStyle?: CSSProperties
-  contentClassName?: string
+export interface AgentChatMessageActions {
   canMutateMessage?: (view: AgentMessageView) => boolean
   onEditMessage?: (view: AgentMessageView) => void
   onEditAssistantReply?: (view: AgentMessageView) => void
@@ -53,110 +58,405 @@ export function AgentChatListRow({ projectId, item, nextItem, animateAttachment 
   onExitPlanMode?: () => void
   onResolveAsk?: (view: AgentMessageView, action: { status: 'answered'; answers: AgentAskAnswer[] } | { status: 'cancelled' }) => Promise<AgentAskResolution>
   onInteractiveCardLayoutChange?: (element?: HTMLElement) => void
-  streamingRowRef?: RefCallback<HTMLDivElement>
-  syncStreamingTailLayout?: () => void
+}
+
+export type AgentRunPresentationSection =
+  | { active: boolean; key: string; kind: 'process'; views: AgentMessageView[] }
+  | { key: string; kind: 'message'; view: AgentMessageView }
+
+export interface AgentRunPresentation {
+  key: string
+  nextIndex: number
+  runID: string
+  sections: AgentRunPresentationSection[]
+}
+
+const isVisibleMediaView = (v: AgentMessageView) =>
+  v.kind === 'interactive-image' || ((v.kind === 'tool' || v.kind === 'tool-result') && !isAgentTraceView(v))
+const isRootRunView = (v?: AgentMessageView) =>
+  Boolean(v && !v.metadata.subagent && (v.kind === 'assistant' || isAgentTraceView(v) || isVisibleMediaView(v)))
+
+/** Builds ordered process/prose sections for one contiguous root Agent cycle without mutating history. */
+export function buildAgentRunPresentation(views: AgentMessageView[], startIndex: number, isStreaming: boolean): AgentRunPresentation | null {
+  const first = views[startIndex]
+  const runID = first?.metadata.run_id?.trim() || ''
+  if (!runID || !isRootRunView(first)) return null
+  const cycle = first.metadata.agent_cycle
+
+  let settled = false
+  for (let prev = startIndex - 1; prev >= 0 && isAgentRunMetadataView(views[prev]); prev -= 1) {
+    if (views[prev].metadata.run_id === runID && isAgentTerminalExecutionSummaryView(views[prev])) settled = true
+  }
+
+  const runViews: AgentMessageView[] = []
+  let nextIndex = startIndex
+  while (nextIndex < views.length) {
+    const view = views[nextIndex]
+    if (isAgentRunMetadataView(view) && view.metadata.run_id === runID) {
+      if (isAgentTerminalExecutionSummaryView(view)) settled = true
+      nextIndex += 1
+      continue
+    }
+    const bridge = isAgentSubAgentTimelineBridgeView(view, runViews)
+    if (!view.metadata.subagent && cycle !== undefined && view.metadata.agent_cycle !== undefined && view.metadata.agent_cycle !== cycle) break
+    if ((view.metadata.run_id !== runID && !bridge) || (!isRootRunView(view) && !isAgentSubAgentTimelineView(view) && !bridge)) break
+    runViews.push(view)
+    nextIndex += 1
+  }
+  if (!runViews.length) return null
+
+  const nextCycle = views[nextIndex]?.metadata.agent_cycle
+  const active = !settled && !(nextCycle !== undefined && nextCycle !== cycle) && isStreaming
+    && !views.slice(nextIndex).some((v) => !isAgentRunMetadataView(v) && (v.kind === 'user' || v.kind === 'clear'))
+
+  let resultIndex = -1
+  for (let i = runViews.length - 1; i >= 0; i -= 1) {
+    const v = runViews[i]
+    if (v.metadata.subagent || v.kind !== 'assistant' || !agentViewContent(v).trim()) continue
+    if (v.metadata.display_phase === 'final' || v.metadata.display_phase === 'partial') { resultIndex = i; break }
+    if (!active && resultIndex < 0) resultIndex = i
+  }
+
+  const sections: AgentRunPresentationSection[] = []
+  const appendRunSections = (slice: AgentMessageView[], isActive: boolean) => {
+    let processViews: AgentMessageView[] = []
+    const flush = () => {
+      if (processViews.length) {
+        sections.push({ active: isActive, key: `process-${agentViewStableKey(processViews[0])}`, kind: 'process', views: processViews })
+        processViews = []
+      }
+    }
+    for (const view of slice) {
+      if (!isVisibleMediaView(view)) processViews.push(view)
+      else { flush(); sections.push({ key: `message-${agentViewStableKey(view)}`, kind: 'message', view }) }
+    }
+    flush()
+  }
+
+  if (resultIndex >= 0) {
+    appendRunSections(runViews.slice(0, resultIndex), false)
+    sections.push({ key: `message-${agentViewStableKey(runViews[resultIndex])}`, kind: 'message', view: runViews[resultIndex] })
+    appendRunSections(runViews.slice(resultIndex + 1), false)
+  } else {
+    appendRunSections(runViews, active)
+  }
+  return { key: `run-${runID}-${agentViewStableKey(runViews[0])}`, nextIndex, runID, sections }
+}
+
+interface AgentProcessNode { view: AgentMessageView; children: AgentProcessNode[] }
+
+function buildToolCallTree(views: AgentMessageView[]): AgentProcessNode[] {
+  const nodes: AgentProcessNode[] = views.map((view) => ({ view, children: [] }))
+  const toolIdx = new Map<string, number>()
+  nodes.forEach((n, i) => { if (n.view.kind === 'tool' && n.view.partId) toolIdx.set(n.view.partId, i) })
+  const roots: AgentProcessNode[] = []
+  nodes.forEach((n, i) => {
+    const parent = n.view.metadata.parent_call_id ? toolIdx.get(n.view.metadata.parent_call_id) : undefined
+    if (parent === undefined || parent >= i) roots.push(n)
+    else nodes[parent].children.push(n)
+  })
+  return roots
+}
+
+function agentMessageItemKey(view: AgentMessageView, index: number) {
+  const prefix = view.kind === 'clear' ? 'clear' : 'message'
+  const stableKey = agentViewStableKey(view)
+  return stableKey ? `${prefix}-${stableKey}` : view.metadata.created_at ? `${prefix}-${view.metadata.created_at}-${index}` : `${prefix}-${index}`
+}
+
+export function buildAgentChatListItems({ views, isStreaming, activeRunId, isExecutionActive, visibleActivityContent, collapseTraceGroups, groupSubAgentTimeline, timelineAttachments, disclosures = {}, activeTraceDisplay = 'expanded' }: {
+  views: AgentMessageView[]
+  isStreaming: boolean
+  activeRunId?: string
+  isExecutionActive: boolean
+  visibleActivityContent: string
+  collapseTraceGroups: boolean
+  groupSubAgentTimeline: boolean
+  timelineAttachments: AgentTimelineAttachment[]
+  disclosures?: Record<string, boolean>
+  activeTraceDisplay?: 'expanded' | 'collapsed'
+}): AgentChatListItem[] {
+  if (!isStreaming && views.every(isAgentRunMetadataView)) return [{ kind: 'empty', key: 'empty' }]
+  const items: AgentChatListItem[] = []
+  const subAgentGroups = groupSubAgentTimeline ? buildAgentSubAgentTimelineGroups(views) : []
+  const subAgentByStart = new Map(subAgentGroups.map((g) => [g.startIndex, g]))
+  const groupedSubAgentIdx = new Set(subAgentGroups.flatMap((g) => g.viewIndexes))
+
+  function appendProcess(key: string, processViews: AgentMessageView[], active: boolean, sourceIndex: number, showTiming: boolean, owner?: { runId: string; navigationAnchor: string }) {
+    const deferred = processViews.some((v) => v.metadata.execution_details_deferred)
+    const running = !deferred && (active || processViews.some((v) => v.streaming || v.status === 'running'))
+    const expanded = !deferred && (disclosures[key] ?? (running && activeTraceDisplay === 'expanded'))
+    const runId = owner?.runId || processViews.findLast((v) => v.metadata.run_id)?.metadata.run_id || ''
+    const navigationAnchor = owner?.navigationAnchor || processViews.map(agentViewNavigationAnchor).findLast(Boolean) || ''
+    items.push({ kind: 'process', key, views: processViews, runId, running, expanded, showTiming, navigationAnchor })
+    const appendNodes = (nodes: AgentProcessNode[], depth: number) => {
+      const groups = groupSubAgentTimeline ? buildAgentSubAgentTimelineGroups(nodes.map((n) => n.view)) : []
+      const byStart = new Map(groups.map((g) => [g.startIndex, g]))
+      const grouped = new Set(groups.flatMap((g) => g.viewIndexes))
+      nodes.forEach((node, index) => {
+        const group = byStart.get(index)
+        if (group) {
+          const approval = group.views.find((v) => agentViewAskInteraction(v)?.status === 'pending')
+          if (approval) items.push({ kind: 'message', key: `message-${agentViewStableKey(approval)}`, view: approval, sourceIndex, processKey: key, depth, ownerRunId: runId, navigationAnchor })
+          else {
+            const summary = buildSubAgentSummaryMessage(group.views)
+            if (summary) items.push({ kind: 'legacy-message', key: `subagent-${group.key}`, message: summary, openView: group.views[0], sourceIndex, processKey: key, depth, ownerRunId: runId, navigationAnchor })
+          }
+          return
+        }
+        if (grouped.has(index)) return
+        const v = node.view
+        if (!(v.kind === 'reasoning' && !v.streaming && !agentViewContent(v).trim())) {
+          items.push({ kind: 'message', key: agentMessageItemKey(v, sourceIndex), view: v, sourceIndex, processKey: key, depth, ownerRunId: runId, navigationAnchor })
+        }
+        appendNodes(node.children, depth + 1)
+      })
+    }
+    appendNodes(buildToolCallTree(expanded ? processViews : processViews.filter((v) => agentViewAskInteraction(v)?.status === 'pending' || v.status === 'error')), 0)
+  }
+
+  for (let i = 0; i < views.length; i += 1) {
+    const view = views[i]
+    if (isAgentRunMetadataView(view)) continue
+    const subGroup = subAgentByStart.get(i)
+    if (subGroup) {
+      const pendingApproval = subGroup.views.find((v) => agentViewAskInteraction(v)?.status === 'pending')
+      const approvalMsg = pendingApproval ? agentViewToRenderMessage(pendingApproval) : null
+      if (pendingApproval && approvalMsg) {
+        items.push({ kind: 'legacy-message', key: `subagent-approval-${subGroup.key || i}`, message: approvalMsg, sourceIndex: i, openView: pendingApproval })
+        continue
+      }
+      const summary = buildSubAgentSummaryMessage(subGroup.views)
+      if (summary) {
+        items.push({ kind: 'legacy-message', key: `subagent-${subGroup.key || i}`, message: summary, sourceIndex: i, openView: subGroup.views[0] })
+        continue
+      }
+    }
+    if (groupedSubAgentIdx.has(i)) continue
+    if (collapseTraceGroups) {
+      const run = buildAgentRunPresentation(views, i, isExecutionActive)
+      if (run) {
+        const owner = { runId: run.runID, navigationAnchor: run.sections.flatMap((s) => s.kind === 'process' ? s.views : [s.view]).map(agentViewNavigationAnchor).findLast(Boolean) || '' }
+        const timedKey = (run.sections.find((s) => s.kind === 'process' && s.active) || run.sections.find((s) => s.kind === 'process'))?.key
+        for (const s of run.sections) {
+          if (s.kind === 'message') items.push({ kind: 'message', key: s.key, view: s.view, sourceIndex: i })
+          else appendProcess(s.key, s.views, s.active, i, s.key === timedKey, owner)
+        }
+        const next = views[run.nextIndex]
+        if (!isStreaming && !run.sections.some((s) => s.kind === 'process' && s.active)
+          && !run.sections.some((s) => s.kind === 'message' && s.view.kind === 'assistant')
+          && !(next?.kind === 'error' && next.metadata.run_id === run.runID)) {
+          items.push({ kind: 'run-actions', key: `${run.key}-actions`, runId: run.runID })
+        }
+        i = run.nextIndex - 1
+        continue
+      }
+      if (isAgentTraceView(view)) {
+        const traceViews: AgentMessageView[] = []
+        let nextIndex = i
+        while (nextIndex < views.length && isAgentTraceView(views[nextIndex])) { traceViews.push(views[nextIndex]); nextIndex += 1 }
+        const activeTrace = isExecutionActive && !views.slice(nextIndex).some((v) => !isAgentRunMetadataView(v) && (v.kind === 'user' || (v.kind === 'assistant' && Boolean(agentViewContent(v).trim()))))
+        appendProcess(`trace-${agentViewStableKey(traceViews[0]) || i}`, traceViews, activeTrace, i, true)
+        i = nextIndex - 1
+        continue
+      }
+    }
+    if (view.kind === 'clear') {
+      items.push({ kind: 'clear', key: agentMessageItemKey(view, i), createdAt: (typeof view.data.created_at === 'string' ? view.data.created_at : '') || view.metadata.created_at })
+      continue
+    }
+    items.push({ kind: 'message', key: agentMessageItemKey(view, i), view, sourceIndex: i })
+  }
+
+  for (const attachment of timelineAttachments) {
+    const runId = attachment.runId.trim()
+    if (!runId) continue
+    let insertAt = -1
+    for (let i = items.length - 1; i >= 0; i -= 1) if (chatListItemRunID(items[i]) === runId) { insertAt = i + 1; break }
+    if (insertAt < 0) continue
+    while (insertAt < items.length && items[insertAt]?.kind === 'attachment') insertAt += 1
+    items.splice(insertAt, 0, { kind: 'attachment', key: `attachment-${attachment.id}`, runId, content: attachment.content })
+  }
+
+  if (isStreaming) {
+    if (visibleActivityContent) {
+      items.push({
+        kind: 'activity',
+        key: `activity-${visibleActivityContent.length}`,
+        content: visibleActivityContent,
+        runId: activeRunId && !items.some((item) => chatListItemRunID(item) === activeRunId) ? activeRunId : undefined,
+      })
+    } else if (!views.length) {
+      items.push({ kind: 'typing', key: 'typing' })
+    }
+  }
+  return items
+}
+
+const AgentMessageItem = memo(function AgentMessageItem({ projectId, view, assistantPresentation, highlightDialogue = false, messageStyle, subAgentPresentation = 'card', isStreaming, actions }: {
+  projectId?: string; view: AgentMessageView; assistantPresentation?: AssistantMessagePresentation; highlightDialogue?: boolean
+  messageStyle?: CSSProperties; subAgentPresentation?: 'card' | 'content'; isStreaming: boolean; actions: AgentChatMessageActions
+}) {
+  const message = agentViewToRenderMessage(view)
+  if (!message) return null
+  const canMutate = !isStreaming && actions.canMutateMessage?.(view) !== false
+  const openSubAgent = actions.onOpenSubAgentSession ? (opened: typeof message) => {
+    const sessionKey = subAgentSessionKey(opened)
+    if (sessionKey) actions.onOpenSubAgentSession!({ ...view, metadata: { ...view.metadata, subagent: true, subagent_session_id: sessionKey } })
+  } : undefined
+  return (
+    <MessageItem
+      projectId={projectId}
+      message={message}
+      assistantPresentation={assistantPresentation}
+      highlightDialogue={highlightDialogue}
+      messageStyle={messageStyle}
+      onEdit={canMutate && actions.onEditMessage ? () => actions.onEditMessage!(view) : undefined}
+      onEditAssistantReply={canMutate && actions.onEditAssistantReply ? () => actions.onEditAssistantReply!(view) : undefined}
+      onCreateBranch={!isStreaming && actions.onCreateBranch ? () => actions.onCreateBranch!(view) : undefined}
+      onRegenerate={canMutate && actions.onRegenerateMessage ? () => actions.onRegenerateMessage!(view) : undefined}
+      onSwitchVersion={!isStreaming && actions.onSwitchMessageVersion ? (_m, dir) => actions.onSwitchMessageVersion!(view, dir) : undefined}
+      onOpenSubAgentSession={openSubAgent}
+      onInsertIllustration={actions.onInsertIllustration}
+      onReadAloud={actions.onReadAloud ? () => actions.onReadAloud!(view) : undefined}
+      onGenerateInteractiveImage={!isStreaming && actions.onGenerateInteractiveImage ? () => actions.onGenerateInteractiveImage!(view) : undefined}
+      generatingInteractiveImageTurnId={actions.generatingInteractiveImageTurnId}
+      activeSubAgentSessionKey={actions.activeSubAgentSessionKey}
+      subAgentPresentation={subAgentPresentation}
+      onApprovePlan={!isStreaming && actions.onApprovePlan ? () => actions.onApprovePlan!(view.ref) : undefined}
+      onContinuePlan={!isStreaming && actions.onContinuePlan ? () => actions.onContinuePlan!(view) : undefined}
+      onExitPlanMode={!isStreaming ? actions.onExitPlanMode : undefined}
+      onInteractiveCardLayoutChange={actions.onInteractiveCardLayoutChange}
+      onResolveAsk={actions.onResolveAsk ? (_m, action) => actions.onResolveAsk!(view, action) : undefined}
+    />
+  )
+})
+
+function AgentExecutionProcess({ views, running, expanded, onExpandedChange, timing }: {
+  views: AgentMessageView[]; running: boolean; expanded: boolean; onExpandedChange: (expanded: boolean) => void | Promise<void>; timing?: AgentExecutionTiming
 }) {
   const { t } = useTranslation()
-  const isLast = !nextItem
-  // Consecutive trace rows share the spacing used inside AgentExecutionProcess.
-  const continuesTrace = item.kind === 'message' && isAgentTraceView(item.view)
-    && nextItem?.kind === 'message' && isAgentTraceView(nextItem.view)
-  const turnAnchor = chatListItemNavigationAnchor(item)
-  const renderMessageView = (view: AgentMessageView, key?: string, assistantPresentation: AssistantMessagePresentation = 'message') => {
-    const mutationsAllowed = canMutateMessage?.(view) !== false
-    return (
-      <AgentMessageItem
-        projectId={projectId}
-        key={key}
-        view={view}
-        assistantPresentation={assistantPresentation}
-        highlightDialogue={highlightDialogue}
-        messageStyle={messageStyle}
-        onEditMessage={isStreaming || !mutationsAllowed ? undefined : onEditMessage}
-        onEditAssistantReply={isStreaming || !mutationsAllowed ? undefined : onEditAssistantReply}
-        onCreateBranch={isStreaming ? undefined : onCreateBranch}
-        onRegenerateMessage={isStreaming || !mutationsAllowed ? undefined : onRegenerateMessage}
-        onSwitchMessageVersion={isStreaming || !mutationsAllowed ? undefined : onSwitchMessageVersion}
-        onOpenSubAgentSession={onOpenSubAgentSession}
-        onInsertIllustration={onInsertIllustration}
-        onReadAloud={onReadAloud}
-        onGenerateInteractiveImage={isStreaming ? undefined : onGenerateInteractiveImage}
-        generatingInteractiveImageTurnId={generatingInteractiveImageTurnId}
-        activeSubAgentSessionKey={activeSubAgentSessionKey}
-        subAgentPresentation={subAgentPresentation}
-        onApprovePlan={isStreaming ? undefined : onApprovePlan}
-        onContinuePlan={isStreaming ? undefined : onContinuePlan}
-        onExitPlanMode={isStreaming ? undefined : onExitPlanMode}
-        onResolveAsk={onResolveAsk}
-        onInteractiveCardLayoutChange={onInteractiveCardLayoutChange}
-      />
-    )
+  const [loading, setLoading] = useState(false)
+  const [failed, setFailed] = useState(false)
+  const [, refresh] = useState(0)
+  const hasFinalDuration = timing?.durationMS !== undefined && Number.isFinite(timing.durationMS) && timing.durationMS >= 0
+  const hasLiveStart = running && timing?.startedAtMS !== undefined && Number.isFinite(timing.startedAtMS)
+
+  useEffect(() => {
+    if (hasFinalDuration || !hasLiveStart) return undefined
+    const interval = window.setInterval(() => refresh((v) => v + 1), 1_000)
+    return () => window.clearInterval(interval)
+  }, [hasFinalDuration, hasLiveStart, timing?.startedAtMS])
+
+  const durationMs = hasFinalDuration ? (timing.durationMS as number) : hasLiveStart ? Math.max(0, Date.now() - (timing?.startedAtMS as number)) : -1
+  const totalSec = durationMs >= 0 ? Math.floor(durationMs / 1_000) : -1
+  const totalMin = totalSec >= 0 ? Math.floor(totalSec / 60) : 0
+  const duration = totalSec < 0 ? '' : totalMin === 0 ? `${totalSec}s` : totalMin < 60 ? `${totalMin}m${totalSec % 60}s` : `${Math.floor(totalMin / 60)}h${totalMin % 60}m${totalSec % 60}s`
+
+  const changeExpanded = async (next: boolean) => {
+    setLoading(true); setFailed(false)
+    try { await onExpandedChange(next) } catch (err) { console.error('[agent-execution] load execution details failed', err); setFailed(true) } finally { setLoading(false) }
   }
+
+  const progressCount = views.filter((v) => !v.metadata.subagent && v.kind === 'assistant' && agentViewContent(v).trim()).length
+  const toolCount = views.filter((v) => v.kind === 'tool').length
+  const subAgentCount = new Set(views.filter(isAgentSubAgentTimelineView).map(agentSubAgentSessionKey)).size
+  const label = [
+    running ? t('chat.trace.executing') : t('chat.trace.execution'),
+    progressCount > 0 ? t('chat.trace.progressUpdates', { count: progressCount }) : '',
+    toolCount > 0 ? t('chat.trace.toolCalls', { count: toolCount }) : '',
+    subAgentCount > 0 ? t('chat.subagent.label') : '',
+  ].filter(Boolean).join(' · ')
+
+  return (
+    <div className="flex justify-start" data-agent-execution-process>
+      <Collapsible open={expanded} onOpenChange={(next) => void changeExpanded(next)} className="w-full">
+        <CollapsibleTrigger type="button" aria-controls={undefined} disabled={loading} aria-busy={loading} className="group flex w-full min-w-0 flex-wrap items-center gap-1 py-1 text-left text-xs text-[var(--nova-text-muted)] transition-colors hover:text-[var(--nova-text)]">
+          {running && <span aria-hidden="true" className="size-1.5 animate-pulse rounded-full bg-[var(--nova-text-muted)]" />}
+          <span>{label}</span>
+          {loading && <LoaderCircle aria-label={t('common.loading')} className="size-3 animate-spin" />}
+          {failed && <span role="alert">{t('chat.history.loadExecutionFailed')}</span>}
+          {duration && <><span aria-hidden="true">·</span><span className="font-mono tabular-nums">{duration}</span></>}
+          <ChevronRight aria-hidden="true" data-agent-execution-toggle-icon className={`size-3 opacity-60 transition-[transform,opacity] duration-[var(--nova-motion-fast)] ease-[var(--nova-panel-motion-ease)] group-hover:opacity-100 ${expanded ? 'rotate-90' : ''}`} />
+        </CollapsibleTrigger>
+      </Collapsible>
+    </div>
+  )
+}
+
+export function AgentChatListRow(props: AgentChatMessageActions & {
+  projectId?: string; item: AgentChatListItem; executionTimings: ReadonlyMap<string, AgentExecutionTiming>
+  nextItem?: AgentChatListItem; animateAttachment?: boolean; isStreaming: boolean; tailFollowActive: boolean
+  onProcessExpandedChange?: (key: string, expanded: boolean, navigationAnchor: string) => void | Promise<void>
+  subAgentPresentation: 'card' | 'content'; highlightDialogue: boolean; messageStyle?: CSSProperties
+  contentClassName?: string; streamingRowRef?: RefCallback<HTMLDivElement>; syncStreamingTailLayout?: () => void
+}) {
+  const { projectId, item, nextItem, animateAttachment = false, executionTimings, isStreaming, tailFollowActive, onProcessExpandedChange, subAgentPresentation, highlightDialogue, messageStyle, contentClassName, streamingRowRef, syncStreamingTailLayout } = props
+  const { t } = useTranslation()
+  const isLast = !nextItem
+  const continuesTrace = item.kind === 'message' && isAgentTraceView(item.view) && nextItem?.kind === 'message' && isAgentTraceView(nextItem.view)
+
   useLayoutEffect(() => {
     if (isLast && tailFollowActive) syncStreamingTailLayout?.()
   }, [isLast, item, syncStreamingTailLayout, tailFollowActive])
 
-  // A translated active tail would visibly move after its bottom anchor is captured.
   return (
     <VirtualizedMessageRow value={item.key}>
-    <motion.div
-      ref={isLast ? streamingRowRef : undefined}
-      data-nova-chat-item={item.kind}
-      data-agent-execution-content={'processKey' in item ? item.processKey : undefined}
-      data-tool-call-depth={'depth' in item ? item.depth : undefined}
-      data-nova-chat-tail-row={isLast ? '' : undefined}
-      data-nova-chat-row-key={item.key}
-      data-nova-chat-turn-anchor={turnAnchor}
-      style={'depth' in item && item.depth ? { paddingInlineStart: `${24 + Math.min(item.depth, 4) * 12}px` } : undefined}
-      className={cn('min-w-0 px-6', contentClassName, isLast ? 'pb-0' : continuesTrace || ('processKey' in item && item.processKey) || item.kind === 'process' ? 'pb-2' : 'pb-4')}
-      variants={listItem}
-      initial={item.kind === 'attachment' || (isLast && isStreaming) ? false : 'initial'}
-      animate="animate"
-      transition={{ duration: 0.18, ease: novaEase }}
-    >
-      {item.kind === 'empty' ? (
-        <div className="flex min-h-[240px] items-center justify-center">
-          <div className="rounded-lg border border-[var(--nova-border)] bg-[var(--nova-surface)] px-4 py-3 text-center text-sm text-[var(--nova-text-muted)] shadow-[0_14px_34px_rgba(0,0,0,0.22)]">
-            {t('chat.empty')}
+      <motion.div
+        ref={isLast ? streamingRowRef : undefined}
+        data-nova-chat-item={item.kind}
+        data-agent-execution-content={'processKey' in item ? item.processKey : undefined}
+        data-tool-call-depth={'depth' in item ? item.depth : undefined}
+        data-nova-chat-tail-row={isLast ? '' : undefined}
+        data-nova-chat-row-key={item.key}
+        data-nova-chat-turn-anchor={chatListItemNavigationAnchor(item)}
+        style={'depth' in item && item.depth ? { paddingInlineStart: `${24 + Math.min(item.depth, 4) * 12}px` } : undefined}
+        className={cn('min-w-0 px-6', contentClassName, isLast ? 'pb-0' : continuesTrace || ('processKey' in item && item.processKey) || item.kind === 'process' ? 'pb-2' : 'pb-4')}
+        variants={listItem}
+        initial={item.kind === 'attachment' || (isLast && isStreaming) ? false : 'initial'}
+        animate="animate"
+        transition={{ duration: 0.18, ease: novaEase }}
+      >
+        {item.kind === 'empty' ? (
+          <div className="flex min-h-[240px] items-center justify-center">
+            <div className="rounded-lg border border-[var(--nova-border)] bg-[var(--nova-surface)] px-4 py-3 text-center text-sm text-[var(--nova-text-muted)] shadow-[0_14px_34px_rgba(0,0,0,0.22)]">{t('chat.empty')}</div>
           </div>
-        </div>
-      ) : item.kind === 'typing' ? (
-        <div className="flex justify-start">
-          <div className="px-1 py-2">
-            <span className="inline-block h-2 w-2 animate-pulse rounded-full bg-[var(--nova-text-muted)]" />
+        ) : item.kind === 'typing' ? (
+          <div className="flex justify-start"><div className="px-1 py-2"><span className="inline-block h-2 w-2 animate-pulse rounded-full bg-[var(--nova-text-muted)]" /></div></div>
+        ) : item.kind === 'activity' ? (
+          <AgentActivityShimmer content={item.content} />
+        ) : item.kind === 'clear' ? (
+          <div className="flex items-center gap-3 py-1" role="separator" aria-label={t('chat.contextCleared')}>
+            <div className="h-px flex-1 bg-[var(--nova-border)]" />
+            <div className="rounded-full border border-[var(--nova-border)] bg-[var(--nova-surface-2)] px-3 py-1 text-[11px] text-[var(--nova-text-muted)]">
+              {t('chat.contextClearedDetail', { time: item.createdAt ? ` · ${new Date(item.createdAt).toLocaleString()}` : '' })}
+            </div>
+            <div className="h-px flex-1 bg-[var(--nova-border)]" />
           </div>
-        </div>
-      ) : item.kind === 'activity' ? (
-        <AgentActivityShimmer content={item.content} />
-      ) : item.kind === 'clear' ? (
-        <ContextClearDivider createdAt={item.createdAt} />
-      ) : item.kind === 'process' ? (
-        <AgentExecutionProcess views={item.views} running={item.running} expanded={item.expanded}
-          onExpandedChange={expanded => onProcessExpandedChange?.(item.key, expanded, item.navigationAnchor)}
-          timing={item.showTiming ? executionTimings.get(item.runId) : undefined} />
-      ) : item.kind === 'run-actions' ? (
-        <div className="flex flex-wrap items-center gap-2 px-1"><AgentRunActions projectId={projectId} runID={item.runId} /></div>
-      ) : item.kind === 'attachment' ? (
-        <TimelineAttachment enter={animateAttachment}>{item.content}</TimelineAttachment>
-      ) : item.kind === 'legacy-message' ? (
-        <MessageItem
-          projectId={projectId}
-          message={item.message}
-          highlightDialogue={highlightDialogue}
-          messageStyle={messageStyle}
-          onOpenSubAgentSession={item.openView && onOpenSubAgentSession ? () => onOpenSubAgentSession(item.openView as AgentMessageView) : undefined}
-          activeSubAgentSessionKey={activeSubAgentSessionKey}
-          onResolveAsk={item.openView && onResolveAsk ? (_message, action) => onResolveAsk(item.openView as AgentMessageView, action) : undefined}
-        />
-      ) : (
-        renderMessageView(item.view, undefined, item.processKey && item.view.kind === 'assistant' ? 'progress' : 'message')
-      )}
-    </motion.div>
+        ) : item.kind === 'process' ? (
+          <AgentExecutionProcess views={item.views} running={item.running} expanded={item.expanded} onExpandedChange={(expanded) => onProcessExpandedChange?.(item.key, expanded, item.navigationAnchor)} timing={item.showTiming ? executionTimings.get(item.runId) : undefined} />
+        ) : item.kind === 'run-actions' ? (
+          <div className="flex flex-wrap items-center gap-2 px-1"><AgentRunActions projectId={projectId} runID={item.runId} /></div>
+        ) : item.kind === 'attachment' ? (
+          <TimelineAttachment enter={animateAttachment}>{item.content}</TimelineAttachment>
+        ) : item.kind === 'legacy-message' ? (
+          <MessageItem
+            projectId={projectId} message={item.message} highlightDialogue={highlightDialogue} messageStyle={messageStyle}
+            onOpenSubAgentSession={item.openView && props.onOpenSubAgentSession ? () => props.onOpenSubAgentSession!(item.openView!) : undefined}
+            activeSubAgentSessionKey={props.activeSubAgentSessionKey}
+            onResolveAsk={item.openView && props.onResolveAsk ? (_m, action) => props.onResolveAsk!(item.openView!, action) : undefined}
+          />
+        ) : (
+          <AgentMessageItem
+            projectId={projectId} view={item.view} assistantPresentation={item.processKey && item.view.kind === 'assistant' ? 'progress' : 'message'}
+            highlightDialogue={highlightDialogue} messageStyle={messageStyle} subAgentPresentation={subAgentPresentation} isStreaming={isStreaming} actions={props}
+          />
+        )}
+      </motion.div>
     </VirtualizedMessageRow>
   )
 }
 
-/** Animate only a newly finished live run, once across virtual row remounts. */
 function TimelineAttachment({ enter, children }: { enter: boolean; children: ReactNode }) {
   const [revealed, setRevealed] = useVirtualizedMessageState('attachment-revealed', false)
   const [animateEntry] = useState(() => enter && !revealed)
@@ -167,7 +467,6 @@ function TimelineAttachment({ enter, children }: { enter: boolean; children: Rea
     <motion.div
       className="overflow-hidden"
       data-nova-timeline-attachment
-      // Virtuoso needs a non-zero initial measurement for a new row.
       initial={animateEntry && motionIntensity !== 'off' ? { height: reducedMotion ? 'auto' : 1, opacity: 0 } : false}
       animate={{ height: 'auto', opacity: 1 }}
       transition={{ height: { duration: reducedMotion ? 0 : 0.2, ease: novaEase }, opacity: { duration: motionIntensity === 'off' ? 0 : 0.14 } }}
@@ -182,8 +481,7 @@ export function chatListItemRunID(item: AgentChatListItem): string {
   if (item.kind === 'activity') return item.runId || ''
   if (item.kind === 'message') return item.view.metadata.run_id || ''
   if (item.kind === 'legacy-message') return item.message.run_id || item.openView?.metadata.run_id || ''
-  if (item.kind === 'process' || item.kind === 'run-actions') return item.runId
-  if (item.kind === 'attachment') return item.runId
+  if (item.kind === 'process' || item.kind === 'run-actions' || item.kind === 'attachment') return item.runId
   return ''
 }
 
@@ -194,19 +492,4 @@ export function chatListItemNavigationAnchor(item?: AgentChatListItem) {
   if (item.kind === 'legacy-message') return item.message.navigation_turn_id || item.message.turn_id || ''
   if (item.kind === 'process') return item.navigationAnchor
   return ''
-}
-
-function ContextClearDivider({ createdAt }: { createdAt?: string }) {
-  const { t } = useTranslation()
-  const timeText = createdAt ? new Date(createdAt).toLocaleString() : ''
-
-  return (
-    <div className="flex items-center gap-3 py-1" role="separator" aria-label={t('chat.contextCleared')}>
-      <div className="h-px flex-1 bg-[var(--nova-border)]" />
-      <div className="rounded-full border border-[var(--nova-border)] bg-[var(--nova-surface-2)] px-3 py-1 text-[11px] text-[var(--nova-text-muted)]">
-        {t('chat.contextClearedDetail', { time: timeText ? ` · ${timeText}` : '' })}
-      </div>
-      <div className="h-px flex-1 bg-[var(--nova-border)]" />
-    </div>
-  )
 }

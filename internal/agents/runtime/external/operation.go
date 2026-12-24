@@ -1,28 +1,52 @@
 package external
 
 import (
+	"bytes"
+	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"strings"
 	"sync"
 	"time"
 
+	"denova/config"
 	agentattachment "denova/internal/agents/attachment"
+	agentchat "denova/internal/agents/chat"
 	agentrun "denova/internal/agents/run"
 	externaljournal "denova/internal/agents/runtime/external/journal"
 	"denova/internal/agents/session"
 	agenttool "denova/internal/agents/tool"
+	"denova/internal/agents/toolapproval"
+	"denova/internal/agents/toolruntime"
 	"denova/internal/i18n"
 	"denova/internal/observability"
 
+	agentinteraction "github.com/alfredxw/denova/agent/lifecycle/interaction"
 	agentschema "github.com/alfredxw/denova/agent/schema"
+	sdktool "github.com/alfredxw/denova/agent/tool"
+	publicresult "github.com/alfredxw/denova/agent/tool/result"
 )
 
-// Operation is one accepted command. Wait executes at most once and must run
-// under the product task context, never an HTTP/SSE connection context.
+type preparedTool struct {
+	definition sdktool.ToolDefinition
+	snapshot   sdktool.ToolDefinitionSnapshot
+}
+
+type toolAttempt struct {
+	call   ToolCall
+	done   chan struct{}
+	result ToolResult
+	err    error
+}
+
+// Operation is one accepted external attempt. Wait runs at most once under the
+// product task context, never an HTTP/SSE connection context.
 type Operation struct {
 	service         *Service
 	request         StartRequest
@@ -40,173 +64,157 @@ type Operation struct {
 	mutations       []agenttool.Mutation
 	usage           *agentschema.TokenUsage
 	output          strings.Builder
-	committedOutput int // prefix persisted with accepted guidance
+	committedOutput int
 }
 
-func (operation *Operation) Receipt() agentrun.CommandReceipt { return operation.receipt }
-func (operation *Operation) Replayed() bool                   { return operation.replayed }
-
-// ConsumedGuidance identifies the accepted prefix when replaying a completed
-// product attempt. Instructions arriving after its commit stay pending.
-func (operation *Operation) ConsumedGuidance() int {
-	operation.mu.Lock()
-	defer operation.mu.Unlock()
-	return operation.request.GuidanceCount
+func (op *Operation) key() string {
+	return op.request.ProjectID + "\x00" + op.incarnation + "\x00" + op.id
 }
+func (op *Operation) Receipt() agentrun.CommandReceipt { return op.receipt }
+func (op *Operation) Replayed() bool                   { return op.replayed }
+func (op *Operation) ConsumedGuidance() int {
+	op.mu.Lock()
+	defer op.mu.Unlock()
+	return op.request.GuidanceCount
+}
+func (op *Operation) addUsage(u *agentschema.TokenUsage) { op.usage = AddUsage(op.usage, u) }
 
-func (operation *Operation) Wait(ctx context.Context) agentrun.Outcome {
-	operation.once.Do(func() {
-		if operation.replayed {
-			operation.outcome = operation.savedOutcome(ctx)
+func (op *Operation) Wait(ctx context.Context) agentrun.Outcome {
+	op.once.Do(func() {
+		if op.replayed {
+			op.outcome = op.savedOutcome(ctx)
 			return
 		}
 		defer func() {
-			operation.service.mu.Lock()
-			delete(operation.service.active, operation.key())
-			operation.service.mu.Unlock()
+			op.service.mu.Lock()
+			delete(op.service.active, op.key())
+			op.service.mu.Unlock()
 		}()
 		var result Result
 		var runErr error
 		var runtimeSession *RuntimeSession
 		runCtx, cancel := context.WithCancel(ctx)
-		operation.mu.Lock()
-		operation.runContext = runCtx
-		operation.mu.Unlock()
+		op.mu.Lock()
+		op.runContext = runCtx
+		op.mu.Unlock()
 		func() {
 			defer func() {
-				if value := recover(); value != nil {
-					runErr = fmt.Errorf("external adapter panic: %v", value)
-					slog.ErrorContext(ctx, "External adapter panicked", "operation_id", operation.id, "error", runErr)
+				if v := recover(); v != nil {
+					runErr = fmt.Errorf("external adapter panic: %v", v)
+					slog.ErrorContext(ctx, "External adapter panicked", "operation_id", op.id, "error", runErr)
 				}
 			}()
-			// Publish acceptance before provider setup or context maintenance. A
-			// reconnect must become a live stream even while the model is silent.
-			operation.send(agentrun.Event{Type: "agent_cycle_started", Data: map[string]any{
-				"id": operation.id + "-output", "command_id": operation.request.CommandID,
+			op.send(agentrun.Event{Type: "agent_cycle_started", Data: map[string]any{
+				"id": op.id + "-output", "command_id": op.request.CommandID,
 				"run_started_at": time.Now().UTC().Format(time.RFC3339Nano),
-				"attachments":    agentattachment.Descriptors(operation.request.Message.Attachments),
+				"attachments":    agentattachment.Descriptors(op.request.Message.Attachments),
 			}})
-			if effect := operation.request.InputCommitEffect; effect != nil {
-				runErr = effect.Apply(runCtx, agentrun.InputCommitEffectRequest{CommandID: operation.request.CommandID,
-					OperationID: operation.id, Cycle: 1, Hash: operation.request.Fingerprint})
-				if runErr != nil {
+			if effect := op.request.InputCommitEffect; effect != nil {
+				if runErr = effect.Apply(runCtx, agentrun.InputCommitEffectRequest{
+					CommandID: op.request.CommandID, OperationID: op.id, Cycle: 1, Hash: op.request.Fingerprint,
+				}); runErr != nil {
 					return
 				}
 			}
-			if runtime := operation.request.Runtime; runtime != nil {
-				var response SessionResult
-				response, runErr = runtime.Run(runCtx, SessionRequest{
-					Key:      operation.request.ProjectID + "/" + operation.request.Session.ID + "/" + operation.incarnation,
-					Boundary: operation.request.SourceBoundary, Input: operation.request.Input,
-					Prepare: operation.prepareRuntimeInput,
-				}, operation)
-				result, runtimeSession = response.Result, response.Session
+			if rt := op.request.Runtime; rt != nil {
+				var resp SessionResult
+				resp, runErr = rt.Run(runCtx, SessionRequest{
+					Key:      op.request.ProjectID + "/" + op.request.Session.ID + "/" + op.incarnation,
+					Boundary: op.request.SourceBoundary, Input: op.request.Input, Prepare: op.prepareRuntimeInput,
+				}, op)
+				result, runtimeSession = resp.Result, resp.Session
+			} else if input, err := op.prepareRuntimeInput(runCtx, op.request.Input, op.request.Adapter); err != nil {
+				runErr = err
 			} else {
-				var input Input
-				input, runErr = operation.prepareHistory(runCtx)
-				if runErr == nil {
-					result, runErr = operation.request.Adapter.Run(runCtx, input, operation)
-				}
+				result, runErr = op.request.Adapter.Run(runCtx, input, op)
 			}
-			operation.addUsage(result.Usage)
+			op.addUsage(result.Usage)
 		}()
 		if runtimeSession != nil {
 			defer runtimeSession.Close()
 		}
-		operation.mu.Lock()
-		operation.closed = true
-		// Adapters may return no Result on cancellation, disconnect or panic.
-		// Preserve the public text already delivered to the user in every case.
-		if (runErr != nil || ctx.Err() != nil) && operation.output.Len() > 0 {
-			result.Text = operation.output.String()
+		op.mu.Lock()
+		op.closed = true
+		if (runErr != nil || ctx.Err() != nil) && op.output.Len() > 0 {
+			result.Text = op.output.String()
 		}
-		if operation.committedOutput > 0 {
-			result.Text = operation.output.String()[operation.committedOutput:]
+		if op.committedOutput > 0 {
+			result.Text = op.output.String()[op.committedOutput:]
 		}
-		operation.mu.Unlock()
+		op.mu.Unlock()
 		cancel()
-		operation.workers.Wait()
+		op.workers.Wait()
+
 		status := externaljournal.Completed
 		if runErr != nil {
 			status = externaljournal.Failed
 		}
 		if ctx.Err() != nil {
-			status = externaljournal.Cancelled
-			runErr = ctx.Err()
+			status, runErr = externaljournal.Cancelled, ctx.Err()
 			if errors.Is(context.Cause(ctx), ErrSuspended) || errors.Is(context.Cause(ctx), ErrSteered) {
 				status = externaljournal.Interrupted
 			}
 		}
-		settled, err := operation.close(context.WithoutCancel(ctx), status, result)
+		settled, err := op.close(context.WithoutCancel(ctx), status, result)
 		if err != nil {
-			runErr = errors.Join(runErr, err)
-			settled = externaljournal.Interrupted
-			slog.ErrorContext(ctx, "External operation settlement failed", "operation_id", operation.id, "error", err)
+			runErr, settled = errors.Join(runErr, err), externaljournal.Interrupted
+			slog.ErrorContext(ctx, "External operation settlement failed", "operation_id", op.id, "error", err)
 		}
-		operation.outcome = projectOutcome(settled, result.Text, runErr)
-		if settled == externaljournal.Completed && runtimeSession != nil && operation.request.AfterCommit != nil {
-			runtimeSession.EvaluationUsage = func(ctx context.Context, usage *agentschema.TokenUsage) error {
+		op.outcome = projectOutcome(settled, result.Text, runErr)
+		if settled == externaljournal.Completed && runtimeSession != nil && op.request.AfterCommit != nil {
+			runtimeSession.EvaluationUsage = func(_ context.Context, usage *agentschema.TokenUsage) error {
 				display := UsageDisplay(usage)
-				display.RunID, display.AgentKind = operation.id, operation.request.ToolPolicy.AgentKind
-				if err := operation.request.Session.AppendDisplayEvent(display); err != nil {
+				display.RunID, display.AgentKind = op.id, op.request.ToolPolicy.AgentKind
+				if err := op.request.Session.AppendDisplayEvent(display); err != nil {
 					return err
 				}
-				body, _ := json.Marshal(display)
-				var data map[string]any
-				_ = json.Unmarshal(body, &data)
-				operation.send(agentrun.Event{Type: "token_usage", Data: data})
+				op.emitDisplayEvent("token_usage", display)
 				return nil
 			}
-			if err := operation.request.AfterCommit(ctx, runtimeSession); err != nil {
-				slog.ErrorContext(ctx, "External post-commit control failed", "operation_id", operation.id, "error", err)
+			if err := op.request.AfterCommit(ctx, runtimeSession); err != nil {
+				slog.ErrorContext(ctx, "External post-commit control failed", "operation_id", op.id, "error", err)
 			}
 		}
-		if callback := operation.request.OnMutationsVerified; callback != nil && len(operation.mutations) > 0 {
-			mutations := append([]agenttool.Mutation(nil), operation.mutations...)
-			callback(context.WithoutCancel(ctx), mutations, agenttool.VerifyPostRunMutations(operation.request.BookService, mutations))
+		if cb := op.request.OnMutationsVerified; cb != nil && len(op.mutations) > 0 {
+			mutations := append([]agenttool.Mutation(nil), op.mutations...)
+			cb(context.WithoutCancel(ctx), mutations, agenttool.VerifyPostRunMutations(op.request.BookService, mutations))
 		}
-		switch operation.outcome.Status {
+		switch op.outcome.Status {
 		case agentrun.OutcomeCompleted:
-			operation.send(agentrun.Event{Type: "done", Data: map[string]any{"content": result.Text}})
+			op.send(agentrun.Event{Type: "done", Data: map[string]any{"content": result.Text}})
 		case agentrun.OutcomeAborted:
-			operation.send(agentrun.NewAbortedEvent(agentrun.AbortReasonUserRequested))
+			op.send(agentrun.NewAbortedEvent(agentrun.AbortReasonUserRequested))
 		case agentrun.OutcomeFailed:
-			key := FailureKey(operation.outcome.Error)
-			operation.send(agentrun.Event{Type: "error", Data: map[string]any{"error_key": key, "message": i18n.New(operation.request.Locale).T(key), "details": map[string]any{"detail": observability.ErrorCause(operation.outcome.Error)}, "run_id": operation.id}})
+			op.emitError(FailureKey(op.outcome.Error), op.outcome.Error)
 		case agentrun.OutcomeSuspended:
-			operation.send(agentrun.Event{Type: "error", Data: map[string]any{"error_key": "agentRuntime.interrupted", "message": i18n.New(operation.request.Locale).T("agentRuntime.interrupted"), "details": map[string]any{"detail": observability.ErrorCause(operation.outcome.Error)}, "run_id": operation.id}})
+			op.emitError("agentRuntime.interrupted", op.outcome.Error)
 		}
 		if runtimeSession != nil && settled == externaljournal.Completed {
-			err := operation.request.Session.ReadExternal(context.WithoutCancel(ctx), func(state session.ExternalState) error {
+			if err := op.request.Session.ReadExternal(context.WithoutCancel(ctx), func(state session.ExternalState) error {
 				return runtimeSession.Accept(ctx, fmt.Sprint(state.ContextCursor))
-			})
-			if err != nil {
-				slog.WarnContext(ctx, "Runtime cache binding could not be saved", "operation_id", operation.id, "error", err)
+			}); err != nil {
+				slog.WarnContext(ctx, "Runtime cache binding could not be saved", "operation_id", op.id, "error", err)
 			}
 		}
 	})
-	return operation.outcome
+	return op.outcome
 }
 
-func (operation *Operation) Emit(event agentrun.Event) error {
-	operation.mu.Lock()
-	defer operation.mu.Unlock()
-	if operation.closed {
+func (op *Operation) Emit(event agentrun.Event) error {
+	op.mu.Lock()
+	defer op.mu.Unlock()
+	if op.closed {
 		return errors.New("external operation is closed")
 	}
-	if event.Type == "native_tool" {
-		return operation.observeNative(event)
-	}
-	// The adapter's terminal notifications never acknowledge a product commit.
-	if event.Type != "chunk" && event.Type != "thinking" && event.Type != "context_compaction" && event.Type != "todo_updated" {
-		return fmt.Errorf("unsupported external adapter event %q", event.Type)
-	}
-	if event.Type == "chunk" {
-		operation.output.WriteString(event.DataString("content"))
-	}
-	if event.Type == "todo_updated" {
-		if observe := operation.request.ObservePlan; observe != nil {
-			if err := observe(operation.runContext, event); err != nil {
+	switch event.Type {
+	case "native_tool":
+		return op.observeNative(event)
+	case "chunk":
+		op.output.WriteString(event.DataString("content"))
+	case "thinking":
+	case "todo_updated":
+		if observe := op.request.ObservePlan; observe != nil {
+			if err := observe(op.runContext, event); err != nil {
 				return err
 			}
 		}
@@ -214,165 +222,197 @@ func (operation *Operation) Emit(event agentrun.Event) error {
 		if err != nil {
 			return err
 		}
-		display.RunID = operation.id
-		if err := operation.request.Session.AppendDisplayEvent(display); err != nil {
+		display.RunID = op.id
+		if err := op.request.Session.AppendDisplayEvent(display); err != nil {
 			return err
 		}
-	}
-	if display, ok := CompactionDisplay(event); ok {
-		display.RunID = operation.id
-		if err := operation.request.Session.AppendDisplayEvent(display); err != nil {
-			return err
+	case "context_compaction":
+		if display, ok := CompactionDisplay(event); ok {
+			display.RunID = op.id
+			if err := op.request.Session.AppendDisplayEvent(display); err != nil {
+				return err
+			}
 		}
+	default:
+		return fmt.Errorf("unsupported external adapter event %q", event.Type)
 	}
-	operation.send(event)
+	op.send(event)
 	return nil
 }
 
-func (operation *Operation) send(event agentrun.Event) {
-	if operation.request.Emit != nil {
-		// Keep display and canonical output scoped to the accepted operation.
-		// Copy the payload because Task retains it for concurrent subscribers.
-		if source, ok := event.Data.(map[string]any); ok {
-			data := make(map[string]any, len(source)+3)
-			for key, value := range source {
-				data[key] = value
-			}
-			data["run_id"], data["operation_id"], data["cycle"] = operation.id, operation.id, 1
-			event.Data = data
-		}
-		operation.request.Emit(event)
+func (op *Operation) PrepareSteer(ctx context.Context, guidance Guidance) (PreparedSteer, error) {
+	if op.request.PrepareGuidance == nil {
+		return PreparedSteer{}, errors.New("external operation has no product input preparer")
 	}
+	prepared, err := op.request.PrepareGuidance(ctx, guidance.Request)
+	if err != nil {
+		return PreparedSteer{}, err
+	}
+	input, err := op.media().Prepare(ctx, Input{Text: prepared.Input.Text, Attachments: prepared.Input.Attachments}, op.request.ProviderInputMaxBytes)
+	if err != nil {
+		return PreparedSteer{}, err
+	}
+	return PreparedSteer{Input: input, Commit: func(ctx context.Context) error {
+		var output string
+		var outputEnd int
+		if guidance.StartsNewReply {
+			op.mu.Lock()
+			outputEnd = op.output.Len()
+			output = op.output.String()[op.committedOutput:outputEnd]
+			op.mu.Unlock()
+		}
+		priorMessageID := ""
+		err := op.request.Session.UpdateExternal(ctx, op.request.Revision, func(state session.ExternalState) (session.ExternalTransaction, error) {
+			priorMessageID = ""
+			if _, err := op.owned(state); err != nil {
+				return session.ExternalTransaction{}, err
+			}
+			rec, err := externaljournal.NewRecord(externaljournal.GuidanceDelivered, op.id, op.request.Revision,
+				externaljournal.DeliveredGuidance{CommandID: guidance.Request.CommandID, MessageID: prepared.Metadata.MessageID, Count: guidance.Count})
+			change := session.ExternalTransaction{Records: []externaljournal.Record{rec}, Message: &prepared.Message, Metadata: prepared.Metadata}
+			if output != "" {
+				priorMessageID = fmt.Sprintf("%s-output-before-%d", op.id, guidance.Count)
+				change.PriorOutput = &session.ExternalPriorOutput{
+					Text: output, Metadata: session.MessageMetadata{
+						MessageID: priorMessageID, RunID: op.id, AgentOperationID: op.id,
+						AgentCommandID: op.request.CommandID, AgentCycle: 1, AgentKind: state.Config.AgentKind,
+					},
+				}
+			}
+			return change, err
+		})
+		if err != nil {
+			return err
+		}
+		op.mu.Lock()
+		op.request.GuidanceCount = guidance.Count
+		if guidance.StartsNewReply {
+			op.committedOutput = outputEnd
+		}
+		op.request.Input.Attachments = append(op.request.Input.Attachments, prepared.Input.Attachments...)
+		op.mu.Unlock()
+		if priorMessageID != "" {
+			op.send(agentrun.Event{Type: "agent_output_committed", Data: map[string]any{"message_id": priorMessageID, "agent_cycle": 1}})
+		}
+		if guidance.StartsNewReply && !prepared.Metadata.ContextOnly {
+			op.send(agentrun.Event{Type: "agent_guidance_delivered", Data: map[string]any{
+				"id": prepared.Metadata.MessageID, "message": cmp.Or(prepared.Metadata.DisplayContent, prepared.Message.Content),
+				"attachments": agentattachment.Descriptors(prepared.Message.Attachments), "user_references": prepared.Metadata.UserReferences,
+			}})
+		}
+		return nil
+	}}, nil
 }
 
-func (operation *Operation) close(ctx context.Context, target externaljournal.Status, result Result) (externaljournal.Status, error) {
-	status := target
+func (op *Operation) send(event agentrun.Event) {
+	if op.request.Emit == nil {
+		return
+	}
+	if src, ok := event.Data.(map[string]any); ok {
+		data := maps.Clone(src)
+		data["run_id"], data["operation_id"], data["cycle"] = op.id, op.id, 1
+		event.Data = data
+	}
+	op.request.Emit(event)
+}
+
+func (op *Operation) emitError(key string, err error) {
+	op.send(agentrun.Event{Type: "error", Data: map[string]any{
+		"error_key": key, "message": i18n.New(op.request.Locale).T(key),
+		"details": map[string]any{"detail": observability.ErrorCause(err)}, "run_id": op.id,
+	}})
+}
+
+func (op *Operation) emitDisplayEvent(eventType string, display session.DisplayEvent) {
+	body, _ := json.Marshal(display)
+	data, _ := DecodeJSON[map[string]any](body)
+	op.send(agentrun.Event{Type: eventType, Data: data})
+}
+
+func (op *Operation) close(ctx context.Context, target externaljournal.Status, result Result) (externaljournal.Status, error) {
+	status, committedMessageID := target, ""
 	var wake []string
 	var usageEvent *session.DisplayEvent
-	committedMessageID := ""
-	err := operation.request.Session.UpdateExternal(ctx, operation.request.Revision, func(state session.ExternalState) (session.ExternalTransaction, error) {
-		wake = nil
-		committedMessageID = ""
-		current, err := operation.owned(state)
+	err := op.request.Session.UpdateExternal(ctx, op.request.Revision, func(state session.ExternalState) (session.ExternalTransaction, error) {
+		wake, committedMessageID, status = nil, "", target
+		current, err := op.owned(state)
 		if err != nil {
 			return session.ExternalTransaction{}, err
 		}
 		if current.Status != externaljournal.Running {
 			return session.ExternalTransaction{}, errors.New("external operation was already settled")
 		}
-		status = target
 		var records []externaljournal.Record
-		for executionID, tool := range current.Tools {
+		for execID, tool := range current.Tools {
 			if tool.Finished != nil {
 				continue
 			}
 			if tool.Name == "ask" && target == externaljournal.Cancelled {
-				source, err := state.Read(tool.Started)
-				if err != nil {
-					return session.ExternalTransaction{}, err
-				}
-				var started externaljournal.StartedTool
-				if err := json.Unmarshal(source.Data, &started); err != nil {
-					return session.ExternalTransaction{}, err
-				}
-				request, err := QuestionRequest(executionID, started.Arguments)
-				if err != nil {
-					return session.ExternalTransaction{}, err
-				}
 				reason := agentrun.AbortReasonUserRequested
-				answer, err := resolveQuestion(ctx, request, nil, &reason)
+				_, body, err := buildAskResolution(ctx, state, execID, tool.Started, nil, &reason)
 				if err != nil {
 					return session.ExternalTransaction{}, err
 				}
-				body, err := json.Marshal(answer)
+				rec, err := externaljournal.NewRecord(externaljournal.ToolFinished, op.id, op.request.Revision, externaljournal.FinishedTool{ExecutionID: execID, Success: true, Result: string(body)})
 				if err != nil {
 					return session.ExternalTransaction{}, err
 				}
-				record, err := externaljournal.NewRecord(externaljournal.ToolFinished, operation.id, operation.request.Revision, externaljournal.FinishedTool{ExecutionID: executionID, Success: true, Result: string(body)})
-				if err != nil {
-					return session.ExternalTransaction{}, err
-				}
-				records = append(records, record)
-				wake = append(wake, askWaitKey(operation.request.ProjectID, operation.incarnation, operation.id, executionID))
+				records = append(records, rec)
+				wake = append(wake, askWaitKey(op.request.ProjectID, op.incarnation, op.id, execID))
 			} else {
 				status = externaljournal.Interrupted
 			}
 		}
-		messageID := ""
-		transaction := session.ExternalTransaction{}
+		messageID, tx := "", session.ExternalTransaction{}
 		if status == externaljournal.Completed || result.Text != "" {
-			messageID = operation.id + "-output"
-			transaction.Message = &agentschema.Message{Role: agentschema.Assistant, Content: result.Text}
-			transaction.Metadata = session.MessageMetadata{MessageID: messageID, RunID: operation.id,
-				AgentOperationID: operation.id, AgentCommandID: operation.request.CommandID, AgentCycle: 1, AgentKind: state.Config.AgentKind}
+			messageID = op.id + "-output"
+			tx.Message = &agentschema.Message{Role: agentschema.Assistant, Content: result.Text}
+			tx.Metadata = session.MessageMetadata{MessageID: messageID, RunID: op.id, AgentOperationID: op.id, AgentCommandID: op.request.CommandID, AgentCycle: 1, AgentKind: state.Config.AgentKind}
 			if status == externaljournal.Completed && result.Text != "" {
 				committedMessageID = messageID
 			}
 		}
-		code := ""
-		if status == externaljournal.Failed {
-			code = "agentRuntime.operationFailed"
-		}
-		if status == externaljournal.Interrupted {
-			code = "agentRuntime.interrupted"
-		}
-		record, err := externaljournal.NewRecord(externaljournal.OperationClosed, operation.id, operation.request.Revision, externaljournal.Closed{Status: status, MessageID: messageID, ErrorCode: code, AgentKind: state.Config.AgentKind, Usage: operation.usage})
+		code := map[externaljournal.Status]string{externaljournal.Failed: "agentRuntime.operationFailed", externaljournal.Interrupted: "agentRuntime.interrupted"}[status]
+		rec, err := externaljournal.NewRecord(externaljournal.OperationClosed, op.id, op.request.Revision, externaljournal.Closed{
+			Status: status, MessageID: messageID, ErrorCode: code, AgentKind: state.Config.AgentKind, Usage: op.usage,
+		})
 		if err == nil {
-			usageEvent, err = session.ExternalUsageDisplay(record)
+			usageEvent, err = session.ExternalUsageDisplay(rec)
 		}
-		transaction.Records = append(records, record)
-		return transaction, err
+		tx.Records = append(records, rec)
+		return tx, err
 	})
 	if err == nil {
 		if committedMessageID != "" {
-			operation.send(agentrun.Event{Type: "agent_output_committed", Data: map[string]any{
-				"message_id":  committedMessageID,
-				"agent_cycle": 1,
-			}})
+			op.send(agentrun.Event{Type: "agent_output_committed", Data: map[string]any{"message_id": committedMessageID, "agent_cycle": 1}})
 		}
 		if usageEvent != nil {
-			body, _ := json.Marshal(usageEvent)
-			var data map[string]any
-			_ = json.Unmarshal(body, &data)
-			operation.send(agentrun.Event{Type: "token_usage", Data: data})
+			op.emitDisplayEvent("token_usage", *usageEvent)
 		}
 		for _, key := range wake {
-			operation.service.Interactions.notify(key)
+			op.service.Interactions.notify(key)
 		}
 	}
 	return status, err
 }
 
-func (operation *Operation) addUsage(usage *agentschema.TokenUsage) {
-	if usage == nil {
-		return
-	}
-	if operation.usage == nil {
-		operation.usage = &agentschema.TokenUsage{}
-	}
-	operation.usage.PromptTokens += usage.PromptTokens
-	operation.usage.PromptTokenDetails.CachedTokens += usage.PromptTokenDetails.CachedTokens
-	operation.usage.CompletionTokens += usage.CompletionTokens
-	operation.usage.CompletionTokensDetails.ReasoningTokens += usage.CompletionTokensDetails.ReasoningTokens
-	operation.usage.TotalTokens += usage.TotalTokens
-}
-
-func (operation *Operation) owned(state session.ExternalState) (*externaljournal.Operation, error) {
-	current := state.Projection.Operations[operation.id]
-	if state.Incarnation != operation.incarnation || current == nil || current.ConfigRevision != operation.request.Revision {
+func (op *Operation) owned(state session.ExternalState) (*externaljournal.Operation, error) {
+	current := state.Projection.Operations[op.id]
+	if state.Incarnation != op.incarnation || current == nil || current.ConfigRevision != op.request.Revision {
 		return nil, errors.New("external operation source is no longer current")
 	}
 	return current, nil
 }
 
-func (operation *Operation) savedOutcome(ctx context.Context) agentrun.Outcome {
+func (op *Operation) savedOutcome(ctx context.Context) agentrun.Outcome {
 	status := externaljournal.Interrupted
-	err := operation.request.Session.ReadExternal(ctx, func(state session.ExternalState) error {
-		current, err := operation.owned(state)
-		if err == nil {
+	err := op.request.Session.ReadExternal(ctx, func(state session.ExternalState) error {
+		if current, err := op.owned(state); err != nil {
+			return err
+		} else {
 			status = current.Status
+			return nil
 		}
-		return err
 	})
 	return projectOutcome(status, "", err)
 }
@@ -387,6 +427,269 @@ func projectOutcome(status externaljournal.Status, content string, err error) ag
 		return agentrun.NewOutcome(agentrun.OutcomeFailed, err, "agentRuntime.operationFailed", "", "")
 	case externaljournal.Running, externaljournal.Interrupted:
 		return agentrun.NewOutcome(agentrun.OutcomeSuspended, err, "agentRuntime.interrupted", "", "")
+	default:
+		return agentrun.NewOutcome(agentrun.OutcomeFailed, fmt.Errorf("invalid external outcome %q", status), "agentRuntime.operationFailed", "", "")
 	}
-	return agentrun.NewOutcome(agentrun.OutcomeFailed, fmt.Errorf("invalid external outcome %q", status), "agentRuntime.operationFailed", "", "")
+}
+
+func prepareTools(ctx context.Context, definitions []sdktool.ToolDefinition) (map[string]preparedTool, []Tool, error) {
+	prepared, wire := make(map[string]preparedTool, len(definitions)), make([]Tool, 0, len(definitions))
+	for _, def := range definitions {
+		if err := def.Validate(ctx); err != nil {
+			return nil, nil, err
+		}
+		info, err := def.Tool.Info(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+		if _, exists := prepared[info.Name]; exists {
+			return nil, nil, fmt.Errorf("duplicate external host tool %q", info.Name)
+		}
+		schema, err := info.ToJSONSchema()
+		if err != nil {
+			return nil, nil, err
+		}
+		body, err := json.Marshal(schema)
+		if err != nil {
+			return nil, nil, err
+		}
+		prepared[info.Name] = preparedTool{definition: def, snapshot: sdktool.ToolDefinitionSnapshot{Info: info, Descriptor: def.Descriptor}}
+		wire = append(wire, Tool{Name: info.Name, Description: info.Desc, Schema: body})
+	}
+	if _, exists := prepared["ask"]; !exists {
+		return nil, nil, errors.New("external product contract requires the ask tool")
+	}
+	return prepared, wire, nil
+}
+
+func (op *Operation) CallTool(ctx context.Context, call ToolCall) (ToolResult, error) {
+	if call.ID == "" || len(call.ID) > 4096 || len(call.Arguments) > 4<<20 || !json.Valid(call.Arguments) {
+		return ToolResult{Text: "Invalid host tool call."}, nil
+	}
+	def, found := op.definitions[call.Name]
+	if !found {
+		return ToolResult{Text: "Unknown host tool."}, nil
+	}
+	op.mu.Lock()
+	if op.closed {
+		op.mu.Unlock()
+		return ToolResult{}, errors.New("external operation is closed")
+	}
+	if prior := op.calls[call.ID]; prior != nil {
+		op.mu.Unlock()
+		if prior.call.Name != call.Name || !bytes.Equal(prior.call.Arguments, call.Arguments) {
+			return ToolResult{}, errors.New("provider call ID was reused with different arguments")
+		}
+		select {
+		case <-ctx.Done():
+			return ToolResult{}, ctx.Err()
+		case <-prior.done:
+			return prior.result, prior.err
+		}
+	}
+	if op.calls == nil {
+		op.calls = map[string]*toolAttempt{}
+	}
+	attempt := &toolAttempt{call: call, done: make(chan struct{})}
+	op.calls[call.ID] = attempt
+	op.workers.Add(1)
+	runContext := op.runContext
+	op.mu.Unlock()
+	defer op.workers.Done()
+	if runContext == nil {
+		attempt.err = errors.New("external operation has not started")
+		close(attempt.done)
+		return ToolResult{}, attempt.err
+	}
+	callCtx, cancel := context.WithCancel(ctx)
+	defer context.AfterFunc(runContext, cancel)()
+	defer cancel()
+	func() {
+		defer close(attempt.done)
+		defer func() {
+			if v := recover(); v != nil {
+				attempt.err = fmt.Errorf("host tool panic: %v", v)
+			}
+		}()
+		attempt.result, attempt.err = op.invoke(callCtx, call, def)
+	}()
+	return attempt.result, attempt.err
+}
+
+func (op *Operation) invoke(ctx context.Context, call ToolCall, tool preparedTool) (ToolResult, error) {
+	digest := sha256.Sum256([]byte(call.ID))
+	execID := op.id + "-" + hex.EncodeToString(digest[:])
+	var question agentinteraction.InteractionRequest
+	if call.Name == "ask" {
+		var err error
+		if question, err = externaljournal.QuestionRequest(execID, call.Arguments); err != nil {
+			return ToolResult{Text: "Invalid question: " + err.Error()}, nil
+		}
+	}
+	recovery := map[sdktool.ToolRecoveryClass]externaljournal.Recovery{
+		sdktool.ToolRecoveryReadOnly: externaljournal.ReadOnly, sdktool.ToolRecoveryReconcilable: externaljournal.ReceiptVerifiable,
+	}[tool.definition.Descriptor.Recovery]
+	if recovery == "" {
+		recovery = externaljournal.NonReplayable
+	}
+	if err := op.transition(ctx, externaljournal.ToolStarted, externaljournal.StartedTool{
+		ExecutionID: execID, AgentKind: op.request.ToolPolicy.AgentKind, Tool: call.Name, Arguments: call.Arguments, Recovery: recovery,
+	}); err != nil {
+		return ToolResult{}, err
+	}
+	if call.Name == "ask" {
+		pending := agentchat.ProjectPendingInteraction(question, agentrun.RuntimeStatus{ActiveCommandID: agentrun.CommandID(op.request.CommandID), ActiveOperation: agentrun.OperationID(op.id)})
+		pending.ToolCallID, pending.AgentKind = execID, op.request.ToolPolicy.AgentKind
+		op.send(agentrun.Event{Type: "ask_pending", Data: pending})
+		answer, err := op.service.Interactions.Wait(ctx, op.request.ProjectID, op.request.Session, op.id, execID)
+		if err != nil && errors.Is(context.Cause(ctx), ErrInteractionWithdrawn) {
+			reason := "runtime_withdrawn"
+			if answer, err = op.service.Interactions.Resolve(context.WithoutCancel(ctx), op.request.ProjectID, op.request.Session, question.ID, nil, &reason); errors.Is(err, ErrAskConflict) {
+				answer, err = op.service.Interactions.Wait(context.WithoutCancel(ctx), op.request.ProjectID, op.request.Session, op.id, execID)
+			}
+		}
+		if err != nil {
+			return ToolResult{}, err
+		}
+		body, err := json.Marshal(answer)
+		if err != nil {
+			return ToolResult{}, err
+		}
+		op.send(agentrun.Event{Type: "ask_resolved", Data: answer})
+		return ToolResult{Text: string(body), Success: true}, nil
+	}
+	op.send(agentrun.Event{Type: "tool_call", Data: map[string]any{"id": execID, "name": call.Name, "args": string(call.Arguments), "run_id": op.id, "tool_presentation": tool.definition.Descriptor.Presentation}})
+	ctx = sdktool.ContextWithToolArtifactBackend(ctx, op.request.Session.ToolArtifactStore())
+	identity := toolruntime.HostToolIdentity{OperationID: op.id, ExecutionID: execID, ProviderCallID: call.ID, SessionID: op.request.Session.ID, ReviewThreadID: op.request.ReviewThreadID}
+
+	var result agentschema.ToolResult
+	var callErr error
+	var invocation toolruntime.HostToolInvocation
+	executionCall, artifactPath := op.projectArtifactRead(ctx, call)
+	if reason := op.hostPermissionError(executionCall, tool, artifactPath); reason != "" {
+		result = sdktool.ToolErrorResult(reason, i18n.New(op.request.Locale).T("agentRuntime.toolPermissionDenied", "tool", call.Name))
+	} else {
+		outcome, err := toolruntime.InvokeHostTool(ctx, op.request.ToolPolicy, identity, tool.definition, string(executionCall.Arguments))
+		result, invocation, callErr = outcome.Result, outcome.Invocation, err
+	}
+	if callErr != nil {
+		if invocation == toolruntime.HostToolNotInvoked {
+			result = sdktool.ToolErrorResult("Tool execution did not start. No tool side effects occurred.", i18n.New(op.request.Locale).T("agentRuntime.toolNotExecuted"))
+		} else if tool.definition.Descriptor.MutationScope != sdktool.ToolMutationNone && len(result.Details) == 0 && len(result.Effects) == 0 {
+			return ToolResult{}, callErr
+		}
+		if result.ModelContent == "" {
+			result = sdktool.ToolErrorResult("Tool execution was interrupted.", "Tool execution was interrupted.")
+		}
+	}
+	settleCtx := context.WithoutCancel(ctx)
+	processed, err := publicresult.Standard(publicresult.Policy{MaxBytes: op.request.ToolPolicy.ToolResultMaxBytes}).Process(settleCtx, publicresult.ToolResultProcessRequest{
+		ToolName: call.Name, Arguments: string(call.Arguments), ExecutionID: execID, ProviderCallID: call.ID, Definition: tool.snapshot, Result: result,
+	})
+	if err != nil {
+		return ToolResult{}, err
+	}
+	if processed, err = sdktool.NormalizeToolResult(processed, tool.definition.Descriptor); err != nil {
+		return ToolResult{}, err
+	}
+	finished := externaljournal.FinishedTool{
+		ExecutionID: execID, Success: !processed.IsError(), Result: processed.ModelContent,
+		Receipt: &externaljournal.ToolReceipt{Details: processed.Details, Effects: processed.Effects, Artifacts: processed.Artifacts, Attachments: processed.Attachments},
+	}
+	if err := op.transition(settleCtx, externaljournal.ToolFinished, finished); err != nil {
+		return ToolResult{}, err
+	}
+	if mutations, err := decodeMutations(processed.Effects); err != nil {
+		return ToolResult{}, err
+	} else if len(mutations) > 0 {
+		op.mu.Lock()
+		op.mutations = append(op.mutations, mutations...)
+		op.mu.Unlock()
+	}
+	data := map[string]any{"id": execID, "name": call.Name, "content": processed.DisplayContent, "status": string(processed.Status), "run_id": op.id, "tool_presentation": tool.definition.Descriptor.Presentation}
+	domainPayload := processed.ModelContent
+	if len(processed.Details) != 0 && json.Valid(processed.Details) {
+		domainPayload = string(processed.Details)
+	}
+	for _, warning := range agentchat.ProjectToolResult(op.request.ProjectID, call.Name, domainPayload, data, op.send) {
+		slog.WarnContext(ctx, "[external-runtime] project ToolResult display data failed", "tool", call.Name, "error", warning)
+	}
+	op.send(agentrun.Event{Type: "tool_result", Data: data})
+	images, err := op.media().ResolveToolImages(settleCtx, processed.Attachments)
+	if err != nil {
+		return ToolResult{}, err
+	}
+	return ToolResult{Text: finished.Result, Success: finished.Success, Images: images}, callErr
+}
+
+func (op *Operation) projectArtifactRead(ctx context.Context, call ToolCall) (ToolCall, string) {
+	resolver, ok := op.request.Session.ToolArtifactStore().(sdktool.ToolArtifactPathResolver)
+	if call.Name != "read" || !ok {
+		return call, ""
+	}
+	args, err := DecodeJSON[map[string]json.RawMessage](call.Arguments)
+	if err != nil {
+		return call, ""
+	}
+	path, err := DecodeJSON[string](args["path"])
+	if err != nil {
+		return call, ""
+	}
+	resolved, err := resolver.ResolveToolArtifactPath(ctx, path)
+	if err != nil {
+		return call, ""
+	}
+	args["path"], _ = json.Marshal(resolved)
+	call.Arguments, _ = json.Marshal(args)
+	return call, resolved
+}
+
+func (op *Operation) transition(ctx context.Context, kind externaljournal.Kind, data any) error {
+	rec, err := externaljournal.NewRecord(kind, op.id, op.request.Revision, data)
+	if err != nil {
+		return err
+	}
+	return op.request.Session.UpdateExternal(ctx, op.request.Revision, func(state session.ExternalState) (session.ExternalTransaction, error) {
+		_, err := op.owned(state)
+		return session.ExternalTransaction{Records: []externaljournal.Record{rec}}, err
+	})
+}
+
+func (op *Operation) hostPermissionError(call ToolCall, tool preparedTool, artifactPath string) string {
+	op.mu.Lock()
+	files := append([]agentschema.Attachment(nil), op.request.Input.Attachments...)
+	op.mu.Unlock()
+	if artifactPath != "" {
+		files = append(files, agentschema.Attachment{RuntimePath: artifactPath})
+	}
+	return HostPermissionError(op.request.Input.Selection, op.request.ProjectID, op.request.ToolPolicy.Workspace, call, tool.definition.Descriptor, files)
+}
+
+func HostPermissionError(selection config.RuntimeSelection, projectID, workspace string, call ToolCall, descriptor sdktool.ToolDescriptor, files []agentschema.Attachment) string {
+	if selection.Kind != config.RuntimeCodex || selection.Codex == nil || (descriptor.Capability == "todo" && descriptor.MutationScope == sdktool.ToolMutationSession) {
+		return ""
+	}
+	sandbox := selection.Codex.EffectiveSandbox()
+	mode := cmp.Or(map[config.CodexSandbox]config.AgentApprovalMode{config.CodexFullAccess: config.AgentApprovalFullAccess, config.CodexReadOnly: config.AgentApprovalAsk}[sandbox], config.AgentApprovalWrite)
+	attachments := make([]string, len(files))
+	for i, f := range files {
+		attachments[i] = cmp.Or(f.RuntimePath, f.Path)
+	}
+	decision := toolapproval.Evaluate(toolapproval.Request{
+		Mode: mode, ProjectID: projectID, Workspace: workspace,
+		ToolName: call.Name, Arguments: string(call.Arguments), Descriptor: descriptor, AttachmentPaths: attachments,
+	})
+	denied := decision.Action != toolapproval.ActionAllow
+	if sandbox == config.CodexReadOnly {
+		if descriptor.Source == sdktool.ToolSourceShell {
+			denied = denied || decision.Risk != toolapproval.RiskLow
+		} else {
+			denied = denied || descriptor.MutationScope != sdktool.ToolMutationNone
+		}
+	}
+	if !denied {
+		return ""
+	}
+	slog.Info("External host tool blocked by execution permissions", "project_id", projectID, "tool", call.Name, "sandbox", sandbox, "rule", decision.RuleID)
+	return fmt.Sprintf("Tool %s is blocked by the selected %s execution permissions (rule: %s). The user can change permissions in the conversation before retrying.", call.Name, sandbox, decision.RuleID)
 }

@@ -1,27 +1,18 @@
-import { fontStackFor } from './font-options'
+import { fontStackFor } from './font-size-steps'
 
 export const DEFAULT_SOURCE_EDITOR_FONT = 'mono'
 
-type SourceEditorFontListener = () => void
-
-const listeners = new Set<SourceEditorFontListener>()
+const listeners = new Set<() => void>()
 let currentFontFamily = fontStackFor(DEFAULT_SOURCE_EDITOR_FONT, DEFAULT_SOURCE_EDITOR_FONT)
 
 /** Returns the literal stack Monaco needs for reliable glyph measurement. */
-export function getSourceEditorFontFamily() {
-  return currentFontFamily
-}
-
+export const getSourceEditorFontFamily = () => currentFontFamily
 /** Subscribes mounted Monaco editors so a saved setting triggers updateOptions. */
-export function subscribeSourceEditorFont(listener: SourceEditorFontListener) {
-  listeners.add(listener)
-  return () => listeners.delete(listener)
-}
-
+export const subscribeSourceEditorFont = (listener: () => void) => { listeners.add(listener); return () => listeners.delete(listener) }
 /** Resolves one persisted preset or local family and publishes only real changes. */
 export function setSourceEditorFont(font?: string | null) {
-  const nextFontFamily = fontStackFor(font, DEFAULT_SOURCE_EDITOR_FONT)
-  if (nextFontFamily === currentFontFamily) return
-  currentFontFamily = nextFontFamily
-  listeners.forEach((listener) => listener())
+  const next = fontStackFor(font, DEFAULT_SOURCE_EDITOR_FONT)
+  if (next === currentFontFamily) return
+  currentFontFamily = next
+  listeners.forEach(fn => fn())
 }

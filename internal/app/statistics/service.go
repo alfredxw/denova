@@ -1,73 +1,113 @@
 // Package statistics owns the creator statistics read model and observed saved
-// manuscript changes. It never activates or switches the foreground Project.
+// manuscript changes without activating or switching the foreground Project.
 package statistics
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"log/slog"
-	"sort"
+	"math"
+	"slices"
 	"sync"
 	"time"
 
 	"denova/internal/app/projectbook"
 	"denova/internal/book"
+	"denova/internal/interactive"
 	"denova/internal/project"
 	stats "denova/internal/statistics"
 	"denova/internal/workspace/filewatch"
 )
 
-type Project struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
+var ErrDisabled = errors.New("local statistics are disabled")
+
+type (
+	Project struct {
+		ID   string `json:"id"`
+		Name string `json:"name"`
+	}
+	WritingProject struct {
+		Project
+		Words     int64 `json:"words"`
+		Chapters  int   `json:"chapters"`
+		Confirmed int   `json:"confirmed"`
+	}
+	WritingDay struct {
+		Date  string `json:"date"`
+		Delta *int64 `json:"delta"`
+	}
+	GameStory struct {
+		ID             string `json:"id"`
+		ProjectID      string `json:"project_id"`
+		Name           string `json:"name"`
+		Turns          int    `json:"turns"`
+		ActiveDays     int    `json:"active_days"`
+		LastActiveDate string `json:"last_active_date"`
+		NewBranches    int    `json:"new_branches"`
+	}
+	GameDay struct {
+		Date  string `json:"date"`
+		Turns int    `json:"turns"`
+	}
+	GameReport struct {
+		Stories     []GameStory `json:"stories"`
+		Days        []GameDay   `json:"days"`
+		NewBranches int         `json:"new_branches"`
+	}
+	UsageSummary struct {
+		stats.Totals
+		LatencyP50MS *int64 `json:"latency_p50_ms"`
+		LatencyP95MS *int64 `json:"latency_p95_ms"`
+	}
+	UsageDay struct {
+		Date string `json:"date"`
+		UsageSummary
+	}
+	Model struct {
+		Name    string `json:"name"`
+		Runtime string `json:"runtime"`
+		UsageSummary
+	}
+	Report struct {
+		Projects []Project  `json:"projects"`
+		Game     GameReport `json:"game"`
+		Writing  struct {
+			Projects []WritingProject `json:"projects"`
+			Days     []WritingDay     `json:"days"`
+		} `json:"writing"`
+		Usage struct {
+			Totals UsageSummary `json:"totals"`
+			Days   []UsageDay   `json:"days"`
+			Models []Model      `json:"models"`
+		} `json:"usage"`
+		Issues int `json:"issues"`
+	}
+	usageAccumulator struct {
+		totals    stats.Totals
+		durations []int64
+	}
+)
+
+func (u *usageAccumulator) add(call stats.Call) {
+	u.totals.Add(call)
+	if call.Kind == stats.ModelCall {
+		u.durations = append(u.durations, call.DurationMS)
+	}
 }
 
-type WritingProject struct {
-	Project
-	Words     int64 `json:"words"`
-	Chapters  int   `json:"chapters"`
-	Confirmed int   `json:"confirmed"`
-}
-
-type WritingDay struct {
-	Date  string `json:"date"`
-	Delta *int64 `json:"delta"`
-}
-
-type Report struct {
-	Projects []Project  `json:"projects"`
-	Game     GameReport `json:"game"`
-	Writing  struct {
-		Projects []WritingProject `json:"projects"`
-		Days     []WritingDay     `json:"days"`
-	} `json:"writing"`
-	Usage struct {
-		Totals UsageSummary `json:"totals"`
-		Days   []UsageDay   `json:"days"`
-		Models []Model      `json:"models"`
-	} `json:"usage"`
-	Issues int `json:"issues"`
-}
-
-// Service coalesces ephemeral invalidations into saved-state observations. The
-// first observation in each process/resync is a baseline, never historical output.
-type Service struct {
-	registry      *project.Registry
-	books         *projectbook.Service
-	mu            sync.Mutex
-	pending       map[string]bool
-	closed        bool
-	wake          chan struct{}
-	stop          chan struct{}
-	done          chan struct{}
-	drainMu       sync.Mutex
-	observationMu sync.Mutex
-	baselines     map[string]int64
+func (u *usageAccumulator) summary() UsageSummary {
+	res := UsageSummary{Totals: u.totals}
+	if len(u.durations) == 0 {
+		return res
+	}
+	slices.Sort(u.durations)
+	p50, p95 := u.durations[int(math.Ceil(float64(len(u.durations))*0.50))-1], u.durations[int(math.Ceil(float64(len(u.durations))*0.95))-1]
+	res.LatencyP50MS, res.LatencyP95MS = &p50, &p95
+	return res
 }
 
 type observationMode uint8
-
-var ErrDisabled = errors.New("local statistics are disabled")
 
 const (
 	snapshotOnly observationMode = iota
@@ -75,9 +115,22 @@ const (
 	savedChange
 )
 
+// Service coalesces ephemeral invalidations into saved-state observations.
+type Service struct {
+	registry               *project.Registry
+	books                  *projectbook.Service
+	mu, drainMu, observeMu sync.Mutex
+	pending                map[string]bool
+	closed                 bool
+	wake, stop, done       chan struct{}
+	baselines              map[string]int64
+}
+
 func New(registry *project.Registry, books *projectbook.Service) *Service {
-	s := &Service{registry: registry, books: books, pending: make(map[string]bool), wake: make(chan struct{}, 1),
-		stop: make(chan struct{}), done: make(chan struct{}), baselines: make(map[string]int64)}
+	s := &Service{
+		registry: registry, books: books, pending: map[string]bool{},
+		wake: make(chan struct{}, 1), stop: make(chan struct{}), done: make(chan struct{}), baselines: map[string]int64{},
+	}
 	go s.run()
 	return s
 }
@@ -89,19 +142,14 @@ func (s *Service) Queue(event filewatch.Event) {
 		return
 	}
 	s.pending[event.ProjectID] = s.pending[event.ProjectID] || event.Resync
-	select {
-	case s.wake <- struct{}{}:
-	default:
-	}
+	s.signalWake()
 }
 
-// SetEnabled applies the user-wide capture policy without changing product
-// journals. Re-enabling observes fresh baselines, never the paused interval.
 func (s *Service) SetEnabled(enabled bool) {
 	s.drainMu.Lock()
 	defer s.drainMu.Unlock()
-	s.observationMu.Lock()
-	defer s.observationMu.Unlock()
+	s.observeMu.Lock()
+	defer s.observeMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !stats.SetEnabled(enabled) {
@@ -118,15 +166,12 @@ func (s *Service) SetEnabled(enabled bool) {
 		slog.Warn("Refresh manuscript statistics baselines failed", "error", err)
 		return
 	}
-	for _, record := range records {
-		if record.Type == project.TypeBook && record.Status == project.StatusAvailable {
-			s.pending[record.ID] = true
+	for _, rec := range records {
+		if rec.Type == project.TypeBook && rec.Status == project.StatusAvailable {
+			s.pending[rec.ID] = true
 		}
 	}
-	select {
-	case s.wake <- struct{}{}:
-	default:
-	}
+	s.signalWake()
 }
 
 func (s *Service) Close() {
@@ -139,11 +184,18 @@ func (s *Service) Close() {
 	<-s.done
 }
 
+func (s *Service) signalWake() {
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
+}
+
 func (s *Service) run() {
 	defer close(s.done)
 	defer func() {
-		if value := recover(); value != nil {
-			slog.Error("Statistics observer panic recovered", "error", value)
+		if v := recover(); v != nil {
+			slog.Error("Statistics observer panic recovered", "error", v)
 		}
 	}()
 	for {
@@ -162,26 +214,26 @@ func (s *Service) drain() {
 	defer s.drainMu.Unlock()
 	s.mu.Lock()
 	pending := s.pending
-	s.pending = make(map[string]bool)
+	s.pending = map[string]bool{}
 	s.mu.Unlock()
 	for id, reset := range pending {
-		record, layout, err := s.registry.Resolve(id, true)
-		if err != nil || record.Type != project.TypeBook {
+		rec, layout, err := s.registry.Resolve(id, true)
+		if err != nil || rec.Type != project.TypeBook {
 			continue
 		}
 		mode := savedChange
 		if reset {
 			mode = resyncBaseline
 		}
-		if _, err := s.observe(context.Background(), record, layout, mode); err != nil {
+		if _, err := s.observe(context.Background(), rec, layout, mode); err != nil {
 			slog.Warn("Observe manuscript statistics failed", "project_id", id, "error", err)
 		}
 	}
 }
 
 func (s *Service) observe(ctx context.Context, record project.Record, layout project.Layout, mode observationMode) (book.WorkspaceSummary, error) {
-	s.observationMu.Lock()
-	defer s.observationMu.Unlock()
+	s.observeMu.Lock()
+	defer s.observeMu.Unlock()
 	if !stats.Enabled() {
 		return book.WorkspaceSummary{}, ErrDisabled
 	}
@@ -195,52 +247,37 @@ func (s *Service) observe(ctx context.Context, record project.Record, layout pro
 	}
 	words := int64(summary.TotalWords)
 	before, known := s.baselines[record.ID]
-	// A dashboard read can race a pending watcher event. It may show current
-	// stock, but must not consume the event's before-state and lose its delta.
-	if known && mode == snapshotOnly {
+	if known && (mode == snapshotOnly || before == words) {
 		return summary, nil
 	}
-	if known && before == words {
-		return summary, nil
-	}
-	observation := stats.Writing{At: time.Now().UTC(), Words: words}
+	obs := stats.Writing{At: time.Now().UTC(), Words: words}
 	if known && mode == savedChange {
 		delta := words - before
-		observation.Delta = &delta
+		obs.Delta = &delta
 	}
-	if err := stats.AppendWriting(layout.StoreRoot, observation); err != nil {
+	if err := stats.AppendWriting(layout.StoreRoot, obs); err != nil {
 		return summary, err
 	}
 	s.baselines[record.ID] = words
 	return summary, nil
 }
 
-// Query uses the viewer's timezone to bucket one bounded date range, including
-// historical daylight-saving boundaries. Persisted observations stay in UTC.
-// Historical gaps stay null. A selected Project never changes app navigation.
 func (s *Service) Query(ctx context.Context, projectID string, days int, location *time.Location, now time.Time) (Report, error) {
 	if !stats.Enabled() {
 		return Report{}, ErrDisabled
 	}
-	// Join already-observed invalidations, including the subscription baseline,
-	// before serving a chart. This also preserves ordering with the worker.
 	s.drain()
 	local := now.In(location)
 	until := time.Date(local.Year(), local.Month(), local.Day()+1, 0, 0, 0, 0, location)
 	from := until.AddDate(0, 0, -days)
-	report := Report{Projects: []Project{}}
-	report.Game.Stories = []GameStory{}
-	report.Game.Days = make([]GameDay, days)
-	report.Writing.Projects = []WritingProject{}
-	report.Writing.Days = make([]WritingDay, days)
-	report.Usage.Days = make([]UsageDay, days)
-	report.Usage.Models = []Model{}
+	report := Report{Projects: []Project{}, Game: GameReport{Stories: []GameStory{}, Days: make([]GameDay, days)}}
+	report.Writing.Projects, report.Writing.Days = []WritingProject{}, make([]WritingDay, days)
+	report.Usage.Days, report.Usage.Models = make([]UsageDay, days), []Model{}
 	dayIndex := make(map[string]int, days)
 	for i := range days {
 		date := from.AddDate(0, 0, i).Format(time.DateOnly)
 		dayIndex[date] = i
-		report.Writing.Days[i].Date, report.Usage.Days[i].Date = date, date
-		report.Game.Days[i].Date = date
+		report.Writing.Days[i].Date, report.Usage.Days[i].Date, report.Game.Days[i].Date = date, date, date
 	}
 	records, err := s.registry.List(true)
 	if err != nil {
@@ -249,99 +286,130 @@ func (s *Service) Query(ctx context.Context, projectID string, days int, locatio
 	var usage usageAccumulator
 	usageDays := make([]usageAccumulator, days)
 	type modelKey struct{ name, runtime string }
-	models := make(map[modelKey]*usageAccumulator)
-	for _, record := range records {
+	models := map[modelKey]*usageAccumulator{}
+	for _, rec := range records {
 		if !stats.Enabled() {
 			return Report{}, ErrDisabled
 		}
 		if err := ctx.Err(); err != nil {
 			return report, err
 		}
-		report.Projects = append(report.Projects, Project{ID: record.ID, Name: record.Name})
-		if projectID != "" && projectID != record.ID {
+		report.Projects = append(report.Projects, Project{ID: rec.ID, Name: rec.Name})
+		if projectID != "" && projectID != rec.ID {
 			continue
 		}
-		layout, err := s.registry.Layout(record)
+		layout, err := s.registry.Layout(rec)
 		if err != nil {
 			report.Issues++
 			continue
 		}
-		if record.Type == project.TypeBook && record.Status == project.StatusAvailable {
-			summary, err := s.observe(ctx, record, layout, snapshotOnly)
-			if err != nil {
+		if rec.Type == project.TypeBook && rec.Status == project.StatusAvailable {
+			if summary, err := s.observe(ctx, rec, layout, snapshotOnly); err != nil {
 				report.Issues++
 			} else {
-				item := WritingProject{Project: Project{ID: record.ID, Name: record.Name}, Words: int64(summary.TotalWords), Chapters: summary.ChapterCount}
-				for _, chapter := range summary.Chapters {
-					if chapter.Confirmed {
+				item := WritingProject{Project: Project{rec.ID, rec.Name}, Words: int64(summary.TotalWords), Chapters: summary.ChapterCount}
+				for _, ch := range summary.Chapters {
+					if ch.Confirmed {
 						item.Confirmed++
 					}
 				}
 				report.Writing.Projects = append(report.Writing.Projects, item)
 			}
 		}
-		if record.Status == project.StatusMissing {
+		if rec.Status == project.StatusMissing {
 			report.Issues++
 		}
-		if record.Status == project.StatusAvailable {
-			report.readGame(ctx, record, layout, from, until, dayIndex)
+		if rec.Status == project.StatusAvailable {
+			report.readGame(ctx, rec, layout, from, until, dayIndex)
 		}
-		if err := stats.ReadWriting(layout.StoreRoot, from, until, func(observation stats.Writing) {
-			if observation.Delta == nil {
+		if err := stats.ReadWriting(layout.StoreRoot, from, until, func(obs stats.Writing) {
+			if obs.Delta == nil {
 				return
 			}
-			index := dayIndex[observation.At.In(location).Format(time.DateOnly)]
-			if report.Writing.Days[index].Delta == nil {
-				report.Writing.Days[index].Delta = new(int64)
+			idx := dayIndex[obs.At.In(location).Format(time.DateOnly)]
+			if report.Writing.Days[idx].Delta == nil {
+				report.Writing.Days[idx].Delta = new(int64)
 			}
-			*report.Writing.Days[index].Delta += *observation.Delta
+			*report.Writing.Days[idx].Delta += *obs.Delta
 		}); err != nil {
 			report.Issues++
-			slog.Warn("Read manuscript statistics failed", "project_id", record.ID, "error", err)
+			slog.Warn("Read manuscript statistics failed", "project_id", rec.ID, "error", err)
 		}
 		if err := stats.ReadCalls(layout.StoreRoot, from, until, func(call stats.Call) {
 			usage.add(call)
-			index := dayIndex[call.At.In(location).Format(time.DateOnly)]
-			usageDays[index].add(call)
-			key := modelKey{name: call.Model, runtime: call.Runtime}
-			model := models[key]
-			if model == nil {
-				model = &usageAccumulator{}
-				models[key] = model
+			usageDays[dayIndex[call.At.In(location).Format(time.DateOnly)]].add(call)
+			key := modelKey{call.Model, call.Runtime}
+			if models[key] == nil {
+				models[key] = &usageAccumulator{}
 			}
-			model.add(call)
+			models[key].add(call)
 		}); err != nil {
 			report.Issues++
-			slog.Warn("Read model statistics failed", "project_id", record.ID, "error", err)
+			slog.Warn("Read model statistics failed", "project_id", rec.ID, "error", err)
 		}
 	}
 	report.Usage.Totals = usage.summary()
-	for index := range usageDays {
-		report.Usage.Days[index].UsageSummary = usageDays[index].summary()
+	for i := range usageDays {
+		report.Usage.Days[i].UsageSummary = usageDays[i].summary()
 	}
-	for key, model := range models {
-		report.Usage.Models = append(report.Usage.Models, Model{Name: key.name, Runtime: key.runtime, UsageSummary: model.summary()})
+	for key, m := range models {
+		report.Usage.Models = append(report.Usage.Models, Model{key.name, key.runtime, m.summary()})
 	}
-	report.Game.sortStories()
 	if err := ctx.Err(); err != nil {
 		return report, err
 	}
-	sort.Slice(report.Usage.Models, func(i, j int) bool {
-		left, right := report.Usage.Models[i], report.Usage.Models[j]
-		if left.Tokens != right.Tokens {
-			return left.Tokens > right.Tokens
-		}
-		if left.Runtime != right.Runtime {
-			return left.Runtime < right.Runtime
-		}
-		return left.Name < right.Name
+	slices.SortFunc(report.Game.Stories, func(a, b GameStory) int {
+		return cmp.Or(cmp.Compare(b.Turns, a.Turns), cmp.Compare(a.ProjectID, b.ProjectID), cmp.Compare(a.ID, b.ID))
 	})
-	sort.Slice(report.Writing.Projects, func(i, j int) bool {
-		left, right := report.Writing.Projects[i], report.Writing.Projects[j]
-		if left.Words != right.Words {
-			return left.Words > right.Words
-		}
-		return left.ID < right.ID
+	slices.SortFunc(report.Usage.Models, func(a, b Model) int {
+		return cmp.Or(cmp.Compare(b.Tokens, a.Tokens), cmp.Compare(a.Runtime, b.Runtime), cmp.Compare(a.Name, b.Name))
+	})
+	slices.SortFunc(report.Writing.Projects, func(a, b WritingProject) int {
+		return cmp.Or(cmp.Compare(b.Words, a.Words), cmp.Compare(a.ID, b.ID))
 	})
 	return report, nil
+}
+
+func (r *Report) readGame(ctx context.Context, record project.Record, layout project.Layout, from, until time.Time, dayIndex map[string]int) {
+	store := interactive.NewStore(layout.ContentRoot)
+	defer func() {
+		if err := store.Close(); err != nil {
+			slog.WarnContext(ctx, "Close Game statistics store failed", "project_id", record.ID, "error", err)
+		}
+	}()
+	index, err := store.Index()
+	if err != nil {
+		r.Issues++
+		slog.WarnContext(ctx, "Read Game statistics catalog failed", "project_id", record.ID, "error", err)
+		return
+	}
+	for _, story := range index.Stories {
+		if ctx.Err() != nil {
+			return
+		}
+		if story.Preview {
+			continue
+		}
+		act, err := store.ReadActivity(ctx, story.ID, from, until)
+		if err = errors.Join(err, store.Close()); err != nil {
+			r.Issues++
+			slog.WarnContext(ctx, "Read Game statistics failed", "project_id", record.ID, "story_id", story.ID, "error", err)
+			continue
+		}
+		if act.Story.Preview {
+			continue
+		}
+		item, activeDays := GameStory{ID: act.Story.ID, ProjectID: record.ID, Name: act.Story.Title, Turns: len(act.TurnTimes), NewBranches: act.NewBranches}, map[string]bool{}
+		r.Game.NewBranches += act.NewBranches
+		for _, at := range act.TurnTimes {
+			date := at.In(from.Location()).Format(time.DateOnly)
+			activeDays[date] = true
+			if date > item.LastActiveDate {
+				item.LastActiveDate = date
+			}
+			r.Game.Days[dayIndex[date]].Turns++
+		}
+		item.ActiveDays = len(activeDays)
+		r.Game.Stories = append(r.Game.Stories, item)
+	}
 }

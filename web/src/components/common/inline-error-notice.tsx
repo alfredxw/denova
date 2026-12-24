@@ -1,17 +1,10 @@
-import { useState } from 'react'
 import { AlertTriangle, Copy } from 'lucide-react'
+import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { errorMessage } from '@/lib/error-diagnostics'
 import { APP_VERSION } from '@/app-version'
+import { errorMessage } from '@/lib/error-diagnostics'
 
-interface InlineErrorNoticeProps {
-  message: unknown
-  title?: string
-  className?: string
-}
-
-/** A persistent error with enough visible context for a support screenshot. */
-export function InlineErrorNotice({ message, title, className = '' }: InlineErrorNoticeProps) {
+export function InlineErrorNotice({ message, title, className = '' }: { message: unknown; title?: string; className?: string }) {
   const { t } = useTranslation()
   const displayTitle = title ?? t('inlineError.defaultTitle')
   return (
@@ -27,7 +20,6 @@ export function InlineErrorNotice({ message, title, className = '' }: InlineErro
   )
 }
 
-/** Also used by error toasts and the crash boundary; no extra error store. */
 export function ErrorDiagnostic({ message, title = '' }: { message: string; title?: string }) {
   const { t } = useTranslation()
   const [copyState, setCopyState] = useState<'ready' | 'copied' | 'failed'>('ready')
@@ -41,14 +33,16 @@ export function ErrorDiagnostic({ message, title = '' }: { message: string; titl
       setCopyState('failed')
     }
   }
-  return <div className="min-w-0 text-xs leading-5 [overflow-wrap:anywhere]">
-    {message && <div className="whitespace-pre-wrap">{message}</div>}
-    <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 opacity-80">
-      <span>{version}</span>
-      <button type="button" className="inline-flex items-center gap-1 underline underline-offset-2" onClick={() => void copy()}>
-        <Copy className="h-3 w-3 shrink-0" />{t(copyState === 'copied' ? 'inlineError.copied' : 'inlineError.copy')}
-      </button>
+  return (
+    <div className="min-w-0 text-xs leading-5 [overflow-wrap:anywhere]">
+      {message && <div className="whitespace-pre-wrap">{message}</div>}
+      <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 opacity-80">
+        <span>{version}</span>
+        <button type="button" className="inline-flex items-center gap-1 underline underline-offset-2" onClick={() => void copy()}>
+          <Copy className="h-3 w-3 shrink-0" />{t(copyState === 'copied' ? 'common.copied' : 'inlineError.copy')}
+        </button>
+      </div>
+      {copyState === 'failed' && <div>{t('inlineError.copyFailed')}</div>}
     </div>
-    {copyState === 'failed' && <div>{t('inlineError.copyFailed')}</div>}
-  </div>
+  )
 }

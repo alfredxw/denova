@@ -1,24 +1,26 @@
 package task
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
-	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
-	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"denova/internal/agents/run"
+	agentrun "denova/internal/agents/run"
+	"denova/internal/observability"
 )
 
-// Status 表示后台任务的执行状态。
 type Status string
+type SubscriptionEnd string
 
 const (
 	Running   Status = "running"
@@ -26,21 +28,26 @@ const (
 	Done      Status = "done"
 	Aborted   Status = "aborted"
 	Failed    Status = "error"
+
+	SubscriptionActive       SubscriptionEnd = "active"
+	SubscriptionTaskFinished SubscriptionEnd = "task_finished"
+	SubscriptionLagged       SubscriptionEnd = "subscriber_lagged"
+	SubscriptionDetached     SubscriptionEnd = "subscriber_detached"
+
+	// Display retention only bounds the in-memory replay window for detached SSE clients.
+	DefaultRetainedEventLimit  = 8192
+	DefaultRetainedByteLimit   = 32 << 20
+	maxTaskTerminalReasonBytes = 16 << 10
 )
 
 var (
-	taskSeq          atomic.Uint64
-	taskProcessNonce = newTaskProcessNonce()
+	taskSeq             atomic.Uint64
+	taskProcessNonce    = rand.Text()
+	ErrCursorAhead      = errors.New("task event cursor is ahead of the stream")
+	ErrCursorExpired    = errors.New("task event cursor is older than the retained display window")
+	terminalEventStatus = map[string]Status{"done": Done, "error": Failed, "aborted": Aborted, "suspended": Suspended}
 )
 
-// ErrCursorAhead means a reconnect cursor points beyond the latest event
-// admitted by the task. Treating it as an explicit protocol error avoids
-// silently attaching a client to an unrelated or reset stream.
-var ErrCursorAhead = errors.New("task event cursor is ahead of the stream")
-
-// Snapshot is one internally consistent read of the public Task
-// identity and stream state. Active endpoints must not assemble these fields
-// through separate locks because finish may occur between reads.
 type Snapshot struct {
 	ID                      string
 	Status                  Status
@@ -51,67 +58,102 @@ type Snapshot struct {
 	Cursor                  uint64
 }
 
-// Task 表示一个后台运行的 Agent 任务，独立于 HTTP 连接生命周期。
-// 事件缓冲到内存，SSE 客户端作为订阅者消费事件。
+type Event struct {
+	Cursor uint64
+	Event  agentrun.Event
+}
+
+type DisplayCheckpoint struct {
+	Version                 int
+	TaskID                  string
+	Cursor                  uint64
+	Complete                bool
+	Settled                 bool
+	Status                  Status
+	TerminalReason          string
+	TerminalReasonTruncated bool
+	PersistenceRequired     bool
+	Events                  []agentrun.Event
+}
+
+type DisplayReplay struct {
+	Checkpoint *DisplayCheckpoint
+	Events     []Event
+}
+
+type Subscription struct {
+	mu     sync.RWMutex
+	events chan Event
+	end    SubscriptionEnd
+}
+
+func (s *Subscription) Events() <-chan Event {
+	if s == nil {
+		return nil
+	}
+	return s.events
+}
+
+func (s *Subscription) EndReason() SubscriptionEnd {
+	if s == nil {
+		return SubscriptionDetached
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.end
+}
+
+func (s *Subscription) close(reason SubscriptionEnd) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.end == SubscriptionActive {
+		s.end = reason
+		close(s.events)
+	}
+}
+
+// Task represents a background Agent task independent of HTTP connection
+// lifetime, buffering display events for reconnecting SSE subscribers.
 type Task struct {
-	id        string
-	startedAt time.Time
-	mu        sync.Mutex
-	ctx       context.Context
-	status    Status
-	// terminalReason is bounded semantic settlement state. Unlike replay
-	// buffers, it survives display eviction so reconnects can distinguish an
-	// evicted failure/abort from normal completion.
-	terminalReason          string
-	terminalReasonTruncated bool
-	started                 bool
-	finished                bool
-	// cancelRequested records caller intent only. Durable terminal events remain
-	// authoritative for the public status, so a commit that already won can
-	// still settle this Task as done.
-	cancelRequested    bool
-	events             []Event
-	eventBytes         []int
-	retainedBytes      int
-	eventBaseCursor    uint64
-	nextCursor         uint64
-	retainedEventLimit  int
-	retainedByteLimit   int
-	checkpointEntries   []checkpointEntry
-	checkpointToolIndex map[string]int
-	checkpointSize      int
-	checkpointCursor    uint64
-	checkpointComplete  bool
-	// gameTurnPersistenceRequired is semantic Task state, not a projection
-	// detail. It must survive checkpoint event eviction so Game reconnects do not
-	// treat an unpersisted Agent cycle as a completed structural operation.
+	id                          string
+	startedAt                   time.Time
+	mu                          sync.Mutex
+	ctx                         context.Context
+	status                      Status
+	terminalReason              string
+	terminalReasonTruncated     bool
+	started, finished           bool
+	cancelRequested             bool
+	events                      []Event
+	eventBytes                  []int
+	retainedBytes               int
+	eventBaseCursor, nextCursor uint64
+	retainedEventLimit          int
+	retainedByteLimit           int
+	checkpointEntries           []checkpointEntry
+	checkpointToolIndex         map[string]int
+	checkpointSize              int
+	checkpointCursor            uint64
+	checkpointComplete          bool
 	gameTurnPersistenceRequired bool
 	subs                        []*Subscription
 	cancel                      context.CancelFunc
 	done                        chan struct{}
 }
 
-// New 创建并启动后台任务。run 函数在独立 goroutine 中执行。
 func New(run func(ctx context.Context, task *Task, emit func(agentrun.Event))) *Task {
-	task, err := NewRegistered(nil, run)
+	t, err := NewRegistered(nil, run)
 	if err != nil {
 		panic(err)
 	}
-	return task
+	return t
 }
 
-// NewRegistered atomically publishes a fully initialized Task through
-// register before its goroutine may run. This closes the historical window in
-// which a fast task could emit, finish, or receive a command before App had
-// bound it to the matching workspace/session/story.
 func NewRegistered(register func(*Task) error, run func(ctx context.Context, task *Task, emit func(agentrun.Event))) (*Task, error) {
-	return NewRegisteredWithContext(context.Background(), register, run)
-}
-
-// NewRegisteredWithContext preserves correlation values from the request
-// that created the detached task without coupling its lifetime to that request.
-func NewRegisteredWithContext(ctx context.Context, register func(*Task) error, run func(ctx context.Context, task *Task, emit func(agentrun.Event))) (*Task, error) {
-	t, err := NewDeferredWithContext(ctx, register)
+	t, err := NewDeferredWithContext(context.Background(), register)
 	if err != nil {
 		return nil, err
 	}
@@ -122,40 +164,26 @@ func NewRegisteredWithContext(ctx context.Context, register func(*Task) error, r
 	return t, nil
 }
 
-// NewDeferred reserves a fully initialized display Task without
-// starting its worker. Root Agent API paths use the task as an event sink while
-// synchronously crossing durable StartTurn acceptance, then call Start only
-// after a Receipt exists.
 func NewDeferred(register func(*Task) error) (*Task, error) {
 	return NewDeferredWithContext(context.Background(), register)
 }
 
-// NewDeferredWithContext creates a detached task while retaining
-// context values such as request_id. Cancellation remains Task-owned because
-// accepted Agent work intentionally outlives the initiating HTTP connection.
+// NewDeferredWithContext creates a detached task retaining request values while
+// keeping cancellation Task-owned so accepted Agent work outlives HTTP requests.
 func NewDeferredWithContext(ctx context.Context, register func(*Task) error) (*Task, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	ctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	t := &Task{
-		id:                 newTaskID(),
-		startedAt:          time.Now(),
-		ctx:                ctx,
-		status:             Running,
-		retainedEventLimit: DefaultRetainedEventLimit,
-		retainedByteLimit:  DefaultRetainedByteLimit,
-		cancel:             cancel,
-		done:               make(chan struct{}),
+		id: newTaskID(), startedAt: time.Now(), ctx: ctx, status: Running,
+		retainedEventLimit: DefaultRetainedEventLimit, retainedByteLimit: DefaultRetainedByteLimit,
+		cancel: cancel, done: make(chan struct{}),
 	}
 	if register != nil {
 		if err := register(t); err != nil {
-			cancel()
 			t.mu.Lock()
-			t.status = Failed
-			t.terminalReason, t.terminalReasonTruncated = boundedTaskTerminalReason(err.Error())
-			t.finished = true
-			close(t.done)
+			t.failStartLocked(err.Error())
 			t.mu.Unlock()
 			return nil, err
 		}
@@ -163,7 +191,7 @@ func NewDeferredWithContext(ctx context.Context, register func(*Task) error) (*T
 	return t, nil
 }
 
-// Start launches the Task worker exactly once.
+// Start launches the Task worker exactly once with a panic recovery boundary.
 func (t *Task) Start(run func(ctx context.Context, task *Task, emit func(agentrun.Event))) error {
 	if t == nil {
 		return fmt.Errorf("task is nil")
@@ -176,12 +204,15 @@ func (t *Task) Start(run func(ctx context.Context, task *Task, emit func(agentru
 	t.started = true
 	ctx := t.ctx
 	t.mu.Unlock()
-	slog.LogAttrs(ctx, slog.LevelInfo, "task_start", slog.String("component", "agent-task"), slog.String("task_id", t.id))
+	t.log(ctx, slog.LevelInfo, "task_start")
 	go func() {
 		defer func() {
-			if recovered := recover(); recovered != nil {
-				slog.LogAttrs(ctx, slog.LevelError, "task_panic_recovered", slog.String("component", "agent-task"), slog.String("task_id", t.id), slog.Any("error", recovered))
-				t.Emit(agentrun.Event{Type: "error", Data: map[string]any{"message": "Agent task panicked", "error_key": "agentRuntime.operationFailed", "code": "agent_runtime.panic", "details": map[string]any{"detail": fmt.Sprint(recovered)}}})
+			if r := recover(); r != nil {
+				t.log(ctx, slog.LevelError, "task_panic_recovered", slog.Any("error", r))
+				t.Emit(agentrun.Event{Type: "error", Data: map[string]any{
+					"message": "Agent task panicked", "error_key": "agentRuntime.operationFailed",
+					"code": "agent_runtime.panic", "details": map[string]any{"detail": fmt.Sprint(r)},
+				}})
 			}
 			t.Finish()
 		}()
@@ -201,32 +232,243 @@ func (t *Task) RejectStart(err error) {
 		t.mu.Unlock()
 		return
 	}
-	t.status = Failed
-	message := "task start rejected"
+	msg := "task start rejected"
 	if err != nil {
-		message = err.Error()
+		msg = err.Error()
 	}
-	t.terminalReason, t.terminalReasonTruncated = boundedTaskTerminalReason(message)
+	t.failStartLocked(msg)
+	t.mu.Unlock()
+	t.log(t.ctx, slog.LevelError, "task_start_failed", slog.Any("error", err))
+}
+
+func (t *Task) failStartLocked(reason string) {
+	t.status = Failed
+	t.terminalReason, t.terminalReasonTruncated = boundedTaskTerminalReason(reason)
+	t.settleLocked()
+}
+
+func (t *Task) Emit(ev agentrun.Event) {
+	ev = ev.WithErrorDiagnostics(observability.RequestID(t.ctx), t.id)
+	t.mu.Lock()
+	if t.finished {
+		t.mu.Unlock()
+		t.log(t.ctx, slog.LevelWarn, "task_event_ignored", slog.String("event_type", ev.Type), slog.String("reason", "task_finished"))
+		return
+	}
+	item := t.appendRetainedEventLocked(ev)
+	t.projectDisplayCheckpointLocked(item)
+	if t.status == Running {
+		if next, ok := terminalEventStatus[ev.Type]; ok {
+			t.status = next
+			t.terminalReason, t.terminalReasonTruncated = taskTerminalReason(ev)
+		}
+	}
+	eventCount, lagged, kept := int(t.nextCursor), 0, t.subs[:0]
+	for _, sub := range t.subs {
+		select {
+		case sub.events <- item:
+			kept = append(kept, sub)
+		default:
+			sub.close(SubscriptionLagged)
+			lagged++
+		}
+	}
+	t.subs = kept
+	subCount := len(kept)
+	t.mu.Unlock()
+	if (ev.Type != "chunk" && ev.Type != "thinking" && ev.Type != "tool_args_delta") || eventCount == 1 || eventCount%100 == 0 {
+		t.log(t.ctx, slog.LevelInfo, "task_event", slog.String("event_type", ev.Type), slog.Int("events", eventCount), slog.Int("subscribers", subCount))
+	}
+	if lagged > 0 {
+		t.log(t.ctx, slog.LevelWarn, "task_subscriber_disconnected", slog.String("event_type", ev.Type), slog.String("reason", "subscriber_slow"), slog.Int("disconnected", lagged), slog.Int("subscribers", subCount))
+	}
+}
+
+func (t *Task) Finish() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.finished {
+		return
+	}
+	if t.status == Running {
+		t.status = Done
+		if t.cancelRequested {
+			t.status = Aborted
+		}
+	}
+	t.settleLocked()
+	t.log(t.ctx, slog.LevelInfo, "task_finish", slog.String("status", string(t.status)), slog.Uint64("events", t.nextCursor), slog.Int("retained_events", len(t.events)), slog.Duration("duration", time.Since(t.startedAt).Round(time.Millisecond)))
+}
+
+// settleLocked marks the task finished, closes subscribers, cancels the task
+// context, and closes done in one atomic lock window.
+func (t *Task) settleLocked() {
 	t.finished = true
 	for _, sub := range t.subs {
 		sub.close(SubscriptionTaskFinished)
 	}
 	t.subs = nil
-	// This cancel is created by NewDeferred, so it has no
-	// user-defined blocking implementation. Cancel before Done becomes visible:
-	// observers may then rely on terminal Task state and lifecycle state agreeing.
 	if t.cancel != nil {
 		t.cancel()
 		t.cancel = nil
 	}
 	close(t.done)
-	t.mu.Unlock()
-	slog.LogAttrs(t.ctx, slog.LevelError, "task_start_failed", slog.String("component", "agent-task"), slog.String("task_id", t.id), slog.Any("error", err))
 }
 
-// AcceptanceContext is canceled by either the synchronous API caller or a
-// structural abort of the already-registered display task. After StartTurn is
-// accepted, the Task worker switches to its own background lifetime.
+func (t *Task) Abort() {
+	t.mu.Lock()
+	if t.finished {
+		t.mu.Unlock()
+		return
+	}
+	t.cancelRequested = true
+	cancel := t.cancel
+	t.mu.Unlock()
+	t.log(t.ctx, slog.LevelWarn, "task_abort_requested")
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (t *Task) Status() Status        { t.mu.Lock(); defer t.mu.Unlock(); return t.status }
+func (t *Task) Finished() bool        { t.mu.Lock(); defer t.mu.Unlock(); return t.finished }
+func (t *Task) Done() <-chan struct{} { return t.done }
+func (t *Task) ID() string            { return t.id }
+func (t *Task) Cursor() uint64        { t.mu.Lock(); defer t.mu.Unlock(); return t.nextCursor }
+func (t *Task) EarliestCursor() uint64 {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.eventBaseCursor + 1
+}
+func (t *Task) Context() context.Context {
+	if t == nil || t.ctx == nil {
+		return context.Background()
+	}
+	return t.ctx
+}
+func (t *Task) StartedAt() time.Time {
+	if t == nil {
+		return time.Time{}
+	}
+	return t.startedAt
+}
+
+func (t *Task) Snapshot() Snapshot {
+	if t == nil {
+		return Snapshot{}
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return Snapshot{
+		ID: t.id, Status: t.status, TerminalReason: t.terminalReason,
+		TerminalReasonTruncated: t.terminalReasonTruncated, Finished: t.finished,
+		CancelRequested: t.cancelRequested, Cursor: t.nextCursor,
+	}
+}
+
+func (t *Task) ConfigureRetention(eventLimit, byteLimit int) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if eventLimit > 0 {
+		t.retainedEventLimit = eventLimit
+	}
+	if byteLimit > 0 {
+		t.retainedByteLimit = byteLimit
+	}
+	t.boundDisplayCheckpointLocked()
+}
+
+func (t *Task) Subscribe() ([]Event, *Subscription) {
+	snapshot, sub, _ := t.SubscribeAfter(0)
+	return snapshot, sub
+}
+
+func (t *Task) SubscribeAfter(after uint64) ([]Event, *Subscription, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	snapshot, err := t.replayAfterLocked(after)
+	if err != nil {
+		return nil, nil, err
+	}
+	return snapshot, t.subscribeLocked(len(snapshot), false), nil
+}
+
+func (t *Task) SubscribeDisplayAfter(after uint64) (DisplayReplay, *Subscription, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	snapshot, err := t.replayAfterLocked(after)
+	if err == nil {
+		return DisplayReplay{Events: snapshot}, t.subscribeLocked(len(snapshot), false), nil
+	}
+	if !errors.Is(err, ErrCursorExpired) {
+		return DisplayReplay{}, nil, err
+	}
+	cp := t.displayCheckpointLocked()
+	return DisplayReplay{Checkpoint: &cp}, t.subscribeLocked(len(cp.Events), true), nil
+}
+
+func (t *Task) subscribeLocked(replayCount int, checkpoint bool) *Subscription {
+	sub := &Subscription{events: make(chan Event, 256), end: SubscriptionActive}
+	attrs := []slog.Attr{slog.String("status", string(t.status)), slog.Int("replay", replayCount), slog.Bool("checkpoint", checkpoint)}
+	if t.finished {
+		sub.close(SubscriptionTaskFinished)
+		t.log(t.ctx, slog.LevelInfo, "task_subscribe", append(attrs, slog.Bool("live", false))...)
+		return sub
+	}
+	t.subs = append(t.subs, sub)
+	t.log(t.ctx, slog.LevelInfo, "task_subscribe", append(attrs, slog.Int("subscribers", len(t.subs)), slog.Bool("live", true))...)
+	return sub
+}
+
+func (t *Task) Unsubscribe(subscription *Subscription) {
+	if subscription == nil {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if i := slices.Index(t.subs, subscription); i >= 0 {
+		t.subs = slices.Delete(t.subs, i, i+1)
+		subscription.close(SubscriptionDetached)
+		t.log(t.ctx, slog.LevelInfo, "task_unsubscribe", slog.Int("subscribers", len(t.subs)))
+	}
+}
+
+func (t *Task) log(ctx context.Context, level slog.Level, msg string, attrs ...slog.Attr) {
+	slog.LogAttrs(ctx, level, msg, append([]slog.Attr{slog.String("component", "agent-task"), slog.String("task_id", t.id)}, attrs...)...)
+}
+
+func (t *Task) retentionLimitsLocked() (int, int) {
+	return cmp.Or(t.retainedEventLimit, DefaultRetainedEventLimit), cmp.Or(t.retainedByteLimit, DefaultRetainedByteLimit)
+}
+
+func (t *Task) appendRetainedEventLocked(ev agentrun.Event) Event {
+	t.nextCursor++
+	item := Event{Cursor: t.nextCursor, Event: ev}
+	size := taskEventSize(item)
+	t.events, t.eventBytes, t.retainedBytes = append(t.events, item), append(t.eventBytes, size), t.retainedBytes+size
+	eventLimit, byteLimit := t.retentionLimitsLocked()
+	for len(t.events) > 0 && (len(t.events) > eventLimit || t.retainedBytes > byteLimit) {
+		t.eventBaseCursor = t.events[0].Cursor
+		t.retainedBytes -= t.eventBytes[0]
+		t.events[0], t.eventBytes[0] = Event{}, 0
+		t.events, t.eventBytes = t.events[1:], t.eventBytes[1:]
+	}
+	return item
+}
+
+func (t *Task) replayAfterLocked(after uint64) ([]Event, error) {
+	if after > t.nextCursor {
+		return nil, fmt.Errorf("%w: after=%d latest=%d", ErrCursorAhead, after, t.nextCursor)
+	}
+	if after < t.eventBaseCursor {
+		return nil, fmt.Errorf("%w: after=%d earliest=%d latest=%d", ErrCursorExpired, after, t.eventBaseCursor+1, t.nextCursor)
+	}
+	return slices.Clone(t.events[int(after-t.eventBaseCursor):]), nil
+}
+
 func AcceptanceContext(caller context.Context, task *Task) (context.Context, func()) {
 	if caller == nil {
 		caller = context.Background()
@@ -236,35 +478,98 @@ func AcceptanceContext(caller context.Context, task *Task) (context.Context, fun
 		return ctx, cancel
 	}
 	stop := context.AfterFunc(task.ctx, cancel)
-	return ctx, func() {
-		stop()
-		cancel()
-	}
+	return ctx, func() { stop(); cancel() }
 }
 
-// newTaskID remains opaque to clients and cannot be reused after a process
-// restart. Exact task IDs are the authority for reconnecting a display stream,
-// so a process-local counter alone would let a stale browser attach a new run.
 func newTaskID() string {
 	return "task-" + taskProcessNonce + "-" + strconv.FormatUint(taskSeq.Add(1), 36)
 }
 
-func newTaskProcessNonce() string {
-	var raw [16]byte
-	if _, err := rand.Read(raw[:]); err == nil {
-		return hex.EncodeToString(raw[:])
+func taskTerminalReason(event agentrun.Event) (string, bool) {
+	data, ok := taskDisplayDataMap(event.Data, false)
+	if !ok {
+		return "", false
 	}
-	// crypto/rand failure must not prevent local Agent use. PID plus wall-clock
-	// nanoseconds still gives the reconnect identity a restart-scoped namespace.
-	return strings.Join([]string{
-		strconv.FormatInt(time.Now().UTC().UnixNano(), 36),
-		strconv.Itoa(os.Getpid()),
-	}, "-")
+	keys := []string{"message", "error", "reason"}
+	if event.Type == "aborted" {
+		keys = []string{"reason", "message", "error"}
+	}
+	for _, key := range keys {
+		if value, ok := data[key].(string); ok && strings.TrimSpace(value) != "" {
+			return boundedTaskTerminalReason(value)
+		}
+	}
+	return "", false
 }
 
-// emit 缓冲事件并广播给所有订阅者。
-//
-// 广播与订阅者关闭必须在同一把锁内完成，否则 finish 可能在发送前关闭
-// channel，导致后台 goroutine 因 send-on-closed-channel 再次 panic。慢订阅者
-// 会被断开，使客户端通过重连和事件快照恢复；继续静默丢单个事件会让客户端
-// 保持连接却得到不可恢复的残缺事件流。
+func boundedTaskTerminalReason(value string) (string, bool) {
+	value = strings.TrimSpace(value)
+	if len(value) <= maxTaskTerminalReasonBytes {
+		return value, false
+	}
+	end := 0
+	for index := range value {
+		if index > maxTaskTerminalReasonBytes {
+			break
+		}
+		end = index
+	}
+	return strings.TrimSpace(value[:end]), true
+}
+
+func taskEventSize(item Event) int {
+	if size, ok := estimateValueSize(item.Event.Data, true); ok {
+		return len(item.Event.Type) + size + 16
+	}
+	data, err := json.Marshal(item.Event.Data)
+	if err != nil {
+		return len(item.Event.Type) + 256
+	}
+	return len(item.Event.Type) + len(data) + 16
+}
+
+func estimateValueSize(value any, allowMap bool) (int, bool) {
+	switch typed := value.(type) {
+	case nil:
+		return 4, true
+	case string:
+		return len(typed) + 2, true
+	case bool:
+		return 5, !allowMap
+	case int, int32, int64, uint, uint32, uint64, float32, float64:
+		return 16, !allowMap
+	case []string:
+		if allowMap {
+			return 0, false
+		}
+		size := 2
+		for _, item := range typed {
+			size += len(item) + 3
+		}
+		return size, true
+	case map[string]string:
+		if !allowMap {
+			return 0, false
+		}
+		size := 2
+		for k, v := range typed {
+			size += len(k) + len(v) + 6
+		}
+		return size, true
+	case map[string]any:
+		if !allowMap {
+			return 0, false
+		}
+		size := 2
+		for k, v := range typed {
+			elemSize, ok := estimateValueSize(v, false)
+			if !ok {
+				return 0, false
+			}
+			size += len(k) + elemSize + 4
+		}
+		return size, true
+	default:
+		return 0, false
+	}
+}

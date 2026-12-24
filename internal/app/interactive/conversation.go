@@ -2,13 +2,16 @@ package interactiveapp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
 	"sync"
 
 	"denova/config"
+	"denova/internal/agents"
 	agentcontext "denova/internal/agents/context"
+	"denova/internal/agents/conversationconfig"
 	"denova/internal/agents/prompts"
 	agentrun "denova/internal/agents/run"
 	"denova/internal/agents/session"
@@ -24,12 +27,9 @@ import (
 
 type Conversation struct {
 	store                       *interactive.Store
-	novaDir                     string
-	workspace                   string
+	novaDir, workspace          string
 	cfg                         *config.Config
-	storyID                     string
-	branchID                    string
-	user                        string
+	storyID, branchID, user     string
 	inputVisibility             agentrun.InputVisibility
 	replyTargetChars            int
 	cycleStoryConfig            *interactive.StoryMeta
@@ -61,14 +61,46 @@ type Conversation struct {
 	openingStateSchemaDraft     *interactive.ActorStateSchemaBatchDraft
 	openingStateSchemaAudit     interactive.ActorStateSchemaBatchAudit
 	requireProtagonistSelection bool
-
-	// draftCommit is supplied by a product execution host before admission.
-	// Native uses its atomic checkpoint callback; external turns commit only
-	// product-owned Story facts and never enter the Native lifecycle.
-	draftCommit func(context.Context, interactive.TurnDraft, *agentschema.ToolResult) error
+	draftCommit                 func(context.Context, interactive.TurnDraft, *agentschema.ToolResult) error
 }
 
 var _ novaskills.ExplicitResolver = (*Conversation)(nil)
+
+func NewConversation(store *interactive.Store, novaDir, workspace, storyID, branchID, user string, replyTargetChars int, cfg *config.Config) *Conversation {
+	return &Conversation{store: store, novaDir: novaDir, workspace: workspace, cfg: cfg, storyID: storyID, branchID: branchID, user: user, replyTargetChars: replyTargetChars}
+}
+
+func (c *Conversation) withLock(fn func()) *Conversation {
+	if c != nil {
+		c.mu.Lock()
+		fn()
+		c.mu.Unlock()
+	}
+	return c
+}
+
+func (c *Conversation) WithAgentCycleCommit(commit func(context.Context, agentrun.Outcome) error) *Conversation {
+	return c.withLock(func() { c.agentCycleCommit = commit })
+}
+func (c *Conversation) WithCycleStoryConfig(meta interactive.StoryMeta) *Conversation {
+	return c.withLock(func() { c.cycleStoryConfig = &meta })
+}
+func (c *Conversation) WithInputVisibility(v agentrun.InputVisibility) *Conversation {
+	return c.withLock(func() { c.inputVisibility = v })
+}
+func (c *Conversation) WithRequiredProtagonistSelection(required bool) *Conversation {
+	return c.withLock(func() { c.requireProtagonistSelection = required })
+}
+func (c *Conversation) WithBaseParentID(parentID string) *Conversation {
+	p := strings.TrimSpace(parentID)
+	return c.withLock(func() { c.baseParentID = &p })
+}
+func (c *Conversation) WithRegenerateTarget(turnID string) *Conversation {
+	return c.withLock(func() { c.replaceTurnID = strings.TrimSpace(turnID) })
+}
+func (c *Conversation) WithExecutionParentPinning() *Conversation {
+	return c.withLock(func() { c.pinParentAtExecution = true })
+}
 
 func (c *Conversation) ModelContextBudget() agentcontext.Budget {
 	if c == nil {
@@ -87,9 +119,17 @@ func (c *Conversation) ResolveExplicitSkills(ctx context.Context, message string
 	return novaskills.ResolveConfiguredInvocations(ctx, cfg, config.AgentKindInteractiveStory, message)
 }
 
-// BindAgentCycleIdentity receives the coordinator-selected identity before
-// the model cycle starts. The turn store persists it with the canonical game
-// event, providing an idempotency key across the domain/runtime commit seam.
+func (c *Conversation) ToolArtifactStore() agents.ToolArtifactBackend {
+	if c == nil {
+		return nil
+	}
+	store, err := interactive.NewStoryToolArtifactStore(c.workspace, c.storyID, c.branchID)
+	if err != nil {
+		return nil
+	}
+	return store
+}
+
 func (c *Conversation) BindAgentCycleIdentity(identity agentrun.CycleIdentity) {
 	if c == nil {
 		return
@@ -97,20 +137,14 @@ func (c *Conversation) BindAgentCycleIdentity(identity agentrun.CycleIdentity) {
 	c.modelContextAppendMu.Lock()
 	defer c.modelContextAppendMu.Unlock()
 	c.mu.Lock()
-	sameCycle := c.agentCycleIdentity == identity
-	c.agentCycleIdentity = identity
-	if !sameCycle {
-		c.acceptedPlayerInputID = ""
-		c.turnDraftLoaded = false
-		c.turnDraft = interactive.TurnDraft{}
-		c.turnProtocol = interactiveTurnProtocol{}
-		c.ruleResolution = nil
+	defer c.mu.Unlock()
+	if c.agentCycleIdentity != identity {
+		c.acceptedPlayerInputID, c.turnDraftLoaded = "", false
+		c.turnDraft, c.turnProtocol, c.ruleResolution = interactive.TurnDraft{}, interactiveTurnProtocol{}, nil
 	}
-	c.modelContextMessages = nil
-	c.modelContextBatchSequence = 0
-	c.pendingDomainCommit = nil
-	c.lastDomainReceipt = nil
-	c.mu.Unlock()
+	c.agentCycleIdentity = identity
+	c.modelContextMessages, c.modelContextBatchSequence = nil, 0
+	c.pendingDomainCommit, c.lastDomainReceipt = nil, nil
 }
 
 func (c *Conversation) AgentCycleIdentitySnapshot() agentrun.CycleIdentity {
@@ -122,18 +156,6 @@ func (c *Conversation) AgentCycleIdentitySnapshot() agentrun.CycleIdentity {
 	return c.agentCycleIdentity
 }
 
-func (c *Conversation) WithAgentCycleCommit(commit func(context.Context, agentrun.Outcome) error) *Conversation {
-	if c != nil {
-		c.mu.Lock()
-		c.agentCycleCommit = commit
-		c.mu.Unlock()
-	}
-	return c
-}
-
-// CommitAgentCycle implements agentrun.CycleCommitter. The callback is
-// immutable once execution begins and bridges the generic durable cycle
-// boundary to the game domain's persisted-turn projection.
 func (c *Conversation) CommitAgentCycle(ctx context.Context, outcome agentrun.Outcome) error {
 	return c.CommitAgentCycleStage(ctx, agentrun.DomainCommitOutput, outcome)
 }
@@ -147,9 +169,7 @@ func (c *Conversation) PendingAgentCycleCommit(stage agentrun.DomainCommitStage)
 	if stage != agentrun.DomainCommitOutput || c.pendingDomainCommit == nil {
 		return agentrun.DomainCommitIntent{}, false, nil
 	}
-	return agentrun.DomainCommitIntent{
-		Identity: c.agentCycleIdentity, Stage: stage, Hash: c.pendingDomainCommit.Hash,
-	}, true, nil
+	return agentrun.DomainCommitIntent{Identity: c.agentCycleIdentity, Stage: stage, Hash: c.pendingDomainCommit.Hash}, true, nil
 }
 
 func (c *Conversation) CommitAgentCycleStage(ctx context.Context, stage agentrun.DomainCommitStage, outcome agentrun.Outcome) error {
@@ -157,11 +177,9 @@ func (c *Conversation) CommitAgentCycleStage(ctx context.Context, stage agentrun
 		return nil
 	}
 	c.mu.Lock()
-	pending := c.pendingDomainCommit
-	commit := c.agentCycleCommit
+	pending, commit := c.pendingDomainCommit, c.agentCycleCommit
 	if outcome.Status != agentrun.OutcomeCompleted && outcome.Status != agentrun.OutcomePreempted {
-		c.pendingDomainCommit = nil
-		c.lastDomainReceipt = nil
+		c.pendingDomainCommit, c.lastDomainReceipt = nil, nil
 		c.mu.Unlock()
 		if commit != nil {
 			return commit(ctx, outcome)
@@ -169,24 +187,17 @@ func (c *Conversation) CommitAgentCycleStage(ctx context.Context, stage agentrun
 		return nil
 	}
 	c.mu.Unlock()
-	if pending == nil {
-		if commit != nil {
-			return commit(ctx, outcome)
+	if pending != nil {
+		receipt, err := c.store.CommitDomainTurn(c.storyID, *pending)
+		if err != nil {
+			return err
 		}
-		return nil
+		c.mu.Lock()
+		turn := receipt.Turn
+		c.pendingDomainCommit, c.lastDomainReceipt, c.lastTurn, c.lastStateReady = nil, &receipt, &turn, turn.StateStatus == "ready"
+		c.turnProtocol.markCommitted()
+		c.mu.Unlock()
 	}
-	receipt, err := c.store.CommitDomainTurn(c.storyID, *pending)
-	if err != nil {
-		return err
-	}
-	c.mu.Lock()
-	c.pendingDomainCommit = nil
-	c.lastDomainReceipt = &receipt
-	turn := receipt.Turn
-	c.lastTurn = &turn
-	c.lastStateReady = turn.StateStatus == "ready"
-	c.turnProtocol.markCommitted()
-	c.mu.Unlock()
 	if commit != nil {
 		return commit(ctx, outcome)
 	}
@@ -202,67 +213,7 @@ func (c *Conversation) LastAgentCycleCommitReceipt(stage agentrun.DomainCommitSt
 	if c.lastDomainReceipt == nil {
 		return agentrun.DomainCommitReceipt{}, false
 	}
-	return agentrun.DomainCommitReceipt{
-		Identity: c.agentCycleIdentity, Stage: stage,
-		Hash: c.lastDomainReceipt.Hash, Revision: c.lastDomainReceipt.Revision,
-	}, true
-}
-
-func NewConversation(store *interactive.Store, novaDir, workspace, storyID, branchID, user string, replyTargetChars int, cfg *config.Config) *Conversation {
-	return &Conversation{store: store, novaDir: novaDir, workspace: workspace, cfg: cfg, storyID: storyID, branchID: branchID, user: user, replyTargetChars: replyTargetChars}
-}
-
-// WithCycleStoryConfig freezes mutable story tuning for this model cycle.
-// Branch metadata and committed story state remain live so queued execution
-// can still pin the actual parent immediately before context assembly.
-func (c *Conversation) WithCycleStoryConfig(meta interactive.StoryMeta) *Conversation {
-	if c != nil {
-		c.mu.Lock()
-		c.cycleStoryConfig = &meta
-		c.mu.Unlock()
-	}
-	return c
-}
-
-// WithInputVisibility binds the accepted input's player-facing projection.
-// Both visible and model-only inputs remain canonical game model context.
-func (c *Conversation) WithInputVisibility(visibility agentrun.InputVisibility) *Conversation {
-	if c != nil {
-		c.mu.Lock()
-		c.inputVisibility = visibility
-		c.mu.Unlock()
-	}
-	return c
-}
-
-// WithRequiredProtagonistSelection guards only an unresolved autonomous
-// opening. Ordinary legacy/default stories retain their existing turn flow.
-func (c *Conversation) WithRequiredProtagonistSelection(required bool) *Conversation {
-	if c != nil {
-		c.mu.Lock()
-		c.requireProtagonistSelection = required
-		c.mu.Unlock()
-	}
-	return c
-}
-
-func (c *Conversation) WithBaseParentID(parentID string) *Conversation {
-	if c != nil {
-		parentID = strings.TrimSpace(parentID)
-		c.mu.Lock()
-		c.baseParentID = &parentID
-		c.mu.Unlock()
-	}
-	return c
-}
-
-func (c *Conversation) WithRegenerateTarget(turnID string) *Conversation {
-	if c != nil {
-		c.mu.Lock()
-		c.replaceTurnID = strings.TrimSpace(turnID)
-		c.mu.Unlock()
-	}
-	return c
+	return agentrun.DomainCommitReceipt{Identity: c.agentCycleIdentity, Stage: stage, Hash: c.lastDomainReceipt.Hash, Revision: c.lastDomainReceipt.Revision}, true
 }
 
 func (c *Conversation) regenerateTargetSnapshot() string {
@@ -274,14 +225,23 @@ func (c *Conversation) regenerateTargetSnapshot() string {
 	return c.replaceTurnID
 }
 
+func (c *Conversation) resolveBranchID(branchID string) (string, error) {
+	if strings.TrimSpace(branchID) != "" {
+		return branchID, nil
+	}
+	sc, err := c.store.StoryContext(c.storyID, "")
+	if err != nil {
+		return "", err
+	}
+	return sc.Snapshot.BranchID, nil
+}
+
 func (c *Conversation) storyContextForCycle() (interactive.StoryContext, error) {
 	if c == nil || c.store == nil {
-		return interactive.StoryContext{}, fmt.Errorf("互动故事不存在")
+		return interactive.StoryContext{}, fmt.Errorf("interactive story does not exist")
 	}
-	var (
-		storyCtx interactive.StoryContext
-		err      error
-	)
+	var storyCtx interactive.StoryContext
+	var err error
 	if target := c.regenerateTargetSnapshot(); target != "" {
 		storyCtx, err = c.store.StoryContextAtTurnParent(c.storyID, c.branchID, target)
 	} else {
@@ -294,164 +254,114 @@ func (c *Conversation) storyContextForCycle() (interactive.StoryContext, error) 
 	cycleConfig := c.cycleStoryConfig
 	c.mu.Unlock()
 	if cycleConfig != nil {
-		applyCycleStoryConfig(&storyCtx.Meta, *cycleConfig)
+		s, t := *cycleConfig, &storyCtx.Meta
+		t.Title, t.TitleSource, t.Origin, t.StoryTellerID, t.NarrativeStyleOverrides = s.Title, s.TitleSource, s.Origin, s.StoryTellerID, s.NarrativeStyleOverrides
+		t.PlanningTemplateID, t.StoryDirectorID, t.PlanningMode, t.ModuleRefs = s.PlanningTemplateID, s.StoryDirectorID, s.PlanningMode, s.ModuleRefs
+		t.ReplyTargetChars, t.ChoiceCount, t.Opening, t.ImageSettings, t.CheckSettings = s.ReplyTargetChars, s.ChoiceCount, s.Opening, s.ImageSettings, s.CheckSettings
+		t.PresentationSettings = interactive.NormalizeStoryPresentationSettings(s.PresentationSettings)
 	}
 	return storyCtx, nil
 }
 
-func applyCycleStoryConfig(target *interactive.StoryMeta, source interactive.StoryMeta) {
-	if target == nil {
-		return
-	}
-	target.Title = source.Title
-	target.TitleSource = source.TitleSource
-	target.Origin = source.Origin
-	target.StoryTellerID = source.StoryTellerID
-	target.NarrativeStyleOverrides = source.NarrativeStyleOverrides
-	target.PlanningTemplateID = source.PlanningTemplateID
-	target.StoryDirectorID = source.StoryDirectorID
-	target.PlanningMode = source.PlanningMode
-	target.ModuleRefs = source.ModuleRefs
-	target.ReplyTargetChars = source.ReplyTargetChars
-	target.ChoiceCount = source.ChoiceCount
-	target.Opening = source.Opening
-	target.ImageSettings = source.ImageSettings
-	target.PresentationSettings = interactive.NormalizeStoryPresentationSettings(source.PresentationSettings)
-	target.CheckSettings = source.CheckSettings
-}
-
-func (c *Conversation) WithExecutionParentPinning() *Conversation {
-	if c != nil {
-		c.mu.Lock()
-		c.pinParentAtExecution = true
-		c.mu.Unlock()
-	}
-	return c
+func waitingOpeningStateSchema(sc interactive.StoryContext) bool {
+	return interactive.StoryStateSchemaPolicyUsesOpeningGameAgent(sc.Meta.StateSchemaPolicy) &&
+		sc.Meta.StateSchemaInitialization != nil &&
+		sc.Meta.StateSchemaInitialization.Status == interactive.StateSchemaInitializationWaitingOpening &&
+		SnapshotTurnCount(sc.Snapshot) == 0
 }
 
 func (c *Conversation) WithOpeningStateSchema(storyCtx interactive.StoryContext) *Conversation {
-	if c == nil || !interactive.StoryStateSchemaPolicyUsesOpeningGameAgent(storyCtx.Meta.StateSchemaPolicy) || storyCtx.Meta.StateSchemaInitialization == nil || storyCtx.Meta.StateSchemaInitialization.Status != interactive.StateSchemaInitializationWaitingOpening || storyCtx.Meta.ActorStateSchema == nil || SnapshotTurnCount(storyCtx.Snapshot) > 0 {
+	if c == nil || !waitingOpeningStateSchema(storyCtx) || storyCtx.Meta.ActorStateSchema == nil {
 		return c
 	}
-	trpgSourceIDs := make([]string, 0, len(storyCtx.Meta.ActorStateSchema.TRPGSystem.RuleTemplates))
-	for _, rule := range storyCtx.Meta.ActorStateSchema.TRPGSystem.RuleTemplates {
-		if id := strings.TrimSpace(rule.ID); id != "" {
-			trpgSourceIDs = append(trpgSourceIDs, id)
+	trpgIDs := make([]string, 0, len(storyCtx.Meta.ActorStateSchema.TRPGSystem.RuleTemplates))
+	for _, r := range storyCtx.Meta.ActorStateSchema.TRPGSystem.RuleTemplates {
+		if id := strings.TrimSpace(r.ID); id != "" {
+			trpgIDs = append(trpgIDs, id)
 		}
 	}
-	c.mu.Lock()
-	c.openingStateSchemaDraft = interactive.NewOpeningActorStateSchemaBatchDraft(storyCtx.Meta.ActorStateSchema.System, storyCtx.Meta.ActorStateSchema.TRPGSystem)
-	c.openingStateSchemaAudit = interactive.ActorStateSchemaBatchAudit{
-		OpeningSourceIDs: []string{"opening-draft"},
-		TRPGSourceIDs:    trpgSourceIDs,
-		CurrentState:     storyCtx.Snapshot.State,
-	}
-	c.mu.Unlock()
+	c.withLock(func() {
+		c.openingStateSchemaDraft = interactive.NewOpeningActorStateSchemaBatchDraft(storyCtx.Meta.ActorStateSchema.System, storyCtx.Meta.ActorStateSchema.TRPGSystem)
+		c.openingStateSchemaAudit = interactive.ActorStateSchemaBatchAudit{OpeningSourceIDs: []string{"opening-draft"}, TRPGSourceIDs: trpgIDs, CurrentState: storyCtx.Snapshot.State}
+	})
 	slog.InfoContext(context.Background(), fmt.Sprintf("[interactive-agent] enabled opening state schema draft story_id=%s branch_id=%s mode=%s base_revision=%d", c.storyID, storyCtx.Snapshot.BranchID, storyCtx.Meta.StateSchemaPolicy.Mode, storyCtx.Meta.ActorStateSchema.Revision))
 	return c
 }
 
 func (c *Conversation) refreshOpeningStateSchema(storyCtx interactive.StoryContext) {
-	if c == nil || (interactive.StoryStateSchemaPolicyUsesOpeningGameAgent(storyCtx.Meta.StateSchemaPolicy) &&
-		storyCtx.Meta.StateSchemaInitialization != nil &&
-		storyCtx.Meta.StateSchemaInitialization.Status == interactive.StateSchemaInitializationWaitingOpening &&
-		SnapshotTurnCount(storyCtx.Snapshot) == 0) {
+	if c == nil || waitingOpeningStateSchema(storyCtx) {
 		return
 	}
-	c.mu.Lock()
-	hadDraft := c.openingStateSchemaDraft != nil
-	c.openingStateSchemaDraft = nil
-	c.openingStateSchemaAudit = interactive.ActorStateSchemaBatchAudit{}
-	c.mu.Unlock()
-	if hadDraft {
+	var had bool
+	c.withLock(func() {
+		had = c.openingStateSchemaDraft != nil
+		c.openingStateSchemaDraft, c.openingStateSchemaAudit = nil, interactive.ActorStateSchemaBatchAudit{}
+	})
+	if had {
 		slog.InfoContext(context.Background(), fmt.Sprintf("[interactive-agent] cleared stale opening state schema draft story_id=%s branch_id=%s turns=%d", c.storyID, storyCtx.Snapshot.BranchID, len(storyCtx.Snapshot.Turns)))
 	}
 }
 
 func (c *Conversation) SubmitOpeningStateSchemaBatch(ctx context.Context, batch interactive.ActorStateSchemaBatch) (interactive.ActorStateSchemaBatchResult, error) {
 	if c == nil {
-		return interactive.ActorStateSchemaBatchResult{}, fmt.Errorf("互动故事不存在")
+		return interactive.ActorStateSchemaBatchResult{}, fmt.Errorf("interactive story does not exist")
 	}
-	select {
-	case <-ctx.Done():
-		return interactive.ActorStateSchemaBatchResult{}, ctx.Err()
-	default:
+	if err := ctx.Err(); err != nil {
+		return interactive.ActorStateSchemaBatchResult{}, err
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.openingStateSchemaDraft == nil {
-		return interactive.ActorStateSchemaBatchResult{}, fmt.Errorf("当前故事不需要 Game Agent 初始化状态结构")
+		return interactive.ActorStateSchemaBatchResult{}, fmt.Errorf("story does not require opening Game Agent state schema initialization")
 	}
-	result := c.openingStateSchemaDraft.SubmitStructureOnly(batch, c.openingStateSchemaAudit)
-	slog.InfoContext(ctx, fmt.Sprintf("[interactive-agent] staged opening state schema story_id=%s branch_id=%s accepted=%d rejected=%d blocked=%d finalized=%t draft_items=%d", c.storyID, c.branchID, len(result.Accepted), len(result.Rejected), len(result.Blocked), result.Finalized, result.DraftAcceptedItems))
-	return result, nil
-}
-
-func (c *Conversation) openingStateSchemaProposalSnapshot() *interactive.ActorStateSchemaProposal {
-	if c == nil {
-		return nil
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	proposal, ok := c.openingStateSchemaDraft.FinalProposal()
-	if !ok {
-		return nil
-	}
-	return &proposal
+	res := c.openingStateSchemaDraft.SubmitStructureOnly(batch, c.openingStateSchemaAudit)
+	slog.InfoContext(ctx, fmt.Sprintf("[interactive-agent] staged opening state schema story_id=%s branch_id=%s accepted=%d rejected=%d blocked=%d finalized=%t draft_items=%d", c.storyID, c.branchID, len(res.Accepted), len(res.Rejected), len(res.Blocked), res.Finalized, res.DraftAcceptedItems))
+	return res, nil
 }
 
 func (c *Conversation) effectiveTurnState(storyCtx interactive.StoryContext) (interactive.StoryDirectorActorStateSystem, map[string]any, error) {
-	actorState := interactive.StoryDirectorActorStateSystem{}
+	actorState, state := c.StoryRuntimeForMeta(storyCtx.Meta).ActorState, storyCtx.Snapshot.State
 	if storyCtx.Meta.ActorStateSchema != nil {
 		actorState = storyCtx.Meta.ActorStateSchema.System
-	} else {
-		actorState = c.StoryRuntimeForMeta(storyCtx.Meta).ActorState
 	}
-	state := storyCtx.Snapshot.State
 	c.mu.Lock()
 	proposal, hasProposal := c.openingStateSchemaDraft.FinalProposal()
 	draftRequired := c.openingStateSchemaDraft != nil
 	c.mu.Unlock()
 	if draftRequired && !hasProposal {
-		return interactive.StoryDirectorActorStateSystem{}, nil, fmt.Errorf("请先调用 initialize_story_state_schema 并完成 finalize，再提交开局状态")
+		return interactive.StoryDirectorActorStateSystem{}, nil, fmt.Errorf("call initialize_story_state_schema and finalize before submitting the opening turn")
 	}
 	if hasProposal {
 		if storyCtx.Meta.ActorStateSchema == nil {
-			return interactive.StoryDirectorActorStateSystem{}, nil, fmt.Errorf("故事缺少开局状态结构基线")
+			return interactive.StoryDirectorActorStateSystem{}, nil, fmt.Errorf("story is missing its base opening state schema")
 		}
 		target, _, err := interactive.ApplyActorStateSchemaAdaptation(storyCtx.Meta.ActorStateSchema.System, storyCtx.Meta.ActorStateSchema.TRPGSystem, proposal.Adaptation)
 		if err != nil {
 			return interactive.StoryDirectorActorStateSystem{}, nil, err
 		}
-		initialState, err := interactive.BuildActorStateInitialSnapshot(target, storyCtx.Meta.InitialTraitRolls)
-		if err != nil {
-			return interactive.StoryDirectorActorStateSystem{}, nil, err
-		}
-		return target, initialState, nil
+		initState, err := interactive.BuildActorStateInitialSnapshot(target, storyCtx.Meta.InitialTraitRolls)
+		return target, initState, err
 	}
 	if interactive.StoryStateSchemaPolicyUsesOpeningGameAgent(storyCtx.Meta.StateSchemaPolicy) {
-		rawActors, _ := state["actors"].(map[string]any)
-		if len(rawActors) == 0 {
-			initialState, err := interactive.BuildActorStateInitialSnapshot(actorState, storyCtx.Meta.InitialTraitRolls)
-			if err != nil {
+		if rawActors, _ := state["actors"].(map[string]any); len(rawActors) == 0 {
+			var err error
+			if state, err = interactive.BuildActorStateInitialSnapshot(actorState, storyCtx.Meta.InitialTraitRolls); err != nil {
 				return interactive.StoryDirectorActorStateSystem{}, nil, err
 			}
-			state = initialState
 		}
 	}
 	return actorState, state, nil
 }
 
 type interactiveModelContextCommitState struct {
-	storyContext         interactive.StoryContext
-	baseParentID         *string
+	storyContext  interactive.StoryContext
+	baseParentID  *string
 	sourceSummary string
 }
 
-func (c *Conversation) AssembleModelContext(ctx context.Context, originalMessage string, input agentcontext.ModelContextInput) (agentcontext.ModelContextResult, error) {
-	_ = originalMessage
+func (c *Conversation) AssembleModelContext(ctx context.Context, _ string, input agentcontext.ModelContextInput) (agentcontext.ModelContextResult, error) {
 	if c == nil || c.store == nil {
-		return agentcontext.ModelContextResult{}, fmt.Errorf("互动故事不存在")
+		return agentcontext.ModelContextResult{}, fmt.Errorf("interactive story does not exist")
 	}
 	if err := ctx.Err(); err != nil {
 		return agentcontext.ModelContextResult{}, err
@@ -462,37 +372,31 @@ func (c *Conversation) AssembleModelContext(ctx context.Context, originalMessage
 	}
 	branch, ok := storyCtx.Meta.Branches[storyCtx.Snapshot.BranchID]
 	if !ok {
-		return agentcontext.ModelContextResult{}, fmt.Errorf("互动故事分支元数据不存在: %s", storyCtx.Snapshot.BranchID)
+		return agentcontext.ModelContextResult{}, fmt.Errorf("interactive story branch metadata missing: %s", storyCtx.Snapshot.BranchID)
 	}
-	// Commands may wait behind an active cycle. Pin the compare-and-swap parent
-	// at actual model-context assembly time, not HTTP acceptance time, so a
-	// queued FollowUp sees the turn committed by the preceding cycle while still
-	// rejecting unrelated branch writes that race the model run.
 	c.mu.Lock()
 	pinParent := c.pinParentAtExecution
 	c.mu.Unlock()
 	var baseParentID *string
 	if pinParent && c.regenerateTargetSnapshot() == "" {
-		parent := strings.TrimSpace(branch.Head)
-		baseParentID = &parent
+		p := strings.TrimSpace(branch.Head)
+		baseParentID = &p
 	}
 	teller := LoadStoryTeller(c.novaDir, storyCtx.Meta)
-	storyDirector := storyDirectorForSnapshot(c.StoryRuntimeForMeta(storyCtx.Meta), storyCtx.Meta.ActorStateSchema)
-	tellerTurnContextPrompt := teller.PromptForTargets("turn_context")
+	director := storyDirectorForSnapshot(c.StoryRuntimeForMeta(storyCtx.Meta), storyCtx.Meta.ActorStateSchema)
+	tellerTurnPrompt := teller.PromptForTargets("turn_context")
 	modelHistory, activeCompaction, err := c.modelHistoryForCycle(storyCtx)
 	if err != nil {
 		return agentcontext.ModelContextResult{}, err
 	}
-	turnHistory := interactiveTurnHistory{Turns: append([]interactive.StoryModelTurn(nil), modelHistory.Turns...)}
 	checkpointSummary := ""
 	if activeCompaction != nil {
 		checkpointSummary = strings.TrimSpace(activeCompaction.Summary)
 	}
-	branchPlan := ""
 	var activeBranchPlan *interactive.BranchPlan
+	branchPlan := ""
 	if storyCtx.Meta.PlanningMode == interactive.StoryPlanningModeEnabled && storyCtx.Snapshot.BranchPlan != nil {
-		activeBranchPlan = storyCtx.Snapshot.BranchPlan
-		branchPlan = storyCtx.Snapshot.BranchPlan.Markdown
+		activeBranchPlan, branchPlan = storyCtx.Snapshot.BranchPlan, storyCtx.Snapshot.BranchPlan.Markdown
 	}
 	loreRuntime, err := buildInteractiveStoryLoreContext(c.workspace, activeBranchPlan, input.UserMessage)
 	if err != nil {
@@ -501,222 +405,168 @@ func (c *Conversation) AssembleModelContext(ctx context.Context, originalMessage
 	loreStore := lore.NewStore(c.workspace)
 	residentLore, err := loreStore.ProgressiveContextMarkdown()
 	if err != nil {
-		return agentcontext.ModelContextResult{}, fmt.Errorf("读取常驻资料失败: %w", err)
+		return agentcontext.ModelContextResult{}, fmt.Errorf("read resident lore: %w", err)
 	}
-	if len([]byte(residentLore)) > interactiveResidentLoreMessageMaxBytes {
-		return agentcontext.ModelContextResult{}, fmt.Errorf("常驻资料模型上下文过大: %d > %d bytes", len([]byte(residentLore)), interactiveResidentLoreMessageMaxBytes)
+	if len(residentLore) > interactiveResidentLoreMessageMaxBytes {
+		return agentcontext.ModelContextResult{}, fmt.Errorf("resident lore context too large: %d > %d bytes", len(residentLore), interactiveResidentLoreMessageMaxBytes)
 	}
-	loreRevision, err := loreStore.Revision()
+	loreRev, err := loreStore.Revision()
 	if err != nil {
-		return agentcontext.ModelContextResult{}, fmt.Errorf("读取资料库 revision 失败: %w", err)
+		return agentcontext.ModelContextResult{}, fmt.Errorf("read lore revision: %w", err)
 	}
-	ruleSummary := interactive.StoryRuleSummary(storyDirector, StoryRuntimeContextMaxBytes)
-	actorStateRuntime := interactive.ActorStateRuntimeContext(storyDirector.ActorState, storyCtx.Snapshot.State, storyCtx.Meta.ChoiceCount)
-	stateSchemaInitialization := interactive.OpeningGameStateSchemaInstruction(storyCtx.Meta)
+	ruleSummary := interactive.StoryRuleSummary(director, StoryRuntimeContextMaxBytes)
+	actorStateRuntime := interactive.ActorStateRuntimeContext(director.ActorState, storyCtx.Snapshot.State, storyCtx.Meta.ChoiceCount)
 	runtimeContext := prompts.InteractiveStoryRuntimeContext(prompts.InteractiveStoryPromptInput{
-		Title:                     storyCtx.Meta.Title,
-		Origin:                    storyCtx.Meta.Origin,
-		StoryTellerID:             storyCtx.Meta.StoryTellerID,
-		BranchID:                  storyCtx.Snapshot.BranchID,
-		ReplyTargetChars:          c.replyTargetChars,
-		ChoiceCount:               storyCtx.Meta.ChoiceCount,
-		BranchPlan:                branchPlan,
-		PlanningEnabled:           storyCtx.Meta.PlanningMode == interactive.StoryPlanningModeEnabled,
-		RuleChecksEnabled:         !storyDirector.ModuleRefs.RuleSystemDisabled && len(storyDirector.TRPGSystem.RuleTemplates) > 0,
-		StoryRuleCatalog:          ruleSummary,
-		ActorState:                actorStateRuntime,
-		StateSchemaInitialization: stateSchemaInitialization,
-		LoreContext:               loreRuntime,
+		Title: storyCtx.Meta.Title, Origin: storyCtx.Meta.Origin, StoryTellerID: storyCtx.Meta.StoryTellerID,
+		BranchID: storyCtx.Snapshot.BranchID, ReplyTargetChars: c.replyTargetChars, ChoiceCount: storyCtx.Meta.ChoiceCount,
+		BranchPlan: branchPlan, PlanningEnabled: storyCtx.Meta.PlanningMode == interactive.StoryPlanningModeEnabled,
+		RuleChecksEnabled: !director.ModuleRefs.RuleSystemDisabled && len(director.TRPGSystem.RuleTemplates) > 0,
+		StoryRuleCatalog:  ruleSummary, ActorState: actorStateRuntime,
+		StateSchemaInitialization: interactive.OpeningGameStateSchemaInstruction(storyCtx.Meta), LoreContext: loreRuntime,
 	})
-	cycleIdentity := c.AgentCycleIdentitySnapshot()
-	modelProjection, err := BuildModelContextProjection(
-		modelHistory, activeCompaction, storyCtx.Snapshot, c.ToolResultContextPolicy(), cycleIdentity,
-	)
+	modelProj, err := BuildModelContextProjection(modelHistory, activeCompaction, storyCtx.Snapshot, c.ToolResultContextPolicy(), c.AgentCycleIdentitySnapshot())
 	if err != nil {
 		return agentcontext.ModelContextResult{}, err
 	}
-	history := modelProjection.Messages
-	pendingInputMessages := modelProjection.PendingInputMessages
 	fragments := append([]agentcontext.Fragment(nil), input.Fragments...)
-	protagonistContext := interactive.StoryProtagonistContext(storyCtx.Meta.Protagonist)
-	if strings.TrimSpace(protagonistContext) != "" {
-		fragments = append(fragments, agentcontext.Fragment{
-			ID: "interactive_story_protagonist", Source: "story.protagonist", Title: "Story Protagonist Profile",
-			Purpose: "provide the immutable story-owned protagonist identity and backstory",
-			Content: protagonistContext, Placement: agentcontext.PlacementLeadingMessage, Limit: StoryRuntimeContextMaxBytes, Included: true,
-			Stability: agentschema.ContextStablePrefix,
-			Note:      "source=StoryMeta.protagonist; lifecycle=immutable after first turn; actor_id=protagonist",
-		})
+	addFrag := func(f agentcontext.Fragment) {
+		if strings.TrimSpace(f.Content) != "" {
+			fragments = append(fragments, f)
+		}
 	}
-	if strings.TrimSpace(residentLore) != "" {
-		fragments = append(fragments, agentcontext.Fragment{
-			ID: "interactive_resident_lore", Source: "interactive.resident_lore", Title: "Lore Index",
-			Purpose: "provide the Markdown lore guide, always-loaded settings and discovery entries",
-			Content: residentLore, Placement: agentcontext.PlacementLeadingMessage, Limit: interactiveResidentLoreMessageMaxBytes, Included: true,
-			Stability: agentschema.ContextStablePrefix,
-			Note:      "source=setting/lore/items.json index guide and enabled items; lifecycle=replaceable stable prefix; revision=" + strings.TrimSpace(loreRevision),
-		})
-	}
-	if strings.TrimSpace(tellerTurnContextPrompt) != "" {
-		fragments = append(fragments, agentcontext.Fragment{
+	addFrag(agentcontext.Fragment{
+		ID: "interactive_story_protagonist", Source: "story.protagonist", Title: "Story Protagonist Profile",
+		Purpose: "provide the immutable story-owned protagonist identity and backstory", Content: interactive.StoryProtagonistContext(storyCtx.Meta.Protagonist),
+		Placement: agentcontext.PlacementLeadingMessage, Limit: StoryRuntimeContextMaxBytes, Included: true,
+		Stability: agentschema.ContextStablePrefix, Note: "source=StoryMeta.protagonist; lifecycle=immutable after first turn; actor_id=protagonist",
+	})
+	addFrag(agentcontext.Fragment{
+		ID: "interactive_resident_lore", Source: "interactive.resident_lore", Title: "Lore Index",
+		Purpose: "provide the Markdown lore guide, always-loaded settings and discovery entries", Content: residentLore,
+		Placement: agentcontext.PlacementLeadingMessage, Limit: interactiveResidentLoreMessageMaxBytes, Included: true,
+		Stability: agentschema.ContextStablePrefix, Note: "source=setting/lore/items.json index guide and enabled items; lifecycle=replaceable stable prefix; revision=" + strings.TrimSpace(loreRev),
+	})
+	if strings.TrimSpace(tellerTurnPrompt) != "" {
+		addFrag(agentcontext.Fragment{
 			ID: "interactive_turn_rules", Source: "interactive.turn_rules", Title: "Storyteller Rules for This Turn",
 			Purpose: "apply the selected storyteller rules to this game turn",
-			Content: prompts.InteractiveStoryTurnContextRule(tellerTurnContextPrompt), Placement: agentcontext.PlacementFinalUserPrefix, Limit: StoryRuntimeContextMaxBytes, Included: true,
+			Content: prompts.InteractiveStoryTurnContextRule(tellerTurnPrompt), Placement: agentcontext.PlacementFinalUserPrefix, Limit: StoryRuntimeContextMaxBytes, Included: true,
 		})
 	}
+	locale := ""
+	if c.cfg != nil {
+		locale = c.cfg.Language
+	}
 	if strings.TrimSpace(runtimeContext) != "" {
-		// The Actor write contract is indivisible. Check the effective outer
-		// fragment limit before the shared assembler can truncate its tail.
 		limit := StoryRuntimeContextMaxBytes
 		if input.Budget.MaxFragmentBytes > 0 {
 			limit = min(limit, input.Budget.MaxFragmentBytes)
 		}
 		if len(runtimeContext) > limit {
 			slog.ErrorContext(ctx, "[interactive-agent] runtime context exceeds complete state contract budget", "story_id", c.storyID, "branch_id", c.branchID, "bytes", len(runtimeContext), "actor_state_bytes", len(actorStateRuntime), "limit_bytes", limit)
-			locale := ""
-			if c.cfg != nil {
-				locale = c.cfg.Language
-			}
 			return agentcontext.ModelContextResult{}, fmt.Errorf("%s", i18n.New(locale).T("interactive.contextTooLarge", "bytes", len(runtimeContext), "limit", limit))
 		}
-		fragments = append(fragments, agentcontext.Fragment{
+		addFrag(agentcontext.Fragment{
 			ID: "interactive_runtime", Source: "interactive.runtime", Title: "Interactive Runtime Context for This Turn",
 			Purpose: "provide bounded story state, branch plan, active lore, actor state, and turn policy",
 			Content: runtimeContext, Placement: agentcontext.PlacementFinalUserPrefix, Limit: StoryRuntimeContextMaxBytes, Included: true,
 		})
 	}
-	presentationSource := interactiveContextSource{Source: "StageSelection", Title: "Turn Presentation", Purpose: "explain host-owned media selection", Content: "Stage media are selected automatically from the completed prose after submission. Do not select stage media.", Limit: presentationContextMaxBytes}
-	if !c.PresentationSelectedByHost() {
-		presentationSource = buildPresentationContext(c.workspace, storyCtx.Meta.PresentationSettings, snapshotPresentation(storyCtx.Snapshot, storyCtx.Meta.PresentationSettings), activeBranchPlan, input.UserMessage)
+	presFrag := agentcontext.Fragment{
+		ID: "interactive_presentation", Source: "StageSelection", Title: "Turn Presentation", Purpose: "explain host-owned media selection",
+		Content:   "Stage media are selected automatically from the completed prose after submission. Do not select stage media.",
+		Placement: agentcontext.PlacementFinalUserPrefix, Limit: presentationContextMaxBytes, Included: true,
 	}
-	fragments = append(fragments, agentcontext.Fragment{
-		ID: "interactive_presentation", Source: presentationSource.Source, Title: presentationSource.Title,
-		Purpose: presentationSource.Purpose, Content: presentationSource.Content,
-		Placement: agentcontext.PlacementFinalUserPrefix, Limit: presentationSource.Limit, Included: true,
-		Note: presentationSource.Note,
-	})
-	baseInstruction := prompts.InteractiveStoryTurnInstruction(input.UserMessage, "", "")
-	history = append(history, agentschema.UserMessageWithAttachments(baseInstruction, input.Attachments))
+	if !c.PresentationSelectedByHost() {
+		presFrag = buildPresentationContext(c.workspace, storyCtx.Meta.PresentationSettings, snapshotPresentation(storyCtx.Snapshot, storyCtx.Meta.PresentationSettings), activeBranchPlan, input.UserMessage)
+	}
+	fragments = append(fragments, presFrag)
+	history := append(modelProj.Messages, agentschema.UserMessageWithAttachments(prompts.InteractiveStoryTurnInstruction(input.UserMessage, "", ""), input.Attachments))
 	assembled, err := agentcontext.NewAssembler(input.Budget).Assemble(ctx, agentcontext.AssembleRequest{Messages: history, Fragments: fragments})
 	if err != nil {
 		return agentcontext.ModelContextResult{}, err
 	}
 	history = assembled.Messages
-	residentVisible := residentLore
-	for _, fragment := range assembled.Fragments {
-		if fragment.Source == "interactive.resident_lore" {
-			if fragment.Truncated {
-				locale := ""
-				if c.cfg != nil {
-					locale = c.cfg.Language
-				}
-				slog.ErrorContext(ctx, "[lore] game index context exceeds injection budget", "bytes", len(residentLore), "limit", fragment.Limit)
-				return agentcontext.ModelContextResult{}, fmt.Errorf("%s", i18n.New(locale).T("lore.index.contextTooLarge", "limit", fragment.Limit))
-			}
-			residentVisible = fragment.Content
-			break
+	sources := make([]agentcontext.Source, 0, len(assembled.Fragments)+8)
+	for _, f := range assembled.Fragments {
+		if f.Source == "interactive.resident_lore" && f.Truncated {
+			slog.ErrorContext(ctx, "[lore] game index context exceeds injection budget", "bytes", len(residentLore), "limit", f.Limit)
+			return agentcontext.ModelContextResult{}, fmt.Errorf("%s", i18n.New(locale).T("lore.index.contextTooLarge", "limit", f.Limit))
+		}
+		sources = append(sources, agentcontext.Source{Source: f.Source, Title: f.Title, Purpose: f.Purpose, Content: f.Content, Placement: f.Placement, Limit: f.Limit, Included: f.Included, Truncated: f.Truncated, Note: f.Note})
+	}
+	sources = append(sources,
+		agentcontext.Source{Source: "InteractiveStory", Title: "Story Title", Content: storyCtx.Meta.Title, Placement: agentcontext.PlacementAuditOnly, Note: "metadata_only"},
+		agentcontext.Source{Source: "InteractiveStory", Title: "Opening", Content: storyCtx.Meta.Origin, Placement: agentcontext.PlacementAuditOnly, Note: "metadata_only"},
+	)
+	for _, slot := range teller.Slots {
+		if slot.Enabled && slot.Target == "turn_context" && strings.TrimSpace(slot.Content) != "" {
+			sources = append(sources, agentcontext.Source{Source: "StorytellerRule", Title: fmt.Sprintf("%s (%s)", slot.Name, slot.Target), Content: slot.Content, Placement: agentcontext.PlacementAuditOnly, Included: true, Note: "teller=" + teller.ID})
 		}
 	}
-	sourceParts := interactiveStoryContextSources(storyCtx.Meta.Title, storyCtx.Meta.Origin, protagonistContext, teller, checkpointSummary, branchPlan, residentVisible, loreRevision, loreRuntime, ruleSummary, actorStateRuntime, stateSchemaInitialization, turnHistory, input.UserMessage)
-	sourceParts = append(sourceParts, presentationSource)
-	for index, message := range pendingInputMessages {
-		sourceParts = append(sourceParts, interactiveContextSource{
-			Source: "InterruptedPlayerInput", Title: fmt.Sprintf("Accepted Player Input Without Narrative Output %d", index+1),
-			Purpose: "retain accepted player intent after an interrupted cycle",
-			Content: message, ExactMessage: true,
-		})
+	if strings.TrimSpace(ruleSummary) != "" {
+		sources = append(sources, agentcontext.Source{Source: "StoryRuleSystem", Title: "Story Rule Catalog", Content: ruleSummary, Placement: agentcontext.PlacementAuditOnly, Included: true, Limit: StoryRuntimeContextMaxBytes})
 	}
-	sourceParts = resolveInteractiveContextSources(sourceParts, history)
-	sourceSummary := interactiveContextSourceListSummary(sourceParts, assembled.Fragments)
+	sourceSummary := agentcontext.SourceSummary(sources, agentcontext.DefaultPreviewChars)
 	slog.InfoContext(ctx, fmt.Sprintf(
-		"[interactive-agent] context composition story_id=%s branch_id=%s story_title=%s origin=%s teller_id=%s planning_template_id=%s teller_slots=%s teller_turn_context=%s history_checkpoint=%s branch_plan=%s turns=%d model_turns=%d history=%s turn_instruction=%s sources=%s",
-		c.storyID,
-		storyCtx.Snapshot.BranchID,
-		PartSummary(storyCtx.Meta.Title),
-		PartSummary(storyCtx.Meta.Origin),
-		storyCtx.Meta.StoryTellerID,
-		storyCtx.Meta.PlanningTemplateID,
-		interactiveTellerSlotSummary(teller, "turn_context"),
-		PartSummary(tellerTurnContextPrompt),
-		PartSummary(checkpointSummary),
-		PartSummary(branchPlan),
-		modelHistory.TotalTurns,
-		len(turnHistory.Turns),
-		interactiveMessageListSummary(history),
-		PartSummary(history[len(history)-1].Content),
-		sourceSummary,
+		"[interactive-agent] context composition story_id=%s branch_id=%s story_title=%s origin=%s teller_id=%s planning_template_id=%s teller_turn_context=%s history_checkpoint=%s branch_plan=%s turns=%d model_turns=%d pending_inputs=%d history=%s turn_instruction=%s sources=%s",
+		c.storyID, storyCtx.Snapshot.BranchID, PartSummary(storyCtx.Meta.Title), PartSummary(storyCtx.Meta.Origin),
+		storyCtx.Meta.StoryTellerID, storyCtx.Meta.PlanningTemplateID, PartSummary(tellerTurnPrompt),
+		PartSummary(checkpointSummary), PartSummary(branchPlan), modelHistory.TotalTurns, len(modelHistory.Turns),
+		len(modelProj.PendingInputMessages), interactiveMessageListSummary(history), PartSummary(history[len(history)-1].Content), sourceSummary,
 	))
 	return agentcontext.ModelContextResult{
-		Messages: history,
-		Context:  assembled,
-		CommitState: interactiveModelContextCommitState{
-			storyContext: storyCtx, baseParentID: baseParentID, sourceSummary: sourceSummary,
-		},
+		Messages: history, Context: assembled,
+		CommitState: interactiveModelContextCommitState{storyContext: storyCtx, baseParentID: baseParentID, sourceSummary: sourceSummary},
 	}, nil
 }
 
 func interruptedPlayerInputModelMessage(input interactive.PlayerInputAcceptedEvent) string {
-	return "[Accepted player input from an interrupted turn]\n" +
-		"No narrative was produced for this input. Treat it as player intent, not as a completed Turn.\n\n" +
-		strings.TrimSpace(input.Text)
+	return "[Accepted player input from an interrupted turn]\nNo narrative was produced for this input. Treat it as player intent, not as a completed Turn.\n\n" + strings.TrimSpace(input.Text)
 }
 
 func (c *Conversation) CommitModelInput(ctx context.Context, _ string, assembled agentcontext.ModelContextResult) error {
 	if c == nil {
-		return fmt.Errorf("互动故事不存在")
+		return fmt.Errorf("interactive story does not exist")
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	state, ok := assembled.CommitState.(interactiveModelContextCommitState)
+	st, ok := assembled.CommitState.(interactiveModelContextCommitState)
 	if !ok {
-		return fmt.Errorf("互动故事模型上下文缺少提交状态")
+		return fmt.Errorf("interactive model context missing commit state")
 	}
-	if state.baseParentID != nil {
-		c.WithBaseParentID(*state.baseParentID)
+	if st.baseParentID != nil {
+		c.WithBaseParentID(*st.baseParentID)
 	}
-	c.refreshOpeningStateSchema(state.storyContext)
-	c.mu.Lock()
-	c.lastSources = state.sourceSummary
-	c.mu.Unlock()
+	c.refreshOpeningStateSchema(st.storyContext)
+	c.withLock(func() { c.lastSources = st.sourceSummary })
 	return nil
 }
 
-// MaterializeAgentCanonicalInput records the accepted player input before
-// model-context assembly. The matching live cycle is excluded from interrupted
-// input projection when its context is assembled immediately afterwards.
-func (c *Conversation) MaterializeAgentCanonicalInput(
-	ctx context.Context,
-	message string,
-	attachments []agentschema.Attachment,
-	checkpoint agentcanonical.CanonicalCheckpoint,
-) (interactive.PlayerInputReceipt, error) {
+func (c *Conversation) MaterializeAgentCanonicalInput(ctx context.Context, message string, attachments []agentschema.Attachment, checkpoint agentcanonical.CanonicalCheckpoint) (interactive.PlayerInputReceipt, error) {
 	if c == nil || c.store == nil {
-		return interactive.PlayerInputReceipt{}, fmt.Errorf("互动故事不存在")
+		return interactive.PlayerInputReceipt{}, fmt.Errorf("interactive story does not exist")
 	}
 	if err := ctx.Err(); err != nil {
 		return interactive.PlayerInputReceipt{}, err
 	}
-	identity := c.AgentCycleIdentitySnapshot()
-	if !agentrun.ValidCycleIdentity(identity) {
+	id := c.AgentCycleIdentitySnapshot()
+	if !agentrun.ValidCycleIdentity(id) {
 		return interactive.PlayerInputReceipt{}, fmt.Errorf("canonical game input requires an exact Agent cycle identity")
 	}
-	intent, err := interactive.NewPlayerInputIntent(interactive.DomainCommitIdentity{
-		CommandID: string(identity.CommandID), OperationID: string(identity.OperationID), Cycle: identity.Cycle,
-	}, c.branchID, message)
+	intent, err := interactive.NewPlayerInputIntent(interactive.DomainCommitIdentity{CommandID: string(id.CommandID), OperationID: string(id.OperationID), Cycle: id.Cycle}, c.branchID, message)
 	if err != nil {
 		return interactive.PlayerInputReceipt{}, err
 	}
-	intent, err = intent.WithAttachments(attachments)
-	if err != nil {
+	if intent, err = intent.WithAttachments(attachments); err != nil {
 		return interactive.PlayerInputReceipt{}, err
 	}
 	c.mu.Lock()
-	inputVisibility := c.inputVisibility
+	vis := c.inputVisibility
 	c.mu.Unlock()
-	if inputVisibility == agentrun.InputModelOnly {
-		intent, err = intent.WithContextOnly()
-		if err != nil {
+	if vis == agentrun.InputModelOnly {
+		if intent, err = intent.WithContextOnly(); err != nil {
 			return interactive.PlayerInputReceipt{}, err
 		}
 	}
@@ -725,9 +575,7 @@ func (c *Conversation) MaterializeAgentCanonicalInput(
 	if err != nil {
 		return interactive.PlayerInputReceipt{}, err
 	}
-	c.mu.Lock()
-	c.acceptedPlayerInputID = receipt.Event.ID
-	c.mu.Unlock()
+	c.withLock(func() { c.acceptedPlayerInputID = receipt.Event.ID })
 	return receipt, nil
 }
 
@@ -746,10 +594,106 @@ func (c *Conversation) RunTraceMetadata() agentrun.TraceMetadata {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	metadata := agentrun.TraceMetadata{StoryID: c.storyID, BranchID: c.branchID}
+	m := agentrun.TraceMetadata{StoryID: c.storyID, BranchID: c.branchID}
 	if c.lastTurn != nil {
-		metadata.BranchID = c.lastTurn.BranchID
-		metadata.TurnID = c.lastTurn.ID
+		m.BranchID, m.TurnID = c.lastTurn.BranchID, c.lastTurn.ID
 	}
-	return metadata
+	return m
+}
+
+func (c *Conversation) BindAgentCompaction(state *agentcompaction.CompactionState) error {
+	if c == nil {
+		return errors.New("interactive Conversation is unavailable")
+	}
+	var cp *agentcompaction.CompactionState
+	if state != nil {
+		v := *state
+		cp = &v
+	}
+	c.withLock(func() { c.agentCompaction = cp })
+	return nil
+}
+
+func ProjectAgentCompaction(state *agentrun.AgentCompactionState, _, branchID string) (*interactive.ContextCompactionProjection, error) {
+	if state == nil {
+		return nil, nil
+	}
+	return &interactive.ContextCompactionProjection{
+		ID: state.ID, BranchID: branchID,
+		CompactionCheckpoint: agentcontext.CompactionCheckpoint{Revision: state.Revision, Summary: state.Summary, SourceMessageCount: state.SourceMessageCount, TokensAfter: state.TokensAfter},
+	}, nil
+}
+
+func (c *Conversation) boundAgentCompaction() *agentcompaction.CompactionState {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.agentCompaction == nil {
+		return nil
+	}
+	v := *c.agentCompaction
+	return &v
+}
+
+func (c *Conversation) AgentCompactionProjection(snap interactive.Snapshot) *interactive.ContextCompactionProjection {
+	st := c.boundAgentCompaction()
+	if st == nil {
+		return nil
+	}
+	return &interactive.ContextCompactionProjection{
+		ID: st.ID, BranchID: snap.BranchID,
+		CompactionCheckpoint: agentcontext.CompactionCheckpoint{Revision: st.Revision, Summary: st.Summary, SourceMessageCount: st.SourceMessageCount, TokensAfter: st.TokensAfter},
+	}
+}
+
+func RecentConversationSeed(store *interactive.Store, runtimeCfg *config.Config, excludeStoryID string) (conversationconfig.Config, error) {
+	if store != nil {
+		recent, ok, err := store.RecentRuntimeConfig(excludeStoryID)
+		if err != nil {
+			return conversationconfig.Config{}, err
+		}
+		if ok {
+			defaults, err := conversationconfig.DefaultWithCustomAgent(runtimeCfg, config.AgentKindInteractiveStory, recent.CustomAgentID)
+			if err == nil {
+				native := conversationconfig.LegacyDefault(runtimeCfg, config.AgentKindInteractiveStory)
+				recent.Runtime, recent.ProfileID, recent.ThinkingLevel = defaults.Runtime, native.ProfileID, native.ThinkingLevel
+				err = conversationconfig.Validate(runtimeCfg, recent, config.AgentKindInteractiveStory)
+			}
+			if err == nil {
+				return recent, nil
+			}
+			slog.ErrorContext(context.Background(), fmt.Sprintf("[conversation-config] recent Game selection is no longer usable profile_id=%s error=%v; using Settings default", recent.ProfileID, err))
+		}
+	}
+	seed := conversationconfig.Default(runtimeCfg, config.AgentKindInteractiveStory)
+	return seed, conversationconfig.ValidateShape(seed, config.AgentKindInteractiveStory)
+}
+
+func EnsureConversationConfig(store *interactive.Store, runtimeCfg *config.Config, storyID, branchID string) (conversationconfig.Snapshot, error) {
+	if store == nil {
+		return conversationconfig.Snapshot{}, errors.New("interactive conversation store is unavailable")
+	}
+	snap, ok, err := store.BranchRuntimeConfig(storyID, branchID)
+	if err != nil || ok {
+		return snap, err
+	}
+	seed := conversationconfig.Default(runtimeCfg, config.AgentKindInteractiveStory)
+	if err := conversationconfig.ValidateShape(seed, config.AgentKindInteractiveStory); err != nil {
+		return conversationconfig.Snapshot{}, err
+	}
+	return store.EnsureBranchRuntimeConfig(storyID, branchID, seed)
+}
+
+func ApplyConversationConfig(store *interactive.Store, runtimeCfg *config.Config, storyID, branchID string) (conversationconfig.Snapshot, error) {
+	snap, err := EnsureConversationConfig(store, runtimeCfg, storyID, branchID)
+	if err != nil {
+		return conversationconfig.Snapshot{}, err
+	}
+	if err := conversationconfig.Apply(runtimeCfg, snap.Config); err != nil {
+		return conversationconfig.Snapshot{}, fmt.Errorf("apply interactive conversation runtime config: %w", err)
+	}
+	runtimeCfg.AgentPluginScope = config.AgentPluginScope{StoryID: storyID, BranchID: branchID}
+	return snap, nil
 }

@@ -1,6 +1,4 @@
-// Package attachment persists user-supplied chat files as application-owned
-// copies. It deliberately performs no content parsing: models receive the copy
-// path, while protocol adapters additionally send images as native input.
+// Package attachment persists user-supplied chat files as immutable conversation-owned copies.
 package attachment
 
 import (
@@ -15,6 +13,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"denova/internal/portablepath"
 
 	agentschema "github.com/alfredxw/denova/agent/schema"
 )
@@ -31,37 +31,58 @@ var (
 	ErrImagePreviewDisabled = errors.New("attachment does not support image preview")
 )
 
-// Image is a verified application-owned image suitable for an inline preview.
 type Image struct {
-	Data      []byte
-	MediaType string
-	SHA256    string
+	Data              []byte
+	MediaType, SHA256 string
 }
 
-// Upload is the transport-only file payload. It is discarded after the copy is
-// persisted and never enters Agent history or idempotency metadata.
 type Upload struct {
 	Name      string `json:"name"`
 	MediaType string `json:"media_type,omitempty"`
 	DataURL   string `json:"data_url"`
 }
 
-// Scope binds copies to the user-owned conversation that can reference them.
-type Scope struct {
-	Kind string
-	ID   string
+type Descriptor struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	MediaType string `json:"media_type"`
+	Size      int64  `json:"size"`
 }
+
+type Scope struct{ Kind, ID string }
 
 func SessionScope(sessionID string) Scope { return Scope{Kind: "session", ID: sessionID} }
 func StoryScope(storyID string) Scope     { return Scope{Kind: "story", ID: storyID} }
+func ScopePrefix(scope Scope) string      { return "attachments/v1/" + scopeKey(scope) + "/" }
 
-// Materialize writes deterministic per-command copies. A conflicting retry
-// cannot overwrite files referenced by the already accepted command.
+func Descriptors(files []agentschema.Attachment) []Descriptor {
+	if len(files) == 0 {
+		return nil
+	}
+	out := make([]Descriptor, len(files))
+	for i, f := range files {
+		out[i] = Descriptor{ID: f.ID, Name: f.Name, MediaType: f.MediaType, Size: f.Size}
+	}
+	return out
+}
+
+func ProjectFiles(stateRoot string, scope Scope, files []agentschema.Attachment) ([]agentschema.Attachment, error) {
+	projected := append([]agentschema.Attachment(nil), files...)
+	prefix := ScopePrefix(scope)
+	for i := range projected {
+		if err := portablepath.Validate(projected[i].Path); err != nil {
+			return nil, err
+		}
+		if stateRoot == "" || !strings.HasPrefix(projected[i].Path, prefix) {
+			return nil, fmt.Errorf("attachment %q is outside its conversation", projected[i].Name)
+		}
+		projected[i].RuntimePath = filepath.Join(stateRoot, filepath.FromSlash(projected[i].Path))
+	}
+	return projected, nil
+}
+
 func Materialize(stateRoot string, scope Scope, commandID string, uploads []Upload) ([]agentschema.Attachment, error) {
-	stateRoot = strings.TrimSpace(stateRoot)
-	scope.Kind = strings.TrimSpace(scope.Kind)
-	scope.ID = strings.TrimSpace(scope.ID)
-	commandID = strings.TrimSpace(commandID)
+	stateRoot, scope.Kind, scope.ID, commandID = strings.TrimSpace(stateRoot), strings.TrimSpace(scope.Kind), strings.TrimSpace(scope.ID), strings.TrimSpace(commandID)
 	if len(uploads) == 0 {
 		return nil, nil
 	}
@@ -72,24 +93,24 @@ func Materialize(stateRoot string, scope Scope, commandID string, uploads []Uplo
 		return nil, fmt.Errorf("too many attachments: %d > %d", len(uploads), MaxFiles)
 	}
 	type decodedUpload struct {
-		attachment agentschema.Attachment
-		data       []byte
+		att  agentschema.Attachment
+		data []byte
 	}
 	decoded := make([]decodedUpload, 0, len(uploads))
 	var total int64
-	for index, upload := range uploads {
-		attachment, data, err := decodeUpload(upload, commandID, index)
+	for i, u := range uploads {
+		att, data, err := decodeUpload(u, commandID, i)
 		if err != nil {
-			return nil, fmt.Errorf("attachment %d: %w", index+1, err)
+			return nil, fmt.Errorf("attachment %d: %w", i+1, err)
 		}
 		total += int64(len(data))
 		if total > MaxTotalBytes {
 			return nil, fmt.Errorf("attachments exceed total limit of %d bytes", MaxTotalBytes)
 		}
-		decoded = append(decoded, decodedUpload{attachment: attachment, data: data})
+		decoded = append(decoded, decodedUpload{att, data})
 	}
-	relativeDir := filepath.ToSlash(filepath.Join("attachments", "v1", scopeKey(scope), hashText(commandID)))
-	dir := filepath.Join(stateRoot, filepath.FromSlash(relativeDir))
+	relDir := ScopePrefix(scope) + hashText(commandID)
+	dir := filepath.Join(stateRoot, filepath.FromSlash(relDir))
 	_, statErr := os.Stat(dir)
 	dirCreated := errors.Is(statErr, os.ErrNotExist)
 	if statErr != nil && !dirCreated {
@@ -107,20 +128,62 @@ func Materialize(stateRoot string, scope Scope, commandID string, uploads []Uplo
 		}()
 	}
 	result = make([]agentschema.Attachment, 0, len(decoded))
-	for _, upload := range decoded {
-		attachment := upload.attachment
-		attachment.Path = relativeDir + "/" + attachment.ID + safeExtension(attachment.Name)
-		attachment.RuntimePath = filepath.Join(stateRoot, filepath.FromSlash(attachment.Path))
-		if err := writeCopy(attachment.RuntimePath, upload.data); err != nil {
+	for _, u := range decoded {
+		att := u.att
+		att.Path = relDir + "/" + att.ID + safeExtension(att.Name)
+		att.RuntimePath = filepath.Join(stateRoot, filepath.FromSlash(att.Path))
+		if err := writeCopy(att.RuntimePath, u.data); err != nil {
 			result = nil
-			return nil, fmt.Errorf("persist attachment %q: %w", attachment.Name, err)
+			return nil, fmt.Errorf("persist attachment %q: %w", att.Name, err)
 		}
-		result = append(result, attachment)
+		result = append(result, att)
 	}
 	return result, nil
 }
 
-// RemoveScope removes every copy owned by a deleted conversation.
+func CopyToScope(stateRoot string, sourceScope, targetScope Scope, relPath string) (string, error) {
+	stateRoot, relPath = strings.TrimSpace(stateRoot), strings.TrimSpace(relPath)
+	if stateRoot == "" || strings.TrimSpace(sourceScope.Kind) == "" || strings.TrimSpace(sourceScope.ID) == "" ||
+		strings.TrimSpace(targetScope.Kind) == "" || strings.TrimSpace(targetScope.ID) == "" {
+		return "", errors.New("attachment copy requires state root, source scope, and target scope")
+	}
+	if err := portablepath.Validate(relPath); err != nil {
+		return "", fmt.Errorf("invalid attachment path %q: %w", relPath, err)
+	}
+	srcPrefix := ScopePrefix(sourceScope)
+	suffix, ok := strings.CutPrefix(relPath, srcPrefix)
+	if !ok {
+		return "", fmt.Errorf("attachment path %q is outside its source conversation", relPath)
+	}
+	if suffix == "" {
+		return "", fmt.Errorf("attachment path %q has no file component", relPath)
+	}
+	srcAbs := filepath.Join(stateRoot, filepath.FromSlash(relPath))
+	info, err := os.Lstat(srcAbs)
+	if err != nil {
+		return "", fmt.Errorf("inspect source attachment %q: %w", relPath, err)
+	}
+	if !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > MaxFileBytes {
+		return "", fmt.Errorf("source attachment %q is invalid", relPath)
+	}
+	data, err := os.ReadFile(srcAbs)
+	if err != nil {
+		return "", fmt.Errorf("read source attachment %q: %w", relPath, err)
+	}
+	targetRel := ScopePrefix(targetScope) + suffix
+	if err := portablepath.Validate(targetRel); err != nil {
+		return "", fmt.Errorf("invalid target attachment path %q: %w", targetRel, err)
+	}
+	targetAbs := filepath.Join(stateRoot, filepath.FromSlash(targetRel))
+	if err := os.MkdirAll(filepath.Dir(targetAbs), 0o700); err != nil {
+		return "", fmt.Errorf("create target attachment directory: %w", err)
+	}
+	if err := writeCopy(targetAbs, data); err != nil {
+		return "", fmt.Errorf("write target attachment %q: %w", targetRel, err)
+	}
+	return targetRel, nil
+}
+
 func RemoveScope(stateRoot string, scope Scope) error {
 	if strings.TrimSpace(stateRoot) == "" || strings.TrimSpace(scope.Kind) == "" || strings.TrimSpace(scope.ID) == "" {
 		return nil
@@ -128,46 +191,40 @@ func RemoveScope(stateRoot string, scope Scope) error {
 	return os.RemoveAll(filepath.Join(stateRoot, "attachments", "v1", scopeKey(scope)))
 }
 
-// ReadImage locates one immutable copy inside its conversation scope. The
-// strict ID and directory walk keep caller input out of filesystem paths.
 func ReadImage(stateRoot string, scope Scope, attachmentID string) (Image, error) {
-	stateRoot = strings.TrimSpace(stateRoot)
-	scope.Kind = strings.TrimSpace(scope.Kind)
-	scope.ID = strings.TrimSpace(scope.ID)
-	attachmentID = strings.TrimSpace(attachmentID)
-	if stateRoot == "" || scope.ID == "" || !validScopeKind(scope.Kind) || !validAttachmentID(attachmentID) {
+	stateRoot, scope.Kind, scope.ID, attachmentID = strings.TrimSpace(stateRoot), strings.TrimSpace(scope.Kind), strings.TrimSpace(scope.ID), strings.TrimSpace(attachmentID)
+	if stateRoot == "" || scope.ID == "" || (scope.Kind != "session" && scope.Kind != "story") || !validAttachmentID(attachmentID) {
 		return Image{}, ErrImageNotFound
 	}
 	scopeRoot := filepath.Join(stateRoot, "attachments", "v1", scopeKey(scope))
-	commandDirs, err := os.ReadDir(scopeRoot)
+	cmdDirs, err := os.ReadDir(scopeRoot)
 	if errors.Is(err, os.ErrNotExist) {
 		return Image{}, ErrImageNotFound
 	}
 	if err != nil {
 		return Image{}, fmt.Errorf("read attachment scope: %w", err)
 	}
-	for _, commandDir := range commandDirs {
-		if !commandDir.IsDir() || commandDir.Type()&os.ModeSymlink != 0 {
+	for _, cmdDir := range cmdDirs {
+		if !cmdDir.IsDir() || cmdDir.Type()&os.ModeSymlink != 0 {
 			continue
 		}
-		commandPath := filepath.Join(scopeRoot, commandDir.Name())
-		files, err := os.ReadDir(commandPath)
+		cmdPath := filepath.Join(scopeRoot, cmdDir.Name())
+		files, err := os.ReadDir(cmdPath)
 		if err != nil {
 			return Image{}, fmt.Errorf("read attachment command directory: %w", err)
 		}
-		for _, file := range files {
-			if file.IsDir() || file.Type()&os.ModeSymlink != 0 || strings.TrimSuffix(file.Name(), filepath.Ext(file.Name())) != attachmentID {
+		for _, f := range files {
+			if f.IsDir() || f.Type()&os.ModeSymlink != 0 || strings.TrimSuffix(f.Name(), filepath.Ext(f.Name())) != attachmentID {
 				continue
 			}
-			path := filepath.Join(commandPath, file.Name())
-			info, err := file.Info()
+			info, err := f.Info()
 			if err != nil {
 				return Image{}, fmt.Errorf("inspect attachment image: %w", err)
 			}
 			if !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > MaxFileBytes {
 				return Image{}, ErrImagePreviewDisabled
 			}
-			data, err := os.ReadFile(path)
+			data, err := os.ReadFile(filepath.Join(cmdPath, f.Name()))
 			if err != nil {
 				return Image{}, fmt.Errorf("read attachment image: %w", err)
 			}
@@ -205,28 +262,20 @@ func decodeUpload(upload Upload, commandID string, index int) (agentschema.Attac
 	if parsed, _, err := mime.ParseMediaType(strings.TrimSuffix(strings.TrimPrefix(header, "data:"), ";base64")); err == nil && parsed != "" {
 		mediaType = parsed
 	}
-	detectedType := http.DetectContentType(data)
-	if agentschema.IsNativeImageMediaType(mediaType) {
-		// Native image inputs must reflect the bytes the provider will receive;
-		// never trust a transport MIME claim for arbitrary content.
-		mediaType = detectedType
-	} else if mediaType == "" || mediaType == "application/octet-stream" {
-		mediaType = detectedType
+	detected := http.DetectContentType(data)
+	if agentschema.IsNativeImageMediaType(mediaType) || mediaType == "" || mediaType == "application/octet-stream" {
+		mediaType = detected
 	}
-	digest := sha256.New()
-	_, _ = digest.Write([]byte(commandID))
-	_, _ = digest.Write([]byte{0, byte(index)})
-	_, _ = digest.Write([]byte(name))
-	_, _ = digest.Write([]byte{0})
-	_, _ = digest.Write(data)
-	id := "att_" + hex.EncodeToString(digest.Sum(nil))[:32]
-	contentDigest := sha256.Sum256(data)
+	h := sha256.New()
+	_, _ = h.Write([]byte(commandID))
+	_, _ = h.Write([]byte{0, byte(index)})
+	_, _ = h.Write([]byte(name))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write(data)
+	sum := sha256.Sum256(data)
 	return agentschema.Attachment{
-		ID:        id,
-		Name:      name,
-		MediaType: mediaType,
-		Size:      int64(len(data)),
-		SHA256:    hex.EncodeToString(contentDigest[:]),
+		ID: "att_" + hex.EncodeToString(h.Sum(nil))[:32], Name: name, MediaType: mediaType,
+		Size: int64(len(data)), SHA256: hex.EncodeToString(sum[:]),
 	}, data, nil
 }
 
@@ -247,33 +296,33 @@ func writeCopy(path string, data []byte) error {
 	if err != nil {
 		return err
 	}
-	tmpPath := tmp.Name()
-	defer os.Remove(tmpPath)
+	tmpPath, closed := tmp.Name(), false
+	defer func() {
+		if !closed {
+			_ = tmp.Close()
+		}
+		_ = os.Remove(tmpPath)
+	}()
 	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
 		return err
 	}
 	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
 		return err
 	}
 	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
 		return err
 	}
 	if err := tmp.Chmod(0o400); err != nil {
-		_ = tmp.Close()
 		return err
 	}
+	closed = true
 	if err := tmp.Close(); err != nil {
 		return err
 	}
 	return os.Rename(tmpPath, path)
 }
 
-func scopeKey(scope Scope) string {
-	return scope.Kind + "_" + hashText(scope.ID)
-}
+func scopeKey(scope Scope) string { return scope.Kind + "_" + hashText(scope.ID) }
 
 func hashText(value string) string {
 	sum := sha256.Sum256([]byte(strings.TrimSpace(value)))
@@ -285,27 +334,20 @@ func safeExtension(name string) string {
 	if len(ext) > 12 {
 		return ""
 	}
-	for _, char := range ext {
-		if char == '.' || char >= 'a' && char <= 'z' || char >= '0' && char <= '9' {
-			continue
+	for _, c := range ext {
+		if c != '.' && !(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9') {
+			return ""
 		}
-		return ""
 	}
 	return ext
-}
-
-func validScopeKind(kind string) bool {
-	return kind == "session" || kind == "story"
 }
 
 func validAttachmentID(id string) bool {
 	if len(id) != len("att_")+32 || !strings.HasPrefix(id, "att_") {
 		return false
 	}
-	for _, char := range id[len("att_"):] {
-		isDigit := char >= '0' && char <= '9'
-		isLowerHexLetter := char >= 'a' && char <= 'f'
-		if !isDigit && !isLowerHexLetter {
+	for _, c := range id[len("att_"):] {
+		if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') {
 			return false
 		}
 	}

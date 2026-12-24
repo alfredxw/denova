@@ -1,14 +1,22 @@
+// Package agentchat owns project-scoped Agent conversations. Unlike foreground
+// Writing, every operation is bound to an explicit stable Project and Session
+// and never changes the currently open Book.
 package agentchat
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"log/slog"
+	"maps"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"denova/config"
+	agents "denova/internal/agents"
 	agentattachment "denova/internal/agents/attachment"
 	chatagent "denova/internal/agents/chat"
 	agentconversation "denova/internal/agents/conversation"
@@ -16,6 +24,8 @@ import (
 	agentrun "denova/internal/agents/run"
 	agentruntime "denova/internal/agents/runtime"
 	"denova/internal/agents/session"
+	agenttool "denova/internal/agents/tool"
+	"denova/internal/analytics"
 	appagentruntime "denova/internal/app/agentruntime"
 	conversationapp "denova/internal/app/conversation"
 	appsettings "denova/internal/app/settings"
@@ -25,78 +35,138 @@ import (
 	workspacefs "denova/internal/workspace/fs"
 )
 
-// MaterializeAttachments persists one project-scoped Session upload before
-// command admission, while Project runtime resolution remains server-owned.
-func (service *Service) MaterializeAttachments(ctx context.Context, binding Binding, commandID string, request *chatagent.ChatRequest) error {
-	if request == nil || len(request.AttachmentUploads) == 0 {
-		return nil
+const (
+	RuntimeMode                   = "agent_chat"
+	TurnOriginAutomation          = "automation"
+	ProjectSessionsLimit          = 50
+	maxCachedProjectRuntimes      = 8
+	maxCachedProjectSessionStores = 16
+)
+
+type (
+	// Host supplies process-wide policy that cannot be owned by one Project runtime.
+	Host interface {
+		BeginUsageRun(config.Config, string) analytics.Run
+		BaseRuntime() (config.Config, *agentexecution.Runtime)
+		PageInstructions(context.Context, string, string, string) (string, error)
+		AgentEngines() *agentruntime.Engines
+		ProjectVersionService(string) (*book.VersionService, error)
+		CurrentWorkspace() string
+		OnVerifiedMutations(context.Context, string, *book.VersionService, config.Config, []agenttool.Mutation, agenttool.Verification)
+		ProjectAgentHostCapabilities(context.Context, projectdomain.Type, *config.Config, string) (agents.AgentHostCapabilities, error)
 	}
-	resolved, err := service.ResolveBinding(binding)
-	if err != nil {
-		return err
+	// Binding is the explicit Project conversation identity carried by every AgentChat operation.
+	Binding struct {
+		ProjectID            string `json:"project_id"`
+		SessionID            string `json:"session_id"`
+		Workspace            string `json:"-"`
+		agentKind, stateRoot string
 	}
-	project, err := service.projectRuntime(ctx, resolved.ProjectID)
-	if err != nil {
-		return err
+	ProjectRuntime struct {
+		Conversation conversationapp.Runtime
+		SessionStore *session.Store
 	}
-	files, err := agentattachment.Materialize(project.stateRoot, agentattachment.SessionScope(resolved.SessionID), commandID, request.AttachmentUploads)
-	if err != nil {
-		return fmt.Errorf("materialize AgentChat attachments: %w", err)
+	ActiveView struct {
+		Task                  *apptask.Snapshot
+		Runtime               agentrun.RuntimeStatus
+		RuntimeProjectionOK   bool
+		StreamAttached        bool
+		PendingAsks           []*session.AskInteraction
+		PendingInterruptionID string
 	}
-	request.AttachmentUploads = nil
-	request.AttachedFiles = files
-	request.AttachmentIDs = make([]string, 0, len(files))
-	for _, file := range files {
-		request.AttachmentIDs = append(request.AttachmentIDs, file.ID)
+	Session struct {
+		ID            string    `json:"id"`
+		CustomAgentID string    `json:"custom_agent_id,omitempty"`
+		Title         string    `json:"title"`
+		CreatedAt     time.Time `json:"created_at"`
+		UpdatedAt     time.Time `json:"updated_at"`
+		MessageCount  int       `json:"message_count"`
+		Active        bool      `json:"active"`
+		Running       bool      `json:"running"`
 	}
-	return nil
-}
+	Project struct {
+		ID       string               `json:"id"`
+		Type     projectdomain.Type   `json:"type"`
+		Path     string               `json:"path"`
+		Name     string               `json:"name"`
+		Status   projectdomain.Status `json:"status"`
+		Current  bool                 `json:"current"`
+		Total    int                  `json:"total"`
+		Sessions []Session            `json:"sessions"`
+		Error    string               `json:"error,omitempty"`
+	}
+	HistoryItem struct {
+		ProjectID   string  `json:"project_id"`
+		ProjectName string  `json:"project_name"`
+		Session     Session `json:"session"`
+		Excerpt     string  `json:"excerpt,omitempty"`
+	}
+	HistoryPage struct {
+		Items   []HistoryItem `json:"items"`
+		Total   int           `json:"total"`
+		Offset  int           `json:"offset"`
+		HasMore bool          `json:"has_more"`
+	}
+	HistoryQuery struct {
+		ProjectID, Search string
+		Offset, Limit     int
+	}
+	BranchSessionRequest struct {
+		ProjectID, SessionID, MessageID, Title, Locale string
+	}
+	ChatRequest = chatagent.ChatRequest
+	TurnPolicy  struct {
+		Origin, OriginID, TraceID, SessionTitle, ModelProfileID string
+		DisabledCapabilities                                    []string
+	}
+	TurnRequest struct {
+		Binding Binding
+		ChatRequest
+		Task   *apptask.Task
+		Policy TurnPolicy
+		Emit   func(agentrun.Event)
+	}
+)
 
 type projectRuntime struct {
-	pageInstructions func(context.Context, string, string, string) (string, error)
-	projectID        string
-	projectType      projectdomain.Type
-	agentKind        string
-	stateRoot        string
-	workspace        string
-	state            *book.State
-	store            *session.Store
-	bookService      *book.Service
-	versionService   *book.VersionService
-	executionRuntime *agentexecution.Runtime
-	cfg              config.Config
-	used             uint64
-	closeOnce        sync.Once
+	pageInstructions                           func(context.Context, string, string, string) (string, error)
+	projectID, agentKind, stateRoot, workspace string
+	projectType                                projectdomain.Type
+	state                                      *book.State
+	store                                      *session.Store
+	bookService                                *book.Service
+	versionService                             *book.VersionService
+	executionRuntime                           *agentexecution.Runtime
+	cfg                                        config.Config
+	used                                       uint64
+	closeOnce                                  sync.Once
 }
 
-func (runtime *projectRuntime) conversation(sess *session.Session) conversationapp.Runtime {
-	if runtime == nil {
+func (rt *projectRuntime) conversation(sess *session.Session) conversationapp.Runtime {
+	if rt == nil {
 		return conversationapp.Runtime{}
 	}
 	return conversationapp.Runtime{
-		PageInstructions: runtime.pageInstructions,
-		ProjectID:        runtime.projectID, ProjectType: runtime.projectType, ProjectStore: runtime.stateRoot,
-		AgentKind: runtime.agentKind, Session: sess, State: runtime.state,
-		BookService: runtime.bookService, ExecutionRuntime: runtime.executionRuntime, Workspace: runtime.workspace,
-		VersionService: runtime.versionService, Config: runtime.cfg,
+		PageInstructions: rt.pageInstructions, ProjectID: rt.projectID, ProjectType: rt.projectType,
+		ProjectStore: rt.stateRoot, AgentKind: rt.agentKind, Session: sess, State: rt.state,
+		BookService: rt.bookService, ExecutionRuntime: rt.executionRuntime, Workspace: rt.workspace,
+		VersionService: rt.versionService, Config: rt.cfg,
 	}
 }
 
-func (runtime *projectRuntime) close() {
-	if runtime == nil {
+func (rt *projectRuntime) close() {
+	if rt == nil {
 		return
 	}
-	runtime.closeOnce.Do(func() {
-		if runtime.store != nil {
-			if err := runtime.store.Close(); err != nil {
-				slog.ErrorContext(context.Background(), fmt.Sprintf("[app/agentchat] close project session store failed workspace=%q err=%v", runtime.workspace, err))
+	rt.closeOnce.Do(func() {
+		if rt.store != nil {
+			if err := rt.store.Close(); err != nil {
+				slog.ErrorContext(context.Background(), fmt.Sprintf("[app/agentchat] close project session store failed workspace=%q err=%v", rt.workspace, err))
 			}
 		}
 	})
 }
 
-// runKind keeps internal maintenance out of durable command and chat-stream
-// projections; both kinds own the same scoped Task occupancy.
 type runKind uint8
 
 const (
@@ -116,6 +186,8 @@ type run struct {
 	recoveryActions map[string]agentrun.CommandReceipt
 }
 
+func (r *run) running() bool { return r != nil && r.task != nil && !r.task.Finished() }
+
 type cachedProjectSessionStore struct {
 	dir    string
 	store  *session.Store
@@ -123,139 +195,82 @@ type cachedProjectSessionStore struct {
 	pinned bool
 }
 
-const (
-	maxCachedProjectRuntimes      = 8
-	maxCachedProjectSessionStores = 16
-)
-
 // Service owns project runtime caching, scoped admission, reconnectable tasks,
 // and durable Agent commands for every AgentChat conversation.
 type Service struct {
-	host     Host
-	registry *projectdomain.Registry
-
-	admission     sync.Mutex
-	projectBuild  sync.Mutex
-	storeMu       sync.Mutex
-	storeSequence uint64
-	starts        apptask.StartRegistry
-
-	mu              sync.RWMutex
-	closed          bool
-	projects        map[string]*projectRuntime
-	projectSequence uint64
-	active          map[string]*run
-	stores          map[string]cachedProjectSessionStore
+	host                             Host
+	registry                         *projectdomain.Registry
+	onRunSettled                     func()
+	admission, projectBuild, storeMu sync.Mutex
+	storeSequence, projectSequence   uint64
+	starts                           apptask.StartRegistry
+	mu                               sync.RWMutex
+	closed                           bool
+	projects                         map[string]*projectRuntime
+	active                           map[string]*run
+	stores                           map[string]cachedProjectSessionStore
 }
 
 func NewService(host Host, registry *projectdomain.Registry) *Service {
 	return &Service{
 		host: host, registry: registry,
-		// Independent AgentChat conversations may run concurrently; process-wide
-		// replay admission remains the authoritative upper bound.
-		starts: apptask.NewStartRegistry(apptask.StartRegistryOptions{
-			Label:           "Agent Chat",
-			ReplayByteLimit: apptask.DefaultActiveReplayByteLimit,
-		}),
-		projects: make(map[string]*projectRuntime), active: make(map[string]*run),
-		stores: make(map[string]cachedProjectSessionStore),
+		starts:   apptask.NewStartRegistry(apptask.StartRegistryOptions{Label: "Agent Chat", ReplayByteLimit: apptask.DefaultActiveReplayByteLimit}),
+		projects: map[string]*projectRuntime{}, active: map[string]*run{}, stores: map[string]cachedProjectSessionStore{},
 	}
 }
 
-func (service *Service) projectSessionStore(projectID, dir string, pin bool) (*session.Store, error) {
-	projectID = strings.TrimSpace(projectID)
-	dir = filepath.Clean(dir)
-	service.storeMu.Lock()
-	if cached := service.stores[projectID]; cached.store != nil && cached.dir == dir {
-		service.storeSequence++
-		cached.used = service.storeSequence
-		cached.pinned = cached.pinned || pin
-		service.stores[projectID] = cached
-		service.storeMu.Unlock()
-		return cached.store, nil
+func (s *Service) MaterializeAttachments(ctx context.Context, binding Binding, commandID string, request *chatagent.ChatRequest) error {
+	if request == nil || len(request.AttachmentUploads) == 0 {
+		return nil
 	}
-	store, err := session.NewStore(dir)
+	resolved, err := s.ResolveBinding(binding)
 	if err != nil {
-		service.storeMu.Unlock()
-		return nil, err
+		return err
 	}
-	service.storeSequence++
-	service.stores[projectID] = cachedProjectSessionStore{dir: dir, store: store, used: service.storeSequence, pinned: pin}
-	for len(service.stores) > maxCachedProjectSessionStores {
-		victim := ""
-		var oldest uint64
-		for candidate, cached := range service.stores {
-			if candidate == projectID || cached.pinned {
-				continue
-			}
-			if victim == "" || cached.used < oldest {
-				victim, oldest = candidate, cached.used
-			}
-		}
-		if victim == "" {
-			break
-		}
-		delete(service.stores, victim)
+	project, err := s.projectRuntime(ctx, resolved.ProjectID)
+	if err != nil {
+		return err
 	}
-	service.storeMu.Unlock()
-	return store, nil
-}
-
-func (service *Service) evictProjectSessionStore(projectID string, store *session.Store) {
-	service.storeMu.Lock()
-	if cached := service.stores[strings.TrimSpace(projectID)]; cached.store == store {
-		delete(service.stores, strings.TrimSpace(projectID))
+	files, err := agentattachment.Materialize(project.stateRoot, agentattachment.SessionScope(resolved.SessionID), commandID, request.AttachmentUploads)
+	if err != nil {
+		return fmt.Errorf("materialize AgentChat attachments: %w", err)
 	}
-	service.storeMu.Unlock()
+	request.AttachmentUploads, request.AttachedFiles, request.AttachmentIDs = nil, files, make([]string, len(files))
+	for i, f := range files {
+		request.AttachmentIDs[i] = f.ID
+	}
+	return nil
 }
 
-func (service *Service) discardProjectSessionStore(projectID string) *session.Store {
-	service.storeMu.Lock()
-	defer service.storeMu.Unlock()
-	cached := service.stores[strings.TrimSpace(projectID)]
-	delete(service.stores, strings.TrimSpace(projectID))
-	return cached.store
-}
-
-func bindingKey(binding Binding) string {
-	return strings.TrimSpace(binding.ProjectID) + "\x00" + strings.TrimSpace(binding.SessionID)
-}
-
-func runtimeOptions(binding Binding, taskID string) agentrun.Options {
-	return agentrun.Options{
-		AgentKind: binding.agentKind, ProjectID: binding.ProjectID, StateRoot: binding.stateRoot,
-		TaskID: strings.TrimSpace(taskID), SessionID: binding.SessionID,
-		Workspace: binding.Workspace, Mode: RuntimeMode,
+func agentKindForProjectType(kind projectdomain.Type) (string, error) {
+	switch kind {
+	case projectdomain.TypeBook:
+		return agentrun.AgentKindIDE, nil
+	case projectdomain.TypeGeneral, projectdomain.TypeAgents:
+		return agentrun.AgentKindGeneral, nil
+	default:
+		return "", fmt.Errorf("unsupported project type %q", kind)
 	}
 }
 
-// ResolveBinding derives runtime paths from stable Project identity and
-// validates the complete conversation scope.
-func (service *Service) ResolveBinding(binding Binding) (Binding, error) {
-	if service == nil || service.registry == nil {
+func (s *Service) ResolveBinding(binding Binding) (Binding, error) {
+	if s == nil || s.registry == nil {
 		return Binding{}, appagentruntime.ErrNoWorkspace
 	}
 	projectID := strings.TrimSpace(binding.ProjectID)
 	if projectID == "" {
 		return Binding{}, fmt.Errorf("AgentChat Project ID is required / AgentChat 项目标识不能为空")
 	}
-	record, layout, err := service.registry.Resolve(projectID, true)
+	record, layout, err := s.registry.Resolve(projectID, true)
 	if err != nil {
 		return Binding{}, err
 	}
-	binding.ProjectID = record.ID
-	binding.Workspace = layout.ContentRoot
-	binding.stateRoot = layout.StoreRoot
-	switch record.Type {
-	case projectdomain.TypeBook:
-		binding.agentKind = agentrun.AgentKindIDE
-	case projectdomain.TypeGeneral, projectdomain.TypeAgents:
-		binding.agentKind = agentrun.AgentKindGeneral
-	default:
-		return Binding{}, fmt.Errorf("unsupported project type %q", record.Type)
+	agentKind, err := agentKindForProjectType(record.Type)
+	if err != nil {
+		return Binding{}, err
 	}
-	binding.SessionID = strings.TrimSpace(binding.SessionID)
-	if binding.SessionID == "" {
+	binding.ProjectID, binding.Workspace, binding.stateRoot, binding.agentKind = record.ID, layout.ContentRoot, layout.StoreRoot, agentKind
+	if binding.SessionID = strings.TrimSpace(binding.SessionID); binding.SessionID == "" {
 		return Binding{}, fmt.Errorf("AgentChat session is required / AgentChat 会话不能为空")
 	}
 	if agentconversation.IsReservedSessionID(binding.SessionID) {
@@ -264,41 +279,38 @@ func (service *Service) ResolveBinding(binding Binding) (Binding, error) {
 	return binding, nil
 }
 
-// ProjectRuntime returns a stable dependency snapshot while the Service keeps
-// ownership of its cached stores and lifecycle.
-func (service *Service) ProjectRuntime(ctx context.Context, projectID string) (ProjectRuntime, error) {
-	runtime, err := service.projectRuntime(ctx, projectID)
+func (s *Service) ProjectRuntime(ctx context.Context, projectID string) (ProjectRuntime, error) {
+	rt, err := s.projectRuntime(ctx, projectID)
 	if err != nil {
 		return ProjectRuntime{}, err
 	}
-	return ProjectRuntime{Conversation: runtime.conversation(nil), SessionStore: runtime.store}, nil
+	return ProjectRuntime{Conversation: rt.conversation(nil), SessionStore: rt.store}, nil
 }
 
-func (service *Service) projectRuntime(ctx context.Context, projectID string) (*projectRuntime, error) {
-	service.projectBuild.Lock()
-	defer service.projectBuild.Unlock()
-	service.mu.Lock()
-	project := service.projects[projectID]
-	closed := service.closed
+func (s *Service) projectRuntime(ctx context.Context, projectID string) (*projectRuntime, error) {
+	s.projectBuild.Lock()
+	defer s.projectBuild.Unlock()
+	s.mu.Lock()
+	project, closed := s.projects[projectID], s.closed
 	if project != nil {
-		service.projectSequence++
-		project.used = service.projectSequence
+		s.projectSequence++
+		project.used = s.projectSequence
 	}
-	service.mu.Unlock()
+	s.mu.Unlock()
 	if closed {
 		return nil, fmt.Errorf("AgentChat service is closed")
 	}
 	if project != nil {
 		return project, nil
 	}
-	if service.host == nil || service.registry == nil {
+	if s.host == nil || s.registry == nil {
 		return nil, appagentruntime.ErrNoWorkspace
 	}
-	runtimeCfg, executionRuntime := service.host.BaseRuntime()
+	runtimeCfg, executionRuntime := s.host.BaseRuntime()
 	if executionRuntime == nil || strings.TrimSpace(runtimeCfg.DataDir()) == "" {
 		return nil, appagentruntime.ErrNoWorkspace
 	}
-	record, layout, err := service.registry.Resolve(projectID, true)
+	record, layout, err := s.registry.Resolve(projectID, true)
 	if err != nil {
 		return nil, err
 	}
@@ -307,163 +319,193 @@ func (service *Service) projectRuntime(ctx context.Context, projectID string) (*
 	if err != nil {
 		return nil, err
 	}
+	agentKind, err := agentKindForProjectType(record.Type)
+	if err != nil {
+		return nil, err
+	}
 	var state *book.State
-	var versionService *book.VersionService
-	agentKind := agentrun.AgentKindGeneral
-	switch record.Type {
-	case projectdomain.TypeBook:
-		agentKind = agentrun.AgentKindIDE
+	if record.Type == projectdomain.TypeBook {
 		state = book.NewState(workspace)
 		if err := fsSvc.WithWriteLock(ctx, state.InitWorkspace); err != nil {
 			return nil, err
 		}
-		versionService, err = service.host.ProjectVersionService(record.ID)
-		if err != nil {
-			return nil, fmt.Errorf("resolve shared Project version service: %w", err)
-		}
-	case projectdomain.TypeGeneral:
-		agentKind = agentrun.AgentKindGeneral
-		versionService, err = service.host.ProjectVersionService(record.ID)
-		if err != nil {
-			return nil, fmt.Errorf("resolve shared General Project version service: %w", err)
-		}
-	case projectdomain.TypeAgents:
-		agentKind = agentrun.AgentKindGeneral
-		versionService, err = service.host.ProjectVersionService(record.ID)
-		if err != nil {
-			return nil, fmt.Errorf("resolve shared Agents Project version service: %w", err)
-		}
-	default:
-		return nil, fmt.Errorf("unsupported project type %q", record.Type)
 	}
-	store, err := service.projectSessionStore(record.ID, layout.SessionsDir(), true)
+	versionService, err := s.host.ProjectVersionService(record.ID)
+	if err != nil {
+		return nil, fmt.Errorf("resolve shared Project version service: %w", err)
+	}
+	store, err := s.projectSessionStore(record.ID, layout.SessionsDir(), true)
 	if err != nil {
 		return nil, err
 	}
-	runtimeCfg.Workspace = workspace
-	runtimeCfg.ProjectID = record.ID
-	runtimeCfg.ProjectStoreDir = layout.StoreRoot
-	runtimeCfg, err = appsettings.RefreshProject(runtimeCfg, workspace, layout.StoreRoot)
-	if err != nil {
-		service.evictProjectSessionStore(record.ID, store)
+	runtimeCfg.Workspace, runtimeCfg.ProjectID, runtimeCfg.ProjectStoreDir = workspace, record.ID, layout.StoreRoot
+	if runtimeCfg, err = appsettings.RefreshProject(runtimeCfg, workspace, layout.StoreRoot); err != nil {
+		s.dropProjectSessionStore(record.ID, store)
 		_ = store.Close()
 		return nil, err
 	}
 	runtimeCfg.ProjectID = record.ID
 	project = &projectRuntime{
-		pageInstructions: service.host.PageInstructions,
-		projectID:        record.ID, projectType: record.Type, agentKind: agentKind, stateRoot: layout.StoreRoot,
-		workspace: workspace, state: state, store: store, bookService: book.NewService(workspace),
-		versionService: versionService, executionRuntime: executionRuntime, cfg: runtimeCfg,
+		pageInstructions: s.host.PageInstructions, projectID: record.ID, projectType: record.Type,
+		agentKind: agentKind, stateRoot: layout.StoreRoot, workspace: workspace, state: state, store: store,
+		bookService: book.NewService(workspace), versionService: versionService, executionRuntime: executionRuntime, cfg: runtimeCfg,
 	}
-	service.mu.Lock()
-	if service.closed {
-		service.mu.Unlock()
-		service.evictProjectSessionStore(record.ID, store)
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		s.dropProjectSessionStore(record.ID, store)
 		project.close()
 		return nil, fmt.Errorf("AgentChat service is closed")
 	}
-	if existing := service.projects[projectID]; existing != nil {
-		service.projectSequence++
-		existing.used = service.projectSequence
-		service.mu.Unlock()
+	if existing := s.projects[projectID]; existing != nil {
+		s.projectSequence++
+		existing.used = s.projectSequence
+		s.mu.Unlock()
 		project.close()
 		return existing, nil
 	}
-	service.projectSequence++
-	project.used = service.projectSequence
-	service.projects[projectID] = project
-	evictedID, evicted := service.evictProjectRuntimeLocked(projectID)
-	service.mu.Unlock()
+	s.projectSequence++
+	project.used, s.projects[projectID] = s.projectSequence, project
+	evictedID, evicted := s.evictProjectRuntimeLocked(projectID)
+	s.mu.Unlock()
 	if evicted != nil {
-		// Capacity eviction drops only cache ownership. In-flight callers keep a
-		// valid immutable dependency snapshot and canonical journals remain the
-		// synchronization boundary if this Project is opened again.
-		service.evictProjectSessionStore(evictedID, evicted.store)
+		s.dropProjectSessionStore(evictedID, evicted.store)
 	}
 	return project, nil
 }
 
-func (service *Service) evictProjectRuntimeLocked(protected string) (string, *projectRuntime) {
-	if len(service.projects) <= maxCachedProjectRuntimes {
+func oldestEvictableKey[V any](m map[string]V, skip func(string, V) bool, used func(V) uint64) string {
+	victim, oldest := "", uint64(0)
+	for k, v := range m {
+		if skip(k, v) {
+			continue
+		}
+		if u := used(v); victim == "" || u < oldest {
+			victim, oldest = k, u
+		}
+	}
+	return victim
+}
+
+func (s *Service) projectSessionStore(projectID, dir string, pin bool) (*session.Store, error) {
+	projectID, dir = strings.TrimSpace(projectID), filepath.Clean(dir)
+	s.storeMu.Lock()
+	defer s.storeMu.Unlock()
+	if cached := s.stores[projectID]; cached.store != nil && cached.dir == dir {
+		s.storeSequence++
+		cached.used, cached.pinned = s.storeSequence, cached.pinned || pin
+		s.stores[projectID] = cached
+		return cached.store, nil
+	}
+	store, err := session.NewStore(dir)
+	if err != nil {
+		return nil, err
+	}
+	s.storeSequence++
+	s.stores[projectID] = cachedProjectSessionStore{dir, store, s.storeSequence, pin}
+	for len(s.stores) > maxCachedProjectSessionStores {
+		victim := oldestEvictableKey(s.stores, func(k string, c cachedProjectSessionStore) bool { return k == projectID || c.pinned }, func(c cachedProjectSessionStore) uint64 { return c.used })
+		if victim == "" {
+			break
+		}
+		delete(s.stores, victim)
+	}
+	return store, nil
+}
+
+func (s *Service) dropProjectSessionStore(projectID string, match *session.Store) *session.Store {
+	s.storeMu.Lock()
+	defer s.storeMu.Unlock()
+	key := strings.TrimSpace(projectID)
+	cached := s.stores[key]
+	if match == nil || cached.store == match {
+		delete(s.stores, key)
+	}
+	return cached.store
+}
+
+func (s *Service) evictProjectRuntimeLocked(protected string) (string, *projectRuntime) {
+	if len(s.projects) <= maxCachedProjectRuntimes {
 		return "", nil
 	}
-	victim := ""
-	var oldest uint64
-	for projectID, project := range service.projects {
-		if projectID == protected || project == nil {
-			continue
-		}
-		running := false
-		for _, active := range service.active {
-			if active != nil && active.binding.ProjectID == projectID && active.task != nil && !active.task.Finished() {
-				running = true
-				break
-			}
-		}
-		if running {
-			continue
-		}
-		if victim == "" || project.used < oldest {
-			victim, oldest = projectID, project.used
-		}
-	}
+	victim := oldestEvictableKey(s.projects, func(id string, p *projectRuntime) bool {
+		return id == protected || p == nil || s.projectHasActiveRunLocked(id)
+	}, func(p *projectRuntime) uint64 { return p.used })
 	if victim == "" {
 		return "", nil
 	}
-	evicted := service.projects[victim]
-	delete(service.projects, victim)
+	evicted := s.projects[victim]
+	delete(s.projects, victim)
 	return victim, evicted
 }
 
-func (service *Service) activeRun(binding Binding) *run {
-	service.mu.RLock()
-	defer service.mu.RUnlock()
-	return service.active[bindingKey(binding)]
+func (s *Service) projectHasActiveRunLocked(projectID string) bool {
+	for _, active := range s.active {
+		if active.running() && active.binding.ProjectID == projectID {
+			return true
+		}
+	}
+	return false
 }
 
-func (service *Service) installActiveRun(active *run) error {
+func (s *Service) activeRun(binding Binding) *run {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.active[bindingKey(binding)]
+}
+
+func (s *Service) installActiveRun(active *run) error {
 	if active == nil || active.task == nil {
 		return fmt.Errorf("cannot install an empty AgentChat run")
 	}
 	key := bindingKey(active.binding)
-	service.mu.Lock()
-	defer service.mu.Unlock()
-	if service.closed {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
 		return fmt.Errorf("AgentChat service is closed")
 	}
-	if current := service.active[key]; current != nil && current.task != nil && !current.task.Finished() {
+	if s.active[key].running() {
 		return agentruntime.ErrOperationActive
 	}
-	service.active[key] = active
+	s.active[key] = active
 	return nil
 }
 
-func (service *Service) releaseActiveRun(active *run) {
-	if service == nil || active == nil {
-		return
-	}
-	key := bindingKey(active.binding)
-	service.mu.Lock()
-	if service.active[key] == active {
-		delete(service.active, key)
-	}
-	evictedID, evicted := service.evictProjectRuntimeLocked("")
-	service.mu.Unlock()
-	if evicted != nil {
-		service.evictProjectSessionStore(evictedID, evicted.store)
+func (s *Service) SetOnRunSettled(fn func()) {
+	if s != nil {
+		s.mu.Lock()
+		s.onRunSettled = fn
+		s.mu.Unlock()
 	}
 }
 
-// InvalidateBookSummary discards rebuildable Book projections for one cached
-// Project without opening a cold Project runtime.
-func (service *Service) InvalidateBookSummary(projectID string, paths []string, resync bool) {
-	if service == nil {
+func (s *Service) releaseActiveRun(active *run) {
+	if s == nil || active == nil {
 		return
 	}
-	service.mu.RLock()
-	project := service.projects[strings.TrimSpace(projectID)]
-	service.mu.RUnlock()
+	key := bindingKey(active.binding)
+	s.mu.Lock()
+	if s.active[key] == active {
+		delete(s.active, key)
+	}
+	evictedID, evicted := s.evictProjectRuntimeLocked("")
+	onSettled := s.onRunSettled
+	s.mu.Unlock()
+	if evicted != nil {
+		s.dropProjectSessionStore(evictedID, evicted.store)
+	}
+	if onSettled != nil {
+		onSettled()
+	}
+}
+
+func (s *Service) InvalidateBookSummary(projectID string, paths []string, resync bool) {
+	if s == nil {
+		return
+	}
+	s.mu.RLock()
+	project := s.projects[strings.TrimSpace(projectID)]
+	s.mu.RUnlock()
 	if project == nil || project.bookService == nil {
 		return
 	}
@@ -473,29 +515,24 @@ func (service *Service) InvalidateBookSummary(projectID string, paths []string, 
 	}
 }
 
-// CloseProject drains one cached Project before archive or relink. A running
-// conversation is never aborted implicitly by project management.
-func (service *Service) CloseProject(ctx context.Context, projectID string) error {
-	if service == nil {
+func (s *Service) CloseProject(ctx context.Context, projectID string) error {
+	if s == nil {
 		return nil
 	}
-	projectID = strings.TrimSpace(projectID)
-	if projectID == "" {
+	if projectID = strings.TrimSpace(projectID); projectID == "" {
 		return fmt.Errorf("project ID is required")
 	}
-	service.admission.Lock()
-	defer service.admission.Unlock()
-	service.mu.Lock()
-	for _, active := range service.active {
-		if active != nil && active.binding.ProjectID == projectID && active.task != nil && !active.task.Finished() {
-			service.mu.Unlock()
-			return fmt.Errorf("%w: project has a running Agent conversation", agentruntime.ErrOperationActive)
-		}
+	s.admission.Lock()
+	defer s.admission.Unlock()
+	s.mu.Lock()
+	if s.projectHasActiveRunLocked(projectID) {
+		s.mu.Unlock()
+		return fmt.Errorf("%w: project has a running Agent conversation", agentruntime.ErrOperationActive)
 	}
-	project := service.projects[projectID]
-	delete(service.projects, projectID)
-	service.mu.Unlock()
-	store := service.discardProjectSessionStore(projectID)
+	project := s.projects[projectID]
+	delete(s.projects, projectID)
+	s.mu.Unlock()
+	store := s.dropProjectSessionStore(projectID, nil)
 	if project != nil {
 		defer project.close()
 	} else if store != nil {
@@ -505,52 +542,41 @@ func (service *Service) CloseProject(ctx context.Context, projectID string) erro
 			}
 		}()
 	}
-	if service.host != nil {
-		_, executionRuntime := service.host.BaseRuntime()
-		if executionRuntime != nil {
-			return executionRuntime.CloseProjectBindings(ctx, projectID)
+	if s.host != nil {
+		if _, execRuntime := s.host.BaseRuntime(); execRuntime != nil {
+			return execRuntime.CloseProjectBindings(ctx, projectID)
 		}
 	}
 	return nil
 }
 
-// Close aborts all user-level conversations before the shared Agent runtime
-// closes. Foreground Book switches deliberately do not call it.
-func (service *Service) Close(ctx context.Context) {
-	if service == nil {
+func (s *Service) Close(ctx context.Context) {
+	if s == nil {
 		return
 	}
-	service.admission.Lock()
-	service.mu.Lock()
-	if service.closed {
-		service.mu.Unlock()
-		service.admission.Unlock()
+	ctx = cmp.Or(ctx, context.Background())
+	// Do not block shutdown indefinitely on s.admission if an external probe is still running.
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
 		return
 	}
-	service.closed = true
-	runs := make([]*run, 0, len(service.active))
-	for _, active := range service.active {
-		runs = append(runs, active)
-	}
-	projects := make([]*projectRuntime, 0, len(service.projects))
-	for _, project := range service.projects {
-		projects = append(projects, project)
-	}
-	service.mu.Unlock()
-	service.admission.Unlock()
-	service.storeMu.Lock()
-	stores := make([]*session.Store, 0, len(service.stores))
-	for _, cached := range service.stores {
-		stores = append(stores, cached.store)
-	}
-	service.stores = make(map[string]cachedProjectSessionStore)
-	service.storeMu.Unlock()
+	s.closed = true
+	runs, projects := slices.Collect(maps.Values(s.active)), slices.Collect(maps.Values(s.projects))
+	s.projects = map[string]*projectRuntime{}
+	s.mu.Unlock()
+
+	s.storeMu.Lock()
+	cachedStores := slices.Collect(maps.Values(s.stores))
+	s.stores = map[string]cachedProjectSessionStore{}
+	s.storeMu.Unlock()
 
 	for _, active := range runs {
 		if active != nil && active.task != nil {
 			active.task.Abort()
 		}
 	}
+	timedOut := false
 	for _, active := range runs {
 		if active == nil || active.task == nil {
 			continue
@@ -558,34 +584,230 @@ func (service *Service) Close(ctx context.Context) {
 		select {
 		case <-active.task.Done():
 		case <-ctx.Done():
-			return
+			slog.WarnContext(ctx, "[app/agentchat] shutdown deadline reached while waiting for active runs", "error", ctx.Err())
+			timedOut = true
+		}
+		if timedOut {
+			break
 		}
 	}
 	for _, project := range projects {
 		project.close()
 	}
-	for _, store := range stores {
-		if store != nil {
-			if err := store.Close(); err != nil {
+	for _, cached := range cachedStores {
+		if cached.store != nil {
+			if err := cached.store.Close(); err != nil {
 				slog.ErrorContext(context.Background(), fmt.Sprintf("[app/agentchat] close cached project session store failed err=%v", err))
 			}
 		}
 	}
 }
 
+func (s *Service) ActiveView(ctx context.Context, binding Binding) ActiveView {
+	binding, err := s.ResolveBinding(binding)
+	if err != nil || s.host == nil {
+		return ActiveView{}
+	}
+	var view ActiveView
+	active := s.activeRun(binding)
+	if active == nil || active.kind != compactionRun || active.task.Finished() {
+		if bound, err := s.agentSession(ctx, binding, ""); err == nil {
+			view.Runtime, err = bound.Status(ctx)
+			view.RuntimeProjectionOK = err == nil
+		}
+	}
+	if active != nil && active.kind == turnRun && active.task != nil {
+		snap := active.task.Snapshot()
+		view.Task, view.StreamAttached = &snap, !snap.Finished
+	}
+	if view.RuntimeProjectionOK {
+		for _, req := range view.Runtime.PendingInteractions {
+			view.PendingAsks = append(view.PendingAsks, chatagent.ProjectPendingInteraction(req, view.Runtime))
+		}
+	}
+	if _, conv, err := s.loadSession(ctx, binding); err == nil {
+		if pending := conv.PendingInterruption(); pending != nil {
+			view.PendingInterruptionID = strings.TrimSpace(pending.ID)
+		}
+	}
+	return view
+}
+
+func (s *Service) DisplayTask(binding Binding, taskID string) *apptask.Task {
+	binding, err := s.ResolveBinding(binding)
+	if err != nil || strings.TrimSpace(taskID) == "" {
+		return nil
+	}
+	if active := s.activeRun(binding); active != nil && active.kind == turnRun && active.task != nil && active.task.ID() == taskID {
+		return active.task
+	}
+	if record := s.starts.Latest(binding.ProjectID, binding.SessionID); record.Task != nil && record.Task.ID() == taskID {
+		return record.Task
+	}
+	return nil
+}
+
+func (s *Service) MessagesPage(ctx context.Context, binding Binding, before, limit int) (session.HistoryPage, error) {
+	_, _, sess, err := s.openProjectSession(ctx, binding)
+	if err != nil {
+		return session.HistoryPage{}, err
+	}
+	return sess.ReadHistoryPage(ctx, before, limit)
+}
+
+func (s *Service) AnalyzeContext(ctx context.Context, binding Binding, request chatagent.ChatRequest) (chatagent.ContextAnalysis, error) {
+	resolved, project, sess, err := s.openProjectSession(ctx, binding)
+	if err != nil {
+		return chatagent.ContextAnalysis{}, err
+	}
+	runtime, request, err := conversationapp.Prepare(ctx, project.conversation(sess), request)
+	if err != nil {
+		return chatagent.ContextAnalysis{}, err
+	}
+	inspected, err := conversationapp.InspectPrepared(ctx, runtime, request, runtimeOptions(resolved, ""))
+	if err != nil {
+		return chatagent.ContextAnalysis{}, err
+	}
+	mode := "ide"
+	if runtime.AgentKind == agentrun.AgentKindGeneral {
+		mode = "general"
+	}
+	return chatagent.BuildInspectedContextAnalysis(&runtime.Config, runtime.AgentKind, mode, inspected.Composition, inspected.Inspection)
+}
+
+func (s *Service) AnswerAsk(ctx context.Context, binding Binding, askID string, answers []agentconversation.HostAskAnswer) (agentconversation.HostAskResolution, error) {
+	return s.resolveAsk(ctx, binding, askID, session.AskAnswered, answers, "")
+}
+
+func (s *Service) CancelAsk(ctx context.Context, binding Binding, askID, reason string) (agentconversation.HostAskResolution, error) {
+	return s.resolveAsk(ctx, binding, askID, session.AskCancelled, nil, reason)
+}
+
+func (s *Service) resolveAsk(ctx context.Context, binding Binding, askID, status string, answers []agentconversation.HostAskAnswer, cancelReason string) (agentconversation.HostAskResolution, error) {
+	resolved, project, sess, err := s.openProjectSession(ctx, binding)
+	if err != nil {
+		return agentconversation.HostAskResolution{}, err
+	}
+	if engines := s.host.AgentEngines(); engines != nil {
+		if res, owned, err := engines.Operations.ResolveAsk(ctx, resolved.ProjectID, sess, askID, status, answers, cancelReason); owned || err != nil {
+			return res, err
+		}
+	}
+	return project.executionRuntime.ResolveAsk(ctx, runtimeOptions(resolved, ""), askID, status, answers, cancelReason)
+}
+
+func (s *Service) SessionBusy(binding Binding) bool {
+	if resolved, err := s.ResolveBinding(binding); err == nil {
+		binding = resolved
+	}
+	binding.SessionID = strings.TrimSpace(binding.SessionID)
+	return s.activeRun(binding).running()
+}
+
+func (s *Service) Activity() []Binding {
+	s.mu.RLock()
+	bindings := make([]Binding, 0, len(s.active))
+	for _, active := range s.active {
+		if active.running() {
+			bindings = append(bindings, active.binding)
+		}
+	}
+	s.mu.RUnlock()
+	slices.SortFunc(bindings, func(a, b Binding) int {
+		return cmp.Or(cmp.Compare(a.ProjectID, b.ProjectID), cmp.Compare(a.SessionID, b.SessionID))
+	})
+	return bindings
+}
+
+func (s *Service) runningBindingKeys() map[string]bool {
+	if s == nil {
+		return nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	keys := make(map[string]bool, len(s.active))
+	for key, active := range s.active {
+		if active.running() {
+			keys[key] = true
+		}
+	}
+	return keys
+}
+
+func (s *Service) requireIdle(binding Binding) error {
+	if s.SessionBusy(binding) {
+		return fmt.Errorf("%w: AgentChat conversation is running", agentruntime.ErrOperationActive)
+	}
+	return nil
+}
+
+func (s *Service) loadSession(ctx context.Context, binding Binding) (*projectRuntime, *session.Session, error) {
+	project, err := s.projectRuntime(ctx, binding.ProjectID)
+	if err != nil {
+		return nil, nil, err
+	}
+	sess, err := project.store.Get(binding.SessionID)
+	return project, sess, err
+}
+
+func (s *Service) openProjectSession(ctx context.Context, binding Binding) (Binding, *projectRuntime, *session.Session, error) {
+	resolved, err := s.ResolveBinding(binding)
+	if err != nil {
+		return Binding{}, nil, nil, err
+	}
+	project, sess, err := s.loadSession(ctx, resolved)
+	return resolved, project, sess, err
+}
+
+func (s *Service) agentSession(ctx context.Context, binding Binding, taskID string) (*agentruntime.Session, error) {
+	project, sess, err := s.loadSession(ctx, binding)
+	if err != nil {
+		return nil, err
+	}
+	snapshot, _ := sess.RuntimeConfig()
+	return s.host.AgentEngines().ConversationSession(project.executionRuntime, runtimeOptions(binding, taskID), sess, snapshot.Engine())
+}
+
+func (s *Service) externalController(ctx context.Context, binding Binding) (*agentruntime.ExternalController, bool, error) {
+	_, sess, err := s.loadSession(ctx, binding)
+	if err != nil {
+		return nil, false, err
+	}
+	snapshot, found := sess.RuntimeConfig()
+	if !found || snapshot.Engine().Kind == config.RuntimeNative {
+		return nil, false, nil
+	}
+	opts := runtimeOptions(binding, "")
+	state, err := agentruntime.SessionState(opts, sess)
+	if err != nil {
+		return nil, true, err
+	}
+	control, err := s.host.AgentEngines().ExternalControl(opts, state)
+	return control, true, err
+}
+
+func bindingKey(b Binding) string {
+	return strings.TrimSpace(b.ProjectID) + "\x00" + strings.TrimSpace(b.SessionID)
+}
+
+func runtimeOptions(b Binding, taskID string) agentrun.Options {
+	return agentrun.Options{
+		AgentKind: b.agentKind, ProjectID: b.ProjectID, StateRoot: b.stateRoot,
+		TaskID: strings.TrimSpace(taskID), SessionID: b.SessionID, Workspace: b.Workspace, Mode: RuntimeMode,
+	}
+}
+
 func canonicalWorkspaceKey(path string) string {
-	path = strings.TrimSpace(path)
-	if path == "" {
+	if path = strings.TrimSpace(path); path == "" {
 		return ""
 	}
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		return filepath.Clean(path)
+	if abs, err := filepath.Abs(path); err == nil {
+		path = abs
 	}
-	if canonical, evalErr := filepath.EvalSymlinks(abs); evalErr == nil {
-		abs = canonical
+	if canonical, err := filepath.EvalSymlinks(path); err == nil {
+		path = canonical
 	}
-	return filepath.Clean(abs)
+	return filepath.Clean(path)
 }
 
 func refreshRuntimeConfig(project *projectRuntime) (config.Config, error) {

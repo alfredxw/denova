@@ -27,6 +27,6 @@ describe('speech text selection', () => {
     const chunks = speechChunks(text)
     expect(chunks.length).toBeGreaterThan(10)
     expect(chunks.join('')).toBe(text)
-    expect(chunks.every(chunk => Array.from(chunk).length <= 1000 && !/^[\uDC00-\uDFFF]|[\uD800-\uDBFF]$/.test(chunk))).toBe(true)
+    expect(chunks.every(c => Array.from(c).length <= 1000 && !/^[\uDC00-\uDFFF]|[\uD800-\uDBFF]$/.test(c))).toBe(true)
   })
 })

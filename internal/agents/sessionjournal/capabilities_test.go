@@ -12,52 +12,40 @@ func TestCapabilityRecoveryAndUpdate(t *testing.T) {
 	var projection Projection
 	key := agentsession.Named("capability-recovery")
 	for i, state := range []string{`{"items":["first"]}`, `{"items":["second"]}`, "", `{"items":["restored"]}`} {
-		kind := capabilitySetKind
-		data := map[string]any{"capability": "todo"}
+		kind, data := capabilitySetKind, map[string]any{"capability": "todo"}
 		if state == "" {
 			kind = capabilityDeleteKind
 		} else {
 			data["state"] = json.RawMessage(state)
 		}
-		body, err := json.Marshal(data)
-		if err != nil {
-			t.Fatal(err)
-		}
-		revision := agentsession.Revision(i + 1)
-		payload, err := json.Marshal(Envelope{Type: RecordType, Key: key, Revision: revision, Kind: kind, Version: 1, Data: body})
-		if err != nil {
-			t.Fatal(err)
-		}
+		body, _ := json.Marshal(data)
+		rev := agentsession.Revision(i + 1)
+		payload, _ := json.Marshal(Envelope{Type: RecordType, Key: key, Revision: rev, Kind: kind, Version: 1, Data: body})
 		if handled, err := projection.Apply(conversationjournal.Record{Location: conversationjournal.Location{Cursor: conversationjournal.Cursor(i + 1)}, Payload: payload}); err != nil || !handled {
 			t.Fatalf("apply: handled=%v err=%v", handled, err)
 		}
-		// Exercise the same serialized recovery index used when reopening products.
 		snapshot, err := json.Marshal(projection)
 		if err != nil {
 			t.Fatal(err)
 		}
 		var restored Projection
-		if err := json.Unmarshal(snapshot, &restored); err != nil {
-			t.Fatal(err)
-		}
-		if err := restored.Normalize(); err != nil {
-			t.Fatal(err)
+		if err := json.Unmarshal(snapshot, &restored); err != nil || restored.Normalize() != nil {
+			t.Fatalf("restore/normalize failed: %v", err)
 		}
 		for _, current := range []*Projection{&projection, &restored} {
-			value, present, err := current.Capability(key, "todo")
-			if err != nil || present != (state != "") || string(value) != state {
-				t.Fatalf("revision %d: value=%s present=%v err=%v", revision, value, present, err)
+			if value, present, err := current.Capability(key, "todo"); err != nil || present != (state != "") || string(value) != state {
+				t.Fatalf("rev %d: value=%s present=%v err=%v", rev, value, present, err)
 			}
 			if value, present, err := current.Capability(key, "missing"); err != nil || present || value != nil {
 				t.Fatalf("missing capability: value=%s present=%v err=%v", value, present, err)
 			}
 			next, err := current.CapabilityUpdate(key, "todo", func(raw json.RawMessage, found bool) (json.RawMessage, error) {
 				if string(raw) != state || found != (state != "") {
-					t.Fatalf("update received stale capability: %s, %v", raw, found)
+					t.Fatalf("stale capability: %s, %v", raw, found)
 				}
 				return json.RawMessage(`{"items":["next"]}`), nil
 			})
-			if err != nil || next == nil || next.Revision != revision+1 {
+			if err != nil || next == nil || next.Revision != rev+1 {
 				t.Fatalf("update: envelope=%+v err=%v", next, err)
 			}
 		}
@@ -67,13 +55,12 @@ func TestCapabilityRecoveryAndUpdate(t *testing.T) {
 func TestCapabilityChangesArePreparedAtomically(t *testing.T) {
 	var projection Projection
 	key := agentsession.Named("atomic-capabilities")
-	_, err := projection.CapabilityChanges(key, func(read CapabilityReader) (map[string]json.RawMessage, error) {
+	if _, err := projection.CapabilityChanges(key, func(CapabilityReader) (map[string]json.RawMessage, error) {
 		return map[string]json.RawMessage{"control": json.RawMessage(`{"phase":"running"}`), "receipt": json.RawMessage(`invalid`)}, nil
-	})
-	if err == nil {
+	}); err == nil {
 		t.Fatal("invalid second state accepted")
 	}
-	if revision, _ := projection.Revision(key); revision != 0 {
+	if rev, _ := projection.Revision(key); rev != 0 {
 		t.Fatal("failed preparation changed the projection")
 	}
 	records, err := projection.CapabilityChanges(key, func(read CapabilityReader) (map[string]json.RawMessage, error) {
@@ -94,11 +81,10 @@ func TestCapabilityChangesArePreparedAtomically(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	records, err = projection.CapabilityChanges(key, func(read CapabilityReader) (map[string]json.RawMessage, error) {
+	if records, err := projection.CapabilityChanges(key, func(read CapabilityReader) (map[string]json.RawMessage, error) {
 		raw, _, err := read("control")
 		return map[string]json.RawMessage{"control": raw, "receipt": nil}, err
-	})
-	if err != nil || len(records) != 0 {
+	}); err != nil || len(records) != 0 {
 		t.Fatalf("unchanged states produced writes: %+v %v", records, err)
 	}
 }

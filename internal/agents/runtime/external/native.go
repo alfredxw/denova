@@ -1,72 +1,107 @@
 package external
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
+	conversation "denova/internal/agents/conversation"
 	agentrun "denova/internal/agents/run"
 	externaljournal "denova/internal/agents/runtime/external/journal"
+	"denova/internal/i18n"
+
+	interaction "github.com/alfredxw/denova/agent/lifecycle/interaction"
+	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
-// NativeResultText excludes embedded image bytes from the portable transcript.
-// The engine receives the original pixels; recovery is told to capture them again.
-func NativeResultText(raw json.RawMessage) string {
-	if len(raw) == 0 {
-		return ""
-	}
-	var value any
-	if json.Unmarshal(raw, &value) != nil {
-		return string(raw)
-	}
-	var clean func(any) any
-	clean = func(value any) any {
-		switch v := value.(type) {
-		case map[string]any:
-			if v["type"] == "image" || v["type"] == "input_image" || v["type"] == "image_url" {
-				return map[string]string{"type": "text", "text": "[Image observed by the runtime. Capture again if visual context is needed after recovery.]"}
-			}
-			for key, item := range v {
-				v[key] = clean(item)
-			}
-		case []any:
-			for i, item := range v {
-				v[i] = clean(item)
-			}
-		}
-		return value
-	}
-	if text, ok := value.(string); ok {
-		return text
-	}
-	body, _ := json.Marshal(clean(value))
-	return string(body)
-}
+var ErrInteractionWithdrawn = errors.New("native interaction withdrawn")
 
-// NativeTool is an observation, never a request to execute a product tool.
-// Adapters report public input/output only; private reasoning stays in the engine.
+const (
+	nativeResultUnknown    = "Native execution ended without a confirmed result. Its external effects are unknown; inspect the current state before retrying."
+	nativeObservationLimit = 64 << 10
+)
+
 type NativeTool struct {
-	ID        string
-	Name      string
-	Arguments json.RawMessage
-	Result    string
-	Status    string
+	ID, Name, Result, Status string
+	Arguments                json.RawMessage
 }
 
-const nativeResultUnknown = "Native execution ended without a confirmed result. Its external effects are unknown; inspect the current state before retrying."
+type NativeQuestion struct {
+	ID, Prompt string
+	Options    []interaction.InteractionOption
+	Multiple   bool
+}
+
+type NativeElicitation struct {
+	Mode    string          `json:"mode"`
+	Message string          `json:"message"`
+	URL     string          `json:"url"`
+	Schema  json.RawMessage `json:"requestedSchema"`
+}
+
+func (input Input) Interactive() bool {
+	return input.Mode == OperationTurn && slices.ContainsFunc(input.Tools, func(t Tool) bool { return t.Name == "ask" })
+}
 
 func (input Input) NativeInstructions() string {
 	return input.Instructions + "\n\nUse native tools for general research, file inspection and computation. The working directory is disposable scratch space. Product workspace: " + input.Workspace + ". Use the supplied product tools for managed content edits, configuration changes and story-state submissions; these tools preserve review and transaction semantics. The native filesystem sandbox does not restrict authorized product tool callbacks. Do not bypass product mutations through shell commands, integrations or UI automation. Use the product read tool for virtual resource URIs and portable tool artifacts."
 }
 
-// NativeObserver keeps provider tool IDs local to one attempt. Its events use
-// the same product journal and tool cards as host tools, without invoking them.
+func (input Input) PortableText(value string) string {
+	for _, r := range []struct{ path, label string }{
+		{input.Workspace, "<workspace>"}, {input.StoreRoot, "<project-store>"},
+		{input.DataRoot, "<managed-data>"}, {input.Directory, "<runtime-scratch>"},
+	} {
+		if r.path == "" {
+			continue
+		}
+		for _, p := range []string{r.path, filepath.ToSlash(r.path)} {
+			enc, _ := json.Marshal(p)
+			value = strings.ReplaceAll(strings.ReplaceAll(value, string(enc[1:len(enc)-1]), r.label), p, r.label)
+		}
+	}
+	return value
+}
+
+func NativeResultText(raw json.RawMessage) string {
+	value, err := DecodeJSON[any](raw)
+	if len(raw) == 0 || err != nil {
+		return string(raw)
+	}
+	if text, ok := value.(string); ok {
+		return text
+	}
+	var clean func(any) any
+	clean = func(v any) any {
+		switch typed := v.(type) {
+		case map[string]any:
+			if typed["type"] == "image" || typed["type"] == "input_image" || typed["type"] == "image_url" {
+				return map[string]string{"type": "text", "text": "[Image observed by the runtime. Capture again if visual context is needed after recovery.]"}
+			}
+			for k, item := range typed {
+				typed[k] = clean(item)
+			}
+		case []any:
+			for i, item := range typed {
+				typed[i] = clean(item)
+			}
+		}
+		return v
+	}
+	body, _ := json.Marshal(clean(value))
+	return string(body)
+}
+
 type NativeObserver struct {
 	Input    Input
 	Host     Host
@@ -74,79 +109,54 @@ type NativeObserver struct {
 	finished map[string]bool
 }
 
-func (observer *NativeObserver) Start(id, name string, arguments json.RawMessage) error {
+func (o *NativeObserver) Start(id, name string, arguments json.RawMessage) error {
 	if id == "" || name == "" || !json.Valid(arguments) {
 		return errors.New("native tool observation lacks identity or arguments")
 	}
-	if observer.calls == nil {
-		observer.calls = map[string]NativeTool{}
-		observer.finished = map[string]bool{}
+	if o.calls == nil {
+		o.calls, o.finished = map[string]NativeTool{}, map[string]bool{}
 	}
-	if _, exists := observer.calls[id]; exists {
+	if _, exists := o.calls[id]; exists {
 		return nil
 	}
-	args := observer.Input.PortableText(string(arguments))
+	args := o.Input.PortableText(string(arguments))
 	if len(args) > nativeObservationLimit {
 		body, _ := json.Marshal(map[string]string{"preview": boundedNativeText(args)})
 		args = string(body)
 	}
 	call := NativeTool{ID: id, Name: "native/" + name, Arguments: json.RawMessage(args), Status: "running"}
-	if err := observer.Host.Emit(agentrun.Event{Type: "native_tool", Data: call}); err != nil {
+	if err := o.Host.Emit(agentrun.Event{Type: "native_tool", Data: call}); err != nil {
 		return err
 	}
-	observer.calls[id] = call
+	o.calls[id] = call
 	return nil
 }
 
-func (observer *NativeObserver) Finish(id, result string, success bool) error {
-	call, exists := observer.calls[id]
-	if !exists || observer.finished[id] {
+func (o *NativeObserver) Finish(id, result string, success bool) error {
+	call, exists := o.calls[id]
+	if !exists || o.finished[id] {
 		return nil
 	}
-	call.Result = boundedNativeText(observer.Input.PortableText(result))
-	call.Status = "success"
+	call.Result, call.Status = boundedNativeText(o.Input.PortableText(result)), "success"
 	if !success {
 		call.Status = "error"
 	}
-	if err := observer.Host.Emit(agentrun.Event{Type: "native_tool", Data: call}); err != nil {
+	if err := o.Host.Emit(agentrun.Event{Type: "native_tool", Data: call}); err != nil {
 		return err
 	}
-	observer.finished[id] = true
+	o.finished[id] = true
 	return nil
 }
 
-// Close records uncertainty, not failure-without-effects. A native tool is never
-// replayed by the product; the next model turn receives this observation.
-func (observer *NativeObserver) Close() error {
+func (o *NativeObserver) Close() error {
 	var err error
-	for id := range observer.calls {
-		if !observer.finished[id] {
-			err = errors.Join(err, observer.Finish(id, nativeResultUnknown, false))
+	for id := range o.calls {
+		if !o.finished[id] {
+			err = errors.Join(err, o.Finish(id, nativeResultUnknown, false))
 		}
 	}
 	return err
 }
-
-// PortableText removes managed host roots from persisted observations. The
-// replacement is descriptive context, never a persisted recovery locator.
-func (input Input) PortableText(value string) string {
-	for _, root := range []struct{ path, label string }{{input.Workspace, "<workspace>"}, {input.StoreRoot, "<project-store>"}, {input.DataRoot, "<managed-data>"}, {input.Directory, "<runtime-scratch>"}} {
-		if root.path == "" {
-			continue
-		}
-		for _, path := range []string{root.path, filepath.ToSlash(root.path)} {
-			encoded, _ := json.Marshal(path)
-			value = strings.ReplaceAll(value, string(encoded[1:len(encoded)-1]), root.label)
-			value = strings.ReplaceAll(value, path, root.label)
-		}
-	}
-	return value
-}
-
-// 64 KiB per native observation covers typical command/page results. Larger
-// outputs stay in the disposable engine transcript; recovery explicitly knows
-// to read them again instead of treating a silently truncated result as complete.
-const nativeObservationLimit = 64 << 10
 
 func boundedNativeText(value string) string {
 	if len(value) <= nativeObservationLimit {
@@ -160,8 +170,8 @@ func boundedNativeText(value string) string {
 }
 
 func (tool NativeTool) ExecutionID(operationID string) string {
-	digest := sha256.Sum256([]byte(tool.ID))
-	return operationID + "-native-" + hex.EncodeToString(digest[:])
+	d := sha256.Sum256([]byte(tool.ID))
+	return operationID + "-native-" + hex.EncodeToString(d[:])
 }
 
 func (tool NativeTool) DisplayEvent(operationID string) agentrun.Event {
@@ -174,21 +184,185 @@ func (tool NativeTool) DisplayEvent(operationID string) agentrun.Event {
 	return agentrun.Event{Type: "tool_result", Data: data}
 }
 
-func (operation *Operation) observeNative(event agentrun.Event) error {
+func (op *Operation) observeNative(event agentrun.Event) error {
 	tool, ok := event.Data.(NativeTool)
 	if !ok {
-		return fmt.Errorf("invalid native tool observation")
+		return errors.New("invalid native tool observation")
 	}
-	id := tool.ExecutionID(operation.id)
+	id := tool.ExecutionID(op.id)
 	var err error
 	if tool.Status == "running" {
-		err = operation.transition(context.WithoutCancel(operation.runContext), externaljournal.ToolStarted, externaljournal.StartedTool{ExecutionID: id, AgentKind: operation.request.ToolPolicy.AgentKind, Tool: tool.Name, Arguments: tool.Arguments, Recovery: externaljournal.NonReplayable})
+		err = op.transition(context.WithoutCancel(op.runContext), externaljournal.ToolStarted,
+			externaljournal.StartedTool{ExecutionID: id, AgentKind: op.request.ToolPolicy.AgentKind, Tool: tool.Name, Arguments: tool.Arguments, Recovery: externaljournal.NonReplayable})
 	} else {
-		err = operation.transition(context.WithoutCancel(operation.runContext), externaljournal.ToolFinished, externaljournal.FinishedTool{ExecutionID: id, Success: tool.Status == "success", Result: tool.Result})
+		err = op.transition(context.WithoutCancel(op.runContext), externaljournal.ToolFinished,
+			externaljournal.FinishedTool{ExecutionID: id, Success: tool.Status == "success", Result: tool.Result})
 	}
+	if err == nil {
+		op.send(tool.DisplayEvent(op.id))
+	}
+	return err
+}
+
+func callAsk(ctx context.Context, host Host, callID string, items []interaction.InteractionQuestion) (conversation.HostAskResolution, bool, error) {
+	body, err := json.Marshal(map[string]any{"questions": items})
 	if err != nil {
-		return err
+		return conversation.HostAskResolution{}, false, err
 	}
-	operation.send(tool.DisplayEvent(operation.id))
-	return nil
+	res, err := host.CallTool(ctx, ToolCall{ID: callID, Name: "ask", Arguments: body})
+	if err != nil {
+		return conversation.HostAskResolution{}, false, err
+	}
+	resolved, decErr := DecodeJSON[conversation.HostAskResolution]([]byte(res.Text))
+	if !res.Success || decErr != nil || resolved.Status != "answered" {
+		return conversation.HostAskResolution{}, false, nil
+	}
+	return resolved, true, nil
+}
+
+func AskNative(ctx context.Context, host Host, input Input, id string, questions []NativeQuestion) (map[string][]string, error) {
+	if !input.Interactive() {
+		return nil, nil
+	}
+	if len(questions) > 3 {
+		answers := map[string][]string{}
+		for off := 0; off < len(questions); off += 3 {
+			batch, err := AskNative(ctx, host, input, fmt.Sprintf("%s-%d", id, off), questions[off:min(off+3, len(questions))])
+			if err != nil || batch == nil {
+				return nil, err
+			}
+			maps.Copy(answers, batch)
+		}
+		return answers, nil
+	}
+	items := make([]interaction.InteractionQuestion, len(questions))
+	for i, q := range questions {
+		opts := append([]interaction.InteractionOption(nil), q.Options...)
+		for j := range opts {
+			opts[j].Value = fmt.Sprintf("option_%d", j)
+		}
+		items[i] = interaction.InteractionQuestion{ID: fmt.Sprintf("question_%d", i), Prompt: input.PortableText(q.Prompt), Options: opts, Multiple: q.Multiple, AllowFreeText: true}
+	}
+	resolved, ok, err := callAsk(ctx, host, "native-question-"+id, items)
+	if err != nil || !ok {
+		return nil, err
+	}
+	answers := map[string][]string{}
+	for i, q := range questions {
+		for _, a := range resolved.Answers {
+			if a.QuestionID != items[i].ID {
+				continue
+			}
+			for _, sel := range a.SelectedOptions {
+				answers[q.ID] = append(answers[q.ID], sel.Label)
+			}
+			if a.CustomInput != "" {
+				answers[q.ID] = append(answers[q.ID], a.CustomInput)
+			}
+		}
+	}
+	return answers, nil
+}
+
+func ApproveNative(ctx context.Context, host Host, input Input, id, description string) (bool, error) {
+	if !input.Interactive() {
+		return false, nil
+	}
+	locale := i18n.New(input.Locale)
+	resolved, ok, err := callAsk(ctx, host, "native-approval-"+id, []interaction.InteractionQuestion{{
+		ID: "approval", Prompt: locale.T("agentRuntime.nativeApproval") + "\n\n" + input.PortableText(description),
+		Options: []interaction.InteractionOption{{Value: "allow", Label: locale.T("agentRuntime.allowOnce")}, {Value: "deny", Label: locale.T("agentRuntime.deny")}},
+	}})
+	if err != nil || !ok {
+		return false, err
+	}
+	for _, a := range resolved.Answers {
+		if a.QuestionID == "approval" && strings.TrimSpace(a.CustomInput) == "" && len(a.SelectedOptions) == 1 && a.SelectedOptions[0].ID == "allow" {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func ElicitNative(ctx context.Context, host Host, input Input, id string, req NativeElicitation) (json.RawMessage, error) {
+	decline := json.RawMessage(`{"action":"decline"}`)
+	if !input.Interactive() {
+		return decline, nil
+	}
+	if req.Mode == "url" {
+		if ok, err := ApproveNative(ctx, host, input, id, req.Message+"\n"+req.URL); err != nil || !ok {
+			return decline, err
+		}
+		return json.RawMessage(`{"action":"accept"}`), nil
+	}
+	schema, err := DecodeJSON[struct {
+		Properties map[string]struct {
+			Type, Title, Description, Format string
+			Enum                             []string `json:"enum"`
+		} `json:"properties"`
+		Required []string `json:"required"`
+	}](req.Schema)
+	if err != nil {
+		return decline, nil
+	}
+	keys, values := slices.Sorted(maps.Keys(schema.Properties)), map[string]any{}
+	for _, k := range keys {
+		f := schema.Properties[k]
+		if f.Format == "password" || f.Format == "secret" || !slices.Contains([]string{"string", "boolean", "number", "integer"}, f.Type) {
+			return decline, nil
+		}
+		q := NativeQuestion{ID: k, Prompt: req.Message + "\n\n" + cmp.Or(f.Title, k) + "\n" + f.Description}
+		opts := f.Enum
+		if f.Type == "boolean" {
+			opts = []string{"true", "false"}
+		}
+		if len(opts) >= 2 && len(opts) <= 8 {
+			for _, label := range opts {
+				q.Options = append(q.Options, interaction.InteractionOption{Label: label})
+			}
+		}
+		answers, err := AskNative(ctx, host, input, id+"-"+k, []NativeQuestion{q})
+		if err != nil || answers == nil {
+			return decline, err
+		}
+		text := strings.Join(answers[k], ", ")
+		if text == "" && !slices.Contains(schema.Required, k) {
+			continue
+		}
+		switch f.Type {
+		case "string":
+			values[k] = text
+		case "boolean":
+			v, err := strconv.ParseBool(text)
+			if err != nil {
+				return decline, nil
+			}
+			values[k] = v
+		case "number", "integer":
+			v, err := strconv.ParseFloat(text, 64)
+			if err != nil {
+				return decline, nil
+			}
+			values[k] = v
+		}
+	}
+	doc, err := DecodeJSON[any](req.Schema)
+	if err != nil {
+		return decline, nil
+	}
+	compiler := jsonschema.NewCompiler()
+	if err := compiler.AddResource("urn:runtime:elicitation", doc); err != nil {
+		return nil, err
+	}
+	if compiled, err := compiler.Compile("urn:runtime:elicitation"); err != nil {
+		return decline, fmt.Errorf("compile native elicitation: %w", err)
+	} else if compiled.Validate(values) != nil {
+		return decline, nil
+	}
+	if len(keys) == 0 {
+		if ok, err := ApproveNative(ctx, host, input, id, req.Message); err != nil || !ok {
+			return decline, err
+		}
+	}
+	return json.Marshal(map[string]any{"action": "accept", "content": values})
 }

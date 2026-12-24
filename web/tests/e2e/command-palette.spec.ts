@@ -90,7 +90,6 @@ test('navigates across Writing, Lore, Game, hidden routes, and source editors vi
   const recentGroup = paletteDialog.locator('[data-command-group="recent"]')
   await expect(recentGroup).toBeVisible()
   await expect(recentGroup.locator('[cmdk-item]').first()).toContainText('港口风云')
-  await page.screenshot({ path: testInfo.outputPath('command-palette-dark-desktop.png') })
   await page.keyboard.press('Enter')
   await expect(paletteDialog).toBeHidden()
   await expect(sidebar.getByRole('button', { name: '写作', exact: true })).toHaveAttribute('aria-current', 'page')
@@ -185,7 +184,6 @@ test('renders cleanly in light theme, collapsed rail, and narrow mobile viewport
   await trigger.click()
   const paletteDialog = page.getByRole('dialog', { name: 'Command & Quick Switcher' })
   await expect(paletteDialog).toBeVisible()
-  await page.screenshot({ path: testInfo.outputPath('command-palette-light-collapsed.png') })
   await page.keyboard.press('Escape')
   await expect(paletteDialog).toBeHidden()
 
@@ -200,5 +198,4 @@ test('renders cleanly in light theme, collapsed rail, and narrow mobile viewport
   expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(390)
   expect(bounds!.y).toBeGreaterThanOrEqual(0)
   expect(bounds!.y + bounds!.height).toBeLessThanOrEqual(844)
-  await page.screenshot({ path: testInfo.outputPath('command-palette-light-mobile.png') })
 })

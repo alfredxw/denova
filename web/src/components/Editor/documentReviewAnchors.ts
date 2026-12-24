@@ -4,408 +4,238 @@ import type { Editor } from '@tiptap/react'
 import { diffChars } from 'diff'
 import type { DocumentReviewAnchor, DocumentReviewAnchorKind } from '@/features/document-review/types'
 import { normalizeEditorText } from './editorDocument'
+import { readMarkdownSourceDocument } from './markdownSourceDocument'
 
-export interface EditorReviewRange {
-  from: number
-  to: number
-  widgetPos: number
-  kind: DocumentReviewAnchorKind
-  displayQuote: string
+export interface EditorReviewRange { from: number; to: number; widgetPos: number; kind: DocumentReviewAnchorKind; displayQuote: string }
+export interface DocumentReviewSnapshot { content: string; revision: string }
+
+type FrozenReviewSelection =
+  | { mode: 'rich'; document: ProseMirrorNode; range: EditorReviewRange }
+  | { mode: 'source'; content: string; start: number; end: number; range: EditorReviewRange }
+
+/** Maps a TipTap document representation onto canonical Markdown review anchors. */
+export interface DocumentReviewAnchorAdapter {
+  coordinateSpace: 'rich-markdown-v1' | 'source-markdown-v1'
+  captureSelection: (editor: Editor, range: EditorReviewRange) => FrozenReviewSelection
+  createAnchor: (editor: Editor, snapshot: DocumentReviewSnapshot, selection: FrozenReviewSelection) => DocumentReviewAnchor
+  resolveRange: (editor: Editor, anchor: DocumentReviewAnchor) => EditorReviewRange | null
 }
 
-export interface DocumentReviewSnapshot {
-  content: string
-  revision: string
-}
+export const documentReviewAnchorKey = (anchor: DocumentReviewAnchor) => `comment:${anchor.revision}:${anchor.start}:${anchor.end}`
 
-/** Freezes the exact editor document that owns a review selection before saving starts. */
-export interface DocumentReviewSelectionSnapshot {
-  document: ProseMirrorNode
-  range: EditorReviewRange
-}
+const toReviewRange = (editor: Editor, anchor: DocumentReviewAnchor, from: number, to: number): EditorReviewRange =>
+  ({ from, to, widgetPos: commentWidgetPosition(editor.state.doc, to), kind: anchor.kind, displayQuote: anchor.display_quote || anchor.quote })
 
-export interface RawDocumentReviewSelectionSnapshot {
-  content: string
-  start: number
-  end: number
-}
+const utf8Bytes = (value: string) => new TextEncoder().encode(value).length
+const boundedSlice = (value: string, count: number) => (count < 0 ? Array.from(value).slice(count) : Array.from(value).slice(0, count)).join('')
 
-export interface ResolvedRawDocumentReviewAnchor {
-  start: number
-  end: number
-}
-
-export function captureDocumentReviewSelection(editor: Editor, range: EditorReviewRange): DocumentReviewSelectionSnapshot {
-  return { document: editor.state.doc, range }
-}
-
-/** Creates the same durable UTF-8 anchor directly from a Markdown source selection. */
-export function createRawDocumentReviewAnchor(
-  snapshot: DocumentReviewSnapshot,
-  selection: RawDocumentReviewSelectionSnapshot,
-): DocumentReviewAnchor {
-  const revision = snapshot.revision.trim()
-  const { content, start, end } = selection
-  if (!revision) throw new Error('Document revision is unavailable')
-  if (start < 0 || end <= start || end > content.length) throw new Error('The selected source range is invalid')
-  // Lore persistence removes editor-only trailing whitespace before returning the
-  // revision-bound snapshot. Accept only that known normalization, then map the
-  // frozen selection back onto the exact canonical bytes validated by the server.
-  if (normalizeEditorText(snapshot.content) !== normalizeEditorText(content)) {
-    throw new Error('The editor and workspace snapshots differ')
-  }
-  const mapped = content === snapshot.content
-    ? { start, end }
-    : mapAlignedRange(content, snapshot.content, start, end)
-  if (!mapped) throw new Error('The selected source range cannot be mapped to the saved snapshot')
-
-  const selectedQuote = content.slice(start, end)
-  const quote = snapshot.content.slice(mapped.start, mapped.end)
-  if (quote !== selectedQuote) throw new Error('The selected source text changed while the snapshot was saved')
-  const displayQuote = selectedQuote.trim()
-  if (!displayQuote) throw new Error('The selected source range is empty')
-  const byteStart = utf8Bytes(snapshot.content.slice(0, mapped.start))
+function buildUtf8Anchor(canonical: string, start: number, end: number, revision: string, range: Pick<EditorReviewRange, 'kind' | 'displayQuote' | 'from' | 'to'>): DocumentReviewAnchor {
+  const quote = canonical.slice(start, end)
+  const byteStart = utf8Bytes(canonical.slice(0, start))
   return {
-    kind: 'text-range',
-    encoding: 'utf8-bytes-v1',
-    revision,
-    start: byteStart,
-    end: byteStart + utf8Bytes(quote),
-    quote,
-    prefix: boundedSuffix(snapshot.content.slice(0, mapped.start)),
-    suffix: boundedPrefix(snapshot.content.slice(mapped.end)),
-    display_quote: displayQuote,
-    editor_from: start,
-    editor_to: end,
+    kind: range.kind, encoding: 'utf8-bytes-v1', revision, start: byteStart, end: byteStart + utf8Bytes(quote),
+    quote, prefix: boundedSlice(canonical.slice(0, start), -128), suffix: boundedSlice(canonical.slice(end), 128),
+    display_quote: range.displayQuote, editor_from: range.from, editor_to: range.to,
   }
+}
+
+export const richMarkdownReviewAdapter: DocumentReviewAnchorAdapter = {
+  coordinateSpace: 'rich-markdown-v1',
+  captureSelection: (editor, range) => ({ mode: 'rich', document: editor.state.doc, range }),
+  createAnchor: (editor, snapshot, frozen) => {
+    if (frozen.mode !== 'rich') throw new Error('The review selection belongs to a different editor mode')
+    const canonical = snapshot.content
+    if (!snapshot.revision.trim()) throw new Error('Document revision is unavailable')
+    if (!editor.markdown) throw new Error('Markdown serialization is unavailable')
+    const canonicalDoc = editor.schema.nodeFromJSON(editor.markdown.parse(canonical))
+    if (!reviewDocumentsEquivalent(canonicalDoc, frozen.document)) throw new Error('The editor and workspace snapshots differ')
+
+    const unique = (src: string, base: string) => { let m = base; while (src.includes(m)) m += '\uE002'; return m }
+    const startMarker = unique(canonical, '\uE000nova-review-start\uE001')
+    const endMarker = unique(canonical + startMarker, '\uE000nova-review-end\uE001')
+    const marked = editor.markdown.serialize(EditorState.create({ doc: frozen.document }).tr.insertText(endMarker, frozen.range.to).insertText(startMarker, frozen.range.from).doc.toJSON())
+    const sOff = marked.indexOf(startMarker), eOff = marked.indexOf(endMarker)
+    if (sOff < 0 || eOff <= sOff) throw new Error('The selected text could not be serialized with stable boundaries')
+    const serialized = marked.slice(0, sOff) + marked.slice(sOff + startMarker.length, eOff) + marked.slice(eOff + endMarker.length)
+    const mapped = mapAlignedRange(serialized, canonical, sOff, eOff - startMarker.length)
+    if (!mapped || !canonicalRangeMatchesEditor(editor, canonical, mapped.start, mapped.end, startMarker, endMarker, frozen.range)) {
+      throw new Error('The selected text cannot be mapped safely to canonical Markdown')
+    }
+    if (!canonical.slice(mapped.start, mapped.end)) throw new Error('The selected text maps to an empty Markdown range')
+    return buildUtf8Anchor(canonical, mapped.start, mapped.end, snapshot.revision, frozen.range)
+  },
+  resolveRange: (editor, anchor) => {
+    const from = anchor.editor_from ?? 0, to = anchor.editor_to ?? 0
+    const quote = anchor.display_quote || anchor.quote
+    if (from > 0 && to > from && to <= editor.state.doc.content.size && editor.state.doc.textBetween(from, to, '\n').trim() === quote.trim()) {
+      return toReviewRange(editor, anchor, from, to)
+    }
+    if (!editor.markdown || anchor.quote !== quote || !quote) return null
+    const source = readMarkdownSourceDocument(editor)?.content ?? editor.getMarkdown()
+    const sourceRange = resolveRawDocumentReviewAnchor(source, anchor)
+    if (!sourceRange || source.indexOf(quote) !== sourceRange.start || source.lastIndexOf(quote) !== sourceRange.start) return null
+    const hits: Array<{ from: number; to: number }> = []
+    editor.state.doc.descendants((node, pos) => {
+      if (hits.length > 1 || !node.isText || !node.text) return
+      for (let off = node.text.indexOf(quote); off >= 0 && hits.length <= 1; off = node.text.indexOf(quote, off + 1)) {
+        hits.push({ from: pos + off, to: pos + off + quote.length })
+      }
+    })
+    return hits.length === 1 ? toReviewRange(editor, anchor, hits[0].from, hits[0].to) : null
+  },
+}
+
+export const sourceMarkdownReviewAdapter: DocumentReviewAnchorAdapter = {
+  coordinateSpace: 'source-markdown-v1',
+  captureSelection: (editor, range) => {
+    const source = readMarkdownSourceDocument(editor)
+    if (!source) throw new Error('Markdown source document is unavailable')
+    const start = range.from - source.contentStart, end = range.to - source.contentStart
+    if (start < 0 || end <= start || end > source.content.length) throw new Error('The selected source range is invalid')
+    return { mode: 'source', content: source.content, start, end, range }
+  },
+  createAnchor: (_editor, snapshot, frozen) => {
+    if (frozen.mode !== 'source') throw new Error('The review selection belongs to a different editor mode')
+    const revision = snapshot.revision.trim()
+    if (!revision) throw new Error('Document revision is unavailable')
+    if (normalizeEditorText(snapshot.content) !== normalizeEditorText(frozen.content)) throw new Error('The editor and workspace snapshots differ')
+    const mapped = frozen.content === snapshot.content ? { start: frozen.start, end: frozen.end } : mapAlignedRange(frozen.content, snapshot.content, frozen.start, frozen.end)
+    if (!mapped) throw new Error('The selected source range cannot be mapped to the saved snapshot')
+    const selectedQuote = frozen.content.slice(frozen.start, frozen.end)
+    if (snapshot.content.slice(mapped.start, mapped.end) !== selectedQuote) throw new Error('The selected source text changed while the snapshot was saved')
+    const displayQuote = selectedQuote.trim()
+    if (!displayQuote) throw new Error('The selected source range is empty')
+    return buildUtf8Anchor(snapshot.content, mapped.start, mapped.end, revision, { ...frozen.range, displayQuote })
+  },
+  resolveRange: (editor, anchor) => {
+    const source = readMarkdownSourceDocument(editor)
+    const resolved = source ? resolveRawDocumentReviewAnchor(source.content, anchor) : null
+    if (!source || !resolved) return null
+    const from = source.contentStart + resolved.start, to = source.contentStart + resolved.end
+    return from > 0 && to > from && to <= editor.state.doc.content.size ? toReviewRange(editor, anchor, from, to) : null
+  },
 }
 
 /** Resolves a stored UTF-8 anchor against the current source without mutating it. */
-export function resolveRawDocumentReviewAnchor(
-  content: string,
-  anchor: DocumentReviewAnchor,
-): ResolvedRawDocumentReviewAnchor | null {
-  const exactStart = utf16OffsetAtByteOffset(content, anchor.start)
-  const exactEnd = utf16OffsetAtByteOffset(content, anchor.end)
-  if (exactStart !== null && exactEnd !== null
-    && content.slice(exactStart, exactEnd) === anchor.quote
-    && rawAnchorContextMatches(content, exactStart, exactEnd, anchor)) {
-    return { start: exactStart, end: exactEnd }
-  }
+export function resolveRawDocumentReviewAnchor(content: string, anchor: DocumentReviewAnchor): { start: number; end: number } | null {
+  const ctxOk = (s: number, e: number) =>
+    (!anchor.prefix || content.slice(Math.max(0, s - anchor.prefix.length), s) === anchor.prefix)
+    && (!anchor.suffix || content.slice(e, e + anchor.suffix.length) === anchor.suffix)
+  const exactS = utf16OffsetAtByteOffset(content, anchor.start), exactE = utf16OffsetAtByteOffset(content, anchor.end)
+  if (exactS !== null && exactE !== null && content.slice(exactS, exactE) === anchor.quote && ctxOk(exactS, exactE)) return { start: exactS, end: exactE }
   if (!anchor.quote) return null
-
-  let match: ResolvedRawDocumentReviewAnchor | null = null
-  for (let offset = 0; offset <= content.length;) {
-    const start = content.indexOf(anchor.quote, offset)
-    if (start < 0) break
-    const end = start + anchor.quote.length
-    if (rawAnchorContextMatches(content, start, end, anchor)) {
-      if (match) return null
-      match = { start, end }
-    }
-    offset = start + 1
+  let match: { start: number; end: number } | null = null
+  for (let off = content.indexOf(anchor.quote); off >= 0; off = content.indexOf(anchor.quote, off + 1)) {
+    const end = off + anchor.quote.length
+    if (ctxOk(off, end)) { if (match) return null; match = { start: off, end } }
   }
   return match
 }
 
-export function documentReviewAnchorKey(anchor: DocumentReviewAnchor): string {
-  return `comment:${anchor.revision}:${anchor.start}:${anchor.end}`
-}
-
-/** Maps a frozen TipTap selection to exact bytes in the revision-bound Markdown source. */
-export function createDocumentReviewAnchor(
-  editor: Editor,
-  snapshot: DocumentReviewSnapshot,
-  selection: DocumentReviewSelectionSnapshot,
-): DocumentReviewAnchor {
-  const canonical = snapshot.content
-  const { document, range } = selection
-  if (!snapshot.revision.trim()) throw new Error('Document revision is unavailable')
-  if (!editor.markdown) throw new Error('Markdown serialization is unavailable')
-
-  const canonicalDocument = editor.schema.nodeFromJSON(editor.markdown.parse(canonical))
-  if (!reviewDocumentsEquivalent(canonicalDocument, document)) {
-    throw new Error('The editor and workspace snapshots differ')
-  }
-
-  const startMarker = uniqueMarker(canonical, '\uE000nova-review-start\uE001')
-  const endMarker = uniqueMarker(canonical + startMarker, '\uE000nova-review-end\uE001')
-  const transaction = EditorState.create({ doc: document }).tr
-    .insertText(endMarker, range.to)
-    .insertText(startMarker, range.from)
-  const marked = editor.markdown.serialize(transaction.doc.toJSON())
-  const startMarkerOffset = marked.indexOf(startMarker)
-  const endMarkerOffset = marked.indexOf(endMarker)
-  if (startMarkerOffset < 0 || endMarkerOffset <= startMarkerOffset) {
-    throw new Error('The selected text could not be serialized with stable boundaries')
-  }
-
-  const serialized = marked.slice(0, startMarkerOffset)
-    + marked.slice(startMarkerOffset + startMarker.length, endMarkerOffset)
-    + marked.slice(endMarkerOffset + endMarker.length)
-  const serializedStart = startMarkerOffset
-  const serializedEnd = endMarkerOffset - startMarker.length
-  const mapped = mapAlignedRange(serialized, canonical, serializedStart, serializedEnd)
-  if (!mapped || !canonicalRangeMatchesEditor(editor, canonical, mapped.start, mapped.end, startMarker, endMarker, range)) {
-    throw new Error('The selected text cannot be mapped safely to canonical Markdown')
-  }
-
-  const { start, end } = mapped
-  const quote = canonical.slice(start, end)
-  if (!quote) throw new Error('The selected text maps to an empty Markdown range')
-
-  const byteStart = utf8Bytes(canonical.slice(0, start))
-  const byteEnd = byteStart + utf8Bytes(quote)
-  return {
-    kind: range.kind,
-    encoding: 'utf8-bytes-v1',
-    revision: snapshot.revision,
-    start: byteStart,
-    end: byteEnd,
-    quote,
-    prefix: boundedSuffix(canonical.slice(0, start)),
-    suffix: boundedPrefix(canonical.slice(end)),
-    display_quote: range.displayQuote,
-    editor_from: range.from,
-    editor_to: range.to,
-  }
-}
-
-interface AlignmentSegment {
-  sourceStart: number
-  sourceEnd: number
-  targetStart: number
-  targetEnd: number
-  equal: boolean
-}
-
 function reviewDocumentsEquivalent(left: ProseMirrorNode, right: ProseMirrorNode): boolean {
   if (!left.sameMarkup(right)) return false
-  const leftChildren = reviewContentChildCount(left)
-  const rightChildren = reviewContentChildCount(right)
-  if (leftChildren !== rightChildren) return false
-  for (let index = 0; index < leftChildren; index += 1) {
-    if (!left.child(index).eq(right.child(index))) return false
+  const count = (doc: ProseMirrorNode) => {
+    let n = doc.childCount
+    while (n > 0 && doc.child(n - 1).type.name === 'paragraph' && doc.child(n - 1).content.size === 0) n -= 1
+    return n
   }
+  const n = count(left)
+  if (n !== count(right)) return false
+  for (let i = 0; i < n; i += 1) if (!left.child(i).eq(right.child(i))) return false
   return true
-}
-
-function reviewContentChildCount(document: ProseMirrorNode): number {
-  let count = document.childCount
-  while (count > 0) {
-    const node = document.child(count - 1)
-    if (node.type.name !== 'paragraph' || node.content.size > 0) break
-    count -= 1
-  }
-  return count
 }
 
 function mapAlignedRange(source: string, target: string, start: number, end: number): { start: number; end: number } | null {
   if (start < 0 || end < start || end > source.length) return null
-  const segments: AlignmentSegment[] = []
+  const segs: Array<{ s0: number; s1: number; t0: number; t1: number; eq: boolean }> = []
   const changes = diffChars(source, target)
-  let sourceOffset = 0
-  let targetOffset = 0
-  for (let index = 0; index < changes.length;) {
-    const change = changes[index]
-    if (!change.added && !change.removed) {
-      segments.push({
-        sourceStart: sourceOffset,
-        sourceEnd: sourceOffset + change.value.length,
-        targetStart: targetOffset,
-        targetEnd: targetOffset + change.value.length,
-        equal: true,
-      })
-      sourceOffset += change.value.length
-      targetOffset += change.value.length
-      index += 1
-      continue
+  let s = 0, t = 0
+  for (let i = 0; i < changes.length;) {
+    const c = changes[i]
+    if (!c.added && !c.removed) {
+      segs.push({ s0: s, s1: s + c.value.length, t0: t, t1: t + c.value.length, eq: true })
+      s += c.value.length; t += c.value.length; i += 1
+    } else {
+      const s0 = s, t0 = t
+      while (i < changes.length && (changes[i].added || changes[i].removed)) {
+        if (changes[i].removed) s += changes[i].value.length
+        if (changes[i].added) t += changes[i].value.length
+        i += 1
+      }
+      segs.push({ s0, s1: s, t0, t1: t, eq: false })
     }
-
-    const sourceStart = sourceOffset
-    const targetStart = targetOffset
-    while (index < changes.length && (changes[index].added || changes[index].removed)) {
-      const edited = changes[index]
-      if (edited.removed) sourceOffset += edited.value.length
-      if (edited.added) targetOffset += edited.value.length
-      index += 1
+  }
+  const mapBound = (off: number, side: 'start' | 'end'): number | null => {
+    for (const seg of segs) {
+      if (!seg.eq) continue
+      const inside = side === 'start' ? off >= seg.s0 && (off < seg.s1 || off === source.length) : off <= seg.s1 && (off > seg.s0 || off === 0)
+      if (inside) return seg.t0 + off - seg.s0
     }
-    segments.push({ sourceStart, sourceEnd: sourceOffset, targetStart, targetEnd: targetOffset, equal: false })
+    const ed = segs.find((seg) => !seg.eq && off >= seg.s0 && off <= seg.s1)
+    if (!ed) return off === source.length ? target.length : null
+    if (ed.s1 === ed.s0) return side === 'start' ? ed.t1 : ed.t0
+    if (off === ed.s0) return ed.t0
+    if (off === ed.s1) return ed.t1
+    return ed.t0 + Math.round(((off - ed.s0) / (ed.s1 - ed.s0)) * (ed.t1 - ed.t0))
   }
-
-  const mappedStart = mapAlignedBoundary(segments, start, 'start', source.length, target.length)
-  const mappedEnd = mapAlignedBoundary(segments, end, 'end', source.length, target.length)
-  return mappedStart !== null && mappedEnd !== null && mappedEnd >= mappedStart
-    ? { start: mappedStart, end: mappedEnd }
-    : null
+  const ms = mapBound(start, 'start'), me = mapBound(end, 'end')
+  return ms !== null && me !== null && me >= ms ? { start: ms, end: me } : null
 }
 
-function mapAlignedBoundary(
-  segments: AlignmentSegment[],
-  offset: number,
-  side: 'start' | 'end',
-  sourceLength: number,
-  targetLength: number,
-): number | null {
-  for (const segment of segments) {
-    if (!segment.equal) continue
-    const inside = side === 'start'
-      ? offset >= segment.sourceStart && (offset < segment.sourceEnd || offset === sourceLength)
-      : offset <= segment.sourceEnd && (offset > segment.sourceStart || offset === 0)
-    if (inside) return segment.targetStart + offset - segment.sourceStart
+function canonicalRangeMatchesEditor(editor: Editor, canonical: string, start: number, end: number, startMarker: string, endMarker: string, range: EditorReviewRange): boolean {
+  if (!editor.markdown) return false
+  const doc = editor.schema.nodeFromJSON(editor.markdown.parse(canonical.slice(0, start) + startMarker + canonical.slice(start, end) + endMarker + canonical.slice(end)))
+  const findPos = (needle: string) => {
+    let found = -1
+    doc.descendants((node, pos) => { if (found < 0 && node.isText && node.text) { const idx = node.text.indexOf(needle); if (idx >= 0) found = pos + idx } })
+    return found
   }
-
-  const edited = segments.find((segment) => !segment.equal && offset >= segment.sourceStart && offset <= segment.sourceEnd)
-  if (!edited) return offset === sourceLength ? targetLength : null
-  const sourceSpan = edited.sourceEnd - edited.sourceStart
-  const targetSpan = edited.targetEnd - edited.targetStart
-  if (sourceSpan === 0) return side === 'start' ? edited.targetEnd : edited.targetStart
-  if (offset === edited.sourceStart) return edited.targetStart
-  if (offset === edited.sourceEnd) return edited.targetEnd
-  return edited.targetStart + Math.round(((offset - edited.sourceStart) / sourceSpan) * targetSpan)
-}
-
-function canonicalRangeMatchesEditor(
-  editor: Editor,
-  canonical: string,
-  start: number,
-  end: number,
-  startMarker: string,
-  endMarker: string,
-  range: EditorReviewRange,
-): boolean {
-  const markdown = editor.markdown
-  if (!markdown) return false
-  const markedCanonical = canonical.slice(0, start)
-    + startMarker
-    + canonical.slice(start, end)
-    + endMarker
-    + canonical.slice(end)
-  const markedDocument = editor.schema.nodeFromJSON(markdown.parse(markedCanonical))
-  const startPosition = textPosition(markedDocument, startMarker)
-  const endPosition = textPosition(markedDocument, endMarker)
-  if (startPosition === range.from && endPosition === range.to + startMarker.length) return true
-  // 选区落在文档边界（例如全选正文）时，标记会被 Markdown 序列化成独立段落，
-  // 导致重解析后的位置整体偏移。此时退化为校验标记之间的正文是否与选区一致：
-  // 剥离 Markdown 块级标记并归一空白后，两侧正文吻合即可认为锚点映射安全。
-  if (startPosition < 0 || endPosition < 0) return false
-  const contentStart = startPosition + startMarker.length
-  if (endPosition <= contentStart) return false
-  const markerSpan = markedDocument.textBetween(contentStart, endPosition, '\n')
-  return normalizeReviewText(markerSpan) === normalizeReviewText(range.displayQuote)
-}
-
-function textPosition(document: ProseMirrorNode, text: string): number {
-  let result = -1
-  document.descendants((node, position) => {
-    if (result >= 0 || !node.isText || !node.text) return
-    const offset = node.text.indexOf(text)
-    if (offset >= 0) result = position + offset
-  })
-  return result
-}
-
-/** Strips Markdown block markers and normalizes whitespace for text-content comparison. */
-function normalizeReviewText(value: string): string {
-  return value
-    .split('\n')
-    .map((line) => line.replace(/^\s{0,3}(#{1,6}\s+|[*+\-]\s+|\d+[.)]\s+|>\s?)/, ''))
-    .join('\n')
-    .replace(/\s+/g, ' ')
-    .trim()
+  const sPos = findPos(startMarker), ePos = findPos(endMarker)
+  if (sPos === range.from && ePos === range.to + startMarker.length) return true
+  const bodyStart = sPos + startMarker.length
+  if (sPos < 0 || ePos <= bodyStart) return false
+  const norm = (v: string) => v.split('\n').map((l) => l.replace(/^\s{0,3}(#{1,6}\s+|[*+\-]\s+|\d+[.)]\s+|>\s?)/, '')).join('\n').replace(/\s+/g, ' ').trim()
+  return norm(doc.textBetween(bodyStart, ePos, '\n')) === norm(range.displayQuote)
 }
 
 /** Places a comment after its text block while keeping block widgets out of inline DOM. */
 export function commentWidgetPosition(doc: ProseMirrorNode, position: number): number {
-  const nestedTextBlockPosition = nestedCommentWidgetPosition(doc, position)
-  if (nestedTextBlockPosition !== null) return nestedTextBlockPosition
-
-  let result = doc.content.size
-  let found = false
-  doc.forEach((node, offset) => {
-    if (!found && position <= offset + node.nodeSize) {
-      result = offset + node.nodeSize
-      found = true
+  const safe = Math.max(0, Math.min(doc.content.size, position))
+  for (const c of safe > 0 ? [safe, safe - 1] : [safe]) {
+    const r = doc.resolve(c)
+    for (let d = r.depth; d > 0; d -= 1) {
+      if (!r.node(d).isTextblock || d < 2) continue
+      const p = r.node(d - 1).type.name
+      if (p === 'listItem' || p === 'taskItem' || p === 'tableCell' || p === 'tableHeader') return Math.max(0, Math.min(doc.content.size, r.after(d)))
+      break
     }
-  })
+  }
+  let result = doc.content.size, found = false
+  doc.forEach((node, off) => { if (!found && position <= off + node.nodeSize) { result = off + node.nodeSize; found = true } })
   return Math.max(0, Math.min(doc.content.size, result))
 }
 
 export function textBlockRangeAtPosition(doc: ProseMirrorNode, position: number): EditorReviewRange | null {
-  const safePosition = Math.max(0, Math.min(doc.content.size, position))
-  const resolved = doc.resolve(safePosition)
-  for (let depth = resolved.depth; depth > 0; depth -= 1) {
-    const node = resolved.node(depth)
+  const r = doc.resolve(Math.max(0, Math.min(doc.content.size, position)))
+  for (let d = r.depth; d > 0; d -= 1) {
+    const node = r.node(d)
     if (!node.isTextblock) continue
-    const from = resolved.start(depth)
-    const to = resolved.end(depth)
-    const displayQuote = node.textBetween(0, node.content.size, '\n').trim()
-    if (!displayQuote || to <= from) return null
-    return { from, to, widgetPos: commentWidgetPosition(doc, to), kind: 'text-block', displayQuote }
+    const from = r.start(d), to = r.end(d), displayQuote = node.textBetween(0, node.content.size, '\n').trim()
+    return displayQuote && to > from ? { from, to, widgetPos: commentWidgetPosition(doc, to), kind: 'text-block', displayQuote } : null
   }
   return null
-}
-
-function nestedCommentWidgetPosition(doc: ProseMirrorNode, position: number): number | null {
-  const safePosition = Math.max(0, Math.min(doc.content.size, position))
-  const candidates = safePosition > 0 ? [safePosition, safePosition - 1] : [safePosition]
-  for (const candidate of candidates) {
-    const resolved = doc.resolve(candidate)
-    for (let depth = resolved.depth; depth > 0; depth -= 1) {
-      if (!resolved.node(depth).isTextblock || depth < 2) continue
-      const parentName = resolved.node(depth - 1).type.name
-      if (parentName !== 'listItem' && parentName !== 'taskItem' && parentName !== 'tableCell' && parentName !== 'tableHeader') return null
-      return Math.max(0, Math.min(doc.content.size, resolved.after(depth)))
-    }
-  }
-  return null
-}
-
-function uniqueMarker(content: string, base: string): string {
-  let marker = base
-  while (content.includes(marker)) marker += '\uE002'
-  return marker
-}
-
-function utf8Bytes(value: string): number {
-  return new TextEncoder().encode(value).length
 }
 
 function utf16OffsetAtByteOffset(content: string, byteOffset: number): number | null {
   if (!Number.isInteger(byteOffset) || byteOffset < 0) return null
   let bytes = 0
-  for (let offset = 0; offset < content.length;) {
-    if (bytes === byteOffset) return offset
-    const codePoint = content.codePointAt(offset)
-    if (codePoint === undefined) break
-    bytes += utf8Width(codePoint)
+  for (let off = 0; off < content.length;) {
+    if (bytes === byteOffset) return off
+    const cp = content.codePointAt(off)
+    if (cp === undefined) break
+    bytes += cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4
     if (bytes > byteOffset) return null
-    offset += codePoint > 0xffff ? 2 : 1
+    off += cp > 0xffff ? 2 : 1
   }
   return bytes === byteOffset ? content.length : null
-}
-
-function utf8Width(codePoint: number): number {
-  if (codePoint <= 0x7f) return 1
-  if (codePoint <= 0x7ff) return 2
-  if (codePoint <= 0xffff) return 3
-  return 4
-}
-
-function rawAnchorContextMatches(
-  content: string,
-  start: number,
-  end: number,
-  anchor: DocumentReviewAnchor,
-): boolean {
-  return (!anchor.prefix || content.slice(Math.max(0, start - anchor.prefix.length), start) === anchor.prefix)
-    && (!anchor.suffix || content.slice(end, end + anchor.suffix.length) === anchor.suffix)
-}
-
-function boundedPrefix(value: string): string {
-  return Array.from(value).slice(0, 128).join('')
-}
-
-function boundedSuffix(value: string): string {
-  return Array.from(value).slice(-128).join('')
 }

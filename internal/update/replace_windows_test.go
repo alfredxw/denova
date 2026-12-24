@@ -10,30 +10,22 @@ import (
 
 func TestUpdateManifestWaitsForTransientWindowsReader(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "manifest.json")
-	if err := writeJSONFile(path, "old", 0o600); err != nil {
-		t.Fatal(err)
-	}
+	must(t, writeJSONFile(path, "old", 0o600))
 	reader, err := os.Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	must(t, err)
 	defer reader.Close()
 	result := make(chan error, 1)
 	go func() {
 		defer func() {
-			if value := recover(); value != nil {
-				result <- fmt.Errorf("manifest write panicked: %v", value)
+			if v := recover(); v != nil {
+				result <- fmt.Errorf("manifest write panicked: %v", v)
 			}
 		}()
 		result <- writeJSONFile(path, "new", 0o600)
 	}()
 	time.Sleep(75 * time.Millisecond)
-	if err := reader.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if err := <-result; err != nil {
-		t.Fatalf("transient reader aborted update: %v", err)
-	}
+	must(t, reader.Close())
+	must(t, <-result)
 	var got string
 	if err := readJSONFile(path, &got); err != nil || got != "new" {
 		t.Fatalf("manifest=%q err=%v", got, err)
@@ -42,15 +34,11 @@ func TestUpdateManifestWaitsForTransientWindowsReader(t *testing.T) {
 
 func TestUpdateManifestPreservesOriginalOnPersistentWindowsLock(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "manifest.json")
-	if err := writeJSONFile(path, "old", 0o600); err != nil {
-		t.Fatal(err)
-	}
+	must(t, writeJSONFile(path, "old", 0o600))
 	reader, err := os.Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	must(t, err)
 	defer reader.Close()
-	if err := writeJSONFile(path, "new", 0o600); err == nil {
+	if writeJSONFile(path, "new", 0o600) == nil {
 		t.Fatal("persistent lock was ignored")
 	}
 	var got string

@@ -1,573 +1,369 @@
 package config
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"sync"
 	"testing"
+	"time"
+
+	"denova/internal/revisionfile"
+
+	agenttool "github.com/alfredxw/denova/agent/tool"
+	toml "github.com/pelletier/go-toml/v2"
 )
 
-func TestUnconfiguredModelSettingsStayEmptyAfterReload(t *testing.T) {
-	t.Chdir(t.TempDir())
-	for _, key := range []string{"OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_MODEL", "OPENAI_CONTEXT_WINDOW_TOKENS"} {
-		t.Setenv(key, "")
+func check(t *testing.T, ok bool, format string, args ...any) {
+	t.Helper()
+	if !ok {
+		t.Fatalf(format, args...)
 	}
-	dataDir := t.TempDir()
-	for attempt := 0; attempt < 2; attempt++ {
-		cfg, layered, err := LoadWithProject(dataDir, "", "")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(layered.Effective.ModelEndpoints) != 0 || len(layered.Effective.ModelProfiles) != 0 {
-			t.Fatalf("unconfigured settings must not create model connections or profiles: %+v", layered.Effective.ModelProfiles)
-		}
-		for _, kind := range []string{AgentKindIDE, AgentKindInteractiveStory} {
-			model := ResolveAgentModel(cfg, kind)
-			if model.Model != "" || model.BaseURL != "" || model.APIKey != "" || model.Provider != "" {
-				t.Fatalf("unconfigured %s must not resolve a preset: %+v", kind, model)
+}
+func setEnvs(t *testing.T, kv ...string) {
+	t.Helper()
+	for i := 0; i < len(kv); i += 2 {
+		t.Setenv(kv[i], kv[i+1])
+	}
+}
+func clearEnvs(t *testing.T, keys ...string) {
+	t.Helper()
+	for _, k := range keys {
+		t.Setenv(k, "")
+	}
+}
+func loadWithWorkspace(ws string) (*Config, LayeredSettings, error) {
+	return LoadWithProject(startupNovaDir(), ws, "")
+}
+
+func TestLoadDefaultsEnvPrecedenceAndWorkspaceLayering(t *testing.T) {
+	t.Run("unconfigured models stay empty after reload", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		clearEnvs(t, "OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_MODEL", "OPENAI_CONTEXT_WINDOW_TOKENS")
+		dataDir := t.TempDir()
+		for range 2 {
+			cfg, layered, err := LoadWithProject(dataDir, "", "")
+			check(t, err == nil && len(layered.Effective.ModelEndpoints) == 0 && len(layered.Effective.ModelProfiles) == 0, "unconfigured reload: err=%v profiles=%+v", err, layered.Effective.ModelProfiles)
+			for _, kind := range []string{AgentKindIDE, AgentKindInteractiveStory} {
+				m := ResolveAgentModel(cfg, kind)
+				check(t, m.Model == "" && m.BaseURL == "" && m.APIKey == "" && m.Provider == "", "unconfigured %s resolved preset: %+v", kind, m)
 			}
+			check(t, WriteSettingsFile(layered.Paths.UserConfig, Settings{Language: "en-US"}) == nil, "write user config")
 		}
-		if err := WriteSettingsFile(layered.Paths.UserConfig, Settings{Language: "en-US"}); err != nil {
-			t.Fatal(err)
+	})
+
+	t.Run("data dir env and path normalization", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		clearEnvs(t, "DENOVA_DIR", "NOVA_DIR", "DENOVA_WORKSPACE", "NOVA_WORKSPACE")
+		cfg, want := Load(), normalizePath("./.denova")
+		check(t, cfg.DenovaDir == want && cfg.NovaDir == want && cfg.Workspace == "" && cfg.ResumeLastWorkspace, "default Load = %+v", cfg)
+		legacyDir, denovaDir := filepath.Join(t.TempDir(), "nova-data"), filepath.Join(t.TempDir(), "denova-data")
+		t.Setenv("NOVA_DIR", legacyDir)
+		cfg = Load()
+		check(t, cfg.DenovaDir == legacyDir && cfg.NovaDir == legacyDir, "NOVA_DIR fallback = %s/%s", cfg.DenovaDir, cfg.NovaDir)
+		t.Setenv("DENOVA_DIR", denovaDir)
+		cfg = Load()
+		check(t, cfg.DenovaDir == denovaDir && cfg.NovaDir == denovaDir, "DENOVA_DIR override = %s/%s", cfg.DenovaDir, cfg.NovaDir)
+		abs, err := filepath.Abs("data/nova")
+		check(t, err == nil && normalizePath("data/nova") == abs, "relative path = %s, want %s", normalizePath("data/nova"), abs)
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			check(t, normalizePath("~/.nova") == filepath.Join(home, ".nova"), "home path = %s", normalizePath("~/.nova"))
 		}
-	}
+	})
+
+	t.Run("global config base layer, ports, and env overrides", func(t *testing.T) {
+		root, ws := t.TempDir(), t.TempDir()
+		t.Chdir(root)
+		clearEnvs(t, "DENOVA_DIR", "NOVA_DIR", "OPENAI_API_KEY", "OPENAI_MODEL", "DENOVA_BACKEND_PORT", "NOVA_BACKEND_PORT", "DENOVA_FRONTEND_PORT", "NOVA_FRONTEND_PORT")
+		_ = os.WriteFile(filepath.Join(root, "config.toml"), []byte("nova_dir = \"./global-nova\"\nopenai_model = \"global-model\"\nbackend_port = 18080\nfrontend_port = 15173\nagent_idle_timeout_seconds = 0\nagent_tool_result_limit_kb = 0\n"), 0o644)
+		cfg, layered, err := loadWithWorkspace(ws)
+		check(t, err == nil && cfg.NovaDir == normalizePath("./global-nova") && cfg.OpenAIModel == "global-model" &&
+			cfg.BackendPort == 18080 && cfg.FrontendPort == 15173 && cfg.AgentIdleTimeoutSeconds == 0 &&
+			cfg.AgentToolResultLimitKB == DefaultAgentToolResultLimitKB && len(layered.Global.ModelProfiles) == 1,
+			"global base layer mismatch: err=%v cfg=%+v global=%+v", err, cfg, layered.Global)
+		setEnvs(t, "DENOVA_BACKEND_PORT", "19090", "NOVA_BACKEND_PORT", "18080", "DENOVA_FRONTEND_PORT", "16173", "NOVA_FRONTEND_PORT", "15173", "NOVA_AGENT_IDLE_TIMEOUT_SECONDS", "0")
+		cfg = Load()
+		check(t, cfg.BackendPort == 19090 && cfg.FrontendPort == 16173 && cfg.AgentIdleTimeoutSeconds == 0, "env overrides mismatch: %+v", cfg)
+	})
+
+	t.Run("workspace layering, clamping, and model env override", func(t *testing.T) {
+		novaDir, ws := t.TempDir(), t.TempDir()
+		clearEnvs(t, "DENOVA_DIR", "OPENAI_API_KEY", "OPENAI_MODEL", "NOVA_AGENT_IDLE_TIMEOUT_SECONDS")
+		t.Setenv("NOVA_DIR", novaDir)
+		_ = WriteSettingsFile(filepath.Join(novaDir, "config.toml"), Settings{
+			OpenAIModel: "user-model", Language: "zh-CN", WritingSkillDefault: "novel-lite", IDEImagePresetID: "realistic",
+			AgentTraceDisplay: "live", LLMInputLogEnabled: new(true), AgentIdleTimeoutSeconds: new(0), AgentToolResultLimitKB: new(0),
+			ProjectFileTreeEntryLimit: new(maxProjectFileTreeEntryLimit + 1), AgentToolParallelism: new(4), AgentSubAgentParallelism: new(2),
+		})
+		_ = WriteSettingsFile(filepath.Join(ws, ".nova", "config.toml"), Settings{
+			OpenAIModel: "ws-model", Language: "en-US", ProjectFileTreeEntryLimit: new(10),
+			AgentTools: AgentToolSettings{IDE: AgentToolOverride{AgentToolShell: false}}, AgentToolParallelism: new(100), AgentSubAgentParallelism: new(0),
+		})
+		cfg, layered, err := loadWithWorkspace(ws)
+		check(t, err == nil && cfg.OpenAIModel == "user-model" && cfg.Language == "zh-CN" && cfg.WritingSkillDefault == "novel-lite" &&
+			cfg.IDEImagePresetID == "realistic" && cfg.LLMInputLogEnabled && cfg.AgentIdleTimeoutSeconds == 0 &&
+			cfg.AgentToolResultLimitKB == DefaultAgentToolResultLimitKB && cfg.ProjectFileTreeEntryLimit == maxProjectFileTreeEntryLimit &&
+			cfg.AgentToolParallelism == MaxAgentToolParallelism && cfg.AgentSubAgentParallelism == DefaultAgentSubAgentParallelism &&
+			layered.Effective.AgentTraceDisplay == "live" && layered.Workspace.AgentTraceDisplay == "" &&
+			layered.Workspace.OpenAIModel == "" && layered.Workspace.ProjectFileTreeEntryLimit == nil && !cfg.AgentTools.IDE[AgentToolShell],
+			"layering mismatch: err=%v cfg=%+v ws=%+v", err, cfg, layered.Workspace)
+		setEnvs(t, "OPENAI_API_KEY", "env-key", "OPENAI_BASE_URL", "https://env.example/v1", "OPENAI_MODEL", "env-model")
+		envCfg := &Config{
+			ModelEndpoints: []ModelEndpointSettings{{ID: defaultEndpointID, Provider: "openai", APIKey: "file-key", BaseURL: "https://file.example/v1"}},
+			ModelProfiles:  []ModelProfileSettings{{ID: defaultEndpointID, EndpointID: defaultEndpointID, Model: "file-model"}},
+		}
+		applyModelEnvironment(envCfg)
+		r := ResolveAgentModel(envCfg, AgentKindIDE)
+		check(t, r.APIKey == "env-key" && r.BaseURL == "https://env.example/v1" && r.Model == "env-model", "environment model = %#v", r)
+	})
 }
 
-func TestLoadDefaultsDenovaDir(t *testing.T) {
-	t.Chdir(t.TempDir())
-	t.Setenv("DENOVA_DIR", "")
-	t.Setenv("NOVA_DIR", "")
-
-	cfg := Load()
-	want := normalizePath("./.denova")
-	if cfg.NovaDir != want {
-		t.Fatalf("默认 NovaDir 不符合预期: want=%s got=%s", want, cfg.NovaDir)
+func TestStartupTemplateUpdatePortAndLANAddress(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "config.toml"))
+	check(t, err == nil, "read template: %v", err)
+	var cfg Config
+	check(t, toml.NewDecoder(bytes.NewReader(data)).DisallowUnknownFields().Decode(&cfg) == nil, "startup template decode")
+	clearEnvs(t, "DENOVA_DIR", "NOVA_DIR")
+	for _, tc := range []struct {
+		name string
+		dirs []string
+		want string
+	}{{"fresh", nil, ".denova"}, {"legacy only", []string{".nova"}, ".nova"}, {"both", []string{".nova", ".denova"}, ".denova"}} {
+		root := t.TempDir()
+		t.Chdir(root)
+		_ = os.WriteFile("config.toml", data, 0o600)
+		for _, d := range tc.dirs {
+			_ = os.Mkdir(d, 0o700)
+		}
+		check(t, startupNovaDir() == normalizePath(filepath.Join(root, tc.want)), "%s: startup data dir = %q", tc.name, startupNovaDir())
 	}
-	if cfg.DenovaDir != want {
-		t.Fatalf("默认 DenovaDir 不符合预期: want=%s got=%s", want, cfg.DenovaDir)
-	}
-}
-
-func TestLoadDoesNotDefaultWorkspaceToCurrentDir(t *testing.T) {
-	t.Chdir(t.TempDir())
-	t.Setenv("DENOVA_DIR", "")
-	t.Setenv("NOVA_DIR", "")
-	t.Setenv("DENOVA_WORKSPACE", "")
-	t.Setenv("NOVA_WORKSPACE", "")
-
-	cfg := Load()
-	if cfg.Workspace != "" {
-		t.Fatalf("未显式指定 workspace 时不应默认打开当前目录: got=%s", cfg.Workspace)
-	}
-	if !cfg.ResumeLastWorkspace {
-		t.Fatalf("未显式指定 workspace 时应允许恢复上次打开的书籍")
-	}
-}
-
-func TestLoadNovaDirFromEnv(t *testing.T) {
-	t.Chdir(t.TempDir())
-	dir := filepath.Join(t.TempDir(), "nova-data")
-	t.Setenv("DENOVA_DIR", "")
-	t.Setenv("NOVA_DIR", dir)
-
-	cfg := Load()
-	if cfg.NovaDir != dir {
-		t.Fatalf("环境变量 NovaDir 不符合预期: want=%s got=%s", dir, cfg.NovaDir)
-	}
-	if cfg.DenovaDir != dir {
-		t.Fatalf("环境变量 DenovaDir 不符合预期: want=%s got=%s", dir, cfg.DenovaDir)
-	}
-}
-
-func TestLoadDenovaDirEnvOverridesLegacyNovaDir(t *testing.T) {
-	t.Chdir(t.TempDir())
-	denovaDir := filepath.Join(t.TempDir(), "denova-data")
-	legacyDir := filepath.Join(t.TempDir(), "nova-data")
-	t.Setenv("DENOVA_DIR", denovaDir)
-	t.Setenv("NOVA_DIR", legacyDir)
-
-	cfg := Load()
-	if cfg.DenovaDir != denovaDir {
-		t.Fatalf("DENOVA_DIR should override NOVA_DIR: want=%s got=%s", denovaDir, cfg.DenovaDir)
-	}
-	if cfg.NovaDir != denovaDir {
-		t.Fatalf("legacy NovaDir should mirror DENOVA_DIR: want=%s got=%s", denovaDir, cfg.NovaDir)
-	}
-}
-
-func TestNormalizePathExpandsRelativeAndHome(t *testing.T) {
-	relative := "data/nova"
-	abs, err := filepath.Abs(relative)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := normalizePath(relative); got != abs {
-		t.Fatalf("相对路径未转绝对路径: want=%s got=%s", abs, got)
-	}
-
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
-		t.Skip("当前环境无 home 目录")
-	}
-	want := filepath.Join(home, ".nova")
-	if got := normalizePath("~/.nova"); got != want {
-		t.Fatalf("~ 路径未正确展开: want=%s got=%s", want, got)
-	}
-}
-
-func TestLoadWithWorkspaceUsesUserSettingsAndWorkspaceAgentOverrides(t *testing.T) {
-	novaDir := t.TempDir()
-	ws := t.TempDir()
-	t.Setenv("NOVA_DIR", novaDir)
-	t.Setenv("OPENAI_API_KEY", "")
-	t.Setenv("OPENAI_MODEL", "")
-
-	if err := WriteSettingsFile(filepath.Join(novaDir, "config.toml"),
-		Settings{OpenAIModel: "user-model", Language: "zh-CN", WritingSkillDefault: "novel-lite", IDEImagePresetID: "realistic", AgentTraceDisplay: "live"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := WriteSettingsFile(filepath.Join(ws, ".nova", "config.toml"),
-		Settings{
-			OpenAIModel:         "ws-model",
-			Language:            "en-US",
-			WritingSkillDefault: "scene-first",
-			IDEImagePresetID:    "2d-illustration",
-			AgentTraceDisplay:   "compact",
-			AgentTools:          AgentToolSettings{IDE: AgentToolOverride{AgentToolShell: false}},
-		}); err != nil {
-		t.Fatal(err)
-	}
-
-	cfg, layered, err := LoadWithWorkspace(ws)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cfg.OpenAIModel != "user-model" {
-		t.Fatalf("user model expected, got %s", cfg.OpenAIModel)
-	}
-	if cfg.Language != "zh-CN" {
-		t.Fatalf("user language expected, got %s", cfg.Language)
-	}
-	if cfg.WritingSkillDefault != "novel-lite" {
-		t.Fatalf("user writing skill default expected, got %s", cfg.WritingSkillDefault)
-	}
-	if cfg.IDEImagePresetID != "realistic" {
-		t.Fatalf("user image preset default expected, got %s", cfg.IDEImagePresetID)
-	}
-	if layered.Effective.AgentTraceDisplay != "live" || layered.Workspace.AgentTraceDisplay != "" {
-		t.Fatalf("process display must persist as a user preference: effective=%q workspace=%q", layered.Effective.AgentTraceDisplay, layered.Workspace.AgentTraceDisplay)
-	}
-	if len(layered.User.ModelProfiles) != 1 || layered.User.ModelProfiles[0].Model != "user-model" {
-		t.Fatalf("user layer raw value lost")
-	}
-	if layered.Workspace.OpenAIModel != "" || layered.Workspace.Language != "" || layered.Workspace.WritingSkillDefault != "" {
-		t.Fatalf("workspace general settings should be filtered: %#v", layered.Workspace)
-	}
-	if enabled, present := cfg.AgentTools.IDE[AgentToolShell]; !present || enabled {
-		t.Fatalf("workspace Agent override should remain effective: %#v", cfg.AgentTools.IDE)
-	}
-}
-
-func TestLoadWithWorkspaceAllowsUnlimitedAgentIdleTimeout(t *testing.T) {
-	novaDir := t.TempDir()
-	ws := t.TempDir()
-	t.Setenv("NOVA_DIR", novaDir)
-	t.Setenv("OPENAI_API_KEY", "")
-	t.Setenv("OPENAI_MODEL", "")
-	t.Setenv("NOVA_AGENT_IDLE_TIMEOUT_SECONDS", "")
-
-	if err := WriteSettingsFile(filepath.Join(novaDir, "config.toml"),
-		Settings{AgentIdleTimeoutSeconds: intPtr(0)}); err != nil {
-		t.Fatal(err)
-	}
-
-	cfg, layered, err := LoadWithWorkspace(ws)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cfg.AgentIdleTimeoutSeconds != 0 {
-		t.Fatalf("agent idle timeout should allow explicit 0, got %d", cfg.AgentIdleTimeoutSeconds)
-	}
-	if layered.Effective.AgentIdleTimeoutSeconds == nil || *layered.Effective.AgentIdleTimeoutSeconds != 0 {
-		t.Fatalf("effective agent idle timeout should preserve explicit 0")
-	}
-}
-
-func TestLoadWithWorkspaceNormalizesUserProjectFileTreeEntryLimit(t *testing.T) {
-	novaDir := t.TempDir()
-	workspace := t.TempDir()
-	t.Setenv("DENOVA_DIR", novaDir)
-	t.Setenv("NOVA_DIR", "")
-	t.Setenv("OPENAI_API_KEY", "")
-	t.Setenv("OPENAI_MODEL", "")
-
-	configured := MaxProjectFileTreeEntryLimit + 1
-	if err := WriteSettingsFile(filepath.Join(novaDir, "config.toml"), Settings{
-		ProjectFileTreeEntryLimit: intPtr(configured),
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := WriteSettingsFile(filepath.Join(workspace, ".denova", "config.toml"), Settings{
-		ProjectFileTreeEntryLimit: intPtr(10),
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	cfg, layered, err := LoadWithWorkspace(workspace)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cfg.ProjectFileTreeEntryLimit != MaxProjectFileTreeEntryLimit {
-		t.Fatalf("project file tree limit = %d, want %d", cfg.ProjectFileTreeEntryLimit, MaxProjectFileTreeEntryLimit)
-	}
-	if layered.User.ProjectFileTreeEntryLimit == nil || *layered.User.ProjectFileTreeEntryLimit != MaxProjectFileTreeEntryLimit {
-		t.Fatalf("user project file tree limit was not normalized: %#v", layered.User.ProjectFileTreeEntryLimit)
-	}
-	if layered.Workspace.ProjectFileTreeEntryLimit != nil {
-		t.Fatalf("workspace must not override the user-scoped project file tree limit")
-	}
-}
-
-func TestLoadWithWorkspaceMapsZeroToolResultLimitToDefault(t *testing.T) {
-	novaDir := t.TempDir()
-	ws := t.TempDir()
-	t.Setenv("NOVA_DIR", novaDir)
-	t.Setenv("OPENAI_API_KEY", "")
-	t.Setenv("OPENAI_MODEL", "")
-
-	if err := WriteSettingsFile(filepath.Join(novaDir, "config.toml"),
-		Settings{AgentToolResultLimitKB: intPtr(0)}); err != nil {
-		t.Fatal(err)
-	}
-
-	cfg, layered, err := LoadWithWorkspace(ws)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cfg.AgentToolResultLimitKB != DefaultAgentToolResultLimitKB {
-		t.Fatalf("agent tool result limit should map 0 to the default, got %d", cfg.AgentToolResultLimitKB)
-	}
-	if layered.Effective.AgentToolResultLimitKB == nil || *layered.Effective.AgentToolResultLimitKB != DefaultAgentToolResultLimitKB {
-		t.Fatalf("effective agent tool result limit should expose the default")
-	}
-}
-
-func TestLoadWithWorkspaceLayersAndNormalizesAgentToolParallelism(t *testing.T) {
-	tests := []struct {
-		name          string
-		user          int
-		workspace     int
-		wantUser      int
-		wantWorkspace int
-		wantEffective int
+	for _, tc := range []struct {
+		name, fromVersion, updateID, global, user, portEnv string
+		want                                               int
 	}{
-		{name: "workspace override", user: 4, workspace: 12, wantUser: 4, wantWorkspace: 12, wantEffective: 12},
-		{name: "zero uses default", user: 3, workspace: 0, wantUser: 3, wantWorkspace: DefaultAgentToolParallelism, wantEffective: DefaultAgentToolParallelism},
-		{name: "upper bound", user: 4, workspace: 100, wantUser: 4, wantWorkspace: MaxAgentToolParallelism, wantEffective: MaxAgentToolParallelism},
+		{"ordinary", "", "", "", "", "", 7789}, {"v0.5.1 handoff", "v0.5.1", "u1", "", "", "", 8080},
+		{"no handoff id", "0.5.1", "", "", "", "", 7789}, {"user wins", "0.5.1", "u1", "backend_port = 18080\n", "backend_port = 19090\n", "", 19090},
+		{"env wins", "0.5.1", "u1", "", "backend_port = 19090\n", "20080", 20080},
+	} {
+		root := t.TempDir()
+		t.Chdir(root)
+		dataDir := filepath.Join(root, ".denova")
+		_ = os.MkdirAll(dataDir, 0o755)
+		setEnvs(t, "DENOVA_DIR", dataDir, "DENOVA_BACKEND_PORT", tc.portEnv, "NOVA_BACKEND_PORT", "", "DENOVA_UPDATE_FROM_VERSION", tc.fromVersion, "DENOVA_UPDATE_ID", tc.updateID)
+		_ = os.WriteFile(filepath.Join(root, "config.toml"), []byte(tc.global), 0o600)
+		_ = os.WriteFile(UserConfigPath(dataDir), []byte(tc.user), 0o600)
+		loaded, _, err := loadWithWorkspace("")
+		check(t, err == nil && loaded.BackendPort == tc.want, "%s: startup port = %d, err=%v, want %d", tc.name, loaded.BackendPort, err, tc.want)
 	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			novaDir := t.TempDir()
-			workspace := t.TempDir()
-			t.Setenv("NOVA_DIR", novaDir)
-			t.Setenv("DENOVA_DIR", "")
-			t.Setenv("OPENAI_API_KEY", "")
-			t.Setenv("OPENAI_MODEL", "")
-			if err := WriteSettingsFile(filepath.Join(novaDir, "config.toml"), Settings{AgentToolParallelism: intPtr(test.user)}); err != nil {
-				t.Fatal(err)
-			}
-			if err := WriteSettingsFile(filepath.Join(workspace, ".nova", "config.toml"), Settings{AgentToolParallelism: intPtr(test.workspace)}); err != nil {
-				t.Fatal(err)
-			}
-			cfg, layered, err := LoadWithWorkspace(workspace)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if layered.User.AgentToolParallelism == nil || *layered.User.AgentToolParallelism != test.wantUser ||
-				layered.Workspace.AgentToolParallelism == nil || *layered.Workspace.AgentToolParallelism != test.wantWorkspace ||
-				layered.Effective.AgentToolParallelism == nil || *layered.Effective.AgentToolParallelism != test.wantEffective ||
-				cfg.AgentToolParallelism != test.wantEffective {
-				t.Fatalf("parallelism cfg=%d user=%v workspace=%v effective=%v", cfg.AgentToolParallelism,
-					layered.User.AgentToolParallelism, layered.Workspace.AgentToolParallelism, layered.Effective.AgentToolParallelism)
-			}
+	for _, tc := range []struct {
+		ips  []string
+		want string
+	}{
+		{[]string{"198.18.0.1", "192.168.3.22"}, "192.168.3.22"}, {[]string{"8.8.4.4", "172.16.1.2"}, "172.16.1.2"},
+		{[]string{"127.0.0.1", "0.0.0.0", "169.254.18.199", "::1", "fe80::1", "10.0.0.12"}, "10.0.0.12"},
+		{[]string{"198.18.0.1", "8.8.4.4"}, "8.8.4.4"}, {[]string{"198.18.0.1", "198.19.0.1"}, LANHTTPHost},
+	} {
+		var addrs []net.Addr
+		for _, ip := range tc.ips {
+			addrs = append(addrs, &net.IPNet{IP: net.ParseIP(ip)})
+		}
+		check(t, selectLANAddress(addrs) == tc.want, "selectLANAddress(%v) = %q, want %q", tc.ips, selectLANAddress(addrs), tc.want)
+	}
+}
+
+func TestSettingsMergeSanitizeScopeRemoteAccessAndCAS(t *testing.T) {
+	out := Merge(
+		Settings{OpenAIBaseURL: "https://parent", OpenAIModel: "p-model", MaxIteration: new(10), AutoSaveEnabled: new(true), Language: "auto", Theme: "dark", TerminalCommands: defaultTerminalCommands()},
+		Settings{OpenAIModel: "c-model", AutoSaveEnabled: new(false), Language: "en-US", Theme: "light", RemoteAccessUsername: "reader", RemoteAccessPasswordHash: "$2a$10$hash", TerminalCommands: []TerminalCommandSettings{}},
+	)
+	check(t, out.OpenAIBaseURL == "https://parent" && out.OpenAIModel == "c-model" && *out.MaxIteration == 10 && !*out.AutoSaveEnabled && out.Language == "en-US" && out.Theme == "light" && out.RemoteAccessPasswordSet && out.TerminalCommands != nil && len(out.TerminalCommands) == 0, "unexpected Merge: %+v", out)
+
+	p := filepath.Join(t.TempDir(), "config.toml")
+	missing, err := ReadSettingsFile(p)
+	check(t, err == nil && missing.OpenAIModel == "", "missing file read: %+v, %v", missing, err)
+	check(t, WriteSettingsFile(p, Settings{
+		ModelProfiles: []ModelProfileSettings{{ID: "default", EndpointID: "default", Model: "abc"}},
+		NovaDir:       "/tmp/ignored", Language: "fr-FR", Theme: "neon", MotionIntensity: "chaotic",
+		BackendPort: new(70000), FrontendPort: new(0), AgentIdleTimeoutSeconds: new(-1), AgentToolResultLimitKB: new(0),
+		TerminalCommands: []TerminalCommandSettings{}, InteractiveStageTextMaxWidth: new(1120),
+	}) == nil, "write sanitized")
+	raw, _ := os.ReadFile(p)
+	reloaded, err := ReadSettingsFile(p)
+	check(t, !strings.Contains(string(raw), "nova_dir") && err == nil && reloaded.Language == "" && reloaded.Theme == "" && reloaded.MotionIntensity == "" &&
+		reloaded.BackendPort == nil && reloaded.FrontendPort == nil && reloaded.AgentIdleTimeoutSeconds == nil &&
+		*reloaded.AgentToolResultLimitKB == DefaultAgentToolResultLimitKB && reloaded.TerminalCommands != nil && len(reloaded.TerminalCommands) == 0 &&
+		*Merge(DefaultSettings(), reloaded).InteractiveStageTextMaxWidth == 1120, "sanitized roundtrip mismatch: err=%v %+v", err, reloaded)
+	_, err = PrepareUserSettingsForWrite(Settings{}, Settings{TerminalCommands: []TerminalCommandSettings{{ID: "dup", Name: "A", Command: "a"}, {ID: "dup", Name: "B", Command: "b"}}})
+	check(t, errors.Is(err, ErrInvalidTerminalCommand), "duplicate terminal command error = %v", err)
+
+	home, ws, defaultGuidance, clearGuidance := t.TempDir(), t.TempDir(), "Keep rejected evidence.", ""
+	_ = WriteSettingsFile(UserConfigPath(home), Settings{
+		OpenAIModel: "user-model", BackendPort: new(18080), AllowLANAccess: new(true),
+		RemoteAccessUsername: "user", RemoteAccessPasswordHash: "$2a$10$user",
+		AgentApprovalMode: AgentApprovalAsk, ShellEnvironmentMode: ShellEnvironmentAuto,
+		ShellEnvironmentShell: "/bin/zsh", AgentBashPath: "/bin/bash", InteractiveStageCharacterLayout: "left",
+		AgentModels: AgentModelSettings{InteractiveStory: AgentModelOverride{ProfileID: "user-model"}},
+		AgentContexts: AgentContextSettings{
+			Default: AgentContextOverride{CompactionThreshold: new(0.20), CheckpointGuidance: &defaultGuidance},
+			IDE:     AgentContextOverride{ToolResultContextEnabled: new(false), CheckpointGuidance: &clearGuidance},
+		},
+	})
+	_ = os.MkdirAll(filepath.Join(ws, ".nova"), 0o755)
+	_ = os.WriteFile(filepath.Join(ws, ".nova", "config.toml"), []byte("nova_dir = \"/tmp/ws\"\nopenai_model = \"ws-model\"\nbackend_port = 19090\nallow_lan_access = false\nagent_approval_mode = \"full_access\"\nshell_environment_shell = \"/tmp/evil\"\nagent_bash_path = \"/tmp/evil-bash\"\ninteractive_stage_character_layout = \"right\"\n[agent_models.interactive_story]\nprofile_id = \"ws-model\"\n[agent_tools.ide]\nshell = false\n"), 0o644)
+	layered, err := LoadLayeredWithGlobalAt(home, ws, "", Settings{})
+	check(t, err == nil && layered.Workspace.BackendPort == nil && layered.Workspace.AgentApprovalMode == "" &&
+		layered.Workspace.ShellEnvironmentShell == "" && layered.Workspace.InteractiveStageCharacterLayout == "" &&
+		layered.Workspace.AgentModels.InteractiveStory.ProfileID == "" && *layered.Effective.BackendPort == 18080 &&
+		layered.Effective.AgentApprovalMode == AgentApprovalAsk && layered.Effective.ShellEnvironmentShell == "/bin/zsh" &&
+		layered.Effective.NovaDir == normalizePath(home) && layered.Inherited.User.AgentModels.InteractiveStory.ProfileID != "user-model" &&
+		layered.Inherited.Workspace.AgentModels.InteractiveStory.ProfileID == "user-model", "layered scope mismatch: err=%v eff=%+v ws=%+v", err, layered.Effective, layered.Workspace)
+	ideManifest := layered.ResolvedAgentToolManifests[AgentKindIDE]
+	shellEntry := ideManifest[slices.IndexFunc(ideManifest, func(e ResolvedAgentToolCapability) bool { return e.Capability == AgentToolShell })]
+	delegEntry := ideManifest[slices.IndexFunc(ideManifest, func(e ResolvedAgentToolCapability) bool { return e.Capability == AgentToolDelegation })]
+	ideCtx := layered.ResolvedAgentContexts[AgentKindIDE]
+	check(t, !shellEntry.Allowed && shellEntry.Availability == AgentToolAvailabilityUnavailable && shellEntry.UnavailableReasonKey == agentToolUnavailableDisabledByPolicy &&
+		delegEntry.ToolDescriptors["await"].Execution == agenttool.ToolExecutionInteractiveWait &&
+		len(layered.ResolvedAgentToolManifests[AgentKindVersionSummary]) == 0 && len(layered.ResolvedAgentToolManifests[AgentKindToolAgent]) == 0 &&
+		ideCtx.CompactionThreshold == 0.50 && !ideCtx.ToolResultContextEnabled && ideCtx.CheckpointGuidance == "" && layered.ResolvedAgentContexts[AgentKindGeneral].CheckpointGuidance == defaultGuidance,
+		"manifests/contexts mismatch: shell=%#v ctx=%#v", shellEntry, layered.ResolvedAgentContexts)
+	prepWS := PrepareWorkspaceAgentSettingsForWrite(
+		Settings{OpenAIModel: "legacy-ws", AgentTools: AgentToolSettings{IDE: AgentToolOverride{AgentToolShell: true}}},
+		Settings{OpenAIModel: "ignored", AgentApprovalMode: AgentApprovalFullAccess, AgentTools: AgentToolSettings{IDE: AgentToolOverride{AgentToolShell: false}}},
+	)
+	check(t, prepWS.OpenAIModel == "legacy-ws" && prepWS.AgentApprovalMode == "" && !prepWS.AgentTools.IDE[AgentToolShell], "workspace prepare = %+v", prepWS)
+
+	_, err = PrepareUserSettingsForWrite(Settings{}, Settings{AllowLANAccess: new(true)})
+	check(t, err != nil, "enabled LAN without credentials accepted")
+	prep, err := PrepareUserSettingsForWrite(Settings{}, Settings{AllowLANAccess: new(true), RemoteAccessUsername: " reader ", RemoteAccessPassword: "secret"})
+	encoded, _ := json.Marshal(prep)
+	kept, keptErr := PrepareUserSettingsForWrite(prep, Settings{AllowLANAccess: new(true), RemoteAccessUsername: "reader"})
+	check(t, err == nil && prep.RemoteAccessUsername == "reader" && prep.RemoteAccessPassword == "" && prep.RemoteAccessPasswordSet && CheckRemoteAccessPassword(prep.RemoteAccessPasswordHash, "secret") &&
+		!strings.Contains(string(encoded), "remote_access_password_hash") && keptErr == nil && kept.RemoteAccessPasswordHash == prep.RemoteAccessPasswordHash && NormalizeAgentApprovalMode("unknown") == AgentApprovalAsk,
+		"remote access/approval mismatch: prep=%+v err=%v keptErr=%v", prep, err, keptErr)
+	rule := AgentApprovalRule{
+		ID: "r1", Scope: AgentApprovalRuleWorkspace, ProjectID: "p1", ToolName: "bash", Matcher: AgentApprovalMatcherShell,
+		MatcherVersion: AgentApprovalRuleMatcherVersion, MatchKey: `["go","test"]`, DisplayPattern: "go test",
+		ApprovedArgsHash: strings.Repeat("a", 64), ApprovedInput: "go test ./...", CreatedAt: time.Now(),
+	}
+	bad := rule
+	bad.ProjectID = ""
+	check(t, ValidateAgentApprovalRules([]AgentApprovalRule{rule}) == nil && ValidateAgentApprovalRules([]AgentApprovalRule{bad}) != nil, "approval rule validation mismatch")
+
+	casPath := filepath.Join(t.TempDir(), "cas.toml")
+	_ = WriteSettingsFile(casPath, Settings{ModelProfiles: []ModelProfileSettings{{ID: "default", EndpointID: "default", Model: "base"}}, Theme: "dark"})
+	snap, _ := revisionfile.Read(context.Background(), casPath)
+	errs, start := make([]error, 2), make(chan struct{})
+	var wg sync.WaitGroup
+	for i, model := range []string{"first", "second"} {
+		wg.Go(func() {
+			<-start
+			_, errs[i] = MutateSettingsFile(casPath, snap.Revision, func(cur Settings) (Settings, error) { cur.ModelProfiles[0].Model = model; return cur, nil })
 		})
 	}
-}
-
-func TestLoadWithWorkspaceLayersAndNormalizesAgentSubAgentParallelism(t *testing.T) {
-	tests := []struct {
-		name          string
-		user          int
-		workspace     int
-		wantUser      int
-		wantWorkspace int
-		wantEffective int
-	}{
-		{name: "workspace override", user: 2, workspace: 6, wantUser: 2, wantWorkspace: 6, wantEffective: 6},
-		{name: "zero uses default", user: 3, workspace: 0, wantUser: 3, wantWorkspace: DefaultAgentSubAgentParallelism, wantEffective: DefaultAgentSubAgentParallelism},
-		{name: "upper bound", user: 4, workspace: 100, wantUser: 4, wantWorkspace: MaxAgentSubAgentParallelism, wantEffective: MaxAgentSubAgentParallelism},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			novaDir := t.TempDir()
-			workspace := t.TempDir()
-			t.Setenv("NOVA_DIR", novaDir)
-			t.Setenv("DENOVA_DIR", "")
-			t.Setenv("OPENAI_API_KEY", "")
-			t.Setenv("OPENAI_MODEL", "")
-			if err := WriteSettingsFile(filepath.Join(novaDir, "config.toml"), Settings{AgentSubAgentParallelism: intPtr(test.user)}); err != nil {
-				t.Fatal(err)
-			}
-			if err := WriteSettingsFile(filepath.Join(workspace, ".nova", "config.toml"), Settings{AgentSubAgentParallelism: intPtr(test.workspace)}); err != nil {
-				t.Fatal(err)
-			}
-			cfg, layered, err := LoadWithWorkspace(workspace)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if layered.User.AgentSubAgentParallelism == nil || *layered.User.AgentSubAgentParallelism != test.wantUser ||
-				layered.Workspace.AgentSubAgentParallelism == nil || *layered.Workspace.AgentSubAgentParallelism != test.wantWorkspace ||
-				layered.Effective.AgentSubAgentParallelism == nil || *layered.Effective.AgentSubAgentParallelism != test.wantEffective ||
-				cfg.AgentSubAgentParallelism != test.wantEffective {
-				t.Fatalf("subagent parallelism cfg=%d user=%v workspace=%v effective=%v", cfg.AgentSubAgentParallelism,
-					layered.User.AgentSubAgentParallelism, layered.Workspace.AgentSubAgentParallelism, layered.Effective.AgentSubAgentParallelism)
-			}
+	close(start)
+	wg.Wait()
+	check(t, (errs[0] == nil) != (errs[1] == nil) && (errors.Is(errs[0], ErrSettingsRevisionConflict) || errors.Is(errs[1], ErrSettingsRevisionConflict)), "CAS results: %v", errs)
+	entered, release := make(chan struct{}), make(chan struct{})
+	wg.Go(func() {
+		_, errs[0] = MutateSettingsFile(casPath, "", func(cur Settings) (Settings, error) {
+			close(entered)
+			<-release
+			cur.ModelProfiles[0].Model = "serialized"
+			return cur, nil
 		})
+	})
+	<-entered
+	wg.Go(func() {
+		_, errs[1] = MutateSettingsFile(casPath, "", func(cur Settings) (Settings, error) { cur.Theme = "light"; return cur, nil })
+	})
+	close(release)
+	wg.Wait()
+	final, _ := ReadSettingsFile(casPath)
+	check(t, errs[0] == nil && errs[1] == nil && final.ModelProfiles[0].Model == "serialized" && final.Theme == "light", "serialized mutation: errs=%v final=%+v", errs, final)
+}
+
+func TestMergePatchAndDomainRoundTrips(t *testing.T) {
+	base := Settings{
+		OpenAIModel: "keep", Theme: "dark", ModelProfiles: []ModelProfileSettings{{ID: "a", Model: "a"}, {ID: "b", Model: "b"}},
+		AgentModels: AgentModelSettings{IDE: AgentModelOverride{ProfileID: "writer", ThinkingLevel: "medium"}},
+	}
+	next, err := ApplySettingsMergePatch(base, json.RawMessage(`{"theme":null,"model_profiles":[{"id":"only","model":"c"}],"agent_models":{"ide":{"thinking_level":"high"}}}`))
+	check(t, err == nil && next.OpenAIModel == "keep" && next.Theme == "" && len(next.ModelProfiles) == 1 && next.AgentModels.IDE.ProfileID == "writer" && next.AgentModels.IDE.ThinkingLevel == "high", "merge patch = %+v, %v", next, err)
+	for _, bad := range []string{
+		`{"agent_models":{"ide":{"thinking_lvel":"high"}}}`, `{"retired_setting":null}`,
+		fmt.Sprintf(`{"agent_context":{"ide":{"checkpoint_guidance":%q}}}`, strings.Repeat("界", MaxCheckpointGuidanceRunes+1)),
+		`{"web_access":{"search_provider":"unknown"}}`, `{"web_access":{"tavily":{"mode":"web"}}}`,
+	} {
+		_, err := ApplySettingsMergePatch(Settings{}, json.RawMessage(bad))
+		check(t, errors.Is(err, ErrInvalidSettingsPatch), "invalid patch accepted: %s (%v)", bad, err)
+	}
+	for _, wsBad := range []string{`{"theme":"light"}`, `{"web_access":{"search_provider":"deepseek"}}`, `{"speech":{"api_key":"k"}}`, `{"decision":{"enabled":true}}`, `{"agent_quick_prompts":{"writing":[]}}`} {
+		check(t, errors.Is(ValidateWorkspaceSettingsPatch(json.RawMessage(wsBad)), ErrInvalidSettingsPatch), "workspace accepted user-only patch: %s", wsBad)
+	}
+
+	patched, err := ApplySettingsMergePatch(Settings{Market: MarketSettings{RegistryURL: "https://example.com/index.json"}}, json.RawMessage(`{
+		"market":{"github_token":"tok"},
+		"web_access":{"search_provider":"deepseek","search_fallback":"none","deepseek":{"api_key":" ds "},"perplexity":{"api_key":"px","mode":"fast"},"tavily":{}},
+		"speech":{"endpoint":"http://localhost:8000/v1/audio/speech","api_key":"sk","model":"m","voice":"v"},
+		"decision":{"enabled":true,"default_profile_id":"p1","endpoints":[{"id":"e1","endpoint":"http://localhost/dec","api_key":"dk"}],"profiles":[{"id":"p1","endpoint_id":"e1","model":"dm"}]},
+		"game_creation_defaults":{"narrative_style_id":"","event_package_ids":[],"default_background":{"mode":"none"}},
+		"agent_quick_prompts":{"writing":[{"id":"next","name":"Next","prompt":"Go","behavior":" ","enabled":true}]},
+		"agent_quick_prompts_in_commands":true
+	}`))
+	raw, mErr := toml.Marshal(patched)
+	var restored Settings
+	check(t, err == nil && mErr == nil && toml.Unmarshal(raw, &restored) == nil && reflect.DeepEqual(restored.GameCreationDefaults, patched.GameCreationDefaults) &&
+		restored.Speech != nil && *restored.Speech == *patched.Speech && restored.Decision.Configured() && *restored.AgentQuickPromptsInCommands, "domain TOML roundtrip: err=%v mErr=%v %+v", err, mErr, restored)
+	webCfg := ResolveWebAccessSettings(Merge(DefaultSettings(), restored).WebAccess)
+	check(t, webCfg.SearchProvider == "deepseek" && webCfg.DeepSeek.APIKey == "ds" && webCfg.Perplexity.Mode == "fast" && reflect.DeepEqual(ResolveWebAccessConfig(webCfg), webCfg), "web access = %+v", webCfg)
+	_, err = PrepareUserSettingsForWrite(Settings{}, restored)
+	check(t, err != nil, "user settings accepted project-owned game_creation_defaults")
+	restored.GameCreationDefaults = nil
+	prep, err := PrepareUserSettingsForWrite(Settings{}, restored)
+	path := filepath.Join(t.TempDir(), "domain.toml")
+	_ = WriteSettingsFile(path, Settings{AgentQuickPrompts: AgentQuickPromptRegistry{"writing": {}}})
+	got, _ := ReadSettingsFile(path)
+	check(t, err == nil && prep.AgentQuickPrompts["writing"][0].Behavior == "fill" && got.AgentQuickPrompts["writing"] != nil && len(got.AgentQuickPrompts["writing"]) == 0, "quick prompts: prep=%+v err=%v got=%#v", prep.AgentQuickPrompts, err, got.AgentQuickPrompts)
+	for _, mutate := range []func(*DecisionSettings){
+		func(d *DecisionSettings) { d.Enabled = false }, func(d *DecisionSettings) { d.DefaultProfileID = "missing" },
+		func(d *DecisionSettings) { d.Profiles[0].Enabled = new(false) }, func(d *DecisionSettings) { d.Endpoints[0].Enabled = new(false) },
+		func(d *DecisionSettings) { d.Endpoints[0].Endpoint = "file:///tmp/x" }, func(d *DecisionSettings) { d.Endpoints[0].Endpoint = "https://u:p@example.com/d" },
+	} {
+		d := &DecisionSettings{
+			Enabled: true, DefaultProfileID: "p1",
+			Endpoints: []DecisionEndpointSettings{{ID: "e1", Endpoint: "https://a.example/d", APIKey: "k"}},
+			Profiles:  []DecisionProfileSettings{{ID: "p1", EndpointID: "e1", Model: "m"}},
+		}
+		mutate(d)
+		check(t, !d.Configured(), "unavailable decision config unexpectedly resolved")
 	}
 }
 
-func TestLoadWithWorkspaceDefaultsLLMInputLogDisabled(t *testing.T) {
-	novaDir := t.TempDir()
-	ws := t.TempDir()
-	t.Setenv("NOVA_DIR", novaDir)
-
-	cfg, layered, err := LoadWithWorkspace(ws)
-	if err != nil {
-		t.Fatal(err)
+func TestSelectLANAddressCandidatesPrefersRouteAndSkipsVirtualInterfaces(t *testing.T) {
+	candidates := []lanAddressCandidate{
+		{name: "docker0", ip: net.ParseIP("172.17.0.1")},
+		{name: "vEthernet (WSL)", ip: net.ParseIP("172.24.16.1")},
+		{name: "utun4", ip: net.ParseIP("10.8.0.2"), pointToPoint: true},
+		{name: "bridge100", ip: net.ParseIP("10.211.55.2")},
+		{name: "en0", ip: net.ParseIP("192.168.1.50")},
+		{name: "en1", ip: net.ParseIP("10.0.1.20")},
 	}
-	if cfg.LLMInputLogEnabled {
-		t.Fatalf("llm input log should default to disabled")
-	}
-	if layered.Effective.LLMInputLogEnabled == nil || *layered.Effective.LLMInputLogEnabled {
-		t.Fatalf("effective llm input log should default to false: %#v", layered.Effective.LLMInputLogEnabled)
-	}
-}
-
-func TestLoadWithWorkspaceReadsUserLLMInputLogSetting(t *testing.T) {
-	novaDir := t.TempDir()
-	ws := t.TempDir()
-	t.Setenv("NOVA_DIR", novaDir)
-	enabled := true
-
-	if err := WriteSettingsFile(filepath.Join(novaDir, "config.toml"),
-		Settings{LLMInputLogEnabled: &enabled}); err != nil {
-		t.Fatal(err)
-	}
-
-	cfg, layered, err := LoadWithWorkspace(ws)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !cfg.LLMInputLogEnabled {
-		t.Fatalf("llm input log should read user setting")
-	}
-	if layered.Effective.LLMInputLogEnabled == nil || !*layered.Effective.LLMInputLogEnabled {
-		t.Fatalf("effective llm input log should be true")
-	}
-}
-
-func TestLoadWithWorkspaceUsesGlobalConfigNovaDir(t *testing.T) {
-	root := t.TempDir()
-	t.Chdir(root)
-	novaDir := filepath.Join(root, "global-nova")
-	ws := t.TempDir()
-	t.Setenv("NOVA_DIR", "")
-	t.Setenv("OPENAI_API_KEY", "")
-	t.Setenv("OPENAI_MODEL", "")
-
-	if err := os.WriteFile(filepath.Join(root, "config.toml"), []byte("nova_dir = \"./global-nova\"\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := WriteSettingsFile(filepath.Join(novaDir, "config.toml"), Settings{OpenAIModel: "user-model"}); err != nil {
-		t.Fatal(err)
-	}
-
-	cfg, layered, err := LoadWithWorkspace(ws)
-	if err != nil {
-		t.Fatal(err)
-	}
-	wantNovaDir := normalizePath("./global-nova")
-	if cfg.NovaDir != wantNovaDir {
-		t.Fatalf("global nova_dir should locate user config: want=%s got=%s", wantNovaDir, cfg.NovaDir)
-	}
-	if len(layered.User.ModelProfiles) != 1 || layered.User.ModelProfiles[0].Model != "user-model" {
-		t.Fatalf("user config should be loaded from global nova_dir")
-	}
-}
-
-func TestLoadWithWorkspaceUsesGlobalConfigAsBaseLayer(t *testing.T) {
-	root := t.TempDir()
-	t.Chdir(root)
-	ws := t.TempDir()
-	t.Setenv("NOVA_DIR", "")
-	t.Setenv("OPENAI_API_KEY", "")
-	t.Setenv("OPENAI_MODEL", "")
-
-	if err := os.WriteFile(filepath.Join(root, "config.toml"), []byte("openai_model = \"global-model\"\nskills_dir = \"./global-skills\"\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	cfg, layered, err := LoadWithWorkspace(ws)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cfg.OpenAIModel != "global-model" {
-		t.Fatalf("global config should be effective when user/workspace unset: %s", cfg.OpenAIModel)
-	}
-	if len(layered.Global.ModelProfiles) != 1 || layered.Global.ModelProfiles[0].Model != "global-model" {
-		t.Fatalf("global layer should expose the migrated model profile: %#v", layered.Global.ModelProfiles)
-	}
-}
-
-func TestApplyModelEnvironmentOverridesSharedDefaultEndpoint(t *testing.T) {
-	t.Setenv("OPENAI_API_KEY", "env-key")
-	t.Setenv("OPENAI_BASE_URL", "https://env.example/v1")
-	t.Setenv("OPENAI_MODEL", "env-model")
-	cfg := &Config{
-		ModelEndpoints: []ModelEndpointSettings{{ID: DefaultModelEndpointID, Provider: "openai", APIKey: "file-key", BaseURL: "https://file.example/v1"}},
-		ModelProfiles:  []ModelProfileSettings{{ID: DefaultModelEndpointID, EndpointID: DefaultModelEndpointID, Model: "file-model"}},
-	}
-
-	ApplyModelEnvironment(cfg)
-	resolved := ResolveAgentModel(cfg, AgentKindIDE)
-	if resolved.APIKey != "env-key" || resolved.BaseURL != "https://env.example/v1" || resolved.Model != "env-model" {
-		t.Fatalf("environment model = %#v", resolved)
-	}
-}
-
-func TestLoadWithWorkspaceAllowsGlobalUnlimitedAgentIdleTimeout(t *testing.T) {
-	root := t.TempDir()
-	t.Chdir(root)
-	ws := t.TempDir()
-	t.Setenv("NOVA_DIR", "")
-	t.Setenv("OPENAI_API_KEY", "")
-	t.Setenv("OPENAI_MODEL", "")
-
-	if err := os.WriteFile(filepath.Join(root, "config.toml"), []byte("agent_idle_timeout_seconds = 0\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	cfg, layered, err := LoadWithWorkspace(ws)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cfg.AgentIdleTimeoutSeconds != 0 {
-		t.Fatalf("global agent idle timeout should allow explicit 0, got %d", cfg.AgentIdleTimeoutSeconds)
-	}
-	if layered.Global.AgentIdleTimeoutSeconds == nil || *layered.Global.AgentIdleTimeoutSeconds != 0 {
-		t.Fatalf("global layer should preserve explicit 0")
-	}
-}
-
-func TestLoadWithWorkspaceMapsGlobalZeroToolResultLimitToDefault(t *testing.T) {
-	root := t.TempDir()
-	t.Chdir(root)
-	ws := t.TempDir()
-	t.Setenv("NOVA_DIR", "")
-	t.Setenv("OPENAI_API_KEY", "")
-	t.Setenv("OPENAI_MODEL", "")
-
-	if err := os.WriteFile(filepath.Join(root, "config.toml"), []byte("agent_tool_result_limit_kb = 0\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	cfg, layered, err := LoadWithWorkspace(ws)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cfg.AgentToolResultLimitKB != DefaultAgentToolResultLimitKB {
-		t.Fatalf("global agent tool result limit should map 0 to the default, got %d", cfg.AgentToolResultLimitKB)
-	}
-	if layered.Global.AgentToolResultLimitKB == nil || *layered.Global.AgentToolResultLimitKB != DefaultAgentToolResultLimitKB {
-		t.Fatalf("global layer should expose the default")
-	}
-}
-
-func TestLoadWithWorkspaceUsesConfiguredStartupPorts(t *testing.T) {
-	root := t.TempDir()
-	t.Chdir(root)
-	ws := t.TempDir()
-	t.Setenv("NOVA_DIR", "")
-	t.Setenv("NOVA_BACKEND_PORT", "")
-
-	if err := os.WriteFile(filepath.Join(root, "config.toml"), []byte("backend_port = 18080\nfrontend_port = 15173\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	cfg, layered, err := LoadWithWorkspace(ws)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cfg.BackendPort != 18080 {
-		t.Fatalf("global backend_port should be effective: %d", cfg.BackendPort)
-	}
-	if layered.Effective.BackendPort == nil || *layered.Effective.BackendPort != 18080 {
-		t.Fatalf("effective backend_port should be exposed")
-	}
-	if cfg.FrontendPort != 15173 {
-		t.Fatalf("global frontend_port should be effective: %d", cfg.FrontendPort)
-	}
-	if layered.Effective.FrontendPort == nil || *layered.Effective.FrontendPort != 15173 {
-		t.Fatalf("effective frontend_port should be exposed")
-	}
-}
-
-func TestLoadStartupPortEnvOverridesConfig(t *testing.T) {
-	root := t.TempDir()
-	t.Chdir(root)
-	t.Setenv("NOVA_DIR", "")
-	t.Setenv("NOVA_BACKEND_PORT", "19090")
-	t.Setenv("NOVA_FRONTEND_PORT", "16173")
-
-	if err := os.WriteFile(filepath.Join(root, "config.toml"), []byte("backend_port = 18080\nfrontend_port = 15173\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	cfg := Load()
-	if cfg.BackendPort != 19090 {
-		t.Fatalf("NOVA_BACKEND_PORT should override config: %d", cfg.BackendPort)
-	}
-	if cfg.FrontendPort != 16173 {
-		t.Fatalf("NOVA_FRONTEND_PORT should override config: %d", cfg.FrontendPort)
-	}
-}
-
-func TestLoadStartupDenovaPortEnvOverridesLegacy(t *testing.T) {
-	root := t.TempDir()
-	t.Chdir(root)
-	t.Setenv("NOVA_DIR", "")
-	t.Setenv("DENOVA_BACKEND_PORT", "19090")
-	t.Setenv("NOVA_BACKEND_PORT", "18080")
-	t.Setenv("DENOVA_FRONTEND_PORT", "16173")
-	t.Setenv("NOVA_FRONTEND_PORT", "15173")
-
-	cfg := Load()
-	if cfg.BackendPort != 19090 {
-		t.Fatalf("DENOVA_BACKEND_PORT should override NOVA_BACKEND_PORT: %d", cfg.BackendPort)
-	}
-	if cfg.FrontendPort != 16173 {
-		t.Fatalf("DENOVA_FRONTEND_PORT should override NOVA_FRONTEND_PORT: %d", cfg.FrontendPort)
-	}
-}
-
-func TestLoadAgentIdleTimeoutEnvAllowsZero(t *testing.T) {
-	t.Chdir(t.TempDir())
-	t.Setenv("NOVA_DIR", "")
-	t.Setenv("OPENAI_API_KEY", "")
-	t.Setenv("OPENAI_MODEL", "")
-	t.Setenv("NOVA_AGENT_IDLE_TIMEOUT_SECONDS", "0")
-
-	cfg := Load()
-	if cfg.AgentIdleTimeoutSeconds != 0 {
-		t.Fatalf("NOVA_AGENT_IDLE_TIMEOUT_SECONDS=0 should disable idle timeout, got %d", cfg.AgentIdleTimeoutSeconds)
-	}
+	// Skips Docker/WSL/VPN/bridge virtual adapters and picks physical LAN.
+	check(t, selectLANAddressCandidates(nil, candidates) == "192.168.1.50", "got %s", selectLANAddressCandidates(nil, candidates))
+	// Respects default-route physical interface over subnet tie-break.
+	check(t, selectLANAddressCandidates(net.ParseIP("10.0.1.20"), candidates) == "10.0.1.20", "got %s", selectLANAddressCandidates(net.ParseIP("10.0.1.20"), candidates))
+	// Ignores Clash/Surge TUN fake-IP (198.18.x.x) or P2P VPN default routes in favor of physical LAN.
+	check(t, selectLANAddressCandidates(net.ParseIP("198.18.0.1"), candidates) == "192.168.1.50", "fake-ip override got %s", selectLANAddressCandidates(net.ParseIP("198.18.0.1"), candidates))
+	check(t, selectLANAddressCandidates(net.ParseIP("10.8.0.2"), candidates) == "192.168.1.50", "vpn override got %s", selectLANAddressCandidates(net.ParseIP("10.8.0.2"), candidates))
+	// Falls back cleanly when only virtual interfaces exist.
+	onlyVirtual := []lanAddressCandidate{{name: "tailscale0", ip: net.ParseIP("100.64.0.5"), pointToPoint: true}}
+	check(t, selectLANAddressCandidates(nil, onlyVirtual) == "100.64.0.5", "virtual fallback got %s", selectLANAddressCandidates(nil, onlyVirtual))
 }

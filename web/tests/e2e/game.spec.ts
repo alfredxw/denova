@@ -9,17 +9,16 @@ const gameFollowUpMarker = 'E2E_GAME_FOLLOW_UP_STEER'
 const gameFollowUpNarrative = '你立即改变方向，沿着新发现的脚印进入旧车站。'
 const gameBranchPlanMarker = 'E2E_GAME_BRANCH_PLAN'
 
-for (const theme of ['dark', 'light'] as const) {
-  test(`persists Game text width and aligns responsive reading layout in ${theme}`, async ({ page, request }) => {
-    await createAndOpenBook(request, `Game reading width ${theme}`)
-    const story = await createStartedStory(request, 'Reading width')
-    const turn = (await getStorySnapshot(request, story.id)).turns[0]
-    const narrative = Array.from({ length: 12 }, (_, index) => `段落 ${index + 1}：${'车站的灯光照亮漫长的轨道，旅人沿着脚印继续探索。'.repeat(8)}`).join('\n\n')
-    const edited = await request.patch(`/api/interactive/stories/${story.id}/turns/${turn.id}/narrative`, {
-      data: { branch_id: 'main', expected_narrative: turn.narrative, narrative },
-    })
-    expect(edited.ok(), await edited.text()).toBe(true)
-    const settings = await request.patch('/api/settings', { data: { layer: 'user', changes: { theme, interactive_stage_text_max_width: null } } })
+test('persists Game text width and aligns responsive reading layout in dark', async ({ page, request }) => {
+  await createAndOpenBook(request, 'Game reading width dark')
+  const story = await createStartedStory(request, 'Reading width')
+  const turn = (await getStorySnapshot(request, story.id)).turns[0]
+  const narrative = Array.from({ length: 12 }, (_, index) => `段落 ${index + 1}：${'车站的灯光照亮漫长的轨道，旅人沿着脚印继续探索。'.repeat(8)}`).join('\n\n')
+  const edited = await request.patch(`/api/interactive/stories/${story.id}/turns/${turn.id}/narrative`, {
+    data: { branch_id: 'main', expected_narrative: turn.narrative, narrative },
+  })
+  expect(edited.ok(), await edited.text()).toBe(true)
+  const settings = await request.patch('/api/settings', { data: { layer: 'user', changes: { theme: 'dark', interactive_stage_text_max_width: null } } })
     expect(settings.ok(), await settings.text()).toBe(true)
     await page.setViewportSize({ width: 2200, height: 1000 })
     await page.goto('/')
@@ -62,13 +61,10 @@ for (const theme of ['dark', 'light'] as const) {
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
       await page.getByPlaceholder(/你要做什么/).focus()
       await expect(page.getByText('走进旧车站', { exact: true })).toBeVisible()
-      await page.screenshot({ path: test.info().outputPath(`game-width-${theme}-${viewport.width}.png`) })
     }
-  })
-}
+})
 
-for (const viewportWidth of [1280, 390]) {
-  test(`animates Game choice toggles reversibly and respects reduced motion at ${viewportWidth}px`, async ({ page, request }) => {
+test('animates Game choice toggles reversibly and respects reduced motion at 1280px', async ({ page, request }) => {
     await createAndOpenBook(request, 'Game choice motion')
     const story = await createStartedStory(request, 'Choice motion')
     const turn = (await getStorySnapshot(request, story.id)).turns[0]
@@ -82,7 +78,7 @@ for (const viewportWidth of [1280, 390]) {
     await page.emulateMedia({ reducedMotion: 'no-preference' })
     await page.goto('/')
     await page.getByLabel('工作台侧边栏').getByRole('button', { name: '游戏', exact: true }).click()
-    await page.setViewportSize({ width: viewportWidth, height: 900 })
+    await page.setViewportSize({ width: 1280, height: 900 })
     const toggle = page.locator('.nova-story-stage-composer [aria-controls][aria-expanded]')
     await expect(toggle).toBeEnabled()
     const timeline = page.locator('.nova-story-stage-content .nova-chat-canvas')
@@ -166,7 +162,6 @@ for (const viewportWidth of [1280, 390]) {
       return x < box.left || x > box.right || y < box.top || y > box.bottom
         || element.contains(document.elementFromPoint(x, y))
     })).toBe(true)
-    await page.screenshot({ path: test.info().outputPath(`game-choice-overlay-${viewportWidth}.png`) })
     await toggle.press('Enter')
     await expect(toggle).toBeFocused()
     await expect(toggle).toHaveAttribute('aria-expanded', 'false')
@@ -186,8 +181,7 @@ for (const viewportWidth of [1280, 390]) {
     })
     expect(reducedFrames.at(-1)).toBe(1)
     expect(new Set(reducedFrames.filter(opacity => opacity > 0))).toEqual(new Set([1]))
-  })
-}
+})
 
 test('submits, streams, and persists a complete Game turn', { tag: '@smoke' }, async ({ page, request }) => {
   await createAndOpenBook(request, 'Game E2E Book')

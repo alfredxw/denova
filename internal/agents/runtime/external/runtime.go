@@ -2,52 +2,49 @@ package external
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
+	"time"
 
 	"denova/config"
+	agentcompaction "denova/internal/agents/context/compaction"
+	agentrun "denova/internal/agents/run"
+	externaljournal "denova/internal/agents/runtime/external/journal"
+	"denova/internal/agents/session"
 
+	agentevent "github.com/alfredxw/denova/agent/lifecycle/event"
 	agentschema "github.com/alfredxw/denova/agent/schema"
 )
 
-// ErrSessionUnavailable is valid only before a provider admits new work.
-// Reconstruction must never retry a possibly executed tool effect.
-var ErrSessionUnavailable = errors.New("runtime session cache is unavailable")
-
-// Application controls preserve pending questions, drafts and tool receipts.
-var ErrSuspended = errors.New("external execution suspended")
-var ErrSteered = errors.New("external execution redirected")
-
-// Runtime owns disposable provider sessions at the Denova application boundary.
-// It neither constructs nor runs a Native Agent. The product controller owns
-// admission, tools, controls and canonical acceptance through Host.
-type Runtime struct {
-	Selection     config.RuntimeSelection
-	Acquire       func(context.Context) (Adapter, func(), error)
-	CacheRoot     string
-	ConnectionKey string
-}
-
-// SessionRequest binds a provider cache to an exact canonical product boundary.
-// Key contains stable Project and product Session/branch identity, never paths.
-// Boundary is the existing journal source cursor or Game branch head/version.
-// Input.History is needed only on a cache miss; Input.Text is the new input.
-type SessionRequest struct {
-	Key      string
-	Boundary string
-	Input    Input
-	// Prepare bounds and projects only the input actually sent to the provider.
-	// History is empty on an aligned resume; source summaries run on cache misses.
-	Prepare func(context.Context, Input, Adapter) (Input, error)
-}
+var (
+	ErrSessionUnavailable = errors.New("runtime session cache is unavailable")
+	ErrSuspended          = errors.New("external execution suspended")
+	ErrSteered            = errors.New("external execution redirected")
+)
 
 const runtimeCacheVersion uint16 = 2
+
+// Runtime owns disposable provider session bindings at the application boundary.
+type Runtime struct {
+	Selection                config.RuntimeSelection
+	Acquire                  func(context.Context) (Adapter, func(), error)
+	CacheRoot, ConnectionKey string
+}
+
+type SessionRequest struct {
+	Key, Boundary string
+	Input         Input
+	Prepare       func(context.Context, Input, Adapter) (Input, error)
+}
 
 type runtimeCache struct {
 	Version         uint16                  `json:"version"`
@@ -62,54 +59,52 @@ type SessionResult struct {
 	Session *RuntimeSession
 }
 
-// RuntimeSession owns a provider lease through canonical commit and optional
-// read-only Goal evaluation. Accept is called only after the product commits;
-// every other exit leaves the cache invalid for safe reconstruction.
+// RuntimeSession owns a provider lease through canonical commit and optional Goal evaluation.
 type RuntimeSession struct {
-	EvaluationUsage func(context.Context, *agentschema.TokenUsage) error
-	adapter         Adapter
-	release         func()
-	once            sync.Once
-	input           Input
-	cache           runtimeCache
-	file            string
-	leaseFile       string
-	leased          bool
-	stashed         []byte
-	accepted        bool
-	prepareInput    func(context.Context, Input, Adapter) (Input, error)
-	rebuildAllowed  bool
+	EvaluationUsage  func(context.Context, *agentschema.TokenUsage) error
+	adapter          Adapter
+	release          func()
+	once             sync.Once
+	input            Input
+	cache            runtimeCache
+	file, leaseFile  string
+	leased, accepted bool
+	stashed          []byte
+	prepareInput     func(context.Context, Input, Adapter) (Input, error)
+	rebuildAllowed   bool
 }
 
-func (runtime *Runtime) cacheDir(sessionKey string) (string, error) {
-	root := runtime.CacheRoot
-	if root == "" {
-		var err error
-		root, err = os.UserCacheDir()
-		if err != nil {
-			return "", err
-		}
-		root = filepath.Join(root, "denova", "runtime-sessions")
-	}
-	key, err := json.Marshal(struct {
-		Key        string
-		Selection  config.RuntimeSelection
-		Connection string
-	}{sessionKey, runtime.Selection, runtime.ConnectionKey})
+func hashJSON(v any) (string, error) {
+	body, err := json.Marshal(v)
 	if err != nil {
 		return "", err
 	}
-	digest := sha256.Sum256(key)
-	return filepath.Join(root, hex.EncodeToString(digest[:])), nil
+	d := sha256.Sum256(body)
+	return hex.EncodeToString(d[:]), nil
 }
 
-// Invalidate removes any stored provider cache binding and stale lease file for
-// sessionKey so the next attempt reconstructs from canonical product history.
-func (runtime *Runtime) Invalidate(sessionKey string) error {
-	if runtime == nil || sessionKey == "" {
+func (rt *Runtime) cacheDir(sessionKey string) (string, error) {
+	root := rt.CacheRoot
+	if root == "" {
+		dir, err := os.UserCacheDir()
+		if err != nil {
+			return "", err
+		}
+		root = filepath.Join(dir, "denova", "runtime-sessions")
+	}
+	digest, err := hashJSON(struct {
+		Key        string
+		Selection  config.RuntimeSelection
+		Connection string
+	}{sessionKey, rt.Selection, rt.ConnectionKey})
+	return filepath.Join(root, digest), err
+}
+
+func (rt *Runtime) Invalidate(sessionKey string) error {
+	if rt == nil || sessionKey == "" {
 		return nil
 	}
-	dir, err := runtime.cacheDir(sessionKey)
+	dir, err := rt.cacheDir(sessionKey)
 	if err != nil {
 		return err
 	}
@@ -122,114 +117,92 @@ func (runtime *Runtime) Invalidate(sessionKey string) error {
 	return removeErr
 }
 
-func (runtime *Runtime) prepare(ctx context.Context, request SessionRequest) (*RuntimeSession, error) {
-	if runtime.Acquire == nil || request.Key == "" {
+func (rt *Runtime) prepare(ctx context.Context, req SessionRequest) (*RuntimeSession, error) {
+	if rt.Acquire == nil || req.Key == "" {
 		return nil, errors.New("runtime requires a connection source and product identity")
 	}
-	dir, err := runtime.cacheDir(request.Key)
+	dir, err := rt.cacheDir(req.Key)
 	if err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(dir, 0700); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
-	prefix, err := json.Marshal(struct {
+	prefixKey, err := hashJSON(struct {
 		Instructions  string
 		Tools         []Tool
 		PolicyVersion int
 		Roots         [3]string
-	}{request.Input.NativeInstructions(), request.Input.Tools, 2, [3]string{request.Input.Workspace, request.Input.StoreRoot, request.Input.DataRoot}})
+	}{req.Input.NativeInstructions(), req.Input.Tools, 2, [3]string{req.Input.Workspace, req.Input.StoreRoot, req.Input.DataRoot}})
 	if err != nil {
 		return nil, err
 	}
-	prefixHash := sha256.Sum256(prefix)
-	lease := &RuntimeSession{file: filepath.Join(dir, "binding.json"), input: request.Input, prepareInput: request.Prepare, rebuildAllowed: true,
-		cache: runtimeCache{Version: runtimeCacheVersion, Boundary: request.Boundary, PrefixKey: hex.EncodeToString(prefixHash[:])}}
-	lease.leaseFile = lease.file + ".lease"
-	lease.input.Selection, lease.input.Directory = runtime.Selection, dir
-	data, readErr := os.ReadFile(lease.file)
-	if readErr == nil {
-		// Lease the binding instead of deleting it: exactly one attempt owns the
-		// provider conversation, and Close restores the acknowledged binding when
-		// the attempt never commits. Deleting here made one failure drop reuse for
-		// good, which forced a full source rebuild on every later turn.
+	file := filepath.Join(dir, "binding.json")
+	lease := &RuntimeSession{
+		file: file, leaseFile: file + ".lease", input: req.Input, prepareInput: req.Prepare, rebuildAllowed: true,
+		cache: runtimeCache{Version: runtimeCacheVersion, Boundary: req.Boundary, PrefixKey: prefixKey},
+	}
+	lease.input.Selection, lease.input.Directory = rt.Selection, dir
+	if data, readErr := os.ReadFile(lease.file); readErr == nil {
 		if err := os.Rename(lease.file, lease.leaseFile); err != nil {
 			return nil, err
 		}
 		lease.leased = true
-		var cached runtimeCache
-		if json.Unmarshal(data, &cached) == nil && cached.Version == runtimeCacheVersion &&
-			cached.Boundary == request.Boundary && cached.PrefixKey == lease.cache.PrefixKey {
-			lease.input.SessionID, lease.input.CumulativeUsage = cached.SessionID, cached.CumulativeUsage
-			lease.stashed = data
+		if cached, err := DecodeJSON[runtimeCache](data); err == nil && cached.Version == runtimeCacheVersion && cached.Boundary == req.Boundary && cached.PrefixKey == prefixKey {
+			lease.input.SessionID, lease.input.CumulativeUsage, lease.stashed = cached.SessionID, cached.CumulativeUsage, data
 		}
 	} else if !errors.Is(readErr, os.ErrNotExist) {
 		return nil, readErr
 	}
-	lease.adapter, lease.release, err = runtime.Acquire(ctx)
-	if err != nil {
+	if lease.adapter, lease.release, err = rt.Acquire(ctx); err != nil {
 		_ = lease.Close()
 		return nil, err
 	}
 	return lease, nil
 }
 
-func (runtime *Runtime) Run(ctx context.Context, request SessionRequest, host Host) (SessionResult, error) {
-	lease, err := runtime.prepare(ctx, request)
+func (rt *Runtime) Run(ctx context.Context, req SessionRequest, host Host) (SessionResult, error) {
+	lease, err := rt.prepare(ctx, req)
 	if err != nil {
 		return SessionResult{}, err
 	}
-	result, err := lease.run(ctx, host)
-	return SessionResult{Result: result, Session: lease}, err
+	res, err := lease.run(ctx, host)
+	return SessionResult{Result: res, Session: lease}, err
 }
 
 func (lease *RuntimeSession) run(ctx context.Context, host Host) (Result, error) {
+	attempt := func(input Input) (Result, error) {
+		if lease.prepareInput != nil {
+			var err error
+			if input, err = lease.prepareInput(ctx, input, lease.adapter); err != nil {
+				return Result{}, err
+			}
+		}
+		return lease.adapter.Run(ctx, input, host)
+	}
 	input := lease.input
 	if input.SessionID != "" {
 		input.History = nil
 	}
-	// An empty resume id with canonical history present is the signature of a
-	// conversation rebuilt on every attempt instead of continued.
 	slog.InfoContext(ctx, "[external-runtime] provider session", "resume", input.SessionID, "history", len(input.History))
-	var err error
-	if lease.prepareInput != nil {
-		input, err = lease.prepareInput(ctx, input, lease.adapter)
-		if err != nil {
-			return Result{}, err
-		}
-	}
-	result, err := lease.adapter.Run(ctx, input, host)
+	result, err := attempt(input)
 	if errors.Is(err, ErrSessionUnavailable) && input.SessionID != "" && lease.rebuildAllowed {
 		slog.InfoContext(ctx, "Rebuilding runtime cache from canonical conversation")
 		input = lease.input
 		input.SessionID, input.CumulativeUsage = "", nil
-		if lease.prepareInput != nil {
-			input, err = lease.prepareInput(ctx, input, lease.adapter)
-			if err != nil {
-				return Result{}, err
-			}
-		}
-		result, err = lease.adapter.Run(ctx, input, host)
+		result, err = attempt(input)
 	}
-	// A product may deliberately interrupt a settled turn after its terminal
-	// tool commits (Game). Keep that handle available; only the product's later
-	// Accept call can bind it to canonical history. Cancellation alone never
-	// makes an unconfirmed provider continuation reusable.
 	if err == nil || result.Settled {
 		lease.input.SessionID, lease.cache.SessionID = result.SessionID, result.SessionID
 		lease.input.CumulativeUsage, lease.cache.CumulativeUsage = result.CumulativeUsage, result.CumulativeUsage
 		if result.Plan != nil {
 			lease.input.Plan = result.Plan.Items
 		}
-		lease.input.History = nil
-		lease.rebuildAllowed = false
+		lease.input.History, lease.rebuildAllowed = nil, false
 	}
 	return result, err
 }
 
-// Continue keeps the same provider session for Game validation or appended input.
-// The caller supplies the next tool set explicitly, including none after final
-// structured submission. History cannot be replayed into an aligned session.
 func (lease *RuntimeSession) Continue(ctx context.Context, input Input, host Host) (Result, error) {
 	lease.input.Text, lease.input.Attachments, lease.input.Tools = input.Text, input.Attachments, input.Tools
 	return lease.run(ctx, host)
@@ -260,9 +233,6 @@ func (lease *RuntimeSession) Close() error {
 			lease.release()
 		}
 		if !lease.accepted && len(lease.stashed) > 0 {
-			// The attempt never committed: restore the last acknowledged binding so
-			// provider reuse survives a single failure. A newer binding written by a
-			// concurrent attempt always wins.
 			if _, err := os.Stat(lease.file); errors.Is(err, os.ErrNotExist) {
 				_ = writeFileAtomic(lease.file, lease.stashed)
 			}
@@ -274,31 +244,25 @@ func (lease *RuntimeSession) Close() error {
 	return nil
 }
 
-// writeFileAtomic replaces path through a unique sibling temporary file so a
-// crash or concurrent writer never corrupts an in-flight binding.
-func writeFileAtomic(path string, body []byte) error {
-	file, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.tmp")
+func writeFileAtomic(path string, body []byte) (err error) {
+	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.tmp")
 	if err != nil {
 		return err
 	}
-	temporary := file.Name()
-	cleanup := func() {
-		_ = file.Close()
-		_ = os.Remove(temporary)
-	}
-	if _, err := file.Write(body); err != nil {
-		cleanup()
+	tmp := f.Name()
+	defer func() {
+		if err != nil {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if _, err = f.Write(body); err != nil {
+		_ = f.Close()
 		return err
 	}
-	if err := file.Close(); err != nil {
-		_ = os.Remove(temporary)
+	if err = f.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(temporary, path); err != nil {
-		_ = os.Remove(temporary)
-		return err
-	}
-	return nil
+	return os.Rename(tmp, path)
 }
 
 func (lease *RuntimeSession) Evaluate(ctx context.Context, prompt string) (Result, error) {
@@ -307,21 +271,201 @@ func (lease *RuntimeSession) Evaluate(ctx context.Context, prompt string) (Resul
 	}
 	input := lease.input
 	input.Mode, input.Text, input.Tools, input.History, input.Attachments = OperationEvaluate, prompt, nil, nil, nil
-	result, err := lease.adapter.Run(ctx, input, maintenanceHost{})
-	if lease.EvaluationUsage != nil && result.Usage != nil {
-		err = errors.Join(err, lease.EvaluationUsage(context.WithoutCancel(ctx), result.Usage))
+	res, err := lease.adapter.Run(ctx, input, MaintenanceHost{})
+	if lease.EvaluationUsage != nil && res.Usage != nil {
+		err = errors.Join(err, lease.EvaluationUsage(context.WithoutCancel(ctx), res.Usage))
 	}
-	return result, err
+	return res, err
 }
 
-func (runtime *Runtime) Compact(ctx context.Context, request SessionRequest, host Host) (Result, error) {
-	request.Input.Mode = OperationCompact
-	result, err := runtime.Run(ctx, request, host)
-	if result.Session != nil {
-		defer result.Session.Close()
+func (rt *Runtime) Compact(ctx context.Context, req SessionRequest, host Host) (Result, error) {
+	req.Input.Mode = OperationCompact
+	res, err := rt.Run(ctx, req, host)
+	if res.Session != nil {
+		defer res.Session.Close()
 	}
 	if err != nil {
-		return result.Result, err
+		return res.Result, err
 	}
-	return result.Result, result.Session.Accept(ctx, request.Boundary)
+	return res.Result, res.Session.Accept(ctx, req.Boundary)
+}
+
+func ProviderCompactionSupported(kind config.RuntimeID) bool {
+	return kind != config.RuntimeAntigravity && kind != config.RuntimeGrok
+}
+
+type MaintenanceObserver struct {
+	Append    func(session.DisplayEvent) error
+	EmitEvent func(agentrun.Event)
+	Completed bool
+}
+
+func (o *MaintenanceObserver) Emit(event agentrun.Event) error {
+	if event.Type != "context_compaction" {
+		return nil
+	}
+	if display, ok := CompactionDisplay(event); ok {
+		if err := o.Append(display); err != nil {
+			return err
+		}
+		o.Completed = display.Status == "success"
+	}
+	if o.EmitEvent != nil {
+		o.EmitEvent(event)
+	}
+	return nil
+}
+
+func (*MaintenanceObserver) CallTool(context.Context, ToolCall) (ToolResult, error) {
+	return ToolResult{}, errors.New("product tools are unavailable during context maintenance")
+}
+
+func CompactionDisplay(event agentrun.Event) (session.DisplayEvent, bool) {
+	status := event.DataString("status")
+	if event.Type != "context_compaction" || (status != "completed" && status != "failed") {
+		return session.DisplayEvent{}, false
+	}
+	mapped, runtimeManaged := "error", true
+	if status == "completed" {
+		mapped = "success"
+	}
+	if data, ok := event.Data.(map[string]any); ok {
+		if v, found := data["runtime_managed"].(bool); found {
+			runtimeManaged = v
+		}
+	}
+	return session.DisplayEvent{
+		ID: event.DataString("id"), Role: "context_compaction", Status: mapped,
+		Content: event.DataString("summary"), Phase: event.DataString("phase"),
+		RuntimeManaged: runtimeManaged, CreatedAt: time.Now().UTC(),
+	}, true
+}
+
+func UsageDisplay(usage *agentschema.TokenUsage) session.DisplayEvent {
+	return session.DisplayEvent{
+		Role: "token_usage", PromptTokens: usage.PromptTokens, CompletionTokens: usage.CompletionTokens,
+		CachedPromptTokens: usage.PromptTokenDetails.CachedTokens, CacheWritePromptTokens: usage.PromptTokenDetails.CacheWriteTokens,
+		ReasoningTokens: usage.CompletionTokensDetails.ReasoningTokens, TotalTokens: usage.TotalTokens, CreatedAt: time.Now().UTC(),
+	}
+}
+
+func SaveStandaloneCheckpoint(ctx context.Context, sess *session.Session, checkpoint externaljournal.Checkpoint) error {
+	var revision uint64
+	if err := sess.ReadExternal(ctx, func(state session.ExternalState) error {
+		revision = state.Config.Revision
+		return state.Projection.RequireIdle()
+	}); err != nil {
+		return err
+	}
+	rec, err := externaljournal.NewRecord(externaljournal.ContextCheckpoint, "", revision, checkpoint)
+	if err != nil {
+		return err
+	}
+	return sess.UpdateExternal(ctx, revision, func(state session.ExternalState) (session.ExternalTransaction, error) {
+		return session.ExternalTransaction{Records: []externaljournal.Record{rec}}, state.Projection.RequireIdle()
+	})
+}
+
+func CompactSession(ctx context.Context, request StartRequest, prepare func(context.Context, HistoryPreparation) (Input, error)) (agentcompaction.Result, error) {
+	_, wire, err := prepareTools(ctx, request.Definitions)
+	if err != nil {
+		return agentcompaction.Result{}, err
+	}
+	request.Input.Tools = wire
+	if err := Reconcile(ctx, request.Session, request.ToolPolicy.Workspace, request.AttachmentRoot); err != nil {
+		return agentcompaction.Result{}, err
+	}
+	var incarnation string
+	if err := request.Session.ReadExternal(ctx, func(state session.ExternalState) error {
+		incarnation = state.Incarnation
+		return state.Projection.RequireIdle()
+	}); err != nil {
+		return agentcompaction.Result{}, err
+	}
+	sessionKey := request.ProjectID + "/" + request.Session.ID + "/" + incarnation
+	projection := &Operation{request: request}
+	observer := &MaintenanceObserver{Append: request.Session.AppendDisplayEvent, EmitEvent: request.Emit}
+	if !ProviderCompactionSupported(request.Runtime.Selection.Kind) {
+		return CompactThroughCheckpoint(ctx, request.Runtime, sessionKey, request.Input, request.ProviderInputMaxBytes, projection.media().Resolve, request.LoadHistory, prepare, observer)
+	}
+	result, err := request.Runtime.Compact(ctx, SessionRequest{
+		Key: sessionKey, Boundary: request.SourceBoundary, Input: request.Input,
+		Prepare: func(ctx context.Context, input Input, adapter Adapter) (Input, error) {
+			return prepare(ctx, HistoryPreparation{Input: input, Adapter: adapter, ProviderInputMaxBytes: request.ProviderInputMaxBytes, ResolveMedia: projection.media().Resolve, LoadHistory: request.LoadHistory})
+		},
+	}, observer)
+	if result.Usage != nil {
+		display := UsageDisplay(result.Usage)
+		display.AgentKind = request.ToolPolicy.AgentKind
+		err = errors.Join(err, request.Session.AppendDisplayEvent(display))
+	}
+	if err == nil && !observer.Completed {
+		err = errors.New("runtime did not acknowledge context compaction")
+	}
+	return agentcompaction.Result{Triggered: observer.Completed, RuntimeManaged: true}, err
+}
+
+func CompactThroughCheckpoint(ctx context.Context, runtime *Runtime, sessionKey string, source Input, providerInputMaxBytes int, resolveMedia func(context.Context, Input) (Input, error), loadHistory func(context.Context) ([]Message, error), prepare func(context.Context, HistoryPreparation) (Input, error), observer *MaintenanceObserver) (agentcompaction.Result, error) {
+	adapter, release, err := runtime.Acquire(ctx)
+	if err != nil {
+		return agentcompaction.Result{}, err
+	}
+	defer release()
+	input := source
+	input.Selection, input.Directory, input.SessionID, input.CumulativeUsage = runtime.Selection, "", "", nil
+	saved := false
+	if _, err := prepare(ctx, HistoryPreparation{
+		Input: input, Adapter: adapter, ProviderInputMaxBytes: providerInputMaxBytes, Force: true,
+		ResolveMedia: resolveMedia, LoadHistory: loadHistory, OnCheckpointSaved: func() { saved = true },
+	}); err != nil {
+		return agentcompaction.Result{}, err
+	}
+	if !saved {
+		return agentcompaction.Result{SkippedReason: "no_progress"}, nil
+	}
+	if err := runtime.Invalidate(sessionKey); err != nil {
+		return agentcompaction.Result{}, err
+	}
+	if err := observer.Emit(agentrun.Event{Type: "context_compaction", Data: map[string]any{"status": "completed", "phase": "agent", "runtime_managed": false}}); err != nil {
+		return agentcompaction.Result{}, err
+	}
+	return agentcompaction.Result{Triggered: true}, nil
+}
+
+func PlanEvent(items []agentevent.TodoItem) agentrun.Event {
+	if items == nil {
+		items = []agentevent.TodoItem{}
+	}
+	return agentrun.Event{Type: "todo_updated", Data: map[string]any{"id": "plan-" + rand.Text(), "schema": "agent.todo.v1", "items": items, "runtime_managed": true}}
+}
+
+func PlanItems(event agentrun.Event) ([]agentevent.TodoItem, error) {
+	raw, err := json.Marshal(event.Data)
+	if err != nil {
+		return nil, err
+	}
+	snap, err := DecodeJSON[struct {
+		Items []agentevent.TodoItem `json:"items"`
+	}](raw)
+	if err != nil {
+		return nil, err
+	}
+	for _, item := range snap.Items {
+		if strings.TrimSpace(item.ID) == "" || strings.TrimSpace(item.Text) == "" {
+			return nil, errors.New("runtime plan requires item identity and text")
+		}
+		if item.Status != agentevent.TodoPending && item.Status != agentevent.TodoInProgress && item.Status != agentevent.TodoCompleted {
+			return nil, fmt.Errorf("unknown runtime plan status %q", item.Status)
+		}
+	}
+	return snap.Items, nil
+}
+
+func PlanDisplay(event agentrun.Event) (session.DisplayEvent, error) {
+	items, err := PlanItems(event)
+	if err != nil {
+		return session.DisplayEvent{}, err
+	}
+	content, err := json.Marshal(map[string]any{"schema": "agent.todo.v1", "items": items})
+	return session.DisplayEvent{ID: event.DataString("id"), Role: "todo_updated", Content: string(content), CreatedAt: time.Now().UTC()}, err
 }

@@ -1,1129 +1,364 @@
-import { ProjectDevelopmentTools } from '@/features/platform/ProjectDevelopmentTools'
-import { useIsMobile } from '@/hooks/useIsMobile'
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import { FolderPlus, FolderX } from 'lucide-react'
-import { toast } from '@/lib/toast'
+import type { WritingComposerSettingsController } from '@/components/Chat/AgentPanel'
+import { AgentSubAgentSessionPanel, type AgentSubAgentSessionTarget } from '@/components/Chat/AgentSubAgentSessionPanel'
+import { ToolNavigationProvider, useToolNavigation, type ToolNavigationIntent, type ToolNavigationTarget } from '@/components/Chat/tool-navigation'
+import { ConfirmDialog } from '@/components/common/ConfirmDialog'
 import { EmptyState } from '@/components/common/EmptyState'
 import { LoadingState } from '@/components/common/LoadingState'
-import { ConfirmDialog } from '@/components/common/ConfirmDialog'
-import type { WritingComposerSettingsController } from '@/components/Chat/AgentPanel'
-import type { AgentSubAgentSessionTarget } from '@/components/Chat/AgentSubAgentSessionPanel'
 import type { EditorFlushHandler } from '@/components/Editor/useEditorDraftPersistence'
-import type { ReviewFeedbackComment, ReviewFeedbackSelection } from '@/features/changes/agent/ReviewFeedbackTray'
+import type { AdaptiveSurfaceControls } from '@/components/layout/adaptive-surface'
+import { ResourceWorkspace } from '@/components/layout/resource-workspace'
+import type { ReviewFeedbackBatch, ReviewFeedbackComment, ReviewFeedbackSelection } from '@/features/changes/agent/ReviewFeedbackTray'
 import { workspaceChangeImpact, workspaceChangePaths, type WorkspaceChangeMetadata } from '@/features/changes/types'
+import { useDocumentReview } from '@/features/document-review/use-document-review'
 import type { ImagePreset, Teller } from '@/features/interactive/types'
+import { buildDevelopmentMessage, useProjectDevelopment } from '@/features/platform/development-context'
+import { ProjectDevelopmentTools } from '@/features/platform/ProjectDevelopmentTools'
+import { useIsMobile } from '@/hooks/useIsMobile'
 import { useProjectFileEvents } from '@/hooks/useProjectFileEvents'
-import {
-  addAgentChatProject,
-  archiveAgentChatProject,
-  createAgentChatSession,
-  deleteAgentChatSession,
-  getAgentChatProjects,
-  relinkAgentChatProject,
-  renameAgentChatProject,
-  renameAgentChatSession,
-  selectAgentChatProjectDirectory,
-  type AgentChatProject,
-  type AgentChatSession,
-} from './api'
-import { AgentChatAddProjectDialog } from './AgentChatAddProjectDialog'
-import { AgentChatRenameDialog } from './AgentChatRenameDialog'
-import {
-  AgentChatProjectGroup,
-  DESKTOP_SECONDARY_PANE_CONTROLS,
-  type AgentChatPaneControls,
-} from './AgentChatProjectGroup'
-import { AgentChatSecondaryPaneControl } from './AgentChatSecondaryPaneControl'
-import { AgentChatSessionHistoryDialog } from './AgentChatSessionHistoryDialog'
-import { AgentChatTabContent } from './AgentChatTabContent'
-import type { AgentChatConversationState } from './AgentChatConversationTab'
-import { AgentChatTabDragContext } from './AgentChatTabDragContext'
-import { AgentChatWorkspaceSurface } from './AgentChatWorkspaceSurface'
-import { agentChatSessionBindingKey } from './sidebar-activity'
-import { pendingAgentChatSessionNavigation } from './session-navigation'
-import {
-  createTabId,
-  draftSessionTitle,
-  emptyProjectTabState,
-  incrementProjectRefreshSignals,
-  persistWorkbenchState,
-  readStoredWorkbenchState,
-  reconcileWorkbenchProjects,
-  tabGroup,
-  tabsInGroup,
-  type AgentChatProjectTabState,
-} from './tab-state'
-import { terminalTabLabel } from './terminal/TerminalTabView'
-import { useTerminalSessionLifecycle } from './terminal/use-terminal-session-lifecycle'
-import { useAgentChatActivityNavigator } from './use-agent-chat-activity-navigator'
-import { useAgentChatSessionNavigation } from './use-agent-chat-session-navigation'
-import { mountedAgentChatTabKey, useAgentChatTabWorkbench } from './use-agent-chat-tab-workbench'
-import { useAgentChatTerminalTabs } from './use-agent-chat-terminal-tabs'
-import {
-  AGENT_CHAT_GROUP_IDS,
-  agentChatPageIdsForProjectType,
-  type AgentChatDocumentReviewNavigation,
-  type AgentChatAgentTab,
-  type AgentChatGroupId,
-  type AgentChatPageId,
-  type AgentChatPageRenderContext,
-  type AgentChatReviewRenderContext,
-  type AgentChatReviewTab,
-  type AgentChatSubAgentTab,
-  type AgentChatTab,
-} from './types'
-import type { ToolNavigationIntent, ToolNavigationTarget } from '@/components/Chat/tool-navigation'
+import { toast } from '@/lib/toast'
+import { AgentChatConversationTab, type AgentChatConversationState } from './AgentChatConversationTab'
+import { AgentChatAddProjectDialog, AgentChatSessionHistoryDialog, RenameDialog } from './AgentChatDialogs'
+import { AgentChatActivitySidebar, AgentChatSidebarToggle, type AgentChatActivitySidebarProps } from './AgentChatSidebar'
+import { AgentChatProjectGroup, AgentChatTabDragContext, DESKTOP_SECONDARY_PANE_CONTROLS, type AgentChatPaneControls } from './AgentChatTabBar'
+import { addAgentChatProject, archiveAgentChatProject, relinkAgentChatProject, renameAgentChatProject, selectAgentChatProjectDirectory, type AgentChatProject, type AgentChatSession } from './api'
+import { writeAgentChatActiveSession } from './session-preferences'
+import { createTabId, draftSessionTitle, emptyProjectTabState, persistSidebarVisible, readSidebarVisible, sessionKey, tabKey, tabsInGroup, type AgentChatProjectTabState } from './tab-state'
+import { TerminalTabView } from './terminal/TerminalTabView'
+import { AGENT_CHAT_GROUP_IDS, type AgentChatDocumentReviewNavigation, type AgentChatGroupId, type AgentChatPageId, type AgentChatPageRenderContext, type AgentChatReviewRenderContext, type AgentChatReviewTab, type AgentChatSubAgentTab, type AgentChatTab } from './types'
+import { useAgentChatWorkbench } from './use-agent-chat-workbench'
+import './workspace-surface.css'
+
+const FilesTab = lazy(() => import('@/features/files/FilesTab').then((m) => ({ default: m.FilesTab })))
+const noop = () => {}
+const bumpMap = (m: ReadonlyMap<string, number>, id: string) => new Map(m).set(id, (m.get(id) ?? 0) + 1)
+const oppositeOfConversationGroup = (s: AgentChatProjectTabState): AgentChatGroupId =>
+  AGENT_CHAT_GROUP_IDS.find((g) => s.tabs.find((t) => t.id === s.activeTabIds[g])?.kind === 'agent') === 'primary' ? 'secondary' : 'primary'
 
 interface AgentChatViewProps {
-  composerSettings: WritingComposerSettingsController
-  tellers: Teller[]
-  imagePresets: ImagePreset[]
-  novaDir?: string
-  autoSaveEnabled?: boolean
-  autoSaveDelayMs?: number
-  /** Project pages receive their tab's project, never the foreground Writing book. */
+  composerSettings: WritingComposerSettingsController; tellers: Teller[]; imagePresets: ImagePreset[]
+  novaDir?: string; autoSaveEnabled?: boolean; autoSaveDelayMs?: number
   renderPage: (projectId: string, workspace: string, pageId: AgentChatPageId, context: AgentChatPageRenderContext) => ReactNode
   renderReview: (tab: AgentChatReviewTab, disabled: boolean, context: AgentChatReviewRenderContext) => ReactNode
   onFlushHandlerChange?: (handler: EditorFlushHandler | null) => void
-  onBeforeCreateBook?: () => Promise<boolean>
-  onBookCreated?: (workspace: string) => void | Promise<void>
-  onBooksChange?: () => void | Promise<void>
-  onWorkspaceChanged?: (
-    projectId: string,
-    workspace: string,
-    paths: string[],
-    metadata: WorkspaceChangeMetadata,
-  ) => void | Promise<void>
+  onBeforeCreateBook?: () => Promise<boolean>; onBookCreated?: (workspace: string) => void | Promise<void>; onBooksChange?: () => void | Promise<void>
+  onWorkspaceChanged?: (projectId: string, workspace: string, paths: string[], metadata: WorkspaceChangeMetadata) => void | Promise<void>
 }
 
-/**
- * User-level AgentChat workspace.
- *
- * The project tree is only a selector. Each project owns an independent persisted workbench,
- * and each conversation tab owns an independently scoped Agent runtime and display stream.
- */
-export function AgentChatView({
-  composerSettings,
-  tellers,
-  imagePresets,
-  novaDir = '',
-  autoSaveEnabled = true,
-  autoSaveDelayMs = 1200,
-  renderPage,
-  renderReview,
-  onFlushHandlerChange,
-  onBeforeCreateBook,
-  onBookCreated,
-  onBooksChange,
-  onWorkspaceChanged,
-}: AgentChatViewProps) {
+type ModalState =
+  | { kind: 'renameProject'; project: AgentChatProject } | { kind: 'renameSession'; project: AgentChatProject; session: AgentChatSession }
+  | { kind: 'deleteSession'; project: AgentChatProject; session: AgentChatSession } | { kind: 'archiveProject'; project: AgentChatProject }
+
+/** User-level AgentChat workspace with per-project persisted tab layouts and independent runtimes. */
+export function AgentChatView(props: AgentChatViewProps) {
+  const { composerSettings, tellers, imagePresets, novaDir = '', autoSaveEnabled = true, autoSaveDelayMs = 1200, renderPage, renderReview, onBeforeCreateBook, onBookCreated, onBooksChange, onWorkspaceChanged } = props
   const isPhone = useIsMobile()
   const { t } = useTranslation()
-  const [projects, setProjects] = useState<AgentChatProject[]>([])
-  const [projectsLoading, setProjectsLoading] = useState(true)
-  const [projectsError, setProjectsError] = useState('')
+  const wb = useAgentChatWorkbench(props.onFlushHandlerChange)
+
   const [expandedProjectId, setExpandedProjectId] = useState<string | null>(null)
-  const [workbench, setWorkbench] = useState(() => readStoredWorkbenchState())
-  const [toolNavigationByProject, setToolNavigationByProject] = useState<Record<string, ToolNavigationIntent>>({})
-  const toolNavigationNonceRef = useRef(0)
-  const workbenchRef = useRef(workbench)
-  workbenchRef.current = workbench
-  const [historyOpen, setHistoryOpen] = useState(false)
+  const [toolNavByProject, setToolNavByProject] = useState<Record<string, ToolNavigationIntent>>({})
+  const [historyModal, setHistoryModal] = useState({ open: false, projectId: '' })
   const [addProjectOpen, setAddProjectOpen] = useState(false)
-  const [historyProjectId, setHistoryProjectId] = useState('')
-  const [renameTarget, setRenameTarget] = useState<AgentChatProject | null>(null)
-  const [sessionRenameTarget, setSessionRenameTarget] = useState<{
-    project: AgentChatProject
-    session: AgentChatSession
-  } | null>(null)
-  const [sessionDeleteTarget, setSessionDeleteTarget] = useState<{
-    project: AgentChatProject
-    session: AgentChatSession
-  } | null>(null)
-  const [projectDirectoryBusy, setProjectDirectoryBusy] = useState(false)
-  const projectDirectoryBusyRef = useRef(false)
-  const [archiveTarget, setArchiveTarget] = useState<AgentChatProject | null>(null)
-  /** Once mounted, a tab stays mounted so hidden conversations keep receiving their own stream. */
-  const [mountedTabKeys, setMountedTabKeys] = useState<ReadonlySet<string>>(() => new Set())
+  const [modal, setModal] = useState<ModalState | null>(null)
+  const [dirBusy, setDirBusy] = useState(false)
   const [conversationStates, setConversationStates] = useState<Record<string, AgentChatConversationState>>({})
-  /** Optimistic live state reported by mounted hooks, layered over the project snapshot. */
-  const [liveRunningBindings, setLiveRunningBindings] = useState<ReadonlySet<string>>(() => new Set())
-  const liveRunningBindingsRef = useRef<ReadonlySet<string>>(new Set())
-  const refreshSequenceRef = useRef(0)
-  const projectsRef = useRef(projects)
-  projectsRef.current = projects
-  const tabFlushHandlersRef = useRef(new Map<string, EditorFlushHandler>())
-  const [filesEditorRefreshSignals, setFilesEditorRefreshSignals] = useState<ReadonlyMap<string, number>>(() => new Map())
-  const [filesTreeRefreshSignals, setFilesTreeRefreshSignals] = useState<ReadonlyMap<string, number>>(() => new Map())
-  const [projectPageRefreshSignals, setProjectPageRefreshSignals] = useState<ReadonlyMap<string, number>>(() => new Map())
-  const navigationNonceRef = useRef(0)
-  const [documentReviewNavigation, setDocumentReviewNavigation] = useState<AgentChatDocumentReviewNavigation | null>(null)
-  const { bindTerminalSession, markTerminalTabsClosing } = useTerminalSessionLifecycle(workbench, projectsLoading, setWorkbench)
+  const [refreshSignals, setRefreshSignals] = useState(() => ({ editor: new Map<string, number>(), tree: new Map<string, number>(), page: new Map<string, number>() }))
+  const [docReviewNav, setDocReviewNav] = useState<AgentChatDocumentReviewNavigation | null>(null)
+  const refs = useRef({ dirBusy: false, navNonce: 0, toolNavNonce: 0 })
 
-  const refreshProjects = useCallback(async (): Promise<AgentChatProject[] | null> => {
-    const sequence = ++refreshSequenceRef.current
-    try {
-      const next = await getAgentChatProjects()
-      if (refreshSequenceRef.current !== sequence) return null
-      setProjects(next)
-      setProjectsError('')
-      setWorkbench((current) => {
-        const reconciled = reconcileWorkbenchProjects(current, next)
-        const activeProjectId = reconciled.activeProjectId || next.find((project) => project.current)?.id || next[0]?.id || ''
-        return { ...reconciled, activeProjectId }
-      })
-      // Mounted conversations keep their optimistic state until their hook reports a transition.
-      // Detached rows can drop the optimistic binding after this authoritative snapshot arrives;
-      // a still-running task is now represented by `session.running` and remains pollable.
-      const openBindings = new Set<string>()
-      for (const [projectID, state] of Object.entries(workbenchRef.current.projects)) {
-        for (const tab of state.tabs) {
-          if (tab.kind === 'agent') openBindings.add(agentChatSessionBindingKey(projectID, tab.sessionId))
-        }
-      }
-      const currentLive = liveRunningBindingsRef.current
-      const retainedLive = new Set([...currentLive].filter((key) => openBindings.has(key)))
-      if (retainedLive.size !== currentLive.size) {
-        liveRunningBindingsRef.current = retainedLive
-        setLiveRunningBindings(retainedLive)
-      }
-      return next
-    } catch (error) {
-      if (refreshSequenceRef.current !== sequence) return null
-      console.error('[features/agent-chat/AgentChatView.tsx] loading projects failed', { error })
-      setProjectsError(error instanceof Error ? error.message : String(error))
-      return null
-    } finally {
-      if (refreshSequenceRef.current === sequence) setProjectsLoading(false)
-    }
-  }, [])
+  const activeProjectId = wb.workbench.activeProjectId
+  const activeProject = wb.projects.find((p) => p.id === activeProjectId) ?? null
+  const activeState = activeProject ? wb.workbench.projects[activeProject.id] ?? emptyProjectTabState() : null
+  const secondaryVisible = Boolean(activeState?.secondaryVisible && tabsInGroup(activeState.tabs, 'secondary').length)
+  const secondaryExpanded = secondaryVisible && !isPhone && activeState?.focusedGroup === 'secondary' && expandedProjectId === activeProjectId
 
-  useEffect(() => {
-    void refreshProjects()
-  }, [refreshProjects])
-  useEffect(() => {
-    const refreshVisibleProjects = () => {
-      if (document.visibilityState === 'visible') void refreshProjects()
-    }
-    window.addEventListener('focus', refreshVisibleProjects)
-    document.addEventListener('visibilitychange', refreshVisibleProjects)
-    return () => {
-      window.removeEventListener('focus', refreshVisibleProjects)
-      document.removeEventListener('visibilitychange', refreshVisibleProjects)
-    }
-  }, [refreshProjects])
-  useEffect(() => {
-    if (!projectsLoading) persistWorkbenchState(workbench)
-  }, [projectsLoading, workbench])
-  useEffect(() => {
-    if (projectsLoading) return
-    setMountedTabKeys((current) => {
-      let next: Set<string> | null = null
-      const mount = (projectID: string, tabID: string) => {
-        const key = mountedAgentChatTabKey(projectID, tabID)
-        if (current.has(key)) return
-        next ??= new Set(current)
-        next.add(key)
-      }
-      const activeState = workbench.projects[workbench.activeProjectId]
-      if (activeState?.activeTabIds.primary) mount(workbench.activeProjectId, activeState.activeTabIds.primary)
-      if (activeState?.secondaryVisible && activeState.activeTabIds.secondary) {
-        mount(workbench.activeProjectId, activeState.activeTabIds.secondary)
-      }
-      for (const project of projects) {
-        const runningSessionIDs = new Set(project.sessions.filter((session) => session.running).map((session) => session.id))
-        if (runningSessionIDs.size === 0) continue
-        for (const tab of workbench.projects[project.id]?.tabs ?? []) {
-          if (tab.kind !== 'agent' || !runningSessionIDs.has(tab.sessionId)) continue
-          const key = mountedAgentChatTabKey(project.id, tab.id)
-          if (current.has(key)) continue
-          next ??= new Set(current)
-          next.add(key)
-        }
-      }
-      return next ?? current
-    })
-  }, [projects, projectsLoading, workbench.activeProjectId, workbench.projects])
-  const registerTabFlushHandler = useCallback((projectID: string, tabId: string, handler: EditorFlushHandler | null) => {
-    const key = mountedAgentChatTabKey(projectID, tabId)
-    if (handler) tabFlushHandlersRef.current.set(key, handler)
-    else tabFlushHandlersRef.current.delete(key)
-  }, [])
+  useEffect(() => { if (expandedProjectId !== activeProjectId || !secondaryVisible || isPhone || activeState?.focusedGroup === 'primary') setExpandedProjectId(null) }, [activeProjectId, expandedProjectId, secondaryVisible, isPhone, activeState?.focusedGroup])
 
-  const flushTabDrafts = useCallback(async (keys?: ReadonlySet<string>): Promise<boolean> => {
-    for (const [key, flush] of tabFlushHandlersRef.current) {
-      if (keys && !keys.has(key)) continue
-      try {
-        if (!(await flush())) return false
-      } catch (error) {
-        console.error('[features/agent-chat/AgentChatView.tsx] flushing tab draft failed', { key, error })
-        return false
-      }
-    }
-    return true
-  }, [])
-
-  const flushProjectDrafts = useCallback((projectID: string) => {
-    const tabs = workbenchRef.current.projects[projectID]?.tabs ?? []
-    return flushTabDrafts(new Set(tabs.map((tab) => mountedAgentChatTabKey(projectID, tab.id))))
-  }, [flushTabDrafts])
-
-  useEffect(() => {
-    onFlushHandlerChange?.(flushTabDrafts)
-    return () => onFlushHandlerChange?.(null)
-  }, [flushTabDrafts, onFlushHandlerChange])
-
-  const {
-    activateTab,
-    closeTabs,
-    focusGroup,
-    hideSecondaryPane,
-    openTab,
-    relocateTab,
-    renameTab,
-    showSecondaryPane,
-    togglePinTab,
-  } = useAgentChatTabWorkbench({
-    workbenchRef,
-    setWorkbench,
-    setMountedTabKeys,
-    flushTabDrafts,
-    tabFlushHandlersRef,
-    markTerminalTabsClosing,
-  })
-  const handleConversationStateChange = useCallback((projectID: string, tabID: string, state: AgentChatConversationState) => {
-    const key = mountedAgentChatTabKey(projectID, tabID)
-    setConversationStates((current) => {
-      const previous = current[key]
-      if (
-        previous?.sessionId === state.sessionId
-        && previous.messages === state.messages
-        && previous.isStreaming === state.isStreaming
-        && previous.onResolveAsk === state.onResolveAsk
-      ) return current
-      return { ...current, [key]: state }
-    })
-  }, [])
-  const openSubAgentSession = useCallback((parentTab: AgentChatAgentTab, target: AgentSubAgentSessionTarget) => {
-    if (target.parentSessionId !== parentTab.sessionId) return
-    openTab({
-      kind: 'subagent',
-      id: createTabId('subagent'),
-      projectId: parentTab.projectId,
-      workspace: parentTab.workspace,
-      group: tabGroup(parentTab) === 'primary' ? 'secondary' : 'primary',
-      parentTabId: parentTab.id,
-      parentSessionId: target.parentSessionId,
-      sessionKey: target.sessionKey,
-      title: target.name,
-    })
-  }, [openTab])
-  const {
-    commands: terminalCommands,
-    statuses: terminalStatuses,
-    openTerminal,
-    updateTitle: updateTerminalTitle,
-    handleStatusChange: handleTerminalStatusChange,
-  } = useAgentChatTerminalTabs({ setWorkbench, openTab })
-
-  const activeProjectId = workbench.activeProjectId
-  const activeProject = projects.find((project) => project.id === activeProjectId) ?? null
-
-  const selectProject = useCallback((projectID: string) => {
-    setWorkbench((current) => {
-      if (current.activeProjectId === projectID) return current
-      return {
-        activeProjectId: projectID,
-        projects: current.projects[projectID] ? current.projects : { ...current.projects, [projectID]: emptyProjectTabState() },
-      }
-    })
-  }, [])
-
-  const openSessionTab = useCallback(
-    (project: AgentChatProject, session: AgentChatSession, group: AgentChatGroupId = 'primary') => {
-      openTab({
-        kind: 'agent',
-        id: createTabId('agent'),
-        projectId: project.id,
-        workspace: project.path,
-        group,
-        sessionId: session.id,
-      })
-    },
-    [openTab],
-  )
-
-  const openDraftSessionInProject = useCallback(
-    (project: AgentChatProject, group: AgentChatGroupId = 'primary') => {
-      const tabId = createTabId('agent')
-      openTab({
-        kind: 'agent',
-        id: tabId,
-        projectId: project.id,
-        workspace: project.path,
-        group,
-        sessionId: `s-${tabId}`,
-        draft: true,
-      })
-    },
-    [openTab],
-  )
-
-  useEffect(() => {
-    if (projectsLoading || pendingAgentChatSessionNavigation()) return
-    const project = projectsRef.current.find((candidate) => candidate.id === activeProjectId)
-    if (!project || project.status !== 'available' || workbenchRef.current.projects[project.id]?.tabs.length) return
-    // Seed only on project entry. Closing the last tab or refreshing metadata must respect
-    // the user's empty layout until the next entry, while restored tabs always take priority.
-    console.info('[agent-chat] Opening default conversation draft', { projectId: project.id })
-    openDraftSessionInProject(project)
-  }, [activeProjectId, projectsLoading, openDraftSessionInProject])
-
-  const openConfiguredSessionInProject = useCallback(async (project: AgentChatProject, customAgentId: string, group: AgentChatGroupId = 'primary') => {
-    try {
-      const session = await createAgentChatSession(project.id, '', customAgentId)
-      await refreshProjects()
-      openSessionTab(project, session, group)
-    } catch (error) {
-      console.error('[features/agent-chat/AgentChatView.tsx] creating configured conversation failed', {
-        projectID: project.id,
-        customAgentID: customAgentId,
-        error,
-      })
-      toast.error(t('chat.sessionRail.createFailed'), { description: error instanceof Error ? error.message : String(error) })
-    }
-  }, [openSessionTab, refreshProjects, t])
-
-  const openBranchedSessionInProject = useCallback(
-    (project: AgentChatProject, session: AgentChatSession, group: AgentChatGroupId = 'primary') => {
-      setProjects((current) => current.map((candidate) => (
-        candidate.id !== project.id
-          ? candidate
-          : {
-              ...candidate,
-              total: candidate.sessions.some((existing) => existing.id === session.id) ? candidate.total : candidate.total + 1,
-              sessions: [session, ...candidate.sessions.filter((existing) => existing.id !== session.id)],
-            }
-      )))
-      openSessionTab(project, session, group)
-      void refreshProjects()
-    },
-    [openSessionTab, refreshProjects],
-  )
-
-  const commitDraftSession = useCallback(
-    (projectID: string, tabId: string, message: string) => {
-      setWorkbench((current) => {
-        const state = current.projects[projectID]
-        if (!state) return current
-        return {
-          ...current,
-          projects: {
-            ...current.projects,
-            [projectID]: {
-              ...state,
-              tabs: state.tabs.map((tab) =>
-                tab.id === tabId && tab.kind === 'agent' && tab.draft
-                  ? {
-                      ...tab,
-                      draft: undefined,
-                      pendingTitle: draftSessionTitle(message),
-                    }
-                  : tab,
-              ),
-            },
-          },
-        }
-      })
-      void refreshProjects()
-    },
-    [refreshProjects],
-  )
-
-  const renameSession = useCallback(
-    async (projectID: string, session: AgentChatSession, title: string) => {
-      try {
-        await renameAgentChatSession(projectID, session.id, title)
-        await refreshProjects()
-      } catch (error) {
-        console.error('[features/agent-chat/AgentChatView.tsx] renaming session failed', { sessionId: session.id, error })
-        throw error
-      }
-    },
-    [refreshProjects],
-  )
-
-  const deleteSession = useCallback(
-    async (projectID: string, session: AgentChatSession) => {
-      try {
-        await deleteAgentChatSession(projectID, session.id)
-        const state = workbench.projects[projectID]
-        await closeTabs(projectID, state?.tabs.filter((tab) => tab.kind === 'agent' && tab.sessionId === session.id).map((tab) => tab.id) || [])
-        await refreshProjects()
-      } catch (error) {
-        console.error('[features/agent-chat/AgentChatView.tsx] deleting session failed', { sessionId: session.id, error })
-        throw error
-      }
-    },
-    [closeTabs, refreshProjects, workbench.projects],
-  )
-
-  const openProjectPage = useCallback(
-    (project: AgentChatProject, group: AgentChatGroupId, pageId: AgentChatPageId) => {
-      if (!agentChatPageIdsForProjectType(project.type).includes(pageId)) return
-      openTab({
-        kind: 'page',
-        id: createTabId('page'),
-        projectId: project.id,
-        workspace: project.path,
-        group,
-        pageId,
-      })
-    },
-    [openTab],
-  )
-
-  const openProjectFiles = useCallback(
-    (project: AgentChatProject, group: AgentChatGroupId, selectedPath?: string) => {
-      openTab({
-        kind: 'files',
-        id: createTabId('files'),
-        projectId: project.id,
-        workspace: project.path,
-        group,
-        selectedPath,
-      })
-    },
-    [openTab],
-  )
-
-  const setFilesSelectedPath = useCallback((projectID: string, tabId: string, path: string | null) => {
-    setWorkbench((current) => {
-      const state = current.projects[projectID]
-      if (!state) return current
-      return {
-        ...current,
-        projects: {
-          ...current.projects,
-          [projectID]: {
-            ...state,
-            tabs: state.tabs.map((tab) => (
-              tab.id === tabId && tab.kind === 'files'
-                ? { ...tab, selectedPath: path || undefined }
-                : tab
-            )),
-          },
-        },
-      }
-    })
-  }, [])
-
-  const openProjectFile = useCallback((projectID: string, path: string, preferredGroup: AgentChatGroupId) => {
-    const project = projects.find((candidate) => candidate.id === projectID)
-    if (!project) return
-    const existing = workbenchRef.current.projects[projectID]?.tabs.find((tab) => tab.kind === 'files')
-    openProjectFiles(project, existing ? tabGroup(existing) : preferredGroup, path)
-  }, [openProjectFiles, projects])
-
-  const openToolNavigationTarget = useCallback((projectID: string, group: AgentChatGroupId, target: ToolNavigationTarget) => {
-    const project = projects.find((candidate) => candidate.id === projectID)
-    if (!project) return
-    if (target.kind === 'workspace_file') {
-      openProjectFile(projectID, target.path, group)
-      return
-    }
-
-    const pageID = toolNavigationPage(target)
-    if (!pageID) return
-    toolNavigationNonceRef.current += 1
-    setToolNavigationByProject((current) => ({
-      ...current,
-      [projectID]: { target, nonce: toolNavigationNonceRef.current },
+  const handleWorkspaceChanged = useCallback(async (projectId: string, ws: string, paths: string[], meta: WorkspaceChangeMetadata) => {
+    if (projectId) setRefreshSignals((cur) => ({
+      editor: meta.origin !== 'files-tab' ? bumpMap(cur.editor, projectId) : cur.editor,
+      tree: meta.origin !== 'files-tab' && meta.impact === 'structure' ? bumpMap(cur.tree, projectId) : cur.tree,
+      page: meta.origin !== 'project-page' ? bumpMap(cur.page, projectId) : cur.page,
     }))
-    openProjectPage(project, group, pageID)
-  }, [openProjectFile, openProjectPage, projects])
-
-  const handleWorkspaceChanged = useCallback(async (
-    changedProjectId: string,
-    changedWorkspace: string,
-    paths: string[],
-    metadata: WorkspaceChangeMetadata,
-  ) => {
-    if (changedProjectId && metadata.origin !== 'files-tab') {
-      setFilesEditorRefreshSignals((current) => incrementProjectRefreshSignals(current, [changedProjectId]))
-      if (metadata.impact === 'structure') {
-        setFilesTreeRefreshSignals((current) => incrementProjectRefreshSignals(current, [changedProjectId]))
-      }
-    }
-    if (changedProjectId && metadata.origin !== 'project-page') {
-      setProjectPageRefreshSignals((current) => incrementProjectRefreshSignals(current, [changedProjectId]))
-    }
-    await onWorkspaceChanged?.(changedProjectId, changedWorkspace, paths, metadata)
+    await onWorkspaceChanged?.(projectId, ws, paths, meta)
   }, [onWorkspaceChanged])
 
-  useProjectFileEvents(activeProjectId, async event => {
-    if (!activeProject || event.project_id !== activeProject.id) return
-    await handleWorkspaceChanged(
-      activeProject.id,
-      event.workspace || activeProject.path,
-      workspaceChangePaths(event),
-      { impact: workspaceChangeImpact(event), origin: 'external' },
-    )
+  useProjectFileEvents(activeProjectId, async (e) => {
+    if (activeProject && e.project_id === activeProject.id) await handleWorkspaceChanged(activeProject.id, e.workspace || activeProject.path, workspaceChangePaths(e), { impact: workspaceChangeImpact(e), origin: 'external' })
   })
 
-  const openDocumentReviewFeedback = useCallback(
-    (projectID: string, selection: ReviewFeedbackSelection, comment: ReviewFeedbackComment) => {
-      const resource = comment.target
-      if (selection.source !== 'document' || !resource?.id) return
-      const project = projects.find((candidate) => candidate.id === projectID && candidate.type === 'book')
-      if (!project) return
-      const pageId: AgentChatPageId = resource.kind === 'lore_item' ? 'lore' : 'reader'
-      const state = workbenchRef.current.projects[project.id] ?? emptyProjectTabState()
-      const existingPage = state.tabs.find((tab) => tab.kind === 'page' && tab.pageId === pageId)
-      const conversationGroup = AGENT_CHAT_GROUP_IDS.find((group) => {
-        const activeTab = state.tabs.find((tab) => tab.id === state.activeTabIds[group])
-        return activeTab?.kind === 'agent'
-      })
-      const targetGroup = existingPage ? tabGroup(existingPage) : conversationGroup === 'primary' ? 'secondary' : 'primary'
-      openProjectPage(project, targetGroup, pageId)
-      navigationNonceRef.current += 1
-      setDocumentReviewNavigation({
-        projectId: project.id,
-        target: resource.kind === 'lore_item' ? { kind: 'lore_item', id: resource.id, field: 'content' } : { kind: 'workspace_file', id: resource.id },
-        commentID: comment.id,
-        nonce: navigationNonceRef.current,
-      })
-    },
-    [openProjectPage, projects],
-  )
+  const openProjectFile = useCallback((projectID: string, path: string, preferredGroup: AgentChatGroupId) => {
+    const p = wb.projectsRef.current.find((c) => c.id === projectID)
+    if (p) wb.openProjectFiles(p, wb.workbenchRef.current.projects[projectID]?.tabs.find((tab) => tab.kind === 'files')?.group ?? preferredGroup, path)
+  }, [wb.openProjectFiles, wb.projectsRef, wb.workbenchRef])
 
-  const openChangeReview = useCallback(
-    (projectID: string, workspace: string, reviewThreadID: string, groupID: string) => {
-      const state = workbench.projects[projectID] ?? emptyProjectTabState()
-      const conversationGroup = AGENT_CHAT_GROUP_IDS.find((group) => {
-        const tab = state.tabs.find((candidate) => candidate.id === state.activeTabIds[group])
-        return tab?.kind === 'agent'
-      })
-      openTab({
-        kind: 'review',
-        id: createTabId('review'),
-        projectId: projectID,
-        workspace,
-        group: conversationGroup === 'primary' ? 'secondary' : 'primary',
-        threadID: reviewThreadID,
-        groupID: groupID || undefined,
-      })
-    },
-    [openTab, workbench.projects],
-  )
+  const openToolTarget = useCallback((projectID: string, group: AgentChatGroupId, target: ToolNavigationTarget) => {
+    const p = wb.projectsRef.current.find((c) => c.id === projectID)
+    if (!p) return
+    if (target.kind === 'workspace_file') { openProjectFile(projectID, target.path, group); return }
+    if (target.kind === 'lore_item') { setToolNavByProject((cur) => ({ ...cur, [projectID]: { target, nonce: ++refs.current.toolNavNonce } })); wb.openProjectPage(p, group, 'lore') }
+  }, [openProjectFile, wb.openProjectPage, wb.projectsRef])
 
-  const handleRunningChange = useCallback(
-    (projectID: string, sessionId: string, running: boolean | null) => {
-      const key = agentChatSessionBindingKey(projectID, sessionId)
-      const current = liveRunningBindingsRef.current
-      const wasRunning = current.has(key)
-      console.debug(
-        `[features/agent-chat/AgentChatView.tsx] conversation running state changed session=${sessionId} running=${String(running)} was_running=${wasRunning}`,
-      )
-      if (running === null) {
-        // Unmount is loss of the local observer, not proof that the backend task stopped. Keep the
-        // optimistic row until an authoritative project snapshot takes over.
-        if (wasRunning) void refreshProjects()
-        return
-      }
-      const next = new Set(current)
-      if (running) next.add(key)
-      else next.delete(key)
-      if (next.size !== current.size || [...next].some((item) => !current.has(item))) {
-        liveRunningBindingsRef.current = next
-        setLiveRunningBindings(next)
-      }
-      // Initial idle reports are state synchronization, not completed runs. Only
-      // a real true → false transition needs a fresh backend running snapshot.
-      if (running === false && wasRunning) void refreshProjects()
-    },
-    [refreshProjects],
-  )
+  const openDocReviewFeedback = useCallback((projectID: string, selection: ReviewFeedbackSelection, comment: ReviewFeedbackComment) => {
+    const res = comment.target
+    const p = selection.source === 'document' && res?.id ? wb.projectsRef.current.find((c) => c.id === projectID && c.type === 'book') : undefined
+    if (!p || !res?.id) return
+    const pageId: AgentChatPageId = res.kind === 'lore_item' ? 'lore' : 'reader'
+    const state = wb.workbenchRef.current.projects[p.id] ?? emptyProjectTabState()
+    wb.openProjectPage(p, state.tabs.find((tab) => tab.kind === 'page' && tab.pageId === pageId)?.group ?? oppositeOfConversationGroup(state), pageId)
+    setDocReviewNav({ projectId: p.id, commentID: comment.id, nonce: ++refs.current.navNonce, target: res.kind === 'lore_item' ? { kind: 'lore_item', id: res.id, field: 'content' } : { kind: 'workspace_file', id: res.id } })
+  }, [wb.openProjectPage, wb.projectsRef, wb.workbenchRef])
 
-  const sessionTitles = useMemo(() => {
-    const titles = new Map<string, string>()
-    for (const project of projects) {
-      for (const session of project.sessions) {
-        titles.set(agentChatSessionBindingKey(project.id, session.id), session.title)
-      }
-    }
-    return titles
-  }, [projects])
+  const handleConversationStateChange = useCallback((projectID: string, tabID: string, state: AgentChatConversationState) => {
+    const key = tabKey(projectID, tabID)
+    setConversationStates((cur) => { const p = cur[key]; return p?.sessionId === state.sessionId && p.messages === state.messages && p.isStreaming === state.isStreaming && p.onResolveAsk === state.onResolveAsk ? cur : { ...cur, [key]: state } })
+  }, [])
 
-  const tabTitle = useCallback(
-    (tab: AgentChatTab) => {
-      if (tab.customTitle) return tab.customTitle
-      switch (tab.kind) {
-        case 'agent':
-          return sessionTitles.get(agentChatSessionBindingKey(tab.projectId, tab.sessionId)) || tab.pendingTitle || t('chat.untitledSession')
-        case 'subagent':
-          return tab.title
-        case 'terminal':
-          return terminalTabLabel(tab, t)
-        case 'files':
-          return t('files.title')
-        case 'page':
-          return t(`agentChat.page.${tab.pageId}`)
-        case 'review':
-          return t('agentChat.review.tab')
-      }
-    },
-    [sessionTitles, t],
-  )
-
-  const { activitiesByProject, isSessionRunning, openHistorySession, openOrActivateSession, openSidebarActivity } = useAgentChatActivityNavigator({
-    projects,
-    workbench,
-    liveRunningBindings,
-    terminalStatuses,
-    tabTitle,
-    refreshProjects,
-    activateTab,
-    openSessionTab,
-  })
-  const { syncSignals: conversationSyncSignals, pendingActions, consumePendingAction } = useAgentChatSessionNavigation({ refreshProjects, openOrActivateSession, onOpenFile: (project, path) => openProjectFiles(project, 'secondary', path) })
-
-  const openHistory = useCallback((project?: AgentChatProject) => {
-    setHistoryProjectId(project?.id || activeProjectId)
-    setHistoryOpen(true)
-  }, [activeProjectId])
-
-  const renameProject = useCallback(
-    async (name: string) => {
-      if (!renameTarget) return
-      await renameAgentChatProject(renameTarget.id, name)
-      await refreshProjects()
-    },
-    [refreshProjects, renameTarget],
-  )
-
-  const chooseProjectDirectory = useCallback(
-    async (relinkTarget?: AgentChatProject) => {
-      if (projectDirectoryBusyRef.current) return
-      projectDirectoryBusyRef.current = true
-      setProjectDirectoryBusy(true)
-      try {
-        const selection = await selectAgentChatProjectDirectory(relinkTarget?.path)
-        if (selection.canceled || !selection.path) return
-        if (relinkTarget) {
-          if (!(await flushProjectDrafts(relinkTarget.id))) return
-          await relinkAgentChatProject(relinkTarget.id, selection.path)
-          await refreshProjects()
-          return
-        }
-        const added = await addAgentChatProject(selection.path)
-        await refreshProjects()
-        selectProject(added.id)
-      } catch (error) {
-        console.error('[features/agent-chat/AgentChatView.tsx] project directory selection failed', {
-          action: relinkTarget ? 'relink' : 'add',
-          projectID: relinkTarget?.id,
-          error,
-        })
-        toast.error(t(relinkTarget ? 'agentChat.project.relinkFailed' : 'agentChat.project.addFailed'), {
-          description: error instanceof Error ? error.message : String(error),
-        })
-      } finally {
-        projectDirectoryBusyRef.current = false
-        setProjectDirectoryBusy(false)
-      }
-    },
-    [flushProjectDrafts, refreshProjects, selectProject, t],
-  )
-
-  const handleBookCreated = useCallback(async (workspace: string, projectID: string) => {
-    const nextProjects = await refreshProjects()
-    const createdProject = nextProjects?.find((project) => project.id === projectID || project.path === workspace)
-    if (createdProject) selectProject(createdProject.id)
-    await Promise.resolve(onBookCreated?.(workspace))
-  }, [onBookCreated, refreshProjects, selectProject])
-
-  const archiveProject = useCallback(async (): Promise<boolean> => {
-    const target = archiveTarget
-    if (!target) return false
-    if (!(await flushProjectDrafts(target.id))) return false
-    await archiveAgentChatProject(target.id)
-    // The archive response is authoritative. An older list request must not
-    // restore the removed Project or keep its confirmation dialog blocked.
-    refreshSequenceRef.current += 1
-    const next = projectsRef.current.filter(project => project.id !== target.id)
-    setProjects(next)
-    setWorkbench(current => {
-      const reconciled = reconcileWorkbenchProjects(current, next)
-      const activeProjectId = reconciled.activeProjectId || next.find(project => project.current)?.id || next[0]?.id || ''
-      return { ...reconciled, activeProjectId }
-    })
-    return true
-  }, [archiveTarget, flushProjectDrafts])
-
-  const treeProps = {
-    projects,
-    activitiesByProject,
-    loading: projectsLoading,
-    error: projectsError,
-    activeProjectId,
-    onSelectProject: (project: AgentChatProject) => selectProject(project.id),
-    onOpenActivity: openSidebarActivity,
-    onOpenSession: openOrActivateSession,
-    onRenameSession: (project: AgentChatProject, session: AgentChatSession) => setSessionRenameTarget({ project, session }),
-    onDeleteSession: (project: AgentChatProject, session: AgentChatSession) => setSessionDeleteTarget({ project, session }),
-    onCreateSession: (project: AgentChatProject, customAgentId?: string) => {
-      if (customAgentId === undefined) openDraftSessionInProject(project)
-      else void openConfiguredSessionInProject(project, customAgentId)
-    },
-    onOpenHistory: openHistory,
-    onAddProject: () => setAddProjectOpen(true),
-    projectDirectoryBusy,
-    onRenameProject: (project: AgentChatProject) => setRenameTarget(project),
-    onRelinkProject: (project: AgentChatProject) => void chooseProjectDirectory(project),
-    onArchiveProject: (project: AgentChatProject) => setArchiveTarget(project),
+  const chooseProjectDirectory = async (relinkTarget?: AgentChatProject) => {
+    if (refs.current.dirBusy) return
+    refs.current.dirBusy = true; setDirBusy(true)
+    try {
+      const sel = await selectAgentChatProjectDirectory(relinkTarget?.path)
+      if (sel.canceled || !sel.path) return
+      if (relinkTarget) { if (await wb.flushProjectDrafts(relinkTarget.id)) { await relinkAgentChatProject(relinkTarget.id, sel.path); await wb.refreshProjects() } }
+      else { const added = await addAgentChatProject(sel.path); await wb.refreshProjects(); wb.selectProject(added.id) }
+    } catch (error) {
+      console.error('[AgentChatView] project directory selection failed', { action: relinkTarget ? 'relink' : 'add', projectID: relinkTarget?.id, error })
+      toast.error(t(relinkTarget ? 'agentChat.project.relinkFailed' : 'agentChat.project.addFailed'), { description: error instanceof Error ? error.message : String(error) })
+    } finally { refs.current.dirBusy = false; setDirBusy(false) }
   }
 
-  const renderSecondaryControl = (
-    project: AgentChatProject,
-    state: AgentChatProjectTabState,
-    paneControls: AgentChatPaneControls,
-  ) => {
-    const secondaryTabs = tabsInGroup(state.tabs, 'secondary')
-    const openInGroup = (action: () => void, target: AgentChatGroupId) => {
-      action()
-      if (target === 'secondary' && paneControls.isMobile) paneControls.openRight()
-    }
-    return (
-      <AgentChatSecondaryPaneControl
-        visible={secondaryTabs.length > 0 && (
-          paneControls.isMobile
-            ? paneControls.openPaneId === 'agent-chat-secondary'
-            : state.secondaryVisible
-        )}
-        hasTabs={secondaryTabs.length > 0}
-        expanded={expandedProjectId === project.id}
-        onToggleExpanded={!isPhone && !paneControls.isMobile ? () => {
-          setExpandedProjectId(current => current === project.id ? null : project.id)
-          focusGroup(project.id, 'secondary')
-        } : undefined}
-        newChatDisabled={project.status !== 'available'}
-        terminalCommands={terminalCommands}
-        pageIds={agentChatPageIdsForProjectType(project.type)}
-        onShow={() => (paneControls.isMobile ? paneControls.openRight() : showSecondaryPane(project.id))}
-        onHide={() => (paneControls.isMobile ? paneControls.closePane() : hideSecondaryPane(project.id))}
-        onNewAgentTab={(target) => openInGroup(() => openDraftSessionInProject(project, target), target)}
-        onNewTerminalTab={(target, profileID, profileName) => (
-          openInGroup(() => openTerminal(project, target, profileID, profileName), target)
-        )}
-        onOpenFiles={(target) => openInGroup(() => openProjectFiles(project, target), target)}
-        onOpenPage={(target, pageID) => openInGroup(() => openProjectPage(project, target, pageID), target)}
-      />
-    )
+  const sidebarProps: AgentChatActivitySidebarProps = {
+    projects: wb.projects, activitiesByProject: wb.activitiesByProject, loading: wb.projectsLoading, error: wb.projectsError, activeProjectId, projectDirectoryBusy: dirBusy,
+    onSelectProject: (p) => wb.selectProject(p.id), onOpenActivity: wb.openSidebarActivity, onOpenSession: wb.openOrActivateSession,
+    onRenameSession: (project, session) => setModal({ kind: 'renameSession', project, session }),
+    onDeleteSession: (project, session) => setModal({ kind: 'deleteSession', project, session }),
+    onCreateSession: (p, id) => { if (id === undefined) wb.openDraftSession(p); else void wb.openConfiguredSession(p, id) },
+    onOpenHistory: (p) => setHistoryModal({ open: true, projectId: p?.id || activeProjectId }),
+    onAddProject: () => setAddProjectOpen(true), onRenameProject: (project) => setModal({ kind: 'renameProject', project }),
+    onRelinkProject: (project) => void chooseProjectDirectory(project), onArchiveProject: (project) => setModal({ kind: 'archiveProject', project }),
   }
 
-  const renderProjectGroup = (
-    project: AgentChatProject,
-    state: AgentChatProjectTabState,
-    group: AgentChatGroupId,
-    paneVisible: boolean,
-    mobileControls: AgentChatPaneControls,
-  ) => {
-    const projectRunning = project.sessions.some((session) => isSessionRunning(project, session))
-    return (
-      <AgentChatProjectGroup
-        project={project}
-        state={state}
-        group={group}
-        paneVisible={paneVisible}
-        mobileControls={mobileControls}
-        mountedTabKeys={mountedTabKeys}
-        terminalCommands={terminalCommands}
-        secondaryControl={renderSecondaryControl(project, state, mobileControls)}
-        tabTitle={tabTitle}
-        renderTab={(tab, active) => {
-          const conversation = tab.kind === 'agent'
-            ? project.sessions.find((session) => session.id === tab.sessionId)
-            : undefined
-          const conversationSyncRevision = tab.kind === 'agent'
-            ? [
-                conversation?.updated_at ?? '',
-                conversation?.message_count ?? 0,
-                conversation?.running ? 'running' : 'idle',
-                conversationSyncSignals.get(agentChatSessionBindingKey(tab.projectId, tab.sessionId)) ?? 0,
-              ].join(':')
-            : ''
-          const subAgentTab = tab.kind === 'agent'
-            ? state.tabs.find((candidate): candidate is AgentChatSubAgentTab => candidate.kind === 'subagent' && candidate.parentTabId === tab.id)
-            : undefined
-          const activeSubAgentSession = subAgentTab && state.activeTabIds[tabGroup(subAgentTab)] === subAgentTab.id
-            ? {
-                parentSessionId: subAgentTab.parentSessionId,
-                sessionKey: subAgentTab.sessionKey,
-                name: subAgentTab.title,
-              }
-            : null
-          const conversationState = tab.kind === 'subagent'
-            ? conversationStates[mountedAgentChatTabKey(project.id, tab.parentTabId)]
-            : undefined
-          return (
-            <AgentChatTabContent
-              tab={tab}
-              projectType={project.type}
-              active={active}
-              running={projectRunning}
-              conversationSyncRevision={conversationSyncRevision}
-              pendingAction={tab.kind === 'agent' ? pendingActions.get(agentChatSessionBindingKey(project.id, tab.sessionId)) : undefined}
-              onPendingActionConsumed={() => { if (tab.kind === 'agent') consumePendingAction(agentChatSessionBindingKey(project.id, tab.sessionId)) }}
-              conversationState={conversationState}
-              activeSubAgentSession={activeSubAgentSession}
-              composerSettings={composerSettings}
-              tellers={tellers}
-              imagePresets={imagePresets}
-              autoSaveEnabled={autoSaveEnabled}
-              autoSaveDelayMs={autoSaveDelayMs}
-              filesEditorRefreshSignal={filesEditorRefreshSignals.get(project.id) ?? 0}
-              filesTreeRefreshSignal={filesTreeRefreshSignals.get(project.id) ?? 0}
-              projectPageRefreshSignal={projectPageRefreshSignals.get(project.id) ?? 0}
-              renderPage={renderPage}
-              renderReview={renderReview}
-              navigationIntent={documentReviewNavigation?.projectId === tab.projectId ? documentReviewNavigation : null}
-              toolNavigationIntent={toolNavigationByProject[tab.projectId] || null}
-              onDocumentReviewFeedbackOpen={openDocumentReviewFeedback}
-              onOpenPage={(projectID, groupID, pageID) => {
-                const target = projects.find((candidate) => candidate.id === projectID)
-                if (target) openProjectPage(target, groupID, pageID)
-              }}
-              onFlushHandlerChange={registerTabFlushHandler}
-              onFilesSelectedPathChange={setFilesSelectedPath}
-              onOpenProjectFile={openProjectFile}
-              onOpenToolTarget={openToolNavigationTarget}
-              onOpenChangeReview={openChangeReview}
-              onWorkspaceChanged={handleWorkspaceChanged}
-              onRunningChange={handleRunningChange}
-              onConversationStateChange={handleConversationStateChange}
-              onOpenSubAgentSession={(parentTab, target) => {
-                openSubAgentSession(parentTab, target)
-                if (!mobileControls.isMobile) return
-                if (tabGroup(parentTab) === 'primary') mobileControls.openRight()
-                else mobileControls.closePane()
-              }}
-              onDraftCommitted={(message) => commitDraftSession(project.id, tab.id, message)}
-              onCreateSession={(_title, customAgentId) => customAgentId === undefined
-                ? openDraftSessionInProject(project, group)
-                : openConfiguredSessionInProject(project, customAgentId, group)}
-              onBranchSession={(session) => openBranchedSessionInProject(project, session, group)}
-              onTerminalSessionEstablished={(tabID, session) => bindTerminalSession(project.id, tabID, session)}
-              onTerminalTitleChange={(tabID, title) => updateTerminalTitle(project.id, tabID, title)}
-              onTerminalStatusChange={handleTerminalStatusChange}
-            />
-          )
-        }}
-        onFocus={(target) => focusGroup(project.id, target)}
-        onActivate={(target, tabID) => activateTab(project.id, target, tabID)}
-        onClose={(tabIDs) => { void closeTabs(project.id, tabIDs) }}
-        onRename={(tabID, title) => renameTab(project.id, tabID, title)}
-        onTogglePin={(tabID) => togglePinTab(project.id, tabID)}
-        onMoveTab={(sourceID, target, beforeID) => relocateTab(project.id, sourceID, target, beforeID)}
-        onNewAgentTab={(target) => openDraftSessionInProject(project, target)}
-        onNewTerminalTab={(target, profileID, profileName) => (
-          openTerminal(project, target, profileID, profileName)
-        )}
-        onOpenFiles={(target) => openProjectFiles(project, target)}
-        onOpenPage={(target, pageID) => openProjectPage(project, target, pageID)}
-      />
-    )
-  }
+  const tabHost = { wb, composerSettings, tellers, imagePresets, autoSaveEnabled, autoSaveDelayMs, renderPage, renderReview, refreshSignals, docReviewNav, toolNavByProject, conversationStates, openProjectFile, openToolTarget, openDocReviewFeedback, handleWorkspaceChanged, handleConversationStateChange }
 
-  const activeProjectState = activeProject ? workbench.projects[activeProject.id] ?? emptyProjectTabState() : null
-  const secondaryVisible = Boolean(
-    activeProjectState?.secondaryVisible && tabsInGroup(activeProjectState.tabs, 'secondary').length > 0,
+  const renderProjectLayers = (group: AgentChatGroupId, mobileControls: AgentChatPaneControls) => (
+    <div className="relative h-full min-h-0">
+      {wb.projects.map((project) => {
+        const state = wb.workbench.projects[project.id] ?? emptyProjectTabState()
+        const visible = project.id === activeProjectId && (group === 'primary' || isPhone || state.secondaryVisible)
+        const groupEl = (
+          <AgentChatProjectGroup
+            project={project} state={state} group={group} paneVisible={group === 'primary' ? visible && !(secondaryExpanded && !mobileControls.isMobile) : visible}
+            expanded={expandedProjectId === project.id} mobileControls={mobileControls} mountedTabKeys={wb.mountedTabKeys} terminalCommands={wb.terminalCommands} tabTitle={wb.tabTitle}
+            actions={{
+              onFocus: (target) => wb.focusGroup(project.id, target), onActivate: (target, tid) => wb.activateTab(project.id, target, tid),
+              onClose: (ids) => { void wb.closeTabs(project.id, ids) }, onRename: (tid, title) => wb.renameTab(project.id, tid, title),
+              onTogglePin: (tid) => wb.togglePinTab(project.id, tid), onMoveTab: (src, target, before) => wb.relocateTab(project.id, src, target, before),
+              onNewAgentTab: (target) => wb.openDraftSession(project, target), onNewTerminalTab: (target, id, name) => wb.openTerminal(project, target, id, name),
+              onOpenFiles: (target) => wb.openProjectFiles(project, target), onOpenPage: (target, pid) => wb.openProjectPage(project, target, pid),
+              onShowSecondary: () => (mobileControls.isMobile ? mobileControls.openRight() : wb.showSecondaryPane(project.id)),
+              onHideSecondary: () => (mobileControls.isMobile ? mobileControls.closePane() : wb.hideSecondaryPane(project.id)),
+              onToggleExpanded: !isPhone && !mobileControls.isMobile ? () => { setExpandedProjectId((cur) => (cur === project.id ? null : project.id)); wb.focusGroup(project.id, 'secondary') } : undefined,
+            }}
+            renderTab={(tab, active) => <TabContent tab={tab} project={project} state={state} group={group} active={active} mobileControls={mobileControls} host={tabHost} />}
+          />
+        )
+        return (
+          <section key={project.id} hidden={!visible} aria-hidden={!visible} className="absolute inset-0 flex min-h-0 flex-col">
+            {group === 'primary' ? (
+              <>
+                <ProjectDevelopmentTools projectId={project.id} visible={visible} refreshSignal={refreshSignals.editor.get(project.id) ?? 0} beforeAction={() => wb.flushProjectDrafts(project.id)} onOpenFile={(path) => wb.openProjectFiles(project, 'secondary', path)} />
+                <div className="min-h-0 flex-1">{groupEl}</div>
+              </>
+            ) : groupEl}
+          </section>
+        )
+      })}
+    </div>
   )
-  const secondaryExpanded = secondaryVisible && !isPhone && activeProjectState?.focusedGroup === 'secondary' && expandedProjectId === activeProjectId
-  useEffect(() => {
-    if (expandedProjectId !== activeProjectId || !secondaryVisible || isPhone || activeProjectState?.focusedGroup === 'primary') {
-      setExpandedProjectId(null)
-    }
-  }, [activeProjectId, expandedProjectId, secondaryVisible, isPhone, activeProjectState?.focusedGroup])
 
-  const secondaryProjectLayers = projects.map((project) => {
-    const state = workbench.projects[project.id] ?? emptyProjectTabState()
-    const visible = project.id === activeProjectId && (isPhone || state.secondaryVisible)
-    return (
-      <section key={project.id} hidden={!visible} aria-hidden={!visible} className="absolute inset-0 flex min-h-0 flex-col">
-        {renderProjectGroup(project, state, 'secondary', visible, DESKTOP_SECONDARY_PANE_CONTROLS)}
-      </section>
-    )
-  })
+  const renameKind = modal?.kind === 'renameProject' || modal?.kind === 'renameSession' ? modal : null
+  const confirmKind = modal?.kind === 'deleteSession' || modal?.kind === 'archiveProject' ? modal : null
 
   return (
     <>
-      <AgentChatTabDragContext
-        workbench={workbench}
-        onMoveTab={relocateTab}
-      >
+      <AgentChatTabDragContext workbench={wb.workbench} onMoveTab={wb.relocateTab}>
         <AgentChatWorkspaceSurface
-          sidebarProps={treeProps}
+          sidebarProps={sidebarProps}
           secondaryPane={{
-            focused: activeProjectState?.focusedGroup === 'secondary',
-            onFocus: (focused) => { if (activeProject) focusGroup(activeProject.id, focused ? 'secondary' : 'primary') },
-            available: Boolean(activeProjectState && tabsInGroup(activeProjectState.tabs, 'secondary').length),
-            content: <div className="relative h-full min-h-0">{secondaryProjectLayers}</div>,
-            visible: secondaryVisible,
-            expanded: secondaryExpanded,
+            focused: activeState?.focusedGroup === 'secondary', onFocus: (f) => { if (activeProject) wb.focusGroup(activeProject.id, f ? 'secondary' : 'primary') },
+            available: Boolean(activeState && tabsInGroup(activeState.tabs, 'secondary').length), visible: secondaryVisible, expanded: secondaryExpanded,
             layoutKey: `nova-agent-chat-secondary-layout:v1:${activeProjectId || 'empty'}`,
-            onOpen: () => {
-              if (activeProject) showSecondaryPane(activeProject.id)
-            },
-            onClose: () => {
-              if (activeProject) hideSecondaryPane(activeProject.id)
-            },
+            onOpen: () => { if (activeProject) wb.showSecondaryPane(activeProject.id) }, onClose: () => { if (activeProject) wb.hideSecondaryPane(activeProject.id) },
+            content: renderProjectLayers('secondary', DESKTOP_SECONDARY_PANE_CONTROLS),
           }}
         >
-          {(controls) => {
-            const projectLayers = projects.map((project) => {
-              const state = workbench.projects[project.id] ?? emptyProjectTabState()
-              const visible = project.id === activeProjectId
-              return (
-                <section key={project.id} hidden={!visible} aria-hidden={!visible} className="absolute inset-0 flex min-h-0 flex-col">
-                  <ProjectDevelopmentTools
-                    projectId={project.id} visible={visible}
-                    refreshSignal={filesEditorRefreshSignals.get(project.id) ?? 0}
-                    beforeAction={() => flushProjectDrafts(project.id)}
-                    onOpenFile={path => openProjectFiles(project, 'secondary', path)}
-                  />
-                  <div className="min-h-0 flex-1">{renderProjectGroup(project, state, 'primary', visible && !(secondaryExpanded && !controls.isMobile), controls)}</div>
-                </section>
-              )
-            })
-
-            const workbenchContent =
-              projectsLoading ? (
-                <LoadingState label={t('router.loading')} layout="conversation" className="h-full min-h-0" />
-              ) : activeProject?.status === 'missing' ? (
-                <EmptyState
-                  variant="page"
-                  icon={FolderX}
-                  title={t('agentChat.project.missing')}
-                  description={activeProject.path}
-                  action={{
-                    label: t(projectDirectoryBusy ? 'agentChat.project.selectingDirectory' : 'agentChat.project.relink'),
-                    onClick: () => void chooseProjectDirectory(activeProject),
-                  }}
-                />
-              ) : activeProject ? (
-                <div className="relative h-full min-h-0">{projectLayers}</div>
-              ) : (
-                <EmptyState
-                  variant="page"
-                  icon={FolderPlus}
-                  title={t('agentChat.empty.noWorkspace')}
-                  action={{
-                    label: t(projectDirectoryBusy ? 'agentChat.project.selectingDirectory' : 'agentChat.project.add'),
-                    onClick: () => setAddProjectOpen(true),
-                  }}
-                />
-              )
-            return workbenchContent
-          }}
+          {(controls) => wb.projectsLoading ? <LoadingState label={t('router.loading')} layout="conversation" className="h-full min-h-0" />
+            : activeProject?.status === 'missing' ? <EmptyState variant="page" icon={FolderX} title={t('agentChat.project.missing')} description={activeProject.path} action={{ label: t(dirBusy ? 'agentChat.project.selectingDirectory' : 'agentChat.project.relink'), onClick: () => void chooseProjectDirectory(activeProject) }} />
+            : activeProject ? renderProjectLayers('primary', controls)
+            : <EmptyState variant="page" icon={FolderPlus} title={t('agentChat.empty.noWorkspace')} action={{ label: t(dirBusy ? 'agentChat.project.selectingDirectory' : 'agentChat.project.add'), onClick: () => setAddProjectOpen(true) }} />}
         </AgentChatWorkspaceSurface>
       </AgentChatTabDragContext>
+
       <AgentChatAddProjectDialog
-        open={addProjectOpen}
-        novaDir={novaDir}
-        imagePresets={imagePresets}
-        defaultImagePresetId={composerSettings.values?.ide_image_preset_id || 'game-cg'}
-        onOpenChange={setAddProjectOpen}
-        onOpenDirectory={() => chooseProjectDirectory()}
-        onBeforeCreateBook={onBeforeCreateBook}
-        onBookCreated={handleBookCreated}
-        onBooksChange={onBooksChange ?? (() => undefined)}
+        open={addProjectOpen} novaDir={novaDir} imagePresets={imagePresets} defaultImagePresetId={composerSettings.values?.ide_image_preset_id || 'game-cg'}
+        onOpenChange={setAddProjectOpen} onOpenDirectory={() => chooseProjectDirectory()} onBeforeCreateBook={onBeforeCreateBook} onBooksChange={onBooksChange ?? (() => undefined)}
+        onBookCreated={async (ws, pid) => { const created = (await wb.refreshProjects())?.find((p) => p.id === pid || p.path === ws); if (created) wb.selectProject(created.id); await Promise.resolve(onBookCreated?.(ws)) }}
       />
       <AgentChatSessionHistoryDialog
-        open={historyOpen}
-        projects={projects}
-        currentProjectId={activeProjectId}
-        initialProjectId={historyProjectId}
-        onOpenChange={setHistoryOpen}
-        onOpenSession={openHistorySession}
-        onRenameSession={(item, title) => renameSession(item.project_id, item.session, title)}
-        onDeleteSession={(item) => deleteSession(item.project_id, item.session)}
+        open={historyModal.open} projects={wb.projects} currentProjectId={activeProjectId} initialProjectId={historyModal.projectId}
+        onOpenChange={(open) => setHistoryModal((cur) => ({ ...cur, open }))} onOpenSession={wb.openHistorySession}
+        onRenameSession={(item, title) => wb.renameSession(item.project_id, item.session, title)} onDeleteSession={(item) => wb.deleteSession(item.project_id, item.session)}
       />
-      <AgentChatRenameDialog
-        open={Boolean(renameTarget)}
-        initialValue={renameTarget?.name || renameTarget?.path || ''}
-        title={t('agentChat.project.renameTitle')}
-        description={t('agentChat.project.renameDescription')}
-        label={t('agentChat.project.name')}
-        requiredMessage={t('agentChat.project.nameRequired')}
-        inputId="agent-chat-project-name"
-        onOpenChange={(open) => {
-          if (!open) setRenameTarget(null)
-        }}
-        onRename={renameProject}
-      />
-      <AgentChatRenameDialog
-        open={Boolean(sessionRenameTarget)}
-        initialValue={sessionRenameTarget?.session.title || ''}
-        title={t('chat.renameSession')}
-        description={t('agentChat.sidebar.renameSessionDescription')}
-        label={t('chat.sessionTitle')}
-        requiredMessage={t('agentChat.sidebar.sessionTitleRequired')}
-        inputId="agent-chat-session-title"
-        onOpenChange={(open) => {
-          if (!open) setSessionRenameTarget(null)
-        }}
-        onRename={(title) => {
-          if (!sessionRenameTarget) return
-          return renameSession(sessionRenameTarget.project.id, sessionRenameTarget.session, title)
-        }}
+      <RenameDialog
+        open={Boolean(renameKind)} initialValue={renameKind?.kind === 'renameProject' ? (renameKind.project.name || renameKind.project.path) : (renameKind?.session.title || '')}
+        title={t(renameKind?.kind === 'renameProject' ? 'agentChat.project.renameTitle' : 'chat.renameSession')}
+        description={t(renameKind?.kind === 'renameProject' ? 'agentChat.project.renameDescription' : 'agentChat.sidebar.renameSessionDescription')}
+        label={t(renameKind?.kind === 'renameProject' ? 'agentChat.project.name' : 'chat.sessionTitle')}
+        requiredMessage={t(renameKind?.kind === 'renameProject' ? 'agentChat.project.nameRequired' : 'agentChat.sidebar.sessionTitleRequired')}
+        inputId={renameKind?.kind === 'renameProject' ? 'agent-chat-project-name' : 'agent-chat-session-title'}
+        onOpenChange={(open) => { if (!open) setModal(null) }}
+        onRename={async (value) => { if (!renameKind) return; if (renameKind.kind === 'renameProject') { await renameAgentChatProject(renameKind.project.id, value); await wb.refreshProjects() } else await wb.renameSession(renameKind.project.id, renameKind.session, value) }}
       />
       <ConfirmDialog
-        open={Boolean(sessionDeleteTarget)}
-        onOpenChange={(open) => {
-          if (!open) setSessionDeleteTarget(null)
-        }}
-        title={t('agentChat.sidebar.deleteTitle')}
-        description={t('agentChat.sidebar.deleteDescription', {
-          title: sessionDeleteTarget?.session.title || t('chat.untitledSession'),
-        })}
-        tone="danger"
-        confirmLabel={t('common.delete')}
+        open={Boolean(confirmKind)} onOpenChange={(open) => { if (!open) setModal(null) }} tone="danger"
+        title={t(confirmKind?.kind === 'archiveProject' ? 'agentChat.project.archiveTitle' : 'agentChat.sidebar.deleteTitle')}
+        description={confirmKind?.kind === 'archiveProject' ? t('agentChat.project.archiveDescription', { name: confirmKind.project.name || confirmKind.project.path }) : t('agentChat.sidebar.deleteDescription', { title: confirmKind?.kind === 'deleteSession' ? (confirmKind.session.title || t('chat.untitledSession')) : '' })}
+        confirmLabel={t(confirmKind?.kind === 'archiveProject' ? 'agentChat.project.archive' : 'common.delete')}
+        pendingLabel={confirmKind?.kind === 'archiveProject' ? t('agentChat.project.archiving') : undefined}
+        detailContent={confirmKind?.kind === 'archiveProject' ? <div className="truncate rounded border border-[var(--nova-border)] bg-[var(--nova-surface-2)] px-2.5 py-2 text-xs text-[var(--nova-text-faint)]">{confirmKind.project.path}</div> : null}
         onConfirm={async () => {
-          if (!sessionDeleteTarget) return
-          await deleteSession(sessionDeleteTarget.project.id, sessionDeleteTarget.session)
-          setSessionDeleteTarget(null)
+          if (!confirmKind) return false
+          if (confirmKind.kind === 'deleteSession') { await wb.deleteSession(confirmKind.project.id, confirmKind.session); setModal(null); return true }
+          if (!(await wb.flushProjectDrafts(confirmKind.project.id))) return false
+          await archiveAgentChatProject(confirmKind.project.id); wb.bumpRefreshSeq()
+          wb.applyReconciledProjects(wb.projectsRef.current.filter((p) => p.id !== confirmKind.project.id))
+          return true
         }}
-      />
-      <ConfirmDialog
-        open={Boolean(archiveTarget)}
-        onOpenChange={(open) => {
-          if (!open) setArchiveTarget(null)
-        }}
-        title={t('agentChat.project.archiveTitle')}
-        description={t('agentChat.project.archiveDescription', {
-          name: archiveTarget?.name || archiveTarget?.path,
-        })}
-        confirmLabel={t('agentChat.project.archive')}
-        pendingLabel={t('agentChat.project.archiving')}
-        tone="danger"
-        detailContent={
-          archiveTarget ? (
-            <div
-              className="truncate rounded border border-[var(--nova-border)] bg-[var(--nova-surface-2)] px-2.5 py-2 text-xs text-[var(--nova-text-faint)]"
-            >
-              {archiveTarget.path}
-            </div>
-          ) : null
-        }
-        onConfirm={archiveProject}
       />
     </>
   )
 }
 
-function toolNavigationPage(target: Exclude<ToolNavigationTarget, { kind: 'workspace_file' }>): AgentChatPageId | null {
-  if (target.kind === 'lore_item') return 'lore'
-  return null
+/** Keeps sidebar visibility state outside the live conversation tree. */
+function AgentChatWorkspaceSurface({ sidebarProps, secondaryPane, children }: {
+  sidebarProps: AgentChatActivitySidebarProps
+  secondaryPane: { available: boolean; focused: boolean; onFocus: (f: boolean) => void; content: ReactNode; visible: boolean; expanded: boolean; layoutKey: string; onOpen: () => void; onClose: () => void }
+  children: ReactNode | ((controls: AdaptiveSurfaceControls) => ReactNode)
+}) {
+  const { t } = useTranslation()
+  const [sidebarVisible, setSidebarVisible] = useState(readSidebarVisible)
+  const toggleSidebar = useCallback(() => setSidebarVisible((v) => !v), [])
+  useEffect(() => { persistSidebarVisible(sidebarVisible) }, [sidebarVisible])
+  const sidebar = useMemo(() => <AgentChatActivitySidebar {...sidebarProps} />, [sidebarProps])
+  return (
+    <div className="h-full min-h-0" data-agent-chat-surface data-sidebar-visible={sidebarVisible} data-secondary-expanded={secondaryPane.expanded && secondaryPane.visible}>
+      <ResourceWorkspace
+        title={t('workbench.activity.agentchat')} className="h-full min-h-0" collapseAt={720}
+        secondaryView={{ available: secondaryPane.available, open: secondaryPane.focused, onOpenChange: secondaryPane.onFocus, returnToContentOnSelection: false, label: t('workbench.mobile.secondary') }}
+        contentViews={{ value: 'content', items: [{ value: 'content', label: t('workbench.mobile.primary') }], onValueChange: () => {} }}
+        desktopOverlay={<AgentChatSidebarToggle visible={sidebarVisible} onToggle={toggleSidebar} tree={sidebarProps} />}
+        leftResize={{ layoutKey: 'nova-agent-chat-activity-layout', label: t('layout.resize.sidebar'), defaultSize: '260px', minSize: '200px', maxSize: '36%', mainMinSize: '320px' }}
+        left={{ id: 'agent-chat-activity', side: 'left', title: t('agentChat.sidebar.projects'), content: sidebar, desktopClassName: 'h-full min-h-0 min-w-0', desktopVisible: sidebarVisible }}
+        rightExpanded={secondaryPane.expanded}
+        rightResize={{ layoutKey: secondaryPane.layoutKey, label: t('agentChat.tabs.resizeSplit'), defaultSize: '66%', minSize: '280px', maxSize: '75%', mainMinSize: '360px' }}
+        right={{ id: 'agent-chat-secondary', side: 'right', title: t('agentChat.tabs.secondaryWorkspace'), content: secondaryPane.content, desktopClassName: 'h-full min-h-0 min-w-0', desktopVisible: secondaryPane.visible, onOpen: secondaryPane.onOpen, onClose: secondaryPane.onClose }}
+      >{children}</ResourceWorkspace>
+    </div>
+  )
+}
+
+function TabContent({ tab, project, state, group, active, mobileControls, host }: {
+  tab: AgentChatTab; project: AgentChatProject; state: AgentChatProjectTabState; group: AgentChatGroupId; active: boolean; mobileControls: AgentChatPaneControls
+  host: {
+    wb: ReturnType<typeof useAgentChatWorkbench>; composerSettings: WritingComposerSettingsController; tellers: Teller[]; imagePresets: ImagePreset[]
+    autoSaveEnabled: boolean; autoSaveDelayMs: number; renderPage: AgentChatViewProps['renderPage']; renderReview: AgentChatViewProps['renderReview']
+    refreshSignals: { editor: ReadonlyMap<string, number>; tree: ReadonlyMap<string, number>; page: ReadonlyMap<string, number> }
+    docReviewNav: AgentChatDocumentReviewNavigation | null; toolNavByProject: Record<string, ToolNavigationIntent>; conversationStates: Record<string, AgentChatConversationState>
+    openProjectFile: (pid: string, path: string, g: AgentChatGroupId) => void; openToolTarget: (pid: string, g: AgentChatGroupId, t: ToolNavigationTarget) => void
+    openDocReviewFeedback: (pid: string, sel: ReviewFeedbackSelection, c: ReviewFeedbackComment) => void
+    handleWorkspaceChanged: (pid: string, ws: string, paths: string[], meta: WorkspaceChangeMetadata) => void | Promise<void>
+    handleConversationStateChange: (pid: string, tid: string, s: AgentChatConversationState) => void
+  }
+}) {
+  const { wb } = host
+  const dev = useProjectDevelopment(tab.projectId, tab.kind === 'agent' && active)
+  const messageTransform = useCallback((msg: string) => (dev.source ? buildDevelopmentMessage(msg, dev.source, dev.feedback) : msg), [dev.source, dev.feedback])
+  useEffect(() => { if (active && tab.kind === 'agent' && !tab.draft) writeAgentChatActiveSession(tab.projectId, tab.sessionId) }, [active, tab])
+
+  const docReview = useDocumentReview({ projectId: project.type === 'book' && (tab.kind === 'agent' || tab.kind === 'page') ? tab.projectId : '', agentVisible: true, onShowAgent: noop })
+  const docReviewController = useMemo(() => ({ comments: docReview.visibleComments, onCreate: docReview.addComment, onUpdate: docReview.editComment, onDelete: docReview.removeComment }), [docReview.addComment, docReview.editComment, docReview.removeComment, docReview.visibleComments])
+  const reviewFeedback = useMemo<ReviewFeedbackBatch | null>(() => (docReview.feedback ? [docReview.feedback] : null), [docReview.feedback])
+  const handleFlush = useCallback((h: EditorFlushHandler | null) => wb.registerTabFlushHandler(tab.projectId, tab.id, h), [tab.id, tab.projectId, wb.registerTabFlushHandler])
+  const handleWorkspace = useCallback((ws: string, paths: string[], meta: WorkspaceChangeMetadata) => host.handleWorkspaceChanged(tab.projectId, ws, paths, meta), [host.handleWorkspaceChanged, tab.projectId])
+  const handleConvState = useCallback((s: AgentChatConversationState) => host.handleConversationStateChange(tab.projectId, tab.id, s), [host.handleConversationStateChange, tab.id, tab.projectId])
+  const parentToolNav = useToolNavigation()
+  const toolNav = useMemo(() => ({
+    workspace: tab.workspace,
+    open: (target: ToolNavigationTarget) => (target.kind === 'config_resource' && target.resource === 'agent_profile' ? parentToolNav?.open(target) : host.openToolTarget(tab.projectId, tab.group, target)),
+  }), [host.openToolTarget, parentToolNav, tab.group, tab.projectId, tab.workspace])
+
+  switch (tab.kind) {
+    case 'agent': {
+      const isBook = project.type === 'book'; const conv = project.sessions.find((s) => s.id === tab.sessionId); const bindKey = sessionKey(tab.projectId, tab.sessionId)
+      const subTab = state.tabs.find((c): c is AgentChatSubAgentTab => c.kind === 'subagent' && c.parentTabId === tab.id)
+      const activeSubAgent = subTab && state.activeTabIds[subTab.group] === subTab.id ? { parentSessionId: subTab.parentSessionId, sessionKey: subTab.sessionKey, name: subTab.title } : null
+      return (
+        <ToolNavigationProvider value={toolNav}>
+          <AgentChatConversationTab
+            projectId={tab.projectId} projectType={project.type} workspace={tab.workspace} sessionId={tab.sessionId} draft={tab.draft} active={active}
+            syncRevision={`${conv?.updated_at ?? ''}:${conv?.message_count ?? 0}:${conv?.running ? 'running' : 'idle'}:${wb.syncSignals.get(bindKey) ?? 0}`}
+            pendingAction={dev.isPending ? undefined : wb.pendingActions.get(bindKey)} onPendingActionConsumed={() => wb.consumePendingAction(bindKey)}
+            messageTransform={messageTransform} quickPromptScope={dev.source ? 'extensions' : undefined} composerSettings={host.composerSettings} tellers={host.tellers} imagePresets={host.imagePresets}
+            reviewFeedback={isBook ? reviewFeedback : null}
+            onReviewFeedbackOpen={isBook ? (sel, c) => host.openDocReviewFeedback(tab.projectId, sel, c) : undefined}
+            onReviewFeedbackRemove={isBook ? (_sel, id) => docReview.removeFeedback(id) : undefined}
+            onReviewFeedbackSubmitted={isBook ? (b) => b.forEach(docReview.submitFeedback) : undefined}
+            onReviewFeedbackSubmissionFailed={isBook ? (b) => b.forEach(docReview.restoreFeedback) : undefined}
+            onOpenChangeReview={isBook ? (threadID, groupID) => wb.openTab({ kind: 'review', id: createTabId('review'), projectId: tab.projectId, workspace: tab.workspace, group: oppositeOfConversationGroup(wb.workbenchRef.current.projects[tab.projectId] ?? emptyProjectTabState()), threadID, groupID: groupID || undefined }) : undefined}
+            onWorkspaceChanged={handleWorkspace} onRunningChange={wb.handleRunningChange} onConversationStateChange={handleConvState} activeSubAgentSession={activeSubAgent}
+            onDraftCommitted={(msg) => { wb.patchProjectTabs(project.id, (t) => (t.id === tab.id && t.kind === 'agent' && t.draft ? { ...t, draft: undefined, pendingTitle: draftSessionTitle(msg) } : t)); void wb.refreshProjects() }}
+            onCreateSession={(_title, id) => (id === undefined ? wb.openDraftSession(project, group) : wb.openConfiguredSession(project, id, group))}
+            onBranchSession={(s) => { wb.setProjects((cur) => cur.map((c) => (c.id !== project.id ? c : { ...c, total: c.sessions.some((x) => x.id === s.id) ? c.total : c.total + 1, sessions: [s, ...c.sessions.filter((x) => x.id !== s.id)] }))); wb.openSessionTab(project, s, group); void wb.refreshProjects() }}
+            onSubAgentSessionOpen={(target: AgentSubAgentSessionTarget) => {
+              if (target.parentSessionId !== tab.sessionId) return
+              wb.openTab({ kind: 'subagent', id: createTabId('subagent'), projectId: tab.projectId, workspace: tab.workspace, group: tab.group === 'primary' ? 'secondary' : 'primary', parentTabId: tab.id, parentSessionId: target.parentSessionId, sessionKey: target.sessionKey, title: target.name })
+              if (mobileControls.isMobile) { if (tab.group === 'primary') mobileControls.openRight(); else mobileControls.closePane() }
+            }}
+          />
+        </ToolNavigationProvider>
+      )
+    }
+    case 'subagent': {
+      const parent = host.conversationStates[tabKey(project.id, tab.parentTabId)]
+      return <AgentSubAgentSessionPanel chrome="tab" projectId={tab.projectId} messages={parent?.messages ?? []} sessionKey={tab.sessionKey} onResolveAsk={parent?.onResolveAsk} />
+    }
+    case 'terminal':
+      return <TerminalTabView tab={tab} active={active} onSessionEstablished={(id, s) => wb.bindTerminalSession(project.id, id, s)} onTitleChange={(id, title) => wb.updateTerminalTitle(project.id, id, title)} onStatusChange={wb.handleTerminalStatusChange} />
+    case 'files':
+      return (
+        <Suspense fallback={<div className="flex h-full items-center justify-center text-xs text-[var(--nova-text-muted)]">…</div>}>
+          <FilesTab projectId={tab.projectId} workspace={tab.workspace} selectedPath={tab.selectedPath ?? null} autoSaveEnabled={host.autoSaveEnabled} autoSaveDelayMs={host.autoSaveDelayMs}
+            editorRefreshSignal={host.refreshSignals.editor.get(project.id) ?? 0} treeRefreshSignal={host.refreshSignals.tree.get(project.id) ?? 0}
+            onSelectedPathChange={(path) => wb.patchProjectTabs(tab.projectId, (t) => (t.id === tab.id && t.kind === 'files' ? { ...t, selectedPath: path || undefined } : t))}
+            onFlushHandlerChange={handleFlush} onWorkspaceChanged={handleWorkspace} />
+        </Suspense>
+      )
+    case 'page':
+      return (
+        <ToolNavigationProvider value={toolNav}>
+          {host.renderPage(tab.projectId, tab.workspace, tab.pageId, {
+            projectType: project.type, navigationIntent: host.docReviewNav?.projectId === tab.projectId ? host.docReviewNav : null,
+            toolNavigationIntent: host.toolNavByProject[tab.projectId] || null, documentReview: docReviewController,
+            refreshSignal: host.refreshSignals.page.get(project.id) ?? 0, onFlushHandlerChange: handleFlush,
+            openPage: (pageId) => wb.openProjectPage(project, tab.group, pageId), onWorkspaceChanged: (paths, meta) => host.handleWorkspaceChanged(tab.projectId, tab.workspace, paths, meta),
+          })}
+        </ToolNavigationProvider>
+      )
+    case 'review':
+      return <>{host.renderReview(tab, project.sessions.some((s) => wb.isSessionRunning(project, s)), { openFile: (path) => host.openProjectFile(tab.projectId, path, tab.group), onWorkspaceChanged: (paths) => host.handleWorkspaceChanged(tab.projectId, tab.workspace, paths, { impact: 'structure', origin: 'external' }) })}</>
+  }
 }

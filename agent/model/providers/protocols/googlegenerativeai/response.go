@@ -7,46 +7,40 @@ import (
 	"strings"
 
 	"github.com/alfredxw/denova/agent/model/providers"
+	"github.com/alfredxw/denova/agent/model/providers/protocols/internal/llmhttp"
 	agentschema "github.com/alfredxw/denova/agent/schema"
 	"google.golang.org/genai"
 )
 
 const (
 	extraKeyRequestID  = "google-request-id"
-	extraKeyProvider   = "provider"
-	extraKeyProtocol   = "protocol"
 	extraKeyResponseID = "response_id"
-	extraKeyModel      = "model"
 )
 
-func responseMessage(response *genai.GenerateContentResponse, config providers.ModelConfig) (*agentschema.Message, error) {
-	if response == nil {
+func responseMessage(resp *genai.GenerateContentResponse, config providers.ModelConfig) (*agentschema.Message, error) {
+	if resp == nil {
 		return nil, fmt.Errorf("google generative AI: empty response")
 	}
-	candidate := firstCandidate(response)
-	if candidate == nil || candidate.Content == nil {
-		if response.PromptFeedback != nil && response.PromptFeedback.BlockReasonMessage != "" {
-			return nil, fmt.Errorf("google generative AI: %s", response.PromptFeedback.BlockReasonMessage)
+	cand := firstCandidate(resp)
+	if cand == nil || cand.Content == nil {
+		if resp.PromptFeedback != nil && resp.PromptFeedback.BlockReasonMessage != "" {
+			return nil, fmt.Errorf("google generative AI: %s", resp.PromptFeedback.BlockReasonMessage)
 		}
 		return nil, fmt.Errorf("google generative AI: response has no candidate")
 	}
-	message := &agentschema.Message{
-		Role: agentschema.Assistant,
-		ResponseMeta: &agentschema.ResponseMeta{
-			FinishReason: string(candidate.FinishReason),
-			Usage:        responseUsage(response.UsageMetadata),
-		},
-		Extra: responseExtra(response, config),
+	msg := &agentschema.Message{
+		Role:         agentschema.Assistant,
+		ResponseMeta: &agentschema.ResponseMeta{FinishReason: string(cand.FinishReason), Usage: responseUsage(resp.UsageMetadata)},
+		Extra:        responseExtra(resp, config),
 	}
-	var content strings.Builder
-	var reasoning strings.Builder
-	replayParts := make([]*genai.Part, 0, len(candidate.Content.Parts))
-	toolIndex := 0
-	for _, original := range candidate.Content.Parts {
-		if original == nil {
+	var content, reasoning strings.Builder
+	replayParts := make([]*genai.Part, 0, len(cand.Content.Parts))
+	toolIdx := 0
+	for _, orig := range cand.Content.Parts {
+		if orig == nil {
 			continue
 		}
-		part := responsePart(original)
+		part := responsePart(orig)
 		if partReplayable(part) {
 			replayParts = append(replayParts, part)
 		}
@@ -56,55 +50,50 @@ func responseMessage(response *genai.GenerateContentResponse, config providers.M
 			content.WriteString(part.Text)
 		}
 		if part.FunctionCall != nil {
-			arguments, err := json.Marshal(part.FunctionCall.Args)
+			tc, err := encodeFunctionCall(part.FunctionCall, &toolIdx, "google generative AI")
 			if err != nil {
-				return nil, fmt.Errorf("google generative AI: encode tool call %q: %w", part.FunctionCall.Name, err)
+				return nil, err
 			}
-			index := toolIndex
-			toolIndex++
-			message.ToolCalls = append(message.ToolCalls, agentschema.ToolCall{
-				Index: &index,
-				ID:    part.FunctionCall.ID,
-				Type:  "function",
-				Function: agentschema.FunctionCall{
-					Name:      part.FunctionCall.Name,
-					Arguments: string(arguments),
-				},
-			})
+			msg.ToolCalls = append(msg.ToolCalls, tc)
 		}
 	}
-	message.Content = content.String()
-	message.ReasoningContent = reasoning.String()
-	continuation, err := responseContinuation(replayParts, config)
-	if err != nil {
-		return nil, err
+	msg.Content, msg.ReasoningContent = content.String(), reasoning.String()
+	if len(replayParts) > 0 {
+		cont, err := providers.NewContinuation(config, replayParts)
+		if err != nil {
+			return nil, err
+		}
+		msg.Extra[providers.ExtraKeyContinuation] = cont
 	}
-	if continuation != nil {
-		message.Extra[providers.ExtraKeyContinuation] = continuation
-	}
-	return message, nil
+	return msg, nil
 }
 
-func firstCandidate(response *genai.GenerateContentResponse) *genai.Candidate {
-	if response == nil {
+func encodeFunctionCall(fc *genai.FunctionCall, nextIdx *int, scope string) (agentschema.ToolCall, error) {
+	args, err := json.Marshal(fc.Args)
+	if err != nil {
+		return agentschema.ToolCall{}, fmt.Errorf("%s: encode tool call %q: %w", scope, fc.Name, err)
+	}
+	idx := *nextIdx
+	*nextIdx++
+	return agentschema.ToolCall{
+		Index: &idx, ID: fc.ID, Type: "function",
+		Function: agentschema.FunctionCall{Name: fc.Name, Arguments: string(args)},
+	}, nil
+}
+
+func firstCandidate(resp *genai.GenerateContentResponse) *genai.Candidate {
+	if resp == nil {
 		return nil
 	}
-	for _, candidate := range response.Candidates {
-		if candidate != nil && candidate.Index == 0 {
-			return candidate
+	for _, c := range resp.Candidates {
+		if c != nil && c.Index == 0 {
+			return c
 		}
 	}
-	if len(response.Candidates) != 0 {
-		return response.Candidates[0]
+	if len(resp.Candidates) != 0 {
+		return resp.Candidates[0]
 	}
 	return nil
-}
-
-func responseContinuation(parts []*genai.Part, config providers.ModelConfig) (any, error) {
-	if len(parts) == 0 {
-		return nil, nil
-	}
-	return providers.NewContinuation(config, parts)
 }
 
 func responseUsage(usage *genai.GenerateContentResponseUsageMetadata) *agentschema.TokenUsage {
@@ -112,41 +101,23 @@ func responseUsage(usage *genai.GenerateContentResponseUsageMetadata) *agentsche
 		return nil
 	}
 	return &agentschema.TokenUsage{
-		PromptTokens:     int(usage.PromptTokenCount),
-		CompletionTokens: int(usage.CandidatesTokenCount + usage.ThoughtsTokenCount),
-		TotalTokens:      int(usage.TotalTokenCount),
-		PromptTokenDetails: agentschema.PromptTokenDetails{
-			CachedTokens: int(usage.CachedContentTokenCount),
-		},
-		CompletionTokensDetails: agentschema.CompletionTokensDetails{
-			ReasoningTokens: int(usage.ThoughtsTokenCount),
-		},
+		PromptTokens:            int(usage.PromptTokenCount),
+		CompletionTokens:        int(usage.CandidatesTokenCount + usage.ThoughtsTokenCount),
+		TotalTokens:             int(usage.TotalTokenCount),
+		PromptTokenDetails:      agentschema.PromptTokenDetails{CachedTokens: int(usage.CachedContentTokenCount)},
+		CompletionTokensDetails: agentschema.CompletionTokensDetails{ReasoningTokens: int(usage.ThoughtsTokenCount)},
 	}
 }
 
-func responseExtra(response *genai.GenerateContentResponse, config providers.ModelConfig) map[string]any {
-	result := map[string]any{
-		extraKeyProvider: string(config.Provider),
-		extraKeyProtocol: string(providers.ProtocolGoogleGenerativeAI),
-	}
-	if response == nil {
-		return result
-	}
-	if response.ResponseID != "" {
-		result[extraKeyResponseID] = response.ResponseID
-	}
-	if response.ModelVersion != "" {
-		result[extraKeyModel] = response.ModelVersion
-	}
-	if response.SDKHTTPResponse != nil {
-		for _, name := range []string{"x-request-id", "request-id", "x-goog-request-id"} {
-			if value := strings.TrimSpace(response.SDKHTTPResponse.Headers.Get(name)); value != "" {
-				result[extraKeyRequestID] = value
-				break
-			}
+func responseExtra(resp *genai.GenerateContentResponse, config providers.ModelConfig) map[string]any {
+	var id, model, reqID string
+	if resp != nil {
+		id, model = resp.ResponseID, resp.ModelVersion
+		if resp.SDKHTTPResponse != nil {
+			reqID = llmhttp.FirstHeader(resp.SDKHTTPResponse.Headers, "x-request-id", "request-id", "x-goog-request-id")
 		}
 	}
-	return result
+	return llmhttp.ResponseExtra(string(config.Provider), string(providers.ProtocolGoogleGenerativeAI), id, model, extraKeyRequestID, reqID)
 }
 
 type streamState struct {
@@ -156,89 +127,67 @@ type streamState struct {
 	sentMetadata  bool
 }
 
-func (state *streamState) convert(response *genai.GenerateContentResponse, config providers.ModelConfig) ([]*agentschema.Message, error) {
-	if response == nil {
+func (s *streamState) convert(resp *genai.GenerateContentResponse, config providers.ModelConfig) ([]*agentschema.Message, error) {
+	if resp == nil {
 		return nil, nil
 	}
-	candidate := firstCandidate(response)
-	result := make([]*agentschema.Message, 0)
-	if !state.sentMetadata {
-		result = append(result, &agentschema.Message{Role: agentschema.Assistant, Extra: responseExtra(response, config)})
-		state.sentMetadata = true
+	cand := firstCandidate(resp)
+	var out []*agentschema.Message
+	if !s.sentMetadata {
+		out = append(out, &agentschema.Message{Role: agentschema.Assistant, Extra: responseExtra(resp, config)})
+		s.sentMetadata = true
 	}
-	if candidate != nil && candidate.Content != nil {
-		for _, part := range candidate.Content.Parts {
+	if cand != nil && cand.Content != nil {
+		for _, part := range cand.Content.Parts {
 			if part == nil {
 				continue
 			}
 			part = responsePart(part)
-			state.appendPart(part)
-			message := &agentschema.Message{Role: agentschema.Assistant}
+			s.appendPart(part)
+			msg := &agentschema.Message{Role: agentschema.Assistant}
 			if part.Thought {
-				message.ReasoningContent = part.Text
+				msg.ReasoningContent = part.Text
 			} else {
-				message.Content = part.Text
+				msg.Content = part.Text
 			}
 			if part.FunctionCall != nil {
-				arguments, err := json.Marshal(part.FunctionCall.Args)
+				tc, err := encodeFunctionCall(part.FunctionCall, &s.nextToolIndex, "google generative AI stream")
 				if err != nil {
-					return nil, fmt.Errorf("google generative AI stream: encode tool call %q: %w", part.FunctionCall.Name, err)
+					return nil, err
 				}
-				index := state.nextToolIndex
-				state.nextToolIndex++
-				message.ToolCalls = []agentschema.ToolCall{{
-					Index: &index,
-					ID:    part.FunctionCall.ID,
-					Type:  "function",
-					Function: agentschema.FunctionCall{
-						Name:      part.FunctionCall.Name,
-						Arguments: string(arguments),
-					},
-				}}
+				msg.ToolCalls = []agentschema.ToolCall{tc}
 			}
-			if message.Content != "" || message.ReasoningContent != "" || len(message.ToolCalls) != 0 {
-				result = append(result, message)
+			if msg.Content != "" || msg.ReasoningContent != "" || len(msg.ToolCalls) != 0 {
+				out = append(out, msg)
 			}
 		}
 	}
-	if candidate != nil && candidate.FinishReason != "" && candidate.FinishReason != genai.FinishReasonUnspecified {
-		state.finishReason = candidate.FinishReason
+	if cand != nil && cand.FinishReason != "" && cand.FinishReason != genai.FinishReasonUnspecified {
+		s.finishReason = cand.FinishReason
 	}
-	if state.finishReason != "" || response.UsageMetadata != nil {
-		result = append(result, &agentschema.Message{
-			Role: agentschema.Assistant,
-			ResponseMeta: &agentschema.ResponseMeta{
-				FinishReason: string(state.finishReason),
-				Usage:        responseUsage(response.UsageMetadata),
-			},
+	if s.finishReason != "" || resp.UsageMetadata != nil {
+		out = append(out, &agentschema.Message{
+			Role:         agentschema.Assistant,
+			ResponseMeta: &agentschema.ResponseMeta{FinishReason: string(s.finishReason), Usage: responseUsage(resp.UsageMetadata)},
 		})
 	}
-	return result, nil
+	return out, nil
 }
 
-func (state *streamState) finish(config providers.ModelConfig) (*agentschema.Message, error) {
-	if state.finishReason == "" {
+func (s *streamState) finish(config providers.ModelConfig) (*agentschema.Message, error) {
+	if s.finishReason == "" {
 		return nil, fmt.Errorf("google generative AI stream ended without a finish reason")
 	}
-	continuation, err := responseContinuation(state.parts, config)
-	if err != nil {
-		return nil, err
-	}
-	if continuation == nil {
+	if len(s.parts) == 0 {
 		return nil, nil
 	}
-	return &agentschema.Message{
-		Role:  agentschema.Assistant,
-		Extra: map[string]any{providers.ExtraKeyContinuation: continuation},
-	}, nil
+	return llmhttp.ContinuationMessage(config, s.parts)
 }
 
-// Keep generated IDs in both the execution message and its opaque continuation.
-// Some Gemini models omit IDs, but Native requires stable tool/result pairing.
-func responsePart(original *genai.Part) *genai.Part {
-	part := *original
-	if original.FunctionCall != nil {
-		call := *original.FunctionCall
+func responsePart(orig *genai.Part) *genai.Part {
+	part := *orig
+	if orig.FunctionCall != nil {
+		call := *orig.FunctionCall
 		if call.Args == nil {
 			call.Args = map[string]any{}
 		}
@@ -250,68 +199,32 @@ func responsePart(original *genai.Part) *genai.Part {
 	return &part
 }
 
-// SSE text fragments and trailing signature events form one signed content
-// part. Persist the assembled part, while emitting text deltas independently.
-// Dataless unsigned chunks (such as trailing {"text": ""} frames) are dropped
-// because genai.Part.Text omits empty strings and Gemini rejects parts with an
-// uninitialized data oneof. Signature-only parts that cannot merge onto an
-// unsigned preceding text part are kept standalone; google.golang.org/genai
-// v1.80.0+ serializes them with an explicit "text": "" field.
-func (state *streamState) appendPart(part *genai.Part) {
+// appendPart merges SSE text fragments and trailing signatures into replayable parts
+// while dropping dataless unsigned chunks (e.g. trailing {"text":""}).
+func (s *streamState) appendPart(part *genai.Part) {
 	if !partReplayable(part) {
 		return
 	}
-	if !partHasData(part) {
-		if len(state.parts) > 0 {
-			last := state.parts[len(state.parts)-1]
-			if len(last.ThoughtSignature) == 0 && isTextPart(last) && (!part.Thought || last.Thought) {
-				last.ThoughtSignature = part.ThoughtSignature
-				return
-			}
+	if len(s.parts) > 0 {
+		last := s.parts[len(s.parts)-1]
+		if !partHasData(part) && len(last.ThoughtSignature) == 0 && isTextPart(last) && (!part.Thought || last.Thought) {
+			last.ThoughtSignature = part.ThoughtSignature
+			return
 		}
-		state.parts = append(state.parts, part)
-		return
-	}
-	if len(state.parts) > 0 && isTextPart(part) {
-		last := state.parts[len(state.parts)-1]
-		if isTextPart(last) && last.Thought == part.Thought && len(last.ThoughtSignature) == 0 {
+		if isTextPart(part) && isTextPart(last) && last.Thought == part.Thought && len(last.ThoughtSignature) == 0 {
 			last.Text += part.Text
 			last.ThoughtSignature = part.ThoughtSignature
 			return
 		}
 	}
-	state.parts = append(state.parts, part)
+	s.parts = append(s.parts, part)
 }
 
-func partHasData(part *genai.Part) bool {
-	if part == nil {
-		return false
-	}
-	return part.Text != "" ||
-		part.InlineData != nil ||
-		part.FileData != nil ||
-		part.FunctionCall != nil ||
-		part.FunctionResponse != nil ||
-		part.ExecutableCode != nil ||
-		part.CodeExecutionResult != nil ||
-		part.ToolCall != nil ||
-		part.ToolResponse != nil
+func partHasNonTextData(p *genai.Part) bool {
+	return p.InlineData != nil || p.FileData != nil || p.FunctionCall != nil || p.FunctionResponse != nil ||
+		p.ExecutableCode != nil || p.CodeExecutionResult != nil || p.ToolCall != nil || p.ToolResponse != nil
 }
 
-func partReplayable(part *genai.Part) bool {
-	return partHasData(part) || (part != nil && len(part.ThoughtSignature) > 0)
-}
-
-func isTextPart(part *genai.Part) bool {
-	if part == nil || part.Text == "" {
-		return false
-	}
-	return part.InlineData == nil &&
-		part.FileData == nil &&
-		part.FunctionCall == nil &&
-		part.FunctionResponse == nil &&
-		part.ExecutableCode == nil &&
-		part.CodeExecutionResult == nil &&
-		part.ToolCall == nil &&
-		part.ToolResponse == nil
-}
+func partHasData(p *genai.Part) bool    { return p != nil && (p.Text != "" || partHasNonTextData(p)) }
+func partReplayable(p *genai.Part) bool { return partHasData(p) || (p != nil && len(p.ThoughtSignature) > 0) }
+func isTextPart(p *genai.Part) bool     { return p != nil && p.Text != "" && !partHasNonTextData(p) }

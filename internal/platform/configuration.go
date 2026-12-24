@@ -1,87 +1,110 @@
 package platform
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"time"
 
+	"denova/config"
+	"denova/internal/revisionfile"
 	toml "github.com/pelletier/go-toml/v2"
 	jsonschema "github.com/santhosh-tekuri/jsonschema/v6"
 )
 
-// ConfigurationDeclaration is a frozen, declarative form. Defaults are TOML;
-// schema and optional uiSchema are JSON. Views never implement persistence.
-type ConfigurationDeclaration struct {
-	Schema   string `json:"schema"`
-	Defaults string `json:"defaults"`
-	UISchema string `json:"uiSchema,omitempty"`
-}
+type (
+	ConfigurationDeclaration struct {
+		Schema   string `json:"schema"`
+		Defaults string `json:"defaults"`
+		UISchema string `json:"uiSchema,omitempty"`
+	}
+	ConfigurationForm struct {
+		Schema   map[string]any `json:"schema"`
+		UISchema map[string]any `json:"uiSchema"`
+		Defaults map[string]any `json:"defaults"`
+	}
+	ConfigurationIssue struct {
+		Path    []string `json:"path"`
+		Keyword string   `json:"keyword"`
+	}
+	ConfigurationDocument struct {
+		Revision  string             `json:"revision"`
+		Problem   *Error             `json:"problem,omitempty"`
+		ReleaseID string             `json:"releaseId"`
+		Form      *ConfigurationForm `json:"form"`
+		Overrides map[string]any     `json:"overrides"`
+		Values    map[string]any     `json:"values"`
+	}
+	ConfigurationInput struct {
+		ExpectedRevision string         `json:"expectedRevision"`
+		ReleaseID        string         `json:"releaseId"`
+		Overrides        map[string]any `json:"overrides"`
+	}
+	RuntimeSetupDocument struct {
+		ConfigurationDocument
+		Models []ModelRequirement `json:"models"`
+	}
+	PackagePermissions struct {
+		ReleaseID string   `json:"releaseId"`
+		Grants    []string `json:"grants"`
+	}
+	ProjectConfiguration struct {
+		Revision   string                   `json:"revision"`
+		Extensions config.ExtensionSettings `json:"extensions"`
+	}
+	ProjectConfigurationInput struct {
+		ExpectedRevision string                   `json:"expectedRevision"`
+		Extensions       config.ExtensionSettings `json:"extensions"`
+	}
+	formSchemaPurpose int
+)
 
-type ConfigurationForm struct {
-	Schema   map[string]any `json:"schema"`
-	UISchema map[string]any `json:"uiSchema"`
-	Defaults map[string]any `json:"defaults"`
-}
-
-type ConfigurationIssue struct {
-	Path    []string `json:"path"`
-	Keyword string   `json:"keyword"`
-}
-
-// ConfigurationDocument is the management projection, not a persisted copy.
-type ConfigurationDocument struct {
-	Revision  string             `json:"revision"`
-	Problem   *Error             `json:"problem,omitempty"`
-	ReleaseID string             `json:"releaseId"`
-	Form      *ConfigurationForm `json:"form" jsonschema:"nullable"`
-	Overrides map[string]any     `json:"overrides"`
-	Values    map[string]any     `json:"values"`
-}
-
-// ConfigurationInput replaces user overrides for one release. An empty object
-// restores defaults; the observed file revision prevents concurrent overwrites.
-type ConfigurationInput struct {
-	ExpectedRevision string         `json:"expectedRevision"`
-	ReleaseID        string         `json:"releaseId"`
-	Overrides        map[string]any `json:"overrides"`
-}
+const (
+	configurationFormSchema formSchemaPurpose = iota
+	toolInputFormSchema
+)
 
 func configurationValues(value any) (any, error) {
+	const maxSafeInt = 9007199254740991
 	switch v := value.(type) {
 	case map[string]any:
-		result := map[string]any{}
-		for key, item := range v {
+		res := make(map[string]any, len(v))
+		for k, item := range v {
 			parsed, err := configurationValues(item)
 			if err != nil {
 				return nil, err
 			}
-			result[key] = parsed
+			res[k] = parsed
 		}
-		return result, nil
+		return res, nil
 	case []any:
-		result := make([]any, len(v))
+		res := make([]any, len(v))
 		for i, item := range v {
 			parsed, err := configurationValues(item)
 			if err != nil {
 				return nil, err
 			}
-			result[i] = parsed
+			res[i] = parsed
 		}
-		return result, nil
+		return res, nil
 	case string, bool:
 		return v, nil
 	case int:
 		return configurationValues(int64(v))
 	case int64:
-		if v > 9007199254740991 || v < -9007199254740991 {
+		if v > maxSafeInt || v < -maxSafeInt {
 			return nil, failure("INVALID_CONFIGURATION", "Integer exceeds the browser's exact range")
 		}
 		return float64(v), nil
 	case float64:
-		if math.IsNaN(v) || math.IsInf(v, 0) || math.Abs(v) > 9007199254740991 {
+		if math.IsNaN(v) || math.IsInf(v, 0) || math.Abs(v) > maxSafeInt {
 			return nil, failure("INVALID_CONFIGURATION", "Configuration numbers must be finite and safely representable")
 		}
 		return v, nil
@@ -105,62 +128,55 @@ func parseConfiguration(raw []byte) (map[string]any, error) {
 	return parsed.(map[string]any), nil
 }
 
-// Tables merge recursively; arrays and scalar values replace in full.
 func mergeConfiguration(base, overrides map[string]any) map[string]any {
-	result := map[string]any{}
-	for key, value := range base {
-		result[key] = value
-	}
-	for key, value := range overrides {
-		if object, ok := value.(map[string]any); ok {
-			prior, _ := result[key].(map[string]any)
-			result[key] = mergeConfiguration(prior, object)
+	res := make(map[string]any, len(base)+len(overrides))
+	maps.Copy(res, base)
+	for k, v := range overrides {
+		if obj, ok := v.(map[string]any); ok {
+			prior, _ := res[k].(map[string]any)
+			res[k] = mergeConfiguration(prior, obj)
 		} else {
-			result[key] = value
+			res[k] = v
 		}
 	}
-	return result
+	return res
 }
 
-func readConfiguration(declaration *ConfigurationDeclaration, read func(string) ([]byte, error)) (*ConfigurationForm, error) {
-	if declaration == nil {
+func readConfiguration(decl *ConfigurationDeclaration, read func(string) ([]byte, error)) (*ConfigurationForm, error) {
+	if decl == nil {
 		return nil, nil
 	}
-	if filepath.Ext(declaration.Defaults) != ".toml" {
+	if filepath.Ext(decl.Defaults) != ".toml" {
 		return nil, failure("INVALID_PACKAGE", "Configuration defaults must use TOML")
 	}
-	schema, err := read(declaration.Schema)
-	if err != nil {
-		return nil, err
+	loadJSON := func(p string, out *map[string]any) error {
+		data, err := read(p)
+		if err != nil {
+			return err
+		}
+		return json.Unmarshal(data, out)
 	}
 	form := &ConfigurationForm{UISchema: map[string]any{}}
-	if err := json.Unmarshal(schema, &form.Schema); err != nil {
+	if err := loadJSON(decl.Schema, &form.Schema); err != nil {
 		return nil, err
 	}
 	if form.Schema["type"] != "object" {
 		return nil, failure("INVALID_PACKAGE", "Configuration schema must describe an object")
 	}
-	defaults, err := read(declaration.Defaults)
+	defaults, err := read(decl.Defaults)
 	if err != nil {
 		return nil, err
 	}
-	form.Defaults, err = parseConfiguration(defaults)
-	if err != nil {
+	if form.Defaults, err = parseConfiguration(defaults); err != nil {
 		return nil, err
 	}
-	if declaration.UISchema != "" {
-		data, err := read(declaration.UISchema)
-		if err != nil {
-			return nil, err
-		}
-		if err := json.Unmarshal(data, &form.UISchema); err != nil {
+	if decl.UISchema != "" {
+		if err := loadJSON(decl.UISchema, &form.UISchema); err != nil {
 			return nil, err
 		}
 	}
-	if _, err := validateConfiguration(form, map[string]any{}); err != nil {
-		return nil, err
-	}
-	return form, nil
+	_, err = validateConfiguration(form, map[string]any{})
+	return form, err
 }
 
 func validateConfiguration(form *ConfigurationForm, overrides map[string]any) (map[string]any, error) {
@@ -170,8 +186,7 @@ func validateConfiguration(form *ConfigurationForm, overrides map[string]any) (m
 		}
 		return map[string]any{}, nil
 	}
-	values := mergeConfiguration(form.Defaults, overrides)
-	parsed, err := configurationValues(values)
+	parsed, err := configurationValues(mergeConfiguration(form.Defaults, overrides))
 	if err != nil {
 		return nil, err
 	}
@@ -211,36 +226,29 @@ func (m *Manager) readReleaseFile(release Release, name string) ([]byte, error) 
 	return data, err
 }
 
-// Settings are writable release metadata, never part of frozen package bytes.
+func (m *Manager) releaseReader(release Release) func(string) ([]byte, error) {
+	return func(name string) ([]byte, error) { return m.readReleaseFile(release, name) }
+}
+
 func (m *Manager) settingsPath(ref ReleaseRef) string {
 	return filepath.Join(m.packagePath(ref.Package), "settings", ref.ReleaseID, "settings.toml")
 }
 
-func (m *Manager) settingsOverrides(ref ReleaseRef) (map[string]any, error) {
-	raw, err := os.ReadFile(m.settingsPath(ref))
-	if os.IsNotExist(err) {
-		return map[string]any{}, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	return parseConfiguration(raw)
-}
-
 func (m *Manager) settingsValues(release Release, environment string, supplied map[string]any) (map[string]any, error) {
-	form, err := readConfiguration(release.Manifest.Settings, func(name string) ([]byte, error) { return m.readReleaseFile(release, name) })
+	form, err := readConfiguration(release.Manifest.Settings, m.releaseReader(release))
 	if err != nil {
 		return nil, err
 	}
-	// A release without a declaration ignores inherited preferences but still
-	// rejects explicit caller-supplied configuration.
 	if form == nil {
 		return validateConfiguration(nil, supplied)
 	}
 	overrides := map[string]any{}
 	if environment == "installed" {
-		overrides, err = m.settingsOverrides(release.Ref)
-		if err != nil {
+		if raw, err := os.ReadFile(m.settingsPath(release.Ref)); err == nil {
+			if overrides, err = parseConfiguration(raw); err != nil {
+				return nil, err
+			}
+		} else if !os.IsNotExist(err) {
 			return nil, err
 		}
 	}
@@ -248,28 +256,13 @@ func (m *Manager) settingsValues(release Release, environment string, supplied m
 }
 
 func (m *Manager) gameSetup(release Release, supplied map[string]any) (map[string]any, error) {
-	form, err := readConfiguration(release.Manifest.Game.Setup, func(name string) ([]byte, error) { return m.readReleaseFile(release, name) })
+	form, err := readConfiguration(release.Manifest.Game.Setup, m.releaseReader(release))
 	if err != nil {
 		return nil, err
 	}
 	return validateConfiguration(form, supplied)
 }
 
-// Localization affects only the management projection. Schema constraints and
-// model-visible definitions remain unchanged in the frozen package.
-func localizeConfiguration(value any, locales map[string]map[string]json.RawMessage, locale string) error {
-	return localizeFormSchema(value, locales, locale, configurationFormSchema)
-}
-
-type formSchemaPurpose int
-
-const (
-	configurationFormSchema formSchemaPurpose = iota
-	toolInputFormSchema
-)
-
-// Tool descriptions are English model instructions. A command form displays
-// only explicitly localized descriptions; its JSON Schema defaults remain valid.
 func localizeFormSchema(value any, locales map[string]map[string]json.RawMessage, locale string, purpose formSchemaPurpose) error {
 	switch node := value.(type) {
 	case map[string]any:
@@ -285,14 +278,13 @@ func localizeFormSchema(value any, locales map[string]map[string]json.RawMessage
 		for key, child := range node {
 			switch key {
 			case "const", "enum", "examples", "default", "x-titleKey", "x-descriptionKey", "title", "description":
-				// These contain literal values rather than nested schemas.
 				continue
 			case "properties", "$defs", "definitions", "patternProperties", "dependentSchemas":
 				fields, _ := child.(map[string]any)
 				for name, field := range fields {
 					if key == "properties" {
-						object, _ := field.(map[string]any)
-						if label, _ := object["x-titleKey"].(string); label == "" {
+						obj, _ := field.(map[string]any)
+						if l, _ := obj["x-titleKey"].(string); l == "" {
 							return failure("INVALID_PACKAGE", "Configuration field %s requires x-titleKey", name)
 						}
 					}
@@ -339,12 +331,12 @@ func localizeConfigurationText(node map[string]any, locales map[string]map[strin
 		if key == "" {
 			continue
 		}
-		for _, language := range []string{"zh-CN", "en-US"} {
+		if err := requireLocalized(locales, key, "INVALID_PACKAGE", pair[0]); err != nil {
+			return err
+		}
+		if locale != "" {
 			var text string
-			if err := json.Unmarshal(locales[language][key], &text); err != nil || text == "" {
-				return failure("INVALID_PACKAGE", "Missing %s configuration label %s", language, key)
-			}
-			if language == locale {
+			if json.Unmarshal(locales[locale][key], &text) == nil {
 				node[pair[1]] = text
 			}
 		}
@@ -352,13 +344,8 @@ func localizeConfigurationText(node map[string]any, locales map[string]map[strin
 	return nil
 }
 
-func (m *Manager) configurationDocument(release Release, overrides map[string]any, locale string) (ConfigurationDocument, error) {
-	read := func(name string) ([]byte, error) { return m.readReleaseFile(release, name) }
-	return configurationDocument(release.Ref.ReleaseID, release.Manifest, release.Manifest.Settings, read, overrides, locale)
-}
-
-func configurationDocument(releaseID string, manifest Manifest, declaration *ConfigurationDeclaration, read func(string) ([]byte, error), overrides map[string]any, locale string) (ConfigurationDocument, error) {
-	form, err := readConfiguration(declaration, read)
+func configurationDocument(releaseID string, manifest Manifest, decl *ConfigurationDeclaration, read func(string) ([]byte, error), overrides map[string]any, locale string) (ConfigurationDocument, error) {
+	form, err := readConfiguration(decl, read)
 	if err != nil {
 		return ConfigurationDocument{}, err
 	}
@@ -372,19 +359,11 @@ func configurationDocument(releaseID string, manifest Manifest, declaration *Con
 		}
 	}
 	if form != nil {
-		locales := map[string]map[string]json.RawMessage{}
-		for language, file := range manifest.Locales {
-			raw, err := read(file)
-			if err != nil {
-				return ConfigurationDocument{}, err
-			}
-			var labels map[string]json.RawMessage
-			if err := json.Unmarshal(raw, &labels); err != nil {
-				return ConfigurationDocument{}, err
-			}
-			locales[language] = labels
+		locales, err := readLocaleMaps(manifest.Locales, read)
+		if err != nil {
+			return ConfigurationDocument{}, err
 		}
-		if err := localizeConfiguration(form.Schema, locales, locale); err != nil {
+		if err := localizeFormSchema(form.Schema, locales, locale, configurationFormSchema); err != nil {
 			return ConfigurationDocument{}, err
 		}
 		if err := localizeConfigurationUI(form.UISchema, locales, locale); err != nil {
@@ -392,13 +371,6 @@ func configurationDocument(releaseID string, manifest Manifest, declaration *Con
 		}
 	}
 	return ConfigurationDocument{ReleaseID: releaseID, Form: form, Overrides: overrides, Values: values, Problem: problem}, nil
-}
-
-// RuntimeSetupDocument is a disposable projection of the same dependency
-// resolution used at activation. It never becomes another persisted plan.
-type RuntimeSetupDocument struct {
-	ConfigurationDocument
-	Models []ModelRequirement `json:"models"`
 }
 
 func (m *Manager) runtimeSetup(release Release, read func(string) ([]byte, error), locale string) (RuntimeSetupDocument, error) {
@@ -410,12 +382,12 @@ func (m *Manager) runtimeSetup(release Release, read func(string) ([]byte, error
 	if err != nil {
 		return RuntimeSetupDocument{}, err
 	}
-	declaration := release.Manifest.Settings
+	decl := release.Manifest.Settings
 	if release.Manifest.Game != nil {
-		declaration = release.Manifest.Game.Setup
+		decl = release.Manifest.Game.Setup
 	}
-	document, err := configurationDocument(release.Ref.ReleaseID, release.Manifest, declaration, read, map[string]any{}, locale)
-	return RuntimeSetupDocument{ConfigurationDocument: document, Models: slots}, err
+	doc, err := configurationDocument(release.Ref.ReleaseID, release.Manifest, decl, read, map[string]any{}, locale)
+	return RuntimeSetupDocument{ConfigurationDocument: doc, Models: slots}, err
 }
 
 func (m *Manager) SetupConfiguration(gameID, releaseID, locale string) (RuntimeSetupDocument, error) {
@@ -425,7 +397,7 @@ func (m *Manager) SetupConfiguration(gameID, releaseID, locale string) (RuntimeS
 	if err != nil {
 		return RuntimeSetupDocument{}, err
 	}
-	return m.runtimeSetup(release, func(name string) ([]byte, error) { return m.readReleaseFile(release, name) }, locale)
+	return m.runtimeSetup(release, m.releaseReader(release), locale)
 }
 
 func (m *Manager) CandidateSetup(id, locale string) (RuntimeSetupDocument, error) {
@@ -437,4 +409,209 @@ func (m *Manager) CandidateSetup(id, locale string) (RuntimeSetupDocument, error
 	}
 	release := Release{Ref: ReleaseRef{Package: PackageRef{Kind: candidate.Kind, ID: candidate.Manifest.ID}, ReleaseID: candidate.Digest}, Manifest: candidate.Manifest}
 	return m.runtimeSetup(release, func(name string) ([]byte, error) { return candidate.files[name], nil }, locale)
+}
+
+// --- Release settings, permissions & project configuration ---
+
+func (m *Manager) PackageConfiguration(ref ReleaseRef, locale string) (ConfigurationDocument, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	release, _, err := m.release(ref)
+	if err != nil {
+		return ConfigurationDocument{}, err
+	}
+	snap, err := revisionfile.Read(context.Background(), m.settingsPath(release.Ref))
+	if err != nil {
+		return ConfigurationDocument{}, err
+	}
+	overrides, parseErr := parseConfiguration(snap.Content)
+	if parseErr != nil {
+		overrides = map[string]any{}
+	}
+	doc, err := configurationDocument(release.Ref.ReleaseID, release.Manifest, release.Manifest.Settings, m.releaseReader(release), overrides, locale)
+	if err != nil {
+		return ConfigurationDocument{}, err
+	}
+	doc.Revision = snap.Revision
+	if parseErr != nil {
+		_, doc.Problem = ErrorResponse(parseErr)
+	}
+	return doc, nil
+}
+
+func (m *Manager) SavePackageConfiguration(kind Kind, id, locale string, input ConfigurationInput) (ConfigurationDocument, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	release, _, err := m.release(ReleaseRef{Package: PackageRef{Kind: kind, ID: id}, ReleaseID: input.ReleaseID})
+	if err != nil {
+		return ConfigurationDocument{}, err
+	}
+	doc, err := configurationDocument(release.Ref.ReleaseID, release.Manifest, release.Manifest.Settings, m.releaseReader(release), input.Overrides, locale)
+	if err != nil {
+		return ConfigurationDocument{}, err
+	}
+	if doc.Problem != nil {
+		return ConfigurationDocument{}, doc.Problem
+	}
+	raw, err := toml.Marshal(input.Overrides)
+	if err != nil {
+		return ConfigurationDocument{}, err
+	}
+	if len(raw) > MaxDefinitionBytes {
+		return ConfigurationDocument{}, failure("LIMIT_EXCEEDED", "Configuration exceeds %d bytes", MaxDefinitionBytes)
+	}
+	if input.ExpectedRevision == "" {
+		return ConfigurationDocument{}, failure("INVALID_ARGUMENT", "Expected settings revision is required")
+	}
+	p := m.settingsPath(release.Ref)
+	result, err := revisionfile.Mutate(context.Background(), p, defaultFileOpts, func(prior revisionfile.Snapshot) ([]byte, error) {
+		if prior.Revision != input.ExpectedRevision {
+			return nil, failure("DOCUMENT_CONFLICT", "Settings changed since they were read; reload before saving")
+		}
+		if prior.Exists && string(prior.Content) != string(raw) {
+			backup := filepath.Join(filepath.Dir(p), "backups", "settings-"+time.Now().UTC().Format("20060102T150405.000000000")+".toml")
+			if err := writeBytes(backup, prior.Content); err != nil {
+				return nil, err
+			}
+		}
+		return raw, nil
+	})
+	if err != nil {
+		return ConfigurationDocument{}, err
+	}
+	doc.Revision = result.Revision
+	slog.Info("platform_extension_settings_saved", "kind", kind, "package", id, "applies", "next-start")
+	return doc, nil
+}
+
+func (m *Manager) SetPackagePermissions(ctx context.Context, kind Kind, id string, input PackagePermissions) error {
+	m.runtimeMu.Lock()
+	defer m.runtimeMu.Unlock()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	release, item, err := m.release(ReleaseRef{Package: PackageRef{Kind: kind, ID: id}})
+	if err != nil {
+		return err
+	}
+	if item.CurrentRelease != input.ReleaseID {
+		return failure("DOCUMENT_CONFLICT", "Installed release changed; reload permissions")
+	}
+	grants, err := validateGrants(release.Manifest, input.Grants)
+	if err != nil || slices.Equal(release.Grants, grants) {
+		return err
+	}
+	if err := m.stopRuntimesLocked(ctx, func(rt *Runtime) bool { return rt.uses(kind, id) }); err != nil {
+		return err
+	}
+	for i := range item.Releases {
+		if item.Releases[i].Ref == release.Ref {
+			item.Releases[i].Grants = grants
+		}
+	}
+	item.Grants = slices.Clone(grants)
+	if err := m.saveInstalled(kind, item); err != nil {
+		return err
+	}
+	slog.Info("platform_extension_permissions_saved", "kind", kind, "package", id)
+	return nil
+}
+
+func validateGrants(manifest Manifest, grants []string) ([]string, error) {
+	for _, perm := range manifest.Permissions.Required {
+		if !slices.Contains(grants, perm) {
+			return nil, failure("PERMISSION_DENIED", "Permission %s must be granted explicitly", perm)
+		}
+	}
+	for _, grant := range grants {
+		if !slices.Contains(manifest.Permissions.Required, grant) && !slices.Contains(manifest.Permissions.Optional, grant) {
+			return nil, failure("PERMISSION_DENIED", "Undeclared permission %s", grant)
+		}
+	}
+	result := slices.Clone(grants)
+	slices.Sort(result)
+	return slices.Compact(result), nil
+}
+
+func (m *Manager) ProjectConfiguration(projectID string) (ProjectConfiguration, error) {
+	_, layout, err := m.registry.Resolve(projectID, true)
+	if err != nil {
+		return ProjectConfiguration{}, err
+	}
+	snap, err := revisionfile.Read(context.Background(), layout.ConfigPath())
+	if err != nil {
+		return ProjectConfiguration{}, err
+	}
+	if len(snap.Content) > MaxDefinitionBytes {
+		return ProjectConfiguration{}, failure("LIMIT_EXCEEDED", "Project configuration exceeds limit")
+	}
+	var settings config.Settings
+	if err := toml.Unmarshal(snap.Content, &settings); err != nil {
+		return ProjectConfiguration{}, failure("INVALID_CONFIGURATION", "Read project extension configuration: %v", err)
+	}
+	value := config.ExtensionSettings{DisabledPlugins: []string{}, Models: map[string]string{}}
+	if settings.Extensions != nil {
+		value.DisabledPlugins = append(value.DisabledPlugins, settings.Extensions.DisabledPlugins...)
+		maps.Copy(value.Models, settings.Extensions.Models)
+	}
+	return ProjectConfiguration{Revision: snap.Revision, Extensions: value}, nil
+}
+
+func (m *Manager) SaveProjectConfiguration(ctx context.Context, projectID string, input ProjectConfigurationInput) (ProjectConfiguration, error) {
+	if input.ExpectedRevision == "" {
+		return ProjectConfiguration{}, failure("INVALID_ARGUMENT", "Project configuration revision is required")
+	}
+	for _, id := range input.Extensions.DisabledPlugins {
+		if err := validateID(id); err != nil {
+			return ProjectConfiguration{}, err
+		}
+	}
+	slices.Sort(input.Extensions.DisabledPlugins)
+	input.Extensions.DisabledPlugins = slices.Compact(input.Extensions.DisabledPlugins)
+	for key, profile := range input.Extensions.Models {
+		provider, slot, ok := strings.Cut(key, "/")
+		if key != "builtin/assistant" && (!ok || validateID(provider) != nil || validateID(slot) != nil) {
+			return ProjectConfiguration{}, failure("INVALID_ARGUMENT", "Invalid model binding %s", key)
+		}
+		if strings.TrimSpace(profile) == "" || len(profile) > 256 {
+			return ProjectConfiguration{}, failure("INVALID_ARGUMENT", "Invalid model profile for %s", key)
+		}
+	}
+	_, layout, err := m.registry.Resolve(projectID, true)
+	if err != nil {
+		return ProjectConfiguration{}, err
+	}
+	m.runtimeMu.Lock()
+	defer m.runtimeMu.Unlock()
+	if _, err = config.MutateSettingsFile(layout.ConfigPath(), input.ExpectedRevision, func(settings config.Settings) (config.Settings, error) {
+		settings.Extensions = &input.Extensions
+		return settings, nil
+	}); err == config.ErrSettingsRevisionConflict {
+		return ProjectConfiguration{}, failure("DOCUMENT_CONFLICT", "Project configuration changed")
+	} else if err != nil {
+		return ProjectConfiguration{}, err
+	}
+	if err := m.stopRuntimesLocked(ctx, func(rt *Runtime) bool {
+		return rt.owner.context.Scope.ProjectID == projectID &&
+			slices.ContainsFunc(input.Extensions.DisabledPlugins, func(id string) bool { return rt.uses(Plugin, id) })
+	}); err != nil {
+		return ProjectConfiguration{}, err
+	}
+	slog.Info("platform_project_configuration_saved", "project", projectID)
+	return m.ProjectConfiguration(projectID)
+}
+
+func (m *Manager) checkProjectPlugins(projectID string, releases []Release) error {
+	if projectID == "" {
+		return nil
+	}
+	cfg, err := m.ProjectConfiguration(projectID)
+	if err != nil {
+		return err
+	}
+	for _, rel := range releases {
+		if rel.Ref.Package.Kind == Plugin && slices.Contains(cfg.Extensions.DisabledPlugins, rel.Manifest.ID) {
+			return failure("DEPENDENCY_UNAVAILABLE", "Plugin %s is disabled in Project %s", rel.Manifest.ID, projectID)
+		}
+	}
+	return nil
 }

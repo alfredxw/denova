@@ -1,6 +1,6 @@
+import { cva, type VariantProps } from 'class-variance-authority'
 import type { LucideIcon } from 'lucide-react'
 import type { ReactNode } from 'react'
-import { cva, type VariantProps } from 'class-variance-authority'
 import { Button } from '@/components/ui/button'
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from '@/components/ui/empty'
 import { cn } from '@/lib/utils'
@@ -26,27 +26,18 @@ interface EmptyStateProps extends VariantProps<typeof emptyStateVariants> {
   className?: string
 }
 
-/** 统一空态：全空引导、未选中、无数据等场景的占位展示。 */
 export function EmptyState({ icon: Icon, title, description, action, content, variant, className }: EmptyStateProps) {
   return (
     <Empty className={cn(emptyStateVariants({ variant }), className)}>
       <EmptyHeader>
-        {Icon ? (
-          <EmptyMedia variant="icon">
-            <Icon />
-          </EmptyMedia>
-        ) : null}
+        {Icon && <EmptyMedia variant="icon"><Icon /></EmptyMedia>}
         <EmptyTitle>{title}</EmptyTitle>
         {description && <EmptyDescription>{description}</EmptyDescription>}
       </EmptyHeader>
       {(action || content) && (
         <EmptyContent>
           {content}
-          {action ? (
-            <Button variant="outline" size="sm" onClick={action.onClick}>
-              {action.label}
-            </Button>
-          ) : null}
+          {action && <Button variant="outline" size="sm" onClick={action.onClick}>{action.label}</Button>}
         </EmptyContent>
       )}
     </Empty>

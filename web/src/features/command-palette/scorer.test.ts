@@ -2,15 +2,9 @@ import { describe, expect, it } from 'vitest'
 import { buildCommandPaletteSections, parseCommandQuery, prepareCommandEntries } from './scorer'
 import type { CommandPaletteEntry } from './types'
 
-function makeEntry(overrides: Partial<CommandPaletteEntry> & Pick<CommandPaletteEntry, 'id' | 'title'>): CommandPaletteEntry {
-  return {
-    group: 'chapters',
-    scope: 'content',
-    icon: null,
-    onSelect: () => undefined,
-    ...overrides,
-  }
-}
+const makeEntry = (overrides: Partial<CommandPaletteEntry> & Pick<CommandPaletteEntry, 'id' | 'title'>): CommandPaletteEntry => ({
+  group: 'chapters', scope: 'content', icon: null, onSelect: () => undefined, ...overrides,
+})
 
 describe('command palette scorer', () => {
   it('parses halfwidth and fullwidth scope prefixes', () => {
@@ -30,17 +24,9 @@ describe('command palette scorer', () => {
       makeEntry({ id: 'action:save', group: 'actions', scope: 'commands', title: '保存当前文档' }),
       makeEntry({ id: 'route:ide', group: 'routes', scope: 'navigate', title: '写作', trackRecent: true }),
     ])
-
-    const { sections } = buildCommandPaletteSections(
-      entries,
-      '',
-      ['chapter:ch1', 'lore:deleted', 'lore:wen', 'route:ide'],
-      'chapter:ch1',
-    )
-
+    const { sections } = buildCommandPaletteSections(entries, '', ['chapter:ch1', 'lore:deleted', 'lore:wen', 'route:ide'], 'chapter:ch1')
     expect(sections[0].id).toBe('recent')
     expect(sections[0].entries.map((item) => item.id)).toEqual(['lore:wen', 'route:ide'])
-    // Items already shown in Recent are not duplicated in lower groups.
     expect(sections.find((section) => section.id === 'routes')).toBeUndefined()
     expect(sections.find((section) => section.id === 'actions')?.entries.map((item) => item.id)).toEqual(['action:save'])
   })
@@ -51,53 +37,26 @@ describe('command palette scorer', () => {
       makeEntry({ id: 'lore:alias', group: 'lore', scope: 'lore', title: '温照野', keywords: ['星海剑客', '巡夜司'], subtitle: '港城执事' }),
       makeEntry({ id: 'lore:exact', group: 'lore', scope: 'lore', title: '星海剑客', subtitle: '江湖称号' }),
     ])
-
-    const single = buildCommandPaletteSections(entries, '星海剑客', [])
-    expect(single.sections[0].entries.map((item) => item.id)).toEqual(['lore:exact', 'lore:alias', 'lore:weak'])
-
-    const multi = buildCommandPaletteSections(entries, '温照野 巡夜司', [])
-    expect(multi.sections[0].entries.map((item) => item.id)).toEqual(['lore:alias'])
+    expect(buildCommandPaletteSections(entries, '星海剑客', []).sections[0].entries.map((i) => i.id)).toEqual(['lore:exact', 'lore:alias', 'lore:weak'])
+    expect(buildCommandPaletteSections(entries, '温照野 巡夜司', []).sections[0].entries.map((i) => i.id)).toEqual(['lore:alias'])
   })
 
   it('keeps large novels (2,000 chapters + 500 lore + 50 stories) fast and caps rendered items to <= 40', () => {
-    const raw: CommandPaletteEntry[] = []
-    for (let i = 1; i <= 2000; i++) {
-      raw.push(makeEntry({
-        id: `chapter:chapters/ch${String(i).padStart(5, '0')}.md`,
-        title: `第${i}章 风起云涌`,
-        subtitle: `第一卷 · 3000 字`,
-        keywords: [`ch${String(i).padStart(5, '0')}`, String(i)],
-      }))
-    }
-    for (let i = 1; i <= 500; i++) {
-      raw.push(makeEntry({
-        id: `lore:entity-${i}`,
-        group: 'lore',
-        scope: 'lore',
-        title: `风起角色${i}`,
-        keywords: [`别名${i}`],
-      }))
-    }
-    for (let i = 1; i <= 50; i++) {
-      raw.push(makeEntry({
-        id: `story:story-${i}`,
-        group: 'stories',
-        scope: 'content',
-        title: `风起故事线${i}`,
-      }))
-    }
-
+    const raw: CommandPaletteEntry[] = [
+      ...Array.from({ length: 2000 }, (_, idx) => {
+        const i = idx + 1, pad = String(i).padStart(5, '0')
+        return makeEntry({ id: `chapter:chapters/ch${pad}.md`, title: `第${i}章 风起云涌`, subtitle: '第一卷 · 3000 字', keywords: [`ch${pad}`, String(i)] })
+      }),
+      ...Array.from({ length: 500 }, (_, idx) => makeEntry({ id: `lore:entity-${idx + 1}`, group: 'lore', scope: 'lore', title: `风起角色${idx + 1}`, keywords: [`别名${idx + 1}`] })),
+      ...Array.from({ length: 50 }, (_, idx) => makeEntry({ id: `story:story-${idx + 1}`, group: 'stories', scope: 'content', title: `风起故事线${idx + 1}` })),
+    ]
     const prepared = prepareCommandEntries(raw)
     const start = performance.now()
     const result = buildCommandPaletteSections(prepared, '风起', [])
-    const elapsed = performance.now() - start
-
-    const totalRendered = result.sections.reduce((sum, section) => sum + section.entries.length, 0)
+    const totalRendered = result.sections.reduce((sum, s) => sum + s.entries.length, 0)
     expect(totalRendered).toBeGreaterThan(0)
     expect(totalRendered).toBeLessThanOrEqual(40)
-    expect(elapsed).toBeLessThan(100)
-
-    const chapterMatch = buildCommandPaletteSections(prepared, '1999', [])
-    expect(chapterMatch.sections[0].entries[0].id).toBe('chapter:chapters/ch01999.md')
+    expect(performance.now() - start).toBeLessThan(100)
+    expect(buildCommandPaletteSections(prepared, '1999', []).sections[0].entries[0].id).toBe('chapter:chapters/ch01999.md')
   })
 })

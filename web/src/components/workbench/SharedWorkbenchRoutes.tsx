@@ -1,80 +1,72 @@
-import { memo } from 'react'
-import loadable from '@loadable/component'
-import type { ComponentProps } from 'react'
+import type { ComponentProps, ReactNode } from 'react'
 import type { ResourceTarget } from '@/lib/api'
-import { RetainedWorkbenchRouteLayer as WorkbenchRouteLayer, workbenchLoadingOptions } from './WorkbenchRouteHost'
-import type { WorkbenchRouteId, WorkbenchRoutePresentation } from './WorkbenchRouteHost'
 import type { ToolNavigationIntent } from '@/components/Chat/tool-navigation'
+import type { AgentChatRoute as AgentChatRouteComponent } from '@/features/agent-chat/AgentChatRoute'
+import type { HomeView as HomeViewComponent } from '@/components/Home/HomeView'
+import type { AutomationsView as AutomationsViewComponent } from '@/features/automations/AutomationsView'
+import type { InteractiveLayout as InteractiveLayoutComponent } from '@/features/interactive/components/InteractiveLayout'
+import type { SettingPanel as SettingPanelComponent } from '@/features/interactive/components/SettingPanel'
+import type { PluginPageWorkspace as PluginPageWorkspaceComponent } from '@/features/platform/PluginPageWorkspace'
+import type { VersionPanel as VersionPanelComponent } from '@/components/Versions/VersionPanel'
+import { lazyWorkbenchView, RetainedWorkbenchRouteLayer, WorkbenchRouteLayer, type WorkbenchRouteId, type WorkbenchRoutePresentation } from './WorkbenchRouteHost'
 
-const HomeView = memo(loadable(() => import('@/components/Home/HomeView').then((module) => ({ default: module.HomeView })), workbenchLoadingOptions))
-const ResourceCenterView = memo(loadable(() => import('@/features/market/ResourceCenterView').then((module) => ({ default: module.ResourceCenterView })), workbenchLoadingOptions))
-const AgentsView = memo(loadable(() => import('@/features/agents/AgentsView').then((module) => ({ default: module.AgentsView })), workbenchLoadingOptions))
-const AutomationsView = memo(loadable(() => import('@/features/automations/AutomationsView').then((module) => ({ default: module.AutomationsView })), workbenchLoadingOptions))
-const SkillsView = memo(loadable(() => import('@/features/skills/SkillsView').then((module) => ({ default: module.SkillsView })), workbenchLoadingOptions))
-const SettingsView = memo(loadable(() => import('@/features/settings/SettingsView').then((module) => ({ default: module.SettingsView })), workbenchLoadingOptions))
-const TrajectoryPage = memo(loadable(() => import('@/features/trajectory/TrajectoryPage').then((module) => ({ default: module.TrajectoryPage })), workbenchLoadingOptions))
-
-const StatisticsPage = memo(loadable(() => import('@/features/statistics/StatisticsPage').then((module) => ({ default: module.StatisticsPage })), workbenchLoadingOptions))
+const HomeView = lazyWorkbenchView(() => import('@/components/Home/HomeView').then((m) => m.HomeView))
+const ResourceCenterView = lazyWorkbenchView(() => import('@/features/market/ResourceCenterView').then((m) => m.ResourceCenterView))
+const AgentsView = lazyWorkbenchView(() => import('@/features/agents/AgentsView').then((m) => m.AgentsView))
+const AutomationsView = lazyWorkbenchView(() => import('@/features/automations/AutomationsView').then((m) => m.AutomationsView))
+const SkillsView = lazyWorkbenchView(() => import('@/features/skills/SkillsView').then((m) => m.SkillsView))
+const SettingsView = lazyWorkbenchView(() => import('@/features/settings/SettingsView').then((m) => m.SettingsView))
+const TrajectoryPage = lazyWorkbenchView(() => import('@/features/trajectory/TrajectoryPage').then((m) => m.TrajectoryPage))
+const StatisticsPage = lazyWorkbenchView(() => import('@/features/statistics/StatisticsPage').then((m) => m.StatisticsPage))
+const AgentChatRoute = lazyWorkbenchView(() => import('@/features/agent-chat/AgentChatRoute').then((m) => m.AgentChatRoute))
+const PluginPageWorkspace = lazyWorkbenchView(() => import('@/features/platform/PluginPageWorkspace').then((m) => m.PluginPageWorkspace))
+const InteractiveLayout = lazyWorkbenchView(() => import('@/features/interactive/components/InteractiveLayout').then((m) => m.InteractiveLayout))
+const SettingPanel = lazyWorkbenchView(() => import('@/features/interactive/components/SettingPanel').then((m) => m.SettingPanel))
+const VersionPanel = lazyWorkbenchView(() => import('@/components/Versions/VersionPanel').then((m) => m.VersionPanel))
 
 interface SharedWorkbenchRoutesProps {
-  route: WorkbenchRouteId
-  isMounted: WorkbenchRoutePresentation['isMounted']
-  loadingLabel: string
-  home: ComponentProps<typeof HomeView>
-  automations: ComponentProps<typeof AutomationsView>
-  resourceTarget: ResourceTarget
-  toolNavigationIntent: ToolNavigationIntent | null
+  route: WorkbenchRouteId; isMounted: WorkbenchRoutePresentation['isMounted']; loadingLabel: string
+  resourceTarget: ResourceTarget; toolNavigationIntent: ToolNavigationIntent | null
+  interactive: ComponentProps<typeof InteractiveLayoutComponent>; versions: ComponentProps<typeof VersionPanelComponent>
+  lore: ComponentProps<typeof SettingPanelComponent>; presets: ComponentProps<typeof SettingPanelComponent>
+  plugin: ComponentProps<typeof PluginPageWorkspaceComponent>; home: ComponentProps<typeof HomeViewComponent>
+  automations: ComponentProps<typeof AutomationsViewComponent>
+  agentChat: ComponentProps<typeof AgentChatRouteComponent> & { retentionKey: string }
 }
 
-/** Renders the full-workbench routes shared by Writing and Game modes. */
+/** Renders all lazy non-writing workbench routes with retained mounting. */
 export function SharedWorkbenchRoutes({
-  route,
-  isMounted,
-  loadingLabel,
-  home,
-  automations,
-  resourceTarget,
-  toolNavigationIntent,
+  route, isMounted, loadingLabel, resourceTarget, toolNavigationIntent,
+  interactive, versions, lore, presets, plugin, home, automations, agentChat,
 }: SharedWorkbenchRoutesProps) {
   const retentionKey = resourceTarget.kind === 'project' ? resourceTarget.projectId : 'global'
+  const { retentionKey: agentChatRetentionKey, ...agentChatProps } = agentChat
+  const projectID = resourceTarget.kind === 'project' ? resourceTarget.projectId : undefined
+
+  const layers: Array<[WorkbenchRouteId, ReactNode, boolean?, string?]> = [
+    ['interactive', <InteractiveLayout {...interactive} />],
+    ['versions', <VersionPanel {...versions} />],
+    ['lore', <SettingPanel {...lore} />],
+    ['presets', <SettingPanel {...presets} />],
+    ['plugin', <PluginPageWorkspace {...plugin} />],
+    ['market', <ResourceCenterView projectID={projectID} visible={route === 'market'} />, true, retentionKey],
+    ['books', <HomeView {...home} />, true, home.workspace],
+    ['skills', <SkillsView target={resourceTarget} toolNavigationIntent={toolNavigationIntent} />, true, retentionKey],
+    ['agents', <AgentsView target={resourceTarget} toolNavigationIntent={toolNavigationIntent} />, true, retentionKey],
+    ['automations', <AutomationsView {...automations} />, true, retentionKey],
+    ['trajectory', <TrajectoryPage />, true],
+    ['statistics', <StatisticsPage visible={route === 'statistics'} />, true],
+    ['settings', <SettingsView visible={route === 'settings'} />, true],
+    ['agentchat', <AgentChatRoute {...agentChatProps} />, true, agentChatRetentionKey],
+  ]
+
   return (
     <>
-      {isMounted('market') && <WorkbenchRouteLayer visible={route === 'market'} loadingLabel={loadingLabel} retentionKey={retentionKey}><ResourceCenterView projectID={resourceTarget.kind === 'project' ? resourceTarget.projectId : undefined} visible={route === 'market'} /></WorkbenchRouteLayer>}
-      {isMounted('books') && (
-        <WorkbenchRouteLayer visible={route === 'books'} loadingLabel={loadingLabel} retentionKey={home.workspace}>
-          <HomeView {...home} />
-        </WorkbenchRouteLayer>
-      )}
-      {isMounted('skills') && (
-        <WorkbenchRouteLayer visible={route === 'skills'} loadingLabel={loadingLabel} retentionKey={retentionKey}>
-          <SkillsView target={resourceTarget} toolNavigationIntent={toolNavigationIntent} />
-        </WorkbenchRouteLayer>
-      )}
-      {isMounted('agents') && (
-        <WorkbenchRouteLayer visible={route === 'agents'} loadingLabel={loadingLabel} retentionKey={retentionKey}>
-          <AgentsView target={resourceTarget} toolNavigationIntent={toolNavigationIntent} />
-        </WorkbenchRouteLayer>
-      )}
-      {isMounted('automations') && (
-        <WorkbenchRouteLayer visible={route === 'automations'} loadingLabel={loadingLabel} retentionKey={retentionKey}>
-          <AutomationsView {...automations} />
-        </WorkbenchRouteLayer>
-      )}
-      {isMounted('trajectory') && (
-        <WorkbenchRouteLayer visible={route === 'trajectory'} loadingLabel={loadingLabel}>
-          <TrajectoryPage />
-        </WorkbenchRouteLayer>
-      )}
-      {isMounted('statistics') && (
-        <WorkbenchRouteLayer visible={route === 'statistics'} loadingLabel={loadingLabel}>
-          <StatisticsPage visible={route === 'statistics'} />
-        </WorkbenchRouteLayer>
-      )}
-      {isMounted('settings') && (
-        <WorkbenchRouteLayer visible={route === 'settings'} loadingLabel={loadingLabel}>
-          <SettingsView visible={route === 'settings'} />
-        </WorkbenchRouteLayer>
-      )}
+      {layers.map(([id, node, retained, key]) => {
+        if (!isMounted(id)) return null
+        const Layer = retained ? RetainedWorkbenchRouteLayer : WorkbenchRouteLayer
+        return <Layer key={id} visible={route === id} loadingLabel={loadingLabel} retentionKey={key}>{node}</Layer>
+      })}
     </>
   )
 }

@@ -1,5 +1,4 @@
-// Package decision implements bounded System One choice requests without a
-// chat-provider adapter. Callers own scene policy, fallbacks, and persistence.
+// Package decision implements bounded System One choice requests.
 package decision
 
 import (
@@ -16,8 +15,10 @@ import (
 	agentrun "denova/internal/agents/run"
 )
 
-const MaxRequestBytes = 1024 * 1024
-const maxResponseBytes = 1024 * 1024
+const (
+	MaxRequestBytes  = 1024 * 1024
+	maxResponseBytes = 1024 * 1024
+)
 
 type Question struct {
 	Type         string            `json:"type"`
@@ -36,25 +37,20 @@ type Answer struct {
 	Probabilities map[string]float64 `json:"probabilities"`
 }
 
-// Accepted treats missing confidence and malformed/out-of-catalog answers as
-// uncertainty, preserving valid siblings for scene-specific partial fallback.
 func (a Answer) Accepted(q Question, minimum float64) bool {
 	_, known := q.Criteria[a.Choice]
 	p, present := a.Probabilities[a.Choice]
-	if a.Type != "choice" || !known || a.Confidence == nil ||
-		!(*a.Confidence >= minimum && *a.Confidence <= 1) || !present || !(p >= 0 && p <= 1) {
+	if a.Type != "choice" || !known || a.Confidence == nil || !(*a.Confidence >= minimum && *a.Confidence <= 1) || !present || !(p >= 0 && p <= 1) {
 		return false
 	}
-	for key, probability := range a.Probabilities {
-		if _, exists := q.Criteria[key]; !exists || !(probability >= 0 && probability <= p) {
+	for k, prob := range a.Probabilities {
+		if _, ok := q.Criteria[k]; !ok || !(prob >= 0 && prob <= p) {
 			return false
 		}
 	}
 	return true
 }
 
-// Evaluate performs one cancellable HTTP exchange. Its infrastructure deadline
-// bounds the optional optimization, not the fallback LLM's total execution.
 func Evaluate(ctx context.Context, settings *config.DecisionSettings, scene string, state any, questions map[string]Question) (answers map[string]Answer, err error) {
 	start := time.Now()
 	span, ctx := agentrun.StartTraceSpan(ctx, "decision."+scene, map[string]any{"questions": len(questions)})
@@ -86,31 +82,28 @@ func Evaluate(ctx context.Context, settings *config.DecisionSettings, scene stri
 	if len(body) > MaxRequestBytes {
 		return nil, fmt.Errorf("decision request exceeds %d bytes", MaxRequestBytes)
 	}
-	requestCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(requestCtx, http.MethodPost, model.Endpoint, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, model.Endpoint, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if key := model.APIKey; key != "" {
-		req.Header.Set("Authorization", "Bearer "+key)
+	if model.APIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+model.APIKey)
 	}
-	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	response, err := client.Do(req)
+	resp, err := (&http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}).Do(req)
 	if err != nil {
-		// Do not include endpoint URLs or provider bodies in logs: either may
-		// contain credentials or user content.
-		if requestCtx.Err() != nil {
-			return nil, requestCtx.Err()
+		if reqCtx.Err() != nil {
+			return nil, reqCtx.Err()
 		}
 		return nil, fmt.Errorf("decision transport failed")
 	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("decision HTTP status %d", response.StatusCode)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("decision HTTP status %d", resp.StatusCode)
 	}
-	data, err := io.ReadAll(io.LimitReader(response.Body, maxResponseBytes+1))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("read decision response: %w", err)
 	}
@@ -125,7 +118,7 @@ func Evaluate(ctx context.Context, settings *config.DecisionSettings, scene stri
 			OutputTokens int `json:"output_tokens"`
 		} `json:"usage"`
 	}
-	if err := json.Unmarshal(data, &result); err != nil {
+	if json.Unmarshal(data, &result) != nil {
 		return nil, fmt.Errorf("invalid decision response")
 	}
 	slog.InfoContext(ctx, "Decision model usage", "scene", scene, "model", result.Model, "input_tokens", result.Usage.InputTokens, "output_tokens", result.Usage.OutputTokens)

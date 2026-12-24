@@ -2,14 +2,20 @@ package conversationjournal
 
 import (
 	"bufio"
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"denova/internal/localfs"
 )
@@ -29,9 +35,32 @@ type indexFile struct {
 	Projection          json.RawMessage `json:"projection"`
 }
 
+type transactionBody struct {
+	Journal              string            `json:"journal"`
+	Version              int               `json:"version"`
+	Identity             Identity          `json:"identity"`
+	Cursor               Cursor            `json:"cursor"`
+	PreviousRecordSHA256 string            `json:"previous_record_sha256,omitempty"`
+	CommittedAt          time.Time         `json:"committed_at"`
+	Records              []json.RawMessage `json:"records"`
+}
+
+type transaction struct {
+	transactionBody
+	Checksum string `json:"checksum"`
+}
+
+var (
+	transactionKindBytes = []byte(transactionKind)
+	checksumSuffixPrefix = []byte(`,"checksum":"`)
+	closingBraceByte     = []byte{'}'}
+)
+
+const checksumHexLen = sha256.Size * 2
+
 func sidecarPath(journalPath string) string {
-	if strings.EqualFold(filepath.Ext(journalPath), ".jsonl") {
-		return strings.TrimSuffix(journalPath, filepath.Ext(journalPath)) + ".idx.json"
+	if ext := filepath.Ext(journalPath); strings.EqualFold(ext, ".jsonl") {
+		return strings.TrimSuffix(journalPath, ext) + ".idx.json"
 	}
 	return journalPath + ".idx.json"
 }
@@ -42,31 +71,21 @@ func writeAtomic(path string, data []byte, mode os.FileMode) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	temporary, err := os.CreateTemp(filepath.Dir(path), ".conversation-index-*.tmp")
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".conversation-index-*.tmp")
 	if err != nil {
 		return err
 	}
-	temporaryPath := temporary.Name()
-	cleanup := true
+	tmpPath, cleanup := tmp.Name(), true
 	defer func() {
-		_ = temporary.Close()
+		_ = tmp.Close()
 		if cleanup {
-			_ = os.Remove(temporaryPath)
+			_ = os.Remove(tmpPath)
 		}
 	}()
-	if err := temporary.Chmod(mode); err != nil {
+	if err := errors.Join(tmp.Chmod(mode), writeFileSynced(tmp, append(data, '\n'))); err != nil {
 		return err
 	}
-	if err := writeAll(temporary, append(data, '\n')); err != nil {
-		return err
-	}
-	if err := temporary.Sync(); err != nil {
-		return err
-	}
-	if err := temporary.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(temporaryPath, path); err != nil {
+	if err := os.Rename(tmpPath, path); err != nil {
 		return err
 	}
 	cleanup = false
@@ -82,45 +101,30 @@ func (journal *Journal) restoreIndexLocked() (bool, error) {
 	if err := json.Unmarshal(data, &body); err != nil {
 		return false, err
 	}
-	if body.Version != indexVersion {
-		return false, fmt.Errorf("conversation journal index version mismatch")
+	if body.Version != indexVersion || body.Identity != journal.identity ||
+		body.VerifiedBytes < 0 || body.VerifiedBytes > journal.journalSize || body.Cursor == 0 || !json.Valid(body.Projection) {
+		return false, fmt.Errorf("conversation journal index header is invalid")
 	}
-	if body.Identity != journal.identity {
-		return false, fmt.Errorf("conversation journal index identity mismatch")
-	}
-	if body.VerifiedBytes < 0 || body.VerifiedBytes > journal.journalSize || body.Cursor == 0 {
-		return false, fmt.Errorf("conversation journal index position is invalid")
-	}
-	if !json.Valid(body.Projection) {
-		return false, fmt.Errorf("conversation journal index projection is invalid")
-	}
-	initialSHA, err := firstRecordSHA256(journal.path)
-	if err != nil {
+	if initialSHA, err := firstRecordSHA256(journal.path); err != nil {
 		return false, err
-	}
-	if initialSHA == "" || initialSHA != body.InitialRecordSHA256 {
+	} else if initialSHA == "" || initialSHA != body.InitialRecordSHA256 {
 		return false, fmt.Errorf("conversation journal index incarnation is stale")
 	}
-	tailSHA, err := locationSHA256(journal.path, body.Tail)
-	if err != nil {
+	if tailSHA, err := locationSHA256(journal.path, body.Tail); err != nil {
 		return false, err
-	}
-	if tailSHA != body.TailRecordSHA256 {
+	} else if tailSHA != body.TailRecordSHA256 {
 		return false, fmt.Errorf("conversation journal index tail checksum is stale")
 	}
-	if err := journal.reducer.Restore(append(json.RawMessage(nil), body.Projection...)); err != nil {
+	if err := journal.reducer.Restore(bytes.Clone(body.Projection)); err != nil {
 		return false, fmt.Errorf("restore conversation projection checkpoint: %w", err)
 	}
 	journal.validOffset = body.VerifiedBytes
 	journal.head = Head{
-		Identity: journal.identity, Cursor: body.Cursor,
-		RecordSHA256: body.TailRecordSHA256, VerifiedBytes: body.VerifiedBytes,
-		TransactionCount: body.TransactionCount,
+		Identity: journal.identity, Cursor: body.Cursor, RecordSHA256: body.TailRecordSHA256,
+		VerifiedBytes: body.VerifiedBytes, TransactionCount: body.TransactionCount,
 	}
-	journal.initialRecordSHA256 = body.InitialRecordSHA256
-	journal.needsNewline = body.NeedsNewline
-	journal.sparse = append([]Location(nil), body.Sparse...)
-	journal.recent = append([]Location(nil), body.Recent...)
+	journal.initialRecordSHA256, journal.needsNewline = body.InitialRecordSHA256, body.NeedsNewline
+	journal.sparse, journal.recent = slices.Clone(body.Sparse), slices.Clone(body.Recent)
 	return true, nil
 }
 
@@ -142,24 +146,23 @@ func (journal *Journal) persistIndexLocked() error {
 		return fmt.Errorf("conversation journal index is missing its tail locator")
 	}
 	body := indexFile{
-		Version: indexVersion, Identity: journal.identity,
-		VerifiedBytes: journal.validOffset, Cursor: journal.head.Cursor,
-		TransactionCount: journal.head.TransactionCount, Tail: tail,
-		TailRecordSHA256:    journal.head.RecordSHA256,
-		InitialRecordSHA256: journal.initialRecordSHA256,
-		NeedsNewline:        journal.needsNewline,
-		Sparse:              append([]Location(nil), journal.sparse...),
-		Recent:              append([]Location(nil), journal.recent...),
-		Projection:          append(json.RawMessage(nil), projection...),
+		Version: indexVersion, Identity: journal.identity, VerifiedBytes: journal.validOffset,
+		Cursor: journal.head.Cursor, TransactionCount: journal.head.TransactionCount, Tail: tail,
+		TailRecordSHA256: journal.head.RecordSHA256, InitialRecordSHA256: journal.initialRecordSHA256,
+		NeedsNewline: journal.needsNewline, Sparse: slices.Clone(journal.sparse),
+		Recent: slices.Clone(journal.recent), Projection: bytes.Clone(projection),
 	}
 	if journal.currentOnly {
 		body.Sparse = journal.currentReadAnchors()
 	}
-	data, err := json.Marshal(body)
-	if err != nil {
-		return err
+	writeIndex := func(path string) error {
+		data, err := json.Marshal(body)
+		if err != nil {
+			return err
+		}
+		return writeAtomic(path, data, 0o600)
 	}
-	if err := writeAtomic(journal.indexPath, data, 0o600); err != nil {
+	if err := writeIndex(journal.indexPath); err != nil {
 		return err
 	}
 	if !journal.currentOnly {
@@ -171,17 +174,12 @@ func (journal *Journal) persistIndexLocked() error {
 				return err
 			}
 			body.Projection, body.Sparse = current, journal.currentReadAnchors()
-			data, err := json.Marshal(body)
-			if err != nil {
-				return err
-			}
-			if err := writeAtomic(currentSidecarPath(journal.path), data, 0o600); err != nil {
+			if err := writeIndex(currentSidecarPath(journal.path)); err != nil {
 				return err
 			}
 		}
 	}
-	journal.dirtyTransactions = 0
-	journal.indexDirty = false
+	journal.dirtyTransactions, journal.indexDirty = 0, false
 	return nil
 }
 
@@ -202,8 +200,8 @@ func firstRecordSHA256(path string) (string, error) {
 	return recordSHA256(line), nil
 }
 
-func locationSHA256(path string, location Location) (string, error) {
-	if location.Cursor == 0 || location.Offset < 0 || location.Length <= 0 {
+func locationSHA256(path string, loc Location) (string, error) {
+	if loc.Cursor == 0 || loc.Offset < 0 || loc.Length <= 0 {
 		return "", fmt.Errorf("conversation journal tail location is invalid")
 	}
 	file, err := os.Open(path)
@@ -211,11 +209,21 @@ func locationSHA256(path string, location Location) (string, error) {
 		return "", err
 	}
 	defer file.Close()
-	data := make([]byte, location.Length)
-	if _, err := file.ReadAt(data, location.Offset); err != nil {
+	data := make([]byte, loc.Length)
+	if _, err := file.ReadAt(data, loc.Offset); err != nil {
 		return "", err
 	}
 	return recordSHA256(data), nil
+}
+
+func (journal *Journal) nearestAnchorLocked(target Cursor) Location {
+	var anchor Location
+	for _, candidates := range [][]Location{journal.sparse, journal.recent} {
+		if i := sort.Search(len(candidates), func(i int) bool { return candidates[i].Cursor > target }) - 1; i >= 0 && candidates[i].Cursor > anchor.Cursor {
+			anchor = candidates[i]
+		}
+	}
+	return anchor
 }
 
 func (journal *Journal) currentReadAnchors() []Location {
@@ -225,21 +233,96 @@ func (journal *Journal) currentReadAnchors() []Location {
 	}
 	seen := make(map[Cursor]Location)
 	for _, cursor := range reducer.CurrentReadCursors() {
-		var anchor Location
-		for _, candidates := range [][]Location{journal.sparse, journal.recent} {
-			index := sort.Search(len(candidates), func(i int) bool { return candidates[i].Cursor > cursor }) - 1
-			if index >= 0 && candidates[index].Cursor > anchor.Cursor {
-				anchor = candidates[index]
-			}
-		}
-		if anchor.Cursor != 0 {
+		if anchor := journal.nearestAnchorLocked(cursor); anchor.Cursor != 0 {
 			seen[anchor.Cursor] = anchor
 		}
 	}
-	result := make([]Location, 0, len(seen))
-	for _, anchor := range seen {
-		result = append(result, anchor)
-	}
-	sort.Slice(result, func(i, j int) bool { return result[i].Cursor < result[j].Cursor })
+	result := slices.Collect(maps.Values(seen))
+	slices.SortFunc(result, func(a, b Location) int { return int(a.Cursor) - int(b.Cursor) })
 	return result
+}
+
+func encodeTransaction(identity Identity, cursor Cursor, previousSHA string, payloads []json.RawMessage) ([]byte, error) {
+	records := make([]json.RawMessage, len(payloads))
+	for i, p := range payloads {
+		records[i] = bytes.Clone(p)
+	}
+	bodyJSON, err := json.Marshal(transactionBody{
+		Journal: transactionKind, Version: transactionVersion, Identity: identity,
+		Cursor: cursor, PreviousRecordSHA256: previousSHA, CommittedAt: time.Now().UTC(), Records: records,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("encode conversation transaction checksum body: %w", err)
+	}
+	digest := sha256.Sum256(bodyJSON)
+	encoded := make([]byte, 0, len(bodyJSON)-1+len(checksumSuffixPrefix)+checksumHexLen+2)
+	encoded = append(encoded, bodyJSON[:len(bodyJSON)-1]...)
+	encoded = append(encoded, checksumSuffixPrefix...)
+	var hexBuf [checksumHexLen]byte
+	hex.Encode(hexBuf[:], digest[:])
+	return append(append(encoded, hexBuf[:]...), '"', '}'), nil
+}
+
+func decodeTransaction(line []byte) (transactionBody, bool, error) {
+	if trimmed := bytes.TrimSpace(line); len(trimmed) > 0 && trimmed[0] == '{' && !bytes.Contains(trimmed, transactionKindBytes) {
+		if !json.Valid(trimmed) {
+			var invalid struct{}
+			return transactionBody{}, false, json.Unmarshal(trimmed, &invalid)
+		}
+		return transactionBody{}, false, nil
+	}
+	var decoded transaction
+	if err := json.Unmarshal(line, &decoded); err != nil {
+		var disc struct {
+			Journal string `json:"journal"`
+		}
+		if json.Unmarshal(line, &disc) == nil && disc.Journal != transactionKind {
+			return transactionBody{}, false, nil
+		}
+		return transactionBody{}, false, err
+	}
+	if decoded.Journal != transactionKind {
+		return transactionBody{}, false, nil
+	}
+	if decoded.Version != transactionVersion {
+		return transactionBody{}, true, fmt.Errorf("unsupported conversation transaction version %d", decoded.Version)
+	}
+	if !verifyTransactionChecksum(line, decoded) {
+		return transactionBody{}, true, fmt.Errorf("conversation transaction checksum mismatch")
+	}
+	if decoded.Cursor == 0 || len(decoded.Records) == 0 {
+		return transactionBody{}, true, fmt.Errorf("conversation transaction cursor and records are required")
+	}
+	return decoded.transactionBody, true, nil
+}
+
+func verifyTransactionChecksum(line []byte, decoded transaction) bool {
+	if len(decoded.Checksum) != checksumHexLen {
+		return false
+	}
+	suffixLen := len(checksumSuffixPrefix) + checksumHexLen + 2
+	if len(line) > suffixLen && line[len(line)-1] == '}' && line[len(line)-2] == '"' &&
+		bytes.HasPrefix(line[len(line)-suffixLen:], checksumSuffixPrefix) &&
+		string(line[len(line)-2-checksumHexLen:len(line)-2]) == decoded.Checksum {
+		h := sha256.New()
+		_, _ = h.Write(line[:len(line)-suffixLen])
+		_, _ = h.Write(closingBraceByte)
+		var sum [sha256.Size]byte
+		var hexBuf [checksumHexLen]byte
+		hex.Encode(hexBuf[:], h.Sum(sum[:0]))
+		if string(hexBuf[:]) == decoded.Checksum {
+			return true
+		}
+	}
+	bodyJSON, err := json.Marshal(decoded.transactionBody)
+	return err == nil && decoded.Checksum == recordSHA256(bodyJSON)
+}
+
+func trimRecord(line []byte) []byte {
+	return bytes.TrimSuffix(bytes.TrimSuffix(line, []byte{'\n'}), []byte{'\r'})
+}
+
+func recordSHA256(line []byte) string {
+	digest := sha256.Sum256(line)
+	return hex.EncodeToString(digest[:])
 }

@@ -7,6 +7,7 @@ import (
 	"os"
 	"sort"
 	"sync"
+	"sync/atomic"
 )
 
 // Memory returns a concurrency-safe Store with production-equivalent lease,
@@ -21,8 +22,6 @@ type memoryStore struct {
 	mu      sync.Mutex
 	entries map[string]*memoryEntry
 }
-
-func (*memoryStore) Volatile() bool { return true }
 
 type memoryData struct {
 	mu      sync.Mutex
@@ -128,10 +127,6 @@ func (store *memoryStore) Delete(ctx context.Context, key Key) error {
 	if store == nil {
 		return fmt.Errorf("delete memory agent session: store is nil")
 	}
-	key, err := NormalizeKey(key)
-	if err != nil {
-		return err
-	}
 	canonical, err := CanonicalKey(key)
 	if err != nil {
 		return err
@@ -165,8 +160,7 @@ type memoryLog struct {
 	data      *memoryData
 	release   func()
 	closeOnce sync.Once
-	closedMu  sync.RWMutex
-	closed    bool
+	closed    atomic.Bool
 }
 
 func (log *memoryLog) Replay(ctx context.Context, apply func(Record) error) (ReplayStats, error) {
@@ -237,9 +231,7 @@ func (log *memoryLog) Close() error {
 		return nil
 	}
 	log.closeOnce.Do(func() {
-		log.closedMu.Lock()
-		log.closed = true
-		log.closedMu.Unlock()
+		log.closed.Store(true)
 		if log.release != nil {
 			log.release()
 		}
@@ -248,13 +240,7 @@ func (log *memoryLog) Close() error {
 }
 
 func (log *memoryLog) usable() error {
-	if log == nil || log.data == nil {
-		return ErrLogClosed
-	}
-	log.closedMu.RLock()
-	closed := log.closed
-	log.closedMu.RUnlock()
-	if closed {
+	if log == nil || log.data == nil || log.closed.Load() {
 		return ErrLogClosed
 	}
 	return nil

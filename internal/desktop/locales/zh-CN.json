@@ -35,5 +35,18 @@
   "failure": "Denova 启动失败或意外停止。",
   "failureDetail": "数据目录可能正被另一个 Denova 进程使用。请关闭该进程后重试，也可以打开日志查看详情。",
   "retry": "重试",
-  "operationFailed": "操作失败，请打开 Denova 日志查看详情。"
+  "operationFailed": "操作失败，请打开 Denova 日志查看详情。",
+  "unsavedMessage": "退出前保存未保存的更改？",
+  "unsavedRestartMessage": "重启前保存未保存的更改？",
+  "unsavedDetail": "当前有未保存的编辑内容。可先保存再继续，或放弃更改。",
+  "saveAndQuit": "保存并退出",
+  "saveAndRestart": "保存并重启",
+  "discardAndQuit": "放弃并退出",
+  "discardAndRestart": "放弃并重启",
+  "saveFailedMessage": "部分更改未能保存。",
+  "saveFailedDetail": "可返回 Denova 检查并处理冲突，或放弃未保存更改继续操作。",
+  "returnToApp": "返回 Denova",
+  "unresponsiveMessage": "Denova 暂时无响应。",
+  "unresponsiveDetail": "无法确认草稿保存或后台任务状态。强制退出可能会丢失未保存的更改。",
+  "forceQuit": "强制退出"
 }

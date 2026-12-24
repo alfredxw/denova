@@ -6,49 +6,37 @@ import (
 	"testing"
 )
 
-func TestPathUsesLegacyTargetWhenCurrentOnlyHasEmptyGeneratedLore(t *testing.T) {
-	workspace := t.TempDir()
-	currentLore := filepath.Join(workspace, DataDirName, "lore", "items.json")
-	legacyLore := filepath.Join(workspace, LegacyDataDirName, "lore", "items.json")
-	writeFile(t, currentLore, `{"version":1,"items":[]}`)
-	writeFile(t, legacyLore, `{"version":1,"items":[{"id":"hero"}]}`)
-
-	if got := Path(workspace, "lore", "items.json"); got != legacyLore {
-		t.Fatalf("Path should keep using legacy lore with data: want=%s got=%s", legacyLore, got)
+func TestWorkspaceLayoutLegacyFallback(t *testing.T) {
+	write := func(p, body string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if got := Rel(workspace, "lore", "items.json"); got != ".nova/lore/items.json" {
-		t.Fatalf("Rel should match the selected legacy lore path: %s", got)
+
+	ws1 := t.TempDir()
+	cur1, leg1 := filepath.Join(ws1, DataDirName, "lore", "items.json"), filepath.Join(ws1, LegacyDataDirName, "lore", "items.json")
+	write(cur1, `{"version":1,"items":[]}`)
+	write(leg1, `{"version":1,"items":[{"id":"hero"}]}`)
+	if got := Path(ws1, "lore", "items.json"); got != leg1 {
+		t.Fatalf("Path=%s want %s", got, leg1)
 	}
-}
 
-func TestPathKeepsCurrentTargetWhenBothTargetsHaveData(t *testing.T) {
-	workspace := t.TempDir()
-	currentLore := filepath.Join(workspace, DataDirName, "lore", "items.json")
-	legacyLore := filepath.Join(workspace, LegacyDataDirName, "lore", "items.json")
-	writeFile(t, currentLore, `{"version":1,"items":[{"id":"current"}]}`)
-	writeFile(t, legacyLore, `{"version":1,"items":[{"id":"legacy"}]}`)
-
-	if got := Path(workspace, "lore", "items.json"); got != currentLore {
-		t.Fatalf("Path should keep current target when it has data: want=%s got=%s", currentLore, got)
+	ws2 := t.TempDir()
+	cur2, leg2 := filepath.Join(ws2, DataDirName, "lore", "items.json"), filepath.Join(ws2, LegacyDataDirName, "lore", "items.json")
+	write(cur2, `{"version":1,"items":[{"id":"current"}]}`)
+	write(leg2, `{"version":1,"items":[{"id":"legacy"}]}`)
+	if got := Path(ws2, "lore", "items.json"); got != cur2 {
+		t.Fatalf("Path=%s want %s", got, cur2)
 	}
-}
 
-func TestDirNameFallsBackToLegacyWhenCurrentOnlyHasEphemeralData(t *testing.T) {
-	workspace := t.TempDir()
-	writeFile(t, filepath.Join(workspace, DataDirName, "runs", "run.jsonl"), `{"type":"run_created"}`)
-	writeFile(t, filepath.Join(workspace, LegacyDataDirName, "lore", "items.json"), `{"version":1,"items":[{"id":"hero"}]}`)
-
-	if got := DirName(workspace); got != LegacyDataDirName {
-		t.Fatalf("DirName should keep legacy active when current only has ephemeral data: %s", got)
-	}
-}
-
-func writeFile(t *testing.T, path, content string) {
-	t.Helper()
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-		t.Fatal(err)
+	ws3 := t.TempDir()
+	write(filepath.Join(ws3, DataDirName, "runs", "run.jsonl"), `{"type":"run_created"}`)
+	write(filepath.Join(ws3, LegacyDataDirName, "lore", "items.json"), `{"version":1,"items":[{"id":"hero"}]}`)
+	if got := dirNameFor(ws3); got != LegacyDataDirName {
+		t.Fatalf("dirNameFor=%s want %s", got, LegacyDataDirName)
 	}
 }

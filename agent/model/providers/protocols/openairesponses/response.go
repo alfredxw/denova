@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/alfredxw/denova/agent/model/providers"
+	"github.com/alfredxw/denova/agent/model/providers/protocols/internal/llmhttp"
 	"github.com/alfredxw/denova/agent/model/providers/protocols/internal/openaiclient"
 	agentschema "github.com/alfredxw/denova/agent/schema"
 	"github.com/openai/openai-go/v3/responses"
@@ -22,17 +23,14 @@ const (
 	ExtraKeyStatus     = "response_status"
 )
 
-func responseMessage(response *responses.Response, rawResponse *http.Response, config providers.ModelConfig) (*agentschema.Message, error) {
-	message := &agentschema.Message{
-		Role: agentschema.Assistant,
-		ResponseMeta: &agentschema.ResponseMeta{
-			FinishReason: responseFinishReason(response),
-		},
-		Extra: responseIdentityExtra(response, rawResponse, string(config.Provider)),
+func responseMessage(resp *responses.Response, rawResp *http.Response, config providers.ModelConfig) (*agentschema.Message, error) {
+	msg := &agentschema.Message{
+		Role:         agentschema.Assistant,
+		ResponseMeta: &agentschema.ResponseMeta{FinishReason: responseFinishReason(resp)},
+		Extra:        responseIdentityExtra(resp, rawResp, string(config.Provider)),
 	}
-	var content strings.Builder
-	var reasoning strings.Builder
-	for _, item := range response.Output {
+	var content, reasoning strings.Builder
+	for _, item := range resp.Output {
 		switch item.Type {
 		case "message":
 			for _, part := range item.Content {
@@ -45,117 +43,91 @@ func responseMessage(response *responses.Response, rawResponse *http.Response, c
 			}
 		case "function_call":
 			call := item.AsFunctionCall()
-			message.ToolCalls = append(message.ToolCalls, agentschema.ToolCall{
-				ID:   call.CallID,
-				Type: "function",
-				Function: agentschema.FunctionCall{
-					Name:      call.Name,
-					Arguments: call.Arguments,
-				},
+			msg.ToolCalls = append(msg.ToolCalls, agentschema.ToolCall{
+				ID: call.CallID, Type: "function", Function: agentschema.FunctionCall{Name: call.Name, Arguments: call.Arguments},
 			})
 		case "reasoning":
-			reasoningItem := item.AsReasoning()
-			for _, summary := range reasoningItem.Summary {
-				reasoning.WriteString(summary.Text)
+			r := item.AsReasoning()
+			for _, s := range r.Summary {
+				reasoning.WriteString(s.Text)
 			}
-			for _, part := range reasoningItem.Content {
-				reasoning.WriteString(part.Text)
+			for _, p := range r.Content {
+				reasoning.WriteString(p.Text)
 			}
 		}
 	}
-	message.Content = content.String()
-	message.ReasoningContent = reasoning.String()
-	if response.Status != "" {
-		message.Extra[ExtraKeyStatus] = string(response.Status)
+	msg.Content, msg.ReasoningContent = content.String(), reasoning.String()
+	if resp.Status != "" {
+		msg.Extra[ExtraKeyStatus] = string(resp.Status)
 	}
-	output, err := responseOutputItems(response.Output)
-	if err != nil {
+	if err := attachContinuation(msg.Extra, resp.Output, config); err != nil {
 		return nil, err
 	}
-	if len(output) != 0 {
-		continuation, err := providers.NewContinuation(config, output)
-		if err != nil {
-			return nil, err
+	if resp.JSON.Usage.Valid() {
+		msg.ResponseMeta.Usage = responseUsage(resp.Usage)
+	}
+	return msg, nil
+}
+
+func attachContinuation(extra map[string]any, items []responses.ResponseOutputItemUnion, config providers.ModelConfig) error {
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]any, 0, len(items))
+	for i, item := range items {
+		var value any
+		if err := json.Unmarshal([]byte(item.RawJSON()), &value); err != nil {
+			return fmt.Errorf("openai responses: preserve output item %d: %w", i, err)
 		}
-		message.Extra[providers.ExtraKeyContinuation] = continuation
+		out = append(out, value)
 	}
-	if response.JSON.Usage.Valid() {
-		message.ResponseMeta.Usage = responseUsage(response.Usage)
+	cont, err := providers.NewContinuation(config, out)
+	if err != nil {
+		return err
 	}
-	return message, nil
+	extra[providers.ExtraKeyContinuation] = cont
+	return nil
 }
 
 func responseUsage(usage responses.ResponseUsage) *agentschema.TokenUsage {
 	return &agentschema.TokenUsage{
-		PromptTokens:     int(usage.InputTokens),
-		CompletionTokens: int(usage.OutputTokens),
-		TotalTokens:      int(usage.TotalTokens),
-		PromptTokenDetails: agentschema.PromptTokenDetails{
-			CachedTokens: int(usage.InputTokensDetails.CachedTokens),
-		},
-		CompletionTokensDetails: agentschema.CompletionTokensDetails{
-			ReasoningTokens: int(usage.OutputTokensDetails.ReasoningTokens),
-		},
+		PromptTokens: int(usage.InputTokens), CompletionTokens: int(usage.OutputTokens), TotalTokens: int(usage.TotalTokens),
+		PromptTokenDetails:      agentschema.PromptTokenDetails{CachedTokens: int(usage.InputTokensDetails.CachedTokens)},
+		CompletionTokensDetails: agentschema.CompletionTokensDetails{ReasoningTokens: int(usage.OutputTokensDetails.ReasoningTokens)},
 	}
 }
 
-func responseFinishReason(response *responses.Response) string {
-	if response == nil {
+func responseFinishReason(resp *responses.Response) string {
+	if resp == nil {
 		return ""
 	}
-	if response.Status == responses.ResponseStatusIncomplete {
-		if reason := strings.TrimSpace(response.IncompleteDetails.Reason); reason != "" {
+	if resp.Status == responses.ResponseStatusIncomplete {
+		if reason := strings.TrimSpace(resp.IncompleteDetails.Reason); reason != "" {
 			return reason
 		}
 		return "incomplete"
 	}
-	for _, item := range response.Output {
+	for _, item := range resp.Output {
 		if item.Type == "function_call" {
 			return "tool_calls"
 		}
 	}
-	if response.Status != "" && response.Status != responses.ResponseStatusCompleted {
-		return string(response.Status)
+	if resp.Status != "" && resp.Status != responses.ResponseStatusCompleted {
+		return string(resp.Status)
 	}
 	return "stop"
 }
 
-func responseIdentityExtra(response *responses.Response, rawResponse *http.Response, provider string) map[string]any {
-	result := map[string]any{
-		ExtraKeyProvider: provider,
-		ExtraKeyProtocol: string(providers.ProtocolOpenAIResponses),
+func responseIdentityExtra(resp *responses.Response, rawResp *http.Response, provider string) map[string]any {
+	var id, model string
+	if resp != nil {
+		id, model = resp.ID, string(resp.Model)
 	}
-	if requestID := openaiclient.ResponseRequestID(rawResponse); requestID != "" {
-		result[ExtraKeyRequestID] = requestID
+	out := llmhttp.ResponseExtra(provider, string(providers.ProtocolOpenAIResponses), id, model, ExtraKeyRequestID, openaiclient.ResponseRequestID(rawResp))
+	if resp != nil && resp.CreatedAt != 0 {
+		out[ExtraKeyCreated] = int64(resp.CreatedAt)
 	}
-	if response == nil {
-		return result
-	}
-	if response.ID != "" {
-		result[ExtraKeyResponseID] = response.ID
-	}
-	if response.Model != "" {
-		result[ExtraKeyModel] = string(response.Model)
-	}
-	if response.CreatedAt != 0 {
-		result[ExtraKeyCreated] = int64(response.CreatedAt)
-	}
-	return result
-}
-
-func responseOutputItems(items []responses.ResponseOutputItemUnion) ([]any, error) {
-	if len(items) == 0 {
-		return nil, nil
-	}
-	result := make([]any, 0, len(items))
-	for index, item := range items {
-		var value any
-		if err := json.Unmarshal([]byte(item.RawJSON()), &value); err != nil {
-			return nil, fmt.Errorf("openai responses: preserve output item %d: %w", index, err)
-		}
-		result = append(result, value)
-	}
-	return result, nil
+	return out
 }
 
 type streamState struct {
@@ -166,123 +138,88 @@ type streamState struct {
 	nextToolIndex int
 }
 
-func newStreamState(rawResponse *http.Response, config providers.ModelConfig) *streamState {
-	return &streamState{
-		rawResponse: rawResponse,
-		config:      config,
-		toolIndices: make(map[string]int),
-	}
-}
-
-func (state *streamState) convert(event responses.ResponseStreamEventUnion) (*agentschema.Message, error) {
+func (s *streamState) convert(event responses.ResponseStreamEventUnion) (*agentschema.Message, error) {
 	switch event.Type {
 	case "response.created":
 		created := event.AsResponseCreated()
-		state.pendingExtra = responseIdentityExtra(&created.Response, state.rawResponse, string(state.config.Provider))
+		s.pendingExtra = responseIdentityExtra(&created.Response, s.rawResponse, string(s.config.Provider))
 		return nil, nil
 	case "response.output_text.delta", "response.refusal.delta":
-		return state.attachPending(&agentschema.Message{Role: agentschema.Assistant, Content: event.Delta}), nil
+		return s.attachPending(&agentschema.Message{Role: agentschema.Assistant, Content: event.Delta}), nil
 	case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
-		return state.attachPending(&agentschema.Message{Role: agentschema.Assistant, ReasoningContent: event.Delta}), nil
+		return s.attachPending(&agentschema.Message{Role: agentschema.Assistant, ReasoningContent: event.Delta}), nil
 	case "response.output_item.added":
 		added := event.AsResponseOutputItemAdded()
 		switch added.Item.Type {
 		case "message", "reasoning":
 			return nil, nil
 		case "function_call":
-			index := state.nextToolIndex
-			state.nextToolIndex++
-			state.toolIndices[added.Item.ID] = index
+			idx := s.nextToolIndex
+			s.nextToolIndex++
+			s.toolIndices[added.Item.ID] = idx
 			call := added.Item.AsFunctionCall()
-			return state.attachPending(&agentschema.Message{
-				Role: agentschema.Assistant,
-				ToolCalls: []agentschema.ToolCall{{
-					Index:    &index,
-					ID:       call.CallID,
-					Type:     "function",
-					Function: agentschema.FunctionCall{Name: call.Name},
-				}},
+			return s.attachPending(&agentschema.Message{
+				Role:      agentschema.Assistant,
+				ToolCalls: []agentschema.ToolCall{{Index: &idx, ID: call.CallID, Type: "function", Function: agentschema.FunctionCall{Name: call.Name}}},
 			}), nil
 		default:
 			return nil, fmt.Errorf("openai responses stream: unsupported output item type %q", added.Item.Type)
 		}
 	case "response.function_call_arguments.delta":
-		index, ok := state.toolIndices[event.ItemID]
+		idx, ok := s.toolIndices[event.ItemID]
 		if !ok {
 			return nil, fmt.Errorf("openai responses stream: arguments arrived before function call item %q", event.ItemID)
 		}
-		return state.attachPending(&agentschema.Message{
-			Role: agentschema.Assistant,
-			ToolCalls: []agentschema.ToolCall{{
-				Index:    &index,
-				Type:     "function",
-				Function: agentschema.FunctionCall{Arguments: event.Delta},
-			}},
+		return s.attachPending(&agentschema.Message{
+			Role:      agentschema.Assistant,
+			ToolCalls: []agentschema.ToolCall{{Index: &idx, Type: "function", Function: agentschema.FunctionCall{Arguments: event.Delta}}},
 		}), nil
 	case "response.completed", "response.incomplete":
-		response := event.Response
-		message := &agentschema.Message{
-			Role: agentschema.Assistant,
-			ResponseMeta: &agentschema.ResponseMeta{
-				FinishReason: responseFinishReason(&response),
-			},
-			Extra: map[string]any{},
+		resp := event.Response
+		msg := &agentschema.Message{
+			Role:         agentschema.Assistant,
+			ResponseMeta: &agentschema.ResponseMeta{FinishReason: responseFinishReason(&resp)},
+			Extra:        map[string]any{ExtraKeyStatus: string(resp.Status)},
 		}
-		if response.JSON.Usage.Valid() {
-			message.ResponseMeta.Usage = responseUsage(response.Usage)
+		if resp.JSON.Usage.Valid() {
+			msg.ResponseMeta.Usage = responseUsage(resp.Usage)
 		}
-		output, err := responseOutputItems(response.Output)
-		if err != nil {
+		if err := attachContinuation(msg.Extra, resp.Output, s.config); err != nil {
 			return nil, err
 		}
-		if len(output) != 0 {
-			continuation, err := providers.NewContinuation(state.config, output)
-			if err != nil {
-				return nil, err
-			}
-			message.Extra[providers.ExtraKeyContinuation] = continuation
-		}
-		message.Extra[ExtraKeyStatus] = string(response.Status)
-		return state.attachPending(message), nil
+		return s.attachPending(msg), nil
 	case "response.failed":
-		return nil, responseFailure(&event.Response, state.rawResponse)
+		return nil, responseFailure(&event.Response, s.rawResponse)
 	case "error":
-		message := strings.TrimSpace(event.Message)
+		msg := strings.TrimSpace(event.Message)
 		if event.Code != "" {
-			message = event.Code + ": " + message
+			msg = event.Code + ": " + msg
 		}
-		return nil, &providers.APIError{
-			RequestID: openaiclient.ResponseRequestID(state.rawResponse),
-			Message:   strings.TrimSpace(message),
-		}
-	case "response.in_progress", "response.queued",
+		return nil, &providers.APIError{RequestID: openaiclient.ResponseRequestID(s.rawResponse), Message: strings.TrimSpace(msg)}
+	case "response.in_progress", "response.queued", "response.metadata",
 		"response.content_part.added", "response.content_part.done",
 		"response.output_item.done", "response.output_text.done",
 		"response.refusal.done", "response.function_call_arguments.done",
 		"response.reasoning_summary_part.added", "response.reasoning_summary_part.done",
 		"response.reasoning_summary_text.done", "response.reasoning_text.done":
 		return nil, nil
-	// The ChatGPT backend interleaves response.metadata events that only carry
-	// moderation results for the request, never assistant content.
-	case "response.metadata":
-		return nil, nil
 	default:
 		return nil, fmt.Errorf("openai responses stream: unsupported event type %q", event.Type)
 	}
 }
 
-func (state *streamState) attachPending(message *agentschema.Message) *agentschema.Message {
-	if message == nil || len(state.pendingExtra) == 0 {
-		return message
+func (s *streamState) attachPending(msg *agentschema.Message) *agentschema.Message {
+	if msg == nil || len(s.pendingExtra) == 0 {
+		return msg
 	}
-	if message.Extra == nil {
-		message.Extra = make(map[string]any, len(state.pendingExtra))
+	if msg.Extra == nil {
+		msg.Extra = make(map[string]any, len(s.pendingExtra))
 	}
-	for key, value := range state.pendingExtra {
-		if _, exists := message.Extra[key]; !exists {
-			message.Extra[key] = value
+	for k, v := range s.pendingExtra {
+		if _, exists := msg.Extra[k]; !exists {
+			msg.Extra[k] = v
 		}
 	}
-	state.pendingExtra = nil
-	return message
+	s.pendingExtra = nil
+	return msg
 }

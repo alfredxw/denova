@@ -3,6 +3,7 @@ package toolresult
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -18,26 +19,15 @@ const (
 	retainedToolArgumentsSchema     = "tool_call.arguments.v1"
 	retainedContextProjectionBytes  = 256 * 1024
 	retainedContextCollectionValues = 64
-)
 
-// ReceiptSchema identifies the stable protected-result continuity receipt.
-const ReceiptSchema = "tool_result.receipt.v2"
-
-const (
-	// ContextStringMaxBytes bounds one retained string projection.
-	ContextStringMaxBytes = 4 * 1024
-	// RedactedValue replaces credential-shaped retained context.
-	RedactedValue = "[redacted from retained tool context]"
-	// TargetTruncationMarker makes bounded recovery targets explicit.
-	TargetTruncationMarker = "...[truncated]"
-	// ProtectedArgumentsMaxBytes bounds sanitized arguments in a checkpoint.
+	ReceiptSchema              = "tool_result.receipt.v2"
+	ContextStringMaxBytes      = 4 * 1024
+	RedactedValue              = "[redacted from retained tool context]"
+	TargetTruncationMarker     = "...[truncated]"
 	ProtectedArgumentsMaxBytes = 4 * 1024
-	// ProtectedOutcomeMaxBytes bounds one durable outcome receipt.
-	ProtectedOutcomeMaxBytes = 8 * 1024
+	ProtectedOutcomeMaxBytes   = 8 * 1024
 )
 
-// Receipt is the stable, bounded continuity evidence encoded in protected
-// tool-result checkpoints.
 type Receipt struct {
 	Schema          string                          `json:"schema"`
 	ToolName        string                          `json:"tool_name"`
@@ -58,8 +48,6 @@ type Receipt struct {
 	Note            string                          `json:"note"`
 }
 
-// ArtifactReceipt is the bounded artifact contract carried by receipts.
-// Purpose distinguishes recoverable primary output from auxiliary attachments.
 type ArtifactReceipt struct {
 	Purpose         agentschema.ToolArtifactPurpose `json:"purpose,omitempty"`
 	ReadablePath    string                          `json:"readable_path"`
@@ -74,16 +62,6 @@ type retainedTextProjection struct {
 	Omitted       bool   `json:"omitted"`
 }
 
-type retainedArgumentsFallback struct {
-	Schema        string `json:"schema"`
-	OriginalBytes int    `json:"original_bytes"`
-	Note          string `json:"note"`
-}
-
-// ProjectReceipt creates the stable continuity evidence
-// consumed by checkpoint compaction. This projection is produced for every
-// protected, mutating, unresolved, or artifact-backed result on the live
-// execution path.
 func ProjectReceipt(manifest Manifest, arguments string, result agentschema.ToolResult) agentschema.ToolResult {
 	protected := result.ResultRetention == agentschema.ToolResultProtected ||
 		result.Status != agentschema.ToolResultSuccess || result.SyntheticReason != "" ||
@@ -96,7 +74,7 @@ func ProjectReceipt(manifest Manifest, arguments string, result agentschema.Tool
 	fieldLimit := firstPositive(manifest.MaxResultBytes)
 	receipt := &agentschema.ToolResultProtectedReceipt{
 		SanitizedArguments: projectRetainedToolArguments(arguments, min(ProtectedArgumentsMaxBytes, fieldLimit)),
-		Outcome:            projectProtectedToolReceiptOutcome(manifest, result, min(ProtectedOutcomeMaxBytes, fieldLimit)),
+		Outcome:            projectProtectedOutcome(manifest, result, min(ProtectedOutcomeMaxBytes, fieldLimit)),
 	}
 	if receipt.SanitizedArguments == "" && receipt.Outcome == "" {
 		result.ProtectedReceipt = nil
@@ -106,84 +84,68 @@ func ProjectReceipt(manifest Manifest, arguments string, result agentschema.Tool
 	return result
 }
 
-func projectProtectedToolReceiptOutcome(manifest Manifest, result agentschema.ToolResult, limit int) string {
-	receipt := buildRetainedToolReceipt(manifest, result)
-	if result.Status != agentschema.ToolResultSuccess {
-		diagnostic := projectRetainedText(result.ModelContent)
-		// A protected checkpoint receipt records identity and size, never a copy
-		// of the raw error/result body that compaction is meant to remove.
-		diagnostic.Preview = ""
-		diagnostic.Omitted = true
-		receipt.Diagnostic = diagnostic
+func projectProtectedOutcome(manifest Manifest, result agentschema.ToolResult, limit int) string {
+	isLore := manifest.Capability == config.AgentToolLoreRead || manifest.Capability == config.AgentToolLoreWrite
+	artifacts, hasRecoverable := ArtifactReceipts(result.Artifacts), false
+	for _, a := range result.Artifacts {
+		a = CanonicalArtifact(a)
+		if a.Complete && a.ContentType != "" && retainedArtifactPathAllowed(a.ReadablePath) && RecoverableArtifactPurpose(a.Purpose) {
+			hasRecoverable = true
+			break
+		}
 	}
-	return marshalRetainedProjection(receipt, limit, manifest.Name, result.Status, result.ModelContent)
-}
-
-func buildRetainedToolReceipt(manifest Manifest, result agentschema.ToolResult) Receipt {
-	artifacts := ArtifactReceipts(result.Artifacts)
-	receipt := Receipt{
-		Schema: ReceiptSchema, ToolName: manifest.Name,
-		Status: result.Status, SyntheticReason: result.SyntheticReason,
+	note := "The result body was available in the source turn; this stable receipt preserves the outcome and recovery metadata."
+	switch {
+	case hasRecoverable:
+		note = "The complete tool output is stored in the referenced artifact; retrieve it only if exact evidence is needed."
+	case isLore || manifest.Source == agenttool.ToolSourceRead || manifest.Source == agenttool.ToolSourceHistory || manifest.Source == agenttool.ToolSourceWeb:
+		note = "The result body was available in the source turn and is omitted across turns; repeat the retained call if exact evidence is needed."
+	}
+	rec := Receipt{
+		Schema: ReceiptSchema, ToolName: manifest.Name, Status: result.Status, SyntheticReason: result.SyntheticReason,
 		Source: manifest.Source, MutationScope: manifest.MutationScope, Recovery: manifest.Recovery,
 		Target: projectRetainedTarget(result.Metadata.Target), IdempotencyKey: result.Metadata.IdempotencyKey,
 		OriginalBytes: result.Metadata.OriginalModelBytes, ModelTruncated: result.Metadata.ModelTruncated,
-		Artifacts: artifacts,
-		Note:      retainedToolResultNote(manifest, retainedRecoverableArtifactAvailable(result.Artifacts)),
+		Artifacts: artifacts, Note: note,
 	}
 	if len(result.Details) > 0 {
-		modelSafeDetails := workspacefs.ToolReceiptForModel(manifest.Name, string(result.Details))
-		receipt.Details = compactRetainedJSON(json.RawMessage(modelSafeDetails))
+		rec.Details = compactRetainedJSON(workspacefs.ToolReceiptForModel(manifest.Name, string(result.Details)))
 	}
-	if isLoreManifest(manifest) && result.Status == agentschema.ToolResultSuccess {
-		receipt.SourceIDs, receipt.Names = retainedLoreEvidence(result.ModelContent)
+	if isLore && result.Status == agentschema.ToolResultSuccess {
+		rec.SourceIDs, rec.Names = retainedLoreEvidence(result.ModelContent)
 	}
-	return receipt
-}
-
-func retainedToolResultNote(manifest Manifest, hasArtifact bool) string {
-	if hasArtifact {
-		return "The complete tool output is stored in the referenced artifact; retrieve it only if exact evidence is needed."
+	if result.Status != agentschema.ToolResultSuccess {
+		rec.Diagnostic = &retainedTextProjection{OriginalBytes: len(strings.ToValidUTF8(result.ModelContent, "\uFFFD")), Omitted: true}
 	}
-	if isLoreManifest(manifest) {
-		return "The result body was available in the source turn and is omitted across turns; repeat the retained call if exact evidence is needed."
-	}
-	switch manifest.Source {
-	case agenttool.ToolSourceRead, agenttool.ToolSourceHistory, agenttool.ToolSourceWeb:
-		return "The result body was available in the source turn and is omitted across turns; repeat the retained call if exact evidence is needed."
-	default:
-		return "The result body was available in the source turn; this stable receipt preserves the outcome and recovery metadata."
-	}
-}
-
-func isLoreManifest(manifest Manifest) bool {
-	return manifest.Capability == config.AgentToolLoreRead || manifest.Capability == config.AgentToolLoreWrite
-}
-
-func marshalRetainedProjection(receipt Receipt, limit int, toolName string, status agentschema.ToolResultStatus, original string) string {
-	encoded, err := json.Marshal(receipt)
-	if err == nil && len(encoded) <= limit {
-		return string(encoded)
+	if b, err := json.Marshal(rec); err == nil && len(b) <= limit {
+		return string(b)
 	}
 	fallback := map[string]any{
-		"schema": ReceiptSchema, "tool_name": toolName, "status": status,
-		"source": receipt.Source, "mutation_scope": receipt.MutationScope, "recovery": receipt.Recovery,
-		"original_bytes": len(original), "artifacts": receipt.Artifacts,
+		"schema": ReceiptSchema, "tool_name": manifest.Name, "status": result.Status,
+		"source": rec.Source, "mutation_scope": rec.MutationScope, "recovery": rec.Recovery,
+		"original_bytes": len(result.ModelContent), "artifacts": rec.Artifacts,
 		"note": "Receipt details exceeded the retained-context budget; repeat the call or retrieve its artifact if exact evidence is needed.",
 	}
-	if receipt.Target != "" {
-		fallback["target"] = receipt.Target
+	if rec.Target != "" {
+		fallback["target"] = rec.Target
 	}
-	encoded, _ = json.Marshal(fallback)
-	if len(encoded) <= limit {
-		return string(encoded)
-	}
-	minimal, _ := json.Marshal(map[string]any{
-		"schema": ReceiptSchema, "tool_name": toolName, "status": status,
-	})
-	if len(minimal) <= limit {
-		return string(minimal)
+	for _, v := range []any{fallback, map[string]any{"schema": ReceiptSchema, "tool_name": manifest.Name, "status": result.Status}} {
+		if b, _ := json.Marshal(v); len(b) <= limit {
+			return string(b)
+		}
 	}
 	return ""
+}
+
+func decodeAndCompactJSON(raw string) ([]byte, bool) {
+	var val any
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.UseNumber()
+	if dec.Decode(&val) != nil {
+		return nil, false
+	}
+	b, err := json.Marshal(compactRetainedValue(val, 0))
+	return b, err == nil
 }
 
 func projectRetainedToolArguments(arguments string, limit int) string {
@@ -191,107 +153,82 @@ func projectRetainedToolArguments(arguments string, limit int) string {
 	if trimmed == "" {
 		return "{}"
 	}
-	var value any
-	decoder := json.NewDecoder(strings.NewReader(trimmed))
-	decoder.UseNumber()
-	if err := decoder.Decode(&value); err != nil {
+	b, ok := decodeAndCompactJSON(trimmed)
+	if !ok {
 		return ""
 	}
-	projected := compactRetainedValue(value, 0)
-	encoded, err := json.Marshal(projected)
-	if err == nil && len(encoded) <= limit {
-		return string(encoded)
+	if len(b) <= limit {
+		return string(b)
 	}
-	fallback, _ := json.Marshal(retainedArgumentsFallback{
-		Schema: retainedToolArgumentsSchema, OriginalBytes: len(trimmed),
-		Note: "Large arguments were omitted from cross-turn context. Repeat the call with fresh arguments if needed.",
-	})
-	if len(fallback) <= limit {
-		return string(fallback)
+	if fb, _ := json.Marshal(map[string]any{
+		"schema": retainedToolArgumentsSchema, "original_bytes": len(trimmed),
+		"note": "Large arguments were omitted from cross-turn context. Repeat the call with fresh arguments if needed.",
+	}); len(fb) <= limit {
+		return string(fb)
 	}
 	return ""
 }
 
-func compactRetainedJSON(raw json.RawMessage) json.RawMessage {
-	var value any
-	decoder := json.NewDecoder(strings.NewReader(string(raw)))
-	decoder.UseNumber()
-	if err := decoder.Decode(&value); err != nil {
+func compactRetainedJSON(raw string) json.RawMessage {
+	b, ok := decodeAndCompactJSON(raw)
+	if !ok {
 		return nil
 	}
-	encoded, err := json.Marshal(compactRetainedValue(value, 0))
-	if err != nil || len(encoded) > retainedContextProjectionBytes {
-		fallback, _ := json.Marshal(map[string]any{
-			"schema": "tool_result.details_omitted.v1", "original_bytes": len(raw),
-		})
-		return fallback
+	if len(b) > retainedContextProjectionBytes {
+		fb, _ := json.Marshal(map[string]any{"schema": "tool_result.details_omitted.v1", "original_bytes": len(raw)})
+		return fb
 	}
-	return encoded
+	return b
 }
 
-func compactRetainedValue(value any, depth int) any {
+func compactRetainedValue(val any, depth int) any {
 	if depth >= 12 {
-		encoded, _ := json.Marshal(value)
-		return retainedValueMarker("nested", len(encoded))
+		b, _ := json.Marshal(val)
+		return fmt.Sprintf("[omitted nested: %d bytes]", len(b))
 	}
-	switch typed := value.(type) {
+	switch v := val.(type) {
 	case string:
-		if agentschema.ContainsSensitiveToolContextMaterial(typed) {
+		if agentschema.ContainsSensitiveToolContextMaterial(v) {
 			return RedactedValue
 		}
-		if len(typed) <= ContextStringMaxBytes {
-			return typed
+		if len(v) <= ContextStringMaxBytes {
+			return v
 		}
-		return retainedValueMarker("string", len(typed))
+		return fmt.Sprintf("[omitted string: %d bytes]", len(v))
 	case []any:
-		limit := min(len(typed), retainedContextCollectionValues)
-		result := make([]any, 0, limit+1)
-		for _, item := range typed[:limit] {
-			result = append(result, compactRetainedValue(item, depth+1))
+		lim := min(len(v), retainedContextCollectionValues)
+		out := make([]any, 0, lim+1)
+		for _, item := range v[:lim] {
+			out = append(out, compactRetainedValue(item, depth+1))
 		}
-		if limit < len(typed) {
-			result = append(result, map[string]any{"_denova_omitted_items": len(typed) - limit})
+		if lim < len(v) {
+			out = append(out, map[string]any{"_denova_omitted_items": len(v) - lim})
 		}
-		return result
+		return out
 	case map[string]any:
-		keys := make([]string, 0, len(typed))
-		for key := range typed {
-			keys = append(keys, key)
+		keys := make([]string, 0, len(v))
+		for k := range v {
+			keys = append(keys, k)
 		}
 		sort.Strings(keys)
-		limit := min(len(keys), retainedContextCollectionValues)
-		result := make(map[string]any, limit+1)
-		for _, key := range keys[:limit] {
-			if agentschema.IsSensitiveToolContextKey(key) {
-				result[key] = RedactedValue
-				continue
+		lim := min(len(keys), retainedContextCollectionValues)
+		out := make(map[string]any, lim+1)
+		for _, k := range keys[:lim] {
+			if agentschema.IsSensitiveToolContextKey(k) {
+				out[k] = RedactedValue
+			} else {
+				out[k] = compactRetainedValue(v[k], depth+1)
 			}
-			result[key] = compactRetainedValue(typed[key], depth+1)
 		}
-		if limit < len(keys) {
-			result["_denova_omitted_fields"] = len(keys) - limit
+		if lim < len(keys) {
+			out["_denova_omitted_fields"] = len(keys) - lim
 		}
-		return result
+		return out
 	default:
-		return value
+		return val
 	}
 }
 
-func retainedValueMarker(kind string, bytes int) string {
-	return fmt.Sprintf("[omitted %s: %d bytes]", kind, bytes)
-}
-
-func projectRetainedText(content string) *retainedTextProjection {
-	content = strings.ToValidUTF8(content, "\uFFFD")
-	preview, omitted := truncateRetainedUTF8(content, ContextStringMaxBytes)
-	return &retainedTextProjection{
-		Preview: preview, OriginalBytes: len(content), Omitted: omitted,
-	}
-}
-
-// projectRetainedTarget keeps useful resource identity without allowing
-// display-only metadata to bypass the receipt's privacy and size boundary.
-// The live ToolResult metadata remains untouched for UI and lifecycle use.
 func projectRetainedTarget(target string) string {
 	target = strings.TrimSpace(strings.ToValidUTF8(target, "\uFFFD"))
 	if target == "" {
@@ -300,91 +237,52 @@ func projectRetainedTarget(target string) string {
 	if agentschema.ContainsSensitiveToolContextMaterial(target) {
 		return RedactedValue
 	}
-	preview, omitted := truncateRetainedUTF8(target, ContextStringMaxBytes)
-	if !omitted {
-		return preview
+	if len(target) <= ContextStringMaxBytes {
+		return target
 	}
-	prefix, _ := truncateRetainedUTF8(target, ContextStringMaxBytes-len(TargetTruncationMarker))
-	return strings.TrimSpace(prefix) + TargetTruncationMarker
-}
-
-func truncateRetainedUTF8(value string, limit int) (string, bool) {
-	if len(value) <= limit {
-		return value, false
-	}
-	if limit <= 0 {
-		return "", value != ""
-	}
-	end := limit
-	for end > 0 && !utf8.RuneStart(value[end]) {
+	end := ContextStringMaxBytes - len(TargetTruncationMarker)
+	for end > 0 && !utf8.RuneStart(target[end]) {
 		end--
 	}
-	return strings.TrimSpace(value[:end]), true
+	return strings.TrimSpace(target[:end]) + TargetTruncationMarker
 }
 
 func ArtifactReceipts(artifacts []agentschema.ToolArtifactRef) []ArtifactReceipt {
-	result := make([]ArtifactReceipt, 0, len(artifacts))
-	for _, artifact := range artifacts {
-		artifact = CanonicalArtifact(artifact)
-		if !artifact.Complete || !retainedArtifactPathAllowed(artifact.ReadablePath) {
-			continue
-		}
-		result = append(result, ArtifactReceipt{
-			Purpose: artifact.Purpose, ReadablePath: artifact.ReadablePath, ContentType: artifact.ContentType,
-			EstimatedBytes: artifact.EstimatedBytes, EstimatedTokens: artifact.EstimatedTokens,
-		})
-	}
-	return result
-}
-
-// retainedArtifactPathAllowed is deliberately stricter than runtime artifact
-// metadata: a readable path is executable recovery data once copied into a
-// checkpoint, so credential-shaped paths fail closed instead of being echoed.
-func retainedArtifactPathAllowed(readablePath string) bool {
-	readablePath = strings.TrimSpace(strings.ToValidUTF8(readablePath, "\uFFFD"))
-	return readablePath != "" && !agentschema.ContainsSensitiveToolContextMaterial(readablePath)
-}
-
-func retainedRecoverableArtifactAvailable(artifacts []agentschema.ToolArtifactRef) bool {
-	safeArtifacts := make([]agentschema.ToolArtifactRef, 0, len(artifacts))
-	for _, artifact := range artifacts {
-		artifact = CanonicalArtifact(artifact)
-		if retainedArtifactPathAllowed(artifact.ReadablePath) {
-			safeArtifacts = append(safeArtifacts, artifact)
+	out := make([]ArtifactReceipt, 0, len(artifacts))
+	for _, a := range artifacts {
+		if a = CanonicalArtifact(a); a.Complete && retainedArtifactPathAllowed(a.ReadablePath) {
+			out = append(out, ArtifactReceipt{
+				Purpose: a.Purpose, ReadablePath: a.ReadablePath, ContentType: a.ContentType,
+				EstimatedBytes: a.EstimatedBytes, EstimatedTokens: a.EstimatedTokens,
+			})
 		}
 	}
-	return recoverableToolResultArtifact(safeArtifacts) != nil
+	return out
 }
 
-func retainedLoreEvidence(content string) ([]string, []string) {
-	var sourceIDs, names []string
+func retainedArtifactPathAllowed(p string) bool {
+	p = strings.TrimSpace(strings.ToValidUTF8(p, "\uFFFD"))
+	return p != "" && !agentschema.ContainsSensitiveToolContextMaterial(p)
+}
+
+func retainedLoreEvidence(content string) (ids, names []string) {
+	add := func(dst []string, v string) []string {
+		if v = strings.TrimSpace(v); v == "" || len(dst) >= retainedContextCollectionValues || slices.Contains(dst, v) {
+			return dst
+		}
+		return append(dst, v)
+	}
 	for _, line := range strings.Split(content, "\n") {
 		line = strings.TrimSpace(line)
 		switch {
 		case strings.HasPrefix(line, "## "):
-			name := strings.TrimSpace(strings.TrimPrefix(line, "## "))
-			if before, _, ok := strings.Cut(name, "（"); ok {
-				name = strings.TrimSpace(before)
-			}
-			names = appendUniqueRetainedValue(names, name)
+			name, _, _ := strings.Cut(strings.TrimSpace(strings.TrimPrefix(line, "## ")), "（")
+			names = add(names, name)
 		case strings.HasPrefix(line, "ID："):
-			sourceIDs = appendUniqueRetainedValue(sourceIDs, strings.TrimSpace(strings.TrimPrefix(line, "ID：")))
+			ids = add(ids, strings.TrimPrefix(line, "ID："))
 		case strings.HasPrefix(line, "ID:"):
-			sourceIDs = appendUniqueRetainedValue(sourceIDs, strings.TrimSpace(strings.TrimPrefix(line, "ID:")))
+			ids = add(ids, strings.TrimPrefix(line, "ID:"))
 		}
 	}
-	return sourceIDs, names
-}
-
-func appendUniqueRetainedValue(values []string, value string) []string {
-	value = strings.TrimSpace(value)
-	if value == "" || len(values) >= retainedContextCollectionValues {
-		return values
-	}
-	for _, existing := range values {
-		if existing == value {
-			return values
-		}
-	}
-	return append(values, value)
+	return ids, names
 }

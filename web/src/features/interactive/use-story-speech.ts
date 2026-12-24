@@ -1,14 +1,13 @@
 import { useCallback, useEffect, useLayoutEffect, useRef } from 'react'
-import { toast } from '@/lib/toast'
 import { useTranslation } from 'react-i18next'
+import { toast } from '@/lib/toast'
 import { useSpeechSettings } from '@/features/speech/hooks'
 import { speechConfigError, speechPlayer } from '@/features/speech/player'
 import { speechText } from '@/features/speech/text'
+import { sanitizeStoredNarrative } from './story-helpers'
 import type { InteractiveTurnPersistedEvent, Snapshot, StorySummary, TurnEvent } from './types'
-import { sanitizeStoredNarrative } from './stream-parser'
 
-/** Live persistence is the only automatic trigger. Replayed stream checkpoints,
- * snapshot hydration, version selection and edited saves cannot enqueue audio. */
+/** Live persistence is the only automatic trigger; replay, hydration, and edits never enqueue audio. */
 export function useStorySpeech({ owner, story, snapshot, active }: { owner: string; story?: StorySummary; snapshot: Snapshot | null; active: boolean }) {
   const { t } = useTranslation()
   const { settings } = useSpeechSettings()
@@ -19,11 +18,7 @@ export function useStorySpeech({ owner, story, snapshot, active }: { owner: stri
   const latest = useRef({ owner, story, active, settings, mode, ignoreAsterisks })
   useLayoutEffect(() => { latest.current = { owner, story, active, settings, mode, ignoreAsterisks } })
 
-  useEffect(() => {
-    seen.current.clear()
-    originals.current.clear()
-    return () => speechPlayer.stopOwner(owner)
-  }, [owner])
+  useEffect(() => { seen.current.clear(); originals.current.clear(); return () => speechPlayer.stopOwner(owner) }, [owner])
   useEffect(() => { if (!active) speechPlayer.stopOwner(owner) }, [active, owner])
   useEffect(() => { speechPlayer.stopOwner(owner) }, [owner, mode, ignoreAsterisks])
   useEffect(() => {
@@ -34,18 +29,20 @@ export function useStorySpeech({ owner, story, snapshot, active }: { owner: stri
   }, [snapshot, owner])
 
   const read = useCallback((turn: TurnEvent, enqueue = false) => {
-    const current = latest.current
-    if (!current.active) return
-    const text = speechText(sanitizeStoredNarrative(turn.narrative), { mode: current.mode, ignore_asterisks: current.ignoreAsterisks })
+    const cur = latest.current
+    if (!cur.active) return
+    const text = speechText(sanitizeStoredNarrative(turn.narrative), { mode: cur.mode, ignore_asterisks: cur.ignoreAsterisks })
     if (!text && !enqueue) toast.info(t('speech.status.empty'))
     originals.current.set(turn.id, turn.narrative)
-    speechPlayer.read({ owner: current.owner, turnId: turn.id, text, settings: current.settings, enqueue })
+    speechPlayer.read({ owner: cur.owner, turnId: turn.id, text, settings: cur.settings, enqueue })
   }, [t])
+
   const onPersisted = useCallback((event: InteractiveTurnPersistedEvent, options?: { replayed: boolean }) => {
-    const current = latest.current
-    if (event.story_id !== current.story?.id || event.branch_id !== snapshot?.branch_id || seen.current.has(event.turn.id)) return
+    const cur = latest.current
+    if (event.story_id !== cur.story?.id || event.branch_id !== snapshot?.branch_id || seen.current.has(event.turn.id)) return
     seen.current.add(event.turn.id)
-    if (!options?.replayed && current.active && current.story?.speech_settings?.auto_read) read(event.turn, true)
+    if (!options?.replayed && cur.active && cur.story?.speech_settings?.auto_read) read(event.turn, true)
   }, [read, snapshot?.branch_id])
+
   return { configured: !speechConfigError(settings), read, onPersisted, stop: () => speechPlayer.stopOwner(owner) }
 }

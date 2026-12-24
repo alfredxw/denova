@@ -1,51 +1,35 @@
+import { Check, ChevronRight } from 'lucide-react'
 import { useEffect, useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Check, ChevronRight } from 'lucide-react'
-import { MobilePaneHost, type MobilePane } from './mobile-pane-host'
-import { closeMobilePanes, MOBILE_NAVIGATION_OPEN_EVENT, MOBILE_PROJECT_OPEN_EVENT } from './mobile-pane-events'
-import { useMobileViewport } from '@/hooks/useMobileViewport'
 import { Button } from '@/components/ui/button'
+import { useMobileViewport } from '@/hooks/useMobileViewport'
+import { closeMobilePanes, MOBILE_NAVIGATION_OPEN_EVENT, MOBILE_PROJECT_OPEN_EVENT } from './mobile-pane-events'
+import { MobilePaneHost, type MobilePane } from './mobile-pane-host'
 
 export { MOBILE_NAVIGATION_OPEN_EVENT, MOBILE_PROJECT_OPEN_EVENT } from './mobile-pane-events'
 
 export interface MobileNavItem {
-  id: string
-  label: string
-  icon: ReactNode
-  active?: boolean
-  disabled?: boolean
-  onClick: () => void
+  id: string; label: string; icon: ReactNode; active?: boolean; disabled?: boolean; onClick: () => void
 }
 
-interface WorkspaceMobileLayoutProps {
-  topBar: ReactNode
-  navigationTools: ReactNode
-  main: ReactNode
-  activityItems: MobileNavItem[]
-  settingsItem: MobileNavItem
-  projectDrawer?: MobilePane
-  closeLabel: string
-  navigationLabel: string
-}
-
-export function WorkspaceMobileLayout({ topBar, navigationTools, main, activityItems, settingsItem, projectDrawer, closeLabel, navigationLabel }: WorkspaceMobileLayoutProps) {
+export function WorkspaceMobileLayout({ topBar, navigationTools, main, activityItems, settingsItem, projectDrawer, closeLabel, navigationLabel }: {
+  topBar: ReactNode; navigationTools: ReactNode; main: ReactNode; activityItems: MobileNavItem[]
+  settingsItem: MobileNavItem; projectDrawer?: MobilePane; closeLabel: string; navigationLabel: string
+}) {
   const { t } = useTranslation()
   useMobileViewport()
   const [openPaneId, setOpenPaneId] = useState<string | null>(null)
   useEffect(() => {
-    const openNavigation = () => { closeMobilePanes(); setOpenPaneId('navigation') }
-    const openProject = () => { closeMobilePanes(); setOpenPaneId('project') }
-    window.addEventListener(MOBILE_NAVIGATION_OPEN_EVENT, openNavigation)
-    window.addEventListener(MOBILE_PROJECT_OPEN_EVENT, openProject)
-    return () => {
-      window.removeEventListener(MOBILE_NAVIGATION_OPEN_EVENT, openNavigation)
-      window.removeEventListener(MOBILE_PROJECT_OPEN_EVENT, openProject)
-    }
+    const openNav = () => { closeMobilePanes(); setOpenPaneId('navigation') }
+    const openProj = () => { closeMobilePanes(); setOpenPaneId('project') }
+    window.addEventListener(MOBILE_NAVIGATION_OPEN_EVENT, openNav)
+    window.addEventListener(MOBILE_PROJECT_OPEN_EVENT, openProj)
+    return () => { window.removeEventListener(MOBILE_NAVIGATION_OPEN_EVENT, openNav); window.removeEventListener(MOBILE_PROJECT_OPEN_EVENT, openProj) }
   }, [])
-  // Group destinations for scanning without introducing another navigation state.
-  const navigationGroups = [
-    { id: 'creation', title: t('workbench.mobile.creation'), items: activityItems.filter((item) => item.id === 'writing' || item.id === 'story') },
-    { id: 'tools', title: t('workbench.mobile.tools'), items: activityItems.filter((item) => item.id !== 'writing' && item.id !== 'story') },
+
+  const groups = [
+    { id: 'creation', title: t('workbench.mobile.creation'), items: activityItems.filter((i) => i.id === 'writing' || i.id === 'story') },
+    { id: 'tools', title: t('workbench.mobile.tools'), items: activityItems.filter((i) => i.id !== 'writing' && i.id !== 'story') },
     { id: 'settings', title: undefined, items: [settingsItem] },
   ]
   const navigation: MobilePane = {
@@ -54,7 +38,7 @@ export function WorkspaceMobileLayout({ topBar, navigationTools, main, activityI
       <div className="nova-mobile-navigation flex h-full min-h-0 flex-col overflow-y-auto overscroll-contain">
         <div className="shrink-0 px-4 pt-2">{navigationTools}</div>
         <nav className="flex flex-col gap-5 p-4" aria-label={navigationLabel}>
-          {navigationGroups.map((group) => (
+          {groups.map((group) => (
             <section key={group.id} data-mobile-nav-group={group.id} aria-label={group.title}>
               {group.title && <h3 className="nova-mobile-section-label">{group.title}</h3>}
               <div className="nova-mobile-nav-group">

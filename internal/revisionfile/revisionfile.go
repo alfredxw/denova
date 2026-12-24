@@ -4,15 +4,19 @@ package revisionfile
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 
 	"denova/internal/concurrency"
+	"denova/internal/localfs"
 )
 
 const MissingRevision = "missing"
@@ -47,12 +51,6 @@ type Result struct {
 // Mutator derives replacement bytes from the latest locked snapshot.
 type Mutator func(Snapshot) ([]byte, error)
 
-// Revision returns the stable content-addressed revision used by file CAS.
-func Revision(content []byte) string {
-	sum := sha256.Sum256(content)
-	return fmt.Sprintf("sha256:%x", sum[:])
-}
-
 // ConflictError reports both sides of a failed compare-and-swap operation.
 type ConflictError struct {
 	Path     string
@@ -67,8 +65,12 @@ func (e *ConflictError) Error() string {
 	return fmt.Sprintf("%s: path=%s expected=%s actual=%s", ErrRevisionConflict, e.Path, e.Expected, e.Actual)
 }
 
-func (e *ConflictError) Unwrap() error {
-	return ErrRevisionConflict
+func (e *ConflictError) Unwrap() error { return ErrRevisionConflict }
+
+// Revision returns the stable content-addressed revision used by file CAS.
+func Revision(content []byte) string {
+	sum := sha256.Sum256(content)
+	return fmt.Sprintf("sha256:%x", sum[:])
 }
 
 // Read returns one exact snapshot while excluding in-process mutations of the
@@ -77,10 +79,9 @@ func Read(ctx context.Context, path string) (Snapshot, error) {
 	if strings.TrimSpace(path) == "" {
 		return Snapshot{}, errors.New("revision file path is empty")
 	}
-	ctx = nonNilContext(ctx)
 	unlock := mutationLocks.Lock(path)
 	defer unlock()
-	if err := ctx.Err(); err != nil {
+	if err := nonNilContext(ctx).Err(); err != nil {
 		return Snapshot{}, err
 	}
 	return readSnapshot(path)
@@ -95,10 +96,9 @@ func Mutate(ctx context.Context, path string, options Options, mutate Mutator) (
 	if mutate == nil {
 		return Result{}, errors.New("revision file mutator is nil")
 	}
-	ctx = nonNilContext(ctx)
 	unlock := mutationLocks.Lock(path)
 	defer unlock()
-	if err := ctx.Err(); err != nil {
+	if err := nonNilContext(ctx).Err(); err != nil {
 		return Result{}, err
 	}
 	current, err := readSnapshot(path)
@@ -123,14 +123,76 @@ func Mutate(ctx context.Context, path string, options Options, mutate Mutator) (
 func ReplaceIfRevision(ctx context.Context, path, expectedRevision string, content []byte, options Options) (Result, error) {
 	return Mutate(ctx, path, options, func(current Snapshot) ([]byte, error) {
 		if expectedRevision != "" && current.Revision != expectedRevision {
-			return nil, &ConflictError{
-				Path:     path,
-				Expected: expectedRevision,
-				Actual:   current.Revision,
-			}
+			return nil, &ConflictError{Path: path, Expected: expectedRevision, Actual: current.Revision}
 		}
 		return content, nil
 	})
+}
+
+// LockedFiles holds the same canonical locks used by ordinary document writes.
+// The caller owns durable transaction records and rollback; callbacks must not
+// call Read or Mutate on these paths while the batch is locked.
+type LockedFiles struct{ snapshots map[string]Snapshot }
+
+func WithFiles(ctx context.Context, paths []string, operation func(*LockedFiles) error) error {
+	keys := make([]string, 0, len(paths))
+	for _, path := range paths {
+		keys = append(keys, canonicalPath(path))
+	}
+	slices.Sort(keys)
+	keys = slices.Compact(keys)
+	unlocks := make([]func(), 0, len(keys))
+	defer func() {
+		for i := len(unlocks) - 1; i >= 0; i-- {
+			unlocks[i]()
+		}
+	}()
+	for _, key := range keys {
+		unlocks = append(unlocks, mutationLocks.Lock(key))
+	}
+	if err := nonNilContext(ctx).Err(); err != nil {
+		return err
+	}
+	files := &LockedFiles{snapshots: make(map[string]Snapshot, len(keys))}
+	for _, key := range keys {
+		snapshot, err := readSnapshot(key)
+		if err != nil {
+			return err
+		}
+		files.snapshots[key] = snapshot
+	}
+	return operation(files)
+}
+
+func (f *LockedFiles) Snapshot(path string) (Snapshot, error) {
+	snapshot, ok := f.snapshots[canonicalPath(path)]
+	if !ok {
+		return Snapshot{}, fmt.Errorf("path is outside locked batch")
+	}
+	return snapshot, nil
+}
+
+// Replace updates the locked snapshot even on a durability error, allowing the
+// transaction owner to inspect/restore a rename that reached the filesystem.
+func (f *LockedFiles) Replace(path string, content []byte, exists bool) error {
+	key := canonicalPath(path)
+	current, err := f.Snapshot(key)
+	if err != nil {
+		return err
+	}
+	if exists {
+		err = atomicReplace(key, content, mutationMode(current, Options{}), directoryMode(Options{}))
+	} else if current.Exists {
+		if err = os.Remove(key); err == nil {
+			err = localfs.SyncDirectory(filepath.Dir(key))
+		}
+	}
+	if snapshot, readErr := readSnapshot(key); readErr == nil {
+		f.snapshots[key] = snapshot
+	} else if err == nil {
+		return readErr
+	}
+	return err
 }
 
 func readSnapshot(path string) (Snapshot, error) {
@@ -149,47 +211,87 @@ func readSnapshot(path string) (Snapshot, error) {
 	if !info.Mode().IsRegular() {
 		return Snapshot{}, fmt.Errorf("revision file path is not a regular file: %s", path)
 	}
-	size := int(info.Size())
-	if size < 0 {
-		size = 0
+	content, err := io.ReadAll(file)
+	if err != nil {
+		return Snapshot{}, err
 	}
-	content := make([]byte, 0, size+1)
+	return Snapshot{Content: content, Revision: Revision(content), Exists: true, Mode: info.Mode()}, nil
+}
+
+func atomicReplace(path string, content []byte, fileMode, dirMode os.FileMode) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, dirMode); err != nil {
+		return err
+	}
+	temp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".denova-*")
+	if err != nil {
+		return err
+	}
+	tempPath := temp.Name()
+	defer func() {
+		_ = temp.Close()
+		_ = os.Remove(tempPath)
+	}()
+	if err := temp.Chmod(fileMode); err != nil {
+		return err
+	}
+	if _, err := temp.Write(content); err != nil {
+		return err
+	}
+	if err := temp.Sync(); err != nil {
+		return err
+	}
+	if err := temp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tempPath, path); err != nil {
+		return err
+	}
+	if err := localfs.SyncDirectory(dir); err != nil {
+		return fmt.Errorf("sync revision file directory: %w", err)
+	}
+	return nil
+}
+
+// canonicalPath resolves the longest existing prefix so symlink aliases share
+// one lock even when the target file or one of its child directories is new.
+func canonicalPath(path string) string {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return filepath.Clean(path)
+	}
+	abs = filepath.Clean(abs)
+	prefix := abs
+	var suffix []string
 	for {
-		n, readErr := file.Read(content[len(content):cap(content)])
-		content = content[:len(content)+n]
-		if readErr != nil {
-			if errors.Is(readErr, io.EOF) {
-				break
+		if _, err := os.Lstat(prefix); err == nil {
+			if resolved, err := filepath.EvalSymlinks(prefix); err == nil {
+				for i := len(suffix) - 1; i >= 0; i-- {
+					resolved = filepath.Join(resolved, suffix[i])
+				}
+				return filepath.Clean(resolved)
 			}
-			return Snapshot{}, readErr
+			break
 		}
-		if len(content) == cap(content) {
-			content = append(content, 0)[:len(content)]
+		parent := filepath.Dir(prefix)
+		if parent == prefix {
+			break
 		}
+		suffix = append(suffix, filepath.Base(prefix))
+		prefix = parent
 	}
-	return Snapshot{
-		Content:  content,
-		Revision: Revision(content),
-		Exists:   true,
-		Mode:     info.Mode(),
-	}, nil
+	return abs
 }
 
 func mutationMode(current Snapshot, options Options) os.FileMode {
 	if current.Exists {
 		return current.Mode.Perm()
 	}
-	if options.FileMode != 0 {
-		return options.FileMode.Perm()
-	}
-	return 0o644
+	return cmp.Or(options.FileMode.Perm(), os.FileMode(0o644))
 }
 
 func directoryMode(options Options) os.FileMode {
-	if options.DirectoryMode != 0 {
-		return options.DirectoryMode.Perm()
-	}
-	return 0o755
+	return cmp.Or(options.DirectoryMode.Perm(), os.FileMode(0o755))
 }
 
 func nonNilContext(ctx context.Context) context.Context {

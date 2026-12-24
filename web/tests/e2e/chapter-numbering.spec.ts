@@ -36,7 +36,6 @@ test('inserts, deletes with auto-renumber, and manually renumbers chapters with 
   const insertDialog = page.getByRole('dialog', { name: '在上方插入章节', exact: true })
   await expect(insertDialog.getByText('后续 2 章将自动顺延编号，并先保存版本备份。')).toBeVisible()
   await insertDialog.getByLabel('标题', { exact: true }).fill('夜雨过渡')
-  await page.screenshot({ path: testInfo.outputPath('insert-chapter-dark.png') })
   await insertDialog.getByRole('button', { name: '插入', exact: true }).click()
   await expect(insertDialog).not.toBeVisible()
 
@@ -69,7 +68,6 @@ test('inserts, deletes with auto-renumber, and manually renumbers chapters with 
   const deleteDialog = page.getByRole('alertdialog')
   const renumberCheckbox = deleteDialog.getByRole('checkbox', { name: '删除后自动重编号剩余章节' })
   await expect(renumberCheckbox).toBeChecked()
-  await page.screenshot({ path: testInfo.outputPath('delete-renumber-dark.png') })
   await deleteDialog.getByRole('button', { name: '删除', exact: true }).click()
   await expect(deleteDialog).not.toBeVisible()
 
@@ -111,10 +109,8 @@ test('inserts, deletes with auto-renumber, and manually renumbers chapters with 
   const renumberDialog = page.getByRole('dialog', { name: '重新编号', exact: true })
   await expect(renumberDialog.getByText('将调整 2 项编号')).toBeVisible()
   await expect(renumberDialog.getByText('同步标题').first()).toBeVisible()
-  await page.screenshot({ path: testInfo.outputPath('renumber-light-wide.png') })
 
   await page.setViewportSize({ width: 390, height: 844 })
-  await page.screenshot({ path: testInfo.outputPath('renumber-light-narrow.png') })
   expect(await renumberDialog.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBe(true)
 
   await renumberDialog.getByRole('button', { name: '备份并应用', exact: true }).click()
@@ -135,7 +131,6 @@ test('inserts, deletes with auto-renumber, and manually renumbers chapters with 
   await page.getByRole('menuitem', { name: '重新编号', exact: true }).click()
   await expect(renumberDialog.getByText('当前编号已连续，无需调整。')).toBeVisible()
   await expect(renumberDialog.getByRole('button', { name: '备份并应用', exact: true })).toBeDisabled()
-  await page.screenshot({ path: testInfo.outputPath('renumber-empty-light.png') })
   await renumberDialog.getByRole('button', { name: '取消', exact: true }).click()
 
   // Verify version backup exists and restores cleanly.
@@ -196,7 +191,6 @@ test('inserts after chapter and toggles continuous vs per-volume renumbering in 
   await expect(renumberDialog.getByText('当前编号已连续，无需调整。')).toBeVisible()
   await renumberDialog.getByRole('radio', { name: '全书连续编号', exact: true }).click()
   await expect(renumberDialog.getByText('第三章 重逢')).toBeVisible()
-  await page.screenshot({ path: testInfo.outputPath('volumes-renumber-mode.png') })
   await renumberDialog.getByRole('button', { name: '备份并应用', exact: true }).click()
   await expect(renumberDialog).not.toBeVisible()
 

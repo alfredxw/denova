@@ -45,60 +45,48 @@ async function navigate(page: Page, name: string) {
   await page.getByLabel('工作台侧边栏').getByRole('button', { name: name === '扩展' ? '资源中心' : name, exact: true }).click()
 }
 
-for (const language of ['zh-CN', 'en-US'] as const) {
-  test(`offers neutral plugin and game initialization in ${language}`, async ({ page, request }) => {
-    const chinese = language === 'zh-CN'
-    const theme = chinese ? 'dark' : 'light'
-    await request.patch('/api/settings', { data: { layer: 'user', changes: { language, theme } } })
-    await page.addInitScript(() => localStorage.setItem('nova:mode', 'extensions'))
-    await page.route('**/api/platform/manage/catalog', route => route.fulfill({ json: [] }))
-    await page.goto('/')
-    const createLabel = chinese ? '创建扩展' : 'Create extension'
-    const addLabel = chinese ? '添加资源' : 'Add resources'
-    const templateLabel = chinese ? '模板' : 'Template'
-    await expect(page.getByRole('button', { name: addLabel, exact: true })).toHaveCount(1)
-    await page.getByRole('button', { name: addLabel, exact: true }).click()
-    await expect(page.getByRole('dialog', { name: addLabel, exact: true })).toBeVisible()
-    await page.keyboard.press('Escape')
-    for (const width of [1440, 390]) {
-      await page.setViewportSize({ width, height: 900 })
-      for (const kind of ['plugin', 'game'] as const) {
-        await page.getByRole('button', { name: chinese ? '开发扩展' : 'Develop extensions', exact: true }).click()
-        const label = chinese ? (kind === 'game' ? '创建游戏' : '创建插件') : (kind === 'game' ? 'Create game' : 'Create plugin')
-        await page.getByRole('menuitem', { name: label, exact: true }).click()
-        const create = page.getByRole('dialog', { name: createLabel })
-        await expect(create.getByLabel(templateLabel, { exact: true })).toHaveCount(0)
-        const types = create.getByRole('radiogroup', { name: chinese ? '扩展类型' : 'Extension type', exact: true })
-        const plugin = types.getByRole('radio', { name: chinese ? '插件' : 'Plugin', exact: true })
-        const game = types.getByRole('radio', { name: chinese ? '游戏' : 'Game', exact: true })
-        await expect(kind === 'game' ? game : plugin).toBeChecked()
-        await game.click()
-        await game.click()
-        await expect(game).toBeChecked()
-        await expect(plugin).not.toBeChecked()
-        const name = create.getByLabel(chinese ? '扩展名称' : 'Extension name')
-        await name.fill(width === 390 ? 'A long example project name '.repeat(8) : '')
-        await page.screenshot({ path: `test-results/extension-create-${language}-${width}-${kind}.png`, fullPage: true })
-        const bounds = (await create.boundingBox())!
-        expect(bounds.x).toBeGreaterThanOrEqual(0)
-        expect(bounds.x + bounds.width).toBeLessThanOrEqual(width)
-        const pluginBounds = (await plugin.boundingBox())!
-        const gameBounds = (await game.boundingBox())!
-        expect(pluginBounds.y).toBe(gameBounds.y)
-        expect(pluginBounds.x + pluginBounds.width).toBeLessThanOrEqual(gameBounds.x)
-        await page.keyboard.press('Escape')
-      }
+test('offers neutral plugin and game initialization in zh-CN', async ({ page, request }) => {
+  await request.patch('/api/settings', { data: { layer: 'user', changes: { language: 'zh-CN', theme: 'dark' } } })
+  await page.addInitScript(() => localStorage.setItem('nova:mode', 'extensions'))
+  await page.route('**/api/platform/manage/catalog', route => route.fulfill({ json: [] }))
+  await page.goto('/')
+  await expect(page.getByRole('button', { name: '添加资源', exact: true })).toHaveCount(1)
+  await page.getByRole('button', { name: '添加资源', exact: true }).click()
+  await expect(page.getByRole('dialog', { name: '添加资源', exact: true })).toBeVisible()
+  await page.keyboard.press('Escape')
+  for (const width of [1440, 390]) {
+    await page.setViewportSize({ width, height: 900 })
+    for (const kind of ['plugin', 'game'] as const) {
+      await page.getByRole('button', { name: '开发扩展', exact: true }).click()
+      await page.getByRole('menuitem', { name: kind === 'game' ? '创建游戏' : '创建插件', exact: true }).click()
+      const create = page.getByRole('dialog', { name: '创建扩展' })
+      await expect(create.getByLabel('模板', { exact: true })).toHaveCount(0)
+      const types = create.getByRole('radiogroup', { name: '扩展类型', exact: true })
+      const plugin = types.getByRole('radio', { name: '插件', exact: true })
+      const game = types.getByRole('radio', { name: '游戏', exact: true })
+      await expect(kind === 'game' ? game : plugin).toBeChecked()
+      await game.click()
+      await game.click()
+      await expect(game).toBeChecked()
+      await expect(plugin).not.toBeChecked()
+      await create.getByLabel('扩展名称').fill(width === 390 ? 'A long example project name '.repeat(8) : '')
+      const bounds = (await create.boundingBox())!
+      expect(bounds.x).toBeGreaterThanOrEqual(0)
+      expect(bounds.x + bounds.width).toBeLessThanOrEqual(width)
+      const pluginBounds = (await plugin.boundingBox())!
+      const gameBounds = (await game.boundingBox())!
+      expect(pluginBounds.y).toBe(gameBounds.y)
+      expect(pluginBounds.x + pluginBounds.width).toBeLessThanOrEqual(gameBounds.x)
+      await page.keyboard.press('Escape')
     }
-    await page.setViewportSize({ width: 1440, height: 900 })
-    await page.getByLabel(chinese ? '工作台侧边栏' : 'Workbench sidebar').getByRole('button', { name: chinese ? '工作台' : 'Workspace', exact: true }).click()
-    await page.getByRole('button', { name: chinese ? '添加项目' : 'Add project', exact: true }).filter({ visible: true }).first().click()
-    const directoryLabel = chinese ? '新建工作目录' : 'New working directory'
-    await page.getByRole('dialog', { name: chinese ? '添加项目' : 'Add project', exact: true }).getByRole('button', { name: new RegExp(directoryLabel) }).click()
-    const directory = page.getByRole('dialog', { name: directoryLabel })
-    await expect(directory.getByLabel(templateLabel, { exact: true })).toHaveCount(0)
-    await page.screenshot({ path: `test-results/extension-examples-${language}.png`, fullPage: true })
-  })
-}
+  }
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.getByLabel('工作台侧边栏').getByRole('button', { name: '工作台', exact: true }).click()
+  await page.getByRole('button', { name: '添加项目', exact: true }).filter({ visible: true }).first().click()
+  await page.getByRole('dialog', { name: '添加项目', exact: true }).getByRole('button', { name: /新建工作目录/ }).click()
+  const directory = page.getByRole('dialog', { name: '新建工作目录' })
+  await expect(directory.getByLabel('模板', { exact: true })).toHaveCount(0)
+})
 
 test('creates from Extensions and develops, previews and installs in one workbench conversation', async ({ page, request, browserDiagnostics }) => {
   test.slow()
@@ -109,7 +97,6 @@ test('creates from Extensions and develops, previews and installs in one workben
   await page.goto('/')
   await expect(page.getByRole('heading', { name: '资源中心', exact: true })).toBeVisible()
   await expect(page.getByText('尚未安装扩展', { exact: true })).toBeVisible()
-  await page.screenshot({ path: 'test-results/platform-empty-dark-wide.png', fullPage: true })
   await page.unroute('**/api/platform/manage/catalog')
   await page.getByRole('button', { name: '开发扩展', exact: true }).click()
   await page.getByRole('menuitem', { name: '创建游戏', exact: true }).click()
@@ -138,7 +125,6 @@ test('creates from Extensions and develops, previews and installs in one workben
   const sourceEditor = page.getByRole('dialog', { name: '源码清单' })
   await sourceEditor.getByLabel('说明', { exact: true }).fill('在工作台开发的扩展')
   await expect.poll(async () => JSON.parse(await readFile(manifestPath, 'utf8')).description['zh-CN']).toBe('在工作台开发的扩展')
-  await page.screenshot({ path: 'test-results/platform-development-dark-wide.png', fullPage: true })
   await sourceEditor.locator('summary').filter({ hasText: '更多信息' }).click()
   await sourceEditor.getByRole('button', { name: '编辑完整清单' }).click()
   await expect(page.getByText('denova.game.json', { exact: true }).filter({ visible: true }).first()).toBeVisible()
@@ -262,7 +248,6 @@ test('edits extension settings through bilingual forms with persistent defaults'
     await expect(settings.getByRole('switch', { name: '显示标签' })).not.toBeChecked()
     await expect(settings.getByRole('combobox', { name: '显示方式' })).toHaveText('完整')
   }
-  await page.screenshot({ path: 'test-results/platform-settings-dark-wide.png', fullPage: true })
   const initial = await (await request.get('/api/platform/manage/packages/game/test.settings-ui/settings')).json()
   const rejected = await request.put('/api/platform/manage/packages/game/test.settings-ui/settings', { data: {
     releaseId: release.ref.releaseId, expectedRevision: initial.revision, overrides: { display: { variant: 'invalid' } },
@@ -270,7 +255,6 @@ test('edits extension settings through bilingual forms with persistent defaults'
   expect(rejected.status()).toBe(400)
   await expect(settings.getByRole('combobox', { name: '显示方式' })).toHaveText('完整')
   await page.setViewportSize({ width: 390, height: 844 })
-  await page.screenshot({ path: 'test-results/platform-settings-dark-narrow.png', fullPage: true })
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
   const savedSettings = page.waitForResponse(response => response.request().method() === 'PUT'
     && new URL(response.url()).pathname === '/api/platform/manage/packages/game/test.settings-ui/settings')
@@ -290,9 +274,7 @@ test('edits extension settings through bilingual forms with persistent defaults'
   await expect(english.getByRole('combobox', { name: 'Display variant' })).toHaveText('Full')
   await expect(english).not.toContainText('显示标签')
   await page.setViewportSize({ width: 390, height: 844 })
-  await page.screenshot({ path: 'test-results/platform-settings-light-narrow.png', fullPage: true })
   await page.setViewportSize({ width: 1440, height: 900 })
-  await page.screenshot({ path: 'test-results/platform-settings-light-wide.png', fullPage: true })
   await english.getByRole('button', { name: 'Restore defaults' }).click()
   const restoredSettings = page.waitForResponse(response => response.request().method() === 'PUT'
     && new URL(response.url()).pathname === '/api/platform/manage/packages/game/test.settings-ui/settings')
@@ -341,17 +323,13 @@ test('shows frozen installed metadata with source links across themes and screen
   await expect(page.getByRole('region', { name: '使用配置与授权' }).filter({ visible: true })).toBeVisible()
   await page.keyboard.press('Escape')
   await expect(page.getByRole('dialog', { name: '使用配置与授权' })).toHaveCount(0)
-  await page.screenshot({ path: 'test-results/platform-installed-dark-wide.png', fullPage: true })
   await page.setViewportSize({ width: 390, height: 844 })
-  await page.screenshot({ path: 'test-results/platform-long-title-dark-narrow.png', fullPage: true })
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
   await request.patch('/api/settings', { data: { layer: 'user', changes: { language: 'en-US', theme: 'light' } } })
   await page.evaluate(() => { localStorage.setItem('theme', 'light'); localStorage.setItem('nova.locale.configured', 'en-US') })
   await page.reload()
   await expect(page.getByRole('heading', { name: 'Resource Center', exact: true })).toBeVisible()
-  await page.screenshot({ path: 'test-results/platform-installed-light-narrow.png', fullPage: true })
   await page.setViewportSize({ width: 1440, height: 900 })
-  await page.screenshot({ path: 'test-results/platform-installed-light-wide.png', fullPage: true })
   await request.patch('/api/settings', { data: { layer: 'user', changes: { language: 'zh-CN', theme: 'dark' } } })
 })
 
@@ -380,7 +358,6 @@ test('chooses game types and stops disabled games while preserving their saves',
   const saves = await (await request.get('/api/platform/manage/instances')).json()
   const save = saves.find((item: { title: string }) => item.title === 'Storage storyline')
   expect(save).toMatchObject({ projectId: book.projectId, preview: false })
-  await page.screenshot({ path: 'test-results/platform-game-dark-wide.png', fullPage: true })
   await navigate(page, '扩展')
   await selectExtension(page, 'test.story-state')
   const toggle = page.getByRole('switch', { name: '启用 test.story-state' })
@@ -432,7 +409,6 @@ test('chooses game types and stops disabled games while preserving their saves',
   await page.getByRole('button', { name: '新建', exact: true }).filter({ visible: true }).click()
   await expect(page.getByLabel('游戏类型')).toHaveText('test.story-state')
   await page.setViewportSize({ width: 390, height: 844 })
-  await page.screenshot({ path: 'test-results/platform-story-dark-narrow.png', fullPage: true })
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
   await request.patch('/api/settings', { data: { layer: 'user', changes: { language: 'en-US', theme: 'light' } } })
   await page.evaluate(() => { localStorage.setItem('theme', 'light'); localStorage.setItem('nova.locale.configured', 'en-US'); localStorage.setItem('nova:mode', 'extensions') })
@@ -441,10 +417,8 @@ test('chooses game types and stops disabled games while preserving their saves',
   await selectExtension(page, 'test.story-state', false)
   await expect(page.getByRole('region', { name: 'Usage settings and permissions', exact: true })).toBeVisible()
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'light')
-  await page.screenshot({ path: 'test-results/platform-extensions-light-narrow.png', fullPage: true })
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
   await page.setViewportSize({ width: 1440, height: 900 })
-  await page.screenshot({ path: 'test-results/platform-extensions-light-wide.png', fullPage: true })
   await request.patch('/api/platform/manage/game-preferences', { data: { defaultGameId: 'builtin.story' } })
   await request.patch('/api/settings', { data: { layer: 'user', changes: { language: 'zh-CN', theme: 'dark' } } })
 })

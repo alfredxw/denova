@@ -1,3 +1,6 @@
+// Package platform owns installed plugin capabilities and playable game releases.
+// Package identities and frozen releases are shared mechanics; game instances,
+// plugin activation scopes, and Product Session journals keep distinct lifetimes.
 package platform
 
 import (
@@ -9,22 +12,320 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 
+	"denova/internal/buildinfo"
 	"denova/internal/portablepath"
 	"github.com/Masterminds/semver/v3"
 	jsonschema "github.com/santhosh-tekuri/jsonschema/v6"
 )
 
-// Limits bound untrusted package metadata and individual capability inputs.
-// Files and packages are rejected in full when too large, never truncated.
 const (
+	APIMajor           = 1
 	MaxDefinitionBytes = 1 << 20
 	MaxFileBytes       = 16 << 20
 	MaxPackageBytes    = 256 << 20
 	MaxPackageFiles    = 10000
 )
 
-var identifier = regexp.MustCompile(`^[a-z][a-z0-9]*(?:[.-][a-z0-9]+)*$`)
+type (
+	Kind                string
+	ContributionContext string
+)
+
+const (
+	Plugin Kind = "plugin"
+	Game   Kind = "game"
+
+	ContextWriting ContributionContext = "writing"
+	ContextGame    ContributionContext = "game"
+	ContextGeneral ContributionContext = "general"
+)
+
+func (k Kind) valid() bool { return k == Plugin || k == Game }
+func (k Kind) directory() string {
+	if k == Plugin {
+		return "plugins"
+	}
+	return "games"
+}
+func (k Kind) manifestFile() string { return "denova." + string(k) + ".json" }
+func (k Kind) other() Kind {
+	if k == Plugin {
+		return Game
+	}
+	return Plugin
+}
+
+type (
+	LocalizedText struct {
+		Chinese string `json:"zh-CN"`
+		English string `json:"en-US"`
+	}
+	PackageRef struct {
+		Kind Kind   `json:"kind" jsonschema:"enum=plugin,enum=game"`
+		ID   string `json:"id"`
+	}
+	ReleaseRef struct {
+		Package   PackageRef `json:"package"`
+		ReleaseID string     `json:"releaseId"`
+	}
+	Command struct {
+		Command string   `json:"command"`
+		Args    []string `json:"args"`
+	}
+	Backend struct {
+		Protocol string `json:"protocol"`
+		Launch   struct {
+			Kind    string   `json:"kind"`
+			Runtime string   `json:"runtime"`
+			Entry   string   `json:"entry"`
+			Args    []string `json:"args"`
+		} `json:"launch"`
+	}
+	View struct {
+		ID     string `json:"id"`
+		Source struct {
+			Kind string `json:"kind"`
+			Path string `json:"path"`
+		} `json:"source"`
+	}
+	Tool struct {
+		ID            string                `json:"id"`
+		AgentContexts []ContributionContext `json:"agentContexts,omitempty"`
+		Definition    string                `json:"definition"`
+		Endpoint      struct {
+			Method string `json:"method"`
+			Path   string `json:"path"`
+		} `json:"endpoint"`
+	}
+	Toolset struct {
+		ID    string   `json:"id"`
+		Tools []string `json:"tools"`
+	}
+	DefinitionFile struct {
+		ID         string `json:"id"`
+		Definition string `json:"definition"`
+	}
+	CommandContribution struct {
+		ID       string                `json:"id"`
+		TitleKey string                `json:"titleKey"`
+		Contexts []ContributionContext `json:"contexts"`
+		Target   CommandTarget         `json:"target"`
+	}
+	CommandTarget struct {
+		Kind string `json:"kind"`
+		ID   string `json:"id"`
+	}
+	PanelContribution struct {
+		ID       string                `json:"id"`
+		TitleKey string                `json:"titleKey"`
+		Contexts []ContributionContext `json:"contexts"`
+		ViewID   string                `json:"viewId"`
+	}
+	PageContribution struct {
+		ID       string     `json:"id"`
+		TitleKey string     `json:"titleKey"`
+		ViewID   string     `json:"viewId"`
+		Agent    *PageAgent `json:"agent,omitempty"`
+	}
+	PageAgent struct {
+		Instructions string `json:"instructions"`
+	}
+	Contributions struct {
+		Tools    []Tool                `json:"tools,omitempty"`
+		Toolsets []Toolset             `json:"toolsets,omitempty"`
+		Commands []CommandContribution `json:"commands,omitempty"`
+		Panels   []PanelContribution   `json:"panels,omitempty"`
+		Pages    []PageContribution    `json:"pages,omitempty"`
+	}
+	GameDefinitions struct {
+		Contributions
+		Agents []DefinitionFile `json:"agents,omitempty"`
+	}
+	Dependency struct {
+		PluginID      string   `json:"pluginId"`
+		VersionRange  string   `json:"versionRange"`
+		Contributions []string `json:"contributions"`
+	}
+	DependencyPin struct {
+		PluginID  string `json:"pluginId"`
+		ReleaseID string `json:"releaseId"`
+	}
+	Uses struct {
+		Agents   []string `json:"agents,omitempty"`
+		Toolsets []string `json:"toolsets,omitempty"`
+	}
+	StoryDeclaration struct {
+		ModelSlot string `json:"modelSlot"`
+	}
+	GameDeclaration struct {
+		Cover   string                    `json:"cover,omitempty"`
+		ViewID  string                    `json:"viewId"`
+		Setup   *ConfigurationDeclaration `json:"setup,omitempty"`
+		Uses    Uses                      `json:"uses,omitempty"`
+		Story   *StoryDeclaration         `json:"story,omitempty"`
+		Storage struct {
+			Kind       string `json:"kind"`
+			SaveFormat string `json:"saveFormat,omitempty"`
+		} `json:"storage"`
+	}
+	ModelSlot struct {
+		ID       string `json:"id"`
+		TitleKey string `json:"titleKey"`
+		Kind     string `json:"kind"`
+		Required bool   `json:"required"`
+	}
+	Manifest struct {
+		ManifestVersion int               `json:"manifestVersion"`
+		ID              string            `json:"id"`
+		Version         string            `json:"version"`
+		APIMajor        int               `json:"apiMajor"`
+		MinHostVersion  string            `json:"minHostVersion"`
+		Name            LocalizedText     `json:"name"`
+		Description     *LocalizedText    `json:"description,omitempty"`
+		Locales         map[string]string `json:"locales,omitempty"`
+		Development     *struct {
+			Build *Command `json:"build,omitempty"`
+			Dev   *Command `json:"dev,omitempty"`
+		} `json:"development,omitempty"`
+		Distribution *struct {
+			Files []string `json:"files"`
+		} `json:"distribution,omitempty"`
+		Runtime *struct {
+			Backend *Backend `json:"backend,omitempty"`
+		} `json:"runtime,omitempty"`
+		ProjectContent []string                  `json:"projectContent,omitempty"`
+		Views          []View                    `json:"views,omitempty"`
+		ModelSlots     []ModelSlot               `json:"modelSlots,omitempty"`
+		Settings       *ConfigurationDeclaration `json:"settings,omitempty"`
+		Permissions    struct {
+			Required []string `json:"required"`
+			Optional []string `json:"optional"`
+		} `json:"permissions"`
+		Requires    []Dependency     `json:"requires,omitempty"`
+		Contributes *Contributions   `json:"contributes,omitempty"`
+		Definitions *GameDefinitions `json:"definitions,omitempty"`
+		Game        *GameDeclaration `json:"game,omitempty"`
+	}
+	Release struct {
+		Ref         ReleaseRef `json:"ref"`
+		Manifest    Manifest   `json:"manifest"`
+		Digest      string     `json:"digest"`
+		InstalledAt time.Time  `json:"installedAt"`
+		Grants      []string   `json:"grants"`
+	}
+	Installed struct {
+		Problem        *Error        `json:"problem,omitempty"`
+		Source         *GitHubSource `json:"source,omitempty"`
+		ID             string        `json:"id"`
+		Enabled        bool          `json:"enabled"`
+		Removed        bool          `json:"removed,omitempty"`
+		CurrentRelease string        `json:"currentRelease"`
+		Grants         []string      `json:"grants"`
+		Releases       []Release     `json:"releases"`
+	}
+	// Scope is supplied by trusted management, then bound to runtime credentials.
+	Scope struct {
+		Kind       string `json:"kind"`
+		InstanceID string `json:"instanceId,omitempty"`
+		ProjectID  string `json:"projectId,omitempty"`
+		SessionID  string `json:"sessionId,omitempty"`
+		StoryID    string `json:"storyId,omitempty"`
+		BranchID   string `json:"branchId,omitempty"`
+	}
+	Instance struct {
+		StoryID      string            `json:"storyId,omitempty"`
+		ID           string            `json:"instanceId"`
+		GameID       string            `json:"gameId"`
+		ReleaseID    string            `json:"releaseId"`
+		Title        string            `json:"title"`
+		ProjectID    string            `json:"projectId,omitempty"`
+		Dependencies []DependencyPin   `json:"dependencies"`
+		Setup        map[string]any    `json:"setup"`
+		Models       map[string]string `json:"models"`
+		Preview      bool              `json:"preview"`
+		CreatedAt    time.Time         `json:"createdAt"`
+	}
+	Error struct {
+		Fields     []ConfigurationIssue `json:"fields,omitempty"`
+		Code       string               `json:"code"`
+		MessageKey string               `json:"messageKey"`
+		Diagnostic string               `json:"diagnostic"`
+		RetryAt    string               `json:"retryAt,omitempty"`
+	}
+	ToolDefinition struct {
+		Description  string          `json:"description"`
+		InputSchema  json.RawMessage `json:"inputSchema"`
+		OutputSchema json.RawMessage `json:"outputSchema,omitempty"`
+		Effect       string          `json:"effect"`
+		TitleKey     string          `json:"titleKey,omitempty"`
+	}
+	AgentDefinition struct {
+		Instructions string   `json:"instructions"`
+		ModelSlot    string   `json:"modelSlot"`
+		Tools        []string `json:"tools,omitempty"`
+		Toolsets     []string `json:"toolsets,omitempty"`
+	}
+)
+
+func (i Installed) active() bool { return i.Enabled && !i.Removed }
+func (s Scope) boundStory() bool {
+	return s.Kind == "game-instance" && s.StoryID != "" && s.InstanceID != ""
+}
+func (ref ReleaseRef) Environment() string {
+	if strings.HasPrefix(ref.ReleaseID, "preview-") {
+		return "preview"
+	}
+	return "installed"
+}
+
+func (e *Error) Error() string { return e.Code + ": " + e.Diagnostic }
+func failure(code, format string, args ...any) error {
+	return &Error{Code: code, MessageKey: "platform.errors." + code, Diagnostic: fmt.Sprintf(format, args...)}
+}
+
+func (m Manifest) backend() *Backend {
+	if m.Runtime == nil {
+		return nil
+	}
+	return m.Runtime.Backend
+}
+
+func (m Manifest) contributions() Contributions {
+	if m.Contributes != nil {
+		return *m.Contributes
+	}
+	if m.Definitions != nil {
+		return m.Definitions.Contributions
+	}
+	return Contributions{}
+}
+
+func (m Manifest) privateAgents() []DefinitionFile {
+	if m.Definitions == nil {
+		return nil
+	}
+	return m.Definitions.Agents
+}
+
+func (m Manifest) hasTextModelSlot(id string) bool {
+	return slices.ContainsFunc(m.ModelSlots, func(s ModelSlot) bool { return s.ID == id && s.Kind == "text" })
+}
+
+func modelSlotKey(kind Kind, pkgID, slotID string) string {
+	if kind == Game {
+		return "local:" + slotID
+	}
+	return pkgID + "/" + slotID
+}
+
+// --- Validation, locales & JSON Schema ---
+
+var (
+	identifier     = regexp.MustCompile(`^[a-z][a-z0-9]*(?:[.-][a-z0-9]+)*$`)
+	toolIdentifier = regexp.MustCompile(`^[a-z][a-z0-9_-]*$`)
+)
 
 func validateID(id string) error {
 	if len(id) > 120 || !identifier.MatchString(id) || id == "builtin" || id == "local" {
@@ -33,50 +334,174 @@ func validateID(id string) error {
 	return portablepath.ValidateComponent(id)
 }
 
+func agentToolName(kind Kind, id string) string { return string(kind) + "_" + id }
+
+func validateToolID(kind Kind, id string) error {
+	if !toolIdentifier.MatchString(id) || len(agentToolName(kind, id)) > 64 {
+		return failure("INVALID_ARGUMENT", "Tool ID %q must match [a-z][a-z0-9_-]* and fit within 64 characters including the %s_ prefix", id, kind)
+	}
+	return nil
+}
+
+func addUnique(seen map[string]bool, id, label string) error {
+	if seen[id] {
+		return failure("INVALID_ARGUMENT", "Duplicate %s %s", label, id)
+	}
+	seen[id] = true
+	return nil
+}
+
+func validatePluginToolNames(plugins []Installed, additions ...Manifest) error {
+	owners := map[string]string{}
+	claim := func(m Manifest) error {
+		for _, tool := range m.contributions().Tools {
+			name := agentToolName(Plugin, tool.ID)
+			if owner, exists := owners[name]; exists && owner != m.ID {
+				return failure("TOOL_NAME_CONFLICT", "Tool %s is declared by both plugins %s and %s", name, owner, m.ID)
+			}
+			owners[name] = m.ID
+		}
+		return nil
+	}
+	for _, p := range plugins {
+		if p.Removed && !slices.ContainsFunc(additions, func(m Manifest) bool { return m.ID == p.ID }) {
+			continue
+		}
+		if p.Problem != nil {
+			return p.Problem
+		}
+		for _, rel := range p.Releases {
+			if err := claim(rel.Manifest); err != nil {
+				return err
+			}
+		}
+	}
+	for _, m := range additions {
+		if err := claim(m); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validContexts(values []ContributionContext, required bool) error {
+	if required && len(values) == 0 {
+		return failure("INVALID_ARGUMENT", "Contribution contexts must not be empty")
+	}
+	seen := map[ContributionContext]bool{}
+	for _, v := range values {
+		if seen[v] || !slices.Contains([]ContributionContext{ContextWriting, ContextGame, ContextGeneral}, v) {
+			return failure("INVALID_ARGUMENT", "Unknown or duplicate contribution context %q", v)
+		}
+		seen[v] = true
+	}
+	return nil
+}
+
+func hostVersion() string {
+	if buildinfo.Version == "dev" {
+		return buildinfo.DevelopmentVersion
+	}
+	return strings.TrimPrefix(buildinfo.Version, "v")
+}
+
+func compatibleManifest(m Manifest) error {
+	if m.APIMajor != APIMajor {
+		return failure("API_INCOMPATIBLE", "Package %s requires API %d; host provides %d", m.ID, m.APIMajor, APIMajor)
+	}
+	minimum, err := semver.StrictNewVersion(m.MinHostVersion)
+	if err != nil {
+		return failure("INVALID_ARGUMENT", "minHostVersion must be a semantic version: %v", err)
+	}
+	if host, err := semver.StrictNewVersion(hostVersion()); err != nil || host.LessThan(minimum) {
+		return failure("API_INCOMPATIBLE", "Package %s requires Denova %s; host provides %s", m.ID, minimum, hostVersion())
+	}
+	return nil
+}
+
+func readLocaleMaps(locales map[string]string, read func(string) ([]byte, error)) (map[string]map[string]json.RawMessage, error) {
+	result := map[string]map[string]json.RawMessage{}
+	for lang, p := range locales {
+		raw, err := read(p)
+		if err != nil {
+			return nil, err
+		}
+		var labels map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &labels); err != nil {
+			return nil, err
+		}
+		result[lang] = labels
+	}
+	return result, nil
+}
+
+func localizedTitle(labels map[string]map[string]json.RawMessage, key string) LocalizedText {
+	var title LocalizedText
+	_ = json.Unmarshal(labels["zh-CN"][key], &title.Chinese)
+	_ = json.Unmarshal(labels["en-US"][key], &title.English)
+	return title
+}
+
+func requireLocalized(locales map[string]map[string]json.RawMessage, key, code, label string) error {
+	for _, lang := range []string{"zh-CN", "en-US"} {
+		var text string
+		if key == "" || json.Unmarshal(locales[lang][key], &text) != nil || strings.TrimSpace(text) == "" {
+			return failure(code, "Missing %s label %s for %s", lang, key, label)
+		}
+	}
+	return nil
+}
+
 func decodeJSON(data []byte, out any) error {
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(out); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(out); err != nil {
 		return failure("INVALID_ARGUMENT", "Invalid JSON: %v", err)
 	}
-	if decoder.Decode(new(any)) != io.EOF {
+	if dec.Decode(new(any)) != io.EOF {
 		return failure("INVALID_ARGUMENT", "Expected exactly one JSON value")
 	}
 	return nil
 }
 
-func validateManifest(kind Kind, files map[string][]byte) (Manifest, error) {
-	var m Manifest
+func decodeAs[T any](data []byte) (T, error) {
+	var out T
+	return out, decodeJSON(data, &out)
+}
+
+func sameJSON(a, b any) bool {
+	ra, errA := json.Marshal(a)
+	rb, errB := json.Marshal(b)
+	return errA == nil && errB == nil && bytes.Equal(ra, rb)
+}
+
+func validateManifest(kind Kind, files map[string][]byte) (m Manifest, err error) {
 	if !kind.valid() {
 		return m, failure("INVALID_ARGUMENT", "Unknown package kind %q", kind)
 	}
-	other := Plugin
-	if kind == Plugin {
-		other = Game
-	}
-	if _, found := files[other.manifestFile()]; found {
+	if _, found := files[kind.other().manifestFile()]; found {
 		return m, failure("INVALID_ARGUMENT", "A package must contain exactly one manifest")
 	}
 	raw, found := files[kind.manifestFile()]
 	if !found || len(raw) > MaxDefinitionBytes {
 		return m, failure("INVALID_ARGUMENT", "Missing or oversized %s", kind.manifestFile())
 	}
-	if err := decodeJSON(raw, &m); err != nil {
+	if m, err = decodeAs[Manifest](raw); err != nil {
 		return m, err
 	}
 	if m.ManifestVersion != 1 {
 		return m, failure("UNSUPPORTED", "Unsupported manifest version %d", m.ManifestVersion)
 	}
-	if err := compatibleManifest(m); err != nil {
+	if err = compatibleManifest(m); err != nil {
 		return m, err
 	}
-	if err := validateID(m.ID); err != nil {
+	if err = validateID(m.ID); err != nil {
 		return m, err
 	}
-	if _, err := semver.StrictNewVersion(m.Version); err != nil {
+	if _, err = semver.StrictNewVersion(m.Version); err != nil {
 		return m, failure("INVALID_ARGUMENT", "version: %v", err)
 	}
-	if err := portablepath.ValidateComponent(m.Version); err != nil {
+	if err = portablepath.ValidateComponent(m.Version); err != nil {
 		return m, err
 	}
 	if strings.TrimSpace(m.Name.Chinese) == "" || strings.TrimSpace(m.Name.English) == "" {
@@ -85,43 +510,41 @@ func validateManifest(kind Kind, files map[string][]byte) (Manifest, error) {
 	if m.Description != nil && (m.Description.Chinese == "" || m.Description.English == "") {
 		return m, failure("INVALID_ARGUMENT", "Both localized descriptions are required")
 	}
-	if (kind == Plugin && (m.Game != nil || m.Definitions != nil || m.Contributes == nil)) ||
-		(kind == Game && (m.Game == nil || m.Contributes != nil)) {
+	if kind == Plugin && (m.Game != nil || m.Definitions != nil || m.Contributes == nil) || kind == Game && (m.Game == nil || m.Contributes != nil) {
 		return m, failure("INVALID_ARGUMENT", "Manifest fields do not match %s identity", kind)
 	}
-	read := func(path string) ([]byte, error) {
-		if err := portablepath.Validate(path); err != nil {
+	read := func(p string) ([]byte, error) {
+		if err := portablepath.Validate(p); err != nil {
 			return nil, failure("INVALID_ARGUMENT", "%v", err)
 		}
-		data, ok := files[path]
+		data, ok := files[p]
 		if !ok {
-			return nil, failure("INVALID_ARGUMENT", "Referenced file %s is not distributed", path)
+			return nil, failure("INVALID_ARGUMENT", "Referenced file %s is not distributed", p)
 		}
 		if len(data) > MaxDefinitionBytes {
-			return nil, failure("LIMIT_EXCEEDED", "Definition %s exceeds %d bytes", path, MaxDefinitionBytes)
+			return nil, failure("LIMIT_EXCEEDED", "Definition %s exceeds %d bytes", p, MaxDefinitionBytes)
 		}
 		return data, nil
 	}
-	if backend := m.backend(); backend != nil {
-		if backend.Protocol != "denova-runtime-v1" || backend.Launch.Kind != "runtime" || backend.Launch.Runtime != "node" {
+	if b := m.backend(); b != nil {
+		if b.Protocol != "denova-runtime-v1" || b.Launch.Kind != "runtime" || b.Launch.Runtime != "node" {
 			return m, failure("UNSUPPORTED", "Only the Node denova-runtime-v1 backend is supported")
 		}
-		if _, err := read(backend.Launch.Entry); err != nil {
+		if _, err = read(b.Launch.Entry); err != nil {
 			return m, err
 		}
 	}
 	views := map[string]bool{}
 	for _, view := range m.Views {
-		if err := validateID(view.ID); err != nil {
+		if err = validateID(view.ID); err != nil {
 			return m, err
 		}
-		if views[view.ID] {
-			return m, failure("INVALID_ARGUMENT", "Duplicate view %s", view.ID)
+		if err = addUnique(views, view.ID, "view"); err != nil {
+			return m, err
 		}
-		views[view.ID] = true
 		switch view.Source.Kind {
 		case "static":
-			if _, err := read(view.Source.Path); err != nil {
+			if _, err = read(view.Source.Path); err != nil {
 				return m, err
 			}
 		case "backend":
@@ -132,114 +555,91 @@ func validateManifest(kind Kind, files map[string][]byte) (Manifest, error) {
 			return m, failure("UNSUPPORTED", "Unsupported view source %s", view.Source.Kind)
 		}
 	}
-	if m.Game != nil {
-		if m.Game.Cover != "" {
-			if err := portablepath.Validate(m.Game.Cover); err != nil {
-				return m, err
-			}
-			data, found := files[m.Game.Cover]
-			if !found {
-				return m, failure("INVALID_ARGUMENT", "Game cover %s is not distributed", m.Game.Cover)
-			}
-			if _, err := coverContentType(data); err != nil {
-				return m, err
-			}
-		}
-		if !views[m.Game.ViewID] || !slices.Contains([]string{"self", "story"}, m.Game.Storage.Kind) {
-			return m, failure("INVALID_ARGUMENT", "Game requires a declared view and supported storage")
-		}
-		if (m.Game.Storage.Kind == "story") != (m.Game.Story != nil) {
-			return m, failure("INVALID_ARGUMENT", "Story storage requires a Story declaration")
-		}
-	}
 	localeKeys := map[string]map[string]json.RawMessage{}
-	for _, locale := range []string{"zh-CN", "en-US"} {
-		if len(m.Locales) == 0 {
-			break
-		}
-		data, err := read(m.Locales[locale])
-		if err != nil {
+	if len(m.Locales) > 0 {
+		if localeKeys, err = readLocaleMaps(map[string]string{"zh-CN": m.Locales["zh-CN"], "en-US": m.Locales["en-US"]}, read); err != nil {
 			return m, err
 		}
-		keys := map[string]json.RawMessage{}
-		if err := json.Unmarshal(data, &keys); err != nil {
-			return m, err
+		if len(localeKeys["zh-CN"]) != len(localeKeys["en-US"]) {
+			return m, failure("INVALID_ARGUMENT", "Locale files must define identical keys")
 		}
-		localeKeys[locale] = keys
-	}
-	for key := range localeKeys["zh-CN"] {
-		if _, ok := localeKeys["en-US"][key]; !ok {
-			return m, failure("INVALID_ARGUMENT", "Missing English locale key %s", key)
+		for key := range localeKeys["zh-CN"] {
+			if _, ok := localeKeys["en-US"][key]; !ok {
+				return m, failure("INVALID_ARGUMENT", "Missing en-US locale key %s", key)
+			}
 		}
 	}
-	for key := range localeKeys["en-US"] {
-		if _, ok := localeKeys["zh-CN"][key]; !ok {
-			return m, failure("INVALID_ARGUMENT", "Missing Chinese locale key %s", key)
-		}
-	}
-	declarations := []*ConfigurationDeclaration{m.Settings}
+	decls := []*ConfigurationDeclaration{m.Settings}
 	if m.Game != nil {
-		declarations = append(declarations, m.Game.Setup)
+		decls = append(decls, m.Game.Setup)
 	}
-	for _, declaration := range declarations {
-		form, err := readConfiguration(declaration, read)
+	for _, decl := range decls {
+		form, err := readConfiguration(decl, read)
 		if err != nil {
 			return m, err
 		}
 		if form != nil {
-			if err := localizeConfiguration(form.Schema, localeKeys, ""); err != nil {
+			if err = localizeFormSchema(form.Schema, localeKeys, "", configurationFormSchema); err != nil {
 				return m, err
 			}
-			if err := localizeConfigurationUI(form.UISchema, localeKeys, ""); err != nil {
+			if err = localizeConfigurationUI(form.UISchema, localeKeys, ""); err != nil {
 				return m, err
 			}
 		}
 	}
-	permissions := map[string]bool{}
-	slots := map[string]bool{}
+	slots, permissions := map[string]bool{}, map[string]bool{}
 	for _, slot := range m.ModelSlots {
 		if kind == Plugin && slot.Kind == "text" {
 			return m, failure("INVALID_ARGUMENT", "Plugin pages use the host Project Agent model")
 		}
-		if err := validateID(slot.ID); err != nil {
+		if err = validateID(slot.ID); err != nil {
 			return m, err
 		}
 		if slots[slot.ID] || !slices.Contains([]string{"text", "image"}, slot.Kind) {
 			return m, failure("INVALID_ARGUMENT", "Model slots must have unique IDs and text or image kind")
 		}
 		slots[slot.ID] = true
-		if slot.TitleKey == "" || localeKeys["zh-CN"][slot.TitleKey] == nil || localeKeys["en-US"][slot.TitleKey] == nil {
-			return m, failure("INVALID_ARGUMENT", "Model slot %s requires localized titles", slot.ID)
+		if err = requireLocalized(localeKeys, slot.TitleKey, "INVALID_ARGUMENT", "model slot "+slot.ID); err != nil {
+			return m, err
 		}
 	}
-	for _, permission := range append(slices.Clone(m.Permissions.Required), m.Permissions.Optional...) {
-		if !slices.Contains(supportedPermissions, permission) {
-			return m, failure("UNSUPPORTED", "Unsupported permission %s", permission)
+	for _, perm := range append(slices.Clone(m.Permissions.Required), m.Permissions.Optional...) {
+		if !slices.Contains(supportedPermissions, perm) {
+			return m, failure("UNSUPPORTED", "Unsupported permission %s", perm)
 		}
-		if permissions[permission] {
-			return m, failure("INVALID_ARGUMENT", "Duplicate permission %s", permission)
+		if err = addUnique(permissions, perm, "permission"); err != nil {
+			return m, err
 		}
-		permissions[permission] = true
-		if kind == Plugin && permission == "gameData" || kind == Game && permission == "pluginData" {
-			return m, failure("INVALID_ARGUMENT", "Permission %s belongs to another product kind", permission)
+		if kind == Plugin && perm == "gameData" || kind == Game && perm == "pluginData" {
+			return m, failure("INVALID_ARGUMENT", "Permission %s belongs to another product kind", perm)
 		}
 	}
-	if m.Game != nil && m.Game.Story != nil {
-		if !slices.ContainsFunc(m.ModelSlots, func(slot ModelSlot) bool { return slot.ID == m.Game.Story.ModelSlot && slot.Kind == "text" }) {
-			return m, failure("INVALID_ARGUMENT", "Story requires a declared text model slot")
-		}
-		for _, permission := range []string{"stories.read", "stories.write"} {
-			if !slices.Contains(m.Permissions.Required, permission) {
-				return m, failure("INVALID_ARGUMENT", "Story games require %s", permission)
+	if g := m.Game; g != nil {
+		if g.Cover != "" {
+			if err = portablepath.Validate(g.Cover); err != nil {
+				return m, err
 			}
+			data, ok := files[g.Cover]
+			if !ok {
+				return m, failure("INVALID_ARGUMENT", "Game cover %s is not distributed", g.Cover)
+			}
+			if _, _, err = detectMediaType(data, MaxCoverBytes, false, "INVALID_ARGUMENT"); err != nil {
+				return m, err
+			}
+		}
+		if !views[g.ViewID] || !slices.Contains([]string{"self", "story"}, g.Storage.Kind) || (g.Storage.Kind == "story") != (g.Story != nil) {
+			return m, failure("INVALID_ARGUMENT", "Game requires a declared view and valid storage declaration")
+		}
+		if g.Story != nil && (!m.hasTextModelSlot(g.Story.ModelSlot) || !slices.Contains(m.Permissions.Required, "stories.read") || !slices.Contains(m.Permissions.Required, "stories.write")) {
+			return m, failure("INVALID_ARGUMENT", "Story games require a declared text model slot and stories.read/stories.write")
 		}
 	}
 	deps := map[string]Dependency{}
 	for _, dep := range m.Requires {
-		if err := validateID(dep.PluginID); err != nil {
+		if err = validateID(dep.PluginID); err != nil {
 			return m, err
 		}
-		if _, err := semver.NewConstraint(dep.VersionRange); err != nil || dep.VersionRange == "" {
+		if _, err = semver.NewConstraint(dep.VersionRange); err != nil || dep.VersionRange == "" {
 			return m, failure("INVALID_ARGUMENT", "Invalid dependency version range for %s", dep.PluginID)
 		}
 		if _, exists := deps[dep.PluginID]; exists || kind == Plugin && dep.PluginID == m.ID {
@@ -247,78 +647,71 @@ func validateManifest(kind Kind, files map[string][]byte) (Manifest, error) {
 		}
 		deps[dep.PluginID] = dep
 	}
+	return m, validateManifestContributions(kind, m, views, localeKeys, deps, read)
+}
+
+func validateManifestContributions(kind Kind, m Manifest, views map[string]bool, localeKeys map[string]map[string]json.RawMessage, deps map[string]Dependency, read func(string) ([]byte, error)) error {
 	c := m.contributions()
-	ids := map[string]bool{}
-	tools := map[string]bool{}
-	sets := map[string]bool{}
-	agents := map[string]bool{}
-	claimID := func(id string) error {
-		if ids[id] {
-			return failure("INVALID_ARGUMENT", "Duplicate contribution %s", id)
-		}
-		ids[id] = true
-		return nil
-	}
+	ids, tools, sets, agents := map[string]bool{}, map[string]bool{}, map[string]bool{}, map[string]bool{}
+	toolDefs := map[string]ToolDefinition{}
 	addID := func(id string) error {
 		if err := validateID(id); err != nil {
 			return err
 		}
-		return claimID(id)
+		return addUnique(ids, id, "contribution")
+	}
+	decodeFile := func(p string, out any) error {
+		data, err := read(p)
+		if err != nil {
+			return err
+		}
+		return decodeJSON(data, out)
 	}
 	for _, tool := range c.Tools {
 		if err := validContexts(tool.AgentContexts, false); err != nil {
-			return m, err
+			return err
 		}
 		if err := validateToolID(kind, tool.ID); err != nil {
-			return m, err
+			return err
 		}
-		if err := claimID(tool.ID); err != nil {
-			return m, err
+		if err := addUnique(ids, tool.ID, "contribution"); err != nil {
+			return err
 		}
 		tools[tool.ID] = true
 		if m.backend() == nil || tool.Endpoint.Method != "POST" || !validEndpoint(tool.Endpoint.Path) {
-			return m, failure("INVALID_ARGUMENT", "Tool %s requires a backend and relative POST endpoint", tool.ID)
-		}
-		data, err := read(tool.Definition)
-		if err != nil {
-			return m, err
+			return failure("INVALID_ARGUMENT", "Tool %s requires a backend and relative POST endpoint", tool.ID)
 		}
 		var def ToolDefinition
-		if err := decodeJSON(data, &def); err != nil {
-			return m, err
+		if err := decodeFile(tool.Definition, &def); err != nil {
+			return err
 		}
 		if def.Description == "" || !slices.Contains([]string{"pure", "read", "propose", "write"}, def.Effect) {
-			return m, failure("INVALID_ARGUMENT", "Tool %s requires description and effect", tool.ID)
+			return failure("INVALID_ARGUMENT", "Tool %s requires description and effect", tool.ID)
 		}
 		if _, err := compileSchema(def.InputSchema); err != nil {
-			return m, err
+			return err
 		}
 		if len(def.OutputSchema) > 0 {
 			if _, err := compileSchema(def.OutputSchema); err != nil {
-				return m, err
+				return err
 			}
 		}
+		toolDefs[tool.ID] = def
 	}
 	for _, set := range c.Toolsets {
 		if err := addID(set.ID); err != nil {
-			return m, err
+			return err
 		}
 		sets[set.ID] = true
 		for _, id := range set.Tools {
 			if !tools[id] {
-				return m, failure("INVALID_ARGUMENT", "Unknown tool %s in %s", id, set.ID)
+				return failure("INVALID_ARGUMENT", "Unknown tool %s in %s", id, set.ID)
 			}
 		}
 	}
-	for _, def := range m.privateAgents() {
-		if err := addID(def.ID); err != nil {
-			return m, err
-		}
-		agents[def.ID] = true
-	}
 	checkRef := func(ref string, local map[string]bool) error {
-		if strings.HasPrefix(ref, "local:") {
-			if kind != Game || !local[strings.TrimPrefix(ref, "local:")] {
+		if rest, ok := strings.CutPrefix(ref, "local:"); ok {
+			if kind != Game || !local[rest] {
 				return failure("INVALID_ARGUMENT", "Unknown local reference %s", ref)
 			}
 			return nil
@@ -330,100 +723,126 @@ func validateManifest(kind Kind, files map[string][]byte) (Manifest, error) {
 		if !ok {
 			return failure("INVALID_ARGUMENT", "Unknown reference %s", ref)
 		}
-		if provider == "builtin" && id == "assistant" {
+		if provider == "builtin" && id == "assistant" || provider == m.ID && kind == Plugin && local[id] {
 			return nil
 		}
-		if provider == m.ID && kind == Plugin && local[id] {
-			return nil
-		}
-		dep, ok := deps[provider]
-		if !ok || !slices.Contains(dep.Contributions, id) {
+		if dep, ok := deps[provider]; !ok || !slices.Contains(dep.Contributions, id) {
 			return failure("INVALID_ARGUMENT", "Reference %s is not covered by requires", ref)
 		}
 		return nil
 	}
-	if err := validateUIContributions(kind, m, views, localeKeys, addID, func(ref string) error { return checkRef(ref, tools) }); err != nil {
-		return m, err
-	}
-	for _, command := range c.Commands {
-		if command.Target.Kind != "tool" {
-			continue
+	checkRefs := func(refs []string, local map[string]bool) error {
+		for _, ref := range refs {
+			if err := checkRef(ref, local); err != nil {
+				return err
+			}
 		}
-		id := strings.TrimPrefix(command.Target.ID, m.ID+"/")
-		for _, tool := range c.Tools {
-			if tool.ID != id {
-				continue
+		return nil
+	}
+	if kind == Game && (len(c.Panels) != 0 || len(c.Commands) != 0 || len(c.Pages) != 0) {
+		return failure("INVALID_ARGUMENT", "Game views belong to instances, not plugin contributions")
+	}
+	validateUI := func(id, title string, contexts []ContributionContext) error {
+		if err := addID(id); err != nil {
+			return err
+		}
+		if err := requireLocalized(localeKeys, title, "INVALID_ARGUMENT", "contribution "+id); err != nil {
+			return err
+		}
+		return validContexts(contexts, true)
+	}
+	for _, page := range c.Pages {
+		if err := validateUI(page.ID, page.TitleKey, []ContributionContext{ContextGeneral}); err != nil {
+			return err
+		}
+		if !views[page.ViewID] {
+			return failure("INVALID_ARGUMENT", "Page %s references an unknown view", page.ID)
+		}
+		if page.Agent != nil && (strings.TrimSpace(page.Agent.Instructions) == "" || len(page.Agent.Instructions) > 16<<10) {
+			return failure("INVALID_ARGUMENT", "Page %s requires instructions up to 16 KiB", page.ID)
+		}
+	}
+	panels := map[string]PanelContribution{}
+	for _, panel := range c.Panels {
+		if err := validateUI(panel.ID, panel.TitleKey, panel.Contexts); err != nil {
+			return err
+		}
+		if !views[panel.ViewID] {
+			return failure("INVALID_ARGUMENT", "Panel %s references an unknown view", panel.ID)
+		}
+		panels[panel.ID] = panel
+	}
+	for _, cmd := range c.Commands {
+		if err := validateUI(cmd.ID, cmd.TitleKey, cmd.Contexts); err != nil {
+			return err
+		}
+		switch cmd.Target.Kind {
+		case "tool":
+			if cmd.Target.ID == "builtin/assistant" {
+				return failure("INVALID_ARGUMENT", "Commands must target a declared tool")
 			}
-			var definition ToolDefinition
-			data, _ := read(tool.Definition) // Already decoded and validated above.
-			_ = json.Unmarshal(data, &definition)
-			var schema map[string]any
-			_ = json.Unmarshal(definition.InputSchema, &schema)
-			if err := localizeFormSchema(schema, localeKeys, "", toolInputFormSchema); err != nil {
-				return m, err
+			if err := checkRef(cmd.Target.ID, tools); err != nil {
+				return err
 			}
+			if def, ok := toolDefs[strings.TrimPrefix(cmd.Target.ID, m.ID+"/")]; ok {
+				var schema map[string]any
+				_ = json.Unmarshal(def.InputSchema, &schema)
+				if err := localizeFormSchema(schema, localeKeys, "", toolInputFormSchema); err != nil {
+					return err
+				}
+			}
+		case "panel":
+			panel, ok := panels[cmd.Target.ID]
+			if !ok {
+				return failure("INVALID_ARGUMENT", "Unknown command panel %s", cmd.Target.ID)
+			}
+			for _, scene := range cmd.Contexts {
+				if !slices.Contains(panel.Contexts, scene) {
+					return failure("INVALID_ARGUMENT", "Panel %s is unavailable in command context %s", panel.ID, scene)
+				}
+			}
+		default:
+			return failure("INVALID_ARGUMENT", "Unsupported command target %s", cmd.Target.Kind)
 		}
 	}
 	for _, root := range m.ProjectContent {
 		if kind != Plugin || portablepath.Validate(root) != nil || strings.Contains(root, "/") || strings.HasPrefix(root, ".") {
-			return m, failure("INVALID_ARGUMENT", "Project content roots must be portable top-level plugin directories")
-		}
-	}
-	for _, page := range c.Pages {
-		if page.Agent == nil {
-			continue
-		}
-		if strings.TrimSpace(page.Agent.Instructions) == "" || len(page.Agent.Instructions) > 16<<10 {
-			return m, failure("INVALID_ARGUMENT", "Page %s requires instructions up to 16 KiB", page.ID)
+			return failure("INVALID_ARGUMENT", "Project content roots must be portable top-level plugin directories")
 		}
 	}
 	for _, entry := range m.privateAgents() {
-		data, err := read(entry.Definition)
-		if err != nil {
-			return m, err
+		if err := addID(entry.ID); err != nil {
+			return err
 		}
+		agents[entry.ID] = true
 		var def AgentDefinition
-		if err := decodeJSON(data, &def); err != nil {
-			return m, err
+		if err := decodeFile(entry.Definition, &def); err != nil {
+			return err
 		}
-		if def.Instructions == "" || len(def.Instructions) > 256<<10 {
-			return m, failure("INVALID_ARGUMENT", "Agent %s instructions must contain 1..262144 bytes", entry.ID)
+		if def.Instructions == "" || len(def.Instructions) > 256<<10 || !m.hasTextModelSlot(def.ModelSlot) {
+			return failure("INVALID_ARGUMENT", "Agent %s requires bounded instructions and a declared text model slot", entry.ID)
 		}
-		if !slices.ContainsFunc(m.ModelSlots, func(slot ModelSlot) bool {
-			return slot.ID == def.ModelSlot && slot.Kind == "text"
-		}) {
-			return m, failure("INVALID_ARGUMENT", "Agent %s references an undeclared text model slot", entry.ID)
+		if err := checkRefs(def.Tools, tools); err != nil {
+			return err
 		}
-		for _, ref := range def.Tools {
-			if err := checkRef(ref, tools); err != nil {
-				return m, err
-			}
+		if err := checkRefs(def.Toolsets, sets); err != nil {
+			return err
 		}
-		for _, ref := range def.Toolsets {
-			if err := checkRef(ref, sets); err != nil {
-				return m, err
-			}
-		}
-
 	}
 	if m.Game != nil {
 		for _, ref := range m.Game.Uses.Agents {
-			if ref != "builtin/assistant" && (!strings.HasPrefix(ref, "local:") || !agents[strings.TrimPrefix(ref, "local:")]) {
-				return m, failure("INVALID_ARGUMENT", "Game Agent %s must be a private definition or builtin/assistant", ref)
+			if rest, ok := strings.CutPrefix(ref, "local:"); ref != "builtin/assistant" && (!ok || !agents[rest]) {
+				return failure("INVALID_ARGUMENT", "Game Agent %s must be a private definition or builtin/assistant", ref)
 			}
 		}
-		for _, ref := range m.Game.Uses.Toolsets {
-			if err := checkRef(ref, sets); err != nil {
-				return m, err
-			}
-		}
+		return checkRefs(m.Game.Uses.Toolsets, sets)
 	}
-	return m, nil
+	return nil
 }
 
-func validEndpoint(path string) bool {
-	u, err := url.Parse(path)
-	return err == nil && strings.HasPrefix(path, "/") && !strings.HasPrefix(path, "//") && !strings.ContainsAny(path, "\\\r\n") && u.Host == "" && u.RawQuery == "" && u.Fragment == "" && !strings.Contains(u.Path, "..")
+func validEndpoint(p string) bool {
+	u, err := url.Parse(p)
+	return err == nil && strings.HasPrefix(p, "/") && !strings.HasPrefix(p, "//") && !strings.ContainsAny(p, "\\\r\n") && u.Host == "" && u.RawQuery == "" && u.Fragment == "" && !strings.Contains(u.Path, "..")
 }
 
 type closedSchemaLoader struct{}
@@ -440,18 +859,22 @@ func compileSchema(raw []byte) (*jsonschema.Schema, error) {
 	c := jsonschema.NewCompiler()
 	c.UseLoader(closedSchemaLoader{})
 	c.DefaultDraft(jsonschema.Draft2020)
-	if err := c.AddResource("https://denova.invalid/schema", value); err != nil {
-		return nil, failure("INVALID_ARGUMENT", "Invalid JSON Schema: %v", err)
+	if err = c.AddResource("https://denova.invalid/schema", value); err == nil {
+		if schema, cerr := c.Compile("https://denova.invalid/schema"); cerr == nil {
+			return schema, nil
+		} else {
+			err = cerr
+		}
 	}
-	schema, err := c.Compile("https://denova.invalid/schema")
-	if err != nil {
-		return nil, failure("INVALID_ARGUMENT", "Invalid JSON Schema: %v", err)
-	}
-	return schema, nil
+	return nil, failure("INVALID_ARGUMENT", "Invalid JSON Schema: %v", err)
 }
 
-func validateValue(schema *jsonschema.Schema, raw []byte) error {
-	value, err := jsonschema.UnmarshalJSON(bytes.NewReader(raw))
+func validateJSONSchema(schemaRaw, data []byte) error {
+	schema, err := compileSchema(schemaRaw)
+	if err != nil {
+		return err
+	}
+	value, err := jsonschema.UnmarshalJSON(bytes.NewReader(data))
 	if err == nil {
 		err = schema.Validate(value)
 	}

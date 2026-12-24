@@ -1,6 +1,7 @@
 package app
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"log/slog"
@@ -17,7 +18,6 @@ import (
 	"denova/internal/style"
 )
 
-// InlineEditInput carries the API payload for one project-scoped inline prose edit.
 type InlineEditInput struct {
 	Mode           modeltask.InlineEditMode
 	Instruction    string
@@ -32,15 +32,13 @@ type InlineEditInput struct {
 	Locale         string
 }
 
-// InlineEditMeta summarizes the resolved model and context injected into one inline edit.
 type InlineEditMeta struct {
 	Model     string `json:"model"`
 	StyleName string `json:"style_name,omitempty"`
 	LoreCount int    `json:"lore_count"`
 }
 
-// PreparedInlineEdit holds an immutable snapshot of project config and bounded
-// context so SSE streaming can outlive the HTTP handler's project lease safely.
+// PreparedInlineEdit holds an immutable snapshot so SSE streaming can outlive the project lease.
 type PreparedInlineEdit struct {
 	Config    config.Config
 	AgentKind string
@@ -48,54 +46,28 @@ type PreparedInlineEdit struct {
 	Meta      InlineEditMeta
 }
 
-// PrepareProjectInlineEdit validates the request, resolves the project's
-// effective language model, optional narrative style, and matched Lore items
-// synchronously while the Project operation lease is active.
-func (a *App) PrepareProjectInlineEdit(
-	ctx context.Context,
-	layout projectdomain.Layout,
-	input InlineEditInput,
-) (PreparedInlineEdit, error) {
+func (a *App) PrepareProjectInlineEdit(ctx context.Context, layout projectdomain.Layout, input InlineEditInput) (PreparedInlineEdit, error) {
 	req := modeltask.InlineEditRequest{
-		Mode:           input.Mode,
-		Instruction:    input.Instruction,
-		Selection:      input.Selection,
-		Before:         input.Before,
-		After:          input.After,
-		PreviousResult: input.PreviousResult,
+		Mode: input.Mode, Instruction: input.Instruction, Selection: input.Selection,
+		Before: input.Before, After: input.After, PreviousResult: input.PreviousResult,
 	}
 	if err := modeltask.ValidateInlineEditRequest(req); err != nil {
 		return PreparedInlineEdit{}, err
 	}
-
-	a.mu.RLock()
-	baseCfg := a.cfg
-	var activeInteractive *interactive.Store
-	if a.cfg != nil && a.cfg.ProjectID == layout.ProjectID {
-		activeInteractive = a.interactive
-	}
-	a.mu.RUnlock()
-
-	if baseCfg == nil {
+	effectiveCfg, ok := a.configCopy()
+	if !ok {
 		return PreparedInlineEdit{}, modeltask.ErrInlineEditModelNotConfigured
 	}
-	effectiveCfg := *baseCfg
-	effectiveCfg.ProjectID = layout.ProjectID
-	effectiveCfg.Workspace = layout.ContentRoot
-	effectiveCfg.ProjectStoreDir = layout.StoreRoot
-
+	activeInteractive := a.projectInteractiveStore(layout.ProjectID)
+	effectiveCfg.ProjectID, effectiveCfg.Workspace, effectiveCfg.ProjectStoreDir = layout.ProjectID, layout.ContentRoot, layout.StoreRoot
 	dataDir := effectiveCfg.DataDir()
-	projectConfigPath := layout.ConfigPath()
-	if layered, err := config.LoadLayeredWithStartupConfigAt(dataDir, layout.ContentRoot, projectConfigPath); err == nil {
+	if layered, err := config.LoadLayeredWithStartupConfigAt(dataDir, layout.ContentRoot, layout.ConfigPath()); err == nil {
 		appsettings.ApplyLayered(&effectiveCfg, layered)
 		if strings.TrimSpace(layered.Effective.IDEStoryTellerID) != "" {
 			effectiveCfg.IDEStoryTellerID = layered.Effective.IDEStoryTellerID
 		}
 	} else {
-		slog.WarnContext(ctx, "[app/inline-edit] load layered settings failed, using runtime defaults",
-			"project_id", layout.ProjectID,
-			"error", err,
-		)
+		slog.WarnContext(ctx, "[app/inline-edit] load layered settings failed, using runtime defaults", "project_id", layout.ProjectID, "error", err)
 	}
 	appsettings.ApplyLocale(&effectiveCfg, input.Locale)
 
@@ -107,66 +79,37 @@ func (a *App) PrepareProjectInlineEdit(
 	if err != nil {
 		return PreparedInlineEdit{}, err
 	}
-
 	includeStyle := input.Mode != modeltask.InlineEditModeLore
 	if input.IncludeStyle != nil {
 		includeStyle = *input.IncludeStyle
 	}
-	includeLore := true
-	if input.IncludeLore != nil {
-		includeLore = *input.IncludeLore
-	}
+	includeLore := input.IncludeLore == nil || *input.IncludeLore
 
 	var styleName string
 	if includeStyle && dataDir != "" {
 		styleName, req.StyleGuidance = resolveInlineEditStyleGuidance(ctx, dataDir, layout, effectiveCfg, input, activeInteractive)
 	}
-
 	if includeLore && len(input.LoreIDs) > 0 && layout.ContentRoot != "" {
 		req.LoreItems = resolveInlineEditLoreItems(ctx, layout.ContentRoot, input.LoreIDs)
 	}
-
 	return PreparedInlineEdit{
-		Config:    effectiveCfg,
-		AgentKind: agentKind,
-		Request:   req,
-		Meta: InlineEditMeta{
-			Model:     modelCfg.Model,
-			StyleName: styleName,
-			LoreCount: len(req.LoreItems),
-		},
+		Config: effectiveCfg, AgentKind: agentKind, Request: req,
+		Meta: InlineEditMeta{Model: modelCfg.Model, StyleName: styleName, LoreCount: len(req.LoreItems)},
 	}, nil
 }
 
-// StreamPreparedInlineEdit executes the prepared tool-free streaming model call.
-func (a *App) StreamPreparedInlineEdit(
-	ctx context.Context,
-	prepared PreparedInlineEdit,
-	onDelta func(string) error,
-) (string, error) {
+func (a *App) StreamPreparedInlineEdit(ctx context.Context, prepared PreparedInlineEdit, onDelta func(string) error) (string, error) {
 	cfg := prepared.Config
 	return modeltask.StreamInlineEdit(ctx, &cfg, prepared.AgentKind, prepared.Request, onDelta)
 }
 
-func resolveInlineEditStyleGuidance(
-	ctx context.Context,
-	dataDir string,
-	layout projectdomain.Layout,
-	cfg config.Config,
-	input InlineEditInput,
-	activeInteractive *interactive.Store,
-) (string, string) {
+func resolveInlineEditStyleGuidance(ctx context.Context, dataDir string, layout projectdomain.Layout, cfg config.Config, input InlineEditInput, activeInteractive *interactive.Store) (string, string) {
 	var def teller.Definition
 	switch input.Mode {
 	case modeltask.InlineEditModeGameTurn:
-		tellerID := resolveGameStoryTellerID(ctx, layout, input.StoryID, activeInteractive)
-		def = interactiveapp.LoadGameTeller(dataDir, tellerID)
+		def = interactiveapp.LoadGameTeller(dataDir, resolveGameStoryTellerID(ctx, layout, input.StoryID, activeInteractive))
 	case modeltask.InlineEditModeWriting, modeltask.InlineEditModeLore:
-		tellerID := strings.TrimSpace(cfg.IDEStoryTellerID)
-		if tellerID == "" {
-			tellerID = style.DefaultID
-		}
-		def = interactiveapp.LoadWritingTeller(dataDir, tellerID)
+		def = interactiveapp.LoadWritingTeller(dataDir, cmp.Or(strings.TrimSpace(cfg.IDEStoryTellerID), style.DefaultID))
 	}
 	if def.ID == "" {
 		return "", ""
@@ -175,19 +118,10 @@ func resolveInlineEditStyleGuidance(
 	if guidance == "" {
 		return "", ""
 	}
-	name := strings.TrimSpace(def.Name)
-	if name == "" {
-		name = def.ID
-	}
-	return name, guidance
+	return cmp.Or(strings.TrimSpace(def.Name), def.ID), guidance
 }
 
-func resolveGameStoryTellerID(
-	ctx context.Context,
-	layout projectdomain.Layout,
-	storyID string,
-	activeInteractive *interactive.Store,
-) string {
+func resolveGameStoryTellerID(ctx context.Context, layout projectdomain.Layout, storyID string, activeInteractive *interactive.Store) string {
 	storyID = strings.TrimSpace(storyID)
 	if storyID == "" || layout.ContentRoot == "" {
 		return ""
@@ -197,20 +131,13 @@ func resolveGameStoryTellerID(
 		store = interactive.NewStore(layout.ContentRoot)
 		defer func() {
 			if err := store.Close(); err != nil {
-				slog.WarnContext(ctx, "[app/inline-edit] close temporary interactive store failed",
-					"project_id", layout.ProjectID,
-					"error", err,
-				)
+				slog.WarnContext(ctx, "[app/inline-edit] close temporary interactive store failed", "project_id", layout.ProjectID, "error", err)
 			}
 		}()
 	}
 	index, err := store.Index()
 	if err != nil {
-		slog.WarnContext(ctx, "[app/inline-edit] read interactive story index failed",
-			"project_id", layout.ProjectID,
-			"story_id", storyID,
-			"error", err,
-		)
+		slog.WarnContext(ctx, "[app/inline-edit] read interactive story index failed", "project_id", layout.ProjectID, "story_id", storyID, "error", err)
 		return ""
 	}
 	for _, story := range index.Stories {
@@ -232,31 +159,24 @@ func buildTellerStyleGuidance(dataDir string, def teller.Definition) string {
 	if prompt := strings.TrimSpace(def.PromptForTargets("system", "turn_context")); prompt != "" {
 		parts = append(parts, prompt)
 	}
-
 	globalPaths := append([]string(nil), def.StyleRefs...)
 	var legacyContents []string
 	for _, rule := range def.StyleRules {
-		scene := strings.ToLower(strings.TrimSpace(rule.Scene))
-		if scene == "全局" || scene == "global" {
+		if scene := strings.ToLower(strings.TrimSpace(rule.Scene)); scene == "全局" || scene == "global" {
 			globalPaths = append(globalPaths, rule.StyleRefs...)
 			legacyContents = append(legacyContents, rule.StyleContents...)
 		}
 	}
 	if len(globalPaths) > 0 && dataDir != "" {
-		lib := style.NewLibrary(dataDir)
-		seen := map[string]bool{}
+		lib, seen := style.NewLibrary(dataDir), map[string]bool{}
 		for _, refPath := range globalPaths {
-			normalized := style.NormalizeStoragePath(refPath)
-			if normalized == "" || seen[normalized] {
-				continue
-			}
-			seen[normalized] = true
-			doc, err := lib.Read(normalized)
-			if err != nil {
-				continue
-			}
-			if content := strings.TrimSpace(doc.Content); content != "" {
-				parts = append(parts, content)
+			if normalized := style.NormalizeStoragePath(refPath); normalized != "" && !seen[normalized] {
+				seen[normalized] = true
+				if doc, err := lib.Read(normalized); err == nil {
+					if content := strings.TrimSpace(doc.Content); content != "" {
+						parts = append(parts, content)
+					}
+				}
 			}
 		}
 	}
@@ -269,17 +189,14 @@ func buildTellerStyleGuidance(dataDir string, def teller.Definition) string {
 }
 
 func resolveInlineEditLoreItems(ctx context.Context, workspace string, loreIDs []string) []modeltask.InlineEditLoreContext {
-	capped := make([]string, 0, min(len(loreIDs), modeltask.InlineEditMaxLoreItems))
-	seen := map[string]bool{}
+	capped, seen := make([]string, 0, min(len(loreIDs), modeltask.InlineEditMaxLoreItems)), map[string]bool{}
 	for _, raw := range loreIDs {
-		id := strings.TrimSpace(raw)
-		if id == "" || seen[id] {
-			continue
-		}
-		seen[id] = true
-		capped = append(capped, id)
-		if len(capped) >= modeltask.InlineEditMaxLoreItems {
-			break
+		if id := strings.TrimSpace(raw); id != "" && !seen[id] {
+			seen[id] = true
+			capped = append(capped, id)
+			if len(capped) >= modeltask.InlineEditMaxLoreItems {
+				break
+			}
 		}
 	}
 	if len(capped) == 0 {
@@ -295,15 +212,8 @@ func resolveInlineEditLoreItems(ctx context.Context, workspace string, loreIDs [
 		if !item.Enabled {
 			continue
 		}
-		description := strings.TrimSpace(item.BriefDescription)
-		if description == "" {
-			description = strings.TrimSpace(item.Content)
-		}
-		result = append(result, modeltask.InlineEditLoreContext{
-			Name:        item.Name,
-			Type:        item.Type,
-			Description: description,
-		})
+		desc := cmp.Or(strings.TrimSpace(item.BriefDescription), strings.TrimSpace(item.Content))
+		result = append(result, modeltask.InlineEditLoreContext{Name: item.Name, Type: item.Type, Description: desc})
 	}
 	return result
 }

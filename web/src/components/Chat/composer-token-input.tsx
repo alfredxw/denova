@@ -1,27 +1,12 @@
-import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
-import { EditorContent, useEditor } from '@tiptap/react'
-import { Node, mergeAttributes } from '@tiptap/core'
-import StarterKit from '@tiptap/starter-kit'
-import { TextSelection } from '@tiptap/pm/state'
-import type { Editor } from '@tiptap/react'
-import type { Node as ProseMirrorNode } from '@tiptap/pm/model'
+import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type HTMLAttributes, type KeyboardEvent as ReactKeyboardEvent } from 'react'
 import { measureLongestLineWidth, parseCssPixels, resolveCompactTextWidth } from '@/lib/text-input-measurement'
-import { workspaceFileName } from '@/lib/workspace-path'
-import { deleteSafariComposerText } from './composer-text-deletion'
+import { cn } from '@/lib/utils'
 
 type ComposerTokenKind = 'skill' | 'file' | 'lore' | 'style'
 type ComposerTriggerKind = 'slash' | 'reference' | 'style'
 
-export interface ComposerTokenSpec {
-  kind: ComposerTokenKind
-  value: string
-  label?: string
-}
-
-export interface ComposerTrigger {
-  kind: ComposerTriggerKind
-  query: string
-}
+export interface ComposerTokenSpec { kind: ComposerTokenKind; value: string; label?: string }
+export interface ComposerTrigger { kind: ComposerTriggerKind; query: string }
 
 export interface ComposerTokenInputHandle {
   focus: () => void
@@ -37,789 +22,228 @@ export interface ComposerTokenInputHandle {
 }
 
 interface ComposerTokenInputProps {
-  value: string
-  onChange: (value: string, draftText: string) => void
-  onTriggerChange?: (trigger: ComposerTrigger | null) => void
-  onTokenRemove?: (token: ComposerTokenSpec) => void
-  onEditorKeyDown?: (event: KeyboardEvent) => boolean
-  knownSkills?: string[]
-  knownFiles?: string[]
-  knownLore?: Array<{ id: string; label: string }>
-  knownStyleScenes?: string[]
-  externalTokens?: ComposerTokenSpec[]
-  placeholder?: string
-  disabled?: boolean
-  rows?: number
-  minRows?: number
-  maxRows?: number
-  multilineMode?: 'auto' | 'sticky-until-empty' | 'always'
-  inputMode?: string
-  enterKeyHint?: string
-  autoCapitalize?: string
-  className?: string
-  style?: CSSProperties
+  value: string; onChange: (value: string, draftText: string) => void; onTriggerChange?: (trigger: ComposerTrigger | null) => void
+  onTokenRemove?: (token: ComposerTokenSpec) => void; onEditorKeyDown?: (event: KeyboardEvent) => boolean
+  knownSkills?: string[]; knownFiles?: string[]; knownLore?: Array<{ id: string; label: string }>; knownStyleScenes?: string[]
+  externalTokens?: ComposerTokenSpec[]; placeholder?: string; disabled?: boolean; rows?: number; minRows?: number; maxRows?: number
+  multilineMode?: 'auto' | 'sticky-until-empty' | 'always'; inputMode?: HTMLAttributes<HTMLTextAreaElement>['inputMode']
+  enterKeyHint?: HTMLAttributes<HTMLTextAreaElement>['enterKeyHint']; autoCapitalize?: string; className?: string; style?: CSSProperties
 }
 
-type TokenEntry = ComposerTokenSpec & { key: string }
-type ActiveTriggerRange = ComposerTrigger & { from: number; to: number }
+interface TokenMatch extends ComposerTokenSpec { key: string; from: number; to: number }
 
-// Chinese keyboards commonly place `/` and `、` on the same key. Treat both
-// as composer shortcuts while keeping the serialized Skill syntax canonical.
-const slashTriggerPattern = /(^|\s)[/、]([^\s/、]*)$/
-
-const tokenExtension = Node.create({
-  name: 'composerToken',
-  group: 'inline',
-  inline: true,
-  atom: true,
-  selectable: true,
-
-  addAttributes() {
-    return {
-      kind: { default: 'file' },
-      value: { default: '' },
-      label: { default: '' },
-    }
-  },
-
-  parseHTML() {
-    return [{ tag: 'span[data-nova-composer-token]' }]
-  },
-
-  renderHTML({ HTMLAttributes }) {
-    const kind = normalizeTokenKind(HTMLAttributes.kind)
-    const value = String(HTMLAttributes.value || '')
-    const label = String(HTMLAttributes.label || value)
-    return [
-      'span',
-      mergeAttributes(HTMLAttributes, {
-        'data-nova-composer-token': kind,
-        'data-token-value': value,
-        'aria-label': kind === 'file' ? `@${value}` : undefined,
-        class: `nova-composer-token nova-composer-token-${kind}`,
-      }),
-      tokenDisplayText({ kind, value, label }),
-    ]
-  },
-})
-
-const composerExtensions = [
-  StarterKit.configure({
-    blockquote: false,
-    bulletList: false,
-    code: false,
-    codeBlock: false,
-    dropcursor: false,
-    gapcursor: false,
-    heading: false,
-    horizontalRule: false,
-    listItem: false,
-    orderedList: false,
-  }),
-  tokenExtension,
+// Chinese keyboards place `/` and `、` on the same key; treat both as slash shortcuts.
+const TRIGGER_PATTERNS: Array<[ComposerTriggerKind, RegExp]> = [
+  ['slash', /(^|\s)[/、]([^\s/、]*)$/],
+  ['reference', /(^|\s)@([^\s@]*)$/],
+  ['style', /(^|\s)#([^\s#]*)$/],
 ]
 
+const uniqueStrings = (values: string[]) => Array.from(new Set(values.map((v) => v.trim()).filter(Boolean)))
+const sortLongestFirst = (values: string[]) => uniqueStrings(values).sort((a, b) => b.length - a.length)
+const tokenKey = (t: ComposerTokenSpec) => `${t.kind}:${t.value}`
+const tokenPlainText = (t: ComposerTokenSpec) =>
+  t.kind === 'skill' ? `/${t.value}` : t.kind === 'style' ? `#${t.value}` : t.kind === 'lore' ? `@资料:${t.label || t.value}` : `@${t.value}`
+const isBoundaryAt = (text: string, pos: number) => !text[pos] || /\s|[,.;:!?，。！？、；：）)\]}]/.test(text[pos])
+
 export const ComposerTokenInput = forwardRef<ComposerTokenInputHandle, ComposerTokenInputProps>(function ComposerTokenInput({
-  value,
-  onChange,
-  onTriggerChange,
-  onTokenRemove,
-  onEditorKeyDown,
-  knownSkills = [],
-  knownFiles = [],
-  knownLore = [],
-  knownStyleScenes = [],
-  externalTokens = [],
-  placeholder = '',
-  disabled = false,
-  rows = 1,
-  minRows = 1,
-  maxRows = 10,
-  multilineMode = 'auto',
-  inputMode,
-  enterKeyHint,
-  autoCapitalize,
-  className,
-  style,
+  value, onChange, onTriggerChange, onTokenRemove, onEditorKeyDown, knownSkills = [], knownFiles = [], knownLore = [],
+  knownStyleScenes = [], externalTokens = [], placeholder = '', disabled = false, rows = 1, minRows = 1, maxRows = 10,
+  multilineMode = 'auto', inputMode, enterKeyHint, autoCapitalize, className, style,
 }, ref) {
-  const rootRef = useRef<HTMLDivElement | null>(null)
-  const onChangeRef = useRef(onChange)
-  const onTriggerChangeRef = useRef(onTriggerChange)
-  const onTokenRemoveRef = useRef(onTokenRemove)
-  const onEditorKeyDownRef = useRef(onEditorKeyDown)
-  const disabledRef = useRef(disabled)
-  const activeTriggerRef = useRef<ActiveTriggerRange | null>(null)
-  const previousTokenKeysRef = useRef<Set<string>>(new Set())
-  const compactTextWidthRef = useRef(0)
-  const multilineRef = useRef(false)
-  const heightFrameRef = useRef<number | null>(null)
-  const syncHeightRef = useRef<() => void>(() => undefined)
-  const [multiline, setMultiline] = useState(() => multilineMode === 'always')
-  const [empty, setEmpty] = useState(() => value.length === 0)
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null)
+  const latestValueRef = useRef(value)
+  const [multiline, setMultiline] = useState(multilineMode === 'always')
+  const [containerWidth, setContainerWidth] = useState(0)
 
-  const scheduleHeightFrame = useCallback(() => {
-    if (heightFrameRef.current !== null) window.cancelAnimationFrame(heightFrameRef.current)
-    heightFrameRef.current = window.requestAnimationFrame(() => {
-      heightFrameRef.current = null
-      syncHeightRef.current()
-    })
-  }, [])
+  const parseOptions = useMemo(() => {
+    const seenLore = new Set<string>()
+    const lore = [...knownLore, ...externalTokens.filter((t) => t.kind === 'lore').map((t) => ({ id: t.value, label: t.label || t.value }))]
+      .filter((item) => Boolean(item.id && item.label && !seenLore.has(item.id) && seenLore.add(item.id)))
+      .sort((a, b) => b.label.length - a.label.length)
+    return {
+      skills: sortLongestFirst([...knownSkills, ...externalTokens.filter((t) => t.kind === 'skill').map((t) => t.value)]),
+      files: sortLongestFirst([...knownFiles, ...externalTokens.filter((t) => t.kind === 'file').map((t) => t.value)]),
+      lore,
+      styleScenes: sortLongestFirst([...knownStyleScenes, ...externalTokens.filter((t) => t.kind === 'style').map((t) => t.value)]),
+    }
+  }, [externalTokens, knownFiles, knownLore, knownSkills, knownStyleScenes])
 
-  const parseOptions = useMemo<ComposerParseOptions>(() => ({
-    skills: uniqueStrings(knownSkills),
-    files: uniqueStrings(knownFiles),
-    lore: knownLore.filter((item) => item.id && item.label),
-    styleScenes: uniqueStrings(knownStyleScenes),
-  }), [knownFiles, knownLore, knownSkills, knownStyleScenes])
-
-  const editor = useEditor({
-    extensions: composerExtensions,
-    content: textToComposerJSON(value, parseOptions),
-    editable: !disabled,
-    editorProps: {
-      attributes: {
-        role: 'textbox',
-        'aria-multiline': 'true',
-        rows: String(rows),
-        placeholder,
-        inputmode: inputMode || '',
-        enterkeyhint: enterKeyHint || '',
-        autocapitalize: autoCapitalize || '',
-        class: 'nova-composer-token-editor',
-      },
-      handleKeyDown: (_view, event) => {
-        if (onEditorKeyDownRef.current?.(event)) return true
-        if (disabledRef.current) return false
-        return handleDefaultKeyDown(event)
-      },
-    },
-    onUpdate: ({ editor: nextEditor }) => {
-      const nextValue = serializeComposerDoc(nextEditor.state.doc)
-      onChangeRef.current(nextValue, serializeComposerDoc(nextEditor.state.doc, { omitReferences: true }))
-      emitTrigger(nextEditor)
-      syncEmptyAndTokens(nextEditor)
-      scheduleHeightFrame()
-    },
-    onSelectionUpdate: ({ editor: nextEditor }) => {
-      emitTrigger(nextEditor)
-    },
-  })
-
-  useLayoutEffect(() => {
-    onChangeRef.current = onChange
-  }, [onChange])
-
-  useEffect(() => {
-    onTriggerChangeRef.current = onTriggerChange
+  const prevTokensRef = useRef<Map<string, ComposerTokenSpec>>(new Map())
+  const emitTrigger = useCallback((text: string, pos: number) => {
+    const tr = findActiveTrigger(text, pos)
+    onTriggerChange?.(tr ? { kind: tr.kind, query: tr.query } : null)
   }, [onTriggerChange])
 
-  useEffect(() => {
-    onTokenRemoveRef.current = onTokenRemove
-  }, [onTokenRemove])
+  const commitValue = useCallback((next: string, cursor?: number) => {
+    const prevTokens = prevTokensRef.current
+    const nextMatches = findTokenMatches(next, parseOptions)
+    const nextMap = new Map(nextMatches.map((m) => [m.key, { kind: m.kind, value: m.value, label: m.label }] as const))
+    prevTokensRef.current = nextMap
+    if (onTokenRemove) for (const [key, token] of prevTokens) if (!nextMap.has(key)) onTokenRemove({ kind: token.kind, value: token.value })
+    latestValueRef.current = next
+    onChange(next, stripReferenceTokens(next, nextMatches))
+    const el = textareaRef.current
+    if (el && cursor !== undefined) { el.value = next; el.setSelectionRange(cursor, cursor) }
+    emitTrigger(next, cursor ?? el?.selectionStart ?? next.length)
+  }, [emitTrigger, onChange, onTokenRemove, parseOptions])
 
   useEffect(() => {
-    onEditorKeyDownRef.current = onEditorKeyDown
-  }, [onEditorKeyDown])
-
-  useEffect(() => () => {
-    if (heightFrameRef.current !== null) window.cancelAnimationFrame(heightFrameRef.current)
-  }, [])
-
-  useEffect(() => {
-    disabledRef.current = disabled
-    if (!editor || editor.isDestroyed) return
-    editor.setEditable(!disabled)
-    const dom = editor.view.dom
-    dom.setAttribute('aria-disabled', disabled ? 'true' : 'false')
-    if (disabled) dom.setAttribute('contenteditable', 'false')
-  }, [disabled, editor])
-
-  useEffect(() => {
-    if (!editor || editor.isDestroyed) return
-    const dom = editor.view.dom
-    dom.setAttribute('rows', String(rows))
-    dom.setAttribute('placeholder', placeholder)
-    if (inputMode) dom.setAttribute('inputmode', inputMode)
-    else dom.removeAttribute('inputmode')
-    if (enterKeyHint) dom.setAttribute('enterkeyhint', enterKeyHint)
-    else dom.removeAttribute('enterkeyhint')
-    if (autoCapitalize) dom.setAttribute('autocapitalize', autoCapitalize)
-    else dom.removeAttribute('autocapitalize')
-  }, [autoCapitalize, editor, enterKeyHint, inputMode, placeholder, rows])
-
-  // Apply the committed value before another input can reach the editor. A
-  // delayed passive effect can otherwise overwrite a newly entered draft.
-  useLayoutEffect(() => {
-    if (!editor || editor.isDestroyed) return
-    const current = serializeComposerDoc(editor.state.doc)
-    if (current === value) {
-      setEmpty(value.length === 0)
-      scheduleHeightFrame()
-      return
-    }
-    if (value === '') {
-      editor.commands.clearContent(false)
-    } else {
-      editor.commands.setContent(textToComposerJSON(value, parseOptions), { emitUpdate: false })
-    }
-    previousTokenKeysRef.current = new Set(collectTokenEntries(editor.state.doc).map((token) => token.key))
-    emitTrigger(editor)
-    syncEmptyAndTokens(editor, false)
-    scheduleHeightFrame()
-  }, [editor, parseOptions, scheduleHeightFrame, value])
-
-  useEffect(() => {
-    if (!editor || externalTokens.length === 0) return
-    ensureTokens(editor, externalTokens)
-    scheduleHeightFrame()
-  }, [editor, externalTokens, scheduleHeightFrame])
-
-  useEffect(() => {
-    scheduleHeightFrame()
-  }, [editor, maxRows, minRows, multilineMode, scheduleHeightFrame, value])
-
-  useEffect(() => {
-    if (!editor) return
-    previousTokenKeysRef.current = new Set(collectTokenEntries(editor.state.doc).map((token) => token.key))
-    syncEmptyAndTokens(editor, false)
-    scheduleHeightFrame()
-  }, [editor, scheduleHeightFrame])
-
-  useImperativeHandle(ref, () => ({
-    focus: () => editor?.commands.focus(),
-    select: () => {
-      if (!editor) return
-      editor.commands.focus()
-      editor.commands.setTextSelection({ from: 1, to: editor.state.doc.content.size })
-    },
-    setSelectionRange: (start, end) => {
-      if (!editor) return
-      const from = textOffsetToDocPosition(editor.state.doc, start)
-      const to = textOffsetToDocPosition(editor.state.doc, end)
-      editor.view.dispatch(editor.state.tr.setSelection(TextSelection.create(editor.state.doc, from, to)))
-      editor.commands.focus()
-    },
-    replaceActiveTriggerText: (text) => {
-      if (!editor) return
-      replaceActiveTrigger(editor, text)
-    },
-    replaceActiveTriggerWithToken: (token) => {
-      if (!editor) return
-      replaceActiveTrigger(editor, tokenToInsertContent(token))
-    },
-    ensureTokens: (tokens) => {
-      if (!editor) return
-      ensureTokens(editor, tokens)
-    },
-    deleteToLineStart: () => {
-      if (!editor) return
-      const { from } = selectionTextOffsets(editor)
-      const text = serializeComposerDoc(editor.state.doc)
-      const lineStart = text.lastIndexOf('\n', Math.max(0, from - 1)) + 1
-      replaceTextRange(editor, lineStart, from, '')
-    },
-    deleteCurrentLine: () => {
-      if (!editor) return
-      const { from } = selectionTextOffsets(editor)
-      const text = serializeComposerDoc(editor.state.doc)
-      const lineStart = text.lastIndexOf('\n', Math.max(0, from - 1)) + 1
-      let lineEnd = text.indexOf('\n', from)
-      if (lineEnd === -1) lineEnd = text.length
-      else lineEnd += 1
-      replaceTextRange(editor, lineStart, lineEnd, '')
-    },
-    selectCurrentWord: () => {
-      if (!editor) return
-      const text = serializeComposerDoc(editor.state.doc)
-      const { from } = selectionTextOffsets(editor)
-      const wordBoundary = /[\s,.:;!?'\"(){}[\]@#$%^&*+=<>/\\|~`\-]/
-      let start = from
-      while (start > 0 && !wordBoundary.test(text[start - 1])) start--
-      let end = from
-      while (end < text.length && !wordBoundary.test(text[end])) end++
-      const docFrom = textOffsetToDocPosition(editor.state.doc, start)
-      const docTo = textOffsetToDocPosition(editor.state.doc, end)
-      editor.view.dispatch(editor.state.tr.setSelection(TextSelection.create(editor.state.doc, docFrom, docTo)))
-      editor.commands.focus()
-    },
-    getValue: () => editor ? serializeComposerDoc(editor.state.doc) : value,
-  }), [editor, parseOptions, value])
+    latestValueRef.current = value
+    prevTokensRef.current = new Map(findTokenMatches(value, parseOptions).map((m) => [m.key, { kind: m.kind, value: m.value, label: m.label }] as const))
+  }, [parseOptions, value])
 
   const syncHeight = useCallback(() => {
-    const element = rootRef.current
-    if (!element) return
-    const computed = window.getComputedStyle(element)
-    const lineHeight = parseCssPixels(computed.lineHeight) || 20
-    const paddingTop = parseCssPixels(computed.paddingTop)
-    const paddingBottom = parseCssPixels(computed.paddingBottom)
-    const borderTop = parseCssPixels(computed.borderTopWidth)
-    const borderBottom = parseCssPixels(computed.borderBottomWidth)
-    const minHeight = parseCssPixels(computed.minHeight)
-    const verticalChrome = paddingTop + paddingBottom + borderTop + borderBottom
-    const minRowCount = Math.max(1, minRows)
-    const maxRowCount = Math.max(minRowCount, maxRows)
-    const oneRowHeight = Math.ceil(Math.max(lineHeight + verticalChrome, minHeight))
-    const minRowsHeight = Math.ceil(Math.max(minRowCount * lineHeight + verticalChrome, minHeight))
-    const cappedHeight = Math.ceil(maxRowCount * lineHeight + verticalChrome)
-    const previousScrollTop = element.scrollTop
-    const compactTextWidth = resolveCompactTextWidth(element, computed)
-    if (!multilineRef.current || compactTextWidthRef.current <= 0) {
-      compactTextWidthRef.current = compactTextWidth
-    }
-    const textWidthLimit = compactTextWidthRef.current || compactTextWidth
-    const text = editor ? serializeComposerDoc(editor.state.doc) : value
+    const el = textareaRef.current
+    if (!el) return
+    const computed = window.getComputedStyle(el)
+    const lineHeight = parseCssPixels(computed.lineHeight) || 24
+    const padY = parseCssPixels(computed.paddingTop) + parseCssPixels(computed.paddingBottom)
+    const minH = Math.max(1, minRows) * lineHeight + padY
+    const maxH = Math.max(minRows, maxRows) * lineHeight + padY
+    el.style.height = 'auto'
+    el.style.height = `${Math.min(Math.max(el.scrollHeight, minH), maxH)}px`
+    el.style.overflowY = el.scrollHeight > maxH ? 'auto' : 'hidden'
+    if (multilineMode === 'always') { setMultiline(true); return }
+    const text = latestValueRef.current
+    if (!text) { setMultiline(false); return }
+    if (text.includes('\n')) { setMultiline(true); return }
+    const availableWidth = resolveCompactTextWidth(el, computed)
+    const wraps = availableWidth > 0 && measureLongestLineWidth(text, computed) > availableWidth
+    setMultiline((cur) => wraps || (multilineMode === 'sticky-until-empty' ? cur : false))
+  }, [maxRows, minRows, multilineMode])
 
-    element.style.height = 'auto'
-    const hasValue = text.length > 0
-    const measuredHeight = hasValue ? element.scrollHeight : minRowsHeight
-    const nextHeight = Math.max(minRowsHeight, Math.min(measuredHeight, cappedHeight))
-    const overflows = hasValue && measuredHeight > cappedHeight
-    const wrappedByHeight = measuredHeight > oneRowHeight
-    const wrappedByWidth = textWidthLimit > 0 && measureLongestLineWidth(text, computed) > textWidthLimit
-    const wrapped = hasValue && (wrappedByHeight || wrappedByWidth)
+  useLayoutEffect(syncHeight, [containerWidth, syncHeight, value])
+  useEffect(() => {
+    const el = textareaRef.current
+    if (!el || typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver((entries) => { const w = Math.round(entries[0]?.contentRect.width || 0); setContainerWidth((p) => (p === w ? p : w)) })
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [])
 
-    element.style.height = `${nextHeight}px`
-    element.style.overflowY = overflows ? 'auto' : 'hidden'
-    if (overflows) element.scrollTop = previousScrollTop
+  const applyRangeEdit = useCallback((from: number, to: number, insertion: string) => {
+    const cur = latestValueRef.current
+    const start = Math.max(0, Math.min(from, cur.length))
+    const end = Math.max(start, Math.min(to, cur.length))
+    commitValue(`${cur.slice(0, start)}${insertion}${cur.slice(end)}`, start + insertion.length)
+  }, [commitValue])
 
-    const nextMultiline = multilineMode === 'always'
-      ? true
-      : hasValue && (multilineMode === 'sticky-until-empty' && multilineRef.current ? true : wrapped)
-    multilineRef.current = nextMultiline
-    setMultiline((current) => current === nextMultiline ? current : nextMultiline)
-  }, [editor, maxRows, minRows, multilineMode, value])
-  syncHeightRef.current = syncHeight
+  const replaceActive = useCallback((insertion: string) => {
+    const cur = latestValueRef.current
+    const el = textareaRef.current
+    const pos = el && document.activeElement === el ? el.selectionStart : cur.length
+    const tr = findActiveTrigger(cur, pos)
+    applyRangeEdit(tr ? tr.from : pos, tr ? tr.to : pos, insertion)
+  }, [applyRangeEdit])
 
-  function handleDefaultKeyDown(event: KeyboardEvent): boolean {
-    if (event.key === 'Backspace' && deleteAdjacentToken(editor, 'before')) return true
-    if (event.key === 'Delete' && deleteAdjacentToken(editor, 'after')) return true
-    return editor ? deleteSafariComposerText(editor.view, event) : false
-  }
+  useImperativeHandle(ref, () => ({
+    focus: () => textareaRef.current?.focus(),
+    select: () => { textareaRef.current?.focus(); textareaRef.current?.select() },
+    setSelectionRange: (start, end) => {
+      const el = textareaRef.current
+      if (!el) return
+      el.setSelectionRange(start, end)
+      if (start === end) emitTrigger(latestValueRef.current, start)
+      else onTriggerChange?.(null)
+    },
+    replaceActiveTriggerText: (text) => replaceActive(text),
+    replaceActiveTriggerWithToken: (token) => { replaceActive(`${tokenPlainText(token)} `); textareaRef.current?.focus() },
+    ensureTokens: (tokens) => {
+      const cur = latestValueRef.current
+      const existing = new Set(findTokenMatches(cur, parseOptions).map((m) => m.key))
+      const missing = tokens.filter((t) => t.value.trim() && !existing.has(tokenKey(t)))
+      if (!missing.length) return
+      const suffix = missing.map((t) => `${tokenPlainText(t)} `).join('')
+      const sep = cur && !/\s$/.test(cur) ? ' ' : ''
+      commitValue(`${cur}${sep}${suffix}`, cur.length + sep.length + suffix.length)
+      textareaRef.current?.focus()
+    },
+    deleteToLineStart: () => {
+      const el = textareaRef.current
+      if (!el) return
+      applyRangeEdit(latestValueRef.current.lastIndexOf('\n', el.selectionStart - 1) + 1, el.selectionStart, '')
+    },
+    deleteCurrentLine: () => {
+      const el = textareaRef.current
+      if (!el) return
+      const cur = latestValueRef.current, pos = el.selectionStart
+      const nextNl = cur.indexOf('\n', pos)
+      applyRangeEdit(cur.lastIndexOf('\n', pos - 1) + 1, nextNl < 0 ? cur.length : nextNl + 1, '')
+    },
+    selectCurrentWord: () => {
+      const el = textareaRef.current
+      if (!el) return
+      const cur = latestValueRef.current
+      let start = el.selectionStart, end = el.selectionStart
+      while (start > 0 && !/\s/.test(cur[start - 1])) start -= 1
+      while (end < cur.length && !/\s/.test(cur[end])) end += 1
+      el.setSelectionRange(start, end)
+    },
+    getValue: () => latestValueRef.current,
+  }), [applyRangeEdit, commitValue, emitTrigger, onTriggerChange, parseOptions, replaceActive])
 
-  function emitTrigger(target: Editor) {
-    const trigger = findActiveTrigger(target) || findTrailingTrigger(serializeComposerDoc(target.state.doc))
-    activeTriggerRef.current = trigger
-    onTriggerChangeRef.current?.(trigger ? { kind: trigger.kind, query: trigger.query } : null)
-  }
-
-  function syncEmptyAndTokens(target: Editor, notifyRemoved = true) {
-    const text = serializeComposerDoc(target.state.doc)
-    setEmpty(text.length === 0)
-    const tokens = collectTokenEntries(target.state.doc)
-    const nextKeys = new Set(tokens.map((token) => token.key))
-    if (notifyRemoved) {
-      for (const previousKey of previousTokenKeysRef.current) {
-        if (nextKeys.has(previousKey)) continue
-        const removed = parseTokenKey(previousKey)
-        if (removed) onTokenRemoveRef.current?.(removed)
+  const handleKeyDown = (e: ReactKeyboardEvent<HTMLTextAreaElement>) => {
+    const native = e.nativeEvent
+    if (onEditorKeyDown?.(native)) return
+    if ((e.key === 'Backspace' || e.key === 'Delete') && !native.isComposing && native.keyCode !== 229 && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey) {
+      const el = e.currentTarget
+      if (el.selectionStart === el.selectionEnd) {
+        const pos = el.selectionStart
+        const target = findTokenMatches(latestValueRef.current, parseOptions).find((m) => (e.key === 'Backspace' ? m.to === pos : m.from === pos))
+        if (target) { e.preventDefault(); applyRangeEdit(target.from, target.to, '') }
       }
     }
-    previousTokenKeysRef.current = nextKeys
-  }
-
-  function replaceActiveTrigger(target: Editor, content: string | Array<Record<string, unknown>>) {
-    const active = activeTriggerRef.current
-    if (!active) {
-      target.chain().focus().insertContent(content).run()
-      return
-    }
-    const from = textOffsetToDocPosition(target.state.doc, active.from)
-    const to = textOffsetToDocPosition(target.state.doc, active.to)
-    target
-      .chain()
-      .focus()
-      .deleteRange({ from, to })
-      .insertContent(content)
-      .run()
-  }
-
-  function replaceTextRange(target: Editor, fromOffset: number, toOffset: number, replacement: string) {
-    const from = textOffsetToDocPosition(target.state.doc, fromOffset)
-    const to = textOffsetToDocPosition(target.state.doc, toOffset)
-    if (!replacement) {
-      target.chain().focus().deleteRange({ from, to }).run()
-      return
-    }
-    target
-      .chain()
-      .focus()
-      .deleteRange({ from, to })
-      .insertContent(replacement)
-      .run()
-  }
-
-  function ensureTokens(target: Editor, tokens: ComposerTokenSpec[]) {
-    const existing = new Set(collectTokenEntries(target.state.doc).map((token) => token.key))
-    const missing = tokens
-      .filter((token) => token.value.trim())
-      .filter((token) => !existing.has(tokenKey(token)))
-    if (missing.length === 0) return
-    const content = missing.flatMap((token) => tokenToInsertContent(token))
-    target.chain().focus().insertContent(content).run()
   }
 
   return (
-    <EditorContent
-      ref={rootRef}
-      editor={editor}
-      style={style}
-      data-nova-multiline={multiline ? 'true' : undefined}
-      data-empty={empty ? 'true' : undefined}
-      data-disabled={disabled ? 'true' : undefined}
-      data-placeholder={placeholder}
-      className={className}
+    <textarea
+      ref={textareaRef} value={value} disabled={disabled} rows={rows} placeholder={placeholder}
+      inputMode={inputMode} enterKeyHint={enterKeyHint} autoCapitalize={autoCapitalize} style={style}
+      data-nova-multiline={multiline ? 'true' : undefined} data-empty={value.length === 0 ? 'true' : undefined} data-disabled={disabled ? 'true' : undefined}
+      className={cn('w-full bg-transparent outline-none', className)}
+      onChange={(e) => commitValue(e.target.value, e.target.selectionStart)}
+      onSelect={(e) => { const el = e.currentTarget; if (el.selectionStart === el.selectionEnd) emitTrigger(latestValueRef.current, el.selectionStart); else onTriggerChange?.(null) }}
+      onKeyDown={handleKeyDown}
     />
   )
 })
 
-interface ComposerParseOptions {
-  skills: string[]
-  files: string[]
-  lore: Array<{ id: string; label: string }>
-  styleScenes: string[]
-}
-
-function serializeComposerDoc(doc: ProseMirrorNode, options?: { omitReferences: boolean }): string {
-  const blocks: string[] = []
-  doc.forEach((block) => {
-    let text = ''
-    block.forEach((child) => {
-      if (options?.omitReferences && child.type.name === 'composerToken' && child.attrs.kind !== 'skill') return
-      text += serializeInlineNode(child)
-    })
-    blocks.push(text)
-  })
-  return blocks.join('\n')
-}
-
-export function textToComposerJSON(text: string, options: ComposerParseOptions = { skills: [], files: [], lore: [], styleScenes: [] }) {
-  const lines = text.split(/\r\n|\r|\n/)
-  return {
-    type: 'doc',
-    content: lines.map((line) => ({
-      type: 'paragraph',
-      content: tokenizeLine(line, options),
-    })),
-  }
-}
-
-function tokenizeLine(line: string, options: ComposerParseOptions) {
-  const content: Array<Record<string, unknown>> = []
-  let index = 0
-  let pending = ''
-  const sortedSkills = sortLongestFirst(options.skills)
-  const sortedFiles = sortLongestFirst(options.files)
-  const sortedLore = [...options.lore].sort((a, b) => b.label.length - a.label.length)
-  const sortedStyles = sortLongestFirst(options.styleScenes)
-
-  const flush = () => {
-    if (!pending) return
-    content.push({ type: 'text', text: pending })
-    pending = ''
-  }
-
-  while (index < line.length) {
-    const skill = matchKnownToken(line, index, '/', sortedSkills)
-    if (skill) {
-      flush()
-      content.push(tokenNode({ kind: 'skill', value: skill, label: skill }))
-      index += skill.length + 1
-      continue
+function findTokenMatches(text: string, opts: { skills: string[]; files: string[]; lore: Array<{ id: string; label: string }>; styleScenes: string[] }): TokenMatch[] {
+  const matches: TokenMatch[] = []
+  const matchPrefix = (idx: number, prefix: string, vals: string[]) => vals.find((v) => text.startsWith(`${prefix}${v}`, idx) && isBoundaryAt(text, idx + prefix.length + v.length)) || ''
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]
+    if ((ch !== '/' && ch !== '@' && ch !== '#') || (i > 0 && !/\s/.test(text[i - 1]))) continue
+    if (ch === '/') {
+      const v = matchPrefix(i, '/', opts.skills)
+      if (v) { matches.push({ kind: 'skill', value: v, label: v, key: `skill:${v}`, from: i, to: i + 1 + v.length }); i += v.length }
+    } else if (ch === '@') {
+      const lore = text.startsWith('@资料:', i) ? opts.lore.find((l) => text.startsWith(`@资料:${l.label}`, i) && isBoundaryAt(text, i + 4 + l.label.length)) : undefined
+      if (lore) { matches.push({ kind: 'lore', value: lore.id, label: lore.label, key: `lore:${lore.id}`, from: i, to: i + 4 + lore.label.length }); i += 3 + lore.label.length; continue }
+      const v = matchPrefix(i, '@', opts.files)
+      if (v) { matches.push({ kind: 'file', value: v, label: v, key: `file:${v}`, from: i, to: i + 1 + v.length }); i += v.length }
+    } else {
+      const v = matchPrefix(i, '#', opts.styleScenes)
+      if (v) { matches.push({ kind: 'style', value: v, label: v, key: `style:${v}`, from: i, to: i + 1 + v.length }); i += v.length }
     }
-    const file = matchKnownToken(line, index, '@', sortedFiles)
-    if (file) {
-      flush()
-      content.push(tokenNode({ kind: 'file', value: file, label: workspaceFileName(file) }))
-      index += file.length + 1
-      continue
-    }
-    const lore = matchKnownLore(line, index, sortedLore)
-    if (lore) {
-      flush()
-      content.push(tokenNode({ kind: 'lore', value: lore.id, label: lore.label }))
-      index += lore.label.length + '@资料:'.length
-      continue
-    }
-    const style = matchKnownToken(line, index, '#', sortedStyles)
-    if (style) {
-      flush()
-      content.push(tokenNode({ kind: 'style', value: style, label: style }))
-      index += style.length + 1
-      continue
-    }
-    pending += line[index]
-    index += 1
   }
-  flush()
-  return content
+  return matches
 }
 
-function matchKnownToken(line: string, index: number, prefix: '/' | '@' | '#', values: string[]) {
-  if (line[index] !== prefix) return ''
-  for (const value of values) {
-    if (!line.startsWith(`${prefix}${value}`, index)) continue
-    const before = index === 0 ? '' : line[index - 1]
-    const after = line[index + value.length + 1] || ''
-    if (before && !/\s/.test(before)) continue
-    if (after && !isTokenBoundary(after)) continue
-    return value
-  }
-  return ''
+function stripReferenceTokens(text: string, matches: TokenMatch[]): string {
+  const toStrip = matches.filter((m) => m.kind !== 'skill')
+  if (!toStrip.length) return text
+  let out = '', cursor = 0
+  for (const m of toStrip) { out += text.slice(cursor, m.from); cursor = m.to }
+  return out + text.slice(cursor)
 }
 
-function matchKnownLore(line: string, index: number, loreItems: Array<{ id: string; label: string }>) {
-  const prefix = '@资料:'
-  if (!line.startsWith(prefix, index)) return null
-  for (const item of loreItems) {
-    if (!line.startsWith(`${prefix}${item.label}`, index)) continue
-    const before = index === 0 ? '' : line[index - 1]
-    const after = line[index + prefix.length + item.label.length] || ''
-    if (before && !/\s/.test(before)) continue
-    if (after && !isTokenBoundary(after)) continue
-    return item
+function findActiveTrigger(text: string, cursor: number): (ComposerTrigger & { from: number; to: number }) | null {
+  const before = text.slice(0, Math.max(0, Math.min(cursor, text.length)))
+  for (const [kind, pattern] of TRIGGER_PATTERNS) {
+    const m = pattern.exec(before)
+    if (m) return { kind, query: m[2] || '', from: before.length - m[0].length + (m[1]?.length || 0), to: before.length }
   }
   return null
-}
-
-function isTokenBoundary(value: string) {
-  return /\s|[,.;:!?，。！？、；：）)\]}]/.test(value)
-}
-
-function serializeInlineNode(node: ProseMirrorNode): string {
-  if (node.type.name === 'text') return node.text || ''
-  if (node.type.name === 'hardBreak') return '\n'
-  if (node.type.name === 'composerToken') {
-    return tokenPlainText({
-      kind: normalizeTokenKind(node.attrs.kind),
-      value: String(node.attrs.value || ''),
-      label: String(node.attrs.label || node.attrs.value || ''),
-    })
-  }
-  return node.textContent || ''
-}
-
-function tokenNode(token: ComposerTokenSpec) {
-  return {
-    type: 'composerToken',
-    attrs: {
-      kind: token.kind,
-      value: token.value,
-      label: token.label || token.value,
-    },
-  }
-}
-
-function tokenToInsertContent(token: ComposerTokenSpec) {
-  return [
-    tokenNode(token),
-    { type: 'text', text: ' ' },
-  ]
-}
-
-function tokenPlainText(token: ComposerTokenSpec) {
-  const label = token.label || token.value
-  if (token.kind === 'skill') return `/${token.value}`
-  if (token.kind === 'style') return `#${token.value}`
-  if (token.kind === 'lore') return `@资料:${label}`
-  return `@${token.value}`
-}
-
-function tokenDisplayText(token: ComposerTokenSpec) {
-  if (token.kind === 'file') return `@${workspaceFileName(token.label || token.value)}`
-  return tokenPlainText(token)
-}
-
-function normalizeTokenKind(kind: unknown): ComposerTokenKind {
-  return kind === 'skill' || kind === 'lore' || kind === 'style' ? kind : 'file'
-}
-
-function collectTokenEntries(doc: ProseMirrorNode): TokenEntry[] {
-  const tokens: TokenEntry[] = []
-  doc.descendants((node) => {
-    if (node.type.name !== 'composerToken') return true
-    const token = {
-      kind: normalizeTokenKind(node.attrs.kind),
-      value: String(node.attrs.value || ''),
-      label: String(node.attrs.label || node.attrs.value || ''),
-    }
-    tokens.push({ ...token, key: tokenKey(token) })
-    return false
-  })
-  return tokens
-}
-
-function tokenKey(token: ComposerTokenSpec) {
-  return `${token.kind}:${token.value}`
-}
-
-function parseTokenKey(key: string): ComposerTokenSpec | null {
-  const index = key.indexOf(':')
-  if (index <= 0) return null
-  const kind = normalizeTokenKind(key.slice(0, index))
-  const value = key.slice(index + 1)
-  if (!value) return null
-  return { kind, value }
-}
-
-function findActiveTrigger(editor: Editor): ActiveTriggerRange | null {
-  const selection = editor.state.selection
-  if (!selection.empty) return null
-  const serialized = serializeComposerDoc(editor.state.doc)
-  const cursor = docPositionToTextOffset(editor.state.doc, selection.from)
-  const before = serialized.slice(0, cursor)
-  const matches: Array<{ kind: ComposerTriggerKind; match: RegExpExecArray | null }> = [
-    { kind: 'slash', match: slashTriggerPattern.exec(before) },
-    { kind: 'reference', match: /(^|\s)@([^\s@]*)$/.exec(before) },
-    { kind: 'style', match: /(^|\s)#([^\s#]*)$/.exec(before) },
-  ]
-  for (const item of matches) {
-    const match = item.match
-    if (!match) continue
-    const prefixLength = match[1]?.length || 0
-    const from = cursor - match[0].length + prefixLength
-    return {
-      kind: item.kind,
-      query: match[2] || '',
-      from,
-      to: cursor,
-    }
-  }
-  return null
-}
-
-function findTrailingTrigger(text: string): ActiveTriggerRange | null {
-  const matches: Array<{ kind: ComposerTriggerKind; match: RegExpExecArray | null }> = [
-    { kind: 'slash', match: slashTriggerPattern.exec(text) },
-    { kind: 'reference', match: /(^|\s)@([^\s@]*)$/.exec(text) },
-    { kind: 'style', match: /(^|\s)#([^\s#]*)$/.exec(text) },
-  ]
-  for (const item of matches) {
-    const match = item.match
-    if (!match) continue
-    const prefixLength = match[1]?.length || 0
-    const to = text.length
-    const from = to - match[0].length + prefixLength
-    return {
-      kind: item.kind,
-      query: match[2] || '',
-      from,
-      to,
-    }
-  }
-  return null
-}
-
-function selectionTextOffsets(editor: Editor) {
-  return {
-    from: docPositionToTextOffset(editor.state.doc, editor.state.selection.from),
-    to: docPositionToTextOffset(editor.state.doc, editor.state.selection.to),
-  }
-}
-
-function docPositionToTextOffset(doc: ProseMirrorNode, position: number): number {
-  let textOffset = 0
-  let resolved = 0
-  let found = false
-
-  doc.forEach((block, blockOffset, blockIndex) => {
-    if (found) return
-    if (blockIndex > 0) textOffset += 1
-    const blockStart = blockOffset + 1
-    if (position <= blockStart) {
-      resolved = textOffset
-      found = true
-      return
-    }
-    block.forEach((child, childOffset) => {
-      if (found) return
-      const childStart = blockStart + childOffset
-      const childEnd = childStart + child.nodeSize
-      const serialized = serializeInlineNode(child)
-      if (position <= childStart) {
-        resolved = textOffset
-        found = true
-        return
-      }
-      if (position < childEnd) {
-        if (child.type.name === 'text') {
-          resolved = textOffset + Math.max(0, position - childStart)
-        } else {
-          resolved = position <= childStart ? textOffset : textOffset + serialized.length
-        }
-        found = true
-        return
-      }
-      textOffset += serialized.length
-    })
-    if (!found && position <= blockStart + block.content.size + 1) {
-      resolved = textOffset
-      found = true
-    }
-  })
-
-  return found ? resolved : serializeComposerDoc(doc).length
-}
-
-function textOffsetToDocPosition(doc: ProseMirrorNode, targetOffset: number): number {
-  const target = Math.max(0, targetOffset)
-  let textOffset = 0
-  let resolved = 1
-  let found = false
-
-  doc.forEach((block, blockOffset, blockIndex) => {
-    if (found) return
-    if (blockIndex > 0) {
-      if (target <= textOffset) {
-        resolved = blockOffset
-        found = true
-        return
-      }
-      textOffset += 1
-    }
-    const blockStart = blockOffset + 1
-    resolved = blockStart
-    block.forEach((child, childOffset) => {
-      if (found) return
-      const childStart = blockStart + childOffset
-      const serialized = serializeInlineNode(child)
-      const childEndOffset = textOffset + serialized.length
-      if (target <= childEndOffset) {
-        if (child.type.name === 'text') {
-          resolved = childStart + Math.max(0, target - textOffset)
-        } else {
-          resolved = target <= textOffset ? childStart : childStart + child.nodeSize
-        }
-        found = true
-        return
-      }
-      textOffset = childEndOffset
-      resolved = childStart + child.nodeSize
-    })
-    if (!found && target <= textOffset) {
-      found = true
-    }
-  })
-
-  return Math.max(1, Math.min(resolved, doc.content.size))
-}
-
-function deleteAdjacentToken(editor: Editor | null, direction: 'before' | 'after') {
-  if (!editor) return false
-  const { selection } = editor.state
-  if (!selection.empty) return false
-  const $pos = selection.$from
-  const node = direction === 'before' ? $pos.nodeBefore : $pos.nodeAfter
-  if (!node || node.type.name !== 'composerToken') return false
-  const from = direction === 'before' ? selection.from - node.nodeSize : selection.from
-  const to = direction === 'before' ? selection.from : selection.from + node.nodeSize
-  editor.commands.deleteRange({ from, to })
-  return true
-}
-
-function sortLongestFirst(values: string[]) {
-  return uniqueStrings(values).sort((a, b) => b.length - a.length)
-}
-
-function uniqueStrings(values: string[]) {
-  return Array.from(new Set(values.map((value) => value.trim()).filter(Boolean)))
 }

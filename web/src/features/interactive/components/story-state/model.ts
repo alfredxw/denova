@@ -1,353 +1,324 @@
+import { isRecord, uniqueStrings } from '../../story-helpers'
 import type { ActorStateField, ActorStateSchemaSnapshot, ActorTraitInstance, Snapshot, StateOp, TurnEvent } from '../../types'
-import type { ClassifiedStateChange } from './changes'
-import { mergeFieldChanges } from './changes'
-import { resolveStateFieldLayout, type StateFieldRenderer } from './field-layout'
 
 export type ActorStateEntry = [string, Record<string, unknown>]
+export type StateFieldRenderer = 'stat' | 'inline' | 'block' | 'list' | 'object'
+export type StateChangeTone = 'positive' | 'negative' | 'neutral'
+export type StateChangeKind = 'delta' | 'added' | 'removed' | 'updated' | 'cleared' | 'archived' | 'restored'
 
-export interface ActorArchiveEntry {
-  actorId: string
-  name: string
-  templateId: string
-  reason: string
-  sourceTurnId: string
-}
+export interface ActorArchiveEntry { actorId: string; name: string; templateId: string; reason: string; sourceTurnId: string }
+export interface StoryStateChange { id: string; actorId?: string; path: string; op: string; value?: unknown; reason?: string }
+export interface ClassifiedStateChange { kind: StateChangeKind; delta: number | null; text: string; reason?: string; tone: StateChangeTone }
+export interface StoryStateModel { actors: ActorStateEntry[]; archivedActors: ActorArchiveEntry[]; worldFacts: Array<[string, unknown]>; changes: StoryStateChange[]; hasState: boolean }
+export interface LedgerFieldEntry { id: string; label: string; field?: ActorStateField; value: unknown }
+export interface LedgerFieldItem extends LedgerFieldEntry { renderer: StateFieldRenderer; capacity?: number; change: ClassifiedStateChange | null }
+export interface LedgerFieldGroup { key: string; custom: boolean; fields: LedgerFieldItem[] }
 
-export interface StoryStateChange {
-  id: string
-  actorId?: string
-  path: string
-  op: string
-  value?: unknown
-  reason?: string
-}
+export const STORY_STATE_LAYOUT_STORAGE_KEY = 'nova.interactive.storyStateLayout.v1'
+export interface StoryStateLayoutGroup { key: string; field_ids: string[] }
+export interface StoryStateTemplateLayout { groups: StoryStateLayoutGroup[] }
+export type StoryStateLayouts = Record<string, StoryStateTemplateLayout>
 
-export interface StoryStateModel {
-  actors: ActorStateEntry[]
-  archivedActors: ActorArchiveEntry[]
-  worldFacts: Array<[string, unknown]>
-  changes: StoryStateChange[]
-  hasState: boolean
-}
+const LONG_TEXT_THRESHOLD = 24
+const BUILTIN_GROUP_PRIORITY: Record<string, number> = { overview: 0, holdings: 1, details: 3 }
+const str = (v: unknown) => (typeof v === 'string' ? v : '')
 
 export function buildStoryStateModel(snapshot: Snapshot | null): StoryStateModel {
-  const stateFacts = snapshot
-    ? Object.entries(snapshot.state).filter(([, value]) => value !== undefined && value !== null)
-    : []
-  const { actors, archivedActors, worldFacts } = splitStoryStateFacts(stateFacts)
-  return {
-    actors,
-    archivedActors,
-    worldFacts,
-    changes: stateChanges(snapshot?.current_turn?.state_delta),
-    hasState: actors.length > 0 || archivedActors.length > 0 || worldFacts.length > 0,
-  }
-}
-
-export function splitStoryStateFacts(stateFacts: Array<[string, unknown]>) {
-  const stateObjects = actorEntries(stateFacts)
-  const archivedActors = actorArchiveEntries(stateFacts, stateObjects)
-  const archivedIds = new Set(archivedActors.map((entry) => entry.actorId))
-  const activeStateObjects = stateObjects.filter(([actorId]) => !archivedIds.has(actorId))
-  const actors = activeStateObjects.filter(([actorId, actor]) => isActorLike(actorId, actor))
-  const otherFacts = stateFacts.filter(([key]) => key !== 'actors' && key !== 'actor_archives')
+  const facts = snapshot ? Object.entries(snapshot.state).filter(([, v]) => v !== undefined && v !== null) : []
+  const stateObjects = actorEntries(facts)
+  const archivedActors = actorArchiveEntries(facts, stateObjects)
+  const archivedIds = new Set(archivedActors.map((e) => e.actorId))
+  const active = stateObjects.filter(([id]) => !archivedIds.has(id))
+  const actors = active.filter(([id, a]) => isActorLike(id, a))
   const worldFacts = ([
-    ...otherFacts,
-    ...activeStateObjects
-      .filter(([actorId, actor]) => !isActorLike(actorId, actor))
-      .map(([actorId, actor]): [string, unknown] => [actorName(actorId, actor), stateObjectValue(actor)]),
-  ] satisfies Array<[string, unknown]>)
-    .map(([key, value]): [string, unknown] => [key, compactStateValue(value)])
-    .filter(([, value]) => value !== undefined)
-  return { actors, archivedActors, worldFacts, stateObjects, otherFacts }
+    ...facts.filter(([k]) => k !== 'actors' && k !== 'actor_archives'),
+    ...active.filter(([id, a]) => !isActorLike(id, a)).map(([id, a]): [string, unknown] => [actorName(id, a), stateObjectValue(a)]),
+  ] satisfies Array<[string, unknown]>).map(([k, v]): [string, unknown] => [k, compactStateValue(v)]).filter(([, v]) => v !== undefined)
+  return { actors, archivedActors, worldFacts, changes: stateChanges(snapshot?.current_turn?.state_delta), hasState: actors.length > 0 || archivedActors.length > 0 || worldFacts.length > 0 }
 }
 
 export function actorArchiveEntries(stateFacts: Array<[string, unknown]>, actors = actorEntries(stateFacts)): ActorArchiveEntry[] {
-  const archives = stateFacts.find(([key]) => key === 'actor_archives')?.[1]
+  const archives = stateFacts.find(([k]) => k === 'actor_archives')?.[1]
   if (!isRecord(archives)) return []
-  const actorsById = new Map(actors)
-  return Object.entries(archives)
-    .map(([actorId, rawArchive]) => {
-      const actor = actorsById.get(actorId) || {}
-      const archive = isRecord(rawArchive) ? rawArchive : {}
-      return {
-        actorId,
-        name: actorName(actorId, actor),
-        templateId: stringValue(actor.template_id),
-        reason: stringValue(archive.reason),
-        sourceTurnId: stringValue(archive.source_turn_id),
-      }
-    })
-    .sort((left, right) => left.name.localeCompare(right.name))
+  const byId = new Map(actors)
+  return Object.entries(archives).map(([actorId, raw]) => {
+    const actor = byId.get(actorId) || {}, archive = isRecord(raw) ? raw : {}
+    return { actorId, name: actorName(actorId, actor), templateId: str(actor.template_id), reason: str(archive.reason), sourceTurnId: str(archive.source_turn_id) }
+  }).sort((a, b) => a.name.localeCompare(b.name))
 }
 
 export function actorEntries(stateFacts: Array<[string, unknown]>): ActorStateEntry[] {
-  const actors = stateFacts.find(([key]) => key === 'actors')?.[1]
+  const actors = stateFacts.find(([k]) => k === 'actors')?.[1]
   if (!isRecord(actors)) return []
-  return Object.entries(actors)
-    .filter((entry): entry is ActorStateEntry => isRecord(entry[1]))
-    .sort(([leftId, left], [rightId, right]) => actorPriority(leftId, left) - actorPriority(rightId, right))
+  return Object.entries(actors).filter((e): e is ActorStateEntry => isRecord(e[1]))
+    .sort(([lid, l], [rid, r]) => (isLeadActor(lid, l) ? 0 : 1) - (isLeadActor(rid, r) ? 0 : 1))
 }
 
-export function actorName(actorId: string, actor: Record<string, unknown>) {
-  return stringValue(actor.name) || actorId
-}
+export const actorName = (actorId: string, actor: Record<string, unknown>) => str(actor.name) || actorId
+export const actorTemplate = (actor: Record<string, unknown>, schema?: ActorStateSchemaSnapshot) => schema?.system.templates?.find((i) => i.id === str(actor.template_id))
+export const actorTraits = (actor: Record<string, unknown>): ActorTraitInstance[] =>
+  Array.isArray(actor.traits) ? actor.traits.filter((v): v is ActorTraitInstance => isRecord(v) && typeof v.pool_id === 'string' && typeof v.trait_id === 'string' && typeof v.name === 'string') : []
 
-export function actorTemplate(actor: Record<string, unknown>, schema?: ActorStateSchemaSnapshot) {
-  const templateId = stringValue(actor.template_id)
-  return schema?.system.templates?.find((item) => item.id === templateId)
-}
-
-export function actorTraits(actor: Record<string, unknown>) {
-  if (!Array.isArray(actor.traits)) return []
-  return actor.traits.filter(isActorTrait)
-}
-
-export function actorFieldEntries(
-  actor: Record<string, unknown>,
-  schemaFields: ActorStateField[] | undefined,
-): Array<{ field: ActorStateField; value: unknown }> {
+export function actorFieldEntries(actor: Record<string, unknown>, schemaFields?: ActorStateField[]): Array<{ field: ActorStateField; value: unknown }> {
   const state = isRecord(actor.state) ? actor.state : {}
   if (schemaFields !== undefined) {
-    return schemaFields.map((field) => ({
-      field,
-      value: state[field.name] ?? (field.id ? state[field.id] : undefined) ?? (field.path ? state[field.path] : undefined),
-    }))
+    return schemaFields.map((field) => ({ field, value: state[field.name] ?? (field.id ? state[field.id] : undefined) ?? (field.path ? state[field.path] : undefined) }))
   }
-
-  const directState = Object.fromEntries(Object.entries(actor).filter(([key]) => !['name', 'role', 'template_id', 'state', 'traits'].includes(key)))
-  return Object.entries({ ...directState, ...state }).map(([name, value]) => ({
-    field: { name: humanizeStateKey(name), type: inferredFieldType(value) } satisfies ActorStateField,
+  const direct = Object.fromEntries(Object.entries(actor).filter(([k]) => !['name', 'role', 'template_id', 'state', 'traits'].includes(k)))
+  return Object.entries({ ...direct, ...state }).map(([name, value]) => ({
+    field: { name: humanizeStateKey(name), type: Array.isArray(value) ? 'list' : value === null ? 'object' : typeof value === 'boolean' ? 'bool' : typeof value },
     value,
   }))
 }
 
 export function stateChanges(delta: TurnEvent['state_delta']): StoryStateChange[] {
   if (!delta) return []
-  const actorChanges: StoryStateChange[] = (delta.actor_ops || []).map((op, index) => ({
-    id: `actor:${op.actor_id}:${op.field_id}:${index}`,
-    actorId: op.actor_id,
-    path: op.field_id,
-    op: op.op,
-    value: op.value,
-    reason: op.reason,
+  const actorOps: StoryStateChange[] = (delta.actor_ops || []).map((op, i) => ({
+    id: `actor:${op.actor_id}:${op.field_id}:${i}`, actorId: op.actor_id, path: op.field_id, op: op.op, value: op.value, reason: op.reason,
   }))
-  const sharedChanges: StoryStateChange[] = (delta.ops || []).map((op, index) => {
+  const sharedOps: StoryStateChange[] = (delta.ops || []).map((op, i) => {
     const lifecycle = actorLifecycleChange(op)
-    if (lifecycle) {
-      return {
-        id: `actor-lifecycle:${lifecycle.actorId}:${lifecycle.op}:${index}`,
-        actorId: lifecycle.actorId,
-        path: '',
-        op: lifecycle.op,
-        reason: lifecycle.reason,
-      }
-    }
-    return {
-      id: `state:${op.path}:${index}`,
-      path: op.path,
-      op: op.op,
-      value: op.value,
-      reason: op.reason,
-    }
+    return lifecycle
+      ? { id: `actor-lifecycle:${lifecycle.actorId}:${lifecycle.op}:${i}`, actorId: lifecycle.actorId, path: '', op: lifecycle.op, reason: lifecycle.reason }
+      : { id: `state:${op.path}:${i}`, path: op.path, op: op.op, value: op.value, reason: op.reason }
   })
-  return [...actorChanges, ...sharedChanges]
+  return [...actorOps, ...sharedOps]
 }
 
-export function statePathLabel(path: string) {
-  const parts = path.split('.').filter(Boolean)
-  const useful = parts[0] === 'actors' && parts.length > 3 ? parts.slice(3) : parts
-  return useful.map(humanizeStateKey).join(' / ')
-}
+export const humanizeStateKey = (value: string) =>
+  value.replace(/[_-]+/g, ' ').replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/^\w/, (c) => c.toUpperCase())
 
-export function humanizeStateKey(value: string) {
-  return value
-    .replace(/[_-]+/g, ' ')
-    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
-    .replace(/^\w/, (letter) => letter.toUpperCase())
-}
-
-function actorPriority(actorId: string, actor: Record<string, unknown>) {
-  return isLeadActor(actorId, actor) ? 0 : 1
-}
-
-function isLeadActor(actorId: string, actor: Record<string, unknown>) {
-  const candidates = [actorId, stringValue(actor.role), stringValue(actor.template_id)].map((value) => value.toLowerCase())
-  return candidates.some((value) => value === 'protagonist' || value === 'lead' || value === 'player' || value === '主角')
-}
+const isLeadActor = (actorId: string, actor: Record<string, unknown>) =>
+  [actorId, str(actor.role), str(actor.template_id)].some((v) => ['protagonist', 'lead', 'player', '主角'].includes(v.toLowerCase()))
 
 function isActorLike(actorId: string, actor: Record<string, unknown>) {
-  const role = stringValue(actor.role).toLowerCase()
-  const templateId = stringValue(actor.template_id).toLowerCase()
-  if (['story_context', 'world', 'scene', 'global', 'faction', 'base', 'instance', 'location', 'clock', 'quest'].some((marker) => role === marker || templateId === marker)) return false
-  if (role) return true
-  if (isLeadActor(actorId, actor)) return true
-  const identity = `${actorId} ${templateId}`.toLowerCase()
-  return ['important_character', 'opponent', 'supporting', 'character', 'npc', 'enemy', 'monster'].some((marker) => identity.includes(marker))
+  const role = str(actor.role).toLowerCase(), tid = str(actor.template_id).toLowerCase()
+  if (['story_context', 'world', 'scene', 'global', 'faction', 'base', 'instance', 'location', 'clock', 'quest'].some((m) => role === m || tid === m)) return false
+  if (role || isLeadActor(actorId, actor)) return true
+  const id = `${actorId} ${tid}`.toLowerCase()
+  return ['important_character', 'opponent', 'supporting', 'character', 'npc', 'enemy', 'monster'].some((m) => id.includes(m))
 }
 
-function stateObjectValue(actor: Record<string, unknown>) {
-  if (isRecord(actor.state)) return actor.state
-  return Object.fromEntries(Object.entries(actor).filter(([key]) => !['name', 'role', 'template_id', 'traits'].includes(key)))
-}
+const stateObjectValue = (actor: Record<string, unknown>) =>
+  isRecord(actor.state) ? actor.state : Object.fromEntries(Object.entries(actor).filter(([k]) => !['name', 'role', 'template_id', 'traits'].includes(k)))
 
 function compactStateValue(value: unknown): unknown {
   if (value === undefined || value === null) return undefined
   if (typeof value === 'string') return value.trim() ? value : undefined
-  if (Array.isArray(value)) {
-    const items = value.map(compactStateValue).filter((item) => item !== undefined)
-    return items.length > 0 ? items : undefined
-  }
-  if (isRecord(value)) {
-    const entries = Object.entries(value)
-      .map(([key, item]): [string, unknown] => [key, compactStateValue(item)])
-      .filter(([, item]) => item !== undefined)
-    return entries.length > 0 ? Object.fromEntries(entries) : undefined
-  }
+  if (Array.isArray(value)) { const items = value.map(compactStateValue).filter((v) => v !== undefined); return items.length ? items : undefined }
+  if (isRecord(value)) { const entries = Object.entries(value).map(([k, v]): [string, unknown] => [k, compactStateValue(v)]).filter(([, v]) => v !== undefined); return entries.length ? Object.fromEntries(entries) : undefined }
   return value
 }
 
-function inferredFieldType(value: unknown) {
-  if (Array.isArray(value)) return 'list'
-  if (value === null) return 'object'
-  if (typeof value === 'boolean') return 'bool'
-  return typeof value
+export function isBoundedNumberField(field: ActorStateField | undefined, value: unknown): boolean {
+  return field?.type === 'number' && typeof value === 'number' && Number.isFinite(value)
+    && typeof field.min === 'number' && Number.isFinite(field.min)
+    && typeof field.max === 'number' && Number.isFinite(field.max) && field.max > field.min
 }
 
-function isActorTrait(value: unknown): value is ActorTraitInstance {
-  return isRecord(value)
-    && typeof value.pool_id === 'string'
-    && typeof value.trait_id === 'string'
-    && typeof value.name === 'string'
+export function resolveStateFieldLayout(field: ActorStateField | undefined, value: unknown, capacity?: unknown): { renderer: StateFieldRenderer; group: string; customGroup: boolean } {
+  const renderer = resolveFieldRenderer(field, value, capacity)
+  const declared = typeof field?.group === 'string' ? field.group.trim() : ''
+  if (declared) return { renderer, group: declared, customGroup: true }
+  return { renderer, group: renderer === 'stat' || renderer === 'inline' ? 'overview' : renderer === 'block' ? 'details' : 'holdings', customGroup: false }
 }
 
-// --- Ledger field grouping -------------------------------------------------
-
-export interface LedgerFieldEntry {
-  id: string
-  label: string
-  field?: ActorStateField
-  value: unknown
+function resolveFieldRenderer(field: ActorStateField | undefined, value: unknown, capacity?: unknown): StateFieldRenderer {
+  if (field?.type === 'number' && field.max_field && typeof value === 'number' && typeof capacity === 'number') return 'stat'
+  const d = field?.display
+  if (d === 'inline' || d === 'block' || d === 'list') return d
+  if (d === 'stat') return isBoundedNumberField(field, value) ? 'stat' : 'inline'
+  if (isBoundedNumberField(field, value)) return 'stat'
+  const type = field?.type || (Array.isArray(value) ? 'list' : value === null ? 'object' : typeof value)
+  if (type === 'list') return Array.isArray(value) && value.some((i) => typeof i === 'object' && i !== null) ? 'object' : 'list'
+  if (type === 'object') return 'object'
+  if (type === 'number' || type === 'bool' || type === 'enum') return 'inline'
+  return typeof value === 'string' && value.trim().length >= LONG_TEXT_THRESHOLD ? 'block' : 'inline'
 }
 
-export interface LedgerFieldItem extends LedgerFieldEntry {
-  renderer: StateFieldRenderer
-  capacity?: number
-  change: ClassifiedStateChange | null
+/** Signed ranges show magnitude from the left; color carries the sign. */
+export function resolveNumberMeter(field: ActorStateField, value: unknown, capacity?: number): { widthPercent: number; tone: 'standard' | 'negative' | 'positive' | 'neutral' } | null {
+  const min = field.min ?? (field.max_field ? 0 : undefined)
+  const max = field.max_field ? capacity : field.max
+  if (typeof value !== 'number' || !Number.isFinite(value) || typeof min !== 'number' || !Number.isFinite(min) || typeof max !== 'number' || !Number.isFinite(max) || max <= min) return null
+  if (min < 0 && max > 0) return { widthPercent: Math.min(100, (value < 0 ? value / min : value / max) * 100), tone: value < 0 ? 'negative' : value > 0 ? 'positive' : 'neutral' }
+  return { widthPercent: Math.min(100, Math.max(0, ((value - min) / (max - min)) * 100)), tone: 'standard' }
 }
 
-export interface LedgerFieldGroup {
-  /** Builtin group key or the template-declared group name. */
-  key: string
-  custom: boolean
-  fields: LedgerFieldItem[]
+export function classifyStateChange(change: StoryStateChange, numeric: boolean): ClassifiedStateChange {
+  const op = change.op.trim().toLowerCase()
+  if (numeric && (op === 'inc' || op === 'increment' || op === 'decrement') && typeof change.value === 'number') {
+    const delta = op === 'decrement' ? -Math.abs(change.value) : change.value
+    return { kind: 'delta', delta, text: '', reason: change.reason, tone: delta > 0 ? 'positive' : delta < 0 ? 'negative' : 'neutral' }
+  }
+  const text = printableValue(change.value)
+  if (op === 'archive') return { kind: 'archived', delta: null, text: '', reason: change.reason, tone: 'negative' }
+  if (op === 'restore') return { kind: 'restored', delta: null, text: '', reason: change.reason, tone: 'positive' }
+  if (['push', 'append', 'add'].includes(op)) return { kind: 'added', delta: null, text, reason: change.reason, tone: 'positive' }
+  if (['pull', 'remove', 'delete'].includes(op)) return { kind: 'removed', delta: null, text, reason: change.reason, tone: 'negative' }
+  if (op === 'unset') return { kind: 'cleared', delta: null, text: '', reason: change.reason, tone: 'neutral' }
+  return { kind: 'updated', delta: null, text: '', reason: change.reason, tone: 'neutral' }
 }
 
-/**
- * buildLedgerGroups resolves each field's renderer + group (template hints
- * first, shape heuristics as fallback) and attaches the classified turn
- * change. The schema's field array is the fallback order; any user ordering
- * is applied later as a UI-only preference.
- */
+export function mergeFieldChanges(changes: StoryStateChange[], numeric: boolean): ClassifiedStateChange | null {
+  if (!changes.length) return null
+  const classified = changes.map((c) => classifyStateChange(c, numeric))
+  return classified.find((c) => c.kind === 'delta') || classified.find((c) => c.kind === 'added' || c.kind === 'removed') || classified[0]
+}
+
+function printableValue(value: unknown): string {
+  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') return String(value)
+  if (Array.isArray(value) && value.every((i) => i === null || ['string', 'number', 'boolean'].includes(typeof i))) {
+    return value.map((i) => (i === null ? '' : String(i))).filter(Boolean).join('、')
+  }
+  return ''
+}
+
 export function buildLedgerGroups(entries: LedgerFieldEntry[], changes: StoryStateChange[]): LedgerFieldGroup[] {
   const groups: LedgerFieldGroup[] = []
   const byKey = new Map<string, LedgerFieldGroup>()
-  const byName = new Map(entries.map((entry) => [entry.field?.name || entry.id, entry]))
-  const capacities = new Set(entries.flatMap((entry) => entry.field?.max_field ? [entry.field.max_field] : []))
+  const byName = new Map(entries.map((e) => [e.field?.name || e.id, e]))
+  const capacities = new Set(entries.flatMap((e) => (e.field?.max_field ? [e.field.max_field] : [])))
   for (const entry of entries) {
     if (capacities.has(entry.field?.name || entry.id)) continue
-    const capacity = entry.field?.max_field ? byName.get(entry.field.max_field)?.value : undefined
+    const capacityEntry = entry.field?.max_field ? byName.get(entry.field.max_field) : undefined
+    const capacity = capacityEntry?.value
     const layout = resolveStateFieldLayout(entry.field, entry.value, capacity)
     let group = byKey.get(layout.group)
-    if (!group) {
-      group = { key: layout.group, custom: layout.customGroup, fields: [] }
-      byKey.set(layout.group, group)
-      groups.push(group)
-    }
-    const fieldChanges = matchFieldChanges(changes, entry)
-    const capacityEntry = entry.field?.max_field ? byName.get(entry.field.max_field) : undefined
+    if (!group) { group = { key: layout.group, custom: layout.customGroup, fields: [] }; byKey.set(layout.group, group); groups.push(group) }
     group.fields.push({
-      ...entry,
-      renderer: layout.renderer,
-      capacity: typeof capacity === 'number' ? capacity : undefined,
-      change: mergeFieldChanges(fieldChanges, typeof entry.value === 'number')
+      ...entry, renderer: layout.renderer, capacity: typeof capacity === 'number' ? capacity : undefined,
+      change: mergeFieldChanges(matchFieldChanges(changes, entry), typeof entry.value === 'number')
         || (capacityEntry ? mergeFieldChanges(matchFieldChanges(changes, capacityEntry), false) : null),
     })
   }
-  return groups.sort((left, right) => (
-    ledgerGroupPriority(left) - ledgerGroupPriority(right)
-  ))
+  return groups.sort((a, b) => (a.custom ? 2 : BUILTIN_GROUP_PRIORITY[a.key] ?? 2) - (b.custom ? 2 : BUILTIN_GROUP_PRIORITY[b.key] ?? 2))
 }
 
-const BUILTIN_GROUP_PRIORITY: Record<string, number> = {
-  overview: 0,
-  holdings: 1,
-  details: 3,
-}
+export const splitLedgerGroupsForPreview = (groups: LedgerFieldGroup[]) => ({ preview: groups.slice(0, 2), hidden: groups.slice(2) })
+export const actorFieldPaths = (field: ActorStateField) => [field.id, field.path, field.name].filter((v): v is string => typeof v === 'string' && v.trim() !== '')
+export const sameFieldPath = (a: string, b: string) => humanizeStateKey(a.trim()).toLocaleLowerCase() === humanizeStateKey(b.trim()).toLocaleLowerCase()
 
-/** Custom groups sit between holdings and details and keep first-seen field order. */
-function ledgerGroupPriority(group: LedgerFieldGroup) {
-  if (group.custom) return 2
-  return BUILTIN_GROUP_PRIORITY[group.key] ?? 2
-}
-
-/** Splits the current ordered layout into its first two preview groups and the remainder. */
-export function splitLedgerGroupsForPreview(groups: LedgerFieldGroup[]): { preview: LedgerFieldGroup[]; hidden: LedgerFieldGroup[] } {
-  return { preview: groups.slice(0, 2), hidden: groups.slice(2) }
-}
-
-function matchFieldChanges(changes: StoryStateChange[], entry: LedgerFieldEntry) {
+const matchFieldChanges = (changes: StoryStateChange[], entry: LedgerFieldEntry) => {
   const candidates = entry.field ? actorFieldPaths(entry.field) : [entry.id]
-  return changes.filter((change) => candidates.some((path) => sameFieldPath(change.path, path) || change.path.startsWith(`${path}.`)))
+  return changes.filter((c) => candidates.some((p) => sameFieldPath(c.path, p) || c.path.startsWith(`${p}.`)))
 }
 
-export function actorFieldPaths(field: ActorStateField) {
-  return [field.id, field.path, field.name]
-    .filter((value): value is string => typeof value === 'string' && value.trim() !== '')
-}
-
-export function sameFieldPath(left: string, right: string) {
-  const normalizedLeft = humanizeStateKey(left.trim()).toLocaleLowerCase()
-  const normalizedRight = humanizeStateKey(right.trim()).toLocaleLowerCase()
-  return normalizedLeft === normalizedRight
-}
-
-/**
- * changeFieldLabel resolves a change to its template field name so the
- * summary row shows localized names instead of raw field ids.
- */
 export function changeFieldLabel(change: StoryStateChange, actors: ActorStateEntry[], schema?: ActorStateSchemaSnapshot): string {
   if (change.actorId) {
-    const actor = actors.find(([actorId]) => actorId === change.actorId)?.[1]
+    const actor = actors.find(([id]) => id === change.actorId)?.[1]
     if (change.op === 'archive' || change.op === 'restore') return actor ? actorName(change.actorId, actor) : change.actorId
-    const template = actor ? actorTemplate(actor, schema) : undefined
-    const field = template?.fields?.find((candidate) => actorFieldPaths(candidate).some((path) => sameFieldPath(path, change.path)))
-    if (field) return field.name
-    return humanizeStateKey(change.path)
+    const field = (actor ? actorTemplate(actor, schema) : undefined)?.fields?.find((c) => actorFieldPaths(c).some((p) => sameFieldPath(p, change.path)))
+    return field ? field.name : humanizeStateKey(change.path)
   }
   const segments = change.path.split('.').filter(Boolean)
   return humanizeStateKey(segments[segments.length - 1] || change.path)
 }
 
 function actorLifecycleChange(op: StateOp) {
-  const prefix = 'actor_archives.'
-  if (!op.path.startsWith(prefix)) return null
-  const actorId = op.path.slice(prefix.length).trim()
-  if (!actorId) return null
-  const normalizedOp = op.op.trim().toLowerCase()
-  if (normalizedOp !== 'set' && normalizedOp !== 'unset') return null
+  if (!op.path.startsWith('actor_archives.')) return null
+  const actorId = op.path.slice('actor_archives.'.length).trim(), norm = op.op.trim().toLowerCase()
+  if (!actorId || (norm !== 'set' && norm !== 'unset')) return null
   const archive = isRecord(op.value) ? op.value : {}
+  return { actorId, op: norm === 'set' ? 'archive' : 'restore', reason: str(op.reason) || str(archive.reason) }
+}
+
+// --- Layout preferences -----------------------------------------------------
+
+export const defaultStoryStateLayout = (groups: LedgerFieldGroup[]): StoryStateTemplateLayout => ({
+  groups: groups.map((g) => ({ key: g.key, field_ids: g.fields.map((f) => f.id) })),
+})
+
+/** Reconciles a UI-only preference with the current schema before rendering. */
+export function applyStoryStateLayout(groups: LedgerFieldGroup[], preference?: StoryStateTemplateLayout | null): LedgerFieldGroup[] {
+  const layout = reconcileStoryStateLayout(groups, preference)
+  const groupByKey = new Map(groups.map((g) => [g.key, g]))
+  const fieldById = new Map(groups.flatMap((g) => g.fields.map((f) => [f.id, f] as const)))
+  return layout.groups.map((g) => ({ ...groupByKey.get(g.key)!, fields: g.field_ids.map((id) => fieldById.get(id)!).filter(Boolean) })).filter((g) => g.fields.length > 0)
+}
+
+/** Keeps empty current groups available in the editor while pruning stale schema entries. */
+export function reconcileStoryStateLayout(groups: LedgerFieldGroup[], preference?: StoryStateTemplateLayout | null): StoryStateTemplateLayout {
+  if (!preference) return defaultStoryStateLayout(groups)
+  const groupByKey = new Map(groups.map((g) => [g.key, g]))
+  const fieldById = new Map(groups.flatMap((g) => g.fields.map((f) => [f.id, f] as const)))
+  const saved = normalizeTemplateLayout(preference)
+  const orderedKeys = uniqueStrings([...saved.groups.map((g) => g.key).filter((k) => groupByKey.has(k)), ...groups.map((g) => g.key)])
+  const savedByKey = new Map(saved.groups.map((g) => [g.key, g]))
+  const assigned = new Map<string, string>()
+  for (const g of saved.groups) if (groupByKey.has(g.key)) for (const id of g.field_ids) if (fieldById.has(id) && !assigned.has(id)) assigned.set(id, g.key)
   return {
-    actorId,
-    op: normalizedOp === 'set' ? 'archive' : 'restore',
-    reason: stringValue(op.reason) || stringValue(archive.reason),
+    groups: orderedKeys.map((key) => ({
+      key,
+      field_ids: uniqueStrings([
+        ...(savedByKey.get(key)?.field_ids || []).filter((id) => fieldById.has(id) && assigned.get(id) === key),
+        ...groupByKey.get(key)!.fields.map((f) => f.id).filter((id) => !assigned.has(id)),
+      ]),
+    })),
   }
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+export function moveStoryStateLayoutGroup(layout: StoryStateTemplateLayout, activeKey: string, overKey: string): StoryStateTemplateLayout {
+  const groups = normalizeTemplateLayout(layout).groups
+  const from = groups.findIndex((g) => g.key === activeKey), to = groups.findIndex((g) => g.key === overKey)
+  if (from < 0 || to < 0 || from === to) return { groups }
+  const next = [...groups]
+  const [moved] = next.splice(from, 1)
+  next.splice(to, 0, moved)
+  return { groups: next }
 }
 
-function stringValue(value: unknown) {
-  return typeof value === 'string' ? value : ''
+export function moveStoryStateLayoutField(layout: StoryStateTemplateLayout, fieldId: string, targetGroupKey: string, targetIndex: number): StoryStateTemplateLayout {
+  const normalized = normalizeTemplateLayout(layout)
+  if (!normalized.groups.some((g) => g.key === targetGroupKey) || !normalized.groups.some((g) => g.field_ids.includes(fieldId))) return normalized
+  const groups = normalized.groups.map((g) => ({ ...g, field_ids: g.field_ids.filter((id) => id !== fieldId) }))
+  const target = groups.find((g) => g.key === targetGroupKey)!
+  target.field_ids.splice(Math.max(0, Math.min(Math.floor(targetIndex), target.field_ids.length)), 0, fieldId)
+  return { groups }
+}
+
+export function readStoryStateLayouts(storyId: string): StoryStateLayouts {
+  if (typeof window === 'undefined' || !storyId) return {}
+  try { return normalizeStoryLayouts(readStoredLayouts()[storyId]) }
+  catch (error) { console.warn('[interactive-story-state] failed to read layout preferences', { storyId, key: STORY_STATE_LAYOUT_STORAGE_KEY, error }); return {} }
+}
+
+export function writeStoryStateTemplateLayout(storyId: string, templateId: string, layout: StoryStateTemplateLayout | null) {
+  if (typeof window === 'undefined' || !storyId || !templateId) return
+  try {
+    const stored = readStoredLayouts()
+    const storyLayouts = normalizeStoryLayouts(stored[storyId])
+    if (layout) storyLayouts[templateId] = normalizeTemplateLayout(layout); else delete storyLayouts[templateId]
+    if (Object.keys(storyLayouts).length > 0) stored[storyId] = storyLayouts; else delete stored[storyId]
+    window.localStorage.setItem(STORY_STATE_LAYOUT_STORAGE_KEY, JSON.stringify(stored))
+  } catch (error) {
+    console.warn('[interactive-story-state] failed to persist layout preference', { storyId, templateId, key: STORY_STATE_LAYOUT_STORAGE_KEY, error })
+  }
+}
+
+function readStoredLayouts(): Record<string, StoryStateLayouts> {
+  const raw = window.localStorage.getItem(STORY_STATE_LAYOUT_STORAGE_KEY)
+  if (!raw) return {}
+  const parsed: unknown = JSON.parse(raw)
+  return isRecord(parsed) ? (parsed as Record<string, StoryStateLayouts>) : {}
+}
+
+function normalizeStoryLayouts(value: unknown): StoryStateLayouts {
+  return isRecord(value) ? Object.fromEntries(Object.entries(value).filter(([, l]) => isRecord(l)).map(([id, l]) => [id, normalizeTemplateLayout(l)])) : {}
+}
+
+function normalizeTemplateLayout(value: unknown): StoryStateTemplateLayout {
+  if (!isRecord(value) || !Array.isArray(value.groups)) return { groups: [] }
+  const seenGroups = new Set<string>(), seenFields = new Set<string>(), groups: StoryStateLayoutGroup[] = []
+  for (const c of value.groups) {
+    if (!isRecord(c)) continue
+    const key = typeof c.key === 'string' ? c.key.trim() : ''
+    if (!key || seenGroups.has(key)) continue
+    seenGroups.add(key)
+    const field_ids = Array.isArray(c.field_ids)
+      ? c.field_ids.map((id) => (typeof id === 'string' ? id.trim() : '')).filter((id) => id && !seenFields.has(id) && (seenFields.add(id), true))
+      : []
+    groups.push({ key, field_ids })
+  }
+  return { groups }
 }

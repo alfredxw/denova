@@ -68,12 +68,13 @@ func NewLocalCommandRunner(options CommandRunnerOptions) (*LocalCommandRunner, e
 	if err != nil {
 		return nil, err
 	}
+	var baseEnv []string
+	if len(options.BaseEnvironment) > 0 {
+		baseEnv = formatEnvironment(environmentMap(options.BaseEnvironment))
+	}
 	return &LocalCommandRunner{
-		workspace: options.Workspace, shell: options.Shell,
-		executable: executable, engine: engine,
-		version:         detectShellVersion(options.Shell, executable),
-		baseEnvironment: normalizeBaseEnvironment(options.BaseEnvironment),
-		guard:           options.Guard,
+		workspace: options.Workspace, shell: options.Shell, executable: executable, engine: engine,
+		version: detectShellVersion(options.Shell, executable), baseEnvironment: baseEnv, guard: options.Guard,
 	}, nil
 }
 
@@ -118,10 +119,9 @@ func (runner *LocalCommandRunner) Run(ctx context.Context, request CommandReques
 			}
 			return CommandResult{}, err
 		}
-	} else if err := run(); err != nil {
-		return CommandResult{}, err
+		return result, nil
 	}
-	return result, nil
+	return result, run()
 }
 
 func (runner *LocalCommandRunner) runProcess(
@@ -131,8 +131,7 @@ func (runner *LocalCommandRunner) runProcess(
 	environment []string,
 	progress func(string),
 ) (CommandResult, error) {
-	runCtx := ctx
-	cancel := func() {}
+	runCtx, cancel := ctx, func() {}
 	if request.TimeoutSeconds > 0 {
 		runCtx, cancel = context.WithTimeout(ctx, time.Duration(request.TimeoutSeconds)*time.Second)
 	}
@@ -142,8 +141,7 @@ func (runner *LocalCommandRunner) runProcess(
 	}
 	name, args := shellCommand(runner.shell, runner.executable, request.Command)
 	command := exec.Command(name, args...)
-	command.Dir = absoluteCwd
-	command.Env = environment
+	command.Dir, command.Env = absoluteCwd, environment
 	configureProcessTree(command)
 	if err := runner.workspace.verifyRootIdentity(); err != nil {
 		return CommandResult{}, err
@@ -156,8 +154,6 @@ func (runner *LocalCommandRunner) runProcess(
 			Description: "Complete merged stdout/stderr from one foreground command",
 		})
 		if beginErr != nil {
-			// The store error may include a host path or credential. The command has
-			// not started yet, so return a stable retryable classification only.
 			return CommandResult{}, fmt.Errorf("begin command output artifact: %s", agentschema.ToolArtifactFailureBegin)
 		}
 		artifactWriter = writer
@@ -195,9 +191,7 @@ func (runner *LocalCommandRunner) runProcess(
 	}()
 	outputSettled := make(chan struct{})
 	go func() {
-		defer func() {
-			_ = recover()
-		}()
+		defer func() { _ = recover() }()
 		select {
 		case <-runCtx.Done():
 			terminateProcessTree(command.Process)
@@ -210,7 +204,7 @@ func (runner *LocalCommandRunner) runProcess(
 	capture := boundedOutput{limit: runner.workspace.Limits().MaxResultBytes}
 	var outputBytes int64
 	var artifactWriteErr error
-	consumeOutput := func(delta string) {
+	consume := func(delta string) {
 		if delta == "" {
 			return
 		}
@@ -228,7 +222,7 @@ func (runner *LocalCommandRunner) runProcess(
 	for {
 		count, err := reader.Read(buffer)
 		if count > 0 {
-			consumeOutput(decoder.Feed(buffer[:count], false))
+			consume(decoder.Feed(buffer[:count], false))
 		}
 		if err != nil {
 			if !errors.Is(err, io.EOF) {
@@ -237,44 +231,37 @@ func (runner *LocalCommandRunner) runProcess(
 			break
 		}
 	}
-	if tail := decoder.Feed(nil, true); tail != "" {
-		consumeOutput(tail)
-	}
+	consume(decoder.Feed(nil, true))
 	close(outputSettled)
 	waitErr := <-waitResult
+
 	var artifact *agentschema.ToolArtifactRef
 	artifactError := ""
 	if artifactWriter != nil {
 		if artifactWriteErr != nil {
 			artifactError = agentschema.ToolArtifactFailureWrite
 			_ = artifactWriter.Abort()
+		} else if published, commitErr := artifactWriter.Commit(); commitErr != nil {
+			artifactError = agentschema.ToolArtifactFailureCommit
+			_ = artifactWriter.Abort()
 		} else {
-			published, commitErr := artifactWriter.Commit()
-			if commitErr != nil {
-				artifactError = agentschema.ToolArtifactFailureCommit
-				_ = artifactWriter.Abort()
-			} else {
-				artifact = &published
-			}
+			artifact = &published
 		}
 		artifactFinalized = true
 	}
 	if readErr != nil && runCtx.Err() == nil && !request.PTY {
 		return CommandResult{}, fmt.Errorf("read command output: %w", readErr)
 	}
-	if waitErr != nil {
-		var exitError *exec.ExitError
-		if runCtx.Err() == nil && !errors.As(waitErr, &exitError) {
-			return CommandResult{}, fmt.Errorf("wait for command: %w", waitErr)
-		}
+	var exitError *exec.ExitError
+	if waitErr != nil && runCtx.Err() == nil && !errors.As(waitErr, &exitError) {
+		return CommandResult{}, fmt.Errorf("wait for command: %w", waitErr)
 	}
 
 	result := CommandResult{
 		Status: ProcessStatusSuccess, Shell: runner.shell, Engine: runner.engine,
-		Version: runner.version, ExitCode: 0, Output: capture.String(),
-		OutputBytes: outputBytes, OutputTruncated: capture.truncated,
-		Artifact: artifact, ArtifactError: artifactError, Cwd: relativeCwd,
-		PTY: request.PTY, TimeoutSeconds: request.TimeoutSeconds,
+		Version: runner.version, Output: capture.content.String(), OutputBytes: outputBytes,
+		OutputTruncated: capture.truncated, Artifact: artifact, ArtifactError: artifactError,
+		Cwd: relativeCwd, PTY: request.PTY, TimeoutSeconds: request.TimeoutSeconds,
 	}
 	if runErr := runCtx.Err(); runErr != nil {
 		interrupted := runner.interruptedResult(request, relativeCwd, runErr)
@@ -282,12 +269,8 @@ func (runner *LocalCommandRunner) runProcess(
 		interrupted.OutputBytes, interrupted.Artifact, interrupted.ArtifactError = result.OutputBytes, result.Artifact, result.ArtifactError
 		return interrupted, nil
 	}
-	if waitErr != nil {
-		var exitError *exec.ExitError
-		if errors.As(waitErr, &exitError) {
-			result.Status = ProcessStatusFailed
-			result.ExitCode = exitError.ExitCode()
-		}
+	if exitError != nil {
+		result.Status, result.ExitCode = ProcessStatusFailed, exitError.ExitCode()
 	}
 	return result, nil
 }
@@ -320,8 +303,7 @@ func startCommand(command *exec.Cmd, usePTY bool) (io.ReadCloser, xpty.Pty, func
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("create merged command output: %w", err)
 	}
-	command.Stdout = writePipe
-	command.Stderr = writePipe
+	command.Stdout, command.Stderr = writePipe, writePipe
 	if err := command.Start(); err != nil {
 		_ = readPipe.Close()
 		_ = writePipe.Close()
@@ -342,23 +324,21 @@ func (runner *LocalCommandRunner) resolveCommandDirectory(input string) (string,
 	if !info.IsDir() {
 		return "", "", fmt.Errorf("command cwd is not a directory: %s", relative)
 	}
-	absolute := filepath.Join(runner.workspace.Root(), filepath.FromSlash(relative))
-	canonical, err := filepath.EvalSymlinks(absolute)
+	canonical, err := filepath.EvalSymlinks(filepath.Join(runner.workspace.Root(), filepath.FromSlash(relative)))
 	if err != nil {
 		return "", "", fmt.Errorf("canonicalize command cwd: %w", err)
 	}
-	confirmed, err := filepath.Rel(runner.workspace.Root(), canonical)
-	if err != nil || confirmed == ".." || strings.HasPrefix(confirmed, ".."+string(filepath.Separator)) {
+	confirmed, ok := relativeInside(runner.workspace.Root(), canonical)
+	if !ok {
 		return "", "", fmt.Errorf("command cwd is outside the active workspace: %s", input)
 	}
-	return filepath.ToSlash(confirmed), canonical, nil
+	return confirmed, canonical, nil
 }
 
 func commandEnvironment(base []string, extra map[string]string, pty bool, cwd string) ([]string, error) {
 	if len(extra) > maxCommandEnvironmentEntries {
 		return nil, fmt.Errorf("command env may contain at most %d entries", maxCommandEnvironmentEntries)
 	}
-	keys := make([]string, 0, len(extra))
 	total := 0
 	for key, value := range extra {
 		if !portableEnvironmentName.MatchString(key) {
@@ -371,47 +351,33 @@ func commandEnvironment(base []string, extra map[string]string, pty bool, cwd st
 		if total > maxCommandEnvironmentBytes {
 			return nil, fmt.Errorf("command env exceeds %d bytes", maxCommandEnvironmentBytes)
 		}
-		keys = append(keys, key)
 	}
-	environment := environmentMap(base)
-	if len(environment) == 0 {
-		environment = environmentMap(os.Environ())
+	env := environmentMap(base)
+	if len(env) == 0 {
+		env = environmentMap(os.Environ())
 	}
 	if strings.TrimSpace(cwd) != "" {
-		environment["PWD"] = cwd
-		delete(environment, "OLDPWD")
+		env["PWD"] = cwd
+		delete(env, "OLDPWD")
 	}
-	for _, key := range keys {
-		environment[key] = extra[key]
+	for key, value := range extra {
+		env[key] = value
 	}
-	if pty && environment["TERM"] == "" {
-		environment["TERM"] = "xterm-256color"
+	if pty && env["TERM"] == "" {
+		env["TERM"] = "xterm-256color"
 	}
-	names := make([]string, 0, len(environment))
-	for name := range environment {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	result := make([]string, 0, len(names))
-	for _, name := range names {
-		result = append(result, name+"="+environment[name])
-	}
-	return result, nil
+	return formatEnvironment(env), nil
 }
 
-func normalizeBaseEnvironment(source []string) []string {
-	if len(source) == 0 {
-		return nil
-	}
-	environment := environmentMap(source)
-	names := make([]string, 0, len(environment))
-	for name := range environment {
+func formatEnvironment(env map[string]string) []string {
+	names := make([]string, 0, len(env))
+	for name := range env {
 		names = append(names, name)
 	}
 	sort.Strings(names)
-	result := make([]string, 0, len(names))
-	for _, name := range names {
-		result = append(result, name+"="+environment[name])
+	result := make([]string, len(names))
+	for i, name := range names {
+		result[i] = name + "=" + env[name]
 	}
 	return result
 }
@@ -419,18 +385,15 @@ func normalizeBaseEnvironment(source []string) []string {
 func environmentMap(source []string) map[string]string {
 	result := make(map[string]string, len(source))
 	for _, entry := range source {
-		name, value, ok := strings.Cut(entry, "=")
-		if !ok || name == "" || strings.IndexByte(name, 0) >= 0 || strings.IndexByte(value, 0) >= 0 {
-			continue
+		if name, value, ok := strings.Cut(entry, "="); ok && name != "" && strings.IndexByte(name, 0) < 0 && strings.IndexByte(value, 0) < 0 {
+			result[name] = value
 		}
-		result[name] = value
 	}
 	return result
 }
 
 func resolveShellExecutable(shell ShellKind, configured string, lookPath func(string) (string, error)) (string, string, error) {
-	configured = strings.TrimSpace(configured)
-	if configured != "" {
+	if configured = strings.TrimSpace(configured); configured != "" {
 		executable, err := validateExecutable(configured)
 		if err != nil {
 			return "", "", err
@@ -443,22 +406,21 @@ func resolveShellExecutable(shell ShellKind, configured string, lookPath func(st
 	if lookPath == nil {
 		return "", "", fmt.Errorf("resolve %s executable: PATH lookup is unavailable", shell)
 	}
-	candidates := []string{"bash"}
-	if shell == ShellPwsh {
+	var candidates []string
+	switch shell {
+	case ShellBash:
+		candidates = []string{"bash"}
+	case ShellPwsh:
 		candidates = []string{"pwsh", "pwsh.exe", "powershell.exe"}
-	} else if shell != ShellBash {
+	default:
 		return "", "", fmt.Errorf("unsupported shell %q", shell)
 	}
 	for _, candidate := range candidates {
-		resolved, err := lookPath(candidate)
-		if err != nil || strings.TrimSpace(resolved) == "" {
-			continue
+		if resolved, err := lookPath(candidate); err == nil && strings.TrimSpace(resolved) != "" {
+			if executable, err := validateExecutable(resolved); err == nil {
+				return executable, shellEngine(shell, executable), nil
+			}
 		}
-		executable, err := validateExecutable(resolved)
-		if err != nil {
-			continue
-		}
-		return executable, shellEngine(shell, executable), nil
 	}
 	return "", "", fmt.Errorf("%s executable was not found", shell)
 }
@@ -476,13 +438,11 @@ func compatibleShellExecutable(shell ShellKind, executable string) bool {
 }
 
 func detectShellVersion(shell ShellKind, executable string) string {
-	var command *exec.Cmd
+	args := []string{"--version"}
 	if shell == ShellPwsh {
-		command = exec.Command(executable, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "$PSVersionTable.PSVersion.ToString()")
-	} else {
-		command = exec.Command(executable, "--version")
+		args = []string{"-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "$PSVersionTable.PSVersion.ToString()"}
 	}
-	output, err := command.Output()
+	output, err := exec.Command(executable, args...).Output()
 	if err != nil {
 		return ""
 	}
@@ -512,14 +472,10 @@ func (output *boundedOutput) Write(value string) {
 	output.content.WriteString(value)
 }
 
-func (output *boundedOutput) String() string { return output.content.String() }
-
 type utf8OutputDecoder struct{ pending []byte }
 
 func (decoder *utf8OutputDecoder) Feed(chunk []byte, final bool) string {
-	data := make([]byte, 0, len(decoder.pending)+len(chunk))
-	data = append(data, decoder.pending...)
-	data = append(data, chunk...)
+	data := append(append(make([]byte, 0, len(decoder.pending)+len(chunk)), decoder.pending...), chunk...)
 	decoder.pending = decoder.pending[:0]
 	var result strings.Builder
 	for len(data) > 0 {
@@ -527,13 +483,12 @@ func (decoder *utf8OutputDecoder) Feed(chunk []byte, final bool) string {
 			decoder.pending = append(decoder.pending, data...)
 			break
 		}
-		runeValue, size := utf8.DecodeRune(data)
-		if runeValue == utf8.RuneError && size == 1 {
+		r, size := utf8.DecodeRune(data)
+		if r == utf8.RuneError && size == 1 {
 			result.WriteRune(utf8.RuneError)
-			data = data[1:]
-			continue
+		} else {
+			result.Write(data[:size])
 		}
-		result.Write(data[:size])
 		data = data[size:]
 	}
 	return result.String()

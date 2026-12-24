@@ -1,7 +1,6 @@
 // Package canonicalstore routes Denova Agent Sessions to their owning product
-// journals. Root writing/chat/image/automation Sessions share the Product
-// Session JSONL, game branches share the Story JSONL, and delegated children
-// keep one self-contained journal below the same Project Store.
+// journals: SQLite sessions.db for writing/chat/image/automation and delegated
+// children, and Story JSONL for game branches.
 package canonicalstore
 
 import (
@@ -11,7 +10,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 
@@ -22,7 +21,6 @@ import (
 
 	"github.com/alfredxw/denova/agent"
 	agentsession "github.com/alfredxw/denova/agent/session"
-	sessionfile "github.com/alfredxw/denova/agent/session/file"
 )
 
 type Store struct {
@@ -38,11 +36,11 @@ func New(dataDir string, registry *project.Registry) (*Store, error) {
 	if dataDir == "" || registry == nil {
 		return nil, fmt.Errorf("canonical Agent Session Store requires data directory and Project Registry")
 	}
-	absolute, err := filepath.Abs(dataDir)
+	abs, err := filepath.Abs(dataDir)
 	if err != nil {
 		return nil, err
 	}
-	return &Store{dataDir: filepath.Clean(absolute), registry: registry, opened: make(map[string]agentsession.Key)}, nil
+	return &Store{dataDir: filepath.Clean(abs), registry: registry, opened: make(map[string]agentsession.Key)}, nil
 }
 
 func (store *Store) Open(ctx context.Context, key agentsession.Key) (agentsession.Log, error) {
@@ -50,15 +48,7 @@ func (store *Store) Open(ctx context.Context, key agentsession.Key) (agentsessio
 	if err != nil {
 		return nil, err
 	}
-	root, child, err := rootSessionKey(key)
-	if err != nil {
-		return nil, err
-	}
-	binding, layout, err := store.resolve(root, true)
-	if err != nil {
-		return nil, err
-	}
-	log, err := store.openResolved(ctx, key, binding, layout, child)
+	log, err := store.openResolved(ctx, key, true, false)
 	if err != nil {
 		return nil, err
 	}
@@ -69,62 +59,40 @@ func (store *Store) Open(ctx context.Context, key agentsession.Key) (agentsessio
 	return log, nil
 }
 
-// Delegation discovery only inspects self-contained child journals. Root
-// product inspection continues through the product's existing read APIs.
+// OpenReader opens a read-only view of a root or delegated child journal.
 func (store *Store) OpenReader(ctx context.Context, key agentsession.Key) (agentsession.Log, error) {
+	return store.openResolved(ctx, key, false, true)
+}
+
+func (store *Store) openResolved(ctx context.Context, key agentsession.Key, requireAvailable, readOnly bool) (agentsession.Log, error) {
 	root, child, err := rootSessionKey(key)
 	if err != nil {
 		return nil, err
 	}
-	binding, layout, err := store.resolve(root, false)
+	binding, layout, err := store.resolve(root, requireAvailable)
 	if err != nil {
 		return nil, err
 	}
-	if !child {
-		if binding.AgentKind == agentrun.AgentKindInteractiveStory {
-			return interactive.OpenAgentReader(ctx, layout.ContentRoot, store.dataDir, binding.StoryID, key)
-		}
-		return productsession.OpenStoreAgentReader(ctx, layout.SessionsDir(), binding.SessionID, key)
-	}
-	path := filepath.Join(layout.SessionsDir(), "children")
-	if _, err := os.Stat(path); err != nil {
-		return nil, err
-	}
-	childStore, err := sessionfile.New(path)
-	if err != nil {
-		return nil, err
-	}
-	return childStore.OpenReader(ctx, key)
+	return store.openLog(ctx, key, binding, layout, child, readOnly)
 }
 
-func (store *Store) openResolved(
-	ctx context.Context,
-	key agentsession.Key,
-	binding agentrun.RuntimeBinding,
-	layout project.Layout,
-	child bool,
-) (agentsession.Log, error) {
-	var (
-		log agentsession.Log
-		err error
-	)
+func (store *Store) openLog(ctx context.Context, key agentsession.Key, binding agentrun.RuntimeBinding, layout project.Layout, child, readOnly bool) (agentsession.Log, error) {
 	if child {
-		childStore, storeErr := sessionfile.New(filepath.Join(layout.SessionsDir(), "children"))
-		if storeErr != nil {
-			return nil, storeErr
+		if readOnly {
+			return productsession.OpenStoreChildAgentReader(ctx, layout.SessionsDir(), key)
 		}
-		log, err = childStore.Open(ctx, key)
-	} else if binding.AgentKind == agentrun.AgentKindInteractiveStory {
-		log, err = interactive.OpenAgentLog(ctx, layout.ContentRoot, store.dataDir, binding.StoryID, key)
-	} else {
-		log, err = productsession.OpenStoreAgentLog(
-			ctx, layout.SessionsDir(), store.dataDir, binding.SessionID, binding.AgentKind, key,
-		)
+		return productsession.OpenStoreChildAgentLog(ctx, layout.SessionsDir(), key)
 	}
-	if err != nil {
-		return nil, err
+	if binding.AgentKind == agentrun.AgentKindInteractiveStory {
+		if readOnly {
+			return interactive.OpenAgentReader(ctx, layout.ContentRoot, store.dataDir, binding.StoryID, key)
+		}
+		return interactive.OpenAgentLog(ctx, layout.ContentRoot, store.dataDir, binding.StoryID, key)
 	}
-	return log, nil
+	if readOnly {
+		return productsession.OpenStoreAgentReader(ctx, layout.SessionsDir(), binding.SessionID, key)
+	}
+	return productsession.OpenStoreAgentLog(ctx, layout.SessionsDir(), store.dataDir, binding.SessionID, binding.AgentKind, key)
 }
 
 func (store *Store) List(ctx context.Context, selector agentsession.Selector) ([]agentsession.Key, error) {
@@ -149,10 +117,10 @@ func (store *Store) List(ctx context.Context, selector agentsession.Selector) ([
 	for _, key := range result {
 		keys = append(keys, cloneKey(key))
 	}
-	sort.Slice(keys, func(left, right int) bool {
-		leftKey, _ := agentsession.CanonicalKey(keys[left])
-		rightKey, _ := agentsession.CanonicalKey(keys[right])
-		return leftKey < rightKey
+	slices.SortFunc(keys, func(a, b agentsession.Key) int {
+		ka, _ := agentsession.CanonicalKey(a)
+		kb, _ := agentsession.CanonicalKey(b)
+		return strings.Compare(ka, kb)
 	})
 	return keys, nil
 }
@@ -174,17 +142,9 @@ func (store *Store) Delete(ctx context.Context, key agentsession.Key) error {
 		return err
 	}
 	if child {
-		childrenDir := filepath.Join(layout.SessionsDir(), "children")
-		if _, statErr := os.Stat(childrenDir); errors.Is(statErr, os.ErrNotExist) {
-			return nil
-		}
-		childStore, storeErr := sessionfile.New(childrenDir)
-		if storeErr != nil {
-			return storeErr
-		}
-		err = childStore.Delete(ctx, key)
+		err = productsession.DeleteStoreAgentKey(ctx, layout.SessionsDir(), key)
 	} else {
-		log, openErr := store.openResolved(ctx, key, binding, layout, false)
+		log, openErr := store.openLog(ctx, key, binding, layout, false, false)
 		if errors.Is(openErr, os.ErrNotExist) {
 			return nil
 		}
@@ -213,8 +173,8 @@ func (store *Store) resolve(key agentsession.Key, requireAvailable bool) (agentr
 		return agentrun.RuntimeBinding{}, project.Layout{}, err
 	}
 	if requireAvailable {
-		_, layout, resolveErr := store.registry.Resolve(binding.ProjectID, true)
-		return binding, layout, resolveErr
+		_, layout, err := store.registry.Resolve(binding.ProjectID, true)
+		return binding, layout, err
 	}
 	record, err := store.registry.Get(binding.ProjectID)
 	if err != nil {
@@ -224,15 +184,19 @@ func (store *Store) resolve(key agentsession.Key, requireAvailable bool) (agentr
 	return binding, layout, err
 }
 
+type discoveryScope struct {
+	agentrun.SessionStorageScope
+	childrenOnly bool
+}
+
 func (store *Store) discover(ctx context.Context, selector agentsession.Selector, result map[string]agentsession.Key) error {
 	scope, err := discoveryScopeForSelector(selector)
 	if err != nil {
 		return err
 	}
-	if scope != nil && scope.ProjectID != "" {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
+	var records []project.Record
+	scoped := scope != nil && scope.ProjectID != ""
+	if scoped {
 		record, getErr := store.registry.Get(scope.ProjectID)
 		if errors.Is(getErr, project.ErrNotFound) {
 			return nil
@@ -240,15 +204,8 @@ func (store *Store) discover(ctx context.Context, selector agentsession.Selector
 		if getErr != nil {
 			return getErr
 		}
-		layout, layoutErr := store.registry.Layout(record)
-		if layoutErr != nil {
-			return layoutErr
-		}
-		return store.discoverLayout(ctx, layout, selector, result, scope)
-	}
-
-	records, err := store.registry.List(true)
-	if err != nil {
+		records = []project.Record{record}
+	} else if records, err = store.registry.List(true); err != nil {
 		return err
 	}
 	for _, record := range records {
@@ -257,6 +214,9 @@ func (store *Store) discover(ctx context.Context, selector agentsession.Selector
 		}
 		layout, layoutErr := store.registry.Layout(record)
 		if layoutErr != nil {
+			if scoped {
+				return layoutErr
+			}
 			continue
 		}
 		if err := store.discoverLayout(ctx, layout, selector, result, scope); err != nil {
@@ -264,11 +224,6 @@ func (store *Store) discover(ctx context.Context, selector agentsession.Selector
 		}
 	}
 	return nil
-}
-
-type discoveryScope struct {
-	agentrun.SessionStorageScope
-	childrenOnly bool
 }
 
 func discoveryScopeForSelector(selector agentsession.Selector) (*discoveryScope, error) {
@@ -291,19 +246,13 @@ func discoveryScopeForSelector(selector agentsession.Selector) (*discoveryScope,
 		}
 		return &discoveryScope{
 			SessionStorageScope: agentrun.SessionStorageScope{
-				ProjectID: binding.ProjectID,
-				SessionID: binding.SessionID,
-				StoryID:   binding.StoryID,
-				Journal:   journal,
+				ProjectID: binding.ProjectID, SessionID: binding.SessionID, StoryID: binding.StoryID, Journal: journal,
 			},
 			childrenOnly: true,
 		}, nil
 	}
 	if scope, ok := agentrun.StorageScopeFromSessionSelector(selector); ok {
-		return &discoveryScope{
-			SessionStorageScope: scope,
-			childrenOnly:        strings.HasPrefix(selector.Namespace, "task."),
-		}, nil
+		return &discoveryScope{SessionStorageScope: scope, childrenOnly: strings.HasPrefix(selector.Namespace, "task.")}, nil
 	}
 	if strings.HasPrefix(selector.Namespace, "task.") {
 		return &discoveryScope{childrenOnly: true}, nil
@@ -311,54 +260,36 @@ func discoveryScopeForSelector(selector agentsession.Selector) (*discoveryScope,
 	return nil, nil
 }
 
-func (store *Store) discoverLayout(
-	ctx context.Context,
-	layout project.Layout,
-	selector agentsession.Selector,
-	result map[string]agentsession.Key,
-	scope *discoveryScope,
-) error {
+func (store *Store) discoverLayout(ctx context.Context, layout project.Layout, selector agentsession.Selector, result map[string]agentsession.Key, scope *discoveryScope) error {
 	if scope == nil || scope.childrenOnly {
-		if err := discoverChildKeys(ctx, layout.SessionsDir(), selector, result); err != nil {
+		if err := discoverSessionKeys(ctx, layout.SessionsDir(), "", true, selector, result); err != nil {
 			return err
 		}
 		if scope != nil {
 			return nil
 		}
 	}
-	if scope == nil {
-		if err := discoverProductKeys(layout.SessionsDir(), "", selector, result); err != nil {
-			return err
-		}
-		return discoverStoryKeys(layout.ContentRoot, store.dataDir, "", selector, result)
+	journalScope, sessionID, storyID := agentrun.SessionJournalAny, "", ""
+	if scope != nil {
+		journalScope, sessionID, storyID = scope.Journal, scope.SessionID, scope.StoryID
 	}
-	switch scope.Journal {
+	switch journalScope {
 	case agentrun.SessionJournalAny:
-		if err := discoverProductKeys(layout.SessionsDir(), scope.SessionID, selector, result); err != nil {
+		if err := discoverSessionKeys(ctx, layout.SessionsDir(), sessionID, false, selector, result); err != nil {
 			return err
 		}
-		return discoverStoryKeys(layout.ContentRoot, store.dataDir, scope.StoryID, selector, result)
+		return discoverStoryKeys(layout.ContentRoot, store.dataDir, storyID, selector, result)
 	case agentrun.SessionJournalProduct:
-		return discoverProductKeys(layout.SessionsDir(), scope.SessionID, selector, result)
+		return discoverSessionKeys(ctx, layout.SessionsDir(), sessionID, false, selector, result)
 	case agentrun.SessionJournalStory:
-		return discoverStoryKeys(layout.ContentRoot, store.dataDir, scope.StoryID, selector, result)
+		return discoverStoryKeys(layout.ContentRoot, store.dataDir, storyID, selector, result)
 	default:
-		return fmt.Errorf("unsupported Agent Session journal scope %d", scope.Journal)
+		return fmt.Errorf("unsupported Agent Session journal scope %d", journalScope)
 	}
 }
 
-func discoverChildKeys(ctx context.Context, sessionsDir string, selector agentsession.Selector, result map[string]agentsession.Key) error {
-	childrenDir := filepath.Join(sessionsDir, "children")
-	if _, err := os.Stat(childrenDir); errors.Is(err, os.ErrNotExist) {
-		return nil
-	} else if err != nil {
-		return err
-	}
-	store, err := sessionfile.New(childrenDir)
-	if err != nil {
-		return err
-	}
-	keys, err := store.List(ctx, selector)
+func discoverSessionKeys(ctx context.Context, sessionsDir, sessionID string, childOnly bool, selector agentsession.Selector, result map[string]agentsession.Key) error {
+	keys, err := productsession.ListStoreAgentKeys(ctx, sessionsDir, sessionID, childOnly)
 	if err != nil {
 		return err
 	}
@@ -366,51 +297,19 @@ func discoverChildKeys(ctx context.Context, sessionsDir string, selector agentse
 	return nil
 }
 
-func discoverProductKeys(
-	sessionsDir string,
-	sessionID string,
-	selector agentsession.Selector,
-	result map[string]agentsession.Key,
-) error {
-	paths, err := filepath.Glob(filepath.Join(sessionsDir, "*.jsonl"))
-	if err != nil {
-		return err
-	}
-	for _, path := range paths {
-		if sessionID != "" && strings.TrimSuffix(filepath.Base(path), ".jsonl") != sessionID {
-			continue
-		}
-		keys, readErr := productsession.AgentSessionKeys(path)
-		if readErr != nil {
-			return readErr
-		}
-		rememberKeys(keys, selector, result)
-	}
-	return nil
-}
-
-func discoverStoryKeys(
-	contentRoot string,
-	dataDir string,
-	storyID string,
-	selector agentsession.Selector,
-	result map[string]agentsession.Key,
-) error {
+func discoverStoryKeys(contentRoot, dataDir, storyID string, selector agentsession.Selector, result map[string]agentsession.Key) error {
 	paths, err := filepath.Glob(filepath.Join(contentRoot, "interactive", "story", "story-*.jsonl"))
 	if err != nil {
 		return err
 	}
 	for _, path := range paths {
 		name := strings.TrimSuffix(strings.TrimPrefix(filepath.Base(path), "story-"), ".jsonl")
-		if name == "" {
+		if name == "" || (storyID != "" && name != storyID) {
 			continue
 		}
-		if storyID != "" && name != storyID {
-			continue
-		}
-		keys, readErr := interactive.AgentSessionKeys(contentRoot, dataDir, name)
-		if readErr != nil {
-			return readErr
+		keys, err := interactive.AgentSessionKeys(contentRoot, dataDir, name)
+		if err != nil {
+			return err
 		}
 		rememberKeys(keys, selector, result)
 	}
@@ -419,19 +318,16 @@ func discoverStoryKeys(
 
 func rememberKeys(keys []agentsession.Key, selector agentsession.Selector, result map[string]agentsession.Key) {
 	for _, key := range keys {
-		if !selector.Matches(key) {
-			continue
-		}
-		canonical, err := agentsession.CanonicalKey(key)
-		if err == nil {
-			result[canonical] = cloneKey(key)
+		if selector.Matches(key) {
+			if canonical, err := agentsession.CanonicalKey(key); err == nil {
+				result[canonical] = cloneKey(key)
+			}
 		}
 	}
 }
 
 func rootSessionKey(key agentsession.Key) (agentsession.Key, bool, error) {
-	root := key
-	child := false
+	root, child := key, false
 	for depth := 0; strings.HasPrefix(root.Namespace, "task."); depth++ {
 		if depth >= agentsession.MaxAttributes {
 			return agentsession.Key{}, false, fmt.Errorf("delegated Agent Session ancestry exceeds limit")

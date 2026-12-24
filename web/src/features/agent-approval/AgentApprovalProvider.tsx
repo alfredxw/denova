@@ -1,99 +1,49 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { createContext, useContext, useMemo, type ReactNode } from 'react'
 import { fetchSettings, patchSettings } from '@/features/settings/api'
 import { GLOBAL_SETTINGS_TARGET, subscribeSettingsTarget } from '@/features/settings/query'
 import type { LayeredSettings } from '@/features/settings/types'
-import {
-  DEFAULT_AGENT_APPROVAL_MODE,
-  normalizeAgentApprovalMode,
-  type AgentApprovalMode,
-} from './modes'
+import { DEFAULT_AGENT_APPROVAL_MODE, normalizeAgentApprovalMode, type AgentApprovalMode } from './modes'
 
-interface AgentApprovalContextValue {
-  mode: AgentApprovalMode
-  initialized: boolean
-  saving: boolean
-  setMode: (mode: AgentApprovalMode) => Promise<boolean>
-}
-
-const AgentApprovalContext = createContext<AgentApprovalContextValue>({
-  mode: DEFAULT_AGENT_APPROVAL_MODE,
-  initialized: false,
-  saving: false,
-  setMode: async () => false,
-})
-
-const LOAD_FAILURE_APPROVAL_MODE: AgentApprovalMode = 'ask'
+interface AgentApprovalContextValue { mode: AgentApprovalMode; initialized: boolean; saving: boolean; setMode: (mode: AgentApprovalMode) => Promise<boolean> }
+const AgentApprovalContext = createContext<AgentApprovalContextValue>({ mode: DEFAULT_AGENT_APPROVAL_MODE, initialized: false, saving: false, setMode: async () => false })
+const extractMode = (s: Pick<LayeredSettings, 'user' | 'effective'>) => normalizeAgentApprovalMode(s.user?.agent_approval_mode) || normalizeAgentApprovalMode(s.effective?.agent_approval_mode)
 
 export function AgentApprovalProvider({ children }: { children: ReactNode }) {
-  const [mode, setModeState] = useState<AgentApprovalMode>(DEFAULT_AGENT_APPROVAL_MODE)
-  const [initialized, setInitialized] = useState(false)
-  const [saving, setSaving] = useState(false)
+  const [state, setState] = useState<{ mode: AgentApprovalMode; initialized: boolean; saving: boolean }>({ mode: DEFAULT_AGENT_APPROVAL_MODE, initialized: false, saving: false })
   const savingRef = useRef(false)
 
   useEffect(() => {
     let active = true
-    setInitialized(false)
-    void fetchSettings().then((settings) => {
-      if (!active) return
-      setModeState(resolveAgentApprovalMode(settings))
-      setInitialized(true)
-    }).catch((reason) => {
-      if (!active) return
-      console.error('[features/agent-approval/AgentApprovalProvider.tsx] failed to load the user safety mode; falling back to Ask', reason)
-      setModeState(LOAD_FAILURE_APPROVAL_MODE)
-      setInitialized(true)
-    })
-    return () => { active = false }
+    setState((s) => ({ ...s, initialized: false }))
+    void fetchSettings()
+      .then((settings) => { if (active) setState((s) => ({ ...s, mode: extractMode(settings) || DEFAULT_AGENT_APPROVAL_MODE, initialized: true })) })
+      .catch((reason) => {
+        if (!active) return
+        console.error('[features/agent-approval/AgentApprovalProvider.tsx] failed to load the user safety mode; falling back to Ask', reason)
+        setState((s) => ({ ...s, mode: 'ask', initialized: true }))
+      })
+    const unsub = subscribeSettingsTarget(GLOBAL_SETTINGS_TARGET, (settings) => setState((s) => ({ ...s, mode: extractMode(settings) || DEFAULT_AGENT_APPROVAL_MODE, initialized: true })))
+    return () => { active = false; unsub() }
   }, [])
 
-  const persistMode = useCallback(async (next: AgentApprovalMode) => {
+  const setMode = useCallback(async (next: AgentApprovalMode) => {
     if (savingRef.current) return false
-    savingRef.current = true
-    setSaving(true)
+    savingRef.current = true; setState((s) => ({ ...s, saving: true }))
     try {
-      const settings = await patchSettings('user', { agent_approval_mode: next })
-      const saved = normalizeAgentApprovalMode(settings.user?.agent_approval_mode)
-        || normalizeAgentApprovalMode(settings.effective?.agent_approval_mode)
+      const saved = extractMode(await patchSettings('user', { agent_approval_mode: next }))
       if (!saved) throw new Error('server response did not include the saved user mode')
-      setModeState(saved)
-      setInitialized(true)
+      setState({ mode: saved, initialized: true, saving: false })
       return true
     } catch (reason) {
       console.error('[agent-approval] failed to save the user safety mode', reason)
+      setState((s) => ({ ...s, saving: false }))
       return false
-    } finally {
-      savingRef.current = false
-      setSaving(false)
-    }
+    } finally { savingRef.current = false }
   }, [])
 
-  useEffect(() => {
-    return subscribeSettingsTarget(GLOBAL_SETTINGS_TARGET, (settings) => {
-      setModeState(resolveAgentApprovalMode(settings))
-      setInitialized(true)
-    })
-  }, [])
-
-  const value = useMemo<AgentApprovalContextValue>(() => ({
-    mode,
-    initialized,
-    saving,
-    setMode: persistMode,
-  }), [initialized, mode, persistMode, saving])
-
-  return (
-    <AgentApprovalContext.Provider value={value}>
-      {children}
-    </AgentApprovalContext.Provider>
-  )
+  const value = useMemo<AgentApprovalContextValue>(() => ({ ...state, setMode }), [setMode, state])
+  return <AgentApprovalContext.Provider value={value}>{children}</AgentApprovalContext.Provider>
 }
 
-export function useAgentApprovalMode() {
-  return useContext(AgentApprovalContext)
-}
-
-function resolveAgentApprovalMode(settings: Pick<LayeredSettings, 'user' | 'effective'>): AgentApprovalMode {
-  return normalizeAgentApprovalMode(settings.user?.agent_approval_mode)
-    || normalizeAgentApprovalMode(settings.effective?.agent_approval_mode)
-    || DEFAULT_AGENT_APPROVAL_MODE
-}
+export const useAgentApprovalMode = () => useContext(AgentApprovalContext)

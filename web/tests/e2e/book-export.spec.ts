@@ -70,7 +70,6 @@ test('exports full book, volume, intermediate group, chapter directory, section 
   await vol2Toggle.click()
   await expect(vol2Toggle).toHaveAttribute('aria-expanded', 'true')
   await dialog.getByRole('radio', { name: '第一卷 风起', exact: true }).click()
-  await page.screenshot({ path: testInfo.outputPath('export-outline-dark-desktop.png'), animations: 'disabled' })
   const vol1 = await triggerExportAndRead(page, '导出 TXT')
   expect(vol1.filename).toContain('第一卷 风起.txt')
   expect(vol1.text).toContain('卷一第一章正文。')
@@ -114,7 +113,6 @@ test('exports full book, volume, intermediate group, chapter directory, section 
   await page.getByRole('option', { name: '第二章 追光', exact: true }).click()
   await dialog.getByLabel('结束', { exact: true }).click()
   await page.getByRole('option', { name: '第三章 破晓', exact: true }).click()
-  await page.screenshot({ path: testInfo.outputPath('export-range-dark-desktop.png'), animations: 'disabled' })
   const range = await triggerExportAndRead(page, '导出 TXT')
   expect(range.filename).toContain('第二章 追光-第三章 破晓.txt')
   expect(range.text).not.toContain('卷一第一章正文。')
@@ -173,7 +171,6 @@ test('renders empty state and long titles cleanly in English light theme on a 32
   await expect(dialog.getByRole('button', { name: 'Export TXT', exact: true })).toBeDisabled()
   await page.setViewportSize({ width: 320, height: 760 })
   expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBe(true)
-  await page.screenshot({ path: testInfo.outputPath('export-empty-light-320.png'), animations: 'disabled' })
   await dialog.getByRole('button', { name: 'Cancel', exact: true }).click()
 
   const longBook = await createAndOpenBook(request, 'Chronicles of the Endless Horizon Across Forgotten Galaxies')
@@ -197,9 +194,7 @@ test('renders empty state and long titles cleanly in English light theme on a 32
   await page.setViewportSize({ width: 320, height: 760 })
   await dialog.getByRole('radio', { name: 'By outline', exact: true }).click()
   expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBe(true)
-  await page.screenshot({ path: testInfo.outputPath('export-outline-light-320.png'), animations: 'disabled' })
 
   await dialog.getByRole('radio', { name: 'Range', exact: true }).click()
   expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBe(true)
-  await page.screenshot({ path: testInfo.outputPath('export-range-light-320.png'), animations: 'disabled' })
 })

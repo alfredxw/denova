@@ -38,7 +38,6 @@ test('applies an Agent edit and supports review and undo', { tag: '@smoke' }, as
   })).toBe(true)
   await expect.poll(() => page.locator('[data-nova-timeline-attachment]').evaluate(element => (element as HTMLElement).style.height)).toBe('auto')
   await expect(page.locator('[data-agent-execution-process]').getByRole('button').last()).toHaveAttribute('aria-expanded', 'true')
-  await page.screenshot({ path: test.info().outputPath('completed-agent-review.png') })
   await expect.poll(async () => (await readProjectFile(request, book.projectId, chapterPath)).content)
     .toContain('Agent 已通过工具完成修改。')
 

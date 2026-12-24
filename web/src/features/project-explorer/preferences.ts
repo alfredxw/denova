@@ -5,107 +5,56 @@ export interface ProjectExplorerPreferences {
   treeVisible: boolean
 }
 
-const PROJECT_EXPLORER_PREFERENCES_VERSION = 1
 const MAX_EXPANDED_PATHS = 192
+const preferencesKey = (projectId: string) => `nova.project-explorer.preferences.v1:${projectId}`
+const normalizeExpandedPaths = (value: unknown): string[] =>
+  Array.isArray(value) ? [...new Set(value.filter((p): p is string => typeof p === 'string' && Boolean(p)))].slice(-MAX_EXPANDED_PATHS) : []
 
-export function readProjectExplorerPreferences(
-  projectId: string,
-  initialExpandedPaths: readonly string[] = [],
-): ProjectExplorerPreferences {
-  const fallback = defaultPreferences(initialExpandedPaths)
+export function readProjectExplorerPreferences(projectId: string, initialExpandedPaths: readonly string[] = []): ProjectExplorerPreferences {
+  const fallback: ProjectExplorerPreferences = { expandedPaths: normalizeExpandedPaths(initialExpandedPaths), treeVisible: true }
   try {
     const raw = window.localStorage.getItem(preferencesKey(projectId))
     if (!raw) return fallback
     const parsed = JSON.parse(raw) as Partial<ProjectExplorerPreferences>
-    return {
-      expandedPaths: normalizeExpandedPaths(parsed.expandedPaths),
-      treeVisible: parsed.treeVisible !== false,
-    }
+    return { expandedPaths: normalizeExpandedPaths(parsed.expandedPaths), treeVisible: parsed.treeVisible !== false }
   } catch {
     return fallback
   }
 }
 
-export function persistProjectExplorerPreferences(
-  projectId: string,
-  preferences: ProjectExplorerPreferences,
-) {
+export function persistProjectExplorerPreferences(projectId: string, preferences: ProjectExplorerPreferences) {
   try {
     window.localStorage.setItem(preferencesKey(projectId), JSON.stringify({
       expandedPaths: normalizeExpandedPaths(preferences.expandedPaths),
       treeVisible: preferences.treeVisible,
     }))
-  } catch {
-    // Browsing remains available when persistence is blocked by the host webview.
-  }
+  } catch { /* ignore storage errors in restricted webviews */ }
 }
 
 /** Owns project-scoped Explorer layout state for every surface using the shared tree. */
-export function useProjectExplorerPreferences(
-  projectId: string,
-  initialExpandedPaths: readonly string[] = [],
-) {
-  // Callers keep one hook instance bound to one stable Project ID. Surfaces that can switch
-  // projects key their Explorer by Project ID so state from two projects is never interleaved.
-  const [preferences, setPreferences] = useState<ProjectExplorerPreferences>(() => (
-    readProjectExplorerPreferences(projectId, initialExpandedPaths)
-  ))
+export function useProjectExplorerPreferences(projectId: string, initialExpandedPaths: readonly string[] = []) {
+  const [preferences, setPreferences] = useState<ProjectExplorerPreferences>(() => readProjectExplorerPreferences(projectId, initialExpandedPaths))
 
-  useEffect(() => {
-    persistProjectExplorerPreferences(projectId, preferences)
-  }, [preferences, projectId])
+  useEffect(() => { persistProjectExplorerPreferences(projectId, preferences) }, [preferences, projectId])
 
-  const setTreeVisible = useCallback((treeVisible: boolean) => {
-    setPreferences((current) => ({ ...current, treeVisible }))
-  }, [])
+  const setTreeVisible = useCallback((treeVisible: boolean) => setPreferences((c) => ({ ...c, treeVisible })), [])
   const setDirectoryExpanded = useCallback((path: string, expanded: boolean) => {
-    setPreferences((current) => {
-      const paths = new Set(current.expandedPaths)
-      if (expanded) paths.add(path)
-      else paths.delete(path)
-      return { ...current, expandedPaths: [...paths] }
+    setPreferences((c) => {
+      const paths = new Set(c.expandedPaths)
+      if (expanded) paths.add(path); else paths.delete(path)
+      return { ...c, expandedPaths: [...paths] }
     })
   }, [])
-  const collapseAll = useCallback(() => {
-    setPreferences((current) => ({ ...current, expandedPaths: [] }))
-  }, [])
+  const collapseAll = useCallback(() => setPreferences((c) => ({ ...c, expandedPaths: [] })), [])
   const removeBranch = useCallback((branch: string) => {
-    setPreferences((current) => ({
-      ...current,
-      expandedPaths: current.expandedPaths.filter((path) => path !== branch && !path.startsWith(`${branch}/`)),
-    }))
+    setPreferences((c) => ({ ...c, expandedPaths: c.expandedPaths.filter((p) => p !== branch && !p.startsWith(`${branch}/`)) }))
   }, [])
   const relocateBranch = useCallback((from: string, to: string) => {
-    setPreferences((current) => ({
-      ...current,
-      expandedPaths: current.expandedPaths.map((path) => {
-        if (path === from) return to
-        if (path.startsWith(`${from}/`)) return `${to}${path.slice(from.length)}`
-        return path
-      }),
+    setPreferences((c) => ({
+      ...c,
+      expandedPaths: c.expandedPaths.map((p) => (p === from ? to : p.startsWith(`${from}/`) ? `${to}${p.slice(from.length)}` : p)),
     }))
   }, [])
 
-  return {
-    preferences,
-    setTreeVisible,
-    setDirectoryExpanded,
-    collapseAll,
-    removeBranch,
-    relocateBranch,
-  }
-}
-
-function defaultPreferences(initialExpandedPaths: readonly string[]): ProjectExplorerPreferences {
-  return { expandedPaths: normalizeExpandedPaths(initialExpandedPaths), treeVisible: true }
-}
-
-function normalizeExpandedPaths(value: unknown): string[] {
-  if (!Array.isArray(value)) return []
-  return [...new Set(value.filter((path): path is string => typeof path === 'string' && Boolean(path)))]
-    .slice(-MAX_EXPANDED_PATHS)
-}
-
-function preferencesKey(projectId: string) {
-  return `nova.project-explorer.preferences.v${PROJECT_EXPLORER_PREFERENCES_VERSION}:${projectId}`
+  return { preferences, setTreeVisible, setDirectoryExpanded, collapseAll, removeBranch, relocateBranch }
 }

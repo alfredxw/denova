@@ -12,7 +12,6 @@ import (
 	agenttool "github.com/alfredxw/denova/agent/tool"
 )
 
-// ShellKind is the command language presented to the model.
 type ShellKind string
 
 const (
@@ -20,9 +19,6 @@ const (
 	ShellPwsh ShellKind = "pwsh"
 )
 
-// ProcessStatus distinguishes completed command failure from tool protocol or
-// process-start errors. Non-zero exit, cancellation, and timeout are expected
-// structured outcomes rather than opaque tool errors.
 type ProcessStatus string
 
 const (
@@ -32,8 +28,6 @@ const (
 	ProcessStatusTimedOut  ProcessStatus = "timed_out"
 )
 
-// CommandRequest is the provider-neutral request accepted by a Process
-// Adapter. TimeoutSeconds zero means no command deadline.
 type CommandRequest struct {
 	Command        string
 	Cwd            string
@@ -42,7 +36,6 @@ type CommandRequest struct {
 	TimeoutSeconds int
 }
 
-// CommandResult is the final structured outcome of one foreground process.
 type CommandResult struct {
 	Status          ProcessStatus
 	Shell           ShellKind
@@ -59,20 +52,13 @@ type CommandResult struct {
 	TimeoutSeconds  int
 }
 
-// CommandRunner executes one foreground command and reports its merged
-// stdout/stderr stream in arrival order. Identity covers shell resolution,
-// workspace scope, environment policy, and execution semantics. The bounded
-// final result must retain the same output needed by the next model step.
 type CommandRunner interface {
 	Identity() agentschema.CapabilityIdentity
 	Run(context.Context, CommandRequest, func(string)) (CommandResult, error)
 }
 
-// CommandRunGuard coordinates a process with other workspace mutation paths.
-// Denova injects workspacechange.WithExclusiveWorkspace here.
 type CommandRunGuard func(context.Context, func() error) error
 
-// CommandRunnerOptions configure the reusable local Process implementation.
 type CommandRunnerOptions struct {
 	Workspace       *LocalWorkspace
 	Shell           ShellKind
@@ -90,14 +76,10 @@ type commandInput struct {
 	TimeoutSeconds int               `json:"timeout_seconds,omitempty" jsonschema:"minimum=0" jsonschema_description:"Command deadline in seconds; zero or omitted means unlimited."`
 }
 
-// Bash defines the Unix Bash tool. Callers register it only on platforms where
-// Bash is the intended command language.
 func Bash(runner CommandRunner, options ...DefinitionOption) (agenttool.ToolDefinition, error) {
 	return commandTool("bash", ShellBash, runner, options...)
 }
 
-// Pwsh defines the Windows PowerShell tool. The result reports whether the
-// actual engine is modern pwsh or the controlled Windows PowerShell fallback.
 func Pwsh(runner CommandRunner, options ...DefinitionOption) (agenttool.ToolDefinition, error) {
 	return commandTool("pwsh", ShellPwsh, runner, options...)
 }
@@ -109,9 +91,9 @@ func commandTool(name string, shell ShellKind, runner CommandRunner, options ...
 	if err := validateAdapterIdentity(name+" CommandRunner", runner.Identity()); err != nil {
 		return agenttool.ToolDefinition{}, err
 	}
-	description := "Execute one foreground " + string(shell) + " command from a workspace directory. stdout and stderr are streamed in arrival order. Optional env, timeout, and PTY are explicit; background jobs are unsupported."
+	desc := "Execute one foreground " + string(shell) + " command from a workspace directory. stdout and stderr are streamed in arrival order. Optional env, timeout, and PTY are explicit; background jobs are unsupported."
 	descriptor := shellDescriptor(options...)
-	tool, err := agenttool.InferTool(name, description, func(ctx context.Context, input commandInput) (agentschema.ToolResult, error) {
+	tool, err := agenttool.InferTool(name, desc, func(ctx context.Context, input commandInput) (agentschema.ToolResult, error) {
 		if strings.TrimSpace(input.Command) == "" {
 			return agentschema.ToolResult{}, errors.New("command is required")
 		}
@@ -119,11 +101,8 @@ func commandTool(name string, shell ShellKind, runner CommandRunner, options ...
 			return agentschema.ToolResult{}, fmt.Errorf("command exceeds the %d-byte limit", maxCommandBytes)
 		}
 		result, err := runner.Run(ctx, CommandRequest{
-			Command: input.Command, Cwd: input.Cwd, Env: input.Env,
-			PTY: input.PTY, TimeoutSeconds: input.TimeoutSeconds,
-		}, func(delta string) {
-			agenttool.EmitToolProgress(ctx, delta)
-		})
+			Command: input.Command, Cwd: input.Cwd, Env: input.Env, PTY: input.PTY, TimeoutSeconds: input.TimeoutSeconds,
+		}, func(delta string) { agenttool.EmitToolProgress(ctx, delta) })
 		if err != nil {
 			return agentschema.ToolResult{}, err
 		}
@@ -135,14 +114,17 @@ func commandTool(name string, shell ShellKind, runner CommandRunner, options ...
 		return commandToolResult(result, descriptor.MaxResultBytes)
 	})
 	return agenttool.ToolDefinition{
-		Tool: tool, Descriptor: descriptor,
-		ImplementationIdentity: toolsetIdentity("tools.process."+name, runner.Identity()),
+		Tool: tool, Descriptor: descriptor, ImplementationIdentity: toolsetIdentity("tools.process."+name, runner.Identity()),
 	}, err
 }
 
-type processRecovery struct {
-	Retryable  bool   `json:"retryable"`
-	Suggestion string `json:"suggestion,omitempty"`
+type processArtifactRef struct {
+	Purpose         agentschema.ToolArtifactPurpose `json:"purpose"`
+	ReadablePath    string                          `json:"readable_path"`
+	ContentType     string                          `json:"content_type"`
+	EstimatedBytes  int64                           `json:"estimated_bytes"`
+	EstimatedTokens int                             `json:"estimated_tokens"`
+	Complete        bool                            `json:"complete"`
 }
 
 type processEnvelope struct {
@@ -159,19 +141,7 @@ type processEnvelope struct {
 	OutputBytes     int64               `json:"output_bytes"`
 	Artifact        *processArtifactRef `json:"artifact,omitempty"`
 	ArtifactError   string              `json:"artifact_error,omitempty"`
-	Recovery        processRecovery     `json:"recovery"`
-}
-
-// processArtifactRef is the only artifact projection placed in normal model
-// context. The host keeps IDs, compatibility aliases, and optional hashes in
-// durable metadata; the model only needs the ordinary-readable path and size.
-type processArtifactRef struct {
-	Purpose         agentschema.ToolArtifactPurpose `json:"purpose"`
-	ReadablePath    string                          `json:"readable_path"`
-	ContentType     string                          `json:"content_type"`
-	EstimatedBytes  int64                           `json:"estimated_bytes"`
-	EstimatedTokens int                             `json:"estimated_tokens"`
-	Complete        bool                            `json:"complete"`
+	Recovery        resultRecovery      `json:"recovery"`
 }
 
 func commandToolResult(result CommandResult, maxResultBytes int) (agentschema.ToolResult, error) {
@@ -182,15 +152,13 @@ func commandToolResult(result CommandResult, maxResultBytes int) (agentschema.To
 			result.Status = ProcessStatusFailed
 		}
 	}
-	recovery := processRecovery{}
+	var recovery resultRecovery
 	switch result.Status {
-	case ProcessStatusSuccess:
+	case ProcessStatusSuccess, ProcessStatusCancelled:
 	case ProcessStatusFailed:
-		recovery = processRecovery{Retryable: true, Suggestion: "Inspect the merged output and correct the command."}
+		recovery = resultRecovery{Retryable: true, Suggestion: "Inspect the merged output and correct the command."}
 	case ProcessStatusTimedOut:
-		recovery = processRecovery{Retryable: true, Suggestion: "Narrow the command or explicitly increase timeout_seconds."}
-	case ProcessStatusCancelled:
-		recovery = processRecovery{Retryable: false}
+		recovery = resultRecovery{Retryable: true, Suggestion: "Narrow the command or explicitly increase timeout_seconds."}
 	default:
 		return agentschema.ToolResult{}, fmt.Errorf("process returned unsupported status %q", result.Status)
 	}
@@ -198,70 +166,67 @@ func commandToolResult(result CommandResult, maxResultBytes int) (agentschema.To
 	if err != nil {
 		return agentschema.ToolResult{}, err
 	}
-	if result.Artifact != nil && !completeCommandArtifact(*result.Artifact) {
-		result.Artifact = nil
-		artifactFailure = agentschema.ToolArtifactFailureCommit
+	var artifactRef *processArtifactRef
+	if a := result.Artifact; a != nil {
+		path, ct := strings.TrimSpace(a.ReadablePath), strings.TrimSpace(a.ContentType)
+		if !a.Complete || a.Purpose != agentschema.ToolArtifactPurposeCompleteToolOutput || path == "" || ct == "" {
+			result.Artifact = nil
+			artifactFailure = agentschema.ToolArtifactFailureCommit
+		} else if artifactFailure != "" {
+			return agentschema.ToolResult{}, errors.New("process returned both a complete artifact and an artifact failure")
+		} else {
+			artifactRef = &processArtifactRef{a.Purpose, path, ct, a.EstimatedBytes, a.EstimatedTokens, a.Complete}
+		}
 	}
-	if result.Artifact != nil && artifactFailure != "" {
-		return agentschema.ToolResult{}, errors.New("process returned both a complete artifact and an artifact failure")
-	}
-	metadata := processEnvelope{
-		Schema: "process.result.v1", Status: result.Status, Shell: result.Shell,
-		Engine: result.Engine, Version: result.Version, ExitCode: result.ExitCode,
-		Cwd: result.Cwd, PTY: result.PTY, TimeoutSeconds: result.TimeoutSeconds,
-		OutputTruncated: result.OutputTruncated, OutputBytes: result.OutputBytes,
-		Artifact: processModelArtifactRef(result.Artifact), ArtifactError: artifactFailure, Recovery: recovery,
-	}
-	if metadata.OutputTruncated && metadata.Artifact == nil && metadata.ArtifactError == "" {
-		metadata.ArtifactError = agentschema.ToolArtifactFailureStoreUnavailable
-	}
-	encoded, err := json.Marshal(metadata)
-	if err != nil {
-		return agentschema.ToolResult{}, fmt.Errorf("serialize process result: %w", err)
-	}
-	if len(encoded) > maxResultBytes {
-		return agentschema.ToolResult{}, fmt.Errorf("process result metadata exceeds the %d-byte result limit", maxResultBytes)
+	meta := processEnvelope{
+		Schema: "process.result.v1", Status: result.Status, Shell: result.Shell, Engine: result.Engine,
+		Version: result.Version, ExitCode: result.ExitCode, Cwd: result.Cwd, PTY: result.PTY,
+		TimeoutSeconds: result.TimeoutSeconds, OutputTruncated: result.OutputTruncated,
+		OutputBytes: result.OutputBytes, Artifact: artifactRef, ArtifactError: artifactFailure, Recovery: recovery,
 	}
 	output := result.Output
 	if output == "" && result.Status == ProcessStatusSuccess {
 		output = "[Command executed successfully with no output]"
 	}
-	available := maxResultBytes - len(encoded)
-	if output != "" && available > 0 {
-		available-- // newline separating the mandatory envelope from output
-	}
-	projected, truncated := truncateUTF8WithMarker(output, "\n"+processTruncatedMarker, max(0, available))
-	if truncated && (!metadata.OutputTruncated || metadata.Artifact == nil && metadata.ArtifactError == "") {
-		metadata.OutputTruncated = true
-		if metadata.Artifact == nil && metadata.ArtifactError == "" {
-			metadata.ArtifactError = agentschema.ToolArtifactFailureStoreUnavailable
+	var encoded []byte
+	var projected string
+	for pass := 0; pass < 2; pass++ {
+		if meta.OutputTruncated && meta.Artifact == nil && meta.ArtifactError == "" {
+			meta.ArtifactError = agentschema.ToolArtifactFailureStoreUnavailable
 		}
-		encoded, err = json.Marshal(metadata)
-		if err != nil {
-			return agentschema.ToolResult{}, fmt.Errorf("serialize truncated process result: %w", err)
+		if encoded, err = json.Marshal(meta); err != nil {
+			return agentschema.ToolResult{}, fmt.Errorf("serialize process result: %w", err)
 		}
 		if len(encoded) > maxResultBytes {
 			return agentschema.ToolResult{}, fmt.Errorf("process result metadata exceeds the %d-byte result limit", maxResultBytes)
 		}
-		available = maxResultBytes - len(encoded)
-		if output != "" && available > 0 {
-			available--
+		avail := maxResultBytes - len(encoded)
+		if output != "" && avail > 0 {
+			avail--
 		}
-		projected, _ = truncateUTF8WithMarker(output, "\n"+processTruncatedMarker, max(0, available))
+		var truncated bool
+		projected, truncated = truncateUTF8WithMarker(output, "\n"+processTruncatedMarker, max(0, avail))
+		if !truncated || (meta.OutputTruncated && (meta.Artifact != nil || meta.ArtifactError != "")) {
+			break
+		}
+		meta.OutputTruncated = true
 	}
 	content := string(encoded)
 	if projected != "" {
 		content += "\n" + projected
 	}
+	origBytes := processOriginalResultBytes(len(encoded), output, meta.OutputBytes)
+	var persistence *agentschema.ToolArtifactPersistence
+	if meta.Artifact != nil {
+		persistence = &agentschema.ToolArtifactPersistence{Attempted: true, Complete: true}
+	} else if meta.ArtifactError != "" {
+		persistence = &agentschema.ToolArtifactPersistence{Attempted: true, FailureReason: meta.ArtifactError}
+	}
 	toolResult := agentschema.ToolResult{
-		ModelContent: content, DisplayContent: content, Details: encoded,
-		Status: agentschema.ToolResultSuccess,
+		ModelContent: content, DisplayContent: content, Details: encoded, Status: agentschema.ToolResultSuccess,
 		Metadata: agentschema.ToolResultMetadata{
-			OriginalModelBytes:   processOriginalResultBytes(len(encoded), output, metadata.OutputBytes),
-			OriginalDisplayBytes: processOriginalResultBytes(len(encoded), output, metadata.OutputBytes),
-			ModelTruncated:       metadata.OutputTruncated,
-			DisplayTruncated:     metadata.OutputTruncated,
-			ArtifactPersistence:  commandArtifactPersistence(metadata),
+			OriginalModelBytes: origBytes, OriginalDisplayBytes: origBytes,
+			ModelTruncated: meta.OutputTruncated, DisplayTruncated: meta.OutputTruncated, ArtifactPersistence: persistence,
 		},
 	}
 	if result.Artifact != nil {
@@ -270,82 +235,42 @@ func commandToolResult(result CommandResult, maxResultBytes int) (agentschema.To
 	return toolResult, nil
 }
 
-func completeCommandArtifact(artifact agentschema.ToolArtifactRef) bool {
-	path := strings.TrimSpace(artifact.ReadablePath)
-	contentType := strings.TrimSpace(artifact.ContentType)
-	return artifact.Complete && artifact.Purpose == agentschema.ToolArtifactPurposeCompleteToolOutput && path != "" && contentType != ""
-}
-
-func processModelArtifactRef(artifact *agentschema.ToolArtifactRef) *processArtifactRef {
-	if artifact == nil {
-		return nil
-	}
-	path := strings.TrimSpace(artifact.ReadablePath)
-	contentType := strings.TrimSpace(artifact.ContentType)
-	estimatedBytes := artifact.EstimatedBytes
-	return &processArtifactRef{
-		Purpose: artifact.Purpose, ReadablePath: path, ContentType: contentType,
-		EstimatedBytes: estimatedBytes, EstimatedTokens: artifact.EstimatedTokens, Complete: artifact.Complete,
-	}
-}
-
 func commandArtifactFailure(value string) (string, error) {
 	switch value {
-	case "":
-		return "", nil
-	case agentschema.ToolArtifactFailureStoreUnavailable, agentschema.ToolArtifactFailureBegin,
+	case "", agentschema.ToolArtifactFailureStoreUnavailable, agentschema.ToolArtifactFailureBegin,
 		agentschema.ToolArtifactFailureWrite, agentschema.ToolArtifactFailureCommit:
 		return value, nil
 	default:
-		// CommandResult is an internal boundary, but runners may be supplied by
-		// extensions. Never copy an arbitrary storage error into model-visible
-		// process metadata.
 		return "", errors.New("process returned an unsafe artifact failure classification")
 	}
 }
 
-func commandArtifactPersistence(metadata processEnvelope) *agentschema.ToolArtifactPersistence {
-	if metadata.Artifact != nil {
-		return &agentschema.ToolArtifactPersistence{Attempted: true, Complete: true}
-	}
-	if metadata.ArtifactError == "" {
-		return nil
-	}
-	return &agentschema.ToolArtifactPersistence{
-		Attempted: true, Complete: false, FailureReason: metadata.ArtifactError,
-	}
-}
-
 func processOriginalResultBytes(envelopeBytes int, output string, outputBytes int64) int {
-	fullOutputBytes := max(outputBytes, int64(len(output)))
+	full := max(outputBytes, int64(len(output)))
 	maxInt := int64(^uint(0) >> 1)
 	overhead := int64(envelopeBytes)
-	if fullOutputBytes > 0 {
-		overhead++ // newline between the process envelope and merged output
+	if full > 0 {
+		overhead++
 	}
-	if fullOutputBytes > maxInt-overhead {
+	if full > maxInt-overhead {
 		return int(maxInt)
 	}
-	return int(fullOutputBytes + overhead)
+	return int(full + overhead)
 }
 
 func shellEngine(shell ShellKind, executable string) string {
-	base := strings.ToLower(filepath.Base(executable))
-	if shell == ShellPwsh && (base == "powershell" || base == "powershell.exe") {
+	if base := strings.ToLower(filepath.Base(executable)); shell == ShellPwsh && (base == "powershell" || base == "powershell.exe") {
 		return "windows_powershell"
 	}
 	return string(shell)
 }
 
 func shellCommand(shell ShellKind, executable, command string) (string, []string) {
-	switch shell {
-	case ShellPwsh:
-		args := []string{"-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command}
+	if shell == ShellPwsh {
 		if shellEngine(shell, executable) == "windows_powershell" {
-			args = []string{"-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command}
+			return executable, []string{"-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command}
 		}
-		return executable, args
-	default:
-		return executable, []string{"-c", command}
+		return executable, []string{"-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command}
 	}
+	return executable, []string{"-c", command}
 }

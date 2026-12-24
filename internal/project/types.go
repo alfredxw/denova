@@ -1,116 +1,91 @@
 // Package project owns Denova's user-level Project identity and storage layout.
-//
-// A Project is deliberately independent from its content directory. The ID is
-// stable across display-name changes and directory relinks, while Type selects
-// the product behavior (for example the Writing, General, or Agents Project).
+// Project IDs remain stable across display-name changes and directory relinks.
 package project
 
 import (
-	"encoding/json"
 	"errors"
+	"fmt"
+	"os"
+	"path"
+	"path/filepath"
+	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"denova/internal/portablepath"
+	workspacelayout "denova/internal/workspace"
+	"golang.org/x/text/unicode/norm"
+)
+
+const (
+	ContentDirectoryName       = "projects"
+	AgentsProjectID            = "agents"
+	storeDirectoryName         = "stores"
+	legacyProjectStateDirName  = "project-state"
+	agentsStoreDirName         = "Agents"
+	defaultStoreDirName        = "Project"
+	maxStoreDirectoryNameBytes = 128
 )
 
 var (
-	// ErrNotFound means no durable Project owns the requested stable identity.
-	ErrNotFound = errors.New("project not found")
-	// ErrArchived means the Project still owns a durable Project Store but is
-	// hidden from active use until explicitly restored or relinked.
-	ErrArchived = errors.New("project is archived")
-	// ErrUnavailable means the Project record exists but its content directory
-	// cannot currently be opened.
+	ErrNotFound    = errors.New("project not found")
+	ErrArchived    = errors.New("project is archived")
 	ErrUnavailable = errors.New("project directory is unavailable")
 )
 
-type Type string
-
-const (
-	TypeBook    Type = "book"
-	TypeGeneral Type = "general"
-	TypeAgents  Type = "agents"
+type (
+	Type         string
+	Status       string
+	SortMode     string
+	LocationKind string
 )
 
-func (kind Type) Valid() bool {
-	return kind == TypeBook || kind == TypeGeneral || kind == TypeAgents
-}
-
-type Status string
-
 const (
-	StatusAvailable Status = "available"
-	StatusMissing   Status = "missing"
-	StatusArchived  Status = "archived"
-)
-
-type SortMode string
-
-const (
-	SortRecent SortMode = "recent"
-	SortManual SortMode = "manual"
-)
-
-// LocationKind identifies how Project content is resolved. Managed content is
-// relative to the current Denova data root; external content is an opaque host
-// path and may be unavailable after moving the data root to another host.
-type LocationKind string
-
-const (
+	TypeBook         Type         = "book"
+	TypeGeneral      Type         = "general"
+	TypeAgents       Type         = "agents"
+	StatusAvailable  Status       = "available"
+	StatusMissing    Status       = "missing"
+	StatusArchived   Status       = "archived"
+	SortRecent       SortMode     = "recent"
+	SortManual       SortMode     = "manual"
 	LocationManaged  LocationKind = "managed"
 	LocationExternal LocationKind = "external"
 )
 
-func (kind LocationKind) Valid() bool {
-	return kind == LocationManaged || kind == LocationExternal
-}
+func (kind Type) Valid() bool { return kind == TypeBook || kind == TypeGeneral || kind == TypeAgents }
 
-// ProjectLocation is the durable content locator. Managed paths always use
-// canonical slash-relative syntax. External paths are never rewritten merely
-// because the registry is opened on another operating system.
+// ProjectLocation is the durable content locator: managed paths use slash-relative
+// syntax beneath the Denova data root; external paths are preserved verbatim.
 type ProjectLocation struct {
 	Kind LocationKind `json:"kind"`
 	Path string       `json:"path"`
 }
 
-// Record is the durable user-owned Project definition. WorkspacePath and
-// Status are runtime/API projections and are cleared before registry storage.
+// Record is the durable Project definition. WorkspacePath and Status are runtime
+// projections cleared before registry persistence.
 type Record struct {
-	ID   string `json:"id"`
-	Type Type   `json:"type"`
-	Name string `json:"name"`
-	// StoreDirName is the immutable, human-readable directory segment below
-	// stores. It is deliberately separate from both stable identity and
-	// the mutable display name.
-	StoreDirName string          `json:"store_dir"`
-	Location     ProjectLocation `json:"location"`
-	// WorkspacePath is resolved from Location for the current host. It remains
-	// in API responses for existing clients but is never authoritative on disk.
-	WorkspacePath string     `json:"path,omitempty"`
-	Status        Status     `json:"status,omitempty"`
-	CreatedAt     time.Time  `json:"created_at"`
-	UpdatedAt     time.Time  `json:"updated_at"`
-	LastOpenedAt  time.Time  `json:"last_opened_at,omitempty"`
-	ArchivedAt    *time.Time `json:"archived_at,omitempty"`
+	ID            string          `json:"id"`
+	Type          Type            `json:"type"`
+	Name          string          `json:"name"`
+	StoreDirName  string          `json:"store_dir"`
+	Location      ProjectLocation `json:"location"`
+	WorkspacePath string          `json:"path,omitempty"`
+	Status        Status          `json:"status,omitempty"`
+	CreatedAt     time.Time       `json:"created_at"`
+	UpdatedAt     time.Time       `json:"updated_at"`
+	LastOpenedAt  time.Time       `json:"last_opened_at,omitempty"`
+	ArchivedAt    *time.Time      `json:"archived_at,omitempty"`
 }
 
-// UnmarshalJSON accepts the unreleased state_dir field only long enough to
-// rewrite the current Project Registry using the Project Store terminology.
-func (record *Record) UnmarshalJSON(data []byte) error {
-	type wireRecord Record
-	decoded := struct {
-		*wireRecord
-		LegacyStateDirName string `json:"state_dir"`
-	}{wireRecord: (*wireRecord)(record)}
-	if err := json.Unmarshal(data, &decoded); err != nil {
-		return err
-	}
-	if record.StoreDirName == "" {
-		record.StoreDirName = decoded.LegacyStateDirName
-	}
-	return nil
+// CreateDirectoryRequest creates a new General Project.
+type CreateDirectoryRequest struct {
+	Name            string `json:"name"`
+	ParentDirectory string `json:"parent_directory,omitempty"`
 }
 
-// Layout separates content owned by a Project from its Denova Project Store.
-// Interactive story content intentionally remains beneath ContentRoot.
+// Layout separates Project content from its Denova Project Store.
 type Layout struct {
 	ProjectID   string
 	Type        Type
@@ -118,13 +93,202 @@ type Layout struct {
 	StoreRoot   string
 }
 
-func (layout Layout) SessionsDir() string    { return joinStore(layout.StoreRoot, "sessions") }
-func (layout Layout) ConfigPath() string     { return joinStore(layout.StoreRoot, "config.toml") }
-func (layout Layout) ChangesDir() string     { return joinStore(layout.StoreRoot, "changes") }
-func (layout Layout) ReviewsDir() string     { return joinStore(layout.StoreRoot, "reviews") }
-func (layout Layout) RunsDir() string        { return joinStore(layout.StoreRoot, "runs") }
-func (layout Layout) ArtifactsDir() string   { return joinStore(layout.StoreRoot, "artifacts") }
-func (layout Layout) AutomationsDir() string { return joinStore(layout.StoreRoot, "automations") }
-func (layout Layout) VersionRepositoryDir() string {
-	return joinStore(layout.StoreRoot, "versions", "repository")
+func (l Layout) SessionsDir() string    { return filepath.Join(l.StoreRoot, "sessions") }
+func (l Layout) ConfigPath() string     { return filepath.Join(l.StoreRoot, "config.toml") }
+func (l Layout) RunsDir() string        { return filepath.Join(l.StoreRoot, "runs") }
+func (l Layout) ArtifactsDir() string   { return filepath.Join(l.StoreRoot, "artifacts") }
+func (l Layout) AutomationsDir() string { return filepath.Join(l.StoreRoot, "automations") }
+func (l Layout) VersionRepositoryDir() string {
+	return filepath.Join(l.StoreRoot, "versions", "repository")
+}
+
+// ValidateID validates a stable project identifier.
+func ValidateID(id string) error {
+	if id = strings.TrimSpace(id); id == "" || len(id) > 128 {
+		return fmt.Errorf("invalid project ID")
+	}
+	for _, c := range id {
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+			return fmt.Errorf("invalid project ID %q", id)
+		}
+	}
+	return nil
+}
+
+// DetectType classifies a newly added directory as Book or General.
+func DetectType(dir string) (Type, error) {
+	canonical, err := canonicalDirectory(dir, true)
+	if err != nil {
+		return "", err
+	}
+	if isBookWorkspace(canonical) {
+		return TypeBook, nil
+	}
+	return TypeGeneral, nil
+}
+
+func isBookWorkspace(dir string) bool {
+	for _, marker := range []string{"book.json", "ideas.md", "brainstorm.md", "chapters", "setting"} {
+		if _, err := os.Stat(filepath.Join(dir, marker)); err == nil {
+			return true
+		}
+	}
+	for _, name := range []string{workspacelayout.DataDirName, workspacelayout.LegacyDataDirName} {
+		if d := filepath.Join(dir, name); func() bool {
+			info, err := os.Stat(d)
+			return err == nil && info.IsDir() && !workspacelayout.IsUserDataRoot(d)
+		}() {
+			return true
+		}
+	}
+	return false
+}
+
+// BookCreationParent places books under <denovaDir>/projects when denovaDir is selected.
+func BookCreationParent(parentDir, denovaDir string) (string, error) {
+	parent, err := filepath.Abs(parentDir)
+	if err != nil {
+		return "", err
+	}
+	if denovaDir = strings.TrimSpace(denovaDir); denovaDir != "" {
+		if dataRoot, err := filepath.Abs(denovaDir); err == nil && parent == dataRoot {
+			return filepath.Join(parent, ContentDirectoryName), nil
+		}
+	}
+	return parent, nil
+}
+
+func normalizeManagedLocationPath(value string) (string, error) {
+	if value = strings.TrimSpace(value); value == "" || strings.Contains(value, `\`) || path.IsAbs(value) {
+		return "", fmt.Errorf("invalid managed Project location %q", value)
+	}
+	clean := path.Clean(value)
+	if clean == ".." || strings.HasPrefix(clean, "../") {
+		return "", fmt.Errorf("managed Project location escapes the data directory: %q", value)
+	}
+	if clean != "." {
+		if err := portablepath.Validate(clean); err != nil {
+			return "", fmt.Errorf("managed Project location is not portable: %w", err)
+		}
+	}
+	return clean, nil
+}
+
+func projectLocationKey(loc ProjectLocation) (string, error) {
+	switch loc.Kind {
+	case LocationManaged:
+		managed, err := normalizeManagedLocationPath(loc.Path)
+		if err != nil {
+			return "", err
+		}
+		return string(LocationManaged) + "\x00" + portablepath.FoldKey(managed), nil
+	case LocationExternal:
+		if ext := strings.TrimSpace(loc.Path); ext != "" {
+			return string(LocationExternal) + "\x00" + ext, nil
+		}
+		return "", fmt.Errorf("external Project location is required")
+	default:
+		return "", fmt.Errorf("invalid Project location kind %q", loc.Kind)
+	}
+}
+
+func projectLocationBase(loc ProjectLocation) string {
+	if base := strings.TrimSpace(path.Base(strings.ReplaceAll(strings.TrimSpace(loc.Path), `\`, "/"))); base != "" && base != "." && base != "/" {
+		return base
+	}
+	return defaultStoreDirName
+}
+
+func storeDirNameBase(name string) string {
+	var b strings.Builder
+	pendingDash := false
+	for _, r := range norm.NFC.String(strings.TrimSpace(name)) {
+		if unicode.IsLetter(r) || unicode.IsNumber(r) {
+			if pendingDash && b.Len() > 0 {
+				b.WriteByte('-')
+			}
+			b.WriteRune(r)
+			pendingDash = false
+		} else if b.Len() > 0 {
+			pendingDash = true
+		}
+	}
+	res := truncateStoreDirName(strings.Trim(b.String(), "-"), maxStoreDirectoryNameBytes)
+	if res == "" {
+		res = defaultStoreDirName
+	}
+	if portablepath.ValidateComponent(res) != nil {
+		res = defaultStoreDirName + "-" + res
+	}
+	return res
+}
+
+func truncateStoreDirName(name string, maxBytes int) string {
+	for len(name) > maxBytes {
+		_, size := utf8.DecodeLastRuneInString(name)
+		name = name[:len(name)-size]
+	}
+	return strings.TrimRight(name, "-")
+}
+
+func availableStoreDirName(name string, used map[string]bool) string {
+	base := storeDirNameBase(name)
+	if !used[portablepath.FoldKey(base)] {
+		return base
+	}
+	for suffix := 2; ; suffix++ {
+		tail := fmt.Sprintf("-%d", suffix)
+		if candidate := strings.TrimRight(truncateStoreDirName(base, maxStoreDirectoryNameBytes-len(tail)), "-") + tail; !used[portablepath.FoldKey(candidate)] {
+			return candidate
+		}
+	}
+}
+
+func validateStoreDirName(name string) error {
+	if name == "" || len(name) > maxStoreDirectoryNameBytes {
+		return fmt.Errorf("invalid Project Store directory %q", name)
+	}
+	if isCanonicalASCIIStoreDirName(name) && portablepath.ValidateComponent(name) == nil {
+		return nil
+	}
+	if storeDirNameBase(name) != name {
+		return fmt.Errorf("invalid Project Store directory %q", name)
+	}
+	return nil
+}
+
+func isCanonicalASCIIStoreDirName(name string) bool {
+	if name[0] == '-' || name[len(name)-1] == '-' {
+		return false
+	}
+	prevDash := false
+	for i := range len(name) {
+		c := name[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+			prevDash = false
+		} else if c == '-' && !prevDash {
+			prevDash = true
+		} else {
+			return false
+		}
+	}
+	return true
+}
+
+func validateStoreDirNames(projects []Record) error {
+	seen := make(map[string]string, len(projects))
+	for _, r := range projects {
+		if err := validateStoreDirName(r.StoreDirName); err != nil {
+			return fmt.Errorf("project %s: %w", r.ID, err)
+		}
+		if r.Type == TypeAgents && r.StoreDirName != agentsStoreDirName {
+			return fmt.Errorf("Agents project must use Store directory %q", agentsStoreDirName)
+		}
+		key := portablepath.FoldKey(r.StoreDirName)
+		if existing := seen[key]; existing != "" {
+			return fmt.Errorf("projects %s and %s share Store directory %q", existing, r.ID, r.StoreDirName)
+		}
+		seen[key] = r.ID
+	}
+	return nil
 }

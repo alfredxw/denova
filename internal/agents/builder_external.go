@@ -24,7 +24,6 @@ import (
 )
 
 // ExternalAssembly prepares product context and tools for an external turn.
-// The caller owns foreground admission, engine selection, and durable dispatch.
 type ExternalAssembly struct {
 	Composition  prompts.SystemPromptComposition
 	Tools        []agenttool.ToolDefinition
@@ -33,16 +32,13 @@ type ExternalAssembly struct {
 	pluginTools  agenttool.Toolset
 }
 
-// PrepareContext routes standing project rules to engines that support them.
-// The returned prefix precedes the product-rendered user body. Turn bindings
-// follow workspace context so they cannot displace the stable prefix.
-func (assembly ExternalAssembly) PrepareContext(ctx context.Context, result agentcontext.Result, selection *config.RuntimeSelection) (instructions, turnPrefix string, err error) {
+func (a ExternalAssembly) PrepareContext(ctx context.Context, result agentcontext.Result, selection *config.RuntimeSelection) (string, string, error) {
 	fragments, err := agentcontext.ExportLifecycleFragments(result)
 	if err != nil {
 		return "", "", err
 	}
-	if assembly.Context != nil {
-		shared, err := assembly.Context.Materialize(ctx, agentcontext.ContextRequest{})
+	if a.Context != nil {
+		shared, err := a.Context.Materialize(ctx, agentcontext.ContextRequest{})
 		if err != nil {
 			return "", "", err
 		}
@@ -50,62 +46,58 @@ func (assembly ExternalAssembly) PrepareContext(ctx context.Context, result agen
 	}
 	var standing, workspace, prefixes strings.Builder
 	standingRules := selection != nil && external.StandingInstructionsSupported(selection.Kind)
-	for _, fragment := range fragments {
-		if fragment.Placement == agentschema.ContextAuditOnly {
+	for _, f := range fragments {
+		if f.Placement == agentschema.ContextAuditOnly {
 			continue
 		}
-		content := fragment.Content
-		if len(content) > fragment.HardLimit {
-			return "", "", fmt.Errorf("external context exceeds source limit: %s", fragment.Source)
+		content := f.Content
+		if len(content) > f.HardLimit {
+			return "", "", fmt.Errorf("external context exceeds source limit: %s", f.Source)
 		}
 		target := &workspace
-		switch fragment.Placement {
+		switch f.Placement {
 		case agentschema.ContextLeadingMessage, agentschema.ContextStateMessage:
-			if standingRules && lifecycle.StandingProjectInstructions(fragment) {
+			if standingRules && lifecycle.StandingProjectInstructions(f) {
 				target = &standing
 			}
 		case agentschema.ContextFinalUserPrefix:
-			target = &prefixes
-			content = agenthistory.RenderContextFragment(fragment)
+			target, content = &prefixes, agenthistory.RenderContextFragment(f)
 		case agentschema.ContextFinalUserMessage, agentschema.ContextCompactionCheckpoint:
-			return "", "", fmt.Errorf("unsupported external shared context placement %q", fragment.Placement)
+			return "", "", fmt.Errorf("unsupported external shared context placement %q", f.Placement)
 		default:
-			return "", "", fmt.Errorf("unknown external context placement %q", fragment.Placement)
+			return "", "", fmt.Errorf("unknown external context placement %q", f.Placement)
 		}
-		target.WriteString("\n\n")
-		target.WriteString(content)
+		target.WriteString("\n\n" + content)
 	}
-	return assembly.Composition.Instruction() + standing.String(), workspace.String() + prefixes.String() + "\n\n", nil
+	return a.Composition.Instruction() + standing.String(), workspace.String() + prefixes.String() + "\n\n", nil
 }
 
-// PrepareTools binds plugin process lifetimes to the execution context, rather
-// than the short-lived HTTP context used to assemble admission capabilities.
-func (assembly ExternalAssembly) PrepareTools(ctx context.Context) ([]agenttool.ToolDefinition, error) {
-	definitions := append([]agenttool.ToolDefinition(nil), assembly.Tools...)
-	if assembly.pluginTools != nil {
-		plugins, err := assembly.pluginTools.PrepareTools(ctx, agenttool.ToolRequest{})
+func (a ExternalAssembly) PrepareTools(ctx context.Context) ([]agenttool.ToolDefinition, error) {
+	defs := append([]agenttool.ToolDefinition(nil), a.Tools...)
+	if a.pluginTools != nil {
+		plugins, err := a.pluginTools.PrepareTools(ctx, agenttool.ToolRequest{})
 		if err != nil {
 			return nil, fmt.Errorf("prepare external plugin tools: %w", err)
 		}
-		definitions = append(definitions, plugins...)
+		defs = append(defs, plugins...)
 	}
-	return definitions, producttools.Validate(ctx, definitions)
+	return defs, producttools.Validate(ctx, defs)
 }
 
 func BuildExternalConversationAssembly(ctx context.Context, cfg *config.Config, state *book.State, teller prompts.IDEStoryTeller, kind string, host AgentHostCapabilities) (ExternalAssembly, error) {
 	if cfg == nil || !host.Interactive {
 		return ExternalAssembly{}, conversationconfig.ErrRuntimeCapabilityUnsupported
 	}
-	var composition prompts.SystemPromptComposition
+	catalog := toolruntime.NewCatalogWithContext(ctx, cfg)
+	var comp prompts.SystemPromptComposition
 	var factory producttools.Factory
 	var err error
-	catalog := toolruntime.NewCatalogWithContext(ctx, cfg)
 	switch kind {
 	case config.AgentKindIDE:
-		composition, err = prompts.ComposeInstruction(cfg, state, teller)
+		comp, err = prompts.ComposeInstruction(cfg, state, teller)
 		factory = catalog.IDE()
 	case config.AgentKindGeneral:
-		composition, err = prompts.ComposeGeneralInstruction(cfg)
+		comp, err = prompts.ComposeGeneralInstruction(cfg)
 		factory = catalog.Configuration()
 	default:
 		return ExternalAssembly{}, conversationconfig.ErrRuntimeCapabilityUnsupported
@@ -113,82 +105,61 @@ func BuildExternalConversationAssembly(ctx context.Context, cfg *config.Config, 
 	if err != nil {
 		return ExternalAssembly{}, err
 	}
-	return buildExternalAssembly(ctx, cfg, state, kind, composition, factory, host)
+	return buildExternalAssembly(ctx, cfg, state, kind, comp, factory, host)
 }
 
-// BuildExternalGameAssembly exposes Game's product contract to an external
-// engine. It constructs no Native Definition, model, session or control tools.
 func BuildExternalGameAssembly(ctx context.Context, cfg *config.Config, state *book.State, teller prompts.InteractiveStorySystemInstructionInput, host AgentHostCapabilities, tools agentinteractive.InteractiveStoryToolContext) (ExternalAssembly, error) {
-	composition, err := prompts.ComposeInteractiveStoryInstruction(cfg, state, teller)
+	comp, err := prompts.ComposeInteractiveStoryInstruction(cfg, state, teller)
 	if err != nil {
 		return ExternalAssembly{}, err
 	}
-	return buildExternalAssembly(ctx, cfg, state, config.AgentKindInteractiveStory, composition,
+	return buildExternalAssembly(ctx, cfg, state, config.AgentKindInteractiveStory, comp,
 		toolruntime.NewCatalogWithContext(ctx, cfg).InteractiveStory(toolruntime.ProjectInteractiveContext(tools)), host)
 }
 
-func buildExternalAssembly(ctx context.Context, cfg *config.Config, state *book.State, kind string, composition prompts.SystemPromptComposition, factory producttools.Factory, host AgentHostCapabilities) (ExternalAssembly, error) {
-	if err := composition.ValidateForAgent(kind); err != nil {
+func buildExternalAssembly(ctx context.Context, cfg *config.Config, state *book.State, kind string, comp prompts.SystemPromptComposition, factory producttools.Factory, host AgentHostCapabilities) (ExternalAssembly, error) {
+	if err := comp.ValidateForAgent(kind); err != nil {
 		return ExternalAssembly{}, err
 	}
-	// External engines receive the product's role defaults. Saved Native tool
-	// permissions and delegation policy are dormant, never silently translated.
 	settings := ExternalConversationToolSettings(kind)
-	assembly, err := buildAgentTools(ctx, cfg, agentToolsSpec{
-		Kind: kind, SystemPrompt: composition, Settings: settings, EnableSkills: true,
-		ExtraToolsFactory: factory, ReadAdapters: host.ReadAdapters, ExtraTools: host.RootTools,
-	})
+	prompt, rawTools, err := buildAgentTools(ctx, cfg, kind, comp, settings, true, host.RootTools, host.ReadAdapters, factory)
 	if err != nil {
 		return ExternalAssembly{}, err
 	}
-	// Root tools are application-owned capabilities. Ask reuses its schema only;
-	// the external Host resolves it from the product journal instead of Run state.
 	var asks []agenttool.ToolDefinition
 	if kind != config.AgentKindInteractiveStory {
-		asks, err = publictools.Ask().PrepareTools(ctx, agenttool.ToolRequest{})
-		if err != nil {
+		if asks, err = publictools.Ask().PrepareTools(ctx, agenttool.ToolRequest{}); err != nil {
 			return ExternalAssembly{}, err
 		}
 	}
-	definitions := make([]agenttool.ToolDefinition, 0, len(assembly.Tools)+len(asks))
-	for _, definition := range assembly.Tools {
-		info, err := definition.Tool.Info(ctx)
+	defs := make([]agenttool.ToolDefinition, 0, len(rawTools)+len(asks))
+	for _, d := range rawTools {
+		info, err := d.Tool.Info(ctx)
 		if err != nil {
 			return ExternalAssembly{}, err
 		}
-		// Native discovery replaces duplicate filesystem search tools. Keep
-		// product read because it also resolves virtual URIs and durable artifacts.
 		if info.Name != "glob" && info.Name != "grep" {
-			definitions = append(definitions, definition)
+			defs = append(defs, d)
 		}
 	}
-	definitions = append(definitions, asks...)
-	definitions, err = agentprofile.ApplyToolGuidance(ctx, cfg, kind, definitions)
+	if defs, err = agentprofile.ApplyToolGuidance(ctx, cfg, kind, append(defs, asks...)); err != nil {
+		return ExternalAssembly{}, err
+	}
+	if err := producttools.Validate(ctx, defs); err != nil {
+		return ExternalAssembly{}, err
+	}
+	_, source, err := buildProductContext(cfg, kind, state)
 	if err != nil {
 		return ExternalAssembly{}, err
 	}
-	if err := producttools.Validate(ctx, definitions); err != nil {
-		return ExternalAssembly{}, err
-	}
-	project, err := lifecycle.NewProjectInstructionsContextSource(cfg, kind, state)
-	if err != nil {
-		return ExternalAssembly{}, err
-	}
-	source, err := agentcontext.CombineContextSources(project, agentprofile.ContextSource(cfg, kind))
-	if err != nil {
-		return ExternalAssembly{}, fmt.Errorf("compose external product context: %w", err)
-	}
-	return ExternalAssembly{Composition: assembly.SystemPrompt, Tools: definitions, Context: source, ToolSettings: settings, pluginTools: host.PluginTools}, nil
+	return ExternalAssembly{Composition: prompt, Tools: defs, Context: source, ToolSettings: settings, pluginTools: host.PluginTools}, nil
 }
 
-// ExternalConversationToolSettings is shared by execution and the read-only
-// Agents manifest. Native permissions and session-dependent tools stay dormant.
 func ExternalConversationToolSettings(kind string) config.ResolvedAgentToolSettings {
 	settings := config.ResolveAgentTools(&config.Config{AgentTools: config.DefaultAgentToolSettings()}, kind)
-	// External engines own their plan tools independently of the Native Todo default.
 	settings[config.AgentToolTodo] = true
-	for _, capability := range []string{config.AgentToolDelegation, config.AgentToolScript, config.AgentToolShell, config.AgentToolWebSearch, config.AgentToolWebFetch, config.AgentToolBrowser} {
-		settings[capability] = false
+	for _, cap := range []string{config.AgentToolDelegation, config.AgentToolScript, config.AgentToolShell, config.AgentToolWebSearch, config.AgentToolWebFetch, config.AgentToolBrowser} {
+		settings[cap] = false
 	}
 	return settings
 }

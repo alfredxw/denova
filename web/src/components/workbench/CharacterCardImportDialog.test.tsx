@@ -1,155 +1,102 @@
-import { render, screen } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import type { RefObject } from 'react'
-import { afterEach, describe, expect, it, vi } from 'vitest'
-import {
-  CharacterCardImportDialog,
-  type CharacterCardTargetMode,
-} from './CharacterCardImportDialog'
-import type { CharacterCardPreview, ImportDuplicatePreview } from '@/lib/api'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import type { CharacterCardImportResult, CharacterCardPreview, ImportDuplicatePreview } from '@/lib/api'
+import { CharacterCardImportModal } from './CharacterCardImportDialog'
 
-const preview: CharacterCardPreview = {
-  name: 'Hero Card',
-  entry_count: 2,
-  tags: [],
-  opening_preset_count: 0,
-  user_placeholder_found: false,
-  will_import_cover: false,
-  compatibility: {
-    capabilities: [],
-    sanitized_runtime: [],
-    discarded_extensions: [],
-    warnings: [],
-    ignored_loading_rules: false,
-  },
-  enabled_entry_count: 2,
-  disabled_entry_count: 0,
-  resident_entry_count: 0,
-  resident_entry_bytes: 0,
-  resident_lore_bytes: 0,
-  auto_entry_count: 2,
-  removed_runtime_entry_count: 0,
-  sanitized_mixed_entry_count: 0,
-  opening_truncated_count: 0,
-  resident_lore_warning: false,
-  resident_lore_warning_threshold_kb: 16,
-  classification_mode: 'heuristic',
-  classification_counts: { character: 2 },
-  uncertain_type_count: 0,
+const previewMock = vi.fn()
+const importMock = vi.fn()
+
+vi.mock('@/lib/api', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/api')>()),
+  previewCharacterCard: (...args: unknown[]) => previewMock(...args),
+  importCharacterCard: (...args: unknown[]) => importMock(...args),
+}))
+
+const PREVIEW: CharacterCardPreview = {
+  name: 'Hero Card', entry_count: 2, tags: [], opening_preset_count: 0, user_placeholder_found: false, will_import_cover: false,
+  compatibility: { capabilities: [], sanitized_runtime: [], discarded_extensions: [], warnings: [], ignored_loading_rules: false },
+  enabled_entry_count: 2, disabled_entry_count: 0, resident_entry_count: 0, resident_entry_bytes: 0, resident_lore_bytes: 0,
+  auto_entry_count: 2, removed_runtime_entry_count: 0, sanitized_mixed_entry_count: 0, opening_truncated_count: 0,
+  resident_lore_warning: false, resident_lore_warning_threshold_kb: 16, classification_mode: 'heuristic', classification_counts: { character: 2 }, uncertain_type_count: 0,
 }
 
-function renderDialog(overrides: {
-  pendingOverrides?: ImportDuplicatePreview[]
-  notice?: string
-  targetMode?: CharacterCardTargetMode
-  onImport?: () => void
-  onConfirmOverrides?: (choices: Record<string, string>) => void
-  onCancelOverrides?: () => void
-}) {
-  const onOpenChange = vi.fn()
-  const onConfirmOverrides = overrides.onConfirmOverrides ?? vi.fn()
-  const onCancelOverrides = overrides.onCancelOverrides ?? vi.fn()
-  const onImport = overrides.onImport ?? vi.fn()
-  render(
-    <CharacterCardImportDialog
-      open
-      workspace="/workspace"
-      currentBookName="测试书"
-      novaDir="/nova"
-      file={new File(['card'], 'hero.png', { type: 'image/png' })}
-      preview={preview}
-      targetMode={overrides.targetMode ?? 'current'}
-      bookTitle=""
-      userCharacterName=""
-      semanticClassification
-      previewing={false}
-      importing={false}
-      error=""
-      fileInputRef={{ current: null } as RefObject<HTMLInputElement | null>}
-      onOpenChange={onOpenChange}
-      onFileSelected={vi.fn()}
-      onTargetModeChange={vi.fn()}
-      onBookTitleChange={vi.fn()}
-      onUserCharacterNameChange={vi.fn()}
-      onSemanticClassificationChange={vi.fn()}
-      onImport={onImport}
-      pendingOverrides={overrides.pendingOverrides ?? []}
-      notice={overrides.notice}
-      onConfirmOverrides={onConfirmOverrides}
-      onCancelOverrides={onCancelOverrides}
-    />,
-  )
-  return { onOpenChange, onConfirmOverrides, onCancelOverrides, onImport }
-}
-
-const pendingOverrides: ImportDuplicatePreview[] = [
-  {
-    name: 'Hero',
-    existing_preview: '1 field(s) · Short',
-    incoming_preview: '5 field(s) · A much longer and more detailed description.',
-    suggested: 'override',
-  },
+const PENDING_OVERRIDES: ImportDuplicatePreview[] = [
+  { name: 'Hero', existing_preview: '1 field(s) · Short', incoming_preview: '5 field(s) · A much longer and more detailed description.', suggested: 'override', existing_id: 'id-1', existing_version: 'v2' },
 ]
 
-describe('CharacterCardImportDialog', () => {
-  afterEach(() => {
-    vi.restoreAllMocks()
+async function openWithFile() {
+  const user = userEvent.setup()
+  const onOpenChange = vi.fn()
+  const onImported = vi.fn(async () => {})
+  const { container } = render(
+    <CharacterCardImportModal open onOpenChange={onOpenChange} workspace="/workspace" projectId="proj-1" currentBookName="测试书" novaDir="/nova" onImported={onImported} />,
+  )
+  const input = container.querySelector('input[type="file"]') as HTMLInputElement
+  fireEvent.change(input, { target: { files: [new File(['card'], 'hero.png', { type: 'image/png' })] } })
+  await screen.findByText('Hero Card')
+  await user.click(screen.getByRole('button', { name: /导入到本书|Import to This Book/i }))
+  return { user, onOpenChange, onImported }
+}
+
+describe('CharacterCardImportModal', () => {
+  beforeEach(() => {
+    previewMock.mockReset().mockResolvedValue(PREVIEW)
+    importMock.mockReset()
   })
 
-  it('shows the same-name review list with both content digests when pending', () => {
-    renderDialog({ pendingOverrides })
-    expect(screen.getByText('同名条目确认')).toBeInTheDocument()
-    expect(screen.getByText('Hero')).toBeInTheDocument()
+  it('imports directly when there are no pending overrides', async () => {
+    importMock.mockResolvedValueOnce({ name: 'Hero Card', message: 'ok' } as CharacterCardImportResult)
+    const { user, onImported } = await openWithFile()
+    await user.click(screen.getByRole('button', { name: '导入' }))
+    await waitFor(() => expect(onImported).toHaveBeenCalledTimes(1))
+    expect(importMock).toHaveBeenCalledWith(expect.any(File), expect.objectContaining({ targetMode: 'current', projectId: 'proj-1' }))
+  })
+
+  it('shows duplicate review with suggested choice, supports switching to keep, notice, and back-out', async () => {
+    importMock
+      .mockResolvedValueOnce({ name: 'Hero Card', pending_overrides: PENDING_OVERRIDES, review_plan_id: 'plan-1' })
+      .mockResolvedValueOnce({ name: 'Hero Card', pending_overrides: PENDING_OVERRIDES, review_plan_id: 'plan-2', review_changed: true })
+      .mockResolvedValueOnce({ name: 'Hero Card', message: 'done' })
+
+    const { user, onImported } = await openWithFile()
+    await user.click(screen.getByRole('button', { name: '导入' }))
+
+    expect(await screen.findByText('同名条目确认')).toBeInTheDocument()
     expect(screen.getByText('1 field(s) · Short')).toBeInTheDocument()
     expect(screen.getByText('5 field(s) · A much longer and more detailed description.')).toBeInTheDocument()
-  })
-
-  it('preselects the suggested choice on both toggle buttons', () => {
-    renderDialog({ pendingOverrides })
     expect(screen.getByRole('button', { name: '覆盖' })).toHaveAttribute('aria-pressed', 'true')
     expect(screen.getByRole('button', { name: '保留' })).toHaveAttribute('aria-pressed', 'false')
-  })
+    expect(screen.getByText('同名条目确认').closest('div')?.textContent).not.toContain('已变更')
 
-  it('switches to keep and confirms with the chosen mapping', async () => {
-    const user = userEvent.setup()
-    const { onConfirmOverrides } = renderDialog({ pendingOverrides })
+    // Switch to keep and confirm; server returns review_changed -> shows notice.
     await user.click(screen.getByRole('button', { name: '保留' }))
     expect(screen.getByRole('button', { name: '保留' })).toHaveAttribute('aria-pressed', 'true')
-    expect(screen.getByRole('button', { name: '覆盖' })).toHaveAttribute('aria-pressed', 'false')
     await user.click(screen.getByRole('button', { name: '覆盖并导入' }))
-    expect(onConfirmOverrides).toHaveBeenCalledWith({ Hero: 'keep' })
-  })
+    expect(await screen.findByText(/变更|changed/i)).toBeInTheDocument()
+    expect(importMock).toHaveBeenNthCalledWith(2, expect.any(File), expect.objectContaining({
+      confirmOverrides: true,
+      reviewPlanId: 'plan-1',
+      overrideReview: [expect.objectContaining({ name: 'Hero', choice: 'keep' })],
+    }))
 
-  it('confirms with the suggested override mapping when untouched', async () => {
-    const user = userEvent.setup()
-    const { onConfirmOverrides } = renderDialog({ pendingOverrides })
+    // Confirm again with default suggested override succeeds.
     await user.click(screen.getByRole('button', { name: '覆盖并导入' }))
-    expect(onConfirmOverrides).toHaveBeenCalledWith({ Hero: 'override' })
+    await waitFor(() => expect(onImported).toHaveBeenCalledTimes(1))
+    expect(importMock).toHaveBeenNthCalledWith(3, expect.any(File), expect.objectContaining({
+      reviewPlanId: 'plan-2',
+      overrideReview: [expect.objectContaining({ name: 'Hero', choice: 'override' })],
+    }))
   })
 
-  it('backs out of the review without importing', async () => {
-    const user = userEvent.setup()
-    const { onCancelOverrides, onImport } = renderDialog({ pendingOverrides })
-    await user.click(screen.getByRole('button', { name: '返回' }))
-    expect(onCancelOverrides).toHaveBeenCalledTimes(1)
-    expect(onImport).not.toHaveBeenCalled()
-  })
-
-  it('shows a localized review-change notice when provided', () => {
-    renderDialog({ pendingOverrides, notice: '部分条目在预览后已变更，请重新确认后再导入' })
-    expect(screen.getByText('部分条目在预览后已变更，请重新确认后再导入')).toBeInTheDocument()
-  })
-
-  it('renders without a notice when unchanged', () => {
-    renderDialog({ pendingOverrides })
-    const block = screen.getByText('同名条目确认').closest('div')
-    expect(block?.textContent).not.toContain('已变更')
-  })
-
-  it('keeps the plain import button without pending overrides', async () => {
-    const user = userEvent.setup()
-    const { onImport } = renderDialog({})
+  it('backs out of duplicate review without importing', async () => {
+    importMock.mockResolvedValueOnce({ name: 'Hero Card', pending_overrides: PENDING_OVERRIDES, review_plan_id: 'plan-1' })
+    const { user, onImported } = await openWithFile()
     await user.click(screen.getByRole('button', { name: '导入' }))
-    expect(onImport).toHaveBeenCalledTimes(1)
+    await screen.findByText('同名条目确认')
+    await user.click(screen.getByRole('button', { name: '返回' }))
+    expect(screen.queryByText('同名条目确认')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '导入' })).toBeInTheDocument()
+    expect(onImported).not.toHaveBeenCalled()
   })
 })

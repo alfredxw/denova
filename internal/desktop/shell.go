@@ -1,6 +1,7 @@
 package desktop
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,7 +28,6 @@ import (
 	"github.com/egoist/mygo/plugins/updater"
 )
 
-// Shell preferences describe this host, and never enter portable .denova data.
 type preferences struct {
 	DataDir             string                  `json:"dataDir"`
 	Locale              string                  `json:"locale"`
@@ -44,8 +45,12 @@ type shell struct {
 	preferencesMu       sync.Mutex
 	preferences         preferences
 	operation           sync.Mutex
+	startupMu           sync.Mutex
+	startupCancel       context.CancelFunc
 	allowQuit           atomic.Bool
 	recovering          atomic.Bool
+	shutdown            shutdownCoordinator
+	hooks               shutdownHooks
 }
 
 func Run() error {
@@ -59,16 +64,13 @@ func Run() error {
 			userDataOverride = value
 		}
 	}
-	if dir := userDataOverride; dir != "" {
-		dir, err := filepath.Abs(dir)
+	if userDataOverride != "" {
+		dir, err := filepath.Abs(userDataOverride)
 		if err != nil {
 			return err
 		}
 		mygo.App.SetPath(mygo.PathUserData, dir)
-		// macOS relaunches through Launch Services, which drops environment
-		// overrides. MyGo preserves arguments; keep the selected host store.
-		arg := "--desktop-user-data=" + dir
-		if !hasArg(arg) {
+		if arg := "--desktop-user-data=" + dir; !slices.Contains(os.Args[1:], arg) {
 			os.Args = append(os.Args, arg)
 		}
 	}
@@ -76,24 +78,20 @@ func Run() error {
 	if err != nil {
 		return err
 	}
-	if err = os.MkdirAll(filepath.Join(userData, "log"), 0700); err != nil {
+	if err = os.MkdirAll(filepath.Join(userData, "log"), 0o700); err != nil {
 		return err
 	}
-	logFile, err := os.OpenFile(filepath.Join(userData, "log", "desktop.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	logFile, err := os.OpenFile(filepath.Join(userData, "log", "desktop.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}
 	defer logFile.Close()
-	// Finder and packaged Windows applications do not own a terminal.
 	slog.SetDefault(slog.New(slog.NewTextHandler(logFile, &slog.HandlerOptions{AddSource: true})))
 	resources, err := mygo.App.Path(mygo.PathResources)
 	if err != nil {
 		return err
 	}
-	if override := os.Getenv("DENOVA_DESKTOP_RESOURCES"); override != "" {
-		resources = override
-	}
-	s := &shell{userData: userData, resources: resources}
+	s := &shell{userData: userData, resources: cmp.Or(os.Getenv("DENOVA_DESKTOP_RESOURCES"), resources)}
 	if data, err := os.ReadFile(filepath.Join(userData, "desktop.json")); err == nil {
 		if err = json.Unmarshal(data, &s.preferences); err != nil {
 			return err
@@ -107,22 +105,14 @@ func Run() error {
 			s.preferences.Locale = "zh-CN"
 		}
 	}
-	if s.preferences.Theme == "" {
-		s.preferences.Theme = "dark"
-	}
+	s.preferences.Theme = cmp.Or(s.preferences.Theme, "dark")
 	if dir := os.Getenv("DENOVA_DIR"); dir != "" {
-		s.preferences.DataDir, err = filepath.Abs(dir)
-		if err != nil {
+		if s.preferences.DataDir, err = filepath.Abs(dir); err != nil {
 			return err
 		}
 	}
-	if !mygo.App.RequestSingleInstanceLock() {
+	if !mygo.App.RequestSingleInstanceLock() || slices.ContainsFunc(os.Args[1:], func(a string) bool { return strings.HasPrefix(a, "--quit-pid=") }) {
 		return nil
-	}
-	for _, arg := range os.Args[1:] {
-		if strings.HasPrefix(arg, "--quit-pid=") {
-			return nil // A restart request must never open a new application.
-		}
 	}
 	mygo.Theme.SetSource(mygo.ThemeSource(s.preferences.Theme))
 	mygo.Use(updater.New(updater.Options{Interval: 6 * time.Hour, DisableAutomaticChecks: true}), fetchplugin.New(fetchplugin.Options{Client: &http.Client{Transport: s}, Allow: s.allowFetch}))
@@ -131,34 +121,20 @@ func Run() error {
 		return err
 	}
 	mygo.App.OnBeforeQuit(func(e *mygo.QuitEvent) {
-		slog.Info("Desktop quit requested", "allowed", s.allowQuit.Load())
+		slog.Info("Desktop quit requested", "allowed", s.allowQuit.Load(), "shutdown_phase", s.shutdown.currentPhase().String())
 		if s.allowQuit.Load() {
 			return
 		}
-		if !s.operation.TryLock() {
-			slog.Info("Desktop quit deferred", "reason", "another shell operation is running")
-			e.PreventDefault()
-			return
-		}
-		defer s.operation.Unlock()
-		ok, err := s.confirmStop(context.Background(), "quit")
-		if err != nil {
-			s.showError(err)
-		}
-		if err != nil || !ok {
-			e.PreventDefault()
-			return
-		}
-		// Do not cancel and replay the native quit: the official updater's
-		// Relaunch intent belongs to this event. Drain the child in OnQuit.
-		s.allowQuit.Store(true)
-		if b := s.backend.Load(); b != nil {
-			b.stopping.Store(true)
-			_ = b.in.Close()
-		}
+		// Never block the OS main thread in OnBeforeQuit; delegate draft flush,
+		// backend inspection, and bounded teardown to the async coordinator.
+		e.PreventDefault()
+		s.requestShutdown(shutdownTriggerQuit)
 	})
 	mygo.App.OnQuit(func() {
-		s.backend.Load().stop()
+		// Safety net if OnQuit runs without passing through the coordinator.
+		if b := s.backend.Swap(nil); b != nil {
+			b.stopWithTimeout(2*time.Second, time.Second, nil)
+		}
 		slog.Info("Desktop shutdown completed")
 	})
 	mygo.App.OnWindowAllClosed(func() {})
@@ -166,132 +142,167 @@ func Run() error {
 	mygo.App.OnSecondInstance(func(args []string, _ string) {
 		for _, arg := range args {
 			if strings.HasPrefix(arg, "--quit-pid=") {
-				// Restart scripts verify the executable path; the PID also guards
-				// against another checkout owning the shared single-instance lock.
 				if arg == fmt.Sprintf("--quit-pid=%d", os.Getpid()) {
 					slog.Info("Desktop restart quit requested")
-					s.async("restart quit", s.quit)
+					s.requestShutdown(shutdownTriggerRestartPID)
 				}
 				return
 			}
 		}
 		s.focus()
 	})
-	mygo.App.WhenReady(func() {
-		s.async("startup", func() error {
-			if s.preferences.DataDir == "" {
-				response, err := mygo.Dialog.Message(mygo.MessageOptions{Title: s.t("dataTitle"), Message: s.t("dataMessage"), Detail: s.t("dataDetail"), Buttons: []string{s.t("useDefault"), s.t("choose"), s.t("quit")}, CancelButton: 2})
-				if err != nil {
-					return err
-				}
-				switch response.Button {
-				case 0:
-					home, _ := os.UserHomeDir()
-					s.preferences.DataDir = filepath.Join(home, ".denova")
-				case 1:
-					ok, err := s.chooseData()
-					if err != nil {
-						return err
-					}
-					if !ok {
-						s.allowQuit.Store(true)
-						mygo.App.Quit()
-						return nil
-					}
-				default:
-					s.allowQuit.Store(true)
-					mygo.App.Quit()
-					return nil
-				}
-			}
-			if err := s.savePreferences(); err != nil {
-				return err
-			}
-			if runtime.GOOS == "windows" {
-				icon, err := os.ReadFile(filepath.Join(resources, "tray.png"))
-				if err != nil {
-					return err
-				}
-				s.tray, err = mygo.NewTray(mygo.TrayOptions{Icon: icon, ToolTip: "Denova"})
-				if err != nil {
-					return err
-				}
-				s.tray.OnClick(s.focus)
-			}
-			s.operation.Lock()
-			if s.allowQuit.Load() {
-				s.operation.Unlock()
-				return nil
-			}
-			startErr := s.start()
-			s.operation.Unlock()
-			if startErr != nil {
-				s.recover(startErr)
-			}
-			return nil
-		})
-	})
-	signals := make(chan os.Signal, 1)
+	mygo.App.WhenReady(func() { s.async("startup", s.startup) })
+
+	signals := make(chan os.Signal, 2)
 	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(signals)
 	done := make(chan struct{})
 	defer close(done)
 	s.async("signals", func() error {
-		select {
-		case <-signals:
-			mygo.App.Quit()
-		case <-done:
+		for {
+			select {
+			case <-signals:
+				s.requestShutdown(shutdownTriggerSignal)
+			case <-done:
+				return nil
+			}
 		}
-		return nil
 	})
 	return mygo.App.Run()
 }
 
-func (s *shell) t(key string) string {
+func (s *shell) startup() error {
+	if s.preferences.DataDir == "" {
+		resp, err := mygo.Dialog.Message(mygo.MessageOptions{Title: s.t("dataTitle"), Message: s.t("dataMessage"), Detail: s.t("dataDetail"), Buttons: []string{s.t("useDefault"), s.t("choose"), s.t("quit")}, CancelButton: 2})
+		if err != nil {
+			return err
+		}
+		switch resp.Button {
+		case 0:
+			home, _ := os.UserHomeDir()
+			s.preferences.DataDir = filepath.Join(home, ".denova")
+		case 1:
+			ok, err := s.chooseData()
+			if err != nil || !ok {
+				if err == nil {
+					s.quitNow()
+				}
+				return err
+			}
+		default:
+			s.quitNow()
+			return nil
+		}
+	}
+	if err := s.updatePrefs(func(*preferences) bool { return true }); err != nil {
+		return err
+	}
+	if runtime.GOOS == "windows" {
+		icon, err := os.ReadFile(filepath.Join(s.resources, "tray.png"))
+		if err != nil {
+			return err
+		}
+		if s.tray, err = mygo.NewTray(mygo.TrayOptions{Icon: icon, ToolTip: "Denova"}); err != nil {
+			return err
+		}
+		s.tray.OnClick(s.focus)
+	}
+	ctx, finishStartup := s.beginStartup()
+	defer finishStartup()
+	s.operation.Lock()
+	if s.allowQuit.Load() || s.shutdown.isActive() {
+		s.operation.Unlock()
+		return nil
+	}
+	startErr := s.start(ctx)
+	s.operation.Unlock()
+	if startErr != nil && !s.allowQuit.Load() && !s.shutdown.isActive() {
+		s.recover(startErr)
+	}
+	return nil
+}
+
+func (s *shell) beginStartup() (context.Context, func()) {
+	ctx, cancel := context.WithCancel(context.Background())
+	s.startupMu.Lock()
+	if s.allowQuit.Load() || s.shutdown.isActive() {
+		cancel()
+	} else {
+		s.startupCancel = cancel
+	}
+	s.startupMu.Unlock()
+	return ctx, func() {
+		cancel()
+		s.startupMu.Lock()
+		s.startupCancel = nil
+		s.startupMu.Unlock()
+	}
+}
+
+func (s *shell) cancelStartup() {
+	s.startupMu.Lock()
+	cancel := s.startupCancel
+	s.startupMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (s *shell) prefs() preferences {
 	s.preferencesMu.Lock()
 	defer s.preferencesMu.Unlock()
-	return locales.Catalog.Format(s.preferences.Locale, key, nil)
+	return s.preferences
 }
-func (s *shell) savePreferences() error {
+
+func (s *shell) updatePrefs(fn func(*preferences) bool) error {
 	s.preferencesMu.Lock()
 	defer s.preferencesMu.Unlock()
-	return s.savePreferencesLocked()
-}
-func (s *shell) savePreferencesLocked() error {
+	if !fn(&s.preferences) {
+		return nil
+	}
 	data, err := json.Marshal(s.preferences)
 	if err != nil {
 		return err
 	}
 	file := filepath.Join(s.userData, "desktop.json")
-	if err = os.WriteFile(file+".tmp", data, 0600); err != nil {
+	if err = os.WriteFile(file+".tmp", data, 0o600); err != nil {
 		return err
 	}
 	return os.Rename(file+".tmp", file)
 }
+
+func (s *shell) t(key string) string {
+	return locales.Catalog.Format(s.prefs().Locale, key, nil)
+}
+
+func (s *shell) quitNow() {
+	s.requestShutdown(shutdownTriggerImmediate)
+}
+
 func (s *shell) async(name string, fn func() error) {
 	go func() {
+		fail := func(err error) {
+			s.showError(err)
+			if name == "startup" {
+				s.quitNow()
+			}
+		}
 		defer func() {
 			if p := recover(); p != nil {
-				s.showError(fmt.Errorf("%s panic: %v", name, p))
-				if name == "startup" {
-					s.allowQuit.Store(true)
-					mygo.App.Quit()
-				}
+				fail(fmt.Errorf("%s panic: %v", name, p))
 			}
 		}()
 		if err := fn(); err != nil {
-			s.showError(fmt.Errorf("%s: %w", name, err))
-			if name == "startup" {
-				s.allowQuit.Store(true)
-				mygo.App.Quit()
-			}
+			fail(fmt.Errorf("%s: %w", name, err))
 		}
 	}()
 }
+
 func (s *shell) showError(err error) {
 	slog.Error("Desktop operation failed", "error", err)
 	_, _ = mygo.Dialog.Message(mygo.MessageOptions{Type: mygo.MessageError, Message: s.t("operationFailed"), Buttons: []string{s.t("ok")}})
 }
+
 func (s *shell) focus() {
 	if w := s.window.Load(); w != nil && !w.IsDestroyed() {
 		w.Restore()
@@ -299,6 +310,7 @@ func (s *shell) focus() {
 		w.Focus()
 	}
 }
+
 func (s *shell) chooseDirectory(initial string) (DirectorySelection, error) {
 	paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Parent: s.window.Load(), Title: s.t("dataTitle"), DefaultPath: initial, Directory: true, CreateDirectories: true})
 	if err != nil {
@@ -309,110 +321,121 @@ func (s *shell) chooseDirectory(initial string) (DirectorySelection, error) {
 	}
 	return DirectorySelection{Path: paths[0]}, nil
 }
+
 func (s *shell) chooseData() (bool, error) {
-	s.preferencesMu.Lock()
-	dir := s.preferences.DataDir
-	s.preferencesMu.Unlock()
-	selection, err := s.chooseDirectory(dir)
+	selection, err := s.chooseDirectory(s.prefs().DataDir)
 	if err != nil || selection.Canceled {
 		return false, err
 	}
-	s.preferencesMu.Lock()
-	s.preferences.DataDir = selection.Path
-	err = s.savePreferencesLocked()
-	s.preferencesMu.Unlock()
+	err = s.updatePrefs(func(p *preferences) bool { p.DataDir = selection.Path; return true })
 	return err == nil, err
 }
-func (s *shell) confirmStop(ctx context.Context, reason string) (bool, error) {
-	b := s.backend.Load()
-	if b == nil || b.stopping.Load() {
-		return true, nil
-	}
-	var activity activity
-	if err := b.request(ctx, "inspect", &activity); err != nil {
-		return false, err
-	}
-	slog.Info("Desktop activity inspected", "reason", reason, "active", activity.Active, "scheduled", activity.Scheduled)
-	if !activity.Active && !activity.Scheduled {
-		return true, nil
-	}
-	message, action := "quitMessage", "quit"
-	switch reason {
-	case "data":
-		message, action = "changeDataMessage", "changeDataConfirm"
-	}
-	result, err := mygo.Dialog.Message(mygo.MessageOptions{Message: s.t(message), Detail: s.t("quitDetail"), Buttons: []string{s.t("cancel"), s.t(action)}, CancelButton: 0})
-	return result.Button == 1, err
-}
-func (s *shell) quit() error { mygo.App.Quit(); return nil }
 
-func (s *shell) changeData(ctx context.Context) error {
-	if !s.operation.TryLock() {
-		return nil
-	}
-	defer s.operation.Unlock()
-	ok, err := s.confirmStop(ctx, "data")
-	if err != nil || !ok {
-		return err
-	}
-	ok, err = s.chooseData()
-	if err != nil || !ok {
-		return err
-	}
-	s.backend.Load().stop()
-	_ = os.Unsetenv("DENOVA_DIR")
-	s.allowQuit.Store(true)
-	mygo.App.Relaunch()
+func (s *shell) quit() error {
+	s.requestShutdown(shutdownTriggerQuit)
 	return nil
 }
 
-func (s *shell) start() error {
-	s.preferencesMu.Lock()
-	dir := s.preferences.DataDir
-	s.preferencesMu.Unlock()
-	b, err := startBackend(s.resources, s.userData, dir, desktopOrigin(), mygo.IsDev() || hasArg("--dev-mode"))
+func (s *shell) changeData(ctx context.Context) error {
+	done := s.requestShutdown(shutdownTriggerChangeData)
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *shell) menus() {
+	action := func(key string, fn func() error) *mygo.MenuItem {
+		return &mygo.MenuItem{ID: key, Label: s.t(key), Click: func(*mygo.MenuItem, *mygo.Window) {
+			slog.Info("Desktop menu action", "action", key)
+			s.async(key, fn)
+		}}
+	}
+	items := []*mygo.MenuItem{
+		{Role: mygo.RoleAbout, Label: s.t("about")},
+		updater.MenuItem(),
+		action("open", func() error { s.focus(); return nil }),
+		action("data", func() error { return s.changeData(context.Background()) }),
+		action("logs", func() error { return mygo.Shell.OpenPath(filepath.Join(s.userData, "log")) }),
+		{Type: mygo.MenuItemSeparator},
+	}
+	if runtime.GOOS == "darwin" {
+		items = append(items, &mygo.MenuItem{Role: mygo.RoleHide, Label: s.t("hide")})
+	}
+	quit := action("quit", s.quit)
+	quit.Accelerator = "CmdOrCtrl+Q"
+	items = append(items, quit)
+	roles := func(names ...string) []*mygo.MenuItem {
+		result := make([]*mygo.MenuItem, len(names))
+		for i, name := range names {
+			key := name
+			if name == "togglefullscreen" {
+				key = "fullscreen"
+			}
+			result[i] = &mygo.MenuItem{Role: mygo.MenuRole(name), Label: s.t(key)}
+		}
+		return result
+	}
+	mygo.App.SetMenu(mygo.NewMenu([]*mygo.MenuItem{
+		{ID: "application", Label: "Denova", Submenu: items},
+		{ID: "edit", Label: s.t("edit"), Submenu: roles("undo", "redo", "cut", "copy", "paste", "selectAll")},
+		{ID: "view", Label: s.t("view"), Submenu: roles("reload", "resetZoom", "zoomIn", "zoomOut", "togglefullscreen", "minimize")},
+	}))
+	if s.tray != nil {
+		var tray []*mygo.MenuItem
+		for _, item := range items {
+			if item.Role == "" {
+				tray = append(tray, item)
+			}
+		}
+		s.tray.SetMenu(mygo.NewMenu(tray))
+	}
+}
+
+func (s *shell) start(ctx context.Context) error {
+	b, err := startBackend(ctx, s.resources, s.userData, s.prefs().DataDir, desktopOrigin(), mygo.IsDev() || slices.Contains(os.Args[1:], "--dev-mode"))
 	if err != nil {
 		return err
 	}
 	s.backend.Store(b)
-	s.preferencesMu.Lock()
-	if b.locale == "en-US" || b.locale == "zh-CN" {
-		s.preferences.Locale = b.locale
+	cleanupBackend := func() {
+		if s.backend.CompareAndSwap(b, nil) {
+			b.stop()
+		}
 	}
-	// The backend can return "auto"; native APIs require the resolved locale.
-	locale := s.preferences.Locale
+	var locale string
 	version := mygo.App.Version()
-	if s.preferences.Version != "" && s.preferences.Version != version {
-		s.preferences.CompletedUpdate = &update.CompletedUpdate{ID: "desktop-" + version, PreviousVersion: s.preferences.Version, Version: version, CompletedAt: time.Now().UTC()}
-	}
-	s.preferences.Version = version
-	err = s.savePreferencesLocked()
-	s.preferencesMu.Unlock()
-	if err != nil {
-		b.stop()
+	if err = s.updatePrefs(func(p *preferences) bool {
+		if b.locale == "en-US" || b.locale == "zh-CN" {
+			p.Locale = b.locale
+		}
+		if p.Version != "" && p.Version != version {
+			p.CompletedUpdate = &update.CompletedUpdate{ID: "desktop-" + version, PreviousVersion: p.Version, Version: version, CompletedAt: time.Now().UTC()}
+		}
+		p.Version, locale = version, p.Locale
+		return true
+	}); err != nil {
+		cleanupBackend()
 		return err
 	}
-	// Seed the official plugin once from the existing user configuration.
 	if _, statErr := os.Stat(filepath.Join(s.userData, "updater.json")); errors.Is(statErr, os.ErrNotExist) {
 		var a activity
-		if err := b.request(context.Background(), "inspect", &a); err != nil {
+		if err := b.request(ctx, "inspect", &a); err != nil {
+			cleanupBackend()
 			return err
 		}
 		updater.SetAutomaticDownloads(a.Policy.Download)
 		updater.SetAutomaticChecks(a.Policy.Check)
 	}
 	options := mygo.WindowOptions{Title: "Denova", Width: 1280, Height: 850, MinWidth: 480, MinHeight: 480, Hidden: true, BackgroundColor: "#09090b", Page: mygo.PageOptions{BackgroundThrottling: backgroundThrottling, PreloadScript: s.preloadScript(b)}}
-	if runtime.GOOS == "darwin" {
-		options.TitleBarStyle = mygo.TitleBarHidden
+	switch runtime.GOOS {
+	case "darwin":
+		options.TitleBarStyle, options.TitleBarHeight = mygo.TitleBarHidden, 48
 		options.TrafficLightPosition = &mygo.Point{X: 12, Y: 17}
-		options.TitleBarHeight = 48
-	}
-	if runtime.GOOS == "windows" {
-		// Share one strip with the page menus while retaining native snap,
-		// resize, system-menu and caption-button behavior.
-		options.TitleBarStyle = mygo.TitleBarHidden
-		options.TitleBarHeight = 40
-		options.AutoHideMenuBar = true
+	case "windows":
+		options.TitleBarStyle, options.TitleBarHeight, options.AutoHideMenuBar = mygo.TitleBarHidden, 40, true
 	}
 	w := mygo.NewWindow(options)
 	if runtime.GOOS == "windows" {
@@ -446,11 +469,8 @@ func (s *shell) start() error {
 		w.Hide()
 		if runtime.GOOS == "windows" {
 			s.async("background notice", func() error {
-				s.preferencesMu.Lock()
-				show := !s.preferences.BackgroundExplained
-				s.preferences.BackgroundExplained = true
-				err := s.savePreferencesLocked()
-				s.preferencesMu.Unlock()
+				var show bool
+				err := s.updatePrefs(func(p *preferences) bool { show = !p.BackgroundExplained; p.BackgroundExplained = true; return true })
 				if show {
 					_ = mygo.NewNotification(mygo.NotificationOptions{Title: s.t("background"), Body: s.t("backgroundDetail")}).Show()
 				}
@@ -465,12 +485,12 @@ func (s *shell) start() error {
 		s.menus()
 	})
 	if err = w.Page().LoadURL("mygo://localhost/"); err != nil {
-		b.stop()
+		cleanupBackend()
 		return err
 	}
 	s.async("backend monitor", func() error {
 		<-b.done
-		if !b.stopping.Load() && !s.allowQuit.Load() {
+		if !b.stopping.Load() && !s.allowQuit.Load() && !s.shutdown.isActive() {
 			s.recover(fmt.Errorf("backend exited: %v", b.err))
 		}
 		return nil
@@ -478,36 +498,33 @@ func (s *shell) start() error {
 	slog.Info("Desktop ready", "backend_pid", b.cmd.Process.Pid, "version", version)
 	return nil
 }
-func hasArg(value string) bool {
-	for _, a := range os.Args[1:] {
-		if a == value {
-			return true
-		}
-	}
-	return false
-}
+
 func openExternal(raw string) {
-	u, err := url.Parse(raw)
-	if err == nil && (u.Scheme == "https" || u.Scheme == "http" || u.Scheme == "mailto") {
+	if u, err := url.Parse(raw); err == nil && (u.Scheme == "https" || u.Scheme == "http" || u.Scheme == "mailto") {
 		if err = mygo.Shell.OpenExternal(raw); err != nil {
 			slog.Error("Open external link failed", "error", err)
 		}
 	}
 }
+
 func (s *shell) recover(cause error) {
-	if s.allowQuit.Load() || !s.recovering.CompareAndSwap(false, true) {
+	if s.allowQuit.Load() || s.shutdown.isActive() || !s.recovering.CompareAndSwap(false, true) {
 		return
 	}
 	defer s.recovering.Store(false)
-	s.operation.Lock()
-	defer s.operation.Unlock()
 	slog.Error("Desktop backend unavailable", "error", cause)
-	s.backend.Load().stop()
-	for !s.allowQuit.Load() {
+	s.operation.Lock()
+	if b := s.backend.Swap(nil); b != nil {
+		b.stop()
+	}
+	s.operation.Unlock()
+	for !s.allowQuit.Load() && !s.shutdown.isActive() {
 		result, err := mygo.Dialog.Message(mygo.MessageOptions{Type: mygo.MessageError, Message: s.t("failure"), Detail: s.t("failureDetail"), Buttons: []string{s.t("retry"), s.t("logs"), s.t("choose"), s.t("quit")}, CancelButton: 3})
+		if s.allowQuit.Load() || s.shutdown.isActive() {
+			return
+		}
 		if err != nil || result.Button == 3 {
-			s.allowQuit.Store(true)
-			mygo.App.Quit()
+			s.quitNow()
 			return
 		}
 		if result.Button == 1 {
@@ -515,15 +532,24 @@ func (s *shell) recover(cause error) {
 			continue
 		}
 		if result.Button == 2 {
-			ok, err := s.chooseData()
-			if err != nil {
+			if ok, err := s.chooseData(); err != nil {
 				slog.Error("Select data directory failed", "error", err)
-			}
-			if !ok {
+				continue
+			} else if !ok {
 				continue
 			}
 		}
-		if err = s.start(); err == nil {
+		ctx, finishStartup := s.beginStartup()
+		s.operation.Lock()
+		if s.allowQuit.Load() || s.shutdown.isActive() {
+			s.operation.Unlock()
+			finishStartup()
+			return
+		}
+		err = s.start(ctx)
+		s.operation.Unlock()
+		finishStartup()
+		if err == nil {
 			return
 		}
 		slog.Error("Desktop recovery failed", "error", err)

@@ -1,10 +1,10 @@
 import { useEffect, useRef, useSyncExternalStore } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { queryClient } from '@/lib/query-client'
 import { GLOBAL_SETTINGS_TARGET, settingsQueryOptions } from '@/features/settings/query'
+import { queryClient } from '@/lib/query-client'
 import { speechPlayer } from './player'
 
-export function useSpeechPlayer() { return useSyncExternalStore(speechPlayer.subscribe, speechPlayer.getSnapshot) }
+export const useSpeechPlayer = () => useSyncExternalStore(speechPlayer.subscribe, speechPlayer.getSnapshot)
 
 export function useSpeechSettings() {
   const query = useQuery(settingsQueryOptions(GLOBAL_SETTINGS_TARGET), queryClient)

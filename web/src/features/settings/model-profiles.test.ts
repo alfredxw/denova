@@ -1,6 +1,5 @@
 import { expect, it } from 'vitest'
-import { modelEndpointsWithDefault, modelProfilesWithDefault } from './model-profiles'
-import { hasUsableLanguageModel } from '@/features/onboarding/model-status'
+import { hasUsableLanguageModel, modelEndpointsWithDefault, modelProfilesWithDefault } from './model-profiles'
 
 it('keeps unconfigured settings empty and requires model setup', () => {
   for (const settings of [undefined, {}, { model_endpoints: [], model_profiles: [] }]) {

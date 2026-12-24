@@ -1,249 +1,240 @@
 package session
 
 import (
+	"cmp"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	agentattachment "denova/internal/agents/attachment"
 	"denova/internal/agents/conversationconfig"
-	"denova/internal/agents/conversationjournal"
-	"denova/internal/localfs"
+
+	agentschema "github.com/alfredxw/denova/agent/schema"
+	_ "modernc.org/sqlite"
 )
 
-const maxResidentSessions = 32
+const (
+	sessionDBFilename   = "sessions.db"
+	maxResidentSessions = 32
+)
 
 var (
-	ErrOnlySession = errors.New("cannot delete the only conversation")
-	// ErrDeletionCleanup means the canonical journal was removed, but cleanup
-	// failed. Callers must not present this as a refused conversation deletion.
-	ErrDeletionCleanup = errors.New("conversation deleted with cleanup errors")
+	ErrOnlySession           = errors.New("cannot delete the only conversation")
+	ErrDeletionCleanup       = errors.New("conversation deleted with cleanup errors")
+	ErrSessionClosed         = errors.New("session is closed")
+	ErrStoredSessionNotFound = errors.New("stored session not found")
+	errStopScan              = errors.New("stop scan")
+
+	dbRegistryMu sync.Mutex
+	dbRegistry   = map[string]*sessionDB{}
 )
 
-// Store 管理会话的 JSONL 文件持久化。
-type Store struct {
-	dir           string
-	mu            sync.Mutex
-	cache         map[string]*Session
-	used          map[string]uint64
-	sequence      uint64
-	metadata      map[string]cachedSessionMetadata
-	metadataDirty bool
-	searchMu      sync.Mutex
-	searchCache   map[string]searchDocument
-	searchBytes   int
-	searchClock   uint64
-}
+const sessionSchemaSQL = `
+CREATE TABLE IF NOT EXISTS schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS store_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, incarnation TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', parent_session_id TEXT NOT NULL DEFAULT '', branch_entry_id TEXT NOT NULL DEFAULT '', runtime_config_json TEXT NOT NULL DEFAULT '', runtime_config_revision INTEGER NOT NULL DEFAULT 0, context_revision INTEGER NOT NULL DEFAULT 0, clear_after_seq INTEGER NOT NULL DEFAULT 0, pending_interrupt_json TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_sessions_updated ON sessions(updated_at DESC);
+CREATE TABLE IF NOT EXISTS session_entries (seq INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, entry_id TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL, role TEXT NOT NULL DEFAULT '', run_id TEXT NOT NULL DEFAULT '', command_id TEXT NOT NULL DEFAULT '', operation_id TEXT NOT NULL DEFAULT '', cycle INTEGER NOT NULL DEFAULT 0, commit_hash TEXT NOT NULL DEFAULT '', batch_seq INTEGER NOT NULL DEFAULT -1, context_revision INTEGER NOT NULL DEFAULT 0, is_visible INTEGER NOT NULL DEFAULT 0, is_canonical INTEGER NOT NULL DEFAULT 0, search_text TEXT NOT NULL DEFAULT '', payload_json TEXT NOT NULL, overlay_json TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_entries_session_seq ON session_entries(session_id, seq);
+CREATE INDEX IF NOT EXISTS idx_entries_session_visible ON session_entries(session_id, is_visible, seq DESC);
+CREATE INDEX IF NOT EXISTS idx_entries_session_canonical ON session_entries(session_id, is_canonical, seq ASC);
+CREATE INDEX IF NOT EXISTS idx_entries_session_entry_id ON session_entries(session_id, entry_id) WHERE entry_id != '';
+CREATE INDEX IF NOT EXISTS idx_entries_session_cmd ON session_entries(session_id, command_id) WHERE command_id != '';
+CREATE INDEX IF NOT EXISTS idx_entries_session_ext ON session_entries(session_id, kind, seq ASC) WHERE kind = 'external';
+CREATE TABLE IF NOT EXISTS session_kv_records (session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, key TEXT NOT NULL, revision INTEGER NOT NULL, value_json TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (session_id, key));
+CREATE TABLE IF NOT EXISTS agent_sessions (canonical_key TEXT PRIMARY KEY, key_json TEXT NOT NULL, session_id TEXT NOT NULL DEFAULT '', is_child INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 0, recovery_json TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_agent_sessions_session ON agent_sessions(session_id) WHERE session_id != '';
+CREATE INDEX IF NOT EXISTS idx_agent_sessions_child ON agent_sessions(is_child);
+CREATE TABLE IF NOT EXISTS agent_log_records (canonical_key TEXT NOT NULL REFERENCES agent_sessions(canonical_key) ON DELETE CASCADE, revision INTEGER NOT NULL, kind TEXT NOT NULL, version INTEGER NOT NULL, after_entry_seq INTEGER NOT NULL DEFAULT 0, data_json TEXT NOT NULL, PRIMARY KEY (canonical_key, revision));
+CREATE TABLE IF NOT EXISTS agent_capabilities (canonical_key TEXT NOT NULL REFERENCES agent_sessions(canonical_key) ON DELETE CASCADE, capability TEXT NOT NULL, state_json TEXT NOT NULL, revision INTEGER NOT NULL, PRIMARY KEY (canonical_key, capability));
+INSERT OR IGNORE INTO schema_meta(key, value) VALUES ('schema_version', '1');`
 
-// NewStore 创建会话存储，目录不存在则自动创建。
+type (
+	sqlQuerier interface {
+		QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+		QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+	}
+	sqlExecer interface {
+		sqlQuerier
+		ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	}
+	sessionDB struct {
+		key, dir, path string
+		refs           int
+		writer, reader *sql.DB
+		writeMu        sync.Mutex
+		leaseMu        sync.Mutex
+		leases         map[string]chan struct{}
+	}
+	// Store manages durable conversation persistence backed by SQLite WAL.
+	Store struct {
+		dir      string
+		mu       sync.Mutex
+		db       *sessionDB
+		cache    map[string]*Session
+		used     map[string]uint64
+		sequence uint64
+	}
+	entryInsert struct {
+		SessionID, EntryID, Kind, Role, RunID, CommandID, OperationID, CommitHash string
+		Cycle, BatchSeq                                                           int
+		ContextRevision                                                           uint64
+		IsVisible, IsCanonical                                                    bool
+		SearchText, PayloadJSON                                                   string
+		CreatedAt                                                                 time.Time
+	}
+)
+
 func NewStore(dir string) (*Store, error) {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return nil, fmt.Errorf("创建会话目录失败: %w", err)
-	}
-	store := &Store{
-		dir:      dir,
-		cache:    make(map[string]*Session),
-		used:     make(map[string]uint64),
-		metadata: make(map[string]cachedSessionMetadata),
-	}
-	store.restoreMetadataIndex()
-	return store, nil
-}
-
-// GetOrCreate 获取指定 ID 的会话，不存在则创建。
-func (s *Store) GetOrCreate(id string) (*Session, error) {
-	if err := validateSessionID(id); err != nil {
-		return nil, err
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.getOrCreateLocked(id)
-}
-
-// GetOrCreateWithRuntimeConfig creates a new session with an atomic initial
-// snapshot, or durably initializes a legacy session that predates this field.
-func (s *Store) GetOrCreateWithRuntimeConfig(id string, seed conversationconfig.Config) (*Session, error) {
-	if err := validateSessionID(id); err != nil {
-		return nil, err
-	}
-	if err := conversationconfig.ValidateShape(seed, seed.AgentKind); err != nil {
-		return nil, err
-	}
-	s.mu.Lock()
-	sess, err := s.getOrCreateLockedWithRuntimeConfig(id, &seed)
-	s.mu.Unlock()
+	db, err := openSessionDB(dir, true)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := sess.EnsureRuntimeConfig(seed); err != nil {
-		return nil, err
-	}
-	return sess, nil
+	return &Store{dir: db.dir, db: db, cache: map[string]*Session{}, used: map[string]uint64{}}, nil
 }
-
-// Get 获取指定 ID 的已存在会话。
-func (s *Store) Get(id string) (*Session, error) {
-	if err := validateSessionID(id); err != nil {
-		return nil, err
+func (s *Store) ensureDBLocked() (*sessionDB, error) {
+	if s.db != nil {
+		return s.db, nil
 	}
+	var err error
+	s.db, err = openSessionDB(s.dir, true)
+	return s.db, err
+}
+func (s *Store) ensureDB() (*sessionDB, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.exists(id) {
-		return nil, fmt.Errorf("会话不存在: %s", id)
-	}
-	return s.loadLocked(id)
+	return s.ensureDBLocked()
 }
-
-// Exists reports whether a durable session identity is already present.
-func (s *Store) Exists(id string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.exists(id)
+func (s *Store) GetOrCreate(id string) (*Session, error) {
+	return s.openSession(id, defaultSessionTitle, true, false, nil)
 }
-
-// Create 创建一个新的会话。
+func (s *Store) Get(id string) (*Session, error) { return s.openSession(id, "", false, false, nil) }
 func (s *Store) Create(title string) (*Session, error) {
-	return s.create(title, nil)
+	return s.openSession("", title, true, true, nil)
 }
-
-// CreateWithRuntimeConfig persists the initial runtime snapshot in the
-// immutable header, so a newly returned session is never temporarily global.
 func (s *Store) CreateWithRuntimeConfig(title string, seed conversationconfig.Config) (*Session, error) {
-	if err := conversationconfig.ValidateShape(seed, seed.AgentKind); err != nil {
-		return nil, err
-	}
-	return s.create(title, &seed)
+	return s.openSession("", title, true, true, &seed)
 }
-
-func (s *Store) create(title string, seed *conversationconfig.Config) (*Session, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	for i := 0; i < 5; i++ {
-		id := newSessionID()
-		filePath := s.sessionPath(id)
-		if _, err := os.Stat(filePath); err == nil {
-			continue
-		}
-		sess, err := createSessionWithRuntimeConfig(id, filePath, title, seed)
-		if err != nil {
+func (s *Store) GetOrCreateWithRuntimeConfig(id string, seed conversationconfig.Config) (*Session, error) {
+	sess, err := s.openSession(id, defaultSessionTitle, true, false, &seed)
+	if err == nil {
+		_, err = sess.EnsureRuntimeConfig(seed)
+	}
+	return sess, err
+}
+func (s *Store) openSession(id, title string, create, generateID bool, seed *conversationconfig.Config) (*Session, error) {
+	if !generateID {
+		if err := validateSessionID(id); err != nil {
 			return nil, err
 		}
-		s.cacheSessionLocked(id, sess)
-		return sess, nil
 	}
-	return nil, fmt.Errorf("生成会话 ID 失败")
+	if seed != nil {
+		if err := conversationconfig.ValidateShape(*seed, seed.AgentKind); err != nil {
+			return nil, err
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !generateID {
+		if sess, ok := s.cache[id]; ok {
+			s.sequence++
+			s.used[id] = s.sequence
+			return sess, nil
+		}
+	}
+	db, err := s.ensureDBLocked()
+	if err != nil {
+		return nil, err
+	}
+	ctx, title := context.Background(), firstNonEmpty(title, defaultSessionTitle)
+	insert := func(rowID string) (bool, sessionHeaderRow, error) {
+		now := time.Now().UTC()
+		row := sessionHeaderRow{ID: rowID, Incarnation: newID("journal-"), Title: title, RuntimeConfig: cloneConfigPtr(seed), CreatedAt: now, UpdatedAt: now}
+		var created bool
+		return created, row, db.withWriteTx(ctx, func(conn *sql.Conn) error {
+			if existing, found, err := loadSessionHeader(ctx, conn, rowID); err != nil || found {
+				row = existing
+				return err
+			}
+			err := upsertSessionHeaderTx(ctx, conn, row)
+			created = err == nil
+			return err
+		})
+	}
+	if generateID {
+		for range 5 {
+			if created, row, err := insert(newID("s-")); err != nil {
+				return nil, err
+			} else if created {
+				return s.cacheSessionLocked(row), nil
+			}
+		}
+		return nil, fmt.Errorf("failed to allocate unique session ID")
+	}
+	row, found, err := loadSessionHeader(ctx, db.reader, id)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		if !create {
+			return nil, fmt.Errorf("session not found: %s", id)
+		}
+		if _, row, err = insert(id); err != nil {
+			return nil, err
+		}
+	}
+	return s.cacheSessionLocked(row), nil
 }
-
-// RecentRuntimeConfig returns the latest selection for one Agent kind. Session
-// metadata is projection-backed, so this does not materialize old transcripts.
+func (s *Store) Exists(id string) bool {
+	if db, err := s.ensureDB(); validateSessionID(id) == nil && err == nil {
+		_, ok, _ := queryScalar[int](context.Background(), db.reader, `SELECT 1 FROM sessions WHERE id = ?`, id)
+		return ok
+	}
+	return false
+}
 func (s *Store) RecentRuntimeConfig(agentKind, excludeID string) (conversationconfig.Config, bool, error) {
 	metas, err := s.List("")
-	if err != nil {
-		return conversationconfig.Config{}, false, err
-	}
-	for _, meta := range metas {
-		if meta.ID == excludeID || meta.RuntimeConfig == nil {
-			continue
-		}
-		if meta.RuntimeConfig.AgentKind == agentKind {
-			return *meta.RuntimeConfig, true, nil
+	for _, m := range metas {
+		if m.ID != excludeID && m.RuntimeConfig != nil && m.RuntimeConfig.AgentKind == agentKind {
+			return *m.RuntimeConfig, true, err
 		}
 	}
-	return conversationconfig.Config{}, false, nil
+	return conversationconfig.Config{}, false, err
 }
-
-// GetActiveOrCreate 返回最近激活会话，不存在时创建默认会话。
-func (s *Store) GetActiveOrCreate() (*Session, error) {
-	activeID, _ := s.ActiveID()
-	if activeID == "" || !s.exists(activeID) {
-		activeID = defaultSessionID
-	}
-	sess, err := s.GetOrCreate(activeID)
-	if err != nil {
-		return nil, err
-	}
-	if err := s.SetActiveID(sess.ID); err != nil {
-		return nil, err
-	}
-	return sess, nil
-}
-
-// List 返回当前存储目录下的所有会话摘要。
 func (s *Store) List(activeID string) ([]SessionMeta, error) {
-	files, err := filepath.Glob(filepath.Join(s.dir, "*.jsonl"))
+	db, err := s.ensureDB()
 	if err != nil {
 		return nil, err
 	}
-	result := make([]SessionMeta, 0, len(files))
-	visible := make(map[string]struct{}, len(files))
-	for _, file := range files {
-		id := strings.TrimSuffix(filepath.Base(file), ".jsonl")
-		visible[id] = struct{}{}
-		s.mu.Lock()
-		meta, err := s.metadataLocked(id, file, activeID)
-		s.mu.Unlock()
-		if err != nil {
-			// One obsolete or damaged Session must not hide every healthy
-			// conversation. The canonical journal remains untouched and the
-			// exact failure stays observable for manual repair.
-			slog.Error("[session.Store.List] skipped unreadable Session metadata", "session_id", id, "path", file, "error", err)
-			continue
-		}
-		result = append(result, meta)
-	}
-	s.mu.Lock()
-	s.discardMissingMetadataLocked(visible)
-	s.checkpointMetadataLocked()
-	s.mu.Unlock()
-	sort.Slice(result, func(i, j int) bool {
-		return result[i].UpdatedAt.After(result[j].UpdatedAt)
-	})
-	return result, nil
+	result := make([]SessionMeta, 0)
+	err = eachRow(context.Background(), db.reader, `SELECT s.id, s.title, s.parent_session_id, s.branch_entry_id, s.runtime_config_json, s.runtime_config_revision, s.created_at, s.updated_at, (SELECT COUNT(*) FROM session_entries e WHERE e.session_id = s.id AND e.kind = 'message') FROM sessions s ORDER BY s.updated_at DESC, s.id ASC`,
+		nil, func(rows *sql.Rows) error {
+			var m SessionMeta
+			var cfgJSON string
+			var cfgRev, createdNS, updatedNS int64
+			if err := rows.Scan(&m.ID, &m.Title, &m.ParentSessionID, &m.BranchEntryID, &cfgJSON, &cfgRev, &createdNS, &updatedNS, &m.MessageCount); err != nil {
+				return fmt.Errorf("scan session summary: %w", err)
+			}
+			m.Title, m.CreatedAt, m.UpdatedAt, m.Active = firstNonEmpty(m.Title, defaultSessionTitle), time.Unix(0, createdNS).UTC(), time.Unix(0, updatedNS).UTC(), m.ID == activeID
+			if cfgJSON != "" && cfgRev > 0 {
+				if cfg, err := decodeJSONString[conversationconfig.Config](cfgJSON); err == nil {
+					m.RuntimeConfig = &cfg
+				}
+			}
+			result = append(result, m)
+			return nil
+		})
+	return result, wrapErr("list sessions", err)
 }
-
-// ListByPrefix 返回 ID 匹配指定前缀的会话摘要，用于游戏模式按子模式筛选会话。
-func (s *Store) ListByPrefix(prefix string) ([]SessionMeta, error) {
-	if err := validateSessionID(prefix); err != nil {
-		return nil, err
-	}
-	activeID, _ := s.ActiveID()
-	files, err := filepath.Glob(filepath.Join(s.dir, prefix+"*.jsonl"))
-	if err != nil {
-		return nil, err
-	}
-	result := make([]SessionMeta, 0, len(files))
-	for _, file := range files {
-		id := strings.TrimSuffix(filepath.Base(file), ".jsonl")
-		if !strings.HasPrefix(id, prefix) {
-			continue
-		}
-		s.mu.Lock()
-		meta, err := s.metadataLocked(id, file, activeID)
-		s.mu.Unlock()
-		if err != nil {
-			slog.Error("[session.Store.ListByPrefix] skipped unreadable Session metadata", "session_id", id, "path", file, "error", err)
-			continue
-		}
-		result = append(result, meta)
-	}
-	sort.Slice(result, func(i, j int) bool {
-		return result[i].UpdatedAt.After(result[j].UpdatedAt)
-	})
-	s.mu.Lock()
-	s.checkpointMetadataLocked()
-	s.mu.Unlock()
-	return result, nil
-}
-
-// Rename 修改指定会话标题。
 func (s *Store) Rename(id, title string) error {
 	sess, err := s.GetOrCreate(id)
 	if err != nil {
@@ -251,83 +242,90 @@ func (s *Store) Rename(id, title string) error {
 	}
 	return sess.Rename(title)
 }
-
-// CheckDelete performs read-only admission checks. Delete repeats these checks
-// under the Store lock; callers must exclude competing product admissions.
 func (s *Store) CheckDelete(id string) error {
 	if err := validateSessionID(id); err != nil {
 		return err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.checkDeleteLocked()
-}
-
-func (s *Store) checkDeleteLocked() error {
-	count, err := s.countLocked()
+	db, err := s.ensureDB()
 	if err != nil {
 		return err
 	}
-	if count <= 1 {
+	return checkDeleteDB(context.Background(), db.reader)
+}
+func checkDeleteDB(ctx context.Context, q sqlQuerier) error {
+	if count, _, err := queryScalar[int](ctx, q, `SELECT COUNT(*) FROM sessions`); err != nil {
+		return err
+	} else if count <= 1 {
 		return ErrOnlySession
 	}
 	return nil
 }
-
-// Delete removes the canonical journal before cleaning up its derived files.
 func (s *Store) Delete(id string) error {
 	if err := validateSessionID(id); err != nil {
 		return err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
-	if err := s.checkDeleteLocked(); err != nil {
-		return err
-	}
-	if err := s.closeCachedLocked(id); err != nil {
-		return fmt.Errorf("close conversation before deletion: %w", err)
-	}
-	err := removeSessionJournal(s.sessionPath(id))
-	if err != nil && !errors.Is(err, ErrDeletionCleanup) {
-		return fmt.Errorf("delete conversation: %w", err)
-	}
-	delete(s.metadata, id)
-	s.metadataDirty = true
-	return err
+	return s.deleteSessionsLocked([]string{id}, true)
 }
-
-// DeleteByPrefix 删除 ID 匹配指定前缀的会话文件，用于删除互动故事线时级联清理会话。
 func (s *Store) DeleteByPrefix(prefix string) error {
 	if err := validateSessionID(prefix); err != nil {
 		return err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
-	files, err := filepath.Glob(filepath.Join(s.dir, prefix+"*.jsonl"))
+	db, err := s.ensureDBLocked()
 	if err != nil {
 		return err
 	}
-	for _, file := range files {
-		id := strings.TrimSuffix(filepath.Base(file), ".jsonl")
-		if !strings.HasPrefix(id, prefix) {
-			continue
+	ids, err := queryStrings(context.Background(), db.reader, `SELECT id FROM sessions WHERE id LIKE ? ESCAPE '\'`, strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(prefix)+"%")
+	if err != nil || len(ids) == 0 {
+		return err
+	}
+	return s.deleteSessionsLocked(ids, false)
+}
+func (s *Store) deleteSessionsLocked(ids []string, guardLast bool) error {
+	db, err := s.ensureDBLocked()
+	if err != nil {
+		return err
+	}
+	ctx, removed := context.Background(), false
+	if err := db.withWriteTx(ctx, func(conn *sql.Conn) error {
+		if guardLast {
+			if err := checkDeleteDB(ctx, conn); err != nil {
+				return err
+			}
 		}
+		for _, id := range ids {
+			if _, err := conn.ExecContext(ctx, `DELETE FROM agent_sessions WHERE session_id = ?`, id); err != nil {
+				return err
+			}
+			if res, err := conn.ExecContext(ctx, `DELETE FROM sessions WHERE id = ?`, id); err != nil {
+				return err
+			} else if n, _ := res.RowsAffected(); n > 0 {
+				removed = true
+			}
+		}
+		return nil
+	}); err != nil {
+		return fmt.Errorf("delete conversation: %w", err)
+	}
+	for _, id := range ids {
 		if err := s.closeCachedLocked(id); err != nil {
-			return fmt.Errorf("关闭待删除会话失败: %w", err)
+			return fmt.Errorf("close conversation after deletion: %w", err)
 		}
-		if err := removeSessionJournal(file); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("删除会话失败: %w", err)
+		if err := errors.Join(
+			wrapErr("delete conversation tool artifacts", os.RemoveAll(sessionToolArtifactDirectory(filepath.Join(s.dir, id+".jsonl")))),
+			wrapErr("delete conversation attachments", agentattachment.RemoveScope(filepath.Dir(s.dir), agentattachment.SessionScope(id))),
+		); err != nil {
+			if guardLast && removed {
+				return fmt.Errorf("%w: %w", ErrDeletionCleanup, err)
+			}
+			return err
 		}
-		delete(s.metadata, id)
-		s.metadataDirty = true
 	}
 	return nil
 }
-
-// Close flushes every cached derived index. Stores remain reopenable because
-// workspace-transition failure recovery may keep the same Store value alive.
 func (s *Store) Close() error {
 	if s == nil {
 		return nil
@@ -338,202 +336,400 @@ func (s *Store) Close() error {
 	for id := range s.cache {
 		result = errors.Join(result, s.closeCachedLocked(id))
 	}
-	s.checkpointMetadataLocked()
+	if s.db != nil {
+		result, s.db = errors.Join(result, s.db.release()), nil
+	}
 	return result
 }
-
 func (s *Store) closeCachedLocked(id string) error {
-	sess := s.cache[strings.TrimSpace(id)]
-	delete(s.cache, strings.TrimSpace(id))
-	delete(s.used, strings.TrimSpace(id))
-	if sess == nil {
-		return nil
-	}
+	key := strings.TrimSpace(id)
+	sess := s.cache[key]
+	delete(s.cache, key)
+	delete(s.used, key)
 	return sess.Close()
 }
-
-// removeSessionJournal shares the exact append/domain-commit lease. Holding
-// Store.mu keeps this Store's cache transition atomic; independent stores and
-// processes rendezvous on the file lease before unlinking the canonical inode.
-func removeSessionJournal(path string) (resultErr error) {
-	release, err := localfs.AcquireLease(context.Background(), path+".domain.lock")
-	if err != nil {
-		return err
-	}
-	removed := false
-	defer func() {
-		resultErr = errors.Join(resultErr, release())
-		if removed && resultErr != nil {
-			resultErr = fmt.Errorf("%w: %w", ErrDeletionCleanup, resultErr)
-		}
-	}()
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	removed = true
-	if err := os.Remove(conversationjournal.SidecarPath(path)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		resultErr = errors.Join(resultErr, fmt.Errorf("delete conversation index: %w", err))
-	}
-	if err := os.RemoveAll(sessionToolArtifactDirectory(path)); err != nil {
-		resultErr = errors.Join(resultErr, fmt.Errorf("delete conversation tool artifacts: %w", err))
-	}
-	sessionID := strings.TrimSuffix(filepath.Base(path), ".jsonl")
-	stateRoot := filepath.Dir(filepath.Dir(path))
-	if err := agentattachment.RemoveScope(stateRoot, agentattachment.SessionScope(sessionID)); err != nil {
-		resultErr = errors.Join(resultErr, fmt.Errorf("delete conversation attachments: %w", err))
-	}
-	if err := syncParentDirectory(path); err != nil {
-		resultErr = errors.Join(resultErr, fmt.Errorf("sync conversation deletion directory: %w", err))
-	}
-	return resultErr
-}
-
-// ActiveID 返回最近激活会话 ID。
 func (s *Store) ActiveID() (string, error) {
-	data, err := os.ReadFile(s.activePath())
+	db, err := s.ensureDB()
 	if err != nil {
 		return "", err
 	}
-	var state activeSessionState
-	if err := json.Unmarshal(data, &state); err != nil {
-		return "", err
+	val, found, err := queryScalar[string](context.Background(), db.reader, `SELECT value FROM store_state WHERE key = 'active_id'`)
+	if err == nil && !found {
+		return "", os.ErrNotExist
 	}
-	return state.ActiveID, nil
+	return val, err
 }
-
-// SetActiveID 持久化最近激活会话 ID。
 func (s *Store) SetActiveID(id string) error {
 	if err := validateSessionID(id); err != nil {
 		return err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	previousID, _ := s.activeIDUnlocked()
-	data, err := json.MarshalIndent(activeSessionState{ActiveID: id}, "", "  ")
+	db, err := s.ensureDBLocked()
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(s.activePath(), data, 0o644); err != nil {
+	ctx, prev := context.Background(), ""
+	if err := db.withWriteTx(ctx, func(conn *sql.Conn) error {
+		prev, _, _ = queryScalar[string](ctx, conn, `SELECT value FROM store_state WHERE key = 'active_id'`)
+		_, err := conn.ExecContext(ctx, `INSERT INTO store_state(key, value) VALUES ('active_id', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, id)
+		return err
+	}); err != nil {
 		return err
 	}
-	if previousID != "" && previousID != id {
-		return s.closeCachedLocked(previousID)
+	if prev != "" && prev != id {
+		return s.closeCachedLocked(prev)
 	}
 	return nil
 }
-
-func (s *Store) activeIDUnlocked() (string, error) {
-	data, err := os.ReadFile(s.activePath())
-	if err != nil {
-		return "", err
-	}
-	var state activeSessionState
-	if err := json.Unmarshal(data, &state); err != nil {
-		return "", err
-	}
-	return state.ActiveID, nil
-}
-
-func (s *Store) getOrCreateLocked(id string) (*Session, error) {
-	return s.getOrCreateLockedWithRuntimeConfig(id, nil)
-}
-
-func (s *Store) getOrCreateLockedWithRuntimeConfig(id string, seed *conversationconfig.Config) (*Session, error) {
-	if sess, ok := s.cache[id]; ok {
-		s.touchSessionLocked(id)
-		return sess, nil
-	}
-
-	filePath := s.sessionPath(id)
-	var (
-		sess *Session
-		err  error
-	)
-	if _, statErr := os.Stat(filePath); os.IsNotExist(statErr) {
-		sess, err = createSessionWithRuntimeConfig(id, filePath, defaultSessionTitle, seed)
-		if errors.Is(err, os.ErrExist) {
-			// Another Store/process won deterministic session creation after our
-			// stat. Load its canonical header; EnsureRuntimeConfig below will
-			// converge legacy initialization through the journal lease.
-			sess, err = loadSession(filePath)
-		}
-	} else {
-		sess, err = loadSession(filePath)
-	}
-	if err != nil {
-		return nil, err
-	}
-
-	s.cacheSessionLocked(id, sess)
-	return sess, nil
-}
-
-func (s *Store) loadLocked(id string) (*Session, error) {
-	if sess, ok := s.cache[id]; ok {
-		s.touchSessionLocked(id)
-		return sess, nil
-	}
-	sess, err := loadSession(s.sessionPath(id))
-	if err != nil {
-		return nil, err
-	}
-	s.cacheSessionLocked(id, sess)
-	return sess, nil
-}
-
-func (s *Store) cacheSessionLocked(id string, sess *Session) {
-	s.cache[id] = sess
-	s.touchSessionLocked(id)
-	if len(s.cache) <= maxResidentSessions {
-		return
-	}
-	victim := ""
-	var oldest uint64
-	for candidate := range s.cache {
-		if candidate == id {
-			continue
-		}
-		used := s.used[candidate]
-		if victim == "" || used < oldest {
-			victim, oldest = candidate, used
-		}
-	}
-	// Capacity eviction only releases Store ownership. An in-flight caller may
-	// safely finish with its Session; canonical mutations rendezvous through the
-	// journal lease if the same identity is opened again.
-	delete(s.cache, victim)
-	delete(s.used, victim)
-}
-
-func (s *Store) touchSessionLocked(id string) {
+func (s *Store) cacheSessionLocked(row sessionHeaderRow) *Session {
+	sess := &Session{ID: row.ID, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt, dir: s.dir, store: s}
 	s.sequence++
-	s.used[id] = s.sequence
-}
-
-func (s *Store) exists(id string) bool {
-	if err := validateSessionID(id); err != nil {
-		return false
+	s.cache[row.ID], s.used[row.ID] = sess, s.sequence
+	if len(s.cache) > maxResidentSessions {
+		victim, oldest := "", uint64(0)
+		for c := range s.cache {
+			if c != row.ID && (victim == "" || s.used[c] < oldest) {
+				victim, oldest = c, s.used[c]
+			}
+		}
+		delete(s.cache, victim)
+		delete(s.used, victim)
 	}
-	_, err := os.Stat(s.sessionPath(id))
-	return err == nil
+	return sess
 }
-
-func (s *Store) countLocked() (int, error) {
-	files, err := filepath.Glob(filepath.Join(s.dir, "*.jsonl"))
+func openSessionDB(dir string, create bool) (*sessionDB, error) {
+	if dir = strings.TrimSpace(dir); dir == "" {
+		return nil, errors.New("session store directory is required")
+	}
+	cleanDir, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, err
+	}
+	dbPath := filepath.Join(cleanDir, sessionDBFilename)
+	dbRegistryMu.Lock()
+	defer dbRegistryMu.Unlock()
+	if db, ok := dbRegistry[dbPath]; ok {
+		db.refs++
+		return db, nil
+	}
+	if !create {
+		if _, err := os.Stat(dbPath); err != nil && (!errors.Is(err, os.ErrNotExist) || !hasLegacyV09Files(cleanDir)) {
+			return nil, err
+		}
+	}
+	if err := os.MkdirAll(cleanDir, 0o755); err != nil {
+		return nil, fmt.Errorf("create session directory: %w", err)
+	}
+	if err := maybeMigrateV09Dir(cleanDir, dbPath); err != nil {
+		return nil, fmt.Errorf("migrate v0.9.0 sessions in %s: %w", cleanDir, err)
+	}
+	db, err := openRawSessionDB(cleanDir, dbPath)
+	if err == nil {
+		db.refs, dbRegistry[dbPath] = 1, db
+	}
+	return db, err
+}
+func withExistingDB(dir string, fn func(*sessionDB) error) error {
+	db, err := openSessionDB(dir, false)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	defer db.release()
+	return fn(db)
+}
+func openRawSessionDB(cleanDir, dbPath string) (*sessionDB, error) {
+	baseURI := (&url.URL{Scheme: "file", Path: "/" + strings.TrimPrefix(filepath.ToSlash(dbPath), "/")}).String() + "?_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&"
+	openPool := func(params string, conns int) (*sql.DB, error) {
+		pool, err := sql.Open("sqlite", baseURI+params)
+		if err == nil {
+			pool.SetMaxOpenConns(conns)
+			pool.SetMaxIdleConns(conns)
+		}
+		return pool, err
+	}
+	writer, err := openPool("_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)", 1)
+	if err != nil {
+		return nil, fmt.Errorf("open session sqlite writer: %w", err)
+	}
+	if _, err := writer.Exec(sessionSchemaSQL); err != nil {
+		_ = writer.Close()
+		return nil, fmt.Errorf("initialize session sqlite schema: %w", err)
+	}
+	reader, err := openPool("_pragma=query_only(ON)", 4)
+	if err != nil {
+		_ = writer.Close()
+		return nil, fmt.Errorf("open session sqlite reader: %w", err)
+	}
+	return &sessionDB{key: dbPath, dir: cleanDir, path: dbPath, writer: writer, reader: reader, leases: map[string]chan struct{}{}}, nil
+}
+func (db *sessionDB) release() error {
+	if db == nil {
+		return nil
+	}
+	dbRegistryMu.Lock()
+	if cur := dbRegistry[db.key]; cur != db {
+		dbRegistryMu.Unlock()
+		return nil
+	} else if cur.refs--; cur.refs > 0 {
+		dbRegistryMu.Unlock()
+		return nil
+	}
+	delete(dbRegistry, db.key)
+	dbRegistryMu.Unlock()
+	return db.closeNow()
+}
+func (db *sessionDB) closeNow() error {
+	db.writeMu.Lock()
+	defer db.writeMu.Unlock()
+	var result error
+	if db.reader != nil {
+		result = errors.Join(result, db.reader.Close())
+	}
+	if db.writer != nil {
+		if _, err := db.writer.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+			slog.Warn("[agents/session] sqlite wal checkpoint on close failed", "path", db.path, "error", err)
+		}
+		result = errors.Join(result, db.writer.Close())
+	}
+	return result
+}
+func (db *sessionDB) prepareCtx(ctx context.Context) (context.Context, error) {
+	if db == nil {
+		return nil, errors.New("session database is closed")
+	}
+	ctx = cmp.Or(ctx, context.Background())
+	return ctx, ctx.Err()
+}
+func (db *sessionDB) withReadTx(ctx context.Context, fn func(*sql.Tx) error) error {
+	ctx, err := db.prepareCtx(ctx)
+	if err != nil {
+		return err
+	}
+	tx, err := db.reader.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	return fn(tx)
+}
+func (db *sessionDB) withWriteTx(ctx context.Context, fn func(conn *sql.Conn) error) error {
+	ctx, err := db.prepareCtx(ctx)
+	if err != nil {
+		return err
+	}
+	db.writeMu.Lock()
+	defer db.writeMu.Unlock()
+	conn, err := db.writer.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("acquire sqlite write connection: %w", err)
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return fmt.Errorf("begin sqlite transaction: %w", err)
+	}
+	if err := fn(conn); err != nil {
+		_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
+		return fmt.Errorf("commit sqlite transaction: %w", err)
+	}
+	return nil
+}
+func (db *sessionDB) acquireAgentLease(ctx context.Context, canonicalKey string) (func(), error) {
+	ctx = cmp.Or(ctx, context.Background())
+	for {
+		db.leaseMu.Lock()
+		waitCh, busy := db.leases[canonicalKey]
+		if !busy {
+			done := make(chan struct{})
+			db.leases[canonicalKey] = done
+			db.leaseMu.Unlock()
+			var once sync.Once
+			return func() {
+				once.Do(func() {
+					db.leaseMu.Lock()
+					if db.leases[canonicalKey] == done {
+						delete(db.leases, canonicalKey)
+					}
+					close(done)
+					db.leaseMu.Unlock()
+				})
+			}, nil
+		}
+		db.leaseMu.Unlock()
+		select {
+		case <-waitCh:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+}
+func eachRow(ctx context.Context, q sqlQuerier, query string, args []any, scan func(*sql.Rows) error) error {
+	rows, err := q.QueryContext(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		if err := scan(rows); err != nil {
+			if errors.Is(err, errStopScan) {
+				return nil
+			}
+			return err
+		}
+	}
+	return rows.Err()
+}
+func queryScalar[T any](ctx context.Context, q sqlQuerier, query string, args ...any) (T, bool, error) {
+	var v T
+	if err := q.QueryRowContext(ctx, query, args...).Scan(&v); errors.Is(err, sql.ErrNoRows) {
+		return v, false, nil
+	} else {
+		return v, err == nil, err
+	}
+}
+func queryStrings(ctx context.Context, q sqlQuerier, query string, args ...any) (out []string, err error) {
+	return out, eachRow(ctx, q, query, args, func(rows *sql.Rows) error {
+		var s string
+		if err := rows.Scan(&s); err != nil {
+			return err
+		}
+		out = append(out, s)
+		return nil
+	})
+}
+func decodeJSON[T any](raw []byte) (T, error)     { var v T; return v, json.Unmarshal(raw, &v) }
+func decodeJSONString[T any](s string) (T, error) { return decodeJSON[T]([]byte(s)) }
+func encodeJSONString(v any) (string, error)      { raw, err := json.Marshal(v); return string(raw), err }
+func convertViaJSON[T any](v any) (T, error) {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		var zero T
+		return zero, err
+	}
+	return decodeJSON[T](raw)
+}
+func decodeOptJSON[T any](s, name string) (*T, error) {
+	if s == "" {
+		return nil, nil
+	}
+	v, err := decodeJSONString[T](s)
+	if err != nil {
+		return nil, fmt.Errorf("decode %s: %w", name, err)
+	}
+	return &v, nil
+}
+func (h sessionHeaderRow) runtimeConfigSnapshot() (conversationconfig.Snapshot, bool) {
+	if h.RuntimeConfig == nil || h.RuntimeConfigRevision == 0 {
+		return conversationconfig.Snapshot{}, false
+	}
+	return conversationconfig.Snapshot{Config: h.RuntimeConfig.Clone(), Revision: h.RuntimeConfigRevision}, true
+}
+func (h *sessionHeaderRow) appendMessageTx(ctx context.Context, exec sqlExecer, kind string, msg *agentschema.Message, meta MessageMetadata, commitHash string, createdAt time.Time, deriveTitle bool) error {
+	h.ContextRevision++
+	meta = sanitizeMessageMetadata(meta)
+	meta.ContextRevision = h.ContextRevision
+	if deriveTitle {
+		h.Title = maybeDeriveTitle(h.Title, msg, meta.DisplayContent)
+	}
+	return insertMessageEntry(ctx, exec, h.ID, kind, msg, meta, commitHash, createdAt)
+}
+func insertJSONEntry(ctx context.Context, exec sqlExecer, e entryInsert, payload any) (int64, error) {
+	if payload != nil {
+		var err error
+		if e.PayloadJSON, err = encodeJSONString(payload); err != nil {
+			return 0, err
+		}
+	}
+	if e.Kind != entryKindContextBatch {
+		e.BatchSeq = -1
+	}
+	res, err := exec.ExecContext(ctx, `INSERT INTO session_entries (session_id, entry_id, kind, role, run_id, command_id, operation_id, cycle, commit_hash, batch_seq, context_revision, is_visible, is_canonical, search_text, payload_json, overlay_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?)`,
+		e.SessionID, e.EntryID, e.Kind, e.Role, e.RunID, e.CommandID, e.OperationID, e.Cycle,
+		e.CommitHash, e.BatchSeq, int64(e.ContextRevision), boolInt(e.IsVisible), boolInt(e.IsCanonical),
+		e.SearchText, e.PayloadJSON, e.CreatedAt.UnixNano())
 	if err != nil {
 		return 0, err
 	}
-	return len(files), nil
+	seq, _ := res.LastInsertId()
+	return seq, nil
 }
-
-func (s *Store) sessionPath(id string) string {
-	return filepath.Join(s.dir, id+".jsonl")
+func upsertSessionHeaderTx(ctx context.Context, exec sqlExecer, row sessionHeaderRow) error {
+	var cfgJSON, intrJSON string
+	var cfgRev int64
+	var err error
+	if row.RuntimeConfig != nil {
+		if cfgJSON, err = encodeJSONString(row.RuntimeConfig.Clone()); err != nil {
+			return err
+		}
+		cfgRev = max(1, int64(row.RuntimeConfigRevision))
+	}
+	if row.PendingInterrupt != nil && row.PendingInterrupt.Status == InterruptionPending {
+		if intrJSON, err = encodeJSONString(row.PendingInterrupt); err != nil {
+			return err
+		}
+	}
+	_, err = exec.ExecContext(ctx, `INSERT INTO sessions (id, incarnation, title, parent_session_id, branch_entry_id, runtime_config_json, runtime_config_revision, context_revision, clear_after_seq, pending_interrupt_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET incarnation = excluded.incarnation, title = excluded.title, runtime_config_json = excluded.runtime_config_json, runtime_config_revision = excluded.runtime_config_revision, context_revision = excluded.context_revision, clear_after_seq = excluded.clear_after_seq, pending_interrupt_json = excluded.pending_interrupt_json, created_at = excluded.created_at, updated_at = excluded.updated_at`,
+		row.ID, row.Incarnation, row.Title, row.ParentSessionID, row.BranchEntryID,
+		cfgJSON, cfgRev, int64(row.ContextRevision), row.ClearAfterSeq, intrJSON, row.CreatedAt.UnixNano(), row.UpdatedAt.UnixNano())
+	return err
 }
-
-func (s *Store) activePath() string {
-	return filepath.Join(s.dir, "active.json")
+func loadSessionHeader(ctx context.Context, q sqlQuerier, id string) (sessionHeaderRow, bool, error) {
+	var row sessionHeaderRow
+	var cfgJSON, intrJSON string
+	var cfgRev, ctxRev, clearSeq, createdNS, updatedNS int64
+	if err := q.QueryRowContext(ctx, `SELECT id, incarnation, title, parent_session_id, branch_entry_id, runtime_config_json, runtime_config_revision, context_revision, clear_after_seq, pending_interrupt_json, created_at, updated_at FROM sessions WHERE id = ?`, id).
+		Scan(&row.ID, &row.Incarnation, &row.Title, &row.ParentSessionID, &row.BranchEntryID, &cfgJSON, &cfgRev, &ctxRev, &clearSeq, &intrJSON, &createdNS, &updatedNS); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return sessionHeaderRow{}, false, nil
+		}
+		return sessionHeaderRow{}, false, err
+	}
+	row.RuntimeConfigRevision, row.ContextRevision, row.ClearAfterSeq = uint64(cfgRev), uint64(ctxRev), clearSeq
+	row.CreatedAt, row.UpdatedAt = time.Unix(0, createdNS).UTC(), time.Unix(0, updatedNS).UTC()
+	var err1, err2 error
+	row.RuntimeConfig, err1 = decodeOptJSON[conversationconfig.Config](cfgJSON, "session runtime config")
+	row.PendingInterrupt, err2 = decodeOptJSON[Interruption](intrJSON, "session interruption")
+	return row, err1 == nil && err2 == nil, errors.Join(err1, err2)
 }
-
-type activeSessionState struct {
-	ActiveID string `json:"active_id"`
+func requireSessionHeader(ctx context.Context, q sqlQuerier, id string) (sessionHeaderRow, error) {
+	header, found, err := loadSessionHeader(ctx, q, id)
+	if err == nil && !found {
+		return sessionHeaderRow{}, fmt.Errorf("%w: %s", ErrStoredSessionNotFound, id)
+	}
+	return header, err
+}
+func revisionConflictErr(expected, current uint64) error {
+	return fmt.Errorf("%w: expected=%d current=%d", ErrContextRevisionConflict, expected, current)
+}
+func boolInt(v bool) int {
+	if v {
+		return 1
+	}
+	return 0
+}
+func wrapErr(op string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("%s: %w", op, err)
+}
+func nonZeroTime(ts, fallback time.Time) time.Time {
+	if ts.IsZero() {
+		return fallback
+	}
+	return ts
+}
+func cloneConfigPtr(cfg *conversationconfig.Config) *conversationconfig.Config {
+	if cfg == nil {
+		return nil
+	}
+	c := cfg.Clone()
+	return &c
 }

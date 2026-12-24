@@ -1,20 +1,13 @@
 package interactive
 
 import (
-	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
-	"reflect"
-	"sort"
 	"strings"
 	"time"
 
+	"denova/internal/interactive/modulelib"
 	"denova/internal/presetlayout"
-	"denova/internal/revisionfile"
-	"denova/internal/revisionjson"
 )
 
 const (
@@ -35,9 +28,7 @@ type GamePlanningSection struct {
 	Description string `json:"description"`
 }
 
-// GamePlanningTemplate is a reusable outline for a story's current plan. It
-// deliberately owns no narrative, rule, state, image, or event module choices;
-// those selections belong to each story.
+// GamePlanningTemplate is a reusable outline for a story's current plan.
 type GamePlanningTemplate struct {
 	Version           int                   `json:"version"`
 	ID                string                `json:"id"`
@@ -55,278 +46,41 @@ type GamePlanningTemplate struct {
 }
 
 type GamePlanningTemplateLibrary struct {
-	novaDir string
+	*modulelib.Library[GamePlanningTemplate]
 }
 
 func NewGamePlanningTemplateLibrary(novaDir string) *GamePlanningTemplateLibrary {
-	return &GamePlanningTemplateLibrary{novaDir: strings.TrimSpace(novaDir)}
+	return &GamePlanningTemplateLibrary{
+		Library: modulelib.New(modulelib.Spec[GamePlanningTemplate]{
+			Dir: presetlayout.GamePlanning(strings.TrimSpace(novaDir)), DefaultID: DefaultGamePlanningTemplateID,
+			TypeLabel: "planning template", RevisionConflictErr: ErrGamePlanningTemplateRevisionConflict,
+			DisallowBuiltinCreate: true, Builtins: builtinGamePlanningTemplates,
+			NormalizeID:   NormalizeGamePlanningTemplateID,
+			ValidateID:    func(id string) error { return validateDirectorModuleID(id, "planning template") },
+			NewID:         func(t GamePlanningTemplate) string { return newGamePlanningTemplateID(t.Name) },
+			ValidateWrite: validateGamePlanningTemplateWriteBounds,
+			Normalize:     normalizeGamePlanningTemplate, Validate: validateGamePlanningTemplate,
+			KeepBuiltin: func(cur, b GamePlanningTemplate, _ int, _ func() bool) bool {
+				return cur.BuiltinOverridden || cur.Version == b.Version
+			},
+		}),
+	}
 }
 
-func (l *GamePlanningTemplateLibrary) List() ([]GamePlanningTemplate, error) {
-	if err := l.ensureBuiltins(); err != nil {
-		return nil, err
-	}
-	files, err := filepath.Glob(filepath.Join(l.dir(), "*.json"))
-	if err != nil {
-		return nil, err
-	}
-	items := make([]GamePlanningTemplate, 0, len(files))
-	for _, path := range files {
-		item, readErr := readGamePlanningTemplate(path)
-		if readErr != nil {
-			items = append(items, GamePlanningTemplate{
-				ID: strings.TrimSuffix(filepath.Base(path), ".json"), Path: path,
-				Custom:  !IsBuiltinGamePlanningTemplateID(strings.TrimSuffix(filepath.Base(path), ".json")),
-				Invalid: true, Error: readErr.Error(),
-			})
-			continue
-		}
-		items = append(items, applyGamePlanningTemplateOwnership(item))
-	}
-	builtinOrder := make(map[string]int, len(builtinGamePlanningTemplates()))
-	for index, item := range builtinGamePlanningTemplates() {
-		builtinOrder[item.ID] = index
-	}
-	sort.Slice(items, func(i, j int) bool {
-		leftOrder, leftBuiltin := builtinOrder[items[i].ID]
-		rightOrder, rightBuiltin := builtinOrder[items[j].ID]
-		if leftBuiltin != rightBuiltin {
-			return leftBuiltin
-		}
-		if leftBuiltin {
-			return leftOrder < rightOrder
-		}
-		return items[i].ID < items[j].ID
-	})
-	return items, nil
-}
-
-func (l *GamePlanningTemplateLibrary) Get(id string) (GamePlanningTemplate, error) {
-	id = NormalizeGamePlanningTemplateID(id)
-	if id == "" {
-		id = DefaultGamePlanningTemplateID
-	}
-	if err := validateGamePlanningTemplateID(id); err != nil {
-		return GamePlanningTemplate{}, err
-	}
-	if err := l.ensureBuiltins(); err != nil {
-		return GamePlanningTemplate{}, err
-	}
-	item, err := readGamePlanningTemplate(filepath.Join(l.dir(), id+".json"))
-	if err != nil {
-		return GamePlanningTemplate{}, err
-	}
-	return applyGamePlanningTemplateOwnership(item), nil
-}
-
-func (l *GamePlanningTemplateLibrary) Create(item GamePlanningTemplate) (GamePlanningTemplate, error) {
-	if err := l.ensureBuiltins(); err != nil {
-		return GamePlanningTemplate{}, err
-	}
-	if err := validateGamePlanningTemplateWriteBounds(item); err != nil {
-		return GamePlanningTemplate{}, err
-	}
-	item = normalizeGamePlanningTemplate(item)
-	if item.ID == "" {
-		item.ID = newGamePlanningTemplateID(item.Name)
-	}
-	if err := validateGamePlanningTemplateID(item.ID); err != nil {
-		return GamePlanningTemplate{}, err
-	}
-	if IsBuiltinGamePlanningTemplateID(item.ID) {
-		return GamePlanningTemplate{}, fmt.Errorf("built-in planning templates must be updated in place: %s", item.ID)
-	}
-	item.BuiltinOverridden = false
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	item.CreatedAt = firstNonEmptyString(item.CreatedAt, now)
-	item.UpdatedAt = now
-	path := filepath.Join(l.dir(), item.ID+".json")
-	document, err := gamePlanningTemplateStore(path).Create(context.Background(), item)
-	if errors.Is(err, revisionjson.ErrAlreadyExists) {
-		return GamePlanningTemplate{}, fmt.Errorf("planning template already exists: %s", item.ID)
-	}
-	if err != nil {
-		return GamePlanningTemplate{}, err
-	}
-	item = document.Value
-	item.Path, item.Revision = path, document.Revision
-	return applyGamePlanningTemplateOwnership(item), nil
-}
-
-func (l *GamePlanningTemplateLibrary) Update(id string, item GamePlanningTemplate, baseRevision string) (GamePlanningTemplate, error) {
-	id = NormalizeGamePlanningTemplateID(id)
-	if err := validateGamePlanningTemplateID(id); err != nil {
-		return GamePlanningTemplate{}, err
-	}
-	if err := l.ensureBuiltins(); err != nil {
-		return GamePlanningTemplate{}, err
-	}
-	if err := validateGamePlanningTemplateWriteBounds(item); err != nil {
-		return GamePlanningTemplate{}, err
-	}
-	item = normalizeGamePlanningTemplate(item)
-	item.ID = id
-	path := filepath.Join(l.dir(), id+".json")
-	document, err := gamePlanningTemplateStore(path).Update(context.Background(), baseRevision, func(current GamePlanningTemplate) (GamePlanningTemplate, error) {
-		now := time.Now().UTC().Format(time.RFC3339Nano)
-		item.CreatedAt = firstNonEmptyString(current.CreatedAt, item.CreatedAt, now)
-		item.UpdatedAt = now
-		item.BuiltinOverridden = IsBuiltinGamePlanningTemplateID(id)
-		return item, validateGamePlanningTemplate(item)
-	})
-	if err != nil {
-		if errors.Is(err, revisionfile.ErrRevisionConflict) || errors.Is(err, revisionjson.ErrRevisionRequired) {
-			return GamePlanningTemplate{}, fmt.Errorf("%w: %v", ErrGamePlanningTemplateRevisionConflict, err)
-		}
-		return GamePlanningTemplate{}, err
-	}
-	item = document.Value
-	item.Path, item.Revision = path, document.Revision
-	return applyGamePlanningTemplateOwnership(item), nil
-}
-
-func (l *GamePlanningTemplateLibrary) Delete(id string) error {
-	id = NormalizeGamePlanningTemplateID(id)
-	if err := validateGamePlanningTemplateID(id); err != nil {
-		return err
-	}
-	if IsBuiltinGamePlanningTemplateID(id) {
-		return l.restoreBuiltin(id)
-	}
-	return os.Remove(filepath.Join(l.dir(), id+".json"))
-}
-
-func (l *GamePlanningTemplateLibrary) restoreBuiltin(id string) error {
-	item, ok := builtinGamePlanningTemplateByID(id)
-	if !ok {
-		return fmt.Errorf("built-in planning template does not exist: %s", id)
-	}
-	if err := os.MkdirAll(l.dir(), 0o755); err != nil {
-		return err
-	}
-	return writeGamePlanningTemplateFile(filepath.Join(l.dir(), id+".json"), item)
-}
-
-func (l *GamePlanningTemplateLibrary) dir() string {
-	return presetlayout.GamePlanning(l.novaDir)
-}
-
-func readGamePlanningTemplate(path string) (GamePlanningTemplate, error) {
-	document, err := gamePlanningTemplateStore(path).Read(context.Background())
-	if err != nil {
-		return GamePlanningTemplate{}, err
-	}
-	item := document.Value
-	item.Path, item.Revision = path, document.Revision
-	return item, nil
-}
-
-func writeGamePlanningTemplateFile(path string, item GamePlanningTemplate) error {
-	_, err := gamePlanningTemplateStore(path).Replace(context.Background(), item)
-	return err
-}
-
-func (l *GamePlanningTemplateLibrary) ensureBuiltins() error {
-	return ensureBuiltinModuleFiles(
-		l.dir(),
-		builtinGamePlanningTemplates(),
-		func(item GamePlanningTemplate) string { return item.ID },
-		readGamePlanningTemplate,
-		func(current, builtin GamePlanningTemplate) bool {
-			return current.BuiltinOverridden || current.Version == builtin.Version
-		},
-		writeGamePlanningTemplateFile,
-	)
-}
-
-func gamePlanningTemplateStore(path string) revisionjson.Store[GamePlanningTemplate] {
-	return revisionjson.NewStore(path, revisionjson.Codec[GamePlanningTemplate]{
-		Decode: func(data []byte) (GamePlanningTemplate, error) {
-			var item GamePlanningTemplate
-			if err := json.Unmarshal(data, &item); err != nil {
-				return GamePlanningTemplate{}, fmt.Errorf("parse planning template JSON: %w", err)
-			}
-			item = normalizeGamePlanningTemplate(item)
-			return item, validateGamePlanningTemplate(item)
-		},
-		Encode: func(item GamePlanningTemplate) ([]byte, error) {
-			item = normalizeGamePlanningTemplate(item)
-			if err := validateGamePlanningTemplate(item); err != nil {
-				return nil, err
-			}
-			item.Path, item.Revision, item.Error = "", "", ""
-			item.Custom, item.Invalid = false, false
-			data, err := json.MarshalIndent(item, "", "  ")
-			return append(data, '\n'), err
-		},
-	})
-}
-
-func NormalizeGamePlanningTemplateID(id string) string {
-	return NormalizeStoryDirectorID(id)
-}
+func NormalizeGamePlanningTemplateID(id string) string { return NormalizeStoryDirectorID(id) }
 
 func IsBuiltinGamePlanningTemplateID(id string) bool {
 	_, ok := builtinGamePlanningTemplateByID(NormalizeGamePlanningTemplateID(id))
 	return ok
 }
 
-func applyGamePlanningTemplateOwnership(item GamePlanningTemplate) GamePlanningTemplate {
-	if !IsBuiltinGamePlanningTemplateID(item.ID) {
-		item.Custom = true
-		item.BuiltinOverridden = false
-		return item
-	}
-	item.Custom = false
-	item.BuiltinOverridden = item.BuiltinOverridden || gamePlanningTemplateDiffersFromBuiltin(item)
-	return item
-}
-
-func gamePlanningTemplateDiffersFromBuiltin(item GamePlanningTemplate) bool {
-	builtin, ok := builtinGamePlanningTemplateByID(item.ID)
-	return ok && !reflect.DeepEqual(gamePlanningTemplateComparable(item), gamePlanningTemplateComparable(builtin))
-}
-
-func gamePlanningTemplateComparable(item GamePlanningTemplate) GamePlanningTemplate {
-	item = normalizeGamePlanningTemplate(item)
-	item.Path = ""
-	item.Custom = false
-	item.BuiltinOverridden = false
-	item.Invalid = false
-	item.Error = ""
-	item.CreatedAt = ""
-	item.UpdatedAt = ""
-	item.Revision = ""
-	return item
-}
-
-func validateGamePlanningTemplateID(id string) error {
-	if strings.TrimSpace(id) == "" {
-		return errors.New("planning template ID is required")
-	}
-	if id != NormalizeGamePlanningTemplateID(id) {
-		return fmt.Errorf("planning template ID may contain only lowercase letters, digits, and hyphens: %s", id)
-	}
-	return nil
-}
-
 func normalizeGamePlanningTemplate(item GamePlanningTemplate) GamePlanningTemplate {
-	item.Version = gamePlanningTemplateVersion
-	item.ID = NormalizeGamePlanningTemplateID(item.ID)
-	item.Name = strings.TrimSpace(item.Name)
-	item.Description = strings.TrimSpace(item.Description)
-	sections := make([]GamePlanningSection, 0, len(item.Sections))
-	usedIDs := map[string]bool{}
+	item.Version, item.ID = gamePlanningTemplateVersion, NormalizeGamePlanningTemplateID(item.ID)
+	item.Name, item.Description = strings.TrimSpace(item.Name), strings.TrimSpace(item.Description)
+	sections, usedIDs := make([]GamePlanningSection, 0, len(item.Sections)), map[string]bool{}
 	for index, section := range item.Sections {
-		section.Title = strings.Join(strings.Fields(section.Title), " ")
-		section.Description = strings.TrimSpace(section.Description)
-		baseID := NormalizeGamePlanningTemplateID(section.ID)
-		if baseID == "" {
-			baseID = NormalizeGamePlanningTemplateID(section.Title)
-		}
-		if baseID == "" {
-			baseID = fmt.Sprintf("section-%d", index+1)
-		}
+		section.Title, section.Description = strings.Join(strings.Fields(section.Title), " "), strings.TrimSpace(section.Description)
+		baseID := firstNonEmptyString(NormalizeGamePlanningTemplateID(section.ID), NormalizeGamePlanningTemplateID(section.Title), fmt.Sprintf("section-%d", index+1))
 		section.ID = baseID
 		for suffix := 2; usedIDs[section.ID]; suffix++ {
 			section.ID = fmt.Sprintf("%s-%d", baseID, suffix)
@@ -360,7 +114,7 @@ func validateGamePlanningTemplateWriteBounds(item GamePlanningTemplate) error {
 }
 
 func validateGamePlanningTemplate(item GamePlanningTemplate) error {
-	if err := validateGamePlanningTemplateID(item.ID); err != nil {
+	if err := validateDirectorModuleID(item.ID, "planning template"); err != nil {
 		return err
 	}
 	if err := validateGamePlanningTemplateWriteBounds(item); err != nil {
@@ -374,14 +128,15 @@ func validateGamePlanningTemplate(item GamePlanningTemplate) error {
 	}
 	seenTitles := map[string]bool{}
 	for _, section := range item.Sections {
-		if strings.TrimSpace(section.Title) == "" {
+		title := strings.TrimSpace(section.Title)
+		if title == "" {
 			return errors.New("planning section title is required")
 		}
-		key := strings.ToLower(strings.TrimSpace(section.Title))
-		if seenTitles[key] {
+		if key := strings.ToLower(title); seenTitles[key] {
 			return fmt.Errorf("planning section titles must be unique: %s", section.Title)
+		} else {
+			seenTitles[key] = true
 		}
-		seenTitles[key] = true
 	}
 	if len([]byte(RenderGamePlanningTemplateMarkdown(item))) > StoryContextMaxBytes {
 		return fmt.Errorf("rendered planning template exceeds %d bytes", StoryContextMaxBytes)
@@ -397,8 +152,7 @@ func newGamePlanningTemplateID(name string) string {
 	return fmt.Sprintf("%s-%d", base, time.Now().UTC().Unix())
 }
 
-// RenderGamePlanningTemplateMarkdown keeps the persisted template structured
-// while providing the Markdown document expected by branch-plan tooling.
+// RenderGamePlanningTemplateMarkdown projects structured sections into Markdown.
 func RenderGamePlanningTemplateMarkdown(item GamePlanningTemplate) string {
 	item = normalizeGamePlanningTemplate(item)
 	var sb strings.Builder
@@ -431,10 +185,9 @@ func GamePlanningGuideMarkdown(item GamePlanningTemplate, eventPackages []EventP
 			continue
 		}
 		for _, card := range pkg.Events {
-			if !card.Enabled || strings.TrimSpace(card.DescriptionMarkdown) == "" {
-				continue
+			if card.Enabled && strings.TrimSpace(card.DescriptionMarkdown) != "" {
+				fmt.Fprintf(&sb, "\n\n### Optional event material: %s / %s\n\n%s", strings.TrimSpace(pkg.Name), strings.TrimSpace(card.TypeName), strings.TrimSpace(card.DescriptionMarkdown))
 			}
-			fmt.Fprintf(&sb, "\n\n### Optional event material: %s / %s\n\n%s", strings.TrimSpace(pkg.Name), strings.TrimSpace(card.TypeName), strings.TrimSpace(card.DescriptionMarkdown))
 		}
 	}
 	return trimBytes(strings.TrimSpace(sb.String()), limitBytes)
@@ -443,4 +196,73 @@ func GamePlanningGuideMarkdown(item GamePlanningTemplate, eventPackages []EventP
 func DefaultGamePlanningTemplate() GamePlanningTemplate {
 	item, _ := builtinGamePlanningTemplateByID(DefaultGamePlanningTemplateID)
 	return item
+}
+
+func builtinGamePlanningTemplateByID(id string) (GamePlanningTemplate, bool) {
+	for _, item := range builtinGamePlanningTemplates() {
+		if item.ID == id {
+			return item, true
+		}
+	}
+	return GamePlanningTemplate{}, false
+}
+
+func builtinGamePlanningTemplates() []GamePlanningTemplate {
+	pt := func(id, name, desc string, secs [][3]string) GamePlanningTemplate {
+		sections := make([]GamePlanningSection, 0, len(secs))
+		for _, s := range secs {
+			sections = append(sections, GamePlanningSection{ID: s[0], Title: s[1], Description: s[2]})
+		}
+		return normalizeGamePlanningTemplate(GamePlanningTemplate{Version: gamePlanningTemplateVersion, ID: id, Name: name, Description: desc, Sections: sections})
+	}
+	return []GamePlanningTemplate{
+		pt("default", "Classic adventure", "A broadly applicable plan with a clear long line, flexible arcs, prepared near-term beats, and room for player-led change.", [][3]string{
+			{"long-term-direction", "Long-term direction", "Define likely end states, irreversible transformations, the central dramatic question, and what must remain open to player choice. Plan possibilities rather than a fixed script."},
+			{"mid-term-arcs", "Mid-term arcs", "Design the next major arcs, their prerequisites, escalation, turning points, and possible exits."},
+			{"near-term-beats", "Near-term beats", "Plan the next few meaningful beats with purpose, pressure, information, consequences, and a return point for player agency."},
+			{"character-deployment", "Character deployment", "Plan each important character's next useful entrance, exit, intervention, relationship movement, and independent action."},
+			{"threads-and-payoffs", "Threads and payoffs", "Schedule open promises, clues, mysteries, threats, debts, setups, and their plausible payoff windows."},
+			{"branch-possibilities", "Branch possibilities", "Preserve distinct responses to plausible player directions. State what can change, what remains invariant, and how preparation can be recycled without forcing a route."},
+			{"continuity-and-replanning", "Continuity and replanning", "Use committed history, Actor State, Lore, and user intent only as constraints. Define triggers for local adjustment or full replanning, and remove material that is completed or no longer viable."},
+		}),
+		pt("directed-longform", "Directed long-form", "A detailed, stable-mainline plan for progression stories, epic plots, and other narratives that need deliberate long-range structure.", [][3]string{
+			{"story-promise-and-endgame", "Story promise and endgame", "Define the experience this story should ultimately deliver, the central dramatic question, likely end states, and transformations that require long preparation."},
+			{"major-phase-map", "Major phase map", "Lay out the major phases or volumes in order, with the purpose, prerequisite, escalation, turning point, and exit condition of each. Keep distant phases concise until they approach."},
+			{"current-arc-blueprint", "Current arc blueprint", "Detail the active arc's objective, opposition, discoveries, reversals, midpoint, climax, aftermath, and the bridges into later arcs."},
+			{"near-term-scene-plan", "Near-term scene plan", "Prepare the next two to four candidate scenes with their dramatic job, location, active cast, pressure, information change, and handoff back to player agency."},
+			{"character-entrances-and-exits", "Character entrances and exits", "Schedule important introductions, returns, spotlight turns, temporary absences, betrayals, deaths, and departures only when their setup and story function are ready."},
+			{"setup-and-payoff-chain", "Setup and payoff chain", "Connect promises, abilities, rivals, mysteries, objects, costs, and foreshadowing to suitable reinforcement and payoff windows across phases."},
+			{"deviation-and-recovery", "Deviation and recovery", "Preserve player agency by defining which milestones are movable, which functions can transfer to another scene or character, and what signals require restructuring the main line."},
+		}),
+		pt("character-relationships", "Character and relationships", "A character-led outline for motives, relationships, emotional turns, and ensemble pacing.", [][3]string{
+			{"emotional-premise", "Emotional premise", "Define the central emotional question, the relationship experiences the story promises, and the boundaries that must remain responsive to player choice."},
+			{"character-trajectories", "Character trajectories", "Plan each central character's desire, fear, contradiction, independent agenda, pressure points, and several plausible transformations."},
+			{"relationship-trajectories", "Relationship trajectories", "Design the next meaningful movement in each important bond or rivalry, including setup, pressure, choice, reaction, and consequences rather than a predetermined outcome."},
+			{"current-emotional-arc", "Current emotional arc", "Detail the active emotional arc's immediate tension, unspoken need, scene opportunities, turning point, and a satisfying temporary landing point."},
+			{"emotional-beats", "Emotional beats", "Plan earned emotional turns with setup, pressure, choice, reaction, and space for the player to respond."},
+			{"ensemble-deployment", "Ensemble deployment", "Schedule entrances, exits, reunions, absences, and spotlight rotation so relationships can breathe and the same cast does not crowd every scene."},
+			{"secrets-and-boundaries", "Secrets and boundaries", "Plan when knowledge, concealment, mistaken assumptions, refusals, and personal boundaries may change, including the preparation each revelation requires."},
+			{"relationship-branches", "Relationship branches", "Preserve distinct relationship outcomes driven by player choices without precommitting affection, conflict, or reconciliation."},
+		}),
+		pt("mystery-dread", "Mystery and dread", "A fair-clue, pressure-aware plan for mysteries, investigations, horror, and concealed-rule stories.", [][3]string{
+			{"hidden-truth-and-logic", "Hidden truth and logic", "Define the concealed truth, cause, timeline, responsible forces, stakes, and any supernatural or procedural rules. Keep this as future reveal structure, not a recap of discovered facts."},
+			{"revelation-ladder", "Revelation ladder", "Order the realizations needed to move from surface questions to the core truth, with prerequisites, reversals, and the decision each revelation enables."},
+			{"clue-network", "Clue network", "Prepare multiple perceptible clues for every decisive inference, alternative access routes, clue combinations, and ways to relocate essential information without making one route mandatory."},
+			{"pressure-and-dread", "Pressure and dread", "Plan how danger, uncertainty, isolation, time pressure, cost, and moments of relief escalate without relying on arbitrary punishment or withholding all actionable information."},
+			{"suspects-and-threats", "Suspects and threats", "Give suspects, witnesses, factions, and hostile forces motives, vulnerabilities, countermoves, breaking points, and independent next actions."},
+			{"current-investigation-window", "Current investigation window", "Prepare the next few viable locations, conversations, tests, discoveries, and complications, including what each can reveal or put at risk."},
+			{"failure-forward", "Failure-forward routes", "Design costs, partial discoveries, escalating danger, and recovery routes so failed approaches change the situation without ending the investigation in a dead end."},
+			{"confrontations-and-aftermath", "Confrontations and aftermath", "Prepare several plausible confrontation, escape, exposure, containment, or survival outcomes and the evidence and choices required to earn them."},
+		}),
+		pt("episodic-emergent", "Episodic and emergent", "A light, adaptive plan for episodic adventures, infinite-flow structures, slice-of-life stories, and player-led open play.", [][3]string{
+			{"enduring-premise", "Enduring premise", "Define the repeatable story engine, emotional or thematic center, persistent questions, and continuity promises that make varied episodes feel like one story."},
+			{"season-momentum", "Season momentum", "Keep one or two loose medium-term movements that can accumulate across episodes without forcing every episode to serve a single main quest."},
+			{"active-opportunities", "Active opportunities", "Prepare a small, varied pool of optional goals, invitations, destinations, problems, and relationship moments with clear stakes and expiry or transformation conditions."},
+			{"next-episode-candidates", "Next episode candidates", "Detail only the next few likely episodes or scenarios enough to improvise: premise, active cast, opening pressure, possible turn, and reusable exit."},
+			{"cast-rotation", "Cast rotation", "Plan recurring-character returns, guest entrances, temporary exits, pairings, and spotlight rotation so the world feels inhabited without overcrowding every episode."},
+			{"world-clocks", "World clocks", "Advance a few background forces, recurring rivals, routines, or location changes independently, and choose signals that let the player notice their momentum."},
+			{"continuity-seeds", "Continuity seeds", "Plant lightweight callbacks, promises, relationship changes, mysteries, and objects that may grow into later episodes without turning every seed into an obligation."},
+			{"regrouping-rules", "Regrouping and replanning", "Define when to retire stale opportunities, promote an emergent thread into a main arc, return to the baseline rhythm, or rebuild the plan after a major player-led change."},
+		}),
+	}
 }

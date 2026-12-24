@@ -1,9 +1,7 @@
 import { createContext, useContext, type ReactNode } from 'react'
 
 interface BookCreationLifecycle {
-  /** Flush retained workspace drafts before the API creates and selects a book. */
   beforeCreate: () => Promise<boolean>
-  /** Synchronize the selected book and bookshelf as soon as creation succeeds. */
   onCreated: (workspace: string) => void | Promise<void>
 }
 

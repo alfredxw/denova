@@ -135,6 +135,6 @@ For semantic or chapter batching, use for example:
 
 ## Read-only and verification fields
 
-Never copy `id`, `catalog_id`, `revision`, `scope`, returned `target`, `default_action_policy`, derived `schedule.cron`, trigger `action_policy`, trigger state, last/recent runs, timestamps, historical `output_path`, or archive/runtime fields into `value`. Top-level mutation `id`, `scope`, and `revision` carry identity and concurrency.
+Never copy `id`, `catalog_id`, `revision`, `scope`, returned `target`, derived `schedule.cron`, trigger watermarks, last/recent runs, or timestamps into `value`. Top-level mutation `id`, `scope`, and `revision` carry identity and concurrency.
 
-After every change, `get` the exact catalog ID in the same scope and verify the requested fields plus every preservation-sensitive field. Delete only on explicit request; a task with an active run may reject deletion until runtime reconciliation completes.
+After every change, `get` the exact catalog ID in the same scope and verify the requested fields plus every preservation-sensitive field. Delete only on explicit request; deleting a task removes the definition immediately and leaves any already-running Project Agent conversation untouched.

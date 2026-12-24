@@ -1,6 +1,7 @@
 package book
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -20,30 +21,18 @@ const (
 	searchPreviewRunes = 48
 )
 
-var searchableTextExtensions = map[string]struct{}{
-	".csv":  {},
-	".json": {},
-	".md":   {},
-	".toml": {},
-	".txt":  {},
-	".yaml": {},
-	".yml":  {},
-}
+var (
+	searchableTextExtensions = map[string]bool{".csv": true, ".json": true, ".md": true, ".toml": true, ".txt": true, ".yaml": true, ".yml": true}
+	ErrInvalidSearchRegex    = errors.New("invalid search regex")
+	ErrRegexMatchesEmpty     = errors.New("regex matches empty string")
+	errSearchLimitReached    = errors.New("search limit reached")
+)
 
-// ErrInvalidSearchRegex 表示查询字符串不是合法的正则表达式。
-var ErrInvalidSearchRegex = errors.New("invalid search regex")
-
-// SearchOptions 控制全局搜索的匹配方式。
 type SearchOptions struct {
-	// TextMentions searches authored file contents, excluding filename matches,
-	// Lore definitions and Game runtime data (including private journal indexes).
 	TextMentions bool
-	// Regex 为 true 时按 Go(RE2) 正则表达式匹配且大小写敏感；
-	// 为 false 时按大小写不敏感的字面量匹配。
-	Regex bool
+	Regex        bool
 }
 
-// SearchResult 表示 workspace 全文搜索的一条结果。
 type SearchResult struct {
 	Path      string `json:"path"`
 	Line      int    `json:"line"`
@@ -52,27 +41,34 @@ type SearchResult struct {
 	MatchText string `json:"match_text"`
 }
 
-// Search 在当前作品 workspace 内执行扫描式搜索。
-func (s *Service) Search(query string, limit int, opts SearchOptions) ([]SearchResult, error) {
-	return SearchWorkspace(s.workspace, query, limit, opts)
+type ReplaceFileResult struct {
+	Path         string `json:"path"`
+	Replacements int    `json:"replacements"`
 }
 
-// SearchWorkspace 递归扫描 workspace 下的文本文件和文件路径。
+type searchMatcher struct {
+	literal string
+	regex   *regexp.Regexp
+}
+
+type Replacer struct {
+	matcher     *searchMatcher
+	replacement string
+}
+
 func SearchWorkspace(workspace, query string, limit int, opts SearchOptions) ([]SearchResult, error) {
-	normalizedQuery := strings.TrimSpace(query)
-	if normalizedQuery == "" {
+	q := strings.TrimSpace(query)
+	if q == "" {
 		return []SearchResult{}, nil
 	}
-	matcher, err := newSearchMatcher(normalizedQuery, opts)
+	matcher, err := newSearchMatcher(q, opts)
 	if err != nil {
 		return nil, err
 	}
 	if limit <= 0 {
 		limit = DefaultSearchLimit
 	}
-	if limit > MaxSearchLimit {
-		limit = MaxSearchLimit
-	}
+	limit = min(limit, MaxSearchLimit)
 
 	var results []SearchResult
 	err = walkVisibleWorkspaceFiles(workspace, func(path, rel string) error {
@@ -80,25 +76,21 @@ func SearchWorkspace(workspace, query string, limit int, opts SearchOptions) ([]
 			return nil
 		}
 		if !opts.TextMentions {
-			results = append(results, matchPath(rel, matcher)...)
+			if spans := matcher.findAll(rel); len(spans) > 0 {
+				runes := []rune(rel)
+				results = append(results, SearchResult{Path: rel, Column: spans[0][0] + 1, Preview: rel, MatchText: string(runes[spans[0][0]:spans[0][1]])})
+			}
 		}
 		if len(results) >= limit {
 			return errSearchLimitReached
 		}
-		fileResults, err := searchFile(path, rel, matcher, limit-len(results))
-		if err != nil {
-			return nil
-		}
-		results = append(results, fileResults...)
+		results = append(results, searchFile(path, rel, matcher, limit-len(results))...)
 		if len(results) >= limit {
 			return errSearchLimitReached
 		}
 		return nil
 	})
-	if errors.Is(err, errSearchLimitReached) {
-		err = nil
-	}
-	if err != nil {
+	if err != nil && !errors.Is(err, errSearchLimitReached) {
 		return nil, err
 	}
 	sort.SliceStable(results, func(i, j int) bool {
@@ -110,23 +102,15 @@ func SearchWorkspace(workspace, query string, limit int, opts SearchOptions) ([]
 		}
 		return results[i].Column < results[j].Column
 	})
-	if len(results) > limit {
-		results = results[:limit]
-	}
-	return results, nil
+	return results[:min(len(results), limit)], nil
 }
 
-var errSearchLimitReached = errors.New("search limit reached")
-
-// walkVisibleWorkspaceFiles 按统一规则遍历 workspace 内的可见文件：
-// 跳过隐藏文件/目录、符号链接以及未通过 SafePath 校验的路径。
 func walkVisibleWorkspaceFiles(workspace string, visit func(absPath, rel string) error) error {
 	return filepath.WalkDir(workspace, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
 		}
-		name := entry.Name()
-		if name != "." && strings.HasPrefix(name, ".") {
+		if name := entry.Name(); name != "." && strings.HasPrefix(name, ".") {
 			if entry.IsDir() {
 				return filepath.SkipDir
 			}
@@ -139,19 +123,11 @@ func walkVisibleWorkspaceFiles(workspace string, visit func(absPath, rel string)
 		if err != nil {
 			return nil
 		}
-		rel = filepath.ToSlash(rel)
-		if _, err := SafePath(workspace, rel); err != nil {
+		if rel = filepath.ToSlash(rel); func() bool { _, e := SafePath(workspace, rel); return e != nil }() {
 			return nil
 		}
 		return visit(path, rel)
 	})
-}
-
-// searchMatcher 统一字面量（大小写不敏感折叠）与正则两种匹配方式，
-// 匹配结果以 rune 索引区间 [start, end) 表示。
-type searchMatcher struct {
-	literal string
-	regex   *regexp.Regexp
 }
 
 func newSearchMatcher(query string, opts SearchOptions) (*searchMatcher, error) {
@@ -165,128 +141,68 @@ func newSearchMatcher(query string, opts SearchOptions) (*searchMatcher, error) 
 	return &searchMatcher{regex: re}, nil
 }
 
-// findAll 返回 text 内所有非空匹配的 rune 区间；零宽匹配会被跳过。
 func (m *searchMatcher) findAll(text string) [][2]int {
 	if m.regex != nil {
-		matches := m.regex.FindAllStringIndex(text, -1)
-		spans := make([][2]int, 0, len(matches))
-		for _, match := range matches {
-			if match[0] == match[1] {
-				continue
+		var spans [][2]int
+		for _, match := range m.regex.FindAllStringIndex(text, -1) {
+			if match[0] != match[1] {
+				start := utf8.RuneCountInString(text[:match[0]])
+				spans = append(spans, [2]int{start, start + utf8.RuneCountInString(text[match[0]:match[1]])})
 			}
-			start := utf8.RuneCountInString(text[:match[0]])
-			end := start + utf8.RuneCountInString(text[match[0]:match[1]])
-			spans = append(spans, [2]int{start, end})
 		}
 		return spans
 	}
-	return literalFoldSpans(text, m.literal)
-}
-
-func literalFoldSpans(text, query string) [][2]int {
-	queryLen := len([]rune(query))
-	if queryLen == 0 {
+	textRunes, queryRunes := []rune(text), []rune(m.literal)
+	if len(queryRunes) == 0 || len(queryRunes) > len(textRunes) {
 		return nil
 	}
-	spans := make([][2]int, 0)
-	for from := 0; ; {
-		index := indexFoldRunesFrom(text, query, from)
-		if index < 0 {
-			return spans
+	var spans [][2]int
+	for i := 0; i <= len(textRunes)-len(queryRunes); {
+		if foldMatchAt(textRunes, queryRunes, i) {
+			spans, i = append(spans, [2]int{i, i + len(queryRunes)}), i+len(queryRunes)
+		} else {
+			i++
 		}
-		spans = append(spans, [2]int{index, index + queryLen})
-		from = index + queryLen
 	}
+	return spans
 }
 
-func matchPath(relPath string, matcher *searchMatcher) []SearchResult {
-	spans := matcher.findAll(relPath)
-	if len(spans) == 0 {
+func searchFile(path, relPath string, matcher *searchMatcher, limit int) []SearchResult {
+	if limit <= 0 || !searchableTextExtensions[strings.ToLower(filepath.Ext(relPath))] {
 		return nil
-	}
-	runes := []rune(relPath)
-	start, end := spans[0][0], spans[0][1]
-	return []SearchResult{{
-		Path:      relPath,
-		Line:      0,
-		Column:    start + 1,
-		Preview:   relPath,
-		MatchText: string(runes[start:end]),
-	}}
-}
-
-func searchFile(path, relPath string, matcher *searchMatcher, limit int) ([]SearchResult, error) {
-	if limit <= 0 || !isSearchableTextFile(relPath) {
-		return nil, nil
 	}
 	info, err := os.Stat(path)
 	if err != nil || info.IsDir() || info.Size() > maxSearchFileSize {
-		return nil, nil
+		return nil
 	}
 	data, err := os.ReadFile(path)
 	if err != nil || !IsSearchableContent(data) {
-		return nil, nil
+		return nil
 	}
-
-	lines := strings.Split(string(data), "\n")
-	results := make([]SearchResult, 0)
-	for lineIndex, line := range lines {
+	var results []SearchResult
+	for lineIdx, line := range strings.Split(string(data), "\n") {
 		lineRunes := []rune(line)
 		for _, span := range matcher.findAll(line) {
-			start, end := span[0], span[1]
-			results = append(results, SearchResult{
-				Path:      relPath,
-				Line:      lineIndex + 1,
-				Column:    start + 1,
-				Preview:   buildSearchPreview(lineRunes, start, end),
-				MatchText: string(lineRunes[start:end]),
-			})
+			s, e := span[0], span[1]
+			from, to := max(s-searchPreviewRunes, 0), min(e+searchPreviewRunes, len(lineRunes))
+			preview := strings.TrimSpace(string(lineRunes[from:to]))
+			if from > 0 {
+				preview = "..." + preview
+			}
+			if to < len(lineRunes) {
+				preview += "..."
+			}
+			results = append(results, SearchResult{Path: relPath, Line: lineIdx + 1, Column: s + 1, Preview: preview, MatchText: string(lineRunes[s:e])})
 			if len(results) >= limit {
-				return results, nil
+				return results
 			}
 		}
 	}
-	return results, nil
+	return results
 }
 
-func isSearchableTextFile(path string) bool {
-	_, ok := searchableTextExtensions[strings.ToLower(filepath.Ext(path))]
-	return ok
-}
-
-// IsSearchableContent 报告文件内容是否为可参与搜索/替换的 UTF-8 文本。
 func IsSearchableContent(data []byte) bool {
-	return utf8.Valid(data) && !looksBinary(data)
-}
-
-func looksBinary(data []byte) bool {
-	if len(data) == 0 {
-		return false
-	}
-	sampleSize := len(data)
-	if sampleSize > 4096 {
-		sampleSize = 4096
-	}
-	for _, b := range data[:sampleSize] {
-		if b == 0 {
-			return true
-		}
-	}
-	return false
-}
-
-func indexFoldRunesFrom(text, query string, from int) int {
-	textRunes := []rune(text)
-	queryRunes := []rune(query)
-	if len(queryRunes) == 0 || len(queryRunes) > len(textRunes) || from >= len(textRunes) {
-		return -1
-	}
-	for i := from; i <= len(textRunes)-len(queryRunes); i++ {
-		if foldMatchAt(textRunes, queryRunes, i) {
-			return i
-		}
-	}
-	return -1
+	return utf8.Valid(data) && bytes.IndexByte(data[:min(len(data), 4096)], 0) < 0
 }
 
 func foldMatchAt(textRunes, queryRunes []rune, i int) bool {
@@ -298,21 +214,134 @@ func foldMatchAt(textRunes, queryRunes []rune, i int) bool {
 	return true
 }
 
-func buildSearchPreview(lineRunes []rune, start, end int) string {
-	from := start - searchPreviewRunes
-	if from < 0 {
-		from = 0
+func NewReplacer(query, replacement string, opts SearchOptions) (*Replacer, error) {
+	matcher, err := newSearchMatcher(query, opts)
+	if err != nil {
+		return nil, err
 	}
-	to := end + searchPreviewRunes
-	if to > len(lineRunes) {
-		to = len(lineRunes)
+	if matcher.regex != nil && matcher.regex.MatchString("") {
+		return nil, ErrRegexMatchesEmpty
 	}
-	preview := strings.TrimSpace(string(lineRunes[from:to]))
-	if from > 0 {
-		preview = "..." + preview
+	tmpl := replacement
+	if matcher.regex != nil {
+		tmpl = convertReplacementTemplate(replacement, matcher.regex.NumSubexp())
 	}
-	if to < len(lineRunes) {
-		preview += "..."
+	return &Replacer{matcher: matcher, replacement: tmpl}, nil
+}
+
+func convertReplacementTemplate(replacement string, numSubexp int) string {
+	if !strings.Contains(replacement, "$") {
+		return replacement
 	}
-	return preview
+	var b strings.Builder
+	b.Grow(len(replacement))
+	for i := 0; i < len(replacement); i++ {
+		if replacement[i] != '$' {
+			b.WriteByte(replacement[i])
+			continue
+		}
+		if i+1 >= len(replacement) {
+			b.WriteString("$$")
+			continue
+		}
+		switch next := replacement[i+1]; {
+		case next == '$':
+			b.WriteString("$$")
+			i++
+		case next == '&':
+			b.WriteString("${0}")
+			i++
+		case next >= '0' && next <= '9':
+			j := i + 1
+			for j < len(replacement) && replacement[j] >= '0' && replacement[j] <= '9' {
+				j++
+			}
+			digits := replacement[i+1 : j]
+			if n := parsePositiveInt(digits); n >= 1 && n <= numSubexp {
+				b.WriteString("${" + digits + "}")
+			} else {
+				b.WriteString("$$" + digits)
+			}
+			i = j - 1
+		case next == '<':
+			if end := strings.IndexByte(replacement[i+2:], '>'); end >= 0 {
+				b.WriteString("${" + replacement[i+2:i+2+end] + "}")
+				i += end + 2
+			} else {
+				b.WriteString("$$")
+			}
+		default:
+			b.WriteString("$$")
+		}
+	}
+	return b.String()
+}
+
+func (r *Replacer) ReplaceAll(content string) (string, int) {
+	if r.matcher.regex != nil {
+		matches := r.matcher.regex.FindAllStringIndex(content, -1)
+		if len(matches) == 0 {
+			return content, 0
+		}
+		return r.matcher.regex.ReplaceAllString(content, r.replacement), len(matches)
+	}
+	runes, queryRunes := []rune(content), []rune(r.matcher.literal)
+	if len(queryRunes) == 0 || len(queryRunes) > len(runes) {
+		return content, 0
+	}
+	var b strings.Builder
+	b.Grow(len(content))
+	count, i := 0, 0
+	for i <= len(runes)-len(queryRunes) {
+		if foldMatchAt(runes, queryRunes, i) {
+			b.WriteString(r.replacement)
+			i, count = i+len(queryRunes), count+1
+		} else {
+			b.WriteRune(runes[i])
+			i++
+		}
+	}
+	if count == 0 {
+		return content, 0
+	}
+	b.WriteString(string(runes[i:]))
+	return b.String(), count
+}
+
+func ListReplaceCandidateFiles(workspace string, excludedRoots ...string) ([]string, error) {
+	var exclusions []string
+	if wsAbs, err := filepath.Abs(workspace); err == nil {
+		wsAbs = filepath.Clean(wsAbs)
+		for _, r := range excludedRoots {
+			if r = strings.TrimSpace(r); r != "" {
+				if abs, err := filepath.Abs(r); err == nil && pathWithinRoot(filepath.Clean(abs), wsAbs) {
+					exclusions = append(exclusions, filepath.Clean(abs))
+				}
+			}
+		}
+	}
+	paths := []string{}
+	err := walkVisibleWorkspaceFiles(workspace, func(absPath, rel string) error {
+		for _, root := range exclusions {
+			if pathWithinRoot(absPath, root) {
+				return nil
+			}
+		}
+		if searchableTextExtensions[strings.ToLower(filepath.Ext(rel))] {
+			if info, err := os.Stat(absPath); err == nil && !info.IsDir() && info.Size() <= maxSearchFileSize {
+				paths = append(paths, rel)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	sort.Strings(paths)
+	return paths, nil
+}
+
+func pathWithinRoot(path, root string) bool {
+	rel, err := filepath.Rel(root, path)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }

@@ -70,3 +70,44 @@ func TestSelectFrontendPortSkipsReservedBackendPort(t *testing.T) {
 		t.Fatalf("selected reserved backend port %s for the frontend", preferred)
 	}
 }
+
+func TestReserveDesktopBackendListener(t *testing.T) {
+	t.Run("local-only uses ephemeral loopback port", func(t *testing.T) {
+		ln, port, err := reserveDesktopBackendListener(&config.Config{AllowLANAccess: false, BackendPort: 7789})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		addr := ln.Addr().(*net.TCPAddr)
+		if !addr.IP.IsLoopback() || port == "" || port == "0" {
+			t.Fatalf("addr=%v port=%q; want ephemeral loopback listener", addr, port)
+		}
+	})
+
+	t.Run("LAN access binds stable configured port and shifts if occupied", func(t *testing.T) {
+		probe, err := listenOnPort(config.LANHTTPHost, "0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		targetPort := probe.Addr().(*net.TCPAddr).Port
+		_ = probe.Close()
+
+		ln, port, err := reserveDesktopBackendListener(&config.Config{AllowLANAccess: true, BackendPort: targetPort})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		if port != strconv.Itoa(targetPort) {
+			t.Fatalf("LAN desktop port = %q, want stable %d", port, targetPort)
+		}
+
+		ln2, port2, err := reserveDesktopBackendListener(&config.Config{AllowLANAccess: true, BackendPort: targetPort})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln2.Close()
+		if port2 == port {
+			t.Fatalf("occupied LAN desktop port reused %q", port2)
+		}
+	})
+}

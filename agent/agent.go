@@ -18,7 +18,6 @@ import (
 
 	"github.com/alfredxw/denova/agent/engine"
 	"github.com/alfredxw/denova/agent/lifecycle"
-	"github.com/alfredxw/denova/agent/lifecycle/trace"
 	"github.com/alfredxw/denova/agent/schema"
 	"github.com/alfredxw/denova/agent/session"
 )
@@ -40,7 +39,6 @@ func WithSessionStore(store session.Store, constructionErrors ...error) Option {
 	return lifecycle.WithSessionStore(store, constructionErrors...)
 }
 
-func WithTrace(sink trace.TraceSink) Option { return lifecycle.WithTrace(sink) }
 func WithRunIDGenerator(generate RunIDGenerator) Option {
 	return lifecycle.WithRunIDGenerator(generate)
 }

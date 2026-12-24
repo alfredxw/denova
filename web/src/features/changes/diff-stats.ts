@@ -1,23 +1,15 @@
 import { diffLines } from 'diff'
 
-export interface LineDiffStats {
-  additions: number
-  deletions: number
-}
+export interface LineDiffStats { additions: number; deletions: number }
+
+const logicalLines = (value: string) => (value ? value.split('\n').length - (value.endsWith('\n') ? 1 : 0) : 0)
 
 /** Counts logical lines changed between two server-provided snapshots. */
 export function lineDiffStats(before: string, after: string): LineDiffStats {
-  let additions = 0
-  let deletions = 0
+  let additions = 0, deletions = 0
   for (const part of diffLines(before, after)) {
-    if (part.added) additions += part.count ?? logicalLineCount(part.value)
-    if (part.removed) deletions += part.count ?? logicalLineCount(part.value)
+    if (part.added) additions += part.count ?? logicalLines(part.value)
+    if (part.removed) deletions += part.count ?? logicalLines(part.value)
   }
   return { additions, deletions }
-}
-
-function logicalLineCount(value: string): number {
-  if (!value) return 0
-  const count = value.split('\n').length
-  return value.endsWith('\n') ? count - 1 : count
 }

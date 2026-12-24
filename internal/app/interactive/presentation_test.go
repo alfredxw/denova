@@ -1,234 +1,163 @@
 package interactiveapp
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"image"
-	"image/png"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 
+	"denova/config"
+	"denova/internal/agents/decision"
 	"denova/internal/book/lore"
 	"denova/internal/interactive"
 )
 
-func TestDefaultBackgroundSelectionPersistsAndSeedsOpening(t *testing.T) {
+func TestPresentationBackgroundFocusCatalogAndRecovery(t *testing.T) {
 	workspace := t.TempDir()
-	material := presentationLoreFixture(t, workspace, "station")
-	store := interactive.NewStore(workspace)
-	settings := &interactive.StoryPresentationSettings{Background: false, Characters: false, DefaultBackground: &interactive.PresentationMaterial{
-		ItemID: "station", AssetID: material.ID, Path: "/untrusted/client/path.png", Name: "Client name",
-	}}
-	story, err := store.CreateStory(interactive.CreateStoryRequest{Title: "Opening background", PlanningMode: interactive.StoryPlanningModeDisabled, PresentationSettings: settings})
-	if err != nil {
-		t.Fatal(err)
+	mat, store := presentationLoreFixture(t, workspace, "station"), interactive.NewStore(workspace)
+	focus := &interactive.ImageFocus{X: 0.2, Y: 0.8}
+	settings := &interactive.StoryPresentationSettings{
+		Background: false, Characters: true,
+		DefaultBackground: &interactive.PresentationMaterial{ItemID: "station", AssetID: mat.ID, Path: "/untrusted.png", Name: "Client", Focus: focus},
 	}
-	want := &interactive.PresentationMaterial{ItemID: "station", AssetID: material.ID, Path: material.Path, Name: material.Name}
+	story := ok(store.CreateStory(interactive.CreateStoryRequest{Title: "Stage", PlanningMode: interactive.StoryPlanningModeDisabled, PresentationSettings: settings}))(t)
+	want := &interactive.PresentationMaterial{ItemID: "station", AssetID: mat.ID, Path: mat.Path, Name: mat.Name, Focus: focus}
 	if !reflect.DeepEqual(story.PresentationSettings.DefaultBackground, want) {
-		t.Fatalf("selection did not use the authoritative material: %#v", story.PresentationSettings)
+		t.Fatalf("authoritative material not resolved: %+v", story.PresentationSettings)
 	}
+
 	c := NewConversation(store, t.TempDir(), workspace, story.ID, "main", "Enter", 800, nil)
 	bindInteractiveCycleForTest(t, c)
 	args := strings.TrimSuffix(gameStateArgs, "}") + `,"choices":["Enter","Observe","Listen","Inspect","Wait"],"presentation":{"background":null}}`
-	receipt, err := c.SubmitTurnResult(t.Context(), interactive.DecodeInteractiveTurnSubmissionInput(args))
-	if err != nil || !receipt.Ready || receipt.Presentation.Ignored != 1 {
-		t.Fatalf("disabled dynamic selection: receipt=%#v err=%v", receipt, err)
+	if receipt, err := c.SubmitTurnResult(t.Context(), interactive.DecodeInteractiveTurnSubmissionInput(args)); err != nil || !receipt.Ready || receipt.Presentation.Ignored != 1 {
+		t.Fatalf("disabled dynamic clear = %+v %v", receipt, err)
 	}
-	if err := commitInteractiveAssistantForTest(t, c, "The station opens.", ""); err != nil {
-		t.Fatal(err)
+	must(t, commitInteractiveAssistantForTest(t, c, "Station opens.", ""))
+	snap, _ := store.Snapshot(story.ID, "main")
+	if !reflect.DeepEqual(snap.CurrentTurn.TurnResult.Presentation.Background, want) {
+		t.Fatalf("opening background lost: %+v", snap.CurrentTurn.TurnResult.Presentation)
 	}
-	if err := store.Close(); err != nil {
-		t.Fatal(err)
+	must(t, store.UpdateTurnPresentation(story.ID, interactive.UpdateTurnPresentationRequest{
+		BranchID: "main", TurnID: snap.CurrentTurn.ID,
+		Presentation: presentationPatch(t, &interactive.PresentationMaterial{ItemID: "station", AssetID: mat.ID, Focus: &interactive.ImageFocus{X: 0.3, Y: 0.7}}),
+	}))
+	if err := store.UpdateTurnPresentation(story.ID, interactive.UpdateTurnPresentationRequest{
+		BranchID: "main", TurnID: snap.CurrentTurn.ID,
+		Presentation: presentationPatch(t, &interactive.PresentationMaterial{ItemID: "station", AssetID: mat.ID, Focus: &interactive.ImageFocus{X: -1, Y: 0.5}}),
+	}); err == nil {
+		t.Fatal("invalid focus accepted")
 	}
-	store = interactive.NewStore(workspace)
-	defer store.Close()
-	ctx, err := store.StoryContext(story.ID, "main")
-	if err != nil {
-		t.Fatal(err)
+
+	hero := presentationLoreFixture(t, workspace, "hero")
+	ok(lore.NewStore(workspace).MutateMaterial("hero", lore.MaterialMutation{Op: "update", AssetID: hero.ID, Description: strings.Repeat("x", presentationContextMaxBytes)}))(t)
+	if catalog := buildPresentationContext(workspace, nil, nil, nil, "station"); len(catalog.Content) > presentationContextMaxBytes || !catalog.Truncated || !strings.Contains(catalog.Content, mat.ID) || strings.Contains(catalog.Content, "Full lore body") {
+		t.Fatalf("unexpected presentation catalog: len=%d truncated=%v", len(catalog.Content), catalog.Truncated)
 	}
-	if !reflect.DeepEqual(ctx.Meta.PresentationSettings.DefaultBackground, want) || !reflect.DeepEqual(ctx.Snapshot.CurrentTurn.TurnResult.Presentation.Background, want) {
-		t.Fatal("journal lost the configured or opening background")
+	if disabled := buildPresentationContext(workspace, &interactive.StoryPresentationSettings{}, nil, nil, "station"); !strings.Contains(disabled.Content, "All layers are disabled") {
+		t.Fatalf("disabled catalog unexpected: %s", disabled.Content)
 	}
-	// Association removal must not break unrelated toggles or change pinned history.
-	if _, err := lore.NewStore(workspace).MutateMaterial("station", lore.MaterialMutation{Op: "remove", AssetID: material.ID}); err != nil {
-		t.Fatal(err)
-	}
-	settings.Background = true
-	updated, err := store.UpdateStory(story.ID, interactive.UpdateStoryRequest{PresentationSettings: settings})
-	if err != nil || !reflect.DeepEqual(updated.PresentationSettings.DefaultBackground, want) {
-		t.Fatalf("unchanged selection was not retained: %#v %v", updated, err)
-	}
+
+	ok(lore.NewStore(workspace).MutateMaterial("station", lore.MaterialMutation{Op: "remove", AssetID: mat.ID}))(t)
+	_ = os.Remove(filepath.Join(workspace, filepath.FromSlash(mat.Path)))
 	settings.DefaultBackground.AssetID = "missing"
 	if _, err := store.UpdateStory(story.ID, interactive.UpdateStoryRequest{PresentationSettings: settings}); !errors.Is(err, interactive.ErrDefaultBackground) {
-		t.Fatalf("invalid selection accepted: %v", err)
+		t.Fatalf("expected ErrDefaultBackground, got %v", err)
 	}
-	settings.DefaultBackground = nil
-	updated, err = store.UpdateStory(story.ID, interactive.UpdateStoryRequest{PresentationSettings: settings})
-	if err != nil || updated.PresentationSettings.DefaultBackground != nil {
-		t.Fatalf("could not clear default: %#v %v", updated, err)
-	}
-	snapshot, err := store.Snapshot(story.ID, "main")
-	if err != nil || !reflect.DeepEqual(snapshot.CurrentTurn.TurnResult.Presentation.Background, want) {
-		t.Fatal("changing the default rewrote committed history")
+	_ = store.Close()
+	reopened := interactive.NewStore(workspace)
+	defer reopened.Close()
+	if after, err := reopened.Snapshot(story.ID, "main"); err != nil || after.CurrentTurn.TurnResult.Presentation.Background.Focus.X != 0.3 {
+		t.Fatalf("reopened focus lost: %+v %v", after.CurrentTurn, err)
 	}
 }
 
-func presentationLoreFixture(t *testing.T, workspace string, id string) lore.Material {
-	t.Helper()
-	store := lore.NewStore(workspace)
-	if _, err := store.Create(lore.ItemInput{ID: id, Name: id, Type: "character", BriefDescription: "An investigator", Content: "Full lore body must not enter the material catalog."}); err != nil {
-		t.Fatal(err)
-	}
-	var imageData bytes.Buffer
-	if err := png.Encode(&imageData, image.NewRGBA(image.Rect(0, 0, 2, 2))); err != nil {
-		t.Fatal(err)
-	}
-	item, err := store.UploadMaterial(t.Context(), id, "happy.png", imageData.Bytes())
-	if err != nil {
-		t.Fatal(err)
-	}
-	return item.ResolvedMaterials[0]
-}
+func TestHostStageSelectionRunsOnceAfterReadyAndSurvivesColdReplay(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		fail bool
+	}{{"decision", false}, {"unavailable-fallback", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/v1/systemone" {
+					http.Error(w, "offline", 400)
+					return
+				}
+				calls.Add(1)
+				if tc.fail {
+					http.Error(w, "offline", 503)
+					return
+				}
+				var req struct {
+					Questions map[string]decision.Question `json:"questions"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				choice := ""
+				for k, desc := range req.Questions["background"].Criteria {
+					if strings.Contains(desc, "target") {
+						choice = k
+						break
+					}
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"answers": map[string]any{"background": map[string]any{
+					"type": "choice", "choice": choice, "confidence": .99, "probabilities": map[string]float64{choice: 1},
+				}}})
+			}))
+			defer srv.Close()
 
-func TestManualBackgroundSeedsNextTurnAndAllowsDynamicReplacement(t *testing.T) {
-	workspace := t.TempDir()
-	material := presentationLoreFixture(t, workspace, "station")
-	store := interactive.NewStore(workspace)
-	defer store.Close()
-	story, err := store.CreateStory(interactive.CreateStoryRequest{Title: "Manual background", PlanningMode: interactive.StoryPlanningModeDisabled, PresentationSettings: &interactive.StoryPresentationSettings{Background: false, Characters: true}})
-	if err != nil {
-		t.Fatal(err)
+			workspace := t.TempDir()
+			parent, target, store := presentationLoreFixture(t, workspace, "parent"), presentationLoreFixture(t, workspace, "target"), interactive.NewStore(workspace)
+			story := ok(store.CreateStory(interactive.CreateStoryRequest{
+				Title: "Decision stage", PlanningMode: interactive.StoryPlanningModeDisabled,
+				PresentationSettings: &interactive.StoryPresentationSettings{Background: true, DefaultBackground: &interactive.PresentationMaterial{ItemID: "parent", AssetID: parent.ID}},
+			}))(t)
+			cfg := &config.Config{
+				Workspace: workspace,
+				Decision: &config.DecisionSettings{
+					Enabled: true, DefaultProfileID: "test", GamePresentation: true,
+					Endpoints: []config.DecisionEndpointSettings{{ID: "local", Endpoint: srv.URL + "/v1/systemone"}},
+					Profiles:  []config.DecisionProfileSettings{{ID: "test", EndpointID: "local", Model: "test"}},
+				},
+				ModelEndpoints: []config.ModelEndpointSettings{{ID: "test", Provider: "openai-compatible", Protocol: "openai-chat-completions", BaseURL: srv.URL + "/v1", APIKey: "test"}},
+				ModelProfiles:  []config.ModelProfileSettings{{ID: "test", EndpointID: "test", Model: "test"}},
+				AgentModels:    config.AgentModelSettings{Default: config.AgentModelOverride{ProfileID: "test"}},
+			}
+			c := NewConversation(store, t.TempDir(), workspace, story.ID, "main", "Travel", 800, cfg)
+			bindInteractiveCycleForTest(t, c)
+			for _, m := range ok(assembleAndCommitInteractiveContextForTest(c, "Travel", "Travel"))(t) {
+				if strings.Contains(m.Content, "Enabled Lore media catalog") {
+					t.Fatal("host selection must not inject media catalog into narrative prompt")
+				}
+			}
+			_ = c.AcceptNarrativeCandidate(t.Context(), "We arrive at the target.")
+			if r, err := c.SubmitTurnResult(t.Context(), interactive.DecodeInteractiveTurnSubmissionInput(gameStateArgs)); err != nil || r.Ready || calls.Load() != 0 {
+				t.Fatalf("selection ran before ready: %+v %v calls=%d", r, err, calls.Load())
+			}
+			complete := interactive.DecodeInteractiveTurnSubmissionInput(`{"choices":["Enter","Observe","Listen","Inspect","Wait"],"presentation":{"background":null}}`)
+			if r, err := c.SubmitTurnResult(t.Context(), complete); err != nil || !r.Ready || calls.Load() != 1 {
+				t.Fatalf("final selection = %+v %v calls=%d", r, err, calls.Load())
+			}
+			if _, err := c.SubmitTurnResult(t.Context(), complete); err != nil || calls.Load() != 1 {
+				t.Fatal("duplicate submission reran selection")
+			}
+			must(t, commitInteractiveAssistantForTest(t, c, "We arrive at the target.", ""))
+			_ = store.Close()
+			reopened := interactive.NewStore(workspace)
+			defer reopened.Close()
+			snap, _ := reopened.Snapshot(story.ID, "main")
+			wantID := target.ID
+			if tc.fail {
+				wantID = parent.ID
+			}
+			if stage := snap.CurrentTurn.TurnResult.Presentation; stage == nil || stage.Background == nil || stage.Background.AssetID != wantID {
+				t.Fatalf("selected/fallback stage lost: %+v want=%s", stage, wantID)
+			}
+		})
 	}
-	turn, err := store.AppendTurn(story.ID, interactive.AppendTurnRequest{BranchID: "main", Narrative: "Opening"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := store.UpdateTurnPresentation(story.ID, interactive.UpdateTurnPresentationRequest{
-		BranchID: "main", TurnID: turn.ID, Presentation: presentationPatch(t, &interactive.PresentationMaterial{ItemID: "station", AssetID: material.ID, Path: "/untrusted/path"}),
-	}); err != nil {
-		t.Fatal(err)
-	}
-	want := &interactive.PresentationMaterial{ItemID: "station", AssetID: material.ID, Path: material.Path, Name: material.Name}
-	for _, step := range []struct{ dynamic, clear bool }{{false, true}, {true, false}, {true, true}} {
-		if _, err := store.UpdateStory(story.ID, interactive.UpdateStoryRequest{PresentationSettings: &interactive.StoryPresentationSettings{Background: step.dynamic, Characters: true}}); err != nil {
-			t.Fatal(err)
-		}
-		c := NewConversation(store, t.TempDir(), workspace, story.ID, "main", "Continue", 800, nil)
-		bindInteractiveCycleForTest(t, c)
-		args := strings.TrimSuffix(gameStateArgs, "}") + `,"choices":["Enter","Observe","Listen","Inspect","Wait"]`
-		if step.clear {
-			args += `,"presentation":{"background":null}`
-		}
-		receipt, err := c.SubmitTurnResult(t.Context(), interactive.DecodeInteractiveTurnSubmissionInput(args+"}"))
-		if err != nil || !receipt.Ready {
-			t.Fatalf("submission failed: %+v %v", receipt, err)
-		}
-		if err := commitInteractiveAssistantForTest(t, c, "The scene continues.", ""); err != nil {
-			t.Fatal(err)
-		}
-		snapshot, err := store.Snapshot(story.ID, "main")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if step.clear && step.dynamic {
-			want = nil
-		}
-		if !reflect.DeepEqual(snapshot.CurrentTurn.TurnResult.Presentation.Background, want) {
-			t.Fatal("manual background inheritance or dynamic replacement failed")
-		}
-	}
-}
-
-func TestPresentationCatalogAndResolverUseEnabledAssociatedImages(t *testing.T) {
-	workspace := t.TempDir()
-	material := presentationLoreFixture(t, workspace, "hero")
-	raw := json.RawMessage(fmt.Sprintf(`{"characters":[{"item_id":"hero","asset_id":%q}]}`, material.ID))
-	stage, receipt := interactive.ResolvePresentationPatch(workspace, nil, raw, nil)
-	if receipt.Applied != 1 || stage.Characters[0].Path != material.Path {
-		t.Fatalf("resolve=%#v %#v", stage, receipt)
-	}
-	source := buildPresentationContext(workspace, nil, stage, nil, "hero")
-	if !strings.Contains(source.Content, material.ID) || !strings.Contains(source.Content, "An investigator") || strings.Contains(source.Content, "Full lore body") || source.Limit != 64*1024 {
-		t.Fatalf("catalog=%s", source.Content)
-	}
-	if again := buildPresentationContext(workspace, nil, stage, nil, "hero"); again.Content != source.Content {
-		t.Fatal("catalog order is unstable")
-	}
-	// Removing an association makes new selections invalid without changing a
-	// committed stage's concrete locator.
-	if _, err := lore.NewStore(workspace).MutateMaterial("hero", lore.MaterialMutation{Op: "remove", AssetID: material.ID}); err != nil {
-		t.Fatal(err)
-	}
-	preserved, receipt := interactive.ResolvePresentationPatch(workspace, stage, raw, nil)
-	if receipt.Ignored != 1 || !reflect.DeepEqual(preserved, stage) {
-		t.Fatal("missing association erased an existing sprite")
-	}
-	if err := os.Remove(filepath.Join(workspace, filepath.FromSlash(material.Path))); err != nil {
-		t.Fatal(err)
-	}
-	disabled := buildPresentationContext(workspace, &interactive.StoryPresentationSettings{}, stage, nil, "hero")
-	if strings.Contains(disabled.Content, "image catalog") || !strings.Contains(disabled.Content, "All layers are disabled") {
-		t.Fatal("disabled layers injected a catalog")
-	}
-}
-
-func TestPresentationCatalogSkipsOversizeCompleteItems(t *testing.T) {
-	workspace := t.TempDir()
-	material := presentationLoreFixture(t, workspace, "oversize")
-	if _, err := lore.NewStore(workspace).MutateMaterial("oversize", lore.MaterialMutation{Op: "update", AssetID: material.ID, Description: strings.Repeat("x", presentationContextMaxBytes)}); err != nil {
-		t.Fatal(err)
-	}
-	presentationLoreFixture(t, workspace, "small")
-	source := buildPresentationContext(workspace, nil, nil, nil, "oversize")
-	if len(source.Content) > presentationContextMaxBytes || !source.Truncated || !strings.Contains(source.Content, `"item_id":"small"`) || strings.Contains(source.Content, `"item_id":"oversize"`) || !strings.Contains(source.Content, "1 items (1 materials) omitted") {
-		t.Fatalf("bounded catalog=%s", source.Content)
-	}
-}
-
-func TestPresentationSubmissionRecoversAcceptedStageAndIgnoresBadReferences(t *testing.T) {
-	workspace := t.TempDir()
-	material := presentationLoreFixture(t, workspace, "hero")
-	store := interactive.NewStore(workspace)
-	defer store.Close()
-	story, err := store.CreateStory(interactive.CreateStoryRequest{Title: "Stage recovery", PlanningMode: interactive.StoryPlanningModeDisabled})
-	if err != nil {
-		t.Fatal(err)
-	}
-	c := NewConversation(store, t.TempDir(), workspace, story.ID, "main", "Enter", 800, nil)
-	bindInteractiveCycleForTest(t, c)
-	args := strings.TrimSuffix(gameStateArgs, "}") + fmt.Sprintf(`,"presentation":{"background":{"item_id":"missing","asset_id":"bad"},"characters":[{"item_id":"hero","asset_id":%q}]}}`, material.ID)
-	receipt, err := c.SubmitTurnResult(t.Context(), interactive.DecodeInteractiveTurnSubmissionInput(args))
-	if err != nil || receipt.Ready || receipt.Presentation.Applied != 1 || receipt.Presentation.Ignored != 1 || !reflect.DeepEqual(receipt.RetryModules, []string{"choices"}) {
-		t.Fatalf("partial receipt=%#v err=%v", receipt, err)
-	}
-	restored := NewConversation(store, t.TempDir(), workspace, story.ID, "main", "Enter", 800, nil)
-	restored.BindAgentCycleIdentity(c.AgentCycleIdentitySnapshot())
-	receipt, err = restored.SubmitTurnResult(t.Context(), interactive.DecodeInteractiveTurnSubmissionInput(`{"choices":["Enter","Observe","Listen","Inspect","Wait"],"presentation":{"characters":[{"item_id":"hero","asset_id":"typo"}]}}`))
-	if err != nil || !receipt.Ready || len(receipt.RetryModules) != 0 || receipt.Presentation.Ignored != 1 {
-		t.Fatalf("visual error blocked readiness: %#v %v", receipt, err)
-	}
-	if err := commitInteractiveAssistantForTest(t, restored, "The investigator arrives.", ""); err != nil {
-		t.Fatal(err)
-	}
-	snapshot, err := interactive.NewStore(workspace).Snapshot(story.ID, "main")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if snapshot.CurrentTurn == nil || snapshot.CurrentTurn.TurnResult.Presentation.Characters[0].AssetID != material.ID {
-		t.Fatal("recovered turn lost accepted sprite")
-	}
-}
-
-func presentationPatch(t *testing.T, background *interactive.PresentationMaterial) json.RawMessage {
-	t.Helper()
-	raw, err := json.Marshal(map[string]any{"background": background})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return raw
 }

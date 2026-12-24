@@ -9,26 +9,16 @@ import (
 )
 
 // ActorStateRuntimeContext compiles the effective story schema and replayed
-// values into a complete Markdown write guide. The caller must reject an
-// oversized context before model execution, never truncate this write contract.
-// Shared definitions affect presentation only; persisted schemas stay unchanged.
+// values into a complete Markdown write guide.
 func ActorStateRuntimeContext(system StoryDirectorActorStateSystem, state map[string]any, choiceCount int) string {
 	system = normalizeActorStateSystem(system)
 	state = ActorStateRuntimeProjection(system, state)
-	choiceCount = normalizeStoryChoiceCount(choiceCount)
-	if validateStoryChoiceCount(choiceCount) != nil {
+	if choiceCount = normalizeStoryChoiceCount(choiceCount); validateStoryChoiceCount(choiceCount) != nil {
 		choiceCount = DefaultStoryChoiceCount
 	}
-	blocks := actorStateRuntimeMarkdownBlocks(system, state, choiceCount)
-	return strings.Join(blocks, "\n\n")
-}
-
-func actorStateRuntimeMarkdownBlocks(system StoryDirectorActorStateSystem, state map[string]any, choiceCount int) []string {
 	blocks := []string{strings.Join([]string{
-		"# Actor State Handbook",
-		"",
-		"> Source: `effective_actor_state_schema` + `Snapshot.State.actors` + `Snapshot.State.actor_archives`. Missing schema-defined initial Actors are projected at runtime only; event history is not rewritten.",
-		"",
+		"# Actor State Handbook", "",
+		"> Source: `effective_actor_state_schema` + `Snapshot.State.actors` + `Snapshot.State.actor_archives`. Missing schema-defined initial Actors are projected at runtime only; event history is not rewritten.", "",
 		"- Submit facts established by this turn's narrative and required story-continuity updates. Do not repeat other unchanged fields or clear them with empty values.",
 		"- When referencing an existing Actor, copy the `actor_id` shown below in backticks exactly. Reuse `template_id` and `field_id` exactly as well.",
 		"- When an Actor has no initial definition, choose a template that fits its confirmed role and state needs, then create it in state_changes. Use the established IDs story and world for those system Actors. For new characters, including the player character, use their story-language name as both actor_id and name.",
@@ -38,92 +28,79 @@ func actorStateRuntimeMarkdownBlocks(system StoryDirectorActorStateSystem, state
 		"- `replace` writes the complete end-of-turn value. Use `delta` only for an existing number. Do not resubmit fields already consumed by a rule check.",
 		"- Use `archive` only for a non-system Actor whose death or permanent departure is confirmed in the narrative. The full historical state is preserved, but the Actor cannot be written or used in checks next turn.",
 		"- Use `restore` when an archived Actor actually returns. Both archive and restore require a fact-based `reason`; never infer them from health values or wording alone.",
-	}, "\n")}
-	blocks = append(blocks, actorStateRuntimeSchemaMarkdown(system))
+	}, "\n"), actorStateRuntimeSchemaMarkdown(system)}
 
 	rawActors, _ := state[actorStateRoot].(map[string]any)
 	actorIDs := make([]string, 0, len(rawActors))
-	for actorID := range rawActors {
-		actorIDs = append(actorIDs, actorID)
+	for aid := range rawActors {
+		actorIDs = append(actorIDs, aid)
 	}
 	sort.Strings(actorIDs)
 	blocks = append(blocks, "## Current State")
-	for _, actorID := range actorIDs {
-		if block := actorStateRuntimeActorMarkdown(system, state, rawActors, actorID); block != "" {
-			blocks = append(blocks, block)
+	for _, aid := range actorIDs {
+		if b := actorStateRuntimeActorMarkdown(system, state, rawActors, aid); b != "" {
+			blocks = append(blocks, b)
 		}
 	}
 	if len(actorIDs) == 0 {
 		blocks = append(blocks, "> There are no active Actors. Restore an archived Actor only when it truly returns, or create a character from Templates Available to New Actors only when persistent tracking is necessary.")
 	}
 	if archives, ok := state[actorArchiveRoot].([]ActorArchiveSummary); ok && len(archives) > 0 {
-		blocks = append(blocks, "## Archived Actors (Read-only Index)")
-		blocks = append(blocks, "> This section includes only identity and archive provenance needed to decide whether to restore an Actor. Full archived state is excluded from the next-turn context.")
-		for _, archive := range archives {
-			blocks = append(blocks, actorStateRuntimeArchiveMarkdown(archive))
+		blocks = append(blocks, "## Archived Actors (Read-only Index)",
+			"> This section includes only identity and archive provenance needed to decide whether to restore an Actor. Full archived state is excluded from the next-turn context.")
+		for _, a := range archives {
+			lines := []string{fmt.Sprintf("### %s\n", firstNonEmptyString(a.Name, a.ActorID)), "- Actor ID: " + actorStateRuntimeCode(a.ActorID)}
+			if a.TemplateID != "" {
+				lines = append(lines, "- Template ID: "+actorStateRuntimeCode(a.TemplateID))
+			}
+			if a.Reason != "" {
+				lines = append(lines, "- Archive reason: "+strings.TrimSpace(a.Reason))
+			}
+			if a.SourceTurnID != "" {
+				lines = append(lines, "- Source turn: "+actorStateRuntimeCode(a.SourceTurnID))
+			}
+			blocks = append(blocks, strings.Join(lines, "\n"))
 		}
 	}
-
-	blocks = append(blocks, actorStateRuntimeSubmissionTemplate(system, rawActors, actorIDs, choiceCount))
-	return blocks
+	return strings.Join(append(blocks, actorStateRuntimeSubmissionTemplate(system, rawActors, actorIDs, choiceCount)), "\n\n")
 }
 
-func actorStateRuntimeArchiveMarkdown(archive ActorArchiveSummary) string {
-	var sb strings.Builder
-	fmt.Fprintf(&sb, "### %s\n\n", actorStateRuntimeText(firstNonEmptyString(archive.Name, archive.ActorID)))
-	fmt.Fprintf(&sb, "- Actor ID: %s\n", actorStateRuntimeCode(archive.ActorID))
-	if archive.TemplateID != "" {
-		fmt.Fprintf(&sb, "- Template ID: %s\n", actorStateRuntimeCode(archive.TemplateID))
-	}
-	if archive.Reason != "" {
-		fmt.Fprintf(&sb, "- Archive reason: %s\n", actorStateRuntimeText(archive.Reason))
-	}
-	if archive.SourceTurnID != "" {
-		fmt.Fprintf(&sb, "- Source turn: %s\n", actorStateRuntimeCode(archive.SourceTurnID))
-	}
-	return strings.TrimSpace(sb.String())
-}
-
-func actorStateRuntimeActorMarkdown(system StoryDirectorActorStateSystem, state map[string]any, rawActors map[string]any, actorID string) string {
-	record, _ := rawActors[actorID].(map[string]any)
-	if record == nil {
+func actorStateRuntimeActorMarkdown(system StoryDirectorActorStateSystem, state, rawActors map[string]any, actorID string) string {
+	rec, _ := rawActors[actorID].(map[string]any)
+	if rec == nil {
 		return ""
 	}
-	templateID := normalizeActorStateID(fmt.Sprint(record["template_id"]))
-	template := actorStateTemplateByID(system, templateID)
-	if template.ID == "" {
+	tid := rawActorTemplateID(rec)
+	tmpl := actorStateTemplateByID(system, tid)
+	if tmpl.ID == "" {
 		return ""
 	}
-	name, _ := record["name"].(string)
-	role, _ := record["role"].(string)
+	name, _ := rec["name"].(string)
+	role, _ := rec["role"].(string)
+	desc, _ := rec["description"].(string)
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "### %s\n\n", actorStateRuntimeText(firstNonEmptyString(name, actorID)))
-	fmt.Fprintf(&sb, "- Actor ID: %s\n", actorStateRuntimeCode(actorID))
-	fmt.Fprintf(&sb, "- Template ID: %s\n", actorStateRuntimeCode(templateID))
+	fmt.Fprintf(&sb, "### %s\n\n- Actor ID: %s\n- Template ID: %s\n", firstNonEmptyString(name, actorID), actorStateRuntimeCode(actorID), actorStateRuntimeCode(tid))
 	if strings.TrimSpace(role) != "" {
-		fmt.Fprintf(&sb, "- Role: %s\n", actorStateRuntimeText(role))
+		fmt.Fprintf(&sb, "- Role: %s\n", strings.TrimSpace(role))
 	}
-	if description := actorStateRuntimeText(fmt.Sprint(record["description"])); description != "" && description != "<nil>" {
-		fmt.Fprintf(&sb, "- Actor description: %s\n", description)
+	if strings.TrimSpace(desc) != "" {
+		fmt.Fprintf(&sb, "- Actor description: %s\n", strings.TrimSpace(desc))
 	}
-
-	rawState, _ := record["state"].(map[string]any)
-	for _, field := range template.Fields {
-		fieldID := actorStateFieldID(field)
-		value := rawState[fieldID]
-		if value == nil && strings.TrimSpace(field.LegacyPath) != "" {
-			value = getPathExact(rawState, field.LegacyPath)
+	rawState, _ := rec["state"].(map[string]any)
+	for _, f := range tmpl.Fields {
+		fid := actorStateFieldID(f)
+		val := rawState[fid]
+		if val == nil && strings.TrimSpace(f.LegacyPath) != "" {
+			val = getPathExact(rawState, f.LegacyPath)
 		}
-		fmt.Fprintf(&sb, "- %s: %s\n", actorStateRuntimeCode(fieldID), actorStateRuntimeValue(value))
+		fmt.Fprintf(&sb, "- %s: %s\n", actorStateRuntimeCode(fid), actorStateRuntimeValue(val))
 	}
-
-	traits := actorTraitInstancesFromState(state, actorID)
-	if len(traits) > 0 {
+	if traits := actorTraitInstancesFromState(state, actorID); len(traits) > 0 {
 		sb.WriteString("\n#### Assigned Traits (Read-only)\n")
-		for _, trait := range traits {
-			fmt.Fprintf(&sb, "\n- %s (Trait ID: %s)", actorStateRuntimeText(trait.Name), actorStateRuntimeCode(trait.TraitID))
-			if summary := actorStateRuntimeText(trait.Summary); summary != "" {
-				fmt.Fprintf(&sb, ": %s", summary)
+		for _, t := range traits {
+			fmt.Fprintf(&sb, "\n- %s (Trait ID: %s)", strings.TrimSpace(t.Name), actorStateRuntimeCode(t.TraitID))
+			if s := strings.TrimSpace(t.Summary); s != "" {
+				fmt.Fprintf(&sb, ": %s", s)
 			}
 		}
 		sb.WriteByte('\n')
@@ -132,143 +109,119 @@ func actorStateRuntimeActorMarkdown(system StoryDirectorActorStateSystem, state 
 }
 
 func actorStateRuntimeSchemaMarkdown(system StoryDirectorActorStateSystem) string {
-	// The full rendered contract is the deduplication key: fields differing in
-	// any model-visible rule remain separate, even when their IDs match.
-	type definition struct {
-		markdown  string
+	type def struct {
+		md        string
 		templates []string
 	}
-	definitions := []definition{}
-	definitionIndex := map[string]int{}
+	var defs []def
+	defIdx := map[string]int{}
 	var sb strings.Builder
 	sb.WriteString("## Templates Available to New Actors\n")
-	for _, template := range system.Templates {
-		fmt.Fprintf(&sb, "\n### %s (Template ID: %s)\n", actorStateRuntimeText(template.Name), actorStateRuntimeCode(template.ID))
-		if description := actorStateRuntimeText(template.Description); description != "" {
-			fmt.Fprintf(&sb, "\n%s\n", description)
+	for _, tmpl := range system.Templates {
+		fmt.Fprintf(&sb, "\n### %s (Template ID: %s)\n", strings.TrimSpace(tmpl.Name), actorStateRuntimeCode(tmpl.ID))
+		if d := strings.TrimSpace(tmpl.Description); d != "" {
+			fmt.Fprintf(&sb, "\n%s\n", d)
 		}
-		if len(template.TraitRules) > 0 {
+		if len(tmpl.TraitRules) > 0 {
 			sb.WriteString("\nTraits are assigned automatically by the backend according to template rules. Do not fabricate traits in create parameters.\n")
 		}
-		fieldIDs := make([]string, 0, len(template.Fields))
-		for _, field := range template.Fields {
-			fieldIDs = append(fieldIDs, actorStateRuntimeCode(actorStateFieldID(field)))
-			markdown := actorStateRuntimeFieldMarkdown(field)
-			index, exists := definitionIndex[markdown]
-			if !exists {
-				index = len(definitions)
-				definitionIndex[markdown] = index
-				definitions = append(definitions, definition{markdown: markdown})
+		fids := make([]string, 0, len(tmpl.Fields))
+		for _, f := range tmpl.Fields {
+			fids = append(fids, actorStateRuntimeCode(actorStateFieldID(f)))
+			md := actorStateRuntimeFieldMarkdown(f)
+			i, ok := defIdx[md]
+			if !ok {
+				i = len(defs)
+				defIdx[md] = i
+				defs = append(defs, def{md: md})
 			}
-			definitions[index].templates = append(definitions[index].templates, actorStateRuntimeCode(template.ID))
+			defs[i].templates = append(defs[i].templates, actorStateRuntimeCode(tmpl.ID))
 		}
-		fmt.Fprintf(&sb, "\nField IDs: %s\n", strings.Join(fieldIDs, ", "))
+		fmt.Fprintf(&sb, "\nField IDs: %s\n", strings.Join(fids, ", "))
 	}
-	// Keep template-set and field ordering deterministic without creating IDs
-	// or aliases that the model could accidentally submit as real Field IDs.
-	groups := []string{}
+	var groups []string
 	groupFields := map[string][]string{}
-	for _, definition := range definitions {
-		group := strings.Join(definition.templates, ", ")
-		if _, exists := groupFields[group]; !exists {
-			groups = append(groups, group)
+	for _, d := range defs {
+		g := strings.Join(d.templates, ", ")
+		if _, ok := groupFields[g]; !ok {
+			groups = append(groups, g)
 		}
-		groupFields[group] = append(groupFields[group], definition.markdown)
+		groupFields[g] = append(groupFields[g], d.md)
 	}
 	sb.WriteString("\n## Field Definitions\n")
-	for _, group := range groups {
-		fmt.Fprintf(&sb, "\n### Applies to Template IDs: %s\n\n%s\n", group, strings.Join(groupFields[group], "\n\n"))
+	for _, g := range groups {
+		fmt.Fprintf(&sb, "\n### Applies to Template IDs: %s\n\n%s\n", g, strings.Join(groupFields[g], "\n\n"))
 	}
 	return strings.TrimSpace(sb.String())
 }
 
-func actorStateRuntimeFieldMarkdown(field ActorStateField) string {
+func actorStateRuntimeFieldMarkdown(f ActorStateField) string {
+	var parts []string
+	if f.Min != nil {
+		parts = append(parts, fmt.Sprintf("minimum %v", *f.Min))
+	}
+	if f.Max != nil {
+		parts = append(parts, fmt.Sprintf("maximum %v", *f.Max))
+	}
+	if len(f.Options) > 0 {
+		parts = append(parts, "allowed values "+actorStateRuntimeValue(f.Options))
+	}
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "- %s: %s%s", actorStateRuntimeCode(actorStateFieldID(field)), field.Type, actorStateRuntimeConstraints(field))
-	if field.Default != nil {
-		fmt.Fprintf(&sb, "; default=%s", actorStateRuntimeValue(field.Default))
+	fmt.Fprintf(&sb, "- %s: %s", actorStateRuntimeCode(actorStateFieldID(f)), f.Type)
+	if len(parts) > 0 {
+		fmt.Fprintf(&sb, " (%s)", strings.Join(parts, "; "))
 	}
-	if field.MaxField != "" {
-		fmt.Fprintf(&sb, "; capacity=the same Actor's %s field (initialize both; current must not exceed capacity)", actorStateRuntimeCode(field.MaxField))
+	if f.Default != nil {
+		fmt.Fprintf(&sb, "; default=%s", actorStateRuntimeValue(f.Default))
 	}
-	if description := actorStateRuntimeText(field.Description); description != "" {
-		fmt.Fprintf(&sb, "\n  Field description: %s", description)
+	if f.MaxField != "" {
+		fmt.Fprintf(&sb, "; capacity=the same Actor's %s field (initialize both; current must not exceed capacity)", actorStateRuntimeCode(f.MaxField))
 	}
-	if instruction := actorStateRuntimeText(field.UpdateInstruction); instruction != "" {
-		fmt.Fprintf(&sb, "\n  Update instruction: %s", instruction)
+	if d := strings.TrimSpace(f.Description); d != "" {
+		fmt.Fprintf(&sb, "\n  Field description: %s", d)
+	}
+	if u := strings.TrimSpace(f.UpdateInstruction); u != "" {
+		fmt.Fprintf(&sb, "\n  Update instruction: %s", u)
 	}
 	return sb.String()
 }
 
 func actorStateRuntimeSubmissionTemplate(system StoryDirectorActorStateSystem, rawActors map[string]any, actorIDs []string, choiceCount int) string {
-	actorID, fieldID, exampleValue := actorStateRuntimeExample(system, rawActors, actorIDs)
+	aid, fid, exVal := "{{actor_id}}", "{{field_id}}", any("{{new_value_matching_field_type}}")
+	for _, id := range actorIDs {
+		rec, _ := rawActors[id].(map[string]any)
+		if tmpl := actorStateTemplateByID(system, rawActorTemplateID(rec)); len(tmpl.Fields) > 0 {
+			aid, fid, exVal = id, actorStateFieldID(tmpl.Fields[0]), actorStateRuntimeExampleValue(tmpl.Fields[0])
+			break
+		}
+	}
 	choices := make([]string, normalizeStoryChoiceCount(choiceCount))
-	for index := range choices {
-		choices[index] = fmt.Sprintf("{{next_action_%d}}", index+1)
+	for i := range choices {
+		choices[i] = fmt.Sprintf("{{next_action_%d}}", i+1)
 	}
-	var sb strings.Builder
-	sb.WriteString("## Submission Parameter Templates\n\n")
-	sb.WriteString("Example update for an existing Actor field. Include required story-continuity and opening initialization updates as well:\n\n```json\n")
-	example := map[string]any{
-		"state_changes": []map[string]any{{"op": interactivestate.Replace, "actor_id": actorID, "field_id": fieldID, "value": exampleValue}},
-		"choices":       choices,
-	}
-	data, _ := json.Marshal(example)
-	sb.Write(data)
-	sb.WriteString("\n```\n\n")
-	sb.WriteString("Use an empty state_changes array only when there are no changed or required fields. To create a new Actor, use:\n\n")
-	sb.WriteString("`initial_state` must use real Field IDs from the target template. The keys below are type placeholders and must not be copied literally. number, bool, object, and list fields require native JSON values, not quoted strings. Omit a field that has a default when no reliable new fact overrides it.\n\n```json\n")
-	create := map[string]any{
-		"op":          interactivestate.Create,
-		"actor_id":    "{{new_actor_name}}",
-		"template_id": "{{template_id}}",
-		"name":        "{{new_actor_name}}",
-		"initial_state": map[string]any{
-			"{{string_field_id}}": "{{text_value}}",
-			"{{number_field_id}}": float64(0),
-			"{{bool_field_id}}":   false,
-			"{{object_field_id}}": map[string]any{},
-			"{{list_field_id}}":   []any{},
-		},
-	}
-	data, _ = json.Marshal(create)
-	sb.Write(data)
-	sb.WriteString("\n```\n\nUse `archive` only after an Actor's death or permanent departure is confirmed. Use `restore` only when that Actor truly returns:\n\n```json\n")
-	lifecycle := []map[string]any{
+	ex1, _ := json.Marshal(map[string]any{"state_changes": []map[string]any{{"op": interactivestate.Replace, "actor_id": aid, "field_id": fid, "value": exVal}}, "choices": choices})
+	ex2, _ := json.Marshal(map[string]any{
+		"op": interactivestate.Create, "actor_id": "{{new_actor_name}}", "template_id": "{{template_id}}", "name": "{{new_actor_name}}",
+		"initial_state": map[string]any{"{{string_field_id}}": "{{text_value}}", "{{number_field_id}}": float64(0), "{{bool_field_id}}": false, "{{object_field_id}}": map[string]any{}, "{{list_field_id}}": []any{}},
+	})
+	ex3, _ := json.Marshal([]map[string]any{
 		{"op": interactivestate.Archive, "actor_id": "{{existing_actor_id}}", "reason": "{{confirmed_exit_reason}}"},
 		{"op": interactivestate.Restore, "actor_id": "{{archived_actor_id}}", "reason": "{{confirmed_return_reason}}"},
-	}
-	data, _ = json.Marshal(lifecycle)
-	sb.Write(data)
-	sb.WriteString("\n```\n\nFor nested object fields, use the optional `subpath` string array. Do not construct path strings manually.")
-	return sb.String()
+	})
+	return fmt.Sprintf("## Submission Parameter Templates\n\nExample update for an existing Actor field. Include required story-continuity and opening initialization updates as well:\n\n```json\n%s\n```\n\nUse an empty state_changes array only when there are no changed or required fields. To create a new Actor, use:\n\n`initial_state` must use real Field IDs from the target template. The keys below are type placeholders and must not be copied literally. number, bool, object, and list fields require native JSON values, not quoted strings. Omit a field that has a default when no reliable new fact overrides it.\n\n```json\n%s\n```\n\nUse `archive` only after an Actor's death or permanent departure is confirmed. Use `restore` only when that Actor truly returns:\n\n```json\n%s\n```\n\nFor nested object fields, use the optional `subpath` string array. Do not construct path strings manually.", ex1, ex2, ex3)
 }
 
-func actorStateRuntimeExample(system StoryDirectorActorStateSystem, rawActors map[string]any, actorIDs []string) (string, string, any) {
-	for _, actorID := range actorIDs {
-		record, _ := rawActors[actorID].(map[string]any)
-		template := actorStateTemplateByID(system, normalizeActorStateID(fmt.Sprint(record["template_id"])))
-		for _, field := range template.Fields {
-			return actorID, actorStateFieldID(field), actorStateRuntimeExampleValue(field)
-		}
+func actorStateRuntimeExampleValue(f ActorStateField) any {
+	if len(f.Options) > 0 {
+		return f.Options[0]
 	}
-	return "{{actor_id}}", "{{field_id}}", "{{new_value_matching_field_type}}"
-}
-
-func actorStateRuntimeExampleValue(field ActorStateField) any {
-	if len(field.Options) > 0 {
-		return field.Options[0]
-	}
-	switch field.Type {
+	switch f.Type {
 	case "number":
-		value := float64(1)
-		if field.Min != nil {
-			value = *field.Min
+		v := 1.0
+		if f.Min != nil {
+			v = *f.Min
 		}
-		if field.Max != nil && value > *field.Max {
-			value = *field.Max
-		}
-		return value
+		return clampActorStateNumber(v, f)
 	case "bool":
 		return true
 	case "list":
@@ -280,47 +233,24 @@ func actorStateRuntimeExampleValue(field ActorStateField) any {
 	}
 }
 
-func actorStateRuntimeConstraints(field ActorStateField) string {
-	parts := make([]string, 0, 3)
-	if field.Min != nil {
-		parts = append(parts, fmt.Sprintf("minimum %v", *field.Min))
-	}
-	if field.Max != nil {
-		parts = append(parts, fmt.Sprintf("maximum %v", *field.Max))
-	}
-	if len(field.Options) > 0 {
-		parts = append(parts, "allowed values "+actorStateRuntimeValue(field.Options))
-	}
-	if len(parts) == 0 {
-		return ""
-	}
-	return " (" + strings.Join(parts, "; ") + ")"
-}
-
-func actorStateRuntimeValue(value any) string {
-	if value == nil {
+func actorStateRuntimeValue(v any) string {
+	if v == nil {
 		return "_unset_"
 	}
-	data, err := json.Marshal(value)
-	if err != nil {
-		return "_unreadable_"
+	if data, err := json.Marshal(v); err == nil {
+		return string(data)
 	}
-	return string(data)
+	return "_unreadable_"
 }
 
-func actorStateRuntimeText(value string) string {
-	return strings.TrimSpace(value)
-}
-
-func actorStateRuntimeCode(value string) string {
-	value = strings.ReplaceAll(value, "\r", " ")
-	value = strings.ReplaceAll(value, "\n", " ")
+func actorStateRuntimeCode(v string) string {
+	v = strings.ReplaceAll(strings.ReplaceAll(v, "\r", " "), "\n", " ")
 	fence := "`"
-	for strings.Contains(value, fence) {
+	for strings.Contains(v, fence) {
 		fence += "`"
 	}
 	if len(fence) > 1 {
-		value = " " + value + " "
+		return fence + " " + v + " " + fence
 	}
-	return fence + value + fence
+	return fence + v + fence
 }

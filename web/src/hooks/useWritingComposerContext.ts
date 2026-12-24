@@ -1,69 +1,24 @@
 import { useCallback, useEffect, useState } from 'react'
 import type { TextSelection } from '@/lib/api'
 
-/**
- * Lightweight workbench-level composer context shared between the Writing
- * editor / Lore panel / outline and the active Writing Agent conversation.
- */
+/** Workbench-level composer context shared between Writing surfaces and the active Writing Agent. */
 export function useWritingComposerContext(workspace: string) {
   const [references, setReferences] = useState<string[]>([])
   const [loreReferences, setLoreReferences] = useState<string[]>([])
   const [styleScenes, setStyleScenes] = useState<string[]>([])
   const [textSelections, setTextSelections] = useState<TextSelection[]>([])
 
-  useEffect(() => {
-    setReferences([])
-    setLoreReferences([])
-    setStyleScenes([])
-    setTextSelections([])
-  }, [workspace])
-
-  const addReference = useCallback((path: string) => {
-    setReferences((prev) => Array.from(new Set([...prev, path])))
-  }, [])
-
-  const removeReference = useCallback((path: string) => {
-    setReferences((prev) => prev.filter((item) => item !== path))
-  }, [])
-
-  const addLoreReference = useCallback((id: string) => {
-    setLoreReferences((prev) => Array.from(new Set([...prev, id])))
-  }, [])
-
-  const removeLoreReference = useCallback((id: string) => {
-    setLoreReferences((prev) => prev.filter((item) => item !== id))
-  }, [])
-
-  const addStyleScene = useCallback((scene: string) => {
-    const trimmed = scene.trim()
-    if (!trimmed) return
-    setStyleScenes((prev) => Array.from(new Set([...prev, trimmed])))
-  }, [])
-
-  const removeStyleScene = useCallback((scene: string) => {
-    setStyleScenes((prev) => prev.filter((item) => item !== scene))
-  }, [])
-
-  const addTextSelection = useCallback((selection: TextSelection) => {
-    setTextSelections((prev) => [...prev, selection])
-  }, [])
-
-  const removeTextSelection = useCallback((index: number) => {
-    setTextSelections((prev) => prev.filter((_, idx) => idx !== index))
-  }, [])
+  useEffect(() => { setReferences([]); setLoreReferences([]); setStyleScenes([]); setTextSelections([]) }, [workspace])
 
   return {
-    references,
-    loreReferences,
-    styleScenes,
-    textSelections,
-    addReference,
-    removeReference,
-    addLoreReference,
-    removeLoreReference,
-    addStyleScene,
-    removeStyleScene,
-    addTextSelection,
-    removeTextSelection,
+    references, loreReferences, styleScenes, textSelections,
+    addReference: useCallback((p: string) => setReferences((prev) => Array.from(new Set([...prev, p]))), []),
+    removeReference: useCallback((p: string) => setReferences((prev) => prev.filter((x) => x !== p)), []),
+    addLoreReference: useCallback((id: string) => setLoreReferences((prev) => Array.from(new Set([...prev, id]))), []),
+    removeLoreReference: useCallback((id: string) => setLoreReferences((prev) => prev.filter((x) => x !== id)), []),
+    addStyleScene: useCallback((s: string) => { const t = s.trim(); if (t) setStyleScenes((prev) => Array.from(new Set([...prev, t]))) }, []),
+    removeStyleScene: useCallback((s: string) => setStyleScenes((prev) => prev.filter((x) => x !== s)), []),
+    addTextSelection: useCallback((sel: TextSelection) => setTextSelections((prev) => [...prev, sel]), []),
+    removeTextSelection: useCallback((idx: number) => setTextSelections((prev) => prev.filter((_, i) => i !== idx)), []),
   }
 }

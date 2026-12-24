@@ -81,22 +81,6 @@ function InputGroupButton({
   )
 }
 
-function InputGroupTextarea({
-  className,
-  ...props
-}: React.ComponentProps<"textarea">) {
-  return (
-    <textarea
-      data-slot="input-group-control"
-      className={cn(
-        "min-h-16 w-full resize-none bg-transparent px-3 py-2 text-sm outline-none placeholder:text-muted-foreground disabled:cursor-not-allowed disabled:opacity-50",
-        className
-      )}
-      {...props}
-    />
-  )
-}
-
 function InputGroupInput({
   className,
   ...props
@@ -118,5 +102,4 @@ export {
   InputGroupAddon,
   InputGroupButton,
   InputGroupInput,
-  InputGroupTextarea,
 }

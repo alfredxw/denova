@@ -1,13 +1,13 @@
 import { expect, test, type Page } from '../support/fixtures'
 import type { Route } from '@playwright/test'
-import { mkdtemp } from 'node:fs/promises'
+import { mkdtemp, readFile, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { runtimeRoot } from '../../scripts/e2e-paths.mjs'
 import { createAgentChatSession, createAndOpenBook, createProjectFile, readProjectFile, registerAgentChatProject, saveProjectFile } from '../support/api'
 import { openAgentChatSession, openAgentChatWorkbench, openWritingAgent } from '../support/agent-chat'
 
 for (const surface of ['writing', 'general'] as const) {
-  test(`creates workspace snapshots from the ${surface} composer without starting an Agent turn`, async ({ page, request, browserDiagnostics }, testInfo) => {
+  test(`creates workspace snapshots from the ${surface} composer without starting an Agent turn`, async ({ page, request, browserDiagnostics }) => {
     const book = await createAndOpenBook(request, `Snapshot ${surface}`)
     const project = surface === 'general'
       ? await registerAgentChatProject(request, await mkdtemp(path.join(runtimeRoot, 'snapshot-general-')))
@@ -33,7 +33,6 @@ for (const surface of ['writing', 'general'] as const) {
     const send = page.locator('[data-action="send"]').filter({ visible: true })
     await composer.fill('/snap')
     await expect(page.getByRole('option', { name: /\/snapshot.*创建工作区版本/ })).toBeVisible()
-    await page.screenshot({ path: testInfo.outputPath(`snapshot-${theme}.png`) })
     await page.getByRole('option', { name: /\/snapshot.*创建工作区版本/ }).click()
     await composer.pressSequentially(`Checkpoint ${surface}`)
     const saved = page.waitForResponse(response => new URL(response.url()).pathname === versionPath && response.request().method() === 'POST')
@@ -181,4 +180,58 @@ test('opens a large version and navigates files before the complete diff arrives
   } finally {
     await release()
   }
+})
+
+test('restores whole workspace while preserving ignored files and resolving hidden manual drafts', async ({ page, request }) => {
+  const book = await createAndOpenBook(request, 'Versions Full Restore Guard')
+  const filePath = 'chapters/ch01.md'
+  const v1Text = '第一章初始定稿。'
+  const v2Text = '第一章第二版内容。'
+  await writeFile(path.join(book.workspace, '.gitignore'), '.env\n', 'utf8')
+  await createProjectFile(request, book.projectId, filePath, v1Text)
+  const v1Resp = await request.post(`/api/projects/${book.projectId}/snapshots`, { data: { message: '第一版' } })
+  expect(v1Resp.ok(), await v1Resp.text()).toBe(true)
+
+  // Place an ignored secret file on disk (outside version snapshots & backups).
+  const secretPath = path.join(book.workspace, '.env')
+  await writeFile(secretPath, 'SECRET_TOKEN=keep-me\n', 'utf8')
+  await saveProjectFile(request, book.projectId, filePath, v2Text)
+  const v2Resp = await request.post(`/api/projects/${book.projectId}/snapshots`, { data: { message: '第二版' } })
+  expect(v2Resp.ok(), await v2Resp.text()).toBe(true)
+
+  // Disable editor auto-save so switching to Versions leaves a hidden manual dirty draft.
+  const disableAuto = await request.patch('/api/settings', {
+    data: { layer: 'user', changes: { auto_save_enabled: false } },
+  })
+  expect(disableAuto.ok(), await disableAuto.text()).toBe(true)
+
+  await page.goto('/')
+  await page.getByLabel('工作台侧边栏').getByRole('button', { name: '写作', exact: true }).click()
+  await page.getByRole('button', { name: /第01章/ }).click()
+  const editor = page.locator('.editor-content .ProseMirror')
+  await expect(editor).toBeVisible()
+  await expect(editor).toContainText(v2Text)
+  await editor.click()
+  await page.keyboard.insertText('未保存草稿')
+  await expect(editor).toContainText('未保存草稿')
+
+  // Switch to Versions (keeping the Writing editor mounted hidden) and restore v1.
+  await page.getByLabel('工作台侧边栏').getByRole('button', { name: '版本管理', exact: true }).click()
+  await openVersionHistory(page)
+  await page.getByRole('button', { name: /第一版/ }).click()
+  await page.getByRole('button', { name: '恢复版本', exact: true }).click()
+
+  const dialog = page.getByRole('alertdialog', { name: '确认回滚版本？' })
+  await expect(dialog.getByRole('alert')).toContainText(filePath)
+  await dialog.getByRole('button', { name: '放弃草稿并恢复', exact: true }).click()
+  await expect(page.getByText('已恢复版本', { exact: true })).toBeVisible()
+
+  // Ignored .env must survive intact, and disk content must stay at v1Text (not overwritten by hidden draft).
+  expect(await readFile(secretPath, 'utf8')).toBe('SECRET_TOKEN=keep-me\n')
+  await expect.poll(async () => (await readProjectFile(request, book.projectId, filePath)).content).toBe(v1Text)
+
+  // Returning to Writing must display v1Text without stale dirty text.
+  await page.getByLabel('工作台侧边栏').getByRole('button', { name: '写作', exact: true }).click()
+  await expect(editor).toContainText(v1Text)
+  await expect(editor).not.toContainText('未保存草稿')
 })

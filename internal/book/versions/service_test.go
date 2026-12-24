@@ -1,754 +1,793 @@
 package versions
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
-	"sort"
+	"slices"
 	"testing"
 	"time"
+
+	"denova/internal/assetstore"
+	"denova/internal/book/lore"
+	"denova/internal/localfs"
+
+	git "github.com/go-git/go-git/v5"
+	"github.com/go-git/go-git/v5/plumbing"
+	"github.com/go-git/go-git/v5/plumbing/object"
 )
 
-func TestDefaultAutoSettingsEnablesAutomaticVersionsEveryTenMinutes(t *testing.T) {
-	settings := DefaultAutoSettings()
-	if !settings.TimedEnabled {
-		t.Fatal("automatic versions should default on")
-	}
-	if settings.TimedIntervalMinutes != 10 {
-		t.Fatalf("automatic version interval=%d want=10", settings.TimedIntervalMinutes)
-	}
-}
-
-func TestScheduleAutoVersionDebouncesWorkspaceChanges(t *testing.T) {
-	dir := t.TempDir()
-	service := newVersionTestService(t, dir)
-	service.autoVersionIdleDelay = time.Hour
-	t.Cleanup(service.Close)
-	settings := DefaultAutoSettings()
-
-	writeFile(t, dir, "chapters/ch0001.md", "第一段")
-	service.ScheduleAutoVersion(settings)
-	service.autoMu.Lock()
-	staleGeneration := service.autoGeneration
-	service.autoMu.Unlock()
-	writeFile(t, dir, "chapters/ch0001.md", "第一段，继续写作")
-	service.ScheduleAutoVersion(settings)
-	service.autoMu.Lock()
-	currentGeneration := service.autoGeneration
-	service.stopAutoTimerLocked()
-	service.autoMu.Unlock()
-	service.runScheduledAutoVersion(staleGeneration)
-
-	history, err := service.History(10)
-	if err != nil {
-		t.Fatalf("History before idle failed: %v", err)
-	}
-	if len(history) != 0 {
-		t.Fatalf("stale automatic-version timer should not create history: %#v", history)
-	}
-
-	service.runScheduledAutoVersion(currentGeneration)
-	history, err = service.History(10)
-	if err != nil {
-		t.Fatalf("History after current generation failed: %v", err)
-	}
-	if len(history) != 1 || history[0].Source != VersionSourceTimer {
-		t.Fatalf("expected one automatic version after idle, got %#v", history)
+func must[T any](v T, err error) func(*testing.T) T {
+	return func(t *testing.T) T {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
 	}
 }
 
-func TestScheduleAutoVersionCanBeDisabled(t *testing.T) {
-	dir := t.TempDir()
-	service := newVersionTestService(t, dir)
-	service.autoVersionIdleDelay = 30 * time.Millisecond
-	t.Cleanup(service.Close)
+func TestAutoVersionSchedulingDebounceAndInterval(t *testing.T) {
 	settings := DefaultAutoSettings()
-
-	writeFile(t, dir, "chapters/ch0001.md", "不会自动创建版本")
-	service.ScheduleAutoVersion(settings)
-	settings.TimedEnabled = false
-	service.ConfigureAutoVersion(settings)
-	time.Sleep(60 * time.Millisecond)
-
-	history, err := service.History(10)
-	if err != nil {
-		t.Fatalf("History failed: %v", err)
+	if !settings.TimedEnabled || settings.TimedIntervalMinutes != 10 {
+		t.Fatalf("unexpected defaults: %+v", settings)
 	}
-	if len(history) != 0 {
-		t.Fatalf("disabled automatic versions should not create history: %#v", history)
-	}
-}
-
-func TestMaybeCreateTimedHonorsConfiguredMinimumInterval(t *testing.T) {
 	dir := t.TempDir()
-	service := newVersionTestService(t, dir)
-	settings := DefaultAutoSettings()
+	svc := newVersionTestService(t, dir)
+	svc.autoVersionIdleDelay = time.Hour
+	t.Cleanup(svc.Close)
+
+	writeFile(t, dir, "chapters/ch0001.md", "v1")
+	svc.ScheduleAutoVersion(settings)
+	svc.autoMu.Lock()
+	staleGen := svc.autoGeneration
+	svc.autoMu.Unlock()
+	writeFile(t, dir, "chapters/ch0001.md", "v2")
+	svc.ScheduleAutoVersion(settings)
+	svc.autoMu.Lock()
+	curGen := svc.autoGeneration
+	svc.stopAutoTimerLocked()
+	svc.autoMu.Unlock()
+
+	svc.runScheduledAutoVersion(staleGen)
+	if h := must(svc.History(10))(t); len(h) != 0 {
+		t.Fatalf("stale generation created version: %#v", h)
+	}
+	svc.runScheduledAutoVersion(curGen)
+	if h := must(svc.History(10))(t); len(h) != 1 || h[0].Source != VersionSourceTimer {
+		t.Fatalf("expected 1 timer version: %#v", h)
+	}
 	settings.TimedIntervalMinutes = 20
+	writeFile(t, dir, "chapters/ch0001.md", "v3")
+	if res := must(svc.MaybeCreateTimed(settings))(t); !res.Skipped || res.RetryAfter < 19*time.Minute {
+		t.Fatalf("minimum interval ignored: %#v", res)
+	}
 
-	writeFile(t, dir, "chapters/ch0001.md", "第一版")
-	first, err := service.MaybeCreateTimed(settings)
-	if err != nil || first.Version == nil {
-		t.Fatalf("create first automatic version: result=%#v err=%v", first, err)
-	}
-	writeFile(t, dir, "chapters/ch0001.md", "第二版")
-	second, err := service.MaybeCreateTimed(settings)
-	if err != nil {
-		t.Fatalf("check second automatic version: %v", err)
-	}
-	if !second.Skipped || second.RetryAfter < 19*time.Minute {
-		t.Fatalf("configured interval should defer the second version: %#v", second)
+	dir2 := t.TempDir()
+	svc2 := newVersionTestService(t, dir2)
+	svc2.autoVersionIdleDelay = 30 * time.Millisecond
+	t.Cleanup(svc2.Close)
+	writeFile(t, dir2, "chapters/ch0001.md", "disabled")
+	svc2.ScheduleAutoVersion(DefaultAutoSettings())
+	off := DefaultAutoSettings()
+	off.TimedEnabled = false
+	svc2.ConfigureAutoVersion(off)
+	time.Sleep(60 * time.Millisecond)
+	if h := must(svc2.History(10))(t); len(h) != 0 {
+		t.Fatalf("disabled auto created history: %#v", h)
 	}
 }
 
-func TestGoGitVersionCreateDiffAndRestore(t *testing.T) {
-	dir := t.TempDir()
-	service := newVersionTestService(t, dir)
-	settings := DefaultAutoSettings()
-	writeFile(t, dir, "chapters/ch0001.md", "第一版")
-	writeFile(t, dir, "setting/progress.md", "进度一")
-
-	first, err := service.Create("初始版本", VersionSourceManual, settings)
-	if err != nil {
-		t.Fatalf("Create first failed: %v", err)
+func TestVersionCreateDiffRestoreBackupAndExcludedJournals(t *testing.T) {
+	dir, settings := t.TempDir(), DefaultAutoSettings()
+	svc := newVersionTestService(t, dir)
+	writeFile(t, dir, "chapters/ch0001.md", "first")
+	writeFile(t, dir, "setting/progress.md", "p1")
+	excluded := []string{
+		".nova/runs/run-1.jsonl", ".denova/changes/ledger.jsonl", ".nova/changes/legacy.jsonl",
+		".denova/reviews/ledger.jsonl", ".nova/reviews/legacy.jsonl",
+		".nova/interactive/stories/story-1.json", ".nova/interactive/memory/book.json",
 	}
+	for _, p := range excluded {
+		writeFile(t, dir, p, "keep-"+p)
+	}
+	first := must(svc.Create("init", VersionSourceManual, settings))(t)
 	if first.Version == nil || len(first.Version.ID) != 40 {
-		t.Fatalf("expected git commit hash version id, got %#v", first.Version)
+		t.Fatalf("create first: %#v", first)
 	}
 	if _, err := os.Stat(filepath.Join(dir, ".git")); !os.IsNotExist(err) {
-		t.Fatalf("versioning must not occupy the content directory .git path, err=%v", err)
+		t.Fatal("must not create .git inside workspace")
 	}
-	if _, err := os.Stat(service.repository); err != nil {
-		t.Fatalf("expected Project-owned version repository: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(dir, ".nova", "versions")); !os.IsNotExist(err) {
-		t.Fatalf("should not create .nova/versions metadata directory, err=%v", err)
-	}
-	writeFile(t, dir, ".nova/sessions/internal.txt", "内部数据")
-	writeFile(t, dir, ".nova/lore/items.json", "[]")
-	writeFile(t, dir, ".gitignore", ".nova\n")
-
-	writeFile(t, dir, "chapters/ch0001.md", "第二版")
-	writeFile(t, dir, "chapters/ch0002.md", "新增章节")
-	if err := os.Remove(filepath.Join(dir, "setting", "progress.md")); err != nil {
-		t.Fatal(err)
-	}
-
-	status, err := service.Status(context.Background(), settings)
-	if err != nil {
-		t.Fatalf("Status failed: %v", err)
-	}
-	assertChange(t, status.Changes, "chapters/ch0001.md", "modified")
-	assertChange(t, status.Changes, "chapters/ch0002.md", "added")
-	assertChange(t, status.Changes, "setting/progress.md", "deleted")
-
-	diff, err := service.Diff(first.Version.ID, VersionDiffOptions{Path: "chapters/ch0001.md", Comparison: VersionDiffComparisonWorkspace})
-	if err != nil {
-		t.Fatalf("Diff failed: %v", err)
-	}
-	if !diff.Text || diff.Original != "第一版" || diff.Modified != "第二版" {
-		t.Fatalf("unexpected diff: %#v", diff)
-	}
-
-	if _, err := service.Restore(first.Version.ID, settings); err != nil {
-		t.Fatalf("Restore failed: %v", err)
-	}
-	got := readFile(t, dir, "chapters/ch0001.md")
-	if got != "第一版" {
-		t.Fatalf("restore ch0001 = %q", got)
-	}
-	if _, err := os.Stat(filepath.Join(dir, "chapters", "ch0002.md")); !os.IsNotExist(err) {
-		t.Fatalf("restore should remove added file, err=%v", err)
-	}
-	if readFile(t, dir, "setting/progress.md") != "进度一" {
-		t.Fatalf("restore should recover deleted progress")
-	}
-	if _, err := os.Stat(filepath.Join(dir, ".nova", "sessions", "internal.txt")); !os.IsNotExist(err) {
-		t.Fatalf("restore should remove .nova content absent from target version, err=%v", err)
-	}
-	if _, err := os.Stat(filepath.Join(dir, ".nova", "lore", "items.json")); !os.IsNotExist(err) {
-		t.Fatalf("restore should remove .nova lore content absent from target version, err=%v", err)
-	}
-	if _, err := os.Stat(filepath.Join(dir, ".nova", "versions")); !os.IsNotExist(err) {
-		t.Fatalf("restore should not create .nova/versions metadata directory, err=%v", err)
-	}
-
-	cleanStatus, err := service.Status(context.Background(), settings)
-	if err != nil {
-		t.Fatalf("Status after restore failed: %v", err)
-	}
-	if !cleanStatus.Clean || cleanStatus.Latest == nil || cleanStatus.Latest.ID != first.Version.ID {
-		t.Fatalf("workspace should be clean at restored version: status=%#v latest=%#v first=%s", cleanStatus, cleanStatus.Latest, first.Version.ID)
-	}
-	history, err := service.History(10)
-	if err != nil {
-		t.Fatalf("History failed: %v", err)
-	}
-	if len(history) != 2 ||
-		!historyContains(history, first.Version.ID) ||
-		!historyContainsSource(history, VersionSourceRollbackBackup) {
-		t.Fatalf("history should come from git commits, history=%#v latest=%#v", history, cleanStatus.Latest)
-	}
-
-	writeFile(t, dir, "chapters/ch0001.md", "恢复后继续创作")
-	continued, err := service.Create("恢复后版本", VersionSourceManual, settings)
-	if err != nil {
-		t.Fatalf("Create after restore failed: %v", err)
-	}
-	history, err = service.History(10)
-	if err != nil {
-		t.Fatalf("History after continued creation failed: %v", err)
-	}
-	if len(history) != 3 || history[0].ID != continued.Version.ID ||
-		!historyContains(history, first.Version.ID) ||
-		!historyContainsSource(history, VersionSourceRollbackBackup) {
-		t.Fatalf("continued history should preserve the restore backup chain: %#v", history)
-	}
-}
-
-func TestVersionDiffAgainstParent(t *testing.T) {
-	dir := t.TempDir()
-	service := newVersionTestService(t, dir)
-	settings := DefaultAutoSettings()
-	writeFile(t, dir, "chapters/changed.md", "first")
-	writeFile(t, dir, "chapters/deleted.md", "remove me")
-
-	first, err := service.Create("First", VersionSourceManual, settings)
-	if err != nil {
-		t.Fatalf("Create first failed: %v", err)
-	}
-	writeFile(t, dir, "chapters/changed.md", "second")
-	writeFile(t, dir, "chapters/added.md", "new")
-	if err := os.Remove(filepath.Join(dir, "chapters", "deleted.md")); err != nil {
-		t.Fatal(err)
-	}
-	second, err := service.Create("Second", VersionSourceManual, settings)
-	if err != nil {
-		t.Fatalf("Create second failed: %v", err)
-	}
-
-	summary, err := service.Diff(second.Version.ID, VersionDiffOptions{Comparison: VersionDiffComparisonParent})
-	if err != nil {
-		t.Fatalf("Diff summary failed: %v", err)
-	}
-	if summary.Comparison != VersionDiffComparisonParent || summary.BaseVersion == nil || summary.BaseVersion.ID != first.Version.ID {
-		t.Fatalf("unexpected comparison metadata: %#v", summary)
-	}
-	assertChange(t, summary.Changes, "chapters/changed.md", "modified")
-	assertChange(t, summary.Changes, "chapters/added.md", "added")
-	assertChange(t, summary.Changes, "chapters/deleted.md", "deleted")
-	if len(summary.Files) != 3 {
-		t.Fatalf("summary should include all changed file contents: %#v", summary.Files)
-	}
-	assertVersionFileDiff(t, summary.Files, "chapters/changed.md", "first", "second", false, false)
-	assertVersionFileDiff(t, summary.Files, "chapters/added.md", "", "new", true, false)
-	assertVersionFileDiff(t, summary.Files, "chapters/deleted.md", "remove me", "", false, true)
-
-	diff, err := service.Diff(second.Version.ID, VersionDiffOptions{Path: "chapters/changed.md", Comparison: VersionDiffComparisonParent})
-	if err != nil {
-		t.Fatalf("Diff file failed: %v", err)
-	}
-	if !diff.Text || diff.Original != "first" || diff.Modified != "second" {
-		t.Fatalf("unexpected parent diff: %#v", diff)
-	}
-}
-
-func assertVersionFileDiff(t *testing.T, files []VersionFileDiff, path, original, modified string, missingOriginal, missingModified bool) {
-	t.Helper()
-	for _, file := range files {
-		if file.Path != path {
-			continue
+	files := must(svc.commitFiles(first.Version.ID))(t)
+	for _, p := range excluded {
+		if _, ok := files[p]; ok {
+			t.Fatalf("excluded path committed: %s", p)
 		}
-		if !file.Text || file.Original != original || file.Modified != modified || file.MissingInOriginal != missingOriginal || file.MissingInModified != missingModified {
-			t.Fatalf("unexpected file diff for %s: %#v", path, file)
-		}
-		return
 	}
-	t.Fatalf("missing file diff for %s: %#v", path, files)
-}
+	writeFile(t, dir, ".nova/runs/run-2.jsonl", "run2")
+	writeFile(t, dir, ".nova/interactive/stories/story-2.json", "s2")
+	if st := must(svc.Status(context.Background(), settings))(t); !st.Clean {
+		t.Fatalf("excluded writes dirtied status: %#v", st)
+	}
+	if _, err := svc.Create("clean", VersionSourceManual, settings); !errors.Is(err, ErrVersionClean) {
+		t.Fatalf("expected ErrVersionClean, got %v", err)
+	}
 
-func TestGoGitVersionTracksNovaDeletesWhenGitIgnored(t *testing.T) {
-	dir := t.TempDir()
-	service := newVersionTestService(t, dir)
-	settings := DefaultAutoSettings()
 	writeFile(t, dir, ".gitignore", ".nova\n")
 	writeFile(t, dir, ".nova/lore/items.json", "[]")
+	writeFile(t, dir, "chapters/ch0001.md", "second")
+	writeFile(t, dir, "chapters/ch0002.md", "added")
+	_ = os.Remove(filepath.Join(dir, "setting", "progress.md"))
+	st := must(svc.Status(context.Background(), settings))(t)
+	assertChange(t, st.Changes, "chapters/ch0001.md", "modified")
+	assertChange(t, st.Changes, "chapters/ch0002.md", "added")
+	assertChange(t, st.Changes, "setting/progress.md", "deleted")
+	assertChange(t, st.Changes, ".nova/lore/items.json", "added")
 
-	first, err := service.Create("保存资料库", VersionSourceManual, settings)
-	if err != nil {
-		t.Fatalf("Create first failed: %v", err)
+	wsDiff := must(svc.Diff(first.Version.ID, VersionDiffOptions{Path: "chapters/ch0001.md", Comparison: VersionDiffComparisonWorkspace}))(t)
+	if !wsDiff.Text || wsDiff.Original != "first" || wsDiff.Modified != "second" {
+		t.Fatalf("ws diff: %#v", wsDiff)
 	}
-	if first.Version == nil {
-		t.Fatalf("expected first version")
+	second := must(svc.Create("second", VersionSourceManual, settings))(t)
+	pDiff := must(svc.Diff(second.Version.ID, VersionDiffOptions{Comparison: VersionDiffComparisonParent}))(t)
+	if pDiff.BaseVersion == nil || pDiff.BaseVersion.ID != first.Version.ID {
+		t.Fatalf("parent diff: %#v", pDiff)
 	}
-	firstFiles, err := service.commitFiles(first.Version.ID)
-	if err != nil {
-		t.Fatalf("commitFiles first failed: %v", err)
-	}
-	if _, ok := firstFiles[".nova/lore/items.json"]; !ok {
-		t.Fatalf("first commit should include ignored .nova file: %v", sortedVersionFilePaths(firstFiles))
-	}
+	assertVersionFileDiff(t, pDiff.Files, "chapters/ch0001.md", "first", "second", false, false)
+	assertVersionFileDiff(t, pDiff.Files, "chapters/ch0002.md", "", "added", true, false)
+	assertVersionFileDiff(t, pDiff.Files, "setting/progress.md", "p1", "", false, true)
 
-	if err := os.Remove(filepath.Join(dir, ".nova", "lore", "items.json")); err != nil {
-		t.Fatal(err)
+	writeFile(t, dir, "chapters/ch0001.md", "dirty")
+	must(svc.Restore(first.Version.ID, settings))(t)
+	if readFile(t, dir, "chapters/ch0001.md") != "first" || readFile(t, dir, "setting/progress.md") != "p1" {
+		t.Fatal("restore did not revert files")
 	}
-	status, err := service.Status(context.Background(), settings)
-	if err != nil {
-		t.Fatalf("Status failed: %v", err)
-	}
-	assertChange(t, status.Changes, ".nova/lore/items.json", "deleted")
-
-	second, err := service.Create("删除资料库", VersionSourceManual, settings)
-	if err != nil {
-		t.Fatalf("Create second failed: %v", err)
-	}
-	secondFiles, err := service.commitFiles(second.Version.ID)
-	if err != nil {
-		t.Fatalf("commitFiles second failed: %v", err)
-	}
-	if _, ok := secondFiles[".nova/lore/items.json"]; ok {
-		t.Fatalf("second commit should record ignored .nova deletion: %v", sortedVersionFilePaths(secondFiles))
-	}
-}
-
-func TestGoGitVersionExcludesRunLedgers(t *testing.T) {
-	dir := t.TempDir()
-	service := newVersionTestService(t, dir)
-	settings := DefaultAutoSettings()
-	writeFile(t, dir, "chapters/ch0001.md", "第一版")
-	writeFile(t, dir, ".nova/runs/run-1.jsonl", `{"type":"run_created"}`)
-
-	first, err := service.Create("初始版本", VersionSourceManual, settings)
-	if err != nil {
-		t.Fatalf("Create first failed: %v", err)
-	}
-	files, err := service.commitFiles(first.Version.ID)
-	if err != nil {
-		t.Fatalf("commitFiles first failed: %v", err)
-	}
-	if _, ok := files[".nova/runs/run-1.jsonl"]; ok {
-		t.Fatalf("run ledger should not be committed: %v", sortedVersionFilePaths(files))
-	}
-	if _, err := os.Stat(filepath.Join(dir, ".nova", "runs", "run-1.jsonl")); err != nil {
-		t.Fatalf("run ledger should remain in workspace: %v", err)
-	}
-
-	writeFile(t, dir, ".nova/runs/run-2.jsonl", `{"type":"run_finished"}`)
-	status, err := service.Status(context.Background(), settings)
-	if err != nil {
-		t.Fatalf("Status failed: %v", err)
-	}
-	if !status.Clean {
-		t.Fatalf("run ledger changes should not dirty version status: %#v", status.Changes)
-	}
-	if _, err := service.Create("只有运行账本变化", VersionSourceManual, settings); !errors.Is(err, ErrVersionClean) {
-		t.Fatalf("Create should ignore run ledger-only changes, err=%v", err)
-	}
-}
-
-func TestGoGitVersionExcludesAndPreservesReviewJournals(t *testing.T) {
-	dir := t.TempDir()
-	service := newVersionTestService(t, dir)
-	settings := DefaultAutoSettings()
-	writeFile(t, dir, "chapters/ch0001.md", "第一版")
-	writeFile(t, dir, ".denova/changes/ledger.jsonl", `{"type":"change_applied"}`)
-	writeFile(t, dir, ".nova/changes/legacy.jsonl", `{"type":"comment_added"}`)
-	writeFile(t, dir, ".denova/reviews/ledger.jsonl", `{"type":"comments_upserted"}`)
-	writeFile(t, dir, ".nova/reviews/legacy.jsonl", `{"type":"comments_upserted"}`)
-
-	first, err := service.Create("初始版本", VersionSourceManual, settings)
-	if err != nil {
-		t.Fatalf("Create first failed: %v", err)
-	}
-	files, err := service.commitFiles(first.Version.ID)
-	if err != nil {
-		t.Fatalf("commitFiles first failed: %v", err)
-	}
-	for _, path := range []string{
-		".denova/changes/ledger.jsonl",
-		".nova/changes/legacy.jsonl",
-		".denova/reviews/ledger.jsonl",
-		".nova/reviews/legacy.jsonl",
-	} {
-		if _, ok := files[path]; ok {
-			t.Fatalf("review journal must not be committed: path=%s files=%v", path, sortedVersionFilePaths(files))
+	for _, p := range []string{"chapters/ch0002.md", ".nova/lore/items.json"} {
+		if _, err := os.Stat(filepath.Join(dir, filepath.FromSlash(p))); !os.IsNotExist(err) {
+			t.Fatalf("extra file survived restore: %s", p)
 		}
 	}
-
-	writeFile(t, dir, "chapters/ch0001.md", "第二版")
-	if _, err := service.Restore(first.Version.ID, settings); err != nil {
-		t.Fatalf("Restore failed: %v", err)
+	for _, p := range excluded {
+		if readFile(t, dir, p) != "keep-"+p {
+			t.Fatalf("excluded file lost across restore: %s", p)
+		}
 	}
-	if got := readFile(t, dir, ".denova/changes/ledger.jsonl"); got != `{"type":"change_applied"}` {
-		t.Fatalf("current change journal should survive restore: %q", got)
+	if clean := must(svc.Status(context.Background(), settings))(t); !clean.Clean || clean.Latest == nil || clean.Latest.ID != first.Version.ID {
+		t.Fatalf("not clean at restored head: %#v", clean)
 	}
-	if got := readFile(t, dir, ".nova/changes/legacy.jsonl"); got != `{"type":"comment_added"}` {
-		t.Fatalf("legacy change journal should survive restore: %q", got)
-	}
-	if got := readFile(t, dir, ".denova/reviews/ledger.jsonl"); got != `{"type":"comments_upserted"}` {
-		t.Fatalf("current document review journal should survive restore: %q", got)
-	}
-	if got := readFile(t, dir, ".nova/reviews/legacy.jsonl"); got != `{"type":"comments_upserted"}` {
-		t.Fatalf("legacy document review journal should survive restore: %q", got)
+	writeFile(t, dir, "chapters/ch0001.md", "third")
+	third := must(svc.Create("third", VersionSourceManual, settings))(t)
+	if hist := must(svc.History(10))(t); len(hist) != 4 || hist[0].ID != third.Version.ID || !slices.ContainsFunc(hist, func(e VersionEntry) bool { return e.Source == VersionSourceRollbackBackup }) {
+		t.Fatalf("history chain: %#v", hist)
 	}
 }
 
-func TestGoGitVersionExcludesInteractiveData(t *testing.T) {
-	dir := t.TempDir()
-	service := newVersionTestService(t, dir)
-	settings := DefaultAutoSettings()
-	writeFile(t, dir, "chapters/ch0001.md", "第一版")
-	writeFile(t, dir, ".nova/interactive/stories/story-1.json", `{"title":"测试故事"}`)
-	writeFile(t, dir, ".nova/interactive/memory/book.json", `{"structures":[]}`)
-
-	first, err := service.Create("初始版本", VersionSourceManual, settings)
-	if err != nil {
-		t.Fatalf("Create first failed: %v", err)
-	}
-	files, err := service.commitFiles(first.Version.ID)
-	if err != nil {
-		t.Fatalf("commitFiles first failed: %v", err)
-	}
-	if _, ok := files[".nova/interactive/stories/story-1.json"]; ok {
-		t.Fatalf("interactive data should not be committed: %v", sortedVersionFilePaths(files))
-	}
-	if _, err := os.Stat(filepath.Join(dir, ".nova", "interactive", "stories", "story-1.json")); err != nil {
-		t.Fatalf("interactive data should remain in workspace: %v", err)
-	}
-
-	writeFile(t, dir, "chapters/ch0001.md", "第二版")
-	if _, err := service.Create("第二版本", VersionSourceManual, settings); err != nil {
-		t.Fatalf("Create second failed: %v", err)
-	}
-
-	if _, err := service.Restore(first.Version.ID, settings); err != nil {
-		t.Fatalf("Restore failed: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(dir, ".nova", "interactive", "stories", "story-1.json")); err != nil {
-		t.Fatalf("interactive data should survive version restore: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(dir, ".nova", "interactive", "memory", "book.json")); err != nil {
-		t.Fatalf("legacy interactive data should survive version restore: %v", err)
-	}
-
-	writeFile(t, dir, ".nova/interactive/stories/story-2.json", `{"title":"新故事"}`)
-	status, err := service.Status(context.Background(), settings)
-	if err != nil {
-		t.Fatalf("Status failed: %v", err)
-	}
-	if !status.Clean {
-		t.Fatalf("interactive data changes should not dirty version status: %#v", status.Changes)
-	}
-}
-
-func TestGoGitVersionRestorePathsKeepsCurrentHead(t *testing.T) {
-	dir := t.TempDir()
-	service := newVersionTestService(t, dir)
-	settings := DefaultAutoSettings()
-	writeFile(t, dir, "chapters/ch0001.md", "第一版")
-	writeFile(t, dir, "setting/progress.md", "进度一")
-
-	first, err := service.Create("初始版本", VersionSourceManual, settings)
-	if err != nil {
-		t.Fatalf("Create first failed: %v", err)
-	}
-	writeFile(t, dir, "chapters/ch0001.md", "第二版")
-	writeFile(t, dir, "chapters/ch0002.md", "新增章节")
-	if err := os.Remove(filepath.Join(dir, "setting", "progress.md")); err != nil {
-		t.Fatal(err)
-	}
-	second, err := service.Create("第二版本", VersionSourceManual, settings)
-	if err != nil {
-		t.Fatalf("Create second failed: %v", err)
-	}
-
-	plan, err := service.RestorePlan(first.Version.ID, []string{"chapters/ch0001.md", "setting/progress.md", "chapters/ch0002.md"}, settings)
-	if err != nil {
-		t.Fatalf("RestorePlan paths failed: %v", err)
-	}
-	if plan.Scope != VersionRestoreScopePaths || plan.WillCreateBackup || len(plan.Changes) != 3 {
-		t.Fatalf("unexpected restore plan: %#v", plan)
-	}
-
-	result, err := service.RestoreWithPaths(first.Version.ID, []string{"chapters/ch0001.md", "setting/progress.md", "chapters/ch0002.md"}, settings)
-	if err != nil {
-		t.Fatalf("RestoreWithPaths failed: %v", err)
-	}
-	if result.Scope != VersionRestoreScopePaths || result.BackupVersion != nil || len(result.RestoredPaths) != 3 {
-		t.Fatalf("unexpected restore result: %#v", result)
-	}
-	if got := readFile(t, dir, "chapters/ch0001.md"); got != "第一版" {
-		t.Fatalf("restored modified file = %q", got)
-	}
-	if got := readFile(t, dir, "setting/progress.md"); got != "进度一" {
-		t.Fatalf("restored deleted file = %q", got)
-	}
-	if _, err := os.Stat(filepath.Join(dir, "chapters", "ch0002.md")); !os.IsNotExist(err) {
-		t.Fatalf("file missing in target should be removed, err=%v", err)
-	}
-
-	status, err := service.Status(context.Background(), settings)
-	if err != nil {
-		t.Fatalf("Status after path restore failed: %v", err)
-	}
-	if status.Latest == nil || status.Latest.ID != second.Version.ID {
-		t.Fatalf("path restore should not move current version: %#v", status.Latest)
-	}
-	assertChange(t, status.Changes, "chapters/ch0001.md", "modified")
-	assertChange(t, status.Changes, "setting/progress.md", "added")
-	assertChange(t, status.Changes, "chapters/ch0002.md", "deleted")
-
-	history, err := service.History(10)
-	if err != nil {
-		t.Fatalf("History failed: %v", err)
-	}
-	if len(history) != 2 {
-		t.Fatalf("path restore should not create a version, history=%#v", history)
-	}
-}
-
-func TestGoGitVersionRestoreRejectsExcludedPath(t *testing.T) {
-	dir := t.TempDir()
-	service := newVersionTestService(t, dir)
-	settings := DefaultAutoSettings()
-	writeFile(t, dir, "chapters/ch0001.md", "第一版")
-	first, err := service.Create("初始版本", VersionSourceManual, settings)
-	if err != nil {
-		t.Fatalf("Create first failed: %v", err)
-	}
-	if _, err := service.RestorePlan(first.Version.ID, []string{".denova/interactive/stories/story.json"}, settings); err == nil {
-		t.Fatalf("RestorePlan should reject excluded paths")
-	}
-}
-
-func TestGoGitVersionRestoreIgnoredLorePath(t *testing.T) {
-	dir := t.TempDir()
-	service := newVersionTestService(t, dir)
-	settings := DefaultAutoSettings()
-	writeFile(t, dir, ".gitignore", ".nova\n")
-	writeFile(t, dir, ".nova/lore/items.json", `["old"]`)
-	first, err := service.Create("初始资料库", VersionSourceManual, settings)
-	if err != nil {
-		t.Fatalf("Create first failed: %v", err)
-	}
-	writeFile(t, dir, ".nova/lore/items.json", `["new"]`)
-	second, err := service.Create("更新资料库", VersionSourceManual, settings)
-	if err != nil {
-		t.Fatalf("Create second failed: %v", err)
-	}
-
-	if _, err := service.RestoreWithPaths(first.Version.ID, []string{".nova/lore/items.json"}, settings); err != nil {
-		t.Fatalf("RestoreWithPaths lore failed: %v", err)
-	}
-	if got := readFile(t, dir, ".nova/lore/items.json"); got != `["old"]` {
-		t.Fatalf("restored lore = %q", got)
-	}
-	status, err := service.Status(context.Background(), settings)
-	if err != nil {
-		t.Fatalf("Status failed: %v", err)
-	}
-	if status.Latest == nil || status.Latest.ID != second.Version.ID {
-		t.Fatalf("lore path restore should not move current version: %#v", status.Latest)
-	}
-	assertChange(t, status.Changes, ".nova/lore/items.json", "modified")
-}
-
-func TestGoGitVersionRestorePublicLorePath(t *testing.T) {
-	dir := t.TempDir()
-	service := newVersionTestService(t, dir)
-	settings := DefaultAutoSettings()
+func TestSelectiveRestoreSafetySymlinkRollbackAndExcludedHistoricalDiff(t *testing.T) {
+	dir, settings := t.TempDir(), DefaultAutoSettings()
+	svc := newVersionTestService(t, dir)
 	const lorePath = "setting/lore/items.json"
-	oldCollection := `{"version":2,"items":[{"id":"hero","name":"林川","enabled":true}]}`
-	newCollection := `{"version":2,"items":[{"id":"hero","name":"林川·改","enabled":true}]}`
-	writeFile(t, dir, lorePath, oldCollection)
-	first, err := service.Create("初始公开资料库", VersionSourceManual, settings)
-	if err != nil {
-		t.Fatalf("Create first failed: %v", err)
-	}
-	writeFile(t, dir, lorePath, newCollection)
-	second, err := service.Create("更新公开资料库", VersionSourceManual, settings)
-	if err != nil {
-		t.Fatalf("Create second failed: %v", err)
-	}
-
-	if _, err := service.RestoreWithPaths(first.Version.ID, []string{lorePath}, settings); err != nil {
-		t.Fatalf("RestoreWithPaths public Lore failed: %v", err)
-	}
-	if got := readFile(t, dir, lorePath); got != oldCollection {
-		t.Fatalf("restored public Lore = %q", got)
-	}
-	status, err := service.Status(context.Background(), settings)
-	if err != nil {
-		t.Fatalf("Status failed: %v", err)
-	}
-	if status.Latest == nil || status.Latest.ID != second.Version.ID {
-		t.Fatalf("public Lore path restore should not move current version: %#v", status.Latest)
-	}
-	assertChange(t, status.Changes, lorePath, "modified")
-}
-
-func TestGoGitVersionRestorePathsRejectsSymlinkEscape(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("requires optional Windows symlink privileges")
-	}
-	dir := t.TempDir()
-	service := newVersionTestService(t, dir)
-	settings := DefaultAutoSettings()
+	writeFile(t, dir, ".gitignore", ".nova\n")
+	writeFile(t, dir, "a.md", "a1")
+	writeFile(t, dir, "zdir/b.md", "b1")
+	writeFile(t, dir, lorePath, `{"version":2,"items":[{"id":"hero","name":"old","enabled":true}]}`)
+	writeFile(t, dir, ".nova/lore/items.json", `["old"]`)
 	writeFile(t, dir, "linked/secret.md", "versioned")
-	version, err := service.Create("初始版本", VersionSourceManual, settings)
-	if err != nil {
-		t.Fatal(err)
+	v1 := must(svc.Create("v1", VersionSourceManual, settings))(t)
+	writeFile(t, dir, "a.md", "a2")
+	writeFile(t, dir, "extra.md", "extra")
+	writeFile(t, dir, lorePath, `{"version":2,"items":[{"id":"hero","name":"new","enabled":true}]}`)
+	writeFile(t, dir, ".nova/lore/items.json", `["new"]`)
+	v2 := must(svc.Create("v2", VersionSourceManual, settings))(t)
+
+	if _, err := svc.RestorePlan(v1.Version.ID, []string{".denova/interactive/stories/s.json"}, settings); err == nil {
+		t.Fatal("accepted excluded restore path")
 	}
-	if err := os.RemoveAll(filepath.Join(dir, "linked")); err != nil {
-		t.Fatal(err)
+	res := must(svc.RestoreWithPaths(v1.Version.ID, []string{"a.md", "extra.md", lorePath, ".nova/lore/items.json"}, settings))(t)
+	if res.Scope != VersionRestoreScopePaths || res.BackupVersion != nil || readFile(t, dir, "a.md") != "a1" || readFile(t, dir, ".nova/lore/items.json") != `["old"]` || !bytes.Contains([]byte(readFile(t, dir, lorePath)), []byte("old")) {
+		t.Fatalf("selective restore mismatch: %#v", res)
 	}
-	outside := t.TempDir()
-	outsideFile := filepath.Join(outside, "secret.md")
-	if err := os.WriteFile(outsideFile, []byte("outside"), 0o644); err != nil {
-		t.Fatal(err)
+	if _, err := os.Stat(filepath.Join(dir, "extra.md")); !os.IsNotExist(err) {
+		t.Fatal("extra.md not deleted")
 	}
-	if err := os.Symlink(outside, filepath.Join(dir, "linked")); err != nil {
-		t.Fatal(err)
+	if st := must(svc.Status(context.Background(), settings))(t); st.Latest == nil || st.Latest.ID != v2.Version.ID {
+		t.Fatalf("selective restore moved head: %#v", st)
 	}
 
-	if _, err := service.RestoreWithPaths(version.Version.ID, []string{"linked/secret.md"}, settings); err == nil {
-		t.Fatal("RestoreWithPaths should reject a target path that escapes through a symlink")
-	}
-	data, err := os.ReadFile(outsideFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(data) != "outside" {
-		t.Fatalf("outside file was modified by restore: %q", data)
-	}
-}
-
-func TestGoGitVersionRestorePathsRollsBackOnApplyFailure(t *testing.T) {
-	dir := t.TempDir()
-	service := newVersionTestService(t, dir)
-	settings := DefaultAutoSettings()
-	writeFile(t, dir, "a.md", "versioned-a")
-	writeFile(t, dir, "zdir/b.md", "versioned-b")
-	version, err := service.Create("初始版本", VersionSourceManual, settings)
-	if err != nil {
-		t.Fatal(err)
-	}
 	writeFile(t, dir, "a.md", "current-a")
-	if err := os.RemoveAll(filepath.Join(dir, "zdir")); err != nil {
+	_ = os.RemoveAll(filepath.Join(dir, "zdir"))
+	writeFile(t, dir, "zdir", "file-not-dir")
+	if _, err := svc.RestoreWithPaths(v1.Version.ID, []string{"a.md", "zdir/b.md"}, settings); err == nil || readFile(t, dir, "a.md") != "current-a" {
+		t.Fatal("failed selective restore did not roll back")
+	}
+	if runtime.GOOS != "windows" {
+		_ = os.RemoveAll(filepath.Join(dir, "linked"))
+		outside := t.TempDir()
+		outFile := filepath.Join(outside, "secret.md")
+		_ = os.WriteFile(outFile, []byte("outside"), 0o644)
+		_ = os.Symlink(outside, filepath.Join(dir, "linked"))
+		if _, err := svc.RestoreWithPaths(v1.Version.ID, []string{"linked/secret.md"}, settings); err == nil {
+			t.Fatal("allowed symlink escape")
+		}
+		if data, _ := os.ReadFile(outFile); string(data) != "outside" {
+			t.Fatal("outside file modified")
+		}
+	}
+
+	d2 := t.TempDir()
+	s2 := newVersionTestService(t, d2)
+	writeFile(t, d2, "chapter.md", "first")
+	c1 := must(s2.Create("first", VersionSourceManual, settings))(t)
+	repo := must(s2.openRepo(true))(t)
+	wt := must(repo.Worktree())(t)
+	for _, p := range []string{"session.jsonl.domain.lock", ".denova/runs/trace.json", "chapter.md", "Cargo.lock"} {
+		writeFile(t, d2, p, "second")
+		_, _ = wt.Add(p)
+	}
+	h := must(wt.Commit("hist", &git.CommitOptions{Author: &object.Signature{Name: "T", Email: "t@e", When: time.Now()}}))(t)
+	if diff := must(s2.Diff(h.String(), VersionDiffOptions{Comparison: VersionDiffComparisonParent}))(t); diff.BaseVersion.ID != c1.Version.ID || len(diff.Changes) != 2 {
+		t.Fatalf("filtered parent diff: %#v", diff)
+	}
+	if _, err := s2.Diff(h.String(), VersionDiffOptions{Path: ".denova/runs/trace.json", Comparison: VersionDiffComparisonParent}); err == nil {
+		t.Fatal("allowed explicit diff of excluded path")
+	}
+}
+
+func TestLoreMediaRetentionAndRemoteCoverRestore(t *testing.T) {
+	ws := t.TempDir()
+	svc, store := newVersionTestService(t, ws), lore.NewStore(ws)
+	defer svc.Close()
+	old := &lore.Image{ImagePath: "assets/lore/old--asset_old.png", MetaPath: "assets/lore/meta.json"}
+	_, _ = store.Create(lore.ItemInput{ID: "hero", Name: "Hero", Image: old})
+	writeFile(t, ws, old.ImagePath, "old-img")
+	writeFile(t, ws, old.MetaPath, `{"version":1,"files":{"old--asset_old.png":{"prompt":"old"}}}`)
+	v1 := must(svc.Create("v1", VersionSourceManual, DefaultAutoSettings()))(t)
+	asset := lore.Asset{ID: "asset_new", Path: "assets/lore/new--asset_new.wav", MIMEType: "audio/wav", Source: lore.AssetSource{Kind: "upload"}}
+	writeFile(t, ws, asset.Path, "new-audio")
+	_, _ = store.AttachAsset("hero", asset, lore.MaterialEntry{Description: "ambient"})
+	writeFile(t, ws, old.MetaPath, `{"version":1,"files":{"old--asset_old.png":{"prompt":"old"},"new--asset_new.wav":{"request":"new"}}}`)
+	writeFile(t, ws, "assets/game/story-one/new.png", "game")
+	writeFile(t, ws, assetstore.CoverPath, "cover")
+	writeFile(t, ws, "chapters/new.md", "ch")
+	must(svc.Create("v2", VersionSourceManual, DefaultAutoSettings()))(t)
+
+	if plan := must(svc.RestorePlan(v1.Version.ID, nil, DefaultAutoSettings()))(t); !slices.Contains(plan.RetainedMedia, asset.Path) {
+		t.Fatalf("retained media missing from plan: %+v", plan)
+	}
+	must(svc.Restore(v1.Version.ID, DefaultAutoSettings()))(t)
+	if readFile(t, ws, asset.Path) != "new-audio" || readFile(t, ws, "assets/game/story-one/new.png") != "game" {
+		t.Fatal("retained media lost")
+	}
+	if _, err := os.Stat(filepath.Join(ws, assetstore.CoverPath)); !os.IsNotExist(err) {
+		t.Fatal("mutable cover should not be retained")
+	}
+	if dec := must(assetstore.DecodeMetadata([]byte(readFile(t, ws, old.MetaPath))))(t); len(dec.Files) != 2 {
+		t.Fatalf("metadata merge lost entries: %+v", dec)
+	}
+	_ = os.Remove(filepath.Join(ws, old.ImagePath))
+	if selPlan := must(svc.RestorePlan(v1.Version.ID, []string{lore.ItemsRelativePath}, DefaultAutoSettings()))(t); !slices.Contains(selPlan.Paths, old.ImagePath) {
+		t.Fatalf("missing lore dependency in plan: %+v", selPlan)
+	}
+	if must(svc.RestoreWithPaths(v1.Version.ID, []string{lore.ItemsRelativePath}, DefaultAutoSettings()))(t); readFile(t, ws, old.ImagePath) != "old-img" {
+		t.Fatal("lore dependency restore failed")
+	}
+
+	ws2 := t.TempDir()
+	svc2, store2 := newVersionTestService(t, ws2), lore.NewStore(ws2)
+	_, _ = store2.Create(lore.ItemInput{ID: "hero", Name: "Hero"})
+	it := must(store2.RemoteMaterial(context.Background(), "hero", lore.MaterialMutation{Op: "remote", URL: "https://unreachable.invalid/old.png"}))(t)
+	id := it.ResolvedMaterials[0].ID
+	_, _ = store2.MutateMaterial("hero", lore.MaterialMutation{Op: "cover", AssetID: id})
+	f1 := must(svc2.Create("remote", VersionSourceManual, DefaultAutoSettings()))(t)
+	_, _ = store2.RemoteMaterial(context.Background(), "hero", lore.MaterialMutation{Op: "remote", AssetID: id, URL: "https://unreachable.invalid/new.png"})
+	if p := must(svc2.RestorePlan(f1.Version.ID, []string{lore.ItemsRelativePath}, DefaultAutoSettings()))(t); len(p.Paths) != 1 {
+		t.Fatalf("remote plan: %+v", p)
+	}
+	must(svc2.RestoreWithPaths(f1.Version.ID, []string{lore.ItemsRelativePath}, DefaultAutoSettings()))(t)
+	if restored := must(store2.ReadAny("hero"))(t); restored.Image.ImageURL != "https://unreachable.invalid/old.png" {
+		t.Fatalf("remote restore: %+v", restored)
+	}
+}
+
+func TestStatusLeasesStreamingHashCancellationAndExclusions(t *testing.T) {
+	ws := t.TempDir()
+	svc := newVersionTestService(t, ws)
+	story := "interactive/story/story-main.jsonl"
+	visible := []string{"Cargo.lock", story, "notes.jsonl.agent-not-a-lease.lock"}
+	for _, p := range visible {
+		writeFile(t, ws, p, "content")
+	}
+	for _, p := range []string{story + ".agent-c9c1a17cf6c77daa95e0933265745903.lock", story + ".domain.lock", story + ".mutation.lock"} {
+		writeFile(t, ws, p, "lease")
+		rel := must(localfs.AcquireLease(t.Context(), filepath.Join(ws, filepath.FromSlash(p))))(t)
+		t.Cleanup(func() { _ = rel() })
+	}
+	st := must(svc.Status(context.Background(), DefaultAutoSettings()))(t)
+	var got []string
+	for _, ch := range st.Changes {
+		got = append(got, ch.Path)
+	}
+	if !reflect.DeepEqual(got, visible) {
+		t.Fatalf("visible=%v want %v", got, visible)
+	}
+	must(svc.Create("init", VersionSourceManual, DefaultAutoSettings()))(t)
+
+	p := filepath.Join(ws, "Cargo.lock")
+	info, _ := os.Stat(p)
+	writeFile(t, ws, "Cargo.lock", "CHANGED")
+	_ = os.Chtimes(p, info.ModTime(), info.ModTime())
+	if runtime.GOOS != "windows" {
+		unreadable := filepath.Join(ws, "new.bin")
+		_ = os.WriteFile(unreadable, []byte("x"), 0o000)
+		t.Cleanup(func() { _ = os.Chmod(unreadable, 0o600) })
+	}
+	assertChange(t, must(svc.Status(context.Background(), DefaultAutoSettings()))(t).Changes, "Cargo.lock", "modified")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := svc.Status(ctx, DefaultAutoSettings()); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected canceled: %v", err)
+	}
+	data := bytes.Repeat([]byte("snap\x00中"), 100)
+	if h := must(hashVersionContent(context.Background(), bytes.NewReader(data), int64(len(data)), make([]byte, 32)))(t); h != plumbing.ComputeHash(plumbing.BlobObject, data) {
+		t.Fatalf("hash=%s", h)
+	}
+
+	ws2 := t.TempDir()
+	writeFile(t, ws2, "draft.md", "src")
+	_, _ = NewService(ws2, filepath.Join(ws2, ".git")).Create("src", VersionSourceManual, DefaultAutoSettings())
+	if st := must(newVersionTestService(t, ws2).Status(context.Background(), DefaultAutoSettings()))(t); st.HasVersions {
+		t.Fatalf("imported source git: %#v", st)
+	}
+
+	ws3 := t.TempDir()
+	writeFile(t, ws3, ".gitignore", "*.tmp\nignored-dir/\n")
+	for _, p := range []string{"keep.md", "skip.tmp", "ignored-dir/a.txt", "node_modules/pkg/index.js"} {
+		writeFile(t, ws3, p, "x\n")
+	}
+	_ = os.WriteFile(filepath.Join(ws3, "huge.bin"), bytes.Repeat([]byte("a"), MaxVersionFileBytes+1), 0o644)
+	seen := map[string]bool{}
+	for _, ch := range must(newVersionTestService(t, ws3).Status(context.Background(), VersionAutoSettings{}))(t).Changes {
+		seen[ch.Path] = true
+	}
+	if !seen["keep.md"] || !seen[".gitignore"] {
+		t.Fatalf("missing expected files: %#v", seen)
+	}
+	for _, ex := range []string{"skip.tmp", "ignored-dir/a.txt", "node_modules/pkg/index.js", "huge.bin"} {
+		if seen[ex] {
+			t.Fatalf("expected %q excluded", ex)
+		}
+	}
+}
+
+func TestTurnCheckpointsAndHistoryRetention(t *testing.T) {
+	ctx, ws := context.Background(), t.TempDir()
+	writeFile(t, ws, "chapters/ch01.md", "line 1\nline 2\n")
+	svc := newVersionTestService(t, ws)
+	created := must(svc.Create("initial", VersionSourceManual, VersionAutoSettings{}))(t)
+
+	noop := must(svc.BeginTurnCheckpoint(ctx, "run-noop", "sess-1"))(t)
+	if noop.BaseCommit != created.Version.ID {
+		t.Fatalf("clean baseline = %q, want %q", noop.BaseCommit, created.Version.ID)
+	}
+	if entry := must(svc.FinishTurnCheckpoint(ctx, noop, nil))(t); entry != nil {
+		t.Fatalf("expected nil entry for no-op turn, got %#v", entry)
+	}
+
+	handle := must(svc.BeginTurnCheckpoint(ctx, "run-edit", "sess-1"))(t)
+	writeFile(t, ws, "chapters/ch01.md", "line 1\nline 2 revised\nline 3\n")
+	writeFile(t, ws, "chapters/ch02.md", "new chapter\n")
+	entry := must(svc.FinishTurnCheckpoint(ctx, handle, []string{"chapters/ch01.md"}))(t)
+	if entry == nil || entry.Source != VersionSourceTurn || entry.RunID != "run-edit" || len(entry.Files) != 2 || len(entry.AgentTouchedPaths) != 1 || entry.AgentTouchedPaths[0] != "chapters/ch01.md" {
+		t.Fatalf("unexpected turn entry = %#v", entry)
+	}
+	rangeDiff := must(svc.Diff(entry.ID, VersionDiffOptions{Comparison: VersionDiffComparisonRange, BaseID: entry.BaseID, Paths: []string{"chapters/ch01.md"}}))(t)
+	if len(rangeDiff.Files) != 1 || rangeDiff.Files[0].Additions != 2 || rangeDiff.Files[0].Deletions != 1 {
+		t.Fatalf("unexpected range diff = %#v", rangeDiff)
+	}
+	if d := must(svc.DismissSnapshot("run-edit"))(t); !d.Dismissed {
+		t.Fatalf("dismiss = %#v", d)
+	}
+	writeFile(t, ws, "chapters/ch01.md", "dirty before undo\n")
+	undo := must(svc.UndoTurn("run-edit", nil, VersionAutoSettings{}))(t)
+	if undo.BackupVersion == nil || undo.BackupVersion.Source != VersionSourceRollbackBackup || readFile(t, ws, "chapters/ch01.md") != "line 1\nline 2\n" {
+		t.Fatalf("unexpected UndoTurn: %#v", undo)
+	}
+	if _, err := os.Stat(filepath.Join(ws, "chapters", "ch02.md")); !os.IsNotExist(err) {
+		t.Fatalf("added file not removed: %v", err)
+	}
+
+	// History retention preserves manual snapshot IDs without rewriting commits,
+	// protects recent objects inside the grace window, and prunes expired loose objects.
+	ws2, repoDir := t.TempDir(), filepath.Join(t.TempDir(), "repository")
+	svc2 := NewService(ws2, repoDir)
+	writeFile(t, ws2, "story.md", "manual-0\n")
+	manual := must(svc2.Create("keep manual", VersionSourceManual, VersionAutoSettings{Retention: 2}))(t)
+	writeFile(t, ws2, "story.md", "auto-1\n")
+	a1 := must(svc2.Create("auto-1", VersionSourceTimer, VersionAutoSettings{Retention: 2}))(t)
+	writeFile(t, ws2, "story.md", "auto-2\n")
+	must(svc2.Create("auto-2", VersionSourceTimer, VersionAutoSettings{Retention: 2}))(t)
+
+	// Dirty workspace restore of the oldest auto snapshot at the retention cap must succeed
+	// without deleting the restore target or returning a dead backup ID.
+	writeFile(t, ws2, "story.md", "dirty-before-restore\n")
+	restored := must(svc2.Restore(a1.Version.ID, VersionAutoSettings{Retention: 2}))(t)
+	if readFile(t, ws2, "story.md") != "auto-1\n" {
+		t.Fatalf("restore oldest auto failed: %q", readFile(t, ws2, "story.md"))
+	}
+	if restored.BackupVersion == nil || must(svc2.ReadFileAtVersion(restored.BackupVersion.ID, "story.md"))(t) == nil {
+		t.Fatalf("backup version missing or unreadable: %#v", restored.BackupVersion)
+	}
+
+	// Default grace window keeps freshly expired loose objects intact until aged out.
+	svc2.gcBatchThreshold, svc2.gcCooldown = 1, 0
+	for i := 3; i <= 6; i++ {
+		writeFile(t, ws2, "story.md", fmt.Sprintf("auto-content-unique-%d\n", i))
+		must(svc2.Create(fmt.Sprintf("auto-%d", i), VersionSourceTimer, VersionAutoSettings{Retention: 2}))(t)
+	}
+	hist2 := must(svc2.History(50))(t)
+	manualCount, autoCount := 0, 0
+	foundManual := false
+	for _, e := range hist2 {
+		if e.Source == VersionSourceManual {
+			manualCount++
+			if e.ID == manual.Version.ID {
+				foundManual = true
+			}
+		} else {
+			autoCount++
+		}
+	}
+	if manualCount != 1 || !foundManual || autoCount != 2 {
+		t.Fatalf("manual=%d foundOriginalID=%v auto=%d hist=%#v", manualCount, foundManual, autoCount, hist2)
+	}
+	// Parent diff across pruned auto snapshots falls back cleanly to the nearest surviving snapshot.
+	if pDiff := must(svc2.Diff(hist2[1].ID, VersionDiffOptions{Comparison: VersionDiffComparisonParent}))(t); pDiff.BaseVersion == nil || pDiff.BaseVersion.ID != manual.Version.ID {
+		t.Fatalf("expected parent diff against surviving manual snapshot %s, got %#v", manual.Version.ID, pDiff.BaseVersion)
+	}
+	countLoose := func() int {
+		n := 0
+		for _, d := range must(os.ReadDir(filepath.Join(repoDir, "objects")))(t) {
+			if d.IsDir() && len(d.Name()) == 2 {
+				n += len(must(os.ReadDir(filepath.Join(repoDir, "objects", d.Name())))(t))
+			}
+		}
+		return n
+	}
+	if freshLoose := countLoose(); freshLoose <= 12 {
+		t.Fatalf("expected grace window to keep fresh unreachable loose objects, got %d", freshLoose)
+	}
+	// Once past grace window, unreachable loose objects are reclaimed.
+	svc2.looseObjectGrace = 0
+	writeFile(t, ws2, "story.md", "auto-content-unique-7\n")
+	must(svc2.Create("auto-7", VersionSourceTimer, VersionAutoSettings{Retention: 2}))(t)
+	if loose := countLoose(); loose > 12 {
+		t.Fatalf("loose objects not pruned after grace window: %d", loose)
+	}
+
+	// Active dirty turn checkpoint must survive aggressive concurrent retention GC
+	// even when RunID is reassigned before FinishTurnCheckpoint.
+	writeFile(t, ws2, "story.md", "dirty-turn-base\n")
+	inFlight := must(svc2.BeginTurnCheckpoint(ctx, "task-pin-1", "sess-1"))(t)
+	inFlight.RunID = "op-reassigned-1"
+	for i := 8; i <= 10; i++ {
+		writeFile(t, ws2, "story.md", fmt.Sprintf("concurrent-auto-%d\n", i))
+		must(svc2.Create(fmt.Sprintf("concurrent-%d", i), VersionSourceTimer, VersionAutoSettings{Retention: 2}))(t)
+	}
+	writeFile(t, ws2, "story.md", "after-turn-edit\n")
+	finished := must(svc2.FinishTurnCheckpoint(ctx, inFlight, []string{"story.md"}))(t)
+	if finished == nil || finished.RunID != "op-reassigned-1" || finished.BaseID != inFlight.BaseCommit {
+		t.Fatalf("in-flight checkpoint lost during concurrent GC: %#v", finished)
+	}
+	repo2 := must(svc2.openRepo(false))(t)
+	if _, err := repo2.Reference(plumbing.ReferenceName(inFlightRefPrefix+"task-pin-1"), true); !errors.Is(err, plumbing.ErrReferenceNotFound) {
+		t.Fatalf("in-flight pin ref not released after finish: %v", err)
+	}
+
+	// CancelTurnCheckpoint releases the in-flight pin immediately.
+	writeFile(t, ws2, "story.md", "dirty-cancel-base\n")
+	canceled := must(svc2.BeginTurnCheckpoint(ctx, "task-cancel-1", "sess-1"))(t)
+	if err := svc2.CancelTurnCheckpoint(canceled); err != nil {
+		t.Fatalf("cancel turn checkpoint: %v", err)
+	}
+	if _, err := repo2.Reference(plumbing.ReferenceName(inFlightRefPrefix+"task-cancel-1"), true); !errors.Is(err, plumbing.ErrReferenceNotFound) {
+		t.Fatalf("in-flight pin ref not released after cancel: %v", err)
+	}
+}
+
+func TestLegacyLinearHistoryUpgradePreservesCommitsAndIDs(t *testing.T) {
+	ws, repoDir := t.TempDir(), filepath.Join(t.TempDir(), "repository")
+	svc := NewService(ws, repoDir)
+	svc.looseObjectGrace, svc.gcBatchThreshold, svc.gcCooldown = 0, 1, 0
+
+	// Build a v0.9.0-style linear history chain with only refs/denova/history and refs/denova/current.
+	repo := must(svc.openRepo(true))(t)
+	writeLegacy := func(content, msg, source string, parent []plumbing.Hash, when time.Time) plumbing.Hash {
+		writeFile(t, ws, "chapter.md", content)
+		snap := must(svc.scanWorkspace(context.Background(), repo.Storer))(t)
+		formatted := must(formatCommitMessage(msg, source, versionCommitMetadata{
+			Schema: versionCommitMetadataSchema, FileCount: len(snap.files), TotalBytes: snap.totalBytes, ChangedPaths: []string{"chapter.md"},
+		}))(t)
+		return must(writeSnapshotCommit(repo, snap, parent, formatted, when))(t)
+	}
+	t0 := time.Now().Add(-3 * time.Hour).UTC()
+	l1 := writeLegacy("legacy-auto-1", "legacy auto", VersionSourceTimer, nil, t0)
+	l2 := writeLegacy("legacy-manual-2", "legacy manual", VersionSourceManual, []plumbing.Hash{l1}, t0.Add(time.Minute))
+	l3 := writeLegacy("legacy-auto-3", "legacy auto 3", VersionSourceTimer, []plumbing.Hash{l2}, t0.Add(2*time.Minute))
+	for _, ref := range []plumbing.ReferenceName{versionHistoryReference, versionCurrentReference} {
+		if err := repo.Storer.SetReference(plumbing.NewHashReference(ref, l3)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Create new snapshots exceeding retention; legacy chain and SHA-1s must remain intact.
+	for i := 1; i <= 4; i++ {
+		writeFile(t, ws, "chapter.md", fmt.Sprintf("new-auto-%d", i))
+		must(svc.Create(fmt.Sprintf("new-auto-%d", i), VersionSourceTimer, VersionAutoSettings{Retention: 2}))(t)
+	}
+	hist := must(svc.History(20))(t)
+	ids := make([]string, 0, len(hist))
+	for _, e := range hist {
+		ids = append(ids, e.ID)
+	}
+	for _, want := range []string{l3.String(), l2.String(), l1.String()} {
+		if !slices.Contains(ids, want) {
+			t.Fatalf("legacy commit %s vanished after upgrade: %v", want, ids)
+		}
+	}
+	if len(hist) != 5 { // 2 retained new auto + 3 preserved legacy commits
+		t.Fatalf("unexpected history length %d: %#v", len(hist), hist)
+	}
+	if diff := must(svc.Diff(l2.String(), VersionDiffOptions{Comparison: VersionDiffComparisonParent}))(t); diff.BaseVersion == nil || diff.BaseVersion.ID != l1.String() {
+		t.Fatalf("legacy parent diff broken: %#v", diff.BaseVersion)
+	}
+	must(svc.Restore(l2.String(), VersionAutoSettings{Retention: 2}))(t)
+	if readFile(t, ws, "chapter.md") != "legacy-manual-2" {
+		t.Fatalf("restore legacy manual commit failed: %q", readFile(t, ws, "chapter.md"))
+	}
+}
+
+func TestWorkspaceRestorePreservesUnmanagedOversizedIgnoredAndSymlinks(t *testing.T) {
+	ws := t.TempDir()
+	// Place the version repository nested inside the workspace to also verify nestedExcludedRel preservation.
+	nestedRepo := filepath.Join(ws, ".denova-store", "versions", "repository")
+	svc := NewService(ws, nestedRepo)
+	defer svc.Close()
+	settings := DefaultAutoSettings()
+
+	writeFile(t, ws, ".gitignore", ".env\nignored-dir/\n.vscode/\n")
+	writeFile(t, ws, "chapters/ch01.md", "v1-chapter")
+	writeFile(t, ws, "setting/progress.md", "v1-progress")
+	v1 := must(svc.Create("v1", VersionSourceManual, settings))(t)
+
+	// Add unmanaged files that are explicitly excluded from version snapshots and pre-restore backups:
+	// 1) valid 16-64 MiB lore media, 2) >16 MiB interactive story JSONL, 3) .gitignore files/dirs,
+	// 4) defaultIgnoredDirs, 5) protected excluded dirs, 6) symlinks, 7) nested version repository.
+	oversizedMedia := filepath.Join(ws, "assets/lore/ambient-20mb.wav")
+	if err := os.MkdirAll(filepath.Dir(oversizedMedia), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	writeFile(t, dir, "zdir", "not-a-directory")
+	if err := os.WriteFile(oversizedMedia, bytes.Repeat([]byte("M"), MaxVersionFileBytes+1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	oversizedStory := filepath.Join(ws, "interactive/story/story-long.jsonl")
+	if err := os.MkdirAll(filepath.Dir(oversizedStory), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(oversizedStory, bytes.Repeat([]byte("S"), MaxVersionFileBytes+1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	unmanaged := map[string]string{
+		".env":                           "API_KEY=secret",
+		"ignored-dir/notes.txt":          "private-note",
+		".vscode/settings.json":          `{"editor.tabSize":2}`,
+		"node_modules/pkg/index.js":      "module.exports = 1",
+		".venv/bin/activate":             "# venv",
+		".denova/changes/ledger.jsonl":   `{"id":"c1"}`,
+		".denova/reviews/ledger.jsonl":   `{"id":"r1"}`,
+		".denova/interactive/state.json": `{"ok":true}`,
+		".denova/runs/run-1.jsonl":       `{"run":1}`,
+	}
+	for rel, content := range unmanaged {
+		writeFile(t, ws, rel, content)
+	}
+	var symlinkPath, symlinkTarget string
+	if runtime.GOOS != "windows" {
+		outside := t.TempDir()
+		symlinkTarget = filepath.Join(outside, "linked.txt")
+		if err := os.WriteFile(symlinkTarget, []byte("external-target"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		symlinkPath = filepath.Join(ws, "ref-link.txt")
+		if err := os.Symlink(symlinkTarget, symlinkPath); err != nil {
+			t.Fatal(err)
+		}
+	}
 
-	if _, err := service.RestoreWithPaths(version.Version.ID, []string{"a.md", "zdir/b.md"}, settings); err == nil {
-		t.Fatal("RestoreWithPaths should fail when a later target parent is not a directory")
+	// Mutate managed files and create a new managed subdirectory to verify managed cleanup works too.
+	writeFile(t, ws, "chapters/ch01.md", "v2-chapter")
+	writeFile(t, ws, "drafts/temp/extra.md", "remove-me")
+	must(svc.Create("v2", VersionSourceManual, settings))(t)
+	writeFile(t, ws, "chapters/ch01.md", "dirty-before-restore")
+
+	plan := must(svc.RestorePlan(v1.Version.ID, nil, settings))(t)
+	for _, ch := range plan.Changes {
+		if ch.Path == ".env" || ch.Path == "assets/lore/ambient-20mb.wav" || ch.Path == "interactive/story/story-long.jsonl" || ch.Path == "node_modules/pkg/index.js" {
+			t.Fatalf("unmanaged file leaked into restore plan: %+v", ch)
+		}
 	}
-	if got := readFile(t, dir, "a.md"); got != "current-a" {
-		t.Fatalf("failed restore left an earlier path partially restored: %q", got)
+
+	res := must(svc.Restore(v1.Version.ID, settings))(t)
+	if res.BackupVersion == nil {
+		t.Fatal("expected pre-restore backup for dirty workspace")
 	}
-	if got := readFile(t, dir, "zdir"); got != "not-a-directory" {
-		t.Fatalf("failed restore changed the blocking path: %q", got)
+	if readFile(t, ws, "chapters/ch01.md") != "v1-chapter" || readFile(t, ws, "setting/progress.md") != "v1-progress" {
+		t.Fatal("managed files were not restored")
+	}
+	if _, err := os.Stat(filepath.Join(ws, "drafts/temp/extra.md")); !os.IsNotExist(err) {
+		t.Fatal("managed extra file was not removed")
+	}
+	if _, err := os.Stat(filepath.Join(ws, "drafts")); !os.IsNotExist(err) {
+		t.Fatal("empty managed parent directory should have been pruned")
+	}
+	if info, err := os.Stat(oversizedMedia); err != nil || info.Size() != MaxVersionFileBytes+1 {
+		t.Fatalf("oversized lore media lost or altered: info=%v err=%v", info, err)
+	}
+	if info, err := os.Stat(oversizedStory); err != nil || info.Size() != MaxVersionFileBytes+1 {
+		t.Fatalf("oversized interactive story lost or altered: info=%v err=%v", info, err)
+	}
+	for rel, want := range unmanaged {
+		if got := readFile(t, ws, rel); got != want {
+			t.Fatalf("unmanaged file %s lost or corrupted: got %q want %q", rel, got, want)
+		}
+	}
+	if symlinkPath != "" {
+		if info, err := os.Lstat(symlinkPath); err != nil || info.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("workspace symlink lost across restore: info=%v err=%v", info, err)
+		}
+		if data, err := os.ReadFile(symlinkTarget); err != nil || string(data) != "external-target" {
+			t.Fatalf("symlink target altered: %q err=%v", string(data), err)
+		}
+	}
+	if _, err := os.Stat(nestedRepo); err != nil {
+		t.Fatalf("nested version repository damaged: %v", err)
+	}
+	if st := must(svc.Status(context.Background(), settings))(t); !st.Clean || st.Latest == nil || st.Latest.ID != v1.Version.ID {
+		t.Fatalf("workspace should be clean at v1 after restore: %+v", st)
 	}
 }
 
-func TestProjectRepositoryMigratesReleasedHistoryAndSurvivesRelink(t *testing.T) {
-	workspaceA := t.TempDir()
-	writeFile(t, workspaceA, "chapters/ch0001.md", "released content")
-	legacyRepository := filepath.Join(workspaceA, ".git")
-	legacy := NewService(workspaceA, legacyRepository)
-	first, err := legacy.Create("released version", VersionSourceManual, DefaultAutoSettings())
-	if err != nil {
-		t.Fatalf("create released workspace-local version: %v", err)
-	}
-	legacy.Close()
+func TestWorkspaceRestoreAtomicRollbackAndFileDirReplacement(t *testing.T) {
+	settings := DefaultAutoSettings()
 
-	stateRepository := filepath.Join(t.TempDir(), "stores", "versions", "repository")
-	migrated, err := MigrateLegacyRepository(workspaceA, stateRepository)
-	if err != nil || !migrated {
-		t.Fatalf("migrate released version repository: migrated=%v err=%v", migrated, err)
-	}
-	if _, err := os.Stat(legacyRepository); err != nil {
-		t.Fatalf("released repository must remain as rollback source: %v", err)
-	}
+	t.Run("managed file and directory type replacement succeeds both ways", func(t *testing.T) {
+		ws := t.TempDir()
+		svc := newVersionTestService(t, ws)
+		defer svc.Close()
 
-	workspaceB := t.TempDir()
-	writeFile(t, workspaceB, "chapters/ch0001.md", "relinked content")
-	relinked := NewService(workspaceB, stateRepository)
-	history, err := relinked.History(10)
-	if err != nil || len(history) != 1 || history[0].ID != first.Version.ID {
-		t.Fatalf("relinked Project history=%#v err=%v", history, err)
+		writeFile(t, ws, "slot/item.md", "dir-v1")
+		writeFile(t, ws, "other.md", "other-v1")
+		vDir := must(svc.Create("v-dir", VersionSourceManual, settings))(t)
+
+		_ = os.RemoveAll(filepath.Join(ws, "slot"))
+		writeFile(t, ws, "slot", "file-v2")
+		writeFile(t, ws, "other.md", "other-v2")
+		vFile := must(svc.Create("v-file", VersionSourceManual, settings))(t)
+
+		must(svc.Restore(vDir.Version.ID, settings))(t)
+		if readFile(t, ws, "slot/item.md") != "dir-v1" || readFile(t, ws, "other.md") != "other-v1" {
+			t.Fatal("file -> dir restore failed")
+		}
+		must(svc.Restore(vFile.Version.ID, settings))(t)
+		if readFile(t, ws, "slot") != "file-v2" || readFile(t, ws, "other.md") != "other-v2" {
+			t.Fatal("dir -> file restore failed")
+		}
+	})
+
+	t.Run("mid-restore obstacle rolls back prior deletions and writes while preserving ignored files", func(t *testing.T) {
+		ws := t.TempDir()
+		svc := newVersionTestService(t, ws)
+		defer svc.Close()
+
+		writeFile(t, ws, ".gitignore", "*.secret\n")
+		writeFile(t, ws, "a.md", "a-v1")
+		writeFile(t, ws, "slot", "slot-file-v1")
+		v1 := must(svc.Create("v1", VersionSourceManual, settings))(t)
+
+		// Replace regular file `slot` with a directory holding both a managed file and an ignored file.
+		_ = os.Remove(filepath.Join(ws, "slot"))
+		writeFile(t, ws, "a.md", "a-v2")
+		writeFile(t, ws, "slot/managed.md", "managed-v2")
+		writeFile(t, ws, "slot/keep.secret", "do-not-delete")
+		v2 := must(svc.Create("v2", VersionSourceManual, settings))(t)
+
+		// Restoring v1 deletes slot/managed.md, leaves slot/ non-empty because of keep.secret,
+		// then fails replacing directory slot with regular file slot — rolling back both a.md and slot/managed.md.
+		if _, err := svc.Restore(v1.Version.ID, settings); err == nil {
+			t.Fatal("expected restore failure when unmanaged file occupies target directory")
+		}
+		if readFile(t, ws, "a.md") != "a-v2" {
+			t.Fatalf("a.md was not rolled back: %q", readFile(t, ws, "a.md"))
+		}
+		if readFile(t, ws, "slot/managed.md") != "managed-v2" {
+			t.Fatalf("slot/managed.md was not rolled back: %q", readFile(t, ws, "slot/managed.md"))
+		}
+		if readFile(t, ws, "slot/keep.secret") != "do-not-delete" {
+			t.Fatalf("ignored file inside obstacle dir lost: %q", readFile(t, ws, "slot/keep.secret"))
+		}
+		if st := must(svc.Status(context.Background(), settings))(t); st.Latest == nil || st.Latest.ID != v2.Version.ID {
+			t.Fatalf("current ref moved despite failed restore: %+v", st)
+		}
+	})
+}
+
+func TestWorkspaceRestoreOverwritesNowOversizedTrackedFileWithWarning(t *testing.T) {
+	ws := t.TempDir()
+	svc := newVersionTestService(t, ws)
+	defer svc.Close()
+	settings := DefaultAutoSettings()
+
+	writeFile(t, ws, "data.bin", "small-v1")
+	v1 := must(svc.Create("v1", VersionSourceManual, settings))(t)
+
+	// Grow the previously tracked path beyond MaxVersionFileBytes so scanWorkspace skips it.
+	if err := os.WriteFile(filepath.Join(ws, "data.bin"), bytes.Repeat([]byte("X"), MaxVersionFileBytes+1), 0o644); err != nil {
+		t.Fatal(err)
 	}
-	second, err := relinked.Create("version after relink", VersionSourceManual, DefaultAutoSettings())
-	if err != nil || second.Version == nil {
-		t.Fatalf("create version after relink: result=%#v err=%v", second, err)
+	plan := must(svc.RestorePlan(v1.Version.ID, nil, settings))(t)
+	if len(plan.Changes) != 1 || plan.Changes[0].Path != "data.bin" || plan.Changes[0].Status != "modified" || plan.Changes[0].MissingInWorkspace {
+		t.Fatalf("unexpected restore plan for oversized tracked path: %+v", plan.Changes)
 	}
-	history, err = relinked.History(10)
-	if err != nil || len(history) != 2 {
-		t.Fatalf("Project history after relink=%#v err=%v", history, err)
+	if len(plan.Warnings) == 0 {
+		t.Fatalf("expected overwrite warning for unmanaged/oversized path: %+v", plan)
 	}
-	if _, err := os.Stat(filepath.Join(workspaceB, ".git")); !os.IsNotExist(err) {
-		t.Fatalf("relinked content directory must not receive a .git repository, err=%v", err)
+	must(svc.Restore(v1.Version.ID, settings))(t)
+	if readFile(t, ws, "data.bin") != "small-v1" {
+		t.Fatalf("expected data.bin restored to v1, got %d bytes", len(readFile(t, ws, "data.bin")))
 	}
 }
 
-func newVersionTestService(t *testing.T, workspace string) *Service {
+func newVersionTestService(t *testing.T, ws string) *Service {
 	t.Helper()
-	return NewService(workspace, filepath.Join(t.TempDir(), "repository"))
+	return NewService(ws, filepath.Join(t.TempDir(), "repository"))
 }
 
 func writeFile(t *testing.T, root, rel, content string) {
 	t.Helper()
-	path := filepath.Join(root, filepath.FromSlash(rel))
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	p := filepath.Join(root, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
 		t.Fatal(err)
 	}
 }
 
 func readFile(t *testing.T, root, rel string) string {
 	t.Helper()
-	data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	return string(data)
+	return string(must(os.ReadFile(filepath.Join(root, filepath.FromSlash(rel))))(t))
 }
 
-func assertChange(t *testing.T, changes []VersionChange, path, status string) {
+func assertChange(t *testing.T, changes []VersionChange, p, status string) {
 	t.Helper()
-	for _, change := range changes {
-		if change.Path == path && change.Status == status {
+	if !slices.ContainsFunc(changes, func(c VersionChange) bool { return c.Path == p && c.Status == status }) {
+		t.Fatalf("missing change %s %s in %#v", p, status, changes)
+	}
+}
+
+func assertVersionFileDiff(t *testing.T, files []VersionFileDiff, p, orig, mod string, missOrig, missMod bool) {
+	t.Helper()
+	for _, f := range files {
+		if f.Path == p {
+			if !f.Text || f.Original != orig || f.Modified != mod || f.MissingInOriginal != missOrig || f.MissingInModified != missMod {
+				t.Fatalf("diff mismatch for %s: %#v", p, f)
+			}
 			return
 		}
 	}
-	t.Fatalf("missing change %s %s in %#v", path, status, changes)
-}
-
-func sortedVersionFilePaths(files map[string]versionFileData) []string {
-	paths := make([]string, 0, len(files))
-	for path := range files {
-		paths = append(paths, path)
-	}
-	sort.Strings(paths)
-	return paths
-}
-
-func historyContains(items []VersionEntry, id string) bool {
-	for _, item := range items {
-		if item.ID == id {
-			return true
-		}
-	}
-	return false
-}
-
-func historyContainsSource(items []VersionEntry, source string) bool {
-	for _, item := range items {
-		if item.Source == source {
-			return true
-		}
-	}
-	return false
+	t.Fatalf("missing diff for %s", p)
 }

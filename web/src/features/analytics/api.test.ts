@@ -1,18 +1,16 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { requestJSON } from '@/lib/api-client'
-import { reportClientError } from './api'
 import { recordRuntimeLog } from '@/lib/runtimeLog'
+import { reportClientError } from './api'
 
 vi.mock('@/lib/api-client', () => ({ requestJSON: vi.fn() }))
 
 describe('runtime telemetry content boundary', () => {
   afterEach(() => vi.restoreAllMocks())
   beforeEach(() => {
-    vi.clearAllMocks()
-    vi.mocked(requestJSON).mockResolvedValue({})
-    vi.spyOn(console, 'error').mockImplementation(() => {})
-    localStorage.clear()
+    vi.clearAllMocks(); vi.mocked(requestJSON).mockResolvedValue({})
+    vi.spyOn(console, 'error').mockImplementation(() => {}); localStorage.clear()
   })
 
   it('keeps private exception diagnostics in local logs and reports only a fixed kind', async () => {
@@ -23,8 +21,7 @@ describe('runtime telemetry content boundary', () => {
       body: '{"error_code":"react_error"}', suppressBackendUnavailableToast: true,
     })
     const payload = JSON.stringify(vi.mocked(requestJSON).mock.calls)
-    expect(payload).not.toContain('private')
-    expect(payload).not.toContain('secret-key')
+    expect(payload).not.toMatch(/private|secret-key/)
     expect(localStorage.getItem('nova.runtime.logs')).toContain('private manuscript')
   })
 

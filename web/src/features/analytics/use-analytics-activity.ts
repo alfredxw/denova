@@ -1,31 +1,27 @@
 import { useEffect } from 'react'
-import { useWorkspaceStore } from '@/stores/workspace-store'
 import { useInteractiveStore } from '@/features/interactive/stores/interactive-store'
+import { useWorkspaceStore } from '@/stores/workspace-store'
 import { ANALYTICS_PREFERENCES_CHANGED, fetchAnalyticsPreferences, recordActivity, type AnalyticsFeature, type AnalyticsPreferences } from './api'
 
-const routeFeatures: Readonly<Record<string, AnalyticsFeature>> = {
+const ROUTE_FEATURES: Readonly<Record<string, AnalyticsFeature>> = {
   ide: 'writing', interactive: 'game', agentchat: 'chat', lore: 'library',
   versions: 'versions', automations: 'automation', books: 'projects', market: 'resources',
 }
 
 /** Focused reading is a category-only milestone, not an input-event recorder. */
 export function useAnalyticsActivity(blocked: boolean, hasWritingContent: boolean) {
-  const mode = useWorkspaceStore(state => state.mode)
-  const hasGameContent = useInteractiveStore(state => (state.snapshot?.turns.length ?? 0) > 0)
+  const mode = useWorkspaceStore(s => s.mode)
+  const hasGameContent = useInteractiveStore(s => (s.snapshot?.turns.length ?? 0) > 0)
+
   useEffect(() => {
-    const feature = routeFeatures[mode]
+    const feature = ROUTE_FEATURES[mode]
     if (!feature || blocked || (mode === 'ide' && !hasWritingContent) || (mode === 'interactive' && !hasGameContent)) return
-    let active = true
-    let enabled = false
+    let active = true, enabled = false, recorded = false, remaining = 30_000, started = 0
     let timer: ReturnType<typeof setTimeout> | undefined
-    let remaining = 30_000
-    let started = 0
-    let recorded = false
     const pause = () => {
-      if (timer !== undefined) {
-        clearTimeout(timer); timer = undefined
-        remaining = Math.max(0, remaining - (performance.now() - started))
-      }
+      if (timer === undefined) return
+      clearTimeout(timer); timer = undefined
+      remaining = Math.max(0, remaining - (performance.now() - started))
     }
     const resume = () => {
       pause()
@@ -36,28 +32,18 @@ export function useAnalyticsActivity(blocked: boolean, hasWritingContent: boolea
         void recordActivity(feature).catch(cause => console.warn('[analytics] Failed to record a reading milestone', cause))
       }, remaining)
     }
-    const apply = (preferences: AnalyticsPreferences) => {
-      enabled = preferences.available && preferences.enabled && preferences.notice_seen
-      if (!enabled) {
-        pause()
-        remaining = 30_000
-        recorded = false
-      }
+    const apply = (prefs: AnalyticsPreferences) => {
+      enabled = prefs.available && prefs.enabled && prefs.notice_seen
+      if (!enabled) { pause(); remaining = 30_000; recorded = false }
       resume()
     }
-    void fetchAnalyticsPreferences().then(value => { if (active) apply(value) })
-      .catch(cause => console.warn('[analytics] Failed to load activity preferences', cause))
-    const onChange = (event: Event) => apply((event as CustomEvent<AnalyticsPreferences>).detail)
-    window.addEventListener(ANALYTICS_PREFERENCES_CHANGED, onChange)
-    document.addEventListener('visibilitychange', resume)
-    window.addEventListener('focus', resume)
-    window.addEventListener('blur', pause)
-    return () => {
-      active = false; pause()
-      window.removeEventListener(ANALYTICS_PREFERENCES_CHANGED, onChange)
-      document.removeEventListener('visibilitychange', resume)
-      window.removeEventListener('focus', resume)
-      window.removeEventListener('blur', pause)
-    }
+    const onChange = (e: Event) => apply((e as CustomEvent<AnalyticsPreferences>).detail)
+    void fetchAnalyticsPreferences().then(v => { if (active) apply(v) }).catch(cause => console.warn('[analytics] Failed to load activity preferences', cause))
+    const listeners: Array<[EventTarget, string, EventListener]> = [
+      [window, ANALYTICS_PREFERENCES_CHANGED, onChange], [document, 'visibilitychange', resume],
+      [window, 'focus', resume], [window, 'blur', pause],
+    ]
+    listeners.forEach(([t, ev, fn]) => t.addEventListener(ev, fn))
+    return () => { active = false; pause(); listeners.forEach(([t, ev, fn]) => t.removeEventListener(ev, fn)) }
   }, [mode, blocked, hasWritingContent, hasGameContent])
 }

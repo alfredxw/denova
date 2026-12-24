@@ -1,5 +1,4 @@
 // Package plan owns the model-to-display protocol for a reviewable final plan.
-// Interactive clarification is handled by the ordinary durable Ask tool.
 package plan
 
 import (
@@ -12,75 +11,49 @@ const (
 	proposalOpenTag  = "<proposed_plan>"
 	proposalCloseTag = "</proposed_plan>"
 	proposalEvent    = "proposed_plan"
+	ToolEventID      = "plan_protocol_tool"
 )
 
-// ToolEventID is the stable display identity shared by protocol tool calls.
-const ToolEventID = "plan_protocol_tool"
-
-// Event is the bounded plan-card event emitted by Parser. The chat transport
-// adapts it to its general event envelope at the package seam.
 type Event struct {
 	Type string
 	Data map[string]any
 }
 
-// Metadata identifies the run source of a plan event.
 type Metadata struct {
-	AgentKind         string
-	RunID             string
-	AgentName         string
-	RootAgentName     string
-	RunPath           []string
-	SubAgent          bool
-	SubAgentSessionID string
-	SubAgentType      string
+	AgentKind, RunID, AgentName, RootAgentName string
+	RunPath                                    []string
+	SubAgent                                   bool
+	SubAgentSessionID, SubAgentType            string
 }
 
 func (m Metadata) appendTo(data map[string]any) map[string]any {
 	if data == nil {
 		data = map[string]any{}
 	}
-	if m.AgentName != "" {
-		data["agent_name"] = m.AgentName
-	}
-	if m.AgentKind != "" {
-		data["agent_kind"] = m.AgentKind
-	}
-	if m.RunID != "" {
-		data["run_id"] = m.RunID
-	}
-	if m.RootAgentName != "" {
-		data["root_agent_name"] = m.RootAgentName
+	for k, v := range map[string]string{
+		"agent_name": m.AgentName, "agent_kind": m.AgentKind, "run_id": m.RunID,
+		"root_agent_name": m.RootAgentName, "subagent_session_id": m.SubAgentSessionID, "subagent_type": m.SubAgentType,
+	} {
+		if v != "" {
+			data[k] = v
+		}
 	}
 	if len(m.RunPath) > 0 {
 		data["run_path"] = append([]string(nil), m.RunPath...)
-	}
-	if m.SubAgentSessionID != "" {
-		data["subagent_session_id"] = m.SubAgentSessionID
-	}
-	if m.SubAgentType != "" {
-		data["subagent_type"] = m.SubAgentType
 	}
 	data["subagent"] = m.SubAgent
 	return data
 }
 
-// Parser incrementally removes proposed-plan blocks from assistant text and
-// emits them as structured display events.
 type Parser struct {
-	emit func(Event)
-	meta Metadata
-
-	buffer      strings.Builder
-	inProposal  bool
-	blockID     string
-	blockSeq    int
-	blockBuffer strings.Builder
-
-	successfulBlocks int
+	emit                       func(Event)
+	meta                       Metadata
+	buffer, blockBuffer        strings.Builder
+	inProposal                 bool
+	blockID                    string
+	blockSeq, successfulBlocks int
 }
 
-// NewParser creates a streaming proposed-plan parser.
 func NewParser(meta Metadata, emit func(Event)) *Parser {
 	if emit == nil {
 		emit = func(Event) {}
@@ -103,10 +76,7 @@ func (p *Parser) Flush() string {
 	return p.drain(true)
 }
 
-func (p *Parser) HasSuccessfulBlock() bool {
-	return p != nil && p.successfulBlocks > 0
-}
-
+func (p *Parser) HasSuccessfulBlock() bool { return p != nil && p.successfulBlocks > 0 }
 func (p *Parser) NoteSuccessfulBlock() {
 	if p != nil {
 		p.successfulBlocks++
@@ -116,72 +86,56 @@ func (p *Parser) NoteSuccessfulBlock() {
 func (p *Parser) drain(flush bool) string {
 	var visible strings.Builder
 	for {
-		buffer := p.buffer.String()
-		if buffer == "" {
+		buf := p.buffer.String()
+		if buf == "" {
 			if flush && p.inProposal {
 				p.emitPlanBlock("error", "")
-				visible.WriteString(proposalOpenTag)
-				visible.WriteString(p.blockBuffer.String())
+				visible.WriteString(proposalOpenTag + p.blockBuffer.String())
 				p.resetBlock()
 			}
 			return visible.String()
 		}
-
+		tag, dst := proposalOpenTag, &visible
 		if p.inProposal {
-			if idx := strings.Index(buffer, proposalCloseTag); idx >= 0 {
-				p.blockBuffer.WriteString(buffer[:idx])
-				p.buffer.Reset()
-				p.buffer.WriteString(buffer[idx+len(proposalCloseTag):])
-				p.emitPlanBlock("success", normalizeBlockDisplay(p.blockBuffer.String()))
-				p.resetBlock()
-				continue
-			}
-			if flush {
-				p.emitPlanBlock("error", "")
-				visible.WriteString(proposalOpenTag)
-				visible.WriteString(p.blockBuffer.String())
-				visible.WriteString(buffer)
-				p.buffer.Reset()
-				p.resetBlock()
-				return visible.String()
-			}
-			retain := longestTagPrefixSuffix(buffer, proposalCloseTag)
-			if len(buffer) > retain {
-				p.blockBuffer.WriteString(buffer[:len(buffer)-retain])
-				p.buffer.Reset()
-				p.buffer.WriteString(buffer[len(buffer)-retain:])
-			}
-			return visible.String()
+			tag, dst = proposalCloseTag, &p.blockBuffer
 		}
-
-		if idx := strings.Index(buffer, proposalOpenTag); idx >= 0 {
-			visible.WriteString(buffer[:idx])
+		if idx := strings.Index(buf, tag); idx >= 0 {
+			dst.WriteString(buf[:idx])
 			p.buffer.Reset()
-			p.buffer.WriteString(buffer[idx+len(proposalOpenTag):])
-			p.inProposal = true
-			p.blockSeq++
-			p.blockID = fmt.Sprintf("%s-%d", proposalEvent, p.blockSeq)
-			p.emitPlanBlock("running", "")
+			p.buffer.WriteString(buf[idx+len(tag):])
+			if p.inProposal {
+				p.emitPlanBlock("success", strings.TrimSpace(p.blockBuffer.String()))
+				p.resetBlock()
+			} else {
+				p.inProposal, p.blockSeq = true, p.blockSeq+1
+				p.blockID = fmt.Sprintf("%s-%d", proposalEvent, p.blockSeq)
+				p.emitPlanBlock("running", "")
+			}
 			continue
 		}
 		if flush {
-			visible.WriteString(buffer)
+			if p.inProposal {
+				p.emitPlanBlock("error", "")
+				visible.WriteString(proposalOpenTag + p.blockBuffer.String() + buf)
+				p.resetBlock()
+			} else {
+				visible.WriteString(buf)
+			}
 			p.buffer.Reset()
 			return visible.String()
 		}
-		retain := longestTagPrefixSuffix(buffer, proposalOpenTag)
-		if len(buffer) > retain {
-			visible.WriteString(buffer[:len(buffer)-retain])
+		retain := longestTagPrefixSuffix(buf, tag)
+		if len(buf) > retain {
+			dst.WriteString(buf[:len(buf)-retain])
 			p.buffer.Reset()
-			p.buffer.WriteString(buffer[len(buffer)-retain:])
+			p.buffer.WriteString(buf[len(buf)-retain:])
 		}
 		return visible.String()
 	}
 }
 
 func (p *Parser) resetBlock() {
-	p.inProposal = false
-	p.blockID = ""
+	p.inProposal, p.blockID = false, ""
 	p.blockBuffer.Reset()
 }
 
@@ -200,68 +154,45 @@ func (p *Parser) emitPlanBlock(status, content string) {
 }
 
 func longestTagPrefixSuffix(content, tag string) int {
-	limit := len(tag) - 1
-	if len(content) < limit {
-		limit = len(content)
-	}
-	for length := limit; length > 0; length-- {
-		if strings.HasSuffix(content, tag[:length]) {
-			return length
+	for n := min(len(tag)-1, len(content)); n > 0; n-- {
+		if strings.HasSuffix(content, tag[:n]) {
+			return n
 		}
 	}
 	return 0
 }
 
-func normalizeBlockDisplay(content string) string {
-	return strings.TrimSpace(content)
-}
+func IsToolName(name string) bool { return strings.TrimSpace(name) == proposalEvent }
 
-// IsToolName reports whether a tool call belongs to the final-plan display
-// protocol. Plan questions deliberately use the ordinary Ask tool instead.
-func IsToolName(name string) bool {
-	return strings.TrimSpace(name) == proposalEvent
-}
-
-// EmitToolRunning publishes the running state for a proposed-plan tool call.
 func EmitToolRunning(name string, meta Metadata, emit func(Event)) bool {
 	if emit == nil || !IsToolName(name) {
 		return false
 	}
-	emit(Event{Type: proposalEvent, Data: meta.appendTo(map[string]any{
-		"id": ToolEventID, "status": "running",
-	})})
+	emit(Event{Type: proposalEvent, Data: meta.appendTo(map[string]any{"id": ToolEventID, "status": "running"})})
 	return true
 }
 
-// EmitToolCall projects a proposed-plan protocol tool call into a completed
-// plan card. The tool form remains accepted for provider compatibility even
-// though the canonical prompt asks for a tagged assistant block.
 func EmitToolCall(name, args string, meta Metadata, emit func(Event)) (bool, bool) {
 	if emit == nil || !IsToolName(name) {
 		return false, false
 	}
-	content := normalizeBlockDisplay(extractProposedPlanToolContent(strings.TrimSpace(args)))
+	content := strings.TrimSpace(extractProposedPlanToolContent(strings.TrimSpace(args)))
 	if content == "" {
 		EmitToolRunning(name, meta, emit)
 		return true, false
 	}
-	emit(Event{Type: proposalEvent, Data: meta.appendTo(map[string]any{
-		"id": ToolEventID, "status": "success", "content": content,
-	})})
+	emit(Event{Type: proposalEvent, Data: meta.appendTo(map[string]any{"id": ToolEventID, "status": "success", "content": content})})
 	return true, true
 }
 
 func extractProposedPlanToolContent(args string) string {
-	if args == "" {
-		return ""
-	}
 	var payload map[string]any
-	if err := json.Unmarshal([]byte(args), &payload); err != nil {
+	if args == "" || json.Unmarshal([]byte(args), &payload) != nil {
 		return args
 	}
-	for _, key := range []string{"content", "plan", "markdown", "proposal", "summary"} {
-		if value, ok := payload[key].(string); ok && strings.TrimSpace(value) != "" {
-			return strings.TrimSpace(value)
+	for _, k := range []string{"content", "plan", "markdown", "proposal", "summary"} {
+		if v, ok := payload[k].(string); ok && strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
 		}
 	}
 	return args

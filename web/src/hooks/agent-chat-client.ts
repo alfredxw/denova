@@ -1,30 +1,14 @@
-import type { AgentPageContext } from '@/lib/api-client/types'
+import type { AgentChatTransportOptions } from '@/lib/agent-ui'
 import {
-  createAgentCommandID,
-  type ActiveChatTask,
-  type AgentAskAnswer,
-  type AgentAskResolution,
-  type AgentCommandDelivery,
-  type AgentCommandReceipt,
-  type AgentQueuedCommandAction,
-  type AgentRuntimeRecoveryAction,
-  type AgentRuntimeRecoveryReceipt,
-  type ContextAnalysis,
-  type IDEContext,
-  type SessionMessagesPage,
-  type SessionSummary,
-  type TextSelection,
+  createAgentCommandID, type ActiveChatTask, type AgentAskAnswer, type AgentAskResolution, type AgentCommandDelivery,
+  type AgentCommandReceipt, type AgentQueuedCommandAction, type AgentRuntimeRecoveryAction, type AgentRuntimeRecoveryReceipt,
+  type ContextAnalysis, type IDEContext, type SessionMessagesPage, type SessionSummary, type TextSelection,
 } from '@/lib/api'
 import { jsonHeaders, requestJSON } from '@/lib/api-client/client'
 import { projectAPIPath } from '@/lib/api-client/project-scope'
-import type { AgentChatTransportOptions } from '@/lib/agent-ui'
+import type { AgentPageContext } from '@/lib/api-client/types'
+import { normalizeIDEContext } from './agent-chat-state'
 
-/**
- * API boundary consumed by one `useAgentChat` instance.
- *
- * Every Writing and AgentChat conversation binds an immutable project/session
- * client so multiple conversations stream independently.
- */
 export interface AgentChatClient {
   transportOptions?: AgentChatTransportOptions
   fixedSessionId?: string
@@ -32,36 +16,10 @@ export interface AgentChatClient {
   getMessagesPage: (sessionId?: string, options?: { limit?: number; before?: string }) => Promise<SessionMessagesPage>
   getActiveChatTask: (sessionId: string, signal?: AbortSignal) => Promise<ActiveChatTask>
   recoverChatAgentRuntime: (action: AgentRuntimeRecoveryAction, sessionId: string, signal?: AbortSignal) => Promise<AgentRuntimeRecoveryReceipt>
-  submitChatCommand: (
-    type: AgentCommandDelivery | 'abort' | 'suspend',
-    commandId: string,
-    targetOperationId: string,
-    sessionId: string,
-    input?: Record<string, unknown>,
-    reason?: string,
-  ) => Promise<AgentCommandReceipt>
-  submitQueuedChatCommand: (
-    action: AgentQueuedCommandAction,
-    commandId: string,
-    targetOperationId: string,
-    targetCommandId: string,
-    sessionId: string,
-    reason?: string,
-  ) => Promise<AgentCommandReceipt>
+  submitChatCommand: (type: AgentCommandDelivery | 'abort' | 'suspend', commandId: string, targetOperationId: string, sessionId: string, input?: Record<string, unknown>, reason?: string) => Promise<AgentCommandReceipt>
+  submitQueuedChatCommand: (action: AgentQueuedCommandAction, commandId: string, targetOperationId: string, targetCommandId: string, sessionId: string, reason?: string) => Promise<AgentCommandReceipt>
   executeCommand: (command: string) => Promise<string>
-  analyzeChatContext: (
-    message: string,
-    references?: string[],
-    loreReferences?: string[],
-    styleScenes?: string[],
-    textSelections?: TextSelection[],
-    planMode?: boolean,
-    writingSkill?: string,
-    ideContext?: IDEContext,
-    imagePresetId?: string,
-    tellerId?: string,
-    pageContext?: AgentPageContext,
-  ) => Promise<ContextAnalysis>
+  analyzeChatContext: (message: string, references?: string[], loreReferences?: string[], styleScenes?: string[], textSelections?: TextSelection[], planMode?: boolean, writingSkill?: string, ideContext?: IDEContext, imagePresetId?: string, tellerId?: string, pageContext?: AgentPageContext) => Promise<ContextAnalysis>
   createSession: (title?: string, customAgentId?: string) => Promise<SessionSummary>
   switchSession: (id: string) => Promise<SessionSummary>
   renameSession: (id: string, title: string) => Promise<void>
@@ -75,164 +33,43 @@ export interface AgentChatClient {
 export function createProjectAgentChatClient(projectId: string, sessionId: string): AgentChatClient {
   const basePath = projectAPIPath(projectId, 'agent-chat')
   const scope = { session_id: sessionId }
-  const unsupportedSessionMutation = async (): Promise<never> => {
-    throw new Error('AgentChat 对话由项目侧栏管理 / AgentChat conversations are managed from the project sidebar')
-  }
+  const fixedSession = (): SessionSummary => ({ id: sessionId, title: '', created_at: '', updated_at: '', active: true, message_count: 0 })
+  const unsupported = async (): Promise<never> => { throw new Error('AgentChat conversations are managed from the project sidebar') }
+  const post = <T>(path: string, body: Record<string, unknown>, init?: { signal?: AbortSignal; timeoutMs?: number }) =>
+    requestJSON<T>(`${basePath}${path}`, { ...init, method: 'POST', headers: jsonHeaders, body: JSON.stringify({ ...scope, ...body }) })
 
   return {
-    transportOptions: {
-      api: `${basePath}/chat`,
-      streamApi: `${basePath}/chat/stream`,
-      scope,
-    },
+    transportOptions: { api: `${basePath}/chat`, streamApi: `${basePath}/chat/stream`, scope },
     fixedSessionId: sessionId,
-    getSessions: async () => [
-      {
-        id: sessionId,
-        title: '',
-        created_at: '',
-        updated_at: '',
-        active: true,
-        message_count: 0,
-      },
-    ],
-    getMessagesPage: async (_requestedSessionId, options = {}) => {
-      const query = new URLSearchParams(scope)
-      query.set('limit', String(options.limit || 100))
-      if (options.before) query.set('before', options.before)
-      const data = await requestJSON<{
-        messages?: SessionMessagesPage['messages']
-        page?: { next_before?: string; has_more?: boolean; total?: number }
-      }>(`${basePath}/session/messages?${query.toString()}`, { timeoutMs: 15_000 })
-      return {
-        messages: data.messages || [],
-        nextBefore: data.page?.next_before || '0',
-        hasMore: data.page?.has_more === true,
-        total: data.page?.total || 0,
-      }
+    getSessions: async () => [fixedSession()],
+    getMessagesPage: async (_id, options = {}) => {
+      const q = new URLSearchParams({ ...scope, limit: String(options.limit || 100), ...(options.before ? { before: options.before } : {}) })
+      const data = await requestJSON<{ messages?: SessionMessagesPage['messages']; page?: { next_before?: string; has_more?: boolean; total?: number } }>(`${basePath}/session/messages?${q}`, { timeoutMs: 15_000 })
+      return { messages: data.messages || [], nextBefore: data.page?.next_before || '0', hasMore: data.page?.has_more === true, total: data.page?.total || 0 }
     },
-    getActiveChatTask: (_sessionId, signal) => requestJSON(`${basePath}/chat/active?${new URLSearchParams(scope).toString()}`, { signal, timeoutMs: 15_000 }),
-    recoverChatAgentRuntime: (action, _sessionId, signal) =>
-      requestJSON(`${basePath}/chat/recovery`, {
-        signal, timeoutMs: 15_000,
-        method: 'POST',
-        headers: jsonHeaders,
-        body: JSON.stringify({ ...scope, action }),
+    getActiveChatTask: (_id, signal) => requestJSON(`${basePath}/chat/active?${new URLSearchParams(scope)}`, { signal, timeoutMs: 15_000 }),
+    recoverChatAgentRuntime: (action, _id, signal) => post('/chat/recovery', { action }, { signal, timeoutMs: 15_000 }),
+    submitChatCommand: (type, command_id, target_operation_id, _id, input, reason) =>
+      post('/chat/commands', { type, command_id, target_operation_id, ...(input ? { input } : {}), ...(reason ? { reason } : {}) }),
+    submitQueuedChatCommand: (type, command_id, target_operation_id, target_command_id, _id, reason) =>
+      post('/chat/commands', { type, command_id, target_operation_id, target_command_id, ...(reason ? { reason } : {}) }),
+    executeCommand: async (command) => (await post<{ result?: string }>('/command', { command }, { timeoutMs: 0 })).result || '',
+    analyzeChatContext: (message, references = [], lore_references = [], style_scenes = [], textSelections = [], planMode, writingSkill, ideContext, imagePresetId, tellerId, page_context) =>
+      post('/chat/context-analysis', {
+        message, references, lore_references, style_scenes,
+        selections: textSelections.map((s) => ({ file_name: s.fileName, start_line: s.startLine, end_line: s.endLine, content: s.content })),
+        ide_context: normalizeIDEContext(ideContext), plan_mode: planMode || false,
+        writing_skill: writingSkill || undefined, image_preset_id: imagePresetId || undefined, teller_id: tellerId || undefined, page_context,
       }),
-    submitChatCommand: (type, commandId, targetOperationId, _requestedSessionId, input, reason) =>
-      requestJSON(`${basePath}/chat/commands`, {
-        method: 'POST',
-        headers: jsonHeaders,
-        body: JSON.stringify({
-          ...scope,
-          type,
-          command_id: commandId,
-          target_operation_id: targetOperationId,
-          ...(input ? { input } : {}),
-          ...(reason ? { reason } : {}),
-        }),
-      }),
-    submitQueuedChatCommand: (action, commandId, targetOperationId, targetCommandId, _requestedSessionId, reason) =>
-      requestJSON(`${basePath}/chat/commands`, {
-        method: 'POST',
-        headers: jsonHeaders,
-        body: JSON.stringify({
-          ...scope,
-          type: action,
-          command_id: commandId,
-          target_operation_id: targetOperationId,
-          target_command_id: targetCommandId,
-          ...(reason ? { reason } : {}),
-        }),
-      }),
-    executeCommand: async (command) => {
-      const data = await requestJSON<{ result?: string }>(`${basePath}/command`, {
-        method: 'POST',
-        headers: jsonHeaders,
-        body: JSON.stringify({ ...scope, command }),
-      })
-      return data.result || ''
-    },
-    analyzeChatContext: (
-      message,
-      references = [],
-      loreReferences = [],
-      styleScenes = [],
-      textSelections = [],
-      planMode,
-      writingSkill,
-      ideContext,
-      imagePresetId,
-      tellerId,
-      pageContext,
-    ) =>
-      requestJSON(`${basePath}/chat/context-analysis`, {
-        method: 'POST',
-        headers: jsonHeaders,
-        body: JSON.stringify({
-          ...scope,
-          message,
-          references,
-          lore_references: loreReferences,
-          style_scenes: styleScenes,
-          selections: textSelections.map((selection) => ({
-            file_name: selection.fileName,
-            start_line: selection.startLine,
-            end_line: selection.endLine,
-            content: selection.content,
-          })),
-          ide_context: normalizeIDEContext(ideContext),
-          plan_mode: planMode || false,
-          writing_skill: writingSkill || undefined,
-          image_preset_id: imagePresetId || undefined,
-          teller_id: tellerId || undefined,
-          page_context: pageContext,
-        }),
-      }),
-    createSession: unsupportedSessionMutation,
-    switchSession: async (id) => {
-      if (id !== sessionId) return unsupportedSessionMutation()
-      return {
-        id: sessionId,
-        title: '',
-        created_at: '',
-        updated_at: '',
-        active: true,
-        message_count: 0,
-      }
-    },
-    renameSession: unsupportedSessionMutation,
-    deleteSession: unsupportedSessionMutation,
-    answerSessionAsk: (_requestedSessionId, askId, answers) =>
-      requestJSON(`${basePath}/session/asks/${encodeURIComponent(askId)}/answer`, {
-        method: 'POST',
-        headers: jsonHeaders,
-        body: JSON.stringify({ ...scope, answers }),
-      }),
-    cancelSessionAsk: (_requestedSessionId, askId, reason = 'user_cancelled') =>
-      requestJSON(`${basePath}/session/asks/${encodeURIComponent(askId)}/cancel`, {
-        method: 'POST',
-        headers: jsonHeaders,
-        body: JSON.stringify({ ...scope, reason }),
-      }),
-    removeContextCompaction: async () => {
-      const query = new URLSearchParams({
-        session_id: sessionId,
-        command_id: createAgentCommandID(),
-      })
-      const data = await requestJSON<{ removed?: boolean }>(
-        `${basePath}/chat/context-compaction/active?${query.toString()}`,
-        { method: 'DELETE' },
-      )
-      return data.removed === true
-    },
-  }
-}
-
-function normalizeIDEContext(context?: IDEContext) {
-  if (!context?.currentFile && !context?.openFiles?.length) return undefined
-  return {
-    current_file: context.currentFile || undefined,
-    open_files: context.openFiles?.length ? context.openFiles : undefined,
+    createSession: unsupported,
+    switchSession: async (id) => (id === sessionId ? fixedSession() : unsupported()),
+    renameSession: unsupported,
+    deleteSession: unsupported,
+    answerSessionAsk: (_id, askId, answers) => post(`/session/asks/${encodeURIComponent(askId)}/answer`, { answers }),
+    cancelSessionAsk: (_id, askId, reason = 'user_cancelled') => post(`/session/asks/${encodeURIComponent(askId)}/cancel`, { reason }),
+    removeContextCompaction: async () => (await requestJSON<{ removed?: boolean }>(
+      `${basePath}/chat/context-compaction/active?${new URLSearchParams({ session_id: sessionId, command_id: createAgentCommandID() })}`,
+      { method: 'DELETE' },
+    )).removed === true,
   }
 }
