@@ -20,7 +20,7 @@ import (
 )
 
 const (
-	storyProjectionVersion          = 22
+	storyProjectionVersion          = 23
 	storyRecentTransactionLimit     = 200
 	storyRecentCommitLimit          = 200
 	storyTurnAnchorEvery            = 256
@@ -58,6 +58,7 @@ type storyBranchProjection struct {
 	StateBeforeLatest     map[string]any             `json:"state_before_latest,omitempty"`
 	Plan                  *BranchPlan                `json:"plan,omitempty"`
 	PlanBeforeLatest      *BranchPlan                `json:"plan_before_latest,omitempty"`
+	StateNeedsRebuild     bool                       `json:"state_needs_rebuild,omitempty"`
 	PendingPlayerInputIDs []string                   `json:"pending_player_input_ids,omitempty"`
 	PendingInterruption   *TurnInterruptedEvent      `json:"pending_interruption,omitempty"`
 	TailCursor            conversationjournal.Cursor `json:"tail_cursor,omitempty"`
@@ -305,14 +306,22 @@ func (p *storyJournalProjection) applyEvent(cursor conversationjournal.Cursor, r
 		}
 		p.TurnCount++
 		if parentID == b.Head || (b.Head == "" && parentID == "") {
-			b.StateBeforeLatest, b.PlanBeforeLatest, b.State = cloneStoryState(b.State), cloneBranchPlan(b.Plan), cloneStoryState(b.State)
-			applyTurnState(b.State, turn)
+			if !b.StateNeedsRebuild {
+				b.StateBeforeLatest, b.PlanBeforeLatest, b.State = cloneStoryState(b.State), cloneBranchPlan(b.Plan), cloneStoryState(b.State)
+				applyTurnState(b.State, turn)
+			} else {
+				b.StateBeforeLatest, b.PlanBeforeLatest = nil, nil
+			}
 			b.Head, b.LatestTurnID, b.LatestTurnParentID = turn.ID, turn.ID, parentID
 			b.Depth++
-		} else if parentID == b.LatestTurnParentID && b.LatestTurnID != "" {
-			b.State, b.Plan = cloneStoryState(b.StateBeforeLatest), cloneBranchPlan(b.PlanBeforeLatest)
-			applyTurnState(b.State, turn)
-			b.Head, b.LatestTurnID = turn.ID, turn.ID
+		} else if b.LatestTurnID != "" && parentID == p.turnParentID(b.LatestTurnID) {
+			b.Head, b.LatestTurnID, b.LatestTurnParentID = turn.ID, turn.ID, parentID
+			if b.StateBeforeLatest != nil && !b.StateNeedsRebuild {
+				b.State, b.Plan = cloneStoryState(b.StateBeforeLatest), cloneBranchPlan(b.PlanBeforeLatest)
+				applyTurnState(b.State, turn)
+			} else {
+				b.StateNeedsRebuild = true
+			}
 		}
 		p.rememberCommit(cursor, StoryEventTypeTurn, turn.ID, turn.BranchID, turn.AgentCommandID, turn.AgentOperationID, turn.AgentCycle, turn.AgentCommitHash)
 	case StoryEventTypeStateDelta:
@@ -373,9 +382,13 @@ func (p *storyJournalProjection) applyEvent(cursor conversationjournal.Cursor, r
 			return err
 		}
 		if rev.TurnID == b.LatestTurnID && (rev.ClearStateDelta || rev.StateDelta != nil) {
-			b.State = cloneStoryState(b.StateBeforeLatest)
-			if !rev.ClearStateDelta && rev.StateDelta != nil {
-				applyStateDeltaToProjection(b.State, *rev.StateDelta)
+			if b.StateBeforeLatest != nil && !b.StateNeedsRebuild {
+				b.State = cloneStoryState(b.StateBeforeLatest)
+				if !rev.ClearStateDelta && rev.StateDelta != nil {
+					applyStateDeltaToProjection(b.State, *rev.StateDelta)
+				}
+			} else {
+				b.StateNeedsRebuild = true
 			}
 		}
 	case StoryEventTypeBranch:
@@ -383,24 +396,37 @@ func (p *storyJournalProjection) applyEvent(cursor conversationjournal.Cursor, r
 		if err != nil {
 			return err
 		}
-		b.Head, b.LatestTurnID, b.Depth, b.ContextRevision = ev.ParentID, ev.LatestTurnID, ev.Depth, uint64(ev.Depth)
+		b.Head, b.LatestTurnID, b.LatestTurnParentID, b.Depth, b.ContextRevision = ev.ParentID, ev.LatestTurnID, p.turnParentID(ev.LatestTurnID), ev.Depth, uint64(ev.Depth)
 		if ev.StateCheckpoint != nil {
-			b.State = cloneStoryState(ev.StateCheckpoint)
+			b.State, b.StateNeedsRebuild = cloneStoryState(ev.StateCheckpoint), false
+		} else {
+			b.StateNeedsRebuild = true
 		}
-		b.Plan, b.PlanBeforeLatest = cloneBranchPlan(ev.PlanCheckpoint), nil
+		if ev.ParentStateCheckpoint != nil {
+			b.StateBeforeLatest = cloneStoryState(ev.ParentStateCheckpoint)
+		} else {
+			b.StateBeforeLatest = nil
+		}
+		b.Plan, b.PlanBeforeLatest = cloneBranchPlan(ev.PlanCheckpoint), cloneBranchPlan(ev.ParentPlanCheckpoint)
 	case StoryEventTypeBranchHeadMoved:
 		ev, err := decodeRaw[BranchHeadMovedEvent](rec.Raw)
 		if err != nil {
 			return err
 		}
-		b.Head, b.LatestTurnID, b.Depth = ev.NextHead, ev.NextLatestTurnID, ev.NextDepth
-		b.State, b.StateBeforeLatest, b.Plan, b.PlanBeforeLatest = cloneStoryState(ev.StateCheckpoint), nil, cloneBranchPlan(ev.PlanCheckpoint), nil
+		b.Head, b.LatestTurnID, b.LatestTurnParentID, b.Depth = ev.NextHead, ev.NextLatestTurnID, p.turnParentID(ev.NextLatestTurnID), ev.NextDepth
+		b.State, b.Plan, b.StateNeedsRebuild = cloneStoryState(ev.StateCheckpoint), cloneBranchPlan(ev.PlanCheckpoint), false
+		if ev.ParentStateCheckpoint != nil {
+			b.StateBeforeLatest = cloneStoryState(ev.ParentStateCheckpoint)
+		} else {
+			b.StateBeforeLatest = nil
+		}
+		b.PlanBeforeLatest = cloneBranchPlan(ev.ParentPlanCheckpoint)
 	case StoryEventTypeTurnVersionSelected:
 		ev, err := decodeRaw[TurnVersionSelectionEvent](rec.Raw)
 		if err != nil {
 			return err
 		}
-		pid := p.ModelNodes[ev.CurrentTurnID].Parent
+		pid := p.turnParentID(ev.CurrentTurnID)
 		samePos := b.LatestTurnID == ev.ReplacedTurnID && b.LatestTurnParentID == pid
 		if ev.ParentState != nil {
 			b.StateBeforeLatest, b.PlanBeforeLatest, b.Depth = cloneStoryState(ev.ParentState), cloneBranchPlan(ev.ParentPlan), ev.CurrentDepth
@@ -409,7 +435,9 @@ func (p *storyJournalProjection) applyEvent(cursor conversationjournal.Cursor, r
 		}
 		b.Head, b.LatestTurnID, b.LatestTurnParentID = ev.ProjectedHeadID, ev.CurrentTurnID, pid
 		if ev.CurrentState != nil {
-			b.State = cloneStoryState(ev.CurrentState)
+			b.State, b.StateNeedsRebuild = cloneStoryState(ev.CurrentState), false
+		} else {
+			b.StateNeedsRebuild = true
 		}
 		b.Plan = cloneBranchPlan(ev.CurrentPlan)
 	case StoryEventTypeTurnDraft:
@@ -452,6 +480,30 @@ func (b *storyBranchProjection) consumePlayerInputs(currentID string, consumedID
 	if len(b.PendingPlayerInputIDs) == 0 {
 		b.PendingPlayerInputIDs = nil
 	}
+}
+
+func (p *storyJournalProjection) turnParentID(turnID string) string {
+	turnID = strings.TrimSpace(turnID)
+	if turnID == "" {
+		return ""
+	}
+	return strings.TrimSpace(p.ModelNodes[turnID].Parent)
+}
+
+func (p *storyJournalProjection) nearestTurnAncestor(eventID string) string {
+	seen := map[string]bool{}
+	for id := strings.TrimSpace(eventID); id != "" && !seen[id]; {
+		seen[id] = true
+		node, ok := p.ModelNodes[id]
+		if !ok {
+			return ""
+		}
+		if node.TurnAt != "" {
+			return id
+		}
+		id = node.Parent
+	}
+	return ""
 }
 
 func (p *storyJournalProjection) branch(branchID string) *storyBranchProjection {
@@ -890,6 +942,55 @@ type storyEventCheckpoint struct {
 	Depth                        int
 	State                        map[string]any
 	Plan                         *BranchPlan
+}
+
+// ensureBranchStatesRebuiltLocked repairs any branch whose incremental replay
+// lacked a cached pre-latest state checkpoint (e.g., legacy Branch/Rewind logs).
+func (s *Store) ensureBranchStatesRebuiltLocked(handle *storyJournalHandle) error {
+	if handle == nil || handle.projection == nil {
+		return nil
+	}
+	for _, b := range handle.projection.Branches {
+		if b == nil || !b.StateNeedsRebuild {
+			continue
+		}
+		headCP, err := s.checkpointAtStoryEventLocked(handle, b.Head)
+		if err != nil {
+			return err
+		}
+		b.State, b.Plan = cloneStoryState(headCP.State), cloneBranchPlan(headCP.Plan)
+		if b.LatestTurnID != "" {
+			parentID := handle.projection.turnParentID(b.LatestTurnID)
+			b.LatestTurnParentID = parentID
+			parentCP, err := s.checkpointAtStoryEventLocked(handle, parentID)
+			if err != nil {
+				return err
+			}
+			b.StateBeforeLatest, b.PlanBeforeLatest = cloneStoryState(parentCP.State), cloneBranchPlan(parentCP.Plan)
+		} else {
+			b.LatestTurnParentID, b.StateBeforeLatest, b.PlanBeforeLatest = "", nil, nil
+		}
+		b.StateNeedsRebuild = false
+	}
+	return nil
+}
+
+// resolveTurnParentCheckpointLocked returns the canonical state, plan, and turn
+// depth immediately before turnID (at parentID), using cached StateBeforeLatest
+// only when present and matching the exact topology.
+func (s *Store) resolveTurnParentCheckpointLocked(handle *storyJournalHandle, branchID, turnID, parentID string) (map[string]any, *BranchPlan, int, error) {
+	if err := s.ensureBranchStatesRebuiltLocked(handle); err != nil {
+		return nil, nil, 0, err
+	}
+	branchID, turnID, parentID = strings.TrimSpace(branchID), strings.TrimSpace(turnID), strings.TrimSpace(parentID)
+	if proj := handle.projection.Branches[branchID]; proj != nil && proj.LatestTurnID == turnID && proj.LatestTurnParentID == parentID && proj.StateBeforeLatest != nil {
+		return cloneStoryState(proj.StateBeforeLatest), cloneBranchPlan(proj.PlanBeforeLatest), max(proj.Depth-1, 0), nil
+	}
+	cp, err := s.checkpointAtStoryEventLocked(handle, parentID)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	return cloneStoryState(cp.State), cloneBranchPlan(cp.Plan), cp.Depth, nil
 }
 
 func (s *Store) checkpointAtStoryEventLocked(handle *storyJournalHandle, eventID string) (storyEventCheckpoint, error) {

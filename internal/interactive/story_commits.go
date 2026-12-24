@@ -950,8 +950,14 @@ func (s *Store) AppendTurnWithState(storyID string, req AppendTurnWithStateReque
 			parentID = commitParentID
 		}
 		state := cloneStoryState(proj.State)
-		if strings.TrimSpace(req.ReplaceTurnID) != "" {
-			state = cloneStoryState(proj.StateBeforeLatest)
+		if replaceID := strings.TrimSpace(req.ReplaceTurnID); replaceID != "" {
+			h, err := s.openStoryJournalLocked(storyID)
+			if err != nil {
+				return err
+			}
+			if state, _, _, err = s.resolveTurnParentCheckpointLocked(h, branchID, replaceID, commitParentID); err != nil {
+				return err
+			}
 		}
 		director := s.storyDirectorForMeta(meta)
 		actorState := actorStateSystemFromSnapshot(meta.ActorStateSchema, director.ActorState)

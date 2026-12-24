@@ -114,37 +114,44 @@ func (s *Store) RewindToTurnParent(storyID string, req RewindTurnRequest) error 
 		if target == nil {
 			return fmt.Errorf("turn not found: %s", turnID)
 		}
+		wasLatest := turnID == latestLogicalTurnID(meta, lines, branchID)
 		prevHead := branch.Head
 		branch.Head = parentIDFromRaw(target.Raw)
-		projected, err := projectStoryEventOverlays(lines)
+		h, err := s.openStoryJournalLocked(storyID)
 		if err != nil {
 			return err
 		}
-		byID := eventsByID(projected)
-		pathToParent, _ := eventPath(branch.Head, byID)
-		nextLatest, nextDepth := nearestTurnAncestor(branch.Head, byID), 0
-		for _, r := range pathToParent {
-			if r.Envelope.Type == StoryEventTypeTurn {
-				nextDepth++
+		var (
+			stateCP, parentStateCP map[string]any
+			planCP, parentPlanCP   *BranchPlan
+			nextLatest             string
+			nextDepth              int
+		)
+		if wasLatest {
+			if stateCP, planCP, nextDepth, err = s.resolveTurnParentCheckpointLocked(h, branchID, turnID, branch.Head); err != nil {
+				return err
 			}
+			nextLatest = h.projection.nearestTurnAncestor(branch.Head)
+		} else {
+			cp, err := s.checkpointAtStoryEventLocked(h, branch.Head)
+			if err != nil {
+				return err
+			}
+			stateCP, planCP, nextLatest, nextDepth = cloneStoryState(cp.State), cloneBranchPlan(cp.Plan), cp.LatestTurnID, cp.Depth
+		}
+		if nextLatest != "" {
+			parentCP, err := s.checkpointAtStoryEventLocked(h, h.projection.turnParentID(nextLatest))
+			if err != nil {
+				return err
+			}
+			parentStateCP, parentPlanCP = cloneStoryState(parentCP.State), cloneBranchPlan(parentCP.Plan)
 		}
 		now := nowUTC()
 		meta.Branches[branchID], meta.UpdatedAt = branch, now
-		stateCP := stateFromPath(pathToParent)
-		var planCP *BranchPlan
-		if turnID == latestLogicalTurnID(meta, lines, branchID) {
-			if proj, err := s.storyBranchProjectionLocked(storyID, branchID); err == nil {
-				stateCP, planCP = cloneStoryState(proj.StateBeforeLatest), cloneBranchPlan(proj.PlanBeforeLatest)
-			}
-		} else if nextLatest != "" {
-			if cp, err := s.checkpointAtTurnLocked(storyID, nextLatest); err == nil {
-				planCP = cloneBranchPlan(cp.Plan)
-			}
-		}
 		return s.appendAndSyncLocked(storyID, meta, BranchHeadMovedEvent{
 			storyEventHeaderOptParent: newOptParentHeader(StoryEventTypeBranchHeadMoved, newID("bhm"), branch.Head, branchID, now),
 			PreviousHead:              prevHead, NextHead: branch.Head, NextLatestTurnID: nextLatest, NextDepth: nextDepth,
-			StateCheckpoint: stateCP, PlanCheckpoint: planCP, Reason: "rewind_to_turn_parent",
+			StateCheckpoint: stateCP, ParentStateCheckpoint: parentStateCP, PlanCheckpoint: planCP, ParentPlanCheckpoint: parentPlanCP, Reason: "rewind_to_turn_parent",
 		})
 	})
 }
@@ -280,12 +287,16 @@ func (s *Store) AppendStateDelta(storyID string, req AppendStateDeltaRequest) (S
 			nextOps = append(append([]interactivestate.Op(nil), turn.StateDelta.Ops...), ops...)
 			nextActorOps = append(append([]ActorStateOp(nil), turn.StateDelta.ActorOps...), actorOps...)
 		}
-		proj, err := s.storyBranchProjectionLocked(storyID, branchID)
+		h, err := s.openStoryJournalLocked(storyID)
+		if err != nil {
+			return err
+		}
+		beforeState, _, _, err := s.resolveTurnParentCheckpointLocked(h, branchID, parentID, h.projection.turnParentID(parentID))
 		if err != nil {
 			return err
 		}
 		actorState := actorStateSystemFromSnapshot(meta.ActorStateSchema, s.storyDirectorForMeta(meta).ActorState)
-		if err := validateActorResourcesAfterOps(actorState, proj.StateBeforeLatest, nextOps, nextActorOps); err != nil {
+		if err := validateActorResourcesAfterOps(actorState, beforeState, nextOps, nextActorOps); err != nil {
 			return err
 		}
 		delta, now := newStateDeltaWithActorOps(nextOps, nextActorOps), nowUTC()
@@ -327,11 +338,15 @@ func (s *Store) RerollRuleResolution(storyID, resolutionID string, req RuleResol
 		if target.ID == "" {
 			return fmt.Errorf("rule resolution not found on current path: %s", resolutionID)
 		}
-		proj, err := s.storyBranchProjectionLocked(storyID, branchID)
+		h, err := s.openStoryJournalLocked(storyID)
 		if err != nil {
 			return err
 		}
-		state, director := cloneStoryState(proj.StateBeforeLatest), s.storyDirectorForMeta(meta)
+		state, _, _, err := s.resolveTurnParentCheckpointLocked(h, branchID, turnID, h.projection.turnParentID(turnID))
+		if err != nil {
+			return err
+		}
+		director := s.storyDirectorForMeta(meta)
 		actorState := actorStateSystemFromSnapshot(meta.ActorStateSchema, director.ActorState)
 		applyLegacyActorStateAliases(state, meta.ActorStateSchema)
 		if next, err = ResolveTurnRulesWithStorySettings(storyID, branchID, state, director, meta.CheckSettings, NormalizeTurnCheckRequest(target.RuleResolution.Request)); err != nil {
@@ -412,6 +427,9 @@ func (s *Store) SwitchTurnVersion(storyID string, req SwitchTurnVersionRequest) 
 		if err != nil {
 			return err
 		}
+		if err := s.ensureBranchStatesRebuiltLocked(h); err != nil {
+			return err
+		}
 		proj := h.projection.Branches[branchID]
 		if proj == nil || proj.LatestTurnID != turnID {
 			return fmt.Errorf("%w: turn version selection does not match branch projection", ErrStoryContextRevisionConflict)
@@ -421,13 +439,12 @@ func (s *Store) SwitchTurnVersion(storyID string, req SwitchTurnVersionRequest) 
 			ReplacedTurnID:            turnID, SelectedTurnID: versionTurnID, PreviousHeadID: branch.Head, ProjectedHeadID: projHead,
 			ProjectedEvents: projections, CurrentTurnID: versionTurnID, CurrentDepth: proj.Depth,
 		}
-		parentState, parentPlan := proj.StateBeforeLatest, proj.PlanBeforeLatest
-		if parentState == nil || proj.LatestTurnParentID != parentID {
-			cp, err := s.checkpointAtStoryEventLocked(h, parentID)
-			if err != nil {
-				return err
-			}
-			parentState, parentPlan, sel.CurrentDepth, sel.ParentState, sel.ParentPlan = cp.State, cp.Plan, cp.Depth+1, cp.State, cp.Plan
+		parentState, parentPlan, parentDepth, err := s.resolveTurnParentCheckpointLocked(h, branchID, turnID, parentID)
+		if err != nil {
+			return err
+		}
+		if proj.StateBeforeLatest == nil || proj.LatestTurnParentID != parentID {
+			sel.CurrentDepth, sel.ParentState, sel.ParentPlan = parentDepth+1, parentState, parentPlan
 		}
 		if sel.CurrentState, sel.CurrentPlan, err = projectSelectedTurnVersion(h, target, parentState, parentPlan, projEvents); err != nil {
 			return err
@@ -557,6 +574,17 @@ func (s *Store) CreateBranch(storyID string, req CreateBranchRequest) (BranchSum
 		if err != nil {
 			return err
 		}
+		h, err := s.openStoryJournalLocked(storyID)
+		if err != nil {
+			return err
+		}
+		var parentStateCP map[string]any
+		var parentPlanCP *BranchPlan
+		if cp.LatestTurnID != "" {
+			if parentStateCP, parentPlanCP, _, err = s.resolveTurnParentCheckpointLocked(h, cp.SourceBranchID, cp.LatestTurnID, h.projection.turnParentID(cp.LatestTurnID)); err != nil {
+				return err
+			}
+		}
 		fromBranch, branchID, now := cp.SourceBranchID, "br_"+strings.TrimPrefix(newID(""), "_"), nowUTC()
 		title, prevBranch := firstNonEmptyString(req.Title, "新分支"), meta.CurrentBranch
 		bm := BranchMeta{Head: parentID, CreatedAt: now, From: fromBranch, FromEvent: parentID, Title: title}
@@ -568,7 +596,11 @@ func (s *Store) CreateBranch(storyID string, req CreateBranchRequest) (BranchSum
 			bm.RuntimeConfig, bm.RuntimeConfigRevision = &v, 1
 		}
 		meta.CurrentBranch, meta.Branches[branchID], meta.UpdatedAt = branchID, bm, now
-		ev := BranchEvent{storyEventHeader: newEventHeader(StoryEventTypeBranch, newID("ev"), parentID, branchID, now), From: fromBranch, Title: title, StateCheckpoint: cloneStoryState(cp.State), LatestTurnID: cp.LatestTurnID, Depth: cp.Depth, PlanCheckpoint: cloneBranchPlan(cp.Plan)}
+		ev := BranchEvent{
+			storyEventHeader: newEventHeader(StoryEventTypeBranch, newID("ev"), parentID, branchID, now),
+			From:             fromBranch, Title: title, StateCheckpoint: cloneStoryState(cp.State), ParentStateCheckpoint: parentStateCP,
+			LatestTurnID: cp.LatestTurnID, Depth: cp.Depth, PlanCheckpoint: cloneBranchPlan(cp.Plan), ParentPlanCheckpoint: parentPlanCP,
+		}
 		sw := BranchSwitchedEvent{storyEventHeaderOptParent: newOptParentHeader(StoryEventTypeBranchSwitched, newID("bsw"), parentID, branchID, now), FromBranch: prevBranch, ToBranch: branchID}
 		if err := s.appendAndSyncLocked(storyID, meta, ev, sw); err != nil {
 			return err
@@ -709,12 +741,15 @@ func (s *Store) StoryContextAtTurnParent(storyID, branchID, turnID string) (Stor
 	if err != nil {
 		return StoryContext{}, err
 	}
-	if proj, err := s.storyBranchProjectionLocked(storyID, branchID); err == nil {
-		snap.State, snap.BranchPlan = cloneStoryState(proj.StateBeforeLatest), cloneBranchPlan(proj.PlanBeforeLatest)
-		if proj.Depth > 0 {
-			snap.TurnCount = proj.Depth - 1
-		}
+	h, err := s.openStoryJournalLocked(storyID)
+	if err != nil {
+		return StoryContext{}, err
 	}
+	parentState, parentPlan, parentDepth, err := s.resolveTurnParentCheckpointLocked(h, branchID, turnID, parentID)
+	if err != nil {
+		return StoryContext{}, err
+	}
+	snap.State, snap.BranchPlan, snap.TurnCount = parentState, parentPlan, parentDepth
 	snap.ContextRevision, snap.TokenUsageEvents = uint64(snap.TurnCount), nil
 	return StoryContext{Meta: meta, Snapshot: snap}, nil
 }

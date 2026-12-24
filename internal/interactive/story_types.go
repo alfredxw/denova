@@ -459,12 +459,14 @@ type TurnVersionSelectionEvent struct {
 
 type BranchEvent struct {
 	storyEventHeader
-	From            string         `json:"from"`
-	Title           string         `json:"title"`
-	StateCheckpoint map[string]any `json:"state_checkpoint,omitempty"`
-	LatestTurnID    string         `json:"latest_turn_id,omitempty"`
-	Depth           int            `json:"depth,omitempty"`
-	PlanCheckpoint  *BranchPlan    `json:"plan_checkpoint,omitempty"`
+	From                  string         `json:"from"`
+	Title                 string         `json:"title"`
+	StateCheckpoint       map[string]any `json:"state_checkpoint,omitempty"`
+	ParentStateCheckpoint map[string]any `json:"parent_state_checkpoint,omitempty"`
+	LatestTurnID          string         `json:"latest_turn_id,omitempty"`
+	Depth                 int            `json:"depth,omitempty"`
+	PlanCheckpoint        *BranchPlan    `json:"plan_checkpoint,omitempty"`
+	ParentPlanCheckpoint  *BranchPlan    `json:"parent_plan_checkpoint,omitempty"`
 }
 
 type TurnNarrativeRevisedEvent struct {
@@ -512,13 +514,15 @@ type BranchArchivedEvent struct {
 
 type BranchHeadMovedEvent struct {
 	storyEventHeaderOptParent
-	PreviousHead     string         `json:"previous_head"`
-	NextHead         string         `json:"next_head,omitempty"`
-	NextLatestTurnID string         `json:"next_latest_turn_id,omitempty"`
-	NextDepth        int            `json:"next_depth,omitempty"`
-	StateCheckpoint  map[string]any `json:"state_checkpoint"`
-	PlanCheckpoint   *BranchPlan    `json:"plan_checkpoint,omitempty"`
-	Reason           string         `json:"reason"`
+	PreviousHead          string         `json:"previous_head"`
+	NextHead              string         `json:"next_head,omitempty"`
+	NextLatestTurnID      string         `json:"next_latest_turn_id,omitempty"`
+	NextDepth             int            `json:"next_depth,omitempty"`
+	StateCheckpoint       map[string]any `json:"state_checkpoint"`
+	ParentStateCheckpoint map[string]any `json:"parent_state_checkpoint,omitempty"`
+	PlanCheckpoint        *BranchPlan    `json:"plan_checkpoint,omitempty"`
+	ParentPlanCheckpoint  *BranchPlan    `json:"parent_plan_checkpoint,omitempty"`
+	Reason                string         `json:"reason"`
 }
 
 type Snapshot struct {

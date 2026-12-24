@@ -295,6 +295,10 @@ func (s *Store) openStoryJournalLocked(storyID string) (*storyJournalHandle, err
 		return nil, err
 	}
 	h := &storyJournalHandle{journal: j, projection: proj, recent: map[string]storyRecentCache{}, snapshots: map[storySnapshotCacheKey]storySnapshotCache{}}
+	if err := s.ensureBranchStatesRebuiltLocked(h); err != nil {
+		_ = j.Close()
+		return nil, err
+	}
 	if s.storyJournals == nil {
 		s.storyJournals = map[string]*storyJournalHandle{}
 	}
@@ -389,7 +393,7 @@ func (s *Store) refreshStoryJournalLocked(storyID string, repairTornTail bool) (
 		return nil, err
 	}
 	if head := h.journal.Head(); info.Size() <= head.VerifiedBytes {
-		return h, nil
+		return h, s.ensureBranchStatesRebuiltLocked(h)
 	} else if !repairTornTail {
 		return nil, fmt.Errorf("story journal has incomplete tail: verified=%d actual=%d", head.VerifiedBytes, info.Size())
 	}
@@ -405,7 +409,10 @@ func (s *Store) refreshStoryJournalLocked(storyID string, repairTornTail bool) (
 	if err := errors.Join(wErr, bf.Sync(), bf.Close(), localfs.SyncDirectory(filepath.Dir(path))); err != nil {
 		return nil, err
 	}
-	return h, h.journal.RepairTail(context.Background())
+	if err := h.journal.RepairTail(context.Background()); err != nil {
+		return h, err
+	}
+	return h, s.ensureBranchStatesRebuiltLocked(h)
 }
 
 func (s *Store) appendStoryTransactionLocked(storyID string, meta StoryMeta, newEvents ...any) error {
@@ -463,6 +470,9 @@ func (s *Store) appendStoryTransactionLocked(storyID string, meta StoryMeta, new
 	head := h.journal.Head()
 	commit, appendErr := h.journal.AppendWithBackup(context.Background(), conversationjournal.Guard{Cursor: head.Cursor, RecordSHA256: head.RecordSHA256}, upgrade, payloads...)
 	if appendErr == nil {
+		if err := s.ensureBranchStatesRebuiltLocked(h); err != nil {
+			return err
+		}
 		advanceStoryRecentCaches(h, commit.Head.Cursor, meta, eventRecords)
 		return nil
 	}

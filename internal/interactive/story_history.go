@@ -902,6 +902,9 @@ func (s *Store) storyBranchProjectionLocked(storyID, branchID string) (*storyBra
 	if err != nil {
 		return nil, err
 	}
+	if err := s.ensureBranchStatesRebuiltLocked(handle); err != nil {
+		return nil, err
+	}
 	if branchID == "" {
 		branchID = handle.projection.Meta.CurrentBranch
 	}
