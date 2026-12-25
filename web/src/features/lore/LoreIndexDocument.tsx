@@ -78,7 +78,8 @@ export function LoreItemCard({ projectId, item, cardSize, selected, onSelect, de
       </div>
       <CardHeader className="min-w-0 items-center gap-x-2">
         <CardTitle className="min-w-0"><button type="button" className={cn('w-full text-left outline-none', cardSize === 'small' ? 'truncate' : 'line-clamp-2 break-words')} title={item.name} onClick={e => { e.stopPropagation(); onSelect() }}>{item.name}</button></CardTitle>
-        {headerAction && <CardAction data-index-control className="flex min-h-8 row-span-1 items-center justify-center self-center" onClick={e => e.stopPropagation()}>{headerAction}</CardAction>}
+        {/* Keep min-w-0 explicitly: Edge 159 crashes rendering the lore overview with an intrinsic min-width here. */}
+        {headerAction && <CardAction data-index-control className="flex min-h-8 min-w-0 row-span-1 items-center justify-center self-center" onClick={e => e.stopPropagation()}>{headerAction}</CardAction>}
         {descriptionVisibility === 'visible' && <CardDescription className={cn('col-span-full break-words [overflow-wrap:anywhere]', cardSize === 'large' ? 'line-clamp-3 min-h-15' : 'line-clamp-2 min-h-10')}>{item.brief_description || t('lore.library.noDescription')}</CardDescription>}
       </CardHeader>
       {children}
