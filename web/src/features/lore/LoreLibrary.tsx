@@ -11,7 +11,6 @@ import { useResourceDirectoryOrder } from '@/components/resource-directory/use-r
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { CardContent } from '@/components/ui/card'
-import { Checkbox } from '@/components/ui/checkbox'
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from '@/components/ui/dialog'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
@@ -20,10 +19,9 @@ import { Field, FieldLabel } from '@/components/ui/field'
 import { Input } from '@/components/ui/input'
 import { InputGroup, InputGroupAddon, InputGroupInput } from '@/components/ui/input-group'
 import { Separator } from '@/components/ui/separator'
-import { Switch } from '@/components/ui/switch'
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 import { useImageModelConfigured } from '@/features/settings/use-image-model-configured'
-import { createVersion, deleteProjectLoreItem, getVersionStatus, loreImageURL, updateProjectLoreItem, type LoreItem, type LoreItemImageGenerateRequest } from '@/lib/api'
+import { createVersion, deleteProjectLoreItem, getVersionStatus, loreImageURL, type LoreItem, type LoreItemImageGenerateRequest } from '@/lib/api'
 import { mutateLoreCategory, type LoreCategoryMutation } from '@/lib/api-client/lore'
 import { cn } from '@/lib/utils'
 import { LoreFilterSummary, LoreFiltersButton, LoreSelect } from './LoreFilters'
@@ -139,7 +137,7 @@ export const LoreLibrary = memo(function LoreLibrary({
                   <LoreIndexSortableCard key={item.id} id={item.id} name={item.name} disabled={busy || selecting || section.items.length < 2}>
                     <DeferredContent eager={items.length <= 80} className="h-full [&>[data-slot=card]]:h-full" style={{ contentVisibility: 'auto', containIntrinsicSize: 'auto 360px' }}
                       placeholder={<button type="button" onClick={() => (selecting ? toggle(item.id) : onSelect(item.id))} className="flex w-full flex-col rounded-xl border bg-card p-4 text-left text-sm" style={{ minHeight: cardSize === 'small' ? 260 : cardSize === 'large' ? 440 : 360 }}><span className="mb-4 block w-full flex-1 rounded-md bg-muted" />{item.name}</button>}>
-                      <LibraryLoreCard projectId={projectId} item={item} cardSize={cardSize} selecting={selecting} selected={selectedIds.includes(item.id)} imageConfigured={imageConfigured} onSelect={() => onSelect(item.id)} onToggle={() => toggle(item.id)} onCover={action => setCoverTarget({ id: item.id, action })} onChanged={onChanged} />
+                      <LibraryLoreCard projectId={projectId} item={item} cardSize={cardSize} selecting={selecting} selected={selectedIds.includes(item.id)} imageConfigured={imageConfigured} onSelect={() => onSelect(item.id)} onToggle={() => toggle(item.id)} onCover={action => setCoverTarget({ id: item.id, action })} />
                     </DeferredContent>
                   </LoreIndexSortableCard>
                 ))}
@@ -177,22 +175,16 @@ function LibrarySection({ id, name, icon: Icon, ids, cardSize, disabled, open, o
   )
 }
 
-function LibraryLoreCard({ projectId, item, cardSize, selecting, selected, imageConfigured, onSelect, onToggle, onCover, onChanged }: {
+function LibraryLoreCard({ projectId, item, cardSize, selecting, selected, imageConfigured, onSelect, onToggle, onCover }: {
   projectId: string; item: LoreItem; cardSize: LoreCardSize; selecting: boolean; selected: boolean; imageConfigured: boolean
-  onSelect: () => void; onToggle: () => void; onCover: (action: LoreCoverAction) => void; onChanged: (item: LoreItem) => void
+  onSelect: () => void; onToggle: () => void; onCover: (action: LoreCoverAction) => void
 }) {
-  const { t } = useTranslation(), [saving, setSaving] = useState(false)
+  const { t } = useTranslation()
   const count = item.resolved_materials?.length ?? 0, genLabel = t(loreImageURL(projectId, item) ? 'lore.library.regenerate' : 'lore.library.generateCover')
   const genHint = !imageConfigured ? t('lore.library.configureImage') : !item.enabled ? t('lore.library.enableToGenerate') : genLabel
-  const setEnabled = async (enabled: boolean) => {
-    setSaving(true)
-    try { onChanged(await updateProjectLoreItem(projectId, item.id, { ...item, enabled }, item.updated_at)); notifyLoreUpdated({ projectId, source: 'library' }) }
-    catch (error) { console.error('[lore-card] enabled state update failed', { projectId, itemId: item.id, error }); toast.error(t('lore.library.toggleFailed')) }
-    finally { setSaving(false) }
-  }
+  // Do not pass headerAction here: rendering the card-action slot triggers an Edge 159 renderer crash on the lore overview.
   return (
-    <LoreItemCard projectId={projectId} item={item} cardSize={cardSize} selected={selected} onSelect={selecting ? onToggle : onSelect} descriptionVisibility={cardSize === 'small' ? 'hidden' : 'visible'}
-      headerAction={<div className="flex size-8 items-center justify-center">{selecting ? <Checkbox className="relative after:absolute after:-inset-2" checked={selected} onCheckedChange={onToggle} aria-label={t('lore.library.selectItem', { name: item.name })} /> : <Switch checked={item.enabled} disabled={saving} onCheckedChange={v => void setEnabled(v)} aria-label={t('lore.library.enabledFor', { name: item.name })} title={t(item.enabled ? 'settingPanel.enabled' : 'settingPanel.disabled')} />}</div>}>
+    <LoreItemCard projectId={projectId} item={item} cardSize={cardSize} selected={selected} onSelect={selecting ? onToggle : onSelect} descriptionVisibility={cardSize === 'small' ? 'hidden' : 'visible'}>
       {item.tags?.length > 0 && <CardContent className="flex min-w-0 flex-wrap gap-1">{[...new Set(item.tags.map(loreTagFilterValue))].map(tag => <Badge key={tag} variant="secondary" className="h-auto max-w-full whitespace-normal break-all">{tag === LORE_PROTAGONIST_TAG ? t('lore.library.protagonist') : tag}</Badge>)}</CardContent>}
       {(!selecting || !item.enabled || count > 0) && (
         <CardContent className="mt-auto flex flex-wrap items-center gap-1">
