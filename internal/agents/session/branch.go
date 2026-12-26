@@ -145,17 +145,28 @@ func (s *Store) Branch(ctx context.Context, req BranchRequest) (*Session, error)
 				rec := *v
 				header.ContextRevision++
 				rec.ContextRevision, rec.AgentCommandID, rec.AgentOperationID, rec.AgentCycle, rec.ResolveInterruptionID = header.ContextRevision, "", "", 0, ""
-				err = insertMessageEntry(ctx, conn, branchID, item.kind, &rec.Message, rec.MessageMetadata, "", nonZeroTime(rec.CreatedAt, item.createdAt))
+				var seq int64
+				seq, err = insertMessageEntry(ctx, conn, branchID, item.kind, &rec.Message, rec.MessageMetadata, "", nonZeroTime(rec.CreatedAt, item.createdAt))
+				if err == nil && seq > header.LastContextSeq {
+					header.LastContextSeq = seq
+				}
 			case *contextBatchPayload:
 				batch := *v
 				header.ContextRevision += uint64(len(batch.Messages))
 				batch.ContextRevision = header.ContextRevision
-				err = insertContextBatchEntryTx(ctx, conn, branchID, batch, nonZeroTime(batch.CreatedAt, item.createdAt))
+				var seq int64
+				seq, err = insertContextBatchEntryTx(ctx, conn, branchID, batch, nonZeroTime(batch.CreatedAt, item.createdAt))
+				if err == nil && seq > header.LastContextSeq {
+					header.LastContextSeq = seq
+				}
 			case *clearEntryPayload:
 				marker := *v
 				header.ContextRevision++
 				marker.ContextRevision = header.ContextRevision
 				header.ClearAfterSeq, err = insertClearEntryTx(ctx, conn, branchID, marker, nonZeroTime(marker.CreatedAt, item.createdAt))
+				if err == nil && header.ClearAfterSeq > header.LastContextSeq {
+					header.LastContextSeq = header.ClearAfterSeq
+				}
 			case *DisplayEvent:
 				display := *v
 				display.CreatedAt = nonZeroTime(display.CreatedAt, item.createdAt)
@@ -165,7 +176,16 @@ func (s *Store) Branch(ctx context.Context, req BranchRequest) (*Session, error)
 				if snapshot.runtimeConfig != nil {
 					ext.ConfigRevision = 1
 				}
-				err = insertExternalRecordTx(ctx, conn, branchID, ext, "")
+				var lastCtxSeq, ckptSeq int64
+				lastCtxSeq, ckptSeq, err = insertExternalRecordTx(ctx, conn, branchID, ext, "")
+				if err == nil {
+					if lastCtxSeq > header.LastContextSeq {
+						header.LastContextSeq = lastCtxSeq
+					}
+					if ckptSeq > header.ExternalCheckpointSeq {
+						header.ExternalCheckpointSeq = ckptSeq
+					}
+				}
 			}
 			if err != nil {
 				return err
@@ -182,9 +202,7 @@ func (s *Store) Branch(ctx context.Context, req BranchRequest) (*Session, error)
 		if err := agentcanonical.ValidateImportedTranscript(orderedCanonical); err != nil {
 			return fmt.Errorf("branched canonical transcript is invalid: %w", err)
 		}
-		if extProj, err := loadExternalProjection(ctx, conn, branchID, header.ClearAfterSeq); err != nil {
-			return err
-		} else if err := extProj.RequireIdle(); err != nil {
+		if err := requireExternalIdleQuery(ctx, conn, branchID, header.ClearAfterSeq); err != nil {
 			return fmt.Errorf("branched session external state is not idle: %w", err)
 		}
 		for _, stream := range snapshot.capabilityStreams {
@@ -207,7 +225,7 @@ func (s *Store) Branch(ctx context.Context, req BranchRequest) (*Session, error)
 			}
 			records, err := buildCapabilityChangeRecords(nil, filtered)
 			if err == nil {
-				_, err = appendAgentRecordsWithSeqTx(ctx, conn, remappedKey, remappedCanonical, branchID, false, 0, records, nil)
+				_, err = appendAgentRecordsWithSeqTx(ctx, db, conn, remappedKey, remappedCanonical, branchID, false, 0, records, nil)
 			}
 			if err != nil {
 				return err
@@ -271,7 +289,7 @@ func captureBranchSnapshot(ctx context.Context, db *sessionDB, sourceID, targetM
 		if err != nil || !foundHeader {
 			return cmp.Or(err, fmt.Errorf("%w: %s", ErrSessionNotFound, sourceID))
 		}
-		extProj, err := loadExternalProjection(ctx, tx, sourceID, header.ClearAfterSeq)
+		extOps, err := loadExternalOpMetaQuery(ctx, tx, sourceID)
 		if err != nil {
 			return err
 		}
@@ -334,7 +352,7 @@ func captureBranchSnapshot(ctx context.Context, db *sessionDB, sourceID, targetM
 				ts, hasSfx := strings.CutSuffix(mid, "-"+strconv.Itoa(pos))
 				legacyMatch := meta.MessageID == "" && v.CreatedAt.IsZero() && (targetMessageID == fmt.Sprintf("history-%d", pos) || (hasPfx && hasSfx && ts != "" && strings.Trim(ts, "0123456789.") == ""))
 				if candidateID == targetMessageID || legacyMatch {
-					if isIncompleteExternalOutput(&extProj, meta.RunID, meta.MessageID) {
+					if isIncompleteExternalOutput(extOps, header.ClearAfterSeq, meta.RunID, meta.MessageID) {
 						return ErrBranchTargetNotFound
 					}
 					found, targetSeq, targetMeta, targetMsgID, targetCreated = true, seq, meta, candidateID, nonZeroTime(v.CreatedAt, createdAt)

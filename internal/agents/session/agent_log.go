@@ -17,9 +17,12 @@ import (
 	"denova/internal/agents/sessionjournal"
 
 	"github.com/alfredxw/denova/agent"
+	agentschema "github.com/alfredxw/denova/agent/schema"
 	agentsession "github.com/alfredxw/denova/agent/session"
 	agentcanonical "github.com/alfredxw/denova/agent/session/canonical"
 )
+
+const recoveryCheckpointInterval = 64
 
 type sqliteAgentLog struct {
 	db                        *sessionDB
@@ -91,8 +94,11 @@ func DeleteStoreAgentKey(ctx context.Context, sessionsDir string, key agentsessi
 		}
 		defer releaseLease()
 		return db.withWriteTx(ctx, func(conn *sql.Conn) error {
-			_, err := conn.ExecContext(ctx, `DELETE FROM agent_sessions WHERE canonical_key = ?`, ck)
-			return err
+			if _, err := conn.ExecContext(ctx, `DELETE FROM agent_sessions WHERE canonical_key = ?`, ck); err != nil {
+				return err
+			}
+			db.deferAfterCommit(func() { db.evictRecoveryCache(ck) })
+			return nil
 		})
 	})
 }
@@ -142,7 +148,7 @@ func openSQLiteAgentLog(ctx context.Context, sessionsDir, sessionID string, key 
 				return nil, err
 			}
 			if err := db.withWriteTx(ctx, func(conn *sql.Conn) error {
-				_, err := conn.ExecContext(ctx, `INSERT OR IGNORE INTO agent_sessions (canonical_key, key_json, session_id, is_child, revision, recovery_json, updated_at) VALUES (?, ?, '', 1, 0, '', ?)`, ck, keyJSON, time.Now().UTC().UnixNano())
+				_, err := conn.ExecContext(ctx, `INSERT OR IGNORE INTO agent_sessions (canonical_key, key_json, session_id, is_child, revision, recovery_revision, recovery_json, updated_at) VALUES (?, ?, '', 1, 0, 0, '', ?)`, ck, keyJSON, time.Now().UTC().UnixNano())
 				return err
 			}); err != nil {
 				return nil, err
@@ -175,7 +181,11 @@ func scanAgentRecord(scan func(...any) error) (agentsession.Record, error) {
 }
 
 func queryAgentRecords(ctx context.Context, q sqlQuerier, canonicalKey string, visit func(agentsession.Record) error) error {
-	return eachRow(ctx, q, `SELECT revision, kind, version, data_json FROM agent_log_records WHERE canonical_key = ? ORDER BY revision ASC`, []any{canonicalKey}, func(rows *sql.Rows) error {
+	return queryAgentRecordsAfter(ctx, q, canonicalKey, 0, visit)
+}
+
+func queryAgentRecordsAfter(ctx context.Context, q sqlQuerier, canonicalKey string, afterRev int64, visit func(agentsession.Record) error) error {
+	return eachRow(ctx, q, `SELECT revision, kind, version, data_json FROM agent_log_records WHERE canonical_key = ? AND revision > ? ORDER BY revision ASC`, []any{canonicalKey, afterRev}, func(rows *sql.Rows) error {
 		rec, err := scanAgentRecord(rows.Scan)
 		if err != nil {
 			return err
@@ -199,7 +209,7 @@ func (l *sqliteAgentLog) Replay(ctx context.Context, apply func(agentsession.Rec
 func (l *sqliteAgentLog) Append(ctx context.Context, expected agentsession.Revision, records ...agentsession.Record) (nextRev agentsession.Revision, err error) {
 	return nextRev, l.withLock(ctx, true, func(ctx context.Context) error {
 		return l.db.withWriteTx(ctx, func(conn *sql.Conn) error {
-			nextRev, err = appendAgentRecordsWithSeqTx(ctx, conn, l.key, l.canonicalKey, l.sessionID, l.isChild, expected, records, nil)
+			nextRev, err = appendAgentRecordsWithSeqTx(ctx, l.db, conn, l.key, l.canonicalKey, l.sessionID, l.isChild, expected, records, nil)
 			return err
 		})
 	})
@@ -207,8 +217,11 @@ func (l *sqliteAgentLog) Append(ctx context.Context, expected agentsession.Revis
 func (l *sqliteAgentLog) Delete(ctx context.Context) error {
 	return l.withLock(ctx, true, func(ctx context.Context) error {
 		return l.db.withWriteTx(ctx, func(conn *sql.Conn) error {
-			_, err := conn.ExecContext(ctx, `DELETE FROM agent_sessions WHERE canonical_key = ?`, l.canonicalKey)
-			return err
+			if _, err := conn.ExecContext(ctx, `DELETE FROM agent_sessions WHERE canonical_key = ?`, l.canonicalKey); err != nil {
+				return err
+			}
+			l.db.deferAfterCommit(func() { l.db.evictRecoveryCache(l.canonicalKey) })
+			return nil
 		})
 	})
 }
@@ -249,30 +262,128 @@ func (l *sqliteAgentLog) Close() error {
 	return result
 }
 
-func loadAgentSessionState(ctx context.Context, q sqlQuerier, canonicalKey string) (rev int64, recoveryJSON string, exists bool, err error) {
-	if err = q.QueryRowContext(ctx, `SELECT revision, recovery_json FROM agent_sessions WHERE canonical_key = ?`, canonicalKey).Scan(&rev, &recoveryJSON); errors.Is(err, sql.ErrNoRows) {
-		return 0, "", false, nil
+func loadAgentSessionRevisions(ctx context.Context, q sqlQuerier, canonicalKey string) (rev, recoveryRev int64, exists bool, err error) {
+	if err = q.QueryRowContext(ctx, `SELECT revision, recovery_revision FROM agent_sessions WHERE canonical_key = ?`, canonicalKey).Scan(&rev, &recoveryRev); errors.Is(err, sql.ErrNoRows) {
+		return 0, 0, false, nil
 	}
-	return rev, recoveryJSON, err == nil, err
+	return rev, recoveryRev, err == nil, err
 }
-func decodeOrRebuildRecoveryIndex(ctx context.Context, q sqlQuerier, canonicalKey string, rev int64, recoveryJSON string) (*agent.RecoveryIndex, error) {
-	if recoveryJSON != "" {
-		if idx, err := decodeJSONString[agent.RecoveryIndex](recoveryJSON); err == nil && idx.Revision == agentsession.Revision(rev) {
-			return &idx, nil
+
+func (db *sessionDB) takeRecoveryCache(canonicalKey string) *agent.RecoveryIndex {
+	if db == nil {
+		return nil
+	}
+	db.recoveryMu.Lock()
+	defer db.recoveryMu.Unlock()
+	idx := db.recoveryCache[canonicalKey]
+	if idx != nil {
+		delete(db.recoveryCache, canonicalKey)
+		db.recoveryOrder = slices.DeleteFunc(db.recoveryOrder, func(k string) bool { return k == canonicalKey })
+	}
+	return idx
+}
+
+func (db *sessionDB) putRecoveryCache(canonicalKey string, idx *agent.RecoveryIndex) {
+	if db == nil || idx == nil {
+		return
+	}
+	db.recoveryMu.Lock()
+	defer db.recoveryMu.Unlock()
+	if db.recoveryCache == nil {
+		db.recoveryCache = map[string]*agent.RecoveryIndex{}
+	}
+	if _, exists := db.recoveryCache[canonicalKey]; exists {
+		db.recoveryOrder = slices.DeleteFunc(db.recoveryOrder, func(k string) bool { return k == canonicalKey })
+	}
+	db.recoveryCache[canonicalKey] = idx
+	db.recoveryOrder = append(db.recoveryOrder, canonicalKey)
+	for len(db.recoveryOrder) > maxCachedRecoveryIndexes {
+		victim := db.recoveryOrder[0]
+		db.recoveryOrder = db.recoveryOrder[1:]
+		delete(db.recoveryCache, victim)
+	}
+}
+
+func (db *sessionDB) evictRecoveryCache(canonicalKey string) {
+	if db == nil {
+		return
+	}
+	db.recoveryMu.Lock()
+	delete(db.recoveryCache, canonicalKey)
+	db.recoveryOrder = slices.DeleteFunc(db.recoveryOrder, func(k string) bool { return k == canonicalKey })
+	db.recoveryMu.Unlock()
+}
+
+func (db *sessionDB) clearRecoveryCache() {
+	if db == nil {
+		return
+	}
+	db.recoveryMu.Lock()
+	clear(db.recoveryCache)
+	db.recoveryOrder = db.recoveryOrder[:0]
+	db.recoveryMu.Unlock()
+}
+
+func loadAgentSessionState(ctx context.Context, q sqlQuerier, canonicalKey string) (rev, recoveryRev int64, recoveryJSON string, exists bool, err error) {
+	if err = q.QueryRowContext(ctx, `SELECT revision, recovery_revision, recovery_json FROM agent_sessions WHERE canonical_key = ?`, canonicalKey).Scan(&rev, &recoveryRev, &recoveryJSON); errors.Is(err, sql.ErrNoRows) {
+		return 0, 0, "", false, nil
+	}
+	return rev, recoveryRev, recoveryJSON, err == nil, err
+}
+
+func decodeOrRebuildRecoveryIndex(ctx context.Context, q sqlQuerier, canonicalKey string, rev, recoveryRev int64, recoveryJSON string) (*agent.RecoveryIndex, error) {
+	if recoveryJSON != "" && recoveryRev > 0 && recoveryRev <= rev {
+		if idx, err := decodeJSONString[agent.RecoveryIndex](recoveryJSON); err == nil && idx.Revision == agentsession.Revision(recoveryRev) {
+			if recoveryRev == rev {
+				return &idx, nil
+			}
+			if err := queryAgentRecordsAfter(ctx, q, canonicalKey, recoveryRev, idx.Apply); err == nil && idx.Revision == agentsession.Revision(rev) {
+				return &idx, nil
+			}
 		}
 	}
 	idx := &agent.RecoveryIndex{}
 	return idx, queryAgentRecords(ctx, q, canonicalKey, idx.Apply)
 }
+
 func loadOrRebuildRecoveryIndex(ctx context.Context, q sqlQuerier, canonicalKey string) (*agent.RecoveryIndex, error) {
-	rev, recoveryJSON, exists, err := loadAgentSessionState(ctx, q, canonicalKey)
+	rev, recoveryRev, recoveryJSON, exists, err := loadAgentSessionState(ctx, q, canonicalKey)
 	if err != nil || !exists {
 		return &agent.RecoveryIndex{}, err
 	}
-	return decodeOrRebuildRecoveryIndex(ctx, q, canonicalKey, rev, recoveryJSON)
+	return decodeOrRebuildRecoveryIndex(ctx, q, canonicalKey, rev, recoveryRev, recoveryJSON)
 }
 
-func appendAgentRecordsWithSeqTx(ctx context.Context, conn *sql.Conn, key agentsession.Key, canonicalKey, sessionID string, isChild bool, expected agentsession.Revision, records []agentsession.Record, explicitAfterSeqs []int64) (agentsession.Revision, error) {
+func isSettlementAgentRecord(rec agentsession.Record) bool {
+	if rec.Kind == "turn.finished" {
+		return true
+	}
+	if rec.Kind != "turn.interrupted" {
+		return false
+	}
+	var turn struct {
+		Status agentschema.ResultStatus `json:"status"`
+	}
+	return json.Unmarshal(rec.Data, &turn) == nil && turn.Status != agentschema.ResultSuspended
+}
+
+func hasSettlementAgentRecord(records []agentsession.Record) bool {
+	return slices.ContainsFunc(records, isSettlementAgentRecord)
+}
+
+func recoveryIndexHasActiveRun(idx *agent.RecoveryIndex) bool {
+	if idx == nil {
+		return false
+	}
+	for _, entry := range idx.Records {
+		if entry.RunID != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func appendAgentRecordsWithSeqTx(ctx context.Context, db *sessionDB, conn *sql.Conn, key agentsession.Key, canonicalKey, sessionID string, isChild bool, expected agentsession.Revision, records []agentsession.Record, explicitAfterSeqs []int64) (agentsession.Revision, error) {
 	for _, rec := range records {
 		if err := agentsession.ValidateRecord(rec); err != nil {
 			return 0, err
@@ -281,7 +392,7 @@ func appendAgentRecordsWithSeqTx(ctx context.Context, conn *sql.Conn, key agents
 			return 0, fmt.Errorf("%w: embedded root Agent session cannot persist session.transcript", agentsession.ErrInvalidRecord)
 		}
 	}
-	currentRev, recoveryJSON, exists, err := loadAgentSessionState(ctx, conn, canonicalKey)
+	currentRev, recoveryRev, exists, err := loadAgentSessionRevisions(ctx, conn, canonicalKey)
 	if err != nil {
 		return 0, err
 	}
@@ -292,10 +403,14 @@ func appendAgentRecordsWithSeqTx(ctx context.Context, conn *sql.Conn, key agents
 	if len(records) == 0 {
 		return cur, nil
 	}
-	idx := &agent.RecoveryIndex{}
-	if exists {
-		if idx, err = decodeOrRebuildRecoveryIndex(ctx, conn, canonicalKey, currentRev, recoveryJSON); err != nil {
-			return cur, err
+	idx := db.takeRecoveryCache(canonicalKey)
+	if idx == nil || idx.Revision != cur {
+		if exists {
+			if idx, err = loadOrRebuildRecoveryIndex(ctx, conn, canonicalKey); err != nil {
+				return cur, err
+			}
+		} else {
+			idx = &agent.RecoveryIndex{}
 		}
 	}
 	var defaultAfterSeq int64
@@ -308,7 +423,7 @@ func appendAgentRecordsWithSeqTx(ctx context.Context, conn *sql.Conn, key agents
 		if err != nil {
 			return 0, err
 		}
-		if _, err := conn.ExecContext(ctx, `INSERT INTO agent_sessions (canonical_key, key_json, session_id, is_child, revision, recovery_json, updated_at) VALUES (?, ?, ?, ?, 0, '', ?)`, canonicalKey, keyRaw, sessionID, boolInt(isChild), now); err != nil {
+		if _, err := conn.ExecContext(ctx, `INSERT INTO agent_sessions (canonical_key, key_json, session_id, is_child, revision, recovery_revision, recovery_json, updated_at) VALUES (?, ?, ?, ?, 0, 0, '', ?)`, canonicalKey, keyRaw, sessionID, boolInt(isChild), now); err != nil {
 			return 0, err
 		}
 	}
@@ -330,13 +445,21 @@ func appendAgentRecordsWithSeqTx(ctx context.Context, conn *sql.Conn, key agents
 			return cur, err
 		}
 	}
-	encodedIdx, err := encodeJSONString(idx)
-	if err == nil {
-		_, err = conn.ExecContext(ctx, `UPDATE agent_sessions SET revision = ?, recovery_json = ?, updated_at = ? WHERE canonical_key = ?`, int64(next), encodedIdx, now, canonicalKey)
-	}
-	if err != nil {
+	// Persist recovery_json only when a Run settles (after retire strips active tool bodies)
+	// or on periodic idle boundaries, keeping mid-run tool steps O(1) in SQLite WAL.
+	flushCheckpoint := hasSettlementAgentRecord(records) || (int64(next)-recoveryRev >= recoveryCheckpointInterval && !recoveryIndexHasActiveRun(idx))
+	if flushCheckpoint {
+		encodedIdx, err := encodeJSONString(idx)
+		if err != nil {
+			return cur, err
+		}
+		if _, err = conn.ExecContext(ctx, `UPDATE agent_sessions SET revision = ?, recovery_revision = ?, recovery_json = ?, updated_at = ? WHERE canonical_key = ?`, int64(next), int64(next), encodedIdx, now, canonicalKey); err != nil {
+			return cur, err
+		}
+	} else if _, err = conn.ExecContext(ctx, `UPDATE agent_sessions SET revision = ?, updated_at = ? WHERE canonical_key = ?`, int64(next), now, canonicalKey); err != nil {
 		return cur, err
 	}
+	db.deferAfterCommit(func() { db.putRecoveryCache(canonicalKey, idx) })
 	return next, nil
 }
 
@@ -360,7 +483,7 @@ func applyCapabilityRowTx(ctx context.Context, conn *sql.Conn, canonicalKey stri
 	return err
 }
 
-func applyCanonicalCheckpointTx(ctx context.Context, conn *sql.Conn, sessionID string, checkpoint agentcanonical.CanonicalCheckpoint, contextRevision string) error {
+func applyCanonicalCheckpointTx(ctx context.Context, db *sessionDB, conn *sql.Conn, sessionID string, checkpoint agentcanonical.CanonicalCheckpoint, contextRevision string) error {
 	if checkpoint == nil {
 		return nil
 	}
@@ -375,7 +498,7 @@ func applyCanonicalCheckpointTx(ctx context.Context, conn *sql.Conn, sessionID s
 	if err != nil {
 		return err
 	}
-	_, err = appendAgentRecordsWithSeqTx(ctx, conn, normalized, ck, sessionID, false, value.ExpectedRevision, value.Records, nil)
+	_, err = appendAgentRecordsWithSeqTx(ctx, db, conn, normalized, ck, sessionID, false, value.ExpectedRevision, value.Records, nil)
 	return err
 }
 
@@ -403,6 +526,10 @@ func (s *Session) UpdateCapabilities(ctx context.Context, key agentsession.Key, 
 	}
 	ctx = cmp.Or(ctx, context.Background())
 	normalized, ck, err := normalizeAgentKey(key)
+	if err != nil {
+		return err
+	}
+	db, err := s.getDB()
 	if err != nil {
 		return err
 	}
@@ -436,7 +563,7 @@ func (s *Session) UpdateCapabilities(ctx context.Context, key agentsession.Key, 
 		if err != nil {
 			return false, err
 		}
-		_, err = appendAgentRecordsWithSeqTx(ctx, conn, normalized, ck, s.ID, false, agentsession.Revision(currentRev), records, nil)
+		_, err = appendAgentRecordsWithSeqTx(ctx, db, conn, normalized, ck, s.ID, false, agentsession.Revision(currentRev), records, nil)
 		return false, err
 	})
 }

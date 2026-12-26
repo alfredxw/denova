@@ -18,13 +18,16 @@ import (
 	agentattachment "denova/internal/agents/attachment"
 	"denova/internal/agents/conversationconfig"
 
+	"github.com/alfredxw/denova/agent"
 	agentschema "github.com/alfredxw/denova/agent/schema"
 	_ "modernc.org/sqlite"
 )
 
 const (
-	sessionDBFilename   = "sessions.db"
-	maxResidentSessions = 32
+	sessionDBFilename        = "sessions.db"
+	maxResidentSessions      = 32
+	maxCachedRecoveryIndexes = 64
+	sessionSchemaUserVer     = 3
 )
 
 var (
@@ -41,17 +44,24 @@ var (
 const sessionSchemaSQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS store_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, incarnation TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', parent_session_id TEXT NOT NULL DEFAULT '', branch_entry_id TEXT NOT NULL DEFAULT '', runtime_config_json TEXT NOT NULL DEFAULT '', runtime_config_revision INTEGER NOT NULL DEFAULT 0, context_revision INTEGER NOT NULL DEFAULT 0, clear_after_seq INTEGER NOT NULL DEFAULT 0, pending_interrupt_json TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, incarnation TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', parent_session_id TEXT NOT NULL DEFAULT '', branch_entry_id TEXT NOT NULL DEFAULT '', runtime_config_json TEXT NOT NULL DEFAULT '', runtime_config_revision INTEGER NOT NULL DEFAULT 0, context_revision INTEGER NOT NULL DEFAULT 0, clear_after_seq INTEGER NOT NULL DEFAULT 0, last_context_seq INTEGER NOT NULL DEFAULT 0, external_checkpoint_seq INTEGER NOT NULL DEFAULT 0, pending_interrupt_json TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_sessions_updated ON sessions(updated_at DESC);
 CREATE TABLE IF NOT EXISTS session_entries (seq INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, entry_id TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL, role TEXT NOT NULL DEFAULT '', run_id TEXT NOT NULL DEFAULT '', command_id TEXT NOT NULL DEFAULT '', operation_id TEXT NOT NULL DEFAULT '', cycle INTEGER NOT NULL DEFAULT 0, commit_hash TEXT NOT NULL DEFAULT '', batch_seq INTEGER NOT NULL DEFAULT -1, context_revision INTEGER NOT NULL DEFAULT 0, is_visible INTEGER NOT NULL DEFAULT 0, is_canonical INTEGER NOT NULL DEFAULT 0, search_text TEXT NOT NULL DEFAULT '', payload_json TEXT NOT NULL, overlay_json TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_entries_session_seq ON session_entries(session_id, seq);
+CREATE INDEX IF NOT EXISTS idx_entries_session_kind_seq ON session_entries(session_id, kind, seq);
 CREATE INDEX IF NOT EXISTS idx_entries_session_visible ON session_entries(session_id, is_visible, seq DESC);
 CREATE INDEX IF NOT EXISTS idx_entries_session_canonical ON session_entries(session_id, is_canonical, seq ASC);
 CREATE INDEX IF NOT EXISTS idx_entries_session_entry_id ON session_entries(session_id, entry_id) WHERE entry_id != '';
 CREATE INDEX IF NOT EXISTS idx_entries_session_cmd ON session_entries(session_id, command_id) WHERE command_id != '';
 CREATE INDEX IF NOT EXISTS idx_entries_session_ext ON session_entries(session_id, kind, seq ASC) WHERE kind = 'external';
+CREATE TABLE IF NOT EXISTS external_operations (session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, operation_id TEXT NOT NULL, command_id TEXT NOT NULL, input_command_id TEXT NOT NULL DEFAULT '', guidance_count INTEGER NOT NULL DEFAULT 0, fingerprint TEXT NOT NULL, config_revision INTEGER NOT NULL, status TEXT NOT NULL, accepted_seq INTEGER NOT NULL, closed_seq INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (session_id, operation_id));
+CREATE INDEX IF NOT EXISTS idx_ext_ops_session_status ON external_operations(session_id, status);
+CREATE INDEX IF NOT EXISTS idx_ext_ops_session_accepted ON external_operations(session_id, accepted_seq);
+CREATE TABLE IF NOT EXISTS external_operation_tools (session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, operation_id TEXT NOT NULL, execution_id TEXT NOT NULL, name TEXT NOT NULL, recovery TEXT NOT NULL, started_seq INTEGER NOT NULL, finished_seq INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (session_id, operation_id, execution_id));
+CREATE INDEX IF NOT EXISTS idx_ext_tools_session_started ON external_operation_tools(session_id, started_seq);
+CREATE INDEX IF NOT EXISTS idx_ext_tools_session_open ON external_operation_tools(session_id, finished_seq) WHERE finished_seq = 0;
 CREATE TABLE IF NOT EXISTS session_kv_records (session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, key TEXT NOT NULL, revision INTEGER NOT NULL, value_json TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (session_id, key));
-CREATE TABLE IF NOT EXISTS agent_sessions (canonical_key TEXT PRIMARY KEY, key_json TEXT NOT NULL, session_id TEXT NOT NULL DEFAULT '', is_child INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 0, recovery_json TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS agent_sessions (canonical_key TEXT PRIMARY KEY, key_json TEXT NOT NULL, session_id TEXT NOT NULL DEFAULT '', is_child INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 0, recovery_revision INTEGER NOT NULL DEFAULT 0, recovery_json TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_agent_sessions_session ON agent_sessions(session_id) WHERE session_id != '';
 CREATE INDEX IF NOT EXISTS idx_agent_sessions_child ON agent_sessions(is_child);
 CREATE TABLE IF NOT EXISTS agent_log_records (canonical_key TEXT NOT NULL REFERENCES agent_sessions(canonical_key) ON DELETE CASCADE, revision INTEGER NOT NULL, kind TEXT NOT NULL, version INTEGER NOT NULL, after_entry_seq INTEGER NOT NULL DEFAULT 0, data_json TEXT NOT NULL, PRIMARY KEY (canonical_key, revision));
@@ -72,6 +82,10 @@ type (
 		refs           int
 		writer, reader *sql.DB
 		writeMu        sync.Mutex
+		afterCommit    []func()
+		recoveryMu     sync.Mutex
+		recoveryCache  map[string]*agent.RecoveryIndex
+		recoveryOrder  []string
 		leaseMu        sync.Mutex
 		leases         map[string]chan struct{}
 	}
@@ -306,6 +320,7 @@ func (s *Store) deleteSessionsLocked(ids []string, guardLast bool) error {
 				removed = true
 			}
 		}
+		db.deferAfterCommit(db.clearRecoveryCache)
 		return nil
 	}); err != nil {
 		return fmt.Errorf("delete conversation: %w", err)
@@ -442,7 +457,7 @@ func withExistingDB(dir string, fn func(*sessionDB) error) error {
 	return fn(db)
 }
 func openRawSessionDB(cleanDir, dbPath string) (*sessionDB, error) {
-	baseURI := (&url.URL{Scheme: "file", Path: "/" + strings.TrimPrefix(filepath.ToSlash(dbPath), "/")}).String() + "?_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&"
+	baseURI := (&url.URL{Scheme: "file", Path: "/" + strings.TrimPrefix(filepath.ToSlash(dbPath), "/")}).String() + "?_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_pragma=cache_size(-32768)&_pragma=temp_store(MEMORY)&"
 	openPool := func(params string, conns int) (*sql.DB, error) {
 		pool, err := sql.Open("sqlite", baseURI+params)
 		if err == nil {
@@ -455,16 +470,32 @@ func openRawSessionDB(cleanDir, dbPath string) (*sessionDB, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open session sqlite writer: %w", err)
 	}
-	if _, err := writer.Exec(sessionSchemaSQL); err != nil {
-		_ = writer.Close()
-		return nil, fmt.Errorf("initialize session sqlite schema: %w", err)
+	var userVer int
+	_ = writer.QueryRow(`PRAGMA user_version`).Scan(&userVer)
+	if userVer == 0 {
+		if _, err := writer.Exec(sessionSchemaSQL); err != nil {
+			_ = writer.Close()
+			return nil, fmt.Errorf("initialize session sqlite schema: %w", err)
+		}
+		if _, err := writer.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, sessionSchemaUserVer)); err != nil {
+			_ = writer.Close()
+			return nil, fmt.Errorf("update session sqlite user_version: %w", err)
+		}
+	} else if userVer < sessionSchemaUserVer {
+		if err := migrateSessionDB(context.Background(), writer, dbPath, userVer); err != nil {
+			_ = writer.Close()
+			return nil, err
+		}
 	}
 	reader, err := openPool("_pragma=query_only(ON)", 4)
 	if err != nil {
 		_ = writer.Close()
 		return nil, fmt.Errorf("open session sqlite reader: %w", err)
 	}
-	return &sessionDB{key: dbPath, dir: cleanDir, path: dbPath, writer: writer, reader: reader, leases: map[string]chan struct{}{}}, nil
+	return &sessionDB{
+		key: dbPath, dir: cleanDir, path: dbPath, writer: writer, reader: reader,
+		recoveryCache: map[string]*agent.RecoveryIndex{}, leases: map[string]chan struct{}{},
+	}, nil
 }
 func (db *sessionDB) release() error {
 	if db == nil {
@@ -490,7 +521,7 @@ func (db *sessionDB) closeNow() error {
 		result = errors.Join(result, db.reader.Close())
 	}
 	if db.writer != nil {
-		if _, err := db.writer.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+		if _, err := db.writer.Exec(`PRAGMA wal_checkpoint(PASSIVE)`); err != nil {
 			slog.Warn("[agents/session] sqlite wal checkpoint on close failed", "path", db.path, "error", err)
 		}
 		result = errors.Join(result, db.writer.Close())
@@ -523,6 +554,8 @@ func (db *sessionDB) withWriteTx(ctx context.Context, fn func(conn *sql.Conn) er
 	}
 	db.writeMu.Lock()
 	defer db.writeMu.Unlock()
+	db.afterCommit = db.afterCommit[:0]
+	defer func() { db.afterCommit = db.afterCommit[:0] }()
 	conn, err := db.writer.Conn(ctx)
 	if err != nil {
 		return fmt.Errorf("acquire sqlite write connection: %w", err)
@@ -539,7 +572,18 @@ func (db *sessionDB) withWriteTx(ctx context.Context, fn func(conn *sql.Conn) er
 		_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
 		return fmt.Errorf("commit sqlite transaction: %w", err)
 	}
+	for _, hook := range db.afterCommit {
+		hook()
+	}
 	return nil
+}
+
+// deferAfterCommit registers a callback executed only after the active withWriteTx commits.
+// Caller must hold db.writeMu (i.e. be inside withWriteTx).
+func (db *sessionDB) deferAfterCommit(fn func()) {
+	if db != nil && fn != nil {
+		db.afterCommit = append(db.afterCommit, fn)
+	}
 }
 func (db *sessionDB) acquireAgentLease(ctx context.Context, canonicalKey string) (func(), error) {
 	ctx = cmp.Or(ctx, context.Background())
@@ -638,7 +682,11 @@ func (h *sessionHeaderRow) appendMessageTx(ctx context.Context, exec sqlExecer, 
 	if deriveTitle {
 		h.Title = maybeDeriveTitle(h.Title, msg, meta.DisplayContent)
 	}
-	return insertMessageEntry(ctx, exec, h.ID, kind, msg, meta, commitHash, createdAt)
+	seq, err := insertMessageEntry(ctx, exec, h.ID, kind, msg, meta, commitHash, createdAt)
+	if err == nil && seq > h.LastContextSeq {
+		h.LastContextSeq = seq
+	}
+	return err
 }
 func insertJSONEntry(ctx context.Context, exec sqlExecer, e entryInsert, payload any) (int64, error) {
 	if payload != nil {
@@ -675,23 +723,24 @@ func upsertSessionHeaderTx(ctx context.Context, exec sqlExecer, row sessionHeade
 			return err
 		}
 	}
-	_, err = exec.ExecContext(ctx, `INSERT INTO sessions (id, incarnation, title, parent_session_id, branch_entry_id, runtime_config_json, runtime_config_revision, context_revision, clear_after_seq, pending_interrupt_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET incarnation = excluded.incarnation, title = excluded.title, runtime_config_json = excluded.runtime_config_json, runtime_config_revision = excluded.runtime_config_revision, context_revision = excluded.context_revision, clear_after_seq = excluded.clear_after_seq, pending_interrupt_json = excluded.pending_interrupt_json, created_at = excluded.created_at, updated_at = excluded.updated_at`,
+	row.LastContextSeq = max(row.LastContextSeq, row.ClearAfterSeq, row.ExternalCheckpointSeq)
+	_, err = exec.ExecContext(ctx, `INSERT INTO sessions (id, incarnation, title, parent_session_id, branch_entry_id, runtime_config_json, runtime_config_revision, context_revision, clear_after_seq, last_context_seq, external_checkpoint_seq, pending_interrupt_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET incarnation = excluded.incarnation, title = excluded.title, runtime_config_json = excluded.runtime_config_json, runtime_config_revision = excluded.runtime_config_revision, context_revision = excluded.context_revision, clear_after_seq = excluded.clear_after_seq, last_context_seq = excluded.last_context_seq, external_checkpoint_seq = excluded.external_checkpoint_seq, pending_interrupt_json = excluded.pending_interrupt_json, created_at = excluded.created_at, updated_at = excluded.updated_at`,
 		row.ID, row.Incarnation, row.Title, row.ParentSessionID, row.BranchEntryID,
-		cfgJSON, cfgRev, int64(row.ContextRevision), row.ClearAfterSeq, intrJSON, row.CreatedAt.UnixNano(), row.UpdatedAt.UnixNano())
+		cfgJSON, cfgRev, int64(row.ContextRevision), row.ClearAfterSeq, row.LastContextSeq, row.ExternalCheckpointSeq, intrJSON, row.CreatedAt.UnixNano(), row.UpdatedAt.UnixNano())
 	return err
 }
 func loadSessionHeader(ctx context.Context, q sqlQuerier, id string) (sessionHeaderRow, bool, error) {
 	var row sessionHeaderRow
 	var cfgJSON, intrJSON string
-	var cfgRev, ctxRev, clearSeq, createdNS, updatedNS int64
-	if err := q.QueryRowContext(ctx, `SELECT id, incarnation, title, parent_session_id, branch_entry_id, runtime_config_json, runtime_config_revision, context_revision, clear_after_seq, pending_interrupt_json, created_at, updated_at FROM sessions WHERE id = ?`, id).
-		Scan(&row.ID, &row.Incarnation, &row.Title, &row.ParentSessionID, &row.BranchEntryID, &cfgJSON, &cfgRev, &ctxRev, &clearSeq, &intrJSON, &createdNS, &updatedNS); err != nil {
+	var cfgRev, ctxRev, clearSeq, lastCtxSeq, extCkptSeq, createdNS, updatedNS int64
+	if err := q.QueryRowContext(ctx, `SELECT id, incarnation, title, parent_session_id, branch_entry_id, runtime_config_json, runtime_config_revision, context_revision, clear_after_seq, last_context_seq, external_checkpoint_seq, pending_interrupt_json, created_at, updated_at FROM sessions WHERE id = ?`, id).
+		Scan(&row.ID, &row.Incarnation, &row.Title, &row.ParentSessionID, &row.BranchEntryID, &cfgJSON, &cfgRev, &ctxRev, &clearSeq, &lastCtxSeq, &extCkptSeq, &intrJSON, &createdNS, &updatedNS); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return sessionHeaderRow{}, false, nil
 		}
 		return sessionHeaderRow{}, false, err
 	}
-	row.RuntimeConfigRevision, row.ContextRevision, row.ClearAfterSeq = uint64(cfgRev), uint64(ctxRev), clearSeq
+	row.RuntimeConfigRevision, row.ContextRevision, row.ClearAfterSeq, row.LastContextSeq, row.ExternalCheckpointSeq = uint64(cfgRev), uint64(ctxRev), clearSeq, lastCtxSeq, extCkptSeq
 	row.CreatedAt, row.UpdatedAt = time.Unix(0, createdNS).UTC(), time.Unix(0, updatedNS).UTC()
 	var err1, err2 error
 	row.RuntimeConfig, err1 = decodeOptJSON[conversationconfig.Config](cfgJSON, "session runtime config")

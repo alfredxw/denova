@@ -125,6 +125,10 @@ func (s *Session) CommitDomainMessageContext(ctx context.Context, intent DomainC
 	if strings.TrimSpace(intent.Hash) == "" || actualHash != strings.TrimSpace(intent.Hash) {
 		return receipt, fmt.Errorf("%w: intent hash does not match message", ErrDomainCommitIdentityConflict)
 	}
+	db, err := s.getDB()
+	if err != nil {
+		return receipt, err
+	}
 	return receipt, s.withSessionWriteTx(ctx, func(conn *sql.Conn, h *sessionHeaderRow) (bool, error) {
 		if existing, _, hit, err := findDomainCommitQuery(ctx, conn, s.ID, identity, intent.Message.Role, actualHash); err != nil || hit {
 			receipt = existing
@@ -148,7 +152,7 @@ func (s *Session) CommitDomainMessageContext(ctx context.Context, intent DomainC
 		if err := h.appendMessageTx(ctx, conn, kind, &msg, meta, actualHash, now, true); err != nil {
 			return false, err
 		}
-		if err := applyCanonicalCheckpointTx(ctx, conn, s.ID, intent.Checkpoint, strconv.FormatUint(h.ContextRevision, 10)); err != nil {
+		if err := applyCanonicalCheckpointTx(ctx, db, conn, s.ID, intent.Checkpoint, strconv.FormatUint(h.ContextRevision, 10)); err != nil {
 			return false, err
 		}
 		h.UpdatedAt = now
@@ -252,6 +256,10 @@ func (s *Session) CommitContextBatch(ctx context.Context, expected ContextCursor
 	if err = agentcanonical.ValidateContextCommitMessages(clones); err != nil {
 		return receipt, fmt.Errorf("invalid Agent context batch messages: %w", err)
 	}
+	db, err := s.getDB()
+	if err != nil {
+		return receipt, err
+	}
 	return receipt, s.withSessionWriteTx(ctx, func(conn *sql.Conn, h *sessionHeaderRow) (bool, error) {
 		if existing, hit, err := findContextBatchTx(ctx, conn, s.ID, h.ClearAfterSeq, identity, sequence, values); err != nil || hit {
 			receipt = existing
@@ -269,10 +277,14 @@ func (s *Session) CommitContextBatch(ctx context.Context, expected ContextCursor
 			return false, revisionConflictErr(expected.Revision, h.ContextRevision)
 		}
 		now, nextRev := time.Now().UTC(), h.ContextRevision+uint64(len(values))
-		if err := insertContextBatchEntryTx(ctx, conn, s.ID, contextBatchPayload{Identity: identity, Sequence: sequence, Messages: values, ContextRevision: nextRev, CreatedAt: now}, now); err != nil {
+		seq, err := insertContextBatchEntryTx(ctx, conn, s.ID, contextBatchPayload{Identity: identity, Sequence: sequence, Messages: values, ContextRevision: nextRev, CreatedAt: now}, now)
+		if err != nil {
 			return false, err
 		}
-		if err := applyCanonicalCheckpointTx(ctx, conn, s.ID, checkpoint, strconv.FormatUint(nextRev, 10)); err != nil {
+		if seq > h.LastContextSeq {
+			h.LastContextSeq = seq
+		}
+		if err := applyCanonicalCheckpointTx(ctx, db, conn, s.ID, checkpoint, strconv.FormatUint(nextRev, 10)); err != nil {
 			return false, err
 		}
 		h.ContextRevision, h.UpdatedAt = nextRev, now

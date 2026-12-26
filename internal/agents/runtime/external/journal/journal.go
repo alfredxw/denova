@@ -261,6 +261,50 @@ func (p *Projection) RequireIdle() error {
 
 func (p *Projection) Reset() { *p = Projection{} }
 
+func (p Projection) Clone() Projection {
+	out := Projection{}
+	if p.Checkpoint != nil {
+		cp := *p.Checkpoint
+		out.Checkpoint = &cp
+	}
+	if len(p.Operations) > 0 {
+		out.Operations = make(map[string]*Operation, len(p.Operations))
+		for id, op := range p.Operations {
+			if op == nil {
+				continue
+			}
+			cp := *op
+			if op.Closed != nil {
+				closed := *op.Closed
+				cp.Closed = &closed
+			}
+			if len(op.Tools) > 0 {
+				cp.Tools = make(map[string]ToolState, len(op.Tools))
+				for execID, tool := range op.Tools {
+					t := tool
+					if tool.Finished != nil {
+						fin := *tool.Finished
+						t.Finished = &fin
+					}
+					cp.Tools[execID] = t
+				}
+			}
+			out.Operations[id] = &cp
+		}
+	}
+	return out
+}
+
+func (p *Projection) ApplyRecord(rec Record, loc Locator) error {
+	if err := rec.Validate(); err != nil {
+		return err
+	}
+	if p.Operations == nil {
+		p.Operations = map[string]*Operation{}
+	}
+	return p.applyRecord(rec, p.Operations[rec.OperationID], loc)
+}
+
 func (p *Projection) Apply(source conversationjournal.Record) (bool, error) {
 	rec, err := decode[Record](source.Payload)
 	if err != nil {
@@ -274,14 +318,8 @@ func (p *Projection) Apply(source conversationjournal.Record) (bool, error) {
 	if rec.Type != RecordType {
 		return false, nil
 	}
-	if err := rec.Validate(); err != nil {
-		return true, err
-	}
-	if p.Operations == nil {
-		p.Operations = map[string]*Operation{}
-	}
 	loc := Locator{Cursor: source.Location.Cursor, Index: source.Location.RecordIndex}
-	return true, p.applyRecord(rec, p.Operations[rec.OperationID], loc)
+	return true, p.ApplyRecord(rec, loc)
 }
 
 func (p *Projection) applyRecord(rec Record, op *Operation, loc Locator) error {

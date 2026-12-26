@@ -337,7 +337,7 @@ type (
 		ID, Incarnation, Title, ParentSessionID, BranchEntryID string
 		RuntimeConfig                                          *conversationconfig.Config
 		RuntimeConfigRevision, ContextRevision                 uint64
-		ClearAfterSeq                                          int64
+		ClearAfterSeq, LastContextSeq, ExternalCheckpointSeq   int64
 		PendingInterrupt                                       *Interruption
 		CreatedAt, UpdatedAt                                   time.Time
 	}

@@ -337,9 +337,7 @@ func (s *Session) updateRuntimeConfig(cfg conversationconfig.Config, expectedRev
 			case expectedRevision == 0 || h.RuntimeConfigRevision != expectedRevision:
 				return false, fmt.Errorf("%w: have=%d want=%d", conversationconfig.ErrRevisionConflict, h.RuntimeConfigRevision, expectedRevision)
 			}
-			if extProj, err := loadExternalProjection(context.Background(), conn, s.ID, h.ClearAfterSeq); err != nil {
-				return false, err
-			} else if err := extProj.RequireIdle(); err != nil {
+			if err := requireExternalIdleQuery(context.Background(), conn, s.ID, h.ClearAfterSeq); err != nil {
 				return false, err
 			}
 		}
@@ -375,27 +373,25 @@ func displaySearchText(event DisplayEvent) string {
 	}
 	return strings.Join(strings.Fields(event.Content), " ")
 }
-func insertMessageEntry(ctx context.Context, exec sqlExecer, sessionID, kind string, msg *agentschema.Message, meta MessageMetadata, commitHash string, createdAt time.Time) error {
+func insertMessageEntry(ctx context.Context, exec sqlExecer, sessionID, kind string, msg *agentschema.Message, meta MessageMetadata, commitHash string, createdAt time.Time) (int64, error) {
 	visible, searchText := kind == entryKindMessage, ""
 	if visible && !meta.SubAgent && (msg.Role == agentschema.User || msg.Role == agentschema.Assistant) {
 		searchText = strings.Join(strings.Fields(firstNonEmpty(meta.DisplayContent, msg.Content)), " ")
 	}
-	_, err := insertJSONEntry(ctx, exec, entryInsert{
+	return insertJSONEntry(ctx, exec, entryInsert{
 		SessionID: sessionID, EntryID: meta.MessageID, Kind: kind, Role: string(msg.Role), RunID: meta.RunID,
 		CommandID: meta.AgentCommandID, OperationID: meta.AgentOperationID, Cycle: meta.AgentCycle,
 		CommitHash: commitHash, ContextRevision: meta.ContextRevision,
 		IsVisible: visible, IsCanonical: true, SearchText: searchText, CreatedAt: createdAt,
 	}, messageEntryPayload{Type: kind, CreatedAt: createdAt, Message: *msg, MessageMetadata: meta})
-	return err
 }
-func insertContextBatchEntryTx(ctx context.Context, exec sqlExecer, sessionID string, batch contextBatchPayload, createdAt time.Time) error {
+func insertContextBatchEntryTx(ctx context.Context, exec sqlExecer, sessionID string, batch contextBatchPayload, createdAt time.Time) (int64, error) {
 	batch.Type = entryKindContextBatch
-	_, err := insertJSONEntry(ctx, exec, entryInsert{
+	return insertJSONEntry(ctx, exec, entryInsert{
 		SessionID: sessionID, Kind: entryKindContextBatch, CommandID: batch.Identity.CommandID,
 		OperationID: batch.Identity.OperationID, Cycle: batch.Identity.Cycle, BatchSeq: batch.Sequence,
 		ContextRevision: batch.ContextRevision, IsCanonical: true, CreatedAt: createdAt,
 	}, batch)
-	return err
 }
 func insertClearEntryTx(ctx context.Context, exec sqlExecer, sessionID string, marker clearEntryPayload, createdAt time.Time) (int64, error) {
 	marker.Type = entryKindClear

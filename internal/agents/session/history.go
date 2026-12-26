@@ -36,6 +36,11 @@ type (
 		status *string
 		ask    *AskInteraction
 	}
+	externalOpMeta struct {
+		commandID   string
+		status      externaljournal.Status
+		acceptedSeq int64
+	}
 )
 
 func (s *Session) ReadHistoryPage(ctx context.Context, before, limit int) (HistoryPage, error) {
@@ -58,38 +63,80 @@ func (s *Session) ReadHistoryPage(ctx context.Context, before, limit int) (Histo
 			page = HistoryPage{Entries: []HistoryEntry{}, NextBefore: requestedStart, HasMore: requestedStart > 0, Total: total}
 			return nil
 		}
-		extProj, err := loadExternalProjection(ctx, tx, s.ID, header.ClearAfterSeq)
-		if err != nil {
-			return err
-		}
-		type rawVisibleRow struct {
-			kind, role, payloadJSON, overlayJSON string
-			createdAt                            time.Time
+		type metaRow struct {
+			seq        int64
+			kind, role string
 		}
 		candidateStart := max(0, end-max(limit, historyPageMaxRows))
-		descRows := make([]rawVisibleRow, 0, end-candidateStart)
-		if err := eachRow(ctx, tx, `SELECT kind, role, payload_json, overlay_json, created_at FROM session_entries WHERE session_id = ? AND is_visible = 1 ORDER BY seq DESC LIMIT ? OFFSET ?`,
+		metaRows := make([]metaRow, 0, end-candidateStart)
+		if err := eachRow(ctx, tx, `SELECT seq, kind, role FROM session_entries WHERE session_id = ? AND is_visible = 1 ORDER BY seq DESC LIMIT ? OFFSET ?`,
 			[]any{s.ID, end - candidateStart, total - end}, func(rows *sql.Rows) error {
-				var r rawVisibleRow
-				var createdNS int64
-				if err := rows.Scan(&r.kind, &r.role, &r.payloadJSON, &r.overlayJSON, &createdNS); err != nil {
+				var m metaRow
+				if err := rows.Scan(&m.seq, &m.kind, &m.role); err != nil {
 					return err
 				}
-				r.createdAt = time.Unix(0, createdNS).UTC()
-				descRows = append(descRows, r)
+				metaRows = append(metaRows, m)
 				return nil
 			}); err != nil {
 			return err
 		}
-		for i := end - 1 - requestedStart; i >= 0 && i < len(descRows); i++ {
-			if descRows[i].kind == entryKindClear || (descRows[i].kind == entryKindMessage && descRows[i].role == "user") {
-				descRows = descRows[:i+1]
+		for i := end - 1 - requestedStart; i >= 0 && i < len(metaRows); i++ {
+			if metaRows[i].kind == entryKindClear || (metaRows[i].kind == entryKindMessage && metaRows[i].role == "user") {
+				metaRows = metaRows[:i+1]
 				break
+			}
+		}
+		type rawVisibleRow struct {
+			seq                                  int64
+			kind, role, payloadJSON, overlayJSON string
+			createdAt                            time.Time
+		}
+		descRows := make([]rawVisibleRow, 0, len(metaRows))
+		var startedSeqs []int64
+		needExtOps := false
+		if len(metaRows) > 0 {
+			endSeq, startSeq := metaRows[0].seq, metaRows[len(metaRows)-1].seq
+			if err := eachRow(ctx, tx, `SELECT seq, kind, role, payload_json, overlay_json, created_at FROM session_entries WHERE session_id = ? AND is_visible = 1 AND seq >= ? AND seq <= ? ORDER BY seq DESC`,
+				[]any{s.ID, startSeq, endSeq}, func(rows *sql.Rows) error {
+					var r rawVisibleRow
+					var createdNS int64
+					if err := rows.Scan(&r.seq, &r.kind, &r.role, &r.payloadJSON, &r.overlayJSON, &createdNS); err != nil {
+						return err
+					}
+					r.createdAt = time.Unix(0, createdNS).UTC()
+					if r.kind == entryKindMessage || r.kind == entryKindExternal {
+						needExtOps = true
+					}
+					if r.kind == entryKindExternal && r.role == string(externaljournal.ToolStarted) {
+						startedSeqs = append(startedSeqs, r.seq)
+					}
+					descRows = append(descRows, r)
+					return nil
+				}); err != nil {
+				return err
+			}
+		}
+		var extOps map[string]externalOpMeta
+		if needExtOps {
+			extOps, err = loadExternalOpMetaQuery(ctx, tx, s.ID)
+			if err != nil {
+				return err
+			}
+		}
+		var finishedPayloads map[int64]string
+		if len(startedSeqs) > 0 {
+			finishedPayloads, err = loadExternalFinishedPayloadsQuery(ctx, tx, s.ID, startedSeqs)
+			if err != nil {
+				return err
 			}
 		}
 		entries, totalBytes := make([]HistoryEntry, 0, len(descRows)), 0
 		for _, r := range descRows {
-			entry, ok, err := decodeVisibleHistoryRow(r.kind, r.payloadJSON, r.overlayJSON, r.createdAt, &extProj)
+			finishedPayload := finishedPayloads[r.seq]
+			if finishedPayload == "" {
+				finishedPayload = r.overlayJSON
+			}
+			entry, ok, err := decodeVisibleHistoryRow(r.kind, r.payloadJSON, finishedPayload, r.createdAt, extOps, header.ClearAfterSeq)
 			if err != nil {
 				return err
 			}
@@ -134,7 +181,51 @@ func (s *Session) ReadHistoryPage(ctx context.Context, before, limit int) (Histo
 	})
 }
 
-func decodeVisibleHistoryRow(kind, payloadJSON, overlayJSON string, createdAt time.Time, extProj *externaljournal.Projection) (HistoryEntry, bool, error) {
+func loadExternalOpMetaQuery(ctx context.Context, q sqlQuerier, sessionID string) (map[string]externalOpMeta, error) {
+	var ops map[string]externalOpMeta
+	return ops, eachRow(ctx, q, `SELECT operation_id, command_id, status, accepted_seq FROM external_operations WHERE session_id = ?`,
+		[]any{sessionID}, func(rows *sql.Rows) error {
+			var opID, cmdID, status string
+			var acceptedSeq int64
+			if err := rows.Scan(&opID, &cmdID, &status, &acceptedSeq); err != nil {
+				return err
+			}
+			if ops == nil {
+				ops = make(map[string]externalOpMeta)
+			}
+			ops[opID] = externalOpMeta{commandID: cmdID, status: externaljournal.Status(status), acceptedSeq: acceptedSeq}
+			return nil
+		})
+}
+
+func loadExternalFinishedPayloadsQuery(ctx context.Context, q sqlQuerier, sessionID string, startedSeqs []int64) (map[int64]string, error) {
+	if len(startedSeqs) == 0 {
+		return nil, nil
+	}
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(startedSeqs)), ",")
+	args := make([]any, 0, len(startedSeqs)+1)
+	args = append(args, sessionID)
+	for _, seq := range startedSeqs {
+		args = append(args, seq)
+	}
+	var payloads map[int64]string
+	return payloads, eachRow(ctx, q,
+		`SELECT t.started_seq, e.payload_json FROM external_operation_tools t JOIN session_entries e ON e.seq = t.finished_seq WHERE t.session_id = ? AND t.finished_seq > 0 AND t.started_seq IN (`+placeholders+`)`,
+		args, func(rows *sql.Rows) error {
+			var startedSeq int64
+			var payload string
+			if err := rows.Scan(&startedSeq, &payload); err != nil {
+				return err
+			}
+			if payloads == nil {
+				payloads = make(map[int64]string, len(startedSeqs))
+			}
+			payloads[startedSeq] = payload
+			return nil
+		})
+}
+
+func decodeVisibleHistoryRow(kind, payloadJSON, finishedPayload string, createdAt time.Time, extOps map[string]externalOpMeta, clearAfterSeq int64) (HistoryEntry, bool, error) {
 	switch kind {
 	case entryKindClear:
 		marker, err := decodeJSONString[clearEntryPayload](payloadJSON)
@@ -147,7 +238,7 @@ func decodeVisibleHistoryRow(kind, payloadJSON, overlayJSON string, createdAt ti
 		msg := rec.Message
 		return HistoryEntry{
 			Type: entryKindMessage, ID: rec.MessageID,
-			Canonical:    isBranchableCanonicalAssistant(msg, rec.MessageMetadata) && !isIncompleteExternalOutput(extProj, rec.RunID, rec.MessageID),
+			Canonical:    isBranchableCanonicalAssistant(msg, rec.MessageMetadata) && !isIncompleteExternalOutput(extOps, clearAfterSeq, rec.RunID, rec.MessageID),
 			DisplayPhase: rec.DisplayPhase, Role: string(msg.Role), Content: cmp.Or(rec.DisplayContent, msg.Content), ReasoningContent: msg.ReasoningContent,
 			Attachments: slices.Clone(msg.Attachments), Message: &msg, CreatedAt: nonZeroTime(rec.CreatedAt, createdAt),
 			RunID: rec.RunID, AgentKind: rec.AgentKind, AgentName: rec.AgentName, RootAgentName: rec.RootAgentName,
@@ -170,11 +261,13 @@ func decodeVisibleHistoryRow(kind, payloadJSON, overlayJSON string, createdAt ti
 			if err != nil {
 				return HistoryEntry{}, false, err
 			}
-			if event.Ask != nil && extProj != nil && extProj.Operations[record.OperationID] != nil {
-				event.Ask.AgentCommandID = extProj.Operations[record.OperationID].CommandID
+			if event.Ask != nil {
+				if op, ok := extOps[record.OperationID]; ok {
+					event.Ask.AgentCommandID = op.commandID
+				}
 			}
-			if overlayJSON != "" {
-				finishedRec, err := decodeJSONString[externaljournal.Record](overlayJSON)
+			if finishedPayload != "" {
+				finishedRec, err := decodeJSONString[externaljournal.Record](finishedPayload)
 				if err != nil {
 					return HistoryEntry{}, false, err
 				}
@@ -282,8 +375,12 @@ func hydrateNativeAskSlotsQuery(ctx context.Context, q sqlQuerier, sessionID str
 func isBranchableCanonicalAssistant(msg agentschema.Message, meta MessageMetadata) bool {
 	return msg.Role == agentschema.Assistant && !meta.SubAgent && !meta.ContextOnly && len(msg.ToolCalls) == 0 && (msg.Content != "" || msg.ReasoningContent != "")
 }
-func isIncompleteExternalOutput(proj *externaljournal.Projection, runID, messageID string) bool {
-	return proj != nil && runID != "" && messageID != "" && proj.Operations[runID] != nil && proj.Operations[runID].Status != externaljournal.Completed && messageID == proj.Operations[runID].ID+"-output"
+func isIncompleteExternalOutput(extOps map[string]externalOpMeta, clearAfterSeq int64, runID, messageID string) bool {
+	if runID == "" || messageID == "" {
+		return false
+	}
+	op, ok := extOps[runID]
+	return ok && op.acceptedSeq > clearAfterSeq && op.status != externaljournal.Completed && messageID == runID+"-output"
 }
 func IsTranscriptMessage(entry HistoryEntry) bool {
 	return entry.Type == "message" && !entry.SubAgent && entry.Status != "discarded" && (entry.Content != "" || len(entry.Attachments) > 0) && (entry.Role == "user" || entry.Role == "assistant")

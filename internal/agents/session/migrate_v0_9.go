@@ -211,7 +211,11 @@ func importV09SessionFileTx(ctx context.Context, conn *sql.Conn, id, filePath st
 				header.ContextRevision++
 				ts := advanceTime(header.UpdatedAt.Add(time.Millisecond))
 				header.Title = maybeDeriveTitle(header.Title, &msg, "")
-				writeErr = insertMessageEntry(ctx, conn, id, entryKindMessage, &msg, MessageMetadata{ContextRevision: header.ContextRevision}, "", ts)
+				var seq int64
+				seq, writeErr = insertMessageEntry(ctx, conn, id, entryKindMessage, &msg, MessageMetadata{ContextRevision: header.ContextRevision}, "", ts)
+				if writeErr == nil && seq > header.LastContextSeq {
+					header.LastContextSeq = seq
+				}
 			}
 		case env.Type == entryKindMessage || env.Type == entryKindContextMessage:
 			if rec, err := decodeJSON[messageEntryPayload](raw); err == nil {
@@ -220,17 +224,28 @@ func importV09SessionFileTx(ctx context.Context, conn *sql.Conn, id, filePath st
 				if rec.AgentCommandID != "" && rec.AgentOperationID != "" && rec.AgentCycle > 0 {
 					commitHash, _ = domainMessageHash(rec.Message, rec.MessageMetadata)
 				}
-				writeErr = insertMessageEntry(ctx, conn, id, env.Type, &rec.Message, rec.MessageMetadata, commitHash, advanceTime(rec.CreatedAt))
+				var seq int64
+				seq, writeErr = insertMessageEntry(ctx, conn, id, env.Type, &rec.Message, rec.MessageMetadata, commitHash, advanceTime(rec.CreatedAt))
+				if writeErr == nil && seq > header.LastContextSeq {
+					header.LastContextSeq = seq
+				}
 			}
 		case env.Type == entryKindContextBatch:
 			if batch, err := decodeJSON[contextBatchPayload](raw); err == nil {
 				batch.ContextRevision = bumpRev(batch.ContextRevision, uint64(len(batch.Messages)))
-				writeErr = insertContextBatchEntryTx(ctx, conn, id, batch, advanceTime(batch.CreatedAt))
+				var seq int64
+				seq, writeErr = insertContextBatchEntryTx(ctx, conn, id, batch, advanceTime(batch.CreatedAt))
+				if writeErr == nil && seq > header.LastContextSeq {
+					header.LastContextSeq = seq
+				}
 			}
 		case env.Type == entryKindClear:
 			if marker, err := decodeJSON[clearEntryPayload](raw); err == nil {
 				marker.ContextRevision = bumpRev(marker.ContextRevision, 1)
 				header.ClearAfterSeq, writeErr = insertClearEntryTx(ctx, conn, id, marker, advanceTime(marker.CreatedAt))
+				if writeErr == nil && header.ClearAfterSeq > header.LastContextSeq {
+					header.LastContextSeq = header.ClearAfterSeq
+				}
 			}
 		case env.Type == entryKindDisplay:
 			if ev, err := decodeJSON[DisplayEvent](raw); err == nil && strings.TrimSpace(ev.Role) != "" {
@@ -266,7 +281,16 @@ func importV09SessionFileTx(ctx context.Context, conn *sql.Conn, id, filePath st
 		case env.Type == externaljournal.RecordType:
 			if ext, err := decodeJSON[externaljournal.Record](raw); err == nil {
 				advanceTime(ext.CreatedAt)
-				writeErr = insertExternalRecordTx(ctx, conn, id, ext, "")
+				var lastCtxSeq, ckptSeq int64
+				lastCtxSeq, ckptSeq, writeErr = insertExternalRecordTx(ctx, conn, id, ext, "")
+				if writeErr == nil {
+					if lastCtxSeq > header.LastContextSeq {
+						header.LastContextSeq = lastCtxSeq
+					}
+					if ckptSeq > header.ExternalCheckpointSeq {
+						header.ExternalCheckpointSeq = ckptSeq
+					}
+				}
 			}
 		case env.Type == sessionjournal.RecordType:
 			if je, err := decodeJSON[sessionjournal.Envelope](raw); err == nil {
@@ -294,7 +318,7 @@ func importV09SessionFileTx(ctx context.Context, conn *sql.Conn, id, filePath st
 	}
 	for _, stream := range agentStreams {
 		if len(stream.records) > 0 {
-			if _, err := appendAgentRecordsWithSeqTx(ctx, conn, stream.key, stream.ck, id, false, 0, stream.records, stream.afterSeqs); err != nil {
+			if _, err := appendAgentRecordsWithSeqTx(ctx, nil, conn, stream.key, stream.ck, id, false, 0, stream.records, stream.afterSeqs); err != nil {
 				slog.Warn("[agents/session] skipped incompatible v0.9.0 embedded agent stream", "session_id", id, "key", stream.ck, "error", err)
 			}
 		}
@@ -388,7 +412,7 @@ func importV09ChildrenDirTx(ctx context.Context, conn *sql.Conn, childrenDir str
 		if len(records) == 0 {
 			continue
 		}
-		if _, err := appendAgentRecordsWithSeqTx(ctx, conn, key, ck, "", true, 0, records, nil); err != nil {
+		if _, err := appendAgentRecordsWithSeqTx(ctx, nil, conn, key, ck, "", true, 0, records, nil); err != nil {
 			slog.Warn("[agents/session] skipped unreadable v0.9.0 child session during migration", "key", ck, "error", err)
 			continue
 		}

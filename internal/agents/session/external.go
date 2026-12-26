@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"reflect"
 	"slices"
 	"time"
@@ -70,10 +71,7 @@ func (s *Session) UpdateExternal(ctx context.Context, expectedRevision uint64, p
 			}
 			return false, err
 		}
-		probe, err := convertViaJSON[externaljournal.Projection](state.Projection)
-		if err != nil {
-			return false, err
-		}
+		probe := state.Projection.Clone()
 		bodies := make([]string, len(change.Records))
 		for i, record := range change.Records {
 			if record.ConfigRevision != expectedRevision {
@@ -86,7 +84,7 @@ func (s *Session) UpdateExternal(ctx context.Context, expectedRevision uint64, p
 			if err != nil {
 				return false, err
 			}
-			if _, err := probe.Apply(conversationjournal.Record{Payload: body, Location: conversationjournal.Location{Cursor: state.Cursor + conversationjournal.Cursor(i) + 1}}); err != nil {
+			if err := probe.ApplyRecord(record, externaljournal.Locator{Cursor: state.Cursor + conversationjournal.Cursor(i) + 1}); err != nil {
 				return false, err
 			}
 			bodies[i] = string(body)
@@ -110,8 +108,15 @@ func (s *Session) UpdateExternal(ctx context.Context, expectedRevision uint64, p
 			}
 		}
 		for i, record := range change.Records {
-			if err := insertExternalRecordTx(ctx, conn, s.ID, record, bodies[i]); err != nil {
+			lastCtxSeq, ckptSeq, err := insertExternalRecordTx(ctx, conn, s.ID, record, bodies[i])
+			if err != nil {
 				return false, err
+			}
+			if lastCtxSeq > h.LastContextSeq {
+				h.LastContextSeq = lastCtxSeq
+			}
+			if ckptSeq > h.ExternalCheckpointSeq {
+				h.ExternalCheckpointSeq = ckptSeq
 			}
 			if record.CreatedAt.After(now) {
 				now = record.CreatedAt
@@ -148,11 +153,10 @@ func validateExternalRecordForState(state ExternalState, change ExternalTransact
 	return nil
 }
 
-func insertExternalRecordTx(ctx context.Context, exec sqlExecer, sessionID string, record externaljournal.Record, body string) error {
-	var err error
+func insertExternalRecordTx(ctx context.Context, exec sqlExecer, sessionID string, record externaljournal.Record, body string) (lastCtxSeq, ckptSeq int64, err error) {
 	if body == "" {
 		if body, err = encodeJSONString(record); err != nil {
-			return err
+			return 0, 0, err
 		}
 	}
 	var entryID string
@@ -160,35 +164,87 @@ func insertExternalRecordTx(ctx context.Context, exec sqlExecer, sessionID strin
 	switch record.Kind {
 	case externaljournal.ToolStarted:
 		if started, err := decodeJSON[externaljournal.StartedTool](record.Data); err != nil {
-			return err
+			return 0, 0, err
 		} else {
 			entryID, isVisible = started.ExecutionID, true
 		}
 	case externaljournal.ToolFinished:
 		if finished, err := decodeJSON[externaljournal.FinishedTool](record.Data); err != nil {
-			return err
+			return 0, 0, err
 		} else {
 			entryID, isCanonical = finished.ExecutionID, true
 		}
 	case externaljournal.OperationClosed:
 		if usage, err := ExternalUsageDisplay(record); err != nil {
-			return err
+			return 0, 0, err
 		} else if usage != nil {
 			entryID, isVisible = usage.ID, true
 		}
 	}
-	if _, err := insertJSONEntry(ctx, exec, entryInsert{
+	seq, err := insertJSONEntry(ctx, exec, entryInsert{
 		SessionID: sessionID, EntryID: entryID, Kind: entryKindExternal, Role: string(record.Kind),
 		RunID: record.OperationID, OperationID: record.OperationID,
 		IsVisible: isVisible, IsCanonical: isCanonical, PayloadJSON: body, CreatedAt: nonZeroTime(record.CreatedAt, time.Now().UTC()),
-	}, nil); err != nil {
-		return err
+	}, nil)
+	if err != nil {
+		return 0, 0, err
 	}
-	if record.Kind == externaljournal.ToolFinished && entryID != "" {
-		_, err = exec.ExecContext(ctx, `UPDATE session_entries SET overlay_json = ? WHERE session_id = ? AND kind = 'external' AND role = ? AND operation_id = ? AND entry_id = ?`,
-			body, sessionID, string(externaljournal.ToolStarted), record.OperationID, entryID)
+	ckptSeq, err = applyExternalIndexTx(ctx, exec, sessionID, seq, record)
+	if err != nil {
+		return 0, 0, err
 	}
-	return err
+	if record.Kind == externaljournal.ToolFinished || record.Kind == externaljournal.ContextCheckpoint {
+		lastCtxSeq = seq
+	}
+	return lastCtxSeq, ckptSeq, nil
+}
+
+func applyExternalIndexTx(ctx context.Context, exec sqlExecer, sessionID string, seq int64, record externaljournal.Record) (int64, error) {
+	switch record.Kind {
+	case externaljournal.OperationAccepted:
+		acc, err := decodeJSON[externaljournal.Accepted](record.Data)
+		if err != nil {
+			return 0, err
+		}
+		_, err = exec.ExecContext(ctx, `INSERT OR REPLACE INTO external_operations (session_id, operation_id, command_id, input_command_id, guidance_count, fingerprint, config_revision, status, accepted_seq, closed_seq) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
+			sessionID, record.OperationID, acc.CommandID, acc.InputCommandID, acc.GuidanceCount, acc.Fingerprint, int64(record.ConfigRevision), string(externaljournal.Running), seq)
+		return 0, err
+	case externaljournal.GuidanceDelivered:
+		d, err := decodeJSON[externaljournal.DeliveredGuidance](record.Data)
+		if err != nil {
+			return 0, err
+		}
+		_, err = exec.ExecContext(ctx, `UPDATE external_operations SET guidance_count = ? WHERE session_id = ? AND operation_id = ?`, d.Count, sessionID, record.OperationID)
+		return 0, err
+	case externaljournal.ToolStarted:
+		started, err := decodeJSON[externaljournal.StartedTool](record.Data)
+		if err != nil {
+			return 0, err
+		}
+		_, err = exec.ExecContext(ctx, `INSERT OR REPLACE INTO external_operation_tools (session_id, operation_id, execution_id, name, recovery, started_seq, finished_seq) VALUES (?, ?, ?, ?, ?, ?, 0)`,
+			sessionID, record.OperationID, started.ExecutionID, started.Tool, string(started.Recovery), seq)
+		return 0, err
+	case externaljournal.ToolFinished:
+		finished, err := decodeJSON[externaljournal.FinishedTool](record.Data)
+		if err != nil {
+			return 0, err
+		}
+		_, err = exec.ExecContext(ctx, `UPDATE external_operation_tools SET finished_seq = ? WHERE session_id = ? AND operation_id = ? AND execution_id = ?`,
+			seq, sessionID, record.OperationID, finished.ExecutionID)
+		return 0, err
+	case externaljournal.OperationClosed:
+		closed, err := decodeJSON[externaljournal.Closed](record.Data)
+		if err != nil {
+			return 0, err
+		}
+		_, err = exec.ExecContext(ctx, `UPDATE external_operations SET status = ?, closed_seq = ? WHERE session_id = ? AND operation_id = ?`,
+			string(closed.Status), seq, sessionID, record.OperationID)
+		return 0, err
+	case externaljournal.ContextCheckpoint:
+		return seq, nil
+	default:
+		return 0, fmt.Errorf("unknown external runtime record kind %q", record.Kind)
+	}
 }
 
 func (s *Session) ReadExternal(ctx context.Context, read func(ExternalState) error) error {
@@ -206,15 +262,15 @@ func (s *Session) ReadExternal(ctx context.Context, read func(ExternalState) err
 }
 
 func buildExternalStateQuery(ctx context.Context, q sqlQuerier, latestReader *sql.DB, header sessionHeaderRow) (ExternalState, error) {
-	proj, err := loadExternalProjection(ctx, q, header.ID, header.ClearAfterSeq)
+	proj, err := loadExternalProjection(ctx, q, header.ID, header.ClearAfterSeq, header.ExternalCheckpointSeq)
 	if err != nil {
 		return ExternalState{}, err
 	}
-	var maxSeq, lastCtxSeq int64
-	if err := q.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0), COALESCE(MAX(CASE WHEN is_canonical = 1 OR kind = 'clear' OR (kind = 'external' AND role IN (?, ?)) THEN seq ELSE 0 END), 0) FROM session_entries WHERE session_id = ?`,
-		string(externaljournal.ToolFinished), string(externaljournal.ContextCheckpoint), header.ID).Scan(&maxSeq, &lastCtxSeq); err != nil {
+	maxSeq, _, err := queryScalar[int64](ctx, q, `SELECT COALESCE(MAX(seq), 0) FROM session_entries WHERE session_id = ?`, header.ID)
+	if err != nil {
 		return ExternalState{}, err
 	}
+	lastCtxSeq := max(header.LastContextSeq, header.ClearAfterSeq, header.ExternalCheckpointSeq)
 	selection, _ := header.runtimeConfigSnapshot()
 	return ExternalState{
 		Incarnation: header.Incarnation, Cursor: conversationjournal.Cursor(maxSeq),
@@ -229,18 +285,80 @@ func buildExternalStateQuery(ctx context.Context, q sqlQuerier, latestReader *sq
 	}, nil
 }
 
-func loadExternalProjection(ctx context.Context, q sqlQuerier, sessionID string, afterSeq int64) (externaljournal.Projection, error) {
+func loadExternalProjection(ctx context.Context, q sqlQuerier, sessionID string, afterSeq, checkpointSeq int64) (externaljournal.Projection, error) {
 	var proj externaljournal.Projection
-	return proj, eachRow(ctx, q, `SELECT seq, payload_json FROM session_entries WHERE session_id = ? AND kind = 'external' AND seq > ? ORDER BY seq ASC`,
+	if err := eachRow(ctx, q, `SELECT operation_id, command_id, input_command_id, guidance_count, fingerprint, config_revision, status, accepted_seq, closed_seq FROM external_operations WHERE session_id = ? AND accepted_seq > ? ORDER BY accepted_seq ASC`,
 		[]any{sessionID, afterSeq}, func(rows *sql.Rows) error {
-			var seq int64
-			var payload string
-			if err := rows.Scan(&seq, &payload); err != nil {
+			var op externaljournal.Operation
+			var status string
+			var cfgRev, acceptedSeq, closedSeq int64
+			if err := rows.Scan(&op.ID, &op.CommandID, &op.InputCommandID, &op.GuidanceCount, &op.Fingerprint, &cfgRev, &status, &acceptedSeq, &closedSeq); err != nil {
 				return err
 			}
-			_, err := proj.Apply(conversationjournal.Record{Location: conversationjournal.Location{Cursor: conversationjournal.Cursor(seq)}, Payload: json.RawMessage(payload)})
-			return err
-		})
+			op.ConfigRevision = uint64(cfgRev)
+			op.Status = externaljournal.Status(status)
+			op.Accepted = externaljournal.Locator{Cursor: conversationjournal.Cursor(acceptedSeq)}
+			if closedSeq > 0 {
+				loc := externaljournal.Locator{Cursor: conversationjournal.Cursor(closedSeq)}
+				op.Closed = &loc
+			}
+			op.Tools = map[string]externaljournal.ToolState{}
+			if proj.Operations == nil {
+				proj.Operations = map[string]*externaljournal.Operation{}
+			}
+			cp := op
+			proj.Operations[op.ID] = &cp
+			return nil
+		}); err != nil {
+		return externaljournal.Projection{}, err
+	}
+	if len(proj.Operations) > 0 {
+		if err := eachRow(ctx, q, `SELECT operation_id, execution_id, name, recovery, started_seq, finished_seq FROM external_operation_tools WHERE session_id = ? AND started_seq > ? ORDER BY started_seq ASC`,
+			[]any{sessionID, afterSeq}, func(rows *sql.Rows) error {
+				var opID, execID, name, recovery string
+				var startedSeq, finishedSeq int64
+				if err := rows.Scan(&opID, &execID, &name, &recovery, &startedSeq, &finishedSeq); err != nil {
+					return err
+				}
+				op := proj.Operations[opID]
+				if op == nil {
+					return nil
+				}
+				tool := externaljournal.ToolState{
+					Name: name, Recovery: externaljournal.Recovery(recovery),
+					Started: externaljournal.Locator{Cursor: conversationjournal.Cursor(startedSeq)},
+				}
+				if finishedSeq > 0 {
+					loc := externaljournal.Locator{Cursor: conversationjournal.Cursor(finishedSeq)}
+					tool.Finished = &loc
+				}
+				op.Tools[execID] = tool
+				return nil
+			}); err != nil {
+			return externaljournal.Projection{}, err
+		}
+	}
+	if checkpointSeq > afterSeq {
+		loc := externaljournal.Locator{Cursor: conversationjournal.Cursor(checkpointSeq)}
+		proj.Checkpoint = &loc
+	}
+	return proj, nil
+}
+
+func requireExternalIdleQuery(ctx context.Context, q sqlQuerier, sessionID string, afterSeq int64) error {
+	if _, busy, err := queryScalar[int](ctx, q, `SELECT 1 FROM external_operations WHERE session_id = ? AND accepted_seq > ? AND status = ? LIMIT 1`,
+		sessionID, afterSeq, string(externaljournal.Running)); err != nil {
+		return err
+	} else if busy {
+		return externaljournal.ErrBusy
+	}
+	if _, openTool, err := queryScalar[int](ctx, q, `SELECT 1 FROM external_operation_tools WHERE session_id = ? AND started_seq > ? AND finished_seq = 0 LIMIT 1`,
+		sessionID, afterSeq); err != nil {
+		return err
+	} else if openTool {
+		return externaljournal.ErrBusy
+	}
+	return nil
 }
 
 func readExternalRecordQuery(ctx context.Context, q sqlQuerier, sessionID string, locator externaljournal.Locator) (externaljournal.Record, error) {
