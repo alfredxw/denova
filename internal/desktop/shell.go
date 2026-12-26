@@ -111,7 +111,15 @@ func Run() error {
 			return err
 		}
 	}
-	if !mygo.App.RequestSingleInstanceLock() || slices.ContainsFunc(os.Args[1:], func(a string) bool { return strings.HasPrefix(a, "--quit-pid=") }) {
+	hasQuitPID := slices.ContainsFunc(os.Args[1:], func(a string) bool { return strings.HasPrefix(a, "--quit-pid=") })
+	if !mygo.App.RequestSingleInstanceLock() {
+		if hasQuitPID {
+			slog.Info("Desktop quit-pid forwarded to running instance", "args", os.Args[1:])
+		}
+		return nil
+	}
+	if hasQuitPID {
+		slog.Warn("Desktop quit-pid found no running instance to forward to", "args", os.Args[1:])
 		return nil
 	}
 	mygo.Theme.SetSource(mygo.ThemeSource(s.preferences.Theme))
