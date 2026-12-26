@@ -41,13 +41,20 @@ async function installSource(request: APIRequestContext, fixture: string, id: st
   return installed.json()
 }
 
+async function openExtensionsWithoutOnboarding(page: Page) {
+  await page.addInitScript(() => {
+    localStorage.setItem('nova:mode', 'extensions')
+    localStorage.setItem('nova:onboarding:v1', JSON.stringify({ version: 1, skipped: true }))
+  })
+}
+
 async function navigate(page: Page, name: string) {
   await page.getByLabel('工作台侧边栏').getByRole('button', { name: name === '扩展' ? '资源中心' : name, exact: true }).click()
 }
 
 test('offers neutral plugin and game initialization in zh-CN', async ({ page, request }) => {
   await request.patch('/api/settings', { data: { layer: 'user', changes: { language: 'zh-CN', theme: 'dark' } } })
-  await page.addInitScript(() => localStorage.setItem('nova:mode', 'extensions'))
+  await openExtensionsWithoutOnboarding(page)
   await page.route('**/api/platform/manage/catalog', route => route.fulfill({ json: [] }))
   await page.goto('/')
   await expect(page.getByRole('button', { name: '添加资源', exact: true })).toHaveCount(1)
@@ -91,7 +98,7 @@ test('offers neutral plugin and game initialization in zh-CN', async ({ page, re
 test('creates from Extensions and develops, previews and installs in one workbench conversation', async ({ page, request, browserDiagnostics }) => {
   test.slow()
   browserDiagnostics.allow(/console\.error: Failed to load resource:.*404.*game-data\/file/)
-  await page.addInitScript(() => localStorage.setItem('nova:mode', 'extensions'))
+  await openExtensionsWithoutOnboarding(page)
   // This journey checks the empty state even when other suites installed packages.
   await page.route('**/api/platform/manage/catalog', route => route.fulfill({ json: [] }))
   await page.goto('/')
@@ -208,7 +215,7 @@ test('edits extension settings through bilingual forms with persistent defaults'
   await page.route('**/api/resource-market/catalog', route => route.fulfill({ status: 503, json: { error: 'Index unavailable', messageKey: 'market.errors.catalogUnavailable' } }))
   const release = await installSource(request, 'static', 'test.settings-ui')
   await installSource(request, 'static', 'test.settings-other')
-  await page.addInitScript(() => localStorage.setItem('nova:mode', 'extensions'))
+  await openExtensionsWithoutOnboarding(page)
   await page.goto('/')
   await selectExtension(page, 'test.settings-ui')
   const settings = page.getByRole('region', { name: '使用配置与授权' }).filter({ visible: true })
@@ -297,7 +304,7 @@ test('shows frozen installed metadata with source links across themes and screen
   const checked = await (await request.get(`/api/platform/manage/development/${first.development.developmentId}/check`)).json()
   const installed = await request.post('/api/platform/manage/packages/install', { data: { candidateId: checked.candidateId, grants: checked.manifest.permissions.required } })
   expect(installed.ok(), await installed.text()).toBe(true)
-  await page.addInitScript(() => localStorage.setItem('nova:mode', 'extensions'))
+  await openExtensionsWithoutOnboarding(page)
   await page.goto('/')
   await selectExtension(page, manifest.name['zh-CN'])
   await writeFile(manifestPath, JSON.stringify({ ...manifest, version: '2.0.0', name: { ...manifest.name, 'zh-CN': 'Uninstalled draft' } }))
