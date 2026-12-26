@@ -1,7 +1,8 @@
-import { type ReactNode, useEffect, useRef, useState } from 'react'
+import { lazy, Suspense, type ReactNode, useEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { QRCodeSVG } from 'qrcode.react'
 import { useTranslation } from 'react-i18next'
+
+const QRCodeSVG = lazy(() => import('qrcode.react').then((m) => ({ default: m.QRCodeSVG })))
 import { InlineErrorNotice } from '@/components/common/inline-error-notice'
 import { LoadingState } from '@/components/common/LoadingState'
 import { RemoteAccessLogin } from '@/components/RemoteAccessLogin'
@@ -115,7 +116,9 @@ export function RemoteAccessConnections() {
           </Field>
           {link && (
             <Field>
-              <QRCodeSVG value={link} size={240} marginSize={4} level="M" title={t('remoteAccess.qrCode')} role="img" className="h-auto w-full max-w-60 self-center rounded-md" />
+              <Suspense fallback={<div className="h-60 w-60 self-center rounded-md bg-muted" />}>
+                <QRCodeSVG value={link} size={240} marginSize={4} level="M" title={t('remoteAccess.qrCode')} role="img" className="h-auto w-full max-w-60 self-center rounded-md" />
+              </Suspense>
               <FieldDescription className="text-center">{t('remoteAccess.qrHint')}</FieldDescription>
               <FieldLabel htmlFor="remote-connection-link">{t('remoteAccess.connectionLink')}</FieldLabel>
               <Input id="remote-connection-link" value={link} readOnly onFocus={e => e.target.select()} />

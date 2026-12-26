@@ -5,7 +5,8 @@ import type { AgentChatRoute as AgentChatRouteComponent } from '@/features/agent
 import type { HomeView as HomeViewComponent } from '@/components/Home/HomeView'
 import type { AutomationsView as AutomationsViewComponent } from '@/features/automations/AutomationsView'
 import type { InteractiveLayout as InteractiveLayoutComponent } from '@/features/interactive/components/InteractiveLayout'
-import type { SettingPanel as SettingPanelComponent } from '@/features/interactive/components/SettingPanel'
+import type { LoreSettingPanel as LoreSettingPanelComponent } from '@/features/interactive/components/SettingPanel'
+import type { PresetSettingsPanel as PresetSettingsPanelComponent } from '@/features/interactive/components/setting-panel/PresetSettingsPanel'
 import type { PluginPageWorkspace as PluginPageWorkspaceComponent } from '@/features/platform/PluginPageWorkspace'
 import type { VersionPanel as VersionPanelComponent } from '@/components/Versions/VersionPanel'
 import { lazyWorkbenchView, RetainedWorkbenchRouteLayer, WorkbenchRouteLayer, type WorkbenchRouteId, type WorkbenchRoutePresentation } from './WorkbenchRouteHost'
@@ -21,14 +22,15 @@ const StatisticsPage = lazyWorkbenchView(() => import('@/features/statistics/Sta
 const AgentChatRoute = lazyWorkbenchView(() => import('@/features/agent-chat/AgentChatRoute').then((m) => m.AgentChatRoute))
 const PluginPageWorkspace = lazyWorkbenchView(() => import('@/features/platform/PluginPageWorkspace').then((m) => m.PluginPageWorkspace))
 const InteractiveLayout = lazyWorkbenchView(() => import('@/features/interactive/components/InteractiveLayout').then((m) => m.InteractiveLayout))
-const SettingPanel = lazyWorkbenchView(() => import('@/features/interactive/components/SettingPanel').then((m) => m.SettingPanel))
+const LoreSettingPanel = lazyWorkbenchView(() => import('@/features/interactive/components/SettingPanel').then((m) => m.LoreSettingPanel))
+const PresetSettingsPanel = lazyWorkbenchView(() => import('@/features/interactive/components/setting-panel/PresetSettingsPanel').then((m) => m.PresetSettingsPanel))
 const VersionPanel = lazyWorkbenchView(() => import('@/components/Versions/VersionPanel').then((m) => m.VersionPanel))
 
 interface SharedWorkbenchRoutesProps {
   route: WorkbenchRouteId; isMounted: WorkbenchRoutePresentation['isMounted']; loadingLabel: string
   resourceTarget: ResourceTarget; toolNavigationIntent: ToolNavigationIntent | null
   interactive: ComponentProps<typeof InteractiveLayoutComponent>; versions: ComponentProps<typeof VersionPanelComponent>
-  lore: ComponentProps<typeof SettingPanelComponent>; presets: ComponentProps<typeof SettingPanelComponent>
+  lore: ComponentProps<typeof LoreSettingPanelComponent>; presets: ComponentProps<typeof PresetSettingsPanelComponent> & { mode?: 'teller' }
   plugin: ComponentProps<typeof PluginPageWorkspaceComponent>; home: ComponentProps<typeof HomeViewComponent>
   automations: ComponentProps<typeof AutomationsViewComponent>
   agentChat: ComponentProps<typeof AgentChatRouteComponent> & { retentionKey: string }
@@ -43,12 +45,13 @@ export function SharedWorkbenchRoutes({
   const { retentionKey: agentChatRetentionKey, ...agentChatProps } = agentChat
   const projectID = resourceTarget.kind === 'project' ? resourceTarget.projectId : undefined
 
+  const { mode: _presetMode, ...presetProps } = presets
   const layers: Array<[WorkbenchRouteId, ReactNode, boolean?, string?]> = [
-    ['interactive', <InteractiveLayout {...interactive} />],
-    ['versions', <VersionPanel {...versions} />],
-    ['lore', <SettingPanel {...lore} />],
-    ['presets', <SettingPanel {...presets} />],
-    ['plugin', <PluginPageWorkspace {...plugin} />],
+    ['interactive', <InteractiveLayout {...interactive} />, true, retentionKey],
+    ['versions', <VersionPanel {...versions} />, true, retentionKey],
+    ['lore', <LoreSettingPanel {...lore} />, true, retentionKey],
+    ['presets', <PresetSettingsPanel {...presetProps} />, true, retentionKey],
+    ['plugin', <PluginPageWorkspace {...plugin} />, true, retentionKey],
     ['market', <ResourceCenterView projectID={projectID} visible={route === 'market'} />, true, retentionKey],
     ['books', <HomeView {...home} />, true, home.workspace],
     ['skills', <SkillsView target={resourceTarget} toolNavigationIntent={toolNavigationIntent} />, true, retentionKey],

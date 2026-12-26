@@ -7,4 +7,5 @@ export function flattenFileTree(nodes: FileNode[], basePath = ''): string[] {
   })
 }
 
-export const formatNumber = (value: number) => new Intl.NumberFormat('zh-CN').format(value)
+const zhCNNumberFormatter = new Intl.NumberFormat('zh-CN')
+export const formatNumber = (value: number) => zhCNNumberFormatter.format(value)

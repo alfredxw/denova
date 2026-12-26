@@ -13,7 +13,7 @@ import {
   type AgentChatSidebarActivity, type AgentChatWorkbenchState,
 } from './tab-state'
 import { closeTerminalSession, getTerminalRuntimeStatus, type TerminalSessionInfo } from './terminal/api'
-import { terminalTabLabel, type AgentChatTerminalStatus } from './terminal/TerminalTabView'
+import { terminalTabLabel, type AgentChatTerminalStatus } from './terminal/api'
 import { AGENT_CHAT_GROUP_IDS, agentChatPageIdsForProjectType, type AgentChatGroupId, type AgentChatPageId, type AgentChatTab, type TerminalCommandProfile, type TerminalProfileId } from './types'
 
 const terminalTabSessions = (wb: AgentChatWorkbenchState) => new Map(

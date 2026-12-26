@@ -1,4 +1,5 @@
-import { useCallback, useId, useMemo, useRef, type PointerEvent } from 'react'
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type PointerEvent } from 'react'
+import type { Editor } from '@tiptap/react'
 import { BookMarked, BookOpen, Check, Code2, Crosshair, Ellipsis, ImagePlus, PanelLeft, Quote, Save, Settings, TriangleAlert, Type, WrapText } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { TooltipIconButton } from '@/components/common/tooltip-icon-button'
@@ -17,6 +18,7 @@ import { DEFAULT_READING_FONT_SIZE, READING_FONT_SIZE_STEPS } from '@/features/s
 import { useIsMobile } from '@/hooks/useIsMobile'
 import { formatLocaleNumber } from '@/i18n'
 import { MISSING_WORKSPACE_REVISION } from '@/lib/api-client/workspace'
+import { getLineNumber } from './editorDocument'
 import type { ExternalContentConflict } from './useEditorDraftPersistence'
 
 export type EditorTheme = 'ide' | 'paper' | 'sepia'
@@ -30,6 +32,7 @@ export interface ReadingTypographySettings {
 }
 export interface EditorToolbarProps {
   fileName: string; displayTitle?: string; chapterPath?: string; chapterWords?: number; currentLine?: number
+  statsEditor?: Editor | null; initialChapterWords?: number
   saveStatus: SaveStatus | null; onSave: () => void | Promise<void>; editorMode: WritingEditorMode
   onEditorModeChange: (mode: WritingEditorMode) => void; sourceWordWrap: boolean; onSourceWordWrapToggle: () => void
   settingsOpen: boolean; onSettingsOpenChange: (open: boolean) => void; settings: EditorSettings
@@ -105,21 +108,97 @@ export function EditorPersistenceNotices({ workspace, fileName, revision, extern
   )
 }
 
+const EditorLiveStats = memo(function EditorLiveStats({
+  editor, initialWords, fallbackWords, fallbackLine, editorMode, isMobile,
+}: {
+  editor?: Editor | null; initialWords?: number; fallbackWords?: number; fallbackLine?: number; editorMode: WritingEditorMode; isMobile: boolean
+}) {
+  const { t } = useTranslation()
+  const [stats, setStats] = useState(() => ({
+    words: editor && !editor.isDestroyed ? editor.storage.characterCount.characters() : (initialWords ?? fallbackWords),
+    line: editor && !editor.isDestroyed ? getLineNumber(editor.state.doc, editor.state.selection.head) : (fallbackLine ?? 1),
+    focused: Boolean(editor && !editor.isDestroyed && editor.isFocused),
+  }))
+
+  useEffect(() => {
+    if (!editor || editor.isDestroyed) {
+      setStats({ words: initialWords ?? fallbackWords, line: fallbackLine ?? 1, focused: false })
+      return
+    }
+    let wordTimer: number | null = null
+    let lineFrame: number | null = null
+    const readNow = (withWords: boolean) => {
+      if (editor.isDestroyed) return
+      const nextLine = getLineNumber(editor.state.doc, editor.state.selection.head)
+      const nextFocused = editor.isFocused
+      const nextWords = withWords ? editor.storage.characterCount.characters() : undefined
+      setStats((cur) => {
+        const words = nextWords ?? cur.words
+        if (cur.words === words && cur.line === nextLine && cur.focused === nextFocused) return cur
+        return { words, line: nextLine, focused: nextFocused }
+      })
+    }
+    const scheduleWords = () => {
+      if (wordTimer !== null) window.clearTimeout(wordTimer)
+      wordTimer = window.setTimeout(() => { wordTimer = null; readNow(true) }, 220)
+    }
+    const scheduleLine = () => {
+      if (lineFrame !== null) return
+      lineFrame = window.requestAnimationFrame(() => { lineFrame = null; readNow(false) })
+    }
+    const onDoc = () => { scheduleWords(); scheduleLine() }
+    const onFocus = () => readNow(false)
+    const onBlur = () => setStats((cur) => (cur.focused ? { ...cur, focused: false } : cur))
+    readNow(true)
+    editor.on('update', onDoc)
+    editor.on('selectionUpdate', scheduleLine)
+    editor.on('focus', onFocus)
+    editor.on('blur', onBlur)
+    return () => {
+      if (wordTimer !== null) window.clearTimeout(wordTimer)
+      if (lineFrame !== null) window.cancelAnimationFrame(lineFrame)
+      editor.off('update', onDoc)
+      editor.off('selectionUpdate', scheduleLine)
+      editor.off('focus', onFocus)
+      editor.off('blur', onBlur)
+    }
+  }, [editor, fallbackLine, fallbackWords, initialWords])
+
+  const words = editor ? stats.words : fallbackWords
+  const line = editor ? (stats.focused ? stats.line : undefined) : fallbackLine
+  if (words === undefined) return null
+  if (isMobile) {
+    return (
+      <span className="truncate">
+        {t('common.words', { count: formatLocaleNumber(words) })}
+        {editorMode === 'source' && line !== undefined && ` · ${t('editor.currentLine', { line: formatLocaleNumber(line) })}`}
+      </span>
+    )
+  }
+  return (
+    <span className="flex shrink-0 items-center gap-1.5 whitespace-nowrap text-[11px] font-normal text-[var(--nova-text-faint)]">
+      <span>{t('common.words', { count: formatLocaleNumber(words) })}</span>
+      {line !== undefined && (<><span aria-hidden>·</span><span>{t('editor.currentLine', { line: formatLocaleNumber(line) })}</span></>)}
+    </span>
+  )
+})
+
 export function EditorToolbar(props: EditorToolbarProps) {
   const isMobile = useIsMobile()
   const { t } = useTranslation()
   const {
-    fileName, displayTitle, chapterPath, chapterWords, currentLine, saveStatus, onSave, editorMode, onEditorModeChange,
+    fileName, displayTitle, chapterPath, chapterWords, currentLine, statsEditor, initialChapterWords, saveStatus, onSave, editorMode, onEditorModeChange,
     sourceWordWrap, onSourceWordWrapToggle, settingsOpen, onSettingsOpenChange, settings, onSettingsChange, readingTypography,
     onOpenOutline, onGenerateIllustration, onRevealChapter, generateIllustrationDisabled,
   } = props
   const settingsPanel = <EditorSettingsPanel settings={settings} onChange={onSettingsChange} onClose={() => onSettingsOpenChange(false)} readingTypography={readingTypography} />
+  const showLiveStats = statsEditor !== undefined || chapterWords !== undefined
 
   if (isMobile) {
     return (
       <div className="nova-mobile-editor-toolbar flex h-11 shrink-0 items-center justify-between gap-2 border-b px-3">
         <div className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
-          {chapterWords !== undefined && <span className="truncate">{t('common.words', { count: formatLocaleNumber(chapterWords) })}{editorMode === 'source' && currentLine !== undefined && ` · ${t('editor.currentLine', { line: formatLocaleNumber(currentLine) })}`}</span>}
+          {showLiveStats && <EditorLiveStats editor={statsEditor} initialWords={initialChapterWords} fallbackWords={chapterWords} fallbackLine={currentLine} editorMode={editorMode} isMobile />}
           <EditorSaveStatus status={saveStatus} onRetry={() => void onSave()} />
         </div>
         <div className="flex shrink-0 items-center">
@@ -159,12 +238,7 @@ export function EditorToolbar(props: EditorToolbarProps) {
         {onOpenOutline && <TooltipIconButton label={t('planning.outlineNavigation')} onClick={onOpenOutline} size="icon-xs" showTooltip={false} tooltipSide="bottom" className={iconCls}><PanelLeft className="h-3.5 w-3.5" /></TooltipIconButton>}
         <BookOpen className="h-3.5 w-3.5 shrink-0 text-[var(--nova-text-muted)]" />
         <span className="min-w-0 truncate font-medium text-[var(--nova-text)]">{displayTitle || fileName}</span>
-        {chapterWords !== undefined && (
-          <span className="flex shrink-0 items-center gap-1.5 whitespace-nowrap text-[11px] font-normal text-[var(--nova-text-faint)]">
-            <span>{t('common.words', { count: formatLocaleNumber(chapterWords) })}</span>
-            {currentLine !== undefined && (<><span aria-hidden>·</span><span>{t('editor.currentLine', { line: formatLocaleNumber(currentLine) })}</span></>)}
-          </span>
-        )}
+        {showLiveStats && <EditorLiveStats editor={statsEditor} initialWords={initialChapterWords} fallbackWords={chapterWords} fallbackLine={currentLine} editorMode={editorMode} isMobile={false} />}
       </div>
       <TooltipProvider>
         <div className="flex shrink-0 items-center gap-1">

@@ -10,6 +10,7 @@ import {
   agentViewToRenderMessage,
   buildAgentMessageViews,
   isAgentRunMetadataView,
+  isAgentTraceView,
   selectAgentExecutionTimings,
   shareAgentMessageViews,
   type AgentMessageView,
@@ -231,8 +232,7 @@ function MessageListContent(props: MessageListProps) {
   const handleItemsRendered = useCallback((items: ListItem<AgentChatListItem>[]) => {
     renderedItemsRef.current = items
     notifyVisibleTurnAnchor(items)
-    if (earlierRequest.current) captureHistoryAnchor(resolveMessageScroller())
-  }, [captureHistoryAnchor, notifyVisibleTurnAnchor, resolveMessageScroller])
+  }, [notifyVisibleTurnAnchor])
 
   useLayoutEffect(() => {
     if (turnScrollRequest?.anchorId && lastTurnScrollRequestIdRef.current !== turnScrollRequest.requestId) {
@@ -254,8 +254,8 @@ function MessageListContent(props: MessageListProps) {
     scrollLock.onScroll(e)
     notifyVisibleTurnAnchor(renderedItemsRef.current, e.currentTarget.scrollTop)
     const shouldLoadEarlier = autoLoadEarlierMessages && initialPositionReady && e.currentTarget.scrollTop < 240 && hasEarlierMessages && !isLoadingEarlierMessages && !earlierRequest.current && onLoadEarlierMessages
-    if (shouldLoadEarlier || earlierRequest.current) captureHistoryAnchor(e.currentTarget)
     if (shouldLoadEarlier) {
+      captureHistoryAnchor(e.currentTarget)
       earlierRequest.current = true
       void Promise.resolve(onLoadEarlierMessages()).finally(() => { earlierRequest.current = false })
     }
@@ -270,22 +270,58 @@ function MessageListContent(props: MessageListProps) {
     setDisclosures((current) => ({ ...current, [key]: expanded }))
   }, [onLoadExecutionDetails, resolveMessageScroller, scrollLock.releaseBottomLock])
 
-  const propsRef = useRef(props); propsRef.current = props
+  const actionsRef = useRef<AgentChatMessageActions>({ ...props, onInteractiveCardLayoutChange: anchorLatestInteractiveCardBottom })
+  actionsRef.current = { ...props, onInteractiveCardLayoutChange: anchorLatestInteractiveCardBottom }
+  const listItemsRef = useRef(listItems); listItemsRef.current = listItems
+  const firstItemIndexRef = useRef(firstItemIndex); firstItemIndexRef.current = firstItemIndex
+  const executionTimingsRef = useRef(executionTimings); executionTimingsRef.current = executionTimings
+  const hasEditMessage = Boolean(props.onEditMessage)
+  const hasEditAssistantReply = Boolean(props.onEditAssistantReply)
+  const hasCreateBranch = Boolean(props.onCreateBranch)
+  const hasRegenerateMessage = Boolean(props.onRegenerateMessage)
+  const hasSwitchMessageVersion = Boolean(props.onSwitchMessageVersion)
+  const hasOpenSubAgentSession = Boolean(props.onOpenSubAgentSession)
+  const hasInsertIllustration = Boolean(props.onInsertIllustration)
+  const hasReadAloud = Boolean(props.onReadAloud)
+  const hasGenerateInteractiveImage = Boolean(props.onGenerateInteractiveImage)
+  const hasApprovePlan = Boolean(props.onApprovePlan)
+  const hasContinuePlan = Boolean(props.onContinuePlan)
+  const hasExitPlanMode = Boolean(props.onExitPlanMode)
+  const hasResolveAsk = Boolean(props.onResolveAsk)
+
   const itemContent = useCallback((index: number, item?: AgentChatListItem) => {
-    const resolvedItem = item || listItems[index - firstItemIndex]
+    const items = listItemsRef.current
+    const localIdx = index - firstItemIndexRef.current
+    const resolvedItem = item || items[localIdx]
     if (!resolvedItem) return null
+    const nextItem = items[localIdx + 1]
+    const isLast = !nextItem
+    const continuesTrace = resolvedItem.kind === 'message' && isAgentTraceView(resolvedItem.view) && nextItem?.kind === 'message' && isAgentTraceView(nextItem.view)
+    const timing = resolvedItem.kind === 'process' && resolvedItem.showTiming ? executionTimingsRef.current.get(resolvedItem.runId) : undefined
     return (
       <AgentChatListRow
-        {...propsRef.current}
-        projectId={projectId} item={resolvedItem} animateAttachment={resolvedItem.kind === 'attachment' && liveRunIDs.current.has(resolvedItem.runId)}
-        executionTimings={executionTimings} contentClassName={contentClassName} nextItem={listItems[index - firstItemIndex + 1]}
+        projectId={projectId} item={resolvedItem} isLast={isLast} continuesTrace={continuesTrace} timing={timing}
+        animateAttachment={resolvedItem.kind === 'attachment' && liveRunIDs.current.has(resolvedItem.runId)}
+        contentClassName={contentClassName}
         isStreaming={isStreaming} tailFollowActive={tailFollowActive} onProcessExpandedChange={onProcessExpandedChange}
         subAgentPresentation={subAgentPresentation} highlightDialogue={highlightDialogue} messageStyle={messageStyle}
-        onInteractiveCardLayoutChange={anchorLatestInteractiveCardBottom}
         syncStreamingTailLayout={tailFollowActive ? scrollLock.syncStreamingTailLayout : undefined}
+        actionsRef={actionsRef} activeSubAgentSessionKey={props.activeSubAgentSessionKey}
+        generatingInteractiveImageTurnId={props.generatingInteractiveImageTurnId}
+        hasEditMessage={hasEditMessage} hasEditAssistantReply={hasEditAssistantReply} hasCreateBranch={hasCreateBranch}
+        hasRegenerateMessage={hasRegenerateMessage} hasSwitchMessageVersion={hasSwitchMessageVersion}
+        hasOpenSubAgentSession={hasOpenSubAgentSession} hasInsertIllustration={hasInsertIllustration} hasReadAloud={hasReadAloud}
+        hasGenerateInteractiveImage={hasGenerateInteractiveImage} hasApprovePlan={hasApprovePlan} hasContinuePlan={hasContinuePlan}
+        hasExitPlanMode={hasExitPlanMode} hasResolveAsk={hasResolveAsk} hasInteractiveCardLayoutChange
       />
     )
-  }, [anchorLatestInteractiveCardBottom, contentClassName, executionTimings, firstItemIndex, highlightDialogue, isStreaming, listItems, messageStyle, onProcessExpandedChange, projectId, props.activeSubAgentSessionKey, scrollLock.syncStreamingTailLayout, subAgentPresentation, tailFollowActive])
+  }, [
+    contentClassName, hasApprovePlan, hasContinuePlan, hasCreateBranch, hasEditAssistantReply, hasEditMessage,
+    hasExitPlanMode, hasGenerateInteractiveImage, hasInsertIllustration, hasOpenSubAgentSession, hasReadAloud,
+    hasRegenerateMessage, hasResolveAsk, hasSwitchMessageVersion, highlightDialogue, isStreaming, messageStyle,
+    onProcessExpandedChange, projectId, props.activeSubAgentSessionKey, props.generatingInteractiveImageTurnId,
+    scrollLock.syncStreamingTailLayout, subAgentPresentation, tailFollowActive,
+  ])
 
   useLayoutEffect(() => {
     if (initialPosition !== 'end' || !visible || !hasInitialContent || positionedKey === initialPositionKey) return
@@ -311,7 +347,7 @@ function MessageListContent(props: MessageListProps) {
     return current && (current.role === 'tool_call' || current.role === 'tool_result' || current.role === 'ask') ? current : undefined
   }, [views])
 
-  const computeItemKey = useCallback((index: number, item?: AgentChatListItem) => item?.key || listItems[index - firstItemIndex]?.key || `agent-chat-item-${index}`, [firstItemIndex, listItems])
+  const computeItemKey = useCallback((index: number, item?: AgentChatListItem) => item?.key || listItemsRef.current[index - firstItemIndexRef.current]?.key || `agent-chat-item-${index}`, [])
 
   return (
     <ToolInspectorHost projectId={projectId} resolveMessage={resolveInspectedMessage} restoreFocus={resolveMessageScroller}>

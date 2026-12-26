@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useTheme } from 'next-themes'
 import { useTranslation } from 'react-i18next'
@@ -33,15 +33,18 @@ export function GameStories({ projectId, active, builtinPicker, createStoryNonce
   const catalog = useQuery({ queryKey: ['platform', 'catalog'], queryFn: () => management<CatalogEntry[]>('/catalog'), enabled: active && local })
   const instances = useQuery({ queryKey: ['platform', 'instances'], queryFn: () => management<Instance[]>('/instances'), enabled: active && local })
   const preferences = useQuery({ queryKey: ['platform', 'game-preferences'], queryFn: () => management<GamePreferences>('/game-preferences'), enabled: active && local })
-  const installed = (catalog.data ?? []).filter((item) => item.kind === 'game')
-  const saves = (instances.data ?? []).filter((item) => !item.preview && item.projectId === projectId)
-  const selected = saves.find((item) => item.instanceId === selectedId)
-  const choices: GameChoice[] = [{ id: BUILTIN_GAME_ID, name: t('platform.builtin.title') }]
-  for (const item of installed) {
-    if (!item.enabled || item.removed || item.unavailableReason) continue
-    const release = item.releases.find((r) => r.ref.releaseId === item.currentRelease)
-    if (release) choices.push({ id: item.id, name: localized(release.manifest.name, i18n.language), manifest: release.manifest, releaseId: release.ref.releaseId })
-  }
+  const installed = useMemo(() => (catalog.data ?? []).filter((item) => item.kind === 'game'), [catalog.data])
+  const saves = useMemo(() => (instances.data ?? []).filter((item) => !item.preview && item.projectId === projectId), [instances.data, projectId])
+  const selected = useMemo(() => saves.find((item) => item.instanceId === selectedId), [saves, selectedId])
+  const choices = useMemo<GameChoice[]>(() => {
+    const list: GameChoice[] = [{ id: BUILTIN_GAME_ID, name: t('platform.builtin.title') }]
+    for (const item of installed) {
+      if (!item.enabled || item.removed || item.unavailableReason) continue
+      const release = item.releases.find((r) => r.ref.releaseId === item.currentRelease)
+      if (release) list.push({ id: item.id, name: localized(release.manifest.name, i18n.language), manifest: release.manifest, releaseId: release.ref.releaseId })
+    }
+    return list
+  }, [i18n.language, installed, t])
   const preferred = preferences.data?.defaultGameId ?? BUILTIN_GAME_ID
   const defaultGameId = choices.some((item) => item.id === preferred) ? preferred : BUILTIN_GAME_ID
   const selectedGameId = choices.some((item) => item.id === choice) ? choice! : defaultGameId
@@ -63,8 +66,8 @@ export function GameStories({ projectId, active, builtinPicker, createStoryNonce
   useEffect(() => { if (selectBuiltinStoryNonce > 0) { setCreating(false); setSelectedId('') } }, [selectBuiltinStoryNonce])
   useEffect(() => { if (instances.isSuccess && selectedId && !selected) setSelectedId('') }, [instances.isSuccess, selectedId, selected])
 
-  const refresh = () => client.invalidateQueries({ queryKey: ['platform', 'instances'] })
-  const picker: StoryPickerProps = {
+  const refresh = useCallback(() => client.invalidateQueries({ queryKey: ['platform', 'instances'] }), [client])
+  const picker = useMemo<StoryPickerProps>(() => ({
     ...builtinPicker,
     stories: [...builtinPicker.stories, ...saves.map((inst) => ({
       id: instanceKey(inst.instanceId), title: inst.title, updated_at: inst.createdAt,
@@ -86,22 +89,24 @@ export function GameStories({ projectId, active, builtinPicker, createStoryNonce
       if (id.startsWith('game:')) { await management(`/instances/${id.slice(5)}`, 'PATCH', { title }); await refresh() }
       else await builtinPicker.onRenameStory?.(id, title)
     },
-  }
+  }), [builtinPicker, i18n.language, installed, refresh, saves, selected, t])
   const error = catalog.error || instances.error || preferences.error
 
+  const contextValue = useMemo(() => ({
+    projectId, creating, setCreating, selectedGameId, chooseGame: setChoice, defaultGameId, choices, picker,
+    setDefault: async () => { await management('/game-preferences', 'PATCH', { defaultGameId: selectedGameId }); await client.invalidateQueries({ queryKey: ['platform', 'game-preferences'] }) },
+    createInstalled: async (title: string, setup: { models: Record<string, string>; configuration: Record<string, unknown> }, storyId?: string) => {
+      const game = choices.find((item) => item.id === selectedGameId)
+      if (!game?.releaseId) throw new Error('Selected game is unavailable')
+      const instance = await management<Instance>('/instances', 'POST', { gameId: game.id, releaseId: game.releaseId, title: title.trim() || game.name, projectId, models: setup.models, setup: setup.configuration, ...(storyId ? { storyId } : {}) })
+      client.setQueryData<Instance[]>(['platform', 'instances'], (prev) => [...(prev ?? []), instance])
+      setSelectedId(instance.instanceId); setCreating(false)
+      await refresh()
+    },
+  }), [choices, client, creating, defaultGameId, picker, projectId, refresh, selectedGameId])
+
   return (
-    <GameStoryContext.Provider value={{
-      projectId, creating, setCreating, selectedGameId, chooseGame: setChoice, defaultGameId, choices, picker,
-      setDefault: async () => { await management('/game-preferences', 'PATCH', { defaultGameId: selectedGameId }); await client.invalidateQueries({ queryKey: ['platform', 'game-preferences'] }) },
-      createInstalled: async (title, setup, storyId) => {
-        const game = choices.find((item) => item.id === selectedGameId)
-        if (!game?.releaseId) throw new Error('Selected game is unavailable')
-        const instance = await management<Instance>('/instances', 'POST', { gameId: game.id, releaseId: game.releaseId, title: title.trim() || game.name, projectId, models: setup.models, setup: setup.configuration, ...(storyId ? { storyId } : {}) })
-        client.setQueryData<Instance[]>(['platform', 'instances'], (prev) => [...(prev ?? []), instance])
-        setSelectedId(instance.instanceId); setCreating(false)
-        await refresh()
-      },
-    }}>
+    <GameStoryContext.Provider value={contextValue}>
       {error && <InlineErrorNotice className="m-3" message={platformError(error)} />}
       {selected && <InstalledGameStory key={selected.instanceId} instance={selected} item={installed.find((item) => item.id === selected.gameId)} active={active} picker={picker} onRefresh={() => { void refresh() }} />}
       <MobileWorkspaceHeaderScope visible={!selected}>

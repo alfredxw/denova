@@ -73,18 +73,30 @@ export function useVirtuosoBottomLock({
     setIsAwayFromBottom(false)
   }, [getScroller, itemCount])
 
+  const tailSyncFrameRef = useRef<number | null>(null)
   const syncStreamingTailLayout = useCallback(() => {
     if (!autoFollowRef.current || !visibleRef.current || !lockedRef.current || afterContentAnchorRef.current) return
-    const el = getScroller()
-    if (!el) return
-    const rows = el.querySelectorAll<HTMLElement>('[data-nova-chat-tail-row]')
-    const tail = rows.item(rows.length - 1)
-    if (!tail) { scrollToEndNow(); return }
-    const spacer = el.querySelector<HTMLElement>('[data-nova-chat-bottom-spacer]')
-    const contentBottom = spacer ? spacer.getBoundingClientRect().top : tail.getBoundingClientRect().bottom
-    const delta = contentBottom - (el.getBoundingClientRect().bottom - Math.max(0, bottomInsetPx || 0))
-    if (delta > 0.5) el.scrollTop += delta
+    if (tailSyncFrameRef.current !== null) return
+    const flush = () => {
+      tailSyncFrameRef.current = null
+      if (!autoFollowRef.current || !visibleRef.current || !lockedRef.current || afterContentAnchorRef.current) return
+      const el = getScroller()
+      if (!el) return
+      const rows = el.querySelectorAll<HTMLElement>('[data-nova-chat-tail-row]')
+      const tail = rows.item(rows.length - 1)
+      if (!tail) { scrollToEndNow(); return }
+      const spacer = el.querySelector<HTMLElement>('[data-nova-chat-bottom-spacer]')
+      const contentBottom = spacer ? spacer.getBoundingClientRect().top : tail.getBoundingClientRect().bottom
+      const delta = contentBottom - (el.getBoundingClientRect().bottom - Math.max(0, bottomInsetPx || 0))
+      if (delta > 0.5) el.scrollTop += delta
+    }
+    if (typeof requestAnimationFrame !== 'function') { flush(); return }
+    tailSyncFrameRef.current = requestAnimationFrame(flush)
   }, [bottomInsetPx, getScroller, scrollToEndNow])
+
+  useEffect(() => () => {
+    if (tailSyncFrameRef.current !== null) { cancelAnimationFrame(tailSyncFrameRef.current); tailSyncFrameRef.current = null }
+  }, [])
 
   const syncIdleBottomLayout = useCallback(() => {
     if (!visibleRef.current || afterContentAnchorRef.current) return

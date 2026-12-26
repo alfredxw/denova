@@ -4,13 +4,13 @@ import type { WritingComposerSettingsController } from '@/components/Chat/AgentP
 import type { ReadingTypographySettings } from '@/components/Editor/EditorSettingsPanel'
 import type { EditorFlushHandler } from '@/components/Editor/useEditorDraftPersistence'
 import { LoadingState } from '@/components/common/LoadingState'
-import { ChangeReviewWorkspace } from '@/features/changes/review/ChangeReviewWorkspace'
 import type { WorkspaceChangeMetadata } from '@/features/changes/types'
 import type { ImagePreset, Teller } from '@/features/interactive/types'
-import { ProjectWritingSurface } from '@/features/writing/ProjectWritingSurface'
 import { AgentChatView } from './AgentChatView'
 import type { AgentChatPageId, AgentChatPageRenderContext, AgentChatReviewRenderContext, AgentChatReviewTab } from './types'
 
+const ChangeReviewWorkspace = lazy(() => import('@/features/changes/review/ChangeReviewWorkspace').then((m) => ({ default: m.ChangeReviewWorkspace })))
+const ProjectWritingSurface = lazy(() => import('@/features/writing/ProjectWritingSurface').then((m) => ({ default: m.ProjectWritingSurface })))
 const LoreWorkspaceTab = lazy(() => import('@/features/lore/LoreWorkspaceTab').then((m) => ({ default: m.LoreWorkspaceTab })))
 const VersionPanel = lazy(() => import('@/components/Versions/VersionPanel').then((m) => ({ default: m.VersionPanel })))
 

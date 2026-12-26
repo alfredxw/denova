@@ -147,7 +147,6 @@ export function countTextCharacters(text: string) {
 
 /** Returns the 1-based top-level block line number at a ProseMirror document position. */
 export function getLineNumber(doc: ProseMirrorNode, pos: number): number {
-  let line = 1
-  doc.forEach((node, offset) => { if (offset + node.nodeSize <= pos) line++ })
-  return line
+  if (pos <= 0) return 1
+  return doc.resolve(Math.min(pos, doc.content.size)).index(0) + 1
 }

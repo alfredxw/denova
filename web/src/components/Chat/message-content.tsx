@@ -1,4 +1,4 @@
-import { Children, Fragment, cloneElement, isValidElement, memo, useMemo, type ReactNode } from 'react'
+import { Children, Fragment, cloneElement, isValidElement, memo, useEffect, useMemo, type ReactNode } from 'react'
 import { cjk } from '@streamdown/cjk'
 import { math } from '@streamdown/math'
 import { ChevronDown, ChevronRight } from 'lucide-react'
@@ -15,7 +15,10 @@ import { isWorkspaceImagePath } from '@/lib/workspace-file-kind'
 import { useVirtualizedMessageState } from './VirtualizedMessageState'
 import { useAgentTraceDisplay } from './agent-trace-display'
 
-const MARKDOWN_PLUGINS = { cjk, math }
+const MARKDOWN_PLUGINS_PROSE = { cjk }
+const MARKDOWN_PLUGINS_MATH = { cjk, math }
+const MATH_DELIMITER_RE = /\$\$|\$[^$\s]|\\\[|\\\(/
+let katexStylesLoaded = false
 const MARKDOWN_CONTROLS = { code: { copy: true, download: false }, table: { copy: true, download: false, fullscreen: true }, image: false, mermaid: false } satisfies ControlsConfig
 // Keep Streamdown's HTML sanitization without URL hardening so bare workspace image paths resolve cleanly.
 const MARKDOWN_REHYPE = [defaultRehypePlugins.raw, defaultRehypePlugins.sanitize]
@@ -74,11 +77,19 @@ export const MarkdownContent = memo(function MarkdownContent({ content, highligh
     copyTableAsTsv: t('chat.markdown.copyTableAsTsv'), exitFullscreen: t('chat.markdown.exitFullscreen'), viewFullscreen: t('chat.markdown.viewFullscreen'),
   }), [t])
 
+  const hasMath = MATH_DELIMITER_RE.test(content)
+  useEffect(() => {
+    if (!hasMath || katexStylesLoaded) return
+    katexStylesLoaded = true
+    void import('katex/dist/katex.min.css')
+  }, [hasMath])
+  const plugins = hasMath ? MARKDOWN_PLUGINS_MATH : MARKDOWN_PLUGINS_PROSE
+
   return (
     <Streamdown
-      key={loreMatcher ? `lore:${loreMatcher.signature}` : 'plain'} animated={animateWords} className="nova-streamdown min-w-0 space-y-2"
-      components={components} controls={MARKDOWN_CONTROLS} isAnimating={streaming} lineNumbers={false} mode="streaming"
-      plugins={MARKDOWN_PLUGINS} rehypePlugins={MARKDOWN_REHYPE} tableMaxHeight={0} translations={translations}
+      animated={streaming && animateWords} className="nova-streamdown min-w-0 space-y-2"
+      components={components} controls={MARKDOWN_CONTROLS} isAnimating={streaming} lineNumbers={false} mode={streaming ? 'streaming' : 'static'}
+      plugins={plugins} rehypePlugins={MARKDOWN_REHYPE} tableMaxHeight={0} translations={translations}
     >
       {content}
     </Streamdown>
@@ -103,7 +114,7 @@ function ChatMarkdownImage({ src = '', alt = '', title = '', projectId = '' }: C
   return (
     <ImagePreviewDialog src={imageSrc} title={imageTitle} alt={alt || imageTitle} path={trimmed && !/^(data:|blob:)/i.test(trimmed) ? src : undefined}>
       <button type="button" className="nova-chat-image-button" aria-label={t('chat.image.openPreview')}>
-        <img src={imageSrc} alt={alt || imageTitle} loading="lazy" />
+        <img src={imageSrc} alt={alt || imageTitle} loading="lazy" decoding="async" />
       </button>
     </ImagePreviewDialog>
   )

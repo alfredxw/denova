@@ -1,10 +1,10 @@
-import { memo, useEffect, useLayoutEffect, useState, type CSSProperties, type ReactNode, type RefCallback } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useState, type CSSProperties, type ReactNode, type RefCallback, type RefObject } from 'react'
 import { ChevronRight, LoaderCircle } from 'lucide-react'
 import { motion, useReducedMotionConfig } from 'motion/react'
 import { useTranslation } from 'react-i18next'
 import { Collapsible, CollapsibleTrigger } from '@/components/ui/collapsible'
 import { useMotionIntensity } from '@/features/motion/motion-preferences'
-import { listItem, novaEase } from '@/features/motion/motion-tokens'
+import { novaEase } from '@/features/motion/motion-tokens'
 import {
   agentSubAgentSessionKey,
   agentViewAskInteraction,
@@ -293,17 +293,38 @@ export function buildAgentChatListItems({ views, isStreaming, activeRunId, isExe
   return items
 }
 
-const AgentMessageItem = memo(function AgentMessageItem({ projectId, view, assistantPresentation, highlightDialogue = false, messageStyle, subAgentPresentation = 'card', isStreaming, actions }: {
+const AgentMessageItem = memo(function AgentMessageItem({ projectId, view, assistantPresentation, highlightDialogue = false, messageStyle, subAgentPresentation = 'card', isStreaming, actionsRef, activeSubAgentSessionKey, generatingInteractiveImageTurnId, hasEditMessage, hasEditAssistantReply, hasCreateBranch, hasRegenerateMessage, hasSwitchMessageVersion, hasOpenSubAgentSession, hasInsertIllustration, hasReadAloud, hasGenerateInteractiveImage, hasApprovePlan, hasContinuePlan, hasExitPlanMode, hasResolveAsk, hasInteractiveCardLayoutChange }: {
   projectId?: string; view: AgentMessageView; assistantPresentation?: AssistantMessagePresentation; highlightDialogue?: boolean
-  messageStyle?: CSSProperties; subAgentPresentation?: 'card' | 'content'; isStreaming: boolean; actions: AgentChatMessageActions
+  messageStyle?: CSSProperties; subAgentPresentation?: 'card' | 'content'; isStreaming: boolean
+  actionsRef: RefObject<AgentChatMessageActions>; activeSubAgentSessionKey?: string; generatingInteractiveImageTurnId?: string
+  hasEditMessage: boolean; hasEditAssistantReply: boolean; hasCreateBranch: boolean; hasRegenerateMessage: boolean
+  hasSwitchMessageVersion: boolean; hasOpenSubAgentSession: boolean; hasInsertIllustration: boolean; hasReadAloud: boolean
+  hasGenerateInteractiveImage: boolean; hasApprovePlan: boolean; hasContinuePlan: boolean; hasExitPlanMode: boolean
+  hasResolveAsk: boolean; hasInteractiveCardLayoutChange: boolean
 }) {
   const message = agentViewToRenderMessage(view)
-  if (!message) return null
-  const canMutate = !isStreaming && actions.canMutateMessage?.(view) !== false
-  const openSubAgent = actions.onOpenSubAgentSession ? (opened: typeof message) => {
+  const canMutate = !isStreaming && actionsRef.current.canMutateMessage?.(view) !== false
+
+  const onEdit = useCallback(() => { actionsRef.current.onEditMessage?.(view) }, [actionsRef, view])
+  const onEditAssistantReply = useCallback(() => { actionsRef.current.onEditAssistantReply?.(view) }, [actionsRef, view])
+  const onCreateBranch = useCallback(() => { actionsRef.current.onCreateBranch?.(view) }, [actionsRef, view])
+  const onRegenerate = useCallback(() => { actionsRef.current.onRegenerateMessage?.(view) }, [actionsRef, view])
+  const onSwitchVersion = useCallback((_m: ChatMessage, dir: -1 | 1) => { actionsRef.current.onSwitchMessageVersion?.(view, dir) }, [actionsRef, view])
+  const openSubAgent = useCallback((opened: ChatMessage) => {
     const sessionKey = subAgentSessionKey(opened)
-    if (sessionKey) actions.onOpenSubAgentSession!({ ...view, metadata: { ...view.metadata, subagent: true, subagent_session_id: sessionKey } })
-  } : undefined
+    if (sessionKey) actionsRef.current.onOpenSubAgentSession?.({ ...view, metadata: { ...view.metadata, subagent: true, subagent_session_id: sessionKey } })
+  }, [actionsRef, view])
+  const onInsertIllustration = useCallback((ill: ChapterIllustration) => { actionsRef.current.onInsertIllustration?.(ill) }, [actionsRef])
+  const onReadAloud = useCallback(() => { actionsRef.current.onReadAloud?.(view) }, [actionsRef, view])
+  const onGenerateInteractiveImage = useCallback(() => { actionsRef.current.onGenerateInteractiveImage?.(view) }, [actionsRef, view])
+  const onApprovePlan = useCallback(() => { actionsRef.current.onApprovePlan?.(view.ref) }, [actionsRef, view.ref])
+  const onContinuePlan = useCallback(() => { actionsRef.current.onContinuePlan?.(view) }, [actionsRef, view])
+  const onExitPlanMode = useCallback(() => { actionsRef.current.onExitPlanMode?.() }, [actionsRef])
+  const onInteractiveCardLayoutChange = useCallback((el?: HTMLElement) => { actionsRef.current.onInteractiveCardLayoutChange?.(el) }, [actionsRef])
+  const onResolveAsk = useCallback((_m: ChatMessage, action: Parameters<NonNullable<AgentChatMessageActions['onResolveAsk']>>[1]) =>
+    actionsRef.current.onResolveAsk!(view, action), [actionsRef, view])
+
+  if (!message) return null
   return (
     <MessageItem
       projectId={projectId}
@@ -311,23 +332,23 @@ const AgentMessageItem = memo(function AgentMessageItem({ projectId, view, assis
       assistantPresentation={assistantPresentation}
       highlightDialogue={highlightDialogue}
       messageStyle={messageStyle}
-      onEdit={canMutate && actions.onEditMessage ? () => actions.onEditMessage!(view) : undefined}
-      onEditAssistantReply={canMutate && actions.onEditAssistantReply ? () => actions.onEditAssistantReply!(view) : undefined}
-      onCreateBranch={!isStreaming && actions.onCreateBranch ? () => actions.onCreateBranch!(view) : undefined}
-      onRegenerate={canMutate && actions.onRegenerateMessage ? () => actions.onRegenerateMessage!(view) : undefined}
-      onSwitchVersion={!isStreaming && actions.onSwitchMessageVersion ? (_m, dir) => actions.onSwitchMessageVersion!(view, dir) : undefined}
-      onOpenSubAgentSession={openSubAgent}
-      onInsertIllustration={actions.onInsertIllustration}
-      onReadAloud={actions.onReadAloud ? () => actions.onReadAloud!(view) : undefined}
-      onGenerateInteractiveImage={!isStreaming && actions.onGenerateInteractiveImage ? () => actions.onGenerateInteractiveImage!(view) : undefined}
-      generatingInteractiveImageTurnId={actions.generatingInteractiveImageTurnId}
-      activeSubAgentSessionKey={actions.activeSubAgentSessionKey}
+      onEdit={canMutate && hasEditMessage ? onEdit : undefined}
+      onEditAssistantReply={canMutate && hasEditAssistantReply ? onEditAssistantReply : undefined}
+      onCreateBranch={!isStreaming && hasCreateBranch ? onCreateBranch : undefined}
+      onRegenerate={canMutate && hasRegenerateMessage ? onRegenerate : undefined}
+      onSwitchVersion={!isStreaming && hasSwitchMessageVersion ? onSwitchVersion : undefined}
+      onOpenSubAgentSession={hasOpenSubAgentSession ? openSubAgent : undefined}
+      onInsertIllustration={hasInsertIllustration ? onInsertIllustration : undefined}
+      onReadAloud={hasReadAloud ? onReadAloud : undefined}
+      onGenerateInteractiveImage={!isStreaming && hasGenerateInteractiveImage ? onGenerateInteractiveImage : undefined}
+      generatingInteractiveImageTurnId={generatingInteractiveImageTurnId}
+      activeSubAgentSessionKey={activeSubAgentSessionKey}
       subAgentPresentation={subAgentPresentation}
-      onApprovePlan={!isStreaming && actions.onApprovePlan ? () => actions.onApprovePlan!(view.ref) : undefined}
-      onContinuePlan={!isStreaming && actions.onContinuePlan ? () => actions.onContinuePlan!(view) : undefined}
-      onExitPlanMode={!isStreaming ? actions.onExitPlanMode : undefined}
-      onInteractiveCardLayoutChange={actions.onInteractiveCardLayoutChange}
-      onResolveAsk={actions.onResolveAsk ? (_m, action) => actions.onResolveAsk!(view, action) : undefined}
+      onApprovePlan={!isStreaming && hasApprovePlan ? onApprovePlan : undefined}
+      onContinuePlan={!isStreaming && hasContinuePlan ? onContinuePlan : undefined}
+      onExitPlanMode={!isStreaming && hasExitPlanMode ? onExitPlanMode : undefined}
+      onInteractiveCardLayoutChange={hasInteractiveCardLayoutChange ? onInteractiveCardLayoutChange : undefined}
+      onResolveAsk={hasResolveAsk ? onResolveAsk : undefined}
     />
   )
 })
@@ -384,17 +405,30 @@ function AgentExecutionProcess({ views, running, expanded, onExpandedChange, tim
   )
 }
 
-export function AgentChatListRow(props: AgentChatMessageActions & {
-  projectId?: string; item: AgentChatListItem; executionTimings: ReadonlyMap<string, AgentExecutionTiming>
-  nextItem?: AgentChatListItem; animateAttachment?: boolean; isStreaming: boolean; tailFollowActive: boolean
+const EMPTY_ACTIONS_REF: RefObject<AgentChatMessageActions> = { current: {} }
+
+export const AgentChatListRow = memo(function AgentChatListRow(props: {
+  projectId?: string; item: AgentChatListItem; isLast?: boolean; continuesTrace?: boolean; timing?: AgentExecutionTiming
+  animateAttachment?: boolean; isStreaming: boolean; tailFollowActive: boolean
   onProcessExpandedChange?: (key: string, expanded: boolean, navigationAnchor: string) => void | Promise<void>
   subAgentPresentation: 'card' | 'content'; highlightDialogue: boolean; messageStyle?: CSSProperties
   contentClassName?: string; streamingRowRef?: RefCallback<HTMLDivElement>; syncStreamingTailLayout?: () => void
+  actionsRef?: RefObject<AgentChatMessageActions>; activeSubAgentSessionKey?: string; generatingInteractiveImageTurnId?: string
+  hasEditMessage?: boolean; hasEditAssistantReply?: boolean; hasCreateBranch?: boolean; hasRegenerateMessage?: boolean
+  hasSwitchMessageVersion?: boolean; hasOpenSubAgentSession?: boolean; hasInsertIllustration?: boolean; hasReadAloud?: boolean
+  hasGenerateInteractiveImage?: boolean; hasApprovePlan?: boolean; hasContinuePlan?: boolean; hasExitPlanMode?: boolean
+  hasResolveAsk?: boolean; hasInteractiveCardLayoutChange?: boolean
 }) {
-  const { projectId, item, nextItem, animateAttachment = false, executionTimings, isStreaming, tailFollowActive, onProcessExpandedChange, subAgentPresentation, highlightDialogue, messageStyle, contentClassName, streamingRowRef, syncStreamingTailLayout } = props
+  const {
+    projectId, item, isLast = false, continuesTrace = false, timing, animateAttachment = false, isStreaming, tailFollowActive,
+    onProcessExpandedChange, subAgentPresentation, highlightDialogue, messageStyle, contentClassName, streamingRowRef,
+    syncStreamingTailLayout, actionsRef = EMPTY_ACTIONS_REF, activeSubAgentSessionKey, generatingInteractiveImageTurnId,
+    hasEditMessage = false, hasEditAssistantReply = false, hasCreateBranch = false, hasRegenerateMessage = false,
+    hasSwitchMessageVersion = false, hasOpenSubAgentSession = false, hasInsertIllustration = false, hasReadAloud = false,
+    hasGenerateInteractiveImage = false, hasApprovePlan = false, hasContinuePlan = false, hasExitPlanMode = false,
+    hasResolveAsk = false, hasInteractiveCardLayoutChange = false,
+  } = props
   const { t } = useTranslation()
-  const isLast = !nextItem
-  const continuesTrace = item.kind === 'message' && isAgentTraceView(item.view) && nextItem?.kind === 'message' && isAgentTraceView(nextItem.view)
 
   useLayoutEffect(() => {
     if (isLast && tailFollowActive) syncStreamingTailLayout?.()
@@ -402,7 +436,7 @@ export function AgentChatListRow(props: AgentChatMessageActions & {
 
   return (
     <VirtualizedMessageRow value={item.key}>
-      <motion.div
+      <div
         ref={isLast ? streamingRowRef : undefined}
         data-nova-chat-item={item.kind}
         data-agent-execution-content={'processKey' in item ? item.processKey : undefined}
@@ -412,10 +446,6 @@ export function AgentChatListRow(props: AgentChatMessageActions & {
         data-nova-chat-turn-anchor={chatListItemNavigationAnchor(item)}
         style={'depth' in item && item.depth ? { paddingInlineStart: `${24 + Math.min(item.depth, 4) * 12}px` } : undefined}
         className={cn('min-w-0 px-6', contentClassName, isLast ? 'pb-0' : continuesTrace || ('processKey' in item && item.processKey) || item.kind === 'process' ? 'pb-2' : 'pb-4')}
-        variants={listItem}
-        initial={item.kind === 'attachment' || (isLast && isStreaming) ? false : 'initial'}
-        animate="animate"
-        transition={{ duration: 0.18, ease: novaEase }}
       >
         {item.kind === 'empty' ? (
           <div className="flex min-h-[240px] items-center justify-center">
@@ -434,7 +464,7 @@ export function AgentChatListRow(props: AgentChatMessageActions & {
             <div className="h-px flex-1 bg-[var(--nova-border)]" />
           </div>
         ) : item.kind === 'process' ? (
-          <AgentExecutionProcess views={item.views} running={item.running} expanded={item.expanded} onExpandedChange={(expanded) => onProcessExpandedChange?.(item.key, expanded, item.navigationAnchor)} timing={item.showTiming ? executionTimings.get(item.runId) : undefined} />
+          <AgentExecutionProcess views={item.views} running={item.running} expanded={item.expanded} onExpandedChange={(expanded) => onProcessExpandedChange?.(item.key, expanded, item.navigationAnchor)} timing={timing} />
         ) : item.kind === 'run-actions' ? (
           <div className="flex flex-wrap items-center gap-2 px-1"><AgentRunActions projectId={projectId} runID={item.runId} /></div>
         ) : item.kind === 'attachment' ? (
@@ -442,20 +472,26 @@ export function AgentChatListRow(props: AgentChatMessageActions & {
         ) : item.kind === 'legacy-message' ? (
           <MessageItem
             projectId={projectId} message={item.message} highlightDialogue={highlightDialogue} messageStyle={messageStyle}
-            onOpenSubAgentSession={item.openView && props.onOpenSubAgentSession ? () => props.onOpenSubAgentSession!(item.openView!) : undefined}
-            activeSubAgentSessionKey={props.activeSubAgentSessionKey}
-            onResolveAsk={item.openView && props.onResolveAsk ? (_m, action) => props.onResolveAsk!(item.openView!, action) : undefined}
+            onOpenSubAgentSession={item.openView && hasOpenSubAgentSession ? () => actionsRef.current.onOpenSubAgentSession?.(item.openView!) : undefined}
+            activeSubAgentSessionKey={activeSubAgentSessionKey}
+            onResolveAsk={item.openView && hasResolveAsk ? (_m, action) => actionsRef.current.onResolveAsk!(item.openView!, action) : undefined}
           />
         ) : (
           <AgentMessageItem
             projectId={projectId} view={item.view} assistantPresentation={item.processKey && item.view.kind === 'assistant' ? 'progress' : 'message'}
-            highlightDialogue={highlightDialogue} messageStyle={messageStyle} subAgentPresentation={subAgentPresentation} isStreaming={isStreaming} actions={props}
+            highlightDialogue={highlightDialogue} messageStyle={messageStyle} subAgentPresentation={subAgentPresentation} isStreaming={isStreaming}
+            actionsRef={actionsRef} activeSubAgentSessionKey={activeSubAgentSessionKey} generatingInteractiveImageTurnId={generatingInteractiveImageTurnId}
+            hasEditMessage={hasEditMessage} hasEditAssistantReply={hasEditAssistantReply} hasCreateBranch={hasCreateBranch}
+            hasRegenerateMessage={hasRegenerateMessage} hasSwitchMessageVersion={hasSwitchMessageVersion} hasOpenSubAgentSession={hasOpenSubAgentSession}
+            hasInsertIllustration={hasInsertIllustration} hasReadAloud={hasReadAloud} hasGenerateInteractiveImage={hasGenerateInteractiveImage}
+            hasApprovePlan={hasApprovePlan} hasContinuePlan={hasContinuePlan} hasExitPlanMode={hasExitPlanMode}
+            hasResolveAsk={hasResolveAsk} hasInteractiveCardLayoutChange={hasInteractiveCardLayoutChange}
           />
         )}
-      </motion.div>
+      </div>
     </VirtualizedMessageRow>
   )
-}
+})
 
 function TimelineAttachment({ enter, children }: { enter: boolean; children: ReactNode }) {
   const [revealed, setRevealed] = useVirtualizedMessageState('attachment-revealed', false)

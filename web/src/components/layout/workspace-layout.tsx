@@ -27,10 +27,26 @@ function readStoredSidebarWidth(): number | null {
   }
 }
 
-function persistSidebarWidth(width: number) {
-  if (typeof window === 'undefined' || !Number.isFinite(width) || width <= 0) return
+let pendingSidebarWidth: number | null = null
+let sidebarPersistTimer: number | null = null
+
+function flushSidebarWidth() {
+  if (sidebarPersistTimer !== null) { window.clearTimeout(sidebarPersistTimer); sidebarPersistTimer = null }
+  if (pendingSidebarWidth === null || typeof window === 'undefined') return
+  const width = pendingSidebarWidth
+  pendingSidebarWidth = null
   try { window.localStorage.setItem(SIDEBAR_WIDTH_KEY, String(Math.round(width))) }
   catch (error) { console.warn('[workspace-layout] Unable to persist the Writing sidebar width', { error }) }
+}
+
+if (typeof window !== 'undefined') window.addEventListener('pagehide', flushSidebarWidth)
+
+function persistSidebarWidth(width: number, immediate = false) {
+  if (typeof window === 'undefined' || !Number.isFinite(width) || width <= 0) return
+  pendingSidebarWidth = width
+  if (immediate) { flushSidebarWidth(); return }
+  if (sidebarPersistTimer !== null) window.clearTimeout(sidebarPersistTimer)
+  sidebarPersistTimer = window.setTimeout(flushSidebarWidth, 200)
 }
 
 /** Composes the resizable workbench regions without owning feature behavior. */
@@ -78,7 +94,7 @@ export function WorkspaceLayout({ appSidebar, sidebar, main, rightPanel, sidebar
     const cur = sidebarRef.current.getSize().inPixels
     const target = resolveInitialWorkspaceSidebarWidth(refs.storedSidebar ?? null, cur)
     if (Math.abs(cur - target) > 1) sidebarRef.current.resize(`${target}px`)
-    if (refs.storedSidebar === null) { persistSidebarWidth(target); refs.storedSidebar = target }
+    if (refs.storedSidebar === null) { persistSidebarWidth(target, true); refs.storedSidebar = target }
     refs.sidebarInit = true
   }, [refs, sidebar, sidebarRef, sidebarVisible])
 

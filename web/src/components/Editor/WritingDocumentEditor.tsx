@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { BookPlus, Sparkles } from 'lucide-react'
+import type { Node as ProseMirrorNode } from '@tiptap/pm/model'
 import { useEditor } from '@tiptap/react'
 import StarterKit from '@tiptap/starter-kit'
 import Placeholder from '@tiptap/extension-placeholder'
@@ -10,6 +11,7 @@ import { useTranslation } from 'react-i18next'
 import { toast } from '@/lib/toast'
 import { useToolNavigation } from '@/components/Chat/tool-navigation'
 import type { DocumentReviewController, DocumentReviewNavigationIntent } from '@/features/document-review/controller'
+import type { DocumentReviewComment } from '@/features/document-review/types'
 import { sameDocumentReviewTarget } from '@/features/document-review/types'
 import { ProjectTextEditor, type ProjectTextEditorHandle } from '@/features/files/ProjectSourceEditor'
 import { persistProjectFileEditorPreferences, readProjectFileEditorPreferences } from '@/features/files/preferences'
@@ -29,7 +31,7 @@ import { createDialogueHighlightExtension, createLoreLensExtension, createSearch
 import {
   countTextCharacters, createIndentedHardBreakExtension, createWorkspaceImageExtension, getLineNumber, hasNativeIndent,
   insertPastedWorkspaceMarkdownImage, isMarkdownFile, isTxtFile, ParsedMarkdownDocumentCache, placeEditorCaretAtClick,
-  readEditorText, replaceEditorDocument, replaceEditorDocumentWithFreshState, resetEditorStateHistory, updateCharacterStats,
+  readEditorText, replaceEditorDocument, replaceEditorDocumentWithFreshState, resetEditorStateHistory,
 } from './editorDocument'
 import { EditorPersistenceNotices, EditorToolbar, loadEditorSettings, THEME_STYLES, type EditorSettings, type ReadingTypographySettings, type WritingEditorMode } from './EditorSettingsPanel'
 import { EditorSurface } from './EditorSurface'
@@ -54,6 +56,8 @@ export interface WritingDocumentEditorProps {
   loreItems?: readonly LoreItem[]; onPinLoreToReference?: (itemId: string) => void
 }
 
+const EMPTY_REVIEW_COMMENTS: DocumentReviewComment[] = []
+
 /** Writing-specific TipTap editor for Markdown manuscripts with source mode, review, Lore Lens, and inline AI edit. */
 export function WritingDocumentEditor({
   active = true, projectId, fileName, content, revision = '', onSave, onQuoteSelection, saveSignal = 0,
@@ -69,12 +73,9 @@ export function WritingDocumentEditor({
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [settings, setSettings] = useState<EditorSettings>(loadEditorSettings)
   const [nativeIndent, setNativeIndent] = useState(false)
-  const [selectedCharacters, setSelectedCharacters] = useState(0)
+  const [hasSelection, setHasSelection] = useState(false)
   const [selectedText, setSelectedText] = useState('')
   const [quickCreateLoreName, setQuickCreateLoreName] = useState<string | null>(null)
-  const [documentCharacters, setDocumentCharacters] = useState(chapterSummary?.words ?? 0)
-  const [currentLine, setCurrentLine] = useState(1)
-  const [editorFocused, setEditorFocused] = useState(false)
   const [searchOpen, setSearchOpen] = useState(false)
   const [reviewPortalTargets, setReviewPortalTargets] = useState<DocumentReviewPortalTarget[]>([])
 
@@ -82,6 +83,8 @@ export function WritingDocumentEditor({
   const sourceListenersRef = useRef(new Set<() => void>())
   const editorModeRef = useRef(editorMode)
   const draftContentRef = useRef(content)
+  const draftDocRef = useRef<ProseMirrorNode | null>(null)
+  const draftDirtyFromDocRef = useRef(false)
   const lastNoncesRef = useRef<{ illustration: number | null; sourceSearch: number | null; reviewNav: number | null }>({ illustration: null, sourceSearch: null, reviewNav: null })
   const searchStateRef = useRef<SearchState>({ query: '', index: 0, useRegex: false })
   const editorContainerRef = useRef<HTMLDivElement>(null)
@@ -126,20 +129,38 @@ export function WritingDocumentEditor({
       handleClick: (view, pos, event) => { placeEditorCaretAtClick(view, pos, event); return false },
     },
     onCreate: ({ editor: created }) => {
+      if (!draftDirtyFromDocRef.current) draftDocRef.current = created.state.doc
       const init = initialDocRef.current
       if (init.fileName && isMarkdownFile(init.fileName)) parsedCacheRef.current?.set(`${init.projectId}\u0000${init.fileName}`, init.content, created.getJSON())
     },
   })
 
+  // Serialize ProseMirror to Markdown lazily on save, conflict check, or mode switch rather than every keystroke.
+  const readCurrentDraftText = useCallback(() => {
+    if (editorModeRef.current === 'source') return sourceEditorRef.current?.getValue() ?? draftContentRef.current
+    if (!editor || editor.isDestroyed) return draftContentRef.current
+    if (draftDirtyFromDocRef.current || (draftDocRef.current !== null && draftDocRef.current !== editor.state.doc)) {
+      draftContentRef.current = readEditorText(editor, activeFileRef.current)
+      draftDocRef.current = editor.state.doc
+      draftDirtyFromDocRef.current = false
+    }
+    return draftContentRef.current
+  }, [editor])
+
   const draftAdapter = useMemo<EditorDraftAdapter | null>(() => editor ? ({
     isAvailable: () => !editor.isDestroyed,
-    readText: () => draftContentRef.current,
+    readText: readCurrentDraftText,
     subscribe: (onUpdate) => {
-      const onDocUpdate = () => { if (editorModeRef.current === 'document') { draftContentRef.current = readEditorText(editor, activeFileRef.current); onUpdate() } }
+      const onDocUpdate = () => {
+        if (editorModeRef.current === 'document') {
+          draftDirtyFromDocRef.current = true
+          onUpdate()
+        }
+      }
       editor.on('update', onDocUpdate); sourceListenersRef.current.add(onUpdate)
       return () => { editor.off('update', onDocUpdate); sourceListenersRef.current.delete(onUpdate) }
     },
-  }) : null, [editor])
+  }) : null, [editor, readCurrentDraftText])
 
   const applyRichContent = useCallback((nextFile: string | null, nextContent: string, opts: { resetHistory: boolean; preserveSelection: boolean }) => {
     if (!editor || editor.isDestroyed) return
@@ -156,9 +177,10 @@ export function WritingDocumentEditor({
       replaceEditorDocument(editor, nextContent, { contentType: 'markdown', preserveSelection: opts.preserveSelection })
     }
     if (opts.resetHistory && !freshReplace) resetEditorStateHistory(editor)
+    draftDocRef.current = editor.state.doc
+    draftDirtyFromDocRef.current = false
     setNativeIndent(hasNativeIndent(nextContent))
-    updateCharacterStats(editor, setSelectedCharacters, setDocumentCharacters)
-    setCurrentLine(getLineNumber(editor.state.doc, editor.state.selection.head))
+    setHasSelection(!editor.state.selection.empty)
     if (searchStateRef.current.query) editor.view.dispatch(editor.state.tr.setMeta(searchPluginKey, true))
   }, [editor, projectId])
 
@@ -168,22 +190,26 @@ export function WritingDocumentEditor({
   cancelInlineEditRef.current = inlineEdit.cancelSilently
 
   const applyExternalContent = useCallback((nextFile: string | null, nextContent: string, opts: { resetHistory: boolean; preserveSelection: boolean }) => {
-    if (nextContent !== draftContentRef.current) cancelInlineEditRef.current()
+    if (nextContent !== readCurrentDraftText()) cancelInlineEditRef.current()
     draftContentRef.current = nextContent
+    draftDirtyFromDocRef.current = false
     if (editorModeRef.current === 'source') sourceEditorRef.current?.replaceValue(nextContent)
     else applyRichContent(nextFile, nextContent, opts)
-  }, [applyRichContent])
+  }, [applyRichContent, readCurrentDraftText])
 
   const handleEditorModeChange = useCallback((nextMode: WritingEditorMode) => {
     if (nextMode === editorModeRef.current || !fileName) return
-    if (nextMode === 'source') { setSettingsOpen(false); setSearchOpen(false); setEditorFocused(false); setSelectedCharacters(0) }
-    else {
+    if (nextMode === 'source') {
+      readCurrentDraftText()
+      setSettingsOpen(false); setSearchOpen(false); setHasSelection(false); setSelectedText('')
+    } else {
       const source = sourceEditorRef.current?.getValue() ?? draftContentRef.current
       draftContentRef.current = source
+      draftDirtyFromDocRef.current = false
       applyRichContent(fileName, source, { resetHistory: true, preserveSelection: false })
     }
     editorModeRef.current = nextMode; setEditorMode(nextMode)
-  }, [applyRichContent, fileName])
+  }, [applyRichContent, fileName, readCurrentDraftText])
 
   const toggleSourceWordWrap = useCallback(() => {
     setSourceWordWrap((cur) => { const next = !cur; persistProjectFileEditorPreferences({ wordWrap: next }); return next })
@@ -215,16 +241,20 @@ export function WritingDocumentEditor({
 
   useEffect(() => {
     if (!editor) return
-    const sync = (withTotal: boolean) => () => {
-      updateCharacterStats(editor, setSelectedCharacters, withTotal ? setDocumentCharacters : undefined)
-      const { from, to } = editor.state.selection
-      setSelectedText(from === to || to - from > 64 ? '' : editor.state.doc.textBetween(from, to, '\n'))
-      setCurrentLine(getLineNumber(editor.state.doc, editor.state.selection.head))
+    const syncSelection = () => {
+      const { from, to, empty } = editor.state.selection
+      if (empty) {
+        setHasSelection(false)
+        setSelectedText('')
+        return
+      }
+      setHasSelection(true)
+      setSelectedText(to - from > 64 ? '' : editor.state.doc.textBetween(from, to, '\n'))
     }
-    const onDoc = sync(true), onSel = sync(false), onFocus = () => setEditorFocused(true), onBlur = () => setEditorFocused(false)
-    onDoc()
-    editor.on('update', onDoc); editor.on('selectionUpdate', onSel); editor.on('focus', onFocus); editor.on('blur', onBlur)
-    return () => { editor.off('update', onDoc); editor.off('selectionUpdate', onSel); editor.off('focus', onFocus); editor.off('blur', onBlur) }
+    syncSelection()
+    editor.on('selectionUpdate', syncSelection)
+    editor.on('update', syncSelection)
+    return () => { editor.off('selectionUpdate', syncSelection); editor.off('update', syncSelection) }
   }, [editor])
 
   const handleSettingsChange = useCallback((next: EditorSettings) => {
@@ -278,6 +308,12 @@ export function WritingDocumentEditor({
   const commentCurrentSelection = useCallback(() => { reviewAnnotationsRef.current?.startSelectionComment() }, [])
   const documentCommentsAvailable = Boolean(documentReview && fileName && isMarkdownFile(fileName))
   const documentReviewTarget = useMemo(() => fileName ? { kind: 'workspace_file' as const, id: fileName } : null, [fileName])
+  const targetReviewComments = useMemo(
+    () => (documentReview && documentReviewTarget
+      ? documentReview.comments.filter((c) => sameDocumentReviewTarget(c.target, documentReviewTarget))
+      : EMPTY_REVIEW_COMMENTS),
+    [documentReview?.comments, documentReviewTarget],
+  )
 
   useEffect(() => {
     if (!active || editorMode !== 'document') return
@@ -310,8 +346,8 @@ export function WritingDocumentEditor({
     <div className="flex min-h-0 flex-1 flex-col">
       <EditorToolbar
         fileName={fileName} displayTitle={chapterSummary?.display_title} chapterPath={chapterSummary?.path}
-        chapterWords={editorMode === 'document' && chapterSummary ? documentCharacters : undefined}
-        currentLine={editorMode === 'document' && chapterSummary && editorFocused ? currentLine : undefined}
+        statsEditor={editorMode === 'document' && chapterSummary ? editor : undefined}
+        initialChapterWords={editorMode === 'document' && chapterSummary ? chapterSummary.words : undefined}
         saveStatus={saveStatus} onSave={handleSave} editorMode={editorMode} onEditorModeChange={handleEditorModeChange}
         sourceWordWrap={sourceWordWrap} onSourceWordWrapToggle={toggleSourceWordWrap} settingsOpen={settingsOpen}
         onSettingsOpenChange={setSettingsOpen} settings={settings} onSettingsChange={handleSettingsChange}
@@ -335,7 +371,7 @@ export function WritingDocumentEditor({
           containerRef={editorContainerRef} editor={editor} settings={settings} themeStyle={THEME_STYLES[settings.theme]}
           nativeIndent={nativeIndent} searchOpen={searchOpen} onSearchOpenChange={setSearchOpen} searchStateRef={searchStateRef}
           searchIntent={searchIntent} active={active}
-          showSelectionToolbar={!inlineEdit.isOpen && selectedCharacters > 0 && (Boolean(selectionLeadingAction) || documentCommentsAvailable || Boolean(onQuoteSelection) || Boolean(selectionSecondaryAction))}
+          showSelectionToolbar={!inlineEdit.isOpen && hasSelection && (Boolean(selectionLeadingAction) || documentCommentsAvailable || Boolean(onQuoteSelection) || Boolean(selectionSecondaryAction))}
           selectionToolbarMode={documentCommentsAvailable ? 'comment' : 'quote'}
           selectionLeadingAction={selectionLeadingAction}
           onSelectionAction={documentCommentsAvailable ? commentCurrentSelection : (onQuoteSelection ? quoteCurrentSelection : undefined)}
@@ -352,12 +388,12 @@ export function WritingDocumentEditor({
             />
           ) : null}
           loreLensOverlay={settings.loreLensEnabled && loreItems.length > 0 ? (
-            <LoreLensOverlay containerRef={editorContainerRef} projectId={projectId} items={loreItems} enabled={settings.loreLensEnabled && editorMode === 'document'} editable onOpenItem={openLoreItem} onPinToReference={onPinLoreToReference} />
+            <LoreLensOverlay containerRef={editorContainerRef} projectId={projectId} items={loreItems} enabled={active && settings.loreLensEnabled && editorMode === 'document'} editable onOpenItem={openLoreItem} onPinToReference={onPinLoreToReference} />
           ) : null}
           reviewAnnotations={editor && fileName && documentReview && documentReviewTarget && documentCommentsAvailable ? (
             <DocumentReviewAnnotations
-              ref={reviewAnnotationsRef} editor={editor} target={documentReviewTarget} resourceLabel={fileName}
-              containerRef={editorContainerRef} comments={documentReview.comments.filter((c) => sameDocumentReviewTarget(c.target, documentReviewTarget))}
+              ref={reviewAnnotationsRef} active={active} editor={editor} target={documentReviewTarget} resourceLabel={fileName}
+              containerRef={editorContainerRef} comments={targetReviewComments}
               decorationStateRef={reviewDecoRef} portalTargets={reviewPortalTargets} onPrepareSnapshot={prepareReviewSnapshot}
               onCreate={documentReview.onCreate} onUpdate={documentReview.onUpdate} onDelete={documentReview.onDelete}
             />

@@ -65,14 +65,25 @@ export function useAgentStream(options: {
       active.reader = stream.getReader()
       if (mode === 'resume') resetDisplay('streaming')
       let nextCompletion: AgentStreamCompletion = 'disconnected'
+      let drainScheduled = false
+      const scheduleDrain = () => {
+        if (drainScheduled) return
+        drainScheduled = true
+        batcher.enqueue((cur) => {
+          drainScheduled = false
+          const batch = active.projection.takeBatch()
+          return batch.retractIDs.length || batch.updates.size || batch.patches.size
+            ? applyTimelineBatch(cur, batch)
+            : cur
+        })
+      }
       while (connection.current === active) {
         const { done, value } = await active.reader.read()
         if (done || connection.current !== active) break
         setStatus('streaming')
         const { terminal, turnEvent } = active.projection.consume(value)
         setRetryInfo(active.projection.retry)
-        const batch = active.projection.takeBatch()
-        if (batch.retractIDs.length || batch.updates.size || batch.patches.size) batcher.enqueue((cur) => applyTimelineBatch(cur, batch))
+        scheduleDrain()
         if (turnEvent) {
           callbacks.current.onTurnEvent(turnEvent)
           if (turnEvent.event === 'error' && turnEvent.data?.terminal === true) {

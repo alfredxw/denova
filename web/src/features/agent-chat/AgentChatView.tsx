@@ -15,23 +15,24 @@ import { workspaceChangeImpact, workspaceChangePaths, type WorkspaceChangeMetada
 import { useDocumentReview } from '@/features/document-review/use-document-review'
 import type { ImagePreset, Teller } from '@/features/interactive/types'
 import { buildDevelopmentMessage, useProjectDevelopment } from '@/features/platform/development-context'
-import { ProjectDevelopmentTools } from '@/features/platform/ProjectDevelopmentTools'
 import { useIsMobile } from '@/hooks/useIsMobile'
 import { useProjectFileEvents } from '@/hooks/useProjectFileEvents'
 import { toast } from '@/lib/toast'
 import { AgentChatConversationTab, type AgentChatConversationState } from './AgentChatConversationTab'
+import { publishConversationState, useConversationState } from './conversation-state-store'
 import { AgentChatAddProjectDialog, AgentChatSessionHistoryDialog, RenameDialog } from './AgentChatDialogs'
 import { AgentChatActivitySidebar, AgentChatSidebarToggle, type AgentChatActivitySidebarProps } from './AgentChatSidebar'
 import { AgentChatProjectGroup, AgentChatTabDragContext, DESKTOP_SECONDARY_PANE_CONTROLS, type AgentChatPaneControls } from './AgentChatTabBar'
 import { addAgentChatProject, archiveAgentChatProject, relinkAgentChatProject, renameAgentChatProject, selectAgentChatProjectDirectory, type AgentChatProject, type AgentChatSession } from './api'
 import { writeAgentChatActiveSession } from './session-preferences'
 import { createTabId, draftSessionTitle, emptyProjectTabState, persistSidebarVisible, readSidebarVisible, sessionKey, tabKey, tabsInGroup, type AgentChatProjectTabState } from './tab-state'
-import { TerminalTabView } from './terminal/TerminalTabView'
 import { AGENT_CHAT_GROUP_IDS, type AgentChatDocumentReviewNavigation, type AgentChatGroupId, type AgentChatPageId, type AgentChatPageRenderContext, type AgentChatReviewRenderContext, type AgentChatReviewTab, type AgentChatSubAgentTab, type AgentChatTab } from './types'
 import { useAgentChatWorkbench } from './use-agent-chat-workbench'
 import './workspace-surface.css'
 
 const FilesTab = lazy(() => import('@/features/files/FilesTab').then((m) => ({ default: m.FilesTab })))
+const TerminalTabView = lazy(() => import('./terminal/TerminalTabView').then((m) => ({ default: m.TerminalTabView })))
+const ProjectDevelopmentTools = lazy(() => import('@/features/platform/ProjectDevelopmentTools').then((m) => ({ default: m.ProjectDevelopmentTools })))
 const noop = () => {}
 const bumpMap = (m: ReadonlyMap<string, number>, id: string) => new Map(m).set(id, (m.get(id) ?? 0) + 1)
 const oppositeOfConversationGroup = (s: AgentChatProjectTabState): AgentChatGroupId =>
@@ -64,7 +65,6 @@ export function AgentChatView(props: AgentChatViewProps) {
   const [addProjectOpen, setAddProjectOpen] = useState(false)
   const [modal, setModal] = useState<ModalState | null>(null)
   const [dirBusy, setDirBusy] = useState(false)
-  const [conversationStates, setConversationStates] = useState<Record<string, AgentChatConversationState>>({})
   const [refreshSignals, setRefreshSignals] = useState(() => ({ editor: new Map<string, number>(), tree: new Map<string, number>(), page: new Map<string, number>() }))
   const [docReviewNav, setDocReviewNav] = useState<AgentChatDocumentReviewNavigation | null>(null)
   const refs = useRef({ dirBusy: false, navNonce: 0, toolNavNonce: 0 })
@@ -113,8 +113,7 @@ export function AgentChatView(props: AgentChatViewProps) {
   }, [wb.openProjectPage, wb.projectsRef, wb.workbenchRef])
 
   const handleConversationStateChange = useCallback((projectID: string, tabID: string, state: AgentChatConversationState) => {
-    const key = tabKey(projectID, tabID)
-    setConversationStates((cur) => { const p = cur[key]; return p?.sessionId === state.sessionId && p.messages === state.messages && p.isStreaming === state.isStreaming && p.onResolveAsk === state.onResolveAsk ? cur : { ...cur, [key]: state } })
+    publishConversationState(tabKey(projectID, tabID), state)
   }, [])
 
   const chooseProjectDirectory = async (relinkTarget?: AgentChatProject) => {
@@ -142,7 +141,7 @@ export function AgentChatView(props: AgentChatViewProps) {
     onRelinkProject: (project) => void chooseProjectDirectory(project), onArchiveProject: (project) => setModal({ kind: 'archiveProject', project }),
   }
 
-  const tabHost = { wb, composerSettings, tellers, imagePresets, autoSaveEnabled, autoSaveDelayMs, renderPage, renderReview, refreshSignals, docReviewNav, toolNavByProject, conversationStates, openProjectFile, openToolTarget, openDocReviewFeedback, handleWorkspaceChanged, handleConversationStateChange }
+  const tabHost = { wb, composerSettings, tellers, imagePresets, autoSaveEnabled, autoSaveDelayMs, renderPage, renderReview, refreshSignals, docReviewNav, toolNavByProject, openProjectFile, openToolTarget, openDocReviewFeedback, handleWorkspaceChanged, handleConversationStateChange }
 
   const renderProjectLayers = (group: AgentChatGroupId, mobileControls: AgentChatPaneControls) => (
     <div className="relative h-full min-h-0">
@@ -170,7 +169,7 @@ export function AgentChatView(props: AgentChatViewProps) {
           <section key={project.id} hidden={!visible} aria-hidden={!visible} className="absolute inset-0 flex min-h-0 flex-col">
             {group === 'primary' ? (
               <>
-                <ProjectDevelopmentTools projectId={project.id} visible={visible} refreshSignal={refreshSignals.editor.get(project.id) ?? 0} beforeAction={() => wb.flushProjectDrafts(project.id)} onOpenFile={(path) => wb.openProjectFiles(project, 'secondary', path)} />
+                <ProjectDevelopmentToolsGate projectId={project.id} visible={visible} refreshSignal={refreshSignals.editor.get(project.id) ?? 0} beforeAction={() => wb.flushProjectDrafts(project.id)} onOpenFile={(path) => wb.openProjectFiles(project, 'secondary', path)} />
                 <div className="min-h-0 flex-1">{groupEl}</div>
               </>
             ) : groupEl}
@@ -277,7 +276,7 @@ function TabContent({ tab, project, state, group, active, mobileControls, host }
     wb: ReturnType<typeof useAgentChatWorkbench>; composerSettings: WritingComposerSettingsController; tellers: Teller[]; imagePresets: ImagePreset[]
     autoSaveEnabled: boolean; autoSaveDelayMs: number; renderPage: AgentChatViewProps['renderPage']; renderReview: AgentChatViewProps['renderReview']
     refreshSignals: { editor: ReadonlyMap<string, number>; tree: ReadonlyMap<string, number>; page: ReadonlyMap<string, number> }
-    docReviewNav: AgentChatDocumentReviewNavigation | null; toolNavByProject: Record<string, ToolNavigationIntent>; conversationStates: Record<string, AgentChatConversationState>
+    docReviewNav: AgentChatDocumentReviewNavigation | null; toolNavByProject: Record<string, ToolNavigationIntent>
     openProjectFile: (pid: string, path: string, g: AgentChatGroupId) => void; openToolTarget: (pid: string, g: AgentChatGroupId, t: ToolNavigationTarget) => void
     openDocReviewFeedback: (pid: string, sel: ReviewFeedbackSelection, c: ReviewFeedbackComment) => void
     handleWorkspaceChanged: (pid: string, ws: string, paths: string[], meta: WorkspaceChangeMetadata) => void | Promise<void>
@@ -332,12 +331,14 @@ function TabContent({ tab, project, state, group, active, mobileControls, host }
         </ToolNavigationProvider>
       )
     }
-    case 'subagent': {
-      const parent = host.conversationStates[tabKey(project.id, tab.parentTabId)]
-      return <AgentSubAgentSessionPanel chrome="tab" projectId={tab.projectId} messages={parent?.messages ?? []} sessionKey={tab.sessionKey} onResolveAsk={parent?.onResolveAsk} />
-    }
+    case 'subagent':
+      return <SubscribedAgentSubAgentTab parentKey={tabKey(project.id, tab.parentTabId)} projectId={tab.projectId} sessionKey={tab.sessionKey} />
     case 'terminal':
-      return <TerminalTabView tab={tab} active={active} onSessionEstablished={(id, s) => wb.bindTerminalSession(project.id, id, s)} onTitleChange={(id, title) => wb.updateTerminalTitle(project.id, id, title)} onStatusChange={wb.handleTerminalStatusChange} />
+      return (
+        <Suspense fallback={<div className="flex h-full items-center justify-center text-xs text-[var(--nova-text-muted)]">…</div>}>
+          <TerminalTabView tab={tab} active={active} onSessionEstablished={(id, s) => wb.bindTerminalSession(project.id, id, s)} onTitleChange={(id, title) => wb.updateTerminalTitle(project.id, id, title)} onStatusChange={wb.handleTerminalStatusChange} />
+        </Suspense>
+      )
     case 'files':
       return (
         <Suspense fallback={<div className="flex h-full items-center justify-center text-xs text-[var(--nova-text-muted)]">…</div>}>
@@ -361,4 +362,20 @@ function TabContent({ tab, project, state, group, active, mobileControls, host }
     case 'review':
       return <>{host.renderReview(tab, project.sessions.some((s) => wb.isSessionRunning(project, s)), { openFile: (path) => host.openProjectFile(tab.projectId, path, tab.group), onWorkspaceChanged: (paths) => host.handleWorkspaceChanged(tab.projectId, tab.workspace, paths, { impact: 'structure', origin: 'external' }) })}</>
   }
+}
+
+function SubscribedAgentSubAgentTab({ parentKey, projectId, sessionKey }: { parentKey: string; projectId: string; sessionKey: string }) {
+  const parent = useConversationState(parentKey)
+  return <AgentSubAgentSessionPanel chrome="tab" projectId={projectId} messages={parent.messages} sessionKey={sessionKey} onResolveAsk={parent.onResolveAsk} />
+}
+
+/** Loads the heavy extension development toolchain only when the project has an active development source. */
+function ProjectDevelopmentToolsGate(props: { projectId: string; visible: boolean; refreshSignal: number; beforeAction: () => Promise<boolean>; onOpenFile: (path: string) => void }) {
+  const { source } = useProjectDevelopment(props.projectId, props.visible)
+  if (!source) return null
+  return (
+    <Suspense fallback={null}>
+      <ProjectDevelopmentTools {...props} />
+    </Suspense>
+  )
 }

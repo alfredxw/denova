@@ -15,7 +15,7 @@ import { Spinner } from '@/components/ui/spinner'
 import { InlineErrorNotice } from '@/components/common/inline-error-notice'
 import { TooltipIconButton } from '@/components/common/tooltip-icon-button'
 import { ResourceWorkspace } from '@/components/layout/resource-workspace'
-import { lineDiffStats } from '@/features/changes/diff-stats'
+import { lineDiffStats, type LineDiffStats } from '@/features/changes/diff-stats'
 import { CodeDiffSurface, type CodeDiffSurfaceFile } from '@/features/diff/CodeDiffSurface'
 import type { DiffFileNavigationItem, DiffLayout } from '@/features/diff/types'
 import { useMultiFileDiffNavigation } from '@/features/diff/use-multi-file-diff-navigation'
@@ -27,6 +27,8 @@ interface RestoreDialogState { version: VersionEntry; paths?: string[]; plan: Ve
 const CURRENT_KEY = '__workspace__'
 const INITIAL_LIMIT = 30
 const MAX_LIMIT = 200
+const FOCUS_REFRESH_COOLDOWN_MS = 15_000
+const versionFileDiffStatsCache = new WeakMap<object, LineDiffStats>()
 const SOURCE_KEYS: Record<string, string> = { timer: 'versions.source.timer', agent: 'versions.source.agent', rollback_backup: 'versions.source.rollbackBackup' }
 const DIFF_LAYOUTS = [{ value: 'unified' as const, labelKey: 'versions.diffModeUnified', Icon: Rows3 }, { value: 'split' as const, labelKey: 'versions.diffModeSplit', Icon: Columns2 }]
 const sourceKey = (source: VersionEntry['source']) => SOURCE_KEYS[source] ?? 'versions.source.manual'
@@ -71,10 +73,31 @@ export function VersionPanel({ embedded = false, projectId, workspace, refreshSi
 
   const invalidate = useCallback(() => queryClient.invalidateQueries({ queryKey: versionQueryKeys.all }), [queryClient])
   const refresh = useCallback(() => { if (enabled) void invalidate() }, [enabled, invalidate])
+  const refreshSignalRef = useRef({ lastApplied: refreshSignal, pending: false })
+  const lastFocusRefreshRef = useRef(0)
   useEffect(() => { setHistoryLimit(INITIAL_LIMIT); setSearch(''); setSelectionKey(''); setError('') }, [projectId])
   useEffect(() => { const err = completeQuery.error || selectedQuery.error; if (err) console.error('[versions] loading comparison content failed', { projectId, versionId: targetVersion?.id, error: err }) }, [completeQuery.error, selectedQuery.error, projectId, targetVersion?.id])
-  useEffect(() => { refresh() }, [refresh, refreshSignal])
-  useEffect(() => { if (!visible) return; window.addEventListener('focus', refresh); return () => window.removeEventListener('focus', refresh) }, [refresh, visible])
+  useEffect(() => {
+    if (refreshSignal !== refreshSignalRef.current.lastApplied) {
+      refreshSignalRef.current.lastApplied = refreshSignal
+      refreshSignalRef.current.pending = true
+    }
+    if (enabled && refreshSignalRef.current.pending) {
+      refreshSignalRef.current.pending = false
+      void invalidate()
+    }
+  }, [enabled, invalidate, refreshSignal])
+  useEffect(() => {
+    if (!visible) return
+    const onFocus = () => {
+      const now = Date.now()
+      if (now - lastFocusRefreshRef.current < FOCUS_REFRESH_COOLDOWN_MS) return
+      lastFocusRefreshRef.current = now
+      refresh()
+    }
+    window.addEventListener('focus', onFocus)
+    return () => window.removeEventListener('focus', onFocus)
+  }, [refresh, visible])
 
   const showError = (cause: unknown, fallback: string) => { const msg = cause instanceof Error ? cause.message : fallback; setError(msg); toast.error(msg) }
   const closeRestoreDialog = () => { restorePlanRequestRef.current += 1; setRestoreDialog(null) }
@@ -141,7 +164,12 @@ export function VersionPanel({ embedded = false, projectId, workspace, refreshSi
     const nextSurface: CodeDiffSurfaceFile[] = [], nextNav: DiffFileNavigationItem[] = [], totals = { additions: 0, deletions: 0 }
     for (const change of effectiveSummary.changes) {
       const file = loaded.get(change.path), before = file?.original ?? '', after = file?.modified ?? ''
-      const stats = lineDiffStats(before, after)
+      let stats: LineDiffStats = { additions: 0, deletions: 0 }
+      if (file && !file.binary && file.text) {
+        const cachedStats = versionFileDiffStatsCache.get(file)
+        if (cachedStats) stats = cachedStats
+        else { stats = lineDiffStats(before, after); versionFileDiffStatsCache.set(file, stats) }
+      }
       totals.additions += stats.additions; totals.deletions += stats.deletions
       nextSurface.push({
         path: change.path, before_content: before, after_content: after, base_revision: baseRevision, revision,

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 
 const STORAGE_PREFIX = 'denova.composerDraft.v1:'
 const MAX_SAVED_LENGTH = 128 * 1024
+const PERSIST_DEBOUNCE_MS = 250
 type DraftSnapshot = { text: string; savedText: string; saveFailed?: boolean }
 
 function createDraft(key: string, persistent: boolean) {
@@ -9,22 +10,57 @@ function createDraft(key: string, persistent: boolean) {
   const subs = new Set<() => void>()
   const read = (): DraftSnapshot => { try { const text = window.localStorage.getItem(storageKey) ?? ''; return { text, savedText: text } } catch { return { text: '', savedText: '' } } }
   let snapshot: DraftSnapshot = persistent ? read() : { text: '', savedText: '' }
+  let persistTimer: number | null = null
+  let pendingPersist: { text: string; savedText: string } | null = null
   const publish = (next: DraftSnapshot) => { snapshot = next; subs.forEach((n) => n()) }
+  const persistNow = (text: string, savedText: string) => {
+    try {
+      if (savedText.length > MAX_SAVED_LENGTH) throw new Error('Composer draft exceeds the storage limit')
+      if (savedText) window.localStorage.setItem(storageKey, savedText)
+      else window.localStorage.removeItem(storageKey)
+      return true
+    } catch (err) {
+      if (!snapshot.saveFailed) console.warn('[use-composer-draft] Failed to save composer text', err)
+      publish({ text, savedText, saveFailed: true })
+      return false
+    }
+  }
+  const flushPersist = () => {
+    if (persistTimer !== null) { window.clearTimeout(persistTimer); persistTimer = null }
+    if (!pendingPersist) return
+    const pending = pendingPersist
+    pendingPersist = null
+    persistNow(pending.text, pending.savedText)
+  }
+  if (typeof window !== 'undefined' && key) {
+    window.addEventListener('pagehide', flushPersist)
+    window.addEventListener('beforeunload', flushPersist)
+  }
   return {
     getSnapshot: () => snapshot,
     subscribe: (notify: () => void) => { subs.add(notify); return () => { subs.delete(notify) } },
-    refresh() { const saved = read(); if (!snapshot.saveFailed && saved.text !== snapshot.savedText) publish(saved) },
-    write(text: string, persist: boolean, savedText = text) {
+    flush: flushPersist,
+    refresh() {
+      flushPersist()
+      const saved = read()
+      if (!snapshot.saveFailed && saved.text !== snapshot.savedText) publish(saved)
+    },
+    write(text: string, persist: boolean, savedText = text, immediate = false) {
       if (!savedText.trim()) savedText = ''
       if (persist) {
-        try {
-          if (savedText.length > MAX_SAVED_LENGTH) throw new Error('Composer draft exceeds the storage limit')
-          if (savedText) window.localStorage.setItem(storageKey, savedText)
-          else window.localStorage.removeItem(storageKey)
-        } catch (err) {
-          if (!snapshot.saveFailed) console.warn('[use-composer-draft] Failed to save composer text', err)
-          publish({ text, savedText, saveFailed: true })
+        if (savedText.length > MAX_SAVED_LENGTH) {
+          flushPersist()
+          persistNow(text, savedText)
           return
+        }
+        if (immediate || !savedText) {
+          if (persistTimer !== null) { window.clearTimeout(persistTimer); persistTimer = null }
+          pendingPersist = null
+          if (!persistNow(text, savedText)) return
+        } else {
+          pendingPersist = { text, savedText }
+          if (persistTimer !== null) window.clearTimeout(persistTimer)
+          persistTimer = window.setTimeout(flushPersist, PERSIST_DEBOUNCE_MS)
         }
       }
       publish({ text, savedText })

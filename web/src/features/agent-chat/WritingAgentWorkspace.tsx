@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Bot, LoaderCircle, Plus } from 'lucide-react'
 import { nanoid } from 'nanoid'
 import { useTranslation } from 'react-i18next'
@@ -125,40 +125,65 @@ export function WritingAgentWorkspace(props: WritingAgentWorkspaceProps) {
     if (settled) { props.onSettled?.(); void refreshSessions().catch((err) => console.error(`[WritingAgentWorkspace] settled refresh failed project_id=${props.projectId} session_id=${sid}`, err)) }
   }, [commitSessions, props.onSettled, props.projectId, refreshSessions])
 
-  const selectSession = (id: string) => { if (id && stateRef.current.sessions.some((s) => s.id === id)) activateSession(id) }
-  const setSessionRailVisible = (v: boolean) => { if (props.onSessionRailVisibleChange) props.onSessionRailVisibleChange(v); else { setInternalRailVisible(v); writeWritingSessionRailVisibility(v) } }
-  const createSession = async (title?: string, customAgentId?: string) => {
-    if (status.pending) return
+  const selectSession = useCallback((id: string) => { if (id && stateRef.current.sessions.some((s) => s.id === id)) activateSession(id) }, [activateSession])
+  const onSessionRailVisibleChangeProp = props.onSessionRailVisibleChange
+  const setSessionRailVisible = useCallback((v: boolean) => { if (onSessionRailVisibleChangeProp) onSessionRailVisibleChangeProp(v); else { setInternalRailVisible(v); writeWritingSessionRailVisibility(v) } }, [onSessionRailVisibleChangeProp])
+  const pendingStatusRef = useRef(status.pending); pendingStatusRef.current = status.pending
+  const createSession = useCallback(async (title?: string, customAgentId?: string) => {
+    if (pendingStatusRef.current) return
     if (customAgentId === undefined) { createDraftSession(title); return }
     setStatus((s) => ({ ...s, pending: true }))
     try {
       const created = await createAgentChatSession(props.projectId, title ?? '', customAgentId)
-      commitSessions(sortSessions([created, ...stateRef.current.sessions.filter((s) => s.id !== created.id && !(s.draft && s.id === activeSessionId))]))
+      commitSessions(sortSessions([created, ...stateRef.current.sessions.filter((s) => s.id !== created.id && !(s.draft && s.id === stateRef.current.activeSessionId))]))
       activateSession(created.id)
     } catch (err) { console.error(`[WritingAgentWorkspace] creating conversation failed project_id=${props.projectId}`, err); toast.error(t('chat.sessionRail.createFailed'), { description: errText(err) }) }
     finally { setStatus((s) => ({ ...s, pending: false })) }
-  }
+  }, [activateSession, commitSessions, createDraftSession, props.projectId, t])
 
-  const host: AgentChatConversationHost = {
+  const handleRenameSession = useCallback(async (sid: string, title: string) => {
+    if (!stateRef.current.sessions.find((s) => s.id === sid)?.draft) await renameAgentChatSession(props.projectId, sid, title)
+    commitSessions(stateRef.current.sessions.map((s) => (s.id === sid ? { ...s, title } : s)))
+  }, [commitSessions, props.projectId])
+
+  const handleDeleteSession = useCallback(async (sid: string) => {
+    const target = stateRef.current.sessions.find((s) => s.id === sid)
+    if (!target || target.running || stateRef.current.sessions.length <= 1) return
+    if (!target.draft) await deleteAgentChatSession(props.projectId, sid)
+    const rest = stateRef.current.sessions.filter((s) => s.id !== sid)
+    commitSessions(rest); setMountedIds((c) => c.filter((id) => id !== sid))
+    if (stateRef.current.activeSessionId === sid) { const next = rest[0]?.id || ''; setActiveSessionId(next); if (next) writeAgentChatActiveSession(props.projectId, next, scope) }
+  }, [commitSessions, props.projectId, scope])
+
+  const handleBranchSession = useCallback((b: AgentChatSession) => {
+    commitSessions(sortSessions([b, ...stateRef.current.sessions.filter((s) => s.id !== b.id)]))
+    activateSession(b.id)
+  }, [activateSession, commitSessions])
+
+  const onWorkspaceChangedProp = props.onWorkspaceChanged
+  const handleWorkspaceChanged = useCallback((_ws: string, paths: string[]) => onWorkspaceChangedProp?.(paths), [onWorkspaceChangedProp])
+
+  const commitDraftForSession = useCallback((sid: string, msg: string) => {
+    const title = draftSessionTitle(msg)
+    commitSessions(stateRef.current.sessions.map((s) => (s.id === sid ? { ...s, draft: undefined, title: title || s.title, pendingTitle: title, updated_at: new Date().toISOString(), message_count: Math.max(s.message_count, 1) } : s)))
+    writeAgentChatActiveSession(props.projectId, sid, scope)
+  }, [commitSessions, props.projectId, scope])
+
+  const composerContext = useMemo(() => ({
+    references: props.references, loreReferences: props.loreReferences, styleScenes: props.styleScenes, textSelections: props.textSelections,
+    onReferenceConsumed: props.onReferenceRemove, onLoreReferenceConsumed: props.onLoreReferenceRemove, onStyleSceneConsumed: props.onStyleSceneRemove, onTextSelectionConsumed: props.onTextSelectionRemove,
+  }), [props.loreReferences, props.onLoreReferenceRemove, props.onReferenceRemove, props.onStyleSceneRemove, props.onTextSelectionRemove, props.references, props.styleScenes, props.textSelections])
+
+  const host = useMemo<AgentChatConversationHost>(() => ({
     chrome: props.chrome ?? 'panel', view, onViewChange: setView, sessions, sessionTransitionPending: status.pending, sessionActionsDisabled: status.pending,
     sessionRailVisible: railVisible, onSessionRailVisibleChange: setSessionRailVisible, onSwitchSession: selectSession,
-    onRenameSession: async (sid, title) => { if (!stateRef.current.sessions.find((s) => s.id === sid)?.draft) await renameAgentChatSession(props.projectId, sid, title); commitSessions(stateRef.current.sessions.map((s) => (s.id === sid ? { ...s, title } : s))) },
-    onDeleteSession: async (sid) => {
-      const target = stateRef.current.sessions.find((s) => s.id === sid)
-      if (!target || target.running || stateRef.current.sessions.length <= 1) return
-      if (!target.draft) await deleteAgentChatSession(props.projectId, sid)
-      const rest = stateRef.current.sessions.filter((s) => s.id !== sid)
-      commitSessions(rest); setMountedIds((c) => c.filter((id) => id !== sid))
-      if (activeSessionId === sid) { const next = rest[0]?.id || ''; setActiveSessionId(next); if (next) writeAgentChatActiveSession(props.projectId, next, scope) }
-    },
+    onRenameSession: handleRenameSession, onDeleteSession: handleDeleteSession,
     quickPromptScope: props.quickPromptScope, composerDraftScope: props.composerDraftScope, currentChapter: props.currentChapter, selectedFile: props.selectedFile,
     ideContext: props.ideContext, fileSuggestions: props.fileSuggestions, loreReferenceLabels: props.loreReferenceLabels, loreSuggestions: props.loreSuggestions,
     onInsertIllustration: props.onInsertIllustration, activeSubAgentSession: props.activeSubAgentSession, onSubAgentSessionOpen: props.onSubAgentSessionOpen,
-    composerContext: {
-      references: props.references, loreReferences: props.loreReferences, styleScenes: props.styleScenes, textSelections: props.textSelections,
-      onReferenceConsumed: props.onReferenceRemove, onLoreReferenceConsumed: props.onLoreReferenceRemove, onStyleSceneConsumed: props.onStyleSceneRemove, onTextSelectionConsumed: props.onTextSelectionRemove,
-    },
-  }
+    composerContext,
+  }), [composerContext, handleDeleteSession, handleRenameSession, props.activeSubAgentSession, props.chrome, props.composerDraftScope, props.currentChapter, props.fileSuggestions, props.ideContext, props.loreReferenceLabels, props.loreSuggestions, props.onInsertIllustration, props.onSubAgentSessionOpen, props.quickPromptScope, props.selectedFile, railVisible, selectSession, sessions, setSessionRailVisible, status.pending, view])
+  const emptyImagePresets = useMemo(() => [], [])
 
   const mountedSessions = mountedIds.map((id) => sessions.find((s) => s.id === id)).filter((s): s is WorkspaceSession => Boolean(s))
   const retry = async () => {
@@ -196,17 +221,13 @@ export function WritingAgentWorkspace(props: WritingAgentWorkspaceProps) {
               <AgentChatConversationTab
                 page={props.page} projectId={props.projectId} projectType={props.projectType ?? 'book'} workspace={props.workspace} sessionId={session.id}
                 syncRevision={`${session.updated_at}:${session.message_count}:${session.running ? 'running' : 'idle'}`} draft={session.draft} active={props.active !== false && active}
-                composerSettings={props.composerSettings} tellers={props.tellers} imagePresets={props.imagePresets || []} onCreateSession={createSession}
-                onBranchSession={(b) => { commitSessions(sortSessions([b, ...stateRef.current.sessions.filter((s) => s.id !== b.id)])); activateSession(b.id) }}
+                composerSettings={props.composerSettings} tellers={props.tellers} imagePresets={props.imagePresets || emptyImagePresets} onCreateSession={createSession}
+                onBranchSession={handleBranchSession}
                 reviewFeedback={active ? props.reviewFeedback : null} onReviewFeedbackOpen={active ? props.onReviewFeedbackOpen : undefined}
                 onReviewFeedbackRemove={active ? props.onReviewFeedbackRemove : undefined} onReviewFeedbackSubmitted={active ? props.onReviewFeedbackSubmitted : undefined}
                 onReviewFeedbackSubmissionFailed={active ? props.onReviewFeedbackSubmissionFailed : undefined} onOpenChangeReview={props.onOpenChangeReview}
-                onWorkspaceChanged={(_ws, paths) => props.onWorkspaceChanged?.(paths)} onRunningChange={handleRunningChange}
-                onDraftCommitted={(msg) => {
-                  const title = draftSessionTitle(msg)
-                  commitSessions(stateRef.current.sessions.map((s) => (s.id === session.id ? { ...s, draft: undefined, title: title || s.title, pendingTitle: title, updated_at: new Date().toISOString(), message_count: Math.max(s.message_count, 1) } : s)))
-                  writeAgentChatActiveSession(props.projectId, session.id, scope)
-                }}
+                onWorkspaceChanged={handleWorkspaceChanged} onRunningChange={handleRunningChange}
+                onDraftCommitted={session.draft ? (msg) => commitDraftForSession(session.id, msg) : undefined}
                 onConversationStateChange={active ? props.onConversationStateChange : undefined} pendingAction={active ? props.pendingAction : null}
                 onPendingActionConsumed={active ? props.onPendingActionConsumed : undefined} messageTransform={props.messageTransform} host={host}
               />

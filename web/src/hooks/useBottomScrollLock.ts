@@ -41,10 +41,8 @@ export function useBottomScrollLock<T extends HTMLElement>({ enabled = true, res
     const el = ref.current
     if (!enabled || !el) return
     const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(schedule) : null
-    const mo = typeof MutationObserver !== 'undefined' ? new MutationObserver(schedule) : null
     ro?.observe(el)
-    mo?.observe(el, { childList: true, characterData: true, subtree: true })
-    return () => { ro?.disconnect(); mo?.disconnect() }
+    return () => { ro?.disconnect() }
   }, [enabled, schedule])
   useEffect(() => cancel, [cancel])
 

@@ -55,10 +55,12 @@ export function ToolStatusIcon({ status, warning = false }: { status?: ChatMessa
 function StreamingToolInput({ rawInput, streamKey, streaming = true }: { rawInput: string; streamKey: string; streaming?: boolean }) {
   const scrollLock = useBottomScrollLock<HTMLPreElement>({ enabled: streaming, resetKey: `${streamKey}:tool-input-stream`, contentKey: rawInput.length })
   const displayInput = useMemo(() => {
+    // Avoid full partial-JSON repair and pretty-printing on large streaming payloads every 80ms.
+    if (streaming && rawInput.length > 4096) return rawInput
     const parsed = parsePartialJson(rawInput)
     if (parsed === undefined) return rawInput
     try { return JSON.stringify(parsed, null, 2) ?? rawInput } catch { return rawInput }
-  }, [rawInput])
+  }, [rawInput, streaming])
 
   return (
     <div data-language="json" className="group relative w-full overflow-hidden border nova-tool-surface rounded-none border-x-0 border-b-0 border-[var(--nova-border)] bg-[var(--nova-surface-2)] text-[var(--nova-accent-green)]" style={{ containIntrinsicSize: 'auto 200px', contentVisibility: 'auto' }}>
@@ -301,14 +303,31 @@ function buildToolArgSummary(args: string) {
   return buildPreview(args, 120)
 }
 
+const toolArgFieldRegexCache = new Map<string, RegExp>()
+
 function extractToolArgString(args: string, fields: readonly string[]) {
   if (!args) return ''
+  // Fast head scan avoids throwing JSON.parse and full-string regex on 20KB streaming payloads.
+  const key = fields.join('|')
+  let re = toolArgFieldRegexCache.get(key)
+  if (!re) {
+    re = new RegExp(`"(?:${key})"\\s*:\\s*"((?:\\\\.|[^"\\\\])*)"`)
+    toolArgFieldRegexCache.set(key, re)
+  }
+  if (args.length > 1024 && args.trimEnd().at(-1) !== '}') {
+    const head = args.slice(0, 1024)
+    const m = head.match(re)
+    if (m) {
+      try { return JSON.parse(`"${m[1]}"`) as string } catch { return m[1] }
+    }
+    return ''
+  }
   try {
     const data = JSON.parse(args) as Record<string, unknown>
     for (const f of fields) if (typeof data[f] === 'string') return data[f] as string
     return ''
   } catch {
-    const m = args.match(new RegExp(`"(?:${fields.join('|')})"\\s*:\\s*"((?:\\\\.|[^"\\\\])*)"`))
+    const m = args.match(re)
     if (!m) return ''
     try { return JSON.parse(`"${m[1]}"`) as string } catch { return m[1] }
   }

@@ -1,4 +1,16 @@
 import { useCallback, useEffect, useState } from 'react'
+import type { WorkspaceMode } from '@/stores/workspace-store'
+
+export const isMacPlatform = () => typeof navigator !== 'undefined' && /mac|iphone|ipad|ipod/i.test(navigator.platform || navigator.userAgent)
+export const commandPaletteShortcutLabel = () => (isMacPlatform() ? '⌘K' : 'Ctrl+K')
+
+export function currentCommandTargetId(params: { mode: WorkspaceMode; settingsOpen: boolean; selectedFile: string | null; currentStoryId: string; activeLoreId?: string | null }): string | null {
+  if (params.settingsOpen) return null
+  if (params.mode === 'ide' && params.selectedFile) return `chapter:${params.selectedFile}`
+  if (params.mode === 'interactive' && params.currentStoryId) return `story:${params.currentStoryId}`
+  if (params.mode === 'lore' && params.activeLoreId) return `lore:${params.activeLoreId}`
+  return `route:${params.mode}`
+}
 
 const RECENT_STORAGE_KEY = 'nova.commandPalette.recent.v1'
 const RECENT_UPDATED_EVENT = 'nova:command-palette-recent-updated'

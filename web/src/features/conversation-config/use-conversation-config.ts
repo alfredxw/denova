@@ -24,6 +24,20 @@ const fetchConfig = (b: ConversationConfigBinding) => {
   return requestJSON<ConversationConfigSnapshot>(`${path}?${query}`)
 }
 
+const inflightConfigLoads = new Map<string, Promise<ConversationConfigSnapshot>>()
+
+const fetchCoalescedConfig = (bindingKey: string, b: ConversationConfigBinding, forceFresh = false) => {
+  if (!forceFresh) {
+    const existing = inflightConfigLoads.get(bindingKey)
+    if (existing) return existing
+  }
+  const promise = fetchConfig(b).finally(() => {
+    if (inflightConfigLoads.get(bindingKey) === promise) inflightConfigLoads.delete(bindingKey)
+  })
+  inflightConfigLoads.set(bindingKey, promise)
+  return promise
+}
+
 const patchConfig = (b: ConversationConfigBinding, changes: ConversationConfigChanges, base_revision: number) => {
   const { path, body } = transport(b)
   return requestJSON<ConversationConfigSnapshot>(path, { method: 'PATCH', headers: jsonHeaders, body: JSON.stringify({ binding: body, base_revision, changes }) })
@@ -55,12 +69,12 @@ export function useConversationConfig(binding?: ConversationConfigBinding): Conv
   const snapshot = bound.key === bindingKey ? bound.snapshot : null
   const error = bound.key === bindingKey ? bound.error : null
 
-  const reload = useCallback(async () => {
+  const reload = useCallback(async (forceFresh = false) => {
     const gen = ++refs.current.gen
     if (!normalizedBinding) { setBound({ key: '', snapshot: null, error: null }); setLoading(false); return null }
     setLoading(true)
     try {
-      const next = await fetchConfig(normalizedBinding)
+      const next = await fetchCoalescedConfig(bindingKey, normalizedBinding, forceFresh)
       if (gen !== refs.current.gen) return null
       setBound({ key: bindingKey, snapshot: next, error: null })
       return next
@@ -72,13 +86,15 @@ export function useConversationConfig(binding?: ConversationConfigBinding): Conv
     } finally { if (gen === refs.current.gen) setLoading(false) }
   }, [bindingKey, normalizedBinding])
 
-  useEffect(() => { refs.current.saving = false; setSaving(false); void reload(); return () => { refs.current.gen += 1 } }, [reload])
+  useEffect(() => { refs.current.saving = false; setSaving(false); void reload(false); return () => { refs.current.gen += 1 } }, [reload])
 
   useEffect(() => {
     if (!bindingKey) return
     const sync = (e: Event) => {
       const d = (e as CustomEvent<UpdatedDetail>).detail
-      if (d && d.source !== source && d.bindingKey === bindingKey) setBound({ key: bindingKey, snapshot: d.snapshot, error: null })
+      if (d && d.source !== source && d.bindingKey === bindingKey) {
+        setBound({ key: bindingKey, snapshot: d.snapshot, error: null })
+      }
     }
     window.addEventListener(UPDATED_EVENT, sync)
     return () => window.removeEventListener(UPDATED_EVENT, sync)
@@ -86,12 +102,12 @@ export function useConversationConfig(binding?: ConversationConfigBinding): Conv
 
   useEffect(() => {
     if ((snapshot !== null && snapshot.revision !== 0) || (snapshot === null && !error)) return
-    return subscribeSettingsTarget(GLOBAL_SETTINGS_TARGET, () => { void reload() })
+    return subscribeSettingsTarget(GLOBAL_SETTINGS_TARGET, () => { void reload(true) })
   }, [error, reload, snapshot?.revision])
 
   const patch = useCallback(async (changes: ConversationConfigChanges) => {
     if (!normalizedBinding || refs.current.saving || !Object.values(changes).some((v) => v !== undefined)) return false
-    const base = snapshot ?? await reload()
+    const base = snapshot ?? await reload(true)
     if (!base || refs.current.saving) return false
     refs.current.saving = true; setSaving(true)
     setBound((cur) => (cur.key === bindingKey ? { ...cur, error: null } : cur))
@@ -120,5 +136,6 @@ export function useConversationConfig(binding?: ConversationConfigBinding): Conv
     }
   }, [bindingKey, normalizedBinding, reload, snapshot, source])
 
-  return { binding: normalizedBinding, snapshot, initialized: snapshot !== null, loading: Boolean(normalizedBinding) && (loading || (snapshot === null && error === null)), saving, error, patch, reload }
+  const reloadFresh = useCallback(() => reload(true), [reload])
+  return { binding: normalizedBinding, snapshot, initialized: snapshot !== null, loading: Boolean(normalizedBinding) && (loading || (snapshot === null && error === null)), saving, error, patch, reload: reloadFresh }
 }

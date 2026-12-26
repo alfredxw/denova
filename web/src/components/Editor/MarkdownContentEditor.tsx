@@ -140,6 +140,10 @@ export function MarkdownContentEditor({
   const selectionLeadingAction = useMemo(() => inlineEditEnabled ? ({
     label: t('editor.inlineEdit.action'), icon: <Sparkles className="h-3.5 w-3.5 text-amber-500 dark:text-amber-400" />, onClick: () => { inlineEdit.openFromCurrentSelection() },
   }) : null, [inlineEdit.openFromCurrentSelection, inlineEditEnabled, t])
+  const reviewComments = useMemo(
+    () => (review ? review.controller.comments.filter((c) => sameDocumentReviewTarget(c.target, review.target)) : []),
+    [review?.controller.comments, review?.target],
+  )
 
   return (
     <div ref={containerRef} className={cn('relative min-h-0 min-w-0', className)}>
@@ -147,7 +151,7 @@ export function MarkdownContentEditor({
       {editor && review && (
         <DocumentReviewAnnotations
           ref={reviewAnnotationsRef} editor={editor} target={review.target} resourceLabel={review.resourceLabel}
-          containerRef={containerRef} comments={review.controller.comments.filter((c) => sameDocumentReviewTarget(c.target, review.target))}
+          containerRef={containerRef} comments={reviewComments}
           decorationStateRef={reviewDecoRef} portalTargets={reviewPortalTargets}
           anchorAdapter={mode === 'source' ? sourceMarkdownReviewAdapter : richMarkdownReviewAdapter} enableBlockComments={mode === 'rich'}
           onPrepareSnapshot={review.prepareSnapshot} onCreate={review.controller.onCreate} onUpdate={review.controller.onUpdate} onDelete={review.controller.onDelete}

@@ -52,7 +52,7 @@ const CREATE_TITLES: Record<ManuscriptCreateRequest['kind'], string> = { section
 const parentDir = (path: string) => path.slice(0, path.lastIndexOf('/'))
 
 /** Writing outline with a pinnable book-settings frame and windowed chapter navigation. */
-export function ChapterOutline(props: ChapterOutlineProps) {
+export const ChapterOutline = memo(function ChapterOutline(props: ChapterOutlineProps) {
   const { projectId, workspace, tree, chapters, structure = 'volumes', manuscript, ideas, outline, chapterPlans, selectedFile, loreTabActive, revealRequest, manuscriptRenames, onRenumberChapters, onChangeStructure } = props
   const { t } = useTranslation()
   const [headerPinned, setHeaderPinned] = useState(() => { try { return typeof window === 'undefined' || window.localStorage.getItem(PINNED_KEY) !== 'false' } catch { return true } })
@@ -98,21 +98,28 @@ export function ChapterOutline(props: ChapterOutlineProps) {
   const chapterVolumeByPath = useMemo(() => new Map(volumes.flatMap((v) => v.chapters.map((ch) => [ch.path, parentDir(ch.path)] as const))), [volumes])
   const titleByPath = useMemo(() => new Map([...chapters.map((ch) => [ch.path, ch.display_title] as const), ...containers.map((c) => [c.key, c.label] as const)]), [chapters, containers])
   const existingPaths = useMemo(() => flattenFileTree(tree), [tree])
+  const existingPathsRef = useRef(existingPaths); existingPathsRef.current = existingPaths
   const canCreateOrInsert = Boolean(props.onCreateItem || props.onInsertManuscriptItem)
 
-  const baseHandlers: OutlineFileActionHandlers = { onOpenInReference: props.onOpenInReference, onReferenceFile: props.onReferenceFile, onRevealFile: props.onRevealFile, onRenameItem: props.onRenameItem, onDeleteItem: props.onDeleteItem }
-  const openInsert = (anchorPath: string, position: 'before' | 'after') =>
-    setCreateRequest({ kind: structure === 'sections' && anchorPath.split('/').length === 4 ? 'section' : 'chapter', anchorPath, anchorTitle: titleByPath.get(anchorPath) || '', position })
-  const rowHandlers: OutlineFileActionHandlers = {
+  const baseHandlers = useMemo<OutlineFileActionHandlers>(() => ({
+    onOpenInReference: props.onOpenInReference, onReferenceFile: props.onReferenceFile, onRevealFile: props.onRevealFile, onRenameItem: props.onRenameItem, onDeleteItem: props.onDeleteItem,
+  }), [props.onDeleteItem, props.onOpenInReference, props.onReferenceFile, props.onRenameItem, props.onRevealFile])
+  const openInsert = useCallback((anchorPath: string, position: 'before' | 'after') =>
+    setCreateRequest({ kind: structure === 'sections' && anchorPath.split('/').length === 4 ? 'section' : 'chapter', anchorPath, anchorTitle: titleByPath.get(anchorPath) || '', position }),
+  [structure, titleByPath])
+  const rowHandlers = useMemo<OutlineFileActionHandlers>(() => ({
     ...baseHandlers,
     onDeleteWithRenumber: props.onDeleteManuscriptItem ? async (path, renumber) => { const res = await props.onDeleteManuscriptItem!(path, renumber); if (res?.renames?.length) remapCollapsed(res.renames, path) } : undefined,
     onCreateChapter: canCreateOrInsert ? (volumePath) => setCreateRequest({ kind: structure === 'sections' && volumePath.split('/').length === 3 ? 'section' : 'chapter', parentPath: volumePath }) : undefined,
     onInsertBefore: props.onInsertManuscriptItem ? (anchor) => openInsert(anchor, 'before') : undefined,
     onInsertAfter: props.onInsertManuscriptItem ? (anchor) => openInsert(anchor, 'after') : undefined,
     onExportTxt: props.onExportTxt,
-  }
-  const fileOperations: OutlineFileMenuOperations = { projectId, workspace, getExistingPaths: () => existingPaths, onCopyItem: props.onCopyItem }
-  const handleSelectFile = (path: string) => { panelSelectionRef.current = true; void props.onSelectFile(path) }
+  }), [baseHandlers, canCreateOrInsert, openInsert, props.onDeleteManuscriptItem, props.onExportTxt, props.onInsertManuscriptItem, remapCollapsed, structure])
+  const fileOperations = useMemo<OutlineFileMenuOperations>(() => ({
+    projectId, workspace, getExistingPaths: () => existingPathsRef.current, onCopyItem: props.onCopyItem,
+  }), [projectId, props.onCopyItem, workspace])
+  const onSelectFileProp = props.onSelectFile
+  const handleSelectFile = useCallback((path: string) => { panelSelectionRef.current = true; void onSelectFileProp(path) }, [onSelectFileProp])
 
   const locateChapter = useCallback((path: string) => {
     const volumeKey = chapterVolumeByPath.get(path)
@@ -224,11 +231,12 @@ export function ChapterOutline(props: ChapterOutlineProps) {
     </>
   )
 
-  const listContext: OutlineListContext = {
-    header, selectedFile, chapterCountLabel: (count) => t(structure === 'sections' ? 'bookStructure.sectionCount' : 'common.chapters', { count }),
-    onToggleVolume: (key) => setCollapsedVolumes((prev) => { const next = new Set(prev); if (next.has(key)) next.delete(key); else next.add(key); return next }),
+  const chapterCountLabel = useCallback((count: number) => t(structure === 'sections' ? 'bookStructure.sectionCount' : 'common.chapters', { count }), [structure, t])
+  const handleToggleVolume = useCallback((key: string) => setCollapsedVolumes((prev) => { const next = new Set(prev); if (next.has(key)) next.delete(key); else next.add(key); return next }), [])
+  const listContext = useMemo<OutlineListContext>(() => ({
+    header, selectedFile, chapterCountLabel, onToggleVolume: handleToggleVolume,
     onSelectFile: handleSelectFile, onSetChapterConfirmed: props.onSetChapterConfirmed, handlers: rowHandlers, isSectionsStructure: structure === 'sections', fileOperations,
-  }
+  }), [chapterCountLabel, fileOperations, handleSelectFile, handleToggleVolume, header, props.onSetChapterConfirmed, rowHandlers, selectedFile, structure])
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -255,7 +263,7 @@ export function ChapterOutline(props: ChapterOutlineProps) {
       )}
     </div>
   )
-}
+})
 
 function renderOutlineRow(_index: number, row: OutlineRow, ctx: OutlineListContext) {
   if (row.kind === 'volume') {

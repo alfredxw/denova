@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { useQuery } from '@tanstack/react-query'
 import { useTranslation } from 'react-i18next'
@@ -8,13 +8,11 @@ import type { AgentSubAgentSessionTarget } from '@/components/Chat/AgentSubAgent
 import { AgentTraceDisplayProvider } from '@/components/Chat/agent-trace-display'
 import { ToolNavigationProvider, type ToolNavigationIntent, type ToolNavigationTarget } from '@/components/Chat/tool-navigation'
 import type { EditorFlushHandler } from '@/components/Editor/useEditorDraftPersistence'
-import { BookExportDialog, type BookExportTarget } from '@/components/Home/BookExportDialog'
-import { BookStructureDialog } from '@/components/Home/BookStructureDialog'
+import type { BookExportTarget } from '@/components/Home/BookExportDialog'
 import { createStablePortalHost, StablePortalSlot } from '@/components/layout/stable-portal-slot'
 import { BookCreationProvider } from '@/components/workbench/book-creation'
-import { CharacterCardImportModal, type CharacterCardTargetMode } from '@/components/workbench/CharacterCardImportDialog'
+import type { CharacterCardTargetMode } from '@/components/workbench/CharacterCardImportDialog'
 import type { OutlineRevealRequest } from '@/components/workbench/outline/ChapterOutline'
-import { ChapterRenumberDialog } from '@/components/workbench/outline/ChapterRenumberDialog'
 import { isManuscriptPathWithin, remapManuscriptPath } from '@/components/workbench/outline/manuscript-paths'
 import { EMPTY_REFERENCE_PANE_STATE, currentReferenceTarget, remapReferencePanePaths, rewriteReferencePanePaths, type WritingReferencePaneState, type WritingReferenceTarget } from '@/components/workbench/reference-pane-state'
 import { SharedWorkbenchRoutes } from '@/components/workbench/SharedWorkbenchRoutes'
@@ -27,6 +25,7 @@ import { WorkbenchShell } from '@/components/workbench/WorkbenchShell'
 import { IdeWritingInfoActions, WritingMainRoute } from '@/components/workbench/WritingMainRoute'
 import { WritingSidebar } from '@/components/workbench/WritingSidebar'
 import type { AgentChatConversationState } from '@/features/agent-chat/AgentChatConversationTab'
+import { clearConversationState, publishConversationState, useConversationMeta } from '@/features/agent-chat/conversation-state-store'
 import { readWritingSessionRailVisibility, writeWritingSessionRailVisibility, WritingAgentWorkspace } from '@/features/agent-chat/WritingAgentWorkspace'
 import { AnalyticsNotice } from '@/features/analytics/AnalyticsPreferences'
 import { useAnalyticsActivity } from '@/features/analytics/use-analytics-activity'
@@ -34,9 +33,8 @@ import { requestAutomationNavigation } from '@/features/automations/automation-n
 import type { ReviewFeedbackBatch, ReviewFeedbackSelection } from '@/features/changes/agent/ReviewFeedbackTray'
 import type { WorkspaceChangeImpact, WorkspaceChangeMetadata } from '@/features/changes/types'
 import { useWritingChangeReview } from '@/features/changes/use-change-review'
-import { recordRecentCommandId } from '@/features/command-palette/mru'
+import { currentCommandTargetId, recordRecentCommandId } from '@/features/command-palette/mru'
 import type { InteractiveNavigationIntent } from '@/features/command-palette/types'
-import { currentCommandTargetId, WorkbenchCommandPalette } from '@/features/command-palette/WorkbenchCommandPalette'
 import { useDocumentReview } from '@/features/document-review/use-document-review'
 import { getImagePresets, getInteractiveTellers } from '@/features/interactive/api'
 import { useInteractiveStore } from '@/features/interactive/stores/interactive-store'
@@ -78,6 +76,11 @@ import { isLoreItemsPath } from '@/lib/workspace-path'
 import { isSharedWorkspaceMode, useWorkspaceStore, workspaceModeRequiresBook, type RightPanel, type WorkspaceMode } from '@/stores/workspace-store'
 
 const StableWritingAgentWorkspace = memo(WritingAgentWorkspace)
+const BookExportDialog = lazy(() => import('@/components/Home/BookExportDialog').then((m) => ({ default: m.BookExportDialog })))
+const BookStructureDialog = lazy(() => import('@/components/Home/BookStructureDialog').then((m) => ({ default: m.BookStructureDialog })))
+const ChapterRenumberDialog = lazy(() => import('@/components/workbench/outline/ChapterRenumberDialog').then((m) => ({ default: m.ChapterRenumberDialog })))
+const CharacterCardImportModal = lazy(() => import('@/components/workbench/CharacterCardImportDialog').then((m) => ({ default: m.CharacterCardImportModal })))
+const WorkbenchCommandPalette = lazy(() => import('@/features/command-palette/WorkbenchCommandPalette').then((m) => ({ default: m.WorkbenchCommandPalette })))
 const CONTENT_MODE_STORAGE_KEY = 'nova:content-mode'
 const AUTO_SAVE_DELAY_FALLBACK_MS = 1500
 const EMPTY_LORE_ITEMS: LoreItem[] = []
@@ -132,7 +135,6 @@ function App() {
   const [sidebarView, setSidebarView] = useState<'outline' | 'files' | 'search'>('outline')
   const [editorSearchIntent, setEditorSearchIntent] = useState<{ path: string; query: string; line: number; nonce: number } | null>(null)
   const [characterCardDialogOpen, setCharacterCardDialogOpen] = useState(false)
-  const [writingAgentConversation, setWritingAgentConversation] = useState<AgentChatConversationState>({ sessionId: '', messages: [], isStreaming: false })
   const [lastCreationRoute, setLastCreationRoute] = useState<CreationRoute>(() => (typeof window !== 'undefined' && window.localStorage.getItem(CONTENT_MODE_STORAGE_KEY) === 'interactive' ? 'interactive' : 'ide'))
   const [structureBook, setStructureBook] = useState<Pick<BookRecord, 'project_id' | 'name'> | null>(null)
   const [renumberBook, setRenumberBook] = useState<Pick<BookRecord, 'project_id' | 'name'> | null>(null)
@@ -185,9 +187,16 @@ function App() {
   const loreQuery = useQuery({ queryKey: ['lore-items', projectId], queryFn: () => getProjectLoreItems(projectId), enabled: Boolean(projectId) })
   const loreItems = loreQuery.data ?? EMPTY_LORE_ITEMS
   const { categories: loreCategories } = useLoreCategories(projectId)
+  const writingConversationKey = projectId ? `writing:${projectId}` : ''
+  const writingConversationMeta = useConversationMeta(writingConversationKey)
+  const handleWritingConversationStateChange = useCallback((state: AgentChatConversationState) => {
+    if (writingConversationKey) publishConversationState(writingConversationKey, state)
+  }, [writingConversationKey])
+  useEffect(() => () => { if (writingConversationKey) clearConversationState(writingConversationKey) }, [writingConversationKey])
+
   const composerContext = useWritingComposerContext(workspace)
   const composerSettings = usePersistedUserSettings({ workspace, defaults: WRITING_COMPOSER_SETTING_DEFAULTS })
-  const { notice, applyUpdateCheckResult, dismissNotice } = useWorkbenchNotice(writingAgentConversation)
+  const { notice, applyUpdateCheckResult, dismissNotice } = useWorkbenchNotice({ conversationKey: writingConversationKey })
 
   const notifyVersionChange = useCallback(() => setVersionRefreshSignal((v) => v + 1), [])
   const notifyStructureChange = useCallback(() => setProjectExplorerRefreshSignal((v) => v + 1), [])
@@ -520,7 +529,7 @@ function App() {
   }, [activeTabKey, clearSelectedFile, flushEditorDraft, handleActivateTab, openTabs, projectId])
 
   const handleOpenWritingSubAgentSession = useCallback(async (target: AgentSubAgentSessionTarget) => {
-    if (target.parentSessionId !== writingAgentConversation.sessionId) return
+    if (target.parentSessionId !== writingConversationMeta.sessionId) return
     if (activeTabKey !== WRITING_SUBAGENT_TAB_KEY && !(await flushEditorDraft())) return
     setOpenTabs((cur) => {
       const existing = cur.find((t) => t.kind === 'subagent')
@@ -531,13 +540,13 @@ function App() {
       return existing ? cur.map((t) => (t.kind === 'subagent' ? nextTab : t)) : [...cur, nextTab]
     })
     setActiveTabKey(WRITING_SUBAGENT_TAB_KEY)
-  }, [activeTabKey, flushEditorDraft, writingAgentConversation.sessionId])
+  }, [activeTabKey, flushEditorDraft, writingConversationMeta.sessionId])
 
   useEffect(() => {
-    if (!writingAgentConversation.sessionId) return
+    if (!writingConversationMeta.sessionId) return
     const sub = openTabs.find((t) => t.kind === 'subagent')
-    if (sub && sub.parentSessionId !== writingAgentConversation.sessionId) void handleCloseTab(sub)
-  }, [handleCloseTab, openTabs, writingAgentConversation.sessionId])
+    if (sub && sub.parentSessionId !== writingConversationMeta.sessionId) void handleCloseTab(sub)
+  }, [handleCloseTab, openTabs, writingConversationMeta.sessionId])
 
   const handleToggleTabPin = useCallback((tab: Tab) => setOpenTabs((cur) => setTabPinned(cur, tabKey(tab), !tab.pinned)), [])
   const handleMoveTab = useCallback((src: string, dst: string) => setOpenTabs((cur) => reorderTabs(cur, src, dst)), [])
@@ -605,7 +614,7 @@ function App() {
   const aiVisible = rightPanel === 'ai'
   const showAgent = useCallback(() => handleSetRightPanel('ai'), [handleSetRightPanel])
   const toggleAgent = useCallback(() => handleSetRightPanel(aiVisible ? null : 'ai'), [aiVisible, handleSetRightPanel])
-  const changeReview = useWritingChangeReview({ projectId, workspace, contextKey: writingAgentConversation.sessionId, hostActive: mode === 'ide' && !settingsOpen, selectedFile, agentVisible: aiVisible, onBeforeOpen: flushBeforeWorkspaceSwitch, onShowAgent: showAgent })
+  const changeReview = useWritingChangeReview({ projectId, workspace, contextKey: writingConversationMeta.sessionId, hostActive: mode === 'ide' && !settingsOpen, selectedFile, agentVisible: aiVisible, onBeforeOpen: flushBeforeWorkspaceSwitch, onShowAgent: showAgent })
   const documentReview = useDocumentReview({ projectId, agentVisible: (mode === 'ide' && aiVisible) || mode === 'agentchat', onShowAgent: showAgent })
   const reviewFeedback = useMemo<ReviewFeedbackBatch>(() => [changeReview.reviewFeedback, documentReview.feedback].filter((f): f is ReviewFeedbackSelection => Boolean(f)), [changeReview.reviewFeedback, documentReview.feedback])
   const documentReviewController = useMemo(() => ({ comments: documentReview.visibleComments, onCreate: documentReview.addComment, onUpdate: documentReview.editComment, onDelete: documentReview.removeComment }), [documentReview.addComment, documentReview.editComment, documentReview.removeComment, documentReview.visibleComments])
@@ -675,6 +684,54 @@ function App() {
   const writingAgentActive = presentedRoute === 'ide-writing' && (isMobile || routeHost.rightPanel === 'ai')
   const reviewVisible = Boolean(changeReview.activeReviewThreadID)
 
+  const handleOpenChangeReview = useCallback((threadID: string, groupID?: string) => {
+    void changeReview.openChangeReview(threadID, groupID)
+  }, [changeReview.openChangeReview])
+
+  const activeSubAgentSession = useMemo(() => (
+    activeTab?.kind === 'subagent'
+      ? { parentSessionId: activeTab.parentSessionId, sessionKey: activeTab.sessionKey, name: activeTab.title }
+      : null
+  ), [activeTab])
+
+  const handleSidebarRevealFile = useCallback(async (path: string) => {
+    if (!projectVisible) handleToggleProjectVisible()
+    setSidebarView('files')
+    await Promise.resolve(selectWorkspacePath(path))
+  }, [handleToggleProjectVisible, projectVisible, selectWorkspacePath])
+
+  const handleRenumberChapters = useCallback(() => setRenumberBook({ project_id: projectId, name: currentBookName }), [currentBookName, projectId])
+  const handleExportTxt = useMemo(() => (
+    projectId ? (initialTargetPath?: string) => setExportBookTarget({ project_id: projectId, name: currentBookName, initialTargetPath }) : undefined
+  ), [currentBookName, projectId])
+  const handleRequestBookSettingCreate = useCallback((item: { path: string; title: string }) => {
+    dispatchWritingAgentPrompt(t('planning.bookSettingCreatePrompt', item))
+  }, [dispatchWritingAgentPrompt, t])
+  const handleChangeStructure = useCallback(() => setStructureBook({ project_id: projectId, name: currentBookName }), [currentBookName, projectId])
+
+  const handleOpenReviewFile = useCallback(async (path: string) => {
+    if ((await selectWorkspacePath(path)) !== false) changeReview.closeChangeReview()
+  }, [changeReview.closeChangeReview, selectWorkspacePath])
+  const handleOpenLoreLibrary = useCallback(() => {
+    void flushBeforeWorkspaceSwitch().then((ok) => { if (ok) handleSetMode('lore') })
+  }, [flushBeforeWorkspaceSwitch, handleSetMode])
+  const handleReferenceLoreItem = useCallback((id: string) => {
+    composerContext.addLoreReference(id)
+    handleSetRightPanel('ai')
+  }, [composerContext.addLoreReference, handleSetRightPanel])
+  const handleRevealChapter = useCallback((path: string) => {
+    if (!projectVisible) handleToggleProjectVisible()
+    setSidebarView('outline')
+    setOutlineRevealRequest((c) => ({ path, nonce: (c?.nonce || 0) + 1 }))
+  }, [handleToggleProjectVisible, projectVisible])
+  const handleRequestWritingInit = useCallback(() => dispatchWritingAgentPrompt(t('writingAgent.initPrompt')), [dispatchWritingAgentPrompt, t])
+  const handleRequestLoreInit = useCallback(() => handleSetMode('lore'), [handleSetMode])
+  const handleOpenPresets = useCallback(() => handleSetMode('presets'), [handleSetMode])
+  const handleChooseProject = useCallback(() => handleSetMode('books'), [handleSetMode])
+  const handleOpenCharacterCardImport = useCallback(() => setCharacterCardDialogOpen(true), [])
+  const handleBookImported = useCallback(() => handleSetMode(lastCreationRouteRef.current), [handleSetMode])
+  const handleOpenAgentChat = useCallback(() => handleSetMode('agentchat'), [handleSetMode])
+
   const writingAgentPanel = (
     <StableWritingAgentWorkspace
       key={projectId} projectId={projectId} workspace={workspace} active={writingAgentActive} chrome="panel"
@@ -688,10 +745,10 @@ function App() {
       onInsertIllustration={insertIllustrationIntoEditor} reviewFeedback={reviewFeedback}
       onReviewFeedbackOpen={reviewFeedbackNav.open} onReviewFeedbackRemove={removeActiveReviewFeedback}
       onReviewFeedbackSubmitted={submitActiveReviewFeedback} onReviewFeedbackSubmissionFailed={restoreActiveReviewFeedback}
-      onOpenChangeReview={(threadID, groupID) => { void changeReview.openChangeReview(threadID, groupID) }}
+      onOpenChangeReview={handleOpenChangeReview}
       onWorkspaceChanged={notifyExternalStructureChange}
-      activeSubAgentSession={activeTab?.kind === 'subagent' ? { parentSessionId: activeTab.parentSessionId, sessionKey: activeTab.sessionKey, name: activeTab.title } : null}
-      onSubAgentSessionOpen={handleOpenWritingSubAgentSession} onConversationStateChange={setWritingAgentConversation}
+      activeSubAgentSession={activeSubAgentSession}
+      onSubAgentSessionOpen={handleOpenWritingSubAgentSession} onConversationStateChange={handleWritingConversationStateChange}
       sessionRailVisible={railVisible} onSessionRailVisibleChange={updateRailVisibility}
     />
   )
@@ -711,13 +768,13 @@ function App() {
       projectExplorerRefreshSignal={projectExplorerRefreshSignal} onSetSidebarView={setSidebarView}
       onSelectOutlineFile={selectWorkspacePath} onOpenLoreTab={handleOpenLoreTab} onOpenInReference={openFileInReference}
       onReferenceFile={composerContext.addReference}
-      onRevealFile={async (path) => { if (!projectVisible) handleToggleProjectVisible(); setSidebarView('files'); await Promise.resolve(selectWorkspacePath(path)) }}
+      onRevealFile={handleSidebarRevealFile}
       onRenameItem={handleRenameItem} onDeleteItem={handleDeleteItem} onInsertManuscriptItem={handleInsertManuscriptItem}
-      onDeleteManuscriptItem={handleDeleteManuscriptItem} onRenumberChapters={() => setRenumberBook({ project_id: projectId, name: currentBookName })}
-      onExportTxt={projectId ? (initialTargetPath) => setExportBookTarget({ project_id: projectId, name: currentBookName, initialTargetPath }) : undefined}
-      manuscriptRenames={manuscriptRenames} onRequestBookSettingCreate={(item) => dispatchWritingAgentPrompt(t('planning.bookSettingCreatePrompt', item))}
+      onDeleteManuscriptItem={handleDeleteManuscriptItem} onRenumberChapters={handleRenumberChapters}
+      onExportTxt={handleExportTxt}
+      manuscriptRenames={manuscriptRenames} onRequestBookSettingCreate={handleRequestBookSettingCreate}
       onSetChapterConfirmed={handleSetChapterConfirmed} onSelectSearchResult={handleSelectSearchResult} onBeforeReplace={flushBeforeWorkspaceSwitch}
-      onChangeStructure={() => setStructureBook({ project_id: projectId, name: currentBookName })}
+      onChangeStructure={handleChangeStructure}
       onExternalContentChange={notifyExternalContentChange} onSelectFile={selectWorkspacePath}
       onCreateItem={handleCreateItem} onCopyItem={handleCopyItem} onMoveItem={handleMoveItem} onRefreshWorkspace={refresh}
     />
@@ -728,9 +785,9 @@ function App() {
       <WritingMainRoute
         visible={presentedRoute === 'ide-writing'} loadingLabel={t('router.loading')} projectId={projectId} workspace={workspace}
         fileTree={projectFileTree} activeReviewThreadID={changeReview.activeReviewThreadID} activeReviewRequest={changeReview.activeReviewRequest}
-        submittedReviewCommentIDs={changeReview.submittedReviewCommentIDs} isStreaming={writingAgentConversation.isStreaming}
+        submittedReviewCommentIDs={changeReview.submittedReviewCommentIDs} isStreaming={writingConversationMeta.isStreaming}
         selectedFile={selectedFile} fileDocument={fileDocument} fileDocuments={fileDocuments} agentVisible={aiVisible}
-        tabs={openTabs} activeTabKey={activeTabKey} activeTab={activeTab} subAgentConversation={writingAgentConversation}
+        tabs={openTabs} activeTabKey={activeTabKey} activeTab={activeTab} subAgentConversationKey={writingConversationKey}
         summary={summary} tabActions={writingInfoActions} saveSignal={saveSignal}
         editorAutoSaveEnabled={editorAutoSaveEnabled} editorAutoSaveDelayMs={editorAutoSaveDelayMs}
         editorSearchIntent={editorSearchIntent?.path === selectedFile && fileDocument?.path === selectedFile ? editorSearchIntent : null}
@@ -739,30 +796,30 @@ function App() {
         readingTypography={readingTypography} loreEmpty={loreEmpty} loreItems={loreItems}
         referencePaneState={referencePaneState} referenceFileLoadStatus={writingReferencePane.fileLoadStatus}
         onToggleAgent={toggleAgent} onCloseReview={changeReview.closeChangeReview}
-        onOpenReviewFile={async (path) => { if ((await selectWorkspacePath(path)) !== false) changeReview.closeChangeReview() }}
+        onOpenReviewFile={handleOpenReviewFile}
         onWorkspaceChanged={notifyExternalStructureChange} onFeedbackCommentsChange={changeReview.selectReviewFeedback}
         onActivateTab={handleActivateTab} onCloseTab={handleCloseTab} onToggleTabPin={handleToggleTabPin} onMoveTab={handleMoveTab}
         onEditorFlushHandlerChange={bindFlushSlot.editor}
-        onOpenLoreLibrary={() => { void flushBeforeWorkspaceSwitch().then((ok) => { if (ok) handleSetMode('lore') }) }}
-        onReferenceFile={composerContext.addReference} onReferenceLoreItem={(id) => { composerContext.addLoreReference(id); handleSetRightPanel('ai') }}
+        onOpenLoreLibrary={handleOpenLoreLibrary}
+        onReferenceFile={composerContext.addReference} onReferenceLoreItem={handleReferenceLoreItem}
         onOpenReferenceTarget={writingReferencePane.openTarget} onNavigateReferenceHistory={writingReferencePane.navigateHistory}
         onSwapReferenceWithPrimary={swapReferenceWithPrimary} onCloseReferencePane={writingReferencePane.closePane}
         onRetryReferenceFile={writingReferencePane.retryFileLoad} onRegisterCenterWidthGetter={writingReferencePane.registerCenterWidthGetter}
         onSelectFile={selectWorkspacePath} onSaveCurrentFile={handleSaveCurrentFile} onQuoteSelection={composerContext.addTextSelection}
-        onRevealChapter={(path) => { if (!projectVisible) handleToggleProjectVisible(); setSidebarView('outline'); setOutlineRevealRequest((c) => ({ path, nonce: (c?.nonce || 0) + 1 })) }}
+        onRevealChapter={handleRevealChapter}
         onGenerateIllustration={requestChapterIllustration}
         emptyText={t('router.chooseFile')} emptyLoreTitle={t('loreInit.ideTitle')} emptyLoreDescription={t('loreInit.ideDescription')}
-        emptyLoreAction={t('loreInit.ideAction')} onRequestWritingInit={() => dispatchWritingAgentPrompt(t('writingAgent.initPrompt'))}
+        emptyLoreAction={t('loreInit.ideAction')} onRequestWritingInit={handleRequestWritingInit}
       />
       <SharedWorkbenchRoutes
         route={presentedRoute} isMounted={routeHost.isMounted} loadingLabel={t('router.loading')} resourceTarget={resourceTarget} toolNavigationIntent={toolNavigationIntent}
-        interactive={{ projectId, workspace, active: presentedRoute === 'interactive', imagePresets, loreEmpty, loreItems, navigationIntent: interactiveNavigationIntent, onRequestLoreInit: () => handleSetMode('lore'), onOpenPresets: () => handleSetMode('presets'), rightPanelVisible: interactiveRightVisible, onToggleRightPanel: toggleInteractiveRightPanel }}
+        interactive={{ projectId, workspace, active: presentedRoute === 'interactive', imagePresets, loreEmpty, loreItems, navigationIntent: interactiveNavigationIntent, onRequestLoreInit: handleRequestLoreInit, onOpenPresets: handleOpenPresets, rightPanelVisible: interactiveRightVisible, onToggleRightPanel: toggleInteractiveRightPanel }}
         versions={{ projectId, workspace, refreshSignal: versionRefreshSignal, visible: mode === 'versions', onWorkspaceChanged: notifyExternalStructureChange }}
         lore={{ mode: 'lore', projectId, documentReview: documentReviewController, documentReviewNavigationIntent: reviewFeedbackNav.target?.target.kind === 'lore_item' ? reviewFeedbackNav.target : null, onFlushHandlerChange: bindFlushSlot.lore, toolNavigationIntent }}
         presets={{ mode: 'teller', projectId, tellers, imagePresets, onTellersChange: setTellers, onImagePresetsChange: setImagePresets, toolNavigationIntent }}
-        plugin={{ projectId, route: mode, visible: presentedRoute === 'plugin', loreReferenceLabels, loreSuggestions, onFlushHandlerChange: bindFlushSlot.plugin, onChooseProject: () => handleSetMode('books') }}
-        home={{ workspace, novaDir, books, bookSortMode, onSwitch: handleWorkspaceSwitch, onBeforeSwitch: flushBeforeWorkspaceSwitch, onBooksChange: refreshBooks, onOpenCharacterCardImport: () => setCharacterCardDialogOpen(true), onBookImported: () => handleSetMode(lastCreationRoute) }}
-        automations={{ projectId, workspace, onOpenAgentChat: () => handleSetMode('agentchat') }}
+        plugin={{ projectId, route: mode, visible: presentedRoute === 'plugin', loreReferenceLabels, loreSuggestions, onFlushHandlerChange: bindFlushSlot.plugin, onChooseProject: handleChooseProject }}
+        home={{ workspace, novaDir, books, bookSortMode, onSwitch: handleWorkspaceSwitch, onBeforeSwitch: flushBeforeWorkspaceSwitch, onBooksChange: refreshBooks, onOpenCharacterCardImport: handleOpenCharacterCardImport, onBookImported: handleBookImported }}
+        automations={{ projectId, workspace, onOpenAgentChat: handleOpenAgentChat }}
         agentChat={{ retentionKey: workspace, projectId, novaDir, composerSettings, tellers, imagePresets, autoSaveEnabled: editorAutoSaveEnabled, autoSaveDelayMs: editorAutoSaveDelayMs, readingTypography, onBeforeCreateBook: flushBeforeWorkspaceSwitch, onBookCreated: handleBookCreated, onBooksChange: refreshBooks, onFlushHandlerChange: bindFlushSlot.agentChat, onWorkspaceChanged: handleReviewedWorkspaceChange }}
       />
     </main>
@@ -787,30 +844,34 @@ function App() {
                 onCloseSettings={closeSettings} onQuickSwitchBook={quickSwitchBook} onDismissNotice={dismissNotice}
               />
               {agentPortalHost ? createPortal(writingAgentPanel, agentPortalHost, 'workbench-agent-panel') : null}
-              <BookExportDialog book={exportBookTarget} onClose={() => setExportBookTarget(null)} onBeforeExport={flushBeforeWorkspaceSwitch} />
-              <BookStructureDialog book={structureBook} onClose={() => setStructureBook(null)} onBeforeApply={flushBeforeWorkspaceSwitch} onApplied={async () => { await refreshBooks(); await handleWorkspaceSwitch(workspace) }} />
-              <ChapterRenumberDialog projectId={renumberBook?.project_id ?? null} bookName={renumberBook?.name} structure={summary?.structure} onClose={() => setRenumberBook(null)} onBeforeApply={flushBeforeWorkspaceSwitch} onRunMutation={runWithDeferredFileEvents} onApplied={handleRenumberApplied} />
-              <WorkbenchCommandPalette
-                open={commandOpen} onOpenChange={setCommandOpen} mode={mode} settingsOpen={settingsOpen}
-                developerMode={developerMode === true} projectId={projectId} workspace={workspace} books={books}
-                summary={summary} selectedFile={selectedFile} activeLoreId={activeLoreId} loreItems={loreItems}
-                loreCategories={loreCategories} isStreaming={writingAgentConversation.isStreaming}
-                onSetMode={handleSetMode} onToggleSettings={toggleSettings} onCloseSettings={closeSettings}
-                onQuickSwitchBook={quickSwitchBook} onSave={triggerSave} onContinueWriting={continueWriting}
-                onOpenGlobalSearch={openGlobalSearchWithQuery} onToggleWritingSidebar={handleToggleProjectVisible}
-                onToggleWritingAgent={toggleAgent} referencePaneOpen={referencePaneState.open}
-                canSwapReferencePane={Boolean(activeReferenceTarget)} onToggleReferencePane={writingReferencePane.togglePane}
-                onSwapReferencePane={swapActiveReferenceTarget} onOpenFileInReference={openFileInReference}
-                onToggleInteractiveRightPanel={toggleInteractiveRightPanel}
-                onNavigateInteractive={(intent) => { setInteractiveNavigationIntent({ ...intent, nonce: ++navNoncesRef.current.interactive }); if (settingsOpen) closeSettings(); handleSetMode('interactive') }}
-                onBeforeNavigate={flushBeforeWorkspaceSwitch} onSnapshotCreated={notifyVersionChange}
-              />
+              {exportBookTarget && <Suspense fallback={null}><BookExportDialog book={exportBookTarget} onClose={() => setExportBookTarget(null)} onBeforeExport={flushBeforeWorkspaceSwitch} /></Suspense>}
+              {structureBook && <Suspense fallback={null}><BookStructureDialog book={structureBook} onClose={() => setStructureBook(null)} onBeforeApply={flushBeforeWorkspaceSwitch} onApplied={async () => { await refreshBooks(); await handleWorkspaceSwitch(workspace) }} /></Suspense>}
+              {renumberBook && <Suspense fallback={null}><ChapterRenumberDialog projectId={renumberBook.project_id ?? null} bookName={renumberBook.name} structure={summary?.structure} onClose={() => setRenumberBook(null)} onBeforeApply={flushBeforeWorkspaceSwitch} onRunMutation={runWithDeferredFileEvents} onApplied={handleRenumberApplied} /></Suspense>}
+              {commandOpen && (
+                <Suspense fallback={null}>
+                  <WorkbenchCommandPalette
+                    open={commandOpen} onOpenChange={setCommandOpen} mode={mode} settingsOpen={settingsOpen}
+                    developerMode={developerMode === true} projectId={projectId} workspace={workspace} books={books}
+                    summary={summary} selectedFile={selectedFile} activeLoreId={activeLoreId} loreItems={loreItems}
+                    loreCategories={loreCategories} isStreaming={writingConversationMeta.isStreaming}
+                    onSetMode={handleSetMode} onToggleSettings={toggleSettings} onCloseSettings={closeSettings}
+                    onQuickSwitchBook={quickSwitchBook} onSave={triggerSave} onContinueWriting={continueWriting}
+                    onOpenGlobalSearch={openGlobalSearchWithQuery} onToggleWritingSidebar={handleToggleProjectVisible}
+                    onToggleWritingAgent={toggleAgent} referencePaneOpen={referencePaneState.open}
+                    canSwapReferencePane={Boolean(activeReferenceTarget)} onToggleReferencePane={writingReferencePane.togglePane}
+                    onSwapReferencePane={swapActiveReferenceTarget} onOpenFileInReference={openFileInReference}
+                    onToggleInteractiveRightPanel={toggleInteractiveRightPanel}
+                    onNavigateInteractive={(intent) => { setInteractiveNavigationIntent({ ...intent, nonce: ++navNoncesRef.current.interactive }); if (settingsOpen) closeSettings(); handleSetMode('interactive') }}
+                    onBeforeNavigate={flushBeforeWorkspaceSwitch} onSnapshotCreated={notifyVersionChange}
+                  />
+                </Suspense>
+              )}
             </PluginWorkspaceProvider>
           </ToolNavigationProvider>
         </TrajectoryNavigationProvider>
-        <CharacterCardImportModal open={characterCardDialogOpen} onOpenChange={setCharacterCardDialogOpen} workspace={workspace} projectId={projectId} currentBookName={currentBookName} novaDir={novaDir} onImported={handleCharacterCardImported} />
+        {characterCardDialogOpen && <Suspense fallback={null}><CharacterCardImportModal open={characterCardDialogOpen} onOpenChange={setCharacterCardDialogOpen} workspace={workspace} projectId={projectId} currentBookName={currentBookName} novaDir={novaDir} onImported={handleCharacterCardImported} /></Suspense>}
         <SoftwareUpdateMonitor onCheckResult={applyUpdateCheckResult} />
-        <OnboardingGuide workspaceReady={workspaceLoaded && booksLoaded && analyticsReady} mode={mode} rightPanel={rightPanel} settingsOpen={settingsOpen} workspace={workspace} booksCount={books.length} currentBookName={currentBookName} messages={writingAgentConversation.messages} isStreaming={writingAgentConversation.isStreaming} onNavigate={handleOnboardingNavigate} />
+        <OnboardingGuide workspaceReady={workspaceLoaded && booksLoaded && analyticsReady} mode={mode} rightPanel={rightPanel} settingsOpen={settingsOpen} workspace={workspace} booksCount={books.length} currentBookName={currentBookName} conversationKey={writingConversationKey} onNavigate={handleOnboardingNavigate} />
       </AgentTraceDisplayProvider>
     </NovaMotionProvider>
   )

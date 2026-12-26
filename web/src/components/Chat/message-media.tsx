@@ -24,7 +24,7 @@ export function ChapterIllustrationBlock({ projectId, message, onInsert }: { pro
       <div className="w-full overflow-hidden rounded-lg border border-[var(--nova-border)] bg-[var(--nova-surface)] text-xs shadow-[var(--nova-shadow)]">
         <ImagePreviewDialog src={imageSrc} title={imageTitle} alt={imageTitle} path={ill.image_path}>
           <button type="button" className="group relative block w-full overflow-hidden bg-black/90 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--nova-accent)]" aria-label={t('chat.illustration.openPreview')}>
-            <img src={imageSrc} alt={imageTitle} className="max-h-80 w-full object-contain" loading="lazy" />
+            <img src={imageSrc} alt={imageTitle} className="max-h-80 w-full object-contain" loading="lazy" decoding="async" />
             <span className="absolute left-3 top-3 inline-flex items-center gap-1.5 rounded-md border border-white/15 bg-black/45 px-2 py-1 text-[11px] font-medium text-white opacity-90 backdrop-blur">
               <ToolStatusIcon status={status} />{t('chat.illustration.title')}
             </span>
@@ -98,7 +98,7 @@ export function InteractiveImageStrip({ message, projectId }: { message: Interac
     <div className="mt-3 max-w-full">
       <ImagePreviewDialog src={src} title={title} alt={title} path={image.image_path}>
         <div role="button" tabIndex={0} className="group relative block w-full overflow-hidden rounded-lg border border-[var(--nova-border)] bg-black/90 text-left shadow-[var(--nova-shadow)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--nova-accent)]" aria-label={t('chat.interactiveImage.openPreview')}>
-          <img src={src} alt={title} className="max-h-[440px] w-full object-contain" loading="lazy" />
+          <img src={src} alt={title} className="max-h-[440px] w-full object-contain" loading="lazy" decoding="async" />
           {images.length > 1 && (
             <span className="absolute bottom-2 right-2 inline-flex items-center gap-1 rounded-md border border-white/10 bg-black/35 px-1 py-0.5 text-[10px] text-white/70 opacity-45 backdrop-blur transition group-hover:opacity-90">
               {([

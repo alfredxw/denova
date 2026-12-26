@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { readConversationState, subscribeConversationMeta } from '@/features/agent-chat/conversation-state-store'
 import type { UpdateCheckResult } from '@/features/settings/types'
 import { countCompletedAgentTurnSignals } from '@/lib/agent-message-view'
 import type { AgentUIMessage } from '@/lib/agent-ui'
@@ -10,12 +11,12 @@ export type WorkbenchNotice =
   | { kind: 'update'; currentVersion: string; latestVersion: string; ready?: boolean }
   | { kind: 'star' }
 
-interface UseWorkbenchNoticeOptions {
-  messages: AgentUIMessage[]
-  isStreaming: boolean
-}
+type UseWorkbenchNoticeOptions =
+  | { conversationKey: string; messages?: undefined; isStreaming?: undefined }
+  | { conversationKey?: undefined; messages: AgentUIMessage[]; isStreaming: boolean }
 
-export function useWorkbenchNotice({ messages, isStreaming }: UseWorkbenchNoticeOptions) {
+export function useWorkbenchNotice(options: UseWorkbenchNoticeOptions) {
+  const { conversationKey, messages, isStreaming } = options
   const [updateNotice, setUpdateNotice] = useState<Extract<WorkbenchNotice, { kind: 'update' }> | null>(null)
   const [starEligible, setStarEligible] = useState(false)
   const [starDismissed, setStarDismissed] = useState(readStarNoticeDismissed)
@@ -26,19 +27,30 @@ export function useWorkbenchNotice({ messages, isStreaming }: UseWorkbenchNotice
       turnSignalBaselineRef.current = null
       return
     }
-    if (isStreaming) {
-      if (turnSignalBaselineRef.current === null) {
-        turnSignalBaselineRef.current = countCompletedAgentTurnSignals(messages)
+    const evaluate = (curMessages: AgentUIMessage[], curStreaming: boolean) => {
+      if (curStreaming) {
+        if (turnSignalBaselineRef.current === null) {
+          turnSignalBaselineRef.current = countCompletedAgentTurnSignals(curMessages)
+        }
+        return
       }
-      return
+      const baseline = turnSignalBaselineRef.current
+      turnSignalBaselineRef.current = null
+      if (baseline !== null && countCompletedAgentTurnSignals(curMessages) > baseline) {
+        setStarEligible(true)
+      }
     }
-
-    const baseline = turnSignalBaselineRef.current
-    turnSignalBaselineRef.current = null
-    if (baseline !== null && countCompletedAgentTurnSignals(messages) > baseline) {
-      setStarEligible(true)
+    if (conversationKey !== undefined) {
+      const check = () => {
+        const cur = readConversationState(conversationKey)
+        evaluate(cur.messages, cur.isStreaming)
+      }
+      check()
+      return subscribeConversationMeta(conversationKey, check)
     }
-  }, [isStreaming, messages, starDismissed, starEligible])
+    evaluate(messages ?? [], Boolean(isStreaming))
+    return undefined
+  }, [conversationKey, isStreaming, messages, starDismissed, starEligible])
 
   const notice = useMemo<WorkbenchNotice | null>(() => {
     if (updateNotice) return updateNotice

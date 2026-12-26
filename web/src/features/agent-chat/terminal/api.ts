@@ -1,6 +1,11 @@
 import { jsonHeaders, requestJSON } from '@/lib/api-client/client'
 import { projectAPIPath } from '@/lib/api-client/project-scope'
-import type { TerminalCommandProfile } from '../types'
+import type { AgentChatTerminalTab, TerminalCommandProfile } from '../types'
+
+export type AgentChatTerminalStatus = 'connecting' | 'ready' | 'exited' | 'error'
+
+export const terminalTabLabel = (tab: AgentChatTerminalTab, t: (key: string) => string) =>
+  tab.title || (tab.profileId === 'shell' ? t('agentChat.terminal.profile.shell') : tab.profileName || tab.profileId)
 
 export interface TerminalSessionInfo {
   id: string; owner_tab_id: string; profile_id: string; title: string; command: string; args: string[]; cwd: string

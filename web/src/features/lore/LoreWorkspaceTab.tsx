@@ -108,12 +108,17 @@ export function LoreWorkspaceTab({
 
   const reviewTarget = useMemo(() => (lore.draft ? { kind: 'lore_item' as const, id: lore.draft.id, field: 'content' as const } : null), [lore.draft?.id])
   const activeLib = creating ? null : libraryDest, isOverview = activeLib === LORE_OVERVIEW_ID, isIndex = activeLib === LORE_INDEX_ID
-  const reloadActive = () => lore.reload(lore.activeId), draft = lore.draft
+  const reloadActive = useCallback(() => lore.reload(lore.activeId), [lore.activeId, lore.reload])
+  const draft = lore.draft
   const protagonistActive = Boolean(draft?.type === 'character' && hasLoreProtagonistTag(splitLoreTags(lore.tagDraft)))
-  const generateBatch = async (ids: string[], req: LoreItemImageGenerateRequest, mode: LoreBatchImageMode) => {
+  const generateBatch = useCallback(async (ids: string[], req: LoreItemImageGenerateRequest, mode: LoreBatchImageMode) => {
     if (!(await flush())) return false
     setImageTask({ key: `lore-images-${Date.now()}`, instruction: loreImageTaskInstruction(ids, req, mode) }); setAgentOpen(true); return true
-  }
+  }, [flush])
+  const handleSelectLibraryItem = useCallback((id: string) => { void selectDestination(id) }, [selectDestination])
+  const handleCreateLibraryItem = useCallback((s: KnowledgeSection) => { void startCreating(s) }, [startCreating])
+  const handleLibraryChanged = useCallback(() => { void reloadActive() }, [reloadActive])
+  const handleOrganizeTypes = useCallback(() => setClassificationOpen(true), [])
   const metaGroup = (label: string, body: ReactNode, extra = '') => <div key={label} role="group" aria-label={label} className={`grid min-w-0 gap-1 text-[10px] text-[var(--nova-text-faint)] ${extra}`}><span>{label}</span>{body}</div>
   const retryView = (className: string, onRetry: () => void) => <div className={className}><InlineErrorNotice message={lore.error} /><Button variant="outline" size="sm" onClick={onRetry}>{t('common.retry')}</Button></div>
 
@@ -146,9 +151,11 @@ export function LoreWorkspaceTab({
                   {isIndex && <div ref={setIndexActions} className="contents" />}
                   {onOpenLibrary && <Button type="button" variant="ghost" size="icon-sm" aria-label={t('loreWorkspace.openLibrary')} onClick={onOpenLibrary}><LibraryBig /></Button>}
                 </>}>
-                <div className={isOverview ? 'h-full min-h-0' : 'hidden'}>
-                  <LoreLibrary projectId={projectId} items={lore.items} filteredItems={filteredItems} filters={filters} onFiltersChange={setFilters} query={searchQuery} onQueryChange={setSearchQuery} onSelect={id => void selectDestination(id)} onCreate={s => void startCreating(s)} onChanged={() => void reloadActive()} onReload={reloadActive} onGenerate={generateBatch} onOrganizeTypes={() => setClassificationOpen(true)} organizingDisabled={false} />
-                </div>
+                {isOverview && (
+                  <div className="h-full min-h-0">
+                    <LoreLibrary projectId={projectId} items={lore.items} filteredItems={filteredItems} filters={filters} onFiltersChange={setFilters} query={searchQuery} onQueryChange={setSearchQuery} onSelect={handleSelectLibraryItem} onCreate={handleCreateLibraryItem} onChanged={handleLibraryChanged} onReload={reloadActive} onGenerate={generateBatch} onOrganizeTypes={handleOrganizeTypes} organizingDisabled={false} />
+                  </div>
+                )}
                 {isIndex && <LoreIndexDocument projectId={projectId} items={lore.items} headerActionsTarget={indexActions} onSelect={id => void selectDestination(id)} onChanged={() => void reloadActive()} onFlushHandlerChange={setIndexFlush} />}
               </FeaturePageShell>
               <LoreClassificationDialog open={classificationOpen} projectId={projectId} onOpenChange={setClassificationOpen} onApplied={() => { void reloadActive(); notifyLoreUpdated({ projectId }) }} />

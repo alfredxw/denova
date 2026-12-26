@@ -10,10 +10,10 @@ import { InlineErrorNotice } from '@/components/common/inline-error-notice'
 import { Button } from '@/components/ui/button'
 import { getContentFontScale, subscribeContentFontScale } from '@/features/settings/content-font-scale'
 import type { AgentChatTerminalTab } from '../types'
-import { closeTerminalSession, createTerminalSession, getTerminalRuntimeStatus, terminalAttachURL, type TerminalSessionInfo } from './api'
+import { closeTerminalSession, createTerminalSession, getTerminalRuntimeStatus, terminalAttachURL, terminalTabLabel, type AgentChatTerminalStatus, type TerminalSessionInfo } from './api'
 import { TerminalConnection } from './connection'
 
-export type AgentChatTerminalStatus = 'connecting' | 'ready' | 'exited' | 'error'
+export { terminalTabLabel, type AgentChatTerminalStatus }
 
 // Literal stack required because WebGL canvas ctx.font ignores CSS custom properties.
 const FONT_FAMILY = 'ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace'
@@ -95,7 +95,13 @@ export function TerminalTabView({ tab, active, onSessionEstablished, onTitleChan
   }, [dark, fitTerminal, fontSize])
 
   useEffect(() => {
-    if (!active) return
+    if (!active) {
+      if (rt.current.webgl) {
+        try { rt.current.webgl.dispose() } catch { /* already disposed */ }
+        rt.current.webgl = null
+      }
+      return
+    }
     const id = window.requestAnimationFrame(() => { if (rt.current.term) loadWebgl(rt.current.term); fitTerminal() })
     return () => window.cancelAnimationFrame(id)
   }, [active, fitTerminal])
@@ -168,9 +174,6 @@ export function TerminalTabView({ tab, active, onSessionEstablished, onTitleChan
     </div>
   )
 }
-
-export const terminalTabLabel = (tab: AgentChatTerminalTab, t: (key: string) => string) =>
-  tab.title || (tab.profileId === 'shell' ? t('agentChat.terminal.profile.shell') : tab.profileName || tab.profileId)
 
 export function normalizeTerminalTitle(title: string): string {
   const printable = title.replace(/[\u0000-\u001f\u007f]/g, '').trim()

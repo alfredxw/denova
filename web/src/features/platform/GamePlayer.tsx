@@ -134,12 +134,27 @@ export function GamePlayer({
   useEffect(() => { postToFrame({ type: 'denova:visibility', visible }) }, [postToFrame, visible])
   useEffect(() => {
     if (!visible) return
-    const timer = window.setInterval(() => {
+    let cancelled = false
+    let timer: number | null = null
+    const stop = () => { if (timer !== null) { window.clearInterval(timer); timer = null } }
+    const poll = () => {
+      if (cancelled || document.visibilityState === 'hidden') return
       void management<RuntimeSnapshot[]>('/runtimes')
-        .then((items) => { if (!items.some((i) => i.id === runtime.id && i.status === 'running')) setError(t(variant === 'plugin' ? 'platform.plugins.runtimeStopped' : 'platform.runtimeStopped')) })
-        .catch((cause) => setError(platformError(cause)))
-    }, 3000)
-    return () => window.clearInterval(timer)
+        .then((items) => { if (!cancelled && !items.some((i) => i.id === runtime.id && i.status === 'running')) setError(t(variant === 'plugin' ? 'platform.plugins.runtimeStopped' : 'platform.runtimeStopped')) })
+        .catch((cause) => { if (!cancelled) setError(platformError(cause)) })
+    }
+    const sync = () => {
+      stop()
+      if (document.visibilityState === 'hidden') return
+      timer = window.setInterval(poll, 3000)
+    }
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') { poll(); sync() }
+      else stop()
+    }
+    sync()
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => { cancelled = true; stop(); document.removeEventListener('visibilitychange', onVisibility) }
   }, [runtime.id, t, variant, visible])
 
   const isPlugin = variant === 'plugin'

@@ -22,6 +22,7 @@ import { ProjectSourceEditor } from './ProjectSourceEditor'
 import { useProjectFileEditor } from './use-project-file-editor'
 
 const GHOST_BTN = 'text-[var(--nova-text-muted)] hover:bg-[var(--nova-hover)] hover:text-[var(--nova-text)]'
+const NOOP_CHANGE = () => {}
 
 export function FilesTab({ projectId, workspace, selectedPath, autoSaveEnabled, autoSaveDelayMs, editorRefreshSignal = 0, treeRefreshSignal = 0, onSelectedPathChange, onFlushHandlerChange, onWorkspaceChanged }: {
   projectId: string; workspace: string; selectedPath: string | null; autoSaveEnabled: boolean; autoSaveDelayMs: number
@@ -85,6 +86,19 @@ export function FilesTab({ projectId, workspace, selectedPath, autoSaveEnabled, 
   const toggleWordWrap = useCallback(() => setEditorPreferences((c) => ({ ...c, wordWrap: !c.wordWrap })), [])
   const isEditableText = editor.document?.kind === 'text' && editor.document.editable
 
+  // Keep the mounted Monaco editor alive across text file switches instead of tearing down and re-initializing it.
+  const retainedTextRef = useRef<{ projectId: string; document: NonNullable<typeof editor.document>; value: string } | null>(null)
+  if (!selectedPath || editor.error || (editor.document && (editor.document.kind !== 'text' || Boolean(markdownDoc && markdownPreview)))) {
+    retainedTextRef.current = null
+  } else if (editor.document?.kind === 'text' && !(markdownDoc && markdownPreview)) {
+    retainedTextRef.current = { projectId, document: editor.document, value: editor.draft }
+  } else if (retainedTextRef.current && retainedTextRef.current.projectId !== projectId) {
+    retainedTextRef.current = null
+  }
+  const activeTextEditor = editor.document?.kind === 'text' && !(markdownDoc && markdownPreview)
+  const mountedTextDoc = activeTextEditor ? editor.document : (editor.loading ? retainedTextRef.current?.document ?? null : null)
+  const mountedTextValue = activeTextEditor ? editor.draft : (retainedTextRef.current?.value ?? '')
+
   return (
     <AdaptiveSurface
       className="h-full min-h-0" collapseAt={700} mobilePaneScope="surface"
@@ -144,11 +158,28 @@ export function FilesTab({ projectId, workspace, selectedPath, autoSaveEnabled, 
                 onLoadExternal={editor.loadExternalVersion}
               />
             )}
-            {editor.loading ? <LoadingState label={t('files.editor.loading')} className="h-full min-h-0" />
-              : editor.error ? <EmptyState variant="page" icon={FileWarning} title={t('files.editor.loadFailed')} description={editor.error} action={{ label: t('common.retry'), onClick: () => void editor.reload() }} />
-              : markdownDoc && markdownPreview ? <ProjectMarkdownPreview projectId={projectId} path={markdownDoc.path} content={editor.draft} onOpenFile={(p) => void selectFile(p)} />
-              : editor.document ? <ProjectSourceEditor key={`${projectId}:${editor.document.path}`} projectId={projectId} document={editor.document} value={editor.draft} wordWrap={editorPreferences.wordWrap} externalSyncVersion={editor.externalSyncVersion} onWordWrapToggle={toggleWordWrap} onChange={editor.setDraft} onSave={() => void editor.flush(true)} />
-              : <EmptyState variant="page" icon={FileCode2} title={t('files.editor.noSelection')} description={t('files.editor.noSelectionDescription')} />}
+            <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+              {mountedTextDoc && (
+                <div className={activeTextEditor && !editor.loading ? 'h-full min-h-0 min-w-0 flex-1' : 'hidden'}>
+                  <ProjectSourceEditor
+                    key={`${projectId}:text`}
+                    projectId={projectId}
+                    document={mountedTextDoc}
+                    value={mountedTextValue}
+                    wordWrap={editorPreferences.wordWrap}
+                    externalSyncVersion={editor.externalSyncVersion}
+                    onWordWrapToggle={toggleWordWrap}
+                    onChange={editor.loading ? NOOP_CHANGE : editor.setDraft}
+                    onSave={() => { if (!editor.loading) void editor.flush(true) }}
+                  />
+                </div>
+              )}
+              {editor.loading ? <LoadingState label={t('files.editor.loading')} className="h-full min-h-0" />
+                : editor.error ? <EmptyState variant="page" icon={FileWarning} title={t('files.editor.loadFailed')} description={editor.error} action={{ label: t('common.retry'), onClick: () => void editor.reload() }} />
+                : markdownDoc && markdownPreview ? <ProjectMarkdownPreview projectId={projectId} path={markdownDoc.path} content={editor.draft} onOpenFile={(p) => void selectFile(p)} />
+                : editor.document && editor.document.kind !== 'text' ? <ProjectSourceEditor key={`${projectId}:${editor.document.path}`} projectId={projectId} document={editor.document} value={editor.draft} wordWrap={editorPreferences.wordWrap} externalSyncVersion={editor.externalSyncVersion} onWordWrapToggle={toggleWordWrap} onChange={editor.setDraft} onSave={() => void editor.flush(true)} />
+                : !mountedTextDoc ? <EmptyState variant="page" icon={FileCode2} title={t('files.editor.noSelection')} description={t('files.editor.noSelectionDescription')} /> : null}
+            </div>
           </div>
         </main>
       )}

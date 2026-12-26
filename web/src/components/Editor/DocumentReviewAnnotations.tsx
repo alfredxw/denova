@@ -53,14 +53,22 @@ export function createDocumentReviewExtension(stateRef: { current: DocumentRevie
       },
       view: (view) => {
         let frame = 0
+        let hadTargets = false
         const publish = () => {
+          const hasWidgets = stateRef.current.enabled && stateRef.current.decorations.some((d) => d.showWidget)
+          if (!hasWidgets && !hadTargets) return
           if (frame) cancelAnimationFrame(frame)
-          frame = requestAnimationFrame(() => onTargetsChange(
-            Array.from(view.dom.querySelectorAll<HTMLElement>('[data-document-review-target]')).map((el) => ({ key: el.dataset.documentReviewTarget || '', element: el })).filter((t) => t.key),
-          ))
+          frame = requestAnimationFrame(() => {
+            frame = 0
+            const next = hasWidgets
+              ? Array.from(view.dom.querySelectorAll<HTMLElement>('[data-document-review-target]')).map((el) => ({ key: el.dataset.documentReviewTarget || '', element: el })).filter((t) => t.key)
+              : []
+            hadTargets = next.length > 0
+            onTargetsChange(next)
+          })
         }
         publish()
-        return { update: publish, destroy: () => { if (frame) cancelAnimationFrame(frame); onTargetsChange([]) } }
+        return { update: publish, destroy: () => { if (frame) cancelAnimationFrame(frame); hadTargets = false; onTargetsChange([]) } }
       },
     })],
   })
@@ -118,7 +126,7 @@ interface AnnotationGroup { key: string; range: EditorReviewRange; comments: Doc
 
 /** Renders durable comments into ProseMirror widget hosts without changing Markdown. */
 export const DocumentReviewAnnotations = forwardRef<DocumentReviewAnnotationsHandle, {
-  editor: Editor; target: DocumentReviewTarget; resourceLabel: string; containerRef: RefObject<HTMLDivElement | null>
+  active?: boolean; editor: Editor; target: DocumentReviewTarget; resourceLabel: string; containerRef: RefObject<HTMLDivElement | null>
   comments: DocumentReviewComment[]; decorationStateRef: { current: DocumentReviewDecorationState }
   portalTargets: DocumentReviewPortalTarget[]; anchorAdapter?: DocumentReviewAnchorAdapter; enableBlockComments?: boolean
   onPrepareSnapshot: () => Promise<DocumentReviewSnapshot>
@@ -126,7 +134,7 @@ export const DocumentReviewAnnotations = forwardRef<DocumentReviewAnnotationsHan
   onUpdate: (comment: DocumentReviewComment, body: string) => Promise<DocumentReviewComment>
   onDelete: (comment: DocumentReviewComment) => Promise<DocumentReviewComment>
 }>(function DocumentReviewAnnotations({
-  editor, target, resourceLabel, containerRef, comments, decorationStateRef, portalTargets,
+  active = true, editor, target, resourceLabel, containerRef, comments, decorationStateRef, portalTargets,
   anchorAdapter = richMarkdownReviewAdapter, enableBlockComments = true, onPrepareSnapshot, onCreate, onUpdate, onDelete,
 }, ref) {
   const { t } = useTranslation()
@@ -248,9 +256,13 @@ export const DocumentReviewAnnotations = forwardRef<DocumentReviewAnnotationsHan
   }, [editor, expandedKeys, portalTargets, revealSignal])
 
   useEffect(() => {
-    if (!enableBlockComments || draft || preparing || !containerRef.current) { setQuickAction(null); return }
-    const container = containerRef.current, clear = () => setQuickAction(null)
-    const onPointerMove = (e: PointerEvent) => {
+    if (!active || !enableBlockComments || draft || preparing || !containerRef.current) { setQuickAction(null); return }
+    const container = containerRef.current
+    let moveFrame = 0
+    let latestEvent: PointerEvent | null = null
+    const cancelMove = () => { if (moveFrame) { cancelAnimationFrame(moveFrame); moveFrame = 0 }; latestEvent = null }
+    const clear = () => { cancelMove(); setQuickAction((cur) => (cur ? null : cur)) }
+    const processPointerMove = (e: PointerEvent) => {
       const el = e.target as HTMLElement | null
       if (el?.closest('[data-document-review-quick-action]')) return
       if (!el || el.closest('.nova-review-comment-thread')) { clear(); return }
@@ -268,13 +280,23 @@ export const DocumentReviewAnnotations = forwardRef<DocumentReviewAnnotationsHan
       const top = (line.top + line.bottom) / 2 - cRect.top + container.scrollTop - 12
       setQuickAction((cur) => cur?.range.from === range.from && cur.range.to === range.to && Math.abs(cur.top - top) < 0.5 && Math.abs(cur.left - left) < 0.5 ? cur : { top, left, range })
     }
+    const onPointerMove = (e: PointerEvent) => {
+      latestEvent = e
+      if (moveFrame) return
+      moveFrame = requestAnimationFrame(() => {
+        moveFrame = 0
+        const ev = latestEvent
+        latestEvent = null
+        if (ev) processPointerMove(ev)
+      })
+    }
     const clearOutside = (e: PointerEvent) => { if (!(e.target instanceof Node) || !container.contains(e.target)) clear() }
-    container.addEventListener('pointermove', onPointerMove); container.addEventListener('pointerleave', clear); container.addEventListener('scroll', clear, { passive: true })
+    container.addEventListener('pointermove', onPointerMove, { passive: true }); container.addEventListener('pointerleave', clear); container.addEventListener('scroll', clear, { passive: true })
     document.addEventListener('pointermove', clearOutside, true)
     const ro = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(clear)
     ro?.observe(container)
-    return () => { container.removeEventListener('pointermove', onPointerMove); container.removeEventListener('pointerleave', clear); container.removeEventListener('scroll', clear); document.removeEventListener('pointermove', clearOutside, true); ro?.disconnect() }
-  }, [containerRef, draft, editor, enableBlockComments, preparing])
+    return () => { cancelMove(); container.removeEventListener('pointermove', onPointerMove); container.removeEventListener('pointerleave', clear); container.removeEventListener('scroll', clear); document.removeEventListener('pointermove', clearOutside, true); ro?.disconnect() }
+  }, [active, containerRef, draft, editor, enableBlockComments, preparing])
 
   const submitDraft = async () => {
     if (!draft?.body.trim()) return

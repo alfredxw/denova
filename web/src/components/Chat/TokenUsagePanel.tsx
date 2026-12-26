@@ -18,7 +18,8 @@ type TokenUsageRow = {
 }
 
 const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : 0)
-const fmtNum = (v: number) => (Number.isFinite(v) ? new Intl.NumberFormat().format(v) : '0')
+const defaultNumberFormatter = new Intl.NumberFormat()
+const fmtNum = (v: number) => (Number.isFinite(v) ? defaultNumberFormatter.format(v) : '0')
 const fmtPct = (v: number) => (!Number.isFinite(v) || v <= 0 ? '0%' : `${Math.round(v * 1000) / 10}%`)
 const tsVal = (v?: string) => { const t = v ? Date.parse(v) : NaN; return Number.isFinite(t) ? t : 0 }
 const uncachedTokens = (v: { prompt_tokens?: number; cached_prompt_tokens?: number; uncached_prompt_tokens?: number }) =>
@@ -31,11 +32,11 @@ export function TokenUsageDialog({ projectId, open, messages, onOpenChange }: {
 }) {
   const { t } = useTranslation()
   const trajectory = useTrajectoryNavigation()
-  const usageMessages = useMemo(() => messages
+  const usageMessages = useMemo(() => (open ? messages
     .filter((m) => (!m.role || m.role === 'token_usage') && (num(m.model_calls) > 0 || num(m.total_tokens) > 0))
-    .slice().sort((a, b) => tsVal(a.created_at) - tsVal(b.created_at)).slice(-MAX_TOKEN_USAGE_MESSAGES), [messages])
+    .slice().sort((a, b) => tsVal(a.created_at) - tsVal(b.created_at)).slice(-MAX_TOKEN_USAGE_MESSAGES) : []), [messages, open])
 
-  const usageGroups = useMemo(() => usageMessages.map((msg) => {
+  const usageGroups = useMemo(() => (open ? usageMessages.map((msg) => {
     const runID = msg.run_id || msg.id || ''
     const calls = Array.isArray(msg.usage_calls) ? msg.usage_calls.filter((c) => num(c.prompt_tokens) > 0 || num(c.completion_tokens) > 0 || num(c.total_tokens) > 0) : []
     const rows: TokenUsageRow[] = calls.length === 0
@@ -47,10 +48,11 @@ export function TokenUsageDialog({ projectId, open, messages, onOpenChange }: {
           uncachedPromptTokens: uncachedTokens(c), cacheHitRate: num(c.cache_hit_rate), completionTokens: num(c.completion_tokens), reasoningTokens: num(c.reasoning_tokens), totalTokens: num(c.total_tokens),
         }))
     return { id: runID || msg.id || msg.created_at || 'usage', message: msg, rows }
-  }), [usageMessages])
+  }) : []), [open, usageMessages])
 
   const stats = useMemo(() => {
     const acc = { count: 0, promptTokens: 0, cachedPromptTokens: 0, cacheWritePromptTokens: 0, uncachedPromptTokens: 0, completionTokens: 0, reasoningTokens: 0, totalTokens: 0, modelCalls: 0 as number | undefined, cacheHitRate: 0 }
+    if (!open) return acc
     for (const m of usageMessages) {
       acc.count += 1; acc.promptTokens += num(m.prompt_tokens); acc.cachedPromptTokens += num(m.cached_prompt_tokens)
       acc.cacheWritePromptTokens += num(m.cache_write_prompt_tokens); acc.uncachedPromptTokens += uncachedTokens(m)
@@ -59,9 +61,9 @@ export function TokenUsageDialog({ projectId, open, messages, onOpenChange }: {
     }
     acc.cacheHitRate = acc.promptTokens > 0 ? acc.cachedPromptTokens / acc.promptTokens : 0
     return acc
-  }, [usageMessages])
+  }, [open, usageMessages])
 
-  const summaryItems = [
+  const summaryItems = useMemo(() => (open ? [
     [t('chat.tokenUsage.summary.requests'), fmtNum(stats.count)],
     [t('chat.tokenUsage.cacheHit'), fmtPct(stats.cacheHitRate)],
     [t('chat.tokenUsage.totalTokens'), fmtNum(stats.totalTokens)],
@@ -72,7 +74,7 @@ export function TokenUsageDialog({ projectId, open, messages, onOpenChange }: {
     [t('chat.tokenUsage.summary.uncached'), fmtNum(stats.uncachedPromptTokens)],
     [t('chat.tokenUsage.summary.output'), fmtNum(stats.completionTokens)],
     [t('chat.tokenUsage.summary.reasoning'), fmtNum(stats.reasoningTokens)],
-  ]
+  ] : []), [open, stats, t])
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>

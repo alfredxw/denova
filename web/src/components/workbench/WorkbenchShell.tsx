@@ -27,7 +27,7 @@ import { Sidebar, SidebarContent, SidebarFooter, SidebarGroup, SidebarHeader, Si
 import { Switch } from '@/components/ui/switch'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
-import { commandPaletteShortcutLabel } from '@/features/command-palette/WorkbenchCommandPalette'
+import { commandPaletteShortcutLabel } from '@/features/command-palette/mru'
 import { MessageCenterButton } from '@/features/messages/MessageCenter'
 import { requestUpdateNotes } from '@/features/settings/update-events'
 import type { AutomationMessageNavigation } from '@/features/messages/types'

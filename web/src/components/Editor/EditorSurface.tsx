@@ -48,29 +48,28 @@ export function EditorSurface({
   const inputRef = useRef<HTMLInputElement>(null)
   const lastIntentNonceRef = useRef<number | null>(null)
 
-  const syncDecorations = useCallback((q: string, found: SearchMatch[], idx: number, select = true) => {
+  const syncDecorations = useCallback((q: string, found: SearchMatch[], idx: number, select = true, regexFlag = useRegex) => {
     if (!editor) return
     const nextIdx = found.length === 0 ? 0 : clampIndex(idx, found.length)
-    searchStateRef.current = { query: q, index: nextIdx, useRegex }
+    searchStateRef.current = { query: q, index: nextIdx, useRegex: regexFlag, matches: found }
     setMatches(found); setIndex(nextIdx)
     editor.view.dispatch(editor.state.tr.setMeta(searchPluginKey, true))
     if (select && found.length > 0) selectSearchMatch(editor, found[nextIdx])
   }, [editor, searchStateRef, useRegex])
 
-  const updateSearch = useCallback((q: string, idx = 0) => {
+  const updateSearch = useCallback((q: string, idx = 0, regexFlag = useRegex) => {
     if (!editor) return
     setQuery(q)
-    syncDecorations(q, findSearchMatches(editor, q, useRegex), idx, true)
+    syncDecorations(q, findSearchMatches(editor, q, regexFlag), idx, true, regexFlag)
   }, [editor, syncDecorations, useRegex])
 
   const closeSearch = useCallback(() => {
-    if (editor) { searchStateRef.current = { query: '', index: 0, useRegex }; editor.view.dispatch(editor.state.tr.setMeta(searchPluginKey, true)) }
+    if (editor) { searchStateRef.current = { query: '', index: 0, useRegex, matches: [] }; editor.view.dispatch(editor.state.tr.setMeta(searchPluginKey, true)) }
     onSearchOpenChange(false); setQuery(''); setIndex(0); setMatches([]); setReplaceOpen(false); setReplaceText('')
     editor?.commands.focus()
   }, [editor, onSearchOpenChange, searchStateRef, useRegex])
 
   useEffect(() => { if (searchOpen) requestAnimationFrame(() => inputRef.current?.focus()) }, [searchOpen])
-  useEffect(() => { if (searchOpen) updateSearch(query, index) }, [index, query, searchOpen, updateSearch])
 
   useEffect(() => {
     if (!active || !editor || !searchIntent?.query.trim() || lastIntentNonceRef.current === searchIntent.nonce) return
@@ -112,7 +111,11 @@ export function EditorSurface({
             />
             <span className="w-14 text-center text-[11px] text-[var(--nova-text-muted)]">{matches.length > 0 ? `${index + 1}/${matches.length}` : '0/0'}</span>
             <TooltipIconButton label={t('editor.toggleReplace')} size="icon-xs" className={replaceOpen ? activeBtnCls : iconBtnCls} onClick={() => setReplaceOpen((v) => !v)}><Replace className="h-3.5 w-3.5" /></TooltipIconButton>
-            <TooltipIconButton label={t('editor.toggleRegex')} size="icon-xs" className={useRegex ? activeBtnCls : iconBtnCls} onClick={() => setUseRegex((v) => { searchStateRef.current = { ...searchStateRef.current, useRegex: !v }; return !v })}><Regex className="h-3.5 w-3.5" /></TooltipIconButton>
+            <TooltipIconButton label={t('editor.toggleRegex')} size="icon-xs" className={useRegex ? activeBtnCls : iconBtnCls} onClick={() => {
+              const nextRegex = !useRegex
+              setUseRegex(nextRegex)
+              updateSearch(query, 0, nextRegex)
+            }}><Regex className="h-3.5 w-3.5" /></TooltipIconButton>
             <TooltipIconButton label={t('editor.searchPrev')} size="icon-xs" className={iconBtnCls} onClick={() => { if (matches.length) syncDecorations(query, matches, index - 1, true) }} disabled={matches.length === 0}><ChevronUp className="h-3.5 w-3.5" /></TooltipIconButton>
             <TooltipIconButton label={t('editor.searchNext')} size="icon-xs" className={iconBtnCls} onClick={() => { if (matches.length) syncDecorations(query, matches, index + 1, true) }} disabled={matches.length === 0}><ChevronDown className="h-3.5 w-3.5" /></TooltipIconButton>
             <TooltipIconButton label={t('editor.closeSearch')} size="icon-xs" className={iconBtnCls} onClick={closeSearch}><X className="h-3.5 w-3.5" /></TooltipIconButton>

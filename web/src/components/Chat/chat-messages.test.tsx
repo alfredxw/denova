@@ -36,7 +36,10 @@ const runItems = (messages: AgentUIMessage[], active: boolean) => buildAgentChat
 })
 const renderRows = (item: AgentChatListItem | AgentChatListItem[], active: boolean) => {
   const items = Array.isArray(item) ? item : [item]
-  return items.map((it, i) => <AgentChatListRow key={it.key} projectId="project-a" item={it} nextItem={items[i + 1]} executionTimings={new Map()} isStreaming={active} tailFollowActive={active} subAgentPresentation="card" highlightDialogue={false} />)
+  return items.map((it, i) => {
+    const nextItem = items[i + 1]
+    return <AgentChatListRow key={it.key} projectId="project-a" item={it} isLast={!nextItem} continuesTrace={Boolean(nextItem && 'processKey' in nextItem && nextItem.processKey)} isStreaming={active} tailFollowActive={active} subAgentPresentation="card" highlightDialogue={false} />
+  })
 }
 
 describe('MessageItem streaming Markdown & thinking', () => {
@@ -96,7 +99,8 @@ describe('AgentChatListRow & run presentation', () => {
     await i18next.changeLanguage('en-US')
     const view = buildAgentMessageViews([{ id: 'old-reply', kind: 'assistant', text: 'Earlier scene', metadata: { turn_id: 'old-turn', agent_kind: 'interactive_story', display_phase: 'final' } }])[0]
     const generateImage = vi.fn(), readAloud = vi.fn()
-    const drawRow = (streaming: boolean) => <AgentChatListRow item={{ kind: 'message', key: view.key, view, sourceIndex: 0 }} executionTimings={new Map()} isStreaming={streaming} tailFollowActive={false} subAgentPresentation="card" highlightDialogue={false} canMutateMessage={() => false} onEditAssistantReply={vi.fn()} onRegenerateMessage={vi.fn()} onGenerateInteractiveImage={generateImage} onReadAloud={readAloud} />
+    const rowActionsRef = { current: { canMutateMessage: () => false, onEditAssistantReply: vi.fn(), onRegenerateMessage: vi.fn(), onGenerateInteractiveImage: generateImage, onReadAloud: readAloud } }
+    const drawRow = (streaming: boolean) => <AgentChatListRow item={{ kind: 'message', key: view.key, view, sourceIndex: 0 }} isLast isStreaming={streaming} tailFollowActive={false} subAgentPresentation="card" highlightDialogue={false} actionsRef={rowActionsRef} hasEditAssistantReply hasRegenerateMessage hasGenerateInteractiveImage hasReadAloud />
     const { rerender } = render(drawRow(false))
     fireEvent.click(screen.getByRole('button', { name: 'Generate interactive image' }))
     fireEvent.click(screen.getByRole('button', { name: i18next.t('speech.read') }))
@@ -133,12 +137,13 @@ describe('AgentChatListRow & run presentation', () => {
     expect(screen.getAllByRole('button', { name: 'Copy Run ID' })).toHaveLength(1)
 
     const onCreateBranch = vi.fn()
+    const branchActionsRef = { current: { onCreateBranch } }
     const canonical = buildAgentMessageViews([{ id: 'm1', kind: 'assistant', text: 'Done', metadata: { run_id: 'r1', display_phase: 'final', canonical_message_id: 'c1' } }])[0]
     const partial = buildAgentMessageViews([{ id: 'm2', kind: 'assistant', text: 'Part', metadata: { run_id: 'r2', display_phase: 'partial' } }])[0]
-    rerender(<AgentChatListRow item={{ kind: 'message', key: canonical.key, view: canonical, sourceIndex: 0 }} executionTimings={new Map()} isStreaming={false} tailFollowActive={false} subAgentPresentation="card" highlightDialogue={false} onCreateBranch={onCreateBranch} />)
+    rerender(<AgentChatListRow item={{ kind: 'message', key: canonical.key, view: canonical, sourceIndex: 0 }} isLast isStreaming={false} tailFollowActive={false} subAgentPresentation="card" highlightDialogue={false} actionsRef={branchActionsRef} hasCreateBranch />)
     fireEvent.click(screen.getByRole('button', { name: 'Create branch from here' }))
     expect(onCreateBranch).toHaveBeenCalledWith(canonical)
-    rerender(<AgentChatListRow item={{ kind: 'message', key: partial.key, view: partial, sourceIndex: 0 }} executionTimings={new Map()} isStreaming={false} tailFollowActive={false} subAgentPresentation="card" highlightDialogue={false} onCreateBranch={onCreateBranch} />)
+    rerender(<AgentChatListRow item={{ kind: 'message', key: partial.key, view: partial, sourceIndex: 0 }} isLast isStreaming={false} tailFollowActive={false} subAgentPresentation="card" highlightDialogue={false} actionsRef={branchActionsRef} hasCreateBranch />)
     expect(screen.queryByRole('button', { name: 'Create branch from here' })).not.toBeInTheDocument()
   })
 

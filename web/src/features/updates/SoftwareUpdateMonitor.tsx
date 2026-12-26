@@ -32,8 +32,18 @@ export function SoftwareUpdateMonitor({ onCheckResult }: { onCheckResult: (resul
 
   useEffect(() => {
     const controller = new AbortController()
-    let timer: ReturnType<typeof setTimeout>
+    let timer: ReturnType<typeof setTimeout> | null = null
+    let lastPollAt = 0
+    const clearTimer = () => { if (timer !== null) { clearTimeout(timer); timer = null } }
+    const schedule = () => {
+      clearTimer()
+      if (!controller.signal.aborted && document.visibilityState === 'visible') {
+        timer = setTimeout(() => { timer = null; void poll() }, 30_000)
+      }
+    }
     const poll = async () => {
+      if (controller.signal.aborted || document.visibilityState !== 'visible') return
+      lastPollAt = Date.now()
       try {
         const status = await getUpdateStatus(AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]))
         if (!controller.signal.aborted) {
@@ -68,10 +78,16 @@ export function SoftwareUpdateMonitor({ onCheckResult }: { onCheckResult: (resul
           }
         }
       } catch (error) { if (!controller.signal.aborted) console.warn('[software-update] Update status unavailable', error) }
-      if (!controller.signal.aborted) timer = setTimeout(() => void poll(), 15_000)
+      schedule()
     }
-    void poll()
-    return () => { controller.abort(); clearTimeout(timer) }
+    const onVisibility = () => {
+      if (document.visibilityState !== 'visible') { clearTimer(); return }
+      if (Date.now() - lastPollAt >= 15_000) void poll()
+      else schedule()
+    }
+    if (document.visibilityState === 'visible') void poll()
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => { controller.abort(); clearTimer(); document.removeEventListener('visibilitychange', onVisibility) }
   }, [onCheckResult, t])
 
   return target && <UpdateNotesDialog range={target} kind={target.kind} open onOpenChange={open => { if (!open) setTarget(null) }}

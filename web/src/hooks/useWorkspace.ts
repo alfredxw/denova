@@ -15,6 +15,10 @@ const imageDoc = (projectId: string, path: string, revision = ''): ProjectFileDo
   project_id: projectId, path, revision, kind: 'image', mime_type: 'application/octet-stream', size: 0, editable: false,
 })
 
+const WAKEUP_REFRESH_COOLDOWN_MS = 10_000
+const TAB_REVALIDATE_COOLDOWN_MS = 5_000
+const SELF_SAVE_ECHO_WINDOW_MS = 1_500
+
 /** Workspace directory tree, document cache, save, and file-event synchronization hook. */
 export function useWorkspace(options: { autoRefreshEnabled?: boolean; retainedFilePaths?: readonly string[] } = {}) {
   const autoRefreshEnabled = options.autoRefreshEnabled ?? true
@@ -35,6 +39,9 @@ export function useWorkspace(options: { autoRefreshEnabled?: boolean; retainedFi
     epoch: 0, workspaceReq: 0, initialStarted: false, treeReq: 0, summaryReq: 0, booksReq: 0,
     bgSummaryRefresh: null as Promise<void> | null, bgSummaryQueued: false,
     fileVersions: new Map<string, { revision: string; projectId: string; generation: number }>(),
+    fileSyncedAt: new Map<string, number>(),
+    recentSelfSaves: new Map<string, { projectId: string; revision: string; savedAt: number }>(),
+    lastWakeupAt: 0,
     deferredDepth: 0, deferredEvents: [] as WorkspaceChangeEvent[],
     fileReadGens: new Map<string, number>(), selectReq: 0, previewVersion: 0,
   }).current
@@ -57,7 +64,7 @@ export function useWorkspace(options: { autoRefreshEnabled?: boolean; retainedFi
 
   const clearDocumentCache = useCallback((clearSnapshot: boolean, nextLoading?: boolean) => {
     r.treeReq += 1; r.summaryReq += 1; r.selectReq += 1
-    r.fileVersions.clear(); r.fileReadGens.clear()
+    r.fileVersions.clear(); r.fileReadGens.clear(); r.fileSyncedAt.clear(); r.recentSelfSaves.clear()
     r.fileDocuments = new Map(); setFileDocuments(r.fileDocuments)
     setSelectedFile(null); setFileDocumentState(null)
     if (clearSnapshot) {
@@ -197,6 +204,7 @@ export function useWorkspace(options: { autoRefreshEnabled?: boolean; retainedFi
       if (!isTarget() || data.project_id !== targetProjectId) return
       const curRev = r.fileDocuments.get(currentFile)?.revision
       if (curRev !== initialRev && data.revision !== curRev) return refreshOpenFile(targetProjectId, currentFile)
+      r.fileSyncedAt.set(currentFile, Date.now())
       publishDocument(currentFile, data); recordFileVersion(data.project_id, currentFile, data.revision || '')
     } catch (error) {
       if (!isTarget()) return
@@ -210,6 +218,9 @@ export function useWorkspace(options: { autoRefreshEnabled?: boolean; retainedFi
     let cancelled = false, inFlight: Promise<void> | null = null
     const wakeup = () => {
       if (cancelled || document.visibilityState !== 'visible' || inFlight) return
+      const now = Date.now()
+      if (now - r.lastWakeupAt < WAKEUP_REFRESH_COOLDOWN_MS) return
+      r.lastWakeupAt = now
       const pid = r.projectId
       const openFiles = pid ? [...r.fileDocuments.keys()].map((p) => refreshSelectedFile(pid, p)) : []
       inFlight = Promise.all([fetchBookSnapshot({ showLoading: false, clearOnError: false }), ...openFiles]).then(() => undefined).finally(() => { inFlight = null })
@@ -224,6 +235,7 @@ export function useWorkspace(options: { autoRefreshEnabled?: boolean; retainedFi
     try {
       const data = await readProjectFile(targetProjectId, path)
       if ((isStillValid && !isStillValid()) || r.fileReadGens.get(key) !== generation || r.projectId !== targetProjectId || data.project_id !== targetProjectId) return { status: 'unavailable' }
+      r.fileSyncedAt.set(path, Date.now())
       recordFileVersion(data.project_id, path, data.revision || '')
       return { status: 'loaded', data }
     } catch (error) {
@@ -236,7 +248,10 @@ export function useWorkspace(options: { autoRefreshEnabled?: boolean; retainedFi
   const ensureFileDocument = useCallback(async (path: string): Promise<'loaded' | 'missing' | 'unavailable'> => {
     const pid = r.projectId
     if (!pid || !path) return 'unavailable'
-    if (r.fileDocuments.get(path)?.project_id === pid) { void refreshSelectedFile(pid, path); return 'loaded' }
+    if (r.fileDocuments.get(path)?.project_id === pid) {
+      if (Date.now() - (r.fileSyncedAt.get(path) ?? 0) >= TAB_REVALIDATE_COOLDOWN_MS) void refreshSelectedFile(pid, path)
+      return 'loaded'
+    }
     if (workspaceFileKind(path) === 'image') { cacheFileDocument(imageDoc(pid, path)); return 'loaded' }
     const result = await readUncachedFile(pid, path)
     if (result.status !== 'loaded') return result.status
@@ -249,7 +264,11 @@ export function useWorkspace(options: { autoRefreshEnabled?: boolean; retainedFi
     const pid = r.projectId, reqId = ++r.selectReq
     const commit = (doc: ProjectFileDocument) => { r.selectedFile = path; setSelectedFile(path); setFileDocument(doc) }
     const cached = r.fileDocuments.get(path)
-    if (cached?.project_id === pid) { commit(cached); void refreshSelectedFile(pid, path); return 'selected' }
+    if (cached?.project_id === pid) {
+      commit(cached)
+      if (Date.now() - (r.fileSyncedAt.get(path) ?? 0) >= TAB_REVALIDATE_COOLDOWN_MS) void refreshSelectedFile(pid, path)
+      return 'selected'
+    }
     if (workspaceFileKind(path) === 'image') { commit(imageDoc(pid, path)); return 'selected' }
     if (!pid) return 'unavailable'
     const result = await readUncachedFile(pid, path, () => reqId === r.selectReq)
@@ -262,21 +281,36 @@ export function useWorkspace(options: { autoRefreshEnabled?: boolean; retainedFi
     const pid = r.projectId
     if (!r.workspace || !pid || event.project_id !== pid) return
     if (r.deferredDepth > 0) { r.deferredEvents.push(event); return }
+    const now = Date.now()
+    for (const [savedPath, entry] of r.recentSelfSaves) {
+      if (now - entry.savedAt > SELF_SAVE_ECHO_WINDOW_MS) r.recentSelfSaves.delete(savedPath)
+    }
     const changes = event.changes ?? [], refreshes: Promise<void>[] = []
-    const structureChanged = event.resync || changes.some((c) => c.type === 'added' || c.type === 'deleted')
-    const summaryChanged = event.resync || changes.some(workspaceChangeAffectsSummary)
+    const consumedSelfSaves = new Set<string>()
+    const isConsumedSelfEcho = (ch: WorkspaceFileChange) => {
+      if (event.resync || ch.type === 'added' || ch.type === 'deleted') return false
+      const entry = r.recentSelfSaves.get(ch.path)
+      if (!entry || entry.projectId !== pid || now - entry.savedAt > SELF_SAVE_ECHO_WINDOW_MS) return false
+      if (r.fileDocuments.get(ch.path)?.revision !== entry.revision) return false
+      consumedSelfSaves.add(ch.path)
+      return true
+    }
+    const externalChanges = changes.filter((ch) => !isConsumedSelfEcho(ch))
+    for (const savedPath of consumedSelfSaves) r.recentSelfSaves.delete(savedPath)
+    const structureChanged = event.resync || externalChanges.some((c) => c.type === 'added' || c.type === 'deleted')
+    const summaryChanged = event.resync || externalChanges.some(workspaceChangeAffectsSummary)
     if (structureChanged || summaryChanged) refreshes.push(fetchBookSnapshot({ showLoading: false, clearOnError: false }, structureChanged && summaryChanged ? 'all' : structureChanged ? 'tree' : 'summary'))
     for (const currentFile of r.fileDocuments.keys()) {
       let latest: 'present' | 'deleted' | null = null
-      for (let i = changes.length - 1; i >= 0; i -= 1) {
-        const ch = changes[i]
+      for (let i = externalChanges.length - 1; i >= 0; i -= 1) {
+        const ch = externalChanges[i]
         if (ch.type === 'deleted' && pathContainsFile(ch.path, currentFile)) { latest = 'deleted'; break }
         if (ch.path === currentFile && ch.type !== 'deleted') { latest = 'present'; break }
       }
       if (event.resync || latest === 'present') refreshes.push(refreshSelectedFile(pid, currentFile))
       else if (latest === 'deleted') refreshes.push(refreshSelectedFile(pid, currentFile, true))
     }
-    await Promise.all(refreshes)
+    if (refreshes.length > 0) await Promise.all(refreshes)
   }, [fetchBookSnapshot, r, refreshSelectedFile])
 
   useProjectFileEvents(projectId, refreshAfterWorkspaceFileEvent)
@@ -302,6 +336,9 @@ export function useWorkspace(options: { autoRefreshEnabled?: boolean; retainedFi
       throw error
     }
     if (result.revision && r.projectId === targetProjectId) {
+      const now = Date.now()
+      r.fileSyncedAt.set(path, now)
+      r.recentSelfSaves.set(path, { projectId: targetProjectId, revision: result.revision, savedAt: now })
       const curVer = r.fileVersions.get(path)
       if (curVer?.projectId === targetProjectId && curVer.revision === draftBaseRevision) recordFileVersion(targetProjectId, path, result.revision)
       const curDoc = r.fileDocuments.get(path)

@@ -1,11 +1,12 @@
-import { memo } from 'react'
+import { lazy, memo, Suspense, useCallback, useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 import { LoadingState } from '@/components/common/LoadingState'
 import { closeMobilePanes, showMobileWritingView } from '@/components/layout/mobile-pane-events'
 import { SearchPanel } from '@/components/Sidebar/SearchPanel'
-import { WritingProjectExplorer } from '@/features/project-explorer/WritingProjectExplorer'
 import type { WorkspaceSearchResult } from '@/lib/api'
 import { ChapterOutline, type ChapterOutlineProps, type OutlineRevealRequest } from './outline/ChapterOutline'
+
+const WritingProjectExplorer = lazy(() => import('@/features/project-explorer/WritingProjectExplorer').then((m) => ({ default: m.WritingProjectExplorer })))
 
 type RequiredOutlineKeys = 'workspace' | 'loreTabActive' | 'revealRequest' | 'onReferenceFile' | 'onRevealFile' | 'onRenameItem' | 'onDeleteItem' | 'onCreateItem' | 'onCopyItem' | 'onChangeStructure' | 'onRequestBookSettingCreate'
 
@@ -33,7 +34,12 @@ export const WritingSidebar = memo(function WritingSidebar({
   const { projectId, workspace, tree, selectedFile } = outlineProps
   const { t } = useTranslation()
   const showLoading = Boolean(workspace) && (sidebarView === 'files' ? !projectId : sidebarView === 'outline' && loading && tree.length === 0 && !summaryAvailable)
-  const closeToEditor = () => { showMobileWritingView('editor'); closeMobilePanes() }
+  const closeToEditor = useCallback(() => { showMobileWritingView('editor'); closeMobilePanes() }, [])
+  const handleSelectOutlineFile = useCallback(async (path: string) => { if ((await onSelectOutlineFile(path)) !== false) closeToEditor() }, [closeToEditor, onSelectOutlineFile])
+  const handleOpenLoreTab = useCallback(async () => { const ok = await onOpenLoreTab(); if (ok) closeToEditor(); return ok }, [closeToEditor, onOpenLoreTab])
+  const handleOpenInReference = useMemo(() => (onOpenInReference ? (path: string) => { onOpenInReference(path); closeMobilePanes() } : undefined), [onOpenInReference])
+  const handleSelectSearchResult = useCallback((r: WorkspaceSearchResult, q: string) => { onSelectSearchResult(r, q); closeToEditor() }, [closeToEditor, onSelectSearchResult])
+  const handleSelectExplorerFile = useCallback(async (path: string) => { const ok = await onSelectFile(path); if (ok !== false) closeToEditor(); return ok }, [closeToEditor, onSelectFile])
 
   return (
     <section className="nova-sidebar flex h-full flex-col border-r">
@@ -50,23 +56,25 @@ export const WritingSidebar = memo(function WritingSidebar({
         ) : sidebarView === 'outline' ? (
           <ChapterOutline
             {...outlineProps}
-            onSelectFile={async (path) => { if ((await onSelectOutlineFile(path)) !== false) closeToEditor() }}
-            onOpenLoreTab={async () => { const ok = await onOpenLoreTab(); if (ok) closeToEditor(); return ok }}
-            onOpenInReference={onOpenInReference ? (path) => { onOpenInReference(path); closeMobilePanes() } : undefined}
+            onSelectFile={handleSelectOutlineFile}
+            onOpenLoreTab={handleOpenLoreTab}
+            onOpenInReference={handleOpenInReference}
           />
         ) : sidebarView === 'search' ? (
           <div className="h-full overflow-y-auto p-2">
-            <SearchPanel projectId={projectId} initialQueryIntent={searchQueryIntent} onSelectResult={(r, q) => { onSelectSearchResult(r, q); closeToEditor() }} onBeforeReplace={onBeforeReplace} onWorkspaceChanged={onExternalContentChange} />
+            <SearchPanel projectId={projectId} initialQueryIntent={searchQueryIntent} onSelectResult={handleSelectSearchResult} onBeforeReplace={onBeforeReplace} onWorkspaceChanged={onExternalContentChange} />
           </div>
         ) : !projectId ? (
           <LoadingState label={t('router.loading')} variant="panel" className="h-full min-h-0" />
         ) : (
-          <WritingProjectExplorer
-            key={projectId} projectId={projectId} workspace={workspace} selectedPath={selectedFile} structureRefreshSignal={projectExplorerRefreshSignal}
-            onSelectFile={async (path) => { const ok = await onSelectFile(path); if (ok !== false) closeToEditor(); return ok }}
-            onReferenceFile={outlineProps.onReferenceFile} onCreateItem={outlineProps.onCreateItem} onDeleteItem={outlineProps.onDeleteItem}
-            onRenameItem={outlineProps.onRenameItem} onCopyItem={outlineProps.onCopyItem} onMoveItem={onMoveItem} onRefreshWorkspace={onRefreshWorkspace}
-          />
+          <Suspense fallback={<LoadingState label={t('router.loading')} variant="panel" className="h-full min-h-0" />}>
+            <WritingProjectExplorer
+              key={projectId} projectId={projectId} workspace={workspace} selectedPath={selectedFile} structureRefreshSignal={projectExplorerRefreshSignal}
+              onSelectFile={handleSelectExplorerFile}
+              onReferenceFile={outlineProps.onReferenceFile} onCreateItem={outlineProps.onCreateItem} onDeleteItem={outlineProps.onDeleteItem}
+              onRenameItem={outlineProps.onRenameItem} onCopyItem={outlineProps.onCopyItem} onMoveItem={onMoveItem} onRefreshWorkspace={onRefreshWorkspace}
+            />
+          </Suspense>
         )}
       </div>
     </section>

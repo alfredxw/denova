@@ -6,11 +6,11 @@ import { Decoration, DecorationSet, type EditorView } from '@tiptap/pm/view'
 import { LORE_LENS_ATTR, LORE_LENS_CLASS, type LoreEntityMatcher } from '@/features/lore/lore-entity-matcher'
 import { findDialogueHighlightRanges } from '@/lib/dialogue-highlight'
 
-export interface SearchState { query: string; index: number; useRegex: boolean }
+export interface SearchState { query: string; index: number; useRegex: boolean; matches?: SearchMatch[] }
 export interface SearchMatch { from: number; to: number }
 
-interface IncrementalState { decorations: DecorationSet; complete: boolean; signature: string }
-interface IncrementalMeta { rebuild?: boolean; completed?: { document: ProseMirrorNode; signature: string; decorations: DecorationSet } }
+interface IncrementalState { decorations: DecorationSet; complete: boolean; signature: string; dirtyRanges?: DocRange[] }
+interface IncrementalMeta { rebuild?: boolean; flushComposition?: boolean; completed?: { document: ProseMirrorNode; signature: string; decorations: DecorationSet } }
 interface DocRange { from: number; to: number }
 
 export const searchPluginKey = new PluginKey<DecorationSet>('nova-search-highlight')
@@ -28,8 +28,12 @@ export function createSearchHighlightExtension(searchStateRef: { current: Search
     addProseMirrorPlugins: () => [new Plugin<DecorationSet>({
       key: searchPluginKey,
       state: {
-        init: (_, s) => createSearchDecorations(s.doc, searchStateRef.current),
-        apply: (tr, prev, _o, next) => tr.docChanged || tr.getMeta(searchPluginKey) ? createSearchDecorations(next.doc, searchStateRef.current) : prev.map(tr.mapping, tr.doc),
+        init: (_, s) => createSearchDecorations(s.doc, searchStateRef.current, false),
+        apply: (tr, prev, _o, next) => {
+          if (tr.docChanged) return createSearchDecorations(next.doc, searchStateRef.current, false)
+          if (tr.getMeta(searchPluginKey)) return createSearchDecorations(next.doc, searchStateRef.current, true)
+          return prev.map(tr.mapping, tr.doc)
+        },
       },
       props: { decorations: (s) => searchPluginKey.getState(s) ?? DecorationSet.empty },
     })],
@@ -101,20 +105,32 @@ function createIncrementalDecorationPlugin<TSource extends { signature: string }
         if (meta?.rebuild) return src ? { decorations: DecorationSet.empty, complete: false, signature: sig } : { decorations: DecorationSet.empty, complete: true, signature: '' }
         if (!src) return prev.decorations === DecorationSet.empty && prev.complete && prev.signature === '' ? prev : { decorations: DecorationSet.empty, complete: true, signature: '' }
         if (prev.signature !== sig) return { decorations: DecorationSet.empty, complete: false, signature: sig }
+        if (meta?.flushComposition) {
+          if (prev.complete) return prev
+          if (prev.dirtyRanges && prev.dirtyRanges.length > 0) {
+            return applyRangesIncrementally(next.doc, prev.decorations, prev.dirtyRanges, src, sig, opts.collectRange)
+          }
+          return { decorations: prev.decorations, complete: false, signature: sig }
+        }
         if (!tr.docChanged) return prev
 
         const mapped = prev.decorations.map(tr.mapping, tr.doc)
-        if ((opts.deferDuringComposition && composing) || !prev.complete) return { decorations: mapped, complete: false, signature: sig }
-        const ranges = changedTextblockRanges(tr, next.doc)
-        let decorations = ranges.reduce((set, r) => set.remove(set.find(r.from, r.to)), mapped)
-        const changed = ranges.reduce((sum, r) => sum + r.to - r.from, 0)
-        if (changed >= DEFERRED_REBUILD_MIN_SIZE && changed >= next.doc.content.size / 4) return { decorations, complete: false, signature: sig }
-        for (const r of ranges) {
-          const additions: Decoration[] = []
-          opts.collectRange(next.doc, r, src, additions)
-          if (additions.length) decorations = decorations.add(next.doc, additions)
+        if (opts.deferDuringComposition && composing) {
+          if (prev.complete || prev.dirtyRanges !== undefined) {
+            const nextRanges = mergeDocRanges([
+              ...mapDocRanges(prev.dirtyRanges ?? [], tr, next.doc),
+              ...changedTextblockRanges(tr, next.doc),
+            ])
+            const dirtySize = nextRanges.reduce((sum, r) => sum + r.to - r.from, 0)
+            if (dirtySize < DEFERRED_REBUILD_MIN_SIZE || dirtySize < next.doc.content.size / 4) {
+              return { decorations: mapped, complete: false, signature: sig, dirtyRanges: nextRanges }
+            }
+          }
+          return { decorations: mapped, complete: false, signature: sig }
         }
-        return { decorations, complete: true, signature: sig }
+        if (!prev.complete) return { decorations: mapped, complete: false, signature: sig }
+        const ranges = changedTextblockRanges(tr, next.doc)
+        return applyRangesIncrementally(next.doc, mapped, ranges, src, sig, opts.collectRange)
       },
     },
     props: {
@@ -125,7 +141,9 @@ function createIncrementalDecorationPlugin<TSource extends { signature: string }
           compositionend: (view) => {
             composing = false
             const st = opts.key.getState(view.state)
-            if (st && !st.complete && opts.getSource()) view.dispatch(view.state.tr.setMeta(opts.key, { rebuild: true } satisfies IncrementalMeta).setMeta('addToHistory', false))
+            if (st && !st.complete && opts.getSource()) {
+              view.dispatch(view.state.tr.setMeta(opts.key, { flushComposition: true } satisfies IncrementalMeta).setMeta('addToHistory', false))
+            }
             return false
           },
         },
@@ -168,6 +186,46 @@ function createIncrementalDecorationPlugin<TSource extends { signature: string }
   })
 }
 
+function applyRangesIncrementally<TSource>(
+  doc: ProseMirrorNode,
+  mapped: DecorationSet,
+  ranges: DocRange[],
+  src: TSource,
+  signature: string,
+  collectRange: (doc: ProseMirrorNode, range: DocRange, source: TSource, out: Decoration[]) => void,
+): IncrementalState {
+  let decorations = ranges.reduce((set, r) => set.remove(set.find(r.from, r.to)), mapped)
+  const changed = ranges.reduce((sum, r) => sum + r.to - r.from, 0)
+  if (changed >= DEFERRED_REBUILD_MIN_SIZE && changed >= doc.content.size / 4) {
+    return { decorations, complete: false, signature }
+  }
+  for (const r of ranges) {
+    const additions: Decoration[] = []
+    collectRange(doc, r, src, additions)
+    if (additions.length) decorations = decorations.add(doc, additions)
+  }
+  return { decorations, complete: true, signature }
+}
+
+function mergeDocRanges(ranges: DocRange[]): DocRange[] {
+  const merged: DocRange[] = []
+  for (const r of ranges.filter((x) => x.to >= x.from).sort((a, b) => a.from - b.from)) {
+    const prev = merged.at(-1)
+    if (!prev || r.from > prev.to) merged.push({ ...r })
+    else prev.to = Math.max(prev.to, r.to)
+  }
+  return merged
+}
+
+function mapDocRanges(ranges: DocRange[], tr: Transaction, doc: ProseMirrorNode): DocRange[] {
+  const clamp = (p: number) => Math.max(0, Math.min(doc.content.size, p))
+  return ranges.map((r) => {
+    const a = clamp(tr.mapping.map(r.from, -1))
+    const b = clamp(tr.mapping.map(r.to, 1))
+    return { from: Math.min(a, b), to: Math.max(a, b) }
+  })
+}
+
 function changedTextblockRanges(tr: Transaction, doc: ProseMirrorNode): DocRange[] {
   const clamp = (p: number) => Math.max(0, Math.min(doc.content.size, p))
   const blockNear = (pos: number, dir: -1 | 1): DocRange | null => {
@@ -184,12 +242,7 @@ function changedTextblockRanges(tr: Transaction, doc: ProseMirrorNode): DocRange
     const a = clamp(Math.min(rem.map(nf, -1), rem.map(nt, 1))), b = clamp(Math.max(rem.map(nf, -1), rem.map(nt, 1)))
     ranges.push({ from: blockNear(a, 1)?.from ?? a, to: blockNear(b, -1)?.to ?? Math.max(a, b) })
   }))
-  const merged: DocRange[] = []
-  for (const r of ranges.filter((x) => x.to >= x.from).sort((a, b) => a.from - b.from)) {
-    const prev = merged.at(-1)
-    if (!prev || r.from > prev.to) merged.push({ ...r }); else prev.to = Math.max(prev.to, r.to)
-  }
-  return merged
+  return mergeDocRanges(ranges)
 }
 
 const compileSearchRegex = (q: string) => { try { return q.trim() ? new RegExp(q.trim(), 'gi') : null } catch { return null } }
@@ -219,8 +272,8 @@ function findSearchMatchesInDoc(doc: ProseMirrorNode, query: string, useRegex: b
   return matches
 }
 
-function createSearchDecorations(doc: ProseMirrorNode, state: SearchState) {
-  const matches = findSearchMatchesInDoc(doc, state.query, state.useRegex)
+function createSearchDecorations(doc: ProseMirrorNode, state: SearchState, reuseMatches: boolean) {
+  const matches = reuseMatches && state.matches !== undefined ? state.matches : findSearchMatchesInDoc(doc, state.query, state.useRegex)
   if (!matches.length) return DecorationSet.empty
   const cur = clampIndex(state.index, matches.length)
   return DecorationSet.create(doc, matches.map((m, i) => Decoration.inline(m.from, m.to, { class: i === cur ? 'nova-search-match nova-search-current' : 'nova-search-match' })))

@@ -43,16 +43,8 @@ const GROUP_LABEL_KEYS: Record<CommandPaletteGroupId, string> = {
   stories: 'command.group.stories', routes: 'command.group.routes', books: 'command.group.books', settings: 'command.group.settings',
 }
 
-export const isMacPlatform = () => typeof navigator !== 'undefined' && /mac|iphone|ipad|ipod/i.test(navigator.platform || navigator.userAgent)
-export const commandPaletteShortcutLabel = () => (isMacPlatform() ? '⌘K' : 'Ctrl+K')
-
-export function currentCommandTargetId(params: { mode: WorkspaceMode; settingsOpen: boolean; selectedFile: string | null; currentStoryId: string; activeLoreId?: string | null }): string | null {
-  if (params.settingsOpen) return null
-  if (params.mode === 'ide' && params.selectedFile) return `chapter:${params.selectedFile}`
-  if (params.mode === 'interactive' && params.currentStoryId) return `story:${params.currentStoryId}`
-  if (params.mode === 'lore' && params.activeLoreId) return `lore:${params.activeLoreId}`
-  return `route:${params.mode}`
-}
+import { commandPaletteShortcutLabel, currentCommandTargetId, isMacPlatform } from './mru'
+export { commandPaletteShortcutLabel, currentCommandTargetId, isMacPlatform }
 
 export interface WorkbenchCommandPaletteProps {
   open: boolean; onOpenChange: (open: boolean) => void; mode: WorkspaceMode; settingsOpen: boolean; developerMode: boolean

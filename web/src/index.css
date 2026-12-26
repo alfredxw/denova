@@ -1,9 +1,7 @@
 @import "tailwindcss";
 @import "tw-animate-css";
 @import "shadcn/tailwind.css";
-@import "@fontsource-variable/inter";
 @import "streamdown/styles.css";
-@import "katex/dist/katex.min.css";
 
 @source "../node_modules/streamdown/dist/*.js";
 @source "../node_modules/@streamdown/cjk/dist/*.js";
@@ -136,7 +134,7 @@
 
 @theme inline {
   --font-heading: var(--font-sans);
-  --font-sans: 'Inter Variable', sans-serif;
+  --font-sans: var(--nova-ui-font-family);
   --text-xs: var(--nova-ui-body-font-size); --text-xs--line-height: var(--nova-ui-body-line-height);
   --text-sm: var(--nova-ui-large-font-size); --text-sm--line-height: var(--nova-ui-large-line-height);
   --text-base: var(--nova-ui-large-font-size); --text-base--line-height: var(--nova-ui-large-line-height);
@@ -169,7 +167,7 @@
 html, body, #root {
   margin: 0; width: 100%; height: 100%; min-height: 0; overflow: hidden; overscroll-behavior: none;
   background: var(--nova-bg); color: var(--nova-text); font-family: var(--nova-ui-font-family);
-  font-feature-settings: "kern"; text-rendering: optimizeLegibility;
+  font-feature-settings: "kern"; text-rendering: auto;
   -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale;
 }
 
@@ -354,7 +352,7 @@ html[data-nova-motion="off"] .shimmer { --shimmer-image: none; --shimmer-text-fi
 
 [data-nova-panel-motion-collapsed-content] {
   width: var(--nova-inline-panel-collapsed-size, 0px); min-width: var(--nova-inline-panel-collapsed-size, 0px);
-  opacity: 0; pointer-events: none; transform: translateX(-4px); visibility: hidden; will-change: opacity, transform;
+  opacity: 0; pointer-events: none; transform: translateX(-4px); visibility: hidden;
   transition: opacity var(--nova-panel-fade-duration) ease-out, transform var(--nova-panel-motion-duration) var(--nova-panel-motion-ease), visibility 0s linear var(--nova-panel-fade-duration);
 }
 [data-nova-panel-motion-collapsed-content][data-nova-panel-side="right"] { transform: translateX(4px); }
@@ -365,7 +363,7 @@ html[data-nova-motion="off"] .shimmer { --shimmer-image: none; --shimmer-text-fi
 [data-nova-panel-motion-collapsed-content][data-state="closed"][data-nova-panel-side="right"] { transform: translateX(0); }
 
 [data-nova-panel-motion-content] {
-  opacity: 1; transform: translateX(0); visibility: visible; will-change: opacity, transform;
+  opacity: 1; transform: translateX(0); visibility: visible;
   transition: opacity var(--nova-panel-fade-duration) ease-out, transform var(--nova-panel-motion-duration) var(--nova-panel-motion-ease), visibility 0s linear 0s;
 }
 [data-nova-panel-motion-content][data-state="closed"] {
@@ -536,21 +534,24 @@ html:is([data-nova-motion="reduced"], [data-nova-motion="off"]) .nova-change-rev
 
 .nova-agent-composer {
   container-type: inline-size; display: flex; flex-direction: column; gap: 0.375rem; overflow: hidden;
-  border: 1px solid var(--nova-border); border-radius: 12px; padding: 0.5rem; backdrop-filter: blur(18px);
-  background: linear-gradient(180deg, color-mix(in srgb, var(--nova-surface-2) 88%, transparent), color-mix(in srgb, var(--nova-surface) 78%, transparent)), color-mix(in srgb, var(--nova-surface-2) 88%, transparent);
+  border: 1px solid var(--nova-border); border-radius: 12px; padding: 0.5rem;
+  background: linear-gradient(180deg, color-mix(in srgb, var(--nova-surface-2) 96%, transparent), color-mix(in srgb, var(--nova-surface) 96%, transparent));
   box-shadow: inset 0 1px 0 var(--nova-control-shadow), 0 14px 36px rgba(0, 0, 0, 0.2);
   transition: border-color var(--nova-motion-normal) var(--nova-ease), background-color var(--nova-motion-normal) var(--nova-ease), box-shadow var(--nova-motion-normal) var(--nova-ease);
 }
 .nova-agent-composer:focus-within {
   border-color: var(--nova-field-focus-border);
-  background: linear-gradient(180deg, color-mix(in srgb, var(--nova-surface-2) 76%, var(--nova-surface-3) 24%), color-mix(in srgb, var(--nova-surface) 72%, var(--nova-surface-3) 28%));
+  background: linear-gradient(180deg, color-mix(in srgb, var(--nova-surface-2) 84%, var(--nova-surface-3) 16%), color-mix(in srgb, var(--nova-surface) 84%, var(--nova-surface-3) 16%));
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.055), 0 0 0 1px rgba(163, 163, 163, 0.08), 0 18px 40px rgba(0, 0, 0, 0.24);
 }
 
-/* Frosted surfaces shared by game stage controls & compact composers. */
-:is(.nova-story-stage-controls, .nova-story-console-toggle, .nova-story-choice-panel, .nova-agent-composer.nova-story-stage-composer, .nova-agent-composer.nova-story-stage-composer:focus-within, [data-nova-mobile-shell="true"] .nova-agent-composer, [data-nova-mobile-shell="true"] .nova-agent-composer:focus-within) {
-  background: color-mix(in srgb, var(--nova-surface) 72%, transparent);
-  -webkit-backdrop-filter: blur(20px); backdrop-filter: blur(20px);
+/* Elevated surfaces for floating game stage controls and composers without per-frame backdrop blur over scrolling lists. */
+:is(.nova-story-stage-controls, .nova-story-console-toggle, .nova-story-choice-panel) {
+  background: color-mix(in srgb, var(--nova-surface) 88%, transparent);
+  -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px);
+}
+:is(.nova-agent-composer.nova-story-stage-composer, .nova-agent-composer.nova-story-stage-composer:focus-within, [data-nova-mobile-shell="true"] .nova-agent-composer, [data-nova-mobile-shell="true"] .nova-agent-composer:focus-within) {
+  background: color-mix(in srgb, var(--nova-surface) 94%, transparent);
 }
 :is(.nova-story-choice-panel, .nova-agent-composer.nova-story-stage-composer, .nova-agent-composer.nova-story-stage-composer:focus-within, [data-nova-mobile-shell="true"] .nova-agent-composer, [data-nova-mobile-shell="true"] .nova-agent-composer:focus-within) {
   border-color: var(--nova-border-soft); padding: 8px;

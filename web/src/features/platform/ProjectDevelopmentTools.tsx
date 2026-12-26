@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useTheme } from 'next-themes'
 import { useTranslation } from 'react-i18next'
@@ -20,8 +20,9 @@ import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { closeTerminalSession, terminalAttachURL, type TerminalSessionInfo } from '@/features/agent-chat/terminal/api'
 import { TerminalConnection } from '@/features/agent-chat/terminal/connection'
-import { TerminalTabView } from '@/features/agent-chat/terminal/TerminalTabView'
 import type { AgentChatTerminalTab } from '@/features/agent-chat/types'
+
+const TerminalTabView = lazy(() => import('@/features/agent-chat/terminal/TerminalTabView').then((m) => ({ default: m.TerminalTabView })))
 import { useProjectFileEditor } from '@/features/files/use-project-file-editor'
 import { APIError } from '@/lib/api-client/client'
 import { getCurrentWorkspace } from '@/lib/api-client/workspace'
@@ -288,7 +289,7 @@ function BuildTerminal({ projectId, directory, command, onClose, onOutput }: {
         <DialogHeader><DialogTitle>{t('platform.build')}</DialogTitle><DialogDescription>{t('platform.buildDescription')}</DialogDescription></DialogHeader>
         <pre className="overflow-auto whitespace-pre-wrap break-words text-xs">{recipe?.display || `${directory}\n${command.command} ${(command.args ?? []).join(' ')}`}</pre>
         <Button disabled={!ready || !recipe} onClick={() => { if (recipe) input.current?.send(recipe.input) }}>{t('platform.runBuild')}</Button>
-        <div className="min-h-0 flex-1"><TerminalTabView tab={tab} active onSessionEstablished={establish} onTitleChange={() => {}} onStatusChange={() => {}} /></div>
+        <div className="min-h-0 flex-1"><Suspense fallback={null}><TerminalTabView tab={tab} active onSessionEstablished={establish} onTitleChange={() => {}} onStatusChange={() => {}} /></Suspense></div>
       </DialogContent>
     </Dialog>
   )

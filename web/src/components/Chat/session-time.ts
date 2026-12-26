@@ -28,15 +28,22 @@ export function formatCompactSessionTime(
   }).format(date)
 }
 
-/** Keeps visible relative times current without coupling them to session refresh requests. */
+/** Keeps visible relative times current without re-rendering every second while hidden or idle. */
 export function useSessionTimeNow(active = true): number {
   const [now, setNow] = useState(Date.now)
 
   useEffect(() => {
     if (!active) return
-    setNow(Date.now())
-    const interval = window.setInterval(() => setNow(Date.now()), SECOND_MS)
-    return () => window.clearInterval(interval)
+    const tick = () => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') setNow(Date.now())
+    }
+    tick()
+    const interval = window.setInterval(tick, 15 * SECOND_MS)
+    document.addEventListener('visibilitychange', tick)
+    return () => {
+      window.clearInterval(interval)
+      document.removeEventListener('visibilitychange', tick)
+    }
   }, [active])
 
   return now

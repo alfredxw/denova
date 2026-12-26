@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState, type CSSProperties } from 'r
 import { Check, ChevronRight, Compass, Loader2, X } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { Button } from '@/components/ui/button'
+import { useConversationState } from '@/features/agent-chat/conversation-state-store'
 import { fetchSettings } from '@/features/settings/api'
 import { hasUsableLanguageModel } from '@/features/settings/model-profiles'
 import { GLOBAL_SETTINGS_TARGET, subscribeSettingsTarget } from '@/features/settings/query'
@@ -17,7 +18,8 @@ interface OnboardingGuideProps {
   /** Startup data must settle before an empty workspace can trigger onboarding. */
   workspaceReady: boolean; mode: WorkspaceMode; rightPanel: RightPanel; settingsOpen: boolean
   workspace: string; booksCount: number; currentBookName: string
-  messages: AgentUIMessage[]; isStreaming: boolean
+  conversationKey?: string
+  messages?: AgentUIMessage[]; isStreaming?: boolean
   onNavigate: (target: OnboardingNavigationTarget, prompt?: string) => void
 }
 interface StoredState { version: 1; skipped?: boolean; completed?: boolean }
@@ -55,11 +57,14 @@ function anchoredCardStyle(rect: AnchorRect | null): CSSProperties | undefined {
   return { top: below + 190 < window.innerHeight ? below : Math.max(12, rect.top - 204), left, width }
 }
 
-export function OnboardingGuide({ mode, rightPanel, settingsOpen, workspace, workspaceReady, booksCount, currentBookName, messages, isStreaming, onNavigate }: OnboardingGuideProps) {
+export function OnboardingGuide({ mode, rightPanel, settingsOpen, workspace, workspaceReady, booksCount, currentBookName, conversationKey, messages, isStreaming, onNavigate }: OnboardingGuideProps) {
   const { t } = useTranslation()
   const [stored, setStored] = useState<StoredState>(readStored), [open, setOpen] = useState(false), [loadingSettings, setLoadingSettings] = useState(true), [modelReady, setModelReady] = useState(false)
   const [phase, setPhase] = useState<'core' | 'tour'>('core'), [coreStep, setCoreStep] = useState<CoreStepId>('model'), [tourIndex, setTourIndex] = useState(0), [anchorRect, setAnchorRect] = useState<AnchorRect | null>(null)
-  const completedAgentTurn = useMemo(() => hasCompletedAgentTurn(messages, isStreaming), [isStreaming, messages])
+  const subscribed = useConversationState(conversationKey ?? '', Boolean(conversationKey && open && phase === 'core'))
+  const effectiveMessages = messages ?? subscribed.messages
+  const effectiveStreaming = isStreaming ?? subscribed.isStreaming
+  const completedAgentTurn = useMemo(() => (open && phase === 'core' ? hasCompletedAgentTurn(effectiveMessages, effectiveStreaming) : false), [effectiveMessages, effectiveStreaming, open, phase])
 
   const persist = (patch: Partial<StoredState>, nextOpen: boolean) => {
     const next: StoredState = { version: 1, ...patch }
