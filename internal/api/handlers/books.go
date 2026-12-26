@@ -59,9 +59,22 @@ func (h *Handlers) registerBooksRoutes(api, projects *route.RouterGroup) {
 	b.GET("/cover", func(_ context.Context, c *app.RequestContext) {
 		if p := string(c.Query("path")); p == "" {
 			writeErrorKey(c, 400, "api.common.pathRequired")
-		} else if data, ct, err := ba.ReadCover(p); err != nil {
+		} else if data, ct, etag, err := ba.ReadCoverConditional(p, string(c.Request.Header.Peek("If-None-Match"))); err != nil {
 			writeError(c, choose(os.IsNotExist(err), 404, 400), err.Error())
 		} else {
+			if strings.TrimSpace(string(c.Query("v"))) != "" {
+				c.Response.Header.Set("Cache-Control", "private, max-age=31536000, immutable")
+			} else {
+				c.Response.Header.Set("Cache-Control", "private, no-cache")
+			}
+			if etag != "" {
+				c.Response.Header.Set("ETag", etag)
+			}
+			c.Response.Header.Set("X-Content-Type-Options", "nosniff")
+			if data == nil {
+				c.SetStatusCode(304)
+				return
+			}
 			c.Data(200, ct, data)
 		}
 	})

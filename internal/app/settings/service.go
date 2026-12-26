@@ -28,6 +28,7 @@ func (target Target) ProjectID() string { return target.projectID }
 
 type Runtime struct {
 	Config                                  config.Config
+	Layered                                 *config.LayeredSettings
 	ProjectID, Workspace, ProjectConfigPath string
 	BookState                               *book.State
 }
@@ -46,9 +47,14 @@ func (s *Service) Snapshot(target Target) (config.LayeredSettings, error) {
 	if err != nil {
 		return config.LayeredSettings{}, err
 	}
-	layered, err := config.LoadLayeredWithStartupConfigAt(rt.Config.DataDir(), rt.Workspace, rt.ProjectConfigPath)
-	if err != nil {
-		return config.LayeredSettings{}, err
+	var layered config.LayeredSettings
+	if rt.Layered != nil {
+		layered = *rt.Layered
+	} else {
+		layered, err = config.LoadLayeredWithStartupConfigAt(rt.Config.DataDir(), rt.Workspace, rt.ProjectConfigPath)
+		if err != nil {
+			return config.LayeredSettings{}, err
+		}
 	}
 	if rt.Config.RuntimeWebPort > 0 {
 		lanURL, err := url.Parse(layered.Access.LANURL)

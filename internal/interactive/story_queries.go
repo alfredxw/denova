@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"sort"
@@ -512,6 +513,20 @@ func (s *Store) AppendTokenUsageEvent(storyID string, ev TokenUsageEvent) error 
 	if ev = sanitizeTokenUsageEvent(ev); ev.TotalTokens == 0 && ev.PromptTokens == 0 && ev.CompletionTokens == 0 && len(ev.UsageCalls) == 0 {
 		return nil
 	}
+	usagePath := s.usagePath(storyID)
+	if info, statErr := os.Stat(usagePath); (statErr == nil && info.Size() < 48*1024) || os.IsNotExist(statErr) {
+		if encoded, err := json.Marshal(ev); err == nil {
+			if err := os.MkdirAll(filepath.Dir(usagePath), 0o755); err == nil {
+				if f, err := os.OpenFile(usagePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); err == nil {
+					_, wErr := f.Write(append(encoded, '\n'))
+					cErr := f.Close()
+					if wErr == nil && cErr == nil {
+						return nil
+					}
+				}
+			}
+		}
+	}
 	events, err := s.readAllTokenUsageEventsLocked(storyID)
 	if err != nil {
 		return err
@@ -521,7 +536,7 @@ func (s *Store) AppendTokenUsageEvent(storyID string, ev TokenUsageEvent) error 
 	for i, item := range events {
 		lines[i] = item
 	}
-	return writeJSONL(s.usagePath(storyID), lines)
+	return writeJSONL(usagePath, lines)
 }
 
 func (s *Store) readTokenUsageEventsLocked(storyID, branchID string) ([]TokenUsageEvent, error) {
@@ -535,7 +550,7 @@ func (s *Store) readTokenUsageEventsLocked(storyID, branchID string) ([]TokenUsa
 			res = append(res, ev)
 		}
 	}
-	return res, nil
+	return trimTokenUsageEvents(res), nil
 }
 
 func (s *Store) readAllTokenUsageEventsLocked(storyID string) ([]TokenUsageEvent, error) {

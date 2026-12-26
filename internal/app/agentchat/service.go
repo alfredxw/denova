@@ -370,6 +370,7 @@ func (s *Service) projectRuntime(ctx context.Context, projectID string) (*projec
 	s.mu.Unlock()
 	if evicted != nil {
 		s.dropProjectSessionStore(evictedID, evicted.store)
+		evicted.close()
 	}
 	return project, nil
 }
@@ -390,16 +391,30 @@ func oldestEvictableKey[V any](m map[string]V, skip func(string, V) bool, used f
 func (s *Service) projectSessionStore(projectID, dir string, pin bool) (*session.Store, error) {
 	projectID, dir = strings.TrimSpace(projectID), filepath.Clean(dir)
 	s.storeMu.Lock()
-	defer s.storeMu.Unlock()
 	if cached := s.stores[projectID]; cached.store != nil && cached.dir == dir {
 		s.storeSequence++
 		cached.used, cached.pinned = s.storeSequence, cached.pinned || pin
 		s.stores[projectID] = cached
+		s.storeMu.Unlock()
 		return cached.store, nil
 	}
+	s.storeMu.Unlock()
 	store, err := session.NewStore(dir)
 	if err != nil {
 		return nil, err
+	}
+	var evictedStores []*session.Store
+	s.storeMu.Lock()
+	if cached := s.stores[projectID]; cached.store != nil && cached.dir == dir {
+		s.storeSequence++
+		cached.used, cached.pinned = s.storeSequence, cached.pinned || pin
+		s.stores[projectID] = cached
+		s.storeMu.Unlock()
+		_ = store.Close()
+		return cached.store, nil
+	}
+	if prev := s.stores[projectID]; prev.store != nil {
+		evictedStores = append(evictedStores, prev.store)
 	}
 	s.storeSequence++
 	s.stores[projectID] = cachedProjectSessionStore{dir, store, s.storeSequence, pin}
@@ -408,7 +423,14 @@ func (s *Service) projectSessionStore(projectID, dir string, pin bool) (*session
 		if victim == "" {
 			break
 		}
+		if v := s.stores[victim].store; v != nil {
+			evictedStores = append(evictedStores, v)
+		}
 		delete(s.stores, victim)
+	}
+	s.storeMu.Unlock()
+	for _, stale := range evictedStores {
+		_ = stale.Close()
 	}
 	return store, nil
 }

@@ -323,8 +323,13 @@ func (h *Handlers) handleAttachmentImage(ctx context.Context, c *app.RequestCont
 		writeErrorKey(c, status, "api.attachments.previewUnavailable")
 		return
 	}
+	etag := `"` + image.SHA256 + `"`
 	c.Response.Header.Set("Cache-Control", "private, max-age=31536000, immutable")
-	c.Response.Header.Set("ETag", `"`+image.SHA256+`"`)
+	c.Response.Header.Set("ETag", etag)
 	c.Response.Header.Set("X-Content-Type-Options", "nosniff")
+	if strings.TrimSpace(string(c.Request.Header.Peek("If-None-Match"))) == etag {
+		c.SetStatusCode(304)
+		return
+	}
 	c.Data(200, image.MediaType, image.Data)
 }

@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"denova/internal/revisionfile"
@@ -107,6 +108,25 @@ func (l *Library[T]) List() ([]T, error) {
 	return items, nil
 }
 
+type cachedModuleFile struct {
+	size        int64
+	modTimeNano int64
+	revision    string
+	raw         []byte
+	keptBuiltin bool
+}
+
+var moduleFileCache struct {
+	mu      sync.RWMutex
+	entries map[string]cachedModuleFile
+}
+
+func invalidateModuleFileCache(path string) {
+	moduleFileCache.mu.Lock()
+	delete(moduleFileCache.entries, filepath.Clean(path))
+	moduleFileCache.mu.Unlock()
+}
+
 func (l *Library[T]) Get(id string) (T, error) {
 	var zero T
 	if id = l.normalizeID(id); id == "" {
@@ -116,6 +136,21 @@ func (l *Library[T]) Get(id string) (T, error) {
 		return zero, err
 	}
 	builtins, _ := l.builtinIndex()
+	path := l.pathFor(id)
+	cleanPath := filepath.Clean(path)
+	if info, statErr := os.Stat(path); statErr == nil && !info.IsDir() {
+		moduleFileCache.mu.RLock()
+		cached, ok := moduleFileCache.entries[cleanPath]
+		moduleFileCache.mu.RUnlock()
+		if ok && cached.size == info.Size() && cached.modTimeNano == info.ModTime().UnixNano() {
+			_, isBuiltin := builtins[id]
+			if !isBuiltin || cached.keptBuiltin {
+				if item, decErr := l.decode(cached.raw); decErr == nil {
+					return l.applyOwnership(withPathRev(item, path, cached.revision), builtins), nil
+				}
+			}
+		}
+	}
 	if builtin, ok := builtins[id]; ok {
 		if err := os.MkdirAll(l.spec.Dir, 0o755); err != nil {
 			return zero, err
@@ -126,7 +161,7 @@ func (l *Library[T]) Get(id string) (T, error) {
 		}
 		return l.applyOwnership(cur, builtins), nil
 	}
-	item, err := l.readFile(l.pathFor(id))
+	item, err := l.readFile(path)
 	if err != nil {
 		return zero, err
 	}
@@ -217,6 +252,7 @@ func (l *Library[T]) Update(id string, item T, baseRevision string) (T, error) {
 		}
 		return zero, err
 	}
+	invalidateModuleFileCache(path)
 	return l.applyOwnership(withPathRev(doc.Value, path, doc.Revision), builtins), nil
 }
 
@@ -224,6 +260,7 @@ func (l *Library[T]) Delete(id string) error {
 	if id = l.normalizeID(id); l.spec.ValidateID(id) != nil {
 		return l.spec.ValidateID(id)
 	}
+	defer invalidateModuleFileCache(l.pathFor(id))
 	builtins, _ := l.builtinIndex()
 	if builtin, ok := builtins[id]; ok {
 		if err := os.MkdirAll(l.spec.Dir, 0o755); err != nil {
@@ -266,10 +303,24 @@ func (l *Library[T]) ensureOneBuiltin(id string, builtin T) (T, error) {
 		if cur, err := l.decode(snap.Content); err == nil {
 			cur = withPathRev(cur, path, snap.Revision)
 			if l.spec.KeepBuiltin(cur, builtin, hdr.Version, func() bool { return l.DiffersFromBuiltin(cur, builtin) }) {
+				if info, statErr := os.Stat(path); statErr == nil && !info.IsDir() {
+					moduleFileCache.mu.Lock()
+					if moduleFileCache.entries == nil {
+						moduleFileCache.entries = make(map[string]cachedModuleFile, 32)
+					} else if len(moduleFileCache.entries) >= 256 {
+						clear(moduleFileCache.entries)
+					}
+					moduleFileCache.entries[filepath.Clean(path)] = cachedModuleFile{
+						size: info.Size(), modTimeNano: info.ModTime().UnixNano(),
+						revision: snap.Revision, raw: append([]byte(nil), snap.Content...), keptBuiltin: true,
+					}
+					moduleFileCache.mu.Unlock()
+				}
 				return cur, nil
 			}
 		}
 	}
+	invalidateModuleFileCache(path)
 	doc, err := l.fileStore(path).Replace(context.Background(), builtin)
 	if err != nil {
 		var zero T

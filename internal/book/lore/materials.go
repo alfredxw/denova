@@ -124,7 +124,22 @@ func legacyMaterial(item Item) Material {
 	return Material{Asset: a, Name: a.OriginalName, Description: item.Image.AltText}
 }
 
+func assetIndex(assets []Asset) map[string]Asset {
+	byID := make(map[string]Asset, len(assets))
+	for _, a := range assets {
+		byID[a.ID] = a
+	}
+	return byID
+}
+
 func resolveItem(item Item, assets []Asset) Item {
+	if item.Materials == nil {
+		return resolveItemWithIndex(item, nil)
+	}
+	return resolveItemWithIndex(item, assetIndex(assets))
+}
+
+func resolveItemWithIndex(item Item, byID map[string]Asset) Item {
 	item.ResolvedMaterials = []Material{}
 	if item.Materials == nil {
 		if item.Image != nil {
@@ -133,10 +148,6 @@ func resolveItem(item Item, assets []Asset) Item {
 		return item
 	}
 	item.Image = nil
-	byID := make(map[string]Asset, len(assets))
-	for _, a := range assets {
-		byID[a.ID] = a
-	}
 	for _, entry := range item.Materials.Entries {
 		a := byID[entry.AssetID]
 		name := firstNonEmpty(entry.Name, a.OriginalName)

@@ -42,8 +42,15 @@ var (
 		"node_modules": true, "dist": true, "build": true, "target": true,
 		".venv": true, "__pycache__": true, ".next": true, ".nuxt": true, ".svelte-kit": true,
 	}
-	journalLeaseName = regexp.MustCompile(`\.jsonl\.(?:domain|mutation|agent-[0-9a-f]{32})\.lock$`)
-	excludedSubdirs  = []string{"runs", "changes", "reviews", "interactive"}
+	journalLeaseName          = regexp.MustCompile(`\.jsonl\.(?:domain|mutation|agent-[0-9a-f]{32})\.lock$`)
+	excludedSubdirs           = []string{"runs", "changes", "reviews", "interactive"}
+	protectedExcludedDirsList = func() []string {
+		out := make([]string, 0, len(excludedSubdirs)*2)
+		for _, sub := range excludedSubdirs {
+			out = append(out, workspacelayout.CurrentRel(sub), workspacelayout.LegacyRel(sub))
+		}
+		return out
+	}()
 )
 
 type detachedStorage struct{ gitstorage.Storer }
@@ -79,12 +86,22 @@ func (s *Service) openRepo(create bool) (*git.Repository, error) {
 		return nil, fmt.Errorf("version workspace and repository are required")
 	}
 	if _, err := os.Stat(s.repository); err == nil {
-		return git.Open(detachedRepositoryStorage(s.repository), osfs.New(s.workspace))
+		if s.cachedRepo != nil {
+			return s.cachedRepo, nil
+		}
+		repo, err := git.Open(detachedRepositoryStorage(s.repository), osfs.New(s.workspace))
+		if err == nil {
+			s.cachedRepo = repo
+		}
+		return repo, err
 	} else if !errors.Is(err, os.ErrNotExist) {
+		s.cachedRepo = nil
 		return nil, err
 	} else if !create {
+		s.cachedRepo = nil
 		return nil, nil
 	}
+	s.cachedRepo = nil
 	if err := os.MkdirAll(filepath.Dir(s.repository), 0o700); err != nil {
 		return nil, err
 	}
@@ -103,12 +120,17 @@ func (s *Service) openRepo(create bool) (*git.Repository, error) {
 	}
 	if err := os.Rename(temp, s.repository); err != nil {
 		if existing, openErr := git.Open(detachedRepositoryStorage(s.repository), osfs.New(s.workspace)); openErr == nil {
+			s.cachedRepo = existing
 			return existing, nil
 		}
 		return nil, err
 	}
 	removeTemp = false
-	return git.Open(detachedRepositoryStorage(s.repository), osfs.New(s.workspace))
+	repo, err := git.Open(detachedRepositoryStorage(s.repository), osfs.New(s.workspace))
+	if err == nil {
+		s.cachedRepo = repo
+	}
+	return repo, err
 }
 
 func (s *Service) commitWorkspaceSnapshot(repo *git.Repository, snapshot workspaceSnapshot, message, source string, metadata versionCommitMetadata, now time.Time) (plumbing.Hash, error) {
@@ -242,8 +264,21 @@ func readCommitFileFromRepo(repo *git.Repository, id, rel string) ([]byte, error
 
 // --- Workspace scanning, stat cache, and path safety ---
 
+func workspaceSnapshotMatchesBaseline(snapshot workspaceSnapshot, baseline map[string]versionFileData) bool {
+	if len(snapshot.byPath) != len(baseline) {
+		return false
+	}
+	for path, cur := range snapshot.byPath {
+		old, ok := baseline[path]
+		if !ok || old.Hash != cur.Hash || old.Mode != cur.Mode {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Service) scanWorkspace(ctx context.Context, store gitstorer.EncodedObjectStorer) (workspaceSnapshot, error) {
-	cache := loadStatCache(s.repository)
+	cache := s.loadStatCacheLocked()
 	files, byPath, seen := []versionFileData{}, map[string]versionFileData{}, map[string]bool{}
 	var totalBytes int64
 	err := walkVersionFiles(ctx, s.workspace, s.nestedExcludedRel(), func(p, rel string, info os.FileInfo, mode filemode.FileMode) error {
@@ -271,13 +306,13 @@ func (s *Service) scanWorkspace(ctx context.Context, store gitstorer.EncodedObje
 		return workspaceSnapshot{}, err
 	}
 	cache.pruneMissing(seen)
-	cache.save()
+	s.saveStatCacheLocked(cache)
 	slices.SortStableFunc(files, func(a, b versionFileData) int { return strings.Compare(a.Path, b.Path) })
 	return workspaceSnapshot{files: files, byPath: byPath, totalBytes: totalBytes}, nil
 }
 
 func (s *Service) statusChanges(ctx context.Context, baseline map[string]versionFileData) ([]VersionChange, error) {
-	cache := loadStatCache(s.repository)
+	cache := s.loadStatCacheLocked()
 	current, seen, buf := make(map[string]versionFileData), make(map[string]bool), make([]byte, 64*1024)
 	err := walkVersionFiles(ctx, s.workspace, s.nestedExcludedRel(), func(p, rel string, info os.FileInfo, mode filemode.FileMode) error {
 		seen[rel] = true
@@ -309,7 +344,7 @@ func (s *Service) statusChanges(ctx context.Context, baseline map[string]version
 		return nil, err
 	}
 	cache.pruneMissing(seen)
-	cache.save()
+	s.saveStatCacheLocked(cache)
 	return diffFileStates(baseline, current), nil
 }
 
@@ -469,11 +504,7 @@ func isManagedMetadataPath(rel string) bool {
 }
 
 func versionProtectedExcludedDirs() []string {
-	out := make([]string, 0, len(excludedSubdirs)*2)
-	for _, sub := range excludedSubdirs {
-		out = append(out, workspacelayout.CurrentRel(sub), workspacelayout.LegacyRel(sub))
-	}
-	return out
+	return protectedExcludedDirsList
 }
 
 func isVersionExcludedRelPath(relPath string) bool {
@@ -549,6 +580,38 @@ type statCache struct {
 	path    string
 	entries map[string]statCacheEntry
 	dirty   bool
+}
+
+func (s *Service) loadStatCacheLocked() *statCache {
+	if s.cachedStat != nil && s.cachedStat.path != "" {
+		if info, err := os.Stat(s.cachedStat.path); err == nil && !info.IsDir() &&
+			info.Size() == s.cachedStatSize && info.ModTime().UnixNano() == s.cachedStatModTimeNano {
+			return s.cachedStat
+		}
+	}
+	c := loadStatCache(s.repository)
+	s.cachedStat = c
+	if c.path != "" {
+		if info, err := os.Stat(c.path); err == nil && !info.IsDir() {
+			s.cachedStatSize, s.cachedStatModTimeNano = info.Size(), info.ModTime().UnixNano()
+		} else {
+			s.cachedStatSize, s.cachedStatModTimeNano = 0, 0
+		}
+	}
+	return c
+}
+
+func (s *Service) saveStatCacheLocked(c *statCache) {
+	if c == nil {
+		return
+	}
+	wasDirty := c.dirty
+	c.save()
+	if wasDirty && !c.dirty && c.path != "" {
+		if info, err := os.Stat(c.path); err == nil && !info.IsDir() {
+			s.cachedStatSize, s.cachedStatModTimeNano = info.Size(), info.ModTime().UnixNano()
+		}
+	}
 }
 
 func loadStatCache(repository string) *statCache {

@@ -38,8 +38,7 @@ func (h *Handlers) registerWorkspaceRoutes(api, projects *route.RouterGroup, loc
 		}
 	})
 	api.GET("/workspace/current", func(_ context.Context, c *app.RequestContext) {
-		hasState, _ := h.app.Status()
-		c.JSON(200, map[string]any{"workspace": h.app.Workspace(), "project_id": h.app.ProjectID(), "has_state": hasState})
+		c.JSON(200, map[string]any{"workspace": h.app.Workspace(), "project_id": h.app.ProjectID(), "has_state": h.app.HasState()})
 	})
 	api.POST("/host/dialogs/directory", local, func(ctx context.Context, c *app.RequestContext) {
 		if req, ok := bindJSON[struct {
@@ -262,7 +261,12 @@ func (h *Handlers) handleProjectFileRead(ctx context.Context, c *app.RequestCont
 
 func (h *Handlers) handleProjectFileAsset(ctx context.Context, c *app.RequestContext, scope projectdomain.Layout) {
 	if p, ok := requireQuery(c, "path", "api.workspace.pathMissing"); ok {
-		data, ct, err := h.app.ProjectFiles().ReadAsset(ctx, scope.ProjectID, p)
+		res, err := h.app.ProjectFiles().ReadAssetConditional(
+			ctx, scope.ProjectID, p,
+			string(c.Request.Header.Peek("If-None-Match")),
+			c.Request.Header.Peek("Range"),
+			app.ParseByteRange,
+		)
 		if err != nil {
 			writeProjectFilesError(c, err, "api.projectFiles.readFailed")
 			return
@@ -270,17 +274,24 @@ func (h *Handlers) handleProjectFileAsset(ctx context.Context, c *app.RequestCon
 		c.Response.Header.Set("Cache-Control", "no-cache")
 		c.Response.Header.Set("X-Content-Type-Options", "nosniff")
 		c.Response.Header.Set("Accept-Ranges", "bytes")
-		if requested := c.Request.Header.Peek("Range"); len(requested) > 0 {
-			if start, end, err := app.ParseByteRange(requested, len(data)); err != nil {
-				c.Response.Header.Set("Content-Range", fmt.Sprintf("bytes */%d", len(data)))
-				c.SetStatusCode(416)
-			} else {
-				c.Response.Header.SetContentRange(start, end, len(data))
-				c.Data(206, ct, data[start:end+1])
-			}
+		if res.ETag != "" {
+			c.Response.Header.Set("ETag", res.ETag)
+		}
+		if res.NotModified {
+			c.SetStatusCode(304)
 			return
 		}
-		c.Data(200, ct, data)
+		if res.InvalidRange {
+			c.Response.Header.Set("Content-Range", fmt.Sprintf("bytes */%d", res.TotalSize))
+			c.SetStatusCode(416)
+			return
+		}
+		if res.Partial {
+			c.Response.Header.SetContentRange(res.RangeStart, res.RangeEnd, res.TotalSize)
+			c.Data(206, res.ContentType, res.Data)
+			return
+		}
+		c.Data(200, res.ContentType, res.Data)
 	}
 }
 

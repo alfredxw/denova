@@ -697,6 +697,33 @@ func (s *Store) ReadCanonicalWindow(ctx context.Context, storyID string, snapsho
 		return nil, fmt.Errorf("%w: aligned Game message count changed (%d != %d)", agentcanonical.ErrInvalidCanonicalMessages, actual, count)
 	}
 	loaded, stats := map[string]StoryModelTurn{}, StoryJournalReplayStats{}
+	// Collect all needed turn IDs up front and batch their journal reads into
+	// merged ReadRange spans so restoring an N-turn story avoids N separate
+	// flocks, file opens, and sparse-anchor scans.
+	neededTurnIDs := make([]string, 0, len(blocks))
+	neededSeen := make(map[string]bool, len(blocks))
+	{
+		ord := 0
+		for _, blk := range blocks {
+			end := ord + blk.count
+			sel := archive == nil || ord < archive.From || end > archive.To
+			if !sel {
+				idx := sort.SearchInts(archive.Retained, ord)
+				sel = idx < len(archive.Retained) && archive.Retained[idx] < end
+			}
+			if sel && blk.turnID != "" && !neededSeen[blk.turnID] {
+				neededSeen[blk.turnID] = true
+				neededTurnIDs = append(neededTurnIDs, blk.turnID)
+			}
+			ord = end
+		}
+	}
+	if len(neededTurnIDs) > 0 {
+		loaded, err = readIndexedModelTurnsBatch(ctx, handle, neededTurnIDs, snapshot.BranchID, branch.TailCursor, &stats)
+		if err != nil {
+			return nil, err
+		}
+	}
 	var result []*agentschema.Message
 	ordinal := 0
 	for _, blk := range blocks {
@@ -736,6 +763,118 @@ func (s *Store) ReadCanonicalWindow(ctx context.Context, storyID string, snapsho
 	}
 	s.rememberStoryReplayStats(storyID, stats)
 	return result, nil
+}
+
+func readIndexedModelTurnsBatch(ctx context.Context, handle *storyJournalHandle, ids []string, branchID string, through conversationjournal.Cursor, stats *StoryJournalReplayStats) (map[string]StoryModelTurn, error) {
+	idSet := make(map[string]bool, len(ids))
+	allCursors := make([]conversationjournal.Cursor, 0, len(ids)*2)
+	for _, id := range ids {
+		idSet[id] = true
+		node := handle.projection.ModelNodes[id]
+		if node.Cursor > 0 && node.Cursor <= through {
+			allCursors = append(allCursors, node.Cursor)
+		}
+		for _, c := range node.Continuations {
+			if c > 0 && c <= through {
+				allCursors = append(allCursors, c)
+			}
+		}
+		if c := node.Narratives[branchID]; c > 0 && c <= through {
+			allCursors = append(allCursors, c)
+		}
+	}
+	slices.Sort(allCursors)
+	allCursors = slices.Compact(allCursors)
+
+	// Merge nearby cursors (gap <= 32) into contiguous ReadRange spans.
+	type cursorSpan struct{ first, last conversationjournal.Cursor }
+	var spans []cursorSpan
+	for _, c := range allCursors {
+		if len(spans) > 0 && c-spans[len(spans)-1].last <= 32 {
+			spans[len(spans)-1].last = c
+		} else {
+			spans = append(spans, cursorSpan{first: c, last: c})
+		}
+	}
+	cursorSet := make(map[conversationjournal.Cursor]bool, len(allCursors))
+	for _, c := range allCursors {
+		cursorSet[c] = true
+	}
+
+	linesByID := make(map[string][]StoryEventRecord, len(ids))
+	for _, span := range spans {
+		recs, err := handle.journal.ReadRange(ctx, conversationjournal.Range{After: span.first - 1, Through: span.last})
+		if err != nil {
+			return nil, err
+		}
+		stats.BytesRead += handle.journal.ReplayStats().LastRangeBytesRead
+		stats.RecordsRead += int64(len(recs))
+		located, err := decodeLocatedStoryRecords(recs)
+		if err != nil {
+			return nil, err
+		}
+		for _, item := range located {
+			if !cursorSet[item.cursor] {
+				continue
+			}
+			rec := item.record
+			if idSet[rec.Envelope.ID] {
+				linesByID[rec.Envelope.ID] = append(linesByID[rec.Envelope.ID], rec)
+			}
+			if rec.Envelope.BranchID == branchID && rec.Envelope.Type == StoryEventTypeTurnNarrativeRevised {
+				if targetID := storyRevisionTurnID(rec); idSet[targetID] && targetID != rec.Envelope.ID {
+					linesByID[targetID] = append(linesByID[targetID], rec)
+				}
+			}
+			if rec.Envelope.Type == StoryEventTypeModelContextProviderContinuation {
+				ev, err := decodeRaw[modelContextProviderContinuationEvent](rec.Raw)
+				if err != nil {
+					return nil, err
+				}
+				if idSet[ev.OwnerID] && ev.OwnerID != rec.Envelope.ID {
+					linesByID[ev.OwnerID] = append(linesByID[ev.OwnerID], rec)
+				}
+			}
+		}
+	}
+
+	turns := make(map[string]StoryModelTurn, len(ids))
+	for _, id := range ids {
+		turn, err := decodeIndexedModelTurnLines(linesByID[id], id)
+		if err != nil {
+			return nil, err
+		}
+		turns[id] = turn
+	}
+	return turns, nil
+}
+
+func decodeIndexedModelTurnLines(lines []StoryEventRecord, id string) (StoryModelTurn, error) {
+	lines, err := projectStoryEventOverlays(lines)
+	if err != nil {
+		return StoryModelTurn{}, err
+	}
+	conts, err := modelContextProviderContinuationsByOwner(lines)
+	if err != nil {
+		return StoryModelTurn{}, err
+	}
+	for _, rec := range lines {
+		if rec.Envelope.ID != id || rec.Envelope.Type != StoryEventTypeTurn {
+			continue
+		}
+		turn, err := decodeRaw[TurnEvent](rec.Raw)
+		if err != nil {
+			return StoryModelTurn{}, err
+		}
+		if turn.ModelContextMessages, err = hydrateModelContextProviderContinuations(turn.ModelContextMessages, id, conts); err != nil {
+			return StoryModelTurn{}, err
+		}
+		if turn.ResolvedPlayerInputContexts, err = normalizeResolvedPlayerInputContexts(turn.ResolvedPlayerInputContexts, turn.BranchID, turn.PlayerInputID, turn.ConsumedPlayerInputIDs); err != nil {
+			return StoryModelTurn{}, err
+		}
+		return modelTurnFromEvent(turn), nil
+	}
+	return StoryModelTurn{}, fmt.Errorf("%w: Game turn %s is missing", agentcanonical.ErrInvalidCanonicalMessages, id)
 }
 
 func readIndexedModelTurn(ctx context.Context, handle *storyJournalHandle, id, branchID string, through conversationjournal.Cursor, stats *StoryJournalReplayStats) (StoryModelTurn, error) {

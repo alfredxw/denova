@@ -254,6 +254,16 @@ func (a *App) Status() (bool, string) {
 	return state.HasState(), state.WorkspaceContext().Markdown()
 }
 
+func (a *App) HasState() bool {
+	a.mu.RLock()
+	state := a.bookState
+	a.mu.RUnlock()
+	if state == nil {
+		return false
+	}
+	return state.HasState()
+}
+
 func (a *App) SubscribeProjectFileChanges(projectID string) (<-chan filewatch.Event, func(), error) {
 	closed := func(err error) (<-chan filewatch.Event, func(), error) {
 		ch := make(chan filewatch.Event)

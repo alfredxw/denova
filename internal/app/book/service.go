@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"denova/config"
@@ -64,17 +65,53 @@ type Service struct {
 	dataDir  string
 	registry *projectdomain.Registry
 	metadata *book.MetaStore
+
+	discoverMu       sync.Mutex
+	discoveredRootMT int64
+	discoveredProjMT int64
+	discoveredOnce   bool
 }
 
 func NewService(dataDir string, registry *projectdomain.Registry, metadata *book.MetaStore) *Service {
 	return &Service{dataDir: dataDir, registry: registry, metadata: metadata}
 }
 
+func (s *Service) discoverBooksIfChanged() error {
+	if s == nil || s.registry == nil {
+		return nil
+	}
+	if strings.TrimSpace(s.dataDir) == "" {
+		return s.registry.DiscoverBooks()
+	}
+	var rootMT, projMT int64
+	if info, err := os.Stat(s.dataDir); err == nil {
+		rootMT = info.ModTime().UnixNano()
+	}
+	if info, err := os.Stat(filepath.Join(s.dataDir, projectdomain.ContentDirectoryName)); err == nil {
+		projMT = info.ModTime().UnixNano()
+	}
+	s.discoverMu.Lock()
+	unchanged := s.discoveredOnce && s.discoveredRootMT == rootMT && s.discoveredProjMT == projMT
+	s.discoverMu.Unlock()
+	if unchanged {
+		return nil
+	}
+	if err := s.registry.DiscoverBooks(); err != nil {
+		return err
+	}
+	s.discoverMu.Lock()
+	s.discoveredOnce = true
+	s.discoveredRootMT = rootMT
+	s.discoveredProjMT = projMT
+	s.discoverMu.Unlock()
+	return nil
+}
+
 func (s *Service) Books() []Record {
 	if s == nil || s.registry == nil {
 		return []Record{}
 	}
-	if err := s.registry.DiscoverBooks(); err != nil {
+	if err := s.discoverBooksIfChanged(); err != nil {
 		slog.Error("Discover Books failed", "error", err)
 		return []Record{}
 	}
@@ -186,19 +223,34 @@ func (s *Service) UploadCover(path, filename string, data []byte) (imageasset.Co
 }
 
 func (s *Service) ReadCover(path string) ([]byte, string, error) {
+	data, ct, _, err := s.ReadCoverConditional(path, "")
+	return data, ct, err
+}
+
+// ReadCoverConditional validates ETag before reading the cover bytes from disk.
+// When ifNoneMatch matches the current ETag, data is nil and notModified is true.
+func (s *Service) ReadCoverConditional(path, ifNoneMatch string) (data []byte, contentType, etag string, err error) {
 	absPath, err := validateWorkspacePath(path)
 	if err != nil {
-		return nil, "", err
+		return nil, "", "", err
 	}
-	absCover, err := book.SafePath(absPath, imageasset.CoverPath)
+	absCover := filepath.Join(absPath, filepath.FromSlash(imageasset.CoverPath))
+	info, err := os.Stat(absCover)
 	if err != nil {
-		return nil, "", err
+		return nil, "", "", err
 	}
-	data, err := os.ReadFile(absCover)
+	if info.IsDir() {
+		return nil, "", "", os.ErrNotExist
+	}
+	etag = fmt.Sprintf(`W/"%d-%d"`, info.Size(), info.ModTime().UnixNano())
+	if strings.TrimSpace(ifNoneMatch) != "" && strings.TrimSpace(ifNoneMatch) == etag {
+		return nil, "image/png", etag, nil
+	}
+	data, err = os.ReadFile(absCover)
 	if err != nil {
-		return nil, "", err
+		return nil, "", "", err
 	}
-	return data, "image/png", nil
+	return data, "image/png", etag, nil
 }
 
 func (s *Service) Export(req BookExportRequest) (BookExportResult, error) {
@@ -223,10 +275,7 @@ func CoverUpdatedAt(workspace string) string {
 	if strings.TrimSpace(workspace) == "" {
 		return ""
 	}
-	absCover, err := book.SafePath(workspace, imageasset.CoverPath)
-	if err != nil {
-		return ""
-	}
+	absCover := filepath.Join(workspace, filepath.FromSlash(imageasset.CoverPath))
 	if info, err := os.Stat(absCover); err == nil && !info.IsDir() {
 		return info.ModTime().UTC().Format(time.RFC3339Nano)
 	}

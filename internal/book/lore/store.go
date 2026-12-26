@@ -263,10 +263,15 @@ func (s *Store) list(includeDisabled bool) ([]Item, error) {
 	if err != nil {
 		return nil, err
 	}
+	return sortedResolvedItems(c, includeDisabled), nil
+}
+
+func sortedResolvedItems(c Collection, includeDisabled bool) []Item {
+	byID := assetIndex(c.Assets)
 	items := make([]Item, 0, len(c.Items))
 	for _, it := range c.Items {
 		if includeDisabled || it.Enabled {
-			items = append(items, resolveItem(it, c.Assets))
+			items = append(items, resolveItemWithIndex(it, byID))
 		}
 	}
 	sort.SliceStable(items, func(i, j int) bool {
@@ -281,7 +286,7 @@ func (s *Store) list(includeDisabled bool) ([]Item, error) {
 		}
 		return items[i].Name < items[j].Name
 	})
-	return items, nil
+	return items
 }
 
 func (s *Store) Get(id string) (Item, error) {
@@ -299,14 +304,11 @@ func (s *Store) Get(id string) (Item, error) {
 }
 
 func (s *Store) Revision() (string, error) {
-	items, err := s.List()
-	if err != nil {
-		return "", err
-	}
 	c, err := s.loadOrCreate()
 	if err != nil {
 		return "", err
 	}
+	items := sortedResolvedItems(c, false)
 	data, err := json.Marshal(struct {
 		Items      []Item
 		Categories []Category

@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -528,18 +529,77 @@ func loadRecords(ctx context.Context, dirs []Directory, includeDisabled bool) []
 				continue
 			}
 			p := filepath.Join(dir.Path, e.Name(), SkillFileName)
-			if snap, err := revisionfile.Read(ctx, p); err != nil || !snap.Exists {
-				if err != nil && !os.IsNotExist(err) {
-					slog.ErrorContext(ctx, fmt.Sprintf("[skills] read skill failed scope=%s path=%s err=%v", dir.Scope, p, err))
-				}
-			} else if rec, err := parseRecord(ctx, dir, p, string(snap.Content)); err != nil {
-				slog.ErrorContext(ctx, fmt.Sprintf("[skills] parse skill failed scope=%s path=%s err=%v", dir.Scope, p, err))
-			} else {
+			if rec, exists, err := loadParsedSkillFile(ctx, dir, p); err != nil {
+				slog.ErrorContext(ctx, fmt.Sprintf("[skills] load skill failed scope=%s path=%s err=%v", dir.Scope, p, err))
+			} else if exists {
 				recs = append(recs, rec)
 			}
 		}
 	}
 	return recs
+}
+
+type cachedParsedSkill struct {
+	size        int64
+	modTimeNano int64
+	skill       Skill
+	updatedAt   string
+}
+
+var parsedSkillFileCache struct {
+	mu      sync.RWMutex
+	entries map[string]cachedParsedSkill
+}
+
+func loadParsedSkillFile(ctx context.Context, dir Directory, filePath string) (record, bool, error) {
+	info, err := os.Stat(filePath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return record{}, false, nil
+		}
+		return record{}, false, err
+	}
+	if info.IsDir() {
+		return record{}, false, nil
+	}
+	cacheKey := string(dir.Scope) + "\x00" + filePath
+	size, modNano := info.Size(), info.ModTime().UnixNano()
+	parsedSkillFileCache.mu.RLock()
+	cached, ok := parsedSkillFileCache.entries[cacheKey]
+	parsedSkillFileCache.mu.RUnlock()
+	if ok && cached.size == size && cached.modTimeNano == modNano {
+		sk := cached.skill
+		sk.Capabilities = slices.Clone(sk.Capabilities)
+		return record{
+			skill: sk, directory: dir,
+			summary: SkillSummary{
+				Name: sk.Name, Description: sk.Description, Category: sk.Category, Capabilities: slices.Clone(sk.Capabilities),
+				Context: sk.Context, Agent: sk.Agent, Model: sk.Model, Scope: dir.Scope, Path: filePath, Editable: dir.Writable,
+				Enabled: !dir.disabled && !dir.disabledSkills[string(dir.Scope)+":"+sk.Name], UpdatedAt: cached.updatedAt,
+			},
+		}, true, nil
+	}
+	snap, err := revisionfile.Read(ctx, filePath)
+	if err != nil || !snap.Exists {
+		return record{}, false, err
+	}
+	rec, err := parseRecord(ctx, dir, filePath, string(snap.Content))
+	if err != nil {
+		return record{}, false, err
+	}
+	parsedSkillFileCache.mu.Lock()
+	if parsedSkillFileCache.entries == nil {
+		parsedSkillFileCache.entries = make(map[string]cachedParsedSkill, 64)
+	} else if len(parsedSkillFileCache.entries) >= 512 {
+		clear(parsedSkillFileCache.entries)
+	}
+	stored := rec.skill
+	stored.Capabilities = slices.Clone(stored.Capabilities)
+	parsedSkillFileCache.entries[cacheKey] = cachedParsedSkill{
+		size: size, modTimeNano: modNano, skill: stored, updatedAt: rec.summary.UpdatedAt,
+	}
+	parsedSkillFileCache.mu.Unlock()
+	return rec, true, nil
 }
 
 func parseRecord(ctx context.Context, dir Directory, filePath, data string) (record, error) {
@@ -630,22 +690,33 @@ func ResolveConfiguredInvocations(ctx context.Context, cfg *config.Config, agent
 }
 
 func (b *Backend) resolveExplicitInvocations(ctx context.Context, message string) []Skill {
-	if b == nil || strings.TrimSpace(message) == "" {
+	if b == nil || strings.TrimSpace(message) == "" || !strings.Contains(message, "/") {
+		return nil
+	}
+	matches := explicitSkillTokenPattern.FindAllStringSubmatchIndex(message, -1)
+	if len(matches) == 0 {
+		return nil
+	}
+	isBoundary := func(c byte) bool {
+		return !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '/' || c == '\\')
+	}
+	var candidateNames []string
+	for _, m := range matches {
+		if (m[0] > 0 && !isBoundary(message[m[0]-1])) || (m[1] < len(message) && !isBoundary(message[m[1]])) {
+			continue
+		}
+		candidateNames = append(candidateNames, message[m[2]:m[3]])
+	}
+	if len(candidateNames) == 0 {
 		return nil
 	}
 	available, seen := map[string]Skill{}, map[string]bool{}
 	for _, r := range b.activeRecords(ctx) {
 		available[r.skill.Name] = r.skill
 	}
-	isBoundary := func(c byte) bool {
-		return !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '/' || c == '\\')
-	}
 	var resolved []Skill
-	for _, m := range explicitSkillTokenPattern.FindAllStringSubmatchIndex(message, -1) {
-		if (m[0] > 0 && !isBoundary(message[m[0]-1])) || (m[1] < len(message) && !isBoundary(message[m[1]])) {
-			continue
-		}
-		if sk, ok := available[message[m[2]:m[3]]]; ok && !seen[sk.Name] {
+	for _, name := range candidateNames {
+		if sk, ok := available[name]; ok && !seen[sk.Name] {
 			seen[sk.Name], resolved = true, append(resolved, sk)
 		}
 	}

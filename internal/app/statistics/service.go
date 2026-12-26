@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"math"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -136,6 +137,9 @@ func New(registry *project.Registry, books *projectbook.Service) *Service {
 }
 
 func (s *Service) Queue(event filewatch.Event) {
+	if !event.Resync && !eventAffectsManuscript(event.Paths) {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed || !stats.Enabled() {
@@ -143,6 +147,16 @@ func (s *Service) Queue(event filewatch.Event) {
 	}
 	s.pending[event.ProjectID] = s.pending[event.ProjectID] || event.Resync
 	s.signalWake()
+}
+
+func eventAffectsManuscript(paths []string) bool {
+	for _, p := range paths {
+		p = strings.TrimPrefix(strings.TrimSpace(p), "./")
+		if p == "chapters" || strings.HasPrefix(p, "chapters/") || p == "book.json" {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Service) SetEnabled(enabled bool) {

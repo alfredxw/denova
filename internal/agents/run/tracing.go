@@ -219,8 +219,21 @@ func (h *Span) Finish(status string, attrs map[string]any) {
 }
 
 func BeginLLMCallTrace(ctx context.Context, agentKind, source, mode string, cfg providers.ModelConfig, messages []*agentschema.Message, tools []*agentschema.ToolInfo, stream bool) (*Span, string, context.Context) {
-	callID, logTools := fmt.Sprintf("llm-%d", modelInputLogSeq.Add(1)), modelInputLogTools(tools)
-	modelCfg, cache := modelInputLogConfig(cfg), modelInputLogCacheAttribution(messages, logTools)
+	callID := fmt.Sprintf("llm-%d", modelInputLogSeq.Add(1))
+	tc := traceContextFromContext(ctx)
+	hasSpan := tc.ledger != nil && tc.traceID != ""
+	needsInputLog := modelInputLogEnabled.Load()
+	needsContentCapture := hasSpan && traceContentCapture.Load()
+	var logTools []map[string]any
+	var modelCfg map[string]any
+	var cache map[string]string
+	if needsInputLog || needsContentCapture || hasSpan {
+		logTools = modelInputLogTools(tools)
+		cache = modelInputLogCacheAttribution(messages, logTools)
+	}
+	if needsInputLog || needsContentCapture {
+		modelCfg = modelInputLogConfig(cfg)
+	}
 	attrs := map[string]any{
 		"call_id": callID, "agent_kind": strings.TrimSpace(agentKind), "source": strings.TrimSpace(source), "mode": strings.TrimSpace(mode),
 		"provider": strings.TrimSpace(string(cfg.Provider)), "protocol": strings.TrimSpace(string(cfg.Protocol)),
@@ -243,11 +256,15 @@ func BeginLLMCallTrace(ctx context.Context, agentKind, source, mode string, cfg 
 		observer.recordLLMSpan(spanID)
 		traceID = traceContextFromContext(spanCtx).traceID
 	}
-	logFullModelInput(callID, traceID, spanID, agentKind, source, mode, modelCfg, cache, messages, logTools)
-	emitTraceContent(span, "llm_input", callID, map[string]any{
-		"source": traceContentSource, "purpose": traceContentPurpose, "model_config": modelCfg,
-		"message_count": len(messages), "tool_count": len(tools), "messages": messages, "tools": logTools,
-	})
+	if needsInputLog {
+		logFullModelInput(callID, traceID, spanID, agentKind, source, mode, modelCfg, cache, messages, logTools)
+	}
+	if needsContentCapture {
+		emitTraceContent(span, "llm_input", callID, map[string]any{
+			"source": traceContentSource, "purpose": traceContentPurpose, "model_config": modelCfg,
+			"message_count": len(messages), "tool_count": len(tools), "messages": messages, "tools": logTools,
+		})
+	}
 	return span, callID, spanCtx
 }
 

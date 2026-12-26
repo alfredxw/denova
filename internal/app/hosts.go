@@ -296,13 +296,13 @@ func (h appHost) SettingsRuntime(target appsettings.Target) (appsettings.Runtime
 			state = book.NewState(ws)
 		}
 	}
-	runtimeCfg, _, err := config.LoadWithProject(baseCfg.DataDir(), ws, cfgPath)
+	runtimeCfg, layered, err := config.LoadWithProject(baseCfg.DataDir(), ws, cfgPath)
 	if err != nil {
 		return appsettings.Runtime{}, err
 	}
 	runtimeCfg.RuntimeWebPort, runtimeCfg.DevMode, runtimeCfg.ImagePresetToolPrompt = baseCfg.RuntimeWebPort, baseCfg.DevMode, baseCfg.ImagePresetToolPrompt
 	runtimeCfg.ProjectID, runtimeCfg.ProjectStoreDir, runtimeCfg.Workspace = projectID, layout.StoreRoot, ws
-	return appsettings.Runtime{Config: *runtimeCfg, ProjectID: projectID, Workspace: ws, ProjectConfigPath: cfgPath, BookState: state}, nil
+	return appsettings.Runtime{Config: *runtimeCfg, Layered: &layered, ProjectID: projectID, Workspace: ws, ProjectConfigPath: cfgPath, BookState: state}, nil
 }
 
 func (h appHost) ApplySettings(layered config.LayeredSettings, layer config.SettingsLayer) {

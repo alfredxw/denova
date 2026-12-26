@@ -130,7 +130,9 @@ func (s *Service) Subscribe(projectID, workspace string) (<-chan Event, func(), 
 	}
 	generation := entry.generation
 	var watchErr error
+	startedWatcher := false
 	if entry.watcher == nil {
+		startedWatcher = true
 		entry.watcher, watchErr = newWorkspaceWatcher(canonical, func(changes []Change, resync bool) {
 			paths := make([]string, len(changes))
 			for i, c := range changes {
@@ -143,7 +145,11 @@ func (s *Service) Subscribe(projectID, workspace string) (<-chan Event, func(), 
 	resync := entry.resyncEvent()
 	ch <- resync
 	s.mu.Unlock()
-	s.observe(resync)
+	// Only notify server observers when a watcher starts or relinks; attaching
+	// an additional client tab must not wipe server caches or trigger rescans.
+	if startedWatcher || replaced != nil {
+		s.observe(resync)
+	}
 	replaced.closeWatcher()
 
 	var once sync.Once

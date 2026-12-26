@@ -145,8 +145,17 @@ func (a *App) AcquireProjectOperation(ctx context.Context, projectID string) (*P
 		// Nested services borrow the outer lease without shortening its lifetime.
 		return &ProjectOperation{appOperation: appOperation{ctx: current.Context()}, layout: current.layout}, nil
 	}
-	if _, _, err := a.resolveProject(projectID, true); err != nil {
-		return nil, err
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return nil, concurrency.ErrClosed
+	}
+	_, hasScope := a.projectScopes[projectID]
+	a.mu.Unlock()
+	if !hasScope {
+		if _, _, err := a.resolveProject(projectID, true); err != nil {
+			return nil, err
+		}
 	}
 	a.mu.Lock()
 	if a.closed {

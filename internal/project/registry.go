@@ -553,11 +553,20 @@ func (r *Registry) updateRecord(id string, mutate func(*registryData, *Record, t
 }
 
 func (r *Registry) loadLocked(owned bool) (registryData, bool, error) {
+	if cached := r.readCache; cached != nil {
+		if raw, err := os.ReadFile(r.path); err == nil && bytes.Equal(raw, cached.raw) {
+			if owned {
+				return cloneRegistryData(cached.data), false, nil
+			}
+			return cached.data, false, nil
+		}
+	}
 	if err := portablepath.CheckPath(r.denovaDir, "projects.json"); err != nil {
 		return registryData{}, false, fmt.Errorf("inspect Project Registry path: %w", err)
 	}
 	raw, err := os.ReadFile(r.path)
 	if errors.Is(err, os.ErrNotExist) {
+		r.readCache = nil
 		return registryData{Version: registryVersion, SortMode: SortRecent, Projects: []Record{}}, false, nil
 	}
 	if err != nil {

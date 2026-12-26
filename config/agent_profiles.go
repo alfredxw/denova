@@ -16,6 +16,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 
 	"denova/internal/revisionfile"
 	"github.com/gofrs/flock"
@@ -98,7 +99,120 @@ var (
 		{AgentKindToolAgent, AgentKindToolAgent, "tool-agent.toml"},
 	}
 	agentProfileDirs = [3]string{"main", "custom", "subagents"}
+
+	userSettingsReadCache struct {
+		mu      sync.RWMutex
+		entries map[string]*cachedUserSettings
+	}
 )
+
+type fileStatStamp struct {
+	rel         string
+	size        int64
+	modTimeNano int64
+}
+
+type cachedUserSettings struct {
+	configExists  bool
+	configSize    int64
+	configModTime int64
+	profileStamps []fileStatStamp
+	merged        Settings
+	rev           string
+}
+
+func invalidateUserSettingsCache(dataDir string) {
+	if dataDir = strings.TrimSpace(dataDir); dataDir == "" {
+		return
+	}
+	userSettingsReadCache.mu.Lock()
+	delete(userSettingsReadCache.entries, filepath.Clean(dataDir))
+	userSettingsReadCache.mu.Unlock()
+}
+
+func cloneCachedSettings(s Settings) Settings {
+	out := s
+	if s.ModelEndpoints != nil {
+		out.ModelEndpoints = slices.Clone(s.ModelEndpoints)
+		for i := range out.ModelEndpoints {
+			out.ModelEndpoints[i].Headers = maps.Clone(out.ModelEndpoints[i].Headers)
+		}
+	}
+	if s.ModelProfiles != nil {
+		out.ModelProfiles = slices.Clone(s.ModelProfiles)
+		for i := range out.ModelProfiles {
+			out.ModelProfiles[i].Headers = maps.Clone(out.ModelProfiles[i].Headers)
+		}
+	}
+	if s.ImageAPIEndpoints != nil {
+		out.ImageAPIEndpoints = slices.Clone(s.ImageAPIEndpoints)
+		for i := range out.ImageAPIEndpoints {
+			out.ImageAPIEndpoints[i].Headers = maps.Clone(out.ImageAPIEndpoints[i].Headers)
+		}
+	}
+	out.ImageAPIProfiles = slices.Clone(s.ImageAPIProfiles)
+	out.TerminalCommands = slices.Clone(s.TerminalCommands)
+	out.AgentApprovalRules = slices.Clone(s.AgentApprovalRules)
+	out.SubAgents = slices.Clone(s.SubAgents)
+	out.CustomAgents = slices.Clone(s.CustomAgents)
+	if s.AgentQuickPrompts != nil {
+		out.AgentQuickPrompts = make(AgentQuickPromptRegistry, len(s.AgentQuickPrompts))
+		for k, v := range s.AgentQuickPrompts {
+			out.AgentQuickPrompts[k] = slices.Clone(v)
+		}
+	}
+	return out
+}
+
+func statUserSettingsFast(dataDir string) (cfgExists bool, cfgSize, cfgMod int64, stamps []fileStatStamp, seeded bool, err error) {
+	root := AgentProfilesRoot(dataDir)
+	if _, statErr := os.Stat(filepath.Join(root, agentProfilesMarkerName)); errors.Is(statErr, fs.ErrNotExist) {
+		return false, 0, 0, nil, false, nil
+	} else if statErr != nil {
+		return false, 0, 0, nil, false, statErr
+	}
+	if _, statErr := os.Stat(filepath.Join(root, "AGENTS.md")); errors.Is(statErr, fs.ErrNotExist) {
+		return false, 0, 0, nil, false, nil
+	} else if statErr != nil {
+		return false, 0, 0, nil, false, statErr
+	}
+	if info, statErr := os.Stat(UserConfigPath(dataDir)); statErr == nil && !info.IsDir() {
+		cfgExists, cfgSize, cfgMod = true, info.Size(), info.ModTime().UnixNano()
+	} else if statErr != nil && !errors.Is(statErr, fs.ErrNotExist) {
+		return false, 0, 0, nil, false, statErr
+	}
+	mainFound := 0
+	stamps = make([]fileStatStamp, 0, len(allMainAgentProfiles)+4)
+	for _, dir := range agentProfileDirs {
+		entries, readErr := os.ReadDir(filepath.Join(root, dir))
+		if errors.Is(readErr, fs.ErrNotExist) {
+			return false, 0, 0, nil, false, nil
+		} else if readErr != nil {
+			return false, 0, 0, nil, false, readErr
+		}
+		for _, e := range entries {
+			if e.IsDir() || !strings.EqualFold(filepath.Ext(e.Name()), ".toml") || e.Type()&os.ModeSymlink != 0 {
+				continue
+			}
+			info, infoErr := e.Info()
+			if infoErr != nil {
+				return false, 0, 0, nil, false, infoErr
+			}
+			rel := dir + "/" + e.Name()
+			if dir == "main" {
+				if _, ok := findByID(allMainAgentProfiles, e.Name(), func(f fixedAgentProfile) string { return f.Filename }); ok {
+					mainFound++
+				}
+			}
+			stamps = append(stamps, fileStatStamp{rel: rel, size: info.Size(), modTimeNano: info.ModTime().UnixNano()})
+		}
+	}
+	if mainFound < len(allMainAgentProfiles) {
+		return false, 0, 0, nil, false, nil
+	}
+	slices.SortFunc(stamps, func(a, b fileStatStamp) int { return strings.Compare(a.rel, b.rel) })
+	return cfgExists, cfgSize, cfgMod, stamps, true, nil
+}
 
 func AgentProfilesRoot(dataDir string) string {
 	return filepath.Join(strings.TrimSpace(dataDir), "agents")
@@ -130,6 +244,7 @@ func withAgentProfilesLock(dataDir string, fn func() error) error {
 
 // EnsureAgentProfiles performs the v0.3.3 user-settings migration and seeds the Agents Project.
 func EnsureAgentProfiles(dataDir string) error {
+	invalidateUserSettingsCache(dataDir)
 	return withAgentProfilesLock(dataDir, func() error { return ensureAgentProfilesLocked(dataDir) })
 }
 
@@ -223,12 +338,56 @@ func readUserStateLocked(dataDir string) (plain Settings, plainRev string, files
 }
 
 func loadUserSettingsWithProfilesAndRevision(dataDir string) (merged Settings, rev string, err error) {
+	cleanDir := filepath.Clean(strings.TrimSpace(dataDir))
+	if cleanDir != "" && cleanDir != "." {
+		if cfgExists, cfgSize, cfgMod, stamps, seeded, statErr := statUserSettingsFast(cleanDir); statErr == nil && seeded {
+			userSettingsReadCache.mu.RLock()
+			cached := userSettingsReadCache.entries[cleanDir]
+			if cached != nil && cached.configExists == cfgExists && cached.configSize == cfgSize && cached.configModTime == cfgMod && slices.Equal(cached.profileStamps, stamps) {
+				merged, rev = cloneCachedSettings(cached.merged), cached.rev
+				userSettingsReadCache.mu.RUnlock()
+				return merged, rev, nil
+			}
+			userSettingsReadCache.mu.RUnlock()
+
+			// Profiles are already seeded: read without running the write-probing seeding path.
+			if _, _, _, m, r, readErr := readUserStateLocked(cleanDir); readErr == nil {
+				// Re-stat after reading to avoid caching a torn concurrent write.
+				if c2, s2, m2, st2, ok2, err2 := statUserSettingsFast(cleanDir); err2 == nil && ok2 &&
+					c2 == cfgExists && s2 == cfgSize && m2 == cfgMod && slices.Equal(st2, stamps) {
+					userSettingsReadCache.mu.Lock()
+					if userSettingsReadCache.entries == nil {
+						userSettingsReadCache.entries = make(map[string]*cachedUserSettings, 4)
+					}
+					userSettingsReadCache.entries[cleanDir] = &cachedUserSettings{
+						configExists: cfgExists, configSize: cfgSize, configModTime: cfgMod,
+						profileStamps: stamps, merged: cloneCachedSettings(m), rev: r,
+					}
+					userSettingsReadCache.mu.Unlock()
+				}
+				return m, r, nil
+			}
+		}
+	}
 	err = withAgentProfilesLock(dataDir, func() error {
 		if err = ensureAgentProfilesLocked(dataDir); err == nil {
 			_, _, _, merged, rev, err = readUserStateLocked(dataDir)
 		}
 		return err
 	})
+	if err == nil && cleanDir != "" && cleanDir != "." {
+		if cfgExists, cfgSize, cfgMod, stamps, seeded, statErr := statUserSettingsFast(cleanDir); statErr == nil && seeded {
+			userSettingsReadCache.mu.Lock()
+			if userSettingsReadCache.entries == nil {
+				userSettingsReadCache.entries = make(map[string]*cachedUserSettings, 4)
+			}
+			userSettingsReadCache.entries[cleanDir] = &cachedUserSettings{
+				configExists: cfgExists, configSize: cfgSize, configModTime: cfgMod,
+				profileStamps: stamps, merged: cloneCachedSettings(merged), rev: rev,
+			}
+			userSettingsReadCache.mu.Unlock()
+		}
+	}
 	return merged, rev, err
 }
 
@@ -442,6 +601,7 @@ func userSettingsFilesRevision(plainRev string, files map[string]revisionfile.Sn
 }
 
 func MutateUserSettings(dataDir, expectedRevision string, mutate func(Settings) (Settings, error)) (string, error) {
+	defer invalidateUserSettingsCache(dataDir)
 	plan, err := PlanUserSettingsMutation(dataDir, UserSettingsMutationRequest{ExpectedRevision: expectedRevision, Mutate: mutate})
 	if err != nil {
 		return "", err

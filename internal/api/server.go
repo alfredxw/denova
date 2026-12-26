@@ -76,10 +76,16 @@ func NewServerWithListener(application *app.App, port string, listener net.Liste
 
 	h.Use(sse.ShutdownMiddleware(streamShutdown), requestObservabilityMiddleware, corsMiddleware, accessGate.middleware, analyticsMiddleware(application))
 	accessGate.registerRoutes(h)
-	// Exclude every SSE route from gzip so browsers receive events as they arrive.
+	// Exclude SSE streams and already-compressed binary/range endpoints from gzip
+	// so events flush immediately and images/audio/archives never waste CPU or break 206 ranges.
 	h.Use(hertzgzip.Gzip(gzip.BestSpeed, hertzgzip.WithExcludedPathRegexes([]string{
 		`^/api/.*/stream(?:\?.*)?$`,
 		`^/api/(?:chat|interactive/chat|projects/[^/]+/(?:agent-chat/chat|events)|workspace/events)(?:\?.*)?$`,
+		`^/api/books/cover(?:\?.*)?$`,
+		`^/api/projects/[^/]+/(?:files/asset|attachments/[^/]+)(?:\?.*)?$`,
+		`^/api/speech(?:\?.*)?$`,
+		`^/api/platform/manage/.*(?:/cover|/archive|/export|/content)(?:\?.*)?$`,
+		`^/api/resource-exchange/(?:exports|backups)/[^/]+/download(?:\?.*)?$`,
 	})))
 	// Error envelopes must be correlated before gzip compresses the body.
 	h.Use(errorEnvelopeMiddleware)

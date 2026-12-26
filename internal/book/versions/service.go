@@ -83,6 +83,10 @@ type Service struct {
 	workspace, repository string
 	snapshotGuard         SnapshotGuard
 	mu                    sync.Mutex
+	cachedRepo            *git.Repository
+	cachedStat            *statCache
+	cachedStatSize        int64
+	cachedStatModTimeNano int64
 
 	looseObjectGrace  time.Duration
 	gcBatchThreshold  int
@@ -697,19 +701,17 @@ func (s *Service) BeginTurnCheckpoint(ctx context.Context, runID, sessionID stri
 		return TurnCheckpointHandle{}, err
 	}
 	handle := TurnCheckpointHandle{RunID: cleanRunID, SessionID: strings.TrimSpace(sessionID), PinID: cleanRunID}
+	snapshot, err := s.scanWorkspace(ctx, repo.Storer)
+	if err != nil {
+		return TurnCheckpointHandle{}, err
+	}
 	var baseHash plumbing.Hash
 	if currentHash, err := versionRefOrHead(repo, versionCurrentReference); err == nil {
-		if baseline, err := commitFilesFromRepo(repo, currentHash.String()); err == nil {
-			if changes, err := s.statusChanges(ctx, baseline); err == nil && len(changes) == 0 {
-				baseHash = currentHash
-			}
+		if baseline, err := commitFilesFromRepo(repo, currentHash.String()); err == nil && workspaceSnapshotMatchesBaseline(snapshot, baseline) {
+			baseHash = currentHash
 		}
 	}
 	if baseHash == plumbing.ZeroHash {
-		snapshot, err := s.scanWorkspace(ctx, repo.Storer)
-		if err != nil {
-			return TurnCheckpointHandle{}, err
-		}
 		msg, err := formatCommitMessage("Turn baseline", VersionSourceTurn, versionCommitMetadata{
 			Schema: versionCommitMetadataSchemaV2, FileCount: len(snapshot.files), TotalBytes: snapshot.totalBytes,
 			SessionID: handle.SessionID, RunID: handle.RunID,
@@ -1414,6 +1416,7 @@ func (s *Service) maybePruneLooseObjectsLocked(repo *git.Repository, prunedRefs 
 	removed := s.pruneUnreachableLooseObjectsLocked(repo, protected)
 	s.lastGCAt = time.Now()
 	if removed > 0 {
+		s.cachedRepo = nil
 		s.pendingPruned = 0
 		slog.Info("[versions] pruned expired snapshot objects", "repository", s.repository, "removed_objects", removed)
 	} else if s.pendingPruned > threshold {

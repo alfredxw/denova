@@ -552,6 +552,7 @@ func runDesktop() error {
 	if err := waitDesktopReady(ctx, baseURL); err != nil {
 		return err
 	}
+	runBackground("agent-runtime-warmup", func() { application.WarmUpAgentRuntimes(ctx) })
 	encoder := json.NewEncoder(os.Stdout)
 	if err := encoder.Encode(map[string]any{"type": "ready", "url": baseURL, "version": buildinfo.Version, "locale": cfg.Language}); err != nil {
 		return err

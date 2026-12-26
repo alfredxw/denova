@@ -272,7 +272,13 @@ func (s *Service) documentPreview(relPath, fallbackTitle string) *DocumentPrevie
 	absPath := filepath.Join(s.workspace, filepath.FromSlash(relPath))
 	info, err := os.Stat(absPath)
 	if err != nil || info.IsDir() {
+		delete(s.previews, relPath)
 		return nil
+	}
+	stamp := chapterFileStamp{info.Size(), info.ModTime().UnixNano()}
+	if cached, ok := s.previews[relPath]; ok && cached.Stamp == stamp && cached.FallbackTitle == fallbackTitle {
+		p := cached.Preview
+		return &p
 	}
 	data, err := os.ReadFile(absPath)
 	if err != nil {
@@ -302,10 +308,15 @@ func (s *Service) documentPreview(relPath, fallbackTitle string) *DocumentPrevie
 	if runes := []rune(excerpt); len(runes) > 120 {
 		excerpt = string(runes[:120]) + "…"
 	}
-	return &DocumentPreview{
+	preview := DocumentPreview{
 		Path: relPath, Title: title, Excerpt: excerpt, Words: countWritingWords(content),
 		UpdatedAt: info.ModTime().UTC().Format(time.RFC3339),
 	}
+	if s.previews == nil {
+		s.previews = map[string]cachedDocumentPreview{}
+	}
+	s.previews[relPath] = cachedDocumentPreview{Stamp: stamp, FallbackTitle: fallbackTitle, Preview: preview}
+	return &preview
 }
 
 func (s *Service) chapterPlanPreviews() []DocumentPreview {

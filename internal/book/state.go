@@ -561,15 +561,27 @@ type FileNode struct {
 	Children []*FileNode `json:"children,omitempty"`
 }
 
+type cachedDocumentPreview struct {
+	Stamp         chapterFileStamp
+	FallbackTitle string
+	Preview       DocumentPreview
+}
+
 type Service struct {
 	workspace           string
 	summaryMu           sync.Mutex
 	chapters            map[string]cachedChapterSummary
+	previews            map[string]cachedDocumentPreview
 	invalidatedChapters map[string]struct{}
 }
 
 func NewService(workspace string) *Service {
-	return &Service{workspace: workspace, chapters: map[string]cachedChapterSummary{}, invalidatedChapters: map[string]struct{}{}}
+	return &Service{
+		workspace:           workspace,
+		chapters:            map[string]cachedChapterSummary{},
+		previews:            map[string]cachedDocumentPreview{},
+		invalidatedChapters: map[string]struct{}{},
+	}
 }
 
 func (s *Service) Workspace() string          { return s.workspace }
@@ -749,7 +761,7 @@ func (s *Service) InvalidateSummary(paths []string, resync bool) {
 	s.summaryMu.Lock()
 	defer s.summaryMu.Unlock()
 	if resync {
-		s.chapters, s.invalidatedChapters = map[string]cachedChapterSummary{}, map[string]struct{}{}
+		s.chapters, s.previews, s.invalidatedChapters = map[string]cachedChapterSummary{}, map[string]cachedDocumentPreview{}, map[string]struct{}{}
 		return
 	}
 	for _, p := range paths {
@@ -757,6 +769,7 @@ func (s *Service) InvalidateSummary(paths []string, resync bool) {
 		if p == "chapters" || strings.HasPrefix(p, "chapters/") {
 			s.invalidatedChapters[p] = struct{}{}
 		}
+		delete(s.previews, p)
 	}
 }
 

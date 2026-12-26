@@ -451,19 +451,31 @@ func (a *App) workspaceRuntimeSnapshot() (workspace, projectID string, store *in
 }
 
 // WarmUpAgentRuntimes populates the cached status and model catalog for each
-// external engine once after startup.
+// external engine concurrently once after startup.
 func (a *App) WarmUpAgentRuntimes(ctx context.Context) {
 	engines := a.AgentEngines()
-	for _, id := range []config.RuntimeID{config.RuntimeCodex, config.RuntimeClaude, config.RuntimeGrok, config.RuntimeAntigravity} {
+	runtimes := []config.RuntimeID{config.RuntimeCodex, config.RuntimeClaude, config.RuntimeGrok, config.RuntimeAntigravity}
+	var wg sync.WaitGroup
+	for _, id := range runtimes {
 		if ctx.Err() != nil {
-			return
+			break
 		}
-		if desc, err := engines.Check(ctx, id); err != nil {
-			slog.InfoContext(ctx, "[agent-runtime] startup probe incomplete", "runtime", id, "error", err)
-		} else if desc.Status != "ready" {
-			slog.InfoContext(ctx, "[agent-runtime] startup probe incomplete", "runtime", id, "status", desc.Status, "reason", desc.ReasonKey)
-		}
+		wg.Add(1)
+		go func(runtimeID config.RuntimeID) {
+			defer wg.Done()
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					slog.ErrorContext(ctx, "[agent-runtime] startup probe panic recovered", "runtime", runtimeID, "error", recovered)
+				}
+			}()
+			if desc, err := engines.Check(ctx, runtimeID); err != nil {
+				slog.InfoContext(ctx, "[agent-runtime] startup probe incomplete", "runtime", runtimeID, "error", err)
+			} else if desc.Status != "ready" {
+				slog.InfoContext(ctx, "[agent-runtime] startup probe incomplete", "runtime", runtimeID, "status", desc.Status, "reason", desc.ReasonKey)
+			}
+		}(id)
 	}
+	wg.Wait()
 }
 
 func (a *App) buildBookRuntime(ctx context.Context, cfg *config.Config, ws string) (*runtimeState, error) {

@@ -29,8 +29,10 @@ type migrationReceipt struct {
 }
 
 type preparedProjectStore struct {
-	layout  Layout
-	receipt string
+	layout        Layout
+	storeDirName  string
+	receipt       string
+	bookMetaReady bool
 }
 
 func (r *Registry) Layout(record Record) (Layout, error) {
@@ -65,6 +67,24 @@ func (r *Registry) EnsureStore(record Record) (Layout, error) {
 	r.storeMu.Lock()
 	defer r.storeMu.Unlock()
 
+	if prepared, ok := r.preparedStores[record.ID]; ok &&
+		prepared.layout.Type == record.Type &&
+		prepared.storeDirName == record.StoreDirName {
+		if workspace, err := r.resolveLocation(record.Location); err == nil && workspace == prepared.layout.ContentRoot {
+			receiptPath := filepath.Join(prepared.layout.StoreRoot, "migration.json")
+			if raw, err := os.ReadFile(receiptPath); err == nil && string(raw) == prepared.receipt {
+				if record.Type != TypeBook || prepared.bookMetaReady {
+					return prepared.layout, nil
+				}
+				if err := r.prepareBookStore(prepared.layout); err == nil {
+					prepared.bookMetaReady = true
+					r.preparedStores[record.ID] = prepared
+					return prepared.layout, nil
+				}
+			}
+		}
+	}
+
 	layout, err := r.Layout(record)
 	if err != nil {
 		return Layout{}, err
@@ -75,7 +95,13 @@ func (r *Registry) EnsureStore(record Record) (Layout, error) {
 	receiptPath := filepath.Join(layout.StoreRoot, "migration.json")
 	if prepared, ok := r.preparedStores[record.ID]; ok && prepared.layout == layout {
 		if raw, err := os.ReadFile(receiptPath); err == nil && string(raw) == prepared.receipt {
-			return layout, r.prepareBookStore(layout)
+			if err := r.prepareBookStore(layout); err != nil {
+				return Layout{}, err
+			}
+			prepared.storeDirName = record.StoreDirName
+			prepared.bookMetaReady = record.Type == TypeBook
+			r.preparedStores[record.ID] = prepared
+			return layout, nil
 		}
 	}
 	if err := os.MkdirAll(layout.StoreRoot, 0o700); err != nil {
@@ -108,7 +134,10 @@ func (r *Registry) EnsureStore(record Record) (Layout, error) {
 	if r.preparedStores == nil {
 		r.preparedStores = make(map[string]preparedProjectStore)
 	}
-	r.preparedStores[layout.ProjectID] = preparedProjectStore{layout: layout, receipt: string(raw)}
+	r.preparedStores[layout.ProjectID] = preparedProjectStore{
+		layout: layout, storeDirName: record.StoreDirName,
+		receipt: string(raw), bookMetaReady: record.Type == TypeBook,
+	}
 	return layout, nil
 }
 
