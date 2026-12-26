@@ -322,8 +322,15 @@ func (s *Service) applyManagedRestore(id string, paths []string, updateCurrentRe
 				if err != nil {
 					return fmt.Errorf("read pre-restore metadata %s: %w", rel, err)
 				}
-				if e.targetData, err = assetstore.MergeMetadata(targetBytes, beforeBytes); err != nil {
-					return err
+				if _, err := assetstore.DecodeMetadata(targetBytes); err != nil {
+					return fmt.Errorf("decode target metadata %s: %w", rel, err)
+				}
+				if merged, mergeErr := assetstore.MergeMetadata(targetBytes, beforeBytes); mergeErr != nil {
+					slog.Warn("[versions] pre-restore asset metadata is invalid; restoring target snapshot metadata",
+						"workspace", s.workspace, "path", rel, "error", mergeErr)
+					e.targetData = targetBytes
+				} else {
+					e.targetData = merged
 				}
 			}
 			writes = append(writes, e)

@@ -12,6 +12,9 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"denova/internal/assetstore"
+	"denova/internal/portablepath"
 )
 
 const (
@@ -23,14 +26,39 @@ const (
 
 var (
 	searchableTextExtensions = map[string]bool{".csv": true, ".json": true, ".md": true, ".toml": true, ".txt": true, ".yaml": true, ".yml": true}
+	searchIgnoredDirs        = map[string]bool{"node_modules": true, "dist": true, "build": true, "target": true, "vendor": true, "__pycache__": true}
 	ErrInvalidSearchRegex    = errors.New("invalid search regex")
 	ErrRegexMatchesEmpty     = errors.New("regex matches empty string")
 	errSearchLimitReached    = errors.New("search limit reached")
 )
 
 type SearchOptions struct {
-	TextMentions bool
-	Regex        bool
+	TextMentions             bool
+	Regex                    bool
+	ExcludeManagedStructured bool
+}
+
+// ReplaceCandidateOptions scopes workspace files eligible for raw-text replace.
+type ReplaceCandidateOptions struct {
+	ExcludedRoots            []string
+	ExcludeManagedStructured bool
+}
+
+// IsManagedStructuredPath reports whether rel points to a Denova-managed
+// structured store inside a Book workspace root (Lore DB/backups, Game index/
+// schemas, opening presets, asset metadata, or legacy book.json) that must not
+// be read or rewritten as raw prose text.
+func IsManagedStructuredPath(rel string) bool {
+	rel = strings.TrimPrefix(filepath.ToSlash(filepath.Clean(filepath.FromSlash(strings.TrimSpace(rel)))), "./")
+	if rel == "" || rel == "." || rel == ".." || strings.HasPrefix(rel, "../") {
+		return false
+	}
+	lower := strings.ToLower(rel)
+	return lower == "setting/lore" || strings.HasPrefix(lower, "setting/lore/") ||
+		lower == "setting/interactive-openings.json" ||
+		lower == "interactive" || strings.HasPrefix(lower, "interactive/") ||
+		lower == "book.json" ||
+		assetstore.IsMetadata(rel) || assetstore.IsMetadata(lower)
 }
 
 type SearchResult struct {
@@ -47,8 +75,11 @@ type ReplaceFileResult struct {
 }
 
 type searchMatcher struct {
-	literal string
-	regex   *regexp.Regexp
+	literal      string
+	lowerLiteral string
+	queryRunes   []rune
+	asciiOnly    bool
+	regex        *regexp.Regexp
 }
 
 type Replacer struct {
@@ -71,10 +102,7 @@ func SearchWorkspace(workspace, query string, limit int, opts SearchOptions) ([]
 	limit = min(limit, MaxSearchLimit)
 
 	var results []SearchResult
-	err = walkVisibleWorkspaceFiles(workspace, func(path, rel string) error {
-		if opts.TextMentions && (strings.HasPrefix(rel, "interactive/") || strings.HasPrefix(rel, "setting/lore/")) {
-			return nil
-		}
+	err = walkVisibleWorkspaceFiles(workspace, opts.ExcludeManagedStructured || opts.TextMentions, func(path, rel string) error {
 		if !opts.TextMentions {
 			if spans := matcher.findAll(rel); len(spans) > 0 {
 				runes := []rune(rel)
@@ -105,7 +133,7 @@ func SearchWorkspace(workspace, query string, limit int, opts SearchOptions) ([]
 	return results[:min(len(results), limit)], nil
 }
 
-func walkVisibleWorkspaceFiles(workspace string, visit func(absPath, rel string) error) error {
+func walkVisibleWorkspaceFiles(workspace string, excludeManagedStructured bool, visit func(absPath, rel string) error) error {
 	return filepath.WalkDir(workspace, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
@@ -116,23 +144,56 @@ func walkVisibleWorkspaceFiles(workspace string, visit func(absPath, rel string)
 			}
 			return nil
 		}
-		if entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
+		if entry.Type()&os.ModeSymlink != 0 {
 			return nil
+		}
+		if entry.IsDir() {
+			if name := entry.Name(); name != "." && searchIgnoredDirs[strings.ToLower(name)] {
+				return filepath.SkipDir
+			}
 		}
 		rel, err := filepath.Rel(workspace, path)
 		if err != nil {
 			return nil
 		}
-		if rel = filepath.ToSlash(rel); func() bool { _, e := SafePath(workspace, rel); return e != nil }() {
+		rel = filepath.ToSlash(rel)
+		if excludeManagedStructured && rel != "." && IsManagedStructuredPath(rel) {
+			if entry.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if entry.IsDir() {
+			return nil
+		}
+		if !isWalkedVisiblePathValid(rel) {
 			return nil
 		}
 		return visit(path, rel)
 	})
 }
 
+// isWalkedVisiblePathValid validates relative paths already enumerated by
+// WalkDir without repeating O(N) per-directory CheckNoCollision ReadDir scans.
+func isWalkedVisiblePathValid(rel string) bool {
+	if rel == "" || rel == "." || rel == ".." || strings.HasPrefix(rel, "../") {
+		return false
+	}
+	return portablepath.Validate(rel) == nil
+}
+
 func newSearchMatcher(query string, opts SearchOptions) (*searchMatcher, error) {
 	if !opts.Regex {
-		return &searchMatcher{literal: query}, nil
+		lower := strings.ToLower(query)
+		asciiOnly := true
+		for i := 0; i < len(query); i++ {
+			if query[i] >= utf8.RuneSelf {
+				asciiOnly = false
+				break
+			}
+		}
+		queryRunes := []rune(lower)
+		return &searchMatcher{literal: query, lowerLiteral: lower, queryRunes: queryRunes, asciiOnly: asciiOnly}, nil
 	}
 	re, err := regexp.Compile(query)
 	if err != nil {
@@ -143,6 +204,9 @@ func newSearchMatcher(query string, opts SearchOptions) (*searchMatcher, error) 
 
 func (m *searchMatcher) findAll(text string) [][2]int {
 	if m.regex != nil {
+		if !m.regex.MatchString(text) {
+			return nil
+		}
 		var spans [][2]int
 		for _, match := range m.regex.FindAllStringIndex(text, -1) {
 			if match[0] != match[1] {
@@ -152,19 +216,67 @@ func (m *searchMatcher) findAll(text string) [][2]int {
 		}
 		return spans
 	}
-	textRunes, queryRunes := []rune(text), []rune(m.literal)
-	if len(queryRunes) == 0 || len(queryRunes) > len(textRunes) {
+	if len(m.queryRunes) == 0 || len(text) < len(m.queryRunes) {
+		return nil
+	}
+	// Fast precheck skips non-matching lines before allocating []rune slices.
+	if m.asciiOnly {
+		if !containsFoldASCII(text, m.lowerLiteral) {
+			return nil
+		}
+	} else if !strings.Contains(strings.ToLower(text), m.lowerLiteral) {
+		return nil
+	}
+	textRunes := []rune(text)
+	if len(m.queryRunes) > len(textRunes) {
 		return nil
 	}
 	var spans [][2]int
-	for i := 0; i <= len(textRunes)-len(queryRunes); {
-		if foldMatchAt(textRunes, queryRunes, i) {
-			spans, i = append(spans, [2]int{i, i + len(queryRunes)}), i+len(queryRunes)
+	for i := 0; i <= len(textRunes)-len(m.queryRunes); {
+		if foldMatchAt(textRunes, m.queryRunes, i) {
+			spans, i = append(spans, [2]int{i, i + len(m.queryRunes)}), i+len(m.queryRunes)
 		} else {
 			i++
 		}
 	}
 	return spans
+}
+
+func containsFoldASCII(text, lowerNeedle string) bool {
+	n := len(lowerNeedle)
+	if n == 0 {
+		return true
+	}
+	if len(text) < n {
+		return false
+	}
+	first := lowerNeedle[0]
+	firstUpper := first
+	if first >= 'a' && first <= 'z' {
+		firstUpper = first - ('a' - 'A')
+	}
+	limit := len(text) - n
+	for i := 0; i <= limit; i++ {
+		c := text[i]
+		if c != first && c != firstUpper {
+			continue
+		}
+		matched := true
+		for j := 1; j < n; j++ {
+			tc := text[i+j]
+			if tc >= 'A' && tc <= 'Z' {
+				tc += 'a' - 'A'
+			}
+			if tc != lowerNeedle[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
+		}
+	}
+	return false
 }
 
 func searchFile(path, relPath string, matcher *searchMatcher, limit int) []SearchResult {
@@ -181,8 +293,12 @@ func searchFile(path, relPath string, matcher *searchMatcher, limit int) []Searc
 	}
 	var results []SearchResult
 	for lineIdx, line := range strings.Split(string(data), "\n") {
+		spans := matcher.findAll(line)
+		if len(spans) == 0 {
+			continue
+		}
 		lineRunes := []rune(line)
-		for _, span := range matcher.findAll(line) {
+		for _, span := range spans {
 			s, e := span[0], span[1]
 			from, to := max(s-searchPreviewRunes, 0), min(e+searchPreviewRunes, len(lineRunes))
 			preview := strings.TrimSpace(string(lineRunes[from:to]))
@@ -205,9 +321,9 @@ func IsSearchableContent(data []byte) bool {
 	return utf8.Valid(data) && bytes.IndexByte(data[:min(len(data), 4096)], 0) < 0
 }
 
-func foldMatchAt(textRunes, queryRunes []rune, i int) bool {
-	for j := range queryRunes {
-		if unicode.ToLower(textRunes[i+j]) != unicode.ToLower(queryRunes[j]) {
+func foldMatchAt(textRunes, lowerQueryRunes []rune, i int) bool {
+	for j := range lowerQueryRunes {
+		if unicode.ToLower(textRunes[i+j]) != lowerQueryRunes[j] {
 			return false
 		}
 	}
@@ -308,11 +424,11 @@ func (r *Replacer) ReplaceAll(content string) (string, int) {
 	return b.String(), count
 }
 
-func ListReplaceCandidateFiles(workspace string, excludedRoots ...string) ([]string, error) {
+func ListReplaceCandidateFiles(workspace string, opts ReplaceCandidateOptions) ([]string, error) {
 	var exclusions []string
 	if wsAbs, err := filepath.Abs(workspace); err == nil {
 		wsAbs = filepath.Clean(wsAbs)
-		for _, r := range excludedRoots {
+		for _, r := range opts.ExcludedRoots {
 			if r = strings.TrimSpace(r); r != "" {
 				if abs, err := filepath.Abs(r); err == nil && pathWithinRoot(filepath.Clean(abs), wsAbs) {
 					exclusions = append(exclusions, filepath.Clean(abs))
@@ -321,7 +437,7 @@ func ListReplaceCandidateFiles(workspace string, excludedRoots ...string) ([]str
 		}
 	}
 	paths := []string{}
-	err := walkVisibleWorkspaceFiles(workspace, func(absPath, rel string) error {
+	err := walkVisibleWorkspaceFiles(workspace, opts.ExcludeManagedStructured, func(absPath, rel string) error {
 		for _, root := range exclusions {
 			if pathWithinRoot(absPath, root) {
 				return nil

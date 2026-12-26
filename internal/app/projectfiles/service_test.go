@@ -2,14 +2,18 @@ package projectfiles
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
+	"denova/internal/assetstore"
 	"denova/internal/book"
+	"denova/internal/book/lore"
 	projectdomain "denova/internal/project"
 	workspacefs "denova/internal/workspace/fs"
 )
@@ -322,6 +326,112 @@ func TestServiceVersioningAcrossBookRelinkAgentsAndGeneral(t *testing.T) {
 		for rel, want := range map[string]string{"denova.game.json": "original source", ".git/config": "user repository"} {
 			if data := must(os.ReadFile(filepath.Join(gws, filepath.FromSlash(rel))))(t); string(data) != want {
 				t.Fatalf("restored %s = %q", rel, data)
+			}
+		}
+	})
+}
+
+func TestServiceSearchAndReplaceIsolateBookManagedStructuredStores(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("book_project_protects_managed_json_stores", func(t *testing.T) {
+		svc, id, ws := newProjectFilesTest(t, projectdomain.TypeBook)
+		mustOK(t, book.NewState(ws).InitWorkspace())
+
+		loreStore := lore.NewStore(ws)
+		_ = must(loreStore.Create(lore.ItemInput{ID: "hero", Name: "Lin Chuan", Type: "character", Content: `Carries "items" in pocket.`}))(t)
+		loreRawBefore := string(must(os.ReadFile(filepath.Join(ws, filepath.FromSlash(lore.ItemsRelativePath))))(t))
+
+		managed := map[string]string{
+			"setting/lore/backups/categories-migration-1.json":  `{"version":2,"items":[{"id":"hero","name":"items"}]}`,
+			"setting/interactive-openings.json":                 `{"version":1,"items":[{"title":"items"}]}`,
+			"interactive/story/index.json":                      `{"version":2,"current_story_id":"s1","stories":[{"id":"s1","title":"items"}]}`,
+			"interactive/story-schema/story-1-actor-state.json": `{"version":1,"items":[{"id":"hp"}]}`,
+			"assets/lore/meta.json":                             `{"version":1,"files":{"hero.png":{"prompt":"items"}}}`,
+			"assets/game/story-1/meta.json":                     `{"version":1,"files":{"scene.png":{"prompt":"items"}}}`,
+			"book.json":                                         `{"title":"items"}`,
+		}
+		for rel, content := range managed {
+			mustWrite(t, ws, rel, content)
+		}
+		mustWrite(t, ws, "chapters/ch01.md", `He said "items" loudly.`)
+		mustWrite(t, ws, "setting/outline.md", `Outline mentions "items".`)
+		mustWrite(t, ws, "notes/custom.json", `{"note":"items"}`)
+
+		// Search in Book projects excludes managed JSON stores.
+		for _, q := range []string{`"`, "items"} {
+			results := must(svc.Search(ctx, id, q, 100, book.SearchOptions{}))(t)
+			if len(results) == 0 {
+				t.Fatalf("expected search hits for %q", q)
+			}
+			for _, hit := range results {
+				if book.IsManagedStructuredPath(hit.Path) {
+					t.Fatalf("search(%q) unexpectedly matched managed path %q", q, hit.Path)
+				}
+			}
+		}
+
+		// Replace straight quotes with curly quotes and replace key-like word "items".
+		quoteRes := must(svc.Replace(ctx, id, ReplaceRequest{Query: `"`, Replacement: "“"}))(t)
+		if quoteRes.TotalReplacements == 0 {
+			t.Fatal("expected quote replacements in editable files")
+		}
+		for _, f := range quoteRes.Files {
+			if book.IsManagedStructuredPath(f.Path) {
+				t.Fatalf("quote replace modified managed path %q", f.Path)
+			}
+		}
+		wordRes := must(svc.Replace(ctx, id, ReplaceRequest{Query: "items", Replacement: "artifacts"}))(t)
+		if wordRes.TotalReplacements == 0 {
+			t.Fatal("expected word replacements in editable files")
+		}
+
+		// User-editable files were updated as expected.
+		ch01 := string(must(os.ReadFile(filepath.Join(ws, "chapters/ch01.md")))(t))
+		if ch01 != "He said “artifacts“ loudly." {
+			t.Fatalf("chapters/ch01.md = %q", ch01)
+		}
+		outline := string(must(os.ReadFile(filepath.Join(ws, "setting/outline.md")))(t))
+		if !strings.Contains(outline, "“artifacts“") {
+			t.Fatalf("setting/outline.md = %q", outline)
+		}
+
+		// Managed Lore store and every managed JSON file remain untouched and valid.
+		loreRawAfter := string(must(os.ReadFile(filepath.Join(ws, filepath.FromSlash(lore.ItemsRelativePath))))(t))
+		if loreRawAfter != loreRawBefore {
+			t.Fatalf("lore store modified by raw replace:\nbefore=%s\nafter=%s", loreRawBefore, loreRawAfter)
+		}
+		_ = must(lore.DecodeCollection([]byte(loreRawAfter)))(t)
+		for rel, want := range managed {
+			got := string(must(os.ReadFile(filepath.Join(ws, filepath.FromSlash(rel))))(t))
+			if got != want {
+				t.Fatalf("managed file %s was corrupted by replace: got=%q want=%q", rel, got, want)
+			}
+			var decoded any
+			mustOK(t, json.Unmarshal([]byte(got), &decoded))
+			if assetstore.IsMetadata(rel) {
+				_ = must(assetstore.DecodeMetadata([]byte(got)))(t)
+			}
+		}
+	})
+
+	t.Run("general_project_still_searches_and_replaces_user_json", func(t *testing.T) {
+		svc, id, ws := newProjectFilesTest(t, projectdomain.TypeGeneral)
+		mustWrite(t, ws, "package.json", `{"name":"old-pkg"}`)
+		mustWrite(t, ws, "book.json", `{"title":"old-pkg"}`)
+		mustWrite(t, ws, "interactive/config.json", `{"entry":"old-pkg"}`)
+
+		hits := must(svc.Search(ctx, id, "old-pkg", 100, book.SearchOptions{}))(t)
+		if len(hits) != 3 {
+			t.Fatalf("general project hits = %+v", hits)
+		}
+		res := must(svc.Replace(ctx, id, ReplaceRequest{Query: "old-pkg", Replacement: "new-pkg"}))(t)
+		if len(res.Files) != 3 || res.TotalReplacements != 3 {
+			t.Fatalf("general project replace = %+v", res)
+		}
+		for _, rel := range []string{"package.json", "book.json", "interactive/config.json"} {
+			if got := string(must(os.ReadFile(filepath.Join(ws, filepath.FromSlash(rel))))(t)); !strings.Contains(got, "new-pkg") {
+				t.Fatalf("general project %s not replaced: %q", rel, got)
 			}
 		}
 	})

@@ -162,12 +162,30 @@ type (
 		VersionService                  *book.VersionService
 		Settings                        book.VersionAutoSettings
 	}
+	cachedAssetMeta struct {
+		size        int64
+		modTimeNano int64
+		contentType string
+	}
+	AssetResponse struct {
+		Data        []byte
+		ContentType string
+		ETag        string
+		TotalSize   int
+		RangeStart  int
+		RangeEnd    int
+		Partial     bool
+		NotModified bool
+		InvalidRange bool
+	}
 	ServiceOption func(*Service)
 	Service       struct {
 		registry           *projectdomain.Registry
 		versioningProvider MutationVersioningProvider
 		treeEntryLimit     int
 		versions           bookVersioningCache
+		assetMetaMu        sync.Mutex
+		assetMeta          map[string]cachedAssetMeta
 	}
 	projectRuntime struct {
 		record projectdomain.Record
@@ -216,45 +234,124 @@ func (s *Service) ReadFile(_ context.Context, projectID, path string) (Document,
 	return Document{ProjectID: rt.record.ID, Path: rel, Content: content, Revision: revision, Kind: kind, MIMEType: mimeType, Size: len(data), Editable: editable}, nil
 }
 
-func (s *Service) ReadAsset(_ context.Context, projectID, path string) ([]byte, string, error) {
-	rt, rel, err := s.resolveFile(projectID, path)
+func (s *Service) ReadAsset(ctx context.Context, projectID, path string) ([]byte, string, error) {
+	res, err := s.ReadAssetConditional(ctx, projectID, path, "", nil, nil)
 	if err != nil {
 		return nil, "", err
 	}
-	if err := portablepath.CheckPath(rt.layout.ContentRoot, rel); err != nil {
-		return nil, "", err
+	return res.Data, res.ContentType, nil
+}
+
+// ReadAssetConditional validates previewable media assets, supports ETag
+// revalidation without reading the payload, and reads only requested byte
+// ranges once an asset's media type has been verified for its current stamp.
+func (s *Service) ReadAssetConditional(_ context.Context, projectID, path, ifNoneMatch string, rangeHeader []byte, parseRange func([]byte, int) (int, int, error)) (AssetResponse, error) {
+	rt, rel, err := s.resolveFile(projectID, path)
+	if err != nil {
+		return AssetResponse{}, err
 	}
 	root, err := os.OpenRoot(rt.layout.ContentRoot)
 	if err != nil {
-		return nil, "", err
+		return AssetResponse{}, err
 	}
 	defer root.Close()
 	file, err := root.Open(filepath.FromSlash(rel))
 	if err != nil {
-		return nil, "", err
+		return AssetResponse{}, err
 	}
 	defer file.Close()
-	if info, err := file.Stat(); err != nil {
-		return nil, "", err
-	} else if !info.Mode().IsRegular() {
-		return nil, "", fmt.Errorf("project path %q is not a regular file", rel)
+	info, err := file.Stat()
+	if err != nil {
+		return AssetResponse{}, err
+	}
+	if !info.Mode().IsRegular() {
+		return AssetResponse{}, fmt.Errorf("project path %q is not a regular file", rel)
+	}
+	if info.Size() > maxAssetBytes {
+		return AssetResponse{}, fmt.Errorf("project asset %q exceeds %d bytes", rel, maxAssetBytes)
+	}
+	totalSize := int(info.Size())
+	etag := fmt.Sprintf(`W/"%d-%d"`, info.Size(), info.ModTime().UnixNano())
+	cacheKey := rt.layout.ContentRoot + "\x00" + rel
+
+	s.assetMetaMu.Lock()
+	cached, hit := s.assetMeta[cacheKey]
+	s.assetMetaMu.Unlock()
+	if !hit || cached.size != info.Size() || cached.modTimeNano != info.ModTime().UnixNano() {
+		hit = false
+	}
+
+	if hit {
+		if len(rangeHeader) == 0 && strings.TrimSpace(ifNoneMatch) != "" && strings.TrimSpace(ifNoneMatch) == etag {
+			return AssetResponse{ContentType: cached.contentType, ETag: etag, TotalSize: totalSize, NotModified: true}, nil
+		}
+		if len(rangeHeader) > 0 && parseRange != nil {
+			start, end, rangeErr := parseRange(rangeHeader, totalSize)
+			if rangeErr != nil {
+				return AssetResponse{ContentType: cached.contentType, ETag: etag, TotalSize: totalSize, InvalidRange: true}, nil
+			}
+			length := end - start + 1
+			buf := make([]byte, length)
+			if _, err := file.Seek(int64(start), io.SeekStart); err != nil {
+				return AssetResponse{}, err
+			}
+			if _, err := io.ReadFull(file, buf); err != nil {
+				return AssetResponse{}, err
+			}
+			return AssetResponse{
+				Data: buf, ContentType: cached.contentType, ETag: etag,
+				TotalSize: totalSize, RangeStart: start, RangeEnd: end, Partial: true,
+			}, nil
+		}
+		buf := make([]byte, totalSize)
+		if _, err := io.ReadFull(file, buf); err != nil {
+			return AssetResponse{}, err
+		}
+		return AssetResponse{Data: buf, ContentType: cached.contentType, ETag: etag, TotalSize: totalSize}, nil
+	}
+
+	// First access for this file stamp: validate portable path & media format.
+	if err := portablepath.CheckPath(rt.layout.ContentRoot, rel); err != nil {
+		return AssetResponse{}, err
 	}
 	data, err := io.ReadAll(io.LimitReader(file, maxAssetBytes+1))
 	if err != nil {
-		return nil, "", err
+		return AssetResponse{}, err
 	}
 	if len(data) > maxAssetBytes {
-		return nil, "", fmt.Errorf("project asset %q exceeds %d bytes", rel, maxAssetBytes)
+		return AssetResponse{}, fmt.Errorf("project asset %q exceeds %d bytes", rel, maxAssetBytes)
 	}
 	contentType := detectMIMEType(rel, data)
 	if !isPreviewableImageMIME(contentType) {
 		mimeType, _, err := lore.MaterialFormat(data)
 		if err != nil || !strings.HasPrefix(mimeType, "audio/") {
-			return nil, "", fmt.Errorf("project asset %q is not a previewable image or supported audio file", rel)
+			return AssetResponse{}, fmt.Errorf("project asset %q is not a previewable image or supported audio file", rel)
 		}
 		contentType = mimeType
 	}
-	return data, contentType, nil
+	s.assetMetaMu.Lock()
+	if s.assetMeta == nil {
+		s.assetMeta = make(map[string]cachedAssetMeta, 64)
+	} else if len(s.assetMeta) >= 512 {
+		clear(s.assetMeta)
+	}
+	s.assetMeta[cacheKey] = cachedAssetMeta{size: info.Size(), modTimeNano: info.ModTime().UnixNano(), contentType: contentType}
+	s.assetMetaMu.Unlock()
+
+	if len(rangeHeader) == 0 && strings.TrimSpace(ifNoneMatch) != "" && strings.TrimSpace(ifNoneMatch) == etag {
+		return AssetResponse{ContentType: contentType, ETag: etag, TotalSize: len(data), NotModified: true}, nil
+	}
+	if len(rangeHeader) > 0 && parseRange != nil {
+		start, end, rangeErr := parseRange(rangeHeader, len(data))
+		if rangeErr != nil {
+			return AssetResponse{ContentType: contentType, ETag: etag, TotalSize: len(data), InvalidRange: true}, nil
+		}
+		return AssetResponse{
+			Data: data[start : end+1], ContentType: contentType, ETag: etag,
+			TotalSize: len(data), RangeStart: start, RangeEnd: end, Partial: true,
+		}, nil
+	}
+	return AssetResponse{Data: data, ContentType: contentType, ETag: etag, TotalSize: len(data)}, nil
 }
 
 // ResolveHostPath converts a project-relative tree item into an existing host path.
@@ -415,6 +512,9 @@ func (s *Service) Search(ctx context.Context, projectID, query string, limit int
 	if err != nil {
 		return nil, err
 	}
+	if rt.record.Type == projectdomain.TypeBook {
+		options.ExcludeManagedStructured = true
+	}
 	var results []book.SearchResult
 	return results, rt.fs.WithReadLock(ctx, func() error {
 		var searchErr error
@@ -438,7 +538,10 @@ func (s *Service) Replace(ctx context.Context, projectID string, request Replace
 		return ReplaceResult{}, err
 	}
 	result := ReplaceResult{ProjectID: rt.record.ID, Workspace: rt.layout.ContentRoot, Files: []book.ReplaceFileResult{}, Skipped: []string{}}
-	candidates, err := book.ListReplaceCandidateFiles(rt.layout.ContentRoot, rt.layout.StoreRoot)
+	candidates, err := book.ListReplaceCandidateFiles(rt.layout.ContentRoot, book.ReplaceCandidateOptions{
+		ExcludedRoots:            []string{rt.layout.StoreRoot},
+		ExcludeManagedStructured: rt.record.Type == projectdomain.TypeBook,
+	})
 	if err != nil {
 		return ReplaceResult{}, err
 	}

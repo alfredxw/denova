@@ -751,6 +751,49 @@ func TestWorkspaceRestoreOverwritesNowOversizedTrackedFileWithWarning(t *testing
 	}
 }
 
+func TestRestoreRecoversFromCorruptedAssetMetadata(t *testing.T) {
+	ws := t.TempDir()
+	svc, settings := newVersionTestService(t, ws), DefaultAutoSettings()
+	defer svc.Close()
+
+	validMeta := `{"version":1,"files":{"hero.png":{"prompt":"v1"}}}`
+	writeFile(t, ws, "chapters/ch01.md", "v1 text")
+	writeFile(t, ws, "assets/lore/hero.png", "png-bytes")
+	writeFile(t, ws, "assets/lore/meta.json", validMeta)
+	v1 := must(svc.Create("v1", VersionSourceManual, settings))(t)
+
+	// Simulate corrupted on-disk meta.json (e.g. raw replace turned straight quotes into curly quotes).
+	writeFile(t, ws, "chapters/ch01.md", "bad text")
+	writeFile(t, ws, "assets/lore/meta.json", `{“version“:1,“files“:{“hero.png“:{“prompt“:“v1“}}}`)
+
+	res := must(svc.Restore(v1.Version.ID, settings))(t)
+	if res.BackupVersion == nil {
+		t.Fatal("expected rollback backup before restoring dirty workspace")
+	}
+	if got := readFile(t, ws, "chapters/ch01.md"); got != "v1 text" {
+		t.Fatalf("chapters/ch01.md = %q, want v1 text", got)
+	}
+	restoredMeta := readFile(t, ws, "assets/lore/meta.json")
+	dec := must(assetstore.DecodeMetadata([]byte(restoredMeta)))(t)
+	if len(dec.Files) != 1 || string(dec.Files["hero.png"]) == "" {
+		t.Fatalf("unexpected restored metadata: %+v", dec)
+	}
+
+	// Corrupt target snapshot metadata itself must still fail visibly rather than silently writing invalid data.
+	wsBadTarget := t.TempDir()
+	svcBad := newVersionTestService(t, wsBadTarget)
+	defer svcBad.Close()
+	writeFile(t, wsBadTarget, "assets/lore/meta.json", "{not-json")
+	badVer := must(svcBad.Create("corrupt-target", VersionSourceManual, settings))(t)
+	writeFile(t, wsBadTarget, "assets/lore/meta.json", validMeta)
+	if _, err := svcBad.Restore(badVer.Version.ID, settings); err == nil {
+		t.Fatal("expected restore to fail when target snapshot metadata is invalid")
+	}
+	if got := readFile(t, wsBadTarget, "assets/lore/meta.json"); got != validMeta {
+		t.Fatalf("failed restore modified disk metadata: %q", got)
+	}
+}
+
 func newVersionTestService(t *testing.T, ws string) *Service {
 	t.Helper()
 	return NewService(ws, filepath.Join(t.TempDir(), "repository"))

@@ -407,8 +407,49 @@ func TestFilesTreeSafePathReplacerAndExport(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(stateRoot, "s.json"), []byte("x"), 0o644)
 	_ = NewService(wsR).Create("chapters/ch01.md", "file", "a")
 	_ = NewService(wsR).Create("cover.png", "file", "bin")
-	if cands, err := ListReplaceCandidateFiles(wsR, stateRoot); err != nil || !reflect.DeepEqual(cands, []string{"chapters/ch01.md"}) {
+	if cands, err := ListReplaceCandidateFiles(wsR, ReplaceCandidateOptions{ExcludedRoots: []string{stateRoot}}); err != nil || !reflect.DeepEqual(cands, []string{"chapters/ch01.md"}) {
 		t.Fatalf("candidates=%v err=%v", cands, err)
+	}
+
+	wsM := t.TempDir()
+	for rel, body := range map[string]string{
+		"chapters/ch01.md":                                     `He said "items" in chapter 1.`,
+		"ideas.md":                                             `"items" idea`,
+		"setting/outline.md":                                   `"items" outline`,
+		"notes/custom.json":                                    `{"note":"items"}`,
+		"setting/lore/items.json":                              `{"version":3,"items":[]}`,
+		"setting/lore/backups/categories-migration-abc.json":   `{"version":2,"items":[]}`,
+		"setting/interactive-openings.json":                    `{"openings":[{"title":"items"}]}`,
+		"interactive/story/index.json":                         `{"version":2,"stories":[{"title":"items"}]}`,
+		"interactive/story-schema/story-1-actor-state.json":    `{"version":1,"items":[]}`,
+		"assets/lore/meta.json":                                `{"version":1,"files":{"a.png":{"prompt":"items"}}}`,
+		"assets/writing/meta.json":                             `{"version":1,"files":{"b.png":{"prompt":"items"}}}`,
+		"assets/covers/meta.json":                              `{"version":1,"files":{"c.png":{"prompt":"items"}}}`,
+		"assets/game/story-A1/meta.json":                       `{"version":1,"files":{"d.png":{"prompt":"items"}}}`,
+		"book.json":                                            `{"title":"items"}`,
+	} {
+		p := filepath.Join(wsM, filepath.FromSlash(rel))
+		_ = os.MkdirAll(filepath.Dir(p), 0o755)
+		_ = os.WriteFile(p, []byte(body), 0o644)
+	}
+	wantEditable := []string{"chapters/ch01.md", "ideas.md", "notes/custom.json", "setting/outline.md"}
+	if cands, err := ListReplaceCandidateFiles(wsM, ReplaceCandidateOptions{ExcludeManagedStructured: true}); err != nil || !reflect.DeepEqual(cands, wantEditable) {
+		t.Fatalf("book replace candidates=%v want=%v err=%v", cands, wantEditable, err)
+	}
+	if hits, err := SearchWorkspace(wsM, "items", 100, SearchOptions{ExcludeManagedStructured: true}); err != nil {
+		t.Fatalf("book search failed: %v", err)
+	} else {
+		for _, h := range hits {
+			if IsManagedStructuredPath(h.Path) {
+				t.Fatalf("book search leaked managed structured path %q: %+v", h.Path, hits)
+			}
+		}
+		if len(hits) != len(wantEditable) {
+			t.Fatalf("book search hits=%+v want %d editable paths", hits, len(wantEditable))
+		}
+	}
+	if allCands, err := ListReplaceCandidateFiles(wsM, ReplaceCandidateOptions{}); err != nil || len(allCands) != 14 {
+		t.Fatalf("unscoped replace candidates=%v err=%v", allCands, err)
 	}
 
 	empty := t.TempDir()

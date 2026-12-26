@@ -1,5 +1,5 @@
 import { expect, test } from '../support/fixtures'
-import { createAndOpenBook, createProjectFile, readProjectFile, saveProjectFile } from '../support/api'
+import { createAndOpenBook, createProjectFile, getProjectLoreItems, readProjectFile, saveProjectFile } from '../support/api'
 
 test('edits and persists a chapter through the Writing workbench', { tag: '@smoke' }, async ({ page, request }) => {
   const book = await createAndOpenBook(request, 'Writing E2E Book')
@@ -60,4 +60,44 @@ test('keeps external conflict banner frozen across follow-up disk edits and load
   await expect(banner).toBeHidden()
   await expect(editor).toContainText('第一段 AI 改写内容。')
   await expect(editor).toContainText('第三段 AI 追加结尾。')
+})
+
+test('global search and replace updates chapters without corrupting managed Lore or Game JSON stores', async ({ page, request }) => {
+  const book = await createAndOpenBook(request, 'Search Replace Isolation E2E Book')
+  const chapterPath = 'chapters/replace-chapter.md'
+  await createProjectFile(request, book.projectId, chapterPath, '# 第一章\n\n他说："items" 都在这里。')
+
+  const loreRes = await request.post(`/api/projects/${encodeURIComponent(book.projectId)}/book/lore/items`, {
+    data: { name: '林川', type: 'character', content: '随身携带 "items" 清单。' },
+  })
+  expect(loreRes.ok(), await loreRes.text()).toBe(true)
+
+  await page.goto('/')
+  await page.getByLabel('工作台侧边栏').getByRole('button', { name: '写作', exact: true }).click()
+  await page.locator('[data-slot="writing-sidebar-view-switcher"]').getByRole('button', { name: '全局搜索', exact: true }).click()
+
+  await expect(page.getByText('输入关键词搜索正文、大纲和文本文件')).toBeVisible()
+
+  await page.getByPlaceholder('搜索当前书籍...').fill('"')
+  await expect(page.getByText('chapters/replace-chapter.md')).toBeVisible()
+  await expect(page.getByText('setting/lore/items.json')).toHaveCount(0)
+  await expect(page.getByText('interactive/story/index.json')).toHaveCount(0)
+
+  await page.getByRole('button', { name: '替换', exact: true }).click()
+  await page.getByPlaceholder('替换为...').fill('“')
+  await page.getByRole('button', { name: '全部替换', exact: true }).click()
+
+  const dialog = page.getByRole('alertdialog')
+  await expect(dialog).toBeVisible()
+  await expect(dialog).toContainText('不含设定集与互动游戏托管数据')
+  await dialog.getByRole('button', { name: '全部替换', exact: true }).click()
+
+  await expect.poll(async () => (await readProjectFile(request, book.projectId, chapterPath)).content)
+    .toContain('他说：“items“ 都在这里。')
+
+  const loreItems = await getProjectLoreItems(request, book.projectId)
+  expect(loreItems).toContainEqual(expect.objectContaining({ name: '林川', content: '随身携带 "items" 清单。' }))
+
+  const storiesRes = await request.get('/api/interactive/stories')
+  expect(storiesRes.ok(), await storiesRes.text()).toBe(true)
 })
