@@ -63,6 +63,7 @@ const (
 
 type Control struct {
 	Kind          ControlKind
+	TargetCycle   int
 	InteractionID string
 	Resolution    agentinteraction.InteractionResolution
 }

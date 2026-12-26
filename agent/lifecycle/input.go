@@ -81,6 +81,7 @@ type acceptedInput struct {
 	targetRunID string
 	status      inputStatus
 	delivery    agentschema.TurnDelivery
+	steerCursor agentevent.Cursor
 	bytes       int
 }
 
@@ -281,6 +282,9 @@ func (s *Session) receiveInput(ctx context.Context, input agentschema.Input, kin
 		return agentevent.CommandReceipt{}, nil, err
 	}
 	item := &acceptedInput{persistedInput: stored, input: input, targetRunID: receipt.RunID, status: inputPending, delivery: delivery, bytes: len(encoded)}
+	if kind == inputSteer {
+		item.steerCursor = receipt.Cursor
+	}
 	s.inputs[receipt.CommandID], s.cursor = item, receipt.Cursor
 	s.insertInputOrderLocked(item, kind == inputSteer)
 	if kind == inputRun || kind == inputFollowUp {
@@ -304,6 +308,9 @@ func (s *Session) receiveInput(ctx context.Context, input agentschema.Input, kin
 			}
 		}
 	}
+	if kind == inputSteer && active != nil {
+		active.notifyPreemptionLocked()
+	}
 	s.mu.Unlock()
 
 	if kind == inputRun || kind == inputFollowUp {
@@ -311,9 +318,6 @@ func (s *Session) receiveInput(ctx context.Context, input agentschema.Input, kin
 	}
 	if activate != nil {
 		activate.startAsync()
-	}
-	if kind == inputSteer && active != nil && !active.isSuspended() {
-		active.requestPreemption()
 	}
 	return receipt, run, nil
 }
@@ -332,13 +336,6 @@ func sessionRecord(kind string, value any) (agentsession.Record, error) {
 		return agentsession.Record{}, err
 	}
 	return agentsession.Record{Kind: kind, Version: sessionRecordVersion, Data: encoded}, nil
-}
-
-func (run *Run) requestPreemption() {
-	select {
-	case run.controls <- agentengine.Control{Kind: agentengine.ControlPreempt}:
-	case <-run.done:
-	}
 }
 
 func (s *Session) replayInput(rec agentsession.Record) error {
@@ -360,6 +357,9 @@ func (s *Session) replayInput(rec agentsession.Record) error {
 			return fmt.Errorf("unsupported persisted input kind %q", stored.Kind)
 		}
 		item := &acceptedInput{persistedInput: stored, input: input, targetRunID: stored.Receipt.RunID, status: inputPending, delivery: delivery, bytes: len(rec.Data)}
+		if stored.Kind == inputSteer {
+			item.steerCursor = stored.Receipt.Cursor
+		}
 		s.inputs[stored.Receipt.CommandID], s.cursor = item, max(s.cursor, stored.Receipt.Cursor)
 		s.insertInputOrderLocked(item, stored.Kind == inputSteer)
 		if stored.Kind == inputRun || stored.Kind == inputFollowUp {
@@ -402,11 +402,16 @@ func (s *Session) replayInput(rec agentsession.Record) error {
 	if upd.Delivery != "" {
 		item.delivery = upd.Delivery
 	}
-	if item.status == inputPending && item.delivery == agentschema.TurnDeliverySteer {
-		s.promoteInputLocked(item)
-	}
 	if upd.Control != nil {
 		s.controlReceipts[upd.Control.Receipt.CommandID], s.cursor = *upd.Control, max(s.cursor, upd.Control.Receipt.Cursor)
+	}
+	if item.status == inputPending && item.delivery == agentschema.TurnDeliverySteer {
+		if upd.Control != nil {
+			item.steerCursor = upd.Control.Receipt.Cursor
+		} else if item.steerCursor == 0 {
+			item.steerCursor = max(s.cursor, item.Receipt.Cursor)
+		}
+		s.promoteInputLocked(item)
 	}
 	return nil
 }
@@ -513,13 +518,13 @@ func (q *QueuedInput) control(ctx context.Context, req agentevent.QueueControlRe
 	}
 	s.controlReceipts[id], s.cursor = ctrl, ctrl.Receipt.Cursor
 	if status == inputPending {
+		item.steerCursor = ctrl.Receipt.Cursor
 		s.promoteInputLocked(item)
+		if s.active != nil && s.active.id == item.targetRunID {
+			s.active.notifyPreemptionLocked()
+		}
 	}
-	active := s.active
 	s.mu.Unlock()
-	if status == inputPending && active != nil && active.id == item.targetRunID && !active.isSuspended() {
-		active.requestPreemption()
-	}
 	return ctrl.Receipt, nil
 }
 

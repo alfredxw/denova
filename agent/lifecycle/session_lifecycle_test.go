@@ -536,3 +536,61 @@ func TestModelRetryNestedEventsAndToolPresentation(t *testing.T) {
 		t.Fatalf("normalized presentation = %#v err=%v", norm, err)
 	}
 }
+
+func TestSteerPreemptionDoesNotLeakAcrossCycleBoundary(t *testing.T) {
+	ctx := t.Context()
+
+	// Deterministic stale preemption: a ControlPreempt left in run.controls for cycle 1
+	// must be ignored when cycle 2 starts executing the steered input.
+	o := newTestAgent(t, agentengine.Definition{
+		Name:  "steer-boundary",
+		Model: textModel("second answer"),
+	})
+	s := openSession(t, o, agentsession.Named("steer-stale-preempt"))
+	var seenCycles []int
+	s.runHook = func(runCtx context.Context, req agentengine.Request, sink agentengine.EventSink) (agentengine.Result, error) {
+		seenCycles = append(seenCycles, req.Snapshot.Cycle)
+		if req.Snapshot.Cycle == 1 {
+			if _, err := s.active.Steer(runCtx, agentschema.Input{Text: "second", IdempotencyKey: "steer-stale"}); err != nil {
+				return agentengine.Result{}, err
+			}
+			// Simulate Cycle 1 completing before its control goroutine drained the channel,
+			// plus an extra stale ControlPreempt targeted at Cycle 1.
+			s.active.controls <- agentengine.Control{Kind: agentengine.ControlPreempt, TargetCycle: 1}
+			return agentengine.Result{Status: agentengine.Completed}, nil
+		}
+		return s.engine.Run(runCtx, req, sink)
+	}
+	run, err := s.Run(ctx, agentschema.Input{Text: "first", IdempotencyKey: "start-stale"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := run.Wait(ctx)
+	if err != nil || res.Status != agentschema.ResultCompleted {
+		t.Fatalf("stale cycle-1 preempt leaked into cycle 2: res=%+v err=%v", res, err)
+	}
+	snap, err := s.Snapshot(ctx)
+	if err != nil || len(snap.RecentRuns) != 1 || snap.RecentRuns[0].Output != "second answer" || !reflect.DeepEqual(seenCycles, []int{1, 2}) {
+		t.Fatalf("unexpected steer boundary outcome: cycles=%v recent=%+v err=%v", seenCycles, snap.RecentRuns, err)
+	}
+
+	// Rapid steer vs cycle-1 completion race must always settle cycle 2 cleanly.
+	for i := range 20 {
+		gm := newGatedModel()
+		om := newTestAgent(t, agentengine.Definition{Name: "steer-race", Model: gm})
+		sm := openSession(t, om, agentsession.Named(fmt.Sprintf("steer-race-%d", i)))
+		r, err := sm.Run(ctx, agentschema.Input{Text: "first", IdempotencyKey: fmt.Sprintf("start-%d", i)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		<-gm.started
+		if _, err := r.Steer(ctx, agentschema.Input{Text: "second", IdempotencyKey: fmt.Sprintf("steer-%d", i)}); err != nil {
+			t.Fatalf("iter %d steer err=%v", i, err)
+		}
+		close(gm.release)
+		got, err := r.Wait(ctx)
+		if err != nil || got.Status != agentschema.ResultCompleted {
+			t.Fatalf("iter %d steer race failed: res=%+v err=%v", i, got, err)
+		}
+	}
+}

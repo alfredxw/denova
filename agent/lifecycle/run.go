@@ -81,6 +81,12 @@ type Run struct {
 	endOnce         sync.Once
 	finishMu        sync.Mutex
 
+	// activeCycle and preemptSentCycle are guarded by run.session.mu so steering
+	// preemption targets only the currently executing cycle and never leaks into
+	// the replacement cycle.
+	activeCycle      int
+	preemptSentCycle int
+
 	mu                                                           sync.RWMutex
 	result                                                       agentschema.Result
 	err                                                          error
@@ -424,11 +430,13 @@ func (run *Run) executeCycle(input agentschema.Input, delivery agentschema.TurnD
 		return run.handleEngineEvent(ev)
 	}
 	var res agentengine.Result
+	run.beginCyclePreemption(snap.Cycle, cmdID)
 	if run.session.runHook != nil {
 		res, err = run.session.runHook(engineCtx, req, sink)
 	} else {
 		res, err = run.session.engine.Run(engineCtx, req, sink)
 	}
+	run.endCyclePreemption(snap.Cycle)
 	if err == nil && res.Status == agentengine.Aborted {
 		err = run.persistEngineTranscript()
 	}
@@ -731,6 +739,50 @@ func (run *Run) nextQueuedInput() (agentschema.Input, agentschema.TurnDelivery, 
 		}
 	}
 	return agentschema.Input{}, "", false
+}
+
+func (run *Run) beginCyclePreemption(cycle int, commandID string) {
+	s := run.session
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	run.activeCycle = cycle
+	run.preemptSentCycle = 0
+	var after agentevent.Cursor
+	if item := s.inputs[commandID]; item != nil {
+		after = max(item.Receipt.Cursor, item.steerCursor)
+	}
+	if s.hasPendingSteerAfterLocked(run.id, after) {
+		run.notifyPreemptionLocked()
+	}
+}
+
+func (run *Run) endCyclePreemption(cycle int) {
+	s := run.session
+	s.mu.Lock()
+	if run.activeCycle == cycle {
+		run.activeCycle = 0
+	}
+	s.mu.Unlock()
+}
+
+func (run *Run) notifyPreemptionLocked() {
+	if run == nil || run.isSuspended() || run.activeCycle <= 0 || run.preemptSentCycle == run.activeCycle {
+		return
+	}
+	select {
+	case run.controls <- agentengine.Control{Kind: agentengine.ControlPreempt, TargetCycle: run.activeCycle}:
+		run.preemptSentCycle = run.activeCycle
+	default:
+	}
+}
+
+func (s *Session) hasPendingSteerAfterLocked(runID string, after agentevent.Cursor) bool {
+	for _, item := range s.inputOrder {
+		if item.targetRunID == runID && item.status == inputPending && item.delivery == agentschema.TurnDeliverySteer && item.steerCursor > after {
+			return true
+		}
+	}
+	return false
 }
 
 func (run *Run) publish(payload agentevent.EventPayload) {

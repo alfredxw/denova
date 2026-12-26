@@ -175,7 +175,7 @@ func (engine *Engine) Run(ctx context.Context, request Request, emit EventSink) 
 	if emit == nil {
 		return Result{}, errors.New("Agent Engine Event sink is required")
 	}
-	ctx, controls := startEngineControls(ctx, request.Controls)
+	ctx, controls := startEngineControls(ctx, request.Controls, request.Snapshot.Cycle)
 	loopBound := false
 	var prepCheckpoint func() error
 	defer func() {
@@ -1021,23 +1021,24 @@ func validateEngineTranscript(state *engineTranscript) error {
 
 // engineControls consumes run controls across preparation and loop execution.
 type engineControls struct {
-	ctx        context.Context
-	cancel     context.CancelFunc
+	ctx         context.Context
+	cancel      context.CancelFunc
 	done, ended chan struct{}
-	stopOnce   sync.Once
-	mu         sync.Mutex
-	control    ControlKind
-	failure    error
-	loop       *cancelControl
-	client     *engineInteractionClient
+	stopOnce    sync.Once
+	cycle       int
+	mu          sync.Mutex
+	control     ControlKind
+	failure     error
+	loop        *cancelControl
+	client      *engineInteractionClient
 }
 
-func startEngineControls(ctx context.Context, controls <-chan Control) (context.Context, *engineControls) {
+func startEngineControls(ctx context.Context, controls <-chan Control, cycle int) (context.Context, *engineControls) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	workCtx, cancel := context.WithCancel(ctx)
-	w := &engineControls{ctx: workCtx, cancel: cancel, done: make(chan struct{}), ended: make(chan struct{})}
+	w := &engineControls{ctx: workCtx, cancel: cancel, done: make(chan struct{}), ended: make(chan struct{}), cycle: cycle}
 	var endOnce sync.Once
 	finish := func() { endOnce.Do(func() { close(w.ended) }) }
 	agentasync.SafeGo(func() {
@@ -1068,6 +1069,11 @@ func startEngineControls(ctx context.Context, controls <-chan Control) (context.
 func (w *engineControls) handle(c Control) {
 	switch c.Kind {
 	case ControlPreempt, ControlAbort, ControlSuspend:
+		// Ignore a preemption targeted at an earlier cycle that already finished
+		// before its control goroutine drained the channel.
+		if c.Kind == ControlPreempt && c.TargetCycle > 0 && w.cycle > 0 && c.TargetCycle != w.cycle {
+			return
+		}
 		w.mu.Lock()
 		if c.Kind == ControlAbort || (c.Kind == ControlSuspend && w.control != ControlAbort) || w.control == "" {
 			w.control = c.Kind
